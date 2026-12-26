@@ -160,7 +160,7 @@ typedef struct {
     double gpu_ms;
     int32_t gpu_committed;        // 1 if GPU already ran accept + conv/KV commit in the verify CB
     int32_t acc_len;              // valid when gpu_committed == 1
-    int32_t accepted_path[16];    // valid when gpu_committed == 1
+    int32_t accepted_path[32];    // valid when gpu_committed == 1 (supports W=32 copy bypass)
 } Qwen4VerifyOutputs;
 
 typedef struct Qwen4NativeEngine Qwen4NativeEngine;

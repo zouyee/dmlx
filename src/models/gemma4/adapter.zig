@@ -117,7 +117,7 @@ const Gemma4NativeAdapter = struct {
         ptr: *anyopaque,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Gemma4NativeAdapter = @ptrCast(@alignCast(ptr));
@@ -131,7 +131,7 @@ const Gemma4NativeAdapter = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Gemma4NativeAdapter = @ptrCast(@alignCast(ptr));

@@ -1457,7 +1457,7 @@ pub const Gemma4NativeRunner = struct {
         self: *Gemma4NativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
@@ -1468,7 +1468,7 @@ pub const Gemma4NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
@@ -1478,7 +1478,7 @@ pub const Gemma4NativeRunner = struct {
         self: *Gemma4NativeRunner,
         anchor: u32,
         p_opt: ?generation.NativeSampleParams,
-        out_toks: *[16]u32,
+        out_toks: *[generation.MAX_NATIVE_SPEC_EMIT]u32,
     ) !usize {
         if (g4_nv.gemma4_native_select_slot(self.eng, 1) != 0) return error.Gemma4NativeForwardFailed;
         defer _ = g4_nv.gemma4_native_select_slot(self.eng, 0);
@@ -1560,7 +1560,7 @@ pub const Gemma4NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         sample_params: ?[]const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         const B = active_slots.len;

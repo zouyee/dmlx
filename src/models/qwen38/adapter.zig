@@ -197,7 +197,7 @@ const Qwen38NativeOnlyAdapter = struct {
         raw: *anyopaque,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
@@ -211,7 +211,7 @@ const Qwen38NativeOnlyAdapter = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));

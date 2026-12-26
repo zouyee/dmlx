@@ -29,6 +29,7 @@ typedef struct {
     DmlxKvFormat format;
     int32_t kv_cap;
     int32_t is_sliding;
+    uint64_t kv_epoch;    // monotonic generation bumped on allocation/reallocation for Static ICB invalidation
     id<MTLBuffer> k_data; // BF16 [nkv, cap, hd] | Q4 uint32 [nkv, cap, hd/8] | Q8 uchar [nkv, cap, hd]
     id<MTLBuffer> v_data;
     id<MTLBuffer> k_meta; // bfloat2 (scale, min) [nkv, cap, hd/32] for Q4/Q8; nil for BF16
@@ -116,6 +117,7 @@ static inline BOOL dmlx_kv_alloc_layer(
     out_layer->format = format;
     out_layer->kv_cap = kv_cap;
     out_layer->is_sliding = is_sliding;
+    out_layer->kv_epoch = 1;
     out_layer->k_data = nil;
     out_layer->v_data = nil;
     out_layer->k_meta = nil;
@@ -301,6 +303,7 @@ static inline BOOL dmlx_kv_ensure_capacity(
         }
     }
 
+    grown.kv_epoch = layer->kv_epoch + 1u;
     *layer = grown;
     return YES;
 }
@@ -538,6 +541,7 @@ typedef struct {
     int32_t head_dim;
     int32_t kv_cap;   // current allocated capacity (grows dynamically)
     int32_t max_cap;  // upper bound (max_position_embeddings)
+    uint64_t kv_epoch; // bumped on init & dynamic growth to invalidate static ICB caches
     id<MTLComputePipelineState> p_bf16_to_q8;
     id<MTLComputePipelineState> p_q8_compact;
     DmlxKvHadamardLayer *layers;
@@ -608,6 +612,7 @@ static inline int dmlx_kv_hadamard_bank_init(
     bank->head_dim = head_dim;
     bank->kv_cap = init_cap;
     bank->max_cap = eff_max;
+    bank->kv_epoch = 1;
     return 0;
 }
 
@@ -692,6 +697,7 @@ static inline BOOL dmlx_kv_hadamard_bank_ensure_capacity(
     }
     dmlx_kv_commit_residency(residency_set);
     bank->kv_cap = bank->layers[0].kv.kv_cap;
+    bank->kv_epoch += 1u;
     return YES;
 }
 

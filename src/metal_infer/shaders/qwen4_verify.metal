@@ -6059,7 +6059,7 @@ kernel void q4_kv_compact_gpu(
     const uint d = tid3.x;
     const uint hk = tgid.x;
     const size_t hbase = (size_t)hk * kv_cap * 256u;
-    bfloat rk[16], rv[16];
+    bfloat rk[32], rv[32];
     for (uint j = 0u; j < acc_len; ++j) {
         size_t src = hbase + (size_t)(old_kv_len + (uint)acc_path[j]) * 256u + d;
         rk[j] = k_slab[src];

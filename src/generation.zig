@@ -89,10 +89,25 @@ pub const RealtimeOps = struct {
     ) anyerror!RealtimeTurnResult,
 };
 
+pub const MAX_NATIVE_SPEC_BATCH: usize = 16;
+pub const MAX_NATIVE_SPEC_EMIT: usize = 32;
+
 /// Multi-slot continuous batching interface for native Metal engines.
 pub const NativeBatchOps = struct {
     max_slots: usize,
     prefillSlot: *const fn (ctx: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32,
+    /// Optional incremental chunked prefill hook for interleaving long prompts with active decode slots.
+    /// Returns `true` when `full_prompt` is finished (`out_first_token` valid) and `false` when more
+    /// chunks remain (`out_consumed` holds the new absolute token offset).
+    prefillSlotChunk: ?*const fn (
+        ctx: *anyopaque,
+        slot: usize,
+        full_prompt: []const u32,
+        offset: usize,
+        max_chunk_tokens: usize,
+        out_consumed: *usize,
+        out_first_token: *u32,
+    ) anyerror!bool = null,
     prefillBatch: ?*const fn (
         ctx: *anyopaque,
         slots: []const usize,
@@ -103,7 +118,7 @@ pub const NativeBatchOps = struct {
         ctx: *anyopaque,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void,
     stepBatchSpeculativeSampled: ?*const fn (
@@ -111,7 +126,7 @@ pub const NativeBatchOps = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void = null,
     releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,

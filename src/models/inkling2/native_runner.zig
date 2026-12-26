@@ -1689,11 +1689,134 @@ pub const Inkling2NativeRunner = struct {
         return best_id;
     }
 
+    pub fn prefillSlotChunk(
+        self: *Inkling2NativeRunner,
+        slot: usize,
+        full_prompt: []const u32,
+        offset: usize,
+        max_chunk_tokens: usize,
+        out_consumed: *usize,
+        out_first_token: *u32,
+    ) !bool {
+        if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
+        if (slot > self.extra_slots.len) return error.InvalidBatchSlot;
+        ink2_nv.inkling2_native_sync(self.eng);
+
+        const visits = try self.slotVisits(slot);
+        const sp = try self.slotSpec(slot);
+        var cur_off = offset;
+        if (offset == 0) {
+            if (slot == 0) {
+                for (&self.visits) |*v| v.reset();
+                self.spec.reset();
+            } else {
+                const es = try self.ensureExtraSlot(slot);
+                es.reset();
+            }
+            if (self.df2) |df2| try df2.resetSlot(slot);
+            if (full_prompt.len >= 32) {
+                const Ctx = struct { use_q8: bool, want_df2: bool };
+                const pred = struct {
+                    fn ok(ctx: Ctx, s: *const Ink2PrefixSlot, is_exact: bool) bool {
+                        if (s.use_q8 != ctx.use_q8) return false;
+                        if (ctx.want_df2 and s.df2_ring == null) return false;
+                        if (is_exact and !s.has_first_token) return false;
+                        return true;
+                    }
+                }.ok;
+                if (self.prefix_slots.findBestMatchFiltered(
+                    full_prompt,
+                    true,
+                    Ctx{ .use_q8 = self.use_q8, .want_df2 = self.df2 != null },
+                    pred,
+                )) |hit_idx| {
+                    self.prefix_slots.touch(hit_idx);
+                    const snap = &self.prefix_slots.slots[hit_idx].?;
+                    if (self.restorePrefixSnapshotSlot(snap, visits, slot)) {
+                        cur_off = snap.tokens.len;
+                        if (cur_off >= full_prompt.len) {
+                            sp.recordPrompt(full_prompt, snap.first_token_id);
+                            out_consumed.* = full_prompt.len;
+                            out_first_token.* = snap.first_token_id;
+                            return true;
+                        }
+                    } else |_| {
+                        for (visits) |*v| v.reset();
+                        if (self.df2) |df2| try df2.resetSlot(slot);
+                    }
+                }
+            }
+            for (visits) |*v| try v.ensureCap(&self.rt, @intCast(full_prompt.len - cur_off));
+        }
+
+        const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
+        const chunk_cap = @min(@max(max_chunk_tokens, 1), prefill_chunk);
+        const chunk_len = @min(chunk_cap, full_prompt.len - cur_off);
+        const chunk = full_prompt[cur_off .. cur_off + chunk_len];
+        const is_last = (cur_off + chunk_len == full_prompt.len);
+
+        const tail_window_start: usize = full_prompt.len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
+        const want_taps = (self.df2 != null) and (cur_off + chunk_len > tail_window_start);
+        var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
+        for (visits) |*v| try v.ensureCap(&self.rt, @intCast(chunk_len));
+        for (0..MAX_VISITS) |vi| vviews[vi] = visits[vi].toView();
+
+        const pinp: ink2_nv.Ink2PrefillInputs = .{
+            .token_ids = chunk.ptr,
+            .S = @intCast(chunk_len),
+            .compute_logits = if (is_last) 1 else 0,
+            .capture_taps = if (want_taps) 1 else 0,
+            .visits = &vviews,
+        };
+        if (self.df2) |df2| df2.sync();
+        var pout: ink2_nv.Ink2PrefillOutputs = std.mem.zeroes(ink2_nv.Ink2PrefillOutputs);
+        if (ink2_nv.inkling2_native_prefill_chunk(self.eng, &pinp, &pout) != 0) return error.Inkling2NativePrefillFailed;
+
+        if (self.df2) |df2| {
+            if (want_taps) {
+                if (pout.tap_bf16) |tap_ptr| {
+                    var obs_off: usize = 0;
+                    if (cur_off < tail_window_start) {
+                        const skip = tail_window_start - cur_off;
+                        df2.advanceSkippedSlot(slot, skip);
+                        obs_off = skip;
+                    }
+                    if (obs_off < chunk_len) {
+                        try df2.observePrefillSlot(slot, tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
+                        if (!is_last) df2.sync();
+                    }
+                }
+            } else {
+                df2.advanceSkippedSlot(slot, chunk_len);
+            }
+        }
+        for (visits) |*v| {
+            v.cache_len += @intCast(chunk_len);
+            v.cache_offset += @intCast(chunk_len);
+        }
+
+        out_consumed.* = cur_off + chunk_len;
+        if (!is_last) return false;
+        const lptr: [*]const f32 = @ptrCast(@alignCast(pout.logits_f32 orelse return error.MissingLogits));
+        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
+        var best_id: u32 = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        for (0..vocab) |v| {
+            if (lptr[v] > best_val) {
+                best_val = lptr[v];
+                best_id = @intCast(v);
+            }
+        }
+        sp.recordPrompt(full_prompt, best_id);
+        out_first_token.* = best_id;
+        return true;
+    }
+
     pub fn stepBatchSpeculative(
         self: *Inkling2NativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
@@ -1704,7 +1827,7 @@ pub const Inkling2NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
@@ -1715,7 +1838,7 @@ pub const Inkling2NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         sample_params: ?[]const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         const B = active_slots.len;

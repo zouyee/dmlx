@@ -852,3 +852,711 @@ kernel void dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16(
     threadgroup half Bs[2 * 64 * 64];
     dmlx_prefill_gemm_q4_g64_sg4_64x64_impl<bfloat>(X, W_q, scales, biases, Y, p, Bs, tgid, tid);
 }
+
+// ---------------------------------------------------------------------------
+// I3: Metal 4 MPP Split-K (SK in 2..4) Q4_G64 GEMM for K > 4096 (M=17..96)
+// Eliminates wave quantization when N/64 * M/32 < GPU core count.
+// ---------------------------------------------------------------------------
+struct DmlxSplitKParams {
+    uint M;
+    uint N;
+    uint K;
+    uint split_k;
+    uint out_is_f32;
+    uint y_stride;
+    uint w_row_off;
+    uint y_col_off;
+    uint w_k_stride;
+    uint _pad;
+};
+
+template <typename InT>
+static inline void dmlx_prefill_gemm_q4_g64_mpp_splitk_impl(
+    device InT *X,
+    device const uint *W_q,
+    device const bfloat *scales,
+    device const bfloat *biases,
+    device float *partials,
+    constant DmlxSplitKParams &p,
+    threadgroup half *Bs_raw,
+    uint3 tgid,
+    uint tid
+) {
+    constexpr int BM = 32, BN = 64, BK = 64;
+    const uint m0 = tgid.y * (uint)BM;
+    const uint n0 = tgid.x * (uint)BN;
+    const uint sk = tgid.z;
+    if (m0 >= p.M || n0 >= p.N || sk >= p.split_k) return;
+
+    const uint K = p.K;
+    const uint w_k = p.w_k_stride ? p.w_k_stride : K;
+    const uint G = K >> 6u;
+    const uint GW = w_k >> 6u;
+    const uint KW = w_k >> 3u;
+    const uint g_per_sk = (G + p.split_k - 1u) / p.split_k;
+    const uint g_start = sk * g_per_sk;
+    const uint g_end = min(G, g_start + g_per_sk);
+    const bool full_m = (m0 + (uint)BM <= p.M) || ((p.out_is_f32 & 2u) != 0u);
+
+    threadgroup half *b0_ptr = Bs_raw;
+    threadgroup half *b1_ptr = Bs_raw + BN * BK;
+
+    using Shape = dextents<int, 2>;
+    tensor<device InT, Shape, tensor_inline> tX(X, Shape(int(K), int(p.M)), array<int, 2>{1, int(K)});
+    tensor<threadgroup half, Shape, tensor_inline> bt0(b0_ptr, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> bt1(b1_ptr, Shape(BK, BN), array<int, 2>{1, BK});
+    auto tB0 = bt0.template slice<BK, BN>(0, 0);
+    auto tB1 = bt1.template slice<BK, BN>(0, 0);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA_init = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
+    auto a0 = tA_init.template slice<BK, BM>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    if (g_start < g_end) {
+        const uint r = tid >> 1u;
+        const uint half_c = tid & 1u;
+        const uint c = half_c * 32u;
+        const uint n_col = n0 + r;
+        const bool n_ok = n_col < p.N;
+        const uint n_row = p.w_row_off + n_col;
+        device const uint *wr_base = n_ok ? (W_q + (size_t)n_row * KW + (c >> 3u)) : W_q;
+        device const bfloat *sc_base = n_ok ? (scales + (size_t)n_row * GW) : scales;
+        device const bfloat *bi_base = n_ok ? (biases + (size_t)n_row * GW) : biases;
+        threadgroup half4 *bd0 = (threadgroup half4 *)(b0_ptr + r * BK + c);
+        threadgroup half4 *bd1 = (threadgroup half4 *)(b1_ptr + r * BK + c);
+
+        if (n_ok) {
+            const uint4 wv = *((device const uint4 *)(wr_base + g_start * 8u));
+            dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[g_start]), half(bi_base[g_start]), bd0);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
+        }
+
+        const uint steps = g_end - g_start;
+        if (full_m) {
+            auto tA = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
+            for (uint s = 0u; s < steps; ++s) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint sn = s + 1u;
+                if (sn < steps) {
+                    const uint gn = g_start + sn;
+                    threadgroup half4 *bd_nxt = (sn & 1u) ? bd1 : bd0;
+                    if (n_ok) {
+                        const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                        dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+                    }
+                }
+                auto sa = tA.template slice<BK, BM>(int((g_start + s) * 64u), 0);
+                if (s & 1u) op.run(sa, tB1, acc);
+                else op.run(sa, tB0, acc);
+            }
+        } else {
+            for (uint s = 0u; s < steps; ++s) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint sn = s + 1u;
+                if (sn < steps) {
+                    const uint gn = g_start + sn;
+                    threadgroup half4 *bd_nxt = (sn & 1u) ? bd1 : bd0;
+                    if (n_ok) {
+                        const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                        dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+                    }
+                }
+                auto sa = tX.slice(int((g_start + s) * 64u), int(m0));
+                if (s & 1u) op.run(sa, tB1, acc);
+                else op.run(sa, tB0, acc);
+            }
+        }
+    }
+
+    const size_t slice_off = (size_t)sk * (size_t)p.M * (size_t)p.N;
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const uint row = m0 + uint(idx[1]), col = n0 + uint(idx[0]);
+        if (row < p.M && col < p.N) partials[slice_off + (size_t)row * p.N + col] = acc[i];
+    }
+}
+
+kernel void dmlx_prefill_gemm_q4_g64_mpp_splitk_f16(
+    device half *X                [[buffer(0)]],
+    device const uint *W_q        [[buffer(1)]],
+    device const bfloat *scales   [[buffer(2)]],
+    device const bfloat *biases   [[buffer(3)]],
+    device float *partials        [[buffer(4)]],
+    constant DmlxSplitKParams &p  [[buffer(5)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]]
+) {
+    threadgroup half Bs[2 * 64 * 64];
+    dmlx_prefill_gemm_q4_g64_mpp_splitk_impl<half>(X, W_q, scales, biases, partials, p, Bs, tgid, tid);
+}
+
+kernel void dmlx_prefill_gemm_q4_g64_mpp_splitk_bf16(
+    device bfloat *X              [[buffer(0)]],
+    device const uint *W_q        [[buffer(1)]],
+    device const bfloat *scales   [[buffer(2)]],
+    device const bfloat *biases   [[buffer(3)]],
+    device float *partials        [[buffer(4)]],
+    constant DmlxSplitKParams &p  [[buffer(5)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]]
+) {
+    threadgroup half Bs[2 * 64 * 64];
+    dmlx_prefill_gemm_q4_g64_mpp_splitk_impl<bfloat>(X, W_q, scales, biases, partials, p, Bs, tgid, tid);
+}
+
+kernel void dmlx_prefill_gemm_splitk_reduce(
+    device const float *partials [[buffer(0)]],
+    device void *Y_raw           [[buffer(1)]],
+    constant DmlxSplitKParams &p [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    const uint col = gid.x;
+    const uint row = gid.y;
+    if (row >= p.M || col >= p.N) return;
+    const size_t plane = (size_t)p.M * (size_t)p.N;
+    const size_t elem = (size_t)row * p.N + col;
+    float acc = 0.0f;
+    for (uint sk = 0u; sk < p.split_k; ++sk) {
+        acc += partials[(size_t)sk * plane + elem];
+    }
+    const uint y_stride = p.y_stride ? p.y_stride : p.N;
+    if ((p.out_is_f32 & 1u) != 0u) {
+        ((device float *)Y_raw)[(size_t)row * y_stride + (p.y_col_off + col)] = acc;
+    } else {
+        ((device bfloat *)Y_raw)[(size_t)row * y_stride + (p.y_col_off + col)] = bfloat(acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I3: Dense Fused Gated MLP (SwiGLU / GeGLU) Metal 4 MPP for M > 96
+// Reads X directly via device tensor (zero As TG staging) and computes Gate+Up
+// in registers (BM=64, BN=32, BK=64, 4 SGs, 16 KB double-buffered Bg+Bu).
+// ---------------------------------------------------------------------------
+struct DmlxSwiGluParamsMpp {
+    uint M;
+    uint N;
+    uint K;
+    uint out_is_f16;
+};
+
+static inline float dmlx_mpp_gelu_tanh(float x) {
+    const float c = clamp(0.7978845608028654f * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    return 0.5f * x * (1.0f + tanh(c));
+}
+
+template <typename InT, bool IS_GEGLU>
+static inline void dmlx_prefill_gated_q4_g64_sg4_mpp_impl(
+    device InT *X,
+    device const uint *GW_q,
+    device const bfloat *GS,
+    device const bfloat *GB,
+    device const uint *UW_q,
+    device const bfloat *US,
+    device const bfloat *UB,
+    device void *Y_raw,
+    constant DmlxSwiGluParamsMpp &p,
+    threadgroup half *Bs_raw,
+    uint2 tgid,
+    uint tid
+) {
+    constexpr int BM = 64, BN = 32, BK = 64;
+    const uint m0 = tgid.y * (uint)BM;
+    const uint n0 = tgid.x * (uint)BN;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    const uint K = p.K;
+    const uint G = K >> 6u;
+    const uint KW = K >> 3u;
+    const bool full_m = (m0 + (uint)BM <= p.M);
+
+    // 4 slabs of 32*64 halves (4 KB each = 16 KB total): [bg0, bu0, bg1, bu1]
+    threadgroup half *bg0 = Bs_raw + 0 * (BN * BK);
+    threadgroup half *bu0 = Bs_raw + 1 * (BN * BK);
+    threadgroup half *bg1 = Bs_raw + 2 * (BN * BK);
+    threadgroup half *bu1 = Bs_raw + 3 * (BN * BK);
+
+    using Shape = dextents<int, 2>;
+    tensor<device InT, Shape, tensor_inline> tX(X, Shape(int(K), int(p.M)), array<int, 2>{1, int(K)});
+    tensor<threadgroup half, Shape, tensor_inline> tg0(bg0, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> tu0(bu0, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> tg1(bg1, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> tu1(bu1, Shape(BK, BN), array<int, 2>{1, BK});
+    auto tBg0 = tg0.template slice<BK, BN>(0, 0);
+    auto tBu0 = tu0.template slice<BK, BN>(0, 0);
+    auto tBg1 = tg1.template slice<BK, BN>(0, 0);
+    auto tBu1 = tu1.template slice<BK, BN>(0, 0);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA_init = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
+    auto a0 = tA_init.template slice<BK, BM>(0, 0);
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tBg0), float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tBu0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
+        acc_g[i] = 0.0f;
+        acc_u[i] = 0.0f;
+    }
+
+    // 128 threads cover 32 rows x 2 matrices (gate/up) x 2 K-halves (32 elems each) = 128 chunks of 32 elems!
+    const uint is_up = tid >> 6u;
+    const uint rem = tid & 63u;
+    const uint r = rem >> 1u;
+    const uint c = (rem & 1u) * 32u;
+    const uint n_col = n0 + r;
+    const bool n_ok = n_col < p.N;
+    device const uint *wr_base = n_ok ? ((is_up ? UW_q : GW_q) + (size_t)n_col * KW + (c >> 3u)) : GW_q;
+    device const bfloat *sc_base = n_ok ? ((is_up ? US : GS) + (size_t)n_col * G) : GS;
+    device const bfloat *bi_base = n_ok ? ((is_up ? UB : GB) + (size_t)n_col * G) : GB;
+    threadgroup half4 *bd0 = (threadgroup half4 *)((is_up ? bu0 : bg0) + r * BK + c);
+    threadgroup half4 *bd1 = (threadgroup half4 *)((is_up ? bu1 : bg1) + r * BK + c);
+
+    if (n_ok) {
+        const uint4 wv = *((device const uint4 *)wr_base);
+        dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[0]), half(bi_base[0]), bd0);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
+    }
+
+    if (full_m) {
+        auto tA = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
+        for (uint g = 0u; g < G; ++g) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint gn = g + 1u;
+            if (gn < G) {
+                threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+                if (n_ok) {
+                    const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                    dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+                }
+            }
+            auto sa = tA.template slice<BK, BM>(int(g * 64u), 0);
+            if (g & 1u) {
+                op.run(sa, tBg1, acc_g);
+                op.run(sa, tBu1, acc_u);
+            } else {
+                op.run(sa, tBg0, acc_g);
+                op.run(sa, tBu0, acc_u);
+            }
+        }
+    } else {
+        for (uint g = 0u; g < G; ++g) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint gn = g + 1u;
+            if (gn < G) {
+                threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+                if (n_ok) {
+                    const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                    dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+                }
+            }
+            auto sa = tX.slice(int(g * 64u), int(m0));
+            if (g & 1u) {
+                op.run(sa, tBg1, acc_g);
+                op.run(sa, tBu1, acc_u);
+            } else {
+                op.run(sa, tBg0, acc_g);
+                op.run(sa, tBu0, acc_u);
+            }
+        }
+    }
+
+    if (p.out_is_f16 != 0u) {
+        device half *Yh = (device half *)Y_raw;
+        #pragma unroll
+        for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
+            if (!acc_g.is_valid_element(i)) continue;
+            auto idx = acc_g.get_multidimensional_index(i);
+            const uint row = m0 + uint(idx[1]), col = n0 + uint(idx[0]);
+            if (row < p.M && col < p.N) {
+                const float gv = acc_g[i];
+                const float act = IS_GEGLU ? dmlx_mpp_gelu_tanh(gv) : (gv / (1.0f + exp(-gv)));
+                Yh[(size_t)row * p.N + col] = half(act * acc_u[i]);
+            }
+        }
+    } else {
+        device bfloat *Yb = (device bfloat *)Y_raw;
+        #pragma unroll
+        for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
+            if (!acc_g.is_valid_element(i)) continue;
+            auto idx = acc_g.get_multidimensional_index(i);
+            const uint row = m0 + uint(idx[1]), col = n0 + uint(idx[0]);
+            if (row < p.M && col < p.N) {
+                const float gv = acc_g[i];
+                const float act = IS_GEGLU ? dmlx_mpp_gelu_tanh(gv) : (gv / (1.0f + exp(-gv)));
+                Yb[(size_t)row * p.N + col] = bfloat(act * acc_u[i]);
+            }
+        }
+    }
+}
+
+#define DMLX_DEFINE_GATED_MPP(NAME, INTYPE, IS_GEGLU) \
+kernel void NAME( \
+    device INTYPE *X                 [[buffer(0)]], \
+    device const uint *GW_q          [[buffer(1)]], \
+    device const bfloat *GS          [[buffer(2)]], \
+    device const bfloat *GB          [[buffer(3)]], \
+    device const uint *UW_q          [[buffer(4)]], \
+    device const bfloat *US          [[buffer(5)]], \
+    device const bfloat *UB          [[buffer(6)]], \
+    device void *Y_raw               [[buffer(7)]], \
+    constant DmlxSwiGluParamsMpp &p  [[buffer(8)]], \
+    uint2 tgid                       [[threadgroup_position_in_grid]], \
+    uint tid                         [[thread_index_in_threadgroup]] \
+) { \
+    threadgroup half Bs[4 * 32 * 64]; \
+    dmlx_prefill_gated_q4_g64_sg4_mpp_impl<INTYPE, IS_GEGLU>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, Bs, tgid, tid); \
+}
+
+DMLX_DEFINE_GATED_MPP(dmlx_prefill_swiglu_q4_g64_sg4_mpp_f16,  half,   false)
+DMLX_DEFINE_GATED_MPP(dmlx_prefill_swiglu_q4_g64_sg4_mpp_bf16, bfloat, false)
+DMLX_DEFINE_GATED_MPP(dmlx_prefill_geglu_q4_g64_sg4_mpp_f16,   half,   true)
+DMLX_DEFINE_GATED_MPP(dmlx_prefill_geglu_q4_g64_sg4_mpp_bf16,  bfloat, true)
+#undef DMLX_DEFINE_GATED_MPP
+
+// ---------------------------------------------------------------------------
+// I3: Grouped MoE Q4_G64 GEMM + Fused SwiGLU/GeGLU Epilogue in Metal 4 MPP
+// Double-buffered BK=64 weight staging with hardware MPP tensor ops (M5/M6 NAX ready).
+// ---------------------------------------------------------------------------
+struct DmlxGatherQmmParamsMpp {
+    uint num_tiles;
+    uint N;
+    uint K;
+    uint out_is_f32;
+};
+
+struct DmlxGatherGatedParamsMpp {
+    uint num_tiles;
+    uint N;           // intermediate_size per half (gate and up each have N rows per expert)
+    uint K;
+    uint act_kind;    // 0 = SwiGLU, 1 = GeGLU
+    uint out_is_f16;
+    uint is_stacked_gu; // 1 = W_gate holds [E, 2*N, K] stacked [gate; up]; 0 = separate UW/US/UB
+    uint _pad0;
+    uint _pad1;
+};
+
+struct DmlxExpertTileMpp {
+    uint expert_id;
+    uint row_start;
+    uint row_count; // 1..64
+    uint _pad;
+};
+
+kernel void dmlx_prefill_gather_qmm_q4_g64_mpp(
+    const device bfloat *X                  [[buffer(0)]],
+    const device uint *W_q                  [[buffer(1)]],
+    const device bfloat *scales             [[buffer(2)]],
+    const device bfloat *biases             [[buffer(3)]],
+    const device DmlxExpertTileMpp *tiles   [[buffer(4)]],
+    const device uint *sorted_src_rows      [[buffer(5)]],
+    const device uint *sorted_dst_rows      [[buffer(6)]],
+    device void *Y_raw                      [[buffer(7)]],
+    constant DmlxGatherQmmParamsMpp &p      [[buffer(8)]],
+    uint2 tgid                              [[threadgroup_position_in_grid]],
+    uint tid                                [[thread_index_in_threadgroup]]
+) {
+    if (tgid.y >= p.num_tiles) return;
+    const DmlxExpertTileMpp tile = tiles[tgid.y];
+    constexpr int BM = 64, BN = 64, BK = 64;
+    const uint n0 = tgid.x * (uint)BN;
+    if (n0 >= p.N || tile.row_count == 0u) return;
+
+    const uint K = p.K;
+    const uint G = K >> 6u;
+    const uint KW = K >> 3u;
+    const size_t exp_w_off = (size_t)tile.expert_id * (size_t)p.N * KW;
+    const size_t exp_sb_off = (size_t)tile.expert_id * (size_t)p.N * G;
+
+    threadgroup half As[BM * BK];
+    threadgroup half Bs[2 * BN * BK];
+    threadgroup uint tg_src[BM];
+    if (tid < (uint)BM) {
+        tg_src[tid] = (tid < tile.row_count) ? sorted_src_rows[tile.row_start + tid] : 0u;
+    }
+
+    using Shape = dextents<int, 2>;
+    tensor<threadgroup half, Shape, tensor_inline> at(As, Shape(BK, BM), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> bt0(Bs, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> bt1(Bs + BN * BK, Shape(BK, BN), array<int, 2>{1, BK});
+    auto tA = at.template slice<BK, BM>(0, 0);
+    auto tB0 = bt0.template slice<BK, BN>(0, 0);
+    auto tB1 = bt1.template slice<BK, BN>(0, 0);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    const uint r = tid >> 1u;
+    const uint c = (tid & 1u) * 32u;
+    const uint n_col = n0 + r;
+    const bool n_ok = n_col < p.N;
+    device const uint *wr_base = n_ok ? (W_q + exp_w_off + (size_t)n_col * KW + (c >> 3u)) : W_q;
+    device const bfloat *sc_base = n_ok ? (scales + exp_sb_off + (size_t)n_col * G) : scales;
+    device const bfloat *bi_base = n_ok ? (biases + exp_sb_off + (size_t)n_col * G) : biases;
+    threadgroup half4 *bd0 = (threadgroup half4 *)(Bs + r * BK + c);
+    threadgroup half4 *bd1 = (threadgroup half4 *)(Bs + BN * BK + r * BK + c);
+
+    if (n_ok) {
+        const uint4 wv = *((device const uint4 *)wr_base);
+        dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[0]), half(bi_base[0]), bd0);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint src_r = tg_src[r];
+    const bool a_ok = r < tile.row_count;
+    threadgroup half4 *ad = (threadgroup half4 *)(As + r * BK + c);
+
+    for (uint g = 0u; g < G; ++g) {
+        if (a_ok) {
+            const device bfloat4 *xs = (const device bfloat4 *)(X + (size_t)src_r * K + g * 64u + c);
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const bfloat4 tv = xs[v];
+                ad[v] = half4(half(tv[0]), half(tv[1]), half(tv[2]), half(tv[3]));
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) ad[v] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint gn = g + 1u;
+        if (gn < G) {
+            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+            if (n_ok) {
+                const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+            }
+        }
+        if (g & 1u) op.run(tA, tB1, acc);
+        else op.run(tA, tB0, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.out_is_f32 != 0u) {
+        device float *Yf = (device float *)Y_raw;
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);
+            const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
+            if (lr < tile.row_count && col < p.N) {
+                const uint dr = sorted_dst_rows[tile.row_start + lr];
+                Yf[(size_t)dr * p.N + col] = acc[i];
+            }
+        }
+    } else {
+        device bfloat *Yb = (device bfloat *)Y_raw;
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);
+            const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
+            if (lr < tile.row_count && col < p.N) {
+                const uint dr = sorted_dst_rows[tile.row_start + lr];
+                Yb[(size_t)dr * p.N + col] = bfloat(acc[i]);
+            }
+        }
+    }
+}
+
+kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
+    const device bfloat *X                  [[buffer(0)]],
+    const device uint *GW_q                 [[buffer(1)]],
+    const device bfloat *GS                 [[buffer(2)]],
+    const device bfloat *GB                 [[buffer(3)]],
+    const device uint *UW_q                 [[buffer(4)]],
+    const device bfloat *US                 [[buffer(5)]],
+    const device bfloat *UB                 [[buffer(6)]],
+    const device DmlxExpertTileMpp *tiles   [[buffer(7)]],
+    const device uint *sorted_src_rows      [[buffer(8)]],
+    const device uint *sorted_dst_rows      [[buffer(9)]],
+    device void *Y_raw                      [[buffer(10)]],
+    constant DmlxGatherGatedParamsMpp &p    [[buffer(11)]],
+    uint2 tgid                              [[threadgroup_position_in_grid]],
+    uint tid                                [[thread_index_in_threadgroup]]
+) {
+    if (tgid.y >= p.num_tiles) return;
+    const DmlxExpertTileMpp tile = tiles[tgid.y];
+    constexpr int BM = 64, BN = 32, BK = 64;
+    const uint n0 = tgid.x * (uint)BN;
+    if (n0 >= p.N || tile.row_count == 0u) return;
+
+    const uint K = p.K;
+    const uint G = K >> 6u;
+    const uint KW = K >> 3u;
+    const uint exp_rows = p.is_stacked_gu ? (2u * p.N) : p.N;
+    const size_t exp_w_off = (size_t)tile.expert_id * (size_t)exp_rows * KW;
+    const size_t exp_sb_off = (size_t)tile.expert_id * (size_t)exp_rows * G;
+
+    threadgroup half As[BM * BK];
+    threadgroup half Bs[4 * BN * BK];
+    threadgroup uint tg_src[BM];
+    if (tid < (uint)BM) {
+        tg_src[tid] = (tid < tile.row_count) ? sorted_src_rows[tile.row_start + tid] : 0u;
+    }
+
+    threadgroup half *bg0 = Bs + 0 * (BN * BK);
+    threadgroup half *bu0 = Bs + 1 * (BN * BK);
+    threadgroup half *bg1 = Bs + 2 * (BN * BK);
+    threadgroup half *bu1 = Bs + 3 * (BN * BK);
+
+    using Shape = dextents<int, 2>;
+    tensor<threadgroup half, Shape, tensor_inline> at(As, Shape(BK, BM), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> tg0(bg0, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> tu0(bu0, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> tg1(bg1, Shape(BK, BN), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> tu1(bu1, Shape(BK, BN), array<int, 2>{1, BK});
+    auto tA = at.template slice<BK, BM>(0, 0);
+    auto tBg0 = tg0.template slice<BK, BN>(0, 0);
+    auto tBu0 = tu0.template slice<BK, BN>(0, 0);
+    auto tBg1 = tg1.template slice<BK, BN>(0, 0);
+    auto tBu1 = tu1.template slice<BK, BN>(0, 0);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tBg0), float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tBu0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
+        acc_g[i] = 0.0f;
+        acc_u[i] = 0.0f;
+    }
+
+    const uint is_up = tid >> 6u;
+    const uint rem = tid & 63u;
+    const uint rb = rem >> 1u;
+    const uint cb = (rem & 1u) * 32u;
+    const uint n_col = n0 + rb;
+    const bool n_ok = n_col < p.N;
+    const uint row_in_exp = (is_up && p.is_stacked_gu) ? (p.N + n_col) : n_col;
+    const device uint *w_src = (is_up && !p.is_stacked_gu) ? UW_q : GW_q;
+    const device bfloat *s_src = (is_up && !p.is_stacked_gu) ? US : GS;
+    const device bfloat *b_src = (is_up && !p.is_stacked_gu) ? UB : GB;
+    device const uint *wr_base = n_ok ? (w_src + exp_w_off + (size_t)row_in_exp * KW + (cb >> 3u)) : GW_q;
+    device const bfloat *sc_base = n_ok ? (s_src + exp_sb_off + (size_t)row_in_exp * G) : GS;
+    device const bfloat *bi_base = n_ok ? (b_src + exp_sb_off + (size_t)row_in_exp * G) : GB;
+    threadgroup half4 *bd0 = (threadgroup half4 *)((is_up ? bu0 : bg0) + rb * BK + cb);
+    threadgroup half4 *bd1 = (threadgroup half4 *)((is_up ? bu1 : bg1) + rb * BK + cb);
+
+    if (n_ok) {
+        const uint4 wv = *((device const uint4 *)wr_base);
+        dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[0]), half(bi_base[0]), bd0);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint ra = tid >> 1u;
+    const uint ca = (tid & 1u) * 32u;
+    const uint src_r = tg_src[ra];
+    const bool a_ok = ra < tile.row_count;
+    threadgroup half4 *ad = (threadgroup half4 *)(As + ra * BK + ca);
+
+    for (uint g = 0u; g < G; ++g) {
+        if (a_ok) {
+            const device bfloat4 *xs = (const device bfloat4 *)(X + (size_t)src_r * K + g * 64u + ca);
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const bfloat4 tv = xs[v];
+                ad[v] = half4(half(tv[0]), half(tv[1]), half(tv[2]), half(tv[3]));
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) ad[v] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint gn = g + 1u;
+        if (gn < G) {
+            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+            if (n_ok) {
+                const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+            }
+        }
+        if (g & 1u) {
+            op.run(tA, tBg1, acc_g);
+            op.run(tA, tBu1, acc_u);
+        } else {
+            op.run(tA, tBg0, acc_g);
+            op.run(tA, tBu0, acc_u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const bool is_geglu = (p.act_kind != 0u);
+    if (p.out_is_f16 != 0u) {
+        device half *Yh = (device half *)Y_raw;
+        #pragma unroll
+        for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
+            if (!acc_g.is_valid_element(i)) continue;
+            auto idx = acc_g.get_multidimensional_index(i);
+            const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
+            if (lr < tile.row_count && col < p.N) {
+                const uint dr = sorted_dst_rows[tile.row_start + lr];
+                const float gv = acc_g[i];
+                const float act = is_geglu ? dmlx_mpp_gelu_tanh(gv) : (gv / (1.0f + exp(-gv)));
+                Yh[(size_t)dr * p.N + col] = half(act * acc_u[i]);
+            }
+        }
+    } else {
+        device bfloat *Yb = (device bfloat *)Y_raw;
+        #pragma unroll
+        for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
+            if (!acc_g.is_valid_element(i)) continue;
+            auto idx = acc_g.get_multidimensional_index(i);
+            const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
+            if (lr < tile.row_count && col < p.N) {
+                const uint dr = sorted_dst_rows[tile.row_start + lr];
+                const float gv = acc_g[i];
+                const float act = is_geglu ? dmlx_mpp_gelu_tanh(gv) : (gv / (1.0f + exp(-gv)));
+                Yb[(size_t)dr * p.N + col] = bfloat(act * acc_u[i]);
+            }
+        }
+    }
+}

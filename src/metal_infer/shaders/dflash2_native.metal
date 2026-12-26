@@ -4016,3 +4016,88 @@ kernel void dspine_table_score_q4(
     }
 }
 
+// ---------------------------------------------------------------------------
+// I5: GPU-Side Tap Gather & Embed Gather (eliminates host memcpy/dequant)
+// ---------------------------------------------------------------------------
+
+// Gathers k accepted tap rows on GPU: dst[r, c] = tap_src[acc_path[r], c].
+// Grid: ((row_elems/4 + 255)/256, k, 1), TG: (256, 1, 1)
+kernel void df2_gather_tap_rows(
+    const device bfloat16_t* tap_src [[buffer(0)]],
+    const device int* acc_path       [[buffer(1)]],
+    device bfloat16_t* dst           [[buffer(2)]],
+    constant uint* params            [[buffer(3)]], // [row_elems, k, tap_rows_total]
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    const uint row_elems = params[0];
+    const uint row_vecs = row_elems >> 2u;
+    const uint row = gid.y;
+    const uint vidx = gid.x;
+    if (row >= params[1] || vidx >= row_vecs) return;
+    const int src_row = acc_path[row];
+    if (src_row < 0 || uint(src_row) >= params[2]) return;
+    const device vec<bfloat16_t, 4>* src4 = (const device vec<bfloat16_t, 4>*)(tap_src + ulong(uint(src_row)) * ulong(row_elems));
+    device vec<bfloat16_t, 4>* dst4 = (device vec<bfloat16_t, 4>*)(dst + ulong(row) * ulong(row_elems));
+    dst4[vidx] = src4[vidx];
+}
+
+// Gathers [L, H] bf16 embeddings on GPU with optional scalar embed_scale.
+// Grid: ((H/4 + 255)/256, L, 1), TG: (256, 1, 1)
+kernel void df2_gather_embed_bf16(
+    const device bfloat16_t* embed_src [[buffer(0)]],
+    const device uint* block_ids       [[buffer(1)]],
+    device bfloat16_t* dst             [[buffer(2)]],
+    constant uint* params              [[buffer(3)]], // [H, L, vocab, scale_bits]
+    uint2 gid                          [[thread_position_in_grid]]
+) {
+    const uint H = params[0];
+    const uint H4 = H >> 2u;
+    const uint row = gid.y;
+    const uint vidx = gid.x;
+    if (row >= params[1] || vidx >= H4) return;
+    const uint tid = block_ids[row];
+    if (tid >= params[2]) return;
+    const float scale = as_type<float>(params[3]);
+    const device vec<bfloat16_t, 4>* src4 = (const device vec<bfloat16_t, 4>*)(embed_src + ulong(tid) * ulong(H));
+    device vec<bfloat16_t, 4>* dst4 = (device vec<bfloat16_t, 4>*)(dst + ulong(row) * ulong(H));
+    vec<bfloat16_t, 4> v = src4[vidx];
+    if (scale != 0.0f && scale != 1.0f) {
+        v = vec<bfloat16_t, 4>(float4(v) * scale);
+    }
+    dst4[vidx] = v;
+}
+
+// Gathers & dequantizes [L, H] embeddings directly from affine Q4_G64 lm_head on GPU.
+// Grid: ((H/8 + 255)/256, L, 1), TG: (256, 1, 1)
+kernel void df2_gather_embed_q4(
+    const device uint* w_q           [[buffer(0)]],
+    const device bfloat16_t* scales  [[buffer(1)]],
+    const device bfloat16_t* biases  [[buffer(2)]],
+    const device uint* block_ids     [[buffer(3)]],
+    device bfloat16_t* dst           [[buffer(4)]],
+    constant uint* params            [[buffer(5)]], // [H, L, vocab, scale_bits]
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    const uint H = params[0];
+    const uint words = H >> 3u;
+    const uint row = gid.y;
+    const uint wi = gid.x;
+    if (row >= params[1] || wi >= words) return;
+    const uint tid = block_ids[row];
+    if (tid >= params[2]) return;
+    const float raw_s = as_type<float>(params[3]);
+    const float esc = (raw_s == 0.0f) ? 1.0f : raw_s;
+    const uint g = wi >> 3u;
+    const uint groups = H >> 6u;
+    const float sc = float(scales[ulong(tid) * ulong(groups) + g]);
+    const float bi = float(biases[ulong(tid) * ulong(groups) + g]);
+    const uint w = w_q[ulong(tid) * ulong(words) + wi];
+    device bfloat16_t* out = dst + ulong(row) * ulong(H) + (wi << 3u);
+    #pragma unroll
+    for (uint nib = 0u; nib < 8u; ++nib) {
+        float v = fma(float((w >> (nib * 4u)) & 0xFu), sc, bi) * esc;
+        out[nib] = bfloat16_t(v);
+    }
+}
+
+

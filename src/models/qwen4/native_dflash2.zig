@@ -131,7 +131,7 @@ pub const Qwen4NativeDFlash2 = struct {
     eng: *df2_nv.DFlash2NativeEngine,
 
     // Weight storage (zero MLX)
-    embed_bf16_owned: ?[]u16 = null,
+    embed_bf16_owned: ?[]align(16384) u16 = null,
     fc: NativeQ4,
     hidden_norm_f32: Buf,
     norm_f32: Buf,
@@ -147,7 +147,7 @@ pub const Qwen4NativeDFlash2 = struct {
     ds_gate_bias_f32: Buf = .{},
     layers: [5]NativeDf2Layer,
 
-    // 5-layer BF16 KV ring buffers (slot 0) + lazy extra slots (1..3) for continuous batching
+    // 5-layer BF16 KV ring buffers (slot 0) + lazy extra slots (1..15) for continuous batching
     ring_k: [5]Buf,
     ring_v: [5]Buf,
     ring_fed: i64 = 0,
@@ -162,7 +162,14 @@ pub const Qwen4NativeDFlash2 = struct {
     last_q_raw: [32]f32 = .{0.0} ** 32,
     last_cap: [32]f32 = .{1.0} ** 32,
     last_draft_len: usize = 0,
-    extra_rings: [3]?Df2RingSlot = .{ null, null, null },
+    extra_rings: [15]?Df2RingSlot = .{null} ** 15,
+    // Single-CB deferred observe -> draft latch (slot 0): fuses round t's observe_decode
+    // with round t+1's draft_front_n inside ONE Metal CB when no bypass or reset intervenes.
+    pending_obs_tap: ?*const anyopaque = null,
+    pending_obs_rows: i32 = 0,
+    pending_obs_path: [32]i32 = .{0} ** 32,
+    pending_obs_len: usize = 0,
+    fused_obs_draft: bool = true,
 
     pub const Df2RingSlot = struct {
         ring_k: [5]Buf,
@@ -215,10 +222,13 @@ pub const Qwen4NativeDFlash2 = struct {
         backbone_weights: *const Qwen4NativeWeights,
         drafter_dir: []const u8,
     ) !*Qwen4NativeDFlash2 {
-        // Parallel-dequantize backbone embed_tokens to host BF16 for CPU-gathered DFlash2 block lookup.
+        // Parallel-dequantize backbone embed_tokens into 16 KiB-aligned unified memory
+        // so Metal wraps it zero-copy for GPU-side df2_gather_embed_bf16 with zero extra RAM.
         const vocab: usize = @intCast(backbone_weights.embed_tokens.n);
         const h: usize = @intCast(backbone_weights.embed_tokens.k);
-        const embed_bf16 = try allocator.alloc(u16, vocab * h);
+        const raw_elems = vocab * h;
+        const page_elems = (raw_elems + 8191) & ~@as(usize, 8191);
+        const embed_bf16 = try allocator.alignedAlloc(u16, .fromByteUnits(16384), page_elems);
         errdefer allocator.free(embed_bf16);
         {
             const n_workers: usize = 4;
@@ -552,11 +562,20 @@ pub const Qwen4NativeDFlash2 = struct {
             .subset_split = target.subset_split,
             .vocab_trail = target.vocab_trail,
             .use_subset = target.subset_split > 0,
+            .fused_obs_draft = blk_fod: {
+                if (is_dspine) break :blk_fod false;
+                if (std.c.getenv("DMLX_DF2_FUSED_OBS_DRAFT")) |raw| {
+                    break :blk_fod !std.mem.eql(u8, std.mem.span(raw), "0");
+                }
+                break :blk_fod true;
+            },
         };
         return self;
     }
 
     pub fn deinit(self: *Qwen4NativeDFlash2) void {
+        self.pending_obs_len = 0;
+        self.pending_obs_tap = null;
         df2_nv.dflash2_native_sync(self.eng);
         df2_nv.dflash2_native_destroy(self.eng);
         for (&self.extra_rings) |*er| {
@@ -682,6 +701,8 @@ pub const Qwen4NativeDFlash2 = struct {
     }
 
     pub fn reset(self: *Qwen4NativeDFlash2) void {
+        self.pending_obs_len = 0;
+        self.pending_obs_tap = null;
         df2_nv.dflash2_native_sync(self.eng);
         self.ring_fed = 0;
         self.ring_write = 0;
@@ -690,7 +711,99 @@ pub const Qwen4NativeDFlash2 = struct {
         self.last_draft_len = 0;
     }
 
+    pub fn flushPendingObserve(self: *Qwen4NativeDFlash2) void {
+        if (self.pending_obs_len == 0) return;
+        const tap = self.pending_obs_tap orelse {
+            self.pending_obs_len = 0;
+            return;
+        };
+        const len = self.pending_obs_len;
+        const rows = self.pending_obs_rows;
+        self.pending_obs_len = 0;
+        self.pending_obs_tap = null;
+        self.observeTap(tap, rows, self.pending_obs_path[0..len]) catch |err| {
+            std.log.warn("[dflash2] flushPendingObserve failed: {}", .{err});
+        };
+    }
+
+    /// Defers slot-0 tap observation so the next `draftTree*` fuses `observe -> draft`
+    /// inside ONE Metal command buffer. Safe because `sync()`, `reset()`, and bypass paths
+    /// flush before `tap_bf16` can be overwritten by the next verify pass.
+    pub fn observeTapDeferred(
+        self: *Qwen4NativeDFlash2,
+        tap_bf16: *const anyopaque,
+        tap_rows_total: i32,
+        accepted_path: []const i32,
+    ) !void {
+        if (accepted_path.len == 0) return;
+        if (!self.fused_obs_draft or accepted_path.len > self.pending_obs_path.len) {
+            self.flushPendingObserve();
+            return self.observeTap(tap_bf16, tap_rows_total, accepted_path);
+        }
+        self.flushPendingObserve();
+        self.pending_obs_tap = tap_bf16;
+        self.pending_obs_rows = tap_rows_total;
+        @memcpy(self.pending_obs_path[0..accepted_path.len], accepted_path);
+        self.pending_obs_len = accepted_path.len;
+    }
+
+    fn runDraftFrontMaybeFused(
+        self: *Qwen4NativeDFlash2,
+        block_ids: *const [16]u32,
+        v_split: i32,
+        eff_max_nodes: usize,
+        views: *const [5]df2_nv.DFlash2RingLayerView,
+        front: *df2_nv.DFlash2DraftFrontOut,
+    ) !void {
+        const rc = if (self.pending_obs_len > 0 and self.pending_obs_tap != null) blk_f: {
+            const obs_k: i32 = @intCast(self.pending_obs_len);
+            const obs_tap = self.pending_obs_tap.?;
+            const obs_rows = self.pending_obs_rows;
+            const obs_fed_start = self.ring_fed;
+            const obs_write_start = self.ring_write;
+            const next_fed = obs_fed_start + obs_k;
+            const next_ctx_len: i32 = @intCast(@min(next_fed, @as(i64, RING_CAPACITY)));
+            self.pending_obs_len = 0;
+            self.pending_obs_tap = null;
+            const r = df2_nv.dflash2_native_observe_and_draft_n(
+                self.eng,
+                obs_tap,
+                obs_rows,
+                &self.pending_obs_path,
+                obs_k,
+                obs_fed_start,
+                obs_write_start,
+                RING_CAPACITY,
+                block_ids,
+                @intCast(next_fed),
+                next_ctx_len,
+                RING_CAPACITY,
+                v_split,
+                @intCast(eff_max_nodes),
+                views,
+                front,
+            );
+            if (r == 0) {
+                self.ring_fed = next_fed;
+                self.ring_write = @mod(obs_write_start + obs_k, RING_CAPACITY);
+            }
+            break :blk_f r;
+        } else df2_nv.dflash2_native_draft_front_n(
+            self.eng,
+            block_ids,
+            @intCast(self.ring_fed),
+            @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY))),
+            RING_CAPACITY,
+            v_split,
+            @intCast(eff_max_nodes),
+            views,
+            front,
+        );
+        if (rc != 0) return error.DFlash2DraftFailed;
+    }
+
     pub fn sync(self: *Qwen4NativeDFlash2) void {
+        self.flushPendingObserve();
         df2_nv.dflash2_native_sync(self.eng);
     }
 
@@ -707,6 +820,7 @@ pub const Qwen4NativeDFlash2 = struct {
     }
 
     pub fn advanceSkipped(self: *Qwen4NativeDFlash2, n: usize) void {
+        self.flushPendingObserve();
         const k: i64 = @intCast(n);
         self.ring_fed += k;
         self.ring_write = @intCast(@mod(@as(i64, self.ring_write) + k, RING_CAPACITY));
@@ -747,6 +861,7 @@ pub const Qwen4NativeDFlash2 = struct {
         count: usize,
     ) !void {
         if (count == 0) return;
+        self.flushPendingObserve();
         const views = self.ringViews();
         const k: i32 = @intCast(count);
         const rc = df2_nv.dflash2_native_observe_prefill(
@@ -846,18 +961,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const p_u: usize = self.cfg.block_size - 1;
         const eff_max_nodes: usize = @min(max_nodes, p_u);
         var front: df2_nv.DFlash2DraftFrontOut = undefined;
-        const rc = df2_nv.dflash2_native_draft_front_n(
-            self.eng,
-            &block_ids,
-            @intCast(self.ring_fed),
-            ctx_len,
-            RING_CAPACITY,
-            v_split,
-            @intCast(eff_max_nodes),
-            &views,
-            &front,
-        );
-        if (rc != 0) return error.DFlash2DraftFailed;
+        try self.runDraftFrontMaybeFused(&block_ids, v_split, eff_max_nodes, &views, &front);
 
         const k_u: usize = self.cfg.selector_top_k;
         const r_u: usize = self.cfg.selector_rank;
@@ -978,18 +1082,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const p_u: usize = self.cfg.block_size - 1;
         const eff_max_nodes: usize = @min(max_nodes, p_u);
         var front: df2_nv.DFlash2DraftFrontOut = undefined;
-        const rc = df2_nv.dflash2_native_draft_front_n(
-            self.eng,
-            &block_ids,
-            @intCast(self.ring_fed),
-            ctx_len,
-            RING_CAPACITY,
-            v_split,
-            @intCast(eff_max_nodes),
-            &views,
-            &front,
-        );
-        if (rc != 0) return error.DFlash2DraftFailed;
+        try self.runDraftFrontMaybeFused(&block_ids, v_split, eff_max_nodes, &views, &front);
 
         const k_u: usize = self.cfg.selector_top_k;
         const r_u: usize = self.cfg.selector_rank;
@@ -1177,7 +1270,8 @@ pub const Qwen4NativeDFlash2 = struct {
         out_lens: []usize,
     ) !void {
         const B = active_slots.len;
-        if (B == 0 or B > 4) return error.InvalidBatchSize;
+        if (B == 0 or B > 16) return error.InvalidBatchSize;
+        self.flushPendingObserve();
         if (self.is_dspine) {
             const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
             for (0..B) |i| {
@@ -1228,10 +1322,10 @@ pub const Qwen4NativeDFlash2 = struct {
             return;
         }
 
-        var block_ids: [4][16]u32 = undefined;
-        var views: [4][5]df2_nv.DFlash2RingLayerView = undefined;
-        var fronts: [4]df2_nv.DFlash2DraftFrontOut = undefined;
-        var dslots: [4]df2_nv.DFlash2DraftSlot = undefined;
+        var block_ids: [16][16]u32 = undefined;
+        var views: [16][5]df2_nv.DFlash2RingLayerView = undefined;
+        var fronts: [16]df2_nv.DFlash2DraftFrontOut = undefined;
+        var dslots: [16]df2_nv.DFlash2DraftSlot = undefined;
         var all_subset = self.subset_split > 0;
 
         for (0..B) |i| {
@@ -1338,6 +1432,7 @@ pub const Qwen4NativeDFlash2 = struct {
         out_pars: *[2][7]i32,
         out_lens: *[2]usize,
     ) !void {
+        self.flushPendingObserve();
         const p_u: usize = self.cfg.block_size - 1;
         const min_per: usize = if (total_budget >= 4) 2 else 1;
         const max_per: usize = @min(p_u, @min(if (total_budget <= 6) @as(usize, 4) else @as(usize, 7), total_budget - min_per));
@@ -1549,9 +1644,10 @@ pub const Qwen4NativeDFlash2 = struct {
         acc_lens: []const usize,
     ) !void {
         const B = active_slots.len;
-        if (B == 0 or B > 4) return;
-        var views: [4][5]df2_nv.DFlash2RingLayerView = undefined;
-        var oslots: [4]df2_nv.DFlash2ObserveSlot = undefined;
+        if (B == 0 or B > 16) return;
+        self.flushPendingObserve();
+        var views: [16][5]df2_nv.DFlash2RingLayerView = undefined;
+        var oslots: [16]df2_nv.DFlash2ObserveSlot = undefined;
         for (0..B) |i| {
             const slot = active_slots[i];
             const k: i32 = @intCast(acc_lens[i]);

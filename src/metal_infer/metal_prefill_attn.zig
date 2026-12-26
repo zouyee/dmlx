@@ -8,6 +8,256 @@
 
 const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
+const shim = @import("metal_shim.zig");
+const shaders = @import("shaders.zig");
+
+const LOG2E: f32 = 1.4426950408889634;
+
+const DmlxPrefillAttnParams = extern struct {
+    S: u32,
+    old_kv_len: u32,
+    kv_cap: u32,
+    prefix_len: u32,
+    prefix_cap: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    gqa_ratio: u32,
+    sliding_window: u32,
+    gate_row_stride: u32,
+    gate_head_stride: u32,
+    gate_head_offset: u32,
+    scale_log2: f32,
+    has_bidir: u32,
+};
+
+pub const DmlxPrefillAttnImpl = struct {
+    dev: ?*anyopaque = null,
+    queue: ?*anyopaque = null,
+    pso: [2][3][2][2]?*anyopaque = .{.{.{.{ null, null }} ** 2} ** 3} ** 2,
+
+    fn deinit(self: *DmlxPrefillAttnImpl) void {
+        for (0..2) |qi| {
+            for (0..3) |hi| {
+                for (0..2) |oi| {
+                    for (0..2) |gi| {
+                        shim.release(&self.pso[qi][hi][oi][gi]);
+                    }
+                }
+            }
+        }
+        shim.release(&self.queue);
+        shim.release(&self.dev);
+    }
+};
+
+const k_prefill_attn_names = [2][3][2][2][*:0]const u8{
+    .{
+        .{
+            .{ "dmlx_prefill_attn_hd128_bf16", "dmlx_prefill_attn_hd128_bf16_gate" },
+            .{ "dmlx_prefill_attn_hd128_f16", "dmlx_prefill_attn_hd128_f16_gate" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_hd256_bf16", "dmlx_prefill_attn_hd256_bf16_gate" },
+            .{ "dmlx_prefill_attn_hd256_f16", "dmlx_prefill_attn_hd256_f16_gate" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_hd512_bf16", "dmlx_prefill_attn_hd512_bf16_gate" },
+            .{ "dmlx_prefill_attn_hd512_f16", "dmlx_prefill_attn_hd512_f16_gate" },
+        },
+    },
+    .{
+        .{
+            .{ "dmlx_prefill_attn_hd128_bf16_q8", "dmlx_prefill_attn_hd128_bf16_gate_q8" },
+            .{ "dmlx_prefill_attn_hd128_f16_q8", "dmlx_prefill_attn_hd128_f16_gate_q8" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_hd256_bf16_q8", "dmlx_prefill_attn_hd256_bf16_gate_q8" },
+            .{ "dmlx_prefill_attn_hd256_f16_q8", "dmlx_prefill_attn_hd256_f16_gate_q8" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_hd512_bf16_q8", "dmlx_prefill_attn_hd512_bf16_gate_q8" },
+            .{ "dmlx_prefill_attn_hd512_f16_q8", "dmlx_prefill_attn_hd512_f16_gate_q8" },
+        },
+    },
+};
+
+fn createPrefillAttnImpl(borrowed_dev: ?*anyopaque, borrowed_queue: ?*anyopaque) ?*DmlxPrefillAttnImpl {
+    const raw_dev = borrowed_dev orelse return null;
+    const raw_queue = borrowed_queue orelse return null;
+    const lib = shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_prefill_attn(), false, true, 3, 1, "metal_prefill_attn") orelse return null;
+    defer shim.c_api.dmlx_mtl_release(lib);
+
+    const a = std.heap.c_allocator.create(DmlxPrefillAttnImpl) catch return null;
+    a.* = .{
+        .dev = shim.retain(raw_dev),
+        .queue = shim.retain(raw_queue),
+    };
+    for (0..2) |qi| {
+        for (0..3) |hi| {
+            for (0..2) |oi| {
+                for (0..2) |gi| {
+                    const pso = shim.makePso(raw_dev, lib, k_prefill_attn_names[qi][hi][oi][gi], "metal_prefill_attn") orelse {
+                        a.deinit();
+                        std.heap.c_allocator.destroy(a);
+                        return null;
+                    };
+                    a.pso[qi][hi][oi][gi] = pso;
+                }
+            }
+        }
+    }
+    return a;
+}
+
+pub export fn dmlx_prefill_attn_create(rt: ?*rt_mod.c_api.DmlxMetalRuntime) callconv(.c) ?*c_api.DmlxPrefillAttn {
+    const r = rt orelse return null;
+    const a = createPrefillAttnImpl(rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r)) orelse return null;
+    return @ptrCast(a);
+}
+
+pub export fn dmlx_prefill_attn_create_with_device(mtl_dev: ?*anyopaque, mtl_queue: ?*anyopaque) callconv(.c) ?*c_api.DmlxPrefillAttn {
+    const a = createPrefillAttnImpl(mtl_dev, mtl_queue) orelse return null;
+    return @ptrCast(a);
+}
+
+pub export fn dmlx_prefill_attn_destroy(a_opt: ?*c_api.DmlxPrefillAttn) callconv(.c) void {
+    const raw = a_opt orelse return;
+    const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(raw));
+    a.deinit();
+    std.heap.c_allocator.destroy(a);
+}
+
+pub export fn dmlx_prefill_attn_encode(
+    a_opt: ?*c_api.DmlxPrefillAttn,
+    mtl_compute_enc: ?*anyopaque,
+    d_opt: ?*const c_api.DmlxPrefillAttnDesc,
+) callconv(.c) c_int {
+    const raw = a_opt orelse return -1;
+    const enc = mtl_compute_enc orelse return -1;
+    const d = d_opt orelse return -1;
+    const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(raw));
+
+    if (d.q_buf == null or d.k_slab == null or d.v_slab == null or d.out_buf == null) return -1;
+    if (d.S == 0 or d.n_heads == 0 or d.n_kv_heads == 0) return -2;
+    if (d.n_heads % d.n_kv_heads != 0) return -2;
+    const gqa_ratio = d.n_heads / d.n_kv_heads;
+    if (gqa_ratio == 0 or gqa_ratio > 32) return -2;
+
+    if (d.prefix_len > 0) {
+        if (d.prefix_k_slab == null or d.prefix_v_slab == null) return -2;
+        if (d.prefix_cap < d.prefix_len) return -2;
+    }
+    const total_kv_needed: u64 = @as(u64, d.old_kv_len) + @as(u64, d.S);
+    const total_kv_cap: u64 = @as(u64, d.kv_cap) + @as(u64, d.prefix_len);
+    if (d.sliding_window > 0 and d.prefix_len == 0) {
+        if (d.kv_cap < d.sliding_window) return -2;
+    } else if (total_kv_needed > total_kv_cap) {
+        return -2;
+    }
+    if (d.gate_buf != null) {
+        if ((d.S > 1 and d.gate_row_stride == 0) or (d.n_heads > 1 and d.gate_head_stride == 0)) return -2;
+    }
+
+    const hd_idx: usize = switch (d.head_dim) {
+        128 => 0,
+        256 => 1,
+        512 => 2,
+        else => return -2,
+    };
+    const kv_q8_idx: usize = if (d.kv_is_q8 != 0) 1 else 0;
+    if (kv_q8_idx != 0) {
+        if (d.k_meta == null or d.v_meta == null) return -2;
+        if (d.prefix_len > 0 and (d.prefix_k_meta == null or d.prefix_v_meta == null)) return -2;
+    }
+    const out_idx: usize = if (d.out_is_f16 != 0) 1 else 0;
+    const gate_idx: usize = if (d.gate_buf != null) 1 else 0;
+    const pso = a.pso[kv_q8_idx][hd_idx][out_idx][gate_idx] orelse return -1;
+
+    const pk = if (d.prefix_len > 0) d.prefix_k_slab else d.k_slab;
+    const pk_off = if (d.prefix_len > 0) d.prefix_k_off else d.k_off;
+    const pv = if (d.prefix_len > 0) d.prefix_v_slab else d.v_slab;
+    const pv_off = if (d.prefix_len > 0) d.prefix_v_off else d.v_off;
+    const km = if (kv_q8_idx != 0 and d.k_meta != null) d.k_meta else d.k_slab;
+    const km_off = if (kv_q8_idx != 0 and d.k_meta != null) d.k_meta_off else d.k_off;
+    const vm = if (kv_q8_idx != 0 and d.v_meta != null) d.v_meta else d.v_slab;
+    const vm_off = if (kv_q8_idx != 0 and d.v_meta != null) d.v_meta_off else d.v_off;
+    const pkm = if (kv_q8_idx != 0 and d.prefix_len > 0 and d.prefix_k_meta != null) d.prefix_k_meta else km;
+    const pkm_off = if (kv_q8_idx != 0 and d.prefix_len > 0 and d.prefix_k_meta != null) d.prefix_k_meta_off else km_off;
+    const pvm = if (kv_q8_idx != 0 and d.prefix_len > 0 and d.prefix_v_meta != null) d.prefix_v_meta else vm;
+    const pvm_off = if (kv_q8_idx != 0 and d.prefix_len > 0 and d.prefix_v_meta != null) d.prefix_v_meta_off else vm_off;
+    const gb = if (d.gate_buf != null) d.gate_buf else d.q_buf;
+    const gb_off = if (d.gate_buf != null) d.gate_off else d.q_off;
+    const bidir = if (d.bidir_group_ids != null) d.bidir_group_ids else d.q_buf;
+    const bidir_off = if (d.bidir_group_ids != null) d.bidir_group_ids_off else d.q_off;
+
+    const eff_scale: f32 = if (d.attn_scale > 0.0) d.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(d.head_dim))));
+    const prm = DmlxPrefillAttnParams{
+        .S = d.S,
+        .old_kv_len = d.old_kv_len,
+        .kv_cap = d.kv_cap,
+        .prefix_len = d.prefix_len,
+        .prefix_cap = if (d.prefix_len > 0) d.prefix_cap else d.kv_cap,
+        .n_heads = d.n_heads,
+        .n_kv_heads = d.n_kv_heads,
+        .gqa_ratio = gqa_ratio,
+        .sliding_window = d.sliding_window,
+        .gate_row_stride = d.gate_row_stride,
+        .gate_head_stride = d.gate_head_stride,
+        .gate_head_offset = d.gate_head_offset,
+        .scale_log2 = eff_scale * LOG2E,
+        .has_bidir = if (d.bidir_group_ids != null) 1 else 0,
+    };
+
+    var disp = shim.Dispatch{ .pso = pso };
+    disp.setBuf(0, d.q_buf, d.q_off);
+    disp.setBuf(1, d.k_slab, d.k_off);
+    disp.setBuf(2, d.v_slab, d.v_off);
+    disp.setBuf(3, pk, pk_off);
+    disp.setBuf(4, pv, pv_off);
+    disp.setBuf(5, gb, gb_off);
+    disp.setBuf(6, d.out_buf, d.out_off);
+    disp.setBytes(7, &prm);
+    disp.setBuf(8, bidir, bidir_off);
+    disp.setBuf(9, km, km_off);
+    disp.setBuf(10, vm, vm_off);
+    disp.setBuf(11, pkm, pkm_off);
+    disp.setBuf(12, pvm, pvm_off);
+
+    if (hd_idx == 2) {
+        const heads_per_tg: u32 = @min(gqa_ratio, 4);
+        const head_groups = (gqa_ratio + 3) / 4;
+        disp.grid = .{ d.n_kv_heads * head_groups, (d.S + 7) / 8, 1 };
+        disp.tg = .{ heads_per_tg * 2 * 32, 1, 1 };
+    } else {
+        const sg_per_tg: u32 = @min(gqa_ratio, 8);
+        const sg_groups = (gqa_ratio + 7) / 8;
+        disp.grid = .{ d.n_kv_heads * sg_groups, (d.S + 7) / 8, 1 };
+        disp.tg = .{ sg_per_tg * 32, 1, 1 };
+    }
+    shim.dispatch(enc, &disp);
+    return 0;
+}
+
+pub export fn dmlx_prefill_attn_run(
+    a_opt: ?*c_api.DmlxPrefillAttn,
+    desc: ?*const c_api.DmlxPrefillAttnDesc,
+) callconv(.c) c_int {
+    const raw = a_opt orelse return -1;
+    const d = desc orelse return -1;
+    const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(raw));
+    const cb = shim.c_api.dmlx_mtl_cmdbuf_create(a.queue, 1) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(cb);
+    const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(enc);
+    const rc = dmlx_prefill_attn_encode(raw, enc, d);
+    shim.c_api.dmlx_mtl_enc_end(enc);
+    if (rc != 0) return rc;
+    shim.c_api.dmlx_mtl_cmdbuf_commit(cb);
+    shim.c_api.dmlx_mtl_cmdbuf_wait(cb);
+    return if (shim.c_api.dmlx_mtl_cmdbuf_has_error(cb) != 0) -3 else 0;
+}
+
+const self_mod = @This();
 
 pub const c_api = struct {
     pub const DmlxPrefillAttn = opaque {};
@@ -58,9 +308,9 @@ pub const c_api = struct {
         prefix_v_meta_off: usize = 0,
     };
 
-    pub extern "c" fn dmlx_prefill_attn_create(rt: *rt_mod.c_api.DmlxMetalRuntime) ?*DmlxPrefillAttn;
-    pub extern "c" fn dmlx_prefill_attn_destroy(a: *DmlxPrefillAttn) void;
-    pub extern "c" fn dmlx_prefill_attn_run(a: *DmlxPrefillAttn, desc: *const DmlxPrefillAttnDesc) c_int;
+    pub const dmlx_prefill_attn_create = self_mod.dmlx_prefill_attn_create;
+    pub const dmlx_prefill_attn_destroy = self_mod.dmlx_prefill_attn_destroy;
+    pub const dmlx_prefill_attn_run = self_mod.dmlx_prefill_attn_run;
 };
 
 pub const PrefillAttn = struct {

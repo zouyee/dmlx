@@ -51,7 +51,7 @@ fn walkTreeUp(row_parent: []const i32, row: usize, steps: usize) i32 {
 
 fn buildHeavyLightDfsTape(row_parent: []const i32, out_tape: []i32) usize {
     const n = row_parent.len;
-    var sub_sz: [16]u8 = .{1} ** 16;
+    var sub_sz: [32]u8 = .{1} ** 32;
     var i: usize = n;
     while (i > 0) {
         i -= 1;
@@ -59,10 +59,10 @@ fn buildHeavyLightDfsTape(row_parent: []const i32, out_tape: []i32) usize {
         if (p >= 0) sub_sz[@intCast(p)] += sub_sz[i];
     }
     const Rec = struct {
-        fn emit(u: usize, rp: []const i32, sz: *const [16]u8, tape: []i32, len: *usize) void {
+        fn emit(u: usize, rp: []const i32, sz: *const [32]u8, tape: []i32, len: *usize) void {
             tape[len.*] = @intCast(u);
             len.* += 1;
-            var kids: [16]usize = undefined;
+            var kids: [32]usize = undefined;
             var nk: usize = 0;
             for (0..rp.len) |v| {
                 if (rp[v] == @as(i32, @intCast(u))) {
@@ -136,7 +136,7 @@ pub const Qwen4NativeRunner = struct {
     pending_prefix_last_hidden: [2048]u16 = .{0} ** 2048,
     spec: native_spec.NativeSpecPlanner,
     kv_quant_bits: u8 = 8,
-    extra_slots: [3]?ExtraSlot = .{ null, null, null },
+    extra_slots: [15]?ExtraSlot = .{null} ** 15,
 
     pub const ExtraSlot = struct {
         states: Qwen4NativeStates,
@@ -213,7 +213,7 @@ pub const Qwen4NativeRunner = struct {
         self.ane_out = null;
         self.ane_sh = null;
         self.ane_inited = false;
-        self.extra_slots = .{ null, null, null };
+        self.extra_slots = .{null} ** 15;
         self.configureKvQuant(self.kv_quant_bits);
         self.ensureAne();
 
@@ -336,7 +336,7 @@ pub const Qwen4NativeRunner = struct {
         if (!self.pending_prefix_save) return;
         self.pending_prefix_save = false;
         if (self.active_tokens.items.len < 8) return;
-        if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
+        if (self.df2) |d| d.sync();
         self.prefix_store.save(
             self.active_tokens.items,
             &self.states,
@@ -355,7 +355,7 @@ pub const Qwen4NativeRunner = struct {
     pub fn reset(self: *Qwen4NativeRunner) !void {
         self.flushPendingPrefixSave();
         qwen4_nv.qwen4_native_sync(self.eng);
-        if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
+        if (self.df2) |d| d.sync();
         if (self.active_tokens.items.len >= 32) {
             self.prefix_store.save(
                 self.active_tokens.items,
@@ -678,7 +678,7 @@ pub const Qwen4NativeRunner = struct {
             }
 
             if (is_sys_cp) {
-                if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
+                if (self.df2) |d| d.sync();
                 self.prefix_store.save(
                     tokens[0..sys_checkpoint],
                     &self.states,
@@ -783,15 +783,13 @@ pub const Qwen4NativeRunner = struct {
         const use_reject: bool = (sample_params != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null);
         var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
         var has_reject_rows = false;
-        var draft_toks: [15]u32 = undefined;
-        var draft_pars: [15]i32 = undefined;
-        var n_draft: usize = self.spec.queryWideBypass(
+        var draft_toks: [31]u32 = undefined;
+        var draft_pars: [31]i32 = undefined;
+        var n_draft: usize = self.spec.queryAdaptiveWideBypass(
             &draft_toks,
             &draft_pars,
             out_tokens.len,
-            native_spec.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
-            native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
-            native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+            sample_params == null,
         );
         const used_bypass = (n_draft > 0);
 
@@ -857,11 +855,13 @@ pub const Qwen4NativeRunner = struct {
             return 1;
         }
 
-        // Verify tree: [anchor, draft_0, ..., draft_{n_draft-1}], total L <= 16 (W=16 for long DualSam copies, L <= 8 for DFlash2).
-        const L: usize = @min(1 + n_draft, @min(@as(usize, 16), out_tokens.len));
-        var verify_ids: [16]u32 = undefined;
-        var row_parent: [16]i32 = undefined;
-        var depth: [16]i32 = undefined;
+        // Verify tree: [anchor, draft_0, ..., draft_{n_draft-1}], total L <= 32
+        // (W=32 for sustained DualSam copies, W=16 for medium copies, L <= 8 for DFlash2).
+        const max_l: usize = if (sample_params == null) 32 else 16;
+        const L: usize = @min(1 + n_draft, @min(max_l, out_tokens.len));
+        var verify_ids: [32]u32 = undefined;
+        var row_parent: [32]i32 = undefined;
+        var depth: [32]i32 = undefined;
         verify_ids[0] = anchor_tok;
         row_parent[0] = -1;
         depth[0] = 0;
@@ -888,7 +888,7 @@ pub const Qwen4NativeRunner = struct {
                 const r = pctx.runner;
                 const len = pctx.ids.len;
                 const n_h = r.weights.ple.table_store.heads.len;
-                var ple_rows_buf: [16 * 16]i64 = undefined;
+                var ple_rows_buf: [32 * 16]i64 = undefined;
                 pctx.hist.hashTokensTree(
                     pctx.ids,
                     pctx.rp,
@@ -922,9 +922,9 @@ pub const Qwen4NativeRunner = struct {
         };
         const nh = self.weights.ple.table_store.heads.len;
 
-        var conv_anc: [16 * 4]i32 = undefined;
+        var conv_anc: [32 * 4]i32 = undefined;
         var dfs_tape: [64]i32 = undefined;
-        var positions: [16]i32 = undefined;
+        var positions: [32]i32 = undefined;
         const dfs_len = buildHeavyLightDfsTape(row_parent[0..L], &dfs_tape);
         const start_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
         for (0..L) |r| {
@@ -970,9 +970,9 @@ pub const Qwen4NativeRunner = struct {
             return error.Qwen4NativeVerifyFailed;
         }
 
-        var pred_ids: [16]i32 = undefined;
+        var pred_ids: [32]i32 = undefined;
         if (sample_params) |p| {
-            var pos_u32: [16]u32 = undefined;
+            var pos_u32: [32]u32 = undefined;
             for (0..L) |r| pos_u32[r] = @intCast(@max(positions[r], 0));
             const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 64) @intCast(p.top_k) else 64;
             const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
@@ -999,8 +999,8 @@ pub const Qwen4NativeRunner = struct {
         }
 
         // Lossless acceptance walk along the verified branching tree (greedy or exact sampled).
-        var accepted_path: [16]i32 = undefined;
-        var accepted_in_toks: [16]u32 = undefined;
+        var accepted_path: [32]i32 = undefined;
+        var accepted_in_toks: [32]u32 = undefined;
         var acc_len: usize = 0;
         if (vout.gpu_committed != 0 and vout.acc_len >= 1) {
             acc_len = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
@@ -1038,14 +1038,14 @@ pub const Qwen4NativeRunner = struct {
             }
         }
 
-        // Kick async DFlash2 tap observe immediately so df2->queue overlaps with
-        // CPU PLE/QSA bookkeeping (and commit_tree when not GPU-chained).
+        // Defer slot-0 DFlash2 tap observe so the next DFlash2 round executes
+        // observe -> barrier -> draft in ONE Metal CB (zero inter-CB bubble).
         if (self.df2) |df2| {
             if (!used_bypass) {
                 df2.observeVerifyTree(sample_params != null, verify_ids[0..L], row_parent[0..L], pred_ids[0..L]);
             }
             if (vout.tap_bf16) |tap_ptr| {
-                try df2.observeTap(tap_ptr, @intCast(L), accepted_path[0..acc_len]);
+                try df2.observeTapDeferred(tap_ptr, @intCast(L), accepted_path[0..acc_len]);
             }
         }
 
@@ -1066,7 +1066,7 @@ pub const Qwen4NativeRunner = struct {
         }
 
         // Advance PLE history for accepted input tokens along the winning path.
-        var acc_rows: [16 * 16]i64 = undefined;
+        var acc_rows: [32 * 16]i64 = undefined;
         self.states.ple.history.hashTokens(
             accepted_in_toks[0..acc_len],
             &self.weights.ple.table_store.mults,
@@ -1094,6 +1094,7 @@ pub const Qwen4NativeRunner = struct {
     }
 
     fn ensureExtraSlot(self: *Qwen4NativeRunner, slot: usize) !*ExtraSlot {
+        if (slot == 0 or slot > self.extra_slots.len) return error.InvalidBatchSlot;
         const idx = slot - 1;
         if (self.extra_slots[idx] == null) {
             self.extra_slots[idx] = try ExtraSlot.init(self.allocator, &self.rt, &self.weights.cfg, self.max_draft_nodes);
@@ -1292,7 +1293,194 @@ pub const Qwen4NativeRunner = struct {
         return out_id;
     }
 
-    /// Weight-shared batched short prefill for 1..4 slots (each <= 64 tok, total <= 256).
+    /// Incremental chunked prefill for continuous-batching interleaving (slots 0..15).
+    /// Advances at most `max_chunk_tokens` tokens of `full_prompt` starting at `offset`
+    /// so in-flight decode slots can run between chunks without multi-second ITL stalls.
+    pub fn prefillSlotChunk(
+        self: *Qwen4NativeRunner,
+        slot: usize,
+        full_prompt: []const u32,
+        offset: usize,
+        max_chunk_tokens: usize,
+        out_consumed: *usize,
+        out_first_token: *u32,
+    ) !bool {
+        if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
+        if (slot > self.extra_slots.len) return error.InvalidBatchSlot;
+        self.flushPendingPrefixSave();
+
+        qwen4_nv.qwen4_native_sync(self.eng);
+        const st = try self.slotStates(slot);
+        const sp = try self.slotSpec(slot);
+
+        var cur_off = offset;
+        if (offset == 0) {
+            if (self.df2) |d| try d.resetSlot(slot);
+            sp.reset();
+            if (slot == 0) {
+                self.pending_reset = false;
+                self.active_tokens.clearRetainingCapacity();
+                self.qsa_pending_len = .{0} ** 16;
+                self.qsa_n_complete = .{0} ** 16;
+            }
+            if (self.prefix_store.findBestMatch(full_prompt, self.df2 != null, true, false)) |snap| {
+                try prefix_mod.NativePrefixStore.restore(
+                    snap,
+                    st,
+                    self.eng,
+                    if (slot == 0) &self.qsa_pending else null,
+                    if (slot == 0) &self.qsa_pending_len else null,
+                    if (slot == 0) &self.qsa_n_complete else null,
+                    self.df2,
+                    slot,
+                );
+                cur_off = snap.tokens.len;
+                if (slot == 0) {
+                    try self.active_tokens.appendSlice(self.allocator, snap.tokens);
+                }
+                if (cur_off >= full_prompt.len) {
+                    const out_id = snap.first_token_id;
+                    sp.recordPrompt(full_prompt, out_id);
+                    out_consumed.* = full_prompt.len;
+                    out_first_token.* = out_id;
+                    return true;
+                }
+            } else {
+                try st.resetAsync();
+                self.rt.waitPendingClears();
+            }
+            try self.ensureTailCapsSynced(st, @intCast(full_prompt.len - cur_off));
+        } else {
+            self.rt.waitPendingClears();
+        }
+
+        const h: usize = @intCast(self.weights.cfg.hidden_size);
+        const n_gdn = st.gdn.len;
+        const n_full = st.full.len;
+        const btopk: i32 = @intCast(@max(
+            @as(usize, 64),
+            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
+        ));
+        const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
+        const chunk_cap = @min(@max(max_chunk_tokens, 1), @min(moe_chunk, MAX_CHUNK_DENSE));
+        const chunk_len = @min(chunk_cap, full_prompt.len - cur_off);
+        const chunk = full_prompt[cur_off .. cur_off + chunk_len];
+        const is_last = (cur_off + chunk_len == full_prompt.len);
+
+        try self.ensureTailCapsSynced(st, @intCast(chunk_len));
+        try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
+
+        const ChunkPleCtx = struct {
+            runner: *Qwen4NativeRunner,
+            chunk_ids: []const u32,
+            next_hist: ple_mod.PleHistory,
+            fn run(ctx_raw: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
+                const pctx: *@This() = @ptrCast(@alignCast(ctx_raw orelse return -1));
+                const r = pctx.runner;
+                const c_len = pctx.chunk_ids.len;
+                const nh = r.weights.ple.table_store.heads.len;
+                const rows = r.allocator.alloc(i64, c_len * nh) catch return -1;
+                defer r.allocator.free(rows);
+                var tmp_hist = pctx.next_hist;
+                tmp_hist.hashTokens(
+                    pctx.chunk_ids,
+                    &r.weights.ple.table_store.mults,
+                    r.weights.ple.table_store.primes,
+                    r.weights.ple.table_store.heads_per_ngram,
+                    rows,
+                );
+                pctx.next_hist = tmp_hist;
+                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
+                const hidden: usize = @intCast(r.weights.cfg.hidden_size);
+                if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(rows, c_len, emb_dst[0 .. c_len * hidden])) return -1;
+                const anc_dst = ple_anc_out orelse return -1;
+                for (0..c_len) |ri| {
+                    for (0..4) |j| {
+                        const dist: i32 = @intCast((3 - j) * 3);
+                        anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + @as(i32, @intCast(ri)) - dist);
+                    }
+                }
+                return 0;
+            }
+        };
+        var ple_cb_ctx = ChunkPleCtx{
+            .runner = self,
+            .chunk_ids = chunk,
+            .next_hist = st.ple.history,
+        };
+
+        var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        const start_pos: i32 = if (n_full > 0) st.full[0].offset else 0;
+        for (0..n_gdn) |gi| gdn_views[gi] = st.gdn[gi].toView();
+        for (0..n_full) |fi| full_views[fi] = st.full[fi].toView(if (slot == 0) self.qsa_n_complete[fi] else 0, btopk);
+
+        const tail_window_start: usize = full_prompt.len -| Qwen4NativeDFlash2.ring_capacity;
+        const want_taps = (self.df2 != null) and (cur_off + chunk_len > tail_window_start);
+        const pinp: qwen4_nv.Qwen4PrefillInputs = .{
+            .embed_bf16 = self.embed_scratch.ptr,
+            .ple_emb_bf16 = null,
+            .ple_anc = null,
+            .ple_prep_cb = &ChunkPleCtx.run,
+            .ple_prep_ctx = &ple_cb_ctx,
+            .ple_conv_state_ptr = st.ple.conv_state.ptr(),
+            .ple_conv_nbytes = st.ple.conv_state.nbytes(),
+            .S = @intCast(chunk_len),
+            .start_pos = start_pos,
+            .compute_logits = if (is_last) 2 else 0,
+            .capture_taps = if (want_taps) 1 else 0,
+            .mrope_cos_sin = null,
+            .gdn_states = &gdn_views,
+            .full_states = &full_views,
+        };
+        if (self.df2) |df2| df2.sync();
+        var pout: qwen4_nv.Qwen4PrefillOutputs = std.mem.zeroes(qwen4_nv.Qwen4PrefillOutputs);
+        if (qwen4_nv.qwen4_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
+            return error.Qwen4NativePrefillFailed;
+        }
+        st.ple.history = ple_cb_ctx.next_hist;
+
+        if (self.df2) |df2| {
+            if (want_taps) {
+                if (pout.tap_bf16) |tap_ptr| {
+                    var obs_off: usize = 0;
+                    if (cur_off < tail_window_start) {
+                        const skip = tail_window_start - cur_off;
+                        df2.advanceSkippedSlot(slot, skip);
+                        obs_off = skip;
+                    }
+                    if (obs_off < chunk_len) {
+                        try df2.observePrefillSlot(slot, tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
+                        if (!is_last) df2.sync();
+                    }
+                }
+            } else {
+                df2.advanceSkippedSlot(slot, chunk_len);
+            }
+        }
+
+        for (0..n_full) |fi| {
+            st.full[fi].offset += @intCast(chunk_len);
+            if (slot == 0) {
+                if (pout.full_raw_k[fi]) |raw_ptr| {
+                    self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
+                }
+            }
+        }
+        if (slot == 0) {
+            try self.active_tokens.appendSlice(self.allocator, chunk);
+        }
+
+        out_consumed.* = cur_off + chunk_len;
+        if (!is_last) return false;
+        if (pout.argmax_id < 0) return error.MissingLogits;
+        const out_id: u32 = @intCast(pout.argmax_id);
+        sp.recordPrompt(full_prompt, out_id);
+        out_first_token.* = out_id;
+        return true;
+    }
+
+    /// Weight-shared batched short prefill for 1..16 slots (each <= 64 tok, total <= 256).
     pub fn prefillBatch(
         self: *Qwen4NativeRunner,
         slots: []const usize,
@@ -1300,7 +1488,7 @@ pub const Qwen4NativeRunner = struct {
         out_tokens: []u32,
     ) !void {
         const B = slots.len;
-        if (B == 0 or B > 4 or prompts.len != B or out_tokens.len != B) return error.InvalidBatchSize;
+        if (B == 0 or B > 16 or prompts.len != B or out_tokens.len != B) return error.InvalidBatchSize;
         if (B == 1) {
             out_tokens[0] = try self.prefillSlot(slots[0], prompts[0]);
             return;
@@ -1388,11 +1576,11 @@ pub const Qwen4NativeRunner = struct {
             }
         };
 
-        var gdn_views: [4][36]qwen4_nv.Qwen4GdnStateView = undefined;
-        var full_views: [4][16]qwen4_nv.Qwen4FullStateView = undefined;
-        var ple_ctxs: [4]BatchPfPleCtx = undefined;
-        var pinps: [4]qwen4_nv.Qwen4PrefillInputs = undefined;
-        var row_off: [4]usize = undefined;
+        var gdn_views: [16][36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views: [16][16]qwen4_nv.Qwen4FullStateView = undefined;
+        var ple_ctxs: [16]BatchPfPleCtx = undefined;
+        var pinps: [16]qwen4_nv.Qwen4PrefillInputs = undefined;
+        var row_off: [16]usize = undefined;
 
         var cur_off: usize = 0;
         for (0..B) |i| {
@@ -1466,12 +1654,12 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
-    /// Multi-slot weight-shared speculative verify + commit + DFlash2 batch step (B in 1..4).
+    /// Multi-slot weight-shared speculative verify + commit + DFlash2 batch step (B in 1..16).
     pub fn stepBatchSpeculative(
         self: *Qwen4NativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
@@ -1482,7 +1670,7 @@ pub const Qwen4NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
@@ -1493,11 +1681,11 @@ pub const Qwen4NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         sample_params: ?[]const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         const B = active_slots.len;
-        if (B == 0 or B > 4) return error.InvalidBatchSize;
+        if (B == 0 or B > 16) return error.InvalidBatchSize;
         self.flushPendingPrefixSave();
         if (B == 1 and active_slots[0] == 0) {
             if (sample_params) |ps| {
@@ -1510,23 +1698,47 @@ pub const Qwen4NativeRunner = struct {
             return;
         }
 
-        const b2_nodes: usize = blk_b2: {
+        var slot_seeds: [16]u64 = .{0} ** 16;
+        if (sample_params) |ps| {
+            for (0..B) |i| {
+                if (ps[i].temperature > 0.0) slot_seeds[i] = ps[i].rand.int(u64);
+            }
+        }
+
+        const cal_rec = if (self.spec.calibrationPtr()) |cal|
+            cal.recommendBatchDraftBudget(B, 1, 7, 64)
+        else
+            @import("../common/native_calibration.zig").BatchDraftRecommendation{
+                .per_slot_nodes = @max(@as(usize, 1), @min(@as(usize, 7), (64 / B) -| 1)),
+                .total_draft_budget = if (B == 2) 6 else @min(B * 3, 64 -| B),
+                .use_joint = (B == 2),
+                .m_knee = 16,
+            };
+
+        const b2_nodes_override: ?usize = blk_b2: {
             if (std.c.getenv("DMLX_Q4_B2_NODES")) |raw| {
                 if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
                     break :blk_b2 @max(@as(usize, 1), @min(v, 7));
                 } else |_| {}
             }
-            break :blk_b2 3;
+            break :blk_b2 null;
         };
-        const round_nodes: usize = if (B == 1) 7 else if (B == 2) b2_nodes else if (B == 3) 4 else 3;
-        var draft_toks: [4][7]u32 = undefined;
-        var draft_pars: [4][7]i32 = undefined;
-        var draft_lens: [4]usize = .{0} ** 4;
-        var used_bypass: [4]bool = .{false} ** 4;
+        const max_per_slot_from_l: usize = @max(@as(usize, 1), @min(@as(usize, 7), (64 / B) -| 1));
+        const round_nodes: usize = blk_rn: {
+            if (B == 1) break :blk_rn 7;
+            if (B == 2) break :blk_rn b2_nodes_override orelse @min(cal_rec.per_slot_nodes, max_per_slot_from_l);
+            const env_bn = runtime_config.specBatchNodes(B, 64);
+            if (env_bn.explicit) break :blk_rn @min(env_bn.nodes, max_per_slot_from_l);
+            break :blk_rn @min(cal_rec.per_slot_nodes, max_per_slot_from_l);
+        };
+        var draft_toks: [16][7]u32 = undefined;
+        var draft_pars: [16][7]i32 = undefined;
+        var draft_lens: [16]usize = .{0} ** 16;
+        var used_bypass: [16]bool = .{false} ** 16;
 
-        var need_df2_slots: [4]usize = undefined;
-        var need_df2_anchors: [4]u32 = undefined;
-        var need_df2_idx: [4]usize = undefined;
+        var need_df2_slots: [16]usize = undefined;
+        var need_df2_anchors: [16]u32 = undefined;
+        var need_df2_idx: [16]usize = undefined;
         var n_df2: usize = 0;
 
         for (0..B) |i| {
@@ -1544,7 +1756,16 @@ pub const Qwen4NativeRunner = struct {
         }
 
         if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
-            const use_pair_joint = (B == 2 and n_df2 == 2 and std.c.getenv("DMLX_Q4_PAIR_JOINT") != null);
+            // Qwen4's 248K vocab makes draftPairJoint's max_per=4 (8 lm_head rows) slower than
+            // symmetric draftBatch (3+3 = 6 lm_head rows) and starves T>0 slots in mixed batches.
+            // Keep pair-joint opt-in via DMLX_Q4_PAIR_JOINT=1 while using NativeCalibration for sizing.
+            const use_pair_joint = blk_pj: {
+                if (B != 2 or n_df2 != 2) break :blk_pj false;
+                if (std.c.getenv("DMLX_Q4_PAIR_JOINT")) |raw| {
+                    break :blk_pj std.mem.eql(u8, std.mem.span(raw), "1") or std.mem.eql(u8, std.mem.span(raw), "true");
+                }
+                break :blk_pj false;
+            };
             if (use_pair_joint) {
                 const b2_budget: usize = blk_bud: {
                     if (std.c.getenv("DMLX_Q4_B2_BUDGET")) |raw| {
@@ -1552,19 +1773,25 @@ pub const Qwen4NativeRunner = struct {
                             break :blk_bud @max(@as(usize, 2), @min(v, 10));
                         } else |_| {}
                     }
-                    break :blk_bud 6;
+                    break :blk_bud @max(@as(usize, 2), @min(cal_rec.total_draft_budget, 10));
                 };
                 var pair_toks: [2][7]u32 = undefined;
                 var pair_pars: [2][7]i32 = undefined;
                 var pair_lens: [2]usize = .{ 0, 0 };
+                const idx0 = need_df2_idx[0];
+                const idx1 = need_df2_idx[1];
+                const t0: f32 = if (sample_params) |ps| ps[idx0].temperature else 0.0;
+                const t1: f32 = if (sample_params) |ps| ps[idx1].temperature else 0.0;
+                const tp0: f32 = if (sample_params) |ps| (if (ps[idx0].top_p > 0.0 and ps[idx0].top_p <= 1.0) ps[idx0].top_p else 1.0) else 1.0;
+                const tp1: f32 = if (sample_params) |ps| (if (ps[idx1].top_p > 0.0 and ps[idx1].top_p <= 1.0) ps[idx1].top_p else 1.0) else 1.0;
                 try df2.draftPairJoint(
                     .{ need_df2_slots[0], need_df2_slots[1] },
                     .{ need_df2_anchors[0], need_df2_anchors[1] },
                     b2_budget,
                     4,
-                    .{ 0.0, 0.0 },
-                    .{ 1.0, 1.0 },
-                    .{ 0, 0 },
+                    .{ t0, t1 },
+                    .{ tp0, tp1 },
+                    .{ slot_seeds[idx0], slot_seeds[idx1] },
                     &pair_toks,
                     &pair_pars,
                     &pair_lens,
@@ -1576,9 +1803,9 @@ pub const Qwen4NativeRunner = struct {
                     draft_lens[bi] = pair_lens[k];
                 }
             } else if (n_df2 > 0) {
-                var df2_out_toks: [4][7]u32 = undefined;
-                var df2_out_pars: [4][7]i32 = undefined;
-                var df2_out_lens: [4]usize = .{0} ** 4;
+                var df2_out_toks: [16][7]u32 = undefined;
+                var df2_out_pars: [16][7]i32 = undefined;
+                var df2_out_lens: [16]usize = .{0} ** 16;
                 try df2.draftBatch(
                     need_df2_slots[0..n_df2],
                     need_df2_anchors[0..n_df2],
@@ -1609,16 +1836,16 @@ pub const Qwen4NativeRunner = struct {
 
         self.rt.waitPendingClears();
 
-        var verify_ids: [4][8]u32 = undefined;
-        var L_arr: [4]usize = undefined;
-        var row_off: [4]usize = undefined;
-        var conv_anc: [4][8 * 4]i32 = undefined;
-        var dfs_tape: [4][32]i32 = undefined;
-        var positions: [4][8]i32 = undefined;
-        var row_parent: [4][8]i32 = undefined;
-        var gdn_views: [4][36]qwen4_nv.Qwen4GdnStateView = undefined;
-        var full_views: [4][16]qwen4_nv.Qwen4FullStateView = undefined;
-        var vinps: [4]qwen4_nv.Qwen4VerifyInputs = undefined;
+        var verify_ids: [16][8]u32 = undefined;
+        var L_arr: [16]usize = undefined;
+        var row_off: [16]usize = undefined;
+        var conv_anc: [16][8 * 4]i32 = undefined;
+        var dfs_tape: [16][32]i32 = undefined;
+        var positions: [16][8]i32 = undefined;
+        var row_parent: [16][8]i32 = undefined;
+        var gdn_views: [16][36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views: [16][16]qwen4_nv.Qwen4FullStateView = undefined;
+        var vinps: [16]qwen4_nv.Qwen4VerifyInputs = undefined;
 
         const BatchPleCtx = struct {
             runner: *Qwen4NativeRunner,
@@ -1656,13 +1883,15 @@ pub const Qwen4NativeRunner = struct {
                 return 0;
             }
         };
-        var ple_ctxs: [4]BatchPleCtx = undefined;
+        var ple_ctxs: [16]BatchPleCtx = undefined;
 
         var total_S: usize = 0;
         for (0..B) |i| {
             const slot = active_slots[i];
             const st = try self.slotStates(slot);
-            const L = @min(1 + draft_lens[i], 8);
+            // Reserve at least 1 anchor row for each remaining slot so total_S stays <= Q4_MAX_L (64).
+            const max_slot_l = @min(@as(usize, 8), (64 - total_S) -| (B - 1 - i));
+            const L = @max(@as(usize, 1), @min(1 + draft_lens[i], max_slot_l));
             L_arr[i] = L;
             row_off[i] = total_S;
 
@@ -1728,14 +1957,14 @@ pub const Qwen4NativeRunner = struct {
             return error.Qwen4NativeVerifyFailed;
         }
 
-        var pred_ids: [32]i32 = undefined;
+        var pred_ids: [64]i32 = undefined;
         if (sample_params) |ps| {
-            var l_per_slot: [4]i32 = undefined;
-            var temps: [4]f32 = undefined;
-            var top_ps: [4]f32 = undefined;
-            var top_ks: [4]i32 = undefined;
-            var seeds: [4]u64 = undefined;
-            var pos_all: [32]u32 = undefined;
+            var l_per_slot: [16]i32 = undefined;
+            var temps: [16]f32 = undefined;
+            var top_ps: [16]f32 = undefined;
+            var top_ks: [16]i32 = undefined;
+            var seeds: [16]u64 = undefined;
+            var pos_all: [64]u32 = undefined;
             var p_idx: usize = 0;
             for (0..B) |i| {
                 l_per_slot[i] = @intCast(L_arr[i]);
@@ -1748,7 +1977,7 @@ pub const Qwen4NativeRunner = struct {
                     temps[i] = ps[i].temperature;
                     top_ps[i] = if (ps[i].top_p > 0.0 and ps[i].top_p <= 1.0) ps[i].top_p else 1.0;
                     top_ks[i] = if (ps[i].top_k > 0 and ps[i].top_k <= 64) @intCast(ps[i].top_k) else 64;
-                    seeds[i] = ps[i].rand.int(u64);
+                    seeds[i] = slot_seeds[i];
                 }
                 for (0..L_arr[i]) |r| {
                     pos_all[p_idx] = @intCast(@max(positions[i][r], 0));
@@ -1770,11 +1999,11 @@ pub const Qwen4NativeRunner = struct {
             for (0..total_S) |r| pred_ids[r] = vout.argmax_ids[r];
         }
 
-        var local_paths: [4][8]i32 = undefined;
-        var global_paths: [4][8]i32 = undefined;
-        var acc_in_toks: [4][8]u32 = undefined;
-        var acc_lens: [4]usize = undefined;
-        var commit_slots: [4]qwen4_nv.Qwen4CommitSlot = undefined;
+        var local_paths: [16][8]i32 = undefined;
+        var global_paths: [16][8]i32 = undefined;
+        var acc_in_toks: [16][8]u32 = undefined;
+        var acc_lens: [16]usize = undefined;
+        var commit_slots: [16]qwen4_nv.Qwen4CommitSlot = undefined;
 
         for (0..B) |i| {
             const L = L_arr[i];

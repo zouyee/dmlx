@@ -149,7 +149,7 @@ pub const Qwen4VerifyOutputs = extern struct {
     gpu_ms: f64,
     gpu_committed: i32 = 0,
     acc_len: i32 = 0,
-    accepted_path: [16]i32 = .{0} ** 16,
+    accepted_path: [32]i32 = .{0} ** 32,
 };
 
 pub const Qwen4NativeEngine = opaque {};

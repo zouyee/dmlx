@@ -35,6 +35,7 @@ pub const NativeSpecPlanner = struct {
     adaptive_enabled: bool = true,
     copy_enabled: bool = true,
     last_bypass_source: MatchSource = .prompt,
+    wide_copy_streak: u32 = 0,
     pos_reached: [native_cal.MAX_DRAFT + 1]f32 = .{0.0} ** (native_cal.MAX_DRAFT + 1),
     pos_accepted: [native_cal.MAX_DRAFT + 1]f32 = .{0.0} ** (native_cal.MAX_DRAFT + 1),
     cal: ?NativeCalibration = null,
@@ -110,6 +111,7 @@ pub const NativeSpecPlanner = struct {
         self.sam.reset(0);
         self.adaptive = AdaptiveDraftController.init(self.max_nodes);
         self.last_bypass_source = .prompt;
+        self.wide_copy_streak = 0;
         self.pos_reached = .{0.0} ** (native_cal.MAX_DRAFT + 1);
         self.pos_accepted = .{0.0} ** (native_cal.MAX_DRAFT + 1);
     }
@@ -163,6 +165,9 @@ pub const NativeSpecPlanner = struct {
     pub const WIDE_COPY_STANDARD_MAX: usize = 7;
     pub const WIDE_COPY_MAX_DRAFTS: usize = 15;
     pub const WIDE_COPY_MIN_PROMOTE: usize = 12;
+    pub const ULTRA_WIDE_COPY_MAX_DRAFTS: usize = 31;
+    pub const ULTRA_WIDE_COPY_MIN_PROMOTE: usize = 20;
+    pub const ULTRA_WIDE_COPY_COLD_PROMOTE: usize = 24;
 
     /// Attempts a lossless zero-weight Dual-SAM bypass chain ending at the current
     /// anchor (`history[history.len - 1]`). Returns the number of proposed draft
@@ -223,6 +228,36 @@ pub const NativeSpecPlanner = struct {
         if (n > standard_max and n < wide_min_drafts) {
             n = standard_max;
         }
+        return n;
+    }
+
+    /// Adaptive Dual-SAM copy window promotion across `W=8` (7 drafts), `W=16` (15 drafts),
+    /// and `W=32` (31 drafts). Promotes to `W=32` on sustained wide copy streaks (`>= 20` drafts)
+    /// or long exact repeat spans (`>= 24` drafts) while clamping short hits to lower verify tiles.
+    pub fn queryAdaptiveWideBypass(
+        self: *NativeSpecPlanner,
+        out_tokens: []u32,
+        out_parents: []i32,
+        out_capacity: usize,
+        allow_ultra_wide: bool,
+    ) usize {
+        if (!allow_ultra_wide or out_capacity <= WIDE_COPY_MAX_DRAFTS + 1) {
+            return self.queryWideBypass(
+                out_tokens,
+                out_parents,
+                out_capacity,
+                WIDE_COPY_STANDARD_MAX,
+                WIDE_COPY_MAX_DRAFTS,
+                WIDE_COPY_MIN_PROMOTE,
+            );
+        }
+        const ultra_cap = @min(ULTRA_WIDE_COPY_MAX_DRAFTS, out_capacity -| 1);
+        const n = self.queryBypassSlice(out_tokens, out_parents, ultra_cap);
+        if (n == 0) return 0;
+        const ultra_thresh: usize = if (self.wide_copy_streak >= 1) ULTRA_WIDE_COPY_MIN_PROMOTE else ULTRA_WIDE_COPY_COLD_PROMOTE;
+        if (n >= ultra_thresh) return n;
+        if (n > WIDE_COPY_MAX_DRAFTS) return WIDE_COPY_MAX_DRAFTS;
+        if (n > WIDE_COPY_STANDARD_MAX and n < WIDE_COPY_MIN_PROMOTE) return WIDE_COPY_STANDARD_MAX;
         return n;
     }
 
@@ -328,6 +363,11 @@ pub const NativeSpecPlanner = struct {
             metrics_mod.global.addMtpRound(@intCast(drafted), @intCast(accepted_drafts), verify_us);
         }
         self.sam.recordOutcome(used_bypass, self.last_bypass_source, drafted, accepted_drafts);
+        if (used_bypass and drafted >= WIDE_COPY_MIN_PROMOTE and accepted_drafts >= drafted -| 2) {
+            self.wide_copy_streak = @min(self.wide_copy_streak + 1, 64);
+        } else {
+            self.wide_copy_streak = 0;
+        }
         if (!used_bypass and self.adaptive_enabled) {
             self.adaptive.observe(drafted, accepted_drafts);
             const decay: f32 = 0.90;
@@ -936,4 +976,52 @@ test "NativeSpecPlanner disable and init(0) suppress Dual-SAM bypass and MTP tel
         try std.testing.expectEqual(drafts_before, metrics_mod.global.mtp_drafts_total.load(.monotonic));
         try std.testing.expectEqual(rounds_before, metrics_mod.global.mtp_rounds_total.load(.monotonic));
     }
+}
+
+test "NativeSpecPlanner queryAdaptiveWideBypass promotes W=8 -> W=16 -> W=32 on confirmed exact repeats" {
+    var planner = NativeSpecPlanner.init(std.testing.allocator, 7);
+    defer planner.deinit();
+
+    // Prompt containing a 40-token block, then repeating its 6-token prefix at the tail
+    // so Dual-SAM sees 34 exact continuation tokens.
+    var prompt: [46]u32 = undefined;
+    for (0..40) |i| prompt[i] = @intCast(100 + i);
+    for (0..6) |i| prompt[40 + i] = prompt[i];
+    planner.recordPrompt(&prompt, prompt[6]);
+
+    var toks: [31]u32 = undefined;
+    var pars: [31]i32 = undefined;
+    // Round 0 (streak == 0): unconfirmed hit stays at memory-tier standard width.
+    const first_n = planner.queryAdaptiveWideBypass(&toks, &pars, 32, true);
+    try std.testing.expectEqual(planner.max_nodes, first_n);
+
+    // Round 1 (streak == 1): promotes to W=16 (15 drafts) via DualSam's ramp.
+    planner.observeRound(true, first_n, first_n);
+    const n16_step = planner.queryAdaptiveWideBypass(&toks, &pars, 32, true);
+    try std.testing.expectEqual(@as(usize, 15), n16_step);
+
+    // Round 2 (streak == 2): sustained copy streak promotes to W=32 (31 drafts).
+    planner.observeRound(true, n16_step, n16_step);
+    const n32 = planner.queryAdaptiveWideBypass(&toks, &pars, 32, true);
+    try std.testing.expectEqual(@as(usize, 31), n32);
+    try std.testing.expectEqual(prompt[7], toks[0]);
+    try std.testing.expectEqual(prompt[37], toks[30]);
+
+    // When ultra-wide is disallowed, caps cleanly at W=16 (15 drafts).
+    const n16 = planner.queryAdaptiveWideBypass(&toks, &pars, 32, false);
+    try std.testing.expectEqual(@as(usize, 15), n16);
+
+    // Medium repeat (21 available continuation tokens): promotes to 21 once streak >= 2 and wide_copy_streak >= 1.
+    var med: [27]u32 = undefined;
+    for (0..21) |i| med[i] = @intCast(500 + i);
+    for (0..6) |i| med[21 + i] = med[i];
+    planner.reset();
+    planner.recordPrompt(&med, med[6]);
+    planner.observeRound(true, 7, 7);
+    const cold_n = planner.queryAdaptiveWideBypass(&toks, &pars, 32, true);
+    try std.testing.expectEqual(@as(usize, 15), cold_n);
+
+    planner.observeRound(true, 15, 15);
+    const warm_n = planner.queryAdaptiveWideBypass(&toks, &pars, 32, true);
+    try std.testing.expectEqual(@as(usize, 21), warm_n);
 }

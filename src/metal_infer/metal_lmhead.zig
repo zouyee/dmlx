@@ -7,6 +7,8 @@
 const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
 const draft_tree = @import("../models/common/draft_tree.zig");
+const shim = @import("metal_shim.zig");
+const shaders = @import("shaders.zig");
 
 pub const DmlxLmHead = opaque {};
 
@@ -23,11 +25,321 @@ comptime {
     if (@sizeOf(DmlxRowSampleParams) != 32) {
         @compileError("DmlxRowSampleParams ABI size must be 32 bytes");
     }
+    if (@sizeOf(draft_tree.DmlxRejectRow) != 176) {
+        @compileError("DmlxRejectRow ABI size must be 176 bytes");
+    }
 }
 
-pub extern "c" fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) ?*DmlxLmHead;
-pub extern "c" fn dmlx_lmhead_destroy(lmh: ?*DmlxLmHead) void;
-pub extern "c" fn dmlx_lmhead_run_argmax_q4_g64_sync(
+const DmlxLmHeadImpl = struct {
+    dev: ?*anyopaque = null,
+    p_f16_wk8: ?*anyopaque = null,
+    p_bf16_wk8: ?*anyopaque = null,
+    p_f16_wk6: ?*anyopaque = null,
+    p_bf16_wk6: ?*anyopaque = null,
+    p_m16_f16_wk8: ?*anyopaque = null,
+    p_m16_bf16_wk8: ?*anyopaque = null,
+    p_m16_f16_wk6: ?*anyopaque = null,
+    p_m16_bf16_wk6: ?*anyopaque = null,
+    p_topk_m8_f16_wk8: ?*anyopaque = null,
+    p_topk_m8_bf16_wk8: ?*anyopaque = null,
+    p_topk_m8_f16_wk6: ?*anyopaque = null,
+    p_topk_m8_bf16_wk6: ?*anyopaque = null,
+    p_topk_m16_f16_wk8: ?*anyopaque = null,
+    p_topk_m16_bf16_wk8: ?*anyopaque = null,
+    p_topk_m16_f16_wk6: ?*anyopaque = null,
+    p_topk_m16_bf16_wk6: ?*anyopaque = null,
+    p_reduce_n: ?*anyopaque = null,
+    p_sample_reduce_batch: ?*anyopaque = null,
+    buf_pv: ?*anyopaque = null,
+    buf_pi: ?*anyopaque = null,
+    buf_dummy_rej: ?*anyopaque = null,
+    part_cap: usize = 0,
+
+    fn deinit(self: *DmlxLmHeadImpl) void {
+        shim.release(&self.buf_pv);
+        shim.release(&self.buf_pi);
+        shim.release(&self.buf_dummy_rej);
+        shim.release(&self.p_sample_reduce_batch);
+        shim.release(&self.p_reduce_n);
+        shim.release(&self.p_topk_m16_bf16_wk6);
+        shim.release(&self.p_topk_m16_f16_wk6);
+        shim.release(&self.p_topk_m16_bf16_wk8);
+        shim.release(&self.p_topk_m16_f16_wk8);
+        shim.release(&self.p_topk_m8_bf16_wk6);
+        shim.release(&self.p_topk_m8_f16_wk6);
+        shim.release(&self.p_topk_m8_bf16_wk8);
+        shim.release(&self.p_topk_m8_f16_wk8);
+        shim.release(&self.p_m16_bf16_wk6);
+        shim.release(&self.p_m16_f16_wk6);
+        shim.release(&self.p_m16_bf16_wk8);
+        shim.release(&self.p_m16_f16_wk8);
+        shim.release(&self.p_bf16_wk6);
+        shim.release(&self.p_f16_wk6);
+        shim.release(&self.p_bf16_wk8);
+        shim.release(&self.p_f16_wk8);
+        shim.release(&self.dev);
+    }
+
+    fn ensureParts(self: *DmlxLmHeadImpl, needed: usize) bool {
+        if (needed <= self.part_cap and self.buf_pv != null and self.buf_pi != null) return true;
+        const dev = self.dev orelse return false;
+        const cap = @max(needed, @as(usize, 65536));
+        const pv = shim.allocBuf(dev, cap * @sizeOf(f32), true) orelse return false;
+        const pi = shim.allocBuf(dev, cap * @sizeOf(u32), true) orelse {
+            shim.c_api.dmlx_mtl_release(pv);
+            return false;
+        };
+        shim.release(&self.buf_pv);
+        shim.release(&self.buf_pi);
+        self.buf_pv = pv;
+        self.buf_pi = pi;
+        self.part_cap = cap;
+        return true;
+    }
+};
+
+pub export fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) callconv(.c) ?*DmlxLmHead {
+    const raw_dev = mtl_device orelse return null;
+    const lib = shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_lmhead(), true, true, 0, 0, "metal_lmhead") orelse return null;
+    defer shim.c_api.dmlx_mtl_release(lib);
+
+    const h = std.heap.c_allocator.create(DmlxLmHeadImpl) catch return null;
+    h.* = .{ .dev = shim.retain(raw_dev) };
+
+    h.p_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_f16_wk8", "metal_lmhead");
+    h.p_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_bf16_wk8", "metal_lmhead");
+    h.p_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_f16_wk6", "metal_lmhead");
+    h.p_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_bf16_wk6", "metal_lmhead");
+    h.p_m16_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_f16_wk8", "metal_lmhead");
+    h.p_m16_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_bf16_wk8", "metal_lmhead");
+    h.p_m16_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_f16_wk6", "metal_lmhead");
+    h.p_m16_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_bf16_wk6", "metal_lmhead");
+    h.p_topk_m8_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_f16_wk8", "metal_lmhead");
+    h.p_topk_m8_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_bf16_wk8", "metal_lmhead");
+    h.p_topk_m8_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_f16_wk6", "metal_lmhead");
+    h.p_topk_m8_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_bf16_wk6", "metal_lmhead");
+    h.p_topk_m16_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_f16_wk8", "metal_lmhead");
+    h.p_topk_m16_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_bf16_wk8", "metal_lmhead");
+    h.p_topk_m16_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_f16_wk6", "metal_lmhead");
+    h.p_topk_m16_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_bf16_wk6", "metal_lmhead");
+    h.p_reduce_n = shim.makePso(raw_dev, lib, "dmlx_lmhead_argmax_reduce_n", "metal_lmhead");
+    h.p_sample_reduce_batch = shim.makePso(raw_dev, lib, "dmlx_sample_topk_reduce_batch", "metal_lmhead");
+    h.buf_dummy_rej = shim.allocBuf(raw_dev, @sizeOf(draft_tree.DmlxRejectRow), false);
+    if (h.buf_dummy_rej) |b| {
+        if (shim.c_api.dmlx_mtl_buf_contents(b)) |p| {
+            @memset(@as([*]u8, @ptrCast(p))[0..@sizeOf(draft_tree.DmlxRejectRow)], 0);
+        }
+    }
+
+    if (h.p_f16_wk8 == null or h.p_bf16_wk8 == null or h.p_f16_wk6 == null or h.p_bf16_wk6 == null or
+        h.p_m16_f16_wk8 == null or h.p_m16_bf16_wk8 == null or h.p_m16_f16_wk6 == null or h.p_m16_bf16_wk6 == null or
+        h.p_topk_m8_f16_wk8 == null or h.p_topk_m8_bf16_wk8 == null or h.p_topk_m8_f16_wk6 == null or h.p_topk_m8_bf16_wk6 == null or
+        h.p_topk_m16_f16_wk8 == null or h.p_topk_m16_bf16_wk8 == null or h.p_topk_m16_f16_wk6 == null or h.p_topk_m16_bf16_wk6 == null or
+        h.p_reduce_n == null or h.p_sample_reduce_batch == null or h.buf_dummy_rej == null)
+    {
+        h.deinit();
+        std.heap.c_allocator.destroy(h);
+        return null;
+    }
+    return @ptrCast(h);
+}
+
+pub export fn dmlx_lmhead_destroy(lmh: ?*DmlxLmHead) callconv(.c) void {
+    const raw = lmh orelse return;
+    const h: *DmlxLmHeadImpl = @ptrCast(@alignCast(raw));
+    h.deinit();
+    std.heap.c_allocator.destroy(h);
+}
+
+pub export fn dmlx_lmhead_encode_argmax_q4_g64(
+    lmh: ?*DmlxLmHead,
+    mtl_compute_encoder: ?*anyopaque,
+    is_concurrent_enc: i32,
+    x_buf: ?*anyopaque,
+    x_off: usize,
+    input_is_bf16: i32,
+    round_bf16_cmp: i32,
+    w_buf: ?*anyopaque,
+    w_off: usize,
+    s_buf: ?*anyopaque,
+    s_off: usize,
+    b_buf: ?*anyopaque,
+    b_off: usize,
+    out_argmax_buf: ?*anyopaque,
+    out_argmax_off: usize,
+    L: i32,
+    K: i32,
+    V: i32,
+) callconv(.c) c_int {
+    const raw = lmh orelse return -1;
+    const enc = mtl_compute_encoder orelse return -1;
+    if (x_buf == null or w_buf == null or s_buf == null or b_buf == null or out_argmax_buf == null) return -1;
+    if (L <= 0 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
+
+    const h: *DmlxLmHeadImpl = @ptrCast(@alignCast(raw));
+    const lu: u32 = @intCast(L);
+    const ku: u32 = @intCast(K);
+    const vu: u32 = @intCast(V);
+    const use_m16 = lu > 8;
+    const bn: u32 = if (use_m16) 16 else 32;
+    const n_tgs: u32 = (vu + bn - 1) / bn;
+    if (!h.ensureParts(@as(usize, lu) * @as(usize, n_tgs))) return -3;
+
+    const use_wk6 = (ku % 768 == 0) and (ku % 1024 != 0);
+    const bf16 = input_is_bf16 != 0;
+    const pso = if (use_m16)
+        (if (use_wk6) (if (bf16) h.p_m16_bf16_wk6 else h.p_m16_f16_wk6) else (if (bf16) h.p_m16_bf16_wk8 else h.p_m16_f16_wk8))
+    else
+        (if (use_wk6) (if (bf16) h.p_bf16_wk6 else h.p_f16_wk6) else (if (bf16) h.p_bf16_wk8 else h.p_f16_wk8));
+    const tg_threads: u32 = if (use_wk6) 192 else 256;
+    const y_tgs: u32 = if (use_m16) (lu + 15) / 16 else (lu + 7) / 8;
+
+    const prm = [5]u32{ lu, ku, vu, n_tgs, if (round_bf16_cmp != 0) 1 else 0 };
+    var dispatches: [2]shim.Dispatch = undefined;
+    dispatches[0] = .{
+        .pso = pso,
+        .grid = .{ n_tgs, y_tgs, 1 },
+        .tg = .{ tg_threads, 1, 1 },
+        .barrier_after = if (is_concurrent_enc != 0) 1 else 0,
+    };
+    dispatches[0].setBuf(0, x_buf, x_off);
+    dispatches[0].setBuf(1, w_buf, w_off);
+    dispatches[0].setBuf(2, s_buf, s_off);
+    dispatches[0].setBuf(3, b_buf, b_off);
+    dispatches[0].setBuf(4, h.buf_pv, 0);
+    dispatches[0].setBuf(5, h.buf_pi, 0);
+    dispatches[0].setBytes(6, &prm);
+
+    dispatches[1] = .{
+        .pso = h.p_reduce_n,
+        .grid = .{ lu, 1, 1 },
+        .tg = .{ 256, 1, 1 },
+    };
+    dispatches[1].setBuf(0, h.buf_pv, 0);
+    dispatches[1].setBuf(1, h.buf_pi, 0);
+    dispatches[1].setBuf(2, out_argmax_buf, out_argmax_off);
+    dispatches[1].setBytes(3, &n_tgs);
+
+    shim.dispatchBatch(enc, &dispatches);
+    return 0;
+}
+
+pub export fn dmlx_lmhead_encode_sample_q4_g64(
+    lmh: ?*DmlxLmHead,
+    mtl_compute_encoder: ?*anyopaque,
+    is_concurrent_enc: i32,
+    x_buf: ?*anyopaque,
+    x_off: usize,
+    input_is_bf16: i32,
+    round_bf16_cmp: i32,
+    final_logit_softcap: f32,
+    w_buf: ?*anyopaque,
+    w_off: usize,
+    s_buf: ?*anyopaque,
+    s_off: usize,
+    b_buf: ?*anyopaque,
+    b_off: usize,
+    row_params_opt: ?[*]const DmlxRowSampleParams,
+    reject_rows: ?*const anyopaque,
+    out_tokens_buf: ?*anyopaque,
+    out_tokens_off: usize,
+    L: i32,
+    K: i32,
+    V: i32,
+) callconv(.c) c_int {
+    const raw = lmh orelse return -1;
+    const enc = mtl_compute_encoder orelse return -1;
+    const row_params = row_params_opt orelse return -1;
+    if (x_buf == null or w_buf == null or s_buf == null or b_buf == null or out_tokens_buf == null) return -1;
+    if (L <= 0 or L > 16 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
+
+    const lu: u32 = @intCast(L);
+    var max_k: u32 = 1;
+    var any_sampled = false;
+    var any_reject = false;
+    for (0..lu) |r| {
+        if (row_params[r].temperature > 0.0) {
+            any_sampled = true;
+            var rk = row_params[r].top_k;
+            if (rk == 0 or rk > 32) rk = 32;
+            if (rk > max_k) max_k = rk;
+            if (row_params[r].reject_active != 0) any_reject = true;
+        }
+    }
+    if (!any_sampled) {
+        return dmlx_lmhead_encode_argmax_q4_g64(
+            raw,
+            enc,
+            is_concurrent_enc,
+            x_buf,
+            x_off,
+            input_is_bf16,
+            round_bf16_cmp,
+            w_buf,
+            w_off,
+            s_buf,
+            s_off,
+            b_buf,
+            b_off,
+            out_tokens_buf,
+            out_tokens_off,
+            L,
+            K,
+            V,
+        );
+    }
+
+    const h: *DmlxLmHeadImpl = @ptrCast(@alignCast(raw));
+    const ku: u32 = @intCast(K);
+    const vu: u32 = @intCast(V);
+    const use_m16 = lu > 8;
+    const bn: u32 = if (use_m16) 16 else 32;
+    const n_tiles: u32 = (vu + bn - 1) / bn;
+    const n_shards: u32 = @min(n_tiles, 128);
+    if (!h.ensureParts(@as(usize, lu) * @as(usize, n_shards) * @as(usize, max_k))) return -3;
+
+    const use_wk6 = (ku % 768 == 0) and (ku % 1024 != 0);
+    const bf16 = input_is_bf16 != 0;
+    const pso = if (use_m16)
+        (if (use_wk6) (if (bf16) h.p_topk_m16_bf16_wk6 else h.p_topk_m16_f16_wk6) else (if (bf16) h.p_topk_m16_bf16_wk8 else h.p_topk_m16_f16_wk8))
+    else
+        (if (use_wk6) (if (bf16) h.p_topk_m8_bf16_wk6 else h.p_topk_m8_f16_wk6) else (if (bf16) h.p_topk_m8_bf16_wk8 else h.p_topk_m8_f16_wk8));
+    const tg_threads: u32 = if (use_wk6) 192 else 256;
+    const softcap_bits: u32 = if (final_logit_softcap > 0.0) @bitCast(final_logit_softcap) else 0;
+
+    const prm = [7]u32{ lu, ku, vu, n_shards, max_k, if (round_bf16_cmp != 0) 1 else 0, softcap_bits };
+    var d0 = shim.Dispatch{
+        .pso = pso,
+        .grid = .{ n_shards, 1, 1 },
+        .tg = .{ tg_threads, 1, 1 },
+        .barrier_after = if (is_concurrent_enc != 0) 1 else 0,
+    };
+    d0.setBuf(0, x_buf, x_off);
+    d0.setBuf(1, w_buf, w_off);
+    d0.setBuf(2, s_buf, s_off);
+    d0.setBuf(3, b_buf, b_off);
+    d0.setBuf(4, h.buf_pv, 0);
+    d0.setBuf(5, h.buf_pi, 0);
+    d0.setBytes(6, &prm);
+    shim.dispatch(enc, &d0);
+
+    const meta = [3]u32{ n_shards, max_k, max_k };
+    shim.c_api.dmlx_mtl_enc_set_pso(enc, h.p_sample_reduce_batch);
+    shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pv, 0, 0);
+    shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pi, 0, 1);
+    shim.c_api.dmlx_mtl_enc_set_bytes(enc, row_params, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
+    if (any_reject and reject_rows != null) {
+        shim.c_api.dmlx_mtl_enc_set_bytes(enc, reject_rows, @as(usize, lu) * @sizeOf(draft_tree.DmlxRejectRow), 3);
+    } else {
+        shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_dummy_rej, 0, 3);
+    }
+    shim.c_api.dmlx_mtl_enc_set_buf(enc, out_tokens_buf, out_tokens_off, 4);
+    shim.c_api.dmlx_mtl_enc_set_bytes(enc, &meta, @sizeOf(@TypeOf(meta)), 5);
+    shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, lu, 1, 1, 256, 1, 1);
+    return 0;
+}
+
+pub export fn dmlx_lmhead_run_argmax_q4_g64_sync(
     lmh: *DmlxLmHead,
     mtl_queue: ?*anyopaque,
     x_ptr: ?*const anyopaque,
@@ -40,8 +352,63 @@ pub extern "c" fn dmlx_lmhead_run_argmax_q4_g64_sync(
     L: i32,
     K: i32,
     V: i32,
-) c_int;
-pub extern "c" fn dmlx_lmhead_run_sample_q4_g64_sync(
+) callconv(.c) c_int {
+    const queue = mtl_queue orelse return -1;
+    if (x_ptr == null or w_ptr == null or s_ptr == null or b_ptr == null) return -1;
+    if (L <= 0 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
+
+    const h: *DmlxLmHeadImpl = @ptrCast(@alignCast(lmh));
+    const dev = h.dev orelse return -1;
+    const x_bytes: usize = @as(usize, @intCast(L)) * @as(usize, @intCast(K)) * 2;
+    const w_bytes: usize = @as(usize, @intCast(V)) * @as(usize, @intCast(@divExact(K, 2)));
+    const sb_bytes: usize = @as(usize, @intCast(V)) * @as(usize, @intCast(@divExact(K, 64))) * 2;
+    const out_bytes: usize = @as(usize, @intCast(L)) * @sizeOf(i32);
+
+    const bx = shim.allocBufBytes(dev, x_ptr.?, x_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bx);
+    const bw = shim.allocBufBytes(dev, w_ptr.?, w_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bw);
+    const bs = shim.allocBufBytes(dev, s_ptr.?, sb_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bs);
+    const bb = shim.allocBufBytes(dev, b_ptr.?, sb_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bb);
+    const bo = shim.allocBuf(dev, out_bytes, false) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bo);
+
+    const cb = shim.c_api.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(cb);
+    const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(enc);
+
+    const rc = dmlx_lmhead_encode_argmax_q4_g64(
+        lmh,
+        enc,
+        0,
+        bx,
+        0,
+        input_is_bf16,
+        round_bf16_cmp,
+        bw,
+        0,
+        bs,
+        0,
+        bb,
+        0,
+        bo,
+        0,
+        L,
+        K,
+        V,
+    );
+    shim.c_api.dmlx_mtl_enc_end(enc);
+    if (rc != 0) return rc;
+    if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dmlx_lmhead_sync") != 0) return -4;
+    const out_src: [*]const i32 = @ptrCast(@alignCast(shim.c_api.dmlx_mtl_buf_contents(bo) orelse return -4));
+    @memcpy(out_argmax[0..@as(usize, @intCast(L))], out_src[0..@as(usize, @intCast(L))]);
+    return 0;
+}
+
+pub export fn dmlx_lmhead_run_sample_q4_g64_sync(
     lmh: *DmlxLmHead,
     mtl_queue: ?*anyopaque,
     x_ptr: ?*const anyopaque,
@@ -57,7 +424,64 @@ pub extern "c" fn dmlx_lmhead_run_sample_q4_g64_sync(
     L: i32,
     K: i32,
     V: i32,
-) c_int;
+) callconv(.c) c_int {
+    const queue = mtl_queue orelse return -1;
+    if (x_ptr == null or w_ptr == null or s_ptr == null or b_ptr == null) return -1;
+    if (L <= 0 or L > 16 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
+
+    const h: *DmlxLmHeadImpl = @ptrCast(@alignCast(lmh));
+    const dev = h.dev orelse return -1;
+    const x_bytes: usize = @as(usize, @intCast(L)) * @as(usize, @intCast(K)) * 2;
+    const w_bytes: usize = @as(usize, @intCast(V)) * @as(usize, @intCast(@divExact(K, 2)));
+    const sb_bytes: usize = @as(usize, @intCast(V)) * @as(usize, @intCast(@divExact(K, 64))) * 2;
+    const out_bytes: usize = @as(usize, @intCast(L)) * @sizeOf(i32);
+
+    const bx = shim.allocBufBytes(dev, x_ptr.?, x_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bx);
+    const bw = shim.allocBufBytes(dev, w_ptr.?, w_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bw);
+    const bs = shim.allocBufBytes(dev, s_ptr.?, sb_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bs);
+    const bb = shim.allocBufBytes(dev, b_ptr.?, sb_bytes) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bb);
+    const bo = shim.allocBuf(dev, out_bytes, false) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(bo);
+
+    const cb = shim.c_api.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(cb);
+    const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 1) orelse return -3;
+    defer shim.c_api.dmlx_mtl_release(enc);
+
+    const rc = dmlx_lmhead_encode_sample_q4_g64(
+        lmh,
+        enc,
+        1,
+        bx,
+        0,
+        input_is_bf16,
+        round_bf16_cmp,
+        final_logit_softcap,
+        bw,
+        0,
+        bs,
+        0,
+        bb,
+        0,
+        row_params,
+        reject_rows,
+        bo,
+        0,
+        L,
+        K,
+        V,
+    );
+    shim.c_api.dmlx_mtl_enc_end(enc);
+    if (rc != 0) return rc;
+    if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dmlx_lmhead_sample_sync") != 0) return -4;
+    const out_src: [*]const i32 = @ptrCast(@alignCast(shim.c_api.dmlx_mtl_buf_contents(bo) orelse return -4));
+    @memcpy(out_tokens[0..@as(usize, @intCast(L))], out_src[0..@as(usize, @intCast(L))]);
+    return 0;
+}
 
 fn f32ToBf16(x: f32) u16 {
     const bits: u32 = @bitCast(x);

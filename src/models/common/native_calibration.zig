@@ -29,8 +29,15 @@ extern "c" fn sysctlbyname(
     newlen: usize,
 ) c_int;
 
-pub const MAX_BATCH: usize = 4;
+pub const MAX_BATCH: usize = 16;
 pub const MAX_DRAFT: usize = 7;
+
+pub const BatchDraftRecommendation = struct {
+    per_slot_nodes: usize,
+    total_draft_budget: usize,
+    use_joint: bool,
+    m_knee: usize,
+};
 
 pub const LinearCostFit = struct {
     c0_ms: f64 = 0.0,
@@ -47,7 +54,7 @@ pub const NativeCalibration = struct {
     hw_sig: [96]u8 = .{0} ** 96,
     hw_sig_len: usize = 0,
 
-    // Indexed by [batch_size - 1][draft_nodes] where batch_size in 1..4, draft_nodes in 0..7.
+    // Indexed by [batch_size - 1][draft_nodes] where batch_size in 1..MAX_BATCH, draft_nodes in 0..7.
     cost_ms: [MAX_BATCH][MAX_DRAFT + 1]f64 = .{.{0.0} ** (MAX_DRAFT + 1)} ** MAX_BATCH,
     cost_samples: [MAX_BATCH][MAX_DRAFT + 1]u32 = .{.{0} ** (MAX_DRAFT + 1)} ** MAX_BATCH,
     /// Online EMA of observed aggregate throughput (emitted tokens / s) per batch size.
@@ -295,6 +302,132 @@ pub const NativeCalibration = struct {
         return if (scored_any) best_n else def;
     }
 
+    /// Detects the hardware M-knee (total rows `L = B * (n + 1)` where per-row verify latency
+    /// departs from the memory-bandwidth plateau into compute-bound scaling).
+    /// Falls back to a unified-memory tier heuristic until >= 3 distinct `L` points are observed.
+    pub fn detectHardwareMKnee(self: *const NativeCalibration) usize {
+        const Point = struct { l: usize, ms: f64 };
+        var pts: [MAX_BATCH * (MAX_DRAFT + 1)]Point = undefined;
+        var n_pts: usize = 0;
+
+        for (0..MAX_BATCH) |bi| {
+            const b: usize = bi + 1;
+            for (0..MAX_DRAFT + 1) |n| {
+                if (self.cost_samples[bi][n] == 0) continue;
+                const l = b * (n + 1);
+                const ms = self.cost_ms[bi][n];
+                // Merge identical L values by taking minimum observed latency.
+                var merged = false;
+                for (0..n_pts) |pi| {
+                    if (pts[pi].l == l) {
+                        if (ms < pts[pi].ms) pts[pi].ms = ms;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged and n_pts < pts.len) {
+                    pts[n_pts] = .{ .l = l, .ms = ms };
+                    n_pts += 1;
+                }
+            }
+        }
+
+        if (n_pts >= 3) {
+            // Sort ascending by L.
+            for (1..n_pts) |i| {
+                const key = pts[i];
+                var j = i;
+                while (j > 0 and pts[j - 1].l > key.l) : (j -= 1) {
+                    pts[j] = pts[j - 1];
+                }
+                pts[j] = key;
+            }
+
+            // Locate first segment where marginal ms/row jumps >2.5x above the initial plateau slope
+            // (and exceeds 3% of base latency per row), indicating transition out of the bandwidth plateau.
+            const base_ms = @max(pts[0].ms, 0.1);
+            var plateau_slope: f64 = 0.0;
+            var have_plateau = false;
+            var knee: usize = pts[n_pts - 1].l;
+            for (1..n_pts) |i| {
+                const dl: f64 = @floatFromInt(pts[i].l - pts[i - 1].l);
+                const slope = @max(0.0, (pts[i].ms - pts[i - 1].ms) / dl);
+                if (!have_plateau) {
+                    plateau_slope = @max(slope, base_ms * 0.015);
+                    have_plateau = true;
+                    continue;
+                }
+                if (slope > plateau_slope * 2.5 and slope > base_ms * 0.03) {
+                    knee = pts[i - 1].l;
+                    break;
+                }
+                plateau_slope = 0.5 * plateau_slope + 0.5 * @max(slope, base_ms * 0.015);
+            }
+            return std.math.clamp(knee, 8, 64);
+        }
+
+        // Cold-start fallback from detected unified memory capacity.
+        const ram_gb = parseRamGbFromSig(self.hwSignature());
+        if (ram_gb >= 96) return 32;
+        if (ram_gb >= 44) return 16;
+        return 8;
+    }
+
+    /// Recommends per-slot draft depth, total draft budget, and whether to enable
+    /// joint multi-slot confidence allocation (`draftPairJoint` / `draftBatchJoint`)
+    /// based on live calibration and hardware M-knee.
+    pub fn recommendBatchDraftBudget(
+        self: *NativeCalibration,
+        batch_size: usize,
+        min_per_slot: usize,
+        max_per_slot: usize,
+        max_total_rows: usize,
+    ) BatchDraftRecommendation {
+        const b: usize = @max(@as(usize, 1), @min(batch_size, @as(usize, MAX_BATCH)));
+        const max_rows: usize = @max(b * 2, max_total_rows);
+        const cap_from_rows: usize = @max(@as(usize, 1), (max_rows / b) -| 1);
+        const hi: usize = @min(@min(max_per_slot, @as(usize, MAX_DRAFT)), cap_from_rows);
+        const lo: usize = @min(min_per_slot, hi);
+        const knee = self.detectHardwareMKnee();
+
+        if (b == 1) {
+            const n = self.pickDraftNodes(1, lo, hi, hi, null);
+            return .{ .per_slot_nodes = n, .total_draft_budget = n, .use_joint = false, .m_knee = knee };
+        }
+        if (b == 2) {
+            // Keep B=2 inside the single M=8 verify tile (`2 anchors + 6 drafts = 8 rows`) by default
+            // so MoE active-expert amplification stays flat, while enabling joint confidence allocation.
+            const def_n: usize = @min(hi, 3);
+            const per_slot = if (self.cost_samples[1][def_n] >= 2)
+                self.pickDraftNodes(2, lo, @min(hi, 5), def_n, null)
+            else
+                def_n;
+            const target_total = @min(per_slot * 2, max_rows -| 2);
+            return .{
+                .per_slot_nodes = per_slot,
+                .total_draft_budget = @max(@as(usize, 2), target_total),
+                .use_joint = self.enabled,
+                .m_knee = knee,
+            };
+        }
+
+        // B=3..16: size per-slot draft depth to stay near the hardware M-knee while never exceeding max_total_rows.
+        const knee_budget_per_slot = if (knee > b) @max(@as(usize, 1), (knee - b) / b) else 1;
+        const def_n: usize = blk_d: {
+            if (b <= 4) break :blk_d std.math.clamp(@max(knee_budget_per_slot, 3), lo, hi);
+            if (b <= 8) break :blk_d std.math.clamp(@max(knee_budget_per_slot, 3), lo, @min(hi, 4));
+            break :blk_d std.math.clamp(cap_from_rows, lo, @min(hi, 3));
+        };
+        const picked = self.pickDraftNodes(b, lo, hi, def_n, null);
+        const total_budget = @min(picked * b, max_rows -| b);
+        return .{
+            .per_slot_nodes = picked,
+            .total_draft_budget = @max(b, total_budget),
+            .use_joint = false,
+            .m_knee = knee,
+        };
+    }
+
     pub fn saveToFile(self: *NativeCalibration, path: []const u8) void {
         ensureParentDir(path);
         var tmp_buf: [512]u8 = undefined;
@@ -303,7 +436,7 @@ pub const NativeCalibration = struct {
         var path_z_buf: [512]u8 = undefined;
         const path_z = std.fmt.bufPrintZ(&path_z_buf, "{s}", .{path}) catch return;
 
-        var json_buf: [4096]u8 = undefined;
+        var json_buf: [16384]u8 = undefined;
         const payload = self.formatJson(&json_buf) orelse return;
 
         const fd = std.c.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
@@ -333,7 +466,7 @@ pub const NativeCalibration = struct {
         if (fd < 0) return;
         defer _ = std.c.close(fd);
 
-        var raw: [4096]u8 = undefined;
+        var raw: [16384]u8 = undefined;
         var total: usize = 0;
         while (total < raw.len) {
             const rc = std.c.read(fd, raw[total..].ptr, raw.len - total);
@@ -393,9 +526,9 @@ pub const NativeCalibration = struct {
         const Parsed = struct {
             version: u32 = 0,
             prior_samples: u32 = 0,
-            prior_p: [MAX_DRAFT + 1]f32 = .{ 1.0, 0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.42 },
-            cost_ms: [MAX_BATCH][MAX_DRAFT + 1]f64 = .{.{0.0} ** (MAX_DRAFT + 1)} ** MAX_BATCH,
-            cost_samples: [MAX_BATCH][MAX_DRAFT + 1]u32 = .{.{0} ** (MAX_DRAFT + 1)} ** MAX_BATCH,
+            prior_p: []const f32 = &.{},
+            cost_ms: []const []const f64 = &.{},
+            cost_samples: []const []const u32 = &.{},
         };
         const res = std.json.parseFromSlice(Parsed, self.allocator, bytes, .{
             .ignore_unknown_fields = true,
@@ -403,16 +536,21 @@ pub const NativeCalibration = struct {
         defer res.deinit();
         if (res.value.version != 1) return;
         self.prior_samples = @min(res.value.prior_samples, 10_000);
-        for (0..MAX_DRAFT + 1) |i| {
+        const p_len = @min(res.value.prior_p.len, MAX_DRAFT + 1);
+        for (0..p_len) |i| {
             const p = res.value.prior_p[i];
             if (std.math.isFinite(p) and p >= 0.05 and p <= 0.99) {
                 self.prior_p[i] = p;
             }
         }
-        for (0..MAX_BATCH) |bi| {
-            for (0..MAX_DRAFT + 1) |n| {
-                const ms = res.value.cost_ms[bi][n];
-                const cnt = res.value.cost_samples[bi][n];
+        const b_len = @min(MAX_BATCH, @min(res.value.cost_ms.len, res.value.cost_samples.len));
+        for (0..b_len) |bi| {
+            const row_ms = res.value.cost_ms[bi];
+            const row_cnt = res.value.cost_samples[bi];
+            const n_len = @min(MAX_DRAFT + 1, @min(row_ms.len, row_cnt.len));
+            for (0..n_len) |n| {
+                const ms = row_ms[n];
+                const cnt = row_cnt[n];
                 if (cnt > 0 and std.math.isFinite(ms) and ms > 0.0 and ms <= 60_000.0) {
                     self.cost_ms[bi][n] = ms;
                     self.cost_samples[bi][n] = @min(cnt, 10_000);
@@ -424,6 +562,13 @@ pub const NativeCalibration = struct {
         }
     }
 };
+
+fn parseRamGbFromSig(sig: []const u8) usize {
+    if (!std.mem.endsWith(u8, sig, "gb")) return 0;
+    const stem = sig[0 .. sig.len - 2];
+    const sep = std.mem.lastIndexOfScalar(u8, stem, '_') orelse return 0;
+    return std.fmt.parseInt(usize, stem[sep + 1 ..], 10) catch 0;
+}
 
 fn detectHardwareSignature(out: *[96]u8) usize {
     var brand: [64]u8 = .{0} ** 64;
@@ -575,4 +720,30 @@ test "NativeCalibration parseJson rejects non-positive or out-of-range cached va
     cal_col.observe(2, 1, 28.0, 1.0);
     try std.testing.expectEqual(@as(usize, 0), cal_col.fitLinearCost().n_points);
     try std.testing.expect(cal_col.estimateCostMs(1, 5) == null);
+}
+
+test "NativeCalibration detects hardware M-knee and scales recommendations to B=16" {
+    const allocator = std.testing.allocator;
+    var cal = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
+    defer cal.deinit();
+
+    // Bandwidth plateau from L=4..16 (slope ~0.25 ms/row), then compute-bound jump at L=32 (slope 2.0 ms/row).
+    cal.observe(1, 3, 20.0, 2.5); // L=4
+    cal.observe(2, 3, 21.0, 2.5); // L=8
+    cal.observe(4, 3, 23.0, 2.5); // L=16
+    cal.observe(8, 3, 55.0, 2.5); // L=32 (slope = 32/16 = 2.0 ms/row)
+    cal.observe(16, 2, 120.0, 2.0); // L=48
+
+    const knee = cal.detectHardwareMKnee();
+    try std.testing.expectEqual(@as(usize, 16), knee);
+
+    const rec2 = cal.recommendBatchDraftBudget(2, 1, 7, 64);
+    try std.testing.expect(rec2.use_joint);
+    try std.testing.expect(rec2.total_draft_budget >= 2 and rec2.total_draft_budget <= 10);
+
+    const rec8 = cal.recommendBatchDraftBudget(8, 1, 7, 64);
+    try std.testing.expect(rec8.per_slot_nodes >= 1 and 8 * (rec8.per_slot_nodes + 1) <= 64);
+
+    const rec16 = cal.recommendBatchDraftBudget(16, 1, 7, 64);
+    try std.testing.expect(rec16.per_slot_nodes >= 1 and 16 * (rec16.per_slot_nodes + 1) <= 64);
 }

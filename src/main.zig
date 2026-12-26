@@ -30,6 +30,7 @@ const cli_tools = @import("cli/tools.zig");
 
 comptime {
     _ = @import("metal_infer/c_abi_leaves.zig");
+    _ = @import("metal_infer/shared_ops_exports.zig");
 }
 
 const runConfig = cli_daemon.runConfig;

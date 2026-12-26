@@ -324,7 +324,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     int32_t pending_full_kv_cap[Q4_MAX_FULL];
     int32_t last_gpu_committed;
     int32_t last_gpu_acc_len;
-    int32_t last_gpu_acc_path[16];
+    int32_t last_gpu_acc_path[32];
     id<MTLBuffer> b_gdn_q;
 
     int32_t gdn_replay_bank;
@@ -1179,7 +1179,7 @@ int qwen4_native_verify_tree(
             q4_enable_gpu_commit &&
             inp->verify_ids != NULL &&
             inp->cap_out > 0 &&
-            S <= 16u &&
+            S <= 32u &&
             e->p_tree_accept_gpu != nil &&
             e->p_ple_commit_conv_gpu != nil &&
             e->p_gdn_commit_conv_gpu != nil &&
@@ -2205,7 +2205,7 @@ int qwen4_native_verify_tree(
             const uint32_t *meta = (const uint32_t *)[e->b_acc_meta contents];
             const uint32_t al = meta[0];
             const uint32_t is_seq = meta[1];
-            if (al >= 1u && al <= 16u) {
+            if (al >= 1u && al <= 32u) {
                 memcpy(out->accepted_path, [e->b_acc_path contents], (size_t)al * sizeof(int32_t));
                 out->acc_len = (int32_t)al;
                 out->gpu_committed = 1;
@@ -2282,7 +2282,7 @@ int qwen4_native_sample_lm_head_reject(
 
         id<MTLCommandBuffer> cb = e->pending_cb;
         id<MTLComputeCommandEncoder> enc = e->pending_enc;
-        const int32_t do_sample_commit = (cb && enc && e->pending_sample_commit && S <= 16u) ? 1 : 0;
+        const int32_t do_sample_commit = (cb && enc && e->pending_sample_commit && S <= 32u) ? 1 : 0;
         e->pending_cb = nil;
         e->pending_enc = nil;
         e->pending_sample_commit = 0;
@@ -2394,7 +2394,7 @@ int qwen4_native_sample_lm_head_reject(
             const uint32_t *meta = (const uint32_t *)[e->b_acc_meta contents];
             const uint32_t al = meta[0];
             const uint32_t is_seq = meta[1];
-            if (al >= 1u && al <= 16u) {
+            if (al >= 1u && al <= 32u) {
                 memcpy(e->last_gpu_acc_path, [e->b_acc_path contents], (size_t)al * sizeof(int32_t));
                 e->last_gpu_acc_len = (int32_t)al;
                 e->last_gpu_committed = 1;
@@ -2463,7 +2463,7 @@ int qwen4_native_last_gpu_commit(
 {
     if (!eng || !out_acc_len || !out_path) return 0;
     Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
-    if (!e->last_gpu_committed || e->last_gpu_acc_len < 1 || e->last_gpu_acc_len > 16) return 0;
+    if (!e->last_gpu_committed || e->last_gpu_acc_len < 1 || e->last_gpu_acc_len > 32) return 0;
     *out_acc_len = e->last_gpu_acc_len;
     memcpy(out_path, e->last_gpu_acc_path, (size_t)e->last_gpu_acc_len * sizeof(int32_t));
     e->last_gpu_committed = 0;

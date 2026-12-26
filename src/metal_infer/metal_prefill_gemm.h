@@ -239,6 +239,46 @@ int dmlx_prefill_gemm_run_bf16(
     int32_t out_is_f32
 );
 
+// Encode Q4 GEMM with configurable group_size in {32, 64, 128} (for Q4_GS32/64/128 weights).
+int dmlx_prefill_gemm_encode_q4_gs_ex(
+    DmlxPrefillGemm *g,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *w_buf, size_t w_off,
+    void *s_buf, size_t s_off,
+    void *b_buf, size_t b_off,
+    void *y_buf, size_t y_off,
+    uint32_t M, uint32_t N, uint32_t K,
+    uint32_t group_size,
+    uint32_t y_stride,
+    uint32_t w_row_off,
+    uint32_t y_col_off,
+    int32_t input_is_f16,
+    int32_t out_is_f32
+);
+
+// Grouped MoE Q4_G64 GEMM with fused Gate+Up SwiGLU (`act_kind=0`) or GeGLU (`act_kind=1`) epilogue
+// using Metal 4 MPP double-buffered BK=64 staging.
+int dmlx_prefill_gemm_encode_gather_gated_q4_g64(
+    DmlxPrefillGemm *g,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *gw_buf, size_t gw_off,
+    void *gs_buf, size_t gs_off,
+    void *gb_buf, size_t gb_off,
+    void *uw_buf, size_t uw_off,
+    void *us_buf, size_t us_off,
+    void *ub_buf, size_t ub_off,
+    void *tiles_buf, size_t tiles_off,
+    void *src_rows_buf, size_t src_rows_off,
+    void *dst_rows_buf, size_t dst_rows_off,
+    void *y_buf, size_t y_off,
+    uint32_t num_tiles, uint32_t N, uint32_t K,
+    uint32_t act_kind,
+    int32_t out_is_f16,
+    int32_t is_stacked_gu
+);
+
 int dmlx_prefill_gemm_run_gather_q4_g64(
     DmlxPrefillGemm *g,
     const DmlxBuf *x,

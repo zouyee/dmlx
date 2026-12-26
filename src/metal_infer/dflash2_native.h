@@ -208,6 +208,28 @@ int dflash2_native_draft_front_n(
     DFlash2DraftFrontOut *out
 );
 
+// Single-CB fused GPU observe_decode + draft_front_n: executes GPU tap gather,
+// fc + hidden_norm + 5L KV ring scatter, memory barrier, GPU embed gather, and
+// 5-layer DFlash2 forward + lm_head + top-K + selector_hp in ONE Metal CB.
+int dflash2_native_observe_and_draft_n(
+    DFlash2NativeEngine *eng,
+    const void *tap_bf16,
+    int32_t tap_rows_total,
+    const int32_t *accepted_path,
+    int32_t k,
+    int64_t fed_start,
+    int32_t write_start,
+    int32_t ring_slots,
+    const uint32_t *block_ids,
+    int32_t q_off,
+    int32_t ctx_len,
+    int32_t capacity,
+    int32_t vocab_split,
+    int32_t max_nodes,
+    const DFlash2RingLayerView *rings,
+    DFlash2DraftFrontOut *out
+);
+
 // Weight-shared pair DFlash2 draft front (Slot A + Slot B in ONE Metal CB).
 // Reads all 5 DFlash2 layers + lm_head weights ONCE for both full L=8 blocks.
 int dflash2_native_draft_front_pair(

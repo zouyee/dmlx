@@ -183,6 +183,25 @@ pub extern "c" fn dflash2_native_draft_front_n(
     out: *DFlash2DraftFrontOut,
 ) c_int;
 
+pub extern "c" fn dflash2_native_observe_and_draft_n(
+    eng: *DFlash2NativeEngine,
+    tap_bf16: *const anyopaque,
+    tap_rows_total: i32,
+    accepted_path: [*]const i32,
+    k: i32,
+    fed_start: i64,
+    write_start: i32,
+    ring_slots: i32,
+    block_ids: [*]const u32,
+    q_off: i32,
+    ctx_len: i32,
+    capacity: i32,
+    vocab_split: i32,
+    max_nodes: i32,
+    rings: [*]const DFlash2RingLayerView,
+    out: *DFlash2DraftFrontOut,
+) c_int;
+
 pub extern "c" fn dflash2_native_draft_front_pair(
     eng: *DFlash2NativeEngine,
     block_ids_a: [*]const u32,

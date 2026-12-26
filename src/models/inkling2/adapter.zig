@@ -46,6 +46,7 @@ fn hasVisionTower(allocator: std.mem.Allocator, model_path: []const u8) !bool {
 const inkling2_native_batch_ops = generation.NativeBatchOps{
     .max_slots = 4,
     .prefillSlot = &Inkling2NativeOnlyAdapter.prefillSlotNative,
+    .prefillSlotChunk = &Inkling2NativeOnlyAdapter.prefillSlotChunkNative,
     .stepBatchSpeculative = &Inkling2NativeOnlyAdapter.stepBatchSpeculativeNative,
     .stepBatchSpeculativeSampled = &Inkling2NativeOnlyAdapter.stepBatchSpeculativeSampledNative,
     .releaseSlot = &Inkling2NativeOnlyAdapter.releaseSlotNative,
@@ -193,11 +194,26 @@ const Inkling2NativeOnlyAdapter = struct {
         return self.runner.prefillSlot(slot, tokens);
     }
 
+    fn prefillSlotChunkNative(
+        raw: *anyopaque,
+        slot: usize,
+        full_prompt: []const u32,
+        offset: usize,
+        max_chunk_tokens: usize,
+        out_consumed: *usize,
+        out_first_token: *u32,
+    ) anyerror!bool {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.prefillSlotChunk(slot, full_prompt, offset, max_chunk_tokens, out_consumed, out_first_token);
+    }
+
     fn stepBatchSpeculativeNative(
         raw: *anyopaque,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
@@ -211,7 +227,7 @@ const Inkling2NativeOnlyAdapter = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));

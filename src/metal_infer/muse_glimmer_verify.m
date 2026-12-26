@@ -1636,7 +1636,7 @@ static int run_forward_impl(
                 dmlx_enc_set_bytes(enc, &ec, &I, sizeof(I), 6);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if (n_tokens >= 2 && n_tokens <= 16 && use_f16_prefill != 0 &&
+            } else if (n_tokens >= 2 && (n_tokens <= 16 || (n_tokens > 96 && dmlx_prefill_gemm_has_mpp_q4(eng->prefill_gemm))) && use_f16_prefill != 0 &&
                        eng->prefill_gemm != NULL &&
                        lb->mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
                        lb->mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 &&

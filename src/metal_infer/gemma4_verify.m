@@ -961,7 +961,7 @@ static int g4_forward_core(
         // in u4_m8/u4_m16/GeGLU/lm_head while keeping the residual stream b_h in FP32).
         const int use_f16_prefill = (e->layers[0].q_proj.weight_kind == GEMMA4_WEIGHT_Q4) ? 1 : 0;
         const int lm_is_f16 = (e->lm_head.weight_kind == GEMMA4_WEIGHT_Q4) ? 1 : 0;
-        const int use_fused_geglu = (n_tokens <= 96 && (H & 127) == 0 && e->layers[0].mlp_gate.weight_kind == GEMMA4_WEIGHT_Q4) ? 1 : 0;
+        const int use_fused_geglu = ((n_tokens <= 96 || dmlx_prefill_gemm_has_mpp_q4(e->prefill_gemm)) && (H & 127) == 0 && e->layers[0].mlp_gate.weight_kind == GEMMA4_WEIGHT_Q4) ? 1 : 0;
         const int norm_tg = (H < 256) ? 64 : 256;
 
         id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];

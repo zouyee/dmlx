@@ -674,7 +674,7 @@ pub const MuseGlimmerNativeRunner = struct {
         self: *MuseGlimmerNativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
@@ -685,7 +685,7 @@ pub const MuseGlimmerNativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
@@ -696,7 +696,7 @@ pub const MuseGlimmerNativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         sample_params: ?[]const generation.NativeSampleParams,
-        out_tokens: [][16]u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
         out_counts: []usize,
     ) !void {
         const B = active_slots.len;
