@@ -22,6 +22,7 @@ pub const multimodal_native: [:0]const u8 = @embedFile("shaders/multimodal_nativ
 pub const code2wav_native: [:0]const u8 = @embedFile("shaders/code2wav_native.metal");
 pub const dflash2_native: [:0]const u8 = @embedFile("shaders/dflash2_native.metal");
 pub const qwen4_verify: [:0]const u8 = @embedFile("shaders/qwen4_verify.metal");
+pub const qwen4_dspine2: [:0]const u8 = @embedFile("shaders/qwen4_dspine2.metal");
 pub const qwen38_verify: [:0]const u8 = @embedFile("shaders/qwen38_verify.metal");
 pub const qwen38_verify_mpp: [:0]const u8 = @embedFile("shaders/qwen38_verify_mpp.metal");
 pub const inkling2_verify: [:0]const u8 = @embedFile("shaders/inkling2_verify.metal");
@@ -105,6 +106,7 @@ pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{
     .{ .name = "code2wav_native.metal", .src = code2wav_native },
     .{ .name = "dflash2_native.metal", .src = dflash2_native },
     .{ .name = "qwen4_verify.metal", .src = qwen4_verify },
+    .{ .name = "qwen4_dspine2.metal", .src = qwen4_dspine2 },
     .{ .name = "qwen38_verify.metal", .src = qwen38_verify },
     .{ .name = "qwen38_verify_mpp.metal", .src = qwen38_verify_mpp },
     .{ .name = "inkling2_verify.metal", .src = inkling2_verify },

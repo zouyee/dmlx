@@ -14,11 +14,13 @@ const std = @import("std");
 const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
 const df2_mod = @import("native_dflash2.zig");
+const ds2_mod = @import("native_dspine2.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 
 const Qwen4NativeStates = state_mod.Qwen4NativeStates;
 const Qwen4NativeDFlash2 = df2_mod.Qwen4NativeDFlash2;
+const Qwen4NativeDSpine2 = ds2_mod.Qwen4NativeDSpine2;
 
 const MAX_SLOTS: usize = 8;
 const MAX_SNAP_TOKENS: usize = 32768;
@@ -39,6 +41,7 @@ pub const NativePrefixSnap = struct {
     qsa_n_complete: [16]i32 = .{0} ** 16,
     qsa_block_k: [16][]u8 = .{&.{}} ** 16,
     df2_ring: ?Qwen4NativeDFlash2.RingSnapshot = null,
+    ds2_state: ?*ds2_mod.DSpine2SlotState = null,
     first_token_id: u32 = 0,
     has_first_token: bool = false,
     last_hidden_bf16: [2048]u16 = .{0} ** 2048,
@@ -57,6 +60,7 @@ pub const NativePrefixSnap = struct {
         for (self.full_v) |b| total += b.len;
         for (self.qsa_block_k) |b| total += b.len;
         if (self.df2_ring) |*r| total += r.byteSize();
+        if (self.ds2_state != null) total += @sizeOf(ds2_mod.DSpine2SlotState);
         return total;
     }
 
@@ -78,6 +82,10 @@ pub const NativePrefixSnap = struct {
         if (self.df2_ring) |*r| {
             r.deinit(allocator);
             self.df2_ring = null;
+        }
+        if (self.ds2_state) |s| {
+            allocator.destroy(s);
+            self.ds2_state = null;
         }
         self.* = .{};
     }
@@ -106,13 +114,15 @@ pub const NativePrefixStore = struct {
         self: *NativePrefixStore,
         prompt: []const u32,
         want_df2: bool,
+        want_ds2: bool,
         allow_exact: bool,
         need_logits: bool,
     ) ?*const NativePrefixSnap {
-        const Ctx = struct { want_df2: bool, need_logits: bool };
+        const Ctx = struct { want_df2: bool, want_ds2: bool, need_logits: bool };
         const pred = struct {
             fn ok(ctx: Ctx, slot: *const NativePrefixSnap, is_exact: bool) bool {
                 if (ctx.want_df2 and slot.df2_ring == null) return false;
+                if (ctx.want_ds2 and slot.ds2_state == null) return false;
                 if (is_exact) {
                     return if (ctx.need_logits) slot.has_last_hidden else slot.has_first_token;
                 }
@@ -122,7 +132,7 @@ pub const NativePrefixStore = struct {
         const idx = self.cache.findBestMatchFiltered(
             prompt,
             allow_exact,
-            Ctx{ .want_df2 = want_df2, .need_logits = need_logits },
+            Ctx{ .want_df2 = want_df2, .want_ds2 = want_ds2, .need_logits = need_logits },
             pred,
         ) orelse return null;
         self.cache.touch(idx);
@@ -138,6 +148,7 @@ pub const NativePrefixStore = struct {
         qsa_pending_len: *const [16]usize,
         qsa_n_complete: *const [16]i32,
         df2: ?*Qwen4NativeDFlash2,
+        ds2: ?*Qwen4NativeDSpine2,
         first_token_id: ?u32,
         last_hidden_bf16: ?[*]const u16,
     ) !void {
@@ -148,7 +159,7 @@ pub const NativePrefixStore = struct {
 
         if (self.cache.findExact(tokens)) |idx| {
             const existing = &self.cache.slots[idx].?;
-            if (df2 == null or existing.df2_ring != null) {
+            if ((df2 == null or existing.df2_ring != null) and (ds2 == null or existing.ds2_state != null)) {
                 if (first_token_id) |ft| {
                     existing.first_token_id = ft;
                     existing.has_first_token = true;
@@ -247,6 +258,11 @@ pub const NativePrefixStore = struct {
         if (df2) |d| {
             snap.df2_ring = try d.captureRing(self.allocator, 0);
         }
+        if (ds2) |d| {
+            const copy = try self.allocator.create(ds2_mod.DSpine2SlotState);
+            copy.* = d.slot0;
+            snap.ds2_state = copy;
+        }
 
         _ = self.cache.put(self.allocator, snap);
     }
@@ -259,6 +275,7 @@ pub const NativePrefixStore = struct {
         qsa_pending_len: ?*[16]usize,
         qsa_n_complete: ?*[16]i32,
         df2: ?*Qwen4NativeDFlash2,
+        ds2: ?*Qwen4NativeDSpine2,
         slot: usize,
     ) !void {
         qwen4_nv.qwen4_native_sync(eng);
@@ -319,6 +336,14 @@ pub const NativePrefixStore = struct {
                 try d.restoreRing(slot, ring);
             } else {
                 try d.resetSlot(slot);
+            }
+        }
+        if (ds2) |d| {
+            if (snap.ds2_state) |saved| {
+                const dst = try d.slotState(slot);
+                dst.* = saved.*;
+            } else {
+                d.resetSlot(slot);
             }
         }
     }

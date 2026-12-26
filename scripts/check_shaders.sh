@@ -68,6 +68,7 @@ check_unit "metal_lmhead"           "metal3.2" metal_common.metal metal_lmhead.m
 check_unit "code2wav_native"        "metal3.2" metal_common.metal code2wav_native.metal
 check_unit "dflash2_native"         "metal3.2" metal_common.metal dflash2_native.metal
 check_unit "qwen4_verify"           "metal3.2" metal_common.metal qwen4_verify.metal
+check_unit "qwen4_dspine2"          "metal3.2" metal_common.metal qwen4_dspine2.metal
 check_unit "qwen38_verify"          "metal3.2" metal_common.metal qwen38_verify.metal
 check_unit "inkling2_verify"        "metal3.2" metal_common.metal inkling2_verify.metal
 check_unit "qwen3_omni_verify"      "metal3.2" metal_common.metal qwen3_omni_verify.metal

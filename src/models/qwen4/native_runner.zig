@@ -20,6 +20,8 @@ const runtime_config = @import("../../runtime_config.zig");
 const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
 const df2_mod = @import("native_dflash2.zig");
+const ds2_mod = @import("native_dspine2.zig");
+const spec_common = @import("../common/speculative_common.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const draft_tree = @import("../common/draft_tree.zig");
 const generation = @import("../../generation.zig");
@@ -30,6 +32,7 @@ const MetalRuntime = rt_mod.MetalRuntime;
 const Qwen4NativeWeights = weights_mod.Qwen4NativeWeights;
 const Qwen4NativeStates = state_mod.Qwen4NativeStates;
 const Qwen4NativeDFlash2 = df2_mod.Qwen4NativeDFlash2;
+const Qwen4NativeDSpine2 = ds2_mod.Qwen4NativeDSpine2;
 
 const MAX_CHUNK_DENSE: usize = runtime_config.MOE_PREFILL_MAX_CHUNK;
 const MAX_CHUNK_QSA: usize = runtime_config.MOE_PREFILL_MAX_CHUNK;
@@ -113,6 +116,7 @@ pub const Qwen4NativeRunner = struct {
     ane_out: ?*qwen4_ane_mod.Qwen4Ane = null,
     ane_sh: ?*qwen4_ane_mod.Qwen4AneSh = null,
     df2: ?*Qwen4NativeDFlash2 = null,
+    ds2: ?*Qwen4NativeDSpine2 = null,
     max_draft_nodes: usize = 7,
 
     // Reusable host scratch buffers (zero per-step allocations)
@@ -203,6 +207,7 @@ pub const Qwen4NativeRunner = struct {
         self.qsa_pending_len = .{0} ** 16;
         self.qsa_n_complete = .{0} ** 16;
         self.df2 = null;
+        self.ds2 = null;
         self.max_draft_nodes = 7;
         self.prefix_store = prefix_mod.NativePrefixStore.init(allocator);
         self.active_tokens = .empty;
@@ -229,7 +234,44 @@ pub const Qwen4NativeRunner = struct {
     }
 
     pub fn enableDFlash2(self: *Qwen4NativeRunner, drafter_dir: []const u8, max_draft: usize) !void {
-        if (self.df2 != null) return;
+        if (self.df2 != null or self.ds2 != null) return;
+        if (ds2_mod.isDSpine2Dir(self.allocator, drafter_dir)) {
+            const ds2 = try Qwen4NativeDSpine2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
+            errdefer ds2.deinit();
+
+            var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
+            var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
+            self.weights.fillModelDesc(&ds2_mod.dspine2_tap_ids, &layer_descs, &model_desc);
+            model_desc.capture_qsa_topk = 1;
+            var routed_bytes: u64 = 0;
+            for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
+                routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
+                routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
+            }
+            const res_plan = expert_residency.resolveForHost(self.rt.allocatedBytes(), routed_bytes, 0, 0);
+            model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
+
+            qwen4_nv.qwen4_native_sync(self.eng);
+            const next_eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
+            qwen4_nv.qwen4_native_destroy(self.eng);
+            self.eng = next_eng;
+            self.configureKvQuant(self.kv_quant_bits);
+            if (self.ane_inited) {
+                qwen4_nv.qwen4_native_attach_ane(self.eng, self.ane_qkvz, self.ane_out, self.ane_sh);
+            }
+            self.ds2 = ds2;
+            self.max_draft_nodes = @min(@max(max_draft, 1), 7);
+            self.spec.setMaxNodes(self.max_draft_nodes);
+            for (1..4) |s| {
+                _ = self.ensureExtraSlot(s) catch break;
+                _ = ds2.slotState(s) catch break;
+            }
+            std.log.info("[qwen4] Zero-MLX native DSpine2-b8 active from {s} (max_draft={d}, zero_draft_kv=true)", .{
+                drafter_dir,
+                self.max_draft_nodes,
+            });
+            return;
+        }
         const df2 = try Qwen4NativeDFlash2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
         errdefer df2.deinit();
 
@@ -292,6 +334,7 @@ pub const Qwen4NativeRunner = struct {
         self.active_tokens.deinit(self.allocator);
         self.prefix_store.deinit();
         if (self.df2) |d| d.deinit();
+        if (self.ds2) |d| d.deinit();
         qwen4_nv.qwen4_native_attach_ane(self.eng, null, null, null);
         if (self.ane_qkvz) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
@@ -345,6 +388,7 @@ pub const Qwen4NativeRunner = struct {
             &self.qsa_pending_len,
             &self.qsa_n_complete,
             self.df2,
+            self.ds2,
             self.pending_prefix_first_tok,
             if (self.pending_prefix_has_hidden) &self.pending_prefix_last_hidden else null,
         ) catch |err| {
@@ -365,6 +409,7 @@ pub const Qwen4NativeRunner = struct {
                 &self.qsa_pending_len,
                 &self.qsa_n_complete,
                 self.df2,
+                self.ds2,
                 null,
                 null,
             ) catch |err| {
@@ -478,7 +523,7 @@ pub const Qwen4NativeRunner = struct {
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
-            if (self.prefix_store.findBestMatch(tokens, self.df2 != null, true, want_full_logits)) |snap| {
+            if (self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits)) |snap| {
                 try prefix_mod.NativePrefixStore.restore(
                     snap,
                     &self.states,
@@ -487,6 +532,7 @@ pub const Qwen4NativeRunner = struct {
                     &self.qsa_pending_len,
                     &self.qsa_n_complete,
                     self.df2,
+                    self.ds2,
                     0,
                 );
                 self.active_tokens.clearRetainingCapacity();
@@ -525,6 +571,7 @@ pub const Qwen4NativeRunner = struct {
             } else {
                 try self.states.resetAsync();
                 if (self.df2) |d| d.reset();
+                if (self.ds2) |d| d.resetSlot(0);
                 self.qsa_pending_len = .{0} ** 16;
                 self.qsa_n_complete = .{0} ** 16;
                 self.active_tokens.clearRetainingCapacity();
@@ -624,7 +671,9 @@ pub const Qwen4NativeRunner = struct {
             }
 
             const tail_window_start: usize = run_tokens.len -| Qwen4NativeDFlash2.ring_capacity;
-            const want_taps = (self.df2 != null) and (pos_off + chunk_len > tail_window_start);
+            const want_ds2_taps = (self.ds2 != null) and (pos_off + chunk_len + 3 > run_tokens.len or
+                (sys_checkpoint > 0 and pos_off < sys_checkpoint and pos_off + chunk_len + 3 > sys_checkpoint));
+            const want_taps = ((self.df2 != null) and (pos_off + chunk_len > tail_window_start)) or want_ds2_taps;
             const pinp: qwen4_nv.Qwen4PrefillInputs = .{
                 .embed_bf16 = self.embed_scratch.ptr,
                 .ple_emb_bf16 = null,
@@ -676,6 +725,21 @@ pub const Qwen4NativeRunner = struct {
                     self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
                 }
             }
+            if (self.ds2) |ds2| {
+                if (want_ds2_taps or is_last) {
+                    const st_ds2 = try ds2.slotState(0);
+                    const new_kv_len: i32 = if (n_full > 0) self.states.full[0].offset else 0;
+                    st_ds2.observePrefillChunk(
+                        pout.tap_bf16,
+                        ds2_mod.dspine2_tap_ids.len,
+                        if (is_last) pout.last_hidden_bf16 else null,
+                        chunk_len,
+                        new_kv_len,
+                        &pout.qsa_top_b,
+                        &pout.qsa_btopk,
+                    );
+                }
+            }
 
             if (is_sys_cp) {
                 if (self.df2) |d| d.sync();
@@ -687,6 +751,7 @@ pub const Qwen4NativeRunner = struct {
                     &self.qsa_pending_len,
                     &self.qsa_n_complete,
                     self.df2,
+                    self.ds2,
                     null,
                     null,
                 ) catch |err| {
@@ -795,6 +860,42 @@ pub const Qwen4NativeRunner = struct {
 
         if (used_bypass) {
             if (self.df2) |df2| df2.sync();
+        } else if (if (self.max_draft_nodes > 0) self.ds2 else null) |ds2| {
+            // Flush deferred GDN replay strictly for target layers 34 (gi=26) and 38 (gi=29)
+            // on the shared Metal queue before DSpine2 reads their SSM states in-place.
+            qwen4_nv.qwen4_native_flush_gdn_layers(self.eng, ds2_mod.dspine2_gdn_flush_mask);
+            const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+            const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+            const draft_top_k: u32 = if (sample_params) |p| (if (p.top_k > 0 and p.top_k <= 64) @intCast(p.top_k) else 64) else 0;
+            const vocab_split: u32 = if (std.c.getenv("DMLX_DSPINE2_FULL_VOCAB") != null)
+                0
+            else blk_vs: {
+                const n_act = self.active_tokens.items.len;
+                const recent = self.active_tokens.items[n_act -| 64..n_act];
+                const vs = spec_common.selectVocabSplit(anchor_tok, recent);
+                break :blk_vs if (vs > 0) @intCast(spec_common.vocab_split_slow) else 0;
+            };
+            var ds2_toks: [7]u32 = undefined;
+            _ = try ds2.draftChain(
+                0,
+                &self.states,
+                anchor_tok,
+                draft_temp,
+                draft_top_p,
+                draft_top_k,
+                vocab_split,
+                round_seed,
+                &ds2_toks,
+                &reject_rows,
+            );
+            n_draft = @min(self.max_draft_nodes, 7);
+            for (0..n_draft) |i| {
+                draft_toks[i] = ds2_toks[i];
+                draft_pars[i] = @as(i32, @intCast(i)) - 1;
+            }
+            if (use_reject) {
+                has_reject_rows = true;
+            }
         } else {
             const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse {
                 const one = [_]u32{anchor_tok};
@@ -859,6 +960,10 @@ pub const Qwen4NativeRunner = struct {
         // (W=32 for sustained DualSam copies, W=16 for medium copies, L <= 8 for DFlash2).
         const max_l: usize = if (sample_params == null) 32 else 16;
         const L: usize = @min(1 + n_draft, @min(max_l, out_tokens.len));
+        if (has_reject_rows and self.ds2 != null and L < 8) {
+            reject_rows[L - 1].num_cands = 0;
+            reject_rows[L - 1].child_idx = .{0xFFFFFFFF} ** 4;
+        }
         var verify_ids: [32]u32 = undefined;
         var row_parent: [32]i32 = undefined;
         var depth: [32]i32 = undefined;
@@ -1086,6 +1191,19 @@ pub const Qwen4NativeRunner = struct {
                 }
             }
         }
+        if (self.ds2) |ds2| {
+            const st_ds2 = try ds2.slotState(0);
+            const new_kv_len: i32 = if (n_full > 0) self.states.full[0].offset else 0;
+            st_ds2.observeVerifyAccepted(
+                vout.tap_bf16,
+                ds2_mod.dspine2_tap_ids.len,
+                vout.final_normed_bf16,
+                accepted_path[0..acc_len],
+                new_kv_len,
+                &vout.qsa_top_b,
+                &vout.qsa_btopk,
+            );
+        }
 
         try self.active_tokens.appendSlice(self.allocator, accepted_in_toks[0..acc_len]);
         self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
@@ -1125,6 +1243,7 @@ pub const Qwen4NativeRunner = struct {
                 std.log.warn("[qwen4_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
             };
         }
+        if (self.ds2) |d| d.resetSlot(slot);
         if (self.extra_slots[slot - 1]) |*es| {
             es.spec.reset();
             es.states.resetAsync() catch |err| {
@@ -1141,11 +1260,12 @@ pub const Qwen4NativeRunner = struct {
         if (tokens.len == 0) return error.EmptyTokens;
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| try d.resetSlot(slot);
+        if (self.ds2) |d| d.resetSlot(slot);
 
         const es = try self.ensureExtraSlot(slot);
         es.spec.reset();
         var run_tokens = tokens;
-        if (self.prefix_store.findBestMatch(tokens, self.df2 != null, true, false)) |snap| {
+        if (self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, false)) |snap| {
             try prefix_mod.NativePrefixStore.restore(
                 snap,
                 &es.states,
@@ -1154,6 +1274,7 @@ pub const Qwen4NativeRunner = struct {
                 null,
                 null,
                 self.df2,
+                self.ds2,
                 slot,
             );
             run_tokens = tokens[snap.tokens.len..];
@@ -1239,7 +1360,8 @@ pub const Qwen4NativeRunner = struct {
             for (0..n_full) |fi| full_views[fi] = es.states.full[fi].toView(0, btopk);
 
             const tail_window_start: usize = run_tokens.len -| Qwen4NativeDFlash2.ring_capacity;
-            const want_taps = (self.df2 != null) and (pos_off + chunk_len > tail_window_start);
+            const want_ds2_taps = (self.ds2 != null) and (pos_off + chunk_len + 3 > run_tokens.len);
+            const want_taps = ((self.df2 != null) and (pos_off + chunk_len > tail_window_start)) or want_ds2_taps;
             const pinp: qwen4_nv.Qwen4PrefillInputs = .{
                 .embed_bf16 = self.embed_scratch.ptr,
                 .ple_emb_bf16 = null,
@@ -1283,6 +1405,21 @@ pub const Qwen4NativeRunner = struct {
             }
 
             for (0..n_full) |fi| es.states.full[fi].offset += @intCast(chunk_len);
+            if (self.ds2) |ds2| {
+                if (want_ds2_taps or is_last) {
+                    const st_ds2 = try ds2.slotState(slot);
+                    const new_kv_len: i32 = if (n_full > 0) es.states.full[0].offset else 0;
+                    st_ds2.observePrefillChunk(
+                        pout.tap_bf16,
+                        ds2_mod.dspine2_tap_ids.len,
+                        if (is_last) pout.last_hidden_bf16 else null,
+                        chunk_len,
+                        new_kv_len,
+                        &pout.qsa_top_b,
+                        &pout.qsa_btopk,
+                    );
+                }
+            }
             if (is_last) last_gpu_argmax = pout.argmax_id;
             pos_off += chunk_len;
         }
@@ -1316,6 +1453,7 @@ pub const Qwen4NativeRunner = struct {
         var cur_off = offset;
         if (offset == 0) {
             if (self.df2) |d| try d.resetSlot(slot);
+            if (self.ds2) |d| d.resetSlot(slot);
             sp.reset();
             if (slot == 0) {
                 self.pending_reset = false;
@@ -1323,7 +1461,7 @@ pub const Qwen4NativeRunner = struct {
                 self.qsa_pending_len = .{0} ** 16;
                 self.qsa_n_complete = .{0} ** 16;
             }
-            if (self.prefix_store.findBestMatch(full_prompt, self.df2 != null, true, false)) |snap| {
+            if (self.prefix_store.findBestMatch(full_prompt, self.df2 != null, self.ds2 != null, true, false)) |snap| {
                 try prefix_mod.NativePrefixStore.restore(
                     snap,
                     st,
@@ -1332,6 +1470,7 @@ pub const Qwen4NativeRunner = struct {
                     if (slot == 0) &self.qsa_pending_len else null,
                     if (slot == 0) &self.qsa_n_complete else null,
                     self.df2,
+                    self.ds2,
                     slot,
                 );
                 cur_off = snap.tokens.len;
@@ -1416,7 +1555,8 @@ pub const Qwen4NativeRunner = struct {
         for (0..n_full) |fi| full_views[fi] = st.full[fi].toView(if (slot == 0) self.qsa_n_complete[fi] else 0, btopk);
 
         const tail_window_start: usize = full_prompt.len -| Qwen4NativeDFlash2.ring_capacity;
-        const want_taps = (self.df2 != null) and (cur_off + chunk_len > tail_window_start);
+        const want_ds2_taps = (self.ds2 != null) and (cur_off + chunk_len + 3 > full_prompt.len);
+        const want_taps = ((self.df2 != null) and (cur_off + chunk_len > tail_window_start)) or want_ds2_taps;
         const pinp: qwen4_nv.Qwen4PrefillInputs = .{
             .embed_bf16 = self.embed_scratch.ptr,
             .ple_emb_bf16 = null,
@@ -1467,6 +1607,21 @@ pub const Qwen4NativeRunner = struct {
                 }
             }
         }
+        if (self.ds2) |ds2| {
+            if (want_ds2_taps or is_last) {
+                const st_ds2 = try ds2.slotState(slot);
+                const new_kv_len: i32 = if (n_full > 0) st.full[0].offset else 0;
+                st_ds2.observePrefillChunk(
+                    pout.tap_bf16,
+                    ds2_mod.dspine2_tap_ids.len,
+                    if (is_last) pout.last_hidden_bf16 else null,
+                    chunk_len,
+                    new_kv_len,
+                    &pout.qsa_top_b,
+                    &pout.qsa_btopk,
+                );
+            }
+        }
         if (slot == 0) {
             try self.active_tokens.appendSlice(self.allocator, chunk);
         }
@@ -1489,8 +1644,8 @@ pub const Qwen4NativeRunner = struct {
     ) !void {
         const B = slots.len;
         if (B == 0 or B > 16 or prompts.len != B or out_tokens.len != B) return error.InvalidBatchSize;
-        if (B == 1) {
-            out_tokens[0] = try self.prefillSlot(slots[0], prompts[0]);
+        if (B == 1 or self.ds2 != null) {
+            for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
             return;
         }
         var total_S: usize = 0;
@@ -1508,7 +1663,7 @@ pub const Qwen4NativeRunner = struct {
         // Preserve prefix cache hits (exact prompt or system-turn checkpoint) instead of
         // resetting and re-prefilling all tokens from scratch in the batched path.
         for (prompts) |p| {
-            if (self.prefix_store.findBestMatch(p, self.df2 != null, true, false) != null) {
+            if (self.prefix_store.findBestMatch(p, self.df2 != null, self.ds2 != null, true, false) != null) {
                 for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
                 return;
             }
@@ -1755,7 +1910,30 @@ pub const Qwen4NativeRunner = struct {
             }
         }
 
-        if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
+        if (if (self.max_draft_nodes > 0) self.ds2 else null) |ds2| {
+            if (n_df2 > 0) {
+                qwen4_nv.qwen4_native_flush_gdn_layers(self.eng, ds2_mod.dspine2_gdn_flush_mask);
+                for (0..n_df2) |k| {
+                    const bi = need_df2_idx[k];
+                    const slot = need_df2_slots[k];
+                    const st = try self.slotStates(slot);
+                    const t_k: f32 = if (sample_params) |ps| ps[bi].temperature else 0.0;
+                    const tp_k: f32 = if (sample_params) |ps| (if (ps[bi].top_p > 0.0 and ps[bi].top_p <= 1.0) ps[bi].top_p else 1.0) else 1.0;
+                    const tk_k: u32 = if (sample_params) |ps| (if (ps[bi].top_k > 0 and ps[bi].top_k <= 64) @intCast(ps[bi].top_k) else 64) else 0;
+                    var ds2_toks: [7]u32 = undefined;
+                    var dummy_rej = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
+                    const vs_b = spec_common.selectVocabSplit(need_df2_anchors[k], &.{});
+                    const vocab_split_b: u32 = if (std.c.getenv("DMLX_DSPINE2_FULL_VOCAB") != null) 0 else (if (vs_b > 0) @intCast(spec_common.vocab_split_slow) else 0);
+                    _ = try ds2.draftChain(slot, st, need_df2_anchors[k], t_k, tp_k, tk_k, vocab_split_b, slot_seeds[bi], &ds2_toks, &dummy_rej);
+                    const take = @min(round_nodes, 7);
+                    for (0..take) |j| {
+                        draft_toks[bi][j] = ds2_toks[j];
+                        draft_pars[bi][j] = @as(i32, @intCast(j)) - 1;
+                    }
+                    draft_lens[bi] = take;
+                }
+            }
+        } else if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             // Qwen4's 248K vocab makes draftPairJoint's max_per=4 (8 lm_head rows) slower than
             // symmetric draftBatch (3+3 = 6 lm_head rows) and starves T>0 slots in mixed batches.
             // Keep pair-joint opt-in via DMLX_Q4_PAIR_JOINT=1 while using NativeCalibration for sizing.
@@ -2081,6 +2259,21 @@ pub const Qwen4NativeRunner = struct {
                         }
                     }
                 }
+            }
+            if (self.ds2) |ds2| {
+                const st_ds2 = try ds2.slotState(slot);
+                const new_kv_len: i32 = if (n_full > 0) st.full[0].offset else 0;
+                const empty_top_b: [16]?[*]const i32 = .{null} ** 16;
+                const empty_btopk: [16]i32 = .{0} ** 16;
+                st_ds2.observeVerifyAccepted(
+                    vout.tap_bf16,
+                    ds2_mod.dspine2_tap_ids.len,
+                    vout.final_normed_bf16,
+                    global_paths[i][0..al],
+                    new_kv_len,
+                    &empty_top_b,
+                    &empty_btopk,
+                );
             }
             if (slot == 0) {
                 try self.active_tokens.appendSlice(self.allocator, acc_in_toks[i][0..al]);

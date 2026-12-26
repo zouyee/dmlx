@@ -85,6 +85,7 @@ pub const native_gguf_tests = @import("native_loader/gguf.zig");
 pub const native_tensor_store_tests = @import("native_loader/tensor_store.zig");
 pub const qwen4_native_weights_tests = @import("models/qwen4/native_weights.zig");
 pub const qwen4_native_state_tests = @import("models/qwen4/native_state.zig");
+pub const qwen4_native_dspine2_tests = @import("models/qwen4/native_dspine2.zig");
 pub const dsv4_kv_tests = @import("models/deepseek_v4/kv_transaction.zig");
 pub const dsv4_mla_tests = @import("models/deepseek_v4/mla_attention.zig");
 pub const dsv4_moe_tests = @import("models/deepseek_v4/moe_executor.zig");
@@ -180,6 +181,7 @@ test {
     _ = native_tensor_store_tests;
     _ = qwen4_native_weights_tests;
     _ = qwen4_native_state_tests;
+    _ = qwen4_native_dspine2_tests;
     _ = dsv4_kv_tests;
     _ = dsv4_mla_tests;
     _ = dsv4_moe_tests;

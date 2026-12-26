@@ -25,6 +25,7 @@ const mtl = shim.c_api;
 const Q4_MAX_LAYERS: usize = 48;
 const Q4_MAX_GDN: usize = 36;
 const Q4_MAX_FULL: usize = 16;
+const Q4_MAX_TAPS: usize = 8;
 const Q4_MAX_L: usize = 64;
 const Q4_MAX_PREFILL: usize = @intCast(vc.MOE_PREFILL_MAX_CHUNK);
 const Q4_MAX_SLOTS: usize = 32;
@@ -98,7 +99,7 @@ pub const Qwen4ModelDesc = extern struct {
     rotary_dims: i32,
     rope_theta: f32,
     rms_norm_eps: f32,
-    tap_layers: [5]i32,
+    tap_layers: [8]i32,
     tap_count: i32,
     shared_dev: ?*anyopaque = null,
     shared_queue: ?*anyopaque = null,
@@ -108,6 +109,7 @@ pub const Qwen4ModelDesc = extern struct {
     lm_head: Qwen4Q4View,
     layers: [*]const Qwen4LayerDesc,
     unpin_routed_experts: i32 = 0,
+    capture_qsa_topk: i32 = 0,
 };
 
 pub const Qwen4GdnStateView = extern struct {
@@ -175,6 +177,8 @@ pub const Qwen4VerifyOutputs = extern struct {
     gpu_committed: i32 = 0,
     acc_len: i32 = 0,
     accepted_path: [32]i32 = .{0} ** 32,
+    qsa_top_b: [16]?[*]const i32 = .{null} ** 16,
+    qsa_btopk: [16]i32 = .{0} ** 16,
 };
 
 pub const Qwen4PrefillInputs = extern struct {
@@ -201,6 +205,8 @@ pub const Qwen4PrefillOutputs = extern struct {
     full_raw_k: [16]?*const anyopaque,
     argmax_id: i32,
     gpu_ms: f64,
+    qsa_top_b: [16]?[*]const i32 = .{null} ** 16,
+    qsa_btopk: [16]i32 = .{0} ** 16,
 };
 
 pub const Qwen4PrefillBatchOutputs = extern struct {
@@ -323,6 +329,7 @@ const Q4DeferredGdnSlot = struct {
     valid: i32 = 0,
     acc_len: u32 = 0,
     row_off: u32 = 0,
+    flushed_mask: u64 = 0,
     ssm_ptrs: [Q4_MAX_GDN]?*anyopaque = .{null} ** Q4_MAX_GDN,
     ssm_nbytes: [Q4_MAX_GDN]usize = .{0} ** Q4_MAX_GDN,
 };
@@ -590,8 +597,9 @@ const Qwen4EngineImpl = struct {
     n_lm_blocks: i32 = 0,
     n_topk_blocks: i32 = 0,
     rope_theta: f32 = 0,
-    tap_layers: [5]i32 = .{0} ** 5,
+    tap_layers: [Q4_MAX_TAPS]i32 = .{0} ** Q4_MAX_TAPS,
     tap_count: i32 = 0,
+    capture_qsa_topk: i32 = 0,
     num_gdn: i32 = 0,
     num_full: i32 = 0,
 
@@ -630,6 +638,7 @@ const Qwen4EngineImpl = struct {
     b_qsa_q: ?*anyopaque = null,
     b_qsa_scores: ?*anyopaque = null,
     b_qsa_top_b: ?*anyopaque = null,
+    b_qsa_top_b_save: [5]?*anyopaque = .{null} ** 5,
     b_qsa_part_o: ?*anyopaque = null,
     b_qsa_part_ml: ?*anyopaque = null,
     b_router_logits: ?*anyopaque = null,
@@ -801,6 +810,7 @@ const Qwen4EngineImpl = struct {
         shim.release(&self.b_qsa_q);
         shim.release(&self.b_qsa_scores);
         shim.release(&self.b_qsa_top_b);
+        for (&self.b_qsa_top_b_save) |*b| shim.release(b);
         shim.release(&self.b_qsa_part_o);
         shim.release(&self.b_qsa_part_ml);
         shim.release(&self.b_router_logits);
@@ -1309,6 +1319,7 @@ fn flushDeferredGdnSsm(e: *Qwen4EngineImpl, skip_mask: ?*const [Q4_MAX_SLOTS]boo
         const rp = &e.gdn_replay[gi];
         for (0..Q4_MAX_SLOTS) |b| {
             if (e.deferred_gdn[b].valid == 0 or (skip_mask != null and skip_mask.?[b])) continue;
+            if (((e.deferred_gdn[b].flushed_mask >> @intCast(gi)) & 1) != 0) continue;
             const off: usize = e.deferred_gdn[b].row_off;
             const al = e.deferred_gdn[b].acc_len;
             const ssm = e.cache_gdn_ssm_slot[b][gi].wrap(dev, e.deferred_gdn[b].ssm_ptrs[gi], e.deferred_gdn[b].ssm_nbytes[gi]);
@@ -1330,6 +1341,7 @@ fn flushDeferredGdnSsm(e: *Qwen4EngineImpl, skip_mask: ?*const [Q4_MAX_SLOTS]boo
     for (0..Q4_MAX_SLOTS) |b| {
         if (e.deferred_gdn[b].valid != 0 and (skip_mask == null or !skip_mask.?[b])) {
             e.deferred_gdn[b].valid = 0;
+            e.deferred_gdn[b].flushed_mask = 0;
         }
     }
     if (wait_for_completion) {
@@ -1444,8 +1456,9 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     e.n_lm_blocks = @divTrunc(desc.vocab_size, 32);
     e.n_topk_blocks = @divTrunc(desc.vocab_size + 4095, 4096);
     e.rope_theta = desc.rope_theta;
-    e.tap_count = desc.tap_count;
-    for (0..5) |i| e.tap_layers[i] = desc.tap_layers[i];
+    e.tap_count = @min(desc.tap_count, @as(i32, Q4_MAX_TAPS));
+    for (0..Q4_MAX_TAPS) |i| e.tap_layers[i] = desc.tap_layers[i];
+    e.capture_qsa_topk = desc.capture_qsa_topk;
 
     e.p_tile_embed_rmsnorm = makePso(dev, lib, "q4_tile_embed_rmsnorm");
     e.p_ple_gate_c_in = makePso(dev, lib, "q4_ple_gate_c_in");
@@ -1672,6 +1685,11 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     e.b_qsa_q = vc.allocPrivate(dev, Q4_MAX_PREFILL * 4 * 128 * 4, &rl);
     e.b_qsa_scores = vc.allocPrivate(dev, Q4_MAX_PREFILL * 16384 * 4, &rl);
     e.b_qsa_top_b = vc.allocShared(dev, Q4_MAX_PREFILL * 512 * 4, &rl);
+    if (e.capture_qsa_topk != 0) {
+        for (0..5) |i| {
+            e.b_qsa_top_b_save[i] = vc.allocShared(dev, Q4_MAX_PREFILL * 512 * 4, &rl);
+        }
+    }
     e.b_qsa_part_o = vc.allocPrivate(dev, Q4_MAX_PREFILL * 16 * 8 * 256 * 4, &rl);
     e.b_qsa_part_ml = vc.allocPrivate(dev, Q4_MAX_PREFILL * 16 * 8 * 8, &rl);
     e.b_router_logits = vc.allocPrivate(dev, Q4_MAX_PREFILL * 256 * 2, &rl);
@@ -1685,7 +1703,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     e.b_sh_gu = vc.allocPrivate(dev, Q4_MAX_PREFILL * 1056 * 2, &rl);
     e.b_sh_mid = vc.allocPrivate(dev, Q4_MAX_PREFILL * 512 * 2, &rl);
     e.b_sh_out = vc.allocPrivate(dev, Q4_MAX_PREFILL * 2048 * 2, &rl);
-    e.b_tap_out = vc.allocShared(dev, Q4_MAX_PREFILL * 5 * 2048 * 2, &rl);
+    e.b_tap_out = vc.allocShared(dev, Q4_MAX_PREFILL * Q4_MAX_TAPS * 2048 * 2, &rl);
     e.b_lm_val = vc.allocPrivate(dev, Q4_MAX_L * n_lm_u * 4, &rl);
     e.b_lm_idx = vc.allocPrivate(dev, Q4_MAX_L * n_lm_u * 4, &rl);
     e.b_logits = vc.allocPrivate(dev, Q4_MAX_L * vocab_u * 2, &rl);
@@ -1837,6 +1855,59 @@ pub export fn qwen4_native_sync_kv(eng: ?*Qwen4NativeEngine) callconv(.c) void {
     vc.drainQueue(e.queue);
 }
 
+pub fn qwen4_native_flush_gdn_layers(eng: ?*Qwen4NativeEngine, layer_mask: u64) void {
+    const e = fromHandle(eng) orelse return;
+    if (layer_mask == 0) return;
+    flushPendingVerify(e);
+    var any = false;
+    for (0..Q4_MAX_SLOTS) |b| {
+        if (e.deferred_gdn[b].valid != 0 and (layer_mask & ~e.deferred_gdn[b].flushed_mask) != 0) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+    const db = e.deferred_gdn_bank;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return;
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
+        mtl.dmlx_mtl_release(cb);
+        return;
+    };
+    var ec = shim.EncoderCache{};
+    const dev = e.dev.?;
+    const ng: usize = @min(@as(usize, @intCast(e.num_gdn)), 64);
+    for (0..ng) |gi| {
+        if (((layer_mask >> @intCast(gi)) & 1) == 0) continue;
+        const rp = &e.gdn_replay[gi];
+        for (0..Q4_MAX_SLOTS) |b| {
+            if (e.deferred_gdn[b].valid == 0) continue;
+            if (((e.deferred_gdn[b].flushed_mask >> @intCast(gi)) & 1) != 0) continue;
+            const off: usize = e.deferred_gdn[b].row_off;
+            const al = e.deferred_gdn[b].acc_len;
+            const ssm = e.cache_gdn_ssm_slot[b][gi].wrap(dev, e.deferred_gdn[b].ssm_ptrs[gi], e.deferred_gdn[b].ssm_nbytes[gi]);
+            if (ssm.buf == null) continue;
+            ec.setPso(enc, e.p_gdn_commit_ssm_bg);
+            ec.setBuf(enc, rp.k[db], off * 2048 * 4, 0);
+            ec.setBuf(enc, rp.v[db], off * 4096 * 4, 1);
+            ec.setBuf(enc, rp.bg[db], off * 32 * 8, 2);
+            ec.setBuf(enc, ssm.buf, ssm.offset, 3);
+            ec.setBuf(enc, e.b_deferred_acc_path, b * Q4_MAX_L * @sizeOf(i32), 4);
+            ec.setBytes(enc, &al, @sizeOf(u32), 5);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 32, 32, 32, 4, 1);
+        }
+    }
+    mtl.dmlx_mtl_enc_end(enc);
+    mtl.dmlx_mtl_release(enc);
+    mtl.dmlx_mtl_cmdbuf_commit(cb);
+    for (0..Q4_MAX_SLOTS) |b| {
+        if (e.deferred_gdn[b].valid != 0) {
+            e.deferred_gdn[b].flushed_mask |= layer_mask;
+        }
+    }
+    shim.release(&e.pending_commit_cb);
+    e.pending_commit_cb = cb;
+}
+
 pub export fn qwen4_native_attach_ane(eng: ?*Qwen4NativeEngine, ane_qkvz: ?*anyopaque, ane_out: ?*anyopaque, ane_sh: ?*anyopaque) callconv(.c) void {
     const e = fromHandle(eng) orelse return;
     e.ane_qkvz = if (ane_qkvz) |p| @ptrCast(@alignCast(p)) else null;
@@ -1923,6 +1994,7 @@ pub export fn qwen4_native_verify_tree(
     flushDeferredGdnSsm(e, &def_consumed, false);
     const def_bank = e.deferred_gdn_bank;
     const cur_bank: usize = if (matched_def != null) (1 - def_bank) else e.gdn_replay_bank;
+    var used_qsa_btopk = [_]i32{0} ** Q4_MAX_FULL;
 
     var full_k: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL;
     var full_v: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL;
@@ -2156,7 +2228,11 @@ pub export fn qwen4_native_verify_tree(
                     }
                 }
             }
-            if (matched_def) |md| {
+            const md_unflushed: ?usize = if (matched_def) |md|
+                if (((e.deferred_gdn[md].flushed_mask >> @intCast(gi)) & 1) == 0) md else null
+            else
+                null;
+            if (md_unflushed) |md| {
                 const poff: usize = e.deferred_gdn[md].row_off;
                 const pal = e.deferred_gdn[md].acc_len;
                 const pqk_off = poff * 2048 * 4;
@@ -2289,9 +2365,15 @@ pub export fn qwen4_native_verify_tree(
                     mtl.dmlx_mtl_enc_dispatch_tg(enc, (ncomp + 7) / 8, 1, 1, 256, 1, 1);
                     mtl.dmlx_mtl_enc_barrier(enc);
 
+                    const top_b_buf = if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10 and e.b_qsa_top_b_save[fi - 5] != null)
+                        e.b_qsa_top_b_save[fi - 5]
+                    else
+                        e.b_qsa_top_b;
+                    if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10) used_qsa_btopk[fi] = @intCast(btopk);
+
                     ec.setPso(enc.?, e.p_qsa_topk_blocks);
                     ec.setBuf(enc.?, e.b_qsa_scores, 0, 0);
-                    ec.setBuf(enc.?, e.b_qsa_top_b, 0, 1);
+                    ec.setBuf(enc.?, top_b_buf, 0, 1);
                     ec.setBytes(enc.?, &ncomp, @sizeOf(u32), 2);
                     ec.setBytes(enc.?, &btopk, @sizeOf(u32), 3);
                     mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, S, 1, 256, 1, 1);
@@ -2311,7 +2393,7 @@ pub export fn qwen4_native_verify_tree(
                         if (inp.qsa_resolve_cb.?(
                             inp.qsa_resolve_ctx,
                             @intCast(fi),
-                            vc.bufConstPtr(i32, e.b_qsa_top_b),
+                            vc.bufConstPtr(i32, top_b_buf),
                             @intCast(S),
                             @intCast(btopk),
                             vc.bufPtr(u32, e.b_qsa_slot_tbl[fi]),
@@ -2328,7 +2410,7 @@ pub export fn qwen4_native_verify_tree(
                     ec.setBuf(enc.?, paged_tail_k[fi].buf, paged_tail_k[fi].offset, 2);
                     ec.setBuf(enc.?, paged_tail_v[fi].buf, paged_tail_v[fi].offset, 3);
                     ec.setBuf(enc.?, e.b_row_parent, 0, 4);
-                    ec.setBuf(enc.?, e.b_qsa_top_b, 0, 5);
+                    ec.setBuf(enc.?, top_b_buf, 0, 5);
                     ec.setBuf(enc.?, e.b_qsa_slot_tbl[fi], 0, 6);
                     ec.setBuf(enc.?, e.b_qsa_part_o, 0, 7);
                     ec.setBuf(enc.?, e.b_qsa_part_ml, 0, 8);
@@ -2472,9 +2554,15 @@ pub export fn qwen4_native_verify_tree(
                         mtl.dmlx_mtl_enc_dispatch_tg(enc, (ncomp + 7) / 8, 1, 1, 256, 1, 1);
                         mtl.dmlx_mtl_enc_barrier(enc);
 
+                        const top_b_buf = if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10 and e.b_qsa_top_b_save[fi - 5] != null)
+                            e.b_qsa_top_b_save[fi - 5]
+                        else
+                            e.b_qsa_top_b;
+                        if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10) used_qsa_btopk[fi] = @intCast(btopk);
+
                         ec.setPso(enc.?, e.p_qsa_topk_blocks);
                         ec.setBuf(enc.?, e.b_qsa_scores, 0, 0);
-                        ec.setBuf(enc.?, e.b_qsa_top_b, 0, 1);
+                        ec.setBuf(enc.?, top_b_buf, 0, 1);
                         ec.setBytes(enc.?, &ncomp, @sizeOf(u32), 2);
                         ec.setBytes(enc.?, &btopk, @sizeOf(u32), 3);
                         mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, S, 1, 256, 1, 1);
@@ -2485,7 +2573,7 @@ pub export fn qwen4_native_verify_tree(
                         ec.setBuf(enc.?, full_k[fi].buf, full_k[fi].offset, 1);
                         ec.setBuf(enc.?, full_v[fi].buf, full_v[fi].offset, 2);
                         ec.setBuf(enc.?, e.b_row_parent, 0, 3);
-                        ec.setBuf(enc.?, e.b_qsa_top_b, 0, 4);
+                        ec.setBuf(enc.?, top_b_buf, 0, 4);
                         ec.setBuf(enc.?, e.b_qsa_part_o, 0, 5);
                         ec.setBuf(enc.?, e.b_qsa_part_ml, 0, 6);
                         ec.setBytes(enc.?, &S, @sizeOf(u32), 7);
@@ -2886,11 +2974,21 @@ pub export fn qwen4_native_verify_tree(
     }
 
     out.gpu_ms = vc.nowMs() - t0;
-    if (matched_def) |md| e.deferred_gdn[md].valid = 0;
+    if (matched_def) |md| {
+        e.deferred_gdn[md].valid = 0;
+        e.deferred_gdn[md].flushed_mask = 0;
+    }
     e.gdn_replay_bank = cur_bank;
     out.tap_bf16 = mtl.dmlx_mtl_buf_contents(e.b_tap_out);
     out.final_normed_bf16 = mtl.dmlx_mtl_buf_contents(e.b_mixed);
-    for (0..nf) |i| out.full_raw_k[i] = mtl.dmlx_mtl_buf_contents(e.full_raw_k[i]);
+    for (0..nf) |i| {
+        out.full_raw_k[i] = mtl.dmlx_mtl_buf_contents(e.full_raw_k[i]);
+        out.qsa_btopk[i] = used_qsa_btopk[i];
+        out.qsa_top_b[i] = if (used_qsa_btopk[i] > 0 and i >= 5 and i < 10 and e.b_qsa_top_b_save[i - 5] != null)
+            vc.bufConstPtr(i32, e.b_qsa_top_b_save[i - 5])
+        else
+            null;
+    }
     if (inp.skip_argmax == 0) {
         @memcpy(out.argmax_ids[0..Su], vc.bufConstPtr(i32, e.b_argmax_ids)[0..Su]);
     }
@@ -2909,6 +3007,7 @@ pub export fn qwen4_native_verify_tree(
             e.deferred_gdn[0].valid = if (ng > 0) 1 else 0;
             e.deferred_gdn[0].acc_len = al;
             e.deferred_gdn[0].row_off = 0;
+            e.deferred_gdn[0].flushed_mask = 0;
             for (0..ng) |gi_d| {
                 e.deferred_gdn[0].ssm_ptrs[gi_d] = inp.gdn_states[gi_d].ssm_state_ptr;
                 e.deferred_gdn[0].ssm_nbytes[gi_d] = inp.gdn_states[gi_d].ssm_nbytes;
@@ -3120,6 +3219,7 @@ pub export fn qwen4_native_sample_lm_head_reject(
             e.deferred_gdn[0].valid = if (ng > 0) 1 else 0;
             e.deferred_gdn[0].acc_len = al;
             e.deferred_gdn[0].row_off = 0;
+            e.deferred_gdn[0].flushed_mask = 0;
             for (0..ng) |gi_d| {
                 e.deferred_gdn[0].ssm_ptrs[gi_d] = e.pending_gdn_ssm_ptrs[gi_d];
                 e.deferred_gdn[0].ssm_nbytes[gi_d] = e.pending_gdn_ssm_nbytes[gi_d];
@@ -3231,6 +3331,7 @@ pub export fn qwen4_native_commit_tree(
     e.deferred_gdn[0].valid = if (ng > 0) 1 else 0;
     e.deferred_gdn[0].acc_len = al;
     e.deferred_gdn[0].row_off = 0;
+    e.deferred_gdn[0].flushed_mask = 0;
     for (0..ng) |gi_d| {
         e.deferred_gdn[0].ssm_ptrs[gi_d] = gdn_states[gi_d].ssm_state_ptr;
         e.deferred_gdn[0].ssm_nbytes[gi_d] = gdn_states[gi_d].ssm_nbytes;
@@ -3621,7 +3722,11 @@ pub export fn qwen4_native_verify_tree_batch(
                 const qk_off = off * 2048 * 4;
                 const v_off = off * 4096 * 4;
                 const bg_off = off * 32 * 8;
-                if (matched_def[b]) |md| {
+                const md_unflushed: ?usize = if (matched_def[b]) |md|
+                    if (((e.deferred_gdn[md].flushed_mask >> @intCast(gi)) & 1) == 0) md else null
+                else
+                    null;
+                if (md_unflushed) |md| {
                     const poff: usize = e.deferred_gdn[md].row_off;
                     const pal = e.deferred_gdn[md].acc_len;
                     const pqk_off = poff * 2048 * 4;
@@ -3972,7 +4077,10 @@ pub export fn qwen4_native_verify_tree_batch(
 
     out.gpu_ms = vc.nowMs() - t0;
     for (0..Q4_MAX_SLOTS) |d| {
-        if (def_consumed[d]) e.deferred_gdn[d].valid = 0;
+        if (def_consumed[d]) {
+            e.deferred_gdn[d].valid = 0;
+            e.deferred_gdn[d].flushed_mask = 0;
+        }
     }
     e.gdn_replay_bank = cur_bank;
     out.tap_bf16 = mtl.dmlx_mtl_buf_contents(e.b_tap_out);
@@ -4191,6 +4299,7 @@ pub export fn qwen4_native_commit_tree_batch(
             e.deferred_gdn[b].valid = if (ng > 0) 1 else 0;
             e.deferred_gdn[b].acc_len = @intCast(slots[b].acc_len);
             e.deferred_gdn[b].row_off = row_off[b];
+            e.deferred_gdn[b].flushed_mask = 0;
             for (0..ng) |gi_d| {
                 e.deferred_gdn[b].ssm_ptrs[gi_d] = slots[b].gdn_states.?[gi_d].ssm_state_ptr;
                 e.deferred_gdn[b].ssm_nbytes[gi_d] = slots[b].gdn_states.?[gi_d].ssm_nbytes;
@@ -4435,6 +4544,7 @@ pub export fn qwen4_native_prefill_chunk(
     var p_lm: f64 = 0;
 
     const t0 = vc.nowMs();
+    var used_qsa_btopk = [_]i32{0} ** Q4_MAX_FULL;
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
     defer shim.release(&cb);
     var enc: ?*anyopaque = null;
@@ -5006,9 +5116,15 @@ pub export fn qwen4_native_prefill_chunk(
                     mtl.dmlx_mtl_enc_dispatch_tg(enc, (ncomp + 7) / 8, 1, 1, 256, 1, 1);
                     mtl.dmlx_mtl_enc_barrier(enc);
 
+                    const top_b_buf = if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10 and e.b_qsa_top_b_save[fi - 5] != null)
+                        e.b_qsa_top_b_save[fi - 5]
+                    else
+                        e.b_qsa_top_b;
+                    if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10) used_qsa_btopk[fi] = @intCast(btopk);
+
                     mtl.dmlx_mtl_enc_set_pso(enc, e.p_qsa_topk_blocks);
                     mtl.dmlx_mtl_enc_set_buf(enc, e.b_qsa_scores, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, e.b_qsa_top_b, 0, 1);
+                    mtl.dmlx_mtl_enc_set_buf(enc, top_b_buf, 0, 1);
                     mtl.dmlx_mtl_enc_set_bytes(enc, &ncomp, @sizeOf(u32), 2);
                     mtl.dmlx_mtl_enc_set_bytes(enc, &btopk, @sizeOf(u32), 3);
                     mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, S, 1, 256, 1, 1);
@@ -5019,7 +5135,7 @@ pub export fn qwen4_native_prefill_chunk(
                     mtl.dmlx_mtl_enc_set_buf(enc, full_k[fi].buf, full_k[fi].offset, 1);
                     mtl.dmlx_mtl_enc_set_buf(enc, full_v[fi].buf, full_v[fi].offset, 2);
                     mtl.dmlx_mtl_enc_set_buf(enc, e.b_row_parent, 0, 3);
-                    mtl.dmlx_mtl_enc_set_buf(enc, e.b_qsa_top_b, 0, 4);
+                    mtl.dmlx_mtl_enc_set_buf(enc, top_b_buf, 0, 4);
                     mtl.dmlx_mtl_enc_set_buf(enc, e.b_qsa_part_o, 0, 5);
                     mtl.dmlx_mtl_enc_set_buf(enc, e.b_qsa_part_ml, 0, 6);
                     mtl.dmlx_mtl_enc_set_bytes(enc, &S, @sizeOf(u32), 7);
@@ -5384,7 +5500,14 @@ pub export fn qwen4_native_prefill_chunk(
     out.argmax_id = if (inp.compute_logits == 2) vc.bufConstPtr(i32, e.b_argmax_ids)[0] else -1;
     out.tap_bf16 = if (inp.capture_taps != 0) mtl.dmlx_mtl_buf_contents(e.b_tap_out) else null;
     out.last_hidden_bf16 = if (inp.compute_logits != 0) @ptrCast(vc.bufConstBytes(e.b_mixed) + last_row_off) else null;
-    for (0..nf) |i| out.full_raw_k[i] = mtl.dmlx_mtl_buf_contents(e.full_raw_k[i]);
+    for (0..nf) |i| {
+        out.full_raw_k[i] = mtl.dmlx_mtl_buf_contents(e.full_raw_k[i]);
+        out.qsa_btopk[i] = used_qsa_btopk[i];
+        out.qsa_top_b[i] = if (used_qsa_btopk[i] > 0 and i >= 5 and i < 10 and e.b_qsa_top_b_save[i - 5] != null)
+            vc.bufConstPtr(i32, e.b_qsa_top_b_save[i - 5])
+        else
+            null;
+    }
     return 0;
 }
 

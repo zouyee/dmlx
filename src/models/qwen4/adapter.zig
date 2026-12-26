@@ -20,6 +20,37 @@ pub const qwen4_stop_protocol = generation.StopProtocol{
     .tool_protocol = .standard_xml,
 };
 
+fn resolveQwen4DrafterDir(allocator: std.mem.Allocator) !?[]u8 {
+    const has_ds2_env = if (std.c.getenv("DMLX_QWEN4_DSPINE2_DIR")) |p| std.mem.span(p).len > 0 else false;
+    const has_ds_env = if (std.c.getenv("DMLX_QWEN4_DSPINE_DIR")) |p| std.mem.span(p).len > 0 else false;
+    const has_df2_env = if (std.c.getenv("DMLX_QWEN4_DFLASH2_DIR")) |p| std.mem.span(p).len > 0 else false;
+    if (has_ds2_env) {
+        return spec_common.resolveDrafterDir(allocator, "DMLX_QWEN4_DSPINE2_DIR", "qwen4-35b-a3b-dspine2-b8", "Qwen4-35B-A3B-DSpine2-b8");
+    }
+    if (has_ds_env or has_df2_env) {
+        return spec_common.resolvePreferredDrafterDir(
+            allocator,
+            "DMLX_QWEN4_DSPINE_DIR",
+            "qwen4-35b-a3b-dspine",
+            "Qwen4-35B-A3B-DSpine",
+            "DMLX_QWEN4_DFLASH2_DIR",
+            "qwen4-35b-a3b-dflash2",
+            "Qwen4-35B-A3B-Dflash2",
+        );
+    }
+    if (try spec_common.resolveDrafterDir(allocator, "DMLX_QWEN4_DSPINE2_DIR", "qwen4-35b-a3b-dspine2-b8", "Qwen4-35B-A3B-DSpine2-b8")) |p| return p;
+    if (try spec_common.resolveDrafterDir(allocator, "DMLX_QWEN4_DSPINE2_DIR", "qwen4-35b-a3b-dspine2", "Qwen4-35B-A3B-DSpine2")) |p| return p;
+    return spec_common.resolvePreferredDrafterDir(
+        allocator,
+        "DMLX_QWEN4_DSPINE_DIR",
+        "qwen4-35b-a3b-dspine",
+        "Qwen4-35B-A3B-DSpine",
+        "DMLX_QWEN4_DFLASH2_DIR",
+        "qwen4-35b-a3b-dflash2",
+        "Qwen4-35B-A3B-Dflash2",
+    );
+}
+
 fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
     const runner: *native_runner_mod.Qwen4NativeRunner = @ptrCast(@alignCast(raw_runner));
     const depth = speculative_mtp orelse {
@@ -30,15 +61,7 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
         runner.disableSpeculative();
         return false;
     }
-    const dir_opt = spec_common.resolvePreferredDrafterDir(
-        allocator,
-        "DMLX_QWEN4_DSPINE_DIR",
-        "qwen4-35b-a3b-dspine",
-        "Qwen4-35B-A3B-DSpine",
-        "DMLX_QWEN4_DFLASH2_DIR",
-        "qwen4-35b-a3b-dflash2",
-        "Qwen4-35B-A3B-Dflash2",
-    ) catch |err| {
+    const dir_opt = resolveQwen4DrafterDir(allocator) catch |err| {
         std.log.warn("[qwen4] Zero-MLX native drafter dir resolution failed ({}); staying in plain decode", .{err});
         runner.disableSpeculative();
         return false;

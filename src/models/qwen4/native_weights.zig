@@ -285,10 +285,10 @@ pub const Qwen4NativeWeights = struct {
             ld.sh_down = layer.moe.sh_down.toView();
         }
 
-        var taps: [5]i32 = .{-1} ** 5;
+        var taps: [8]i32 = .{-1} ** 8;
         var tap_cnt: i32 = 0;
         if (tap_ids) |tids| {
-            tap_cnt = @intCast(@min(tids.len, 5));
+            tap_cnt = @intCast(@min(tids.len, 8));
             for (0..@intCast(tap_cnt)) |ti| {
                 taps[ti] = @intCast(tids[ti] + 1);
             }

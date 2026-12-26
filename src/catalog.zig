@@ -69,6 +69,17 @@ pub const entries = [_]Entry{
         .required_files = &.{ "config.json", "model.safetensors" },
     },
     .{
+        .alias = "qwen4-35b-a3b-dspine2-b8",
+        .hf_repo = "tencent/Qwen4-35B-A3B-DSpine2",
+        .blurb = "Tencent DSpine2-b8 zero-draft-KV drafter for Qwen4-35B-A3B (code & long-context)",
+        .approx_size_gb = 1.0,
+        .min_ram_gb = 32,
+        .role = .mtp_drafter,
+        .companion = "qwen4-35b-a3b-4bit",
+        .dir_name = "Qwen4-35B-A3B-DSpine2-b8",
+        .required_files = &.{ "config.json", "model.safetensors" },
+    },
+    .{
         .alias = "qwen3.8-27b-4bit",
         .hf_repo = "mlx-community/Qwen3.8-27B-4bit",
         .blurb = "Qwen3.8 27B chat, MLX 4-bit, vision-capable (flagship)",
