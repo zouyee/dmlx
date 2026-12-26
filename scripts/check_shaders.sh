@@ -15,7 +15,7 @@ python3 - "$DIR" <<'PY'
 import glob, sys, os
 root = sys.argv[1]
 files = sorted(glob.glob(os.path.join(root, "*.metal"))) + ["src/models/moe_kernel.metal"]
-assert len(files) >= 18, f"expected >=18 .metal shaders, found {len(files)}"
+assert len(files) >= 20, f"expected >=20 .metal shaders, found {len(files)}"
 for path in files:
     raw = open(path, "rb").read()
     for i, b in enumerate(raw):

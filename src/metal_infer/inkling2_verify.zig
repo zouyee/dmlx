@@ -630,35 +630,7 @@ const Ink2EngineImpl = struct {
     pf_final_bf16: ?*anyopaque = null,
     pf_tap: ?*anyopaque = null,
 
-    fn deinit(self: *Ink2EngineImpl) void {
-        if (self.pending_commit_cb) |cb| {
-            mtl.dmlx_mtl_cmdbuf_wait(cb);
-            shim.release(&self.pending_commit_cb);
-        }
-        vc.drainQueue(self.queue);
-
-        if (self.prefill_gemm) |g| {
-            gemm_mod.dmlx_prefill_gemm_destroy(g);
-            self.prefill_gemm = null;
-        }
-        if (self.lmhead) |l| {
-            lmhead_mod.dmlx_lmhead_destroy(l);
-            self.lmhead = null;
-        }
-        for (&self.kv_q8) |*b| b.deinitWithResidency(self.residency_set);
-        vc.destroyResidency(self.queue, &self.residency_set);
-
-        for (&self.k_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.v_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.pk_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.pv_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.ks_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.kb_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.vs_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.vb_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.conv_wrap) |*row| for (row) |*v| for (v) |*c| c.deinit();
-        for (&self.tape) |*t| t.deinit();
-
+    fn releasePfScratch(self: *Ink2EngineImpl) void {
         shim.release(&self.pf_emb_raw);
         shim.release(&self.pf_vis_stage);
         shim.release(&self.pf_h);
@@ -702,6 +674,39 @@ const Ink2EngineImpl = struct {
         shim.release(&self.pf_final_half);
         shim.release(&self.pf_final_bf16);
         shim.release(&self.pf_tap);
+        self.pf_alloc = false;
+    }
+
+    fn deinit(self: *Ink2EngineImpl) void {
+        if (self.pending_commit_cb) |cb| {
+            mtl.dmlx_mtl_cmdbuf_wait(cb);
+            shim.release(&self.pending_commit_cb);
+        }
+        vc.drainQueue(self.queue);
+
+        if (self.prefill_gemm) |g| {
+            gemm_mod.dmlx_prefill_gemm_destroy(g);
+            self.prefill_gemm = null;
+        }
+        if (self.lmhead) |l| {
+            lmhead_mod.dmlx_lmhead_destroy(l);
+            self.lmhead = null;
+        }
+        for (&self.kv_q8) |*b| b.deinitWithResidency(self.residency_set);
+        vc.destroyResidency(self.queue, &self.residency_set);
+
+        for (&self.k_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.v_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.pk_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.pv_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.ks_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.kb_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.vs_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.vb_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.conv_wrap) |*row| for (row) |*v| for (v) |*c| c.deinit();
+        for (&self.tape) |*t| t.deinit();
+
+        self.releasePfScratch();
 
         shim.release(&self.buf_emb_raw);
         shim.release(&self.buf_h);
@@ -2547,8 +2552,28 @@ fn ensurePfScratch(eng: *Ink2EngineImpl) bool {
     eng.pf_final_half = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
     eng.pf_final_bf16 = vc.allocShared(dev, PF_MAX_L * H * 2, null);
     eng.pf_tap = vc.allocShared(dev, PF_MAX_L * MAX_TAPS * H * 2, null);
+    const all_ok = eng.pf_emb_raw != null and eng.pf_vis_stage != null and eng.pf_h != null and
+        eng.pf_prelude_h != null and eng.pf_normed_res != null and eng.pf_blocks != null and
+        eng.pf_prelude_blocks != null and eng.pf_bank_blocks != null and eng.pf_bank_hidden != null and
+        eng.pf_messages != null and eng.pf_messages_alt != null and eng.pf_depth_out != null and
+        eng.pf_gate_jn != null and eng.pf_gate_pf != null and eng.pf_qkv_in != null and
+        eng.pf_mlp_in_h != null and eng.pf_mlp_in_bf16 != null and eng.pf_residual != null and
+        eng.pf_normed_states != null and eng.pf_qrg != null and eng.pf_k_dyn_proj != null and
+        eng.pf_v_dyn_proj != null and eng.pf_k_conv != null and eng.pf_v_conv != null and
+        eng.pf_qt != null and eng.pf_rel != null and eng.pf_attn_gated_h != null and
+        eng.pf_tk != null and eng.pf_tv != null and eng.pf_conv_in[0] != null and
+        eng.pf_conv_in[1] != null and eng.pf_conv_in[2] != null and eng.pf_conv_in[3] != null and
+        eng.pf_router_logits != null and eng.pf_eids != null and eng.pf_rw != null and
+        eng.pf_rowmap != null and eng.pf_active_meta != null and eng.pf_moe_xs != null and
+        eng.pf_moe_act != null and eng.pf_moe_pair_out != null and eng.pf_conv_idx != null and
+        eng.pf_tau != null and eng.pf_final_half != null and eng.pf_final_bf16 != null and
+        eng.pf_tap != null;
+    if (!all_ok) {
+        eng.releasePfScratch();
+        return false;
+    }
     eng.pf_alloc = true;
-    return eng.pf_emb_raw != null and eng.pf_tap != null and eng.pf_moe_pair_out != null;
+    return true;
 }
 
 fn encodePfCommitConvStrided(
@@ -4156,6 +4181,13 @@ pub export fn inkling2_native_prefill_chunk(
     const in = in_opt orelse return -1;
     const out = out_opt orelse return -1;
     if (in.S <= 0 or in.S > @as(i32, PF_MAX_L)) return -1;
+
+    // Wait any prior async commit (including `kv_q8.compactLayer`) before
+    // `kv_q8.reset`/`ensureCapacity` copies or replaces slabs on the CPU.
+    if (eng.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&eng.pending_commit_cb);
+    }
 
     const q8_slot: ?usize = if (eng.num_visits > 0 and in.visits[0].is_affine8 == 0)
         kv_mod.pickHadamardPrefillSlot(&eng.kv_q8, in.visits[0].k_slab_ptr)

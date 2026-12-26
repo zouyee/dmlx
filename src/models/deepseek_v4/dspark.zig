@@ -334,7 +334,15 @@ pub const DSparkEngine = struct {
     }
 
     pub fn hasFullBackbone(self: *const DSparkEngine) bool {
-        return self.initialized and self.main_proj_f32 != null and self.layers[0].hc_attn_fn != null and self.hc_head_fn != null;
+        if (!self.initialized or self.main_proj_f32 == null) return false;
+        if (self.hc_head_fn == null or self.hc_head_base == null or self.hc_head_scale == null) return false;
+        for (0..DSPARK_N_LAYERS) |l| {
+            const lw = &self.layers[l];
+            if (lw.hc_attn_fn == null or lw.hc_attn_base == null or lw.hc_attn_scale == null) return false;
+            if (lw.hc_ffn_fn == null or lw.hc_ffn_base == null or lw.hc_ffn_scale == null) return false;
+            if (lw.gate_weight == null) return false;
+        }
+        return true;
     }
 
     pub fn accumulateTargetHidden(self: *DSparkEngine, hidden_4x: []const f32, layer_idx: usize) void {
@@ -535,6 +543,7 @@ pub const DSparkEngine = struct {
     pub fn forwardDraft(
         self: *DSparkEngine,
         moe_exec: *moe_mod.Dsv4MoeExecutor,
+        target_final_norm: ?[]const f32,
         anchor_token_id: u32,
         start_pos: usize,
         draft_logits_out: []f32,
@@ -624,11 +633,18 @@ pub const DSparkEngine = struct {
             }
         }
 
+        const final_norm_w: ?[]const f32 = if (target_final_norm) |tfn|
+            (if (tfn.len >= DIM) tfn else self.final_norm)
+        else
+            self.final_norm;
         for (0..self.block_size) |k| {
             const res_k = self.buf_draft_hidden[k * MHC_MULT * DIM ..].ptr;
             var compressed: [DIM]f32 = undefined;
+            var normed: [DIM]f32 = undefined;
             mhc.hyper_head_compress(self.hc_head_fn.?.ptr, self.hc_head_base.?.ptr, self.hc_head_scale.?.ptr, res_k, &compressed);
-            try moe_exec.computeLogits(&compressed, draft_logits_out[k * self.vocab_size ..][0..self.vocab_size]);
+            // Match legacy `moe_infer_get_logits`: apply final RMSNorm before projecting through lm_head.
+            rmsNormCpu(&compressed, final_norm_w, &normed);
+            try moe_exec.computeLogits(&normed, draft_logits_out[k * self.vocab_size ..][0..self.vocab_size]);
         }
         return self.block_size;
     }
@@ -665,7 +681,12 @@ pub fn sampleMarkovBias(
     draft_tokens: []u32,
 ) usize {
     if (block_size == 0 or vocab_size == 0) return 0;
-    if (markov_w1 == null or markov_w2 == null) {
+    const min_markov = vocab_size *| markov_rank;
+    const valid_markov = markov_rank > 0 and
+        markov_w1 != null and markov_w2 != null and
+        markov_w1.?.len >= min_markov and markov_w2.?.len >= min_markov and
+        anchor_token_id < vocab_size;
+    if (!valid_markov) {
         for (0..block_size) |k| {
             const lk = draft_logits[k * vocab_size ..][0..vocab_size];
             var best: usize = 0;
@@ -752,4 +773,47 @@ test "DSpark: Markov transition bias and commitAccepted validation" {
     var dummy = [_]f32{0.0} ** 4;
     try std.testing.expectError(error.InvalidCommitArgument, eng.commitAccepted(&dummy, 0, 0, 0));
     try std.testing.expectError(error.DSparkNotReady, eng.commitAccepted(&dummy, 2, 1, 0));
+}
+
+test "DSpark: hasFullBackbone validates all layers and sampleMarkovBias guards OOB anchor" {
+    var eng = DSparkEngine{
+        .allocator = std.testing.allocator,
+        .weight_arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .initialized = true,
+    };
+    defer eng.weight_arena.deinit();
+
+    var stub = [_]f32{1.0};
+    eng.main_proj_f32 = &stub;
+    eng.hc_head_fn = &stub;
+    eng.hc_head_base = &stub;
+    eng.hc_head_scale = &stub;
+    eng.layers[0].hc_attn_fn = &stub;
+    eng.layers[0].hc_attn_base = &stub;
+    eng.layers[0].hc_attn_scale = &stub;
+    eng.layers[0].hc_ffn_fn = &stub;
+    eng.layers[0].hc_ffn_base = &stub;
+    eng.layers[0].hc_ffn_scale = &stub;
+    eng.layers[0].gate_weight = &stub;
+    // Layers 1..2 still missing required weights: must report false.
+    try std.testing.expect(!eng.hasFullBackbone());
+
+    for (1..DSPARK_N_LAYERS) |l| {
+        eng.layers[l].hc_attn_fn = &stub;
+        eng.layers[l].hc_attn_base = &stub;
+        eng.layers[l].hc_attn_scale = &stub;
+        eng.layers[l].hc_ffn_fn = &stub;
+        eng.layers[l].hc_ffn_base = &stub;
+        eng.layers[l].hc_ffn_scale = &stub;
+        eng.layers[l].gate_weight = &stub;
+    }
+    try std.testing.expect(eng.hasFullBackbone());
+
+    // OOB anchor_token_id >= vocab_size must safely fall back to greedy argmax without OOB slice.
+    const w1 = [_]f32{ 1, 0, 0, 0, 0, 0, 0, 1 };
+    const w2 = [_]f32{ 0, 10, 0, 0, 0, 0, 10, 0 };
+    var logits = [_]f32{ 0.1, 0.9, 0.2, 0.0, 0.5, 0.1, 0.8, 0.2 };
+    var out_toks = [_]u32{ 0, 0 };
+    try std.testing.expectEqual(@as(usize, 2), sampleMarkovBias(&w1, &w2, 4, 2, 2, &logits, 999, &out_toks));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, &out_toks);
 }

@@ -405,7 +405,7 @@ pub const Dsv4NativeRunner = struct {
             return 1;
         }
 
-        const n_draft = try ds.forwardDraft(&self.moe, anchor_tok, self.pos, self.dspark_draft_logits);
+        const n_draft = try ds.forwardDraft(&self.moe, self.weights.final_norm, anchor_tok, self.pos, self.dspark_draft_logits);
         if (n_draft == 0) {
             out_tokens[0] = try self.forwardTokens(&.{anchor_tok}, null);
             return 1;

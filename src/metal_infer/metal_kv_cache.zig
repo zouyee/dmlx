@@ -430,6 +430,7 @@ pub const KvPipelines = struct {
         attn_scale: f32,
         n_tokens: i32,
     ) void {
+        if (n_heads <= 0 or n_kv_heads <= 0 or head_dim <= 0 or n_tokens <= 0) return;
         switch (layer.format) {
             .q4_gs32 => {
                 ec.setPso(enc, self.pso_flash_q4_gs32);

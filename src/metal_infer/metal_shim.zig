@@ -251,7 +251,7 @@ pub const EncoderCache = struct {
     pso: ?*anyopaque = null,
     bufs: [32]?*anyopaque = .{null} ** 32,
     offs: [32]usize = .{0} ** 32,
-    is_bytes: [32]bool = .{false} ** 32,
+    valid_mask: u32 = 0,
 
     pub fn reset(self: *EncoderCache) void {
         self.* = .{};
@@ -264,21 +264,25 @@ pub const EncoderCache = struct {
     }
 
     pub fn setBuf(self: *EncoderCache, enc: *anyopaque, buf: ?*anyopaque, off: usize, idx: u32) void {
-        if (idx < 32 and !self.is_bytes[idx] and self.bufs[idx] == buf and self.offs[idx] == off) return;
-        c_api.dmlx_mtl_enc_set_buf(enc, buf, off, idx);
         if (idx < 32) {
+            const bit: u32 = @as(u32, 1) << @intCast(idx);
+            if ((self.valid_mask & bit) != 0 and self.bufs[idx] == buf and self.offs[idx] == off) return;
+            c_api.dmlx_mtl_enc_set_buf(enc, buf, off, idx);
             self.bufs[idx] = buf;
             self.offs[idx] = off;
-            self.is_bytes[idx] = false;
+            self.valid_mask |= bit;
+            return;
         }
+        c_api.dmlx_mtl_enc_set_buf(enc, buf, off, idx);
     }
 
     pub fn setBytes(self: *EncoderCache, enc: *anyopaque, data: *const anyopaque, len: usize, idx: u32) void {
         c_api.dmlx_mtl_enc_set_bytes(enc, data, len, idx);
         if (idx < 32) {
+            const bit: u32 = @as(u32, 1) << @intCast(idx);
             self.bufs[idx] = null;
             self.offs[idx] = 0;
-            self.is_bytes[idx] = true;
+            self.valid_mask &= ~bit;
         }
     }
 };
@@ -511,4 +515,36 @@ test "metal_shim StaticIcbCache records, replays with mutated uniforms, and re-r
         try std.testing.expectApproxEqAbs(expected, y2_ptr[i], 1e-4);
     }
     try std.testing.expectEqual(@as(u32, 3), cache.replay_count);
+}
+
+test "EncoderCache tracks valid_mask across reset and setBytes" {
+    const dev = c_api.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer c_api.dmlx_mtl_release(dev);
+    const queue = c_api.dmlx_mtl_create_queue(dev) orelse return error.QueueFailed;
+    defer c_api.dmlx_mtl_release(queue);
+    const buf = allocBuf(dev, 64, false) orelse return error.AllocFailed;
+    defer c_api.dmlx_mtl_release(buf);
+    const cb = c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
+    defer c_api.dmlx_mtl_release(cb);
+    const enc = c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+    defer {
+        c_api.dmlx_mtl_enc_end(enc);
+        c_api.dmlx_mtl_release(enc);
+    }
+
+    var ec = EncoderCache{};
+    try std.testing.expectEqual(@as(u32, 0), ec.valid_mask);
+    ec.setBuf(enc, null, 0, 2);
+    try std.testing.expectEqual(@as(u32, 1 << 2), ec.valid_mask);
+    ec.setBuf(enc, buf, 0, 2);
+    try std.testing.expectEqual(@as(u32, 1 << 2), ec.valid_mask);
+    try std.testing.expectEqual(buf, ec.bufs[2]);
+
+    const val: u32 = 7;
+    ec.setBytes(enc, &val, @sizeOf(u32), 2);
+    try std.testing.expectEqual(@as(u32, 0), ec.valid_mask & (1 << 2));
+    try std.testing.expectEqual(@as(?*anyopaque, null), ec.bufs[2]);
+
+    ec.reset();
+    try std.testing.expectEqual(@as(u32, 0), ec.valid_mask);
 }

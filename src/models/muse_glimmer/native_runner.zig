@@ -279,7 +279,7 @@ pub const MuseGlimmerNativeRunner = struct {
         const pol_bits = runtime_config.defaultKvQuantBits();
         const kv_bits: u8 = if (pol_bits == 16) 0 else pol_bits;
 
-        const eng = try buildEngine(allocator, &cfg, &embed_tokens, &final_norm, if (lm_head) |*lh| lh else null, layers, kv_bits);
+        const eng = try buildEngine(allocator, &rt, &cfg, &embed_tokens, &final_norm, if (lm_head) |*lh| lh else null, layers, kv_bits);
         errdefer muse_nv.muse_glimmer_native_destroy(eng);
 
         self.* = .{
@@ -327,6 +327,7 @@ pub const MuseGlimmerNativeRunner = struct {
         if (eff_bits == self.full_attn_kv_bits) return;
         const next_eng = buildEngine(
             self.allocator,
+            &self.rt,
             &self.cfg,
             &self.embed_tokens,
             &self.final_norm,
@@ -1886,6 +1887,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
 fn buildEngine(
     allocator: std.mem.Allocator,
+    rt: *const MetalRuntime,
     cfg: *const MuseGlimmerConfig,
     embed_tokens: *const NativeLinear,
     final_norm: *const Buf,
@@ -1936,8 +1938,8 @@ fn buildEngine(
         .final_logit_softcap = cfg.text.final_logit_softcapping,
         .tap_layers = @splat(0),
         .tap_count = 0,
-        .shared_dev = null,
-        .shared_queue = null,
+        .shared_dev = rt.device(),
+        .shared_queue = rt.queue(),
         .embed_tokens = embed_tokens.toView(),
         .final_norm_f32 = .{ .ptr = final_norm.constPtr(), .nbytes = final_norm.nbytes() },
         .lm_head = if (lm_head) |lh| lh.toView() else embed_tokens.toView(),

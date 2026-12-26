@@ -957,7 +957,7 @@ pub fn handleRealtimeConnection(
     var peer_closed = false;
     var last_rx_ns = monotonicNs();
     var ping_sent_ns: u64 = 0;
-    while (!peer_closed and !sender.hasFailed() and state.running) {
+    while (!peer_closed and !sender.hasFailed() and state.engine_running.load(.acquire)) {
         var ev = proto.pollClientEvent(allocator, io, sink, &ws_reader, 100);
         defer ev.deinit(allocator);
         if (ev != .would_block) {

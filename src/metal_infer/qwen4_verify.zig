@@ -746,6 +746,7 @@ const Qwen4EngineImpl = struct {
             for (self.rt_registered_bufs.items) |b| {
                 rt_mod.dmlx_rt_unregister_external_buf(rt, b, 0);
             }
+            rt_mod.dmlx_rt_residency_commit(rt);
         }
         self.rt_registered_bufs.deinit(std.heap.c_allocator);
 
@@ -1709,9 +1710,11 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
             const tx = alloc.alloc(f32, Q4_MAX_PREFILL * 2048) catch null;
             const ty = alloc.alloc(f32, Q4_MAX_PREFILL * sme_tile_n) catch null;
             if (tw != null and tx != null and ty != null) {
-                const bk = vc.allocShared(dev, Q4_MAX_PREFILL * 8192 * 2, &rl);
-                const bv = vc.allocShared(dev, Q4_MAX_PREFILL * 2048 * 2, &rl);
+                var bk = vc.allocShared(dev, Q4_MAX_PREFILL * 8192 * 2, null);
+                var bv = vc.allocShared(dev, Q4_MAX_PREFILL * 2048 * 2, null);
                 if (bk != null and bv != null) {
+                    rl.add(bk);
+                    rl.add(bv);
                     e.sme_tile_w_f32 = tw;
                     e.sme_ple_x_f32 = tx;
                     e.sme_tile_y_f32 = ty;
@@ -1719,6 +1722,8 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
                     e.b_ple_val_cpu = bv;
                     e.cpu_sme_ple = true;
                 } else {
+                    shim.release(&bk);
+                    shim.release(&bv);
                     alloc.free(tw.?);
                     alloc.free(tx.?);
                     alloc.free(ty.?);
@@ -1773,6 +1778,12 @@ pub export fn qwen4_native_destroy(eng: ?*Qwen4NativeEngine) callconv(.c) void {
 pub export fn qwen4_native_sync(eng: ?*Qwen4NativeEngine) callconv(.c) void {
     const e = fromHandle(eng) orelse return;
     flushPendingVerify(e);
+    // Wait any prior async commit (including `kv_q8.compactLayer`) before
+    // `kv_q8.reset`/`ensureCapacity` copies or replaces slabs on the CPU.
+    if (e.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&e.pending_commit_cb);
+    }
     flushDeferredGdnSsm(e, null, false);
     if (e.pending_commit_cb) |cb| {
         mtl.dmlx_mtl_cmdbuf_wait(cb);
@@ -4301,6 +4312,12 @@ pub export fn qwen4_native_prefill_chunk(
     if (inp.S < 1 or inp.S > @as(i32, Q4_MAX_PREFILL)) return -1;
 
     flushPendingVerify(e);
+    // Wait any prior async commit (including `kv_q8.compactLayer`) before
+    // `kv_q8.reset`/`ensureCapacity` copies or replaces slabs on the CPU.
+    if (e.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&e.pending_commit_cb);
+    }
     flushDeferredGdnSsm(e, null, false);
     const dev = e.dev.?;
     const ng: usize = @intCast(e.num_gdn);
@@ -5447,6 +5464,12 @@ pub export fn qwen4_native_prefill_batch(
     if (S < 1 or S > Q4_MAX_PREFILL) return -1;
 
     flushPendingVerify(e);
+    // Wait any prior async commit (including `kv_q8.compactLayer`) before
+    // `kv_q8.reset`/`ensureCapacity` copies or replaces slabs on the CPU.
+    if (e.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&e.pending_commit_cb);
+    }
     flushDeferredGdnSsm(e, null, false);
     const dev = e.dev.?;
     const ng: usize = @intCast(e.num_gdn);

@@ -32,6 +32,7 @@ const char *dmlx_shader_gemma4_verify(void);
 const char *dmlx_shader_qwen3_omni_verify(void);
 const char *dmlx_shader_graph_ops(void);
 const char *dmlx_shader_qwen4_ane(void);
+const char *dmlx_shader_ane_split(void);
 
 #ifdef __cplusplus
 }

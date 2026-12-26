@@ -2932,6 +2932,12 @@ pub export fn qwen38_native_prefill_chunk(
     const dev = eng.dev orelse return -1;
     const queue = eng.queue orelse return -1;
 
+    // Wait any prior async commit (including `kv_q8.compactLayer`) before
+    // `kv_q8.ensureCapacity` copies or replaces slabs on the CPU.
+    if (eng.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&eng.pending_commit_cb);
+    }
     flushDeferredGdnSsm(eng, null, false);
     if (!ensurePrefillScratch(eng)) return -1;
 
@@ -3373,7 +3379,8 @@ fn ensureAnePrefillScratch(eng: *Qwen38EngineImpl, need_half: u32, need_tap: boo
         eng.ane_attn_sin = shim.allocBuf(dev, (2 * S) * 64 * 4, false);
         eng.ane_logits = shim.allocBuf(dev, V * 2, false);
         if (eng.ane_h[0] == null or eng.ane_h[1] == null or eng.ane_normed[0] == null or eng.ane_normed[1] == null or
-            eng.ane_normed2[0] == null or eng.ane_normed2[1] == null or eng.ane_branch == null or
+            eng.ane_normed2[0] == null or eng.ane_normed2[1] == null or eng.ane_gpu_ffn[0] == null or
+            eng.ane_gpu_ffn[1] == null or eng.ane_branch == null or
             eng.ane_gdn_qkv == null or eng.ane_gdn_z == null or eng.ane_gdn_a == null or eng.ane_gdn_b == null or
             eng.ane_gdn_q == null or eng.ane_gdn_k == null or eng.ane_gdn_v == null or
             eng.ane_gdn_beta == null or eng.ane_gdn_g == null or eng.ane_gdn_y == null or eng.ane_gdn_gated == null or
@@ -3828,6 +3835,10 @@ pub export fn qwen38_native_ane_prefill_chunk(
     const dev = eng.dev orelse return -1;
     const queue = eng.queue orelse return -1;
 
+    if (eng.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&eng.pending_commit_cb);
+    }
     flushDeferredGdnSsm(eng, null, false);
     if (!ensureAnePrefillScratch(eng, @intCast(max_half), inp.capture_taps != 0)) return -1;
 

@@ -335,8 +335,15 @@ int dmlx_ane_shim_eval_named_async_events(
     DmlxAneCompletionFn cb,
     void *cb_ctx
 ) {
-    if (!handle || !proc_name || !input_names || !inputs || !output || !output->iosurface || n_inputs == 0) {
+    id<MTLSharedEvent> sev_early = mtl_shared_event ? (__bridge id<MTLSharedEvent>)mtl_shared_event : nil;
+    void (^fail_early)(void) = ^{
+        if (sev_early && signal_value > 0 && sev_early.signaledValue < signal_value) {
+            sev_early.signaledValue = signal_value;
+        }
         if (cb) cb(cb_ctx, 0);
+    };
+    if (!handle || !proc_name || !input_names || !inputs || !output || !output->iosurface || n_inputs == 0) {
+        fail_early();
         return -1;
     }
     @autoreleasepool {
@@ -348,7 +355,7 @@ int dmlx_ane_shim_eval_named_async_events(
         NSString *pname = [NSString stringWithUTF8String:proc_name];
         NSNumber *id_val = pname ? ids[pname] : nil;
         if (!symbols || !procedures || !id_val || id_val.unsignedIntegerValue >= procedures.count) {
-            if (cb) cb(cb_ctx, 0);
+            fail_early();
             return -2;
         }
         NSDictionary *entry = procedures[id_val.unsignedIntegerValue];
@@ -356,14 +363,14 @@ int dmlx_ane_shim_eval_named_async_events(
         NSArray *in_indices = entry[@"ANEFModelInputSymbolIndexArray"];
         NSNumber *out_idx = [entry[@"ANEFModelOutputSymbolIndexArray"] firstObject];
         if (!proc_id || in_indices.count != n_inputs || !out_idx) {
-            if (cb) cb(cb_ctx, 0);
+            fail_early();
             return -2;
         }
 
         Class surf_cls = NSClassFromString(@"_ANEIOSurfaceObject");
         Class req_cls = NSClassFromString(@"_ANERequest");
         if (!surf_cls || !req_cls) {
-            if (cb) cb(cb_ctx, 0);
+            fail_early();
             return -2;
         }
 
@@ -371,12 +378,12 @@ int dmlx_ane_shim_eval_named_async_events(
         for (NSNumber *idx in in_indices) {
             NSUInteger sym_idx = idx.unsignedIntegerValue;
             if (sym_idx >= symbols.count) {
-                if (cb) cb(cb_ctx, 0);
+                fail_early();
                 return -2;
             }
             const char *sym = [symbols[sym_idx] UTF8String];
             if (!sym) {
-                if (cb) cb(cb_ctx, 0);
+                fail_early();
                 return -2;
             }
             IOSurfaceRef found = NULL;
@@ -387,13 +394,13 @@ int dmlx_ane_shim_eval_named_async_events(
                 }
             }
             if (!found) {
-                if (cb) cb(cb_ctx, 0);
+                fail_early();
                 return -2;
             }
             [in_arr addObject:[surf_cls objectWithIOSurface:found]];
         }
 
-        id<MTLSharedEvent> sev = mtl_shared_event ? (__bridge id<MTLSharedEvent>)mtl_shared_event : nil;
+        id<MTLSharedEvent> sev = sev_early;
         id ev_obj = nil;
         if (sev && (wait_value > 0 || signal_value > 0)) {
             Class evs_cls = NSClassFromString(@"_ANESharedEvents");
@@ -421,7 +428,7 @@ int dmlx_ane_shim_eval_named_async_events(
                                sharedEvents:ev_obj
                           transactionHandle:nil];
         if (!req) {
-            if (cb) cb(cb_ctx, 0);
+            fail_early();
             return -3;
         }
 
@@ -433,8 +440,16 @@ int dmlx_ane_shim_eval_named_async_events(
             }
             if (cb) cb(cb_ctx, success ? 1 : 0);
         };
+        // Keep model box and IOSurface wrappers strongly retained until hardware completion
+        // even if the timeout path advances the event early.
+        DmlxAneModelBox *keep_box = box;
+        NSArray *keep_in = in_arr;
+        id keep_out = out_obj;
         [req setCompletionHandler:^(BOOL success, NSError *error) {
             (void)error;
+            (void)keep_box;
+            (void)keep_in;
+            (void)keep_out;
             finish(success);
         }];
         if (timeout_sec > 0 && sev && signal_value > 0) {

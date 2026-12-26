@@ -990,7 +990,10 @@ pub export fn qwen3_omni_native_decode_batch(
     const lm_prm = [4]u32{ 2048, @intCast(eng.vocab_size), 0, B };
 
     var max_write_pos: u32 = 0;
+    const min_kv_cap: i32 = if (eng.num_layers > 0) kv_views[0].kv_cap else 0;
     for (0..bu) |bi| {
+        if (write_positions[bi] < 0) return -1;
+        if (eng.num_layers > 0 and write_positions[bi] >= min_kv_cap) return -1;
         const wp: u32 = @intCast(write_positions[bi]);
         if (wp > max_write_pos) max_write_pos = wp;
     }
@@ -1224,7 +1227,8 @@ pub export fn qwen3_omni_native_prefill_chunk(
     out_last_logits_bf16: ?*anyopaque,
 ) callconv(.c) c_int {
     const eng = asThinker(eng_raw) orelse return -1;
-    if (S < 1 or S > @as(i32, OMNI_MAX_PREFILL)) return -1;
+    if (start_pos < 0 or S < 1 or S > @as(i32, OMNI_MAX_PREFILL)) return -1;
+    if (eng.num_layers > 0 and (kv_views[0].kv_cap <= 0 or start_pos + S > kv_views[0].kv_cap)) return -1;
     if (compute_last_logits == 2 and S > @as(i32, OMNI_MAX_BATCH)) return -1;
     if (eng.p_qk_norm_rope_kvwrite_causal == null or eng.p_gqa_causal_attn == null) return -2;
 

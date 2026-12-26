@@ -255,6 +255,7 @@ pub const Qwen4NativeStates = struct {
     }
 
     pub fn deinit(self: *Qwen4NativeStates) void {
+        self.rt.waitPendingClears();
         for (self.full) |*f| f.deinit(self.rt);
         self.allocator.free(self.full);
         for (self.gdn) |*g| g.deinit(self.rt);

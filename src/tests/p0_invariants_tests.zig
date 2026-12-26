@@ -64,9 +64,12 @@ test "p0: standalone Metal shaders and headers contain ASCII only" {
         checked += 1;
     }
     try checkAsciiOnly(alloc, "src/metal_infer/metal_common.h");
+    try checkAsciiOnly(alloc, "src/metal_infer/metal_shim.h");
+    try checkAsciiOnly(alloc, "src/metal_infer/ane_common.h");
+    try checkAsciiOnly(alloc, "src/metal_infer/ane_shim.h");
     try checkAsciiOnly(alloc, "src/metal_infer/shaders.h");
     try checkAsciiOnly(alloc, "src/models/moe_kernel.metal");
-    try std.testing.expect(checked >= 17);
+    try std.testing.expect(checked >= 20);
 }
 
 fn expectStopTokensValid(stops: []const u32, expected_eos: []const u32) !void {

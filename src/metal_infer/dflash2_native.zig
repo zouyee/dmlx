@@ -922,10 +922,19 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
             has_shared_lm = true;
         }
     }
-    if (desc.runtime != null and dev == null) {
+    if (desc.runtime != null) {
         const rt: *const rt_mod.c_api.DmlxMetalRuntime = @ptrCast(desc.runtime.?);
-        if (rt_mod.dmlx_rt_device(rt)) |r_dev| {
-            dev = shim.retain(r_dev);
+        if (dev == null) {
+            if (rt_mod.dmlx_rt_device(rt)) |r_dev| {
+                dev = shim.retain(r_dev);
+            }
+        }
+        // Share the runtime's command queue so async zero-copy `observe_*` CBs serialize
+        // strictly with target-engine verify/prefill writes to `tap_bf16`.
+        if (q == null) {
+            if (rt_mod.dmlx_rt_queue(rt)) |r_q| {
+                q = shim.retain(r_q);
+            }
         }
     }
     if (dev == null) dev = mtl.dmlx_mtl_create_default_device();
@@ -1618,7 +1627,7 @@ pub export fn dflash2_native_observe_decode(
     rings: [*]const DFlash2RingLayerView,
 ) callconv(.c) c_int {
     const e = asEngine(eng_raw) orelse return -1;
-    if (k <= 0 or k > 32) return -1;
+    if (k <= 0 or k > 32 or tap_rows_total <= 0 or capacity <= 0 or ring_slots <= 0 or write_start < 0) return -1;
     e.waitPendingObserve();
     refreshRingCache(e, rings);
 
@@ -1674,7 +1683,9 @@ pub export fn dflash2_native_observe_decode_pair(
     rings_b: [*]const DFlash2RingLayerView,
 ) callconv(.c) c_int {
     const e = asEngine(eng_raw) orelse return -1;
-    if (k_a <= 0 or k_b <= 0 or (k_a + k_b) > 8) return -1;
+    if (k_a <= 0 or k_b <= 0 or (k_a + k_b) > 8 or tap_rows_total <= 0) return -1;
+    if (capacity_a <= 0 or ring_slots_a <= 0 or write_start_a < 0) return -1;
+    if (capacity_b <= 0 or ring_slots_b <= 0 or write_start_b < 0) return -1;
     e.waitPendingObserve();
     refreshRingCache(e, rings_a);
     refreshRingCacheB(e, rings_b);
@@ -1788,11 +1799,12 @@ pub export fn dflash2_native_observe_decode_batch(
     var k_tot: i32 = 0;
     for (0..bu) |b| {
         if (slots[b].k < 0) return -1;
+        if (slots[b].k > 0 and (slots[b].capacity <= 0 or slots[b].ring_slots <= 0 or slots[b].write_start < 0)) return -1;
         row_off[b] = k_tot;
         k_tot += slots[b].k;
     }
     if (k_tot == 0) return 0;
-    if (k_tot > @as(i32, DF2_MAX_OBS_ROWS)) return -1;
+    if (tap_rows_total <= 0 or k_tot > @as(i32, DF2_MAX_OBS_ROWS)) return -1;
 
     var ring_k: [DF2_RING_CACHE_SLOTS][DF2_MAX_LAYERS]vc.BufSlice = undefined;
     var ring_v: [DF2_RING_CACHE_SLOTS][DF2_MAX_LAYERS]vc.BufSlice = undefined;
@@ -1930,7 +1942,8 @@ pub export fn dflash2_native_observe_prefill(
     rings: [*]const DFlash2RingLayerView,
 ) callconv(.c) c_int {
     const e = asEngine(eng_raw) orelse return -1;
-    if (count <= 0 or start_row < 0 or start_row + count > tap_rows_total) return -1;
+    if (count <= 0 or tap_rows_total <= 0 or start_row < 0 or start_row + count > tap_rows_total) return -1;
+    if (capacity <= 0 or ring_slots <= 0 or write_start < 0) return -1;
     e.waitPendingObserve();
     refreshRingCache(e, rings);
 
@@ -1989,7 +2002,7 @@ pub export fn dflash2_native_observe_prefill(
         mtl.dmlx_mtl_enc_barrier(enc);
 
         const fed_cur: i64 = fed_start + @as(i64, off);
-        const write_cur: i32 = @intCast(@rem(@as(i64, write_start) + @as(i64, off), @as(i64, capacity)));
+        const write_cur: i32 = @intCast(@mod(@as(i64, write_start) + @as(i64, off), @as(i64, capacity)));
         const params = [7]u32{
             @intCast(e.nkv),
             @truncate(@as(u64, @bitCast(fed_cur))),

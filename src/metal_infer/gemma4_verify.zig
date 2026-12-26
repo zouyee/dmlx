@@ -1838,44 +1838,74 @@ pub export fn gemma4_native_set_tap_layers(
     const e = asEngine(e_opt) orelse return -1;
     if (tap_count < 0 or tap_count > @as(i32, G4_MAX_TAPS)) return -1;
     if (tap_count > 0 and tap_layers == null) return -1;
-    e.tap_count = tap_count;
-    for (0..@intCast(tap_count)) |i| e.tap_layers[i] = tap_layers.?[i];
     if (tap_count == 0) {
         if (e.b_taps_bf16 != null or e.b_taps_f32 != null) {
             vc.drainQueue(e.queue);
             if (e.residency_set) |rset| {
+                var dirty = false;
                 if (e.b_taps_bf16) |b| {
                     mtl.dmlx_mtl_residency_remove(rset, b);
-                    mtl.dmlx_mtl_residency_commit(rset);
+                    dirty = true;
                 }
+                if (e.b_taps_f32) |b| {
+                    mtl.dmlx_mtl_residency_remove(rset, b);
+                    dirty = true;
+                }
+                if (dirty) mtl.dmlx_mtl_residency_commit(rset);
             }
             shim.release(&e.b_taps_bf16);
             shim.release(&e.b_taps_f32);
         }
+        e.tap_count = 0;
         return 0;
     }
     const tcu: usize = @intCast(tap_count);
     const hu: usize = @intCast(e.H);
     const bf16_need = G4_MAX_BATCH * tcu * hu * @sizeOf(u16);
     const f32_need = G4_MAX_LOGIT_ROWS * tcu * hu * @sizeOf(f32);
-    if (e.b_taps_bf16 == null or mtl.dmlx_mtl_buf_length(e.b_taps_bf16) < bf16_need) {
-        const next_buf = vc.allocShared(e.dev.?, bf16_need, null) orelse return -2;
-        const old_buf = e.b_taps_bf16;
-        if (old_buf != null) vc.drainQueue(e.queue);
-        e.b_taps_bf16 = next_buf;
-        if (e.residency_set) |rset| {
-            if (old_buf) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
-            mtl.dmlx_mtl_residency_add(rset, next_buf);
-            mtl.dmlx_mtl_residency_commit(rset);
+    const need_new_bf16 = e.b_taps_bf16 == null or mtl.dmlx_mtl_buf_length(e.b_taps_bf16) < bf16_need;
+    const need_new_f32 = e.b_taps_f32 == null or mtl.dmlx_mtl_buf_length(e.b_taps_f32) < f32_need;
+
+    var next_bf16: ?*anyopaque = null;
+    var next_f32: ?*anyopaque = null;
+    if (need_new_bf16) {
+        next_bf16 = vc.allocShared(e.dev.?, bf16_need, null) orelse return -2;
+    }
+    if (need_new_f32) {
+        next_f32 = vc.allocShared(e.dev.?, f32_need, null) orelse {
+            shim.release(&next_bf16);
+            return -2;
+        };
+    }
+
+    if ((next_bf16 != null and e.b_taps_bf16 != null) or (next_f32 != null and e.b_taps_f32 != null)) {
+        vc.drainQueue(e.queue);
+    }
+
+    const old_bf16 = if (next_bf16 != null) e.b_taps_bf16 else null;
+    const old_f32 = if (next_f32 != null) e.b_taps_f32 else null;
+    if (next_bf16) |nb| e.b_taps_bf16 = nb;
+    if (next_f32) |nf| e.b_taps_f32 = nf;
+
+    if (e.residency_set) |rset| {
+        var dirty = false;
+        if (next_bf16) |nb| {
+            if (old_bf16) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
+            mtl.dmlx_mtl_residency_add(rset, nb);
+            dirty = true;
         }
-        if (old_buf) |ob| mtl.dmlx_mtl_release(ob);
+        if (next_f32) |nf| {
+            if (old_f32) |of| mtl.dmlx_mtl_residency_remove(rset, of);
+            mtl.dmlx_mtl_residency_add(rset, nf);
+            dirty = true;
+        }
+        if (dirty) mtl.dmlx_mtl_residency_commit(rset);
     }
-    if (e.b_taps_f32 == null or mtl.dmlx_mtl_buf_length(e.b_taps_f32) < f32_need) {
-        const next_f32 = vc.allocShared(e.dev.?, f32_need, null) orelse return -2;
-        if (e.b_taps_f32 != null) vc.drainQueue(e.queue);
-        shim.release(&e.b_taps_f32);
-        e.b_taps_f32 = next_f32;
-    }
+    if (old_bf16) |ob| mtl.dmlx_mtl_release(ob);
+    if (old_f32) |of| mtl.dmlx_mtl_release(of);
+
+    e.tap_count = tap_count;
+    for (0..tcu) |i| e.tap_layers[i] = tap_layers.?[i];
     return 0;
 }
 
@@ -2694,7 +2724,7 @@ pub export fn gemma4_native_prefill_ane(
     out_argmax_ids: ?[*]i32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
-    if (n_tokens < ane_split_mod.min_rows or n_tokens > @as(i32, G4_MAX_BATCH)) return -1;
+    if (start_pos < 0 or n_tokens < ane_split_mod.min_rows or n_tokens > @as(i32, G4_MAX_BATCH)) return -1;
     const ane: *ane_split_mod.AneSplit = @ptrCast(ane_ffn_raw);
     if (ane_split_mod.ane_split_failed(ane) != 0) return -1;
     const ane_inter = ane_split_mod.ane_split_inter(ane);

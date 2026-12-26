@@ -296,7 +296,7 @@ pub const Gemma4NativeRunner = struct {
 
         const pol_bits = runtime_config.defaultKvQuantBits();
         const kv_bits: u8 = if (pol_bits == 16) 0 else pol_bits;
-        const eng = try buildEngine(allocator, &cfg, &embed_tokens, &final_norm, if (lm_head) |*lh| lh else null, layers, kv_bits);
+        const eng = try buildEngine(allocator, &rt, &cfg, &embed_tokens, &final_norm, if (lm_head) |*lh| lh else null, layers, kv_bits);
         errdefer g4_nv.gemma4_native_destroy(eng);
 
         self.* = .{
@@ -344,6 +344,7 @@ pub const Gemma4NativeRunner = struct {
         if (eff_bits == self.full_attn_kv_bits) return;
         const next_eng = buildEngine(
             self.allocator,
+            &self.rt,
             &self.cfg,
             &self.embed_tokens,
             &self.final_norm,
@@ -1943,6 +1944,7 @@ pub const Gemma4NativeRunner = struct {
 
 fn buildEngine(
     allocator: std.mem.Allocator,
+    rt: *const MetalRuntime,
     cfg: *const Gemma4Config,
     embed_tokens: *const NativeLinear,
     final_norm: *const Buf,
@@ -1997,6 +1999,8 @@ fn buildEngine(
         .rms_norm_eps = cfg.text.rms_norm_eps,
         .embed_scale = cfg.text.embedScale(),
         .final_logit_softcap = cfg.text.final_logit_softcapping,
+        .shared_dev = rt.device(),
+        .shared_queue = rt.queue(),
         .embed_tokens = embed_tokens.toView(),
         .final_norm_f32 = .{ .ptr = final_norm.constPtr(), .nbytes = final_norm.nbytes() },
         .lm_head = if (lm_head) |lh| lh.toView() else embed_tokens.toView(),

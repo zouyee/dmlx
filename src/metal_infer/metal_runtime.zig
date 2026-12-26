@@ -177,7 +177,7 @@ pub export fn dmlx_rt_create(ram_budget_fraction: f64) callconv(.c) ?*c_api.Dmlx
 
 pub export fn dmlx_rt_destroy(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) void {
     const rt = fromHandle(rt_opt) orelse return;
-    dmlx_rt_wait_pending_clears(rt_opt);
+    dmlx_rt_sync_queue(rt_opt);
     if (rt.hb_thread) |th| {
         _ = std.c.pthread_mutex_lock(&rt.mu);
         rt.hb_stop = true;
@@ -377,7 +377,9 @@ pub export fn dmlx_rt_clear_async(
     const bufs = bufs_opt orelse return 0;
     if (count <= 0) return 0;
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(rt.queue, 1) orelse return -1;
+    // Use a retained CB for low-frequency async clears so freeing a cleared buffer
+    // before `dmlx_rt_wait_pending_clears` cannot trigger an unretained GPU UAF.
+    const cb = mtl.dmlx_mtl_cmdbuf_create(rt.queue, 0) orelse return -1;
     const blit = mtl.dmlx_mtl_blit_begin(cb) orelse {
         mtl.dmlx_mtl_release(cb);
         return -2;

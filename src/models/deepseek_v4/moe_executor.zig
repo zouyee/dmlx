@@ -259,17 +259,23 @@ pub const Dsv4MoeExecutor = struct {
             layers[l].gate_bias = w.gate_biases[l];
             layers[l].tid2eid = w.tid2eid[l];
         }
-        self.layers = layers;
 
+        var next_lm_head_q: MetalQuantBufs = .{};
+        var next_has_lm_head_q = false;
+        if (w.lm_head_q.packed_ptr.len > 0) {
+            next_lm_head_q = try MetalQuantBufs.fromQuantWeight(self.dev, w.lm_head_q);
+            next_has_lm_head_q = true;
+        }
+
+        // Commit ownership only after every fallible Metal allocation succeeds so
+        // errdefer + deinit cannot double-free `layers`.
+        self.layers = layers;
         self.embed_f32 = w.embed;
         self.embed_q = w.embed_q;
         self.lm_head_f32 = w.lm_head;
         self.lm_head_q.deinit();
-        self.has_lm_head_q = false;
-        if (w.lm_head_q.packed_ptr.len > 0) {
-            self.lm_head_q = try MetalQuantBufs.fromQuantWeight(self.dev, w.lm_head_q);
-            self.has_lm_head_q = true;
-        }
+        self.lm_head_q = next_lm_head_q;
+        self.has_lm_head_q = next_has_lm_head_q;
     }
 
     fn freeLayers(self: *Dsv4MoeExecutor) void {
@@ -429,7 +435,11 @@ pub const Dsv4MoeExecutor = struct {
             const cb1 = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
             defer c_mtl.dmlx_mtl_release(cb1);
             const enc = c_mtl.dmlx_mtl_enc_compute(cb1, 0) orelse return error.MetalEncoderFailed;
-            defer c_mtl.dmlx_mtl_release(enc);
+            var enc_ended = false;
+            defer {
+                if (!enc_ended) c_mtl.dmlx_mtl_enc_end(enc);
+                c_mtl.dmlx_mtl_release(enc);
+            }
 
             self.encSharedExpert(enc, layer_idx, 1);
 
@@ -449,6 +459,7 @@ pub const Dsv4MoeExecutor = struct {
                 self.encMoeCombine(enc, @intCast(active_k));
             }
             c_mtl.dmlx_mtl_enc_end(enc);
+            enc_ended = true;
 
             if (handle.plan.missing_count == 0) {
                 // Zero misses: single command buffer completes the entire MoE layer.
@@ -456,10 +467,12 @@ pub const Dsv4MoeExecutor = struct {
                     return error.MetalCommandFailed;
                 }
             } else {
-                // Overlap: commit CB1 immediately without waiting, wait for SSD preads, then wait CB1.
+                // Overlap: commit CB1 immediately without waiting, wait for SSD preads, then always
+                // wait for unretained CB1 before releasing `wrapped` or unpinning cache slots.
                 c_mtl.dmlx_mtl_cmdbuf_commit(cb1);
-                try st.waitMissing(&handle);
+                const wait_res = st.waitMissing(&handle);
                 c_mtl.dmlx_mtl_cmdbuf_wait(cb1);
+                try wait_res;
                 if (c_mtl.dmlx_mtl_cmdbuf_has_error(cb1) != 0) return error.MetalCommandFailed;
             }
         }
@@ -469,7 +482,11 @@ pub const Dsv4MoeExecutor = struct {
             const cb2 = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
             defer c_mtl.dmlx_mtl_release(cb2);
             const enc = c_mtl.dmlx_mtl_enc_compute(cb2, 0) orelse return error.MetalEncoderFailed;
-            defer c_mtl.dmlx_mtl_release(enc);
+            var enc_ended = false;
+            defer {
+                if (!enc_ended) c_mtl.dmlx_mtl_enc_end(enc);
+                c_mtl.dmlx_mtl_release(enc);
+            }
 
             var wrapped: [MAX_TOP_K]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** MAX_TOP_K;
             defer for (&wrapped) |*ws| ws.deinit();
@@ -485,6 +502,7 @@ pub const Dsv4MoeExecutor = struct {
 
             self.encMoeCombine(enc, @intCast(active_k));
             c_mtl.dmlx_mtl_enc_end(enc);
+            enc_ended = true;
 
             if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb2, "dsv4_moe_missing") != 0) {
                 return error.MetalCommandFailed;
@@ -511,7 +529,7 @@ pub const Dsv4MoeExecutor = struct {
             return self.forwardDecodeLayer(layer_idx, x_normed_all[0..self.cfg.dim], tid, out_all[0..self.cfg.dim]);
         }
         if (layer_idx >= self.layers.len) return error.InvalidLayerIndex;
-        if (batch_tokens == 0 or batch_tokens > self.cfg.max_batch_tokens) return error.InvalidBatchSize;
+        if (batch_tokens == 0 or batch_tokens > self.cfg.max_batch_tokens or batch_tokens > 8) return error.InvalidBatchSize;
 
         const dim = self.cfg.dim;
         const k = self.cfg.top_k;
@@ -586,8 +604,8 @@ pub const Dsv4MoeExecutor = struct {
             for (0..wave_n) |wi| {
                 const eid = wave_eids[wi];
                 // Gather all (token, rank) entries that routed to `eid`.
-                var match_toks: [8]usize = undefined;
-                var match_ranks: [8]usize = undefined;
+                var match_toks: [max_pairs]usize = undefined;
+                var match_ranks: [max_pairs]usize = undefined;
                 var m_count: usize = 0;
                 for (0..batch_tokens) |t| {
                     for (0..k) |r| {
@@ -600,32 +618,37 @@ pub const Dsv4MoeExecutor = struct {
                 }
                 if (m_count == 0) continue;
 
-                const bin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_in).?));
-                for (0..m_count) |mi| {
-                    const t = match_toks[mi];
-                    @memcpy(bin_ptr[mi * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
-                }
-
                 const slot = handle.plan.slot_for_expert[wi];
                 var ws = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
                 defer ws.deinit();
                 if (ws.buf == null) return error.MetalNoCopyWrapFailed;
 
-                const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
-                defer c_mtl.dmlx_mtl_release(cb);
-                const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
-                defer c_mtl.dmlx_mtl_release(enc);
+                const bin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_in).?));
+                var m_off: usize = 0;
+                while (m_off < m_count) {
+                    const chunk_m = @min(self.cfg.max_batch_tokens, m_count - m_off);
+                    for (0..chunk_m) |mi| {
+                        const t = match_toks[m_off + mi];
+                        @memcpy(bin_ptr[mi * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
+                    }
 
-                self.encBucketMxfp4Expert(enc, ws.buf.?, ws.offset, @intCast(m_count));
-                c_mtl.dmlx_mtl_enc_end(enc);
-                if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket") != 0) {
-                    return error.MetalCommandFailed;
-                }
+                    const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
+                    defer c_mtl.dmlx_mtl_release(cb);
+                    const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
+                    defer c_mtl.dmlx_mtl_release(enc);
 
-                const bout_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_out).?));
-                for (0..m_count) |mi| {
-                    const dst = pair_outs[(match_toks[mi] * k + match_ranks[mi]) * dim ..][0..dim];
-                    @memcpy(dst, bout_ptr[mi * dim ..][0..dim]);
+                    self.encBucketMxfp4Expert(enc, ws.buf.?, ws.offset, @intCast(chunk_m));
+                    c_mtl.dmlx_mtl_enc_end(enc);
+                    if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket") != 0) {
+                        return error.MetalCommandFailed;
+                    }
+
+                    const bout_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_out).?));
+                    for (0..chunk_m) |mi| {
+                        const dst = pair_outs[(match_toks[m_off + mi] * k + match_ranks[m_off + mi]) * dim ..][0..dim];
+                        @memcpy(dst, bout_ptr[mi * dim ..][0..dim]);
+                    }
+                    m_off += chunk_m;
                 }
             }
             u_off += wave_n;
@@ -679,16 +702,24 @@ pub const Dsv4MoeExecutor = struct {
             const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
             defer c_mtl.dmlx_mtl_release(cb);
             const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
-            defer c_mtl.dmlx_mtl_release(enc);
+            var enc_ended = false;
+            defer {
+                if (!enc_ended) c_mtl.dmlx_mtl_enc_end(enc);
+                c_mtl.dmlx_mtl_release(enc);
+            }
 
             for (0..k) |e| {
-                const ptr = expert_ptrs[b * k + e] orelse continue;
+                const ptr = expert_ptrs[b * k + e] orelse {
+                    w_dst[e] = 0.0;
+                    continue;
+                };
                 wrapped[e] = metal_shim.wrapNoCopy(self.dev, ptr, self.layout.total_bytes);
                 if (wrapped[e].buf == null) return error.MetalNoCopyWrapFailed;
                 self.encSingleMxfp4Expert(enc, wrapped[e].buf.?, wrapped[e].offset, e);
             }
             self.encMoeCombine(enc, @intCast(k));
             c_mtl.dmlx_mtl_enc_end(enc);
+            enc_ended = true;
             if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dspark_moe") != 0) {
                 return error.MetalCommandFailed;
             }
@@ -1087,6 +1118,9 @@ test "Dsv4MoeExecutor: streaming MXFP4 decode overlap and batched bucketing matc
             if (d > max_cpu) max_cpu = d;
         }
         try std.testing.expect(max_cpu < 0.05);
+
+        // Batched bucketed MoE must reject >8 tokens cleanly without stack overflow.
+        try std.testing.expectError(error.InvalidBatchSize, exec.forwardBatchLayer(0, x_all, null, 9, out_batch));
 
         // Elastic prefill->decode trim reclaims cold physical pages down to floor_slots.
         _ = exec.onPrefillToDecode();
