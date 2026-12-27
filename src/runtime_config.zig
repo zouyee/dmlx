@@ -42,7 +42,7 @@ pub const BatchNodesConfig = struct {
     source: []const u8,
 };
 
-pub const PREFILL_MAX_CHUNK: usize = 256;
+pub const PREFILL_MAX_CHUNK: usize = 512;
 pub const MOE_PREFILL_MAX_CHUNK: usize = 2432;
 
 pub const PrefillChunkConfig = struct {
@@ -441,10 +441,11 @@ pub fn warmupMaxTokens() ?usize {
 // Native Prefill policies (shared by Qwen4 / Inkling-2 / Qwen3.8)
 // ------------------------------------------------------------------
 
-/// Adaptive default prefill chunk size scaled by Mac unified memory and MoE
-/// sparsity: sparse MoE models (num_experts >= 64) need larger chunks so each
-/// routed expert receives enough tokens to amortize expert weight bandwidth.
-pub fn adaptivePrefillChunkSizeForMoe(total_ram_bytes: usize, num_experts: usize) usize {
+/// Adaptive default prefill chunk size scaled by Mac unified memory, MoE
+/// sparsity, and Apple NAX hardware presence. Dense models use 512-token chunks
+/// on NAX Macs (>= 24 GiB) to halve weight re-reads per 4K prompt while keeping
+/// 256-token chunks on non-NAX Macs.
+pub fn adaptivePrefillChunkSizeForDevice(total_ram_bytes: usize, num_experts: usize, has_nax: bool) usize {
     const gib: usize = 1024 * 1024 * 1024;
     if (num_experts >= 64) {
         // Align to ANE procedure buckets: 512, 1152, and 2304 (1152 + 1152 symmetric 2-half ANE, 1-chunk 2K, 4-chunk 8K).
@@ -453,7 +454,13 @@ pub fn adaptivePrefillChunkSizeForMoe(total_ram_bytes: usize, num_experts: usize
         return 2304;
     }
     if (total_ram_bytes > 0 and total_ram_bytes <= 18 * gib) return 128;
-    return PREFILL_MAX_CHUNK;
+    return if (has_nax) PREFILL_MAX_CHUNK else 256;
+}
+
+/// Adaptive default prefill chunk size scaled by Mac unified memory and MoE
+/// sparsity (non-NAX baseline).
+pub fn adaptivePrefillChunkSizeForMoe(total_ram_bytes: usize, num_experts: usize) usize {
+    return adaptivePrefillChunkSizeForDevice(total_ram_bytes, num_experts, false);
 }
 
 /// Adaptive default prefill chunk size for sparse MoE models whose ANE offload
@@ -473,9 +480,9 @@ pub fn adaptivePrefillChunkSize(total_ram_bytes: usize) usize {
     return adaptivePrefillChunkSizeForMoe(total_ram_bytes, 1);
 }
 
-/// Resolve effective native prefill chunk size for a model with `num_experts`.
-/// Priority: `DMLX_PREFILL_CHUNK` > adaptive RAM+MoE tier.
-pub fn prefillChunkSizeForMoe(num_experts: usize) PrefillChunkConfig {
+/// Resolve effective native prefill chunk size for a model with `num_experts`
+/// and optional Apple NAX hardware. Priority: `DMLX_PREFILL_CHUNK` > auto tier.
+pub fn prefillChunkSizeForDevice(num_experts: usize, has_nax: bool) PrefillChunkConfig {
     const cap: usize = if (num_experts >= 64) MOE_PREFILL_MAX_CHUNK else PREFILL_MAX_CHUNK;
     if (envUsize("DMLX_PREFILL_CHUNK")) |n| {
         return .{
@@ -484,8 +491,14 @@ pub fn prefillChunkSizeForMoe(num_experts: usize) PrefillChunkConfig {
             .source = "DMLX_PREFILL_CHUNK",
         };
     }
-    const auto = adaptivePrefillChunkSizeForMoe(expert_residency.detectTotalRamBytes(), num_experts);
+    const auto = adaptivePrefillChunkSizeForDevice(expert_residency.detectTotalRamBytes(), num_experts, has_nax);
     return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
+}
+
+/// Resolve effective native prefill chunk size for a model with `num_experts`.
+/// Priority: `DMLX_PREFILL_CHUNK` > adaptive RAM+MoE tier.
+pub fn prefillChunkSizeForMoe(num_experts: usize) PrefillChunkConfig {
+    return prefillChunkSizeForDevice(num_experts, false);
 }
 
 /// Resolve effective native prefill chunk size for single-half ANE sparse MoE models.
@@ -504,7 +517,7 @@ pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
 
 /// Resolve effective native prefill chunk size for dense models.
 pub fn prefillChunkSize() PrefillChunkConfig {
-    return prefillChunkSizeForMoe(1);
+    return prefillChunkSizeForDevice(1, false);
 }
 
 /// Whether ANE heterogeneous prefill offload is enabled (default true; disable with `DMLX_ANE=0`).
@@ -513,6 +526,63 @@ pub fn anePrefillEnabled() bool {
         return !std.mem.eql(u8, v, "0");
     }
     return true;
+}
+
+/// Model- and hardware-aware ANE prefill policy. Explicit `DMLX_ANE=0|1` always
+/// wins. When auto-selected on Apple NAX hardware, sparse MoE models
+/// (`num_experts >= 64`) keep projections on GPU to avoid ANE pack/sync overhead
+/// that slows NAX MoE prefill, while dense models retain hybrid ANE+NAX split.
+pub fn aneEnabledForModel(num_experts: usize, has_nax: bool) bool {
+    if (envStr("DMLX_ANE")) |v| {
+        return !std.mem.eql(u8, v, "0");
+    }
+    if (has_nax and num_experts >= 64) return false;
+    return true;
+}
+
+/// Minimum prompt/chunk length before engaging dense hybrid ANE+GPU FFN prefill.
+/// On Apple NAX hardware, short prompts (< 512 tokens) run faster purely on GPU
+/// without ANE pack/unpack handoff overhead.
+pub fn denseAneMinChunk(base_min: usize, has_nax: bool) usize {
+    return if (has_nax) @max(base_min, 512) else base_min;
+}
+
+/// Pure channel-split helper for dense ANE+GPU hybrid FFN prefill (aligned to
+/// 2560-channel ANE MIL segments, capped at 20480 ANE channels).
+/// On Apple NAX hardware, balances ~73% ANE / ~27% NAX GPU so neither unit stalls.
+pub fn resolveDenseAneInterAuto(inter: u32, has_nax: bool, full_when_non_nax: bool) u32 {
+    const ane_seg: u32 = 2560;
+    const ane_cap: u32 = 20480;
+    if (has_nax) {
+        const target = (@as(u64, inter) * 73) / 100;
+        const segs: u32 = @intCast((target + ane_seg / 2) / ane_seg);
+        const aligned = @min(ane_cap, segs * ane_seg);
+        if (aligned >= ane_seg and inter > aligned) {
+            const rem = inter - aligned;
+            if (rem >= 512 and (rem & 63) == 0) return aligned;
+        }
+    } else {
+        if (full_when_non_nax and inter <= ane_cap) return inter;
+        const aligned = @min(ane_cap, (inter / ane_seg) * ane_seg);
+        const rem = inter - aligned;
+        if (aligned >= ane_seg and rem >= 512 and (rem & 63) == 0) return aligned;
+    }
+    return @min(inter, ane_cap);
+}
+
+/// Single source of truth for dense ANE/GPU FFN intermediate-channel split.
+/// Priority: `DMLX_ANE_GPU_INTER` > `DMLX_ANE_HYBRID_SPLIT` > hardware auto policy.
+pub fn resolveDenseAneInter(inter: u32, has_nax: bool, full_when_non_nax: bool) u32 {
+    const ane_cap: u32 = 20480;
+    if (envStr("DMLX_ANE_GPU_INTER")) |raw| {
+        const g = std.fmt.parseInt(u32, raw, 10) catch 0;
+        if (g == 0 and inter <= ane_cap) return inter;
+        if (g >= 512 and g < inter and (g % 512) == 0 and (inter - g) <= ane_cap) return inter - g;
+    }
+    if (envFlagSet("DMLX_ANE_HYBRID_SPLIT") and inter > 2048) {
+        return @min(inter - 2048, ane_cap);
+    }
+    return resolveDenseAneInterAuto(inter, has_nax, full_when_non_nax);
 }
 
 pub const MetalMppPolicy = struct {
@@ -554,10 +624,37 @@ test "adaptivePrefillChunkSize scales with Mac unified RAM" {
     try std.testing.expectEqual(@as(usize, 128), adaptivePrefillChunkSize(16 * gib));
     try std.testing.expectEqual(@as(usize, 256), adaptivePrefillChunkSize(24 * gib));
     try std.testing.expectEqual(@as(usize, 256), adaptivePrefillChunkSize(48 * gib));
+    try std.testing.expectEqual(@as(usize, 128), adaptivePrefillChunkSizeForDevice(16 * gib, 1, true));
+    try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkSizeForDevice(32 * gib, 1, true));
     try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkSizeForMoe(16 * gib, 128));
     try std.testing.expectEqual(@as(usize, 1152), adaptivePrefillChunkSizeForMoe(32 * gib, 128));
     try std.testing.expectEqual(@as(usize, 2304), adaptivePrefillChunkSizeForMoe(48 * gib, 256));
     try std.testing.expectEqual(@as(usize, 2432), adaptivePrefillChunkSizeForMoeSingleHalf(48 * gib, 128));
+}
+
+test "NAX hardware policies balance ANE/GPU splits and thresholds across flagship models" {
+    // Non-NAX preserves legacy splits (Qwen3.8 full ANE, Gemma4 20480/1024, Muse 17920/2048).
+    try std.testing.expectEqual(@as(u32, 17408), resolveDenseAneInterAuto(17408, false, true));
+    try std.testing.expectEqual(@as(u32, 20480), resolveDenseAneInterAuto(21504, false, false));
+    try std.testing.expectEqual(@as(u32, 17920), resolveDenseAneInterAuto(19968, false, false));
+
+    // NAX balances ~73% ANE / ~27% NAX GPU on 2560-channel MIL boundaries.
+    try std.testing.expectEqual(@as(u32, 12800), resolveDenseAneInterAuto(17408, true, true));
+    try std.testing.expectEqual(@as(u32, 15360), resolveDenseAneInterAuto(21504, true, false));
+    try std.testing.expectEqual(@as(u32, 15360), resolveDenseAneInterAuto(19968, true, false));
+
+    // Dense ANE min-chunk rises to 512 on NAX to avoid short-prompt handoff overhead.
+    try std.testing.expectEqual(@as(usize, 256), denseAneMinChunk(256, false));
+    try std.testing.expectEqual(@as(usize, 512), denseAneMinChunk(256, true));
+    try std.testing.expectEqual(@as(usize, 512), denseAneMinChunk(128, true));
+
+    // When DMLX_ANE is unset, sparse MoE skips ANE on NAX while dense retains ANE.
+    if (envStr("DMLX_ANE") == null) {
+        try std.testing.expect(aneEnabledForModel(1, true));
+        try std.testing.expect(!aneEnabledForModel(128, true));
+        try std.testing.expect(!aneEnabledForModel(256, true));
+        try std.testing.expect(aneEnabledForModel(256, false));
+    }
 }
 
 test "adaptiveSpecMaxBatchSlots scales with Mac unified RAM" {

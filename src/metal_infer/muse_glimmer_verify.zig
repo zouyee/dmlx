@@ -1140,11 +1140,10 @@ fn runForwardImpl(
         {
             vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_bf16_gate_up_swiglu, .{ eng.b_norm_bf16, lb.mlp_gate_proj.w, lb.mlp_up_proj.w, eng.b_mlp_act_f32, eng.b_mlp_act_bf16, H, I }, .{ @intCast(@divTrunc(I + 3, 4)), 1, 1 }, .{ 128, 1, 1 });
         } else if (n_tokens >= 2 and
-            (n_tokens <= 16 or (n_tokens > 96 and prefill_gemm_mod.dmlx_prefill_gemm_has_mpp_q4(eng.prefill_gemm) != 0)) and
             use_f16_prefill != 0 and eng.prefill_gemm != null and
             lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.mlp_gate_proj.group_size == 64 and lb.mlp_up_proj.group_size == 64 and (H & 127) == 0 and
-            prefill_gemm_mod.dmlx_prefill_gemm_encode_swiglu_q4_g64(eng.prefill_gemm, enc.?, eng.b_norm_bf16, 0, lb.mlp_gate_proj.w.buf, lb.mlp_gate_proj.w.offset, lb.mlp_gate_proj.scales.buf, lb.mlp_gate_proj.scales.offset, lb.mlp_gate_proj.biases.buf, lb.mlp_gate_proj.biases.offset, lb.mlp_up_proj.w.buf, lb.mlp_up_proj.w.offset, lb.mlp_up_proj.scales.buf, lb.mlp_up_proj.scales.offset, lb.mlp_up_proj.biases.buf, lb.mlp_up_proj.biases.offset, eng.b_mlp_act_bf16, 0, @intCast(n_tokens), @intCast(I), @intCast(H), 1, 1) == 0)
+            lb.mlp_gate_proj.group_size == 64 and lb.mlp_up_proj.group_size == 64 and (H & 63) == 0 and
+            prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(eng.prefill_gemm, enc.?, eng.b_norm_bf16, 0, lb.mlp_gate_proj.w.buf, lb.mlp_gate_proj.w.offset, lb.mlp_gate_proj.scales.buf, lb.mlp_gate_proj.scales.offset, lb.mlp_gate_proj.biases.buf, lb.mlp_gate_proj.biases.offset, lb.mlp_up_proj.w.buf, lb.mlp_up_proj.w.offset, lb.mlp_up_proj.scales.buf, lb.mlp_up_proj.scales.offset, lb.mlp_up_proj.biases.buf, lb.mlp_up_proj.biases.offset, eng.b_mlp_act_bf16, 0, @intCast(n_tokens), @intCast(I), @intCast(H), 0, 0, 1, 1) == 0)
         {
             ec.reset();
         } else {
@@ -1427,18 +1426,6 @@ fn encodeMuseAneGpuFfnTail(
     const lb = &eng.layers[li];
     const H: u32 = @intCast(eng.hidden_size);
     const I: u32 = @intCast(eng.intermediate_size);
-    const FbCtx = struct { eng: *MuseEngineImpl, lb: *const MuseLayerBuf, rows: i32, ane_inter: u32, gpu_inter: u32, H: u32, in_is_f16: i32 };
-    const fb = struct {
-        fn run(c: FbCtx, enc: *anyopaque) c_int {
-            if (prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(c.eng.prefill_gemm, enc, c.eng.b_norm_bf16, 0, c.lb.mlp_gate_proj.w.buf, c.lb.mlp_gate_proj.w.offset, c.lb.mlp_gate_proj.scales.buf, c.lb.mlp_gate_proj.scales.offset, c.lb.mlp_gate_proj.biases.buf, c.lb.mlp_gate_proj.biases.offset, c.eng.b_ane_gpu_gate, 0, @intCast(c.rows), c.gpu_inter, c.H, c.gpu_inter, c.ane_inter, 0, c.in_is_f16, 1) != 0) return -1;
-            if (prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(c.eng.prefill_gemm, enc, c.eng.b_norm_bf16, 0, c.lb.mlp_up_proj.w.buf, c.lb.mlp_up_proj.w.offset, c.lb.mlp_up_proj.scales.buf, c.lb.mlp_up_proj.scales.offset, c.lb.mlp_up_proj.biases.buf, c.lb.mlp_up_proj.biases.offset, c.eng.b_ane_gpu_up, 0, @intCast(c.rows), c.gpu_inter, c.H, c.gpu_inter, c.ane_inter, 0, c.in_is_f16, 1) != 0) return -1;
-            mtl.dmlx_mtl_enc_barrier(enc);
-            const mlp_total: i32 = c.rows * @as(i32, @intCast(c.gpu_inter));
-            var ec = shim.EncoderCache{};
-            vc.CmdEncoder.init(enc, &ec).runThreads(c.eng.pso_swiglu, .{ c.eng.b_ane_gpu_gate, c.eng.b_ane_gpu_up, c.eng.b_ane_gpu_gate, c.eng.b_ane_gpu_act, mlp_total, @as(i32, 1) }, .{ @intCast(mlp_total), 1, 1 }, .{ @intCast(@min(mlp_total, 256)), 1, 1 });
-            return 0;
-        }
-    }.run;
     return ane_split_mod.encodeGpuFfnTailQ4(
         eng.prefill_gemm orelse return -1,
         cb,
@@ -1464,8 +1451,6 @@ fn encodeMuseAneGpuFfnTail(
         false,
         in_is_f16,
         1,
-        FbCtx{ .eng = eng, .lb = lb, .rows = rows, .ane_inter = ane_inter, .gpu_inter = gpu_inter, .H = H, .in_is_f16 = in_is_f16 },
-        fb,
     );
 }
 

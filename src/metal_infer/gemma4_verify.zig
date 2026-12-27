@@ -1302,8 +1302,8 @@ fn encodeTransformerLayers(
         };
         encodePostNorm(e, enc, 0, lb.post_attn_ln, 0, lb.pre_ffn_ln, 0, null, null, &pa, n_tokens, norm_tg, true);
 
-        if (use_fused_geglu) {
-            if (prefill_gemm_mod.dmlx_prefill_gemm_encode_geglu_q4_g64(
+        if (use_fused_geglu and lb.mlp_gate.weight_kind == @intFromEnum(WeightKind.q4) and lb.mlp_up.weight_kind == @intFromEnum(WeightKind.q4)) {
+            if (prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
                 e.prefill_gemm,
                 enc,
                 e.b_norm,
@@ -1325,6 +1325,8 @@ fn encodeTransformerLayers(
                 @intCast(n_tokens),
                 @intCast(I),
                 @intCast(H),
+                0,
+                1,
                 use_f16,
                 use_f16,
             ) != 0) return -1;
@@ -1400,8 +1402,8 @@ fn forwardCore(
     const H = e.H;
     const use_f16_prefill: i32 = if (e.layers[0].q_proj.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
     const lm_is_f16: i32 = if (e.lm_head.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
-    const use_fused_geglu = (n_tokens <= 96 or prefill_gemm_mod.dmlx_prefill_gemm_has_mpp_q4(e.prefill_gemm) != 0) and
-        (H & 127) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4);
+    const use_fused_geglu = e.prefill_gemm != null and
+        (H & 63) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4);
     var need_q_f32: i32 = 0;
     var need_kv_f32 = false;
     if (n_tokens > e.q_f32_cap or e.full_attn_kv_bits == 4) {
@@ -2114,7 +2116,7 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     waitPendingCommit(e);
     if (e.kv_slots[1] == null and !allocKvSlot(e, 1, null)) return -2;
     if (!ensureKvSlotCap(e, 0, pos_a + n_a) or !ensureKvSlotCap(e, 1, pos_b + n_b)) return -2;
-    const use_fused_geglu = ((e.H & 127) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4));
+    const use_fused_geglu = (e.prefill_gemm != null and (e.H & 63) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4));
     if (!ensureG4Scratch(e, 0, e.full_attn_kv_bits == 4, !use_fused_geglu)) return -2;
 
     const M = n_a + n_b;
@@ -2308,18 +2310,6 @@ fn encodeAneHalfPackAndTail(
     if (ane_split_mod.ane_split_pack_buf_f16(ane, half_idx, e.b_norm, b_off, rows, cb) != 0) return -1;
     if (gpu_tail <= 0) return 0;
 
-    const FbCtx = struct { e: *Gemma4EngineImpl, lb: *const G4LayerBuf, b_off: usize, rows: i32, gpu_tail: i32, ane_inter: u32 };
-    const fb = struct {
-        fn run(c: FbCtx, tenc: *anyopaque) c_int {
-            if (encodeLinear(c.e, tenc, c.e.b_norm, c.b_off, &c.lb.mlp_gate, c.e.b_mlp_gate, 0, c.rows, c.gpu_tail, c.e.H, 0, c.ane_inter, 1, 0) != 0) return -1;
-            if (encodeLinear(c.e, tenc, c.e.b_norm, c.b_off, &c.lb.mlp_up, c.e.b_mlp_up, 0, c.rows, c.gpu_tail, c.e.H, 0, c.ane_inter, 1, 0) != 0) return -1;
-            mtl.dmlx_mtl_enc_barrier(tenc);
-            const tail_cnt: i32 = c.rows * c.gpu_tail;
-            var ec = shim.EncoderCache{};
-            vc.CmdEncoder.init(tenc, &ec).runThreads(c.e.p_geglu_ew, .{ c.e.b_mlp_gate, c.e.b_mlp_up, c.e.b_mlp_act, tail_cnt, @as(i32, 0), @as(i32, 1) }, .{ @intCast(tail_cnt), 1, 1 }, .{ 256, 1, 1 });
-            return 0;
-        }
-    }.run;
     return ane_split_mod.encodeGpuFfnTailQ4(
         e.prefill_gemm orelse return -1,
         cb,
@@ -2345,8 +2335,6 @@ fn encodeAneHalfPackAndTail(
         true,
         1,
         0,
-        FbCtx{ .e = e, .lb = lb, .b_off = b_off, .rows = rows, .gpu_tail = gpu_tail, .ane_inter = ane_inter },
-        fb,
     );
 }
 

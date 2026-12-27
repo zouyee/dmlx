@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
 const runtime_config = @import("runtime_config.zig");
 const metal_runtime = @import("metal_infer/metal_runtime.zig");
+const metal_shim = @import("metal_infer/metal_shim.zig");
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
 
 const Status = enum { pass, warn, fail, info };
@@ -193,13 +194,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     report(.pass, "system memory guard: default warn at 92% RAM, shed at 95% (--system-mem-guard)", .{});
     report(.pass, "Metal command watchdog: {d} ms timeout (override via DMLX_METAL_TIMEOUT_MS)", .{runtime_config.metalTimeoutMs()});
     const mpp_pol = runtime_config.metalMppPolicy();
+    const metal4_hw = metal_shim.supportsMetal4();
+    const HwProbe = struct { nax: bool, cores: u32 };
+    const hw_probe: HwProbe = blk_nax: {
+        const dev = metal_shim.c_api.dmlx_mtl_create_default_device() orelse break :blk_nax .{ .nax = false, .cores = 0 };
+        defer metal_shim.c_api.dmlx_mtl_release(dev);
+        break :blk_nax .{ .nax = metal_shim.supportsNax(dev), .cores = metal_shim.gpuCoreCount(dev) };
+    };
+    const nax_hw = hw_probe.nax;
+    const gpu_cores = hw_probe.cores;
     if (mpp_pol.explicit) {
-        report(.info, "Metal 4 MPP prefill GEMM: {s} (explicit via {s})", .{
+        report(.info, "Metal 4 MPP prefill GEMM: {s} (explicit via {s}; metal4={}, apple_nax={}, gpu_cores={d})", .{
             if (mpp_pol.enabled) "enabled" else "disabled",
             mpp_pol.source,
+            metal4_hw,
+            nax_hw,
+            gpu_cores,
         });
+    } else if (nax_hw) {
+        report(.pass, "Metal 4 MPP prefill GEMM: enabled (Apple NAX active, {d} GPU cores; override via DMLX_METAL_MPP=0|1)", .{gpu_cores});
+    } else if (metal4_hw) {
+        report(.pass, "Metal 4 MPP prefill GEMM: enabled (Metal 4 without NAX, {d} GPU cores; override via DMLX_METAL_MPP=0|1)", .{gpu_cores});
     } else {
-        report(.pass, "Metal 4 MPP prefill GEMM: enabled on macOS 26+ (auto; override via DMLX_METAL_MPP=0|1)", .{});
+        report(.pass, "Metal 4 MPP prefill GEMM: auto ({d} GPU cores, requires macOS 26+ Metal 4; override via DMLX_METAL_MPP=0|1)", .{gpu_cores});
     }
 
     std.debug.print("\n== audio & realtime ==\n", .{});

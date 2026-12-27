@@ -1162,10 +1162,82 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
         }
 
         if (use_moe_mma) {
+            const use_mpp_moe = (B >= 128 and use_gemm64 and prefill_gemm_mod.dmlx_prefill_gemm_has_indirect_gather_mpp(eng.prefill_gemm) != 0);
+            const tile_bm: u32 = if (use_mpp_moe) 64 else 16;
             ce.runTg(eng.p_rmsnorm_router_q4_topk8_batch, .{ eng.pf_h, ml.post_ln, eng.pf_normed, &ml.router, eng.pf_top_idx, eng.pf_top_w, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
-            ce.runTg(eng.p_moe_pack_prefill, .{ eng.pf_top_idx, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, eng.pf_indirect, B }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
-            ce.runIndirect(eng.p_moe_gu_swiglu_prefill, .{ eng.pf_normed, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, &ml.sw_gate_up, eng.pf_moe_mid }, eng.pf_indirect, 0, .{ 128, 1, 1 });
-            ce.runIndirect(eng.p_moe_down_prefill, .{ eng.pf_moe_mid, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, &ml.sw_down, eng.pf_moe_pair_out }, eng.pf_indirect, 3 * @sizeOf(u32), .{ 128, 1, 1 });
+            ce.runTg(eng.p_moe_pack_prefill, .{ eng.pf_top_idx, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, eng.pf_indirect, B, tile_bm }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            if (use_mpp_moe) {
+                _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(
+                    eng.prefill_gemm,
+                    enc,
+                    eng.pf_normed,
+                    0,
+                    ml.sw_gate_up.w.buf,
+                    ml.sw_gate_up.w.offset,
+                    ml.sw_gate_up.scales.buf,
+                    ml.sw_gate_up.scales.offset,
+                    ml.sw_gate_up.biases.buf,
+                    ml.sw_gate_up.biases.offset,
+                    null,
+                    0,
+                    null,
+                    0,
+                    null,
+                    0,
+                    eng.pf_work_exp,
+                    0,
+                    eng.pf_work_off,
+                    0,
+                    eng.pf_work_cnt,
+                    0,
+                    eng.pf_pairs,
+                    0,
+                    eng.pf_moe_mid,
+                    0,
+                    eng.pf_indirect,
+                    0,
+                    768,
+                    2048,
+                    0,
+                    0,
+                    1,
+                    3,
+                    0,
+                );
+                _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_gather_indirect_q4_g64(
+                    eng.prefill_gemm,
+                    enc,
+                    eng.pf_moe_mid,
+                    0,
+                    ml.sw_down.w.buf,
+                    ml.sw_down.w.offset,
+                    ml.sw_down.scales.buf,
+                    ml.sw_down.scales.offset,
+                    ml.sw_down.biases.buf,
+                    ml.sw_down.biases.offset,
+                    eng.pf_work_exp,
+                    0,
+                    eng.pf_work_off,
+                    0,
+                    eng.pf_work_cnt,
+                    0,
+                    eng.pf_pairs,
+                    0,
+                    eng.pf_moe_pair_out,
+                    0,
+                    eng.pf_indirect,
+                    3 * @sizeOf(u32),
+                    2048,
+                    768,
+                    0,
+                    0,
+                    0,
+                );
+                ce.reset();
+            } else {
+                ce.runIndirect(eng.p_moe_gu_swiglu_prefill, .{ eng.pf_normed, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, &ml.sw_gate_up, eng.pf_moe_mid }, eng.pf_indirect, 0, .{ 128, 1, 1 });
+                ce.runIndirect(eng.p_moe_down_prefill, .{ eng.pf_moe_mid, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, &ml.sw_down, eng.pf_moe_pair_out }, eng.pf_indirect, 3 * @sizeOf(u32), .{ 128, 1, 1 });
+            }
             ce.runTg(eng.p_moe_reduce_add_prefill, .{ eng.pf_moe_pair_out, eng.pf_top_w, eng.pf_h }, .{ 2, B, 1 }, .{ 256, 1, 1 });
         } else {
             encodeThinkerBatchMoe(eng, ce, ml, eng.pf_h, eng.pf_normed, eng.pf_top_idx, eng.pf_top_w, eng.pf_moe_mid, B, eps);

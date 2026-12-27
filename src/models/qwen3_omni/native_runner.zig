@@ -494,12 +494,31 @@ pub const Qwen3OmniNativeRunner = struct {
             return last_id;
         }
 
-        // Causal chunked prefill (S=1..8) sharing Q4 weight loads across tokens.
+        // Causal chunked prefill sharing Q4 weight loads across tokens.
+        const matched_offset = tokens.len - run_tokens.len;
+        const sys_checkpoint: usize = blk_sys: {
+            if (is_new_prompt) {
+                if (prefix_table.findChatSystemBoundary(tokens, .{
+                    .start_tok = self.cfg.im_start_token_id,
+                    .end_tok = self.cfg.im_end_token_id,
+                    .min_tokens = 48,
+                    .min_prefix = 32,
+                    .min_tail = 4,
+                    .min_turn_ends = 2,
+                })) |cp| {
+                    if (cp > matched_offset) break :blk_sys cp;
+                }
+            }
+            break :blk_sys 0;
+        };
+        const sys_rel_cp: usize = if (sys_checkpoint > matched_offset) sys_checkpoint - matched_offset else 0;
         const prefill_chunk = @min(MAX_PREFILL_CHUNK, runtime_config.prefillChunkSizeForMoe(128).chunk_tokens);
         var off: usize = 0;
         while (off < run_tokens.len) {
-            const chunk_len = @min(prefill_chunk, run_tokens.len - off);
+            const stop_at = if (sys_rel_cp > 0 and off < sys_rel_cp) sys_rel_cp else run_tokens.len;
+            const chunk_len = @min(prefill_chunk, stop_at - off);
             const is_last = (off + chunk_len == run_tokens.len);
+            const is_sys_cp = (sys_rel_cp > 0 and off + chunk_len == sys_rel_cp);
             const chunk = run_tokens[off .. off + chunk_len];
             var out_id: u32 = 0;
             const out_tok_ptr: ?*u32 = if (is_last and out_logits_f32 == null) &out_id else null;
@@ -516,6 +535,11 @@ pub const Qwen3OmniNativeRunner = struct {
             ) != 0) return error.Qwen3OmniNativeDecodeFailed;
             self.pos += @intCast(chunk_len);
             off += chunk_len;
+            if (is_sys_cp) {
+                self.savePrefixSnapshotTokens(tokens[0..sys_checkpoint], null) catch |err| {
+                    std.log.warn("[qwen3_omni_native] system-boundary prefix save failed: {}", .{err});
+                };
+            }
             if (is_last) {
                 last_id = if (out_logits_f32) |dst|
                     argmaxBf16(self.logits_bf16_scratch[0..vocab], dst[0..vocab])
@@ -1101,7 +1125,10 @@ pub const Qwen3OmniNativeRunner = struct {
     }
 
     fn savePrefixSnapshot(self: *Qwen3OmniNativeRunner, next_tok: ?u32) !void {
-        const toks = self.active_tokens.items;
+        return self.savePrefixSnapshotTokens(self.active_tokens.items, next_tok);
+    }
+
+    fn savePrefixSnapshotTokens(self: *Qwen3OmniNativeRunner, toks: []const u32, next_tok: ?u32) !void {
         if (toks.len < 16 or toks.len > MAX_SNAP_TOKENS) return;
         if (self.pos != @as(i32, @intCast(toks.len))) return;
         const est_bytes = toks.len * @sizeOf(u32) + MAX_LAYERS * 2 * 4 * toks.len * 128 * 2;

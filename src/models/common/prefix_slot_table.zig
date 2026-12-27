@@ -218,30 +218,138 @@ pub const ChatSystemBoundarySpec = struct {
     min_prefix: usize,
     min_tail: usize,
     min_turn_ends: usize = 1,
-    max_scan: usize = 8192,
+    max_scan: usize = 65536,
+    /// When true, `start_tok` itself encodes the system role (e.g. Inkling's
+    /// `<|message_system|>`), so consecutive turns beginning with `start_tok`
+    /// merge without comparing `tokens[turn_start + 1]`.
+    start_tok_is_role: bool = false,
 };
 
 /// Locate the shared system-turn checkpoint index for chat-templated prompts
-/// (`[BOS] <start_tok> ... <end_tok>`). Requiring `min_turn_ends >= 2` avoids
-/// splitting single-turn prompts when only multi-turn reuse is desired.
+/// (`[BOS] <start_tok> ... <end_tok>`). Consecutive leading turns sharing the
+/// leading system role (such as Qwen4's Turn 0 `Reasoning effort` header +
+/// Turn 1 caller `system` turn, or Inkling's `tool_declare` + `system` +
+/// `effort` turns) are merged into a single boundary. Requiring
+/// `min_turn_ends >= 2` avoids splitting single-turn prompts when only
+/// multi-turn reuse is desired.
 pub fn findChatSystemBoundary(tokens: []const u32, spec: ChatSystemBoundarySpec) ?usize {
     if (tokens.len < spec.min_tokens) return null;
     const hdr: usize = if (spec.optional_bos) |bos| (if (tokens[0] == bos) 1 else 0) else 0;
     if (hdr + 4 >= tokens.len or tokens[hdr] != spec.start_tok) return null;
+
     const scan_end = @min(tokens.len, spec.max_scan);
-    var first_cp: ?usize = null;
+    const leading_role: u32 = tokens[hdr + 1];
+    var turn_start: usize = hdr;
+    var sys_cp: ?usize = null;
     var turn_ends: usize = 0;
-    for (hdr + 2..scan_end) |i| {
-        if (tokens[i] == spec.end_tok) {
-            turn_ends += 1;
-            if (first_cp == null) first_cp = i + 1;
-            if (turn_ends >= spec.min_turn_ends) break;
+
+    while (turn_start + 2 < scan_end and tokens[turn_start] == spec.start_tok) {
+        if (sys_cp != null and !spec.start_tok_is_role and tokens[turn_start + 1] != leading_role) break;
+        const end_pos = std.mem.indexOfScalarPos(u32, tokens[0..scan_end], turn_start + 2, spec.end_tok) orelse break;
+        turn_ends += 1;
+        var next_pos = end_pos + 1;
+        if (next_pos + 1 < tokens.len and tokens[next_pos] != spec.start_tok and tokens[next_pos + 1] == spec.start_tok) {
+            next_pos += 1;
         }
+        sys_cp = next_pos;
+        turn_start = next_pos;
+    }
+
+    const cp = sys_cp orelse return null;
+
+    var scan_pos = cp;
+    while (turn_ends < spec.min_turn_ends and scan_pos < tokens.len) {
+        const next_end = std.mem.indexOfScalarPos(u32, tokens, scan_pos, spec.end_tok) orelse break;
+        turn_ends += 1;
+        scan_pos = next_end + 1;
     }
     if (turn_ends < spec.min_turn_ends) return null;
-    const cp = first_cp orelse return null;
+
     if (cp >= spec.min_prefix and cp + spec.min_tail <= tokens.len) return cp;
     return null;
+}
+
+test "findChatSystemBoundary merges consecutive system turns and respects min_turn_ends" {
+    const START: u32 = 248045;
+    const END: u32 = 248046;
+    const NL: u32 = 198;
+    const ROLE_SYS: u32 = 8948;
+    const ROLE_USR: u32 = 872;
+    const ROLE_AST: u32 = 77091;
+
+    const qwen_spec = ChatSystemBoundarySpec{
+        .start_tok = START,
+        .end_tok = END,
+        .min_tokens = 48,
+        .min_prefix = 32,
+        .min_tail = 4,
+        .min_turn_ends = 2,
+    };
+
+    // 1. Qwen4 layout: Turn 0 (16-tok Reasoning effort) + Turn 1 (60-tok system) + Turn 2 (user) + assistant.
+    var q4_buf: std.ArrayListUnmanaged(u32) = .empty;
+    defer q4_buf.deinit(std.testing.allocator);
+    try q4_buf.appendSlice(std.testing.allocator, &.{ START, ROLE_SYS, NL });
+    for (0..11) |i| try q4_buf.append(std.testing.allocator, @intCast(100 + i));
+    try q4_buf.appendSlice(std.testing.allocator, &.{ END, NL });
+    const turn0_end = q4_buf.items.len;
+    try std.testing.expectEqual(@as(usize, 16), turn0_end);
+    try q4_buf.appendSlice(std.testing.allocator, &.{ START, ROLE_SYS, NL });
+    for (0..55) |i| try q4_buf.append(std.testing.allocator, @intCast(200 + i));
+    try q4_buf.appendSlice(std.testing.allocator, &.{ END, NL });
+    const turn1_end = q4_buf.items.len;
+    try q4_buf.appendSlice(std.testing.allocator, &.{ START, ROLE_USR, NL, 300, 301, 302, END, NL, START, ROLE_AST, NL });
+    try std.testing.expectEqual(@as(?usize, turn1_end), findChatSystemBoundary(q4_buf.items, qwen_spec));
+
+    // 2. Qwen4 user-only (16-tok Turn 0 + long user turn) stays unsplit (< min_prefix 32).
+    var q4_short: std.ArrayListUnmanaged(u32) = .empty;
+    defer q4_short.deinit(std.testing.allocator);
+    try q4_short.appendSlice(std.testing.allocator, &.{ START, ROLE_SYS, NL });
+    for (0..11) |i| try q4_short.append(std.testing.allocator, @intCast(100 + i));
+    try q4_short.appendSlice(std.testing.allocator, &.{ END, NL, START, ROLE_USR, NL });
+    for (0..40) |i| try q4_short.append(std.testing.allocator, @intCast(400 + i));
+    try q4_short.appendSlice(std.testing.allocator, &.{ END, NL, START, ROLE_AST, NL });
+    try std.testing.expectEqual(@as(?usize, null), findChatSystemBoundary(q4_short.items, qwen_spec));
+
+    // 3. Single-turn user-only ChatML (only 1 <|im_end|>) stays unsplit with min_turn_ends=2.
+    var single_turn: std.ArrayListUnmanaged(u32) = .empty;
+    defer single_turn.deinit(std.testing.allocator);
+    try single_turn.appendSlice(std.testing.allocator, &.{ START, ROLE_USR, NL });
+    for (0..50) |i| try single_turn.append(std.testing.allocator, @intCast(500 + i));
+    try single_turn.appendSlice(std.testing.allocator, &.{ END, NL, START, ROLE_AST, NL, 999, 998, 997 });
+    try std.testing.expectEqual(@as(?usize, null), findChatSystemBoundary(single_turn.items, qwen_spec));
+
+    // 4. Inkling multi-block `<|message_system|>` (start_tok_is_role=true) merges all consecutive system blocks.
+    const INK_SYS: u32 = 200002;
+    const INK_USR: u32 = 200000;
+    const INK_END: u32 = 200010;
+    var ink_buf: std.ArrayListUnmanaged(u32) = .empty;
+    defer ink_buf.deinit(std.testing.allocator);
+    try ink_buf.appendSlice(std.testing.allocator, &.{ INK_SYS, 10, 11, 12 });
+    for (0..25) |i| try ink_buf.append(std.testing.allocator, @intCast(600 + i));
+    try ink_buf.append(std.testing.allocator, INK_END);
+    try ink_buf.appendSlice(std.testing.allocator, &.{ INK_SYS, 20, 21, 22, 23, 24, 25, INK_END });
+    const ink_sys_end = ink_buf.items.len;
+    try ink_buf.appendSlice(std.testing.allocator, &.{ INK_USR, 30, 31, 32, 33, 34, INK_END, 200001 });
+    try std.testing.expectEqual(@as(?usize, ink_sys_end), findChatSystemBoundary(ink_buf.items, .{
+        .start_tok = INK_SYS,
+        .end_tok = INK_END,
+        .min_tokens = 40,
+        .min_prefix = 32,
+        .min_tail = 4,
+        .min_turn_ends = 2,
+        .start_tok_is_role = true,
+    }));
+
+    // 5. Long system prompt (> 8192 tokens) is found within widened 65536 scan window.
+    var long_sys: std.ArrayListUnmanaged(u32) = .empty;
+    defer long_sys.deinit(std.testing.allocator);
+    try long_sys.appendSlice(std.testing.allocator, &.{ START, ROLE_SYS, NL });
+    for (0..10000) |i| try long_sys.append(std.testing.allocator, @intCast(1000 + (i % 500)));
+    try long_sys.appendSlice(std.testing.allocator, &.{ END, NL });
+    const long_cp = long_sys.items.len;
+    try long_sys.appendSlice(std.testing.allocator, &.{ START, ROLE_USR, NL, 42, 43, 44, END, NL, START, ROLE_AST, NL });
+    try std.testing.expectEqual(@as(?usize, long_cp), findChatSystemBoundary(long_sys.items, qwen_spec));
 }
 
 test "PrefixCache: byte budget LRU eviction, allow_exact guard, and oversized rejection" {

@@ -72,6 +72,7 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_device_max_buffer_length(dev: ?*anyopaque) usize;
     pub extern "c" fn dmlx_mtl_device_recommended_max_working_set(dev: ?*anyopaque) usize;
     pub extern "c" fn dmlx_mtl_device_gpu_gen(dev: ?*anyopaque) i32;
+    pub extern "c" fn dmlx_mtl_device_gpu_cores(dev: ?*anyopaque) i32;
     pub extern "c" fn dmlx_mtl_supports_metal4() i32;
     pub extern "c" fn dmlx_mtl_supports_metal4_dev(dev: ?*anyopaque) i32;
     pub extern "c" fn dmlx_mtl_supports_nax(dev: ?*anyopaque) i32;
@@ -196,6 +197,11 @@ pub fn supportsMetal4Dev(dev: ?*anyopaque) bool {
 
 pub fn supportsNax(dev: ?*anyopaque) bool {
     return c_api.dmlx_mtl_supports_nax(dev) != 0;
+}
+
+pub fn gpuCoreCount(dev: ?*anyopaque) u32 {
+    const n = c_api.dmlx_mtl_device_gpu_cores(dev);
+    return if (n > 0) @intCast(n) else 0;
 }
 
 const LIB_CACHE_CAP: usize = 64;

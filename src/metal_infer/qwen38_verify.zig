@@ -2012,6 +2012,12 @@ fn encodeQmmPrefill(
         ce.runTg(pso, .{ x, qw, y, dims }, .{ @intCast(@divTrunc(qw.n + 8 * ct - 1, 8 * ct)), 1, 1 }, .{ nsg * 32, 1, 1 });
         return;
     }
+    if (S >= 17 and prefill_gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0 and
+        rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and (qw.k & 63) == 0)
+    {
+        _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(eng.prefill_gemm, enc, x, 0, qw.w.buf, qw.w.offset, qw.scales.buf, qw.scales.offset, qw.biases.buf, qw.biases.offset, y, 0, S, @intCast(qw.n), @intCast(qw.k), 0);
+        return;
+    }
     if (S <= 32 and @rem(qw.n, 16) == 0 and eng.p_qmm_sg32_k5120 != null and
         (qw.k == 5120 or qw.k == 6144 or qw.k == 17408))
     {
@@ -2203,19 +2209,50 @@ pub export fn qwen38_native_prefill_chunk(
         }
         mtl.dmlx_mtl_enc_barrier(enc.?);
 
+        const has_nax = prefill_gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0;
         const sw_pso_opt: ?*anyopaque = if (S <= 8)
             eng.p_qmm_swiglu
         else if (S <= 16)
             eng.p_qmm_sg16_swiglu
         else if (S <= 32)
             eng.p_qmm_sg32_swiglu
-        else if (S <= 40)
+        else if (S <= 40 and !has_nax)
             eng.p_qmm_sg40_swiglu
         else
             null;
         if (sw_pso_opt) |sw_pso| {
             ce_pf.reset();
             ce_pf.runTgB(sw_pso, .{ eng.pf_normed, &lb.mlp_gate, &lb.mlp_up, eng.pf_mlp_mid, [3]i32{ S, lb.mlp_gate.k, lb.mlp_gate.n } }, .{ @intCast(if (S <= 16) @divTrunc(lb.mlp_gate.n, 16) else @divTrunc(lb.mlp_gate.n, 8)), 1, 1 }, .{ if (S <= 16) 256 else 128, 1, 1 });
+        } else if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and eng.prefill_gemm != null and (lb.mlp_gate.k & 63) == 0) {
+            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
+                eng.prefill_gemm,
+                enc.?,
+                eng.pf_normed,
+                0,
+                lb.mlp_gate.w.buf,
+                lb.mlp_gate.w.offset,
+                lb.mlp_gate.scales.buf,
+                lb.mlp_gate.scales.offset,
+                lb.mlp_gate.biases.buf,
+                lb.mlp_gate.biases.offset,
+                lb.mlp_up.w.buf,
+                lb.mlp_up.w.offset,
+                lb.mlp_up.scales.buf,
+                lb.mlp_up.scales.offset,
+                lb.mlp_up.biases.buf,
+                lb.mlp_up.biases.offset,
+                eng.pf_mlp_mid,
+                0,
+                S_u32,
+                @intCast(lb.mlp_gate.n),
+                @intCast(lb.mlp_gate.k),
+                0,
+                0,
+                1,
+                1,
+            );
+            ce_pf.barrier();
+            ce_pf.reset();
         } else {
             encodeQmmPrefill(enc.?, eng, eng.pf_normed, &lb.mlp_gate, eng.pf_mlp_gate, S_u32);
             encodeQmmPrefill(enc.?, eng, eng.pf_normed, &lb.mlp_up, eng.pf_mlp_up, S_u32);
@@ -2481,18 +2518,6 @@ fn encodeQ38AneGpuFfnTail(
     const lb = &eng.layers[layer];
     const H: u32 = @intCast(eng.H);
     const I: u32 = @intCast(eng.I);
-    const FbCtx = struct { eng: *const Qwen38EngineImpl, lb: *const LayerBufs, half: usize, rows: u32, ane_inter: u32, gpu_inter: u32, H: u32 };
-    const fb = struct {
-        fn run(c: FbCtx, enc: *anyopaque) c_int {
-            if (prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(c.eng.prefill_gemm, enc, c.eng.ane_normed2[c.half], 0, c.lb.mlp_gate.w.buf, c.lb.mlp_gate.w.offset, c.lb.mlp_gate.scales.buf, c.lb.mlp_gate.scales.offset, c.lb.mlp_gate.biases.buf, c.lb.mlp_gate.biases.offset, c.eng.ane_gpu_gate, 0, c.rows, c.gpu_inter, c.H, c.gpu_inter, c.ane_inter, 0, 0, 0) != 0) return -1;
-            if (prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(c.eng.prefill_gemm, enc, c.eng.ane_normed2[c.half], 0, c.lb.mlp_up.w.buf, c.lb.mlp_up.w.offset, c.lb.mlp_up.scales.buf, c.lb.mlp_up.scales.offset, c.lb.mlp_up.biases.buf, c.lb.mlp_up.biases.offset, c.eng.ane_gpu_up, 0, c.rows, c.gpu_inter, c.H, c.gpu_inter, c.ane_inter, 0, 0, 0) != 0) return -1;
-            mtl.dmlx_mtl_enc_barrier(enc);
-            const total: u32 = c.rows * c.gpu_inter;
-            var ec = shim.EncoderCache{};
-            vc.CmdEncoder.init(enc, &ec).runTg(c.eng.p_silu_mul_to_half, .{ c.eng.ane_gpu_gate, c.eng.ane_gpu_up, c.eng.ane_gpu_act, total }, .{ ((total >> 2) + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
-            return 0;
-        }
-    }.run;
     return ane_split_mod.encodeGpuFfnTailQ4(
         eng.prefill_gemm orelse return -1,
         cb,
@@ -2518,8 +2543,6 @@ fn encodeQ38AneGpuFfnTail(
         false,
         0,
         0,
-        FbCtx{ .eng = eng, .lb = lb, .half = half, .rows = rows, .ane_inter = ane_inter, .gpu_inter = gpu_inter, .H = H },
-        fb,
     );
 }
 

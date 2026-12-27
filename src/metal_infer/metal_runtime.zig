@@ -663,6 +663,10 @@ pub const MetalRuntime = struct {
     pub fn gpuGeneration(self: *const MetalRuntime) i32 {
         return dmlx_rt_gpu_generation(self.handle);
     }
+
+    pub fn hasNax(self: *const MetalRuntime) bool {
+        return shim.supportsNax(dmlx_rt_device(self.handle));
+    }
 };
 
 test "MetalRuntime alloc, residency heartbeat, async clear, and accounting" {

@@ -156,7 +156,7 @@ pub const NativePrefixStore = struct {
         last_hidden_bf16: ?[*]const u16,
     ) !void {
         const l2 = &(self.l2 orelse return);
-        if (tokens.len < 4096) return;
+        if (tokens.len < 128) return;
         const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return;
         const tag = self.model_tag orelse "qwen4";
         const key_hash = nvme_mod.hashTokensAndModel(tag, 8, tokens);

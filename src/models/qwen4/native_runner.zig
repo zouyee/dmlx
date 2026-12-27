@@ -29,6 +29,7 @@ const draft_tree = @import("../common/draft_tree.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_mod = @import("native_prefix.zig");
+const prefix_table = @import("../common/prefix_slot_table.zig");
 const parallel_load = @import("../common/parallel_load.zig");
 const nw = @import("../common/native_weights.zig");
 
@@ -485,32 +486,6 @@ pub const Qwen4NativeRunner = struct {
         self.allocator.destroy(self);
     }
 
-    fn findSystemTurnBoundary(tokens: []const u32) ?usize {
-        // Qwen4 chat template begins every turn with `<|im_start|>system\n...<|im_end|>\n`
-        // followed by `<|im_start|>user\n`. Checkpointing right after that leading header
-        // allows subsequent requests sharing the same system prompt to reuse GDN + KV state.
-        const IM_START: u32 = 248045;
-        const IM_END: u32 = 248046;
-        if (tokens.len < 12 or tokens[0] != IM_START) return null;
-        var im_end_idx: ?usize = null;
-        const scan_end = @min(tokens.len, @as(usize, 8192));
-        for (1..scan_end) |i| {
-            if (tokens[i] == IM_END) {
-                im_end_idx = i;
-                break;
-            }
-        }
-        const ie = im_end_idx orelse return null;
-        if (ie + 2 >= tokens.len) return null;
-        const nl_tok = tokens[ie + 1];
-        var boundary = ie + 2;
-        if (boundary + 3 < tokens.len and tokens[boundary] == IM_START and tokens[boundary + 2] == nl_tok) {
-            boundary += 3;
-        }
-        if (boundary < 8 or boundary + 4 > tokens.len) return null;
-        return boundary;
-    }
-
     fn flushPendingPrefixSave(self: *Qwen4NativeRunner) void {
         if (!self.pending_prefix_save) return;
         self.pending_prefix_save = false;
@@ -571,7 +546,7 @@ pub const Qwen4NativeRunner = struct {
     fn ensureAne(self: *Qwen4NativeRunner) void {
         if (self.ane_inited) return;
         self.ane_inited = true;
-        if (!runtime_config.anePrefillEnabled()) return;
+        if (!runtime_config.aneEnabledForModel(@intCast(self.weights.cfg.num_experts), self.rt.hasNax())) return;
         if (self.weights.layers.len != 40 or self.weights.cfg.hidden_size != qwen4_ane_mod.hidden) return;
 
         var in_views: [40]qwen38_nv.Qwen38Q4View = undefined;
@@ -892,27 +867,36 @@ pub const Qwen4NativeRunner = struct {
         var pos_off: usize = 0;
         var last_res: PrefillChunkResult = .{};
 
+        const matched_offset = tokens.len - run_tokens.len;
         const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt and run_tokens.len == tokens.len) {
-                if (findSystemTurnBoundary(tokens)) |cp| {
-                    if (self.df2 == null or (run_tokens.len - cp) < Qwen4NativeDFlash2.ring_capacity) {
+            if (is_new_prompt) {
+                if (prefix_table.findChatSystemBoundary(tokens, .{
+                    .start_tok = 248045,
+                    .end_tok = 248046,
+                    .min_tokens = 48,
+                    .min_prefix = 32,
+                    .min_tail = 4,
+                    .min_turn_ends = 2,
+                })) |cp| {
+                    if (cp > matched_offset and (self.df2 == null or (tokens.len - cp) < Qwen4NativeDFlash2.ring_capacity)) {
                         break :blk_sys cp;
                     }
                 }
             }
             break :blk_sys 0;
         };
+        const sys_rel_cp: usize = if (sys_checkpoint > matched_offset) sys_checkpoint - matched_offset else 0;
         const prefill_chunk = runtime_config.prefillChunkSizeForMoe(256).chunk_tokens;
         if (run_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < run_tokens.len) {
             const use_qsa_chunk = (n_full > 0 and self.qsa_n_complete[0] > btopk);
             const max_c: usize = @min(prefill_chunk, if (use_qsa_chunk) MAX_CHUNK_QSA else MAX_CHUNK_DENSE);
-            const stop_at = if (pos_off < sys_checkpoint) sys_checkpoint else run_tokens.len;
+            const stop_at = if (sys_rel_cp > 0 and pos_off < sys_rel_cp) sys_rel_cp else run_tokens.len;
             const chunk_len = @min(max_c, stop_at - pos_off);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
-            const is_sys_cp = (sys_checkpoint > 0 and pos_off + chunk_len == sys_checkpoint);
-            const sys_ds2 = (sys_checkpoint > 0 and pos_off < sys_checkpoint and pos_off + chunk_len + 3 > sys_checkpoint);
+            const is_sys_cp = (sys_rel_cp > 0 and pos_off + chunk_len == sys_rel_cp);
+            const sys_ds2 = (sys_rel_cp > 0 and pos_off < sys_rel_cp and pos_off + chunk_len + 3 > sys_rel_cp);
 
             const res = try self.runPrefillChunkOnSlot(0, &self.states, chunk, pos_off, run_tokens.len, is_last, want_full_logits, sys_ds2);
 

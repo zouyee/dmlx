@@ -1242,8 +1242,6 @@ pub fn encodeGpuFfnTailQ4(
     is_geglu: bool,
     in_is_f16: i32,
     out_is_f32: i32,
-    fallback_ctx: anytype,
-    comptime encodeUnfusedAct: ?fn (@TypeOf(fallback_ctx), *anyopaque) c_int,
 ) c_int {
     if (gpu_inter == 0) return 0;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
@@ -1251,67 +1249,33 @@ pub fn encodeGpuFfnTailQ4(
         mtl.dmlx_mtl_enc_end(enc);
         mtl.dmlx_mtl_release(enc);
     }
-    const w_row_off_bytes = @as(usize, ane_inter) * @as(usize, H >> 3) * @sizeOf(u32);
-    const sb_row_off_bytes = @as(usize, ane_inter) * @as(usize, H >> 6) * @sizeOf(u16);
-    const fused_rc = if (is_geglu)
-        prefill_gemm_mod.dmlx_prefill_gemm_encode_geglu_q4_g64(
-            prefill_gemm,
-            enc,
-            x_buf,
-            x_off,
-            gate_w.buf,
-            gate_w.offset + w_row_off_bytes,
-            gate_s.buf,
-            gate_s.offset + sb_row_off_bytes,
-            gate_b.buf,
-            gate_b.offset + sb_row_off_bytes,
-            up_w.buf,
-            up_w.offset + w_row_off_bytes,
-            up_s.buf,
-            up_s.offset + sb_row_off_bytes,
-            up_b.buf,
-            up_b.offset + sb_row_off_bytes,
-            act_buf,
-            0,
-            rows,
-            gpu_inter,
-            H,
-            in_is_f16,
-            1,
-        )
-    else
-        prefill_gemm_mod.dmlx_prefill_gemm_encode_swiglu_q4_g64(
-            prefill_gemm,
-            enc,
-            x_buf,
-            x_off,
-            gate_w.buf,
-            gate_w.offset + w_row_off_bytes,
-            gate_s.buf,
-            gate_s.offset + sb_row_off_bytes,
-            gate_b.buf,
-            gate_b.offset + sb_row_off_bytes,
-            up_w.buf,
-            up_w.offset + w_row_off_bytes,
-            up_s.buf,
-            up_s.offset + sb_row_off_bytes,
-            up_b.buf,
-            up_b.offset + sb_row_off_bytes,
-            act_buf,
-            0,
-            rows,
-            gpu_inter,
-            H,
-            in_is_f16,
-            1,
-        );
-    if (fused_rc != 0) {
-        if (encodeUnfusedAct) |fb| {
-            if (fb(fallback_ctx, enc) != 0) return -1;
-        } else {
-            return -1;
-        }
-    }
+    if (prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
+        prefill_gemm,
+        enc,
+        x_buf,
+        x_off,
+        gate_w.buf,
+        gate_w.offset,
+        gate_s.buf,
+        gate_s.offset,
+        gate_b.buf,
+        gate_b.offset,
+        up_w.buf,
+        up_w.offset,
+        up_s.buf,
+        up_s.offset,
+        up_b.buf,
+        up_b.offset,
+        act_buf,
+        0,
+        rows,
+        gpu_inter,
+        H,
+        ane_inter,
+        if (is_geglu) 1 else 0,
+        in_is_f16,
+        1,
+    ) != 0) return -1;
     mtl.dmlx_mtl_enc_barrier(enc);
     const down_w_off = down_w.offset + @as(usize, ane_inter >> 3) * @sizeOf(u32);
     const down_s_off = down_s.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);

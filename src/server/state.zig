@@ -162,11 +162,14 @@ pub const ServerState = struct {
         _ = nd.forward(self.vtable.ptr, &dummy_toks, null) catch |err| {
             std.log.warn("[startup] warmup forward skipped: {}", .{err});
         };
+        const t1 = std.c.mach_absolute_time();
         nd.reset(self.vtable.ptr) catch |err| {
             std.log.warn("[startup] warmup reset failed: {}", .{err});
         };
-        const warmup_ms: f64 = @as(f64, @floatFromInt(std.c.mach_absolute_time() - t0)) / 24000.0;
-        std.log.info("[startup] warmed up native Metal pipelines in {d:.1} ms", .{warmup_ms});
+        const t2 = std.c.mach_absolute_time();
+        const fwd_ms: f64 = @as(f64, @floatFromInt(t1 - t0)) / 24000.0;
+        const rst_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
+        std.log.info("[startup] warmed up native Metal pipelines in {d:.1} ms (forward={d:.1} ms, reset={d:.1} ms)", .{ fwd_ms + rst_ms, fwd_ms, rst_ms });
     }
 
     pub fn deinit(self: *ServerState) void {

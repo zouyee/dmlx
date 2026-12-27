@@ -1037,9 +1037,11 @@ kernel void omni_moe_pack_prefill(
     const device uint* top_idx [[buffer(0)]], device uint* u_work_exp [[buffer(1)]],
     device uint* u_work_off [[buffer(2)]], device uint* u_work_cnt [[buffer(3)]],
     device uint* u_pairs [[buffer(4)]], device uint* indirect_args [[buffer(5)]],
-    constant uint& S [[buffer(6)]], uint tid [[thread_index_in_threadgroup]])
+    constant uint& S [[buffer(6)]], constant uint& tile_bm [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]])
 {
     const uint total_pairs = S * 8u;
+    const uint bm = (tile_bm > 0u) ? tile_bm : 16u;
     threadgroup atomic_uint tg_acnt[128], tg_aoff[128];
     if (tid < 128u) atomic_store_explicit(&tg_acnt[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1050,10 +1052,10 @@ kernel void omni_moe_pack_prefill(
         for (uint e = 0u; e < 128u; ++e) {
             const uint cnt = atomic_load_explicit(&tg_acnt[e], memory_order_relaxed);
             atomic_store_explicit(&tg_aoff[e], p_off, memory_order_relaxed);
-            for (uint pos = 0u; pos < cnt; pos += 16u) {
+            for (uint pos = 0u; pos < cnt; pos += bm) {
                 u_work_exp[n_tiles] = e;
                 u_work_off[n_tiles] = p_off + pos;
-                u_work_cnt[n_tiles] = min(16u, cnt - pos);
+                u_work_cnt[n_tiles] = min(bm, cnt - pos);
                 n_tiles++;
             }
             p_off += cnt;

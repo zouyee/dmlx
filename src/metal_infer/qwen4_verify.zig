@@ -874,7 +874,8 @@ fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x
         encSg8(enc, ec, e.p_sg8_qmm, x_buf, x_off, q4, out_buf, M);
         return;
     }
-    if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and M >= 65 and e.prefill_gemm != null and (K & 63) == 0) {
+    const prefill_min_m: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 17 else 65;
+    if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and M >= prefill_min_m and e.prefill_gemm != null and (K & 63) == 0) {
         _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
             e.prefill_gemm,
             enc,
@@ -914,7 +915,8 @@ fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x
 
 fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, hc: *const Q4HcBuf, S: u32) void {
     const has_inj: u32 = if (hc.has_inject != 0) 1 else 0;
-    if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and S >= 256 and e.prefill_gemm != null and e.p_hc_down_act_post != null) {
+    const hc_gemm_min: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 64 else 256;
+    if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and S >= hc_gemm_min and e.prefill_gemm != null and e.p_hc_down_act_post != null) {
         const lim: u32 = if (has_inj != 0) 260 else 256;
         _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
             e.prefill_gemm,
@@ -2625,7 +2627,8 @@ fn encodeQ4MoeSublayer(
         ec.reset();
     }
 
-    if (is_prefill and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and S_mlp >= 256 and e.prefill_gemm != null) {
+    const router_gemm_min: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 64 else 256;
+    if (is_prefill and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and S_mlp >= router_gemm_min and e.prefill_gemm != null) {
         _ = gemm_mod.dmlx_prefill_gemm_encode_bf16(e.prefill_gemm, enc_p.*, e.b_mixed, 0, lb.router_w_t.buf, lb.router_w_t.offset, e.b_router_logits, 0, S_mlp, 256, 2048, 0);
         ec.reset();
     } else if (is_prefill and S_mlp > 16 and e.p_router_gemm_m32 != null) {
@@ -2640,12 +2643,15 @@ fn encodeQ4MoeSublayer(
     mtl.dmlx_mtl_enc_barrier(enc_p.*);
 
     const use_decode_moe = (!is_prefill and S_mlp <= 8);
+    const use_mpp_moe = (is_prefill and S_mlp >= 128 and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and
+        gemm_mod.dmlx_prefill_gemm_has_indirect_gather_mpp(e.prefill_gemm) != 0);
     {
         const ce = vc.CmdEncoder.init(enc_p.*.?, ec);
         if (use_decode_moe) {
             ce.runTg(e.p_router_topk8_pack, .{ e.b_router_logits, e.b_top_w, e.b_u_experts, e.b_u_masks, e.b_u_slots, S_mlp, e.b_moe_indirect }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         } else {
-            ce.runTg(e.p_router_topk8_pack_prefill, .{ e.b_router_logits, e.b_top_w, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, S_mlp, e.b_moe_indirect, @as(u32, 16) }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            const tile_bm: u32 = if (use_mpp_moe) 64 else 16;
+            ce.runTg(e.p_router_topk8_pack_prefill, .{ e.b_router_logits, e.b_top_w, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, S_mlp, e.b_moe_indirect, tile_bm }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         }
         if (!layer_ane_sh) {
             ce.runTg(e.p_swiglu_sh, .{ e.b_sh_gu, e.b_sh_mid, S_mlp }, .{ 2, S_mlp, 1 }, .{ 256, 1, 1 });
@@ -2670,7 +2676,46 @@ fn encodeQ4MoeSublayer(
         const mma_work_off: usize = 256 * @sizeOf(u32);
         const ce1 = vc.CmdEncoder.init(enc_p.*.?, ec);
         ce1.runIndirect(e.p_moe_gu_qmv_prefill, .{ e.b_mixed, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, &lb.sw_gate_up, e.b_moe_mid }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
-        if (!is_prefill or S_mlp > 1) {
+        if (use_mpp_moe) {
+            _ = gemm_mod.dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(
+                e.prefill_gemm,
+                enc_p.*,
+                e.b_mixed,
+                0,
+                lb.sw_gate_up.w.buf,
+                lb.sw_gate_up.w.offset,
+                lb.sw_gate_up.scales.buf,
+                lb.sw_gate_up.scales.offset,
+                lb.sw_gate_up.biases.buf,
+                lb.sw_gate_up.biases.offset,
+                null,
+                0,
+                null,
+                0,
+                null,
+                0,
+                e.b_pf_work_exp,
+                mma_work_off,
+                e.b_pf_work_off,
+                mma_work_off,
+                e.b_pf_work_cnt,
+                mma_work_off,
+                e.b_pf_pairs,
+                0,
+                e.b_moe_mid,
+                0,
+                e.b_moe_indirect,
+                0,
+                512,
+                2048,
+                0,
+                0,
+                1,
+                3,
+                1,
+            );
+            ec.reset();
+        } else if (!is_prefill or S_mlp > 1) {
             ce1.pso(e.p_moe_gu_prefill);
             ce1.bindFrom(1, .{ vc.bo(e.b_pf_work_exp, mma_work_off), vc.bo(e.b_pf_work_off, mma_work_off), vc.bo(e.b_pf_work_cnt, mma_work_off) });
             mtl.dmlx_mtl_enc_dispatch_indirect(enc_p.*, e.b_moe_indirect, 0, 128, 1, 1);
@@ -2680,7 +2725,38 @@ fn encodeQ4MoeSublayer(
 
         const ce2 = vc.CmdEncoder.init(enc_p.*.?, ec);
         ce2.runIndirect(e.p_moe_down_qmv_prefill, .{ e.b_moe_mid, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, &lb.sw_down, e.b_moe_d_out }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
-        if (!is_prefill or S_mlp > 1) {
+        if (use_mpp_moe) {
+            _ = gemm_mod.dmlx_prefill_gemm_encode_gather_indirect_q4_g64(
+                e.prefill_gemm,
+                enc_p.*,
+                e.b_moe_mid,
+                0,
+                lb.sw_down.w.buf,
+                lb.sw_down.w.offset,
+                lb.sw_down.scales.buf,
+                lb.sw_down.scales.offset,
+                lb.sw_down.biases.buf,
+                lb.sw_down.biases.offset,
+                e.b_pf_work_exp,
+                mma_work_off,
+                e.b_pf_work_off,
+                mma_work_off,
+                e.b_pf_work_cnt,
+                mma_work_off,
+                e.b_pf_pairs,
+                0,
+                e.b_moe_d_out,
+                0,
+                e.b_moe_indirect,
+                12,
+                2048,
+                512,
+                0,
+                1,
+                0,
+            );
+            ec.reset();
+        } else if (!is_prefill or S_mlp > 1) {
             ce2.pso(e.p_moe_down_prefill);
             ce2.bindFrom(1, .{ vc.bo(e.b_pf_work_exp, mma_work_off), vc.bo(e.b_pf_work_off, mma_work_off), vc.bo(e.b_pf_work_cnt, mma_work_off) });
             mtl.dmlx_mtl_enc_dispatch_indirect(enc_p.*, e.b_moe_indirect, 12, 128, 1, 1);

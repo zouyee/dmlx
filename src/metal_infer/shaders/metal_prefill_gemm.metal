@@ -1067,3 +1067,32 @@ DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m8_bf16,     bfloat, dmlx_qmm_q4_gs_u4_m
 DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_f16,     half,   dmlx_qmm_q4_gs_u4_m16_impl, 8u, 128u)
 DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_bf16,    bfloat, dmlx_qmm_q4_gs_u4_m16_impl, 8u, 128u)
 #undef DMLX_DEFINE_QMM_U4
+
+struct DmlxGatedActParams {
+    uint total;
+    uint is_geglu;
+    uint out_is_f16;
+    uint _pad;
+};
+
+kernel void dmlx_gated_act_bf16(
+    const device bfloat *gate [[buffer(0)]],
+    const device bfloat *up   [[buffer(1)]],
+    device void *y_raw        [[buffer(2)]],
+    constant DmlxGatedActParams &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.total) return;
+    const float g = float(gate[gid]);
+    const float u = float(up[gid]);
+    float act;
+    if (p.is_geglu != 0u) {
+        const float x = 0.7978845608f * (g + 0.044715f * g * g * g);
+        act = 0.5f * g * (1.0f + tanh(clamp(x, -15.0f, 15.0f)));
+    } else {
+        act = g / (1.0f + exp(-g));
+    }
+    const float v = act * u;
+    if (p.out_is_f16 != 0u) ((device half *)y_raw)[gid] = half(v);
+    else ((device bfloat *)y_raw)[gid] = bfloat(v);
+}

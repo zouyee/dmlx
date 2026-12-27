@@ -950,15 +950,47 @@ pub const DmlxGraphEngine = struct {
             if (lr.moe) |moe_cfg| {
                 try self.encodeMoeFfn(ce, lr, moe_cfg, lw, ffn_in, S);
             } else {
-                try self.encodeLinear(ce, ffn_in, &lw.gate_proj, self.b_gate.raw.mtl_buf, S);
-                try self.encodeLinear(ce, ffn_in, &lw.up_proj, self.b_up.raw.mtl_buf, S);
-                const total_i: u32 = @intCast(S * lr.intermediate_size);
-                ce.runTg(self.p_gated_act, .{
-                    self.b_gate.raw.mtl_buf,
-                    self.b_up.raw.mtl_buf,
-                    self.b_act.raw.mtl_buf,
-                    GraphActParams{ .total = total_i, .is_geglu = if (lr.ffn_kind == .dense_geglu) 1 else 0 },
-                }, .{ (total_i + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+                if (lw.gate_proj.kind == .q4_g64 and lw.up_proj.kind == .q4_g64 and (H & 63) == 0 and
+                    pg.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
+                        self.gemm,
+                        ce.enc,
+                        ffn_in,
+                        0,
+                        lw.gate_proj.q4.w.raw.mtl_buf,
+                        0,
+                        lw.gate_proj.q4.scales.raw.mtl_buf,
+                        0,
+                        lw.gate_proj.q4.biases.raw.mtl_buf,
+                        0,
+                        lw.up_proj.q4.w.raw.mtl_buf,
+                        0,
+                        lw.up_proj.q4.scales.raw.mtl_buf,
+                        0,
+                        lw.up_proj.q4.biases.raw.mtl_buf,
+                        0,
+                        self.b_act.raw.mtl_buf,
+                        0,
+                        @intCast(S),
+                        @intCast(lr.intermediate_size),
+                        @intCast(H),
+                        0,
+                        if (lr.ffn_kind == .dense_geglu) 1 else 0,
+                        0,
+                        0,
+                    ) == 0)
+                {
+                    ce.reset();
+                } else {
+                    try self.encodeLinear(ce, ffn_in, &lw.gate_proj, self.b_gate.raw.mtl_buf, S);
+                    try self.encodeLinear(ce, ffn_in, &lw.up_proj, self.b_up.raw.mtl_buf, S);
+                    const total_i: u32 = @intCast(S * lr.intermediate_size);
+                    ce.runTg(self.p_gated_act, .{
+                        self.b_gate.raw.mtl_buf,
+                        self.b_up.raw.mtl_buf,
+                        self.b_act.raw.mtl_buf,
+                        GraphActParams{ .total = total_i, .is_geglu = if (lr.ffn_kind == .dense_geglu) 1 else 0 },
+                    }, .{ (total_i + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+                }
                 try self.encodeLinear(ce, self.b_act.raw.mtl_buf, &lw.down_proj, self.b_proj_out.raw.mtl_buf, S);
             }
             const ffn_res_src = if (lr.has_post_ffn_norm) blk: {

@@ -45,10 +45,14 @@ pub const DFlash2InitResult = struct {
     embed_bf16_host: ?[]u16 = null,
 };
 
-pub fn effectivePrefillChunk() usize {
-    const base = runtime_config.prefillChunkSize();
+pub fn effectivePrefillChunkForDevice(has_nax: bool) usize {
+    const base = runtime_config.prefillChunkSizeForDevice(1, has_nax);
     const target: usize = if (base.explicit) base.chunk_tokens else if (base.chunk_tokens >= 256) 512 else base.chunk_tokens;
     return @min(target, MAX_GPU_PREFILL_CHUNK);
+}
+
+pub fn effectivePrefillChunk() usize {
+    return effectivePrefillChunkForDevice(false);
 }
 
 fn parseEnvUsize(name: [*:0]const u8) ?usize {
@@ -606,7 +610,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
         fn ensureAneFfn(self: *Self) ?*ane_split_mod.AneSplit {
             if (self.ane_ffn) |ane| return ane;
-            if (self.ane_ffn_tried or !runtime_config.anePrefillEnabled()) return null;
+            const has_nax = self.rt.hasNax();
+            if (self.ane_ffn_tried or !runtime_config.aneEnabledForModel(1, has_nax)) return null;
             if (Traits.ane_disable_env) |dis_env| {
                 if (std.c.getenv(dis_env) != null) {
                     self.ane_ffn_tried = true;
@@ -655,20 +660,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 dv[i] = makeAneView(&l.mlp_down_proj);
             }
 
-            // Default 2560-aligned ANE split offloads the trailing partial segment to the
-            // idle GPU concurrently while ANE executes the 2560-channel blocks.
-            const ane_inter: u32 = blk_ai: {
-                if (std.c.getenv("DMLX_ANE_GPU_INTER")) |raw| {
-                    const g = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
-                    if (g == 0 and inter <= 20480) break :blk_ai inter;
-                    if (g >= 512 and g < inter and (g % 512) == 0 and (inter - g) <= 20480) break :blk_ai inter - g;
-                }
-                const aligned = @min(@as(u32, 20480), (inter / 2560) * 2560);
-                const rem = inter - aligned;
-                if (aligned >= 2560 and rem >= 512 and (rem & 63) == 0) break :blk_ai aligned;
-                if (inter <= 20480) break :blk_ai inter;
-                break :blk_ai 20480;
-            };
+            const ane_inter: u32 = runtime_config.resolveDenseAneInter(inter, has_nax, false);
 
             self.ane_ffn = ane_split_mod.ane_split_create_dims_strided_act(
                 gv.ptr,
@@ -954,10 +946,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             out_logits_f32: ?[]f32,
         ) !u32 {
             var argmax_id: i32 = 0;
-            const prefill_chunk = effectivePrefillChunk();
+            const has_nax = self.rt.hasNax();
+            const prefill_chunk = effectivePrefillChunkForDevice(has_nax);
+            const ane_min_tokens = runtime_config.denseAneMinChunk(Traits.ane_min_tokens, has_nax);
             var offset = start_offset;
             const rem_initial = tokens.len - offset;
-            const ane_opt = if (rem_initial >= Traits.ane_min_tokens) self.ensureAneFfn() else null;
+            const ane_opt = if (rem_initial >= ane_min_tokens) self.ensureAneFfn() else null;
             const prof = self.flags.prefill_profile;
 
             while (offset < tokens.len) {
@@ -967,7 +961,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     if (tokens.len > 1) df2.sync();
                 }
                 if (ane_opt) |ane| {
-                    if (rem >= Traits.ane_min_tokens and ane_split_mod.ane_split_failed(ane) == 0) {
+                    if (rem >= ane_min_tokens and ane_split_mod.ane_split_failed(ane) == 0) {
                         const ane_chunk = @min(self.flags.ane_chunk, rem);
                         const is_last = (offset + ane_chunk == tokens.len);
                         const is_sys_cp = (sys_checkpoint > 0 and offset + ane_chunk == sys_checkpoint);
@@ -1192,12 +1186,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
 
             const sys_checkpoint: usize = blk_sys: {
-                if (is_new_prompt and offset == 0) {
+                if (is_new_prompt) {
                     if (prefix_table.findChatSystemBoundary(tokens, Traits.chat_boundary)) |cp| {
                         // When DFlash2 is attached, observePrefillWindow skips chunks before
                         // `tokens.len - ring_capacity`, so only snapshot the system boundary
                         // while the ring still covers `[0..cp)` (or when DFlash2 is absent).
-                        if (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity) {
+                        if (cp > offset and (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity)) {
                             break :blk_sys cp;
                         }
                     }

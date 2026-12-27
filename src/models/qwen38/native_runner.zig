@@ -624,17 +624,11 @@ pub const Qwen38NativeRunner = struct {
 
     fn ensureAneSplit(self: *Qwen38NativeRunner) ?*ane_split_mod.AneSplit {
         if (self.ane_split) |sp| return sp;
-        if (self.ane_split_tried or !runtime_config.anePrefillEnabled()) return null;
+        const has_nax = self.rt.hasNax();
+        if (self.ane_split_tried or !runtime_config.aneEnabledForModel(1, has_nax)) return null;
         self.ane_split_tried = true;
-        const custom_gpu_inter: u32 = blk_gi: {
-            if (std.c.getenv("DMLX_ANE_GPU_INTER")) |raw| {
-                const g = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
-                if (g >= 512 and g < 17408 and (g % 512) == 0) break :blk_gi g;
-            }
-            if (std.c.getenv("DMLX_ANE_HYBRID_SPLIT") != null) break :blk_gi 2048;
-            break :blk_gi 0;
-        };
-        if (custom_gpu_inter == 0) {
+        const ane_inter_i = runtime_config.resolveDenseAneInter(17408, has_nax, true);
+        if (ane_inter_i == 17408) {
             var gate: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
             var up: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
             var down: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
@@ -646,7 +640,6 @@ pub const Qwen38NativeRunner = struct {
             const mil = @embedFile("../../metal_infer/ane_split_ffn.mil");
             self.ane_split = ane_split_mod.ane_split_create(&gate, &up, &down, MAX_LAYERS, mil.ptr, mil.len);
         } else {
-            const ane_inter_i: u32 = 17408 - custom_gpu_inter;
             var gate: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
             var up: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
             var down: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
@@ -877,16 +870,37 @@ pub const Qwen38NativeRunner = struct {
             return next_tok;
         }
 
-        // Chunked prefill (ANE 2-step split when remaining >= 256; GPU chunked otherwise).
-        const prefill_chunk = runtime_config.prefillChunkSize().chunk_tokens;
-        const ane_min_chunk: usize = @intCast(2 * ane_split_mod.min_rows);
+        // Chunked prefill (ANE 2-step split when remaining >= ane_min_chunk; GPU chunked otherwise).
+        const has_nax = self.rt.hasNax();
+        const prefill_chunk = runtime_config.prefillChunkSizeForDevice(1, has_nax).chunk_tokens;
+        const ane_min_chunk: usize = runtime_config.denseAneMinChunk(@intCast(2 * ane_split_mod.min_rows), has_nax);
         const ane_max_chunk: usize = @intCast(2 * ane_split_mod.max_rows);
         const tail_window_start: usize = run_tokens.len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
+        const matched_offset = tokens.len - run_tokens.len;
+        const sys_checkpoint: usize = blk_sys: {
+            if (is_new_prompt and total_vis_rows == 0) {
+                if (prefix_table.findChatSystemBoundary(tokens, .{
+                    .start_tok = 248045,
+                    .end_tok = 248046,
+                    .min_tokens = 64,
+                    .min_prefix = 32,
+                    .min_tail = 8,
+                    .min_turn_ends = 2,
+                })) |cp| {
+                    if (cp > matched_offset and (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity)) {
+                        break :blk_sys cp;
+                    }
+                }
+            }
+            break :blk_sys 0;
+        };
+        const sys_rel_cp: usize = if (sys_checkpoint > matched_offset) sys_checkpoint - matched_offset else 0;
         var pos_off: usize = 0;
         var vis_off: usize = 0;
         var last_logits_bf16: ?[*]const u16 = null;
         while (pos_off < run_tokens.len) {
-            const remaining = run_tokens.len - pos_off;
+            const stop_at = if (sys_rel_cp > 0 and pos_off < sys_rel_cp) sys_rel_cp else run_tokens.len;
+            const remaining = stop_at - pos_off;
             const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk) self.ensureAneSplit() else null;
             const chunk_len = if (ane_sp != null)
                 ane_split_mod.balancedChunkLen(remaining, ane_max_chunk, ane_min_chunk)
@@ -894,6 +908,7 @@ pub const Qwen38NativeRunner = struct {
                 @min(prefill_chunk, remaining);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
+            const is_sys_cp = (sys_rel_cp > 0 and pos_off + chunk_len == sys_rel_cp);
             const want_taps = (self.df2 != null) and (pos_off + chunk_len > tail_window_start);
             const start_pos: i32 = self.attn_states[0].offset;
             var chunk_vis: usize = 0;
@@ -923,6 +938,7 @@ pub const Qwen38NativeRunner = struct {
             vis_off += avail_vis;
             var pout: q38_nv.Qwen38PrefillOutputs = std.mem.zeroes(q38_nv.Qwen38PrefillOutputs);
             var ok = false;
+            var used_subchunks = false;
             if (ane_sp) |sp| {
                 if (q38_nv.qwen38_native_ane_prefill_chunk(self.eng, sp, &pinp, &pout) == 0) {
                     ok = true;
@@ -948,25 +964,33 @@ pub const Qwen38NativeRunner = struct {
                         )) |lp| last_logits_bf16 = lp;
                         sub_off += sub_len;
                     }
-                    pos_off += chunk_len;
-                    continue;
-                }
-                if (q38_nv.qwen38_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
-                    return error.Qwen38NativePrefillFailed;
-                }
-            }
-            if (self.df2) |d| {
-                if (want_taps) {
-                    if (pout.tap_bf16) |tap_ptr| {
-                        try d.observePrefillWindow(0, tap_ptr, pos_off, chunk_len, run_tokens.len, is_last);
-                    }
+                    used_subchunks = true;
                 } else {
-                    d.advanceSkipped(chunk_len);
+                    if (q38_nv.qwen38_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
+                        return error.Qwen38NativePrefillFailed;
+                    }
                 }
             }
-            for (&self.attn_states) |*s| s.offset += @intCast(chunk_len);
-            if (is_last and pout.logits_bf16 != null) {
-                last_logits_bf16 = @ptrCast(@alignCast(pout.logits_bf16.?));
+            if (!used_subchunks) {
+                if (self.df2) |d| {
+                    if (want_taps) {
+                        if (pout.tap_bf16) |tap_ptr| {
+                            try d.observePrefillWindow(0, tap_ptr, pos_off, chunk_len, run_tokens.len, is_last);
+                        }
+                    } else {
+                        d.advanceSkipped(chunk_len);
+                    }
+                }
+                for (&self.attn_states) |*s| s.offset += @intCast(chunk_len);
+                if (is_last and pout.logits_bf16 != null) {
+                    last_logits_bf16 = @ptrCast(@alignCast(pout.logits_bf16.?));
+                }
+            }
+            if (is_sys_cp) {
+                if (self.df2) |d| d.sync();
+                self.savePrefixSnapshotTokens(tokens[0..sys_checkpoint], null) catch |err| {
+                    std.log.warn("[qwen38_native] system-boundary prefix save failed: {}", .{err});
+                };
             }
             pos_off += chunk_len;
         }
@@ -1220,7 +1244,7 @@ pub const Qwen38NativeRunner = struct {
         }
 
         const tail_window_start: usize = run_tokens.len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
-        const max_chunk: usize = runtime_config.prefillChunkSize().chunk_tokens;
+        const max_chunk: usize = runtime_config.prefillChunkSizeForDevice(1, self.rt.hasNax()).chunk_tokens;
 
         var pos_off: usize = 0;
         var last_logits: ?[*]const u16 = null;
@@ -1503,7 +1527,10 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn savePrefixSnapshot(self: *Qwen38NativeRunner, next_tok: ?u32) !void {
-        const toks = self.active_tokens.items;
+        return self.savePrefixSnapshotTokens(self.active_tokens.items, next_tok);
+    }
+
+    fn savePrefixSnapshotTokens(self: *Qwen38NativeRunner, toks: []const u32, next_tok: ?u32) !void {
         if (toks.len < 32 or toks.len > MAX_SNAP_TOKENS) return;
         const off = self.attn_states[0].offset;
         if (off != @as(i32, @intCast(toks.len))) return;

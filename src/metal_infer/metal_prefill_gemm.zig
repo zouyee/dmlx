@@ -36,6 +36,13 @@ const DmlxSwiGluParams = extern struct {
     out_is_f16: u32,
 };
 
+const DmlxGatedActParams = extern struct {
+    total: u32,
+    is_geglu: u32,
+    out_is_f16: u32,
+    _pad: u32 = 0,
+};
+
 const DmlxGatherQmmParams = extern struct {
     num_tiles: u32,
     N: u32,
@@ -52,6 +59,17 @@ const DmlxGatherGatedParams = extern struct {
     is_stacked_gu: u32,
     _pad0: u32 = 0,
     _pad1: u32 = 0,
+};
+
+const DmlxGatherIndParams = extern struct {
+    N: u32,
+    K: u32,
+    act_kind: u32,
+    out_is_f16: u32,
+    is_stacked_gu: u32,
+    src_shift: u32,
+    pair_is_u16: u32,
+    out_is_f32: u32,
 };
 
 const DmlxSplitKParams = extern struct {
@@ -103,6 +121,7 @@ const DmlxPrefillGemmImpl = struct {
     pso_geglu_q4_g64_u4_m16_wk6_f16: ?*anyopaque = null,
     pso_geglu_q4_g64_u4_m16_wk6_bf16: ?*anyopaque = null,
     pso_bf16: ?*anyopaque = null,
+    pso_gated_act_bf16: ?*anyopaque = null,
     pso_bf16_mpp_f32: ?*anyopaque = null,
     pso_bf16_mpp_bf16: ?*anyopaque = null,
     pso_q4_g64_f16_mpp_m16: ?*anyopaque = null,
@@ -135,14 +154,24 @@ const DmlxPrefillGemmImpl = struct {
     pso_geglu_q4_g64_sg4_mpp_bf16: ?*anyopaque = null,
     pso_gather_q4_g64_mpp: ?*anyopaque = null,
     pso_gather_gated_q4_g64_mpp: ?*anyopaque = null,
+    pso_gather_ind_q4_g64_mpp: ?*anyopaque = null,
+    pso_gather_gated_ind_q4_g64_mpp: ?*anyopaque = null,
 
     has_nax: bool = false,
+    gpu_cores: u32 = 20,
 
     // Fixed-size 4-slot ring (2 MiB/slot covers 100% of base_tgs<=96 Split-K shapes).
     // Buffers are allocated at most once per slot and never reallocated/freed mid-CB
     // so commandBufferWithUnretainedReferences can never hit a use-after-free page fault.
     splitk_bufs: [4]?*anyopaque = .{ null, null, null, null },
     splitk_ring_idx: usize = 0,
+
+    // Grow-only private scratch for unfused gated-FFN fallback; superseded buffers stay
+    // alive in `retired_bufs` until `deinit` so unretained command buffers remain valid.
+    gated_scratch_g: ?*anyopaque = null,
+    gated_scratch_u: ?*anyopaque = null,
+    gated_scratch_bytes: usize = 0,
+    retired_bufs: std.ArrayListUnmanaged(?*anyopaque) = .empty,
 
     sme_x_f32: ?[]f32 = null,
     sme_w_tile: ?[]f32 = null,
@@ -161,8 +190,42 @@ const DmlxPrefillGemmImpl = struct {
         return buf;
     }
 
+    fn ensureGatedScratch(self: *DmlxPrefillGemmImpl, need_bytes: usize) bool {
+        if (need_bytes == 0) return false;
+        if (self.gated_scratch_g != null and self.gated_scratch_u != null and self.gated_scratch_bytes >= need_bytes) return true;
+        const dev = self.dev orelse return false;
+        const new_bytes = @max(need_bytes, self.gated_scratch_bytes * 2);
+        const ng = shim.allocBuf(dev, new_bytes, true) orelse return false;
+        const nu = shim.allocBuf(dev, new_bytes, true) orelse {
+            shim.c_api.dmlx_mtl_release(ng);
+            return false;
+        };
+        if (self.gated_scratch_g) |old_g| {
+            self.retired_bufs.append(std.heap.c_allocator, old_g) catch {
+                shim.c_api.dmlx_mtl_release(ng);
+                shim.c_api.dmlx_mtl_release(nu);
+                return false;
+            };
+        }
+        if (self.gated_scratch_u) |old_u| {
+            self.retired_bufs.append(std.heap.c_allocator, old_u) catch {
+                shim.c_api.dmlx_mtl_release(ng);
+                shim.c_api.dmlx_mtl_release(nu);
+                return false;
+            };
+        }
+        self.gated_scratch_g = ng;
+        self.gated_scratch_u = nu;
+        self.gated_scratch_bytes = new_bytes;
+        return true;
+    }
+
     fn deinit(self: *DmlxPrefillGemmImpl) void {
         for (&self.splitk_bufs) |*b| shim.release(b);
+        shim.release(&self.gated_scratch_g);
+        shim.release(&self.gated_scratch_u);
+        for (self.retired_bufs.items) |*b| shim.release(b);
+        self.retired_bufs.deinit(std.heap.c_allocator);
         vc.releasePrefixedFields(self, "pso_");
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -254,6 +317,7 @@ fn createGemmImpl(
         .{ .field = "pso_geglu_q4_g64_u4_m16_wk6_f16", .kernel = "dmlx_geglu_q4_g64_u4_m16_wk6_f16" },
         .{ .field = "pso_geglu_q4_g64_u4_m16_wk6_bf16", .kernel = "dmlx_geglu_q4_g64_u4_m16_wk6_bf16" },
         .{ .field = "pso_bf16", .kernel = "dmlx_prefill_gemm_bf16" },
+        .{ .field = "pso_gated_act_bf16", .kernel = "dmlx_gated_act_bf16" },
         .{ .field = "pso_gather_q4_g64", .kernel = "dmlx_prefill_gather_qmm_q4_g64" },
     };
     if (!vc.loadPsoTable(raw_dev, lib, g, &base_psos, "metal_prefill_gemm")) {
@@ -276,6 +340,8 @@ fn createGemmImpl(
     }
 
     g.has_nax = shim.supportsNax(raw_dev);
+    const detected_cores = shim.gpuCoreCount(raw_dev);
+    g.gpu_cores = if (detected_cores > 0) detected_cores else 20;
     if (runtime_config.metalMppEnabled() and shim.supportsMetal4Dev(raw_dev)) {
         if (shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_prefill_gemm_mpp(), false, true, 4, 0, "metal_prefill_gemm_mpp")) |mpp_lib| {
             defer shim.c_api.dmlx_mtl_release(mpp_lib);
@@ -311,9 +377,29 @@ fn createGemmImpl(
                 .{ .field = "pso_geglu_q4_g64_sg4_mpp_bf16", .kernel = "dmlx_prefill_geglu_q4_g64_sg4_mpp_bf16", .required = false },
                 .{ .field = "pso_gather_q4_g64_mpp", .kernel = "dmlx_prefill_gather_qmm_q4_g64_mpp", .required = false },
                 .{ .field = "pso_gather_gated_q4_g64_mpp", .kernel = "dmlx_prefill_gather_gated_qmm_q4_g64_mpp", .required = false },
+                .{ .field = "pso_gather_ind_q4_g64_mpp", .kernel = "dmlx_prefill_gather_ind_q4_g64_mpp", .required = false },
+                .{ .field = "pso_gather_gated_ind_q4_g64_mpp", .kernel = "dmlx_prefill_gather_gated_ind_q4_g64_mpp", .required = false },
             };
             _ = vc.loadPsoTable(raw_dev, mpp_lib, g, &mpp_psos, mtag);
         }
+    }
+
+    const LogOnce = struct {
+        var logged = std.atomic.Value(bool).init(false);
+    };
+    if (!@import("builtin").is_test and !LogOnce.logged.swap(true, .acq_rel)) {
+        const core_mpp = g.pso_q4_g64_bf16_mpp_m48 != null and g.pso_q4_g64_f16_mpp_m48 != null;
+        const gated_mpp = g.pso_swiglu_q4_g64_sg4_mpp_f16 != null and g.pso_geglu_q4_g64_sg4_mpp_f16 != null;
+        const gather_mpp = g.pso_gather_q4_g64_mpp != null and g.pso_gather_gated_q4_g64_mpp != null and
+            g.pso_gather_ind_q4_g64_mpp != null and g.pso_gather_gated_ind_q4_g64_mpp != null;
+        std.log.info("[prefill_gemm] metal4_mpp={} nax={} gpu_cores={d} gated_mpp={} gather_mpp={} policy={s}", .{
+            core_mpp,
+            g.has_nax,
+            g.gpu_cores,
+            gated_mpp,
+            gather_mpp,
+            runtime_config.metalMppPolicy().source,
+        });
     }
     return g;
 }
@@ -416,6 +502,7 @@ fn encodeGatedMlpQ4G64(
     M: u32,
     N: u32,
     K: u32,
+    w_row_off: u32,
     input_is_f16: i32,
     out_is_f16: i32,
     is_geglu: bool,
@@ -428,9 +515,16 @@ fn encodeGatedMlpQ4G64(
 
     const g: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
     const f16_in = input_is_f16 != 0;
+    const w_row_off_bytes: usize = @as(usize, w_row_off) * @as(usize, K >> 3) * @sizeOf(u32);
+    const sb_row_off_bytes: usize = @as(usize, w_row_off) * @as(usize, K >> 6) * @sizeOf(u16);
+    const eff_gw_off = gw_off + w_row_off_bytes;
+    const eff_gs_off = gs_off + sb_row_off_bytes;
+    const eff_gb_off = gb_off + sb_row_off_bytes;
+    const eff_uw_off = uw_off + w_row_off_bytes;
+    const eff_us_off = us_off + sb_row_off_bytes;
+    const eff_ub_off = ub_off + sb_row_off_bytes;
 
-    // Metal 4 MPP fused SwiGLU / GeGLU for M > 96, medium prefill M >= 33 with K <= 4096,
-    // and unrestricted K on M5/M6 NAX devices.
+    // 1. Metal 4 MPP fused SwiGLU / GeGLU (M > 96, M >= 33 with K <= 4096, or unrestricted K on NAX).
     const max_i32: u64 = @intCast(std.math.maxInt(i32));
     const mpp_idx_ok = (@as(u64, M) * @as(u64, K) <= max_i32);
     if ((M > 96 or (M >= 33 and (K <= 4096 or g.has_nax))) and sg1MppEnabled() and mpp_idx_ok) {
@@ -446,12 +540,12 @@ fn encodeGatedMlpQ4G64(
                 .tg = .{ 128, 1, 1 },
             };
             d.setBuf(0, x_buf, x_off);
-            d.setBuf(1, gw_buf, gw_off);
-            d.setBuf(2, gs_buf, gs_off);
-            d.setBuf(3, gb_buf, gb_off);
-            d.setBuf(4, uw_buf, uw_off);
-            d.setBuf(5, us_buf, us_off);
-            d.setBuf(6, ub_buf, ub_off);
+            d.setBuf(1, gw_buf, eff_gw_off);
+            d.setBuf(2, gs_buf, eff_gs_off);
+            d.setBuf(3, gb_buf, eff_gb_off);
+            d.setBuf(4, uw_buf, eff_uw_off);
+            d.setBuf(5, us_buf, eff_us_off);
+            d.setBuf(6, ub_buf, eff_ub_off);
             d.setBuf(7, y_buf, y_off);
             d.setBytes(8, &prm);
             shim.dispatch(enc, &d);
@@ -459,41 +553,103 @@ fn encodeGatedMlpQ4G64(
         }
     }
 
-    if (M > 96 or (K & 127) != 0) return -2;
-    const is_m8 = M <= 8;
-    const use_wk6 = (K % 768 == 0) and (K % 1024 != 0);
-    const pso = if (is_geglu)
-        (if (use_wk6)
-            (if (is_m8) (if (f16_in) g.pso_geglu_q4_g64_u4_m8_wk6_f16 else g.pso_geglu_q4_g64_u4_m8_wk6_bf16) else (if (f16_in) g.pso_geglu_q4_g64_u4_m16_wk6_f16 else g.pso_geglu_q4_g64_u4_m16_wk6_bf16))
+    // 2. Metal 3.2 fused u4 SwiGLU / GeGLU (M <= 96, K % 128 == 0).
+    if (M <= 96 and (K & 127) == 0) {
+        const is_m8 = M <= 8;
+        const use_wk6 = (K % 768 == 0) and (K % 1024 != 0);
+        const pso = if (is_geglu)
+            (if (use_wk6)
+                (if (is_m8) (if (f16_in) g.pso_geglu_q4_g64_u4_m8_wk6_f16 else g.pso_geglu_q4_g64_u4_m8_wk6_bf16) else (if (f16_in) g.pso_geglu_q4_g64_u4_m16_wk6_f16 else g.pso_geglu_q4_g64_u4_m16_wk6_bf16))
+            else
+                (if (is_m8) (if (f16_in) g.pso_geglu_q4_g64_u4_m8_f16 else g.pso_geglu_q4_g64_u4_m8_bf16) else (if (f16_in) g.pso_geglu_q4_g64_u4_m16_f16 else g.pso_geglu_q4_g64_u4_m16_bf16)))
         else
-            (if (is_m8) (if (f16_in) g.pso_geglu_q4_g64_u4_m8_f16 else g.pso_geglu_q4_g64_u4_m8_bf16) else (if (f16_in) g.pso_geglu_q4_g64_u4_m16_f16 else g.pso_geglu_q4_g64_u4_m16_bf16)))
-    else
-        (if (use_wk6)
-            (if (is_m8) (if (f16_in) g.pso_swiglu_q4_g64_u4_m8_wk6_f16 else g.pso_swiglu_q4_g64_u4_m8_wk6_bf16) else (if (f16_in) g.pso_swiglu_q4_g64_u4_m16_wk6_f16 else g.pso_swiglu_q4_g64_u4_m16_wk6_bf16))
-        else
-            (if (is_m8) (if (f16_in) g.pso_swiglu_q4_g64_u4_m8_f16 else g.pso_swiglu_q4_g64_u4_m8_bf16) else (if (f16_in) g.pso_swiglu_q4_g64_u4_m16_f16 else g.pso_swiglu_q4_g64_u4_m16_bf16)));
-    if (pso == null) return -3;
+            (if (use_wk6)
+                (if (is_m8) (if (f16_in) g.pso_swiglu_q4_g64_u4_m8_wk6_f16 else g.pso_swiglu_q4_g64_u4_m8_wk6_bf16) else (if (f16_in) g.pso_swiglu_q4_g64_u4_m16_wk6_f16 else g.pso_swiglu_q4_g64_u4_m16_wk6_bf16))
+            else
+                (if (is_m8) (if (f16_in) g.pso_swiglu_q4_g64_u4_m8_f16 else g.pso_swiglu_q4_g64_u4_m8_bf16) else (if (f16_in) g.pso_swiglu_q4_g64_u4_m16_f16 else g.pso_swiglu_q4_g64_u4_m16_bf16)));
+        if (pso != null) {
+            const tile_bn: u32 = 8;
+            const tile_bm: u32 = if (is_m8) 8 else 16;
+            const tg_threads: u32 = if (use_wk6) 192 else 256;
+            const prm = DmlxSwiGluParams{ .M = M, .N = N, .K = K, .out_is_f16 = if (out_is_f16 != 0) 1 else 0 };
+            var d = shim.Dispatch{
+                .pso = pso,
+                .grid = .{ (N + tile_bn - 1) / tile_bn, (M + tile_bm - 1) / tile_bm, 1 },
+                .tg = .{ tg_threads, 1, 1 },
+            };
+            d.setBuf(0, x_buf, x_off);
+            d.setBuf(1, gw_buf, eff_gw_off);
+            d.setBuf(2, gs_buf, eff_gs_off);
+            d.setBuf(3, gb_buf, eff_gb_off);
+            d.setBuf(4, uw_buf, eff_uw_off);
+            d.setBuf(5, us_buf, eff_us_off);
+            d.setBuf(6, ub_buf, eff_ub_off);
+            d.setBuf(7, y_buf, y_off);
+            d.setBytes(8, &prm);
+            shim.dispatch(enc, &d);
+            return 0;
+        }
+    }
 
-    const tile_bn: u32 = 8;
-    const tile_bm: u32 = if (is_m8) 8 else 16;
-    const tg_threads: u32 = if (use_wk6) 192 else 256;
-    const prm = DmlxSwiGluParams{ .M = M, .N = N, .K = K, .out_is_f16 = if (out_is_f16 != 0) 1 else 0 };
-    var d = shim.Dispatch{
-        .pso = pso,
-        .grid = .{ (N + tile_bn - 1) / tile_bn, (M + tile_bm - 1) / tile_bm, 1 },
-        .tg = .{ tg_threads, 1, 1 },
+    // 3. Universal fallback: two Q4_G64 GEMMs into internal private scratch + elementwise activation.
+    const act_pso = g.pso_gated_act_bf16 orelse return -3;
+    const total_u64 = @as(u64, M) * @as(u64, N);
+    const total = std.math.cast(u32, total_u64) orelse return -2;
+    const need_bytes = std.math.mul(usize, @intCast(total_u64), @sizeOf(u16)) catch return -2;
+    if (!g.ensureGatedScratch(need_bytes)) return -3;
+    if (dmlx_prefill_gemm_encode_q4_g64_ex(g_opt, enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, g.gated_scratch_g, 0, M, N, K, N, w_row_off, 0, input_is_f16, 0) != 0) return -3;
+    if (dmlx_prefill_gemm_encode_q4_g64_ex(g_opt, enc, x_buf, x_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, g.gated_scratch_u, 0, M, N, K, N, w_row_off, 0, input_is_f16, 0) != 0) return -3;
+    shim.c_api.dmlx_mtl_enc_barrier(enc);
+    const aprm = DmlxGatedActParams{
+        .total = total,
+        .is_geglu = if (is_geglu) 1 else 0,
+        .out_is_f16 = if (out_is_f16 != 0) 1 else 0,
     };
-    d.setBuf(0, x_buf, x_off);
-    d.setBuf(1, gw_buf, gw_off);
-    d.setBuf(2, gs_buf, gs_off);
-    d.setBuf(3, gb_buf, gb_off);
-    d.setBuf(4, uw_buf, uw_off);
-    d.setBuf(5, us_buf, us_off);
-    d.setBuf(6, ub_buf, ub_off);
-    d.setBuf(7, y_buf, y_off);
-    d.setBytes(8, &prm);
-    shim.dispatch(enc, &d);
+    var ad = shim.Dispatch{
+        .pso = act_pso,
+        .grid = .{ total, 1, 1 },
+        .tg = .{ @min(total, 256), 1, 1 },
+        .use_threads = 1,
+    };
+    ad.setBuf(0, g.gated_scratch_g, 0);
+    ad.setBuf(1, g.gated_scratch_u, 0);
+    ad.setBuf(2, y_buf, y_off);
+    ad.setBytes(3, &aprm);
+    shim.dispatch(enc, &ad);
     return 0;
+}
+
+/// Unified deep Q4_G64 gated-FFN operator (SwiGLU / GeGLU) with optional row slice
+/// `w_row_off`. Automatically selects Metal 4 MPP, Metal 3.2 u4, or internal
+/// dual-GEMM + elementwise fallback so callers never duplicate dispatch ladders.
+pub export fn dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
+    g: ?*c_api.DmlxPrefillGemm,
+    mtl_compute_enc: ?*anyopaque,
+    x_buf: ?*anyopaque,
+    x_off: usize,
+    gw_buf: ?*anyopaque,
+    gw_off: usize,
+    gs_buf: ?*anyopaque,
+    gs_off: usize,
+    gb_buf: ?*anyopaque,
+    gb_off: usize,
+    uw_buf: ?*anyopaque,
+    uw_off: usize,
+    us_buf: ?*anyopaque,
+    us_off: usize,
+    ub_buf: ?*anyopaque,
+    ub_off: usize,
+    y_buf: ?*anyopaque,
+    y_off: usize,
+    M: u32,
+    N: u32,
+    K: u32,
+    w_row_off: u32,
+    is_geglu: i32,
+    input_is_f16: i32,
+    out_is_f16: i32,
+) callconv(.c) c_int {
+    return encodeGatedMlpQ4G64(g, mtl_compute_enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, y_buf, y_off, M, N, K, w_row_off, input_is_f16, out_is_f16, is_geglu != 0);
 }
 
 pub export fn dmlx_prefill_gemm_encode_swiglu_q4_g64(
@@ -521,7 +677,7 @@ pub export fn dmlx_prefill_gemm_encode_swiglu_q4_g64(
     input_is_f16: i32,
     out_is_f16: i32,
 ) callconv(.c) c_int {
-    return encodeGatedMlpQ4G64(g, mtl_compute_enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, y_buf, y_off, M, N, K, input_is_f16, out_is_f16, false);
+    return encodeGatedMlpQ4G64(g, mtl_compute_enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, y_buf, y_off, M, N, K, 0, input_is_f16, out_is_f16, false);
 }
 
 pub export fn dmlx_prefill_gemm_encode_geglu_q4_g64(
@@ -549,7 +705,22 @@ pub export fn dmlx_prefill_gemm_encode_geglu_q4_g64(
     input_is_f16: i32,
     out_is_f16: i32,
 ) callconv(.c) c_int {
-    return encodeGatedMlpQ4G64(g, mtl_compute_enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, y_buf, y_off, M, N, K, input_is_f16, out_is_f16, true);
+    return encodeGatedMlpQ4G64(g, mtl_compute_enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, y_buf, y_off, M, N, K, 0, input_is_f16, out_is_f16, true);
+}
+
+pub export fn dmlx_prefill_gemm_has_nax(g_opt: ?*const c_api.DmlxPrefillGemm) callconv(.c) c_int {
+    const raw = g_opt orelse return 0;
+    const g: *const DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
+    return if (g.has_nax) 1 else 0;
+}
+
+/// Returns 1 when Apple NAX hardware and Metal 4 indirect MoE gather MPP
+/// kernels (`BM=64`, zero-CPU-sync GPU work queue) are available and enabled.
+pub export fn dmlx_prefill_gemm_has_indirect_gather_mpp(g_opt: ?*const c_api.DmlxPrefillGemm) callconv(.c) c_int {
+    const raw = g_opt orelse return 0;
+    if (!sg1MppEnabled()) return 0;
+    const g: *const DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
+    return if (g.has_nax and g.pso_gather_ind_q4_g64_mpp != null and g.pso_gather_gated_ind_q4_g64_mpp != null) 1 else 0;
 }
 
 pub export fn dmlx_prefill_gemm_has_mpp_q4(g_opt: ?*const c_api.DmlxPrefillGemm) callconv(.c) c_int {
@@ -560,6 +731,13 @@ pub export fn dmlx_prefill_gemm_has_mpp_q4(g_opt: ?*const c_api.DmlxPrefillGemm)
     const gated_ok = g.pso_swiglu_q4_g64_sg4_mpp_f16 != null and g.pso_swiglu_q4_g64_sg4_mpp_bf16 != null and
         g.pso_geglu_q4_g64_sg4_mpp_f16 != null and g.pso_geglu_q4_g64_sg4_mpp_bf16 != null;
     return if (core_ok and gated_ok) 1 else 0;
+}
+
+fn splitKFactor(base_tgs: u64, gpu_cores: u32) u32 {
+    const cores: u64 = @max(gpu_cores, 8);
+    if (base_tgs <= cores * 2) return 4;
+    if (base_tgs <= cores * 5) return 2;
+    return 0;
 }
 
 pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
@@ -601,7 +779,7 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
         const splitk_pso = if (f16_in) g.pso_q4_g64_mpp_splitk_f16 else g.pso_q4_g64_mpp_splitk_bf16;
         const max_i32_sk: u64 = @intCast(std.math.maxInt(i32));
         const base_tgs: u64 = ((@as(u64, N) + 63) / 64) * ((@as(u64, M) + 31) / 32);
-        const sk: u32 = if (base_tgs <= 40) 4 else if (base_tgs <= 96) 2 else 0;
+        const sk: u32 = splitKFactor(base_tgs, g.gpu_cores);
         const need_bytes: u64 = @as(u64, sk) * @as(u64, M) * @as(u64, N) * @sizeOf(f32);
         if (splitk_pso != null and sk >= 2 and need_bytes <= DmlxPrefillGemmImpl.SPLITK_SLOT_BYTES and
             (@as(u64, M) * @as(u64, K) <= max_i32_sk) and (@as(u64, M) * @as(u64, eff_stride) <= max_i32_sk))
@@ -1133,6 +1311,152 @@ pub export fn dmlx_prefill_gemm_encode_gather_gated_q4_g64(
     d.setBuf(10, y_buf, y_off);
     d.setBytes(11, &prm);
     shim.dispatch(enc, &d);
+    return 0;
+}
+
+/// GPU-indirect Metal 4 MPP MoE Down projection (`BM=64, BN=64, BK=64`).
+/// Consumes GPU-packed `(work_exp, work_off, work_cnt, pairs)` and dispatches
+/// indirectly via `indirect_buf + indirect_off` with zero CPU synchronization.
+pub export fn dmlx_prefill_gemm_encode_gather_indirect_q4_g64(
+    g_opt: ?*c_api.DmlxPrefillGemm,
+    mtl_compute_enc: ?*anyopaque,
+    x_buf: ?*anyopaque,
+    x_off: usize,
+    w_buf: ?*anyopaque,
+    w_off: usize,
+    s_buf: ?*anyopaque,
+    s_off: usize,
+    b_buf: ?*anyopaque,
+    b_off: usize,
+    work_exp_buf: ?*anyopaque,
+    work_exp_off: usize,
+    work_off_buf: ?*anyopaque,
+    work_off_off: usize,
+    work_cnt_buf: ?*anyopaque,
+    work_cnt_off: usize,
+    pairs_buf: ?*anyopaque,
+    pairs_off: usize,
+    y_buf: ?*anyopaque,
+    y_off: usize,
+    indirect_buf: ?*anyopaque,
+    indirect_off: usize,
+    N: u32,
+    K: u32,
+    src_shift: u32,
+    pair_is_u16: i32,
+    out_is_f32: i32,
+) callconv(.c) c_int {
+    const raw = g_opt orelse return -1;
+    const enc = mtl_compute_enc orelse return -1;
+    if (x_buf == null or w_buf == null or s_buf == null or b_buf == null or
+        work_exp_buf == null or work_off_buf == null or work_cnt_buf == null or
+        pairs_buf == null or y_buf == null or indirect_buf == null) return -1;
+    if (N == 0 or K == 0 or (K & 63) != 0) return -2;
+
+    const g: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
+    const pso = g.pso_gather_ind_q4_g64_mpp orelse return -3;
+    const prm = DmlxGatherIndParams{
+        .N = N,
+        .K = K,
+        .act_kind = 0,
+        .out_is_f16 = 0,
+        .is_stacked_gu = 0,
+        .src_shift = src_shift,
+        .pair_is_u16 = if (pair_is_u16 != 0) 1 else 0,
+        .out_is_f32 = if (out_is_f32 != 0) 1 else 0,
+    };
+    const mtl = shim.c_api;
+    mtl.dmlx_mtl_enc_set_pso(enc, pso);
+    mtl.dmlx_mtl_enc_set_buf(enc, x_buf, x_off, 0);
+    mtl.dmlx_mtl_enc_set_buf(enc, w_buf, w_off, 1);
+    mtl.dmlx_mtl_enc_set_buf(enc, s_buf, s_off, 2);
+    mtl.dmlx_mtl_enc_set_buf(enc, b_buf, b_off, 3);
+    mtl.dmlx_mtl_enc_set_buf(enc, work_exp_buf, work_exp_off, 4);
+    mtl.dmlx_mtl_enc_set_buf(enc, work_off_buf, work_off_off, 5);
+    mtl.dmlx_mtl_enc_set_buf(enc, work_cnt_buf, work_cnt_off, 6);
+    mtl.dmlx_mtl_enc_set_buf(enc, pairs_buf, pairs_off, 7);
+    mtl.dmlx_mtl_enc_set_buf(enc, y_buf, y_off, 8);
+    mtl.dmlx_mtl_enc_set_bytes(enc, &prm, @sizeOf(DmlxGatherIndParams), 9);
+    mtl.dmlx_mtl_enc_dispatch_indirect(enc, indirect_buf, indirect_off, 128, 1, 1);
+    return 0;
+}
+
+/// GPU-indirect Metal 4 MPP fused MoE Gate+Up+Activation (`BM=64, BN=32, BK=64`).
+/// Supports both stacked `[E, 2*N, K/8]` (`is_stacked_gu=1`) and separate gate/up
+/// weights, plus SwiGLU (`act_kind=0`) and GeGLU (`act_kind=1`).
+pub export fn dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(
+    g_opt: ?*c_api.DmlxPrefillGemm,
+    mtl_compute_enc: ?*anyopaque,
+    x_buf: ?*anyopaque,
+    x_off: usize,
+    gw_buf: ?*anyopaque,
+    gw_off: usize,
+    gs_buf: ?*anyopaque,
+    gs_off: usize,
+    gb_buf: ?*anyopaque,
+    gb_off: usize,
+    uw_buf: ?*anyopaque,
+    uw_off: usize,
+    us_buf: ?*anyopaque,
+    us_off: usize,
+    ub_buf: ?*anyopaque,
+    ub_off: usize,
+    work_exp_buf: ?*anyopaque,
+    work_exp_off: usize,
+    work_off_buf: ?*anyopaque,
+    work_off_off: usize,
+    work_cnt_buf: ?*anyopaque,
+    work_cnt_off: usize,
+    pairs_buf: ?*anyopaque,
+    pairs_off: usize,
+    y_buf: ?*anyopaque,
+    y_off: usize,
+    indirect_buf: ?*anyopaque,
+    indirect_off: usize,
+    N: u32,
+    K: u32,
+    act_kind: u32,
+    out_is_f16: i32,
+    is_stacked_gu: i32,
+    src_shift: u32,
+    pair_is_u16: i32,
+) callconv(.c) c_int {
+    const raw = g_opt orelse return -1;
+    const enc = mtl_compute_enc orelse return -1;
+    if (x_buf == null or gw_buf == null or gs_buf == null or gb_buf == null or
+        work_exp_buf == null or work_off_buf == null or work_cnt_buf == null or
+        pairs_buf == null or y_buf == null or indirect_buf == null) return -1;
+    if (is_stacked_gu == 0 and (uw_buf == null or us_buf == null or ub_buf == null)) return -1;
+    if (N == 0 or K == 0 or (K & 63) != 0) return -2;
+
+    const g: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
+    const pso = g.pso_gather_gated_ind_q4_g64_mpp orelse return -3;
+    const prm = DmlxGatherIndParams{
+        .N = N,
+        .K = K,
+        .act_kind = act_kind,
+        .out_is_f16 = if (out_is_f16 != 0) 1 else 0,
+        .is_stacked_gu = if (is_stacked_gu != 0) 1 else 0,
+        .src_shift = src_shift,
+        .pair_is_u16 = if (pair_is_u16 != 0) 1 else 0,
+        .out_is_f32 = 0,
+    };
+    const mtl = shim.c_api;
+    mtl.dmlx_mtl_enc_set_pso(enc, pso);
+    mtl.dmlx_mtl_enc_set_buf(enc, x_buf, x_off, 0);
+    mtl.dmlx_mtl_enc_set_buf(enc, gw_buf, gw_off, 1);
+    mtl.dmlx_mtl_enc_set_buf(enc, gs_buf, gs_off, 2);
+    mtl.dmlx_mtl_enc_set_buf(enc, gb_buf, gb_off, 3);
+    mtl.dmlx_mtl_enc_set_buf(enc, if (uw_buf != null) uw_buf else gw_buf, if (uw_buf != null) uw_off else gw_off, 4);
+    mtl.dmlx_mtl_enc_set_buf(enc, if (us_buf != null) us_buf else gs_buf, if (us_buf != null) us_off else gs_off, 5);
+    mtl.dmlx_mtl_enc_set_buf(enc, if (ub_buf != null) ub_buf else gb_buf, if (ub_buf != null) ub_off else gb_off, 6);
+    mtl.dmlx_mtl_enc_set_buf(enc, work_exp_buf, work_exp_off, 7);
+    mtl.dmlx_mtl_enc_set_buf(enc, work_off_buf, work_off_off, 8);
+    mtl.dmlx_mtl_enc_set_buf(enc, work_cnt_buf, work_cnt_off, 9);
+    mtl.dmlx_mtl_enc_set_buf(enc, pairs_buf, pairs_off, 10);
+    mtl.dmlx_mtl_enc_set_buf(enc, y_buf, y_off, 11);
+    mtl.dmlx_mtl_enc_set_bytes(enc, &prm, @sizeOf(DmlxGatherIndParams), 12);
+    mtl.dmlx_mtl_enc_dispatch_indirect(enc, indirect_buf, indirect_off, 128, 1, 1);
     return 0;
 }
 
@@ -2381,5 +2705,653 @@ test "PrefillGemm I3 Q4 GS=32 and GS=128 reads-first kernels match CPU FP32 refe
             }
             try std.testing.expect(max_diff < 2e-2);
         }
+    }
+}
+
+test "PrefillGemm unified gated FFN supports row slice and unfused fallback across SwiGLU and GeGLU" {
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var gemm = try PrefillGemm.init(&rt);
+    defer gemm.deinit();
+
+    var prng = std.Random.DefaultPrng.init(20261228);
+    const rand = prng.random();
+    const queue = rt_mod.c_api.dmlx_rt_queue(rt.handle).?;
+
+    // Case 1: M=133, K=256 (fused MPP on Metal 4 / unfused fallback on Metal 3.2) with w_row_off=32.
+    // Case 2: M=20, K=192 (K % 128 != 0 and M < 33 forces internal dual-GEMM + dmlx_gated_act_bf16 on all Macs).
+    const cases = [_]struct { m: u32, n: u32, k: u32, row_off: u32, in_f16: i32, out_f16: i32 }{
+        .{ .m = 133, .n = 70, .k = 256, .row_off = 32, .in_f16 = 0, .out_f16 = 0 },
+        .{ .m = 20, .n = 67, .k = 192, .row_off = 19, .in_f16 = 1, .out_f16 = 1 },
+        .{ .m = 20, .n = 67, .k = 192, .row_off = 19, .in_f16 = 0, .out_f16 = 0 },
+    };
+
+    for (cases) |tc| {
+        const n_total = tc.row_off + tc.n + 11;
+        const k_words = tc.k / 8;
+        const k_groups = tc.k / 64;
+
+        var bx = try rt.allocBuf(tc.m * tc.k * 2, false);
+        defer rt.freeBuf(&bx);
+        var bgw = try rt.allocBuf(n_total * k_words * 4, false);
+        defer rt.freeBuf(&bgw);
+        var bgs = try rt.allocBuf(n_total * k_groups * 2, false);
+        defer rt.freeBuf(&bgs);
+        var bgb = try rt.allocBuf(n_total * k_groups * 2, false);
+        defer rt.freeBuf(&bgb);
+        var buw = try rt.allocBuf(n_total * k_words * 4, false);
+        defer rt.freeBuf(&buw);
+        var bus = try rt.allocBuf(n_total * k_groups * 2, false);
+        defer rt.freeBuf(&bus);
+        var bub = try rt.allocBuf(n_total * k_groups * 2, false);
+        defer rt.freeBuf(&bub);
+        var by_sw = try rt.allocBuf(tc.m * tc.n * 2, false);
+        defer rt.freeBuf(&by_sw);
+        var by_ge = try rt.allocBuf(tc.m * tc.n * 2, false);
+        defer rt.freeBuf(&by_ge);
+
+        if (tc.in_f16 != 0) {
+            for (bx.asSlice(f16)) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 0.4);
+        } else {
+            for (bx.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.4);
+        }
+        for (bgw.asSlice(u32)) |*v| v.* = rand.int(u32);
+        for (buw.asSlice(u32)) |*v| v.* = rand.int(u32);
+        for (bgs.asSlice(u16)) |*v| v.* = f32ToBf16(0.01 + rand.float(f32) * 0.03);
+        for (bgb.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.1);
+        for (bus.asSlice(u16)) |*v| v.* = f32ToBf16(0.01 + rand.float(f32) * 0.03);
+        for (bub.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.1);
+
+        const cb = shim.c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
+        defer shim.c_api.dmlx_mtl_release(cb);
+        const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer shim.c_api.dmlx_mtl_release(enc);
+        try std.testing.expectEqual(@as(c_int, 0), dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
+            gemm.handle,
+            enc,
+            bx.raw.mtl_buf,
+            0,
+            bgw.raw.mtl_buf,
+            0,
+            bgs.raw.mtl_buf,
+            0,
+            bgb.raw.mtl_buf,
+            0,
+            buw.raw.mtl_buf,
+            0,
+            bus.raw.mtl_buf,
+            0,
+            bub.raw.mtl_buf,
+            0,
+            by_sw.raw.mtl_buf,
+            0,
+            tc.m,
+            tc.n,
+            tc.k,
+            tc.row_off,
+            0,
+            tc.in_f16,
+            tc.out_f16,
+        ));
+        shim.c_api.dmlx_mtl_enc_barrier(enc);
+        try std.testing.expectEqual(@as(c_int, 0), dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
+            gemm.handle,
+            enc,
+            bx.raw.mtl_buf,
+            0,
+            bgw.raw.mtl_buf,
+            0,
+            bgs.raw.mtl_buf,
+            0,
+            bgb.raw.mtl_buf,
+            0,
+            buw.raw.mtl_buf,
+            0,
+            bus.raw.mtl_buf,
+            0,
+            bub.raw.mtl_buf,
+            0,
+            by_ge.raw.mtl_buf,
+            0,
+            tc.m,
+            tc.n,
+            tc.k,
+            tc.row_off,
+            1,
+            tc.in_f16,
+            tc.out_f16,
+        ));
+        shim.c_api.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "unified_gated_ffn"));
+
+        const gw_u = bgw.asConstSlice(u32);
+        const gs_u = bgs.asConstSlice(u16);
+        const gb_u = bgb.asConstSlice(u16);
+        const uw_u = buw.asConstSlice(u32);
+        const us_u = bus.asConstSlice(u16);
+        const ub_u = bub.asConstSlice(u16);
+        const x_h = bx.asConstSlice(f16);
+        const x_b = bx.asConstSlice(u16);
+        const sw_h = by_sw.asConstSlice(f16);
+        const sw_b = by_sw.asConstSlice(u16);
+        const ge_h = by_ge.asConstSlice(f16);
+        const ge_b = by_ge.asConstSlice(u16);
+
+        var max_sw: f32 = 0.0;
+        var max_ge: f32 = 0.0;
+        const rows = [_]usize{ 0, @min(@as(usize, 13), tc.m - 1), tc.m - 1 };
+        for (rows) |r| {
+            for (0..tc.n) |c| {
+                const wr = tc.row_off + c;
+                var ag: f32 = 0.0;
+                var au: f32 = 0.0;
+                for (0..k_groups) |g| {
+                    const gsc = bf16ToF32(gs_u[wr * k_groups + g]);
+                    const gbi = bf16ToF32(gb_u[wr * k_groups + g]);
+                    const usc = bf16ToF32(us_u[wr * k_groups + g]);
+                    const ubi = bf16ToF32(ub_u[wr * k_groups + g]);
+                    for (0..8) |wi| {
+                        const wg = gw_u[wr * k_words + g * 8 + wi];
+                        const wu = uw_u[wr * k_words + g * 8 + wi];
+                        for (0..8) |nib| {
+                            const kk = g * 64 + wi * 8 + nib;
+                            const xv: f32 = if (tc.in_f16 != 0) @floatCast(x_h[r * tc.k + kk]) else bf16ToF32(x_b[r * tc.k + kk]);
+                            ag += xv * (@as(f32, @floatFromInt((wg >> @intCast(nib * 4)) & 0xF)) * gsc + gbi);
+                            au += xv * (@as(f32, @floatFromInt((wu >> @intCast(nib * 4)) & 0xF)) * usc + ubi);
+                        }
+                    }
+                }
+                const ref_sw = (ag / (1.0 + @exp(-ag))) * au;
+                const ref_ge = geluTanhCpu(ag) * au;
+                const got_sw: f32 = if (tc.out_f16 != 0) @floatCast(sw_h[r * tc.n + c]) else bf16ToF32(sw_b[r * tc.n + c]);
+                const got_ge: f32 = if (tc.out_f16 != 0) @floatCast(ge_h[r * tc.n + c]) else bf16ToF32(ge_b[r * tc.n + c]);
+                max_sw = @max(max_sw, @abs(got_sw - ref_sw));
+                max_ge = @max(max_ge, @abs(got_ge - ref_ge));
+            }
+        }
+        try std.testing.expect(max_sw < 5e-2);
+        try std.testing.expect(max_ge < 5e-2);
+    }
+}
+
+test "PrefillGemm Qwen4 large-K (K=2048) Q4_G64 matches CPU reference across M=33,64,128" {
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var gemm = try PrefillGemm.init(&rt);
+    defer gemm.deinit();
+
+    var prng = std.Random.DefaultPrng.init(2048);
+    const rand = prng.random();
+    const n: u32 = 136;
+    const k: u32 = 2048;
+    const k_words = k / 8;
+    const k_groups = k / 64;
+
+    var bw = try rt.allocBuf(n * k_words * 4, false);
+    defer rt.freeBuf(&bw);
+    var bs = try rt.allocBuf(n * k_groups * 2, false);
+    defer rt.freeBuf(&bs);
+    var bb = try rt.allocBuf(n * k_groups * 2, false);
+    defer rt.freeBuf(&bb);
+    const w_u32 = bw.asSlice(u32);
+    for (w_u32) |*v| v.* = rand.int(u32);
+    const s_bf = bs.asSlice(u16);
+    for (s_bf) |*v| v.* = f32ToBf16(0.004 + rand.float(f32) * 0.012);
+    const b_bf = bb.asSlice(u16);
+    for (b_bf) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.04);
+
+    for ([_]u32{ 33, 64, 128 }) |m| {
+        const m_pad = ((m + 63) / 64) * 64;
+        var bx = try rt.allocBuf(m_pad * k * 2, false);
+        defer rt.freeBuf(&bx);
+        var by = try rt.allocBuf(m * n * 4, false);
+        defer rt.freeBuf(&by);
+        const x_bf = bx.asSlice(u16);
+        for (0..m * k) |i| x_bf[i] = f32ToBf16((rand.float(f32) - 0.5) * 0.2);
+
+        try gemm.runQ4G64(bx, bw, bs, bb, by, m, n, k, true);
+        const y_gpu = by.asConstSlice(f32);
+        var max_diff: f32 = 0.0;
+        for ([_]usize{ 0, m / 2, m - 1 }) |r| {
+            for ([_]usize{ 0, 63, 64, n - 1 }) |c| {
+                var acc: f32 = 0.0;
+                for (0..k_groups) |g| {
+                    const sc = bf16ToF32(s_bf[c * k_groups + g]);
+                    const bi = bf16ToF32(b_bf[c * k_groups + g]);
+                    for (0..8) |wi| {
+                        const word = w_u32[c * k_words + g * 8 + wi];
+                        for (0..8) |nib| {
+                            const kk = g * 64 + wi * 8 + nib;
+                            acc += bf16ToF32(x_bf[r * k + kk]) * (@as(f32, @floatFromInt((word >> @intCast(nib * 4)) & 0xF)) * sc + bi);
+                        }
+                    }
+                }
+                max_diff = @max(max_diff, @abs(y_gpu[r * n + c] - acc));
+            }
+        }
+        try std.testing.expect(max_diff < 5e-2);
+    }
+}
+
+test "PrefillGemm Metal 4 indirect gather MoE (stacked SwiGLU + down, u16 and u32 pairs) matches CPU reference" {
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var gemm = try PrefillGemm.init(&rt);
+    defer gemm.deinit();
+
+    const g_impl: *const DmlxPrefillGemmImpl = @ptrCast(@alignCast(gemm.handle));
+    if (g_impl.pso_gather_ind_q4_g64_mpp == null or g_impl.pso_gather_gated_ind_q4_g64_mpp == null) return error.SkipZigTest;
+
+    var prng = std.Random.DefaultPrng.init(202604);
+    const rand = prng.random();
+    const queue = rt_mod.c_api.dmlx_rt_queue(rt.handle).?;
+
+    const num_experts: u32 = 4;
+    const S: u32 = 12;
+    const top_k: u32 = 8;
+    const total_pairs: u32 = S * top_k;
+    const K: u32 = 256;
+    const N_inter: u32 = 128;
+    const k_words = K / 8;
+    const k_groups = K / 64;
+    const n_words = N_inter / 8;
+    const n_groups = N_inter / 64;
+
+    var bx = try rt.allocBuf(S * K * 2, false);
+    defer rt.freeBuf(&bx);
+    var bgu_w = try rt.allocBuf(num_experts * 2 * N_inter * k_words * 4, false);
+    defer rt.freeBuf(&bgu_w);
+    var bgu_s = try rt.allocBuf(num_experts * 2 * N_inter * k_groups * 2, false);
+    defer rt.freeBuf(&bgu_s);
+    var bgu_b = try rt.allocBuf(num_experts * 2 * N_inter * k_groups * 2, false);
+    defer rt.freeBuf(&bgu_b);
+
+    var bdn_w = try rt.allocBuf(num_experts * K * n_words * 4, false);
+    defer rt.freeBuf(&bdn_w);
+    var bdn_s = try rt.allocBuf(num_experts * K * n_groups * 2, false);
+    defer rt.freeBuf(&bdn_s);
+    var bdn_b = try rt.allocBuf(num_experts * K * n_groups * 2, false);
+    defer rt.freeBuf(&bdn_b);
+
+    var bmid = try rt.allocBuf(total_pairs * N_inter * 2, false);
+    defer rt.freeBuf(&bmid);
+    var bout = try rt.allocBuf(total_pairs * K * 2, false);
+    defer rt.freeBuf(&bout);
+
+    // Reserve leading 256-slot offset (exact Qwen4 work_off layout) + 2 tiles.
+    const work_base: usize = 256;
+    var b_wexp = try rt.allocBuf((work_base + 2) * 4, false);
+    defer rt.freeBuf(&b_wexp);
+    var b_woff = try rt.allocBuf((work_base + 2) * 4, false);
+    defer rt.freeBuf(&b_woff);
+    var b_wcnt = try rt.allocBuf((work_base + 2) * 4, false);
+    defer rt.freeBuf(&b_wcnt);
+    var b_pairs_u16 = try rt.allocBuf(total_pairs * 2, false);
+    defer rt.freeBuf(&b_pairs_u16);
+    var b_pairs_u32 = try rt.allocBuf(total_pairs * 4, false);
+    defer rt.freeBuf(&b_pairs_u32);
+    var b_ind = try rt.allocBuf(6 * 4, false);
+    defer rt.freeBuf(&b_ind);
+
+    const x_bf = bx.asSlice(u16);
+    for (x_bf) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.3);
+    const gu_w = bgu_w.asSlice(u32);
+    for (gu_w) |*v| v.* = rand.int(u32);
+    const gu_s = bgu_s.asSlice(u16);
+    for (gu_s) |*v| v.* = f32ToBf16(0.01 + rand.float(f32) * 0.02);
+    const gu_b = bgu_b.asSlice(u16);
+    for (gu_b) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.06);
+    const dn_w = bdn_w.asSlice(u32);
+    for (dn_w) |*v| v.* = rand.int(u32);
+    const dn_s = bdn_s.asSlice(u16);
+    for (dn_s) |*v| v.* = f32ToBf16(0.01 + rand.float(f32) * 0.02);
+    const dn_b = bdn_b.asSlice(u16);
+    for (dn_b) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.06);
+
+    const wexp = b_wexp.asSlice(u32);
+    const woff = b_woff.asSlice(u32);
+    const wcnt = b_wcnt.asSlice(u32);
+    wexp[work_base + 0] = 1;
+    woff[work_base + 0] = 0;
+    wcnt[work_base + 0] = 40;
+    wexp[work_base + 1] = 3;
+    woff[work_base + 1] = 40;
+    wcnt[work_base + 1] = 27;
+
+    const pairs_u16 = b_pairs_u16.asSlice(u16);
+    const pairs_u32 = b_pairs_u32.asSlice(u32);
+    for (0..67) |i| {
+        const p: u32 = @intCast((i * 7 + 3) % total_pairs);
+        pairs_u16[i] = @intCast(p);
+        pairs_u32[i] = p;
+    }
+    const ind = b_ind.asSlice(u32);
+    ind[0] = (N_inter + 31) / 32;
+    ind[1] = 2;
+    ind[2] = 1;
+    ind[3] = (K + 63) / 64;
+    ind[4] = 2;
+    ind[5] = 1;
+
+    for ([_]i32{ 1, 0 }) |is_u16| {
+        const pbuf = if (is_u16 != 0) b_pairs_u16.raw.mtl_buf else b_pairs_u32.raw.mtl_buf;
+        const cb = shim.c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
+        defer shim.c_api.dmlx_mtl_release(cb);
+        const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer shim.c_api.dmlx_mtl_release(enc);
+        try std.testing.expectEqual(@as(c_int, 0), dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(
+            gemm.handle,
+            enc,
+            bx.raw.mtl_buf,
+            0,
+            bgu_w.raw.mtl_buf,
+            0,
+            bgu_s.raw.mtl_buf,
+            0,
+            bgu_b.raw.mtl_buf,
+            0,
+            null,
+            0,
+            null,
+            0,
+            null,
+            0,
+            b_wexp.raw.mtl_buf,
+            work_base * @sizeOf(u32),
+            b_woff.raw.mtl_buf,
+            work_base * @sizeOf(u32),
+            b_wcnt.raw.mtl_buf,
+            work_base * @sizeOf(u32),
+            pbuf,
+            0,
+            bmid.raw.mtl_buf,
+            0,
+            b_ind.raw.mtl_buf,
+            0,
+            N_inter,
+            K,
+            0,
+            0,
+            1,
+            3,
+            is_u16,
+        ));
+        shim.c_api.dmlx_mtl_enc_barrier(enc);
+        try std.testing.expectEqual(@as(c_int, 0), dmlx_prefill_gemm_encode_gather_indirect_q4_g64(
+            gemm.handle,
+            enc,
+            bmid.raw.mtl_buf,
+            0,
+            bdn_w.raw.mtl_buf,
+            0,
+            bdn_s.raw.mtl_buf,
+            0,
+            bdn_b.raw.mtl_buf,
+            0,
+            b_wexp.raw.mtl_buf,
+            work_base * @sizeOf(u32),
+            b_woff.raw.mtl_buf,
+            work_base * @sizeOf(u32),
+            b_wcnt.raw.mtl_buf,
+            work_base * @sizeOf(u32),
+            pbuf,
+            0,
+            bout.raw.mtl_buf,
+            0,
+            b_ind.raw.mtl_buf,
+            3 * @sizeOf(u32),
+            K,
+            N_inter,
+            0,
+            is_u16,
+            0,
+        ));
+        shim.c_api.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ind_gather_moe"));
+
+        const mid_gpu = bmid.asConstSlice(u16);
+        const out_gpu = bout.asConstSlice(u16);
+        var max_mid_diff: f32 = 0.0;
+        var max_out_diff: f32 = 0.0;
+        for (0..2) |ti| {
+            const eid = wexp[work_base + ti];
+            const off = woff[work_base + ti];
+            const cnt = wcnt[work_base + ti];
+            const gu_ew = eid * 2 * N_inter * k_words;
+            const gu_esb = eid * 2 * N_inter * k_groups;
+            const dn_ew = eid * K * n_words;
+            const dn_esb = eid * K * n_groups;
+            for ([_]usize{ 0, cnt / 2, cnt - 1 }) |lr| {
+                const pair = pairs_u32[off + lr];
+                const src_r = pair >> 3;
+                var ref_mid: [N_inter]f32 = undefined;
+                for (0..N_inter) |c| {
+                    var ag: f32 = 0.0;
+                    var au: f32 = 0.0;
+                    for (0..k_groups) |g| {
+                        const gsc = bf16ToF32(gu_s[gu_esb + c * k_groups + g]);
+                        const gbi = bf16ToF32(gu_b[gu_esb + c * k_groups + g]);
+                        const usc = bf16ToF32(gu_s[gu_esb + (N_inter + c) * k_groups + g]);
+                        const ubi = bf16ToF32(gu_b[gu_esb + (N_inter + c) * k_groups + g]);
+                        for (0..8) |wi| {
+                            const wg = gu_w[gu_ew + c * k_words + g * 8 + wi];
+                            const wu = gu_w[gu_ew + (N_inter + c) * k_words + g * 8 + wi];
+                            for (0..8) |nib| {
+                                const kk = g * 64 + wi * 8 + nib;
+                                const xv = bf16ToF32(x_bf[src_r * K + kk]);
+                                ag += xv * (@as(f32, @floatFromInt((wg >> @intCast(nib * 4)) & 0xF)) * gsc + gbi);
+                                au += xv * (@as(f32, @floatFromInt((wu >> @intCast(nib * 4)) & 0xF)) * usc + ubi);
+                            }
+                        }
+                    }
+                    ref_mid[c] = (ag / (1.0 + @exp(-ag))) * au;
+                    max_mid_diff = @max(max_mid_diff, @abs(bf16ToF32(mid_gpu[pair * N_inter + c]) - ref_mid[c]));
+                }
+                for ([_]usize{ 0, 63, 64, K - 1 }) |c| {
+                    var acc: f32 = 0.0;
+                    for (0..n_groups) |g| {
+                        const sc = bf16ToF32(dn_s[dn_esb + c * n_groups + g]);
+                        const bi = bf16ToF32(dn_b[dn_esb + c * n_groups + g]);
+                        for (0..8) |wi| {
+                            const wd = dn_w[dn_ew + c * n_words + g * 8 + wi];
+                            for (0..8) |nib| {
+                                const kk = g * 64 + wi * 8 + nib;
+                                acc += ref_mid[kk] * (@as(f32, @floatFromInt((wd >> @intCast(nib * 4)) & 0xF)) * sc + bi);
+                            }
+                        }
+                    }
+                    max_out_diff = @max(max_out_diff, @abs(bf16ToF32(out_gpu[pair * K + c]) - acc));
+                }
+            }
+        }
+        try std.testing.expect(max_mid_diff < 4e-2);
+        try std.testing.expect(max_out_diff < 5e-2);
+    }
+}
+
+test "PrefillGemm splitKFactor scales thresholds by GPU core count" {
+    // 12-core M6 avoids over-splitting shapes that already saturate 12 cores.
+    try std.testing.expectEqual(@as(u32, 4), splitKFactor(24, 12));
+    try std.testing.expectEqual(@as(u32, 2), splitKFactor(25, 12));
+    try std.testing.expectEqual(@as(u32, 2), splitKFactor(60, 12));
+    try std.testing.expectEqual(@as(u32, 0), splitKFactor(61, 12));
+
+    // 20-core M4 Pro matches tuned 40 / 100 breakpoints.
+    try std.testing.expectEqual(@as(u32, 4), splitKFactor(40, 20));
+    try std.testing.expectEqual(@as(u32, 2), splitKFactor(41, 20));
+    try std.testing.expectEqual(@as(u32, 2), splitKFactor(100, 20));
+    try std.testing.expectEqual(@as(u32, 0), splitKFactor(101, 20));
+
+    // 40-core Max splits wider to saturate all 40 cores.
+    try std.testing.expectEqual(@as(u32, 4), splitKFactor(80, 40));
+    try std.testing.expectEqual(@as(u32, 2), splitKFactor(160, 40));
+    try std.testing.expectEqual(@as(u32, 0), splitKFactor(201, 40));
+}
+
+test "PrefillGemm Qwen4 real shapes (K=2048 N=8192/12352 + hc_up_mix) MPP vs Metal3.2 max-diff" {
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var gemm = try PrefillGemm.init(&rt);
+    defer gemm.deinit();
+
+    const g_impl: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(gemm.handle));
+    const queue = rt_mod.c_api.dmlx_rt_queue(rt.handle).?;
+    var prng = std.Random.DefaultPrng.init(204812352);
+    const rand = prng.random();
+
+    // 1. Real Qwen4 projection widths: N=8192 (PLE key_proj) and N=12352 (GDN in_proj_all), K=2048.
+    const m: u32 = 64;
+    const k: u32 = 2048;
+    const k_words = k / 8;
+    const k_groups = k / 64;
+    var bx = try rt.allocBuf(m * k * 2, false);
+    defer rt.freeBuf(&bx);
+    for (bx.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.15);
+
+    for ([_]u32{ 8192, 12352 }) |n| {
+        var bw = try rt.allocBuf(n * k_words * 4, false);
+        defer rt.freeBuf(&bw);
+        var bs = try rt.allocBuf(n * k_groups * 2, false);
+        defer rt.freeBuf(&bs);
+        var bb = try rt.allocBuf(n * k_groups * 2, false);
+        defer rt.freeBuf(&bb);
+        var by_mpp = try rt.allocBuf(m * n * 4, false);
+        defer rt.freeBuf(&by_mpp);
+        var by_m3 = try rt.allocBuf(m * n * 4, false);
+        defer rt.freeBuf(&by_m3);
+
+        for (bw.asSlice(u32)) |*v| v.* = rand.int(u32);
+        for (bs.asSlice(u16)) |*v| v.* = f32ToBf16(0.004 + rand.float(f32) * 0.01);
+        for (bb.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.03);
+
+        try gemm.runQ4G64(bx, bw, bs, bb, by_mpp, m, n, k, true);
+
+        // Run Metal 3.2 baseline `pso_q4_g64` directly on the exact same buffers.
+        const cb = shim.c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
+        defer shim.c_api.dmlx_mtl_release(cb);
+        const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer shim.c_api.dmlx_mtl_release(enc);
+        try std.testing.expectEqual(@as(c_int, 0), encodeQ4G64PsoStrided(
+            g_impl.pso_q4_g64,
+            128,
+            64,
+            64,
+            false,
+            enc,
+            bx.raw.mtl_buf,
+            0,
+            bw.raw.mtl_buf,
+            0,
+            bs.raw.mtl_buf,
+            0,
+            bb.raw.mtl_buf,
+            0,
+            by_m3.raw.mtl_buf,
+            0,
+            m,
+            n,
+            k,
+            0,
+            n,
+            0,
+            0,
+            1,
+        ));
+        shim.c_api.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_m3_ref"));
+
+        const ym = by_mpp.asConstSlice(f32);
+        const yr = by_m3.asConstSlice(f32);
+        var max_diff: f32 = 0.0;
+        for (0..ym.len) |i| {
+            max_diff = @max(max_diff, @abs(ym[i] - yr[i]));
+        }
+        try std.testing.expect(max_diff < 5e-2);
+    }
+
+    // 2. Real Qwen4 hc_up_mix (M=64, K=256, N=8192 -> hidden=2048) against CPU FP32 reference.
+    if (g_impl.pso_hc_up_mix_q4_g64_mpp != null and sg1MppEnabled()) {
+        const hk: u32 = 256;
+        const hn: u32 = 8192;
+        const hidden: u32 = hn / 4;
+        const hkw = hk / 8;
+        const hkg = hk / 64;
+        var bhx = try rt.allocBuf(m * hk * 2, false);
+        defer rt.freeBuf(&bhx);
+        var bhw = try rt.allocBuf(hn * hkw * 4, false);
+        defer rt.freeBuf(&bhw);
+        var bhs = try rt.allocBuf(hn * hkg * 2, false);
+        defer rt.freeBuf(&bhs);
+        var bhb = try rt.allocBuf(hn * hkg * 2, false);
+        defer rt.freeBuf(&bhb);
+        var bnorm = try rt.allocBuf(m * hn * 2, false);
+        defer rt.freeBuf(&bnorm);
+        var bhy = try rt.allocBuf(m * hidden * 2, false);
+        defer rt.freeBuf(&bhy);
+
+        const hx = bhx.asSlice(u16);
+        for (hx) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.25);
+        const hw = bhw.asSlice(u32);
+        for (hw) |*v| v.* = rand.int(u32);
+        const hs = bhs.asSlice(u16);
+        for (hs) |*v| v.* = f32ToBf16(0.01 + rand.float(f32) * 0.02);
+        const hb = bhb.asSlice(u16);
+        for (hb) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.05);
+        const nrm = bnorm.asSlice(u16);
+        for (nrm) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+
+        const cb = shim.c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
+        defer shim.c_api.dmlx_mtl_release(cb);
+        const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer shim.c_api.dmlx_mtl_release(enc);
+        try std.testing.expectEqual(@as(c_int, 0), dmlx_prefill_gemm_encode_hc_up_mix_q4_g64(
+            gemm.handle,
+            enc,
+            bhx.raw.mtl_buf,
+            0,
+            bhw.raw.mtl_buf,
+            0,
+            bhs.raw.mtl_buf,
+            0,
+            bhb.raw.mtl_buf,
+            0,
+            bnorm.raw.mtl_buf,
+            0,
+            bhy.raw.mtl_buf,
+            0,
+            m,
+            hn,
+            hk,
+        ));
+        shim.c_api.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_hc_up_mix"));
+
+        // Verify exact match against Metal 3.2 GEMM + CPU stream gate mix formula.
+        const hy = bhy.asConstSlice(u16);
+        var max_hc: f32 = 0.0;
+        for ([_]usize{ 0, 31, 63 }) |r| {
+            for ([_]usize{ 0, 15, 1024, 2047 }) |h| {
+                var sum: f32 = 0.0;
+                for (0..4) |s| {
+                    const col = s * hidden + h;
+                    var dot: f32 = 0.0;
+                    for (0..hkg) |g| {
+                        const sc = bf16ToF32(hs[col * hkg + g]);
+                        const bi = bf16ToF32(hb[col * hkg + g]);
+                        for (0..8) |wi| {
+                            const w = hw[col * hkw + g * 8 + wi];
+                            for (0..8) |nib| {
+                                const kk = g * 64 + wi * 8 + nib;
+                                dot += bf16ToF32(hx[r * hk + kk]) * (@as(f32, @floatFromInt((w >> @intCast(nib * 4)) & 0xF)) * sc + bi);
+                            }
+                        }
+                    }
+                    const sig = 1.0 / (1.0 + @exp(-dot));
+                    sum += sig * bf16ToF32(nrm[r * hn + col]);
+                }
+                max_hc = @max(max_hc, @abs(bf16ToF32(hy[r * hidden + h]) - sum * 0.25));
+            }
+        }
+        try std.testing.expect(max_hc < 5e-2);
     }
 }

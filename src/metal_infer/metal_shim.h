@@ -49,6 +49,7 @@ void *dmlx_mtl_create_queue(void *dev);
 size_t dmlx_mtl_device_max_buffer_length(void *dev);
 size_t dmlx_mtl_device_recommended_max_working_set(void *dev);
 int32_t dmlx_mtl_device_gpu_gen(void *dev);
+int32_t dmlx_mtl_device_gpu_cores(void *dev);
 int32_t dmlx_mtl_supports_metal4(void);
 int32_t dmlx_mtl_supports_metal4_dev(void *dev);
 int32_t dmlx_mtl_supports_nax(void *dev);

@@ -825,7 +825,7 @@ pub const Inkling2NativeRunner = struct {
     fn ensureAne(self: *Inkling2NativeRunner) void {
         if (self.ane_inited) return;
         self.ane_inited = true;
-        if (!runtime_config.anePrefillEnabled()) return;
+        if (!runtime_config.aneEnabledForModel(128, self.rt.hasNax())) return;
         if (self.cfg.hidden_size != 2304 or self.cfg.num_attention_heads * self.cfg.head_dim != 3072) return;
 
         var qrg_views: [MAX_PHYS]q38_nv.Qwen38Q4View = undefined;
@@ -1255,14 +1255,35 @@ pub const Inkling2NativeRunner = struct {
             return next_tok;
         }
 
+        const sys_checkpoint: usize = blk_sys: {
+            if (is_new_prompt and total_vis_rows == 0) {
+                if (prefix_table.findChatSystemBoundary(tokens, .{
+                    .start_tok = 200002,
+                    .end_tok = 200010,
+                    .min_tokens = 48,
+                    .min_prefix = 32,
+                    .min_tail = 4,
+                    .min_turn_ends = 2,
+                    .start_tok_is_role = true,
+                })) |cp| {
+                    if (cp > pos_off and (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity)) {
+                        break :blk_sys cp;
+                    }
+                }
+            }
+            break :blk_sys 0;
+        };
+
         var vis_off: usize = 0;
         var last_logits: ?[*]const f32 = null;
         const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
         if (rem_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < tokens.len) {
-            const chunk_len = @min(prefill_chunk, tokens.len - pos_off);
+            const stop_at = if (sys_checkpoint > 0 and pos_off < sys_checkpoint) sys_checkpoint else tokens.len;
+            const chunk_len = @min(prefill_chunk, stop_at - pos_off);
             const chunk = tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == tokens.len);
+            const is_sys_cp = (sys_checkpoint > 0 and pos_off + chunk_len == sys_checkpoint);
             var chunk_vis: usize = 0;
             if (total_vis_rows > 0) {
                 for (chunk) |tid| {
@@ -1274,6 +1295,11 @@ pub const Inkling2NativeRunner = struct {
             vis_off += avail_vis;
             if (try self.runPrefillChunkOnSlot(0, &self.visits, chunk, pos_off, tokens.len, is_last, vis_ptr, avail_vis, image_token_id)) |lp| {
                 last_logits = lp;
+            }
+            if (is_sys_cp) {
+                self.savePrefixSnapshotInner(tokens[0..sys_checkpoint], null, null) catch |err| {
+                    std.log.warn("[inkling2_native] system-boundary prefix save failed: {}", .{err});
+                };
             }
             pos_off += chunk_len;
         }

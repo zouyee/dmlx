@@ -6,6 +6,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,47 @@ int32_t dmlx_mtl_device_gpu_gen(void *dev) {
         }
         return 0;
     }
+}
+
+int32_t dmlx_mtl_device_gpu_cores(void *dev) {
+    (void)dev;
+    static int32_t cached = -1;
+    if (cached >= 0) return cached;
+    int32_t cores = 0;
+    @autoreleasepool {
+        void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (iokit) {
+            typedef CFMutableDictionaryRef (*fn_matching)(const char *);
+            typedef uint32_t (*fn_get_svc)(uint32_t, CFDictionaryRef);
+            typedef CFTypeRef (*fn_prop)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+            typedef int (*fn_rel)(uint32_t);
+            fn_matching p_match = (fn_matching)dlsym(iokit, "IOServiceMatching");
+            fn_get_svc p_get = (fn_get_svc)dlsym(iokit, "IOServiceGetMatchingService");
+            fn_prop p_prop = (fn_prop)dlsym(iokit, "IORegistryEntryCreateCFProperty");
+            fn_rel p_rel = (fn_rel)dlsym(iokit, "IOObjectRelease");
+            if (p_match && p_get && p_prop && p_rel) {
+                CFMutableDictionaryRef dict = p_match("AGXAccelerator");
+                if (dict) {
+                    uint32_t svc = p_get(0, dict);
+                    if (svc) {
+                        CFTypeRef val = p_prop(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+                        if (val) {
+                            if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+                                int32_t n = 0;
+                                if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt32Type, &n) && n > 0) {
+                                    cores = n;
+                                }
+                            }
+                            CFRelease(val);
+                        }
+                        p_rel(svc);
+                    }
+                }
+            }
+        }
+    }
+    cached = cores;
+    return cached;
 }
 
 int32_t dmlx_mtl_supports_metal4_dev(void *dev) {

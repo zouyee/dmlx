@@ -16,7 +16,7 @@ const draft_tree = @import("../models/common/draft_tree.zig");
 
 const mtl = shim.c_api;
 
-pub const PREFILL_MAX_CHUNK: i32 = 256;
+pub const PREFILL_MAX_CHUNK: i32 = 512;
 pub const MOE_PREFILL_MAX_CHUNK: i32 = 2432;
 pub const PAGE_SIZE_16K: usize = 16384;
 
