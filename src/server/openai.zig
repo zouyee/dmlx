@@ -9,7 +9,6 @@ const std = @import("std");
 const root = @import("../root.zig");
 const generation_mod = @import("../generation.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
-const tool_executor_mod = @import("../tool_executor.zig");
 const engine = @import("../engine/root.zig");
 const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
@@ -853,7 +852,7 @@ fn tpUnlock() void {
     token_prefix_lock.store(0, .release);
 }
 
-fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState, prompt_text: []const u8) ![]u32 {
+pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState, prompt_text: []const u8) ![]u32 {
     // Lookup: longest cached prompt that is a prefix of this one.
     var hit: ?usize = null;
     var hit_len: usize = 0;
@@ -1006,11 +1005,24 @@ fn buildToolSystemFor(allocator: std.mem.Allocator, req: ChatCompletionRequest, 
 
 /// `connection`, when given, is watched for a client disconnect.
 pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *ServerState, connection: ?std.Io.net.Stream, request_json: []const u8, server_config: ServerConfig) ![]u8 {
-    const t_entry = std.c.mach_absolute_time();
-    // 1. Parse request
     const parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator, request_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    var req = parsed.value;
+    return generateChatCompletionParsed(allocator, io, state, connection, parsed.value, request_json, server_config);
+}
+
+/// Non-streaming chat completion entry point using an already-parsed request
+/// (avoids parsing the JSON payload twice on the HTTP hot path).
+pub fn generateChatCompletionParsed(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    state: *ServerState,
+    connection: ?std.Io.net.Stream,
+    req_param: ChatCompletionRequest,
+    request_json: []const u8,
+    server_config: ServerConfig,
+) ![]u8 {
+    const t_entry = std.c.mach_absolute_time();
+    var req = req_param;
 
     // 2. Streaming is handled by handleStreamingCompletion; reject here as safety net
     if (req.stream orelse false) {
@@ -1106,9 +1118,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     var wait_call_count: usize = 0;
     while (true) {
         wait_call_count += 1;
-        std.log.info("[OpenAI] Waiting for token...", .{});
         const event = req_state.completion.waitForToken(io) catch break;
-        std.log.info("[OpenAI] waitForToken returned", .{});
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             if (e.token_text.len > 0) {
@@ -1122,7 +1132,6 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
                     }
                 }
             }
-            std.log.info("[OpenAI] Got token, is_final={}", .{e.is_final});
             if (e.is_final) {
                 if (e.finish_reason) |fr| {
                     finish_reason = switch (fr) {
@@ -1134,7 +1143,6 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
                 break;
             }
         } else {
-            std.log.info("[OpenAI] waitForToken returned null", .{});
             break;
         }
     }

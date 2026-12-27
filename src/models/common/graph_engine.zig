@@ -20,6 +20,7 @@ const pg = @import("../../metal_infer/metal_prefill_gemm.zig");
 const pa = @import("../../metal_infer/metal_prefill_attn.zig");
 const lmh_mod = @import("../../metal_infer/metal_lmhead.zig");
 const nw = @import("native_weights.zig");
+const kv_slab = @import("kv_slab.zig");
 const sf = @import("../../native_loader/safetensors.zig");
 const gguf = @import("../../native_loader/gguf.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
@@ -921,64 +922,24 @@ pub const DmlxGraphEngine = struct {
         else
             self.kv_cap;
         if (new_cap == 0) new_cap = 64;
-        while (new_cap < needed) {
-            new_cap = @min(new_cap * 2, self.plan.max_kv_cap);
-        }
+        while (new_cap < needed) new_cap = @min(new_cap * 2, self.plan.max_kv_cap);
 
         if (self.kv_len > 0) self.rt.syncQueue();
 
-        const n_layers = self.layers.len;
-        const next_k = try self.allocator.alloc(DmlxBuf, n_layers);
-        defer self.allocator.free(next_k);
-        const next_v = try self.allocator.alloc(DmlxBuf, n_layers);
-        defer self.allocator.free(next_v);
-        @memset(next_k, .{});
-        @memset(next_v, .{});
-        var built: usize = 0;
-        errdefer {
-            for (0..built) |i| {
-                self.rt.freeBuf(&next_k[i]);
-                self.rt.freeBuf(&next_v[i]);
-            }
-        }
-
         for (self.recipe.layers, 0..) |lr, li| {
-            const row_bytes = lr.head_dim * @sizeOf(u16);
-            const new_head_bytes = new_cap * row_bytes;
-            const total_bytes = lr.n_kv_heads * new_head_bytes;
-            var nk = try self.rt.allocBuf(total_bytes, true);
-            errdefer self.rt.freeBuf(&nk);
-            var nv = try self.rt.allocBuf(total_bytes, true);
-            errdefer self.rt.freeBuf(&nv);
-
-            if (self.kv_len > 0 and self.kv_cap > 0) {
-                const old_head_bytes = self.kv_cap * row_bytes;
-                const copy_bytes = self.kv_len * row_bytes;
-                const ks: [*]const u8 = @ptrCast(self.layers[li].k_slab.constPtr().?);
-                const vs: [*]const u8 = @ptrCast(self.layers[li].v_slab.constPtr().?);
-                const kd: [*]u8 = @ptrCast(nk.ptr().?);
-                const vd: [*]u8 = @ptrCast(nv.ptr().?);
-                for (0..lr.n_kv_heads) |hi| {
-                    @memcpy(
-                        kd[hi * new_head_bytes .. hi * new_head_bytes + copy_bytes],
-                        ks[hi * old_head_bytes .. hi * old_head_bytes + copy_bytes],
-                    );
-                    @memcpy(
-                        vd[hi * new_head_bytes .. hi * new_head_bytes + copy_bytes],
-                        vs[hi * old_head_bytes .. hi * old_head_bytes + copy_bytes],
-                    );
-                }
-            }
-            next_k[li] = nk;
-            next_v[li] = nv;
-            built += 1;
-        }
-
-        for (0..n_layers) |li| {
-            self.rt.freeBuf(&self.layers[li].k_slab);
-            self.rt.freeBuf(&self.layers[li].v_slab);
-            self.layers[li].k_slab = next_k[li];
-            self.layers[li].v_slab = next_v[li];
+            _ = try kv_slab.growStridedKvPair(
+                self.rt,
+                &self.layers[li].k_slab,
+                &self.layers[li].v_slab,
+                self.kv_cap,
+                self.kv_len,
+                new_cap,
+                lr.n_kv_heads,
+                lr.head_dim * @sizeOf(u16),
+                new_cap,
+                1,
+                true,
+            );
         }
         self.kv_cap = new_cap;
         self.rt.residencyCommit();
@@ -1355,75 +1316,39 @@ pub const DmlxGraphEngine = struct {
 
         // 4. Routed experts execution: resident single-CB indirect dispatch OR SSD streaming overlap
         if (lw.experts.isLoaded()) {
-            const enc = enc_p.*.?;
-            const gu_p = GraphMoeGemmParams{
-                .N = @intCast(I),
-                .K = @intCast(H),
-                .top_k = @intCast(moe_cfg.top_k),
-                .flag = is_geglu,
-                .w_is_f32 = if (lw.experts.gate.kind == .f32) 1 else 0,
-            };
-            if (lw.experts.gate.kind == .q4_g64 and lw.experts.up.kind == .q4_g64) {
-                shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_q4);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, ffn_in, 0, 0);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.w.raw.mtl_buf, 0, 1);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.scales.raw.mtl_buf, 0, 2);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.biases.raw.mtl_buf, 0, 3);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.w.raw.mtl_buf, 0, 4);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.scales.raw.mtl_buf, 0, 5);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.biases.raw.mtl_buf, 0, 6);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 7);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 8);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 9);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 10);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 11);
-                shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 12);
-                shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_gu.raw.mtl_buf, 0, 256, 1, 1);
-            } else {
-                shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_bf16);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, ffn_in, 0, 0);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.dense.raw.mtl_buf, 0, 1);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.dense.raw.mtl_buf, 0, 2);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 3);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 4);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 5);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 6);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 7);
-                shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 8);
-                shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_gu.raw.mtl_buf, 0, 256, 1, 1);
-            }
-
-            const dn_p = GraphMoeGemmParams{
-                .N = @intCast(H),
-                .K = @intCast(I),
-                .top_k = @intCast(moe_cfg.top_k),
-                .flag = if (lw.experts.down.kind == .f32) 1 else 0,
-            };
-            if (lw.experts.down.kind == .q4_g64) {
-                shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_q4);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.w.raw.mtl_buf, 0, 1);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.scales.raw.mtl_buf, 0, 2);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.biases.raw.mtl_buf, 0, 3);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 4);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 5);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 6);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 7);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 8);
-                shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 9);
-                shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_dn.raw.mtl_buf, 0, 256, 1, 1);
-            } else {
-                shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_bf16);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.dense.raw.mtl_buf, 0, 1);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 2);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 3);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 4);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 5);
-                shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 6);
-                shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 7);
-                shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_dn.raw.mtl_buf, 0, 256, 1, 1);
-            }
+            const gu_q4 = lw.experts.gate.kind == .q4_g64 and lw.experts.up.kind == .q4_g64;
+            const dn_q4 = lw.experts.down.kind == .q4_g64;
+            self.encodeMoeGateUpDown(
+                enc_p.*.?,
+                ffn_in,
+                gu_q4,
+                dn_q4,
+                if (gu_q4) lw.experts.gate.q4.w.raw.mtl_buf else lw.experts.gate.dense.raw.mtl_buf,
+                0,
+                if (gu_q4) lw.experts.gate.q4.scales.raw.mtl_buf else null,
+                0,
+                if (gu_q4) lw.experts.gate.q4.biases.raw.mtl_buf else null,
+                0,
+                if (gu_q4) lw.experts.up.q4.w.raw.mtl_buf else lw.experts.up.dense.raw.mtl_buf,
+                0,
+                if (gu_q4) lw.experts.up.q4.scales.raw.mtl_buf else null,
+                0,
+                if (gu_q4) lw.experts.up.q4.biases.raw.mtl_buf else null,
+                0,
+                if (dn_q4) lw.experts.down.q4.w.raw.mtl_buf else lw.experts.down.dense.raw.mtl_buf,
+                0,
+                if (dn_q4) lw.experts.down.q4.scales.raw.mtl_buf else null,
+                0,
+                if (dn_q4) lw.experts.down.q4.biases.raw.mtl_buf else null,
+                0,
+                self.b_work_experts.raw.mtl_buf,
+                self.b_work_offsets.raw.mtl_buf,
+                self.b_work_counts.raw.mtl_buf,
+                .{ .N = @intCast(I), .K = @intCast(H), .top_k = @intCast(moe_cfg.top_k), .flag = is_geglu, .w_is_f32 = if (lw.experts.gate.kind == .f32) 1 else 0 },
+                .{ .N = @intCast(H), .K = @intCast(I), .top_k = @intCast(moe_cfg.top_k), .flag = if (lw.experts.down.kind == .f32) 1 else 0 },
+                null,
+                null,
+            );
         } else if (self.streaming_exec != null and self.streaming_layout != null) {
             try self.executeStreamingMoeLayer(cb_p, enc_p, layer_idx, moe_cfg, ffn_in, is_geglu);
         } else {
@@ -1451,6 +1376,101 @@ pub const DmlxGraphEngine = struct {
             d[0].setBuf(4, self.b_proj_out.raw.mtl_buf, 0);
             d[0].setBytes(5, &rp);
             shim.dispatchBatch(enc_p.*.?, &d);
+        }
+    }
+
+    fn encodeMoeGateUpDown(
+        self: *DmlxGraphEngine,
+        enc: *anyopaque,
+        x_buf: ?*anyopaque,
+        gu_q4: bool,
+        dn_q4: bool,
+        g_w: ?*anyopaque,
+        g_w_off: usize,
+        g_s: ?*anyopaque,
+        g_s_off: usize,
+        g_b: ?*anyopaque,
+        g_b_off: usize,
+        u_w: ?*anyopaque,
+        u_w_off: usize,
+        u_s: ?*anyopaque,
+        u_s_off: usize,
+        u_b: ?*anyopaque,
+        u_b_off: usize,
+        d_w: ?*anyopaque,
+        d_w_off: usize,
+        d_s: ?*anyopaque,
+        d_s_off: usize,
+        d_b: ?*anyopaque,
+        d_b_off: usize,
+        work_exp: ?*anyopaque,
+        work_off: ?*anyopaque,
+        work_cnt: ?*anyopaque,
+        gu_p: GraphMoeGemmParams,
+        dn_p: GraphMoeGemmParams,
+        direct_gx_gu: ?u32,
+        direct_gx_dn: ?u32,
+    ) void {
+        if (gu_q4) {
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_q4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, x_buf, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_w, g_w_off, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_s, g_s_off, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_b, g_b_off, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_w, u_w_off, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_s, u_s_off, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_b, u_b_off, 6);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 7);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 8);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 9);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 10);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 11);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 12);
+        } else {
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_bf16);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, x_buf, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_w, g_w_off, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_w, u_w_off, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 6);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 7);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 8);
+        }
+        if (direct_gx_gu) |gx| {
+            shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, gx, 1, 1, 256, 1, 1);
+        } else {
+            shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_gu.raw.mtl_buf, 0, 256, 1, 1);
+        }
+
+        if (dn_q4) {
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_q4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_w, d_w_off, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_s, d_s_off, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_b, d_b_off, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 6);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 7);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 8);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 9);
+        } else {
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_bf16);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_w, d_w_off, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 6);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 7);
+        }
+        if (direct_gx_dn) |gx| {
+            shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, gx, 1, 1, 256, 1, 1);
+        } else {
+            shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_dn.raw.mtl_buf, 0, 256, 1, 1);
         }
     }
 
@@ -1517,74 +1537,37 @@ pub const DmlxGraphEngine = struct {
                     const eenc = shim.c_api.dmlx_mtl_enc_compute(ecb, 0) orelse return error.EncoderCreateFailed;
                     defer shim.c_api.dmlx_mtl_release(eenc);
 
-                    const gu_p = GraphMoeGemmParams{
-                        .N = @intCast(lay.inter_dim),
-                        .K = @intCast(lay.hidden_dim),
-                        .top_k = top_k,
-                        .flag = geglu_flag,
-                        .w_is_f32 = 0,
-                    };
-                    const gx_gu: u32 = @intCast((lay.inter_dim + 7) / 8);
-                    if (lay.is_q4) {
-                        shim.c_api.dmlx_mtl_enc_set_pso(eenc, eng.p_moe_gu_q4);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, x_buf, 0, 0);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.gate_w_off, 1);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.gate_s_off, 2);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.gate_b_off, 3);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.up_w_off, 4);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.up_s_off, 5);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.up_b_off, 6);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_exp.raw.mtl_buf, 0, 7);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_off.raw.mtl_buf, 0, 8);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_cnt.raw.mtl_buf, 0, 9);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_work_pairs.raw.mtl_buf, 0, 10);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_moe_mid.raw.mtl_buf, 0, 11);
-                        shim.c_api.dmlx_mtl_enc_set_bytes(eenc, &gu_p, @sizeOf(GraphMoeGemmParams), 12);
-                    } else {
-                        shim.c_api.dmlx_mtl_enc_set_pso(eenc, eng.p_moe_gu_bf16);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, x_buf, 0, 0);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.gate_w_off, 1);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.up_w_off, 2);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_exp.raw.mtl_buf, 0, 3);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_off.raw.mtl_buf, 0, 4);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_cnt.raw.mtl_buf, 0, 5);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_work_pairs.raw.mtl_buf, 0, 6);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_moe_mid.raw.mtl_buf, 0, 7);
-                        shim.c_api.dmlx_mtl_enc_set_bytes(eenc, &gu_p, @sizeOf(GraphMoeGemmParams), 8);
-                    }
-                    shim.c_api.dmlx_mtl_enc_dispatch_tg(eenc, gx_gu, 1, 1, 256, 1, 1);
-
-                    const dn_p = GraphMoeGemmParams{
-                        .N = @intCast(lay.hidden_dim),
-                        .K = @intCast(lay.inter_dim),
-                        .top_k = top_k,
-                        .flag = 0,
-                    };
-                    const gx_dn: u32 = @intCast((lay.hidden_dim + 7) / 8);
-                    if (lay.is_q4) {
-                        shim.c_api.dmlx_mtl_enc_set_pso(eenc, eng.p_moe_dn_q4);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_moe_mid.raw.mtl_buf, 0, 0);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.down_w_off, 1);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.down_s_off, 2);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.down_b_off, 3);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_exp.raw.mtl_buf, 0, 4);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_off.raw.mtl_buf, 0, 5);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_cnt.raw.mtl_buf, 0, 6);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_work_pairs.raw.mtl_buf, 0, 7);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_moe_out.raw.mtl_buf, 0, 8);
-                        shim.c_api.dmlx_mtl_enc_set_bytes(eenc, &dn_p, @sizeOf(GraphMoeGemmParams), 9);
-                    } else {
-                        shim.c_api.dmlx_mtl_enc_set_pso(eenc, eng.p_moe_dn_bf16);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_moe_mid.raw.mtl_buf, 0, 0);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, slice.buf, slice.offset + lay.down_w_off, 1);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_exp.raw.mtl_buf, 0, 2);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_off.raw.mtl_buf, 0, 3);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_stream_one_cnt.raw.mtl_buf, 0, 4);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_work_pairs.raw.mtl_buf, 0, 5);
-                        shim.c_api.dmlx_mtl_enc_set_buf(eenc, eng.b_moe_out.raw.mtl_buf, 0, 6);
-                        shim.c_api.dmlx_mtl_enc_set_bytes(eenc, &dn_p, @sizeOf(GraphMoeGemmParams), 7);
-                    }
-                    shim.c_api.dmlx_mtl_enc_dispatch_tg(eenc, gx_dn, 1, 1, 256, 1, 1);
+                    eng.encodeMoeGateUpDown(
+                        eenc,
+                        x_buf,
+                        lay.is_q4,
+                        lay.is_q4,
+                        slice.buf,
+                        slice.offset + lay.gate_w_off,
+                        slice.buf,
+                        slice.offset + lay.gate_s_off,
+                        slice.buf,
+                        slice.offset + lay.gate_b_off,
+                        slice.buf,
+                        slice.offset + lay.up_w_off,
+                        slice.buf,
+                        slice.offset + lay.up_s_off,
+                        slice.buf,
+                        slice.offset + lay.up_b_off,
+                        slice.buf,
+                        slice.offset + lay.down_w_off,
+                        slice.buf,
+                        slice.offset + lay.down_s_off,
+                        slice.buf,
+                        slice.offset + lay.down_b_off,
+                        eng.b_stream_one_exp.raw.mtl_buf,
+                        eng.b_stream_one_off.raw.mtl_buf,
+                        eng.b_stream_one_cnt.raw.mtl_buf,
+                        .{ .N = @intCast(lay.inter_dim), .K = @intCast(lay.hidden_dim), .top_k = top_k, .flag = geglu_flag, .w_is_f32 = 0 },
+                        .{ .N = @intCast(lay.hidden_dim), .K = @intCast(lay.inter_dim), .top_k = top_k, .flag = 0 },
+                        @intCast((lay.inter_dim + 7) / 8),
+                        @intCast((lay.hidden_dim + 7) / 8),
+                    );
                     shim.c_api.dmlx_mtl_enc_end(eenc);
                     if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(ecb, "graph_moe_stream_exp") != 0) {
                         return error.MetalCommandFailed;

@@ -5,17 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 /// Process Memory Limiter — enforces memory budgets for the inference engine.
-///
-/// Provides configurable memory limits (absolute or percentage-based) and
-/// triggers LRU eviction of ModelPool entries and TieredKVCache cold-tier
-/// offloading when the process exceeds its budget. Rejects new requests
-/// with a descriptive error when memory cannot be reduced below the limit.
-///
-/// Requirements: R23.1, R23.2, R23.3
 const std = @import("std");
-const model_pool_mod = @import("model_pool.zig");
-
-const ModelPool = model_pool_mod.ModelPool;
 
 // ------------------------------------------------------------------
 // macOS system calls via cImport
@@ -247,42 +237,12 @@ pub const MemoryError = error{
     MemoryLimitExceeded,
 };
 
-/// Maximum number of eviction rounds before giving up.
-const max_eviction_rounds: usize = 64;
-
-/// Enforce the configured memory limit by evicting ModelPool entries (LRU)
-/// and offloading TieredKVCache blocks to SSD until process memory drops
-/// below the limit.
-///
-/// Returns `error.MemoryLimitExceeded` if memory cannot be reduced below
-/// the configured limit after exhausting eviction options.
-pub fn enforceMemoryLimit(
-    pool: ?*ModelPool,
-    tiered_cache: ?*anyopaque,
-    config: MemoryConfig,
-) MemoryError!void {
-    _ = tiered_cache;
-    const limit = config.effectiveLimit() orelse return; // no limit configured
-
-    var rounds: usize = 0;
-    while (rounds < max_eviction_rounds) : (rounds += 1) {
-        const current = getProcessMemoryBytes();
-        if (current <= limit) return; // within budget
-
-        if (pool) |p| {
-            if (p.count() > 0) {
-                p.evictLRU() catch |err| std.log.debug("memory: ignored error: {}", .{err});
-                continue;
-            }
-        }
-
-        break;
-    }
-
-    // Final check after all eviction attempts.
+/// Enforce the configured memory limit against current process footprint.
+/// Returns `error.MemoryLimitExceeded` when process memory exceeds the budget.
+pub fn enforceMemoryLimit(config: MemoryConfig) MemoryError!void {
+    const limit = config.effectiveLimit() orelse return;
     const final_usage = getProcessMemoryBytes();
     if (final_usage > limit) {
-        // Silent under `zig build test` (stderr noise trips the build runner).
         if (!@import("builtin").is_test) std.log.warn(
             "memory limiter: process using {d} bytes, limit is {d} bytes — rejecting request",
             .{ final_usage, limit },
@@ -491,56 +451,17 @@ test "samplePressureLevel returns a valid level on real hardware" {
 }
 
 test "enforceMemoryLimit: no-op when no limit configured" {
-    // Should return immediately without error.
-    try enforceMemoryLimit(null, null, MemoryConfig{});
+    try enforceMemoryLimit(MemoryConfig{});
 }
 
 test "enforceMemoryLimit: no-op when limit is very high" {
-    // Set limit to something absurdly high — should pass without eviction.
     const cfg = MemoryConfig{ .max_bytes = std.math.maxInt(usize) };
-    try enforceMemoryLimit(null, null, cfg);
+    try enforceMemoryLimit(cfg);
 }
 
-test "enforceMemoryLimit: returns error when limit is impossibly low and nothing to evict" {
-    // Set limit to 1 byte — process will always exceed this, and with no
-    // pool or cache to evict from, it should return MemoryLimitExceeded.
+test "enforceMemoryLimit: returns error when limit is impossibly low" {
     const cfg = MemoryConfig{ .max_bytes = 1 };
-    const result = enforceMemoryLimit(null, null, cfg);
-    try std.testing.expectError(MemoryError.MemoryLimitExceeded, result);
-}
-
-test "enforceMemoryLimit: attempts pool eviction when over limit" {
-    const allocator = std.testing.allocator;
-
-    // Create a small model pool with one model.
-    var pool = ModelPool.init(allocator, 10000);
-    defer pool.deinit();
-
-    const stubLoader = struct {
-        fn load(name: []const u8, path: []const u8) anyerror!model_pool_mod.LoadedModel {
-            _ = path;
-            return model_pool_mod.LoadedModel{
-                .vtable = null,
-                .name = name,
-                .path = "",
-                .memory_bytes = name.len * 100,
-                .last_used = 0,
-            };
-        }
-    }.load;
-
-    _ = try pool.getOrLoad("test_model", "/m/test", stubLoader);
-    try std.testing.expectEqual(@as(usize, 1), pool.count());
-
-    // Set an impossibly low limit — enforceMemoryLimit will try to evict
-    // the model from the pool, but process RSS won't actually drop enough.
-    const cfg = MemoryConfig{ .max_bytes = 1 };
-    const result = enforceMemoryLimit(&pool, null, cfg);
-
-    // The model should have been evicted (pool tried to help).
-    try std.testing.expectEqual(@as(usize, 0), pool.count());
-
-    // But process memory is still above 1 byte, so we get the error.
+    const result = enforceMemoryLimit(cfg);
     try std.testing.expectError(MemoryError.MemoryLimitExceeded, result);
 }
 

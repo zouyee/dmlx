@@ -12,6 +12,8 @@
 const std = @import("std");
 const shim = @import("metal_shim.zig");
 const ane = @import("ane_shim.zig");
+const vc = @import("verify_common.zig");
+const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const shaders = @import("shaders.zig");
 const q38_nv = @import("qwen38_verify.zig");
 const rt_mod = @import("metal_runtime.zig");
@@ -96,41 +98,7 @@ const PackParams = extern struct {
     in_is_f16: u32 = 0,
 };
 
-const InflightGate = struct {
-    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    active: usize = 0,
-    max: usize = ANE_SPLIT_INFLIGHT,
-
-    fn acquire(self: *InflightGate) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        while (self.active >= self.max) {
-            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
-        }
-        self.active += 1;
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-    }
-
-    fn release(self: *InflightGate) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        if (self.active > 0) self.active -= 1;
-        _ = std.c.pthread_cond_broadcast(&self.cv);
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-    }
-
-    fn drain(self: *InflightGate) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        while (self.active > 0) {
-            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
-        }
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-    }
-
-    fn deinit(self: *InflightGate) void {
-        _ = std.c.pthread_cond_destroy(&self.cv);
-        _ = std.c.pthread_mutex_destroy(&self.mu);
-    }
-};
+const InflightGate = ane.InflightGate;
 
 const AneSplitImpl = struct {
     dev: ?*anyopaque = null,
@@ -180,7 +148,7 @@ const AneSplitImpl = struct {
     value: [2]u64 = .{ 0, 0 },
     order: ?*anyopaque = null,
     order_value: u64 = 0,
-    gate: InflightGate = .{},
+    gate: InflightGate = .{ .max = ANE_SPLIT_INFLIGHT },
     failed: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
 
     fn onComplete(ctx: ?*anyopaque, success: i32) callconv(.c) void {
@@ -638,7 +606,6 @@ const AneSplitImpl = struct {
         xo: usize,
         rows: u32,
         cb: *anyopaque,
-        retain_xb: bool,
         in_is_f16: u32,
     ) c_int {
         if (rows == 0 or rows > s.max_rows) return -1;
@@ -688,8 +655,6 @@ const AneSplitImpl = struct {
             mtl.dmlx_mtl_enc_dispatch_tg(enc, pack_rows, 1, 1, 256, 1, 1);
         }
         mtl.dmlx_mtl_enc_end(enc);
-
-        if (retain_xb) mtl.dmlx_mtl_cmdbuf_keep_alive(cb, xb);
         mtl.dmlx_mtl_cmdbuf_signal_event(cb, s.event[half], s.value[half] + 1);
         return 0;
     }
@@ -1075,7 +1040,7 @@ pub export fn ane_split_pack_buf(
     const xb = x_mtl_buf orelse return -1;
     const cb = command_buffer orelse return -1;
     if (half_in < 0 or half_in > 1 or rows_in <= 0) return -1;
-    return s.packMtlBuf(@intCast(half_in), xb, x_off, @intCast(rows_in), cb, false, 0);
+    return s.packMtlBuf(@intCast(half_in), xb, x_off, @intCast(rows_in), cb, 0);
 }
 
 pub export fn ane_split_pack_buf_f16(
@@ -1090,7 +1055,7 @@ pub export fn ane_split_pack_buf_f16(
     const xb = x_mtl_buf orelse return -1;
     const cb = command_buffer orelse return -1;
     if (half_in < 0 or half_in > 1 or rows_in <= 0) return -1;
-    return s.packMtlBuf(@intCast(half_in), xb, x_off, @intCast(rows_in), cb, false, 1);
+    return s.packMtlBuf(@intCast(half_in), xb, x_off, @intCast(rows_in), cb, 1);
 }
 
 pub export fn ane_split_queue(s_opt: ?*AneSplit, half_in: c_int, set_in: c_int, rows_in: c_int) callconv(.c) c_int {
@@ -1227,14 +1192,231 @@ pub export fn ane_split_run_sync(
     return 0;
 }
 
-fn f32ToBf16(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    return @intCast((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16);
+pub const TwoHalfSplit = struct { na: i32, nb: i32 };
+
+/// Splits `total` rows into two balanced halves `(na, nb)` for 2-half ANE
+/// ping-pong prefill, aligning `na` to 64 when doing so avoids an extra
+/// 64-row Metal tile.
+pub fn splitTwoHalves(total: i32, max_half: i32) ?TwoHalfSplit {
+    var na: i32 = @divTrunc(total + 1, 2);
+    var nb: i32 = total - na;
+    if (@divTrunc(na + 63, 64) + @divTrunc(nb + 63, 64) > @divTrunc(total + 63, 64)) {
+        const na_aligned: i32 = @divTrunc(na, 64) * 64;
+        const nb_aligned: i32 = total - na_aligned;
+        if (na_aligned >= min_rows and nb_aligned <= max_half) {
+            na = na_aligned;
+            nb = nb_aligned;
+        }
+    }
+    if (na <= 0 or nb <= 0 or na > max_half or nb > max_half) return null;
+    return .{ .na = na, .nb = nb };
 }
 
-fn bf16ToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
+/// Shared GPU FFN tail encoder for columns `[ane_inter .. full_inter)` not
+/// covered by ANE. Attempts fused Q4 SwiGLU/GeGLU GEMM first, falling back to
+/// caller-supplied `encodeUnfusedAct` if needed, followed by k-strided Q4 down.
+pub fn encodeGpuFfnTailQ4(
+    prefill_gemm: *prefill_gemm_mod.c_api.DmlxPrefillGemm,
+    cb: *anyopaque,
+    x_buf: *anyopaque,
+    x_off: usize,
+    gate_w: vc.BufSlice,
+    gate_s: vc.BufSlice,
+    gate_b: vc.BufSlice,
+    up_w: vc.BufSlice,
+    up_s: vc.BufSlice,
+    up_b: vc.BufSlice,
+    down_w: vc.BufSlice,
+    down_s: vc.BufSlice,
+    down_b: vc.BufSlice,
+    act_buf: *anyopaque,
+    out_buf: *anyopaque,
+    out_off: usize,
+    rows: u32,
+    H: u32,
+    ane_inter: u32,
+    gpu_inter: u32,
+    full_inter: u32,
+    is_geglu: bool,
+    in_is_f16: i32,
+    out_is_f32: i32,
+    fallback_ctx: anytype,
+    comptime encodeUnfusedAct: ?fn (@TypeOf(fallback_ctx), *anyopaque) c_int,
+) c_int {
+    if (gpu_inter == 0) return 0;
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
+    defer {
+        mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+    }
+    const w_row_off_bytes = @as(usize, ane_inter) * @as(usize, H >> 3) * @sizeOf(u32);
+    const sb_row_off_bytes = @as(usize, ane_inter) * @as(usize, H >> 6) * @sizeOf(u16);
+    const fused_rc = if (is_geglu)
+        prefill_gemm_mod.dmlx_prefill_gemm_encode_geglu_q4_g64(
+            prefill_gemm,
+            enc,
+            x_buf,
+            x_off,
+            gate_w.buf,
+            gate_w.offset + w_row_off_bytes,
+            gate_s.buf,
+            gate_s.offset + sb_row_off_bytes,
+            gate_b.buf,
+            gate_b.offset + sb_row_off_bytes,
+            up_w.buf,
+            up_w.offset + w_row_off_bytes,
+            up_s.buf,
+            up_s.offset + sb_row_off_bytes,
+            up_b.buf,
+            up_b.offset + sb_row_off_bytes,
+            act_buf,
+            0,
+            rows,
+            gpu_inter,
+            H,
+            in_is_f16,
+            1,
+        )
+    else
+        prefill_gemm_mod.dmlx_prefill_gemm_encode_swiglu_q4_g64(
+            prefill_gemm,
+            enc,
+            x_buf,
+            x_off,
+            gate_w.buf,
+            gate_w.offset + w_row_off_bytes,
+            gate_s.buf,
+            gate_s.offset + sb_row_off_bytes,
+            gate_b.buf,
+            gate_b.offset + sb_row_off_bytes,
+            up_w.buf,
+            up_w.offset + w_row_off_bytes,
+            up_s.buf,
+            up_s.offset + sb_row_off_bytes,
+            up_b.buf,
+            up_b.offset + sb_row_off_bytes,
+            act_buf,
+            0,
+            rows,
+            gpu_inter,
+            H,
+            in_is_f16,
+            1,
+        );
+    if (fused_rc != 0) {
+        if (encodeUnfusedAct) |fb| {
+            if (fb(fallback_ctx, enc) != 0) return -1;
+        } else {
+            return -1;
+        }
+    }
+    mtl.dmlx_mtl_enc_barrier(enc);
+    const down_w_off = down_w.offset + @as(usize, ane_inter >> 3) * @sizeOf(u32);
+    const down_s_off = down_s.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
+    const down_b_off = down_b.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
+    return prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_kstrided(
+        prefill_gemm,
+        enc,
+        act_buf,
+        0,
+        down_w.buf,
+        down_w_off,
+        down_s.buf,
+        down_s_off,
+        down_b.buf,
+        down_b_off,
+        out_buf,
+        out_off,
+        rows,
+        H,
+        gpu_inter,
+        full_inter,
+        H,
+        0,
+        0,
+        1,
+        out_is_f32,
+    );
 }
+
+/// Shared 1-half (`nb == 0`) or 2-half (`nb > 0`) ANE ping-pong prefill driver.
+/// `Hooks` must provide:
+///   - `encodeHalfAttn(ctx, enc, li, half, rows, row_off, is_first_layer) c_int`
+///   - `packAndTail(ctx, cb, li, half, rows, row_off) c_int`
+///   - `encodeJoin(ctx, enc, li, half, rows, row_off, has_next) void`
+///   - `encodeFinal(ctx, enc) c_int`
+pub fn runPrefillPipeline(
+    ane_inst: *AneSplit,
+    queue: *anyopaque,
+    n_layers: usize,
+    na: i32,
+    nb: i32,
+    ctx: anytype,
+    comptime Hooks: type,
+    final_cb_tag: [*:0]const u8,
+) c_int {
+    const two_halves = nb > 0;
+    const half_rows = [2]i32{ na, nb };
+    const half_offs = [2]i32{ 0, na };
+    const n_halves: usize = if (two_halves) 2 else 1;
+
+    // Layer 0 warmup: prepare weights once, then run attention + pack + queue per half.
+    for (0..n_halves) |h| {
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -2;
+        defer mtl.dmlx_mtl_release(cb);
+        if (h == 0 and ane_split_prepare(ane_inst, 0, 0, cb) != 0) return -1;
+        {
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
+            const rc = Hooks.encodeHalfAttn(ctx, enc, 0, @intCast(h), half_rows[h], half_offs[h], true);
+            mtl.dmlx_mtl_enc_end(enc);
+            mtl.dmlx_mtl_release(enc);
+            if (rc != 0) return -1;
+        }
+        if (Hooks.packAndTail(ctx, cb, 0, @intCast(h), half_rows[h], half_offs[h]) != 0) return -1;
+        mtl.dmlx_mtl_cmdbuf_commit(cb);
+        if (ane_split_queue(ane_inst, @intCast(h), 0, half_rows[h]) != 0) return -1;
+    }
+
+    // Ping-pong across layers: join layer `li`, overlap layer `li + 1` attn & ANE.
+    for (0..n_layers) |li| {
+        const has_next = (li + 1 < n_layers);
+        const next_set: c_int = @intCast((li + 1) & 1);
+        for (0..n_halves) |h| {
+            const is_final_cb = (!has_next and h + 1 == n_halves);
+            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -2;
+            defer mtl.dmlx_mtl_release(cb);
+            if (h == 0 and has_next) {
+                if (ane_split_prepare(ane_inst, @intCast(li + 1), next_set, cb) != 0) return -1;
+            }
+            if (ane_split_encode_wait(ane_inst, @intCast(h), cb) != 0) return -1;
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
+            Hooks.encodeJoin(ctx, enc, li, @intCast(h), half_rows[h], half_offs[h], has_next);
+            if (has_next) {
+                const rc = Hooks.encodeHalfAttn(ctx, enc, li + 1, @intCast(h), half_rows[h], half_offs[h], false);
+                mtl.dmlx_mtl_enc_end(enc);
+                mtl.dmlx_mtl_release(enc);
+                if (rc != 0) return -1;
+                if (Hooks.packAndTail(ctx, cb, li + 1, @intCast(h), half_rows[h], half_offs[h]) != 0) return -1;
+                mtl.dmlx_mtl_cmdbuf_commit(cb);
+                if (ane_split_queue(ane_inst, @intCast(h), next_set, half_rows[h]) != 0) return -1;
+            } else if (is_final_cb) {
+                const rc = Hooks.encodeFinal(ctx, enc);
+                mtl.dmlx_mtl_enc_end(enc);
+                mtl.dmlx_mtl_release(enc);
+                if (rc != 0) return -1;
+                if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, final_cb_tag) != 0) return -3;
+            } else {
+                mtl.dmlx_mtl_enc_end(enc);
+                mtl.dmlx_mtl_release(enc);
+                mtl.dmlx_mtl_cmdbuf_commit(cb);
+            }
+        }
+    }
+    return if (ane_split_failed(ane_inst) != 0) -3 else 0;
+}
+
+const f32ToBf16 = vc.f32ToBf16;
+const bf16ToF32 = vc.bf16ToF32;
 
 test "DmlxAneFfn dynamic MIL (H=512, I=512) matches CPU FP32 SwiGLU reference" {
     const allocator = std.testing.allocator;

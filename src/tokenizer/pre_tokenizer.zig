@@ -68,6 +68,17 @@ const bytes_to_unicode_table: [256]u21 = blk: {
     break :blk initBytesToUnicode();
 };
 
+// Precomputed reverse table for codepoints 0x100..0x17F (-1 = unmapped).
+// Only 0x100..0x143 are populated; 0x144..0x17F stay -1 to avoid UB on Latin Extended-A.
+const byte_level_reverse_table: [0x80]i16 = blk: {
+    var reverse: [0x80]i16 = @splat(-1);
+    for (0..256) |b| {
+        const cp = bytes_to_unicode_table[b];
+        if (cp >= 0x100 and cp < 0x180) reverse[cp - 0x100] = @intCast(b);
+    }
+    break :blk reverse;
+};
+
 pub fn getBytesToUnicode() [256]u21 {
     return bytes_to_unicode_table;
 }
@@ -941,16 +952,18 @@ pub const SequenceDecoder = struct {
     decoders: []Decoder,
 
     pub fn decode(self: SequenceDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        var current: []const u8 = try allocator.dupe(u8, text);
-        errdefer allocator.free(current);
+        var current: ?[]const u8 = null;
+        errdefer if (current) |c| allocator.free(c);
 
         for (self.decoders) |dec| {
-            const next = try dec.decode(allocator, current);
-            allocator.free(current);
+            // FuseDecoder is a no-op once tokens are already concatenated.
+            if (dec == .fuse) continue;
+            const next = try dec.decode(allocator, current orelse text);
+            if (current) |c| allocator.free(c);
             current = next;
         }
 
-        return current;
+        return current orelse try allocator.dupe(u8, text);
     }
 
     pub fn deinit(self: *SequenceDecoder, allocator: std.mem.Allocator) void {
@@ -966,18 +979,9 @@ pub const ByteLevelDecoder = struct {
 
     /// Reverse the bytes_to_unicode mapping.
     pub fn decode(self: ByteLevelDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        // Build reverse mapping: codepoint (0x100..0x17F) -> byte, -1 if unmapped.
-        // Only 68 entries (0x100..0x143) are populated; leaving 0x144..0x17F uninitialized
-        // would cause UB on valid Latin Extended-A characters (e.g. ń, ś, ż, ř).
-        var reverse: [0x80]i16 = @splat(-1);
-        for (0..256) |b| {
-            const cp = getBytesToUnicode()[b];
-            if (cp >= 0x100 and cp < 0x180) {
-                reverse[cp - 0x100] = @intCast(b);
-            }
-        }
-
-        var out = try allocator.alloc(u8, text.len * 4); // worst case: every byte is 4-byte UTF-8
+        // Every mapped codepoint produces 1 byte (<= its UTF-8 length), and fallback
+        // copies raw UTF-8 bytes verbatim, so decoded output never exceeds text.len.
+        var out = try allocator.alloc(u8, text.len);
         errdefer allocator.free(out);
         var out_pos: usize = 0;
 
@@ -985,21 +989,18 @@ pub const ByteLevelDecoder = struct {
         var first = true;
         while (i < text.len) {
             const cp_res = decodeCp(text[i..]) catch {
-                // Invalid UTF-8: skip byte
                 i += 1;
                 continue;
             };
             const cp = cp_res.cp;
             const len = cp_res.len;
 
-            // Map back to byte
             var byte: u8 = undefined;
             if (cp < 0x100) {
                 byte = @intCast(cp);
-            } else if (cp >= 0x100 and cp < 0x180 and reverse[cp - 0x100] >= 0) {
-                byte = @intCast(reverse[cp - 0x100]);
+            } else if (cp >= 0x100 and cp < 0x180 and byte_level_reverse_table[cp - 0x100] >= 0) {
+                byte = @intCast(byte_level_reverse_table[cp - 0x100]);
             } else {
-                // Fallback: write raw UTF-8 bytes
                 @memcpy(out[out_pos .. out_pos + len], text[i .. i + len]);
                 out_pos += len;
                 i += len;
@@ -1007,7 +1008,6 @@ pub const ByteLevelDecoder = struct {
                 continue;
             }
 
-            // Handle add_prefix_space: strip leading space
             if (self.add_prefix_space and first and byte == ' ') {
                 i += len;
                 first = false;

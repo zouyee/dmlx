@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const jh = @import("../common/json_helpers.zig");
 
 pub const LayerKind = enum(u8) {
     sliding_attention,
@@ -119,45 +120,43 @@ pub const Gemma4Config = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
         defer parsed.deinit();
 
-        const root = parsed.value;
-        if (root != .object) return error.InvalidConfig;
+        const root_val = parsed.value;
+        if (root_val != .object) return error.InvalidConfig;
+        const root = root_val.object;
 
         var cfg = Gemma4Config{};
         errdefer cfg.deinit(allocator);
 
-        if (getInt(root, "boi_token_id")) |v| cfg.boi_token_id = @intCast(v);
-        if (getInt(root, "image_token_id")) |v| cfg.image_token_id = @intCast(v);
-        if (getInt(root, "eoi_token_id")) |v| cfg.eoi_token_id = @intCast(v);
-        if (getBool(root, "tie_word_embeddings")) |v| cfg.text.tie_word_embeddings = v;
+        cfg.boi_token_id = jh.getInt(u32, root, "boi_token_id", cfg.boi_token_id);
+        cfg.image_token_id = jh.getInt(u32, root, "image_token_id", cfg.image_token_id);
+        cfg.eoi_token_id = jh.getInt(u32, root, "eoi_token_id", cfg.eoi_token_id);
+        cfg.text.tie_word_embeddings = jh.getBool(root, "tie_word_embeddings", cfg.text.tie_word_embeddings);
 
-        if (root.object.get("quantization") orelse root.object.get("quantization_config")) |q| {
-            if (q == .object) {
-                if (getInt(q, "group_size")) |v| cfg.quant_group_size = @intCast(v);
-                if (getInt(q, "bits")) |v| cfg.quant_bits = @intCast(v);
-            }
+        if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
+            cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
+            cfg.quant_bits = jh.getInt(u32, q, "bits", cfg.quant_bits);
         }
 
-        const tc = root.object.get("text_config") orelse root;
-        if (tc != .object) return error.InvalidConfig;
+        const tc = jh.getObject(root, "text_config") orelse root;
 
-        if (getInt(tc, "vocab_size")) |v| cfg.text.vocab_size = @intCast(v);
-        if (getInt(tc, "hidden_size")) |v| cfg.text.hidden_size = @intCast(v);
-        if (getInt(tc, "intermediate_size")) |v| cfg.text.intermediate_size = @intCast(v);
-        if (getInt(tc, "num_hidden_layers")) |v| cfg.text.num_hidden_layers = @intCast(v);
-        if (getInt(tc, "num_attention_heads")) |v| cfg.text.num_attention_heads = @intCast(v);
-        if (getInt(tc, "num_key_value_heads")) |v| cfg.text.num_key_value_heads = @intCast(v);
-        if (getInt(tc, "head_dim")) |v| cfg.text.head_dim = @intCast(v);
-        if (getInt(tc, "global_head_dim")) |v| cfg.text.global_head_dim = @intCast(v);
-        if (getInt(tc, "num_global_key_value_heads")) |v| cfg.text.num_global_key_value_heads = @intCast(v);
-        if (getBool(tc, "attention_k_eq_v")) |v| cfg.text.attention_k_eq_v = v;
-        if (getInt(tc, "max_position_embeddings")) |v| cfg.text.max_position_embeddings = @intCast(v);
-        if (getInt(tc, "sliding_window")) |v| cfg.text.sliding_window = @intCast(v);
-        if (getFloat(tc, "rms_norm_eps")) |v| cfg.text.rms_norm_eps = v;
-        if (getFloat(tc, "final_logit_softcapping")) |v| cfg.text.final_logit_softcapping = v;
-        if (getBool(tc, "tie_word_embeddings")) |v| cfg.text.tie_word_embeddings = v;
-        if (getInt(tc, "bos_token_id")) |v| cfg.text.bos_token_id = @intCast(v);
+        cfg.text.vocab_size = jh.getInt(usize, tc, "vocab_size", cfg.text.vocab_size);
+        cfg.text.hidden_size = jh.getInt(usize, tc, "hidden_size", cfg.text.hidden_size);
+        cfg.text.intermediate_size = jh.getInt(usize, tc, "intermediate_size", cfg.text.intermediate_size);
+        cfg.text.num_hidden_layers = jh.getInt(usize, tc, "num_hidden_layers", cfg.text.num_hidden_layers);
+        cfg.text.num_attention_heads = jh.getInt(usize, tc, "num_attention_heads", cfg.text.num_attention_heads);
+        cfg.text.num_key_value_heads = jh.getInt(usize, tc, "num_key_value_heads", cfg.text.num_key_value_heads);
+        cfg.text.head_dim = jh.getInt(usize, tc, "head_dim", cfg.text.head_dim);
+        cfg.text.global_head_dim = jh.getInt(usize, tc, "global_head_dim", cfg.text.global_head_dim);
+        cfg.text.num_global_key_value_heads = jh.getInt(usize, tc, "num_global_key_value_heads", cfg.text.num_global_key_value_heads);
+        cfg.text.attention_k_eq_v = jh.getBool(tc, "attention_k_eq_v", cfg.text.attention_k_eq_v);
+        cfg.text.max_position_embeddings = jh.getInt(usize, tc, "max_position_embeddings", cfg.text.max_position_embeddings);
+        cfg.text.sliding_window = jh.getInt(usize, tc, "sliding_window", cfg.text.sliding_window);
+        cfg.text.rms_norm_eps = jh.getFloat(f32, tc, "rms_norm_eps", cfg.text.rms_norm_eps);
+        cfg.text.final_logit_softcapping = jh.getFloat(f32, tc, "final_logit_softcapping", cfg.text.final_logit_softcapping);
+        cfg.text.tie_word_embeddings = jh.getBool(tc, "tie_word_embeddings", cfg.text.tie_word_embeddings);
+        cfg.text.bos_token_id = jh.getInt(u32, tc, "bos_token_id", cfg.text.bos_token_id);
 
-        if (tc.object.get("use_bidirectional_attention")) |uba| {
+        if (tc.get("use_bidirectional_attention")) |uba| {
             switch (uba) {
                 .string => |s| cfg.text.use_bidirectional_vision = std.mem.eql(u8, s, "vision") or std.mem.eql(u8, s, "all"),
                 .bool => |b| cfg.text.use_bidirectional_vision = b,
@@ -166,19 +165,13 @@ pub const Gemma4Config = struct {
             }
         }
 
-        if (tc.object.get("rope_parameters")) |rp| {
-            if (rp == .object) {
-                if (rp.object.get("sliding_attention")) |sa| {
-                    if (sa == .object) {
-                        if (getFloat(sa, "rope_theta")) |v| cfg.text.sliding_rope_theta = v;
-                    }
-                }
-                if (rp.object.get("full_attention")) |fa| {
-                    if (fa == .object) {
-                        if (getFloat(fa, "rope_theta")) |v| cfg.text.full_rope_theta = v;
-                        if (getFloat(fa, "partial_rotary_factor")) |v| cfg.text.full_partial_rotary_factor = v;
-                    }
-                }
+        if (jh.getObject(tc, "rope_parameters")) |rp| {
+            if (jh.getObject(rp, "sliding_attention")) |sa| {
+                cfg.text.sliding_rope_theta = jh.getFloat(f32, sa, "rope_theta", cfg.text.sliding_rope_theta);
+            }
+            if (jh.getObject(rp, "full_attention")) |fa| {
+                cfg.text.full_rope_theta = jh.getFloat(f32, fa, "rope_theta", cfg.text.full_rope_theta);
+                cfg.text.full_partial_rotary_factor = jh.getFloat(f32, fa, "partial_rotary_factor", cfg.text.full_partial_rotary_factor);
             }
         }
 
@@ -188,7 +181,7 @@ pub const Gemma4Config = struct {
         for (0..n_layers) |i| {
             types[i] = if ((i + 1) % 6 == 0) .full_attention else .sliding_attention;
         }
-        if (tc.object.get("layer_types")) |lt| {
+        if (tc.get("layer_types")) |lt| {
             if (lt == .array) {
                 for (lt.array.items, 0..) |item, i| {
                     if (i >= n_layers) break;
@@ -203,57 +196,28 @@ pub const Gemma4Config = struct {
         }
         cfg.text.layer_types = types;
 
-        if (root.object.get("vision_config")) |vc| {
-            if (vc == .object) {
-                cfg.has_vision = true;
-                if (getInt(vc, "hidden_size")) |v| cfg.vision.hidden_size = @intCast(v);
-                if (getInt(vc, "intermediate_size")) |v| cfg.vision.intermediate_size = @intCast(v);
-                if (getInt(vc, "num_hidden_layers")) |v| cfg.vision.num_hidden_layers = @intCast(v);
-                if (getInt(vc, "num_attention_heads")) |v| cfg.vision.num_attention_heads = @intCast(v);
-                if (getInt(vc, "num_key_value_heads")) |v| cfg.vision.num_key_value_heads = @intCast(v);
-                if (getInt(vc, "head_dim")) |v| cfg.vision.head_dim = @intCast(v);
-                if (getInt(vc, "patch_size")) |v| cfg.vision.patch_size = @intCast(v);
-                if (getInt(vc, "pooling_kernel_size")) |v| cfg.vision.pooling_kernel_size = @intCast(v);
-                if (getInt(vc, "default_output_length")) |v| cfg.vision.default_output_length = @intCast(v);
-                if (getInt(vc, "position_embedding_size")) |v| cfg.vision.position_embedding_size = @intCast(v);
-                if (getFloat(vc, "rms_norm_eps")) |v| cfg.vision.rms_norm_eps = v;
-                if (getBool(vc, "standardize")) |v| cfg.vision.standardize = v;
-                if (vc.object.get("rope_parameters")) |rp| {
-                    if (rp == .object) {
-                        if (getFloat(rp, "rope_theta")) |v| cfg.vision.rope_theta = v;
-                    }
-                }
+        if (jh.getObject(root, "vision_config")) |vc| {
+            cfg.has_vision = true;
+            cfg.vision.hidden_size = jh.getInt(usize, vc, "hidden_size", cfg.vision.hidden_size);
+            cfg.vision.intermediate_size = jh.getInt(usize, vc, "intermediate_size", cfg.vision.intermediate_size);
+            cfg.vision.num_hidden_layers = jh.getInt(usize, vc, "num_hidden_layers", cfg.vision.num_hidden_layers);
+            cfg.vision.num_attention_heads = jh.getInt(usize, vc, "num_attention_heads", cfg.vision.num_attention_heads);
+            cfg.vision.num_key_value_heads = jh.getInt(usize, vc, "num_key_value_heads", cfg.vision.num_key_value_heads);
+            cfg.vision.head_dim = jh.getInt(usize, vc, "head_dim", cfg.vision.head_dim);
+            cfg.vision.patch_size = jh.getInt(usize, vc, "patch_size", cfg.vision.patch_size);
+            cfg.vision.pooling_kernel_size = jh.getInt(usize, vc, "pooling_kernel_size", cfg.vision.pooling_kernel_size);
+            cfg.vision.default_output_length = jh.getInt(usize, vc, "default_output_length", cfg.vision.default_output_length);
+            cfg.vision.position_embedding_size = jh.getInt(usize, vc, "position_embedding_size", cfg.vision.position_embedding_size);
+            cfg.vision.rms_norm_eps = jh.getFloat(f32, vc, "rms_norm_eps", cfg.vision.rms_norm_eps);
+            cfg.vision.standardize = jh.getBool(vc, "standardize", cfg.vision.standardize);
+            if (jh.getObject(vc, "rope_parameters")) |rp| {
+                cfg.vision.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.vision.rope_theta);
             }
         }
 
         return cfg;
     }
 };
-
-fn getInt(obj: std.json.Value, key: []const u8) ?i64 {
-    const val = obj.object.get(key) orelse return null;
-    return switch (val) {
-        .integer => |i| i,
-        else => null,
-    };
-}
-
-fn getFloat(obj: std.json.Value, key: []const u8) ?f32 {
-    const val = obj.object.get(key) orelse return null;
-    return switch (val) {
-        .float => |f| @floatCast(f),
-        .integer => |i| @floatFromInt(i),
-        else => null,
-    };
-}
-
-fn getBool(obj: std.json.Value, key: []const u8) ?bool {
-    const val = obj.object.get(key) orelse return null;
-    return switch (val) {
-        .bool => |b| b,
-        else => null,
-    };
-}
 
 test "Gemma4Config parses 31B multimodal schedule, proportional RoPE, k_eq_v, and vision config" {
     const allocator = std.testing.allocator;

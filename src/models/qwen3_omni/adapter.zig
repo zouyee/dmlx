@@ -39,12 +39,6 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, _: std.mem.Allocator, specul
     return true;
 }
 
-fn configureKvQuantHook(raw_runner: *anyopaque, bits: u8, group_size: usize) void {
-    _ = group_size;
-    const runner: *native_runner_mod.Qwen3OmniNativeRunner = @ptrCast(@alignCast(raw_runner));
-    runner.configureKvQuant(bits);
-}
-
 const Qwen3OmniAdapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Qwen3OmniNativeRunner,
     realtime_session_mod.MultimodalTowers,
@@ -53,7 +47,6 @@ const Qwen3OmniAdapter = native_adapter.NativeModelAdapter(
         .stop_tokens = &omni_stop_tokens,
         .stop_protocol = qwen3_omni_stop_protocol,
         .configure_speculative = &configureSpeculativeHook,
-        .configure_kv_quant = &configureKvQuantHook,
     },
 );
 

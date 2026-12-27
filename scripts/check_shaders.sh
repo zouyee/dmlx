@@ -54,7 +54,6 @@ check_unit() {
 check_unit "metal_common"           "metal3.2" metal_common.metal
 check_unit "metal_prefill_gemm"     "metal3.2" metal_prefill_gemm.metal
 check_unit "metal_prefill_attn"     "metal3.1" metal_prefill_attn.metal
-check_unit "metal_gqa_decode"       "metal3.1" metal_gqa_decode.metal
 check_unit "multimodal_native"      "metal3.2" multimodal_native.metal
 check_unit "graph_ops"              "metal3.2" graph_ops.metal
 check_unit "qwen4_ane"              "metal3.2" qwen4_ane.metal
@@ -64,6 +63,7 @@ echo "  [OK] dsv4_moe_kernel (metal3.1)"
 
 # Units prepended with metal_common
 check_unit "metal_kv_kernels"       "metal3.2" metal_common.metal metal_kv_kernels.metal
+check_unit "metal_gqa_decode"       "metal3.2" metal_common.metal metal_gqa_decode.metal
 check_unit "metal_lmhead"           "metal3.2" metal_common.metal metal_lmhead.metal
 check_unit "code2wav_native"        "metal3.2" metal_common.metal code2wav_native.metal
 check_unit "dflash2_native"         "metal3.2" metal_common.metal dflash2_native.metal
@@ -80,7 +80,6 @@ check_unit "gemma4_verify"          "metal3.2" metal_common.metal metal_kv_kerne
 # Metal 4.0 MPP units
 if [[ "$HAS_METAL4" == "1" ]]; then
     check_unit "metal_prefill_gemm_mpp" "metal4.0" metal_prefill_gemm_mpp.metal
-    check_unit "qwen38_verify_mpp"      "metal4.0" qwen38_verify_mpp.metal
 else
     echo "  [SKIP] Metal 4.0 MPP shaders (toolchain lacks -std=metal4.0)"
 fi

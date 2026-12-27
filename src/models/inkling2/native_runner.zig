@@ -17,6 +17,7 @@ const native_df2 = @import("../qwen4/native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const draft_tree = @import("../common/draft_tree.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
@@ -437,6 +438,51 @@ pub const Inkling2NativeRunner = struct {
     prefix_slots: prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS),
     use_q8: bool = true,
     extra_slots: [3]?*ExtraSlot = .{ null, null, null },
+    flags: RuntimeFlags = .{},
+
+    const RuntimeFlags = struct {
+        spec_profile: bool = false,
+        allow_reject_sample: bool = true,
+        df2_tree_nodes: usize = 7,
+        b2_nodes_override: ?usize = null,
+        use_pair_joint: bool = true,
+        b2_budget: usize = 6,
+
+        fn load() RuntimeFlags {
+            const df2_nodes: usize = if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw|
+                @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 7, 7))
+            else
+                7;
+            const b2_nodes: ?usize = blk_n: {
+                if (std.c.getenv("DMLX_INK2_B2_NODES")) |raw| {
+                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                        break :blk_n @max(@as(usize, 1), @min(v, 7));
+                    } else |_| {}
+                }
+                break :blk_n null;
+            };
+            const pair_joint: bool = if (std.c.getenv("DMLX_INK2_PAIR_JOINT")) |raw|
+                !std.mem.eql(u8, std.mem.span(raw), "0")
+            else
+                (b2_nodes == null);
+            const b2_budget: usize = blk_b: {
+                if (std.c.getenv("DMLX_INK2_B2_BUDGET")) |raw| {
+                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                        break :blk_b @max(@as(usize, 2), @min(v, 14));
+                    } else |_| {}
+                }
+                break :blk_b 6;
+            };
+            return .{
+                .spec_profile = std.c.getenv("DMLX_INK2_SPEC_PROFILE") != null,
+                .allow_reject_sample = std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null,
+                .df2_tree_nodes = df2_nodes,
+                .b2_nodes_override = b2_nodes,
+                .use_pair_joint = pair_joint,
+                .b2_budget = b2_budget,
+            };
+        }
+    };
 
     const ExtraSlot = struct {
         visits: [MAX_VISITS]NativeVisitState = @splat(.{}),
@@ -511,7 +557,6 @@ pub const Inkling2NativeRunner = struct {
 
         // 4-thread parallel load of all 24 physical layers
         {
-            const n_workers: usize = 4;
             const WorkerCtx = struct {
                 alloc: std.mem.Allocator,
                 rt: *MetalRuntime,
@@ -519,96 +564,73 @@ pub const Inkling2NativeRunner = struct {
                 idx: *const st_mod.TensorIndex,
                 pool: *FdPool,
                 layers: *[MAX_PHYS]NativeLayerWeights,
-                start: usize,
-                end: usize,
-                err: ?anyerror = null,
-                fn run(ctx: *@This()) void {
-                    ctx.loadRange() catch |e| {
-                        ctx.err = e;
-                    };
-                }
-                fn loadRange(ctx: *@This()) !void {
+
+                fn loadOne(ctx: *const @This(), li: usize) !void {
                     var b: [256]u8 = undefined;
                     var pbuf: [128]u8 = undefined;
                     var sbuf: [160]u8 = undefined;
-                    for (ctx.start..ctx.end) |li| {
-                        const local = ctx.cfg.isLocalPhysicalLayer(@intCast(li));
-                        const looped = li >= ctx.cfg.core_start and li < ctx.cfg.core_end;
-                        const p = try std.fmt.bufPrint(&pbuf, "model.language_model.layers.{d}", .{li});
-                        const sa = try std.fmt.bufPrint(&sbuf, "{s}.self_attn", .{p});
+                    const local = ctx.cfg.isLocalPhysicalLayer(@intCast(li));
+                    const looped = li >= ctx.cfg.core_start and li < ctx.cfg.core_end;
+                    const p = try std.fmt.bufPrint(&pbuf, "model.language_model.layers.{d}", .{li});
+                    const sa = try std.fmt.bufPrint(&sbuf, "{s}.self_attn", .{p});
 
-                        var lw: NativeLayerWeights = .{
-                            .is_local = local,
-                            .has_attn_query = (li != 0),
-                            .has_msg_gates = looped,
-                        };
-                        errdefer lw.deinit(ctx.rt);
+                    var lw: NativeLayerWeights = .{
+                        .is_local = local,
+                        .has_attn_query = (li != 0),
+                        .has_msg_gates = looped,
+                    };
+                    errdefer lw.deinit(ctx.rt);
 
-                        if (li != 0) {
-                            lw.attn_input_query_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.attention_input.query", .{p}));
-                        }
-                        lw.mlp_input_query_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp_input.query", .{p}));
-                        if (local) {
-                            lw.q_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.input_layernorm.weight", .{p}));
-                            lw.k_ln_f32 = lw.q_ln_f32;
-                            lw.v_ln_f32 = lw.q_ln_f32;
-                        } else {
-                            lw.q_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.q_input_layernorm.weight", .{p}));
-                            lw.k_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.k_input_layernorm.weight", .{p}));
-                            lw.v_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.v_input_layernorm.weight", .{p}));
-                        }
-                        lw.post_attn_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_layernorm.weight", .{p}));
-
-                        try loadFusedInProj(ctx.rt, ctx.idx, ctx.pool, sa, local, 2304, &lw);
-                        lw.o_proj = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.o_proj", .{sa}), 3072, 2304);
-                        lw.rel_logits_proj_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.rel_logits_proj.proj", .{sa}));
-                        lw.q_l2_clip_scale_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.q_l2_clip.scale", .{sa}));
-                        lw.rel_l2_clip_scale_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.rel_l2_clip.scale", .{sa}));
-                        if (local) {
-                            lw.k_sconv_w = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.k_sconv.conv1d.weight", .{sa}));
-                            lw.v_sconv_w = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.v_sconv.conv1d.weight", .{sa}));
-                        } else {
-                            lw.k_sconv_w = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.k_sconv.static_weight", .{sa}));
-                            lw.v_sconv_w = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.v_sconv.static_weight", .{sa}));
-                        }
-                        lw.post_attn_conv_w_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_convolution.conv1d.weight", .{p}));
-                        lw.post_mlp_conv_w_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_mlp_convolution.conv1d.weight", .{p}));
-                        lw.router_w_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate.weight", .{p}));
-                        lw.router_bias_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate.e_score_correction_bias", .{p}));
-                        lw.gate_up_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.gate_up_proj", .{p}), 128, 2304, 2304);
-                        lw.down_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.down_proj", .{p}), 128, 1152, 2304);
-
-                        if (looped) {
-                            lw.qkv_msg_gates = try loadMsgGates(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, p, &.{ "q_message_gate", "k_message_gate", "v_message_gate" });
-                            lw.mlp_msg_gate = try loadMsgGates(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, p, &.{"mlp_message_gate"});
-                        }
-                        ctx.layers[li] = lw;
+                    if (li != 0) {
+                        lw.attn_input_query_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.attention_input.query", .{p}));
                     }
+                    lw.mlp_input_query_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp_input.query", .{p}));
+                    if (local) {
+                        lw.q_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.input_layernorm.weight", .{p}));
+                        lw.k_ln_f32 = lw.q_ln_f32;
+                        lw.v_ln_f32 = lw.q_ln_f32;
+                    } else {
+                        lw.q_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.q_input_layernorm.weight", .{p}));
+                        lw.k_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.k_input_layernorm.weight", .{p}));
+                        lw.v_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.v_input_layernorm.weight", .{p}));
+                    }
+                    lw.post_attn_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_layernorm.weight", .{p}));
+
+                    try loadFusedInProj(ctx.rt, ctx.idx, ctx.pool, sa, local, 2304, &lw);
+                    lw.o_proj = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.o_proj", .{sa}), 3072, 2304);
+                    lw.rel_logits_proj_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.rel_logits_proj.proj", .{sa}));
+                    lw.q_l2_clip_scale_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.q_l2_clip.scale", .{sa}));
+                    lw.rel_l2_clip_scale_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.rel_l2_clip.scale", .{sa}));
+                    if (local) {
+                        lw.k_sconv_w = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.k_sconv.conv1d.weight", .{sa}));
+                        lw.v_sconv_w = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.v_sconv.conv1d.weight", .{sa}));
+                    } else {
+                        lw.k_sconv_w = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.k_sconv.static_weight", .{sa}));
+                        lw.v_sconv_w = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.v_sconv.static_weight", .{sa}));
+                    }
+                    lw.post_attn_conv_w_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_convolution.conv1d.weight", .{p}));
+                    lw.post_mlp_conv_w_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_mlp_convolution.conv1d.weight", .{p}));
+                    lw.router_w_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate.weight", .{p}));
+                    lw.router_bias_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate.e_score_correction_bias", .{p}));
+                    lw.gate_up_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.gate_up_proj", .{p}), 128, 2304, 2304);
+                    lw.down_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.down_proj", .{p}), 128, 1152, 2304);
+
+                    if (looped) {
+                        lw.qkv_msg_gates = try loadMsgGates(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, p, &.{ "q_message_gate", "k_message_gate", "v_message_gate" });
+                        lw.mlp_msg_gate = try loadMsgGates(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, p, &.{"mlp_message_gate"});
+                    }
+                    ctx.layers[li] = lw;
                 }
             };
-            var ctxs: [n_workers]WorkerCtx = undefined;
-            var threads: [n_workers]?std.Thread = .{null} ** n_workers;
-            const stride = (MAX_PHYS + n_workers - 1) / n_workers;
-            for (0..n_workers) |wi| {
-                const st_l = @min(wi * stride, MAX_PHYS);
-                const en_l = @min(st_l + stride, MAX_PHYS);
-                ctxs[wi] = .{
-                    .alloc = allocator,
-                    .rt = &rt,
-                    .cfg = &cfg,
-                    .idx = &idx,
-                    .pool = &pool,
-                    .layers = &layers,
-                    .start = st_l,
-                    .end = en_l,
-                };
-                if (wi > 0 and st_l < en_l) threads[wi] = std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[wi]}) catch null;
-            }
-            WorkerCtx.run(&ctxs[0]);
-            for (1..n_workers) |wi| {
-                if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) WorkerCtx.run(&ctxs[wi]);
-            }
-            for (&ctxs) |*c| if (c.err) |e| return e;
+            const wctx = WorkerCtx{
+                .alloc = allocator,
+                .rt = &rt,
+                .cfg = &cfg,
+                .idx = &idx,
+                .pool = &pool,
+                .layers = &layers,
+            };
+            try parallel_load.parallelFor(MAX_PHYS, 4, &wctx, WorkerCtx.loadOne);
         }
 
         const use_q8 = runtime_config.defaultKvQuantBits() == 8;
@@ -733,6 +755,7 @@ pub const Inkling2NativeRunner = struct {
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
             .prefix_slots = prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
             .use_q8 = use_q8,
+            .flags = RuntimeFlags.load(),
         };
         for (&self.visits) |*v| v.reset();
         self.configureKvQuant(if (use_q8) 8 else 16);
@@ -917,10 +940,7 @@ pub const Inkling2NativeRunner = struct {
                 if (last_logits_f32) |lp| {
                     if (existing.last_logits_bf16.len == 0) {
                         const lbuf = try self.allocator.alloc(u16, vocab);
-                        for (0..vocab) |vi| {
-                            const bits: u32 = @bitCast(lp[vi]);
-                            lbuf[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
-                        }
+                        for (0..vocab) |vi| lbuf[vi] = st_mod.f32ToBf16(lp[vi]);
                         existing.last_logits_bf16 = lbuf;
                     }
                 }
@@ -995,10 +1015,7 @@ pub const Inkling2NativeRunner = struct {
         }
         if (last_logits_f32) |lp| {
             const lbuf = try self.allocator.alloc(u16, vocab);
-            for (0..vocab) |vi| {
-                const bits: u32 = @bitCast(lp[vi]);
-                lbuf[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
-            }
+            for (0..vocab) |vi| lbuf[vi] = st_mod.f32ToBf16(lp[vi]);
             entry.last_logits_bf16 = lbuf;
         }
         if (self.df2) |df2| {
@@ -1071,6 +1088,42 @@ pub const Inkling2NativeRunner = struct {
         }
     }
 
+    fn findPrefixSlot(self: *Inkling2NativeRunner, tokens: []const u32, need_logits: bool, vocab: usize) ?*const Ink2PrefixSlot {
+        if (tokens.len < 32) return null;
+        const Ctx = struct { use_q8: bool, want_df2: bool, need_logits: bool, vocab: usize };
+        const pred = struct {
+            fn ok(ctx: Ctx, slot: *const Ink2PrefixSlot, is_exact: bool) bool {
+                if (slot.use_q8 != ctx.use_q8) return false;
+                if (ctx.want_df2 and slot.df2_ring == null) return false;
+                if (is_exact) {
+                    if (!slot.has_first_token) return false;
+                    if (ctx.need_logits and slot.last_logits_bf16.len < ctx.vocab) return false;
+                }
+                return true;
+            }
+        }.ok;
+        const hit_idx = self.prefix_slots.findBestMatchFiltered(
+            tokens,
+            true,
+            Ctx{ .use_q8 = self.use_q8, .want_df2 = self.df2 != null, .need_logits = need_logits, .vocab = vocab },
+            pred,
+        ) orelse return null;
+        self.prefix_slots.touch(hit_idx);
+        return &self.prefix_slots.slots[hit_idx].?;
+    }
+
+    fn argmaxF32(logits: []const f32) u32 {
+        var best_id: u32 = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        for (logits, 0..) |val, idx| {
+            if (val > best_val) {
+                best_val = val;
+                best_id = @intCast(idx);
+            }
+        }
+        return best_id;
+    }
+
     pub fn forwardTokensWithVision(
         self: *Inkling2NativeRunner,
         tokens: []const u32,
@@ -1091,35 +1144,15 @@ pub const Inkling2NativeRunner = struct {
         if (total_vis_rows > 0) {
             vis_bf16 = try self.allocator.alloc(u16, total_vis_rows * hidden);
             for (vision_f32[0 .. total_vis_rows * hidden], 0..) |v, idx| {
-                const bits: u32 = @bitCast(v);
-                vis_bf16[idx] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+                vis_bf16[idx] = st_mod.f32ToBf16(v);
             }
         }
 
         const is_new_prompt = (self.visits[0].cache_offset == 0);
         const want_full_logits = (out_logits_f32 != null);
         var pos_off: usize = 0;
-        if (is_new_prompt and total_vis_rows == 0 and tokens.len >= 32) {
-            const Ctx = struct { use_q8: bool, want_df2: bool, need_logits: bool, vocab: usize };
-            const pred = struct {
-                fn ok(ctx: Ctx, slot: *const Ink2PrefixSlot, is_exact: bool) bool {
-                    if (slot.use_q8 != ctx.use_q8) return false;
-                    if (ctx.want_df2 and slot.df2_ring == null) return false;
-                    if (is_exact) {
-                        if (!slot.has_first_token) return false;
-                        if (ctx.need_logits and slot.last_logits_bf16.len < ctx.vocab) return false;
-                    }
-                    return true;
-                }
-            }.ok;
-            if (self.prefix_slots.findBestMatchFiltered(
-                tokens,
-                true,
-                Ctx{ .use_q8 = self.use_q8, .want_df2 = self.df2 != null, .need_logits = want_full_logits, .vocab = vocab },
-                pred,
-            )) |hit_idx| {
-                self.prefix_slots.touch(hit_idx);
-                const snap = &self.prefix_slots.slots[hit_idx].?;
+        if (is_new_prompt and total_vis_rows == 0) {
+            if (self.findPrefixSlot(tokens, want_full_logits, vocab)) |snap| {
                 if (self.restorePrefixSnapshot(snap)) {
                     pos_off = snap.tokens.len;
                     std.log.info("[inkling2_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
@@ -1174,13 +1207,7 @@ pub const Inkling2NativeRunner = struct {
             if (out_logits_f32) |dst| {
                 const src: [*]const f32 = @ptrCast(@alignCast(vout.logits_f32 orelse return error.Inkling2NativeVerifyFailed));
                 @memcpy(dst[0..vocab], src[0..vocab]);
-                var best_v: f32 = -std.math.inf(f32);
-                for (0..vocab) |vi| {
-                    if (dst[vi] > best_v) {
-                        best_v = dst[vi];
-                        next_tok = @intCast(vi);
-                    }
-                }
+                next_tok = argmaxF32(dst[0..vocab]);
             } else {
                 next_tok = @intCast(vout.argmax_ids[0]);
             }
@@ -1233,16 +1260,7 @@ pub const Inkling2NativeRunner = struct {
             if (self.df2) |df2| {
                 if (want_taps) {
                     if (pout.tap_bf16) |tap_ptr| {
-                        var obs_off: usize = 0;
-                        if (pos_off < tail_window_start) {
-                            const skip = tail_window_start - pos_off;
-                            df2.advanceSkipped(skip);
-                            obs_off = skip;
-                        }
-                        if (obs_off < chunk_len) {
-                            try df2.observePrefill(tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
-                            if (!is_last) df2.sync();
-                        }
+                        try df2.observePrefillWindow(0, tap_ptr, pos_off, chunk_len, tokens.len, is_last);
                     }
                 } else {
                     df2.advanceSkipped(chunk_len);
@@ -1259,24 +1277,8 @@ pub const Inkling2NativeRunner = struct {
         }
 
         const lptr = last_logits orelse return error.MissingLogits;
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        if (out_logits_f32) |dst| {
-            @memcpy(dst[0..vocab], lptr[0..vocab]);
-            for (0..vocab) |v| {
-                if (dst[v] > best_val) {
-                    best_val = dst[v];
-                    best_id = @intCast(v);
-                }
-            }
-        } else {
-            for (0..vocab) |v| {
-                if (lptr[v] > best_val) {
-                    best_val = lptr[v];
-                    best_id = @intCast(v);
-                }
-            }
-        }
+        if (out_logits_f32) |dst| @memcpy(dst[0..vocab], lptr[0..vocab]);
+        const best_id = argmaxF32(lptr[0..vocab]);
         if (is_new_prompt and total_vis_rows == 0 and tokens.len >= 32 and tokens.len <= MAX_PREFIX_TOKENS) {
             self.savePrefixSnapshot(tokens, best_id, lptr);
         }
@@ -1313,11 +1315,11 @@ pub const Inkling2NativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         if (out_tokens.len == 0) return 0;
-        const prof = std.c.getenv("DMLX_INK2_SPEC_PROFILE") != null;
+        const prof = self.flags.spec_profile;
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
 
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
-        const use_reject: bool = (sample_params != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null);
+        const use_reject: bool = (sample_params != null and self.flags.allow_reject_sample);
         var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
         var has_reject_rows = false;
         const cur_pos: i32 = self.visits[0].cache_len;
@@ -1350,12 +1352,7 @@ pub const Inkling2NativeRunner = struct {
                 }
                 return 1;
             };
-            const round_nodes: usize = blk_cap: {
-                if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw| {
-                    break :blk_cap @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 7, 7));
-                }
-                break :blk_cap 7;
-            };
+            const round_nodes: usize = self.flags.df2_tree_nodes;
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
             var chain_buf: [15]u32 = undefined;
             const chain_len = self.spec.queryLookupChain(&chain_buf);
@@ -1363,24 +1360,26 @@ pub const Inkling2NativeRunner = struct {
             if (use_reject) {
                 const p = sample_params.?;
                 const rej_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
-                var rt_res = try df2.draftTreeRejectWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), p.temperature, rej_top_p, round_seed, lookup_chain);
-                defer rt_res.deinit();
-                n_draft = @min(rt_res.tree.tokens.len, 7);
+                const rt_res = try df2.draftTreeRejectWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), p.temperature, rej_top_p, round_seed, lookup_chain);
+                const toks = rt_res.tree.tokens();
+                const pars = rt_res.tree.parents();
+                n_draft = @min(toks.len, 7);
                 for (0..n_draft) |i| {
-                    draft_toks[i] = rt_res.tree.tokens[i];
-                    draft_pars[i] = @intCast(rt_res.tree.parents[i]);
+                    draft_toks[i] = toks[i];
+                    draft_pars[i] = @intCast(pars[i]);
                 }
                 reject_rows = rt_res.reject_rows;
                 has_reject_rows = true;
             } else {
                 const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
                 const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-                var tree = try df2.draftTreeSampledWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed, lookup_chain);
-                defer tree.deinit();
-                n_draft = @min(tree.tokens.len, 7);
+                const tree = try df2.draftTreeSampledWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed, lookup_chain);
+                const toks = tree.tokens();
+                const pars = tree.parents();
+                n_draft = @min(toks.len, 7);
                 for (0..n_draft) |i| {
-                    draft_toks[i] = tree.tokens[i];
-                    draft_pars[i] = @intCast(tree.parents[i]);
+                    draft_toks[i] = toks[i];
+                    draft_pars[i] = @intCast(pars[i]);
                 }
                 self.spec.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
             }
@@ -1573,55 +1572,32 @@ pub const Inkling2NativeRunner = struct {
         const es = try self.ensureExtraSlot(slot);
         es.reset();
         var pos_off: usize = 0;
-        if (tokens.len >= 32) {
-            const Ctx = struct { use_q8: bool, want_df2: bool };
-            const pred = struct {
-                fn ok(ctx: Ctx, s: *const Ink2PrefixSlot, is_exact: bool) bool {
-                    if (s.use_q8 != ctx.use_q8) return false;
-                    if (ctx.want_df2 and s.df2_ring == null) return false;
-                    if (is_exact and !s.has_first_token) return false;
-                    return true;
+        if (self.findPrefixSlot(tokens, false, 0)) |snap| {
+            if (self.restorePrefixSnapshotSlot(snap, &es.visits, slot)) {
+                pos_off = snap.tokens.len;
+                std.log.info("[inkling2_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                    slot,
+                    pos_off,
+                    tokens.len,
+                    tokens.len - pos_off,
+                });
+                if (pos_off == tokens.len) {
+                    es.spec.recordPrompt(tokens, snap.first_token_id);
+                    return snap.first_token_id;
                 }
-            }.ok;
-            if (self.prefix_slots.findBestMatchFiltered(
-                tokens,
-                true,
-                Ctx{ .use_q8 = self.use_q8, .want_df2 = self.df2 != null },
-                pred,
-            )) |hit_idx| {
-                self.prefix_slots.touch(hit_idx);
-                const snap = &self.prefix_slots.slots[hit_idx].?;
-                if (self.restorePrefixSnapshotSlot(snap, &es.visits, slot)) {
-                    pos_off = snap.tokens.len;
-                    std.log.info("[inkling2_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                        slot,
-                        pos_off,
-                        tokens.len,
-                        tokens.len - pos_off,
-                    });
-                    if (pos_off == tokens.len) {
-                        es.spec.recordPrompt(tokens, snap.first_token_id);
-                        return snap.first_token_id;
-                    }
-                } else |err| {
-                    std.log.warn("[inkling2_native] slot {d} prefix restore failed: {}", .{ slot, err });
-                    es.reset();
-                    if (self.df2) |df2| try df2.resetSlot(slot);
-                }
-            } else {
+            } else |err| {
+                std.log.warn("[inkling2_native] slot {d} prefix restore failed: {}", .{ slot, err });
+                es.reset();
                 if (self.df2) |df2| try df2.resetSlot(slot);
             }
-        } else {
-            if (self.df2) |df2| try df2.resetSlot(slot);
+        } else if (self.df2) |df2| {
+            try df2.resetSlot(slot);
         }
 
         for (&es.visits) |*v| try v.ensureCap(&self.rt, @intCast(tokens.len - pos_off));
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
 
-        const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
-            tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
-        else
-            0;
+        const tail_window_start: usize = tokens.len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
         var last_logits: ?[*]const f32 = null;
         const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
         if (tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
@@ -1644,16 +1620,7 @@ pub const Inkling2NativeRunner = struct {
             if (self.df2) |df2| {
                 if (want_taps) {
                     if (pout.tap_bf16) |tap_ptr| {
-                        var obs_off: usize = 0;
-                        if (pos_off < tail_window_start) {
-                            const skip = tail_window_start - pos_off;
-                            df2.advanceSkippedSlot(slot, skip);
-                            obs_off = skip;
-                        }
-                        if (obs_off < chunk_len) {
-                            try df2.observePrefillSlot(slot, tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
-                            if (!is_last) df2.sync();
-                        }
+                        try df2.observePrefillWindow(slot, tap_ptr, pos_off, chunk_len, tokens.len, is_last);
                     }
                 } else {
                     df2.advanceSkippedSlot(slot, chunk_len);
@@ -1671,14 +1638,7 @@ pub const Inkling2NativeRunner = struct {
 
         const lptr = last_logits orelse return error.MissingLogits;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        for (0..vocab) |v| {
-            if (lptr[v] > best_val) {
-                best_val = lptr[v];
-                best_id = @intCast(v);
-            }
-        }
+        const best_id = argmaxF32(lptr[0..vocab]);
         es.spec.recordPrompt(tokens, best_id);
         return best_id;
     }
@@ -1696,8 +1656,6 @@ pub const Inkling2NativeRunner = struct {
         if (slot > self.extra_slots.len) return error.InvalidBatchSlot;
         ink2_nv.inkling2_native_sync(self.eng);
 
-        const visits = try self.slotVisits(slot);
-        const sp = try self.slotSpec(slot);
         var cur_off = offset;
         if (offset == 0) {
             if (slot == 0) {
@@ -1707,37 +1665,23 @@ pub const Inkling2NativeRunner = struct {
                 const es = try self.ensureExtraSlot(slot);
                 es.reset();
             }
+        }
+        const visits = try self.slotVisits(slot);
+        const sp = try self.slotSpec(slot);
+        if (offset == 0) {
             if (self.df2) |df2| try df2.resetSlot(slot);
-            if (full_prompt.len >= 32) {
-                const Ctx = struct { use_q8: bool, want_df2: bool };
-                const pred = struct {
-                    fn ok(ctx: Ctx, s: *const Ink2PrefixSlot, is_exact: bool) bool {
-                        if (s.use_q8 != ctx.use_q8) return false;
-                        if (ctx.want_df2 and s.df2_ring == null) return false;
-                        if (is_exact and !s.has_first_token) return false;
+            if (self.findPrefixSlot(full_prompt, false, 0)) |snap| {
+                if (self.restorePrefixSnapshotSlot(snap, visits, slot)) {
+                    cur_off = snap.tokens.len;
+                    if (cur_off >= full_prompt.len) {
+                        sp.recordPrompt(full_prompt, snap.first_token_id);
+                        out_consumed.* = full_prompt.len;
+                        out_first_token.* = snap.first_token_id;
                         return true;
                     }
-                }.ok;
-                if (self.prefix_slots.findBestMatchFiltered(
-                    full_prompt,
-                    true,
-                    Ctx{ .use_q8 = self.use_q8, .want_df2 = self.df2 != null },
-                    pred,
-                )) |hit_idx| {
-                    self.prefix_slots.touch(hit_idx);
-                    const snap = &self.prefix_slots.slots[hit_idx].?;
-                    if (self.restorePrefixSnapshotSlot(snap, visits, slot)) {
-                        cur_off = snap.tokens.len;
-                        if (cur_off >= full_prompt.len) {
-                            sp.recordPrompt(full_prompt, snap.first_token_id);
-                            out_consumed.* = full_prompt.len;
-                            out_first_token.* = snap.first_token_id;
-                            return true;
-                        }
-                    } else |_| {
-                        for (visits) |*v| v.reset();
-                        if (self.df2) |df2| try df2.resetSlot(slot);
-                    }
+                } else |_| {
+                    for (visits) |*v| v.reset();
+                    if (self.df2) |df2| try df2.resetSlot(slot);
                 }
             }
             for (visits) |*v| try v.ensureCap(&self.rt, @intCast(full_prompt.len - cur_off));
@@ -1769,16 +1713,7 @@ pub const Inkling2NativeRunner = struct {
         if (self.df2) |df2| {
             if (want_taps) {
                 if (pout.tap_bf16) |tap_ptr| {
-                    var obs_off: usize = 0;
-                    if (cur_off < tail_window_start) {
-                        const skip = tail_window_start - cur_off;
-                        df2.advanceSkippedSlot(slot, skip);
-                        obs_off = skip;
-                    }
-                    if (obs_off < chunk_len) {
-                        try df2.observePrefillSlot(slot, tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
-                        if (!is_last) df2.sync();
-                    }
+                    try df2.observePrefillWindow(slot, tap_ptr, cur_off, chunk_len, full_prompt.len, is_last);
                 }
             } else {
                 df2.advanceSkippedSlot(slot, chunk_len);
@@ -1793,14 +1728,7 @@ pub const Inkling2NativeRunner = struct {
         if (!is_last) return false;
         const lptr: [*]const f32 = @ptrCast(@alignCast(pout.logits_f32 orelse return error.MissingLogits));
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        for (0..vocab) |v| {
-            if (lptr[v] > best_val) {
-                best_val = lptr[v];
-                best_id = @intCast(v);
-            }
-        }
+        const best_id = argmaxF32(lptr[0..vocab]);
         sp.recordPrompt(full_prompt, best_id);
         out_first_token.* = best_id;
         return true;
@@ -1852,14 +1780,7 @@ pub const Inkling2NativeRunner = struct {
         // Keep total verified rows <= MAX_L (16); B=2 L=10 (4+4 drafts) balances
         // expert memory traffic and acceptance without letting B=1 calibration shrink B=2.
         const max_draft_per_slot: usize = blk_md: {
-            if (B == 2) {
-                if (std.c.getenv("DMLX_INK2_B2_NODES")) |raw| {
-                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                        break :blk_md @max(@as(usize, 1), @min(v, 7));
-                    } else |_| {}
-                }
-                break :blk_md 3;
-            }
+            if (B == 2) break :blk_md self.flags.b2_nodes_override orelse 3;
             const default_draft: usize = switch (B) {
                 1, 3 => 4,
                 else => 2,
@@ -1897,22 +1818,7 @@ pub const Inkling2NativeRunner = struct {
         if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             // Joint calibrated budget of 6 drafts across B=2 stays inside the single M=8 MMA tile
             // (2 anchors + 6 drafts = 8 rows) while dynamically routing drafts to the higher-confidence stream.
-            const use_pair_joint = blk_pj: {
-                if (B != 2 or n_need_df2 != 2) break :blk_pj false;
-                if (std.c.getenv("DMLX_INK2_PAIR_JOINT")) |raw| {
-                    break :blk_pj !std.mem.eql(u8, std.mem.span(raw), "0");
-                }
-                break :blk_pj (std.c.getenv("DMLX_INK2_B2_NODES") == null);
-            };
-            if (use_pair_joint) {
-                const b2_budget: usize = blk_bud: {
-                    if (std.c.getenv("DMLX_INK2_B2_BUDGET")) |raw| {
-                        if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                            break :blk_bud @max(@as(usize, 2), @min(v, 14));
-                        } else |_| {}
-                    }
-                    break :blk_bud 6;
-                };
+            if (B == 2 and n_need_df2 == 2 and self.flags.use_pair_joint) {
                 var pair_toks: [2][7]u32 = undefined;
                 var pair_pars: [2][7]i32 = undefined;
                 var pair_lens: [2]usize = .{ 0, 0 };
@@ -1923,7 +1829,7 @@ pub const Inkling2NativeRunner = struct {
                 try df2.draftPairJoint(
                     .{ need_df2_slots[0], need_df2_slots[1] },
                     .{ need_df2_ancs[0], need_df2_ancs[1] },
-                    b2_budget,
+                    self.flags.b2_budget,
                     4,
                     .{ t0, t1 },
                     .{ tp0, tp1 },

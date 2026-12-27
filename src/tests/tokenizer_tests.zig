@@ -7,127 +7,8 @@
 const std = @import("std");
 const mlx = @import("../root.zig");
 
-const GreedyTokenizer = mlx.tokenizer.GreedyTokenizer;
 const BpeTokenizer = mlx.tokenizer.BpeTokenizer;
 const TokenizerStrategy = mlx.tokenizer.TokenizerStrategy;
-
-const test_json =
-    \\{
-    \\  "model": {
-    \\    "vocab": {
-    \\      "hello": 0,
-    \\      "world": 1,
-    \\      " ": 2,
-    \\      "<s>": 3,
-    \\      "</s>": 4,
-    \\      "<unk>": 5
-    \\    }
-    \\  },
-    \\  "post_processor": {
-    \\    "special_tokens": {
-    \\      "bos_token": {"id": 3},
-    \\      "eos_token": {"id": 4},
-    \\      "unk_token": {"id": 5}
-    \\    }
-    \\  }
-    \\}
-;
-
-test "GreedyTokenizer loadFromJson populates vocab" {
-    const allocator = std.testing.allocator;
-    var tokenizer = GreedyTokenizer.init(allocator);
-    defer tokenizer.deinit();
-
-    try tokenizer.loadFromJson(test_json);
-
-    try std.testing.expectEqual(@as(usize, 6), tokenizer.vocabSize());
-    try std.testing.expectEqual(@as(u32, 0), tokenizer.vocab.get("hello").?);
-    try std.testing.expectEqual(@as(u32, 1), tokenizer.vocab.get("world").?);
-}
-
-test "GreedyTokenizer encode without special tokens" {
-    const allocator = std.testing.allocator;
-    var tokenizer = GreedyTokenizer.init(allocator);
-    defer tokenizer.deinit();
-
-    try tokenizer.loadFromJson(test_json);
-
-    const ids = try tokenizer.encode("hello world", false);
-    defer allocator.free(ids);
-
-    // Greedy longest match: "hello" (5 chars) -> 0, " " -> 2, "world" -> 1
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 2, 1 }, ids);
-}
-
-test "GreedyTokenizer encode with special tokens" {
-    const allocator = std.testing.allocator;
-    var tokenizer = GreedyTokenizer.init(allocator);
-    defer tokenizer.deinit();
-
-    try tokenizer.loadFromJson(test_json);
-
-    const ids = try tokenizer.encode("hello", true);
-    defer allocator.free(ids);
-
-    // BOS + hello + EOS
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 3, 0, 4 }, ids);
-}
-
-test "GreedyTokenizer decode" {
-    const allocator = std.testing.allocator;
-    var tokenizer = GreedyTokenizer.init(allocator);
-    defer tokenizer.deinit();
-
-    try tokenizer.loadFromJson(test_json);
-
-    const text = try tokenizer.decode(&[_]u32{ 0, 2, 1 });
-    defer allocator.free(text);
-
-    try std.testing.expectEqualStrings("hello world", text);
-}
-
-test "GreedyTokenizer roundtrip" {
-    const allocator = std.testing.allocator;
-    var tokenizer = GreedyTokenizer.init(allocator);
-    defer tokenizer.deinit();
-
-    try tokenizer.loadFromJson(test_json);
-
-    const original = "hello world";
-    const ids = try tokenizer.encode(original, false);
-    defer allocator.free(ids);
-
-    const decoded = try tokenizer.decode(ids);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualStrings(original, decoded);
-}
-
-test "TokenizerStrategy interface works" {
-    const allocator = std.testing.allocator;
-    var backend = GreedyTokenizer.init(allocator);
-    defer backend.deinit();
-
-    try backend.loadFromJson(test_json);
-
-    var strategy = backend.asStrategy();
-    try std.testing.expectEqual(@as(usize, 6), strategy.vocabSize());
-
-    const ids = try strategy.encode("hello", false, allocator);
-    defer allocator.free(ids);
-    try std.testing.expectEqualSlices(u32, &[_]u32{0}, ids);
-
-    const text = try strategy.decode(&[_]u32{ 0, 2, 1 }, allocator);
-    defer allocator.free(text);
-    try std.testing.expectEqualStrings("hello world", text);
-}
-
-test "GreedyTokenizer decodeToken byte fallback" {
-    const allocator = std.testing.allocator;
-    const decoded = try decodeTokenInternal(allocator, "<0x0A>");
-    defer allocator.free(decoded);
-    try std.testing.expectEqualStrings("\n", decoded);
-}
 
 const bpe_test_json =
     \\{
@@ -338,23 +219,6 @@ test "BpeTokenizer TinyLlama integration" {
         defer allocator.free(text);
         try std.testing.expectEqualStrings("你好世界", text);
     }
-}
-
-// Re-export decodeToken for testing (it's private in greedy.zig)
-const greedy = @import("../tokenizer/greedy.zig");
-fn decodeTokenInternal(allocator: std.mem.Allocator, token: []const u8) ![]const u8 {
-    // This is a hack: we can't access private functions, but we can test decode behavior
-    // through the public decode() by constructing a tokenizer with that token.
-    var tokenizer = GreedyTokenizer.init(allocator);
-    defer tokenizer.deinit();
-
-    const json = try std.fmt.allocPrint(allocator,
-        \\{{"model":{{"vocab":{{"{s}":99}}}},"post_processor":{{}}}}
-    , .{token});
-    defer allocator.free(json);
-
-    try tokenizer.loadFromJson(json);
-    return tokenizer.decode(&[_]u32{99});
 }
 
 // ============================================================================
@@ -706,4 +570,72 @@ test "BpeTokenizer tokenPieces maps ByteLevel symbols to raw bytes and flags add
     try std.testing.expectEqualStrings("\xc3\xa9", pieces[3].bytes);
     try std.testing.expectEqualStrings("<|end|>", pieces[4].bytes);
     try std.testing.expect(pieces[4].special and !pieces[0].special);
+}
+
+test "StreamingDetokenizer anchored window parity across ByteLevel, Strip(start=1), Strip(stop=1), and long streams" {
+    const allocator = std.testing.allocator;
+
+    // 1. ByteLevel with add_prefix_space=true + long 400-token stream + split UTF-8.
+    {
+        var tok = BpeTokenizer.init(allocator);
+        defer tok.deinit();
+        try tok.loadFromJson(
+            \\{"model":{"type":"BPE","vocab":{"\u0120hi":0,"\u0120there":1,"\u00e4":2,"\u00b8":3,"\u00ad":4,"!":5},"merges":[]},
+            \\ "decoder":{"type":"ByteLevel","add_prefix_space":true}}
+        );
+        const strategy = tok.asStrategy();
+        var ids = std.ArrayList(u32).empty;
+        defer ids.deinit(allocator);
+        for (0..80) |_| {
+            try ids.appendSlice(allocator, &[_]u32{ 0, 1, 2, 3, 4, 5 });
+        }
+        const full = try strategy.decode(ids.items, allocator);
+        defer allocator.free(full);
+        const streamed = try streamConcat(allocator, strategy, ids.items);
+        defer allocator.free(streamed);
+        try std.testing.expectEqualSlices(u8, full, streamed);
+    }
+
+    // 2. Sequence(Replace + ByteFallback + Fuse + Strip(start=1, stop=0)) with long stream.
+    {
+        var tok = BpeTokenizer.init(allocator);
+        defer tok.deinit();
+        try tok.loadFromJson(
+            \\{"model":{"type":"BPE","vocab":{"\u2581hello":0,"\u2581world":1,"<0xE4>":2,"<0xB8>":3,"<0xAD>":4},"merges":[]},
+            \\ "decoder":{"type":"Sequence","decoders":[
+            \\   {"type":"Replace","pattern":{"String":"\u2581"},"content":" "},
+            \\   {"type":"ByteFallback"},
+            \\   {"type":"Fuse"},
+            \\   {"type":"Strip","content":" ","start":1,"stop":0}
+            \\ ]}}
+        );
+        const strategy = tok.asStrategy();
+        var ids = std.ArrayList(u32).empty;
+        defer ids.deinit(allocator);
+        for (0..60) |_| {
+            try ids.appendSlice(allocator, &[_]u32{ 0, 1, 2, 3, 4 });
+        }
+        const full = try strategy.decode(ids.items, allocator);
+        defer allocator.free(full);
+        const streamed = try streamConcat(allocator, strategy, ids.items);
+        defer allocator.free(streamed);
+        try std.testing.expectEqualSlices(u8, full, streamed);
+    }
+
+    // 3. Suffix-dependent Strip(stop=1) automatically falls back and stays byte-exact.
+    {
+        var tok = BpeTokenizer.init(allocator);
+        defer tok.deinit();
+        try tok.loadFromJson(
+            \\{"model":{"type":"BPE","vocab":{"abc":0,"def":1,"ghi":2,"jkl":3},"merges":[]},
+            \\ "decoder":{"type":"Strip","content":"","start":0,"stop":1}}
+        );
+        const strategy = tok.asStrategy();
+        const ids = &[_]u32{ 0, 1, 2, 3, 1, 2 };
+        const full = try strategy.decode(ids, allocator);
+        defer allocator.free(full);
+        const streamed = try streamConcat(allocator, strategy, ids);
+        defer allocator.free(streamed);
+        try std.testing.expectEqualSlices(u8, full, streamed);
+    }
 }

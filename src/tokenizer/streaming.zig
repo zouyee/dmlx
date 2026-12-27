@@ -4,81 +4,203 @@
 // code or algorithms from this file (including via AI coding agents) MUST
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
-/// Incremental streaming detokenizer.
+/// Incremental O(1)-amortized streaming detokenizer.
 ///
-/// Fixes the "streaming SSE text loses spaces" bug: decoding each generated
-/// token individually (`tokenizer.decode(&[_]u32{token})`) applies the
-/// decoder pipeline (leading-space strip, byte-level mapping, byte fallback)
-/// to a single token in isolation, so a leading-space token like "▁world"
-/// decodes to "world" and concatenated deltas lose every word boundary.
+/// Decodes generated tokens incrementally with exact byte-for-byte parity
+/// against full-sequence `decode(all_tokens)` while avoiding O(N^2) re-decoding:
 ///
-/// Strategy: cumulative decode + diff. Each new token is appended to the
-/// request's token list and the WHOLE sequence is decoded with the same
-/// full-sequence decode the non-streaming path uses, so the leading-space
-/// strip applies exactly once (first token), byte-fallback pairs spanning
-/// token boundaries reassemble, and concatenated deltas are byte-identical
-/// to `decode(all_tokens)` by construction.
-///
-/// The one hazard is multibyte UTF-8 split across tokens (byte-level BPE):
-/// the cumulative decode may end with a partial codepoint. addToken holds
-/// back an incomplete trailing sequence and emits it once the missing bytes
-/// arrive; flush() emits the remainder verbatim at end-of-stream.
-///
-/// Cost is O(total_text) per token (quadratic over a request's generation);
-/// per-step decode of a few KB of text is negligible against per-token
-/// generation latency.
+/// 1. Leading-space strip decoders (`ByteLevel(add_prefix_space=true)`,
+///    `Strip(start=1, stop=0)`, `legacyDecode`) only alter byte 0 of the stream.
+///    Once a short clean-UTF8 anchor prefix is established and verified
+///    suffix-independent, subsequent tokens decode only `anchor ++ pending_tail`.
+/// 2. Incomplete trailing multi-byte UTF-8 sequences and partial `<0xXX>`
+///    byte-fallback spans stay in `pending_tail` until completed (or flushed).
+/// 3. If a decoder ever violates prefix invariance (e.g. `Strip(stop > 0)`),
+///    the detokenizer automatically switches to full-sequence decoding.
 const std = @import("std");
 const interface = @import("interface.zig");
 
 pub const StreamingDetokenizer = struct {
     allocator: std.mem.Allocator,
     tokenizer: interface.TokenizerStrategy,
-    /// Tokens fed so far (the decode input prefix).
     tokens: std.ArrayList(u32),
-    /// Bytes of the cumulative decode already emitted to the caller.
     emitted_len: usize,
-    /// True after flush() ran; flush is idempotent.
     flushed: bool,
+
+    // Anchored sliding-window state.
+    window_mode: WindowMode,
+    anchor_tok_len: usize,
+    anchor_decoded: []u8,
+    tail_start: usize,
+    committed_bytes: usize,
+    /// First post-anchor token delta retained for one-time suffix-independence check.
+    probe_tok_end: usize,
+    probe_delta: []u8,
+
+    const WindowMode = enum { warmup, verifying, active, fallback };
+    const max_anchor_tokens: usize = 8;
 
     pub fn init(allocator: std.mem.Allocator, tokenizer: interface.TokenizerStrategy) StreamingDetokenizer {
         return .{
             .allocator = allocator,
             .tokenizer = tokenizer,
-            .tokens = std.ArrayList(u32).empty,
+            .tokens = .empty,
             .emitted_len = 0,
             .flushed = false,
+            .window_mode = .warmup,
+            .anchor_tok_len = 0,
+            .anchor_decoded = &.{},
+            .tail_start = 0,
+            .committed_bytes = 0,
+            .probe_tok_end = 0,
+            .probe_delta = &.{},
         };
     }
 
     pub fn deinit(self: *StreamingDetokenizer) void {
         self.tokens.deinit(self.allocator);
+        if (self.anchor_decoded.len > 0) self.allocator.free(self.anchor_decoded);
+        if (self.probe_delta.len > 0) self.allocator.free(self.probe_delta);
     }
 
-    /// Feed one token. Returns the newly decodable text increment (owned;
-    /// caller frees), or null when the token's bytes are still incomplete
-    /// (held back: partial UTF-8 codepoint at the end of the cumulative
-    /// decode).
-    pub fn addToken(self: *StreamingDetokenizer, token: u32) !?[]u8 {
-        self.flushed = false;
-        try self.tokens.append(self.allocator, token);
+    fn decodeWindow(self: *StreamingDetokenizer, tail_tokens: []const u32) ![]const u8 {
+        const total = self.anchor_tok_len + tail_tokens.len;
+        var stack_buf: [64]u32 = undefined;
+        const buf: []u32 = if (total <= stack_buf.len)
+            stack_buf[0..total]
+        else
+            try self.allocator.alloc(u32, total);
+        defer if (total > stack_buf.len) self.allocator.free(buf);
+
+        @memcpy(buf[0..self.anchor_tok_len], self.tokens.items[0..self.anchor_tok_len]);
+        @memcpy(buf[self.anchor_tok_len..], tail_tokens);
+        return self.tokenizer.decode(buf, self.allocator);
+    }
+
+    fn disableWindow(self: *StreamingDetokenizer) void {
+        self.window_mode = .fallback;
+        if (self.anchor_decoded.len > 0) {
+            self.allocator.free(self.anchor_decoded);
+            self.anchor_decoded = &.{};
+        }
+        if (self.probe_delta.len > 0) {
+            self.allocator.free(self.probe_delta);
+            self.probe_delta = &.{};
+        }
+    }
+
+    fn addTokenFull(self: *StreamingDetokenizer) !?[]u8 {
         const full = try self.tokenizer.decode(self.tokens.items, self.allocator);
         defer freeConst(self.allocator, full);
 
+        if (full.len < self.emitted_len) return null;
         const pending = full[self.emitted_len..];
         const safe_delta = safeEmitPrefixLen(pending);
-        if (safe_delta == 0) return null;
-        const delta = try self.allocator.dupe(u8, pending[0..safe_delta]);
+        const delta: ?[]u8 = if (safe_delta > 0) try self.allocator.dupe(u8, pending[0..safe_delta]) else null;
         self.emitted_len += safe_delta;
+
+        if (self.window_mode == .warmup) {
+            if (self.tokens.items.len <= max_anchor_tokens and
+                full.len >= 2 and
+                self.emitted_len == full.len and
+                !hasPartialByteFallbackTail(full))
+            {
+                self.anchor_decoded = try self.allocator.dupe(u8, full);
+                self.anchor_tok_len = self.tokens.items.len;
+                self.tail_start = self.tokens.items.len;
+                self.committed_bytes = full.len;
+                self.window_mode = .verifying;
+            } else if (self.tokens.items.len > max_anchor_tokens) {
+                self.window_mode = .fallback;
+            }
+        } else if (self.window_mode == .verifying and self.emitted_len == full.len and !hasPartialByteFallbackTail(full)) {
+            if (self.probe_tok_end == 0) {
+                if (full.len > self.committed_bytes) {
+                    self.probe_tok_end = self.tokens.items.len;
+                    self.probe_delta = try self.allocator.dupe(u8, full[self.committed_bytes..]);
+                }
+            } else {
+                const second_slice = self.tokens.items[self.probe_tok_end..];
+                const only2 = try self.decodeWindow(second_slice);
+                defer freeConst(self.allocator, only2);
+                const anchor_len = self.anchor_decoded.len;
+                const d1 = self.probe_delta;
+                const expected_d2 = full[self.committed_bytes + d1.len ..];
+                if (only2.len >= anchor_len and
+                    std.mem.eql(u8, only2[0..anchor_len], self.anchor_decoded) and
+                    std.mem.eql(u8, only2[anchor_len..], expected_d2))
+                {
+                    self.allocator.free(self.probe_delta);
+                    self.probe_delta = &.{};
+                    self.tail_start = self.tokens.items.len;
+                    self.committed_bytes = full.len;
+                    self.window_mode = .active;
+                } else {
+                    self.disableWindow();
+                }
+            }
+        }
+
         return delta;
     }
 
-    /// Emit everything still held back, including a trailing partial or
-    /// invalid UTF-8 sequence (matching what the non-streaming full decode
-    /// would return). Call once when the final token has been fed.
+    pub fn addToken(self: *StreamingDetokenizer, token: u32) !?[]u8 {
+        self.flushed = false;
+        try self.tokens.append(self.allocator, token);
+
+        if (self.window_mode != .active) {
+            return self.addTokenFull();
+        }
+
+        const win = try self.decodeWindow(self.tokens.items[self.tail_start..]);
+        defer freeConst(self.allocator, win);
+
+        const anchor_len = self.anchor_decoded.len;
+        if (win.len < anchor_len or !std.mem.eql(u8, win[0..anchor_len], self.anchor_decoded)) {
+            self.disableWindow();
+            return self.addTokenFull();
+        }
+
+        const tail_bytes = win[anchor_len..];
+        const emitted_in_tail = self.emitted_len - self.committed_bytes;
+        if (tail_bytes.len < emitted_in_tail) {
+            self.disableWindow();
+            return self.addTokenFull();
+        }
+
+        const pending = tail_bytes[emitted_in_tail..];
+        const safe_delta = safeEmitPrefixLen(pending);
+        const delta: ?[]u8 = if (safe_delta > 0) try self.allocator.dupe(u8, pending[0..safe_delta]) else null;
+        self.emitted_len += safe_delta;
+
+        if (self.emitted_len == self.committed_bytes + tail_bytes.len and !hasPartialByteFallbackTail(win)) {
+            self.committed_bytes = self.emitted_len;
+            self.tail_start = self.tokens.items.len;
+        }
+        return delta;
+    }
+
     pub fn flush(self: *StreamingDetokenizer) !?[]u8 {
         if (self.flushed) return null;
         self.flushed = true;
         if (self.tokens.items.len == 0) return null;
+
+        if (self.window_mode == .active) {
+            if (self.tail_start == self.tokens.items.len) return null;
+            const win = try self.decodeWindow(self.tokens.items[self.tail_start..]);
+            defer freeConst(self.allocator, win);
+            const anchor_len = self.anchor_decoded.len;
+            if (win.len >= anchor_len and std.mem.eql(u8, win[0..anchor_len], self.anchor_decoded)) {
+                const tail_bytes = win[anchor_len..];
+                const emitted_in_tail = self.emitted_len - self.committed_bytes;
+                if (tail_bytes.len <= emitted_in_tail) return null;
+                const delta = try self.allocator.dupe(u8, tail_bytes[emitted_in_tail..]);
+                self.emitted_len = self.committed_bytes + tail_bytes.len;
+                return delta;
+            }
+            self.disableWindow();
+        }
+
         const full = try self.tokenizer.decode(self.tokens.items, self.allocator);
         defer freeConst(self.allocator, full);
 
@@ -90,8 +212,7 @@ pub const StreamingDetokenizer = struct {
 };
 
 /// Length of `bytes` safe to emit now: holds back only a trailing incomplete
-/// multi-byte UTF-8 sequence (1..3 bytes at the very end). Invalid interior
-/// bytes are emitted immediately so a single stray byte never stalls streaming.
+/// multi-byte UTF-8 sequence (1..3 bytes at the very end).
 fn safeEmitPrefixLen(bytes: []const u8) usize {
     if (bytes.len == 0) return 0;
     const lookback = @min(bytes.len, 3);
@@ -103,6 +224,21 @@ fn safeEmitPrefixLen(bytes: []const u8) usize {
         if (start + n == bytes.len) return bytes.len;
     }
     return bytes.len;
+}
+
+/// True when `bytes` ends with a prefix of a `<0xXX>` byte-fallback token
+/// that could merge with the next token piece.
+fn hasPartialByteFallbackTail(bytes: []const u8) bool {
+    const tail = bytes[bytes.len - @min(bytes.len, 5) ..];
+    const lt = std.mem.lastIndexOfScalar(u8, tail, '<') orelse return false;
+    const rem = tail[lt..];
+    if (rem.len == 1) return true; // "<"
+    if (rem.len == 2) return rem[1] == '0'; // "<0"
+    if (rem[1] != '0' or rem[2] != 'x') return false;
+    for (rem[3..]) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
 }
 
 fn freeConst(allocator: std.mem.Allocator, s: []const u8) void {

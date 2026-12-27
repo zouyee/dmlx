@@ -726,14 +726,6 @@ pub const MmContext = struct {
             return error.MmConv2dFailed;
         }
     }
-
-    pub fn castF32ToBf16(self: *MmContext, in_f32: *const Buf, out_bf16: *Buf, count: i32) !void {
-        if (dmlx_mm_cast_f32_to_bf16(self.handle, &in_f32.raw, &out_bf16.raw, count) != 0) return error.MmCastFailed;
-    }
-
-    pub fn castBf16ToF32(self: *MmContext, in_bf16: *const Buf, out_f32: *Buf, count: i32) !void {
-        if (dmlx_mm_cast_bf16_to_f32(self.handle, &in_bf16.raw, &out_f32.raw, count) != 0) return error.MmCastFailed;
-    }
 };
 
 test "MmContext zero-MLX GEMM + LayerNorm + MHA numerical parity" {

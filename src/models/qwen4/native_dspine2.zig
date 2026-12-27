@@ -15,6 +15,8 @@ const st_mod = @import("../../native_loader/safetensors.zig");
 const weights_mod = @import("native_weights.zig");
 const state_mod = @import("native_state.zig");
 const draft_tree = @import("../common/draft_tree.zig");
+const jh = @import("../common/json_helpers.zig");
+const nw = @import("../common/native_weights.zig");
 
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -42,21 +44,13 @@ pub const dspine2_gdn_flush_mask: u64 = (@as(u64, 1) << 26) | (@as(u64, 1) << 29
 pub fn isDSpine2Dir(allocator: std.mem.Allocator, drafter_dir: []const u8) bool {
     const cfg_path = std.fs.path.join(allocator, &.{ drafter_dir, "config.json" }) catch return false;
     defer allocator.free(cfg_path);
-    const cfg_bytes = readWholeFile(allocator, cfg_path) catch return false;
+    const cfg_bytes = nw.readFileAlloc(allocator, cfg_path) catch return false;
     defer allocator.free(cfg_bytes);
     return isDSpine2Config(allocator, cfg_bytes);
 }
 
 pub fn isDSpine2Config(allocator: std.mem.Allocator, json_slice: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const archs = parsed.value.object.get("architectures") orelse return false;
-    if (archs != .array) return false;
-    for (archs.array.items) |v| {
-        if (v == .string and std.mem.eql(u8, v.string, "Qwen4DSpine2DraftModel")) return true;
-    }
-    return false;
+    return jh.hasArchitecture(allocator, json_slice, "Qwen4DSpine2DraftModel");
 }
 
 const WeightMode = enum(i32) {
@@ -224,7 +218,7 @@ pub const DSpine2SlotState = struct {
                 const tp: [*]const u16 = @ptrCast(@alignCast(tp_raw));
                 const last_base = last_row * tap_count * hidden_dim;
                 @memcpy(&self.aux_prev, tp[last_base .. last_base + 5 * hidden_dim]);
-                self.shiftGdnBoundaryLinear(tp, tap_count, chunk_len, new_kv_len);
+                self.shiftGdnBoundary(tp, tap_count, null, chunk_len, new_kv_len);
                 self.valid_prev = (last_hidden_ptr != null);
             }
         }
@@ -252,18 +246,23 @@ pub const DSpine2SlotState = struct {
                 const tp: [*]const u16 = @ptrCast(@alignCast(tp_raw));
                 const last_base = last_row * tap_count * hidden_dim;
                 @memcpy(&self.aux_prev, tp[last_base .. last_base + 5 * hidden_dim]);
-                self.shiftGdnBoundaryPath(tp, tap_count, accepted_path, new_kv_len);
+                self.shiftGdnBoundary(tp, tap_count, accepted_path, accepted_path.len, new_kv_len);
                 self.valid_prev = (final_normed_ptr != null);
             }
         }
         self.updateQsaSelSlots(last_row, new_kv_len, qsa_top_b, qsa_btopk);
     }
 
-    fn shiftGdnBoundaryLinear(self: *DSpine2SlotState, tp: [*]const u16, tap_count: usize, chunk_len: usize, new_kv_len: i32) void {
+    fn shiftGdnBoundary(self: *DSpine2SlotState, tp: [*]const u16, tap_count: usize, path_opt: ?[]const i32, count: usize, new_kv_len: i32) void {
         const stride = tap_count * hidden_dim;
-        if (chunk_len >= 3) {
+        const rowAt = struct {
+            fn f(p: ?[]const i32, idx: usize) usize {
+                return if (p) |arr| @intCast(arr[idx]) else idx;
+            }
+        }.f;
+        if (count >= 3) {
             for (0..3) |i| {
-                const row = chunk_len - 3 + i;
+                const row = rowAt(path_opt, count - 3 + i);
                 const b34 = row * stride + 5 * hidden_dim;
                 const b38 = row * stride + 6 * hidden_dim;
                 @memcpy(self.gdn_bnd34[i * hidden_dim .. (i + 1) * hidden_dim], tp[b34 .. b34 + hidden_dim]);
@@ -274,61 +273,11 @@ pub const DSpine2SlotState = struct {
                 if (new_kv_len >= 2) 1 else 0,
                 if (new_kv_len >= 1) 1 else 0,
             };
-        } else if (chunk_len == 2) {
+        } else if (count == 2) {
             @memcpy(self.gdn_bnd34[0..hidden_dim], self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim]);
             @memcpy(self.gdn_bnd38[0..hidden_dim], self.gdn_bnd38[2 * hidden_dim .. 3 * hidden_dim]);
             for (0..2) |i| {
-                const b34 = i * stride + 5 * hidden_dim;
-                const b38 = i * stride + 6 * hidden_dim;
-                @memcpy(self.gdn_bnd34[(i + 1) * hidden_dim .. (i + 2) * hidden_dim], tp[b34 .. b34 + hidden_dim]);
-                @memcpy(self.gdn_bnd38[(i + 1) * hidden_dim .. (i + 2) * hidden_dim], tp[b38 .. b38 + hidden_dim]);
-            }
-            const old_v2 = self.bnd_valid[2];
-            self.bnd_valid = .{
-                if (old_v2 != 0 and new_kv_len >= 3) 1 else 0,
-                if (new_kv_len >= 2) 1 else 0,
-                if (new_kv_len >= 1) 1 else 0,
-            };
-        } else {
-            @memcpy(self.gdn_bnd34[0..hidden_dim], self.gdn_bnd34[hidden_dim .. 2 * hidden_dim]);
-            @memcpy(self.gdn_bnd34[hidden_dim .. 2 * hidden_dim], self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim]);
-            @memcpy(self.gdn_bnd38[0..hidden_dim], self.gdn_bnd38[hidden_dim .. 2 * hidden_dim]);
-            @memcpy(self.gdn_bnd38[hidden_dim .. 2 * hidden_dim], self.gdn_bnd38[2 * hidden_dim .. 3 * hidden_dim]);
-            const b34 = 5 * hidden_dim;
-            const b38 = 6 * hidden_dim;
-            @memcpy(self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim], tp[b34 .. b34 + hidden_dim]);
-            @memcpy(self.gdn_bnd38[2 * hidden_dim .. 3 * hidden_dim], tp[b38 .. b38 + hidden_dim]);
-            const old_v1 = self.bnd_valid[1];
-            const old_v2 = self.bnd_valid[2];
-            self.bnd_valid = .{
-                if (old_v1 != 0 and new_kv_len >= 3) 1 else 0,
-                if (old_v2 != 0 and new_kv_len >= 2) 1 else 0,
-                if (new_kv_len >= 1) 1 else 0,
-            };
-        }
-    }
-
-    fn shiftGdnBoundaryPath(self: *DSpine2SlotState, tp: [*]const u16, tap_count: usize, path: []const i32, new_kv_len: i32) void {
-        const stride = tap_count * hidden_dim;
-        const n = path.len;
-        if (n >= 3) {
-            for (0..3) |i| {
-                const row: usize = @intCast(path[n - 3 + i]);
-                const b34 = row * stride + 5 * hidden_dim;
-                const b38 = row * stride + 6 * hidden_dim;
-                @memcpy(self.gdn_bnd34[i * hidden_dim .. (i + 1) * hidden_dim], tp[b34 .. b34 + hidden_dim]);
-                @memcpy(self.gdn_bnd38[i * hidden_dim .. (i + 1) * hidden_dim], tp[b38 .. b38 + hidden_dim]);
-            }
-            self.bnd_valid = .{
-                if (new_kv_len >= 3) 1 else 0,
-                if (new_kv_len >= 2) 1 else 0,
-                if (new_kv_len >= 1) 1 else 0,
-            };
-        } else if (n == 2) {
-            @memcpy(self.gdn_bnd34[0..hidden_dim], self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim]);
-            @memcpy(self.gdn_bnd38[0..hidden_dim], self.gdn_bnd38[2 * hidden_dim .. 3 * hidden_dim]);
-            for (0..2) |i| {
-                const row: usize = @intCast(path[i]);
+                const row = rowAt(path_opt, i);
                 const b34 = row * stride + 5 * hidden_dim;
                 const b38 = row * stride + 6 * hidden_dim;
                 @memcpy(self.gdn_bnd34[(i + 1) * hidden_dim .. (i + 2) * hidden_dim], tp[b34 .. b34 + hidden_dim]);
@@ -341,7 +290,7 @@ pub const DSpine2SlotState = struct {
                 if (new_kv_len >= 1) 1 else 0,
             };
         } else {
-            const row: usize = @intCast(path[0]);
+            const row = rowAt(path_opt, 0);
             @memcpy(self.gdn_bnd34[0..hidden_dim], self.gdn_bnd34[hidden_dim .. 2 * hidden_dim]);
             @memcpy(self.gdn_bnd34[hidden_dim .. 2 * hidden_dim], self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim]);
             @memcpy(self.gdn_bnd38[0..hidden_dim], self.gdn_bnd38[hidden_dim .. 2 * hidden_dim]);
@@ -457,7 +406,7 @@ pub const Qwen4NativeDSpine2 = struct {
     ) !*Qwen4NativeDSpine2 {
         const cfg_path = try std.fs.path.join(allocator, &.{ drafter_dir, "config.json" });
         defer allocator.free(cfg_path);
-        const cfg_bytes = try readWholeFile(allocator, cfg_path);
+        const cfg_bytes = try nw.readFileAlloc(allocator, cfg_path);
         defer allocator.free(cfg_bytes);
         if (!isDSpine2Config(allocator, cfg_bytes)) return error.UnsupportedDSpine2Config;
 
@@ -835,12 +784,12 @@ pub const Qwen4NativeDSpine2 = struct {
                     .tail_k_ptr = fa.k_cache.constPtr(),
                     .tail_v_ptr = fa.v_cache.constPtr(),
                     .tail_nbytes = fa.k_cache.nbytes(),
-                    .prefix_k_ptr = if (fa.prefix) |p| p.k.constPtr() else null,
-                    .prefix_v_ptr = if (fa.prefix) |p| p.v.constPtr() else null,
-                    .prefix_nbytes = if (fa.prefix) |p| p.k.nbytes() else 0,
+                    .prefix_k_ptr = null,
+                    .prefix_v_ptr = null,
+                    .prefix_nbytes = 0,
                     .kv_len = fa.offset,
-                    .prefix_len = fa.prefixLen(),
-                    .prefix_cap = if (fa.prefix) |p| p.cap else 0,
+                    .prefix_len = 0,
+                    .prefix_cap = 0,
                     .tail_cap = fa.tail_cap,
                     .sel_slots = if (st.qsa_sel_cnt[li] > 0) &st.qsa_sel_slots[li] else null,
                     .sel_cnt = st.qsa_sel_cnt[li],
@@ -880,51 +829,24 @@ fn bf16ToF32(h: u16) f32 {
     return @bitCast(@as(u32, h) << 16);
 }
 
-fn f32ToBf16(v: f32) u16 {
-    const u: u32 = @bitCast(v);
-    const round: u32 = 0x7FFF + ((u >> 16) & 1);
-    return @truncate((u + round) >> 16);
-}
-
-fn readWholeFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const path_z = try allocator.dupeZ(u8, path);
-    defer allocator.free(path_z);
-    const fd = std.c.open(path_z.ptr, .{});
-    if (fd < 0) return error.FileNotFound;
-    defer _ = std.c.close(fd);
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0 or st.size < 0) return error.StatFailed;
-    const buf = try allocator.alloc(u8, @intCast(st.size));
-    errdefer allocator.free(buf);
-    var off: usize = 0;
-    while (off < buf.len) {
-        const n = std.c.pread(fd, buf.ptr + off, buf.len - off, @intCast(off));
-        if (n <= 0) return error.UnexpectedEof;
-        off += @intCast(n);
-    }
-    return buf;
-}
+const f32ToBf16 = st_mod.f32ToBf16;
 
 fn readTensorBytes(idx: *const TensorIndex, pool: *FdPool, name: []const u8, dst: []u8) !void {
     try idx.preadInto(pool, name, dst);
 }
 
-fn loadRawBf16(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8) !Buf {
+fn loadRawTyped(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8, expected: st_mod.DType) !Buf {
     const info = idx.get(name) orelse return error.TensorNotFound;
-    if (info.dtype != .BF16) return error.InvalidWeightDtype;
-    var b = try rt.allocBuf(@intCast(info.data_len), false);
-    errdefer rt.freeBuf(&b);
-    try idx.preadInto(pool, name, b.bytes());
-    return b;
+    if (info.dtype != expected) return error.InvalidWeightDtype;
+    return nw.loadRawBuf(rt, idx, pool, name);
+}
+
+fn loadRawBf16(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8) !Buf {
+    return loadRawTyped(rt, idx, pool, name, .BF16);
 }
 
 fn loadRawF32(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.TensorNotFound;
-    if (info.dtype != .F32) return error.InvalidWeightDtype;
-    var b = try rt.allocBuf(@intCast(info.data_len), false);
-    errdefer rt.freeBuf(&b);
-    try idx.preadInto(pool, name, b.bytes());
-    return b;
+    return loadRawTyped(rt, idx, pool, name, .F32);
 }
 
 fn loadOnePlusF32(allocator: std.mem.Allocator, rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8) !Buf {
@@ -1047,93 +969,8 @@ fn packLinearFromBf16(rt: *MetalRuntime, raw: []const u16, n: usize, k: usize, m
         @memcpy(bw.asSlice(u16), raw);
         return .{ .mode = .bf16, .k = @intCast(k), .n = @intCast(n), .w = bw };
     }
-    const k_groups = k / 64;
-    if (mode == .q8) {
-        var bw = try rt.allocBuf(n * k, false);
-        errdefer rt.freeBuf(&bw);
-        var bs = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
-        errdefer rt.freeBuf(&bs);
-        var bb = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
-        errdefer rt.freeBuf(&bb);
-
-        const w_u8 = bw.asSlice(u8);
-        const s_bf16 = bs.asSlice(u16);
-        const b_bf16 = bb.asSlice(u16);
-        for (0..n) |r| {
-            const row = raw[r * k .. (r + 1) * k];
-            const dst_row = w_u8[r * k .. (r + 1) * k];
-            for (0..k_groups) |g| {
-                const grp = row[g * 64 .. (g + 1) * 64];
-                var mn: f32 = std.math.inf(f32);
-                var mx: f32 = -std.math.inf(f32);
-                for (grp) |hv| {
-                    const fv = bf16ToF32(hv);
-                    if (fv < mn) mn = fv;
-                    if (fv > mx) mx = fv;
-                }
-                const span = mx - mn;
-                const sc_h = f32ToBf16(if (span > 0.0) span / 255.0 else 0.0);
-                const mn_h = f32ToBf16(mn);
-                s_bf16[r * k_groups + g] = sc_h;
-                b_bf16[r * k_groups + g] = mn_h;
-                const sc_f = bf16ToF32(sc_h);
-                const mn_f = bf16ToF32(mn_h);
-                const inv_sc: f32 = if (sc_f > 0.0) 1.0 / sc_f else 0.0;
-                for (0..64) |ci| {
-                    var q_f = @round((bf16ToF32(grp[ci]) - mn_f) * inv_sc);
-                    if (q_f < 0.0) q_f = 0.0;
-                    if (q_f > 255.0) q_f = 255.0;
-                    dst_row[g * 64 + ci] = @intFromFloat(q_f);
-                }
-            }
-        }
-        return .{ .mode = .q8, .k = @intCast(k), .n = @intCast(n), .w = bw, .scales = bs, .biases = bb };
-    }
-    const k_words = k / 8;
-    var bw = try rt.allocBuf(n * k_words * @sizeOf(u32), false);
-    errdefer rt.freeBuf(&bw);
-    var bs = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
-    errdefer rt.freeBuf(&bs);
-    var bb = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
-    errdefer rt.freeBuf(&bb);
-
-    const w_u32 = bw.asSlice(u32);
-    const s_bf16 = bs.asSlice(u16);
-    const b_bf16 = bb.asSlice(u16);
-
-    for (0..n) |r| {
-        const row = raw[r * k .. (r + 1) * k];
-        for (0..k_groups) |g| {
-            const grp = row[g * 64 .. (g + 1) * 64];
-            var mn: f32 = std.math.inf(f32);
-            var mx: f32 = -std.math.inf(f32);
-            for (grp) |hv| {
-                const fv = bf16ToF32(hv);
-                if (fv < mn) mn = fv;
-                if (fv > mx) mx = fv;
-            }
-            const span = mx - mn;
-            const sc_h = f32ToBf16(if (span > 0.0) span / 15.0 else 0.0);
-            const mn_h = f32ToBf16(mn);
-            s_bf16[r * k_groups + g] = sc_h;
-            b_bf16[r * k_groups + g] = mn_h;
-            const sc_f = bf16ToF32(sc_h);
-            const mn_f = bf16ToF32(mn_h);
-            const inv_sc: f32 = if (sc_f > 0.0) 1.0 / sc_f else 0.0;
-            for (0..8) |wi| {
-                var packed_w: u32 = 0;
-                for (0..8) |nib| {
-                    const fv = bf16ToF32(grp[wi * 8 + nib]);
-                    var q_f = @round((fv - mn_f) * inv_sc);
-                    if (q_f < 0.0) q_f = 0.0;
-                    if (q_f > 15.0) q_f = 15.0;
-                    packed_w |= (@as(u32, @intFromFloat(q_f)) << @intCast(nib * 4));
-                }
-                w_u32[r * k_words + g * 8 + wi] = packed_w;
-            }
-        }
-    }
-    return .{ .mode = .q4, .k = @intCast(k), .n = @intCast(n), .w = bw, .scales = bs, .biases = bb };
+    const packed_bufs = try nw.packBf16ToAffineMetal(rt, raw, n, k, if (mode == .q8) 8 else 4);
+    return .{ .mode = mode, .k = @intCast(k), .n = @intCast(n), .w = packed_bufs.w, .scales = packed_bufs.scales, .biases = packed_bufs.biases };
 }
 
 fn loadLinear(allocator: std.mem.Allocator, rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8, mode: WeightMode) !OwnedLin {

@@ -22,7 +22,6 @@ const sf = @import("../../native_loader/safetensors.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
 const graph_mod = @import("graph_engine.zig");
 const spec_mod = @import("native_speculative.zig");
-const prefix_mod = @import("prefix_store.zig");
 const adapter_mod = @import("native_adapter.zig");
 
 pub const GenericNativeRunner = struct {
@@ -30,7 +29,6 @@ pub const GenericNativeRunner = struct {
     rt: rt_mod.MetalRuntime,
     engine: *graph_mod.DmlxGraphEngine,
     spec: spec_mod.NativeSpecPlanner,
-    prefix: prefix_mod.PrefixStore(8),
     vocab_size: usize,
 
     pub fn init(
@@ -61,20 +59,15 @@ pub const GenericNativeRunner = struct {
             .rt = rt,
             .engine = undefined,
             .spec = spec_mod.NativeSpecPlanner.init(allocator, 7),
-            .prefix = prefix_mod.PrefixStore(8).initDefault(),
             .vocab_size = recipe.vocab_size,
         };
-        errdefer {
-            self.prefix.deinit(allocator);
-            self.spec.deinit();
-        }
+        errdefer self.spec.deinit();
         self.engine = try graph_mod.DmlxGraphEngine.initFromStore(allocator, &self.rt, recipe, store, &pool);
         return self;
     }
 
     pub fn deinit(self: *GenericNativeRunner) void {
         self.engine.deinit();
-        self.prefix.deinit(self.allocator);
         self.spec.deinit();
         self.rt.deinit();
         self.allocator.destroy(self);
@@ -185,20 +178,6 @@ pub const GenericNativeRunner = struct {
         }
         runner.spec.setMaxNodes(@min(depth, 15));
         return true;
-    }
-
-    pub fn intoVTable(
-        allocator: std.mem.Allocator,
-        model_path: []const u8,
-        recipe: graph_mod.ModelRecipe,
-        stop_tokens: []const u32,
-    ) !generation.ModelVTable {
-        const runner = try GenericNativeRunner.init(allocator, model_path, recipe);
-        errdefer runner.deinit();
-        return intoVTableWithRunner(allocator, model_path, runner, recipe, .{
-            .stop_tokens = stop_tokens,
-            .tool_protocol = .standard_xml,
-        });
     }
 
     pub fn intoVTableWithRunner(
@@ -345,7 +324,12 @@ test "GenericNativeRunner executes Dual-SAM speculative step with exact greedy p
     };
 
     const stop = [_]u32{0};
-    var vt = try GenericNativeRunner.intoVTable(alloc, tmp_path, recipe, &stop);
+    const runner = try GenericNativeRunner.init(alloc, tmp_path, recipe);
+    errdefer runner.deinit();
+    var vt = try GenericNativeRunner.intoVTableWithRunner(alloc, tmp_path, runner, recipe, .{
+        .stop_tokens = &stop,
+        .tool_protocol = .standard_xml,
+    });
     defer vt.deinit(vt.ptr, alloc);
 
     const ops = vt.native_decode.?;

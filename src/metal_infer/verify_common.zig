@@ -86,6 +86,53 @@ pub const Q4Buf = struct {
     }
 };
 
+pub const LinearBuf = struct {
+    w: BufSlice = .{},
+    scales: BufSlice = .{},
+    biases: BufSlice = .{},
+    k: i32 = 0,
+    n: i32 = 0,
+    group_size: i32 = 64,
+    weight_kind: i32 = 0,
+
+    pub fn deinit(self: *LinearBuf) void {
+        self.w.deinit();
+        self.scales.deinit();
+        self.biases.deinit();
+    }
+};
+
+/// Build per-node positions, tree depths, and ancestor bitmasks for speculative
+/// tree verification (`L <= 32`). Returns `true` if the layout branches or has
+/// non-sequential parents.
+pub fn buildTreeMeta(
+    parents: ?[*]const i32,
+    L: i32,
+    start_pos: i32,
+    out_pos: [*]i32,
+    out_depths: [*]i32,
+    out_masks: [*]u32,
+) bool {
+    var is_tree = false;
+    const lu: usize = @intCast(L);
+    for (0..lu) |i| {
+        const ii: i32 = @intCast(i);
+        const p: i32 = if (parents) |ps| ps[i] else (ii - 1);
+        if (i == 0 or p < 0 or p >= ii) {
+            out_depths[i] = 0;
+            out_masks[i] = @as(u32, 1) << @intCast(i);
+            if (i > 0) is_tree = true;
+        } else {
+            if (p != ii - 1) is_tree = true;
+            const pu: usize = @intCast(p);
+            out_depths[i] = out_depths[pu] + 1;
+            out_masks[i] = out_masks[pu] | (@as(u32, 1) << @intCast(i));
+        }
+        out_pos[i] = start_pos + out_depths[i];
+    }
+    return is_tree;
+}
+
 pub const ResidencyList = struct {
     items: std.ArrayListUnmanaged(?*anyopaque) = .empty,
 
@@ -192,13 +239,6 @@ pub inline fn f32ToBf16(v: f32) u16 {
 
 pub inline fn bf16ToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
-}
-
-pub fn envFlag(name: [*:0]const u8, default_val: bool) bool {
-    const raw = std.c.getenv(name) orelse return default_val;
-    const s = std.mem.span(raw);
-    if (s.len == 0) return default_val;
-    return !(s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N');
 }
 
 pub fn envInt(name: [*:0]const u8, default_val: i32) i32 {

@@ -21,53 +21,100 @@ pub const Sampler = *const fn (
     temperature: f32,
 ) anyerror!u32;
 
-/// Greedy sampling: always pick the highest logit.
-pub fn greedy(logits: HostTensor, allocator: std.mem.Allocator, temperature: f32) !u32 {
-    _ = allocator;
-    _ = temperature;
-
-    const data = try logits.dataPtr(f32);
-    const vocab_size = logits.size();
-
+/// Argmax over a raw f32 logits slice (zero allocations).
+pub fn argmaxSlice(logits: []const f32) u32 {
     var max_idx: usize = 0;
     var max_val: f32 = -std.math.inf(f32);
-    for (0..vocab_size) |i| {
-        if (data[i] > max_val) {
-            max_val = data[i];
+    for (logits, 0..) |v, i| {
+        if (v > max_val) {
+            max_val = v;
             max_idx = i;
         }
     }
     return @intCast(max_idx);
 }
 
+/// Zero-allocation stack top-k/top-p sampler over raw f32 logits (`k <= 256`).
+pub fn sampleFastF32(logits: []const f32, temperature: f32, top_k_raw: usize, top_p: f32, rand: std.Random) u32 {
+    if (temperature <= 0.0) return argmaxSlice(logits);
+    const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
+    const k_lim: usize = @min(logits.len, if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64);
+    if (k_lim == 0) return 0;
+
+    var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
+    var top_ids: [256]u32 = .{0} ** 256;
+    var min_val: f32 = -std.math.inf(f32);
+    var min_idx: usize = 0;
+
+    for (logits, 0..) |v, idx| {
+        if (v > min_val) {
+            top_vals[min_idx] = v;
+            top_ids[min_idx] = @intCast(idx);
+            min_val = top_vals[0];
+            min_idx = 0;
+            for (1..k_lim) |j| {
+                if (top_vals[j] < min_val) {
+                    min_val = top_vals[j];
+                    min_idx = j;
+                }
+            }
+        }
+    }
+
+    for (1..k_lim) |i| {
+        const key_v = top_vals[i];
+        const key_id = top_ids[i];
+        var j = i;
+        while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
+            top_vals[j] = top_vals[j - 1];
+            top_ids[j] = top_ids[j - 1];
+        }
+        top_vals[j] = key_v;
+        top_ids[j] = key_id;
+    }
+
+    const max_v = top_vals[0];
+    var probs: [256]f32 = undefined;
+    var sum: f32 = 0.0;
+    for (0..k_lim) |i| {
+        const p = @exp((top_vals[i] - max_v) * inv_t);
+        probs[i] = p;
+        sum += p;
+    }
+    if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
+
+    var eff_len: usize = k_lim;
+    if (top_p > 0.0 and top_p < 1.0) {
+        var cum: f32 = 0.0;
+        for (0..k_lim) |i| {
+            cum += probs[i] / sum;
+            if (cum >= top_p) {
+                eff_len = i + 1;
+                break;
+            }
+        }
+    }
+
+    var eff_sum: f32 = 0.0;
+    for (0..eff_len) |i| eff_sum += probs[i];
+    var r = rand.float(f32) * eff_sum;
+    for (0..eff_len) |i| {
+        r -= probs[i];
+        if (r <= 0.0) return top_ids[i];
+    }
+    return top_ids[eff_len - 1];
+}
+
+/// Greedy sampling: always pick the highest logit.
+pub fn greedy(logits: HostTensor, allocator: std.mem.Allocator, temperature: f32) !u32 {
+    _ = allocator;
+    _ = temperature;
+    return argmaxSlice(try logits.dataSlice(f32));
+}
+
 /// Temperature scaling + sample.
 pub fn temperatureSample(logits: HostTensor, allocator: std.mem.Allocator, temperature: f32, rand: std.Random) !u32 {
-    if (temperature <= 0.0) {
-        return greedy(logits, allocator, temperature);
-    }
-
-    const data = try logits.dataPtr(f32);
-    const vocab_size = logits.size();
-
-    // Apply temperature and compute softmax
-    var probs = try allocator.alloc(f32, vocab_size);
-    defer allocator.free(probs);
-
-    var max_logit: f32 = data[0];
-    for (1..vocab_size) |i| {
-        if (data[i] > max_logit) max_logit = data[i];
-    }
-
-    var sum_exp: f32 = 0;
-    for (0..vocab_size) |i| {
-        probs[i] = @exp((data[i] - max_logit) / temperature);
-        sum_exp += probs[i];
-    }
-    for (0..vocab_size) |i| {
-        probs[i] /= sum_exp;
-    }
-
-    return sampleFromProbs(probs, vocab_size, rand);
+    return temperatureSampleSlice(try logits.dataSlice(f32), allocator, temperature, rand);
 }
 
 /// Top-K sampling: keep only k highest-probability tokens, then sample.
@@ -196,40 +243,7 @@ fn topKTopPSample(
     rand: std.Random,
     want_support: bool,
 ) !SampleResult {
-    if (temperature <= 0.0) {
-        return .{ .token = try greedy(logits, allocator, temperature), .logprob = 0.0 };
-    }
-
-    const data = try logits.dataPtr(f32);
-    const vocab_size = logits.size();
-
-    const k_actual = @min(k, vocab_size);
-    if (k_actual == 0) return .{ .token = try greedy(logits, allocator, temperature), .logprob = 0.0 };
-
-    // Single streaming pass over the raw logits keeping the k highest scores
-    // in a small sorted array. The previous form materialized a ScoredToken
-    // per vocab entry (~3 MB of writes per call at 248k vocab, paid per
-    // drafted token in the MTP loop).
-    var top = try allocator.alloc(ScoredToken, k_actual);
-    defer allocator.free(top);
-    var top_len: usize = 0;
-    for (0..vocab_size) |i| {
-        const s = data[i] / temperature;
-        // Skip NaN scores so NaN logits don't rank first (greedy's `>`
-        // comparisons never select a NaN either).
-        if (std.math.isNan(s)) continue;
-        if (top_len == k_actual and s < top[top_len - 1].score) continue;
-        var pos: usize = 0;
-        while (pos < top_len and top[pos].score >= s) : (pos += 1) {}
-        if (pos >= k_actual) continue;
-        if (top_len < k_actual) top_len += 1;
-        var j = top_len - 1;
-        while (j > pos) : (j -= 1) top[j] = top[j - 1];
-        top[pos] = .{ .token = @intCast(i), .score = s };
-    }
-
-    if (top_len == 0) return .{ .token = 0, .logprob = 0.0 };
-    return sampleSorted(top[0..top_len], p, allocator, rand, want_support);
+    return topKTopPSampleSlice(try logits.dataSlice(f32), allocator, temperature, k, p, rand, want_support);
 }
 
 /// Softmax over `top` (descending scores), keep the top-p nucleus, sample.
@@ -467,19 +481,22 @@ pub const SamplerConfig = struct {
     }
 
     pub fn sample(self: *SamplerConfig, logits_in: HostTensor, allocator: std.mem.Allocator) !SampleResult {
-        const masked: ?HostTensor = if (self.token_mask) |mask| try applyTokenMask(logits_in, mask, allocator) else null;
-        defer if (masked) |m| m.deinit();
-        const logits = masked orelse logits_in;
-        // Apply repetition penalty if enabled
-        var penalized_logits = logits;
-        var owned_penalty_array = false;
-        defer if (owned_penalty_array) penalized_logits.deinit();
+        return self.sampleSlice(try logits_in.dataSlice(f32), allocator);
+    }
 
+    /// Sample directly from a raw f32 logits slice without wrapping in HostTensor.
+    pub fn sampleSlice(self: *SamplerConfig, data_in: []const f32, allocator: std.mem.Allocator) !SampleResult {
+        const masked: ?[]f32 = if (self.token_mask) |mask| try applyTokenMaskSlice(data_in, mask, allocator) else null;
+        defer if (masked) |m| allocator.free(m);
+        var data: []const f32 = masked orelse data_in;
+
+        var penalized_buf: ?[]f32 = null;
+        defer if (penalized_buf) |p| allocator.free(p);
         if (self.repetition_penalty > 1.0) {
             if (self.context_tokens) |ctx_tokens| {
                 if (ctx_tokens.len > 0) {
-                    penalized_logits = try applyRepetitionPenalty(logits, ctx_tokens, self.repetition_penalty, allocator);
-                    owned_penalty_array = true;
+                    penalized_buf = try applyRepetitionPenaltySlice(data, ctx_tokens, self.repetition_penalty, allocator);
+                    data = penalized_buf.?;
                 }
             }
         }
@@ -487,32 +504,78 @@ pub const SamplerConfig = struct {
         var support: ?SparseDraftSupport = null;
         errdefer if (support) |*value| value.deinit(allocator);
         const token: u32 = if (self.temperature <= 0.0)
-            try greedy(penalized_logits, allocator, self.temperature)
-        else if (self.top_p >= 1.0 and self.top_k >= penalized_logits.size())
-            try temperatureSample(penalized_logits, allocator, self.temperature, self.prng.random())
+            argmaxSlice(data)
+        else if (self.top_p >= 1.0 and self.top_k >= data.len)
+            try temperatureSampleSlice(data, allocator, self.temperature, self.prng.random())
         else blk: {
-            const result = try topKTopPSample(penalized_logits, allocator, self.temperature, self.top_k, self.top_p, self.prng.random(), self.want_support);
+            const result = try topKTopPSampleSlice(data, allocator, self.temperature, self.top_k, self.top_p, self.prng.random(), self.want_support);
             support = result.support;
             break :blk result.token;
         };
 
-        // The softmax-normalizing full-vocab pass costs ~248k exp() per call;
-        // nobody consumes SampleResult.logprob unless the request opted into
-        // logprobs, so only pay it then.
         const logprob: f32 = if (self.want_logprob)
-            try computeLogprob(penalized_logits, token, allocator)
+            computeLogprobSlice(data, token)
         else
             0.0;
         return SampleResult{ .token = token, .logprob = logprob, .support = support };
     }
 };
 
-/// Copy of `logits` with every token outside `mask` set to -inf.
-fn applyTokenMask(logits: HostTensor, mask: []const u64, allocator: std.mem.Allocator) !HostTensor {
-    const data = try logits.dataPtr(f32);
-    const vocab_size = logits.size();
-    const out = try allocator.alloc(f32, vocab_size);
-    defer allocator.free(out);
+fn temperatureSampleSlice(data: []const f32, allocator: std.mem.Allocator, temperature: f32, rand: std.Random) !u32 {
+    if (temperature <= 0.0) return argmaxSlice(data);
+    const vocab_size = data.len;
+    const probs = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(probs);
+
+    var max_logit: f32 = data[0];
+    for (data[1..]) |v| {
+        if (v > max_logit) max_logit = v;
+    }
+    var sum_exp: f32 = 0;
+    for (data, 0..) |v, i| {
+        probs[i] = @exp((v - max_logit) / temperature);
+        sum_exp += probs[i];
+    }
+    for (probs) |*p| p.* /= sum_exp;
+    return sampleFromProbs(probs, vocab_size, rand);
+}
+
+fn topKTopPSampleSlice(
+    data: []const f32,
+    allocator: std.mem.Allocator,
+    temperature: f32,
+    k: usize,
+    p: f32,
+    rand: std.Random,
+    want_support: bool,
+) !SampleResult {
+    if (temperature <= 0.0) return .{ .token = argmaxSlice(data), .logprob = 0.0 };
+    const k_actual = @min(k, data.len);
+    if (k_actual == 0) return .{ .token = argmaxSlice(data), .logprob = 0.0 };
+
+    const top = try allocator.alloc(ScoredToken, k_actual);
+    defer allocator.free(top);
+    var top_len: usize = 0;
+    const inv_t = 1.0 / temperature;
+    for (data, 0..) |v, i| {
+        const s = v * inv_t;
+        if (std.math.isNan(s)) continue;
+        if (top_len == k_actual and s < top[top_len - 1].score) continue;
+        var pos: usize = 0;
+        while (pos < top_len and top[pos].score >= s) : (pos += 1) {}
+        if (pos >= k_actual) continue;
+        if (top_len < k_actual) top_len += 1;
+        var j = top_len - 1;
+        while (j > pos) : (j -= 1) top[j] = top[j - 1];
+        top[pos] = .{ .token = @intCast(i), .score = s };
+    }
+    if (top_len == 0) return .{ .token = 0, .logprob = 0.0 };
+    return sampleSorted(top[0..top_len], p, allocator, rand, want_support);
+}
+
+fn applyTokenMaskSlice(data: []const f32, mask: []const u64, allocator: std.mem.Allocator) ![]f32 {
+    const out = try allocator.alloc(f32, data.len);
+    errdefer allocator.free(out);
     var any = false;
     for (out, 0..) |*o, i| {
         const allowed = i >> 6 < mask.len and (mask[i >> 6] >> @intCast(i & 63)) & 1 != 0;
@@ -520,64 +583,39 @@ fn applyTokenMask(logits: HostTensor, mask: []const u64, allocator: std.mem.Allo
         any = any or allowed;
     }
     if (!any) return error.NoAllowedToken;
-    return HostTensor.fromData(allocator, f32, out, &[_]i32{@intCast(vocab_size)});
+    return out;
 }
-/// Apply repetition penalty to logits for tokens that appear in context.
-/// For each token in context_tokens, if its logit is positive, divide by penalty;
-/// if negative, multiply by penalty. This reduces the probability of repeated tokens.
-fn applyRepetitionPenalty(logits: HostTensor, context_tokens: []const u32, penalty: f32, allocator: std.mem.Allocator) !HostTensor {
-    const data = try logits.dataPtr(f32);
-    const vocab_size = logits.size();
 
-    var penalized = try allocator.alloc(f32, vocab_size);
-    defer allocator.free(penalized);
-
-    // Copy original logits
-    @memcpy(penalized, data[0..vocab_size]);
-
-    // Apply penalty once per unique token in context (avoid penalty^count blow-up).
+fn applyRepetitionPenaltySlice(data: []const f32, context_tokens: []const u32, penalty: f32, allocator: std.mem.Allocator) ![]f32 {
+    const penalized = try allocator.dupe(f32, data);
+    errdefer allocator.free(penalized);
     var seen = std.AutoHashMap(u32, void).init(allocator);
     defer seen.deinit();
     for (context_tokens) |tok| {
-        if (tok < vocab_size) {
+        if (tok < penalized.len) {
             const gop = try seen.getOrPut(tok);
             if (!gop.found_existing) {
-                if (penalized[tok] > 0) {
-                    penalized[tok] /= penalty;
-                } else {
-                    penalized[tok] *= penalty;
-                }
+                if (penalized[tok] > 0) penalized[tok] /= penalty else penalized[tok] *= penalty;
             }
         }
     }
-
-    return HostTensor.fromData(allocator, f32, penalized, &[_]i32{@intCast(vocab_size)});
+    return penalized;
 }
 
-/// Compute the log-probability of a specific token given logits.
-fn computeLogprob(logits: HostTensor, target_token: u32, allocator: std.mem.Allocator) !f32 {
-    _ = allocator;
-    const data = try logits.dataPtr(f32);
-    const vocab_size = logits.size();
-    if (vocab_size == 0 or target_token >= vocab_size) return -std.math.inf(f32);
+fn computeLogprobSlice(data: []const f32, target_token: u32) f32 {
+    if (data.len == 0 or target_token >= data.len) return -std.math.inf(f32);
     if (std.math.isNan(data[target_token])) return -std.math.inf(f32);
-
     var max_logit: f32 = -std.math.inf(f32);
-    for (0..vocab_size) |i| {
-        const v = data[i];
+    for (data) |v| {
         if (!std.math.isNan(v) and v > max_logit) max_logit = v;
     }
     if (!std.math.isFinite(max_logit)) return -std.math.inf(f32);
-
     var sum_exp: f32 = 0;
-    for (0..vocab_size) |i| {
-        const v = data[i];
+    for (data) |v| {
         if (!std.math.isNan(v)) sum_exp += @exp(v - max_logit);
     }
     if (!std.math.isFinite(sum_exp) or sum_exp <= 0) return -std.math.inf(f32);
-
-    const log_sum_exp = max_logit + @log(sum_exp);
-    return data[target_token] - log_sum_exp;
+    return data[target_token] - (max_logit + @log(sum_exp));
 }
 
 /// Extract the top-K tokens and their log-probabilities from logits in O(N * K).

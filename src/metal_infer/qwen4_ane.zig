@@ -33,6 +33,7 @@ const Q4_ANE_SH_INTER: u32 = sh_inter;
 const Q4_ANE_MAX_ROWS: u32 = max_rows;
 const Q4_ANE_INFLIGHT: usize = 64;
 const QOS_USER_INITIATED: u32 = 25;
+const SH_SCALES_PER_LAYER: usize = Q4_ANE_SH_GU + Q4_ANE_HIDDEN;
 
 pub const Qwen38TensorView = verify.Qwen38TensorView;
 pub const Qwen38Q4View = verify.Qwen38Q4View;
@@ -53,42 +54,6 @@ const Q4PackParams = extern struct {
     pad: u32,
 };
 
-const InflightGate = struct {
-    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    active: usize = 0,
-    max: usize = Q4_ANE_INFLIGHT,
-
-    fn acquire(self: *InflightGate) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        while (self.active >= self.max) {
-            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
-        }
-        self.active += 1;
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-    }
-
-    fn release(self: *InflightGate) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        if (self.active > 0) self.active -= 1;
-        _ = std.c.pthread_cond_broadcast(&self.cv);
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-    }
-
-    fn drain(self: *InflightGate) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        while (self.active > 0) {
-            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
-        }
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-    }
-
-    fn deinit(self: *InflightGate) void {
-        _ = std.c.pthread_cond_destroy(&self.cv);
-        _ = std.c.pthread_mutex_destroy(&self.mu);
-    }
-};
-
 fn selectBucketIndex(function_rows: []const u32, rows: u32) usize {
     var f: usize = 0;
     while (f + 1 < function_rows.len and function_rows[f] < rows) : (f += 1) {}
@@ -99,17 +64,8 @@ fn selectBucketRows(function_rows: []const u32, rows: u32) u32 {
     return function_rows[selectBucketIndex(function_rows, rows)];
 }
 
-fn encodeBarrier(order_event: ?*anyopaque, order_value: *u64, cb: ?*anyopaque) void {
-    order_value.* += 1;
-    mtl.dmlx_mtl_cmdbuf_signal_event(cb, order_event, order_value.*);
-    mtl.dmlx_mtl_cmdbuf_wait_event(cb, order_event, order_value.*);
-}
-
-// ----------------------------------------------------------------------------
-// Qwen4Ane: generic resident ANE W8A8 projection ([out_dim, in_dim])
-// ----------------------------------------------------------------------------
-
-pub const Qwen4Ane = struct {
+/// Shared Metal + ANE runtime core embedded by both `Qwen4Ane` and `Qwen4AneSh`.
+const AneCore = struct {
     dev: ?*anyopaque = null,
     pso_scales: ?*anyopaque = null,
     pso_stage: ?*anyopaque = null,
@@ -119,20 +75,12 @@ pub const Qwen4Ane = struct {
     model: ?*ane_c.DmlxAneModelHandle = null,
     procs: [8]?*ane_c.DmlxAneProcHandle = .{null} ** 8,
 
-    proc_prefix: [32]u8 = .{0} ** 32,
-    proc_prefix_len: usize = 0,
     n_funcs: u32 = 0,
     function_rows: [8]u32 = .{0} ** 8,
-
     n_layers: usize = 0,
-    in_dim: u32 = 0,
-    out_dim: u32 = 0,
-    layer_n: []u32 = &.{},
     weights: []?*anyopaque = &.{},
     offsets: []usize = &.{},
 
-    w: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
-    sw: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
     x: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
     tx: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
     y: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
@@ -141,76 +89,261 @@ pub const Qwen4Ane = struct {
     value: [2]u64 = .{ 0, 0 },
     order: ?*anyopaque = null,
     order_value: u64 = 0,
-    gate: InflightGate = .{},
+    gate: ane.InflightGate = .{ .max = Q4_ANE_INFLIGHT },
     failed: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
 
     fn onComplete(ctx: ?*anyopaque, success: i32) callconv(.c) void {
-        const s: *Qwen4Ane = @ptrCast(@alignCast(ctx orelse return));
-        if (success == 0) s.failed.store(1, .release);
-        s.gate.release();
+        const c: *AneCore = @ptrCast(@alignCast(ctx orelse return));
+        if (success == 0) c.failed.store(1, .release);
+        c.gate.release();
     }
 
+    fn initMetal(c: *AneCore, tag: [*:0]const u8, need_f16_pack: bool) bool {
+        c.dev = mtl.dmlx_mtl_create_default_device() orelse return false;
+        const lib = shim.compileLibrary(c.dev.?, shaders.dmlx_shader_qwen4_ane(), false, true, 0, 0, tag) orelse return false;
+        defer mtl.dmlx_mtl_release(lib);
+        c.pso_scales = shim.makePso(c.dev.?, lib, "q4_ane_scales_gen", tag);
+        c.pso_stage = shim.makePso(c.dev.?, lib, "q4_ane_stage_gen", tag);
+        c.pso_pack = shim.makePso(c.dev.?, lib, "q4_ane_pack_gen", tag);
+        if (need_f16_pack) c.pso_pack_f16 = shim.makePso(c.dev.?, lib, "q4_ane_pack_gen_f16", tag);
+        if (c.pso_scales == null or c.pso_stage == null or c.pso_pack == null) return false;
+        if (need_f16_pack and c.pso_pack_f16 == null) return false;
+        return true;
+    }
+
+    fn allocWeightTables(c: *AneCore, count: usize) bool {
+        const alloc = std.heap.c_allocator;
+        c.weights = alloc.alloc(?*anyopaque, count) catch return false;
+        @memset(c.weights, null);
+        c.offsets = alloc.alloc(usize, count) catch return false;
+        @memset(c.offsets, 0);
+        return true;
+    }
+
+    fn wrapTensor(c: *AneCore, idx: usize, tv: verify.Qwen38TensorView) bool {
+        var off: usize = 0;
+        const b = mtl.dmlx_mtl_wrap_nocopy(c.dev, tv.ptr, tv.nbytes, &off) orelse return false;
+        c.weights[idx] = b;
+        c.offsets[idx] = off;
+        return true;
+    }
+
+    fn initIoAndEvents(c: *AneCore, x_dim: u32, y_dim: u32) bool {
+        for (0..2) |i| {
+            if (ane_c.dmlx_ane_shim_make_surface(c.dev, x_dim, Q4_ANE_MAX_ROWS, 1, &c.x[i]) != 0) return false;
+            if (ane_c.dmlx_ane_shim_make_surface(c.dev, 1, Q4_ANE_MAX_ROWS, 0, &c.tx[i]) != 0) return false;
+            if (ane_c.dmlx_ane_shim_make_surface(c.dev, y_dim, Q4_ANE_MAX_ROWS, 0, &c.y[i]) != 0) return false;
+            c.event[i] = mtl.dmlx_mtl_shared_event_create(c.dev) orelse return false;
+        }
+        c.order = mtl.dmlx_mtl_shared_event_create(c.dev) orelse return false;
+        return true;
+    }
+
+    fn loadModelAndProcs(
+        c: *AneCore,
+        cache_dir: [*:0]const u8,
+        tag: [*:0]const u8,
+        prefix_z: [*:0]const u8,
+        mil: [*]const u8,
+        mil_len: usize,
+        input_names: []const [*:0]const u8,
+    ) bool {
+        c.model = ane_c.dmlx_ane_shim_compile_load(cache_dir, tag, mil, mil_len, null, 0, QOS_USER_INITIATED) orelse return false;
+        if (ane_c.dmlx_ane_shim_discover_procedures(c.model.?, prefix_z, 8, &c.function_rows, &c.n_funcs) != 0) return false;
+        const prefix_slice = std.mem.span(prefix_z);
+        for (0..c.n_funcs) |f| {
+            var pbuf: [64]u8 = undefined;
+            const pname = std.fmt.bufPrintZ(&pbuf, "{s}_{d}", .{ prefix_slice, c.function_rows[f] }) catch return false;
+            c.procs[f] = ane_c.dmlx_ane_shim_resolve_procedure(c.model.?, pname.ptr, input_names.ptr, @intCast(input_names.len)) orelse return false;
+        }
+        return true;
+    }
+
+    fn encodeScaleRow(c: *const AneCore, enc: *anyopaque, w_base: usize, scale_off: usize, k_dim: u32, n_rows: u32) void {
+        mtl.dmlx_mtl_enc_set_buf(enc, c.weights[w_base], c.offsets[w_base], 0);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.weights[w_base + 1], c.offsets[w_base + 1], 1);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.weights[w_base + 2], c.offsets[w_base + 2], 2);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.row_scales, scale_off, 3);
+        mtl.dmlx_mtl_enc_set_bytes(enc, &k_dim, @sizeOf(u32), 4);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, n_rows, 1, 1, 256, 1, 1);
+    }
+
+    fn encodeStageMatrix(
+        c: *const AneCore,
+        enc: *anyopaque,
+        w_base: usize,
+        scale_off: usize,
+        w_surf: ane_c.DmlxAneSurfaceHandle,
+        s_surf: ane_c.DmlxAneSurfaceHandle,
+        in_dim: u32,
+        valid_rows: u32,
+        n_rows: u32,
+    ) void {
+        const p = Q4StageParams{
+            .wq_stride = in_dim / 8,
+            .sb_stride = in_dim / 64,
+            .out_stride = w_surf.stride,
+            .scale_stride = s_surf.stride / 2,
+            .valid_rows = valid_rows,
+            .pad = in_dim,
+        };
+        mtl.dmlx_mtl_enc_set_buf(enc, c.weights[w_base], c.offsets[w_base], 0);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.weights[w_base + 1], c.offsets[w_base + 1], 1);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.weights[w_base + 2], c.offsets[w_base + 2], 2);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.row_scales, scale_off, 3);
+        mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(Q4StageParams), 4);
+        mtl.dmlx_mtl_enc_set_buf(enc, s_surf.mtl_buf, 0, 5);
+        mtl.dmlx_mtl_enc_set_buf(enc, w_surf.mtl_buf, 0, 6);
+        mtl.dmlx_mtl_enc_set_bytes(enc, &n_rows, @sizeOf(u32), 7);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, (n_rows + 7) / 8, (in_dim + 511) / 512, 1, 256, 1, 1);
+    }
+
+    fn packBuf(c: *AneCore, half_in: c_int, xb: ?*anyopaque, xo: usize, rows_in: c_int, cb: ?*anyopaque, pso: ?*anyopaque, pad_dim: u32) c_int {
+        if (half_in < 0 or half_in > 1 or rows_in <= 0 or @as(u32, @intCast(rows_in)) > Q4_ANE_MAX_ROWS or cb == null or xb == null or pso == null) {
+            return -1;
+        }
+        const half: usize = @intCast(half_in);
+        const rows: u32 = @intCast(rows_in);
+        c.order_value += 1;
+        mtl.dmlx_mtl_cmdbuf_signal_event(cb, c.order, c.order_value);
+        mtl.dmlx_mtl_cmdbuf_wait_event(cb, c.order, c.order_value);
+        const fn_rows = selectBucketRows(c.function_rows[0..c.n_funcs], rows);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
+        defer mtl.dmlx_mtl_release(enc);
+        const p = Q4PackParams{
+            .rows = fn_rows,
+            .valid = rows,
+            .x_stride = c.x[half].stride,
+            .pad = pad_dim,
+        };
+        mtl.dmlx_mtl_enc_set_pso(enc, pso);
+        mtl.dmlx_mtl_enc_set_buf(enc, xb, xo, 0);
+        mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(Q4PackParams), 1);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.x[half].mtl_buf, 0, 2);
+        mtl.dmlx_mtl_enc_set_buf(enc, c.tx[half].mtl_buf, 0, 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, fn_rows / 32, 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_cmdbuf_signal_event(cb, c.event[half], c.value[half] + 1);
+        return 0;
+    }
+
+    fn queueEval(c: *AneCore, half: usize, rows: u32, inputs: []const ane_c.DmlxAneSurfaceHandle) c_int {
+        if (c.failed.load(.acquire) != 0) return -1;
+        const f = selectBucketIndex(c.function_rows[0..c.n_funcs], rows);
+        const proc = c.procs[f] orelse return -1;
+        const base = c.value[half];
+        c.value[half] = base + 2;
+        c.gate.acquire();
+        const rc = ane_c.dmlx_ane_shim_eval_proc_async_events(
+            proc,
+            inputs.ptr,
+            @intCast(inputs.len),
+            &c.y[half],
+            c.event[half],
+            base + 1,
+            base + 2,
+            10,
+            QOS_USER_INITIATED,
+            &AneCore.onComplete,
+            c,
+        );
+        return if (rc == 0) 0 else -1;
+    }
+
+    fn encodeWait(c: *AneCore, half_in: c_int, cb: ?*anyopaque) c_int {
+        if (half_in < 0 or half_in > 1 or cb == null) return -1;
+        mtl.dmlx_mtl_cmdbuf_wait_event(cb, c.event[@intCast(half_in)], c.value[@intCast(half_in)]);
+        return 0;
+    }
+
+    fn outputBuf(c: *const AneCore, half_in: c_int) ?*anyopaque {
+        if (half_in < 0 or half_in > 1) return null;
+        return c.y[@intCast(half_in)].mtl_buf;
+    }
+
+    fn outputStride(c: *const AneCore, half_in: c_int) u32 {
+        if (half_in < 0 or half_in > 1) return 0;
+        return c.y[@intCast(half_in)].stride / 2;
+    }
+
+    fn deinit(c: *AneCore) void {
+        c.gate.drain();
+        for (&c.procs) |*p| {
+            if (p.*) |ph| {
+                ane_c.dmlx_ane_shim_free_procedure(ph);
+                p.* = null;
+            }
+        }
+        if (c.model) |m| ane_c.dmlx_ane_shim_destroy(m, QOS_USER_INITIATED);
+        for (0..2) |i| {
+            ane_c.dmlx_ane_shim_free_surface(&c.x[i]);
+            ane_c.dmlx_ane_shim_free_surface(&c.tx[i]);
+            ane_c.dmlx_ane_shim_free_surface(&c.y[i]);
+            shim.release(&c.event[i]);
+        }
+        for (c.weights) |*wb| shim.release(wb);
+        const alloc = std.heap.c_allocator;
+        if (c.weights.len > 0) alloc.free(c.weights);
+        if (c.offsets.len > 0) alloc.free(c.offsets);
+        shim.release(&c.row_scales);
+        shim.release(&c.order);
+        shim.release(&c.pso_scales);
+        shim.release(&c.pso_stage);
+        shim.release(&c.pso_pack);
+        shim.release(&c.pso_pack_f16);
+        shim.release(&c.dev);
+        c.gate.deinit();
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Qwen4Ane: generic resident ANE W8A8 projection ([out_dim, in_dim])
+// ----------------------------------------------------------------------------
+
+pub const Qwen4Ane = struct {
+    core: AneCore = .{},
+    in_dim: u32 = 0,
+    out_dim: u32 = 0,
+    layer_n: []u32 = &.{},
+    w: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
+    sw: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
+
     fn computeRowScales(s: *Qwen4Ane) bool {
-        const bytes = s.n_layers * @as(usize, s.out_dim) * 2;
-        s.row_scales = mtl.dmlx_mtl_alloc_buf(s.dev, bytes, 0);
-        if (s.row_scales == null) return false;
-        if (mtl.dmlx_mtl_buf_contents(s.row_scales)) |p| {
+        const bytes = s.core.n_layers * @as(usize, s.out_dim) * 2;
+        s.core.row_scales = mtl.dmlx_mtl_alloc_buf(s.core.dev, bytes, 0) orelse return false;
+        if (mtl.dmlx_mtl_buf_contents(s.core.row_scales)) |p| {
             @memset(@as([*]u8, @ptrCast(p))[0..bytes], 0);
         }
-        const q = mtl.dmlx_mtl_create_queue(s.dev) orelse return false;
+        const q = mtl.dmlx_mtl_create_queue(s.core.dev) orelse return false;
         defer mtl.dmlx_mtl_release(q);
         const cb = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return false;
         defer mtl.dmlx_mtl_release(cb);
         const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return false;
         defer mtl.dmlx_mtl_release(enc);
-        mtl.dmlx_mtl_enc_set_pso(enc, s.pso_scales);
-        const k_dim: u32 = s.in_dim;
-        for (0..s.n_layers) |l| {
-            const base = l * 3;
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base], s.offsets[base], 0);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 1], s.offsets[base + 1], 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 2], s.offsets[base + 2], 2);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.row_scales, l * @as(usize, s.out_dim) * 2, 3);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &k_dim, @sizeOf(u32), 4);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, s.layer_n[l], 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_set_pso(enc, s.core.pso_scales);
+        for (0..s.core.n_layers) |l| {
+            s.core.encodeScaleRow(enc, l * 3, l * @as(usize, s.out_dim) * 2, s.in_dim, s.layer_n[l]);
         }
         mtl.dmlx_mtl_enc_end(enc);
         return mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_ane_scales") == 0;
     }
 
     fn destroy(s: *Qwen4Ane) void {
-        s.gate.drain();
-        for (&s.procs) |*p| {
-            if (p.*) |ph| {
-                ane_c.dmlx_ane_shim_free_procedure(ph);
-                p.* = null;
-            }
-        }
-        if (s.model) |m| ane_c.dmlx_ane_shim_destroy(m, QOS_USER_INITIATED);
+        s.core.gate.drain();
         for (0..2) |i| {
             ane_c.dmlx_ane_shim_free_surface(&s.w[i]);
             ane_c.dmlx_ane_shim_free_surface(&s.sw[i]);
-            ane_c.dmlx_ane_shim_free_surface(&s.x[i]);
-            ane_c.dmlx_ane_shim_free_surface(&s.tx[i]);
-            ane_c.dmlx_ane_shim_free_surface(&s.y[i]);
-            shim.release(&s.event[i]);
         }
-        for (s.weights) |*wb| shim.release(wb);
-        const alloc = std.heap.c_allocator;
-        if (s.weights.len > 0) alloc.free(s.weights);
-        if (s.offsets.len > 0) alloc.free(s.offsets);
-        if (s.layer_n.len > 0) alloc.free(s.layer_n);
-        shim.release(&s.row_scales);
-        shim.release(&s.order);
-        shim.release(&s.pso_scales);
-        shim.release(&s.pso_stage);
-        shim.release(&s.pso_pack);
-        shim.release(&s.pso_pack_f16);
-        shim.release(&s.dev);
-        s.gate.deinit();
-        alloc.destroy(s);
+        if (s.layer_n.len > 0) std.heap.c_allocator.free(s.layer_n);
+        s.core.deinit();
+        std.heap.c_allocator.destroy(s);
     }
 };
+
+fn errorFail(s: *Qwen4Ane) ?*Qwen4Ane {
+    s.destroy();
+    return null;
+}
 
 pub export fn qwen4_ane_create_dims(
     projs_opt: ?[*]const verify.Qwen38Q4View,
@@ -226,83 +359,43 @@ pub export fn qwen4_ane_create_dims(
     const mil = mil_opt orelse return null;
     if (n_layers_in <= 0 or in_dim_in == 0 or (in_dim_in % 64) != 0 or out_dim_in == 0 or mil_len == 0) return null;
     if (!ane.available()) return null;
-
     const prefix_slice = std.mem.span(prefix_z);
     if (prefix_slice.len == 0 or prefix_slice.len >= 32) return null;
 
     const alloc = std.heap.c_allocator;
     const s = alloc.create(Qwen4Ane) catch return null;
     s.* = .{
+        .core = .{ .n_layers = @intCast(n_layers_in) },
         .in_dim = in_dim_in,
         .out_dim = out_dim_in,
-        .n_layers = @intCast(n_layers_in),
     };
-    @memcpy(s.proc_prefix[0..prefix_slice.len], prefix_slice);
-    s.proc_prefix_len = prefix_slice.len;
 
-    s.dev = mtl.dmlx_mtl_create_default_device() orelse return errorFail(s);
-    const lib = shim.compileLibrary(s.dev.?, shaders.dmlx_shader_qwen4_ane(), false, true, 0, 0, "qwen4_ane") orelse
-        return errorFail(s);
-    defer mtl.dmlx_mtl_release(lib);
-
-    s.pso_scales = shim.makePso(s.dev.?, lib, "q4_ane_scales_gen", "qwen4_ane");
-    s.pso_stage = shim.makePso(s.dev.?, lib, "q4_ane_stage_gen", "qwen4_ane");
-    s.pso_pack = shim.makePso(s.dev.?, lib, "q4_ane_pack_gen", "qwen4_ane");
-    s.pso_pack_f16 = shim.makePso(s.dev.?, lib, "q4_ane_pack_gen_f16", "qwen4_ane");
-    if (s.pso_scales == null or s.pso_stage == null or s.pso_pack == null or s.pso_pack_f16 == null) {
-        return errorFail(s);
-    }
-
-    s.layer_n = alloc.alloc(u32, s.n_layers) catch return errorFail(s);
+    if (!s.core.initMetal("qwen4_ane", true)) return errorFail(s);
+    s.layer_n = alloc.alloc(u32, s.core.n_layers) catch return errorFail(s);
     @memset(s.layer_n, 0);
-    s.weights = alloc.alloc(?*anyopaque, s.n_layers * 3) catch return errorFail(s);
-    @memset(s.weights, null);
-    s.offsets = alloc.alloc(usize, s.n_layers * 3) catch return errorFail(s);
-    @memset(s.offsets, 0);
+    if (!s.core.allocWeightTables(s.core.n_layers * 3)) return errorFail(s);
 
-    for (0..s.n_layers) |l| {
+    for (0..s.core.n_layers) |l| {
         if (projs[l].k != @as(i32, @intCast(in_dim_in)) or projs[l].n <= 0 or projs[l].n > @as(i32, @intCast(out_dim_in))) {
             return errorFail(s);
         }
         s.layer_n[l] = @intCast(projs[l].n);
         const vs = [3]verify.Qwen38TensorView{ projs[l].w, projs[l].scales, projs[l].biases };
         for (0..3) |k| {
-            var off: usize = 0;
-            const b = mtl.dmlx_mtl_wrap_nocopy(s.dev, vs[k].ptr, vs[k].nbytes, &off) orelse return errorFail(s);
-            s.weights[l * 3 + k] = b;
-            s.offsets[l * 3 + k] = off;
+            if (!s.core.wrapTensor(l * 3 + k, vs[k])) return errorFail(s);
         }
     }
 
     for (0..2) |i| {
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, out_dim_in, in_dim_in, 1, &s.w[i]) != 0) return errorFail(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, out_dim_in, 1, 0, &s.sw[i]) != 0) return errorFail(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, in_dim_in, Q4_ANE_MAX_ROWS, 1, &s.x[i]) != 0) return errorFail(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, 1, Q4_ANE_MAX_ROWS, 0, &s.tx[i]) != 0) return errorFail(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, out_dim_in, Q4_ANE_MAX_ROWS, 0, &s.y[i]) != 0) return errorFail(s);
-        s.event[i] = mtl.dmlx_mtl_shared_event_create(s.dev) orelse return errorFail(s);
+        if (ane_c.dmlx_ane_shim_make_surface(s.core.dev, out_dim_in, in_dim_in, 1, &s.w[i]) != 0) return errorFail(s);
+        if (ane_c.dmlx_ane_shim_make_surface(s.core.dev, out_dim_in, 1, 0, &s.sw[i]) != 0) return errorFail(s);
     }
-    s.order = mtl.dmlx_mtl_shared_event_create(s.dev) orelse return errorFail(s);
-
+    if (!s.core.initIoAndEvents(in_dim_in, out_dim_in)) return errorFail(s);
     if (!s.computeRowScales()) return errorFail(s);
 
-    s.model = ane_c.dmlx_ane_shim_compile_load("dmlx-q4-ane", "qwen4_ane", mil, mil_len, null, 0, QOS_USER_INITIATED) orelse
-        return errorFail(s);
-    if (ane_c.dmlx_ane_shim_discover_procedures(s.model.?, prefix_z, 8, &s.function_rows, &s.n_funcs) != 0) {
-        return errorFail(s);
-    }
     const q4_names = [4][*:0]const u8{ "x", "tx", "w", "sw" };
-    for (0..s.n_funcs) |f| {
-        var pbuf: [64]u8 = undefined;
-        const pname = std.fmt.bufPrintZ(&pbuf, "{s}_{d}", .{ s.proc_prefix[0..s.proc_prefix_len], s.function_rows[f] }) catch return errorFail(s);
-        s.procs[f] = ane_c.dmlx_ane_shim_resolve_procedure(s.model.?, pname.ptr, &q4_names, 4) orelse return errorFail(s);
-    }
+    if (!s.core.loadModelAndProcs("dmlx-q4-ane", "qwen4_ane", prefix_z, mil, mil_len, &q4_names)) return errorFail(s);
     return s;
-}
-
-fn errorFail(s: *Qwen4Ane) ?*Qwen4Ane {
-    s.destroy();
-    return null;
 }
 
 pub export fn qwen4_ane_create(
@@ -319,268 +412,103 @@ pub export fn qwen4_ane_destroy(s_opt: ?*Qwen4Ane) callconv(.c) void {
     s.destroy();
 }
 
-pub export fn qwen4_ane_prepare(
-    s_opt: ?*Qwen4Ane,
-    gdn_idx: c_int,
-    set_in: c_int,
-    command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
+pub export fn qwen4_ane_prepare(s_opt: ?*Qwen4Ane, gdn_idx: c_int, set_in: c_int, command_buffer: ?*anyopaque) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    if (gdn_idx < 0 or @as(usize, @intCast(gdn_idx)) >= s.n_layers or set_in < 0 or set_in > 1 or command_buffer == null) {
+    if (gdn_idx < 0 or @as(usize, @intCast(gdn_idx)) >= s.core.n_layers or set_in < 0 or set_in > 1 or command_buffer == null) {
         return -1;
     }
     const li: usize = @intCast(gdn_idx);
     const set: usize = @intCast(set_in);
     const enc = mtl.dmlx_mtl_enc_compute(command_buffer, 0) orelse return -1;
     defer mtl.dmlx_mtl_release(enc);
-    const base = li * 3;
-    const p = Q4StageParams{
-        .wq_stride = s.in_dim / 8,
-        .sb_stride = s.in_dim / 64,
-        .out_stride = s.w[set].stride,
-        .scale_stride = s.sw[set].stride / 2,
-        .valid_rows = s.layer_n[li],
-        .pad = s.in_dim,
-    };
-    const n_rows: u32 = s.out_dim;
-    mtl.dmlx_mtl_enc_set_pso(enc, s.pso_stage);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base], s.offsets[base], 0);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 1], s.offsets[base + 1], 1);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 2], s.offsets[base + 2], 2);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.row_scales, li * @as(usize, s.out_dim) * 2, 3);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(Q4StageParams), 4);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.sw[set].mtl_buf, 0, 5);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.w[set].mtl_buf, 0, 6);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &n_rows, @sizeOf(u32), 7);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, (s.out_dim + 7) / 8, (s.in_dim + 511) / 512, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_set_pso(enc, s.core.pso_stage);
+    s.core.encodeStageMatrix(enc, li * 3, li * @as(usize, s.out_dim) * 2, s.w[set], s.sw[set], s.in_dim, s.layer_n[li], s.out_dim);
     mtl.dmlx_mtl_enc_end(enc);
     return 0;
 }
 
-fn packBufImpl(
-    s: *Qwen4Ane,
-    half_in: c_int,
-    xb: ?*anyopaque,
-    xo: usize,
-    rows_in: c_int,
-    cb: ?*anyopaque,
-    pso: ?*anyopaque,
-) c_int {
-    if (half_in < 0 or half_in > 1 or rows_in <= 0 or @as(u32, @intCast(rows_in)) > Q4_ANE_MAX_ROWS or cb == null or xb == null or pso == null) {
-        return -1;
-    }
-    const half: usize = @intCast(half_in);
-    const rows: u32 = @intCast(rows_in);
-    encodeBarrier(s.order, &s.order_value, cb);
-    const fn_rows = selectBucketRows(s.function_rows[0..s.n_funcs], rows);
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
-    defer mtl.dmlx_mtl_release(enc);
-    const p = Q4PackParams{
-        .rows = fn_rows,
-        .valid = rows,
-        .x_stride = s.x[half].stride,
-        .pad = s.in_dim,
-    };
-    mtl.dmlx_mtl_enc_set_pso(enc, pso);
-    mtl.dmlx_mtl_enc_set_buf(enc, xb, xo, 0);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(Q4PackParams), 1);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.x[half].mtl_buf, 0, 2);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.tx[half].mtl_buf, 0, 3);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, fn_rows / 32, 1, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_end(enc);
-    mtl.dmlx_mtl_cmdbuf_signal_event(cb, s.event[half], s.value[half] + 1);
-    return 0;
+pub export fn qwen4_ane_pack_buf(s_opt: ?*Qwen4Ane, half_in: c_int, x_mtl_buf: ?*anyopaque, x_off: usize, rows_in: c_int, cb: ?*anyopaque) callconv(.c) c_int {
+    const s = s_opt orelse return -1;
+    return s.core.packBuf(half_in, x_mtl_buf, x_off, rows_in, cb, s.core.pso_pack, s.in_dim);
 }
 
-pub export fn qwen4_ane_pack_buf(
-    s_opt: ?*Qwen4Ane,
-    half_in: c_int,
-    x_mtl_buf: ?*anyopaque,
-    x_off: usize,
-    rows_in: c_int,
-    command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
+pub export fn qwen4_ane_pack_buf_f16(s_opt: ?*Qwen4Ane, half_in: c_int, x_mtl_buf: ?*anyopaque, x_off: usize, rows_in: c_int, cb: ?*anyopaque) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    return packBufImpl(s, half_in, x_mtl_buf, x_off, rows_in, command_buffer, s.pso_pack);
-}
-
-pub export fn qwen4_ane_pack_buf_f16(
-    s_opt: ?*Qwen4Ane,
-    half_in: c_int,
-    x_mtl_buf: ?*anyopaque,
-    x_off: usize,
-    rows_in: c_int,
-    command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
-    const s = s_opt orelse return -1;
-    return packBufImpl(s, half_in, x_mtl_buf, x_off, rows_in, command_buffer, s.pso_pack_f16);
+    return s.core.packBuf(half_in, x_mtl_buf, x_off, rows_in, cb, s.core.pso_pack_f16, s.in_dim);
 }
 
 pub export fn qwen4_ane_queue(s_opt: ?*Qwen4Ane, half_in: c_int, set_in: c_int, rows_in: c_int) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    if (half_in < 0 or half_in > 1 or set_in < 0 or set_in > 1 or rows_in <= 0 or
-        @as(u32, @intCast(rows_in)) > Q4_ANE_MAX_ROWS or s.failed.load(.acquire) != 0)
-    {
+    if (half_in < 0 or half_in > 1 or set_in < 0 or set_in > 1 or rows_in <= 0 or @as(u32, @intCast(rows_in)) > Q4_ANE_MAX_ROWS) {
         return -1;
     }
     const half: usize = @intCast(half_in);
     const set: usize = @intCast(set_in);
-    const f = selectBucketIndex(s.function_rows[0..s.n_funcs], @intCast(rows_in));
-    const proc = s.procs[f] orelse return -1;
-
-    const inputs = [4]ane_c.DmlxAneSurfaceHandle{ s.x[half], s.tx[half], s.w[set], s.sw[set] };
-    const base = s.value[half];
-    s.value[half] = base + 2;
-    s.gate.acquire();
-    const rc = ane_c.dmlx_ane_shim_eval_proc_async_events(
-        proc,
-        &inputs,
-        4,
-        &s.y[half],
-        s.event[half],
-        base + 1,
-        base + 2,
-        10,
-        QOS_USER_INITIATED,
-        &Qwen4Ane.onComplete,
-        s,
-    );
-    return if (rc == 0) 0 else -1;
+    const inputs = [4]ane_c.DmlxAneSurfaceHandle{ s.core.x[half], s.core.tx[half], s.w[set], s.sw[set] };
+    return s.core.queueEval(half, @intCast(rows_in), &inputs);
 }
 
-pub export fn qwen4_ane_encode_wait(s_opt: ?*Qwen4Ane, half_in: c_int, command_buffer: ?*anyopaque) callconv(.c) c_int {
+pub export fn qwen4_ane_encode_wait(s_opt: ?*Qwen4Ane, half_in: c_int, cb: ?*anyopaque) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    if (half_in < 0 or half_in > 1 or command_buffer == null) return -1;
-    const half: usize = @intCast(half_in);
-    mtl.dmlx_mtl_cmdbuf_wait_event(command_buffer, s.event[half], s.value[half]);
-    return 0;
+    return s.core.encodeWait(half_in, cb);
 }
 
 pub export fn qwen4_ane_failed(s_opt: ?*Qwen4Ane) callconv(.c) c_int {
     const s = s_opt orelse return 1;
-    return s.failed.load(.acquire);
+    return s.core.failed.load(.acquire);
 }
 
 pub export fn qwen4_ane_output_buf(s_opt: ?*Qwen4Ane, half_in: c_int) callconv(.c) ?*anyopaque {
     const s = s_opt orelse return null;
-    if (half_in < 0 or half_in > 1) return null;
-    return s.y[@intCast(half_in)].mtl_buf;
+    return s.core.outputBuf(half_in);
 }
 
 pub export fn qwen4_ane_output_stride(s_opt: ?*Qwen4Ane, half_in: c_int) callconv(.c) u32 {
     const s = s_opt orelse return 0;
-    if (half_in < 0 or half_in > 1) return 0;
-    return s.y[@intCast(half_in)].stride / 2;
+    return s.core.outputStride(half_in);
 }
 
 // ----------------------------------------------------------------------------
 // Qwen4AneSh: Shared Expert ([1056, 2048] SwiGLU+gate + [2048, 512] down)
 // ----------------------------------------------------------------------------
 
-const SH_SCALES_PER_LAYER: usize = Q4_ANE_SH_GU + Q4_ANE_HIDDEN;
-
 pub const Qwen4AneSh = struct {
-    dev: ?*anyopaque = null,
-    pso_scales: ?*anyopaque = null,
-    pso_stage: ?*anyopaque = null,
-    pso_pack: ?*anyopaque = null,
-    row_scales: ?*anyopaque = null,
-    model: ?*ane_c.DmlxAneModelHandle = null,
-    procs: [8]?*ane_c.DmlxAneProcHandle = .{null} ** 8,
-
-    n_funcs: u32 = 0,
-    function_rows: [8]u32 = .{0} ** 8,
-
-    n_layers: usize = 0,
-    weights: []?*anyopaque = &.{},
-    offsets: []usize = &.{},
-
+    core: AneCore = .{},
     wgu: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
     sgu: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
     wd: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
     sd: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
-    x: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
-    tx: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
-    y: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
-
-    event: [2]?*anyopaque = .{ null, null },
-    value: [2]u64 = .{ 0, 0 },
-    order: ?*anyopaque = null,
-    order_value: u64 = 0,
-    gate: InflightGate = .{},
-    failed: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
-
-    fn onComplete(ctx: ?*anyopaque, success: i32) callconv(.c) void {
-        const s: *Qwen4AneSh = @ptrCast(@alignCast(ctx orelse return));
-        if (success == 0) s.failed.store(1, .release);
-        s.gate.release();
-    }
 
     fn computeRowScales(s: *Qwen4AneSh) bool {
-        const bytes = s.n_layers * SH_SCALES_PER_LAYER * 2;
-        s.row_scales = mtl.dmlx_mtl_alloc_buf(s.dev, bytes, 0);
-        if (s.row_scales == null) return false;
-        const q = mtl.dmlx_mtl_create_queue(s.dev) orelse return false;
+        const bytes = s.core.n_layers * SH_SCALES_PER_LAYER * 2;
+        s.core.row_scales = mtl.dmlx_mtl_alloc_buf(s.core.dev, bytes, 0) orelse return false;
+        const q = mtl.dmlx_mtl_create_queue(s.core.dev) orelse return false;
         defer mtl.dmlx_mtl_release(q);
         const cb = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return false;
         defer mtl.dmlx_mtl_release(cb);
         const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return false;
         defer mtl.dmlx_mtl_release(enc);
-        mtl.dmlx_mtl_enc_set_pso(enc, s.pso_scales);
-        const k_gu: u32 = Q4_ANE_HIDDEN;
-        const k_d: u32 = Q4_ANE_SH_INTER;
-        for (0..s.n_layers) |l| {
+        mtl.dmlx_mtl_enc_set_pso(enc, s.core.pso_scales);
+        for (0..s.core.n_layers) |l| {
             const base = l * 6;
             const off = l * SH_SCALES_PER_LAYER * 2;
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base], s.offsets[base], 0);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 1], s.offsets[base + 1], 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 2], s.offsets[base + 2], 2);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.row_scales, off, 3);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &k_gu, @sizeOf(u32), 4);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, Q4_ANE_SH_GU, 1, 1, 256, 1, 1);
-
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 3], s.offsets[base + 3], 0);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 4], s.offsets[base + 4], 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 5], s.offsets[base + 5], 2);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.row_scales, off + Q4_ANE_SH_GU * 2, 3);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &k_d, @sizeOf(u32), 4);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, Q4_ANE_HIDDEN, 1, 1, 256, 1, 1);
+            s.core.encodeScaleRow(enc, base, off, Q4_ANE_HIDDEN, Q4_ANE_SH_GU);
+            s.core.encodeScaleRow(enc, base + 3, off + Q4_ANE_SH_GU * 2, Q4_ANE_SH_INTER, Q4_ANE_HIDDEN);
         }
         mtl.dmlx_mtl_enc_end(enc);
         return mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_ane_sh_scales") == 0;
     }
 
     fn destroy(s: *Qwen4AneSh) void {
-        s.gate.drain();
-        for (&s.procs) |*p| {
-            if (p.*) |ph| {
-                ane_c.dmlx_ane_shim_free_procedure(ph);
-                p.* = null;
-            }
-        }
-        if (s.model) |m| ane_c.dmlx_ane_shim_destroy(m, QOS_USER_INITIATED);
+        s.core.gate.drain();
         for (0..2) |i| {
             ane_c.dmlx_ane_shim_free_surface(&s.wgu[i]);
             ane_c.dmlx_ane_shim_free_surface(&s.sgu[i]);
             ane_c.dmlx_ane_shim_free_surface(&s.wd[i]);
             ane_c.dmlx_ane_shim_free_surface(&s.sd[i]);
-            ane_c.dmlx_ane_shim_free_surface(&s.x[i]);
-            ane_c.dmlx_ane_shim_free_surface(&s.tx[i]);
-            ane_c.dmlx_ane_shim_free_surface(&s.y[i]);
-            shim.release(&s.event[i]);
         }
-        for (s.weights) |*wb| shim.release(wb);
-        const alloc = std.heap.c_allocator;
-        if (s.weights.len > 0) alloc.free(s.weights);
-        if (s.offsets.len > 0) alloc.free(s.offsets);
-        shim.release(&s.row_scales);
-        shim.release(&s.order);
-        shim.release(&s.pso_scales);
-        shim.release(&s.pso_stage);
-        shim.release(&s.pso_pack);
-        shim.release(&s.dev);
-        s.gate.deinit();
-        alloc.destroy(s);
+        s.core.deinit();
+        std.heap.c_allocator.destroy(s);
     }
 };
 
@@ -601,26 +529,13 @@ pub export fn qwen4_ane_sh_create(
     const mil = mil_opt orelse return null;
     if (n_layers_in <= 0 or mil_len == 0 or !ane.available()) return null;
 
-    const alloc = std.heap.c_allocator;
-    const s = alloc.create(Qwen4AneSh) catch return null;
-    s.* = .{ .n_layers = @intCast(n_layers_in) };
+    const s = std.heap.c_allocator.create(Qwen4AneSh) catch return null;
+    s.* = .{ .core = .{ .n_layers = @intCast(n_layers_in) } };
 
-    s.dev = mtl.dmlx_mtl_create_default_device() orelse return errorFailSh(s);
-    const lib = shim.compileLibrary(s.dev.?, shaders.dmlx_shader_qwen4_ane(), false, true, 0, 0, "qwen4_ane_sh") orelse
-        return errorFailSh(s);
-    defer mtl.dmlx_mtl_release(lib);
+    if (!s.core.initMetal("qwen4_ane_sh", false)) return errorFailSh(s);
+    if (!s.core.allocWeightTables(s.core.n_layers * 6)) return errorFailSh(s);
 
-    s.pso_scales = shim.makePso(s.dev.?, lib, "q4_ane_scales_gen", "qwen4_ane_sh");
-    s.pso_stage = shim.makePso(s.dev.?, lib, "q4_ane_stage_gen", "qwen4_ane_sh");
-    s.pso_pack = shim.makePso(s.dev.?, lib, "q4_ane_pack_gen", "qwen4_ane_sh");
-    if (s.pso_scales == null or s.pso_stage == null or s.pso_pack == null) return errorFailSh(s);
-
-    s.weights = alloc.alloc(?*anyopaque, s.n_layers * 6) catch return errorFailSh(s);
-    @memset(s.weights, null);
-    s.offsets = alloc.alloc(usize, s.n_layers * 6) catch return errorFailSh(s);
-    @memset(s.offsets, 0);
-
-    for (0..s.n_layers) |l| {
+    for (0..s.core.n_layers) |l| {
         if (gu[l].k != @as(i32, @intCast(Q4_ANE_HIDDEN)) or gu[l].n != @as(i32, @intCast(Q4_ANE_SH_GU)) or
             down[l].k != @as(i32, @intCast(Q4_ANE_SH_INTER)) or down[l].n != @as(i32, @intCast(Q4_ANE_HIDDEN)))
         {
@@ -628,37 +543,21 @@ pub export fn qwen4_ane_sh_create(
         }
         const vs = [6]Qwen38TensorView{ gu[l].w, gu[l].scales, gu[l].biases, down[l].w, down[l].scales, down[l].biases };
         for (0..6) |k| {
-            var off: usize = 0;
-            const b = mtl.dmlx_mtl_wrap_nocopy(s.dev, vs[k].ptr, vs[k].nbytes, &off) orelse return errorFailSh(s);
-            s.weights[l * 6 + k] = b;
-            s.offsets[l * 6 + k] = off;
+            if (!s.core.wrapTensor(l * 6 + k, vs[k])) return errorFailSh(s);
         }
     }
 
     for (0..2) |i| {
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, Q4_ANE_SH_GU, Q4_ANE_HIDDEN, 1, &s.wgu[i]) != 0) return errorFailSh(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, Q4_ANE_SH_GU, 1, 0, &s.sgu[i]) != 0) return errorFailSh(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, Q4_ANE_HIDDEN, Q4_ANE_SH_INTER, 1, &s.wd[i]) != 0) return errorFailSh(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, Q4_ANE_HIDDEN, 1, 0, &s.sd[i]) != 0) return errorFailSh(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, Q4_ANE_HIDDEN, Q4_ANE_MAX_ROWS, 1, &s.x[i]) != 0) return errorFailSh(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, 1, Q4_ANE_MAX_ROWS, 0, &s.tx[i]) != 0) return errorFailSh(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, Q4_ANE_HIDDEN, Q4_ANE_MAX_ROWS, 0, &s.y[i]) != 0) return errorFailSh(s);
-        s.event[i] = mtl.dmlx_mtl_shared_event_create(s.dev) orelse return errorFailSh(s);
+        if (ane_c.dmlx_ane_shim_make_surface(s.core.dev, Q4_ANE_SH_GU, Q4_ANE_HIDDEN, 1, &s.wgu[i]) != 0) return errorFailSh(s);
+        if (ane_c.dmlx_ane_shim_make_surface(s.core.dev, Q4_ANE_SH_GU, 1, 0, &s.sgu[i]) != 0) return errorFailSh(s);
+        if (ane_c.dmlx_ane_shim_make_surface(s.core.dev, Q4_ANE_HIDDEN, Q4_ANE_SH_INTER, 1, &s.wd[i]) != 0) return errorFailSh(s);
+        if (ane_c.dmlx_ane_shim_make_surface(s.core.dev, Q4_ANE_HIDDEN, 1, 0, &s.sd[i]) != 0) return errorFailSh(s);
     }
-    s.order = mtl.dmlx_mtl_shared_event_create(s.dev) orelse return errorFailSh(s);
-
+    if (!s.core.initIoAndEvents(Q4_ANE_HIDDEN, Q4_ANE_HIDDEN)) return errorFailSh(s);
     if (!s.computeRowScales()) return errorFailSh(s);
-    s.model = ane_c.dmlx_ane_shim_compile_load("dmlx-q4-ane-sh", "qwen4_ane_sh", mil, mil_len, null, 0, QOS_USER_INITIATED) orelse
-        return errorFailSh(s);
-    if (ane_c.dmlx_ane_shim_discover_procedures(s.model.?, "sh", 8, &s.function_rows, &s.n_funcs) != 0) {
-        return errorFailSh(s);
-    }
+
     const sh_names = [6][*:0]const u8{ "x", "tx", "wgu", "sgu", "wd", "sd" };
-    for (0..s.n_funcs) |f| {
-        var pbuf: [32]u8 = undefined;
-        const pname = std.fmt.bufPrintZ(&pbuf, "sh_{d}", .{s.function_rows[f]}) catch return errorFailSh(s);
-        s.procs[f] = ane_c.dmlx_ane_shim_resolve_procedure(s.model.?, pname.ptr, &sh_names, 6) orelse return errorFailSh(s);
-    }
+    if (!s.core.loadModelAndProcs("dmlx-q4-ane-sh", "qwen4_ane_sh", "sh", mil, mil_len, &sh_names)) return errorFailSh(s);
     return s;
 }
 
@@ -667,14 +566,9 @@ pub export fn qwen4_ane_sh_destroy(s_opt: ?*Qwen4AneSh) callconv(.c) void {
     s.destroy();
 }
 
-pub export fn qwen4_ane_sh_prepare(
-    s_opt: ?*Qwen4AneSh,
-    layer_in: c_int,
-    set_in: c_int,
-    command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
+pub export fn qwen4_ane_sh_prepare(s_opt: ?*Qwen4AneSh, layer_in: c_int, set_in: c_int, command_buffer: ?*anyopaque) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    if (layer_in < 0 or @as(usize, @intCast(layer_in)) >= s.n_layers or set_in < 0 or set_in > 1 or command_buffer == null) {
+    if (layer_in < 0 or @as(usize, @intCast(layer_in)) >= s.core.n_layers or set_in < 0 or set_in > 1 or command_buffer == null) {
         return -1;
     }
     const layer: usize = @intCast(layer_in);
@@ -683,146 +577,49 @@ pub export fn qwen4_ane_sh_prepare(
     defer mtl.dmlx_mtl_release(enc);
     const base = layer * 6;
     const sc_off = layer * SH_SCALES_PER_LAYER * 2;
-    mtl.dmlx_mtl_enc_set_pso(enc, s.pso_stage);
-
-    const pgu = Q4StageParams{
-        .wq_stride = Q4_ANE_HIDDEN / 8,
-        .sb_stride = Q4_ANE_HIDDEN / 64,
-        .out_stride = s.wgu[set].stride,
-        .scale_stride = s.sgu[set].stride / 2,
-        .valid_rows = Q4_ANE_SH_GU,
-        .pad = Q4_ANE_HIDDEN,
-    };
-    const n_gu: u32 = Q4_ANE_SH_GU;
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base], s.offsets[base], 0);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 1], s.offsets[base + 1], 1);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 2], s.offsets[base + 2], 2);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.row_scales, sc_off, 3);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &pgu, @sizeOf(Q4StageParams), 4);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.sgu[set].mtl_buf, 0, 5);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.wgu[set].mtl_buf, 0, 6);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &n_gu, @sizeOf(u32), 7);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, (Q4_ANE_SH_GU + 7) / 8, Q4_ANE_HIDDEN / 512, 1, 256, 1, 1);
-
-    const pd = Q4StageParams{
-        .wq_stride = Q4_ANE_SH_INTER / 8,
-        .sb_stride = Q4_ANE_SH_INTER / 64,
-        .out_stride = s.wd[set].stride,
-        .scale_stride = s.sd[set].stride / 2,
-        .valid_rows = Q4_ANE_HIDDEN,
-        .pad = Q4_ANE_SH_INTER,
-    };
-    const n_d: u32 = Q4_ANE_HIDDEN;
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 3], s.offsets[base + 3], 0);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 4], s.offsets[base + 4], 1);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.weights[base + 5], s.offsets[base + 5], 2);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.row_scales, sc_off + Q4_ANE_SH_GU * 2, 3);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &pd, @sizeOf(Q4StageParams), 4);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.sd[set].mtl_buf, 0, 5);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.wd[set].mtl_buf, 0, 6);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &n_d, @sizeOf(u32), 7);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, (Q4_ANE_HIDDEN + 7) / 8, Q4_ANE_SH_INTER / 512, 1, 256, 1, 1);
-
+    mtl.dmlx_mtl_enc_set_pso(enc, s.core.pso_stage);
+    s.core.encodeStageMatrix(enc, base, sc_off, s.wgu[set], s.sgu[set], Q4_ANE_HIDDEN, Q4_ANE_SH_GU, Q4_ANE_SH_GU);
+    s.core.encodeStageMatrix(enc, base + 3, sc_off + Q4_ANE_SH_GU * 2, s.wd[set], s.sd[set], Q4_ANE_SH_INTER, Q4_ANE_HIDDEN, Q4_ANE_HIDDEN);
     mtl.dmlx_mtl_enc_end(enc);
     return 0;
 }
 
-fn shPackBufImpl(s: *Qwen4AneSh, half_in: c_int, xb: ?*anyopaque, xo: usize, rows_in: c_int, cb: ?*anyopaque) c_int {
-    if (half_in < 0 or half_in > 1 or rows_in <= 0 or @as(u32, @intCast(rows_in)) > Q4_ANE_MAX_ROWS or cb == null or xb == null) {
-        return -1;
-    }
-    const half: usize = @intCast(half_in);
-    const rows: u32 = @intCast(rows_in);
-    encodeBarrier(s.order, &s.order_value, cb);
-    const fn_rows = selectBucketRows(s.function_rows[0..s.n_funcs], rows);
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
-    defer mtl.dmlx_mtl_release(enc);
-    const p = Q4PackParams{
-        .rows = fn_rows,
-        .valid = rows,
-        .x_stride = s.x[half].stride,
-        .pad = Q4_ANE_HIDDEN,
-    };
-    mtl.dmlx_mtl_enc_set_pso(enc, s.pso_pack);
-    mtl.dmlx_mtl_enc_set_buf(enc, xb, xo, 0);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(Q4PackParams), 1);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.x[half].mtl_buf, 0, 2);
-    mtl.dmlx_mtl_enc_set_buf(enc, s.tx[half].mtl_buf, 0, 3);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, fn_rows / 32, 1, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_end(enc);
-    mtl.dmlx_mtl_cmdbuf_signal_event(cb, s.event[half], s.value[half] + 1);
-    return 0;
-}
-
-pub export fn qwen4_ane_sh_pack_buf(
-    s_opt: ?*Qwen4AneSh,
-    half_in: c_int,
-    x_mtl_buf: ?*anyopaque,
-    x_off: usize,
-    rows_in: c_int,
-    command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
+pub export fn qwen4_ane_sh_pack_buf(s_opt: ?*Qwen4AneSh, half_in: c_int, x_mtl_buf: ?*anyopaque, x_off: usize, rows_in: c_int, cb: ?*anyopaque) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    return shPackBufImpl(s, half_in, x_mtl_buf, x_off, rows_in, command_buffer);
+    return s.core.packBuf(half_in, x_mtl_buf, x_off, rows_in, cb, s.core.pso_pack, Q4_ANE_HIDDEN);
 }
 
 pub export fn qwen4_ane_sh_queue(s_opt: ?*Qwen4AneSh, half_in: c_int, set_in: c_int, rows_in: c_int) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    if (half_in < 0 or half_in > 1 or set_in < 0 or set_in > 1 or rows_in <= 0 or
-        @as(u32, @intCast(rows_in)) > Q4_ANE_MAX_ROWS or s.failed.load(.acquire) != 0)
-    {
+    if (half_in < 0 or half_in > 1 or set_in < 0 or set_in > 1 or rows_in <= 0 or @as(u32, @intCast(rows_in)) > Q4_ANE_MAX_ROWS) {
         return -1;
     }
     const half: usize = @intCast(half_in);
     const set: usize = @intCast(set_in);
-    const f = selectBucketIndex(s.function_rows[0..s.n_funcs], @intCast(rows_in));
-    const proc = s.procs[f] orelse return -1;
-
     const inputs = [6]ane_c.DmlxAneSurfaceHandle{
-        s.x[half], s.tx[half], s.wgu[set], s.sgu[set], s.wd[set], s.sd[set],
+        s.core.x[half], s.core.tx[half], s.wgu[set], s.sgu[set], s.wd[set], s.sd[set],
     };
-    const base = s.value[half];
-    s.value[half] = base + 2;
-    s.gate.acquire();
-    const rc = ane_c.dmlx_ane_shim_eval_proc_async_events(
-        proc,
-        &inputs,
-        6,
-        &s.y[half],
-        s.event[half],
-        base + 1,
-        base + 2,
-        10,
-        QOS_USER_INITIATED,
-        &Qwen4AneSh.onComplete,
-        s,
-    );
-    return if (rc == 0) 0 else -1;
+    return s.core.queueEval(half, @intCast(rows_in), &inputs);
 }
 
-pub export fn qwen4_ane_sh_encode_wait(s_opt: ?*Qwen4AneSh, half_in: c_int, command_buffer: ?*anyopaque) callconv(.c) c_int {
+pub export fn qwen4_ane_sh_encode_wait(s_opt: ?*Qwen4AneSh, half_in: c_int, cb: ?*anyopaque) callconv(.c) c_int {
     const s = s_opt orelse return -1;
-    if (half_in < 0 or half_in > 1 or command_buffer == null) return -1;
-    const half: usize = @intCast(half_in);
-    mtl.dmlx_mtl_cmdbuf_wait_event(command_buffer, s.event[half], s.value[half]);
-    return 0;
+    return s.core.encodeWait(half_in, cb);
 }
 
 pub export fn qwen4_ane_sh_failed(s_opt: ?*Qwen4AneSh) callconv(.c) c_int {
     const s = s_opt orelse return 1;
-    return s.failed.load(.acquire);
+    return s.core.failed.load(.acquire);
 }
 
 pub export fn qwen4_ane_sh_output_buf(s_opt: ?*Qwen4AneSh, half_in: c_int) callconv(.c) ?*anyopaque {
     const s = s_opt orelse return null;
-    if (half_in < 0 or half_in > 1) return null;
-    return s.y[@intCast(half_in)].mtl_buf;
+    return s.core.outputBuf(half_in);
 }
 
 pub export fn qwen4_ane_sh_output_stride(s_opt: ?*Qwen4AneSh, half_in: c_int) callconv(.c) u32 {
     const s = s_opt orelse return 0;
-    if (half_in < 0 or half_in > 1) return 0;
-    return s.y[@intCast(half_in)].stride / 2;
+    return s.core.outputStride(half_in);
 }
 
 test "qwen4_ane Zig port: bucket selection and null-handle guards" {

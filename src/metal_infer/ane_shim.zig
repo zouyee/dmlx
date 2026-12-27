@@ -148,41 +148,43 @@ pub const Model = struct {
     handle: *c_api.DmlxAneModelHandle,
     qos: u32 = 21,
 
-    pub fn compileAndLoad(
-        cache_subdir: [*:0]const u8,
-        log_tag: [*:0]const u8,
-        mil: []const u8,
-        weights: ?[]const u8,
-        qos: u32,
-    ) !Model {
-        const h = c_api.dmlx_ane_shim_compile_load(
-            cache_subdir,
-            log_tag,
-            mil.ptr,
-            mil.len,
-            if (weights) |w| w.ptr else null,
-            if (weights) |w| w.len else 0,
-            qos,
-        ) orelse return error.AneCompileFailed;
-        return .{ .handle = h, .qos = qos };
-    }
-
     pub fn deinit(self: *Model) void {
         c_api.dmlx_ane_shim_destroy(self.handle, self.qos);
     }
+};
 
-    pub fn evalSync(
-        self: *Model,
-        inputs: []const c_api.DmlxAneSurfaceHandle,
-        outputs: []const c_api.DmlxAneSurfaceHandle,
-    ) !void {
-        if (c_api.dmlx_ane_shim_eval_sync(
-            self.handle,
-            inputs.ptr,
-            @intCast(inputs.len),
-            outputs.ptr,
-            @intCast(outputs.len),
-            self.qos,
-        ) != 0) return error.AneEvalFailed;
+pub const InflightGate = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    active: usize = 0,
+    max: usize = 64,
+
+    pub fn acquire(self: *InflightGate) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        while (self.active >= self.max) {
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+        self.active += 1;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    pub fn release(self: *InflightGate) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        if (self.active > 0) self.active -= 1;
+        _ = std.c.pthread_cond_broadcast(&self.cv);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    pub fn drain(self: *InflightGate) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        while (self.active > 0) {
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    pub fn deinit(self: *InflightGate) void {
+        _ = std.c.pthread_cond_destroy(&self.cv);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 };

@@ -13,7 +13,7 @@ const native_adapter = @import("../common/native_adapter.zig");
 const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
 const qwen_vit_native = @import("../../vision/qwen_vit_native.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
-const gpu_lock = @import("../../gpu_lock.zig");
+const vis_mixin = @import("../common/vision_adapter_mixin.zig");
 const native_runner_mod = @import("native_runner.zig");
 
 const ModelVTable = generation.ModelVTable;
@@ -27,14 +27,7 @@ pub const qwen38_stop_protocol = generation.StopProtocol{
     .tool_protocol = .standard_xml,
 };
 
-const Qwen38VisionExtra = struct {
-    vit: ?*qwen_vit_native.QwenVitNative = null,
-
-    pub fn deinit(self: *Qwen38VisionExtra) void {
-        if (self.vit) |v| v.deinit();
-        self.vit = null;
-    }
-};
+const Qwen38VisionExtra = vis_mixin.VisionExtra(qwen_vit_native.QwenVitNative);
 
 fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
     const runner: *native_runner_mod.Qwen38NativeRunner = @ptrCast(@alignCast(raw_runner));
@@ -85,12 +78,6 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
     return true;
 }
 
-fn configureKvQuantHook(raw_runner: *anyopaque, bits: u8, group_size: usize) void {
-    _ = group_size;
-    const runner: *native_runner_mod.Qwen38NativeRunner = @ptrCast(@alignCast(raw_runner));
-    runner.configureKvQuant(bits);
-}
-
 const Qwen38Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Qwen38NativeRunner,
     Qwen38VisionExtra,
@@ -99,12 +86,11 @@ const Qwen38Adapter = native_adapter.NativeModelAdapter(
         .stop_tokens = &qwen38_stop_tokens,
         .stop_protocol = qwen38_stop_protocol,
         .configure_speculative = &configureSpeculativeHook,
-        .configure_kv_quant = &configureKvQuantHook,
     },
 );
 
 fn ensureVitLocked(self: *Qwen38Adapter) !*qwen_vit_native.QwenVitNative {
-    if (self.extra.vit) |v| return v;
+    if (self.extra.encoder) |v| return v;
     var idx = try native_st.buildIndex(self.allocator, self.model_path);
     defer idx.deinit();
     var pool = native_st.FdPool.init(self.allocator);
@@ -135,7 +121,7 @@ fn ensureVitLocked(self: *Qwen38Adapter) !*qwen_vit_native.QwenVitNative {
             .prefix = prefix,
         },
     );
-    self.extra.vit = vit;
+    self.extra.encoder = vit;
     return vit;
 }
 
@@ -157,12 +143,9 @@ fn visionProcessNative(raw: *anyopaque, image: generation.VisionImage) anyerror!
     self.lock();
     defer self.unlock();
     const vit = try ensureVitLocked(self);
-    const file_bytes: ?[]u8 = switch (image) {
-        .path => |path| try qwen38_preprocess.readFileBytes(self.allocator, path),
-        .bytes => null,
-    };
-    defer if (file_bytes) |b| self.allocator.free(b);
-    const bytes = file_bytes orelse image.bytes;
+    var img = try vis_mixin.loadImageBytes(self.allocator, image);
+    defer img.deinit(self.allocator);
+    const bytes = img.slice;
     var pp = try qwen38_preprocess.preprocessImageBytesCpu(self.allocator, bytes);
     defer pp.deinit(self.allocator);
     var vout = try vit.forward(
@@ -186,24 +169,12 @@ fn visionProcessNative(raw: *anyopaque, image: generation.VisionImage) anyerror!
 
 fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!HostTensor {
     const self: *Qwen38Adapter = @ptrCast(@alignCast(raw));
-    // Lock ordering: acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
-    const vis_f32: []f32 = blk_vis: {
-        gpu_lock.lock();
-        defer gpu_lock.unlock();
-        break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
-    };
-    defer self.allocator.free(vis_f32);
-
-    const vocab: usize = @intCast(self.runner.cfg.vocab_size);
-    const logits_f32 = try self.allocator.alloc(f32, vocab);
-    defer self.allocator.free(logits_f32);
-    {
-        self.lock();
-        defer self.unlock();
-        try self.runner.reset();
-        _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, vision.blocks, logits_f32);
-    }
-    return HostTensor.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
+    return vis_mixin.visionPrefillWith(self, ids, vision, @intCast(self.runner.cfg.vocab_size), struct {
+        fn fwd(a: *Qwen38Adapter, toks: []const u32, vis_f32: []const f32, vis: generation.VisionData, logits_f32: []f32) !void {
+            try a.runner.reset();
+            _ = try a.runner.forwardTokensWithVision(toks, a.runner.cfg.image_token_id, vis_f32, vis.blocks, logits_f32);
+        }
+    }.fwd);
 }
 
 pub fn load(

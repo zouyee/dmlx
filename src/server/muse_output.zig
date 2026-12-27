@@ -15,6 +15,7 @@
 /// Because the generation prompt ends with `<|start|>assistant`, the very first
 /// streamed bytes start inside the header (` to=self<|message|>...`).
 const std = @import("std");
+const structured_output = @import("structured_output.zig");
 
 pub const Splitter = struct {
     allocator: std.mem.Allocator,
@@ -46,35 +47,7 @@ pub const Splitter = struct {
     }
 
     pub fn feed(self: *Splitter, text: []const u8) !void {
-        try self.pending.appendSlice(self.allocator, text);
-        var pos: usize = 0;
-        const buf = self.pending.items;
-        while (pos < buf.len) {
-            const open = std.mem.indexOfPos(u8, buf, pos, "<|") orelse {
-                const end = if (buf[buf.len - 1] == '<') buf.len - 1 else buf.len;
-                try self.emit(buf[pos..end]);
-                pos = end;
-                break;
-            };
-            try self.emit(buf[pos..open]);
-            pos = open;
-            var name_end = open + 2;
-            while (name_end < buf.len and (std.ascii.isAlphanumeric(buf[name_end]) or buf[name_end] == '_')) name_end += 1;
-            const close: ?usize = if (std.mem.startsWith(u8, buf[name_end..], "|>")) name_end else null;
-            if (close == null or close.? + 2 - open > max_marker) {
-                const may_continue = name_end == buf.len or (name_end + 1 == buf.len and buf[name_end] == '|');
-                if (may_continue and buf.len - open < max_marker) break;
-                try self.emit(buf[open .. open + 2]);
-                pos = open + 2;
-                continue;
-            }
-            const m = buf[open .. close.? + 2];
-            if (!try self.applyMarker(m)) try self.emit(m);
-            pos = close.? + 2;
-        }
-        const rest = buf.len - pos;
-        std.mem.copyForwards(u8, self.pending.items[0..rest], buf[pos..]);
-        self.pending.shrinkRetainingCapacity(rest);
+        try structured_output.feedPipeMarkers(max_marker, &self.pending, self.allocator, text, self);
     }
 
     pub fn finish(self: *Splitter) !void {
@@ -83,7 +56,7 @@ pub const Splitter = struct {
         self.state = .outside;
     }
 
-    fn emit(self: *Splitter, text: []const u8) !void {
+    pub fn emit(self: *Splitter, text: []const u8) !void {
         if (text.len == 0) return;
         switch (self.state) {
             .outside, .content => try self.content.appendSlice(self.allocator, text),
@@ -105,7 +78,7 @@ pub const Splitter = struct {
         return .tool;
     }
 
-    fn applyMarker(self: *Splitter, m: []const u8) !bool {
+    pub fn applyMarker(self: *Splitter, m: []const u8) !bool {
         if (std.mem.eql(u8, m, "<|start|>")) {
             self.header.clearRetainingCapacity();
             self.state = .header;

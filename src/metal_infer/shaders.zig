@@ -24,7 +24,6 @@ pub const dflash2_native: [:0]const u8 = @embedFile("shaders/dflash2_native.meta
 pub const qwen4_verify: [:0]const u8 = @embedFile("shaders/qwen4_verify.metal");
 pub const qwen4_dspine2: [:0]const u8 = @embedFile("shaders/qwen4_dspine2.metal");
 pub const qwen38_verify: [:0]const u8 = @embedFile("shaders/qwen38_verify.metal");
-pub const qwen38_verify_mpp: [:0]const u8 = @embedFile("shaders/qwen38_verify_mpp.metal");
 pub const inkling2_verify: [:0]const u8 = @embedFile("shaders/inkling2_verify.metal");
 pub const muse_glimmer_verify: [:0]const u8 = @embedFile("shaders/muse_glimmer_verify.metal");
 pub const gemma4_verify: [:0]const u8 = @embedFile("shaders/gemma4_verify.metal");
@@ -69,9 +68,6 @@ pub export fn dmlx_shader_qwen4_verify() callconv(.c) [*:0]const u8 {
 pub export fn dmlx_shader_qwen38_verify() callconv(.c) [*:0]const u8 {
     return qwen38_verify.ptr;
 }
-pub export fn dmlx_shader_qwen38_verify_mpp() callconv(.c) [*:0]const u8 {
-    return qwen38_verify_mpp.ptr;
-}
 pub export fn dmlx_shader_inkling2_verify() callconv(.c) [*:0]const u8 {
     return inkling2_verify.ptr;
 }
@@ -108,7 +104,6 @@ pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{
     .{ .name = "qwen4_verify.metal", .src = qwen4_verify },
     .{ .name = "qwen4_dspine2.metal", .src = qwen4_dspine2 },
     .{ .name = "qwen38_verify.metal", .src = qwen38_verify },
-    .{ .name = "qwen38_verify_mpp.metal", .src = qwen38_verify_mpp },
     .{ .name = "inkling2_verify.metal", .src = inkling2_verify },
     .{ .name = "muse_glimmer_verify.metal", .src = muse_glimmer_verify },
     .{ .name = "gemma4_verify.metal", .src = gemma4_verify },

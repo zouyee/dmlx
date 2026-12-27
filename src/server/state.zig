@@ -10,8 +10,6 @@ const root = @import("../root.zig");
 const memory_mod = @import("../memory.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const generation_mod = @import("../generation.zig");
-const model_pool_mod = @import("../model_pool.zig");
-const scheduler_mod = @import("../scheduler.zig");
 const engine = @import("../engine/root.zig");
 const dsv4_kv = @import("../models/deepseek_v4/kv_transaction.zig");
 const runtime_config = @import("../runtime_config.zig");
@@ -22,7 +20,6 @@ const response_store_mod = @import("response_store.zig");
 const detectArchitecture = utils_mod.detectArchitecture;
 
 const ModelVTable = generation_mod.ModelVTable;
-const ModelPool = model_pool_mod.ModelPool;
 const ServerConfig = config_mod.ServerConfig;
 
 // ------------------------------------------------------------------
@@ -92,9 +89,6 @@ pub const ServerState = struct {
     tokenizer_backend: *root.tokenizer.BpeTokenizer,
     chat_template: root.tokenizer.ChatTemplate,
     model_name: []const u8,
-    model_pool: ?ModelPool,
-    block_manager: ?scheduler_mod.BlockManager,
-    scheduler: ?scheduler_mod.Scheduler,
     speculative_ngram: ?usize,
     speculative_mtp: ?usize,
     speculative_active: bool = false,
@@ -183,16 +177,10 @@ pub const ServerState = struct {
         self.running = false;
         self.engine_running.store(false, .release);
         self.response_store.deinit();
-        if (self.scheduler) |*sched| {
-            sched.deinit();
-        }
         self.vtable.deinit(self.vtable.ptr, self.allocator);
         self.tokenizer_backend.deinit();
         self.allocator.destroy(self.tokenizer_backend);
         self.allocator.free(self.model_name);
-        if (self.model_pool) |*pool| {
-            pool.deinit();
-        }
         if (self.stop_tokens.len > 0) {
             self.allocator.free(self.stop_tokens);
         }
@@ -301,13 +289,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     }
 
     const context_limit: usize = 0;
-    const system_mem = memory_mod.getSystemMemoryBytes();
-    const pool_budget = if (system_mem > 0) system_mem / 2 else 16 * 1024 * 1024 * 1024;
-    var model_pool = ModelPool.init(allocator, pool_budget);
-    _ = &model_pool;
-
-    const total_kv_blocks = effective_max_seq / 16;
-    const block_manager = scheduler_mod.BlockManager.init(total_kv_blocks);
 
     std.log.info("Model loaded: {s} ({d} layers, {d} kv_heads, {d} head_dim, max_seq={d})", .{
         arch_name, mc.num_layers, mc.num_kv_heads, mc.head_dim, if (context_limit > 0) context_limit else effective_max_seq,
@@ -345,9 +326,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .max_model_len = if (context_limit > 0) context_limit else if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(config_content),
         .context_limit = context_limit,
         .chat_template = chat_template,
-        .model_pool = model_pool,
-        .block_manager = block_manager,
-        .scheduler = null,
         .speculative_ngram = config.speculative_ngram,
         .speculative_mtp = config.speculative_mtp,
         .speculative_active = lifecycle_speculative_active,

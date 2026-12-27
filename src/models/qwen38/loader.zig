@@ -8,6 +8,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const jh = @import("../common/json_helpers.zig");
 
 pub const LoadError = error{
     InvalidConfig,
@@ -87,87 +88,6 @@ pub const Qwen38Config = struct {
     }
 };
 
-const getInt = struct {
-    fn call(o: std.json.ObjectMap, key: []const u8) ?i64 {
-        const val = o.get(key) orelse return null;
-        return switch (val) {
-            .integer => |n| n,
-            .float => |f| @intFromFloat(f),
-            else => null,
-        };
-    }
-}.call;
-
-const getFloat = struct {
-    fn call(o: std.json.ObjectMap, key: []const u8) ?f64 {
-        const val = o.get(key) orelse return null;
-        return switch (val) {
-            .float => |f| f,
-            .integer => |n| @floatFromInt(n),
-            else => null,
-        };
-    }
-}.call;
-
-const getBool = struct {
-    fn call(o: std.json.ObjectMap, key: []const u8) ?bool {
-        const val = o.get(key) orelse return null;
-        return switch (val) {
-            .bool => |b| b,
-            else => null,
-        };
-    }
-}.call;
-
-fn nestedInt(text: ?std.json.ObjectMap, top: std.json.ObjectMap, key: []const u8) ?i64 {
-    if (text) |t| {
-        if (getInt(t, key)) |v| return v;
-    }
-    return getInt(top, key);
-}
-
-fn nestedFloat(text: ?std.json.ObjectMap, top: std.json.ObjectMap, key: []const u8) ?f64 {
-    if (text) |t| {
-        if (getFloat(t, key)) |v| return v;
-    }
-    return getFloat(top, key);
-}
-
-fn toU32(v: ?i64, default: u32) u32 {
-    const n = v orelse return default;
-    return std.math.cast(u32, n) orelse default;
-}
-
-fn toF32(v: ?f64, default: f32) f32 {
-    const f = v orelse return default;
-    return @floatCast(f);
-}
-
-fn appendEosIds(allocator: std.mem.Allocator, list: *std.ArrayList(u32), val: std.json.Value) !void {
-    switch (val) {
-        .integer => |n| try appendEosId(allocator, list, n),
-        .array => |arr| {
-            for (arr.items) |item| {
-                const n: ?i64 = switch (item) {
-                    .integer => |v| v,
-                    .float => |f| @intFromFloat(f),
-                    else => null,
-                };
-                if (n) |v| try appendEosId(allocator, list, v);
-            }
-        },
-        else => {},
-    }
-}
-
-fn appendEosId(allocator: std.mem.Allocator, list: *std.ArrayList(u32), n: i64) !void {
-    const id = std.math.cast(u32, n) orelse return;
-    for (list.items) |existing| {
-        if (existing == id) return;
-    }
-    try list.append(allocator, id);
-}
-
 /// Parse Qwen3.8 config.json into Qwen38Config.
 /// Caller must call `cfg.deinit()` to free owned slices.
 pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Qwen38Config {
@@ -178,98 +98,68 @@ pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Q
     if (root != .object) return LoadError.InvalidConfig;
     const obj = root.object;
 
-    if (obj.get("model_type")) |mt| {
-        if (mt == .string and !std.mem.startsWith(u8, mt.string, "qwen3_5")) {
-            return LoadError.UnsupportedArchitecture;
-        }
+    if (jh.getOptStr(obj, "model_type")) |mt| {
+        if (!std.mem.startsWith(u8, mt, "qwen3_5")) return LoadError.UnsupportedArchitecture;
     }
 
-    const text: ?std.json.ObjectMap = blk: {
-        const tv = obj.get("text_config") orelse break :blk null;
-        if (tv != .object) break :blk null;
-        break :blk tv.object;
-    };
+    const text = jh.getObject(obj, "text_config");
 
     var cfg = Qwen38Config{ .allocator = allocator };
     errdefer cfg.deinit();
 
-    cfg.hidden_size = toU32(nestedInt(text, obj, "hidden_size"), cfg.hidden_size);
-    cfg.num_hidden_layers = toU32(nestedInt(text, obj, "num_hidden_layers"), cfg.num_hidden_layers);
-    cfg.vocab_size = toU32(nestedInt(text, obj, "vocab_size"), cfg.vocab_size);
-    cfg.intermediate_size = toU32(nestedInt(text, obj, "intermediate_size"), cfg.intermediate_size);
-    cfg.num_attention_heads = toU32(nestedInt(text, obj, "num_attention_heads"), cfg.num_attention_heads);
-    cfg.num_key_value_heads = toU32(nestedInt(text, obj, "num_key_value_heads"), cfg.num_key_value_heads);
-    cfg.head_dim = toU32(nestedInt(text, obj, "head_dim"), cfg.head_dim);
-    cfg.partial_rotary_factor = toF32(nestedFloat(text, obj, "partial_rotary_factor"), cfg.partial_rotary_factor);
-    cfg.rms_norm_eps = toF32(nestedFloat(text, obj, "rms_norm_eps"), cfg.rms_norm_eps);
-    cfg.attn_output_gate = blk: {
-        if (text) |t| {
-            if (getBool(t, "attn_output_gate")) |b| break :blk b;
-        }
-        break :blk cfg.attn_output_gate;
-    };
-    cfg.linear_num_key_heads = toU32(nestedInt(text, obj, "linear_num_key_heads"), cfg.linear_num_key_heads);
-    cfg.linear_num_value_heads = toU32(nestedInt(text, obj, "linear_num_value_heads"), cfg.linear_num_value_heads);
-    cfg.linear_key_head_dim = toU32(nestedInt(text, obj, "linear_key_head_dim"), cfg.linear_key_head_dim);
-    cfg.linear_value_head_dim = toU32(nestedInt(text, obj, "linear_value_head_dim"), cfg.linear_value_head_dim);
-    cfg.linear_conv_kernel_dim = toU32(nestedInt(text, obj, "linear_conv_kernel_dim"), cfg.linear_conv_kernel_dim);
+    cfg.hidden_size = jh.nestedIntDefault(u32, text, obj, "hidden_size", cfg.hidden_size);
+    cfg.num_hidden_layers = jh.nestedIntDefault(u32, text, obj, "num_hidden_layers", cfg.num_hidden_layers);
+    cfg.vocab_size = jh.nestedIntDefault(u32, text, obj, "vocab_size", cfg.vocab_size);
+    cfg.intermediate_size = jh.nestedIntDefault(u32, text, obj, "intermediate_size", cfg.intermediate_size);
+    cfg.num_attention_heads = jh.nestedIntDefault(u32, text, obj, "num_attention_heads", cfg.num_attention_heads);
+    cfg.num_key_value_heads = jh.nestedIntDefault(u32, text, obj, "num_key_value_heads", cfg.num_key_value_heads);
+    cfg.head_dim = jh.nestedIntDefault(u32, text, obj, "head_dim", cfg.head_dim);
+    cfg.partial_rotary_factor = jh.nestedFloatDefault(f32, text, obj, "partial_rotary_factor", cfg.partial_rotary_factor);
+    cfg.rms_norm_eps = jh.nestedFloatDefault(f32, text, obj, "rms_norm_eps", cfg.rms_norm_eps);
+    if (text) |t| cfg.attn_output_gate = jh.getBool(t, "attn_output_gate", cfg.attn_output_gate);
+    cfg.linear_num_key_heads = jh.nestedIntDefault(u32, text, obj, "linear_num_key_heads", cfg.linear_num_key_heads);
+    cfg.linear_num_value_heads = jh.nestedIntDefault(u32, text, obj, "linear_num_value_heads", cfg.linear_num_value_heads);
+    cfg.linear_key_head_dim = jh.nestedIntDefault(u32, text, obj, "linear_key_head_dim", cfg.linear_key_head_dim);
+    cfg.linear_value_head_dim = jh.nestedIntDefault(u32, text, obj, "linear_value_head_dim", cfg.linear_value_head_dim);
+    cfg.linear_conv_kernel_dim = jh.nestedIntDefault(u32, text, obj, "linear_conv_kernel_dim", cfg.linear_conv_kernel_dim);
 
     // rope_theta + MRoPE layout live under text_config.rope_parameters.
     if (text) |t| {
-        if (t.get("rope_parameters")) |rp| {
-            if (rp == .object) {
-                const rpo = rp.object;
-                cfg.rope_theta = toF32(getFloat(rpo, "rope_theta"), cfg.rope_theta);
-                if (getBool(rpo, "mrope_interleaved")) |b| cfg.mrope_interleaved = b;
-                if (rpo.get("mrope_section")) |ms| {
-                    if (ms != .array) return LoadError.InvalidConfig;
-                    if (ms.array.items.len != 3) return LoadError.InvalidConfig;
-                    var section: [3]u32 = undefined;
-                    for (ms.array.items, 0..) |item, i| {
-                        const n: i64 = switch (item) {
-                            .integer => |v| v,
-                            .float => |f| @intFromFloat(f),
-                            else => return LoadError.InvalidConfig,
-                        };
-                        section[i] = std.math.cast(u32, n) orelse return LoadError.InvalidConfig;
-                    }
-                    cfg.mrope_section = section;
-                }
-            }
+        if (jh.getObject(t, "rope_parameters")) |rpo| {
+            cfg.rope_theta = jh.getFloat(f32, rpo, "rope_theta", cfg.rope_theta);
+            cfg.mrope_interleaved = jh.getBool(rpo, "mrope_interleaved", cfg.mrope_interleaved);
+            if (rpo.get("mrope_section")) |ms| cfg.mrope_section = try jh.parseMropeSection(ms);
         }
     }
 
     // Vision tower config (top-level `vision_config`).
-    if (obj.get("vision_config")) |vc| {
-        if (vc == .object) {
-            const v = vc.object;
-            cfg.vision.depth = toU32(getInt(v, "depth"), cfg.vision.depth);
-            cfg.vision.hidden = toU32(getInt(v, "hidden_size"), cfg.vision.hidden);
-            cfg.vision.heads = toU32(getInt(v, "num_heads"), cfg.vision.heads);
-            cfg.vision.intermediate = toU32(getInt(v, "intermediate_size"), cfg.vision.intermediate);
-            cfg.vision.patch = toU32(getInt(v, "patch_size"), cfg.vision.patch);
-            cfg.vision.temporal_patch = toU32(getInt(v, "temporal_patch_size"), cfg.vision.temporal_patch);
-            cfg.vision.merge = toU32(getInt(v, "spatial_merge_size"), cfg.vision.merge);
-            cfg.vision.out_hidden = toU32(getInt(v, "out_hidden_size"), cfg.vision.out_hidden);
-            cfg.vision.num_pos = toU32(getInt(v, "num_position_embeddings"), cfg.vision.num_pos);
-            cfg.vision.in_ch = toU32(getInt(v, "in_channels"), cfg.vision.in_ch);
-        }
+    if (jh.getObject(obj, "vision_config")) |v| {
+        cfg.vision.depth = jh.getInt(u32, v, "depth", cfg.vision.depth);
+        cfg.vision.hidden = jh.getInt(u32, v, "hidden_size", cfg.vision.hidden);
+        cfg.vision.heads = jh.getInt(u32, v, "num_heads", cfg.vision.heads);
+        cfg.vision.intermediate = jh.getInt(u32, v, "intermediate_size", cfg.vision.intermediate);
+        cfg.vision.patch = jh.getInt(u32, v, "patch_size", cfg.vision.patch);
+        cfg.vision.temporal_patch = jh.getInt(u32, v, "temporal_patch_size", cfg.vision.temporal_patch);
+        cfg.vision.merge = jh.getInt(u32, v, "spatial_merge_size", cfg.vision.merge);
+        cfg.vision.out_hidden = jh.getInt(u32, v, "out_hidden_size", cfg.vision.out_hidden);
+        cfg.vision.num_pos = jh.getInt(u32, v, "num_position_embeddings", cfg.vision.num_pos);
+        cfg.vision.in_ch = jh.getInt(u32, v, "in_channels", cfg.vision.in_ch);
     }
 
     // Special token ids for image/video spans.
-    cfg.image_token_id = toU32(getInt(obj, "image_token_id"), cfg.image_token_id);
-    cfg.video_token_id = toU32(getInt(obj, "video_token_id"), cfg.video_token_id);
-    cfg.vision_start_token_id = toU32(getInt(obj, "vision_start_token_id"), cfg.vision_start_token_id);
-    cfg.vision_end_token_id = toU32(getInt(obj, "vision_end_token_id"), cfg.vision_end_token_id);
+    cfg.image_token_id = jh.getInt(u32, obj, "image_token_id", cfg.image_token_id);
+    cfg.video_token_id = jh.getInt(u32, obj, "video_token_id", cfg.video_token_id);
+    cfg.vision_start_token_id = jh.getInt(u32, obj, "vision_start_token_id", cfg.vision_start_token_id);
+    cfg.vision_end_token_id = jh.getInt(u32, obj, "vision_end_token_id", cfg.vision_end_token_id);
 
     // eos_token_id: union of text_config and top-level values (each an integer
     // or array), deduplicated, text_config entries first.
     var eos_list = std.ArrayList(u32).empty;
     defer eos_list.deinit(allocator);
     if (text) |t| {
-        if (t.get("eos_token_id")) |v| try appendEosIds(allocator, &eos_list, v);
+        if (t.get("eos_token_id")) |v| try jh.appendEosList(allocator, &eos_list, v);
     }
-    if (obj.get("eos_token_id")) |v| try appendEosIds(allocator, &eos_list, v);
+    if (obj.get("eos_token_id")) |v| try jh.appendEosList(allocator, &eos_list, v);
     if (eos_list.items.len > 0) cfg.eos_token_ids = try eos_list.toOwnedSlice(allocator);
 
     // layer_types: collect indices of "full_attention" entries.
@@ -293,12 +183,9 @@ pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Q
     }
 
     // Top-level quantization defaults.
-    if (obj.get("quantization")) |q_val| {
-        if (q_val == .object) {
-            const q = q_val.object;
-            cfg.quant_bits_default = @intCast(@min(255, @max(0, getInt(q, "bits") orelse cfg.quant_bits_default)));
-            cfg.quant_group_size = toU32(getInt(q, "group_size"), cfg.quant_group_size);
-        }
+    if (jh.getObject(obj, "quantization")) |q| {
+        cfg.quant_bits_default = jh.getInt(u8, q, "bits", cfg.quant_bits_default);
+        cfg.quant_group_size = jh.getInt(u32, q, "group_size", cfg.quant_group_size);
     }
 
     return cfg;

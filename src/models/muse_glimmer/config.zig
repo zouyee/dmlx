@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const jh = @import("../common/json_helpers.zig");
 
 pub const LayerKind = enum(u8) {
     sliding_attention,
@@ -121,51 +122,47 @@ pub const MuseGlimmerConfig = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
         defer parsed.deinit();
 
-        const root = parsed.value;
-        if (root != .object) return error.InvalidConfig;
+        const root_val = parsed.value;
+        if (root_val != .object) return error.InvalidConfig;
+        const root = root_val.object;
 
         var cfg = MuseGlimmerConfig{};
         errdefer cfg.deinit(allocator);
 
-        if (getInt(root, "image_token_id")) |v| cfg.image_token_id = @intCast(v);
-        if (getInt(root, "video_token_id")) |v| cfg.video_token_id = @intCast(v);
-        if (getInt(root, "out_hidden_size")) |v| cfg.out_hidden_size = @intCast(v);
-        if (getInt(root, "projector_hidden_size")) |v| cfg.projector_hidden_size = @intCast(v);
+        cfg.image_token_id = jh.getInt(u32, root, "image_token_id", cfg.image_token_id);
+        cfg.video_token_id = jh.getInt(u32, root, "video_token_id", cfg.video_token_id);
+        cfg.out_hidden_size = jh.getInt(usize, root, "out_hidden_size", cfg.out_hidden_size);
+        cfg.projector_hidden_size = jh.getInt(usize, root, "projector_hidden_size", cfg.projector_hidden_size);
 
-        if (root.object.get("quantization") orelse root.object.get("quantization_config")) |q| {
-            if (q == .object) {
-                if (getInt(q, "group_size")) |v| cfg.quant_group_size = @intCast(v);
-                if (getInt(q, "bits")) |v| cfg.quant_bits = @intCast(v);
-            }
+        if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
+            cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
+            cfg.quant_bits = jh.getInt(u32, q, "bits", cfg.quant_bits);
         }
 
-        const tc = root.object.get("text_config") orelse root;
-        if (tc != .object) return error.InvalidConfig;
+        const tc = jh.getObject(root, "text_config") orelse root;
 
-        if (getInt(tc, "vocab_size")) |v| cfg.text.vocab_size = @intCast(v);
-        if (getInt(tc, "hidden_size")) |v| cfg.text.hidden_size = @intCast(v);
-        if (getInt(tc, "intermediate_size")) |v| cfg.text.intermediate_size = @intCast(v);
-        if (getInt(tc, "num_hidden_layers")) |v| cfg.text.num_hidden_layers = @intCast(v);
-        if (getInt(tc, "num_attention_heads")) |v| cfg.text.num_attention_heads = @intCast(v);
-        if (getInt(tc, "num_key_value_heads")) |v| cfg.text.num_key_value_heads = @intCast(v);
-        if (getInt(tc, "head_dim")) |v| cfg.text.head_dim = @intCast(v);
-        if (getInt(tc, "max_position_embeddings")) |v| cfg.text.max_position_embeddings = @intCast(v);
-        if (getInt(tc, "sliding_window")) |v| cfg.text.sliding_window = @intCast(v);
-        if (getFloat(tc, "rms_norm_eps")) |v| cfg.text.rms_norm_eps = v;
-        if (getFloat(tc, "post_norm_eps")) |v| cfg.text.post_norm_eps = v;
-        if (getFloat(tc, "rope_theta")) |v| cfg.text.rope_theta = v;
-        if (tc.object.get("rope_parameters")) |rp| {
-            if (rp == .object) {
-                if (getFloat(rp, "rope_theta")) |v| cfg.text.rope_theta = v;
-            }
+        cfg.text.vocab_size = jh.getInt(usize, tc, "vocab_size", cfg.text.vocab_size);
+        cfg.text.hidden_size = jh.getInt(usize, tc, "hidden_size", cfg.text.hidden_size);
+        cfg.text.intermediate_size = jh.getInt(usize, tc, "intermediate_size", cfg.text.intermediate_size);
+        cfg.text.num_hidden_layers = jh.getInt(usize, tc, "num_hidden_layers", cfg.text.num_hidden_layers);
+        cfg.text.num_attention_heads = jh.getInt(usize, tc, "num_attention_heads", cfg.text.num_attention_heads);
+        cfg.text.num_key_value_heads = jh.getInt(usize, tc, "num_key_value_heads", cfg.text.num_key_value_heads);
+        cfg.text.head_dim = jh.getInt(usize, tc, "head_dim", cfg.text.head_dim);
+        cfg.text.max_position_embeddings = jh.getInt(usize, tc, "max_position_embeddings", cfg.text.max_position_embeddings);
+        cfg.text.sliding_window = jh.getInt(usize, tc, "sliding_window", cfg.text.sliding_window);
+        cfg.text.rms_norm_eps = jh.getFloat(f32, tc, "rms_norm_eps", cfg.text.rms_norm_eps);
+        cfg.text.post_norm_eps = jh.getFloat(f32, tc, "post_norm_eps", cfg.text.post_norm_eps);
+        cfg.text.rope_theta = jh.getFloat(f32, tc, "rope_theta", cfg.text.rope_theta);
+        if (jh.getObject(tc, "rope_parameters")) |rp| {
+            cfg.text.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.text.rope_theta);
         }
-        if (getFloat(tc, "qk_scale_factor")) |v| cfg.text.qk_scale_factor = v;
-        if (getFloat(tc, "output_multiplier")) |v| cfg.text.output_multiplier = v;
-        if (getFloat(tc, "final_logit_softcapping")) |v| cfg.text.final_logit_softcapping = v;
-        if (getBool(tc, "tie_word_embeddings")) |v| cfg.text.tie_word_embeddings = v;
-        if (getBool(tc, "attention_bias")) |v| cfg.text.attention_bias = v;
-        if (getInt(tc, "bos_token_id")) |v| cfg.text.bos_token_id = @intCast(v);
-        if (tc.object.get("eos_token_id")) |eos| {
+        cfg.text.qk_scale_factor = jh.getFloat(f32, tc, "qk_scale_factor", cfg.text.qk_scale_factor);
+        cfg.text.output_multiplier = jh.getFloat(f32, tc, "output_multiplier", cfg.text.output_multiplier);
+        cfg.text.final_logit_softcapping = jh.getFloat(f32, tc, "final_logit_softcapping", cfg.text.final_logit_softcapping);
+        cfg.text.tie_word_embeddings = jh.getBool(tc, "tie_word_embeddings", cfg.text.tie_word_embeddings);
+        cfg.text.attention_bias = jh.getBool(tc, "attention_bias", cfg.text.attention_bias);
+        cfg.text.bos_token_id = jh.getInt(u32, tc, "bos_token_id", cfg.text.bos_token_id);
+        if (tc.get("eos_token_id")) |eos| {
             switch (eos) {
                 .integer => |i| cfg.text.eos_token_id = @intCast(i),
                 .array => |arr| if (arr.items.len > 0 and arr.items[0] == .integer) {
@@ -188,7 +185,7 @@ pub const MuseGlimmerConfig = struct {
             thetas[i] = if (is_full) 0.0 else cfg.text.rope_theta;
         }
 
-        if (tc.object.get("layer_types")) |lt| {
+        if (tc.get("layer_types")) |lt| {
             if (lt == .array) {
                 for (lt.array.items, 0..) |item, i| {
                     if (i >= n_layers) break;
@@ -201,15 +198,11 @@ pub const MuseGlimmerConfig = struct {
                 }
             }
         }
-        if (tc.object.get("layer_rope_theta")) |lrt| {
+        if (tc.get("layer_rope_theta")) |lrt| {
             if (lrt == .array) {
                 for (lrt.array.items, 0..) |item, i| {
                     if (i >= n_layers) break;
-                    switch (item) {
-                        .float => |f| thetas[i] = @floatCast(f),
-                        .integer => |iv| thetas[i] = @floatFromInt(iv),
-                        else => {},
-                    }
+                    thetas[i] = jh.jsonFloat(f32, item, thetas[i]);
                 }
             }
         }
@@ -217,36 +210,32 @@ pub const MuseGlimmerConfig = struct {
         cfg.text.layer_types = types;
         cfg.text.layer_rope_theta = thetas;
 
-        if (root.object.get("vision_config")) |vc| {
-            if (vc == .object) {
-                cfg.has_vision = true;
-                if (getInt(vc, "hidden_size")) |v| cfg.vision.hidden_size = @intCast(v);
-                if (getInt(vc, "intermediate_size")) |v| cfg.vision.intermediate_size = @intCast(v);
-                if (getInt(vc, "num_hidden_layers")) |v| cfg.vision.num_hidden_layers = @intCast(v);
-                if (getInt(vc, "num_attention_heads")) |v| cfg.vision.num_attention_heads = @intCast(v);
-                if (getInt(vc, "patch_size")) |v| cfg.vision.patch_size = @intCast(v);
-                if (getInt(vc, "patch_temporal")) |v| cfg.vision.patch_temporal = @intCast(v);
-                if (getInt(vc, "merge_size")) |v| cfg.vision.merge_size = @intCast(v);
-                if (getInt(vc, "pos_emb_height")) |v| cfg.vision.pos_emb_height = @intCast(v);
-                if (getInt(vc, "pos_emb_width")) |v| cfg.vision.pos_emb_width = @intCast(v);
-                if (getFloat(vc, "layer_norm_eps")) |v| cfg.vision.layer_norm_eps = v;
-                if (vc.object.get("rope_parameters")) |rp| {
-                    if (rp == .object) {
-                        if (getFloat(rp, "rope_theta")) |v| cfg.vision.rope_theta = v;
+        if (jh.getObject(root, "vision_config")) |vc| {
+            cfg.has_vision = true;
+            cfg.vision.hidden_size = jh.getInt(usize, vc, "hidden_size", cfg.vision.hidden_size);
+            cfg.vision.intermediate_size = jh.getInt(usize, vc, "intermediate_size", cfg.vision.intermediate_size);
+            cfg.vision.num_hidden_layers = jh.getInt(usize, vc, "num_hidden_layers", cfg.vision.num_hidden_layers);
+            cfg.vision.num_attention_heads = jh.getInt(usize, vc, "num_attention_heads", cfg.vision.num_attention_heads);
+            cfg.vision.patch_size = jh.getInt(usize, vc, "patch_size", cfg.vision.patch_size);
+            cfg.vision.patch_temporal = jh.getInt(usize, vc, "patch_temporal", cfg.vision.patch_temporal);
+            cfg.vision.merge_size = jh.getInt(usize, vc, "merge_size", cfg.vision.merge_size);
+            cfg.vision.pos_emb_height = jh.getInt(usize, vc, "pos_emb_height", cfg.vision.pos_emb_height);
+            cfg.vision.pos_emb_width = jh.getInt(usize, vc, "pos_emb_width", cfg.vision.pos_emb_width);
+            cfg.vision.layer_norm_eps = jh.getFloat(f32, vc, "layer_norm_eps", cfg.vision.layer_norm_eps);
+            if (jh.getObject(vc, "rope_parameters")) |rp| {
+                cfg.vision.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.vision.rope_theta);
+            }
+            if (vc.get("layer_types")) |lt| {
+                if (lt == .array and lt.array.items.len > 0) {
+                    const vtypes = try allocator.alloc(VisionLayerKind, lt.array.items.len);
+                    errdefer allocator.free(vtypes);
+                    for (lt.array.items, 0..) |item, i| {
+                        vtypes[i] = if (item == .string and std.mem.eql(u8, item.string, "full_attention"))
+                            .full_attention
+                        else
+                            .window_attention;
                     }
-                }
-                if (vc.object.get("layer_types")) |lt| {
-                    if (lt == .array and lt.array.items.len > 0) {
-                        const vtypes = try allocator.alloc(VisionLayerKind, lt.array.items.len);
-                        errdefer allocator.free(vtypes);
-                        for (lt.array.items, 0..) |item, i| {
-                            vtypes[i] = if (item == .string and std.mem.eql(u8, item.string, "full_attention"))
-                                .full_attention
-                            else
-                                .window_attention;
-                        }
-                        cfg.vision.layer_types = vtypes;
-                    }
+                    cfg.vision.layer_types = vtypes;
                 }
             }
         }
@@ -254,31 +243,6 @@ pub const MuseGlimmerConfig = struct {
         return cfg;
     }
 };
-
-fn getInt(obj: std.json.Value, key: []const u8) ?i64 {
-    const val = obj.object.get(key) orelse return null;
-    return switch (val) {
-        .integer => |i| i,
-        else => null,
-    };
-}
-
-fn getFloat(obj: std.json.Value, key: []const u8) ?f32 {
-    const val = obj.object.get(key) orelse return null;
-    return switch (val) {
-        .float => |f| @floatCast(f),
-        .integer => |i| @floatFromInt(i),
-        else => null,
-    };
-}
-
-fn getBool(obj: std.json.Value, key: []const u8) ?bool {
-    const val = obj.object.get(key) orelse return null;
-    return switch (val) {
-        .bool => |b| b,
-        else => null,
-    };
-}
 
 test "MuseGlimmerConfig: default 52-layer 3:1 sliding/NoPE schedule" {
     const allocator = std.testing.allocator;

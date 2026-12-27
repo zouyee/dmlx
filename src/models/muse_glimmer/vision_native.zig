@@ -14,6 +14,8 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../../metal_infer/multimodal_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const vit_ane_mod = @import("../../vision/vit_ane.zig");
+const nw = @import("../common/native_weights.zig");
+const vw = @import("../common/vision_weights.zig");
 const config_mod = @import("config.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -29,71 +31,9 @@ pub const GridTHW = struct {
     w: usize,
 };
 
-const NativeLinear = struct {
-    w: Buf = .{},
-    b: Buf = .{},
-    has_bias: bool = false,
-    is_bf16: bool = true,
-    n: i32 = 0,
-    k: i32 = 0,
-
-    fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        if (self.has_bias) rt.freeBuf(&self.b);
-    }
-
-    fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8, stem: []const u8, want_bias: bool) !NativeLinear {
-        var wb: [256]u8 = undefined;
-        const w_name = try std.fmt.bufPrint(&wb, "{s}{s}.weight", .{ prefix, stem });
-        const wi = idx.get(w_name) orelse return error.MissingTensor;
-        if (wi.shape.len != 2) return error.UnexpectedLinearShape;
-        var lin: NativeLinear = .{
-            .n = @intCast(wi.shape[0]),
-            .k = @intCast(wi.shape[1]),
-            .is_bf16 = (wi.dtype == .BF16),
-        };
-        errdefer lin.deinit(rt);
-        lin.w = try loadRaw(rt, idx, pool, w_name);
-        if (want_bias) {
-            var bb: [256]u8 = undefined;
-            const b_name = try std.fmt.bufPrint(&bb, "{s}{s}.bias", .{ prefix, stem });
-            if (idx.get(b_name) != null) {
-                lin.b = try loadRaw(rt, idx, pool, b_name);
-                lin.has_bias = true;
-            }
-        }
-        return lin;
-    }
-
-    fn apply(self: *const NativeLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool) !void {
-        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
-        try mm.gemm(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res);
-    }
-};
-
-const NativeLN = struct {
-    w: Buf = .{},
-    b: Buf = .{},
-    is_bf16: bool = true,
-
-    fn deinit(self: *NativeLN, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.b);
-    }
-
-    fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8, stem: []const u8) !NativeLN {
-        var wb: [256]u8 = undefined;
-        var bb: [256]u8 = undefined;
-        const wn = try std.fmt.bufPrint(&wb, "{s}{s}.weight", .{ prefix, stem });
-        const bn = try std.fmt.bufPrint(&bb, "{s}{s}.bias", .{ prefix, stem });
-        const wi = idx.get(wn) orelse return error.MissingTensor;
-        var ln: NativeLN = .{ .is_bf16 = (wi.dtype == .BF16) };
-        errdefer ln.deinit(rt);
-        ln.w = try loadRaw(rt, idx, pool, wn);
-        ln.b = try loadRaw(rt, idx, pool, bn);
-        return ln;
-    }
-};
+const NativeLinear = vw.VisionLinear;
+const NativeLN = vw.VisionNorm;
+const loadRaw = nw.loadRawBuf;
 
 const NativeMuseVisBlock = struct {
     norm1: NativeLN = .{},
@@ -176,7 +116,7 @@ pub const MuseGlimmerVisionNative = struct {
         errdefer allocator.free(pos_table_f32);
         try idx.loadAsF32Into(pool, pos_name, pos_table_f32, allocator);
 
-        var ln_pre = try NativeLN.load(rt, idx, pool, prefix, "vision_tower.ln_pre");
+        var ln_pre = try NativeLN.loadWithBias(rt, idx, pool, prefix, "vision_tower.ln_pre");
         errdefer ln_pre.deinit(rt);
 
         const layers = try allocator.alloc(NativeMuseVisBlock, cfg.vision.num_hidden_layers);
@@ -194,8 +134,8 @@ pub const MuseGlimmerVisionNative = struct {
                 .is_full_attention = cfg.vision.isFullAttention(li),
             };
             errdefer blk.deinit(rt);
-            blk.norm1 = try NativeLN.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm1", .{lp}));
-            blk.norm2 = try NativeLN.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm2", .{lp}));
+            blk.norm1 = try NativeLN.loadWithBias(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm1", .{lp}));
+            blk.norm2 = try NativeLN.loadWithBias(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm2", .{lp}));
             blk.q_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.q_proj", .{lp}), true);
             blk.k_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.k_proj", .{lp}), true);
             blk.v_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.v_proj", .{lp}), true);
@@ -205,7 +145,7 @@ pub const MuseGlimmerVisionNative = struct {
             layers[li] = blk;
         }
 
-        var ln_post = try NativeLN.load(rt, idx, pool, prefix, "vision_tower.ln_post");
+        var ln_post = try NativeLN.loadWithBias(rt, idx, pool, prefix, "vision_tower.ln_post");
         errdefer ln_post.deinit(rt);
         var adapter_fc1 = try NativeLinear.load(rt, idx, pool, prefix, "vision_adapter.fc1", false);
         errdefer adapter_fc1.deinit(rt);
@@ -439,35 +379,7 @@ pub const MuseGlimmerVisionNative = struct {
 };
 
 fn fillRope2d(cos_dst: []f32, sin_dst: []f32, g: GridTHW, head_dim: usize, theta: f32) void {
-    const rot_dim = head_dim / 2;
-    const n_freq = rot_dim / 2;
-    var cursor: usize = 0;
-    for (0..g.t) |_| {
-        for (0..g.h) |r| {
-            for (0..g.w) |c| {
-                const off = cursor * rot_dim;
-                for (0..n_freq) |j| {
-                    const inv = std.math.pow(f64, @as(f64, theta), -2.0 * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(rot_dim)));
-                    const ah: f32 = @floatCast(@as(f64, @floatFromInt(r)) * inv);
-                    const aw: f32 = @floatCast(@as(f64, @floatFromInt(c)) * inv);
-                    cos_dst[off + j] = @cos(ah);
-                    sin_dst[off + j] = @sin(ah);
-                    cos_dst[off + n_freq + j] = @cos(aw);
-                    sin_dst[off + n_freq + j] = @sin(aw);
-                }
-                cursor += 1;
-            }
-        }
-    }
-}
-
-fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
+    vw.fillRope2d(cos_dst, sin_dst, g.t, g.h, g.w, head_dim, theta, false);
 }
 
 test "MuseGlimmerVisionNative zero-MLX toy safetensors encode test" {

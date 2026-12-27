@@ -46,9 +46,6 @@ fn inkling2Loader(
     return inkling2_adapter.load(allocator, model_path, io);
 }
 
-const findAgentPrefixBoundary = spec_common.findAgentPrefixBoundary;
-const commonPrefixLen = spec_common.commonPrefixLen;
-const resolveAgentPrefixBoundary = spec_common.resolveAgentPrefixBoundary;
 const resolveDrafterDir = spec_common.resolveDrafterDir;
 
 fn qwen4Loader(
@@ -326,34 +323,4 @@ test "Property 4: Model Registry Lookup Correctness — registered succeed, unre
             try std.testing.expectEqual(RegistryError.UnsupportedArchitecture, err);
         }
     }
-}
-
-test "resolveAgentPrefixBoundary narrows to LCP when dynamic tail diverges" {
-    const im_end: u32 = 248046;
-    var task1: [700]u32 = undefined;
-    var task2: [700]u32 = undefined;
-    for (0..700) |i| {
-        task1[i] = @intCast(i + 10);
-        task2[i] = @intCast(i + 10);
-    }
-    // Dynamic cwd suffix starts at token 580; system message ends at 610; user message ends at 690.
-    task1[609] = im_end;
-    task2[609] = im_end;
-    task1[689] = im_end;
-    task2[689] = im_end;
-    task2[580] = 99999;
-
-    // Task 1 (no previous snapshot): cuts at <|im_end|> of system prompt (610).
-    const cut1 = resolveAgentPrefixBoundary(&task1, null, im_end, 512, 696);
-    try std.testing.expectEqual(@as(?usize, 610), cut1);
-
-    // Task 2 (same harness, different temp cwd at 580): narrows to exact LCP (580).
-    const cut2 = resolveAgentPrefixBoundary(&task2, task1[0..cut1.?], im_end, 512, 696);
-    try std.testing.expectEqual(@as(?usize, 580), cut2);
-
-    // Different harness (diverges at token 10 < min_len): falls back to findAgentPrefixBoundary.
-    var other = task1;
-    other[10] = 88888;
-    const cut_other = resolveAgentPrefixBoundary(&other, task1[0..cut1.?], im_end, 512, 696);
-    try std.testing.expectEqual(@as(?usize, 610), cut_other);
 }

@@ -6,7 +6,6 @@
 
 /// Engine Loop — Main inference worker for the HTTP server (pure native Metal + ANE).
 const std = @import("std");
-const HostTensor = @import("../host_tensor.zig").HostTensor;
 const generation_mod = @import("../generation.zig");
 const request_state = @import("request_state.zig");
 const request_queue = @import("request_queue.zig");
@@ -23,11 +22,11 @@ const RequestState = request_state.RequestState;
 const RequestQueue = request_queue.RequestQueue;
 const EmbedQueue = @import("embed_queue.zig").EmbedQueue;
 const CompletionSignal = completion_signal.CompletionSignal;
+const TokenEvent = completion_signal.TokenEvent;
 const TokenFinishReason = completion_signal.TokenEvent.FinishReason;
 const sampling_mod = @import("../sampling.zig");
 const streaming_mod = @import("../tokenizer/streaming.zig");
 const stop_matcher_mod = @import("stop_matcher.zig");
-const StopMatcher = stop_matcher_mod.StopMatcher;
 const SamplerConfig = sampling_mod.SamplerConfig;
 
 /// Platform-native sleep that does NOT enter the std.Io event loop.
@@ -50,78 +49,6 @@ pub fn isShutdownRequested() bool {
     return g_shutdown_requested.load(.acquire);
 }
 
-pub const StreamCallbackCtx = struct {
-    signal: *CompletionSignal,
-    io: std.Io,
-    tokenizer: root.tokenizer.TokenizerStrategy,
-    allocator: std.mem.Allocator,
-    stop_tokens: []const u32,
-    stop_matcher: ?StopMatcher,
-    detok: streaming_mod.StreamingDetokenizer,
-    token_count: usize,
-    max_tokens: usize,
-    stopped: bool,
-
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, signal: *CompletionSignal, tokenizer: root.tokenizer.TokenizerStrategy, stop_strings: ?[]const []const u8, stop_tokens: []const u32, max_tokens: usize) StreamCallbackCtx {
-        return .{
-            .signal = signal,
-            .io = io,
-            .tokenizer = tokenizer,
-            .allocator = allocator,
-            .stop_tokens = stop_tokens,
-            .stop_matcher = if (stop_strings) |strings| (if (strings.len > 0) StopMatcher.init(strings) else null) else null,
-            .detok = streaming_mod.StreamingDetokenizer.init(allocator, tokenizer),
-            .token_count = 0,
-            .max_tokens = max_tokens,
-            .stopped = false,
-        };
-    }
-
-    pub fn deinit(self: *StreamCallbackCtx) void {
-        if (self.stop_matcher) |*m| m.deinit(self.allocator);
-        self.detok.deinit();
-    }
-
-    pub fn callback(ctx_ptr: *anyopaque, token: u32, is_done: bool) void {
-        const self: *StreamCallbackCtx = @ptrCast(@alignCast(ctx_ptr));
-        if (self.stopped) return;
-
-        const is_stop = generation_mod.isStopToken(token, self.stop_tokens);
-        const delta: ?[]u8 = if (is_stop) null else self.detok.addToken(token) catch return;
-        defer if (delta) |d| self.allocator.free(d);
-        self.token_count += 1;
-
-        var finish_reason: ?TokenFinishReason = null;
-        if (is_done) {
-            finish_reason = if (is_stop) .stop else .length;
-        }
-        const ends = is_done or self.token_count >= self.max_tokens;
-
-        var tail: ?[]u8 = null;
-        defer if (tail) |t| self.allocator.free(t);
-        if (ends) {
-            tail = self.detok.flush() catch null;
-        }
-
-        const raw = joinDeltas(self.allocator, delta, tail) catch return;
-        defer if (raw.len > 0) self.allocator.free(raw);
-        var token_text: []const u8 = raw;
-        if (self.stop_matcher) |*m| {
-            token_text = m.push(self.allocator, raw, ends) catch return;
-            if (m.stopped) {
-                self.stopped = true;
-                finish_reason = .stop;
-            }
-        }
-
-        const is_final = ends or self.stopped;
-        if (is_final and finish_reason == null) {
-            finish_reason = .length;
-        }
-        self.signal.deliverToken(self.io, token, token_text, is_final, finish_reason);
-    }
-};
-
 fn joinDeltas(allocator: std.mem.Allocator, a: ?[]const u8, b: ?[]const u8) ![]const u8 {
     const a_len = if (a) |s| s.len else 0;
     const b_len = if (b) |s| s.len else 0;
@@ -129,17 +56,6 @@ fn joinDeltas(allocator: std.mem.Allocator, a: ?[]const u8, b: ?[]const u8) ![]c
     if (a) |s| @memcpy(out[0..a_len], s);
     if (b) |s| @memcpy(out[a_len..], s);
     return out;
-}
-
-pub fn finishReasonForTokens(tokens: []const u32, gen_config: GenerateConfig) TokenFinishReason {
-    if (tokens.len > 0 and generation_mod.isStopToken(tokens[tokens.len - 1], gen_config.stop_tokens)) return .stop;
-    if (tokens.len >= gen_config.max_tokens) return .length;
-    return .stop;
-}
-
-pub fn stripTrailingStopToken(tokens: []const u32, gen_config: GenerateConfig) []const u32 {
-    if (tokens.len > 0 and generation_mod.isStopToken(tokens[tokens.len - 1], gen_config.stop_tokens)) return tokens[0 .. tokens.len - 1];
-    return tokens;
 }
 
 /// mach_absolute_time ticks to ns (timebase 125/3 on Apple Silicon).
@@ -160,12 +76,6 @@ fn requestPhases(req: *const RequestState, end_ticks: u64) [metrics_mod.phase_na
         if (speculative) req.mtp_phase_ns[1] else null,
         if (speculative) req.mtp_phase_ns[2] else null,
     };
-}
-
-pub fn monotonicNs() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
 pub const EngineConfig = struct {
@@ -462,32 +372,49 @@ pub const EngineLoop = struct {
         const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
         const vision = req.vision orelse return error.VisionNotSupported;
         const greedy = gen_config.temperature <= 0.0;
-        const use_spec = greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
-        const use_spec_sampled = !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
 
         const logits_tensor = try vision_ops.prefill(self.model.ptr, req.prompt_tokens, vision);
         defer logits_tensor.deinit();
         const first_logits = try logits_tensor.dataSlice(f32);
 
         var prng = std.Random.DefaultPrng.init(gen_config.seed);
-        var next_tok: u32 = if (greedy)
-            argmaxF32(first_logits)
+        const first_tok: u32 = if (greedy)
+            sampling_mod.argmaxSlice(first_logits)
         else
-            sampleNativeF32(first_logits, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
+            sampling_mod.sampleFastF32(first_logits, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
 
-        const vocab = self.model.config.vocab_size;
-        const logits_buf: ?[]f32 = if (!greedy and !use_spec_sampled) try self.allocator.alloc(f32, vocab) else null;
-        defer if (logits_buf) |lb| self.allocator.free(lb);
+        try self.runSingleSlotDecodeLoop(req, gen_config, nd, first_tok, &prng, null);
+    }
+
+    fn runSingleSlotDecodeLoop(
+        self: *EngineLoop,
+        req: *RequestState,
+        gen_config: GenerateConfig,
+        nd: *const generation_mod.NativeDecodeOps,
+        first_tok: u32,
+        prng: *std.Random.DefaultPrng,
+        existing_logits_buf: ?[]f32,
+    ) !void {
+        const greedy = gen_config.temperature <= 0.0;
+        const use_spec = greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
+        const use_spec_sampled = !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
+        const need_logits = !greedy and !use_spec_sampled;
+
+        const owned_logits: ?[]f32 = if (need_logits and existing_logits_buf == null)
+            try self.allocator.alloc(f32, self.model.config.vocab_size)
+        else
+            null;
+        defer if (owned_logits) |lb| self.allocator.free(lb);
+        const logits_buf = existing_logits_buf orelse owned_logits;
 
         var emit_buf: [generation_mod.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
-        emit_buf[0] = next_tok;
+        emit_buf[0] = first_tok;
         var emit_count: usize = 1;
+        var next_tok = first_tok;
 
         while (true) {
-            for (emit_buf[0..emit_count]) |tok| {
-                if (try self.emitNativeToken(req, tok)) return;
-                next_tok = tok;
-            }
+            if (try self.emitNativeBurst(req, emit_buf[0..emit_count], &next_tok)) return;
+
             if (use_spec) {
                 emit_count = try nd.stepSpeculative.?(self.model.ptr, next_tok, &emit_buf);
                 if (emit_count == 0) return error.NativeSpeculativeEmpty;
@@ -503,24 +430,12 @@ pub const EngineLoop = struct {
                 const one = [_]u32{next_tok};
                 var tok = try nd.forward(self.model.ptr, &one, logits_buf);
                 if (!greedy) {
-                    tok = sampleNativeF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
+                    tok = sampling_mod.sampleFastF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
                 }
                 emit_buf[0] = tok;
                 emit_count = 1;
             }
         }
-    }
-
-    fn argmaxF32(logits: []const f32) u32 {
-        var best_i: usize = 0;
-        var best_v: f32 = -std.math.inf(f32);
-        for (logits, 0..) |v, i| {
-            if (v > best_v) {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        return @intCast(best_i);
     }
 
     fn tryPopNativeBatchCandidate(self: *EngineLoop, allow_sampled: bool) ?*RequestState {
@@ -562,30 +477,69 @@ pub const EngineLoop = struct {
         return null;
     }
 
-    fn emitNativeToken(self: *EngineLoop, req: *RequestState, tok: u32) !bool {
-        if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
-        req.token_count += 1;
+    /// Emit a burst of 1..MAX_NATIVE_SPEC_EMIT tokens for `req`, batching
+    /// streaming TokenEvents into a single spinlock + ulock wakeup.
+    fn emitNativeBurst(self: *EngineLoop, req: *RequestState, tokens: []const u32, last_tok: *u32) !bool {
+        var ev_buf: [generation_mod.MAX_NATIVE_SPEC_EMIT]TokenEvent = undefined;
+        var n_ev: usize = 0;
+        errdefer for (ev_buf[0..n_ev]) |ev| {
+            if (ev.token_text.len > 0) req.completion.allocator.free(ev.token_text);
+        };
 
-        const is_stop = generation_mod.isStopToken(tok, req.stop_tokens);
-        var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
-        try req.generated_tokens.append(self.allocator, tok);
+        var finished = false;
+        for (tokens) |tok| {
+            if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
+            req.token_count += 1;
 
-        var stop_hit = false;
-        if (req.streaming or req.stop_matcher != null) {
-            const row = self.rowTokenText(req, tok, is_done);
-            defer if (row.text.len > 0) self.allocator.free(row.text);
-            stop_hit = row.stopped;
-            if (stop_hit) is_done = true;
-            const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
-            if (req.streaming) req.completion.deliverToken(self.io, tok, row.text, is_done, reason);
-        }
-        if (is_done) {
-            if (!req.streaming) {
-                self.deliverBatchedText(req, if (is_stop or stop_hit or req.isCancelled()) .stop else .length);
+            const is_stop = generation_mod.isStopToken(tok, req.stop_tokens);
+            var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
+            try req.generated_tokens.append(self.allocator, tok);
+
+            var stop_hit = false;
+            if (req.streaming or req.stop_matcher != null) {
+                const row = self.rowTokenText(req, tok, is_done);
+                stop_hit = row.stopped;
+                if (stop_hit) is_done = true;
+                const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
+                if (req.streaming) {
+                    const owned_text: []const u8 = if (row.text.len > 0)
+                        (if (req.completion.allocator.ptr == self.allocator.ptr and req.completion.allocator.vtable == self.allocator.vtable)
+                            row.text
+                        else blk: {
+                            defer self.allocator.free(row.text);
+                            break :blk req.completion.allocator.dupe(u8, row.text) catch "";
+                        })
+                    else
+                        "";
+                    ev_buf[n_ev] = .{
+                        .token_id = tok,
+                        .token_text = owned_text,
+                        .is_final = is_done,
+                        .finish_reason = reason,
+                    };
+                    n_ev += 1;
+                } else if (row.text.len > 0) {
+                    self.allocator.free(row.text);
+                }
             }
-            return true;
+            if (is_done) {
+                if (n_ev > 0) req.completion.deliverOwnedBatch(ev_buf[0..n_ev]);
+                n_ev = 0;
+                if (!req.streaming) {
+                    self.deliverBatchedText(req, if (is_stop or stop_hit or req.isCancelled()) .stop else .length);
+                }
+                finished = true;
+                break;
+            }
+            last_tok.* = tok;
         }
-        return false;
+        if (n_ev > 0) req.completion.deliverOwnedBatch(ev_buf[0..n_ev]);
+        return finished;
+    }
+
+    fn emitNativeToken(self: *EngineLoop, req: *RequestState, tok: u32) !bool {
+        var dummy = tok;
+        return self.emitNativeBurst(req, &.{tok}, &dummy);
     }
 
     fn prefillNativeSlotWithSampling(
@@ -603,7 +557,7 @@ pub const EngineLoop = struct {
             }
             try nd.reset(self.model.ptr);
             _ = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf.*);
-            return sampleNativeF32(logits_buf.*.?, req.temperature, req.top_k, req.top_p, prng.random());
+            return sampling_mod.sampleFastF32(logits_buf.*.?, req.temperature, req.top_k, req.top_p, prng.random());
         }
         return batch.prefillSlot(self.model.ptr, slot, req.prompt_tokens);
     }
@@ -975,14 +929,7 @@ pub const EngineLoop = struct {
                 const r = slot_reqs[s].?;
                 const cnt = out_counts[i];
                 if (cnt == 0) return error.NativeSpeculativeEmpty;
-                var finished = false;
-                for (out_tokens[i][0..cnt]) |tok| {
-                    if (try self.emitNativeToken(r, tok)) {
-                        finished = true;
-                        break;
-                    }
-                    slot_anchors[s] = tok;
-                }
+                const finished = try self.emitNativeBurst(r, out_tokens[i][0..cnt], &slot_anchors[s]);
                 if (finished) {
                     batch.releaseSlot(self.model.ptr, s);
                     if (slot_owned[s]) r.markEngineDone();
@@ -997,123 +944,21 @@ pub const EngineLoop = struct {
     fn runNativeDecode(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig) !void {
         const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
         const greedy = gen_config.temperature <= 0.0;
-        const use_spec = greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
-        const use_spec_sampled = !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
         if (nd.batch) |batch| {
             if (greedy or batch.stepBatchSpeculativeSampled != null) {
                 return self.runNativeBatchSession(req, nd, batch);
             }
         }
         try nd.reset(self.model.ptr);
-        const vocab = self.model.config.vocab_size;
-        const logits_buf: ?[]f32 = if (!greedy) try self.allocator.alloc(f32, vocab) else null;
+        const logits_buf: ?[]f32 = if (!greedy) try self.allocator.alloc(f32, self.model.config.vocab_size) else null;
         defer if (logits_buf) |lb| self.allocator.free(lb);
         var prng = std.Random.DefaultPrng.init(gen_config.seed);
 
-        var next_tok = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf);
+        var first_tok = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf);
         if (!greedy) {
-            next_tok = sampleNativeF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
+            first_tok = sampling_mod.sampleFastF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
         }
-
-        var emit_buf: [generation_mod.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
-        emit_buf[0] = next_tok;
-        var emit_count: usize = 1;
-
-        while (true) {
-            for (emit_buf[0..emit_count]) |tok| {
-                if (try self.emitNativeToken(req, tok)) return;
-                next_tok = tok;
-            }
-
-            if (use_spec) {
-                emit_count = try nd.stepSpeculative.?(self.model.ptr, next_tok, &emit_buf);
-                if (emit_count == 0) return error.NativeSpeculativeEmpty;
-            } else if (use_spec_sampled) {
-                emit_count = try nd.stepSpeculativeSampled.?(self.model.ptr, next_tok, .{
-                    .temperature = gen_config.temperature,
-                    .top_k = gen_config.top_k,
-                    .top_p = gen_config.top_p,
-                    .rand = prng.random(),
-                }, &emit_buf);
-                if (emit_count == 0) return error.NativeSpeculativeEmpty;
-            } else {
-                const one = [_]u32{next_tok};
-                var tok = try nd.forward(self.model.ptr, &one, logits_buf);
-                if (!greedy) {
-                    tok = sampleNativeF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
-                }
-                emit_buf[0] = tok;
-                emit_count = 1;
-            }
-        }
-    }
-
-    fn sampleNativeF32(logits: []const f32, temperature: f32, top_k_raw: usize, top_p: f32, rand: std.Random) u32 {
-        const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
-        const k_lim: usize = if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64;
-
-        var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
-        var top_ids: [256]u32 = .{0} ** 256;
-        var min_val: f32 = -std.math.inf(f32);
-        var min_idx: usize = 0;
-
-        for (logits, 0..) |v, idx| {
-            if (v > min_val) {
-                top_vals[min_idx] = v;
-                top_ids[min_idx] = @intCast(idx);
-                min_val = top_vals[0];
-                min_idx = 0;
-                for (1..k_lim) |j| {
-                    if (top_vals[j] < min_val) {
-                        min_val = top_vals[j];
-                        min_idx = j;
-                    }
-                }
-            }
-        }
-
-        for (1..k_lim) |i| {
-            const key_v = top_vals[i];
-            const key_id = top_ids[i];
-            var j = i;
-            while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
-                top_vals[j] = top_vals[j - 1];
-                top_ids[j] = top_ids[j - 1];
-            }
-            top_vals[j] = key_v;
-            top_ids[j] = key_id;
-        }
-
-        const max_v = top_vals[0];
-        var probs: [256]f32 = undefined;
-        var sum: f32 = 0.0;
-        for (0..k_lim) |i| {
-            const p = @exp((top_vals[i] - max_v) * inv_t);
-            probs[i] = p;
-            sum += p;
-        }
-        if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
-
-        var eff_len: usize = k_lim;
-        if (top_p > 0.0 and top_p < 1.0) {
-            var cum: f32 = 0.0;
-            for (0..k_lim) |i| {
-                cum += probs[i] / sum;
-                if (cum >= top_p) {
-                    eff_len = i + 1;
-                    break;
-                }
-            }
-        }
-
-        var eff_sum: f32 = 0.0;
-        for (0..eff_len) |i| eff_sum += probs[i];
-        var r = rand.float(f32) * eff_sum;
-        for (0..eff_len) |i| {
-            r -= probs[i];
-            if (r <= 0.0) return top_ids[i];
-        }
-        return top_ids[eff_len - 1];
+        try self.runSingleSlotDecodeLoop(req, gen_config, nd, first_tok, &prng, logits_buf);
     }
 
     fn processGuidedRequest(self: *EngineLoop, req: *RequestState) void {
@@ -1134,9 +979,7 @@ pub const EngineLoop = struct {
         _ = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf);
         while (true) {
             try self.prepareGuided(req);
-            const logits_tensor = try HostTensor.fromData(self.allocator, f32, logits_buf, &.{@intCast(vocab)});
-            defer logits_tensor.deinit();
-            var res = try req.sampler.sample(logits_tensor, self.allocator);
+            var res = try req.sampler.sampleSlice(logits_buf, self.allocator);
             defer res.deinit(self.allocator);
             const token = res.token;
 
@@ -1188,10 +1031,6 @@ pub const EngineLoop = struct {
             "[RequestLog] id={d} model={s} streaming={} prompt_tokens={d} generated_tokens={d} duration_ms={d:.2} tokens_per_sec={d:.2}{s}",
             .{ req.id, req.model_name, req.streaming, prompt_len, gen_len, duration_ms, tokens_per_sec, phase_buf[0..phase_len] },
         );
-    }
-
-    pub fn warmupBackbone(self: *EngineLoop) void {
-        _ = self;
     }
 };
 

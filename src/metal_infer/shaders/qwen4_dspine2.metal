@@ -108,25 +108,7 @@ struct Ds2Q8GemmParams {
     uint _p2;
 };
 
-#define DS2_MMA_STEP_Q8(ACC, WLO, WHI, SC, BS, XA0, XA1, XB0, XB1) do { \
-    _Pragma("unroll") \
-    for (int g = 0; g < 4; ++g) { \
-        const uint ql = WLO[g]; \
-        const uint qh = WHI[g]; \
-        _Pragma("unroll") \
-        for (int i = 0; i < 4; ++i) { \
-            const int f = g * 4 + i; \
-            const float vx = float((ql >> (8 * i)) & 0xFFu); \
-            const float vy = float((qh >> (8 * i)) & 0xFFu); \
-            simdgroup_matrix<bfloat, 8, 8> ma, mb; \
-            ma.thread_elements()[0] = bfloat(fma(vx, SC, BS)); \
-            ma.thread_elements()[1] = bfloat(fma(vy, SC, BS)); \
-            mb.thread_elements()[0] = (f < 8) ? XA0[f & 7] : XB0[f & 7]; \
-            mb.thread_elements()[1] = (f < 8) ? XA1[f & 7] : XB1[f & 7]; \
-            simdgroup_multiply_accumulate(ACC, ma, mb, ACC); \
-        } \
-    } \
-} while (0)
+#define DS2_MMA_STEP_Q8 DMLX_Q8_BF16_MMA_STEP
 
 // Hardware simdgroup_matrix<float,8,8> Q8_G64 GEMM for M in 2..7 (K % 1024 == 0, N % 32 == 0).
 // Grid: (N / 32, 1, 1), TG: (256, 1, 1) -> WK = 8 SIMD groups cooperating across K, BN = 32 cols/TG.
@@ -330,11 +312,103 @@ kernel void ds2_q8_swiglu(
     }
 }
 
-// Bandwidth-optimal M=1 Q8_G64 GEMV (K % 512 == 0): 16-byte uint4 coalesced loads (512B/warp), 0 TG mem.
-// Grid: ((N + 7) / 8, 1, 1), TG: (256, 1, 1) -> 8 SGs, 1 col/SG.
-kernel void ds2_q8_gemv_m1(
+// Bandwidth-optimal M=1 Q8/Q4_G64 GEMV & fused SwiGLU (8 SGs, 1 col/SG, 16-byte uint4 loads).
+template <bool IS_Q8, bool IS_SWIGLU>
+inline void ds2_quant_m1_impl(
+    const device bfloat* X,
+    const device void* W0,
+    const device bfloat* S0,
+    const device bfloat* B0,
+    const device void* W1,
+    const device bfloat* S1,
+    const device bfloat* B1,
+    device bfloat* Y,
+    constant Ds2Q8GemmParams& p,
+    uint tid,
+    uint tgid
+) {
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint col = tgid * 8u + sg;
+    if (col >= p.N) return;
+
+    const uint n_grp = p.K >> 6u;
+    const uint n_it = IS_Q8 ? (p.K >> 9u) : (p.K >> 10u);
+    const size_t w_stride = IS_Q8 ? (size_t)p.K : (size_t)(p.K >> 3u);
+    const device uchar* w0_u8 = (const device uchar*)W0 + (size_t)col * w_stride;
+    const device uchar* w1_u8 = IS_SWIGLU ? ((const device uchar*)W1 + (size_t)col * w_stride) : w0_u8;
+    const device uint* w0_u32 = (const device uint*)W0 + (size_t)col * w_stride;
+    const device uint* w1_u32 = IS_SWIGLU ? ((const device uint*)W1 + (size_t)col * w_stride) : w0_u32;
+    const device bfloat* s0r = S0 + (size_t)col * n_grp;
+    const device bfloat* b0r = B0 + (size_t)col * n_grp;
+    const device bfloat* s1r = IS_SWIGLU ? (S1 + (size_t)col * n_grp) : s0r;
+    const device bfloat* b1r = IS_SWIGLU ? (B1 + (size_t)col * n_grp) : b0r;
+    const device bfloat4* x4 = (const device bfloat4*)X;
+    const uint grp_sub = IS_Q8 ? (lane >> 2u) : (lane >> 1u);
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (uint it = 0u; it < n_it; ++it) {
+        const uint grp = it * (IS_Q8 ? 8u : 16u) + grp_sub;
+        if (IS_Q8) {
+            const uint base = it * 512u + lane * 16u;
+            const uint xb = base >> 2u;
+            const float4 x0 = float4(x4[xb + 0u]);
+            const float4 x1 = float4(x4[xb + 1u]);
+            const float4 x2 = float4(x4[xb + 2u]);
+            const float4 x3 = float4(x4[xb + 3u]);
+            const float xs = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w)
+                           + (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w);
+            const uint4 wp0 = *((const device uint4*)(w0_u8 + base));
+            const float q0 = dot(x0, float4(as_type<uchar4>(wp0[0]))) + dot(x1, float4(as_type<uchar4>(wp0[1])))
+                           + dot(x2, float4(as_type<uchar4>(wp0[2]))) + dot(x3, float4(as_type<uchar4>(wp0[3])));
+            a0 += fma(q0, float(s0r[grp]), xs * float(b0r[grp]));
+            if (IS_SWIGLU) {
+                const uint4 wp1 = *((const device uint4*)(w1_u8 + base));
+                const float q1 = dot(x0, float4(as_type<uchar4>(wp1[0]))) + dot(x1, float4(as_type<uchar4>(wp1[1])))
+                               + dot(x2, float4(as_type<uchar4>(wp1[2]))) + dot(x3, float4(as_type<uchar4>(wp1[3])));
+                a1 += fma(q1, float(s1r[grp]), xs * float(b1r[grp]));
+            }
+        } else {
+            const uint woff = it * 128u + lane * 4u;
+            const uint xb = (it * 1024u + lane * 32u) >> 2u;
+            const uint4 wp0 = *((const device uint4*)(w0_u32 + woff));
+            const uint4 wp1 = IS_SWIGLU ? *((const device uint4*)(w1_u32 + woff)) : uint4(0u);
+            float q0 = 0.0f, q1 = 0.0f, xs = 0.0f;
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                const float4 x0 = float4(x4[xb + w * 2u]);
+                const float4 x1 = float4(x4[xb + w * 2u + 1u]);
+                xs += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+                const uint pk0 = wp0[w];
+                q0 += dot(x0, float4(float(pk0 & 0xFu), float((pk0 >> 4u) & 0xFu),
+                                     float((pk0 >> 8u) & 0xFu), float((pk0 >> 12u) & 0xFu)))
+                    + dot(x1, float4(float((pk0 >> 16u) & 0xFu), float((pk0 >> 20u) & 0xFu),
+                                     float((pk0 >> 24u) & 0xFu), float((pk0 >> 28u) & 0xFu)));
+                if (IS_SWIGLU) {
+                    const uint pk1 = wp1[w];
+                    q1 += dot(x0, float4(float(pk1 & 0xFu), float((pk1 >> 4u) & 0xFu),
+                                         float((pk1 >> 8u) & 0xFu), float((pk1 >> 12u) & 0xFu)))
+                        + dot(x1, float4(float((pk1 >> 16u) & 0xFu), float((pk1 >> 20u) & 0xFu),
+                                         float((pk1 >> 24u) & 0xFu), float((pk1 >> 28u) & 0xFu)));
+                }
+            }
+            a0 += fma(q0, float(s0r[grp]), xs * float(b0r[grp]));
+            if (IS_SWIGLU) a1 += fma(q1, float(s1r[grp]), xs * float(b1r[grp]));
+        }
+    }
+    a0 = simd_sum(a0);
+    if (IS_SWIGLU) a1 = simd_sum(a1);
+    if (lane == 0u) {
+        if (IS_SWIGLU) Y[col] = bfloat((a0 / (1.0f + exp(-a0))) * a1);
+        else Y[p.y_col_off + col] = bfloat(a0);
+    }
+}
+
+template <bool IS_Q8, typename WT>
+kernel void ds2_gemv_m1_tpl(
     const device bfloat* X [[buffer(0)]],
-    const device uchar* W [[buffer(1)]],
+    const device WT* W [[buffer(1)]],
     const device bfloat* scales [[buffer(2)]],
     const device bfloat* biases [[buffer(3)]],
     device bfloat* Y [[buffer(4)]],
@@ -342,53 +416,16 @@ kernel void ds2_q8_gemv_m1(
     uint tid [[thread_index_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]])
 {
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const uint col = tgid * 8u + sg;
-    if (col >= p.N) return;
-
-    const uint n_grp = p.K >> 6u;
-    const uint n_it = p.K >> 9u; // 512 elems per iter (32 lanes x 16 bytes)
-    const device uchar* wrow = W + (size_t)col * p.K;
-    const device bfloat* sc_row = scales + (size_t)col * n_grp;
-    const device bfloat* bi_row = biases + (size_t)col * n_grp;
-    const device bfloat4* x4 = (const device bfloat4*)X;
-    const uint grp_sub = lane >> 2u; // 4 lanes per 64-elem group
-
-    float acc = 0.0f;
-    for (uint it = 0u; it < n_it; ++it) {
-        const uint grp = it * 8u + grp_sub;
-        const float sc = float(sc_row[grp]);
-        const float bi = float(bi_row[grp]);
-        const uint base = it * 512u + lane * 16u;
-        const uint4 wp = *((const device uint4*)(wrow + base));
-        const uint xb = base >> 2u;
-        const float4 x0 = float4(x4[xb + 0u]);
-        const float4 x1 = float4(x4[xb + 1u]);
-        const float4 x2 = float4(x4[xb + 2u]);
-        const float4 x3 = float4(x4[xb + 3u]);
-        float qx = dot(x0, float4(as_type<uchar4>(wp[0])))
-                 + dot(x1, float4(as_type<uchar4>(wp[1])))
-                 + dot(x2, float4(as_type<uchar4>(wp[2])))
-                 + dot(x3, float4(as_type<uchar4>(wp[3])));
-        float xs = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w)
-                 + (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w);
-        acc += fma(qx, sc, xs * bi);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        Y[p.y_col_off + col] = bfloat(acc);
-    }
+    ds2_quant_m1_impl<IS_Q8, false>(X, W, scales, biases, W, scales, biases, Y, p, tid, tgid);
 }
 
-// Bandwidth-optimal M=1 fused Q8_G64 SwiGLU (tail_corrector 7-step walk, K % 512 == 0).
-// Grid: ((N + 7) / 8, 1, 1), TG: (256, 1, 1) -> 8 SGs, 1 col/SG.
-kernel void ds2_q8_swiglu_m1(
+template <bool IS_Q8, typename WT>
+kernel void ds2_swiglu_m1_tpl(
     const device bfloat* X [[buffer(0)]],
-    const device uchar* Wg [[buffer(1)]],
+    const device WT* Wg [[buffer(1)]],
     const device bfloat* Sg [[buffer(2)]],
     const device bfloat* Bg [[buffer(3)]],
-    const device uchar* Wu [[buffer(4)]],
+    const device WT* Wu [[buffer(4)]],
     const device bfloat* Su [[buffer(5)]],
     const device bfloat* Bu [[buffer(6)]],
     device bfloat* Y [[buffer(7)]],
@@ -396,178 +433,17 @@ kernel void ds2_q8_swiglu_m1(
     uint tid [[thread_index_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]])
 {
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const uint col = tgid * 8u + sg;
-    if (col >= p.N) return;
-
-    const uint n_grp = p.K >> 6u;
-    const uint n_it = p.K >> 9u;
-    const device uchar* gw = Wg + (size_t)col * p.K;
-    const device uchar* uw = Wu + (size_t)col * p.K;
-    const device bfloat* sgr = Sg + (size_t)col * n_grp;
-    const device bfloat* bgr = Bg + (size_t)col * n_grp;
-    const device bfloat* sur = Su + (size_t)col * n_grp;
-    const device bfloat* bur = Bu + (size_t)col * n_grp;
-    const device bfloat4* x4 = (const device bfloat4*)X;
-    const uint grp_sub = lane >> 2u;
-
-    float ag = 0.0f;
-    float au = 0.0f;
-    for (uint it = 0u; it < n_it; ++it) {
-        const uint grp = it * 8u + grp_sub;
-        const uint base = it * 512u + lane * 16u;
-        const uint xb = base >> 2u;
-        const float4 x0 = float4(x4[xb + 0u]);
-        const float4 x1 = float4(x4[xb + 1u]);
-        const float4 x2 = float4(x4[xb + 2u]);
-        const float4 x3 = float4(x4[xb + 3u]);
-        const float xs = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w)
-                       + (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w);
-
-        const uint4 gwp = *((const device uint4*)(gw + base));
-        float gqx = dot(x0, float4(as_type<uchar4>(gwp[0])))
-                  + dot(x1, float4(as_type<uchar4>(gwp[1])))
-                  + dot(x2, float4(as_type<uchar4>(gwp[2])))
-                  + dot(x3, float4(as_type<uchar4>(gwp[3])));
-        ag += fma(gqx, float(sgr[grp]), xs * float(bgr[grp]));
-
-        const uint4 uwp = *((const device uint4*)(uw + base));
-        float uqx = dot(x0, float4(as_type<uchar4>(uwp[0])))
-                  + dot(x1, float4(as_type<uchar4>(uwp[1])))
-                  + dot(x2, float4(as_type<uchar4>(uwp[2])))
-                  + dot(x3, float4(as_type<uchar4>(uwp[3])));
-        au += fma(uqx, float(sur[grp]), xs * float(bur[grp]));
-    }
-    ag = simd_sum(ag);
-    au = simd_sum(au);
-    if (lane == 0u) {
-        Y[col] = bfloat((ag / (1.0f + exp(-ag))) * au);
-    }
+    ds2_quant_m1_impl<IS_Q8, true>(X, Wg, Sg, Bg, Wu, Su, Bu, Y, p, tid, tgid);
 }
 
-// Bandwidth-optimal M=1 Q4_G64 GEMV (K % 1024 == 0): 16-byte uint4 coalesced loads (512B/warp = 1024 weights/iter).
-// Grid: ((N + 7) / 8, 1, 1), TG: (256, 1, 1) -> 8 SGs, 1 col/SG.
-kernel void ds2_q4_gemv_m1(
-    const device bfloat* X [[buffer(0)]],
-    const device uint* W [[buffer(1)]],
-    const device bfloat* scales [[buffer(2)]],
-    const device bfloat* biases [[buffer(3)]],
-    device bfloat* Y [[buffer(4)]],
-    constant Ds2Q8GemmParams& p [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint tgid [[threadgroup_position_in_grid]])
-{
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const uint col = tgid * 8u + sg;
-    if (col >= p.N) return;
-
-    const uint n_grp = p.K >> 6u;
-    const uint n_it = p.K >> 10u; // 1024 elems per iter (32 lanes x 32 nibbles = 128 u32)
-    const device uint* wrow = W + (size_t)col * (p.K >> 3u);
-    const device bfloat* sc_row = scales + (size_t)col * n_grp;
-    const device bfloat* bi_row = biases + (size_t)col * n_grp;
-    const device bfloat4* x4 = (const device bfloat4*)X;
-    const uint grp_sub = lane >> 1u; // 2 lanes per 64-elem group
-
-    float acc = 0.0f;
-    for (uint it = 0u; it < n_it; ++it) {
-        const uint grp = it * 16u + grp_sub;
-        const float sc = float(sc_row[grp]);
-        const float bi = float(bi_row[grp]);
-        const uint4 wp = *((const device uint4*)(wrow + it * 128u + lane * 4u));
-        const uint xb = (it * 1024u + lane * 32u) >> 2u;
-        float qx = 0.0f;
-        float xs = 0.0f;
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            const uint pk = wp[w];
-            const float4 x0 = float4(x4[xb + w * 2u]);
-            const float4 x1 = float4(x4[xb + w * 2u + 1u]);
-            const float4 q0 = float4(float(pk & 0xFu), float((pk >> 4u) & 0xFu),
-                                     float((pk >> 8u) & 0xFu), float((pk >> 12u) & 0xFu));
-            const float4 q1 = float4(float((pk >> 16u) & 0xFu), float((pk >> 20u) & 0xFu),
-                                     float((pk >> 24u) & 0xFu), float((pk >> 28u) & 0xFu));
-            qx += dot(x0, q0) + dot(x1, q1);
-            xs += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
-        }
-        acc += fma(qx, sc, xs * bi);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        Y[p.y_col_off + col] = bfloat(acc);
-    }
-}
-
-// Bandwidth-optimal M=1 fused Q4_G64 SwiGLU (K % 1024 == 0, tail_corrector 7-step walk).
-// Grid: ((N + 7) / 8, 1, 1), TG: (256, 1, 1) -> 8 SGs, 1 col/SG.
-kernel void ds2_q4_swiglu_m1(
-    const device bfloat* X [[buffer(0)]],
-    const device uint* Wg [[buffer(1)]],
-    const device bfloat* Sg [[buffer(2)]],
-    const device bfloat* Bg [[buffer(3)]],
-    const device uint* Wu [[buffer(4)]],
-    const device bfloat* Su [[buffer(5)]],
-    const device bfloat* Bu [[buffer(6)]],
-    device bfloat* Y [[buffer(7)]],
-    constant Ds2Q8GemmParams& p [[buffer(8)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint tgid [[threadgroup_position_in_grid]])
-{
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const uint col = tgid * 8u + sg;
-    if (col >= p.N) return;
-
-    const uint n_grp = p.K >> 6u;
-    const uint n_it = p.K >> 10u;
-    const size_t wstride = (size_t)col * (p.K >> 3u);
-    const device uint* gw = Wg + wstride;
-    const device uint* uw = Wu + wstride;
-    const device bfloat* sgr = Sg + (size_t)col * n_grp;
-    const device bfloat* bgr = Bg + (size_t)col * n_grp;
-    const device bfloat* sur = Su + (size_t)col * n_grp;
-    const device bfloat* bur = Bu + (size_t)col * n_grp;
-    const device bfloat4* x4 = (const device bfloat4*)X;
-    const uint grp_sub = lane >> 1u;
-
-    float ag = 0.0f;
-    float au = 0.0f;
-    for (uint it = 0u; it < n_it; ++it) {
-        const uint grp = it * 16u + grp_sub;
-        const uint woff = it * 128u + lane * 4u;
-        const uint xb = (it * 1024u + lane * 32u) >> 2u;
-        const uint4 gwp = *((const device uint4*)(gw + woff));
-        const uint4 uwp = *((const device uint4*)(uw + woff));
-        float gqx = 0.0f;
-        float uqx = 0.0f;
-        float xs = 0.0f;
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            const float4 x0 = float4(x4[xb + w * 2u]);
-            const float4 x1 = float4(x4[xb + w * 2u + 1u]);
-            xs += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
-            const uint gpk = gwp[w];
-            gqx += dot(x0, float4(float(gpk & 0xFu), float((gpk >> 4u) & 0xFu),
-                                  float((gpk >> 8u) & 0xFu), float((gpk >> 12u) & 0xFu)))
-                 + dot(x1, float4(float((gpk >> 16u) & 0xFu), float((gpk >> 20u) & 0xFu),
-                                  float((gpk >> 24u) & 0xFu), float((gpk >> 28u) & 0xFu)));
-            const uint upk = uwp[w];
-            uqx += dot(x0, float4(float(upk & 0xFu), float((upk >> 4u) & 0xFu),
-                                  float((upk >> 8u) & 0xFu), float((upk >> 12u) & 0xFu)))
-                 + dot(x1, float4(float((upk >> 16u) & 0xFu), float((upk >> 20u) & 0xFu),
-                                  float((upk >> 24u) & 0xFu), float((upk >> 28u) & 0xFu)));
-        }
-        ag += fma(gqx, float(sgr[grp]), xs * float(bgr[grp]));
-        au += fma(uqx, float(sur[grp]), xs * float(bur[grp]));
-    }
-    ag = simd_sum(ag);
-    au = simd_sum(au);
-    if (lane == 0u) {
-        Y[col] = bfloat((ag / (1.0f + exp(-ag))) * au);
-    }
-}
+template [[host_name("ds2_q8_gemv_m1")]]
+kernel void ds2_gemv_m1_tpl<true, uchar>(const device bfloat*, const device uchar*, const device bfloat*, const device bfloat*, device bfloat*, constant Ds2Q8GemmParams&, uint, uint);
+template [[host_name("ds2_q4_gemv_m1")]]
+kernel void ds2_gemv_m1_tpl<false, uint>(const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, device bfloat*, constant Ds2Q8GemmParams&, uint, uint);
+template [[host_name("ds2_q8_swiglu_m1")]]
+kernel void ds2_swiglu_m1_tpl<true, uchar>(const device bfloat*, const device uchar*, const device bfloat*, const device bfloat*, const device uchar*, const device bfloat*, const device bfloat*, device bfloat*, constant Ds2Q8GemmParams&, uint, uint);
+template [[host_name("ds2_q4_swiglu_m1")]]
+kernel void ds2_swiglu_m1_tpl<false, uint>(const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, device bfloat*, constant Ds2Q8GemmParams&, uint, uint);
 
 // ----------------------------------------------------------------------------
 // 2. On-GPU single-row Q4_G64 embedding dequantization (zero full-vocab BF16 RAM)
@@ -1753,9 +1629,7 @@ struct Ds2VocabS1Params {
 };
 
 static inline uint ds2_bf16_to_ord(bfloat x) {
-    const ushort raw = as_type<ushort>(x);
-    if ((raw & 0x7FFFu) > 0x7F80u) return 0u; // NaN -> lowest
-    return uint((raw & 0x8000u) ? ushort(~raw) : ushort(raw ^ 0x8000u));
+    return uint(dmlx_bf16_to_sort_key(x));
 }
 
 // Exact Global Top-1024 Stage 1: 112-TG parallel 256-bin coarse histogram of upper 8 bits.
@@ -2027,12 +1901,7 @@ struct Ds2TailSelectParams {
 };
 
 static inline float ds2_keyed_u(ulong seed, ulong key, ulong salt) {
-    ulong x = seed ^ (key * 0x9E3779B97F4A7C15ul) ^ (salt * 0xD1B54A32D192ED03ul);
-    x ^= x >> 30u;
-    x *= 0xBF58476D1CE4E5B9ul;
-    x ^= x >> 27u;
-    x *= 0x94D049BB133111EBul;
-    x ^= x >> 31u;
+    const ulong x = dmlx_mix64(seed ^ (key * 0x9E3779B97F4A7C15ul) ^ (salt * 0xD1B54A32D192ED03ul));
     return (float(uint(x >> 41u)) + 0.5f) * (1.0f / 8388608.0f);
 }
 

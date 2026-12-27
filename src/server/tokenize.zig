@@ -55,16 +55,16 @@ pub fn tokenizeJson(
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, 32 + ids.len * 8);
     try out.appendSlice(allocator, "{\"tokens\":[");
+    var num_buf: [24]u8 = undefined;
     for (ids, 0..) |id, i| {
         if (i != 0) try out.append(allocator, ',');
-        const num = try std.fmt.allocPrint(allocator, "{d}", .{id});
-        defer allocator.free(num);
-        try out.appendSlice(allocator, num);
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable);
     }
-    const tail = try std.fmt.allocPrint(allocator, "],\"count\":{d}}}", .{ids.len});
-    defer allocator.free(tail);
-    try out.appendSlice(allocator, tail);
+    try out.appendSlice(allocator, "],\"count\":");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{ids.len}) catch unreachable);
+    try out.append(allocator, '}');
     return out.toOwnedSlice(allocator);
 }
 

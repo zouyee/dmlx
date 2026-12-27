@@ -10,7 +10,6 @@
 const std = @import("std");
 const root = @import("root.zig");
 const memory_mod = @import("memory.zig");
-const scheduler_mod = @import("scheduler.zig");
 const engine = @import("engine/root.zig");
 const unistd_c = @cImport(@cInclude("unistd.h"));
 
@@ -45,10 +44,6 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     var server_state = try state.loadModel(allocator, io, server_config);
     // NOTE: server is long-running; deinit happens on process exit.
     // defer server_state.deinit();
-
-    // Initialize the Scheduler now that state has a stable address.
-    const max_prefill_tokens: usize = 512; // default chunked prefill limit
-    server_state.scheduler = scheduler_mod.Scheduler.init(allocator, &(server_state.block_manager.?), max_prefill_tokens);
 
     // Initialize Server V2 fields.
     server_state.request_queue = engine.RequestQueue.init();
@@ -118,7 +113,6 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
 
     var engine_loop = try engine.EngineLoop.init(engine_config);
     server_state.engine_loop = engine_loop;
-    engine_loop.warmupBackbone();
     engineLoopRun(&engine_loop);
 
     // Engine stopped — perform graceful shutdown.

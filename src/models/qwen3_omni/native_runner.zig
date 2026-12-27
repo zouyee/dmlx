@@ -13,6 +13,8 @@ const st_mod = @import("../../native_loader/safetensors.zig");
 const omni_nv = @import("../../metal_infer/qwen3_omni_verify.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
+const kv_slab = @import("../common/kv_slab.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
@@ -165,32 +167,20 @@ pub const NativeKvLayer = struct {
     }
 
     pub fn ensureCap(self: *NativeKvLayer, rt: *MetalRuntime, needed: i32, used: i32) !void {
-        if (needed <= self.cap) return;
-        var new_cap: i32 = if (self.cap == 0) INITIAL_KV_CAP else self.cap;
-        while (new_cap < needed) new_cap *= 2;
-        const row_bytes: usize = 128 * 2;
-        const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * row_bytes;
-        var nk = try rt.allocBuf(4 * new_head_bytes, false);
-        errdefer rt.freeBuf(&nk);
-        var nv = try rt.allocBuf(4 * new_head_bytes, false);
-        errdefer rt.freeBuf(&nv);
-        if (used > 0 and self.cap > 0) {
-            const old_head_bytes: usize = @as(usize, @intCast(self.cap)) * row_bytes;
-            const used_bytes: usize = @as(usize, @intCast(used)) * row_bytes;
-            const ks: [*]const u8 = @ptrCast(self.k_cache.constPtr().?);
-            const vs: [*]const u8 = @ptrCast(self.v_cache.constPtr().?);
-            const kd: [*]u8 = @ptrCast(nk.ptr().?);
-            const vd: [*]u8 = @ptrCast(nv.ptr().?);
-            for (0..4) |hi| {
-                @memcpy(kd[hi * new_head_bytes .. hi * new_head_bytes + used_bytes], ks[hi * old_head_bytes .. hi * old_head_bytes + used_bytes]);
-                @memcpy(vd[hi * new_head_bytes .. hi * new_head_bytes + used_bytes], vs[hi * old_head_bytes .. hi * old_head_bytes + used_bytes]);
-            }
-        }
-        rt.freeBuf(&self.k_cache);
-        rt.freeBuf(&self.v_cache);
-        self.k_cache = nk;
-        self.v_cache = nv;
-        self.cap = new_cap;
+        const new_cap = try kv_slab.growStridedKvPair(
+            rt,
+            &self.k_cache,
+            &self.v_cache,
+            @intCast(self.cap),
+            @intCast(@max(used, 0)),
+            @intCast(@max(needed, 0)),
+            4,
+            128 * 2,
+            INITIAL_KV_CAP,
+            1,
+            false,
+        );
+        self.cap = @intCast(new_cap);
     }
 
     fn toView(self: *NativeKvLayer) omni_nv.Qwen3OmniKvView {
@@ -296,55 +286,33 @@ pub const Qwen3OmniNativeRunner = struct {
 
         // 4-thread parallel load of all 48 Thinker layers
         {
-            const n_workers: usize = 4;
             const WorkerCtx = struct {
                 alloc: std.mem.Allocator,
                 rt: *MetalRuntime,
                 idx: *const st_mod.TensorIndex,
                 pool: *FdPool,
                 layers: *[MAX_LAYERS]NativeLayerWeights,
-                start: usize,
-                end: usize,
-                err: ?anyerror = null,
-                fn run(ctx: *@This()) void {
-                    ctx.loadRange() catch |e| {
-                        ctx.err = e;
-                    };
-                }
-                fn loadRange(ctx: *@This()) !void {
+
+                fn loadOne(ctx: *const @This(), li: usize) !void {
                     var b: [256]u8 = undefined;
                     var lp: [128]u8 = undefined;
-                    for (ctx.start..ctx.end) |li| {
-                        const base = try std.fmt.bufPrint(&lp, "thinker.language_model.model.layers.{d}", .{li});
-                        var lw: NativeLayerWeights = .{};
-                        errdefer lw.deinit(ctx.rt);
-                        lw.input_ln = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.input_layernorm.weight", .{base}));
-                        lw.post_ln = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_layernorm.weight", .{base}));
-                        lw.q_norm = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.q_norm.weight", .{base}));
-                        lw.k_norm = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.k_norm.weight", .{base}));
-                        lw.qkv_proj = try loadConcatQ4(ctx.rt, ctx.idx, ctx.pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 2048, 5120);
-                        lw.o_proj = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.o_proj", .{base}), 4096, 2048);
-                        lw.router = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate", .{base}), 2048, 128);
-                        lw.sw_gate_up = try loadSwitchGateUp(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, base, 128, 768, 2048);
-                        lw.sw_down = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.down_proj", .{base}), 768, 2048);
-                        ctx.layers[li] = lw;
-                    }
+                    const base = try std.fmt.bufPrint(&lp, "thinker.language_model.model.layers.{d}", .{li});
+                    var lw: NativeLayerWeights = .{};
+                    errdefer lw.deinit(ctx.rt);
+                    lw.input_ln = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.input_layernorm.weight", .{base}));
+                    lw.post_ln = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_layernorm.weight", .{base}));
+                    lw.q_norm = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.q_norm.weight", .{base}));
+                    lw.k_norm = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.k_norm.weight", .{base}));
+                    lw.qkv_proj = try loadConcatQ4(ctx.rt, ctx.idx, ctx.pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 2048, 5120);
+                    lw.o_proj = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.o_proj", .{base}), 4096, 2048);
+                    lw.router = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate", .{base}), 2048, 128);
+                    lw.sw_gate_up = try loadSwitchGateUp(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, base, 128, 768, 2048);
+                    lw.sw_down = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.down_proj", .{base}), 768, 2048);
+                    ctx.layers[li] = lw;
                 }
             };
-            var ctxs: [n_workers]WorkerCtx = undefined;
-            var threads: [n_workers]?std.Thread = .{null} ** n_workers;
-            const stride = (MAX_LAYERS + n_workers - 1) / n_workers;
-            for (0..n_workers) |wi| {
-                const st_l = @min(wi * stride, MAX_LAYERS);
-                const en_l = @min(st_l + stride, MAX_LAYERS);
-                ctxs[wi] = .{ .alloc = allocator, .rt = &rt, .idx = &idx, .pool = &pool, .layers = &layers, .start = st_l, .end = en_l };
-                if (wi > 0 and st_l < en_l) threads[wi] = std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[wi]}) catch null;
-            }
-            WorkerCtx.run(&ctxs[0]);
-            for (1..n_workers) |wi| {
-                if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) WorkerCtx.run(&ctxs[wi]);
-            }
-            for (&ctxs) |*c| if (c.err) |e| return e;
+            const wctx = WorkerCtx{ .alloc = allocator, .rt = &rt, .idx = &idx, .pool = &pool, .layers = &layers };
+            try parallel_load.parallelFor(MAX_LAYERS, 4, &wctx, WorkerCtx.loadOne);
         }
 
         var kv: [MAX_LAYERS]NativeKvLayer = @splat(.{});
@@ -471,6 +439,20 @@ pub const Qwen3OmniNativeRunner = struct {
         }
     }
 
+    fn argmaxBf16(row: []const u16, dst_f32: ?[]f32) u32 {
+        var best_id: u32 = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        for (row, 0..) |raw, v| {
+            const f: f32 = @bitCast(@as(u32, raw) << 16);
+            if (dst_f32) |dst| dst[v] = f;
+            if (f > best_val) {
+                best_val = f;
+                best_id = @intCast(v);
+            }
+        }
+        return best_id;
+    }
+
     pub fn forwardTokens(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
@@ -520,15 +502,7 @@ pub const Qwen3OmniNativeRunner = struct {
                     &kv_views,
                     self.logits_bf16_scratch.ptr,
                 ) != 0) return error.Qwen3OmniNativeDecodeFailed;
-                var best_val: f32 = -std.math.inf(f32);
-                for (0..vocab) |v| {
-                    const f: f32 = @bitCast(@as(u32, self.logits_bf16_scratch[v]) << 16);
-                    dst[v] = f;
-                    if (f > best_val) {
-                        best_val = f;
-                        last_id = @intCast(v);
-                    }
-                }
+                last_id = argmaxBf16(self.logits_bf16_scratch[0..vocab], dst[0..vocab]);
             } else {
                 var out_id: u32 = 0;
                 if (omni_nv.qwen3_omni_native_decode_step_argmax(
@@ -571,19 +545,10 @@ pub const Qwen3OmniNativeRunner = struct {
             self.pos += @intCast(chunk_len);
             off += chunk_len;
             if (is_last) {
-                if (out_logits_f32) |dst| {
-                    var best_val: f32 = -std.math.inf(f32);
-                    for (0..vocab) |v| {
-                        const f: f32 = @bitCast(@as(u32, self.logits_bf16_scratch[v]) << 16);
-                        dst[v] = f;
-                        if (f > best_val) {
-                            best_val = f;
-                            last_id = @intCast(v);
-                        }
-                    }
-                } else {
-                    last_id = out_id;
-                }
+                last_id = if (out_logits_f32) |dst|
+                    argmaxBf16(self.logits_bf16_scratch[0..vocab], dst[0..vocab])
+                else
+                    out_id;
             }
         }
         self.sync_prefill_kv_next = true;
@@ -620,10 +585,7 @@ pub const Qwen3OmniNativeRunner = struct {
                 const base = g * 64 + wi * 8;
                 inline for (0..8) |ni| {
                     const q: f32 = @floatFromInt((word >> @intCast(ni * 4)) & 0xF);
-                    const v = q * sc + bi;
-                    const bits: u32 = @bitCast(v);
-                    const lsb = (bits >> 16) & 1;
-                    dst[base + ni] = @truncate((bits +% (0x7FFF +% lsb)) >> 16);
+                    dst[base + ni] = st_mod.f32ToBf16(q * sc + bi);
                 }
             }
         }
@@ -1080,21 +1042,10 @@ pub const Qwen3OmniNativeRunner = struct {
                 null;
             if (p_opt) |p| {
                 const dst = self.logits_f32_scratch.?;
-                for (0..vocab) |v| {
-                    dst[v] = @bitCast(@as(u32, row[v]) << 16);
-                }
+                for (0..vocab) |v| dst[v] = @bitCast(@as(u32, row[v]) << 16);
                 out_tokens[bi][0] = native_spec.verifySampledToken(dst, null, p.temperature, p.top_k, p.top_p, p.rand).token;
             } else {
-                var best_id: u32 = 0;
-                var best_val: f32 = -std.math.inf(f32);
-                for (0..vocab) |v| {
-                    const f: f32 = @bitCast(@as(u32, row[v]) << 16);
-                    if (f > best_val) {
-                        best_val = f;
-                        best_id = @intCast(v);
-                    }
-                }
-                out_tokens[bi][0] = best_id;
+                out_tokens[bi][0] = argmaxBf16(row[0..vocab], null);
             }
             out_counts[bi] = 1;
             self.batch_slots[active_slots[bi]].?.pos += 1;

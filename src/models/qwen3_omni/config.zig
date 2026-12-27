@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const jh = @import("../common/json_helpers.zig");
 
 pub const ThinkerTextConfig = struct {
     vocab_size: usize = 152064,
@@ -112,164 +113,112 @@ pub const Qwen3OmniConfig = struct {
         const root = parsed.value.object;
         var cfg = Qwen3OmniConfig{};
 
-        if (getBool(root, "enable_audio_output")) |b| cfg.enable_audio_output = b;
-        if (getU32(root, "im_start_token_id")) |v| cfg.im_start_token_id = v;
-        if (getU32(root, "im_end_token_id")) |v| cfg.im_end_token_id = v;
+        cfg.enable_audio_output = jh.getBool(root, "enable_audio_output", cfg.enable_audio_output);
+        cfg.im_start_token_id = jh.getInt(u32, root, "im_start_token_id", cfg.im_start_token_id);
+        cfg.im_end_token_id = jh.getInt(u32, root, "im_end_token_id", cfg.im_end_token_id);
 
-        if (getObject(root, "quantization")) |q| {
-            if (getUsize(q, "bits")) |b| cfg.quant_bits = @intCast(b);
-            if (getI32(q, "group_size")) |g| cfg.quant_group_size = g;
-        } else if (getObject(root, "quantization_config")) |q| {
-            if (getUsize(q, "bits")) |b| cfg.quant_bits = @intCast(b);
-            if (getI32(q, "group_size")) |g| cfg.quant_group_size = g;
+        if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
+            cfg.quant_bits = jh.getInt(u8, q, "bits", cfg.quant_bits);
+            cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
         } else {
             cfg.quant_bits = 0;
         }
 
-        if (getObject(root, "thinker_config")) |tc| {
-            if (getU32(tc, "audio_start_token_id")) |v| cfg.audio_start_token_id = v;
-            if (getU32(tc, "audio_end_token_id")) |v| cfg.audio_end_token_id = v;
-            if (getU32(tc, "audio_token_id")) |v| cfg.audio_token_id = v;
-            if (getU32(tc, "image_token_id")) |v| cfg.image_token_id = v;
-            if (getU32(tc, "video_token_id")) |v| cfg.video_token_id = v;
+        if (jh.getObject(root, "thinker_config")) |tc| {
+            cfg.audio_start_token_id = jh.getInt(u32, tc, "audio_start_token_id", cfg.audio_start_token_id);
+            cfg.audio_end_token_id = jh.getInt(u32, tc, "audio_end_token_id", cfg.audio_end_token_id);
+            cfg.audio_token_id = jh.getInt(u32, tc, "audio_token_id", cfg.audio_token_id);
+            cfg.image_token_id = jh.getInt(u32, tc, "image_token_id", cfg.image_token_id);
+            cfg.video_token_id = jh.getInt(u32, tc, "video_token_id", cfg.video_token_id);
 
-            if (getObject(tc, "text_config")) |txt| {
-                if (getUsize(txt, "vocab_size")) |v| cfg.thinker.vocab_size = v;
-                if (getUsize(txt, "hidden_size")) |v| cfg.thinker.hidden_size = v;
-                if (getUsize(txt, "num_hidden_layers")) |v| cfg.thinker.num_hidden_layers = v;
-                if (getUsize(txt, "num_attention_heads")) |v| cfg.thinker.num_attention_heads = v;
-                if (getUsize(txt, "num_key_value_heads")) |v| cfg.thinker.num_key_value_heads = v;
-                if (getUsize(txt, "head_dim")) |v| cfg.thinker.head_dim = v;
-                if (getUsize(txt, "moe_intermediate_size")) |v| cfg.thinker.moe_intermediate_size = v;
-                if (getUsize(txt, "num_experts")) |v| cfg.thinker.num_experts = v;
-                if (getUsize(txt, "num_experts_per_tok")) |v| cfg.thinker.num_experts_per_tok = v;
-                if (getBool(txt, "norm_topk_prob")) |v| cfg.thinker.norm_topk_prob = v;
-                if (getF32(txt, "rms_norm_eps")) |v| cfg.thinker.rms_norm_eps = v;
-                if (getF32(txt, "rope_theta")) |v| cfg.thinker.rope_theta = v;
-                if (getUsize(txt, "max_position_embeddings")) |v| cfg.thinker.max_position_embeddings = v;
-                if (getBool(txt, "tie_word_embeddings")) |v| cfg.thinker.tie_word_embeddings = v;
-                if (getObject(txt, "rope_scaling")) |rs| {
-                    if (getBool(rs, "mrope_interleaved")) |v| cfg.thinker.mrope_interleaved = v;
+            if (jh.getObject(tc, "text_config")) |txt| {
+                cfg.thinker.vocab_size = jh.getInt(usize, txt, "vocab_size", cfg.thinker.vocab_size);
+                cfg.thinker.hidden_size = jh.getInt(usize, txt, "hidden_size", cfg.thinker.hidden_size);
+                cfg.thinker.num_hidden_layers = jh.getInt(usize, txt, "num_hidden_layers", cfg.thinker.num_hidden_layers);
+                cfg.thinker.num_attention_heads = jh.getInt(usize, txt, "num_attention_heads", cfg.thinker.num_attention_heads);
+                cfg.thinker.num_key_value_heads = jh.getInt(usize, txt, "num_key_value_heads", cfg.thinker.num_key_value_heads);
+                cfg.thinker.head_dim = jh.getInt(usize, txt, "head_dim", cfg.thinker.head_dim);
+                cfg.thinker.moe_intermediate_size = jh.getInt(usize, txt, "moe_intermediate_size", cfg.thinker.moe_intermediate_size);
+                cfg.thinker.num_experts = jh.getInt(usize, txt, "num_experts", cfg.thinker.num_experts);
+                cfg.thinker.num_experts_per_tok = jh.getInt(usize, txt, "num_experts_per_tok", cfg.thinker.num_experts_per_tok);
+                cfg.thinker.norm_topk_prob = jh.getBool(txt, "norm_topk_prob", cfg.thinker.norm_topk_prob);
+                cfg.thinker.rms_norm_eps = jh.getFloat(f32, txt, "rms_norm_eps", cfg.thinker.rms_norm_eps);
+                cfg.thinker.rope_theta = jh.getFloat(f32, txt, "rope_theta", cfg.thinker.rope_theta);
+                cfg.thinker.max_position_embeddings = jh.getInt(usize, txt, "max_position_embeddings", cfg.thinker.max_position_embeddings);
+                cfg.thinker.tie_word_embeddings = jh.getBool(txt, "tie_word_embeddings", cfg.thinker.tie_word_embeddings);
+                if (jh.getObject(txt, "rope_scaling")) |rs| {
+                    cfg.thinker.mrope_interleaved = jh.getBool(rs, "mrope_interleaved", cfg.thinker.mrope_interleaved);
                     if (rs.get("mrope_section")) |sec| {
-                        if (sec == .array and sec.array.items.len == 3) {
-                            for (0..3) |i| {
-                                if (sec.array.items[i] == .integer) {
-                                    cfg.thinker.mrope_section[i] = @intCast(sec.array.items[i].integer);
-                                }
-                            }
-                        }
+                        cfg.thinker.mrope_section = jh.parseMropeSection(sec) catch cfg.thinker.mrope_section;
                     }
                 }
             }
 
-            if (getObject(tc, "audio_config")) |ac| {
-                if (getUsize(ac, "num_mel_bins")) |v| cfg.audio.num_mel_bins = v;
-                if (getUsize(ac, "d_model")) |v| cfg.audio.d_model = v;
-                if (getUsize(ac, "encoder_layers")) |v| cfg.audio.encoder_layers = v;
-                if (getUsize(ac, "encoder_attention_heads")) |v| cfg.audio.encoder_attention_heads = v;
-                if (getUsize(ac, "encoder_ffn_dim")) |v| cfg.audio.encoder_ffn_dim = v;
-                if (getUsize(ac, "downsample_hidden_size")) |v| cfg.audio.downsample_hidden_size = v;
-                if (getUsize(ac, "output_dim")) |v| cfg.audio.output_dim = v;
-                if (getUsize(ac, "n_window")) |v| cfg.audio.n_window = v;
-                if (getUsize(ac, "n_window_infer")) |v| cfg.audio.n_window_infer = v;
-                if (getUsize(ac, "conv_chunksize")) |v| cfg.audio.conv_chunksize = v;
+            if (jh.getObject(tc, "audio_config")) |ac| {
+                cfg.audio.num_mel_bins = jh.getInt(usize, ac, "num_mel_bins", cfg.audio.num_mel_bins);
+                cfg.audio.d_model = jh.getInt(usize, ac, "d_model", cfg.audio.d_model);
+                cfg.audio.encoder_layers = jh.getInt(usize, ac, "encoder_layers", cfg.audio.encoder_layers);
+                cfg.audio.encoder_attention_heads = jh.getInt(usize, ac, "encoder_attention_heads", cfg.audio.encoder_attention_heads);
+                cfg.audio.encoder_ffn_dim = jh.getInt(usize, ac, "encoder_ffn_dim", cfg.audio.encoder_ffn_dim);
+                cfg.audio.downsample_hidden_size = jh.getInt(usize, ac, "downsample_hidden_size", cfg.audio.downsample_hidden_size);
+                cfg.audio.output_dim = jh.getInt(usize, ac, "output_dim", cfg.audio.output_dim);
+                cfg.audio.n_window = jh.getInt(usize, ac, "n_window", cfg.audio.n_window);
+                cfg.audio.n_window_infer = jh.getInt(usize, ac, "n_window_infer", cfg.audio.n_window_infer);
+                cfg.audio.conv_chunksize = jh.getInt(usize, ac, "conv_chunksize", cfg.audio.conv_chunksize);
             }
 
-            if (getObject(tc, "vision_config")) |vc| {
-                if (getUsize(vc, "depth")) |v| cfg.vision.depth = v;
-                if (getUsize(vc, "hidden_size")) |v| cfg.vision.hidden_size = v;
-                if (getUsize(vc, "intermediate_size")) |v| cfg.vision.intermediate_size = v;
-                if (getUsize(vc, "out_hidden_size")) |v| cfg.vision.out_hidden_size = v;
-                if (getUsize(vc, "patch_size")) |v| cfg.vision.patch_size = v;
-                if (getUsize(vc, "spatial_merge_size")) |v| cfg.vision.spatial_merge_size = v;
+            if (jh.getObject(tc, "vision_config")) |vc| {
+                cfg.vision.depth = jh.getInt(usize, vc, "depth", cfg.vision.depth);
+                cfg.vision.hidden_size = jh.getInt(usize, vc, "hidden_size", cfg.vision.hidden_size);
+                cfg.vision.intermediate_size = jh.getInt(usize, vc, "intermediate_size", cfg.vision.intermediate_size);
+                cfg.vision.out_hidden_size = jh.getInt(usize, vc, "out_hidden_size", cfg.vision.out_hidden_size);
+                cfg.vision.patch_size = jh.getInt(usize, vc, "patch_size", cfg.vision.patch_size);
+                cfg.vision.spatial_merge_size = jh.getInt(usize, vc, "spatial_merge_size", cfg.vision.spatial_merge_size);
             }
         }
 
-        if (getObject(root, "talker_config")) |tk| {
-            if (getUsize(tk, "thinker_hidden_size")) |v| cfg.talker.thinker_hidden_size = v;
-            if (getUsize(tk, "accept_hidden_layer")) |v| cfg.talker.accept_hidden_layer = v;
-            if (getUsize(tk, "num_code_groups")) |v| cfg.talker.num_code_groups = v;
-            if (getU32(tk, "codec_bos_id")) |v| cfg.talker.codec_bos_id = v;
-            if (getU32(tk, "codec_eos_token_id")) |v| cfg.talker.codec_eos_token_id = v;
-            if (getU32(tk, "codec_pad_id")) |v| cfg.talker.codec_pad_id = v;
-            if (getObject(tk, "text_config")) |tt| {
-                if (getUsize(tt, "hidden_size")) |v| cfg.talker.hidden_size = v;
-                if (getUsize(tt, "num_hidden_layers")) |v| cfg.talker.num_hidden_layers = v;
-                if (getUsize(tt, "num_attention_heads")) |v| cfg.talker.num_attention_heads = v;
-                if (getUsize(tt, "num_key_value_heads")) |v| cfg.talker.num_key_value_heads = v;
-                if (getUsize(tt, "head_dim")) |v| cfg.talker.head_dim = v;
-                if (getUsize(tt, "moe_intermediate_size")) |v| cfg.talker.moe_intermediate_size = v;
-                if (getUsize(tt, "num_experts")) |v| cfg.talker.num_experts = v;
-                if (getUsize(tt, "num_experts_per_tok")) |v| cfg.talker.num_experts_per_tok = v;
-                if (getUsize(tt, "vocab_size")) |v| cfg.talker.vocab_size = v;
+        if (jh.getObject(root, "talker_config")) |tk| {
+            cfg.talker.thinker_hidden_size = jh.getInt(usize, tk, "thinker_hidden_size", cfg.talker.thinker_hidden_size);
+            cfg.talker.accept_hidden_layer = jh.getInt(usize, tk, "accept_hidden_layer", cfg.talker.accept_hidden_layer);
+            cfg.talker.num_code_groups = jh.getInt(usize, tk, "num_code_groups", cfg.talker.num_code_groups);
+            cfg.talker.codec_bos_id = jh.getInt(u32, tk, "codec_bos_id", cfg.talker.codec_bos_id);
+            cfg.talker.codec_eos_token_id = jh.getInt(u32, tk, "codec_eos_token_id", cfg.talker.codec_eos_token_id);
+            cfg.talker.codec_pad_id = jh.getInt(u32, tk, "codec_pad_id", cfg.talker.codec_pad_id);
+            if (jh.getObject(tk, "text_config")) |tt| {
+                cfg.talker.hidden_size = jh.getInt(usize, tt, "hidden_size", cfg.talker.hidden_size);
+                cfg.talker.num_hidden_layers = jh.getInt(usize, tt, "num_hidden_layers", cfg.talker.num_hidden_layers);
+                cfg.talker.num_attention_heads = jh.getInt(usize, tt, "num_attention_heads", cfg.talker.num_attention_heads);
+                cfg.talker.num_key_value_heads = jh.getInt(usize, tt, "num_key_value_heads", cfg.talker.num_key_value_heads);
+                cfg.talker.head_dim = jh.getInt(usize, tt, "head_dim", cfg.talker.head_dim);
+                cfg.talker.moe_intermediate_size = jh.getInt(usize, tt, "moe_intermediate_size", cfg.talker.moe_intermediate_size);
+                cfg.talker.num_experts = jh.getInt(usize, tt, "num_experts", cfg.talker.num_experts);
+                cfg.talker.num_experts_per_tok = jh.getInt(usize, tt, "num_experts_per_tok", cfg.talker.num_experts_per_tok);
+                cfg.talker.vocab_size = jh.getInt(usize, tt, "vocab_size", cfg.talker.vocab_size);
             }
-            if (getObject(tk, "code_predictor_config")) |cp| {
-                if (getUsize(cp, "num_hidden_layers")) |v| cfg.talker.code_predictor_layers = v;
-                if (getUsize(cp, "vocab_size")) |v| cfg.talker.code_predictor_vocab_size = v;
-                if (getUsize(cp, "intermediate_size")) |v| cfg.talker.code_predictor_intermediate_size = v;
+            if (jh.getObject(tk, "code_predictor_config")) |cp| {
+                cfg.talker.code_predictor_layers = jh.getInt(usize, cp, "num_hidden_layers", cfg.talker.code_predictor_layers);
+                cfg.talker.code_predictor_vocab_size = jh.getInt(usize, cp, "vocab_size", cfg.talker.code_predictor_vocab_size);
+                cfg.talker.code_predictor_intermediate_size = jh.getInt(usize, cp, "intermediate_size", cfg.talker.code_predictor_intermediate_size);
             }
         }
 
-        if (getObject(root, "code2wav_config")) |cw| {
-            if (getUsize(cw, "codebook_dim")) |v| cfg.code2wav.codebook_dim = v;
-            if (getUsize(cw, "codebook_size")) |v| cfg.code2wav.codebook_size = v;
-            if (getUsize(cw, "decoder_dim")) |v| cfg.code2wav.decoder_dim = v;
-            if (getUsize(cw, "hidden_size")) |v| cfg.code2wav.hidden_size = v;
-            if (getUsize(cw, "intermediate_size")) |v| cfg.code2wav.intermediate_size = v;
-            if (getUsize(cw, "num_attention_heads")) |v| cfg.code2wav.num_attention_heads = v;
-            if (getUsize(cw, "num_hidden_layers")) |v| cfg.code2wav.num_hidden_layers = v;
-            if (getUsize(cw, "num_quantizers")) |v| cfg.code2wav.num_quantizers = v;
-            if (getUsize(cw, "sliding_window")) |v| cfg.code2wav.sliding_window = v;
-            if (getF32(cw, "rms_norm_eps")) |v| cfg.code2wav.rms_norm_eps = v;
-            if (getF32(cw, "rope_theta")) |v| cfg.code2wav.rope_theta = v;
+        if (jh.getObject(root, "code2wav_config")) |cw| {
+            cfg.code2wav.codebook_dim = jh.getInt(usize, cw, "codebook_dim", cfg.code2wav.codebook_dim);
+            cfg.code2wav.codebook_size = jh.getInt(usize, cw, "codebook_size", cfg.code2wav.codebook_size);
+            cfg.code2wav.decoder_dim = jh.getInt(usize, cw, "decoder_dim", cfg.code2wav.decoder_dim);
+            cfg.code2wav.hidden_size = jh.getInt(usize, cw, "hidden_size", cfg.code2wav.hidden_size);
+            cfg.code2wav.intermediate_size = jh.getInt(usize, cw, "intermediate_size", cfg.code2wav.intermediate_size);
+            cfg.code2wav.num_attention_heads = jh.getInt(usize, cw, "num_attention_heads", cfg.code2wav.num_attention_heads);
+            cfg.code2wav.num_hidden_layers = jh.getInt(usize, cw, "num_hidden_layers", cfg.code2wav.num_hidden_layers);
+            cfg.code2wav.num_quantizers = jh.getInt(usize, cw, "num_quantizers", cfg.code2wav.num_quantizers);
+            cfg.code2wav.sliding_window = jh.getInt(usize, cw, "sliding_window", cfg.code2wav.sliding_window);
+            cfg.code2wav.rms_norm_eps = jh.getFloat(f32, cw, "rms_norm_eps", cfg.code2wav.rms_norm_eps);
+            cfg.code2wav.rope_theta = jh.getFloat(f32, cw, "rope_theta", cfg.code2wav.rope_theta);
         }
 
         return cfg;
     }
 };
-
-fn getObject(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
-    const v = obj.get(key) orelse return null;
-    return if (v == .object) v.object else null;
-}
-
-fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .integer => |n| if (n >= 0) @intCast(n) else null,
-        else => null,
-    };
-}
-
-fn getU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .integer => |n| if (n >= 0) @intCast(n) else null,
-        else => null,
-    };
-}
-
-fn getI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .integer => |n| @intCast(n),
-        else => null,
-    };
-}
-
-fn getF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .float => |f| @floatCast(f),
-        .integer => |n| @floatFromInt(n),
-        else => null,
-    };
-}
-
-fn getBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const v = obj.get(key) orelse return null;
-    return if (v == .bool) v.bool else null;
-}
 
 test "parse Qwen3-Omni-30B-A3B config" {
     const sample =

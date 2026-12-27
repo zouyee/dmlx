@@ -234,134 +234,6 @@ pub fn detectModelType(config_json: []const u8) []const u8 {
     return "llama";
 }
 
-/// Detect the appropriate chat template based on model architecture in config.json.
-/// Qwen2 → ChatML, Llama-3 → Llama3, Mistral → ChatML, Gemma → ChatML, default → ChatML.
-fn detectChatTemplate(allocator: std.mem.Allocator, config_json: []const u8) root.tokenizer.ChatTemplate {
-    // GLM-5.x (model_type "glm5_next") → GLM template
-    if (std.mem.indexOf(u8, config_json, "\"glm5_next\"") != null) {
-        return root.tokenizer.ChatTemplate.initGlm(allocator);
-    }
-    // Check architectures field
-    if (std.mem.indexOf(u8, config_json, "\"qwen4") != null or std.mem.indexOf(u8, config_json, "Qwen4Moe") != null) {
-        return root.tokenizer.ChatTemplate.initQwen4(allocator);
-    }
-    if (std.mem.indexOf(u8, config_json, "\"MuseGlimmer") != null or std.mem.indexOf(u8, config_json, "\"muse_glimmer\"") != null) {
-        return root.tokenizer.ChatTemplate.initMuseGlimmer(allocator);
-    }
-    if (std.mem.indexOf(u8, config_json, "\"Gemma4For") != null or std.mem.indexOf(u8, config_json, "\"gemma4\"") != null or std.mem.indexOf(u8, config_json, "\"gemma4_text\"") != null) {
-        return root.tokenizer.ChatTemplate.initGemma4(allocator);
-    }
-    const arch_key = "\"architectures\"";
-    if (std.mem.indexOf(u8, config_json, arch_key)) |idx| {
-        const rest = config_json[idx..];
-        if (std.mem.indexOf(u8, rest, "Llama") != null) {
-            // Check if it's Llama-3 by looking at model_type or vocab_size
-            // Llama-3 typically has vocab_size >= 128000
-            const vocab_key = "\"vocab_size\":";
-            if (std.mem.indexOf(u8, config_json, vocab_key)) |vidx| {
-                const vrest = std.mem.trimStart(u8, config_json[vidx + vocab_key.len ..], " ");
-                // Find end of number (stop at comma, space, newline, etc.)
-                var num_end: usize = 0;
-                while (num_end < vrest.len and vrest[num_end] >= '0' and vrest[num_end] <= '9') : (num_end += 1) {}
-                if (num_end > 0) {
-                    const vocab_size = std.fmt.parseInt(usize, vrest[0..num_end], 10) catch 0;
-                    if (vocab_size >= 128000) {
-                        return root.tokenizer.ChatTemplate.initLlama3(allocator);
-                    }
-                }
-            }
-            // Older LLaMA models — use ChatML as safe default
-            return root.tokenizer.ChatTemplate.initChatML(allocator);
-        }
-    }
-    // Qwen2, Mistral, Gemma, and others → ChatML (most common format)
-    return root.tokenizer.ChatTemplate.initChatML(allocator);
-}
-
-/// Find the safetensors file(s) in a model directory.
-/// Returns all matching shard paths for multi-shard models.
-/// Tries: model.safetensors, weights.safetensors, weights.XX.safetensors (all shards),
-/// model-XXXXX-of-XXXXX.safetensors (all shards).
-pub fn findSafetensorsPaths(allocator: std.mem.Allocator, model_dir: []const u8) ![][]u8 {
-    const posix = @cImport(@cInclude("unistd.h"));
-
-    // First try single-file candidates
-    const single_candidates = [_][]const u8{
-        "model.safetensors",
-        "weights.safetensors",
-    };
-    for (&single_candidates) |name| {
-        const path = try std.fs.path.join(allocator, &[_][]const u8{ model_dir, name });
-        const path_z = try allocator.dupeZ(u8, path);
-        defer allocator.free(path_z);
-        if (posix.access(path_z.ptr, posix.F_OK) == 0) {
-            const paths = try allocator.alloc([]u8, 1);
-            paths[0] = path;
-            return paths;
-        }
-        allocator.free(path);
-    }
-
-    // Try weights.XX.safetensors pattern (mlx-lm quantized format)
-    {
-        var shard_paths = std.ArrayList([]u8).empty;
-        defer shard_paths.deinit(allocator);
-        var shard_idx: usize = 0;
-        while (shard_idx < 100) : (shard_idx += 1) {
-            const name = try std.fmt.allocPrint(allocator, "weights.{d:0>2}.safetensors", .{shard_idx});
-            defer allocator.free(name);
-            const path = try std.fs.path.join(allocator, &[_][]const u8{ model_dir, name });
-            const path_z = try allocator.dupeZ(u8, path);
-            defer allocator.free(path_z);
-            if (posix.access(path_z.ptr, posix.F_OK) == 0) {
-                try shard_paths.append(allocator, path);
-            } else {
-                allocator.free(path);
-                break;
-            }
-        }
-        if (shard_paths.items.len > 0) {
-            return try shard_paths.toOwnedSlice(allocator);
-        }
-    }
-
-    // Try model-XXXXX-of-XXXXX.safetensors pattern
-    {
-        var shard_paths = std.ArrayList([]u8).empty;
-        defer shard_paths.deinit(allocator);
-        // Try up to 20 total shards
-        for (1..21) |total| {
-            for (1..total + 1) |shard| {
-                const name = try std.fmt.allocPrint(allocator, "model-{d:0>5}-of-{d:0>5}.safetensors", .{ shard, total });
-                defer allocator.free(name);
-                const path = try std.fs.path.join(allocator, &[_][]const u8{ model_dir, name });
-                const path_z = try allocator.dupeZ(u8, path);
-                defer allocator.free(path_z);
-                if (posix.access(path_z.ptr, posix.F_OK) == 0) {
-                    try shard_paths.append(allocator, path);
-                } else {
-                    allocator.free(path);
-                }
-            }
-            if (shard_paths.items.len > 0) {
-                return try shard_paths.toOwnedSlice(allocator);
-            }
-        }
-    }
-
-    return error.FileNotFound;
-}
-
-/// Legacy single-path finder (for backward compatibility).
-fn findSafetensorsPath(allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
-    const paths = try findSafetensorsPaths(allocator, model_dir);
-    defer {
-        for (paths[1..]) |p| allocator.free(p);
-        allocator.free(paths);
-    }
-    return paths[0];
-}
-
 fn runVTableChat(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -384,7 +256,7 @@ fn runVTableChat(
 
     const nd = vtable.native_decode orelse return error.NativeDecodeUnavailable;
 
-    var chat_template = detectChatTemplate(allocator, config_content);
+    var chat_template = root.tokenizer.ChatTemplate.fromModelConfig(allocator, arch_name, config_content);
     var prompt_tokens: []u32 = undefined;
     if (cmd.raw) {
         prompt_tokens = try tokenizer.encode(cmd.prompt, false, allocator);
@@ -426,9 +298,7 @@ fn runVTableChat(
     try nd.reset(vtable.ptr);
     var next_tok = try nd.forward(vtable.ptr, prompt_tokens, logits_buf);
     if (!greedy) {
-        const lt = try root.HostTensor.fromData(allocator, f32, logits_buf.?, &.{@intCast(vocab)});
-        defer lt.deinit();
-        var res = try sampler.sample(lt, allocator);
+        var res = try sampler.sampleSlice(logits_buf.?, allocator);
         defer res.deinit(allocator);
         next_tok = res.token;
     }
@@ -440,9 +310,7 @@ fn runVTableChat(
         const one = [_]u32{next_tok};
         next_tok = try nd.forward(vtable.ptr, &one, logits_buf);
         if (!greedy) {
-            const lt = try root.HostTensor.fromData(allocator, f32, logits_buf.?, &.{@intCast(vocab)});
-            defer lt.deinit();
-            var res = try sampler.sample(lt, allocator);
+            var res = try sampler.sampleSlice(logits_buf.?, allocator);
             defer res.deinit(allocator);
             next_tok = res.token;
         }

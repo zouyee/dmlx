@@ -25,7 +25,6 @@ const char *dmlx_shader_code2wav_native(void);
 const char *dmlx_shader_dflash2_native(void);
 const char *dmlx_shader_qwen4_verify(void);
 const char *dmlx_shader_qwen38_verify(void);
-const char *dmlx_shader_qwen38_verify_mpp(void);
 const char *dmlx_shader_inkling2_verify(void);
 const char *dmlx_shader_muse_glimmer_verify(void);
 const char *dmlx_shader_gemma4_verify(void);

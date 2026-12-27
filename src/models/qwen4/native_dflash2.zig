@@ -148,22 +148,16 @@ pub const Qwen4NativeDFlash2 = struct {
     ds_gate_bias_f32: Buf = .{},
     layers: [5]NativeDf2Layer,
 
-    // 5-layer BF16 KV ring buffers (slot 0) + lazy extra slots (1..15) for continuous batching
-    ring_k: [5]Buf,
-    ring_v: [5]Buf,
-    ring_fed: i64 = 0,
-    ring_write: i32 = 0,
+    // 5-layer BF16 KV ring slots (slot 0 eager, slots 1..15 lazy for continuous batching)
+    rings: [16]?Df2RingSlot = .{null} ** 16,
     subset_split: i32 = 0,
     vocab_trail: i32 = 0,
-    use_subset: bool = false,
-    subset_oob_cnt: u32 = 0,
     min_draft_log_prob: f32 = -std.math.inf(f32),
     cost_model: draft_tree.VerifyCostModel = .{},
     online_cal: draft_tree.OnlineDraftCalibrator = .{},
     last_q_raw: [32]f32 = .{0.0} ** 32,
     last_cap: [32]f32 = .{1.0} ** 32,
     last_draft_len: usize = 0,
-    extra_rings: [15]?Df2RingSlot = .{null} ** 15,
     // Single-CB deferred observe -> draft latch (slot 0): fuses round t's observe_decode
     // with round t+1's draft_front_n inside ONE Metal CB when no bypass or reset intervenes.
     pending_obs_tap: ?*const anyopaque = null,
@@ -180,7 +174,7 @@ pub const Qwen4NativeDFlash2 = struct {
         use_subset: bool = false,
         subset_oob_cnt: u32 = 0,
 
-        fn init(rt: *MetalRuntime, n_kv: usize, hd: usize, use_subset: bool) !Df2RingSlot {
+        fn init(rt: *MetalRuntime, n_kv: usize, hd: usize, use_subset: bool, zero_init: bool) !Df2RingSlot {
             const ring_bytes = n_kv * @as(usize, RING_CAPACITY) * hd * @sizeOf(u16);
             var rk: [5]Buf = @splat(.{});
             var rv: [5]Buf = @splat(.{});
@@ -189,8 +183,8 @@ pub const Qwen4NativeDFlash2 = struct {
                 for (&rv) |*b| rt.freeBuf(b);
             }
             for (0..5) |li| {
-                rk[li] = try rt.allocBuf(ring_bytes, true);
-                rv[li] = try rt.allocBuf(ring_bytes, true);
+                rk[li] = try rt.allocBuf(ring_bytes, zero_init);
+                rv[li] = try rt.allocBuf(ring_bytes, zero_init);
             }
             return .{
                 .ring_k = rk,
@@ -216,6 +210,21 @@ pub const Qwen4NativeDFlash2 = struct {
             return views;
         }
     };
+
+    inline fn slot0(self: *Qwen4NativeDFlash2) *Df2RingSlot {
+        return &self.rings[0].?;
+    }
+
+    pub fn ringTotalBytes(self: *const Qwen4NativeDFlash2) usize {
+        return 5 * 2 * self.rings[0].?.ring_k[0].nbytes();
+    }
+
+    fn noteSubsetOob(self: *const Qwen4NativeDFlash2, r: *Df2RingSlot, anchor: u32) void {
+        if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
+            r.subset_oob_cnt += 1;
+            if (r.subset_oob_cnt >= 3) r.use_subset = false;
+        }
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -292,7 +301,7 @@ pub const Qwen4NativeDFlash2 = struct {
     ) !*Qwen4NativeDFlash2 {
         const cfg_path = try std.fs.path.join(allocator, &.{ drafter_dir, "config.json" });
         defer allocator.free(cfg_path);
-        const cfg_bytes = try readFileAll(allocator, cfg_path);
+        const cfg_bytes = try nw.readFileAlloc(allocator, cfg_path);
         defer allocator.free(cfg_bytes);
 
         const is_dspine = draft_tree.isDSpineConfig(allocator, cfg_bytes);
@@ -468,18 +477,8 @@ pub const Qwen4NativeDFlash2 = struct {
             for (&lctxs) |*c| if (c.err) |e| return e;
         }
 
-        // Allocate 5-layer BF16 KV rings [nkv, cap=2048, hd]
-        const ring_bytes: usize = @as(usize, @intCast(cfg.num_key_value_heads)) * @as(usize, @intCast(RING_CAPACITY)) * @as(usize, @intCast(cfg.head_dim)) * 2;
-        var ring_k: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} };
-        var ring_v: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} };
-        errdefer {
-            for (&ring_k) |*b| rt.freeBuf(b);
-            for (&ring_v) |*b| rt.freeBuf(b);
-        }
-        for (0..5) |li| {
-            ring_k[li] = try rt.allocBuf(ring_bytes, false);
-            ring_v[li] = try rt.allocBuf(ring_bytes, false);
-        }
+        var ring0 = try Df2RingSlot.init(rt, cfg.num_key_value_heads, cfg.head_dim, target.subset_split > 0, false);
+        errdefer ring0.deinit(rt);
 
         var layer_descs: [5]df2_nv.DFlash2LayerDesc = undefined;
         for (0..5) |li| layer_descs[li] = layers[li].toDesc();
@@ -558,11 +557,13 @@ pub const Qwen4NativeDFlash2 = struct {
             .ds_pg_pv_w = ds_pg_pv_w,
             .ds_gate_bias_f32 = ds_gate_bias_f32,
             .layers = layers,
-            .ring_k = ring_k,
-            .ring_v = ring_v,
+            .rings = blk_r: {
+                var rs: [16]?Df2RingSlot = .{null} ** 16;
+                rs[0] = ring0;
+                break :blk_r rs;
+            },
             .subset_split = target.subset_split,
             .vocab_trail = target.vocab_trail,
-            .use_subset = target.subset_split > 0,
             .fused_obs_draft = blk_fod: {
                 if (is_dspine) break :blk_fod false;
                 if (std.c.getenv("DMLX_DF2_FUSED_OBS_DRAFT")) |raw| {
@@ -579,11 +580,9 @@ pub const Qwen4NativeDFlash2 = struct {
         self.pending_obs_tap = null;
         df2_nv.dflash2_native_sync(self.eng);
         df2_nv.dflash2_native_destroy(self.eng);
-        for (&self.extra_rings) |*er| {
+        for (&self.rings) |*er| {
             if (er.*) |*slot| slot.deinit(self.rt);
         }
-        for (&self.ring_k) |*b| self.rt.freeBuf(b);
-        for (&self.ring_v) |*b| self.rt.freeBuf(b);
         for (&self.layers) |*l| l.deinit(self.rt);
         self.rt.freeBuf(&self.ds_gate_bias_f32);
         self.rt.freeBuf(&self.ds_pg_pv_w);
@@ -632,83 +631,53 @@ pub const Qwen4NativeDFlash2 = struct {
     /// Synchronizes any pending async observe/draft work before copying.
     pub fn captureRing(self: *Qwen4NativeDFlash2, allocator: std.mem.Allocator, slot: usize) !RingSnapshot {
         self.sync();
+        const r = try self.ensureSlot(slot);
         var snap = RingSnapshot{};
         errdefer snap.deinit(allocator);
-        if (slot == 0) {
-            for (0..5) |li| {
-                const kb = self.ring_k[li].nbytes();
-                const vb = self.ring_v[li].nbytes();
-                snap.ring_k[li] = try allocator.alloc(u8, kb);
-                snap.ring_v[li] = try allocator.alloc(u8, vb);
-                @memcpy(snap.ring_k[li], @as([*]const u8, @ptrCast(self.ring_k[li].constPtr().?))[0..kb]);
-                @memcpy(snap.ring_v[li], @as([*]const u8, @ptrCast(self.ring_v[li].constPtr().?))[0..vb]);
-            }
-            snap.ring_fed = self.ring_fed;
-            snap.ring_write = self.ring_write;
-        } else {
-            const es = try self.ensureExtraSlot(slot);
-            for (0..5) |li| {
-                const kb = es.ring_k[li].nbytes();
-                const vb = es.ring_v[li].nbytes();
-                snap.ring_k[li] = try allocator.alloc(u8, kb);
-                snap.ring_v[li] = try allocator.alloc(u8, vb);
-                @memcpy(snap.ring_k[li], @as([*]const u8, @ptrCast(es.ring_k[li].constPtr().?))[0..kb]);
-                @memcpy(snap.ring_v[li], @as([*]const u8, @ptrCast(es.ring_v[li].constPtr().?))[0..vb]);
-            }
-            snap.ring_fed = es.ring_fed;
-            snap.ring_write = es.ring_write;
+        for (0..5) |li| {
+            const kb = r.ring_k[li].nbytes();
+            const vb = r.ring_v[li].nbytes();
+            snap.ring_k[li] = try allocator.alloc(u8, kb);
+            snap.ring_v[li] = try allocator.alloc(u8, vb);
+            @memcpy(snap.ring_k[li], @as([*]const u8, @ptrCast(r.ring_k[li].constPtr().?))[0..kb]);
+            @memcpy(snap.ring_v[li], @as([*]const u8, @ptrCast(r.ring_v[li].constPtr().?))[0..vb]);
         }
+        snap.ring_fed = r.ring_fed;
+        snap.ring_write = r.ring_write;
         return snap;
     }
 
     /// Restore a previously captured `RingSnapshot` into `slot`.
     pub fn restoreRing(self: *Qwen4NativeDFlash2, slot: usize, snap: *const RingSnapshot) !void {
         self.sync();
-        if (slot == 0) {
-            for (0..5) |li| {
-                if (snap.ring_k[li].len != self.ring_k[li].nbytes() or snap.ring_v[li].len != self.ring_v[li].nbytes()) {
-                    return error.DFlash2SnapshotMismatch;
-                }
+        const r = try self.ensureSlot(slot);
+        for (0..5) |li| {
+            if (snap.ring_k[li].len != r.ring_k[li].nbytes() or snap.ring_v[li].len != r.ring_v[li].nbytes()) {
+                return error.DFlash2SnapshotMismatch;
             }
-            for (0..5) |li| {
-                const kb = snap.ring_k[li];
-                const vb = snap.ring_v[li];
-                @memcpy(@as([*]u8, @ptrCast(self.ring_k[li].ptr().?))[0..kb.len], kb);
-                @memcpy(@as([*]u8, @ptrCast(self.ring_v[li].ptr().?))[0..vb.len], vb);
-            }
-            self.ring_fed = snap.ring_fed;
-            self.ring_write = snap.ring_write;
-            self.use_subset = self.subset_split > 0;
-            self.subset_oob_cnt = 0;
-            self.last_draft_len = 0;
-        } else {
-            const es = try self.ensureExtraSlot(slot);
-            for (0..5) |li| {
-                if (snap.ring_k[li].len != es.ring_k[li].nbytes() or snap.ring_v[li].len != es.ring_v[li].nbytes()) {
-                    return error.DFlash2SnapshotMismatch;
-                }
-            }
-            for (0..5) |li| {
-                const kb = snap.ring_k[li];
-                const vb = snap.ring_v[li];
-                @memcpy(@as([*]u8, @ptrCast(es.ring_k[li].ptr().?))[0..kb.len], kb);
-                @memcpy(@as([*]u8, @ptrCast(es.ring_v[li].ptr().?))[0..vb.len], vb);
-            }
-            es.ring_fed = snap.ring_fed;
-            es.ring_write = snap.ring_write;
-            es.use_subset = self.subset_split > 0;
-            es.subset_oob_cnt = 0;
         }
+        for (0..5) |li| {
+            const kb = snap.ring_k[li];
+            const vb = snap.ring_v[li];
+            @memcpy(@as([*]u8, @ptrCast(r.ring_k[li].ptr().?))[0..kb.len], kb);
+            @memcpy(@as([*]u8, @ptrCast(r.ring_v[li].ptr().?))[0..vb.len], vb);
+        }
+        r.ring_fed = snap.ring_fed;
+        r.ring_write = snap.ring_write;
+        r.use_subset = self.subset_split > 0;
+        r.subset_oob_cnt = 0;
+        if (slot == 0) self.last_draft_len = 0;
     }
 
     pub fn reset(self: *Qwen4NativeDFlash2) void {
         self.pending_obs_len = 0;
         self.pending_obs_tap = null;
         df2_nv.dflash2_native_sync(self.eng);
-        self.ring_fed = 0;
-        self.ring_write = 0;
-        self.use_subset = self.subset_split > 0;
-        self.subset_oob_cnt = 0;
+        const r0 = self.slot0();
+        r0.ring_fed = 0;
+        r0.ring_write = 0;
+        r0.use_subset = self.subset_split > 0;
+        r0.subset_oob_cnt = 0;
         self.last_draft_len = 0;
     }
 
@@ -728,8 +697,7 @@ pub const Qwen4NativeDFlash2 = struct {
     }
 
     /// Defers slot-0 tap observation so the next `draftTree*` fuses `observe -> draft`
-    /// inside ONE Metal command buffer. Safe because `sync()`, `reset()`, and bypass paths
-    /// flush before `tap_bf16` can be overwritten by the next verify pass.
+    /// inside ONE Metal command buffer.
     pub fn observeTapDeferred(
         self: *Qwen4NativeDFlash2,
         tap_bf16: *const anyopaque,
@@ -756,12 +724,13 @@ pub const Qwen4NativeDFlash2 = struct {
         views: *const [5]df2_nv.DFlash2RingLayerView,
         front: *df2_nv.DFlash2DraftFrontOut,
     ) !void {
+        const r0 = self.slot0();
         const rc = if (self.pending_obs_len > 0 and self.pending_obs_tap != null) blk_f: {
             const obs_k: i32 = @intCast(self.pending_obs_len);
             const obs_tap = self.pending_obs_tap.?;
             const obs_rows = self.pending_obs_rows;
-            const obs_fed_start = self.ring_fed;
-            const obs_write_start = self.ring_write;
+            const obs_fed_start = r0.ring_fed;
+            const obs_write_start = r0.ring_write;
             const next_fed = obs_fed_start + obs_k;
             const next_ctx_len: i32 = @intCast(@min(next_fed, @as(i64, RING_CAPACITY)));
             self.pending_obs_len = 0;
@@ -785,15 +754,15 @@ pub const Qwen4NativeDFlash2 = struct {
                 front,
             );
             if (r == 0) {
-                self.ring_fed = next_fed;
-                self.ring_write = @mod(obs_write_start + obs_k, RING_CAPACITY);
+                r0.ring_fed = next_fed;
+                r0.ring_write = @mod(obs_write_start + obs_k, RING_CAPACITY);
             }
             break :blk_f r;
         } else df2_nv.dflash2_native_draft_front_n(
             self.eng,
             block_ids,
-            @intCast(self.ring_fed),
-            @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY))),
+            @intCast(r0.ring_fed),
+            @intCast(@min(r0.ring_fed, @as(i64, RING_CAPACITY))),
             RING_CAPACITY,
             v_split,
             @intCast(eff_max_nodes),
@@ -808,26 +777,11 @@ pub const Qwen4NativeDFlash2 = struct {
         df2_nv.dflash2_native_sync(self.eng);
     }
 
-    fn ringViews(self: *const Qwen4NativeDFlash2) [5]df2_nv.DFlash2RingLayerView {
-        var views: [5]df2_nv.DFlash2RingLayerView = undefined;
-        for (0..5) |li| {
-            views[li] = .{
-                .k_ptr = self.ring_k[li].ptr(),
-                .v_ptr = self.ring_v[li].ptr(),
-                .nbytes = self.ring_k[li].nbytes(),
-            };
-        }
-        return views;
-    }
-
     pub fn advanceSkipped(self: *Qwen4NativeDFlash2, n: usize) void {
-        self.flushPendingObserve();
-        const k: i64 = @intCast(n);
-        self.ring_fed += k;
-        self.ring_write = @intCast(@mod(@as(i64, self.ring_write) + k, RING_CAPACITY));
+        self.advanceSkippedSlot(0, n);
     }
 
-    /// Observe `accepted_path` rows from `tap_bf16` ([tap_rows_total, 5*H] bf16) into the circular KV ring.
+    /// Observe `accepted_path` rows from `tap_bf16` ([tap_rows_total, 5*H] bf16) into slot 0's KV ring.
     pub fn observeTap(
         self: *Qwen4NativeDFlash2,
         tap_bf16: *const anyopaque,
@@ -835,7 +789,8 @@ pub const Qwen4NativeDFlash2 = struct {
         accepted_path: []const i32,
     ) !void {
         if (accepted_path.len == 0) return;
-        const views = self.ringViews();
+        const r0 = self.slot0();
+        const views = r0.ringViews();
         const k: i32 = @intCast(accepted_path.len);
         const rc = df2_nv.dflash2_native_observe_decode(
             self.eng,
@@ -843,15 +798,15 @@ pub const Qwen4NativeDFlash2 = struct {
             tap_rows_total,
             accepted_path.ptr,
             k,
-            self.ring_fed,
-            self.ring_write,
+            r0.ring_fed,
+            r0.ring_write,
             RING_CAPACITY,
             RING_CAPACITY,
             &views,
         );
         if (rc != 0) return error.DFlash2ObserveFailed;
-        self.ring_fed += k;
-        self.ring_write = @mod(self.ring_write + k, RING_CAPACITY);
+        r0.ring_fed += k;
+        r0.ring_write = @mod(r0.ring_write + k, RING_CAPACITY);
     }
 
     pub fn observePrefill(
@@ -861,48 +816,34 @@ pub const Qwen4NativeDFlash2 = struct {
         start_row: usize,
         count: usize,
     ) !void {
-        if (count == 0) return;
-        self.flushPendingObserve();
-        const views = self.ringViews();
-        const k: i32 = @intCast(count);
-        const rc = df2_nv.dflash2_native_observe_prefill(
-            self.eng,
-            tap_bf16,
-            tap_rows_total,
-            @intCast(start_row),
-            k,
-            self.ring_fed,
-            self.ring_write,
-            RING_CAPACITY,
-            RING_CAPACITY,
-            &views,
-        );
-        if (rc != 0) return error.DFlash2ObserveFailed;
-        self.ring_fed += k;
-        self.ring_write = @intCast(@mod(@as(i64, self.ring_write) + @as(i64, k), RING_CAPACITY));
+        return self.observePrefillSlot(0, tap_bf16, tap_rows_total, start_row, count);
     }
 
-    /// Runs 5-layer native DFlash2 block forward + best-first binary branching tree selector.
-    /// Returns a `DraftTree` (up to `max_nodes` <= 7 draft nodes, caller owns and must deinit).
-    pub fn draftTree(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize) !draft_tree.DraftTree {
-        return self.draftTreeWithBranching(anchor, max_nodes, 2);
-    }
-
-    pub fn draftTreeWithBranching(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize, max_children: usize) !draft_tree.DraftTree {
-        return self.draftTreeSampled(anchor, max_nodes, max_children, self.ring_fed, 0.0, 1.0, 0);
-    }
-
-    pub fn draftTreeSampled(
+    /// Unified sliding-window prefill chunk observer shared across all native runners:
+    /// skips tokens before `total_len -| RING_CAPACITY`, observes the tail slice, and
+    /// syncs before the next chunk overwrites `tap_bf16`.
+    pub fn observePrefillWindow(
         self: *Qwen4NativeDFlash2,
-        anchor: u32,
-        max_nodes: usize,
-        max_children: usize,
-        anchor_pos: i64,
-        temperature: f32,
-        top_p: f32,
-        seed: u64,
-    ) !draft_tree.DraftTree {
-        return self.draftTreeSampledWithChain(anchor, max_nodes, max_children, anchor_pos, temperature, top_p, seed, &.{});
+        slot: usize,
+        tap_bf16: *const anyopaque,
+        chunk_start: usize,
+        chunk_len: usize,
+        total_len: usize,
+        is_last_chunk: bool,
+    ) !void {
+        if (chunk_len == 0) return;
+        const win_start: usize = total_len -| ring_capacity;
+        if (chunk_start + chunk_len <= win_start) {
+            self.advanceSkippedSlot(slot, chunk_len);
+            return;
+        }
+        const skip: usize = win_start -| chunk_start;
+        if (skip > 0) self.advanceSkippedSlot(slot, skip);
+        const obs_cnt = chunk_len - skip;
+        if (obs_cnt > 0) {
+            try self.observePrefillSlot(slot, tap_bf16, @intCast(chunk_len), skip, obs_cnt);
+            if (!is_last_chunk) self.sync();
+        }
     }
 
     pub fn draftTreeSampledWithChain(
@@ -917,20 +858,6 @@ pub const Qwen4NativeDFlash2 = struct {
         lookup_chain: []const u32,
     ) !draft_tree.DraftTree {
         return self.draftTreeImpl(false, anchor, max_nodes, max_children, anchor_pos, temperature, top_p, seed, lookup_chain);
-    }
-
-    /// Sampled (`temperature > 0`) draft tree with per-row `DmlxRejectRow` tables
-    /// for lossless GPU recursive rejection sampling without replacement.
-    pub fn draftTreeReject(
-        self: *Qwen4NativeDFlash2,
-        anchor: u32,
-        max_nodes: usize,
-        max_children: usize,
-        anchor_pos: i64,
-        temperature: f32,
-        seed: u64,
-    ) !draft_tree.DraftTreeWithReject {
-        return self.draftTreeRejectWithChain(anchor, max_nodes, max_children, anchor_pos, temperature, 1.0, seed, &.{});
     }
 
     pub fn draftTreeRejectWithChain(
@@ -959,22 +886,20 @@ pub const Qwen4NativeDFlash2 = struct {
         seed: u64,
         lookup_chain: []const u32,
     ) !(if (with_reject) draft_tree.DraftTreeWithReject else draft_tree.DraftTree) {
-        if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
-            self.subset_oob_cnt += 1;
-            if (self.subset_oob_cnt >= 3) self.use_subset = false;
-        }
+        const r0 = self.slot0();
+        self.noteSubsetOob(r0, anchor);
         var block_ids: [16]u32 = .{self.cfg.mask_token_id} ** 16;
         block_ids[0] = anchor;
-        const views = self.ringViews();
-        const ctx_len: i32 = @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY)));
-        const v_split: i32 = if (self.use_subset) self.subset_split else 0;
+        const views = r0.ringViews();
+        const ctx_len: i32 = @intCast(@min(r0.ring_fed, @as(i64, RING_CAPACITY)));
+        const v_split: i32 = if (r0.use_subset) self.subset_split else 0;
         if (self.is_dspine) {
             const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
             var nout: df2_nv.DSpineDraftFrontOut = undefined;
             const rc = df2_nv.dflash2_native_dspine_draft_front(
                 self.eng,
                 &block_ids,
-                @intCast(self.ring_fed),
+                @intCast(r0.ring_fed),
                 ctx_len,
                 RING_CAPACITY,
                 v_split,
@@ -984,40 +909,13 @@ pub const Qwen4NativeDFlash2 = struct {
             );
             if (rc != 0) return error.DFlash2DraftFailed;
             const res = if (with_reject)
-                try draft_tree.selectTreeRejectFromTableHost(
-                    self.allocator,
-                    p_eff,
-                    16,
-                    6,
-                    &nout.cand_ids,
-                    &nout.unary,
-                    &nout.table,
-                    anchor,
-                    anchor_pos,
-                    p_eff,
-                    max_children,
-                    temperature,
-                    seed,
-                )
+                draft_tree.selectTreeRejectFromTableHost(p_eff, 16, 6, &nout.cand_ids, &nout.unary, &nout.table, anchor, anchor_pos, p_eff, max_children, temperature, seed)
             else
-                try draft_tree.selectTreeFromTableHost(
-                    self.allocator,
-                    p_eff,
-                    16,
-                    6,
-                    &nout.cand_ids,
-                    &nout.unary,
-                    &nout.table,
-                    anchor_pos,
-                    p_eff,
-                    max_children,
-                    temperature,
-                    seed,
-                );
-            const t = if (with_reject) res.tree else res;
+                draft_tree.selectTreeFromTableHost(p_eff, 16, 6, &nout.cand_ids, &nout.unary, &nout.table, anchor_pos, p_eff, max_children, temperature, seed);
+            const t = if (with_reject) &res.tree else &res;
             self.last_q_raw = t.q_raw;
             self.last_cap = t.cap;
-            self.last_draft_len = t.tokens.len;
+            self.last_draft_len = t.len;
             return res;
         }
         const p_u: usize = self.cfg.block_size - 1;
@@ -1030,13 +928,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const vocab_u: usize = @intCast(self.cfg.vocab_size);
         const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(self.predecessor_cb.constPtr().?));
         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
-        const eff_min_lp: f32 = blk_lp: {
-            if (std.c.getenv("DMLX_DRAFT_MIN_PROB")) |raw| {
-                const p = std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0.0;
-                break :blk_lp if (p > 0.0 and p < 1.0) @log(p) else -std.math.inf(f32);
-            }
-            break :blk_lp self.min_draft_log_prob;
-        };
+        const eff_min_lp: f32 = draft_tree.envConfig().draft_min_log_prob orelse self.min_draft_log_prob;
         var cm = self.effectiveCostModel();
         if (with_reject) {
             if (draft_tree.OnlineDraftCalibrator.enabled()) {
@@ -1048,7 +940,6 @@ pub const Qwen4NativeDFlash2 = struct {
         }
         const res = if (with_reject)
             try draft_tree.selectTreeRejectHostDirectWithChain(
-                self.allocator,
                 &self.cfg,
                 eff_max_nodes,
                 k_u,
@@ -1072,7 +963,6 @@ pub const Qwen4NativeDFlash2 = struct {
             )
         else
             try draft_tree.selectTreeBestFirstHostDirectCostWithChain(
-                self.allocator,
                 &self.cfg,
                 eff_max_nodes,
                 k_u,
@@ -1094,10 +984,10 @@ pub const Qwen4NativeDFlash2 = struct {
                 lookup_chain,
                 cm,
             );
-        const t = if (with_reject) res.tree else res;
+        const t = if (with_reject) &res.tree else &res;
         self.last_q_raw = t.q_raw;
         self.last_cap = t.cap;
-        self.last_draft_len = t.tokens.len;
+        self.last_draft_len = t.len;
         return res;
     }
 
@@ -1123,43 +1013,32 @@ pub const Qwen4NativeDFlash2 = struct {
         self.last_draft_len = 0;
     }
 
-    pub fn setMinDraftProb(self: *Qwen4NativeDFlash2, prob: f32) void {
-        self.min_draft_log_prob = if (prob > 0.0 and prob < 1.0) @log(prob) else -std.math.inf(f32);
-    }
-
     pub fn setVerifyCostModel(self: *Qwen4NativeDFlash2, cm: draft_tree.VerifyCostModel) void {
         self.cost_model = cm;
     }
 
     fn effectiveCostModel(self: *const Qwen4NativeDFlash2) draft_tree.VerifyCostModel {
-        if (std.c.getenv("DMLX_COST_PRUNE")) |raw| {
-            if (std.mem.eql(u8, std.mem.span(raw), "0")) return .{};
-        }
+        const env = draft_tree.envConfig();
+        if (env.cost_prune_off) return .{};
         var cm = self.cost_model;
-        if (std.c.getenv("DMLX_COST_BASE_MS")) |raw| {
-            if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| cm.base_ms = v else |_| {}
-        }
-        if (std.c.getenv("DMLX_COST_ROW_MS")) |raw| {
-            if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| cm.per_row_ms = v else |_| {}
-        }
-        if (std.c.getenv("DMLX_COST_OVER8_MS")) |raw| {
-            if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| cm.over8_bump_ms = v else |_| {}
-        }
+        if (env.cost_base_ms) |v| cm.base_ms = v;
+        if (env.cost_row_ms) |v| cm.per_row_ms = v;
+        if (env.cost_over8_ms) |v| cm.over8_bump_ms = v;
         return cm;
     }
 
-    pub fn ensureExtraSlot(self: *Qwen4NativeDFlash2, slot: usize) !*Df2RingSlot {
-        if (slot == 0 or slot > self.extra_rings.len) return error.InvalidDFlash2Slot;
-        const idx = slot - 1;
-        if (self.extra_rings[idx] == null) {
-            self.extra_rings[idx] = try Df2RingSlot.init(
+    pub fn ensureSlot(self: *Qwen4NativeDFlash2, slot: usize) !*Df2RingSlot {
+        if (slot >= self.rings.len) return error.InvalidDFlash2Slot;
+        if (self.rings[slot] == null) {
+            self.rings[slot] = try Df2RingSlot.init(
                 self.rt,
                 self.cfg.num_key_value_heads,
                 self.cfg.head_dim,
                 self.subset_split > 0,
+                true,
             );
         }
-        return &self.extra_rings[idx].?;
+        return &self.rings[slot].?;
     }
 
     pub fn resetSlot(self: *Qwen4NativeDFlash2, slot: usize) !void {
@@ -1168,22 +1047,21 @@ pub const Qwen4NativeDFlash2 = struct {
             return;
         }
         df2_nv.dflash2_native_sync(self.eng);
-        const es = try self.ensureExtraSlot(slot);
-        es.ring_fed = 0;
-        es.ring_write = 0;
-        es.use_subset = self.subset_split > 0;
-        es.subset_oob_cnt = 0;
+        const r = try self.ensureSlot(slot);
+        r.ring_fed = 0;
+        r.ring_write = 0;
+        r.use_subset = self.subset_split > 0;
+        r.subset_oob_cnt = 0;
     }
 
     pub fn advanceSkippedSlot(self: *Qwen4NativeDFlash2, slot: usize, n: usize) void {
-        if (slot == 0) {
-            self.advanceSkipped(n);
-            return;
-        }
-        if (self.extra_rings[slot - 1]) |*es| {
-            const k: i64 = @intCast(n);
-            es.ring_fed += k;
-            es.ring_write = @intCast(@mod(@as(i64, es.ring_write) + k, RING_CAPACITY));
+        if (slot == 0) self.flushPendingObserve();
+        if (slot < self.rings.len) {
+            if (self.rings[slot]) |*r| {
+                const k: i64 = @intCast(n);
+                r.ring_fed += k;
+                r.ring_write = @intCast(@mod(@as(i64, r.ring_write) + k, RING_CAPACITY));
+            }
         }
     }
 
@@ -1195,12 +1073,10 @@ pub const Qwen4NativeDFlash2 = struct {
         start_row: usize,
         count: usize,
     ) !void {
-        if (slot == 0) {
-            return self.observePrefill(tap_bf16, tap_rows_total, start_row, count);
-        }
         if (count == 0) return;
-        const es = try self.ensureExtraSlot(slot);
-        const views = es.ringViews();
+        if (slot == 0) self.flushPendingObserve();
+        const r = try self.ensureSlot(slot);
+        const views = r.ringViews();
         const k: i32 = @intCast(count);
         const rc = df2_nv.dflash2_native_observe_prefill(
             self.eng,
@@ -1208,15 +1084,15 @@ pub const Qwen4NativeDFlash2 = struct {
             tap_rows_total,
             @intCast(start_row),
             k,
-            es.ring_fed,
-            es.ring_write,
+            r.ring_fed,
+            r.ring_write,
             RING_CAPACITY,
             RING_CAPACITY,
             &views,
         );
         if (rc != 0) return error.DFlash2ObserveFailed;
-        es.ring_fed += k;
-        es.ring_write = @intCast(@mod(@as(i64, es.ring_write) + @as(i64, k), RING_CAPACITY));
+        r.ring_fed += k;
+        r.ring_write = @intCast(@mod(@as(i64, r.ring_write) + @as(i64, k), RING_CAPACITY));
     }
 
     pub fn draftBatch(
@@ -1229,6 +1105,17 @@ pub const Qwen4NativeDFlash2 = struct {
         out_lens: []usize,
     ) !void {
         return self.draftBatchWithBranching(active_slots, anchors, max_nodes, 0, out_toks, out_pars, out_lens);
+    }
+
+    fn copyTreeToSlotOut(tree: *const draft_tree.DraftTree, dst_toks: *[7]u32, dst_pars: *[7]i32) usize {
+        const toks = tree.tokens();
+        const pars = tree.parents();
+        const n = @min(toks.len, 7);
+        for (0..n) |j| {
+            dst_toks[j] = toks[j];
+            dst_pars[j] = pars[j];
+        }
+        return n;
     }
 
     pub fn draftBatchWithBranching(
@@ -1247,49 +1134,18 @@ pub const Qwen4NativeDFlash2 = struct {
         if (self.is_dspine) {
             const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
             for (0..B) |i| {
-                const slot = active_slots[i];
-                const anchor = anchors[i];
+                const r = try self.ensureSlot(active_slots[i]);
                 var b_ids: [8]u32 = .{self.cfg.mask_token_id} ** 8;
-                b_ids[0] = anchor;
-                const views = if (slot == 0) self.ringViews() else (try self.ensureExtraSlot(slot)).ringViews();
-                const fed: i64 = if (slot == 0) self.ring_fed else self.extra_rings[slot - 1].?.ring_fed;
-                const ctx_len: i32 = @intCast(@min(fed, @as(i64, RING_CAPACITY)));
-                const v_split: i32 = if (if (slot == 0) self.use_subset else self.extra_rings[slot - 1].?.use_subset) self.subset_split else 0;
+                b_ids[0] = anchors[i];
+                const views = r.ringViews();
+                const ctx_len: i32 = @intCast(@min(r.ring_fed, @as(i64, RING_CAPACITY)));
+                const v_split: i32 = if (r.use_subset) self.subset_split else 0;
                 var nout: df2_nv.DSpineDraftFrontOut = undefined;
-                const rc = df2_nv.dflash2_native_dspine_draft_front(
-                    self.eng,
-                    &b_ids,
-                    @intCast(fed),
-                    ctx_len,
-                    RING_CAPACITY,
-                    v_split,
-                    @intCast(p_eff),
-                    &views,
-                    &nout,
-                );
+                const rc = df2_nv.dflash2_native_dspine_draft_front(self.eng, &b_ids, @intCast(r.ring_fed), ctx_len, RING_CAPACITY, v_split, @intCast(p_eff), &views, &nout);
                 if (rc != 0) return error.DFlash2DraftFailed;
-                const pair_ch: usize = if (max_children_override > 0) max_children_override else if (fed < 2048) 4 else 2;
-                var tree = try draft_tree.selectTreeFromTableHost(
-                    self.allocator,
-                    p_eff,
-                    16,
-                    6,
-                    &nout.cand_ids,
-                    &nout.unary,
-                    &nout.table,
-                    fed,
-                    p_eff,
-                    pair_ch,
-                    0.0,
-                    0,
-                );
-                defer tree.deinit();
-                const n = @min(tree.tokens.len, 7);
-                for (0..n) |j| {
-                    out_toks[i][j] = tree.tokens[j];
-                    out_pars[i][j] = tree.parents[j];
-                }
-                out_lens[i] = n;
+                const pair_ch: usize = if (max_children_override > 0) max_children_override else if (r.ring_fed < 2048) 4 else 2;
+                const tree = draft_tree.selectTreeFromTableHost(p_eff, 16, 6, &nout.cand_ids, &nout.unary, &nout.table, r.ring_fed, p_eff, pair_ch, 0.0, 0);
+                out_lens[i] = copyTreeToSlotOut(&tree, &out_toks[i], &out_pars[i]);
             }
             return;
         }
@@ -1298,35 +1154,21 @@ pub const Qwen4NativeDFlash2 = struct {
         var views: [16][5]df2_nv.DFlash2RingLayerView = undefined;
         var fronts: [16]df2_nv.DFlash2DraftFrontOut = undefined;
         var dslots: [16]df2_nv.DFlash2DraftSlot = undefined;
+        var feds: [16]i64 = undefined;
         var all_subset = self.subset_split > 0;
 
         for (0..B) |i| {
-            const slot = active_slots[i];
-            const anchor = anchors[i];
+            const r = try self.ensureSlot(active_slots[i]);
             block_ids[i] = .{self.cfg.mask_token_id} ** 16;
-            block_ids[i][0] = anchor;
-            const fed: i64 = if (slot == 0) blk: {
-                if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
-                    self.subset_oob_cnt += 1;
-                    if (self.subset_oob_cnt >= 3) self.use_subset = false;
-                }
-                if (!self.use_subset) all_subset = false;
-                views[i] = self.ringViews();
-                break :blk self.ring_fed;
-            } else blk: {
-                const es = try self.ensureExtraSlot(slot);
-                if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
-                    es.subset_oob_cnt += 1;
-                    if (es.subset_oob_cnt >= 3) es.use_subset = false;
-                }
-                if (!es.use_subset) all_subset = false;
-                views[i] = es.ringViews();
-                break :blk es.ring_fed;
-            };
+            block_ids[i][0] = anchors[i];
+            self.noteSubsetOob(r, anchors[i]);
+            if (!r.use_subset) all_subset = false;
+            views[i] = r.ringViews();
+            feds[i] = r.ring_fed;
             dslots[i] = .{
                 .block_ids = &block_ids[i],
-                .q_off = @intCast(fed),
-                .ctx_len = @intCast(@min(fed, @as(i64, RING_CAPACITY))),
+                .q_off = @intCast(r.ring_fed),
+                .ctx_len = @intCast(@min(r.ring_fed, @as(i64, RING_CAPACITY))),
                 .capacity = RING_CAPACITY,
                 .rings = &views[i],
                 .out = &fronts[i],
@@ -1336,13 +1178,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const v_split: i32 = if (all_subset) self.subset_split else 0;
         const p_u: usize = self.cfg.block_size - 1;
         const eff_max_nodes: usize = @min(max_nodes, p_u);
-        const rc = df2_nv.dflash2_native_draft_front_batch(
-            self.eng,
-            &dslots,
-            @intCast(B),
-            v_split,
-            @intCast(eff_max_nodes),
-        );
+        const rc = df2_nv.dflash2_native_draft_front_batch(self.eng, &dslots, @intCast(B), v_split, @intCast(eff_max_nodes));
         if (rc != 0) return error.DFlash2DraftFailed;
 
         const k_u: usize = self.cfg.selector_top_k;
@@ -1352,24 +1188,20 @@ pub const Qwen4NativeDFlash2 = struct {
         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
 
         for (0..B) |i| {
-            const fed: i64 = if (active_slots[i] == 0) self.ring_fed else self.extra_rings[active_slots[i] - 1].?.ring_fed;
-            const pair_ch: usize = if (max_children_override > 0) max_children_override else if (fed < 2048) 4 else 2;
-            const sel_p: usize = eff_max_nodes;
-            // Small B=2..4 trees (3-4 nodes/slot) expand deeper chains without depth-attenuated calibration.
-            var tree = try draft_tree.selectTreeBestFirstHostDirectCostWithChain(
-                self.allocator,
+            const pair_ch: usize = if (max_children_override > 0) max_children_override else if (feds[i] < 2048) 4 else 2;
+            const tree = try draft_tree.selectTreeBestFirstHostDirectCostWithChain(
                 &self.cfg,
-                sel_p,
+                eff_max_nodes,
                 k_u,
                 r_u,
                 vocab_u,
-                fronts[i].cand_ids[0 .. sel_p * k_u],
-                fronts[i].unary[0 .. sel_p * k_u],
-                fronts[i].hp[0 .. sel_p * r_u],
+                fronts[i].cand_ids[0 .. eff_max_nodes * k_u],
+                fronts[i].unary[0 .. eff_max_nodes * k_u],
+                fronts[i].hp[0 .. eff_max_nodes * r_u],
                 scb_ptr,
                 pcb_ptr,
                 anchors[i],
-                fed,
+                feds[i],
                 eff_max_nodes,
                 pair_ch,
                 0.0,
@@ -1379,18 +1211,11 @@ pub const Qwen4NativeDFlash2 = struct {
                 &.{},
                 .{ .use_cal = false },
             );
-            defer tree.deinit();
-            const n = @min(tree.tokens.len, 7);
-            for (0..n) |j| {
-                out_toks[i][j] = tree.tokens[j];
-                out_pars[i][j] = tree.parents[j];
-            }
-            out_lens[i] = n;
+            out_lens[i] = copyTreeToSlotOut(&tree, &out_toks[i], &out_pars[i]);
         }
     }
 
-    /// Joint confidence-allocated 2-slot drafting: runs ONE weight-shared DFlash2 pair pass
-    /// and allocates `total_budget` draft nodes across both slots to maximize total expected accepts.
+    /// Joint confidence-allocated 2-slot drafting.
     pub fn draftPairJoint(
         self: *Qwen4NativeDFlash2,
         slots: [2]usize,
@@ -1415,19 +1240,12 @@ pub const Qwen4NativeDFlash2 = struct {
             var nouts: [2]df2_nv.DSpineDraftFrontOut = undefined;
             var all_subset = self.subset_split > 0;
             for (0..2) |i| {
-                const slot = slots[i];
+                const r = try self.ensureSlot(slots[i]);
                 b_ids[i] = .{self.cfg.mask_token_id} ** 8;
                 b_ids[i][0] = anchors[i];
-                if (slot == 0) {
-                    if (!self.use_subset) all_subset = false;
-                    views[i] = self.ringViews();
-                    feds[i] = self.ring_fed;
-                } else {
-                    const es = try self.ensureExtraSlot(slot);
-                    if (!es.use_subset) all_subset = false;
-                    views[i] = es.ringViews();
-                    feds[i] = es.ring_fed;
-                }
+                if (!r.use_subset) all_subset = false;
+                views[i] = r.ringViews();
+                feds[i] = r.ring_fed;
             }
             const v_split: i32 = if (all_subset) self.subset_split else 0;
             const greedy_pair = (temps[0] <= 0.0 and temps[1] <= 0.0);
@@ -1451,59 +1269,16 @@ pub const Qwen4NativeDFlash2 = struct {
             );
             if (rc != 0) return error.DFlash2DraftFailed;
             if (greedy_pair) {
-                var res = try draft_tree.selectTreeFromTablePairHost(
-                    self.allocator,
-                    p_eff,
-                    16,
-                    6,
-                    &nouts[0].cand_ids,
-                    &nouts[0].unary,
-                    &nouts[0].table,
-                    feds[0],
-                    &nouts[1].cand_ids,
-                    &nouts[1].unary,
-                    &nouts[1].table,
-                    feds[1],
-                    total_budget,
-                    3,
-                );
-                defer res.a.deinit();
-                defer res.b.deinit();
-                const trees = [2]*const draft_tree.DraftTree{ &res.a, &res.b };
-                for (0..2) |i| {
-                    const n = @min(trees[i].tokens.len, 7);
-                    for (0..n) |j| {
-                        out_toks[i][j] = trees[i].tokens[j];
-                        out_pars[i][j] = trees[i].parents[j];
-                    }
-                    out_lens[i] = n;
-                }
+                const res = draft_tree.selectTreeFromTablePairHost(p_eff, 16, 6, &nouts[0].cand_ids, &nouts[0].unary, &nouts[0].table, feds[0], &nouts[1].cand_ids, &nouts[1].unary, &nouts[1].table, feds[1], total_budget, 3);
+                out_lens[0] = copyTreeToSlotOut(&res.a, &out_toks[0], &out_pars[0]);
+                out_lens[1] = copyTreeToSlotOut(&res.b, &out_toks[1], &out_pars[1]);
                 return;
             }
             const pair_ch: usize = if (max_children_override > 0) max_children_override else if (@max(feds[0], feds[1]) < 2048) 4 else 2;
             const per_budget = @max(min_per, @min(max_per, total_budget / 2));
             for (0..2) |i| {
-                var tree = try draft_tree.selectTreeFromTableHost(
-                    self.allocator,
-                    p_eff,
-                    16,
-                    6,
-                    &nouts[i].cand_ids,
-                    &nouts[i].unary,
-                    &nouts[i].table,
-                    feds[i],
-                    per_budget,
-                    pair_ch,
-                    temps[i],
-                    seeds[i],
-                );
-                defer tree.deinit();
-                const n = @min(tree.tokens.len, 7);
-                for (0..n) |j| {
-                    out_toks[i][j] = tree.tokens[j];
-                    out_pars[i][j] = tree.parents[j];
-                }
-                out_lens[i] = n;
+                const tree = draft_tree.selectTreeFromTableHost(p_eff, 16, 6, &nouts[i].cand_ids, &nouts[i].unary, &nouts[i].table, feds[i], per_budget, pair_ch, temps[i], seeds[i]);
+                out_lens[i] = copyTreeToSlotOut(&tree, &out_toks[i], &out_pars[i]);
             }
             return;
         }
@@ -1516,32 +1291,17 @@ pub const Qwen4NativeDFlash2 = struct {
         var all_subset = self.subset_split > 0;
 
         for (0..2) |i| {
-            const slot = slots[i];
-            const anchor = anchors[i];
+            const r = try self.ensureSlot(slots[i]);
             block_ids[i] = .{self.cfg.mask_token_id} ** 16;
-            block_ids[i][0] = anchor;
-            feds[i] = if (slot == 0) blk: {
-                if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
-                    self.subset_oob_cnt += 1;
-                    if (self.subset_oob_cnt >= 3) self.use_subset = false;
-                }
-                if (!self.use_subset) all_subset = false;
-                views[i] = self.ringViews();
-                break :blk self.ring_fed;
-            } else blk: {
-                const es = try self.ensureExtraSlot(slot);
-                if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
-                    es.subset_oob_cnt += 1;
-                    if (es.subset_oob_cnt >= 3) es.use_subset = false;
-                }
-                if (!es.use_subset) all_subset = false;
-                views[i] = es.ringViews();
-                break :blk es.ring_fed;
-            };
+            block_ids[i][0] = anchors[i];
+            self.noteSubsetOob(r, anchors[i]);
+            if (!r.use_subset) all_subset = false;
+            views[i] = r.ringViews();
+            feds[i] = r.ring_fed;
             dslots[i] = .{
                 .block_ids = &block_ids[i],
-                .q_off = @intCast(feds[i]),
-                .ctx_len = @intCast(@min(feds[i], @as(i64, RING_CAPACITY))),
+                .q_off = @intCast(r.ring_fed),
+                .ctx_len = @intCast(@min(r.ring_fed, @as(i64, RING_CAPACITY))),
                 .capacity = RING_CAPACITY,
                 .rings = &views[i],
                 .out = &fronts[i],
@@ -1549,13 +1309,7 @@ pub const Qwen4NativeDFlash2 = struct {
         }
 
         const v_split: i32 = if (all_subset) self.subset_split else 0;
-        const rc = df2_nv.dflash2_native_draft_front_batch(
-            self.eng,
-            &dslots,
-            2,
-            v_split,
-            @intCast(max_per),
-        );
+        const rc = df2_nv.dflash2_native_draft_front_batch(self.eng, &dslots, 2, v_split, @intCast(max_per));
         if (rc != 0) return error.DFlash2DraftFailed;
 
         const k_u: usize = self.cfg.selector_top_k;
@@ -1565,8 +1319,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
         const pair_ch: usize = if (max_children_override > 0) max_children_override else if (@max(feds[0], feds[1]) < 2048) 4 else 2;
 
-        var pair = try draft_tree.selectTreeBestFirstPairDirect(
-            self.allocator,
+        const pair = try draft_tree.selectTreeBestFirstPairDirect(
             &self.cfg,
             max_per,
             k_u,
@@ -1593,18 +1346,8 @@ pub const Qwen4NativeDFlash2 = struct {
             total_budget,
             pair_ch,
         );
-        defer pair.a.deinit();
-        defer pair.b.deinit();
-
-        const trees = [2]*const draft_tree.DraftTree{ &pair.a, &pair.b };
-        for (0..2) |i| {
-            const n = @min(trees[i].tokens.len, 7);
-            for (0..n) |j| {
-                out_toks[i][j] = trees[i].tokens[j];
-                out_pars[i][j] = trees[i].parents[j];
-            }
-            out_lens[i] = n;
-        }
+        out_lens[0] = copyTreeToSlotOut(&pair.a, &out_toks[0], &out_pars[0]);
+        out_lens[1] = copyTreeToSlotOut(&pair.b, &out_toks[1], &out_pars[1]);
     }
 
     pub fn observeTapBatch(
@@ -1620,81 +1363,36 @@ pub const Qwen4NativeDFlash2 = struct {
         self.flushPendingObserve();
         var views: [16][5]df2_nv.DFlash2RingLayerView = undefined;
         var oslots: [16]df2_nv.DFlash2ObserveSlot = undefined;
+        var ring_ptrs: [16]*Df2RingSlot = undefined;
         for (0..B) |i| {
-            const slot = active_slots[i];
-            const k: i32 = @intCast(acc_lens[i]);
-            if (slot == 0) {
-                views[i] = self.ringViews();
-                oslots[i] = .{
-                    .accepted_path = &global_paths[i],
-                    .k = k,
-                    .fed_start = self.ring_fed,
-                    .write_start = self.ring_write,
-                    .ring_slots = RING_CAPACITY,
-                    .capacity = RING_CAPACITY,
-                    .rings = &views[i],
-                };
-            } else {
-                const es = try self.ensureExtraSlot(slot);
-                views[i] = es.ringViews();
-                oslots[i] = .{
-                    .accepted_path = &global_paths[i],
-                    .k = k,
-                    .fed_start = es.ring_fed,
-                    .write_start = es.ring_write,
-                    .ring_slots = RING_CAPACITY,
-                    .capacity = RING_CAPACITY,
-                    .rings = &views[i],
-                };
-            }
+            const r = try self.ensureSlot(active_slots[i]);
+            ring_ptrs[i] = r;
+            views[i] = r.ringViews();
+            oslots[i] = .{
+                .accepted_path = &global_paths[i],
+                .k = @intCast(acc_lens[i]),
+                .fed_start = r.ring_fed,
+                .write_start = r.ring_write,
+                .ring_slots = RING_CAPACITY,
+                .capacity = RING_CAPACITY,
+                .rings = &views[i],
+            };
         }
-        const rc = df2_nv.dflash2_native_observe_decode_batch(
-            self.eng,
-            tap_bf16,
-            tap_rows_total,
-            &oslots,
-            @intCast(B),
-        );
+        const rc = df2_nv.dflash2_native_observe_decode_batch(self.eng, tap_bf16, tap_rows_total, &oslots, @intCast(B));
         if (rc != 0) return error.DFlash2ObserveFailed;
         for (0..B) |i| {
-            const slot = active_slots[i];
             const k: i32 = @intCast(acc_lens[i]);
-            if (slot == 0) {
-                self.ring_fed += k;
-                self.ring_write = @mod(self.ring_write + k, RING_CAPACITY);
-            } else if (self.extra_rings[slot - 1]) |*es| {
-                es.ring_fed += k;
-                es.ring_write = @mod(es.ring_write + k, RING_CAPACITY);
-            }
+            ring_ptrs[i].ring_fed += k;
+            ring_ptrs[i].ring_write = @mod(ring_ptrs[i].ring_write + k, RING_CAPACITY);
         }
     }
 };
 
-fn readFileAll(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const pz = try allocator.dupeZ(u8, path);
-    defer allocator.free(pz);
-    const fd = std.c.open(pz.ptr, .{});
-    if (fd < 0) return error.FileNotFound;
-    defer _ = std.c.close(fd);
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0) return error.StatFailed;
-    const buf = try allocator.alloc(u8, @intCast(st.size));
-    errdefer allocator.free(buf);
-    var off: usize = 0;
-    while (off < buf.len) {
-        const n = std.c.pread(fd, buf.ptr + off, buf.len - off, @intCast(off));
-        if (n <= 0) return error.ReadFailed;
-        off += @intCast(n);
-    }
-    return buf;
-}
-
 const loadRawBuf = nw.loadRawBuf;
 const loadAsF32Buf = nw.loadF32Buf;
-const f32ToBf16 = st_mod.f32ToBf16;
 
 /// Loads a 2D [N, K] BF16 safetensors matrix and quantizes it on CPU to MLX-compatible
-/// affine Q4 or Q8 group_size=64 directly inside `DmlxBuf` (zero MLX).
+/// affine Q4 or Q8 group_size=64 directly inside `DmlxBuf`.
 fn loadBf16Quantized(
     allocator: std.mem.Allocator,
     rt: *MetalRuntime,
@@ -1707,102 +1405,14 @@ fn loadBf16Quantized(
     if (info.shape.len != 2 or info.dtype != .BF16) return error.InvalidWeightShape;
     const n: usize = @intCast(info.shape[0]);
     const k: usize = @intCast(info.shape[1]);
-    if (k % 64 != 0) return error.InvalidWeightShape;
-
     const raw_bf16 = try allocator.alloc(u16, n * k);
     defer allocator.free(raw_bf16);
     try idx.preadInto(pool, name, std.mem.sliceAsBytes(raw_bf16));
-
-    const k_groups = k / 64;
-    const w_bytes: usize = if (bits == 8) n * k else (n * (k / 8) * @sizeOf(u32));
-
-    var bw = try rt.allocBuf(w_bytes, false);
-    errdefer rt.freeBuf(&bw);
-    var bs = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
-    errdefer rt.freeBuf(&bs);
-    var bb = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
-    errdefer rt.freeBuf(&bb);
-
-    const s_bf16 = bs.asSlice(u16);
-    const b_bf16 = bb.asSlice(u16);
-    const q_max: f32 = if (bits == 8) 255.0 else 15.0;
-
-    if (bits == 8) {
-        const w_u8 = bw.bytes();
-        for (0..n) |r| {
-            const row = raw_bf16[r * k .. (r + 1) * k];
-            for (0..k_groups) |g| {
-                const grp = row[g * 64 .. (g + 1) * 64];
-                var mn: f32 = std.math.inf(f32);
-                var mx: f32 = -std.math.inf(f32);
-                for (grp) |hv| {
-                    const fv: f32 = @bitCast(@as(u32, hv) << 16);
-                    if (fv < mn) mn = fv;
-                    if (fv > mx) mx = fv;
-                }
-                const span = mx - mn;
-                const sc_raw: f32 = if (span > 0.0) span / q_max else 0.0;
-                const sc_h = f32ToBf16(sc_raw);
-                const mn_h = f32ToBf16(mn);
-                s_bf16[r * k_groups + g] = sc_h;
-                b_bf16[r * k_groups + g] = mn_h;
-                const sc_f: f32 = @bitCast(@as(u32, sc_h) << 16);
-                const mn_f: f32 = @bitCast(@as(u32, mn_h) << 16);
-                const inv_sc: f32 = if (sc_f > 0.0) 1.0 / sc_f else 0.0;
-                const dst_g = w_u8[r * k + g * 64 .. r * k + (g + 1) * 64];
-                for (0..64) |i| {
-                    const fv: f32 = @bitCast(@as(u32, grp[i]) << 16);
-                    var q_f = @round((fv - mn_f) * inv_sc);
-                    if (q_f < 0.0) q_f = 0.0;
-                    if (q_f > q_max) q_f = q_max;
-                    dst_g[i] = @intFromFloat(q_f);
-                }
-            }
-        }
-    } else {
-        const k_words = k / 8;
-        const w_u32 = bw.asSlice(u32);
-        for (0..n) |r| {
-            const row = raw_bf16[r * k .. (r + 1) * k];
-            for (0..k_groups) |g| {
-                const grp = row[g * 64 .. (g + 1) * 64];
-                var mn: f32 = std.math.inf(f32);
-                var mx: f32 = -std.math.inf(f32);
-                for (grp) |hv| {
-                    const fv: f32 = @bitCast(@as(u32, hv) << 16);
-                    if (fv < mn) mn = fv;
-                    if (fv > mx) mx = fv;
-                }
-                const span = mx - mn;
-                const sc_raw: f32 = if (span > 0.0) span / 15.0 else 0.0;
-                const sc_h = f32ToBf16(sc_raw);
-                const mn_h = f32ToBf16(mn);
-                s_bf16[r * k_groups + g] = sc_h;
-                b_bf16[r * k_groups + g] = mn_h;
-                const sc_f: f32 = @bitCast(@as(u32, sc_h) << 16);
-                const mn_f: f32 = @bitCast(@as(u32, mn_h) << 16);
-                const inv_sc: f32 = if (sc_f > 0.0) 1.0 / sc_f else 0.0;
-
-                for (0..8) |wi| {
-                    var packed_w: u32 = 0;
-                    for (0..8) |nib| {
-                        const fv: f32 = @bitCast(@as(u32, grp[wi * 8 + nib]) << 16);
-                        var q_f = @round((fv - mn_f) * inv_sc);
-                        if (q_f < 0.0) q_f = 0.0;
-                        if (q_f > 15.0) q_f = 15.0;
-                        const q_u: u32 = @intFromFloat(q_f);
-                        packed_w |= (q_u << @intCast(nib * 4));
-                    }
-                    w_u32[r * k_words + g * 8 + wi] = packed_w;
-                }
-            }
-        }
-    }
-
+    const packed_bufs = try nw.packBf16ToAffineMetal(rt, raw_bf16, n, k, bits);
     return .{
-        .w = bw,
-        .scales = bs,
-        .biases = bb,
+        .w = packed_bufs.w,
+        .scales = packed_bufs.scales,
+        .biases = packed_bufs.biases,
         .k = @intCast(k),
         .n = @intCast(n),
     };

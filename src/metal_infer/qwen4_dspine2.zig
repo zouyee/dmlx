@@ -382,7 +382,6 @@ const Qwen4DSpine2EngineImpl = struct {
 
     vocab_size: i32 = 0,
     core_k: i32 = 0,
-    n_vocab_tiles: u32 = 0,
     rope_theta: f32 = 0.0,
     rms_eps: f32 = 0.0,
 
@@ -848,6 +847,7 @@ inline fn encSwigluLin(
     }
     encLinEx(e, enc, ec, x, x_off, wg, tmp_g, 0, M, N, 0);
     encLinEx(e, enc, ec, x, x_off, wu, tmp_u, 0, M, N, 0);
+    mtl.dmlx_mtl_enc_barrier(enc);
     ec.setPso(enc, e.p_swiglu_bf16);
     ec.setBuf(enc, tmp_g, 0, 0);
     ec.setBuf(enc, tmp_u, 0, 1);
@@ -883,7 +883,6 @@ pub fn qwen4_dspine2_create(desc_opt: ?*const Qwen4Ds2ModelDesc) ?*Qwen4DSpine2E
         .queue = queue,
         .vocab_size = desc.vocab_size,
         .core_k = desc.core_k,
-        .n_vocab_tiles = @max(@as(u32, @intCast(@divTrunc(desc.vocab_size + 1023, 1024))), @as(u32, 256)),
         .rope_theta = desc.rope_theta,
         .rms_eps = desc.rms_norm_eps,
     };
@@ -1210,7 +1209,7 @@ pub fn qwen4_dspine2_draft_step(
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
     defer mtl.dmlx_mtl_release(cb);
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
     var enc_ended = false;
     defer {
         if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
@@ -1219,7 +1218,7 @@ pub fn qwen4_dspine2_draft_step(
 
     var ec = shim.EncoderCache{};
 
-    // 1. Entry & 5-Layer Target Context Conditioning
+    // 1. Entry & 5-Layer Target Context Conditioning (parallelized across independent branches)
     ec.setPso(enc, e.p_dequant_row);
     ec.setBuf(enc, e.embed_q4.w.buf, e.embed_q4.w.offset, 0);
     ec.setBuf(enc, e.embed_q4.scales.buf, e.embed_q4.scales.offset, 1);
@@ -1237,9 +1236,36 @@ pub fn qwen4_dspine2_draft_step(
     ec.setBytes(enc, &eps, @sizeOf(f32), 4);
     mtl.dmlx_mtl_enc_dispatch_tg(enc, 5, 1, 1, 256, 1, 1);
 
+    ec.setPso(enc, e.p_pack_taps6);
+    ec.setBuf(enc, e.b_aux_prev, 0, 0);
+    ec.setBuf(enc, e.b_h_prev, 0, 1);
+    ec.setBuf(enc, e.b_taps6, 0, 2);
+    ec.setBytes(enc, &valid_prev, @sizeOf(u32), 3);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, 6, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc);
+
     encLinEx(e, enc, &ec, e.b_aux_cat, 0, &e.aux_down, e.b_aux_lat, 0, 1, 512, 0);
+    encLinEx(e, enc, &ec, e.b_taps6, 0, &e.ctx_proj, e.b_base_ctx, 0, 1, 2048, 0);
+    mtl.dmlx_mtl_enc_barrier(enc);
+
     encSiluInplace(e, enc, &ec, e.b_aux_lat, 512);
+    ec.setPso(enc, e.p_ctx_fusion_norm);
+    ec.setBuf(enc, e.b_taps6, 0, 0);
+    ec.setBuf(enc, e.b_base_ctx, 0, 1);
+    ec.setBuf(enc, e.probs_5x6.buf, e.probs_5x6.offset, 2);
+    ec.setBuf(enc, e.ctx_norm_w.buf, e.ctx_norm_w.offset, 3);
+    ec.setBuf(enc, e.b_ctx5_norm, 0, 4);
+    ec.setBytes(enc, &valid_prev, @sizeOf(u32), 5);
+    ec.setBytes(enc, &eps, @sizeOf(f32), 6);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, 5, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc);
+
     encBf16Gemm(e, enc, &ec, e.b_aux_lat, 0, e.aux_up, e.b_h_fused, 0, e.b_h_prev, 0, 1, 2048, 512, 0, 0, 1, 0);
+    for (0..5) |li| {
+        const off = li * 2048 * 2;
+        encLinEx(e, enc, &ec, e.b_ctx5_norm, off, &e.ctx_inject[li], e.b_ctx5_delta, off, 1, 2048, 0);
+    }
+    mtl.dmlx_mtl_enc_barrier(enc);
 
     ec.setPso(enc, e.p_entry_dual_eh);
     ec.setBuf(enc, e.b_raw_ea, 0, 0);
@@ -1254,35 +1280,17 @@ pub fn qwen4_dspine2_draft_step(
     ec.setBytes(enc, &valid_prev, @sizeOf(u32), 9);
     ec.setBytes(enc, &eps, @sizeOf(f32), 10);
     mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc);
 
     encLinEx(e, enc, &ec, e.b_mtp_cat, 0, &e.mtp_eh_gated, e.b_mtp_delta, 0, 1, 2048, 0);
     encLinEx(e, enc, &ec, e.b_si_cat, 0, &e.si_down, e.b_si_lat, 0, 1, 3072, 0);
+    mtl.dmlx_mtl_enc_barrier(enc);
+
     encSiluInplace(e, enc, &ec, e.b_si_lat, 3072);
+    mtl.dmlx_mtl_enc_barrier(enc);
+
     encBf16Gemm(e, enc, &ec, e.b_si_lat, 0, e.si_up_t, e.b_tail_delta, 0, null, 0, 6, 2048, 512, 512, 2048, 0, 2048 * 512);
-
-    ec.setPso(enc, e.p_pack_taps6);
-    ec.setBuf(enc, e.b_aux_prev, 0, 0);
-    ec.setBuf(enc, e.b_h_prev, 0, 1);
-    ec.setBuf(enc, e.b_taps6, 0, 2);
-    ec.setBytes(enc, &valid_prev, @sizeOf(u32), 3);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, 6, 1, 1, 256, 1, 1);
-
-    encLinEx(e, enc, &ec, e.b_taps6, 0, &e.ctx_proj, e.b_base_ctx, 0, 1, 2048, 0);
-
-    ec.setPso(enc, e.p_ctx_fusion_norm);
-    ec.setBuf(enc, e.b_taps6, 0, 0);
-    ec.setBuf(enc, e.b_base_ctx, 0, 1);
-    ec.setBuf(enc, e.probs_5x6.buf, e.probs_5x6.offset, 2);
-    ec.setBuf(enc, e.ctx_norm_w.buf, e.ctx_norm_w.offset, 3);
-    ec.setBuf(enc, e.b_ctx5_norm, 0, 4);
-    ec.setBytes(enc, &valid_prev, @sizeOf(u32), 5);
-    ec.setBytes(enc, &eps, @sizeOf(f32), 6);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, 5, 1, 1, 256, 1, 1);
-
-    for (0..5) |li| {
-        const off = li * 2048 * 2;
-        encLinEx(e, enc, &ec, e.b_ctx5_norm, off, &e.ctx_inject[li], e.b_ctx5_delta, off, 1, 2048, 0);
-    }
+    mtl.dmlx_mtl_enc_barrier(enc);
 
     var h_cur: usize = 0;
     ec.setPso(enc, e.p_slot_init_assemble);
@@ -1298,6 +1306,7 @@ pub fn qwen4_dspine2_draft_step(
     ec.setBytes(enc, &valid_prev, @sizeOf(u32), 9);
     ec.setBytes(enc, &eps, @sizeOf(f32), 10);
     mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc);
 
     // 2. Five-Layer Backbone
     const split_k: u32 = 16;
@@ -1309,15 +1318,41 @@ pub fn qwen4_dspine2_draft_step(
 
         // Attn Conv2 Prep
         encBf16Gemm(e, enc, &ec, e.b_hn, 0, lb.attn_conv_proj, e.b_conv_k, 0, null, 0, 7, 512, 2048, 0, 0, 0, 0);
+        mtl.dmlx_mtl_enc_barrier(enc);
+
         ec.setPso(enc, e.p_conv2_prep);
         ec.setBuf(enc, e.b_hn, 0, 0);
         ec.setBuf(enc, e.b_conv_k, 0, 1);
         ec.setBuf(enc, lb.attn_conv_base.buf, lb.attn_conv_base.offset, 2);
         ec.setBuf(enc, e.b_hn_conv, 0, 3);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
-        // 2A. Zero-Copy In-Place Target QSA Flash-GQA
+        // 2A + 2B in parallel: QSA Flash-GQA overlapped with Static-Gated CLSM GDN Reader
+        const has_go: u32 = if (lb.gdn.mode > 0) 1 else 0;
+        const gd = &lb.gdn;
+        const is_wy: u32 = if (gd.mode == 2) 1 else 0;
+        const stride_qd: u32 = if (is_wy != 0) 12352 else 6144;
+        const stride_bnd: u32 = if (is_wy != 0) 8192 else 2048;
+
+        // Stage A: QSA qkv + all GDN input projections
         encLinEx(e, enc, &ec, e.b_hn_conv, 0, &lb.qsa_qkv, e.b_qsa_qkv, 0, 7, 9216, 0);
+        if (has_go != 0) {
+            const bnd_src = if (gd.target_gdn_idx == 26) e.b_gdn_bnd34 else e.b_gdn_bnd38;
+            encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.q_proj, e.b_gdn_qkvzab, 0, 7, stride_qd, 0);
+            encLinEx(e, enc, &ec, bnd_src, 0, &gd.q_proj, e.b_gdn_bnd_proj, 0, 3, stride_bnd, 0);
+            if (is_wy != 0) {
+                encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.kv_proj, e.b_gdn_qkvzab, 0, 7, stride_qd, 2048);
+                encLinEx(e, enc, &ec, bnd_src, 0, &gd.kv_proj, e.b_gdn_bnd_proj, 0, 3, stride_bnd, 2048);
+                encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.in_proj_z, e.b_gdn_qkvzab, 0, 7, stride_qd, 8192);
+                encBf16Gemm(e, enc, &ec, e.b_hn_conv, 0, gd.in_proj_ab, e.b_gdn_qkvzab, 12288 * 2, null, 0, 7, 64, 2048, 0, stride_qd, 0, 0);
+            } else {
+                encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.in_proj_z, e.b_gdn_qkvzab, 0, 7, stride_qd, 2048);
+            }
+        }
+        mtl.dmlx_mtl_enc_barrier(enc);
+
+        // Stage B: QSA qkv_prep + GDN conv4_prep
         ec.setPso(enc, e.p_qsa_qkv_prep);
         ec.setBuf(enc, e.b_qsa_qkv, 0, 0);
         ec.setBuf(enc, lb.qsa_q_norm_1p.buf, lb.qsa_q_norm_1p.offset, 1);
@@ -1331,6 +1366,32 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBytes(enc, &eps, @sizeOf(f32), 9);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, 7, 1, 256, 1, 1);
 
+        if (has_go != 0) {
+            const gp = Ds2GdnPrepParams{
+                .is_wy = is_wy,
+                .stride_qd = stride_qd,
+                .stride_bnd = stride_bnd,
+                .bnd_v0 = inp.bnd_valid[0],
+                .bnd_v1 = inp.bnd_valid[1],
+                .bnd_v2 = inp.bnd_valid[2],
+            };
+            ec.setPso(enc, e.p_gdn_conv4_prep);
+            ec.setBuf(enc, e.b_gdn_qkvzab, 0, 0);
+            ec.setBuf(enc, e.b_gdn_bnd_proj, 0, 1);
+            ec.setBuf(enc, gd.conv_w.buf, gd.conv_w.offset, 2);
+            ec.setBuf(enc, if (is_wy != 0) gd.dt_bias.buf else e.b_dummy, if (is_wy != 0) gd.dt_bias.offset else 0, 3);
+            ec.setBuf(enc, if (is_wy != 0) gd.a_log.buf else e.b_dummy, if (is_wy != 0) gd.a_log.offset else 0, 4);
+            ec.setBuf(enc, e.b_gdn_q, 0, 5);
+            ec.setBuf(enc, e.b_gdn_k, 0, 6);
+            ec.setBuf(enc, e.b_gdn_v, 0, 7);
+            ec.setBuf(enc, e.b_gdn_g, 0, 8);
+            ec.setBuf(enc, e.b_gdn_beta, 0, 9);
+            ec.setBytes(enc, &gp, @sizeOf(Ds2GdnPrepParams), 10);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, 1, 1, 128, 1, 1);
+        }
+        mtl.dmlx_mtl_enc_barrier(enc);
+
+        // Stage C: QSA sdpa_split + GDN state_wy7
         const qv = &inp.qsa[li];
         const sp = Ds2QsaSdpaParams{
             .kv_len = if (qv.kv_len > 0) @intCast(qv.kv_len) else 0,
@@ -1353,66 +1414,8 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBytes(enc, &sp, @sizeOf(Ds2QsaSdpaParams), 8);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, split_k, 2, 14, 32, 4, 1);
 
-        ec.setPso(enc, e.p_qsa_combine);
-        ec.setBuf(enc, e.b_q_grp, 0, 0);
-        ec.setBuf(enc, e.b_k_blk, 0, 1);
-        ec.setBuf(enc, e.b_v_blk, 0, 2);
-        ec.setBuf(enc, e.b_qsa_qkv, 0, 3);
-        ec.setBuf(enc, e.b_o_part, 0, 4);
-        ec.setBuf(enc, e.b_lse_part, 0, 5);
-        ec.setBuf(enc, lb.qsa_sink.buf, lb.qsa_sink.offset, 6);
-        ec.setBuf(enc, e.b_ao_heads, 0, 7);
-        ec.setBytes(enc, &split_k, @sizeOf(u32), 8);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 16, 7, 1, 256, 1, 1);
-
-        encLinEx(e, enc, &ec, e.b_ao_heads, 0, &lb.qsa_o_proj, e.b_ao, 0, 7, 2048, 0);
-        encBf16Gemm(e, enc, &ec, e.b_ao, 0, lb.qsa_oadapt_down, e.b_oadapt_mid, 0, null, 0, 7, 256, 2048, 0, 0, 2, 0);
-        encBf16Gemm(e, enc, &ec, e.b_oadapt_mid, 0, lb.qsa_oadapt_up, e.b_ao_adapt, 0, e.b_ao, 0, 7, 2048, 256, 0, 0, 1, 0);
-
-        // 2B. Static-Gated CLSM GDN Reader
-        var has_go: u32 = 0;
-        if (lb.gdn.mode > 0) {
-            has_go = 1;
-            const gd = &lb.gdn;
-            const bnd_src = if (gd.target_gdn_idx == 26) e.b_gdn_bnd34 else e.b_gdn_bnd38;
+        if (has_go != 0) {
             const ssm_src = if (gd.target_gdn_idx == 26) gdn_ssm34 else gdn_ssm38;
-            const is_wy: u32 = if (gd.mode == 2) 1 else 0;
-            const stride_qd: u32 = if (is_wy != 0) 12352 else 6144;
-            const stride_bnd: u32 = if (is_wy != 0) 8192 else 2048;
-
-            encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.q_proj, e.b_gdn_qkvzab, 0, 7, stride_qd, 0);
-            encLinEx(e, enc, &ec, bnd_src, 0, &gd.q_proj, e.b_gdn_bnd_proj, 0, 3, stride_bnd, 0);
-            if (is_wy != 0) {
-                encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.kv_proj, e.b_gdn_qkvzab, 0, 7, stride_qd, 2048);
-                encLinEx(e, enc, &ec, bnd_src, 0, &gd.kv_proj, e.b_gdn_bnd_proj, 0, 3, stride_bnd, 2048);
-                encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.in_proj_z, e.b_gdn_qkvzab, 0, 7, stride_qd, 8192);
-                encBf16Gemm(e, enc, &ec, e.b_hn_conv, 0, gd.in_proj_ab, e.b_gdn_qkvzab, 12288 * 2, null, 0, 7, 64, 2048, 0, stride_qd, 0, 0);
-            } else {
-                encLinEx(e, enc, &ec, e.b_hn_conv, 0, &gd.in_proj_z, e.b_gdn_qkvzab, 0, 7, stride_qd, 2048);
-            }
-
-            const gp = Ds2GdnPrepParams{
-                .is_wy = is_wy,
-                .stride_qd = stride_qd,
-                .stride_bnd = stride_bnd,
-                .bnd_v0 = inp.bnd_valid[0],
-                .bnd_v1 = inp.bnd_valid[1],
-                .bnd_v2 = inp.bnd_valid[2],
-            };
-            ec.setPso(enc, e.p_gdn_conv4_prep);
-            ec.setBuf(enc, e.b_gdn_qkvzab, 0, 0);
-            ec.setBuf(enc, e.b_gdn_bnd_proj, 0, 1);
-            ec.setBuf(enc, gd.conv_w.buf, gd.conv_w.offset, 2);
-            ec.setBuf(enc, if (is_wy != 0) gd.dt_bias.buf else e.b_dummy, if (is_wy != 0) gd.dt_bias.offset else 0, 3);
-            ec.setBuf(enc, if (is_wy != 0) gd.a_log.buf else e.b_dummy, if (is_wy != 0) gd.a_log.offset else 0, 4);
-            ec.setBuf(enc, e.b_gdn_q, 0, 5);
-            ec.setBuf(enc, e.b_gdn_k, 0, 6);
-            ec.setBuf(enc, e.b_gdn_v, 0, 7);
-            ec.setBuf(enc, e.b_gdn_g, 0, 8);
-            ec.setBuf(enc, e.b_gdn_beta, 0, 9);
-            ec.setBytes(enc, &gp, @sizeOf(Ds2GdnPrepParams), 10);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, 1, 1, 128, 1, 1);
-
             const gsp = Ds2GdnStateParams{
                 .is_wy = is_wy,
                 .valid_prev = valid_prev,
@@ -1432,9 +1435,34 @@ pub fn qwen4_dspine2_draft_step(
             ec.setBuf(enc, e.b_gdn_ogated, 0, 8);
             ec.setBytes(enc, &gsp, @sizeOf(Ds2GdnStateParams), 9);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, 1, 1, 128, 1, 1);
+        }
+        mtl.dmlx_mtl_enc_barrier(enc);
 
+        // Stage D: QSA combine + GDN out_proj_scaled
+        ec.setPso(enc, e.p_qsa_combine);
+        ec.setBuf(enc, e.b_q_grp, 0, 0);
+        ec.setBuf(enc, e.b_k_blk, 0, 1);
+        ec.setBuf(enc, e.b_v_blk, 0, 2);
+        ec.setBuf(enc, e.b_qsa_qkv, 0, 3);
+        ec.setBuf(enc, e.b_o_part, 0, 4);
+        ec.setBuf(enc, e.b_lse_part, 0, 5);
+        ec.setBuf(enc, lb.qsa_sink.buf, lb.qsa_sink.offset, 6);
+        ec.setBuf(enc, e.b_ao_heads, 0, 7);
+        ec.setBytes(enc, &split_k, @sizeOf(u32), 8);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 16, 7, 1, 256, 1, 1);
+
+        if (has_go != 0) {
             encLinEx(e, enc, &ec, e.b_gdn_ogated, 0, &gd.out_proj_scaled, e.b_go_scaled, 0, 7, 2048, 0);
         }
+        mtl.dmlx_mtl_enc_barrier(enc);
+
+        // Stage E: QSA output projection & residual adapter
+        encLinEx(e, enc, &ec, e.b_ao_heads, 0, &lb.qsa_o_proj, e.b_ao, 0, 7, 2048, 0);
+        mtl.dmlx_mtl_enc_barrier(enc);
+        encBf16Gemm(e, enc, &ec, e.b_ao, 0, lb.qsa_oadapt_down, e.b_oadapt_mid, 0, null, 0, 7, 256, 2048, 0, 0, 2, 0);
+        mtl.dmlx_mtl_enc_barrier(enc);
+        encBf16Gemm(e, enc, &ec, e.b_oadapt_mid, 0, lb.qsa_oadapt_up, e.b_ao_adapt, 0, e.b_ao, 0, 7, 2048, 256, 0, 0, 1, 0);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         // 2C. Attn-Conv Finish + Optional Pre-MLP Spine Hop (layers 3 & 4)
         var hop_idx: ?usize = null;
@@ -1463,10 +1491,12 @@ pub fn qwen4_dspine2_draft_step(
             ec.setBytes(enc, &cfp, @sizeOf(Ds2ConvFinishParams), 11);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
             h_cur = h_next;
+            mtl.dmlx_mtl_enc_barrier(enc);
 
             encBf16Gemm(e, enc, &ec, e.b_hn, 0, e.pfx_q, e.b_qsp_q, 0, null, 0, 7, 512, 2048, 0, 0, 0, 0);
             encBf16Gemm(e, enc, &ec, e.b_qsp_hq_n, 0, hb.read_gate, e.b_qsp_gate, 0, null, 0, 6, 384, 2048, 0, 0, 0, 0);
             encBf16Gemm(e, enc, &ec, e.b_qsp_hq_n, 0, hb.read_down, e.b_qsp_down, 0, null, 0, 6, 384, 2048, 0, 0, 0, 0);
+            mtl.dmlx_mtl_enc_barrier(enc);
             {
                 const m6: u32 = 6;
                 const d384: u32 = 384;
@@ -1478,14 +1508,18 @@ pub fn qwen4_dspine2_draft_step(
                 ec.setBytes(enc, &d384, @sizeOf(u32), 4);
                 mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, 6, 1, 256, 1, 1);
             }
+            mtl.dmlx_mtl_enc_barrier(enc);
             encBf16Gemm(e, enc, &ec, e.b_qsp_vact, 0, hb.read_up_scaled, e.b_qsp_hq, 0, e.b_qsp_hq_n, 0, 6, 2048, 384, 0, 0, 1, 0);
+            mtl.dmlx_mtl_enc_barrier(enc);
             encLinEx(e, enc, &ec, e.b_qsp_hq, 0, &e.lm_core_q4, e.b_qsp_logits, 0, 6, 8192, 0);
+            mtl.dmlx_mtl_enc_barrier(enc);
 
             ec.setPso(enc, e.p_core8k_top16);
             ec.setBuf(enc, e.b_qsp_logits, 0, 0);
             ec.setBuf(enc, e.b_qsp_topv, 0, 1);
             ec.setBuf(enc, e.b_qsp_topi, 0, 2);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, 16, 6, 1, 256, 1, 1);
+            mtl.dmlx_mtl_enc_barrier(enc);
 
             ec.setPso(enc, e.p_core8k_gather);
             ec.setBuf(enc, e.b_raw_ea, 0, 0);
@@ -1497,8 +1531,10 @@ pub fn qwen4_dspine2_draft_step(
             ec.setBytes(enc, &hb.beta, @sizeOf(f32), 6);
             ec.setBytes(enc, &eps, @sizeOf(f32), 7);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
+            mtl.dmlx_mtl_enc_barrier(enc);
 
             encBf16Gemm(e, enc, &ec, e.b_qsp_en7, 0, e.pfx_kv, e.b_qsp_kv, 0, null, 0, 7, 1024, 2048, 0, 0, 0, 0);
+            mtl.dmlx_mtl_enc_barrier(enc);
 
             ec.setPso(enc, e.p_spine7_alibi);
             ec.setBuf(enc, e.b_qsp_q, 0, 0);
@@ -1506,8 +1542,10 @@ pub fn qwen4_dspine2_draft_step(
             ec.setBuf(enc, e.qsp_alibi.buf, e.qsp_alibi.offset, 2);
             ec.setBuf(enc, e.b_qsp_u, 0, 3);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, 8, 7, 1, 64, 1, 1);
+            mtl.dmlx_mtl_enc_barrier(enc);
 
             encBf16Gemm(e, enc, &ec, e.b_qsp_u, 0, hb.write_proj, e.b_qsp_wproj, 0, null, 0, 7, 2048, 512, 0, 0, 0, 0);
+            mtl.dmlx_mtl_enc_barrier(enc);
 
             ec.setPso(enc, e.p_spine_writeback);
             ec.setBuf(enc, e.b_h[h_cur], 0, 0);
@@ -1517,6 +1555,7 @@ pub fn qwen4_dspine2_draft_step(
             ec.setBytes(enc, &hb.write_scale, @sizeOf(f32), 4);
             ec.setBytes(enc, &eps, @sizeOf(f32), 5);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
+            mtl.dmlx_mtl_enc_barrier(enc);
         } else {
             const cfp = Ds2ConvFinishParams{ .flags = has_go, .norm2_mode = 0, .valid_prev = valid_prev, .eps = eps };
             ec.setPso(enc, e.p_conv2_finish);
@@ -1534,19 +1573,24 @@ pub fn qwen4_dspine2_draft_step(
             ec.setBytes(enc, &cfp, @sizeOf(Ds2ConvFinishParams), 11);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
             h_cur = h_next;
+            mtl.dmlx_mtl_enc_barrier(enc);
         }
 
         // 2D. MLP-Conv + Dense-6144 SwiGLU (+ next layer ctx_inject or Final Norm + Tail h_norm)
         encBf16Gemm(e, enc, &ec, e.b_hn, 0, lb.mlp_conv_proj, e.b_conv_k, 0, null, 0, 7, 512, 2048, 0, 0, 0, 0);
+        mtl.dmlx_mtl_enc_barrier(enc);
         ec.setPso(enc, e.p_conv2_prep);
         ec.setBuf(enc, e.b_hn, 0, 0);
         ec.setBuf(enc, e.b_conv_k, 0, 1);
         ec.setBuf(enc, lb.mlp_conv_base.buf, lb.mlp_conv_base.offset, 2);
         ec.setBuf(enc, e.b_hn_conv, 0, 3);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         encSwigluLin(e, enc, &ec, e.b_hn_conv, 0, &lb.mlp_gate_proj, &lb.mlp_up_proj, e.b_mlp_gate, e.b_mlp_up, e.b_mlp_mid, 7, 6144, 2048);
+        mtl.dmlx_mtl_enc_barrier(enc);
         encLinEx(e, enc, &ec, e.b_mlp_mid, 0, &lb.mlp_down_proj, e.b_mo, 0, 7, 2048, 0);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         const h_after_mlp = h_cur ^ 1;
         const is_last = (li == 4);
@@ -1572,6 +1616,7 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBytes(enc, &mfp, @sizeOf(Ds2ConvFinishParams), 11);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 7, 1, 1, 256, 1, 1);
         h_cur = h_after_mlp;
+        mtl.dmlx_mtl_enc_barrier(enc);
     }
 
     // 3. Pass-1 LM-Head (Dynamic vocab_split + trailing special tokens) -> Exact Top-1024 Shortlist
@@ -1633,6 +1678,7 @@ pub fn qwen4_dspine2_draft_step(
     } else {
         encLinEx(e, enc, &ec, e.b_hn, 0, &e.lm_head_q4, e.b_p1_logits, 0, 7, vocab_u, 0);
     }
+    mtl.dmlx_mtl_enc_barrier(enc);
 
     {
         const n_chunks: u32 = 16;
@@ -1651,6 +1697,7 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBuf(enc, e.b_s1_ids, 0, 2);
         ec.setBytes(enc, &vp, @sizeOf(Ds2VocabS1Params), 3);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, n_chunks, 7, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         ec.setPso(enc, e.p_vocab_lo);
         ec.setBuf(enc, e.b_p1_logits, 0, 0);
@@ -1658,6 +1705,7 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBuf(enc, e.b_s1_ids, 0, 2);
         ec.setBytes(enc, &vp, @sizeOf(Ds2VocabS1Params), 3);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, n_chunks, 7, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         ec.setPso(enc, e.p_vocab_merge);
         ec.setBuf(enc, e.b_p1_logits, 0, 0);
@@ -1665,6 +1713,7 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBuf(enc, e.b_cand_ids, 0, 2);
         ec.setBytes(enc, &vp, @sizeOf(Ds2VocabS1Params), 3);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, n_chunks, 7, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc);
     }
 
     // 4. 7-Step Single-E CausalTailCorrector Walk
@@ -1684,9 +1733,12 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBytes(enc, &s, @sizeOf(u32), 8);
         ec.setBytes(enc, &eps, @sizeOf(f32), 9);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         encSwigluLin(e, enc, &ec, e.b_tail_cat, 0, &e.tail_gate, &e.tail_up, e.b_tail_gate, e.b_tail_up, e.b_tail_mid, 1, 4096, 4096);
+        mtl.dmlx_mtl_enc_barrier(enc);
         encLinEx(e, enc, &ec, e.b_tail_mid, 0, &e.tail_down, e.b_tail_delta1, 0, 1, 2048, 0);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         ec.setPso(enc, e.p_tail_dot_q4);
         ec.setBuf(enc, e.b_hn, 0, 0);
@@ -1699,6 +1751,7 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBytes(enc, &vocab_u, @sizeOf(u32), 7);
         ec.setBytes(enc, &s, @sizeOf(u32), 8);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc);
 
         const tsp = Ds2TailSelectParams{
             .step_s = s,
@@ -1716,6 +1769,7 @@ pub fn qwen4_dspine2_draft_step(
         ec.setBuf(enc, e.b_rej_rows, 0, 4);
         ec.setBytes(enc, &tsp, @sizeOf(Ds2TailSelectParams), 5);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+        if (s_usize + 1 < 7) mtl.dmlx_mtl_enc_barrier(enc);
     }
 
     mtl.dmlx_mtl_enc_end(enc);

@@ -47,6 +47,7 @@ pub fn NativeModelAdapter(
     const has_step_batch = @hasDecl(Runner, "stepBatchSpeculative");
     const has_step_batch_sampled = @hasDecl(Runner, "stepBatchSpeculativeSampled");
     const has_release_slot = @hasDecl(Runner, "releaseSlot");
+    const has_configure_kv_quant = @hasDecl(Runner, "configureKvQuant");
     const has_extra_deinit = switch (@typeInfo(ExtraState)) {
         .@"struct", .@"union", .@"enum" => @hasDecl(ExtraState, "deinit"),
         else => false,
@@ -195,6 +196,8 @@ pub fn NativeModelAdapter(
             defer self.unlock();
             if (hooks.configure_kv_quant) |cb| {
                 cb(@ptrCast(self.runner), bits, group_size);
+            } else if (comptime has_configure_kv_quant) {
+                self.runner.configureKvQuant(bits);
             }
         }
 
@@ -228,7 +231,7 @@ pub fn NativeModelAdapter(
 
         pub const lifecycle_ops = generation.LifecycleOps{
             .internal_cache = true,
-            .configureKvQuant = if (hooks.configure_kv_quant != null) &configureKvQuantFn else null,
+            .configureKvQuant = if (hooks.configure_kv_quant != null or has_configure_kv_quant) &configureKvQuantFn else null,
             .configureSpeculative = if (hooks.configure_speculative != null or hooks.configure_speculative_with_path != null) &configureSpeculativeFn else null,
             .stop_tokens = hooks.stop_tokens,
             .protocol = hooks.stop_protocol orelse .{ .stop_tokens = hooks.stop_tokens },

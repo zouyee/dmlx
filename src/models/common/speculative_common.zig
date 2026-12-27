@@ -43,57 +43,6 @@ pub fn selectVocabSplit(anchor: u32, recent: []const u32) i32 {
     return split;
 }
 
-/// Evaluates a 5-layer `DFlash2Context` ring buffer (once) and exports mutable
-/// raw Metal views for zero-copy native drafter execution.
-pub fn findAgentPrefixBoundary(ids: []const u32, im_end_id: u32, min_len: usize, search_limit: usize) ?usize {
-    const lim = @min(ids.len, search_limit);
-    var prev_end: ?usize = null;
-    var last_end: ?usize = null;
-    for (ids[0..lim], 0..) |t, i| {
-        if (t == im_end_id) {
-            prev_end = last_end;
-            last_end = i + 1;
-        }
-    }
-    if (prev_end) |p| {
-        if (p >= min_len and p < lim) return p;
-    }
-    if (last_end) |l| {
-        if (l >= min_len and l < lim) return l;
-    }
-    return null;
-}
-
-pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return i;
-}
-
-/// Choose the static agent prefix cut point for a cold prefill.
-/// When a previous system-prefix snapshot exists and shares a long common
-/// prefix (`>= min_len`) with `ids` before diverging (e.g. a per-session
-/// timestamp or temp `cwd` path near the end of the system/developer prompt),
-/// narrow the pinned boundary to that exact LCP so all subsequent sessions
-/// hit the cached static prefix on Turn 1.
-pub fn resolveAgentPrefixBoundary(
-    ids: []const u32,
-    prev_sys_tokens: ?[]const u32,
-    im_end_id: u32,
-    min_len: usize,
-    search_limit: usize,
-) ?usize {
-    const lim = @min(ids.len, search_limit);
-    if (prev_sys_tokens) |prev| {
-        const lcp = commonPrefixLen(ids[0..lim], prev);
-        if (lcp >= min_len and lcp < prev.len and lcp < lim) {
-            return lcp;
-        }
-    }
-    return findAgentPrefixBoundary(ids, im_end_id, min_len, lim);
-}
-
 /// Locate a speculative drafter directory by env override, then unified catalog
 /// search (`$DMLX_MODEL_HOME` / `~/.config/dmlx/config.json` `model_dir` /
 /// `~/.cache/dmlx/models` / `~/models` / `~/.cache/huggingface/hub`), with a

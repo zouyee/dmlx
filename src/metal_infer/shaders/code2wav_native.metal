@@ -301,27 +301,6 @@ kernel void c2w_depthwise_conv1d(
     out[frame * channels + channel] = bfloat(acc + float(bias[channel]));
 }
 
-kernel void c2w_history_update(
-    const device bfloat* old_history [[buffer(0)]],
-    const device bfloat* x [[buffer(1)]],
-    device bfloat* history [[buffer(2)]],
-    constant uint* params [[buffer(3)]], // [history_samples,new_samples,channels]
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    const uint history_samples = params[0];
-    const uint new_samples = params[1];
-    const uint channels = params[2];
-    const uint sample = tgid.x;
-    const uint channel = tgid.y * 256u + tid;
-    if (sample >= history_samples || channel >= channels) return;
-    const uint source_sample = new_samples + sample;
-    const device bfloat* source = source_sample < history_samples
-        ? old_history + (source_sample * channels)
-        : x + ((source_sample - history_samples) * channels);
-    history[sample * channels + channel] = source[channel];
-}
-
 kernel void c2w_transconv1d(
     const device bfloat* x [[buffer(0)]],
     const device bfloat* previous_overlap [[buffer(1)]],

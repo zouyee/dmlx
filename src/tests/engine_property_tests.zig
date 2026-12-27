@@ -108,13 +108,13 @@ test "Property 1.5: Request State Isolation — modifying one request does not a
         // Modify the first request
         try states[0].generated_tokens.append(allocator, 42);
         states[0].token_count = 99;
-        states[0].done = true;
+        states[0].requestCancel();
 
         // Property: other requests are unaffected
         for (1..n) |i| {
             try std.testing.expectEqual(@as(usize, 0), states[i].generated_tokens.items.len);
             try std.testing.expectEqual(@as(usize, 0), states[i].token_count);
-            try std.testing.expect(!states[i].done);
+            try std.testing.expect(!states[i].isCancelled());
             try std.testing.expectEqual(@as(usize, 10 + i), states[i].max_tokens);
         }
     }

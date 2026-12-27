@@ -515,110 +515,18 @@ pub const SampledTokenResult = struct {
     accepted: bool,
 };
 
-/// Lossless 1-hot speculative rejection sampling over a single target logit row.
-///
-/// Given a deterministic (1-hot) proposal `draft_tok` and target distribution `p`
-/// (defined by `temperature`, `top_k`, `top_p`):
-/// Exact target-distribution sampler using keyed Gumbel-Max (`draft_tree.keyedGumbel`)
-/// so host-side verification couples bit-for-bit with `selectTreeBestFirstHostDirect`.
-pub fn verifySampledTokenKeyed(
-    logits: []const f32,
-    temperature: f32,
-    top_k_raw: usize,
-    top_p: f32,
-    seed: u64,
-    pos: u64,
-) u32 {
-    if (logits.len == 0) return 0;
-    const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
-    const k_lim: usize = @min(logits.len, if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64);
+const TopKTopPState = struct {
+    top_vals: [256]f32,
+    top_ids: [256]u32,
+    probs: [256]f32,
+    eff_len: usize,
+    eff_sum: f32,
+    inv_t: f32,
+    max_v: f32,
+    valid: bool,
+};
 
-    var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
-    var top_ids: [256]u32 = .{0} ** 256;
-    var min_val: f32 = -std.math.inf(f32);
-    var min_idx: usize = 0;
-
-    for (logits, 0..) |v, idx| {
-        if (v > min_val) {
-            top_vals[min_idx] = v;
-            top_ids[min_idx] = @intCast(idx);
-            min_val = top_vals[0];
-            min_idx = 0;
-            for (1..k_lim) |j| {
-                if (top_vals[j] < min_val) {
-                    min_val = top_vals[j];
-                    min_idx = j;
-                }
-            }
-        }
-    }
-
-    for (1..k_lim) |i| {
-        const key_v = top_vals[i];
-        const key_id = top_ids[i];
-        var j = i;
-        while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
-            top_vals[j] = top_vals[j - 1];
-            top_ids[j] = top_ids[j - 1];
-        }
-        top_vals[j] = key_v;
-        top_ids[j] = key_id;
-    }
-
-    const max_v = top_vals[0];
-    var probs: [256]f32 = undefined;
-    var sum: f32 = 0.0;
-    for (0..k_lim) |i| {
-        const p = @exp((top_vals[i] - max_v) * inv_t);
-        probs[i] = p;
-        sum += p;
-    }
-    if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
-
-    var eff_len: usize = k_lim;
-    if (top_p > 0.0 and top_p < 1.0) {
-        var cum: f32 = 0.0;
-        for (0..k_lim) |i| {
-            cum += probs[i] / sum;
-            if (cum >= top_p) {
-                eff_len = i + 1;
-                break;
-            }
-        }
-    }
-
-    var eff_sum: f32 = 0.0;
-    for (0..eff_len) |i| eff_sum += probs[i];
-    if (eff_sum <= 0.0 or !std.math.isFinite(eff_sum)) return top_ids[0];
-    const log_eff_sum = @log(eff_sum);
-
-    var best_s: f32 = -std.math.inf(f32);
-    var best_tok: u32 = top_ids[0];
-    for (0..eff_len) |i| {
-        const lp = (top_vals[i] - max_v) * inv_t - log_eff_sum;
-        const g = lp + draft_tree_mod.keyedGumbel(seed, pos, top_ids[i]);
-        if (g > best_s) {
-            best_s = g;
-            best_tok = top_ids[i];
-        }
-    }
-    return best_tok;
-}
-
-/// - Accepts `draft_tok` with exact probability `p(draft_tok)`.
-/// - On reject, samples from the exact residual `p_res(x) = p(x) / (1 - p(draft_tok))` for `x != draft_tok`.
-/// - When `draft_tok == null` (bonus position or plain decode), samples directly from `p`.
-///
-/// The resulting marginal output distribution is mathematically identical to sampling from `p`.
-pub fn verifySampledToken(
-    logits: []const f32,
-    draft_tok: ?u32,
-    temperature: f32,
-    top_k_raw: usize,
-    top_p: f32,
-    rand: std.Random,
-) SampledTokenResult {
-    if (logits.len == 0) return .{ .token = draft_tok orelse 0, .accepted = false };
+fn prepareTopKTopP(logits: []const f32, temperature: f32, top_k_raw: usize, top_p: f32) TopKTopPState {
     const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
     const k_lim: usize = @min(logits.len, if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64);
 
@@ -663,8 +571,7 @@ pub fn verifySampledToken(
         sum += p;
     }
     if (sum <= 0.0 or !std.math.isFinite(sum)) {
-        const tok = top_ids[0];
-        return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
+        return .{ .top_vals = top_vals, .top_ids = top_ids, .probs = probs, .eff_len = 1, .eff_sum = 0.0, .inv_t = inv_t, .max_v = max_v, .valid = false };
     }
 
     var eff_len: usize = k_lim;
@@ -681,21 +588,70 @@ pub fn verifySampledToken(
 
     var eff_sum: f32 = 0.0;
     for (0..eff_len) |i| eff_sum += probs[i];
-    if (eff_sum <= 0.0 or !std.math.isFinite(eff_sum)) {
-        const tok = top_ids[0];
+    const valid = eff_sum > 0.0 and std.math.isFinite(eff_sum);
+    return .{
+        .top_vals = top_vals,
+        .top_ids = top_ids,
+        .probs = probs,
+        .eff_len = eff_len,
+        .eff_sum = eff_sum,
+        .inv_t = inv_t,
+        .max_v = max_v,
+        .valid = valid,
+    };
+}
+
+/// Exact target-distribution sampler using keyed Gumbel-Max (`draft_tree.keyedGumbel`)
+/// so host-side verification couples bit-for-bit with `selectTreeBestFirstHostDirectCostWithChain`.
+pub fn verifySampledTokenKeyed(
+    logits: []const f32,
+    temperature: f32,
+    top_k_raw: usize,
+    top_p: f32,
+    seed: u64,
+    pos: u64,
+) u32 {
+    if (logits.len == 0) return 0;
+    const st = prepareTopKTopP(logits, temperature, top_k_raw, top_p);
+    if (!st.valid) return st.top_ids[0];
+    const log_eff_sum = @log(st.eff_sum);
+
+    var best_s: f32 = -std.math.inf(f32);
+    var best_tok: u32 = st.top_ids[0];
+    for (0..st.eff_len) |i| {
+        const lp = (st.top_vals[i] - st.max_v) * st.inv_t - log_eff_sum;
+        const g = lp + draft_tree_mod.keyedGumbel(seed, pos, st.top_ids[i]);
+        if (g > best_s) {
+            best_s = g;
+            best_tok = st.top_ids[i];
+        }
+    }
+    return best_tok;
+}
+
+/// Lossless 1-hot speculative rejection sampling over a single target logit row.
+pub fn verifySampledToken(
+    logits: []const f32,
+    draft_tok: ?u32,
+    temperature: f32,
+    top_k_raw: usize,
+    top_p: f32,
+    rand: std.Random,
+) SampledTokenResult {
+    if (logits.len == 0) return .{ .token = draft_tok orelse 0, .accepted = false };
+    var st = prepareTopKTopP(logits, temperature, top_k_raw, top_p);
+    if (!st.valid) {
+        const tok = st.top_ids[0];
         return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
     }
-    const inv_eff = 1.0 / eff_sum;
-    for (0..eff_len) |i| probs[i] *= inv_eff;
+    const inv_eff = 1.0 / st.eff_sum;
+    for (0..st.eff_len) |i| st.probs[i] *= inv_eff;
 
     var exclude_idx: ?usize = null;
     if (draft_tok) |d| {
-        for (0..eff_len) |i| {
-            if (top_ids[i] == d) {
-                const p_d = probs[i];
-                if (rand.float(f32) < p_d) {
-                    return .{ .token = d, .accepted = true };
-                }
+        for (0..st.eff_len) |i| {
+            if (st.top_ids[i] == d) {
+                if (rand.float(f32) < st.probs[i]) return .{ .token = d, .accepted = true };
                 exclude_idx = i;
                 break;
             }
@@ -703,55 +659,64 @@ pub fn verifySampledToken(
     }
 
     var rem_sum: f32 = 0.0;
-    for (0..eff_len) |i| {
+    for (0..st.eff_len) |i| {
         if (exclude_idx != null and i == exclude_idx.?) continue;
-        rem_sum += probs[i];
+        rem_sum += st.probs[i];
     }
     if (rem_sum <= 0.0) {
-        // Draft token had probability 1.0 (only token in support).
-        const tok = if (exclude_idx) |ei| top_ids[ei] else top_ids[0];
+        const tok = if (exclude_idx) |ei| st.top_ids[ei] else st.top_ids[0];
         return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
     }
 
     var r = rand.float(f32) * rem_sum;
-    var last_valid: u32 = top_ids[0];
-    for (0..eff_len) |i| {
+    var last_valid: u32 = st.top_ids[0];
+    for (0..st.eff_len) |i| {
         if (exclude_idx != null and i == exclude_idx.?) continue;
-        last_valid = top_ids[i];
-        r -= probs[i];
+        last_valid = st.top_ids[i];
+        r -= st.probs[i];
         if (r <= 0.0) return .{ .token = last_valid, .accepted = false };
     }
     return .{ .token = last_valid, .accepted = false };
 }
 
-/// Lossless sampled verification over a linear draft chain `ids[0..verify_len]`,
-/// where `ids[0]` is the anchor and `ids[1..verify_len]` are draft tokens.
-/// `logits_rows` holds `verify_len` contiguous rows of length `vocab_size`.
-/// Writes `1..verify_len` accepted/resampled tokens into `out_tokens` and their
-/// row indices into `out_path`, returning `acc_len`.
-pub fn verifySampledChain(
-    ids: []const u32,
-    logits_rows: []const f32,
-    vocab_size: usize,
+/// Populate per-row GPU sampling params (`DmlxRowSampleParams`) from host `NativeSampleParams`.
+pub fn fillRowSampleParams(
+    comptime RowParamsT: type,
+    out: []RowParamsT,
+    positions: []const i32,
     temperature: f32,
     top_k: usize,
     top_p: f32,
-    rand: std.Random,
-    out_tokens: []u32,
-    out_path: []i32,
-) usize {
-    const verify_len = @min(ids.len, @min(out_tokens.len, out_path.len));
-    if (verify_len == 0 or vocab_size == 0) return 0;
+    seed: u64,
+    reject_active: bool,
+) void {
+    const eff_top_k: u32 = if (top_k > 0 and top_k <= 32) @intCast(top_k) else 32;
+    const eff_top_p: f32 = if (top_p > 0.0 and top_p <= 1.0) top_p else 1.0;
+    const rej_flag: u32 = if (reject_active) 1 else 0;
+    for (0..out.len) |r| {
+        out[r] = .{
+            .temperature = temperature,
+            .top_p = eff_top_p,
+            .top_k = eff_top_k,
+            .reject_active = rej_flag,
+            .seed = seed,
+            .key_pos = @intCast(@max(positions[r], 0)),
+        };
+    }
+}
 
-    var acc_len: usize = 0;
-    for (0..verify_len) |i| {
-        const row = logits_rows[i * vocab_size .. (i + 1) * vocab_size];
-        const draft_opt: ?u32 = if (i + 1 < verify_len) ids[i + 1] else null;
-        const res = verifySampledToken(row, draft_opt, temperature, top_k, top_p, rand);
-        out_tokens[acc_len] = res.token;
-        out_path[acc_len] = @intCast(i);
-        acc_len += 1;
-        if (!res.accepted) break;
+/// Unpack GPU-committed speculative tokens/path (`gpu_committed`) into caller output buffers.
+pub fn unpackCommittedTokens(
+    committed_len: i32,
+    committed_tokens: []const u32,
+    committed_path: []const i32,
+    out_path: []i32,
+    out_tokens: []u32,
+) usize {
+    const acc_len: usize = @min(@as(usize, @intCast(@max(committed_len, 1))), @min(out_tokens.len, out_path.len));
+    for (0..acc_len) |i| {
+        out_tokens[i] = committed_tokens[i];
+        out_path[i] = committed_path[i];
     }
     return acc_len;
 }

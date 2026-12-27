@@ -14,7 +14,7 @@ pub const vision_native_mod = @import("vision_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
-const gpu_lock = @import("../../gpu_lock.zig");
+const vis_mixin = @import("../common/vision_adapter_mixin.zig");
 
 const ModelVTable = generation.ModelVTable;
 const ModelConfig = generation.ModelConfig;
@@ -46,15 +46,7 @@ fn effectiveMaxSoftTokens(vcfg: config_mod.Gemma4VisionConfig) usize {
     return vcfg.default_output_length;
 }
 
-const Gemma4VisionExtra = struct {
-    vision: ?*vision_native_mod.Gemma4VisionNative = null,
-    vision_checked: bool = false,
-
-    pub fn deinit(self: *Gemma4VisionExtra) void {
-        if (self.vision) |v| v.deinit();
-        self.vision = null;
-    }
-};
+const Gemma4VisionExtra = vis_mixin.VisionExtra(vision_native_mod.Gemma4VisionNative);
 
 fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
     const runner: *native_runner_mod.Gemma4NativeRunner = @ptrCast(@alignCast(raw_runner));
@@ -86,12 +78,6 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
     return true;
 }
 
-fn configureKvQuantHook(raw_runner: *anyopaque, bits: u8, group_size: usize) void {
-    _ = group_size;
-    const runner: *native_runner_mod.Gemma4NativeRunner = @ptrCast(@alignCast(raw_runner));
-    runner.configureKvQuant(bits);
-}
-
 const Gemma4Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Gemma4NativeRunner,
     Gemma4VisionExtra,
@@ -100,40 +86,33 @@ const Gemma4Adapter = native_adapter.NativeModelAdapter(
         .stop_tokens = &gemma4_stop_tokens,
         .stop_protocol = gemma4_stop_protocol,
         .configure_speculative = &configureSpeculativeHook,
-        .configure_kv_quant = &configureKvQuantHook,
     },
 );
 
 fn ensureVisionLocked(self: *Gemma4Adapter) !*vision_native_mod.Gemma4VisionNative {
-    if (self.extra.vision) |v| return v;
-    if (self.extra.vision_checked) return error.VisionModelNotLoaded;
-    self.extra.vision_checked = true;
+    if (self.extra.encoder) |v| return v;
+    if (self.extra.checked) return error.VisionModelNotLoaded;
+    self.extra.checked = true;
     var idx = try st_mod.buildIndex(self.allocator, self.model_path);
     defer idx.deinit();
     var pool = st_mod.FdPool.init(self.allocator);
     defer pool.deinit();
-    self.extra.vision = try vision_native_mod.Gemma4VisionNative.loadIfPresent(
+    self.extra.encoder = try vision_native_mod.Gemma4VisionNative.loadIfPresent(
         self.allocator,
         &self.runner.rt,
         &idx,
         &pool,
         self.runner.cfg,
     );
-    return self.extra.vision orelse error.VisionModelNotLoaded;
+    return self.extra.encoder orelse error.VisionModelNotLoaded;
 }
 
 fn visionInspectImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageInfo {
     const self: *Gemma4Adapter = @ptrCast(@alignCast(ptr));
     const vcfg = self.runner.cfg.vision;
-    var owned_file: ?[]u8 = null;
-    defer if (owned_file) |f| self.allocator.free(f);
-    const raw_bytes: []const u8 = switch (image) {
-        .bytes => |b| b,
-        .path => |p| blk: {
-            owned_file = try qwen38_preprocess.readFileBytes(self.allocator, p);
-            break :blk owned_file.?;
-        },
-    };
+    var img = try vis_mixin.loadImageBytes(self.allocator, image);
+    defer img.deinit(self.allocator);
+    const raw_bytes = img.slice;
     const dims = try qwen38_preprocess.readImageDimensions(raw_bytes);
     const sz = try vision_native_mod.aspectRatioPreservingSize(
         dims.height,
@@ -155,15 +134,9 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
     const vis = try ensureVisionLocked(self);
     const vcfg = self.runner.cfg.vision;
 
-    var owned_file: ?[]u8 = null;
-    defer if (owned_file) |f| self.allocator.free(f);
-    const raw_bytes: []const u8 = switch (image) {
-        .bytes => |b| b,
-        .path => |p| blk: {
-            owned_file = try qwen38_preprocess.readFileBytes(self.allocator, p);
-            break :blk owned_file.?;
-        },
-    };
+    var img = try vis_mixin.loadImageBytes(self.allocator, image);
+    defer img.deinit(self.allocator);
+    const raw_bytes = img.slice;
 
     var dec = try qwen38_preprocess.decodeRgbBytes(raw_bytes);
     defer dec.deinit();
@@ -206,23 +179,11 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
 
 fn visionPrefill(ptr: *anyopaque, ids: []const u32, vision: VisionData) anyerror!HostTensor {
     const self: *Gemma4Adapter = @ptrCast(@alignCast(ptr));
-    // Lock ordering: acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
-    const vis_f32: []f32 = blk_vis: {
-        gpu_lock.lock();
-        defer gpu_lock.unlock();
-        break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
-    };
-    defer self.allocator.free(vis_f32);
-
-    const vocab = self.runner.cfg.text.vocab_size;
-    const logits_f32 = try self.allocator.alloc(f32, vocab);
-    defer self.allocator.free(logits_f32);
-    {
-        self.lock();
-        defer self.unlock();
-        _ = try self.runner.forwardWithVisionEmbeds(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
-    }
-    return HostTensor.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
+    return vis_mixin.visionPrefillWith(self, ids, vision, self.runner.cfg.text.vocab_size, struct {
+        fn fwd(a: *Gemma4Adapter, toks: []const u32, vis_f32: []const f32, _: VisionData, logits_f32: []f32) !void {
+            _ = try a.runner.forwardWithVisionEmbeds(toks, a.runner.cfg.image_token_id, vis_f32, logits_f32);
+        }
+    }.fwd);
 }
 
 pub fn load(

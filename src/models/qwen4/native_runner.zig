@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
+const st_mod = @import("../../native_loader/safetensors.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const qwen4_ane_mod = @import("../../metal_infer/qwen4_ane.zig");
 const qwen38_nv = @import("../../metal_infer/qwen38_verify.zig");
@@ -119,10 +120,8 @@ pub const Qwen4NativeRunner = struct {
     ds2: ?*Qwen4NativeDSpine2 = null,
     max_draft_nodes: usize = 7,
 
-    // Reusable host scratch buffers (zero per-step allocations)
+    // Reusable host scratch buffer (zero per-step allocations)
     embed_scratch: []u16,
-    ple_emb_scratch: []u16,
-    ple_anc_scratch: []i32,
 
     // Incremental QSA block_k accumulators per FullAttn layer (for total_kv > 2048)
     qsa_pending: [16][QSA_COMPRESS][QSA_DIM]f32,
@@ -141,6 +140,113 @@ pub const Qwen4NativeRunner = struct {
     spec: native_spec.NativeSpecPlanner,
     kv_quant_bits: u8 = 8,
     extra_slots: [15]?ExtraSlot = .{null} ** 15,
+    flags: RuntimeFlags = .{},
+
+    const RuntimeFlags = struct {
+        allow_reject_sample: bool = true,
+        dspine2_full_vocab: bool = false,
+        b2_nodes_override: ?usize = null,
+        use_pair_joint: bool = false,
+        b2_budget_override: ?usize = null,
+
+        fn load() RuntimeFlags {
+            const b2_nodes: ?usize = blk_n: {
+                if (std.c.getenv("DMLX_Q4_B2_NODES")) |raw| {
+                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                        break :blk_n @max(@as(usize, 1), @min(v, 7));
+                    } else |_| {}
+                }
+                break :blk_n null;
+            };
+            const pair_joint: bool = if (std.c.getenv("DMLX_Q4_PAIR_JOINT")) |raw| blk_pj: {
+                const s = std.mem.span(raw);
+                break :blk_pj std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+            } else false;
+            const b2_budget: ?usize = blk_b: {
+                if (std.c.getenv("DMLX_Q4_B2_BUDGET")) |raw| {
+                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                        break :blk_b @max(@as(usize, 2), @min(v, 10));
+                    } else |_| {}
+                }
+                break :blk_b null;
+            };
+            return .{
+                .allow_reject_sample = std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null,
+                .dspine2_full_vocab = std.c.getenv("DMLX_DSPINE2_FULL_VOCAB") != null,
+                .b2_nodes_override = b2_nodes,
+                .use_pair_joint = pair_joint,
+                .b2_budget_override = b2_budget,
+            };
+        }
+    };
+
+    const PlePrepCtx = struct {
+        runner: *Qwen4NativeRunner,
+        ids: []const u32,
+        rp: []const i32 = &.{},
+        next_hist: ple_mod.PleHistory,
+
+        fn runLinear(raw_ctx: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
+            const pctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return -1));
+            const r = pctx.runner;
+            const c_len = pctx.ids.len;
+            const nh = r.weights.ple.table_store.heads.len;
+            var rows_stack: [64 * 16]i64 = undefined;
+            const rows = if (c_len * nh <= rows_stack.len)
+                rows_stack[0 .. c_len * nh]
+            else
+                (r.allocator.alloc(i64, c_len * nh) catch return -1);
+            defer if (c_len * nh > rows_stack.len) r.allocator.free(rows);
+
+            var tmp_hist = pctx.next_hist;
+            tmp_hist.hashTokens(
+                pctx.ids,
+                &r.weights.ple.table_store.mults,
+                r.weights.ple.table_store.primes,
+                r.weights.ple.table_store.heads_per_ngram,
+                rows,
+            );
+            pctx.next_hist = tmp_hist;
+            const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
+            const hidden: usize = @intCast(r.weights.cfg.hidden_size);
+            if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(rows, c_len, emb_dst[0 .. c_len * hidden])) return -1;
+            const anc_dst = ple_anc_out orelse return -1;
+            for (0..c_len) |ri| {
+                for (0..4) |j| {
+                    const dist: i32 = @intCast((3 - j) * 3);
+                    anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + @as(i32, @intCast(ri)) - dist);
+                }
+            }
+            return 0;
+        }
+
+        fn runTree(raw_ctx: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
+            const pctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return -1));
+            const r = pctx.runner;
+            const len = pctx.ids.len;
+            const nh = r.weights.ple.table_store.heads.len;
+            var ple_rows_buf: [32 * 16]i64 = undefined;
+            pctx.next_hist.hashTokensTree(
+                pctx.ids,
+                pctx.rp,
+                &r.weights.ple.table_store.mults,
+                r.weights.ple.table_store.primes,
+                r.weights.ple.table_store.heads_per_ngram,
+                ple_rows_buf[0 .. len * nh],
+            );
+            const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
+            const hidden: usize = @intCast(r.weights.cfg.hidden_size);
+            if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(ple_rows_buf[0 .. len * nh], len, emb_dst[0 .. len * hidden])) return -1;
+            const anc_dst = ple_anc_out orelse return -1;
+            for (0..len) |ri| {
+                for (0..4) |j| {
+                    const steps: usize = (3 - j) * 3;
+                    anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + walkTreeUp(pctx.rp, ri, steps));
+                }
+            }
+            return 0;
+        }
+    };
 
     pub const ExtraSlot = struct {
         states: Qwen4NativeStates,
@@ -160,6 +266,45 @@ pub const Qwen4NativeRunner = struct {
         }
     };
 
+    fn createNativeEngine(
+        weights: *const Qwen4NativeWeights,
+        rt: *const MetalRuntime,
+        tap_ids: ?[]const usize,
+        capture_qsa_topk: bool,
+        log_residency: bool,
+    ) !*qwen4_nv.Qwen4NativeEngine {
+        var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
+        var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
+        weights.fillModelDesc(tap_ids, &layer_descs, &model_desc);
+        if (capture_qsa_topk) model_desc.capture_qsa_topk = 1;
+        var routed_bytes: u64 = 0;
+        for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
+            routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
+            routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
+        }
+        const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
+        model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
+        if (log_residency and !res_plan.pin_routed_experts) {
+            std.log.info("[qwen4_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): routed experts unpinned from MTLResidencySet", .{
+                res_plan.model_bytes / (1024 * 1024),
+                res_plan.routed_expert_bytes / (1024 * 1024),
+                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
+            });
+        }
+        return qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
+    }
+
+    fn swapNativeEngine(self: *Qwen4NativeRunner, tap_ids: ?[]const usize, capture_qsa_topk: bool) !void {
+        qwen4_nv.qwen4_native_sync(self.eng);
+        const next_eng = try createNativeEngine(&self.weights, &self.rt, tap_ids, capture_qsa_topk, false);
+        qwen4_nv.qwen4_native_destroy(self.eng);
+        self.eng = next_eng;
+        self.configureKvQuant(self.kv_quant_bits);
+        if (self.ane_inited) {
+            qwen4_nv.qwen4_native_attach_ane(self.eng, self.ane_qkvz, self.ane_out, self.ane_sh);
+        }
+    }
+
     pub fn init(allocator: std.mem.Allocator, model_path: []const u8, tap_ids: ?[]const usize) !*Qwen4NativeRunner {
         const self = try allocator.create(Qwen4NativeRunner);
         errdefer allocator.destroy(self);
@@ -174,34 +319,12 @@ pub const Qwen4NativeRunner = struct {
         self.states = try Qwen4NativeStates.init(allocator, &self.rt, &self.weights.cfg);
         errdefer self.states.deinit();
 
-        var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
-        var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
-        self.weights.fillModelDesc(tap_ids, &layer_descs, &model_desc);
-        var routed_bytes: u64 = 0;
-        for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
-            routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
-            routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
-        }
-        const res_plan = expert_residency.resolveForHost(self.rt.allocatedBytes(), routed_bytes, 0, 0);
-        model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
-        if (!res_plan.pin_routed_experts) {
-            std.log.info("[qwen4_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): routed experts unpinned from MTLResidencySet", .{
-                res_plan.model_bytes / (1024 * 1024),
-                res_plan.routed_expert_bytes / (1024 * 1024),
-                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
-            });
-        }
-
-        self.eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
+        self.eng = try createNativeEngine(&self.weights, &self.rt, tap_ids, false, true);
         errdefer qwen4_nv.qwen4_native_destroy(self.eng);
 
         const h: usize = @intCast(self.weights.cfg.hidden_size);
         self.embed_scratch = try allocator.alloc(u16, MAX_CHUNK_DENSE * h);
         errdefer allocator.free(self.embed_scratch);
-        self.ple_emb_scratch = try allocator.alloc(u16, MAX_CHUNK_DENSE * h);
-        errdefer allocator.free(self.ple_emb_scratch);
-        self.ple_anc_scratch = try allocator.alloc(i32, MAX_CHUNK_DENSE * 4);
-        errdefer allocator.free(self.ple_anc_scratch);
 
         self.qsa_pending = .{.{.{0.0} ** QSA_DIM} ** QSA_COMPRESS} ** 16;
         self.qsa_pending_len = .{0} ** 16;
@@ -212,6 +335,10 @@ pub const Qwen4NativeRunner = struct {
         self.prefix_store = prefix_mod.NativePrefixStore.init(allocator);
         self.active_tokens = .empty;
         self.pending_reset = false;
+        self.pending_prefix_save = false;
+        self.pending_prefix_first_tok = 0;
+        self.pending_prefix_has_hidden = false;
+        self.pending_prefix_last_hidden = .{0} ** 2048;
         self.spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path);
         self.kv_quant_bits = runtime_config.defaultKvQuantBits();
         self.ane_qkvz = null;
@@ -219,6 +346,7 @@ pub const Qwen4NativeRunner = struct {
         self.ane_sh = null;
         self.ane_inited = false;
         self.extra_slots = .{null} ** 15;
+        self.flags = RuntimeFlags.load();
         self.configureKvQuant(self.kv_quant_bits);
         self.ensureAne();
 
@@ -238,27 +366,7 @@ pub const Qwen4NativeRunner = struct {
         if (ds2_mod.isDSpine2Dir(self.allocator, drafter_dir)) {
             const ds2 = try Qwen4NativeDSpine2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
             errdefer ds2.deinit();
-
-            var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
-            var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
-            self.weights.fillModelDesc(&ds2_mod.dspine2_tap_ids, &layer_descs, &model_desc);
-            model_desc.capture_qsa_topk = 1;
-            var routed_bytes: u64 = 0;
-            for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
-                routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
-                routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
-            }
-            const res_plan = expert_residency.resolveForHost(self.rt.allocatedBytes(), routed_bytes, 0, 0);
-            model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
-
-            qwen4_nv.qwen4_native_sync(self.eng);
-            const next_eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
-            qwen4_nv.qwen4_native_destroy(self.eng);
-            self.eng = next_eng;
-            self.configureKvQuant(self.kv_quant_bits);
-            if (self.ane_inited) {
-                qwen4_nv.qwen4_native_attach_ane(self.eng, self.ane_qkvz, self.ane_out, self.ane_sh);
-            }
+            try self.swapNativeEngine(&ds2_mod.dspine2_tap_ids, true);
             self.ds2 = ds2;
             self.max_draft_nodes = @min(@max(max_draft, 1), 7);
             self.spec.setMaxNodes(self.max_draft_nodes);
@@ -274,27 +382,7 @@ pub const Qwen4NativeRunner = struct {
         }
         const df2 = try Qwen4NativeDFlash2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
         errdefer df2.deinit();
-
-        var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
-        var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
-        self.weights.fillModelDesc(df2.cfg.target_layer_ids[0..df2.cfg.target_layer_count], &layer_descs, &model_desc);
-        var routed_bytes: u64 = 0;
-        for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
-            routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
-            routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
-        }
-        const res_plan = expert_residency.resolveForHost(self.rt.allocatedBytes(), routed_bytes, 0, 0);
-        model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
-
-        // Build replacement engine before tearing down the existing one so OOM leaves `self.eng` valid.
-        qwen4_nv.qwen4_native_sync(self.eng);
-        const next_eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
-        qwen4_nv.qwen4_native_destroy(self.eng);
-        self.eng = next_eng;
-        self.configureKvQuant(self.kv_quant_bits);
-        if (self.ane_inited) {
-            qwen4_nv.qwen4_native_attach_ane(self.eng, self.ane_qkvz, self.ane_out, self.ane_sh);
-        }
+        try self.swapNativeEngine(df2.cfg.target_layer_ids[0..df2.cfg.target_layer_count], false);
         // Qwen4's S=8 MoE verify tile has low marginal per-row cost and switches between
         // FP32 QMV (cnt<=2) and BF16 MMA (cnt>=3) by routed expert count. Keeping greedy
         // drafting on the static block_size=8 defaults (use_cal=false, tau=1.5, unpruned
@@ -314,7 +402,7 @@ pub const Qwen4NativeRunner = struct {
         // Metal buffer allocation and MTLResidencySet commits on the request path.
         for (1..4) |s| {
             _ = self.ensureExtraSlot(s) catch break;
-            _ = df2.ensureExtraSlot(s) catch break;
+            _ = df2.ensureSlot(s) catch break;
         }
         std.log.info("[qwen4] Zero-MLX native DFlash2 active from {s} (max_draft={d}, taps={any})", .{
             drafter_dir,
@@ -340,8 +428,6 @@ pub const Qwen4NativeRunner = struct {
         if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         if (self.ane_sh) |a| qwen4_ane_mod.qwen4_ane_sh_destroy(a);
         qwen4_nv.qwen4_native_destroy(self.eng);
-        self.allocator.free(self.ple_anc_scratch);
-        self.allocator.free(self.ple_emb_scratch);
         self.allocator.free(self.embed_scratch);
         self.states.deinit();
         self.weights.deinit();
@@ -495,11 +581,6 @@ pub const Qwen4NativeRunner = struct {
         return @intCast(self.weights.lmHead().n);
     }
 
-    pub fn currentPos(self: *const Qwen4NativeRunner) usize {
-        if (self.states.full.len == 0) return 0;
-        return @intCast(self.states.full[0].offset);
-    }
-
     /// Runs zero-MLX prefill or decode for `tokens` (any length; chunked at <=64
     /// so native QSA sparse attention engages seamlessly above 2048 tokens).
     /// Writes last-token FP32 logits to `out_logits_f32` when non-null and returns
@@ -621,47 +702,9 @@ pub const Qwen4NativeRunner = struct {
             try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
 
             // Overlap PLE n-gram pread + CPU dequantize with Layer 0 GPU compute via ple_prep_cb.
-            const PleCbCtx = struct {
-                runner: *Qwen4NativeRunner,
-                chunk_ids: []const u32,
-                next_hist: ple_mod.PleHistory,
-                fn run(raw_ctx: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
-                    const pctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return -1));
-                    const r = pctx.runner;
-                    const c_len = pctx.chunk_ids.len;
-                    const nh = r.weights.ple.table_store.heads.len;
-                    var rows_stack: [64 * 16]i64 = undefined;
-                    const rows = if (c_len * nh <= rows_stack.len)
-                        rows_stack[0 .. c_len * nh]
-                    else
-                        (r.allocator.alloc(i64, c_len * nh) catch return -1);
-                    defer if (c_len * nh > rows_stack.len) r.allocator.free(rows);
-
-                    var tmp_hist = r.states.ple.history;
-                    tmp_hist.hashTokens(
-                        pctx.chunk_ids,
-                        &r.weights.ple.table_store.mults,
-                        r.weights.ple.table_store.primes,
-                        r.weights.ple.table_store.heads_per_ngram,
-                        rows,
-                    );
-                    pctx.next_hist = tmp_hist;
-                    const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
-                    const hidden: usize = @intCast(r.weights.cfg.hidden_size);
-                    if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(rows, c_len, emb_dst[0 .. c_len * hidden])) return -1;
-                    const anc_dst = ple_anc_out orelse return -1;
-                    for (0..c_len) |ri| {
-                        for (0..4) |j| {
-                            const dist: i32 = @intCast((3 - j) * 3);
-                            anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + @as(i32, @intCast(ri)) - dist);
-                        }
-                    }
-                    return 0;
-                }
-            };
-            var ple_cb_ctx = PleCbCtx{
+            var ple_cb_ctx = PlePrepCtx{
                 .runner = self,
-                .chunk_ids = chunk,
+                .ids = chunk,
                 .next_hist = self.states.ple.history,
             };
 
@@ -678,7 +721,7 @@ pub const Qwen4NativeRunner = struct {
                 .embed_bf16 = self.embed_scratch.ptr,
                 .ple_emb_bf16 = null,
                 .ple_anc = null,
-                .ple_prep_cb = &PleCbCtx.run,
+                .ple_prep_cb = &PlePrepCtx.runLinear,
                 .ple_prep_ctx = &ple_cb_ctx,
                 .ple_conv_state_ptr = self.states.ple.conv_state.ptr(),
                 .ple_conv_nbytes = self.states.ple.conv_state.nbytes(),
@@ -702,16 +745,7 @@ pub const Qwen4NativeRunner = struct {
             if (self.df2) |df2| {
                 if (want_taps) {
                     if (pout.tap_bf16) |tap_ptr| {
-                        var obs_off: usize = 0;
-                        if (pos_off < tail_window_start) {
-                            const skip = tail_window_start - pos_off;
-                            df2.advanceSkipped(skip);
-                            obs_off = skip;
-                        }
-                        if (obs_off < chunk_len) {
-                            try df2.observePrefill(tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
-                            if (!is_last) df2.sync();
-                        }
+                        try df2.observePrefillWindow(0, tap_ptr, pos_off, chunk_len, run_tokens.len, is_last);
                     }
                 } else {
                     df2.advanceSkipped(chunk_len);
@@ -845,7 +879,7 @@ pub const Qwen4NativeRunner = struct {
         self.flushPendingPrefixSave();
 
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
-        const use_reject: bool = (sample_params != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null);
+        const use_reject: bool = (sample_params != null and self.flags.allow_reject_sample);
         var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
         var has_reject_rows = false;
         var draft_toks: [31]u32 = undefined;
@@ -867,7 +901,7 @@ pub const Qwen4NativeRunner = struct {
             const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
             const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
             const draft_top_k: u32 = if (sample_params) |p| (if (p.top_k > 0 and p.top_k <= 64) @intCast(p.top_k) else 64) else 0;
-            const vocab_split: u32 = if (std.c.getenv("DMLX_DSPINE2_FULL_VOCAB") != null)
+            const vocab_split: u32 = if (self.flags.dspine2_full_vocab)
                 0
             else blk_vs: {
                 const n_act = self.active_tokens.items.len;
@@ -921,24 +955,26 @@ pub const Qwen4NativeRunner = struct {
             if (use_reject) {
                 const p = sample_params.?;
                 const rej_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
-                var rt_res = try df2.draftTreeRejectWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), p.temperature, rej_top_p, round_seed, lookup_slice);
-                defer rt_res.deinit();
-                n_draft = @min(rt_res.tree.tokens.len, 7);
+                const rt_res = try df2.draftTreeRejectWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), p.temperature, rej_top_p, round_seed, lookup_slice);
+                const toks = rt_res.tree.tokens();
+                const pars = rt_res.tree.parents();
+                n_draft = @min(toks.len, 7);
                 for (0..n_draft) |i| {
-                    draft_toks[i] = rt_res.tree.tokens[i];
-                    draft_pars[i] = rt_res.tree.parents[i];
+                    draft_toks[i] = toks[i];
+                    draft_pars[i] = pars[i];
                 }
                 reject_rows = rt_res.reject_rows;
                 has_reject_rows = true;
             } else {
                 const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
                 const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-                var tree = try df2.draftTreeSampledWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed, lookup_slice);
-                defer tree.deinit();
-                n_draft = @min(tree.tokens.len, 7);
+                const tree = try df2.draftTreeSampledWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed, lookup_slice);
+                const toks = tree.tokens();
+                const pars = tree.parents();
+                n_draft = @min(toks.len, 7);
                 for (0..n_draft) |i| {
-                    draft_toks[i] = tree.tokens[i];
-                    draft_pars[i] = tree.parents[i];
+                    draft_toks[i] = toks[i];
+                    draft_pars[i] = pars[i];
                 }
             }
         }
@@ -983,47 +1019,11 @@ pub const Qwen4NativeRunner = struct {
         try self.weights.dequantizeEmbedRows(verify_ids[0..L], self.embed_scratch[0 .. L * h]);
 
         // Overlap PLE table pread + dequant with Layers 0..15 GPU execution via ple_prep_cb.
-        const VerifyPleCtx = struct {
-            runner: *Qwen4NativeRunner,
-            ids: []const u32,
-            rp: []const i32,
-            hist: ple_mod.PleHistory,
-            fn run(ctx_raw: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
-                const pctx: *@This() = @ptrCast(@alignCast(ctx_raw orelse return -1));
-                const r = pctx.runner;
-                const len = pctx.ids.len;
-                const n_h = r.weights.ple.table_store.heads.len;
-                var ple_rows_buf: [32 * 16]i64 = undefined;
-                pctx.hist.hashTokensTree(
-                    pctx.ids,
-                    pctx.rp,
-                    &r.weights.ple.table_store.mults,
-                    r.weights.ple.table_store.primes,
-                    r.weights.ple.table_store.heads_per_ngram,
-                    ple_rows_buf[0 .. len * n_h],
-                );
-                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
-                const hidden: usize = @intCast(r.weights.cfg.hidden_size);
-                if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(
-                    ple_rows_buf[0 .. len * n_h],
-                    len,
-                    emb_dst[0 .. len * hidden],
-                )) return -1;
-                const anc_dst = ple_anc_out orelse return -1;
-                for (0..len) |ri| {
-                    for (0..4) |j| {
-                        const steps: usize = (3 - j) * 3;
-                        anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + walkTreeUp(pctx.rp, ri, steps));
-                    }
-                }
-                return 0;
-            }
-        };
-        var ple_ctx = VerifyPleCtx{
+        var ple_ctx = PlePrepCtx{
             .runner = self,
             .ids = verify_ids[0..L],
             .rp = row_parent[0..L],
-            .hist = self.states.ple.history,
+            .next_hist = self.states.ple.history,
         };
         const nh = self.weights.ple.table_store.heads.len;
 
@@ -1054,7 +1054,7 @@ pub const Qwen4NativeRunner = struct {
             .embed_bf16 = self.embed_scratch.ptr,
             .ple_emb_bf16 = null,
             .ple_anc = null,
-            .ple_prep_cb = &VerifyPleCtx.run,
+            .ple_prep_cb = &PlePrepCtx.runTree,
             .ple_prep_ctx = &ple_ctx,
             .ple_conv_state_ptr = self.states.ple.conv_state.ptr(),
             .ple_conv_nbytes = self.states.ple.conv_state.nbytes(),
@@ -1106,42 +1106,22 @@ pub const Qwen4NativeRunner = struct {
         // Lossless acceptance walk along the verified branching tree (greedy or exact sampled).
         var accepted_path: [32]i32 = undefined;
         var accepted_in_toks: [32]u32 = undefined;
-        var acc_len: usize = 0;
-        if (vout.gpu_committed != 0 and vout.acc_len >= 1) {
-            acc_len = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
-            for (0..acc_len) |i| {
+        const acc_len: usize = if (vout.gpu_committed != 0 and vout.acc_len >= 1) blk_gc: {
+            const n = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
+            for (0..n) |i| {
                 const row_i: usize = @intCast(vout.accepted_path[i]);
                 accepted_path[i] = vout.accepted_path[i];
-                accepted_in_toks[i] = verify_ids[row_i];
                 out_tokens[i] = @intCast(@max(pred_ids[row_i], 0));
             }
-        } else {
-            const cap_out = @min(out_tokens.len, L);
-            var cur: i32 = 0;
-            accepted_path[0] = 0;
-            accepted_in_toks[0] = verify_ids[0];
-            out_tokens[0] = @intCast(@max(pred_ids[0], 0));
-            acc_len = 1;
-            while (acc_len < cap_out) {
-                const want = out_tokens[acc_len - 1];
-                var found: ?usize = null;
-                for (1..L) |c| {
-                    if (row_parent[c] == cur and verify_ids[c] == want) {
-                        found = c;
-                        break;
-                    }
-                }
-                if (found) |c| {
-                    accepted_path[acc_len] = @intCast(c);
-                    accepted_in_toks[acc_len] = verify_ids[c];
-                    out_tokens[acc_len] = @intCast(@max(pred_ids[c], 0));
-                    cur = @intCast(c);
-                    acc_len += 1;
-                } else {
-                    break;
-                }
-            }
-        }
+            break :blk_gc n;
+        } else native_spec.NativeSpecPlanner.walkGreedyTree(
+            verify_ids[0..L],
+            row_parent[0..L],
+            pred_ids[0..L],
+            accepted_path[0..L],
+            out_tokens[0..L],
+        );
+        for (0..acc_len) |i| accepted_in_toks[i] = verify_ids[@intCast(accepted_path[i])];
 
         // Defer slot-0 DFlash2 tap observe so the next DFlash2 round executes
         // observe -> barrier -> draft in ONE Metal CB (zero inter-CB bubble).
@@ -1317,42 +1297,9 @@ pub const Qwen4NativeRunner = struct {
 
             try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
 
-            const PleCbCtx = struct {
-                runner: *Qwen4NativeRunner,
-                chunk_ids: []const u32,
-                next_hist: ple_mod.PleHistory,
-                fn run(ctx_raw: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
-                    const pctx: *@This() = @ptrCast(@alignCast(ctx_raw orelse return -1));
-                    const r = pctx.runner;
-                    const c_len: usize = pctx.chunk_ids.len;
-                    const nh = r.weights.ple.table_store.heads.len;
-                    const rows = r.allocator.alloc(i64, c_len * nh) catch return -1;
-                    defer r.allocator.free(rows);
-                    var tmp_hist = pctx.next_hist;
-                    tmp_hist.hashTokens(
-                        pctx.chunk_ids,
-                        &r.weights.ple.table_store.mults,
-                        r.weights.ple.table_store.primes,
-                        r.weights.ple.table_store.heads_per_ngram,
-                        rows,
-                    );
-                    pctx.next_hist = tmp_hist;
-                    const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
-                    const hidden: usize = @intCast(r.weights.cfg.hidden_size);
-                    if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(rows, c_len, emb_dst[0 .. c_len * hidden])) return -1;
-                    const anc_dst = ple_anc_out orelse return -1;
-                    for (0..c_len) |ri| {
-                        for (0..4) |j| {
-                            const dist: i32 = @intCast((3 - j) * 3);
-                            anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + @as(i32, @intCast(ri)) - dist);
-                        }
-                    }
-                    return 0;
-                }
-            };
-            var ple_cb_ctx = PleCbCtx{
+            var ple_cb_ctx = PlePrepCtx{
                 .runner = self,
-                .chunk_ids = chunk,
+                .ids = chunk,
                 .next_hist = es.states.ple.history,
             };
 
@@ -1366,7 +1313,7 @@ pub const Qwen4NativeRunner = struct {
                 .embed_bf16 = self.embed_scratch.ptr,
                 .ple_emb_bf16 = null,
                 .ple_anc = null,
-                .ple_prep_cb = &PleCbCtx.run,
+                .ple_prep_cb = &PlePrepCtx.runLinear,
                 .ple_prep_ctx = &ple_cb_ctx,
                 .ple_conv_state_ptr = es.states.ple.conv_state.ptr(),
                 .ple_conv_nbytes = es.states.ple.conv_state.nbytes(),
@@ -1388,16 +1335,7 @@ pub const Qwen4NativeRunner = struct {
             if (self.df2) |df2| {
                 if (want_taps) {
                     if (pout.tap_bf16) |tap_ptr| {
-                        var obs_off: usize = 0;
-                        if (pos_off < tail_window_start) {
-                            const skip = tail_window_start - pos_off;
-                            df2.advanceSkippedSlot(slot, skip);
-                            obs_off = skip;
-                        }
-                        if (obs_off < chunk_len) {
-                            try df2.observePrefillSlot(slot, tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
-                            if (!is_last) df2.sync();
-                        }
+                        try df2.observePrefillWindow(slot, tap_ptr, pos_off, chunk_len, run_tokens.len, is_last);
                     }
                 } else {
                     df2.advanceSkippedSlot(slot, chunk_len);
@@ -1509,42 +1447,9 @@ pub const Qwen4NativeRunner = struct {
         try self.ensureTailCapsSynced(st, @intCast(chunk_len));
         try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
 
-        const ChunkPleCtx = struct {
-            runner: *Qwen4NativeRunner,
-            chunk_ids: []const u32,
-            next_hist: ple_mod.PleHistory,
-            fn run(ctx_raw: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
-                const pctx: *@This() = @ptrCast(@alignCast(ctx_raw orelse return -1));
-                const r = pctx.runner;
-                const c_len = pctx.chunk_ids.len;
-                const nh = r.weights.ple.table_store.heads.len;
-                const rows = r.allocator.alloc(i64, c_len * nh) catch return -1;
-                defer r.allocator.free(rows);
-                var tmp_hist = pctx.next_hist;
-                tmp_hist.hashTokens(
-                    pctx.chunk_ids,
-                    &r.weights.ple.table_store.mults,
-                    r.weights.ple.table_store.primes,
-                    r.weights.ple.table_store.heads_per_ngram,
-                    rows,
-                );
-                pctx.next_hist = tmp_hist;
-                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
-                const hidden: usize = @intCast(r.weights.cfg.hidden_size);
-                if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(rows, c_len, emb_dst[0 .. c_len * hidden])) return -1;
-                const anc_dst = ple_anc_out orelse return -1;
-                for (0..c_len) |ri| {
-                    for (0..4) |j| {
-                        const dist: i32 = @intCast((3 - j) * 3);
-                        anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + @as(i32, @intCast(ri)) - dist);
-                    }
-                }
-                return 0;
-            }
-        };
-        var ple_cb_ctx = ChunkPleCtx{
+        var ple_cb_ctx = PlePrepCtx{
             .runner = self,
-            .chunk_ids = chunk,
+            .ids = chunk,
             .next_hist = st.ple.history,
         };
 
@@ -1561,7 +1466,7 @@ pub const Qwen4NativeRunner = struct {
             .embed_bf16 = self.embed_scratch.ptr,
             .ple_emb_bf16 = null,
             .ple_anc = null,
-            .ple_prep_cb = &ChunkPleCtx.run,
+            .ple_prep_cb = &PlePrepCtx.runLinear,
             .ple_prep_ctx = &ple_cb_ctx,
             .ple_conv_state_ptr = st.ple.conv_state.ptr(),
             .ple_conv_nbytes = st.ple.conv_state.nbytes(),
@@ -1583,16 +1488,7 @@ pub const Qwen4NativeRunner = struct {
         if (self.df2) |df2| {
             if (want_taps) {
                 if (pout.tap_bf16) |tap_ptr| {
-                    var obs_off: usize = 0;
-                    if (cur_off < tail_window_start) {
-                        const skip = tail_window_start - cur_off;
-                        df2.advanceSkippedSlot(slot, skip);
-                        obs_off = skip;
-                    }
-                    if (obs_off < chunk_len) {
-                        try df2.observePrefillSlot(slot, tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
-                        if (!is_last) df2.sync();
-                    }
+                    try df2.observePrefillWindow(slot, tap_ptr, cur_off, chunk_len, full_prompt.len, is_last);
                 }
             } else {
                 df2.advanceSkippedSlot(slot, chunk_len);
@@ -1697,43 +1593,9 @@ pub const Qwen4NativeRunner = struct {
             @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
         ));
 
-        const BatchPfPleCtx = struct {
-            runner: *Qwen4NativeRunner,
-            chunk_ids: []const u32,
-            next_hist: ple_mod.PleHistory,
-            fn run(ctx_raw: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
-                const pctx: *@This() = @ptrCast(@alignCast(ctx_raw orelse return -1));
-                const r = pctx.runner;
-                const c_len: usize = pctx.chunk_ids.len;
-                const nh = r.weights.ple.table_store.heads.len;
-                const rows = r.allocator.alloc(i64, c_len * nh) catch return -1;
-                defer r.allocator.free(rows);
-                var tmp_hist = pctx.next_hist;
-                tmp_hist.hashTokens(
-                    pctx.chunk_ids,
-                    &r.weights.ple.table_store.mults,
-                    r.weights.ple.table_store.primes,
-                    r.weights.ple.table_store.heads_per_ngram,
-                    rows,
-                );
-                pctx.next_hist = tmp_hist;
-                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
-                const hidden: usize = @intCast(r.weights.cfg.hidden_size);
-                if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(rows, c_len, emb_dst[0 .. c_len * hidden])) return -1;
-                const anc_dst = ple_anc_out orelse return -1;
-                for (0..c_len) |ri| {
-                    for (0..4) |j| {
-                        const dist: i32 = @intCast((3 - j) * 3);
-                        anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + @as(i32, @intCast(ri)) - dist);
-                    }
-                }
-                return 0;
-            }
-        };
-
         var gdn_views: [16][36]qwen4_nv.Qwen4GdnStateView = undefined;
         var full_views: [16][16]qwen4_nv.Qwen4FullStateView = undefined;
-        var ple_ctxs: [16]BatchPfPleCtx = undefined;
+        var ple_ctxs: [16]PlePrepCtx = undefined;
         var pinps: [16]qwen4_nv.Qwen4PrefillInputs = undefined;
         var row_off: [16]usize = undefined;
 
@@ -1747,7 +1609,7 @@ pub const Qwen4NativeRunner = struct {
 
             ple_ctxs[i] = .{
                 .runner = self,
-                .chunk_ids = toks,
+                .ids = toks,
                 .next_hist = st.ple.history,
             };
             for (0..n_gdn) |gi| gdn_views[i][gi] = st.gdn[gi].toView();
@@ -1757,7 +1619,7 @@ pub const Qwen4NativeRunner = struct {
                 .embed_bf16 = self.embed_scratch.ptr + cur_off * h,
                 .ple_emb_bf16 = null,
                 .ple_anc = null,
-                .ple_prep_cb = &BatchPfPleCtx.run,
+                .ple_prep_cb = &PlePrepCtx.runLinear,
                 .ple_prep_ctx = &ple_ctxs[i],
                 .ple_conv_state_ptr = st.ple.conv_state.ptr(),
                 .ple_conv_nbytes = st.ple.conv_state.nbytes(),
@@ -1870,18 +1732,10 @@ pub const Qwen4NativeRunner = struct {
                 .m_knee = 16,
             };
 
-        const b2_nodes_override: ?usize = blk_b2: {
-            if (std.c.getenv("DMLX_Q4_B2_NODES")) |raw| {
-                if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                    break :blk_b2 @max(@as(usize, 1), @min(v, 7));
-                } else |_| {}
-            }
-            break :blk_b2 null;
-        };
         const max_per_slot_from_l: usize = @max(@as(usize, 1), @min(@as(usize, 7), (64 / B) -| 1));
         const round_nodes: usize = blk_rn: {
             if (B == 1) break :blk_rn 7;
-            if (B == 2) break :blk_rn b2_nodes_override orelse @min(cal_rec.per_slot_nodes, max_per_slot_from_l);
+            if (B == 2) break :blk_rn self.flags.b2_nodes_override orelse @min(cal_rec.per_slot_nodes, max_per_slot_from_l);
             const env_bn = runtime_config.specBatchNodes(B, 64);
             if (env_bn.explicit) break :blk_rn @min(env_bn.nodes, max_per_slot_from_l);
             break :blk_rn @min(cal_rec.per_slot_nodes, max_per_slot_from_l);
@@ -1923,7 +1777,7 @@ pub const Qwen4NativeRunner = struct {
                     var ds2_toks: [7]u32 = undefined;
                     var dummy_rej = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
                     const vs_b = spec_common.selectVocabSplit(need_df2_anchors[k], &.{});
-                    const vocab_split_b: u32 = if (std.c.getenv("DMLX_DSPINE2_FULL_VOCAB") != null) 0 else (if (vs_b > 0) @intCast(spec_common.vocab_split_slow) else 0);
+                    const vocab_split_b: u32 = if (self.flags.dspine2_full_vocab) 0 else (if (vs_b > 0) @intCast(spec_common.vocab_split_slow) else 0);
                     _ = try ds2.draftChain(slot, st, need_df2_anchors[k], t_k, tp_k, tk_k, vocab_split_b, slot_seeds[bi], &ds2_toks, &dummy_rej);
                     const take = @min(round_nodes, 7);
                     for (0..take) |j| {
@@ -1937,22 +1791,9 @@ pub const Qwen4NativeRunner = struct {
             // Qwen4's 248K vocab makes draftPairJoint's max_per=4 (8 lm_head rows) slower than
             // symmetric draftBatch (3+3 = 6 lm_head rows) and starves T>0 slots in mixed batches.
             // Keep pair-joint opt-in via DMLX_Q4_PAIR_JOINT=1 while using NativeCalibration for sizing.
-            const use_pair_joint = blk_pj: {
-                if (B != 2 or n_df2 != 2) break :blk_pj false;
-                if (std.c.getenv("DMLX_Q4_PAIR_JOINT")) |raw| {
-                    break :blk_pj std.mem.eql(u8, std.mem.span(raw), "1") or std.mem.eql(u8, std.mem.span(raw), "true");
-                }
-                break :blk_pj false;
-            };
+            const use_pair_joint = (B == 2 and n_df2 == 2 and self.flags.use_pair_joint);
             if (use_pair_joint) {
-                const b2_budget: usize = blk_bud: {
-                    if (std.c.getenv("DMLX_Q4_B2_BUDGET")) |raw| {
-                        if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                            break :blk_bud @max(@as(usize, 2), @min(v, 10));
-                        } else |_| {}
-                    }
-                    break :blk_bud @max(@as(usize, 2), @min(cal_rec.total_draft_budget, 10));
-                };
+                const b2_budget: usize = self.flags.b2_budget_override orelse @max(@as(usize, 2), @min(cal_rec.total_draft_budget, 10));
                 var pair_toks: [2][7]u32 = undefined;
                 var pair_pars: [2][7]i32 = undefined;
                 var pair_lens: [2]usize = .{ 0, 0 };
@@ -2025,43 +1866,7 @@ pub const Qwen4NativeRunner = struct {
         var full_views: [16][16]qwen4_nv.Qwen4FullStateView = undefined;
         var vinps: [16]qwen4_nv.Qwen4VerifyInputs = undefined;
 
-        const BatchPleCtx = struct {
-            runner: *Qwen4NativeRunner,
-            ids: []const u32,
-            rp: []const i32,
-            hist: ple_mod.PleHistory,
-            fn run(ctx_raw: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
-                const pctx: *@This() = @ptrCast(@alignCast(ctx_raw orelse return -1));
-                const r = pctx.runner;
-                const len = pctx.ids.len;
-                const n_h = r.weights.ple.table_store.heads.len;
-                var ple_rows_buf: [16 * 16]i64 = undefined;
-                pctx.hist.hashTokensTree(
-                    pctx.ids,
-                    pctx.rp,
-                    &r.weights.ple.table_store.mults,
-                    r.weights.ple.table_store.primes,
-                    r.weights.ple.table_store.heads_per_ngram,
-                    ple_rows_buf[0 .. len * n_h],
-                );
-                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
-                const hidden: usize = @intCast(r.weights.cfg.hidden_size);
-                if (!r.weights.ple.table_store.preadAndDequantizeHostBf16(
-                    ple_rows_buf[0 .. len * n_h],
-                    len,
-                    emb_dst[0 .. len * hidden],
-                )) return -1;
-                const anc_dst = ple_anc_out orelse return -1;
-                for (0..len) |ri| {
-                    for (0..4) |j| {
-                        const steps: usize = (3 - j) * 3;
-                        anc_dst[ri * 4 + j] = @max(@as(i32, 0), 9 + walkTreeUp(pctx.rp, ri, steps));
-                    }
-                }
-                return 0;
-            }
-        };
-        var ple_ctxs: [16]BatchPleCtx = undefined;
+        var ple_ctxs: [16]PlePrepCtx = undefined;
 
         var total_S: usize = 0;
         for (0..B) |i| {
@@ -2091,7 +1896,7 @@ pub const Qwen4NativeRunner = struct {
                 .runner = self,
                 .ids = verify_ids[i][0..L],
                 .rp = row_parent[i][0..L],
-                .hist = st.ple.history,
+                .next_hist = st.ple.history,
             };
 
             const dfs_len = buildHeavyLightDfsTape(row_parent[i][0..L], &dfs_tape[i]);
@@ -2113,7 +1918,7 @@ pub const Qwen4NativeRunner = struct {
                 .embed_bf16 = self.embed_scratch.ptr + total_S * h,
                 .ple_emb_bf16 = null,
                 .ple_anc = null,
-                .ple_prep_cb = &BatchPleCtx.run,
+                .ple_prep_cb = &PlePrepCtx.runTree,
                 .ple_prep_ctx = &ple_ctxs[i],
                 .ple_conv_state_ptr = st.ple.conv_state.ptr(),
                 .ple_conv_nbytes = st.ple.conv_state.nbytes(),
@@ -2298,12 +2103,7 @@ pub const Qwen4NativeRunner = struct {
                     }
                     const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, QSA_DIM) + eps);
                     const dst = blk_bf16[blk_idx * QSA_DIM .. (blk_idx + 1) * QSA_DIM];
-                    for (0..QSA_DIM) |d| {
-                        const val = mean_v[d] * inv_rms * knorm[d];
-                        const u: u32 = @bitCast(val);
-                        const round: u32 = 0x7FFF + ((u >> 16) & 1);
-                        dst[d] = @truncate((u + round) >> 16);
-                    }
+                    for (0..QSA_DIM) |d| dst[d] = st_mod.f32ToBf16(mean_v[d] * inv_rms * knorm[d]);
                     self.qsa_n_complete[fi] += 1;
                 }
             }

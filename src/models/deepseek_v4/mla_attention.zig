@@ -635,7 +635,7 @@ fn cpuAffineMatvec(qw: weights_mod.QuantWeightPtrs, x: []const f32, out: []f32) 
     }
 }
 
-fn cpuRmsNorm(x: []const f32, w: ?[]const f32, out: []f32, eps: f32) void {
+pub fn cpuRmsNorm(x: []const f32, w: ?[]const f32, out: []f32, eps: f32) void {
     var ss: f32 = 0.0;
     for (x) |v| ss += v * v;
     const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(x.len)) + eps);

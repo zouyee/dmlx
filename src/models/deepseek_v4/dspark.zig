@@ -120,14 +120,7 @@ inline fn decodeFp8E4m3(byte: u8) f32 {
 }
 
 fn rmsNormCpu(x: []const f32, weight: ?[]const f32, out: []f32) void {
-    var ss: f32 = 0.0;
-    for (x) |v| ss += v * v;
-    const rms: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(x.len)) + 1e-6);
-    if (weight) |w| {
-        for (x, 0..) |v, i| out[i] = v * rms * w[i];
-    } else {
-        for (x, 0..) |v, i| out[i] = v * rms;
-    }
+    mla_mod.cpuRmsNorm(x, weight, out, 1e-6);
 }
 
 /// Apply (or invert) DeepSeek-V4 YaRN split-half RoPE on tail `[NOPE_DIM .. HEAD_DIM)`.

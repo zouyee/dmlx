@@ -20,9 +20,6 @@ const structured_output = @import("structured_output.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
 const SSEWriter = sse_mod.SSEWriter;
 const writeSSEHeaders = sse_mod.writeSSEHeaders;
-const writeSSEEvent = sse_mod.writeSSEEvent;
-const formatSSEChunk = sse_mod.formatSSEChunk;
-const formatSSEChunkReasoning = sse_mod.formatSSEChunkReasoning;
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
@@ -45,14 +42,20 @@ pub fn handleStreamingCompletion(
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
     const completion_id = created; // Use timestamp as unique ID
 
+    var escaped_model = std.ArrayList(u8).empty;
+    defer escaped_model.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&escaped_model, allocator, req.model);
+
+    var chunk_buf = std.ArrayList(u8).empty;
+    defer chunk_buf.deinit(allocator);
+
     // 2. Send initial chunk with role. NOTE: this goes out BEFORE prompt
     // validation (step 3-5) — SSE headers/role are already committed once
     // the stream opens, so a later validation failure is reported as an
     // error event mid-stream (followed by [DONE]) rather than an HTTP error
     // status. That ordering is by design for SSE.
-    const role_chunk = try formatSSEChunk(allocator, completion_id, created, req.model, null, null);
-    defer allocator.free(role_chunk);
-    try sse.sendEvent(role_chunk);
+    try sse_mod.formatSSEChunkInto(&chunk_buf, allocator, completion_id, created, escaped_model.items, "content", null, null);
+    try sse.sendEvent(chunk_buf.items);
 
     // 3-5. Build the prompt (text + optional image content parts, chat
     // template, tokenize). Shared with the non-streaming handler. Tool
@@ -203,7 +206,7 @@ pub fn handleStreamingCompletion(
                     ka_future.cancel(io);
                     ka_running = false;
                 }
-                const early_stop = streamStructuredEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else req_state.token_count, if (e.is_final) req_state.cached_prompt_tokens else 0) catch {
+                const early_stop = streamStructuredEvent(allocator, &sse, &chunk_buf, sp, e, completion_id, created, escaped_model.items, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else req_state.token_count, if (e.is_final) req_state.cached_prompt_tokens else 0) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -223,7 +226,7 @@ pub fn handleStreamingCompletion(
                             ka_future.cancel(io);
                             ka_running = false;
                         }
-                        sendReasoningChunk(&sse, allocator, completion_id, created, req.model, think_tail.items[0..p]) catch {
+                        sendReasoningChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, think_tail.items[0..p]) catch {
                             abortStream(io, req_state, allocator);
                             return;
                         };
@@ -259,7 +262,7 @@ pub fn handleStreamingCompletion(
                                 ka_future.cancel(io);
                                 ka_running = false;
                             }
-                            sendReasoningChunk(&sse, allocator, completion_id, created, req.model, think_tail.items[0..flush_len]) catch {
+                            sendReasoningChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, think_tail.items[0..flush_len]) catch {
                                 abortStream(io, req_state, allocator);
                                 return;
                             };
@@ -275,7 +278,7 @@ pub fn handleStreamingCompletion(
                             ka_future.cancel(io);
                             ka_running = false;
                         }
-                        sendReasoningChunk(&sse, allocator, completion_id, created, req.model, think_tail.items) catch {
+                        sendReasoningChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, think_tail.items) catch {
                             abortStream(io, req_state, allocator);
                             return;
                         };
@@ -329,7 +332,7 @@ pub fn handleStreamingCompletion(
                                             ka_future.cancel(io);
                                             ka_running = false;
                                         }
-                                        sendContentChunk(&sse, allocator, completion_id, created, req.model, holdback.items[0..p], null) catch {
+                                        sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, holdback.items[0..p], null) catch {
                                             abortStream(io, req_state, allocator);
                                             return;
                                         };
@@ -350,7 +353,7 @@ pub fn handleStreamingCompletion(
                                     // bytes are 10xxxxxx).
                                     while (flush_len > 0 and flush_len < holdback.items.len and (holdback.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
                                     if (flush_len > 0) {
-                                        sendContentChunk(&sse, allocator, completion_id, created, req.model, holdback.items[0..flush_len], null) catch {
+                                        sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, holdback.items[0..flush_len], null) catch {
                                             abortStream(io, req_state, allocator);
                                             return;
                                         };
@@ -372,16 +375,16 @@ pub fn handleStreamingCompletion(
                     }
                     if (tool_mode == .streaming) {
                         if (holdback.items.len > 0) {
-                            sendContentChunk(&sse, allocator, completion_id, created, req.model, holdback.items, null) catch {
+                            sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, holdback.items, null) catch {
                                 abortStream(io, req_state, allocator);
                                 return;
                             };
                         }
-                        sendContentChunk(&sse, allocator, completion_id, created, req.model, "", finish_str orelse "stop") catch {
+                        sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "", finish_str orelse "stop") catch {
                             abortStream(io, req_state, allocator);
                             return;
                         };
-                        if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
+                        if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
                             abortStream(io, req_state, allocator);
                             return;
                         };
@@ -411,19 +414,19 @@ pub fn handleStreamingCompletion(
                         defer allocator.free(calls_json);
                         const chunk = try std.fmt.allocPrint(allocator,
                             \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"tool_calls":{s}}},"finish_reason":"tool_calls"}}]}}
-                        , .{ completion_id, created, req.model, calls_json });
+                        , .{ completion_id, created, escaped_model.items, calls_json });
                         defer allocator.free(chunk);
                         try sse.sendEvent(chunk);
                         sent = true;
                     }
                 }
                 if (!sent) {
-                    sendContentChunk(&sse, allocator, completion_id, created, req.model, buffered.items, finish) catch {
+                    sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, buffered.items, finish) catch {
                         abortStream(io, req_state, allocator);
                         return;
                     };
                 }
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
+                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -453,14 +456,13 @@ pub fn handleStreamingCompletion(
                     "stop"
             else
                 null;
-            const chunk = formatSSEChunk(allocator, completion_id, created, req.model, text, finish) catch |err| {
+            sse_mod.formatSSEChunkInto(&chunk_buf, allocator, completion_id, created, escaped_model.items, "content", text, finish) catch |err| {
                 // OOM with the engine possibly mid-generation: same
                 // cancel + drain contract before unwinding req_state.
                 abortStream(io, req_state, allocator);
                 return err;
             };
-            defer allocator.free(chunk);
-            sse.sendEvent(chunk) catch {
+            sse.sendEvent(chunk_buf.items) catch {
                 // Client aborted mid-stream: the engine thread keeps
                 // calling deliverToken into req_state.completion until the
                 // request finishes, so this frame must not unwind (the
@@ -471,7 +473,7 @@ pub fn handleStreamingCompletion(
             };
 
             if (e.is_final) {
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
+                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -501,16 +503,16 @@ pub fn handleStreamingCompletion(
 /// Format + send one SSE content chunk (frees its own buffer).
 fn sendContentChunk(
     sse: *sse_mod.SSEWriter,
+    chunk_buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     completion_id: u64,
     created: u64,
-    model: []const u8,
+    escaped_model: []const u8,
     text: []const u8,
     finish: ?[]const u8,
 ) !void {
-    const chunk = try formatSSEChunk(allocator, completion_id, created, model, text, finish);
-    defer allocator.free(chunk);
-    try sse.sendEvent(chunk);
+    try sse_mod.formatSSEChunkInto(chunk_buf, allocator, completion_id, created, escaped_model, "content", text, finish);
+    try sse.sendEvent(chunk_buf.items);
 }
 
 /// Feed one engine event through a structured multi-channel splitter (Inkling
@@ -519,11 +521,12 @@ fn sendContentChunk(
 fn streamStructuredEvent(
     allocator: std.mem.Allocator,
     sse: *sse_mod.SSEWriter,
+    chunk_buf: *std.ArrayList(u8),
     sp: *structured_output.StructuredSplitter,
     e: engine.TokenEvent,
     completion_id: u64,
     created: u64,
-    model: []const u8,
+    escaped_model: []const u8,
     tool_mode: bool,
     include_usage: bool,
     prompt_tokens: usize,
@@ -538,8 +541,8 @@ fn streamStructuredEvent(
     if (is_terminal) try sp.finish();
     const r = sp.reasoning();
     const cont = sp.content();
-    if (r.len > r0) try sendReasoningChunk(sse, allocator, completion_id, created, model, r[r0..]);
-    if (cont.len > c0) try sendContentChunk(sse, allocator, completion_id, created, model, cont[c0..], null);
+    if (r.len > r0) try sendReasoningChunk(sse, chunk_buf, allocator, completion_id, created, escaped_model, r[r0..]);
+    if (cont.len > c0) try sendContentChunk(sse, chunk_buf, allocator, completion_id, created, escaped_model, cont[c0..], null);
     if (!is_terminal) return false;
     const finish: []const u8 = if (early_stop) "stop" else if (e.finish_reason) |fr| switch (fr) {
         .stop, .error_ => "stop",
@@ -554,57 +557,54 @@ fn streamStructuredEvent(
             defer allocator.free(calls_json);
             const chunk = try std.fmt.allocPrint(allocator,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"tool_calls":{s}}},"finish_reason":"tool_calls"}}]}}
-            , .{ completion_id, created, model, calls_json });
+            , .{ completion_id, created, escaped_model, calls_json });
             defer allocator.free(chunk);
             try sse.sendEvent(chunk);
             sent_calls = true;
         }
     }
     if (!sent_calls) {
-        if (tool_items.len > 0) try sendContentChunk(sse, allocator, completion_id, created, model, tool_items, null);
-        try sendContentChunk(sse, allocator, completion_id, created, model, "", finish);
+        if (tool_items.len > 0) try sendContentChunk(sse, chunk_buf, allocator, completion_id, created, escaped_model, tool_items, null);
+        try sendContentChunk(sse, chunk_buf, allocator, completion_id, created, escaped_model, "", finish);
     }
-    if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, model, prompt_tokens, completion_tokens, cached_tokens);
+    if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, escaped_model, prompt_tokens, completion_tokens, cached_tokens);
     try sse.sendEvent("[DONE]");
     return early_stop;
 }
 
-/// Format + send one SSE reasoning chunk (frees its own buffer).
 fn sendReasoningChunk(
     sse: *sse_mod.SSEWriter,
+    chunk_buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     completion_id: u64,
     created: u64,
-    model: []const u8,
+    escaped_model: []const u8,
     text: []const u8,
 ) !void {
-    const chunk = try formatSSEChunkReasoning(allocator, completion_id, created, model, text);
-    defer allocator.free(chunk);
-    try sse.sendEvent(chunk);
+    try sse_mod.formatSSEChunkInto(chunk_buf, allocator, completion_id, created, escaped_model, "reasoning_content", text, null);
+    try sse.sendEvent(chunk_buf.items);
 }
 
-/// Format + send the terminal OpenAI usage chunk (empty choices) emitted
-/// when the client asked for stream_options.include_usage.
 fn sendUsageChunk(
     sse: *sse_mod.SSEWriter,
     allocator: std.mem.Allocator,
     completion_id: u64,
     created: u64,
-    model: []const u8,
+    escaped_model: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
 ) !void {
     const chunk = try std.fmt.allocPrint(allocator,
         \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d},"prompt_tokens_details":{{"cached_tokens":{d}}}}}}}
-    , .{ completion_id, created, model, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens });
+    , .{ completion_id, created, escaped_model, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens });
     defer allocator.free(chunk);
     try sse.sendEvent(chunk);
 }
 
 pub fn abortStream(io: std.Io, req_state: *engine.RequestState, allocator: std.mem.Allocator) void {
     req_state.requestCancel();
-    while (!req_state.engine_done.load(.acquire)) {
+    while (!req_state.isEngineDone()) {
         while (req_state.completion.tryGetToken(io)) |e| {
             if (e.token_text.len > 0) allocator.free(e.token_text);
         }

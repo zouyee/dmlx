@@ -203,12 +203,8 @@ fn errorBodyStatus(allocator: std.mem.Allocator, body: []const u8) u16 {
 // ------------------------------------------------------------------
 
 fn sendResponsesEvent(sse: *sse_mod.SSEWriter, allocator: std.mem.Allocator, event: []const u8, payload: []const u8) !void {
-    const data = try std.fmt.allocPrint(allocator, "event: {s}\ndata: {s}\n\n", .{ event, payload });
-    defer allocator.free(data);
-    var buf: [4096]u8 = undefined;
-    var w = sse.connection.writer(sse.io, &buf);
-    try w.interface.writeAll(data);
-    try w.interface.flush();
+    _ = allocator;
+    try sse.sendNamedEvent(event, payload);
 }
 
 /// Accumulate one token's text and emit the output_text.delta SSE event.
@@ -335,15 +331,13 @@ fn handleResponsesStream(
     defer all_text.deinit(allocator);
     var finish_reason: []const u8 = "stop";
     const family = openai_mod.toolFamily(state, req.model);
+    const thinking_off = openai_mod.isThinkingDisabled(state, req);
     // Structured multi-channel models (Inkling / Muse Glimmer): only content
     // blocks reach output_text; reasoning is dropped and tool blocks are parsed
     // at end of stream.
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     if (structured) |*sp| {
-        if (family == .muse_glimmer and @import("../../tokenizer/chat_template.zig").ChatTemplate.museThinkingOff(
-            req.reasoning_effort orelse state.chat_template.reasoning_effort,
-            state.chat_template.empty_think,
-        )) {
+        if (family == .muse_glimmer and thinking_off) {
             sp.startInContent();
         }
     }
@@ -351,10 +345,7 @@ fn handleResponsesStream(
 
     // Qwen / Qwen4: strip `<think>...</think>` prefix when thinking is enabled
     // so raw reasoning never leaks into Responses `output_text`.
-    const qwen_thinking_off = state.chat_template.plain_chatml or state.chat_template.empty_think or
-        (state.chat_template.template_type == .qwen4 and
-            std.mem.eql(u8, @import("../../tokenizer/chat_template.zig").ChatTemplate.qwen4EffortLevel(req.reasoning_effort orelse state.chat_template.reasoning_effort, state.chat_template.empty_think), "off"));
-    var qwen_in_think = (family == .qwen) and !qwen_thinking_off;
+    var qwen_in_think = (family == .qwen) and !thinking_off;
     var qwen_think_buf = std.ArrayList(u8).empty;
     defer qwen_think_buf.deinit(allocator);
 

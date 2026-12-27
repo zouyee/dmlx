@@ -233,7 +233,6 @@ pub const KvPipelines = struct {
     pso_write_bf16: ?*anyopaque = null,
     pso_write_q4_gs32: ?*anyopaque = null,
     pso_write_q8_gs32: ?*anyopaque = null,
-    pso_dequant_q8_bf16: ?*anyopaque = null,
     pso_flash_bf16: ?*anyopaque = null,
     pso_flash_bf16_vec4: ?*anyopaque = null,
     pso_flash_q4_gs32: ?*anyopaque = null,
@@ -244,14 +243,13 @@ pub const KvPipelines = struct {
             .pso_write_bf16 = shim.makePso(dev, lib, "dmlx_kv_write_bf16", tag),
             .pso_write_q4_gs32 = shim.makePso(dev, lib, "dmlx_kv_write_q4_gs32", tag),
             .pso_write_q8_gs32 = shim.makePso(dev, lib, "dmlx_kv_write_q8_gs32", tag),
-            .pso_dequant_q8_bf16 = shim.makePso(dev, lib, "dmlx_kv_dequant_q8_to_bf16", tag),
             .pso_flash_bf16 = shim.makePso(dev, lib, "dmlx_kv_flash_split_bf16", tag),
             .pso_flash_bf16_vec4 = shim.makePso(dev, lib, "dmlx_kv_flash_split_bf16_vec4", tag),
             .pso_flash_q4_gs32 = shim.makePso(dev, lib, "dmlx_kv_flash_split_q4_gs32", tag),
             .pso_flash_q8_gs32 = shim.makePso(dev, lib, "dmlx_kv_flash_split_q8_gs32", tag),
         };
         if (p.pso_write_bf16 == null or p.pso_write_q4_gs32 == null or
-            p.pso_write_q8_gs32 == null or p.pso_dequant_q8_bf16 == null or
+            p.pso_write_q8_gs32 == null or
             p.pso_flash_bf16 == null or p.pso_flash_bf16_vec4 == null or
             p.pso_flash_q4_gs32 == null or p.pso_flash_q8_gs32 == null)
         {
@@ -265,45 +263,10 @@ pub const KvPipelines = struct {
         shim.release(&self.pso_write_bf16);
         shim.release(&self.pso_write_q4_gs32);
         shim.release(&self.pso_write_q8_gs32);
-        shim.release(&self.pso_dequant_q8_bf16);
         shim.release(&self.pso_flash_bf16);
         shim.release(&self.pso_flash_bf16_vec4);
         shim.release(&self.pso_flash_q4_gs32);
         shim.release(&self.pso_flash_q8_gs32);
-    }
-
-    pub fn encodeDequantQ8ToBf16(
-        self: *const KvPipelines,
-        enc: *anyopaque,
-        ec: *shim.EncoderCache,
-        layer: *const KvLayer,
-        k_dst_bf16: ?*anyopaque,
-        v_dst_bf16: ?*anyopaque,
-        n_kv_heads: i32,
-        head_dim: i32,
-        total_len: i32,
-        dst_cap: i32,
-    ) void {
-        if (layer.format != .q8_gs32 or total_len <= 0 or total_len > dst_cap) return;
-        ec.setPso(enc, self.pso_dequant_q8_bf16);
-        ec.setBuf(enc, layer.k_data, 0, 0);
-        ec.setBuf(enc, layer.k_meta, 0, 1);
-        ec.setBuf(enc, layer.v_data, 0, 2);
-        ec.setBuf(enc, layer.v_meta, 0, 3);
-        ec.setBuf(enc, k_dst_bf16, 0, 4);
-        ec.setBuf(enc, v_dst_bf16, 0, 5);
-        ec.setBytes(enc, &head_dim, @sizeOf(i32), 6);
-        ec.setBytes(enc, &layer.kv_cap, @sizeOf(i32), 7);
-        ec.setBytes(enc, &dst_cap, @sizeOf(i32), 8);
-        mtl.dmlx_mtl_enc_dispatch_tg(
-            enc,
-            @intCast(total_len),
-            @intCast(n_kv_heads),
-            1,
-            @intCast(head_dim),
-            1,
-            1,
-        );
     }
 
     pub fn encodeWriteOff(
@@ -784,6 +747,8 @@ pub fn pickHadamardPrefillSlot(banks: []const KvHadamardBank, raw_k_ptr: ?*const
 pub const KvLayerSnap = struct {
     format: KvFormat = .bf16,
     is_sliding: i32 = 0,
+    n_kv_heads: i32 = 0,
+    head_dim: i32 = 0,
     rows: i32 = 0,
     k_data: []u8 = &.{},
     v_data: []u8 = &.{},
@@ -811,19 +776,26 @@ pub const KvSnapshot = struct {
         alloc.destroy(self);
     }
 
-    pub fn capture(
+    fn captureImpl(
         layers: []const *const KvLayer,
-        n_kv_heads: i32,
-        head_dim: i32,
+        fixed_heads: i32,
+        fixed_hd: i32,
+        per_layer_heads: ?[]const i32,
+        per_layer_hd: ?[]const i32,
         valid_len: i32,
     ) ?*KvSnapshot {
-        if (layers.len == 0 or n_kv_heads <= 0 or head_dim <= 0 or valid_len <= 0) return null;
+        if (layers.len == 0 or valid_len < 0) return null;
+        if (per_layer_heads == null and (fixed_heads <= 0 or fixed_hd <= 0)) return null;
+        if (per_layer_heads) |ph| {
+            const pd = per_layer_hd orelse return null;
+            if (ph.len != layers.len or pd.len != layers.len) return null;
+        }
         const alloc = std.heap.c_allocator;
         const snap = alloc.create(KvSnapshot) catch return null;
         snap.* = .{
             .num_layers = @intCast(layers.len),
-            .n_kv_heads = n_kv_heads,
-            .head_dim = head_dim,
+            .n_kv_heads = fixed_heads,
+            .head_dim = fixed_hd,
             .valid_len = valid_len,
             .total_bytes = @sizeOf(KvSnapshot) + layers.len * @sizeOf(KvLayerSnap),
         };
@@ -833,8 +805,13 @@ pub const KvSnapshot = struct {
         };
         @memset(snap.layers, .{});
 
-        const heads: usize = @intCast(n_kv_heads);
         for (layers, 0..) |kv, li| {
+            const nh = if (per_layer_heads) |ph| ph[li] else fixed_heads;
+            const hd = if (per_layer_hd) |pd| pd[li] else fixed_hd;
+            if (nh <= 0 or hd <= 0) {
+                snap.deinit();
+                return null;
+            }
             const k_buf = kv.k_data orelse {
                 snap.deinit();
                 return null;
@@ -843,17 +820,21 @@ pub const KvSnapshot = struct {
                 snap.deinit();
                 return null;
             };
-            const copy_rows: i32 = if (kv.is_sliding != 0) kv.kv_cap else valid_len;
-            if (copy_rows <= 0 or copy_rows > kv.kv_cap) {
+            const copy_rows: i32 = if (valid_len == 0) 0 else if (kv.is_sliding != 0) @min(valid_len, kv.kv_cap) else valid_len;
+            if (copy_rows < 0 or copy_rows > kv.kv_cap) {
                 snap.deinit();
                 return null;
             }
             const dst = &snap.layers[li];
             dst.format = kv.format;
             dst.is_sliding = kv.is_sliding;
+            dst.n_kv_heads = nh;
+            dst.head_dim = hd;
             dst.rows = copy_rows;
+            if (copy_rows == 0) continue;
 
-            const rb = rowBytes(kv.format, head_dim);
+            const heads: usize = @intCast(nh);
+            const rb = rowBytes(kv.format, hd);
             const cr: usize = @intCast(copy_rows);
             const cap: usize = @intCast(kv.kv_cap);
             const d_bytes = heads * cr * rb.data;
@@ -908,33 +889,59 @@ pub const KvSnapshot = struct {
         return snap;
     }
 
-    pub fn restore(
-        self: *const KvSnapshot,
-        layers: []const *KvLayer,
+    pub fn capture(
+        layers: []const *const KvLayer,
         n_kv_heads: i32,
         head_dim: i32,
+        valid_len: i32,
+    ) ?*KvSnapshot {
+        return captureImpl(layers, n_kv_heads, head_dim, null, null, valid_len);
+    }
+
+    pub fn captureHetero(
+        layers: []const *const KvLayer,
+        n_kv_heads: []const i32,
+        head_dims: []const i32,
+        valid_len: i32,
+    ) ?*KvSnapshot {
+        return captureImpl(layers, 0, 0, n_kv_heads, head_dims, valid_len);
+    }
+
+    fn restoreImpl(
+        self: *const KvSnapshot,
+        layers: []const *KvLayer,
+        fixed_heads: i32,
+        fixed_hd: i32,
+        per_layer_heads: ?[]const i32,
+        per_layer_hd: ?[]const i32,
     ) bool {
-        if (self.num_layers != @as(i32, @intCast(layers.len)) or
-            self.n_kv_heads != n_kv_heads or
-            self.head_dim != head_dim)
-        {
-            return false;
+        if (self.num_layers != @as(i32, @intCast(layers.len))) return false;
+        if (per_layer_heads == null) {
+            if (self.n_kv_heads != fixed_heads or self.head_dim != fixed_hd) return false;
+        } else {
+            const ph = per_layer_heads.?;
+            const pd = per_layer_hd orelse return false;
+            if (ph.len != layers.len or pd.len != layers.len) return false;
         }
         for (layers, 0..) |kv, li| {
             const src = &self.layers[li];
-            if (kv.k_data == null or kv.v_data == null or src.k_data.len == 0 or src.v_data.len == 0) return false;
+            const nh = if (per_layer_heads) |ph| ph[li] else fixed_heads;
+            const hd = if (per_layer_hd) |pd| pd[li] else fixed_hd;
             if (kv.format != src.format or kv.is_sliding != src.is_sliding) return false;
-            if (src.rows <= 0 or src.rows > kv.kv_cap) return false;
-            if (kv.is_sliding != 0 and src.rows != kv.kv_cap) return false;
-            const rb = rowBytes(kv.format, head_dim);
+            if (src.n_kv_heads != nh or src.head_dim != hd) return false;
+            if (src.rows == 0) continue;
+            if (kv.k_data == null or kv.v_data == null or src.k_data.len == 0 or src.v_data.len == 0) return false;
+            if (src.rows < 0 or src.rows > kv.kv_cap) return false;
+            const rb = rowBytes(kv.format, hd);
             if (rb.meta > 0 and (src.k_meta.len == 0 or src.v_meta.len == 0 or kv.k_meta == null or kv.v_meta == null)) {
                 return false;
             }
         }
-        const heads: usize = @intCast(n_kv_heads);
         for (layers, 0..) |kv, li| {
             const src = &self.layers[li];
-            const rb = rowBytes(kv.format, head_dim);
+            if (src.rows == 0) continue;
+            const heads: usize = @intCast(src.n_kv_heads);
+            const rb = rowBytes(kv.format, src.head_dim);
             const sr: usize = @intCast(src.rows);
             const cap: usize = @intCast(kv.kv_cap);
             const dk: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.k_data.?).?);
@@ -957,6 +964,24 @@ pub const KvSnapshot = struct {
             }
         }
         return true;
+    }
+
+    pub fn restore(
+        self: *const KvSnapshot,
+        layers: []const *KvLayer,
+        n_kv_heads: i32,
+        head_dim: i32,
+    ) bool {
+        return self.restoreImpl(layers, n_kv_heads, head_dim, null, null);
+    }
+
+    pub fn restoreHetero(
+        self: *const KvSnapshot,
+        layers: []const *KvLayer,
+        n_kv_heads: []const i32,
+        head_dims: []const i32,
+    ) bool {
+        return self.restoreImpl(layers, 0, 0, n_kv_heads, head_dims);
     }
 };
 

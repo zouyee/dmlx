@@ -378,10 +378,14 @@ const AnthropicStreamEmitter = struct {
         }
         const keep = marker.len - 1;
         if (self.holdback.items.len > keep) {
-            const flush_len = self.holdback.items.len - keep;
-            try self.emitTextDeltaRaw(self.holdback.items[0..flush_len]);
-            std.mem.copyForwards(u8, self.holdback.items[0..keep], self.holdback.items[flush_len..]);
-            self.holdback.items.len = keep;
+            var flush_len = self.holdback.items.len - keep;
+            while (flush_len > 0 and flush_len < self.holdback.items.len and (self.holdback.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
+            if (flush_len > 0) {
+                try self.emitTextDeltaRaw(self.holdback.items[0..flush_len]);
+                const rest = self.holdback.items.len - flush_len;
+                std.mem.copyForwards(u8, self.holdback.items[0..rest], self.holdback.items[flush_len..]);
+                self.holdback.shrinkRetainingCapacity(rest);
+            }
         }
     }
 
@@ -674,8 +678,9 @@ pub fn handleAnthropicMessages(
     const prompt_text = try state.chat_template.applyWithOptions(messages.items, true, null, empty_think_override);
     defer allocator.free(prompt_text);
 
-    // Tokenize
-    const prompt_tokens = try state.tokenizer_strategy.encode(prompt_text, false, allocator);
+    // Tokenize with prefix reuse so multi-turn Claude Code conversations keep
+    // token-identical prefixes across turns for KV prefix cache hits.
+    const prompt_tokens = try openai_mod.tokenizeWithPrefixReuse(allocator, state, prompt_text);
     defer allocator.free(prompt_tokens);
 
     // Generate
@@ -725,7 +730,9 @@ pub fn handleAnthropicMessages(
             .qwen => "<tool_call>",
             .llama => "<|python_tag|>",
             .deepseek => "<|tool|>",
-            .muse_glimmer, .gemma4, .inkling, .unknown => null,
+            .muse_glimmer => "<atem:function_calls>",
+            .gemma4 => "<|tool_call>",
+            .inkling, .unknown => null,
         } else null;
         var emitter = AnthropicStreamEmitter.init(allocator, &sse, tool_marker);
         defer emitter.deinit();
@@ -821,13 +828,17 @@ pub fn handleAnthropicMessages(
                         } else {
                             const keep = "</think>".len - 1;
                             if (qwen_think_hold.items.len > keep) {
-                                const flush_len = qwen_think_hold.items.len - keep;
-                                emitter.emitThinkingDelta(qwen_think_hold.items[0..flush_len]) catch {
-                                    streaming_mod.abortStream(io, req_state, allocator);
-                                    return;
-                                };
-                                std.mem.copyForwards(u8, qwen_think_hold.items[0..keep], qwen_think_hold.items[flush_len..]);
-                                qwen_think_hold.items.len = keep;
+                                var flush_len = qwen_think_hold.items.len - keep;
+                                while (flush_len > 0 and flush_len < qwen_think_hold.items.len and (qwen_think_hold.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
+                                if (flush_len > 0) {
+                                    emitter.emitThinkingDelta(qwen_think_hold.items[0..flush_len]) catch {
+                                        streaming_mod.abortStream(io, req_state, allocator);
+                                        return;
+                                    };
+                                    const rest = qwen_think_hold.items.len - flush_len;
+                                    std.mem.copyForwards(u8, qwen_think_hold.items[0..rest], qwen_think_hold.items[flush_len..]);
+                                    qwen_think_hold.shrinkRetainingCapacity(rest);
+                                }
                             }
                         }
                     } else {

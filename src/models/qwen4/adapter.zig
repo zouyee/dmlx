@@ -63,12 +63,6 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
     return true;
 }
 
-fn configureKvQuantHook(raw_runner: *anyopaque, bits: u8, group_size: usize) void {
-    _ = group_size;
-    const runner: *native_runner_mod.Qwen4NativeRunner = @ptrCast(@alignCast(raw_runner));
-    runner.configureKvQuant(bits);
-}
-
 const Qwen4Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Qwen4NativeRunner,
     void,
@@ -77,7 +71,6 @@ const Qwen4Adapter = native_adapter.NativeModelAdapter(
         .stop_tokens = &qwen4_stop_tokens,
         .stop_protocol = qwen4_stop_protocol,
         .configure_speculative = &configureSpeculativeHook,
-        .configure_kv_quant = &configureKvQuantHook,
     },
 );
 

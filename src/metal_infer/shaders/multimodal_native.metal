@@ -50,8 +50,8 @@ kernel void mm_gemm_tiled(
     const int32_t bm = int32_t(tgid.y) * 32;
     const int32_t bn = int32_t(tgid.x) * 32;
 
-    threadgroup float As[32][16];
-    threadgroup float Bs[16][32];
+    threadgroup float As[32][17];
+    threadgroup float Bs[16][33];
 
     const uint sg_r = (sgid >> 1) * 16;
     const uint sg_c = (sgid & 1) * 16;
@@ -65,7 +65,7 @@ kernel void mm_gemm_tiled(
     device const float*  Wf  = (device const float*)Wraw;
 
     for (int32_t k0 = 0; k0 < p.K; k0 += 16) {
-        // Load 32x16 tile of X (4 floats per thread across 128 threads)
+        // Load 32x16 tile of X (coalesced along K)
         for (uint idx = tid; idx < 32 * 16; idx += 128) {
             uint r = idx >> 4;
             uint c = idx & 15;
@@ -73,27 +73,32 @@ kernel void mm_gemm_tiled(
             int32_t gk = k0 + int32_t(c);
             As[r][c] = (gm < p.M && gk < p.K) ? X[(size_t)gm * p.K + gk] : 0.0f;
         }
-        // Load 16x32 tile of W^T (W is [N, K])
-        for (uint idx = tid; idx < 16 * 32; idx += 128) {
-            uint r = idx >> 5; // k offset 0..15
-            uint c = idx & 31; // n offset 0..31
-            int32_t gn = bn + int32_t(c);
-            int32_t gk = k0 + int32_t(r);
-            float v = 0.0f;
-            if (gn < p.N && gk < p.K) {
-                size_t widx = (size_t)gn * p.K + gk;
-                v = p.w_is_bf16 ? float(Wbf[widx]) : Wf[widx];
+        // Load 32x16 tile of W[N, K] coalesced along K, transpose into Bs[16][33]
+        if (p.w_is_bf16) {
+            for (uint idx = tid; idx < 32 * 16; idx += 128) {
+                uint n_loc = idx >> 4;
+                uint k_loc = idx & 15;
+                int32_t gn = bn + int32_t(n_loc);
+                int32_t gk = k0 + int32_t(k_loc);
+                Bs[k_loc][n_loc] = (gn < p.N && gk < p.K) ? float(Wbf[(size_t)gn * p.K + gk]) : 0.0f;
             }
-            Bs[r][c] = v;
+        } else {
+            for (uint idx = tid; idx < 32 * 16; idx += 128) {
+                uint n_loc = idx >> 4;
+                uint k_loc = idx & 15;
+                int32_t gn = bn + int32_t(n_loc);
+                int32_t gk = k0 + int32_t(k_loc);
+                Bs[k_loc][n_loc] = (gn < p.N && gk < p.K) ? Wf[(size_t)gn * p.K + gk] : 0.0f;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint kk = 0; kk < 16; kk += 8) {
             simdgroup_float8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &As[sg_r + 0][kk], 16);
-            simdgroup_load(a1, &As[sg_r + 8][kk], 16);
-            simdgroup_load(b0, &Bs[kk][sg_c + 0], 32);
-            simdgroup_load(b1, &Bs[kk][sg_c + 8], 32);
+            simdgroup_load(a0, &As[sg_r + 0][kk], 17);
+            simdgroup_load(a1, &As[sg_r + 8][kk], 17);
+            simdgroup_load(b0, &Bs[kk][sg_c + 0], 33);
+            simdgroup_load(b1, &Bs[kk][sg_c + 8], 33);
             simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
             simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
             simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
@@ -103,10 +108,10 @@ kernel void mm_gemm_tiled(
     }
 
     // Store via shared memory for clean bounds + bias + residual handling
-    threadgroup float Cs[32][32];
+    threadgroup float Cs[32][33];
     for (uint i = 0; i < 2; ++i)
         for (uint j = 0; j < 2; ++j)
-            simdgroup_store(acc[i][j], &Cs[sg_r + i * 8][sg_c + j * 8], 32);
+            simdgroup_store(acc[i][j], &Cs[sg_r + i * 8][sg_c + j * 8], 33);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device const bfloat* Bbf = (device const bfloat*)Braw;
@@ -154,26 +159,32 @@ kernel void mm_layernorm(
 
     float sum = 0.0f;
     for (int32_t i = int32_t(tid); i < p.D; i += int32_t(tgs)) sum += xr[i];
-    threadgroup float red[256];
-    red[tid] = sum;
+    const uint n_sg = (tgs + 31u) >> 5u;
+    threadgroup float red[8];
+    float sg_val = simd_sum(sum);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sg_val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = tgs >> 1; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float tot = simd_sum((tid < n_sg) ? red[tid] : 0.0f);
+        if (tid == 0u) red[0] = tot;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = red[0] / float(p.D);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float var = 0.0f;
     for (int32_t i = int32_t(tid); i < p.D; i += int32_t(tgs)) {
         float d = xr[i] - mean;
         var += d * d;
     }
-    red[tid] = var;
+    sg_val = simd_sum(var);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sg_val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = tgs >> 1; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float tot = simd_sum((tid < n_sg) ? red[tid] : 0.0f);
+        if (tid == 0u) red[0] = tot;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_std = rsqrt(red[0] / float(p.D) + p.eps);
 
     device const bfloat* Wbf = (device const bfloat*)Wraw;
@@ -203,13 +214,16 @@ kernel void mm_rmsnorm(
 
     float sq = 0.0f;
     for (int32_t i = int32_t(tid); i < p.D; i += int32_t(tgs)) sq += xr[i] * xr[i];
-    threadgroup float red[256];
-    red[tid] = sq;
+    const uint n_sg = (tgs + 31u) >> 5u;
+    threadgroup float red[8];
+    float sg_sq = simd_sum(sq);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sg_sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = tgs >> 1; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float tot = simd_sum((tid < n_sg) ? red[tid] : 0.0f);
+        if (tid == 0u) red[0] = tot;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_rms = rsqrt(red[0] / float(p.D) + p.eps);
 
     device const bfloat* Wbf = (device const bfloat*)Wraw;

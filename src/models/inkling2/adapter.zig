@@ -12,7 +12,7 @@ const inkling2_preprocess = @import("../../vision/inkling2_preprocess.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
-const gpu_lock = @import("../../gpu_lock.zig");
+const vis_mixin = @import("../common/vision_adapter_mixin.zig");
 const native_runner_mod = @import("native_runner.zig");
 
 const posix = @cImport(@cInclude("unistd.h"));
@@ -51,14 +51,7 @@ fn hasVisionTower(allocator: std.mem.Allocator, model_path: []const u8) !bool {
     return false;
 }
 
-const Inkling2VisionExtra = struct {
-    vit: ?*inkling2_vit_native.Inkling2VitNative = null,
-
-    pub fn deinit(self: *Inkling2VisionExtra) void {
-        if (self.vit) |v| v.deinit();
-        self.vit = null;
-    }
-};
+const Inkling2VisionExtra = vis_mixin.VisionExtra(inkling2_vit_native.Inkling2VitNative);
 
 fn configureSpeculativeHook(
     raw_runner: *anyopaque,
@@ -110,12 +103,6 @@ fn configureSpeculativeHook(
     return true;
 }
 
-fn configureKvQuantHook(raw_runner: *anyopaque, bits: u8, group_size: usize) void {
-    _ = group_size;
-    const runner: *native_runner_mod.Inkling2NativeRunner = @ptrCast(@alignCast(raw_runner));
-    runner.configureKvQuant(bits);
-}
-
 const Inkling2Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Inkling2NativeRunner,
     Inkling2VisionExtra,
@@ -124,12 +111,11 @@ const Inkling2Adapter = native_adapter.NativeModelAdapter(
         .stop_tokens = &inkling2_stop_tokens,
         .stop_protocol = inkling2_stop_protocol,
         .configure_speculative_with_path = &configureSpeculativeHook,
-        .configure_kv_quant = &configureKvQuantHook,
     },
 );
 
 fn ensureVitLocked(self: *Inkling2Adapter) !*inkling2_vit_native.Inkling2VitNative {
-    if (self.extra.vit) |v| return v;
+    if (self.extra.encoder) |v| return v;
     var idx = try native_st.buildIndex(self.allocator, self.model_path);
     defer idx.deinit();
     var pool = native_st.FdPool.init(self.allocator);
@@ -141,7 +127,7 @@ fn ensureVitLocked(self: *Inkling2Adapter) !*inkling2_vit_native.Inkling2VitNati
         &pool,
         self.runner.cfg.vision,
     );
-    self.extra.vit = vit;
+    self.extra.encoder = vit;
     return vit;
 }
 
@@ -159,12 +145,9 @@ fn visionProcessNative(raw: *anyopaque, image: generation.VisionImage) anyerror!
     self.lock();
     defer self.unlock();
     const vit = try ensureVitLocked(self);
-    const file_bytes: ?[]u8 = switch (image) {
-        .path => |path| try inkling2_preprocess.readFileBytes(self.allocator, path),
-        .bytes => null,
-    };
-    defer if (file_bytes) |b| self.allocator.free(b);
-    const bytes = file_bytes orelse image.bytes;
+    var img = try vis_mixin.loadImageBytes(self.allocator, image);
+    defer img.deinit(self.allocator);
+    const bytes = img.slice;
     var pp = try inkling2_preprocess.preprocessImageBytesCpu(self.allocator, bytes);
     defer pp.deinit(self.allocator);
     const merge: usize = @intCast(self.runner.cfg.vision.adapter_merge_size);
@@ -180,24 +163,12 @@ fn visionProcessNative(raw: *anyopaque, image: generation.VisionImage) anyerror!
 
 fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!HostTensor {
     const self: *Inkling2Adapter = @ptrCast(@alignCast(raw));
-    // Lock ordering: acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
-    const vis_f32: []f32 = blk_vis: {
-        gpu_lock.lock();
-        defer gpu_lock.unlock();
-        break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
-    };
-    defer self.allocator.free(vis_f32);
-
-    const vocab: usize = @intCast(self.runner.cfg.unpadded_vocab_size);
-    const logits_f32 = try self.allocator.alloc(f32, vocab);
-    defer self.allocator.free(logits_f32);
-    {
-        self.lock();
-        defer self.unlock();
-        try self.runner.reset();
-        _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
-    }
-    return HostTensor.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
+    return vis_mixin.visionPrefillWith(self, ids, vision, @intCast(self.runner.cfg.unpadded_vocab_size), struct {
+        fn fwd(a: *Inkling2Adapter, toks: []const u32, vis_f32: []const f32, _: generation.VisionData, logits_f32: []f32) !void {
+            try a.runner.reset();
+            _ = try a.runner.forwardTokensWithVision(toks, a.runner.cfg.image_token_id, vis_f32, logits_f32);
+        }
+    }.fwd);
 }
 
 pub fn load(

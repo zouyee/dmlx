@@ -17,6 +17,7 @@ const st_mod = @import("../../native_loader/safetensors.zig");
 const loader_mod = @import("loader.zig");
 const ple_mod = @import("ple.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -322,21 +323,8 @@ pub const Qwen4NativeWeights = struct {
     ) !Qwen4NativeWeights {
         const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
         defer allocator.free(cfg_path);
-        const cfg_path_z = try allocator.dupeZ(u8, cfg_path);
-        defer allocator.free(cfg_path_z);
-        const fd = std.c.open(cfg_path_z.ptr, .{});
-        if (fd < 0) return error.FileNotFound;
-        defer _ = std.c.close(fd);
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.StatFailed;
-        const cfg_bytes = try allocator.alloc(u8, @intCast(st.size));
+        const cfg_bytes = try nw.readFileAlloc(allocator, cfg_path);
         defer allocator.free(cfg_bytes);
-        var read_n: usize = 0;
-        while (read_n < cfg_bytes.len) {
-            const n = std.c.pread(fd, cfg_bytes.ptr + read_n, cfg_bytes.len - read_n, @intCast(read_n));
-            if (n <= 0) return error.ReadFailed;
-            read_n += @intCast(n);
-        }
         var cfg = try loader_mod.parseQwen4Config(allocator, cfg_bytes);
         errdefer cfg.deinit();
 
@@ -392,7 +380,6 @@ pub const Qwen4NativeWeights = struct {
             }
         }
 
-        // Parallel 4-thread layer loading (bounds transient switch_mlp concat peak on 48 GB Macs).
         const WorkerCtx = struct {
             allocator: std.mem.Allocator,
             rt: *MetalRuntime,
@@ -400,102 +387,42 @@ pub const Qwen4NativeWeights = struct {
             pool: *FdPool,
             cfg: *const Qwen4Config,
             pfx: []const u8,
-            n_layers: usize,
             layers: []NativeLayer,
             layer_ready: []bool,
             full_idx_map: *const [64]?usize,
             qsa_knorm_f32: *[16][128]f32,
-            next_layer: std.atomic.Value(usize),
-            failed: std.atomic.Value(bool),
 
-            fn run(wctx: *@This()) void {
-                while (!wctx.failed.load(.acquire)) {
-                    const li = wctx.next_layer.fetchAdd(1, .monotonic);
-                    if (li >= wctx.n_layers) break;
-                    const l_u32: u32 = @intCast(li);
-                    var nb: [256]u8 = undefined;
-
-                    var attn_hc = loadHc(wctx.rt, wctx.idx, wctx.pool, wctx.pfx, std.fmt.bufPrint(&nb, "model.layers.{d}.attn_hyper_connection", .{l_u32}) catch {
-                        wctx.failed.store(true, .release);
-                        return;
-                    }, true) catch {
-                        wctx.failed.store(true, .release);
-                        return;
-                    };
-                    var mlp_hc = loadHc(wctx.rt, wctx.idx, wctx.pool, wctx.pfx, std.fmt.bufPrint(&nb, "model.layers.{d}.mlp_hyper_connection", .{l_u32}) catch {
-                        attn_hc.deinit(wctx.rt);
-                        wctx.failed.store(true, .release);
-                        return;
-                    }, true) catch {
-                        attn_hc.deinit(wctx.rt);
-                        wctx.failed.store(true, .release);
-                        return;
-                    };
-
-                    var mixer: NativeMixer = if (wctx.cfg.isFullAttention(l_u32)) blk_full: {
-                        const kn_ptr: ?*[128]f32 = if (li < 64) (if (wctx.full_idx_map[li]) |fi| &wctx.qsa_knorm_f32[fi] else null) else null;
-                        const fa = loadFullAttn(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.cfg, wctx.pfx, l_u32, kn_ptr) catch {
-                            mlp_hc.deinit(wctx.rt);
-                            attn_hc.deinit(wctx.rt);
-                            wctx.failed.store(true, .release);
-                            return;
-                        };
-                        break :blk_full .{ .full = fa };
-                    } else blk_gdn: {
-                        const gdn = loadGdn(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.cfg, wctx.pfx, l_u32) catch {
-                            mlp_hc.deinit(wctx.rt);
-                            attn_hc.deinit(wctx.rt);
-                            wctx.failed.store(true, .release);
-                            return;
-                        };
-                        break :blk_gdn .{ .linear = gdn };
-                    };
-
-                    const moe = loadMoE(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.pfx, l_u32) catch {
-                        mixer.deinit(wctx.rt);
-                        mlp_hc.deinit(wctx.rt);
-                        attn_hc.deinit(wctx.rt);
-                        wctx.failed.store(true, .release);
-                        return;
-                    };
-
-                    wctx.layers[li] = .{
-                        .attn_hc = attn_hc,
-                        .mlp_hc = mlp_hc,
-                        .mixer = mixer,
-                        .moe = moe,
-                    };
-                    wctx.layer_ready[li] = true;
-                }
+            fn loadOne(wctx: *const @This(), li: usize) !void {
+                const l_u32: u32 = @intCast(li);
+                var nb: [256]u8 = undefined;
+                var attn_hc = try loadHc(wctx.rt, wctx.idx, wctx.pool, wctx.pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.attn_hyper_connection", .{l_u32}), true);
+                errdefer attn_hc.deinit(wctx.rt);
+                var mlp_hc = try loadHc(wctx.rt, wctx.idx, wctx.pool, wctx.pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp_hyper_connection", .{l_u32}), true);
+                errdefer mlp_hc.deinit(wctx.rt);
+                var mixer: NativeMixer = if (wctx.cfg.isFullAttention(l_u32)) blk_full: {
+                    const kn_ptr: ?*[128]f32 = if (li < 64) (if (wctx.full_idx_map[li]) |fi| &wctx.qsa_knorm_f32[fi] else null) else null;
+                    break :blk_full .{ .full = try loadFullAttn(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.cfg, wctx.pfx, l_u32, kn_ptr) };
+                } else .{ .linear = try loadGdn(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.cfg, wctx.pfx, l_u32) };
+                errdefer mixer.deinit(wctx.rt);
+                const moe = try loadMoE(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.pfx, l_u32);
+                wctx.layers[li] = .{ .attn_hc = attn_hc, .mlp_hc = mlp_hc, .mixer = mixer, .moe = moe };
+                wctx.layer_ready[li] = true;
             }
         };
 
-        var wctx = WorkerCtx{
+        const wctx = WorkerCtx{
             .allocator = allocator,
             .rt = rt,
             .idx = &idx,
             .pool = &pool,
             .cfg = &cfg,
             .pfx = pfx,
-            .n_layers = n_layers,
             .layers = layers,
             .layer_ready = layer_ready,
             .full_idx_map = &full_idx_map,
             .qsa_knorm_f32 = &qsa_knorm_f32,
-            .next_layer = std.atomic.Value(usize).init(0),
-            .failed = std.atomic.Value(bool).init(false),
         };
-
-        const n_workers: usize = @min(@as(usize, 4), n_layers);
-        var threads: [4]?std.Thread = .{ null, null, null, null };
-        for (1..n_workers) |wi| {
-            threads[wi] = std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx}) catch null;
-        }
-        WorkerCtx.run(&wctx);
-        for (1..n_workers) |wi| {
-            if (threads[wi]) |t| t.join();
-        }
-        if (wctx.failed.load(.acquire)) return error.NativeLayerLoadFailed;
+        try parallel_load.parallelFor(n_layers, 4, &wctx, WorkerCtx.loadOne);
 
         rt.residencyCommit();
 
@@ -516,36 +443,21 @@ pub const Qwen4NativeWeights = struct {
 
 fn loadBuf(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8, resident: bool) !Buf {
     _ = resident;
-    const info = idx.get(name) orelse return error.TensorNotFound;
-    // Weight buffers are wrapped and bound by qwen4_verify.m; keep residency registration
-    // on the bound MTLBuffer object only so IOGPU does not double-count wired memory.
-    var buf = try rt.allocBuf(@intCast(info.data_len), false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, buf.bytes());
-    return buf;
+    return nw.loadRawBuf(rt, idx, pool, name) catch |err|
+        if (err == error.MissingTensor) error.TensorNotFound else err;
 }
 
 fn loadQ4(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, pfx: []const u8, base: []const u8, resident: bool) !NativeQ4 {
-    var wb: [256]u8 = undefined;
+    _ = resident;
     var sb: [256]u8 = undefined;
-    var bb: [256]u8 = undefined;
-    const wn = try std.fmt.bufPrint(&wb, "{s}{s}.weight", .{ pfx, base });
-    const sn = try std.fmt.bufPrint(&sb, "{s}{s}.scales", .{ pfx, base });
-    const bn = try std.fmt.bufPrint(&bb, "{s}{s}.biases", .{ pfx, base });
-
-    const winfo = idx.get(wn) orelse return error.TensorNotFound;
+    var wb: [256]u8 = undefined;
+    const stem = try std.fmt.bufPrint(&sb, "{s}{s}", .{ pfx, base });
+    const winfo = idx.get(try std.fmt.bufPrint(&wb, "{s}.weight", .{stem})) orelse return error.TensorNotFound;
     if (winfo.shape.len < 2) return error.InvalidWeightShape;
     const n: i32 = @intCast(winfo.shape[winfo.shape.len - 2]);
     const k: i32 = @intCast(winfo.shape[winfo.shape.len - 1] * 8);
-
-    var w = try loadBuf(rt, idx, pool, wn, resident);
-    errdefer rt.freeBuf(&w);
-    var s = try loadBuf(rt, idx, pool, sn, resident);
-    errdefer rt.freeBuf(&s);
-    var b = try loadBuf(rt, idx, pool, bn, resident);
-    errdefer rt.freeBuf(&b);
-
-    return .{ .w = w, .scales = s, .biases = b, .k = k, .n = n };
+    return nw.loadRawQ4(NativeQ4, rt, idx, pool, stem, k, n) catch |err|
+        if (err == error.MissingTensor) error.TensorNotFound else err;
 }
 
 fn loadQ4ConcatAxis0(

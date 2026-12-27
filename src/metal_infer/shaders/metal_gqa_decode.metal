@@ -1,6 +1,3 @@
-#include <metal_stdlib>
-using namespace metal;
-
 struct DmlxGqaDecodeParams {
     uint kv_len;
     uint kv_cap;
@@ -11,20 +8,6 @@ struct DmlxGqaDecodeParams {
     uint _pad1;
     uint _pad2;
 };
-
-static inline void dmlx_gqa_wht128_tg(threadgroup float* x, uint tid) {
-    constexpr float INV_SQRT128 = 0.08838834764831845f;
-    for (uint s = 1u; s < 128u; s <<= 1u) {
-        const uint p = tid ^ s;
-        const float a = x[tid];
-        const float b = x[p];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        x[tid] = (tid < p) ? (a + b) : (b - a);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    x[tid] *= INV_SQRT128;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
 
 // ---------------------------------------------------------------------------
 // 1. BF16 KV FlashDecoding Split-K (head_dim = 128, gqa_group in 1..8)
@@ -246,7 +229,7 @@ kernel void dmlx_gqa_decode_q8_combine_hd128(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    dmlx_gqa_wht128_tg(out_buf, tid);
+    dmlx_wht128_tg(out_buf, tid);
     attn_out[qh * 128u + tid] = bfloat(out_buf[tid]);
 }
 

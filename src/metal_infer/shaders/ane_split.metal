@@ -25,6 +25,14 @@ struct PackParams {
 
 static inline float bf(ushort v) { return as_type<float>(uint(v) << 16); }
 static inline float rd16(ushort v, uint f16) { return f16 ? float(as_type<half>(v)) : bf(v); }
+static inline float tg_max256(float v, threadgroup float *red, uint tid) {
+    float sm = simd_max(v);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m0 = max(max(red[0], red[1]), max(red[2], red[3]));
+    const float m1 = max(max(red[4], red[5]), max(red[6], red[7]));
+    return max(m0, m1);
+}
 
 constant bool RQ_ROT [[function_constant(0)]];
 
@@ -46,7 +54,7 @@ kernel void requant(
     uint tid [[thread_position_in_threadgroup]]
 ) {
     threadgroup float blk[512];
-    threadgroup float red[256];
+    threadgroup float red[8];
     const uint src = row + p.row_off;
     device const uint *wr = wq + (size_t)src * p.wq_stride;
     const size_t sb = (size_t)src * p.sb_stride;
@@ -86,13 +94,7 @@ kernel void requant(
             peak = max(peak, max(fabs(vals[2 * b]), fabs(vals[2 * b + 1])));
         }
     }
-    red[tid] = peak;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    peak = max(red[0], 1e-30f);
+    peak = max(tg_max256(peak, red, tid), 1e-30f);
     const float inv = 127.0f / peak;
     if (!RQ_ROT) {
         const uint nb256 = p.cols / 256u;
@@ -222,7 +224,7 @@ kernel void pack(
     uint t [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
 ) {
-    threadgroup float red[256];
+    threadgroup float red[8];
     float v[40];
     float peak = 0.0f;
     const bool live = t < p.valid;
@@ -231,13 +233,7 @@ kernel void pack(
         v[j] = live ? rd16(x[(size_t)t * p.hidden + tid + 256u * j], p.in_is_f16) : 0.0f;
         peak = max(peak, fabs(v[j]));
     }
-    red[tid] = peak;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    peak = red[0];
+    peak = tg_max256(peak, red, tid);
     const float inv = peak > 0.0f ? 127.0f / peak : 0.0f;
     for (uint j = 0; j < j_count; ++j) {
         uint c = tid + 256u * j;
@@ -257,21 +253,15 @@ kernel void pack_scale(
     uint t [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
 ) {
-    threadgroup float red[256];
+    threadgroup float red[8];
     float peak = 0.0f;
     if (t < p.valid) {
         const uint j_count = p.hidden / 256u;
         device const ushort *xr = x + (size_t)t * p.hidden;
         for (uint j = 0; j < j_count; ++j) peak = max(peak, fabs(rd16(xr[tid + 256u * j], p.in_is_f16)));
     }
-    red[tid] = peak;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    const float pk = tg_max256(peak, red, tid);
     if (tid == 0) {
-        const float pk = red[0];
         tx[t] = half(pk * (128.0f / 127.0f));
         inv_out[t] = pk > 0.0f ? 127.0f / pk : 0.0f;
     }

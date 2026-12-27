@@ -253,19 +253,24 @@ fn createGemmImpl(
         .{ .field = "pso_geglu_q4_g64_u4_m16_wk6_bf16", .kernel = "dmlx_geglu_q4_g64_u4_m16_wk6_bf16" },
         .{ .field = "pso_bf16", .kernel = "dmlx_prefill_gemm_bf16" },
         .{ .field = "pso_gather_q4_g64", .kernel = "dmlx_prefill_gather_qmm_q4_g64" },
-        .{ .field = "pso_q4_gs32_u4_m8_f16", .kernel = "dmlx_qmm_q4_gs32_u4_m8_f16", .required = false },
-        .{ .field = "pso_q4_gs32_u4_m8_bf16", .kernel = "dmlx_qmm_q4_gs32_u4_m8_bf16", .required = false },
-        .{ .field = "pso_q4_gs32_u4_m16_f16", .kernel = "dmlx_qmm_q4_gs32_u4_m16_f16", .required = false },
-        .{ .field = "pso_q4_gs32_u4_m16_bf16", .kernel = "dmlx_qmm_q4_gs32_u4_m16_bf16", .required = false },
-        .{ .field = "pso_q4_gs128_u4_m8_f16", .kernel = "dmlx_qmm_q4_gs128_u4_m8_f16", .required = false },
-        .{ .field = "pso_q4_gs128_u4_m8_bf16", .kernel = "dmlx_qmm_q4_gs128_u4_m8_bf16", .required = false },
-        .{ .field = "pso_q4_gs128_u4_m16_f16", .kernel = "dmlx_qmm_q4_gs128_u4_m16_f16", .required = false },
-        .{ .field = "pso_q4_gs128_u4_m16_bf16", .kernel = "dmlx_qmm_q4_gs128_u4_m16_bf16", .required = false },
     };
     if (!vc.loadPsoTable(raw_dev, lib, g, &base_psos, "metal_prefill_gemm")) {
         g.deinit();
         std.heap.c_allocator.destroy(g);
         return null;
+    }
+    if (@import("builtin").is_test) {
+        const gs_psos = [_]vc.PsoSpec{
+            .{ .field = "pso_q4_gs32_u4_m8_f16", .kernel = "dmlx_qmm_q4_gs32_u4_m8_f16", .required = false },
+            .{ .field = "pso_q4_gs32_u4_m8_bf16", .kernel = "dmlx_qmm_q4_gs32_u4_m8_bf16", .required = false },
+            .{ .field = "pso_q4_gs32_u4_m16_f16", .kernel = "dmlx_qmm_q4_gs32_u4_m16_f16", .required = false },
+            .{ .field = "pso_q4_gs32_u4_m16_bf16", .kernel = "dmlx_qmm_q4_gs32_u4_m16_bf16", .required = false },
+            .{ .field = "pso_q4_gs128_u4_m8_f16", .kernel = "dmlx_qmm_q4_gs128_u4_m8_f16", .required = false },
+            .{ .field = "pso_q4_gs128_u4_m8_bf16", .kernel = "dmlx_qmm_q4_gs128_u4_m8_bf16", .required = false },
+            .{ .field = "pso_q4_gs128_u4_m16_f16", .kernel = "dmlx_qmm_q4_gs128_u4_m16_f16", .required = false },
+            .{ .field = "pso_q4_gs128_u4_m16_bf16", .kernel = "dmlx_qmm_q4_gs128_u4_m16_bf16", .required = false },
+        };
+        _ = vc.loadPsoTable(raw_dev, lib, g, &gs_psos, "metal_prefill_gemm");
     }
 
     if (runtime_config.metalMppEnabled() and shim.supportsMetal4()) {
@@ -580,6 +585,30 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
     const f16_in = input_is_f16 != 0;
     const use_wk6 = (K % 768 == 0) and (K % 1024 != 0);
 
+    const TilePlan = struct {
+        pso: ?*anyopaque = null,
+        tg: u32 = 128,
+        bm: u32 = 64,
+        bn: u32 = 64,
+        allow_x_pad: bool = false,
+        w_byte_off: usize,
+        s_byte_off: usize,
+        b_byte_off: usize,
+        y_byte_off: usize,
+        row_off: u32,
+        col_off: u32,
+        out_f32: i32,
+    };
+    var plan = TilePlan{
+        .w_byte_off = w_off,
+        .s_byte_off = s_off,
+        .b_byte_off = b_off,
+        .y_byte_off = y_off,
+        .row_off = w_row_off,
+        .col_off = y_col_off,
+        .out_f32 = out_is_f32,
+    };
+
     if (M <= 8) {
         const use_u4 = (K & 127) == 0;
         const pso = if (use_u4)
@@ -587,32 +616,10 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
         else
             (if (f16_in) g.pso_q4_g64_ds_m8_f16 else g.pso_q4_g64_ds_m8_bf16);
         if (pso != null) {
-            return encodeQ4G64PsoStrided(
-                pso,
-                if (use_u4 and use_wk6) 192 else 256,
-                8,
-                if (use_u4) 16 else 32,
-                false,
-                mtl_compute_enc,
-                x_buf,
-                x_off,
-                w_buf,
-                w_off,
-                s_buf,
-                s_off,
-                b_buf,
-                b_off,
-                y_buf,
-                y_off,
-                M,
-                N,
-                K,
-                w_k_stride,
-                eff_stride,
-                w_row_off,
-                y_col_off,
-                out_is_f32,
-            );
+            plan.pso = pso;
+            plan.tg = if (use_u4 and use_wk6) 192 else 256;
+            plan.bm = 8;
+            plan.bn = if (use_u4) 16 else 32;
         }
     } else if (M <= 16 or (f16_in and M <= 96 and K > 4096 and (K & 127) == 0)) {
         // Metal 4 MPP Split-K (SK in {2, 4}) for K > 4096 when base TG grid under-utilizes GPU cores.
@@ -668,267 +675,135 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
             }
         }
         if (M <= 16 and N >= 2048 and K <= 4096 and sg1MppEnabled()) {
-            const mpp_pso = if (f16_in) g.pso_q4_g64_f16_mpp_m16 else g.pso_q4_g64_bf16_mpp_m16;
-            if (mpp_pso != null) {
-                return encodeQ4G64PsoStrided(
-                    mpp_pso,
-                    64,
-                    16,
-                    64,
-                    true,
-                    mtl_compute_enc,
-                    x_buf,
-                    x_off,
-                    w_buf,
-                    w_off,
-                    s_buf,
-                    s_off,
-                    b_buf,
-                    b_off,
-                    y_buf,
-                    y_off,
-                    M,
-                    N,
-                    K,
-                    w_k_stride,
-                    eff_stride,
-                    w_row_off,
-                    y_col_off,
-                    out_is_f32,
-                );
+            if (if (f16_in) g.pso_q4_g64_f16_mpp_m16 else g.pso_q4_g64_bf16_mpp_m16) |mpp_pso| {
+                plan.pso = mpp_pso;
+                plan.tg = 64;
+                plan.bm = 16;
+                plan.bn = 64;
+                plan.allow_x_pad = true;
             }
         }
-        const use_u4 = (K & 127) == 0;
-        const pso = if (use_u4)
-            (if (use_wk6) (if (f16_in) g.pso_q4_g64_u4_m16_wk6_f16 else g.pso_q4_g64_u4_m16_wk6_bf16) else (if (f16_in) g.pso_q4_g64_u4_m16_f16 else g.pso_q4_g64_u4_m16_bf16))
-        else
-            (if (f16_in) g.pso_q4_g64_ds_m16_f16 else g.pso_q4_g64_ds_m16_bf16);
-        if (pso != null) {
-            return encodeQ4G64PsoStrided(
-                pso,
-                if (use_u4 and use_wk6) 192 else 256,
-                16,
-                if (use_u4) 8 else 32,
-                false,
-                mtl_compute_enc,
-                x_buf,
-                x_off,
-                w_buf,
-                w_off,
-                s_buf,
-                s_off,
-                b_buf,
-                b_off,
-                y_buf,
-                y_off,
-                M,
-                N,
-                K,
-                w_k_stride,
-                eff_stride,
-                w_row_off,
-                y_col_off,
-                out_is_f32,
-            );
+        if (plan.pso == null) {
+            const use_u4 = (K & 127) == 0;
+            const pso = if (use_u4)
+                (if (use_wk6) (if (f16_in) g.pso_q4_g64_u4_m16_wk6_f16 else g.pso_q4_g64_u4_m16_wk6_bf16) else (if (f16_in) g.pso_q4_g64_u4_m16_f16 else g.pso_q4_g64_u4_m16_bf16))
+            else
+                (if (f16_in) g.pso_q4_g64_ds_m16_f16 else g.pso_q4_g64_ds_m16_bf16);
+            if (pso != null) {
+                plan.pso = pso;
+                plan.tg = if (use_u4 and use_wk6) 192 else 256;
+                plan.bm = 16;
+                plan.bn = if (use_u4) 8 else 32;
+            }
         }
     }
 
     const max_i32: u64 = @intCast(std.math.maxInt(i32));
     const idx_ok = (@as(u64, M) * @as(u64, K) <= max_i32) and (@as(u64, M) * @as(u64, eff_stride) <= max_i32);
-    if (sg1MppEnabled() and idx_ok) {
+    if (plan.pso == null and sg1MppEnabled() and idx_ok) {
         const force_bm = forcePrefillBm();
         if (f16_in and M >= 49 and M <= 64 and K <= 4096 and x_buf != null and force_bm == 0) {
             const pad_m: usize = ((@as(usize, M) + 63) / 64) * 64;
             if (g.pso_q4_g64_sg2_64x32_f16 != null and shim.c_api.dmlx_mtl_buf_length(x_buf) >= x_off + pad_m * @as(usize, K) * 2) {
-                return encodeQ4G64PsoStrided(
-                    g.pso_q4_g64_sg2_64x32_f16,
-                    64,
-                    64,
-                    32,
-                    true,
-                    mtl_compute_enc,
-                    x_buf,
-                    x_off,
-                    w_buf,
-                    w_off,
-                    s_buf,
-                    s_off,
-                    b_buf,
-                    b_off,
-                    y_buf,
-                    y_off,
-                    M,
-                    N,
-                    K,
-                    w_k_stride,
-                    eff_stride,
-                    w_row_off,
-                    y_col_off,
-                    out_is_f32,
-                );
+                plan.pso = g.pso_q4_g64_sg2_64x32_f16;
+                plan.tg = 64;
+                plan.bm = 64;
+                plan.bn = 32;
+                plan.allow_x_pad = true;
             }
         }
-        if (!f16_in and out_is_f32 == 0 and M >= 33 and M <= 127 and x_buf != null and force_bm == 0) {
+        if (plan.pso == null and !f16_in and out_is_f32 == 0 and M >= 33 and M <= 127 and x_buf != null and force_bm == 0) {
             const sg2_bm: u32 = if (M <= 48) 48 else 64;
             const sg2_pso = if (M <= 48) g.pso_q4_g64_sg2_48x32_bf16 else g.pso_q4_g64_sg2_64x32_bf16;
             const pad_m: usize = ((@as(usize, M) + sg2_bm - 1) / sg2_bm) * sg2_bm;
             if (sg2_pso != null and shim.c_api.dmlx_mtl_buf_length(x_buf) >= x_off + pad_m * @as(usize, K) * 2) {
-                return encodeQ4G64PsoStrided(
-                    sg2_pso,
-                    64,
-                    sg2_bm,
-                    32,
-                    true,
-                    mtl_compute_enc,
-                    x_buf,
-                    x_off,
-                    w_buf,
-                    w_off,
-                    s_buf,
-                    s_off,
-                    b_buf,
-                    b_off,
-                    y_buf,
-                    y_off,
-                    M,
-                    N,
-                    K,
-                    w_k_stride,
-                    eff_stride,
-                    w_row_off,
-                    y_col_off,
-                    0,
-                );
+                plan.pso = sg2_pso;
+                plan.tg = 64;
+                plan.bm = sg2_bm;
+                plan.bn = 32;
+                plan.allow_x_pad = true;
+                plan.out_f32 = 0;
             }
         }
         const sg4_min_m: u32 = if (f16_in) 65 else 128;
-        if (M >= sg4_min_m and force_bm != 32 and force_bm != 48) {
-            const sg4_pso = if (f16_in) g.pso_q4_g64_sg4_64x64_f16 else g.pso_q4_g64_sg4_64x64_bf16;
-            if (sg4_pso != null) {
-                return encodeQ4G64PsoStrided(
-                    sg4_pso,
-                    128,
-                    64,
-                    64,
-                    true,
-                    mtl_compute_enc,
-                    x_buf,
-                    x_off,
-                    w_buf,
-                    w_off,
-                    s_buf,
-                    s_off,
-                    b_buf,
-                    b_off,
-                    y_buf,
-                    y_off,
-                    M,
-                    N,
-                    K,
-                    w_k_stride,
-                    eff_stride,
-                    w_row_off,
-                    y_col_off,
-                    out_is_f32,
-                );
+        if (plan.pso == null and M >= sg4_min_m and force_bm != 32 and force_bm != 48) {
+            if (if (f16_in) g.pso_q4_g64_sg4_64x64_f16 else g.pso_q4_g64_sg4_64x64_bf16) |sg4_pso| {
+                plan.pso = sg4_pso;
+                plan.tg = 128;
+                plan.bm = 64;
+                plan.bn = 64;
+                plan.allow_x_pad = true;
             }
         }
-        const bm: u32 = if (M <= 32 or force_bm == 32) 32 else 48;
-        const pso = if (bm == 32)
-            (if (f16_in) g.pso_q4_g64_f16_mpp_m32 else g.pso_q4_g64_bf16_mpp_m32)
-        else
-            (if (f16_in) g.pso_q4_g64_f16_mpp_m48 else g.pso_q4_g64_bf16_mpp_m48);
-        if (pso != null) {
-            return encodeQ4G64PsoStrided(
-                pso,
-                64,
-                bm,
-                64,
-                true,
-                mtl_compute_enc,
-                x_buf,
-                x_off,
-                w_buf,
-                w_off,
-                s_buf,
-                s_off,
-                b_buf,
-                b_off,
-                y_buf,
-                y_off,
-                M,
-                N,
-                K,
-                w_k_stride,
-                eff_stride,
-                w_row_off,
-                y_col_off,
-                out_is_f32,
-            );
+        if (plan.pso == null) {
+            const bm: u32 = if (M <= 32 or force_bm == 32) 32 else 48;
+            const pso = if (bm == 32)
+                (if (f16_in) g.pso_q4_g64_f16_mpp_m32 else g.pso_q4_g64_bf16_mpp_m32)
+            else
+                (if (f16_in) g.pso_q4_g64_f16_mpp_m48 else g.pso_q4_g64_bf16_mpp_m48);
+            if (pso != null) {
+                plan.pso = pso;
+                plan.tg = 64;
+                plan.bm = bm;
+                plan.bn = 64;
+                plan.allow_x_pad = true;
+            }
         }
     }
 
-    if (M <= 32) {
-        const ds_pso = if (f16_in) g.pso_q4_g64_ds_m16_f16 else g.pso_q4_g64_ds_m16_bf16;
-        if (ds_pso != null) {
-            return encodeQ4G64PsoStrided(
-                ds_pso,
-                256,
-                16,
-                32,
-                false,
-                mtl_compute_enc,
-                x_buf,
-                x_off,
-                w_buf,
-                w_off,
-                s_buf,
-                s_off,
-                b_buf,
-                b_off,
-                y_buf,
-                y_off,
-                M,
-                N,
-                K,
-                w_k_stride,
-                eff_stride,
-                w_row_off,
-                y_col_off,
-                out_is_f32,
-            );
+    if (plan.pso == null and M <= 32) {
+        if (if (f16_in) g.pso_q4_g64_ds_m16_f16 else g.pso_q4_g64_ds_m16_bf16) |ds_pso| {
+            plan.pso = ds_pso;
+            plan.tg = 256;
+            plan.bm = 16;
+            plan.bn = 32;
         }
     }
 
-    const w_byte_off = w_off + @as(usize, w_row_off) * @as(usize, eff_wk >> 3) * @sizeOf(u32);
-    const sb_byte_off = @as(usize, w_row_off) * @as(usize, eff_wk >> 6) * @sizeOf(u16);
-    const y_elem_bytes: usize = if (out_is_f32 != 0) @sizeOf(f32) else @sizeOf(u16);
-    const y_byte_off = y_off + @as(usize, y_col_off) * y_elem_bytes;
+    if (plan.pso == null) {
+        const sb_byte_off = @as(usize, w_row_off) * @as(usize, eff_wk >> 6) * @sizeOf(u16);
+        const y_elem_bytes: usize = if (out_is_f32 != 0) @sizeOf(f32) else @sizeOf(u16);
+        plan = .{
+            .pso = if (f16_in) g.pso_q4_g64_f16 else g.pso_q4_g64,
+            .tg = 128,
+            .bm = 64,
+            .bn = 64,
+            .allow_x_pad = false,
+            .w_byte_off = w_off + @as(usize, w_row_off) * @as(usize, eff_wk >> 3) * @sizeOf(u32),
+            .s_byte_off = s_off + sb_byte_off,
+            .b_byte_off = b_off + sb_byte_off,
+            .y_byte_off = y_off + @as(usize, y_col_off) * y_elem_bytes,
+            .row_off = 0,
+            .col_off = 0,
+            .out_f32 = out_is_f32,
+        };
+    }
+
     return encodeQ4G64PsoStrided(
-        if (f16_in) g.pso_q4_g64_f16 else g.pso_q4_g64,
-        128,
-        64,
-        64,
-        false,
+        plan.pso,
+        plan.tg,
+        plan.bm,
+        plan.bn,
+        plan.allow_x_pad,
         mtl_compute_enc,
         x_buf,
         x_off,
         w_buf,
-        w_byte_off,
+        plan.w_byte_off,
         s_buf,
-        s_off + sb_byte_off,
+        plan.s_byte_off,
         b_buf,
-        b_off + sb_byte_off,
+        plan.b_byte_off,
         y_buf,
-        y_byte_off,
+        plan.y_byte_off,
         M,
         N,
         K,
         w_k_stride,
         eff_stride,
-        0,
-        0,
-        out_is_f32,
+        plan.row_off,
+        plan.col_off,
+        plan.out_f32,
     );
 }
 
@@ -1658,15 +1533,8 @@ pub const PrefillGemm = struct {
     }
 };
 
-fn f32ToBf16(v: f32) u16 {
-    const u: u32 = @bitCast(v);
-    const round: u32 = 0x7FFF + ((u >> 16) & 1);
-    return @truncate((u + round) >> 16);
-}
-
-fn bf16ToF32(h: u16) f32 {
-    return @bitCast(@as(u32, h) << 16);
-}
+const f32ToBf16 = vc.f32ToBf16;
+const bf16ToF32 = vc.bf16ToF32;
 
 test "PrefillGemm Q4 g64 matches CPU FP32 reference across Qwen4 shapes" {
     var rt = try rt_mod.MetalRuntime.init(0.70);

@@ -13,47 +13,13 @@
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
+const kv_slab = @import("../common/kv_slab.zig");
 const loader_mod = @import("loader.zig");
 const ple_mod = @import("ple.zig");
 
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
 const Qwen4Config = loader_mod.Qwen4Config;
-
-pub const SharedPrefixBuf = struct {
-    allocator: std.mem.Allocator,
-    k: Buf,
-    v: Buf,
-    len: i32,
-    cap: i32,
-    refcount: std.atomic.Value(u32),
-
-    pub fn create(allocator: std.mem.Allocator, k: Buf, v: Buf, len: i32, cap: i32) !*SharedPrefixBuf {
-        const self = try allocator.create(SharedPrefixBuf);
-        self.* = .{
-            .allocator = allocator,
-            .k = k,
-            .v = v,
-            .len = len,
-            .cap = cap,
-            .refcount = std.atomic.Value(u32).init(1),
-        };
-        return self;
-    }
-
-    pub fn retain(self: *SharedPrefixBuf) *SharedPrefixBuf {
-        _ = self.refcount.fetchAdd(1, .monotonic);
-        return self;
-    }
-
-    pub fn release(self: *SharedPrefixBuf, rt: *MetalRuntime) void {
-        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
-            rt.freeBuf(&self.k);
-            rt.freeBuf(&self.v);
-            self.allocator.destroy(self);
-        }
-    }
-};
 
 pub const NativeGdnState = struct {
     conv_state: Buf = .{}, // [1, 3, 8192] bf16
@@ -85,8 +51,7 @@ pub const NativeGdnState = struct {
 pub const NativeFullAttnState = struct {
     k_cache: Buf = .{}, // [1, n_kv_heads, tail_cap, head_dim] bf16
     v_cache: Buf = .{},
-    prefix: ?*SharedPrefixBuf = null,
-    offset: i32 = 0, // total logical KV length (prefix_len + tail_len)
+    offset: i32 = 0, // total logical KV length
     tail_cap: i32 = 0,
     state_epoch: u64 = 1,
     n_kv_heads: usize = 2,
@@ -95,64 +60,42 @@ pub const NativeFullAttnState = struct {
     pub fn deinit(self: *NativeFullAttnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
-        if (self.prefix) |p| p.release(rt);
-        self.prefix = null;
         self.offset = 0;
         self.tail_cap = 0;
     }
 
-    pub fn prefixLen(self: *const NativeFullAttnState) i32 {
-        return if (self.prefix) |p| p.len else 0;
+    pub fn prefixLen(_: *const NativeFullAttnState) i32 {
+        return 0;
     }
 
     pub fn tailLen(self: *const NativeFullAttnState) i32 {
-        return self.offset - self.prefixLen();
+        return self.offset;
     }
 
     pub fn needsTailGrow(self: *const NativeFullAttnState, extra_rows: i32) bool {
-        return (self.tailLen() + extra_rows > self.tail_cap) or self.k_cache.isEmpty();
+        return (self.offset + extra_rows > self.tail_cap) or self.k_cache.isEmpty();
     }
 
-    /// Ensures the mutable tail KV slab can hold `tailLen() + extra_rows` tokens.
+    /// Ensures the mutable tail KV slab can hold `offset + extra_rows` tokens.
     pub fn ensureTailCap(self: *NativeFullAttnState, rt: *MetalRuntime, extra_rows: i32) !bool {
-        const cur_tail = self.tailLen();
-        const need = cur_tail + extra_rows;
-        if (need <= self.tail_cap and !self.k_cache.isEmpty()) return false;
+        const need: usize = @intCast(@max(self.offset + extra_rows, 0));
+        const old_cap: usize = @intCast(@max(self.tail_cap, 0));
+        if (need <= old_cap and !self.k_cache.isEmpty()) return false;
 
-        var new_cap: i32 = if (self.tail_cap > 0) self.tail_cap else 1024;
-        while (new_cap < need) new_cap *= 2;
-        // Align to 64 tokens for clean Metal slab boundaries.
-        new_cap = @intCast(std.mem.alignForward(usize, @intCast(new_cap), 64));
-
-        const slab_bytes = self.n_kv_heads * @as(usize, @intCast(new_cap)) * self.head_dim * 2;
-        var new_k = try rt.allocBuf(slab_bytes, true);
-        errdefer rt.freeBuf(&new_k);
-        var new_v = try rt.allocBuf(slab_bytes, true);
-        errdefer rt.freeBuf(&new_v);
-
-        if (cur_tail > 0 and !self.k_cache.isEmpty()) {
-            rt.waitPendingClears();
-            const old_cap: usize = @intCast(self.tail_cap);
-            const copy_rows: usize = @intCast(cur_tail);
-            const row_bytes = self.head_dim * 2;
-            const old_k_bytes = self.k_cache.bytes();
-            const old_v_bytes = self.v_cache.bytes();
-            const new_k_bytes = new_k.bytes();
-            const new_v_bytes = new_v.bytes();
-            for (0..self.n_kv_heads) |h| {
-                const src_off = h * old_cap * row_bytes;
-                const dst_off = h * @as(usize, @intCast(new_cap)) * row_bytes;
-                const len = copy_rows * row_bytes;
-                @memcpy(new_k_bytes[dst_off .. dst_off + len], old_k_bytes[src_off .. src_off + len]);
-                @memcpy(new_v_bytes[dst_off .. dst_off + len], old_v_bytes[src_off .. src_off + len]);
-            }
-        }
-
-        rt.freeBuf(&self.k_cache);
-        rt.freeBuf(&self.v_cache);
-        self.k_cache = new_k;
-        self.v_cache = new_v;
-        self.tail_cap = new_cap;
+        const new_cap = try kv_slab.growStridedKvPair(
+            rt,
+            &self.k_cache,
+            &self.v_cache,
+            old_cap,
+            @intCast(@max(self.offset, 0)),
+            need,
+            self.n_kv_heads,
+            self.head_dim * 2,
+            1024,
+            64,
+            true,
+        );
+        self.tail_cap = @intCast(new_cap);
         self.state_epoch +%= 1;
         rt.residencyCommit();
         return true;
@@ -167,11 +110,11 @@ pub const NativeFullAttnState = struct {
             .kv_cap = self.tail_cap,
             .qsa_n_complete = qsa_n_complete,
             .qsa_block_topk = qsa_block_topk,
-            .prefix_k_ptr = if (self.prefix) |p| p.k.constPtr() else null,
-            .prefix_v_ptr = if (self.prefix) |p| p.v.constPtr() else null,
-            .prefix_nbytes = if (self.prefix) |p| p.k.nbytes() else 0,
-            .prefix_len = if (self.prefix) |p| p.len else 0,
-            .prefix_cap = if (self.prefix) |p| p.cap else 0,
+            .prefix_k_ptr = null,
+            .prefix_v_ptr = null,
+            .prefix_nbytes = 0,
+            .prefix_len = 0,
+            .prefix_cap = 0,
             .state_epoch = self.state_epoch,
         };
     }
@@ -281,10 +224,6 @@ pub const Qwen4NativeStates = struct {
         if (n > 0) try self.rt.clearAsync(clear_list[0..n]);
         self.ple.history = ple_mod.PleHistory.init(self.eos_token_id);
         for (self.full) |*f| {
-            if (f.prefix) |p| {
-                p.release(self.rt);
-                f.prefix = null;
-            }
             f.offset = 0;
             f.state_epoch +%= 1;
         }
@@ -304,8 +243,7 @@ pub const Qwen4NativeStates = struct {
     }
 };
 
-test "Qwen4NativeStates alloc, grow, resetAsync, and SharedPrefixBuf refcounting" {
-    const allocator = std.testing.allocator;
+test "Qwen4NativeStates alloc and grow preserve existing KV rows" {
     var rt = try MetalRuntime.init(0.70);
     defer rt.deinit();
 
@@ -320,18 +258,9 @@ test "Qwen4NativeStates alloc, grow, resetAsync, and SharedPrefixBuf refcounting
     @memset(fa.k_cache.bytes(), 0x33);
     fa.offset = 16;
 
-    // Grow tail cap preserving existing rows
     try std.testing.expect(fa.needsTailGrow(1100));
     try std.testing.expect(try fa.ensureTailCap(&rt, 1100));
     try std.testing.expectEqual(@as(i32, 2048), fa.tail_cap);
     try std.testing.expect(fa.state_epoch != epoch_after_init);
     try std.testing.expectEqual(@as(u8, 0x33), fa.k_cache.bytes()[0]);
-
-    // Shared prefix refcounting
-    const pk = try rt.allocBuf(4096, false);
-    const pv = try rt.allocBuf(4096, false);
-    const sp = try SharedPrefixBuf.create(allocator, pk, pv, 16, 16);
-    fa.prefix = sp.retain();
-    sp.release(&rt);
-    try std.testing.expectEqual(@as(i32, 16), fa.prefixLen());
 }

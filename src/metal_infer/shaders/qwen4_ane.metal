@@ -36,7 +36,7 @@ kernel void q4_ane_scales_gen(
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
 ) {
-    threadgroup float red[256];
+    threadgroup float red[8];
     device const uint *wr = wq + (size_t)row * (K >> 3);
     const size_t sb = (size_t)row * (K >> 6);
     float peak = 0.0f;
@@ -45,13 +45,14 @@ kernel void q4_ane_scales_gen(
         float w = bf(sc[sb + (col >> 6)]) * float(nib) + bf(bi[sb + (col >> 6)]);
         peak = max(peak, fabs(w));
     }
-    red[tid] = peak;
+    float sm = simd_max(peak);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float m0 = max(max(red[0], red[1]), max(red[2], red[3]));
+        float m1 = max(max(red[4], red[5]), max(red[6], red[7]));
+        sout[row] = half(max(m0, m1) * (128.0f / 127.0f));
     }
-    if (tid == 0) sout[row] = half(red[0] * (128.0f / 127.0f));
 }
 
 kernel void q4_ane_stage_gen(
@@ -101,59 +102,16 @@ kernel void q4_ane_stage_gen(
     if (block == 0 && lane == 0) sout[(size_t)row * p.scale_stride] = rs;
 }
 
-kernel void q4_ane_pack_gen(
-    device const ushort *x [[buffer(0)]],
-    constant Q4PackParams &p [[buffer(1)]],
-    device char *xo [[buffer(2)]],
-    device half *tx [[buffer(3)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]
-) {
-    const uint t_base = tg * 32u;
-    const uint K = p.pad;
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    threadgroup float s_inv[32];
-    threadgroup char tile[32][33];
-    for (uint wi = 0u; wi < 4u; ++wi) {
-        const uint lt = sg * 4u + wi;
-        const uint t = t_base + lt;
-        float peak = 0.0f;
-        if (t < p.valid) {
-            device const ushort4 *xr = (device const ushort4 *)(x + (size_t)t * K);
-            const uint k4 = K >> 2u;
-            for (uint c4 = lane; c4 < k4; c4 += 32u) {
-                ushort4 v = xr[c4];
-                peak = max(peak, max(max(fabs(bf(v.x)), fabs(bf(v.y))), max(fabs(bf(v.z)), fabs(bf(v.w)))));
-            }
-        }
-        peak = simd_max(peak);
-        if (lane == 0u) {
-            s_inv[lt] = peak > 0.0f ? 127.0f / peak : 0.0f;
-            tx[t] = half(peak * (128.0f / 127.0f));
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c_base = 0u; c_base < K; c_base += 32u) {
-        #pragma unroll
-        for (uint k = 0u; k < 4u; ++k) {
-            const uint lt = sg + k * 8u;
-            const uint t = t_base + lt;
-            float v = (t < p.valid) ? bf(x[(size_t)t * K + c_base + lane]) : 0.0f;
-            tile[lane][lt] = (char)clamp(rint(v * s_inv[lt]), -127.0f, 127.0f);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint k = 0u; k < 4u; ++k) {
-            const uint lc = sg + k * 8u;
-            xo[(size_t)(c_base + lc) * p.x_stride + (t_base + lane)] = tile[lc][lane];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+static inline float q4_ane_to_f32(ushort v) { return bf(v); }
+static inline float q4_ane_to_f32(half v) { return float(v); }
+static inline float4 q4_ane_to_f32x4(ushort4 v) {
+    return float4(bf(v.x), bf(v.y), bf(v.z), bf(v.w));
 }
+static inline float4 q4_ane_to_f32x4(half4 v) { return float4(v); }
 
-kernel void q4_ane_pack_gen_f16(
-    device const half *x [[buffer(0)]],
+template <typename T, typename T4>
+kernel void q4_ane_pack_gen_tpl(
+    device const T *x [[buffer(0)]],
     constant Q4PackParams &p [[buffer(1)]],
     device char *xo [[buffer(2)]],
     device half *tx [[buffer(3)]],
@@ -171,10 +129,10 @@ kernel void q4_ane_pack_gen_f16(
         const uint t = t_base + lt;
         float peak = 0.0f;
         if (t < p.valid) {
-            device const half4 *xr = (device const half4 *)(x + (size_t)t * K);
+            device const T4 *xr = (device const T4 *)(x + (size_t)t * K);
             const uint k4 = K >> 2u;
             for (uint c4 = lane; c4 < k4; c4 += 32u) {
-                float4 v = fabs(float4(xr[c4]));
+                float4 v = fabs(q4_ane_to_f32x4(xr[c4]));
                 peak = max(peak, max(max(v.x, v.y), max(v.z, v.w)));
             }
         }
@@ -190,7 +148,7 @@ kernel void q4_ane_pack_gen_f16(
         for (uint k = 0u; k < 4u; ++k) {
             const uint lt = sg + k * 8u;
             const uint t = t_base + lt;
-            float v = (t < p.valid) ? float(x[(size_t)t * K + c_base + lane]) : 0.0f;
+            float v = (t < p.valid) ? q4_ane_to_f32(x[(size_t)t * K + c_base + lane]) : 0.0f;
             tile[lane][lt] = (char)clamp(rint(v * s_inv[lt]), -127.0f, 127.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -202,3 +160,8 @@ kernel void q4_ane_pack_gen_f16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+template [[host_name("q4_ane_pack_gen")]]
+kernel void q4_ane_pack_gen_tpl<ushort, ushort4>(device const ushort *, constant Q4PackParams &, device char *, device half *, uint, uint);
+template [[host_name("q4_ane_pack_gen_f16")]]
+kernel void q4_ane_pack_gen_tpl<half, half4>(device const half *, constant Q4PackParams &, device char *, device half *, uint, uint);

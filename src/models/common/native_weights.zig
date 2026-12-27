@@ -70,21 +70,6 @@ pub const NativeLinear = struct {
     }
 };
 
-/// Load any linear projection from `TensorStore` into a `NativeQ4` (MLX Q4_G64)
-/// Metal GPU buffer triplet, using zero-copy `preadInto` when already Q4_G64 or
-/// streaming microblock repack via `DequantPolicy` for FP8/NVFP4/MXFP4/GGUF/dense.
-pub fn loadQ4FromStore(
-    rt: *MetalRuntime,
-    store: *const TensorStore,
-    pool: ?*sf.FdPool,
-    base_or_weight: []const u8,
-    register_residency: bool,
-    scratch_alloc: std.mem.Allocator,
-) !NativeQ4 {
-    const spec = try store.describeLinear(base_or_weight);
-    return loadQ4FromSpec(rt, store, pool, &spec, register_residency, scratch_alloc);
-}
-
 pub fn loadQ4FromSpec(
     rt: *MetalRuntime,
     store: *const TensorStore,
@@ -538,7 +523,114 @@ pub const RawLinear = struct {
             },
         }
     }
+
+    pub fn toCView(self: *const RawLinear, comptime ViewT: type) ViewT {
+        return .{
+            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
+            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
+            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
+            .k = self.k,
+            .n = self.n,
+            .group_size = self.group_size,
+            .weight_kind = self.weight_kind,
+        };
+    }
 };
+
+/// Read an entire local file via POSIX `open`/`fstat`/`pread` into an owned buffer.
+pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const pz = try allocator.dupeZ(u8, path);
+    defer allocator.free(pz);
+    const fd = std.c.open(pz.ptr, .{});
+    if (fd < 0) return error.FileNotFound;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0 or st.size < 0) return error.StatFailed;
+    const buf = try allocator.alloc(u8, @intCast(st.size));
+    errdefer allocator.free(buf);
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = std.c.pread(fd, buf.ptr + off, buf.len - off, @intCast(off));
+        if (n <= 0) return error.ReadFailed;
+        off += @intCast(n);
+    }
+    return buf;
+}
+
+pub const PackedAffineBufs = struct {
+    w: DmlxBuf = .{},
+    scales: DmlxBuf = .{},
+    biases: DmlxBuf = .{},
+};
+
+/// Quantizes a 2D `[n, k]` BF16 matrix (`k % 64 == 0`) on CPU into MLX-compatible
+/// affine Q4 or Q8 (`bits == 4` or `8`, `group_size = 64`) directly inside Metal `DmlxBuf`.
+pub fn packBf16ToAffineMetal(
+    rt: *MetalRuntime,
+    raw_bf16: []const u16,
+    n: usize,
+    k: usize,
+    bits: u8,
+) !PackedAffineBufs {
+    if (k % 64 != 0 or raw_bf16.len < n * k or (bits != 4 and bits != 8)) return error.InvalidWeightShape;
+    const k_groups = k / 64;
+    const w_bytes: usize = if (bits == 8) n * k else (n * (k / 8) * @sizeOf(u32));
+
+    var bw = try rt.allocBuf(w_bytes, false);
+    errdefer rt.freeBuf(&bw);
+    var bs = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
+    errdefer rt.freeBuf(&bs);
+    var bb = try rt.allocBuf(n * k_groups * @sizeOf(u16), false);
+    errdefer rt.freeBuf(&bb);
+
+    const s_bf16 = bs.asSlice(u16);
+    const b_bf16 = bb.asSlice(u16);
+    const q_max: f32 = if (bits == 8) 255.0 else 15.0;
+    const w_u8 = if (bits == 8) bw.bytes() else @as([]u8, &.{});
+    const k_words = k / 8;
+    const w_u32 = if (bits == 4) bw.asSlice(u32) else @as([]u32, &.{});
+
+    for (0..n) |r| {
+        const row = raw_bf16[r * k .. (r + 1) * k];
+        for (0..k_groups) |g| {
+            const grp = row[g * 64 .. (g + 1) * 64];
+            var mn: f32 = std.math.inf(f32);
+            var mx: f32 = -std.math.inf(f32);
+            for (grp) |hv| {
+                const fv: f32 = @bitCast(@as(u32, hv) << 16);
+                if (fv < mn) mn = fv;
+                if (fv > mx) mx = fv;
+            }
+            const span = mx - mn;
+            const sc_h = sf.f32ToBf16(if (span > 0.0) span / q_max else 0.0);
+            const mn_h = sf.f32ToBf16(mn);
+            s_bf16[r * k_groups + g] = sc_h;
+            b_bf16[r * k_groups + g] = mn_h;
+            const sc_f: f32 = @bitCast(@as(u32, sc_h) << 16);
+            const mn_f: f32 = @bitCast(@as(u32, mn_h) << 16);
+            const inv_sc: f32 = if (sc_f > 0.0) 1.0 / sc_f else 0.0;
+
+            if (bits == 8) {
+                const dst_g = w_u8[r * k + g * 64 .. r * k + (g + 1) * 64];
+                for (0..64) |i| {
+                    const fv: f32 = @bitCast(@as(u32, grp[i]) << 16);
+                    dst_g[i] = @intFromFloat(std.math.clamp(@round((fv - mn_f) * inv_sc), @as(f32, 0.0), 255.0));
+                }
+            } else {
+                for (0..8) |wi| {
+                    var packed_w: u32 = 0;
+                    for (0..8) |nib| {
+                        const fv: f32 = @bitCast(@as(u32, grp[wi * 8 + nib]) << 16);
+                        const q_u: u32 = @intFromFloat(std.math.clamp(@round((fv - mn_f) * inv_sc), @as(f32, 0.0), 15.0));
+                        packed_w |= (q_u << @intCast(nib * 4));
+                    }
+                    w_u32[r * k_words + g * 8 + wi] = packed_w;
+                }
+            }
+        }
+    }
+    return .{ .w = bw, .scales = bs, .biases = bb };
+}
 
 /// Direct `pread` of a raw safetensors tensor into a shared Metal `DmlxBuf`.
 pub fn loadRawBuf(rt: *MetalRuntime, idx: *const sf.TensorIndex, pool: *sf.FdPool, name: []const u8) !DmlxBuf {

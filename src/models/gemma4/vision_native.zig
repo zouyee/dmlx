@@ -15,6 +15,8 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../../metal_infer/multimodal_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
+const nw = @import("../common/native_weights.zig");
+const vw = @import("../common/vision_weights.zig");
 const config_mod = @import("config.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -214,121 +216,9 @@ pub fn patchifyGemma4(
     }
 }
 
-const NativeLinear = struct {
-    w: Buf = .{},
-    is_bf16: bool = true,
-    n: i32 = 0,
-    k: i32 = 0,
-
-    fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-    }
-
-    fn loadRawWeight(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !NativeLinear {
-        const wi = idx.get(name) orelse return error.MissingTensor;
-        if (wi.shape.len != 2) return error.UnexpectedLinearShape;
-        var lin: NativeLinear = .{
-            .n = @intCast(wi.shape[0]),
-            .k = @intCast(wi.shape[1]),
-            .is_bf16 = (wi.dtype == .BF16),
-        };
-        errdefer lin.deinit(rt);
-        lin.w = try loadRaw(rt, idx, pool, name);
-        return lin;
-    }
-
-    /// Loads either a raw BF16/F32 weight or an MLX Q4_G64 affine quantized weight
-    /// (dequantized once into compact BF16 for `MmContext.gemm`).
-    fn loadMaybeQ4(
-        allocator: std.mem.Allocator,
-        rt: *MetalRuntime,
-        idx: *const st_mod.TensorIndex,
-        pool: *FdPool,
-        prefix: []const u8,
-        stem: []const u8,
-        group_size: usize,
-    ) !NativeLinear {
-        var wb: [256]u8 = undefined;
-        var sb: [256]u8 = undefined;
-        var bb: [256]u8 = undefined;
-        const w_name = try std.fmt.bufPrint(&wb, "{s}{s}.weight", .{ prefix, stem });
-        const s_name = try std.fmt.bufPrint(&sb, "{s}{s}.scales", .{ prefix, stem });
-        if (idx.get(s_name) == null) {
-            return loadRawWeight(rt, idx, pool, w_name);
-        }
-
-        const wi = idx.get(w_name) orelse return error.MissingTensor;
-        const si = idx.get(s_name) orelse return error.MissingTensor;
-        if (wi.shape.len != 2 or si.shape.len != 2) return error.UnexpectedLinearShape;
-        const n_out: usize = @intCast(wi.shape[0]);
-        const words_per_row: usize = @intCast(wi.shape[1]);
-        const k_in: usize = words_per_row * 8;
-        const groups_per_row: usize = @intCast(si.shape[1]);
-        if (k_in / group_size != groups_per_row) return error.UnexpectedLinearShape;
-
-        const w_packed = try allocator.alloc(u32, n_out * words_per_row);
-        defer allocator.free(w_packed);
-        try idx.preadInto(pool, w_name, std.mem.sliceAsBytes(w_packed));
-
-        const scales_f32 = try allocator.alloc(f32, n_out * groups_per_row);
-        defer allocator.free(scales_f32);
-        try idx.loadAsF32Into(pool, s_name, scales_f32, allocator);
-
-        const biases_f32 = try allocator.alloc(f32, n_out * groups_per_row);
-        defer allocator.free(biases_f32);
-        const b_name = try std.fmt.bufPrint(&bb, "{s}{s}.biases", .{ prefix, stem });
-        if (idx.get(b_name) != null) {
-            try idx.loadAsF32Into(pool, b_name, biases_f32, allocator);
-        } else {
-            @memset(biases_f32, 0.0);
-        }
-
-        var buf = try rt.allocBuf(n_out * k_in * @sizeOf(u16), false);
-        errdefer rt.freeBuf(&buf);
-        const dst = buf.asSlice(u16);
-        for (0..n_out) |r| {
-            const w_row = w_packed[r * words_per_row .. (r + 1) * words_per_row];
-            const s_row = scales_f32[r * groups_per_row .. (r + 1) * groups_per_row];
-            const b_row = biases_f32[r * groups_per_row .. (r + 1) * groups_per_row];
-            const dst_row = dst[r * k_in .. (r + 1) * k_in];
-            for (0..k_in) |c| {
-                const g = c / group_size;
-                const shift: u5 = @intCast((c % 8) * 4);
-                const q: f32 = @floatFromInt((w_row[c / 8] >> shift) & 0xF);
-                const val = q * s_row[g] + b_row[g];
-                const bits: u32 = @bitCast(val);
-                dst_row[c] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
-            }
-        }
-        return .{
-            .w = buf,
-            .is_bf16 = true,
-            .n = @intCast(n_out),
-            .k = @intCast(k_in),
-        };
-    }
-
-    fn apply(self: *const NativeLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool) !void {
-        try mm.gemm(x, &self.w, null, out, M, self.n, self.k, self.is_bf16, add_res);
-    }
-};
-
-const NativeNorm = struct {
-    w: Buf = .{},
-    is_bf16: bool = true,
-
-    fn deinit(self: *NativeNorm, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-    }
-
-    fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !NativeNorm {
-        const wi = idx.get(name) orelse return error.MissingTensor;
-        var norm: NativeNorm = .{ .is_bf16 = (wi.dtype == .BF16) };
-        errdefer norm.deinit(rt);
-        norm.w = try loadRaw(rt, idx, pool, name);
-        return norm;
-    }
-};
+const NativeLinear = vw.VisionLinear;
+const NativeNorm = vw.VisionNorm;
+const loadRaw = nw.loadRawBuf;
 
 const Gemma4VisBlock = struct {
     input_ln: NativeNorm = .{},
@@ -430,12 +320,12 @@ pub const Gemma4VisionNative = struct {
             const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.encoder.layers.{d}", .{li});
             var blk = Gemma4VisBlock{};
             errdefer blk.deinit(rt);
-            blk.input_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.input_layernorm.weight", .{ prefix, lp }));
-            blk.post_attn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_attention_layernorm.weight", .{ prefix, lp }));
-            blk.pre_ffn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.pre_feedforward_layernorm.weight", .{ prefix, lp }));
-            blk.post_ffn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_feedforward_layernorm.weight", .{ prefix, lp }));
-            blk.q_norm = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.q_norm.weight", .{ prefix, lp }));
-            blk.k_norm = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.k_norm.weight", .{ prefix, lp }));
+            blk.input_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.input_layernorm.weight", .{ prefix, lp }));
+            blk.post_attn_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_attention_layernorm.weight", .{ prefix, lp }));
+            blk.pre_ffn_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.pre_feedforward_layernorm.weight", .{ prefix, lp }));
+            blk.post_ffn_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_feedforward_layernorm.weight", .{ prefix, lp }));
+            blk.q_norm = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.q_norm.weight", .{ prefix, lp }));
+            blk.k_norm = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.k_norm.weight", .{ prefix, lp }));
             blk.q_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.q_proj", gs);
             blk.k_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.k_proj", gs);
             blk.v_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.v_proj", gs);
@@ -697,33 +587,7 @@ fn loadClipOrPlainLinear(
 }
 
 fn fillRope2dSplit(cos_dst: []f32, sin_dst: []f32, p_h: usize, p_w: usize, head_dim: usize, theta: f32) void {
-    const half_d = head_dim / 2;
-    const q = half_d / 2;
-    const ch_per_dim: f64 = @floatFromInt(half_d);
-    for (0..p_h) |gy| {
-        for (0..p_w) |gx| {
-            const off = (gy * p_w + gx) * half_d;
-            for (0..q) |j| {
-                const exp = (2.0 / ch_per_dim) * @as(f64, @floatFromInt(j));
-                const inv_freq = 1.0 / std.math.pow(f64, @as(f64, theta), exp);
-                const ax: f32 = @floatCast(@as(f64, @floatFromInt(gx)) * inv_freq);
-                const ay: f32 = @floatCast(@as(f64, @floatFromInt(gy)) * inv_freq);
-                cos_dst[off + j] = @cos(ax);
-                sin_dst[off + j] = @sin(ax);
-                cos_dst[off + q + j] = @cos(ay);
-                sin_dst[off + q + j] = @sin(ay);
-            }
-        }
-    }
-}
-
-fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
+    vw.fillRope2d(cos_dst, sin_dst, 1, p_h, p_w, head_dim, theta, true);
 }
 
 test "aspectRatioPreservingSize matches Gemma4ImageProcessor geometry" {

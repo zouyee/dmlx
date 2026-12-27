@@ -18,6 +18,47 @@ const inkling_output = @import("inkling_output.zig");
 const muse_output = @import("muse_output.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 
+/// Shared incremental `<|identifier|>` scanner used by Inkling and Muse
+/// output splitters; invokes `ctx.emit(slice)` for plain text and
+/// `ctx.applyMarker(marker)` for recognized markers.
+pub fn feedPipeMarkers(
+    comptime max_marker: usize,
+    pending: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    ctx: anytype,
+) !void {
+    try pending.appendSlice(allocator, text);
+    var pos: usize = 0;
+    const buf = pending.items;
+    while (pos < buf.len) {
+        const open = std.mem.indexOfPos(u8, buf, pos, "<|") orelse {
+            const end = if (buf[buf.len - 1] == '<') buf.len - 1 else buf.len;
+            try ctx.emit(buf[pos..end]);
+            pos = end;
+            break;
+        };
+        try ctx.emit(buf[pos..open]);
+        pos = open;
+        var name_end = open + 2;
+        while (name_end < buf.len and (std.ascii.isAlphanumeric(buf[name_end]) or buf[name_end] == '_')) name_end += 1;
+        const close: ?usize = if (std.mem.startsWith(u8, buf[name_end..], "|>")) name_end else null;
+        if (close == null or close.? + 2 - open > max_marker) {
+            const may_continue = name_end == buf.len or (name_end + 1 == buf.len and buf[name_end] == '|');
+            if (may_continue and buf.len - open < max_marker) break;
+            try ctx.emit(buf[open .. open + 2]);
+            pos = open + 2;
+            continue;
+        }
+        const m = buf[open .. close.? + 2];
+        if (!try ctx.applyMarker(m)) try ctx.emit(m);
+        pos = close.? + 2;
+    }
+    const rest = buf.len - pos;
+    std.mem.copyForwards(u8, pending.items[0..rest], buf[pos..]);
+    pending.shrinkRetainingCapacity(rest);
+}
+
 pub const StructuredSplitter = union(enum) {
     inkling: inkling_output.Splitter,
     muse_glimmer: muse_output.Splitter,

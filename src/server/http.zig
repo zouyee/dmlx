@@ -27,12 +27,32 @@ const realtime_mod = @import("realtime.zig");
 const audio_mod = @import("audio.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
 const handleStreamingCompletion = streaming_mod.handleStreamingCompletion;
-const generateChatCompletion = openai_mod.generateChatCompletion;
+const generateChatCompletionParsed = openai_mod.generateChatCompletionParsed;
 const handleAnthropicMessages = anthropic_mod.handleAnthropicMessages;
 const DynamicBuffer = dynamic_buffer_mod.DynamicBuffer;
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
+
+fn admitMemoryOrReject(
+    connection: std.Io.net.Stream,
+    io: std.Io,
+    state: *ServerState,
+    server_config: ServerConfig,
+    status_code: *u16,
+) !bool {
+    if (state.reclaimAndCheckPressure() == .critical) {
+        status_code.* = 503;
+        try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
+        return false;
+    }
+    memory_mod.enforceMemoryLimit(server_config.memory_config) catch {
+        status_code.* = 503;
+        try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
+        return false;
+    };
+    return true;
+}
 
 /// Case-insensitive lookup of a header value inside a raw header block
 /// (everything before the blank line). Returns the trimmed value, or null
@@ -193,65 +213,12 @@ fn handleRequest(
     }
 
     if (std.mem.startsWith(u8, request, "POST /v1/chat/completions")) {
-        // Shed load early when the whole machine is under memory pressure —
-        // better a 503 than a macOS OOM reboot (see memory.samplePressureLevel).
-        if (state.reclaimAndCheckPressure() == .critical) {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
-            return;
-        }
-        // Enforce memory limit before processing the request.
-        memory_mod.enforceMemoryLimit(
-            if (state.model_pool) |*pool| pool else null,
-            null,
-            server_config.memory_config,
-        ) catch {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
-            return;
-        };
-
-        // --- Multi-model routing integration point (ModelPool) ---
-        // The current server loads a single model at startup and routes all
-        // requests to it. To enable multi-model serving:
-        //
-        //   1. Parse the `model` field from the request body (already available
-        //      in ChatCompletionRequest.model after JSON parsing below).
-        //   2. Look up or load the requested model via ModelPool:
-        //
-        //        const requested_model = parsed.value.model;
-        //        const loaded = try state.model_pool.?.getOrLoad(
-        //            requested_model,
-        //            model_path_for(requested_model),
-        //            modelLoaderFn,
-        //        );
-        //        // Use loaded.vtable instead of state.vtable for this request.
-        //
-        //   3. ModelPool.getOrLoad handles LRU eviction automatically when the
-        //      pool's memory budget is exceeded (R21.3, R21.4).
-        //   4. The default single-model path below remains the fallback when
-        //      the requested model name matches the startup model.
-        //
-        // This requires a model path resolver (mapping model names to filesystem
-        // paths) and a loader function compatible with ModelPool.LoaderFn.
-        // For now, all requests use the single model loaded at startup.
-
-        // --- Scheduler integration point ---
-        // When the server supports async I/O / multi-threaded request handling,
-        // replace the serial generation below with a Scheduler-driven engine loop:
-        //   1. Create a scheduler_mod.Request from the parsed chat completion request
-        //   2. Call state.scheduler.?.addRequest(&req) to enqueue it
-        //   3. In the engine loop: call scheduler.schedule() to pick requests
-        //   4. Use batch_builder_mod to build a batched input tensor from scheduled requests
-        //   5. Run the batched forward pass via state.vtable.forward(...)
-        //   6. Call scheduler.postprocess(outputs) to append tokens and check stop conditions
-        //   7. Stream results back to each request's connection via SSE
-        // For now, requests are handled serially (single-threaded HTTP server).
+        if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
 
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
 
-            // Parse request to check for streaming
+            // Parse request once for both validation and dispatch.
             const parsed = std.json.parseFromSlice(ChatCompletionRequest, allocator, body, .{ .ignore_unknown_fields = true }) catch {
                 status_code = 400;
                 try writeJsonResponse(connection, io, 400, "{\"error\":\"invalid_json\"}");
@@ -259,9 +226,6 @@ fn handleRequest(
             };
             defer parsed.deinit();
 
-            // Reject invalid sampling overrides / unsupported tool_choice
-            // forms up front so both the streaming and non-streaming paths
-            // get a clean 400 instead of a mid-stream error event.
             if (try openai_mod.validateChatRequest(allocator, parsed.value)) |err_body| {
                 defer allocator.free(err_body);
                 status_code = 400;
@@ -280,7 +244,7 @@ fn handleRequest(
                 try handleStreamingCompletion(allocator, io, state, connection, server_config, parsed.value, body);
             } else {
                 const t0 = std.c.mach_absolute_time();
-                const response = try generateChatCompletion(allocator, io, state, connection, body, server_config);
+                const response = try generateChatCompletionParsed(allocator, io, state, connection, parsed.value, body, server_config);
                 defer allocator.free(response);
                 const t1 = std.c.mach_absolute_time();
                 const trimmed = std.mem.trimStart(u8, response, " \t\r\n");
@@ -362,20 +326,7 @@ fn handleRequest(
     } else if (std.mem.startsWith(u8, request, "POST /v1/responses/compact ") or
         std.mem.startsWith(u8, request, "POST /v1/responses/compact?"))
     {
-        if (state.reclaimAndCheckPressure() == .critical) {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
-            return;
-        }
-        memory_mod.enforceMemoryLimit(
-            if (state.model_pool) |*pool| pool else null,
-            null,
-            server_config.memory_config,
-        ) catch {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
-            return;
-        };
+        if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
             try responses_mod.handleResponsesCompact(allocator, io, state, connection, server_config, body, &status_code);
@@ -384,22 +335,7 @@ fn handleRequest(
             try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
         }
     } else if (std.mem.startsWith(u8, request, "POST /v1/responses")) {
-        // OpenAI Responses API — minimal compatibility layer (translation
-        // onto the chat-completions machinery; see responses.zig).
-        if (state.reclaimAndCheckPressure() == .critical) {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
-            return;
-        }
-        memory_mod.enforceMemoryLimit(
-            if (state.model_pool) |*pool| pool else null,
-            null,
-            server_config.memory_config,
-        ) catch {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
-            return;
-        };
+        if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
             try responses_mod.handleResponses(allocator, io, state, connection, server_config, body, &status_code);
@@ -422,25 +358,7 @@ fn handleRequest(
             try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
         }
     } else if (std.mem.startsWith(u8, request, "POST /v1/embeddings")) {
-        // OpenAI-compatible embeddings from the loaded model's hidden states.
-        // Pooling/extraction: last-token POST-final-norm hidden, L2-normalized
-        // (see embeddings.zig). The forward runs behind the model adapter's
-        // embed op (null → 501 embedding_not_supported), serialized against
-        // chat traffic by the adapter mutex.
-        if (state.reclaimAndCheckPressure() == .critical) {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
-            return;
-        }
-        memory_mod.enforceMemoryLimit(
-            if (state.model_pool) |*pool| pool else null,
-            null,
-            server_config.memory_config,
-        ) catch {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
-            return;
-        };
+        if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
             // The forward runs on the engine-loop thread via the embed task
@@ -469,21 +387,7 @@ fn handleRequest(
             try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
         }
     } else if (std.mem.startsWith(u8, request, "POST /v1/completions")) {
-        // Legacy OpenAI text completions (raw prompt, no chat template).
-        if (state.reclaimAndCheckPressure() == .critical) {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
-            return;
-        }
-        memory_mod.enforceMemoryLimit(
-            if (state.model_pool) |*pool| pool else null,
-            null,
-            server_config.memory_config,
-        ) catch {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
-            return;
-        };
+        if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
             try completions_mod.handleCompletions(allocator, io, state, connection, server_config, body, &status_code);
@@ -575,21 +479,7 @@ fn handleRequest(
         status_code = 200;
         try writeJsonResponse(connection, io, 200, status_json);
     } else if (std.mem.startsWith(u8, request, "POST /v1/messages")) {
-        // Anthropic Messages API compatibility endpoint
-        if (state.reclaimAndCheckPressure() == .critical) {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
-            return;
-        }
-        memory_mod.enforceMemoryLimit(
-            if (state.model_pool) |*pool| pool else null,
-            null,
-            server_config.memory_config,
-        ) catch {
-            status_code = 503;
-            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
-            return;
-        };
+        if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
             try handleAnthropicMessages(allocator, io, state, connection, server_config, body, &status_code);

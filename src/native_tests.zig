@@ -35,7 +35,7 @@ test {
     _ = @import("models/common/expert_residency.zig");
     _ = @import("models/common/lrfu_expert_cache.zig");
     _ = @import("models/common/streaming_moe.zig");
-    _ = @import("models/common/prefix_store.zig");
+    _ = @import("models/common/prefix_slot_table.zig");
     _ = @import("models/common/native_weights.zig");
     _ = @import("models/common/native_adapter.zig");
     _ = @import("models/common/graph_engine.zig");

@@ -144,6 +144,10 @@ const G4QkNormRopeParamsHost = extern struct {
     write_q_f32: i32,
     write_q_bf16: i32,
     n_tokens: i32,
+    kv_write_fmt: i32,
+    kv_cap: i32,
+    kv_start_pos: i32,
+    is_sliding: i32,
 };
 
 const G4TreeSdpaParamsHost = extern struct {
@@ -159,6 +163,7 @@ const G4TreeSdpaParamsHost = extern struct {
     attn_scale: f32,
     n_splits: i32,
     is_tree: i32,
+    out_is_f16: i32,
 };
 
 const G4CommitKvParamsHost = extern struct {
@@ -171,20 +176,7 @@ const G4CommitKvParamsHost = extern struct {
     kv_fmt: i32,
 };
 
-const G4LinearBuf = struct {
-    w: vc.BufSlice = .{},
-    scales: vc.BufSlice = .{},
-    biases: vc.BufSlice = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-    weight_kind: i32 = 0,
-
-    fn deinit(self: *G4LinearBuf) void {
-        self.w.deinit();
-        self.scales.deinit();
-        self.biases.deinit();
-    }
-};
+const G4LinearBuf = vc.LinearBuf;
 
 const G4LayerBuf = struct {
     is_sliding: i32 = 0,
@@ -222,38 +214,6 @@ const G4LayerBuf = struct {
         self.mlp_gate.deinit();
         self.mlp_up.deinit();
         self.mlp_down.deinit();
-    }
-};
-
-const G4KvLayerSnap = struct {
-    valid_len: i32 = 0,
-    kv_cap: i32 = 0,
-    format: kv_cache.KvFormat = .bf16,
-    is_sliding: i32 = 0,
-    head_dim: i32 = 0,
-    num_kv_heads: i32 = 0,
-    k_data: []u8 = &.{},
-    v_data: []u8 = &.{},
-    k_meta: []u8 = &.{},
-    v_meta: []u8 = &.{},
-};
-
-const Gemma4KvSnapshotImpl = struct {
-    num_layers: i32 = 0,
-    valid_len: i32 = 0,
-    total_bytes: usize = 0,
-    layers: []G4KvLayerSnap = &.{},
-
-    fn deinit(self: *Gemma4KvSnapshotImpl) void {
-        const alloc = std.heap.c_allocator;
-        for (self.layers) |*ls| {
-            if (ls.k_data.len > 0) alloc.free(ls.k_data);
-            if (ls.v_data.len > 0) alloc.free(ls.v_data);
-            if (ls.k_meta.len > 0) alloc.free(ls.k_meta);
-            if (ls.v_meta.len > 0) alloc.free(ls.v_meta);
-        }
-        if (self.layers.len > 0) alloc.free(self.layers);
-        alloc.destroy(self);
     }
 };
 
@@ -299,8 +259,6 @@ const Gemma4EngineImpl = struct {
     H: i32 = 0,
     I: i32 = 0,
     nh: i32 = 0,
-    sliding_hd: i32 = 0,
-    global_hd: i32 = 0,
     max_hd: i32 = 0,
     max_kv_dim: i32 = 0,
     max_q_dim: i32 = 0,
@@ -316,8 +274,6 @@ const Gemma4EngineImpl = struct {
     tap_layers: [G4_MAX_TAPS]i32 = .{ -1, -1, -1, -1, -1 },
     tap_count: i32 = 0,
     active_slot: i32 = 0,
-    last_logits_rows: i32 = 0,
-    last_logits_softcapped: bool = false,
 
     embed_tokens: G4LinearBuf = .{},
     final_norm: vc.BufSlice = .{},
@@ -411,18 +367,6 @@ const Gemma4EngineImpl = struct {
 
 fn asEngine(e: ?*Gemma4NativeEngine) ?*Gemma4EngineImpl {
     return @ptrCast(@alignCast(e orelse return null));
-}
-
-fn asConstEngine(e: ?*const Gemma4NativeEngine) ?*const Gemma4EngineImpl {
-    return @ptrCast(@alignCast(e orelse return null));
-}
-
-fn asSnap(s: ?*Gemma4KvSnapshot) ?*Gemma4KvSnapshotImpl {
-    return @ptrCast(@alignCast(s orelse return null));
-}
-
-fn asConstSnap(s: ?*const Gemma4KvSnapshot) ?*const Gemma4KvSnapshotImpl {
-    return @ptrCast(@alignCast(s orelse return null));
 }
 
 fn wrapLinear(dev: *anyopaque, v: Gemma4LinearView, rl: *vc.ResidencyList, out: *G4LinearBuf) bool {
@@ -600,35 +544,6 @@ fn encodeLinear(
     return -2;
 }
 
-fn buildTreeMeta(
-    parents: ?[*]const i32,
-    L: i32,
-    start_pos: i32,
-    out_pos: [*]i32,
-    out_depths: [*]i32,
-    out_masks: [*]u32,
-    out_is_tree: *bool,
-) void {
-    var is_tree = false;
-    const lu: usize = @intCast(L);
-    for (0..lu) |i| {
-        const ii: i32 = @intCast(i);
-        const p: i32 = if (parents) |ps| ps[i] else (ii - 1);
-        if (i == 0 or p < 0 or p >= ii) {
-            out_depths[i] = 0;
-            out_masks[i] = @as(u32, 1) << @intCast(i);
-            if (i > 0) is_tree = true;
-        } else {
-            if (p != ii - 1) is_tree = true;
-            const pu: usize = @intCast(p);
-            out_depths[i] = out_depths[pu] + 1;
-            out_masks[i] = out_masks[pu] | (@as(u32, 1) << @intCast(i));
-        }
-        out_pos[i] = start_pos + out_depths[i];
-    }
-    out_is_tree.* = is_tree;
-}
-
 fn canUseSharedDecode(e: *const Gemma4EngineImpl, li: usize, slot: usize, n_tokens: i32) bool {
     const lb = &e.layers[li];
     const kv = &e.kv_slots[slot].?[li];
@@ -663,6 +578,7 @@ fn encodeTreeSdpaDispatch(
     q_f32_off: usize,
     part_o_off: usize,
     part_ml_off: usize,
+    attn_out_off: usize,
     row_off: usize,
     is_tree: bool,
     tp: *const G4TreeSdpaParamsHost,
@@ -680,6 +596,7 @@ fn encodeTreeSdpaDispatch(
     d.setBuf(7, if (is_tree) e.b_tree_masks else e.b_dummy, if (is_tree) row_off * @sizeOf(u32) else 0);
     d.setBuf(8, if (is_tree) e.b_depths else e.b_dummy, if (is_tree) row_off * @sizeOf(i32) else 0);
     d.setBytes(9, tp);
+    d.setBuf(10, e.b_attn_out, attn_out_off);
     shim.dispatch(enc, &d);
 }
 
@@ -721,6 +638,7 @@ fn encodeSharedDecodeSplit(
     start_pos: i32,
     row_off: i32,
     is_tree: bool,
+    use_f16_out: i32,
 ) SharedSplitInfo {
     const lb = &e.layers[li];
     const kv = &e.kv_slots[slot].?[li];
@@ -748,9 +666,10 @@ fn encodeSharedDecodeSplit(
         .attn_scale = 1.0,
         .n_splits = n_splits,
         .is_tree = if (is_tree) 1 else 0,
+        .out_is_f16 = use_f16_out,
     };
     const gqa: i32 = @divTrunc(nh, nkv);
-    const use_mma_split = (k_len >= 128 and n_tokens >= 4) and
+    const use_mma_split = (k_len >= 65 and n_tokens >= 2) and
         ((hd == 256 and e.p_tree_sdpa_mma_hd256 != null) or
             (hd == 512 and e.p_tree_sdpa_mma_hd512 != null));
     if (use_mma_split) {
@@ -758,18 +677,18 @@ fn encodeSharedDecodeSplit(
         if (hd == 256) {
             const sg_per_tg: i32 = @min(gqa, 8);
             const sg_groups: i32 = @divTrunc(gqa + 7, 8);
-            encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_sdpa_mma_hd256, q_f32_off, part_o_off, part_ml_off, ro_u, is_tree, &tp, .{ @intCast(nkv * sg_groups), q_blocks, @intCast(n_splits) }, .{ @intCast(sg_per_tg * 32), 1, 1 });
+            encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_sdpa_mma_hd256, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, is_tree, &tp, .{ @intCast(nkv * sg_groups), q_blocks, @intCast(n_splits) }, .{ @intCast(sg_per_tg * 32), 1, 1 });
         } else {
             const heads_per_tg: i32 = @min(gqa, 4);
             const head_groups: i32 = @divTrunc(gqa + 3, 4);
-            encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_sdpa_mma_hd512, q_f32_off, part_o_off, part_ml_off, ro_u, is_tree, &tp, .{ @intCast(nkv * head_groups), q_blocks, @intCast(n_splits) }, .{ @intCast(heads_per_tg * 64), 1, 1 });
+            encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_sdpa_mma_hd512, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, is_tree, &tp, .{ @intCast(nkv * head_groups), q_blocks, @intCast(n_splits) }, .{ @intCast(heads_per_tg * 64), 1, 1 });
         }
     } else {
         const total_q: i32 = gqa * n_tokens;
         const q_per_tg: i32 = if (hd == 256) 16 else 8;
         const q_groups: u32 = @intCast(@divTrunc(total_q + q_per_tg - 1, q_per_tg));
         const pso = if (hd == 256) e.p_tree_flash_shared_hd256 else e.p_tree_flash_shared_hd512;
-        encodeTreeSdpaDispatch(e, enc, kv, pso, q_f32_off, part_o_off, part_ml_off, ro_u, is_tree, &tp, .{ @intCast(nkv), q_groups, @intCast(n_splits) }, .{ 256, 1, 1 });
+        encodeTreeSdpaDispatch(e, enc, kv, pso, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, is_tree, &tp, .{ @intCast(nkv), q_groups, @intCast(n_splits) }, .{ 256, 1, 1 });
     }
     return .{ .part_o_off = part_o_off, .part_ml_off = part_ml_off, .q_bf16_off = q_bf16_off, .n_splits = n_splits };
 }
@@ -835,9 +754,11 @@ fn encodeLayerAttnBody(
     }
 
     if (canUseSharedDecode(e, li, slot, n_tokens)) {
-        const sp = encodeSharedDecodeSplit(e, enc, li, slot, n_tokens, start_pos, row_off, is_tree);
-        mtl.dmlx_mtl_enc_barrier(enc);
-        encodeFlashMerge(e, enc, sp.part_o_off, sp.part_ml_off, sp.q_bf16_off, hd, use_f16_out, sp.n_splits, n_tokens);
+        const sp = encodeSharedDecodeSplit(e, enc, li, slot, n_tokens, start_pos, row_off, is_tree, use_f16_out);
+        if (sp.n_splits > 1) {
+            mtl.dmlx_mtl_enc_barrier(enc);
+            encodeFlashMerge(e, enc, sp.part_o_off, sp.part_ml_off, sp.q_bf16_off, hd, use_f16_out, sp.n_splits, n_tokens);
+        }
         ec.reset();
         return 0;
     }
@@ -860,8 +781,9 @@ fn encodeLayerAttnBody(
             .attn_scale = 1.0,
             .n_splits = fallback_splits,
             .is_tree = 1,
+            .out_is_f16 = use_f16_out,
         };
-        encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_flash_split, q_f32_off, part_o_off, part_ml_off, ro_u, true, &tp, .{ @intCast(nh), @intCast(n_tokens), kv_cache.FLASH_NSPLIT }, .{ 32, 1, 1 });
+        encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_flash_split, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, true, &tp, .{ @intCast(nh), @intCast(n_tokens), kv_cache.FLASH_NSPLIT }, .{ 32, 1, 1 });
         mtl.dmlx_mtl_enc_barrier(enc);
         encodeFlashMerge(e, enc, part_o_off, part_ml_off, q_bf16_off, hd, use_f16_out, fallback_splits, n_tokens);
         ec.reset();
@@ -956,8 +878,6 @@ fn encodeLmHeadAndSampleEx(
     if (!want_logits and (want_argmax or any_sampled) and e.lmhead != null and
         e.lm_head.weight_kind == @intFromEnum(WeightKind.q4) and (H & 127) == 0 and n_rows <= 16)
     {
-        e.last_logits_rows = 0;
-        e.last_logits_softcapped = false;
         if (!any_sampled) {
             return lmhead_mod.dmlx_lmhead_encode_argmax_q4_g64(
                 e.lmhead,
@@ -1027,7 +947,6 @@ fn encodeLmHeadAndSampleEx(
     if (encodeLinear(e, enc, e.b_norm, x_off, &e.lm_head, e.b_logits, 0, n_rows, V, H, 0, 0, norm_is_f16, 1) != 0) return -1;
     mtl.dmlx_mtl_enc_barrier(enc);
 
-    e.last_logits_rows = n_rows;
     if (e.final_logit_softcap > 0.0 and (want_logits or any_sampled)) {
         const count: i32 = n_rows * V;
         var sd = shim.Dispatch{
@@ -1041,9 +960,6 @@ fn encodeLmHeadAndSampleEx(
         sd.setBytes(1, &count);
         sd.setBytes(2, &e.final_logit_softcap);
         shim.dispatch(enc, &sd);
-        e.last_logits_softcapped = true;
-    } else {
-        e.last_logits_softcapped = false;
     }
 
     if (!want_argmax and !any_sampled) return 0;
@@ -1242,32 +1158,75 @@ fn encodeEmbedAndFirstNorm(
     mtl.dmlx_mtl_enc_barrier(enc);
 }
 
-fn encodeQkNormRope(
+fn fusedKvWriteFmt(kv: *const kv_cache.KvLayer, hd: i32) i32 {
+    if (kv.format == .bf16) return 1;
+    if (kv.format == .q8_gs32 and @rem(hd, 32) == 0) return 2;
+    return 0;
+}
+
+fn encodeQkNormRopeKv(
     e: *Gemma4EngineImpl,
     enc: *anyopaque,
     lb: *const G4LayerBuf,
+    kv: *const kv_cache.KvLayer,
+    row_off: usize,
     pos_off: usize,
-    qp: *const G4QkNormRopeParamsHost,
+    start_pos: i32,
+    raw_is_f32: i32,
+    write_q_f32: i32,
+    write_q_bf16: i32,
     n_tokens: i32,
-) void {
+    barrier_after: u8,
+) bool {
+    const nh = e.nh;
+    const nkv = lb.num_kv_heads;
+    const hd = lb.head_dim;
+    const raw_elem: usize = if (raw_is_f32 != 0) @sizeOf(f32) else @sizeOf(u16);
+    const kv_wfmt = fusedKvWriteFmt(kv, hd);
+    const qp = G4QkNormRopeParamsHost{
+        .nh = nh,
+        .nkv = nkv,
+        .hd = hd,
+        .rot_pairs = lb.rope_rot_pairs,
+        .eps = e.rms_eps,
+        .rope_theta = lb.rope_theta,
+        .raw_is_f32 = raw_is_f32,
+        .write_q_f32 = write_q_f32,
+        .write_q_bf16 = write_q_bf16,
+        .n_tokens = n_tokens,
+        .kv_write_fmt = kv_wfmt,
+        .kv_cap = kv.kv_cap,
+        .kv_start_pos = start_pos,
+        .is_sliding = lb.is_sliding,
+    };
+    const q_raw_off = row_off * @as(usize, @intCast(nh * hd)) * raw_elem;
+    const kv_raw_off = row_off * @as(usize, @intCast(nkv * hd)) * raw_elem;
+    const q_f32_off = row_off * @as(usize, @intCast(nh * hd)) * @sizeOf(f32);
+    const q_bf16_off = row_off * @as(usize, @intCast(nh * hd)) * @sizeOf(u16);
+    const kv_f32_off = row_off * @as(usize, @intCast(nkv * hd)) * @sizeOf(f32);
     var d = shim.Dispatch{
         .pso = e.p_qk_norm_rope,
-        .grid = .{ @intCast(e.nh + 2 * lb.num_kv_heads), @intCast(n_tokens), 1 },
-        .tg = .{ @intCast(lb.head_dim), 1, 1 },
-        .barrier_after = 1,
+        .grid = .{ @intCast(nh + 2 * nkv), @intCast(n_tokens), 1 },
+        .tg = .{ @intCast(hd), 1, 1 },
+        .barrier_after = barrier_after,
     };
-    d.setBuf(0, e.b_q_raw, 0);
-    d.setBuf(1, e.b_k_raw, 0);
-    d.setBuf(2, if (lb.is_k_eq_v != 0) e.b_k_raw else e.b_v_raw, 0);
+    d.setBuf(0, e.b_q_raw, q_raw_off);
+    d.setBuf(1, e.b_k_raw, kv_raw_off);
+    d.setBuf(2, if (lb.is_k_eq_v != 0) e.b_k_raw else e.b_v_raw, kv_raw_off);
     d.setBuf(3, lb.q_norm.buf, lb.q_norm.offset);
     d.setBuf(4, lb.k_norm.buf, lb.k_norm.offset);
-    d.setBuf(5, e.b_q_f32, 0);
-    d.setBuf(6, e.b_q_bf16, 0);
-    d.setBuf(7, e.b_k_f32, 0);
-    d.setBuf(8, e.b_v_f32, 0);
+    d.setBuf(5, e.b_q_f32, q_f32_off);
+    d.setBuf(6, e.b_q_bf16, q_bf16_off);
+    d.setBuf(7, e.b_k_f32, kv_f32_off);
+    d.setBuf(8, e.b_v_f32, kv_f32_off);
     d.setBuf(9, e.b_pos, pos_off);
-    d.setBytes(10, qp);
+    d.setBytes(10, &qp);
+    d.setBuf(11, kv.k_data, 0);
+    d.setBuf(12, kv.k_meta orelse e.b_dummy, 0);
+    d.setBuf(13, kv.v_data, 0);
+    d.setBuf(14, kv.v_meta orelse e.b_dummy, 0);
     shim.dispatch(enc, &d);
+    return kv_wfmt != 0;
 }
 
 fn encodePostNorm(
@@ -1350,37 +1309,38 @@ fn encodeTransformerLayers(
             },
             .pair => false,
         };
-        const qp = G4QkNormRopeParamsHost{
-            .nh = nh,
-            .nkv = nkv,
-            .hd = hd,
-            .rot_pairs = lb.rope_rot_pairs,
-            .eps = e.rms_eps,
-            .rope_theta = lb.rope_theta,
-            .raw_is_f32 = proj_f32,
-            .write_q_f32 = if (will_prefill_attn) 0 else 1,
-            .write_q_bf16 = if (will_prefill_attn) 1 else 0,
-            .n_tokens = n_tokens,
-        };
-        encodeQkNormRope(e, enc, lb, 0, &qp, n_tokens);
+        const wq_f32: i32 = if (will_prefill_attn) 0 else 1;
+        const wq_bf16: i32 = if (will_prefill_attn) 1 else 0;
 
         ec.reset();
         switch (attn_mode) {
             .single => |s| {
-                if (encodeLayerAttn(e, enc, ec, li, s.slot, n_tokens, s.start_pos, 0, s.is_tree, s.has_bidir, use_f16) != 0) return -1;
+                const kv = &e.kv_slots[s.slot].?[li];
+                const fused_kv = encodeQkNormRopeKv(e, enc, lb, kv, 0, 0, s.start_pos, proj_f32, wq_f32, wq_bf16, n_tokens, 1);
+                if (!fused_kv) {
+                    if (encodeLayerAttn(e, enc, ec, li, s.slot, n_tokens, s.start_pos, 0, s.is_tree, s.has_bidir, use_f16) != 0) return -1;
+                } else {
+                    if (encodeLayerAttnBody(e, enc, ec, li, s.slot, n_tokens, s.start_pos, 0, s.is_tree, s.has_bidir, use_f16) != 0) return -1;
+                }
             },
             .pair => |p| {
-                // Coalesce Slot 0 + Slot 1 KV writes behind a single GPU barrier,
-                // and overlap both slots' Split-K SDPA kernels before one shared merge barrier.
-                encodeLayerKvWrite(e, enc, ec, li, 0, p.n_a, p.pos_a, 0);
-                encodeLayerKvWrite(e, enc, ec, li, 1, p.n_b, p.pos_b, p.n_a);
-                mtl.dmlx_mtl_enc_barrier(enc);
-                if (canUseSharedDecode(e, li, 0, p.n_a) and canUseSharedDecode(e, li, 1, p.n_b)) {
-                    const sp_a = encodeSharedDecodeSplit(e, enc, li, 0, p.n_a, p.pos_a, 0, p.is_tree_a);
-                    const sp_b = encodeSharedDecodeSplit(e, enc, li, 1, p.n_b, p.pos_b, p.n_a, p.is_tree_b);
+                const kv_a = &e.kv_slots[0].?[li];
+                const kv_b = &e.kv_slots[1].?[li];
+                const fused_a = encodeQkNormRopeKv(e, enc, lb, kv_a, 0, 0, p.pos_a, proj_f32, 1, 0, p.n_a, 0);
+                const fused_b = encodeQkNormRopeKv(e, enc, lb, kv_b, @intCast(p.n_a), @as(usize, @intCast(p.n_a)) * @sizeOf(i32), p.pos_b, proj_f32, 1, 0, p.n_b, 1);
+                if (!fused_a or !fused_b) {
+                    if (!fused_a) encodeLayerKvWrite(e, enc, ec, li, 0, p.n_a, p.pos_a, 0);
+                    if (!fused_b) encodeLayerKvWrite(e, enc, ec, li, 1, p.n_b, p.pos_b, p.n_a);
                     mtl.dmlx_mtl_enc_barrier(enc);
-                    encodeFlashMerge(e, enc, sp_a.part_o_off, sp_a.part_ml_off, sp_a.q_bf16_off, hd, use_f16, sp_a.n_splits, p.n_a);
-                    encodeFlashMerge(e, enc, sp_b.part_o_off, sp_b.part_ml_off, sp_b.q_bf16_off, hd, use_f16, sp_b.n_splits, p.n_b);
+                }
+                if (canUseSharedDecode(e, li, 0, p.n_a) and canUseSharedDecode(e, li, 1, p.n_b)) {
+                    const sp_a = encodeSharedDecodeSplit(e, enc, li, 0, p.n_a, p.pos_a, 0, p.is_tree_a, use_f16);
+                    const sp_b = encodeSharedDecodeSplit(e, enc, li, 1, p.n_b, p.pos_b, p.n_a, p.is_tree_b, use_f16);
+                    if (sp_a.n_splits > 1 or sp_b.n_splits > 1) {
+                        mtl.dmlx_mtl_enc_barrier(enc);
+                        if (sp_a.n_splits > 1) encodeFlashMerge(e, enc, sp_a.part_o_off, sp_a.part_ml_off, sp_a.q_bf16_off, hd, use_f16, sp_a.n_splits, p.n_a);
+                        if (sp_b.n_splits > 1) encodeFlashMerge(e, enc, sp_b.part_o_off, sp_b.part_ml_off, sp_b.q_bf16_off, hd, use_f16, sp_b.n_splits, p.n_b);
+                    }
                     ec.reset();
                 } else {
                     if (encodeLayerAttnBody(e, enc, ec, li, 0, p.n_a, p.pos_a, 0, p.is_tree_a, false, use_f16) != 0) return -1;
@@ -1514,14 +1474,13 @@ fn forwardCore(
     const pos_ptr = vc.bufPtr(i32, e.b_pos);
     if (parents != null) {
         if (n_tokens > 16) return -2;
-        buildTreeMeta(
+        is_tree = vc.buildTreeMeta(
             parents,
             n_tokens,
             start_pos,
             pos_ptr,
             vc.bufPtr(i32, e.b_depths),
             vc.bufPtr(u32, e.b_tree_masks),
-            &is_tree,
         );
     } else {
         for (0..ntu) |i| pos_ptr[i] = start_pos + @as(i32, @intCast(i));
@@ -1737,8 +1696,6 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     e.H = desc.hidden_size;
     e.I = desc.intermediate_size;
     e.nh = desc.num_heads;
-    e.sliding_hd = desc.sliding_head_dim;
-    e.global_hd = desc.global_head_dim;
     e.max_hd = @max(desc.global_head_dim, desc.sliding_head_dim);
     const s_kv = desc.sliding_kv_heads * desc.sliding_head_dim;
     const g_kv = desc.global_kv_heads * desc.global_head_dim;
@@ -2226,13 +2183,11 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     @memcpy(toks[0..nau], ids_a[0..nau]);
     @memcpy(toks[nau .. nau + nbu], ids_b[0..nbu]);
 
-    var is_tree_a = false;
-    var is_tree_b = false;
     const pos_ptr = vc.bufPtr(i32, e.b_pos);
     const dep_ptr = vc.bufPtr(i32, e.b_depths);
     const msk_ptr = vc.bufPtr(u32, e.b_tree_masks);
-    buildTreeMeta(parents_a, n_a, pos_a, pos_ptr, dep_ptr, msk_ptr, &is_tree_a);
-    buildTreeMeta(parents_b, n_b, pos_b, pos_ptr + nau, dep_ptr + nau, msk_ptr + nau, &is_tree_b);
+    const is_tree_a = vc.buildTreeMeta(parents_a, n_a, pos_a, pos_ptr, dep_ptr, msk_ptr);
+    const is_tree_b = vc.buildTreeMeta(parents_b, n_b, pos_b, pos_ptr + nau, dep_ptr + nau, msk_ptr + nau);
 
     var local_rp: [16]DmlxRowSampleParams = undefined;
     var rp_use: ?[*]const DmlxRowSampleParams = null;
@@ -2329,18 +2284,14 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     return 0;
 }
 
-fn encodeAneHalfAttnAndTail(
+fn encodeAneHalfAttn(
     e: *Gemma4EngineImpl,
-    ane: *ane_split_mod.AneSplit,
-    cb: *anyopaque,
+    enc: *anyopaque,
     li: usize,
     slot: usize,
-    half_idx: c_int,
     rows: i32,
     row_off: i32,
     start_pos_h: i32,
-    ane_inter: u32,
-    gpu_tail: i32,
     do_embed: bool,
 ) c_int {
     const lb = &e.layers[li];
@@ -2351,119 +2302,118 @@ fn encodeAneHalfAttnAndTail(
     const q_dim = nh * hd;
     const kv_dim = nkv * hd;
     const norm_tg: u32 = if (H < 256) 64 else 256;
-    const one_f16: i32 = 1;
     const ro_u: usize = @intCast(row_off);
     const h_off: usize = ro_u * @as(usize, @intCast(H)) * @sizeOf(f32);
     const b_off: usize = ro_u * @as(usize, @intCast(H)) * @sizeOf(u16);
     const tok_off: usize = ro_u * @sizeOf(u32);
     const pos_off: usize = ro_u * @sizeOf(i32);
+    var ec = shim.EncoderCache{};
 
-    {
-        const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
-        defer {
-            mtl.dmlx_mtl_enc_end(enc);
-            mtl.dmlx_mtl_release(enc);
-        }
-        var ec = shim.EncoderCache{};
+    if (do_embed) {
+        encodeEmbedAndFirstNorm(e, enc, true, tok_off, h_off, b_off, lb.input_ln, rows, 1);
+    }
 
-        if (do_embed) {
-            encodeEmbedAndFirstNorm(e, enc, true, tok_off, h_off, b_off, lb.input_ln, rows, 1);
-        }
+    if (encodeLinear(e, enc, e.b_norm, b_off, &lb.q_proj, e.b_q_raw, 0, rows, q_dim, H, 0, 0, 1, 0) != 0) return -1;
+    if (encodeLinear(e, enc, e.b_norm, b_off, &lb.k_proj, e.b_k_raw, 0, rows, kv_dim, H, 0, 0, 1, 0) != 0) return -1;
+    if (lb.is_k_eq_v == 0) {
+        if (encodeLinear(e, enc, e.b_norm, b_off, &lb.v_proj, e.b_v_raw, 0, rows, kv_dim, H, 0, 0, 1, 0) != 0) return -1;
+    }
+    mtl.dmlx_mtl_enc_barrier(enc);
 
-        if (encodeLinear(e, enc, e.b_norm, b_off, &lb.q_proj, e.b_q_raw, 0, rows, q_dim, H, 0, 0, 1, 0) != 0) return -1;
-        if (encodeLinear(e, enc, e.b_norm, b_off, &lb.k_proj, e.b_k_raw, 0, rows, kv_dim, H, 0, 0, 1, 0) != 0) return -1;
-        if (lb.is_k_eq_v == 0) {
-            if (encodeLinear(e, enc, e.b_norm, b_off, &lb.v_proj, e.b_v_raw, 0, rows, kv_dim, H, 0, 0, 1, 0) != 0) return -1;
-        }
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        const qp = G4QkNormRopeParamsHost{
-            .nh = nh,
-            .nkv = nkv,
-            .hd = hd,
-            .rot_pairs = lb.rope_rot_pairs,
-            .eps = e.rms_eps,
-            .rope_theta = lb.rope_theta,
-            .raw_is_f32 = 0,
-            .write_q_f32 = 0,
-            .write_q_bf16 = 1,
-            .n_tokens = rows,
-        };
-        encodeQkNormRope(e, enc, lb, pos_off, &qp, rows);
-
+    const kv = &e.kv_slots[slot].?[li];
+    const fused_kv = encodeQkNormRopeKv(e, enc, lb, kv, 0, pos_off, start_pos_h, 0, 0, 1, rows, 1);
+    if (!fused_kv) {
         if (encodeLayerAttn(e, enc, &ec, li, slot, rows, start_pos_h, 0, false, false, 1) != 0) return -1;
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        if (encodeLinear(e, enc, e.b_attn_out, 0, &lb.o_proj, e.b_branch, b_off, rows, H, q_dim, 0, 0, 1, 0) != 0) return -1;
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        const pa = G4PostNormParamsHost{
-            .H = H,
-            .eps = e.rms_eps,
-            .layer_scalar = 1.0,
-            .branch_is_f32 = 0,
-            .next_is_f16 = 1,
-            .write_next = 1,
-            .tap_slot = -1,
-            .tap_count = 0,
-            .write_tap_bf16 = 0,
-            .write_tap_f32 = 0,
-            .tap_row_off = 0,
-        };
-        encodePostNorm(e, enc, b_off, lb.post_attn_ln, h_off, lb.pre_ffn_ln, b_off, null, null, &pa, rows, norm_tg, false);
+    } else {
+        if (encodeLayerAttnBody(e, enc, &ec, li, slot, rows, start_pos_h, 0, false, false, 1) != 0) return -1;
     }
+    mtl.dmlx_mtl_enc_barrier(enc);
 
-    if (ane_split_mod.ane_split_pack_buf_f16(ane, half_idx, e.b_norm, b_off, rows, cb) != 0) return -1;
+    if (encodeLinear(e, enc, e.b_attn_out, 0, &lb.o_proj, e.b_branch, b_off, rows, H, q_dim, 0, 0, 1, 0) != 0) return -1;
+    mtl.dmlx_mtl_enc_barrier(enc);
 
-    if (gpu_tail > 0) {
-        const tenc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
-        defer {
-            mtl.dmlx_mtl_enc_end(tenc);
-            mtl.dmlx_mtl_release(tenc);
-        }
-        if (encodeLinear(e, tenc, e.b_norm, b_off, &lb.mlp_gate, e.b_mlp_gate, 0, rows, gpu_tail, H, 0, ane_inter, 1, 0) != 0) return -1;
-        if (encodeLinear(e, tenc, e.b_norm, b_off, &lb.mlp_up, e.b_mlp_up, 0, rows, gpu_tail, H, 0, ane_inter, 1, 0) != 0) return -1;
-        mtl.dmlx_mtl_enc_barrier(tenc);
-        const tail_cnt: i32 = rows * gpu_tail;
-        const zero: i32 = 0;
-        mtl.dmlx_mtl_enc_set_pso(tenc, e.p_geglu_ew);
-        mtl.dmlx_mtl_enc_set_buf(tenc, e.b_mlp_gate, 0, 0);
-        mtl.dmlx_mtl_enc_set_buf(tenc, e.b_mlp_up, 0, 1);
-        mtl.dmlx_mtl_enc_set_buf(tenc, e.b_mlp_act, 0, 2);
-        mtl.dmlx_mtl_enc_set_bytes(tenc, &tail_cnt, @sizeOf(i32), 3);
-        mtl.dmlx_mtl_enc_set_bytes(tenc, &zero, @sizeOf(i32), 4);
-        mtl.dmlx_mtl_enc_set_bytes(tenc, &one_f16, @sizeOf(i32), 5);
-        mtl.dmlx_mtl_enc_dispatch_threads(tenc, @intCast(tail_cnt), 1, 1, 256, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(tenc);
-
-        const down_w_off = lb.mlp_down.w.offset + @as(usize, ane_inter >> 3) * @sizeOf(u32);
-        const down_s_off = lb.mlp_down.scales.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
-        const down_b_off = lb.mlp_down.biases.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
-        if (prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_kstrided(
-            e.prefill_gemm,
-            tenc,
-            e.b_mlp_act,
-            0,
-            lb.mlp_down.w.buf,
-            down_w_off,
-            lb.mlp_down.scales.buf,
-            down_s_off,
-            lb.mlp_down.biases.buf,
-            down_b_off,
-            e.b_branch,
-            b_off,
-            @intCast(rows),
-            @intCast(H),
-            @intCast(gpu_tail),
-            @intCast(e.I),
-            @intCast(H),
-            0,
-            0,
-            1,
-            0,
-        ) != 0) return -1;
-    }
+    const pa = G4PostNormParamsHost{
+        .H = H,
+        .eps = e.rms_eps,
+        .layer_scalar = 1.0,
+        .branch_is_f32 = 0,
+        .next_is_f16 = 1,
+        .write_next = 1,
+        .tap_slot = -1,
+        .tap_count = 0,
+        .write_tap_bf16 = 0,
+        .write_tap_f32 = 0,
+        .tap_row_off = 0,
+    };
+    encodePostNorm(e, enc, b_off, lb.post_attn_ln, h_off, lb.pre_ffn_ln, b_off, null, null, &pa, rows, norm_tg, false);
     return 0;
+}
+
+fn encodeAneHalfPackAndTail(
+    e: *Gemma4EngineImpl,
+    ane: *ane_split_mod.AneSplit,
+    cb: *anyopaque,
+    li: usize,
+    half_idx: c_int,
+    rows: i32,
+    row_off: i32,
+    ane_inter: u32,
+    gpu_tail: i32,
+) c_int {
+    const lb = &e.layers[li];
+    const H = e.H;
+    const b_off: usize = @as(usize, @intCast(row_off)) * @as(usize, @intCast(H)) * @sizeOf(u16);
+    if (ane_split_mod.ane_split_pack_buf_f16(ane, half_idx, e.b_norm, b_off, rows, cb) != 0) return -1;
+    if (gpu_tail <= 0) return 0;
+
+    const FbCtx = struct { e: *Gemma4EngineImpl, lb: *const G4LayerBuf, b_off: usize, rows: i32, gpu_tail: i32, ane_inter: u32 };
+    const fb = struct {
+        fn run(c: FbCtx, tenc: *anyopaque) c_int {
+            if (encodeLinear(c.e, tenc, c.e.b_norm, c.b_off, &c.lb.mlp_gate, c.e.b_mlp_gate, 0, c.rows, c.gpu_tail, c.e.H, 0, c.ane_inter, 1, 0) != 0) return -1;
+            if (encodeLinear(c.e, tenc, c.e.b_norm, c.b_off, &c.lb.mlp_up, c.e.b_mlp_up, 0, c.rows, c.gpu_tail, c.e.H, 0, c.ane_inter, 1, 0) != 0) return -1;
+            mtl.dmlx_mtl_enc_barrier(tenc);
+            const tail_cnt: i32 = c.rows * c.gpu_tail;
+            const zero: i32 = 0;
+            const one_f16: i32 = 1;
+            mtl.dmlx_mtl_enc_set_pso(tenc, c.e.p_geglu_ew);
+            mtl.dmlx_mtl_enc_set_buf(tenc, c.e.b_mlp_gate, 0, 0);
+            mtl.dmlx_mtl_enc_set_buf(tenc, c.e.b_mlp_up, 0, 1);
+            mtl.dmlx_mtl_enc_set_buf(tenc, c.e.b_mlp_act, 0, 2);
+            mtl.dmlx_mtl_enc_set_bytes(tenc, &tail_cnt, @sizeOf(i32), 3);
+            mtl.dmlx_mtl_enc_set_bytes(tenc, &zero, @sizeOf(i32), 4);
+            mtl.dmlx_mtl_enc_set_bytes(tenc, &one_f16, @sizeOf(i32), 5);
+            mtl.dmlx_mtl_enc_dispatch_threads(tenc, @intCast(tail_cnt), 1, 1, 256, 1, 1);
+            return 0;
+        }
+    }.run;
+    return ane_split_mod.encodeGpuFfnTailQ4(
+        e.prefill_gemm orelse return -1,
+        cb,
+        e.b_norm.?,
+        b_off,
+        lb.mlp_gate.w,
+        lb.mlp_gate.scales,
+        lb.mlp_gate.biases,
+        lb.mlp_up.w,
+        lb.mlp_up.scales,
+        lb.mlp_up.biases,
+        lb.mlp_down.w,
+        lb.mlp_down.scales,
+        lb.mlp_down.biases,
+        e.b_mlp_act.?,
+        e.b_branch.?,
+        b_off,
+        @intCast(rows),
+        @intCast(H),
+        ane_inter,
+        @intCast(gpu_tail),
+        @intCast(e.I),
+        true,
+        1,
+        0,
+        FbCtx{ .e = e, .lb = lb, .b_off = b_off, .rows = rows, .gpu_tail = gpu_tail, .ane_inter = ane_inter },
+        fb,
+    );
 }
 
 fn encodeAneJoinHalf(
@@ -2551,243 +2501,85 @@ pub export fn gemma4_native_prefill_ane(
     const pos_ptr = vc.bufPtr(i32, e.b_pos);
     for (0..ntu) |i| pos_ptr[i] = start_pos + @as(i32, @intCast(i));
 
-    const nl = e.layers.len;
+    const split: ane_split_mod.TwoHalfSplit = if (n_tokens <= ane_split_mod.min_rows)
+        .{ .na = n_tokens, .nb = 0 }
+    else
+        ane_split_mod.splitTwoHalves(n_tokens, ane_split_mod.max_rows) orelse return -1;
 
-    if (n_tokens < 256) {
-        {
-            const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
-            defer mtl.dmlx_mtl_release(cb);
-            if (ane_split_mod.ane_split_prepare(ane, 0, 0, cb) != 0) {
-                vc.drainQueue(e.queue);
-                return -1;
-            }
-            if (encodeAneHalfAttnAndTail(e, ane, cb, 0, slot, 0, n_tokens, 0, start_pos, ane_inter, gpu_tail, true) != 0) {
-                vc.drainQueue(e.queue);
-                return -1;
-            }
-            mtl.dmlx_mtl_cmdbuf_commit(cb);
-            if (ane_split_mod.ane_split_queue(ane, 0, 0, n_tokens) != 0) {
-                vc.drainQueue(e.queue);
-                return -1;
-            }
+    const AneCtx = struct {
+        e: *Gemma4EngineImpl,
+        ane: *ane_split_mod.AneSplit,
+        slot: usize,
+        start_pos: i32,
+        n_tokens: i32,
+        ane_inter: u32,
+        gpu_tail: i32,
+        lm_is_f16: i32,
+        compute_logits: i32,
+        out_logits_f32: ?[*]f32,
+        out_argmax_ids: ?[*]i32,
+    };
+    const Hooks = struct {
+        pub fn encodeHalfAttn(c: *const AneCtx, enc: *anyopaque, li: usize, _: c_int, rows: i32, row_off: i32, is_first: bool) c_int {
+            return encodeAneHalfAttn(c.e, enc, li, c.slot, rows, row_off, c.start_pos + row_off, is_first);
         }
-        for (0..nl) |li| {
-            const has_next = (li + 1 < nl);
-            const next_set: c_int = @intCast((li + 1) & 1);
-            const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
-            defer mtl.dmlx_mtl_release(cb);
-            if (has_next) {
-                if (ane_split_mod.ane_split_prepare(ane, @intCast(li + 1), next_set, cb) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-            }
-            if (ane_split_mod.ane_split_encode_wait(ane, 0, cb) != 0) {
-                vc.drainQueue(e.queue);
-                return -1;
-            }
-            {
-                const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                };
-                defer {
-                    mtl.dmlx_mtl_enc_end(enc);
-                    mtl.dmlx_mtl_release(enc);
-                }
-                encodeAneJoinHalf(e, ane, enc, li, 0, n_tokens, 0, gpu_tail, lm_is_f16);
-                if (!has_next and compute_logits != 0 and (out_logits_f32 != null or out_argmax_ids != null)) {
-                    mtl.dmlx_mtl_enc_barrier(enc);
-                    if (encodeLmHeadAndSampleEx(
-                        e,
-                        enc,
-                        1,
-                        n_tokens - 1,
-                        lm_is_f16,
-                        out_logits_f32 != null,
-                        out_argmax_ids != null,
-                        0.0,
-                        0,
-                        1.0,
-                        0,
-                        0,
-                        0,
-                        null,
-                        null,
-                    ) != 0) {
-                        vc.drainQueue(e.queue);
-                        return -1;
-                    }
-                }
-            }
-            if (has_next) {
-                if (encodeAneHalfAttnAndTail(e, ane, cb, li + 1, slot, 0, n_tokens, 0, start_pos, ane_inter, gpu_tail, false) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-                mtl.dmlx_mtl_cmdbuf_commit(cb);
-                if (ane_split_mod.ane_split_queue(ane, 0, next_set, n_tokens) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-            } else {
-                if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "gemma4_prefill_ane_1h") != 0) return -3;
-            }
+        pub fn packAndTail(c: *const AneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, row_off: i32) c_int {
+            return encodeAneHalfPackAndTail(c.e, c.ane, cb, li, half, rows, row_off, c.ane_inter, c.gpu_tail);
         }
-        if (ane_split_mod.ane_split_failed(ane) != 0) return -3;
-        if (start_pos + n_tokens > e.slot_valid_len[slot]) e.slot_valid_len[slot] = start_pos + n_tokens;
-        if (compute_logits != 0) {
-            if (out_logits_f32) |dst| {
-                const vu: usize = @intCast(e.vocab);
-                @memcpy(dst[0..vu], vc.bufConstPtr(f32, e.b_logits)[0..vu]);
-            }
-            if (out_argmax_ids) |dst| dst[0] = vc.bufConstPtr(i32, e.b_argmax_out)[0];
+        pub fn encodeJoin(c: *const AneCtx, enc: *anyopaque, li: usize, half: c_int, rows: i32, row_off: i32, has_next: bool) void {
+            encodeAneJoinHalf(c.e, c.ane, enc, li, half, rows, row_off, c.gpu_tail, c.lm_is_f16);
+            if (has_next) mtl.dmlx_mtl_enc_barrier(enc);
         }
-        return 0;
-    }
+        pub fn encodeFinal(c: *const AneCtx, enc: *anyopaque) c_int {
+            if (c.compute_logits == 0 or (c.out_logits_f32 == null and c.out_argmax_ids == null)) return 0;
+            mtl.dmlx_mtl_enc_barrier(enc);
+            return encodeLmHeadAndSampleEx(
+                c.e,
+                enc,
+                1,
+                c.n_tokens - 1,
+                c.lm_is_f16,
+                c.out_logits_f32 != null,
+                c.out_argmax_ids != null,
+                0.0,
+                0,
+                1.0,
+                0,
+                0,
+                0,
+                null,
+                null,
+            );
+        }
+    };
 
-    var na: i32 = @divTrunc(n_tokens + 1, 2);
-    var nb: i32 = n_tokens - na;
-    if (@divTrunc(na + 63, 64) + @divTrunc(nb + 63, 64) > @divTrunc(n_tokens + 63, 64)) {
-        const na_al: i32 = @divTrunc(na, 64) * 64;
-        const nb_al: i32 = n_tokens - na_al;
-        if (na_al >= 128 and nb_al <= ane_split_mod.max_rows) {
-            na = na_al;
-            nb = nb_al;
-        }
+    const ctx = AneCtx{
+        .e = e,
+        .ane = ane,
+        .slot = slot,
+        .start_pos = start_pos,
+        .n_tokens = n_tokens,
+        .ane_inter = ane_inter,
+        .gpu_tail = gpu_tail,
+        .lm_is_f16 = lm_is_f16,
+        .compute_logits = compute_logits,
+        .out_logits_f32 = out_logits_f32,
+        .out_argmax_ids = out_argmax_ids,
+    };
+    const rc = ane_split_mod.runPrefillPipeline(
+        ane,
+        e.queue.?,
+        e.layers.len,
+        split.na,
+        split.nb,
+        &ctx,
+        Hooks,
+        if (split.nb == 0) "gemma4_prefill_ane_1h" else "gemma4_prefill_ane",
+    );
+    if (rc != 0) {
+        vc.drainQueue(e.queue);
+        return rc;
     }
-    if (na <= 0 or nb <= 0 or na > ane_split_mod.max_rows or nb > ane_split_mod.max_rows) return -1;
-
-    {
-        const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
-        defer mtl.dmlx_mtl_release(cb);
-        if (ane_split_mod.ane_split_prepare(ane, 0, 0, cb) != 0) {
-            vc.drainQueue(e.queue);
-            return -1;
-        }
-        if (encodeAneHalfAttnAndTail(e, ane, cb, 0, slot, 0, na, 0, start_pos, ane_inter, gpu_tail, true) != 0) {
-            vc.drainQueue(e.queue);
-            return -1;
-        }
-        mtl.dmlx_mtl_cmdbuf_commit(cb);
-        if (ane_split_mod.ane_split_queue(ane, 0, 0, na) != 0) {
-            vc.drainQueue(e.queue);
-            return -1;
-        }
-    }
-    {
-        const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
-        defer mtl.dmlx_mtl_release(cb);
-        if (encodeAneHalfAttnAndTail(e, ane, cb, 0, slot, 1, nb, na, start_pos + na, ane_inter, gpu_tail, true) != 0) {
-            vc.drainQueue(e.queue);
-            return -1;
-        }
-        mtl.dmlx_mtl_cmdbuf_commit(cb);
-        if (ane_split_mod.ane_split_queue(ane, 1, 0, nb) != 0) {
-            vc.drainQueue(e.queue);
-            return -1;
-        }
-    }
-
-    for (0..nl) |li| {
-        const has_next = (li + 1 < nl);
-        const next_set: c_int = @intCast((li + 1) & 1);
-        {
-            const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
-            defer mtl.dmlx_mtl_release(cb);
-            if (has_next) {
-                if (ane_split_mod.ane_split_prepare(ane, @intCast(li + 1), next_set, cb) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-            }
-            if (ane_split_mod.ane_split_encode_wait(ane, 0, cb) != 0) {
-                vc.drainQueue(e.queue);
-                return -1;
-            }
-            {
-                const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                };
-                defer {
-                    mtl.dmlx_mtl_enc_end(enc);
-                    mtl.dmlx_mtl_release(enc);
-                }
-                encodeAneJoinHalf(e, ane, enc, li, 0, na, 0, gpu_tail, lm_is_f16);
-            }
-            if (has_next) {
-                if (encodeAneHalfAttnAndTail(e, ane, cb, li + 1, slot, 0, na, 0, start_pos, ane_inter, gpu_tail, false) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-                mtl.dmlx_mtl_cmdbuf_commit(cb);
-                if (ane_split_mod.ane_split_queue(ane, 0, next_set, na) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-            } else {
-                mtl.dmlx_mtl_cmdbuf_commit(cb);
-            }
-        }
-        {
-            const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
-            defer mtl.dmlx_mtl_release(cb);
-            if (ane_split_mod.ane_split_encode_wait(ane, 1, cb) != 0) {
-                vc.drainQueue(e.queue);
-                return -1;
-            }
-            {
-                const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                };
-                defer {
-                    mtl.dmlx_mtl_enc_end(enc);
-                    mtl.dmlx_mtl_release(enc);
-                }
-                encodeAneJoinHalf(e, ane, enc, li, 1, nb, na, gpu_tail, lm_is_f16);
-                if (!has_next and compute_logits != 0 and (out_logits_f32 != null or out_argmax_ids != null)) {
-                    mtl.dmlx_mtl_enc_barrier(enc);
-                    if (encodeLmHeadAndSampleEx(
-                        e,
-                        enc,
-                        1,
-                        n_tokens - 1,
-                        lm_is_f16,
-                        out_logits_f32 != null,
-                        out_argmax_ids != null,
-                        0.0,
-                        0,
-                        1.0,
-                        0,
-                        0,
-                        0,
-                        null,
-                        null,
-                    ) != 0) {
-                        vc.drainQueue(e.queue);
-                        return -1;
-                    }
-                }
-            }
-            if (has_next) {
-                if (encodeAneHalfAttnAndTail(e, ane, cb, li + 1, slot, 1, nb, na, start_pos + na, ane_inter, gpu_tail, false) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-                mtl.dmlx_mtl_cmdbuf_commit(cb);
-                if (ane_split_mod.ane_split_queue(ane, 1, next_set, nb) != 0) {
-                    vc.drainQueue(e.queue);
-                    return -1;
-                }
-            } else {
-                if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "gemma4_prefill_ane") != 0) return -3;
-            }
-        }
-    }
-
-    if (ane_split_mod.ane_split_failed(ane) != 0) return -3;
     if (start_pos + n_tokens > e.slot_valid_len[slot]) e.slot_valid_len[slot] = start_pos + n_tokens;
     if (compute_logits != 0) {
         if (out_logits_f32) |dst| {
@@ -2835,24 +2627,6 @@ pub export fn gemma4_native_commit_tree_slot(
     return mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "gemma4_commit_tree");
 }
 
-fn copyKvRowsToHost(dst: []u8, src_buf: ?*anyopaque, nkv: i32, cap: i32, rows: i32, row_bytes: usize) void {
-    const src = vc.bufConstBytes(src_buf);
-    const copy_b: usize = @as(usize, @intCast(rows)) * row_bytes;
-    const src_stride: usize = @as(usize, @intCast(cap)) * row_bytes;
-    for (0..@intCast(nkv)) |h| {
-        @memcpy(dst[h * copy_b ..][0..copy_b], src[h * src_stride ..][0..copy_b]);
-    }
-}
-
-fn copyKvRowsFromHost(dst_buf: ?*anyopaque, src: []const u8, nkv: i32, cap: i32, rows: i32, row_bytes: usize) void {
-    const dst = vc.bufBytes(dst_buf);
-    const copy_b: usize = @as(usize, @intCast(rows)) * row_bytes;
-    const dst_stride: usize = @as(usize, @intCast(cap)) * row_bytes;
-    for (0..@intCast(nkv)) |h| {
-        @memcpy(dst[h * dst_stride ..][0..copy_b], src[h * copy_b ..][0..copy_b]);
-    }
-}
-
 pub export fn gemma4_native_snapshot_kv(
     e_raw: ?*Gemma4NativeEngine,
     slot: i32,
@@ -2861,63 +2635,20 @@ pub export fn gemma4_native_snapshot_kv(
     const e = asEngine(e_raw) orelse return null;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or valid_len < 0) return null;
     const kv_arr = e.kv_slots[@intCast(slot)] orelse return null;
-
     const alloc = std.heap.c_allocator;
-    const snap = alloc.create(Gemma4KvSnapshotImpl) catch return null;
     const nl = e.layers.len;
-    snap.* = .{
-        .num_layers = e.num_layers,
-        .valid_len = valid_len,
-    };
-    snap.layers = alloc.alloc(G4KvLayerSnap, nl) catch {
-        alloc.destroy(snap);
-        return null;
-    };
-    @memset(snap.layers, .{});
-
+    const ptrs = alloc.alloc(*const kv_cache.KvLayer, nl) catch return null;
+    defer alloc.free(ptrs);
+    const heads = alloc.alloc(i32, nl) catch return null;
+    defer alloc.free(heads);
+    const hds = alloc.alloc(i32, nl) catch return null;
+    defer alloc.free(hds);
     for (0..nl) |li| {
-        const lb = &e.layers[li];
-        const kv = &kv_arr[li];
-        const ls = &snap.layers[li];
-        const rows: i32 = if (kv.is_sliding != 0) @min(valid_len, kv.kv_cap) else valid_len;
-        const rb = kv_cache.rowBytes(kv.format, lb.head_dim);
-        ls.valid_len = rows;
-        ls.kv_cap = kv.kv_cap;
-        ls.format = kv.format;
-        ls.is_sliding = kv.is_sliding;
-        ls.head_dim = lb.head_dim;
-        ls.num_kv_heads = lb.num_kv_heads;
-        if (rows == 0) continue;
-
-        const d_bytes: usize = @as(usize, @intCast(lb.num_kv_heads)) * @as(usize, @intCast(rows)) * rb.data;
-        ls.k_data = alloc.alloc(u8, d_bytes) catch {
-            snap.deinit();
-            return null;
-        };
-        ls.v_data = alloc.alloc(u8, d_bytes) catch {
-            snap.deinit();
-            return null;
-        };
-        copyKvRowsToHost(ls.k_data, kv.k_data, lb.num_kv_heads, kv.kv_cap, rows, rb.data);
-        copyKvRowsToHost(ls.v_data, kv.v_data, lb.num_kv_heads, kv.kv_cap, rows, rb.data);
-        snap.total_bytes += 2 * d_bytes;
-
-        if (rb.meta > 0) {
-            const m_bytes: usize = @as(usize, @intCast(lb.num_kv_heads)) * @as(usize, @intCast(rows)) * rb.meta;
-            ls.k_meta = alloc.alloc(u8, m_bytes) catch {
-                snap.deinit();
-                return null;
-            };
-            ls.v_meta = alloc.alloc(u8, m_bytes) catch {
-                snap.deinit();
-                return null;
-            };
-            copyKvRowsToHost(ls.k_meta, kv.k_meta, lb.num_kv_heads, kv.kv_cap, rows, rb.meta);
-            copyKvRowsToHost(ls.v_meta, kv.v_meta, lb.num_kv_heads, kv.kv_cap, rows, rb.meta);
-            snap.total_bytes += 2 * m_bytes;
-        }
+        ptrs[li] = &kv_arr[li];
+        heads[li] = e.layers[li].num_kv_heads;
+        hds[li] = e.layers[li].head_dim;
     }
-    return @ptrCast(snap);
+    return @ptrCast(kv_cache.KvSnapshot.captureHetero(ptrs, heads, hds, valid_len) orelse return null);
 }
 
 pub export fn gemma4_native_restore_kv(
@@ -2926,37 +2657,38 @@ pub export fn gemma4_native_restore_kv(
     snap_raw: ?*const Gemma4KvSnapshot,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
-    const snap = asConstSnap(snap_raw) orelse return -1;
+    const snap: *const kv_cache.KvSnapshot = @ptrCast(@alignCast(snap_raw orelse return -1));
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or snap.num_layers != e.num_layers) return -1;
     const su: usize = @intCast(slot);
     if (e.kv_slots[su] == null and !allocKvSlot(e, slot, null)) return -2;
     if (snap.valid_len > 0 and !ensureKvSlotCap(e, slot, snap.valid_len)) return -2;
 
     const kv_arr = e.kv_slots[su].?;
-    for (0..e.layers.len) |li| {
-        const ls = &snap.layers[li];
-        const kv = &kv_arr[li];
-        if (ls.format != kv.format or ls.head_dim != e.layers[li].head_dim) return -3;
-        if (ls.valid_len == 0) continue;
-        const rb = kv_cache.rowBytes(kv.format, ls.head_dim);
-        copyKvRowsFromHost(kv.k_data, ls.k_data, ls.num_kv_heads, kv.kv_cap, ls.valid_len, rb.data);
-        copyKvRowsFromHost(kv.v_data, ls.v_data, ls.num_kv_heads, kv.kv_cap, ls.valid_len, rb.data);
-        if (rb.meta > 0 and ls.k_meta.len > 0 and ls.v_meta.len > 0) {
-            copyKvRowsFromHost(kv.k_meta, ls.k_meta, ls.num_kv_heads, kv.kv_cap, ls.valid_len, rb.meta);
-            copyKvRowsFromHost(kv.v_meta, ls.v_meta, ls.num_kv_heads, kv.kv_cap, ls.valid_len, rb.meta);
-        }
+    const alloc = std.heap.c_allocator;
+    const nl = e.layers.len;
+    const ptrs = alloc.alloc(*kv_cache.KvLayer, nl) catch return -2;
+    defer alloc.free(ptrs);
+    const heads = alloc.alloc(i32, nl) catch return -2;
+    defer alloc.free(heads);
+    const hds = alloc.alloc(i32, nl) catch return -2;
+    defer alloc.free(hds);
+    for (0..nl) |li| {
+        ptrs[li] = &kv_arr[li];
+        heads[li] = e.layers[li].num_kv_heads;
+        hds[li] = e.layers[li].head_dim;
     }
+    if (!snap.restoreHetero(ptrs, heads, hds)) return -3;
     e.slot_valid_len[su] = snap.valid_len;
     return 0;
 }
 
 pub export fn gemma4_native_snapshot_destroy(snap_opt: ?*Gemma4KvSnapshot) callconv(.c) void {
-    const snap = asSnap(snap_opt) orelse return;
+    const snap: *kv_cache.KvSnapshot = @ptrCast(@alignCast(snap_opt orelse return));
     snap.deinit();
 }
 
 pub export fn gemma4_native_snapshot_bytes(snap_opt: ?*const Gemma4KvSnapshot) callconv(.c) usize {
-    const snap = asConstSnap(snap_opt) orelse return 0;
+    const snap: *const kv_cache.KvSnapshot = @ptrCast(@alignCast(snap_opt orelse return 0));
     return snap.total_bytes;
 }
 
