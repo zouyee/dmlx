@@ -16,12 +16,12 @@ const DSV4NativeConfig = config_mod.DSV4NativeConfig;
 
 /// Quantized weight pointers (matches DSV4Model.QuantWeightPtrs in deepseek_v4.zig).
 pub const QuantWeightPtrs = struct {
-    packed_ptr: []const u32,
-    scales: []const f32,
-    biases: []const f32,
-    out_dim: i32,
-    in_dim: i32,
-    group_size: i32,
+    packed_ptr: []const u32 = &.{},
+    scales: []const f32 = &.{},
+    biases: []const f32 = &.{},
+    out_dim: i32 = 0,
+    in_dim: i32 = 0,
+    group_size: i32 = 64,
 };
 
 /// MLA attention weight pointers (matches DSV4Model.AttnWeightPtrs).
@@ -44,8 +44,8 @@ pub const EngineWeights = struct {
     // Quantized (native 4-bit affine) forms — kept packed by default to save
     // 3.2GB RAM; the f32 dense forms are loaded only as fallback
     // (DMLX_DENSE_HEAD=1 or packed tensors missing).
-    embed_q: QuantWeightPtrs = .{ .packed_ptr = &[_]u32{}, .scales = &[_]f32{}, .biases = &[_]f32{}, .out_dim = 0, .in_dim = 0, .group_size = 64 },
-    lm_head_q: QuantWeightPtrs = .{ .packed_ptr = &[_]u32{}, .scales = &[_]f32{}, .biases = &[_]f32{}, .out_dim = 0, .in_dim = 0, .group_size = 64 },
+    embed_q: QuantWeightPtrs = .{},
+    lm_head_q: QuantWeightPtrs = .{},
     final_norm: []const f32,
     input_norms: [64][]const f32 = [_][]const f32{&[_]f32{}} ** 64,
     attn_norms: [64][]const f32 = [_][]const f32{&[_]f32{}} ** 64,
@@ -53,9 +53,9 @@ pub const EngineWeights = struct {
     gate_biases: [64]?[]const f32 = [_]?[]const f32{null} ** 64,
     tid2eid: [64]?[]const i64 = [_]?[]const i64{null} ** 64,
     attn: [64]?AttnWeightPtrs = [_]?AttnWeightPtrs{null} ** 64,
-    shared_gate: [64]QuantWeightPtrs = [_]QuantWeightPtrs{.{ .packed_ptr = &[_]u32{}, .scales = &[_]f32{}, .biases = &[_]f32{}, .out_dim = 0, .in_dim = 0, .group_size = 64 }} ** 64,
-    shared_up: [64]QuantWeightPtrs = [_]QuantWeightPtrs{.{ .packed_ptr = &[_]u32{}, .scales = &[_]f32{}, .biases = &[_]f32{}, .out_dim = 0, .in_dim = 0, .group_size = 64 }} ** 64,
-    shared_down: [64]QuantWeightPtrs = [_]QuantWeightPtrs{.{ .packed_ptr = &[_]u32{}, .scales = &[_]f32{}, .biases = &[_]f32{}, .out_dim = 0, .in_dim = 0, .group_size = 64 }} ** 64,
+    shared_gate: [64]QuantWeightPtrs = .{QuantWeightPtrs{}} ** 64,
+    shared_up: [64]QuantWeightPtrs = .{QuantWeightPtrs{}} ** 64,
+    shared_down: [64]QuantWeightPtrs = .{QuantWeightPtrs{}} ** 64,
     attn_hc_fn: [64][]const f32 = [_][]const f32{&[_]f32{}} ** 64,
     attn_hc_base: [64][]const f32 = [_][]const f32{&[_]f32{}} ** 64,
     attn_hc_scale: [64][]const f32 = [_][]const f32{&[_]f32{}} ** 64,
@@ -126,142 +126,87 @@ pub fn loadAll(
         .n_layers = cfg.num_hidden_layers,
     };
 
-    const empty_q = QuantWeightPtrs{ .packed_ptr = &[_]u32{}, .scales = &[_]f32{}, .biases = &[_]f32{}, .out_dim = 0, .in_dim = 0, .group_size = 64 };
     const want_dense_head = std.c.getenv("DMLX_DENSE_HEAD") != null;
-    w.embed_q = loadQuantWeight(a, idx, "model.embed_tokens", 64) catch empty_q;
-    w.lm_head_q = loadQuantWeight(a, idx, "lm_head", 64) catch empty_q;
+    w.embed_q = loadQuantWeight(a, idx, "model.embed_tokens", 64) catch .{};
+    w.lm_head_q = loadQuantWeight(a, idx, "lm_head", 64) catch .{};
     const need_dense = want_dense_head or w.embed_q.packed_ptr.len == 0 or w.lm_head_q.packed_ptr.len == 0;
     if (need_dense) {
-        const embed_f32 = try dequantAffineF32(a, allocator, idx, "model.embed_tokens", cfg.vocab_size, cfg.hidden_size, 64);
-        w.embed = embed_f32;
-        const lm_head_f32 = try dequantAffineF32(a, allocator, idx, "lm_head", cfg.vocab_size, cfg.hidden_size, 64);
-        w.lm_head = lm_head_f32;
-    } else {
-        w.embed = &[_]f32{};
-        w.lm_head = &[_]f32{};
+        w.embed = try dequantAffineF32(a, allocator, idx, "model.embed_tokens", cfg.vocab_size, cfg.hidden_size, 64);
+        w.lm_head = try dequantAffineF32(a, allocator, idx, "lm_head", cfg.vocab_size, cfg.hidden_size, 64);
     }
 
-    // =========================================================================
-    // Final norm (BF16 → F32)
-    // =========================================================================
     w.final_norm = try idx.loadBF16AsF32("model.norm.weight", a);
 
-    // =========================================================================
-    // Per-layer weights
-    // =========================================================================
     var name_buf: [256]u8 = undefined;
+    var pfx_buf: [128]u8 = undefined;
+    var sub_buf: [160]u8 = undefined;
 
     for (0..cfg.num_hidden_layers) |i| {
-        // Timeout check
-        if (timeout_ms > 0) {
-            const elapsed = nowMs() - t_start;
-            if (elapsed > timeout_ms) return error.LoadTimeout;
-        }
-        // Progress callback
+        if (timeout_ms > 0 and (nowMs() - t_start) > timeout_ms) return error.LoadTimeout;
         if (progress_fn) |cb| cb(i, cfg.num_hidden_layers);
 
-        // ---- RMSNorm weights ----
         w.input_norms[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_norm.weight", .{i}), a);
         w.attn_norms[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn_norm.weight", .{i}), a);
-
-        // ---- Router gate (BF16 dense → F32) ----
         w.gate_projs[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.weight", .{i}), a);
 
-        // e_score_correction_bias (layers 3-42, not present on hash layers 0-2)
         const bias_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.e_score_correction_bias", .{i});
-        if (idx.get(bias_name) != null) {
-            w.gate_biases[i] = try idx.loadBF16AsF32(bias_name, a);
-        }
+        if (idx.get(bias_name) != null) w.gate_biases[i] = try idx.loadBF16AsF32(bias_name, a);
 
-        // tid2eid (hash routing, layers 0-2)
         const tid2eid_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.tid2eid", .{i});
-        if (idx.get(tid2eid_name) != null) {
-            w.tid2eid[i] = try idx.loadI64(tid2eid_name, a);
-        }
+        if (idx.get(tid2eid_name) != null) w.tid2eid[i] = try idx.loadI64(tid2eid_name, a);
 
-        // ---- MLA attention weights (affine quantized) ----
         var ap: AttnWeightPtrs = undefined;
-        const layer_prefix = try std.fmt.allocPrint(a, "model.layers.{d}.attn", .{i});
-
+        const layer_prefix = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn", .{i});
         ap.wq_a = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wq_a", .{layer_prefix}), 64);
         ap.q_norm = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.q_norm.weight", .{layer_prefix}), a);
         ap.wq_b = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wq_b", .{layer_prefix}), 64);
         ap.wkv = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{layer_prefix}), 64);
         ap.kv_norm = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.kv_norm.weight", .{layer_prefix}), a);
 
-        // wo_a: keep native packed affine 4-bit — the GPU dequants in-kernel.
-        // The f32 dense form costs 128MB/layer of per-token GPU reads (evicted
-        // and refaulted under memory pressure) vs 16MB packed, so dense is now
-        // only a fallback (DMLX_WOA_F32 / DMLX_USE_Q8_WOA) or used when the
-        // packed tensors are missing.
-        ap.wo_a = loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 64) catch
-            QuantWeightPtrs{
-                .packed_ptr = &[_]u32{},
-                .scales = &[_]f32{},
-                .biases = &[_]f32{},
-                .out_dim = 0,
-                .in_dim = 0,
-                .group_size = 64,
-            };
+        // Keep native packed affine 4-bit wo_a unless dense fallback is requested or packed tensors are absent.
+        ap.wo_a = loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 64) catch .{};
         const want_dense = std.c.getenv("DMLX_WOA_F32") != null or
             std.c.getenv("DMLX_USE_Q8_WOA") != null or
             ap.wo_a.packed_ptr.len == 0;
-        if (want_dense) {
-            // Shape: [8192, 512] U32 = 8 groups × (N_HEADS/O_GROUPS) × HEAD_DIM × (in_dim/8)
-            // in_dim = 4096, out_dim = 8192 (= O_GROUPS * O_LORA_RANK = 8 * 1024)
-            // After dequant: [8192, 4096] F32
-            ap.wo_a_dense = try dequantAffineF32(a, allocator, idx, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 8192, 4096, 64);
-        } else {
-            ap.wo_a_dense = &[_]f32{};
-        }
-
+        ap.wo_a_dense = if (want_dense)
+            try dequantAffineF32(a, allocator, idx, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 8192, 4096, 64)
+        else
+            &.{};
         ap.wo_b = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wo_b", .{layer_prefix}), 64);
 
-        // attn_sink: F32 [64]
         const sink_name = try std.fmt.bufPrint(&name_buf, "{s}.attn_sink", .{layer_prefix});
-        if (idx.get(sink_name)) |info| {
-            if (info.dtype == .F32) {
-                ap.attn_sink = try idx.loadF32(sink_name, a);
-            } else {
-                ap.attn_sink = try idx.loadBF16AsF32(sink_name, a);
-            }
-        } else {
-            ap.attn_sink = &.{};
-        }
+        ap.attn_sink = if (idx.get(sink_name) != null) try idx.loadF32(sink_name, a) else &.{};
         w.attn[i] = ap;
 
-        // ---- Shared expert (affine quantized, gs=64) ----
-        const se_prefix = try std.fmt.allocPrint(a, "model.layers.{d}.ffn.shared_experts", .{i});
+        const se_prefix = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.ffn.shared_experts", .{i});
         w.shared_gate[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.gate_proj", .{se_prefix}), 64);
         w.shared_up[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.up_proj", .{se_prefix}), 64);
         w.shared_down[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.down_proj", .{se_prefix}), 64);
 
-        // ---- mHC weights (BF16 → F32) ----
-        const ahc = try std.fmt.allocPrint(a, "model.layers.{d}.attn_hc", .{i});
+        const ahc = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn_hc", .{i});
         w.attn_hc_fn[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.fn", .{ahc}), a);
         w.attn_hc_base[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.base", .{ahc}), a);
         w.attn_hc_scale[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.scale", .{ahc}), a);
 
-        const fhc = try std.fmt.allocPrint(a, "model.layers.{d}.ffn_hc", .{i});
+        const fhc = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.ffn_hc", .{i});
         w.ffn_hc_fn[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.fn", .{fhc}), a);
         w.ffn_hc_base[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.base", .{fhc}), a);
         w.ffn_hc_scale[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.scale", .{fhc}), a);
 
-        // ---- Compressor/Indexer weights (T2C.1) ----
         const ratio = cfg.compress_ratios[i];
         w.compress_ratio[i] = ratio;
         if (ratio > 0) {
-            const comp_base = try std.fmt.allocPrint(a, "model.layers.{d}.attn.compressor", .{i});
+            const comp_base = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn.compressor", .{i});
             w.comp_wkv[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{comp_base}), 64);
             w.comp_wgate[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wgate", .{comp_base}), 64);
             w.comp_ape[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.ape", .{comp_base}), a);
             w.comp_norm[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.norm.weight", .{comp_base}), a);
 
             if (ratio == 4) {
-                const idx_base = try std.fmt.allocPrint(a, "model.layers.{d}.attn.indexer", .{i});
+                const idx_base = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn.indexer", .{i});
                 w.idx_wq_b[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wq_b", .{idx_base}), 64);
                 w.idx_weights_proj[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.weights_proj", .{idx_base}), 64);
-                const ic_base = try std.fmt.allocPrint(a, "{s}.compressor", .{idx_base});
+                const ic_base = try std.fmt.bufPrint(&sub_buf, "{s}.compressor", .{idx_base});
                 w.idx_comp_wkv[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{ic_base}), 64);
                 w.idx_comp_wgate[i] = try loadQuantWeight(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wgate", .{ic_base}), 64);
                 w.idx_comp_ape[i] = try idx.loadBF16AsF32(try std.fmt.bufPrint(&name_buf, "{s}.ape", .{ic_base}), a);
@@ -289,13 +234,6 @@ pub fn loadAll(
     };
 }
 
-// ============================================================================
-// Helpers
-// ============================================================================
-
-/// Load an affine-quantized weight as packed U32 + F32 scales + F32 biases.
-/// base_name: e.g. "model.layers.0.attn.wq_a"
-/// Looks for base_name.weight (U32), base_name.scales (BF16→F32), base_name.biases (BF16→F32).
 fn loadQuantWeight(
     a: std.mem.Allocator,
     idx: *const TensorIndex,
@@ -303,43 +241,26 @@ fn loadQuantWeight(
     group_size: i32,
 ) !QuantWeightPtrs {
     var buf: [512]u8 = undefined;
-
     const weight_name = try std.fmt.bufPrint(&buf, "{s}.weight", .{base_name});
     const info = idx.get(weight_name) orelse return error.TensorNotFound;
-
-    // out_dim = shape[0], in_dim = shape[1] * 8 (each u32 holds 8 nibbles)
-    const out_dim: i32 = @intCast(info.shape[0]);
-    const in_dim: i32 = @intCast(info.shape[1] * 8);
-
     const packed_data = try idx.loadU32(weight_name, a);
 
     const scales_name = try std.fmt.bufPrint(&buf, "{s}.scales", .{base_name});
-    const scales = if (idx.get(scales_name) != null)
-        try idx.loadBF16AsF32(scales_name, a)
-    else
-        &[_]f32{};
+    const scales = if (idx.get(scales_name) != null) try idx.loadBF16AsF32(scales_name, a) else &[_]f32{};
 
-    var buf2: [512]u8 = undefined;
-    const biases_name = try std.fmt.bufPrint(&buf2, "{s}.biases", .{base_name});
-    const biases = if (idx.get(biases_name) != null)
-        try idx.loadBF16AsF32(biases_name, a)
-    else
-        &[_]f32{};
+    const biases_name = try std.fmt.bufPrint(&buf, "{s}.biases", .{base_name});
+    const biases = if (idx.get(biases_name) != null) try idx.loadBF16AsF32(biases_name, a) else &[_]f32{};
 
-    return QuantWeightPtrs{
+    return .{
         .packed_ptr = packed_data,
         .scales = scales,
         .biases = biases,
-        .out_dim = out_dim,
-        .in_dim = in_dim,
+        .out_dim = @intCast(info.shape[0]),
+        .in_dim = @intCast(info.shape[1] * 8),
         .group_size = group_size,
     };
 }
 
-/// Dequantize an affine-4bit weight to dense F32.
-/// base_name: e.g. "model.embed_tokens"
-/// Returns [out_dim * in_dim] F32 (row-major).
-/// Formula: w[row, col] = scales[row, col/gs] * nibble[row, col] + biases[row, col/gs]
 fn dequantAffineF32(
     a: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -350,18 +271,13 @@ fn dequantAffineF32(
     group_size: u32,
 ) ![]f32 {
     var buf: [512]u8 = undefined;
-
-    const weight_name = try std.fmt.bufPrint(&buf, "{s}.weight", .{base_name});
-    const packed_data = try idx.loadU32(weight_name, scratch);
+    const packed_data = try idx.loadU32(try std.fmt.bufPrint(&buf, "{s}.weight", .{base_name}), scratch);
     defer scratch.free(packed_data);
 
-    var buf2: [512]u8 = undefined;
-    const scales_name = try std.fmt.bufPrint(&buf2, "{s}.scales", .{base_name});
-    const scales = try idx.loadBF16AsF32(scales_name, scratch);
+    const scales = try idx.loadBF16AsF32(try std.fmt.bufPrint(&buf, "{s}.scales", .{base_name}), scratch);
     defer scratch.free(scales);
 
-    var buf3: [512]u8 = undefined;
-    const biases_name = try std.fmt.bufPrint(&buf3, "{s}.biases", .{base_name});
+    const biases_name = try std.fmt.bufPrint(&buf, "{s}.biases", .{base_name});
     const biases = if (idx.get(biases_name) != null)
         try idx.loadBF16AsF32(biases_name, scratch)
     else

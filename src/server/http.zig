@@ -134,9 +134,8 @@ fn handleRequest(
                     timed_out = true;
                     break;
                 }
-                // Yield fiber briefly. io.sleep is safe here because we are
-                // running inside an io.async fiber (not the main thread).
-                io.sleep(.fromMilliseconds(1), .awake) catch break;
+                const rem_ms: i32 = @intCast(@min(@as(i96, 50), @max(@as(i96, 1), @divTrunc(read_timeout_ns - elapsed, 1_000_000))));
+                _ = utils_mod.pollFd(connection.socket.handle, std.c.POLL.IN, rem_ms);
                 continue;
             }
             return err;
@@ -212,12 +211,13 @@ fn handleRequest(
         }
     }
 
+    const req_body: ?[]const u8 = if (header_end_cached) |he| request[he + 4 ..] else null;
+    const req_hdrs: []const u8 = if (header_end_cached) |he| request[0..he] else "";
+
     if (std.mem.startsWith(u8, request, "POST /v1/chat/completions")) {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
 
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-
+        if (req_body) |body| {
             // Parse request once for both validation and dispatch.
             const parsed = std.json.parseFromSlice(ChatCompletionRequest, allocator, body, .{ .ignore_unknown_fields = true }) catch {
                 status_code = 400;
@@ -263,19 +263,12 @@ fn handleRequest(
             try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
         }
     } else if (std.mem.startsWith(u8, request, "GET /v1/models")) {
-        // OpenAI-compatible model listing. Single-model server: the id is
-        // the basename of the configured model directory (what clients
-        // should echo back in the `model` field), `created` is the server
-        // start time. `state.model_name` holds the config.json architecture
-        // name, which is not a useful client-facing id.
-        const status_json = try allocator.dupe(u8, "");
-        defer allocator.free(status_json);
         const models_json = try formatModelsJson(
             allocator,
             std.fs.path.basename(server_config.model_path),
             state.start_time_unix,
             state.max_model_len,
-            status_json,
+            "",
         );
         defer allocator.free(models_json);
         status_code = 200;
@@ -308,8 +301,6 @@ fn handleRequest(
     } else if (std.mem.startsWith(u8, request, "GET /metrics") or
         std.mem.startsWith(u8, request, "GET /v1/metrics"))
     {
-        // Prometheus text exposition format (v0.0.4). Counters live in the
-        // global metrics registry; gauges are computed at render time.
         const body = try metrics_mod.global.render(
             allocator,
             state.active_requests.load(.acquire),
@@ -327,117 +318,70 @@ fn handleRequest(
         std.mem.startsWith(u8, request, "POST /v1/responses/compact?"))
     {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            try responses_mod.handleResponsesCompact(allocator, io, state, connection, server_config, body, &status_code);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        try responses_mod.handleResponsesCompact(allocator, io, state, connection, server_config, body, &status_code);
     } else if (std.mem.startsWith(u8, request, "POST /v1/responses")) {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            try responses_mod.handleResponses(allocator, io, state, connection, server_config, body, &status_code);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        try responses_mod.handleResponses(allocator, io, state, connection, server_config, body, &status_code);
     } else if (std.mem.startsWith(u8, request, "POST /v1/tokenize") or
         std.mem.startsWith(u8, request, "POST /tokenize"))
     {
-        // Raw-text tokenization for context budgeting (no chat template).
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            const result = try tokenize_mod.handleTokenizeRequest(allocator, state.tokenizer_strategy, body);
-            defer allocator.free(result.body);
-            status_code = result.status;
-            try writeJsonResponseAlloc(connection, result.status, result.body);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        const result = try tokenize_mod.handleTokenizeRequest(allocator, state.tokenizer_strategy, body);
+        defer allocator.free(result.body);
+        status_code = result.status;
+        try writeJsonResponseAlloc(connection, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "POST /v1/embeddings")) {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            // The forward runs on the engine-loop thread via the embed task
-            // queue (GPU work is thread-affine); null runner → 501.
-            const runner: ?embeddings_mod.EmbedRunner = if (state.vtable.embed != null)
-                .{ .ctx = state, .run = &embeddings_mod.engineEmbedRunner }
-            else
-                null;
-            const result = blk: {
-                _ = state.active_requests.fetchAdd(1, .monotonic);
-                defer _ = state.active_requests.fetchSub(1, .monotonic);
-                break :blk try embeddings_mod.handleEmbeddingsRequest(
-                    allocator,
-                    state.tokenizer_strategy,
-                    runner,
-                    std.fs.path.basename(server_config.model_path),
-                    body,
-                );
-            };
-            defer allocator.free(result.body);
-            status_code = result.status;
-            // 5120 floats ≈ 60KB JSON per item — heap-allocated response.
-            try writeJsonResponseAlloc(connection, result.status, result.body);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        const runner: ?embeddings_mod.EmbedRunner = if (state.vtable.embed != null)
+            .{ .ctx = state, .run = &embeddings_mod.engineEmbedRunner }
+        else
+            null;
+        const result = blk: {
+            _ = state.active_requests.fetchAdd(1, .monotonic);
+            defer _ = state.active_requests.fetchSub(1, .monotonic);
+            break :blk try embeddings_mod.handleEmbeddingsRequest(
+                allocator,
+                state.tokenizer_strategy,
+                runner,
+                std.fs.path.basename(server_config.model_path),
+                body,
+            );
+        };
+        defer allocator.free(result.body);
+        status_code = result.status;
+        try writeJsonResponseAlloc(connection, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "POST /v1/completions")) {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            try completions_mod.handleCompletions(allocator, io, state, connection, server_config, body, &status_code);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        try completions_mod.handleCompletions(allocator, io, state, connection, server_config, body, &status_code);
     } else if (std.mem.startsWith(u8, request, "POST /v1/detokenize") or
         std.mem.startsWith(u8, request, "POST /detokenize"))
     {
-        // Token-id → text decode (full-sequence decode; see detokenize.zig).
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            const result = try detokenize_mod.handleDetokenizeRequest(allocator, state.tokenizer_strategy, body);
-            defer allocator.free(result.body);
-            status_code = result.status;
-            try writeJsonResponseAlloc(connection, result.status, result.body);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        const result = try detokenize_mod.handleDetokenizeRequest(allocator, state.tokenizer_strategy, body);
+        defer allocator.free(result.body);
+        status_code = result.status;
+        try writeJsonResponseAlloc(connection, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "POST /v1/messages/count_tokens")) {
-        // Anthropic-style input token counting. Must precede the
-        // "POST /v1/messages" prefix match below.
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            const result = try detokenize_mod.handleCountTokensRequest(allocator, state, body);
-            defer allocator.free(result.body);
-            status_code = result.status;
-            try writeJsonResponseAlloc(connection, result.status, result.body);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        const result = try detokenize_mod.handleCountTokensRequest(allocator, state, body);
+        defer allocator.free(result.body);
+        status_code = result.status;
+        try writeJsonResponseAlloc(connection, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "GET /v1/responses/")) {
-        // Retrieve a stored Responses API object (see response_store.zig).
         if (response_store_mod.extractResponseId(request, "GET /v1/responses/")) |resp_id| {
-            const stored = try state.response_store.get(allocator, resp_id);
-            if (stored) |obj| {
+            if (try state.response_store.get(allocator, resp_id)) |obj| {
                 defer allocator.free(obj);
                 status_code = 200;
                 try writeJsonResponseAlloc(connection, 200, obj);
-            } else {
-                status_code = 404;
-                try writeJsonResponse(connection, io, 404, "{\"error\":{\"message\":\"Response not found\",\"type\":\"invalid_request_error\"}}");
+                return;
             }
-        } else {
-            status_code = 404;
-            try writeJsonResponse(connection, io, 404, "{\"error\":{\"message\":\"Response not found\",\"type\":\"invalid_request_error\"}}");
         }
+        status_code = 404;
+        try writeJsonResponse(connection, io, 404, "{\"error\":{\"message\":\"Response not found\",\"type\":\"invalid_request_error\"}}");
     } else if (std.mem.startsWith(u8, request, "DELETE /v1/responses/")) {
         if (response_store_mod.extractResponseId(request, "DELETE /v1/responses/")) |resp_id| {
             if (state.response_store.remove(resp_id)) {
@@ -450,14 +394,11 @@ fn handleRequest(
                 defer allocator.free(body);
                 status_code = 200;
                 try writeJsonResponse(connection, io, 200, body);
-            } else {
-                status_code = 404;
-                try writeJsonResponse(connection, io, 404, "{\"error\":{\"message\":\"Response not found\",\"type\":\"invalid_request_error\"}}");
+                return;
             }
-        } else {
-            status_code = 404;
-            try writeJsonResponse(connection, io, 404, "{\"error\":{\"message\":\"Response not found\",\"type\":\"invalid_request_error\"}}");
         }
+        status_code = 404;
+        try writeJsonResponse(connection, io, 404, "{\"error\":{\"message\":\"Response not found\",\"type\":\"invalid_request_error\"}}");
     } else if (std.mem.startsWith(u8, request, "GET /api/status")) {
         const now_unix = std.Io.Timestamp.now(io, .real).toSeconds();
         const uptime: i64 = if (state.start_time_unix > 0 and now_unix > state.start_time_unix)
@@ -480,59 +421,42 @@ fn handleRequest(
         try writeJsonResponse(connection, io, 200, status_json);
     } else if (std.mem.startsWith(u8, request, "POST /v1/messages")) {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            try handleAnthropicMessages(allocator, io, state, connection, server_config, body, &status_code);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        try handleAnthropicMessages(allocator, io, state, connection, server_config, body, &status_code);
     } else if (std.mem.startsWith(u8, request, "POST /v1/audio/speech")) {
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const body = request[header_end + 4 ..];
-            var res = try audio_mod.handleSpeech(allocator, io, body);
-            defer res.deinit(allocator);
-            status_code = res.status;
-            try writeResponseAlloc(connection, res.status, res.content_type, res.body);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        var res = try audio_mod.handleSpeech(allocator, io, body);
+        defer res.deinit(allocator);
+        status_code = res.status;
+        try writeResponseAlloc(connection, res.status, res.content_type, res.body);
     } else if (std.mem.startsWith(u8, request, "POST /v1/audio/transcriptions") or
         std.mem.startsWith(u8, request, "POST /v1/audio/translations"))
     {
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const hdr_block = request[0..header_end];
-            const ct = findHeaderValue(hdr_block, "Content-Type");
-            const body = request[header_end + 4 ..];
-            const translate = std.mem.startsWith(u8, request, "POST /v1/audio/translations");
-            var res = try audio_mod.handleTranscription(allocator, io, ct, body, translate);
-            defer res.deinit(allocator);
-            status_code = res.status;
-            try writeResponseAlloc(connection, res.status, res.content_type, res.body);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
-        }
+        const body = req_body orelse return sendBadRequest(connection, io, &status_code);
+        const ct = findHeaderValue(req_hdrs, "Content-Type");
+        const translate = std.mem.startsWith(u8, request, "POST /v1/audio/translations");
+        var res = try audio_mod.handleTranscription(allocator, io, ct, body, translate);
+        defer res.deinit(allocator);
+        status_code = res.status;
+        try writeResponseAlloc(connection, res.status, res.content_type, res.body);
     } else if (std.mem.startsWith(u8, request, "GET /v1/realtime")) {
-        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
-            const hdr_block = request[0..header_end];
-            const ws_key = findHeaderValue(hdr_block, "Sec-WebSocket-Key") orelse {
-                status_code = 426;
-                try writeJsonResponse(connection, io, 426, "{\"error\":{\"message\":\"WebSocket upgrade required (missing Sec-WebSocket-Key)\",\"type\":\"invalid_request_error\",\"code\":\"upgrade_required\"}}");
-                return;
-            };
-            status_code = 101;
-            const leftover = request[header_end + 4 ..];
-            try realtime_mod.handleRealtimeConnection(allocator, io, state, connection, ws_key, leftover);
-        } else {
-            status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Malformed WebSocket upgrade request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
-        }
+        const leftover = req_body orelse return sendBadRequest(connection, io, &status_code);
+        const ws_key = findHeaderValue(req_hdrs, "Sec-WebSocket-Key") orelse {
+            status_code = 426;
+            try writeJsonResponse(connection, io, 426, "{\"error\":{\"message\":\"WebSocket upgrade required (missing Sec-WebSocket-Key)\",\"type\":\"invalid_request_error\",\"code\":\"upgrade_required\"}}");
+            return;
+        };
+        status_code = 101;
+        try realtime_mod.handleRealtimeConnection(allocator, io, state, connection, ws_key, leftover);
     } else {
         status_code = 404;
         try writeJsonResponse(connection, io, 404, "{\"error\":\"not_found\"}");
     }
+}
+
+fn sendBadRequest(connection: std.Io.net.Stream, io: std.Io, status_code: *u16) !void {
+    status_code.* = 400;
+    try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
 }
 
 // ------------------------------------------------------------------
@@ -676,7 +600,6 @@ fn setNoSigPipe(fd: std.posix.fd_t) void {
 }
 
 fn writeAllFd(fd: c_int, data: []const u8) !void {
-    const poll_c = @cImport(@cInclude("poll.h"));
     var remaining = data;
     while (remaining.len > 0) {
         const n = unistd_c.write(fd, remaining.ptr, remaining.len);
@@ -684,13 +607,7 @@ fn writeAllFd(fd: c_int, data: []const u8) !void {
             const err_no = std.c._errno().*;
             if (err_no == @intFromEnum(std.c.E.INTR)) continue;
             if (err_no == @intFromEnum(std.c.E.AGAIN)) {
-                var pfd = poll_c.struct_pollfd{
-                    .fd = fd,
-                    .events = poll_c.POLLOUT,
-                    .revents = 0,
-                };
-                const pr = poll_c.poll(&pfd, 1, 5000);
-                if (pr <= 0) return error.WriteFailed;
+                if (utils_mod.pollFd(fd, std.c.POLL.OUT, 5000) <= 0) return error.WriteFailed;
                 continue;
             }
             return error.WriteFailed;

@@ -34,6 +34,8 @@ pub const Vocab = struct {
     /// Owned copies of every token's bytes, indexed by id.
     bytes: [][]u8,
     special: []bool,
+    /// O(1) lookup of special token text -> first token id (keys alias `bytes[id]`).
+    special_map: std.StringHashMapUnmanaged(u32) = .empty,
     /// Every non-special token with at least one byte.
     plain_mask: []u64,
     // Trie in preorder: node i's subtree is [i, end[i]); children of i
@@ -61,11 +63,18 @@ pub const Vocab = struct {
         const plain_mask = try allocator.alloc(u64, maskWords(n));
         errdefer allocator.free(plain_mask);
         @memset(plain_mask, 0);
+        var special_map: std.StringHashMapUnmanaged(u32) = .empty;
+        errdefer special_map.deinit(allocator);
         var order: std.ArrayList(u32) = .empty;
         defer order.deinit(allocator);
         for (pieces, 0..) |p, i| {
             special[i] = p.special;
-            if (p.special or p.bytes.len == 0) continue;
+            if (p.special) {
+                const gop = try special_map.getOrPut(allocator, bytes[i]);
+                if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+                continue;
+            }
+            if (p.bytes.len == 0) continue;
             maskSet(plain_mask, i);
             try order.append(allocator, @intCast(i));
         }
@@ -126,6 +135,7 @@ pub const Vocab = struct {
             .size = n,
             .bytes = bytes,
             .special = special,
+            .special_map = special_map,
             .plain_mask = plain_mask,
             .node_byte = try node_byte.toOwnedSlice(allocator),
             .node_end = try node_end.toOwnedSlice(allocator),
@@ -137,6 +147,7 @@ pub const Vocab = struct {
 
     pub fn deinit(self: *Vocab) void {
         const a = self.allocator;
+        self.special_map.deinit(a);
         for (self.bytes) |b| a.free(b);
         a.free(self.bytes);
         a.free(self.special);
@@ -154,10 +165,7 @@ pub const Vocab = struct {
 
     /// Id of the special token whose text is `text`.
     pub fn specialId(self: *const Vocab, text: []const u8) ?u32 {
-        for (self.bytes, self.special, 0..) |b, s, i| {
-            if (s and std.mem.eql(u8, b, text)) return @intCast(i);
-        }
-        return null;
+        return self.special_map.get(text);
     }
 
     /// Set in `out` every non-special token whose bytes the automaton
@@ -167,7 +175,8 @@ pub const Vocab = struct {
         const Item = struct { node: u32, state: u32 };
         var stack: std.ArrayList(Item) = .empty;
         defer stack.deinit(self.allocator);
-        try stack.append(self.allocator, .{ .node = 0, .state = state });
+        try stack.ensureTotalCapacity(self.allocator, 256);
+        stack.appendAssumeCapacity(.{ .node = 0, .state = state });
         while (stack.pop()) |it| {
             const len = self.node_tok_len[it.node];
             if (len > 0) {

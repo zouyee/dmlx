@@ -247,6 +247,9 @@ pub const Qwen38NativeRunner = struct {
     prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
+    // Deferred post-prefill snapshot save keeps sync + ~100 MiB host memcpy off TTFT.
+    pending_prefix_save: bool = false,
+    pending_prefix_next_tok: u32 = 0,
     rope_delta: i32 = 0,
     has_vision_prompt: bool = false,
     spec: native_spec.NativeSpecPlanner,
@@ -539,11 +542,23 @@ pub const Qwen38NativeRunner = struct {
         self.has_vision_prompt = false;
     }
 
+    fn flushPendingPrefixSave(self: *Qwen38NativeRunner) void {
+        if (!self.pending_prefix_save) return;
+        self.pending_prefix_save = false;
+        if (self.has_vision_prompt or self.active_tokens.items.len < 32) return;
+        if (self.df2) |d| d.sync();
+        self.savePrefixSnapshot(self.pending_prefix_next_tok) catch |err| {
+            std.log.warn("[qwen38_native] deferred prompt prefix save failed: {}", .{err});
+        };
+    }
+
     pub fn reset(self: *Qwen38NativeRunner) !void {
+        const had_pending = self.pending_prefix_save;
+        self.flushPendingPrefixSave();
         q38_nv.qwen38_native_sync(self.eng);
         if (self.df2) |d| d.sync();
         self.spec.reset();
-        if (!self.has_vision_prompt and self.active_tokens.items.len >= 16) {
+        if (!had_pending and !self.has_vision_prompt and self.active_tokens.items.len >= 16) {
             self.savePrefixSnapshot(null) catch |err| {
                 std.log.warn("[qwen38_native] prefix snapshot save failed: {}", .{err});
             };
@@ -668,6 +683,49 @@ pub const Qwen38NativeRunner = struct {
         return self.forwardTokensWithVision(tokens, 0, &.{}, &.{}, out_logits_f32);
     }
 
+    fn runGpuPrefillSubchunk(
+        self: *Qwen38NativeRunner,
+        slot: usize,
+        gdn_states: *[MAX_GDN]NativeGdnState,
+        attn_states: *[MAX_ATTN]NativeAttnState,
+        chunk: []const u32,
+        chunk_off: usize,
+        total_len: usize,
+        is_last: bool,
+        want_taps: bool,
+    ) !?[*]const u16 {
+        var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
+        var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
+        for (0..MAX_GDN) |gi| gdn_views[gi] = gdn_states[gi].toView();
+        for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toView();
+        const pinp: q38_nv.Qwen38PrefillInputs = .{
+            .token_ids = chunk.ptr,
+            .S = @intCast(chunk.len),
+            .start_pos = attn_states[0].offset,
+            .compute_logits = if (is_last) 1 else 0,
+            .capture_taps = if (want_taps) 1 else 0,
+            .gdn_states = &gdn_views,
+            .attn_states = &attn_views,
+        };
+        var pout: q38_nv.Qwen38PrefillOutputs = std.mem.zeroes(q38_nv.Qwen38PrefillOutputs);
+        if (q38_nv.qwen38_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
+            return error.Qwen38NativePrefillFailed;
+        }
+        if (self.df2) |d| {
+            if (want_taps) {
+                if (pout.tap_bf16) |tap_ptr| {
+                    try d.observePrefillWindow(slot, tap_ptr, chunk_off, chunk.len, total_len, is_last);
+                }
+            } else if (slot == 0) {
+                d.advanceSkipped(chunk.len);
+            } else {
+                d.advanceSkippedSlot(slot, chunk.len);
+            }
+        }
+        for (attn_states) |*s| s.offset += @intCast(chunk.len);
+        return if (is_last and pout.logits_bf16 != null) @ptrCast(@alignCast(pout.logits_bf16.?)) else null;
+    }
+
     pub fn forwardTokensWithVision(
         self: *Qwen38NativeRunner,
         tokens: []const u32,
@@ -677,6 +735,7 @@ pub const Qwen38NativeRunner = struct {
         out_logits_f32: ?[]f32,
     ) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
+        self.flushPendingPrefixSave();
         if (self.df2) |d| d.sync();
         const vocab: usize = @intCast(self.cfg.vocab_size);
         if (out_logits_f32) |dst| {
@@ -872,34 +931,16 @@ pub const Qwen38NativeRunner = struct {
                         const sub_len = @min(prefill_chunk, chunk_len - sub_off);
                         const sub_last = is_last and (sub_off + sub_len == chunk_len);
                         const sub_taps = (self.df2 != null) and (pos_off + sub_off + sub_len > tail_window_start);
-                        for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
-                        for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
-                        const spinp: q38_nv.Qwen38PrefillInputs = .{
-                            .token_ids = chunk[sub_off..].ptr,
-                            .S = @intCast(sub_len),
-                            .start_pos = self.attn_states[0].offset,
-                            .compute_logits = if (sub_last) 1 else 0,
-                            .capture_taps = if (sub_taps) 1 else 0,
-                            .gdn_states = &gdn_views,
-                            .attn_states = &attn_views,
-                        };
-                        var spout: q38_nv.Qwen38PrefillOutputs = std.mem.zeroes(q38_nv.Qwen38PrefillOutputs);
-                        if (q38_nv.qwen38_native_prefill_chunk(self.eng, &spinp, &spout) != 0) {
-                            return error.Qwen38NativePrefillFailed;
-                        }
-                        if (self.df2) |d| {
-                            if (sub_taps) {
-                                if (spout.tap_bf16) |tap_ptr| {
-                                    try d.observePrefillWindow(0, tap_ptr, pos_off + sub_off, sub_len, run_tokens.len, sub_last);
-                                }
-                            } else {
-                                d.advanceSkipped(sub_len);
-                            }
-                        }
-                        for (&self.attn_states) |*s| s.offset += @intCast(sub_len);
-                        if (sub_last and spout.logits_bf16 != null) {
-                            last_logits_bf16 = @ptrCast(@alignCast(spout.logits_bf16.?));
-                        }
+                        if (try self.runGpuPrefillSubchunk(
+                            0,
+                            &self.gdn_states,
+                            &self.attn_states,
+                            chunk[sub_off .. sub_off + sub_len],
+                            pos_off + sub_off,
+                            run_tokens.len,
+                            sub_last,
+                            sub_taps,
+                        )) |lp| last_logits_bf16 = lp;
                         sub_off += sub_len;
                     }
                     pos_off += chunk_len;
@@ -928,30 +969,10 @@ pub const Qwen38NativeRunner = struct {
         try self.active_tokens.appendSlice(self.allocator, run_tokens);
 
         const lptr = last_logits_bf16 orelse return error.MissingLogits;
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        if (out_logits_f32) |dst| {
-            for (0..vocab) |v| {
-                const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                dst[v] = f;
-                if (f > best_val) {
-                    best_val = f;
-                    best_id = @intCast(v);
-                }
-            }
-        } else {
-            for (0..vocab) |v| {
-                const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                if (f > best_val) {
-                    best_val = f;
-                    best_id = @intCast(v);
-                }
-            }
-        }
-        if (is_new_prompt and total_vis_rows == 0 and !self.has_vision_prompt and self.active_tokens.items.len >= 16) {
-            self.savePrefixSnapshot(best_id) catch |err| {
-                std.log.warn("[qwen38_native] prompt prefix save failed: {}", .{err});
-            };
+        const best_id = nw.argmaxBf16(lptr[0..vocab], out_logits_f32);
+        if (is_new_prompt and total_vis_rows == 0 and !self.has_vision_prompt and self.active_tokens.items.len >= 32) {
+            self.pending_prefix_next_tok = best_id;
+            self.pending_prefix_save = true;
         }
         if (is_new_prompt) self.spec.recordPrompt(tokens, best_id) else self.spec.recordTokens(&.{best_id});
         return best_id;
@@ -980,77 +1001,102 @@ pub const Qwen38NativeRunner = struct {
         sample_params: ?generation.NativeSampleParams,
         out_tokens: []u32,
     ) !usize {
+        return self.stepSpeculativeSlot(0, anchor_tok, sample_params, out_tokens);
+    }
+
+    fn stepSpeculativeSlot(
+        self: *Qwen38NativeRunner,
+        slot: usize,
+        anchor_tok: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
         if (out_tokens.len == 0) return 0;
-        const base_pos: i32 = self.attn_states[0].offset + self.rope_delta;
+        self.flushPendingPrefixSave();
+
+        const gdn_states = if (slot == 0) &self.gdn_states else &(try self.ensureExtraSlot()).gdn_states;
+        const attn_states = if (slot == 0) &self.attn_states else &(try self.ensureExtraSlot()).attn_states;
+        const spec_ptr = if (slot == 0) &self.spec else &(try self.ensureExtraSlot()).spec;
+        const base_pos: i32 = attn_states[0].offset + (if (slot == 0) self.rope_delta else 0);
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
+
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
-        var n_draft: usize = self.spec.queryWideBypass(
-            &draft_toks,
-            &draft_pars,
-            out_tokens.len,
-            native_spec.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
-            native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
-            native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
-        );
+        var n_draft: usize = if (slot == 0)
+            spec_ptr.queryWideBypass(
+                &draft_toks,
+                &draft_pars,
+                out_tokens.len,
+                native_spec.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+                native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+                native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+            )
+        else
+            spec_ptr.queryBypass(draft_toks[0..7], draft_pars[0..7]);
         const used_bypass = (n_draft > 0);
+
         if (used_bypass) {
             if (self.df2) |d| d.sync();
-        } else if (if (self.spec.max_nodes > 0) self.df2 else null) |d| {
-            // 27B dense verification is bandwidth-bound up to L=8, so keep the
-            // full drafter tree width instead of shrinking via AdaptiveDraftController.
-            const round_nodes = self.spec.max_nodes;
-            var lookup_toks: [15]u32 = undefined;
-            const lookup_n = self.spec.queryLookupChain(&lookup_toks);
-            const tree = try draftWithDf2Slot0(
-                d,
-                anchor_tok,
-                round_nodes,
-                @intCast(@max(base_pos, 0)),
-                sample_params,
-                round_seed,
-                lookup_toks[0..lookup_n],
-            );
-            const toks = tree.tokens();
-            const pars = tree.parents();
-            n_draft = @min(toks.len, 7);
-            for (0..n_draft) |i| {
-                draft_toks[i] = toks[i];
-                draft_pars[i] = @intCast(pars[i]);
+        } else if (if (spec_ptr.max_nodes > 0) self.df2 else null) |d| {
+            if (slot == 0) {
+                // 27B dense verification is bandwidth-bound up to L=8, so keep the
+                // full drafter tree width instead of shrinking via AdaptiveDraftController.
+                var lookup_toks: [15]u32 = undefined;
+                const lookup_n = spec_ptr.queryLookupChain(&lookup_toks);
+                const tree = try draftWithDf2Slot0(
+                    d,
+                    anchor_tok,
+                    spec_ptr.max_nodes,
+                    @intCast(@max(base_pos, 0)),
+                    sample_params,
+                    round_seed,
+                    lookup_toks[0..lookup_n],
+                );
+                const toks = tree.tokens();
+                const pars = tree.parents();
+                n_draft = @min(toks.len, 7);
+                for (0..n_draft) |i| {
+                    draft_toks[i] = toks[i];
+                    draft_pars[i] = @intCast(pars[i]);
+                }
+            } else {
+                n_draft = try draftWithDf2Slot1(d, anchor_tok, spec_ptr.max_nodes, draft_toks[0..7], draft_pars[0..7]);
             }
-            self.spec.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
+            spec_ptr.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
         }
-        if (n_draft == 0) {
+        if (n_draft == 0 and slot == 0) {
             return native_spec.plainStepFallback(self, self.cfg.vocab_size, anchor_tok, sample_params, out_tokens);
         }
 
-        const L: usize = @min(1 + n_draft, @min(@as(usize, 16), out_tokens.len));
+        const max_l: usize = if (slot == 0) @min(@as(usize, 16), out_tokens.len) else @min(@as(usize, 8), out_tokens.len);
         var verify_ids: [16]u32 = undefined;
         var parents: [16]i32 = undefined;
         var positions: [16]i32 = undefined;
-        verify_ids[0] = anchor_tok;
-        parents[0] = -1;
-        positions[0] = base_pos;
-        for (0..L - 1) |i| {
-            verify_ids[i + 1] = draft_toks[i];
-            parents[i + 1] = draft_pars[i] + 1;
-            const par_idx: usize = @intCast(parents[i + 1]);
-            positions[i + 1] = positions[par_idx] + 1;
-        }
+        const L = native_spec.buildVerifyTree(
+            anchor_tok,
+            draft_toks[0..n_draft],
+            draft_pars[0..n_draft],
+            true,
+            max_l,
+            &verify_ids,
+            &parents,
+            &positions,
+            base_pos,
+        );
 
         var need_sync = false;
-        for (&self.attn_states) |*s| {
+        for (attn_states) |*s| {
             if (s.offset + @as(i32, @intCast(L)) + 1 > s.cap) {
                 need_sync = true;
                 break;
             }
         }
         if (need_sync) q38_nv.qwen38_native_sync(self.eng);
-        for (&self.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L));
+        for (attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L));
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-        for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
-        for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
+        for (0..MAX_GDN) |gi| gdn_views[gi] = gdn_states[gi].toView();
+        for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toView();
 
         var row_rp: [16]q38_nv.DmlxRowSampleParams = undefined;
         if (sample_params) |p| {
@@ -1072,32 +1118,30 @@ pub const Qwen38NativeRunner = struct {
             return error.Qwen38NativeVerifyFailed;
         }
 
-        var pred_ids: [16]i32 = undefined;
-        for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
-
         var accepted_path: [16]i32 = undefined;
-        const acc_len: usize = if (vout.gpu_committed != 0 and vout.acc_len >= 1) blk_gc: {
-            const n = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
-            for (0..n) |i| {
-                const row_i: usize = @intCast(vout.accepted_path[i]);
-                accepted_path[i] = vout.accepted_path[i];
-                out_tokens[i] = @intCast(@max(pred_ids[row_i], 0));
-            }
-            break :blk_gc n;
-        } else native_spec.NativeSpecPlanner.walkGreedyTree(
+        const acc_len = native_spec.resolveAcceptedPath(
+            if (vout.gpu_committed != 0) vout.acc_len else 0,
+            &vout.accepted_path,
             verify_ids[0..L],
             parents[0..L],
-            pred_ids[0..L],
+            vout.argmax_ids[0..L],
             accepted_path[0..L],
             out_tokens[0..L],
         );
 
         if (self.df2) |d| {
-            if (!used_bypass and !d.is_dspine) {
-                d.observeVerifyTree(sample_params != null, verify_ids[0..L], parents[0..L], pred_ids[0..L]);
+            if (slot == 0 and !used_bypass and !d.is_dspine) {
+                d.observeVerifyTree(sample_params != null, verify_ids[0..L], parents[0..L], vout.argmax_ids[0..L]);
             }
             if (vout.tap_bf16) |tp| {
-                try d.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
+                if (slot == 0) {
+                    try d.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
+                } else {
+                    var paths: [1][8]i32 = .{@splat(0)};
+                    const n_obs = @min(acc_len, 8);
+                    for (0..n_obs) |i| paths[0][i] = accepted_path[i];
+                    try d.observeTapBatch(tp, @intCast(L), &.{slot}, &paths, &.{n_obs});
+                }
             }
         }
         if (vout.gpu_committed == 0) {
@@ -1105,10 +1149,14 @@ pub const Qwen38NativeRunner = struct {
                 return error.Qwen38NativeCommitFailed;
             }
         }
-        for (&self.attn_states) |*s| s.offset += @intCast(acc_len);
-        try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
-        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
-        self.spec.recordTokens(out_tokens[0..acc_len]);
+        for (attn_states) |*s| s.offset += @intCast(acc_len);
+        if (slot == 0) {
+            try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
+            spec_ptr.observeRoundWithCal(spec_ptr.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
+        } else {
+            spec_ptr.observeRound(used_bypass, L -| 1, acc_len -| 1);
+        }
+        spec_ptr.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }
 
@@ -1161,64 +1209,31 @@ pub const Qwen38NativeRunner = struct {
             });
         }
 
-        var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
-        var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
         const tail_window_start: usize = run_tokens.len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
         const max_chunk: usize = runtime_config.prefillChunkSize().chunk_tokens;
 
         var pos_off: usize = 0;
         var last_logits: ?[*]const u16 = null;
         while (pos_off < run_tokens.len) {
-            const start_pos: i32 = es.attn_states[0].offset;
             const chunk_len = @min(max_chunk, run_tokens.len - pos_off);
-            const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
-
-            for (&es.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(chunk_len));
-            for (0..MAX_GDN) |gi| gdn_views[gi] = es.gdn_states[gi].toView();
-            for (0..MAX_ATTN) |ai| attn_views[ai] = es.attn_states[ai].toView();
-
             const want_taps = (self.df2 != null) and (pos_off + chunk_len > tail_window_start);
-            const pinp: q38_nv.Qwen38PrefillInputs = .{
-                .token_ids = chunk.ptr,
-                .S = @intCast(chunk_len),
-                .start_pos = start_pos,
-                .compute_logits = if (is_last) 1 else 0,
-                .capture_taps = if (want_taps) 1 else 0,
-                .gdn_states = &gdn_views,
-                .attn_states = &attn_views,
-            };
-            var pout: q38_nv.Qwen38PrefillOutputs = undefined;
-            if (q38_nv.qwen38_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
-                return error.Qwen38NativePrefillFailed;
-            }
-            if (self.df2) |d| {
-                if (want_taps) {
-                    if (pout.tap_bf16) |tp| {
-                        try d.observePrefillWindow(1, tp, pos_off, chunk_len, run_tokens.len, is_last);
-                    }
-                } else {
-                    d.advanceSkippedSlot(1, chunk_len);
-                }
-            }
-            for (&es.attn_states) |*s| s.offset += @intCast(chunk_len);
-            if (is_last and pout.logits_bf16 != null) {
-                last_logits = @ptrCast(@alignCast(pout.logits_bf16.?));
-            }
+            for (&es.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(chunk_len));
+            if (try self.runGpuPrefillSubchunk(
+                1,
+                &es.gdn_states,
+                &es.attn_states,
+                run_tokens[pos_off .. pos_off + chunk_len],
+                pos_off,
+                run_tokens.len,
+                is_last,
+                want_taps,
+            )) |lp| last_logits = lp;
             pos_off += chunk_len;
         }
 
         const lptr = last_logits orelse return error.MissingLogits;
-        const vocab: usize = @intCast(self.cfg.vocab_size);
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        for (0..vocab) |v| {
-            const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-            if (f > best_val) {
-                best_val = f;
-                best_id = @intCast(v);
-            }
-        }
+        const best_id = nw.argmaxBf16(lptr[0..@intCast(self.cfg.vocab_size)], null);
         es.spec.recordPrompt(tokens, best_id);
         return best_id;
     }
@@ -1255,101 +1270,13 @@ pub const Qwen38NativeRunner = struct {
     ) !void {
         const B = active_slots.len;
         if (B == 0 or B > 2) return error.InvalidBatchSize;
+        self.flushPendingPrefixSave();
         if (B == 1) {
-            if (active_slots[0] == 0) {
-                if (sample_params) |ps| {
-                    if (ps[0].temperature > 0.0) {
-                        out_counts[0] = try self.stepSpeculativeSampled(anchors[0], ps[0], &out_tokens[0]);
-                        return;
-                    }
-                }
-                out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
-                return;
-            }
-            // Solo decode on slot 1
-            const es = try self.ensureExtraSlot();
-            var draft_toks: [7]u32 = undefined;
-            var draft_pars: [7]i32 = undefined;
-            var n_draft: usize = es.spec.queryBypass(&draft_toks, &draft_pars);
-            const used_bypass = (n_draft > 0);
-            if (used_bypass) {
-                if (self.df2) |d| d.sync();
-            } else if (if (es.spec.max_nodes > 0) self.df2 else null) |d| {
-                n_draft = try draftWithDf2Slot1(d, anchors[0], es.spec.max_nodes, &draft_toks, &draft_pars);
-                es.spec.graftDraftTree(&draft_toks, &draft_pars, &n_draft);
-            }
-            const L: usize = @min(1 + n_draft, 8);
-            var verify_ids: [8]u32 = undefined;
-            var parents: [8]i32 = undefined;
-            var positions: [8]i32 = undefined;
-            const base_pos: i32 = es.attn_states[0].offset;
-            verify_ids[0] = anchors[0];
-            parents[0] = -1;
-            positions[0] = base_pos;
-            for (0..L - 1) |i| {
-                verify_ids[i + 1] = draft_toks[i];
-                parents[i + 1] = draft_pars[i] + 1;
-                positions[i + 1] = positions[@intCast(parents[i + 1])] + 1;
-            }
-            for (&es.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L));
-            var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
-            var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-            for (0..MAX_GDN) |gi| gdn_views[gi] = es.gdn_states[gi].toView();
-            for (0..MAX_ATTN) |ai| attn_views[ai] = es.attn_states[ai].toView();
-            const solo_sampled = (sample_params != null and sample_params.?[0].temperature > 0.0);
-            var solo_rp: [8]q38_nv.DmlxRowSampleParams = undefined;
-            if (solo_sampled) {
-                const p = sample_params.?[0];
-                native_spec.fillRowSampleParams(q38_nv.DmlxRowSampleParams, solo_rp[0..L], positions[0..L], p.temperature, p.top_k, p.top_p, p.rand.int(u64), false);
-            }
-            const vinp: q38_nv.Qwen38VerifyInputs = .{
-                .token_ids = &verify_ids,
-                .parents = &parents,
-                .positions = &positions,
-                .L = @intCast(L),
-                .compute_argmax = if (solo_sampled) 0 else 1,
-                .gdn_states = &gdn_views,
-                .attn_states = &attn_views,
-                .gpu_commit_cap_out = @intCast(L),
-                .row_sample_params = if (solo_sampled) &solo_rp else null,
-            };
-            var vout: q38_nv.Qwen38VerifyOutputs = undefined;
-            if (q38_nv.qwen38_native_verify_tree(self.eng, &vinp, &vout) != 0) return error.Qwen38NativeVerifyFailed;
-            var pred_ids: [8]i32 = undefined;
-            for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
-            var accepted_path: [16]i32 = undefined;
-            const acc_len: usize = if (vout.gpu_committed != 0 and vout.acc_len >= 1) blk_gc: {
-                const n = @min(@as(usize, @intCast(vout.acc_len)), L);
-                for (0..n) |i| {
-                    const row_i: usize = @intCast(vout.accepted_path[i]);
-                    accepted_path[i] = vout.accepted_path[i];
-                    out_tokens[0][i] = @intCast(@max(pred_ids[row_i], 0));
-                }
-                break :blk_gc n;
-            } else native_spec.NativeSpecPlanner.walkGreedyTree(
-                verify_ids[0..L],
-                parents[0..L],
-                pred_ids[0..L],
-                accepted_path[0..L],
-                out_tokens[0][0..L],
-            );
-            if (self.df2) |d| {
-                if (vout.tap_bf16) |tp| {
-                    var paths: [1][8]i32 = .{@splat(0)};
-                    const n_obs = @min(acc_len, 8);
-                    for (0..n_obs) |i| paths[0][i] = accepted_path[i];
-                    try d.observeTapBatch(tp, @intCast(L), &.{1}, &paths, &.{n_obs});
-                }
-            }
-            if (vout.gpu_committed == 0) {
-                if (q38_nv.qwen38_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &gdn_views, &attn_views) != 0) {
-                    return error.Qwen38NativeCommitFailed;
-                }
-            }
-            for (&es.attn_states) |*s| s.offset += @intCast(acc_len);
-            es.spec.observeRound(used_bypass, L - 1, acc_len - 1);
-            es.spec.recordTokens(out_tokens[0][0..acc_len]);
-            out_counts[0] = acc_len;
+            const p0: ?generation.NativeSampleParams = if (sample_params) |ps|
+                (if (ps[0].temperature > 0.0) ps[0] else null)
+            else
+                null;
+            out_counts[0] = try self.stepSpeculativeSlot(active_slots[0], anchors[0], p0, &out_tokens[0]);
             return;
         }
 
@@ -1428,30 +1355,14 @@ pub const Qwen38NativeRunner = struct {
             }
         }
 
-        const L_a: usize = @min(1 + len_a, 5);
-        const L_b: usize = @min(1 + len_b, 8 - L_a);
         var ids_a: [5]u32 = undefined;
         var pars_a: [5]i32 = undefined;
         var pos_a: [5]i32 = undefined;
-        ids_a[0] = anc_a;
-        pars_a[0] = -1;
-        pos_a[0] = self.attn_states[0].offset;
-        for (0..L_a - 1) |i| {
-            ids_a[i + 1] = dt_a[i];
-            pars_a[i + 1] = dp_a[i] + 1;
-            pos_a[i + 1] = pos_a[@intCast(pars_a[i + 1])] + 1;
-        }
+        const L_a = native_spec.buildVerifyTree(anc_a, dt_a[0..len_a], dp_a[0..len_a], true, 5, &ids_a, &pars_a, &pos_a, self.attn_states[0].offset);
         var ids_b: [5]u32 = undefined;
         var pars_b: [5]i32 = undefined;
         var pos_b: [5]i32 = undefined;
-        ids_b[0] = anc_b;
-        pars_b[0] = -1;
-        pos_b[0] = es.attn_states[0].offset;
-        for (0..L_b - 1) |i| {
-            ids_b[i + 1] = dt_b[i];
-            pars_b[i + 1] = dp_b[i] + 1;
-            pos_b[i + 1] = pos_b[@intCast(pars_b[i + 1])] + 1;
-        }
+        const L_b = native_spec.buildVerifyTree(anc_b, dt_b[0..len_b], dp_b[0..len_b], true, 8 - L_a, &ids_b, &pars_b, &pos_b, es.attn_states[0].offset);
 
         for (&self.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L_a));
         for (&es.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L_b));

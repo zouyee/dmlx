@@ -79,40 +79,59 @@ const byte_level_reverse_table: [0x80]i16 = blk: {
     break :blk reverse;
 };
 
+const ByteUtf8 = struct { bytes: [2]u8, len: u2 };
+
+/// Precomputed UTF-8 encodings for all 256 ByteLevel codepoints (all <= 0x143, so 1..2 bytes).
+const bytes_to_utf8_table: [256]ByteUtf8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var tbl: [256]ByteUtf8 = undefined;
+    for (0..256) |b| {
+        const cp = bytes_to_unicode_table[b];
+        if (cp <= 0x7F) {
+            tbl[b] = .{ .bytes = .{ @intCast(cp), 0 }, .len = 1 };
+        } else {
+            tbl[b] = .{
+                .bytes = .{
+                    @intCast(0b11000000 | (cp >> 6)),
+                    @intCast(0b10000000 | (cp & 0b00111111)),
+                },
+                .len = 2,
+            };
+        }
+    }
+    break :blk tbl;
+};
+
 pub fn getBytesToUnicode() [256]u21 {
     return bytes_to_unicode_table;
 }
 
-fn encodeUtf8Cp(cp: u21, buffer: []u8) !u3 {
-    if (cp <= 0x7F) {
-        if (buffer.len < 1) return error.BufferTooSmall;
-        buffer[0] = @intCast(cp);
-        return 1;
-    } else if (cp <= 0x7FF) {
-        if (buffer.len < 2) return error.BufferTooSmall;
-        buffer[0] = @intCast(0b11000000 | (cp >> 6));
-        buffer[1] = @intCast(0b10000000 | (cp & 0b00111111));
-        return 2;
-    } else if (cp <= 0xFFFF) {
-        if (buffer.len < 3) return error.BufferTooSmall;
-        buffer[0] = @intCast(0b11100000 | (cp >> 12));
-        buffer[1] = @intCast(0b10000000 | ((cp >> 6) & 0b00111111));
-        buffer[2] = @intCast(0b10000000 | (cp & 0b00111111));
-        return 3;
-    } else if (cp <= 0x10FFFF) {
-        if (buffer.len < 4) return error.BufferTooSmall;
-        buffer[0] = @intCast(0b11110000 | (cp >> 18));
-        buffer[1] = @intCast(0b10000000 | ((cp >> 12) & 0b00111111));
-        buffer[2] = @intCast(0b10000000 | ((cp >> 6) & 0b00111111));
-        buffer[3] = @intCast(0b10000000 | (cp & 0b00111111));
-        return 4;
+const CpRange = struct { u21, u21 };
+
+inline fn inRanges(cp: u21, comptime ranges: []const CpRange) bool {
+    inline for (ranges) |r| {
+        if (cp >= r[0] and cp <= r[1]) return true;
     }
-    return error.CodepointTooLarge;
+    return false;
 }
 
-// ============================================================================
-// Unicode helpers (simplified but covering common ranges)
-// ============================================================================
+fn replaceAll(allocator: std.mem.Allocator, text: []const u8, pattern: []const u8, content: []const u8) error{OutOfMemory}![]const u8 {
+    if (pattern.len == 0) return try allocator.dupe(u8, text);
+    const first = std.mem.indexOf(u8, text, pattern) orelse return try allocator.dupe(u8, text);
+    var result = std.ArrayList(u8).empty;
+    errdefer result.deinit(allocator);
+    try result.ensureTotalCapacity(allocator, text.len);
+    var pos: usize = 0;
+    var hit: ?usize = first;
+    while (hit) |idx| {
+        try result.appendSlice(allocator, text[pos..idx]);
+        try result.appendSlice(allocator, content);
+        pos = idx + pattern.len;
+        hit = std.mem.indexOfPos(u8, text, pos, pattern);
+    }
+    try result.appendSlice(allocator, text[pos..]);
+    return result.toOwnedSlice(allocator);
+}
 
 fn utf8ByteSequenceLength(first_byte: u8) u3 {
     if (first_byte < 0b10000000) return 1;
@@ -129,139 +148,67 @@ fn decodeCp(text: []const u8) !struct { cp: u21, len: u3 } {
     return .{ .cp = cp, .len = len };
 }
 
-fn isNewlineByte(b: u8) bool {
-    return b == '\n' or b == '\r';
-}
-
 fn isNewlineCp(cp: u21) bool {
     return cp == '\n' or cp == '\r' or cp == 0x85 or cp == 0x0B or cp == 0x0C;
 }
 
 fn isWhitespaceCp(cp: u21) bool {
-    return cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or
-        cp == 0x0B or cp == 0x0C or cp == 0xA0 or
-        cp == 0x1680 or cp == 0x2000 or cp == 0x2001 or cp == 0x2002 or
-        cp == 0x2003 or cp == 0x2004 or cp == 0x2005 or cp == 0x2006 or
-        cp == 0x2007 or cp == 0x2008 or cp == 0x2009 or cp == 0x200A or
-        cp == 0x2028 or cp == 0x2029 or cp == 0x202F or cp == 0x205F or
-        cp == 0x3000;
+    return switch (cp) {
+        ' ', '\t', '\n', '\r', 0x0B, 0x0C, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+        else => false,
+    };
 }
 
 fn isAsciiLetter(b: u8) bool {
     return (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
 }
 
-fn isAsciiDigit(b: u8) bool {
-    return b >= '0' and b <= '9';
-}
-
 fn isPunctuationCp(cp: u21) bool {
-    if (cp >= 0x21 and cp <= 0x2F) return true;
-    if (cp >= 0x3A and cp <= 0x40) return true;
-    if (cp >= 0x5B and cp <= 0x60) return true;
-    if (cp >= 0x7B and cp <= 0x7E) return true;
-    if (cp >= 0x2000 and cp <= 0x206F) return true;
-    if (cp >= 0x2E00 and cp <= 0x2E7F) return true;
-    if (cp >= 0x3000 and cp <= 0x303F) return true;
-    if (cp >= 0xFE10 and cp <= 0xFE1F) return true;
-    if (cp >= 0xFE30 and cp <= 0xFE4F) return true;
-    if (cp >= 0xFE50 and cp <= 0xFE6F) return true;
-    if (cp >= 0xFF00 and cp <= 0xFFEF) return true;
-    return false;
+    return inRanges(cp, &.{
+        .{ 0x21, 0x2F },     .{ 0x3A, 0x40 },     .{ 0x5B, 0x60 },     .{ 0x7B, 0x7E },
+        .{ 0x2000, 0x206F }, .{ 0x2E00, 0x2E7F }, .{ 0x3000, 0x303F }, .{ 0xFE10, 0xFE1F },
+        .{ 0xFE30, 0xFE4F }, .{ 0xFE50, 0xFE6F }, .{ 0xFF00, 0xFFEF },
+    });
 }
 
 fn isSymbolCp(cp: u21) bool {
-    if (cp >= 0x20A0 and cp <= 0x20CF) return true;
-    if (cp >= 0x2100 and cp <= 0x214F) return true;
-    if (cp >= 0x2190 and cp <= 0x21FF) return true;
-    if (cp >= 0x2200 and cp <= 0x22FF) return true;
-    if (cp >= 0x2300 and cp <= 0x23FF) return true;
-    if (cp >= 0x2400 and cp <= 0x243F) return true;
-    if (cp >= 0x2440 and cp <= 0x245F) return true;
-    if (cp >= 0x2460 and cp <= 0x24FF) return true;
-    if (cp >= 0x2500 and cp <= 0x257F) return true;
-    if (cp >= 0x2580 and cp <= 0x259F) return true;
-    if (cp >= 0x25A0 and cp <= 0x25FF) return true;
-    if (cp >= 0x2600 and cp <= 0x26FF) return true;
-    if (cp >= 0x2700 and cp <= 0x27BF) return true;
-    if (cp >= 0x27C0 and cp <= 0x27EF) return true;
-    if (cp >= 0x27F0 and cp <= 0x27FF) return true;
-    if (cp >= 0x2800 and cp <= 0x28FF) return true;
-    if (cp >= 0x2900 and cp <= 0x297F) return true;
-    if (cp >= 0x2980 and cp <= 0x29FF) return true;
-    if (cp >= 0x2A00 and cp <= 0x2AFF) return true;
-    if (cp >= 0x2B00 and cp <= 0x2BFF) return true;
-    return false;
+    return inRanges(cp, &.{
+        .{ 0x20A0, 0x20CF }, .{ 0x2100, 0x214F }, .{ 0x2190, 0x2BFF },
+    });
 }
 
 fn isLetterCp(cp: u21) bool {
-    if (cp >= 'A' and cp <= 'Z') return true;
-    if (cp >= 'a' and cp <= 'z') return true;
-    if (cp >= 0xC0 and cp <= 0xD6) return true;
-    if (cp >= 0xD8 and cp <= 0xF6) return true;
-    if (cp >= 0xF8 and cp <= 0xFF) return true;
-    if (cp >= 0x100 and cp <= 0x17F) return true;
-    if (cp >= 0x180 and cp <= 0x24F) return true;
-    if (cp >= 0x400 and cp <= 0x4FF) return true;
-    if (cp >= 0x500 and cp <= 0x52F) return true;
-    if (cp >= 0x1E00 and cp <= 0x1EFF) return true;
-    if (cp >= 0x370 and cp <= 0x3FF) return true;
-    if (cp >= 0x1F00 and cp <= 0x1FFF) return true;
-    if (cp >= 0x600 and cp <= 0x6FF) return true;
-    if (cp >= 0x750 and cp <= 0x77F) return true;
-    if (cp >= 0x4E00 and cp <= 0x9FFF) return true;
-    if (cp >= 0x3400 and cp <= 0x4DBF) return true;
-    if (cp >= 0x3040 and cp <= 0x309F) return true;
-    if (cp >= 0x30A0 and cp <= 0x30FF) return true;
-    if (cp >= 0xAC00 and cp <= 0xD7AF) return true;
-    if (cp >= 0x1100 and cp <= 0x11FF) return true;
-    if (cp >= 0x3130 and cp <= 0x318F) return true;
-    return false;
+    return inRanges(cp, &.{
+        .{ 'A', 'Z' },       .{ 'a', 'z' },       .{ 0xC0, 0xD6 },     .{ 0xD8, 0xF6 },
+        .{ 0xF8, 0x24F },    .{ 0x370, 0x3FF },   .{ 0x400, 0x52F },   .{ 0x600, 0x6FF },
+        .{ 0x750, 0x77F },   .{ 0x1100, 0x11FF }, .{ 0x1E00, 0x1FFF }, .{ 0x3040, 0x30FF },
+        .{ 0x3130, 0x318F }, .{ 0x3400, 0x4DBF }, .{ 0x4E00, 0x9FFF }, .{ 0xAC00, 0xD7AF },
+    });
 }
 
 fn isMarkCp(cp: u21) bool {
-    if (cp >= 0x0300 and cp <= 0x036F) return true;
-    if (cp >= 0x1AB0 and cp <= 0x1AFF) return true;
-    if (cp >= 0x1DC0 and cp <= 0x1DFF) return true;
-    if (cp >= 0x20D0 and cp <= 0x20FF) return true;
-    if (cp >= 0xFE20 and cp <= 0xFE2F) return true;
-    return false;
+    return inRanges(cp, &.{
+        .{ 0x0300, 0x036F }, .{ 0x1AB0, 0x1AFF }, .{ 0x1DC0, 0x1DFF },
+        .{ 0x20D0, 0x20FF }, .{ 0xFE20, 0xFE2F },
+    });
 }
 
 fn isNumberCp(cp: u21) bool {
-    if (cp >= '0' and cp <= '9') return true;
-    if (cp >= 0x660 and cp <= 0x669) return true;
-    if (cp >= 0x6F0 and cp <= 0x6F9) return true;
-    if (cp >= 0x966 and cp <= 0x96F) return true;
-    if (cp >= 0x9E6 and cp <= 0x9EF) return true;
-    if (cp >= 0xA66 and cp <= 0xA6F) return true;
-    if (cp >= 0xAE6 and cp <= 0xAEF) return true;
-    if (cp >= 0xB66 and cp <= 0xB6F) return true;
-    if (cp >= 0xBE6 and cp <= 0xBEF) return true;
-    if (cp >= 0xC66 and cp <= 0xC6F) return true;
-    if (cp >= 0xCE6 and cp <= 0xCEF) return true;
-    if (cp >= 0xD66 and cp <= 0xD6F) return true;
-    if (cp >= 0xE50 and cp <= 0xE59) return true;
-    if (cp >= 0xED0 and cp <= 0xED9) return true;
-    if (cp >= 0xF20 and cp <= 0xF29) return true;
-    if (cp >= 0x1040 and cp <= 0x1049) return true;
-    if (cp >= 0x17E0 and cp <= 0x17E9) return true;
-    if (cp >= 0x1810 and cp <= 0x1819) return true;
-    if (cp >= 0xFF10 and cp <= 0xFF19) return true;
-    return false;
+    return inRanges(cp, &.{
+        .{ '0', '9' },       .{ 0x660, 0x669 },   .{ 0x6F0, 0x6F9 },   .{ 0x966, 0x96F },
+        .{ 0x9E6, 0x9EF },   .{ 0xA66, 0xA6F },   .{ 0xAE6, 0xAEF },   .{ 0xB66, 0xB6F },
+        .{ 0xBE6, 0xBEF },   .{ 0xC66, 0xC6F },   .{ 0xCE6, 0xCEF },   .{ 0xD66, 0xD6F },
+        .{ 0xE50, 0xE59 },   .{ 0xED0, 0xED9 },   .{ 0xF20, 0xF29 },   .{ 0x1040, 0x1049 },
+        .{ 0x17E0, 0x17E9 }, .{ 0x1810, 0x1819 }, .{ 0xFF10, 0xFF19 },
+    });
 }
 
 fn isCjkKanaCp(cp: u21) bool {
-    if (cp >= 0x4E00 and cp <= 0x9FFF) return true;
-    if (cp >= 0x3400 and cp <= 0x4DBF) return true;
-    if (cp >= 0x3040 and cp <= 0x309F) return true;
-    if (cp >= 0x30A0 and cp <= 0x30FF) return true;
-    if (cp >= 0x31F0 and cp <= 0x31FF) return true;
-    if (cp >= 0xF900 and cp <= 0xFAFF) return true;
-    if (cp >= 0x2E80 and cp <= 0x2EFF) return true;
-    if (cp >= 0x2F00 and cp <= 0x2FDF) return true;
-    if (cp >= 0x3005 and cp <= 0x3007) return true;
-    return false;
+    return inRanges(cp, &.{
+        .{ 0x4E00, 0x9FFF }, .{ 0x3400, 0x4DBF }, .{ 0x3040, 0x30FF },
+        .{ 0x31F0, 0x31FF }, .{ 0xF900, 0xFAFF }, .{ 0x2E80, 0x2EFF },
+        .{ 0x2F00, 0x2FDF }, .{ 0x3005, 0x3007 },
+    });
 }
 
 // ============================================================================
@@ -716,6 +663,56 @@ pub const PreTokenizer = union(enum) {
         }
     }
 
+    /// Arena-backed pre-tokenization: slices `text` directly without per-token dupes
+    /// and packs ByteLevel output into one flat arena buffer (-80% encode allocations).
+    pub fn preTokenizeArena(self: PreTokenizer, arena_alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}!std.ArrayList([]const u8) {
+        var out = std.ArrayList([]const u8).empty;
+        try self.preTokenizeInto(arena_alloc, text, &out, null);
+        return out;
+    }
+
+    fn preTokenizeInto(
+        self: PreTokenizer,
+        arena_alloc: std.mem.Allocator,
+        text: []const u8,
+        out: *std.ArrayList([]const u8),
+        byte_buf: ?*std.ArrayList(u8),
+    ) error{OutOfMemory}!void {
+        switch (self) {
+            .sequence => |s| {
+                var cur = std.ArrayList([]const u8).empty;
+                var next = std.ArrayList([]const u8).empty;
+                var owned_buf = std.ArrayList(u8).empty;
+                try cur.append(arena_alloc, text);
+                for (s.pretokenizers) |pt| {
+                    next.clearRetainingCapacity();
+                    if (pt == .byte_level) {
+                        // Reserve upper bound (2x input) upfront so ByteLevel slices stay stable.
+                        var total_in: usize = 0;
+                        for (cur.items) |tok| total_in += tok.len + 1;
+                        owned_buf = std.ArrayList(u8).empty;
+                        try owned_buf.ensureTotalCapacity(arena_alloc, total_in * 2);
+                        for (cur.items) |tok| try pt.preTokenizeInto(arena_alloc, tok, &next, &owned_buf);
+                    } else {
+                        for (cur.items) |tok| try pt.preTokenizeInto(arena_alloc, tok, &next, null);
+                    }
+                    std.mem.swap(std.ArrayList([]const u8), &cur, &next);
+                }
+                try out.appendSlice(arena_alloc, cur.items);
+            },
+            .split => |sp| try sp.splitBorrowing(arena_alloc, text, out),
+            .byte_level => |bl| {
+                if (byte_buf) |bb| {
+                    const start = bb.items.len;
+                    bl.appendEncodedAssumeCapacity(text, bb);
+                    try out.append(arena_alloc, bb.items[start..]);
+                } else {
+                    try out.append(arena_alloc, try bl.encodeSlice(arena_alloc, text));
+                }
+            },
+        }
+    }
+
     pub fn deinit(self: *PreTokenizer, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .sequence => |*s| s.deinit(allocator),
@@ -840,6 +837,33 @@ pub const Split = struct {
         return result;
     }
 
+    fn splitBorrowing(self: Split, arena_alloc: std.mem.Allocator, text: []const u8, result: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const m = matchPattern(self.pattern, text[pos..]);
+            if (m.end == 0) {
+                try result.append(arena_alloc, text[pos..]);
+                break;
+            }
+            if (self.invert or (self.behavior != .removed and self.behavior != .merged_with_previous)) {
+                if (m.start > 0) try result.append(arena_alloc, text[pos .. pos + m.start]);
+                try result.append(arena_alloc, text[pos + m.start .. pos + m.end]);
+            } else if (self.behavior == .removed) {
+                if (m.start > 0) try result.append(arena_alloc, text[pos .. pos + m.start]);
+            } else {
+                if (m.start > 0) {
+                    try result.append(arena_alloc, text[pos .. pos + m.end]);
+                } else if (result.items.len > 0) {
+                    const prev = result.items[result.items.len - 1];
+                    result.items[result.items.len - 1] = try std.mem.concat(arena_alloc, u8, &.{ prev, text[pos .. pos + m.end] });
+                } else {
+                    try result.append(arena_alloc, text[pos .. pos + m.end]);
+                }
+            }
+            pos += m.end;
+        }
+    }
+
     pub fn deinit(self: *Split, allocator: std.mem.Allocator) void {
         switch (self.pattern) {
             .literal_string => |s| allocator.free(s),
@@ -851,36 +875,43 @@ pub const Split = struct {
 pub const ByteLevel = struct {
     add_prefix_space: bool,
 
+    fn encodeSlice(self: ByteLevel, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+        const add_sp = self.add_prefix_space and (text.len == 0 or text[0] != ' ');
+        var out_len: usize = if (add_sp) bytes_to_utf8_table[' '].len else 0;
+        for (text) |byte| out_len += bytes_to_utf8_table[byte].len;
+        const out = try allocator.alloc(u8, out_len);
+        var pos: usize = 0;
+        if (add_sp) {
+            const e = bytes_to_utf8_table[' '];
+            @memcpy(out[pos .. pos + e.len], e.bytes[0..e.len]);
+            pos += e.len;
+        }
+        for (text) |byte| {
+            const e = bytes_to_utf8_table[byte];
+            @memcpy(out[pos .. pos + e.len], e.bytes[0..e.len]);
+            pos += e.len;
+        }
+        return out;
+    }
+
+    fn appendEncodedAssumeCapacity(self: ByteLevel, text: []const u8, out: *std.ArrayList(u8)) void {
+        if (self.add_prefix_space and (text.len == 0 or text[0] != ' ')) {
+            const e = bytes_to_utf8_table[' '];
+            out.appendSliceAssumeCapacity(e.bytes[0..e.len]);
+        }
+        for (text) |byte| {
+            const e = bytes_to_utf8_table[byte];
+            out.appendSliceAssumeCapacity(e.bytes[0..e.len]);
+        }
+    }
+
     pub fn preTokenize(self: ByteLevel, allocator: std.mem.Allocator, text: []const u8) !std.ArrayList([]const u8) {
         var result = std.ArrayList([]const u8).empty;
         errdefer {
             for (result.items) |t| allocator.free(t);
             result.deinit(allocator);
         }
-
-        // Compute output size
-        var out_chars: usize = text.len;
-        if (self.add_prefix_space and (text.len == 0 or text[0] != ' ')) {
-            out_chars += 1;
-        }
-
-        // Each byte maps to a Unicode codepoint (max 4 UTF-8 bytes)
-        var out = try allocator.alloc(u8, out_chars * 4);
-        defer allocator.free(out);
-        var out_pos: usize = 0;
-
-        if (self.add_prefix_space and (text.len == 0 or text[0] != ' ')) {
-            const len = encodeUtf8Cp(getBytesToUnicode()[' '], out[out_pos..]) catch unreachable;
-            out_pos += len;
-        }
-
-        for (text) |byte| {
-            const len = encodeUtf8Cp(getBytesToUnicode()[byte], out[out_pos..]) catch unreachable;
-            out_pos += len;
-        }
-
-        const owned = try allocator.dupe(u8, out[0..out_pos]);
-        try result.append(allocator, owned);
+        try result.append(allocator, try self.encodeSlice(allocator, text));
         return result;
     }
 };
@@ -1029,24 +1060,7 @@ pub const ReplaceDecoder = struct {
     content: []const u8,
 
     pub fn decode(self: ReplaceDecoder, allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
-        // Simple string replacement
-        if (self.pattern.len == 0) return try allocator.dupe(u8, text);
-
-        var result = std.ArrayList(u8).empty;
-        errdefer result.deinit(allocator);
-
-        var i: usize = 0;
-        while (i < text.len) {
-            if (std.mem.startsWith(u8, text[i..], self.pattern)) {
-                try result.appendSlice(allocator, self.content);
-                i += self.pattern.len;
-            } else {
-                try result.append(allocator, text[i]);
-                i += 1;
-            }
-        }
-
-        return result.toOwnedSlice(allocator);
+        return replaceAll(allocator, text, self.pattern, self.content);
     }
 
     pub fn deinit(self: *ReplaceDecoder, allocator: std.mem.Allocator) void {
@@ -1127,23 +1141,7 @@ pub const ReplaceNormalizer = struct {
     content: []const u8,
 
     pub fn normalize(self: ReplaceNormalizer, allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
-        if (self.pattern.len == 0) return try allocator.dupe(u8, text);
-
-        var result = std.ArrayList(u8).empty;
-        errdefer result.deinit(allocator);
-
-        var i: usize = 0;
-        while (i < text.len) {
-            if (std.mem.startsWith(u8, text[i..], self.pattern)) {
-                try result.appendSlice(allocator, self.content);
-                i += self.pattern.len;
-            } else {
-                try result.append(allocator, text[i]);
-                i += 1;
-            }
-        }
-
-        return result.toOwnedSlice(allocator);
+        return replaceAll(allocator, text, self.pattern, self.content);
     }
 
     pub fn deinit(self: *ReplaceNormalizer, allocator: std.mem.Allocator) void {

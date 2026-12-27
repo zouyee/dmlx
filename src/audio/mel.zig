@@ -352,14 +352,6 @@ fn fillMelFilterbank(weights: []f32, n_mels: usize, bin_start: ?[]u16, bin_end: 
     }
 }
 
-/// Build Whisper/librosa Slaney Mel filterbank of shape `[n_mels, n_freqs]`
-/// stored in row-major `[m * n_freqs + f]` order.
-pub fn buildMelFilterbankTransposed(allocator: std.mem.Allocator, n_mels: usize) ![]f32 {
-    const weights = try allocator.alloc(f32, n_mels * n_freqs);
-    fillMelFilterbank(weights, n_mels, null, null);
-    return weights;
-}
-
 const CachedFilterbankView = struct {
     weights: []const f32,
     bin_start: []const u16,

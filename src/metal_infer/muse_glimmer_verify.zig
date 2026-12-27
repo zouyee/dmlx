@@ -118,94 +118,6 @@ pub const c_api = struct {
     pub const muse_glimmer_native_prefill_ane = outer.muse_glimmer_native_prefill_ane;
     pub const muse_glimmer_native_set_tap_layers = outer.muse_glimmer_native_set_tap_layers;
     pub const muse_glimmer_native_taps_bf16 = outer.muse_glimmer_native_taps_bf16;
-    pub const muse_glimmer_native_read_logits_row = outer.muse_glimmer_native_read_logits_row;
-};
-
-pub const MuseGlimmerNativeEngine = struct {
-    handle: *c_api.OpaqueHandle,
-    vocab_size: usize,
-    hidden_size: usize,
-    tap_count: usize,
-    kv_capacity: usize,
-    max_kv_capacity: usize,
-    full_attn_kv_bits: u8,
-
-    pub fn deinit(self: *MuseGlimmerNativeEngine) void {
-        c_api.muse_glimmer_native_destroy(self.handle);
-    }
-
-    pub fn rollbackKv(self: *MuseGlimmerNativeEngine, new_pos: usize) void {
-        c_api.muse_glimmer_native_rollback_kv(self.handle, @intCast(new_pos));
-    }
-
-    pub fn forward(
-        self: *MuseGlimmerNativeEngine,
-        inputs_f32: []const f32,
-        n_tokens: usize,
-        start_pos: usize,
-        out_logits_f32: []f32,
-        out_taps_f32: ?[]f32,
-    ) !void {
-        if (inputs_f32.len != n_tokens * self.hidden_size) return error.InvalidInputLength;
-        if (out_logits_f32.len != n_tokens * self.vocab_size) return error.InvalidOutputLength;
-        const taps_ptr: ?[*]f32 = if (out_taps_f32) |t| blk: {
-            if (t.len != n_tokens * self.tap_count * self.hidden_size) return error.InvalidTapLength;
-            break :blk t.ptr;
-        } else null;
-        const rc = c_api.muse_glimmer_native_forward(
-            self.handle,
-            inputs_f32.ptr,
-            @intCast(n_tokens),
-            @intCast(start_pos),
-            out_logits_f32.ptr,
-            taps_ptr,
-        );
-        if (rc != 0) return error.MetalForwardFailed;
-    }
-
-    pub fn forwardIdsEx(
-        self: *MuseGlimmerNativeEngine,
-        token_ids: []const u32,
-        start_pos: usize,
-        logits_last_only: bool,
-        out_logits_f32: ?[]f32,
-        out_argmax_ids: ?[]i32,
-        out_hidden_f32: ?[]f32,
-        out_taps_f32: ?[]f32,
-    ) !void {
-        const n_tokens = token_ids.len;
-        if (n_tokens == 0 or n_tokens > 16) return error.InvalidInputLength;
-        const lm_rows: usize = if (logits_last_only and n_tokens > 1) 1 else n_tokens;
-        const logits_ptr: ?[*]f32 = if (out_logits_f32) |l| blk: {
-            if (l.len != lm_rows * self.vocab_size) return error.InvalidOutputLength;
-            break :blk l.ptr;
-        } else null;
-        const argmax_ptr: ?[*]i32 = if (out_argmax_ids) |a| blk: {
-            if (a.len != lm_rows) return error.InvalidOutputLength;
-            break :blk a.ptr;
-        } else null;
-        const hidden_ptr: ?[*]f32 = if (out_hidden_f32) |h| blk: {
-            if (h.len != n_tokens * self.hidden_size) return error.InvalidOutputLength;
-            break :blk h.ptr;
-        } else null;
-        const taps_ptr: ?[*]f32 = if (out_taps_f32) |t| blk: {
-            if (t.len != n_tokens * self.tap_count * self.hidden_size) return error.InvalidTapLength;
-            break :blk t.ptr;
-        } else null;
-        const rc = c_api.muse_glimmer_native_forward_ids_ex(
-            self.handle,
-            token_ids.ptr,
-            @intCast(n_tokens),
-            @intCast(start_pos),
-            if (logits_last_only) 1 else 0,
-            logits_ptr,
-            argmax_ptr,
-            hidden_ptr,
-            taps_ptr,
-        );
-        if (rc == -2) return error.KvCapacityExceeded;
-        if (rc != 0) return error.MetalForwardFailed;
-    }
 };
 
 const MUSE_WEIGHT_F32: i32 = @intFromEnum(c_api.MuseWeightKind.f32);
@@ -533,26 +445,16 @@ fn resolveDispatchPlan(eng: *const MuseEngineImpl, n_tokens: i32) MuseDispatchPl
 }
 
 fn drainPendingCommit(eng: *MuseEngineImpl) void {
-    if (eng.pending_commit_cb) |cb| {
-        mtl.dmlx_mtl_cmdbuf_wait(cb);
-        shim.release(&eng.pending_commit_cb);
-    }
+    vc.waitReleaseCb(&eng.pending_commit_cb);
+}
+
+fn ensureMuseLogits(eng: *MuseEngineImpl) ?*anyopaque {
+    return vc.ensureLazyBuf(eng.dev.?, &eng.b_logits, @as(usize, MUSE_MAX_LOGITS_TOKENS) * @as(usize, @intCast(eng.vocab_size)) * @sizeOf(f32), false, eng.residency_set);
 }
 
 fn drainQueue(eng: *MuseEngineImpl) void {
     drainPendingCommit(eng);
     vc.drainQueue(eng.queue);
-}
-
-fn bindQuantLinear(enc: *anyopaque, ec: *shim.EncoderCache, pso: ?*anyopaque, x: ?*anyopaque, x_off: usize, lin: *const MuseLinearBuf, out: ?*anyopaque) void {
-    ec.setPso(enc, pso);
-    ec.setBuf(enc, x, x_off, 0);
-    ec.setBuf(enc, lin.w.buf, lin.w.offset, 1);
-    ec.setBuf(enc, lin.scales.buf, lin.scales.offset, 2);
-    ec.setBuf(enc, lin.biases.buf, lin.biases.offset, 3);
-    ec.setBuf(enc, out, 0, 4);
-    ec.setBytes(enc, &lin.k, @sizeOf(i32), 5);
-    ec.setBytes(enc, &lin.n, @sizeOf(i32), 6);
 }
 
 fn encodeLinearOff(
@@ -571,71 +473,65 @@ fn encodeLinearOff(
     const K = lin.k;
     const N = lin.n;
     const plan = resolveDispatchPlan(eng, n_tokens);
+    const ce = vc.CmdEncoder.init(enc, ec);
+    const x_bf = vc.bo(x_bf16, x_bf16_off);
     if (lin.weight_kind == MUSE_WEIGHT_Q4) {
         if ((plan.use_prefill_gemm or (n_tokens >= 2 and !eng.legacy_qmm)) and
             eng.prefill_gemm != null and (K & 63) == 0 and lin.group_size == 64)
         {
             const encodeFn = if (x_is_f16 != 0) &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16 else &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64;
             _ = encodeFn(eng.prefill_gemm, enc, x_bf16, x_bf16_off, lin.w.buf, lin.w.offset, lin.scales.buf, lin.scales.offset, lin.biases.buf, lin.biases.offset, out, 0, @intCast(n_tokens), @intCast(N), @intCast(K), 1);
-            ec.reset();
+            ce.reset();
         } else if (n_tokens > 8 and n_tokens <= 16 and x_is_f16 != 0 and
             (K == 6656 or K == 19968 or K == 4096) and (N & 31) == 0 and lin.group_size == 64 and
             eng.pso_q4_mma_bn32_m16_k6656 != null)
         {
             const mma_pso = if (K == 19968) eng.pso_q4_mma_bn32_m16_k19968 else if (K == 4096) eng.pso_q4_mma_bn32_m16_k4096 else eng.pso_q4_mma_bn32_m16_k6656;
-            bindQuantLinear(enc, ec, mma_pso, x_bf16, x_bf16_off, lin, out);
-            ec.setBytes(enc, &n_tokens, @sizeOf(i32), 7);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N, 16)), 1, 1, 256, 1, 1);
+            ce.runTg(mma_pso, .{ x_bf, lin, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N, 16)), 1, 1 }, .{ 256, 1, 1 });
         } else if (n_tokens >= 2 and x_is_f16 != 0 and (K & 127) == 0 and (N & 31) == 0 and lin.group_size == 64) {
             const mma_pso = if (K == 6656) eng.pso_q4_mma_bn32_sg8_k6656 else if (K == 19968) eng.pso_q4_mma_bn32_sg8_k19968 else if (K == 4096) eng.pso_q4_mma_bn32_sg8_k4096 else eng.pso_q4_mma_bn32_sg8;
-            bindQuantLinear(enc, ec, mma_pso, x_bf16, x_bf16_off, lin, out);
-            ec.setBytes(enc, &n_tokens, @sizeOf(i32), 7);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N, 32)), @intCast(@divTrunc(n_tokens + 7, 8)), 1, 256, 1, 1);
+            ce.runTg(mma_pso, .{ x_bf, lin, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N, 32)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 256, 1, 1 });
         } else if (n_tokens >= 2 and (K & 63) == 0 and lin.group_size == 64) {
-            bindQuantLinear(enc, ec, eng.pso_q4_mma_sg4, x_bf16, x_bf16_off, lin, out);
-            ec.setBytes(enc, &n_tokens, @sizeOf(i32), 7);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1, 128, 1, 1);
+            ce.runTg(eng.pso_q4_mma_sg4, .{ x_bf, lin, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 128, 1, 1 });
         } else {
-            const gs = lin.group_size;
-            const gshift = museGroupShift(gs);
-            bindQuantLinear(enc, ec, eng.pso_q4_gemv_bf16, x_bf16, x_bf16_off, lin, out);
-            ec.setBytes(enc, &gs, @sizeOf(i32), 7);
-            ec.setBytes(enc, &gshift, @sizeOf(i32), 8);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1, 128, 1, 1);
+            ce.runTg(eng.pso_q4_gemv_bf16, .{ x_bf, lin, out, K, N, lin.group_size, museGroupShift(lin.group_size) }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
         }
     } else if (lin.weight_kind == MUSE_WEIGHT_Q3) {
         if (n_tokens >= 2 and (K & 63) == 0 and lin.group_size == 64 and eng.pso_q3_mma_sg4 != null) {
-            bindQuantLinear(enc, ec, eng.pso_q3_mma_sg4, x_bf16, x_bf16_off, lin, out);
-            ec.setBytes(enc, &n_tokens, @sizeOf(i32), 7);
-            ec.setBytes(enc, &x_is_f16, @sizeOf(i32), 8);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1, 128, 1, 1);
+            ce.runTg(eng.pso_q3_mma_sg4, .{ x_bf, lin, out, K, N, n_tokens, x_is_f16 }, .{ @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 128, 1, 1 });
         } else {
-            const gs = lin.group_size;
-            const gshift = museGroupShift(gs);
-            bindQuantLinear(enc, ec, eng.pso_q3_gemv, x_bf16, x_bf16_off, lin, out);
-            ec.setBytes(enc, &gs, @sizeOf(i32), 7);
-            ec.setBytes(enc, &gshift, @sizeOf(i32), 8);
-            ec.setBytes(enc, &x_is_f16, @sizeOf(i32), 9);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1, 128, 1, 1);
+            ce.runTg(eng.pso_q3_gemv, .{ x_bf, lin, out, K, N, lin.group_size, museGroupShift(lin.group_size), x_is_f16 }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
         }
     } else if (lin.weight_kind == MUSE_WEIGHT_BF16 and plan.is_prefill_batch and eng.prefill_gemm != null) {
         _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_bf16(eng.prefill_gemm, enc, x_bf16, x_bf16_off, lin.w.buf, lin.w.offset, out, 0, @intCast(n_tokens), @intCast(N), @intCast(K), 1);
-        ec.reset();
+        ce.reset();
     } else {
         const is_bf16 = (lin.weight_kind == MUSE_WEIGHT_BF16);
         const is_mma = is_bf16 and n_tokens >= 2 and (K & 31) == 0;
-        ec.setPso(enc, if (is_mma) eng.pso_bf16_mma_sg4 else if (is_bf16) eng.pso_bf16_gemv else eng.pso_f32_matvec);
-        ec.setBuf(enc, if (is_bf16) x_bf16 else x_f32, if (is_bf16) x_bf16_off else x_f32_off, 0);
-        ec.setBuf(enc, lin.w.buf, lin.w.offset, 1);
-        ec.setBuf(enc, out, 0, 2);
-        ec.setBytes(enc, &K, @sizeOf(i32), 3);
-        ec.setBytes(enc, &N, @sizeOf(i32), 4);
+        const x_arg = if (is_bf16) x_bf else vc.bo(x_f32, x_f32_off);
         if (is_mma) {
-            ec.setBytes(enc, &n_tokens, @sizeOf(i32), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1, 128, 1, 1);
+            ce.runTg(eng.pso_bf16_mma_sg4, .{ x_arg, lin.w, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 128, 1, 1 });
         } else {
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1, 128, 1, 1);
+            ce.runTg(if (is_bf16) eng.pso_bf16_gemv else eng.pso_f32_matvec, .{ x_arg, lin.w, out, K, N }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
         }
+    }
+}
+
+fn encodeMuseGateProj(
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    eng: *MuseEngineImpl,
+    lb: *const MuseLayerBuf,
+    n_tokens: i32,
+    use_prefill_attn_mma: bool,
+    use_f16_prefill: i32,
+) void {
+    if (use_prefill_attn_mma) {
+        const encFn = if (use_f16_prefill != 0) &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16 else &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64;
+        _ = encFn(eng.prefill_gemm, enc, eng.b_norm_bf16, 0, lb.gate_proj.w.buf, lb.gate_proj.w.offset, lb.gate_proj.scales.buf, lb.gate_proj.scales.offset, lb.gate_proj.biases.buf, lb.gate_proj.biases.offset, eng.b_gate, 0, @intCast(n_tokens), @intCast(lb.gate_proj.n), @intCast(lb.gate_proj.k), 0);
+        ec.reset();
+    } else {
+        encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.gate_proj, eng.b_gate, n_tokens, use_f16_prefill);
     }
 }
 
@@ -795,16 +691,7 @@ fn encodeMuseFlashMergeGate(
     use_f16_prefill: i32,
     n_sub: i32,
 ) void {
-    ec.setPso(enc, eng.pso_flash_merge_gate);
-    ec.setBuf(enc, eng.b_fd_o, fd_o_off, 0);
-    ec.setBuf(enc, eng.b_fd_ml, fd_ml_off, 1);
-    ec.setBuf(enc, eng.b_gate, gate_off, 2);
-    ec.setBuf(enc, eng.b_attn_f32, q_f32_off, 3);
-    ec.setBuf(enc, eng.b_attn_bf16, q_bf16_off, 4);
-    ec.setBytes(enc, &eng.num_heads, @sizeOf(i32), 5);
-    ec.setBytes(enc, &eng.head_dim, @sizeOf(i32), 6);
-    ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 7);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(eng.num_heads), @intCast(n_sub), 1, 32, 1, 1);
+    vc.CmdEncoder.init(enc, ec).runTg(eng.pso_flash_merge_gate, .{ vc.bo(eng.b_fd_o, fd_o_off), vc.bo(eng.b_fd_ml, fd_ml_off), vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), vc.bo(eng.b_attn_bf16, q_bf16_off), eng.num_heads, eng.head_dim, use_f16_prefill }, .{ @intCast(eng.num_heads), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
 }
 
 fn encodeMuseKvWriteSlice(
@@ -831,64 +718,18 @@ fn encodeMuseKvWriteSlice(
     const q_f32_off = ro * @as(usize, @intCast(nh * hd)) * @sizeOf(f32);
     const q_bf16_off = ro * @as(usize, @intCast(nh * hd)) * @sizeOf(u16);
     const kv_f32_off = ro * @as(usize, @intCast(nkv * hd)) * @sizeOf(f32);
+    const ce = vc.CmdEncoder.init(enc, ec);
 
     if (kv.format == .bf16) {
         var rope_meta = tree_meta.*;
         if (!use_prefill_attn_mma or is_tree) rope_meta.enabled |= 2;
-        ec.setPso(enc, eng.pso_qk_rope_kv_bf16);
-        ec.setBuf(enc, eng.b_q, q_f32_off, 0);
-        ec.setBuf(enc, eng.b_k, kv_f32_off, 1);
-        ec.setBuf(enc, eng.b_v, kv_f32_off, 2);
-        ec.setBuf(enc, kv.k_data, 0, 3);
-        ec.setBuf(enc, kv.v_data, 0, 4);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 5);
-        ec.setBytes(enc, &nkv, @sizeOf(i32), 6);
-        ec.setBytes(enc, &hd, @sizeOf(i32), 7);
-        ec.setBytes(enc, &kv.kv_cap, @sizeOf(i32), 8);
-        ec.setBytes(enc, &start_pos, @sizeOf(i32), 9);
-        ec.setBytes(enc, &lb.is_sliding, @sizeOf(i32), 10);
-        ec.setBytes(enc, &eng.sliding_window, @sizeOf(i32), 11);
-        ec.setBytes(enc, &lb.rope_theta, @sizeOf(f32), 12);
-        ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 13);
-        ec.setBytes(enc, &eng.qk_scale_factor, @sizeOf(f32), 14);
-        ec.setBuf(enc, eng.b_q_bf16, q_bf16_off, 15);
-        ec.setBytes(enc, &rope_meta, @sizeOf(MuseTreeMetaHost), 16);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(nh + nkv), @intCast(n_sub), 1, 32, 1, 1);
+        ce.runTg(eng.pso_qk_rope_kv_bf16, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), kv.k_data, kv.v_data, nh, nkv, hd, kv.kv_cap, start_pos, lb.is_sliding, eng.sliding_window, lb.rope_theta, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_meta }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
     } else if (kv.format == .q4_gs32 and lb.is_sliding == 0) {
-        ec.setPso(enc, eng.pso_qk_rope_kv_q4);
-        ec.setBuf(enc, eng.b_q, q_f32_off, 0);
-        ec.setBuf(enc, eng.b_k, kv_f32_off, 1);
-        ec.setBuf(enc, eng.b_v, kv_f32_off, 2);
-        ec.setBuf(enc, kv.k_data, 0, 3);
-        ec.setBuf(enc, kv.k_meta, 0, 4);
-        ec.setBuf(enc, kv.v_data, 0, 5);
-        ec.setBuf(enc, kv.v_meta, 0, 6);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 7);
-        ec.setBytes(enc, &nkv, @sizeOf(i32), 8);
-        ec.setBytes(enc, &hd, @sizeOf(i32), 9);
-        ec.setBytes(enc, &kv.kv_cap, @sizeOf(i32), 10);
-        ec.setBytes(enc, &start_pos, @sizeOf(i32), 11);
-        ec.setBytes(enc, &lb.rope_theta, @sizeOf(f32), 12);
-        ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 13);
-        ec.setBytes(enc, &eng.qk_scale_factor, @sizeOf(f32), 14);
-        mtl.dmlx_mtl_enc_dispatch_threads(enc, @intCast(nh + nkv), @intCast(n_sub), 1, @intCast(nh + nkv), 1, 1);
+        ce.runThreads(eng.pso_qk_rope_kv_q4, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), kv.k_data, kv.k_meta, kv.v_data, kv.v_meta, nh, nkv, hd, kv.kv_cap, start_pos, lb.rope_theta, eng.rms_norm_eps, eng.qk_scale_factor }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ @intCast(nh + nkv), 1, 1 });
     } else {
         var rope_meta = tree_meta.*;
         if (!use_prefill_attn_mma or is_tree) rope_meta.enabled |= 2;
-        ec.setPso(enc, eng.pso_qk_rope_only);
-        ec.setBuf(enc, eng.b_q, q_f32_off, 0);
-        ec.setBuf(enc, eng.b_k, kv_f32_off, 1);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 2);
-        ec.setBytes(enc, &nkv, @sizeOf(i32), 3);
-        ec.setBytes(enc, &hd, @sizeOf(i32), 4);
-        ec.setBytes(enc, &start_pos, @sizeOf(i32), 5);
-        ec.setBytes(enc, &lb.rope_theta, @sizeOf(f32), 6);
-        ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 7);
-        ec.setBytes(enc, &eng.qk_scale_factor, @sizeOf(f32), 8);
-        ec.setBuf(enc, eng.b_q_bf16, q_bf16_off, 9);
-        ec.setBytes(enc, &rope_meta, @sizeOf(MuseTreeMetaHost), 10);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(nh + nkv), @intCast(n_sub), 1, 32, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
+        ce.runTgB(eng.pso_qk_rope_only, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), nh, nkv, hd, start_pos, lb.rope_theta, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_meta }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
         eng.kv_psos.encodeWriteOff(enc, ec, kv, eng.b_k, kv_f32_off, eng.b_v, kv_f32_off, nkv, hd, start_pos, n_sub);
     }
 }
@@ -915,16 +756,14 @@ fn encodeMuseAttnSlice(
     const hd = eng.head_dim;
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const is_q8_online = kv.format == .q8_gs32 and lb.is_sliding == 0;
+    const ce = vc.CmdEncoder.init(enc, ec);
 
     const ro: usize = @intCast(row_off);
     const nhu: usize = @intCast(nh);
     const hdu: usize = @intCast(hd);
     const q_f32_off = ro * nhu * hdu * @sizeOf(f32);
     const q_bf16_off = ro * nhu * hdu * @sizeOf(u16);
-    const gate_off = if (use_prefill_attn_mma)
-        ro * nhu * hdu * @sizeOf(u16)
-    else
-        ro * nhu * hdu * @sizeOf(f32);
+    const gate_off = if (use_prefill_attn_mma) ro * nhu * hdu * @sizeOf(u16) else ro * nhu * hdu * @sizeOf(f32);
     const fd_o_off = ro * nhu * MUSE_FLASH_NSPLIT * hdu * @sizeOf(f32);
     const fd_ml_off = ro * nhu * MUSE_FLASH_NSPLIT * 2 * @sizeOf(f32);
 
@@ -955,105 +794,28 @@ fn encodeMuseAttnSlice(
             ad.v_meta = kv.v_meta;
         }
         if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad) != 0) return -1;
-        ec.reset();
+        ce.reset();
     } else if (kv.format == .bf16 and hd == 128 and (nh & 3) == 0 and (@divTrunc(nh, nkv) & 3) == 0 and
         (lb.is_sliding != 0 or (start_pos + n_sub) <= 1024))
     {
-        ec.setPso(enc, eng.pso_sdpa_single_gate_bf16_hd128);
-        ec.setBuf(enc, eng.b_q, q_f32_off, 0);
-        ec.setBuf(enc, kv.k_data, 0, 1);
-        ec.setBuf(enc, kv.v_data, 0, 2);
-        ec.setBuf(enc, eng.b_gate, gate_off, 3);
-        ec.setBuf(enc, eng.b_attn_f32, q_f32_off, 4);
-        ec.setBuf(enc, eng.b_attn_bf16, q_bf16_off, 5);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 6);
-        ec.setBytes(enc, &nkv, @sizeOf(i32), 7);
-        ec.setBytes(enc, &kv.kv_cap, @sizeOf(i32), 8);
-        ec.setBytes(enc, &start_pos, @sizeOf(i32), 9);
-        ec.setBytes(enc, &lb.is_sliding, @sizeOf(i32), 10);
-        ec.setBytes(enc, &eng.sliding_window, @sizeOf(i32), 11);
-        ec.setBytes(enc, &attn_scale, @sizeOf(f32), 12);
-        ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 13);
-        ec.setBytes(enc, tree_meta, @sizeOf(MuseTreeMetaHost), 14);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(nh, 4)), @intCast(n_sub), 1, 128, 1, 1);
+        ce.runTg(eng.pso_sdpa_single_gate_bf16_hd128, .{ vc.bo(eng.b_q, q_f32_off), kv.k_data, kv.v_data, vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), vc.bo(eng.b_attn_bf16, q_bf16_off), nh, nkv, kv.kv_cap, start_pos, lb.is_sliding, eng.sliding_window, attn_scale, use_f16_prefill, tree_meta.* }, .{ @intCast(@divTrunc(nh, 4)), @intCast(n_sub), 1 }, .{ 128, 1, 1 });
     } else if (kv.format == .bf16 and lb.is_sliding == 0 and hd == 128 and (nh & 3) == 0 and
         (@divTrunc(nh, nkv) & 3) == 0 and eng.pso_sdpa_split_tree_bf16_hd128 != null)
     {
-        ec.setPso(enc, eng.pso_sdpa_split_tree_bf16_hd128);
-        ec.setBuf(enc, eng.b_q, q_f32_off, 0);
-        ec.setBuf(enc, kv.k_data, 0, 1);
-        ec.setBuf(enc, kv.v_data, 0, 2);
-        ec.setBuf(enc, eng.b_fd_o, fd_o_off, 3);
-        ec.setBuf(enc, eng.b_fd_ml, fd_ml_off, 4);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 5);
-        ec.setBytes(enc, &nkv, @sizeOf(i32), 6);
-        ec.setBytes(enc, &kv.kv_cap, @sizeOf(i32), 7);
-        ec.setBytes(enc, &start_pos, @sizeOf(i32), 8);
-        ec.setBytes(enc, &attn_scale, @sizeOf(f32), 9);
-        ec.setBytes(enc, tree_meta, @sizeOf(MuseTreeMetaHost), 10);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT, 128, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
+        ce.runTgB(eng.pso_sdpa_split_tree_bf16_hd128, .{ vc.bo(eng.b_q, q_f32_off), kv.k_data, kv.v_data, vc.bo(eng.b_fd_o, fd_o_off), vc.bo(eng.b_fd_ml, fd_ml_off), nh, nkv, kv.kv_cap, start_pos, attn_scale, tree_meta.* }, .{ @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT }, .{ 128, 1, 1 });
         encodeMuseFlashMergeGate(enc, ec, eng, fd_o_off, fd_ml_off, gate_off, q_f32_off, q_bf16_off, use_f16_prefill, n_sub);
     } else if (kv.format == .q8_gs32 and lb.is_sliding == 0 and hd == 128 and (nh & 3) == 0 and
         (@divTrunc(nh, nkv) & 3) == 0 and (start_pos + n_sub) <= 1024)
     {
-        ec.setPso(enc, eng.pso_sdpa_single_gate_q8_hd128);
-        ec.setBuf(enc, eng.b_q, q_f32_off, 0);
-        ec.setBuf(enc, kv.k_data, 0, 1);
-        ec.setBuf(enc, kv.k_meta, 0, 2);
-        ec.setBuf(enc, kv.v_data, 0, 3);
-        ec.setBuf(enc, kv.v_meta, 0, 4);
-        ec.setBuf(enc, eng.b_gate, gate_off, 5);
-        ec.setBuf(enc, eng.b_attn_f32, q_f32_off, 6);
-        ec.setBuf(enc, eng.b_attn_bf16, q_bf16_off, 7);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 8);
-        ec.setBytes(enc, &nkv, @sizeOf(i32), 9);
-        ec.setBytes(enc, &kv.kv_cap, @sizeOf(i32), 10);
-        ec.setBytes(enc, &start_pos, @sizeOf(i32), 11);
-        ec.setBytes(enc, &attn_scale, @sizeOf(f32), 12);
-        ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 13);
-        ec.setBytes(enc, tree_meta, @sizeOf(MuseTreeMetaHost), 14);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(nh, 4)), @intCast(n_sub), 1, 128, 1, 1);
+        ce.runTg(eng.pso_sdpa_single_gate_q8_hd128, .{ vc.bo(eng.b_q, q_f32_off), kv.k_data, kv.k_meta, kv.v_data, kv.v_meta, vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), vc.bo(eng.b_attn_bf16, q_bf16_off), nh, nkv, kv.kv_cap, start_pos, attn_scale, use_f16_prefill, tree_meta.* }, .{ @intCast(@divTrunc(nh, 4)), @intCast(n_sub), 1 }, .{ 128, 1, 1 });
     } else if (kv.format == .q8_gs32 and lb.is_sliding == 0 and hd == 128 and (nh & 3) == 0 and
         (@divTrunc(nh, nkv) & 3) == 0 and eng.pso_sdpa_split_tree_q8_hd128 != null)
     {
-        ec.setPso(enc, eng.pso_sdpa_split_tree_q8_hd128);
-        ec.setBuf(enc, eng.b_q, q_f32_off, 0);
-        ec.setBuf(enc, kv.k_data, 0, 1);
-        ec.setBuf(enc, kv.k_meta, 0, 2);
-        ec.setBuf(enc, kv.v_data, 0, 3);
-        ec.setBuf(enc, kv.v_meta, 0, 4);
-        ec.setBuf(enc, eng.b_fd_o, fd_o_off, 5);
-        ec.setBuf(enc, eng.b_fd_ml, fd_ml_off, 6);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 7);
-        ec.setBytes(enc, &nkv, @sizeOf(i32), 8);
-        ec.setBytes(enc, &kv.kv_cap, @sizeOf(i32), 9);
-        ec.setBytes(enc, &start_pos, @sizeOf(i32), 10);
-        ec.setBytes(enc, &attn_scale, @sizeOf(f32), 11);
-        ec.setBytes(enc, tree_meta, @sizeOf(MuseTreeMetaHost), 12);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT, 128, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
+        ce.runTgB(eng.pso_sdpa_split_tree_q8_hd128, .{ vc.bo(eng.b_q, q_f32_off), kv.k_data, kv.k_meta, kv.v_data, kv.v_meta, vc.bo(eng.b_fd_o, fd_o_off), vc.bo(eng.b_fd_ml, fd_ml_off), nh, nkv, kv.kv_cap, start_pos, attn_scale, tree_meta.* }, .{ @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT }, .{ 128, 1, 1 });
         encodeMuseFlashMergeGate(enc, ec, eng, fd_o_off, fd_ml_off, gate_off, q_f32_off, q_bf16_off, use_f16_prefill, n_sub);
     } else {
-        eng.kv_psos.encodeFlashSplitOff(
-            enc,
-            ec,
-            kv,
-            eng.b_q,
-            q_f32_off,
-            eng.b_fd_o,
-            fd_o_off,
-            eng.b_fd_ml,
-            fd_ml_off,
-            nh,
-            nkv,
-            hd,
-            start_pos,
-            eng.sliding_window,
-            attn_scale,
-            n_sub,
-        );
-        mtl.dmlx_mtl_enc_barrier(enc);
+        eng.kv_psos.encodeFlashSplitOff(enc, ec, kv, eng.b_q, q_f32_off, eng.b_fd_o, fd_o_off, eng.b_fd_ml, fd_ml_off, nh, nkv, hd, start_pos, eng.sliding_window, attn_scale, n_sub);
+        ce.barrier();
         encodeMuseFlashMergeGate(enc, ec, eng, fd_o_off, fd_ml_off, gate_off, q_f32_off, q_bf16_off, use_f16_prefill, n_sub);
     }
     return 0;
@@ -1162,28 +924,26 @@ fn profMark(
     ec: *shim.EncoderCache,
     acc: *f64,
 ) bool {
-    if (!do_prof) return true;
-    if (enc_slot.*) |e| {
-        mtl.dmlx_mtl_enc_end(e);
-        mtl.dmlx_mtl_release(e);
-        enc_slot.* = null;
+    return vc.profFlushCb(do_prof, queue, cb_slot, enc_slot, ec, acc, true);
+}
+
+fn encodeMuseEmbed(
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    eng: *MuseEngineImpl,
+    tok_off_bytes: usize,
+    h_dst: ?*anyopaque,
+    n_tokens: i32,
+    norm_tg: u32,
+) void {
+    const ce = vc.CmdEncoder.init(enc, ec);
+    const tok_arg = vc.bo(eng.b_token_ids, tok_off_bytes);
+    if (eng.embed_tokens.weight_kind == MUSE_WEIGHT_Q4) {
+        ce.runTgB(eng.pso_embed_q4, .{ tok_arg, &eng.embed_tokens, h_dst, eng.hidden_size, eng.vocab_size, eng.embed_tokens.group_size, eng.rms_norm_eps }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
+    } else {
+        const pso = if (eng.embed_tokens.weight_kind == MUSE_WEIGHT_BF16) eng.pso_embed_bf16 else eng.pso_embed_f32;
+        ce.runTgB(pso, .{ tok_arg, eng.embed_tokens.w, h_dst, eng.hidden_size, eng.vocab_size, eng.rms_norm_eps }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
     }
-    if (cb_slot.*) |c| {
-        mtl.dmlx_mtl_cmdbuf_commit(c);
-        mtl.dmlx_mtl_cmdbuf_wait(c);
-        acc.* += mtl.dmlx_mtl_cmdbuf_gpu_duration_ms(c);
-        mtl.dmlx_mtl_release(c);
-        cb_slot.* = null;
-    }
-    const next_cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return false;
-    const next_enc = mtl.dmlx_mtl_enc_compute(next_cb, 1) orelse {
-        mtl.dmlx_mtl_release(next_cb);
-        return false;
-    };
-    cb_slot.* = next_cb;
-    enc_slot.* = next_enc;
-    ec.reset();
-    return true;
 }
 
 fn runForwardImpl(
@@ -1274,37 +1034,7 @@ fn runForwardImpl(
     if (token_ids) |tids| {
         const nt: usize = @intCast(n_tokens);
         @memcpy(vc.bufPtr(u32, eng.b_token_ids)[0..nt], tids[0..nt]);
-        if (eng.embed_tokens.weight_kind == MUSE_WEIGHT_Q4) {
-            const gs = eng.embed_tokens.group_size;
-            ec.setPso(enc.?, eng.pso_embed_q4);
-            ec.setBuf(enc.?, eng.b_token_ids, 0, 0);
-            ec.setBuf(enc.?, eng.embed_tokens.w.buf, eng.embed_tokens.w.offset, 1);
-            ec.setBuf(enc.?, eng.embed_tokens.scales.buf, eng.embed_tokens.scales.offset, 2);
-            ec.setBuf(enc.?, eng.embed_tokens.biases.buf, eng.embed_tokens.biases.offset, 3);
-            ec.setBuf(enc.?, eng.b_h0, 0, 4);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 5);
-            ec.setBytes(enc.?, &V, @sizeOf(i32), 6);
-            ec.setBytes(enc.?, &gs, @sizeOf(i32), 7);
-            ec.setBytes(enc.?, &eng.rms_norm_eps, @sizeOf(f32), 8);
-        } else if (eng.embed_tokens.weight_kind == MUSE_WEIGHT_BF16) {
-            ec.setPso(enc.?, eng.pso_embed_bf16);
-            ec.setBuf(enc.?, eng.b_token_ids, 0, 0);
-            ec.setBuf(enc.?, eng.embed_tokens.w.buf, eng.embed_tokens.w.offset, 1);
-            ec.setBuf(enc.?, eng.b_h0, 0, 2);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 3);
-            ec.setBytes(enc.?, &V, @sizeOf(i32), 4);
-            ec.setBytes(enc.?, &eng.rms_norm_eps, @sizeOf(f32), 5);
-        } else {
-            ec.setPso(enc.?, eng.pso_embed_f32);
-            ec.setBuf(enc.?, eng.b_token_ids, 0, 0);
-            ec.setBuf(enc.?, eng.embed_tokens.w.buf, eng.embed_tokens.w.offset, 1);
-            ec.setBuf(enc.?, eng.b_h0, 0, 2);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 3);
-            ec.setBytes(enc.?, &V, @sizeOf(i32), 4);
-            ec.setBytes(enc.?, &eng.rms_norm_eps, @sizeOf(f32), 5);
-        }
-        mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc.?);
+        encodeMuseEmbed(enc.?, &ec, eng, 0, eng.b_h0, n_tokens, norm_tg);
     } else if (inputs_f32) |inp| {
         const elems: usize = @as(usize, @intCast(n_tokens)) * @as(usize, @intCast(H));
         @memcpy(vc.bufPtr(f32, eng.b_h0)[0..elems], inp[0..elems]);
@@ -1312,19 +1042,9 @@ fn runForwardImpl(
 
     const h_cur = eng.b_h0;
     const h_alt = eng.b_h1;
-
     const use_f16_prefill = plan.use_f16_act;
 
-    ec.setPso(enc.?, eng.pso_centered_rms);
-    ec.setBuf(enc.?, h_cur, 0, 0);
-    ec.setBuf(enc.?, eng.layers[0].input_ln, 0, 1);
-    ec.setBuf(enc.?, eng.b_norm_f32, 0, 2);
-    ec.setBuf(enc.?, eng.b_norm_bf16, 0, 3);
-    ec.setBytes(enc.?, &H, @sizeOf(i32), 4);
-    ec.setBytes(enc.?, &eng.rms_norm_eps, @sizeOf(f32), 5);
-    ec.setBytes(enc.?, &use_f16_prefill, @sizeOf(i32), 6);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc.?);
+    vc.CmdEncoder.init(enc.?, &ec).runTgB(eng.pso_centered_rms, .{ h_cur, eng.layers[0].input_ln, eng.b_norm_f32, eng.b_norm_bf16, H, eng.rms_norm_eps, use_f16_prefill }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
 
     for (eng.layers, 0..) |*lb, li| {
         const kv_ref = &lb.kv_slot[ref_slot];
@@ -1335,157 +1055,41 @@ fn runForwardImpl(
             (H & 63) == 0 and lb.gate_proj.group_size == 64;
 
         if (n_tokens == 1 and
-            lb.q_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.k_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.v_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.gate_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.q_proj.group_size == lb.k_proj.group_size and
-            lb.q_proj.group_size == lb.v_proj.group_size and
+            lb.q_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.k_proj.weight_kind == MUSE_WEIGHT_Q4 and
+            lb.v_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.gate_proj.weight_kind == MUSE_WEIGHT_Q4 and
+            lb.q_proj.group_size == lb.k_proj.group_size and lb.q_proj.group_size == lb.v_proj.group_size and
             lb.q_proj.group_size == lb.gate_proj.group_size and
-            lb.gate_proj.n == lb.q_proj.n and
-            lb.v_proj.n == lb.k_proj.n)
+            lb.gate_proj.n == lb.q_proj.n and lb.v_proj.n == lb.k_proj.n)
         {
             const Nq = lb.q_proj.n;
             const Nk = lb.k_proj.n;
             const gs = lb.q_proj.group_size;
-            const gshift = museGroupShift(gs);
-            const total_rows = 2 * Nq + 2 * Nk;
-            ec.setPso(enc.?, eng.pso_q4_qkvg_gemv);
-            ec.setBuf(enc.?, eng.b_norm_bf16, 0, 0);
-            ec.setBuf(enc.?, lb.q_proj.w.buf, lb.q_proj.w.offset, 1);
-            ec.setBuf(enc.?, lb.q_proj.scales.buf, lb.q_proj.scales.offset, 2);
-            ec.setBuf(enc.?, lb.q_proj.biases.buf, lb.q_proj.biases.offset, 3);
-            ec.setBuf(enc.?, lb.k_proj.w.buf, lb.k_proj.w.offset, 4);
-            ec.setBuf(enc.?, lb.k_proj.scales.buf, lb.k_proj.scales.offset, 5);
-            ec.setBuf(enc.?, lb.k_proj.biases.buf, lb.k_proj.biases.offset, 6);
-            ec.setBuf(enc.?, lb.v_proj.w.buf, lb.v_proj.w.offset, 7);
-            ec.setBuf(enc.?, lb.v_proj.scales.buf, lb.v_proj.scales.offset, 8);
-            ec.setBuf(enc.?, lb.v_proj.biases.buf, lb.v_proj.biases.offset, 9);
-            ec.setBuf(enc.?, lb.gate_proj.w.buf, lb.gate_proj.w.offset, 10);
-            ec.setBuf(enc.?, lb.gate_proj.scales.buf, lb.gate_proj.scales.offset, 11);
-            ec.setBuf(enc.?, lb.gate_proj.biases.buf, lb.gate_proj.biases.offset, 12);
-            ec.setBuf(enc.?, eng.b_q, 0, 13);
-            ec.setBuf(enc.?, eng.b_k, 0, 14);
-            ec.setBuf(enc.?, eng.b_v, 0, 15);
-            ec.setBuf(enc.?, eng.b_gate, 0, 16);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 17);
-            ec.setBytes(enc.?, &Nq, @sizeOf(i32), 18);
-            ec.setBytes(enc.?, &Nk, @sizeOf(i32), 19);
-            ec.setBytes(enc.?, &gs, @sizeOf(i32), 20);
-            ec.setBytes(enc.?, &gshift, @sizeOf(i32), 21);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(@divTrunc(total_rows + 3, 4)), 1, 1, 128, 1, 1);
+            vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_q4_qkvg_gemv, .{ eng.b_norm_bf16, &lb.q_proj, &lb.k_proj, &lb.v_proj, &lb.gate_proj, eng.b_q, eng.b_k, eng.b_v, eng.b_gate, H, Nq, Nk, gs, museGroupShift(gs) }, .{ @intCast(@divTrunc(2 * Nq + 2 * Nk + 3, 4)), 1, 1 }, .{ 128, 1, 1 });
         } else if (n_tokens == 1 and
-            lb.q_proj.weight_kind == MUSE_WEIGHT_BF16 and
-            lb.k_proj.weight_kind == MUSE_WEIGHT_BF16 and
-            lb.v_proj.weight_kind == MUSE_WEIGHT_BF16 and
-            lb.gate_proj.weight_kind == MUSE_WEIGHT_BF16 and
-            lb.gate_proj.n == lb.q_proj.n and
-            lb.v_proj.n == lb.k_proj.n)
+            lb.q_proj.weight_kind == MUSE_WEIGHT_BF16 and lb.k_proj.weight_kind == MUSE_WEIGHT_BF16 and
+            lb.v_proj.weight_kind == MUSE_WEIGHT_BF16 and lb.gate_proj.weight_kind == MUSE_WEIGHT_BF16 and
+            lb.gate_proj.n == lb.q_proj.n and lb.v_proj.n == lb.k_proj.n)
         {
             const Nq = lb.q_proj.n;
             const Nk = lb.k_proj.n;
-            const total_rows = 2 * Nq + 2 * Nk;
-            ec.setPso(enc.?, eng.pso_bf16_qkvg_gemv);
-            ec.setBuf(enc.?, eng.b_norm_bf16, 0, 0);
-            ec.setBuf(enc.?, lb.q_proj.w.buf, lb.q_proj.w.offset, 1);
-            ec.setBuf(enc.?, lb.k_proj.w.buf, lb.k_proj.w.offset, 2);
-            ec.setBuf(enc.?, lb.v_proj.w.buf, lb.v_proj.w.offset, 3);
-            ec.setBuf(enc.?, lb.gate_proj.w.buf, lb.gate_proj.w.offset, 4);
-            ec.setBuf(enc.?, eng.b_q, 0, 5);
-            ec.setBuf(enc.?, eng.b_k, 0, 6);
-            ec.setBuf(enc.?, eng.b_v, 0, 7);
-            ec.setBuf(enc.?, eng.b_gate, 0, 8);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 9);
-            ec.setBytes(enc.?, &Nq, @sizeOf(i32), 10);
-            ec.setBytes(enc.?, &Nk, @sizeOf(i32), 11);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(@divTrunc(total_rows + 3, 4)), 1, 1, 128, 1, 1);
+            vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_bf16_qkvg_gemv, .{ eng.b_norm_bf16, lb.q_proj.w, lb.k_proj.w, lb.v_proj.w, lb.gate_proj.w, eng.b_q, eng.b_k, eng.b_v, eng.b_gate, H, Nq, Nk }, .{ @intCast(@divTrunc(2 * Nq + 2 * Nk + 3, 4)), 1, 1 }, .{ 128, 1, 1 });
         } else if (n_tokens >= 2 and n_tokens <= 8 and
-            use_f16_prefill != 0 and !use_prefill_attn_mma and
-            (H & 127) == 0 and
-            lb.q_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.k_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.v_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.gate_proj.weight_kind == MUSE_WEIGHT_Q4 and
+            use_f16_prefill != 0 and !use_prefill_attn_mma and (H & 127) == 0 and
+            lb.q_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.k_proj.weight_kind == MUSE_WEIGHT_Q4 and
+            lb.v_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.gate_proj.weight_kind == MUSE_WEIGHT_Q4 and
             lb.q_proj.group_size == 64 and lb.k_proj.group_size == 64 and
             lb.v_proj.group_size == 64 and lb.gate_proj.group_size == 64 and
-            lb.gate_proj.n == lb.q_proj.n and
-            lb.v_proj.n == lb.k_proj.n and
+            lb.gate_proj.n == lb.q_proj.n and lb.v_proj.n == lb.k_proj.n and
             (lb.q_proj.n & 15) == 0 and (lb.k_proj.n & 15) == 0)
         {
             const Nq = lb.q_proj.n;
             const Nk = lb.k_proj.n;
-            const total_rows = 2 * Nq + 2 * Nk;
-            ec.setPso(enc.?, eng.pso_q4_g64_u4_m8_qkvg_f16);
-            ec.setBuf(enc.?, eng.b_norm_bf16, 0, 0);
-            ec.setBuf(enc.?, lb.q_proj.w.buf, lb.q_proj.w.offset, 1);
-            ec.setBuf(enc.?, lb.q_proj.scales.buf, lb.q_proj.scales.offset, 2);
-            ec.setBuf(enc.?, lb.q_proj.biases.buf, lb.q_proj.biases.offset, 3);
-            ec.setBuf(enc.?, lb.k_proj.w.buf, lb.k_proj.w.offset, 4);
-            ec.setBuf(enc.?, lb.k_proj.scales.buf, lb.k_proj.scales.offset, 5);
-            ec.setBuf(enc.?, lb.k_proj.biases.buf, lb.k_proj.biases.offset, 6);
-            ec.setBuf(enc.?, lb.v_proj.w.buf, lb.v_proj.w.offset, 7);
-            ec.setBuf(enc.?, lb.v_proj.scales.buf, lb.v_proj.scales.offset, 8);
-            ec.setBuf(enc.?, lb.v_proj.biases.buf, lb.v_proj.biases.offset, 9);
-            ec.setBuf(enc.?, lb.gate_proj.w.buf, lb.gate_proj.w.offset, 10);
-            ec.setBuf(enc.?, lb.gate_proj.scales.buf, lb.gate_proj.scales.offset, 11);
-            ec.setBuf(enc.?, lb.gate_proj.biases.buf, lb.gate_proj.biases.offset, 12);
-            ec.setBuf(enc.?, eng.b_q, 0, 13);
-            ec.setBuf(enc.?, eng.b_k, 0, 14);
-            ec.setBuf(enc.?, eng.b_v, 0, 15);
-            ec.setBuf(enc.?, eng.b_gate, 0, 16);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 17);
-            ec.setBytes(enc.?, &Nq, @sizeOf(i32), 18);
-            ec.setBytes(enc.?, &Nk, @sizeOf(i32), 19);
-            ec.setBytes(enc.?, &n_tokens, @sizeOf(i32), 20);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(@divTrunc(total_rows, 16)), 1, 1, 256, 1, 1);
+            vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_q4_g64_u4_m8_qkvg_f16, .{ eng.b_norm_bf16, &lb.q_proj, &lb.k_proj, &lb.v_proj, &lb.gate_proj, eng.b_q, eng.b_k, eng.b_v, eng.b_gate, H, Nq, Nk, n_tokens }, .{ @intCast(@divTrunc(2 * Nq + 2 * Nk, 16)), 1, 1 }, .{ 256, 1, 1 });
         } else {
             encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.q_proj, eng.b_q, n_tokens, use_f16_prefill);
             encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.k_proj, eng.b_k, n_tokens, use_f16_prefill);
             encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.v_proj, eng.b_v, n_tokens, use_f16_prefill);
-            if (use_prefill_attn_mma) {
-                if (use_f16_prefill != 0) {
-                    _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(
-                        eng.prefill_gemm,
-                        enc.?,
-                        eng.b_norm_bf16,
-                        0,
-                        lb.gate_proj.w.buf,
-                        lb.gate_proj.w.offset,
-                        lb.gate_proj.scales.buf,
-                        lb.gate_proj.scales.offset,
-                        lb.gate_proj.biases.buf,
-                        lb.gate_proj.biases.offset,
-                        eng.b_gate,
-                        0,
-                        @intCast(n_tokens),
-                        @intCast(lb.gate_proj.n),
-                        @intCast(lb.gate_proj.k),
-                        0,
-                    );
-                } else {
-                    _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
-                        eng.prefill_gemm,
-                        enc.?,
-                        eng.b_norm_bf16,
-                        0,
-                        lb.gate_proj.w.buf,
-                        lb.gate_proj.w.offset,
-                        lb.gate_proj.scales.buf,
-                        lb.gate_proj.scales.offset,
-                        lb.gate_proj.biases.buf,
-                        lb.gate_proj.biases.offset,
-                        eng.b_gate,
-                        0,
-                        @intCast(n_tokens),
-                        @intCast(lb.gate_proj.n),
-                        @intCast(lb.gate_proj.k),
-                        0,
-                    );
-                }
-                ec.reset();
-            } else {
-                encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.gate_proj, eng.b_gate, n_tokens, use_f16_prefill);
-            }
+            encodeMuseGateProj(enc.?, &ec, eng, lb, n_tokens, use_prefill_attn_mma, use_f16_prefill);
         }
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_qkvg)) return -1;
@@ -1506,111 +1110,35 @@ fn runForwardImpl(
         encodeLinear(enc.?, &ec, eng, eng.b_attn_f32, eng.b_attn_bf16, &lb.o_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_o)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
-        const next_cent_1: i32 = 1;
-        ec.setPso(enc.?, eng.pso_post_add_next_norm);
-        ec.setBuf(enc.?, h_cur, 0, 0);
-        ec.setBuf(enc.?, eng.b_proj_out, 0, 1);
-        ec.setBuf(enc.?, lb.post_attn_ln, 0, 2);
-        ec.setBuf(enc.?, lb.pre_ffn_ln, 0, 3);
-        ec.setBuf(enc.?, h_alt, 0, 4);
-        ec.setBuf(enc.?, eng.b_norm_f32, 0, 5);
-        ec.setBuf(enc.?, eng.b_norm_bf16, 0, 6);
-        ec.setBytes(enc.?, &H, @sizeOf(i32), 7);
-        ec.setBytes(enc.?, &eng.post_norm_eps, @sizeOf(f32), 8);
-        ec.setBytes(enc.?, &eng.rms_norm_eps, @sizeOf(f32), 9);
-        ec.setBytes(enc.?, &next_cent_1, @sizeOf(i32), 10);
-        ec.setBytes(enc.?, &use_f16_prefill, @sizeOf(i32), 11);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
+        vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_post_add_next_norm, .{ h_cur, eng.b_proj_out, lb.post_attn_ln, lb.pre_ffn_ln, h_alt, eng.b_norm_f32, eng.b_norm_bf16, H, eng.post_norm_eps, eng.rms_norm_eps, @as(i32, 1), use_f16_prefill }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_n1)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
 
         if (n_tokens == 1 and
-            lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 and
+            lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 and
             lb.mlp_gate_proj.group_size == lb.mlp_up_proj.group_size)
         {
             const gs = lb.mlp_gate_proj.group_size;
-            const gshift = museGroupShift(gs);
-            ec.setPso(enc.?, eng.pso_q4_gate_up_swiglu);
-            ec.setBuf(enc.?, eng.b_norm_bf16, 0, 0);
-            ec.setBuf(enc.?, lb.mlp_gate_proj.w.buf, lb.mlp_gate_proj.w.offset, 1);
-            ec.setBuf(enc.?, lb.mlp_gate_proj.scales.buf, lb.mlp_gate_proj.scales.offset, 2);
-            ec.setBuf(enc.?, lb.mlp_gate_proj.biases.buf, lb.mlp_gate_proj.biases.offset, 3);
-            ec.setBuf(enc.?, lb.mlp_up_proj.w.buf, lb.mlp_up_proj.w.offset, 4);
-            ec.setBuf(enc.?, lb.mlp_up_proj.scales.buf, lb.mlp_up_proj.scales.offset, 5);
-            ec.setBuf(enc.?, lb.mlp_up_proj.biases.buf, lb.mlp_up_proj.biases.offset, 6);
-            ec.setBuf(enc.?, eng.b_mlp_act_f32, 0, 7);
-            ec.setBuf(enc.?, eng.b_mlp_act_bf16, 0, 8);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 9);
-            ec.setBytes(enc.?, &I, @sizeOf(i32), 10);
-            ec.setBytes(enc.?, &gs, @sizeOf(i32), 11);
-            ec.setBytes(enc.?, &gshift, @sizeOf(i32), 12);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(@divTrunc(I + 3, 4)), 1, 1, 128, 1, 1);
+            vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_q4_gate_up_swiglu, .{ eng.b_norm_bf16, &lb.mlp_gate_proj, &lb.mlp_up_proj, eng.b_mlp_act_f32, eng.b_mlp_act_bf16, H, I, gs, museGroupShift(gs) }, .{ @intCast(@divTrunc(I + 3, 4)), 1, 1 }, .{ 128, 1, 1 });
         } else if (n_tokens == 1 and
-            lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_BF16 and
-            lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_BF16)
+            lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_BF16 and lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_BF16)
         {
-            ec.setPso(enc.?, eng.pso_bf16_gate_up_swiglu);
-            ec.setBuf(enc.?, eng.b_norm_bf16, 0, 0);
-            ec.setBuf(enc.?, lb.mlp_gate_proj.w.buf, lb.mlp_gate_proj.w.offset, 1);
-            ec.setBuf(enc.?, lb.mlp_up_proj.w.buf, lb.mlp_up_proj.w.offset, 2);
-            ec.setBuf(enc.?, eng.b_mlp_act_f32, 0, 3);
-            ec.setBuf(enc.?, eng.b_mlp_act_bf16, 0, 4);
-            ec.setBytes(enc.?, &H, @sizeOf(i32), 5);
-            ec.setBytes(enc.?, &I, @sizeOf(i32), 6);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(@divTrunc(I + 3, 4)), 1, 1, 128, 1, 1);
+            vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_bf16_gate_up_swiglu, .{ eng.b_norm_bf16, lb.mlp_gate_proj.w, lb.mlp_up_proj.w, eng.b_mlp_act_f32, eng.b_mlp_act_bf16, H, I }, .{ @intCast(@divTrunc(I + 3, 4)), 1, 1 }, .{ 128, 1, 1 });
         } else if (n_tokens >= 2 and
             (n_tokens <= 16 or (n_tokens > 96 and prefill_gemm_mod.dmlx_prefill_gemm_has_mpp_q4(eng.prefill_gemm) != 0)) and
-            use_f16_prefill != 0 and
-            eng.prefill_gemm != null and
-            lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 and
-            lb.mlp_gate_proj.group_size == 64 and
-            lb.mlp_up_proj.group_size == 64 and
-            (H & 127) == 0 and
-            prefill_gemm_mod.dmlx_prefill_gemm_encode_swiglu_q4_g64(
-                eng.prefill_gemm,
-                enc.?,
-                eng.b_norm_bf16,
-                0,
-                lb.mlp_gate_proj.w.buf,
-                lb.mlp_gate_proj.w.offset,
-                lb.mlp_gate_proj.scales.buf,
-                lb.mlp_gate_proj.scales.offset,
-                lb.mlp_gate_proj.biases.buf,
-                lb.mlp_gate_proj.biases.offset,
-                lb.mlp_up_proj.w.buf,
-                lb.mlp_up_proj.w.offset,
-                lb.mlp_up_proj.scales.buf,
-                lb.mlp_up_proj.scales.offset,
-                lb.mlp_up_proj.biases.buf,
-                lb.mlp_up_proj.biases.offset,
-                eng.b_mlp_act_bf16,
-                0,
-                @intCast(n_tokens),
-                @intCast(I),
-                @intCast(H),
-                1,
-                1,
-            ) == 0)
+            use_f16_prefill != 0 and eng.prefill_gemm != null and
+            lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 and
+            lb.mlp_gate_proj.group_size == 64 and lb.mlp_up_proj.group_size == 64 and (H & 127) == 0 and
+            prefill_gemm_mod.dmlx_prefill_gemm_encode_swiglu_q4_g64(eng.prefill_gemm, enc.?, eng.b_norm_bf16, 0, lb.mlp_gate_proj.w.buf, lb.mlp_gate_proj.w.offset, lb.mlp_gate_proj.scales.buf, lb.mlp_gate_proj.scales.offset, lb.mlp_gate_proj.biases.buf, lb.mlp_gate_proj.biases.offset, lb.mlp_up_proj.w.buf, lb.mlp_up_proj.w.offset, lb.mlp_up_proj.scales.buf, lb.mlp_up_proj.scales.offset, lb.mlp_up_proj.biases.buf, lb.mlp_up_proj.biases.offset, eng.b_mlp_act_bf16, 0, @intCast(n_tokens), @intCast(I), @intCast(H), 1, 1) == 0)
         {
             ec.reset();
         } else {
             encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_gate_proj, eng.b_mlp_gate, n_tokens, use_f16_prefill);
             encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_up_proj, eng.b_mlp_up, n_tokens, use_f16_prefill);
             mtl.dmlx_mtl_enc_barrier(enc.?);
-
             const mlp_total = n_tokens * I;
-            ec.setPso(enc.?, eng.pso_swiglu);
-            ec.setBuf(enc.?, eng.b_mlp_gate, 0, 0);
-            ec.setBuf(enc.?, eng.b_mlp_up, 0, 1);
-            ec.setBuf(enc.?, eng.b_mlp_act_f32, 0, 2);
-            ec.setBuf(enc.?, eng.b_mlp_act_bf16, 0, 3);
-            ec.setBytes(enc.?, &mlp_total, @sizeOf(i32), 4);
-            ec.setBytes(enc.?, &use_f16_prefill, @sizeOf(i32), 5);
-            const tg: u32 = @intCast(@min(mlp_total, 256));
-            mtl.dmlx_mtl_enc_dispatch_threads(enc.?, @intCast(mlp_total), 1, 1, tg, 1, 1);
+            vc.CmdEncoder.init(enc.?, &ec).runThreads(eng.pso_swiglu, .{ eng.b_mlp_gate, eng.b_mlp_up, eng.b_mlp_act_f32, eng.b_mlp_act_bf16, mlp_total, use_f16_prefill }, .{ @intCast(mlp_total), 1, 1 }, .{ @intCast(@min(mlp_total, 256)), 1, 1 });
         }
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_sw)) return -1;
@@ -1624,21 +1152,8 @@ fn runForwardImpl(
         const next_cent: i32 = if (has_next) 1 else 0;
         const lm_rows_final: i32 = if (logits_last_only != 0 and n_tokens > 1) 1 else n_tokens;
         const next_f16: i32 = if (has_next) use_f16_prefill else resolveDispatchPlan(eng, lm_rows_final).lm_use_f16;
-        ec.setPso(enc.?, eng.pso_post_add_next_norm);
-        ec.setBuf(enc.?, h_alt, 0, 0);
-        ec.setBuf(enc.?, eng.b_proj_out, 0, 1);
-        ec.setBuf(enc.?, lb.post_ffn_ln, 0, 2);
-        ec.setBuf(enc.?, next_w, 0, 3);
-        ec.setBuf(enc.?, h_cur, 0, 4);
-        ec.setBuf(enc.?, eng.b_norm_f32, 0, 5);
-        ec.setBuf(enc.?, eng.b_norm_bf16, 0, 6);
-        ec.setBytes(enc.?, &H, @sizeOf(i32), 7);
-        ec.setBytes(enc.?, &eng.post_norm_eps, @sizeOf(f32), 8);
-        ec.setBytes(enc.?, &eng.rms_norm_eps, @sizeOf(f32), 9);
-        ec.setBytes(enc.?, &next_cent, @sizeOf(i32), 10);
-        ec.setBytes(enc.?, &next_f16, @sizeOf(i32), 11);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc.?);
+        const ce_n2 = vc.CmdEncoder.init(enc.?, &ec);
+        ce_n2.runTgB(eng.pso_post_add_next_norm, .{ h_alt, eng.b_proj_out, lb.post_ffn_ln, next_w, h_cur, eng.b_norm_f32, eng.b_norm_bf16, H, eng.post_norm_eps, eng.rms_norm_eps, next_cent, next_f16 }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
 
         if (eng.tap_count > 0 and ((out_taps_f32 != null and eng.b_taps != null) or eng.b_taps_bf16 != null)) {
             const tc: usize = @intCast(eng.tap_count);
@@ -1647,24 +1162,10 @@ fn runForwardImpl(
                     const ti_i32: i32 = @intCast(ti);
                     const tg_h: u32 = @intCast(@min(H, 64));
                     if (out_taps_f32 != null and eng.b_taps != null) {
-                        ec.setPso(enc.?, eng.pso_copy_tap);
-                        ec.setBuf(enc.?, h_cur, 0, 0);
-                        ec.setBuf(enc.?, eng.b_taps, 0, 1);
-                        ec.setBytes(enc.?, &H, @sizeOf(i32), 2);
-                        ec.setBytes(enc.?, &eng.tap_count, @sizeOf(i32), 3);
-                        ec.setBytes(enc.?, &ti_i32, @sizeOf(i32), 4);
-                        mtl.dmlx_mtl_enc_dispatch_threads(enc.?, @intCast(H), @intCast(n_tokens), 1, tg_h, 1, 1);
+                        ce_n2.runThreads(eng.pso_copy_tap, .{ h_cur, eng.b_taps, H, eng.tap_count, ti_i32 }, .{ @intCast(H), @intCast(n_tokens), 1 }, .{ tg_h, 1, 1 });
                     }
                     if (eng.b_taps_bf16 != null) {
-                        const row_off_0: i32 = 0;
-                        ec.setPso(enc.?, eng.pso_copy_tap_bf16);
-                        ec.setBuf(enc.?, h_cur, 0, 0);
-                        ec.setBuf(enc.?, eng.b_taps_bf16, 0, 1);
-                        ec.setBytes(enc.?, &H, @sizeOf(i32), 2);
-                        ec.setBytes(enc.?, &eng.tap_count, @sizeOf(i32), 3);
-                        ec.setBytes(enc.?, &ti_i32, @sizeOf(i32), 4);
-                        ec.setBytes(enc.?, &row_off_0, @sizeOf(i32), 5);
-                        mtl.dmlx_mtl_enc_dispatch_threads(enc.?, @intCast(H), @intCast(n_tokens), 1, tg_h, 1, 1);
+                        ce_n2.runThreads(eng.pso_copy_tap_bf16, .{ h_cur, eng.b_taps_bf16, H, eng.tap_count, ti_i32, @as(i32, 0) }, .{ @intCast(H), @intCast(n_tokens), 1 }, .{ tg_h, 1, 1 });
                     }
                 }
             }
@@ -1689,9 +1190,7 @@ fn runForwardImpl(
             }
         }
     }
-    const want_gpu_sample = sample_spec != null and
-        (sample_spec.?.temp > 0.0 or any_row_sampled) and
-        out_argmax_ids != null and out_logits_f32 == null;
+    const want_gpu_sample = sample_spec != null and (sample_spec.?.temp > 0.0 or any_row_sampled) and out_argmax_ids != null and out_logits_f32 == null;
     const use_fused_lm_argmax = !want_gpu_sample and out_logits_f32 == null and out_argmax_ids != null and
         lm_f16 != 0 and eng.lm_head.k == 6656 and (V & 31) == 0 and !lm_plan.is_prefill_batch;
     const use_fused_lm_sample = want_gpu_sample and eng.lmhead != null and lm_rows <= 16 and
@@ -1719,132 +1218,42 @@ fn runForwardImpl(
             @memcpy(local_rp[0..lmu], rp[0..lmu]);
             for (0..lmu) |r| local_rp[r].key_pos = kpos[r];
         } else {
-            const eff_k: u32 = if (ss.top_k > 0 and ss.top_k <= 32) @intCast(ss.top_k) else 32;
-            const eff_topp: f32 = if (ss.top_p > 0.0 and ss.top_p <= 1.0) ss.top_p else 1.0;
-            for (0..lmu) |r| {
-                local_rp[r] = .{
-                    .temperature = ss.temp,
-                    .top_p = eff_topp,
-                    .top_k = eff_k,
-                    .reject_active = if (ss.reject_rows != null and pair_n_b == 0) 1 else 0,
-                    .seed = if (pair_n_b > 0 and @as(u32, @intCast(r)) >= ss.split_row) ss.seed_b else ss.seed_a,
-                    .key_pos = kpos[r],
-                };
-            }
+            lmhead_mod.buildRowSampleParams(local_rp[0..lmu], ss.temp, ss.top_p, ss.top_k, ss.seed_a, ss.seed_b, if (pair_n_b > 0) @intCast(ss.split_row) else 0, kpos, ss.reject_rows != null and pair_n_b == 0);
         }
     }
 
-    if (use_fused_lm_argmax and eng.lmhead != null) {
-        _ = lmhead_mod.dmlx_lmhead_encode_argmax_q4_g64(
-            eng.lmhead,
-            enc.?,
-            1,
-            eng.b_norm_bf16,
-            lm_x_bf16_off,
-            if (lm_f16 != 0) 0 else 1,
-            0,
-            eng.lm_head.w.buf,
-            eng.lm_head.w.offset,
-            eng.lm_head.scales.buf,
-            eng.lm_head.scales.offset,
-            eng.lm_head.biases.buf,
-            eng.lm_head.biases.offset,
-            eng.b_argmax_out,
-            0,
-            lm_rows,
-            eng.lm_head.k,
-            V,
-        );
+    if (use_fused_lm_argmax and lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc.?, true, eng.b_norm_bf16, lm_x_bf16_off, lm_f16 == 0, false, &eng.lm_head, eng.b_argmax_out, 0, lm_rows, eng.lm_head.k, V)) {
         ec.reset();
-    } else if (use_fused_lm_sample and
-        lmhead_mod.dmlx_lmhead_encode_sample_q4_g64(
-            eng.lmhead,
-            enc.?,
-            1,
-            eng.b_norm_bf16,
-            lm_x_bf16_off,
-            if (lm_f16 != 0) 0 else 1,
-            0,
-            eng.final_logit_softcap,
-            eng.lm_head.w.buf,
-            eng.lm_head.w.offset,
-            eng.lm_head.scales.buf,
-            eng.lm_head.scales.offset,
-            eng.lm_head.biases.buf,
-            eng.lm_head.biases.offset,
-            &local_rp,
-            sample_spec.?.reject_rows,
-            eng.b_argmax_out,
-            0,
-            lm_rows,
-            eng.lm_head.k,
-            V,
-        ) == 0)
-    {
+    } else if (use_fused_lm_sample and lmhead_mod.encodeSampleQ4(eng.lmhead, enc.?, true, eng.b_norm_bf16, lm_x_bf16_off, lm_f16 == 0, false, eng.final_logit_softcap, &eng.lm_head, &local_rp, sample_spec.?.reject_rows, eng.b_argmax_out, 0, lm_rows, eng.lm_head.k, V)) {
         ec.reset();
     } else {
-        encodeLinearOff(enc.?, &ec, eng, eng.b_norm_f32, lm_x_f32_off, eng.b_norm_bf16, lm_x_bf16_off, &eng.lm_head, eng.b_logits, lm_rows, lm_f16);
-        mtl.dmlx_mtl_enc_barrier(enc.?);
+        const logits_buf = ensureMuseLogits(eng) orelse return -1;
+        encodeLinearOff(enc.?, &ec, eng, eng.b_norm_f32, lm_x_f32_off, eng.b_norm_bf16, lm_x_bf16_off, &eng.lm_head, logits_buf, lm_rows, lm_f16);
+        const ce_lm = vc.CmdEncoder.init(enc.?, &ec);
+        ce_lm.barrier();
 
         if (eng.final_logit_softcap > 0.0 and (want_gpu_sample or out_logits_f32 != null or out_argmax_ids == null)) {
-            const folded_mult: f32 = 1.0;
-            ec.setPso(enc.?, eng.pso_logit_tail);
-            ec.setBuf(enc.?, eng.b_logits, 0, 0);
-            ec.setBytes(enc.?, &logit_total, @sizeOf(i32), 1);
-            ec.setBytes(enc.?, &folded_mult, @sizeOf(f32), 2);
-            ec.setBytes(enc.?, &eng.final_logit_softcap, @sizeOf(f32), 3);
-            const tg: u32 = @intCast(@min(logit_total, 64));
-            mtl.dmlx_mtl_enc_dispatch_threads(enc.?, @intCast(logit_total), 1, 1, tg, 1, 1);
-            mtl.dmlx_mtl_enc_barrier(enc.?);
+            ce_lm.runThreadsB(eng.pso_logit_tail, .{ logits_buf, logit_total, @as(f32, 1.0), eng.final_logit_softcap }, .{ @intCast(logit_total), 1, 1 }, .{ @intCast(@min(logit_total, 64)), 1, 1 });
             applied_softcap = true;
         }
 
         if (want_gpu_sample) {
-            var eff_k: u32 = 1;
             const lmu: usize = @intCast(lm_rows);
-            for (0..lmu) |r| {
-                if (local_rp[r].temperature > 0.0) {
-                    const rk: u32 = if (local_rp[r].top_k == 0 or local_rp[r].top_k > 32) 32 else local_rp[r].top_k;
-                    if (rk > eff_k) eff_k = rk;
-                }
-            }
-            const sp_prm = [2]u32{ @intCast(V), eff_k };
-            ec.setPso(enc.?, eng.pso_sample_part);
-            ec.setBuf(enc.?, eng.b_logits, 0, 0);
-            ec.setBuf(enc.?, eng.b_sample_pv, 0, 1);
-            ec.setBuf(enc.?, eng.b_sample_pi, 0, 2);
-            ec.setBytes(enc.?, &sp_prm, @sizeOf(@TypeOf(sp_prm)), 3);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, 32, @intCast(lm_rows), 1, 256, 1, 1);
-            mtl.dmlx_mtl_enc_barrier(enc.?);
-
+            const eff_k = lmhead_mod.maxRowTopK(local_rp[0..lmu]);
+            ce_lm.runTgB(eng.pso_sample_part, .{ logits_buf, eng.b_sample_pv, eng.b_sample_pi, [2]u32{ @intCast(V), eff_k } }, .{ 32, @intCast(lm_rows), 1 }, .{ 256, 1, 1 });
             const meta = [3]u32{ 32, eff_k, 32 };
-            ec.setPso(enc.?, eng.pso_sample_reduce_batch);
-            ec.setBuf(enc.?, eng.b_sample_pv, 0, 0);
-            ec.setBuf(enc.?, eng.b_sample_pi, 0, 1);
-            ec.setBytes(enc.?, &local_rp, lmu * @sizeOf(c_api.DmlxRowSampleParams), 2);
+            ce_lm.pso(eng.pso_sample_reduce_batch);
+            ce_lm.bind(.{ eng.b_sample_pv, eng.b_sample_pi, vc.rb(&local_rp, lmu * @sizeOf(c_api.DmlxRowSampleParams)) });
             if (sample_spec.?.reject_rows != null and pair_n_b == 0) {
-                ec.setBytes(enc.?, sample_spec.?.reject_rows.?, lmu * @sizeOf(vc.DmlxRejectRow), 3);
+                ce_lm.bytes(sample_spec.?.reject_rows.?, lmu * @sizeOf(vc.DmlxRejectRow), 3);
             } else {
-                ec.setBuf(enc.?, eng.b_dummy_rej, 0, 3);
+                ce_lm.buf(eng.b_dummy_rej, 0, 3);
             }
-            ec.setBuf(enc.?, eng.b_argmax_out, 0, 4);
-            ec.setBytes(enc.?, &meta, @sizeOf(@TypeOf(meta)), 5);
+            ce_lm.bindFrom(4, .{ eng.b_argmax_out, meta });
             mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(lm_rows), 1, 1, 256, 1, 1);
         } else if (out_argmax_ids != null) {
-            const v_u32: u32 = @intCast(V);
-            ec.setPso(enc.?, eng.pso_argmax_part);
-            ec.setBuf(enc.?, eng.b_logits, 0, 0);
-            ec.setBuf(enc.?, eng.b_argmax_val, 0, 1);
-            ec.setBuf(enc.?, eng.b_argmax_idx, 0, 2);
-            ec.setBytes(enc.?, &v_u32, @sizeOf(u32), 3);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, MUSE_ARGMAX_SHARDS, @intCast(lm_rows), 1, 256, 1, 1);
-            mtl.dmlx_mtl_enc_barrier(enc.?);
-
-            ec.setPso(enc.?, eng.pso_argmax_reduce);
-            ec.setBuf(enc.?, eng.b_argmax_val, 0, 0);
-            ec.setBuf(enc.?, eng.b_argmax_idx, 0, 1);
-            ec.setBuf(enc.?, eng.b_argmax_out, 0, 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(lm_rows), 1, 1, 32, 1, 1);
+            ce_lm.runTgB(eng.pso_argmax_part, .{ logits_buf, eng.b_argmax_val, eng.b_argmax_idx, @as(u32, @intCast(V)) }, .{ MUSE_ARGMAX_SHARDS, @intCast(lm_rows), 1 }, .{ 256, 1, 1 });
+            ce_lm.runTg(eng.pso_argmax_reduce, .{ eng.b_argmax_val, eng.b_argmax_idx, eng.b_argmax_out }, .{ @intCast(lm_rows), 1, 1 }, .{ 32, 1, 1 });
         }
     }
 
@@ -1867,16 +1276,9 @@ fn runForwardImpl(
             .{ .row_off = @intCast(n_a_rows), .L = @intCast(@max(pair_n_b, 0)), .cap_out = @intCast(@max(cs.cap_b, 0)), ._pad = 0 },
         };
         const n_acc_slots: u32 = if (pair_n_b > 0) 2 else 1;
-        mtl.dmlx_mtl_enc_barrier(enc.?);
-        ec.setPso(enc.?, eng.pso_tree_accept_batch);
-        ec.setBuf(enc.?, eng.b_argmax_out, 0, 0);
-        ec.setBuf(enc.?, eng.b_token_ids, 0, 1);
-        ec.setBuf(enc.?, eng.b_verify_parents, 0, 2);
-        ec.setBuf(enc.?, eng.b_acc_path, 0, 3);
-        ec.setBuf(enc.?, eng.b_acc_meta, 0, 4);
-        ec.setBytes(enc.?, &aslots, @as(usize, n_acc_slots) * @sizeOf(vc.DmlxTreeAcceptSlot), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc.?, n_acc_slots, 1, 1, 1, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc.?);
+        const ce_c = vc.CmdEncoder.init(enc.?, &ec);
+        ce_c.barrier();
+        ce_c.runTgB(eng.pso_tree_accept_batch, .{ eng.b_argmax_out, eng.b_token_ids, eng.b_verify_parents, eng.b_acc_path, eng.b_acc_meta, vc.rb(&aslots, @as(usize, n_acc_slots) * @sizeOf(vc.DmlxTreeAcceptSlot)) }, .{ n_acc_slots, 1, 1 }, .{ 1, 1, 1 });
 
         const slot_a: i32 = if (pair_n_b > 0) 0 else eng.active_slot;
         encodeGpuCommitSlot(enc.?, eng, slot_a, start_pos, 0, 0);
@@ -1965,50 +1367,7 @@ fn encodeMuseAneAttnSublayer(
     encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.q_proj, eng.b_q, n_tokens, use_f16_prefill);
     encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.k_proj, eng.b_k, n_tokens, use_f16_prefill);
     encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.v_proj, eng.b_v, n_tokens, use_f16_prefill);
-    if (use_prefill_attn_mma) {
-        if (use_f16_prefill != 0) {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(
-                eng.prefill_gemm,
-                enc,
-                eng.b_norm_bf16,
-                0,
-                lb.gate_proj.w.buf,
-                lb.gate_proj.w.offset,
-                lb.gate_proj.scales.buf,
-                lb.gate_proj.scales.offset,
-                lb.gate_proj.biases.buf,
-                lb.gate_proj.biases.offset,
-                eng.b_gate,
-                0,
-                @intCast(n_tokens),
-                @intCast(lb.gate_proj.n),
-                @intCast(lb.gate_proj.k),
-                0,
-            );
-        } else {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
-                eng.prefill_gemm,
-                enc,
-                eng.b_norm_bf16,
-                0,
-                lb.gate_proj.w.buf,
-                lb.gate_proj.w.offset,
-                lb.gate_proj.scales.buf,
-                lb.gate_proj.scales.offset,
-                lb.gate_proj.biases.buf,
-                lb.gate_proj.biases.offset,
-                eng.b_gate,
-                0,
-                @intCast(n_tokens),
-                @intCast(lb.gate_proj.n),
-                @intCast(lb.gate_proj.k),
-                0,
-            );
-        }
-        ec.reset();
-    } else {
-        encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.gate_proj, eng.b_gate, n_tokens, use_f16_prefill);
-    }
+    encodeMuseGateProj(enc, ec, eng, lb, n_tokens, use_prefill_attn_mma, use_f16_prefill);
     mtl.dmlx_mtl_enc_barrier(enc);
 
     if (encodeMuseKvAndAttnSlice(enc, ec, eng, lb, eng.active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, null) != 0) {
@@ -2018,21 +1377,7 @@ fn encodeMuseAneAttnSublayer(
     mtl.dmlx_mtl_enc_barrier(enc);
     encodeLinear(enc, ec, eng, eng.b_attn_f32, eng.b_attn_bf16, &lb.o_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
     mtl.dmlx_mtl_enc_barrier(enc);
-    const next_cent_1: i32 = 1;
-    ec.setPso(enc, eng.pso_post_add_next_norm);
-    ec.setBuf(enc, h_buf, 0, 0);
-    ec.setBuf(enc, eng.b_proj_out, 0, 1);
-    ec.setBuf(enc, lb.post_attn_ln, 0, 2);
-    ec.setBuf(enc, lb.pre_ffn_ln, 0, 3);
-    ec.setBuf(enc, h_buf, 0, 4);
-    ec.setBuf(enc, eng.b_norm_f32, 0, 5);
-    ec.setBuf(enc, eng.b_norm_bf16, 0, 6);
-    ec.setBytes(enc, &H, @sizeOf(i32), 7);
-    ec.setBytes(enc, &eng.post_norm_eps, @sizeOf(f32), 8);
-    ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 9);
-    ec.setBytes(enc, &next_cent_1, @sizeOf(i32), 10);
-    ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 11);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
+    vc.CmdEncoder.init(enc, ec).runTg(eng.pso_post_add_next_norm, .{ h_buf, eng.b_proj_out, lb.post_attn_ln, lb.pre_ffn_ln, h_buf, eng.b_norm_f32, eng.b_norm_bf16, H, eng.post_norm_eps, eng.rms_norm_eps, @as(i32, 1), use_f16_prefill }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
     return 0;
 }
 
@@ -2046,50 +1391,8 @@ fn encodeMuseEmbedAndLn0(
     norm_tg: u32,
     use_f16_prefill: i32,
 ) void {
-    const H = eng.hidden_size;
-    const V = eng.vocab_size;
-    if (eng.embed_tokens.weight_kind == MUSE_WEIGHT_Q4) {
-        const gs = eng.embed_tokens.group_size;
-        ec.setPso(enc, eng.pso_embed_q4);
-        ec.setBuf(enc, eng.b_token_ids, tok_off_bytes, 0);
-        ec.setBuf(enc, eng.embed_tokens.w.buf, eng.embed_tokens.w.offset, 1);
-        ec.setBuf(enc, eng.embed_tokens.scales.buf, eng.embed_tokens.scales.offset, 2);
-        ec.setBuf(enc, eng.embed_tokens.biases.buf, eng.embed_tokens.biases.offset, 3);
-        ec.setBuf(enc, h_dst, 0, 4);
-        ec.setBytes(enc, &H, @sizeOf(i32), 5);
-        ec.setBytes(enc, &V, @sizeOf(i32), 6);
-        ec.setBytes(enc, &gs, @sizeOf(i32), 7);
-        ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 8);
-    } else if (eng.embed_tokens.weight_kind == MUSE_WEIGHT_BF16) {
-        ec.setPso(enc, eng.pso_embed_bf16);
-        ec.setBuf(enc, eng.b_token_ids, tok_off_bytes, 0);
-        ec.setBuf(enc, eng.embed_tokens.w.buf, eng.embed_tokens.w.offset, 1);
-        ec.setBuf(enc, h_dst, 0, 2);
-        ec.setBytes(enc, &H, @sizeOf(i32), 3);
-        ec.setBytes(enc, &V, @sizeOf(i32), 4);
-        ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 5);
-    } else {
-        ec.setPso(enc, eng.pso_embed_f32);
-        ec.setBuf(enc, eng.b_token_ids, tok_off_bytes, 0);
-        ec.setBuf(enc, eng.embed_tokens.w.buf, eng.embed_tokens.w.offset, 1);
-        ec.setBuf(enc, h_dst, 0, 2);
-        ec.setBytes(enc, &H, @sizeOf(i32), 3);
-        ec.setBytes(enc, &V, @sizeOf(i32), 4);
-        ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 5);
-    }
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc);
-
-    ec.setPso(enc, eng.pso_centered_rms);
-    ec.setBuf(enc, h_dst, 0, 0);
-    ec.setBuf(enc, eng.layers[0].input_ln, 0, 1);
-    ec.setBuf(enc, eng.b_norm_f32, 0, 2);
-    ec.setBuf(enc, eng.b_norm_bf16, 0, 3);
-    ec.setBytes(enc, &H, @sizeOf(i32), 4);
-    ec.setBytes(enc, &eng.rms_norm_eps, @sizeOf(f32), 5);
-    ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 6);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc);
+    encodeMuseEmbed(enc, ec, eng, tok_off_bytes, h_dst, n_tokens, norm_tg);
+    vc.CmdEncoder.init(enc, ec).runTgB(eng.pso_centered_rms, .{ h_dst, eng.layers[0].input_ln, eng.b_norm_f32, eng.b_norm_bf16, eng.hidden_size, eng.rms_norm_eps, use_f16_prefill }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
 }
 
 fn encodeMuseAneGpuFfnTail(
@@ -2113,15 +1416,8 @@ fn encodeMuseAneGpuFfnTail(
             if (prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(c.eng.prefill_gemm, enc, c.eng.b_norm_bf16, 0, c.lb.mlp_up_proj.w.buf, c.lb.mlp_up_proj.w.offset, c.lb.mlp_up_proj.scales.buf, c.lb.mlp_up_proj.scales.offset, c.lb.mlp_up_proj.biases.buf, c.lb.mlp_up_proj.biases.offset, c.eng.b_ane_gpu_up, 0, @intCast(c.rows), c.gpu_inter, c.H, c.gpu_inter, c.ane_inter, 0, c.in_is_f16, 1) != 0) return -1;
             mtl.dmlx_mtl_enc_barrier(enc);
             const mlp_total: i32 = c.rows * @as(i32, @intCast(c.gpu_inter));
-            const out_f16: i32 = 1;
-            mtl.dmlx_mtl_enc_set_pso(enc, c.eng.pso_swiglu);
-            mtl.dmlx_mtl_enc_set_buf(enc, c.eng.b_ane_gpu_gate, 0, 0);
-            mtl.dmlx_mtl_enc_set_buf(enc, c.eng.b_ane_gpu_up, 0, 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, c.eng.b_ane_gpu_gate, 0, 2);
-            mtl.dmlx_mtl_enc_set_buf(enc, c.eng.b_ane_gpu_act, 0, 3);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &mlp_total, @sizeOf(i32), 4);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &out_f16, @sizeOf(i32), 5);
-            mtl.dmlx_mtl_enc_dispatch_threads(enc, @intCast(mlp_total), 1, 1, @intCast(@min(mlp_total, 256)), 1, 1);
+            var ec = shim.EncoderCache{};
+            vc.CmdEncoder.init(enc, &ec).runThreads(c.eng.pso_swiglu, .{ c.eng.b_ane_gpu_gate, c.eng.b_ane_gpu_up, c.eng.b_ane_gpu_gate, c.eng.b_ane_gpu_act, mlp_total, @as(i32, 1) }, .{ @intCast(mlp_total), 1, 1 }, .{ @intCast(@min(mlp_total, 256)), 1, 1 });
             return 0;
         }
     }.run;
@@ -2372,7 +1668,7 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.b_mlp_up = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
     eng.b_mlp_act_f32 = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
     eng.b_mlp_act_bf16 = vc.allocPrivate(dev_nn, T * I * @sizeOf(u16), &res_list);
-    eng.b_logits = vc.allocShared(dev_nn, TL * V * @sizeOf(f32), &res_list);
+    // b_logits allocates lazily via ensureMuseLogits only on raw-logits or non-Q4 fallback (~16.4 MiB saved).
     const max_argmax_parts = @max(V / 16, @as(usize, MUSE_ARGMAX_SHARDS));
     eng.b_argmax_val = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(f32), &res_list);
     eng.b_argmax_idx = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(i32), &res_list);
@@ -2812,38 +2108,12 @@ pub export fn muse_glimmer_native_prefill_ane(
             const next_cent: i32 = if (has_next) 1 else 0;
             const next_f16: i32 = if (has_next) c.use_f16_prefill else 0;
             var ec = shim.EncoderCache{};
-            ec.setPso(enc, e.pso_ane_join_post_next);
-            ec.setBuf(enc, e.b_ane_h[h], 0, 0);
-            ec.setBuf(enc, c.ane_y[h], 0, 1);
-            ec.setBuf(enc, c.ane_tx[h], 0, 2);
-            ec.setBuf(enc, e.layers[li].post_ffn_ln, 0, 3);
-            ec.setBuf(enc, next_w, 0, 4);
-            ec.setBuf(enc, e.b_ane_h[h], 0, 5);
-            ec.setBuf(enc, e.b_norm_f32, 0, 6);
-            ec.setBuf(enc, e.b_norm_bf16, 0, 7);
-            ec.setBytes(enc, &HH, @sizeOf(i32), 8);
-            ec.setBytes(enc, &c.y_stride[h], @sizeOf(u32), 9);
-            ec.setBytes(enc, &e.post_norm_eps, @sizeOf(f32), 10);
-            ec.setBytes(enc, &e.rms_norm_eps, @sizeOf(f32), 11);
-            ec.setBytes(enc, &next_cent, @sizeOf(i32), 12);
-            ec.setBytes(enc, &next_f16, @sizeOf(i32), 13);
-            ec.setBuf(enc, if (c.has_gpu_ffn != 0) e.b_ane_gpu_ffn[h] else e.b_ane_h[h], 0, 14);
-            ec.setBytes(enc, &c.has_gpu_ffn, @sizeOf(i32), 15);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(rows), 1, 1, c.norm_tg, 1, 1);
-            mtl.dmlx_mtl_enc_barrier(enc);
+            const ce = vc.CmdEncoder.init(enc, &ec);
+            ce.runTgB(e.pso_ane_join_post_next, .{ e.b_ane_h[h], c.ane_y[h], c.ane_tx[h], e.layers[li].post_ffn_ln, next_w, e.b_ane_h[h], e.b_norm_f32, e.b_norm_bf16, HH, c.y_stride[h], e.post_norm_eps, e.rms_norm_eps, next_cent, next_f16, if (c.has_gpu_ffn != 0) e.b_ane_gpu_ffn[h] else e.b_ane_h[h], c.has_gpu_ffn }, .{ @intCast(rows), 1, 1 }, .{ c.norm_tg, 1, 1 });
             if (e.tap_count > 0 and e.b_taps_bf16 != null) {
                 for (0..@intCast(e.tap_count)) |ti| {
                     if (e.tap_layers[ti] == @as(i32, @intCast(li))) {
-                        const ti_i32: i32 = @intCast(ti);
-                        const tg_h: u32 = @intCast(@min(HH, 64));
-                        ec.setPso(enc, e.pso_copy_tap_bf16);
-                        ec.setBuf(enc, e.b_ane_h[h], 0, 0);
-                        ec.setBuf(enc, e.b_taps_bf16, 0, 1);
-                        ec.setBytes(enc, &HH, @sizeOf(i32), 2);
-                        ec.setBytes(enc, &e.tap_count, @sizeOf(i32), 3);
-                        ec.setBytes(enc, &ti_i32, @sizeOf(i32), 4);
-                        ec.setBytes(enc, &row_off, @sizeOf(i32), 5);
-                        mtl.dmlx_mtl_enc_dispatch_threads(enc, @intCast(HH), @intCast(rows), 1, tg_h, 1, 1);
+                        ce.runThreads(e.pso_copy_tap_bf16, .{ e.b_ane_h[h], e.b_taps_bf16, HH, e.tap_count, @as(i32, @intCast(ti)), row_off }, .{ @intCast(HH), @intCast(rows), 1 }, .{ @intCast(@min(HH, 64)), 1, 1 });
                     }
                 }
             }
@@ -2855,57 +2125,21 @@ pub export fn muse_glimmer_native_prefill_ane(
             const VV = e.vocab_size;
             const last_row: usize = @intCast(c.nb - 1);
             const use_fast_argmax = c.out_logits_f32 == null and c.out_argmax_ids != null and
-                e.lmhead != null and e.lm_head.weight_kind == MUSE_WEIGHT_Q4 and
-                e.lm_head.group_size == 64 and (e.lm_head.k & 127) == 0 and
-                lmhead_mod.dmlx_lmhead_encode_argmax_q4_g64(
-                    e.lmhead,
-                    enc,
-                    1,
-                    e.b_norm_bf16,
-                    last_row * hu * @sizeOf(u16),
-                    1,
-                    0,
-                    e.lm_head.w.buf,
-                    e.lm_head.w.offset,
-                    e.lm_head.scales.buf,
-                    e.lm_head.scales.offset,
-                    e.lm_head.biases.buf,
-                    e.lm_head.biases.offset,
-                    e.b_argmax_out,
-                    0,
-                    1,
-                    e.lm_head.k,
-                    VV,
-                ) == 0;
+                e.lm_head.weight_kind == MUSE_WEIGHT_Q4 and e.lm_head.group_size == 64 and (e.lm_head.k & 127) == 0 and
+                lmhead_mod.encodeArgmaxQ4(e.lmhead, enc, true, e.b_norm_bf16, last_row * hu * @sizeOf(u16), true, false, &e.lm_head, e.b_argmax_out, 0, 1, e.lm_head.k, VV);
             if (!use_fast_argmax) {
+                const logits_buf = ensureMuseLogits(e) orelse return -1;
                 var ec = shim.EncoderCache{};
-                encodeLinearOff(enc, &ec, e, e.b_norm_f32, last_row * hu * @sizeOf(f32), e.b_norm_bf16, last_row * hu * @sizeOf(u16), &e.lm_head, e.b_logits, 1, 0);
-                mtl.dmlx_mtl_enc_barrier(enc);
+                encodeLinearOff(enc, &ec, e, e.b_norm_f32, last_row * hu * @sizeOf(f32), e.b_norm_bf16, last_row * hu * @sizeOf(u16), &e.lm_head, logits_buf, 1, 0);
+                const ce = vc.CmdEncoder.init(enc, &ec);
+                ce.barrier();
                 if (e.final_logit_softcap > 0.0 and c.out_logits_f32 != null) {
-                    const folded_mult: f32 = 1.0;
-                    ec.setPso(enc, e.pso_logit_tail);
-                    ec.setBuf(enc, e.b_logits, 0, 0);
-                    ec.setBytes(enc, &VV, @sizeOf(i32), 1);
-                    ec.setBytes(enc, &folded_mult, @sizeOf(f32), 2);
-                    ec.setBytes(enc, &e.final_logit_softcap, @sizeOf(f32), 3);
-                    mtl.dmlx_mtl_enc_dispatch_threads(enc, @intCast(VV), 1, 1, 64, 1, 1);
-                    mtl.dmlx_mtl_enc_barrier(enc);
+                    ce.runThreadsB(e.pso_logit_tail, .{ logits_buf, VV, @as(f32, 1.0), e.final_logit_softcap }, .{ @intCast(VV), 1, 1 }, .{ 64, 1, 1 });
                     c.applied_softcap = true;
                 }
                 if (c.out_argmax_ids != null) {
-                    const v_u32: u32 = @intCast(VV);
-                    ec.setPso(enc, e.pso_argmax_part);
-                    ec.setBuf(enc, e.b_logits, 0, 0);
-                    ec.setBuf(enc, e.b_argmax_val, 0, 1);
-                    ec.setBuf(enc, e.b_argmax_idx, 0, 2);
-                    ec.setBytes(enc, &v_u32, @sizeOf(u32), 3);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, MUSE_ARGMAX_SHARDS, 1, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_barrier(enc);
-                    ec.setPso(enc, e.pso_argmax_reduce);
-                    ec.setBuf(enc, e.b_argmax_val, 0, 0);
-                    ec.setBuf(enc, e.b_argmax_idx, 0, 1);
-                    ec.setBuf(enc, e.b_argmax_out, 0, 2);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 32, 1, 1);
+                    ce.runTgB(e.pso_argmax_part, .{ logits_buf, e.b_argmax_val, e.b_argmax_idx, @as(u32, @intCast(VV)) }, .{ MUSE_ARGMAX_SHARDS, 1, 1 }, .{ 256, 1, 1 });
+                    ce.runTg(e.pso_argmax_reduce, .{ e.b_argmax_val, e.b_argmax_idx, e.b_argmax_out }, .{ 1, 1, 1 }, .{ 32, 1, 1 });
                 }
             }
             return 0;
@@ -2994,28 +2228,6 @@ pub export fn muse_glimmer_native_taps_bf16(eng_opt: ?*c_api.OpaqueHandle) callc
     if (eng.tap_count <= 0) return null;
     const buf = eng.b_taps_bf16 orelse return null;
     return mtl.dmlx_mtl_buf_contents(buf);
-}
-
-pub export fn muse_glimmer_native_read_logits_row(
-    eng_opt: ?*c_api.OpaqueHandle,
-    row_idx: i32,
-    out_row_f32_opt: ?[*]f32,
-) callconv(.c) i32 {
-    const eng = fromHandle(eng_opt) orelse return -1;
-    const out_row_f32 = out_row_f32_opt orelse return -1;
-    if (row_idx < 0 or row_idx >= eng.last_logits_rows) return -1;
-    const vu: usize = @intCast(eng.vocab_size);
-    const src = vc.bufConstPtr(f32, eng.b_logits) + @as(usize, @intCast(row_idx)) * vu;
-    if (eng.final_logit_softcap > 0.0 and eng.last_logits_softcapped == 0) {
-        const cap = eng.final_logit_softcap;
-        const inv_cap = 1.0 / cap;
-        for (0..vu) |i| {
-            out_row_f32[i] = cap * std.math.tanh(src[i] * inv_cap);
-        }
-    } else {
-        @memcpy(out_row_f32[0..vu], src[0..vu]);
-    }
-    return 0;
 }
 
 pub export fn muse_glimmer_native_snapshot_destroy(snap_opt: ?*c_api.OpaqueSnapshot) callconv(.c) void {

@@ -1016,27 +1016,6 @@ pub const PagedKvStore = struct {
         if (self.nvme) |nv| try nv.waitPrefetch();
     }
 
-    /// Reference-counted prefix block pinning for zero-copy multi-session sharing.
-    pub fn pinPrefixBlocks(self: *PagedKvStore, n_blocks: u32) void {
-        const lim = @min(n_blocks, self.sealed_blocks);
-        for (self.layers) |*ly| {
-            for (0..lim) |bi| {
-                ly.records[bi].refcount +|= 1;
-                if (ly.records[bi].slot != COLD_SENTINEL) ly.records[bi].state = .pinned;
-            }
-        }
-    }
-
-    pub fn unpinPrefixBlocks(self: *PagedKvStore, n_blocks: u32) void {
-        const lim = @min(n_blocks, self.sealed_blocks);
-        for (self.layers) |*ly| {
-            for (0..lim) |bi| {
-                ly.records[bi].refcount -|= 1;
-            }
-            self.updatePinsForLayer(ly);
-        }
-    }
-
     /// Encodes GPU block seal (Hadamard-Q8 + DC-Box) and Super-Box updates for one layer.
     pub fn encodeSealLayer(
         self: *const PagedKvStore,

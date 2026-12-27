@@ -82,21 +82,34 @@ pub fn runConfig(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
     return 1;
 }
 
-pub fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+fn parsePortOnlyArgs(args: []const [:0]const u8, usage: []const u8) ?u16 {
     var port: u16 = 8080;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
             i += 1;
             port = std.fmt.parseInt(u16, args[i], 10) catch {
-                std.debug.print("usage: dmlx status [--port <n>]\n", .{});
-                return 1;
+                std.debug.print("{s}\n", .{usage});
+                return null;
             };
         } else {
-            std.debug.print("usage: dmlx status [--port <n>]\n", .{});
-            return 1;
+            std.debug.print("{s}\n", .{usage});
+            return null;
         }
     }
+    return port;
+}
+
+fn isSameModel(running: []const u8, target: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(running, target)) return true;
+    if (catalog.find(target)) |ce| {
+        if (std.ascii.eqlIgnoreCase(running, ce.dir_name) or std.ascii.endsWithIgnoreCase(running, ce.dir_name)) return true;
+    }
+    return false;
+}
+
+pub fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+    const port = parsePortOnlyArgs(args, "usage: dmlx status [--port <n>]") orelse return 1;
 
     const def_model = catalog.readConfigString(allocator, "default_model", null);
     defer if (def_model) |s| allocator.free(s);
@@ -130,14 +143,7 @@ pub fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
 
     if (running_model) |rm| {
         if (def_model) |dm| {
-            const same = blk: {
-                if (std.ascii.eqlIgnoreCase(rm, dm)) break :blk true;
-                if (catalog.find(dm)) |ce| {
-                    if (std.ascii.eqlIgnoreCase(rm, ce.dir_name) or std.ascii.endsWithIgnoreCase(rm, ce.dir_name)) break :blk true;
-                }
-                break :blk false;
-            };
-            if (!same) {
+            if (!isSameModel(rm, dm)) {
                 std.debug.print("  {s}!{s} config default_model is '{s}' (restart: dmlx stop && dmlx serve -d)\n", .{
                     tui.cAmber(), tui.cReset(), dm,
                 });
@@ -148,20 +154,7 @@ pub fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
 }
 
 pub fn runStop(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
-    var port: u16 = 8080;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
-            i += 1;
-            port = std.fmt.parseInt(u16, args[i], 10) catch {
-                std.debug.print("usage: dmlx stop [--port <n>]\n", .{});
-                return 1;
-            };
-        } else {
-            std.debug.print("usage: dmlx stop [--port <n>]\n", .{});
-            return 1;
-        }
-    }
+    const port = parsePortOnlyArgs(args, "usage: dmlx stop [--port <n>]") orelse return 1;
 
     const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/shutdown", .{port});
     defer allocator.free(url);
@@ -595,20 +588,11 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                         }
                         break :blk "[plain]";
                     };
-                    const detail: []const u8 = if (std.mem.eql(u8, e.alias, "qwen4-35b-a3b-4bit"))
-                        "~8GB · hybrid MoE + vision"
-                    else if (std.mem.eql(u8, e.alias, "qwen3.8-27b-super-adapter-4bit"))
-                        "~16GB · 27B agent-tuned"
-                    else if (std.mem.eql(u8, e.alias, "qwen3.8-27b-4bit"))
-                        "~16GB · 27B dense + vision"
-                    else
-                        "~18GB · looped MoE";
-
                     found_entries[found_count] = e;
                     found_opts[found_count] = .{
                         .label = e.alias,
                         .badge = badge,
-                        .detail = detail,
+                        .detail = e.blurb,
                     };
                     found_count += 1;
                 }
@@ -756,15 +740,7 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
     std.debug.print("\n", .{});
     if (connect_mod.liveServerModel(allocator, io, 8080)) |running_model| {
         defer allocator.free(running_model);
-        const same_model = blk: {
-            if (std.ascii.eqlIgnoreCase(running_model, chosen_model)) break :blk true;
-            if (catalog.find(chosen_model)) |ce| {
-                if (std.ascii.eqlIgnoreCase(running_model, ce.dir_name)) break :blk true;
-                if (std.ascii.endsWithIgnoreCase(running_model, ce.dir_name)) break :blk true;
-            }
-            break :blk false;
-        };
-        if (same_model) {
+        if (isSameModel(running_model, chosen_model)) {
             std.debug.print("  {s}✓{s} server running {s} on http://127.0.0.1:8080  {s}(try: dmlx ask \"hello\"){s}\n\n", .{
                 tui.cGreen(), tui.cReset(), running_model, tui.cDim(), tui.cReset(),
             });

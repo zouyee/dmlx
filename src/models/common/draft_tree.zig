@@ -104,6 +104,60 @@ fn rowGumbel(row_key: u64, tok: u32) f32 {
     return -@log(-@log(u));
 }
 
+const ArchHeader = struct {
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    vocab_size: usize,
+    rms_norm_eps: f32,
+    rope_theta: f32,
+    sliding_window: usize,
+};
+
+fn parseArchHeader(arch_obj: std.json.ObjectMap, root: std.json.ObjectMap, default_sw: usize) !ArchHeader {
+    var rope_theta = jh.getFloat(f32, arch_obj, "rope_theta", 1e7);
+    if (jh.getObject(arch_obj, "rope_parameters")) |rp| {
+        rope_theta = jh.getFloat(f32, rp, "rope_theta", rope_theta);
+    }
+    return .{
+        .hidden_size = try jh.getUsize(arch_obj, "hidden_size"),
+        .intermediate_size = try jh.getUsize(arch_obj, "intermediate_size"),
+        .num_hidden_layers = try jh.getUsize(arch_obj, "num_hidden_layers"),
+        .num_attention_heads = try jh.getUsize(arch_obj, "num_attention_heads"),
+        .num_key_value_heads = try jh.getUsize(arch_obj, "num_key_value_heads"),
+        .head_dim = try jh.getUsize(arch_obj, "head_dim"),
+        .vocab_size = jh.getUsize(arch_obj, "vocab_size") catch try jh.getUsize(root, "draft_vocab_size"),
+        .rms_norm_eps = jh.getFloat(f32, arch_obj, "rms_norm_eps", 1e-6),
+        .rope_theta = rope_theta,
+        .sliding_window = jh.getUsizeDefault(arch_obj, "sliding_window", default_sw),
+    };
+}
+
+fn sortDescIndices(order: []usize, scores: []const f32) void {
+    for (0..order.len) |k| order[k] = k;
+    var i: usize = 1;
+    while (i < order.len) : (i += 1) {
+        const key = order[i];
+        const kv = scores[key];
+        var j = i;
+        while (j > 0 and scores[order[j - 1]] < kv) : (j -= 1) order[j] = order[j - 1];
+        order[j] = key;
+    }
+}
+
+fn logSumExpSlice(scores: []const f32) f32 {
+    var mx: f32 = -std.math.inf(f32);
+    for (scores) |v| {
+        if (v > mx) mx = v;
+    }
+    var sum_exp: f32 = 0.0;
+    for (scores) |v| sum_exp += @exp(v - mx);
+    return mx + @log(@max(sum_exp, 1e-30));
+}
+
 pub const DFlash2Config = struct {
     hidden_size: usize,
     intermediate_size: usize,
@@ -145,16 +199,19 @@ pub const DFlash2Config = struct {
         else
             return error.BadConfig;
 
+        const hdr = try parseArchHeader(arch_obj, root, 2048);
         var cfg: DFlash2Config = .{
-            .hidden_size = try jh.getUsize(arch_obj, "hidden_size"),
-            .intermediate_size = try jh.getUsize(arch_obj, "intermediate_size"),
-            .num_hidden_layers = try jh.getUsize(arch_obj, "num_hidden_layers"),
-            .num_attention_heads = try jh.getUsize(arch_obj, "num_attention_heads"),
-            .num_key_value_heads = try jh.getUsize(arch_obj, "num_key_value_heads"),
-            .head_dim = try jh.getUsize(arch_obj, "head_dim"),
-            .vocab_size = jh.getUsize(arch_obj, "vocab_size") catch try jh.getUsize(root, "draft_vocab_size"),
+            .hidden_size = hdr.hidden_size,
+            .intermediate_size = hdr.intermediate_size,
+            .num_hidden_layers = hdr.num_hidden_layers,
+            .num_attention_heads = hdr.num_attention_heads,
+            .num_key_value_heads = hdr.num_key_value_heads,
+            .head_dim = hdr.head_dim,
+            .vocab_size = hdr.vocab_size,
+            .rms_norm_eps = hdr.rms_norm_eps,
+            .rope_theta = hdr.rope_theta,
             .num_target_layers = jh.getUsizeDefault(root, "num_target_layers", 0),
-            .sliding_window = jh.getUsizeDefault(arch_obj, "sliding_window", 2048),
+            .sliding_window = hdr.sliding_window,
             .block_size = try jh.getUsize(dc_obj, "block_size"),
             .mask_token_id = @intCast(try jh.getUsize(dc_obj, "mask_token_id")),
             .target_layer_ids = .{0} ** 5,
@@ -163,11 +220,6 @@ pub const DFlash2Config = struct {
             .selector_rank = try jh.getUsize(dc_obj, "selector_rank"),
             .selector_top_k = try jh.getUsize(dc_obj, "selector_top_k"),
         };
-        cfg.rms_norm_eps = jh.getFloat(f32, arch_obj, "rms_norm_eps", cfg.rms_norm_eps);
-        cfg.rope_theta = jh.getFloat(f32, arch_obj, "rope_theta", cfg.rope_theta);
-        if (jh.getObject(arch_obj, "rope_parameters")) |rp| {
-            cfg.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.rope_theta);
-        }
         cfg.is_speculators = is_speculators or (root.get("aux_hidden_state_layer_ids") != null);
         const ids = dc_obj.get("target_layer_ids") orelse
             root.get("aux_hidden_state_layer_ids") orelse
@@ -226,23 +278,21 @@ pub const DSpineConfig = struct {
         const root = parsed.value.object;
         const dc = jh.getObject(root, "dflash_config") orelse return error.BadConfig;
 
+        const hdr = try parseArchHeader(root, root, 8192);
         var cfg: DSpineConfig = .{
-            .hidden_size = try jh.getUsize(root, "hidden_size"),
-            .intermediate_size = try jh.getUsize(root, "intermediate_size"),
-            .num_hidden_layers = try jh.getUsize(root, "num_hidden_layers"),
-            .num_attention_heads = try jh.getUsize(root, "num_attention_heads"),
-            .num_key_value_heads = try jh.getUsize(root, "num_key_value_heads"),
-            .head_dim = try jh.getUsize(root, "head_dim"),
-            .vocab_size = try jh.getUsize(root, "vocab_size"),
-            .sliding_window = jh.getUsizeDefault(root, "sliding_window", 8192),
+            .hidden_size = hdr.hidden_size,
+            .intermediate_size = hdr.intermediate_size,
+            .num_hidden_layers = hdr.num_hidden_layers,
+            .num_attention_heads = hdr.num_attention_heads,
+            .num_key_value_heads = hdr.num_key_value_heads,
+            .head_dim = hdr.head_dim,
+            .vocab_size = hdr.vocab_size,
+            .rms_norm_eps = hdr.rms_norm_eps,
+            .rope_theta = hdr.rope_theta,
+            .sliding_window = hdr.sliding_window,
             .block_size = jh.getUsize(root, "block_size") catch jh.getUsizeDefault(dc, "block_size", 16),
             .mask_token_id = @intCast(try jh.getUsize(dc, "mask_token_id")),
         };
-        cfg.rms_norm_eps = jh.getFloat(f32, root, "rms_norm_eps", cfg.rms_norm_eps);
-        cfg.rope_theta = jh.getFloat(f32, root, "rope_theta", cfg.rope_theta);
-        if (jh.getObject(root, "rope_parameters")) |rp| {
-            cfg.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.rope_theta);
-        }
         cfg.draft_block_causal = jh.getBool(dc, "draft_block_causal", cfg.draft_block_causal);
         if (dc.get("target_layer_ids")) |ids| {
             if (ids != .array or ids.array.items.len == 0 or ids.array.items.len > 5) return error.BadConfig;
@@ -939,15 +989,7 @@ fn buildRawTreeDirect(
                     var in_nuc = [_]bool{true} ** 64;
                     if (nuc_p > 0.0 and nuc_p < 1.0) {
                         var ord: [64]usize = undefined;
-                        for (0..k_n) |k| ord[k] = k;
-                        var si: usize = 1;
-                        while (si < k_n) : (si += 1) {
-                            const key = ord[si];
-                            const kv = det_scores[key];
-                            var j = si;
-                            while (j > 0 and det_scores[ord[j - 1]] < kv) : (j -= 1) ord[j] = ord[j - 1];
-                            ord[j] = key;
-                        }
+                        sortDescIndices(ord[0..k_n], det_scores[0..k_n]);
                         var exp_det: [64]f32 = undefined;
                         var sum_e: f32 = 0.0;
                         for (0..k_n) |k| {
@@ -992,29 +1034,15 @@ fn buildRawTreeDirect(
                     } else std.math.clamp(1.85 - 0.18 * margin, 1.25, 1.85);
 
                     const inv_t_eff = 1.0 / t_eff;
-                    var mx: f32 = -std.math.inf(f32);
-                    for (0..k_n) |k| {
-                        const v = noisy_scores[k] * inv_t_eff;
-                        scores[k] = v;
-                        if (v > mx) mx = v;
-                    }
-                    var sum_exp: f32 = 0.0;
-                    for (0..k_n) |k| sum_exp += @exp(scores[k] - mx);
-                    lse = mx + @log(sum_exp);
+                    for (0..k_n) |k| scores[k] = noisy_scores[k] * inv_t_eff;
+                    lse = logSumExpSlice(scores[0..k_n]);
                 } else if (ew == 1.0 and t_soft == 1.0) {
                     scores = true_scores;
                     lse = lse_true;
                 } else {
                     const inv_t_soft = 1.0 / t_soft;
-                    var mx: f32 = -std.math.inf(f32);
-                    for (0..k_n) |k| {
-                        const v = det_scores[k] * inv_t_soft;
-                        scores[k] = v;
-                        if (v > mx) mx = v;
-                    }
-                    var sum_exp: f32 = 0.0;
-                    for (0..k_n) |k| sum_exp += @exp(scores[k] - mx);
-                    lse = mx + @log(sum_exp);
+                    for (0..k_n) |k| scores[k] = det_scores[k] * inv_t_soft;
+                    lse = logSumExpSlice(scores[0..k_n]);
                 }
             }
 
@@ -1713,14 +1741,7 @@ fn buildRawTableTree(
                 const depth_adj: f32 = if (d == 0) 0.10 else -0.05 * @as(f32, @floatFromInt(d));
                 t_eff = std.math.clamp(1.75 - 0.85 * inv_psum + depth_adj, 0.95, 1.75);
                 var order: [64]usize = undefined;
-                for (0..k_n) |k| order[k] = k;
-                var i: usize = 1;
-                while (i < k_n) : (i += 1) {
-                    const key = order[i];
-                    var j = i;
-                    while (j > 0 and det_scores[order[j - 1]] < det_scores[key]) : (j -= 1) order[j] = order[j - 1];
-                    order[j] = key;
-                }
+                sortDescIndices(order[0..k_n], det_scores[0..k_n]);
                 var cum: f32 = 0.0;
                 for (0..k_n) |rank| {
                     const k = order[rank];
@@ -1730,7 +1751,6 @@ fn buildRawTableTree(
                 }
             }
             var scores: [64]f32 = undefined;
-            var mx: f32 = -std.math.inf(f32);
             const inv_t_eff = 1.0 / t_eff;
             for (0..k_n) |k| {
                 var raw = det_scores[k];
@@ -1739,13 +1759,9 @@ fn buildRawTableTree(
                         raw += nw * n_rows[d][k];
                     }
                 }
-                const v = raw * inv_t_eff;
-                scores[k] = v;
-                if (v > mx) mx = v;
+                scores[k] = raw * inv_t_eff;
             }
-            var sum_exp: f32 = 0;
-            for (0..k_n) |k| sum_exp += @exp(scores[k] - mx);
-            const lse = mx + @log(sum_exp);
+            const lse = logSumExpSlice(scores[0..k_n]);
             var taken = [_]bool{false} ** 64;
             const take = @min(max_ch, k_n);
             for (0..take) |_| {

@@ -15,12 +15,11 @@ const state_mod = @import("state.zig");
 const jsonEscapeInto = utils_mod.jsonEscapeInto;
 const http_mod = @import("http.zig");
 const writeJsonResponse = http_mod.writeJsonResponse;
-const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 const openai_mod = @import("openai.zig");
 const structured_output = @import("structured_output.zig");
-const streaming_mod = @import("streaming.zig");
+const turn_mod = @import("turn.zig");
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
@@ -144,38 +143,9 @@ const TranslateError = error{ InvalidRequest, OutOfMemory };
 /// is the native chat-template form:
 ///   <tool_call>\n<function=name>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>
 fn appendHistoricalCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, family: tool_calling_mod.ModelFamily, name: []const u8, input: ?std.json.Value) !void {
-    if (family == .gemma4) {
-        try tool_calling_mod.appendGemma4NativeCall(out, allocator, name, input);
-        return;
-    }
-    if (family == .qwen) {
-        try out.appendSlice(allocator, "<tool_call>\n<function=");
-        try out.appendSlice(allocator, name);
-        try out.appendSlice(allocator, ">\n");
-        if (input) |inp| {
-            if (inp == .object) {
-                var it = inp.object.iterator();
-                while (it.next()) |entry| {
-                    try out.appendSlice(allocator, "<parameter=");
-                    try out.appendSlice(allocator, entry.key_ptr.*);
-                    try out.appendSlice(allocator, ">\n");
-                    switch (entry.value_ptr.*) {
-                        .string => |s| try out.appendSlice(allocator, s),
-                        else => |v| {
-                            const j = try std.json.Stringify.valueAlloc(allocator, v, .{});
-                            defer allocator.free(j);
-                            try out.appendSlice(allocator, j);
-                        },
-                    }
-                    try out.appendSlice(allocator, "\n</parameter>\n");
-                }
-            }
-        }
-        try out.appendSlice(allocator, "</function>\n</tool_call>");
-        return;
-    }
-    try out.appendSlice(allocator, "<|python_tag|>");
-    try out.appendSlice(allocator, "{\"name\": \"");
+    if (family == .gemma4) return tool_calling_mod.appendGemma4NativeCall(out, allocator, name, input);
+    if (family == .qwen) return tool_calling_mod.appendQwenNativeCall(out, allocator, name, input);
+    try out.appendSlice(allocator, "<|python_tag|>{\"name\": \"");
     try out.appendSlice(allocator, name);
     try out.appendSlice(allocator, "\", \"arguments\": ");
     if (input) |inp| {
@@ -185,7 +155,7 @@ fn appendHistoricalCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, f
     } else {
         try out.appendSlice(allocator, "{}");
     }
-    try out.appendSlice(allocator, "}");
+    try out.append(allocator, '}');
 }
 
 /// Flatten an Anthropic `content` value (string or block array) into plain
@@ -248,20 +218,10 @@ fn flattenContent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, content
     }
 }
 
-// ------------------------------------------------------------------
-// SSE (simulated streaming from the completed generation)
-// ------------------------------------------------------------------
-
-fn sendSSE(sse: *sse_mod.SSEWriter, allocator: std.mem.Allocator, event: []const u8, data: []const u8) !void {
-    _ = allocator;
-    try sse.sendNamedEvent(event, data);
-}
-
 /// Incremental Anthropic Messages SSE emitter: streams `thinking_delta` and
-/// `text_delta` token-by-token while holding back potential `tool_marker`
-/// prefixes so raw `<tool_call>` / `<|python_tag|>` / `<|tool|>` tags never
-/// leak into `text_delta`, then emits structured `tool_use` blocks (`input_json_delta`),
-/// `message_delta`, and `message_stop`.
+/// `text_delta` token-by-token using reusable scratch buffers (zero heap
+/// allocations per steady-state token) while holding back only trailing
+/// prefixes of `tool_marker`.
 const AnthropicStreamEmitter = struct {
     const OpenBlock = enum { none, thinking, text };
 
@@ -270,100 +230,71 @@ const AnthropicStreamEmitter = struct {
     block_index: usize = 0,
     open_block: OpenBlock = .none,
     emitted_any_block: bool = false,
-    // Tool-call holdback state (active when tools are enabled and family has an open marker)
     tool_marker: ?[]const u8 = null,
     buffering_tools: bool = false,
     holdback: std.ArrayList(u8) = .empty,
     tool_buf: std.ArrayList(u8) = .empty,
+    ev_buf: std.ArrayList(u8) = .empty,
 
     fn init(allocator: std.mem.Allocator, sse: *sse_mod.SSEWriter, tool_marker: ?[]const u8) AnthropicStreamEmitter {
-        return .{
-            .allocator = allocator,
-            .sse = sse,
-            .tool_marker = tool_marker,
-        };
+        return .{ .allocator = allocator, .sse = sse, .tool_marker = tool_marker };
     }
 
     fn deinit(self: *AnthropicStreamEmitter) void {
         self.holdback.deinit(self.allocator);
         self.tool_buf.deinit(self.allocator);
+        self.ev_buf.deinit(self.allocator);
+    }
+
+    fn sendFmt(self: *AnthropicStreamEmitter, event: []const u8, comptime fmt: []const u8, args: anytype) !void {
+        self.ev_buf.clearRetainingCapacity();
+        try self.ev_buf.print(self.allocator, fmt, args);
+        try self.sse.sendNamedEvent(event, self.ev_buf.items);
     }
 
     fn sendMessageStart(self: *AnthropicStreamEmitter, request_id: u64, model: []const u8, input_tokens: usize) !void {
-        var model_esc = std.ArrayList(u8).empty;
-        defer model_esc.deinit(self.allocator);
-        try jsonEscapeInto(&model_esc, self.allocator, model);
-        const msg_start = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"message_start","message":{{"id":"msg_{d}","type":"message","role":"assistant","content":[],"model":"{s}","stop_reason":null,"usage":{{"input_tokens":{d},"output_tokens":0}}}}}}
-        , .{ request_id, model_esc.items, input_tokens });
-        defer self.allocator.free(msg_start);
-        try sendSSE(self.sse, self.allocator, "message_start", msg_start);
+        self.ev_buf.clearRetainingCapacity();
+        try self.ev_buf.print(self.allocator, "{{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"", .{request_id});
+        try jsonEscapeInto(&self.ev_buf, self.allocator, model);
+        try self.ev_buf.print(self.allocator, "\",\"stop_reason\":null,\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}", .{input_tokens});
+        try self.sse.sendNamedEvent("message_start", self.ev_buf.items);
     }
 
     fn closeOpenBlock(self: *AnthropicStreamEmitter) !void {
         if (self.open_block == .none) return;
-        const stop = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"content_block_stop","index":{d}}}
-        , .{self.block_index});
-        defer self.allocator.free(stop);
-        try sendSSE(self.sse, self.allocator, "content_block_stop", stop);
+        try self.sendFmt("content_block_stop", "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{self.block_index});
         self.block_index += 1;
         self.open_block = .none;
     }
 
-    fn emitThinkingDelta(self: *AnthropicStreamEmitter, text: []const u8) !void {
+    fn emitBlockDelta(self: *AnthropicStreamEmitter, comptime kind: OpenBlock, text: []const u8) !void {
         if (text.len == 0) return;
-        if (self.open_block != .thinking) {
+        const block_type = if (kind == .thinking) "thinking" else "text";
+        const delta_type = if (kind == .thinking) "thinking_delta" else "text_delta";
+        if (self.open_block != kind) {
             try self.closeOpenBlock();
-            const start = try std.fmt.allocPrint(self.allocator,
-                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":""}}}}
-            , .{self.block_index});
-            defer self.allocator.free(start);
-            try sendSSE(self.sse, self.allocator, "content_block_start", start);
-            self.open_block = .thinking;
+            try self.sendFmt("content_block_start", "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"{s}\",\"{s}\":\"\"}}}}", .{ self.block_index, block_type, block_type });
+            self.open_block = kind;
             self.emitted_any_block = true;
         }
-        var esc = std.ArrayList(u8).empty;
-        defer esc.deinit(self.allocator);
-        try jsonEscapeInto(&esc, self.allocator, text);
-        const delta = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"thinking_delta","thinking":"{s}"}}}}
-        , .{ self.block_index, esc.items });
-        defer self.allocator.free(delta);
-        try sendSSE(self.sse, self.allocator, "content_block_delta", delta);
+        self.ev_buf.clearRetainingCapacity();
+        try self.ev_buf.print(self.allocator, "{{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"{s}\",\"{s}\":\"", .{ self.block_index, delta_type, block_type });
+        try jsonEscapeInto(&self.ev_buf, self.allocator, text);
+        try self.ev_buf.appendSlice(self.allocator, "\"}}");
+        try self.sse.sendNamedEvent("content_block_delta", self.ev_buf.items);
+    }
+
+    fn emitThinkingDelta(self: *AnthropicStreamEmitter, text: []const u8) !void {
+        return self.emitBlockDelta(.thinking, text);
     }
 
     fn emitTextDeltaRaw(self: *AnthropicStreamEmitter, text: []const u8) !void {
-        if (text.len == 0) return;
-        if (self.open_block != .text) {
-            try self.closeOpenBlock();
-            const start = try std.fmt.allocPrint(self.allocator,
-                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-            , .{self.block_index});
-            defer self.allocator.free(start);
-            try sendSSE(self.sse, self.allocator, "content_block_start", start);
-            self.open_block = .text;
-            self.emitted_any_block = true;
-        }
-        var esc = std.ArrayList(u8).empty;
-        defer esc.deinit(self.allocator);
-        try jsonEscapeInto(&esc, self.allocator, text);
-        const delta = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"text_delta","text":"{s}"}}}}
-        , .{ self.block_index, esc.items });
-        defer self.allocator.free(delta);
-        try sendSSE(self.sse, self.allocator, "content_block_delta", delta);
+        return self.emitBlockDelta(.text, text);
     }
 
-    /// Feed content text (after thinking is stripped). Streams prose live while
-    /// holding back the last `marker.len - 1` bytes so a split tool-call marker
-    /// never leaks into `text_delta`.
     fn feedContent(self: *AnthropicStreamEmitter, text: []const u8) !void {
         if (text.len == 0) return;
-        const marker = self.tool_marker orelse {
-            try self.emitTextDeltaRaw(text);
-            return;
-        };
+        const marker = self.tool_marker orelse return self.emitTextDeltaRaw(text);
         if (self.buffering_tools) {
             try self.tool_buf.appendSlice(self.allocator, text);
             return;
@@ -376,53 +307,37 @@ const AnthropicStreamEmitter = struct {
             self.buffering_tools = true;
             return;
         }
-        const keep = marker.len - 1;
-        if (self.holdback.items.len > keep) {
-            var flush_len = self.holdback.items.len - keep;
-            while (flush_len > 0 and flush_len < self.holdback.items.len and (self.holdback.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
-            if (flush_len > 0) {
-                try self.emitTextDeltaRaw(self.holdback.items[0..flush_len]);
-                const rest = self.holdback.items.len - flush_len;
-                std.mem.copyForwards(u8, self.holdback.items[0..rest], self.holdback.items[flush_len..]);
-                self.holdback.shrinkRetainingCapacity(rest);
-            }
+        const keep = structured_output.suffixPrefixHoldback(self.holdback.items, marker);
+        const flush_len = structured_output.utf8SafePrefixLen(self.holdback.items, self.holdback.items.len - keep);
+        if (flush_len > 0) {
+            try self.emitTextDeltaRaw(self.holdback.items[0..flush_len]);
+            const rest = self.holdback.items.len - flush_len;
+            std.mem.copyForwards(u8, self.holdback.items[0..rest], self.holdback.items[flush_len..]);
+            self.holdback.shrinkRetainingCapacity(rest);
         }
     }
 
     fn emitToolUse(self: *AnthropicStreamEmitter, id: []const u8, name: []const u8, input_json: []const u8) !void {
         try self.closeOpenBlock();
-        var id_esc = std.ArrayList(u8).empty;
-        defer id_esc.deinit(self.allocator);
-        try jsonEscapeInto(&id_esc, self.allocator, id);
-        var name_esc = std.ArrayList(u8).empty;
-        defer name_esc.deinit(self.allocator);
-        try jsonEscapeInto(&name_esc, self.allocator, name);
-        const start = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"{s}","name":"{s}","input":{{}}}}}}
-        , .{ self.block_index, id_esc.items, name_esc.items });
-        defer self.allocator.free(start);
-        try sendSSE(self.sse, self.allocator, "content_block_start", start);
+        self.ev_buf.clearRetainingCapacity();
+        try self.ev_buf.print(self.allocator, "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"", .{self.block_index});
+        try jsonEscapeInto(&self.ev_buf, self.allocator, id);
+        try self.ev_buf.appendSlice(self.allocator, "\",\"name\":\"");
+        try jsonEscapeInto(&self.ev_buf, self.allocator, name);
+        try self.ev_buf.appendSlice(self.allocator, "\",\"input\":{}}}");
+        try self.sse.sendNamedEvent("content_block_start", self.ev_buf.items);
 
-        var args_esc = std.ArrayList(u8).empty;
-        defer args_esc.deinit(self.allocator);
-        try jsonEscapeInto(&args_esc, self.allocator, input_json);
-        const delta = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"input_json_delta","partial_json":"{s}"}}}}
-        , .{ self.block_index, args_esc.items });
-        defer self.allocator.free(delta);
-        try sendSSE(self.sse, self.allocator, "content_block_delta", delta);
+        self.ev_buf.clearRetainingCapacity();
+        try self.ev_buf.print(self.allocator, "{{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"", .{self.block_index});
+        try jsonEscapeInto(&self.ev_buf, self.allocator, input_json);
+        try self.ev_buf.appendSlice(self.allocator, "\"}}");
+        try self.sse.sendNamedEvent("content_block_delta", self.ev_buf.items);
 
-        const stop = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"content_block_stop","index":{d}}}
-        , .{self.block_index});
-        defer self.allocator.free(stop);
-        try sendSSE(self.sse, self.allocator, "content_block_stop", stop);
+        try self.sendFmt("content_block_stop", "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{self.block_index});
         self.block_index += 1;
         self.emitted_any_block = true;
     }
 
-    /// Flush any remaining holdback/tool buffer, emit parsed `tool_use` blocks,
-    /// close any open block, and send `message_delta` + `message_stop`.
     fn finish(
         self: *AnthropicStreamEmitter,
         family: tool_calling_mod.ModelFamily,
@@ -443,35 +358,24 @@ const AnthropicStreamEmitter = struct {
             if (try tool_calling_mod.parse(self.allocator, parse_src, family)) |pr| {
                 defer pr.deinit();
                 if (pr.calls.len > 0) {
-                    for (pr.calls) |call| {
-                        try self.emitToolUse(call.id, call.function.name, call.function.arguments);
-                    }
+                    for (pr.calls) |call| try self.emitToolUse(call.id, call.function.name, call.function.arguments);
                     stop_reason = "tool_use";
                     emitted_tools = true;
                 }
             }
         }
-        // False-alarm marker (e.g. prose mentioned "<tool_call>") or unparsed Inkling invoke:
-        // emit verbatim so no generated text is dropped.
-        if (!emitted_tools and parse_src.len > 0) {
-            try self.emitTextDeltaRaw(parse_src);
-        }
-        // Guarantee at least one content block on empty replies (matches Anthropic schema).
+        if (!emitted_tools and parse_src.len > 0) try self.emitTextDeltaRaw(parse_src);
         if (!self.emitted_any_block) {
-            const start = try std.fmt.allocPrint(self.allocator,
-                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-            , .{self.block_index});
-            defer self.allocator.free(start);
-            try sendSSE(self.sse, self.allocator, "content_block_start", start);
+            try self.sendFmt("content_block_start", "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}", .{self.block_index});
             self.open_block = .text;
         }
         try self.closeOpenBlock();
-        const msg_delta = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"message_delta","delta":{{"stop_reason":"{s}"}},"usage":{{"input_tokens":{d},"cache_read_input_tokens":{d},"output_tokens":{d}}}}}
-        , .{ stop_reason, input_tokens, cached_input_tokens, output_tokens });
-        defer self.allocator.free(msg_delta);
-        try sendSSE(self.sse, self.allocator, "message_delta", msg_delta);
-        try sendSSE(self.sse, self.allocator, "message_stop", "{\"type\":\"message_stop\"}");
+        try self.sendFmt(
+            "message_delta",
+            "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}}}}",
+            .{ stop_reason, input_tokens, cached_input_tokens, output_tokens },
+        );
+        try self.sse.sendNamedEvent("message_stop", "{\"type\":\"message_stop\"}");
     }
 };
 
@@ -509,12 +413,7 @@ pub fn handleAnthropicMessages(
 
     const reject = struct {
         fn send(conn: std.Io.net.Stream, io2: std.Io, status: *u16, a: std.mem.Allocator, msg: []const u8) !void {
-            var esc = std.ArrayList(u8).empty;
-            defer esc.deinit(a);
-            try jsonEscapeInto(&esc, a, msg);
-            const err_body = try std.fmt.allocPrint(a,
-                \\{{"type":"error","error":{{"type":"invalid_request_error","message":"{s}"}}}}
-            , .{esc.items});
+            const err_body = try utils_mod.anthropicErrorJsonAlloc(a, msg);
             defer a.free(err_body);
             status.* = 400;
             try writeJsonResponse(conn, io2, 400, err_body);
@@ -705,19 +604,6 @@ pub fn handleAnthropicMessages(
         .api_format = .anthropic,
     };
 
-    const request_id = state.next_request_id.fetchAdd(1, .monotonic);
-    const req_state = try engine.RequestState.init(allocator, request_id, request_config);
-    // Pushed to the engine queue unconditionally below (no fallible call in
-    // between): wait for the engine's post-generation bookkeeping before
-    // freeing, not just for the final token event.
-    defer {
-        req_state.waitEngineDone(io);
-        req_state.deinit();
-    }
-
-    _ = state.active_requests.fetchAdd(1, .monotonic);
-    defer _ = state.active_requests.fetchSub(1, .monotonic);
-
     const eff_empty = state.chat_template.plain_chatml or (empty_think_override orelse state.chat_template.empty_think);
     const qwen_thinking_off = eff_empty or (state.chat_template.template_type == .qwen4 and
         std.mem.eql(u8, root.tokenizer.ChatTemplate.qwen4EffortLevel(state.chat_template.reasoning_effort, eff_empty), "off"));
@@ -726,40 +612,23 @@ pub fn handleAnthropicMessages(
         status_out.* = 200;
         try sse_mod.writeSSEHeaders(connection, io);
         var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
-        const tool_marker: ?[]const u8 = if (has_tools) switch (family) {
-            .qwen => "<tool_call>",
-            .llama => "<|python_tag|>",
-            .deepseek => "<|tool|>",
-            .muse_glimmer => "<atem:function_calls>",
-            .gemma4 => "<|tool_call>",
-            .inkling, .unknown => null,
-        } else null;
+        const tool_marker: ?[]const u8 = if (has_tools) structured_output.toolOpenMarker(family) else null;
         var emitter = AnthropicStreamEmitter.init(allocator, &sse, tool_marker);
         defer emitter.deinit();
-        try emitter.sendMessageStart(request_id, model, prompt_tokens.len);
 
-        var node = engine.QueueNode.init(req_state);
-        state.request_queue.push(&node);
+        var turn: turn_mod.EngineTurn = undefined;
+        try turn.start(allocator, io, state, request_config, null, connection);
+        defer turn.deinit();
 
-        // Cancel generation immediately on client disconnect (Claude Code Escape/Ctrl+C),
-        // and emit Anthropic `event: ping` keepalives every 5s until the first token arrives.
-        var watch_future = try io.concurrent(streaming_mod.watchDisconnect, .{ io, connection, req_state });
-        defer watch_future.cancel(io);
-        var stop_ping = std.atomic.Value(bool).init(false);
-        var ping_future = try io.concurrent(anthropicPingLoop, .{ io, &sse, &stop_ping });
-        var ping_running = true;
-        defer {
-            if (ping_running) {
-                stop_ping.store(true, .release);
-                ping_future.cancel(io);
-            }
-        }
+        try emitter.sendMessageStart(turn.req_state.id, model, prompt_tokens.len);
+
+        var ka = turn_mod.KeepAlive{ .io = io };
+        try ka.start(io, &sse, .anthropic_ping);
+        defer ka.stop();
 
         var stop_reason: []const u8 = "end_turn";
-        var qwen_in_think = (family == .qwen) and !qwen_thinking_off;
-        var qwen_think_hold = std.ArrayList(u8).empty;
-        defer qwen_think_hold.deinit(allocator);
-        var qwen_strip_nl = false;
+        var think_filter = structured_output.QwenThinkFilter.init(allocator, (family == .qwen) and !qwen_thinking_off);
+        defer think_filter.deinit();
         var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
         if (structured) |*sp| {
             if (family == .muse_glimmer and qwen_thinking_off) sp.startInContent();
@@ -767,126 +636,44 @@ pub fn handleAnthropicMessages(
         defer if (structured) |*sp| sp.deinit();
 
         while (true) {
-            const event = req_state.completion.waitForToken(io) catch {
-                streaming_mod.abortStream(io, req_state, allocator);
+            const event = turn.waitToken() catch {
+                turn.abort();
                 return;
             };
             if (event) |e| {
                 defer if (e.token_text.len > 0) allocator.free(e.token_text);
-                if (e.token_text.len > 0) {
-                    if (ping_running) {
-                        stop_ping.store(true, .release);
-                        ping_future.cancel(io);
-                        ping_running = false;
-                    }
-                    if (structured) |*sp| {
+                if (e.token_text.len > 0) ka.stop();
+                if (structured) |*sp| {
+                    if (e.token_text.len > 0 or e.is_final) {
                         const r0 = sp.reasoning().len;
                         const c0 = sp.content().len;
-                        try sp.feed(e.token_text);
+                        if (e.token_text.len > 0) try sp.feed(e.token_text);
                         if (e.is_final) try sp.finish();
                         const r = sp.reasoning();
                         const cont = sp.content();
-                        if (r.len > r0) {
-                            emitter.emitThinkingDelta(r[r0..]) catch {
-                                streaming_mod.abortStream(io, req_state, allocator);
-                                return;
-                            };
-                        }
-                        if (cont.len > c0) {
-                            emitter.feedContent(cont[c0..]) catch {
-                                streaming_mod.abortStream(io, req_state, allocator);
-                                return;
-                            };
-                        }
-                    } else if (qwen_in_think) {
-                        try qwen_think_hold.appendSlice(allocator, e.token_text);
-                        if (std.mem.indexOf(u8, qwen_think_hold.items, "</think>")) |p| {
-                            if (p > 0) {
-                                emitter.emitThinkingDelta(qwen_think_hold.items[0..p]) catch {
-                                    streaming_mod.abortStream(io, req_state, allocator);
-                                    return;
-                                };
-                            }
-                            qwen_in_think = false;
-                            var rest = qwen_think_hold.items[p + "</think>".len ..];
-                            if (rest.len == 0) {
-                                qwen_strip_nl = true;
-                            } else {
-                                if (std.mem.startsWith(u8, rest, "\n\n")) {
-                                    rest = rest[2..];
-                                } else if (std.mem.startsWith(u8, rest, "\n")) {
-                                    rest = rest[1..];
-                                }
-                                if (rest.len > 0) {
-                                    emitter.feedContent(rest) catch {
-                                        streaming_mod.abortStream(io, req_state, allocator);
-                                        return;
-                                    };
-                                }
-                            }
-                            qwen_think_hold.clearRetainingCapacity();
-                        } else {
-                            const keep = "</think>".len - 1;
-                            if (qwen_think_hold.items.len > keep) {
-                                var flush_len = qwen_think_hold.items.len - keep;
-                                while (flush_len > 0 and flush_len < qwen_think_hold.items.len and (qwen_think_hold.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
-                                if (flush_len > 0) {
-                                    emitter.emitThinkingDelta(qwen_think_hold.items[0..flush_len]) catch {
-                                        streaming_mod.abortStream(io, req_state, allocator);
-                                        return;
-                                    };
-                                    const rest = qwen_think_hold.items.len - flush_len;
-                                    std.mem.copyForwards(u8, qwen_think_hold.items[0..rest], qwen_think_hold.items[flush_len..]);
-                                    qwen_think_hold.shrinkRetainingCapacity(rest);
-                                }
-                            }
-                        }
-                    } else {
-                        var delta = e.token_text;
-                        if (qwen_strip_nl) {
-                            if (std.mem.startsWith(u8, delta, "\n\n")) {
-                                delta = delta[2..];
-                            } else if (std.mem.startsWith(u8, delta, "\n")) {
-                                delta = delta[1..];
-                            }
-                            qwen_strip_nl = false;
-                        }
-                        if (delta.len > 0) {
-                            emitter.feedContent(delta) catch {
-                                streaming_mod.abortStream(io, req_state, allocator);
-                                return;
-                            };
-                        }
-                    }
-                } else if (e.is_final) {
-                    if (structured) |*sp| {
-                        const r0 = sp.reasoning().len;
-                        const c0 = sp.content().len;
-                        try sp.finish();
-                        const r = sp.reasoning();
-                        const cont = sp.content();
-                        if (r.len > r0) {
-                            emitter.emitThinkingDelta(r[r0..]) catch {
-                                streaming_mod.abortStream(io, req_state, allocator);
-                                return;
-                            };
-                        }
-                        if (cont.len > c0) {
-                            emitter.feedContent(cont[c0..]) catch {
-                                streaming_mod.abortStream(io, req_state, allocator);
-                                return;
-                            };
-                        }
-                    }
-                }
-                if (e.is_final) {
-                    if (e.finish_reason) |fr| {
-                        stop_reason = switch (fr) {
-                            .stop => "end_turn",
-                            .length => "max_tokens",
-                            .error_ => "end_turn",
+                        if (r.len > r0) emitter.emitThinkingDelta(r[r0..]) catch {
+                            turn.abort();
+                            return;
+                        };
+                        if (cont.len > c0) emitter.feedContent(cont[c0..]) catch {
+                            turn.abort();
+                            return;
                         };
                     }
+                } else if (e.token_text.len > 0) {
+                    const step = try think_filter.feed(e.token_text);
+                    defer think_filter.consume(step.consume_len);
+                    if (step.reasoning.len > 0) emitter.emitThinkingDelta(step.reasoning) catch {
+                        turn.abort();
+                        return;
+                    };
+                    if (step.content.len > 0) emitter.feedContent(step.content) catch {
+                        turn.abort();
+                        return;
+                    };
+                }
+                if (e.is_final) {
+                    stop_reason = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
                     break;
                 }
             } else {
@@ -894,75 +681,46 @@ pub fn handleAnthropicMessages(
             }
         }
 
-        if (ping_running) {
-            stop_ping.store(true, .release);
-            ping_future.cancel(io);
-            ping_running = false;
-        }
+        ka.stop();
+        turn.waitDoneAndRecordMetrics();
+        if (turn.req_state.isCancelled()) return;
 
-        req_state.waitEngineDone(io);
-        metrics_mod.global.addTokenCounts(@intCast(prompt_tokens.len), @intCast(req_state.token_count));
-
-        if (req_state.isCancelled()) return;
-
-        // Flush any remaining partial thinking tail (truncated inside `<think>`).
-        if (qwen_in_think and qwen_think_hold.items.len > 0) {
-            emitter.emitThinkingDelta(qwen_think_hold.items) catch return;
-        }
+        const think_tail = think_filter.flushTail();
+        if (think_tail.len > 0) emitter.emitThinkingDelta(think_tail) catch return;
         emitter.finish(
             family,
             if (structured) |*sp| sp.tool() else null,
             stop_reason,
             prompt_tokens.len,
-            req_state.cached_prompt_tokens,
-            req_state.token_count,
+            turn.req_state.cached_prompt_tokens,
+            turn.req_state.token_count,
         ) catch return;
         return;
     }
 
-    var node = engine.QueueNode.init(req_state);
-    state.request_queue.push(&node);
+    var turn: turn_mod.EngineTurn = undefined;
+    try turn.start(allocator, io, state, request_config, null, connection);
+    defer turn.deinit();
 
-    var watch_future = try io.concurrent(streaming_mod.watchDisconnect, .{ io, connection, req_state });
-    defer watch_future.cancel(io);
-
-    // Wait for completion (non-streaming JSON path)
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
-
-    // Anthropic stop_reason mapping: engine .stop → "end_turn", .length → "max_tokens".
     var stop_reason: []const u8 = "end_turn";
     while (true) {
-        const event = req_state.completion.waitForToken(io) catch break;
+        const event = turn.waitToken() catch break;
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            if (e.token_text.len > 0) {
-                try all_text.appendSlice(allocator, e.token_text);
-            }
+            if (e.token_text.len > 0) try all_text.appendSlice(allocator, e.token_text);
             if (e.is_final) {
-                if (e.finish_reason) |fr| {
-                    stop_reason = switch (fr) {
-                        .stop => "end_turn",
-                        .length => "max_tokens",
-                        .error_ => "end_turn",
-                    };
-                }
+                stop_reason = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
                 break;
             }
-        } else {
-            break;
-        }
+        } else break;
     }
 
-    // Engine may still be finishing after the final event; wait so the
-    // token_count reads below and the deferred deinit are race-free.
-    req_state.waitEngineDone(io);
+    turn.waitDoneAndRecordMetrics();
 
-    // Tool-call detection on the completed output.
     var blocks = std.ArrayList(ResponseBlock).empty;
     defer blocks.deinit(allocator);
-    // Inkling: thinking blocks are dropped from the text block; invoke
-    // blocks feed the tool parser.
     var structured_ns = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     if (structured_ns) |*sp| {
         if (family == .muse_glimmer and qwen_thinking_off) sp.startInContent();
@@ -975,30 +733,20 @@ pub fn handleAnthropicMessages(
         try sp.finish();
         text_out = sp.content();
         tool_text = sp.tool();
-    } else if (family == .qwen) {
-        if (!qwen_thinking_off) {
-            if (std.mem.indexOf(u8, all_text.items, "</think>")) |p| {
-                var rest = all_text.items[p + "</think>".len ..];
-                if (std.mem.startsWith(u8, rest, "\n\n")) {
-                    rest = rest[2..];
-                } else if (std.mem.startsWith(u8, rest, "\n")) {
-                    rest = rest[1..];
-                }
-                text_out = rest;
-                tool_text = rest;
-            } else {
-                // Truncated inside `<think>`: do not leak raw reasoning into text or tool parser.
-                text_out = "";
-                tool_text = "";
-            }
+    } else if (family == .qwen and !qwen_thinking_off) {
+        if (std.mem.indexOf(u8, all_text.items, "</think>")) |p| {
+            const rest = structured_output.stripLeadingNewlines(all_text.items[p + "</think>".len ..]);
+            text_out = rest;
+            tool_text = rest;
+        } else {
+            text_out = "";
+            tool_text = "";
         }
     }
     if (try tool_calling_mod.parse(allocator, tool_text, family)) |pr| {
         defer pr.deinit();
         if (pr.calls.len > 0) {
             for (pr.calls) |call| {
-                // pr owns these strings and is deinit'd at scope end — copy
-                // into the request arena so the blocks outlive the parse result.
                 try blocks.append(allocator, .{ .tool_use = .{
                     .id = try arena.dupe(u8, call.id),
                     .name = try arena.dupe(u8, call.function.name),
@@ -1014,31 +762,19 @@ pub fn handleAnthropicMessages(
         try blocks.insert(allocator, 0, .{ .text = text_out });
     }
 
-    metrics_mod.global.addTokenCounts(@intCast(prompt_tokens.len), @intCast(req_state.token_count));
-
     const response = try formatAnthropicResponse(
         allocator,
         model,
         blocks.items,
         prompt_tokens.len,
-        req_state.cached_prompt_tokens,
-        req_state.token_count,
+        turn.req_state.cached_prompt_tokens,
+        turn.req_state.token_count,
         stop_reason,
     );
     defer allocator.free(response);
 
     status_out.* = 200;
     try writeJsonResponse(connection, io, 200, response);
-}
-
-/// Anthropic SSE keep-alive fiber: emits standard `event: ping` frames every 5s
-/// during long cold prefills so Claude Code / Anthropic SDKs never hit read timeouts.
-fn anthropicPingLoop(io_arg: std.Io, sse_arg: *sse_mod.SSEWriter, stop: *std.atomic.Value(bool)) void {
-    while (!stop.load(.acquire)) {
-        io_arg.sleep(.fromMilliseconds(5000), .awake) catch break;
-        if (stop.load(.acquire)) break;
-        sse_arg.sendNamedEvent("ping", "{\"type\":\"ping\"}") catch break;
-    }
 }
 
 // ------------------------------------------------------------------

@@ -680,6 +680,78 @@ pub fn verifySampledToken(
     return .{ .token = last_valid, .accepted = false };
 }
 
+pub const EffectiveSample = struct {
+    temp: f32 = 0.0,
+    top_p: f32 = 1.0,
+    top_k: u32 = 0,
+};
+
+pub fn effectiveSample(p_opt: ?generation.NativeSampleParams, default_top_k: u32) EffectiveSample {
+    const p = p_opt orelse return .{};
+    return .{
+        .temp = p.temperature,
+        .top_p = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0,
+        .top_k = if (p.top_k > 0 and p.top_k <= default_top_k) @intCast(p.top_k) else default_top_k,
+    };
+}
+
+/// Build `[anchor, draft_0, ...]` verify arrays and optional per-row positions
+/// (`positions[0] = base_pos`, `positions[i] = positions[parent[i]] + 1`).
+pub fn buildVerifyTree(
+    anchor: u32,
+    draft_toks: []const u32,
+    draft_pars: []const i32,
+    tree_mode: bool,
+    max_l: usize,
+    ids_out: []u32,
+    pars_out: []i32,
+    positions_out: ?[]i32,
+    base_pos: i32,
+) usize {
+    const n_draft = @min(draft_toks.len, draft_pars.len);
+    const L = @min(1 + n_draft, @min(max_l, @min(ids_out.len, pars_out.len)));
+    ids_out[0] = anchor;
+    pars_out[0] = -1;
+    if (positions_out) |pos| pos[0] = base_pos;
+    for (1..L) |i| {
+        ids_out[i] = draft_toks[i - 1];
+        const pr: i32 = if (tree_mode)
+            (if (draft_pars[i - 1] < 0) 0 else draft_pars[i - 1] + 1)
+        else
+            @intCast(i - 1);
+        pars_out[i] = pr;
+        if (positions_out) |pos| pos[i] = pos[@intCast(pr)] + 1;
+    }
+    return L;
+}
+
+/// Resolve accepted speculative path either from GPU-side commit (`gpu_acc_len >= 1`)
+/// or via `NativeSpecPlanner.walkGreedyTree`. When `gpu_path` is null, reads GPU-written
+/// path indices directly from `out_path`.
+pub fn resolveAcceptedPath(
+    gpu_acc_len: i32,
+    gpu_path: ?[]const i32,
+    verify_ids: []const u32,
+    parents: []const i32,
+    pred_ids: []const i32,
+    out_path: []i32,
+    out_tokens: []u32,
+) usize {
+    const L = verify_ids.len;
+    if (gpu_acc_len >= 1) {
+        const n = @min(@as(usize, @intCast(gpu_acc_len)), @min(out_tokens.len, @min(out_path.len, L)));
+        for (0..n) |i| {
+            const row_i = if (gpu_path) |gp| blk: {
+                out_path[i] = gp[i];
+                break :blk gp[i];
+            } else out_path[i];
+            out_tokens[i] = @intCast(@max(pred_ids[@intCast(row_i)], 0));
+        }
+        return n;
+    }
+    return NativeSpecPlanner.walkGreedyTree(verify_ids, parents, pred_ids, out_path, out_tokens);
+}
+
 /// Populate per-row GPU sampling params (`DmlxRowSampleParams`) from host `NativeSampleParams`.
 pub fn fillRowSampleParams(
     comptime RowParamsT: type,

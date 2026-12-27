@@ -63,6 +63,8 @@ const NativeLayerWeights = struct {
 
 const Gemma4Traits = struct {
     pub const log_tag = "gemma4";
+    pub const c_mod = g4_nv;
+    pub const c_prefix = "gemma4";
     pub const Config = Gemma4Config;
     pub const LayerWeights = NativeLayerWeights;
     pub const Engine = *g4_nv.Gemma4NativeEngine;
@@ -95,140 +97,6 @@ const Gemma4Traits = struct {
         .min_tail = 16,
         .min_turn_ends = 2,
     };
-
-    pub fn destroyEngine(eng: Engine) void {
-        g4_nv.gemma4_native_destroy(eng);
-    }
-    pub fn resetKv(eng: Engine) void {
-        g4_nv.gemma4_native_reset_kv(eng);
-    }
-    pub fn rollbackKv(eng: Engine, new_pos: i32) void {
-        g4_nv.gemma4_native_rollback_kv(eng, new_pos);
-    }
-    pub fn rollbackKvSlot(eng: Engine, slot: i32, new_pos: i32) void {
-        g4_nv.gemma4_native_rollback_kv_slot(eng, slot, new_pos);
-    }
-    pub fn selectSlot(eng: Engine, slot: i32) i32 {
-        return @intCast(g4_nv.gemma4_native_select_slot(eng, slot));
-    }
-    pub fn setTapLayers(eng: Engine, layers_ptr: [*]const i32, count: i32) i32 {
-        return @intCast(g4_nv.gemma4_native_set_tap_layers(eng, layers_ptr, count));
-    }
-    pub fn tapsBf16(eng: Engine) ?*const anyopaque {
-        return g4_nv.gemma4_native_taps_bf16(eng);
-    }
-    pub fn snapshotKv(eng: Engine, slot: i32, valid_len: i32) ?KvSnapshot {
-        return g4_nv.gemma4_native_snapshot_kv(eng, slot, valid_len);
-    }
-    pub fn restoreKv(eng: Engine, slot: i32, snap: KvSnapshot) i32 {
-        return @intCast(g4_nv.gemma4_native_restore_kv(eng, slot, snap));
-    }
-    pub fn snapshotDestroy(snap: KvSnapshot) void {
-        g4_nv.gemma4_native_snapshot_destroy(snap);
-    }
-    pub fn snapshotBytes(snap: KvSnapshot) usize {
-        return g4_nv.gemma4_native_snapshot_bytes(snap);
-    }
-    pub fn forwardIdsEx(
-        eng: Engine,
-        ids: [*]const u32,
-        n: i32,
-        pos: i32,
-        logits_last_only: i32,
-        out_logits: ?[*]f32,
-        out_argmax: ?[*]i32,
-    ) i32 {
-        return @intCast(g4_nv.gemma4_native_forward_ids_ex(eng, ids, n, pos, logits_last_only, out_logits, out_argmax, null));
-    }
-    pub fn prefillAne(
-        eng: Engine,
-        ane: *ane_split_mod.AneSplit,
-        ids: [*]const u32,
-        n: i32,
-        pos: i32,
-        logits_last_only: i32,
-        out_logits: ?[*]f32,
-        out_argmax: ?[*]i32,
-    ) i32 {
-        return @intCast(g4_nv.gemma4_native_prefill_ane(eng, ane, ids, n, pos, logits_last_only, out_logits, out_argmax));
-    }
-    pub fn verifyTreeChained(
-        eng: Engine,
-        ids: [*]const u32,
-        parents: [*]const i32,
-        L: i32,
-        start_pos: i32,
-        out_tokens: [*]i32,
-        temp: f32,
-        top_k: i32,
-        top_p: f32,
-        seed: u64,
-        reject_rows: ?*const anyopaque,
-        cap_out: i32,
-        out_acc_len: ?*i32,
-        out_acc_path: ?[*]i32,
-    ) i32 {
-        return @intCast(g4_nv.gemma4_native_verify_tree_chained(
-            eng,
-            ids,
-            parents,
-            L,
-            start_pos,
-            out_tokens,
-            temp,
-            top_k,
-            top_p,
-            seed,
-            reject_rows,
-            cap_out,
-            out_acc_len,
-            out_acc_path,
-        ));
-    }
-    pub fn verifyPairTreesEx(
-        eng: Engine,
-        ids_a: [*]const u32,
-        pars_a: [*]const i32,
-        n_a: i32,
-        pos_a: i32,
-        ids_b: [*]const u32,
-        pars_b: [*]const i32,
-        n_b: i32,
-        pos_b: i32,
-        row_rp: ?[*]const RowSampleParams,
-        out_a: [*]i32,
-        out_b: [*]i32,
-        cap_a: i32,
-        cap_b: i32,
-        acc_a: *i32,
-        path_a: [*]i32,
-        acc_b: *i32,
-        path_b: [*]i32,
-    ) i32 {
-        return @intCast(g4_nv.gemma4_native_verify_pair_trees_ex(
-            eng,
-            ids_a,
-            pars_a,
-            n_a,
-            pos_a,
-            ids_b,
-            pars_b,
-            n_b,
-            pos_b,
-            row_rp,
-            out_a,
-            out_b,
-            cap_a,
-            cap_b,
-            acc_a,
-            path_a,
-            acc_b,
-            path_b,
-        ));
-    }
-    pub fn commitTreeSlot(eng: Engine, slot: i32, start_pos: i32, path: [*]const i32, acc_len: i32) i32 {
-        return @intCast(g4_nv.gemma4_native_commit_tree_slot(eng, slot, start_pos, path, acc_len));
-    }
 
     pub fn querySamBypass(
         spec: *native_spec.NativeSpecPlanner,
@@ -558,72 +426,39 @@ test "Gemma4NativeRunner synthetic 2-layer safetensors forward + reset + Dual-SA
     const G_HD: usize = 512;
     const V: usize = 32;
 
-    const Spec = struct { name: []const u8, s0: usize, s1: usize };
-    const specs = [_]Spec{
-        .{ .name = "language_model.model.embed_tokens.weight", .s0 = V, .s1 = H },
-        .{ .name = "language_model.model.norm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.0.input_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.0.post_attention_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.0.pre_feedforward_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.0.post_feedforward_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.0.self_attn.q_norm.weight", .s0 = S_HD, .s1 = 0 },
-        .{ .name = "language_model.model.layers.0.self_attn.k_norm.weight", .s0 = S_HD, .s1 = 0 },
-        .{ .name = "language_model.model.layers.0.self_attn.q_proj.weight", .s0 = NH * S_HD, .s1 = H },
-        .{ .name = "language_model.model.layers.0.self_attn.k_proj.weight", .s0 = S_HD, .s1 = H },
-        .{ .name = "language_model.model.layers.0.self_attn.v_proj.weight", .s0 = S_HD, .s1 = H },
-        .{ .name = "language_model.model.layers.0.self_attn.o_proj.weight", .s0 = H, .s1 = NH * S_HD },
-        .{ .name = "language_model.model.layers.0.mlp.gate_proj.weight", .s0 = I, .s1 = H },
-        .{ .name = "language_model.model.layers.0.mlp.up_proj.weight", .s0 = I, .s1 = H },
-        .{ .name = "language_model.model.layers.0.mlp.down_proj.weight", .s0 = H, .s1 = I },
-        .{ .name = "language_model.model.layers.0.layer_scalar", .s0 = 1, .s1 = 0 },
-        .{ .name = "language_model.model.layers.1.input_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.1.post_attention_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.1.pre_feedforward_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.1.post_feedforward_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "language_model.model.layers.1.self_attn.q_norm.weight", .s0 = G_HD, .s1 = 0 },
-        .{ .name = "language_model.model.layers.1.self_attn.k_norm.weight", .s0 = G_HD, .s1 = 0 },
-        .{ .name = "language_model.model.layers.1.self_attn.q_proj.weight", .s0 = NH * G_HD, .s1 = H },
-        .{ .name = "language_model.model.layers.1.self_attn.k_proj.weight", .s0 = G_HD, .s1 = H },
-        .{ .name = "language_model.model.layers.1.self_attn.o_proj.weight", .s0 = H, .s1 = NH * G_HD },
-        .{ .name = "language_model.model.layers.1.mlp.gate_proj.weight", .s0 = I, .s1 = H },
-        .{ .name = "language_model.model.layers.1.mlp.up_proj.weight", .s0 = I, .s1 = H },
-        .{ .name = "language_model.model.layers.1.mlp.down_proj.weight", .s0 = H, .s1 = I },
-        .{ .name = "language_model.model.layers.1.layer_scalar", .s0 = 1, .s1 = 0 },
+    const tf = @import("../common/toy_model_fixture.zig");
+    const specs = [_]tf.PatternSpec{
+        .{ .name = "language_model.model.embed_tokens.weight", .shape = &.{ V, H } },
+        .{ .name = "language_model.model.norm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.input_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.post_attention_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.pre_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.post_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.self_attn.q_norm.weight", .shape = &.{S_HD} },
+        .{ .name = "language_model.model.layers.0.self_attn.k_norm.weight", .shape = &.{S_HD} },
+        .{ .name = "language_model.model.layers.0.self_attn.q_proj.weight", .shape = &.{ NH * S_HD, H } },
+        .{ .name = "language_model.model.layers.0.self_attn.k_proj.weight", .shape = &.{ S_HD, H } },
+        .{ .name = "language_model.model.layers.0.self_attn.v_proj.weight", .shape = &.{ S_HD, H } },
+        .{ .name = "language_model.model.layers.0.self_attn.o_proj.weight", .shape = &.{ H, NH * S_HD } },
+        .{ .name = "language_model.model.layers.0.mlp.gate_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.0.mlp.up_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.0.mlp.down_proj.weight", .shape = &.{ H, I } },
+        .{ .name = "language_model.model.layers.0.layer_scalar", .shape = &.{1} },
+        .{ .name = "language_model.model.layers.1.input_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.post_attention_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.pre_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.post_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.self_attn.q_norm.weight", .shape = &.{G_HD} },
+        .{ .name = "language_model.model.layers.1.self_attn.k_norm.weight", .shape = &.{G_HD} },
+        .{ .name = "language_model.model.layers.1.self_attn.q_proj.weight", .shape = &.{ NH * G_HD, H } },
+        .{ .name = "language_model.model.layers.1.self_attn.k_proj.weight", .shape = &.{ G_HD, H } },
+        .{ .name = "language_model.model.layers.1.self_attn.o_proj.weight", .shape = &.{ H, NH * G_HD } },
+        .{ .name = "language_model.model.layers.1.mlp.gate_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.1.mlp.up_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.1.mlp.down_proj.weight", .shape = &.{ H, I } },
+        .{ .name = "language_model.model.layers.1.layer_scalar", .shape = &.{1} },
     };
-
-    var hdr: std.ArrayList(u8) = .empty;
-    defer hdr.deinit(alloc);
-    try hdr.append(alloc, '{');
-    var data_off: usize = 0;
-    for (specs, 0..) |sp, idx_s| {
-        if (idx_s > 0) try hdr.append(alloc, ',');
-        const n_elems = if (sp.s1 == 0) sp.s0 else sp.s0 * sp.s1;
-        const nbytes = n_elems * @sizeOf(f32);
-        var buf: [256]u8 = undefined;
-        const entry = if (sp.s1 == 0)
-            try std.fmt.bufPrint(&buf, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, data_off, data_off + nbytes })
-        else
-            try std.fmt.bufPrint(&buf, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, sp.s1, data_off, data_off + nbytes });
-        try hdr.appendSlice(alloc, entry);
-        data_off += nbytes;
-    }
-    try hdr.append(alloc, '}');
-
-    const payload = try alloc.alloc(f32, data_off / @sizeOf(f32));
-    defer alloc.free(payload);
-    for (payload, 0..) |*v, i| {
-        const k_i: i32 = @intCast((i * 17 + 3) % 19);
-        v.* = 0.05 + @as(f32, @floatFromInt(k_i - 9)) * 0.01;
-    }
-
-    const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
-    try std.testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    const hl = std.mem.toBytes(@as(u64, hdr.items.len));
-    try std.testing.expectEqual(@as(isize, 8), std.c.write(fd, &hl, 8));
-    try std.testing.expectEqual(@as(isize, @intCast(hdr.items.len)), std.c.write(fd, hdr.items.ptr, hdr.items.len));
-    const pb = std.mem.sliceAsBytes(payload);
-    try std.testing.expectEqual(@as(isize, @intCast(pb.len)), std.c.write(fd, pb.ptr, pb.len));
+    try tf.writePatternedSafetensors(alloc, st_path, &specs, 0.05, 17, 3, 19, 9, 0.01);
 
     const cfg_json =
         \\{"text_config":{"vocab_size":32,"hidden_size":64,"intermediate_size":128,

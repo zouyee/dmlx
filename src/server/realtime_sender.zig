@@ -91,6 +91,19 @@ pub const RealtimeSender = struct {
         return pushed;
     }
 
+    /// Zero-copy enqueue taking ownership of `payload` (allocated from `self.allocator`).
+    pub fn enqueueOwnedText(self: *RealtimeSender, payload: []u8, droppable: bool) !bool {
+        if (self.hasFailed()) {
+            self.allocator.free(payload);
+            return false;
+        }
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const pushed = try self.queue.pushOwned(payload, droppable);
+        if (pushed) _ = pthread.pthread_cond_signal(&self.cond);
+        return pushed;
+    }
+
     /// Immediately shed all queued droppable (audio delta) frames on barge-in
     /// while preserving non-droppable control/tool frames.
     pub fn purgeDroppable(self: *RealtimeSender) usize {

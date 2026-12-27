@@ -16,6 +16,7 @@ const st_mod = @import("../native_loader/safetensors.zig");
 const vit_ane_mod = @import("vit_ane.zig");
 const qwen_vit = @import("qwen_vit_native.zig");
 const ink_cfg_mod = @import("../models/inkling2/loader.zig");
+const nw = @import("../models/common/native_weights.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -57,10 +58,32 @@ const NativeInkBlock = struct {
     }
 };
 
+const InkScratch = struct {
+    pix: Buf = .{},
+    patch: Buf = .{},
+    h: Buf = .{},
+    cos: Buf = .{},
+    sin: Buf = .{},
+    norm: Buf = .{},
+    q: Buf = .{},
+    k: Buf = .{},
+    v: Buf = .{},
+    attn: Buf = .{},
+    proj: Buf = .{},
+    ffn: Buf = .{},
+    patches_only: Buf = .{},
+    m1: Buf = .{},
+    out: Buf = .{},
+
+    fn deinit(self: *InkScratch, rt: *MetalRuntime) void {
+        inline for (std.meta.fields(InkScratch)) |f| rt.freeBuf(&@field(self, f.name));
+    }
+};
+
 pub const Inkling2VitNative = struct {
     allocator: std.mem.Allocator,
+    rt_handle: nw.RuntimeHandle,
     rt: *MetalRuntime,
-    owns_rt: bool,
     mm: MmContext,
     cfg: VisionConfig,
     patch: NativeLinear,
@@ -73,6 +96,7 @@ pub const Inkling2VitNative = struct {
     merger1: NativeLinear,
     merger2: NativeLinear,
     ane_backend: ?vit_ane_mod.VitAneBackend = null,
+    scratch: InkScratch = .{},
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -84,18 +108,9 @@ pub const Inkling2VitNative = struct {
         const self = try allocator.create(Inkling2VitNative);
         errdefer allocator.destroy(self);
 
-        var owns_rt = false;
-        const rt = if (shared_rt) |r| r else blk: {
-            const owned = try allocator.create(MetalRuntime);
-            errdefer allocator.destroy(owned);
-            owned.* = try MetalRuntime.init(0.75);
-            owns_rt = true;
-            break :blk owned;
-        };
-        errdefer if (owns_rt) {
-            rt.deinit();
-            allocator.destroy(rt);
-        };
+        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        errdefer rt_handle.deinit(allocator);
+        const rt = rt_handle.rt;
 
         var mm = try MmContext.init(rt);
         errdefer mm.deinit();
@@ -168,8 +183,8 @@ pub const Inkling2VitNative = struct {
 
         self.* = .{
             .allocator = allocator,
+            .rt_handle = rt_handle,
             .rt = rt,
-            .owns_rt = owns_rt,
             .mm = mm,
             .cfg = cfg,
             .patch = patch,
@@ -187,6 +202,7 @@ pub const Inkling2VitNative = struct {
     }
 
     pub fn deinit(self: *Inkling2VitNative) void {
+        self.scratch.deinit(self.rt);
         if (self.ane_backend) |*ane| ane.deinit();
         self.merger2.deinit(self.rt);
         self.merger1.deinit(self.rt);
@@ -198,10 +214,7 @@ pub const Inkling2VitNative = struct {
         self.allocator.free(self.pos_table_f32);
         self.patch.deinit(self.rt);
         self.mm.deinit();
-        if (self.owns_rt) {
-            self.rt.deinit();
-            self.allocator.destroy(self.rt);
-        }
+        self.rt_handle.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -218,21 +231,37 @@ pub const Inkling2VitNative = struct {
         const patch_w: usize = @intCast(self.patch.k);
         if (pixels_f32.len < patches * patch_w) return error.InvalidVisionInput;
 
-        var b_pix = try self.rt.allocBuf(patches * patch_w * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_pix);
-        @memcpy(@as([*]f32, @ptrCast(@alignCast(b_pix.ptr().?)))[0 .. patches * patch_w], pixels_f32[0 .. patches * patch_w]);
+        const inter: usize = @intCast(self.blocks[0].fc1.n);
+        const n_merged = (grid_h / merge) * (grid_w / merge);
+        const m1_out: usize = @intCast(self.merger1.n);
+        const out_dim: usize = @intCast(self.merger2.n);
+        const gpu_priv = self.ane_backend == null;
+        const sc = &self.scratch;
+        try self.rt.ensureBuf(&sc.pix, patches * patch_w * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.patch, patches * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.h, rows * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.cos, rows * hd * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.sin, rows * hd * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.norm, rows * H * @sizeOf(f32), gpu_priv);
+        try self.rt.ensureBuf(&sc.q, rows * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.k, rows * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.v, rows * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.attn, rows * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.proj, rows * H * @sizeOf(f32), gpu_priv);
+        try self.rt.ensureBuf(&sc.ffn, rows * inter * @sizeOf(f32), gpu_priv);
+        try self.rt.ensureBuf(&sc.patches_only, patches * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.m1, n_merged * m1_out * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.out, n_merged * out_dim * @sizeOf(f32), false);
+
+        @memcpy(sc.pix.asSlice(f32)[0 .. patches * patch_w], pixels_f32[0 .. patches * patch_w]);
 
         // CB 1: patch_embedding GEMM -> host prepend CLS + add bilinear pos_embed
-        var b_patch = try self.rt.allocBuf(patches * H * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_patch);
         try self.mm.begin();
-        try self.patch.apply(&self.mm, &b_pix, &b_patch, @intCast(patches), false);
+        try self.patch.apply(&self.mm, &sc.pix, &sc.patch, @intCast(patches), false);
         try self.mm.commitAndWait();
 
-        var b_h = try self.rt.allocBuf(rows * H * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_h);
-        const h_dst: [*]f32 = @ptrCast(@alignCast(b_h.ptr().?));
-        const p_src: [*]const f32 = @ptrCast(@alignCast(b_patch.constPtr().?));
+        const h_dst = sc.h.asSlice(f32);
+        const p_src = sc.patch.asConstSlice(f32);
         @memcpy(h_dst[0..H], self.cls_combined_f32);
 
         const side = self.cfg.posemb_grid_size;
@@ -243,8 +272,7 @@ pub const Inkling2VitNative = struct {
             const rt_tap = axisTap(row, grid_h, side);
             const ct_tap = axisTap(col, grid_w, side);
             const out_row = h_dst[(i + 1) * H .. (i + 2) * H];
-            const in_row = p_src[i * H .. (i + 1) * H];
-            @memcpy(out_row, in_row);
+            @memcpy(out_row, p_src[i * H .. (i + 1) * H]);
             for (0..2) |a| {
                 for (0..2) |b_i| {
                     const tidx: usize = @intCast(rt_tap.index[a] * @as(i32, @intCast(side)) + ct_tap.index[b_i]);
@@ -255,47 +283,39 @@ pub const Inkling2VitNative = struct {
             }
         }
 
-        // Interleaved 2D RoPE cos/sin [rows, hd]
-        var b_cos = try self.rt.allocBuf(rows * hd * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_cos);
-        var b_sin = try self.rt.allocBuf(rows * hd * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_sin);
-        const cos_dst: [*]f32 = @ptrCast(@alignCast(b_cos.ptr().?));
-        const sin_dst: [*]f32 = @ptrCast(@alignCast(b_sin.ptr().?));
+        // Interleaved 2D RoPE cos/sin [rows, hd] with hoisted inverse frequencies
+        const cos_dst = sc.cos.asSlice(f32);
+        const sin_dst = sc.sin.asSlice(f32);
         @memset(cos_dst[0..hd], 1.0);
         @memset(sin_dst[0..hd], 0.0);
         const freqs = hd / 4;
+        var inv_freq_stack: [128]f32 = undefined;
+        const inv_freq = if (freqs <= inv_freq_stack.len) inv_freq_stack[0..freqs] else try self.allocator.alloc(f32, freqs);
+        defer if (freqs > inv_freq_stack.len) self.allocator.free(inv_freq);
+        for (0..freqs) |f| {
+            inv_freq[f] = 1.0 / std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(f)) / @as(f32, @floatFromInt(freqs)));
+        }
         for (0..patches) |i| {
-            const row = i / (merge * merge * blocks_w) * merge + (i / merge) % merge + 1;
-            const col = (i / (merge * merge)) % blocks_w * merge + i % merge + 1;
-            for (0..hd / 2) |pair| {
-                const pos_v = if (pair >= freqs) row else col;
-                const exp_v = @as(f32, @floatFromInt(pair % freqs)) / @as(f32, @floatFromInt(freqs));
-                const angle = @as(f32, @floatFromInt(pos_v)) / std.math.pow(f32, 10000.0, exp_v);
-                const at = (i + 1) * hd + pair * 2;
-                cos_dst[at] = @cos(angle);
-                cos_dst[at + 1] = cos_dst[at];
-                sin_dst[at] = @sin(angle);
-                sin_dst[at + 1] = sin_dst[at];
+            const row: f32 = @floatFromInt(i / (merge * merge * blocks_w) * merge + (i / merge) % merge + 1);
+            const col: f32 = @floatFromInt((i / (merge * merge)) % blocks_w * merge + i % merge + 1);
+            const row_off = (i + 1) * hd;
+            for (0..freqs) |f| {
+                const ac = col * inv_freq[f];
+                const ar = row * inv_freq[f];
+                const cc = @cos(ac);
+                const sc_v = @sin(ac);
+                const cr = @cos(ar);
+                const sr = @sin(ar);
+                cos_dst[row_off + f * 2] = cc;
+                cos_dst[row_off + f * 2 + 1] = cc;
+                sin_dst[row_off + f * 2] = sc_v;
+                sin_dst[row_off + f * 2 + 1] = sc_v;
+                cos_dst[row_off + (freqs + f) * 2] = cr;
+                cos_dst[row_off + (freqs + f) * 2 + 1] = cr;
+                sin_dst[row_off + (freqs + f) * 2] = sr;
+                sin_dst[row_off + (freqs + f) * 2 + 1] = sr;
             }
         }
-
-        const inter: usize = @intCast(self.blocks[0].fc1.n);
-        const gpu_priv = self.ane_backend == null;
-        var b_norm = try self.rt.allocBuf(rows * H * @sizeOf(f32), gpu_priv);
-        defer self.rt.freeBuf(&b_norm);
-        var b_q = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_q);
-        var b_k = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_k);
-        var b_v = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_v);
-        var b_attn = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_attn);
-        var b_proj = try self.rt.allocBuf(rows * H * @sizeOf(f32), gpu_priv);
-        defer self.rt.freeBuf(&b_proj);
-        var b_ffn = try self.rt.allocBuf(rows * inter * @sizeOf(f32), gpu_priv);
-        defer self.rt.freeBuf(&b_ffn);
 
         const r_i32: i32 = @intCast(rows);
         const h_i32: i32 = @intCast(H);
@@ -303,65 +323,55 @@ pub const Inkling2VitNative = struct {
         const hd_i32: i32 = @intCast(hd);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-        // CB 2: pre_layernorm + all ViT blocks in ONE CB!
+        // CB 2: pre_layernorm + all ViT blocks in ONE CB
         try self.mm.begin();
-        try self.mm.layerNorm(&b_h, &self.pre_norm_w, &self.pre_norm_b, &b_h, r_i32, h_i32, self.cfg.layer_norm_eps, self.pre_norm_bf16);
+        try self.mm.layerNorm(&sc.h, &self.pre_norm_w, &self.pre_norm_b, &sc.h, r_i32, h_i32, self.cfg.layer_norm_eps, self.pre_norm_bf16);
         for (self.blocks) |*blk| {
-            try self.mm.layerNorm(&b_h, &blk.norm1_w, &blk.norm1_b, &b_norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.ln_is_bf16);
-            try blk.q.apply(&self.mm, &b_norm, &b_q, r_i32, false);
-            try blk.k.apply(&self.mm, &b_norm, &b_k, r_i32, false);
-            try blk.v.apply(&self.mm, &b_norm, &b_v, r_i32, false);
-            try self.mm.ropeInterleaved(&b_q, &b_cos, &b_sin, r_i32, nh_i32, hd_i32);
-            try self.mm.ropeInterleaved(&b_k, &b_cos, &b_sin, r_i32, nh_i32, hd_i32);
-            try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, r_i32, nh_i32, nh_i32, hd_i32, scale, 0, null, 0);
-            try blk.out.apply(&self.mm, &b_attn, &b_proj, r_i32, false);
-            try self.mm.mulAddVec(&b_proj, &blk.lambda1, &b_h, r_i32, h_i32, blk.lam_is_bf16);
+            try self.mm.layerNorm(&sc.h, &blk.norm1_w, &blk.norm1_b, &sc.norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.ln_is_bf16);
+            try blk.q.apply(&self.mm, &sc.norm, &sc.q, r_i32, false);
+            try blk.k.apply(&self.mm, &sc.norm, &sc.k, r_i32, false);
+            try blk.v.apply(&self.mm, &sc.norm, &sc.v, r_i32, false);
+            try self.mm.ropeInterleaved(&sc.q, &sc.cos, &sc.sin, r_i32, nh_i32, hd_i32);
+            try self.mm.ropeInterleaved(&sc.k, &sc.cos, &sc.sin, r_i32, nh_i32, hd_i32);
+            try self.mm.mha(&sc.q, &sc.k, &sc.v, &sc.attn, r_i32, nh_i32, nh_i32, hd_i32, scale, 0, null, 0);
+            try blk.out.apply(&self.mm, &sc.attn, &sc.proj, r_i32, false);
+            try self.mm.mulAddVec(&sc.proj, &blk.lambda1, &sc.h, r_i32, h_i32, blk.lam_is_bf16);
 
-            try self.mm.layerNorm(&b_h, &blk.norm2_w, &blk.norm2_b, &b_norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.ln_is_bf16);
+            try self.mm.layerNorm(&sc.h, &blk.norm2_w, &blk.norm2_b, &sc.norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.ln_is_bf16);
             const ane_ptr: ?*vit_ane_mod.VitAneBackend = if (self.ane_backend != null) &self.ane_backend.? else null;
             try vit_ane_mod.VitAneBackend.applyMlp(
                 ane_ptr,
                 &self.mm,
-                &b_norm,
+                &sc.norm,
                 &blk.fc1.w,
                 if (blk.fc1.has_bias) &blk.fc1.b else null,
                 blk.fc1.is_bf16,
                 &blk.fc2.w,
                 if (blk.fc2.has_bias) &blk.fc2.b else null,
                 blk.fc2.is_bf16,
-                &b_ffn,
-                &b_proj,
+                &sc.ffn,
+                &sc.proj,
                 rows,
                 H,
                 inter,
                 .gelu_exact,
                 false,
             );
-            try self.mm.mulAddVec(&b_proj, &blk.lambda2, &b_h, r_i32, h_i32, blk.lam_is_bf16);
+            try self.mm.mulAddVec(&sc.proj, &blk.lambda2, &sc.h, r_i32, h_i32, blk.lam_is_bf16);
         }
         try self.mm.commitAndWait();
 
         // Drop CLS row 0 -> reshape [n_merged, H * merge^2] -> merger1 -> GELU_EXACT -> merger2
-        const n_merged = (grid_h / merge) * (grid_w / merge);
-        const m1_out: usize = @intCast(self.merger1.n);
-        const out_dim: usize = @intCast(self.merger2.n);
-        var b_patches_only = try self.rt.allocBuf(patches * H * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_patches_only);
-        @memcpy(@as([*]f32, @ptrCast(@alignCast(b_patches_only.ptr().?)))[0 .. patches * H], h_dst[H .. rows * H]);
-
-        var b_m1 = try self.rt.allocBuf(n_merged * m1_out * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_m1);
-        var b_out = try self.rt.allocBuf(n_merged * out_dim * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_out);
+        @memcpy(sc.patches_only.asSlice(f32)[0 .. patches * H], h_dst[H .. rows * H]);
 
         try self.mm.begin();
-        try self.merger1.apply(&self.mm, &b_patches_only, &b_m1, @intCast(n_merged), false);
-        try self.mm.act(&b_m1, &b_m1, @intCast(n_merged * m1_out), .gelu_exact);
-        try self.merger2.apply(&self.mm, &b_m1, &b_out, @intCast(n_merged), false);
+        try self.merger1.apply(&self.mm, &sc.patches_only, &sc.m1, @intCast(n_merged), false);
+        try self.mm.act(&sc.m1, &sc.m1, @intCast(n_merged * m1_out), .gelu_exact);
+        try self.merger2.apply(&self.mm, &sc.m1, &sc.out, @intCast(n_merged), false);
         try self.mm.commitAndWait();
 
         const res = try self.allocator.alloc(f32, n_merged * out_dim);
-        @memcpy(res, @as([*]const f32, @ptrCast(@alignCast(b_out.constPtr().?)))[0 .. n_merged * out_dim]);
+        @memcpy(res, sc.out.asConstSlice(f32)[0 .. n_merged * out_dim]);
         return res;
     }
 };

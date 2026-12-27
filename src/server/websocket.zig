@@ -9,6 +9,7 @@
 //! and low-latency barge-in cancellation.
 
 const std = @import("std");
+const utils_mod = @import("utils.zig");
 
 const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -78,7 +79,8 @@ pub fn writeAllNonBlocking(fd: std.posix.fd_t, io: std.Io, data: []const u8) !vo
             if (err_no == @intFromEnum(std.c.E.AGAIN)) {
                 const elapsed = std.Io.Timestamp.durationTo(start, std.Io.Timestamp.now(io, .awake)).toNanoseconds();
                 if (elapsed >= timeout_ns) return error.WriteTimeout;
-                io.sleep(.fromMilliseconds(1), .awake) catch return error.WriteTimeout;
+                const rem_ms: i32 = @intCast(@min(@as(i96, 50), @max(@as(i96, 1), @divTrunc(timeout_ns - elapsed, 1_000_000))));
+                if (utils_mod.pollFd(fd, std.c.POLL.OUT, rem_ms) < 0) return error.BrokenPipe;
                 continue;
             }
             return error.BrokenPipe;
@@ -227,7 +229,8 @@ pub const Reader = struct {
                     if (timeout_ms == 0) return .would_block;
                     const elapsed = std.Io.Timestamp.durationTo(start, std.Io.Timestamp.now(io, .awake)).toNanoseconds();
                     if (elapsed >= timeout_ns) return .would_block;
-                    io.sleep(.fromMilliseconds(1), .awake) catch return .would_block;
+                    const rem_ms: i32 = @intCast(@min(@as(i96, 20), @max(@as(i96, 1), @divTrunc(timeout_ns - elapsed, 1_000_000))));
+                    _ = utils_mod.pollFd(self.fd, std.c.POLL.IN, rem_ms);
                     continue;
                 }
                 return err;

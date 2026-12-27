@@ -470,82 +470,22 @@ static inline void dmlx_mpp_sg4_kloop(
     }
 }
 
-template <typename InT>
-static inline void dmlx_prefill_gemm_q4_g64_sg4_64x64_impl(
+template <typename InT, int BM, bool IS_SPLITK>
+static inline void dmlx_prefill_gemm_q4_g64_sg4_impl(
     device InT *X, device const uint *W_q, device const bfloat *scales, device const bfloat *biases,
-    device void *Y_raw, constant DmlxQmmParams &p, threadgroup half *Bs_raw, uint2 tgid, uint tid
+    device void *Y_raw, uint M, uint N, uint K, uint split_k, uint out_is_f32, uint y_stride,
+    uint w_row_off, uint y_col_off, uint w_k_stride, threadgroup half *Bs_raw, uint3 tgid, uint tid
 ) {
-    constexpr int BM = 64, BN = 64, BK = 64;
-    const uint m0 = tgid.y * BM, n0 = tgid.x * BN;
-    if (m0 >= p.M || n0 >= p.N) return;
+    constexpr int BN = 64, BK = 64;
+    const uint m0 = tgid.y * BM, n0 = tgid.x * BN, sk = IS_SPLITK ? tgid.z : 0u;
+    if (m0 >= M || n0 >= N || (IS_SPLITK && sk >= split_k)) return;
 
-    const uint K = p.K, w_k = p.w_k_stride ? p.w_k_stride : K;
+    const uint w_k = w_k_stride ? w_k_stride : K;
     const uint G = K >> 6u, GW = w_k >> 6u, KW = w_k >> 3u;
-    const bool full_m = (m0 + BM <= p.M) || ((p.out_is_f32 & 2u) != 0u);
-
-    using Shape = dextents<int, 2>;
-    tensor<threadgroup half, Shape, tensor_inline> bt0(Bs_raw, Shape(BK, BN), array<int, 2>{1, BK});
-    tensor<threadgroup half, Shape, tensor_inline> bt1(Bs_raw + BN * BK, Shape(BK, BN), array<int, 2>{1, BK});
-    auto tB0 = bt0.template slice<BK, BN>(0, 0), tB1 = bt1.template slice<BK, BN>(0, 0);
-
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto tA_init = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
-    auto a0 = tA_init.template slice<BK, BM>(0, 0);
-    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
-    #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-
-    const uint r = tid >> 1u, c = (tid & 1u) * 32u, n_col = n0 + r;
-    const bool n_ok = n_col < p.N;
-    const uint n_row = p.w_row_off + n_col;
-    device const uint *wr_base = n_ok ? (W_q + (size_t)n_row * KW + (c >> 3u)) : W_q;
-    device const bfloat *sc_base = n_ok ? (scales + (size_t)n_row * GW) : scales;
-    device const bfloat *bi_base = n_ok ? (biases + (size_t)n_row * GW) : biases;
-    threadgroup half4 *bd0 = (threadgroup half4 *)(Bs_raw + r * BK + c);
-    threadgroup half4 *bd1 = (threadgroup half4 *)(Bs_raw + BN * BK + r * BK + c);
-
-    if (full_m) dmlx_mpp_sg4_kloop<InT, BM, true>(X, p.M, m0, K, 0u, G, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
-    else        dmlx_mpp_sg4_kloop<InT, BM, false>(X, p.M, m0, K, 0u, G, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
-
-    dmlx_mpp_store_qmm(acc, Y_raw, m0, n0, p.M, p.N, p.y_stride ? p.y_stride : p.N, p.y_col_off, (p.out_is_f32 & 1u) != 0u);
-}
-
-kernel void dmlx_prefill_gemm_q4_g64_sg4_64x64_f16(
-    device half *X [[buffer(0)]], device const uint *W_q [[buffer(1)]],
-    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],
-    device void *Y [[buffer(4)]], constant DmlxQmmParams &p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half Bs[2 * 64 * 64];
-    dmlx_prefill_gemm_q4_g64_sg4_64x64_impl<half>(X, W_q, scales, biases, Y, p, Bs, tgid, tid);
-}
-
-kernel void dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16(
-    device bfloat *X [[buffer(0)]], device const uint *W_q [[buffer(1)]],
-    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],
-    device void *Y [[buffer(4)]], constant DmlxQmmParams &p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half Bs[2 * 64 * 64];
-    dmlx_prefill_gemm_q4_g64_sg4_64x64_impl<bfloat>(X, W_q, scales, biases, Y, p, Bs, tgid, tid);
-}
-
-template <typename InT>
-static inline void dmlx_prefill_gemm_q4_g64_mpp_splitk_impl(
-    device InT *X, device const uint *W_q, device const bfloat *scales, device const bfloat *biases,
-    device float *partials, constant DmlxSplitKParams &p, threadgroup half *Bs_raw, uint3 tgid, uint tid
-) {
-    constexpr int BM = 32, BN = 64, BK = 64;
-    const uint m0 = tgid.y * BM, n0 = tgid.x * BN, sk = tgid.z;
-    if (m0 >= p.M || n0 >= p.N || sk >= p.split_k) return;
-
-    const uint K = p.K, w_k = p.w_k_stride ? p.w_k_stride : K;
-    const uint G = K >> 6u, GW = w_k >> 6u, KW = w_k >> 3u;
-    const uint g_per_sk = (G + p.split_k - 1u) / p.split_k;
-    const uint g_start = sk * g_per_sk, g_end = min(G, g_start + g_per_sk);
-    const bool full_m = (m0 + BM <= p.M) || ((p.out_is_f32 & 2u) != 0u);
+    const uint g_per_sk = IS_SPLITK ? ((G + split_k - 1u) / split_k) : G;
+    const uint g_start = IS_SPLITK ? (sk * g_per_sk) : 0u;
+    const uint g_end = IS_SPLITK ? min(G, g_start + g_per_sk) : G;
+    const bool full_m = (m0 + BM <= M) || ((out_is_f32 & 2u) != 0u);
 
     using Shape = dextents<int, 2>;
     tensor<threadgroup half, Shape, tensor_inline> bt0(Bs_raw, Shape(BK, BN), array<int, 2>{1, BK});
@@ -563,41 +503,53 @@ static inline void dmlx_prefill_gemm_q4_g64_mpp_splitk_impl(
 
     if (g_start < g_end) {
         const uint r = tid >> 1u, c = (tid & 1u) * 32u, n_col = n0 + r;
-        const bool n_ok = n_col < p.N;
-        const uint n_row = p.w_row_off + n_col;
+        const bool n_ok = n_col < N;
+        const uint n_row = w_row_off + n_col;
         device const uint *wr_base = n_ok ? (W_q + (size_t)n_row * KW + (c >> 3u)) : W_q;
         device const bfloat *sc_base = n_ok ? (scales + (size_t)n_row * GW) : scales;
         device const bfloat *bi_base = n_ok ? (biases + (size_t)n_row * GW) : biases;
         threadgroup half4 *bd0 = (threadgroup half4 *)(Bs_raw + r * BK + c);
         threadgroup half4 *bd1 = (threadgroup half4 *)(Bs_raw + BN * BK + r * BK + c);
         const uint steps = g_end - g_start;
-        if (full_m) dmlx_mpp_sg4_kloop<InT, BM, true>(X, p.M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
-        else        dmlx_mpp_sg4_kloop<InT, BM, false>(X, p.M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
+        if (full_m) dmlx_mpp_sg4_kloop<InT, BM, true>(X, M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
+        else        dmlx_mpp_sg4_kloop<InT, BM, false>(X, M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
     }
 
-    const size_t slice_off = (size_t)sk * (size_t)p.M * (size_t)p.N;
-    dmlx_mpp_store_qmm(acc, partials + slice_off, m0, n0, p.M, p.N, p.N, 0u, true);
+    if constexpr (IS_SPLITK) {
+        dmlx_mpp_store_qmm(acc, ((device float *)Y_raw) + (size_t)sk * (size_t)M * (size_t)N, m0, n0, M, N, N, 0u, true);
+    } else {
+        dmlx_mpp_store_qmm(acc, Y_raw, m0, n0, M, N, y_stride ? y_stride : N, y_col_off, (out_is_f32 & 1u) != 0u);
+    }
 }
 
-kernel void dmlx_prefill_gemm_q4_g64_mpp_splitk_f16(
-    device half *X [[buffer(0)]], device const uint *W_q [[buffer(1)]],
-    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],
-    device float *partials [[buffer(4)]], constant DmlxSplitKParams &p [[buffer(5)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half Bs[2 * 64 * 64];
-    dmlx_prefill_gemm_q4_g64_mpp_splitk_impl<half>(X, W_q, scales, biases, partials, p, Bs, tgid, tid);
+#define DMLX_DEFINE_SG4_MPP(NAME, INTYPE) \
+kernel void NAME( \
+    device INTYPE *X [[buffer(0)]], device const uint *W_q [[buffer(1)]], \
+    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]], \
+    device void *Y [[buffer(4)]], constant DmlxQmmParams &p [[buffer(5)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]] \
+) { \
+    threadgroup half Bs[2 * 64 * 64]; \
+    dmlx_prefill_gemm_q4_g64_sg4_impl<INTYPE, 64, false>(X, W_q, scales, biases, Y, p.M, p.N, p.K, 1u, p.out_is_f32, p.y_stride, p.w_row_off, p.y_col_off, p.w_k_stride, Bs, uint3(tgid.x, tgid.y, 0u), tid); \
 }
 
-kernel void dmlx_prefill_gemm_q4_g64_mpp_splitk_bf16(
-    device bfloat *X [[buffer(0)]], device const uint *W_q [[buffer(1)]],
-    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],
-    device float *partials [[buffer(4)]], constant DmlxSplitKParams &p [[buffer(5)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half Bs[2 * 64 * 64];
-    dmlx_prefill_gemm_q4_g64_mpp_splitk_impl<bfloat>(X, W_q, scales, biases, partials, p, Bs, tgid, tid);
+#define DMLX_DEFINE_SPLITK_MPP(NAME, INTYPE) \
+kernel void NAME( \
+    device INTYPE *X [[buffer(0)]], device const uint *W_q [[buffer(1)]], \
+    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]], \
+    device float *partials [[buffer(4)]], constant DmlxSplitKParams &p [[buffer(5)]], \
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]] \
+) { \
+    threadgroup half Bs[2 * 64 * 64]; \
+    dmlx_prefill_gemm_q4_g64_sg4_impl<INTYPE, 32, true>(X, W_q, scales, biases, partials, p.M, p.N, p.K, p.split_k, p.out_is_f32, p.y_stride, p.w_row_off, p.y_col_off, p.w_k_stride, Bs, tgid, tid); \
 }
+
+DMLX_DEFINE_SG4_MPP(dmlx_prefill_gemm_q4_g64_sg4_64x64_f16,  half)
+DMLX_DEFINE_SG4_MPP(dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16, bfloat)
+DMLX_DEFINE_SPLITK_MPP(dmlx_prefill_gemm_q4_g64_mpp_splitk_f16,  half)
+DMLX_DEFINE_SPLITK_MPP(dmlx_prefill_gemm_q4_g64_mpp_splitk_bf16, bfloat)
+#undef DMLX_DEFINE_SG4_MPP
+#undef DMLX_DEFINE_SPLITK_MPP
 
 kernel void dmlx_prefill_gemm_splitk_reduce(
     device const float *partials [[buffer(0)]], device void *Y_raw [[buffer(1)]],

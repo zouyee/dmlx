@@ -164,14 +164,10 @@ pub const EnergyVad = struct {
         return self.utterance_peak_rms < self.last_utterance_peak_rms * self.cfg.background_reject_ratio;
     }
 
-    /// Feed one PCM16 chunk and return speech_started / pause_prefetch / speech_stopped.
-    pub fn feedPcm16(self: *EnergyVad, pcm16_le: []const u8) VadEvent {
-        const n_samples: u64 = pcm16_le.len / 2;
-        if (n_samples == 0) return .none;
-        const rms = computeRmsPcm16(pcm16_le);
-
+    /// Shared hysteresis + pause_prefetch + -6 dB background rejection state step.
+    fn stepSpeech(self: *EnergyVad, is_start: bool, is_hold: bool, n_samples: u64, rms: f32) VadEvent {
         if (!self.speaking) {
-            if (rms >= self.cfg.start_rms) {
+            if (is_start) {
                 self.speaking = true;
                 self.speech_samples = n_samples;
                 self.silence_samples = 0;
@@ -182,7 +178,7 @@ pub const EnergyVad = struct {
             return .none;
         }
 
-        if (rms >= self.cfg.hold_rms) {
+        if (is_hold) {
             self.speech_samples += n_samples;
             self.silence_samples = 0;
             self.prefetch_fired = false;
@@ -219,6 +215,14 @@ pub const EnergyVad = struct {
             return .pause_prefetch;
         }
         return .none;
+    }
+
+    /// Feed one PCM16 chunk and return speech_started / pause_prefetch / speech_stopped.
+    pub fn feedPcm16(self: *EnergyVad, pcm16_le: []const u8) VadEvent {
+        const n_samples: u64 = pcm16_le.len / 2;
+        if (n_samples == 0) return .none;
+        const rms = computeRmsPcm16(pcm16_le);
+        return self.stepSpeech(rms >= self.cfg.start_rms, rms >= self.cfg.hold_rms, n_samples, rms);
     }
 
     /// Two-stage barge-in detector: pauses audio on initial burst (>= 100 ms),
@@ -680,48 +684,7 @@ pub const VoiceActivityDetector = struct {
 
                 const chunk_samples: u64 = self.energy.msToSamples(32); // 512 / 16000 = 32 ms
                 const is_speech = prob >= self.energy.cfg.silero_threshold;
-                var ev: VadEvent = .none;
-                if (!self.energy.speaking) {
-                    if (is_speech) {
-                        self.energy.speaking = true;
-                        self.energy.speech_samples = chunk_samples;
-                        self.energy.silence_samples = 0;
-                        self.energy.prefetch_fired = false;
-                        self.energy.utterance_peak_rms = rms;
-                        ev = .speech_started;
-                    }
-                } else if (is_speech) {
-                    self.energy.speech_samples += chunk_samples;
-                    self.energy.silence_samples = 0;
-                    self.energy.prefetch_fired = false;
-                    if (rms > self.energy.utterance_peak_rms) self.energy.utterance_peak_rms = rms;
-                } else {
-                    self.energy.silence_samples += chunk_samples;
-                    if (self.energy.silence_samples >= self.energy.msToSamples(self.energy.cfg.min_silence_ms)) {
-                        self.energy.speaking = false;
-                        self.energy.silence_samples = 0;
-                        self.energy.prefetch_fired = false;
-                        const had_enough = self.energy.speech_samples >= self.energy.msToSamples(self.energy.cfg.min_speech_ms);
-                        const bg_rejected = self.energy.isBackgroundSpeech();
-                        const peak = self.energy.utterance_peak_rms;
-                        self.energy.speech_samples = 0;
-                        self.energy.utterance_peak_rms = 0.0;
-                        if (had_enough and !bg_rejected) {
-                            self.energy.last_utterance_peak_rms = if (self.energy.last_utterance_peak_rms == 0.0)
-                                peak
-                            else
-                                0.7 * self.energy.last_utterance_peak_rms + 0.3 * peak;
-                            ev = .speech_stopped;
-                        }
-                    } else if (!self.energy.prefetch_fired and
-                        self.energy.speech_samples >= self.energy.msToSamples(self.energy.cfg.min_speech_ms) and
-                        self.energy.silence_samples >= self.energy.msToSamples(self.energy.cfg.pause_prefetch_ms) and
-                        !self.energy.isBackgroundSpeech())
-                    {
-                        self.energy.prefetch_fired = true;
-                        ev = .pause_prefetch;
-                    }
-                }
+                const ev = self.energy.stepSpeech(is_speech, is_speech, chunk_samples, rms);
                 // Preserve highest-priority transition across multi-chunk calls:
                 // speech_stopped > speech_started > pause_prefetch > none.
                 if (ev == .speech_stopped) {

@@ -145,47 +145,57 @@ kernel void g4_rmsnorm_f32_to_16(
     }
 }
 
-kernel void g4_post_norm_res_scale_next_norm(
-    device const void *branch_raw [[buffer(0)]],
-    device const float *post_w    [[buffer(1)]],
-    device float *h_buf           [[buffer(2)]],
-    device const float *next_w    [[buffer(3)]],
-    device void *next_out_raw     [[buffer(4)]],
-    device bfloat *tap_bf16       [[buffer(5)]],
-    device float *tap_f32         [[buffer(6)]],
-    constant G4PostNormParams &p  [[buffer(7)]],
-    uint row                      [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_index_in_threadgroup]],
-    uint tgs                      [[threads_per_threadgroup]])
+template <bool IS_ANE>
+static inline void g4_post_norm_next_impl(
+    device const void *branch_raw,
+    device const half *ane_y,
+    device const half *ane_tx,
+    device const bfloat *tail_bf16,
+    device const float *post_w,
+    device float *h_buf,
+    device const float *next_w,
+    device void *next_out_raw,
+    device bfloat *tap_bf16,
+    device float *tap_f32,
+    int H, float eps, float layer_scalar,
+    int branch_is_f32, uint ane_stride, int has_tail,
+    int next_is_f16, int write_next,
+    int tap_slot, int tap_count, int write_tap_bf16, int write_tap_f32, int tap_row_off,
+    threadgroup float *red,
+    uint row, uint tid, uint tgs)
 {
-    const int H = p.H;
     device const float *bf = (device const float *)branch_raw + (size_t)row * (size_t)H;
     device const bfloat *bb = (device const bfloat *)branch_raw + (size_t)row * (size_t)H;
+    device const bfloat *tr = IS_ANE ? (tail_bf16 + (size_t)row * (size_t)H) : nullptr;
     device float *hr = h_buf + (size_t)row * (size_t)H;
+    const float ane_scale = IS_ANE
+        ? (float(ane_tx[row]) * float(ane_y[(size_t)H * (size_t)ane_stride + (size_t)row]))
+        : 0.0f;
 
     float ss = 0.0f;
     for (int i = int(tid); i < H; i += int(tgs)) {
-        const float v = (p.branch_is_f32 != 0) ? bf[i] : float(bb[i]);
+        float v = IS_ANE
+            ? (float(ane_y[(size_t)i * (size_t)ane_stride + (size_t)row]) * ane_scale + ((has_tail != 0) ? float(tr[i]) : 0.0f))
+            : ((branch_is_f32 != 0) ? bf[i] : float(bb[i]));
         ss += v * v;
     }
-    threadgroup float red[33];
-    const float total_ss = dmlx_tg_sum(ss, red, tid & 31u, tid >> 5u, tgs >> 5u);
-    const float inv_post = rsqrt(total_ss / float(H) + p.eps);
+    const float inv_post = rsqrt(dmlx_tg_sum(ss, red, tid & 31u, tid >> 5u, tgs >> 5u) / float(H) + eps);
 
-    const size_t tap_base = ((size_t)(int(row) + p.tap_row_off) * (size_t)max(p.tap_count, 1) + (size_t)max(p.tap_slot, 0)) * (size_t)H;
+    const size_t tap_base = ((size_t)(int(row) + tap_row_off) * (size_t)max(tap_count, 1) + (size_t)max(tap_slot, 0)) * (size_t)H;
     float ss_next = 0.0f;
     for (int i = int(tid); i < H; i += int(tgs)) {
-        const float br = (p.branch_is_f32 != 0) ? bf[i] : float(bb[i]);
-        const float nv = (hr[i] + br * inv_post * post_w[i]) * p.layer_scalar;
+        const float br = IS_ANE
+            ? (float(ane_y[(size_t)i * (size_t)ane_stride + (size_t)row]) * ane_scale + ((has_tail != 0) ? float(tr[i]) : 0.0f))
+            : ((branch_is_f32 != 0) ? bf[i] : float(bb[i]));
+        const float nv = (hr[i] + br * inv_post * post_w[i]) * layer_scalar;
         hr[i] = nv;
-        if (p.write_tap_bf16 != 0) tap_bf16[tap_base + (size_t)i] = bfloat(nv);
-        if (p.write_tap_f32 != 0) tap_f32[tap_base + (size_t)i] = nv;
+        if (write_tap_bf16 != 0) tap_bf16[tap_base + (size_t)i] = bfloat(nv);
+        if (!IS_ANE && write_tap_f32 != 0) tap_f32[tap_base + (size_t)i] = nv;
         ss_next += nv * nv;
     }
-    if (p.write_next != 0) {
-        const float total_next = dmlx_tg_sum(ss_next, red, tid & 31u, tid >> 5u, tgs >> 5u);
-        const float inv_next = rsqrt(total_next / float(H) + p.eps);
-        if (p.next_is_f16 != 0) {
+    if (write_next != 0) {
+        const float inv_next = rsqrt(dmlx_tg_sum(ss_next, red, tid & 31u, tid >> 5u, tgs >> 5u) / float(H) + eps);
+        if (next_is_f16 != 0) {
             device half *nr = (device half *)next_out_raw + (size_t)row * (size_t)H;
             for (int i = int(tid); i < H; i += int(tgs)) nr[i] = half(hr[i] * inv_next * next_w[i]);
         } else {
@@ -195,56 +205,35 @@ kernel void g4_post_norm_res_scale_next_norm(
     }
 }
 
-kernel void g4_ane_combine_post_norm(
-    device const half *ane_y       [[buffer(0)]],
-    device const half *ane_tx      [[buffer(1)]],
-    device const bfloat *tail_bf16 [[buffer(2)]],
-    device const float *post_w     [[buffer(3)]],
-    device float *h_buf            [[buffer(4)]],
-    device const float *next_w     [[buffer(5)]],
-    device void *next_out_raw      [[buffer(6)]],
-    device bfloat *tap_bf16        [[buffer(7)]],
-    constant G4AnePostNormParams &p [[buffer(8)]],
-    uint row                       [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_index_in_threadgroup]],
-    uint tgs                       [[threads_per_threadgroup]])
+kernel void g4_post_norm_res_scale_next_norm(
+    device const void *branch_raw [[buffer(0)]], device const float *post_w [[buffer(1)]],
+    device float *h_buf [[buffer(2)]], device const float *next_w [[buffer(3)]],
+    device void *next_out_raw [[buffer(4)]], device bfloat *tap_bf16 [[buffer(5)]],
+    device float *tap_f32 [[buffer(6)]], constant G4PostNormParams &p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]])
 {
-    const int H = p.H;
-    const float scale = float(ane_tx[row]) * float(ane_y[(size_t)H * (size_t)p.ane_stride + (size_t)row]);
-    device const bfloat *tr = tail_bf16 + (size_t)row * (size_t)H;
-    device float *hr = h_buf + (size_t)row * (size_t)H;
-
-    float ss = 0.0f;
-    for (int i = int(tid); i < H; i += int(tgs)) {
-        float v = float(ane_y[(size_t)i * (size_t)p.ane_stride + (size_t)row]) * scale;
-        if (p.has_tail != 0) v += float(tr[i]);
-        ss += v * v;
-    }
     threadgroup float red[33];
-    const float total_ss = dmlx_tg_sum(ss, red, tid & 31u, tid >> 5u, tgs >> 5u);
-    const float inv_post = rsqrt(total_ss / float(H) + p.eps);
+    g4_post_norm_next_impl<false>(branch_raw, nullptr, nullptr, nullptr, post_w, h_buf, next_w, next_out_raw,
+        tap_bf16, tap_f32, p.H, p.eps, p.layer_scalar, p.branch_is_f32, 0u, 0,
+        p.next_is_f16, p.write_next, p.tap_slot, p.tap_count, p.write_tap_bf16, p.write_tap_f32, p.tap_row_off,
+        red, row, tid, tgs);
+}
 
-    const size_t tap_base = ((size_t)(int(row) + p.tap_row_off) * (size_t)max(p.tap_count, 1) + (size_t)max(p.tap_slot, 0)) * (size_t)H;
-    float ss_next = 0.0f;
-    for (int i = int(tid); i < H; i += int(tgs)) {
-        float v = float(ane_y[(size_t)i * (size_t)p.ane_stride + (size_t)row]) * scale;
-        if (p.has_tail != 0) v += float(tr[i]);
-        const float nv = (hr[i] + v * inv_post * post_w[i]) * p.layer_scalar;
-        hr[i] = nv;
-        if (p.write_tap_bf16 != 0) tap_bf16[tap_base + (size_t)i] = bfloat(nv);
-        ss_next += nv * nv;
-    }
-    if (p.write_next != 0) {
-        const float total_next = dmlx_tg_sum(ss_next, red, tid & 31u, tid >> 5u, tgs >> 5u);
-        const float inv_next = rsqrt(total_next / float(H) + p.eps);
-        if (p.next_is_f16 != 0) {
-            device half *nr = (device half *)next_out_raw + (size_t)row * (size_t)H;
-            for (int i = int(tid); i < H; i += int(tgs)) nr[i] = half(hr[i] * inv_next * next_w[i]);
-        } else {
-            device bfloat *nr = (device bfloat *)next_out_raw + (size_t)row * (size_t)H;
-            for (int i = int(tid); i < H; i += int(tgs)) nr[i] = bfloat(hr[i] * inv_next * next_w[i]);
-        }
-    }
+kernel void g4_ane_combine_post_norm(
+    device const half *ane_y [[buffer(0)]], device const half *ane_tx [[buffer(1)]],
+    device const bfloat *tail_bf16 [[buffer(2)]], device const float *post_w [[buffer(3)]],
+    device float *h_buf [[buffer(4)]], device const float *next_w [[buffer(5)]],
+    device void *next_out_raw [[buffer(6)]], device bfloat *tap_bf16 [[buffer(7)]],
+    constant G4AnePostNormParams &p [[buffer(8)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]])
+{
+    threadgroup float red[33];
+    g4_post_norm_next_impl<true>(nullptr, ane_y, ane_tx, tail_bf16, post_w, h_buf, next_w, next_out_raw,
+        tap_bf16, nullptr, p.H, p.eps, p.layer_scalar, 0, p.ane_stride, p.has_tail,
+        p.next_is_f16, p.write_next, p.tap_slot, p.tap_count, p.write_tap_bf16, 0, p.tap_row_off,
+        red, row, tid, tgs);
 }
 
 static inline void g4_write_kv_lane(
@@ -366,8 +355,7 @@ kernel void g4_geglu_ew(
     if (int(gid) >= count) return;
     const float g = (in_is_f32 != 0) ? ((device const float *)gate_raw)[gid] : float(((device const bfloat *)gate_raw)[gid]);
     const float u = (in_is_f32 != 0) ? ((device const float *)up_raw)[gid] : float(((device const bfloat *)up_raw)[gid]);
-    const float c = clamp(0.7978845608028654f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
-    const float res = (0.5f * g * (1.0f + tanh(c))) * u;
+    const float res = dmlx_gelu_tanh(g) * u;
     if (out_is_f16 != 0) {
         ((device half *)out_raw)[gid] = half(res);
     } else {
@@ -840,7 +828,7 @@ kernel void g4_tree_sdpa_split_mma_tpl<512u>(
     device float *, device float2 *, device const uint *, device const int *, constant G4TreeSdpaParams &,
     uint3, uint, uint, uint);
 
-// Branched tree FlashDecoding Stage 1 (supports BF16, Q4_GS32, Q8_GS32 and hd <= 512).
+// Branched tree FlashDecoding Stage 1 (delegates to shared dmlx_kv_flash_split_core).
 kernel void g4_tree_flash_split(
     device const float *q_buf      [[buffer(0)]],
     device const void *k_data_raw  [[buffer(1)]],
@@ -855,202 +843,50 @@ kernel void g4_tree_flash_split(
     uint3 tgid                     [[threadgroup_position_in_grid]],
     uint lane                      [[thread_index_in_simdgroup]])
 {
-    const int h = int(tgid.x);
-    const int t_idx = int(tgid.y);
-    const int sp = int(tgid.z);
-    if (h >= p.n_heads || t_idx >= p.L || sp >= 8) return;
-
-    const int q_pos = p.start_pos + depths[t_idx];
-    const int k_begin = p.is_sliding ? max(0, q_pos - p.sliding_window + 1) : 0;
-    const int k_end = p.start_pos + p.L;
-    const int k_len = k_end - k_begin;
-    const int chunk = (k_len + 7) >> 3;
-    const int s_begin = k_begin + sp * chunk;
-    const int s_end = min(k_end, s_begin + chunk);
-
-    const size_t part_slot = ((size_t)t_idx * (size_t)p.n_heads + (size_t)h) * 8u + (size_t)sp;
-    device float *po = part_o + part_slot * (size_t)p.head_dim;
-    const int n_groups = p.head_dim >> 5;
-
-    if (s_begin >= s_end) {
-        if (lane == 0u) part_ml[part_slot] = float2(-1e38f, 0.0f);
-        for (int g = 0; g < n_groups; ++g) po[(g << 5) + int(lane)] = 0.0f;
-        return;
+    if (p.kv_fmt == 0) {
+        dmlx_kv_flash_split_core<0, true>(q_buf, k_data_raw, k_meta, v_data_raw, v_meta, part_o, part_ml,
+            tree_masks, depths, p.n_heads, p.n_kv_heads, p.head_dim, p.kv_cap, p.start_pos, p.is_sliding, p.sliding_window, p.L, p.attn_scale, tgid, lane);
+    } else if (p.kv_fmt == 2) {
+        dmlx_kv_flash_split_core<2, true>(q_buf, k_data_raw, k_meta, v_data_raw, v_meta, part_o, part_ml,
+            tree_masks, depths, p.n_heads, p.n_kv_heads, p.head_dim, p.kv_cap, p.start_pos, p.is_sliding, p.sliding_window, p.L, p.attn_scale, tgid, lane);
+    } else {
+        dmlx_kv_flash_split_core<1, true>(q_buf, k_data_raw, k_meta, v_data_raw, v_meta, part_o, part_ml,
+            tree_masks, depths, p.n_heads, p.n_kv_heads, p.head_dim, p.kv_cap, p.start_pos, p.is_sliding, p.sliding_window, p.L, p.attn_scale, tgid, lane);
     }
+}
 
-    const int kvh = h / (p.n_heads / p.n_kv_heads);
-    const uint mask = tree_masks[t_idx];
-    const size_t head_slot_base = (size_t)kvh * (size_t)p.kv_cap;
-    device const bfloat *k_bf16 = (device const bfloat *)k_data_raw;
-    device const bfloat *v_bf16 = (device const bfloat *)v_data_raw;
-    device const uchar *k_q8 = (device const uchar *)k_data_raw;
-    device const uchar *v_q8 = (device const uchar *)v_data_raw;
-    device const uint *k_q4 = (device const uint *)k_data_raw;
-    device const uint *v_q4 = (device const uint *)v_data_raw;
-
-    // Register-resident vec4 fast path for hd in {128, 256, 512} (BF16 and Q8_GS32).
-    // Avoids dynamic-bound array stack spilling and reads one (scale, bias) per lane.
-    if ((p.kv_fmt == 0 || p.kv_fmt == 2) && (p.head_dim == 128 || p.head_dim == 256 || p.head_dim == 512)) {
-        const int v_per_lane = p.head_dim >> 7;
-        const int d0 = int(lane) * (v_per_lane * 4);
-        const int g = d0 >> 5;
-        device const float4 *qh4 = (device const float4 *)(q_buf + ((size_t)t_idx * (size_t)p.n_heads + (size_t)h) * (size_t)p.head_dim + d0);
-        const float4 q0 = qh4[0] * p.attn_scale;
-        const float4 q1 = (v_per_lane >= 2) ? (qh4[1] * p.attn_scale) : float4(0.0f);
-        const float4 q2 = (v_per_lane == 4) ? (qh4[2] * p.attn_scale) : float4(0.0f);
-        const float4 q3 = (v_per_lane == 4) ? (qh4[3] * p.attn_scale) : float4(0.0f);
-        float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
-
-        float m_i = -1e38f;
-        float l_i = 0.0f;
-        if (p.kv_fmt == 0) {
-            for (int kp = s_begin; kp < s_end; ++kp) {
-                if (kp >= p.start_pos) {
-                    const uint bit = uint(kp - p.start_pos);
-                    if (((mask >> bit) & 1u) == 0u) continue;
-                }
-                const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
-                const size_t el_off = (head_slot_base + (size_t)slot) * (size_t)p.head_dim + (size_t)d0;
-                device const bfloat4 *kc4 = (device const bfloat4 *)(k_bf16 + el_off);
-                float dot_p = dot(q0, float4(kc4[0]));
-                if (v_per_lane >= 2) dot_p += dot(q1, float4(kc4[1]));
-                if (v_per_lane == 4) {
-                    dot_p += dot(q2, float4(kc4[2])) + dot(q3, float4(kc4[3]));
-                }
-                const float sc = simd_sum(dot_p);
-                const float m_new = max(m_i, sc);
-                const float alpha = exp(m_i - m_new);
-                const float pv = exp(sc - m_new);
-                l_i = l_i * alpha + pv;
-                device const bfloat4 *vc4 = (device const bfloat4 *)(v_bf16 + el_off);
-                o0 = fma(float4(pv), float4(vc4[0]), o0 * alpha);
-                if (v_per_lane >= 2) o1 = fma(float4(pv), float4(vc4[1]), o1 * alpha);
-                if (v_per_lane == 4) {
-                    o2 = fma(float4(pv), float4(vc4[2]), o2 * alpha);
-                    o3 = fma(float4(pv), float4(vc4[3]), o3 * alpha);
-                }
-                m_i = m_new;
-            }
-        } else {
-            for (int kp = s_begin; kp < s_end; ++kp) {
-                if (kp >= p.start_pos) {
-                    const uint bit = uint(kp - p.start_pos);
-                    if (((mask >> bit) & 1u) == 0u) continue;
-                }
-                const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
-                const size_t slot_idx = head_slot_base + (size_t)slot;
-                const size_t sb_idx = slot_idx * (size_t)n_groups + (size_t)g;
-                const size_t q8_off = slot_idx * (size_t)p.head_dim + (size_t)d0;
-                const bfloat2 ksb = k_meta[sb_idx];
-                const float ks = float(ksb.x), kb = float(ksb.y);
-                device const uchar4 *kc4 = (device const uchar4 *)(k_q8 + q8_off);
-                float dot_p = dot(q0, fma(float4(kc4[0]), ks, kb));
-                if (v_per_lane >= 2) dot_p += dot(q1, fma(float4(kc4[1]), ks, kb));
-                if (v_per_lane == 4) {
-                    dot_p += dot(q2, fma(float4(kc4[2]), ks, kb)) + dot(q3, fma(float4(kc4[3]), ks, kb));
-                }
-                const float sc = simd_sum(dot_p);
-                const float m_new = max(m_i, sc);
-                const float alpha = exp(m_i - m_new);
-                const float pv = exp(sc - m_new);
-                l_i = l_i * alpha + pv;
-                const bfloat2 vsb = v_meta[sb_idx];
-                const float vs = float(vsb.x), vb = float(vsb.y);
-                device const uchar4 *vc4 = (device const uchar4 *)(v_q8 + q8_off);
-                o0 = fma(float4(pv), fma(float4(vc4[0]), vs, vb), o0 * alpha);
-                if (v_per_lane >= 2) o1 = fma(float4(pv), fma(float4(vc4[1]), vs, vb), o1 * alpha);
-                if (v_per_lane == 4) {
-                    o2 = fma(float4(pv), fma(float4(vc4[2]), vs, vb), o2 * alpha);
-                    o3 = fma(float4(pv), fma(float4(vc4[3]), vs, vb), o3 * alpha);
-                }
-                m_i = m_new;
-            }
-        }
-        if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
-        device float4 *po4 = (device float4 *)(po + d0);
-        po4[0] = o0;
-        if (v_per_lane >= 2) po4[1] = o1;
-        if (v_per_lane == 4) {
-            po4[2] = o2;
-            po4[3] = o3;
-        }
-        return;
+template <typename ElemT>
+static inline void g4_compact_plane_tpl(
+    device ElemT *buf,
+    device uint *meta_u32,
+    threadgroup ElemT *tg_buf,
+    threadgroup uint *tg_meta,
+    device const int *acc_path,
+    size_t head_slot_base,
+    int row_stride,
+    int n_groups,
+    int start_pos,
+    int kv_cap,
+    int is_sliding,
+    int acc_len,
+    uint d,
+    bool do_data,
+    bool do_meta,
+    uint meta_col)
+{
+    for (int i = 0; i < acc_len; ++i) {
+        const int src_p = start_pos + acc_path[i];
+        const size_t s_idx = head_slot_base + (size_t)(is_sliding ? (src_p % kv_cap) : src_p);
+        if (do_data) tg_buf[(size_t)i * (size_t)row_stride + (size_t)d] = buf[s_idx * (size_t)row_stride + (size_t)d];
+        if (do_meta) tg_meta[(size_t)i * (size_t)n_groups + (size_t)meta_col] = meta_u32[s_idx * (size_t)n_groups + (size_t)meta_col];
     }
-
-    device const float *qh = q_buf + ((size_t)t_idx * (size_t)p.n_heads + (size_t)h) * (size_t)p.head_dim;
-
-    float q_reg[16];
-    float o_reg[16];
-    for (int g = 0; g < n_groups; ++g) {
-        q_reg[g] = qh[(g << 5) + int(lane)] * p.attn_scale;
-        o_reg[g] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    for (int i = 0; i < acc_len; ++i) {
+        const int dst_p = start_pos + i;
+        const size_t d_idx = head_slot_base + (size_t)(is_sliding ? (dst_p % kv_cap) : dst_p);
+        if (do_data) buf[d_idx * (size_t)row_stride + (size_t)d] = tg_buf[(size_t)i * (size_t)row_stride + (size_t)d];
+        if (do_meta) meta_u32[d_idx * (size_t)n_groups + (size_t)meta_col] = tg_meta[(size_t)i * (size_t)n_groups + (size_t)meta_col];
     }
-
-    const uint word_idx = lane >> 3u;
-    const uint nib_shift = (lane & 7u) << 2u;
-
-    float m_i = -1e38f;
-    float l_i = 0.0f;
-    for (int kp = s_begin; kp < s_end; ++kp) {
-        if (kp >= p.start_pos) {
-            const uint bit = uint(kp - p.start_pos);
-            if (((mask >> bit) & 1u) == 0u) continue;
-        }
-        const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
-        const size_t slot_idx = head_slot_base + (size_t)slot;
-        float dot_p = 0.0f;
-        if (p.kv_fmt == 0) {
-            device const bfloat *kc = k_bf16 + slot_idx * (size_t)p.head_dim;
-            for (int g = 0; g < n_groups; ++g) dot_p += q_reg[g] * float(kc[(g << 5) + int(lane)]);
-        } else if (p.kv_fmt == 2) {
-            const size_t sb_off = slot_idx * (size_t)n_groups;
-            const size_t q8_off = slot_idx * (size_t)p.head_dim;
-            for (int g = 0; g < n_groups; ++g) {
-                const bfloat2 ksb = k_meta[sb_off + (size_t)g];
-                const float kf = float(k_q8[q8_off + (size_t)((g << 5) + int(lane))]) * float(ksb.x) + float(ksb.y);
-                dot_p += q_reg[g] * kf;
-            }
-        } else {
-            const size_t sb_off = slot_idx * (size_t)n_groups;
-            const size_t q4_off = sb_off * 4u;
-            for (int g = 0; g < n_groups; ++g) {
-                const bfloat2 ksb = k_meta[sb_off + (size_t)g];
-                const uint kw = k_q4[q4_off + (size_t)(g * 4) + word_idx];
-                const float kf = float((kw >> nib_shift) & 0xFu) * float(ksb.x) + float(ksb.y);
-                dot_p += q_reg[g] * kf;
-            }
-        }
-        const float sc = simd_sum(dot_p);
-        const float m_new = max(m_i, sc);
-        const float alpha = exp(m_i - m_new);
-        const float pv = exp(sc - m_new);
-        l_i = l_i * alpha + pv;
-        if (p.kv_fmt == 0) {
-            device const bfloat *vc = v_bf16 + slot_idx * (size_t)p.head_dim;
-            for (int g = 0; g < n_groups; ++g) o_reg[g] = o_reg[g] * alpha + pv * float(vc[(g << 5) + int(lane)]);
-        } else if (p.kv_fmt == 2) {
-            const size_t sb_off = slot_idx * (size_t)n_groups;
-            const size_t q8_off = slot_idx * (size_t)p.head_dim;
-            for (int g = 0; g < n_groups; ++g) {
-                const bfloat2 vsb = v_meta[sb_off + (size_t)g];
-                const float vf = float(v_q8[q8_off + (size_t)((g << 5) + int(lane))]) * float(vsb.x) + float(vsb.y);
-                o_reg[g] = o_reg[g] * alpha + pv * vf;
-            }
-        } else {
-            const size_t sb_off = slot_idx * (size_t)n_groups;
-            const size_t q4_off = sb_off * 4u;
-            for (int g = 0; g < n_groups; ++g) {
-                const bfloat2 vsb = v_meta[sb_off + (size_t)g];
-                const uint vw = v_q4[q4_off + (size_t)(g * 4) + word_idx];
-                const float vf = float((vw >> nib_shift) & 0xFu) * float(vsb.x) + float(vsb.y);
-                o_reg[g] = o_reg[g] * alpha + pv * vf;
-            }
-        }
-        m_i = m_new;
-    }
-
-    if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
-    for (int g = 0; g < n_groups; ++g) po[(g << 5) + int(lane)] = o_reg[g];
 }
 
 // Stage one KV plane at a time through threadgroup memory (17 KB total for hd<=512)
@@ -1073,95 +909,20 @@ inline void g4_commit_tree_kv_body(
     const size_t head_slot_base = (size_t)kvh * (size_t)p.kv_cap;
     const int n_groups = p.head_dim >> 5;
     const bool valid_d = (int(d) < p.head_dim);
-    threadgroup ushort *tg_u16 = (threadgroup ushort *)tg_u32;
-    threadgroup uchar *tg_u8 = (threadgroup uchar *)tg_u32;
 
     for (int plane = 0; plane < 2; ++plane) {
         device void *data_raw = (plane == 0) ? k_data_raw : v_data_raw;
         device uint *meta_u32 = (device uint *)((plane == 0) ? k_meta : v_meta);
-
         if (p.kv_fmt == 0) {
-            device ushort *buf = (device ushort *)data_raw;
-            if (valid_d) {
-                for (int i = 0; i < acc_len; ++i) {
-                    const int src_p = p.start_pos + acc_path[i];
-                    const int s_slot = p.is_sliding ? (src_p % p.kv_cap) : src_p;
-                    tg_u16[(size_t)i * (size_t)p.head_dim + (size_t)d] =
-                        buf[(head_slot_base + (size_t)s_slot) * (size_t)p.head_dim + (size_t)d];
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-            if (valid_d) {
-                for (int i = 0; i < acc_len; ++i) {
-                    const int dst_p = p.start_pos + i;
-                    const int d_slot = p.is_sliding ? (dst_p % p.kv_cap) : dst_p;
-                    buf[(head_slot_base + (size_t)d_slot) * (size_t)p.head_dim + (size_t)d] =
-                        tg_u16[(size_t)i * (size_t)p.head_dim + (size_t)d];
-                }
-            }
+            g4_compact_plane_tpl((device ushort *)data_raw, meta_u32, (threadgroup ushort *)tg_u32, tg_meta,
+                acc_path, head_slot_base, p.head_dim, n_groups, p.start_pos, p.kv_cap, p.is_sliding, acc_len, d, valid_d, false, 0u);
         } else if (p.kv_fmt == 2) {
-            device uchar *buf = (device uchar *)data_raw;
-            const bool do_meta = valid_d && ((d & 31u) == 0u);
-            const int g = int(d >> 5u);
-            if (valid_d) {
-                for (int i = 0; i < acc_len; ++i) {
-                    const int src_p = p.start_pos + acc_path[i];
-                    const int s_slot = p.is_sliding ? (src_p % p.kv_cap) : src_p;
-                    const size_t s_idx = head_slot_base + (size_t)s_slot;
-                    tg_u8[(size_t)i * (size_t)p.head_dim + (size_t)d] =
-                        buf[s_idx * (size_t)p.head_dim + (size_t)d];
-                    if (do_meta) {
-                        tg_meta[(size_t)i * (size_t)n_groups + (size_t)g] =
-                            meta_u32[s_idx * (size_t)n_groups + (size_t)g];
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-            if (valid_d) {
-                for (int i = 0; i < acc_len; ++i) {
-                    const int dst_p = p.start_pos + i;
-                    const int d_slot = p.is_sliding ? (dst_p % p.kv_cap) : dst_p;
-                    const size_t d_idx = head_slot_base + (size_t)d_slot;
-                    buf[d_idx * (size_t)p.head_dim + (size_t)d] =
-                        tg_u8[(size_t)i * (size_t)p.head_dim + (size_t)d];
-                    if (do_meta) {
-                        meta_u32[d_idx * (size_t)n_groups + (size_t)g] =
-                            tg_meta[(size_t)i * (size_t)n_groups + (size_t)g];
-                    }
-                }
-            }
+            g4_compact_plane_tpl((device uchar *)data_raw, meta_u32, (threadgroup uchar *)tg_u32, tg_meta,
+                acc_path, head_slot_base, p.head_dim, n_groups, p.start_pos, p.kv_cap, p.is_sliding, acc_len, d, valid_d, valid_d && ((d & 31u) == 0u), d >> 5u);
         } else {
             const int n_words = p.head_dim >> 3;
-            device uint *buf = (device uint *)data_raw;
-            const bool do_word = (int(d) < n_words);
-            const bool do_meta = (int(d) < n_groups);
-            for (int i = 0; i < acc_len; ++i) {
-                const int src_p = p.start_pos + acc_path[i];
-                const int s_slot = p.is_sliding ? (src_p % p.kv_cap) : src_p;
-                const size_t s_idx = head_slot_base + (size_t)s_slot;
-                if (do_word) {
-                    tg_u32[(size_t)i * (size_t)n_words + (size_t)d] =
-                        buf[s_idx * (size_t)n_words + (size_t)d];
-                }
-                if (do_meta) {
-                    tg_meta[(size_t)i * (size_t)n_groups + (size_t)d] =
-                        meta_u32[s_idx * (size_t)n_groups + (size_t)d];
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-            for (int i = 0; i < acc_len; ++i) {
-                const int dst_p = p.start_pos + i;
-                const int d_slot = p.is_sliding ? (dst_p % p.kv_cap) : dst_p;
-                const size_t d_idx = head_slot_base + (size_t)d_slot;
-                if (do_word) {
-                    buf[d_idx * (size_t)n_words + (size_t)d] =
-                        tg_u32[(size_t)i * (size_t)n_words + (size_t)d];
-                }
-                if (do_meta) {
-                    meta_u32[d_idx * (size_t)n_groups + (size_t)d] =
-                        tg_meta[(size_t)i * (size_t)n_groups + (size_t)d];
-                }
-            }
+            g4_compact_plane_tpl((device uint *)data_raw, meta_u32, tg_u32, tg_meta,
+                acc_path, head_slot_base, n_words, n_groups, p.start_pos, p.kv_cap, p.is_sliding, acc_len, d, int(d) < n_words, int(d) < n_groups, d);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

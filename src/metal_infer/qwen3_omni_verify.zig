@@ -526,7 +526,6 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
         ml.sw_down = wrapOmniQ4(dev, ld.sw_down, exp_res);
     }
 
-    const vocab_u: usize = @intCast(desc.vocab_size);
     eng.b_h = vc.allocPrivate(dev, OMNI_MAX_BATCH * 2048 * 2, &res);
     eng.b_normed = vc.allocPrivate(dev, OMNI_MAX_BATCH * 2048 * 2, &res);
     eng.b_qkv = vc.allocPrivate(dev, OMNI_MAX_BATCH * 5120 * 2, &res);
@@ -535,7 +534,7 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.b_top_idx = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * @sizeOf(u32), &res);
     eng.b_top_w = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * @sizeOf(f32), &res);
     eng.b_moe_mid = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * 768 * 2, &res);
-    eng.b_logits = vc.allocShared(dev, OMNI_MAX_BATCH * vocab_u * 2, &res);
+    // b_logits allocates lazily via vc.ensureLazyBuf when raw logits or fallback argmax runs.
     eng.b_batch_toks = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(u32), &res);
     eng.b_batch_pos = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(i32), &res);
     eng.b_batch_kv_start = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(i32), &res);
@@ -606,6 +605,27 @@ pub export fn qwen3_omni_native_destroy(eng_opt: ?*Qwen3OmniNativeEngine) callco
     std.heap.c_allocator.destroy(eng);
 }
 
+fn ensureThinkerLogits(eng: *ThinkerImpl) ?*anyopaque {
+    return vc.ensureLazyBuf(eng.dev.?, &eng.b_logits, OMNI_MAX_BATCH * @as(usize, @intCast(eng.vocab_size)) * 2, false, eng.rset);
+}
+
+fn encodeThinkerBatchMoe(
+    eng: *const ThinkerImpl,
+    ce: vc.CmdEncoder,
+    ml: *const OmniLayerMetal,
+    bh: ?*anyopaque,
+    bnorm: ?*anyopaque,
+    bti: ?*anyopaque,
+    btw: ?*anyopaque,
+    bmm: ?*anyopaque,
+    B: u32,
+    eps: f32,
+) void {
+    ce.runTg(eng.p_rmsnorm_router_q4_topk8_batch, .{ bh, ml.post_ln, bnorm, &ml.router, bti, btw, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
+    ce.runTg(eng.p_moe_gu_swiglu_q4_batch, .{ bnorm, bti, &ml.sw_gate_up, bmm }, .{ 96, 8, B }, .{ 128, 1, 1 });
+    ce.runTg(eng.p_moe_down_combine_q4_batch, .{ bmm, bti, btw, &ml.sw_down, bh }, .{ 256, B, 1 }, .{ 128, 1, 1 });
+}
+
 fn omniDecodeStepImpl(
     eng: *ThinkerImpl,
     token_id: u32,
@@ -628,23 +648,14 @@ fn omniDecodeStepImpl(
     defer mtl.dmlx_mtl_release(enc);
 
     var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
 
-    ec.setPso(enc, eng.p_embed_q4);
-    vc.ecSetQ4(enc, &ec, &eng.embed_tokens, 0);
-    ec.setBuf(enc, eng.b_h, 0, 3);
-    ec.setBytes(enc, &token_id, @sizeOf(u32), 4);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+    ce.runTg(eng.p_embed_q4, .{ &eng.embed_tokens, eng.b_h, token_id }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
 
     const u_pos: u32 = @intCast(pos);
     const kv_len: u32 = @intCast(pos + 1);
     const eps: f32 = eng.rms_norm_eps;
     const rope_theta: f32 = eng.rope_theta;
-    const k2048: u32 = 2048;
-    const k4096: u32 = 4096;
-    const n5120: u32 = 5120;
-    const n2048: u32 = 2048;
-    const add0: u32 = 0;
-    const add1: u32 = 1;
 
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |i| {
@@ -654,222 +665,48 @@ fn omniDecodeStepImpl(
         const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
         const kv_cap: u32 = @intCast(kv.kv_cap);
 
-        ec.setPso(enc, eng.p_rmsnorm);
-        ec.setBuf(enc, eng.b_h, 0, 0);
-        ec.setBuf(enc, ml.input_ln.buf, ml.input_ln.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
-
-        ec.setPso(enc, eng.p_q4_gemv);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        vc.ecSetQ4(enc, &ec, &ml.qkv_proj, 1);
-        ec.setBuf(enc, eng.b_qkv, 0, 4);
-        ec.setBytes(enc, &k2048, @sizeOf(u32), 5);
-        ec.setBytes(enc, &n5120, @sizeOf(u32), 6);
-        ec.setBytes(enc, &add0, @sizeOf(u32), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 640, 1, 1, 128, 1, 1);
+        ce.runTg(eng.p_rmsnorm, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_q4_gemv, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, @as(u32, 2048), @as(u32, 5120), @as(u32, 0) }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
 
         if (!bypass_q8 and eng.kv_q8.enabled and pos < eng.kv_q8.kv_cap) {
             const q8_cap: u32 = @intCast(eng.kv_q8.kv_cap);
             const q8l = &eng.kv_q8.layers[i];
-            _ = eng.kv_q8.syncLayer(
-                enc,
-                &ec,
-                i,
-                k_sl,
-                v_sl,
-                k_sl,
-                v_sl,
-                kv.k_slab_ptr,
-                null,
-                kv_cap,
-                0,
-                kv_cap,
-                pos,
-                kv.state_epoch,
-                sync_prefill_kv != 0,
-            );
+            _ = eng.kv_q8.syncLayer(enc, &ec, i, k_sl, v_sl, k_sl, v_sl, kv.k_slab_ptr, null, kv_cap, 0, kv_cap, pos, kv.state_epoch, sync_prefill_kv != 0);
             q8l.synced_len = pos + 1;
 
-            ec.setPso(enc, eng.p_qk_norm_rope_kvwrite_q8);
-            ec.setBuf(enc, eng.b_qkv, 0, 0);
-            ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
-            ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
-            ec.setBuf(enc, eng.b_q_rope, 0, 3);
-            ec.setBuf(enc, q8l.kv.k_data, 0, 4);
-            ec.setBuf(enc, q8l.kv.k_meta, 0, 5);
-            ec.setBuf(enc, q8l.kv.v_data, 0, 6);
-            ec.setBuf(enc, q8l.kv.v_meta, 0, 7);
-            ec.setBytes(enc, &u_pos, @sizeOf(u32), 8);
-            ec.setBytes(enc, &q8_cap, @sizeOf(u32), 9);
-            ec.setBytes(enc, &rope_theta, @sizeOf(f32), 10);
-            ec.setBytes(enc, &eps, @sizeOf(f32), 11);
-            ec.setBytes(enc, &rope_pos, @sizeOf(i32), 12);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 36, 1, 1, 128, 1, 1);
+            ce.runTg(eng.p_qk_norm_rope_kvwrite_q8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, u_pos, q8_cap, rope_theta, eps, rope_pos }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
-            if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_q8(
-                eng.gqa_decode,
-                enc,
-                eng.b_q_rope,
-                0,
-                q8l.kv.k_data,
-                0,
-                q8l.kv.k_meta,
-                0,
-                q8l.kv.v_data,
-                0,
-                q8l.kv.v_meta,
-                0,
-                eng.b_attn_out,
-                0,
-                32,
-                4,
-                128,
-                kv_len,
-                q8_cap,
-                0.08838834764831845,
-            ) == 0) {
-                ec.reset();
+            if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_q8(eng.gqa_decode, enc, eng.b_q_rope, 0, q8l.kv.k_data, 0, q8l.kv.k_meta, 0, q8l.kv.v_data, 0, q8l.kv.v_meta, 0, eng.b_attn_out, 0, 32, 4, 128, kv_len, q8_cap, 0.08838834764831845) == 0) {
+                ce.reset();
             } else {
-                ec.setPso(enc, eng.p_gqa_decode_attn_q8);
-                ec.setBuf(enc, eng.b_q_rope, 0, 0);
-                ec.setBuf(enc, q8l.kv.k_data, 0, 1);
-                ec.setBuf(enc, q8l.kv.k_meta, 0, 2);
-                ec.setBuf(enc, q8l.kv.v_data, 0, 3);
-                ec.setBuf(enc, q8l.kv.v_meta, 0, 4);
-                ec.setBuf(enc, eng.b_attn_out, 0, 5);
-                ec.setBytes(enc, &kv_len, @sizeOf(u32), 6);
-                ec.setBytes(enc, &q8_cap, @sizeOf(u32), 7);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, 1, 1, 128, 1, 1);
+                ce.runTg(eng.p_gqa_decode_attn_q8, .{ eng.b_q_rope, q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, eng.b_attn_out, kv_len, q8_cap }, .{ 32, 1, 1 }, .{ 128, 1, 1 });
             }
         } else {
-            ec.setPso(enc, eng.p_qk_norm_rope_kvwrite);
-            ec.setBuf(enc, eng.b_qkv, 0, 0);
-            ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
-            ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
-            ec.setBuf(enc, eng.b_q_rope, 0, 3);
-            ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
-            ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
-            ec.setBytes(enc, &u_pos, @sizeOf(u32), 6);
-            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 7);
-            ec.setBytes(enc, &rope_theta, @sizeOf(f32), 8);
-            ec.setBytes(enc, &eps, @sizeOf(f32), 9);
-            ec.setBytes(enc, &rope_pos, @sizeOf(i32), 10);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 36, 1, 1, 128, 1, 1);
+            ce.runTg(eng.p_qk_norm_rope_kvwrite, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, u_pos, kv_cap, rope_theta, eps, rope_pos }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
-            if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_bf16(
-                eng.gqa_decode,
-                enc,
-                eng.b_q_rope,
-                0,
-                k_sl.buf,
-                k_sl.offset,
-                v_sl.buf,
-                v_sl.offset,
-                eng.b_attn_out,
-                0,
-                32,
-                4,
-                128,
-                kv_len,
-                kv_cap,
-                0.08838834764831845,
-            ) == 0) {
-                ec.reset();
+            if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_bf16(eng.gqa_decode, enc, eng.b_q_rope, 0, k_sl.buf, k_sl.offset, v_sl.buf, v_sl.offset, eng.b_attn_out, 0, 32, 4, 128, kv_len, kv_cap, 0.08838834764831845) == 0) {
+                ce.reset();
             } else {
-                ec.setPso(enc, eng.p_gqa_decode_attn);
-                ec.setBuf(enc, eng.b_q_rope, 0, 0);
-                ec.setBuf(enc, k_sl.buf, k_sl.offset, 1);
-                ec.setBuf(enc, v_sl.buf, v_sl.offset, 2);
-                ec.setBuf(enc, eng.b_attn_out, 0, 3);
-                ec.setBytes(enc, &kv_len, @sizeOf(u32), 4);
-                ec.setBytes(enc, &kv_cap, @sizeOf(u32), 5);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, 1, 1, 128, 1, 1);
+                ce.runTg(eng.p_gqa_decode_attn, .{ eng.b_q_rope, k_sl, v_sl, eng.b_attn_out, kv_len, kv_cap }, .{ 32, 1, 1 }, .{ 128, 1, 1 });
             }
         }
 
-        ec.setPso(enc, eng.p_q4_gemv);
-        ec.setBuf(enc, eng.b_attn_out, 0, 0);
-        vc.ecSetQ4(enc, &ec, &ml.o_proj, 1);
-        ec.setBuf(enc, eng.b_h, 0, 4);
-        ec.setBytes(enc, &k4096, @sizeOf(u32), 5);
-        ec.setBytes(enc, &n2048, @sizeOf(u32), 6);
-        ec.setBytes(enc, &add1, @sizeOf(u32), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_rmsnorm_router_q4_topk8);
-        ec.setBuf(enc, eng.b_h, 0, 0);
-        ec.setBuf(enc, ml.post_ln.buf, ml.post_ln.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        vc.ecSetQ4(enc, &ec, &ml.router, 3);
-        ec.setBuf(enc, eng.b_top_idx, 0, 6);
-        ec.setBuf(enc, eng.b_top_w, 0, 7);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 8);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
-
-        ec.setPso(enc, eng.p_moe_gu_swiglu_q4);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        ec.setBuf(enc, eng.b_top_idx, 0, 1);
-        vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 2);
-        ec.setBuf(enc, eng.b_moe_mid, 0, 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 96, 8, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_moe_down_combine_q4);
-        ec.setBuf(enc, eng.b_moe_mid, 0, 0);
-        ec.setBuf(enc, eng.b_top_idx, 0, 1);
-        ec.setBuf(enc, eng.b_top_w, 0, 2);
-        vc.ecSetQ4(enc, &ec, &ml.sw_down, 3);
-        ec.setBuf(enc, eng.b_h, 0, 6);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, 1, 1, 128, 1, 1);
+        ce.runTg(eng.p_q4_gemv, .{ eng.b_attn_out, &ml.o_proj, eng.b_h, @as(u32, 4096), @as(u32, 2048), @as(u32, 1) }, .{ 256, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_rmsnorm_router_q4_topk8, .{ eng.b_h, ml.post_ln, eng.b_normed, &ml.router, eng.b_top_idx, eng.b_top_w, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_moe_gu_swiglu_q4, .{ eng.b_normed, eng.b_top_idx, &ml.sw_gate_up, eng.b_moe_mid }, .{ 96, 8, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_moe_down_combine_q4, .{ eng.b_moe_mid, eng.b_top_idx, eng.b_top_w, &ml.sw_down, eng.b_h }, .{ 256, 1, 1 }, .{ 128, 1, 1 });
     }
 
-    ec.setPso(enc, eng.p_rmsnorm);
-    ec.setBuf(enc, eng.b_h, 0, 0);
-    ec.setBuf(enc, eng.final_norm.buf, eng.final_norm.offset, 1);
-    ec.setBuf(enc, eng.b_normed, 0, 2);
-    ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+    ce.runTg(eng.p_rmsnorm, .{ eng.b_h, eng.final_norm, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
 
     const n_vocab: u32 = @intCast(eng.vocab_size);
-    if (out_token_id != null and out_logits_bf16 == null and eng.lmhead != null and
-        lmhead_mod.dmlx_lmhead_encode_argmax_q4_g64(
-            eng.lmhead,
-            enc,
-            0,
-            eng.b_normed,
-            0,
-            1,
-            1,
-            eng.lm_head.w.buf,
-            eng.lm_head.w.offset,
-            eng.lm_head.scales.buf,
-            eng.lm_head.scales.offset,
-            eng.lm_head.biases.buf,
-            eng.lm_head.biases.offset,
-            eng.b_argmax_tok,
-            0,
-            1,
-            2048,
-            eng.vocab_size,
-        ) == 0)
+    if (out_token_id != null and out_logits_bf16 == null and
+        lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc, false, eng.b_normed, 0, true, true, &eng.lm_head, eng.b_argmax_tok, 0, 1, 2048, eng.vocab_size))
     {} else {
-        const vocab_tgs: u32 = (n_vocab + 7) / 8;
-        ec.setPso(enc, eng.p_q4_gemv);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        vc.ecSetQ4(enc, &ec, &eng.lm_head, 1);
-        ec.setBuf(enc, eng.b_logits, 0, 4);
-        ec.setBytes(enc, &k2048, @sizeOf(u32), 5);
-        ec.setBytes(enc, &n_vocab, @sizeOf(u32), 6);
-        ec.setBytes(enc, &add0, @sizeOf(u32), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, vocab_tgs, 1, 1, 128, 1, 1);
-
+        const logits_buf = ensureThinkerLogits(eng) orelse return -4;
+        ce.runTg(eng.p_q4_gemv, .{ eng.b_normed, &eng.lm_head, logits_buf, @as(u32, 2048), n_vocab, @as(u32, 0) }, .{ (n_vocab + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
         if (out_token_id != null and eng.p_argmax_bf16 != null) {
-            ec.setPso(enc, eng.p_argmax_bf16);
-            ec.setBuf(enc, eng.b_logits, 0, 0);
-            ec.setBuf(enc, eng.b_argmax_tok, 0, 1);
-            ec.setBytes(enc, &n_vocab, @sizeOf(u32), 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+            ce.runTg(eng.p_argmax_bf16, .{ logits_buf, eng.b_argmax_tok, n_vocab }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         }
     }
 
@@ -1019,12 +856,9 @@ pub export fn qwen3_omni_native_decode_batch(
     defer mtl.dmlx_mtl_release(enc);
 
     var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
 
-    ec.setPso(enc, eng.p_embed_q4_batch);
-    vc.ecSetQ4(enc, &ec, &eng.embed_tokens, 0);
-    ec.setBuf(enc, eng.b_h, 0, 3);
-    ec.setBuf(enc, eng.b_batch_toks, 0, 4);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+    ce.runTg(eng.p_embed_q4_batch, .{ &eng.embed_tokens, eng.b_h, eng.b_batch_toks }, .{ 1, B, 1 }, .{ 256, 1, 1 });
 
     const eps: f32 = eng.rms_norm_eps;
     const rope_theta: f32 = eng.rope_theta;
@@ -1041,6 +875,7 @@ pub export fn qwen3_omni_native_decode_batch(
         if (wp > max_write_pos) max_write_pos = wp;
     }
     const use_batch_q8 = ensureOmniBatchQ8(eng, B, max_write_pos + 1);
+    const logits_buf = ensureThinkerLogits(eng) orelse return -4;
 
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |i| {
@@ -1050,164 +885,35 @@ pub export fn qwen3_omni_native_decode_batch(
         const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
         const kv_cap: u32 = @intCast(kv.kv_cap);
 
-        ec.setPso(enc, eng.p_rmsnorm_batch);
-        ec.setBuf(enc, eng.b_h, 0, 0);
-        ec.setBuf(enc, ml.input_ln.buf, ml.input_ln.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+        ce.runTg(eng.p_rmsnorm_batch, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
 
         if (B >= 16 and eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0) {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
-                eng.prefill_gemm,
-                enc,
-                eng.b_normed,
-                0,
-                ml.qkv_proj.w.buf,
-                ml.qkv_proj.w.offset,
-                ml.qkv_proj.scales.buf,
-                ml.qkv_proj.scales.offset,
-                ml.qkv_proj.biases.buf,
-                ml.qkv_proj.biases.offset,
-                eng.b_qkv,
-                0,
-                B,
-                5120,
-                2048,
-                0,
-            );
-            ec.reset();
+            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc, eng.b_normed, 0, ml.qkv_proj.w.buf, ml.qkv_proj.w.offset, ml.qkv_proj.scales.buf, ml.qkv_proj.scales.offset, ml.qkv_proj.biases.buf, ml.qkv_proj.biases.offset, eng.b_qkv, 0, B, 5120, 2048, 0);
+            ce.reset();
         } else {
-            ec.setPso(enc, eng.p_q4_gemv_batch);
-            ec.setBuf(enc, eng.b_normed, 0, 0);
-            vc.ecSetQ4(enc, &ec, &ml.qkv_proj, 1);
-            ec.setBuf(enc, eng.b_qkv, 0, 4);
-            ec.setBytes(enc, &qkv_prm, @sizeOf(@TypeOf(qkv_prm)), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 640, 1, 1, 128, 1, 1);
+            ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, qkv_prm }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
         }
 
         if (use_batch_q8) {
             const caps = [2]u32{ kv_cap, eng.kv_q8_bcap };
-            if ((sync_prefill_kv != 0 or eng.kv_q8_blast_k[i] != kv.k_slab_ptr or eng.kv_q8_blast_b[i] != B) and
-                max_write_pos > 0)
-            {
-                ec.setPso(enc, eng.p_bf16_to_q8_batch);
-                ec.setBuf(enc, k_sl.buf, k_sl.offset, 0);
-                ec.setBuf(enc, v_sl.buf, v_sl.offset, 1);
-                ec.setBuf(enc, eng.kv_q8_bk[i], 0, 2);
-                ec.setBuf(enc, eng.kv_q8_bks[i], 0, 3);
-                ec.setBuf(enc, eng.kv_q8_bv[i], 0, 4);
-                ec.setBuf(enc, eng.kv_q8_bvs[i], 0, 5);
-                ec.setBuf(enc, eng.b_batch_pos, 0, 6);
-                ec.setBuf(enc, eng.b_batch_kv_start, 0, 7);
-                ec.setBytes(enc, &caps, @sizeOf(@TypeOf(caps)), 8);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc, 4, max_write_pos, B, 128, 1, 1);
+            if ((sync_prefill_kv != 0 or eng.kv_q8_blast_k[i] != kv.k_slab_ptr or eng.kv_q8_blast_b[i] != B) and max_write_pos > 0) {
+                ce.runTg(eng.p_bf16_to_q8_batch, .{ k_sl, v_sl, eng.kv_q8_bk[i], eng.kv_q8_bks[i], eng.kv_q8_bv[i], eng.kv_q8_bvs[i], eng.b_batch_pos, eng.b_batch_kv_start, caps }, .{ 4, max_write_pos, B }, .{ 128, 1, 1 });
             }
             eng.kv_q8_blast_k[i] = kv.k_slab_ptr;
             eng.kv_q8_blast_b[i] = B;
-
-            ec.setPso(enc, eng.p_qk_norm_rope_kvwrite_batch_q8);
-            ec.setBuf(enc, eng.b_qkv, 0, 0);
-            ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
-            ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
-            ec.setBuf(enc, eng.b_q_rope, 0, 3);
-            ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
-            ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
-            ec.setBuf(enc, eng.kv_q8_bk[i], 0, 6);
-            ec.setBuf(enc, eng.kv_q8_bks[i], 0, 7);
-            ec.setBuf(enc, eng.kv_q8_bv[i], 0, 8);
-            ec.setBuf(enc, eng.kv_q8_bvs[i], 0, 9);
-            ec.setBuf(enc, eng.b_batch_pos, 0, 10);
-            ec.setBuf(enc, eng.b_batch_rope, 0, 11);
-            ec.setBytes(enc, &caps, @sizeOf(@TypeOf(caps)), 12);
-            ec.setBytes(enc, &rope_theta, @sizeOf(f32), 13);
-            ec.setBytes(enc, &eps, @sizeOf(f32), 14);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 36, B, 1, 128, 1, 1);
-
-            ec.setPso(enc, eng.p_gqa_decode_attn_batch_q8);
-            ec.setBuf(enc, eng.b_q_rope, 0, 0);
-            ec.setBuf(enc, eng.kv_q8_bk[i], 0, 1);
-            ec.setBuf(enc, eng.kv_q8_bks[i], 0, 2);
-            ec.setBuf(enc, eng.kv_q8_bv[i], 0, 3);
-            ec.setBuf(enc, eng.kv_q8_bvs[i], 0, 4);
-            ec.setBuf(enc, eng.b_attn_out, 0, 5);
-            ec.setBuf(enc, eng.b_batch_pos, 0, 6);
-            ec.setBuf(enc, eng.b_batch_kv_start, 0, 7);
-            ec.setBytes(enc, &eng.kv_q8_bcap, @sizeOf(u32), 8);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, B, 1, 128, 1, 1);
+            ce.runTg(eng.p_qk_norm_rope_kvwrite_batch_q8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.kv_q8_bk[i], eng.kv_q8_bks[i], eng.kv_q8_bv[i], eng.kv_q8_bvs[i], eng.b_batch_pos, eng.b_batch_rope, caps, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+            ce.runTg(eng.p_gqa_decode_attn_batch_q8, .{ eng.b_q_rope, eng.kv_q8_bk[i], eng.kv_q8_bks[i], eng.kv_q8_bv[i], eng.kv_q8_bvs[i], eng.b_attn_out, eng.b_batch_pos, eng.b_batch_kv_start, eng.kv_q8_bcap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
         } else {
-            ec.setPso(enc, eng.p_qk_norm_rope_kvwrite_batch);
-            ec.setBuf(enc, eng.b_qkv, 0, 0);
-            ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
-            ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
-            ec.setBuf(enc, eng.b_q_rope, 0, 3);
-            ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
-            ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
-            ec.setBuf(enc, eng.b_batch_pos, 0, 6);
-            ec.setBuf(enc, eng.b_batch_rope, 0, 7);
-            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 8);
-            ec.setBytes(enc, &rope_theta, @sizeOf(f32), 9);
-            ec.setBytes(enc, &eps, @sizeOf(f32), 10);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 36, B, 1, 128, 1, 1);
-
-            ec.setPso(enc, eng.p_gqa_decode_attn_batch);
-            ec.setBuf(enc, eng.b_q_rope, 0, 0);
-            ec.setBuf(enc, k_sl.buf, k_sl.offset, 1);
-            ec.setBuf(enc, v_sl.buf, v_sl.offset, 2);
-            ec.setBuf(enc, eng.b_attn_out, 0, 3);
-            ec.setBuf(enc, eng.b_batch_pos, 0, 4);
-            ec.setBuf(enc, eng.b_batch_kv_start, 0, 5);
-            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 6);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, B, 1, 128, 1, 1);
+            ce.runTg(eng.p_qk_norm_rope_kvwrite_batch, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.b_batch_pos, eng.b_batch_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+            ce.runTg(eng.p_gqa_decode_attn_batch, .{ eng.b_q_rope, k_sl, v_sl, eng.b_attn_out, eng.b_batch_pos, eng.b_batch_kv_start, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
         }
 
-        ec.setPso(enc, eng.p_q4_gemv_batch);
-        ec.setBuf(enc, eng.b_attn_out, 0, 0);
-        vc.ecSetQ4(enc, &ec, &ml.o_proj, 1);
-        ec.setBuf(enc, eng.b_h, 0, 4);
-        ec.setBytes(enc, &o_prm, @sizeOf(@TypeOf(o_prm)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_rmsnorm_router_q4_topk8_batch);
-        ec.setBuf(enc, eng.b_h, 0, 0);
-        ec.setBuf(enc, ml.post_ln.buf, ml.post_ln.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        vc.ecSetQ4(enc, &ec, &ml.router, 3);
-        ec.setBuf(enc, eng.b_top_idx, 0, 6);
-        ec.setBuf(enc, eng.b_top_w, 0, 7);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 8);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
-
-        ec.setPso(enc, eng.p_moe_gu_swiglu_q4_batch);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        ec.setBuf(enc, eng.b_top_idx, 0, 1);
-        vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 2);
-        ec.setBuf(enc, eng.b_moe_mid, 0, 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 96, 8, B, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_moe_down_combine_q4_batch);
-        ec.setBuf(enc, eng.b_moe_mid, 0, 0);
-        ec.setBuf(enc, eng.b_top_idx, 0, 1);
-        ec.setBuf(enc, eng.b_top_w, 0, 2);
-        vc.ecSetQ4(enc, &ec, &ml.sw_down, 3);
-        ec.setBuf(enc, eng.b_h, 0, 6);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, B, 1, 128, 1, 1);
+        ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_attn_out, &ml.o_proj, eng.b_h, o_prm }, .{ 256, 1, 1 }, .{ 128, 1, 1 });
+        encodeThinkerBatchMoe(eng, ce, ml, eng.b_h, eng.b_normed, eng.b_top_idx, eng.b_top_w, eng.b_moe_mid, B, eps);
     }
 
-    ec.setPso(enc, eng.p_rmsnorm_batch);
-    ec.setBuf(enc, eng.b_h, 0, 0);
-    ec.setBuf(enc, eng.final_norm.buf, eng.final_norm.offset, 1);
-    ec.setBuf(enc, eng.b_normed, 0, 2);
-    ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
-
-    const vocab_tgs: u32 = (@as(u32, @intCast(eng.vocab_size)) + 7) / 8;
-    ec.setPso(enc, eng.p_q4_gemv_batch);
-    ec.setBuf(enc, eng.b_normed, 0, 0);
-    vc.ecSetQ4(enc, &ec, &eng.lm_head, 1);
-    ec.setBuf(enc, eng.b_logits, 0, 4);
-    ec.setBytes(enc, &lm_prm, @sizeOf(@TypeOf(lm_prm)), 5);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, vocab_tgs, 1, 1, 128, 1, 1);
+    ce.runTg(eng.p_rmsnorm_batch, .{ eng.b_h, eng.final_norm, eng.b_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
+    ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &eng.lm_head, logits_buf, lm_prm }, .{ (@as(u32, @intCast(eng.vocab_size)) + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
 
     mtl.dmlx_mtl_enc_end(enc);
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_decode_batch");
@@ -1358,19 +1064,12 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     defer mtl.dmlx_mtl_release(enc);
 
     var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
     const copy_count4: u32 = B * 512;
     if (is_embeds) {
-        ec.setPso(enc, eng.p_copy_bf16);
-        ec.setBuf(enc, eng.pf_io_shared, 0, 0);
-        ec.setBuf(enc, eng.pf_h, 0, 1);
-        ec.setBytes(enc, &copy_count4, @sizeOf(u32), 2);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, (copy_count4 + 255) / 256, 1, 1, 256, 1, 1);
+        ce.runTg(eng.p_copy_bf16, .{ eng.pf_io_shared, eng.pf_h, copy_count4 }, .{ (copy_count4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
     } else {
-        ec.setPso(enc, eng.p_embed_q4_batch);
-        vc.ecSetQ4(enc, &ec, &eng.embed_tokens, 0);
-        ec.setBuf(enc, eng.pf_h, 0, 3);
-        ec.setBuf(enc, eng.pf_toks, 0, 4);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+        ce.runTg(eng.p_embed_q4_batch, .{ &eng.embed_tokens, eng.pf_h, eng.pf_toks }, .{ 1, B, 1 }, .{ 256, 1, 1 });
     }
 
     const b_tiles: u32 = (B + 7) / 8;
@@ -1392,45 +1091,20 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
         const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
         const kv_cap: u32 = @intCast(kv.kv_cap);
 
-        ec.setPso(enc, eng.p_rmsnorm_batch);
-        ec.setBuf(enc, eng.pf_h, 0, 0);
-        ec.setBuf(enc, ml.input_ln.buf, ml.input_ln.offset, 1);
-        ec.setBuf(enc, eng.pf_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+        ce.runTg(eng.p_rmsnorm_batch, .{ eng.pf_h, ml.input_ln, eng.pf_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
 
         if (use_gemm64) {
             _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc, eng.pf_normed, 0, ml.qkv_proj.w.buf, ml.qkv_proj.w.offset, ml.qkv_proj.scales.buf, ml.qkv_proj.scales.offset, ml.qkv_proj.biases.buf, ml.qkv_proj.biases.offset, eng.pf_qkv, 0, B, 5120, 2048, 0);
-            ec.reset();
+            ce.reset();
         } else {
-            ec.setPso(enc, eng.p_q4_gemv_batch);
-            ec.setBuf(enc, eng.pf_normed, 0, 0);
-            vc.ecSetQ4(enc, &ec, &ml.qkv_proj, 1);
-            ec.setBuf(enc, eng.pf_qkv, 0, 4);
-            ec.setBytes(enc, &qkv_prm, @sizeOf(@TypeOf(qkv_prm)), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 640, b_tiles, 1, 128, 1, 1);
+            ce.runTg(eng.p_q4_gemv_batch, .{ eng.pf_normed, &ml.qkv_proj, eng.pf_qkv, qkv_prm }, .{ 640, b_tiles, 1 }, .{ 128, 1, 1 });
         }
 
-        ec.setPso(enc, if (use_mrope) eng.p_qk_norm_rope_kvwrite_mrope else eng.p_qk_norm_rope_kvwrite_causal);
-        ec.setBuf(enc, eng.pf_qkv, 0, 0);
-        ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
-        ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
-        ec.setBuf(enc, eng.pf_q_rope, 0, 3);
-        ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
-        ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
-        ec.setBuf(enc, eng.pf_pos, 0, 6);
         if (use_mrope) {
-            ec.setBuf(enc, eng.pf_mrope_cos, 0, 7);
-            ec.setBuf(enc, eng.pf_mrope_sin, 0, 8);
-            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 9);
-            ec.setBytes(enc, &eps, @sizeOf(f32), 10);
+            ce.runTg(eng.p_qk_norm_rope_kvwrite_mrope, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_mrope_cos, eng.pf_mrope_sin, kv_cap, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
         } else {
-            ec.setBuf(enc, eng.pf_rope, 0, 7);
-            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 8);
-            ec.setBytes(enc, &rope_theta, @sizeOf(f32), 9);
-            ec.setBytes(enc, &eps, @sizeOf(f32), 10);
+            ce.runTg(eng.p_qk_norm_rope_kvwrite_causal, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
         }
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 36, B, 1, 128, 1, 1);
 
         if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
 
@@ -1455,96 +1129,27 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                 mtl.dmlx_mtl_enc_end(enc);
                 return -1;
             }
-            ec.reset();
+            ce.reset();
         } else {
-            ec.setPso(enc, eng.p_gqa_causal_attn);
-            ec.setBuf(enc, eng.pf_q_rope, 0, 0);
-            ec.setBuf(enc, k_sl.buf, k_sl.offset, 1);
-            ec.setBuf(enc, v_sl.buf, v_sl.offset, 2);
-            ec.setBuf(enc, eng.pf_attn_out, 0, 3);
-            ec.setBuf(enc, eng.pf_pos, 0, 4);
-            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, B, 1, 128, 1, 1);
+            ce.runTg(eng.p_gqa_causal_attn, .{ eng.pf_q_rope, k_sl, v_sl, eng.pf_attn_out, eng.pf_pos, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
         }
 
         if (use_gemm64 and eng.p_add_bf16_inplace != null) {
             _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc, eng.pf_attn_out, 0, ml.o_proj.w.buf, ml.o_proj.w.offset, ml.o_proj.scales.buf, ml.o_proj.scales.offset, ml.o_proj.biases.buf, ml.o_proj.biases.offset, eng.pf_normed, 0, B, 2048, 4096, 0);
-            ec.reset();
-            ec.setPso(enc, eng.p_add_bf16_inplace);
-            ec.setBuf(enc, eng.pf_h, 0, 0);
-            ec.setBuf(enc, eng.pf_normed, 0, 1);
-            ec.setBytes(enc, &copy_count4, @sizeOf(u32), 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, (copy_count4 + 255) / 256, 1, 1, 256, 1, 1);
+            ce.reset();
+            ce.runTg(eng.p_add_bf16_inplace, .{ eng.pf_h, eng.pf_normed, copy_count4 }, .{ (copy_count4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
         } else {
-            ec.setPso(enc, eng.p_q4_gemv_batch);
-            ec.setBuf(enc, eng.pf_attn_out, 0, 0);
-            vc.ecSetQ4(enc, &ec, &ml.o_proj, 1);
-            ec.setBuf(enc, eng.pf_h, 0, 4);
-            ec.setBytes(enc, &o_prm, @sizeOf(@TypeOf(o_prm)), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, b_tiles, 1, 128, 1, 1);
+            ce.runTg(eng.p_q4_gemv_batch, .{ eng.pf_attn_out, &ml.o_proj, eng.pf_h, o_prm }, .{ 256, b_tiles, 1 }, .{ 128, 1, 1 });
         }
 
-        ec.setPso(enc, eng.p_rmsnorm_router_q4_topk8_batch);
-        ec.setBuf(enc, eng.pf_h, 0, 0);
-        ec.setBuf(enc, ml.post_ln.buf, ml.post_ln.offset, 1);
-        ec.setBuf(enc, eng.pf_normed, 0, 2);
-        vc.ecSetQ4(enc, &ec, &ml.router, 3);
-        ec.setBuf(enc, eng.pf_top_idx, 0, 6);
-        ec.setBuf(enc, eng.pf_top_w, 0, 7);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 8);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
-
         if (use_moe_mma) {
-            ec.setPso(enc, eng.p_moe_pack_prefill);
-            ec.setBuf(enc, eng.pf_top_idx, 0, 0);
-            ec.setBuf(enc, eng.pf_work_exp, 0, 1);
-            ec.setBuf(enc, eng.pf_work_off, 0, 2);
-            ec.setBuf(enc, eng.pf_work_cnt, 0, 3);
-            ec.setBuf(enc, eng.pf_pairs, 0, 4);
-            ec.setBuf(enc, eng.pf_indirect, 0, 5);
-            ec.setBytes(enc, &B, @sizeOf(u32), 6);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
-
-            ec.setPso(enc, eng.p_moe_gu_swiglu_prefill);
-            ec.setBuf(enc, eng.pf_normed, 0, 0);
-            ec.setBuf(enc, eng.pf_work_exp, 0, 1);
-            ec.setBuf(enc, eng.pf_work_off, 0, 2);
-            ec.setBuf(enc, eng.pf_work_cnt, 0, 3);
-            ec.setBuf(enc, eng.pf_pairs, 0, 4);
-            vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 5);
-            ec.setBuf(enc, eng.pf_moe_mid, 0, 8);
-            mtl.dmlx_mtl_enc_dispatch_indirect(enc, eng.pf_indirect, 0, 128, 1, 1);
-
-            ec.setPso(enc, eng.p_moe_down_prefill);
-            ec.setBuf(enc, eng.pf_moe_mid, 0, 0);
-            ec.setBuf(enc, eng.pf_work_exp, 0, 1);
-            ec.setBuf(enc, eng.pf_work_off, 0, 2);
-            ec.setBuf(enc, eng.pf_work_cnt, 0, 3);
-            ec.setBuf(enc, eng.pf_pairs, 0, 4);
-            vc.ecSetQ4(enc, &ec, &ml.sw_down, 5);
-            ec.setBuf(enc, eng.pf_moe_pair_out, 0, 8);
-            mtl.dmlx_mtl_enc_dispatch_indirect(enc, eng.pf_indirect, 3 * @sizeOf(u32), 128, 1, 1);
-
-            ec.setPso(enc, eng.p_moe_reduce_add_prefill);
-            ec.setBuf(enc, eng.pf_moe_pair_out, 0, 0);
-            ec.setBuf(enc, eng.pf_top_w, 0, 1);
-            ec.setBuf(enc, eng.pf_h, 0, 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, B, 1, 256, 1, 1);
+            ce.runTg(eng.p_rmsnorm_router_q4_topk8_batch, .{ eng.pf_h, ml.post_ln, eng.pf_normed, &ml.router, eng.pf_top_idx, eng.pf_top_w, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
+            ce.runTg(eng.p_moe_pack_prefill, .{ eng.pf_top_idx, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, eng.pf_indirect, B }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            ce.runIndirect(eng.p_moe_gu_swiglu_prefill, .{ eng.pf_normed, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, &ml.sw_gate_up, eng.pf_moe_mid }, eng.pf_indirect, 0, .{ 128, 1, 1 });
+            ce.runIndirect(eng.p_moe_down_prefill, .{ eng.pf_moe_mid, eng.pf_work_exp, eng.pf_work_off, eng.pf_work_cnt, eng.pf_pairs, &ml.sw_down, eng.pf_moe_pair_out }, eng.pf_indirect, 3 * @sizeOf(u32), .{ 128, 1, 1 });
+            ce.runTg(eng.p_moe_reduce_add_prefill, .{ eng.pf_moe_pair_out, eng.pf_top_w, eng.pf_h }, .{ 2, B, 1 }, .{ 256, 1, 1 });
         } else {
-            ec.setPso(enc, eng.p_moe_gu_swiglu_q4_batch);
-            ec.setBuf(enc, eng.pf_normed, 0, 0);
-            ec.setBuf(enc, eng.pf_top_idx, 0, 1);
-            vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 2);
-            ec.setBuf(enc, eng.pf_moe_mid, 0, 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 96, 8, B, 128, 1, 1);
-
-            ec.setPso(enc, eng.p_moe_down_combine_q4_batch);
-            ec.setBuf(enc, eng.pf_moe_mid, 0, 0);
-            ec.setBuf(enc, eng.pf_top_idx, 0, 1);
-            ec.setBuf(enc, eng.pf_top_w, 0, 2);
-            vc.ecSetQ4(enc, &ec, &ml.sw_down, 3);
-            ec.setBuf(enc, eng.pf_h, 0, 6);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, B, 1, 128, 1, 1);
+            encodeThinkerBatchMoe(eng, ce, ml, eng.pf_h, eng.pf_normed, eng.pf_top_idx, eng.pf_top_w, eng.pf_moe_mid, B, eps);
         }
 
         if (i < 3 and n_spans > 0) {
@@ -1552,62 +1157,31 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                 if (sp.embeds_bf16[i] == null or sp.len == 0) continue;
                 const byte_off: usize = @as(usize, sp.local_start) * 2048 * 2;
                 const ds_count4: u32 = sp.len * 512;
-                ec.setPso(enc, eng.p_add_bf16_inplace);
-                ec.setBuf(enc, eng.pf_h, byte_off, 0);
-                ec.setBuf(enc, eng.pf_ds_shared[i], byte_off, 1);
-                ec.setBytes(enc, &ds_count4, @sizeOf(u32), 2);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc, (ds_count4 + 255) / 256, 1, 1, 256, 1, 1);
+                ce.runTg(eng.p_add_bf16_inplace, .{ vc.bo(eng.pf_h, byte_off), vc.bo(eng.pf_ds_shared[i], byte_off), ds_count4 }, .{ (ds_count4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
             }
         }
         if (opts.tap_layer == @as(i32, @intCast(i))) {
-            ec.setPso(enc, eng.p_copy_bf16);
-            ec.setBuf(enc, eng.pf_h, 0, 0);
-            ec.setBuf(enc, eng.pf_io_shared, 0, 1);
-            ec.setBytes(enc, &copy_count4, @sizeOf(u32), 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, (copy_count4 + 255) / 256, 1, 1, 256, 1, 1);
+            ce.runTg(eng.p_copy_bf16, .{ eng.pf_h, eng.pf_io_shared, copy_count4 }, .{ (copy_count4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
         }
     }
 
     if (opts.compute_last_logits != 0) {
+        const logits_buf = ensureThinkerLogits(eng) orelse return -4;
         const all_rows = (!is_embeds and opts.compute_last_logits == 2);
         const last_h_off: usize = if (all_rows) 0 else @as(usize, B - 1) * 2048 * 2;
         const n_vocab: u32 = @intCast(eng.vocab_size);
         const vocab_tgs: u32 = (n_vocab + 7) / 8;
 
-        ec.setPso(enc, if (all_rows) eng.p_rmsnorm_batch else eng.p_rmsnorm);
-        ec.setBuf(enc, eng.pf_h, last_h_off, 0);
-        ec.setBuf(enc, eng.final_norm.buf, eng.final_norm.offset, 1);
-        ec.setBuf(enc, eng.pf_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, if (all_rows) B else 1, 1, 256, 1, 1);
+        ce.runTg(if (all_rows) eng.p_rmsnorm_batch else eng.p_rmsnorm, .{ vc.bo(eng.pf_h, last_h_off), eng.final_norm, eng.pf_normed, eps }, .{ 1, if (all_rows) B else 1, 1 }, .{ 256, 1, 1 });
 
         if (all_rows) {
-            const lm_prm = [4]u32{ 2048, n_vocab, 0, B };
-            ec.setPso(enc, eng.p_q4_gemv_batch);
-            ec.setBuf(enc, eng.pf_normed, 0, 0);
-            vc.ecSetQ4(enc, &ec, &eng.lm_head, 1);
-            ec.setBuf(enc, eng.b_logits, 0, 4);
-            ec.setBytes(enc, &lm_prm, @sizeOf(@TypeOf(lm_prm)), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, vocab_tgs, 1, 1, 128, 1, 1);
+            ce.runTg(eng.p_q4_gemv_batch, .{ eng.pf_normed, &eng.lm_head, logits_buf, [4]u32{ 2048, n_vocab, 0, B } }, .{ vocab_tgs, 1, 1 }, .{ 128, 1, 1 });
         } else {
-            const k2048: u32 = 2048;
-            const add0: u32 = 0;
-            ec.setPso(enc, eng.p_q4_gemv);
-            ec.setBuf(enc, eng.pf_normed, 0, 0);
-            vc.ecSetQ4(enc, &ec, &eng.lm_head, 1);
-            ec.setBuf(enc, eng.b_logits, 0, 4);
-            ec.setBytes(enc, &k2048, @sizeOf(u32), 5);
-            ec.setBytes(enc, &n_vocab, @sizeOf(u32), 6);
-            ec.setBytes(enc, &add0, @sizeOf(u32), 7);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, vocab_tgs, 1, 1, 128, 1, 1);
+            ce.runTg(eng.p_q4_gemv, .{ eng.pf_normed, &eng.lm_head, logits_buf, @as(u32, 2048), n_vocab, @as(u32, 0) }, .{ vocab_tgs, 1, 1 }, .{ 128, 1, 1 });
         }
 
         if (opts.out_last_token_id != null and eng.p_argmax_bf16 != null) {
-            ec.setPso(enc, eng.p_argmax_bf16);
-            ec.setBuf(enc, eng.b_logits, 0, 0);
-            ec.setBuf(enc, eng.b_argmax_tok, 0, 1);
-            ec.setBytes(enc, &n_vocab, @sizeOf(u32), 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, if (all_rows) B else 1, 1, 256, 1, 1);
+            ce.runTg(eng.p_argmax_bf16, .{ logits_buf, eng.b_argmax_tok, n_vocab }, .{ 1, if (all_rows) B else 1, 1 }, .{ 256, 1, 1 });
         }
     }
 
@@ -2002,17 +1576,12 @@ fn talkerForwardImpl(
     defer mtl.dmlx_mtl_release(enc);
 
     var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
     const b_tiles: u32 = (B + 7) / 8;
     const u_start: u32 = @intCast(start_pos);
     const kv_len_1: u32 = @intCast(start_pos + 1);
     const eps: f32 = eng.rms_norm_eps;
     const rope_theta: f32 = eng.rope_theta;
-    const k1024: u32 = 1024;
-    const k2048: u32 = 2048;
-    const n2560: u32 = 2560;
-    const n1024: u32 = 1024;
-    const add0: u32 = 0;
-    const add1: u32 = 1;
     const qkv_prm = [4]u32{ 1024, 2560, 0, B };
     const o_prm = [4]u32{ 2048, 1024, 1, B };
 
@@ -2024,139 +1593,34 @@ fn talkerForwardImpl(
         const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
         const kv_cap: u32 = @intCast(kv.kv_cap);
 
-        ec.setPso(enc, if (is_batch) eng.p_rmsnorm_batch else eng.p_rmsnorm);
-        ec.setBuf(enc, bh, 0, 0);
-        ec.setBuf(enc, ml.input_ln.buf, ml.input_ln.offset, 1);
-        ec.setBuf(enc, bnorm, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
-
+        ce.runTgB(if (is_batch) eng.p_rmsnorm_batch else eng.p_rmsnorm, .{ bh, ml.input_ln, bnorm, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
         if (is_batch) {
-            ec.setPso(enc, eng.p_q4_gemv_batch);
-            ec.setBuf(enc, bnorm, 0, 0);
-            vc.ecSetQ4(enc, &ec, &ml.qkv_proj, 1);
-            ec.setBuf(enc, bqkv, 0, 4);
-            ec.setBytes(enc, &qkv_prm, @sizeOf(@TypeOf(qkv_prm)), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 320, b_tiles, 1, 128, 1, 1);
+            ce.runTgB(eng.p_q4_gemv_batch, .{ bnorm, &ml.qkv_proj, bqkv, qkv_prm }, .{ 320, b_tiles, 1 }, .{ 128, 1, 1 });
         } else {
-            ec.setPso(enc, eng.p_q4_gemv);
-            ec.setBuf(enc, bnorm, 0, 0);
-            vc.ecSetQ4(enc, &ec, &ml.qkv_proj, 1);
-            ec.setBuf(enc, bqkv, 0, 4);
-            ec.setBytes(enc, &k1024, @sizeOf(u32), 5);
-            ec.setBytes(enc, &n2560, @sizeOf(u32), 6);
-            ec.setBytes(enc, &add0, @sizeOf(u32), 7);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 320, 1, 1, 128, 1, 1);
+            ce.runTgB(eng.p_q4_gemv, .{ bnorm, &ml.qkv_proj, bqkv, @as(u32, 1024), @as(u32, 2560), @as(u32, 0) }, .{ 320, 1, 1 }, .{ 128, 1, 1 });
         }
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        ec.setPso(enc, if (is_batch) eng.p_qk_norm_rope_kvwrite_causal else eng.p_qk_norm_rope_kvwrite);
-        ec.setBuf(enc, bqkv, 0, 0);
-        ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
-        ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
-        ec.setBuf(enc, bqr, 0, 3);
-        ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
-        ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
-        ec.setBytes(enc, &u_start, @sizeOf(u32), 6);
-        ec.setBytes(enc, &kv_cap, @sizeOf(u32), 7);
-        ec.setBytes(enc, &rope_theta, @sizeOf(f32), 8);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 9);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, B, 1, 128, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
+        ce.runTgB(if (is_batch) eng.p_qk_norm_rope_kvwrite_causal else eng.p_qk_norm_rope_kvwrite, .{ bqkv, ml.q_norm, ml.k_norm, bqr, k_sl, v_sl, u_start, kv_cap, rope_theta, eps }, .{ 18, B, 1 }, .{ 128, 1, 1 });
 
         if (!compute_last and i + 1 == nl) break;
 
-        ec.setPso(enc, if (is_batch) eng.p_gqa_causal_attn else eng.p_gqa_decode_attn);
-        ec.setBuf(enc, bqr, 0, 0);
-        ec.setBuf(enc, k_sl.buf, k_sl.offset, 1);
-        ec.setBuf(enc, v_sl.buf, v_sl.offset, 2);
-        ec.setBuf(enc, bao, 0, 3);
-        ec.setBytes(enc, if (is_batch) &u_start else &kv_len_1, @sizeOf(u32), 4);
-        ec.setBytes(enc, &kv_cap, @sizeOf(u32), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 16, B, 1, 128, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
-
+        ce.runTgB(if (is_batch) eng.p_gqa_causal_attn else eng.p_gqa_decode_attn, .{ bqr, k_sl, v_sl, bao, if (is_batch) u_start else kv_len_1, kv_cap }, .{ 16, B, 1 }, .{ 128, 1, 1 });
         if (is_batch) {
-            ec.setPso(enc, eng.p_q4_gemv_batch);
-            ec.setBuf(enc, bao, 0, 0);
-            vc.ecSetQ4(enc, &ec, &ml.o_proj, 1);
-            ec.setBuf(enc, bh, 0, 4);
-            ec.setBytes(enc, &o_prm, @sizeOf(@TypeOf(o_prm)), 5);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, b_tiles, 1, 128, 1, 1);
+            ce.runTgB(eng.p_q4_gemv_batch, .{ bao, &ml.o_proj, bh, o_prm }, .{ 128, b_tiles, 1 }, .{ 128, 1, 1 });
         } else {
-            ec.setPso(enc, eng.p_q4_gemv);
-            ec.setBuf(enc, bao, 0, 0);
-            vc.ecSetQ4(enc, &ec, &ml.o_proj, 1);
-            ec.setBuf(enc, bh, 0, 4);
-            ec.setBytes(enc, &k2048, @sizeOf(u32), 5);
-            ec.setBytes(enc, &n1024, @sizeOf(u32), 6);
-            ec.setBytes(enc, &add1, @sizeOf(u32), 7);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, 1, 1, 128, 1, 1);
+            ce.runTgB(eng.p_q4_gemv, .{ bao, &ml.o_proj, bh, @as(u32, 2048), @as(u32, 1024), @as(u32, 1) }, .{ 128, 1, 1 }, .{ 128, 1, 1 });
         }
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        ec.setPso(enc, if (is_batch) eng.p_rmsnorm_router_topk6_batch else eng.p_rmsnorm_router_topk6);
-        ec.setBuf(enc, bh, 0, 0);
-        ec.setBuf(enc, ml.post_ln.buf, ml.post_ln.offset, 1);
-        ec.setBuf(enc, bnorm, 0, 2);
-        vc.ecSetQ4(enc, &ec, &ml.router, 3);
-        vc.ecSetQ4(enc, &ec, &ml.sh_expert_gate, 6);
-        ec.setBuf(enc, bti, 0, 9);
-        ec.setBuf(enc, btw, 0, 10);
-        ec.setBuf(enc, bsg, 0, 11);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 12);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
-
+        ce.runTgB(if (is_batch) eng.p_rmsnorm_router_topk6_batch else eng.p_rmsnorm_router_topk6, .{ bh, ml.post_ln, bnorm, &ml.router, &ml.sh_expert_gate, bti, btw, bsg, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
         // Routed experts & shared expert gate-up run concurrently.
-        ec.setPso(enc, if (is_batch) eng.p_moe_gu_swiglu_batch else eng.p_moe_gu_swiglu);
-        ec.setBuf(enc, bnorm, 0, 0);
-        ec.setBuf(enc, bti, 0, 1);
-        vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 2);
-        ec.setBuf(enc, bmm, 0, 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 48, 6, B, 128, 1, 1);
-
-        ec.setPso(enc, if (is_batch) eng.p_shared_gu_swiglu_batch else eng.p_shared_gu_swiglu);
-        ec.setBuf(enc, bnorm, 0, 0);
-        vc.ecSetQ4(enc, &ec, &ml.sh_gate_up, 1);
-        ec.setBuf(enc, bsm, 0, 4);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 96, B, 1, 128, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        ec.setPso(enc, if (is_batch) eng.p_moe_shared_down_batch else eng.p_moe_shared_down);
-        ec.setBuf(enc, bmm, 0, 0);
-        ec.setBuf(enc, bti, 0, 1);
-        ec.setBuf(enc, btw, 0, 2);
-        vc.ecSetQ4(enc, &ec, &ml.sw_down, 3);
-        ec.setBuf(enc, bsm, 0, 6);
-        ec.setBuf(enc, bsg, 0, 7);
-        vc.ecSetQ4(enc, &ec, &ml.sh_down, 8);
-        ec.setBuf(enc, bh, 0, 11);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, B, 1, 128, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
+        ce.runTg(if (is_batch) eng.p_moe_gu_swiglu_batch else eng.p_moe_gu_swiglu, .{ bnorm, bti, &ml.sw_gate_up, bmm }, .{ 48, 6, B }, .{ 128, 1, 1 });
+        ce.runTgB(if (is_batch) eng.p_shared_gu_swiglu_batch else eng.p_shared_gu_swiglu, .{ bnorm, &ml.sh_gate_up, bsm }, .{ 96, B, 1 }, .{ 128, 1, 1 });
+        ce.runTgB(if (is_batch) eng.p_moe_shared_down_batch else eng.p_moe_shared_down, .{ bmm, bti, btw, &ml.sw_down, bsm, bsg, &ml.sh_down, bh }, .{ 128, B, 1 }, .{ 128, 1, 1 });
     }
 
     if (compute_last) {
         const last_off: usize = @as(usize, B - 1) * 1024 * 2;
-        ec.setPso(enc, eng.p_rmsnorm);
-        ec.setBuf(enc, bh, last_off, 0);
-        ec.setBuf(enc, eng.final_norm.buf, eng.final_norm.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
-        mtl.dmlx_mtl_enc_barrier(enc);
-
+        ce.runTgB(eng.p_rmsnorm, .{ vc.bo(bh, last_off), eng.final_norm, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         const n_vocab: u32 = @intCast(eng.vocab_size);
-        const vocab_tgs: u32 = (n_vocab + 7) / 8;
-        ec.setPso(enc, eng.p_q4_gemv);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        vc.ecSetQ4(enc, &ec, &eng.codec_head, 1);
-        ec.setBuf(enc, eng.b_logits, 0, 4);
-        ec.setBytes(enc, &k1024, @sizeOf(u32), 5);
-        ec.setBytes(enc, &n_vocab, @sizeOf(u32), 6);
-        ec.setBytes(enc, &add0, @sizeOf(u32), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, vocab_tgs, 1, 1, 128, 1, 1);
+        ce.runTg(eng.p_q4_gemv, .{ eng.b_normed, &eng.codec_head, eng.b_logits, @as(u32, 1024), n_vocab, @as(u32, 0) }, .{ (n_vocab + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
     }
 
     mtl.dmlx_mtl_enc_end(enc);
@@ -2277,39 +1741,16 @@ pub export fn qwen3_omni_talker_native_project(
         defer mtl.dmlx_mtl_release(enc);
 
         var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
         const b_tiles: u32 = (B + 7) / 8;
 
-        const fc1_prm = [4]u32{ 2048, 2048, 0, B };
-        ec.setPso(enc, eng.p_q4_gemv_batch);
-        ec.setBuf(enc, eng.mlp_in, 0, 0);
-        vc.ecSetQ4(enc, &ec, &mlp.fc1, 1);
-        ec.setBuf(enc, eng.mlp_mid, 0, 4);
-        ec.setBytes(enc, &fc1_prm, @sizeOf(@TypeOf(fc1_prm)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, b_tiles, 1, 128, 1, 1);
-
+        ce.runTg(eng.p_q4_gemv_batch, .{ eng.mlp_in, &mlp.fc1, eng.mlp_mid, [4]u32{ 2048, 2048, 0, B } }, .{ 256, b_tiles, 1 }, .{ 128, 1, 1 });
         const has_b1: u32 = if (mlp.fc1_bias.buf != null) 1 else 0;
-        const act1_prm = [4]u32{ 2048, B, has_b1, 1 };
-        ec.setPso(enc, eng.p_bias_act_bf16);
-        ec.setBuf(enc, eng.mlp_mid, 0, 0);
-        ec.setBuf(enc, if (has_b1 != 0) mlp.fc1_bias.buf else eng.mlp_mid, if (has_b1 != 0) mlp.fc1_bias.offset else 0, 1);
-        ec.setBytes(enc, &act1_prm, @sizeOf(@TypeOf(act1_prm)), 2);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 8, B, 1, 256, 1, 1);
-
-        const fc2_prm = [4]u32{ 2048, 1024, 0, B };
-        ec.setPso(enc, eng.p_q4_gemv_batch);
-        ec.setBuf(enc, eng.mlp_mid, 0, 0);
-        vc.ecSetQ4(enc, &ec, &mlp.fc2, 1);
-        ec.setBuf(enc, eng.mlp_out, 0, 4);
-        ec.setBytes(enc, &fc2_prm, @sizeOf(@TypeOf(fc2_prm)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, b_tiles, 1, 128, 1, 1);
-
+        const b1_buf = if (has_b1 != 0) vc.bo(mlp.fc1_bias.buf, mlp.fc1_bias.offset) else vc.bo(eng.mlp_mid, 0);
+        ce.runTg(eng.p_bias_act_bf16, .{ eng.mlp_mid, b1_buf, [4]u32{ 2048, B, has_b1, 1 } }, .{ 8, B, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_q4_gemv_batch, .{ eng.mlp_mid, &mlp.fc2, eng.mlp_out, [4]u32{ 2048, 1024, 0, B } }, .{ 128, b_tiles, 1 }, .{ 128, 1, 1 });
         if (mlp.fc2_bias.buf != null) {
-            const act2_prm = [4]u32{ 1024, B, 1, 0 };
-            ec.setPso(enc, eng.p_bias_act_bf16);
-            ec.setBuf(enc, eng.mlp_out, 0, 0);
-            ec.setBuf(enc, mlp.fc2_bias.buf, mlp.fc2_bias.offset, 1);
-            ec.setBytes(enc, &act2_prm, @sizeOf(@TypeOf(act2_prm)), 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 4, B, 1, 256, 1, 1);
+            ce.runTg(eng.p_bias_act_bf16, .{ eng.mlp_out, mlp.fc2_bias, [4]u32{ 1024, B, 1, 0 } }, .{ 4, B, 1 }, .{ 256, 1, 1 });
         }
 
         mtl.dmlx_mtl_enc_end(enc);
@@ -2625,95 +2066,21 @@ fn encodeCodePredLayers(
     cur_h: ?*anyopaque,
     pos: u32,
 ) void {
+    const ce = vc.CmdEncoder.init(enc, ec);
     const eps: f32 = eng.rms_norm_eps;
     const rope_theta: f32 = eng.rope_theta;
     const kv_len: u32 = pos + 1;
-    const p_o = [3]u32{ 2048, 1024, 1 };
-    const p_down = [3]u32{ 3072, 1024, 1 };
 
     for (0..5) |i| {
         const ml = &eng.layers[i];
-
-        ec.setPso(enc, eng.p_rmsnorm);
-        ec.setBuf(enc, cur_h, 0, 0);
-        ec.setBuf(enc, ml.input_ln.buf, ml.input_ln.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
-
-        ec.setPso(enc, eng.p_q4_qkv_gemv);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        ec.setBuf(enc, ml.q_proj.w, 0, 1);
-        ec.setBuf(enc, ml.q_proj.scales, 0, 2);
-        ec.setBuf(enc, ml.q_proj.biases, 0, 3);
-        ec.setBuf(enc, ml.k_proj.w, 0, 4);
-        ec.setBuf(enc, ml.k_proj.scales, 0, 5);
-        ec.setBuf(enc, ml.k_proj.biases, 0, 6);
-        ec.setBuf(enc, ml.v_proj.w, 0, 7);
-        ec.setBuf(enc, ml.v_proj.scales, 0, 8);
-        ec.setBuf(enc, ml.v_proj.biases, 0, 9);
-        ec.setBuf(enc, eng.b_q, 0, 10);
-        ec.setBuf(enc, eng.b_k, 0, 11);
-        ec.setBuf(enc, eng.b_v, 0, 12);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 512, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_qk_norm_rope_kvwrite);
-        ec.setBuf(enc, eng.b_q, 0, 0);
-        ec.setBuf(enc, eng.b_k, 0, 1);
-        ec.setBuf(enc, eng.b_v, 0, 2);
-        ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 3);
-        ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 4);
-        ec.setBuf(enc, eng.b_q_rope, 0, 5);
-        ec.setBuf(enc, eng.kv_k[i], 0, 6);
-        ec.setBuf(enc, eng.kv_v[i], 0, 7);
-        ec.setBytes(enc, &pos, @sizeOf(u32), 8);
-        ec.setBytes(enc, &rope_theta, @sizeOf(f32), 9);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 10);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 24, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_gqa2_attn);
-        ec.setBuf(enc, eng.b_q_rope, 0, 0);
-        ec.setBuf(enc, eng.kv_k[i], 0, 1);
-        ec.setBuf(enc, eng.kv_v[i], 0, 2);
-        ec.setBuf(enc, eng.b_attn_out, 0, 3);
-        ec.setBytes(enc, &kv_len, @sizeOf(u32), 4);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 16, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_q4_gemv);
-        ec.setBuf(enc, eng.b_attn_out, 0, 0);
-        ec.setBuf(enc, ml.o_proj.w, 0, 1);
-        ec.setBuf(enc, ml.o_proj.scales, 0, 2);
-        ec.setBuf(enc, ml.o_proj.biases, 0, 3);
-        ec.setBuf(enc, cur_h, 0, 4);
-        ec.setBytes(enc, &p_o, @sizeOf(@TypeOf(p_o)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_rmsnorm);
-        ec.setBuf(enc, cur_h, 0, 0);
-        ec.setBuf(enc, ml.post_ln.buf, ml.post_ln.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
-
-        ec.setPso(enc, eng.p_q4_gate_up_swiglu);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        ec.setBuf(enc, ml.gate_proj.w, 0, 1);
-        ec.setBuf(enc, ml.gate_proj.scales, 0, 2);
-        ec.setBuf(enc, ml.gate_proj.biases, 0, 3);
-        ec.setBuf(enc, ml.up_proj.w, 0, 4);
-        ec.setBuf(enc, ml.up_proj.scales, 0, 5);
-        ec.setBuf(enc, ml.up_proj.biases, 0, 6);
-        ec.setBuf(enc, eng.b_mid, 0, 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 384, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_q4_gemv);
-        ec.setBuf(enc, eng.b_mid, 0, 0);
-        ec.setBuf(enc, ml.down_proj.w, 0, 1);
-        ec.setBuf(enc, ml.down_proj.scales, 0, 2);
-        ec.setBuf(enc, ml.down_proj.biases, 0, 3);
-        ec.setBuf(enc, cur_h, 0, 4);
-        ec.setBytes(enc, &p_down, @sizeOf(@TypeOf(p_down)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, 1, 1, 128, 1, 1);
+        ce.runTg(eng.p_rmsnorm, .{ cur_h, ml.input_ln, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_q4_qkv_gemv, .{ eng.b_normed, ml.q_proj.w, ml.q_proj.scales, ml.q_proj.biases, ml.k_proj.w, ml.k_proj.scales, ml.k_proj.biases, ml.v_proj.w, ml.v_proj.scales, ml.v_proj.biases, eng.b_q, eng.b_k, eng.b_v }, .{ 512, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_qk_norm_rope_kvwrite, .{ eng.b_q, eng.b_k, eng.b_v, ml.q_norm, ml.k_norm, eng.b_q_rope, eng.kv_k[i], eng.kv_v[i], pos, rope_theta, eps }, .{ 24, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_gqa2_attn, .{ eng.b_q_rope, eng.kv_k[i], eng.kv_v[i], eng.b_attn_out, kv_len }, .{ 16, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_q4_gemv, .{ eng.b_attn_out, ml.o_proj.w, ml.o_proj.scales, ml.o_proj.biases, cur_h, [3]u32{ 2048, 1024, 1 } }, .{ 128, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_rmsnorm, .{ cur_h, ml.post_ln, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_q4_gate_up_swiglu, .{ eng.b_normed, ml.gate_proj.w, ml.gate_proj.scales, ml.gate_proj.biases, ml.up_proj.w, ml.up_proj.scales, ml.up_proj.biases, eng.b_mid }, .{ 384, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_q4_gemv, .{ eng.b_mid, ml.down_proj.w, ml.down_proj.scales, ml.down_proj.biases, cur_h, [3]u32{ 3072, 1024, 1 } }, .{ 128, 1, 1 }, .{ 128, 1, 1 });
     }
 }
 
@@ -2742,49 +2109,21 @@ fn codepredFrameImpl(
     defer mtl.dmlx_mtl_release(enc);
 
     var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
 
     if (use_c0_q4) {
-        ec.setPso(enc, eng.p_embed_c0_q4);
-        vc.ecSetQ4(enc, &ec, &eng.talker_codec_emb, 0);
-        ec.setBuf(enc, eng.b_h, 0, 3);
-        ec.setBuf(enc, eng.b_sum_embed, 0, 4);
-        ec.setBytes(enc, &c0, @sizeOf(u32), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 128, 1, 1);
+        ce.runTg(eng.p_embed_c0_q4, .{ &eng.talker_codec_emb, eng.b_h, eng.b_sum_embed, c0 }, .{ 1, 1, 1 }, .{ 128, 1, 1 });
     }
 
     encodeCodePredLayers(enc, &ec, eng, eng.b_past, 0);
 
     const eps: f32 = eng.rms_norm_eps;
-    const p_head = [3]u32{ 1024, 2048, 0 };
-
     for (0..15) |g| {
         const gu: u32 = @intCast(g);
         encodeCodePredLayers(enc, &ec, eng, eng.b_h, gu + 1);
-
-        ec.setPso(enc, eng.p_rmsnorm);
-        ec.setBuf(enc, eng.b_h, 0, 0);
-        ec.setBuf(enc, eng.final_norm.buf, eng.final_norm.offset, 1);
-        ec.setBuf(enc, eng.b_normed, 0, 2);
-        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
-
-        ec.setPso(enc, eng.p_q4_gemv);
-        ec.setBuf(enc, eng.b_normed, 0, 0);
-        ec.setBuf(enc, eng.lm_heads[g].w, 0, 1);
-        ec.setBuf(enc, eng.lm_heads[g].scales, 0, 2);
-        ec.setBuf(enc, eng.lm_heads[g].biases, 0, 3);
-        ec.setBuf(enc, eng.b_logits, 0, 4);
-        ec.setBytes(enc, &p_head, @sizeOf(@TypeOf(p_head)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, 1, 1, 128, 1, 1);
-
-        ec.setPso(enc, eng.p_argmax_embed_accum);
-        ec.setBuf(enc, eng.b_logits, 0, 0);
-        ec.setBuf(enc, eng.codec_embeddings[g].buf, eng.codec_embeddings[g].offset, 1);
-        ec.setBuf(enc, eng.b_out_codes, 0, 2);
-        ec.setBuf(enc, eng.b_h, 0, 3);
-        ec.setBuf(enc, eng.b_sum_embed, 0, 4);
-        ec.setBytes(enc, &gu, @sizeOf(u32), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+        ce.runTg(eng.p_rmsnorm, .{ eng.b_h, eng.final_norm, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_q4_gemv, .{ eng.b_normed, eng.lm_heads[g].w, eng.lm_heads[g].scales, eng.lm_heads[g].biases, eng.b_logits, [3]u32{ 1024, 2048, 0 } }, .{ 256, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_argmax_embed_accum, .{ eng.b_logits, eng.codec_embeddings[g], eng.b_out_codes, eng.b_h, eng.b_sum_embed, gu }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
     }
 
     mtl.dmlx_mtl_enc_end(enc);

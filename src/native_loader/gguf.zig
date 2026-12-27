@@ -551,25 +551,29 @@ pub fn quantizeRowsF32ToMlxQ4G64(
 // GGML microblock dequantizers (exact llama.cpp/GGML bit layouts)
 // ------------------------------------------------------------------
 
-const kvalues_iq4nl = [16]i8{
-    -127, -104, -83, -65, -49, -35, -22, -10,
-    1,    13,   25,  38,  53,  69,  89,  113,
-};
+const kvalues_q4_0 = [16]f32{ -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7 };
+const kvalues_iq4nl = [16]f32{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+fn dequantNibble32(src: []const u8, dst: []f32, lut: *const [16]f32) void {
+    for (0..dst.len / 32) |b| {
+        const blk = src[b * 18 .. (b + 1) * 18];
+        const d = sf.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+        for (0..16) |i| {
+            const v = blk[2 + i];
+            dst[b * 32 + i] = d * lut[v & 0x0F];
+            dst[b * 32 + 16 + i] = d * lut[v >> 4];
+        }
+    }
+}
 
 pub fn dequantRowF32(ggml_type: GgmlType, src: []const u8, dst: []f32) void {
     switch (ggml_type) {
-        .F32 => {
-            @memcpy(std.mem.sliceAsBytes(dst), src);
+        .F32 => @memcpy(std.mem.sliceAsBytes(dst), src),
+        .F16 => for (dst, 0..) |*d, i| {
+            d.* = sf.f16ToF32(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
         },
-        .F16 => {
-            for (dst, 0..) |*d, i| {
-                d.* = sf.f16ToF32(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
-            }
-        },
-        .BF16 => {
-            for (dst, 0..) |*d, i| {
-                d.* = sf.bf16ToF32(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
-            }
+        .BF16 => for (dst, 0..) |*d, i| {
+            d.* = sf.bf16ToF32(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
         },
         .Q8_0 => dequantQ8_0(src, dst),
         .Q4_0 => dequantQ4_0(src, dst),
@@ -582,8 +586,7 @@ pub fn dequantRowF32(ggml_type: GgmlType, src: []const u8, dst: []f32) void {
 }
 
 pub fn dequantQ8_0(src: []const u8, dst: []f32) void {
-    const nb = dst.len / 32;
-    for (0..nb) |b| {
+    for (0..dst.len / 32) |b| {
         const blk = src[b * 34 .. (b + 1) * 34];
         const d = sf.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
         for (0..32) |i| {
@@ -594,31 +597,11 @@ pub fn dequantQ8_0(src: []const u8, dst: []f32) void {
 }
 
 pub fn dequantQ4_0(src: []const u8, dst: []f32) void {
-    const nb = dst.len / 32;
-    for (0..nb) |b| {
-        const blk = src[b * 18 .. (b + 1) * 18];
-        const d = sf.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
-        for (0..16) |i| {
-            const v = blk[2 + i];
-            const lo: i32 = @as(i32, v & 0x0F) - 8;
-            const hi: i32 = @as(i32, v >> 4) - 8;
-            dst[b * 32 + i] = d * @as(f32, @floatFromInt(lo));
-            dst[b * 32 + 16 + i] = d * @as(f32, @floatFromInt(hi));
-        }
-    }
+    dequantNibble32(src, dst, &kvalues_q4_0);
 }
 
 pub fn dequantIQ4_NL(src: []const u8, dst: []f32) void {
-    const nb = dst.len / 32;
-    for (0..nb) |b| {
-        const blk = src[b * 18 .. (b + 1) * 18];
-        const d = sf.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
-        for (0..16) |i| {
-            const v = blk[2 + i];
-            dst[b * 32 + i] = d * @as(f32, @floatFromInt(kvalues_iq4nl[v & 0x0F]));
-            dst[b * 32 + 16 + i] = d * @as(f32, @floatFromInt(kvalues_iq4nl[v >> 4]));
-        }
-    }
+    dequantNibble32(src, dst, &kvalues_iq4nl);
 }
 
 inline fn getScaleMinK4(j: usize, q: *const [12]u8) struct { sc: u8, m: u8 } {
@@ -748,16 +731,10 @@ fn alignUp(v: u64, alignment: u64) u64 {
 
 fn preadShard(pool: ?*sf.FdPool, shard_path: []const u8, dst: []u8, offset: u64) !void {
     if (pool) |p| {
-        const fd = try p.get(shard_path);
-        try sf.preadFullFd(fd, dst, offset);
+        try sf.preadFullFd(try p.get(shard_path), dst, offset);
         return;
     }
-    const path_z = try std.heap.c_allocator.dupeZ(u8, shard_path);
-    defer std.heap.c_allocator.free(path_z);
-    const fd = std.c.open(path_z.ptr, .{});
-    if (fd < 0) return error.FileOpenFailed;
-    defer _ = std.c.close(fd);
-    try sf.preadFullFd(fd, dst, offset);
+    try sf.preadFull(shard_path, dst, offset);
 }
 
 const FileCursor = struct {
@@ -816,30 +793,27 @@ const FileCursor = struct {
         return out;
     }
 
+    fn skipArray(self: *FileCursor) anyerror!u64 {
+        const elem_t = std.enums.fromInt(MetaValueType, try self.readInt(u32)) orelse return error.InvalidGgufMetaType;
+        const count = try self.readInt(u64);
+        switch (elem_t) {
+            .uint8, .int8, .bool_val => try self.skipBytes(count),
+            .uint16, .int16 => try self.skipBytes(count * 2),
+            .uint32, .int32, .float32 => try self.skipBytes(count * 4),
+            .uint64, .int64, .float64 => try self.skipBytes(count * 8),
+            .string, .array => for (0..count) |_| try self.skipMetaValue(elem_t),
+        }
+        return count;
+    }
+
     fn skipMetaValue(self: *FileCursor, vt: MetaValueType) anyerror!void {
         switch (vt) {
             .uint8, .int8, .bool_val => try self.skipBytes(1),
             .uint16, .int16 => try self.skipBytes(2),
             .uint32, .int32, .float32 => try self.skipBytes(4),
             .uint64, .int64, .float64 => try self.skipBytes(8),
-            .string => {
-                const len = try self.readInt(u64);
-                try self.skipBytes(len);
-            },
-            .array => {
-                const elem_u32 = try self.readInt(u32);
-                const elem_t = std.enums.fromInt(MetaValueType, elem_u32) orelse return error.InvalidGgufMetaType;
-                const count = try self.readInt(u64);
-                switch (elem_t) {
-                    .uint8, .int8, .bool_val => try self.skipBytes(count),
-                    .uint16, .int16 => try self.skipBytes(count * 2),
-                    .uint32, .int32, .float32 => try self.skipBytes(count * 4),
-                    .uint64, .int64, .float64 => try self.skipBytes(count * 8),
-                    .string, .array => {
-                        for (0..count) |_| try self.skipMetaValue(elem_t);
-                    },
-                }
-            },
+            .string => try self.skipBytes(try self.readInt(u64)),
+            .array => _ = try self.skipArray(),
         }
     }
 
@@ -857,21 +831,7 @@ const FileCursor = struct {
             .float64 => .{ .float = @as(f64, @bitCast(try self.readInt(u64))) },
             .bool_val => .{ .bool_val = (try self.readInt(u8)) != 0 },
             .string => .{ .string = try self.readString(allocator) },
-            .array => blk: {
-                const elem_u32 = try self.readInt(u32);
-                const elem_t = std.enums.fromInt(MetaValueType, elem_u32) orelse return error.InvalidGgufMetaType;
-                const count = try self.readInt(u64);
-                switch (elem_t) {
-                    .uint8, .int8, .bool_val => try self.skipBytes(count),
-                    .uint16, .int16 => try self.skipBytes(count * 2),
-                    .uint32, .int32, .float32 => try self.skipBytes(count * 4),
-                    .uint64, .int64, .float64 => try self.skipBytes(count * 8),
-                    .string, .array => {
-                        for (0..count) |_| try self.skipMetaValue(elem_t);
-                    },
-                }
-                break :blk .{ .array_len = @intCast(count) };
-            },
+            .array => .{ .array_len = @intCast(try self.skipArray()) },
         };
     }
 };

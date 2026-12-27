@@ -16,7 +16,8 @@
 /// Same intrusive-list pattern as RequestQueue (wait-free push via CAS,
 /// drain via atomic swap + reversal for FIFO).
 const std = @import("std");
-const RequestQueue = @import("request_queue.zig").RequestQueue;
+const rq_mod = @import("request_queue.zig");
+const RequestQueue = rq_mod.RequestQueue;
 
 const ul_compare_and_wait: u32 = 0x00000001;
 const ul_wake_all: u32 = 0x00000101;
@@ -46,56 +47,32 @@ pub const EmbedTask = struct {
     }
 };
 
+fn taskSelf(t: *EmbedTask) *EmbedTask {
+    return t;
+}
+
 pub const EmbedQueue = struct {
-    head: std.atomic.Value(?*EmbedTask),
+    list: rq_mod.MpscIntrusiveList(EmbedTask, *EmbedTask, taskSelf) = .{},
     /// Optional RequestQueue whose ulock wakes the idle engine thread on push.
     wake_target: ?*RequestQueue = null,
 
     pub fn init() EmbedQueue {
-        return .{ .head = std.atomic.Value(?*EmbedTask).init(null) };
+        return .{};
     }
 
     pub fn isEmpty(self: *const EmbedQueue) bool {
-        return self.head.load(.acquire) == null;
+        return self.list.isEmpty();
     }
 
-    /// Push a task (called from HTTP fiber, wait-free). The task must remain
-    /// valid until the engine marks it done.
+    /// Push a task (called from HTTP fiber, wait-free).
     pub fn push(self: *EmbedQueue, task: *EmbedTask) void {
-        var current_head = self.head.load(.monotonic);
-        while (true) {
-            task.next.store(current_head, .monotonic);
-            if (self.head.cmpxchgWeak(current_head, task, .release, .monotonic)) |updated| {
-                current_head = updated;
-            } else {
-                if (self.wake_target) |rq| rq.wake();
-                return;
-            }
-        }
+        self.list.push(task);
+        if (self.wake_target) |rq| rq.wake();
     }
 
-    /// Drain all pending tasks (called from the engine loop). Single
-    /// consumer, so no ABA. Caller owns the returned slice.
+    /// Drain all pending tasks in FIFO order. Caller owns the returned slice.
     pub fn drainAll(self: *EmbedQueue, allocator: std.mem.Allocator) ![]*EmbedTask {
-        const list_head = self.head.swap(null, .acquire);
-        if (list_head == null) {
-            return try allocator.alloc(*EmbedTask, 0);
-        }
-        var count: usize = 0;
-        var node: ?*EmbedTask = list_head;
-        while (node != null) {
-            count += 1;
-            node = node.?.next.load(.monotonic);
-        }
-        var result = try allocator.alloc(*EmbedTask, count);
-        var idx: usize = count;
-        node = list_head;
-        while (node) |n| {
-            idx -= 1;
-            result[idx] = n;
-            node = n.next.load(.monotonic);
-        }
-        return result;
+        return self.list.drainAll(allocator);
     }
 };
 

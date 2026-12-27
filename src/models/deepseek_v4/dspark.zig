@@ -13,6 +13,7 @@ const mhc = @import("../../metal_infer/mhc.zig");
 const mla_mod = @import("mla_attention.zig");
 const moe_mod = @import("moe_executor.zig");
 const streaming_mod = @import("../common/streaming_moe.zig");
+const nw = @import("../common/native_weights.zig");
 
 pub const DSPARK_N_LAYERS: usize = 3;
 pub const DSPARK_BLOCK_SIZE: usize = 5;
@@ -195,6 +196,16 @@ pub const DSparkEngine = struct {
     buf_main_hidden: []f32 = &.{},
     buf_main_x: []f32 = &.{},
     buf_draft_hidden: []f32 = &.{},
+    // Persistent per-step scratch buffers (zero heap allocations during drafting)
+    scratch_commit: []f32 = &.{},
+    scratch_attn_normed: []f32 = &.{},
+    scratch_attn_out: []f32 = &.{},
+    scratch_q_full: []f32 = &.{},
+    scratch_draft_kvs: []f32 = &.{},
+    scratch_o_concat: []f32 = &.{},
+    scratch_o_grouped: []f32 = &.{},
+    scratch_main_kvs: []f32 = &.{},
+    scratch_scores: []f32 = &.{},
 
     block_size: usize = DSPARK_BLOCK_SIZE,
     markov_rank: usize = DSPARK_MARKOV_RANK,
@@ -222,6 +233,15 @@ pub const DSparkEngine = struct {
         @memset(self.buf_main_x, 0.0);
         self.buf_draft_hidden = try allocator.alloc(f32, DSPARK_BLOCK_SIZE * MHC_MULT * DIM);
         @memset(self.buf_draft_hidden, 0.0);
+        self.scratch_commit = try allocator.alloc(f32, 4 * DIM);
+        self.scratch_attn_normed = try allocator.alloc(f32, DSPARK_BLOCK_SIZE * DIM);
+        self.scratch_attn_out = try allocator.alloc(f32, DSPARK_BLOCK_SIZE * DIM);
+        self.scratch_q_full = try allocator.alloc(f32, N_HEADS * HEAD_DIM);
+        self.scratch_draft_kvs = try allocator.alloc(f32, DSPARK_BLOCK_SIZE * KV_LORA_RANK);
+        self.scratch_o_concat = try allocator.alloc(f32, N_HEADS * HEAD_DIM);
+        self.scratch_o_grouped = try allocator.alloc(f32, O_GROUPS * O_LORA_RANK);
+        self.scratch_main_kvs = try allocator.alloc(f32, DSPARK_WINDOW_SIZE * KV_LORA_RANK);
+        self.scratch_scores = try allocator.alloc(f32, DSPARK_WINDOW_SIZE + DSPARK_BLOCK_SIZE);
 
         for (0..DSPARK_N_LAYERS) |l| {
             self.kv_cache[l].main_kv = try allocator.alloc(u16, DSPARK_WINDOW_SIZE * KV_LORA_RANK);
@@ -289,9 +309,15 @@ pub const DSparkEngine = struct {
     }
 
     pub fn deinit(self: *DSparkEngine) void {
-        if (self.buf_main_hidden.len > 0) self.allocator.free(self.buf_main_hidden);
-        if (self.buf_main_x.len > 0) self.allocator.free(self.buf_main_x);
-        if (self.buf_draft_hidden.len > 0) self.allocator.free(self.buf_draft_hidden);
+        inline for (.{
+            "buf_main_hidden",   "buf_main_x",          "buf_draft_hidden",
+            "scratch_commit",    "scratch_attn_normed", "scratch_attn_out",
+            "scratch_q_full",    "scratch_draft_kvs",   "scratch_o_concat",
+            "scratch_o_grouped", "scratch_main_kvs",    "scratch_scores",
+        }) |fname| {
+            const s = @field(self, fname);
+            if (s.len > 0) self.allocator.free(s);
+        }
         for (0..DSPARK_N_LAYERS) |l| {
             if (self.kv_cache[l].main_kv.len > 0) self.allocator.free(self.kv_cache[l].main_kv);
             if (self.expert_mmap[l]) |mp| {
@@ -389,10 +415,8 @@ pub const DSparkEngine = struct {
         }
         if (hidden3.len < 3 * n_batch * DIM) return error.InvalidCommitArgument;
 
-        const scratch = try self.allocator.alloc(f32, 4 * DIM);
-        defer self.allocator.free(scratch);
-        const mh = scratch[0 .. 3 * DIM];
-        const main_x = scratch[3 * DIM .. 4 * DIM];
+        const mh = self.scratch_commit[0 .. 3 * DIM];
+        const main_x = self.scratch_commit[3 * DIM .. 4 * DIM];
 
         var j: usize = 1;
         while (j <= n_accepted) : (j += 1) {
@@ -408,12 +432,12 @@ pub const DSparkEngine = struct {
     }
 
     fn attentionForwardLayer(
-        self: *const DSparkEngine,
+        self: *DSparkEngine,
         layer_idx: usize,
         normed_input: []const f32,
         attn_out: []f32,
         start_pos: usize,
-    ) !void {
+    ) void {
         const lw = &self.layers[layer_idx];
         const kvc = &self.kv_cache[layer_idx];
         const wq_a = lw.wq_a_f32 orelse {
@@ -428,14 +452,10 @@ pub const DSparkEngine = struct {
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HEAD_DIM)));
         const heads_per_group = N_HEADS / O_GROUPS;
 
-        const q_full = try self.allocator.alloc(f32, N_HEADS * HEAD_DIM);
-        defer self.allocator.free(q_full);
-        const draft_kvs = try self.allocator.alloc(f32, DSPARK_BLOCK_SIZE * KV_LORA_RANK);
-        defer self.allocator.free(draft_kvs);
-        const o_concat = try self.allocator.alloc(f32, N_HEADS * HEAD_DIM);
-        defer self.allocator.free(o_concat);
-        const o_grouped = try self.allocator.alloc(f32, O_GROUPS * O_LORA_RANK);
-        defer self.allocator.free(o_grouped);
+        const q_full = self.scratch_q_full;
+        const draft_kvs = self.scratch_draft_kvs;
+        const o_concat = self.scratch_o_concat;
+        const o_grouped = self.scratch_o_grouped;
 
         var q_lora: [Q_LORA_RANK]f32 = undefined;
         var q_normed: [Q_LORA_RANK]f32 = undefined;
@@ -450,15 +470,13 @@ pub const DSparkEngine = struct {
         }
 
         const main_len = kvc.main_len;
-        const main_kvs = try self.allocator.alloc(f32, main_len * KV_LORA_RANK);
-        defer self.allocator.free(main_kvs);
+        const main_kvs = self.scratch_main_kvs[0 .. main_len * KV_LORA_RANK];
         for (0..main_len * KV_LORA_RANK) |i| {
             const hf: f16 = @bitCast(kvc.main_kv[i]);
             main_kvs[i] = @floatCast(hf);
         }
 
-        const scores = try self.allocator.alloc(f32, main_len + DSPARK_BLOCK_SIZE);
-        defer self.allocator.free(scores);
+        const scores = self.scratch_scores[0 .. main_len + DSPARK_BLOCK_SIZE];
 
         for (0..DSPARK_BLOCK_SIZE) |k| {
             const x_k = normed_input[k * DIM ..][0..DIM];
@@ -539,10 +557,8 @@ pub const DSparkEngine = struct {
             for (0..MHC_MULT) |m| @memcpy(res_k[m * DIM ..][0..DIM], &emb_row);
         }
 
-        const attn_normed = try self.allocator.alloc(f32, self.block_size * DIM);
-        defer self.allocator.free(attn_normed);
-        const attn_out = try self.allocator.alloc(f32, self.block_size * DIM);
-        defer self.allocator.free(attn_out);
+        const attn_normed = self.scratch_attn_normed[0 .. self.block_size * DIM];
+        const attn_out = self.scratch_attn_out[0 .. self.block_size * DIM];
 
         var sublayer_in: [DIM]f32 = undefined;
         var new_res: [MHC_MULT * DIM]f32 = undefined;
@@ -560,7 +576,7 @@ pub const DSparkEngine = struct {
                 rmsNormCpu(&sublayer_in, lw.attn_norm, attn_normed[k * DIM ..][0..DIM]);
             }
 
-            try self.attentionForwardLayer(layer, attn_normed, attn_out, start_pos);
+            self.attentionForwardLayer(layer, attn_normed, attn_out, start_pos);
 
             for (0..self.block_size) |k| {
                 const res_k = self.buf_draft_hidden[k * MHC_MULT * DIM ..][0 .. MHC_MULT * DIM];
@@ -666,16 +682,7 @@ pub fn sampleMarkovBias(
         anchor_token_id < vocab_size;
     if (!valid_markov) {
         for (0..block_size) |k| {
-            const lk = draft_logits[k * vocab_size ..][0..vocab_size];
-            var best: usize = 0;
-            var best_val = lk[0];
-            for (1..vocab_size) |v| {
-                if (lk[v] > best_val) {
-                    best_val = lk[v];
-                    best = v;
-                }
-            }
-            draft_tokens[k] = @intCast(best);
+            draft_tokens[k] = nw.argmaxF32(draft_logits[k * vocab_size ..][0..vocab_size]);
         }
         return block_size;
     }
@@ -701,16 +708,9 @@ pub fn sampleMarkovBias(
             lk.ptr,
             1,
         );
-        var best: usize = 0;
-        var best_val = lk[0];
-        for (1..vocab_size) |v| {
-            if (lk[v] > best_val) {
-                best_val = lk[v];
-                best = v;
-            }
-        }
-        draft_tokens[k] = @intCast(best);
-        prev_token = best;
+        const best = nw.argmaxF32(lk);
+        draft_tokens[k] = best;
+        prev_token = @intCast(best);
     }
     return block_size;
 }

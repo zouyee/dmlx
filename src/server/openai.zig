@@ -17,7 +17,7 @@ const vision_prompt = @import("../vision_prompt.zig");
 const metrics_mod = @import("metrics.zig");
 const inkling_output = @import("inkling_output.zig");
 const structured_output = @import("structured_output.zig");
-const streaming_mod = @import("streaming.zig");
+const turn_mod = @import("turn.zig");
 const grammar = @import("../grammar/mod.zig");
 const jsonEscapeInto = utils_mod.jsonEscapeInto;
 
@@ -176,15 +176,7 @@ pub fn resolveToolChoice(req: *ChatCompletionRequest) !void {
 
 /// Build an OpenAI-style error body for a rejected chat request.
 pub fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, message: []const u8) ![]u8 {
-    var esc_msg = std.ArrayList(u8).empty;
-    defer esc_msg.deinit(allocator);
-    try jsonEscapeInto(&esc_msg, allocator, message);
-    var esc_code = std.ArrayList(u8).empty;
-    defer esc_code.deinit(allocator);
-    try jsonEscapeInto(&esc_code, allocator, code);
-    return std.fmt.allocPrint(allocator,
-        \\{{"error":{{"message":"{s}","type":"invalid_request_error","code":"{s}"}}}}
-    , .{ esc_msg.items, esc_code.items });
+    return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", code, message);
 }
 
 /// Validate sampling params and tool_choice support; on failure returns
@@ -393,6 +385,54 @@ pub fn resolveReasoningEffort(req: *const ChatCompletionRequest) !?[]const u8 {
     return chosen;
 }
 
+const ExtractedMessages = struct {
+    texts: [][]const u8,
+    img_counts: []usize,
+    images: std.ArrayList(generation_mod.VisionImage) = .empty,
+    decoded: std.ArrayList([]u8) = .empty,
+    effort: ?[]const u8,
+
+    fn extract(allocator: std.mem.Allocator, req: ChatCompletionRequest) !ExtractedMessages {
+        var images = std.ArrayList(generation_mod.VisionImage).empty;
+        errdefer images.deinit(allocator);
+        var decoded = std.ArrayList([]u8).empty;
+        errdefer {
+            for (decoded.items) |b| allocator.free(b);
+            decoded.deinit(allocator);
+        }
+        const texts = try allocator.alloc([]const u8, req.messages.len);
+        var n_texts: usize = 0;
+        errdefer {
+            for (texts[0..n_texts]) |t| allocator.free(t);
+            allocator.free(texts);
+        }
+        const img_counts = try allocator.alloc(usize, req.messages.len);
+        errdefer allocator.free(img_counts);
+        for (req.messages, 0..) |msg, i| {
+            const before = images.items.len;
+            texts[i] = try extractMessageContent(allocator, msg.content, &images, &decoded);
+            img_counts[i] = images.items.len - before;
+            n_texts += 1;
+        }
+        return .{
+            .texts = texts,
+            .img_counts = img_counts,
+            .images = images,
+            .decoded = decoded,
+            .effort = try resolveReasoningEffort(&req),
+        };
+    }
+
+    fn deinit(self: *ExtractedMessages, allocator: std.mem.Allocator) void {
+        for (self.texts) |t| allocator.free(t);
+        allocator.free(self.texts);
+        allocator.free(self.img_counts);
+        for (self.decoded.items) |b| allocator.free(b);
+        self.decoded.deinit(allocator);
+        self.images.deinit(allocator);
+    }
+};
+
 /// Build the chat-template prompt from OpenAI messages, handling both
 /// string content and array content parts. Image parts run through the
 /// model's VisionOps (preprocess + ViT tower) inline.
@@ -402,48 +442,24 @@ pub fn preparePrompt(
     req: ChatCompletionRequest,
     extra_system: ?[]const u8,
 ) !PreparedPrompt {
-    var images = std.ArrayList(generation_mod.VisionImage).empty;
-    defer images.deinit(allocator);
-    var decoded = std.ArrayList([]u8).empty;
-    defer {
-        for (decoded.items) |b| allocator.free(b);
-        decoded.deinit(allocator);
-    }
+    var ex = try ExtractedMessages.extract(allocator, req);
+    defer ex.deinit(allocator);
 
-    const texts = try allocator.alloc([]const u8, req.messages.len);
-    var n_texts: usize = 0;
-    defer {
-        for (texts[0..n_texts]) |t| allocator.free(t);
-        allocator.free(texts);
-    }
-    const img_counts = try allocator.alloc(usize, req.messages.len);
-    defer allocator.free(img_counts);
-    for (req.messages, 0..) |msg, i| {
-        const before = images.items.len;
-        texts[i] = try extractMessageContent(allocator, msg.content, &images, &decoded);
-        img_counts[i] = images.items.len - before;
-        n_texts += 1;
-    }
-
-    const effective_effort = try resolveReasoningEffort(&req);
-    if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, effective_effort, emptyThinkOverride(req));
+    if (ex.images.items.len == 0) {
+        const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, null, ex.effort, emptyThinkOverride(req));
         return .{ .tokens = tokens, .vision = null };
     }
 
     const vops = state.vtable.vision orelse return error.VisionNotSupported;
-    var proc = try vision_prompt.processImages(allocator, vops, state.vtable.ptr, images.items);
+    var proc = try vision_prompt.processImages(allocator, vops, state.vtable.ptr, ex.images.items);
     defer allocator.free(proc.blocks_text);
     errdefer proc.data.deinit(allocator);
 
-    // Keep each image in its OWN user message: prepending every block to the
-    // last user message (the old behavior) relocates the image on every turn,
-    // so an earlier turn's prompt is never a token prefix of the next one and
-    // the model-side prefix snapshot can never hit.
-    const inserts = try buildVisionInserts(allocator, req.messages.len, img_counts, proc.data.blocks, vops.block_format);
+    // Keep each image in its OWN user message so earlier turns remain an exact token prefix.
+    const inserts = try buildVisionInserts(allocator, req.messages.len, ex.img_counts, proc.data.blocks, vops.block_format);
     defer freeVisionInserts(allocator, inserts);
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, effective_effort, emptyThinkOverride(req));
+    const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, inserts, ex.effort, emptyThinkOverride(req));
     errdefer allocator.free(tokens);
     try vision_prompt.validatePadCount(tokens, vops.image_token_id, proc.n_pads);
     return .{ .tokens = tokens, .vision = proc.data };
@@ -454,10 +470,6 @@ fn gridPads(g: [3]i32) usize {
     return @as(usize, @intCast(g[0])) * @as(usize, @intCast(g[1])) * @as(usize, @intCast(g[2]));
 }
 
-/// Build the per-message vision block text: inserts[i] holds the blocks of
-/// the images that appeared in message i (empty slice when none), in
-/// in-message order. grids are the tower blocks for ALL images in the
-/// request, in appearance order.
 fn buildVisionInserts(
     allocator: std.mem.Allocator,
     n_messages: usize,
@@ -497,56 +509,24 @@ fn freeVisionInserts(allocator: std.mem.Allocator, inserts: []const []const u8) 
     allocator.free(inserts);
 }
 
-/// Per-message literal vision block text: inserts[i] is prepended to
-/// message i's text (empty slice = no images in that message).
-/// Token count for a chat request WITHOUT running generation: same chat
-/// template + tokenizer as preparePrompt, so the result equals the chat
-/// path's usage.prompt_tokens for the same messages.
-///
-/// Image semantics: image parts use the model's preprocessor but do NOT run
-/// its ViT tower. The generated block and placeholder count are identical to
-/// the generation prompt. A request with images on a model without vision ops
-/// returns error.VisionNotSupported.
+/// Token count for a chat request WITHOUT running generation or the ViT tower.
 pub fn countPromptTokens(
     allocator: std.mem.Allocator,
     state: *ServerState,
     req: ChatCompletionRequest,
     extra_system: ?[]const u8,
 ) !usize {
-    var images = std.ArrayList(generation_mod.VisionImage).empty;
-    defer images.deinit(allocator);
-    var decoded = std.ArrayList([]u8).empty;
-    defer {
-        for (decoded.items) |b| allocator.free(b);
-        decoded.deinit(allocator);
-    }
+    var ex = try ExtractedMessages.extract(allocator, req);
+    defer ex.deinit(allocator);
 
-    const texts = try allocator.alloc([]const u8, req.messages.len);
-    var n_texts: usize = 0;
-    defer {
-        for (texts[0..n_texts]) |t| allocator.free(t);
-        allocator.free(texts);
-    }
-    const img_counts = try allocator.alloc(usize, req.messages.len);
-    defer allocator.free(img_counts);
-    for (req.messages, 0..) |msg, i| {
-        const before = images.items.len;
-        texts[i] = try extractMessageContent(allocator, msg.content, &images, &decoded);
-        img_counts[i] = images.items.len - before;
-        n_texts += 1;
-    }
-
-    const effective_effort = try resolveReasoningEffort(&req);
-    if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, effective_effort, emptyThinkOverride(req));
+    if (ex.images.items.len == 0) {
+        const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, null, ex.effort, emptyThinkOverride(req));
         defer allocator.free(tokens);
         return tokens.len;
     }
 
-    // Preprocess-only pad counting (no tower forward — token count needs
-    // just the grid, and the tower would waste a GPU forward per image).
     const vops = state.vtable.vision orelse return error.VisionNotSupported;
-    try vision_prompt.validateImageBudget(images.items.len, 0);
+    try vision_prompt.validateImageBudget(ex.images.items.len, 0);
     var total_image_tokens: usize = 0;
     const inserts = try allocator.alloc([]const u8, req.messages.len);
     var n_inserts: usize = 0;
@@ -558,17 +538,17 @@ pub fn countPromptTokens(
     }
     var img_idx: usize = 0;
     for (0..req.messages.len) |i| {
-        if (img_counts[i] == 0) {
+        if (ex.img_counts[i] == 0) {
             inserts[i] = "";
             n_inserts += 1;
             continue;
         }
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(allocator);
-        for (0..img_counts[i]) |_| {
-            const info = try vops.inspectImage(state.vtable.ptr, images.items[img_idx]);
+        for (0..ex.img_counts[i]) |_| {
+            const info = try vops.inspectImage(state.vtable.ptr, ex.images.items[img_idx]);
             total_image_tokens = std.math.add(usize, total_image_tokens, info.n_pads) catch return error.ImageBudgetExceeded;
-            try vision_prompt.validateImageBudget(images.items.len, total_image_tokens);
+            try vision_prompt.validateImageBudget(ex.images.items.len, total_image_tokens);
             try vision_prompt.appendImageBlock(&buf, allocator, vops.block_format, info.n_pads);
             img_idx += 1;
         }
@@ -576,9 +556,33 @@ pub fn countPromptTokens(
         n_inserts += 1;
     }
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, effective_effort, emptyThinkOverride(req));
+    const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, inserts, ex.effort, emptyThinkOverride(req));
     defer allocator.free(tokens);
     return tokens.len;
+}
+
+fn parseToolCallArgs(
+    allocator: std.mem.Allocator,
+    fn_obj: std.json.ObjectMap,
+    parsed_args: *std.ArrayList(std.json.Parsed(std.json.Value)),
+    parse_numbers: bool,
+) !?std.json.Value {
+    const a = fn_obj.get("arguments") orelse return null;
+    switch (a) {
+        .string => |str| {
+            if (str.len == 0) return null;
+            if (std.json.parseFromSlice(std.json.Value, allocator, str, .{ .parse_numbers = parse_numbers })) |p| {
+                var p_mut = p;
+                parsed_args.append(allocator, p_mut) catch |err| {
+                    p_mut.deinit();
+                    return err;
+                };
+                return parsed_args.items[parsed_args.items.len - 1].value;
+            } else |_| return null;
+        },
+        .object => return a,
+        else => return null,
+    }
 }
 
 /// Apply the chat template to the extracted message texts (optionally with
@@ -642,23 +646,7 @@ fn tokenizeMessages(
                         if (fn_v != .object) continue;
                         const name_v = fn_v.object.get("name") orelse continue;
                         if (name_v != .string) continue;
-                        var args_val: ?std.json.Value = null;
-                        if (fn_v.object.get("arguments")) |a| switch (a) {
-                            .string => |str| {
-                                if (str.len > 0) {
-                                    if (std.json.parseFromSlice(std.json.Value, allocator, str, .{ .parse_numbers = false })) |p| {
-                                        var p_mut = p;
-                                        parsed_args.append(allocator, p_mut) catch |err| {
-                                            p_mut.deinit();
-                                            return err;
-                                        };
-                                        args_val = parsed_args.items[parsed_args.items.len - 1].value;
-                                    } else |_| {}
-                                }
-                            },
-                            .object => args_val = a,
-                            else => {},
-                        };
+                        const args_val = try parseToolCallArgs(allocator, fn_v.object, &parsed_args, false);
                         if (family == .gemma4) {
                             try tool_calling_mod.appendGemma4NativeCall(&buf, allocator, name_v.string, args_val);
                         } else {
@@ -695,25 +683,7 @@ fn tokenizeMessages(
                             if (fn_v != .object) continue;
                             const name_v = fn_v.object.get("name") orelse continue;
                             if (name_v != .string) continue;
-                            var args_val: ?std.json.Value = null;
-                            if (fn_v.object.get("arguments")) |a| {
-                                switch (a) {
-                                    .string => |s| {
-                                        if (s.len > 0) {
-                                            if (std.json.parseFromSlice(std.json.Value, allocator, s, .{})) |p| {
-                                                var p_mut = p;
-                                                parsed_args.append(allocator, p_mut) catch |err| {
-                                                    p_mut.deinit();
-                                                    return err;
-                                                };
-                                                args_val = parsed_args.items[parsed_args.items.len - 1].value;
-                                            } else |_| {}
-                                        }
-                                    },
-                                    .object => args_val = a,
-                                    else => {},
-                                }
-                            }
+                            const args_val = try parseToolCallArgs(allocator, fn_v.object, &parsed_args, true);
                             try buf.appendSlice(allocator, "\n");
                             try tool_calling_mod.appendQwenNativeCall(&buf, allocator, name_v.string, args_val);
                         }
@@ -1078,29 +1048,14 @@ pub fn generateChatCompletionParsed(
         .vision = prepared.vision,
     };
 
-    const request_id = state.next_request_id.fetchAdd(1, .monotonic);
-    // On init failure `prepared`'s defer frees the vision payload.
-    const req_state = try engine.RequestState.init(allocator, request_id, request_config);
-    var req_submitted = false;
-    defer {
-        if (req_submitted) req_state.waitEngineDone(io);
-        req_state.deinit();
-    }
-    // Vision ownership has moved into the RequestState.
-    prepared.vision = null;
-
-    _ = state.active_requests.fetchAdd(1, .monotonic);
-    defer _ = state.active_requests.fetchSub(1, .monotonic);
-    var watch_future = if (connection) |conn| try io.concurrent(streaming_mod.watchDisconnect, .{ io, conn, req_state }) else null;
-    defer if (watch_future) |*f| f.cancel(io);
+    var turn: turn_mod.EngineTurn = undefined;
+    try turn.start(allocator, io, state, request_config, &prepared.vision, connection);
+    defer turn.deinit();
 
     const t_queued = std.c.mach_absolute_time();
-    req_state.queued_time_ns = @intCast(t_queued);
+    turn.req_state.queued_time_ns = @intCast(t_queued);
     const prep_ms = @as(f64, @floatFromInt(t_queued - t_entry)) * 125.0 / 3_000_000.0;
-    var node = engine.QueueNode.init(req_state);
-    state.request_queue.push(&node);
-    req_submitted = true;
-    std.log.info("[HTTP] Request {d} submitted to queue (prepare={d:.1}ms)", .{ request_id, prep_ms });
+    std.log.info("[HTTP] Request {d} submitted to queue (prepare={d:.1}ms)", .{ turn.req_state.id, prep_ms });
 
     // Wait for the engine to deliver the complete response.
     var all_text = std.ArrayList(u8).empty;
@@ -1118,7 +1073,7 @@ pub fn generateChatCompletionParsed(
     var wait_call_count: usize = 0;
     while (true) {
         wait_call_count += 1;
-        const event = req_state.completion.waitForToken(io) catch break;
+        const event = turn.waitToken() catch break;
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             if (e.token_text.len > 0) {
@@ -1126,20 +1081,14 @@ pub fn generateChatCompletionParsed(
                 if (live_structured) |*sp| {
                     try sp.feed(e.token_text);
                     if (!e.is_final and sp.shouldStop()) {
-                        streaming_mod.abortStream(io, req_state, allocator);
+                        turn.abort();
                         finish_reason = "stop";
                         break;
                     }
                 }
             }
             if (e.is_final) {
-                if (e.finish_reason) |fr| {
-                    finish_reason = switch (fr) {
-                        .stop => "stop",
-                        .length => "length",
-                        .error_ => "stop", // error detail is surfaced via hasError below
-                    };
-                }
+                finish_reason = turn_mod.mapFinishReason(e.finish_reason, .openai);
                 break;
             }
         } else {
@@ -1151,22 +1100,13 @@ pub fn generateChatCompletionParsed(
     const wait_ms = @as(f64, @floatFromInt(t_wait_end - t_wait_start)) * 125.0 / 3_000_000.0;
     std.log.info("[OpenAI] Token loop done, all_text.len={d}, wait={d:.1}ms calls={d}", .{ all_text.items.len, wait_ms, wait_call_count });
 
-    // Engine may still be finishing after the final event; wait so the
-    // token_count/error reads below and the deferred deinit are race-free.
-    req_state.waitEngineDone(io);
-
-    // Count consumed tokens on both success and generation-failure paths.
-    metrics_mod.global.addTokenCounts(@intCast(prompt_tokens.len), @intCast(req_state.token_count));
+    turn.waitDoneAndRecordMetrics();
+    const req_state = turn.req_state;
 
     // Check if the engine signaled an error.
     if (req_state.completion.hasError(io)) {
         const err_msg = req_state.completion.getError(io) orelse "Generation failed";
-        var esc_err = std.ArrayList(u8).empty;
-        defer esc_err.deinit(allocator);
-        try jsonEscapeInto(&esc_err, allocator, err_msg);
-        return try std.fmt.allocPrint(allocator,
-            \\{{"error":{{"message":"{s}","type":"server_error","code":"generation_failed"}}}}
-        , .{esc_err.items});
+        return utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg);
     }
 
     const final_text = all_text.items;
@@ -1202,12 +1142,7 @@ pub fn generateChatCompletionParsed(
     } else if (!isThinkingDisabled(state, req) and family == .qwen) {
         if (std.mem.indexOf(u8, final_text, "</think>")) |p| {
             reasoning = final_text[0..p];
-            var rest = final_text[p + "</think>".len ..];
-            if (std.mem.startsWith(u8, rest, "\n\n")) {
-                rest = rest[2..];
-            } else if (std.mem.startsWith(u8, rest, "\n")) {
-                rest = rest[1..];
-            }
+            const rest = structured_output.stripLeadingNewlines(final_text[p + "</think>".len ..]);
             content_text = rest;
             tool_text = rest;
         } else {
@@ -1335,62 +1270,35 @@ pub const InklingSplit = struct {
 // SSE streaming completion handler (using Generation API streamGenerate)
 // ------------------------------------------------------------------
 
+fn formatToolCallsImpl(allocator: std.mem.Allocator, calls: []const tool_calling_mod.ToolCall, comptime include_index: bool) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '[');
+    for (calls, 0..) |call, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.append(allocator, '{');
+        if (include_index) try out.print(allocator, "\"index\":{d},", .{i});
+        try out.appendSlice(allocator, "\"id\":\"");
+        try jsonEscapeInto(&out, allocator, call.id);
+        try out.appendSlice(allocator, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+        try jsonEscapeInto(&out, allocator, call.function.name);
+        try out.appendSlice(allocator, "\",\"arguments\":\"");
+        try jsonEscapeInto(&out, allocator, call.function.arguments);
+        try out.appendSlice(allocator, "\"}}");
+    }
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
+}
+
 /// Serialize parsed tool calls into the OpenAI `tool_calls` array shape.
-/// Per OpenAI convention, `function.arguments` is a JSON *string* containing
-/// the serialized argument object, so the raw argument JSON (and the id/name,
-/// which come from model output) must be escaped before embedding — otherwise
-/// arguments containing quotes/braces produce invalid response JSON.
 pub fn formatToolCallsJson(allocator: std.mem.Allocator, calls: []const tool_calling_mod.ToolCall) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "[");
-    for (calls, 0..) |call, i| {
-        if (i > 0) try out.appendSlice(allocator, ",");
-        var escaped_id = std.ArrayList(u8).empty;
-        defer escaped_id.deinit(allocator);
-        try jsonEscapeInto(&escaped_id, allocator, call.id);
-        var escaped_name = std.ArrayList(u8).empty;
-        defer escaped_name.deinit(allocator);
-        try jsonEscapeInto(&escaped_name, allocator, call.function.name);
-        var escaped_args = std.ArrayList(u8).empty;
-        defer escaped_args.deinit(allocator);
-        try jsonEscapeInto(&escaped_args, allocator, call.function.arguments);
-        try out.print(allocator,
-            \\{{"id":"{s}","type":"function","function":{{"name":"{s}","arguments":"{s}"}}}}
-        , .{ escaped_id.items, escaped_name.items, escaped_args.items });
-    }
-    try out.appendSlice(allocator, "]");
-    return out.toOwnedSlice(allocator);
+    return formatToolCallsImpl(allocator, calls, false);
 }
 
-/// Delta-shaped `tool_calls` for streaming chunks: same serialization as
-/// formatToolCallsJson plus the per-call "index" field OpenAI clients expect
-/// inside streaming deltas.
+/// Delta-shaped `tool_calls` for streaming chunks (includes per-call `"index"`).
 pub fn formatToolCallsDeltaJson(allocator: std.mem.Allocator, calls: []const tool_calling_mod.ToolCall) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "[");
-    for (calls, 0..) |call, i| {
-        if (i > 0) try out.appendSlice(allocator, ",");
-        var escaped_id = std.ArrayList(u8).empty;
-        defer escaped_id.deinit(allocator);
-        try jsonEscapeInto(&escaped_id, allocator, call.id);
-        var escaped_name = std.ArrayList(u8).empty;
-        defer escaped_name.deinit(allocator);
-        try jsonEscapeInto(&escaped_name, allocator, call.function.name);
-        var escaped_args = std.ArrayList(u8).empty;
-        defer escaped_args.deinit(allocator);
-        try jsonEscapeInto(&escaped_args, allocator, call.function.arguments);
-        try out.print(allocator,
-            \\{{"index":{d},"id":"{s}","type":"function","function":{{"name":"{s}","arguments":"{s}"}}}}
-        , .{ i, escaped_id.items, escaped_name.items, escaped_args.items });
-    }
-    try out.appendSlice(allocator, "]");
-    return out.toOwnedSlice(allocator);
+    return formatToolCallsImpl(allocator, calls, true);
 }
-
-/// Keep-alive threshold in milliseconds (5 seconds).
-const keep_alive_threshold_ms: i64 = 5000;
 
 // ------------------------------------------------------------------
 // Tests

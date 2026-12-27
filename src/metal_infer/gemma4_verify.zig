@@ -250,9 +250,6 @@ const Gemma4EngineImpl = struct {
     p_argmax_part: ?*anyopaque = null,
     p_argmax_reduce: ?*anyopaque = null,
     p_sample_part: ?*anyopaque = null,
-    p_sample_reduce_single: ?*anyopaque = null,
-    p_sample_reduce_reject: ?*anyopaque = null,
-    p_sample_reduce_dual: ?*anyopaque = null,
     p_sample_reduce_batch: ?*anyopaque = null,
 
     num_layers: i32 = 0,
@@ -589,18 +586,8 @@ fn encodeLinear(
         );
     }
     if (lin.weight_kind == @intFromEnum(WeightKind.f32) and w_k_stride == 0 and w_row_off == 0) {
-        mtl.dmlx_mtl_enc_set_pso(enc, e.p_f32_linear);
-        mtl.dmlx_mtl_enc_set_buf(enc, x_buf, x_off, 0);
-        mtl.dmlx_mtl_enc_set_buf(enc, lin.w.buf, lin.w.offset, 1);
-        mtl.dmlx_mtl_enc_set_buf(enc, y_buf, y_off, 2);
-        mtl.dmlx_mtl_enc_set_bytes(enc, &M, @sizeOf(i32), 3);
-        mtl.dmlx_mtl_enc_set_bytes(enc, &N, @sizeOf(i32), 4);
-        mtl.dmlx_mtl_enc_set_bytes(enc, &K, @sizeOf(i32), 5);
-        mtl.dmlx_mtl_enc_set_bytes(enc, &x_is_f16, @sizeOf(i32), 6);
-        mtl.dmlx_mtl_enc_set_bytes(enc, &out_is_f32, @sizeOf(i32), 7);
-        const tx: u32 = @intCast(@min(N, 32));
-        const ty: u32 = @intCast(@min(M, 4));
-        mtl.dmlx_mtl_enc_dispatch_threads(enc, @intCast(N), @intCast(M), 1, tx, ty, 1);
+        var ec = shim.EncoderCache{};
+        vc.CmdEncoder.init(enc, &ec).runThreads(e.p_f32_linear, .{ vc.bo(x_buf, x_off), lin.w, vc.bo(y_buf, y_off), M, N, K, x_is_f16, out_is_f32 }, .{ @intCast(N), @intCast(M), 1 }, .{ @intCast(@min(N, 32)), @intCast(@min(M, 4)), 1 });
         return 0;
     }
     return -2;
@@ -673,15 +660,8 @@ fn encodeFlashMerge(
     n_splits: i32,
     n_tokens: i32,
 ) void {
-    mtl.dmlx_mtl_enc_set_pso(enc, e.p_flash_merge);
-    mtl.dmlx_mtl_enc_set_buf(enc, e.b_part_o, part_o_off, 0);
-    mtl.dmlx_mtl_enc_set_buf(enc, e.b_part_ml, part_ml_off, 1);
-    mtl.dmlx_mtl_enc_set_buf(enc, e.b_attn_out, attn_out_off, 2);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &e.nh, @sizeOf(i32), 3);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &hd, @sizeOf(i32), 4);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &use_f16_out, @sizeOf(i32), 5);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &n_splits, @sizeOf(i32), 6);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(e.nh), @intCast(n_tokens), 1, @intCast(hd), 1, 1);
+    var ec = shim.EncoderCache{};
+    vc.CmdEncoder.init(enc, &ec).runTg(e.p_flash_merge, .{ vc.bo(e.b_part_o, part_o_off), vc.bo(e.b_part_ml, part_ml_off), vc.bo(e.b_attn_out, attn_out_off), e.nh, hd, use_f16_out, n_splits }, .{ @intCast(e.nh), @intCast(n_tokens), 1 }, .{ @intCast(hd), 1, 1 });
 }
 
 const SharedSplitInfo = struct {
@@ -937,76 +917,40 @@ fn encodeLmHeadAndSampleEx(
         }
     }
 
+    var local_rp: [G4_MAX_LOGIT_ROWS]DmlxRowSampleParams = undefined;
+    var rp_slice: []const DmlxRowSampleParams = &.{};
+    if (any_sampled) {
+        if (row_params_in) |rpi| {
+            rp_slice = rpi[0..nru];
+        } else {
+            if (nru > G4_MAX_LOGIT_ROWS) return -2;
+            lmhead_mod.buildRowSampleParams(
+                local_rp[0..nru],
+                sample_temp,
+                sample_top_p,
+                sample_top_k,
+                seed_a,
+                seed_b,
+                pair_split_row,
+                vc.bufConstPtr(u64, e.b_sample_kpos),
+                reject_rows != null,
+            );
+            rp_slice = local_rp[0..nru];
+        }
+    }
+
     if (!want_logits and (want_argmax or any_sampled) and e.lmhead != null and
         e.lm_head.weight_kind == @intFromEnum(WeightKind.q4) and (H & 127) == 0 and n_rows <= 16)
     {
         if (!any_sampled) {
-            return lmhead_mod.dmlx_lmhead_encode_argmax_q4_g64(
-                e.lmhead,
-                enc,
-                1,
-                e.b_norm,
-                x_off,
-                if (norm_is_f16 != 0) 0 else 1,
-                1,
-                e.lm_head.w.buf,
-                e.lm_head.w.offset,
-                e.lm_head.scales.buf,
-                e.lm_head.scales.offset,
-                e.lm_head.biases.buf,
-                e.lm_head.biases.offset,
-                e.b_argmax_out,
-                0,
-                n_rows,
-                H,
-                V,
-            );
+            return if (lmhead_mod.encodeArgmaxQ4(e.lmhead, enc, true, e.b_norm, x_off, norm_is_f16 == 0, true, &e.lm_head, e.b_argmax_out, 0, n_rows, H, V)) 0 else -1;
         }
-        var local_rp: [16]DmlxRowSampleParams = undefined;
-        const rp: [*]const DmlxRowSampleParams = if (row_params_in) |rpi| rpi else blk: {
-            const kpos = vc.bufConstPtr(u64, e.b_sample_kpos);
-            const eff_k: u32 = if (sample_top_k > 0 and sample_top_k <= 32) @intCast(sample_top_k) else 32;
-            const eff_p: f32 = if (sample_top_p > 0.0 and sample_top_p <= 1.0) sample_top_p else 1.0;
-            for (0..nru) |r| {
-                const ri: i32 = @intCast(r);
-                local_rp[r] = .{
-                    .temperature = sample_temp,
-                    .top_p = eff_p,
-                    .top_k = eff_k,
-                    .reject_active = if (reject_rows != null) 1 else 0,
-                    .seed = if (pair_split_row > 0 and ri >= pair_split_row) seed_b else seed_a,
-                    .key_pos = kpos[r],
-                };
-            }
-            break :blk &local_rp;
-        };
-        return lmhead_mod.dmlx_lmhead_encode_sample_q4_g64(
-            e.lmhead,
-            enc,
-            1,
-            e.b_norm,
-            x_off,
-            if (norm_is_f16 != 0) 0 else 1,
-            0,
-            e.final_logit_softcap,
-            e.lm_head.w.buf,
-            e.lm_head.w.offset,
-            e.lm_head.scales.buf,
-            e.lm_head.scales.offset,
-            e.lm_head.biases.buf,
-            e.lm_head.biases.offset,
-            rp,
-            reject_rows,
-            e.b_argmax_out,
-            0,
-            n_rows,
-            H,
-            V,
-        );
+        return if (lmhead_mod.encodeSampleQ4(e.lmhead, enc, true, e.b_norm, x_off, norm_is_f16 == 0, false, e.final_logit_softcap, &e.lm_head, rp_slice.ptr, reject_rows, e.b_argmax_out, 0, n_rows, H, V)) 0 else -1;
     }
 
     if (n_rows > @as(i32, G4_MAX_LOGIT_ROWS)) return -2;
-    if (encodeLinear(e, enc, e.b_norm, x_off, &e.lm_head, e.b_logits, 0, n_rows, V, H, 0, 0, norm_is_f16, 1) != 0) return -1;
+    const logits_buf = vc.ensureLazyBuf(e.dev.?, &e.b_logits, G4_MAX_LOGIT_ROWS * @as(usize, @intCast(V)) * @sizeOf(f32), false, e.residency_set) orelse return -1;
+    if (encodeLinear(e, enc, e.b_norm, x_off, &e.lm_head, logits_buf, 0, n_rows, V, H, 0, 0, norm_is_f16, 1) != 0) return -1;
     mtl.dmlx_mtl_enc_barrier(enc);
 
     if (e.final_logit_softcap > 0.0 and (want_logits or any_sampled)) {
@@ -1018,7 +962,7 @@ fn encodeLmHeadAndSampleEx(
             .use_threads = 1,
             .barrier_after = 1,
         };
-        sd.setBuf(0, e.b_logits, 0);
+        sd.setBuf(0, logits_buf, 0);
         sd.setBytes(1, &count);
         sd.setBytes(2, &e.final_logit_softcap);
         shim.dispatch(enc, &sd);
@@ -1032,7 +976,7 @@ fn encodeLmHeadAndSampleEx(
             .{ .pso = e.p_argmax_part, .grid = .{ 16, @intCast(n_rows), 1 }, .tg = .{ 256, 1, 1 }, .barrier_after = 1 },
             .{ .pso = e.p_argmax_reduce, .grid = .{ @intCast(n_rows), 1, 1 }, .tg = .{ 32, 1, 1 } },
         };
-        dispatches[0].setBuf(0, e.b_logits, 0);
+        dispatches[0].setBuf(0, logits_buf, 0);
         dispatches[0].setBuf(1, e.b_argmax_pv, 0);
         dispatches[0].setBuf(2, e.b_argmax_pi, 0);
         dispatches[0].setBytes(3, &vu);
@@ -1043,82 +987,15 @@ fn encodeLmHeadAndSampleEx(
         return 0;
     }
 
-    var eff_k: u32 = if (sample_top_k > 0 and sample_top_k <= 32) @intCast(sample_top_k) else 32;
-    if (row_params_in) |rp_in| {
-        eff_k = 1;
-        for (0..nru) |r| {
-            if (rp_in[r].temperature > 0.0) {
-                const rk: u32 = if (rp_in[r].top_k == 0 or rp_in[r].top_k > 32) 32 else rp_in[r].top_k;
-                if (rk > eff_k) eff_k = rk;
-            }
-        }
-    }
-    const sp = [2]u32{ @intCast(V), eff_k };
-    var pd = shim.Dispatch{
-        .pso = e.p_sample_part,
-        .grid = .{ 32, @intCast(n_rows), 1 },
-        .tg = .{ 256, 1, 1 },
-        .barrier_after = 1,
-    };
-    pd.setBuf(0, e.b_logits, 0);
-    pd.setBuf(1, e.b_sample_pv, 0);
-    pd.setBuf(2, e.b_sample_pi, 0);
-    pd.setBytes(3, &sp);
-    shim.dispatch(enc, &pd);
-
-    if (row_params_in) |rp_in| {
-        const meta = [3]u32{ 32, eff_k, 32 };
-        mtl.dmlx_mtl_enc_set_pso(enc, e.p_sample_reduce_batch);
-        mtl.dmlx_mtl_enc_set_buf(enc, e.b_sample_pv, 0, 0);
-        mtl.dmlx_mtl_enc_set_buf(enc, e.b_sample_pi, 0, 1);
-        mtl.dmlx_mtl_enc_set_bytes(enc, rp_in, nru * @sizeOf(DmlxRowSampleParams), 2);
-        if (reject_rows) |rr| {
-            mtl.dmlx_mtl_enc_set_bytes(enc, rr, nru * @sizeOf(vc.DmlxRejectRow), 3);
-        } else {
-            mtl.dmlx_mtl_enc_set_buf(enc, e.b_reject_rows, 0, 3);
-        }
-        mtl.dmlx_mtl_enc_set_buf(enc, e.b_argmax_out, 0, 4);
-        mtl.dmlx_mtl_enc_set_bytes(enc, &meta, @sizeOf(@TypeOf(meta)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(n_rows), 1, 1, 256, 1, 1);
-    } else {
-        var rd = shim.Dispatch{ .grid = .{ @intCast(n_rows), 1, 1 }, .tg = .{ 1, 1, 1 } };
-        rd.setBuf(0, e.b_sample_pv, 0);
-        rd.setBuf(1, e.b_sample_pi, 0);
-        rd.setBuf(2, e.b_sample_kpos, 0);
-        rd.setBuf(3, e.b_argmax_out, 0);
-        if (pair_split_row > 0) {
-            const rp = [8]u32{
-                eff_k,
-                vc.f32Bits(sample_temp),
-                vc.f32Bits(sample_top_p),
-                @truncate(seed_a),
-                @truncate(seed_a >> 32),
-                @intCast(pair_split_row),
-                @truncate(seed_b),
-                @truncate(seed_b >> 32),
-            };
-            rd.pso = e.p_sample_reduce_dual;
-            rd.setBytes(4, &rp);
-            shim.dispatch(enc, &rd);
-        } else {
-            const rp = [5]u32{
-                eff_k,
-                vc.f32Bits(sample_temp),
-                vc.f32Bits(sample_top_p),
-                @truncate(seed_a),
-                @truncate(seed_a >> 32),
-            };
-            rd.setBytes(4, &rp);
-            if (reject_rows) |rr| {
-                vc.copyToBuf(e.b_reject_rows, 0, @as([*]const u8, @ptrCast(rr))[0 .. nru * @sizeOf(vc.DmlxRejectRow)]);
-                rd.pso = e.p_sample_reduce_reject;
-                rd.setBuf(5, e.b_reject_rows, 0);
-            } else {
-                rd.pso = e.p_sample_reduce_single;
-            }
-            shim.dispatch(enc, &rd);
-        }
-    }
+    const eff_k = lmhead_mod.maxRowTopK(rp_slice);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
+    ce.runTgB(e.p_sample_part, .{ logits_buf, e.b_sample_pv, e.b_sample_pi, [2]u32{ @intCast(V), eff_k } }, .{ 32, @intCast(n_rows), 1 }, .{ 256, 1, 1 });
+    ce.pso(e.p_sample_reduce_batch);
+    ce.bind(.{ e.b_sample_pv, e.b_sample_pi, vc.rb(rp_slice.ptr, nru * @sizeOf(DmlxRowSampleParams)) });
+    if (reject_rows) |rr| ce.bytes(rr, nru * @sizeOf(vc.DmlxRejectRow), 3) else ce.buf(e.b_reject_rows, 0, 3);
+    ce.bindFrom(4, .{ e.b_argmax_out, [3]u32{ 32, eff_k, 32 } });
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(n_rows), 1, 1, 256, 1, 1);
     return 0;
 }
 
@@ -1209,15 +1086,8 @@ fn encodeEmbedAndFirstNorm(
         shim.dispatch(enc, &d);
     }
 
-    mtl.dmlx_mtl_enc_set_pso(enc, e.p_rmsnorm);
-    mtl.dmlx_mtl_enc_set_buf(enc, e.b_h, h_off, 0);
-    mtl.dmlx_mtl_enc_set_buf(enc, ln0.buf, ln0.offset, 1);
-    mtl.dmlx_mtl_enc_set_buf(enc, e.b_norm, norm_off, 2);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &H, @sizeOf(i32), 3);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &e.rms_eps, @sizeOf(f32), 4);
-    mtl.dmlx_mtl_enc_set_bytes(enc, &use_f16, @sizeOf(i32), 5);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(n_tokens), 1, 1, norm_tg, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc);
+    var ec = shim.EncoderCache{};
+    vc.CmdEncoder.init(enc, &ec).runTgB(e.p_rmsnorm, .{ vc.bo(e.b_h, h_off), ln0, vc.bo(e.b_norm, norm_off), H, e.rms_eps, use_f16 }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
 }
 
 fn fusedKvWriteFmt(kv: *const kv_cache.KvLayer, hd: i32) i32 {
@@ -1462,15 +1332,8 @@ fn encodeTransformerLayers(
             if (encodeLinear(e, enc, e.b_norm, 0, &lb.mlp_up, e.b_mlp_up, 0, n_tokens, I, H, 0, 0, use_f16, proj_f32) != 0) return -1;
             mtl.dmlx_mtl_enc_barrier(enc);
             const act_cnt: i32 = n_tokens * I;
-            mtl.dmlx_mtl_enc_set_pso(enc, e.p_geglu_ew);
-            mtl.dmlx_mtl_enc_set_buf(enc, e.b_mlp_gate, 0, 0);
-            mtl.dmlx_mtl_enc_set_buf(enc, e.b_mlp_up, 0, 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, e.b_mlp_act, 0, 2);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &act_cnt, @sizeOf(i32), 3);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &proj_f32, @sizeOf(i32), 4);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &use_f16, @sizeOf(i32), 5);
-            mtl.dmlx_mtl_enc_dispatch_threads(enc, @intCast(act_cnt), 1, 1, 256, 1, 1);
-            mtl.dmlx_mtl_enc_barrier(enc);
+            ec.reset();
+            vc.CmdEncoder.init(enc, ec).runThreadsB(e.p_geglu_ew, .{ e.b_mlp_gate, e.b_mlp_up, e.b_mlp_act, act_cnt, proj_f32, use_f16 }, .{ @intCast(act_cnt), 1, 1 }, .{ 256, 1, 1 });
         }
 
         if (encodeLinear(e, enc, e.b_mlp_act, 0, &lb.mlp_down, e.b_branch, 0, n_tokens, H, I, 0, 0, use_f16, proj_f32) != 0) return -1;
@@ -1761,9 +1624,6 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
         .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_f32" },
         .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
         .{ .field = "p_sample_part", .kernel = "dmlx_sample_topk_part_f32" },
-        .{ .field = "p_sample_reduce_single", .kernel = "dmlx_sample_topk_reduce_single" },
-        .{ .field = "p_sample_reduce_reject", .kernel = "dmlx_sample_topk_reduce_single_reject" },
-        .{ .field = "p_sample_reduce_dual", .kernel = "dmlx_sample_topk_reduce_dual" },
         .{ .field = "p_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
     };
     if (!vc.loadPsoTable(dev.?, lib, e, &gemma4_psos, "gemma4_verify")) {
@@ -1863,7 +1723,6 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     const max_hdu: usize = @intCast(e.max_hd);
     const max_qdu: usize = @intCast(e.max_q_dim);
     const max_kvdu: usize = @intCast(e.max_kv_dim);
-    const vu: usize = @intCast(e.vocab);
 
     e.b_dummy = vc.allocShared(dev.?, 64, &rl);
     e.b_tok_ids = vc.allocShared(dev.?, G4_MAX_BATCH * @sizeOf(u32), &rl);
@@ -1889,7 +1748,7 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     e.b_part_o = vc.allocPrivate(dev.?, 16 * nhu * 16 * max_hdu * @sizeOf(f32), &rl);
     e.b_part_ml = vc.allocPrivate(dev.?, 16 * nhu * 16 * 2 * @sizeOf(f32), &rl);
     e.b_mlp_act = vc.allocPrivate(dev.?, pad_half * iu * @sizeOf(u16), &rl);
-    e.b_logits = vc.allocShared(dev.?, G4_MAX_LOGIT_ROWS * vu * @sizeOf(f32), &rl);
+    // b_logits allocates lazily via vc.ensureLazyBuf only on non-Q4 or raw-logits calls (~16.8 MiB saved).
     e.b_argmax_pv = vc.allocPrivate(dev.?, G4_MAX_LOGIT_ROWS * 16 * @sizeOf(f32), &rl);
     e.b_argmax_pi = vc.allocPrivate(dev.?, G4_MAX_LOGIT_ROWS * 16 * @sizeOf(i32), &rl);
     e.b_argmax_out = vc.allocShared(dev.?, G4_MAX_LOGIT_ROWS * @sizeOf(i32), &rl);
@@ -1900,7 +1759,7 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
 
     if (e.b_dummy == null or e.b_h == null or e.b_norm == null or e.b_q_raw == null or
         e.b_q_f32 == null or e.b_q_bf16 == null or e.b_attn_out == null or
-        e.b_mlp_act == null or e.b_logits == null or e.b_reject_rows == null)
+        e.b_mlp_act == null or e.b_reject_rows == null)
     {
         gemma4_native_destroy(@ptrCast(e));
         return null;
@@ -2454,16 +2313,8 @@ fn encodeAneHalfPackAndTail(
             if (encodeLinear(c.e, tenc, c.e.b_norm, c.b_off, &c.lb.mlp_up, c.e.b_mlp_up, 0, c.rows, c.gpu_tail, c.e.H, 0, c.ane_inter, 1, 0) != 0) return -1;
             mtl.dmlx_mtl_enc_barrier(tenc);
             const tail_cnt: i32 = c.rows * c.gpu_tail;
-            const zero: i32 = 0;
-            const one_f16: i32 = 1;
-            mtl.dmlx_mtl_enc_set_pso(tenc, c.e.p_geglu_ew);
-            mtl.dmlx_mtl_enc_set_buf(tenc, c.e.b_mlp_gate, 0, 0);
-            mtl.dmlx_mtl_enc_set_buf(tenc, c.e.b_mlp_up, 0, 1);
-            mtl.dmlx_mtl_enc_set_buf(tenc, c.e.b_mlp_act, 0, 2);
-            mtl.dmlx_mtl_enc_set_bytes(tenc, &tail_cnt, @sizeOf(i32), 3);
-            mtl.dmlx_mtl_enc_set_bytes(tenc, &zero, @sizeOf(i32), 4);
-            mtl.dmlx_mtl_enc_set_bytes(tenc, &one_f16, @sizeOf(i32), 5);
-            mtl.dmlx_mtl_enc_dispatch_threads(tenc, @intCast(tail_cnt), 1, 1, 256, 1, 1);
+            var ec = shim.EncoderCache{};
+            vc.CmdEncoder.init(tenc, &ec).runThreads(c.e.p_geglu_ew, .{ c.e.b_mlp_gate, c.e.b_mlp_up, c.e.b_mlp_act, tail_cnt, @as(i32, 0), @as(i32, 1) }, .{ @intCast(tail_cnt), 1, 1 }, .{ 256, 1, 1 });
             return 0;
         }
     }.run;

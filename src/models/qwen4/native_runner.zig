@@ -29,6 +29,8 @@ const draft_tree = @import("../common/draft_tree.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_mod = @import("native_prefix.zig");
+const parallel_load = @import("../common/parallel_load.zig");
+const nw = @import("../common/native_weights.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Qwen4NativeWeights = weights_mod.Qwen4NativeWeights;
@@ -371,41 +373,23 @@ pub const Qwen4NativeRunner = struct {
         const embed_bf16 = try self.allocator.alignedAlloc(u16, .fromByteUnits(16384), page_elems);
         errdefer self.allocator.free(embed_bf16);
         {
-            const n_workers: usize = 4;
+            const chunk_rows: usize = 256;
+            const n_chunks = (vocab + chunk_rows - 1) / chunk_rows;
             const EmbedCtx = struct {
                 bw: *const Qwen4NativeWeights,
                 dst: []u16,
+                vocab: usize,
                 h: usize,
-                start: usize,
-                end: usize,
-                err: ?anyerror = null,
-                fn run(ctx: *@This()) void {
-                    var id_chunk: [256]u32 = undefined;
-                    var base: usize = ctx.start;
-                    while (base < ctx.end) : (base += id_chunk.len) {
-                        const cnt = @min(id_chunk.len, ctx.end - base);
-                        for (0..cnt) |i| id_chunk[i] = @intCast(base + i);
-                        ctx.bw.dequantizeEmbedRows(id_chunk[0..cnt], ctx.dst[base * ctx.h .. (base + cnt) * ctx.h]) catch |e| {
-                            ctx.err = e;
-                            return;
-                        };
-                    }
+                fn run(ctx: *const @This(), ci: usize) !void {
+                    var id_chunk: [chunk_rows]u32 = undefined;
+                    const base = ci * chunk_rows;
+                    const cnt = @min(chunk_rows, ctx.vocab - base);
+                    for (0..cnt) |i| id_chunk[i] = @intCast(base + i);
+                    try ctx.bw.dequantizeEmbedRows(id_chunk[0..cnt], ctx.dst[base * ctx.h .. (base + cnt) * ctx.h]);
                 }
             };
-            var ctxs: [n_workers]EmbedCtx = undefined;
-            var threads: [n_workers]?std.Thread = .{null} ** n_workers;
-            const stride = (vocab + n_workers - 1) / n_workers;
-            for (0..n_workers) |wi| {
-                const st_row = @min(wi * stride, vocab);
-                const en_row = @min(st_row + stride, vocab);
-                ctxs[wi] = .{ .bw = &self.weights, .dst = embed_bf16, .h = h, .start = st_row, .end = en_row };
-                if (wi > 0 and st_row < en_row) threads[wi] = std.Thread.spawn(.{}, EmbedCtx.run, .{&ctxs[wi]}) catch null;
-            }
-            EmbedCtx.run(&ctxs[0]);
-            for (1..n_workers) |wi| {
-                if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) EmbedCtx.run(&ctxs[wi]);
-            }
-            for (&ctxs) |*c| if (c.err) |e| return e;
+            const ectx = EmbedCtx{ .bw = &self.weights, .dst = embed_bf16, .vocab = vocab, .h = h };
+            try parallel_load.parallelFor(n_chunks, 4, &ectx, EmbedCtx.run);
         }
         const lm = self.weights.lmHead();
         const df2 = try Qwen4NativeDFlash2.initWithTargetSpec(self.allocator, &self.rt, drafter_dir, .{
@@ -670,6 +654,147 @@ pub const Qwen4NativeRunner = struct {
         return @intCast(self.weights.lmHead().n);
     }
 
+    fn qsaBtopk(self: *const Qwen4NativeRunner) i32 {
+        return @intCast(@max(
+            @as(usize, 64),
+            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
+        ));
+    }
+
+    fn decodeExactHitLogits(
+        self: *Qwen4NativeRunner,
+        tokens: []const u32,
+        first_token_id: u32,
+        last_hidden_bf16: *const [2048]u16,
+        out_logits_f32: ?[]f32,
+    ) !u32 {
+        if (out_logits_f32) |dst| {
+            var raw_logits: ?*const anyopaque = null;
+            if (qwen4_nv.qwen4_native_lm_head_hidden(self.eng, last_hidden_bf16, &raw_logits) != 0) {
+                return error.Qwen4NativePrefillFailed;
+            }
+            const lptr: [*]const u16 = @ptrCast(@alignCast(raw_logits orelse return error.MissingLogits));
+            const best_id = nw.argmaxBf16(lptr[0..self.vocabSize()], dst);
+            self.spec.recordPrompt(tokens, best_id);
+            return best_id;
+        }
+        self.spec.recordPrompt(tokens, first_token_id);
+        return first_token_id;
+    }
+
+    const PrefillChunkResult = struct {
+        logits_bf16: ?[*]const u16 = null,
+        last_hidden_bf16: ?[*]const u16 = null,
+        gpu_argmax: i32 = -1,
+    };
+
+    fn runPrefillChunkOnSlot(
+        self: *Qwen4NativeRunner,
+        slot: usize,
+        st: *Qwen4NativeStates,
+        chunk: []const u32,
+        chunk_off: usize,
+        total_len: usize,
+        is_last: bool,
+        want_full_logits: bool,
+        extra_ds2_taps: bool,
+    ) !PrefillChunkResult {
+        const h: usize = @intCast(self.weights.cfg.hidden_size);
+        const n_gdn = st.gdn.len;
+        const n_full = st.full.len;
+        const btopk = self.qsaBtopk();
+
+        try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk.len * h]);
+
+        // Overlap PLE n-gram pread + CPU dequantize with Layer 0 GPU compute via ple_prep_cb.
+        var ple_cb_ctx = PlePrepCtx{
+            .runner = self,
+            .ids = chunk,
+            .next_hist = st.ple.history,
+        };
+
+        var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        const start_pos: i32 = if (n_full > 0) st.full[0].offset else 0;
+        for (0..n_gdn) |gi| gdn_views[gi] = st.gdn[gi].toView();
+        for (0..n_full) |fi| full_views[fi] = st.full[fi].toView(if (slot == 0) self.qsa_n_complete[fi] else 0, btopk);
+
+        const tail_window_start: usize = total_len -| Qwen4NativeDFlash2.ring_capacity;
+        const want_ds2_taps = (self.ds2 != null) and (chunk_off + chunk.len + 3 > total_len or extra_ds2_taps);
+        const want_taps = ((self.df2 != null) and (chunk_off + chunk.len > tail_window_start)) or want_ds2_taps;
+        const pinp: qwen4_nv.Qwen4PrefillInputs = .{
+            .embed_bf16 = self.embed_scratch.ptr,
+            .ple_emb_bf16 = null,
+            .ple_anc = null,
+            .ple_prep_cb = &PlePrepCtx.runLinear,
+            .ple_prep_ctx = &ple_cb_ctx,
+            .ple_conv_state_ptr = st.ple.conv_state.ptr(),
+            .ple_conv_nbytes = st.ple.conv_state.nbytes(),
+            .S = @intCast(chunk.len),
+            .start_pos = start_pos,
+            .compute_logits = if (!is_last) 0 else (if (want_full_logits) @as(i32, 1) else @as(i32, 2)),
+            .capture_taps = if (want_taps) 1 else 0,
+            .mrope_cos_sin = null,
+            .gdn_states = &gdn_views,
+            .full_states = &full_views,
+        };
+        if (self.df2) |df2| df2.sync();
+        var pout: qwen4_nv.Qwen4PrefillOutputs = std.mem.zeroes(qwen4_nv.Qwen4PrefillOutputs);
+        if (qwen4_nv.qwen4_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
+            return error.Qwen4NativePrefillFailed;
+        }
+        st.ple.history = ple_cb_ctx.next_hist;
+
+        if (self.df2) |df2| {
+            if (want_taps) {
+                if (pout.tap_bf16) |tap_ptr| {
+                    try df2.observePrefillWindow(slot, tap_ptr, chunk_off, chunk.len, total_len, is_last);
+                }
+            } else if (slot == 0) {
+                df2.advanceSkipped(chunk.len);
+            } else {
+                df2.advanceSkippedSlot(slot, chunk.len);
+            }
+        }
+
+        for (0..n_full) |fi| st.full[fi].offset += @intCast(chunk.len);
+        if (slot == 0) {
+            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk.len), null, &self.qsa_pending_len, &self.qsa_n_complete)) {
+                for (0..n_full) |fi| {
+                    if (pout.full_raw_k[fi]) |raw_ptr| {
+                        self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk.len);
+                    }
+                }
+            }
+        }
+        if (self.ds2) |ds2| {
+            if (want_ds2_taps or is_last) {
+                const st_ds2 = try ds2.slotState(slot);
+                const new_kv_len: i32 = if (n_full > 0) st.full[0].offset else 0;
+                st_ds2.observePrefillChunk(
+                    pout.tap_bf16,
+                    ds2_mod.dspine2_tap_ids.len,
+                    if (is_last) pout.last_hidden_bf16 else null,
+                    chunk.len,
+                    new_kv_len,
+                    &pout.qsa_top_b,
+                    &pout.qsa_btopk,
+                );
+            }
+        }
+
+        var res: PrefillChunkResult = .{};
+        if (is_last) {
+            if (pout.last_hidden_bf16) |lh| res.last_hidden_bf16 = @ptrCast(@alignCast(lh));
+            if (want_full_logits and pout.logits_bf16 != null) {
+                res.logits_bf16 = @ptrCast(@alignCast(pout.logits_bf16.?));
+            } else if (!want_full_logits) {
+                res.gpu_argmax = pout.argmax_id;
+            }
+        }
+        return res;
+    }
+
     /// Runs zero-MLX prefill or decode for `tokens` (any length; chunked at <=64
     /// so native QSA sparse attention engages seamlessly above 2048 tokens).
     /// Writes last-token FP32 logits to `out_logits_f32` when non-null and returns
@@ -682,7 +807,6 @@ pub const Qwen4NativeRunner = struct {
         if (tokens.len == 0) return error.EmptyTokens;
         self.flushPendingPrefixSave();
         if (self.df2) |df2| df2.sync();
-        const h: usize = @intCast(self.weights.cfg.hidden_size);
         const vocab = self.vocabSize();
         if (out_logits_f32) |dst| {
             if (dst.len < vocab) return error.OutputBufferTooSmall;
@@ -722,29 +846,7 @@ pub const Qwen4NativeRunner = struct {
                     run_tokens.len,
                 });
                 if (run_tokens.len == 0) {
-                    if (!want_full_logits) {
-                        const out_id = hit.first_token_id;
-                        self.spec.recordPrompt(tokens, out_id);
-                        return out_id;
-                    }
-                    var raw_logits: ?*const anyopaque = null;
-                    if (qwen4_nv.qwen4_native_lm_head_hidden(self.eng, &hit.last_hidden_bf16, &raw_logits) != 0) {
-                        return error.Qwen4NativePrefillFailed;
-                    }
-                    const lptr: [*]const u16 = @ptrCast(@alignCast(raw_logits orelse return error.MissingLogits));
-                    var best_id: u32 = 0;
-                    var best_val: f32 = -std.math.inf(f32);
-                    const dst = out_logits_f32.?;
-                    for (0..vocab) |v| {
-                        const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                        dst[v] = f;
-                        if (f > best_val) {
-                            best_val = f;
-                            best_id = @intCast(v);
-                        }
-                    }
-                    self.spec.recordPrompt(tokens, best_id);
-                    return best_id;
+                    return self.decodeExactHitLogits(tokens, hit.first_token_id, &hit.last_hidden_bf16, out_logits_f32);
                 }
             } else if (l1_snap) |snap| {
                 try prefix_mod.NativePrefixStore.restore(
@@ -767,29 +869,7 @@ pub const Qwen4NativeRunner = struct {
                     run_tokens.len,
                 });
                 if (run_tokens.len == 0) {
-                    if (!want_full_logits) {
-                        const out_id = snap.first_token_id;
-                        self.spec.recordPrompt(tokens, out_id);
-                        return out_id;
-                    }
-                    var raw_logits: ?*const anyopaque = null;
-                    if (qwen4_nv.qwen4_native_lm_head_hidden(self.eng, &snap.last_hidden_bf16, &raw_logits) != 0) {
-                        return error.Qwen4NativePrefillFailed;
-                    }
-                    const lptr: [*]const u16 = @ptrCast(@alignCast(raw_logits orelse return error.MissingLogits));
-                    var best_id: u32 = 0;
-                    var best_val: f32 = -std.math.inf(f32);
-                    const dst = out_logits_f32.?;
-                    for (0..vocab) |v| {
-                        const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                        dst[v] = f;
-                        if (f > best_val) {
-                            best_val = f;
-                            best_id = @intCast(v);
-                        }
-                    }
-                    self.spec.recordPrompt(tokens, best_id);
-                    return best_id;
+                    return self.decodeExactHitLogits(tokens, snap.first_token_id, &snap.last_hidden_bf16, out_logits_f32);
                 }
             } else {
                 qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
@@ -806,19 +886,11 @@ pub const Qwen4NativeRunner = struct {
         self.rt.waitPendingClears();
         try self.ensureTailCapsSynced(&self.states, @intCast(run_tokens.len));
 
-        var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
-        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
-        const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(@max(
-            @as(usize, 64),
-            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
-        ));
+        const btopk = self.qsaBtopk();
 
         var pos_off: usize = 0;
-        var last_logits_bf16: ?[*]const u16 = null;
-        var last_hidden_bf16: ?[*]const u16 = null;
-        var last_gpu_argmax: i32 = -1;
+        var last_res: PrefillChunkResult = .{};
 
         const sys_checkpoint: usize = blk_sys: {
             if (is_new_prompt and run_tokens.len == tokens.len) {
@@ -833,7 +905,6 @@ pub const Qwen4NativeRunner = struct {
         const prefill_chunk = runtime_config.prefillChunkSizeForMoe(256).chunk_tokens;
         if (run_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < run_tokens.len) {
-            const start_pos: i32 = if (n_full > 0) self.states.full[0].offset else 0;
             const use_qsa_chunk = (n_full > 0 and self.qsa_n_complete[0] > btopk);
             const max_c: usize = @min(prefill_chunk, if (use_qsa_chunk) MAX_CHUNK_QSA else MAX_CHUNK_DENSE);
             const stop_at = if (pos_off < sys_checkpoint) sys_checkpoint else run_tokens.len;
@@ -841,84 +912,9 @@ pub const Qwen4NativeRunner = struct {
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
             const is_sys_cp = (sys_checkpoint > 0 and pos_off + chunk_len == sys_checkpoint);
+            const sys_ds2 = (sys_checkpoint > 0 and pos_off < sys_checkpoint and pos_off + chunk_len + 3 > sys_checkpoint);
 
-            try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
-
-            // Overlap PLE n-gram pread + CPU dequantize with Layer 0 GPU compute via ple_prep_cb.
-            var ple_cb_ctx = PlePrepCtx{
-                .runner = self,
-                .ids = chunk,
-                .next_hist = self.states.ple.history,
-            };
-
-            for (0..n_gdn) |gi| gdn_views[gi] = self.states.gdn[gi].toView();
-            for (0..n_full) |fi| {
-                full_views[fi] = self.states.full[fi].toView(self.qsa_n_complete[fi], btopk);
-            }
-
-            const tail_window_start: usize = run_tokens.len -| Qwen4NativeDFlash2.ring_capacity;
-            const want_ds2_taps = (self.ds2 != null) and (pos_off + chunk_len + 3 > run_tokens.len or
-                (sys_checkpoint > 0 and pos_off < sys_checkpoint and pos_off + chunk_len + 3 > sys_checkpoint));
-            const want_taps = ((self.df2 != null) and (pos_off + chunk_len > tail_window_start)) or want_ds2_taps;
-            const pinp: qwen4_nv.Qwen4PrefillInputs = .{
-                .embed_bf16 = self.embed_scratch.ptr,
-                .ple_emb_bf16 = null,
-                .ple_anc = null,
-                .ple_prep_cb = &PlePrepCtx.runLinear,
-                .ple_prep_ctx = &ple_cb_ctx,
-                .ple_conv_state_ptr = self.states.ple.conv_state.ptr(),
-                .ple_conv_nbytes = self.states.ple.conv_state.nbytes(),
-                .S = @intCast(chunk_len),
-                .start_pos = start_pos,
-                .compute_logits = if (!is_last) 0 else (if (want_full_logits) @as(i32, 1) else @as(i32, 2)),
-                .capture_taps = if (want_taps) 1 else 0,
-                .mrope_cos_sin = null,
-                .gdn_states = &gdn_views,
-                .full_states = &full_views,
-            };
-            if (self.df2) |df2| df2.sync();
-            var pout: qwen4_nv.Qwen4PrefillOutputs = std.mem.zeroes(qwen4_nv.Qwen4PrefillOutputs);
-            if (qwen4_nv.qwen4_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
-                return error.Qwen4NativePrefillFailed;
-            }
-            // Advance PLE history (preserving EOS segment reset semantics) after chunk succeeds.
-            self.states.ple.history = ple_cb_ctx.next_hist;
-
-            // Feed captured prefill hidden taps into native DFlash2 KV ring in one async Metal CB.
-            if (self.df2) |df2| {
-                if (want_taps) {
-                    if (pout.tap_bf16) |tap_ptr| {
-                        try df2.observePrefillWindow(0, tap_ptr, pos_off, chunk_len, run_tokens.len, is_last);
-                    }
-                } else {
-                    df2.advanceSkipped(chunk_len);
-                }
-            }
-
-            // Advance FullAttn KV offsets and commit incremental QSA block_k + Super-Box entries.
-            for (0..n_full) |fi| self.states.full[fi].offset += @intCast(chunk_len);
-            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk_len), null, &self.qsa_pending_len, &self.qsa_n_complete)) {
-                for (0..n_full) |fi| {
-                    if (pout.full_raw_k[fi]) |raw_ptr| {
-                        self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
-                    }
-                }
-            }
-            if (self.ds2) |ds2| {
-                if (want_ds2_taps or is_last) {
-                    const st_ds2 = try ds2.slotState(0);
-                    const new_kv_len: i32 = if (n_full > 0) self.states.full[0].offset else 0;
-                    st_ds2.observePrefillChunk(
-                        pout.tap_bf16,
-                        ds2_mod.dspine2_tap_ids.len,
-                        if (is_last) pout.last_hidden_bf16 else null,
-                        chunk_len,
-                        new_kv_len,
-                        &pout.qsa_top_b,
-                        &pout.qsa_btopk,
-                    );
-                }
-            }
+            const res = try self.runPrefillChunkOnSlot(0, &self.states, chunk, pos_off, run_tokens.len, is_last, want_full_logits, sys_ds2);
 
             if (is_sys_cp) {
                 if (self.df2) |d| d.sync();
@@ -938,53 +934,23 @@ pub const Qwen4NativeRunner = struct {
                 };
             }
 
-            if (is_last) {
-                if (pout.last_hidden_bf16) |lh| {
-                    last_hidden_bf16 = @ptrCast(@alignCast(lh));
-                }
-                if (want_full_logits and pout.logits_bf16 != null) {
-                    last_logits_bf16 = @ptrCast(@alignCast(pout.logits_bf16.?));
-                } else if (!want_full_logits) {
-                    last_gpu_argmax = pout.argmax_id;
-                }
-            }
+            if (is_last) last_res = res;
             pos_off += chunk_len;
         }
 
         try self.active_tokens.appendSlice(self.allocator, run_tokens);
 
-        var out_first_tok: u32 = 0;
-        if (!want_full_logits) {
-            if (last_gpu_argmax < 0) return error.MissingLogits;
-            out_first_tok = @intCast(last_gpu_argmax);
-        } else {
-            const lptr = last_logits_bf16 orelse return error.MissingLogits;
-            var best_id: u32 = 0;
-            var best_val: f32 = -std.math.inf(f32);
-            if (out_logits_f32) |dst| {
-                for (0..vocab) |v| {
-                    const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                    dst[v] = f;
-                    if (f > best_val) {
-                        best_val = f;
-                        best_id = @intCast(v);
-                    }
-                }
-            } else {
-                for (0..vocab) |v| {
-                    const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                    if (f > best_val) {
-                        best_val = f;
-                        best_id = @intCast(v);
-                    }
-                }
-            }
-            out_first_tok = best_id;
-        }
+        const out_first_tok: u32 = if (!want_full_logits) blk_arg: {
+            if (last_res.gpu_argmax < 0) return error.MissingLogits;
+            break :blk_arg @intCast(last_res.gpu_argmax);
+        } else blk_log: {
+            const lptr = last_res.logits_bf16 orelse return error.MissingLogits;
+            break :blk_log nw.argmaxBf16(lptr[0..vocab], out_logits_f32);
+        };
 
         if (is_new_prompt and self.active_tokens.items.len >= 32) {
             self.pending_prefix_first_tok = out_first_tok;
-            if (last_hidden_bf16) |lh| {
+            if (last_res.last_hidden_bf16) |lh| {
                 @memcpy(&self.pending_prefix_last_hidden, lh[0..2048]);
                 self.pending_prefix_has_hidden = true;
             } else {
@@ -1043,9 +1009,7 @@ pub const Qwen4NativeRunner = struct {
             // Flush deferred GDN replay strictly for target layers 34 (gi=26) and 38 (gi=29)
             // on the shared Metal queue before DSpine2 reads their SSM states in-place.
             qwen4_nv.qwen4_native_flush_gdn_layers(self.eng, ds2_mod.dspine2_gdn_flush_mask);
-            const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
-            const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-            const draft_top_k: u32 = if (sample_params) |p| (if (p.top_k > 0 and p.top_k <= 64) @intCast(p.top_k) else 64) else 0;
+            const eff_s = native_spec.effectiveSample(sample_params, 64);
             const vocab_split: u32 = if (self.flags.dspine2_full_vocab)
                 0
             else blk_vs: {
@@ -1061,9 +1025,9 @@ pub const Qwen4NativeRunner = struct {
                 &self.states,
                 pkv_opt,
                 anchor_tok,
-                draft_temp,
-                draft_top_p,
-                draft_top_k,
+                eff_s.temp,
+                eff_s.top_p,
+                eff_s.top_k,
                 vocab_split,
                 round_seed,
                 &ds2_toks,
@@ -1123,22 +1087,24 @@ pub const Qwen4NativeRunner = struct {
         // Verify tree: [anchor, draft_0, ..., draft_{n_draft-1}], total L <= 32
         // (W=32 for sustained DualSam copies, W=16 for medium copies, L <= 8 for DFlash2).
         const max_l: usize = if (sample_params == null) 32 else 16;
-        const L: usize = @min(1 + n_draft, @min(max_l, out_tokens.len));
+        const start_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
+        var verify_ids: [32]u32 = undefined;
+        var row_parent: [32]i32 = undefined;
+        var positions: [32]i32 = undefined;
+        const L = native_spec.buildVerifyTree(
+            anchor_tok,
+            draft_toks[0..n_draft],
+            draft_pars[0..n_draft],
+            true,
+            @min(max_l, out_tokens.len),
+            &verify_ids,
+            &row_parent,
+            &positions,
+            start_pos,
+        );
         if (has_reject_rows and self.ds2 != null and L < 8) {
             reject_rows[L - 1].num_cands = 0;
             reject_rows[L - 1].child_idx = .{0xFFFFFFFF} ** 4;
-        }
-        var verify_ids: [32]u32 = undefined;
-        var row_parent: [32]i32 = undefined;
-        var depth: [32]i32 = undefined;
-        verify_ids[0] = anchor_tok;
-        row_parent[0] = -1;
-        depth[0] = 0;
-        for (0..L - 1) |i| {
-            verify_ids[i + 1] = draft_toks[i];
-            const rp: i32 = if (draft_pars[i] < 0) 0 else draft_pars[i] + 1;
-            row_parent[i + 1] = rp;
-            depth[i + 1] = depth[@intCast(rp)] + 1;
         }
 
         const h: usize = @intCast(self.weights.cfg.hidden_size);
@@ -1157,11 +1123,8 @@ pub const Qwen4NativeRunner = struct {
 
         var conv_anc: [32 * 4]i32 = undefined;
         var dfs_tape: [64]i32 = undefined;
-        var positions: [32]i32 = undefined;
         const dfs_len = buildHeavyLightDfsTape(row_parent[0..L], &dfs_tape);
-        const start_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
         for (0..L) |r| {
-            positions[r] = start_pos + depth[r];
             for (0..4) |j| {
                 conv_anc[r * 4 + j] = walkTreeUp(row_parent[0..L], r, 3 - j);
             }
@@ -1171,10 +1134,7 @@ pub const Qwen4NativeRunner = struct {
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(@max(
-            @as(usize, 64),
-            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
-        ));
+        const btopk = self.qsaBtopk();
         for (0..n_gdn) |gi| gdn_views[gi] = self.states.gdn[gi].toView();
         for (0..n_full) |fi| full_views[fi] = self.states.full[fi].toView(self.qsa_n_complete[fi], btopk);
 
@@ -1234,15 +1194,9 @@ pub const Qwen4NativeRunner = struct {
         // Lossless acceptance walk along the verified branching tree (greedy or exact sampled).
         var accepted_path: [32]i32 = undefined;
         var accepted_in_toks: [32]u32 = undefined;
-        const acc_len: usize = if (vout.gpu_committed != 0 and vout.acc_len >= 1) blk_gc: {
-            const n = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
-            for (0..n) |i| {
-                const row_i: usize = @intCast(vout.accepted_path[i]);
-                accepted_path[i] = vout.accepted_path[i];
-                out_tokens[i] = @intCast(@max(pred_ids[row_i], 0));
-            }
-            break :blk_gc n;
-        } else native_spec.NativeSpecPlanner.walkGreedyTree(
+        const acc_len = native_spec.resolveAcceptedPath(
+            if (vout.gpu_committed != 0) vout.acc_len else 0,
+            &vout.accepted_path,
             verify_ids[0..L],
             row_parent[0..L],
             pred_ids[0..L],
@@ -1404,91 +1358,17 @@ pub const Qwen4NativeRunner = struct {
             self.rt.waitPendingClears();
         }
         try es.states.ensureAllTailCaps(@intCast(run_tokens.len));
-
-        const h: usize = @intCast(self.weights.cfg.hidden_size);
-        const n_gdn = es.states.gdn.len;
-        const n_full = es.states.full.len;
-        var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
-        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
-        const btopk: i32 = @intCast(@max(
-            @as(usize, 64),
-            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
-        ));
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
 
         var pos_off: usize = 0;
         var last_gpu_argmax: i32 = -1;
         while (pos_off < run_tokens.len) {
-            const start_pos: i32 = if (n_full > 0) es.states.full[0].offset else 0;
             const max_chunk: usize = @min(moe_chunk, MAX_CHUNK_DENSE);
             const chunk_len = @min(max_chunk, run_tokens.len - pos_off);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
-
-            try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
-
-            var ple_cb_ctx = PlePrepCtx{
-                .runner = self,
-                .ids = chunk,
-                .next_hist = es.states.ple.history,
-            };
-
-            for (0..n_gdn) |gi| gdn_views[gi] = es.states.gdn[gi].toView();
-            for (0..n_full) |fi| full_views[fi] = es.states.full[fi].toView(0, btopk);
-
-            const tail_window_start: usize = run_tokens.len -| Qwen4NativeDFlash2.ring_capacity;
-            const want_ds2_taps = (self.ds2 != null) and (pos_off + chunk_len + 3 > run_tokens.len);
-            const want_taps = ((self.df2 != null) and (pos_off + chunk_len > tail_window_start)) or want_ds2_taps;
-            const pinp: qwen4_nv.Qwen4PrefillInputs = .{
-                .embed_bf16 = self.embed_scratch.ptr,
-                .ple_emb_bf16 = null,
-                .ple_anc = null,
-                .ple_prep_cb = &PlePrepCtx.runLinear,
-                .ple_prep_ctx = &ple_cb_ctx,
-                .ple_conv_state_ptr = es.states.ple.conv_state.ptr(),
-                .ple_conv_nbytes = es.states.ple.conv_state.nbytes(),
-                .S = @intCast(chunk_len),
-                .start_pos = start_pos,
-                .compute_logits = if (is_last) 2 else 0,
-                .capture_taps = if (want_taps) 1 else 0,
-                .mrope_cos_sin = null,
-                .gdn_states = &gdn_views,
-                .full_states = &full_views,
-            };
-            if (self.df2) |df2| df2.sync();
-            var pout: qwen4_nv.Qwen4PrefillOutputs = std.mem.zeroes(qwen4_nv.Qwen4PrefillOutputs);
-            if (qwen4_nv.qwen4_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
-                return error.Qwen4NativePrefillFailed;
-            }
-            es.states.ple.history = ple_cb_ctx.next_hist;
-
-            if (self.df2) |df2| {
-                if (want_taps) {
-                    if (pout.tap_bf16) |tap_ptr| {
-                        try df2.observePrefillWindow(slot, tap_ptr, pos_off, chunk_len, run_tokens.len, is_last);
-                    }
-                } else {
-                    df2.advanceSkippedSlot(slot, chunk_len);
-                }
-            }
-
-            for (0..n_full) |fi| es.states.full[fi].offset += @intCast(chunk_len);
-            if (self.ds2) |ds2| {
-                if (want_ds2_taps or is_last) {
-                    const st_ds2 = try ds2.slotState(slot);
-                    const new_kv_len: i32 = if (n_full > 0) es.states.full[0].offset else 0;
-                    st_ds2.observePrefillChunk(
-                        pout.tap_bf16,
-                        ds2_mod.dspine2_tap_ids.len,
-                        if (is_last) pout.last_hidden_bf16 else null,
-                        chunk_len,
-                        new_kv_len,
-                        &pout.qsa_top_b,
-                        &pout.qsa_btopk,
-                    );
-                }
-            }
-            if (is_last) last_gpu_argmax = pout.argmax_id;
+            const res = try self.runPrefillChunkOnSlot(slot, &es.states, chunk, pos_off, run_tokens.len, is_last, false, false);
+            if (is_last) last_gpu_argmax = res.gpu_argmax;
             pos_off += chunk_len;
         }
 
@@ -1562,13 +1442,6 @@ pub const Qwen4NativeRunner = struct {
             self.rt.waitPendingClears();
         }
 
-        const h: usize = @intCast(self.weights.cfg.hidden_size);
-        const n_gdn = st.gdn.len;
-        const n_full = st.full.len;
-        const btopk: i32 = @intCast(@max(
-            @as(usize, 64),
-            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
-        ));
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
         const chunk_cap = @min(@max(max_chunk_tokens, 1), @min(moe_chunk, MAX_CHUNK_DENSE));
         const chunk_len = @min(chunk_cap, full_prompt.len - cur_off);
@@ -1576,89 +1449,15 @@ pub const Qwen4NativeRunner = struct {
         const is_last = (cur_off + chunk_len == full_prompt.len);
 
         try self.ensureTailCapsSynced(st, @intCast(chunk_len));
-        try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
-
-        var ple_cb_ctx = PlePrepCtx{
-            .runner = self,
-            .ids = chunk,
-            .next_hist = st.ple.history,
-        };
-
-        var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
-        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
-        const start_pos: i32 = if (n_full > 0) st.full[0].offset else 0;
-        for (0..n_gdn) |gi| gdn_views[gi] = st.gdn[gi].toView();
-        for (0..n_full) |fi| full_views[fi] = st.full[fi].toView(if (slot == 0) self.qsa_n_complete[fi] else 0, btopk);
-
-        const tail_window_start: usize = full_prompt.len -| Qwen4NativeDFlash2.ring_capacity;
-        const want_ds2_taps = (self.ds2 != null) and (cur_off + chunk_len + 3 > full_prompt.len);
-        const want_taps = ((self.df2 != null) and (cur_off + chunk_len > tail_window_start)) or want_ds2_taps;
-        const pinp: qwen4_nv.Qwen4PrefillInputs = .{
-            .embed_bf16 = self.embed_scratch.ptr,
-            .ple_emb_bf16 = null,
-            .ple_anc = null,
-            .ple_prep_cb = &PlePrepCtx.runLinear,
-            .ple_prep_ctx = &ple_cb_ctx,
-            .ple_conv_state_ptr = st.ple.conv_state.ptr(),
-            .ple_conv_nbytes = st.ple.conv_state.nbytes(),
-            .S = @intCast(chunk_len),
-            .start_pos = start_pos,
-            .compute_logits = if (is_last) 2 else 0,
-            .capture_taps = if (want_taps) 1 else 0,
-            .mrope_cos_sin = null,
-            .gdn_states = &gdn_views,
-            .full_states = &full_views,
-        };
-        if (self.df2) |df2| df2.sync();
-        var pout: qwen4_nv.Qwen4PrefillOutputs = std.mem.zeroes(qwen4_nv.Qwen4PrefillOutputs);
-        if (qwen4_nv.qwen4_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
-            return error.Qwen4NativePrefillFailed;
-        }
-        st.ple.history = ple_cb_ctx.next_hist;
-
-        if (self.df2) |df2| {
-            if (want_taps) {
-                if (pout.tap_bf16) |tap_ptr| {
-                    try df2.observePrefillWindow(slot, tap_ptr, cur_off, chunk_len, full_prompt.len, is_last);
-                }
-            } else {
-                df2.advanceSkippedSlot(slot, chunk_len);
-            }
-        }
-
-        for (0..n_full) |fi| st.full[fi].offset += @intCast(chunk_len);
-        if (slot == 0) {
-            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk_len), null, &self.qsa_pending_len, &self.qsa_n_complete)) {
-                for (0..n_full) |fi| {
-                    if (pout.full_raw_k[fi]) |raw_ptr| {
-                        self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
-                    }
-                }
-            }
-        }
-        if (self.ds2) |ds2| {
-            if (want_ds2_taps or is_last) {
-                const st_ds2 = try ds2.slotState(slot);
-                const new_kv_len: i32 = if (n_full > 0) st.full[0].offset else 0;
-                st_ds2.observePrefillChunk(
-                    pout.tap_bf16,
-                    ds2_mod.dspine2_tap_ids.len,
-                    if (is_last) pout.last_hidden_bf16 else null,
-                    chunk_len,
-                    new_kv_len,
-                    &pout.qsa_top_b,
-                    &pout.qsa_btopk,
-                );
-            }
-        }
+        const res = try self.runPrefillChunkOnSlot(slot, st, chunk, cur_off, full_prompt.len, is_last, false, false);
         if (slot == 0) {
             try self.active_tokens.appendSlice(self.allocator, chunk);
         }
 
         out_consumed.* = cur_off + chunk_len;
         if (!is_last) return false;
-        if (pout.argmax_id < 0) return error.MissingLogits;
-        const out_id: u32 = @intCast(pout.argmax_id);
+        if (res.gpu_argmax < 0) return error.MissingLogits;
+        const out_id: u32 = @intCast(res.gpu_argmax);
         sp.recordPrompt(full_prompt, out_id);
         out_first_token.* = out_id;
         return true;
@@ -1722,10 +1521,7 @@ pub const Qwen4NativeRunner = struct {
         const h: usize = @intCast(self.weights.cfg.hidden_size);
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(@max(
-            @as(usize, 64),
-            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
-        ));
+        const btopk = self.qsaBtopk();
 
         var gdn_views: [16][36]qwen4_nv.Qwen4GdnStateView = undefined;
         var full_views: [16][16]qwen4_nv.Qwen4FullStateView = undefined;
@@ -2034,10 +1830,7 @@ pub const Qwen4NativeRunner = struct {
         const nh = self.weights.ple.table_store.heads.len;
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(@max(
-            @as(usize, 64),
-            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
-        ));
+        const btopk = self.qsaBtopk();
 
         self.rt.waitPendingClears();
 
@@ -2060,20 +1853,20 @@ pub const Qwen4NativeRunner = struct {
             const st = try self.slotStates(slot);
             // Reserve at least 1 anchor row for each remaining slot so total_S stays <= Q4_MAX_L (64).
             const max_slot_l = @min(@as(usize, 8), (64 - total_S) -| (B - 1 - i));
-            const L = @max(@as(usize, 1), @min(1 + draft_lens[i], max_slot_l));
+            const start_pos: i32 = if (n_full > 0) st.full[0].offset else 0;
+            const L = native_spec.buildVerifyTree(
+                anchors[i],
+                draft_toks[i][0..draft_lens[i]],
+                draft_pars[i][0..draft_lens[i]],
+                true,
+                @max(@as(usize, 1), max_slot_l),
+                &verify_ids[i],
+                &row_parent[i],
+                &positions[i],
+                start_pos,
+            );
             L_arr[i] = L;
             row_off[i] = total_S;
-
-            var depth: [8]i32 = undefined;
-            verify_ids[i][0] = anchors[i];
-            row_parent[i][0] = -1;
-            depth[0] = 0;
-            for (0..L - 1) |k| {
-                verify_ids[i][k + 1] = draft_toks[i][k];
-                const rp: i32 = if (draft_pars[i][k] < 0) 0 else draft_pars[i][k] + 1;
-                row_parent[i][k + 1] = rp;
-                depth[k + 1] = depth[@intCast(rp)] + 1;
-            }
 
             try self.ensureTailCapsSynced(st, @intCast(L));
             try self.weights.dequantizeEmbedRows(verify_ids[i][0..L], self.embed_scratch[total_S * h .. (total_S + L) * h]);
@@ -2086,9 +1879,7 @@ pub const Qwen4NativeRunner = struct {
             };
 
             const dfs_len = buildHeavyLightDfsTape(row_parent[i][0..L], &dfs_tape[i]);
-            const start_pos: i32 = if (n_full > 0) st.full[0].offset else 0;
             for (0..L) |r| {
-                positions[i][r] = start_pos + depth[r];
                 for (0..4) |j| {
                     conv_anc[i][r * 4 + j] = walkTreeUp(row_parent[i][0..L], r, 3 - j);
                 }

@@ -356,15 +356,33 @@ fn parseSingleToolCallJson(allocator: std.mem.Allocator, json_text: []const u8) 
     };
 }
 
+fn sortedObjectKeys(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![][]const u8 {
+    const keys = try allocator.dupe([]const u8, obj.keys());
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return keys;
+}
+
 fn parseToolCallObject(allocator: std.mem.Allocator, json_text: []const u8) !?ToolCall {
-    // Extract "name" value
-    const fn_name = try extractJsonStringValue(allocator, json_text, "name") orelse return null;
+    const parsed = parseLooseJsonObject(allocator, json_text) orelse return null;
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const name_val = obj.get("name") orelse return null;
+    const name_str = switch (name_val) {
+        .string => |s| s,
+        else => return null,
+    };
+    const fn_name = try allocator.dupe(u8, name_str);
     errdefer allocator.free(fn_name);
 
-    // Extract "arguments" value (should be a JSON object string)
-    const args = try extractJsonStringValue(allocator, json_text, "arguments") orelse
-        try extractJsonObjectValue(allocator, json_text, "arguments") orelse
-        try allocator.dupe(u8, "{}");
+    const args = if (obj.get("arguments")) |a| switch (a) {
+        .string => |s| try allocator.dupe(u8, s),
+        .object => try std.json.Stringify.valueAlloc(allocator, a, .{}),
+        else => try allocator.dupe(u8, "{}"),
+    } else try allocator.dupe(u8, "{}");
     errdefer allocator.free(args);
 
     const id = try newCallId(allocator);
@@ -383,62 +401,6 @@ fn parseToolCallObject(allocator: std.mem.Allocator, json_text: []const u8) !?To
     };
 }
 
-/// Extract a string value for a given key from JSON text.
-/// Very simple parser — assumes `"key": "value"` format.
-fn extractJsonStringValue(allocator: std.mem.Allocator, text: []const u8, key: []const u8) !?[]u8 {
-    const key_pattern = try std.fmt.allocPrint(allocator, "\"{s}\"", .{key});
-    defer allocator.free(key_pattern);
-
-    const key_idx = std.mem.indexOf(u8, text, key_pattern) orelse return null;
-    const after_key = text[key_idx + key_pattern.len ..];
-
-    // Skip whitespace and colon
-    var val_start: usize = 0;
-    while (val_start < after_key.len and (after_key[val_start] == ' ' or after_key[val_start] == '\t' or after_key[val_start] == '\n' or after_key[val_start] == '\r' or after_key[val_start] == ':')) {
-        val_start += 1;
-    }
-    if (val_start >= after_key.len or after_key[val_start] != '"') return null;
-
-    // Find closing quote (skip escaped quotes)
-    var pos = val_start + 1;
-    while (pos < after_key.len) : (pos += 1) {
-        if (after_key[pos] == '"' and after_key[pos - 1] != '\\') break;
-    }
-    if (pos >= after_key.len) return null;
-
-    return try allocator.dupe(u8, after_key[val_start + 1 .. pos]);
-}
-
-/// Extract a JSON object value for a given key.
-fn extractJsonObjectValue(allocator: std.mem.Allocator, text: []const u8, key: []const u8) !?[]u8 {
-    const key_pattern = try std.fmt.allocPrint(allocator, "\"{s}\"", .{key});
-    defer allocator.free(key_pattern);
-
-    const key_idx = std.mem.indexOf(u8, text, key_pattern) orelse return null;
-    const after_key = text[key_idx + key_pattern.len ..];
-
-    // Skip whitespace and colon
-    var val_start: usize = 0;
-    while (val_start < after_key.len and (after_key[val_start] == ' ' or after_key[val_start] == '\t' or after_key[val_start] == '\n' or after_key[val_start] == '\r' or after_key[val_start] == ':')) {
-        val_start += 1;
-    }
-    if (val_start >= after_key.len or after_key[val_start] != '{') return null;
-
-    // Find matching brace
-    var depth: i32 = 0;
-    var pos = val_start;
-    while (pos < after_key.len) : (pos += 1) {
-        if (after_key[pos] == '{') depth += 1;
-        if (after_key[pos] == '}') {
-            depth -= 1;
-            if (depth == 0) break;
-        }
-    }
-    if (depth != 0) return null;
-
-    return try allocator.dupe(u8, after_key[val_start .. pos + 1]);
-}
-
 // ============================================================
 // Prompt Building — inject tool definitions into system message
 // ============================================================
@@ -451,13 +413,11 @@ pub fn buildToolSystemPrompt(
     model_family: ModelFamily,
 ) ![]u8 {
     switch (model_family) {
-        .llama => return try buildLlamaToolPrompt(allocator, tools),
+        .llama, .deepseek, .unknown => return try buildLlamaToolPrompt(allocator, tools),
         .qwen => return try buildQwenToolPrompt(allocator, tools),
-        .deepseek => return try buildDeepSeekToolPrompt(allocator, tools),
         .inkling => return try buildInklingToolDeclare(allocator, tools),
         .muse_glimmer => return try buildAtemToolPrompt(allocator, tools),
         .gemma4 => return try buildGemma4ToolPrompt(allocator, tools),
-        .unknown => return try buildGenericToolPrompt(allocator, tools),
     }
 }
 
@@ -550,7 +510,7 @@ fn buildQwenToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefiniti
 }
 
 /// Append a JSON-quoted string literal (with escapes) to `buf`.
-fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+pub fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try buf.append(allocator, '"');
     for (s) |ch| {
         switch (ch) {
@@ -570,15 +530,6 @@ fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []
         }
     }
     try buf.append(allocator, '"');
-}
-
-fn buildDeepSeekToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
-    // DeepSeek uses a similar format to Llama
-    return try buildLlamaToolPrompt(allocator, tools);
-}
-
-fn buildGenericToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
-    return try buildLlamaToolPrompt(allocator, tools);
 }
 
 fn buildAtemToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
@@ -986,13 +937,8 @@ fn parseInklingPayload(allocator: std.mem.Allocator, payload: []const u8, header
 pub fn appendSortedJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: std.json.Value) !void {
     switch (value) {
         .object => |obj| {
-            const keys = try allocator.dupe([]const u8, obj.keys());
+            const keys = try sortedObjectKeys(allocator, obj);
             defer allocator.free(keys);
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lt(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.lt);
             try out.append(allocator, '{');
             for (keys, 0..) |k, i| {
                 if (i > 0) try out.append(allocator, ',');
@@ -1055,13 +1001,8 @@ pub fn appendInklingNativeCall(out: *std.ArrayList(u8), allocator: std.mem.Alloc
     try out.appendSlice(allocator, ",\"args\":{");
     if (arguments) |args| {
         if (args == .object) {
-            const keys = try allocator.dupe([]const u8, args.object.keys());
+            const keys = try sortedObjectKeys(allocator, args.object);
             defer allocator.free(keys);
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lt(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.lt);
             for (keys, 0..) |k, i| {
                 if (i > 0) try out.append(allocator, ',');
                 try appendJsonString(out, allocator, k);
@@ -1260,7 +1201,7 @@ fn appendGemma4Upper(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: [
     for (s) |ch| try buf.append(allocator, std.ascii.toUpper(ch));
 }
 
-fn appendGemma4Arg(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: std.json.Value, escape_keys: bool) !void {
+pub fn appendGemma4ArgValue(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: std.json.Value, escape_keys: bool) !void {
     switch (val) {
         .string => |s| {
             try buf.appendSlice(allocator, gemma4_str_delim);
@@ -1282,19 +1223,14 @@ fn appendGemma4Arg(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: s
             try buf.append(allocator, '[');
             for (arr.items, 0..) |item, i| {
                 if (i > 0) try buf.append(allocator, ',');
-                try appendGemma4Arg(buf, allocator, item, escape_keys);
+                try appendGemma4ArgValue(buf, allocator, item, escape_keys);
             }
             try buf.append(allocator, ']');
         },
         .object => |obj| {
             try buf.append(allocator, '{');
-            const keys = try allocator.dupe([]const u8, obj.keys());
+            const keys = try sortedObjectKeys(allocator, obj);
             defer allocator.free(keys);
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lt(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.lt);
             for (keys, 0..) |k, i| {
                 if (i > 0) try buf.append(allocator, ',');
                 if (escape_keys) {
@@ -1305,7 +1241,7 @@ fn appendGemma4Arg(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: s
                     try buf.appendSlice(allocator, k);
                 }
                 try buf.append(allocator, ':');
-                try appendGemma4Arg(buf, allocator, obj.get(k).?, escape_keys);
+                try appendGemma4ArgValue(buf, allocator, obj.get(k).?, escape_keys);
             }
             try buf.append(allocator, '}');
         },
@@ -1313,13 +1249,8 @@ fn appendGemma4Arg(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: s
 }
 
 fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, props: std.json.ObjectMap) !void {
-    const keys = try allocator.dupe([]const u8, props.keys());
+    const keys = try sortedObjectKeys(allocator, props);
     defer allocator.free(keys);
-    std.mem.sort([]const u8, keys, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
     var first = true;
     for (keys) |k| {
         const val = props.get(k) orelse continue;
@@ -1347,20 +1278,15 @@ fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator,
             if (val.object.get("enum")) |ev| {
                 if (add_comma) try buf.append(allocator, ',') else add_comma = true;
                 try buf.appendSlice(allocator, "enum:");
-                try appendGemma4Arg(buf, allocator, ev, true);
+                try appendGemma4ArgValue(buf, allocator, ev, true);
             }
         } else if (std.ascii.eqlIgnoreCase(typ_str, "array")) {
             if (val.object.get("items")) |iv| {
                 if (iv == .object and iv.object.count() > 0) {
                     if (add_comma) try buf.append(allocator, ',') else add_comma = true;
                     try buf.appendSlice(allocator, "items:{");
-                    const ikeys = try allocator.dupe([]const u8, iv.object.keys());
+                    const ikeys = try sortedObjectKeys(allocator, iv.object);
                     defer allocator.free(ikeys);
-                    std.mem.sort([]const u8, ikeys, {}, struct {
-                        fn lt(_: void, a: []const u8, b: []const u8) bool {
-                            return std.mem.lessThan(u8, a, b);
-                        }
-                    }.lt);
                     var ifirst = true;
                     for (ikeys) |ik| {
                         const ival = iv.object.get(ik) orelse continue;
@@ -1389,7 +1315,7 @@ fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator,
                         } else {
                             try buf.appendSlice(allocator, ik);
                             try buf.append(allocator, ':');
-                            try appendGemma4Arg(buf, allocator, ival, true);
+                            try appendGemma4ArgValue(buf, allocator, ival, true);
                         }
                     }
                     try buf.append(allocator, '}');
@@ -1490,25 +1416,14 @@ fn buildGemma4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefini
 pub fn appendGemma4NativeCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, arguments: ?std.json.Value) !void {
     try out.appendSlice(allocator, "<|tool_call>call:");
     try out.appendSlice(allocator, name);
-    try out.append(allocator, '{');
     if (arguments) |args| {
         if (args == .object) {
-            const keys = try allocator.dupe([]const u8, args.object.keys());
-            defer allocator.free(keys);
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lt(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.lt);
-            for (keys, 0..) |k, i| {
-                if (i > 0) try out.append(allocator, ',');
-                try out.appendSlice(allocator, k);
-                try out.append(allocator, ':');
-                try appendGemma4Arg(out, allocator, args.object.get(k).?, false);
-            }
+            try appendGemma4ArgValue(out, allocator, args, false);
+            try out.appendSlice(allocator, "<tool_call|>");
+            return;
         }
     }
-    try out.appendSlice(allocator, "}<tool_call|>");
+    try out.appendSlice(allocator, "{}<tool_call|>");
 }
 
 const Gemma4ArgParser = struct {

@@ -90,18 +90,10 @@ pub const MuseGlimmerVisionNative = struct {
         const self = try allocator.create(MuseGlimmerVisionNative);
         errdefer allocator.destroy(self);
 
-        var owns_rt = false;
-        const rt = if (shared_rt) |r| r else blk: {
-            const owned = try allocator.create(MetalRuntime);
-            errdefer allocator.destroy(owned);
-            owned.* = try MetalRuntime.init(0.75);
-            owns_rt = true;
-            break :blk owned;
-        };
-        errdefer if (owns_rt) {
-            rt.deinit();
-            allocator.destroy(rt);
-        };
+        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        errdefer rt_handle.deinit(allocator);
+        const rt = rt_handle.rt;
+        const owns_rt = rt_handle.owns_rt;
 
         var mm = try MmContext.init(rt);
         errdefer mm.deinit();
@@ -188,10 +180,7 @@ pub const MuseGlimmerVisionNative = struct {
         self.allocator.free(self.pos_table_f32);
         self.patch_emb.deinit(self.rt);
         self.mm.deinit();
-        if (self.owns_rt) {
-            self.rt.deinit();
-            self.allocator.destroy(self.rt);
-        }
+        (nw.RuntimeHandle{ .rt = self.rt, .owns_rt = self.owns_rt }).deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -403,68 +392,35 @@ test "MuseGlimmerVisionNative zero-MLX toy safetensors encode test" {
     const AD_OUT: usize = 80;
     const OUT_H: usize = 128;
 
-    const Spec = struct { name: []const u8, s0: usize, s1: usize };
-    const specs = [_]Spec{
-        .{ .name = "vision_tower.patch_embedder.patch_embedding.weight", .s0 = H, .s1 = PDIM },
-        .{ .name = "vision_tower.patch_embedder.position_embedding_table.weight", .s0 = PH * PW, .s1 = H },
-        .{ .name = "vision_tower.ln_pre.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.ln_pre.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.norm1.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.norm1.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.norm2.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.norm2.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.attn.q_proj.weight", .s0 = H, .s1 = H },
-        .{ .name = "vision_tower.layers.0.attn.q_proj.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.attn.k_proj.weight", .s0 = H, .s1 = H },
-        .{ .name = "vision_tower.layers.0.attn.k_proj.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.attn.v_proj.weight", .s0 = H, .s1 = H },
-        .{ .name = "vision_tower.layers.0.attn.v_proj.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.attn.proj.weight", .s0 = H, .s1 = H },
-        .{ .name = "vision_tower.layers.0.attn.proj.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.mlp.fc1.weight", .s0 = I, .s1 = H },
-        .{ .name = "vision_tower.layers.0.mlp.fc1.bias", .s0 = I, .s1 = 0 },
-        .{ .name = "vision_tower.layers.0.mlp.fc2.weight", .s0 = H, .s1 = I },
-        .{ .name = "vision_tower.layers.0.mlp.fc2.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.ln_post.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_tower.ln_post.bias", .s0 = H, .s1 = 0 },
-        .{ .name = "vision_adapter.fc1.weight", .s0 = AD_MID, .s1 = SHUF },
-        .{ .name = "vision_adapter.fc2.weight", .s0 = AD_OUT, .s1 = AD_MID },
-        .{ .name = "vision_projection.weight", .s0 = OUT_H, .s1 = AD_OUT },
+    const tf = @import("../common/toy_model_fixture.zig");
+    const specs = [_]tf.PatternSpec{
+        .{ .name = "vision_tower.patch_embedder.patch_embedding.weight", .shape = &.{ H, PDIM } },
+        .{ .name = "vision_tower.patch_embedder.position_embedding_table.weight", .shape = &.{ PH * PW, H } },
+        .{ .name = "vision_tower.ln_pre.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.ln_pre.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.norm1.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.norm1.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.norm2.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.norm2.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.attn.q_proj.weight", .shape = &.{ H, H } },
+        .{ .name = "vision_tower.layers.0.attn.q_proj.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.attn.k_proj.weight", .shape = &.{ H, H } },
+        .{ .name = "vision_tower.layers.0.attn.k_proj.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.attn.v_proj.weight", .shape = &.{ H, H } },
+        .{ .name = "vision_tower.layers.0.attn.v_proj.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.attn.proj.weight", .shape = &.{ H, H } },
+        .{ .name = "vision_tower.layers.0.attn.proj.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.layers.0.mlp.fc1.weight", .shape = &.{ I, H } },
+        .{ .name = "vision_tower.layers.0.mlp.fc1.bias", .shape = &.{I} },
+        .{ .name = "vision_tower.layers.0.mlp.fc2.weight", .shape = &.{ H, I } },
+        .{ .name = "vision_tower.layers.0.mlp.fc2.bias", .shape = &.{H} },
+        .{ .name = "vision_tower.ln_post.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.ln_post.bias", .shape = &.{H} },
+        .{ .name = "vision_adapter.fc1.weight", .shape = &.{ AD_MID, SHUF } },
+        .{ .name = "vision_adapter.fc2.weight", .shape = &.{ AD_OUT, AD_MID } },
+        .{ .name = "vision_projection.weight", .shape = &.{ OUT_H, AD_OUT } },
     };
-
-    var hdr: std.ArrayListUnmanaged(u8) = .empty;
-    defer hdr.deinit(alloc);
-    try hdr.append(alloc, '{');
-    var data_off: usize = 0;
-    for (specs, 0..) |sp, si| {
-        if (si > 0) try hdr.append(alloc, ',');
-        const ne = if (sp.s1 == 0) sp.s0 else sp.s0 * sp.s1;
-        const nb = ne * @sizeOf(f32);
-        var b: [256]u8 = undefined;
-        const entry = if (sp.s1 == 0)
-            try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, data_off, data_off + nb })
-        else
-            try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, sp.s1, data_off, data_off + nb });
-        try hdr.appendSlice(alloc, entry);
-        data_off += nb;
-    }
-    try hdr.append(alloc, '}');
-
-    const payload = try alloc.alloc(f32, data_off / @sizeOf(f32));
-    defer alloc.free(payload);
-    for (payload, 0..) |*v, i| {
-        const k: i32 = @intCast((i * 13 + 7) % 19);
-        v.* = @as(f32, @floatFromInt(k - 9)) * 0.05;
-    }
-
-    const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
-    try std.testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    const hl = std.mem.toBytes(@as(u64, hdr.items.len));
-    try std.testing.expectEqual(@as(isize, 8), std.c.write(fd, &hl, 8));
-    try std.testing.expectEqual(@as(isize, @intCast(hdr.items.len)), std.c.write(fd, hdr.items.ptr, hdr.items.len));
-    const pb = std.mem.sliceAsBytes(payload);
-    try std.testing.expectEqual(@as(isize, @intCast(pb.len)), std.c.write(fd, pb.ptr, pb.len));
+    try tf.writePatternedSafetensors(alloc, st_path, &specs, 0.0, 13, 7, 19, 9, 0.05);
 
     var idx = try st_mod.buildIndex(alloc, dir_path);
     defer idx.deinit();

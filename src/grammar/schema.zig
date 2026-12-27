@@ -161,31 +161,36 @@ const Compiler = struct {
         return .{ .min = min, .max = max };
     }
 
-    /// `"` then between min and max characters then `"`.
-    fn stringBounded(self: *Compiler, min: usize, max: ?usize) !u32 {
+    /// Tail automaton starting at `start_k` emitted elements, repeating `step` until `close`
+    /// with total count in `[min, max]` (unbounded when `max == null`).
+    fn repeatSuffix(self: *Compiler, start_k: usize, min: usize, max: ?usize, step: []const u32, close: u32) !u32 {
         const g = self.g;
-        const char = try self.charRule();
-        const quote = try g.byte('"');
-        const last = max orelse min;
+        const last = max orelse @max(min, start_k);
         const states = try self.alloc().alloc(u32, last + 1);
-        for (states) |*s| s.* = try g.rule();
+        for (states[start_k..]) |*s| s.* = try g.rule();
+        var seq_buf: [4]u32 = undefined;
+        @memcpy(seq_buf[0..step.len], step);
         var k: usize = last + 1;
-        while (k > 0) {
+        while (k > start_k) {
             k -= 1;
-            if (k < min) {
-                try g.alt(states[k], &.{ char, states[k + 1] });
-            } else if (max != null and k == last) {
-                try g.alt(states[k], &.{quote});
-            } else if (max == null) {
-                try g.alt(states[k], &.{quote});
-                try g.alt(states[k], &.{ char, states[k] });
-            } else {
-                try g.alt(states[k], &.{quote});
-                try g.alt(states[k], &.{ char, states[k + 1] });
+            if (k >= min) try g.alt(states[k], &.{close});
+            if (max == null and k == last) {
+                seq_buf[step.len] = states[k];
+                try g.alt(states[k], seq_buf[0 .. step.len + 1]);
+            } else if (k < last) {
+                seq_buf[step.len] = states[k + 1];
+                try g.alt(states[k], seq_buf[0 .. step.len + 1]);
             }
         }
-        const r = try g.rule();
-        try g.alt(r, &.{ quote, states[0] });
+        return states[start_k];
+    }
+
+    /// `"` then between min and max characters then `"`.
+    fn stringBounded(self: *Compiler, min: usize, max: ?usize) !u32 {
+        const quote = try self.g.byte('"');
+        const tail = try self.repeatSuffix(0, min, max, &.{try self.charRule()}, quote);
+        const r = try self.g.rule();
+        try self.g.alt(r, &.{ quote, tail });
         return r;
     }
 
@@ -217,10 +222,8 @@ const Compiler = struct {
         try g.alt(r, &.{ try g.byte(0xF0), try g.term(range(0x90, 0xBF)), cont, cont });
         try g.alt(r, &.{ try g.term(range(0xF1, 0xF3)), cont, cont, cont });
         try g.alt(r, &.{ try g.byte(0xF4), try g.term(range(0x80, 0x8F)), cont, cont });
-        var esc = automaton.ByteSet{ 0, 0, 0, 0 };
-        for ("\"\\/bfnrt") |ch| esc = automaton.byteSetUnion(esc, range(ch, ch));
         const backslash = try g.byte('\\');
-        try g.alt(r, &.{ backslash, try g.term(esc) });
+        try g.alt(r, &.{ backslash, try g.term(byteSetChars("\"\\/bfnrt")) });
         const hex = try g.term(automaton.byteSetUnion(range('0', '9'), automaton.byteSetUnion(range('a', 'f'), range('A', 'F'))));
         try g.alt(r, &.{ backslash, try g.byte('u'), hex, hex, hex, hex });
         self.char = r;
@@ -261,10 +264,10 @@ const Compiler = struct {
         try g.alt(frac, &.{ try g.byte('.'), digit, digits });
         const sign = try g.rule();
         try g.alt(sign, &.{});
-        try g.alt(sign, &.{try g.term(automaton.byteSetUnion(automaton.byteSetRange('+', '+'), automaton.byteSetRange('-', '-')))});
+        try g.alt(sign, &.{try g.term(byteSetChars("+-"))});
         const exp = try g.rule();
         try g.alt(exp, &.{});
-        try g.alt(exp, &.{ try g.term(automaton.byteSetUnion(automaton.byteSetRange('e', 'e'), automaton.byteSetRange('E', 'E'))), sign, digit, digits });
+        try g.alt(exp, &.{ try g.term(byteSetChars("eE")), sign, digit, digits });
         const r = try g.rule();
         try g.alt(r, &.{ try self.integerRule(), frac, exp });
         self.number = r;
@@ -395,35 +398,24 @@ const Compiler = struct {
             else => return self.diag.set("'items' must be a schema (tuple 'items' is not supported)", .{}),
         } else try self.anyValue();
         const bd = try self.bounds(obj, "minItems", "maxItems");
-        const comma = try g.byte(',');
         const close = try g.byte(']');
-        const last = bd.max orelse @max(bd.min, 1);
-        // t[k]: k items emitted (k >= 1).
-        const t = try self.alloc().alloc(u32, last + 1);
-        for (t) |*x| x.* = try g.rule();
-        var k: usize = last + 1;
-        while (k > 1) {
-            k -= 1;
-            if (k < bd.min) {
-                try g.alt(t[k], &.{ comma, item, t[k + 1] });
-            } else if (bd.max != null and k == last) {
-                try g.alt(t[k], &.{close});
-            } else if (bd.max == null and k == last) {
-                try g.alt(t[k], &.{close});
-                try g.alt(t[k], &.{ comma, item, t[k] });
-            } else {
-                try g.alt(t[k], &.{close});
-                try g.alt(t[k], &.{ comma, item, t[k + 1] });
-            }
-        }
         const body = try g.rule();
         if (bd.min == 0) try g.alt(body, &.{close});
-        if (bd.max == null or bd.max.? > 0) try g.alt(body, &.{ item, t[1] });
+        if (bd.max == null or bd.max.? > 0) {
+            const tail = try self.repeatSuffix(1, bd.min, bd.max, &.{ try g.byte(','), item }, close);
+            try g.alt(body, &.{ item, tail });
+        }
         const r = try g.rule();
         try g.alt(r, &.{ try g.byte('['), body });
         return r;
     }
 };
+
+fn byteSetChars(chars: []const u8) automaton.ByteSet {
+    var set = automaton.ByteSet{ 0, 0, 0, 0 };
+    for (chars) |ch| set = automaton.byteSetUnion(set, automaton.byteSetRange(ch, ch));
+    return set;
+}
 
 fn inList(list: []const []const u8, key: []const u8) bool {
     for (list) |k| if (std.mem.eql(u8, k, key)) return true;

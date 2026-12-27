@@ -26,10 +26,9 @@ const state_mod = @import("../state.zig");
 const utils_mod = @import("../utils.zig");
 const http_mod = @import("../http.zig");
 const sse_mod = @import("../sse.zig");
-const streaming_mod = @import("../streaming.zig");
-const metrics_mod = @import("../metrics.zig");
 const openai_mod = @import("../openai.zig");
 const structured_output = @import("../structured_output.zig");
+const turn_mod = @import("../turn.zig");
 
 pub const translate = @import("translate.zig");
 pub const format = @import("format.zig");
@@ -277,18 +276,6 @@ fn handleResponsesStream(
         .vision = prepared.vision,
     };
 
-    const request_id = state.next_request_id.fetchAdd(1, .monotonic);
-    const req_state = try engine.RequestState.init(allocator, request_id, request_config);
-    // The wait is conditional: fallible SSE writes between here and the push
-    // can return early with the request never submitted, and an unsubmitted
-    // request never gets engine_done set.
-    var req_submitted = false;
-    defer {
-        if (req_submitted) req_state.waitEngineDone(io);
-        req_state.deinit();
-    }
-    prepared.vision = null;
-
     try sse_mod.writeSSEHeaders(connection, io);
     status_out.* = 200; // SSE headers committed as 200; failures are in-stream events
     var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
@@ -301,26 +288,13 @@ fn handleResponsesStream(
     defer allocator.free(created_payload);
     try sse.sendNamedEvent("response.created", created_payload);
 
-    _ = state.active_requests.fetchAdd(1, .monotonic);
-    defer _ = state.active_requests.fetchSub(1, .monotonic);
+    var turn: turn_mod.EngineTurn = undefined;
+    try turn.start(allocator, io, state, request_config, &prepared.vision, connection);
+    defer turn.deinit();
 
-    var node = engine.QueueNode.init(req_state);
-    state.request_queue.push(&node);
-    req_submitted = true;
-
-    // Cancel generation on client disconnect (e.g. Codex Ctrl+C) and send
-    // SSE keepalives every 5s during long cold prefills so clients never time out.
-    var watch_future = try io.concurrent(streaming_mod.watchDisconnect, .{ io, connection, req_state });
-    defer watch_future.cancel(io);
-    var stop_keepalive = std.atomic.Value(bool).init(false);
-    var ka_future = try io.concurrent(streaming_mod.keepAliveLoop, .{ io, &sse, &stop_keepalive });
-    var ka_running = true;
-    defer {
-        if (ka_running) {
-            stop_keepalive.store(true, .release);
-            ka_future.cancel(io);
-        }
-    }
+    var ka = turn_mod.KeepAlive{ .io = io };
+    try ka.start(io, &sse, .comment);
+    defer ka.stop();
 
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
@@ -329,41 +303,25 @@ fn handleResponsesStream(
     var finish_reason: []const u8 = "stop";
     const family = openai_mod.toolFamily(state, req.model);
     const thinking_off = openai_mod.isThinkingDisabled(state, req);
-    // Structured multi-channel models (Inkling / Muse Glimmer): only content
-    // blocks reach output_text; reasoning is dropped and tool blocks are parsed
-    // at end of stream.
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     if (structured) |*sp| {
-        if (family == .muse_glimmer and thinking_off) {
-            sp.startInContent();
-        }
+        if (family == .muse_glimmer and thinking_off) sp.startInContent();
     }
     defer if (structured) |*sp| sp.deinit();
 
-    // Qwen / Qwen4: strip `<think>...</think>` prefix when thinking is enabled
-    // so raw reasoning never leaks into Responses `output_text`.
-    var qwen_in_think = (family == .qwen) and !thinking_off;
-    var qwen_think_buf = std.ArrayList(u8).empty;
-    defer qwen_think_buf.deinit(allocator);
+    var think_filter = structured_output.QwenThinkFilter.init(allocator, (family == .qwen) and !thinking_off);
+    defer think_filter.deinit();
 
     while (true) {
-        // Any failure inside this loop (write error, cancellation, OOM)
-        // while the engine may still be mid-generation must go through
-        // abortStream: cancel + drain the completion signal before this
-        // frame unwinds, or req_state.deinit() frees the signal out from
-        // under the engine's deliverToken calls.
-        const event = req_state.completion.waitForToken(io) catch {
-            streaming_mod.abortStream(io, req_state, allocator);
+        const event = turn.waitToken() catch {
+            turn.abort();
             return error.Canceled;
         };
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            if (ka_running) {
-                stop_keepalive.store(true, .release);
-                ka_future.cancel(io);
-                ka_running = false;
-            }
+            ka.stop();
             var delta: []const u8 = e.token_text;
+            var think_consume: usize = 0;
             var early_stop = false;
             if (structured) |*sp| {
                 const c0 = sp.content().len;
@@ -371,63 +329,37 @@ fn handleResponsesStream(
                 early_stop = has_tools and !e.is_final and sp.shouldStop();
                 if (e.is_final or early_stop) try sp.finish();
                 delta = sp.content()[c0..];
-            } else if (qwen_in_think) {
-                try qwen_think_buf.appendSlice(allocator, delta);
-                if (std.mem.indexOf(u8, qwen_think_buf.items, "</think>")) |p| {
-                    qwen_in_think = false;
-                    var rest = qwen_think_buf.items[p + "</think>".len ..];
-                    if (std.mem.startsWith(u8, rest, "\n\n")) {
-                        rest = rest[2..];
-                    } else if (std.mem.startsWith(u8, rest, "\n")) {
-                        rest = rest[1..];
-                    }
-                    delta = rest;
-                } else {
-                    const keep = "</think>".len - 1;
-                    if (qwen_think_buf.items.len > keep) {
-                        const drop = qwen_think_buf.items.len - keep;
-                        std.mem.copyForwards(u8, qwen_think_buf.items[0..keep], qwen_think_buf.items[drop..]);
-                        qwen_think_buf.shrinkRetainingCapacity(keep);
-                    }
-                    delta = "";
-                }
+            } else if (think_filter.in_think or think_filter.strip_next_nl) {
+                const step = try think_filter.feed(delta);
+                think_consume = step.consume_len;
+                delta = step.content;
             }
+            defer think_filter.consume(think_consume);
             if (delta.len > 0) {
                 if (has_tools) {
-                    // Buffer: tool-call markup must never leak into text
-                    // deltas. The parse-vs-stream decision is made once the
-                    // full output is available, after the loop.
                     try all_text.appendSlice(allocator, delta);
                 } else {
                     deliverResponsesDelta(&sse, allocator, &delta_buf, &all_text, delta, resp_id, msg_id) catch |err| {
-                        streaming_mod.abortStream(io, req_state, allocator);
+                        turn.abort();
                         return err;
                     };
                 }
             }
             if (early_stop) {
-                streaming_mod.abortStream(io, req_state, allocator);
+                turn.abort();
                 finish_reason = "stop";
                 break;
             }
             if (e.is_final) {
-                if (e.finish_reason) |fr| {
-                    finish_reason = switch (fr) {
-                        .stop => "stop",
-                        .length => "length",
-                        .error_ => "stop",
-                    };
-                }
+                finish_reason = turn_mod.mapFinishReason(e.finish_reason, .openai);
                 break;
             }
         } else break;
     }
 
-    // Engine may still be finishing after the final event; wait so the
-    // token_count/error reads below and the deferred deinit are race-free.
-    req_state.waitEngineDone(io);
-
-    metrics_mod.global.addTokenCounts(@intCast(prompt_tokens.len), @intCast(req_state.token_count));
+    ka.stop();
+    turn.waitDoneAndRecordMetrics();
+    const req_state = turn.req_state;
 
     if (req_state.completion.hasError(io)) {
         const err_msg = req_state.completion.getError(io) orelse "Generation failed";

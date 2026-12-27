@@ -11,6 +11,7 @@
 /// - ChatML: <|im_start|>system/ user/ assistant<|im_end|>
 /// - Llama-3: <|start_header_id|>system/ user/ assistant<|end_header_id|>\n\ncontent<|eot_id|>
 const std = @import("std");
+const tool_calling = @import("../tool_calling.zig");
 
 pub const ChatMessage = struct {
     role: []const u8, // "system", "user", "assistant"
@@ -499,13 +500,15 @@ pub const ChatTemplate = struct {
                 "<|message_tool|>"
             else
                 "<|message_user|>";
-            const role = if (msg.name.len > 0 and !std.mem.eql(u8, msg.role, "system") and !std.mem.eql(u8, msg.role, "user"))
-                try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ role_token, msg.name })
-            else
-                try self.allocator.dupe(u8, role_token);
-            defer self.allocator.free(role);
+            const has_name = msg.name.len > 0 and !std.mem.eql(u8, msg.role, "system") and !std.mem.eql(u8, msg.role, "user");
+            const appendRole = struct {
+                fn run(a: std.mem.Allocator, out: *std.ArrayList(u8), tok: []const u8, name: []const u8, include_name: bool) !void {
+                    try out.appendSlice(a, tok);
+                    if (include_name) try out.appendSlice(a, name);
+                }
+            }.run;
             if (is_assistant and msg.reasoning_content.len > 0) {
-                try result.appendSlice(self.allocator, role);
+                try appendRole(self.allocator, result, role_token, msg.name, has_name);
                 try result.appendSlice(self.allocator, "<|content_thinking|>");
                 try result.appendSlice(self.allocator, msg.reasoning_content);
                 try result.appendSlice(self.allocator, "<|end_message|>");
@@ -517,7 +520,7 @@ pub const ChatTemplate = struct {
                 while (std.mem.indexOf(u8, rest, "<|content_image|>")) |image_at| {
                     found_image = true;
                     if (image_at > 0) {
-                        try result.appendSlice(self.allocator, role);
+                        try appendRole(self.allocator, result, role_token, msg.name, has_name);
                         try result.appendSlice(self.allocator, "<|content_text|>");
                         try result.appendSlice(self.allocator, rest[0..image_at]);
                         try result.appendSlice(self.allocator, "<|end_message|>");
@@ -528,20 +531,20 @@ pub const ChatTemplate = struct {
                         end += "<|unused_200054|>".len;
                     }
                     if (end == "<|content_image|>".len) return error.InvalidInklingImageBlock;
-                    try result.appendSlice(self.allocator, role);
+                    try appendRole(self.allocator, result, role_token, msg.name, has_name);
                     try result.appendSlice(self.allocator, rest[0..end]);
                     try result.appendSlice(self.allocator, "<|end_message|>");
                     rest = rest[end..];
                 }
                 if (!found_image) return error.InvalidInklingImageBlock;
                 if (rest.len > 0) {
-                    try result.appendSlice(self.allocator, role);
+                    try appendRole(self.allocator, result, role_token, msg.name, has_name);
                     try result.appendSlice(self.allocator, "<|content_text|>");
                     try result.appendSlice(self.allocator, rest);
                     try result.appendSlice(self.allocator, "<|end_message|>");
                 }
             } else if (msg.content.len > 0 or !(is_assistant and (msg.tool_calls.len > 0 or msg.reasoning_content.len > 0))) {
-                try result.appendSlice(self.allocator, role);
+                try appendRole(self.allocator, result, role_token, msg.name, has_name);
                 try result.appendSlice(self.allocator, "<|content_text|>");
                 try result.appendSlice(self.allocator, msg.content);
                 try result.appendSlice(self.allocator, "<|end_message|>");
@@ -590,37 +593,86 @@ pub const ChatTemplate = struct {
         "<|video|>",
     };
 
-    /// Escape control markers in user text matching `glimmer_1_5/chat_template.jinja`,
-    /// while preserving trusted media-block placeholders so vision prompts stay aligned.
-    fn appendMuseEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+    const MuseEscapeMode = enum { plain, header, attr, system };
+
+    /// Single-pass Muse Glimmer escaping (zero intermediate heap buffers).
+    fn appendMuseEscapedMode(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8, comptime mode: MuseEscapeMode) !void {
+        const effort_replacements = [_][2][]const u8{
+            .{ "Reasoning effort", "Reasoning strength" },
+            .{ "Reasoning Effort", "Reasoning Strength" },
+            .{ "reasoning effort", "reasoning strength" },
+            .{ "REASONING EFFORT", "REASONING STRENGTH" },
+        };
+        const emitChunk = struct {
+            fn f(a: std.mem.Allocator, out: *std.ArrayList(u8), chunk: []const u8) !void {
+                if (mode == .attr) {
+                    for (chunk) |ch| {
+                        switch (ch) {
+                            '\r', '\n' => try out.append(a, ' '),
+                            '&' => try out.appendSlice(a, "&amp;"),
+                            '"' => try out.appendSlice(a, "&quot;"),
+                            '\'' => try out.appendSlice(a, "&#39;"),
+                            '<' => try out.appendSlice(a, "&lt;"),
+                            '>' => try out.appendSlice(a, "&gt;"),
+                            else => try out.append(a, ch),
+                        }
+                    }
+                } else if (mode == .header) {
+                    for (chunk) |ch| try out.append(a, if (ch == '\r' or ch == '\n') ' ' else ch);
+                } else {
+                    try out.appendSlice(a, chunk);
+                }
+            }
+        }.f;
+
         var i: usize = 0;
-        while (i < text.len) {
-            if (std.mem.startsWith(u8, text[i..], "<|")) {
-                var matched_media: ?[]const u8 = null;
-                for (muse_media_tokens) |tok| {
-                    if (std.mem.startsWith(u8, text[i..], tok)) {
-                        matched_media = tok;
-                        break;
+        outer: while (i < text.len) {
+            if (mode == .system) {
+                for (effort_replacements) |pair| {
+                    if (std.mem.startsWith(u8, text[i..], pair[0])) {
+                        try result.appendSlice(allocator, pair[1]);
+                        i += pair[0].len;
+                        continue :outer;
                     }
                 }
-                if (matched_media) |tok| {
-                    try result.appendSlice(allocator, tok);
-                    i += tok.len;
-                } else {
-                    try result.appendSlice(allocator, "< |");
-                    i += 2;
+            }
+            if (std.mem.startsWith(u8, text[i..], "<|")) {
+                for (muse_media_tokens) |tok| {
+                    if (std.mem.startsWith(u8, text[i..], tok)) {
+                        try emitChunk(allocator, result, tok);
+                        i += tok.len;
+                        continue :outer;
+                    }
                 }
+                try emitChunk(allocator, result, "< |");
+                i += 2;
             } else if (std.mem.startsWith(u8, text[i..], "<image>")) {
-                try result.appendSlice(allocator, "< image>");
+                try emitChunk(allocator, result, "< image>");
                 i += "<image>".len;
             } else if (std.mem.startsWith(u8, text[i..], "<video>")) {
-                try result.appendSlice(allocator, "< video>");
+                try emitChunk(allocator, result, "< video>");
                 i += "<video>".len;
             } else {
-                try result.append(allocator, text[i]);
+                try emitChunk(allocator, result, text[i .. i + 1]);
                 i += 1;
             }
         }
+    }
+
+    fn appendMuseEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        return appendMuseEscapedMode(allocator, result, text, .plain);
+    }
+
+    fn appendMuseHeaderEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        return appendMuseEscapedMode(allocator, result, text, .header);
+    }
+
+    fn appendMuseAttrEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        return appendMuseEscapedMode(allocator, result, text, .attr);
+    }
+
+    fn appendMuseSystemNormalized(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        return appendMuseEscapedMode(allocator, result, text, .system);
     }
 
     /// Extract the first function name from `// Function schemas\n{"name": "<name>"...}`
@@ -635,61 +687,6 @@ pub const ChatTemplate = struct {
         const end = std.mem.indexOfScalarPos(u8, tail, start, '"') orelse return null;
         if (end == start) return null;
         return tail[start..end];
-    }
-
-    /// Escape control markers in header fields (also flattening CR/LF to spaces).
-    fn appendMuseHeaderEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
-        var tmp = std.ArrayList(u8).empty;
-        defer tmp.deinit(allocator);
-        try appendMuseEscaped(allocator, &tmp, text);
-        for (tmp.items) |ch| {
-            try result.append(allocator, if (ch == '\r' or ch == '\n') ' ' else ch);
-        }
-    }
-
-    /// Escape control markers + XML attribute entities for `<tool_output name="...">`.
-    fn appendMuseAttrEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
-        var tmp = std.ArrayList(u8).empty;
-        defer tmp.deinit(allocator);
-        try appendMuseHeaderEscaped(allocator, &tmp, text);
-        for (tmp.items) |ch| {
-            switch (ch) {
-                '&' => try result.appendSlice(allocator, "&amp;"),
-                '"' => try result.appendSlice(allocator, "&quot;"),
-                '\'' => try result.appendSlice(allocator, "&#39;"),
-                '<' => try result.appendSlice(allocator, "&lt;"),
-                '>' => try result.appendSlice(allocator, "&gt;"),
-                else => try result.append(allocator, ch),
-            }
-        }
-    }
-
-    /// Normalize "reasoning effort" case variants to "reasoning strength" matching
-    /// `glimmer_1_5/chat_template.jinja`.
-    fn appendMuseSystemNormalized(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
-        var escaped = std.ArrayList(u8).empty;
-        defer escaped.deinit(allocator);
-        try appendMuseEscaped(allocator, &escaped, text);
-
-        const replacements = [_][2][]const u8{
-            .{ "Reasoning effort", "Reasoning strength" },
-            .{ "Reasoning Effort", "Reasoning Strength" },
-            .{ "reasoning effort", "reasoning strength" },
-            .{ "REASONING EFFORT", "REASONING STRENGTH" },
-        };
-        const s = escaped.items;
-        var i: usize = 0;
-        outer: while (i < s.len) {
-            for (replacements) |pair| {
-                if (std.mem.startsWith(u8, s[i..], pair[0])) {
-                    try result.appendSlice(allocator, pair[1]);
-                    i += pair[0].len;
-                    continue :outer;
-                }
-            }
-            try result.append(allocator, s[i]);
-            i += 1;
-        }
     }
 
     fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -976,86 +973,14 @@ pub const ChatTemplate = struct {
         if (std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, body, " \t\n\r"), .{})) |parsed| {
             defer parsed.deinit();
             if (parsed.value == .object) {
-                try result.append(allocator, '{');
-                const keys = try allocator.dupe([]const u8, parsed.value.object.keys());
-                defer allocator.free(keys);
-                std.mem.sort([]const u8, keys, {}, struct {
-                    fn lt(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.lessThan(u8, a, b);
-                    }
-                }.lt);
-                for (keys, 0..) |k, i| {
-                    if (i > 0) try result.append(allocator, ',');
-                    try result.appendSlice(allocator, k);
-                    try result.append(allocator, ':');
-                    try appendGemma4ArgValue(allocator, result, parsed.value.object.get(k).?, false);
-                }
-                try result.appendSlice(allocator, "}<tool_response|>");
+                try tool_calling.appendGemma4ArgValue(result, allocator, parsed.value, false);
+                try result.appendSlice(allocator, "<tool_response|>");
                 return;
             }
         } else |_| {}
         try result.appendSlice(allocator, "{value:<|\"|>");
         try result.appendSlice(allocator, body);
         try result.appendSlice(allocator, "<|\"|>}<tool_response|>");
-    }
-
-    fn appendGemma4ArgValue(
-        allocator: std.mem.Allocator,
-        result: *std.ArrayList(u8),
-        val: std.json.Value,
-        escape_keys: bool,
-    ) !void {
-        switch (val) {
-            .string => |s| {
-                try result.appendSlice(allocator, "<|\"|>");
-                try result.appendSlice(allocator, s);
-                try result.appendSlice(allocator, "<|\"|>");
-            },
-            .bool => |b| try result.appendSlice(allocator, if (b) "true" else "false"),
-            .null => try result.appendSlice(allocator, "null"),
-            .integer => |n| {
-                var nb: [32]u8 = undefined;
-                const s = std.fmt.bufPrint(&nb, "{d}", .{n}) catch "0";
-                try result.appendSlice(allocator, s);
-            },
-            .float => |f| {
-                var fb: [64]u8 = undefined;
-                const s = std.fmt.bufPrint(&fb, "{d}", .{f}) catch "0";
-                try result.appendSlice(allocator, s);
-            },
-            .number_string => |s| try result.appendSlice(allocator, s),
-            .array => |arr| {
-                try result.append(allocator, '[');
-                for (arr.items, 0..) |item, i| {
-                    if (i > 0) try result.append(allocator, ',');
-                    try appendGemma4ArgValue(allocator, result, item, escape_keys);
-                }
-                try result.append(allocator, ']');
-            },
-            .object => |obj| {
-                try result.append(allocator, '{');
-                const keys = try allocator.dupe([]const u8, obj.keys());
-                defer allocator.free(keys);
-                std.mem.sort([]const u8, keys, {}, struct {
-                    fn lt(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.lessThan(u8, a, b);
-                    }
-                }.lt);
-                for (keys, 0..) |k, i| {
-                    if (i > 0) try result.append(allocator, ',');
-                    if (escape_keys) {
-                        try result.appendSlice(allocator, "<|\"|>");
-                        try result.appendSlice(allocator, k);
-                        try result.appendSlice(allocator, "<|\"|>");
-                    } else {
-                        try result.appendSlice(allocator, k);
-                    }
-                    try result.append(allocator, ':');
-                    try appendGemma4ArgValue(allocator, result, obj.get(k).?, escape_keys);
-                }
-                try result.append(allocator, '}');
-            },
-        }
     }
 
     fn applyRaw(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, result: *std.ArrayList(u8)) !void {

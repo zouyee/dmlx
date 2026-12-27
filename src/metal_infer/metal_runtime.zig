@@ -620,6 +620,15 @@ pub const MetalRuntime = struct {
         dmlx_rt_free_buf(self.handle, &buf.raw);
     }
 
+    pub fn ensureBuf(self: *MetalRuntime, buf: *Buf, nbytes: usize, register_residency: bool) !void {
+        if (!buf.isEmpty() and buf.raw.alloc_bytes >= nbytes) {
+            buf.raw.nbytes = nbytes;
+            return;
+        }
+        self.freeBuf(buf);
+        buf.* = try self.allocBuf(nbytes, register_residency);
+    }
+
     pub fn residencyCommit(self: *MetalRuntime) void {
         dmlx_rt_residency_commit(self.handle);
     }

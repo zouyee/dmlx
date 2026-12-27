@@ -4,51 +4,23 @@
 // code or algorithms from this file (including via AI coding agents) MUST
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
-#include <metal_stdlib>
-using namespace metal;
-typedef bfloat bfloat16_t;
-
+// Preamble (metal_stdlib, dmlx_tg_sum256, dmlx_tg_rmsnorm_inv256, dmlx_tg_argmax256,
+// dmlx_silu, dmlx_gelu_tanh) is prepended by compileLibrary(prepend_common=true).
 // Shared pure-Zig DmlxGraphEngine Transformer primitives (ASCII-only).
-// Used by declarative ModelRecipe layers alongside metal_prefill_gemm,
-// metal_prefill_attn, metal_gqa_decode, and metal_lmhead.
 
 static inline float graph_apply_act(float g, uint is_geglu) {
-    if (is_geglu != 0u) {
-        const float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
-        return 0.5f * g * (1.0f + tanh(inner));
-    }
-    return g / (1.0f + exp(-g));
+    return (is_geglu != 0u) ? dmlx_gelu_tanh(g) : dmlx_silu(g);
 }
 
 // Branchless half2 nibble unpack (0x64006400u trick -> 8 floats) for affine Q4_G64 dot products.
 static inline void graph_q4_unpack8(uint w, float sc, float bs, thread float4& lo, thread float4& hi) {
     const half2 sc2 = half2(sc), bs2 = half2(bs);
-    const uint p0 = (w & 0x000Fu) | ((w << 12) & 0x000F0000u) | 0x64006400u;
-    const uint w1 = w >> 8;
-    const uint p1 = (w1 & 0x000Fu) | ((w1 << 12) & 0x000F0000u) | 0x64006400u;
-    const uint w2 = w >> 16;
-    const uint p2 = (w2 & 0x000Fu) | ((w2 << 12) & 0x000F0000u) | 0x64006400u;
-    const uint w3 = w >> 24;
-    const uint p3 = (w3 & 0x000Fu) | ((w3 << 12) & 0x000F0000u) | 0x64006400u;
-    lo = float4(
-        float2(fma(as_type<half2>(p0) - half2(1024.0h), sc2, bs2)),
-        float2(fma(as_type<half2>(p1) - half2(1024.0h), sc2, bs2)));
-    hi = float4(
-        float2(fma(as_type<half2>(p2) - half2(1024.0h), sc2, bs2)),
-        float2(fma(as_type<half2>(p3) - half2(1024.0h), sc2, bs2)));
-}
-
-static inline float graph_tg_sum256(float v, threadgroup float* tg_ss, uint tid) {
-    const uint sgid = tid >> 5u, lane = tid & 31u;
-    v = simd_sum(v);
-    if (lane == 0u) tg_ss[sgid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0u) {
-        const float t = simd_sum((lane < 8u) ? tg_ss[lane] : 0.0f);
-        if (lane == 0u) tg_ss[0] = t;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return tg_ss[0];
+    const half2 h0 = fma(as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bs2);
+    const half2 h1 = fma(as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bs2);
+    const half2 h2 = fma(as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bs2);
+    const half2 h3 = fma(as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bs2);
+    lo = float4(h0.x, h1.x, h2.x, h3.x);
+    hi = float4(h0.y, h1.y, h2.y, h3.y);
 }
 
 struct GraphEmbedParams { uint S, H, V; float scale; };
@@ -98,7 +70,7 @@ kernel void graph_rmsnorm_bf16(
     device bfloat16_t* yr = out + (ulong)row * p.H;
     float ss = 0.0f;
     for (uint d = tid; d < p.H; d += 256u) { const float v = float(xr[d]); ss += v * v; }
-    const float inv_rms = rsqrt(graph_tg_sum256(ss, tg_ss, tid) / float(p.H) + p.eps);
+    const float inv_rms = dmlx_tg_rmsnorm_inv256(ss, 1.0f / float(p.H), p.eps, tg_ss, tid);
     const float bias = (p.unit_offset != 0u) ? 1.0f : 0.0f;
     for (uint d = tid; d < p.H; d += 256u) yr[d] = bfloat16_t(float(xr[d]) * inv_rms * (w[d] + bias));
 }
@@ -150,7 +122,7 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     if (is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u)) {
         float ss = 0.0f;
         for (uint d = tid; d < hd; d += 256u) ss += tg_vec[d] * tg_vec[d];
-        const float inv = rsqrt(graph_tg_sum256(ss, tg_ss, tid) / float(hd) + p.eps);
+        const float inv = dmlx_tg_rmsnorm_inv256(ss, 1.0f / float(hd), p.eps, tg_ss, tid);
         const device float* nw = is_q ? q_norm_w : k_norm_w;
         for (uint d = tid; d < hd; d += 256u) tg_vec[d] = tg_vec[d] * inv * (nw[d] + w_bias);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -207,7 +179,7 @@ kernel void graph_gqa_causal_attn_bf16(
         const device bfloat16_t* kt = kh_base + (ulong)t * hd;
         float dot = 0.0f;
         for (uint d = tid; d < hd; d += 256u) dot += tg_q[d] * float(kt[d]);
-        const float score = graph_tg_sum256(dot, tg_dot, tid);
+        const float score = dmlx_tg_sum256(dot, tg_dot, tid);
         if (tid == 0u) {
             const float m_new = max(tg_m, score);
             const float alpha = fast::exp2(tg_m - m_new);
@@ -291,33 +263,18 @@ kernel void graph_argmax_bf16(
     uint tid                        [[thread_index_in_threadgroup]]
 ) {
     if (row >= p.M) return;
-    const uint sgid = tid >> 5u, lane = tid & 31u;
     const device bfloat16_t* lr = logits + (ulong)row * p.V;
     float bv = -INFINITY;
-    uint bi = 0xFFFFFFFFu;
+    int bi = 0x7FFFFFFF;
     for (uint v = tid; v < p.V; v += 256u) {
         const float val = float(lr[v]);
-        if (val > bv || (val == bv && v < bi)) { bv = val; bi = v; }
-    }
-    for (ushort off = 16; off > 0; off >>= 1) {
-        const float ov = simd_shuffle_xor(bv, off);
-        const uint oi = simd_shuffle_xor(bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        if (val > bv || (val == bv && int(v) < bi)) { bv = val; bi = int(v); }
     }
     threadgroup float sv[8];
-    threadgroup uint si[8];
-    if (lane == 0u) { sv[sgid] = bv; si[sgid] = bi; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0u) {
-        float fbv = (lane < 8u) ? sv[lane] : -INFINITY;
-        uint fbi = (lane < 8u) ? si[lane] : 0xFFFFFFFFu;
-        for (ushort off = 4; off > 0; off >>= 1) {
-            const float ov = simd_shuffle_xor(fbv, off);
-            const uint oi = simd_shuffle_xor(fbi, off);
-            if (ov > fbv || (ov == fbv && oi < fbi)) { fbv = ov; fbi = oi; }
-        }
-        if (lane == 0u) out_ids[row] = int(fbi);
-    }
+    threadgroup int si[8];
+    float gv; int gi;
+    dmlx_tg_argmax256(bv, bi, tid, sv, si, gv, gi);
+    if (tid == 0u) out_ids[row] = gi;
 }
 
 // ----------------------------------------------------------------------------
@@ -370,7 +327,7 @@ kernel void graph_moe_route_topk_bf16(
         const float row_max = tg_red[0];
         float lsum = 0.0f;
         for (uint e = tid; e < p.E; e += 256u) { const float w = exp(tg_raw[e] - row_max); tg_raw[e] = w; lsum += w; }
-        const float s = graph_tg_sum256(lsum, tg_red, tid);
+        const float s = dmlx_tg_sum256(lsum, tg_red, tid);
         const float inv_sum = (s > 0.0f) ? (1.0f / s) : 0.0f;
         for (uint e = tid; e < p.E; e += 256u) { const float prob = tg_raw[e] * inv_sum; tg_raw[e] = prob; tg_rank[e] = prob; }
         threadgroup_barrier(mem_flags::mem_threadgroup);

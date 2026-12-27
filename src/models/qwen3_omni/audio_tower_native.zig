@@ -12,6 +12,8 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../../metal_infer/multimodal_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
+const nw = @import("../common/native_weights.zig");
+const vw = @import("../common/vision_weights.zig");
 const config_mod = @import("config.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -19,6 +21,8 @@ const Buf = rt_mod.Buf;
 const MmContext = mm_mod.MmContext;
 const FdPool = st_mod.FdPool;
 const AudioEncoderConfig = config_mod.AudioEncoderConfig;
+const NativeLinear = vw.VisionLinear;
+const loadRaw = nw.loadRawBuf;
 
 pub fn featExtractOutputLen(input_len: usize) usize {
     const leave = input_len % 100;
@@ -29,48 +33,6 @@ pub fn featExtractOutputLen(input_len: usize) usize {
     const f3 = (f2 - 1) / 2 + 1;
     return base + f3;
 }
-
-const NativeLinear = struct {
-    w: Buf = .{},
-    b: Buf = .{},
-    has_bias: bool = false,
-    is_bf16: bool = true,
-    n: i32 = 0,
-    k: i32 = 0,
-
-    fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        if (self.has_bias) rt.freeBuf(&self.b);
-    }
-
-    fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8, want_bias: bool) !NativeLinear {
-        var wb: [256]u8 = undefined;
-        const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
-        const wi = idx.get(w_name) orelse return error.MissingTensor;
-        if (wi.shape.len != 2) return error.UnexpectedLinearShape;
-        var lin: NativeLinear = .{
-            .n = @intCast(wi.shape[0]),
-            .k = @intCast(wi.shape[1]),
-            .is_bf16 = (wi.dtype == .BF16),
-        };
-        errdefer lin.deinit(rt);
-        lin.w = try loadRaw(rt, idx, pool, w_name);
-        if (want_bias) {
-            var bb: [256]u8 = undefined;
-            const b_name = try std.fmt.bufPrint(&bb, "{s}.bias", .{prefix});
-            if (idx.get(b_name) != null) {
-                lin.b = try loadRaw(rt, idx, pool, b_name);
-                lin.has_bias = true;
-            }
-        }
-        return lin;
-    }
-
-    fn apply(self: *const NativeLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool) !void {
-        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
-        try mm.gemm(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res);
-    }
-};
 
 const NativeConv2d = struct {
     w: Buf = .{}, // [Cout, 3, 3, Cin]
@@ -183,18 +145,10 @@ pub const AudioTowerNative = struct {
         const self = try allocator.create(AudioTowerNative);
         errdefer allocator.destroy(self);
 
-        var owns_rt = false;
-        const rt = if (shared_rt) |r| r else blk: {
-            const owned = try allocator.create(MetalRuntime);
-            errdefer allocator.destroy(owned);
-            owned.* = try MetalRuntime.init(0.75);
-            owns_rt = true;
-            break :blk owned;
-        };
-        errdefer if (owns_rt) {
-            rt.deinit();
-            allocator.destroy(rt);
-        };
+        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        errdefer rt_handle.deinit(allocator);
+        const rt = rt_handle.rt;
+        const owns_rt = rt_handle.owns_rt;
 
         var mm = try MmContext.init(rt);
         errdefer mm.deinit();
@@ -206,7 +160,7 @@ pub const AudioTowerNative = struct {
         errdefer conv2d2.deinit(rt);
         var conv2d3 = try NativeConv2d.load(allocator, rt, idx, pool, "thinker.audio_tower.conv2d3", ds);
         errdefer conv2d3.deinit(rt);
-        var conv_out = try NativeLinear.load(rt, idx, pool, "thinker.audio_tower.conv_out", false);
+        var conv_out = try NativeLinear.load(rt, idx, pool, "", "thinker.audio_tower.conv_out", false);
         errdefer conv_out.deinit(rt);
 
         const lnp_info = idx.get("thinker.audio_tower.ln_post.weight") orelse return error.MissingTensor;
@@ -214,9 +168,9 @@ pub const AudioTowerNative = struct {
         errdefer rt.freeBuf(&ln_post_w);
         var ln_post_b = try loadRaw(rt, idx, pool, "thinker.audio_tower.ln_post.bias");
         errdefer rt.freeBuf(&ln_post_b);
-        var proj1 = try NativeLinear.load(rt, idx, pool, "thinker.audio_tower.proj1", true);
+        var proj1 = try NativeLinear.load(rt, idx, pool, "", "thinker.audio_tower.proj1", true);
         errdefer proj1.deinit(rt);
-        var proj2 = try NativeLinear.load(rt, idx, pool, "thinker.audio_tower.proj2", true);
+        var proj2 = try NativeLinear.load(rt, idx, pool, "", "thinker.audio_tower.proj2", true);
         errdefer proj2.deinit(rt);
 
         const layers = try allocator.alloc(NativeAudioLayer, cfg.encoder_layers);
@@ -236,14 +190,14 @@ pub const AudioTowerNative = struct {
             errdefer blk.deinit(rt);
             blk.ln1_w = try loadRaw(rt, idx, pool, ln1_name);
             blk.ln1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm.bias", .{li}));
-            blk.q_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.q_proj", .{li}), true);
-            blk.k_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.k_proj", .{li}), true);
-            blk.v_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.v_proj", .{li}), true);
-            blk.out_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.out_proj", .{li}), true);
+            blk.q_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.q_proj", .{li}), true);
+            blk.k_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.k_proj", .{li}), true);
+            blk.v_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.v_proj", .{li}), true);
+            blk.out_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.out_proj", .{li}), true);
             blk.ln2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.weight", .{li}));
             blk.ln2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.bias", .{li}));
-            blk.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc1", .{li}), true);
-            blk.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc2", .{li}), true);
+            blk.fc1 = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc1", .{li}), true);
+            blk.fc2 = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc2", .{li}), true);
             layers[li] = blk;
         }
 
@@ -279,10 +233,7 @@ pub const AudioTowerNative = struct {
         self.conv2d2.deinit(self.rt);
         self.conv2d1.deinit(self.rt);
         self.mm.deinit();
-        if (self.owns_rt) {
-            self.rt.deinit();
-            self.allocator.destroy(self.rt);
-        }
+        (nw.RuntimeHandle{ .rt = self.rt, .owns_rt = self.owns_rt }).deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -371,14 +322,16 @@ pub const AudioTowerNative = struct {
         const pos_dst: [*]f32 = @ptrCast(@alignCast(b_pos.ptr().?));
         const half = d_model / 2;
         const log_inc = @log(@as(f64, 10000.0)) / @as(f64, @floatFromInt(half - 1));
+        const inv_freqs = try self.allocator.alloc(f64, half);
+        defer self.allocator.free(inv_freqs);
+        for (0..half) |i| inv_freqs[i] = @exp(-log_inc * @as(f64, @floatFromInt(i)));
         tok_cursor = 0;
         for (0..num_chunks) |ci| {
             const olen = chunk_out_lens[ci];
             for (0..olen) |p| {
                 const pf: f64 = @floatFromInt(p);
                 for (0..half) |i| {
-                    const inv_freq = @exp(-log_inc * @as(f64, @floatFromInt(i)));
-                    const angle = pf * inv_freq;
+                    const angle = pf * inv_freqs[i];
                     pos_dst[tok_cursor * d_model + i] = @floatCast(@sin(angle));
                     pos_dst[tok_cursor * d_model + half + i] = @floatCast(@cos(angle));
                 }
@@ -447,15 +400,6 @@ pub const AudioTowerNative = struct {
         return res;
     }
 };
-
-fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
-}
 
 test "AudioTowerNative zero-MLX real checkpoint smoke test" {
     const alloc = std.testing.allocator;

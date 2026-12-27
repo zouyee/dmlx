@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const runtime_config = @import("../runtime_config.zig");
+const tool_calling = @import("../tool_calling.zig");
 const pthread = std.c;
 const posix = std.c;
 
@@ -288,25 +289,38 @@ pub fn resolvePythonPath(allocator: std.mem.Allocator, io: std.Io, cli_name: []c
     return allocator.dupe(u8, "python3");
 }
 
-fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    try out.append(allocator, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            else => if (c < 0x20) {
-                var esc: [6]u8 = undefined;
-                const formatted = try std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c});
-                try out.appendSlice(allocator, formatted);
-            } else {
-                try out.append(allocator, c);
-            },
+fn exchangeJsonWorker(
+    mu: *pthread.pthread_mutex_t,
+    worker: *PersistentWorker,
+    allocator: std.mem.Allocator,
+    py: []const u8,
+    script: []const u8,
+    model_id: []const u8,
+    req_line: []const u8,
+) ?std.json.Parsed(std.json.Value) {
+    _ = pthread.pthread_mutex_lock(mu);
+    defer _ = pthread.pthread_mutex_unlock(mu);
+
+    // Try up to 2 attempts so a crashed/stale worker automatically restarts once.
+    for (0..2) |_| {
+        if (!worker.isAliveFor(model_id)) {
+            worker.start(py, script, model_id) catch {
+                worker.shutdown();
+                return null;
+            };
         }
+        const reply = worker.exchangeLine(allocator, req_line, worker_timeout_ms) catch {
+            worker.shutdown();
+            continue;
+        };
+        defer allocator.free(reply);
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, reply, .{}) catch {
+            worker.shutdown();
+            continue;
+        };
+        return parsed;
     }
-    try out.append(allocator, '"');
+    return null;
 }
 
 /// Synthesize speech into `out_wav_path` using the persistent `mlx-audio` TTS worker.
@@ -326,43 +340,21 @@ pub fn synthesizeToWav(
     var req: std.ArrayList(u8) = .empty;
     defer req.deinit(allocator);
     try req.appendSlice(allocator, "{\"text\":");
-    try appendJsonEscaped(&req, allocator, text);
+    try tool_calling.appendJsonString(&req, allocator, text);
     try req.appendSlice(allocator, ",\"voice\":");
-    try appendJsonEscaped(&req, allocator, voice);
+    try tool_calling.appendJsonString(&req, allocator, voice);
     var spd_buf: [32]u8 = undefined;
     const spd_s = try std.fmt.bufPrint(&spd_buf, ",\"speed\":{d:.2},\"out_wav\":", .{speed});
     try req.appendSlice(allocator, spd_s);
-    try appendJsonEscaped(&req, allocator, out_wav_path);
+    try tool_calling.appendJsonString(&req, allocator, out_wav_path);
     try req.append(allocator, '}');
 
-    _ = pthread.pthread_mutex_lock(&tts_mu);
-    defer _ = pthread.pthread_mutex_unlock(&tts_mu);
-
-    // Try up to 2 attempts so a crashed/stale worker automatically restarts once.
-    var attempt: usize = 0;
-    while (attempt < 2) : (attempt += 1) {
-        if (!tts_worker.isAliveFor(model_id)) {
-            tts_worker.start(py, tts_worker_script, model_id) catch {
-                tts_worker.shutdown();
-                return false;
-            };
+    const parsed = exchangeJsonWorker(&tts_mu, &tts_worker, allocator, py, tts_worker_script, model_id, req.items) orelse return false;
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("ok")) |ok_v| {
+            if (ok_v == .bool and ok_v.bool) return true;
         }
-        const reply = tts_worker.exchangeLine(allocator, req.items, worker_timeout_ms) catch {
-            tts_worker.shutdown();
-            continue;
-        };
-        defer allocator.free(reply);
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, reply, .{}) catch {
-            tts_worker.shutdown();
-            continue;
-        };
-        defer parsed.deinit();
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("ok")) |ok_v| {
-                if (ok_v == .bool and ok_v.bool) return true;
-            }
-        }
-        return false;
     }
     return false;
 }
@@ -383,51 +375,29 @@ pub fn transcribeFromFile(
     var req: std.ArrayList(u8) = .empty;
     defer req.deinit(allocator);
     try req.appendSlice(allocator, "{\"audio\":");
-    try appendJsonEscaped(&req, allocator, audio_path);
+    try tool_calling.appendJsonString(&req, allocator, audio_path);
     if (language) |l| {
         try req.appendSlice(allocator, ",\"language\":");
-        try appendJsonEscaped(&req, allocator, l);
+        try tool_calling.appendJsonString(&req, allocator, l);
     }
     if (prompt) |p| {
         try req.appendSlice(allocator, ",\"prompt\":");
-        try appendJsonEscaped(&req, allocator, p);
+        try tool_calling.appendJsonString(&req, allocator, p);
     }
     try req.append(allocator, '}');
 
-    _ = pthread.pthread_mutex_lock(&stt_mu);
-    defer _ = pthread.pthread_mutex_unlock(&stt_mu);
-
-    var attempt: usize = 0;
-    while (attempt < 2) : (attempt += 1) {
-        if (!stt_worker.isAliveFor(model_id)) {
-            stt_worker.start(py, stt_worker_script, model_id) catch {
-                stt_worker.shutdown();
-                return null;
-            };
-        }
-        const reply = stt_worker.exchangeLine(allocator, req.items, worker_timeout_ms) catch {
-            stt_worker.shutdown();
-            continue;
-        };
-        defer allocator.free(reply);
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, reply, .{}) catch {
-            stt_worker.shutdown();
-            continue;
-        };
-        defer parsed.deinit();
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("ok")) |ok_v| {
-                if (ok_v == .bool and ok_v.bool) {
-                    if (parsed.value.object.get("text")) |txt_v| {
-                        if (txt_v == .string) {
-                            const trimmed = std.mem.trim(u8, txt_v.string, " \t\r\n");
-                            return try allocator.dupe(u8, trimmed);
-                        }
+    const parsed = exchangeJsonWorker(&stt_mu, &stt_worker, allocator, py, stt_worker_script, model_id, req.items) orelse return null;
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("ok")) |ok_v| {
+            if (ok_v == .bool and ok_v.bool) {
+                if (parsed.value.object.get("text")) |txt_v| {
+                    if (txt_v == .string) {
+                        return try allocator.dupe(u8, std.mem.trim(u8, txt_v.string, " \t\r\n"));
                     }
                 }
             }
         }
-        return null;
     }
     return null;
 }

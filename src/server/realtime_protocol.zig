@@ -24,12 +24,36 @@ pub const OutSink = union(enum) {
     direct: struct { fd: std.posix.fd_t, io: std.Io },
     queued: *RealtimeSender,
 
+    pub fn allocForSend(self: OutSink, fallback: std.mem.Allocator) std.mem.Allocator {
+        return switch (self) {
+            .direct => fallback,
+            .queued => |s| s.allocator,
+        };
+    }
+
     pub fn sendText(self: OutSink, payload: []const u8, droppable: bool) !void {
         switch (self) {
             .direct => |d| try ws.writeTextFrame(d.fd, d.io, payload),
             .queued => |s| {
                 if (s.hasFailed()) return error.BrokenPipe;
                 _ = try s.enqueueText(payload, droppable);
+            },
+        }
+    }
+
+    /// Zero-copy send taking ownership of `payload` (allocated from `self.allocForSend(fallback)`).
+    pub fn sendOwnedText(self: OutSink, fallback_alloc: std.mem.Allocator, payload: []u8, droppable: bool) !void {
+        switch (self) {
+            .direct => |d| {
+                defer fallback_alloc.free(payload);
+                try ws.writeTextFrame(d.fd, d.io, payload);
+            },
+            .queued => |s| {
+                if (s.hasFailed()) {
+                    s.allocator.free(payload);
+                    return error.BrokenPipe;
+                }
+                _ = try s.enqueueOwnedText(payload, droppable);
             },
         }
     }
@@ -599,17 +623,23 @@ fn parseItemCreate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !
     return .{ .text = owned_text, .image_bytes = img_bytes };
 }
 
+fn sendJsonEvent(
+    sink: OutSink,
+    allocator: std.mem.Allocator,
+    droppable: bool,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const alloc = sink.allocForSend(allocator);
+    const payload = try std.fmt.allocPrint(alloc, fmt, args);
+    try sink.sendOwnedText(alloc, payload, droppable);
+}
+
 pub fn writeError(sink: OutSink, allocator: std.mem.Allocator, code: []const u8, message: []const u8) void {
     var esc_msg = std.ArrayList(u8).empty;
     defer esc_msg.deinit(allocator);
     utils_mod.jsonEscapeInto(&esc_msg, allocator, message) catch return;
-    const payload = std.fmt.allocPrint(
-        allocator,
-        "{{\"type\":\"error\",\"error\":{{\"code\":\"{s}\",\"message\":\"{s}\"}}}}",
-        .{ code, esc_msg.items },
-    ) catch return;
-    defer allocator.free(payload);
-    sink.sendText(payload, false) catch |err| {
+    sendJsonEvent(sink, allocator, false, "{{\"type\":\"error\",\"error\":{{\"code\":\"{s}\",\"message\":\"{s}\"}}}}", .{ code, esc_msg.items }) catch |err| {
         std.log.debug("[Realtime] sendError write failed: {}", .{err});
     };
 }
@@ -630,43 +660,43 @@ pub fn formatSessionEventAlloc(allocator: std.mem.Allocator, snap: SessionSnapsh
 }
 
 pub fn writeSessionEvent(sink: OutSink, allocator: std.mem.Allocator, snap: SessionSnapshot, event_type: []const u8) !void {
-    const payload = try formatSessionEventAlloc(allocator, snap, event_type);
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
+    const alloc = sink.allocForSend(allocator);
+    const payload = try formatSessionEventAlloc(alloc, snap, event_type);
+    try sink.sendOwnedText(alloc, payload, false);
 }
 
 pub fn writeResponseCreated(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, incremental: bool, compacted: bool) !void {
-    const payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"status\":\"in_progress\",\"incremental\":{},\"compacted\":{}}}}}",
         .{ resp_id, resp_id, incremental, compacted },
     );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
 }
 
 pub fn writeTextDelta(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, text: []const u8) !void {
     var esc = std.ArrayList(u8).empty;
     defer esc.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc, allocator, text);
-    const payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"{s}\"}}",
         .{ resp_id, resp_id, esc.items },
     );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
 }
 
 pub fn writeResponseDone(sink: OutSink, allocator: std.mem.Allocator, m: ResponseDoneMetrics) !void {
     const status_str = if (m.cancelled) "cancelled" else "completed";
-    const payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"response.done\",\"response\":{{\"id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"status\":\"{s}\",\"incremental\":{},\"compacted\":{},\"vision_cached\":{},\"audio_prefetch_hit\":{},\"kv_len\":{d},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"session_tokens\":{d}}},\"timing\":{{\"vision_ms\":{d:.1},\"ttft_ms\":{d:.1},\"decode_ms\":{d:.1},\"total_ms\":{d:.1},\"tok_s\":{d:.1}}}}}}}",
         .{ m.resp_id, m.resp_id, status_str, m.incremental, m.compacted, m.vision_cached, m.audio_prefetch_hit, m.kv_len, m.input_tokens, m.output_tokens, m.session_tokens, m.vision_ms, m.ttft_ms, m.decode_ms, m.total_ms, m.tok_s },
     );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
 }
 
 pub fn writeCancelledAck(sink: OutSink) !void {
@@ -674,13 +704,7 @@ pub fn writeCancelledAck(sink: OutSink) !void {
 }
 
 pub fn writeOutputAudioBufferCleared(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64) !void {
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "{{\"type\":\"output_audio_buffer.cleared\",\"response_id\":\"resp_{d}\"}}",
-        .{resp_id},
-    );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
+    try sendJsonEvent(sink, allocator, false, "{{\"type\":\"output_audio_buffer.cleared\",\"response_id\":\"resp_{d}\"}}", .{resp_id});
 }
 
 pub fn writeItemTruncated(
@@ -694,33 +718,27 @@ pub fn writeItemTruncated(
     var esc = std.ArrayList(u8).empty;
     defer esc.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc, allocator, item_id);
-    const payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"conversation.item.truncated\",\"item_id\":\"{s}\",\"content_index\":{d},\"audio_end_ms\":{d},\"kv_len\":{d}}}",
         .{ esc.items, content_index, audio_end_ms, kv_len },
     );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
 }
 
 pub fn writeResponseFailed(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, code: []const u8) !void {
-    const payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"response.done\",\"response\":{{\"id\":\"resp_{d}\",\"status\":\"failed\",\"status_details\":{{\"type\":\"failed\",\"error\":{{\"type\":\"server_error\",\"code\":\"{s}\"}}}}}}}}",
         .{ resp_id, code },
     );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
 }
 
 pub fn writeAudioBufferCommitted(sink: OutSink, allocator: std.mem.Allocator, item_id: u64) !void {
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "{{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"audio_{d}\"}}",
-        .{item_id},
-    );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
+    try sendJsonEvent(sink, allocator, false, "{{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"audio_{d}\"}}", .{item_id});
 }
 
 pub fn writeAudioBufferCleared(sink: OutSink) !void {
@@ -728,23 +746,11 @@ pub fn writeAudioBufferCleared(sink: OutSink) !void {
 }
 
 pub fn writeSpeechStarted(sink: OutSink, allocator: std.mem.Allocator, item_id: u64) !void {
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "{{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"audio_{d}\"}}",
-        .{item_id},
-    );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
+    try sendJsonEvent(sink, allocator, false, "{{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"audio_{d}\"}}", .{item_id});
 }
 
 pub fn writeSpeechStopped(sink: OutSink, allocator: std.mem.Allocator, item_id: u64) !void {
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "{{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"audio_{d}\"}}",
-        .{item_id},
-    );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
+    try sendJsonEvent(sink, allocator, false, "{{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"audio_{d}\"}}", .{item_id});
 }
 
 pub fn writeFunctionCallDone(
@@ -764,74 +770,69 @@ pub fn writeFunctionCallDone(
     var esc_args = std.ArrayList(u8).empty;
     defer esc_args.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc_args, allocator, arguments_json);
-    const args_payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"resp_{d}\",\"call_id\":\"{s}\",\"name\":\"{s}\",\"arguments\":\"{s}\"}}",
         .{ resp_id, esc_cid.items, esc_name.items, esc_args.items },
     );
-    defer allocator.free(args_payload);
-    try sink.sendText(args_payload, false);
-
-    // Also emit GA `response.output_item.done` so OpenAI Realtime GA clients
-    // (e.g. Freefall's OpenAIRealtimeBackend) dispatch the completed tool call.
-    const item_payload = try std.fmt.allocPrint(
+    // Also emit GA `response.output_item.done` so OpenAI Realtime GA clients dispatch the completed tool call.
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"response.output_item.done\",\"response_id\":\"resp_{d}\",\"item\":{{\"id\":\"fc_{s}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"{s}\",\"name\":\"{s}\",\"arguments\":\"{s}\"}}}}",
         .{ resp_id, esc_cid.items, esc_cid.items, esc_name.items, esc_args.items },
     );
-    defer allocator.free(item_payload);
-    try sink.sendText(item_payload, false);
 }
 
 pub fn writeInputAudioTranscriptCompleted(sink: OutSink, allocator: std.mem.Allocator, item_id: u64, transcript: []const u8) !void {
     var esc = std.ArrayList(u8).empty;
     defer esc.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc, allocator, transcript);
-    const payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"audio_{d}\",\"content_index\":0,\"transcript\":\"{s}\"}}",
         .{ item_id, esc.items },
     );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
 }
 
 pub fn writeAudioDelta(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, pcm_chunk: []const u8) !void {
+    const alloc = sink.allocForSend(allocator);
     const b64_len = std.base64.standard.Encoder.calcSize(pcm_chunk.len);
-    const b64 = try allocator.alloc(u8, b64_len);
-    defer allocator.free(b64);
-    _ = std.base64.standard.Encoder.encode(b64, pcm_chunk);
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "{{\"type\":\"response.audio.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"{s}\"}}",
-        .{ resp_id, resp_id, b64 },
+    var hdr_buf: [128]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(
+        &hdr_buf,
+        "{{\"type\":\"response.audio.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"",
+        .{ resp_id, resp_id },
     );
-    defer allocator.free(payload);
+    const suffix = "\"}";
+    const payload = try alloc.alloc(u8, prefix.len + b64_len + suffix.len);
+    @memcpy(payload[0..prefix.len], prefix);
+    _ = std.base64.standard.Encoder.encode(payload[prefix.len .. prefix.len + b64_len], pcm_chunk);
+    @memcpy(payload[prefix.len + b64_len ..], suffix);
     // Audio deltas are droppable under backpressure so slow peers never stall Metal decode.
-    try sink.sendText(payload, true);
+    try sink.sendOwnedText(alloc, payload, true);
 }
 
 pub fn writeAudioDone(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64) !void {
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "{{\"type\":\"response.audio.done\",\"response_id\":\"resp_{d}\"}}",
-        .{resp_id},
-    );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
+    try sendJsonEvent(sink, allocator, false, "{{\"type\":\"response.audio.done\",\"response_id\":\"resp_{d}\"}}", .{resp_id});
 }
 
 pub fn writeAudioTranscriptDone(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, transcript: []const u8) !void {
     var esc = std.ArrayList(u8).empty;
     defer esc.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc, allocator, transcript);
-    const payload = try std.fmt.allocPrint(
+    try sendJsonEvent(
+        sink,
         allocator,
+        false,
         "{{\"type\":\"response.audio_transcript.done\",\"response_id\":\"resp_{d}\",\"transcript\":\"{s}\"}}",
         .{ resp_id, esc.items },
     );
-    defer allocator.free(payload);
-    try sink.sendText(payload, false);
 }
 
 test "decodeBase64Image and parseClientJson handle data URLs and events" {

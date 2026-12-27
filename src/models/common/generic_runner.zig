@@ -217,90 +217,48 @@ test "GenericNativeRunner executes Dual-SAM speculative step with exact greedy p
     const I: usize = 128;
     const NH: usize = 2;
     const NKV: usize = 1;
+    const tf = @import("toy_model_fixture.zig");
     const HD: usize = 64;
     const V: usize = 32;
 
     var prng = std.Random.DefaultPrng.init(0x9E0E_5BEC);
     const rng = prng.random();
-    const fill = struct {
-        fn run(a: std.mem.Allocator, r: std.Random, n: usize, s: f32) ![]f32 {
-            const b = try a.alloc(f32, n);
-            for (b) |*v| v.* = (r.float(f32) - 0.5) * s;
-            return b;
-        }
-    }.run;
 
-    const emb = try fill(alloc, rng, V * H, 0.4);
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.4);
     defer alloc.free(emb);
     const ones_h = try alloc.alloc(f32, H);
     defer alloc.free(ones_h);
     @memset(ones_h, 1.0);
-    const wq = try fill(alloc, rng, NH * HD * H, 0.2);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.2);
     defer alloc.free(wq);
-    const wk = try fill(alloc, rng, NKV * HD * H, 0.2);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wk);
-    const wv = try fill(alloc, rng, NKV * HD * H, 0.2);
+    const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wv);
-    const wo = try fill(alloc, rng, H * NH * HD, 0.2);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.2);
     defer alloc.free(wo);
-    const wg = try fill(alloc, rng, I * H, 0.2);
+    const wg = try tf.makeRandVec(alloc, rng, I * H, 0.2);
     defer alloc.free(wg);
-    const wu = try fill(alloc, rng, I * H, 0.2);
+    const wu = try tf.makeRandVec(alloc, rng, I * H, 0.2);
     defer alloc.free(wu);
-    const wd = try fill(alloc, rng, H * I, 0.2);
+    const wd = try tf.makeRandVec(alloc, rng, H * I, 0.2);
     defer alloc.free(wd);
 
-    const E = struct { n: []const u8, dt: []const u8, s0: usize, s1: usize, d: []const f32 };
-    const items = [_]E{
-        .{ .n = "model.embed_tokens.weight", .dt = "BF16", .s0 = V, .s1 = H, .d = emb },
-        .{ .n = "model.norm.weight", .dt = "F32", .s0 = H, .s1 = 0, .d = ones_h },
-        .{ .n = "model.layers.0.input_layernorm.weight", .dt = "F32", .s0 = H, .s1 = 0, .d = ones_h },
-        .{ .n = "model.layers.0.post_attention_layernorm.weight", .dt = "F32", .s0 = H, .s1 = 0, .d = ones_h },
-        .{ .n = "model.layers.0.self_attn.q_proj.weight", .dt = "BF16", .s0 = NH * HD, .s1 = H, .d = wq },
-        .{ .n = "model.layers.0.self_attn.k_proj.weight", .dt = "BF16", .s0 = NKV * HD, .s1 = H, .d = wk },
-        .{ .n = "model.layers.0.self_attn.v_proj.weight", .dt = "BF16", .s0 = NKV * HD, .s1 = H, .d = wv },
-        .{ .n = "model.layers.0.self_attn.o_proj.weight", .dt = "BF16", .s0 = H, .s1 = NH * HD, .d = wo },
-        .{ .n = "model.layers.0.mlp.gate_proj.weight", .dt = "BF16", .s0 = I, .s1 = H, .d = wg },
-        .{ .n = "model.layers.0.mlp.up_proj.weight", .dt = "BF16", .s0 = I, .s1 = H, .d = wu },
-        .{ .n = "model.layers.0.mlp.down_proj.weight", .dt = "BF16", .s0 = H, .s1 = I, .d = wd },
-    };
-
-    var hdr = std.ArrayList(u8).empty;
-    defer hdr.deinit(alloc);
-    var body = std.ArrayList(u8).empty;
-    defer body.deinit(alloc);
-    try hdr.append(alloc, '{');
-    for (items, 0..) |it, idx| {
-        if (idx > 0) try hdr.append(alloc, ',');
-        const o0 = body.items.len;
-        if (std.mem.eql(u8, it.dt, "BF16")) {
-            for (it.d) |v| {
-                var b: [2]u8 = undefined;
-                std.mem.writeInt(u16, &b, sf.f32ToBf16(v), .little);
-                try body.appendSlice(alloc, &b);
-            }
-        } else {
-            try body.appendSlice(alloc, std.mem.sliceAsBytes(it.d));
-        }
-        const o1 = body.items.len;
-        const js = if (it.s1 == 0)
-            try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ it.n, it.dt, it.s0, o0, o1 })
-        else
-            try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ it.n, it.dt, it.s0, it.s1, o0, o1 });
-        defer alloc.free(js);
-        try hdr.appendSlice(alloc, js);
-    }
-    try hdr.append(alloc, '}');
-
     {
-        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        var lb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &lb, hdr.items.len, .little);
-        _ = std.c.write(fd, &lb, 8);
-        _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
-        _ = std.c.write(fd, body.items.ptr, body.items.len);
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.input_layernorm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.post_attention_layernorm.weight", &.{H}, ones_h);
+        try sb.addBf16("model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.0.self_attn.v_proj.weight", &.{ NKV * HD, H }, wv);
+        try sb.addBf16("model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.0.mlp.gate_proj.weight", &.{ I, H }, wg);
+        try sb.addBf16("model.layers.0.mlp.up_proj.weight", &.{ I, H }, wu);
+        try sb.addBf16("model.layers.0.mlp.down_proj.weight", &.{ H, I }, wd);
+        try sb.writeToFile(tmp_path);
     }
 
     const lr = [_]graph_mod.LayerRecipe{.{

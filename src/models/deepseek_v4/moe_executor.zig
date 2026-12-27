@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const metal_shim = @import("../../metal_infer/metal_shim.zig");
+const vc = @import("../../metal_infer/verify_common.zig");
 const streaming_mod = @import("../common/streaming_moe.zig");
 const weights_mod = @import("../../native_loader/weights.zig");
 const mla_mod = @import("mla_attention.zig");
@@ -206,17 +207,20 @@ pub const Dsv4MoeExecutor = struct {
         errdefer self.deinit();
 
         const lib = self.lib orelse return error.ShaderCompileFailed;
-        self.pso_gate_up = metal_shim.makePso(dev, lib, "fused_gate_up_swiglu", "dsv4_moe") orelse return error.PsoBuildFailed;
-        self.pso_down = metal_shim.makePso(dev, lib, "dequant_matvec_4bit", "dsv4_moe") orelse return error.PsoBuildFailed;
-        self.pso_bucket_gate_up = metal_shim.makePso(dev, lib, "bucket_mxfp4_gate_up_swiglu", "dsv4_moe") orelse return error.PsoBuildFailed;
-        self.pso_bucket_down = metal_shim.makePso(dev, lib, "bucket_mxfp4_down", "dsv4_moe") orelse return error.PsoBuildFailed;
-        self.pso_bucket6_gate_up = metal_shim.makePso(dev, lib, "bucket6_mxfp4_gate_up_swiglu", "dsv4_moe");
-        self.pso_bucket6_down = metal_shim.makePso(dev, lib, "bucket6_mxfp4_down", "dsv4_moe");
-        self.pso_gather6_gate_up = metal_shim.makePso(dev, lib, "gather6_gate_up_swiglu", "dsv4_moe");
-        self.pso_gather6_down = metal_shim.makePso(dev, lib, "gather6_down", "dsv4_moe");
-        self.pso_affine_v2 = metal_shim.makePso(dev, lib, "dequant_matvec_affine_v2", "dsv4_moe") orelse return error.PsoBuildFailed;
-        self.pso_limited_swiglu = metal_shim.makePso(dev, lib, "limited_swiglu", "dsv4_moe") orelse return error.PsoBuildFailed;
-        self.pso_moe_combine = metal_shim.makePso(dev, lib, "moe_combine", "dsv4_moe") orelse return error.PsoBuildFailed;
+        const pso_specs = [_]vc.PsoSpec{
+            .{ .field = "pso_gate_up", .kernel = "fused_gate_up_swiglu" },
+            .{ .field = "pso_down", .kernel = "dequant_matvec_4bit" },
+            .{ .field = "pso_bucket_gate_up", .kernel = "bucket_mxfp4_gate_up_swiglu" },
+            .{ .field = "pso_bucket_down", .kernel = "bucket_mxfp4_down" },
+            .{ .field = "pso_bucket6_gate_up", .kernel = "bucket6_mxfp4_gate_up_swiglu", .required = false },
+            .{ .field = "pso_bucket6_down", .kernel = "bucket6_mxfp4_down", .required = false },
+            .{ .field = "pso_gather6_gate_up", .kernel = "gather6_gate_up_swiglu", .required = false },
+            .{ .field = "pso_gather6_down", .kernel = "gather6_down", .required = false },
+            .{ .field = "pso_affine_v2", .kernel = "dequant_matvec_affine_v2" },
+            .{ .field = "pso_limited_swiglu", .kernel = "limited_swiglu" },
+            .{ .field = "pso_moe_combine", .kernel = "moe_combine" },
+        };
+        if (!vc.loadPsoTable(dev, lib, &self, &pso_specs, "dsv4_moe")) return error.PsoBuildFailed;
 
         const max_b = @max(@as(usize, 1), cfg.max_batch_tokens);
         self.buf_x = metal_shim.allocBuf(dev, max_b * cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
@@ -299,31 +303,8 @@ pub const Dsv4MoeExecutor = struct {
         self.freeLayers();
         self.lm_head_q.deinit();
         if (self.streaming) |*st| st.deinit();
-        metal_shim.release(&self.buf_x);
-        metal_shim.release(&self.buf_se_gate);
-        metal_shim.release(&self.buf_se_up);
-        metal_shim.release(&self.buf_se_out);
-        metal_shim.release(&self.buf_exp_mid);
-        metal_shim.release(&self.buf_exp_out);
-        metal_shim.release(&self.buf_weights);
-        metal_shim.release(&self.buf_combined);
-        metal_shim.release(&self.buf_bucket_in);
-        metal_shim.release(&self.buf_bucket_mid);
-        metal_shim.release(&self.buf_bucket_out);
-        metal_shim.release(&self.buf_lm_in);
-        metal_shim.release(&self.buf_lm_out);
-
-        metal_shim.release(&self.pso_gate_up);
-        metal_shim.release(&self.pso_down);
-        metal_shim.release(&self.pso_bucket_gate_up);
-        metal_shim.release(&self.pso_bucket_down);
-        metal_shim.release(&self.pso_bucket6_gate_up);
-        metal_shim.release(&self.pso_bucket6_down);
-        metal_shim.release(&self.pso_gather6_gate_up);
-        metal_shim.release(&self.pso_gather6_down);
-        metal_shim.release(&self.pso_affine_v2);
-        metal_shim.release(&self.pso_limited_swiglu);
-        metal_shim.release(&self.pso_moe_combine);
+        vc.releasePrefixedFields(self, "buf_");
+        vc.releasePrefixedFields(self, "pso_");
         metal_shim.release(&self.lib);
     }
 
@@ -881,20 +862,7 @@ pub const Dsv4MoeExecutor = struct {
             const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
             defer c_mtl.dmlx_mtl_release(enc);
 
-            const od = self.lm_head_q.out_dim;
-            const id_ = self.lm_head_q.in_dim;
-            const gs = self.lm_head_q.group_size;
-            c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_affine_v2);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.lm_head_q.packed_buf, self.lm_head_q.packed_off, 0);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.lm_head_q.scales_buf, self.lm_head_q.scales_off, 1);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.lm_head_q.biases_buf, self.lm_head_q.biases_off, 2);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_lm_in, 0, 3);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_lm_out, 0, 4);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &od, @sizeOf(u32), 5);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &id_, @sizeOf(u32), 6);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &gs, @sizeOf(u32), 7);
-            c_mtl.dmlx_mtl_enc_set_tg_mem(enc, 256, 0);
-            c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (od + 1) / 2, 1, 1, 32, 4, 1);
+            self.encAffineV2(enc, &self.lm_head_q, self.buf_lm_in, self.buf_lm_out, 1);
             c_mtl.dmlx_mtl_enc_end(enc);
             if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_lm_head") != 0) {
                 return error.MetalCommandFailed;
@@ -937,14 +905,9 @@ pub const Dsv4MoeExecutor = struct {
         }
         self.encAffineV2(enc, &lw.shared_gate, self.buf_x, self.buf_se_gate, batch_tokens);
         self.encAffineV2(enc, &lw.shared_up, self.buf_x, self.buf_se_up, batch_tokens);
-        {
-            const n_elems: u32 = batch_tokens * @as(u32, @intCast(self.cfg.intermediate));
-            c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_limited_swiglu);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_se_gate, 0, 0);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_se_up, 0, 1);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &n_elems, @sizeOf(u32), 2);
-            c_mtl.dmlx_mtl_enc_dispatch_threads(enc, n_elems, 1, 1, @min(n_elems, 256), 1, 1);
-        }
+        var ec: metal_shim.EncoderCache = .{};
+        const n_elems: u32 = batch_tokens * @as(u32, @intCast(self.cfg.intermediate));
+        vc.CmdEncoder.init(enc, &ec).runThreads(self.pso_limited_swiglu, .{ self.buf_se_gate, self.buf_se_up, n_elems }, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
         self.encAffineV2(enc, &lw.shared_down, self.buf_se_gate, self.buf_se_out, batch_tokens);
     }
 
@@ -956,15 +919,10 @@ pub const Dsv4MoeExecutor = struct {
         out_buf: ?*anyopaque,
         batch_rows: u32,
     ) void {
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_affine_v2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, w.packed_buf, w.packed_off, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, w.scales_buf, w.scales_off, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, w.biases_buf, w.biases_off, 2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, x_buf, 0, 3);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, out_buf, 0, 4);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &w.out_dim, @sizeOf(u32), 5);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &w.in_dim, @sizeOf(u32), 6);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &w.group_size, @sizeOf(u32), 7);
+        var ec: metal_shim.EncoderCache = .{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+        ce.pso(self.pso_affine_v2);
+        ce.bind(.{ vc.bo(w.packed_buf, w.packed_off), vc.bo(w.scales_buf, w.scales_off), vc.bo(w.biases_buf, w.biases_off), x_buf, out_buf, w.out_dim, w.in_dim, w.group_size });
         c_mtl.dmlx_mtl_enc_set_tg_mem(enc, 256, 0);
         c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (w.out_dim + 1) / 2, batch_rows, 1, 32, 4, 1);
     }
@@ -976,37 +934,33 @@ pub const Dsv4MoeExecutor = struct {
         blob_base_off: usize,
         active_pos: usize,
     ) void {
+        var ec: metal_shim.EncoderCache = .{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
         const od_gu: u32 = @intCast(self.cfg.intermediate);
         const id_gu: u32 = @intCast(self.cfg.dim);
-        const od_dn: u32 = @intCast(self.cfg.dim);
-        const id_dn: u32 = @intCast(self.cfg.intermediate);
         const gs: u32 = @intCast(self.cfg.expert_group_size);
         const mid_off = active_pos * self.cfg.intermediate * @sizeOf(f32);
         const out_off = active_pos * self.cfg.dim * @sizeOf(f32);
-
-        // gate + up + limited SwiGLU
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_gate_up);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.gate_w_off, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.gate_s_off, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.up_w_off, 2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.up_s_off, 3);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_x, 0, 4);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_mid, mid_off, 5);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &od_gu, @sizeOf(u32), 6);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &id_gu, @sizeOf(u32), 7);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &gs, @sizeOf(u32), 8);
-        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (od_gu + 7) / 8, 1, 1, 256, 1, 1);
-
-        // down_proj
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_down);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.down_w_off, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.down_s_off, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_mid, mid_off, 2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_out, out_off, 3);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &od_dn, @sizeOf(u32), 4);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &id_dn, @sizeOf(u32), 5);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &gs, @sizeOf(u32), 6);
-        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (od_dn + 7) / 8, 1, 1, 256, 1, 1);
+        ce.runTg(self.pso_gate_up, .{
+            vc.bo(blob_buf, blob_base_off + self.layout.gate_w_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.gate_s_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.up_w_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.up_s_off),
+            self.buf_x,
+            vc.bo(self.buf_exp_mid, mid_off),
+            od_gu,
+            id_gu,
+            gs,
+        }, .{ (od_gu + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(self.pso_down, .{
+            vc.bo(blob_buf, blob_base_off + self.layout.down_w_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.down_s_off),
+            vc.bo(self.buf_exp_mid, mid_off),
+            vc.bo(self.buf_exp_out, out_off),
+            id_gu,
+            od_gu,
+            gs,
+        }, .{ (id_gu + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
     }
 
     fn encBucketMxfp4Expert(
@@ -1016,35 +970,33 @@ pub const Dsv4MoeExecutor = struct {
         blob_base_off: usize,
         bucket_count: u32,
     ) void {
+        var ec: metal_shim.EncoderCache = .{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
         const od_gu: u32 = @intCast(self.cfg.intermediate);
         const id_gu: u32 = @intCast(self.cfg.dim);
-        const od_dn: u32 = @intCast(self.cfg.dim);
-        const id_dn: u32 = @intCast(self.cfg.intermediate);
         const gs: u32 = @intCast(self.cfg.expert_group_size);
-
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_bucket_gate_up);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.gate_w_off, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.gate_s_off, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.up_w_off, 2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.up_s_off, 3);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_in, 0, 4);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_mid, 0, 5);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &bucket_count, @sizeOf(u32), 6);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &od_gu, @sizeOf(u32), 7);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &id_gu, @sizeOf(u32), 8);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &gs, @sizeOf(u32), 9);
-        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (od_gu + 7) / 8, bucket_count, 1, 256, 1, 1);
-
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_bucket_down);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.down_w_off, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, blob_buf, blob_base_off + self.layout.down_s_off, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_mid, 0, 2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_out, 0, 3);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &bucket_count, @sizeOf(u32), 4);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &od_dn, @sizeOf(u32), 5);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &id_dn, @sizeOf(u32), 6);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &gs, @sizeOf(u32), 7);
-        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (od_dn + 7) / 8, bucket_count, 1, 256, 1, 1);
+        ce.runTg(self.pso_bucket_gate_up, .{
+            vc.bo(blob_buf, blob_base_off + self.layout.gate_w_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.gate_s_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.up_w_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.up_s_off),
+            self.buf_bucket_in,
+            self.buf_bucket_mid,
+            bucket_count,
+            od_gu,
+            id_gu,
+            gs,
+        }, .{ (od_gu + 7) / 8, bucket_count, 1 }, .{ 256, 1, 1 });
+        ce.runTg(self.pso_bucket_down, .{
+            vc.bo(blob_buf, blob_base_off + self.layout.down_w_off),
+            vc.bo(blob_buf, blob_base_off + self.layout.down_s_off),
+            self.buf_bucket_mid,
+            self.buf_bucket_out,
+            bucket_count,
+            id_gu,
+            od_gu,
+            gs,
+        }, .{ (id_gu + 7) / 8, bucket_count, 1 }, .{ 256, 1, 1 });
     }
 
     fn canUseFast6(self: *const Dsv4MoeExecutor) bool {
@@ -1057,16 +1009,21 @@ pub const Dsv4MoeExecutor = struct {
         slot_bufs: [6]*anyopaque,
         slot_offs: [6]usize,
     ) void {
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_gather6_gate_up);
-        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_x, 0, 6);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_mid, 0, 7);
+        var ec: metal_shim.EncoderCache = .{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+        const slots = .{
+            vc.bo(slot_bufs[0], slot_offs[0]), vc.bo(slot_bufs[1], slot_offs[1]),
+            vc.bo(slot_bufs[2], slot_offs[2]), vc.bo(slot_bufs[3], slot_offs[3]),
+            vc.bo(slot_bufs[4], slot_offs[4]), vc.bo(slot_bufs[5], slot_offs[5]),
+        };
+        ce.pso(self.pso_gather6_gate_up);
+        ce.bind(slots);
+        ce.bindFrom(6, .{ self.buf_x, self.buf_exp_mid });
         c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 2048 / 8, 6, 1, 256, 1, 1);
 
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_gather6_down);
-        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_mid, 0, 6);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_out, 0, 7);
+        ce.pso(self.pso_gather6_down);
+        ce.bind(slots);
+        ce.bindFrom(6, .{ self.buf_exp_mid, self.buf_exp_out });
         c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 4096 / 8, 6, 1, 256, 1, 1);
     }
 
@@ -1078,34 +1035,29 @@ pub const Dsv4MoeExecutor = struct {
         group_counts: [6]u32,
         total_rows: u32,
     ) void {
+        var ec: metal_shim.EncoderCache = .{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
         const group_base: u32 = 0;
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_bucket6_gate_up);
-        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_in, 0, 6);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_mid, 0, 7);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_base, @sizeOf(u32), 8);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_counts, @sizeOf([6]u32), 9);
+        const slots = .{
+            vc.bo(slot_bufs[0], slot_offs[0]), vc.bo(slot_bufs[1], slot_offs[1]),
+            vc.bo(slot_bufs[2], slot_offs[2]), vc.bo(slot_bufs[3], slot_offs[3]),
+            vc.bo(slot_bufs[4], slot_offs[4]), vc.bo(slot_bufs[5], slot_offs[5]),
+        };
+        ce.pso(self.pso_bucket6_gate_up);
+        ce.bind(slots);
+        ce.bindFrom(6, .{ self.buf_bucket_in, self.buf_bucket_mid, group_base, group_counts });
         c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 2048 / 8, total_rows, 1, 256, 1, 1);
 
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_bucket6_down);
-        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_mid, 0, 6);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_out, 0, 7);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_base, @sizeOf(u32), 8);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_counts, @sizeOf([6]u32), 9);
+        ce.pso(self.pso_bucket6_down);
+        ce.bind(slots);
+        ce.bindFrom(6, .{ self.buf_bucket_mid, self.buf_bucket_out, group_base, group_counts });
         c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 4096 / 8, total_rows, 1, 256, 1, 1);
     }
 
     fn encMoeCombine(self: *const Dsv4MoeExecutor, enc: *anyopaque, active_k: u32) void {
+        var ec: metal_shim.EncoderCache = .{};
         const hd: u32 = @intCast(self.cfg.dim);
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_moe_combine);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_out, 0, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_weights, 0, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_se_out, 0, 2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_combined, 0, 3);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &active_k, @sizeOf(u32), 4);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &hd, @sizeOf(u32), 5);
-        c_mtl.dmlx_mtl_enc_dispatch_threads(enc, hd, 1, 1, @min(hd, 256), 1, 1);
+        vc.CmdEncoder.init(enc, &ec).runThreads(self.pso_moe_combine, .{ self.buf_exp_out, self.buf_weights, self.buf_se_out, self.buf_combined, active_k, hd }, .{ hd, 1, 1 }, .{ @min(hd, 256), 1, 1 });
     }
 };
 

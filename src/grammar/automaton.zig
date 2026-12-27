@@ -125,6 +125,7 @@ pub const Automaton = struct {
     accepting: std.ArrayList(bool) = .empty,
     continues: std.ArrayList(bool) = .empty,
     trans: std.ArrayList(u32) = .empty,
+    step_scratch: std.ArrayList(u32) = .empty,
     initial: u32 = dead,
 
     pub fn init(allocator: std.mem.Allocator, grammar: *const Grammar) !Automaton {
@@ -152,6 +153,7 @@ pub const Automaton = struct {
         self.accepting.deinit(a);
         self.continues.deinit(a);
         self.trans.deinit(a);
+        self.step_scratch.deinit(a);
     }
 
     /// The input so far is a complete sentence.
@@ -172,8 +174,7 @@ pub const Automaton = struct {
         const idx = @as(usize, state) * 256 + b;
         const cached = self.trans.items[idx];
         if (cached != unknown) return cached;
-        var tmp: std.ArrayList(u32) = .empty;
-        defer tmp.deinit(self.allocator);
+        self.step_scratch.clearRetainingCapacity();
         const span = self.sets.items[state];
         var i: u32 = 0;
         while (i < span.len) : (i += 1) {
@@ -181,9 +182,9 @@ pub const Automaton = struct {
             if (stack == 0) continue;
             const node = self.nodes.items[stack];
             if (!byteSetHas(self.grammar.terms.items[node.sym & ~term_bit], b)) continue;
-            try self.closure(node.next, &tmp, 0);
+            try self.closure(node.next, &self.step_scratch, 0);
         }
-        const next = try self.internUnsorted(&tmp);
+        const next = try self.internUnsorted(&self.step_scratch);
         self.trans.items[idx] = next;
         return next;
     }

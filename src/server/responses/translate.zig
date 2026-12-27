@@ -136,14 +136,27 @@ fn invalidRequestFmt(allocator: std.mem.Allocator, comptime fmt: []const u8, arg
     return invalidRequest(allocator, message);
 }
 
-/// Translate a Responses API request body into an equivalent
-/// chat-completions request body. `default_model` is used when the request
-/// omits `model`. All validation failures come back as `.err` (400 body);
-/// only OOM/parse failures propagate as errors.
 pub fn translateRequest(
     allocator: std.mem.Allocator,
     body: []const u8,
     default_model: []const u8,
+) !TranslateOutcome {
+    return translateRequestImpl(allocator, body, default_model, false);
+}
+
+pub fn translateCompactRequest(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    default_model: []const u8,
+) !TranslateOutcome {
+    return translateRequestImpl(allocator, body, default_model, true);
+}
+
+fn translateRequestImpl(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    default_model: []const u8,
+    comptime is_compact: bool,
 ) !TranslateOutcome {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
         return invalidRequest(allocator, "request body is not valid JSON");
@@ -154,21 +167,20 @@ pub fn translateRequest(
         else => return invalidRequest(allocator, "request body must be a JSON object"),
     };
 
-    // Field allowlist / rejection pass — anything the translation cannot
-    // honor fails loudly here rather than being silently dropped.
     var it = obj.iterator();
     while (it.next()) |kv| {
         const name = kv.key_ptr.*;
-        if (std.mem.eql(u8, name, "model") or
+        const allowed = std.mem.eql(u8, name, "model") or
             std.mem.eql(u8, name, "input") or
             std.mem.eql(u8, name, "instructions") or
             std.mem.eql(u8, name, "max_output_tokens") or
-            std.mem.eql(u8, name, "temperature") or
-            std.mem.eql(u8, name, "top_p") or
             std.mem.eql(u8, name, "store") or
             std.mem.eql(u8, name, "tools") or
-            std.mem.eql(u8, name, "tool_choice") or
-            std.mem.eql(u8, name, "stream")) continue;
+            (!is_compact and (std.mem.eql(u8, name, "temperature") or
+                std.mem.eql(u8, name, "top_p") or
+                std.mem.eql(u8, name, "tool_choice") or
+                std.mem.eql(u8, name, "stream")));
+        if (allowed) continue;
         var is_ignored = false;
         for (ignored_fields) |f| {
             if (std.mem.eql(u8, name, f)) {
@@ -182,6 +194,7 @@ pub fn translateRequest(
                     return invalidRequestFmt(allocator, "unsupported field '{s}': {s}", .{ name, rf.reason });
                 }
             }
+            if (is_compact) return invalidRequestFmt(allocator, "unsupported field '{s}' in /v1/responses/compact", .{name});
             return invalidRequestFmt(allocator, "unsupported field '{s}': this server implements a minimal Responses API subset", .{name});
         }
     }
@@ -207,7 +220,7 @@ pub fn translateRequest(
         }
     }
 
-    var max_output_tokens: ?u32 = null;
+    var max_output_tokens: ?u32 = if (is_compact) 1024 else null;
     if (obj.get("max_output_tokens")) |v| {
         switch (v) {
             .integer => |n| {
@@ -221,86 +234,80 @@ pub fn translateRequest(
         }
     }
 
-    var temperature: ?f64 = null;
-    if (obj.get("temperature")) |v| {
-        switch (v) {
-            .float => |f| temperature = f,
-            .integer => |n| temperature = @floatFromInt(n),
-            .null => {},
-            else => return invalidRequest(allocator, "'temperature' must be a number"),
-        }
-    }
-
+    var temperature: ?f64 = if (is_compact) 0.2 else null;
     var top_p: ?f64 = null;
-    if (obj.get("top_p")) |v| {
-        switch (v) {
-            .float => |f| top_p = f,
-            .integer => |n| top_p = @floatFromInt(n),
-            .null => {},
-            else => return invalidRequest(allocator, "'top_p' must be a number"),
-        }
-        if (top_p) |pp| {
-            // Matches openai_mod.validateSampling so the translated request
-            // passes the chat path's validation assert.
-            if (!(pp > 0.0 and pp <= 1.0))
-                return invalidRequest(allocator, "top_p must be in the range (0, 1]");
-        }
-    }
-
     var stream = false;
-    if (obj.get("stream")) |v| {
-        switch (v) {
-            .bool => |b| stream = b,
-            .null => {},
-            else => return invalidRequest(allocator, "'stream' must be a boolean"),
-        }
-    }
-
-    var store = true;
-    if (obj.get("store")) |v| {
-        switch (v) {
-            .bool => |b| store = b,
-            .null => {},
-            else => return invalidRequest(allocator, "'store' must be a boolean"),
-        }
-    }
-
-    // Tools: Responses function tools ({type,name,description,parameters})
-    // map onto chat tools ({type,function:{name,description,parameters}}).
+    var store = !is_compact;
     var tools_json: ?[]u8 = null;
     defer if (tools_json) |t| allocator.free(t);
     var tool_choice_json: ?[]u8 = null;
     defer if (tool_choice_json) |t| allocator.free(t);
-    if (obj.get("tools")) |v| {
-        switch (v) {
-            .null => {},
-            .array => |tools| {
-                var buf = std.ArrayList(u8).empty;
-                defer buf.deinit(allocator);
-                try buf.append(allocator, '[');
-                var count: usize = 0;
-                for (tools.items) |tool| {
-                    if (try translateToolOrNamespace(allocator, &buf, tool, &count)) |outcome| return outcome;
-                }
-                try buf.append(allocator, ']');
-                tools_json = try buf.toOwnedSlice(allocator);
-            },
-            else => return invalidRequest(allocator, "'tools' must be an array"),
+
+    if (!is_compact) {
+        if (obj.get("temperature")) |v| {
+            switch (v) {
+                .float => |f| temperature = f,
+                .integer => |n| temperature = @floatFromInt(n),
+                .null => {},
+                else => return invalidRequest(allocator, "'temperature' must be a number"),
+            }
         }
-    }
-    if (obj.get("tool_choice")) |v| {
-        switch (v) {
-            .null => {},
-            .string => |s| {
-                if (!std.mem.eql(u8, s, "auto") and !std.mem.eql(u8, s, "none"))
-                    return invalidRequestFmt(allocator, "unsupported tool_choice '{s}' (supported: \"auto\", \"none\")", .{s});
-                tool_choice_json = try std.fmt.allocPrint(allocator, "\"{s}\"", .{s});
-            },
-            else => return invalidRequest(allocator, "unsupported tool_choice shape (supported: \"auto\", \"none\")"),
+        if (obj.get("top_p")) |v| {
+            switch (v) {
+                .float => |f| top_p = f,
+                .integer => |n| top_p = @floatFromInt(n),
+                .null => {},
+                else => return invalidRequest(allocator, "'top_p' must be a number"),
+            }
+            if (top_p) |pp| {
+                if (!(pp > 0.0 and pp <= 1.0))
+                    return invalidRequest(allocator, "top_p must be in the range (0, 1]");
+            }
+        }
+        if (obj.get("stream")) |v| {
+            switch (v) {
+                .bool => |b| stream = b,
+                .null => {},
+                else => return invalidRequest(allocator, "'stream' must be a boolean"),
+            }
+        }
+        if (obj.get("store")) |v| {
+            switch (v) {
+                .bool => |b| store = b,
+                .null => {},
+                else => return invalidRequest(allocator, "'store' must be a boolean"),
+            }
+        }
+        if (obj.get("tools")) |v| {
+            switch (v) {
+                .null => {},
+                .array => |tools| {
+                    var buf = std.ArrayList(u8).empty;
+                    defer buf.deinit(allocator);
+                    try buf.append(allocator, '[');
+                    var count: usize = 0;
+                    for (tools.items) |tool| {
+                        if (try translateToolOrNamespace(allocator, &buf, tool, &count)) |outcome| return outcome;
+                    }
+                    try buf.append(allocator, ']');
+                    tools_json = try buf.toOwnedSlice(allocator);
+                },
+                else => return invalidRequest(allocator, "'tools' must be an array"),
+            }
+        }
+        if (obj.get("tool_choice")) |v| {
+            switch (v) {
+                .null => {},
+                .string => |s| {
+                    if (!std.mem.eql(u8, s, "auto") and !std.mem.eql(u8, s, "none"))
+                        return invalidRequestFmt(allocator, "unsupported tool_choice '{s}' (supported: \"auto\", \"none\")", .{s});
+                    tool_choice_json = try std.fmt.allocPrint(allocator, "\"{s}\"", .{s});
+                },
+                else => return invalidRequest(allocator, "unsupported tool_choice shape (supported: \"auto\", \"none\")"),
+            }
         }
     }
 
-    // Build the messages array JSON.
     var messages = std.ArrayList(u8).empty;
     defer messages.deinit(allocator);
     try messages.append(allocator, '[');
@@ -317,18 +324,23 @@ pub fn translateRequest(
             try messages.appendSlice(allocator, "{\"role\":\"user\",\"content\":\"");
             try jsonEscapeInto(&messages, allocator, s);
             try messages.appendSlice(allocator, "\"}");
+            first = false;
         },
         .array => |items| {
             for (items.items) |item| {
-                const r = try translateInputItem(allocator, &messages, item, &first);
-                if (r) |outcome| return outcome;
+                if (try translateInputItem(allocator, &messages, item, &first)) |outcome| return outcome;
             }
         },
         else => return invalidRequest(allocator, "'input' must be a string or an array of message items"),
     }
+    if (is_compact) {
+        if (!first) try messages.append(allocator, ',');
+        try messages.appendSlice(allocator, "{\"role\":\"user\",\"content\":\"");
+        try jsonEscapeInto(&messages, allocator, compact_prompt);
+        try messages.appendSlice(allocator, "\"}");
+    }
     try messages.append(allocator, ']');
 
-    // Assemble the chat-completions body.
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"model\":\"");
@@ -338,7 +350,11 @@ pub fn translateRequest(
     if (max_output_tokens) |mt| try out.print(allocator, ",\"max_tokens\":{d}", .{mt});
     if (temperature) |t| try out.print(allocator, ",\"temperature\":{d}", .{t});
     if (top_p) |p| try out.print(allocator, ",\"top_p\":{d}", .{p});
-    if (stream) try out.appendSlice(allocator, ",\"stream\":true");
+    if (is_compact) {
+        try out.appendSlice(allocator, ",\"stream\":false");
+    } else if (stream) {
+        try out.appendSlice(allocator, ",\"stream\":true");
+    }
     if (tools_json) |t| {
         try out.appendSlice(allocator, ",\"tools\":");
         try out.appendSlice(allocator, t);
@@ -528,136 +544,6 @@ fn translateCompactionItem(
     try jsonEscapeInto(messages, allocator, decoded);
     try messages.appendSlice(allocator, "\"}");
     return null;
-}
-
-/// Translate a `POST /v1/responses/compact` request body into a non-streaming
-/// summarization chat-completions request. Preserves `instructions` as the
-/// leading system message so `sys_prefix_snaps` hits cleanly.
-pub fn translateCompactRequest(
-    allocator: std.mem.Allocator,
-    body: []const u8,
-    default_model: []const u8,
-) !TranslateOutcome {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        return invalidRequest(allocator, "request body is not valid JSON");
-    };
-    defer parsed.deinit();
-    const obj = switch (parsed.value) {
-        .object => |o| o,
-        else => return invalidRequest(allocator, "request body must be a JSON object"),
-    };
-
-    var it = obj.iterator();
-    while (it.next()) |kv| {
-        const name = kv.key_ptr.*;
-        if (std.mem.eql(u8, name, "model") or
-            std.mem.eql(u8, name, "input") or
-            std.mem.eql(u8, name, "instructions") or
-            std.mem.eql(u8, name, "max_output_tokens") or
-            std.mem.eql(u8, name, "tools") or
-            std.mem.eql(u8, name, "store")) continue;
-        var is_ignored = false;
-        for (ignored_fields) |f| {
-            if (std.mem.eql(u8, name, f)) {
-                is_ignored = true;
-                break;
-            }
-        }
-        if (!is_ignored) {
-            for (rejected_fields) |rf| {
-                if (std.mem.eql(u8, name, rf.name)) {
-                    return invalidRequestFmt(allocator, "unsupported field '{s}': {s}", .{ name, rf.reason });
-                }
-            }
-            return invalidRequestFmt(allocator, "unsupported field '{s}' in /v1/responses/compact", .{name});
-        }
-    }
-
-    var model: []const u8 = default_model;
-    if (obj.get("model")) |m| {
-        switch (m) {
-            .string => |s| model = s,
-            .null => {},
-            else => return invalidRequest(allocator, "'model' must be a string"),
-        }
-    }
-
-    const input = obj.get("input") orelse
-        return invalidRequest(allocator, "missing required field 'input' (string or array of message items)");
-
-    var instructions: ?[]const u8 = null;
-    if (obj.get("instructions")) |v| {
-        switch (v) {
-            .string => |s| instructions = s,
-            .null => {},
-            else => return invalidRequest(allocator, "'instructions' must be a string"),
-        }
-    }
-
-    var max_tokens: u64 = 1024;
-    if (obj.get("max_output_tokens")) |v| {
-        switch (v) {
-            .integer => |n| {
-                if (n <= 0) return invalidRequest(allocator, "'max_output_tokens' must be a positive integer");
-                max_tokens = @intCast(n);
-            },
-            .null => {},
-            else => return invalidRequest(allocator, "'max_output_tokens' must be an integer"),
-        }
-    }
-
-    var messages = std.ArrayList(u8).empty;
-    defer messages.deinit(allocator);
-    try messages.append(allocator, '[');
-    var first = true;
-
-    if (instructions) |inst| {
-        try messages.appendSlice(allocator, "{\"role\":\"system\",\"content\":\"");
-        try jsonEscapeInto(&messages, allocator, inst);
-        try messages.appendSlice(allocator, "\"}");
-        first = false;
-    }
-
-    switch (input) {
-        .string => |s| {
-            if (!first) try messages.append(allocator, ',');
-            try messages.appendSlice(allocator, "{\"role\":\"user\",\"content\":\"");
-            try jsonEscapeInto(&messages, allocator, s);
-            try messages.appendSlice(allocator, "\"}");
-            first = false;
-        },
-        .array => |arr| {
-            for (arr.items) |item| {
-                if (try translateInputItem(allocator, &messages, item, &first)) |err_outcome| {
-                    return err_outcome;
-                }
-            }
-        },
-        else => return invalidRequest(allocator, "'input' must be a string or array of items"),
-    }
-
-    if (!first) try messages.append(allocator, ',');
-    try messages.appendSlice(allocator, "{\"role\":\"user\",\"content\":\"");
-    try jsonEscapeInto(&messages, allocator, compact_prompt);
-    try messages.appendSlice(allocator, "\"}]");
-
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "{\"model\":\"");
-    try jsonEscapeInto(&out, allocator, model);
-    try out.appendSlice(allocator, "\",\"messages\":");
-    try out.appendSlice(allocator, messages.items);
-    var num_buf: [64]u8 = undefined;
-    try out.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, ",\"max_tokens\":{d}", .{max_tokens}));
-    try out.appendSlice(allocator, ",\"temperature\":0.2,\"stream\":false}");
-
-    return .{ .ok = .{
-        .body = try out.toOwnedSlice(allocator),
-        .model = try allocator.dupe(u8, model),
-        .stream = false,
-        .store = false,
-        .has_tools = false,
-    } };
 }
 
 /// Append a message item (role + content) to the chat messages array.

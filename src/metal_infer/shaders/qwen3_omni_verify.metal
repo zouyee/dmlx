@@ -3,10 +3,7 @@
 
 // Shared Q4 nibble dot-product helpers (16 elems in uint2, 32 elems in uint4).
 static inline float omni_q4_dot8(uint w, float4 a0, float4 a1) {
-    return dot(float4(float((w >> 0) & 0xFu), float((w >> 4) & 0xFu),
-                      float((w >> 8) & 0xFu), float((w >> 12) & 0xFu)), a0)
-         + dot(float4(float((w >> 16) & 0xFu), float((w >> 20) & 0xFu),
-                      float((w >> 24) & 0xFu), float((w >> 28) & 0xFu)), a1);
+    return dmlx_q4_dot8_half2(w, a0, a1);
 }
 
 static inline float omni_q4_dot16(uint2 wd, float4 a0, float4 a1, float4 a2, float4 a3) {
@@ -67,16 +64,8 @@ kernel void omni_rmsnorm_tpl(
     device bfloat4* o4 = (device bfloat4*)(out + row_off);
     const float4 f0 = float4(x4[tid]);
     const float4 f1 = (H == 2048u) ? float4(x4[tid + 256u]) : float4(0.0f);
-    float sum_sq = simd_sum((H == 2048u) ? (dot(f0, f0) + dot(f1, f1)) : dot(f0, f0));
     threadgroup float shared[8];
-    if ((tid & 31u) == 0u) shared[tid >> 5u] = sum_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float v = simd_sum((tid < 8u) ? shared[tid] : 0.0f);
-        if (tid == 0u) shared[0] = rsqrt(v / float(H) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = shared[0];
+    const float inv_rms = dmlx_tg_rmsnorm_inv256((H == 2048u) ? (dot(f0, f0) + dot(f1, f1)) : dot(f0, f0), 1.0f / float(H), eps, shared, tid);
     o4[tid] = bfloat4(float4(bfloat4(f0 * inv_rms)) * float4(w4[tid]));
     if (H == 2048u) o4[tid + 256u] = bfloat4(float4(bfloat4(f1 * inv_rms)) * float4(w4[tid + 256u]));
 }
@@ -169,6 +158,18 @@ kernel void omni_q4_gemv_batch(
 // ---------------------------------------------------------------------------
 struct OmniQkTg { float red[4]; float buf[128]; };
 
+static inline void omni_wht128_quant_store(
+    float val, threadgroup float* buf, threadgroup float* red,
+    device char* dst_q8, device half* dst_sc, size_t kv_off, size_t sc_off, uint tid
+) {
+    buf[tid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dmlx_wht128_tg(buf, tid);
+    const float sc = max(dmlx_tg_absmax128(buf[tid], red, tid) / 127.0f, 1e-6f);
+    dst_q8[kv_off + tid] = char(clamp(rint(buf[tid] / sc), -127.0f, 127.0f));
+    if (tid == 0u) dst_sc[sc_off] = half(sc);
+}
+
 template <bool WRITE_BF16, bool WRITE_Q8>
 inline void omni_qk_norm_rope_impl(
     const device bfloat* q_src, const device bfloat* k_src, const device bfloat* v_src,
@@ -203,23 +204,15 @@ inline void omni_qk_norm_rope_impl(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    tg.buf[tid] = rot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    dmlx_wht128_tg(tg.buf, tid);
     if (is_q) {
-        q_out[head * 128u + tid] = bfloat(tg.buf[tid]);
-    } else {
-        const float ks = max(dmlx_tg_absmax128(tg.buf[tid], tg.red, tid) / 127.0f, 1e-6f);
-        k_q8[q8_kv_off + tid] = char(clamp(rint(tg.buf[tid] / ks), -127.0f, 127.0f));
-        if (tid == 0u) k_sc[q8_sc_off] = half(ks);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        tg.buf[tid] = float(v_src[tid]);
+        tg.buf[tid] = rot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         dmlx_wht128_tg(tg.buf, tid);
-        const float vs = max(dmlx_tg_absmax128(tg.buf[tid], tg.red, tid) / 127.0f, 1e-6f);
-        v_q8[q8_kv_off + tid] = char(clamp(rint(tg.buf[tid] / vs), -127.0f, 127.0f));
-        if (tid == 0u) v_sc[q8_sc_off] = half(vs);
+        q_out[head * 128u + tid] = bfloat(tg.buf[tid]);
+    } else {
+        omni_wht128_quant_store(rot, tg.buf, tg.red, k_q8, k_sc, q8_kv_off, q8_sc_off, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        omni_wht128_quant_store(float(v_src[tid]), tg.buf, tg.red, v_q8, v_sc, q8_kv_off, q8_sc_off, tid);
     }
 }
 
@@ -568,23 +561,11 @@ kernel void omni_bf16_to_q8_batch(
     const size_t h_idx = (size_t)b * 4u + (size_t)kh;
     const size_t src_off = (h_idx * (size_t)caps[0] + (size_t)t) * 128u + (size_t)tid;
     const size_t sc_off = h_idx * (size_t)caps[1] + (size_t)t;
-    const size_t dst_off = sc_off * 128u + (size_t)tid;
+    const size_t dst_base = sc_off * 128u;
     threadgroup float buf[128], red[4];
-
-    buf[tid] = float(k_bf16[src_off]);
+    omni_wht128_quant_store(float(k_bf16[src_off]), buf, red, k_q8, k_sc, dst_base, sc_off, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    dmlx_wht128_tg(buf, tid);
-    const float ks = max(dmlx_tg_absmax128(buf[tid], red, tid) / 127.0f, 1e-6f);
-    k_q8[dst_off] = char(clamp(rint(buf[tid] / ks), -127.0f, 127.0f));
-    if (tid == 0u) k_sc[sc_off] = half(ks);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    buf[tid] = float(v_bf16[src_off]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    dmlx_wht128_tg(buf, tid);
-    const float vs = max(dmlx_tg_absmax128(buf[tid], red, tid) / 127.0f, 1e-6f);
-    v_q8[dst_off] = char(clamp(rint(buf[tid] / vs), -127.0f, 127.0f));
-    if (tid == 0u) v_sc[sc_off] = half(vs);
+    omni_wht128_quant_store(float(v_bf16[src_off]), buf, red, v_q8, v_sc, dst_base, sc_off, tid);
 }
 
 // ---------------------------------------------------------------------------
@@ -609,15 +590,7 @@ inline void omni_router_impl(
     device bfloat4* o4 = (device bfloat4*)(normed_out + row_off);
     const float4 f0 = float4(h4[tid]);
     const float4 f1 = (H == 2048u) ? float4(h4[tid + 256u]) : float4(0.0f);
-    float sum_sq = simd_sum((H == 2048u) ? (dot(f0, f0) + dot(f1, f1)) : dot(f0, f0));
-    if (lane == 0u) shared[sg] = sum_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float v = simd_sum((tid < 8u) ? shared[tid] : 0.0f);
-        if (tid == 0u) shared[0] = rsqrt(v / float(H) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = shared[0];
+    const float inv_rms = dmlx_tg_rmsnorm_inv256((H == 2048u) ? (dot(f0, f0) + dot(f1, f1)) : dot(f0, f0), 1.0f / float(H), eps, shared, tid);
 
     threadgroup bfloat4* tgx4 = (threadgroup bfloat4*)tg_x;
     const bfloat4 n0 = bfloat4(float4(bfloat4(f0 * inv_rms)) * float4(w4[tid]));
@@ -996,30 +969,16 @@ kernel void cp_q4_gate_up_swiglu(
 
 inline uint omni_argmax_row_tg(
     const device bfloat* row, uint vocab_size, uint tid,
-    threadgroup float* sm_v, threadgroup uint* sm_i
+    threadgroup float* sm_v, threadgroup int* sm_i
 ) {
-    const uint sg = tid >> 5u, lane = tid & 31u;
-    float best_v = -1e38f; uint best_i = 0u;
+    float best_v = -1e38f; int best_i = 0;
     for (uint i = tid; i < vocab_size; i += 256u) {
         const float v = float(row[i]);
-        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        if (v > best_v || (v == best_v && int(i) < best_i)) { best_v = v; best_i = int(i); }
     }
-    for (uint off = 16u; off > 0u; off >>= 1u) {
-        const float ov = simd_shuffle_down(best_v, off);
-        const uint oi = simd_shuffle_down(best_i, off);
-        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
-    }
-    if (lane == 0u) { sm_v[sg] = best_v; sm_i[sg] = best_i; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float gv = sm_v[0]; uint gi = sm_i[0];
-        for (uint s = 1u; s < 8u; ++s) {
-            if (sm_v[s] > gv || (sm_v[s] == gv && sm_i[s] < gi)) { gv = sm_v[s]; gi = sm_i[s]; }
-        }
-        sm_i[0] = gi;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sm_i[0];
+    float gv; int gi;
+    dmlx_tg_argmax256(best_v, best_i, tid, sm_v, sm_i, gv, gi);
+    return uint(gi);
 }
 
 kernel void cp_argmax_embed_accum(
@@ -1029,7 +988,7 @@ kernel void cp_argmax_embed_accum(
     uint3 tid3 [[thread_position_in_threadgroup]])
 {
     threadgroup float sm_v[8];
-    threadgroup uint sm_i[8];
+    threadgroup int sm_i[8];
     const uint tok = omni_argmax_row_tg(logits, 2048u, tid3.x, sm_v, sm_i);
     if (tid3.x == 0u) out_codes[step] = tok;
     const bfloat4 ev = ((const device bfloat4*)(emb_tbl + (size_t)tok * 1024u))[tid3.x];
@@ -1044,7 +1003,7 @@ kernel void omni_argmax_bf16(
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     threadgroup float sm_v[8];
-    threadgroup uint sm_i[8];
+    threadgroup int sm_i[8];
     const uint tok = omni_argmax_row_tg(logits + (size_t)tgid.y * (size_t)vocab_size, vocab_size, tid3.x, sm_v, sm_i);
     if (tid3.x == 0u) out_tok[tgid.y] = tok;
 }

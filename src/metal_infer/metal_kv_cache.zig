@@ -285,22 +285,8 @@ pub const KvPipelines = struct {
     ) void {
         if (n_kv_heads <= 0 or n_tokens <= 0) return;
         switch (layer.format) {
-            .q4_gs32 => {
-                ec.setPso(enc, self.pso_write_q4_gs32);
-                ec.setBuf(enc, k_f32, k_off, 0);
-                ec.setBuf(enc, v_f32, v_off, 1);
-                ec.setBuf(enc, layer.k_data, 0, 2);
-                ec.setBuf(enc, layer.k_meta, 0, 3);
-                ec.setBuf(enc, layer.v_data, 0, 4);
-                ec.setBuf(enc, layer.v_meta, 0, 5);
-                ec.setBytes(enc, &n_kv_heads, @sizeOf(i32), 6);
-                ec.setBytes(enc, &head_dim, @sizeOf(i32), 7);
-                ec.setBytes(enc, &layer.kv_cap, @sizeOf(i32), 8);
-                ec.setBytes(enc, &start_pos, @sizeOf(i32), 9);
-                ec.setBytes(enc, &layer.is_sliding, @sizeOf(i32), 10);
-            },
-            .q8_gs32 => {
-                ec.setPso(enc, self.pso_write_q8_gs32);
+            .q4_gs32, .q8_gs32 => {
+                ec.setPso(enc, if (layer.format == .q4_gs32) self.pso_write_q4_gs32 else self.pso_write_q8_gs32);
                 ec.setBuf(enc, k_f32, k_off, 0);
                 ec.setBuf(enc, v_f32, v_off, 1);
                 ec.setBuf(enc, layer.k_data, 0, 2);
@@ -374,26 +360,8 @@ pub const KvPipelines = struct {
     ) void {
         if (n_heads <= 0 or n_kv_heads <= 0 or head_dim <= 0 or n_tokens <= 0) return;
         switch (layer.format) {
-            .q4_gs32 => {
-                ec.setPso(enc, self.pso_flash_q4_gs32);
-                ec.setBuf(enc, q_f32, q_off, 0);
-                ec.setBuf(enc, layer.k_data, 0, 1);
-                ec.setBuf(enc, layer.k_meta, 0, 2);
-                ec.setBuf(enc, layer.v_data, 0, 3);
-                ec.setBuf(enc, layer.v_meta, 0, 4);
-                ec.setBuf(enc, part_o, o_off, 5);
-                ec.setBuf(enc, part_ml, ml_off, 6);
-                ec.setBytes(enc, &n_heads, @sizeOf(i32), 7);
-                ec.setBytes(enc, &n_kv_heads, @sizeOf(i32), 8);
-                ec.setBytes(enc, &head_dim, @sizeOf(i32), 9);
-                ec.setBytes(enc, &layer.kv_cap, @sizeOf(i32), 10);
-                ec.setBytes(enc, &start_pos, @sizeOf(i32), 11);
-                ec.setBytes(enc, &layer.is_sliding, @sizeOf(i32), 12);
-                ec.setBytes(enc, &sliding_window, @sizeOf(i32), 13);
-                ec.setBytes(enc, &attn_scale, @sizeOf(f32), 14);
-            },
-            .q8_gs32 => {
-                ec.setPso(enc, self.pso_flash_q8_gs32);
+            .q4_gs32, .q8_gs32 => {
+                ec.setPso(enc, if (layer.format == .q4_gs32) self.pso_flash_q4_gs32 else self.pso_flash_q8_gs32);
                 ec.setBuf(enc, q_f32, q_off, 0);
                 ec.setBuf(enc, layer.k_data, 0, 1);
                 ec.setBuf(enc, layer.k_meta, 0, 2);
@@ -742,6 +710,69 @@ pub fn pickHadamardPrefillSlot(banks: []const KvHadamardBank, raw_k_ptr: ?*const
     }
     if (banks.len > 0 and banks[0].enabled) return 0;
     return null;
+}
+
+pub fn KvHadamardPool(comptime max_slots: usize) type {
+    return struct {
+        banks: [max_slots]KvHadamardBank = .{KvHadamardBank{}} ** max_slots,
+
+        pub fn configure(
+            self: *@This(),
+            dev: *anyopaque,
+            lib: *anyopaque,
+            residency_set: ?*anyopaque,
+            num_layers: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            max_cap: i32,
+            bits: i32,
+            tag: [*:0]const u8,
+        ) c_int {
+            self.deinitWithResidency(residency_set);
+            if (bits == 0 or bits == 16) return 0;
+            if (bits != 8) return -1;
+            const eff_max: i32 = if (max_cap > 0) max_cap else 131072;
+            for (0..max_slots) |s| {
+                self.banks[s] = KvHadamardBank.init(
+                    dev,
+                    lib,
+                    null,
+                    null,
+                    num_layers,
+                    num_kv_heads,
+                    head_dim,
+                    eff_max,
+                    true,
+                    tag,
+                ) catch {
+                    self.deinitWithResidency(residency_set);
+                    return -1;
+                };
+                self.banks[s].addResidency(residency_set);
+            }
+            return 0;
+        }
+
+        pub fn deinitWithResidency(self: *@This(), residency_set: ?*anyopaque) void {
+            for (0..max_slots) |s| self.banks[s].deinitWithResidency(residency_set);
+        }
+
+        pub fn deinit(self: *@This()) void {
+            for (0..max_slots) |s| self.banks[s].deinit();
+        }
+
+        pub fn resetAll(self: *@This()) void {
+            for (0..max_slots) |s| self.banks[s].reset();
+        }
+
+        pub fn resetSlot(self: *@This(), slot: usize) void {
+            if (slot < max_slots) self.banks[slot].reset();
+        }
+
+        pub fn pickPrefillSlot(self: *const @This(), raw_k_ptr: ?*const anyopaque) ?usize {
+            return pickHadamardPrefillSlot(&self.banks, raw_k_ptr);
+        }
+    };
 }
 
 pub const KvLayerSnap = struct {

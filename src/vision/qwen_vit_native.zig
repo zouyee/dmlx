@@ -13,6 +13,7 @@ const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
 const st_mod = @import("../native_loader/safetensors.zig");
 const vit_ane_mod = @import("vit_ane.zig");
+const nw = @import("../models/common/native_weights.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -149,10 +150,36 @@ pub const VitOutput = struct {
     }
 };
 
+const QwenVitScratch = struct {
+    pix: Buf = .{},
+    pos: Buf = .{},
+    cos: Buf = .{},
+    sin: Buf = .{},
+    h: Buf = .{},
+    norm: Buf = .{},
+    qkv: Buf = .{},
+    q: Buf = .{},
+    k: Buf = .{},
+    v: Buf = .{},
+    attn: Buf = .{},
+    ffn: Buf = .{},
+    m1: Buf = .{},
+    out: Buf = .{},
+    ds: []Buf = &.{},
+
+    fn deinit(self: *QwenVitScratch, allocator: std.mem.Allocator, rt: *MetalRuntime) void {
+        inline for (std.meta.fields(QwenVitScratch)) |f| {
+            if (comptime !std.mem.eql(u8, f.name, "ds")) rt.freeBuf(&@field(self, f.name));
+        }
+        for (self.ds) |*db| rt.freeBuf(db);
+        if (self.ds.len > 0) allocator.free(self.ds);
+    }
+};
+
 pub const QwenVitNative = struct {
     allocator: std.mem.Allocator,
+    rt_handle: nw.RuntimeHandle,
     rt: *MetalRuntime,
-    owns_rt: bool,
     mm: MmContext,
     cfg: QwenVitConfig,
     patch_w: Buf, // [hidden, in_ch * t * p * p] (layout aligned with flat pixel input)
@@ -163,6 +190,7 @@ pub const QwenVitNative = struct {
     merger: NativeMerger,
     deepstack_mergers: []NativeMerger,
     ane_backend: ?vit_ane_mod.VitAneBackend = null,
+    scratch: QwenVitScratch = .{},
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -174,18 +202,9 @@ pub const QwenVitNative = struct {
         const self = try allocator.create(QwenVitNative);
         errdefer allocator.destroy(self);
 
-        var owns_rt = false;
-        const rt = if (shared_rt) |r| r else blk: {
-            const owned = try allocator.create(MetalRuntime);
-            errdefer allocator.destroy(owned);
-            owned.* = try MetalRuntime.init(0.75);
-            owns_rt = true;
-            break :blk owned;
-        };
-        errdefer if (owns_rt) {
-            rt.deinit();
-            allocator.destroy(rt);
-        };
+        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        errdefer rt_handle.deinit(allocator);
+        const rt = rt_handle.rt;
 
         var mm = try MmContext.init(rt);
         errdefer mm.deinit();
@@ -285,10 +304,16 @@ pub const QwenVitNative = struct {
 
         const ane_backend = vit_ane_mod.VitAneBackend.tryInitFromEnv(cfg.hidden, cfg.intermediate);
 
+        const ds_scratch: []Buf = if (ds_mergers.len > 0) blk: {
+            const bufs = try allocator.alloc(Buf, ds_mergers.len);
+            for (bufs) |*db| db.* = .{};
+            break :blk bufs;
+        } else &.{};
+
         self.* = .{
             .allocator = allocator,
+            .rt_handle = rt_handle,
             .rt = rt,
-            .owns_rt = owns_rt,
             .mm = mm,
             .cfg = cfg,
             .patch_w = patch_w,
@@ -299,11 +324,13 @@ pub const QwenVitNative = struct {
             .merger = merger,
             .deepstack_mergers = ds_mergers,
             .ane_backend = ane_backend,
+            .scratch = .{ .ds = ds_scratch },
         };
         return self;
     }
 
     pub fn deinit(self: *QwenVitNative) void {
+        self.scratch.deinit(self.allocator, self.rt);
         if (self.ane_backend) |*ane| ane.deinit();
         for (self.deepstack_mergers) |*m| m.deinit(self.rt);
         if (self.deepstack_mergers.len > 0) self.allocator.free(self.deepstack_mergers);
@@ -314,10 +341,7 @@ pub const QwenVitNative = struct {
         self.rt.freeBuf(&self.patch_b);
         self.rt.freeBuf(&self.patch_w);
         self.mm.deinit();
-        if (self.owns_rt) {
-            self.rt.deinit();
-            self.allocator.destroy(self.rt);
-        }
+        self.rt_handle.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -339,59 +363,27 @@ pub const QwenVitNative = struct {
         const hd = H / nh;
         const half_d = hd / 2;
 
-        // Upload pixels
-        var b_pix = try self.rt.allocBuf(N * patch_dim * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_pix);
-        @memcpy(@as([*]f32, @ptrCast(@alignCast(b_pix.ptr().?)))[0 .. N * patch_dim], pixels_f32[0 .. N * patch_dim]);
-
-        // Bilinear pos_embed in merge-block order
-        var b_pos = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_pos);
-        self.fillPosEmbed(@as([*]f32, @ptrCast(@alignCast(b_pos.ptr().?)))[0 .. N * H], grid_t, grid_h, grid_w);
-
-        // 2D RoPE cos/sin [N, half_d]
-        var b_cos = try self.rt.allocBuf(N * half_d * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_cos);
-        var b_sin = try self.rt.allocBuf(N * half_d * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_sin);
-        try self.fillRopeCosSin(
-            @as([*]f32, @ptrCast(@alignCast(b_cos.ptr().?)))[0 .. N * half_d],
-            @as([*]f32, @ptrCast(@alignCast(b_sin.ptr().?)))[0 .. N * half_d],
-            grid_t,
-            grid_h,
-            grid_w,
-        );
-
-        // Scratch GPU buffers: Private whenever ANE does not read them via CPU ptr().
         const gpu_priv = self.ane_backend == null;
-        var b_h = try self.rt.allocBuf(N * H * @sizeOf(f32), gpu_priv);
-        defer self.rt.freeBuf(&b_h);
-        var b_norm = try self.rt.allocBuf(N * H * @sizeOf(f32), gpu_priv);
-        defer self.rt.freeBuf(&b_norm);
-        var b_qkv = try self.rt.allocBuf(N * 3 * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_qkv);
-        var b_q = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_q);
-        var b_k = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_k);
-        var b_v = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_v);
-        var b_attn = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_attn);
-        var b_ffn = try self.rt.allocBuf(N * inter * @sizeOf(f32), gpu_priv);
-        defer self.rt.freeBuf(&b_ffn);
-        var b_m1 = try self.rt.allocBuf(n_merged * (H * m2) * @sizeOf(f32), true);
-        defer self.rt.freeBuf(&b_m1);
-        var b_out = try self.rt.allocBuf(n_merged * out_h * @sizeOf(f32), false);
-        defer self.rt.freeBuf(&b_out);
+        const sc = &self.scratch;
+        try self.rt.ensureBuf(&sc.pix, N * patch_dim * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.pos, N * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.cos, N * half_d * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.sin, N * half_d * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.h, N * H * @sizeOf(f32), gpu_priv);
+        try self.rt.ensureBuf(&sc.norm, N * H * @sizeOf(f32), gpu_priv);
+        try self.rt.ensureBuf(&sc.qkv, N * 3 * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.q, N * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.k, N * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.v, N * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.attn, N * H * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.ffn, N * inter * @sizeOf(f32), gpu_priv);
+        try self.rt.ensureBuf(&sc.m1, n_merged * (H * m2) * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.out, n_merged * out_h * @sizeOf(f32), false);
+        for (sc.ds) |*db| try self.rt.ensureBuf(db, n_merged * out_h * @sizeOf(f32), false);
 
-        var ds_bufs = try self.allocator.alloc(Buf, self.deepstack_mergers.len);
-        for (ds_bufs) |*db| db.* = .{};
-        defer {
-            for (ds_bufs) |*db| self.rt.freeBuf(db);
-            if (ds_bufs.len > 0) self.allocator.free(ds_bufs);
-        }
-        for (ds_bufs) |*db| db.* = try self.rt.allocBuf(n_merged * out_h * @sizeOf(f32), false);
+        @memcpy(sc.pix.asSlice(f32)[0 .. N * patch_dim], pixels_f32[0 .. N * patch_dim]);
+        self.fillPosEmbed(sc.pos.asSlice(f32)[0 .. N * H], grid_t, grid_h, grid_w);
+        try self.fillRopeCosSin(sc.cos.asSlice(f32)[0 .. N * half_d], sc.sin.asSlice(f32)[0 .. N * half_d], grid_t, grid_h, grid_w);
 
         const n_i32: i32 = @intCast(N);
         const nm_i32: i32 = @intCast(n_merged);
@@ -401,34 +393,34 @@ pub const QwenVitNative = struct {
         const hd_i32: i32 = @intCast(hd);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-        // Entire ViT (patch embed + pos + 27 blocks + merger + DeepStack) in ONE CB!
+        // Entire ViT (patch embed + pos + 27 blocks + merger + DeepStack) in ONE CB
         try self.mm.begin();
-        try self.mm.gemm(&b_pix, &self.patch_w, &self.patch_b, &b_h, n_i32, h_i32, @intCast(patch_dim), self.patch_is_bf16, false);
-        try self.mm.add(&b_h, &b_pos, &b_h, n_i32 * h_i32);
+        try self.mm.gemm(&sc.pix, &self.patch_w, &self.patch_b, &sc.h, n_i32, h_i32, @intCast(patch_dim), self.patch_is_bf16, false);
+        try self.mm.add(&sc.h, &sc.pos, &sc.h, n_i32 * h_i32);
 
         for (self.blocks, 0..) |*blk, bi| {
-            try self.mm.layerNorm(&b_h, &blk.norm1_w, &blk.norm1_b, &b_norm, n_i32, h_i32, LN_EPS, blk.ln_is_bf16);
-            try blk.qkv.apply(&self.mm, &b_norm, &b_qkv, n_i32, false);
-            try self.mm.splitQkv(&b_qkv, &b_q, &b_k, &b_v, n_i32, nh_i32, hd_i32);
-            try self.mm.rope2d(&b_q, &b_cos, &b_sin, n_i32, nh_i32, hd_i32);
-            try self.mm.rope2d(&b_k, &b_cos, &b_sin, n_i32, nh_i32, hd_i32);
-            try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh_i32, nh_i32, hd_i32, scale, 0, null, 0);
-            try blk.proj.apply(&self.mm, &b_attn, &b_h, n_i32, true);
+            try self.mm.layerNorm(&sc.h, &blk.norm1_w, &blk.norm1_b, &sc.norm, n_i32, h_i32, LN_EPS, blk.ln_is_bf16);
+            try blk.qkv.apply(&self.mm, &sc.norm, &sc.qkv, n_i32, false);
+            try self.mm.splitQkv(&sc.qkv, &sc.q, &sc.k, &sc.v, n_i32, nh_i32, hd_i32);
+            try self.mm.rope2d(&sc.q, &sc.cos, &sc.sin, n_i32, nh_i32, hd_i32);
+            try self.mm.rope2d(&sc.k, &sc.cos, &sc.sin, n_i32, nh_i32, hd_i32);
+            try self.mm.mha(&sc.q, &sc.k, &sc.v, &sc.attn, n_i32, nh_i32, nh_i32, hd_i32, scale, 0, null, 0);
+            try blk.proj.apply(&self.mm, &sc.attn, &sc.h, n_i32, true);
 
-            try self.mm.layerNorm(&b_h, &blk.norm2_w, &blk.norm2_b, &b_norm, n_i32, h_i32, LN_EPS, blk.ln_is_bf16);
+            try self.mm.layerNorm(&sc.h, &blk.norm2_w, &blk.norm2_b, &sc.norm, n_i32, h_i32, LN_EPS, blk.ln_is_bf16);
             const ane_ptr: ?*vit_ane_mod.VitAneBackend = if (self.ane_backend != null) &self.ane_backend.? else null;
             try vit_ane_mod.VitAneBackend.applyMlp(
                 ane_ptr,
                 &self.mm,
-                &b_norm,
+                &sc.norm,
                 &blk.fc1.w,
                 if (blk.fc1.has_bias) &blk.fc1.b else null,
                 blk.fc1.is_bf16,
                 &blk.fc2.w,
                 if (blk.fc2.has_bias) &blk.fc2.b else null,
                 blk.fc2.is_bf16,
-                &b_ffn,
-                &b_h,
+                &sc.ffn,
+                &sc.h,
                 N,
                 H,
                 inter,
@@ -439,35 +431,35 @@ pub const QwenVitNative = struct {
             for (self.cfg.deepstack_layers, 0..) |target_bi, di| {
                 if (bi == target_bi) {
                     const dm = &self.deepstack_mergers[di];
-                    // postshuffle_norm: treat [N, H] as [n_merged, H*m2] directly!
-                    try self.mm.layerNorm(&b_h, &dm.norm_w, &dm.norm_b, &b_norm, nm_i32, hm2_i32, LN_EPS, dm.ln_is_bf16);
-                    try dm.fc1.apply(&self.mm, &b_norm, &b_m1, nm_i32, false);
-                    try self.mm.act(&b_m1, &b_m1, nm_i32 * hm2_i32, .gelu_exact);
-                    try dm.fc2.apply(&self.mm, &b_m1, &ds_bufs[di], nm_i32, false);
+                    // postshuffle_norm: treat [N, H] as [n_merged, H*m2] directly
+                    try self.mm.layerNorm(&sc.h, &dm.norm_w, &dm.norm_b, &sc.norm, nm_i32, hm2_i32, LN_EPS, dm.ln_is_bf16);
+                    try dm.fc1.apply(&self.mm, &sc.norm, &sc.m1, nm_i32, false);
+                    try self.mm.act(&sc.m1, &sc.m1, nm_i32 * hm2_i32, .gelu_exact);
+                    try dm.fc2.apply(&self.mm, &sc.m1, &sc.ds[di], nm_i32, false);
                 }
             }
         }
 
         // Final spatial merger: LN on [N, H], then view as [n_merged, H*m2] -> fc1 -> GELU_EXACT -> fc2
-        try self.mm.layerNorm(&b_h, &self.merger.norm_w, &self.merger.norm_b, &b_norm, n_i32, h_i32, LN_EPS, self.merger.ln_is_bf16);
-        try self.merger.fc1.apply(&self.mm, &b_norm, &b_m1, nm_i32, false);
-        try self.mm.act(&b_m1, &b_m1, nm_i32 * hm2_i32, .gelu_exact);
-        try self.merger.fc2.apply(&self.mm, &b_m1, &b_out, nm_i32, false);
+        try self.mm.layerNorm(&sc.h, &self.merger.norm_w, &self.merger.norm_b, &sc.norm, n_i32, h_i32, LN_EPS, self.merger.ln_is_bf16);
+        try self.merger.fc1.apply(&self.mm, &sc.norm, &sc.m1, nm_i32, false);
+        try self.mm.act(&sc.m1, &sc.m1, nm_i32 * hm2_i32, .gelu_exact);
+        try self.merger.fc2.apply(&self.mm, &sc.m1, &sc.out, nm_i32, false);
         try self.mm.commitAndWait();
 
         const embeds = try self.allocator.alloc(f32, n_merged * out_h);
         errdefer self.allocator.free(embeds);
-        @memcpy(embeds, @as([*]const f32, @ptrCast(@alignCast(b_out.constPtr().?)))[0 .. n_merged * out_h]);
+        @memcpy(embeds, sc.out.asConstSlice(f32)[0 .. n_merged * out_h]);
 
-        const ds_out = try self.allocator.alloc([]f32, ds_bufs.len);
+        const ds_out = try self.allocator.alloc([]f32, sc.ds.len);
         var built_ds: usize = 0;
         errdefer {
             for (ds_out[0..built_ds]) |d| self.allocator.free(d);
             if (ds_out.len > 0) self.allocator.free(ds_out);
         }
-        for (ds_bufs, 0..) |*db, di| {
+        for (sc.ds, 0..) |*db, di| {
             ds_out[di] = try self.allocator.alloc(f32, n_merged * out_h);
-            @memcpy(ds_out[di], @as([*]const f32, @ptrCast(@alignCast(db.constPtr().?)))[0 .. n_merged * out_h]);
+            @memcpy(ds_out[di], db.asConstSlice(f32)[0 .. n_merged * out_h]);
             built_ds += 1;
         }
         return .{ .allocator = self.allocator, .embeds = embeds, .deepstack = ds_out, .n_merged = n_merged };
@@ -525,12 +517,23 @@ pub const QwenVitNative = struct {
         const m = self.cfg.merge;
         const max_hw = @max(grid_h, grid_w);
 
-        const table = try self.allocator.alloc(f32, max_hw * n_freq);
-        defer self.allocator.free(table);
+        var inv_stack: [64]f64 = undefined;
+        const inv = if (n_freq <= inv_stack.len) inv_stack[0..n_freq] else try self.allocator.alloc(f64, n_freq);
+        defer if (n_freq > inv_stack.len) self.allocator.free(inv);
+        for (0..n_freq) |j| {
+            inv[j] = std.math.pow(f64, ROPE_THETA, -2.0 * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(rot_dim)));
+        }
+
+        const trig = try self.allocator.alloc(f32, max_hw * n_freq * 2);
+        defer self.allocator.free(trig);
+        const cos_tbl = trig[0 .. max_hw * n_freq];
+        const sin_tbl = trig[max_hw * n_freq ..];
         for (0..max_hw) |p| {
+            const pf: f64 = @floatFromInt(p);
             for (0..n_freq) |j| {
-                const inv = std.math.pow(f64, ROPE_THETA, -2.0 * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(rot_dim)));
-                table[p * n_freq + j] = @floatCast(@as(f64, @floatFromInt(p)) * inv);
+                const a: f32 = @floatCast(pf * inv[j]);
+                cos_tbl[p * n_freq + j] = @cos(a);
+                sin_tbl[p * n_freq + j] = @sin(a);
             }
         }
 
@@ -539,18 +542,14 @@ pub const QwenVitNative = struct {
             for (0..grid_h / m) |bh| {
                 for (0..grid_w / m) |bw| {
                     for (0..m) |ir| {
+                        const row_off = (bh * m + ir) * n_freq;
                         for (0..m) |ic| {
-                            const row = bh * m + ir;
-                            const col = bw * m + ic;
+                            const col_off = (bw * m + ic) * n_freq;
                             const off = cursor * rot_dim;
-                            for (0..n_freq) |j| {
-                                const ah = table[row * n_freq + j];
-                                const aw = table[col * n_freq + j];
-                                cos_dst[off + j] = @cos(ah);
-                                sin_dst[off + j] = @sin(ah);
-                                cos_dst[off + n_freq + j] = @cos(aw);
-                                sin_dst[off + n_freq + j] = @sin(aw);
-                            }
+                            @memcpy(cos_dst[off .. off + n_freq], cos_tbl[row_off .. row_off + n_freq]);
+                            @memcpy(sin_dst[off .. off + n_freq], sin_tbl[row_off .. row_off + n_freq]);
+                            @memcpy(cos_dst[off + n_freq .. off + rot_dim], cos_tbl[col_off .. col_off + n_freq]);
+                            @memcpy(sin_dst[off + n_freq .. off + rot_dim], sin_tbl[col_off .. col_off + n_freq]);
                             cursor += 1;
                         }
                     }

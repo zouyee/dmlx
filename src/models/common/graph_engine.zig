@@ -15,6 +15,7 @@
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const shim = @import("../../metal_infer/metal_shim.zig");
+const vc = @import("../../metal_infer/verify_common.zig");
 const shaders = @import("../../metal_infer/shaders.zig");
 const pg = @import("../../metal_infer/metal_prefill_gemm.zig");
 const pa = @import("../../metal_infer/metal_prefill_attn.zig");
@@ -313,8 +314,9 @@ pub const DmlxGraphEngine = struct {
     layers: []LayerWeights = &.{},
     pin_routed_experts: bool = true,
 
-    // Scratch buffers (allocated once, grown on demand up to max_seq_len)
+    // Scratch buffers (allocated once, grown on demand up to max_seq_len; `b_logits` is lazy)
     scratch_cap_s: usize = 0,
+    b_logits_cap_s: usize = 0,
     b_tok_ids: DmlxBuf = .{},
     b_hidden: DmlxBuf = .{},
     b_norm: DmlxBuf = .{},
@@ -328,7 +330,7 @@ pub const DmlxGraphEngine = struct {
     b_act: DmlxBuf = .{},
     b_logits: DmlxBuf = .{},
     b_argmax: DmlxBuf = .{},
-    b_dummy_norm: DmlxBuf = .{},
+    dummy_norm: DmlxBuf = .{},
 
     // MoE scratch buffers (allocated only when `plan.has_moe`)
     b_router_logits: DmlxBuf = .{},
@@ -344,7 +346,7 @@ pub const DmlxGraphEngine = struct {
     b_moe_out: DmlxBuf = .{},
     b_shared_out: DmlxBuf = .{},
     b_shared_gate: DmlxBuf = .{},
-    b_moe_dummy_f32: DmlxBuf = .{},
+    moe_dummy_f32: DmlxBuf = .{},
 
     kv_len: usize = 0,
     kv_cap: usize = 0,
@@ -364,7 +366,7 @@ pub const DmlxGraphEngine = struct {
         recipe.layers = owned_lr;
 
         const dev = rt.device() orelse return error.MetalDeviceUnavailable;
-        const lib = shim.compileLibrary(dev, shaders.dmlx_shader_graph_ops(), false, true, 0, 0, "graph_ops") orelse
+        const lib = shim.compileLibrary(dev, shaders.dmlx_shader_graph_ops(), true, true, 3, 2, "graph_ops") orelse
             return error.ShaderCompileFailed;
         defer shim.c_api.dmlx_mtl_release(lib);
 
@@ -389,34 +391,30 @@ pub const DmlxGraphEngine = struct {
         };
         errdefer self.releaseInternalResources();
 
-        self.p_embed_bf16 = shim.makePso(dev, lib, "graph_embed_bf16", "graph_ops");
-        self.p_embed_q4 = shim.makePso(dev, lib, "graph_embed_q4_g64", "graph_ops");
-        self.p_rmsnorm = shim.makePso(dev, lib, "graph_rmsnorm_bf16", "graph_ops");
-        self.p_qk_rope_kv = shim.makePso(dev, lib, "graph_qk_norm_rope_kv_write_bf16", "graph_ops");
-        self.p_gqa_attn = shim.makePso(dev, lib, "graph_gqa_causal_attn_bf16", "graph_ops");
-        self.p_gated_act = shim.makePso(dev, lib, "graph_gated_act_bf16", "graph_ops");
-        self.p_res_add = shim.makePso(dev, lib, "graph_residual_add_bf16", "graph_ops");
-        self.p_scale_inplace = shim.makePso(dev, lib, "graph_scale_inplace_bf16", "graph_ops");
-        self.p_dense_gemm = shim.makePso(dev, lib, "graph_dense_gemm_bf16", "graph_ops");
-        self.p_argmax = shim.makePso(dev, lib, "graph_argmax_bf16", "graph_ops");
+        const base_psos = [_]vc.PsoSpec{
+            .{ .field = "p_embed_bf16", .kernel = "graph_embed_bf16" },
+            .{ .field = "p_embed_q4", .kernel = "graph_embed_q4_g64" },
+            .{ .field = "p_rmsnorm", .kernel = "graph_rmsnorm_bf16" },
+            .{ .field = "p_qk_rope_kv", .kernel = "graph_qk_norm_rope_kv_write_bf16" },
+            .{ .field = "p_gqa_attn", .kernel = "graph_gqa_causal_attn_bf16" },
+            .{ .field = "p_gated_act", .kernel = "graph_gated_act_bf16" },
+            .{ .field = "p_res_add", .kernel = "graph_residual_add_bf16" },
+            .{ .field = "p_scale_inplace", .kernel = "graph_scale_inplace_bf16" },
+            .{ .field = "p_dense_gemm", .kernel = "graph_dense_gemm_bf16" },
+            .{ .field = "p_argmax", .kernel = "graph_argmax_bf16" },
+        };
+        if (!vc.loadPsoTable(dev, lib, self, &base_psos, "graph_ops")) return error.PipelineCreateFailed;
         if (plan.has_moe) {
-            self.p_moe_route = shim.makePso(dev, lib, "graph_moe_route_topk_bf16", "graph_ops");
-            self.p_moe_pack = shim.makePso(dev, lib, "graph_moe_bucket_pack", "graph_ops");
-            self.p_moe_gu_q4 = shim.makePso(dev, lib, "graph_moe_gate_up_act_q4_g64", "graph_ops");
-            self.p_moe_gu_bf16 = shim.makePso(dev, lib, "graph_moe_gate_up_act_bf16", "graph_ops");
-            self.p_moe_dn_q4 = shim.makePso(dev, lib, "graph_moe_down_q4_g64", "graph_ops");
-            self.p_moe_dn_bf16 = shim.makePso(dev, lib, "graph_moe_down_bf16", "graph_ops");
-            self.p_moe_reduce = shim.makePso(dev, lib, "graph_moe_weighted_reduce_bf16", "graph_ops");
-        }
-
-        if (self.p_embed_bf16 == null or self.p_embed_q4 == null or self.p_rmsnorm == null or
-            self.p_qk_rope_kv == null or self.p_gqa_attn == null or self.p_gated_act == null or
-            self.p_res_add == null or self.p_scale_inplace == null or self.p_dense_gemm == null or
-            self.p_argmax == null or
-            (plan.has_moe and (self.p_moe_route == null or self.p_moe_pack == null or self.p_moe_gu_q4 == null or
-                self.p_moe_gu_bf16 == null or self.p_moe_dn_q4 == null or self.p_moe_dn_bf16 == null or self.p_moe_reduce == null)))
-        {
-            return error.PipelineCreateFailed;
+            const moe_psos = [_]vc.PsoSpec{
+                .{ .field = "p_moe_route", .kernel = "graph_moe_route_topk_bf16" },
+                .{ .field = "p_moe_pack", .kernel = "graph_moe_bucket_pack" },
+                .{ .field = "p_moe_gu_q4", .kernel = "graph_moe_gate_up_act_q4_g64" },
+                .{ .field = "p_moe_gu_bf16", .kernel = "graph_moe_gate_up_act_bf16" },
+                .{ .field = "p_moe_dn_q4", .kernel = "graph_moe_down_q4_g64" },
+                .{ .field = "p_moe_dn_bf16", .kernel = "graph_moe_down_bf16" },
+                .{ .field = "p_moe_reduce", .kernel = "graph_moe_weighted_reduce_bf16" },
+            };
+            if (!vc.loadPsoTable(dev, lib, self, &moe_psos, "graph_ops")) return error.PipelineCreateFailed;
         }
 
         // Resolve unified MoE expert residency policy upfront before allocating expert slabs.
@@ -607,10 +605,10 @@ pub const DmlxGraphEngine = struct {
             try LayerLoadCtx.loadOne(&lctx, 0);
         }
 
-        self.b_dummy_norm = try rt.allocBuf(plan.max_head_dim * @sizeOf(f32), false);
+        self.dummy_norm = try rt.allocBuf(plan.max_head_dim * @sizeOf(f32), false);
         if (plan.has_moe) {
-            self.b_moe_dummy_f32 = try rt.allocBuf(@max(plan.max_experts, @as(usize, 64)) * @sizeOf(f32), false);
-            @memset(self.b_moe_dummy_f32.asSlice(f32), 0.0);
+            self.moe_dummy_f32 = try rt.allocBuf(@max(plan.max_experts, @as(usize, 64)) * @sizeOf(f32), false);
+            @memset(self.moe_dummy_f32.asSlice(f32), 0.0);
         }
         try self.ensureKvCap(@min(plan.max_kv_cap, INITIAL_KV_CAP));
         try self.ensureScratch(32);
@@ -621,32 +619,14 @@ pub const DmlxGraphEngine = struct {
     fn releaseInternalResources(self: *DmlxGraphEngine) void {
         self.rt.syncQueue();
         self.freeScratch();
-        self.rt.freeBuf(&self.b_dummy_norm);
-        self.rt.freeBuf(&self.b_moe_dummy_f32);
+        self.rt.freeBuf(&self.dummy_norm);
+        self.rt.freeBuf(&self.moe_dummy_f32);
         for (self.layers) |*lw| lw.deinit(self.rt);
         if (self.layers.len > 0) self.allocator.free(self.layers);
         self.lm_head.deinit(self.rt);
         self.rt.freeBuf(&self.final_norm);
         self.embed.deinit(self.rt);
-
-        shim.release(&self.p_moe_reduce);
-        shim.release(&self.p_moe_dn_bf16);
-        shim.release(&self.p_moe_dn_q4);
-        shim.release(&self.p_moe_gu_bf16);
-        shim.release(&self.p_moe_gu_q4);
-        shim.release(&self.p_moe_pack);
-        shim.release(&self.p_moe_route);
-        shim.release(&self.p_argmax);
-        shim.release(&self.p_dense_gemm);
-        shim.release(&self.p_scale_inplace);
-        shim.release(&self.p_res_add);
-        shim.release(&self.p_gated_act);
-        shim.release(&self.p_gqa_attn);
-        shim.release(&self.p_qk_rope_kv);
-        shim.release(&self.p_rmsnorm);
-        shim.release(&self.p_embed_q4);
-        shim.release(&self.p_embed_bf16);
-
+        vc.releasePrefixedFields(self, "p_");
         lmh_mod.dmlx_lmhead_destroy(self.lmhead);
         pa.dmlx_prefill_attn_destroy(self.attn);
         pg.dmlx_prefill_gemm_destroy(self.gemm);
@@ -659,40 +639,27 @@ pub const DmlxGraphEngine = struct {
     }
 
     fn freeScratch(self: *DmlxGraphEngine) void {
-        self.rt.freeBuf(&self.b_tok_ids);
-        self.rt.freeBuf(&self.b_hidden);
-        self.rt.freeBuf(&self.b_norm);
-        self.rt.freeBuf(&self.b_q);
-        self.rt.freeBuf(&self.b_k);
-        self.rt.freeBuf(&self.b_v);
-        self.rt.freeBuf(&self.b_attn_out);
-        self.rt.freeBuf(&self.b_proj_out);
-        self.rt.freeBuf(&self.b_gate);
-        self.rt.freeBuf(&self.b_up);
-        self.rt.freeBuf(&self.b_act);
-        self.rt.freeBuf(&self.b_logits);
-        self.rt.freeBuf(&self.b_argmax);
-        self.rt.freeBuf(&self.b_router_logits);
-        self.rt.freeBuf(&self.b_topk_ids);
-        self.rt.freeBuf(&self.b_topk_weights);
-        self.rt.freeBuf(&self.b_work_experts);
-        self.rt.freeBuf(&self.b_work_offsets);
-        self.rt.freeBuf(&self.b_work_counts);
-        self.rt.freeBuf(&self.b_work_pairs);
-        self.rt.freeBuf(&self.b_indirect_gu);
-        self.rt.freeBuf(&self.b_indirect_dn);
-        self.rt.freeBuf(&self.b_moe_mid);
-        self.rt.freeBuf(&self.b_moe_out);
-        self.rt.freeBuf(&self.b_shared_out);
-        self.rt.freeBuf(&self.b_shared_gate);
+        inline for (@typeInfo(DmlxGraphEngine).@"struct".fields) |f| {
+            if (comptime std.mem.startsWith(u8, f.name, "b_") and f.type == DmlxBuf) {
+                self.rt.freeBuf(&@field(self, f.name));
+            }
+        }
         self.scratch_cap_s = 0;
+        self.b_logits_cap_s = 0;
+    }
+
+    fn ensureLogitsScratch(self: *DmlxGraphEngine, seq_len: usize) !void {
+        if (seq_len <= self.b_logits_cap_s and !self.b_logits.isEmpty()) return;
+        self.rt.freeBuf(&self.b_logits);
+        const cap = @max(seq_len, @as(usize, 32));
+        self.b_logits = try self.rt.allocBuf(cap * self.recipe.vocab_size * @sizeOf(u16), false);
+        self.b_logits_cap_s = cap;
     }
 
     fn ensureScratch(self: *DmlxGraphEngine, seq_len: usize) !void {
         if (seq_len <= self.scratch_cap_s and !self.b_hidden.isEmpty()) return;
         const cap = @max(seq_len, @as(usize, 32));
         const H = self.recipe.hidden_size;
-        const V = self.recipe.vocab_size;
 
         self.freeScratch();
         errdefer self.freeScratch();
@@ -710,7 +677,6 @@ pub const DmlxGraphEngine = struct {
             self.b_up = try self.rt.allocBuf(cap * self.plan.max_inter_dim * @sizeOf(u16), false);
             self.b_act = try self.rt.allocBuf(cap * self.plan.max_inter_dim * @sizeOf(u16), false);
         }
-        self.b_logits = try self.rt.allocBuf(cap * V * @sizeOf(u16), false);
         self.b_argmax = try self.rt.allocBuf(cap * @sizeOf(i32), false);
         if (self.plan.has_moe) {
             const max_e = self.plan.max_experts;
@@ -743,7 +709,7 @@ pub const DmlxGraphEngine = struct {
 
     fn encodeLinear(
         self: *DmlxGraphEngine,
-        enc: *anyopaque,
+        ce: vc.CmdEncoder,
         x_buf: ?*anyopaque,
         lin: *const nw.NativeLinear,
         y_buf: ?*anyopaque,
@@ -752,7 +718,7 @@ pub const DmlxGraphEngine = struct {
         if (lin.kind == .q4_g64) {
             const rc = pg.dmlx_prefill_gemm_encode_q4_g64(
                 self.gemm,
-                enc,
+                ce.enc,
                 x_buf,
                 0,
                 lin.q4.w.raw.mtl_buf,
@@ -768,6 +734,7 @@ pub const DmlxGraphEngine = struct {
                 @intCast(lin.k),
                 0,
             );
+            ce.reset();
             if (rc != 0) return error.MetalGemmFailed;
             return;
         }
@@ -777,35 +744,17 @@ pub const DmlxGraphEngine = struct {
             .K = @intCast(lin.k),
             .w_is_f32 = if (lin.kind == .f32) 1 else 0,
         };
-        var d: [1]shim.Dispatch = .{.{
-            .pso = self.p_dense_gemm,
-            .grid = .{ @intCast(lin.n), @intCast(M), 1 },
-            .tg = .{ 32, 1, 1 },
-        }};
-        d[0].setBuf(0, x_buf, 0);
-        d[0].setBuf(1, lin.dense.raw.mtl_buf, 0);
-        d[0].setBuf(2, y_buf, 0);
-        d[0].setBytes(3, &gp);
-        shim.dispatchBatch(enc, &d);
+        ce.runTg(self.p_dense_gemm, .{ x_buf, lin.dense.raw.mtl_buf, y_buf, gp }, .{ @intCast(lin.n), @intCast(M), 1 }, .{ 32, 1, 1 });
     }
 
-    fn encodeRmsNorm(self: *DmlxGraphEngine, enc: *anyopaque, x_buf: ?*anyopaque, w_buf: ?*anyopaque, out_buf: ?*anyopaque, S: usize) void {
+    fn encodeRmsNorm(self: *DmlxGraphEngine, ce: vc.CmdEncoder, x_buf: ?*anyopaque, w_buf: ?*anyopaque, out_buf: ?*anyopaque, S: usize) void {
         const rp = GraphRmsParams{
             .S = @intCast(S),
             .H = @intCast(self.recipe.hidden_size),
             .eps = self.recipe.rms_norm_eps,
             .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
         };
-        var d: [1]shim.Dispatch = .{.{
-            .pso = self.p_rmsnorm,
-            .grid = .{ @intCast(S), 1, 1 },
-            .tg = .{ 256, 1, 1 },
-        }};
-        d[0].setBuf(0, x_buf, 0);
-        d[0].setBuf(1, w_buf, 0);
-        d[0].setBuf(2, out_buf, 0);
-        d[0].setBytes(3, &rp);
-        shim.dispatchBatch(enc, &d);
+        ce.runTg(self.p_rmsnorm, .{ x_buf, w_buf, out_buf, rp }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
     }
 
     /// Execute a forward pass for `tokens[0..S]` (prefill, single-token decode, or
@@ -858,6 +807,9 @@ pub const DmlxGraphEngine = struct {
 
         const H = self.recipe.hidden_size;
         const V = self.recipe.vocab_size;
+        const lm_ref: *const nw.NativeLinear = if (self.recipe.tie_word_embeddings) &self.embed else &self.lm_head;
+        const can_use_fused_lmh = (out_last_logits_f32 == null) and (lm_ref.kind == .q4_g64) and (H % 128 == 0);
+        if (!can_use_fused_lmh) try self.ensureLogitsScratch(S);
 
         const tok_dst = self.b_tok_ids.asSlice(u32);
         @memcpy(tok_dst[0..S], tokens);
@@ -872,33 +824,18 @@ pub const DmlxGraphEngine = struct {
                 enc = null;
             }
         }
+        var ec: shim.EncoderCache = .{};
+        const ce = vc.CmdEncoder.init(enc.?, &ec);
 
         // 1. Token embedding gather
         {
-            const ep = GraphEmbedParams{
-                .S = @intCast(S),
-                .H = @intCast(H),
-                .V = @intCast(V),
-                .scale = self.recipe.embed_scale,
-            };
-            const gx: u32 = @intCast((H + 255) / 256);
-            var d: [1]shim.Dispatch = undefined;
+            const ep = GraphEmbedParams{ .S = @intCast(S), .H = @intCast(H), .V = @intCast(V), .scale = self.recipe.embed_scale };
+            const grid = [3]u32{ @intCast((H + 255) / 256), @intCast(S), 1 };
             if (self.embed.kind == .q4_g64) {
-                d[0] = .{ .pso = self.p_embed_q4, .grid = .{ gx, @intCast(S), 1 }, .tg = .{ 256, 1, 1 } };
-                d[0].setBuf(0, self.b_tok_ids.raw.mtl_buf, 0);
-                d[0].setBuf(1, self.embed.q4.w.raw.mtl_buf, 0);
-                d[0].setBuf(2, self.embed.q4.scales.raw.mtl_buf, 0);
-                d[0].setBuf(3, self.embed.q4.biases.raw.mtl_buf, 0);
-                d[0].setBuf(4, self.b_hidden.raw.mtl_buf, 0);
-                d[0].setBytes(5, &ep);
+                ce.runTg(self.p_embed_q4, .{ self.b_tok_ids.raw.mtl_buf, self.embed.q4.w.raw.mtl_buf, self.embed.q4.scales.raw.mtl_buf, self.embed.q4.biases.raw.mtl_buf, self.b_hidden.raw.mtl_buf, ep }, grid, .{ 256, 1, 1 });
             } else {
-                d[0] = .{ .pso = self.p_embed_bf16, .grid = .{ gx, @intCast(S), 1 }, .tg = .{ 256, 1, 1 } };
-                d[0].setBuf(0, self.b_tok_ids.raw.mtl_buf, 0);
-                d[0].setBuf(1, self.embed.dense.raw.mtl_buf, 0);
-                d[0].setBuf(2, self.b_hidden.raw.mtl_buf, 0);
-                d[0].setBytes(3, &ep);
+                ce.runTg(self.p_embed_bf16, .{ self.b_tok_ids.raw.mtl_buf, self.embed.dense.raw.mtl_buf, self.b_hidden.raw.mtl_buf, ep }, grid, .{ 256, 1, 1 });
             }
-            shim.dispatchBatch(enc.?, &d);
         }
 
         // 2. Compiled static layer loop
@@ -908,19 +845,21 @@ pub const DmlxGraphEngine = struct {
         for (self.recipe.layers, 0..) |lr, li| {
             const lw = &self.layers[li];
 
-            // Pre-attention RMSNorm
-            self.encodeRmsNorm(enc.?, self.b_hidden.raw.mtl_buf, lw.input_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
-
-            // Q / K / V projections
-            try self.encodeLinear(enc.?, self.b_norm.raw.mtl_buf, &lw.q_proj, self.b_q.raw.mtl_buf, S);
-            try self.encodeLinear(enc.?, self.b_norm.raw.mtl_buf, &lw.k_proj, self.b_k.raw.mtl_buf, S);
-            if (!lr.k_eq_v) {
-                try self.encodeLinear(enc.?, self.b_norm.raw.mtl_buf, &lw.v_proj, self.b_v.raw.mtl_buf, S);
-            }
+            self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, lw.input_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.q_proj, self.b_q.raw.mtl_buf, S);
+            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.k_proj, self.b_k.raw.mtl_buf, S);
+            if (!lr.k_eq_v) try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.v_proj, self.b_v.raw.mtl_buf, S);
 
             // Fused Q/K norm + RoPE + KV slab write
-            {
-                const rp = GraphRopeKvParams{
+            ce.runTg(self.p_qk_rope_kv, .{
+                self.b_q.raw.mtl_buf,
+                self.b_k.raw.mtl_buf,
+                if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
+                if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                lw.k_slab.raw.mtl_buf,
+                lw.v_slab.raw.mtl_buf,
+                GraphRopeKvParams{
                     .S = @intCast(S),
                     .pos_start = @intCast(self.kv_len),
                     .n_heads = @intCast(lr.n_heads),
@@ -934,25 +873,10 @@ pub const DmlxGraphEngine = struct {
                     .k_eq_v = if (lr.k_eq_v) 1 else 0,
                     .eps = self.recipe.rms_norm_eps,
                     .rope_theta = lr.rope_theta,
-                };
-                var d: [1]shim.Dispatch = .{.{
-                    .pso = self.p_qk_rope_kv,
-                    .grid = .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 },
-                    .tg = .{ 256, 1, 1 },
-                }};
-                d[0].setBuf(0, self.b_q.raw.mtl_buf, 0);
-                d[0].setBuf(1, self.b_k.raw.mtl_buf, 0);
-                d[0].setBuf(2, if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf, 0);
-                d[0].setBuf(3, if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.b_dummy_norm.raw.mtl_buf, 0);
-                d[0].setBuf(4, if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.b_dummy_norm.raw.mtl_buf, 0);
-                d[0].setBuf(5, lw.k_slab.raw.mtl_buf, 0);
-                d[0].setBuf(6, lw.v_slab.raw.mtl_buf, 0);
-                d[0].setBytes(7, &rp);
-                shim.dispatchBatch(enc.?, &d);
-            }
+                },
+            }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
 
-            // GQA causal attention: fast shared FlashAttention for hd in {128, 256, 512},
-            // general exact kernel otherwise.
+            // GQA causal attention: fast shared FlashAttention for hd in {128, 256, 512}
             const eff_scale: f32 = if (lr.attn_scale > 0.0) lr.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(lr.head_dim))));
             if (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) {
                 const desc = pa.c_api.DmlxPrefillAttnDesc{
@@ -970,100 +894,73 @@ pub const DmlxGraphEngine = struct {
                     .out_is_f16 = 0,
                     .attn_scale = eff_scale,
                 };
-                if (pa.dmlx_prefill_attn_encode(self.attn, enc.?, &desc) != 0) return error.MetalAttnFailed;
+                if (pa.dmlx_prefill_attn_encode(self.attn, ce.enc, &desc) != 0) return error.MetalAttnFailed;
+                ce.reset();
             } else {
-                const ap = GraphAttnParams{
-                    .S = @intCast(S),
-                    .old_kv_len = @intCast(self.kv_len),
-                    .kv_cap = @intCast(self.kv_cap),
-                    .n_heads = @intCast(lr.n_heads),
-                    .n_kv_heads = @intCast(lr.n_kv_heads),
-                    .head_dim = @intCast(lr.head_dim),
-                    .sliding_window = @intCast(lr.sliding_window),
-                    .scale = eff_scale,
-                };
-                var d: [1]shim.Dispatch = .{.{
-                    .pso = self.p_gqa_attn,
-                    .grid = .{ @intCast(lr.n_heads), @intCast(S), 1 },
-                    .tg = .{ 256, 1, 1 },
-                }};
-                d[0].setBuf(0, self.b_q.raw.mtl_buf, 0);
-                d[0].setBuf(1, lw.k_slab.raw.mtl_buf, 0);
-                d[0].setBuf(2, lw.v_slab.raw.mtl_buf, 0);
-                d[0].setBuf(3, self.b_attn_out.raw.mtl_buf, 0);
-                d[0].setBytes(4, &ap);
-                shim.dispatchBatch(enc.?, &d);
+                ce.runTg(self.p_gqa_attn, .{
+                    self.b_q.raw.mtl_buf,
+                    lw.k_slab.raw.mtl_buf,
+                    lw.v_slab.raw.mtl_buf,
+                    self.b_attn_out.raw.mtl_buf,
+                    GraphAttnParams{
+                        .S = @intCast(S),
+                        .old_kv_len = @intCast(self.kv_len),
+                        .kv_cap = @intCast(self.kv_cap),
+                        .n_heads = @intCast(lr.n_heads),
+                        .n_kv_heads = @intCast(lr.n_kv_heads),
+                        .head_dim = @intCast(lr.head_dim),
+                        .sliding_window = @intCast(lr.sliding_window),
+                        .scale = eff_scale,
+                    },
+                }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
             }
 
             // O-projection + optional post-attention norm + residual add
-            try self.encodeLinear(enc.?, self.b_attn_out.raw.mtl_buf, &lw.o_proj, self.b_proj_out.raw.mtl_buf, S);
+            try self.encodeLinear(ce, self.b_attn_out.raw.mtl_buf, &lw.o_proj, self.b_proj_out.raw.mtl_buf, S);
             const attn_res_src = if (lr.has_post_attn_norm) blk: {
-                self.encodeRmsNorm(enc.?, self.b_proj_out.raw.mtl_buf, lw.post_attn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+                self.encodeRmsNorm(ce, self.b_proj_out.raw.mtl_buf, lw.post_attn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
                 break :blk self.b_norm.raw.mtl_buf;
             } else self.b_proj_out.raw.mtl_buf;
-            {
-                const rp = GraphResParams{ .total = total_h, .scale = 1.0 };
-                var d: [1]shim.Dispatch = .{.{ .pso = self.p_res_add, .grid = .{ res_tg, 1, 1 }, .tg = .{ 256, 1, 1 } }};
-                d[0].setBuf(0, self.b_hidden.raw.mtl_buf, 0);
-                d[0].setBuf(1, attn_res_src, 0);
-                d[0].setBytes(2, &rp);
-                shim.dispatchBatch(enc.?, &d);
-            }
+            ce.runTg(self.p_res_add, .{ self.b_hidden.raw.mtl_buf, attn_res_src, GraphResParams{ .total = total_h, .scale = 1.0 } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
 
             // FFN block (Dense SwiGLU/GeGLU or Declarative MoE)
             const ffn_in = if (lr.has_pre_ffn_norm) blk: {
-                self.encodeRmsNorm(enc.?, self.b_hidden.raw.mtl_buf, lw.pre_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+                self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, lw.pre_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
                 break :blk self.b_norm.raw.mtl_buf;
             } else self.b_hidden.raw.mtl_buf;
 
             if (lr.moe) |moe_cfg| {
-                try self.encodeMoeFfn(enc.?, lr, moe_cfg, lw, ffn_in, S);
+                try self.encodeMoeFfn(ce, lr, moe_cfg, lw, ffn_in, S);
             } else {
-                try self.encodeLinear(enc.?, ffn_in, &lw.gate_proj, self.b_gate.raw.mtl_buf, S);
-                try self.encodeLinear(enc.?, ffn_in, &lw.up_proj, self.b_up.raw.mtl_buf, S);
-                {
-                    const total_i: u32 = @intCast(S * lr.intermediate_size);
-                    const ap = GraphActParams{ .total = total_i, .is_geglu = if (lr.ffn_kind == .dense_geglu) 1 else 0 };
-                    var d: [1]shim.Dispatch = .{.{ .pso = self.p_gated_act, .grid = .{ (total_i + 255) / 256, 1, 1 }, .tg = .{ 256, 1, 1 } }};
-                    d[0].setBuf(0, self.b_gate.raw.mtl_buf, 0);
-                    d[0].setBuf(1, self.b_up.raw.mtl_buf, 0);
-                    d[0].setBuf(2, self.b_act.raw.mtl_buf, 0);
-                    d[0].setBytes(3, &ap);
-                    shim.dispatchBatch(enc.?, &d);
-                }
-                try self.encodeLinear(enc.?, self.b_act.raw.mtl_buf, &lw.down_proj, self.b_proj_out.raw.mtl_buf, S);
+                try self.encodeLinear(ce, ffn_in, &lw.gate_proj, self.b_gate.raw.mtl_buf, S);
+                try self.encodeLinear(ce, ffn_in, &lw.up_proj, self.b_up.raw.mtl_buf, S);
+                const total_i: u32 = @intCast(S * lr.intermediate_size);
+                ce.runTg(self.p_gated_act, .{
+                    self.b_gate.raw.mtl_buf,
+                    self.b_up.raw.mtl_buf,
+                    self.b_act.raw.mtl_buf,
+                    GraphActParams{ .total = total_i, .is_geglu = if (lr.ffn_kind == .dense_geglu) 1 else 0 },
+                }, .{ (total_i + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+                try self.encodeLinear(ce, self.b_act.raw.mtl_buf, &lw.down_proj, self.b_proj_out.raw.mtl_buf, S);
             }
             const ffn_res_src = if (lr.has_post_ffn_norm) blk: {
-                self.encodeRmsNorm(enc.?, self.b_proj_out.raw.mtl_buf, lw.post_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+                self.encodeRmsNorm(ce, self.b_proj_out.raw.mtl_buf, lw.post_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
                 break :blk self.b_norm.raw.mtl_buf;
             } else self.b_proj_out.raw.mtl_buf;
-            {
-                const rp = GraphResParams{ .total = total_h, .scale = 1.0 };
-                var d: [1]shim.Dispatch = .{.{ .pso = self.p_res_add, .grid = .{ res_tg, 1, 1 }, .tg = .{ 256, 1, 1 } }};
-                d[0].setBuf(0, self.b_hidden.raw.mtl_buf, 0);
-                d[0].setBuf(1, ffn_res_src, 0);
-                d[0].setBytes(2, &rp);
-                shim.dispatchBatch(enc.?, &d);
-            }
+            ce.runTg(self.p_res_add, .{ self.b_hidden.raw.mtl_buf, ffn_res_src, GraphResParams{ .total = total_h, .scale = 1.0 } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
 
             if (lw.layer_scalar != 1.0) {
-                const sp = GraphResParams{ .total = total_h, .scale = lw.layer_scalar };
-                var d: [1]shim.Dispatch = .{.{ .pso = self.p_scale_inplace, .grid = .{ res_tg, 1, 1 }, .tg = .{ 256, 1, 1 } }};
-                d[0].setBuf(0, self.b_hidden.raw.mtl_buf, 0);
-                d[0].setBytes(1, &sp);
-                shim.dispatchBatch(enc.?, &d);
+                ce.runTg(self.p_scale_inplace, .{ self.b_hidden.raw.mtl_buf, GraphResParams{ .total = total_h, .scale = lw.layer_scalar } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
             }
         }
 
         // 3. Final RMSNorm + LM Head + Argmax
-        self.encodeRmsNorm(enc.?, self.b_hidden.raw.mtl_buf, self.final_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+        self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, self.final_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
 
-        const lm_ref: *const nw.NativeLinear = if (self.recipe.tie_word_embeddings) &self.embed else &self.lm_head;
-        const can_use_fused_lmh = (out_last_logits_f32 == null) and (lm_ref.kind == .q4_g64) and (H % 128 == 0);
         if (can_use_fused_lmh) {
             const rc = lmh_mod.dmlx_lmhead_encode_argmax_q4_g64(
                 self.lmhead,
-                enc.?,
+                ce.enc,
                 0,
                 self.b_norm.raw.mtl_buf,
                 0,
@@ -1083,17 +980,8 @@ pub const DmlxGraphEngine = struct {
             );
             if (rc != 0) return error.MetalLmHeadFailed;
         } else {
-            try self.encodeLinear(enc.?, self.b_norm.raw.mtl_buf, lm_ref, self.b_logits.raw.mtl_buf, S);
-            const ap = GraphArgmaxParams{ .M = @intCast(S), .V = @intCast(V) };
-            var d: [1]shim.Dispatch = .{.{
-                .pso = self.p_argmax,
-                .grid = .{ @intCast(S), 1, 1 },
-                .tg = .{ 256, 1, 1 },
-            }};
-            d[0].setBuf(0, self.b_logits.raw.mtl_buf, 0);
-            d[0].setBuf(1, self.b_argmax.raw.mtl_buf, 0);
-            d[0].setBytes(2, &ap);
-            shim.dispatchBatch(enc.?, &d);
+            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, lm_ref, self.b_logits.raw.mtl_buf, S);
+            ce.runTg(self.p_argmax, .{ self.b_logits.raw.mtl_buf, self.b_argmax.raw.mtl_buf, GraphArgmaxParams{ .M = @intCast(S), .V = @intCast(V) } }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
         }
 
         shim.c_api.dmlx_mtl_enc_end(enc.?);
@@ -1117,7 +1005,7 @@ pub const DmlxGraphEngine = struct {
 
     fn encodeMoeFfn(
         self: *DmlxGraphEngine,
-        enc: *anyopaque,
+        ce: vc.CmdEncoder,
         lr: LayerRecipe,
         moe_cfg: MoeRecipe,
         lw: *const LayerWeights,
@@ -1131,9 +1019,14 @@ pub const DmlxGraphEngine = struct {
         const has_shared_gate = has_shared and lw.shared_expert_gate.isLoaded();
 
         // 1. Router projection + GPU top-K routing
-        try self.encodeLinear(enc, ffn_in, &lw.router_proj, self.b_router_logits.raw.mtl_buf, S);
-        {
-            const rp = GraphMoeRouteParams{
+        try self.encodeLinear(ce, ffn_in, &lw.router_proj, self.b_router_logits.raw.mtl_buf, S);
+        ce.runTg(self.p_moe_route, .{
+            self.b_router_logits.raw.mtl_buf,
+            if (!lw.router_bias.isEmpty()) lw.router_bias.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            if (!lw.per_expert_scale.isEmpty()) lw.per_expert_scale.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            self.b_topk_ids.raw.mtl_buf,
+            self.b_topk_weights.raw.mtl_buf,
+            GraphMoeRouteParams{
                 .S = @intCast(S),
                 .E = @intCast(moe_cfg.num_experts),
                 .top_k = @intCast(moe_cfg.top_k),
@@ -1142,63 +1035,36 @@ pub const DmlxGraphEngine = struct {
                 .has_bias = if (!lw.router_bias.isEmpty()) 1 else 0,
                 .has_per_expert_scale = if (!lw.per_expert_scale.isEmpty()) 1 else 0,
                 .route_scale = moe_cfg.route_scale,
-            };
-            var d: [1]shim.Dispatch = .{.{
-                .pso = self.p_moe_route,
-                .grid = .{ @intCast(S), 1, 1 },
-                .tg = .{ 256, 1, 1 },
-            }};
-            d[0].setBuf(0, self.b_router_logits.raw.mtl_buf, 0);
-            d[0].setBuf(1, if (!lw.router_bias.isEmpty()) lw.router_bias.raw.mtl_buf else self.b_moe_dummy_f32.raw.mtl_buf, 0);
-            d[0].setBuf(2, if (!lw.per_expert_scale.isEmpty()) lw.per_expert_scale.raw.mtl_buf else self.b_moe_dummy_f32.raw.mtl_buf, 0);
-            d[0].setBuf(3, self.b_topk_ids.raw.mtl_buf, 0);
-            d[0].setBuf(4, self.b_topk_weights.raw.mtl_buf, 0);
-            d[0].setBytes(5, &rp);
-            shim.dispatchBatch(enc, &d);
-        }
+            },
+        }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
 
         // 2. Expert-bucketed pack into unique active expert groups
-        {
-            const pp = GraphMoePackParams{
+        ce.runTg(self.p_moe_pack, .{
+            self.b_topk_ids.raw.mtl_buf,
+            self.b_work_experts.raw.mtl_buf,
+            self.b_work_offsets.raw.mtl_buf,
+            self.b_work_counts.raw.mtl_buf,
+            self.b_work_pairs.raw.mtl_buf,
+            self.b_indirect_gu.raw.mtl_buf,
+            self.b_indirect_dn.raw.mtl_buf,
+            GraphMoePackParams{
                 .S = @intCast(S),
                 .E = @intCast(moe_cfg.num_experts),
                 .top_k = @intCast(moe_cfg.top_k),
                 .inter_dim = @intCast(I),
                 .hidden_dim = @intCast(H),
-            };
-            var d: [1]shim.Dispatch = .{.{
-                .pso = self.p_moe_pack,
-                .grid = .{ 1, 1, 1 },
-                .tg = .{ 256, 1, 1 },
-            }};
-            d[0].setBuf(0, self.b_topk_ids.raw.mtl_buf, 0);
-            d[0].setBuf(1, self.b_work_experts.raw.mtl_buf, 0);
-            d[0].setBuf(2, self.b_work_offsets.raw.mtl_buf, 0);
-            d[0].setBuf(3, self.b_work_counts.raw.mtl_buf, 0);
-            d[0].setBuf(4, self.b_work_pairs.raw.mtl_buf, 0);
-            d[0].setBuf(5, self.b_indirect_gu.raw.mtl_buf, 0);
-            d[0].setBuf(6, self.b_indirect_dn.raw.mtl_buf, 0);
-            d[0].setBytes(7, &pp);
-            shim.dispatchBatch(enc, &d);
-        }
+            },
+        }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
 
         // 3. Optional shared dense expert or parallel dense MLP
         if (has_shared) {
             const sh_i = lw.shared_gate_proj.n;
-            try self.encodeLinear(enc, ffn_in, &lw.shared_gate_proj, self.b_gate.raw.mtl_buf, S);
-            try self.encodeLinear(enc, ffn_in, &lw.shared_up_proj, self.b_up.raw.mtl_buf, S);
+            try self.encodeLinear(ce, ffn_in, &lw.shared_gate_proj, self.b_gate.raw.mtl_buf, S);
+            try self.encodeLinear(ce, ffn_in, &lw.shared_up_proj, self.b_up.raw.mtl_buf, S);
             const total_si: u32 = @intCast(S * sh_i);
-            const ap = GraphActParams{ .total = total_si, .is_geglu = is_geglu };
-            var d: [1]shim.Dispatch = .{.{ .pso = self.p_gated_act, .grid = .{ (total_si + 255) / 256, 1, 1 }, .tg = .{ 256, 1, 1 } }};
-            d[0].setBuf(0, self.b_gate.raw.mtl_buf, 0);
-            d[0].setBuf(1, self.b_up.raw.mtl_buf, 0);
-            d[0].setBuf(2, self.b_act.raw.mtl_buf, 0);
-            d[0].setBytes(3, &ap);
-            shim.dispatchBatch(enc, &d);
-            try self.encodeLinear(enc, self.b_act.raw.mtl_buf, &lw.shared_down_proj, self.b_shared_out.raw.mtl_buf, S);
-            if (has_shared_gate) {
-                try self.encodeLinear(enc, ffn_in, &lw.shared_expert_gate, self.b_shared_gate.raw.mtl_buf, S);
-            }
+            ce.runTg(self.p_gated_act, .{ self.b_gate.raw.mtl_buf, self.b_up.raw.mtl_buf, self.b_act.raw.mtl_buf, GraphActParams{ .total = total_si, .is_geglu = is_geglu } }, .{ (total_si + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+            try self.encodeLinear(ce, self.b_act.raw.mtl_buf, &lw.shared_down_proj, self.b_shared_out.raw.mtl_buf, S);
+            if (has_shared_gate) try self.encodeLinear(ce, ffn_in, &lw.shared_expert_gate, self.b_shared_gate.raw.mtl_buf, S);
         }
 
         // 4. Resident routed experts single-CB indirect dispatch
@@ -1209,81 +1075,76 @@ pub const DmlxGraphEngine = struct {
         const dn_p = GraphMoeGemmParams{ .N = @intCast(H), .K = @intCast(I), .top_k = @intCast(moe_cfg.top_k), .flag = if (lw.experts.down.kind == .f32) 1 else 0 };
 
         if (gu_q4) {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_q4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, ffn_in, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.w.raw.mtl_buf, 0, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.scales.raw.mtl_buf, 0, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.biases.raw.mtl_buf, 0, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.w.raw.mtl_buf, 0, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.scales.raw.mtl_buf, 0, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.biases.raw.mtl_buf, 0, 6);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 7);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 8);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 9);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 10);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 11);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 12);
+            ce.runIndirect(self.p_moe_gu_q4, .{
+                ffn_in,
+                lw.experts.gate.q4.w.raw.mtl_buf,
+                lw.experts.gate.q4.scales.raw.mtl_buf,
+                lw.experts.gate.q4.biases.raw.mtl_buf,
+                lw.experts.up.q4.w.raw.mtl_buf,
+                lw.experts.up.q4.scales.raw.mtl_buf,
+                lw.experts.up.q4.biases.raw.mtl_buf,
+                self.b_work_experts.raw.mtl_buf,
+                self.b_work_offsets.raw.mtl_buf,
+                self.b_work_counts.raw.mtl_buf,
+                self.b_work_pairs.raw.mtl_buf,
+                self.b_moe_mid.raw.mtl_buf,
+                gu_p,
+            }, self.b_indirect_gu.raw.mtl_buf, 0, .{ 256, 1, 1 });
         } else {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_bf16);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, ffn_in, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.dense.raw.mtl_buf, 0, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.dense.raw.mtl_buf, 0, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 6);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 7);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 8);
+            ce.runIndirect(self.p_moe_gu_bf16, .{
+                ffn_in,
+                lw.experts.gate.dense.raw.mtl_buf,
+                lw.experts.up.dense.raw.mtl_buf,
+                self.b_work_experts.raw.mtl_buf,
+                self.b_work_offsets.raw.mtl_buf,
+                self.b_work_counts.raw.mtl_buf,
+                self.b_work_pairs.raw.mtl_buf,
+                self.b_moe_mid.raw.mtl_buf,
+                gu_p,
+            }, self.b_indirect_gu.raw.mtl_buf, 0, .{ 256, 1, 1 });
         }
-        shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_gu.raw.mtl_buf, 0, 256, 1, 1);
 
         if (dn_q4) {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_q4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.w.raw.mtl_buf, 0, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.scales.raw.mtl_buf, 0, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.biases.raw.mtl_buf, 0, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 6);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 7);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 8);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 9);
+            ce.runIndirect(self.p_moe_dn_q4, .{
+                self.b_moe_mid.raw.mtl_buf,
+                lw.experts.down.q4.w.raw.mtl_buf,
+                lw.experts.down.q4.scales.raw.mtl_buf,
+                lw.experts.down.q4.biases.raw.mtl_buf,
+                self.b_work_experts.raw.mtl_buf,
+                self.b_work_offsets.raw.mtl_buf,
+                self.b_work_counts.raw.mtl_buf,
+                self.b_work_pairs.raw.mtl_buf,
+                self.b_moe_out.raw.mtl_buf,
+                dn_p,
+            }, self.b_indirect_dn.raw.mtl_buf, 0, .{ 256, 1, 1 });
         } else {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_bf16);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.dense.raw.mtl_buf, 0, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 6);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 7);
+            ce.runIndirect(self.p_moe_dn_bf16, .{
+                self.b_moe_mid.raw.mtl_buf,
+                lw.experts.down.dense.raw.mtl_buf,
+                self.b_work_experts.raw.mtl_buf,
+                self.b_work_offsets.raw.mtl_buf,
+                self.b_work_counts.raw.mtl_buf,
+                self.b_work_pairs.raw.mtl_buf,
+                self.b_moe_out.raw.mtl_buf,
+                dn_p,
+            }, self.b_indirect_dn.raw.mtl_buf, 0, .{ 256, 1, 1 });
         }
-        shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_dn.raw.mtl_buf, 0, 256, 1, 1);
 
         // 5. Deterministic weighted sum + optional shared expert merge
-        {
-            const rp = GraphMoeReduceParams{
+        ce.runTg(self.p_moe_reduce, .{
+            self.b_moe_out.raw.mtl_buf,
+            self.b_topk_weights.raw.mtl_buf,
+            if (has_shared) self.b_shared_out.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            if (has_shared_gate) self.b_shared_gate.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            self.b_proj_out.raw.mtl_buf,
+            GraphMoeReduceParams{
                 .S = @intCast(S),
                 .H = @intCast(H),
                 .top_k = @intCast(moe_cfg.top_k),
                 .has_shared = if (has_shared) 1 else 0,
                 .has_shared_gate = if (has_shared_gate) 1 else 0,
-            };
-            var d: [1]shim.Dispatch = .{.{
-                .pso = self.p_moe_reduce,
-                .grid = .{ @intCast((H + 255) / 256), @intCast(S), 1 },
-                .tg = .{ 256, 1, 1 },
-            }};
-            d[0].setBuf(0, self.b_moe_out.raw.mtl_buf, 0);
-            d[0].setBuf(1, self.b_topk_weights.raw.mtl_buf, 0);
-            d[0].setBuf(2, if (has_shared) self.b_shared_out.raw.mtl_buf else self.b_moe_dummy_f32.raw.mtl_buf, 0);
-            d[0].setBuf(3, if (has_shared_gate) self.b_shared_gate.raw.mtl_buf else self.b_moe_dummy_f32.raw.mtl_buf, 0);
-            d[0].setBuf(4, self.b_proj_out.raw.mtl_buf, 0);
-            d[0].setBytes(5, &rp);
-            shim.dispatchBatch(enc, &d);
-        }
+            },
+        }, .{ @intCast((H + 255) / 256), @intCast(S), 1 }, .{ 256, 1, 1 });
     }
 };
 
@@ -1420,25 +1281,7 @@ fn loadLayerMoeWeights(
     }
 }
 
-// ------------------------------------------------------------------
-// Real Metal GPU E2E tests (Safetensors Gemma-style + GGUF v3 Q4_K)
-// ------------------------------------------------------------------
-
-fn cpuRmsNorm(x: []const f32, w: []const f32, out: []f32, eps: f32, unit_offset: bool) void {
-    var ss: f32 = 0.0;
-    for (x) |v| ss += v * v;
-    const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(x.len)) + eps);
-    const bias: f32 = if (unit_offset) 1.0 else 0.0;
-    for (x, w, out) |xv, wv, *y| y.* = xv * inv * (wv + bias);
-}
-
-fn cpuMatvec(w: []const f32, x: []const f32, out: []f32, rows: usize, cols: usize) void {
-    for (0..rows) |r| {
-        var acc: f32 = 0.0;
-        for (0..cols) |c| acc += w[r * cols + c] * x[c];
-        out[r] = acc;
-    }
-}
+const tf = @import("toy_model_fixture.zig");
 
 test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, layer_scalar) from real safetensors matching CPU reference" {
     const alloc = std.testing.allocator;
@@ -1455,100 +1298,55 @@ test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, l
     var prng = std.Random.DefaultPrng.init(0x6E00_1A01);
     const rng = prng.random();
 
-    const makeVec = struct {
-        fn run(a: std.mem.Allocator, r: std.Random, n: usize, scale: f32) ![]f32 {
-            const buf = try a.alloc(f32, n);
-            for (buf) |*v| v.* = (r.float(f32) - 0.5) * scale;
-            return buf;
-        }
-    }.run;
-
-    const emb_f32 = try makeVec(alloc, rng, V * H, 0.5);
+    const emb_f32 = try tf.makeRandVec(alloc, rng, V * H, 0.5);
     defer alloc.free(emb_f32);
-    const fnorm_f32 = try makeVec(alloc, rng, H, 0.2);
+    const fnorm_f32 = try tf.makeRandVec(alloc, rng, H, 0.2);
     defer alloc.free(fnorm_f32);
-    const in_norm = try makeVec(alloc, rng, H, 0.2);
+    const in_norm = try tf.makeRandVec(alloc, rng, H, 0.2);
     defer alloc.free(in_norm);
-    const pa_norm = try makeVec(alloc, rng, H, 0.2);
+    const pa_norm = try tf.makeRandVec(alloc, rng, H, 0.2);
     defer alloc.free(pa_norm);
-    const pf_norm = try makeVec(alloc, rng, H, 0.2);
+    const pf_norm = try tf.makeRandVec(alloc, rng, H, 0.2);
     defer alloc.free(pf_norm);
-    const pffn_norm = try makeVec(alloc, rng, H, 0.2);
+    const pffn_norm = try tf.makeRandVec(alloc, rng, H, 0.2);
     defer alloc.free(pffn_norm);
-    const q_norm = try makeVec(alloc, rng, HD, 0.2);
+    const q_norm = try tf.makeRandVec(alloc, rng, HD, 0.2);
     defer alloc.free(q_norm);
-    const k_norm = try makeVec(alloc, rng, HD, 0.2);
+    const k_norm = try tf.makeRandVec(alloc, rng, HD, 0.2);
     defer alloc.free(k_norm);
-    const wq = try makeVec(alloc, rng, NH * HD * H, 0.3);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.3);
     defer alloc.free(wq);
-    const wk = try makeVec(alloc, rng, NKV * HD * H, 0.3);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.3);
     defer alloc.free(wk);
-    const wo = try makeVec(alloc, rng, H * NH * HD, 0.3);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.3);
     defer alloc.free(wo);
-    const wgate = try makeVec(alloc, rng, I * H, 0.3);
+    const wgate = try tf.makeRandVec(alloc, rng, I * H, 0.3);
     defer alloc.free(wgate);
-    const wup = try makeVec(alloc, rng, I * H, 0.3);
+    const wup = try tf.makeRandVec(alloc, rng, I * H, 0.3);
     defer alloc.free(wup);
-    const wdown = try makeVec(alloc, rng, H * I, 0.3);
+    const wdown = try tf.makeRandVec(alloc, rng, H * I, 0.3);
     defer alloc.free(wdown);
     const lscalar = [_]f32{0.85};
 
-    // Write real safetensors file (BF16 matrices + F32 norms).
-    const Entry = struct { name: []const u8, dtype: []const u8, s0: usize, s1: usize, data_f32: []const f32 };
-    const entries = [_]Entry{
-        .{ .name = "model.embed_tokens.weight", .dtype = "BF16", .s0 = V, .s1 = H, .data_f32 = emb_f32 },
-        .{ .name = "model.norm.weight", .dtype = "F32", .s0 = H, .s1 = 0, .data_f32 = fnorm_f32 },
-        .{ .name = "model.layers.0.input_layernorm.weight", .dtype = "F32", .s0 = H, .s1 = 0, .data_f32 = in_norm },
-        .{ .name = "model.layers.0.post_attention_layernorm.weight", .dtype = "F32", .s0 = H, .s1 = 0, .data_f32 = pa_norm },
-        .{ .name = "model.layers.0.pre_feedforward_layernorm.weight", .dtype = "F32", .s0 = H, .s1 = 0, .data_f32 = pf_norm },
-        .{ .name = "model.layers.0.post_feedforward_layernorm.weight", .dtype = "F32", .s0 = H, .s1 = 0, .data_f32 = pffn_norm },
-        .{ .name = "model.layers.0.self_attn.q_norm.weight", .dtype = "F32", .s0 = HD, .s1 = 0, .data_f32 = q_norm },
-        .{ .name = "model.layers.0.self_attn.k_norm.weight", .dtype = "F32", .s0 = HD, .s1 = 0, .data_f32 = k_norm },
-        .{ .name = "model.layers.0.self_attn.q_proj.weight", .dtype = "BF16", .s0 = NH * HD, .s1 = H, .data_f32 = wq },
-        .{ .name = "model.layers.0.self_attn.k_proj.weight", .dtype = "BF16", .s0 = NKV * HD, .s1 = H, .data_f32 = wk },
-        .{ .name = "model.layers.0.self_attn.o_proj.weight", .dtype = "BF16", .s0 = H, .s1 = NH * HD, .data_f32 = wo },
-        .{ .name = "model.layers.0.mlp.gate_proj.weight", .dtype = "BF16", .s0 = I, .s1 = H, .data_f32 = wgate },
-        .{ .name = "model.layers.0.mlp.up_proj.weight", .dtype = "BF16", .s0 = I, .s1 = H, .data_f32 = wup },
-        .{ .name = "model.layers.0.mlp.down_proj.weight", .dtype = "BF16", .s0 = H, .s1 = I, .data_f32 = wdown },
-        .{ .name = "model.layers.0.layer_scalar", .dtype = "F32", .s0 = 1, .s1 = 0, .data_f32 = &lscalar },
-    };
-
-    var hdr = std.ArrayList(u8).empty;
-    defer hdr.deinit(alloc);
-    var body = std.ArrayList(u8).empty;
-    defer body.deinit(alloc);
-    try hdr.append(alloc, '{');
-    for (entries, 0..) |e, idx| {
-        if (idx > 0) try hdr.append(alloc, ',');
-        const start_off = body.items.len;
-        if (std.mem.eql(u8, e.dtype, "BF16")) {
-            for (e.data_f32) |v| {
-                var b: [2]u8 = undefined;
-                std.mem.writeInt(u16, &b, sf.f32ToBf16(v), .little);
-                try body.appendSlice(alloc, &b);
-            }
-        } else {
-            try body.appendSlice(alloc, std.mem.sliceAsBytes(e.data_f32));
-        }
-        const end_off = body.items.len;
-        const entry_json = if (e.s1 == 0)
-            try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ e.name, e.dtype, e.s0, start_off, end_off })
-        else
-            try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ e.name, e.dtype, e.s0, e.s1, start_off, end_off });
-        defer alloc.free(entry_json);
-        try hdr.appendSlice(alloc, entry_json);
-    }
-    try hdr.append(alloc, '}');
-
     {
-        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        var lb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &lb, hdr.items.len, .little);
-        _ = std.c.write(fd, &lb, 8);
-        _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
-        _ = std.c.write(fd, body.items.ptr, body.items.len);
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb_f32);
+        try sb.addF32("model.norm.weight", &.{H}, fnorm_f32);
+        try sb.addF32("model.layers.0.input_layernorm.weight", &.{H}, in_norm);
+        try sb.addF32("model.layers.0.post_attention_layernorm.weight", &.{H}, pa_norm);
+        try sb.addF32("model.layers.0.pre_feedforward_layernorm.weight", &.{H}, pf_norm);
+        try sb.addF32("model.layers.0.post_feedforward_layernorm.weight", &.{H}, pffn_norm);
+        try sb.addF32("model.layers.0.self_attn.q_norm.weight", &.{HD}, q_norm);
+        try sb.addF32("model.layers.0.self_attn.k_norm.weight", &.{HD}, k_norm);
+        try sb.addBf16("model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.0.mlp.gate_proj.weight", &.{ I, H }, wgate);
+        try sb.addBf16("model.layers.0.mlp.up_proj.weight", &.{ I, H }, wup);
+        try sb.addBf16("model.layers.0.mlp.down_proj.weight", &.{ H, I }, wdown);
+        try sb.addF32("model.layers.0.layer_scalar", &.{1}, &lscalar);
+        try sb.writeToFile(tmp_path);
     }
 
     var rt = try MetalRuntime.init(0.70);
@@ -1607,26 +1405,26 @@ test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, l
     var h0: [H]f32 = undefined;
     for (0..H) |d| h0[d] = emb_f32[prompt[0] * H + d] * @sqrt(@as(f32, @floatFromInt(H)));
     var xn: [H]f32 = undefined;
-    cpuRmsNorm(&h0, in_norm, &xn, 1e-6, true);
+    tf.cpuRmsNorm(&h0, in_norm, &xn, 1e-6, true);
     var q0: [NH * HD]f32 = undefined;
     var k0: [NKV * HD]f32 = undefined;
-    cpuMatvec(wq, &xn, &q0, NH * HD, H);
-    cpuMatvec(wk, &xn, &k0, NKV * HD, H);
+    tf.cpuMatvec(wq, &xn, &q0, NH * HD, H);
+    tf.cpuMatvec(wk, &xn, &k0, NKV * HD, H);
     // Single-token attention: softmax weight = 1.0 -> attn_out[head] = v0 (= raw k0 since k_eq_v=true).
     var attn0: [NH * HD]f32 = undefined;
     for (0..NH) |hh| @memcpy(attn0[hh * HD .. (hh + 1) * HD], &k0);
     var o0: [H]f32 = undefined;
-    cpuMatvec(wo, &attn0, &o0, H, NH * HD);
+    tf.cpuMatvec(wo, &attn0, &o0, H, NH * HD);
     var o0_n: [H]f32 = undefined;
-    cpuRmsNorm(&o0, pa_norm, &o0_n, 1e-6, true);
+    tf.cpuRmsNorm(&o0, pa_norm, &o0_n, 1e-6, true);
     for (0..H) |d| h0[d] += o0_n[d];
 
     var fn_in: [H]f32 = undefined;
-    cpuRmsNorm(&h0, pf_norm, &fn_in, 1e-6, true);
+    tf.cpuRmsNorm(&h0, pf_norm, &fn_in, 1e-6, true);
     var g0: [I]f32 = undefined;
     var up0: [I]f32 = undefined;
-    cpuMatvec(wgate, &fn_in, &g0, I, H);
-    cpuMatvec(wup, &fn_in, &up0, I, H);
+    tf.cpuMatvec(wgate, &fn_in, &g0, I, H);
+    tf.cpuMatvec(wup, &fn_in, &up0, I, H);
     var act0: [I]f32 = undefined;
     for (0..I) |d| {
         const x = g0[d];
@@ -1634,15 +1432,15 @@ test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, l
         act0[d] = 0.5 * x * (1.0 + std.math.tanh(inner)) * up0[d];
     }
     var down0: [H]f32 = undefined;
-    cpuMatvec(wdown, &act0, &down0, H, I);
+    tf.cpuMatvec(wdown, &act0, &down0, H, I);
     var down0_n: [H]f32 = undefined;
-    cpuRmsNorm(&down0, pffn_norm, &down0_n, 1e-6, true);
+    tf.cpuRmsNorm(&down0, pffn_norm, &down0_n, 1e-6, true);
     for (0..H) |d| h0[d] = (h0[d] + down0_n[d]) * 0.85;
 
     var final_h: [H]f32 = undefined;
-    cpuRmsNorm(&h0, fnorm_f32, &final_h, 1e-6, true);
+    tf.cpuRmsNorm(&h0, fnorm_f32, &final_h, 1e-6, true);
     var cpu_l0: [V]f32 = undefined;
-    cpuMatvec(emb_f32, &final_h, &cpu_l0, V, H);
+    tf.cpuMatvec(emb_f32, &final_h, &cpu_l0, V, H);
 
     var cpu_best: u32 = 0;
     for (1..V) |v| {
@@ -1732,69 +1530,21 @@ test "DmlxGraphEngine loads real GGUF v3 Q8_0 model zero-conversion onto Metal G
     }
 
     var ones_h: [H]f32 = .{1.0} ** H;
-    const TDef = struct { name: []const u8, cols: u64, rows: u64, n_dims: u32, t: gguf.GgmlType, bytes: []const u8 };
-    const tdefs = [_]TDef{
-        .{ .name = "token_embd.weight", .cols = H, .rows = V, .n_dims = 2, .t = .Q8_0, .bytes = emb.raw },
-        .{ .name = "output_norm.weight", .cols = H, .rows = 1, .n_dims = 1, .t = .F32, .bytes = std.mem.sliceAsBytes(&ones_h) },
-        .{ .name = "blk.0.attn_norm.weight", .cols = H, .rows = 1, .n_dims = 1, .t = .F32, .bytes = std.mem.sliceAsBytes(&ones_h) },
-        .{ .name = "blk.0.ffn_norm.weight", .cols = H, .rows = 1, .n_dims = 1, .t = .F32, .bytes = std.mem.sliceAsBytes(&ones_h) },
-        .{ .name = "blk.0.attn_q.weight", .cols = H, .rows = NH * HD, .n_dims = 2, .t = .Q8_0, .bytes = wq.raw },
-        .{ .name = "blk.0.attn_k.weight", .cols = H, .rows = NKV * HD, .n_dims = 2, .t = .Q8_0, .bytes = wk.raw },
-        .{ .name = "blk.0.attn_v.weight", .cols = H, .rows = NKV * HD, .n_dims = 2, .t = .Q8_0, .bytes = wv.raw },
-        .{ .name = "blk.0.attn_output.weight", .cols = NH * HD, .rows = H, .n_dims = 2, .t = .Q8_0, .bytes = wo.raw },
-        .{ .name = "blk.0.ffn_gate.weight", .cols = H, .rows = I, .n_dims = 2, .t = .Q8_0, .bytes = wg.raw },
-        .{ .name = "blk.0.ffn_up.weight", .cols = H, .rows = I, .n_dims = 2, .t = .Q8_0, .bytes = wu.raw },
-        .{ .name = "blk.0.ffn_down.weight", .cols = I, .rows = H, .n_dims = 2, .t = .Q8_0, .bytes = wd.raw },
-    };
-
-    var out_buf = std.ArrayList(u8).empty;
-    defer out_buf.deinit(alloc);
-    const putU32 = struct {
-        fn f(l: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
-            var b: [4]u8 = undefined;
-            std.mem.writeInt(u32, &b, v, .little);
-            try l.appendSlice(a, &b);
-        }
-    }.f;
-    const putU64 = struct {
-        fn f(l: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
-            var b: [8]u8 = undefined;
-            std.mem.writeInt(u64, &b, v, .little);
-            try l.appendSlice(a, &b);
-        }
-    }.f;
-
-    try out_buf.appendSlice(alloc, gguf.GGUF_MAGIC);
-    try putU32(&out_buf, alloc, 3);
-    try putU64(&out_buf, alloc, tdefs.len);
-    try putU64(&out_buf, alloc, 0);
-
-    var offs: [tdefs.len]u64 = undefined;
-    var cur_off: u64 = 0;
-    for (tdefs, 0..) |td, i| {
-        offs[i] = cur_off;
-        cur_off = (cur_off + td.bytes.len + 31) & ~@as(u64, 31);
-        try putU64(&out_buf, alloc, td.name.len);
-        try out_buf.appendSlice(alloc, td.name);
-        try putU32(&out_buf, alloc, td.n_dims);
-        try putU64(&out_buf, alloc, td.cols);
-        if (td.n_dims > 1) try putU64(&out_buf, alloc, td.rows);
-        try putU32(&out_buf, alloc, @intFromEnum(td.t));
-        try putU64(&out_buf, alloc, offs[i]);
-    }
-    const data_base = (out_buf.items.len + 31) & ~@as(usize, 31);
-    while (out_buf.items.len < data_base) try out_buf.append(alloc, 0);
-    for (tdefs, 0..) |td, i| {
-        const target = data_base + @as(usize, @intCast(offs[i]));
-        while (out_buf.items.len < target) try out_buf.append(alloc, 0);
-        try out_buf.appendSlice(alloc, td.bytes);
-    }
-
     {
-        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        _ = std.c.write(fd, out_buf.items.ptr, out_buf.items.len);
+        var gb = tf.GgufBuilder.init(alloc);
+        defer gb.deinit();
+        try gb.addTensorRaw("token_embd.weight", &.{ H, V }, .Q8_0, emb.raw);
+        try gb.addTensorF32("output_norm.weight", &.{H}, &ones_h);
+        try gb.addTensorF32("blk.0.attn_norm.weight", &.{H}, &ones_h);
+        try gb.addTensorF32("blk.0.ffn_norm.weight", &.{H}, &ones_h);
+        try gb.addTensorRaw("blk.0.attn_q.weight", &.{ H, NH * HD }, .Q8_0, wq.raw);
+        try gb.addTensorRaw("blk.0.attn_k.weight", &.{ H, NKV * HD }, .Q8_0, wk.raw);
+        try gb.addTensorRaw("blk.0.attn_v.weight", &.{ H, NKV * HD }, .Q8_0, wv.raw);
+        try gb.addTensorRaw("blk.0.attn_output.weight", &.{ NH * HD, H }, .Q8_0, wo.raw);
+        try gb.addTensorRaw("blk.0.ffn_gate.weight", &.{ H, I }, .Q8_0, wg.raw);
+        try gb.addTensorRaw("blk.0.ffn_up.weight", &.{ H, I }, .Q8_0, wu.raw);
+        try gb.addTensorRaw("blk.0.ffn_down.weight", &.{ I, H }, .Q8_0, wd.raw);
+        try gb.writeToFile(tmp_path);
     }
 
     var rt = try MetalRuntime.init(0.70);
@@ -1880,7 +1630,7 @@ fn cpuMoeFfnRef(
 
     const rlogits = try alloc.alloc(f32, E);
     defer alloc.free(rlogits);
-    cpuMatvec(w_router, x, rlogits, E, H);
+    tf.cpuMatvec(w_router, x, rlogits, E, H);
 
     var raw: [512]f32 = undefined;
     var rank: [512]f32 = undefined;
@@ -1953,8 +1703,8 @@ fn cpuMoeFfnRef(
         const eid = sel_id[k];
         var w = sel_w[k] * moe_cfg.route_scale;
         if (per_expert_scale) |ps| w *= ps[eid];
-        cpuMatvec(ex_g[eid * I * H ..][0 .. I * H], x, gbuf, I, H);
-        cpuMatvec(ex_u[eid * I * H ..][0 .. I * H], x, ubuf, I, H);
+        tf.cpuMatvec(ex_g[eid * I * H ..][0 .. I * H], x, gbuf, I, H);
+        tf.cpuMatvec(ex_u[eid * I * H ..][0 .. I * H], x, ubuf, I, H);
         for (0..I) |d| {
             const gv = gbuf[d];
             const act: f32 = if (is_geglu) blk: {
@@ -1963,7 +1713,7 @@ fn cpuMoeFfnRef(
             } else gv / (1.0 + @exp(-gv));
             gbuf[d] = act * ubuf[d];
         }
-        cpuMatvec(ex_d[eid * H * I ..][0 .. H * I], gbuf, dbuf, H, I);
+        tf.cpuMatvec(ex_d[eid * H * I ..][0 .. H * I], gbuf, dbuf, H, I);
         for (0..H) |d| out[d] += w * dbuf[d];
     }
 
@@ -1973,8 +1723,8 @@ fn cpuMoeFfnRef(
         defer alloc.free(sg_b);
         const su_b = try alloc.alloc(f32, si);
         defer alloc.free(su_b);
-        cpuMatvec(sh_g.?, x, sg_b, si, H);
-        cpuMatvec(sh_u.?, x, su_b, si, H);
+        tf.cpuMatvec(sh_g.?, x, sg_b, si, H);
+        tf.cpuMatvec(sh_u.?, x, su_b, si, H);
         for (0..si) |d| {
             const gv = sg_b[d];
             const act: f32 = if (is_geglu) blk: {
@@ -1983,11 +1733,11 @@ fn cpuMoeFfnRef(
             } else gv / (1.0 + @exp(-gv));
             sg_b[d] = act * su_b[d];
         }
-        cpuMatvec(sh_d.?, sg_b, dbuf, H, si);
+        tf.cpuMatvec(sh_d.?, sg_b, dbuf, H, si);
         var scale_sh: f32 = 1.0;
         if (sh_gate) |sgw| {
             var g1: [1]f32 = undefined;
-            cpuMatvec(sgw, x, &g1, 1, H);
+            tf.cpuMatvec(sgw, x, &g1, 1, H);
             scale_sh = 1.0 / (1.0 + @exp(-g1[0]));
         }
         for (0..H) |d| out[d] += scale_sh * dbuf[d];
@@ -2011,46 +1761,37 @@ test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared 
 
     var prng = std.Random.DefaultPrng.init(0xA0E4_2026);
     const rng = prng.random();
-    const makeVec = struct {
-        fn run(a: std.mem.Allocator, r: std.Random, n: usize, scale: f32) ![]f32 {
-            const buf = try a.alloc(f32, n);
-            for (buf) |*v| v.* = (r.float(f32) - 0.5) * scale;
-            return buf;
-        }
-    }.run;
 
-    const emb = try makeVec(alloc, rng, V * H, 0.4);
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.4);
     defer alloc.free(emb);
     const ones_h = try alloc.alloc(f32, H);
     defer alloc.free(ones_h);
     @memset(ones_h, 1.0);
-    const wq = try makeVec(alloc, rng, NH * HD * H, 0.25);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.25);
     defer alloc.free(wq);
-    const wk = try makeVec(alloc, rng, NKV * HD * H, 0.25);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.25);
     defer alloc.free(wk);
-    const wv = try makeVec(alloc, rng, NKV * HD * H, 0.25);
+    const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.25);
     defer alloc.free(wv);
-    const wo = try makeVec(alloc, rng, H * NH * HD, 0.25);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.25);
     defer alloc.free(wo);
-    const wrouter = try makeVec(alloc, rng, E * H, 0.8);
+    const wrouter = try tf.makeRandVec(alloc, rng, E * H, 0.8);
     defer alloc.free(wrouter);
-    const ex_g = try makeVec(alloc, rng, E * I * H, 0.25);
+    const ex_g = try tf.makeRandVec(alloc, rng, E * I * H, 0.25);
     defer alloc.free(ex_g);
-    const ex_u = try makeVec(alloc, rng, E * I * H, 0.25);
+    const ex_u = try tf.makeRandVec(alloc, rng, E * I * H, 0.25);
     defer alloc.free(ex_u);
-    const ex_d = try makeVec(alloc, rng, E * H * I, 0.25);
+    const ex_d = try tf.makeRandVec(alloc, rng, E * H * I, 0.25);
     defer alloc.free(ex_d);
-    const sh_g = try makeVec(alloc, rng, SI * H, 0.2);
+    const sh_g = try tf.makeRandVec(alloc, rng, SI * H, 0.2);
     defer alloc.free(sh_g);
-    const sh_u = try makeVec(alloc, rng, SI * H, 0.2);
+    const sh_u = try tf.makeRandVec(alloc, rng, SI * H, 0.2);
     defer alloc.free(sh_u);
-    const sh_d = try makeVec(alloc, rng, H * SI, 0.2);
+    const sh_d = try tf.makeRandVec(alloc, rng, H * SI, 0.2);
     defer alloc.free(sh_d);
-    const sh_gate = try makeVec(alloc, rng, 1 * H, 0.5);
+    const sh_gate = try tf.makeRandVec(alloc, rng, 1 * H, 0.5);
     defer alloc.free(sh_gate);
 
-    // Quantize routed experts to MLX Q4_G64 and store BOTH in 3D safetensors `switch_mlp`
-    // AND in a packed per-expert SSD streaming blob so both paths execute identical weights!
     const w_words_gu = I * (H / 8);
     const sb_gu = I * (H / 64);
     const w_words_dn = H * (I / 8);
@@ -2079,68 +1820,32 @@ test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared 
     gguf.quantizeRowsF32ToMlxQ4G64(ex_u, E * I, H, u_w, u_s, u_b);
     gguf.quantizeRowsF32ToMlxQ4G64(ex_d, E * H, I, d_w, d_s, d_b);
 
-    // Write safetensors file with 3D Q4_G64 `mlp.switch_mlp.*` + shared expert + shared gate.
     {
-        var hdr = std.ArrayList(u8).empty;
-        defer hdr.deinit(alloc);
-        var body = std.ArrayList(u8).empty;
-        defer body.deinit(alloc);
-        try hdr.append(alloc, '{');
-        var cnt: usize = 0;
-
-        const addRaw = struct {
-            fn f(a: std.mem.Allocator, h: *std.ArrayList(u8), b: *std.ArrayList(u8), c: *usize, name: []const u8, dt: []const u8, shape_str: []const u8, raw: []const u8) !void {
-                if (c.* > 0) try h.append(a, ',');
-                c.* += 1;
-                const o0 = b.items.len;
-                try b.appendSlice(a, raw);
-                const o1 = b.items.len;
-                const js = try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{ name, dt, shape_str, o0, o1 });
-                defer a.free(js);
-                try h.appendSlice(a, js);
-            }
-        }.f;
-        const addBf16 = struct {
-            fn f(a: std.mem.Allocator, h: *std.ArrayList(u8), b: *std.ArrayList(u8), c: *usize, name: []const u8, shape_str: []const u8, vals: []const f32) !void {
-                const tmp = try a.alloc(u16, vals.len);
-                defer a.free(tmp);
-                for (vals, tmp) |v, *d| d.* = sf.f32ToBf16(v);
-                try addRaw(a, h, b, c, name, "BF16", shape_str, std.mem.sliceAsBytes(tmp));
-            }
-        }.f;
-
-        try addBf16(alloc, &hdr, &body, &cnt, "model.embed_tokens.weight", "32,64", emb);
-        try addRaw(alloc, &hdr, &body, &cnt, "model.norm.weight", "F32", "64", std.mem.sliceAsBytes(ones_h));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.input_layernorm.weight", "F32", "64", std.mem.sliceAsBytes(ones_h));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.post_attention_layernorm.weight", "F32", "64", std.mem.sliceAsBytes(ones_h));
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.q_proj.weight", "128,64", wq);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.k_proj.weight", "64,64", wk);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.v_proj.weight", "64,64", wv);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.o_proj.weight", "64,128", wo);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.gate.weight", "8,64", wrouter);
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.gate_proj.weight", "U32", "8,64,8", std.mem.sliceAsBytes(g_w));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.gate_proj.scales", "BF16", "8,64,1", std.mem.sliceAsBytes(g_s));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.gate_proj.biases", "BF16", "8,64,1", std.mem.sliceAsBytes(g_b));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.up_proj.weight", "U32", "8,64,8", std.mem.sliceAsBytes(u_w));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.up_proj.scales", "BF16", "8,64,1", std.mem.sliceAsBytes(u_s));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.up_proj.biases", "BF16", "8,64,1", std.mem.sliceAsBytes(u_b));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.down_proj.weight", "U32", "8,64,8", std.mem.sliceAsBytes(d_w));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.down_proj.scales", "BF16", "8,64,1", std.mem.sliceAsBytes(d_s));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.switch_mlp.down_proj.biases", "BF16", "8,64,1", std.mem.sliceAsBytes(d_b));
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.shared_expert.gate_proj.weight", "64,64", sh_g);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.shared_expert.up_proj.weight", "64,64", sh_u);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.shared_expert.down_proj.weight", "64,64", sh_d);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.mlp.shared_expert_gate.weight", "1,64", sh_gate);
-        try hdr.append(alloc, '}');
-
-        const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        var lb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &lb, hdr.items.len, .little);
-        _ = std.c.write(fd, &lb, 8);
-        _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
-        _ = std.c.write(fd, body.items.ptr, body.items.len);
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.input_layernorm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.post_attention_layernorm.weight", &.{H}, ones_h);
+        try sb.addBf16("model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.0.self_attn.v_proj.weight", &.{ NKV * HD, H }, wv);
+        try sb.addBf16("model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.0.mlp.gate.weight", &.{ E, H }, wrouter);
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.gate_proj.weight", "U32", &.{ E, I, H / 8 }, std.mem.sliceAsBytes(g_w));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.gate_proj.scales", "BF16", &.{ E, I, H / 64 }, std.mem.sliceAsBytes(g_s));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.gate_proj.biases", "BF16", &.{ E, I, H / 64 }, std.mem.sliceAsBytes(g_b));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.up_proj.weight", "U32", &.{ E, I, H / 8 }, std.mem.sliceAsBytes(u_w));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.up_proj.scales", "BF16", &.{ E, I, H / 64 }, std.mem.sliceAsBytes(u_s));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.up_proj.biases", "BF16", &.{ E, I, H / 64 }, std.mem.sliceAsBytes(u_b));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.down_proj.weight", "U32", &.{ E, H, I / 8 }, std.mem.sliceAsBytes(d_w));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.down_proj.scales", "BF16", &.{ E, H, I / 64 }, std.mem.sliceAsBytes(d_s));
+        try sb.addRaw("model.layers.0.mlp.switch_mlp.down_proj.biases", "BF16", &.{ E, H, I / 64 }, std.mem.sliceAsBytes(d_b));
+        try sb.addBf16("model.layers.0.mlp.shared_expert.gate_proj.weight", &.{ SI, H }, sh_g);
+        try sb.addBf16("model.layers.0.mlp.shared_expert.up_proj.weight", &.{ SI, H }, sh_u);
+        try sb.addBf16("model.layers.0.mlp.shared_expert.down_proj.weight", &.{ H, SI }, sh_d);
+        try sb.addBf16("model.layers.0.mlp.shared_expert_gate.weight", &.{ 1, H }, sh_gate);
+        try sb.writeToFile(st_path);
     }
 
     var rt = try MetalRuntime.init(0.70);
@@ -2200,24 +1905,24 @@ test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared 
     var h0: [H]f32 = undefined;
     @memcpy(&h0, emb[seq[0] * H ..][0..H]);
     var xn: [H]f32 = undefined;
-    cpuRmsNorm(&h0, ones_h, &xn, 1e-6, false);
+    tf.cpuRmsNorm(&h0, ones_h, &xn, 1e-6, false);
     var v0: [NKV * HD]f32 = undefined;
-    cpuMatvec(wv, &xn, &v0, NKV * HD, H);
+    tf.cpuMatvec(wv, &xn, &v0, NKV * HD, H);
     var attn0: [NH * HD]f32 = undefined;
     for (0..NH) |hh| @memcpy(attn0[hh * HD .. (hh + 1) * HD], &v0);
     var o0: [H]f32 = undefined;
-    cpuMatvec(wo, &attn0, &o0, H, NH * HD);
+    tf.cpuMatvec(wo, &attn0, &o0, H, NH * HD);
     for (0..H) |d| h0[d] += o0[d];
 
     var fn_in: [H]f32 = undefined;
-    cpuRmsNorm(&h0, ones_h, &fn_in, 1e-6, false);
+    tf.cpuRmsNorm(&h0, ones_h, &fn_in, 1e-6, false);
     var moe_out: [H]f32 = undefined;
     try cpuMoeFfnRef(&fn_in, wrouter, null, null, ex_g, ex_u, ex_d, sh_g, sh_u, sh_d, sh_gate, moe_cfg, false, &moe_out, alloc);
     for (0..H) |d| h0[d] += moe_out[d];
     var final_h: [H]f32 = undefined;
-    cpuRmsNorm(&h0, ones_h, &final_h, 1e-6, false);
+    tf.cpuRmsNorm(&h0, ones_h, &final_h, 1e-6, false);
     var cpu_l0: [V]f32 = undefined;
-    cpuMatvec(emb, &final_h, &cpu_l0, V, H);
+    tf.cpuMatvec(emb, &final_h, &cpu_l0, V, H);
 
     var cpu_best: u32 = 0;
     for (1..V) |v| if (cpu_l0[v] > cpu_l0[cpu_best]) {
@@ -2243,38 +1948,30 @@ test "DmlxGraphEngine declarative MoE handles fused gate_up_proj, topk_softmax+p
 
     var prng = std.Random.DefaultPrng.init(0x5160_1D26);
     const rng = prng.random();
-    const makeVec = struct {
-        fn run(a: std.mem.Allocator, r: std.Random, n: usize, scale: f32) ![]f32 {
-            const buf = try a.alloc(f32, n);
-            for (buf) |*v| v.* = (r.float(f32) - 0.5) * scale;
-            return buf;
-        }
-    }.run;
 
-    const emb = try makeVec(alloc, rng, V * H, 0.4);
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.4);
     defer alloc.free(emb);
     const zeros_h = try alloc.alloc(f32, H);
     defer alloc.free(zeros_h);
     @memset(zeros_h, 0.0);
-    const wq = try makeVec(alloc, rng, NH * HD * H, 0.2);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.2);
     defer alloc.free(wq);
-    const wk = try makeVec(alloc, rng, NKV * HD * H, 0.2);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wk);
-    const wv = try makeVec(alloc, rng, NKV * HD * H, 0.2);
+    const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wv);
-    const wo = try makeVec(alloc, rng, H * NH * HD, 0.2);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.2);
     defer alloc.free(wo);
-    const wr0 = try makeVec(alloc, rng, E * H, 0.6);
+    const wr0 = try tf.makeRandVec(alloc, rng, E * H, 0.6);
     defer alloc.free(wr0);
     const pscale0 = [_]f32{ 1.1, 0.9, 1.25, 0.85 };
-    const ex_g0 = try makeVec(alloc, rng, E * I * H, 0.2);
+    const ex_g0 = try tf.makeRandVec(alloc, rng, E * I * H, 0.2);
     defer alloc.free(ex_g0);
-    const ex_u0 = try makeVec(alloc, rng, E * I * H, 0.2);
+    const ex_u0 = try tf.makeRandVec(alloc, rng, E * I * H, 0.2);
     defer alloc.free(ex_u0);
-    const ex_d0 = try makeVec(alloc, rng, E * H * I, 0.2);
+    const ex_d0 = try tf.makeRandVec(alloc, rng, E * H * I, 0.2);
     defer alloc.free(ex_d0);
 
-    // Pack layer 0 experts as fused 3D `gate_up_proj[E, 2*I, H]` (Gemma-4-26B-A4B style)
     const fused_gu0 = try alloc.alloc(f32, E * 2 * I * H);
     defer alloc.free(fused_gu0);
     for (0..E) |e| {
@@ -2282,85 +1979,44 @@ test "DmlxGraphEngine declarative MoE handles fused gate_up_proj, topk_softmax+p
         @memcpy(fused_gu0[(2 * e + 1) * I * H ..][0 .. I * H], ex_u0[e * I * H ..][0 .. I * H]);
     }
 
-    // Layer 1: sigmoid_bias + e_score_correction_bias + route_scale=1.5.
-    // Bias intentionally flips top-2 from raw {0, 1} to {0, 2} with clean margin
-    // above BF16 ULP while keeping weights derived from unbiased sigmoid scores.
-    const wr1 = try makeVec(alloc, rng, E * H, 0.6);
+    const wr1 = try tf.makeRandVec(alloc, rng, E * H, 0.6);
     defer alloc.free(wr1);
     const rbias1 = [_]f32{ 0.3, -0.35, 0.25, 0.05 };
-    const ex_g1 = try makeVec(alloc, rng, E * I * H, 0.2);
+    const ex_g1 = try tf.makeRandVec(alloc, rng, E * I * H, 0.2);
     defer alloc.free(ex_g1);
-    const ex_u1 = try makeVec(alloc, rng, E * I * H, 0.2);
+    const ex_u1 = try tf.makeRandVec(alloc, rng, E * I * H, 0.2);
     defer alloc.free(ex_u1);
-    const ex_d1 = try makeVec(alloc, rng, E * H * I, 0.2);
+    const ex_d1 = try tf.makeRandVec(alloc, rng, E * H * I, 0.2);
     defer alloc.free(ex_d1);
 
     {
-        var hdr = std.ArrayList(u8).empty;
-        defer hdr.deinit(alloc);
-        var body = std.ArrayList(u8).empty;
-        defer body.deinit(alloc);
-        try hdr.append(alloc, '{');
-        var cnt: usize = 0;
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, zeros_h);
+        try sb.addF32("model.layers.0.input_layernorm.weight", &.{H}, zeros_h);
+        try sb.addF32("model.layers.0.post_attention_layernorm.weight", &.{H}, zeros_h);
+        try sb.addBf16("model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.0.self_attn.v_proj.weight", &.{ NKV * HD, H }, wv);
+        try sb.addBf16("model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.0.router.proj.weight", &.{ E, H }, wr0);
+        try sb.addF32("model.layers.0.router.per_expert_scale", &.{E}, &pscale0);
+        try sb.addBf16("model.layers.0.experts.gate_up_proj.weight", &.{ E, 2 * I, H }, fused_gu0);
+        try sb.addBf16("model.layers.0.experts.down_proj.weight", &.{ E, H, I }, ex_d0);
 
-        const addRaw = struct {
-            fn f(a: std.mem.Allocator, h: *std.ArrayList(u8), b: *std.ArrayList(u8), c: *usize, name: []const u8, dt: []const u8, shape_str: []const u8, raw: []const u8) !void {
-                if (c.* > 0) try h.append(a, ',');
-                c.* += 1;
-                const o0 = b.items.len;
-                try b.appendSlice(a, raw);
-                const o1 = b.items.len;
-                const js = try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{ name, dt, shape_str, o0, o1 });
-                defer a.free(js);
-                try h.appendSlice(a, js);
-            }
-        }.f;
-        const addBf16 = struct {
-            fn f(a: std.mem.Allocator, h: *std.ArrayList(u8), b: *std.ArrayList(u8), c: *usize, name: []const u8, shape_str: []const u8, vals: []const f32) !void {
-                const tmp = try a.alloc(u16, vals.len);
-                defer a.free(tmp);
-                for (vals, tmp) |v, *d| d.* = sf.f32ToBf16(v);
-                try addRaw(a, h, b, c, name, "BF16", shape_str, std.mem.sliceAsBytes(tmp));
-            }
-        }.f;
-
-        try addBf16(alloc, &hdr, &body, &cnt, "model.embed_tokens.weight", "24,64", emb);
-        try addRaw(alloc, &hdr, &body, &cnt, "model.norm.weight", "F32", "64", std.mem.sliceAsBytes(zeros_h));
-
-        // Layer 0: fused gate_up_proj + topk_softmax + per_expert_scale + GeGLU
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.input_layernorm.weight", "F32", "64", std.mem.sliceAsBytes(zeros_h));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.post_attention_layernorm.weight", "F32", "64", std.mem.sliceAsBytes(zeros_h));
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.q_proj.weight", "128,64", wq);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.k_proj.weight", "64,64", wk);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.v_proj.weight", "64,64", wv);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.self_attn.o_proj.weight", "64,128", wo);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.router.proj.weight", "4,64", wr0);
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.0.router.per_expert_scale", "F32", "4", std.mem.sliceAsBytes(&pscale0));
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.experts.gate_up_proj.weight", "4,96,64", fused_gu0);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.0.experts.down_proj.weight", "4,64,48", ex_d0);
-
-        // Layer 1: sigmoid_bias + e_score_correction_bias + SwiGLU
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.1.input_layernorm.weight", "F32", "64", std.mem.sliceAsBytes(zeros_h));
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.1.post_attention_layernorm.weight", "F32", "64", std.mem.sliceAsBytes(zeros_h));
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.self_attn.q_proj.weight", "128,64", wq);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.self_attn.k_proj.weight", "64,64", wk);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.self_attn.v_proj.weight", "64,64", wv);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.self_attn.o_proj.weight", "64,128", wo);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.mlp.gate.weight", "4,64", wr1);
-        try addRaw(alloc, &hdr, &body, &cnt, "model.layers.1.mlp.gate.e_score_correction_bias", "F32", "4", std.mem.sliceAsBytes(&rbias1));
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.mlp.switch_mlp.gate_proj.weight", "4,48,64", ex_g1);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.mlp.switch_mlp.up_proj.weight", "4,48,64", ex_u1);
-        try addBf16(alloc, &hdr, &body, &cnt, "model.layers.1.mlp.switch_mlp.down_proj.weight", "4,64,48", ex_d1);
-        try hdr.append(alloc, '}');
-
-        const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        var lb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &lb, hdr.items.len, .little);
-        _ = std.c.write(fd, &lb, 8);
-        _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
-        _ = std.c.write(fd, body.items.ptr, body.items.len);
+        try sb.addF32("model.layers.1.input_layernorm.weight", &.{H}, zeros_h);
+        try sb.addF32("model.layers.1.post_attention_layernorm.weight", &.{H}, zeros_h);
+        try sb.addBf16("model.layers.1.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.1.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.1.self_attn.v_proj.weight", &.{ NKV * HD, H }, wv);
+        try sb.addBf16("model.layers.1.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.1.mlp.gate.weight", &.{ E, H }, wr1);
+        try sb.addF32("model.layers.1.mlp.gate.e_score_correction_bias", &.{E}, &rbias1);
+        try sb.addBf16("model.layers.1.mlp.switch_mlp.gate_proj.weight", &.{ E, I, H }, ex_g1);
+        try sb.addBf16("model.layers.1.mlp.switch_mlp.up_proj.weight", &.{ E, I, H }, ex_u1);
+        try sb.addBf16("model.layers.1.mlp.switch_mlp.down_proj.weight", &.{ E, H, I }, ex_d1);
+        try sb.writeToFile(st_path);
     }
 
     var rt = try MetalRuntime.init(0.70);
@@ -2432,26 +2088,26 @@ test "DmlxGraphEngine declarative MoE handles fused gate_up_proj, topk_softmax+p
 
     for (0..2) |li| {
         var xn: [H]f32 = undefined;
-        cpuRmsNorm(&h0, zeros_h, &xn, 1e-6, true);
+        tf.cpuRmsNorm(&h0, zeros_h, &xn, 1e-6, true);
         var v0: [NKV * HD]f32 = undefined;
-        cpuMatvec(wv, &xn, &v0, NKV * HD, H);
+        tf.cpuMatvec(wv, &xn, &v0, NKV * HD, H);
         var attn0: [NH * HD]f32 = undefined;
         for (0..NH) |hh| @memcpy(attn0[hh * HD .. (hh + 1) * HD], &v0);
         var o0: [H]f32 = undefined;
-        cpuMatvec(wo, &attn0, &o0, H, NH * HD);
+        tf.cpuMatvec(wo, &attn0, &o0, H, NH * HD);
         for (0..H) |d| h0[d] += o0[d];
 
         var fn_in: [H]f32 = undefined;
-        cpuRmsNorm(&h0, zeros_h, &fn_in, 1e-6, true);
+        tf.cpuRmsNorm(&h0, zeros_h, &fn_in, 1e-6, true);
         var mout: [H]f32 = undefined;
         try cpuMoeFfnRef(&fn_in, layer_wr[li], layer_rb[li], layer_ps[li], layer_eg[li], layer_eu[li], layer_ed[li], null, null, null, null, layer_moe[li], layer_geglu[li], &mout, alloc);
         for (0..H) |d| h0[d] += mout[d];
     }
 
     var final_h: [H]f32 = undefined;
-    cpuRmsNorm(&h0, zeros_h, &final_h, 1e-6, true);
+    tf.cpuRmsNorm(&h0, zeros_h, &final_h, 1e-6, true);
     var cpu_l0: [V]f32 = undefined;
-    cpuMatvec(emb, &final_h, &cpu_l0, V, H);
+    tf.cpuMatvec(emb, &final_h, &cpu_l0, V, H);
 
     var cpu_best: u32 = 0;
     for (1..V) |v| if (cpu_l0[v] > cpu_l0[cpu_best]) {

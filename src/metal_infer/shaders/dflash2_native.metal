@@ -115,7 +115,6 @@ DF2_INST_QMM(df2_qmm_q4_wk9_f32,      9, float,      false, false);
 DF2_INST_QMM(df2_qmm_q4_wk8_m16,      8, bfloat16_t, false, true);
 DF2_INST_QMM(df2_qmm_q4_wk9_m16,      9, bfloat16_t, false, true);
 DF2_INST_QMM(df2_qmm_q4_wk16_m16,    16, bfloat16_t, false, true);
-DF2_INST_QMM(df2_qmm_q4_wk8_m16_f32,  8, float,      false, true);
 
 // Compile-time-K specializations for large Muse DFlash2 shapes (avoids runtime-K register pressure).
 DF2_INST_QMM_K(df2_qmm_k6656,         8, bfloat16_t, false, 6656);
@@ -295,105 +294,67 @@ DF2_INST_SWIGLU(df2_swiglu_q8_wk8_m16, 8, true,  true);
 // ============================================================
 // 3. Two-Tap Grouped Dynamic Causal Conv (prepare + finish_add)
 // ============================================================
-kernel void df2_conv_prepare(
-    const device bfloat16_t* x    [[buffer(0)]], // [S*L, H]
-    const device bfloat16_t* dyn  [[buffer(1)]], // [S*L, 2*KS*G]
-    const device bfloat16_t* base [[buffer(2)]], // [2, KS, H]
-    device bfloat16_t* out        [[buffer(3)]], // [S*L, H]
-    constant uint* params         [[buffer(4)]], // [L, H, KS, GS, G]
-    uint3 gid                     [[thread_position_in_grid]]
-) {
-    const uint h = gid.x;
-    const uint t = gid.y;
-    const uint slot = gid.z;
-    const uint L = params[0];
-    const uint H = params[1];
-    const uint KS = params[2];
-    const uint GS = params[3];
-    const uint G = params[4] & 0xFFFFu;
-    const uint out_is_f16 = (params[4] >> 16u) & 1u;
-    const uint in_is_f16 = (params[4] >> 17u) & 1u;
-    if (h >= H || t >= L) return;
-    const uint g = h / GS;
-    const uint row_off = slot * L;
-    const uint dyn_base = (row_off + t) * (2u * KS * G); // SET_IDX = 0
+static inline float df2_conv_tap_acc(
+    const device bfloat16_t* x, const device bfloat16_t* dyn, const device bfloat16_t* base,
+    uint row_off, uint t, uint h, uint H, uint KS, uint g, uint G, uint dyn_base, uint base_off, bool in_is_f16)
+{
     float acc = 0.0f;
-    for (uint o = 0; o < KS; ++o) {
+    for (uint o = 0u; o < KS; ++o) {
         if (t >= o) {
-            bfloat16_t bv = base[o * H + h];
-            bfloat16_t dv = dyn[dyn_base + o * G + g];
-            const float xv = (in_is_f16 != 0u)
+            const float xv = in_is_f16
                 ? float(((const device half*)x)[(row_off + t - o) * H + h])
                 : float(x[(row_off + t - o) * H + h]);
-            bfloat16_t kv = bfloat16_t(float(bv) + float(dv));
+            const bfloat16_t kv = bfloat16_t(float(base[base_off + o * H]) + float(dyn[dyn_base + o * G + g]));
             acc += float(bfloat16_t(float(kv) * xv));
         }
     }
-    if (out_is_f16 != 0u) {
-        ((device half*)out)[(row_off + t) * H + h] = half(acc);
-    } else {
-        out[(row_off + t) * H + h] = bfloat16_t(acc);
-    }
+    return acc;
+}
+
+kernel void df2_conv_prepare(
+    const device bfloat16_t* x [[buffer(0)]], const device bfloat16_t* dyn [[buffer(1)]],
+    const device bfloat16_t* base [[buffer(2)]], device bfloat16_t* out [[buffer(3)]],
+    constant uint* params [[buffer(4)]], uint3 gid [[thread_position_in_grid]])
+{
+    const uint h = gid.x, t = gid.y, slot = gid.z;
+    const uint L = params[0], H = params[1], KS = params[2], GS = params[3];
+    const uint G = params[4] & 0xFFFFu;
+    const bool out_is_f16 = ((params[4] >> 16u) & 1u) != 0u;
+    const bool in_is_f16 = ((params[4] >> 17u) & 1u) != 0u;
+    if (h >= H || t >= L) return;
+    const uint row_off = slot * L;
+    const float acc = df2_conv_tap_acc(x, dyn, base, row_off, t, h, H, KS, h / GS, G, (row_off + t) * (2u * KS * G), h, in_is_f16);
+    if (out_is_f16) ((device half*)out)[(row_off + t) * H + h] = half(acc);
+    else out[(row_off + t) * H + h] = bfloat16_t(acc);
 }
 
 kernel void df2_conv_finish_add(
-    const device bfloat16_t* x    [[buffer(0)]], // [S*L, H]
-    const device bfloat16_t* dyn  [[buffer(1)]], // [S*L, 2*KS*G]
-    const device bfloat16_t* base [[buffer(2)]], // [2, KS, H]
-    device bfloat16_t* res        [[buffer(3)]], // [S*L, H] in-place residual add
-    constant uint* params         [[buffer(4)]], // [L, H, KS, GS, G]
-    uint3 gid                     [[thread_position_in_grid]]
-) {
-    const uint h = gid.x;
-    const uint t = gid.y;
-    const uint slot = gid.z;
-    const uint L = params[0];
-    const uint H = params[1];
-    const uint KS = params[2];
-    const uint GS = params[3];
-    const uint G = params[4];
+    const device bfloat16_t* x [[buffer(0)]], const device bfloat16_t* dyn [[buffer(1)]],
+    const device bfloat16_t* base [[buffer(2)]], device bfloat16_t* res [[buffer(3)]],
+    constant uint* params [[buffer(4)]], uint3 gid [[thread_position_in_grid]])
+{
+    const uint h = gid.x, t = gid.y, slot = gid.z;
+    const uint L = params[0], H = params[1], KS = params[2], GS = params[3], G = params[4];
     if (h >= H || t >= L) return;
-    const uint g = h / GS;
     const uint row_off = slot * L;
-    const uint dyn_base = (row_off + t) * (2u * KS * G) + KS * G; // SET_IDX = 1
-    const uint base_off = KS * H + h;
-    float acc = 0.0f;
-    for (uint o = 0; o < KS; ++o) {
-        if (t >= o) {
-            bfloat16_t bv = base[base_off + o * H];
-            bfloat16_t dv = dyn[dyn_base + o * G + g];
-            bfloat16_t xv = x[(row_off + t - o) * H + h];
-            bfloat16_t kv = bfloat16_t(float(bv) + float(dv));
-            acc += float(bfloat16_t(float(kv) * float(xv)));
-        }
-    }
+    const float acc = df2_conv_tap_acc(x, dyn, base, row_off, t, h, H, KS, h / GS, G, (row_off + t) * (2u * KS * G) + KS * G, KS * H + h, false);
     const uint idx = (row_off + t) * H + h;
     res[idx] = bfloat16_t(float(res[idx]) + float(bfloat16_t(acc)));
 }
 
 // Fused conv_finish_add + RMSNorm (Grid: (1, L, slots), TG: (1024, 1, 1)).
-// Eliminates 10 full GPU barriers & buf_h DRAM round-trips per 5-layer DFlash2 draft.
 kernel void df2_conv_finish_add_rmsnorm(
-    const device bfloat16_t* x    [[buffer(0)]], // [S*L, H]
-    const device bfloat16_t* dyn  [[buffer(1)]], // [S*L, 2*KS*G]
-    const device bfloat16_t* base [[buffer(2)]], // [2, KS, H]
-    device bfloat16_t* res        [[buffer(3)]], // [S*L, H] in-place residual add
-    const device float* w         [[buffer(4)]], // [H] rmsnorm weight
-    device bfloat16_t* normed     [[buffer(5)]], // [S*(L-row_skip), H]
-    constant uint* params         [[buffer(6)]], // [L, H, KS, GS, G, eps_bits, row_skip]
-    uint tid                      [[thread_index_in_threadgroup]],
-    uint3 tgid                    [[threadgroup_position_in_grid]]
-) {
-    const uint t = tgid.y;
-    const uint slot = tgid.z;
-    const uint L = params[0];
-    const uint H = params[1];
-    const uint KS = params[2];
-    const uint GS = params[3];
-    const uint G = params[4];
+    const device bfloat16_t* x [[buffer(0)]], const device bfloat16_t* dyn [[buffer(1)]],
+    const device bfloat16_t* base [[buffer(2)]], device bfloat16_t* res [[buffer(3)]],
+    const device float* w [[buffer(4)]], device bfloat16_t* normed [[buffer(5)]],
+    constant uint* params [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint t = tgid.y, slot = tgid.z;
+    const uint L = params[0], H = params[1], KS = params[2], GS = params[3], G = params[4];
     const float eps = as_type<float>(params[5]);
     const uint row_skip = params[6] & 0xFFFFu;
-    const uint out_is_f16 = (params[6] >> 16u) & 1u;
+    const bool out_is_f16 = ((params[6] >> 16u) & 1u) != 0u;
     if (t >= L) return;
 
     const uint row_off = slot * L;
@@ -402,165 +363,113 @@ kernel void df2_conv_finish_add_rmsnorm(
     float local = 0.0f;
     uint k = 0;
     for (uint h = tid; h < H; h += 1024u) {
-        const uint g = h / GS;
-        const uint base_off = KS * H + h;
-        float acc = 0.0f;
-        for (uint o = 0; o < KS; ++o) {
-            if (t >= o) {
-                bfloat16_t bv = base[base_off + o * H];
-                bfloat16_t dv = dyn[dyn_base + o * G + g];
-                bfloat16_t xv = x[(row_off + t - o) * H + h];
-                bfloat16_t kv = bfloat16_t(float(bv) + float(dv));
-                acc += float(bfloat16_t(float(kv) * float(xv)));
-            }
-        }
+        const float acc = df2_conv_tap_acc(x, dyn, base, row_off, t, h, H, KS, h / GS, G, dyn_base, KS * H + h, false);
         const uint idx = (row_off + t) * H + h;
-        bfloat16_t nv = bfloat16_t(float(res[idx]) + float(bfloat16_t(acc)));
+        const bfloat16_t nv = bfloat16_t(float(res[idx]) + float(bfloat16_t(acc)));
         res[idx] = nv;
-        float fv = float(nv);
+        const float fv = float(nv);
         vals[k++] = fv;
         local += fv * fv;
     }
     if (t < row_skip) return;
 
-    local = simd_sum(local);
-    threadgroup float red[32];
-    const uint lane = tid & 31u;
-    const uint wid = tid >> 5u;
-    if (lane == 0u) red[wid] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (wid == 0u) {
-        float s2 = red[lane];
-        s2 = simd_sum(s2);
-        if (lane == 0u) red[0] = s2;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(red[0] / float(H) + eps);
+    threadgroup float red[33];
+    const float inv = rsqrt(dmlx_tg_sum(local, red, tid & 31u, tid >> 5u, 32u) / float(H) + eps);
     const ulong out_row = ulong(slot * (L - row_skip) + (t - row_skip));
-    if (out_is_f16 != 0u) {
+    k = 0;
+    if (out_is_f16) {
         device half* ndh = ((device half*)normed) + out_row * ulong(H);
-        k = 0;
-        for (uint h = tid; h < H; h += 1024u) {
-            ndh[h] = half((vals[k++] * inv) * w[h]);
-        }
+        for (uint h = tid; h < H; h += 1024u) ndh[h] = half((vals[k++] * inv) * w[h]);
     } else {
         device bfloat16_t* nd = normed + out_row * ulong(H);
-        k = 0;
-        for (uint h = tid; h < H; h += 1024u) {
-            nd[h] = bfloat16_t((vals[k++] * inv) * w[h]);
-        }
+        for (uint h = tid; h < H; h += 1024u) nd[h] = bfloat16_t((vals[k++] * inv) * w[h]);
     }
 }
 
-
-
 // Per-head RMSNorm + NeoX RoPE + Zero-Copy Ring SDPA (templated over HD = 128 or 256).
-
 template <uint HD>
-kernel void df2_observe_kv_write_tpl(
-    const device bfloat16_t* kc [[buffer(0)]],
-    const device bfloat16_t* vc [[buffer(1)]],
-    const device float* k_norm  [[buffer(2)]],
-    device bfloat16_t* ring_k   [[buffer(3)]],
-    device bfloat16_t* ring_v   [[buffer(4)]],
-    constant uint* params       [[buffer(5)]],
-    uint d                      [[thread_index_in_threadgroup]],
-    uint2 tgid                  [[threadgroup_position_in_grid]]
-) {
+static inline float df2_head_norm_rope(
+    float val, float nw, uint abs_pos, float eps, float theta, uint d,
+    threadgroup float* red, threadgroup float* s_norm)
+{
     constexpr uint NSG = HD / 32u;
     constexpr uint HALF_HD = HD / 2u;
-    const uint h = tgid.x;
-    const uint t = tgid.y;
-    const uint nkv = params[0];
-    const uint fed_start = params[1];
-    const uint ring_slots = params[2];
-    const uint capacity = params[3];
-    const float eps = as_type<float>(params[4]);
-    const float theta = as_type<float>(params[5]);
-    const uint write_start = params[6];
-
-    const uint in_idx = (t * nkv + h) * HD + d;
-    const float kv = float(kc[in_idx]);
-    float ss = simd_sum(kv * kv);
-    threadgroup float red[NSG];
+    const float ss = simd_sum(val * val);
     if ((d & 31u) == 0u) red[d >> 5u] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total_ss = 0.0f;
     #pragma unroll
     for (uint s = 0u; s < NSG; ++s) total_ss += red[s];
-    const float inv = rsqrt(total_ss / float(HD) + eps);
-
-    threadgroup float s_norm[HD];
-    s_norm[d] = (kv * inv) * k_norm[d];
+    s_norm[d] = (val * rsqrt(total_ss / float(HD) + eps)) * nw;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint abs_pos = fed_start + t;
-    const uint slot = (write_start + t) % ring_slots;
     const uint half_d = d & (HALF_HD - 1u);
-    const float inv_freq = precise::pow(theta, -float(2u * half_d) / float(HD));
-    const float ang = float(abs_pos) * inv_freq;
-    const float cs = precise::cos(ang);
-    const float sn = precise::sin(ang);
-    const float x0 = s_norm[half_d];
-    const float x1 = s_norm[half_d + HALF_HD];
-    const float out_k = (d < HALF_HD) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    const float ang = float(abs_pos) * precise::pow(theta, -float(2u * half_d) / float(HD));
+    const float cs = precise::cos(ang), sn = precise::sin(ang);
+    const float x0 = s_norm[half_d], x1 = s_norm[half_d + HALF_HD];
+    return (d < HALF_HD) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+}
 
-    const ulong out_idx = (ulong(h) * ulong(capacity) + ulong(slot)) * ulong(HD) + ulong(d);
+template <uint HD>
+kernel void df2_observe_kv_write_tpl(
+    const device bfloat16_t* kc [[buffer(0)]], const device bfloat16_t* vc [[buffer(1)]],
+    const device float* k_norm [[buffer(2)]], device bfloat16_t* ring_k [[buffer(3)]],
+    device bfloat16_t* ring_v [[buffer(4)]], constant uint* params [[buffer(5)]],
+    uint d [[thread_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]])
+{
+    const uint h = tgid.x, t = tgid.y;
+    const uint nkv = params[0], fed_start = params[1], ring_slots = params[2], capacity = params[3];
+    const float eps = as_type<float>(params[4]), theta = as_type<float>(params[5]);
+    const uint in_idx = (t * nkv + h) * HD + d;
+    threadgroup float red[HD / 32u], s_norm[HD];
+    const float out_k = df2_head_norm_rope<HD>(float(kc[in_idx]), k_norm[d], fed_start + t, eps, theta, d, red, s_norm);
+    const ulong out_idx = (ulong(h) * ulong(capacity) + ulong((params[6] + t) % ring_slots)) * ulong(HD) + ulong(d);
     ring_k[out_idx] = bfloat16_t(out_k);
     ring_v[out_idx] = vc[in_idx];
 }
 
 template <uint HD>
 kernel void df2_qk_norm_rope_fused_tpl(
-    device bfloat16_t* q_buf     [[buffer(0)]],
-    device bfloat16_t* k_buf     [[buffer(1)]],
-    const device float* q_norm_w [[buffer(2)]],
-    const device float* k_norm_w [[buffer(3)]],
-    constant uint* params        [[buffer(4)]],
-    uint d                       [[thread_index_in_threadgroup]],
-    uint3 tgid                   [[threadgroup_position_in_grid]]
-) {
-    constexpr uint NSG = HD / 32u;
-    constexpr uint HALF_HD = HD / 2u;
-    const uint nh = params[0];
-    const uint nkv = params[1];
-    const uint L = params[2];
+    device bfloat16_t* q_buf [[buffer(0)]], device bfloat16_t* k_buf [[buffer(1)]],
+    const device float* q_norm_w [[buffer(2)]], const device float* k_norm_w [[buffer(3)]],
+    constant uint* params [[buffer(4)]], uint d [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint nh = params[0], nkv = params[1], L = params[2];
     const uint q_off = (tgid.z == 0u) ? params[3] : params[4];
-    const float eps = as_type<float>(params[5]);
-    const float theta = as_type<float>(params[6]);
-
+    const float eps = as_type<float>(params[5]), theta = as_type<float>(params[6]);
     const bool is_q = (tgid.x < nh);
-    const uint h = is_q ? tgid.x : (tgid.x - nh);
-    const uint n_heads = is_q ? nh : nkv;
-    const uint t = tgid.y;
-    const uint row = tgid.z * L + t;
+    const uint h = is_q ? tgid.x : (tgid.x - nh), n_heads = is_q ? nh : nkv, t = tgid.y;
     device bfloat16_t* buf = is_q ? q_buf : k_buf;
-    const device float* norm_w = is_q ? q_norm_w : k_norm_w;
-
-    const uint idx = (row * n_heads + h) * HD + d;
-    const float v = float(buf[idx]);
-    float ss = simd_sum(v * v);
-    threadgroup float red[NSG];
-    if ((d & 31u) == 0u) red[d >> 5u] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float total_ss = 0.0f;
-    #pragma unroll
-    for (uint s = 0u; s < NSG; ++s) total_ss += red[s];
-    const float inv = rsqrt(total_ss / float(HD) + eps);
-
-    threadgroup float s_norm[HD];
-    s_norm[d] = (v * inv) * norm_w[d];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint half_d = d & (HALF_HD - 1u);
-    const float inv_freq = precise::pow(theta, -float(2u * half_d) / float(HD));
-    const float ang = float(q_off + t) * inv_freq;
-    const float cs = precise::cos(ang);
-    const float sn = precise::sin(ang);
-    const float x0 = s_norm[half_d];
-    const float x1 = s_norm[half_d + HALF_HD];
-    const float rot = (d < HALF_HD) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    const uint idx = ((tgid.z * L + t) * n_heads + h) * HD + d;
+    threadgroup float red[HD / 32u], s_norm[HD];
+    const float rot = df2_head_norm_rope<HD>(float(buf[idx]), (is_q ? q_norm_w : k_norm_w)[d], q_off + t, eps, theta, d, red, s_norm);
     buf[idx] = bfloat16_t(rot);
+}
+
+template <int T_PER_ROW, int E_PER_T, int PS>
+static inline void df2_sdpa_softmax_update(
+    const thread float* sv, float rmax, uint q_local, uint ltid, int r, int cp,
+    threadgroup float* st_m, threadgroup float* st_l, threadgroup float* st_a, threadgroup bfloat16_t* P
+) {
+    for (int off = 1; off < T_PER_ROW; off <<= 1) rmax = max(rmax, simd_shuffle_xor(rmax, ushort(off)));
+    const uint mr = q_local * 8u + uint(r);
+    const float m_old = st_m[mr];
+    const float m_new = max(m_old, rmax);
+    float rsum = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < E_PER_T; ++e) {
+        const float p = (m_new == -INFINITY) ? 0.0f : exp(sv[e] - m_new);
+        rsum += p;
+        P[mr * uint(PS) + uint(cp + e)] = bfloat16_t(p);
+    }
+    for (int off = 1; off < T_PER_ROW; off <<= 1) rsum += simd_shuffle_xor(rsum, ushort(off));
+    if ((ltid % uint(T_PER_ROW)) == 0u) {
+        const float alpha = (m_new == -INFINITY) ? 1.0f : exp(m_old - m_new);
+        st_a[mr] = alpha;
+        st_l[mr] = st_l[mr] * alpha + rsum;
+        st_m[mr] = m_new;
+    }
 }
 
 template <uint HD>
@@ -676,23 +585,7 @@ kernel void df2_ring_sdpa_partial_tpl(
                     rmax = max(rmax, sv[e]);
                 }
             }
-            for (int off = 1; off < T_PER_ROW; off <<= 1) rmax = max(rmax, simd_shuffle_xor(rmax, ushort(off)));
-            float m_old = st_m[q_local * 8 + r];
-            float m_new = max(m_old, rmax);
-            float rsum = 0.0f;
-            #pragma unroll
-            for (int e = 0; e < E_PER_T; ++e) {
-                float p = (m_new == -INFINITY) ? 0.0f : exp(sv[e] - m_new);
-                rsum += p;
-                P[(q_local * 8 + r) * PS + cp + e] = bfloat16_t(p);
-            }
-            for (int off = 1; off < T_PER_ROW; off <<= 1) rsum += simd_shuffle_xor(rsum, ushort(off));
-            if ((ltid % T_PER_ROW) == 0) {
-                float alpha = (m_new == -INFINITY) ? 1.0f : exp(m_old - m_new);
-                st_a[q_local * 8 + r] = alpha;
-                st_l[q_local * 8 + r] = st_l[q_local * 8 + r] * alpha + rsum;
-                st_m[q_local * 8 + r] = m_new;
-            }
+            df2_sdpa_softmax_update<T_PER_ROW, E_PER_T, PS>(sv, rmax, uint(q_local), uint(ltid), r, cp, st_m, st_l, st_a, P);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float alpha = st_a[q_local * 8 + fm];
@@ -751,23 +644,7 @@ kernel void df2_ring_sdpa_partial_tpl(
                     sv[e] = ok ? (val * scale) : -INFINITY;
                     rmax = max(rmax, sv[e]);
                 }
-                for (int off = 1; off < T_PER_ROW; off <<= 1) rmax = max(rmax, simd_shuffle_xor(rmax, ushort(off)));
-                float m_old = st_m[q_local * 8 + r];
-                float m_new = max(m_old, rmax);
-                float rsum = 0.0f;
-                #pragma unroll
-                for (int e = 0; e < E_PER_T; ++e) {
-                    float p = (m_new == -INFINITY) ? 0.0f : exp(sv[e] - m_new);
-                    rsum += p;
-                    P[(q_local * 8 + r) * PS + cp + e] = bfloat16_t(p);
-                }
-                for (int off = 1; off < T_PER_ROW; off <<= 1) rsum += simd_shuffle_xor(rsum, ushort(off));
-                if ((ltid % T_PER_ROW) == 0) {
-                    float alpha = (m_new == -INFINITY) ? 1.0f : exp(m_old - m_new);
-                    st_a[q_local * 8 + r] = alpha;
-                    st_l[q_local * 8 + r] = st_l[q_local * 8 + r] * alpha + rsum;
-                    st_m[q_local * 8 + r] = m_new;
-                }
+                df2_sdpa_softmax_update<T_PER_ROW, E_PER_T, PS>(sv, rmax, uint(q_local), uint(ltid), r, cp, st_m, st_l, st_a, P);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float alpha = st_a[q_local * 8 + fm];
@@ -1046,17 +923,8 @@ kernel void dspine_add_residual(
         float4 sq = fv * fv;
         ss += (sq.x + sq.y) + (sq.z + sq.w);
     }
-    ss = simd_sum(ss);
     threadgroup float sh[8];
-    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
-        s2 = simd_sum(s2);
-        if (tid == 0u) sh[0] = rsqrt(s2 / float(H) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = sh[0];
+    const float inv = dmlx_tg_rmsnorm_inv256(ss, 1.0f / float(H), eps, sh, tid);
     k = 0;
     for (uint i = tid; i < H4; i += 256u) {
         out4[i] = vec<bfloat16_t, 4>((vals[k++] * inv) * nw4[i]);
@@ -1161,17 +1029,8 @@ kernel void dspine_prep_read(
         float4 sq = fv * fv;
         ss += (sq.x + sq.y) + (sq.z + sq.w);
     }
-    ss = simd_sum(ss);
     threadgroup float sh[8];
-    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
-        s2 = simd_sum(s2);
-        if (tid == 0u) sh[0] = sqrt(max(s2 / float(H), 1.17549435e-38f));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float r = sh[0];
+    const float r = sqrt(max(dmlx_tg_sum256(ss, sh, tid) / float(H), 1.17549435e-38f));
     if (tid == 0u) rms_out[tgid] = r;
     const float inv = 1.0f / (r + 1e-6f);
     k = 0;
@@ -1204,17 +1063,8 @@ kernel void dspine_norm_codes(
         float fv = float(proj_in[base + i]);
         ss += fv * fv;
     }
-    ss = simd_sum(ss);
     threadgroup float sh[8];
-    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
-        s2 = simd_sum(s2);
-        if (tid == 0u) sh[0] = sqrt(float(C)) / (sqrt(s2) + 1e-6f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float sc = sh[0];
+    const float sc = sqrt(float(C)) / (sqrt(dmlx_tg_sum256(ss, sh, tid)) + 1e-6f);
     for (uint i = tid; i < C; i += 256u) {
         codes_out[base + i] = bfloat16_t(float(proj_in[base + i]) * sc);
     }
@@ -1272,17 +1122,8 @@ kernel void dspine_feat_finish(
         float4 sq = v * v;
         ss += (sq.x + sq.y) + (sq.z + sq.w);
     }
-    ss = simd_sum(ss);
     threadgroup float sh[8];
-    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
-        s2 = simd_sum(s2);
-        if (tid == 0u) sh[0] = rsqrt(s2 / float(H) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = sh[0];
+    const float inv = dmlx_tg_rmsnorm_inv256(ss, 1.0f / float(H), eps, sh, tid);
     k = 0;
     for (uint i = tid; i < H4; i += 256u) {
         on4[i] = vec<bfloat16_t, 4>((vals[k++] * inv) * nw4[i]);
@@ -1358,17 +1199,8 @@ kernel void dspine_table_norm(
         float4 sq = v * v;
         ss += (sq.x + sq.y) + (sq.z + sq.w);
     }
-    ss = simd_sum(ss);
     threadgroup float sh[8];
-    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
-        s2 = simd_sum(s2);
-        if (tid == 0u) sh[0] = rsqrt(s2 / float(H) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = sh[0];
+    const float inv = dmlx_tg_rmsnorm_inv256(ss, 1.0f / float(H), eps, sh, tid);
     k = 0;
     for (uint i = tid; i < H4; i += 256u) {
         out4[i] = vec<bfloat16_t, 4>((vals[k++] * inv) * nw4[i]);

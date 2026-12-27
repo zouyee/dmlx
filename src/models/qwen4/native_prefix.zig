@@ -16,6 +16,7 @@ const ple_mod = @import("ple.zig");
 const df2_mod = @import("../common/native_dflash2.zig");
 const ds2_mod = @import("native_dspine2.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
+const l2_codec = @import("../common/prefix_l2_codec.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const shim = @import("../../metal_infer/metal_shim.zig");
@@ -97,52 +98,6 @@ pub const NativePrefixSnap = struct {
     }
 };
 
-const BlobWriter = struct {
-    allocator: std.mem.Allocator,
-    buf: std.ArrayListUnmanaged(u8) = .empty,
-
-    fn deinit(self: *BlobWriter) void {
-        self.buf.deinit(self.allocator);
-    }
-
-    fn writeBytes(self: *BlobWriter, bytes: []const u8) !void {
-        try self.buf.appendSlice(self.allocator, bytes);
-    }
-
-    fn writePod(self: *BlobWriter, comptime T: type, val: T) !void {
-        try self.writeBytes(std.mem.asBytes(&val));
-    }
-
-    fn writeLenSlice(self: *BlobWriter, bytes: []const u8) !void {
-        try self.writePod(u32, @intCast(bytes.len));
-        if (bytes.len > 0) try self.writeBytes(bytes);
-    }
-};
-
-const BlobReader = struct {
-    data: []const u8,
-    pos: usize = 0,
-
-    fn readBytes(self: *BlobReader, n: usize) ![]const u8 {
-        if (self.pos + n > self.data.len) return error.CorruptL2Prefix;
-        const slice = self.data[self.pos .. self.pos + n];
-        self.pos += n;
-        return slice;
-    }
-
-    fn readPod(self: *BlobReader, comptime T: type) !T {
-        const bytes = try self.readBytes(@sizeOf(T));
-        var val: T = undefined;
-        @memcpy(std.mem.asBytes(&val), bytes);
-        return val;
-    }
-
-    fn readLenSlice(self: *BlobReader) ![]const u8 {
-        const n = try self.readPod(u32);
-        return self.readBytes(n);
-    }
-};
-
 pub const RestoredPrefixHit = struct {
     matched_tokens: usize,
     first_token_id: u32 = 0,
@@ -152,21 +107,13 @@ pub const RestoredPrefixHit = struct {
     from_l2: bool = false,
 };
 
-const L2SavedEntry = struct {
-    key_hash: u64 = 0,
-    has_first_tok: bool = false,
-    has_hidden: bool = false,
-    valid: bool = false,
-};
-
 pub const NativePrefixStore = struct {
     allocator: std.mem.Allocator,
     cache: prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS),
     l2: ?nvme_mod.L2PrefixStore = null,
     model_tag: ?[]u8 = null,
     model_hash: u64 = 0,
-    l2_saved: [16]L2SavedEntry = .{L2SavedEntry{}} ** 16,
-    l2_saved_next: usize = 0,
+    l2_saved: l2_codec.L2SavedRing = .{},
 
     pub fn init(allocator: std.mem.Allocator) NativePrefixStore {
         return initWithModel(allocator, "qwen4");
@@ -214,16 +161,10 @@ pub const NativePrefixStore = struct {
         const key_hash = nvme_mod.hashTokensAndModel(tag, 8, tokens);
         const want_ft = (first_token_id != null);
         const want_lh = (last_hidden_bf16 != null);
-        for (&self.l2_saved) |*ent| {
-            if (ent.valid and ent.key_hash == key_hash and
-                (!want_ft or ent.has_first_tok) and (!want_lh or ent.has_hidden))
-            {
-                return;
-            }
-        }
+        if (self.l2_saved.contains(key_hash, tokens.len, want_ft, want_lh)) return;
         qwen4_nv.qwen4_native_sync(eng);
 
-        var w = BlobWriter{ .allocator = self.allocator };
+        var w = l2_codec.BlobWriter{ .allocator = self.allocator };
         defer w.deinit();
 
         try w.writePod(u32, L2_EXTRA_MAGIC);
@@ -284,12 +225,7 @@ pub const NativePrefixStore = struct {
         if (df2) |d| {
             var ring = try d.captureRing(self.allocator, 0);
             defer ring.deinit(self.allocator);
-            try w.writePod(i64, ring.ring_fed);
-            try w.writePod(i32, ring.ring_write);
-            for (0..5) |ri| {
-                try w.writeLenSlice(ring.ring_k[ri]);
-                try w.writeLenSlice(ring.ring_v[ri]);
-            }
+            try w.writeRingSnapshot(&ring);
         }
         if (ds2) |d| {
             try w.writeBytes(std.mem.asBytes(&d.slot0));
@@ -297,24 +233,7 @@ pub const NativePrefixStore = struct {
 
         try pkv.saveToL2Prefix(l2, key_hash, self.model_hash, tokens, first_token_id, w.buf.items);
         l2.pruneOldest(L2_MAX_ENTRIES);
-        var updated = false;
-        for (&self.l2_saved) |*ent| {
-            if (ent.valid and ent.key_hash == key_hash) {
-                ent.has_first_tok = ent.has_first_tok or want_ft;
-                ent.has_hidden = ent.has_hidden or want_lh;
-                updated = true;
-                break;
-            }
-        }
-        if (!updated) {
-            self.l2_saved[self.l2_saved_next] = .{
-                .key_hash = key_hash,
-                .has_first_tok = want_ft,
-                .has_hidden = want_lh,
-                .valid = true,
-            };
-            self.l2_saved_next = (self.l2_saved_next + 1) % self.l2_saved.len;
-        }
+        self.l2_saved.record(key_hash, tokens.len, want_ft, want_lh);
         std.log.info("[qwen4_native] saved L2 NVMe prefix snapshot ({d} tokens, key={x:0>16}, extra={d} MiB)", .{
             tokens.len,
             key_hash,
@@ -345,7 +264,7 @@ pub const NativePrefixStore = struct {
         var peek = (try l2.loadMeta(m.key_hash)) orelse return null;
         defer peek.deinit(self.allocator);
         if (peek.extra_blob.len < 16) return null;
-        var pr = BlobReader{ .data = peek.extra_blob };
+        var pr = l2_codec.BlobReader{ .data = peek.extra_blob };
         const magic = pr.readPod(u32) catch return null;
         const ver = pr.readPod(u32) catch return null;
         if (magic != L2_EXTRA_MAGIC or ver != L2_EXTRA_VERSION) return null;
@@ -367,7 +286,7 @@ pub const NativePrefixStore = struct {
         defer loaded.deinit(self.allocator);
         states.freeFullSlabs();
 
-        var r = BlobReader{ .data = loaded.extra_blob };
+        var r = l2_codec.BlobReader{ .data = loaded.extra_blob };
         _ = try r.readPod(u32); // magic
         _ = try r.readPod(u32); // ver
         const r_has_ft = (try r.readPod(u8)) != 0;
@@ -436,16 +355,8 @@ pub const NativePrefixStore = struct {
         }
 
         if (r_has_df2) {
-            var ring = Qwen4NativeDFlash2.RingSnapshot{};
+            var ring = try r.readRingSnapshot(self.allocator);
             defer ring.deinit(self.allocator);
-            ring.ring_fed = try r.readPod(i64);
-            ring.ring_write = try r.readPod(i32);
-            for (0..5) |ri| {
-                const rk = try r.readLenSlice();
-                if (rk.len > 0) ring.ring_k[ri] = try self.allocator.dupe(u8, rk);
-                const rv = try r.readLenSlice();
-                if (rv.len > 0) ring.ring_v[ri] = try self.allocator.dupe(u8, rv);
-            }
             if (df2) |d| try d.restoreRing(0, &ring);
         } else if (df2) |d| {
             try d.resetSlot(0);

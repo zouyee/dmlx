@@ -588,31 +588,118 @@ pub const EngineLoop = struct {
         const allow_sampled = (batch.stepBatchSpeculativeSampled != null);
         const chunk_limit: usize = if (batch.prefillSlotChunk != null) chunkPrefillTokenLimit() else 0;
 
-        var slot_reqs: [MAX_SPEC_BATCH]?*RequestState = .{null} ** MAX_SPEC_BATCH;
-        var slot_owned: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH;
-        var slot_phase: [MAX_SPEC_BATCH]SlotPhase = .{.empty} ** MAX_SPEC_BATCH;
-        var slot_prefill_off: [MAX_SPEC_BATCH]usize = .{0} ** MAX_SPEC_BATCH;
-        var slot_anchors: [MAX_SPEC_BATCH]u32 = .{0} ** MAX_SPEC_BATCH;
-        var slot_prngs: [MAX_SPEC_BATCH]std.Random.DefaultPrng = undefined;
-        for (&slot_prngs) |*p| p.* = std.Random.DefaultPrng.init(0);
+        const SessionState = struct {
+            loop: *EngineLoop,
+            nd: *const generation_mod.NativeDecodeOps,
+            batch: *const generation_mod.NativeBatchOps,
+            reqs: [MAX_SPEC_BATCH]?*RequestState = .{null} ** MAX_SPEC_BATCH,
+            owned: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH,
+            phase: [MAX_SPEC_BATCH]SlotPhase = .{.empty} ** MAX_SPEC_BATCH,
+            prefill_off: [MAX_SPEC_BATCH]usize = .{0} ** MAX_SPEC_BATCH,
+            anchors: [MAX_SPEC_BATCH]u32 = .{0} ** MAX_SPEC_BATCH,
+            prngs: [MAX_SPEC_BATCH]std.Random.DefaultPrng = undefined,
+            logits_buf: ?[]f32 = null,
+
+            fn releaseSlot(st: *@This(), s: usize, err_msg: ?[]const u8) void {
+                const r = st.reqs[s] orelse return;
+                st.batch.releaseSlot(st.loop.model.ptr, s);
+                if (err_msg) |msg| r.completion.deliverError(st.loop.io, msg);
+                if (st.owned[s]) r.markEngineDone();
+                st.reqs[s] = null;
+                st.phase[s] = .empty;
+                st.prefill_off[s] = 0;
+            }
+
+            fn admitAndPrefill(
+                st: *@This(),
+                admit_slots: []const usize,
+                admit_reqs: []const *RequestState,
+                admit_prompts: []const []const u32,
+                admit_owned: []const bool,
+                comptime is_initial: bool,
+            ) !void {
+                const n_admit = admit_slots.len;
+                var first_toks: [MAX_SPEC_BATCH]u32 = undefined;
+                var ok_mask: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH;
+                var can_batch = (n_admit >= 2 and st.batch.prefillBatch != null);
+                var total_pf: usize = 0;
+                if (can_batch) {
+                    for (0..n_admit) |i| {
+                        const p = admit_prompts[i];
+                        if (admit_reqs[i].temperature > 0.0 or p.len == 0 or p.len > 64) {
+                            can_batch = false;
+                            break;
+                        }
+                        total_pf += p.len;
+                    }
+                    if (total_pf > 256) can_batch = false;
+                }
+                if (can_batch) {
+                    st.batch.prefillBatch.?(st.loop.model.ptr, admit_slots, admit_prompts, first_toks[0..n_admit]) catch |err| {
+                        std.log.warn("EngineLoop: native batch prefillBatch failed ({}), falling back", .{err});
+                        can_batch = false;
+                    };
+                    if (can_batch) {
+                        for (0..n_admit) |i| {
+                            st.prngs[admit_slots[i]] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
+                            ok_mask[i] = true;
+                        }
+                    }
+                }
+                if (!can_batch) {
+                    for (0..n_admit) |i| {
+                        const s = admit_slots[i];
+                        const r = admit_reqs[i];
+                        st.prngs[s] = std.Random.DefaultPrng.init(r.seed);
+                        if (is_initial and i == 0) {
+                            first_toks[i] = try st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.prngs[s], &st.logits_buf);
+                        } else {
+                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.prngs[s], &st.logits_buf) catch |err| {
+                                std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ s, err });
+                                r.completion.deliverError(st.loop.io, "Native batch prefill failed");
+                                r.markEngineDone();
+                                continue;
+                            };
+                        }
+                        ok_mask[i] = true;
+                    }
+                }
+                for (0..n_admit) |i| {
+                    if (!ok_mask[i]) continue;
+                    const s = admit_slots[i];
+                    const r = admit_reqs[i];
+                    st.reqs[s] = r;
+                    st.owned[s] = admit_owned[i];
+                    st.phase[s] = .decoding;
+                    st.prefill_off[s] = r.prompt_tokens.len;
+                    st.anchors[s] = first_toks[i];
+                    const done = if (is_initial and s == 0)
+                        try st.loop.emitNativeToken(r, first_toks[i])
+                    else
+                        (st.loop.emitNativeToken(r, first_toks[i]) catch true);
+                    if (done) st.releaseSlot(s, null);
+                }
+            }
+        };
+
+        var st = SessionState{ .loop = self, .nd = nd, .batch = batch };
+        for (&st.prngs) |*p| p.* = std.Random.DefaultPrng.init(0);
         var next_pf_cursor: usize = 0;
 
-        var logits_buf: ?[]f32 = null;
-        defer if (logits_buf) |lb| self.allocator.free(lb);
-
         defer {
+            if (st.logits_buf) |lb| self.allocator.free(lb);
             for (0..max_slots) |s| {
-                if (slot_reqs[s]) |r| {
+                if (st.reqs[s]) |r| {
                     batch.releaseSlot(self.model.ptr, s);
-                    if (slot_owned[s]) {
+                    if (st.owned[s]) {
                         if (!r.completion.isDone(self.io)) {
                             r.completion.deliverError(self.io, "Native batch decode failed");
                         }
                         r.markEngineDone();
                     }
-                    slot_reqs[s] = null;
-                    slot_phase[s] = .empty;
-                    slot_prefill_off[s] = 0;
+                    st.reqs[s] = null;
+                    st.phase[s] = .empty;
+                    st.prefill_off[s] = 0;
                 }
             }
         }
@@ -637,73 +724,19 @@ pub const EngineLoop = struct {
                     n_admit += 1;
                 }
             }
-            var first_toks: [MAX_SPEC_BATCH]u32 = undefined;
-            var ok_mask: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH;
-            var can_batch = (n_admit >= 2 and batch.prefillBatch != null);
-            var total_pf: usize = 0;
-            if (can_batch) {
-                for (0..n_admit) |i| {
-                    const p = admit_prompts[i];
-                    if (admit_reqs[i].temperature > 0.0 or p.len == 0 or p.len > 64) {
-                        can_batch = false;
-                        break;
-                    }
-                    total_pf += p.len;
-                }
-                if (total_pf > 256) can_batch = false;
-            }
-            if (can_batch) {
-                batch.prefillBatch.?(self.model.ptr, admit_slots[0..n_admit], admit_prompts[0..n_admit], first_toks[0..n_admit]) catch |err| {
-                    std.log.warn("EngineLoop: native batch initial prefillBatch failed ({}), falling back", .{err});
-                    can_batch = false;
-                };
-                if (can_batch) {
-                    for (0..n_admit) |i| {
-                        slot_prngs[admit_slots[i]] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
-                        ok_mask[i] = true;
-                    }
-                }
-            }
-            if (!can_batch) {
-                slot_prngs[0] = std.Random.DefaultPrng.init(initial_req.seed);
-                first_toks[0] = try self.prefillNativeSlotWithSampling(nd, batch, 0, initial_req, &slot_prngs[0], &logits_buf);
-                ok_mask[0] = true;
-                for (1..n_admit) |i| {
-                    const s = admit_slots[i];
-                    slot_prngs[s] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
-                    first_toks[i] = self.prefillNativeSlotWithSampling(nd, batch, s, admit_reqs[i], &slot_prngs[s], &logits_buf) catch |err| {
-                        std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ s, err });
-                        admit_reqs[i].completion.deliverError(self.io, "Native batch prefill failed");
-                        admit_reqs[i].markEngineDone();
-                        continue;
-                    };
-                    ok_mask[i] = true;
-                }
-            }
-            for (0..n_admit) |i| {
-                if (!ok_mask[i]) continue;
-                const s = admit_slots[i];
-                const r = admit_reqs[i];
-                slot_reqs[s] = r;
-                slot_owned[s] = admit_owned[i];
-                slot_phase[s] = .decoding;
-                slot_prefill_off[s] = r.prompt_tokens.len;
-                slot_anchors[s] = first_toks[i];
-                const done = if (s == 0) try self.emitNativeToken(r, first_toks[i]) else (self.emitNativeToken(r, first_toks[i]) catch true);
-                if (done) {
-                    batch.releaseSlot(self.model.ptr, s);
-                    if (slot_owned[s]) r.markEngineDone();
-                    slot_reqs[s] = null;
-                    slot_phase[s] = .empty;
-                    slot_prefill_off[s] = 0;
-                }
-            }
+            try st.admitAndPrefill(
+                admit_slots[0..n_admit],
+                admit_reqs[0..n_admit],
+                admit_prompts[0..n_admit],
+                admit_owned[0..n_admit],
+                true,
+            );
         }
 
         while (true) {
             var has_decoding = false;
             for (0..max_slots) |s| {
-                if (slot_phase[s] == .decoding) {
+                if (st.phase[s] == .decoding) {
                     has_decoding = true;
                     break;
                 }
@@ -712,9 +745,10 @@ pub const EngineLoop = struct {
             var admit_slots: [MAX_SPEC_BATCH]usize = undefined;
             var admit_reqs: [MAX_SPEC_BATCH]*RequestState = undefined;
             var admit_prompts: [MAX_SPEC_BATCH][]const u32 = undefined;
+            const admit_owned: [MAX_SPEC_BATCH]bool = .{true} ** MAX_SPEC_BATCH;
             var n_admit: usize = 0;
             for (0..max_slots) |s| {
-                if (slot_phase[s] != .empty) continue;
+                if (st.phase[s] != .empty) continue;
                 const cand = self.tryPopNativeBatchCandidate(allow_sampled) orelse break;
                 // When active decode slots exist, interleave arriving long prompts in bounded chunks
                 // instead of stalling in-flight ITL behind a multi-second blocking prefill.
@@ -722,18 +756,18 @@ pub const EngineLoop = struct {
                 if (has_decoding and chunk_limit > 0 and cand.prompt_tokens.len > chunk_limit) {
                     if (target_slot == 0 and cand.temperature > 0.0) {
                         for (1..max_slots) |alt| {
-                            if (slot_phase[alt] == .empty) {
+                            if (st.phase[alt] == .empty) {
                                 target_slot = alt;
                                 break;
                             }
                         }
                     }
                     if (target_slot != 0 or cand.temperature <= 0.0) {
-                        slot_reqs[target_slot] = cand;
-                        slot_owned[target_slot] = true;
-                        slot_phase[target_slot] = .prefilling;
-                        slot_prefill_off[target_slot] = 0;
-                        slot_prngs[target_slot] = std.Random.DefaultPrng.init(cand.seed);
+                        st.reqs[target_slot] = cand;
+                        st.owned[target_slot] = true;
+                        st.phase[target_slot] = .prefilling;
+                        st.prefill_off[target_slot] = 0;
+                        st.prngs[target_slot] = std.Random.DefaultPrng.init(cand.seed);
                         continue;
                     }
                 }
@@ -743,65 +777,13 @@ pub const EngineLoop = struct {
                 n_admit += 1;
             }
             if (n_admit > 0) {
-                var first_toks: [MAX_SPEC_BATCH]u32 = undefined;
-                var ok_mask: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH;
-                var can_batch = (n_admit >= 2 and batch.prefillBatch != null);
-                var total_pf: usize = 0;
-                if (can_batch) {
-                    for (0..n_admit) |i| {
-                        const p = admit_prompts[i];
-                        if (admit_reqs[i].temperature > 0.0 or p.len == 0 or p.len > 64) {
-                            can_batch = false;
-                            break;
-                        }
-                        total_pf += p.len;
-                    }
-                    if (total_pf > 256) can_batch = false;
-                }
-                if (can_batch) {
-                    batch.prefillBatch.?(self.model.ptr, admit_slots[0..n_admit], admit_prompts[0..n_admit], first_toks[0..n_admit]) catch |err| {
-                        std.log.warn("EngineLoop: native batch prefillBatch failed ({}), falling back", .{err});
-                        can_batch = false;
-                    };
-                    if (can_batch) {
-                        for (0..n_admit) |i| {
-                            slot_prngs[admit_slots[i]] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
-                            ok_mask[i] = true;
-                        }
-                    }
-                }
-                if (!can_batch) {
-                    for (0..n_admit) |i| {
-                        const s = admit_slots[i];
-                        const cand = admit_reqs[i];
-                        slot_prngs[s] = std.Random.DefaultPrng.init(cand.seed);
-                        first_toks[i] = self.prefillNativeSlotWithSampling(nd, batch, s, cand, &slot_prngs[s], &logits_buf) catch |err| {
-                            std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ s, err });
-                            cand.completion.deliverError(self.io, "Native batch prefill failed");
-                            cand.markEngineDone();
-                            continue;
-                        };
-                        ok_mask[i] = true;
-                    }
-                }
-                for (0..n_admit) |i| {
-                    if (!ok_mask[i]) continue;
-                    const s = admit_slots[i];
-                    const cand = admit_reqs[i];
-                    slot_reqs[s] = cand;
-                    slot_owned[s] = true;
-                    slot_phase[s] = .decoding;
-                    slot_prefill_off[s] = cand.prompt_tokens.len;
-                    slot_anchors[s] = first_toks[i];
-                    const done = self.emitNativeToken(cand, first_toks[i]) catch true;
-                    if (done) {
-                        batch.releaseSlot(self.model.ptr, s);
-                        cand.markEngineDone();
-                        slot_reqs[s] = null;
-                        slot_phase[s] = .empty;
-                        slot_prefill_off[s] = 0;
-                    }
-                }
+                try st.admitAndPrefill(
+                    admit_slots[0..n_admit],
+                    admit_reqs[0..n_admit],
+                    admit_prompts[0..n_admit],
+                    admit_owned[0..n_admit],
+                    false,
+                );
             }
 
             // Advance at most ONE chunk for ONE in-flight chunked-prefill slot per loop tick
@@ -810,23 +792,18 @@ pub const EngineLoop = struct {
                 var pf_slot_opt: ?usize = null;
                 for (0..max_slots) |step| {
                     const s = (next_pf_cursor + step) % max_slots;
-                    if (slot_phase[s] == .prefilling) {
+                    if (st.phase[s] == .prefilling) {
                         pf_slot_opt = s;
                         break;
                     }
                 }
                 if (pf_slot_opt) |pf_s| {
                     next_pf_cursor = (pf_s + 1) % max_slots;
-                    const r = slot_reqs[pf_s].?;
+                    const r = st.reqs[pf_s].?;
                     if (r.isCancelled()) {
-                        batch.releaseSlot(self.model.ptr, pf_s);
-                        r.completion.deliverError(self.io, "Request cancelled");
-                        if (slot_owned[pf_s]) r.markEngineDone();
-                        slot_reqs[pf_s] = null;
-                        slot_phase[pf_s] = .empty;
-                        slot_prefill_off[pf_s] = 0;
+                        st.releaseSlot(pf_s, "Request cancelled");
                     } else {
-                        const prev_off = slot_prefill_off[pf_s];
+                        const prev_off = st.prefill_off[pf_s];
                         var next_off: usize = prev_off;
                         var first_tok: u32 = 0;
                         const finished_pf = pf_chunk_fn(
@@ -839,37 +816,20 @@ pub const EngineLoop = struct {
                             &first_tok,
                         ) catch |err| blk_err: {
                             std.log.warn("EngineLoop: native batch slot {d} chunked prefill failed: {}", .{ pf_s, err });
-                            batch.releaseSlot(self.model.ptr, pf_s);
-                            r.completion.deliverError(self.io, "Native batch prefill failed");
-                            if (slot_owned[pf_s]) r.markEngineDone();
-                            slot_reqs[pf_s] = null;
-                            slot_phase[pf_s] = .empty;
-                            slot_prefill_off[pf_s] = 0;
+                            st.releaseSlot(pf_s, "Native batch prefill failed");
                             break :blk_err null;
                         };
                         if (finished_pf) |pf_done| {
                             if (pf_done) {
-                                slot_phase[pf_s] = .decoding;
-                                slot_prefill_off[pf_s] = r.prompt_tokens.len;
-                                slot_anchors[pf_s] = first_tok;
-                                const done = self.emitNativeToken(r, first_tok) catch true;
-                                if (done) {
-                                    batch.releaseSlot(self.model.ptr, pf_s);
-                                    if (slot_owned[pf_s]) r.markEngineDone();
-                                    slot_reqs[pf_s] = null;
-                                    slot_phase[pf_s] = .empty;
-                                    slot_prefill_off[pf_s] = 0;
-                                }
+                                st.phase[pf_s] = .decoding;
+                                st.prefill_off[pf_s] = r.prompt_tokens.len;
+                                st.anchors[pf_s] = first_tok;
+                                if (self.emitNativeToken(r, first_tok) catch true) st.releaseSlot(pf_s, null);
                             } else if (next_off > prev_off and next_off < r.prompt_tokens.len) {
-                                slot_prefill_off[pf_s] = next_off;
+                                st.prefill_off[pf_s] = next_off;
                             } else {
                                 std.log.warn("EngineLoop: native batch slot {d} chunked prefill stalled ({d} -> {d})", .{ pf_s, prev_off, next_off });
-                                batch.releaseSlot(self.model.ptr, pf_s);
-                                r.completion.deliverError(self.io, "Native batch prefill stalled");
-                                if (slot_owned[pf_s]) r.markEngineDone();
-                                slot_reqs[pf_s] = null;
-                                slot_phase[pf_s] = .empty;
-                                slot_prefill_off[pf_s] = 0;
+                                st.releaseSlot(pf_s, "Native batch prefill stalled");
                             }
                         }
                     }
@@ -883,20 +843,20 @@ pub const EngineLoop = struct {
             var n_act: usize = 0;
             var any_prefilling = false;
             for (0..max_slots) |s| {
-                if (slot_phase[s] == .prefilling) {
+                if (st.phase[s] == .prefilling) {
                     any_prefilling = true;
                     continue;
                 }
-                if (slot_phase[s] == .decoding) {
-                    const r = slot_reqs[s].?;
+                if (st.phase[s] == .decoding) {
+                    const r = st.reqs[s].?;
                     active_slots[n_act] = s;
-                    anchors[n_act] = slot_anchors[s];
+                    anchors[n_act] = st.anchors[s];
                     if (r.temperature > 0.0) any_sampled = true;
                     sample_params[n_act] = .{
                         .temperature = r.temperature,
                         .top_k = r.top_k,
                         .top_p = r.top_p,
-                        .rand = slot_prngs[s].random(),
+                        .rand = st.prngs[s].random(),
                     };
                     n_act += 1;
                 }
@@ -929,16 +889,11 @@ pub const EngineLoop = struct {
 
             for (0..n_act) |i| {
                 const s = active_slots[i];
-                const r = slot_reqs[s].?;
+                const r = st.reqs[s].?;
                 const cnt = out_counts[i];
                 if (cnt == 0) return error.NativeSpeculativeEmpty;
-                const finished = try self.emitNativeBurst(r, out_tokens[i][0..cnt], &slot_anchors[s]);
-                if (finished) {
-                    batch.releaseSlot(self.model.ptr, s);
-                    if (slot_owned[s]) r.markEngineDone();
-                    slot_reqs[s] = null;
-                    slot_phase[s] = .empty;
-                    slot_prefill_off[s] = 0;
+                if (try self.emitNativeBurst(r, out_tokens[i][0..cnt], &st.anchors[s])) {
+                    st.releaseSlot(s, null);
                 }
             }
         }

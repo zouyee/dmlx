@@ -423,6 +423,7 @@ pub fn load(
 }
 
 test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to-end" {
+    const tf = @import("../common/toy_model_fixture.zig");
     const alloc = std.testing.allocator;
     const H: usize = 64;
     const I: usize = 128;
@@ -433,15 +434,8 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
 
     var prng = std.Random.DefaultPrng.init(0xA1B2_C3D4);
     const rng = prng.random();
-    const fill = struct {
-        fn run(a: std.mem.Allocator, r: std.Random, n: usize, s: f32) ![]f32 {
-            const b = try a.alloc(f32, n);
-            for (b) |*v| v.* = (r.float(f32) - 0.5) * s;
-            return b;
-        }
-    }.run;
 
-    const emb = try fill(alloc, rng, V * H, 0.4);
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.4);
     defer alloc.free(emb);
     const ones_h = try alloc.alloc(f32, H);
     defer alloc.free(ones_h);
@@ -449,76 +443,41 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
     const ones_hd = try alloc.alloc(f32, HD);
     defer alloc.free(ones_hd);
     @memset(ones_hd, 1.0);
-    const wq = try fill(alloc, rng, NH * HD * H, 0.2);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.2);
     defer alloc.free(wq);
-    const wk = try fill(alloc, rng, NKV * HD * H, 0.2);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wk);
-    const wv = try fill(alloc, rng, NKV * HD * H, 0.2);
+    const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wv);
-    const wo = try fill(alloc, rng, H * NH * HD, 0.2);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.2);
     defer alloc.free(wo);
-    const wg = try fill(alloc, rng, I * H, 0.2);
+    const wg = try tf.makeRandVec(alloc, rng, I * H, 0.2);
     defer alloc.free(wg);
-    const wu = try fill(alloc, rng, I * H, 0.2);
+    const wu = try tf.makeRandVec(alloc, rng, I * H, 0.2);
     defer alloc.free(wu);
-    const wd = try fill(alloc, rng, H * I, 0.2);
+    const wd = try tf.makeRandVec(alloc, rng, H * I, 0.2);
     defer alloc.free(wd);
 
     // 1. Real Qwen3ForCausalLM safetensors checkpoint
     const st_path = "/tmp/dmlx_test_generic_qwen3.safetensors";
     defer _ = std.c.unlink(st_path);
-    const E = struct { n: []const u8, dt: []const u8, s0: usize, s1: usize, d: []const f32 };
-    const items = [_]E{
-        .{ .n = "model.embed_tokens.weight", .dt = "BF16", .s0 = V, .s1 = H, .d = emb },
-        .{ .n = "model.norm.weight", .dt = "F32", .s0 = H, .s1 = 0, .d = ones_h },
-        .{ .n = "model.layers.0.input_layernorm.weight", .dt = "F32", .s0 = H, .s1 = 0, .d = ones_h },
-        .{ .n = "model.layers.0.post_attention_layernorm.weight", .dt = "F32", .s0 = H, .s1 = 0, .d = ones_h },
-        .{ .n = "model.layers.0.self_attn.q_norm.weight", .dt = "F32", .s0 = HD, .s1 = 0, .d = ones_hd },
-        .{ .n = "model.layers.0.self_attn.k_norm.weight", .dt = "F32", .s0 = HD, .s1 = 0, .d = ones_hd },
-        .{ .n = "model.layers.0.self_attn.q_proj.weight", .dt = "BF16", .s0 = NH * HD, .s1 = H, .d = wq },
-        .{ .n = "model.layers.0.self_attn.k_proj.weight", .dt = "BF16", .s0 = NKV * HD, .s1 = H, .d = wk },
-        .{ .n = "model.layers.0.self_attn.v_proj.weight", .dt = "BF16", .s0 = NKV * HD, .s1 = H, .d = wv },
-        .{ .n = "model.layers.0.self_attn.o_proj.weight", .dt = "BF16", .s0 = H, .s1 = NH * HD, .d = wo },
-        .{ .n = "model.layers.0.mlp.gate_proj.weight", .dt = "BF16", .s0 = I, .s1 = H, .d = wg },
-        .{ .n = "model.layers.0.mlp.up_proj.weight", .dt = "BF16", .s0 = I, .s1 = H, .d = wu },
-        .{ .n = "model.layers.0.mlp.down_proj.weight", .dt = "BF16", .s0 = H, .s1 = I, .d = wd },
-    };
-
-    var hdr = std.ArrayList(u8).empty;
-    defer hdr.deinit(alloc);
-    var body = std.ArrayList(u8).empty;
-    defer body.deinit(alloc);
-    try hdr.append(alloc, '{');
-    for (items, 0..) |it, idx| {
-        if (idx > 0) try hdr.append(alloc, ',');
-        const o0 = body.items.len;
-        if (std.mem.eql(u8, it.dt, "BF16")) {
-            for (it.d) |v| {
-                var b: [2]u8 = undefined;
-                std.mem.writeInt(u16, &b, sf.f32ToBf16(v), .little);
-                try body.appendSlice(alloc, &b);
-            }
-        } else {
-            try body.appendSlice(alloc, std.mem.sliceAsBytes(it.d));
-        }
-        const o1 = body.items.len;
-        const js = if (it.s1 == 0)
-            try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ it.n, it.dt, it.s0, o0, o1 })
-        else
-            try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ it.n, it.dt, it.s0, it.s1, o0, o1 });
-        defer alloc.free(js);
-        try hdr.appendSlice(alloc, js);
-    }
-    try hdr.append(alloc, '}');
     {
-        const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        var lb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &lb, hdr.items.len, .little);
-        _ = std.c.write(fd, &lb, 8);
-        _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
-        _ = std.c.write(fd, body.items.ptr, body.items.len);
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.input_layernorm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.post_attention_layernorm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.self_attn.q_norm.weight", &.{HD}, ones_hd);
+        try sb.addF32("model.layers.0.self_attn.k_norm.weight", &.{HD}, ones_hd);
+        try sb.addBf16("model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.0.self_attn.v_proj.weight", &.{ NKV * HD, H }, wv);
+        try sb.addBf16("model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.0.mlp.gate_proj.weight", &.{ I, H }, wg);
+        try sb.addBf16("model.layers.0.mlp.up_proj.weight", &.{ I, H }, wu);
+        try sb.addBf16("model.layers.0.mlp.down_proj.weight", &.{ H, I }, wd);
+        try sb.writeToFile(st_path);
     }
 
     const cfg_json =
@@ -546,118 +505,29 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
     // 2. Real GGUF v3 Q8_0 file parsed strictly from GGUF KV metadata (empty config_json)
     const gguf_path = "/tmp/dmlx_test_generic_adapter.gguf";
     defer _ = std.c.unlink(gguf_path);
-    const G = struct { n: []const u8, t: gguf.GgmlType, rows: usize, cols: usize, d: []const f32 };
-    const gitems = [_]G{
-        .{ .n = "token_embd.weight", .t = .F16, .rows = V, .cols = H, .d = emb },
-        .{ .n = "output_norm.weight", .t = .F32, .rows = 1, .cols = H, .d = ones_h },
-        .{ .n = "blk.0.attn_norm.weight", .t = .F32, .rows = 1, .cols = H, .d = ones_h },
-        .{ .n = "blk.0.ffn_norm.weight", .t = .F32, .rows = 1, .cols = H, .d = ones_h },
-        .{ .n = "blk.0.attn_q.weight", .t = .Q8_0, .rows = NH * HD, .cols = H, .d = wq },
-        .{ .n = "blk.0.attn_k.weight", .t = .Q8_0, .rows = NKV * HD, .cols = H, .d = wk },
-        .{ .n = "blk.0.attn_v.weight", .t = .Q8_0, .rows = NKV * HD, .cols = H, .d = wv },
-        .{ .n = "blk.0.attn_output.weight", .t = .Q8_0, .rows = H, .cols = NH * HD, .d = wo },
-        .{ .n = "blk.0.ffn_gate.weight", .t = .Q8_0, .rows = I, .cols = H, .d = wg },
-        .{ .n = "blk.0.ffn_up.weight", .t = .Q8_0, .rows = I, .cols = H, .d = wu },
-        .{ .n = "blk.0.ffn_down.weight", .t = .Q8_0, .rows = H, .cols = I, .d = wd },
-    };
-
-    var gbuf = std.ArrayList(u8).empty;
-    defer gbuf.deinit(alloc);
-    const W = struct {
-        fn u32le(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {
-            var b: [4]u8 = undefined;
-            std.mem.writeInt(u32, &b, v, .little);
-            try out.appendSlice(a, &b);
-        }
-        fn u64le(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u64) !void {
-            var b: [8]u8 = undefined;
-            std.mem.writeInt(u64, &b, v, .little);
-            try out.appendSlice(a, &b);
-        }
-        fn str(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-            try u64le(a, out, s.len);
-            try out.appendSlice(a, s);
-        }
-        fn kvStr(a: std.mem.Allocator, out: *std.ArrayList(u8), k: []const u8, v: []const u8) !void {
-            try str(a, out, k);
-            try u32le(a, out, @intFromEnum(gguf.MetaValueType.string));
-            try str(a, out, v);
-        }
-        fn kvU32(a: std.mem.Allocator, out: *std.ArrayList(u8), k: []const u8, v: u32) !void {
-            try str(a, out, k);
-            try u32le(a, out, @intFromEnum(gguf.MetaValueType.uint32));
-            try u32le(a, out, v);
-        }
-    };
-
-    try gbuf.appendSlice(alloc, "GGUF");
-    try W.u32le(alloc, &gbuf, 3);
-    try W.u64le(alloc, &gbuf, gitems.len);
-    try W.u64le(alloc, &gbuf, 8); // 8 KV entries
-    try W.kvStr(alloc, &gbuf, "general.architecture", "llama");
-    try W.kvU32(alloc, &gbuf, "llama.block_count", 1);
-    try W.kvU32(alloc, &gbuf, "llama.embedding_length", H);
-    try W.kvU32(alloc, &gbuf, "llama.attention.head_count", NH);
-    try W.kvU32(alloc, &gbuf, "llama.attention.head_count_kv", NKV);
-    try W.kvU32(alloc, &gbuf, "llama.feed_forward_length", I);
-    try W.kvU32(alloc, &gbuf, "llama.context_length", 128);
-    try W.kvU32(alloc, &gbuf, "tokenizer.ggml.eos_token_id", 2);
-
-    var gpayload = std.ArrayList(u8).empty;
-    defer gpayload.deinit(alloc);
-    for (gitems) |it| {
-        const off = gpayload.items.len;
-        try W.str(alloc, &gbuf, it.n);
-        if (it.rows == 1) {
-            try W.u32le(alloc, &gbuf, 1);
-            try W.u64le(alloc, &gbuf, it.cols);
-        } else {
-            try W.u32le(alloc, &gbuf, 2);
-            try W.u64le(alloc, &gbuf, it.cols);
-            try W.u64le(alloc, &gbuf, it.rows);
-        }
-        try W.u32le(alloc, &gbuf, @intFromEnum(it.t));
-        try W.u64le(alloc, &gbuf, off);
-
-        switch (it.t) {
-            .F32 => try gpayload.appendSlice(alloc, std.mem.sliceAsBytes(it.d)),
-            .F16 => {
-                for (it.d) |v| {
-                    var b: [2]u8 = undefined;
-                    std.mem.writeInt(u16, &b, sf.f32ToF16(v), .little);
-                    try gpayload.appendSlice(alloc, &b);
-                }
-            },
-            .Q8_0 => {
-                for (0..it.rows) |r| {
-                    const row = it.d[r * it.cols .. (r + 1) * it.cols];
-                    var blk_i: usize = 0;
-                    while (blk_i < it.cols) : (blk_i += 32) {
-                        var amax: f32 = 0;
-                        for (row[blk_i .. blk_i + 32]) |v| amax = @max(amax, @abs(v));
-                        const d: f32 = if (amax > 0) amax / 127.0 else 1.0;
-                        const inv: f32 = if (amax > 0) 127.0 / amax else 0.0;
-                        var db: [2]u8 = undefined;
-                        std.mem.writeInt(u16, &db, sf.f32ToF16(d), .little);
-                        try gpayload.appendSlice(alloc, &db);
-                        for (row[blk_i .. blk_i + 32]) |v| {
-                            const q: i8 = @intFromFloat(std.math.clamp(@round(v * inv), -127.0, 127.0));
-                            try gpayload.append(alloc, @bitCast(q));
-                        }
-                    }
-                }
-            },
-            else => unreachable,
-        }
-        while ((gpayload.items.len & 31) != 0) try gpayload.append(alloc, 0);
-    }
-    while ((gbuf.items.len & 31) != 0) try gbuf.append(alloc, 0);
-    try gbuf.appendSlice(alloc, gpayload.items);
     {
-        const fd = std.c.open(gguf_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        _ = std.c.write(fd, gbuf.items.ptr, gbuf.items.len);
+        var gb = tf.GgufBuilder.init(alloc);
+        defer gb.deinit();
+        try gb.addKvStr("general.architecture", "llama");
+        try gb.addKvU32("llama.block_count", 1);
+        try gb.addKvU32("llama.embedding_length", H);
+        try gb.addKvU32("llama.attention.head_count", NH);
+        try gb.addKvU32("llama.attention.head_count_kv", NKV);
+        try gb.addKvU32("llama.feed_forward_length", I);
+        try gb.addKvU32("llama.context_length", 128);
+        try gb.addKvU32("tokenizer.ggml.eos_token_id", 2);
+        try gb.addTensorF16("token_embd.weight", &.{ H, V }, emb);
+        try gb.addTensorF32("output_norm.weight", &.{H}, ones_h);
+        try gb.addTensorF32("blk.0.attn_norm.weight", &.{H}, ones_h);
+        try gb.addTensorF32("blk.0.ffn_norm.weight", &.{H}, ones_h);
+        try gb.addTensorQ8_0("blk.0.attn_q.weight", &.{ H, NH * HD }, wq);
+        try gb.addTensorQ8_0("blk.0.attn_k.weight", &.{ H, NKV * HD }, wk);
+        try gb.addTensorQ8_0("blk.0.attn_v.weight", &.{ H, NKV * HD }, wv);
+        try gb.addTensorQ8_0("blk.0.attn_output.weight", &.{ NH * HD, H }, wo);
+        try gb.addTensorQ8_0("blk.0.ffn_gate.weight", &.{ H, I }, wg);
+        try gb.addTensorQ8_0("blk.0.ffn_up.weight", &.{ H, I }, wu);
+        try gb.addTensorQ8_0("blk.0.ffn_down.weight", &.{ I, H }, wd);
+        try gb.writeToFile(gguf_path);
     }
 
     var vt_g = try load(alloc, "", gguf_path, std.testing.io);
@@ -670,6 +540,7 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
 }
 
 test "generic adapter loads Qwen3MoeForCausalLM safetensors (per-expert 2D) and GGUF v3 Q8_0 3D MoE end-to-end" {
+    const tf = @import("../common/toy_model_fixture.zig");
     const alloc = std.testing.allocator;
     const H: usize = 64;
     const I: usize = 64;
@@ -682,97 +553,52 @@ test "generic adapter loads Qwen3MoeForCausalLM safetensors (per-expert 2D) and 
 
     var prng = std.Random.DefaultPrng.init(0x0E0E_7711);
     const rng = prng.random();
-    const fill = struct {
-        fn run(a: std.mem.Allocator, r: std.Random, n: usize, s: f32) ![]f32 {
-            const b = try a.alloc(f32, n);
-            for (b) |*v| v.* = (r.float(f32) - 0.5) * s;
-            return b;
-        }
-    }.run;
 
-    const emb = try fill(alloc, rng, V * H, 0.4);
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.4);
     defer alloc.free(emb);
     const ones_h = try alloc.alloc(f32, H);
     defer alloc.free(ones_h);
     @memset(ones_h, 1.0);
-    const wq = try fill(alloc, rng, NH * HD * H, 0.2);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.2);
     defer alloc.free(wq);
-    const wk = try fill(alloc, rng, NKV * HD * H, 0.2);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wk);
-    const wv = try fill(alloc, rng, NKV * HD * H, 0.2);
+    const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.2);
     defer alloc.free(wv);
-    const wo = try fill(alloc, rng, H * NH * HD, 0.2);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.2);
     defer alloc.free(wo);
-    const wrouter = try fill(alloc, rng, E * H, 0.4);
+    const wrouter = try tf.makeRandVec(alloc, rng, E * H, 0.4);
     defer alloc.free(wrouter);
-    const ex_g = try fill(alloc, rng, E * I * H, 0.2);
+    const ex_g = try tf.makeRandVec(alloc, rng, E * I * H, 0.2);
     defer alloc.free(ex_g);
-    const ex_u = try fill(alloc, rng, E * I * H, 0.2);
+    const ex_u = try tf.makeRandVec(alloc, rng, E * I * H, 0.2);
     defer alloc.free(ex_u);
-    const ex_d = try fill(alloc, rng, E * H * I, 0.2);
+    const ex_d = try tf.makeRandVec(alloc, rng, E * H * I, 0.2);
     defer alloc.free(ex_d);
 
     // 1. Qwen3MoeForCausalLM Safetensors (per-expert 2D `mlp.experts.{e}.{gate,up,down}_proj.weight`)
     const st_path = "/tmp/dmlx_test_generic_qwen3_moe.safetensors";
     defer _ = std.c.unlink(st_path);
     {
-        var hdr = std.ArrayList(u8).empty;
-        defer hdr.deinit(alloc);
-        var body = std.ArrayList(u8).empty;
-        defer body.deinit(alloc);
-        try hdr.append(alloc, '{');
-        var count: usize = 0;
-
-        const addTensor = struct {
-            fn f(a: std.mem.Allocator, h: *std.ArrayList(u8), b: *std.ArrayList(u8), cnt: *usize, name: []const u8, is_bf16: bool, s0: usize, s1: usize, vals: []const f32) !void {
-                if (cnt.* > 0) try h.append(a, ',');
-                cnt.* += 1;
-                const o0 = b.items.len;
-                if (is_bf16) {
-                    for (vals) |v| {
-                        var raw: [2]u8 = undefined;
-                        std.mem.writeInt(u16, &raw, sf.f32ToBf16(v), .little);
-                        try b.appendSlice(a, &raw);
-                    }
-                } else {
-                    try b.appendSlice(a, std.mem.sliceAsBytes(vals));
-                }
-                const o1 = b.items.len;
-                const js = if (s1 == 0)
-                    try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ name, if (is_bf16) "BF16" else "F32", s0, o0, o1 })
-                else
-                    try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, if (is_bf16) "BF16" else "F32", s0, s1, o0, o1 });
-                defer a.free(js);
-                try h.appendSlice(a, js);
-            }
-        }.f;
-
-        try addTensor(alloc, &hdr, &body, &count, "model.embed_tokens.weight", true, V, H, emb);
-        try addTensor(alloc, &hdr, &body, &count, "model.norm.weight", false, H, 0, ones_h);
-        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.input_layernorm.weight", false, H, 0, ones_h);
-        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.post_attention_layernorm.weight", false, H, 0, ones_h);
-        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.q_proj.weight", true, NH * HD, H, wq);
-        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.k_proj.weight", true, NKV * HD, H, wk);
-        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.v_proj.weight", true, NKV * HD, H, wv);
-        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.o_proj.weight", true, H, NH * HD, wo);
-        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.mlp.gate.weight", true, E, H, wrouter);
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.input_layernorm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.post_attention_layernorm.weight", &.{H}, ones_h);
+        try sb.addBf16("model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.0.self_attn.v_proj.weight", &.{ NKV * HD, H }, wv);
+        try sb.addBf16("model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.0.mlp.gate.weight", &.{ E, H }, wrouter);
 
         var nb: [128]u8 = undefined;
         for (0..E) |e| {
-            try addTensor(alloc, &hdr, &body, &count, try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.gate_proj.weight", .{e}), true, I, H, ex_g[e * I * H ..][0 .. I * H]);
-            try addTensor(alloc, &hdr, &body, &count, try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.up_proj.weight", .{e}), true, I, H, ex_u[e * I * H ..][0 .. I * H]);
-            try addTensor(alloc, &hdr, &body, &count, try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.down_proj.weight", .{e}), true, H, I, ex_d[e * H * I ..][0 .. H * I]);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.gate_proj.weight", .{e}), &.{ I, H }, ex_g[e * I * H ..][0 .. I * H]);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.up_proj.weight", .{e}), &.{ I, H }, ex_u[e * I * H ..][0 .. I * H]);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.down_proj.weight", .{e}), &.{ H, I }, ex_d[e * H * I ..][0 .. H * I]);
         }
-        try hdr.append(alloc, '}');
-
-        const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        var lb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &lb, hdr.items.len, .little);
-        _ = std.c.write(fd, &lb, 8);
-        _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
-        _ = std.c.write(fd, body.items.ptr, body.items.len);
+        try sb.writeToFile(st_path);
     }
 
     const moe_cfg =
@@ -787,117 +613,32 @@ test "generic adapter loads Qwen3MoeForCausalLM safetensors (per-expert 2D) and 
     // 2. GGUF v3 Q8_0 3D MoE (`blk.0.ffn_gate_inp.weight` + `blk.0.ffn_{gate,up,down}_exps.weight`)
     const gguf_path = "/tmp/dmlx_test_generic_moe.gguf";
     defer _ = std.c.unlink(gguf_path);
-    const G3 = struct { n: []const u8, t: gguf.GgmlType, dims: []const u64, d: []const f32 };
-    const gitems = [_]G3{
-        .{ .n = "token_embd.weight", .t = .F16, .dims = &.{ H, V }, .d = emb },
-        .{ .n = "output_norm.weight", .t = .F32, .dims = &.{H}, .d = ones_h },
-        .{ .n = "blk.0.attn_norm.weight", .t = .F32, .dims = &.{H}, .d = ones_h },
-        .{ .n = "blk.0.ffn_norm.weight", .t = .F32, .dims = &.{H}, .d = ones_h },
-        .{ .n = "blk.0.attn_q.weight", .t = .Q8_0, .dims = &.{ H, NH * HD }, .d = wq },
-        .{ .n = "blk.0.attn_k.weight", .t = .Q8_0, .dims = &.{ H, NKV * HD }, .d = wk },
-        .{ .n = "blk.0.attn_v.weight", .t = .Q8_0, .dims = &.{ H, NKV * HD }, .d = wv },
-        .{ .n = "blk.0.attn_output.weight", .t = .Q8_0, .dims = &.{ NH * HD, H }, .d = wo },
-        .{ .n = "blk.0.ffn_gate_inp.weight", .t = .F32, .dims = &.{ H, E }, .d = wrouter },
-        .{ .n = "blk.0.ffn_gate_exps.weight", .t = .Q8_0, .dims = &.{ H, I, E }, .d = ex_g },
-        .{ .n = "blk.0.ffn_up_exps.weight", .t = .Q8_0, .dims = &.{ H, I, E }, .d = ex_u },
-        .{ .n = "blk.0.ffn_down_exps.weight", .t = .Q8_0, .dims = &.{ I, H, E }, .d = ex_d },
-    };
-
-    var gbuf = std.ArrayList(u8).empty;
-    defer gbuf.deinit(alloc);
-    const W = struct {
-        fn u32le(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {
-            var b: [4]u8 = undefined;
-            std.mem.writeInt(u32, &b, v, .little);
-            try out.appendSlice(a, &b);
-        }
-        fn u64le(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u64) !void {
-            var b: [8]u8 = undefined;
-            std.mem.writeInt(u64, &b, v, .little);
-            try out.appendSlice(a, &b);
-        }
-        fn str(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-            try u64le(a, out, s.len);
-            try out.appendSlice(a, s);
-        }
-        fn kvStr(a: std.mem.Allocator, out: *std.ArrayList(u8), k: []const u8, v: []const u8) !void {
-            try str(a, out, k);
-            try u32le(a, out, @intFromEnum(gguf.MetaValueType.string));
-            try str(a, out, v);
-        }
-        fn kvU32(a: std.mem.Allocator, out: *std.ArrayList(u8), k: []const u8, v: u32) !void {
-            try str(a, out, k);
-            try u32le(a, out, @intFromEnum(gguf.MetaValueType.uint32));
-            try u32le(a, out, v);
-        }
-    };
-
-    try gbuf.appendSlice(alloc, "GGUF");
-    try W.u32le(alloc, &gbuf, 3);
-    try W.u64le(alloc, &gbuf, gitems.len);
-    try W.u64le(alloc, &gbuf, 10);
-    try W.kvStr(alloc, &gbuf, "general.architecture", "qwen3moe");
-    try W.kvU32(alloc, &gbuf, "qwen3moe.block_count", 1);
-    try W.kvU32(alloc, &gbuf, "qwen3moe.embedding_length", H);
-    try W.kvU32(alloc, &gbuf, "qwen3moe.attention.head_count", NH);
-    try W.kvU32(alloc, &gbuf, "qwen3moe.attention.head_count_kv", NKV);
-    try W.kvU32(alloc, &gbuf, "qwen3moe.expert_count", E);
-    try W.kvU32(alloc, &gbuf, "qwen3moe.expert_used_count", TOPK);
-    try W.kvU32(alloc, &gbuf, "qwen3moe.expert_feed_forward_length", I);
-    try W.kvU32(alloc, &gbuf, "qwen3moe.context_length", 128);
-    try W.kvU32(alloc, &gbuf, "tokenizer.ggml.eos_token_id", 31);
-
-    var gpayload = std.ArrayList(u8).empty;
-    defer gpayload.deinit(alloc);
-    for (gitems) |it| {
-        const off = gpayload.items.len;
-        try W.str(alloc, &gbuf, it.n);
-        try W.u32le(alloc, &gbuf, @intCast(it.dims.len));
-        for (it.dims) |dv| try W.u64le(alloc, &gbuf, dv);
-        try W.u32le(alloc, &gbuf, @intFromEnum(it.t));
-        try W.u64le(alloc, &gbuf, off);
-
-        const cols: usize = @intCast(it.dims[0]);
-        const rows: usize = it.d.len / cols;
-        switch (it.t) {
-            .F32 => try gpayload.appendSlice(alloc, std.mem.sliceAsBytes(it.d)),
-            .F16 => {
-                for (it.d) |v| {
-                    var b: [2]u8 = undefined;
-                    std.mem.writeInt(u16, &b, sf.f32ToF16(v), .little);
-                    try gpayload.appendSlice(alloc, &b);
-                }
-            },
-            .Q8_0 => {
-                for (0..rows) |r| {
-                    const row = it.d[r * cols .. (r + 1) * cols];
-                    var blk_i: usize = 0;
-                    while (blk_i < cols) : (blk_i += 32) {
-                        var amax: f32 = 0;
-                        for (row[blk_i .. blk_i + 32]) |v| amax = @max(amax, @abs(v));
-                        const d: f32 = if (amax > 0) amax / 127.0 else 1.0;
-                        const inv: f32 = if (amax > 0) 127.0 / amax else 0.0;
-                        var db: [2]u8 = undefined;
-                        std.mem.writeInt(u16, &db, sf.f32ToF16(d), .little);
-                        try gpayload.appendSlice(alloc, &db);
-                        for (row[blk_i .. blk_i + 32]) |v| {
-                            const q: i8 = @intFromFloat(std.math.clamp(@round(v * inv), -127.0, 127.0));
-                            try gpayload.append(alloc, @bitCast(q));
-                        }
-                    }
-                }
-            },
-            else => unreachable,
-        }
-        while ((gpayload.items.len & 31) != 0) try gpayload.append(alloc, 0);
-    }
-    while ((gbuf.items.len & 31) != 0) try gbuf.append(alloc, 0);
-    try gbuf.appendSlice(alloc, gpayload.items);
     {
-        const fd = std.c.open(gguf_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        _ = std.c.write(fd, gbuf.items.ptr, gbuf.items.len);
+        var gb = tf.GgufBuilder.init(alloc);
+        defer gb.deinit();
+        try gb.addKvStr("general.architecture", "qwen3moe");
+        try gb.addKvU32("qwen3moe.block_count", 1);
+        try gb.addKvU32("qwen3moe.embedding_length", H);
+        try gb.addKvU32("qwen3moe.attention.head_count", NH);
+        try gb.addKvU32("qwen3moe.attention.head_count_kv", NKV);
+        try gb.addKvU32("qwen3moe.expert_count", E);
+        try gb.addKvU32("qwen3moe.expert_used_count", TOPK);
+        try gb.addKvU32("qwen3moe.expert_feed_forward_length", I);
+        try gb.addKvU32("qwen3moe.context_length", 128);
+        try gb.addKvU32("tokenizer.ggml.eos_token_id", 31);
+        try gb.addTensorF16("token_embd.weight", &.{ H, V }, emb);
+        try gb.addTensorF32("output_norm.weight", &.{H}, ones_h);
+        try gb.addTensorF32("blk.0.attn_norm.weight", &.{H}, ones_h);
+        try gb.addTensorF32("blk.0.ffn_norm.weight", &.{H}, ones_h);
+        try gb.addTensorQ8_0("blk.0.attn_q.weight", &.{ H, NH * HD }, wq);
+        try gb.addTensorQ8_0("blk.0.attn_k.weight", &.{ H, NKV * HD }, wk);
+        try gb.addTensorQ8_0("blk.0.attn_v.weight", &.{ H, NKV * HD }, wv);
+        try gb.addTensorQ8_0("blk.0.attn_output.weight", &.{ NH * HD, H }, wo);
+        try gb.addTensorF32("blk.0.ffn_gate_inp.weight", &.{ H, E }, wrouter);
+        try gb.addTensorQ8_0("blk.0.ffn_gate_exps.weight", &.{ H, I, E }, ex_g);
+        try gb.addTensorQ8_0("blk.0.ffn_up_exps.weight", &.{ H, I, E }, ex_u);
+        try gb.addTensorQ8_0("blk.0.ffn_down_exps.weight", &.{ I, H, E }, ex_d);
+        try gb.writeToFile(gguf_path);
     }
 
     var vt_gm = try load(alloc, "", gguf_path, std.testing.io);

@@ -59,6 +59,8 @@ const NativeLayerWeights = struct {
 
 const MuseTraits = struct {
     pub const log_tag = "muse_glimmer";
+    pub const c_mod = muse_nv;
+    pub const c_prefix = "muse_glimmer";
     pub const Config = MuseGlimmerConfig;
     pub const LayerWeights = NativeLayerWeights;
     pub const Engine = *muse_nv.OpaqueHandle;
@@ -92,140 +94,6 @@ const MuseTraits = struct {
         .min_prefix = 32,
         .min_tail = 4,
     };
-
-    pub fn destroyEngine(eng: Engine) void {
-        muse_nv.muse_glimmer_native_destroy(eng);
-    }
-    pub fn resetKv(eng: Engine) void {
-        muse_nv.muse_glimmer_native_reset_kv(eng);
-    }
-    pub fn rollbackKv(eng: Engine, new_pos: i32) void {
-        muse_nv.muse_glimmer_native_rollback_kv(eng, new_pos);
-    }
-    pub fn rollbackKvSlot(eng: Engine, slot: i32, new_pos: i32) void {
-        muse_nv.muse_glimmer_native_rollback_kv_slot(eng, slot, new_pos);
-    }
-    pub fn selectSlot(eng: Engine, slot: i32) i32 {
-        return muse_nv.muse_glimmer_native_select_slot(eng, slot);
-    }
-    pub fn setTapLayers(eng: Engine, layers_ptr: [*]const i32, count: i32) i32 {
-        return muse_nv.muse_glimmer_native_set_tap_layers(eng, layers_ptr, count);
-    }
-    pub fn tapsBf16(eng: Engine) ?*const anyopaque {
-        return muse_nv.muse_glimmer_native_taps_bf16(eng);
-    }
-    pub fn snapshotKv(eng: Engine, slot: i32, valid_len: i32) ?KvSnapshot {
-        return muse_nv.muse_glimmer_native_snapshot_kv(eng, slot, valid_len);
-    }
-    pub fn restoreKv(eng: Engine, slot: i32, snap: KvSnapshot) i32 {
-        return muse_nv.muse_glimmer_native_restore_kv(eng, slot, snap);
-    }
-    pub fn snapshotDestroy(snap: KvSnapshot) void {
-        muse_nv.muse_glimmer_native_snapshot_destroy(snap);
-    }
-    pub fn snapshotBytes(snap: KvSnapshot) usize {
-        return muse_nv.muse_glimmer_native_snapshot_bytes(snap);
-    }
-    pub fn forwardIdsEx(
-        eng: Engine,
-        ids: [*]const u32,
-        n: i32,
-        pos: i32,
-        logits_last_only: i32,
-        out_logits: ?[*]f32,
-        out_argmax: ?[*]i32,
-    ) i32 {
-        return muse_nv.muse_glimmer_native_forward_ids_ex(eng, ids, n, pos, logits_last_only, out_logits, out_argmax, null, null);
-    }
-    pub fn prefillAne(
-        eng: Engine,
-        ane: *ane_split_mod.AneSplit,
-        ids: [*]const u32,
-        n: i32,
-        pos: i32,
-        logits_last_only: i32,
-        out_logits: ?[*]f32,
-        out_argmax: ?[*]i32,
-    ) i32 {
-        return muse_nv.muse_glimmer_native_prefill_ane(eng, ane, ids, n, pos, logits_last_only, out_logits, out_argmax);
-    }
-    pub fn verifyTreeChained(
-        eng: Engine,
-        ids: [*]const u32,
-        parents: [*]const i32,
-        L: i32,
-        start_pos: i32,
-        out_tokens: [*]i32,
-        temp: f32,
-        top_k: i32,
-        top_p: f32,
-        seed: u64,
-        reject_rows: ?*const anyopaque,
-        cap_out: i32,
-        out_acc_len: ?*i32,
-        out_acc_path: ?[*]i32,
-    ) i32 {
-        return muse_nv.muse_glimmer_native_verify_tree_chained(
-            eng,
-            ids,
-            parents,
-            L,
-            start_pos,
-            out_tokens,
-            temp,
-            top_k,
-            top_p,
-            seed,
-            reject_rows,
-            cap_out,
-            out_acc_len,
-            out_acc_path,
-        );
-    }
-    pub fn verifyPairTreesEx(
-        eng: Engine,
-        ids_a: [*]const u32,
-        pars_a: [*]const i32,
-        n_a: i32,
-        pos_a: i32,
-        ids_b: [*]const u32,
-        pars_b: [*]const i32,
-        n_b: i32,
-        pos_b: i32,
-        row_rp: ?[*]const RowSampleParams,
-        out_a: [*]i32,
-        out_b: [*]i32,
-        cap_a: i32,
-        cap_b: i32,
-        acc_a: *i32,
-        path_a: [*]i32,
-        acc_b: *i32,
-        path_b: [*]i32,
-    ) i32 {
-        return muse_nv.muse_glimmer_native_verify_pair_trees_ex(
-            eng,
-            ids_a,
-            pars_a,
-            n_a,
-            pos_a,
-            ids_b,
-            pars_b,
-            n_b,
-            pos_b,
-            row_rp,
-            out_a,
-            out_b,
-            cap_a,
-            cap_b,
-            acc_a,
-            path_a,
-            acc_b,
-            path_b,
-        );
-    }
-    pub fn commitTreeSlot(eng: Engine, slot: i32, start_pos: i32, path: [*]const i32, acc_len: i32) i32 {
-        return muse_nv.muse_glimmer_native_commit_tree_slot(eng, slot, start_pos, path, acc_len);
-    }
 
     pub fn querySamBypass(
         spec: *native_spec.NativeSpecPlanner,
@@ -489,16 +357,9 @@ const MuseTraits = struct {
             runner.pos += @intCast(chunk_len);
             offset += chunk_len;
         }
-        var best_id: usize = 0;
-        var best_val: f32 = out_logits_f32[0];
-        for (1..vocab) |v| {
-            if (out_logits_f32[v] > best_val) {
-                best_val = out_logits_f32[v];
-                best_id = v;
-            }
-        }
-        runner.spec.recordPrompt(tokens, @intCast(best_id));
-        return @intCast(best_id);
+        const best_id = nw.argmaxF32(out_logits_f32[0..vocab]);
+        runner.spec.recordPrompt(tokens, best_id);
+        return best_id;
     }
 };
 
@@ -524,58 +385,25 @@ test "MuseGlimmerNativeRunner zero-MLX toy safetensors forward + reset" {
     const Q_DIM: usize = NH * HD;
     const KV_DIM: usize = NKV * HD;
 
-    const Spec = struct { name: []const u8, s0: usize, s1: usize };
-    const specs = [_]Spec{
-        .{ .name = "model.embed_tokens.weight", .s0 = V, .s1 = H },
-        .{ .name = "model.norm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "lm_head.weight", .s0 = V, .s1 = H },
-        .{ .name = "model.layers.0.input_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "model.layers.0.post_attention_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "model.layers.0.pre_feedforward_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "model.layers.0.post_feedforward_layernorm.weight", .s0 = H, .s1 = 0 },
-        .{ .name = "model.layers.0.self_attn.q_proj.weight", .s0 = Q_DIM, .s1 = H },
-        .{ .name = "model.layers.0.self_attn.k_proj.weight", .s0 = KV_DIM, .s1 = H },
-        .{ .name = "model.layers.0.self_attn.v_proj.weight", .s0 = KV_DIM, .s1 = H },
-        .{ .name = "model.layers.0.self_attn.gate_proj.weight", .s0 = Q_DIM, .s1 = H },
-        .{ .name = "model.layers.0.self_attn.o_proj.weight", .s0 = H, .s1 = Q_DIM },
-        .{ .name = "model.layers.0.mlp.gate_proj.weight", .s0 = I, .s1 = H },
-        .{ .name = "model.layers.0.mlp.up_proj.weight", .s0 = I, .s1 = H },
-        .{ .name = "model.layers.0.mlp.down_proj.weight", .s0 = H, .s1 = I },
+    const tf = @import("../common/toy_model_fixture.zig");
+    const specs = [_]tf.PatternSpec{
+        .{ .name = "model.embed_tokens.weight", .shape = &.{ V, H } },
+        .{ .name = "model.norm.weight", .shape = &.{H} },
+        .{ .name = "lm_head.weight", .shape = &.{ V, H } },
+        .{ .name = "model.layers.0.input_layernorm.weight", .shape = &.{H} },
+        .{ .name = "model.layers.0.post_attention_layernorm.weight", .shape = &.{H} },
+        .{ .name = "model.layers.0.pre_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "model.layers.0.post_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "model.layers.0.self_attn.q_proj.weight", .shape = &.{ Q_DIM, H } },
+        .{ .name = "model.layers.0.self_attn.k_proj.weight", .shape = &.{ KV_DIM, H } },
+        .{ .name = "model.layers.0.self_attn.v_proj.weight", .shape = &.{ KV_DIM, H } },
+        .{ .name = "model.layers.0.self_attn.gate_proj.weight", .shape = &.{ Q_DIM, H } },
+        .{ .name = "model.layers.0.self_attn.o_proj.weight", .shape = &.{ H, Q_DIM } },
+        .{ .name = "model.layers.0.mlp.gate_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "model.layers.0.mlp.up_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "model.layers.0.mlp.down_proj.weight", .shape = &.{ H, I } },
     };
-
-    var hdr: std.ArrayListUnmanaged(u8) = .empty;
-    defer hdr.deinit(alloc);
-    try hdr.append(alloc, '{');
-    var data_off: usize = 0;
-    for (specs, 0..) |sp, idx_s| {
-        if (idx_s > 0) try hdr.append(alloc, ',');
-        const n_elems = if (sp.s1 == 0) sp.s0 else sp.s0 * sp.s1;
-        const nbytes = n_elems * @sizeOf(f32);
-        var buf: [256]u8 = undefined;
-        const entry = if (sp.s1 == 0)
-            try std.fmt.bufPrint(&buf, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, data_off, data_off + nbytes })
-        else
-            try std.fmt.bufPrint(&buf, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, sp.s1, data_off, data_off + nbytes });
-        try hdr.appendSlice(alloc, entry);
-        data_off += nbytes;
-    }
-    try hdr.append(alloc, '}');
-
-    const payload = try alloc.alloc(f32, data_off / @sizeOf(f32));
-    defer alloc.free(payload);
-    for (payload, 0..) |*v, i| {
-        const k: i32 = @intCast((i * 17 + 3) % 19);
-        v.* = @as(f32, @floatFromInt(k - 9)) * 0.01;
-    }
-
-    const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
-    try std.testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    const hdr_len_le = std.mem.toBytes(@as(u64, hdr.items.len));
-    try std.testing.expectEqual(@as(isize, 8), std.c.write(fd, &hdr_len_le, 8));
-    try std.testing.expectEqual(@as(isize, @intCast(hdr.items.len)), std.c.write(fd, hdr.items.ptr, hdr.items.len));
-    const pbytes = std.mem.sliceAsBytes(payload);
-    try std.testing.expectEqual(@as(isize, @intCast(pbytes.len)), std.c.write(fd, pbytes.ptr, pbytes.len));
+    try tf.writePatternedSafetensors(alloc, st_path, &specs, 0.0, 17, 3, 19, 9, 0.01);
 
     const cfg_json =
         \\{"text_config":{"vocab_size":32,"hidden_size":128,"intermediate_size":256,
@@ -739,72 +567,45 @@ test "MuseGlimmerNativeRunner mixed 3-bit MLP parity (T=1 GEMV and T=4 MMA)" {
             u: anytype,
             d: anytype,
         ) !void {
-            var hdr: std.ArrayList(u8) = .empty;
-            defer hdr.deinit(allocator);
-            var payload: std.ArrayList(u8) = .empty;
-            defer payload.deinit(allocator);
-            try hdr.append(allocator, '{');
-            var first = true;
-
-            const addRaw = struct {
-                fn put(a: std.mem.Allocator, h_buf: *std.ArrayList(u8), p_buf: *std.ArrayList(u8), is_first: *bool, name: []const u8, dtype: []const u8, s0: usize, s1: usize, raw: []const u8) !void {
-                    if (!is_first.*) try h_buf.append(a, ',');
-                    is_first.* = false;
-                    const off = p_buf.items.len;
-                    try p_buf.appendSlice(a, raw);
-                    var b: [256]u8 = undefined;
-                    const entry = if (s1 > 0)
-                        try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, dtype, s0, s1, off, off + raw.len })
-                    else
-                        try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ name, dtype, s0, off, off + raw.len });
-                    try h_buf.appendSlice(a, entry);
-                }
-            }.put;
+            const tf = @import("../common/toy_model_fixture.zig");
+            var sb = tf.SafetensorsBuilder.init(allocator);
+            defer sb.deinit();
 
             var tmp: [I * H]f32 = undefined;
             for (0..V * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.03;
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.embed_tokens.weight", "F32", V, H, std.mem.sliceAsBytes(tmp[0 .. V * H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.lm_head.weight", "F32", V, H, std.mem.sliceAsBytes(tmp[0 .. V * H]));
-            for (0..H) |i| tmp[i] = 1.0;
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.norm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
-            for (0..H) |i| tmp[i] = 0.0;
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.input_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.post_attention_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.pre_feedforward_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.post_feedforward_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
+            try sb.addF32("language_model.model.embed_tokens.weight", &.{ V, H }, tmp[0 .. V * H]);
+            try sb.addF32("language_model.lm_head.weight", &.{ V, H }, tmp[0 .. V * H]);
+            @memset(tmp[0..H], 1.0);
+            try sb.addF32("language_model.model.norm.weight", &.{H}, tmp[0..H]);
+            @memset(tmp[0..H], 0.0);
+            try sb.addF32("language_model.model.layers.0.input_layernorm.weight", &.{H}, tmp[0..H]);
+            try sb.addF32("language_model.model.layers.0.post_attention_layernorm.weight", &.{H}, tmp[0..H]);
+            try sb.addF32("language_model.model.layers.0.pre_feedforward_layernorm.weight", &.{H}, tmp[0..H]);
+            try sb.addF32("language_model.model.layers.0.post_feedforward_layernorm.weight", &.{H}, tmp[0..H]);
 
             for (0..H * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.01;
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.q_proj.weight", "F32", NH * HD, H, std.mem.sliceAsBytes(tmp[0 .. NH * HD * H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.k_proj.weight", "F32", NKV * HD, H, std.mem.sliceAsBytes(tmp[0 .. NKV * HD * H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.v_proj.weight", "F32", NKV * HD, H, std.mem.sliceAsBytes(tmp[0 .. NKV * HD * H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.gate_proj.weight", "F32", NH * HD, H, std.mem.sliceAsBytes(tmp[0 .. NH * HD * H]));
-            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.o_proj.weight", "F32", H, NH * HD, std.mem.sliceAsBytes(tmp[0 .. H * NH * HD]));
+            try sb.addF32("language_model.model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+            try sb.addF32("language_model.model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+            try sb.addF32("language_model.model.layers.0.self_attn.v_proj.weight", &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+            try sb.addF32("language_model.model.layers.0.self_attn.gate_proj.weight", &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+            try sb.addF32("language_model.model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, tmp[0 .. H * NH * HD]);
 
             if (use_q3) {
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.weight", "U32", I, (H / 32) * 3, std.mem.sliceAsBytes(g.w_q3));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.scales", "BF16", I, H / GS, std.mem.sliceAsBytes(g.scales_bf16));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.biases", "BF16", I, H / GS, std.mem.sliceAsBytes(g.biases_bf16));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.weight", "U32", I, (H / 32) * 3, std.mem.sliceAsBytes(u.w_q3));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.scales", "BF16", I, H / GS, std.mem.sliceAsBytes(u.scales_bf16));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.biases", "BF16", I, H / GS, std.mem.sliceAsBytes(u.biases_bf16));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.weight", "U32", H, (I / 32) * 3, std.mem.sliceAsBytes(d.w_q3));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.scales", "BF16", H, I / GS, std.mem.sliceAsBytes(d.scales_bf16));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.biases", "BF16", H, I / GS, std.mem.sliceAsBytes(d.biases_bf16));
+                try sb.addRaw("language_model.model.layers.0.mlp.gate_proj.weight", "U32", &.{ I, (H / 32) * 3 }, std.mem.sliceAsBytes(g.w_q3));
+                try sb.addRaw("language_model.model.layers.0.mlp.gate_proj.scales", "BF16", &.{ I, H / GS }, std.mem.sliceAsBytes(g.scales_bf16));
+                try sb.addRaw("language_model.model.layers.0.mlp.gate_proj.biases", "BF16", &.{ I, H / GS }, std.mem.sliceAsBytes(g.biases_bf16));
+                try sb.addRaw("language_model.model.layers.0.mlp.up_proj.weight", "U32", &.{ I, (H / 32) * 3 }, std.mem.sliceAsBytes(u.w_q3));
+                try sb.addRaw("language_model.model.layers.0.mlp.up_proj.scales", "BF16", &.{ I, H / GS }, std.mem.sliceAsBytes(u.scales_bf16));
+                try sb.addRaw("language_model.model.layers.0.mlp.up_proj.biases", "BF16", &.{ I, H / GS }, std.mem.sliceAsBytes(u.biases_bf16));
+                try sb.addRaw("language_model.model.layers.0.mlp.down_proj.weight", "U32", &.{ H, (I / 32) * 3 }, std.mem.sliceAsBytes(d.w_q3));
+                try sb.addRaw("language_model.model.layers.0.mlp.down_proj.scales", "BF16", &.{ H, I / GS }, std.mem.sliceAsBytes(d.scales_bf16));
+                try sb.addRaw("language_model.model.layers.0.mlp.down_proj.biases", "BF16", &.{ H, I / GS }, std.mem.sliceAsBytes(d.biases_bf16));
             } else {
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.weight", "F32", I, H, std.mem.sliceAsBytes(g.w_f32));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.weight", "F32", I, H, std.mem.sliceAsBytes(u.w_f32));
-                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.weight", "F32", H, I, std.mem.sliceAsBytes(d.w_f32));
+                try sb.addF32("language_model.model.layers.0.mlp.gate_proj.weight", &.{ I, H }, g.w_f32);
+                try sb.addF32("language_model.model.layers.0.mlp.up_proj.weight", &.{ I, H }, u.w_f32);
+                try sb.addF32("language_model.model.layers.0.mlp.down_proj.weight", &.{ H, I }, d.w_f32);
             }
-            try hdr.append(allocator, '}');
-
-            const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-            try std.testing.expect(fd >= 0);
-            defer _ = std.c.close(fd);
-            var hlen_le: [8]u8 = undefined;
-            std.mem.writeInt(u64, &hlen_le, hdr.items.len, .little);
-            _ = std.c.write(fd, &hlen_le, 8);
-            _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
-            _ = std.c.write(fd, payload.items.ptr, payload.items.len);
+            try sb.writeToFile(path);
         }
     }.run;
 

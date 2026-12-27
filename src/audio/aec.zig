@@ -13,6 +13,7 @@
 //! double-talk passes through cleanly.
 
 const std = @import("std");
+const vad_mod = @import("vad.zig");
 const pthread = std.c;
 
 pub const far_ring_len: usize = 524288; // power of two; ~21.8 s @ 24 kHz (absorbs faster-than-realtime Code2Wav bursts)
@@ -250,7 +251,7 @@ pub const DuplexEchoCanceller = struct {
             if (near_pcm16_le.ptr != out_pcm16_le.ptr) {
                 @memcpy(out_pcm16_le[0 .. n_samples * 2], near_pcm16_le[0 .. n_samples * 2]);
             }
-            const rms = computeRmsBytes(near_pcm16_le[0 .. n_samples * 2]);
+            const rms = vad_mod.EnergyVad.computeRmsPcm16(near_pcm16_le[0 .. n_samples * 2]);
             return .{ .active = false, .input_rms = rms, .output_rms = rms };
         }
 
@@ -676,26 +677,27 @@ pub const DuplexEchoCanceller = struct {
             0.35;
 
         const Vec8 = @Vector(8, f32);
-        var x_vec: [filter_taps]f32 = undefined;
+        // Reverse the delayed far-end window once so every sample's 256-tap FIR
+        // dot product and NLMS weight update use contiguous SIMD8 loads without per-tap gathers.
+        var far_rev: [max_chunk_samples + filter_taps]f32 = undefined;
+        const rev_len = n + filter_taps;
+        const rev_anchor = play_start + (n - 1);
+        for (0..rev_len) |r| {
+            const tap_off = self.estimated_delay + r;
+            far_rev[r] = if (rev_anchor >= tap_off) snap.at(rev_anchor - tap_off) else 0.0;
+        }
+
         var err_sq: f64 = 0.0;
         var yhat_sq: f64 = 0.0;
 
         for (0..n) |i| {
-            const base_pos = play_start + i;
+            const x_slice = far_rev[n - 1 - i ..][0..filter_taps];
             var ref_pow_v: Vec8 = @splat(0.0);
             var yhat_v: Vec8 = @splat(0.0);
 
-            // Gather delayed reference tap vector (256 taps -> 32 SIMD8 iterations).
             var k: usize = 0;
             while (k < filter_taps) : (k += 8) {
-                var xv: [8]f32 = undefined;
-                inline for (0..8) |j| {
-                    const tap_off = self.estimated_delay + k + j;
-                    const s = if (base_pos >= tap_off) snap.at(base_pos - tap_off) else 0.0;
-                    xv[j] = s;
-                    x_vec[k + j] = s;
-                }
-                const x8: Vec8 = xv;
+                const x8: Vec8 = x_slice[k..][0..8].*;
                 const w8: Vec8 = self.weights[k..][0..8].*;
                 yhat_v += w8 * x8;
                 ref_pow_v += x8 * x8;
@@ -717,9 +719,8 @@ pub const DuplexEchoCanceller = struct {
                 var uk: usize = 0;
                 while (uk < filter_taps) : (uk += 8) {
                     const w8: Vec8 = self.weights[uk..][0..8].*;
-                    const x8: Vec8 = x_vec[uk..][0..8].*;
-                    const updated = std.math.clamp(w8 + scale_v * x8, lo_v, hi_v);
-                    self.weights[uk..][0..8].* = updated;
+                    const x8: Vec8 = x_slice[uk..][0..8].*;
+                    self.weights[uk..][0..8].* = std.math.clamp(w8 + scale_v * x8, lo_v, hi_v);
                 }
             }
         }
@@ -802,20 +803,8 @@ pub const DuplexEchoCanceller = struct {
     }
 };
 
-fn computeRmsBytes(pcm16_le: []const u8) f32 {
-    const n = pcm16_le.len / 2;
-    if (n == 0) return 0.0;
-    var sum_sq: f64 = 0.0;
-    for (0..n) |i| {
-        const s = @as(f64, @floatFromInt(std.mem.readInt(i16, pcm16_le[i * 2 ..][0..2], .little))) / 32768.0;
-        sum_sq += s * s;
-    }
-    return @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n))));
-}
-
 test "DuplexEchoCanceller suppresses delayed speaker echo by >=12 dB and preserves double-talk" {
     const allocator = std.testing.allocator;
-    const vad_mod = @import("vad.zig");
 
     var aec = try DuplexEchoCanceller.init(allocator, 24000);
     defer aec.deinit();
@@ -918,7 +907,6 @@ test "DuplexEchoCanceller passes through bit-exact when playback is silent" {
 
 test "DuplexEchoCanceller aligns new turn playback via beginNewPlayback after silent prior turn" {
     const allocator = std.testing.allocator;
-    const vad_mod = @import("vad.zig");
     var aec = try DuplexEchoCanceller.init(allocator, 24000);
     defer aec.deinit();
 
@@ -966,7 +954,6 @@ test "DuplexEchoCanceller aligns new turn playback via beginNewPlayback after si
 
 test "DuplexEchoCanceller suppresses periodic voiced speech echo without pitch-alias false lock" {
     const allocator = std.testing.allocator;
-    const vad_mod = @import("vad.zig");
     var aec = try DuplexEchoCanceller.init(allocator, 24000);
     defer aec.deinit();
 

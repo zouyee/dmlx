@@ -48,6 +48,136 @@ static inline float dmlx_tg_sum(
     return total;
 }
 
+// Fast 8-simdgroup (256-thread) sum reduction returning the broadcast total on all lanes.
+static inline float dmlx_tg_sum256(float acc, threadgroup float* sh8, uint tid) {
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    acc = simd_sum(acc);
+    if (lane == 0u) sh8[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? sh8[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) sh8[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sh8[0];
+}
+
+static inline float dmlx_tg_rmsnorm_inv256(float ssq, float inv_dim, float eps, threadgroup float* sh8, uint tid) {
+    return rsqrt(dmlx_tg_sum256(ssq, sh8, tid) * inv_dim + eps);
+}
+
+// 8-simdgroup (256-thread) exact argmax with smallest-index tie-break.
+// Writes winning (val, idx) into sh_v[0] / sh_i[0] and broadcasts to all lanes.
+static inline void dmlx_tg_argmax256(
+    float lv, int li, uint tid,
+    threadgroup float* sh_v, threadgroup int* sh_i,
+    thread float& out_v, thread int& out_i
+) {
+    #pragma unroll
+    for (uint delta = 16u; delta > 0u; delta >>= 1u) {
+        const float ov = simd_shuffle_xor(lv, delta);
+        const int oi = simd_shuffle_xor(li, delta);
+        if (ov > lv || (ov == lv && oi < li)) { lv = ov; li = oi; }
+    }
+    if ((tid & 31u) == 0u) {
+        const uint w = tid >> 5u;
+        sh_v[w] = lv;
+        sh_i[w] = li;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float bv = sh_v[0];
+        int bi = sh_i[0];
+        #pragma unroll
+        for (uint w = 1u; w < 8u; ++w) {
+            if (sh_v[w] > bv || (sh_v[w] == bv && sh_i[w] < bi)) {
+                bv = sh_v[w];
+                bi = sh_i[w];
+            }
+        }
+        sh_v[0] = bv;
+        sh_i[0] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out_v = sh_v[0];
+    out_i = sh_i[0];
+}
+
+static inline float dmlx_gelu_tanh(float x) {
+    const float c = clamp(0.7978845608028654f * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    return 0.5f * x * (1.0f + tanh(c));
+}
+
+static inline float2 dmlx_gelu_tanh2(float2 x) {
+    const float2 c = clamp(0.7978845608028654f * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    return 0.5f * x * (1.0f + tanh(c));
+}
+
+// Branchless half2 0x64006400u nibble unpack (exact integers 0..15) for 8 nibbles -> FP32 dot.
+static inline float dmlx_q4_dot8_half2(uint w, float4 xa, float4 xb) {
+    const half2 h0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const float2 s = fma(float2(h0), float2(xa.x, xb.x),
+                     fma(float2(h1), float2(xa.y, xb.y),
+                     fma(float2(h2), float2(xa.z, xb.z), float2(h3) * float2(xa.w, xb.w))));
+    return s.x + s.y;
+}
+
+static inline float dmlx_q4_dot32_half2(
+    uint4 wd,
+    float4 a0, float4 a1, float4 a2, float4 a3,
+    float4 a4, float4 a5, float4 a6, float4 a7
+) {
+    return dmlx_q4_dot8_half2(wd.x, a0, a1) + dmlx_q4_dot8_half2(wd.y, a2, a3)
+         + dmlx_q4_dot8_half2(wd.z, a4, a5) + dmlx_q4_dot8_half2(wd.w, a6, a7);
+}
+
+// 8-simdgroup parallel descending prefix-sum over 256 histogram bins to locate the cutoff bin.
+static inline void dmlx_radix256_find_cut_cnt(
+    uint cnt,
+    uint need, uint tid, uint lane, uint sg,
+    threadgroup uint* sg_tot, threadgroup uint* out_cut_bin, threadgroup uint* out_above
+) {
+    const uint rev_bin = 255u - tid;
+    const uint sg_inc = simd_prefix_inclusive_sum(cnt);
+    if (lane == 31u) sg_tot[sg] = sg_inc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const uint t = (lane < 8u) ? sg_tot[lane] : 0u;
+        const uint exc = simd_prefix_exclusive_sum(t);
+        if (lane < 8u) sg_tot[lane] = exc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint inc = sg_tot[sg] + sg_inc;
+    const uint exc = inc - cnt;
+    if (cnt > 0u && exc < need && inc >= need) {
+        *out_cut_bin = rev_bin;
+        *out_above = exc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void dmlx_radix256_find_cut(
+    const threadgroup atomic_uint* hist,
+    uint need, uint tid, uint lane, uint sg,
+    threadgroup uint* sg_tot, threadgroup uint* out_cut_bin, threadgroup uint* out_above
+) {
+    const uint cnt = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
+    dmlx_radix256_find_cut_cnt(cnt, need, tid, lane, sg, sg_tot, out_cut_bin, out_above);
+}
+
+static inline void dmlx_radix256_find_cut_u32(
+    const threadgroup uint* hist,
+    uint need, uint tid, uint lane, uint sg,
+    threadgroup uint* sg_tot, threadgroup uint* out_cut_bin, threadgroup uint* out_above
+) {
+    dmlx_radix256_find_cut_cnt(hist[255u - tid], need, tid, lane, sg, sg_tot, out_cut_bin, out_above);
+}
+
 // Apple Silicon simdgroup_matrix<T, 8, 8> lane-to-(row, col) coordinate map.
 static inline uint dmlx_mma_fm(uint lane) {
     const uint qid = lane >> 2u;
@@ -262,71 +392,6 @@ kernel void dmlx_sample_topk_part_f32(
     dmlx_sample_topk_part_impl<float>(logits, part_val, part_idx, params[0], params[1], tid, tgid, sm_v, sm_i, sm_owner);
 }
 
-static inline void dmlx_sample_topk_reduce_impl(
-    const device float* part_val,
-    const device int* part_idx,
-    const device ulong* key_pos,
-    device int* out_ids,
-    uint K_in,
-    float inv_temp,
-    float top_p,
-    ulong seed,
-    uint row
-) {
-    constexpr uint SHARDS = 32u;
-    const uint K = min(K_in, 32u);
-    const uint pos = uint(key_pos[row]);
-    const device float* pv = part_val + row * SHARDS * 32u;
-    const device int* pi = part_idx + row * SHARDS * 32u;
-
-    uint ptr[32];
-    for (uint s = 0u; s < SHARDS; ++s) ptr[s] = 0u;
-    float top_v[32];
-    int top_i[32];
-    for (uint k = 0u; k < K; ++k) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff;
-        uint bs = 0u;
-        for (uint s = 0u; s < SHARDS; ++s) {
-            const uint p = ptr[s];
-            if (p < K) {
-                const float v = pv[s * 32u + p];
-                const int idx = pi[s * 32u + p];
-                if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; bs = s; }
-            }
-        }
-        top_v[k] = bv;
-        top_i[k] = bi;
-        ptr[bs]++;
-    }
-    if (top_i[0] == 0x7fffffff) { out_ids[row] = 0; return; }
-
-    float scaled[32];
-    const float mx = top_v[0] * inv_temp;
-    float sum_e = 0.0f;
-    for (uint k = 0u; k < K; ++k) {
-        if (top_i[k] == 0x7fffffff) { scaled[k] = -INFINITY; continue; }
-        scaled[k] = top_v[k] * inv_temp;
-        sum_e += exp(scaled[k] - mx);
-    }
-    const float inv_sum = 1.0f / max(sum_e, 1e-30f);
-    float cum = 0.0f;
-    float best_g = -INFINITY;
-    int best_tok = top_i[0];
-    for (uint k = 0u; k < K; ++k) {
-        if (top_i[k] == 0x7fffffff) break;
-        if (k > 0u && top_p < 1.0f && cum >= top_p) break;
-        const float p = exp(scaled[k] - mx) * inv_sum;
-        cum += p;
-        const float g = scaled[k] + dmlx_keyed_gumbel(seed, pos, uint(top_i[k]));
-        if (g > best_g || (g == best_g && top_i[k] < best_tok)) {
-            best_g = g;
-            best_tok = top_i[k];
-        }
-    }
-    out_ids[row] = best_tok;
-}
-
 struct DmlxRejectRow {
     uint  cand_ids[16];
     float cand_q[16];
@@ -438,110 +503,6 @@ static inline int dmlx_reject_sample_from_topk(
     constant DmlxRejectRow& rr
 ) {
     return dmlx_reject_sample_from_topk_impl<constant DmlxRejectRow&>(kept_id, kept_prob, M, rr);
-}
-
-kernel void dmlx_sample_topk_reduce_single_reject(
-    const device float* part_val    [[buffer(0)]],
-    const device int* part_idx      [[buffer(1)]],
-    const device ulong* key_pos     [[buffer(2)]],
-    device int* out_ids             [[buffer(3)]],
-    constant uint* params           [[buffer(4)]], // [K, temp_bits, top_p_bits, seed_lo, seed_hi]
-    constant DmlxRejectRow* rej     [[buffer(5)]],
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint row                        [[threadgroup_position_in_grid]]
-) {
-    if (tid != 0u) return;
-    const float inv_temp = 1.0f / max(as_type<float>(params[1]), 1e-6f);
-    const float top_p = as_type<float>(params[2]);
-    const ulong seed = ulong(params[3]) | (ulong(params[4]) << 32);
-    if (rej[row].active == 0u) {
-        dmlx_sample_topk_reduce_impl(part_val, part_idx, key_pos, out_ids, params[0], inv_temp, top_p, seed, row);
-        return;
-    }
-    constexpr uint SHARDS = 32u;
-    const uint K = min(params[0], 32u);
-    const device float* pv = part_val + row * SHARDS * 32u;
-    const device int* pi = part_idx + row * SHARDS * 32u;
-    uint ptr[32];
-    for (uint s = 0u; s < SHARDS; ++s) ptr[s] = 0u;
-    float top_v[32];
-    int top_i[32];
-    for (uint k = 0u; k < K; ++k) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff;
-        uint bs = 0u;
-        for (uint s = 0u; s < SHARDS; ++s) {
-            const uint p = ptr[s];
-            if (p < K) {
-                const float v = pv[s * 32u + p];
-                const int idx = pi[s * 32u + p];
-                if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; bs = s; }
-            }
-        }
-        top_v[k] = bv;
-        top_i[k] = bi;
-        ptr[bs]++;
-    }
-    if (top_i[0] == 0x7fffffff) { out_ids[row] = 0; return; }
-    float scaled[32];
-    const float mx = top_v[0] * inv_temp;
-    float sum_e = 0.0f;
-    for (uint k = 0u; k < K; ++k) {
-        if (top_i[k] == 0x7fffffff) { scaled[k] = -INFINITY; continue; }
-        scaled[k] = top_v[k] * inv_temp;
-        sum_e += exp(scaled[k] - mx);
-    }
-    const float inv_sum = 1.0f / max(sum_e, 1e-30f);
-    int kept_id[32];
-    float kept_prob[32];
-    uint M = 0u;
-    float cum = 0.0f;
-    float kept_sum = 0.0f;
-    for (uint k = 0u; k < K; ++k) {
-        if (top_i[k] == 0x7fffffff) break;
-        if (k > 0u && top_p < 1.0f && cum >= top_p) break;
-        const float pr = exp(scaled[k] - mx) * inv_sum;
-        cum += pr;
-        kept_id[M] = top_i[k];
-        kept_prob[M] = pr;
-        kept_sum += pr;
-        M++;
-    }
-    const float inv_kept = 1.0f / max(kept_sum, 1e-30f);
-    for (uint j = 0u; j < M; ++j) kept_prob[j] *= inv_kept;
-    out_ids[row] = dmlx_reject_sample_from_topk(kept_id, kept_prob, M, rej[row]);
-}
-
-kernel void dmlx_sample_topk_reduce_single(
-    const device float* part_val    [[buffer(0)]],
-    const device int* part_idx      [[buffer(1)]],
-    const device ulong* key_pos     [[buffer(2)]],
-    device int* out_ids             [[buffer(3)]],
-    constant uint* params           [[buffer(4)]], // [K, temp_bits, top_p_bits, seed_lo, seed_hi]
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint row                        [[threadgroup_position_in_grid]]
-) {
-    if (tid != 0u) return;
-    const float inv_temp = 1.0f / max(as_type<float>(params[1]), 1e-6f);
-    const ulong seed = ulong(params[3]) | (ulong(params[4]) << 32);
-    dmlx_sample_topk_reduce_impl(part_val, part_idx, key_pos, out_ids, params[0], inv_temp, as_type<float>(params[2]), seed, row);
-}
-
-kernel void dmlx_sample_topk_reduce_dual(
-    const device float* part_val    [[buffer(0)]],
-    const device int* part_idx      [[buffer(1)]],
-    const device ulong* key_pos     [[buffer(2)]],
-    device int* out_ids             [[buffer(3)]],
-    constant uint* params           [[buffer(4)]], // [K, temp_bits, top_p_bits, seed_a_lo, seed_a_hi, split_row, seed_b_lo, seed_b_hi]
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint row                        [[threadgroup_position_in_grid]]
-) {
-    if (tid != 0u) return;
-    const float inv_temp = 1.0f / max(as_type<float>(params[1]), 1e-6f);
-    const ulong seed = (row < params[5])
-        ? (ulong(params[3]) | (ulong(params[4]) << 32))
-        : (ulong(params[6]) | (ulong(params[7]) << 32));
-    dmlx_sample_topk_reduce_impl(part_val, part_idx, key_pos, out_ids, params[0], inv_temp, as_type<float>(params[2]), seed, row);
 }
 
 // Per-row heterogeneous sampling descriptor (32 bytes, matches C/Zig DmlxRowSampleParams).

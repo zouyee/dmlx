@@ -13,8 +13,18 @@ const std = @import("std");
 /// tokens split at a max_tokens boundary). JSON must be valid Unicode, so
 /// invalid bytes are replaced with U+FFFD instead of being copied verbatim.
 pub fn jsonEscapeInto(list: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
+    try list.ensureUnusedCapacity(allocator, text.len);
     var i: usize = 0;
     while (i < text.len) {
+        const run_start = i;
+        while (i < text.len) {
+            const c = text[i];
+            if (c < 0x20 or c >= 0x80 or c == '"' or c == '\\') break;
+            i += 1;
+        }
+        if (i > run_start) try list.appendSlice(allocator, text[run_start..i]);
+        if (i >= text.len) break;
+
         const ch = text[i];
         i += 1;
         switch (ch) {
@@ -30,8 +40,6 @@ pub fn jsonEscapeInto(list: *std.ArrayList(u8), allocator: std.mem.Allocator, te
                     var buf: [6]u8 = undefined;
                     const s = try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{ch});
                     try list.appendSlice(allocator, s);
-                } else if (ch < 0x80) {
-                    try list.append(allocator, ch);
                 } else {
                     const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch {
                         try list.appendSlice(allocator, "\xEF\xBF\xBD");
@@ -52,6 +60,45 @@ pub fn jsonEscapeInto(list: *std.ArrayList(u8), allocator: std.mem.Allocator, te
             },
         }
     }
+}
+
+/// Build an OpenAI-style `{"error":{"message":...,"type":...,"code":...}}` JSON body.
+pub fn errorJsonAlloc(
+    allocator: std.mem.Allocator,
+    err_type: []const u8,
+    code: ?[]const u8,
+    message: []const u8,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"error\":{\"message\":\"");
+    try jsonEscapeInto(&out, allocator, message);
+    try out.appendSlice(allocator, "\",\"type\":\"");
+    try jsonEscapeInto(&out, allocator, err_type);
+    try out.append(allocator, '"');
+    if (code) |c| {
+        try out.appendSlice(allocator, ",\"code\":\"");
+        try jsonEscapeInto(&out, allocator, c);
+        try out.append(allocator, '"');
+    }
+    try out.appendSlice(allocator, "}}");
+    return out.toOwnedSlice(allocator);
+}
+
+/// Build an Anthropic-style `{"type":"error","error":{"type":"invalid_request_error","message":...}}` JSON body.
+pub fn anthropicErrorJsonAlloc(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"");
+    try jsonEscapeInto(&out, allocator, message);
+    try out.appendSlice(allocator, "\"}}");
+    return out.toOwnedSlice(allocator);
+}
+
+/// Wait on a single fd via kernel `poll(2)` (replaces busy 1ms sleeps on non-blocking sockets).
+pub fn pollFd(fd: std.posix.fd_t, events: i16, timeout_ms: i32) i32 {
+    var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+    return std.c.poll(&pfd, 1, timeout_ms);
 }
 
 /// Detect the architecture name from config.json's "architectures" field.

@@ -34,6 +34,23 @@ static inline float tg_max256(float v, threadgroup float *red, uint tid) {
     return max(m0, m1);
 }
 
+static inline device char *pick_seg8(
+    uint seg, device char *o0, device char *o1, device char *o2, device char *o3,
+    device char *o4, device char *o5, device char *o6, device char *o7
+) {
+    return seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3
+         : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;
+}
+
+static inline void unpack_u4_f4(uint w, thread float4 &q0, thread float4 &q1) {
+    const half2 ha = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 hb = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 hc = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 hd = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    q0 = float4(ha.x, hb.x, hc.x, hd.x);
+    q1 = float4(ha.y, hb.y, hc.y, hd.y);
+}
+
 constant bool RQ_ROT [[function_constant(0)]];
 
 kernel void requant(
@@ -100,7 +117,7 @@ kernel void requant(
         const uint nb256 = p.cols / 256u;
         for (uint b = 0; b < nb256; ++b) {
             const uint seg = b / 10u;
-            device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;
+            device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
             const uint stride = p.out_stride[seg];
             uint off = (b % 10u) * 256u + tid;
             o[(size_t)row * stride + off] = (char)clamp(rint(vals[b] * inv), -127.0f, 127.0f);
@@ -109,7 +126,7 @@ kernel void requant(
         const uint nb = p.cols / 512u;
         for (uint b = 0; b < nb; ++b) {
             const uint seg = b / 5u;
-            device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;
+            device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
             const uint stride = p.out_stride[seg];
             for (uint j = 0; j < 2; ++j) {
                 uint off = (b % 5u) * 512u + tid + 256u * j;
@@ -157,16 +174,11 @@ kernel void stage(
         const size_t g = (size_t)src * p.sb_stride + (col0 >> 6);
         const float s = bf(sc[g]), m = bf(bi[g]);
         const uint seg = block / 10u;
-        device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;
+        device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
         const uint stride = seg + 1u < p.n_segs ? p.out_stride0 : p.out_stride_last;
         device char4 *dst = (device char4 *)(o + (size_t)row * stride + (block % 10u) * 256u + lane * 8u);
-        const uint ww = *wr;
-        const half2 h0a = as_type<half2>((ww & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h0b = as_type<half2>(((ww >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h0c = as_type<half2>(((ww >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h0d = as_type<half2>(((ww >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const float4 q0 = float4(h0a.x, h0b.x, h0c.x, h0d.x);
-        const float4 q1 = float4(h0a.y, h0b.y, h0c.y, h0d.y);
+        float4 q0, q1;
+        unpack_u4_f4(*wr, q0, q1);
         const float si = s * inv, mi = m * inv;
         dst[0] = char4(clamp(rint(fma(q0, si, mi)), -127.0f, 127.0f));
         dst[1] = char4(clamp(rint(fma(q1, si, mi)), -127.0f, 127.0f));
@@ -176,22 +188,13 @@ kernel void stage(
         const size_t g = (size_t)src * p.sb_stride + (col0 >> 6);
         const float s = bf(sc[g]), m = bf(bi[g]);
         const uint seg = block / 5u;
-        device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;
+        device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
         const uint stride = seg + 1u < p.n_segs ? p.out_stride0 : p.out_stride_last;
         device char4 *dst = (device char4 *)(o + (size_t)row * stride + (block % 5u) * 512u + lane * 16u);
         const uint2 ww = *((device const uint2 *)wr);
-        const half2 h0a = as_type<half2>((ww.x & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h0b = as_type<half2>(((ww.x >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h0c = as_type<half2>(((ww.x >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h0d = as_type<half2>(((ww.x >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h1a = as_type<half2>((ww.y & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h1b = as_type<half2>(((ww.y >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h1c = as_type<half2>(((ww.y >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 h1d = as_type<half2>(((ww.y >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const float4 q0 = float4(h0a.x, h0b.x, h0c.x, h0d.x);
-        const float4 q1 = float4(h0a.y, h0b.y, h0c.y, h0d.y);
-        const float4 q2 = float4(h1a.x, h1b.x, h1c.x, h1d.x);
-        const float4 q3 = float4(h1a.y, h1b.y, h1c.y, h1d.y);
+        float4 q0, q1, q2, q3;
+        unpack_u4_f4(ww.x, q0, q1);
+        unpack_u4_f4(ww.y, q2, q3);
         float4 v0 = fma(q0, s, m), v1 = fma(q1, s, m), v2 = fma(q2, s, m), v3 = fma(q3, s, m);
         v0 = wht4(v0); v1 = wht4(v1); v2 = wht4(v2); v3 = wht4(v3);
         float4 t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;

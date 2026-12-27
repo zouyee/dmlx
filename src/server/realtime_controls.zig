@@ -273,12 +273,15 @@ pub const BoundedFrameQueue = struct {
         if (self.count == 0) self.head = 0;
     }
 
-    pub fn push(self: *BoundedFrameQueue, data: []const u8, droppable: bool) !bool {
-        if (droppable and data.len > self.max_bytes) {
+    /// Take ownership of an already heap-allocated `payload` (from `self.allocator`),
+    /// avoiding a duplicate copy when pushing framed JSON events. Frees `payload` on drop or error.
+    pub fn pushOwned(self: *BoundedFrameQueue, payload: []u8, droppable: bool) !bool {
+        if (droppable and payload.len > self.max_bytes) {
+            self.allocator.free(payload);
             self.dropped_frames += 1;
             return false;
         }
-        while (self.count >= self.max_frames or (self.total_bytes +| data.len) > self.max_bytes) {
+        while (self.count >= self.max_frames or (self.total_bytes +| payload.len) > self.max_bytes) {
             // Evict oldest droppable frame first; if none and incoming is droppable, drop incoming.
             var evicted = false;
             for (0..self.count) |i| {
@@ -292,24 +295,32 @@ pub const BoundedFrameQueue = struct {
             }
             if (!evicted) {
                 if (droppable) {
+                    self.allocator.free(payload);
                     self.dropped_frames += 1;
                     return false;
                 }
                 // Hard safety ceiling for non-droppable control/text frames under stalled clients.
-                if (self.count >= (self.max_frames *| 4) or (self.total_bytes +| data.len) > (self.max_bytes *| 4)) {
+                if (self.count >= (self.max_frames *| 4) or (self.total_bytes +| payload.len) > (self.max_bytes *| 4)) {
+                    self.allocator.free(payload);
                     return error.QueueOverflow;
                 }
                 break;
             }
         }
-        try self.ensureRingCapacity(self.count + 1);
-        const copy = try self.allocator.dupe(u8, data);
-        errdefer self.allocator.free(copy);
+        self.ensureRingCapacity(self.count + 1) catch |err| {
+            self.allocator.free(payload);
+            return err;
+        };
         const tail = (self.head + self.count) % self.buf.len;
-        self.buf[tail] = .{ .payload = copy, .droppable = droppable };
+        self.buf[tail] = .{ .payload = payload, .droppable = droppable };
         self.count += 1;
-        self.total_bytes += copy.len;
+        self.total_bytes += payload.len;
         return true;
+    }
+
+    pub fn push(self: *BoundedFrameQueue, data: []const u8, droppable: bool) !bool {
+        const copy = try self.allocator.dupe(u8, data);
+        return self.pushOwned(copy, droppable);
     }
 
     pub fn pop(self: *BoundedFrameQueue) ?[]u8 {

@@ -30,21 +30,7 @@ pub const DType = enum {
     BOOL,
 
     pub fn fromStr(s: []const u8) ?DType {
-        if (std.mem.eql(u8, s, "F32")) return .F32;
-        if (std.mem.eql(u8, s, "BF16")) return .BF16;
-        if (std.mem.eql(u8, s, "U32")) return .U32;
-        if (std.mem.eql(u8, s, "U8")) return .U8;
-        if (std.mem.eql(u8, s, "I8")) return .I8;
-        if (std.mem.eql(u8, s, "I64")) return .I64;
-        if (std.mem.eql(u8, s, "U64")) return .U64;
-        if (std.mem.eql(u8, s, "U16")) return .U16;
-        if (std.mem.eql(u8, s, "I32")) return .I32;
-        if (std.mem.eql(u8, s, "F16")) return .F16;
-        if (std.mem.eql(u8, s, "F8_E4M3")) return .F8_E4M3;
-        if (std.mem.eql(u8, s, "F8_E5M2")) return .F8_E5M2;
-        if (std.mem.eql(u8, s, "F4_E2M1")) return .F4_E2M1;
-        if (std.mem.eql(u8, s, "BOOL")) return .BOOL;
-        return null;
+        return std.meta.stringToEnum(DType, s);
     }
 
     pub fn byteSize(self: DType) u8 {
@@ -178,89 +164,35 @@ pub const TensorIndex = struct {
         return buf;
     }
 
-    /// Load tensor as F32. If dtype is BF16, converts to F32. If already F32, copies.
+    /// Load tensor as F32 (converts BF16/F16/FP8 when needed).
     pub fn loadF32(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]f32 {
         const info = self.entries.get(name) orelse return error.TensorNotFound;
-        switch (info.dtype) {
-            .F32 => {
-                const buf = try self.loadRaw(name, allocator);
-                defer allocator.free(buf);
-                if (buf.len != info.n_elems * @sizeOf(f32)) return error.UnexpectedTensorSize;
-                const f32buf = try allocator.alloc(f32, info.n_elems);
-                @memcpy(std.mem.sliceAsBytes(f32buf), buf);
-                return f32buf;
-            },
-            .BF16 => {
-                const raw = try self.loadRaw(name, allocator);
-                defer allocator.free(raw);
-                if (raw.len != info.n_elems * 2) return error.UnexpectedTensorSize;
-                const out = try allocator.alloc(f32, info.n_elems);
-                for (out, 0..) |*d, i| {
-                    const h = std.mem.readInt(u16, raw[2 * i ..][0..2], .little);
-                    d.* = @bitCast(@as(u32, h) << 16);
-                }
-                return out;
-            },
-            .F16 => {
-                const raw = try self.loadRaw(name, allocator);
-                defer allocator.free(raw);
-                if (raw.len != info.n_elems * 2) return error.UnexpectedTensorSize;
-                const out = try allocator.alloc(f32, info.n_elems);
-                for (out, 0..) |*d, i| {
-                    d.* = f16ToF32(std.mem.readInt(u16, raw[2 * i ..][0..2], .little));
-                }
-                return out;
-            },
-            .F8_E4M3 => {
-                const raw = try self.loadRaw(name, allocator);
-                defer allocator.free(raw);
-                if (raw.len != info.n_elems) return error.UnexpectedTensorSize;
-                const out = try allocator.alloc(f32, info.n_elems);
-                for (out, raw) |*d, b| d.* = fp8E4m3ToF32(b);
-                return out;
-            },
-            .F8_E5M2 => {
-                const raw = try self.loadRaw(name, allocator);
-                defer allocator.free(raw);
-                if (raw.len != info.n_elems) return error.UnexpectedTensorSize;
-                const out = try allocator.alloc(f32, info.n_elems);
-                for (out, raw) |*d, b| d.* = fp8E5m2ToF32(b);
-                return out;
-            },
-            else => return error.UnsupportedDTypeForF32,
-        }
+        const out = try allocator.alloc(f32, @intCast(info.n_elems));
+        errdefer allocator.free(out);
+        try self.loadAsF32Into(null, name, out, allocator);
+        return out;
     }
 
-    /// Load tensor as []u32. Tensor must be U32 dtype.
+    fn loadTyped(self: *const TensorIndex, comptime T: type, expected: DType, name: []const u8, allocator: std.mem.Allocator) ![]T {
+        const info = self.entries.get(name) orelse return error.TensorNotFound;
+        if (info.dtype != expected) return error.WrongDType;
+        if (info.data_len != info.n_elems * @sizeOf(T)) return error.UnexpectedTensorSize;
+        const out = try allocator.alloc(T, @intCast(info.n_elems));
+        errdefer allocator.free(out);
+        try preadFull(info.shard_path, std.mem.sliceAsBytes(out), info.data_offset);
+        return out;
+    }
+
     pub fn loadU32(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]u32 {
-        const info = self.entries.get(name) orelse return error.TensorNotFound;
-        if (info.dtype != .U32) return error.WrongDType;
-        const raw = try self.loadRaw(name, allocator);
-        defer allocator.free(raw);
-        if (raw.len != info.n_elems * @sizeOf(u32)) return error.UnexpectedTensorSize;
-        const out = try allocator.alloc(u32, info.n_elems);
-        @memcpy(std.mem.sliceAsBytes(out), raw);
-        return out;
+        return self.loadTyped(u32, .U32, name, allocator);
     }
 
-    /// Load tensor as []u8. Tensor must be U8 dtype.
     pub fn loadU8(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]u8 {
-        const info = self.entries.get(name) orelse return error.TensorNotFound;
-        if (info.dtype != .U8) return error.WrongDType;
-        return self.loadRaw(name, allocator);
+        return self.loadTyped(u8, .U8, name, allocator);
     }
 
-    /// Load tensor as []i64 (copies into 8-byte aligned allocation).
     pub fn loadI64(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]i64 {
-        const info = self.entries.get(name) orelse return error.TensorNotFound;
-        if (info.dtype != .I64) return error.WrongDType;
-        const raw = try self.loadRaw(name, allocator);
-        defer allocator.free(raw);
-        if (raw.len != info.n_elems * @sizeOf(i64)) return error.UnexpectedTensorSize;
-        // Allocate with alignment guarantee for i64
-        const out = try allocator.alloc(i64, info.n_elems);
-        @memcpy(std.mem.sliceAsBytes(out), raw);
-        return out;
+        return self.loadTyped(i64, .I64, name, allocator);
     }
 
     /// Load BF16 tensor and convert scales/biases to F32.
@@ -379,7 +311,7 @@ pub const TensorIndex = struct {
         }
     }
 
-    /// Load a 2D [rows, cols] BF16/F32 tensor and store its transpose [cols, rows] in `dst_f32`.
+    /// Load a 2D [rows, cols] F32/BF16/F16/FP8 tensor and store its transpose [cols, rows] in `dst_f32`.
     pub fn loadTransposedToF32Into(
         self: *const TensorIndex,
         pool: ?*FdPool,
@@ -389,30 +321,14 @@ pub const TensorIndex = struct {
         dst_f32: []f32,
         scratch_alloc: std.mem.Allocator,
     ) !void {
-        const info = self.entries.get(name) orelse return error.TensorNotFound;
-        if (rows * cols != info.n_elems or dst_f32.len != rows * cols) return error.UnexpectedTensorSize;
-        switch (info.dtype) {
-            .F32 => {
-                const raw = try scratch_alloc.alloc(f32, rows * cols);
-                defer scratch_alloc.free(raw);
-                try self.preadInto(pool, name, std.mem.sliceAsBytes(raw));
-                for (0..rows) |r| {
-                    for (0..cols) |c_idx| {
-                        dst_f32[c_idx * rows + r] = raw[r * cols + c_idx];
-                    }
-                }
-            },
-            .BF16 => {
-                const raw = try scratch_alloc.alloc(u16, rows * cols);
-                defer scratch_alloc.free(raw);
-                try self.preadInto(pool, name, std.mem.sliceAsBytes(raw));
-                for (0..rows) |r| {
-                    for (0..cols) |c_idx| {
-                        dst_f32[c_idx * rows + r] = @bitCast(@as(u32, raw[r * cols + c_idx]) << 16);
-                    }
-                }
-            },
-            else => return error.UnsupportedDTypeForF32,
+        if (dst_f32.len != rows * cols) return error.UnexpectedTensorSize;
+        const raw = try scratch_alloc.alloc(f32, rows * cols);
+        defer scratch_alloc.free(raw);
+        try self.loadAsF32Into(pool, name, raw, scratch_alloc);
+        for (0..rows) |r| {
+            for (0..cols) |c_idx| {
+                dst_f32[c_idx * rows + r] = raw[r * cols + c_idx];
+            }
         }
     }
 };
@@ -599,25 +515,15 @@ pub fn dequantMxfp4Block(packed16: *const [16]u8, scale_e8m0: u8, out32: *[32]f3
     }
 }
 
-/// pread the entire `len` bytes from `path` at `offset` into `buf`.
-fn preadFull(shard_path: []const u8, buf: []u8, offset: u64) !void {
+/// pread `buf.len` bytes from `shard_path` at `offset` into `buf`.
+pub fn preadFull(shard_path: []const u8, buf: []u8, offset: u64) !void {
     const path_z = try std.heap.c_allocator.dupeZ(u8, shard_path);
     defer std.heap.c_allocator.free(path_z);
 
     const fd = std.c.open(path_z.ptr, .{});
     if (fd < 0) return error.FileOpenFailed;
     defer _ = std.c.close(fd);
-
-    var total_read: usize = 0;
-    while (total_read < buf.len) {
-        const n = std.c.pread(fd, buf.ptr + total_read, buf.len - total_read, @intCast(offset + total_read));
-        if (n < 0) {
-            if (std.c.errno(n) == .INTR) continue;
-            return error.PreadFailed;
-        }
-        if (n == 0) return error.UnexpectedEof;
-        total_read += @intCast(n);
-    }
+    try preadFullFd(fd, buf, offset);
 }
 
 /// Read entire file into caller-owned buffer.
@@ -635,12 +541,7 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 
     const buf = try allocator.alloc(u8, file_size);
     errdefer allocator.free(buf);
-    var total: usize = 0;
-    while (total < file_size) {
-        const n = std.c.pread(fd, buf.ptr + total, file_size - total, @intCast(total));
-        if (n <= 0) return error.ReadFailed;
-        total += @intCast(n);
-    }
+    try preadFullFd(fd, buf, 0);
     return buf;
 }
 

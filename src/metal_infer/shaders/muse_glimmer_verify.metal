@@ -124,183 +124,131 @@ kernel void muse_centered_rms_norm(
     }
 }
 
-// Fused PostNorm + ResidualAdd + NextSublayerNorm (`addRmsResidualRms` pattern
-// from splash MuseGlimmerTarget): computes
-//   h_new = res + rms_norm(x, 1 + w_post, post_eps)
-//   out   = rms_norm(h_new, next_centered ? (1 + w_next) : w_next, next_eps)
-// in ONE dispatch, cutting 52-layer norm dispatches from 209 -> 105.
-kernel void muse_post_norm_add_next_norm(
-    device const float *res    [[buffer(0)]],
-    device const float *x      [[buffer(1)]],
-    device const float *w_post [[buffer(2)]],
-    device const float *w_next [[buffer(3)]],
-    device float *h_out        [[buffer(4)]],
-    device float *norm_f32     [[buffer(5)]],
-    device bfloat *norm_bf16   [[buffer(6)]],
-    constant int &H            [[buffer(7)]],
-    constant float &post_eps   [[buffer(8)]],
-    constant float &next_eps   [[buffer(9)]],
-    constant int &next_cent    [[buffer(10)]],
-    constant int &out_f16      [[buffer(11)]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint tg_size               [[threads_per_threadgroup]],
-    uint t_idx                 [[threadgroup_position_in_grid]])
+static inline void muse_write_next_norm_row(
+    device const float *ho,
+    device const float *w_next,
+    device float *nf,
+    device bfloat *nb,
+    int H,
+    float inv_next,
+    int next_cent,
+    int out_f16,
+    uint tid,
+    uint tg_size)
 {
-    threadgroup float red[33];
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5u;
-    const uint nsg = tg_size >> 5u;
-    const size_t row_off = (size_t)t_idx * (size_t)H;
-    device const float *rr = res + row_off;
-    device const float *xr = x + row_off;
-    device float *ho = h_out + row_off;
-    device float *nf = norm_f32 + row_off;
-    device bfloat *nb = norm_bf16 + row_off;
     device half *nh = (device half *)nb;
-
-    const int H4 = H >> 2;
-    device const float4 *rr4 = (device const float4 *)rr;
-    device const float4 *xr4 = (device const float4 *)xr;
-    device const float4 *wp4 = (device const float4 *)w_post;
-    device const float4 *wn4 = (device const float4 *)w_next;
-    device float4 *ho4 = (device float4 *)ho;
-    device float4 *nf4 = (device float4 *)nf;
-    device half4 *nh4 = (device half4 *)nh;
-
-    float sum_post = 0.0f;
+    const float c_add = next_cent ? 1.0f : 0.0f;
     if ((H & 3) == 0) {
+        const int H4 = H >> 2;
+        device const float4 *ho4 = (device const float4 *)ho;
+        device const float4 *wn4 = (device const float4 *)w_next;
         for (int i = int(tid); i < H4; i += int(tg_size)) {
-            float4 v = xr4[i];
-            sum_post += dot(v, v);
+            const float4 val = ho4[i] * inv_next * (float4(c_add) + wn4[i]);
+            if (out_f16 != 0) {
+                ((device half4 *)nh)[i] = half4(val);
+            } else {
+                ((device float4 *)nf)[i] = val;
+                const int base = i << 2;
+                nb[base + 0] = bfloat(val.x); nb[base + 1] = bfloat(val.y);
+                nb[base + 2] = bfloat(val.z); nb[base + 3] = bfloat(val.w);
+            }
         }
     } else {
         for (int i = int(tid); i < H; i += int(tg_size)) {
-            float v = xr[i];
-            sum_post += v * v;
+            const float val = ho[i] * inv_next * (c_add + w_next[i]);
+            if (out_f16 != 0) nh[i] = half(val);
+            else { nf[i] = val; nb[i] = bfloat(val); }
         }
     }
-    float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
+}
+
+// Fused PostNorm + ResidualAdd + NextSublayerNorm (`addRmsResidualRms` pattern
+// from splash MuseGlimmerTarget): cuts 52-layer norm dispatches from 209 -> 105.
+kernel void muse_post_norm_add_next_norm(
+    device const float *res [[buffer(0)]], device const float *x [[buffer(1)]],
+    device const float *w_post [[buffer(2)]], device const float *w_next [[buffer(3)]],
+    device float *h_out [[buffer(4)]], device float *norm_f32 [[buffer(5)]],
+    device bfloat *norm_bf16 [[buffer(6)]], constant int &H [[buffer(7)]],
+    constant float &post_eps [[buffer(8)]], constant float &next_eps [[buffer(9)]],
+    constant int &next_cent [[buffer(10)]], constant int &out_f16 [[buffer(11)]],
+    uint tid [[thread_index_in_threadgroup]], uint tg_size [[threads_per_threadgroup]],
+    uint t_idx [[threadgroup_position_in_grid]])
+{
+    threadgroup float red[33];
+    const uint lane = tid & 31u, sg = tid >> 5u, nsg = tg_size >> 5u;
+    const size_t row_off = (size_t)t_idx * (size_t)H;
+    device const float *rr = res + row_off, *xr = x + row_off;
+    device float *ho = h_out + row_off;
+
+    float sum_post = 0.0f;
+    if ((H & 3) == 0) {
+        const int H4 = H >> 2;
+        device const float4 *xr4 = (device const float4 *)xr;
+        for (int i = int(tid); i < H4; i += int(tg_size)) { const float4 v = xr4[i]; sum_post += dot(v, v); }
+    } else {
+        for (int i = int(tid); i < H; i += int(tg_size)) { const float v = xr[i]; sum_post += v * v; }
+    }
+    const float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
 
     float sum_next = 0.0f;
     if ((H & 3) == 0) {
+        const int H4 = H >> 2;
+        device const float4 *rr4 = (device const float4 *)rr;
+        device const float4 *xr4 = (device const float4 *)xr;
+        device const float4 *wp4 = (device const float4 *)w_post;
+        device float4 *ho4 = (device float4 *)ho;
         for (int i = int(tid); i < H4; i += int(tg_size)) {
-            float4 hn = rr4[i] + xr4[i] * inv_post * (float4(1.0f) + wp4[i]);
+            const float4 hn = rr4[i] + xr4[i] * inv_post * (float4(1.0f) + wp4[i]);
             ho4[i] = hn;
             sum_next += dot(hn, hn);
         }
     } else {
         for (int i = int(tid); i < H; i += int(tg_size)) {
-            float hn = rr[i] + xr[i] * inv_post * (1.0f + w_post[i]);
+            const float hn = rr[i] + xr[i] * inv_post * (1.0f + w_post[i]);
             ho[i] = hn;
             sum_next += hn * hn;
         }
     }
-    float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
-
-    if (out_f16 != 0) {
-        if ((H & 3) == 0) {
-            const float c_add = next_cent ? 1.0f : 0.0f;
-            for (int i = int(tid); i < H4; i += int(tg_size)) {
-                float4 val = ho4[i] * inv_next * (float4(c_add) + wn4[i]);
-                nh4[i] = half4(val);
-            }
-        } else {
-            for (int i = int(tid); i < H; i += int(tg_size)) {
-                float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
-                float val = ho[i] * inv_next * scale;
-                nh[i] = half(val);
-            }
-        }
-    } else if ((H & 3) == 0) {
-        const float c_add = next_cent ? 1.0f : 0.0f;
-        for (int i = int(tid); i < H4; i += int(tg_size)) {
-            float4 val = ho4[i] * inv_next * (float4(c_add) + wn4[i]);
-            nf4[i] = val;
-            int base = i << 2;
-            nb[base + 0] = bfloat(val.x);
-            nb[base + 1] = bfloat(val.y);
-            nb[base + 2] = bfloat(val.z);
-            nb[base + 3] = bfloat(val.w);
-        }
-    } else {
-        for (int i = int(tid); i < H; i += int(tg_size)) {
-            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
-            float val = ho[i] * inv_next * scale;
-            nf[i] = val;
-            nb[i] = bfloat(val);
-        }
-    }
+    const float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
+    muse_write_next_norm_row(ho, w_next, norm_f32 + row_off, norm_bf16 + row_off, H, inv_next, next_cent, out_f16, tid, tg_size);
 }
 
-// Fused ANE FFN output unpack (transposed [H+1, y_stride] fp16 * tx * hscale)
-// + optional GPU tail FFN channel sum + post_feedforward_layernorm + residual add
-// + next layer input_ln (or final_norm).
+// Fused ANE FFN output unpack + optional GPU tail + post_ffn_ln + residual + next norm.
 kernel void muse_ane_join_post_ffn_add_next_norm(
-    device const float *res     [[buffer(0)]],
-    device const half *ane_y    [[buffer(1)]],
-    device const half *ane_tx   [[buffer(2)]],
-    device const float *w_post  [[buffer(3)]],
-    device const float *w_next  [[buffer(4)]],
-    device float *h_out         [[buffer(5)]],
-    device float *norm_f32      [[buffer(6)]],
-    device bfloat *norm_bf16    [[buffer(7)]],
-    constant int &H             [[buffer(8)]],
-    constant uint &y_stride     [[buffer(9)]],
-    constant float &post_eps    [[buffer(10)]],
-    constant float &next_eps    [[buffer(11)]],
-    constant int &next_cent     [[buffer(12)]],
-    constant int &out_f16       [[buffer(13)]],
-    device const float *gpu_ffn [[buffer(14)]],
-    constant int &has_gpu_ffn   [[buffer(15)]],
-    uint tid                    [[thread_index_in_threadgroup]],
-    uint tg_size                [[threads_per_threadgroup]],
-    uint t_idx                  [[threadgroup_position_in_grid]])
+    device const float *res [[buffer(0)]], device const half *ane_y [[buffer(1)]],
+    device const half *ane_tx [[buffer(2)]], device const float *w_post [[buffer(3)]],
+    device const float *w_next [[buffer(4)]], device float *h_out [[buffer(5)]],
+    device float *norm_f32 [[buffer(6)]], device bfloat *norm_bf16 [[buffer(7)]],
+    constant int &H [[buffer(8)]], constant uint &y_stride [[buffer(9)]],
+    constant float &post_eps [[buffer(10)]], constant float &next_eps [[buffer(11)]],
+    constant int &next_cent [[buffer(12)]], constant int &out_f16 [[buffer(13)]],
+    device const float *gpu_ffn [[buffer(14)]], constant int &has_gpu_ffn [[buffer(15)]],
+    uint tid [[thread_index_in_threadgroup]], uint tg_size [[threads_per_threadgroup]],
+    uint t_idx [[threadgroup_position_in_grid]])
 {
     threadgroup float red[33];
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5u;
-    const uint nsg = tg_size >> 5u;
+    const uint lane = tid & 31u, sg = tid >> 5u, nsg = tg_size >> 5u;
     const size_t row_off = (size_t)t_idx * (size_t)H;
-    device const float *rr = res + row_off;
-    device const float *gf = gpu_ffn + row_off;
+    device const float *rr = res + row_off, *gf = gpu_ffn + row_off;
     device float *ho = h_out + row_off;
-    device float *nf = norm_f32 + row_off;
-    device bfloat *nb = norm_bf16 + row_off;
-    device half *nh = (device half *)nb;
-
     const float ane_scale = float(ane_tx[t_idx]) * float(ane_y[(size_t)H * (size_t)y_stride + (size_t)t_idx]);
 
     float sum_post = 0.0f;
     for (int i = int(tid); i < H; i += int(tg_size)) {
-        float v = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale +
-                  (has_gpu_ffn ? gf[i] : 0.0f);
+        const float v = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale + (has_gpu_ffn ? gf[i] : 0.0f);
         sum_post += v * v;
     }
-    float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
+    const float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
 
     float sum_next = 0.0f;
     for (int i = int(tid); i < H; i += int(tg_size)) {
-        float xv = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale +
-                   (has_gpu_ffn ? gf[i] : 0.0f);
-        float hn = rr[i] + xv * inv_post * (1.0f + w_post[i]);
+        const float xv = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale + (has_gpu_ffn ? gf[i] : 0.0f);
+        const float hn = rr[i] + xv * inv_post * (1.0f + w_post[i]);
         ho[i] = hn;
         sum_next += hn * hn;
     }
-    float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
-
-    if (out_f16 != 0) {
-        for (int i = int(tid); i < H; i += int(tg_size)) {
-            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
-            nh[i] = half(ho[i] * inv_next * scale);
-        }
-    } else {
-        for (int i = int(tid); i < H; i += int(tg_size)) {
-            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
-            float val = ho[i] * inv_next * scale;
-            nf[i] = val;
-            nb[i] = bfloat(val);
-        }
-    }
+    const float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
+    muse_write_next_norm_row(ho, w_next, norm_f32 + row_off, norm_bf16 + row_off, H, inv_next, next_cent, out_f16, tid, tg_size);
 }
 
 // ---------------------------------------------------------------------------
@@ -332,105 +280,50 @@ kernel void muse_f32_matvec(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Dense BF16 GEMV (T == 1 or K % 32 != 0): 4 simdgroups = 4 rows/TG, bfloat4
-// ---------------------------------------------------------------------------
-kernel void muse_bf16_gemv(
-    device const bfloat *x [[buffer(0)]],
-    device const bfloat *w [[buffer(1)]],
-    device float *out      [[buffer(2)]],
-    constant int &K        [[buffer(3)]],
-    constant int &N        [[buffer(4)]],
-    uint2 tgid             [[threadgroup_position_in_grid]],
-    uint tid               [[thread_index_in_threadgroup]])
-{
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const int row = int(tgid.x * 4u + sg);
-    const int t_idx = int(tgid.y);
-    if (row >= N) return;
-    device const bfloat *xr = x + (size_t)t_idx * (size_t)K;
-    device const bfloat *wr = w + (size_t)row * (size_t)K;
+static inline float muse_bf16_dot_row(device const bfloat *xr, device const bfloat *wr, int K, uint lane) {
     float acc = 0.0f;
     if ((K & 3) == 0) {
         const int k4 = K >> 2;
         device const bfloat4 *x4 = (device const bfloat4 *)xr;
         device const bfloat4 *w4 = (device const bfloat4 *)wr;
-        for (int i = int(lane); i < k4; i += 32) {
-            acc += dot(float4(x4[i]), float4(w4[i]));
-        }
+        for (int i = int(lane); i < k4; i += 32) acc += dot(float4(x4[i]), float4(w4[i]));
     } else {
-        for (int k = int(lane); k < K; k += 32) {
-            acc += float(xr[k]) * float(wr[k]);
-        }
+        for (int k = int(lane); k < K; k += 32) acc += float(xr[k]) * float(wr[k]);
     }
-    float total = simd_sum(acc);
-    if (lane == 0u) {
-        out[(size_t)t_idx * (size_t)N + (size_t)row] = total;
-    }
+    return simd_sum(acc);
 }
 
-// ---------------------------------------------------------------------------
-// Fused Single-Dispatch BF16 Q+K+V+Gate GEMV (T == 1): 4x fewer dispatches
-// and shared L1 residency of `x` across all 4 attention projections.
-// ---------------------------------------------------------------------------
-kernel void muse_bf16_qkvg_gemv(
-    device const bfloat *x    [[buffer(0)]],
-    device const bfloat *wq   [[buffer(1)]],
-    device const bfloat *wk   [[buffer(2)]],
-    device const bfloat *wv   [[buffer(3)]],
-    device const bfloat *wg   [[buffer(4)]],
-    device float *out_q       [[buffer(5)]],
-    device float *out_k       [[buffer(6)]],
-    device float *out_v       [[buffer(7)]],
-    device float *out_g       [[buffer(8)]],
-    constant int &K           [[buffer(9)]],
-    constant int &Nq          [[buffer(10)]],
-    constant int &Nk          [[buffer(11)]],
-    uint tgid_x               [[threadgroup_position_in_grid]],
-    uint tid                  [[thread_index_in_threadgroup]])
+kernel void muse_bf16_gemv(
+    device const bfloat *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
+    device float *out [[buffer(2)]], constant int &K [[buffer(3)]], constant int &N [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
 {
-    const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
-    const int gid_row = int(tgid_x * 4u + sg);
-    const int total_rows = 2 * Nq + 2 * Nk;
-    if (gid_row >= total_rows) return;
+    const int row = int(tgid.x * 4u + (tid >> 5u)), t_idx = int(tgid.y);
+    if (row >= N) return;
+    const float total = muse_bf16_dot_row(x + (size_t)t_idx * (size_t)K, w + (size_t)row * (size_t)K, K, lane);
+    if (lane == 0u) out[(size_t)t_idx * (size_t)N + (size_t)row] = total;
+}
 
+kernel void muse_bf16_qkvg_gemv(
+    device const bfloat *x [[buffer(0)]], device const bfloat *wq [[buffer(1)]],
+    device const bfloat *wk [[buffer(2)]], device const bfloat *wv [[buffer(3)]],
+    device const bfloat *wg [[buffer(4)]], device float *out_q [[buffer(5)]],
+    device float *out_k [[buffer(6)]], device float *out_v [[buffer(7)]], device float *out_g [[buffer(8)]],
+    constant int &K [[buffer(9)]], constant int &Nq [[buffer(10)]], constant int &Nk [[buffer(11)]],
+    uint tgid_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    const uint lane = tid & 31u;
+    const int gid_row = int(tgid_x * 4u + (tid >> 5u));
+    if (gid_row >= 2 * Nq + 2 * Nk) return;
     device const bfloat *wr;
     device float *dst;
     int local_row;
-    if (gid_row < Nq) {
-        local_row = gid_row;
-        wr = wq + (size_t)local_row * (size_t)K;
-        dst = out_q;
-    } else if (gid_row < Nq + Nk) {
-        local_row = gid_row - Nq;
-        wr = wk + (size_t)local_row * (size_t)K;
-        dst = out_k;
-    } else if (gid_row < Nq + 2 * Nk) {
-        local_row = gid_row - Nq - Nk;
-        wr = wv + (size_t)local_row * (size_t)K;
-        dst = out_v;
-    } else {
-        local_row = gid_row - Nq - 2 * Nk;
-        wr = wg + (size_t)local_row * (size_t)K;
-        dst = out_g;
-    }
-
-    float acc = 0.0f;
-    if ((K & 3) == 0) {
-        const int k4 = K >> 2;
-        device const bfloat4 *x4 = (device const bfloat4 *)x;
-        device const bfloat4 *w4 = (device const bfloat4 *)wr;
-        for (int i = int(lane); i < k4; i += 32) {
-            acc += dot(float4(x4[i]), float4(w4[i]));
-        }
-    } else {
-        for (int k = int(lane); k < K; k += 32) {
-            acc += float(x[k]) * float(wr[k]);
-        }
-    }
-    float total = simd_sum(acc);
+    if (gid_row < Nq) { local_row = gid_row; wr = wq; dst = out_q; }
+    else if (gid_row < Nq + Nk) { local_row = gid_row - Nq; wr = wk; dst = out_k; }
+    else if (gid_row < Nq + 2 * Nk) { local_row = gid_row - Nq - Nk; wr = wv; dst = out_v; }
+    else { local_row = gid_row - Nq - 2 * Nk; wr = wg; dst = out_g; }
+    const float total = muse_bf16_dot_row(x, wr + (size_t)local_row * (size_t)K, K, lane);
     if (lane == 0u) dst[local_row] = total;
 }
 
@@ -543,16 +436,8 @@ kernel void muse_bf16_mma_sg4(
     }
 }
 
-// Branchless half2 0x64006400u nibble dequant (exact integers 0..15) for 8 nibbles -> dot with (xa, xb).
 static inline float muse_q4_dot8_raw(uint w, float4 xa, float4 xb) {
-    const half2 h0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-    const half2 h1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-    const half2 h2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-    const half2 h3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-    const float2 s = fma(float2(h0), float2(xa.x, xb.x),
-                     fma(float2(h1), float2(xa.y, xb.y),
-                     fma(float2(h2), float2(xa.z, xb.z), float2(h3) * float2(xa.w, xb.w))));
-    return s.x + s.y;
+    return dmlx_q4_dot8_half2(w, xa, xb);
 }
 
 // Fast 16-nibble (uint2) Q4 dot product within a single 64-elem group.

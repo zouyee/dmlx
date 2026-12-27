@@ -31,363 +31,176 @@ kernel void dmlx_kv_write_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// Generic KV Write: Q4_GS32 (20B per 32 dims = 3.2x smaller than BF16, hd % 32 == 0)
+// Generic KV Write: Q4_GS32 / Q8_GS32 (hd % 32 == 0)
 // ---------------------------------------------------------------------------
-kernel void dmlx_kv_write_q4_gs32(
-    device const float *k_buf    [[buffer(0)]],
-    device const float *v_buf    [[buffer(1)]],
-    device uint *k_q4            [[buffer(2)]],
-    device bfloat2 *k_sb         [[buffer(3)]],
-    device uint *v_q4            [[buffer(4)]],
-    device bfloat2 *v_sb         [[buffer(5)]],
-    constant int &n_kv_heads     [[buffer(6)]],
-    constant int &head_dim       [[buffer(7)]],
-    constant int &kv_cap         [[buffer(8)]],
-    constant int &start_pos      [[buffer(9)]],
-    constant int &is_sliding     [[buffer(10)]],
-    uint2 gid                    [[thread_position_in_grid]])
+template <uint BITS>
+static inline void dmlx_kv_write_gs32_impl(
+    device const float *k_buf,
+    device const float *v_buf,
+    device void *k_dst_raw,
+    device bfloat2 *k_sb,
+    device void *v_dst_raw,
+    device bfloat2 *v_sb,
+    int n_kv_heads,
+    int head_dim,
+    int kv_cap,
+    int start_pos,
+    int is_sliding,
+    uint2 gid)
 {
-    int kvh = int(gid.x);
-    int t_idx = int(gid.y);
+    const int kvh = int(gid.x);
+    const int t_idx = int(gid.y);
     if (kvh >= n_kv_heads) return;
-    int pos = start_pos + t_idx;
-    int slot = is_sliding ? (pos % kv_cap) : pos;
+    const int pos = start_pos + t_idx;
+    const int slot = is_sliding ? (pos % kv_cap) : pos;
     device const float *kh = k_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)kvh) * (size_t)head_dim;
     device const float *vh = v_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)kvh) * (size_t)head_dim;
 
     const int n_groups = head_dim >> 5;
     const size_t sb_base = ((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)n_groups;
-    const size_t q4_base = sb_base * 4u;
+    const size_t q_base = (BITS == 4u) ? (sb_base * 4u) : (((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim);
+    constexpr float QMAX = (BITS == 4u) ? 15.0f : 255.0f;
+    constexpr int QMAX_I = (BITS == 4u) ? 15 : 255;
+    device uint *k_u32 = (device uint *)k_dst_raw;
+    device uint *v_u32 = (device uint *)v_dst_raw;
+    device uchar *k_u8 = (device uchar *)k_dst_raw;
+    device uchar *v_u8 = (device uchar *)v_dst_raw;
+
     for (int g = 0; g < n_groups; ++g) {
         const int d0 = g << 5;
-        float kmin = kh[d0], kmax = kh[d0];
-        float vmin = vh[d0], vmax = vh[d0];
+        float kmin = kh[d0], kmax = kh[d0], vmin = vh[d0], vmax = vh[d0];
         for (int j = 1; j < 32; ++j) {
-            kmin = min(kmin, kh[d0 + j]);
-            kmax = max(kmax, kh[d0 + j]);
-            vmin = min(vmin, vh[d0 + j]);
-            vmax = max(vmax, vh[d0 + j]);
+            kmin = min(kmin, kh[d0 + j]); kmax = max(kmax, kh[d0 + j]);
+            vmin = min(vmin, vh[d0 + j]); vmax = max(vmax, vh[d0 + j]);
         }
-        float kscale = (kmax > kmin) ? ((kmax - kmin) / 15.0f) : 0.0f;
-        float kinv = (kscale > 0.0f) ? (1.0f / kscale) : 0.0f;
-        float vscale = (vmax > vmin) ? ((vmax - vmin) / 15.0f) : 0.0f;
-        float vinv = (vscale > 0.0f) ? (1.0f / vscale) : 0.0f;
+        const float kscale = (kmax > kmin) ? ((kmax - kmin) / QMAX) : 0.0f;
+        const float kinv = (kscale > 0.0f) ? (1.0f / kscale) : 0.0f;
+        const float vscale = (vmax > vmin) ? ((vmax - vmin) / QMAX) : 0.0f;
+        const float vinv = (vscale > 0.0f) ? (1.0f / vscale) : 0.0f;
         k_sb[sb_base + (size_t)g] = bfloat2(bfloat(kscale), bfloat(kmin));
         v_sb[sb_base + (size_t)g] = bfloat2(bfloat(vscale), bfloat(vmin));
-        for (int w = 0; w < 4; ++w) {
-            uint kw = 0u;
-            uint vw = 0u;
-            for (int b = 0; b < 8; ++b) {
-                int idx = d0 + w * 8 + b;
-                uint qk = uint(clamp(int(rint((kh[idx] - kmin) * kinv)), 0, 15));
-                uint qv = uint(clamp(int(rint((vh[idx] - vmin) * vinv)), 0, 15));
-                kw |= (qk << uint(b * 4));
-                vw |= (qv << uint(b * 4));
+        if (BITS == 4u) {
+            for (int w = 0; w < 4; ++w) {
+                uint kw = 0u, vw = 0u;
+                for (int b = 0; b < 8; ++b) {
+                    const int idx = d0 + w * 8 + b;
+                    kw |= uint(clamp(int(rint((kh[idx] - kmin) * kinv)), 0, QMAX_I)) << uint(b * 4);
+                    vw |= uint(clamp(int(rint((vh[idx] - vmin) * vinv)), 0, QMAX_I)) << uint(b * 4);
+                }
+                k_u32[q_base + (size_t)(g * 4 + w)] = kw;
+                v_u32[q_base + (size_t)(g * 4 + w)] = vw;
             }
-            k_q4[q4_base + (size_t)(g * 4 + w)] = kw;
-            v_q4[q4_base + (size_t)(g * 4 + w)] = vw;
+        } else {
+            for (int j = 0; j < 32; ++j) {
+                k_u8[q_base + (size_t)(d0 + j)] = uchar(clamp(int(rint((kh[d0 + j] - kmin) * kinv)), 0, QMAX_I));
+                v_u8[q_base + (size_t)(d0 + j)] = uchar(clamp(int(rint((vh[d0 + j] - vmin) * vinv)), 0, QMAX_I));
+            }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Generic KV Write: Q8_GS32 (36B per 32 dims = 1.78x smaller than BF16, hd % 32 == 0)
-// Virtually lossless 8-bit affine quantization per 32-dim group.
-// ---------------------------------------------------------------------------
+kernel void dmlx_kv_write_q4_gs32(
+    device const float *k_buf [[buffer(0)]], device const float *v_buf [[buffer(1)]],
+    device uint *k_q4 [[buffer(2)]], device bfloat2 *k_sb [[buffer(3)]],
+    device uint *v_q4 [[buffer(4)]], device bfloat2 *v_sb [[buffer(5)]],
+    constant int &n_kv_heads [[buffer(6)]], constant int &head_dim [[buffer(7)]],
+    constant int &kv_cap [[buffer(8)]], constant int &start_pos [[buffer(9)]],
+    constant int &is_sliding [[buffer(10)]], uint2 gid [[thread_position_in_grid]])
+{
+    dmlx_kv_write_gs32_impl<4u>(k_buf, v_buf, k_q4, k_sb, v_q4, v_sb, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, gid);
+}
+
 kernel void dmlx_kv_write_q8_gs32(
-    device const float *k_buf    [[buffer(0)]],
-    device const float *v_buf    [[buffer(1)]],
-    device uchar *k_q8           [[buffer(2)]],
-    device bfloat2 *k_sb         [[buffer(3)]],
-    device uchar *v_q8           [[buffer(4)]],
-    device bfloat2 *v_sb         [[buffer(5)]],
-    constant int &n_kv_heads     [[buffer(6)]],
-    constant int &head_dim       [[buffer(7)]],
-    constant int &kv_cap         [[buffer(8)]],
-    constant int &start_pos      [[buffer(9)]],
-    constant int &is_sliding     [[buffer(10)]],
-    uint2 gid                    [[thread_position_in_grid]])
+    device const float *k_buf [[buffer(0)]], device const float *v_buf [[buffer(1)]],
+    device uchar *k_q8 [[buffer(2)]], device bfloat2 *k_sb [[buffer(3)]],
+    device uchar *v_q8 [[buffer(4)]], device bfloat2 *v_sb [[buffer(5)]],
+    constant int &n_kv_heads [[buffer(6)]], constant int &head_dim [[buffer(7)]],
+    constant int &kv_cap [[buffer(8)]], constant int &start_pos [[buffer(9)]],
+    constant int &is_sliding [[buffer(10)]], uint2 gid [[thread_position_in_grid]])
 {
-    int kvh = int(gid.x);
-    int t_idx = int(gid.y);
-    if (kvh >= n_kv_heads) return;
-    int pos = start_pos + t_idx;
-    int slot = is_sliding ? (pos % kv_cap) : pos;
-    device const float *kh = k_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)kvh) * (size_t)head_dim;
-    device const float *vh = v_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)kvh) * (size_t)head_dim;
+    dmlx_kv_write_gs32_impl<8u>(k_buf, v_buf, k_q8, k_sb, v_q8, v_sb, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, gid);
+}
 
+// ---------------------------------------------------------------------------
+// Unified Split-K FlashDecoding Stage 1 (FMT: 0=BF16, 1=Q4_GS32, 2=Q8_GS32;
+// IS_TREE: causal prefix + bitmask tree verification). Preserves exact FP32 exp().
+// ---------------------------------------------------------------------------
+static inline float4 dmlx_kv_q4_nib4(uint w, uint sh, float sc, float bi) {
+    return fma(float4(
+        float((w >> (sh + 0u))  & 0xFu),
+        float((w >> (sh + 4u))  & 0xFu),
+        float((w >> (sh + 8u))  & 0xFu),
+        float((w >> (sh + 12u)) & 0xFu)), sc, bi);
+}
+
+template <int FMT, bool IS_TREE, bool FORCE_VEC4 = false>
+static inline void dmlx_kv_flash_split_core(
+    device const float *q_buf,
+    device const void *k_data_raw,
+    device const bfloat2 *k_sb,
+    device const void *v_data_raw,
+    device const bfloat2 *v_sb,
+    device float *part_o,
+    device float2 *part_ml,
+    device const uint *tree_masks,
+    device const int *depths,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int kv_cap,
+    int start_pos,
+    int is_sliding,
+    int sliding_window,
+    int L,
+    float attn_scale,
+    uint3 tgid,
+    uint lane)
+{
+    const int h = int(tgid.x);
+    const int t_idx = int(tgid.y);
+    const int sp = int(tgid.z);
+    if (h >= n_heads || sp >= 8 || (IS_TREE && t_idx >= L)) return;
+
+    const int q_pos = start_pos + (IS_TREE ? depths[t_idx] : t_idx);
+    const int k_begin = is_sliding ? max(0, q_pos - sliding_window + 1) : 0;
+    const int k_end = IS_TREE ? (start_pos + L) : (q_pos + 1);
+    const int k_len = k_end - k_begin;
+    const int chunk = (k_len + 7) >> 3;
+    const int s_begin = k_begin + sp * chunk;
+    const int s_end = min(k_end, s_begin + chunk);
+
+    const size_t part_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 8u + (size_t)sp;
+    device float *po = part_o + part_slot * (size_t)head_dim;
     const int n_groups = head_dim >> 5;
-    const size_t sb_base = ((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)n_groups;
-    const size_t q8_base = ((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim;
-    for (int g = 0; g < n_groups; ++g) {
-        const int d0 = g << 5;
-        float kmin = kh[d0], kmax = kh[d0];
-        float vmin = vh[d0], vmax = vh[d0];
-        for (int j = 1; j < 32; ++j) {
-            kmin = min(kmin, kh[d0 + j]);
-            kmax = max(kmax, kh[d0 + j]);
-            vmin = min(vmin, vh[d0 + j]);
-            vmax = max(vmax, vh[d0 + j]);
-        }
-        float kscale = (kmax > kmin) ? ((kmax - kmin) / 255.0f) : 0.0f;
-        float kinv = (kscale > 0.0f) ? (1.0f / kscale) : 0.0f;
-        float vscale = (vmax > vmin) ? ((vmax - vmin) / 255.0f) : 0.0f;
-        float vinv = (vscale > 0.0f) ? (1.0f / vscale) : 0.0f;
-        k_sb[sb_base + (size_t)g] = bfloat2(bfloat(kscale), bfloat(kmin));
-        v_sb[sb_base + (size_t)g] = bfloat2(bfloat(vscale), bfloat(vmin));
-        for (int j = 0; j < 32; ++j) {
-            k_q8[q8_base + (size_t)(d0 + j)] = uchar(clamp(int(rint((kh[d0 + j] - kmin) * kinv)), 0, 255));
-            v_q8[q8_base + (size_t)(d0 + j)] = uchar(clamp(int(rint((vh[d0 + j] - vmin) * vinv)), 0, 255));
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Generic KV Dequant: Q8_GS32 -> BF16 staging slab [n_kv_heads, dst_cap, hd]
-// Enables shared Simdgroup MMA FlashAttention (`metal_prefill_attn`) during
-// prefill even when persistent KV storage uses Q8_GS32 quantization.
-// Grid: (total_len, n_kv_heads, 1), TG: (head_dim, 1, 1).
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// FlashDecoding Stage 1: BF16 Vectorized bfloat4 (head_dim in {128, 256, 512})
-// ---------------------------------------------------------------------------
-kernel void dmlx_kv_flash_split_bf16_vec4(
-    device const float *q_buf    [[buffer(0)]],
-    device const bfloat *k_cache [[buffer(1)]],
-    device const bfloat *v_cache [[buffer(2)]],
-    device float *part_o         [[buffer(3)]],
-    device float2 *part_ml       [[buffer(4)]],
-    constant int &n_heads        [[buffer(5)]],
-    constant int &n_kv_heads     [[buffer(6)]],
-    constant int &head_dim       [[buffer(7)]],
-    constant int &kv_cap         [[buffer(8)]],
-    constant int &start_pos      [[buffer(9)]],
-    constant int &is_sliding     [[buffer(10)]],
-    constant int &sliding_window [[buffer(11)]],
-    constant float &attn_scale   [[buffer(12)]],
-    uint3 tgid                   [[threadgroup_position_in_grid]],
-    uint lane                    [[thread_index_in_simdgroup]])
-{
-    const int h = int(tgid.x);
-    const int t_idx = int(tgid.y);
-    const int sp = int(tgid.z);
-    if (h >= n_heads || sp >= 8) return;
-
-    const int q_pos = start_pos + t_idx;
-    const int k_begin = is_sliding ? max(0, q_pos - sliding_window + 1) : 0;
-    const int k_end = q_pos + 1;
-    const int k_len = k_end - k_begin;
-    const int chunk = (k_len + 7) >> 3;
-    const int s_begin = k_begin + sp * chunk;
-    const int s_end = min(k_end, s_begin + chunk);
-
-    const size_t part_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 8u + (size_t)sp;
-    device float *po = part_o + part_slot * (size_t)head_dim;
-    const int v_per_lane = head_dim >> 7;
-    const int d0 = int(lane) * (v_per_lane * 4);
-
-    if (s_begin >= s_end) {
-        if (lane == 0u) part_ml[part_slot] = float2(-1e38f, 0.0f);
-        device float4 *po4 = (device float4 *)(po + d0);
-        po4[0] = float4(0.0f);
-        if (v_per_lane >= 2) po4[1] = float4(0.0f);
-        if (v_per_lane == 4) {
-            po4[2] = float4(0.0f);
-            po4[3] = float4(0.0f);
-        }
-        return;
-    }
-
-    const int kvh = h / (n_heads / n_kv_heads);
-    device const float4 *qh4 = (device const float4 *)(q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim + d0);
-    device const bfloat *k_base = k_cache + (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
-    device const bfloat *v_base = v_cache + (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
-
-    float4 q0 = qh4[0] * attn_scale;
-    float4 q1 = (v_per_lane >= 2) ? (qh4[1] * attn_scale) : float4(0.0f);
-    float4 q2 = (v_per_lane == 4) ? (qh4[2] * attn_scale) : float4(0.0f);
-    float4 q3 = (v_per_lane == 4) ? (qh4[3] * attn_scale) : float4(0.0f);
-    float4 o0 = float4(0.0f);
-    float4 o1 = float4(0.0f);
-    float4 o2 = float4(0.0f);
-    float4 o3 = float4(0.0f);
-
-    float m_i = -1e38f;
-    float l_i = 0.0f;
-    for (int kp = s_begin; kp < s_end; ++kp) {
-        const int slot = is_sliding ? (kp % kv_cap) : kp;
-        device const bfloat4 *kc4 = (device const bfloat4 *)(k_base + (size_t)slot * (size_t)head_dim + d0);
-        device const bfloat4 *vc4 = (device const bfloat4 *)(v_base + (size_t)slot * (size_t)head_dim + d0);
-
-        float dot_p = dot(q0, float4(kc4[0]));
-        if (v_per_lane >= 2) dot_p += dot(q1, float4(kc4[1]));
-        if (v_per_lane == 4) {
-            dot_p += dot(q2, float4(kc4[2])) + dot(q3, float4(kc4[3]));
-        }
-        const float sc = simd_sum(dot_p);
-        const float m_new = max(m_i, sc);
-        const float alpha = exp(m_i - m_new);
-        const float p = exp(sc - m_new);
-        l_i = l_i * alpha + p;
-        o0 = o0 * alpha + p * float4(vc4[0]);
-        if (v_per_lane >= 2) o1 = o1 * alpha + p * float4(vc4[1]);
-        if (v_per_lane == 4) {
-            o2 = o2 * alpha + p * float4(vc4[2]);
-            o3 = o3 * alpha + p * float4(vc4[3]);
-        }
-        m_i = m_new;
-    }
-
-    if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
-    device float4 *po4 = (device float4 *)(po + d0);
-    po4[0] = o0;
-    if (v_per_lane >= 2) po4[1] = o1;
-    if (v_per_lane == 4) {
-        po4[2] = o2;
-        po4[3] = o3;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// FlashDecoding Stage 1: BF16 General (head_dim <= 512)
-// ---------------------------------------------------------------------------
-kernel void dmlx_kv_flash_split_bf16(
-    device const float *q_buf    [[buffer(0)]],
-    device const bfloat *k_cache [[buffer(1)]],
-    device const bfloat *v_cache [[buffer(2)]],
-    device float *part_o         [[buffer(3)]],
-    device float2 *part_ml       [[buffer(4)]],
-    constant int &n_heads        [[buffer(5)]],
-    constant int &n_kv_heads     [[buffer(6)]],
-    constant int &head_dim       [[buffer(7)]],
-    constant int &kv_cap         [[buffer(8)]],
-    constant int &start_pos      [[buffer(9)]],
-    constant int &is_sliding     [[buffer(10)]],
-    constant int &sliding_window [[buffer(11)]],
-    constant float &attn_scale   [[buffer(12)]],
-    uint3 tgid                   [[threadgroup_position_in_grid]],
-    uint lane                    [[thread_index_in_simdgroup]])
-{
-    const int h = int(tgid.x);
-    const int t_idx = int(tgid.y);
-    const int sp = int(tgid.z);
-    if (h >= n_heads || sp >= 8) return;
-
-    const int q_pos = start_pos + t_idx;
-    const int k_begin = is_sliding ? max(0, q_pos - sliding_window + 1) : 0;
-    const int k_end = q_pos + 1;
-    const int k_len = k_end - k_begin;
-    const int chunk = (k_len + 7) >> 3;
-    const int s_begin = k_begin + sp * chunk;
-    const int s_end = min(k_end, s_begin + chunk);
-
-    const size_t part_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 8u + (size_t)sp;
-    device float *po = part_o + part_slot * (size_t)head_dim;
     if (head_dim <= 0 || head_dim > 512) return;
+    if (FMT != 0 && (n_groups <= 0 || n_groups > 16)) return;
 
+    const bool use_vec4 = FORCE_VEC4 || (head_dim == 128 || head_dim == 256 || head_dim == 512);
     if (s_begin >= s_end) {
         if (lane == 0u) part_ml[part_slot] = float2(-1e38f, 0.0f);
-        for (int d = int(lane); d < head_dim; d += 32) po[d] = 0.0f;
+        if (use_vec4) {
+            const int v_per_lane = head_dim >> 7;
+            device float4 *po4 = (device float4 *)(po + int(lane) * (v_per_lane * 4));
+            po4[0] = float4(0.0f);
+            if (v_per_lane >= 2) po4[1] = float4(0.0f);
+            if (v_per_lane == 4) { po4[2] = float4(0.0f); po4[3] = float4(0.0f); }
+        } else {
+            for (int d = int(lane); d < head_dim; d += 32) po[d] = 0.0f;
+        }
         return;
     }
 
     const int kvh = h / (n_heads / n_kv_heads);
-    device const float *qh = q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
-    device const bfloat *k_base = k_cache + (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
-    device const bfloat *v_base = v_cache + (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
+    const uint mask = IS_TREE ? tree_masks[t_idx] : 0u;
+    const size_t head_slot_base = (size_t)kvh * (size_t)kv_cap;
+    device const bfloat *k_bf16 = (device const bfloat *)k_data_raw;
+    device const bfloat *v_bf16 = (device const bfloat *)v_data_raw;
+    device const uint *k_q4 = (device const uint *)k_data_raw;
+    device const uint *v_q4 = (device const uint *)v_data_raw;
+    device const uchar *k_q8 = (device const uchar *)k_data_raw;
+    device const uchar *v_q8 = (device const uchar *)v_data_raw;
 
-    float q_reg[16];
-    float o_reg[16];
-    int n_reg = 0;
-    for (int d = int(lane); d < head_dim; d += 32) {
-        q_reg[n_reg] = qh[d] * attn_scale;
-        o_reg[n_reg] = 0.0f;
-        ++n_reg;
-    }
-
-    float m_i = -1e38f;
-    float l_i = 0.0f;
-    for (int kp = s_begin; kp < s_end; ++kp) {
-        const int slot = is_sliding ? (kp % kv_cap) : kp;
-        device const bfloat *kc = k_base + (size_t)slot * (size_t)head_dim;
-        device const bfloat *vc = v_base + (size_t)slot * (size_t)head_dim;
-
-        float dot_p = 0.0f;
-        int r = 0;
-        for (int d = int(lane); d < head_dim; d += 32, ++r) {
-            dot_p += q_reg[r] * float(kc[d]);
-        }
-        const float sc = simd_sum(dot_p);
-        const float m_new = max(m_i, sc);
-        const float alpha = exp(m_i - m_new);
-        const float p = exp(sc - m_new);
-        l_i = l_i * alpha + p;
-        r = 0;
-        for (int d = int(lane); d < head_dim; d += 32, ++r) {
-            o_reg[r] = o_reg[r] * alpha + p * float(vc[d]);
-        }
-        m_i = m_new;
-    }
-
-    if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
-    int r = 0;
-    for (int d = int(lane); d < head_dim; d += 32, ++r) {
-        po[d] = o_reg[r];
-    }
-}
-
-// ---------------------------------------------------------------------------
-// FlashDecoding Stage 1: Fused Q4_GS32 in-register dequantization (hd % 32 == 0)
-// ---------------------------------------------------------------------------
-kernel void dmlx_kv_flash_split_q4_gs32(
-    device const float *q_buf    [[buffer(0)]],
-    device const uint *k_q4      [[buffer(1)]],
-    device const bfloat2 *k_sb   [[buffer(2)]],
-    device const uint *v_q4      [[buffer(3)]],
-    device const bfloat2 *v_sb   [[buffer(4)]],
-    device float *part_o         [[buffer(5)]],
-    device float2 *part_ml       [[buffer(6)]],
-    constant int &n_heads        [[buffer(7)]],
-    constant int &n_kv_heads     [[buffer(8)]],
-    constant int &head_dim       [[buffer(9)]],
-    constant int &kv_cap         [[buffer(10)]],
-    constant int &start_pos      [[buffer(11)]],
-    constant int &is_sliding     [[buffer(12)]],
-    constant int &sliding_window [[buffer(13)]],
-    constant float &attn_scale   [[buffer(14)]],
-    uint3 tgid                   [[threadgroup_position_in_grid]],
-    uint lane                    [[thread_index_in_simdgroup]])
-{
-    const int h = int(tgid.x);
-    const int t_idx = int(tgid.y);
-    const int sp = int(tgid.z);
-    if (h >= n_heads || sp >= 8) return;
-
-    const int q_pos = start_pos + t_idx;
-    const int k_begin = is_sliding ? max(0, q_pos - sliding_window + 1) : 0;
-    const int k_end = q_pos + 1;
-    const int k_len = k_end - k_begin;
-    const int chunk = (k_len + 7) >> 3;
-    const int s_begin = k_begin + sp * chunk;
-    const int s_end = min(k_end, s_begin + chunk);
-
-    const size_t part_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 8u + (size_t)sp;
-    device float *po = part_o + part_slot * (size_t)head_dim;
-    const int n_groups = head_dim >> 5;
-    if (n_groups <= 0 || n_groups > 16) return;
-
-    if (s_begin >= s_end) {
-        if (lane == 0u) part_ml[part_slot] = float2(-1e38f, 0.0f);
-        for (int g = 0; g < n_groups; ++g) po[(g << 5) + int(lane)] = 0.0f;
-        return;
-    }
-
-    const int kvh = h / (n_heads / n_kv_heads);
-    const size_t kv_head_sb = (size_t)kvh * (size_t)kv_cap * (size_t)n_groups;
-
-    // Register-resident vectorized Q4_GS32 path for hd in {128, 256, 512}: avoids
-    // dynamic-indexed q_reg[16]/o_reg[16] thread-local stack spills.
-    if (head_dim == 128 || head_dim == 256 || head_dim == 512) {
+    if (use_vec4) {
         const int v_per_lane = head_dim >> 7;
         const int d0 = int(lane) * (v_per_lane * 4);
         const int g = d0 >> 5;
@@ -403,65 +216,79 @@ kernel void dmlx_kv_flash_split_q4_gs32(
         float m_i = -1e38f;
         float l_i = 0.0f;
         for (int kp = s_begin; kp < s_end; ++kp) {
-            const int slot = is_sliding ? (kp % kv_cap) : kp;
-            const size_t sb_row = kv_head_sb + (size_t)slot * (size_t)n_groups;
-            const size_t q4_row = sb_row * 4u + (size_t)word_base;
-            const bfloat2 ksb = k_sb[sb_row + (size_t)g];
-            const float ks = float(ksb.x), kb = float(ksb.y);
-            const uint kw0 = k_q4[q4_row];
-            const float4 kf0 = float4(
-                float((kw0 >> (nib_off + 0u))  & 0xFu),
-                float((kw0 >> (nib_off + 4u))  & 0xFu),
-                float((kw0 >> (nib_off + 8u))  & 0xFu),
-                float((kw0 >> (nib_off + 12u)) & 0xFu));
-            float dot_p = dot(q0, fma(kf0, ks, kb));
-            if (v_per_lane >= 2) {
-                const float4 kf1 = float4(
-                    float((kw0 >> 16u) & 0xFu), float((kw0 >> 20u) & 0xFu),
-                    float((kw0 >> 24u) & 0xFu), float((kw0 >> 28u) & 0xFu));
-                dot_p += dot(q1, fma(kf1, ks, kb));
+            if (IS_TREE && kp >= start_pos) {
+                if (((mask >> uint(kp - start_pos)) & 1u) == 0u) continue;
             }
-            if (v_per_lane == 4) {
-                const uint kw1 = k_q4[q4_row + 1u];
-                const float4 kf2 = float4(
-                    float((kw1 >> 0u)  & 0xFu), float((kw1 >> 4u)  & 0xFu),
-                    float((kw1 >> 8u)  & 0xFu), float((kw1 >> 12u) & 0xFu));
-                const float4 kf3 = float4(
-                    float((kw1 >> 16u) & 0xFu), float((kw1 >> 20u) & 0xFu),
-                    float((kw1 >> 24u) & 0xFu), float((kw1 >> 28u) & 0xFu));
-                dot_p += dot(q2, fma(kf2, ks, kb)) + dot(q3, fma(kf3, ks, kb));
+            const int slot = is_sliding ? (kp % kv_cap) : kp;
+            const size_t sidx = head_slot_base + (size_t)slot;
+            float dot_p;
+            if (FMT == 0) {
+                const size_t el_off = sidx * (size_t)head_dim + (size_t)d0;
+                device const bfloat4 *kc4 = (device const bfloat4 *)(k_bf16 + el_off);
+                dot_p = dot(q0, float4(kc4[0]));
+                if (v_per_lane >= 2) dot_p += dot(q1, float4(kc4[1]));
+                if (v_per_lane == 4) dot_p += dot(q2, float4(kc4[2])) + dot(q3, float4(kc4[3]));
+            } else if (FMT == 1) {
+                const size_t sb_row = sidx * (size_t)n_groups;
+                const size_t q4_row = sb_row * 4u + (size_t)word_base;
+                const bfloat2 ksb = k_sb[sb_row + (size_t)g];
+                const float ks = float(ksb.x), kb = float(ksb.y);
+                const uint kw0 = k_q4[q4_row];
+                dot_p = dot(q0, dmlx_kv_q4_nib4(kw0, nib_off, ks, kb));
+                if (v_per_lane >= 2) dot_p += dot(q1, dmlx_kv_q4_nib4(kw0, 16u, ks, kb));
+                if (v_per_lane == 4) {
+                    const uint kw1 = k_q4[q4_row + 1u];
+                    dot_p += dot(q2, dmlx_kv_q4_nib4(kw1, 0u, ks, kb)) + dot(q3, dmlx_kv_q4_nib4(kw1, 16u, ks, kb));
+                }
+            } else {
+                const size_t sb_idx = sidx * (size_t)n_groups + (size_t)g;
+                const size_t q8_off = sidx * (size_t)head_dim + (size_t)d0;
+                const bfloat2 ksb = k_sb[sb_idx];
+                const float ks = float(ksb.x), kb = float(ksb.y);
+                device const uchar4 *kc4 = (device const uchar4 *)(k_q8 + q8_off);
+                dot_p = dot(q0, fma(float4(kc4[0]), ks, kb));
+                if (v_per_lane >= 2) dot_p += dot(q1, fma(float4(kc4[1]), ks, kb));
+                if (v_per_lane == 4) dot_p += dot(q2, fma(float4(kc4[2]), ks, kb)) + dot(q3, fma(float4(kc4[3]), ks, kb));
             }
             const float sc = simd_sum(dot_p);
             const float m_new = max(m_i, sc);
             const float alpha = exp(m_i - m_new);
             const float pv = exp(sc - m_new);
             l_i = l_i * alpha + pv;
-
-            const bfloat2 vsb = v_sb[sb_row + (size_t)g];
-            const float vs = float(vsb.x), vb = float(vsb.y);
-            const uint vw0 = v_q4[q4_row];
-            const float4 vf0 = float4(
-                float((vw0 >> (nib_off + 0u))  & 0xFu),
-                float((vw0 >> (nib_off + 4u))  & 0xFu),
-                float((vw0 >> (nib_off + 8u))  & 0xFu),
-                float((vw0 >> (nib_off + 12u)) & 0xFu));
-            o0 = fma(float4(pv), fma(vf0, vs, vb), o0 * alpha);
-            if (v_per_lane >= 2) {
-                const float4 vf1 = float4(
-                    float((vw0 >> 16u) & 0xFu), float((vw0 >> 20u) & 0xFu),
-                    float((vw0 >> 24u) & 0xFu), float((vw0 >> 28u) & 0xFu));
-                o1 = fma(float4(pv), fma(vf1, vs, vb), o1 * alpha);
-            }
-            if (v_per_lane == 4) {
-                const uint vw1 = v_q4[q4_row + 1u];
-                const float4 vf2 = float4(
-                    float((vw1 >> 0u)  & 0xFu), float((vw1 >> 4u)  & 0xFu),
-                    float((vw1 >> 8u)  & 0xFu), float((vw1 >> 12u) & 0xFu));
-                const float4 vf3 = float4(
-                    float((vw1 >> 16u) & 0xFu), float((vw1 >> 20u) & 0xFu),
-                    float((vw1 >> 24u) & 0xFu), float((vw1 >> 28u) & 0xFu));
-                o2 = fma(float4(pv), fma(vf2, vs, vb), o2 * alpha);
-                o3 = fma(float4(pv), fma(vf3, vs, vb), o3 * alpha);
+            if (FMT == 0) {
+                const size_t el_off = sidx * (size_t)head_dim + (size_t)d0;
+                device const bfloat4 *vc4 = (device const bfloat4 *)(v_bf16 + el_off);
+                o0 = fma(float4(pv), float4(vc4[0]), o0 * alpha);
+                if (v_per_lane >= 2) o1 = fma(float4(pv), float4(vc4[1]), o1 * alpha);
+                if (v_per_lane == 4) {
+                    o2 = fma(float4(pv), float4(vc4[2]), o2 * alpha);
+                    o3 = fma(float4(pv), float4(vc4[3]), o3 * alpha);
+                }
+            } else if (FMT == 1) {
+                const size_t sb_row = sidx * (size_t)n_groups;
+                const size_t q4_row = sb_row * 4u + (size_t)word_base;
+                const bfloat2 vsb = v_sb[sb_row + (size_t)g];
+                const float vs = float(vsb.x), vb = float(vsb.y);
+                const uint vw0 = v_q4[q4_row];
+                o0 = fma(float4(pv), dmlx_kv_q4_nib4(vw0, nib_off, vs, vb), o0 * alpha);
+                if (v_per_lane >= 2) o1 = fma(float4(pv), dmlx_kv_q4_nib4(vw0, 16u, vs, vb), o1 * alpha);
+                if (v_per_lane == 4) {
+                    const uint vw1 = v_q4[q4_row + 1u];
+                    o2 = fma(float4(pv), dmlx_kv_q4_nib4(vw1, 0u, vs, vb), o2 * alpha);
+                    o3 = fma(float4(pv), dmlx_kv_q4_nib4(vw1, 16u, vs, vb), o3 * alpha);
+                }
+            } else {
+                const size_t sb_idx = sidx * (size_t)n_groups + (size_t)g;
+                const size_t q8_off = sidx * (size_t)head_dim + (size_t)d0;
+                const bfloat2 vsb = v_sb[sb_idx];
+                const float vs = float(vsb.x), vb = float(vsb.y);
+                device const uchar4 *vc4 = (device const uchar4 *)(v_q8 + q8_off);
+                o0 = fma(float4(pv), fma(float4(vc4[0]), vs, vb), o0 * alpha);
+                if (v_per_lane >= 2) o1 = fma(float4(pv), fma(float4(vc4[1]), vs, vb), o1 * alpha);
+                if (v_per_lane == 4) {
+                    o2 = fma(float4(pv), fma(float4(vc4[2]), vs, vb), o2 * alpha);
+                    o3 = fma(float4(pv), fma(float4(vc4[3]), vs, vb), o3 * alpha);
+                }
             }
             m_i = m_new;
         }
@@ -469,195 +296,128 @@ kernel void dmlx_kv_flash_split_q4_gs32(
         device float4 *po4 = (device float4 *)(po + d0);
         po4[0] = o0;
         if (v_per_lane >= 2) po4[1] = o1;
-        if (v_per_lane == 4) {
-            po4[2] = o2;
-            po4[3] = o3;
-        }
+        if (v_per_lane == 4) { po4[2] = o2; po4[3] = o3; }
         return;
     }
 
     device const float *qh = q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
     const uint word_idx = lane >> 3u;
     const uint nib_shift = (lane & 7u) << 2u;
-
     float q_reg[16];
     float o_reg[16];
-    for (int g = 0; g < n_groups; ++g) {
-        q_reg[g] = qh[(g << 5) + int(lane)] * attn_scale;
-        o_reg[g] = 0.0f;
+    const int n_iter = (FMT == 0) ? ((head_dim - int(lane) + 31) >> 5) : n_groups;
+    for (int r = 0; r < n_iter; ++r) {
+        q_reg[r] = qh[(r << 5) + int(lane)] * attn_scale;
+        o_reg[r] = 0.0f;
     }
 
     float m_i = -1e38f;
     float l_i = 0.0f;
     for (int kp = s_begin; kp < s_end; ++kp) {
+        if (IS_TREE && kp >= start_pos) {
+            if (((mask >> uint(kp - start_pos)) & 1u) == 0u) continue;
+        }
         const int slot = is_sliding ? (kp % kv_cap) : kp;
-        const size_t sb_off = kv_head_sb + (size_t)slot * (size_t)n_groups;
-        const size_t q4_off = sb_off * 4u;
+        const size_t sidx = head_slot_base + (size_t)slot;
+        const size_t sb_off = sidx * (size_t)n_groups;
         float dot_p = 0.0f;
-        for (int g = 0; g < n_groups; ++g) {
-            const bfloat2 ksb = k_sb[sb_off + (size_t)g];
-            const uint kw = k_q4[q4_off + (size_t)(g * 4) + word_idx];
-            const float kf = float((kw >> nib_shift) & 0xFu) * float(ksb.x) + float(ksb.y);
-            dot_p += q_reg[g] * kf;
+        for (int r = 0; r < n_iter; ++r) {
+            const int d = (r << 5) + int(lane);
+            float kf;
+            if (FMT == 0) {
+                kf = float(k_bf16[sidx * (size_t)head_dim + (size_t)d]);
+            } else if (FMT == 1) {
+                const bfloat2 ksb = k_sb[sb_off + (size_t)r];
+                const uint kw = k_q4[sb_off * 4u + (size_t)(r * 4) + word_idx];
+                kf = float((kw >> nib_shift) & 0xFu) * float(ksb.x) + float(ksb.y);
+            } else {
+                const bfloat2 ksb = k_sb[sb_off + (size_t)r];
+                kf = float(k_q8[sidx * (size_t)head_dim + (size_t)d]) * float(ksb.x) + float(ksb.y);
+            }
+            dot_p += q_reg[r] * kf;
         }
         const float sc = simd_sum(dot_p);
         const float m_new = max(m_i, sc);
         const float alpha = exp(m_i - m_new);
-        const float p = exp(sc - m_new);
-        l_i = l_i * alpha + p;
-        for (int g = 0; g < n_groups; ++g) {
-            const bfloat2 vsb = v_sb[sb_off + (size_t)g];
-            const uint vw = v_q4[q4_off + (size_t)(g * 4) + word_idx];
-            const float vf = float((vw >> nib_shift) & 0xFu) * float(vsb.x) + float(vsb.y);
-            o_reg[g] = o_reg[g] * alpha + p * vf;
+        const float pv = exp(sc - m_new);
+        l_i = l_i * alpha + pv;
+        for (int r = 0; r < n_iter; ++r) {
+            const int d = (r << 5) + int(lane);
+            float vf;
+            if (FMT == 0) {
+                vf = float(v_bf16[sidx * (size_t)head_dim + (size_t)d]);
+            } else if (FMT == 1) {
+                const bfloat2 vsb = v_sb[sb_off + (size_t)r];
+                const uint vw = v_q4[sb_off * 4u + (size_t)(r * 4) + word_idx];
+                vf = float((vw >> nib_shift) & 0xFu) * float(vsb.x) + float(vsb.y);
+            } else {
+                const bfloat2 vsb = v_sb[sb_off + (size_t)r];
+                vf = float(v_q8[sidx * (size_t)head_dim + (size_t)d]) * float(vsb.x) + float(vsb.y);
+            }
+            o_reg[r] = o_reg[r] * alpha + pv * vf;
         }
         m_i = m_new;
     }
-
     if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
-    for (int g = 0; g < n_groups; ++g) po[(g << 5) + int(lane)] = o_reg[g];
+    for (int r = 0; r < n_iter; ++r) po[(r << 5) + int(lane)] = o_reg[r];
 }
 
-// ---------------------------------------------------------------------------
-// FlashDecoding Stage 1: Fused Q8_GS32 in-register dequantization (hd % 32 == 0)
-// ---------------------------------------------------------------------------
-kernel void dmlx_kv_flash_split_q8_gs32(
-    device const float *q_buf    [[buffer(0)]],
-    device const uchar *k_q8     [[buffer(1)]],
-    device const bfloat2 *k_sb   [[buffer(2)]],
-    device const uchar *v_q8     [[buffer(3)]],
-    device const bfloat2 *v_sb   [[buffer(4)]],
-    device float *part_o         [[buffer(5)]],
-    device float2 *part_ml       [[buffer(6)]],
-    constant int &n_heads        [[buffer(7)]],
-    constant int &n_kv_heads     [[buffer(8)]],
-    constant int &head_dim       [[buffer(9)]],
-    constant int &kv_cap         [[buffer(10)]],
-    constant int &start_pos      [[buffer(11)]],
-    constant int &is_sliding     [[buffer(12)]],
-    constant int &sliding_window [[buffer(13)]],
-    constant float &attn_scale   [[buffer(14)]],
-    uint3 tgid                   [[threadgroup_position_in_grid]],
-    uint lane                    [[thread_index_in_simdgroup]])
+kernel void dmlx_kv_flash_split_bf16_vec4(
+    device const float *q_buf [[buffer(0)]], device const bfloat *k_cache [[buffer(1)]],
+    device const bfloat *v_cache [[buffer(2)]], device float *part_o [[buffer(3)]],
+    device float2 *part_ml [[buffer(4)]], constant int &n_heads [[buffer(5)]],
+    constant int &n_kv_heads [[buffer(6)]], constant int &head_dim [[buffer(7)]],
+    constant int &kv_cap [[buffer(8)]], constant int &start_pos [[buffer(9)]],
+    constant int &is_sliding [[buffer(10)]], constant int &sliding_window [[buffer(11)]],
+    constant float &attn_scale [[buffer(12)]], uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
 {
-    const int h = int(tgid.x);
-    const int t_idx = int(tgid.y);
-    const int sp = int(tgid.z);
-    if (h >= n_heads || sp >= 8) return;
+    dmlx_kv_flash_split_core<0, false, true>(q_buf, k_cache, nullptr, v_cache, nullptr, part_o, part_ml,
+        nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
+}
 
-    const int q_pos = start_pos + t_idx;
-    const int k_begin = is_sliding ? max(0, q_pos - sliding_window + 1) : 0;
-    const int k_end = q_pos + 1;
-    const int k_len = k_end - k_begin;
-    const int chunk = (k_len + 7) >> 3;
-    const int s_begin = k_begin + sp * chunk;
-    const int s_end = min(k_end, s_begin + chunk);
+kernel void dmlx_kv_flash_split_bf16(
+    device const float *q_buf [[buffer(0)]], device const bfloat *k_cache [[buffer(1)]],
+    device const bfloat *v_cache [[buffer(2)]], device float *part_o [[buffer(3)]],
+    device float2 *part_ml [[buffer(4)]], constant int &n_heads [[buffer(5)]],
+    constant int &n_kv_heads [[buffer(6)]], constant int &head_dim [[buffer(7)]],
+    constant int &kv_cap [[buffer(8)]], constant int &start_pos [[buffer(9)]],
+    constant int &is_sliding [[buffer(10)]], constant int &sliding_window [[buffer(11)]],
+    constant float &attn_scale [[buffer(12)]], uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    dmlx_kv_flash_split_core<0, false, false>(q_buf, k_cache, nullptr, v_cache, nullptr, part_o, part_ml,
+        nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
+}
 
-    const size_t part_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 8u + (size_t)sp;
-    device float *po = part_o + part_slot * (size_t)head_dim;
-    const int n_groups = head_dim >> 5;
-    if (n_groups <= 0 || n_groups > 16) return;
+kernel void dmlx_kv_flash_split_q4_gs32(
+    device const float *q_buf [[buffer(0)]], device const uint *k_q4 [[buffer(1)]],
+    device const bfloat2 *k_sb [[buffer(2)]], device const uint *v_q4 [[buffer(3)]],
+    device const bfloat2 *v_sb [[buffer(4)]], device float *part_o [[buffer(5)]],
+    device float2 *part_ml [[buffer(6)]], constant int &n_heads [[buffer(7)]],
+    constant int &n_kv_heads [[buffer(8)]], constant int &head_dim [[buffer(9)]],
+    constant int &kv_cap [[buffer(10)]], constant int &start_pos [[buffer(11)]],
+    constant int &is_sliding [[buffer(12)]], constant int &sliding_window [[buffer(13)]],
+    constant float &attn_scale [[buffer(14)]], uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    dmlx_kv_flash_split_core<1, false, false>(q_buf, k_q4, k_sb, v_q4, v_sb, part_o, part_ml,
+        nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
+}
 
-    if (s_begin >= s_end) {
-        if (lane == 0u) part_ml[part_slot] = float2(-1e38f, 0.0f);
-        for (int g = 0; g < n_groups; ++g) po[(g << 5) + int(lane)] = 0.0f;
-        return;
-    }
-
-    const int kvh = h / (n_heads / n_kv_heads);
-    const size_t kv_head_sb = (size_t)kvh * (size_t)kv_cap * (size_t)n_groups;
-    const size_t kv_head_q8 = (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
-
-    if (head_dim == 128 || head_dim == 256 || head_dim == 512) {
-        const int v_per_lane = head_dim >> 7;
-        const int d0 = int(lane) * (v_per_lane * 4);
-        const int g = d0 >> 5;
-        device const float4 *qh4 = (device const float4 *)(q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim + d0);
-        const float4 q0 = qh4[0] * attn_scale;
-        const float4 q1 = (v_per_lane >= 2) ? (qh4[1] * attn_scale) : float4(0.0f);
-        const float4 q2 = (v_per_lane == 4) ? (qh4[2] * attn_scale) : float4(0.0f);
-        const float4 q3 = (v_per_lane == 4) ? (qh4[3] * attn_scale) : float4(0.0f);
-        float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
-
-        float m_i = -1e38f;
-        float l_i = 0.0f;
-        for (int kp = s_begin; kp < s_end; ++kp) {
-            const int slot = is_sliding ? (kp % kv_cap) : kp;
-            const size_t sb_idx = kv_head_sb + (size_t)slot * (size_t)n_groups + (size_t)g;
-            const size_t q8_off = kv_head_q8 + (size_t)slot * (size_t)head_dim + (size_t)d0;
-            const bfloat2 ksb = k_sb[sb_idx];
-            const float ks = float(ksb.x), kb = float(ksb.y);
-            device const uchar4 *kc4 = (device const uchar4 *)(k_q8 + q8_off);
-            float dot_p = dot(q0, fma(float4(kc4[0]), ks, kb));
-            if (v_per_lane >= 2) dot_p += dot(q1, fma(float4(kc4[1]), ks, kb));
-            if (v_per_lane == 4) {
-                dot_p += dot(q2, fma(float4(kc4[2]), ks, kb)) + dot(q3, fma(float4(kc4[3]), ks, kb));
-            }
-            const float sc = simd_sum(dot_p);
-            const float m_new = max(m_i, sc);
-            const float alpha = exp(m_i - m_new);
-            const float pv = exp(sc - m_new);
-            l_i = l_i * alpha + pv;
-            const bfloat2 vsb = v_sb[sb_idx];
-            const float vs = float(vsb.x), vb = float(vsb.y);
-            device const uchar4 *vc4 = (device const uchar4 *)(v_q8 + q8_off);
-            o0 = fma(float4(pv), fma(float4(vc4[0]), vs, vb), o0 * alpha);
-            if (v_per_lane >= 2) o1 = fma(float4(pv), fma(float4(vc4[1]), vs, vb), o1 * alpha);
-            if (v_per_lane == 4) {
-                o2 = fma(float4(pv), fma(float4(vc4[2]), vs, vb), o2 * alpha);
-                o3 = fma(float4(pv), fma(float4(vc4[3]), vs, vb), o3 * alpha);
-            }
-            m_i = m_new;
-        }
-        if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
-        device float4 *po4 = (device float4 *)(po + d0);
-        po4[0] = o0;
-        if (v_per_lane >= 2) po4[1] = o1;
-        if (v_per_lane == 4) {
-            po4[2] = o2;
-            po4[3] = o3;
-        }
-        return;
-    }
-
-    device const float *qh = q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
-
-    float q_reg[16];
-    float o_reg[16];
-    for (int g = 0; g < n_groups; ++g) {
-        q_reg[g] = qh[(g << 5) + int(lane)] * attn_scale;
-        o_reg[g] = 0.0f;
-    }
-
-    float m_i = -1e38f;
-    float l_i = 0.0f;
-    for (int kp = s_begin; kp < s_end; ++kp) {
-        const int slot = is_sliding ? (kp % kv_cap) : kp;
-        const size_t sb_off = kv_head_sb + (size_t)slot * (size_t)n_groups;
-        const size_t q8_off = kv_head_q8 + (size_t)slot * (size_t)head_dim;
-        float dot_p = 0.0f;
-        for (int g = 0; g < n_groups; ++g) {
-            const bfloat2 ksb = k_sb[sb_off + (size_t)g];
-            const uchar kq = k_q8[q8_off + (size_t)((g << 5) + int(lane))];
-            const float kf = float(kq) * float(ksb.x) + float(ksb.y);
-            dot_p += q_reg[g] * kf;
-        }
-        const float sc = simd_sum(dot_p);
-        const float m_new = max(m_i, sc);
-        const float alpha = exp(m_i - m_new);
-        const float p = exp(sc - m_new);
-        l_i = l_i * alpha + p;
-        for (int g = 0; g < n_groups; ++g) {
-            const bfloat2 vsb = v_sb[sb_off + (size_t)g];
-            const uchar vq = v_q8[q8_off + (size_t)((g << 5) + int(lane))];
-            const float vf = float(vq) * float(vsb.x) + float(vsb.y);
-            o_reg[g] = o_reg[g] * alpha + p * vf;
-        }
-        m_i = m_new;
-    }
-
-    if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
-    for (int g = 0; g < n_groups; ++g) po[(g << 5) + int(lane)] = o_reg[g];
+kernel void dmlx_kv_flash_split_q8_gs32(
+    device const float *q_buf [[buffer(0)]], device const uchar *k_q8 [[buffer(1)]],
+    device const bfloat2 *k_sb [[buffer(2)]], device const uchar *v_q8 [[buffer(3)]],
+    device const bfloat2 *v_sb [[buffer(4)]], device float *part_o [[buffer(5)]],
+    device float2 *part_ml [[buffer(6)]], constant int &n_heads [[buffer(7)]],
+    constant int &n_kv_heads [[buffer(8)]], constant int &head_dim [[buffer(9)]],
+    constant int &kv_cap [[buffer(10)]], constant int &start_pos [[buffer(11)]],
+    constant int &is_sliding [[buffer(12)]], constant int &sliding_window [[buffer(13)]],
+    constant float &attn_scale [[buffer(14)]], uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    dmlx_kv_flash_split_core<2, false, false>(q_buf, k_q8, k_sb, v_q8, v_sb, part_o, part_ml,
+        nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
 }
 
 // Unified Block-Paged Hadamard-Q8 KV + DC-Box + Super-Box Kernels (BLOCK=16)
@@ -720,6 +480,37 @@ static inline float dmlx_kv_absmax_dispatch(uint HD, float v0, float v1, threadg
     if (HD == 128u) return dmlx_tg_absmax128(v0, red, tid);
     if (HD == 256u) return dmlx_tg_absmax256(v0, red, tid);
     return dmlx_tg_absmax512(v0, v1, red, tid);
+}
+
+template <uint HD>
+static inline void dmlx_kv_emit_dcbox(
+    float mn0, float mx0, float mn1, float mx1,
+    size_t box_id, device uchar *box_data, device half2 *box_meta,
+    threadgroup float *red, uint tid)
+{
+    const float c0 = 0.5f * (mx0 + mn0), r0 = 0.5f * (mx0 - mn0);
+    const float c1 = (HD == 512u) ? (0.5f * (mx1 + mn1)) : 0.0f;
+    const float r1 = (HD == 512u) ? (0.5f * (mx1 - mn1)) : 0.0f;
+    const half cs_h = half(max(dmlx_kv_absmax_dispatch(HD, c0, c1, red, tid) / 127.0f, 1e-6f));
+    const float cs = max(float(cs_h), 1e-6f);
+    const char cq0 = char(clamp(rint(c0 / cs), -127.0f, 127.0f));
+    const char cq1 = (HD == 512u) ? char(clamp(rint(c1 / cs), -127.0f, 127.0f)) : char(0);
+
+    const float pad0 = r0 + abs(c0 - float(cq0) * cs) + 1e-5f;
+    const float pad1 = (HD == 512u) ? (r1 + abs(c1 - float(cq1) * cs) + 1e-5f) : 0.0f;
+    // Inflate r_scale by 1.004x before half conversion so quantized radius stays a strict upper bound.
+    const half rs_h = half(max(dmlx_kv_absmax_dispatch(HD, pad0, pad1, red, tid) / 255.0f, 1e-6f) * 1.004f);
+    const float rs = max(float(rs_h), 1e-6f);
+
+    device char *c_dst = (device char *)(box_data + box_id * (size_t)(2u * HD));
+    device uchar *r_dst = box_data + box_id * (size_t)(2u * HD) + (size_t)HD;
+    c_dst[tid] = cq0;
+    r_dst[tid] = uchar(clamp(ceil(pad0 / rs), 0.0f, 255.0f));
+    if (HD == 512u) {
+        c_dst[tid + 256u] = cq1;
+        r_dst[tid + 256u] = uchar(clamp(ceil(pad1 / rs), 0.0f, 255.0f));
+    }
+    if (tid == 0u) box_meta[box_id] = half2(cs_h, rs_h);
 }
 
 // Rotate [S, n_heads, HD] BF16/F32 vectors into Hadamard domain (BF16 out).
@@ -865,36 +656,8 @@ kernel void dmlx_kv_seal_block_hq8_tpl(
     }
 
     if (p.write_dc_box != 0u) {
-        const float c0 = 0.5f * (kmax0 + kmin0);
-        const float r0 = 0.5f * (kmax0 - kmin0);
-        const float c1 = (HD == 512u) ? (0.5f * (kmax1 + kmin1)) : 0.0f;
-        const float r1 = (HD == 512u) ? (0.5f * (kmax1 - kmin1)) : 0.0f;
-
-        const float raw_cs = max(dmlx_kv_absmax_dispatch(HD, c0, c1, red, tid) / 127.0f, 1e-6f);
-        const half cs_h = half(raw_cs);
-        const float cs = max(float(cs_h), 1e-6f);
-        const char cq0 = char(clamp(rint(c0 / cs), -127.0f, 127.0f));
-        const char cq1 = (HD == 512u) ? char(clamp(rint(c1 / cs), -127.0f, 127.0f)) : char(0);
-
-        const float pad0 = r0 + abs(c0 - float(cq0) * cs) + 1e-5f;
-        const float pad1 = (HD == 512u) ? (r1 + abs(c1 - float(cq1) * cs) + 1e-5f) : 0.0f;
-        // Inflate r_scale by 1.004x before half conversion so quantized radius stays a strict upper bound.
-        const float raw_rs = max(dmlx_kv_absmax_dispatch(HD, pad0, pad1, red, tid) / 255.0f, 1e-6f) * 1.004f;
-        const half rs_h = half(raw_rs);
-        const float rs = max(float(rs_h), 1e-6f);
-        const uchar rq0 = uchar(clamp(ceil(pad0 / rs), 0.0f, 255.0f));
-        const uchar rq1 = (HD == 512u) ? uchar(clamp(ceil(pad1 / rs), 0.0f, 255.0f)) : uchar(0);
-
-        const size_t box_id = (size_t)blk * (size_t)p.n_kv_heads + (size_t)hk;
-        device char *c_dst = (device char *)(dc_data + box_id * (size_t)(2u * HD));
-        device uchar *r_dst = dc_data + box_id * (size_t)(2u * HD) + (size_t)HD;
-        c_dst[tid] = cq0;
-        r_dst[tid] = rq0;
-        if (HD == 512u) {
-            c_dst[tid + 256u] = cq1;
-            r_dst[tid + 256u] = rq1;
-        }
-        if (tid == 0u) dc_meta[box_id] = half2(cs_h, rs_h);
+        dmlx_kv_emit_dcbox<HD>(kmin0, kmax0, kmin1, kmax1,
+            (size_t)blk * (size_t)p.n_kv_heads + (size_t)hk, dc_data, dc_meta, red, tid);
     }
 }
 
@@ -942,29 +705,8 @@ kernel void dmlx_kv_build_super_box_tpl(
         }
     }
 
-    const float c0 = 0.5f * (mx0 + mn0), r0 = 0.5f * (mx0 - mn0);
-    const float c1 = (HD == 512u) ? (0.5f * (mx1 + mn1)) : 0.0f;
-    const float r1 = (HD == 512u) ? (0.5f * (mx1 - mn1)) : 0.0f;
-    const half cs_h = half(max(dmlx_kv_absmax_dispatch(HD, c0, c1, red, tid) / 127.0f, 1e-6f));
-    const float cs = max(float(cs_h), 1e-6f);
-    const char cq0 = char(clamp(rint(c0 / cs), -127.0f, 127.0f));
-    const char cq1 = (HD == 512u) ? char(clamp(rint(c1 / cs), -127.0f, 127.0f)) : char(0);
-
-    const float pad0 = r0 + abs(c0 - float(cq0) * cs) + 1e-5f;
-    const float pad1 = (HD == 512u) ? (r1 + abs(c1 - float(cq1) * cs) + 1e-5f) : 0.0f;
-    const half rs_h = half(max(dmlx_kv_absmax_dispatch(HD, pad0, pad1, red, tid) / 255.0f, 1e-6f) * 1.004f);
-    const float rs = max(float(rs_h), 1e-6f);
-
-    const size_t sid = (size_t)s_idx * (size_t)p.n_kv_heads + (size_t)hk;
-    device char *sc_dst = (device char *)(super_data + sid * (size_t)(2u * HD));
-    device uchar *sr_dst = super_data + sid * (size_t)(2u * HD) + (size_t)HD;
-    sc_dst[tid] = cq0;
-    sr_dst[tid] = uchar(clamp(ceil(pad0 / rs), 0.0f, 255.0f));
-    if (HD == 512u) {
-        sc_dst[tid + 256u] = cq1;
-        sr_dst[tid + 256u] = uchar(clamp(ceil(pad1 / rs), 0.0f, 255.0f));
-    }
-    if (tid == 0u) super_meta[sid] = half2(cs_h, rs_h);
+    dmlx_kv_emit_dcbox<HD>(mn0, mx0, mn1, mx1,
+        (size_t)s_idx * (size_t)p.n_kv_heads + (size_t)hk, super_data, super_meta, red, tid);
 }
 
 // Score blocks (or Super-Boxes) using exact DC-Box upper bound max_{qh}(q*c + |q|*r).

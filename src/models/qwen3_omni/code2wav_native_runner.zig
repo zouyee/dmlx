@@ -254,18 +254,10 @@ pub const Code2WavNativeRunner = struct {
         const self = try allocator.create(Code2WavNativeRunner);
         errdefer allocator.destroy(self);
 
-        var owns_rt = false;
-        const rt = if (shared_rt) |r| r else blk: {
-            const owned = try allocator.create(MetalRuntime);
-            errdefer allocator.destroy(owned);
-            owned.* = try MetalRuntime.init(0.75);
-            owns_rt = true;
-            break :blk owned;
-        };
-        errdefer if (owns_rt) {
-            rt.deinit();
-            allocator.destroy(rt);
-        };
+        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        errdefer rt_handle.deinit(allocator);
+        const rt = rt_handle.rt;
+        const owns_rt = rt_handle.owns_rt;
 
         var code_embedding = try loadQ4(rt, idx, pool, "code2wav.code_embedding");
         errdefer code_embedding.deinit(rt);
@@ -387,10 +379,7 @@ pub const Code2WavNativeRunner = struct {
         for (&self.layers) |*l| l.deinit(self.rt);
         self.rt.freeBuf(&self.pre_norm);
         self.code_embedding.deinit(self.rt);
-        if (self.owns_rt) {
-            self.rt.deinit();
-            self.allocator.destroy(self.rt);
-        }
+        (nw.RuntimeHandle{ .rt = self.rt, .owns_rt = self.owns_rt }).deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -458,31 +447,14 @@ pub const NativeSpeechStream = struct {
     }
 };
 
-fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
-}
+const loadRaw = nw.loadRawBuf;
 
 fn loadQ4(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8) !NativeQ4 {
     var wb: [320]u8 = undefined;
-    var sb: [320]u8 = undefined;
-    var bb: [320]u8 = undefined;
     const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
     const w_info = idx.get(w_name) orelse return error.MissingTensor;
     if (w_info.shape.len != 2) return error.UnexpectedQ4Shape;
-    var q: NativeQ4 = .{
-        .n = @intCast(w_info.shape[0]),
-        .k = @intCast(w_info.shape[1] * 8),
-    };
-    errdefer q.deinit(rt);
-    q.w = try loadRaw(rt, idx, pool, w_name);
-    q.scales = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&sb, "{s}.scales", .{prefix}));
-    q.biases = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&bb, "{s}.biases", .{prefix}));
-    return q;
+    return nw.loadRawQ4(NativeQ4, rt, idx, pool, prefix, @intCast(w_info.shape[1] * 8), @intCast(w_info.shape[0]));
 }
 
 fn loadBiasLinear(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8) !NativeBiasLinear {
@@ -517,13 +489,6 @@ fn loadTransConv(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPoo
     return cv;
 }
 
-fn f32ToBf16(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    const lsb = (bits >> 16) & 1;
-    const rounded = bits +% 0x7FFF +% lsb;
-    return @truncate(rounded >> 16);
-}
-
 fn loadSnake(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8) !NativeSnake {
     var ab: [320]u8 = undefined;
     var bb: [320]u8 = undefined;
@@ -546,8 +511,8 @@ fn loadSnake(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.Ten
     const ea_dst: [*]u16 = @ptrCast(@alignCast(sn.exp_alpha.ptr().?));
     const ib_dst: [*]u16 = @ptrCast(@alignCast(sn.inv_exp_beta.ptr().?));
     for (0..n) |i| {
-        ea_dst[i] = f32ToBf16(@exp(a_f32[i]));
-        ib_dst[i] = f32ToBf16(1.0 / (@exp(b_f32[i]) + 1e-9));
+        ea_dst[i] = st_mod.f32ToBf16(@exp(a_f32[i]));
+        ib_dst[i] = st_mod.f32ToBf16(1.0 / (@exp(b_f32[i]) + 1e-9));
     }
     return sn;
 }

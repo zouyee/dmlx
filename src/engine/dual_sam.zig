@@ -123,6 +123,18 @@ pub const DualSam = struct {
         self.indexed_len = tokens.len;
     }
 
+    inline fn suffixMatchLen(tokens: []const u32, p: usize, end_i: usize) usize {
+        if (tokens[p] != tokens[end_i] or
+            tokens[p - 1] != tokens[end_i - 1] or
+            tokens[p - 2] != tokens[end_i - 2] or
+            tokens[p - 3] != tokens[end_i - 3]) return 0;
+        var ml: usize = 4;
+        while (ml < max_match_cap and p >= ml and end_i >= ml and tokens[p - ml] == tokens[end_i - ml]) {
+            ml += 1;
+        }
+        return ml;
+    }
+
     /// Query for a full-bypass copy continuation starting after the current anchor.
     /// Returns `null` when in cooldown or no match meets the source's confirmation bar.
     pub fn queryBypass(
@@ -166,18 +178,8 @@ pub const DualSam = struct {
             if (p >= end_i) continue;
             scanned += 1;
 
-            if (tokens[p] != tokens[end_i] or
-                tokens[p - 1] != tokens[end_i - 1] or
-                tokens[p - 2] != tokens[end_i - 2] or
-                tokens[p - 3] != tokens[end_i - 3])
-            {
-                continue;
-            }
-
-            var ml: usize = 4;
-            while (ml < max_match_cap and p >= ml and end_i >= ml and tokens[p - ml] == tokens[end_i - ml]) {
-                ml += 1;
-            }
+            const ml = suffixMatchLen(tokens, p, end_i);
+            if (ml == 0) continue;
             const avail = end_i - p;
             if (avail < 3) continue;
             match_cnt += 1;
@@ -232,17 +234,7 @@ pub const DualSam = struct {
                 if (p >= end_i or p == best_pos) continue;
                 scan2 += 1;
 
-                if (tokens[p] != tokens[end_i] or
-                    tokens[p - 1] != tokens[end_i - 1] or
-                    tokens[p - 2] != tokens[end_i - 2] or
-                    tokens[p - 3] != tokens[end_i - 3])
-                {
-                    continue;
-                }
-                var ml: usize = 4;
-                while (ml < max_match_cap and p >= ml and end_i >= ml and tokens[p - ml] == tokens[end_i - ml]) {
-                    ml += 1;
-                }
+                const ml = suffixMatchLen(tokens, p, end_i);
                 if (ml < best_ml) continue;
                 const p_avail = end_i - p;
                 const cmplim = @min(lim, p_avail);
@@ -293,19 +285,10 @@ pub const DualSam = struct {
             p_i32 = self.prev_same.items[p];
             if (p >= end_i) continue;
             scanned += 1;
-            if (tokens[p] != tokens[end_i] or
-                tokens[p - 1] != tokens[end_i - 1] or
-                tokens[p - 2] != tokens[end_i - 2] or
-                tokens[p - 3] != tokens[end_i - 3])
-            {
-                continue;
-            }
             const avail = end_i - p;
             if (avail < 2) continue;
-            var ml: usize = 4;
-            while (ml < max_match_cap and p >= ml and end_i >= ml and tokens[p - ml] == tokens[end_i - ml]) {
-                ml += 1;
-            }
+            const ml = suffixMatchLen(tokens, p, end_i);
+            if (ml == 0) continue;
             if (ml > best_ml or (ml == best_ml and p > best_pos)) {
                 best_ml = ml;
                 best_pos = p;

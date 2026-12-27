@@ -21,6 +21,7 @@ const draft_tree = @import("draft_tree.zig");
 const nw = @import("native_weights.zig");
 const parallel_load = @import("parallel_load.zig");
 const prefix_table = @import("prefix_slot_table.zig");
+const l2_codec = @import("prefix_l2_codec.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
 
@@ -60,18 +61,163 @@ fn buildRowSampleParams(
     p_opt: ?generation.NativeSampleParams,
     seed: u64,
 ) RowParamsT {
-    const p = p_opt orelse return .{};
+    const eff = native_spec.effectiveSample(p_opt, 32);
     return .{
-        .temperature = p.temperature,
-        .top_p = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0,
-        .top_k = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32,
+        .temperature = eff.temp,
+        .top_p = eff.top_p,
+        .top_k = eff.top_k,
         .reject_active = 0,
         .seed = seed,
         .key_pos = 0,
     };
 }
 
+fn CAbiOps(comptime Traits: type) type {
+    const M = Traits.c_mod;
+    const p = Traits.c_prefix ++ "_native_";
+    return struct {
+        pub fn destroyEngine(eng: Traits.Engine) void {
+            @field(M, p ++ "destroy")(eng);
+        }
+        pub fn resetKv(eng: Traits.Engine) void {
+            @field(M, p ++ "reset_kv")(eng);
+        }
+        pub fn rollbackKv(eng: Traits.Engine, new_pos: i32) void {
+            @field(M, p ++ "rollback_kv")(eng, new_pos);
+        }
+        pub fn rollbackKvSlot(eng: Traits.Engine, slot: i32, new_pos: i32) void {
+            @field(M, p ++ "rollback_kv_slot")(eng, slot, new_pos);
+        }
+        pub fn selectSlot(eng: Traits.Engine, slot: i32) i32 {
+            return @intCast(@field(M, p ++ "select_slot")(eng, slot));
+        }
+        pub fn setTapLayers(eng: Traits.Engine, layers_ptr: [*]const i32, count: i32) i32 {
+            return @intCast(@field(M, p ++ "set_tap_layers")(eng, layers_ptr, count));
+        }
+        pub fn tapsBf16(eng: Traits.Engine) ?*const anyopaque {
+            return @field(M, p ++ "taps_bf16")(eng);
+        }
+        pub fn snapshotKv(eng: Traits.Engine, slot: i32, valid_len: i32) ?Traits.KvSnapshot {
+            return @field(M, p ++ "snapshot_kv")(eng, slot, valid_len);
+        }
+        pub fn restoreKv(eng: Traits.Engine, slot: i32, snap: Traits.KvSnapshot) i32 {
+            return @intCast(@field(M, p ++ "restore_kv")(eng, slot, snap));
+        }
+        pub fn snapshotDestroy(snap: Traits.KvSnapshot) void {
+            @field(M, p ++ "snapshot_destroy")(snap);
+        }
+        pub fn snapshotBytes(snap: Traits.KvSnapshot) usize {
+            return @field(M, p ++ "snapshot_bytes")(snap);
+        }
+        pub fn forwardIdsEx(
+            eng: Traits.Engine,
+            ids: [*]const u32,
+            n: i32,
+            pos: i32,
+            logits_last_only: i32,
+            out_logits: ?[*]f32,
+            out_argmax: ?[*]i32,
+        ) i32 {
+            const f = @field(M, p ++ "forward_ids_ex");
+            if (@typeInfo(@TypeOf(f)).@"fn".params.len == 9) {
+                return @intCast(f(eng, ids, n, pos, logits_last_only, out_logits, out_argmax, null, null));
+            }
+            return @intCast(f(eng, ids, n, pos, logits_last_only, out_logits, out_argmax, null));
+        }
+        pub fn prefillAne(
+            eng: Traits.Engine,
+            ane: *ane_split_mod.AneSplit,
+            ids: [*]const u32,
+            n: i32,
+            pos: i32,
+            logits_last_only: i32,
+            out_logits: ?[*]f32,
+            out_argmax: ?[*]i32,
+        ) i32 {
+            return @intCast(@field(M, p ++ "prefill_ane")(eng, ane, ids, n, pos, logits_last_only, out_logits, out_argmax));
+        }
+        pub fn verifyTreeChained(
+            eng: Traits.Engine,
+            ids: [*]const u32,
+            parents: [*]const i32,
+            L: i32,
+            start_pos: i32,
+            out_tokens: [*]i32,
+            temp: f32,
+            top_k: i32,
+            top_p: f32,
+            seed: u64,
+            reject_rows: ?*const anyopaque,
+            cap_out: i32,
+            out_acc_len: ?*i32,
+            out_acc_path: ?[*]i32,
+        ) i32 {
+            return @intCast(@field(M, p ++ "verify_tree_chained")(
+                eng,
+                ids,
+                parents,
+                L,
+                start_pos,
+                out_tokens,
+                temp,
+                top_k,
+                top_p,
+                seed,
+                reject_rows,
+                cap_out,
+                out_acc_len,
+                out_acc_path,
+            ));
+        }
+        pub fn verifyPairTreesEx(
+            eng: Traits.Engine,
+            ids_a: [*]const u32,
+            pars_a: [*]const i32,
+            n_a: i32,
+            pos_a: i32,
+            ids_b: [*]const u32,
+            pars_b: [*]const i32,
+            n_b: i32,
+            pos_b: i32,
+            row_rp: ?[*]const Traits.RowSampleParams,
+            out_a: [*]i32,
+            out_b: [*]i32,
+            cap_a: i32,
+            cap_b: i32,
+            acc_a: *i32,
+            path_a: [*]i32,
+            acc_b: *i32,
+            path_b: [*]i32,
+        ) i32 {
+            return @intCast(@field(M, p ++ "verify_pair_trees_ex")(
+                eng,
+                ids_a,
+                pars_a,
+                n_a,
+                pos_a,
+                ids_b,
+                pars_b,
+                n_b,
+                pos_b,
+                row_rp,
+                out_a,
+                out_b,
+                cap_a,
+                cap_b,
+                acc_a,
+                path_a,
+                acc_b,
+                path_b,
+            ));
+        }
+        pub fn commitTreeSlot(eng: Traits.Engine, slot: i32, start_pos: i32, path: [*]const i32, acc_len: i32) i32 {
+            return @intCast(@field(M, p ++ "commit_tree_slot")(eng, slot, start_pos, path, acc_len));
+        }
+    };
+}
+
 pub fn CAbiDFlashRunner(comptime Traits: type) type {
+    const Ops = CAbiOps(Traits);
     const PrefixSlot = struct {
         tokens: []u32,
         kv_snap: Traits.KvSnapshot,
@@ -88,7 +234,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn byteSize(self: *const @This()) usize {
             var total: usize = self.tokens.len * @sizeOf(u32) +
                 self.last_logits_bf16.len * @sizeOf(u16) +
-                Traits.snapshotBytes(self.kv_snap);
+                Ops.snapshotBytes(self.kv_snap);
             if (self.df2_ring) |*r| total += r.byteSize();
             return total;
         }
@@ -96,7 +242,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
             allocator.free(self.tokens);
             if (self.last_logits_bf16.len > 0) allocator.free(self.last_logits_bf16);
-            Traits.snapshotDestroy(self.kv_snap);
+            Ops.snapshotDestroy(self.kv_snap);
             if (self.df2_ring) |*r| {
                 r.deinit(allocator);
                 self.df2_ring = null;
@@ -155,7 +301,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
     return struct {
         const Self = @This();
-        const L2SavedEntry = struct { key_hash: u64 = 0, n_tokens: u32 = 0, has_ft: bool = false, has_logits: bool = false };
 
         allocator: std.mem.Allocator,
         rt: MetalRuntime,
@@ -181,8 +326,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         prefix_l2: ?nvme_mod.L2PrefixStore = null,
         prefix_l2_model_tag: ?[]u8 = null,
         prefix_l2_model_hash: u64 = 0,
-        l2_saved: [16]L2SavedEntry = .{L2SavedEntry{}} ** 16,
-        l2_saved_next: usize = 0,
+        l2_saved: l2_codec.L2SavedRing = .{},
         flags: RuntimeFlags,
         pending_prefix_save: bool = false,
         pending_prefix_tokens: []u32 = &.{},
@@ -287,7 +431,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 layers,
                 kv_bits,
             );
-            errdefer Traits.destroyEngine(eng);
+            errdefer Ops.destroyEngine(eng);
 
             const l2_tag: ?[]u8 = allocator.dupe(u8, model_path) catch null;
             const l2_mhash = nvme_mod.hashTokensAndModel(l2_tag orelse Traits.log_tag, kv_bits, &.{});
@@ -327,7 +471,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (self.df2) |df2| df2.deinit();
             if (self.embed_bf16_host) |emb| self.allocator.free(emb);
             if (self.ane_ffn) |ane| ane_split_mod.ane_split_destroy(ane);
-            Traits.destroyEngine(self.eng);
+            Ops.destroyEngine(self.eng);
             for (self.layers) |*l| l.deinit(&self.rt);
             self.allocator.free(self.layers);
             if (self.lm_head) |*lh| lh.deinit(&self.rt);
@@ -344,7 +488,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 const raw_id: i32 = @intCast(df2.cfg.target_layer_ids[ti]);
                 tap_layers[ti] = @max(0, raw_id + self.df2_tap_shift);
             }
-            return Traits.setTapLayers(self.eng, &tap_layers, @intCast(df2.cfg.target_layer_count)) == 0;
+            return Ops.setTapLayers(self.eng, &tap_layers, @intCast(df2.cfg.target_layer_count)) == 0;
         }
 
         pub fn configureKvQuant(self: *Self, bits: u8) void {
@@ -364,7 +508,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 eff_bits,
             ) catch return;
             if (self.df2) |df2| df2.sync();
-            Traits.destroyEngine(self.eng);
+            Ops.destroyEngine(self.eng);
             self.prefix_slots.evictAll(self.allocator);
             self.eng = next_eng;
             if (self.df2) |df2| _ = self.applyTapLayers(df2);
@@ -423,9 +567,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
         pub fn reset(self: *Self) !void {
             self.flushPendingPrefixSave();
-            _ = Traits.selectSlot(self.eng, 0);
+            _ = Ops.selectSlot(self.eng, 0);
             if (self.df2) |df2| df2.reset();
-            Traits.resetKv(self.eng);
+            Ops.resetKv(self.eng);
             self.spec.reset();
             self.last_acc_len = 0;
             self.pos = 0;
@@ -441,15 +585,15 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn releaseSlot(self: *Self, slot: usize) void {
             if (slot == 0) {
                 self.flushPendingPrefixSave();
-                _ = Traits.selectSlot(self.eng, 0);
+                _ = Ops.selectSlot(self.eng, 0);
                 if (self.df2) |df2| df2.reset();
-                Traits.resetKv(self.eng);
+                Ops.resetKv(self.eng);
                 self.spec.reset();
                 self.pos = 0;
             } else if (slot == 1) {
-                if (Traits.selectSlot(self.eng, 1) == 0) {
-                    Traits.resetKv(self.eng);
-                    _ = Traits.selectSlot(self.eng, 0);
+                if (Ops.selectSlot(self.eng, 1) == 0) {
+                    Ops.resetKv(self.eng);
+                    _ = Ops.selectSlot(self.eng, 0);
                 }
                 if (self.df2) |df2| df2.resetSlot(1) catch |err| {
                     std.log.warn("[{s}] df2.resetSlot(1) failed: {}", .{ Traits.log_tag, err });
@@ -552,7 +696,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         }
 
         fn restorePrefixSnapshot(self: *Self, slot: usize, snap: *const PrefixSlot) bool {
-            if (Traits.restoreKv(self.eng, @intCast(slot), snap.kv_snap) != 0) return false;
+            if (Ops.restoreKv(self.eng, @intCast(slot), snap.kv_snap) != 0) return false;
             if (self.df2) |df2| {
                 if (snap.df2_ring) |*ring| {
                     df2.restoreRing(slot, ring) catch return false;
@@ -637,41 +781,23 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const key_hash = nvme_mod.hashTokensAndModel(tag, self.full_attn_kv_bits, tokens);
             const want_ft = (first_token_id != null);
             const want_logits = (last_logits_bf16 != null and last_logits_bf16.?.len > 0);
-            for (self.l2_saved) |e| {
-                if (e.key_hash == key_hash and e.n_tokens == @as(u32, @intCast(tokens.len)) and
-                    (!want_ft or e.has_ft) and (!want_logits or e.has_logits))
-                {
-                    return;
-                }
-            }
+            if (self.l2_saved.contains(key_hash, tokens.len, want_ft, want_logits)) return;
 
             const raw_snap: *const kv_mod.KvSnapshot = @ptrCast(@alignCast(kv_snap));
             const snap_bytes = raw_snap.serialize(self.allocator) catch return;
             defer self.allocator.free(snap_bytes);
 
-            var extra: std.ArrayListUnmanaged(u8) = .empty;
-            defer extra.deinit(self.allocator);
-            const appendPod = struct {
-                fn f(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) !void {
-                    try list.appendSlice(a, std.mem.asBytes(&v));
-                }
-            }.f;
-            appendPod(self.allocator, &extra, u32, 0x4341_4249) catch return; // "CABI"
-            appendPod(self.allocator, &extra, u8, if (df2_ring != null) 1 else 0) catch return;
+            var w = l2_codec.BlobWriter{ .allocator = self.allocator };
+            defer w.deinit();
+            w.writePod(u32, 0x4341_4249) catch return; // "CABI"
+            w.writePod(u8, if (df2_ring != null) 1 else 0) catch return;
             const l_len: u32 = if (last_logits_bf16) |lb| @intCast(lb.len) else 0;
-            appendPod(self.allocator, &extra, u32, l_len) catch return;
+            w.writePod(u32, l_len) catch return;
             if (last_logits_bf16) |lb| {
-                if (lb.len > 0) extra.appendSlice(self.allocator, std.mem.sliceAsBytes(lb)) catch return;
+                if (lb.len > 0) w.writeBytes(std.mem.sliceAsBytes(lb)) catch return;
             }
             if (df2_ring) |ring| {
-                appendPod(self.allocator, &extra, i64, ring.ring_fed) catch return;
-                appendPod(self.allocator, &extra, i32, ring.ring_write) catch return;
-                for (0..5) |ri| {
-                    appendPod(self.allocator, &extra, u32, @intCast(ring.ring_k[ri].len)) catch return;
-                    extra.appendSlice(self.allocator, ring.ring_k[ri]) catch return;
-                    appendPod(self.allocator, &extra, u32, @intCast(ring.ring_v[ri].len)) catch return;
-                    extra.appendSlice(self.allocator, ring.ring_v[ri]) catch return;
-                }
+                w.writeRingSnapshot(ring) catch return;
             }
 
             l2.saveMeta(key_hash, .{
@@ -680,17 +806,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .first_token_id = first_token_id orelse 0,
                 .has_first_token = if (want_ft) 1 else 0,
                 .meta_blob_bytes = snap_bytes.len,
-                .extra_blob_bytes = extra.items.len,
+                .extra_blob_bytes = w.buf.items.len,
                 .tokens_hash = key_hash,
                 .model_hash = self.prefix_l2_model_hash,
-            }, tokens, snap_bytes, extra.items) catch return;
-            self.l2_saved[self.l2_saved_next] = .{
-                .key_hash = key_hash,
-                .n_tokens = @intCast(tokens.len),
-                .has_ft = want_ft,
-                .has_logits = want_logits,
-            };
-            self.l2_saved_next = (self.l2_saved_next + 1) % self.l2_saved.len;
+            }, tokens, snap_bytes, w.buf.items) catch return;
+            self.l2_saved.record(key_hash, tokens.len, want_ft, want_logits);
             l2.pruneOldest(16);
         }
 
@@ -728,11 +848,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
             }
             if (self.df2) |df2| df2.sync();
-            const kv_snap = Traits.snapshotKv(self.eng, @intCast(slot), @intCast(tokens.len)) orelse return;
+            const kv_snap = Ops.snapshotKv(self.eng, @intCast(slot), @intCast(tokens.len)) orelse return;
             var df2_ring_opt: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null;
             if (self.df2) |df2| {
                 df2_ring_opt = df2.captureRing(self.allocator, slot) catch {
-                    Traits.snapshotDestroy(kv_snap);
+                    Ops.snapshotDestroy(kv_snap);
                     return;
                 };
             }
@@ -747,12 +867,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
             if (!fits_l1) {
                 if (df2_ring_opt) |*r| r.deinit(self.allocator);
-                Traits.snapshotDestroy(kv_snap);
+                Ops.snapshotDestroy(kv_snap);
                 return;
             }
             const toks_copy = self.allocator.dupe(u32, tokens) catch {
                 if (df2_ring_opt) |*r| r.deinit(self.allocator);
-                Traits.snapshotDestroy(kv_snap);
+                Ops.snapshotDestroy(kv_snap);
                 return;
             };
             var entry = PrefixSlot{
@@ -796,7 +916,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             is_single_tok: bool,
         ) !void {
             const df2 = self.df2 orelse return;
-            const tap_ptr = Traits.tapsBf16(self.eng) orelse return;
+            const tap_ptr = Ops.tapsBf16(self.eng) orelse return;
             if (is_single_tok) {
                 if (slot == 0) {
                     const path = [_]i32{0};
@@ -842,7 +962,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                         const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
                         const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
                         const t0 = if (prof) std.c.mach_absolute_time() else 0;
-                        if (Traits.prefillAne(
+                        if (Ops.prefillAne(
                             self.eng,
                             ane,
                             tokens[offset..].ptr,
@@ -879,7 +999,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
 
                 const t0 = if (prof) std.c.mach_absolute_time() else 0;
-                if (Traits.forwardIdsEx(
+                if (Ops.forwardIdsEx(
                     self.eng,
                     tokens[offset..].ptr,
                     @intCast(chunk_len),
@@ -948,7 +1068,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.prefix_slots.touch(hit_idx);
             const snap = &self.prefix_slots.slots[hit_idx].?;
             if (!self.restorePrefixSnapshot(slot, snap)) {
-                Traits.resetKv(self.eng);
+                Ops.resetKv(self.eng);
                 if (self.df2) |df2| {
                     if (slot == 0) df2.reset() else df2.resetSlot(slot) catch |err| {
                         std.log.warn("[{s}] df2.resetSlot({d}) failed: {}", .{ Traits.log_tag, slot, err });
@@ -988,52 +1108,26 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             var loaded = (l2.loadMeta(m.key_hash) catch return null) orelse return null;
             defer loaded.deinit(self.allocator);
 
-            var pos: usize = 0;
-            const readPod = struct {
-                fn f(src: []const u8, p: *usize, comptime T: type) ?T {
-                    if (p.* + @sizeOf(T) > src.len) return null;
-                    var v: T = undefined;
-                    @memcpy(std.mem.asBytes(&v), src[p.* .. p.* + @sizeOf(T)]);
-                    p.* += @sizeOf(T);
-                    return v;
-                }
-            }.f;
-            const magic = readPod(loaded.extra_blob, &pos, u32) orelse return null;
+            var r = l2_codec.BlobReader{ .data = loaded.extra_blob };
+            const magic = r.readPod(u32) catch return null;
             if (magic != 0x4341_4249) return null;
-            const has_df2 = (readPod(loaded.extra_blob, &pos, u8) orelse return null) != 0;
+            const has_df2 = (r.readPod(u8) catch return null) != 0;
             if (self.df2 != null and !has_df2) return null;
-            const l_len: usize = readPod(loaded.extra_blob, &pos, u32) orelse return null;
+            const l_len: usize = r.readPod(u32) catch return null;
             const vocab = self.cfg.text.vocab_size;
             if (m.matched_tokens == tokens.len and out_logits_f32 != null and l_len < vocab) return null;
-            const l_bytes = l_len * @sizeOf(u16);
-            if (pos + l_bytes > loaded.extra_blob.len) return null;
-            const logits_raw = loaded.extra_blob[pos .. pos + l_bytes];
-            pos += l_bytes;
+            const logits_raw = r.readBytes(l_len * @sizeOf(u16)) catch return null;
 
             var ring_opt: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null;
-            defer if (ring_opt) |*r| r.deinit(self.allocator);
+            defer if (ring_opt) |*ring| ring.deinit(self.allocator);
             if (has_df2) {
-                var ring = native_df2.Qwen4NativeDFlash2.RingSnapshot{};
-                errdefer ring.deinit(self.allocator);
-                ring.ring_fed = readPod(loaded.extra_blob, &pos, i64) orelse return null;
-                ring.ring_write = readPod(loaded.extra_blob, &pos, i32) orelse return null;
-                for (0..5) |ri| {
-                    const kl: usize = readPod(loaded.extra_blob, &pos, u32) orelse return null;
-                    if (pos + kl > loaded.extra_blob.len) return null;
-                    if (kl > 0) ring.ring_k[ri] = self.allocator.dupe(u8, loaded.extra_blob[pos .. pos + kl]) catch return null;
-                    pos += kl;
-                    const vl: usize = readPod(loaded.extra_blob, &pos, u32) orelse return null;
-                    if (pos + vl > loaded.extra_blob.len) return null;
-                    if (vl > 0) ring.ring_v[ri] = self.allocator.dupe(u8, loaded.extra_blob[pos .. pos + vl]) catch return null;
-                    pos += vl;
-                }
-                ring_opt = ring;
+                ring_opt = r.readRingSnapshot(self.allocator) catch return null;
             }
 
             const snap_raw = kv_mod.KvSnapshot.deserialize(loaded.meta_blob) orelse return null;
             defer snap_raw.deinit();
             const opaque_snap: Traits.KvSnapshot = @ptrCast(snap_raw);
-            if (Traits.restoreKv(self.eng, 0, opaque_snap) != 0) return null;
+            if (Ops.restoreKv(self.eng, 0, opaque_snap) != 0) return null;
             if (self.df2) |df2| {
                 if (ring_opt) |*ring| {
                     df2.restoreRing(0, ring) catch return null;
@@ -1111,10 +1205,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 return self.forwardTokens(tokens, null);
             }
             if (tokens.len == 0) return error.EmptyTokens;
-            if (Traits.selectSlot(self.eng, 1) != 0) return error.NativeForwardFailed;
-            defer _ = Traits.selectSlot(self.eng, 0);
+            if (Ops.selectSlot(self.eng, 1) != 0) return error.NativeForwardFailed;
+            defer _ = Ops.selectSlot(self.eng, 0);
 
-            Traits.resetKv(self.eng);
+            Ops.resetKv(self.eng);
             if (self.df2) |df2| try df2.resetSlot(1);
             const s1 = self.ensureSlot1Spec();
             s1.reset();
@@ -1221,7 +1315,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn stepSpeculative(self: *Self, anchor_tok: u32, out_tokens: []u32) !usize {
             if (out_tokens.len == 0) return 0;
             self.flushPendingPrefixSave();
-            if (self.df2 != null) return self.stepSpeculativeCore(anchor_tok, null, out_tokens);
+            if (self.df2 != null) return self.stepSpeculativeCore(0, anchor_tok, null, out_tokens);
 
             const Backend = struct {
                 r: *Self,
@@ -1230,7 +1324,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 pub fn forwardSingle(b: *@This(), tok: u32) !u32 {
                     const one = [_]u32{tok};
                     var argmax_id: i32 = 0;
-                    if (Traits.forwardIdsEx(b.r.eng, &one, 1, b.r.pos, 1, null, @ptrCast(&argmax_id)) != 0) {
+                    if (Ops.forwardIdsEx(b.r.eng, &one, 1, b.r.pos, 1, null, @ptrCast(&argmax_id)) != 0) {
                         return error.NativeForwardFailed;
                     }
                     b.r.pos += 1;
@@ -1243,7 +1337,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
                 pub fn verifyTree(b: *@This(), ids: []const u32, _: []const i32, out_argmax: []i32) !void {
                     b.base_pos = b.r.pos;
-                    if (Traits.forwardIdsEx(b.r.eng, ids.ptr, @intCast(ids.len), b.base_pos, 0, null, out_argmax.ptr) != 0) {
+                    if (Ops.forwardIdsEx(b.r.eng, ids.ptr, @intCast(ids.len), b.base_pos, 0, null, out_argmax.ptr) != 0) {
                         return error.NativeForwardFailed;
                     }
                 }
@@ -1251,7 +1345,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 pub fn commitTree(b: *@This(), accepted_path: []const i32, verify_len: usize) !void {
                     const acc_len: i32 = @intCast(accepted_path.len);
                     if (accepted_path.len < verify_len) {
-                        Traits.rollbackKv(b.r.eng, b.base_pos + acc_len);
+                        Ops.rollbackKv(b.r.eng, b.base_pos + acc_len);
                     }
                     b.r.pos = b.base_pos + acc_len;
                 }
@@ -1268,67 +1362,108 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) !usize {
             if (out_tokens.len == 0) return 0;
             self.flushPendingPrefixSave();
-            return self.stepSpeculativeCore(anchor_tok, params, out_tokens);
+            return self.stepSpeculativeCore(0, anchor_tok, params, out_tokens);
         }
 
         fn stepSpeculativeCore(
             self: *Self,
+            slot: usize,
             anchor_tok: u32,
             sample_params: ?generation.NativeSampleParams,
             out_tokens: []u32,
         ) !usize {
+            if (slot != 0) {
+                if (Ops.selectSlot(self.eng, @intCast(slot)) != 0) return error.NativeForwardFailed;
+            }
+            defer if (slot != 0) {
+                _ = Ops.selectSlot(self.eng, 0);
+            };
+
             const sampled = sample_params != null;
-            const prof = self.flags.spec_profile;
+            const prof = self.flags.spec_profile and slot == 0;
             const t0 = if (prof) std.c.mach_absolute_time() else 0;
             const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
+            const can_tree: bool = (self.full_attn_kv_bits != 4);
+            const pos_ptr: *i32 = if (slot == 0) &self.pos else &self.slot1_pos;
+            const spec_ptr = if (slot == 0) &self.spec else self.ensureSlot1Spec();
 
             var draft_toks: [15]u32 = undefined;
             var draft_pars: [15]i32 = undefined;
             var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
-            const prop = try self.proposeDraftTree(
-                anchor_tok,
-                &draft_toks,
-                &draft_pars,
-                sample_params,
-                round_seed,
-                if (sampled) &reject_rows else null,
-            );
+            const prop: DraftProposal = if (slot == 0)
+                try self.proposeDraftTree(
+                    anchor_tok,
+                    &draft_toks,
+                    &draft_pars,
+                    sample_params,
+                    round_seed,
+                    if (sampled) &reject_rows else null,
+                )
+            else blk_s1: {
+                var n_d: usize = spec_ptr.queryBypass(draft_toks[0..7], draft_pars[0..7]);
+                if (n_d > 0) {
+                    if (self.df2) |df2| df2.sync();
+                    break :blk_s1 .{ .n_draft = n_d, .sam_n = n_d };
+                }
+                if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
+                    var bt_toks: [1][7]u32 = undefined;
+                    var bt_pars: [1][7]i32 = undefined;
+                    var bt_lens: [1]usize = .{0};
+                    try df2.draftBatchWithBranching(
+                        &.{slot},
+                        &.{anchor_tok},
+                        @min(self.max_draft_nodes, 7),
+                        if (can_tree) 4 else 1,
+                        &bt_toks,
+                        &bt_pars,
+                        &bt_lens,
+                    );
+                    n_d = @min(bt_lens[0], 7);
+                    for (0..n_d) |i| {
+                        draft_toks[i] = bt_toks[0][i];
+                        draft_pars[i] = if (can_tree) bt_pars[0][i] else @as(i32, @intCast(i)) - 1;
+                    }
+                }
+                break :blk_s1 .{ .n_draft = n_d, .sam_n = 0 };
+            };
             const t1 = std.c.mach_absolute_time();
 
-            const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
+            const max_l: usize = if (slot == 0) @min(out_tokens.len, @as(usize, 16)) else @min(out_tokens.len, @as(usize, 8));
             var ids: [16]u32 = undefined;
             var parents: [16]i32 = undefined;
-            ids[0] = anchor_tok;
-            parents[0] = -1;
-            for (1..verify_len) |i| {
-                ids[i] = draft_toks[i - 1];
-                parents[i] = draft_pars[i - 1] + 1;
-            }
+            const verify_len = native_spec.buildVerifyTree(
+                anchor_tok,
+                draft_toks[0..prop.n_draft],
+                draft_pars[0..prop.n_draft],
+                true,
+                max_l,
+                &ids,
+                &parents,
+                null,
+                0,
+            );
 
-            const use_reject_final: bool = sampled and (prop.has_reject or (prop.sam_n > 0 and self.flags.allow_reject_sample));
+            const use_reject_final: bool = (slot == 0) and sampled and (prop.has_reject or (prop.sam_n > 0 and self.flags.allow_reject_sample));
             if (!prop.has_reject and use_reject_final) {
                 reject_rows = draft_tree.buildBypassRejectRows(ids[0..verify_len], round_seed);
             }
 
-            const temp: f32 = if (sample_params) |p| p.temperature else 0.0;
-            const eff_top_k: i32 = if (sample_params) |p| (if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32) else 0;
-            const eff_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-
+            const eff = native_spec.effectiveSample(sample_params, 32);
             var pred_ids: [16]i32 = undefined;
             var acc_path: [16]i32 = undefined;
             var gpu_acc_len: i32 = 0;
-            const base_pos = self.pos;
+            const base_pos = pos_ptr.*;
             const cap_out: i32 = @intCast(@min(out_tokens.len, verify_len));
-            if (Traits.verifyTreeChained(
+            if (Ops.verifyTreeChained(
                 self.eng,
                 &ids,
                 &parents,
                 @intCast(verify_len),
                 base_pos,
                 &pred_ids,
-                temp,
-                eff_top_k,
-                eff_top_p,
+                eff.temp,
+                @intCast(eff.top_k),
+                eff.top_p,
                 round_seed,
                 if (use_reject_final) @ptrCast(&reject_rows) else null,
                 cap_out,
@@ -1337,11 +1472,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             ) != 0) return error.NativeForwardFailed;
             const t2 = std.c.mach_absolute_time();
 
-            const acc_len: usize = if (gpu_acc_len >= 1) blk_gc: {
-                const n = @min(@as(usize, @intCast(gpu_acc_len)), @min(out_tokens.len, verify_len));
-                for (0..n) |i| out_tokens[i] = @intCast(@max(pred_ids[@intCast(acc_path[i])], 0));
-                break :blk_gc n;
-            } else native_spec.NativeSpecPlanner.walkGreedyTree(
+            const acc_len = native_spec.resolveAcceptedPath(
+                gpu_acc_len,
+                null,
                 ids[0..verify_len],
                 parents[0..verify_len],
                 pred_ids[0..verify_len],
@@ -1351,41 +1484,52 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (acc_len == 0) return error.NativeForwardFailed;
 
             if (self.df2) |df2| {
-                if (prop.sam_n == 0) {
+                if (slot == 0 and prop.sam_n == 0) {
                     df2.observeVerifyTree(sampled, ids[0..verify_len], parents[0..verify_len], pred_ids[0..verify_len]);
                 }
-                if (Traits.tapsBf16(self.eng)) |tap_ptr| {
-                    try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
+                if (Ops.tapsBf16(self.eng)) |tap_ptr| {
+                    if (slot == 0) {
+                        try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
+                    } else {
+                        var paths: [1][8]i32 = .{@splat(0)};
+                        const n_obs = @min(acc_len, 8);
+                        for (0..n_obs) |i| paths[0][i] = acc_path[i];
+                        try df2.observeTapBatch(tap_ptr, @intCast(verify_len), &.{slot}, &paths, &.{n_obs});
+                    }
                 }
             }
             const t3 = if (prof) std.c.mach_absolute_time() else 0;
             if (gpu_acc_len == 0) {
-                if (Traits.commitTreeSlot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
+                if (Ops.commitTreeSlot(self.eng, @intCast(slot), base_pos, &acc_path, @intCast(acc_len)) != 0) {
                     return error.NativeForwardFailed;
                 }
                 if (acc_len < verify_len) {
-                    Traits.rollbackKv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
+                    Ops.rollbackKvSlot(self.eng, @intCast(slot), base_pos + @as(i32, @intCast(acc_len)));
                 }
             }
             const t4 = if (prof) std.c.mach_absolute_time() else 0;
-            self.pos = base_pos + @as(i32, @intCast(acc_len));
-            self.last_acc_len = acc_len;
+            pos_ptr.* = base_pos + @as(i32, @intCast(acc_len));
             const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
-            if (prof) {
-                std.log.info("[{s}_spec] pos={d} L={d} acc={d} sam={d} draft_ms={d:.1} verify_ms={d:.1} obs_ms={d:.1} commit_ms={d:.1}", .{
-                    Traits.log_tag,
-                    base_pos,
-                    verify_len,
-                    acc_len,
-                    prop.sam_n,
-                    @as(f64, @floatFromInt(t1 - t0)) / 24000.0,
-                    verify_ms,
-                    @as(f64, @floatFromInt(t3 - t2)) / 24000.0,
-                    @as(f64, @floatFromInt(t4 - t3)) / 24000.0,
-                });
+            if (slot == 0) {
+                self.last_acc_len = acc_len;
+                if (prof) {
+                    std.log.info("[{s}_spec] pos={d} L={d} acc={d} sam={d} draft_ms={d:.1} verify_ms={d:.1} obs_ms={d:.1} commit_ms={d:.1}", .{
+                        Traits.log_tag,
+                        base_pos,
+                        verify_len,
+                        acc_len,
+                        prop.sam_n,
+                        @as(f64, @floatFromInt(t1 - t0)) / 24000.0,
+                        verify_ms,
+                        @as(f64, @floatFromInt(t3 - t2)) / 24000.0,
+                        @as(f64, @floatFromInt(t4 - t3)) / 24000.0,
+                    });
+                }
+                spec_ptr.observeRoundWithCal(spec_ptr.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
+            } else {
+                spec_ptr.observeRound(prop.sam_n > 0, verify_len -| 1, acc_len -| 1);
             }
-            self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
-            self.spec.recordTokens(out_tokens[0..acc_len]);
+            spec_ptr.recordTokens(out_tokens[0..acc_len]);
             return acc_len;
         }
 
@@ -1410,91 +1554,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
         }
 
-        fn stepSingleSlot1(
-            self: *Self,
-            anchor: u32,
-            p_opt: ?generation.NativeSampleParams,
-            out_toks: *[generation.MAX_NATIVE_SPEC_EMIT]u32,
-        ) !usize {
-            if (Traits.selectSlot(self.eng, 1) != 0) return error.NativeForwardFailed;
-            defer _ = Traits.selectSlot(self.eng, 0);
-
-            const s1 = self.ensureSlot1Spec();
-            var draft_toks: [7]u32 = undefined;
-            var draft_pars: [7]i32 = undefined;
-            var n_draft: usize = s1.queryBypass(&draft_toks, &draft_pars);
-            if (n_draft > 0) {
-                if (self.df2) |df2| df2.sync();
-            } else if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
-                var bt_toks: [1][7]u32 = undefined;
-                var bt_pars: [1][7]i32 = undefined;
-                var bt_lens: [1]usize = .{0};
-                const s_arr = [_]usize{1};
-                const a_arr = [_]u32{anchor};
-                try df2.draftBatchWithBranching(&s_arr, &a_arr, @min(self.max_draft_nodes, 7), 1, &bt_toks, &bt_pars, &bt_lens);
-                n_draft = @min(bt_lens[0], 7);
-                for (0..n_draft) |i| draft_toks[i] = bt_toks[0][i];
-            }
-
-            const verify_len: usize = @min(1 + n_draft, 8);
-            var ids: [8]u32 = undefined;
-            var parents: [8]i32 = undefined;
-            ids[0] = anchor;
-            parents[0] = -1;
-            for (1..verify_len) |i| {
-                ids[i] = draft_toks[i - 1];
-                parents[i] = @as(i32, @intCast(i)) - 1;
-            }
-
-            var pred: [8]i32 = undefined;
-            const base_pos = self.slot1_pos;
-            const eff_temp: f32 = if (p_opt) |p| p.temperature else 0.0;
-            const eff_topk: i32 = if (p_opt) |p| (if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32) else 0;
-            const eff_topp: f32 = if (p_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-            const seed: u64 = if (p_opt) |p| p.rand.int(u64) else 0;
-
-            if (Traits.verifyTreeChained(
-                self.eng,
-                &ids,
-                &parents,
-                @intCast(verify_len),
-                base_pos,
-                &pred,
-                eff_temp,
-                eff_topk,
-                eff_topp,
-                seed,
-                null,
-                0,
-                null,
-                null,
-            ) != 0) return error.NativeForwardFailed;
-
-            var acc_path: [8]i32 = undefined;
-            const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
-                ids[0..verify_len],
-                parents[0..verify_len],
-                pred[0..verify_len],
-                acc_path[0..verify_len],
-                out_toks[0..verify_len],
-            );
-            if (self.df2) |df2| {
-                if (Traits.tapsBf16(self.eng)) |tap_ptr| {
-                    var paths: [1][8]i32 = .{.{ 0, 0, 0, 0, 0, 0, 0, 0 }};
-                    for (0..acc_len) |i| paths[0][i] = acc_path[i];
-                    const s_arr = [_]usize{1};
-                    const l_arr = [_]usize{acc_len};
-                    try df2.observeTapBatch(tap_ptr, @intCast(verify_len), &s_arr, &paths, &l_arr);
-                }
-            }
-            if (acc_len < verify_len) {
-                Traits.rollbackKvSlot(self.eng, 1, base_pos + @as(i32, @intCast(acc_len)));
-            }
-            self.slot1_pos = base_pos + @as(i32, @intCast(acc_len));
-            s1.recordTokens(out_toks[0..acc_len]);
-            return acc_len;
-        }
-
         fn stepBatchSpeculativeImpl(
             self: *Self,
             active_slots: []const usize,
@@ -1514,7 +1573,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 else
                     null;
                 if (slot == 0) {
-                    _ = Traits.selectSlot(self.eng, 0);
+                    _ = Ops.selectSlot(self.eng, 0);
                     out_counts[0] = if (p0_opt) |p|
                         try self.stepSpeculativeSampled(anchors[0], p, &out_tokens[0])
                     else
@@ -1522,7 +1581,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     return;
                 }
                 if (slot != 1) return error.InvalidSlot;
-                out_counts[0] = try self.stepSingleSlot1(anchors[0], p0_opt, &out_tokens[0]);
+                out_counts[0] = try self.stepSpeculativeCore(1, anchors[0], p0_opt, &out_tokens[0]);
                 return;
             }
 
@@ -1606,24 +1665,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
             }
 
-            const l0: usize = @min(1 + n0, 8);
-            const l1: usize = @min(1 + n1, 8);
             var ids0: [8]u32 = undefined;
             var ids1: [8]u32 = undefined;
             var pars0: [8]i32 = undefined;
             var pars1: [8]i32 = undefined;
-            ids0[0] = anchors[idx0];
-            pars0[0] = -1;
-            for (1..l0) |i| {
-                ids0[i] = dt0[i - 1];
-                pars0[i] = if (can_tree) dp0[i - 1] + 1 else @as(i32, @intCast(i)) - 1;
-            }
-            ids1[0] = anchors[idx1];
-            pars1[0] = -1;
-            for (1..l1) |i| {
-                ids1[i] = dt1[i - 1];
-                pars1[i] = if (can_tree) dp1[i - 1] + 1 else @as(i32, @intCast(i)) - 1;
-            }
+            const l0 = native_spec.buildVerifyTree(anchors[idx0], dt0[0..n0], dp0[0..n0], can_tree, 8, &ids0, &pars0, null, 0);
+            const l1 = native_spec.buildVerifyTree(anchors[idx1], dt1[0..n1], dp1[0..n1], can_tree, 8, &ids1, &pars1, null, 0);
 
             var pred0: [8]i32 = undefined;
             var pred1: [8]i32 = undefined;
@@ -1644,7 +1691,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
 
             const t_verify_start = std.c.mach_absolute_time();
-            if (Traits.verifyPairTreesEx(
+            if (Ops.verifyPairTreesEx(
                 self.eng,
                 &ids0,
                 &pars0,
@@ -1667,31 +1714,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const t_verify_done = std.c.mach_absolute_time();
             const verify_ms: f64 = @as(f64, @floatFromInt(t_verify_done - t_verify_start)) / 24000.0;
 
-            const acc0: usize = if (gpu_acc0 >= 1) blk_a0: {
-                const n = @min(@as(usize, @intCast(gpu_acc0)), l0);
-                for (0..n) |i| out_tokens[idx0][i] = @intCast(@max(pred0[@intCast(local_path0[i])], 0));
-                break :blk_a0 n;
-            } else native_spec.NativeSpecPlanner.walkGreedyTree(
-                ids0[0..l0],
-                pars0[0..l0],
-                pred0[0..l0],
-                local_path0[0..l0],
-                out_tokens[idx0][0..l0],
-            );
-            const acc1: usize = if (gpu_acc1 >= 1) blk_a1: {
-                const n = @min(@as(usize, @intCast(gpu_acc1)), l1);
-                for (0..n) |i| out_tokens[idx1][i] = @intCast(@max(pred1[@intCast(local_path1[i])], 0));
-                break :blk_a1 n;
-            } else native_spec.NativeSpecPlanner.walkGreedyTree(
-                ids1[0..l1],
-                pars1[0..l1],
-                pred1[0..l1],
-                local_path1[0..l1],
-                out_tokens[idx1][0..l1],
-            );
+            const acc0 = native_spec.resolveAcceptedPath(gpu_acc0, null, ids0[0..l0], pars0[0..l0], pred0[0..l0], local_path0[0..l0], out_tokens[idx0][0..l0]);
+            const acc1 = native_spec.resolveAcceptedPath(gpu_acc1, null, ids1[0..l1], pars1[0..l1], pred1[0..l1], local_path1[0..l1], out_tokens[idx1][0..l1]);
 
             if (self.df2) |df2| {
-                if (Traits.tapsBf16(self.eng)) |tap_ptr| {
+                if (Ops.tapsBf16(self.eng)) |tap_ptr| {
                     var global_paths: [2][8]i32 = .{ @splat(0), @splat(0) };
                     for (0..acc0) |i| global_paths[0][i] = local_path0[i];
                     for (0..acc1) |i| global_paths[1][i] = @as(i32, @intCast(l0)) + local_path1[i];
@@ -1703,11 +1730,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const t_obs_done = if (self.flags.spec_profile) std.c.mach_absolute_time() else 0;
             if (gpu_acc0 == 0 or gpu_acc1 == 0) {
                 if (can_tree) {
-                    if (Traits.commitTreeSlot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.NativeForwardFailed;
-                    if (Traits.commitTreeSlot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.NativeForwardFailed;
+                    if (Ops.commitTreeSlot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.NativeForwardFailed;
+                    if (Ops.commitTreeSlot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.NativeForwardFailed;
                 }
-                if (acc0 < l0) Traits.rollbackKvSlot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
-                if (acc1 < l1) Traits.rollbackKvSlot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
+                if (acc0 < l0) Ops.rollbackKvSlot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
+                if (acc1 < l1) Ops.rollbackKvSlot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
             }
             if (self.flags.spec_profile) {
                 const t_commit_done = std.c.mach_absolute_time();

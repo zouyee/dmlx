@@ -179,23 +179,7 @@ kernel void c2w_q4_linear(
             const uint4 wd = *((const device uint4*)(w + row * row_u32 + woff));
             const float sc = float(scales[row * num_groups + g]);
             const float bi = float(biases[row * num_groups + g]);
-            const float d =
-                  float((wd.x >> 0) & 0xFu) * a0[0] + float((wd.x >> 4) & 0xFu) * a0[1]
-                + float((wd.x >> 8) & 0xFu) * a0[2] + float((wd.x >> 12) & 0xFu) * a0[3]
-                + float((wd.x >> 16) & 0xFu) * a1[0] + float((wd.x >> 20) & 0xFu) * a1[1]
-                + float((wd.x >> 24) & 0xFu) * a1[2] + float((wd.x >> 28) & 0xFu) * a1[3]
-                + float((wd.y >> 0) & 0xFu) * a2[0] + float((wd.y >> 4) & 0xFu) * a2[1]
-                + float((wd.y >> 8) & 0xFu) * a2[2] + float((wd.y >> 12) & 0xFu) * a2[3]
-                + float((wd.y >> 16) & 0xFu) * a3[0] + float((wd.y >> 20) & 0xFu) * a3[1]
-                + float((wd.y >> 24) & 0xFu) * a3[2] + float((wd.y >> 28) & 0xFu) * a3[3]
-                + float((wd.z >> 0) & 0xFu) * a4[0] + float((wd.z >> 4) & 0xFu) * a4[1]
-                + float((wd.z >> 8) & 0xFu) * a4[2] + float((wd.z >> 12) & 0xFu) * a4[3]
-                + float((wd.z >> 16) & 0xFu) * a4[2] + float((wd.z >> 20) & 0xFu) * a4[3]
-                + float((wd.z >> 24) & 0xFu) * a4[2] + float((wd.z >> 28) & 0xFu) * a4[3]
-                + float((wd.w >> 0) & 0xFu) * a6[0] + float((wd.w >> 4) & 0xFu) * a6[1]
-                + float((wd.w >> 8) & 0xFu) * a6[2] + float((wd.w >> 12) & 0xFu) * a6[3]
-                + float((wd.w >> 16) & 0xFu) * a7[0] + float((wd.w >> 20) & 0xFu) * a7[1]
-                + float((wd.w >> 24) & 0xFu) * a7[2] + float((wd.w >> 28) & 0xFu) * a7[3];
+            const float d = dmlx_q4_dot32_half2(wd, a0, a1, a2, a3, a4, a5, a6, a7);
             if (r == 0u) acc0 += d * sc + xs * bi;
             else acc1 += d * sc + xs * bi;
         }
@@ -377,9 +361,11 @@ kernel void c2w_layernorm(
     if (tid < 32u) {
         const float s = (tid < 8u) ? shared_sum[tid] : 0.0f;
         const float sq = (tid < 8u) ? shared_sq[tid] : 0.0f;
+        const float tot_s = simd_sum(s);
+        const float tot_sq = simd_sum(sq);
         if (tid == 0u) {
-            shared_sum[0] = simd_sum(s) / 1024.0f;
-            shared_sq[0] = simd_sum(sq) / 1024.0f;
+            shared_sum[0] = tot_s / 1024.0f;
+            shared_sq[0] = tot_sq / 1024.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

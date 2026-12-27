@@ -67,17 +67,8 @@ kernel void q38_add_rmsnorm_tpl(
         float4 sq = fv * fv;
         local += (sq.x + sq.y) + (sq.z + sq.w);
     }
-    local = simd_sum(local);
     threadgroup float red[8];
-    const uint lane = t & 31u, wid = t >> 5u;
-    if (lane == 0u) red[wid] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (wid == 0u) {
-        float s2 = simd_sum((lane < 8u) ? red[lane] : 0.0f);
-        if (lane == 0u) red[0] = s2;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(red[0] / float(H) + eps);
+    const float inv = dmlx_tg_rmsnorm_inv256(local, 1.0f / float(H), eps, red, t);
     k = 0;
     for (uint idx = t; idx < H4; idx += 256u) {
         np4[idx] = vec<OutT, 4>(vec<bfloat16_t, 4>((vals[k++] * inv) * wp4[idx]));
@@ -524,6 +515,26 @@ kernel void q38_gdn_tree_dfs_rec(
     q38_gdn_dfs_loop(float4(i_state[dk]), n_steps_in[0], hv, hk, dv, dk, q, k, v, g, beta, dfs_node, dfs_load, dfs_save, y);
 }
 
+static inline float4 q38_gdn_ssm_advance(
+    float4 state, const device float* k, const device float* v,
+    const device float* g, const device float* beta, const device int* path,
+    int plen, uint hv, uint hk, uint dv, uint dk
+) {
+    constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
+    for (int step = 0; step < plen; ++step) {
+        const uint node = uint(path[step]);
+        const uint tok_base = node * HVD + hv * D;
+        const uint qk_base = node * HKD + hk * D;
+        const uint h_idx = node * HV + hv;
+        const float4 k4 = *((const device float4*)(k + qk_base + 4u * dk));
+        state *= g[h_idx];
+        const float4 prod_k = state * k4;
+        const float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
+        state = fma(k4, float4((v[tok_base + dv] - kv) * beta[h_idx]), state);
+    }
+    return state;
+}
+
 kernel void q38_gdn_tree_dfs_rec_fused(
     const device float* q         [[buffer(0)]],
     const device float* k         [[buffer(1)]],
@@ -545,23 +556,13 @@ kernel void q38_gdn_tree_dfs_rec_fused(
     uint tid                      [[thread_index_in_threadgroup]],
     uint3 tgid                    [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
+    constexpr uint D = 128;
     const uint hv = tgid.z, hk = hv / 3u, dv = tgid.y * 4u + (tid >> 5), dk = tid & 31u;
     device vec<bfloat16_t, 4>* i_state = (device vec<bfloat16_t, 4>*)(s_io + (hv * D + dv) * D);
     float4 base_state = float4(i_state[dk]);
     const int prev_plen = prev_plen_in[0];
     if (prev_plen > 0) {
-        for (int step = 0; step < prev_plen; ++step) {
-            const uint node = uint(prev_path[step]);
-            const uint tok_base = node * HVD + hv * D;
-            const uint qk_base = node * HKD + hk * D;
-            const uint h_idx = node * HV + hv;
-            const float4 k4 = *((const device float4*)(prev_k + qk_base + 4u * dk));
-            base_state *= prev_g[h_idx];
-            const float4 prod_k = base_state * k4;
-            const float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
-            base_state = fma(k4, float4((prev_v[tok_base + dv] - kv) * prev_beta[h_idx]), base_state);
-        }
+        base_state = q38_gdn_ssm_advance(base_state, prev_k, prev_v, prev_g, prev_beta, prev_path, prev_plen, hv, hk, dv, dk);
         i_state[dk] = vec<bfloat16_t, 4>(base_state);
     }
     q38_gdn_dfs_loop(base_state, n_steps_in[0], hv, hk, dv, dk, q, k, v, g, beta, dfs_node, dfs_load, dfs_save, y);
@@ -638,23 +639,10 @@ kernel void q38_gdn_commit_ssm(
     uint tid                  [[thread_index_in_threadgroup]],
     uint3 tgid                [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
+    constexpr uint D = 128;
     const uint hv = tgid.z, hk = hv / 3u, dv = tgid.y * 4u + (tid >> 5), dk = tid & 31u;
-    const int plen = path_len_in[0];
     device vec<bfloat16_t, 4>* st = (device vec<bfloat16_t, 4>*)(s_io + (hv * D + dv) * D);
-    float4 state = float4(st[dk]);
-    for (int step = 0; step < plen; ++step) {
-        const uint node = uint(path[step]);
-        const uint tok_base = node * HVD + hv * D;
-        const uint qk_base = node * HKD + hk * D;
-        const uint h_idx = node * HV + hv;
-        const float4 k4 = *((const device float4*)(k + qk_base + 4u * dk));
-        state *= g[h_idx];
-        const float4 prod_k = state * k4;
-        const float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
-        state = fma(k4, float4((v[tok_base + dv] - kv) * beta[h_idx]), state);
-    }
-    st[dk] = vec<bfloat16_t, 4>(state);
+    st[dk] = vec<bfloat16_t, 4>(q38_gdn_ssm_advance(float4(st[dk]), k, v, g, beta, path, path_len_in[0], hv, hk, dv, dk));
 }
 
 kernel void q38_gdn_prefill_update_conv(
@@ -830,16 +818,8 @@ inline bfloat16_t q38_norm_partial_rope_hd256(
     float v, const device float* norm_w, const device float* cos_row, const device float* sin_row,
     float eps, uint tid, threadgroup float* red, threadgroup bfloat16_t* sh
 ) {
-    constexpr uint D = 256, RD = 64;
-    float ss = simd_sum(v * v);
-    if ((tid & 31u) == 0u) red[tid >> 5u] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float s2 = simd_sum((tid < 8u) ? red[tid] : 0.0f);
-        if (tid == 0u) red[0] = s2;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(red[0] / float(D) + eps);
+    constexpr uint RD = 64;
+    const float inv = dmlx_tg_rmsnorm_inv256(v * v, 1.0f / 256.0f, eps, red, tid);
     bfloat16_t qn = bfloat16_t((v * inv) * norm_w[tid]);
     if (tid < RD) sh[tid] = qn;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1329,19 +1309,23 @@ kernel void q38_prefill_sdpa_gate_tpl(
                 acc[m][q] = acc[m][q] * tg_a[m][q] + e4.x * vv0 + e4.y * vv1 + e4.z * vv2 + e4.w * vv3;
             }
     }
-    for (; pos < clen0; ++pos) {
+    for (uint end_pos = (BM == 2 && has_s1) ? (clen0 + 1u) : clen0; pos < end_pos; ++pos) {
+        const bool only_s1 = (BM == 2 && pos == clen0);
         const float k0 = float(dmlx_kv_row(pk_base, k_base, prefix_len, pos, 256u)[d]);
         #pragma unroll
-        for (int m = 0; m < BM; ++m)
+        for (int m = 0; m < BM; ++m) {
+            if (only_s1 && m == 0) continue;
             #pragma unroll
             for (uint q = 0u; q < 6u; ++q) {
                 float ps = simd_sum(qd[m][q] * k0);
                 if (lane == 0u) sh[m][q][sg].x = ps;
             }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg < 6u) {
             #pragma unroll
             for (int m = 0; m < BM; ++m) {
+                if (only_s1 && m == 0) continue;
                 float sc = simd_sum((lane < 8u) ? sh[m][sg][lane].x : 0.0f);
                 if (lane == 0u) {
                     float mn = max(m_sg[m], sc);
@@ -1354,31 +1338,11 @@ kernel void q38_prefill_sdpa_gate_tpl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float vv0 = float(dmlx_kv_row(pv_base, v_base, prefix_len, pos, 256u)[d]);
         #pragma unroll
-        for (int m = 0; m < BM; ++m)
+        for (int m = 0; m < BM; ++m) {
+            if (only_s1 && m == 0) continue;
             #pragma unroll
             for (uint q = 0u; q < 6u; ++q) acc[m][q] = acc[m][q] * tg_a[m][q] + tg_p[m][q].x * vv0;
-    }
-    if (BM == 2 && has_s1) {
-        const float k0 = float(dmlx_kv_row(pk_base, k_base, prefix_len, clen0, 256u)[d]);
-        #pragma unroll
-        for (uint q = 0u; q < 6u; ++q) {
-            float ps = simd_sum(qd[BM - 1][q] * k0);
-            if (lane == 0u) sh[BM - 1][q][sg].x = ps;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg < 6u) {
-            float sc = simd_sum((lane < 8u) ? sh[BM - 1][sg][lane].x : 0.0f);
-            if (lane == 0u) {
-                float mn = max(m_sg[BM - 1], sc);
-                float a = exp(m_sg[BM - 1] - mn), e0 = exp(sc - mn);
-                m_sg[BM - 1] = mn; l_sg[BM - 1] = l_sg[BM - 1] * a + e0;
-                tg_a[BM - 1][sg] = a; tg_p[BM - 1][sg].x = e0;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float vv0 = float(dmlx_kv_row(pv_base, v_base, prefix_len, clen0, 256u)[d]);
-        #pragma unroll
-        for (uint q = 0u; q < 6u; ++q) acc[BM - 1][q] = acc[BM - 1][q] * tg_a[BM - 1][q] + tg_p[BM - 1][q].x * vv0;
     }
 
     if (sg < 6u && lane == 0u) {
@@ -1473,16 +1437,8 @@ kernel void q38_ane_join_add_rmsnorm(
         local += fv * fv;
     }
     if (do_norm == 0u) return;
-    local = simd_sum(local);
     threadgroup float red[8];
-    if ((tid & 31u) == 0u) red[tid >> 5u] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float s2 = simd_sum((tid < 8u) ? red[tid] : 0.0f);
-        if (tid == 0u) red[0] = s2;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(red[0] * (1.0f / 5120.0f) + eps);
+    const float inv = dmlx_tg_rmsnorm_inv256(local, 1.0f / 5120.0f, eps, red, tid);
     for (uint j = 0u; j < 20u; ++j) {
         const uint col = tid + 256u * j;
         normed_out[row_base + col] = half(bfloat16_t((vals[j] * inv) * w[col]));

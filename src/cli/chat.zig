@@ -10,8 +10,29 @@ const std = @import("std");
 const root = @import("../root.zig");
 const memory = @import("../memory.zig");
 const cli_flags = @import("../cli_flags.zig");
-const catalog = @import("../catalog.zig");
-const tui = @import("../tui.zig");
+
+pub const ModelArchInfo = struct {
+    model_type: []const u8,
+    arch_name: []const u8,
+    default_eos: u32,
+};
+
+const model_arch_table = [_]ModelArchInfo{
+    .{ .model_type = "qwen3_5", .arch_name = "Qwen3_5ForConditionalGeneration", .default_eos = 248046 },
+    .{ .model_type = "qwen4_moe", .arch_name = "Qwen4MoeForConditionalGeneration", .default_eos = 248046 },
+    .{ .model_type = "qwen3_omni_moe", .arch_name = "Qwen3OmniMoeForConditionalGeneration", .default_eos = 151645 },
+    .{ .model_type = "muse_glimmer", .arch_name = "MuseGlimmerForConditionalGeneration", .default_eos = 200008 },
+    .{ .model_type = "gemma4", .arch_name = "Gemma4ForConditionalGeneration", .default_eos = 106 },
+    .{ .model_type = "inkling2_loop", .arch_name = "Inkling2LoopForConditionalGeneration", .default_eos = 200006 },
+    .{ .model_type = "deepseek_v4", .arch_name = "DeepseekV4ForCausalLM", .default_eos = 1 },
+};
+
+pub fn modelArchForType(model_type: []const u8) ?ModelArchInfo {
+    for (model_arch_table) |entry| {
+        if (std.mem.eql(u8, model_type, entry.model_type)) return entry;
+    }
+    return null;
+}
 
 pub const ChatCommand = struct {
     model_path: []const u8,
@@ -167,25 +188,11 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
     if (cmd.dspark_dir) |d| root.runtime_config.setDsv4DsparkDirOverride(d);
 
     const model_type = detectModelType(config_content);
-
-    if (std.mem.eql(u8, model_type, "qwen3_5")) {
-        try runVTableChat(allocator, io, cmd, config_content, "Qwen3_5ForConditionalGeneration", 248046);
-    } else if (std.mem.eql(u8, model_type, "qwen4_moe")) {
-        try runVTableChat(allocator, io, cmd, config_content, "Qwen4MoeForConditionalGeneration", 248046);
-    } else if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) {
-        try runVTableChat(allocator, io, cmd, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
-    } else if (std.mem.eql(u8, model_type, "muse_glimmer")) {
-        try runVTableChat(allocator, io, cmd, config_content, "MuseGlimmerForConditionalGeneration", 200008);
-    } else if (std.mem.eql(u8, model_type, "gemma4")) {
-        try runVTableChat(allocator, io, cmd, config_content, "Gemma4ForConditionalGeneration", 106);
-    } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
-        try runVTableChat(allocator, io, cmd, config_content, "Inkling2LoopForConditionalGeneration", 200006);
-    } else if (std.mem.eql(u8, model_type, "deepseek_v4")) {
-        try runVTableChat(allocator, io, cmd, config_content, "DeepseekV4ForCausalLM", 1);
-    } else {
+    const info = modelArchForType(model_type) orelse {
         std.log.err("Unsupported model_type: {s}", .{model_type});
         return error.UnsupportedArchitecture;
-    }
+    };
+    try runVTableChat(allocator, io, cmd, config_content, info.arch_name, info.default_eos);
 }
 
 fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, io: std.Io) void {
@@ -282,11 +289,7 @@ fn runVTableChat(
     const temp = cmd.temperature orelse 0.8;
     const greedy = temp <= 0.0;
 
-    var sampler = root.sampling.SamplerConfig.init(seed);
-    sampler.temperature = temp;
-    sampler.top_k = cmd.top_k;
-    sampler.top_p = cmd.top_p;
-
+    var prng = std.Random.DefaultPrng.init(seed);
     const vocab = vtable.config.vocab_size;
     const logits_buf: ?[]f32 = if (!greedy) try allocator.alloc(f32, vocab) else null;
     defer if (logits_buf) |lb| allocator.free(lb);
@@ -298,9 +301,7 @@ fn runVTableChat(
     try nd.reset(vtable.ptr);
     var next_tok = try nd.forward(vtable.ptr, prompt_tokens, logits_buf);
     if (!greedy) {
-        var res = try sampler.sampleSlice(logits_buf.?, allocator);
-        defer res.deinit(allocator);
-        next_tok = res.token;
+        next_tok = root.sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
     }
 
     while (generated.items.len < cmd.max_tokens) {
@@ -310,9 +311,7 @@ fn runVTableChat(
         const one = [_]u32{next_tok};
         next_tok = try nd.forward(vtable.ptr, &one, logits_buf);
         if (!greedy) {
-            var res = try sampler.sampleSlice(logits_buf.?, allocator);
-            defer res.deinit(allocator);
-            next_tok = res.token;
+            next_tok = root.sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
         }
     }
     const elapsed_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0)) / 1e6;

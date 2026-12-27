@@ -18,6 +18,43 @@
 const std = @import("std");
 const RequestState = @import("request_state.zig").RequestState;
 
+/// Lock-free intrusive MPSC stack with FIFO reversal on drain.
+pub fn MpscIntrusiveList(comptime NodeT: type, comptime ItemT: type, comptime extractFn: fn (*NodeT) ItemT) type {
+    return struct {
+        head: std.atomic.Value(?*NodeT) = std.atomic.Value(?*NodeT).init(null),
+
+        pub fn push(self: *@This(), node: *NodeT) void {
+            var current_head = self.head.load(.monotonic);
+            while (true) {
+                node.next.store(current_head, .monotonic);
+                if (self.head.cmpxchgWeak(current_head, node, .release, .monotonic)) |updated| {
+                    current_head = updated;
+                } else return;
+            }
+        }
+
+        pub fn isEmpty(self: *const @This()) bool {
+            return self.head.load(.acquire) == null;
+        }
+
+        pub fn drainAll(self: *@This(), allocator: std.mem.Allocator) ![]ItemT {
+            const list_head = self.head.swap(null, .acquire);
+            if (list_head == null) return try allocator.alloc(ItemT, 0);
+            var count: usize = 0;
+            var node: ?*NodeT = list_head;
+            while (node) |n| : (node = n.next.load(.monotonic)) count += 1;
+            var result = try allocator.alloc(ItemT, count);
+            var idx: usize = count;
+            node = list_head;
+            while (node) |n| : (node = n.next.load(.monotonic)) {
+                idx -= 1;
+                result[idx] = extractFn(n);
+            }
+            return result;
+        }
+    };
+}
+
 /// Intrusive node for the MPSC queue.
 /// Stack-allocated in the HTTP handler fiber.
 pub const Node = struct {
@@ -32,41 +69,23 @@ pub const Node = struct {
     }
 };
 
+fn nodeRequest(n: *Node) *RequestState {
+    return n.request;
+}
+
 /// Multi-producer single-consumer atomic queue.
 pub const RequestQueue = struct {
-    head: std.atomic.Value(?*Node),
-    wake_counter: std.atomic.Value(u32),
+    list: MpscIntrusiveList(Node, *RequestState, nodeRequest) = .{},
+    wake_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     pub fn init() RequestQueue {
-        return .{
-            .head = std.atomic.Value(?*Node).init(null),
-            .wake_counter = std.atomic.Value(u32).init(0),
-        };
+        return .{};
     }
 
     /// Push a request node (called from HTTP fiber, wait-free).
-    ///
-    /// The node must remain valid until the Engine fiber drains it.
-    /// Typically the node is stack-allocated in the HTTP handler and
-    /// the handler blocks on CompletionSignal after pushing.
     pub fn push(self: *RequestQueue, node: *Node) void {
-        var current_head = self.head.load(.monotonic);
-        while (true) {
-            node.next.store(current_head, .monotonic);
-            // Try to CAS head from current_head to node
-            if (self.head.cmpxchgWeak(
-                current_head,
-                node,
-                .release,
-                .monotonic,
-            )) |updated_head| {
-                // CAS failed, retry with the updated head
-                current_head = updated_head;
-            } else {
-                self.wake();
-                return;
-            }
-        }
+        self.list.push(node);
+        self.wake();
     }
 
     /// Wake idle engine thread immediately via Darwin ulock.
@@ -95,50 +114,17 @@ pub const RequestQueue = struct {
     /// Block until a request is pushed or `timeout_us` elapses.
     pub fn waitForWork(self: *RequestQueue, timeout_us: u32) void {
         const expected = self.loadWakeCounter();
-        if (self.head.load(.acquire) != null) return;
+        if (!self.list.isEmpty()) return;
         self.waitWithCounter(expected, timeout_us);
     }
 
-    /// Drain all pending requests (called from Engine fiber).
-    ///
-    /// Atomically swaps head to null, then reverses the list to get FIFO order.
-    /// Returns a slice of *RequestState pointers. Caller owns the slice.
-    ///
-    /// This is the only function that removes nodes from the queue.
-    /// Since there's a single consumer (Engine fiber), no ABA problem.
+    /// Drain all pending requests in FIFO order. Caller owns the returned slice.
     pub fn drainAll(self: *RequestQueue, allocator: std.mem.Allocator) ![]*RequestState {
-        // Atomically take the entire list
-        const list_head = self.head.swap(null, .acquire);
-
-        if (list_head == null) {
-            return try allocator.alloc(*RequestState, 0);
-        }
-
-        // Count nodes and collect into array (reversed order)
-        var count: usize = 0;
-        var node: ?*Node = list_head;
-        while (node != null) {
-            count += 1;
-            node = node.?.next.load(.monotonic);
-        }
-
-        // Allocate result slice
-        var result = try allocator.alloc(*RequestState, count);
-
-        // Fill in reverse order (list is LIFO, we want FIFO)
-        var idx: usize = count;
-        node = list_head;
-        while (node) |n| {
-            idx -= 1;
-            result[idx] = n.request;
-            node = n.next.load(.monotonic);
-        }
-
-        return result;
+        return self.list.drainAll(allocator);
     }
 
     /// Check if the queue has any pending requests (non-blocking).
     pub fn isEmpty(self: *const RequestQueue) bool {
-        return self.head.load(.acquire) == null;
+        return self.list.isEmpty();
     }
 };

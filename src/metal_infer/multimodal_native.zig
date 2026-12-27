@@ -530,42 +530,6 @@ pub export fn dmlx_mm_conv2d_s2p1_gelu(
     return 0;
 }
 
-pub export fn dmlx_mm_cast_f32_to_bf16(ctx_opt: ?*DmlxMmCtx, in_f32: ?*const DmlxBuf, out_bf16: ?*DmlxBuf, count: i32) callconv(.c) c_int {
-    const raw = ctx_opt orelse return -1;
-    const ctx: *DmlxMmCtxImpl = @ptrCast(@alignCast(raw));
-    const enc = ctx.enc orelse return -1;
-    if (in_f32 == null or out_bf16 == null or count <= 0) return -1;
-    var d = shim.Dispatch{
-        .pso = ctx.pso_f32_bf16,
-        .grid = .{ @intCast(count), 1, 1 },
-        .tg = .{ 256, 1, 1 },
-        .use_threads = 1,
-    };
-    d.setBuf(0, mtlOf(in_f32, ctx.dummy_buf), 0);
-    d.setBuf(1, mtlOf(out_bf16, ctx.dummy_buf), 0);
-    d.setBytes(2, &count);
-    shim.dispatch(enc, &d);
-    return 0;
-}
-
-pub export fn dmlx_mm_cast_bf16_to_f32(ctx_opt: ?*DmlxMmCtx, in_bf16: ?*const DmlxBuf, out_f32: ?*DmlxBuf, count: i32) callconv(.c) c_int {
-    const raw = ctx_opt orelse return -1;
-    const ctx: *DmlxMmCtxImpl = @ptrCast(@alignCast(raw));
-    const enc = ctx.enc orelse return -1;
-    if (in_bf16 == null or out_f32 == null or count <= 0) return -1;
-    var d = shim.Dispatch{
-        .pso = ctx.pso_bf16_f32,
-        .grid = .{ @intCast(count), 1, 1 },
-        .tg = .{ 256, 1, 1 },
-        .use_threads = 1,
-    };
-    d.setBuf(0, mtlOf(in_bf16, ctx.dummy_buf), 0);
-    d.setBuf(1, mtlOf(out_f32, ctx.dummy_buf), 0);
-    d.setBytes(2, &count);
-    shim.dispatch(enc, &d);
-    return 0;
-}
-
 pub const MmContext = struct {
     handle: *DmlxMmCtx,
 

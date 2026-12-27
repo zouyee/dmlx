@@ -89,27 +89,44 @@ pub fn smartResize(height: i64, width: i64, factor: i64, min_pixels: i64, max_pi
 pub fn resizeBilinearNormalized(rgb: []const u8, h: usize, w: usize, out: []f32, rh: usize, rw: usize) void {
     const scale_h = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(rh));
     const scale_w = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(rw));
-    for (0..rh) |dy| {
-        var sy = (@as(f64, @floatFromInt(dy)) + 0.5) * scale_h - 0.5;
-        sy = @max(0.0, @min(sy, @as(f64, @floatFromInt(h - 1))));
-        const y0: usize = @intFromFloat(@floor(sy));
-        const y1: usize = @min(y0 + 1, h - 1);
-        const fy: f32 = @floatCast(sy - @as(f64, @floatFromInt(y0)));
-        for (0..rw) |dx| {
-            var sx = (@as(f64, @floatFromInt(dx)) + 0.5) * scale_w - 0.5;
-            sx = @max(0.0, @min(sx, @as(f64, @floatFromInt(w - 1))));
+    const max_w_f = @as(f64, @floatFromInt(w - 1));
+    const max_h_f = @as(f64, @floatFromInt(h - 1));
+    const STRIP = 1024;
+    var x0_off: [STRIP]u32 = undefined;
+    var x1_off: [STRIP]u32 = undefined;
+    var fx_buf: [STRIP]f32 = undefined;
+
+    var x_start: usize = 0;
+    while (x_start < rw) : (x_start += STRIP) {
+        const chunk = @min(STRIP, rw - x_start);
+        for (0..chunk) |j| {
+            const sx = std.math.clamp((@as(f64, @floatFromInt(x_start + j)) + 0.5) * scale_w - 0.5, 0.0, max_w_f);
             const x0: usize = @intFromFloat(@floor(sx));
-            const x1: usize = @min(x0 + 1, w - 1);
-            const fx: f32 = @floatCast(sx - @as(f64, @floatFromInt(x0)));
-            for (0..3) |ch| {
-                const p00: f32 = @floatFromInt(rgb[(y0 * w + x0) * 3 + ch]);
-                const p01: f32 = @floatFromInt(rgb[(y0 * w + x1) * 3 + ch]);
-                const p10: f32 = @floatFromInt(rgb[(y1 * w + x0) * 3 + ch]);
-                const p11: f32 = @floatFromInt(rgb[(y1 * w + x1) * 3 + ch]);
-                const top = p00 + (p01 - p00) * fx;
-                const bot = p10 + (p11 - p10) * fx;
-                const v = top + (bot - top) * fy;
-                out[(dy * rw + dx) * 3 + ch] = (v / 255.0 - 0.5) / 0.5;
+            x0_off[j] = @intCast(x0 * 3);
+            x1_off[j] = @intCast(@min(x0 + 1, w - 1) * 3);
+            fx_buf[j] = @floatCast(sx - @as(f64, @floatFromInt(x0)));
+        }
+        for (0..rh) |dy| {
+            const sy = std.math.clamp((@as(f64, @floatFromInt(dy)) + 0.5) * scale_h - 0.5, 0.0, max_h_f);
+            const y0: usize = @intFromFloat(@floor(sy));
+            const y1: usize = @min(y0 + 1, h - 1);
+            const fy: f32 = @floatCast(sy - @as(f64, @floatFromInt(y0)));
+            const row0 = rgb[y0 * w * 3 ..];
+            const row1 = rgb[y1 * w * 3 ..];
+            const out_row = out[(dy * rw + x_start) * 3 ..];
+            for (0..chunk) |j| {
+                const o0 = x0_off[j];
+                const o1 = x1_off[j];
+                const fx = fx_buf[j];
+                inline for (0..3) |ch| {
+                    const p00: f32 = @floatFromInt(row0[o0 + ch]);
+                    const p01: f32 = @floatFromInt(row0[o1 + ch]);
+                    const p10: f32 = @floatFromInt(row1[o0 + ch]);
+                    const p11: f32 = @floatFromInt(row1[o1 + ch]);
+                    const top = p00 + (p01 - p00) * fx;
+                    const bot = p10 + (p11 - p10) * fx;
+                    out_row[j * 3 + ch] = (top + (bot - top) * fy) * (2.0 / 255.0) - 1.0;
+                }
             }
         }
     }
@@ -121,7 +138,8 @@ pub fn resizeBilinearNormalized(rgb: []const u8, h: usize, w: usize, out: []f32,
 fn patchifyNorm(img: []const f32, rh: usize, rw: usize, out: []f32) void {
     const gh = rh / PATCH;
     const gw = rw / PATCH;
-    const row_dim = 3 * TEMPORAL_PATCH * PATCH * PATCH;
+    const plane = PATCH * PATCH;
+    const row_dim = 3 * TEMPORAL_PATCH * plane;
     var row: usize = 0;
     for (0..gh / MERGE) |bh| {
         for (0..gw / MERGE) |bw| {
@@ -131,13 +149,13 @@ fn patchifyNorm(img: []const f32, rh: usize, rw: usize, out: []f32) void {
                     const px = (bw * MERGE + ic) * PATCH;
                     const dst = out[row * row_dim ..][0..row_dim];
                     for (0..3) |ch| {
-                        for (0..TEMPORAL_PATCH) |t| {
-                            for (0..PATCH) |ky| {
-                                for (0..PATCH) |kx| {
-                                    dst[((ch * TEMPORAL_PATCH + t) * PATCH + ky) * PATCH + kx] =
-                                        img[((py + ky) * rw + (px + kx)) * 3 + ch];
-                                }
-                            }
+                        const t0 = dst[ch * TEMPORAL_PATCH * plane ..][0..plane];
+                        for (0..PATCH) |ky| {
+                            const src_row = img[((py + ky) * rw + px) * 3 ..];
+                            for (0..PATCH) |kx| t0[ky * PATCH + kx] = src_row[kx * 3 + ch];
+                        }
+                        for (1..TEMPORAL_PATCH) |t| {
+                            @memcpy(dst[(ch * TEMPORAL_PATCH + t) * plane ..][0..plane], t0);
                         }
                     }
                     row += 1;

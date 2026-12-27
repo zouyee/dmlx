@@ -67,16 +67,6 @@ pub fn parseBenchmarkArgs(allocator: std.mem.Allocator, args: []const [:0]const 
     return cmd;
 }
 
-fn archFromModelType(model_type: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, model_type, "qwen4_moe")) return "Qwen4MoeForConditionalGeneration";
-    if (std.mem.eql(u8, model_type, "qwen3_5")) return "Qwen3_5ForConditionalGeneration";
-    if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) return "Qwen3OmniMoeForConditionalGeneration";
-    if (std.mem.eql(u8, model_type, "inkling2_loop")) return "Inkling2LoopForConditionalGeneration";
-    if (std.mem.eql(u8, model_type, "muse_glimmer")) return "MuseGlimmerForConditionalGeneration";
-    if (std.mem.eql(u8, model_type, "gemma4")) return "Gemma4ForConditionalGeneration";
-    return null;
-}
-
 pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkCommand) !void {
     std.log.info("Benchmark: model={s} input_tokens={d} output_tokens={d} warmup={d} runs={d}", .{
         cmd.model_path, cmd.input_tokens, cmd.output_tokens, cmd.warmup_runs, cmd.num_runs,
@@ -89,12 +79,12 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
     defer allocator.free(config_content);
 
     const model_type = detectModelType(config_content);
-    const arch_name = archFromModelType(model_type) orelse {
+    const arch_info = chat.modelArchForType(model_type) orelse {
         std.log.err("Unsupported model_type for benchmark: {s}", .{model_type});
         return error.UnsupportedArchitecture;
     };
 
-    const loader = try root.model_registry.getLoader(arch_name);
+    const loader = try root.model_registry.getLoader(arch_info.arch_name);
     var model_vtable = try loader(allocator, config_content, cmd.model_path, io);
     defer model_vtable.deinit(model_vtable.ptr, allocator);
 

@@ -18,6 +18,7 @@ const state_mod = @import("native_state.zig");
 const draft_tree = @import("../common/draft_tree.zig");
 const jh = @import("../common/json_helpers.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -256,57 +257,26 @@ pub const DSpine2SlotState = struct {
 
     fn shiftGdnBoundary(self: *DSpine2SlotState, tp: [*]const u16, tap_count: usize, path_opt: ?[]const i32, count: usize, new_kv_len: i32) void {
         const stride = tap_count * hidden_dim;
-        const rowAt = struct {
-            fn f(p: ?[]const i32, idx: usize) usize {
-                return if (p) |arr| @intCast(arr[idx]) else idx;
-            }
-        }.f;
-        if (count >= 3) {
-            for (0..3) |i| {
-                const row = rowAt(path_opt, count - 3 + i);
-                const b34 = row * stride + 5 * hidden_dim;
-                const b38 = row * stride + 6 * hidden_dim;
-                @memcpy(self.gdn_bnd34[i * hidden_dim .. (i + 1) * hidden_dim], tp[b34 .. b34 + hidden_dim]);
-                @memcpy(self.gdn_bnd38[i * hidden_dim .. (i + 1) * hidden_dim], tp[b38 .. b38 + hidden_dim]);
-            }
-            self.bnd_valid = .{
-                if (new_kv_len >= 3) 1 else 0,
-                if (new_kv_len >= 2) 1 else 0,
-                if (new_kv_len >= 1) 1 else 0,
-            };
-        } else if (count == 2) {
-            @memcpy(self.gdn_bnd34[0..hidden_dim], self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim]);
-            @memcpy(self.gdn_bnd38[0..hidden_dim], self.gdn_bnd38[2 * hidden_dim .. 3 * hidden_dim]);
-            for (0..2) |i| {
-                const row = rowAt(path_opt, i);
-                const b34 = row * stride + 5 * hidden_dim;
-                const b38 = row * stride + 6 * hidden_dim;
-                @memcpy(self.gdn_bnd34[(i + 1) * hidden_dim .. (i + 2) * hidden_dim], tp[b34 .. b34 + hidden_dim]);
-                @memcpy(self.gdn_bnd38[(i + 1) * hidden_dim .. (i + 2) * hidden_dim], tp[b38 .. b38 + hidden_dim]);
-            }
-            const old_v2 = self.bnd_valid[2];
-            self.bnd_valid = .{
-                if (old_v2 != 0 and new_kv_len >= 3) 1 else 0,
-                if (new_kv_len >= 2) 1 else 0,
-                if (new_kv_len >= 1) 1 else 0,
-            };
-        } else {
-            const row = rowAt(path_opt, 0);
-            @memcpy(self.gdn_bnd34[0..hidden_dim], self.gdn_bnd34[hidden_dim .. 2 * hidden_dim]);
-            @memcpy(self.gdn_bnd34[hidden_dim .. 2 * hidden_dim], self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim]);
-            @memcpy(self.gdn_bnd38[0..hidden_dim], self.gdn_bnd38[hidden_dim .. 2 * hidden_dim]);
-            @memcpy(self.gdn_bnd38[hidden_dim .. 2 * hidden_dim], self.gdn_bnd38[2 * hidden_dim .. 3 * hidden_dim]);
+        const take: usize = @min(count, 3);
+        const keep: usize = 3 - take;
+        if (keep > 0) {
+            std.mem.copyForwards(u16, self.gdn_bnd34[0 .. keep * hidden_dim], self.gdn_bnd34[take * hidden_dim .. 3 * hidden_dim]);
+            std.mem.copyForwards(u16, self.gdn_bnd38[0 .. keep * hidden_dim], self.gdn_bnd38[take * hidden_dim .. 3 * hidden_dim]);
+        }
+        for (0..take) |i| {
+            const idx = count - take + i;
+            const row: usize = if (path_opt) |arr| @intCast(arr[idx]) else idx;
+            const dst = (keep + i) * hidden_dim;
             const b34 = row * stride + 5 * hidden_dim;
             const b38 = row * stride + 6 * hidden_dim;
-            @memcpy(self.gdn_bnd34[2 * hidden_dim .. 3 * hidden_dim], tp[b34 .. b34 + hidden_dim]);
-            @memcpy(self.gdn_bnd38[2 * hidden_dim .. 3 * hidden_dim], tp[b38 .. b38 + hidden_dim]);
-            const old_v1 = self.bnd_valid[1];
-            const old_v2 = self.bnd_valid[2];
-            self.bnd_valid = .{
-                if (old_v1 != 0 and new_kv_len >= 3) 1 else 0,
-                if (old_v2 != 0 and new_kv_len >= 2) 1 else 0,
-                if (new_kv_len >= 1) 1 else 0,
-            };
+            @memcpy(self.gdn_bnd34[dst .. dst + hidden_dim], tp[b34 .. b34 + hidden_dim]);
+            @memcpy(self.gdn_bnd38[dst .. dst + hidden_dim], tp[b38 .. b38 + hidden_dim]);
+        }
+        const old_valid = self.bnd_valid;
+        for (0..3) |s| {
+            const min_kv: i32 = @intCast(3 - s);
+            const ok = if (s < keep) (old_valid[s + take] != 0) else true;
+            self.bnd_valid[s] = if (ok and new_kv_len >= min_kv) 1 else 0;
         }
     }
 
@@ -439,7 +409,7 @@ pub const Qwen4NativeDSpine2 = struct {
         // 1. Frozen Core-8192 slices directly from target backbone Q4 weights (zero extra full-vocab RAM).
         const core_ids_i64 = try allocator.alloc(i64, core_vocab);
         defer allocator.free(core_ids_i64);
-        try readTensorBytes(&idx, &pool, "bridge.core_ids", std.mem.sliceAsBytes(core_ids_i64));
+        try idx.preadInto(&pool, "bridge.core_ids", std.mem.sliceAsBytes(core_ids_i64));
         const core_ids_u32 = try allocator.alloc(u32, core_vocab);
         defer allocator.free(core_ids_u32);
         const vocab_u: usize = @intCast(backbone.lmHead().n);
@@ -473,70 +443,92 @@ pub const Qwen4NativeDSpine2 = struct {
         self.ctx_norm_w = try loadRawBf16(rt, &idx, &pool, "context_norm.weight");
         self.probs_5x6 = try loadSoftmaxFusionWeights(allocator, rt, &idx, &pool, "layer_fusion_weights");
 
-        var name_buf: [128]u8 = undefined;
-        var name_buf2: [128]u8 = undefined;
-        var name_buf3: [128]u8 = undefined;
-        for (0..5) |li| {
-            const w_name = std.fmt.bufPrint(&name_buf, "layers.{d}.ctx_inject_proj.weight", .{li}) catch unreachable;
-            const g_name = std.fmt.bufPrint(&name_buf2, "layers.{d}.ctx_inject_gate", .{li}) catch unreachable;
-            self.ctx_inject[li] = try loadGatedLinear(allocator, rt, &idx, &pool, w_name, g_name, false, weight_mode);
-        }
+        // 3. Parallel 5-layer load + CPU quantization (`ctx_inject` + `QSA` + `CLSM GDN` + `Dense-6144 SwiGLU`).
+        {
+            const LayerLoadCtx = struct {
+                alloc: std.mem.Allocator,
+                rt: *MetalRuntime,
+                idx: *const TensorIndex,
+                weight_mode: WeightMode,
+                ctx_inject: *[5]OwnedLin,
+                layers: *[5]OwnedLayer,
 
-        // 3. Five decoder layers (`QSA` + Static-Gated `CLSM GDN` + `Dense-6144 SwiGLU`).
-        const gdn_modes = [_]i32{ 0, 0, 1, 2, 2 };
-        const gdn_targets = [_]i32{ -1, -1, 26, 26, 29 };
-        for (0..5) |li| {
-            var lb = &self.layers[li];
-            lb.qsa_full_idx = @intCast(5 + li);
-            lb.in_norm_w = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.input_layernorm.weight", .{li}) catch unreachable);
-            lb.post_norm_w = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.post_attention_layernorm.weight", .{li}) catch unreachable);
-            lb.attn_conv_base = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.attn_conv.base_kernel", .{li}) catch unreachable);
-            lb.attn_conv_proj = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.attn_conv.kernel_projection.weight", .{li}) catch unreachable);
-            lb.mlp_conv_base = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.mlp_conv.base_kernel", .{li}) catch unreachable);
-            lb.mlp_conv_proj = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch unreachable);
+                fn loadOne(ctx: *const @This(), li: usize) !void {
+                    var local_pool = FdPool.init(ctx.alloc);
+                    defer local_pool.deinit();
+                    var nb1: [128]u8 = undefined;
+                    var nb2: [128]u8 = undefined;
+                    var nb3: [128]u8 = undefined;
 
-            const q_name = std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.q_proj.weight", .{li}) catch unreachable;
-            const k_name = std.fmt.bufPrint(&name_buf2, "layers.{d}.qsa_reader.k_proj.weight", .{li}) catch unreachable;
-            const v_name = std.fmt.bufPrint(&name_buf3, "layers.{d}.qsa_reader.v_proj.weight", .{li}) catch unreachable;
-            lb.qsa_qkv = try loadCatLinear(allocator, rt, &idx, &pool, &.{ q_name, k_name, v_name }, weight_mode);
-            lb.qsa_o_proj = try loadLinear(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.o_proj.weight", .{li}) catch unreachable, weight_mode);
-            lb.qsa_q_norm_1p = try loadOnePlusF32(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.q_norm.weight", .{li}) catch unreachable);
-            lb.qsa_k_norm_1p = try loadOnePlusF32(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.k_norm.weight", .{li}) catch unreachable);
-            lb.qsa_q_scale_1p = try loadOnePlusF32(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.q_scale", .{li}) catch unreachable);
-            lb.qsa_sink = try loadRawF32(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.sink_logits", .{li}) catch unreachable);
-            lb.qsa_oadapt_down = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.o_adapt_down.weight", .{li}) catch unreachable);
-            lb.qsa_oadapt_up = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.qsa_reader.o_adapt_up.weight", .{li}) catch unreachable);
+                    const cw = std.fmt.bufPrint(&nb1, "layers.{d}.ctx_inject_proj.weight", .{li}) catch unreachable;
+                    const cg = std.fmt.bufPrint(&nb2, "layers.{d}.ctx_inject_gate", .{li}) catch unreachable;
+                    ctx.ctx_inject[li] = try loadGatedLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, cw, cg, false, ctx.weight_mode);
 
-            lb.mlp_gate_proj = try loadLinear(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.gate_proj.weight", .{li}) catch unreachable, weight_mode);
-            lb.mlp_up_proj = try loadLinear(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.up_proj.weight", .{li}) catch unreachable, weight_mode);
-            lb.mlp_down_proj = try loadLinear(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.down_proj.weight", .{li}) catch unreachable, weight_mode);
+                    const gdn_modes = [_]i32{ 0, 0, 1, 2, 2 };
+                    const gdn_targets = [_]i32{ -1, -1, 26, 26, 29 };
+                    var lb = &ctx.layers[li];
+                    lb.qsa_full_idx = @intCast(5 + li);
+                    lb.in_norm_w = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.input_layernorm.weight", .{li}) catch unreachable);
+                    lb.post_norm_w = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.post_attention_layernorm.weight", .{li}) catch unreachable);
+                    lb.attn_conv_base = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.attn_conv.base_kernel", .{li}) catch unreachable);
+                    lb.attn_conv_proj = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.attn_conv.kernel_projection.weight", .{li}) catch unreachable);
+                    lb.mlp_conv_base = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.mlp_conv.base_kernel", .{li}) catch unreachable);
+                    lb.mlp_conv_proj = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch unreachable);
 
-            lb.gdn.mode = gdn_modes[li];
-            lb.gdn.target_gdn_idx = gdn_targets[li];
-            if (lb.gdn.mode > 0) {
-                lb.gdn.q_proj = try loadLinear(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.q_proj.weight", .{li}) catch unreachable, weight_mode);
-                lb.gdn.in_proj_z = try loadLinear(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.in_proj_z.weight", .{li}) catch unreachable, weight_mode);
-                const out_w = std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.out_proj.weight", .{li}) catch unreachable;
-                const base_sc = std.fmt.bufPrint(&name_buf2, "layers.{d}.clsm_gate.base_scale", .{li}) catch unreachable;
-                lb.gdn.out_proj_scaled = try loadGatedLinear(allocator, rt, &idx, &pool, out_w, base_sc, true, weight_mode);
-                lb.gdn.norm_w = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.norm.weight", .{li}) catch unreachable);
-                if (lb.gdn.mode == 1) {
-                    lb.gdn.conv_w = try loadRawBf16(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.conv_q_weight", .{li}) catch unreachable);
-                } else {
-                    lb.gdn.kv_proj = try loadLinear(allocator, rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.kv_proj.weight", .{li}) catch unreachable, weight_mode);
-                    const a_name = std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.in_proj_a.weight", .{li}) catch unreachable;
-                    const b_name = std.fmt.bufPrint(&name_buf2, "layers.{d}.gdn_reader.in_proj_b.weight", .{li}) catch unreachable;
-                    lb.gdn.in_proj_ab = try loadStackedBf16(allocator, rt, &idx, &pool, &.{ a_name, b_name });
-                    const cq_name = std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.conv_q_weight", .{li}) catch unreachable;
-                    const ckv_name = std.fmt.bufPrint(&name_buf2, "layers.{d}.gdn_reader.conv_kv_weight", .{li}) catch unreachable;
-                    lb.gdn.conv_w = try loadStackedBf16(allocator, rt, &idx, &pool, &.{ cq_name, ckv_name });
-                    lb.gdn.dt_bias = try loadRawF32(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.dt_bias", .{li}) catch unreachable);
-                    lb.gdn.a_log = try loadRawF32(rt, &idx, &pool, std.fmt.bufPrint(&name_buf, "layers.{d}.gdn_reader.A_log", .{li}) catch unreachable);
+                    const qn = std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.q_proj.weight", .{li}) catch unreachable;
+                    const kn = std.fmt.bufPrint(&nb2, "layers.{d}.qsa_reader.k_proj.weight", .{li}) catch unreachable;
+                    const vn = std.fmt.bufPrint(&nb3, "layers.{d}.qsa_reader.v_proj.weight", .{li}) catch unreachable;
+                    lb.qsa_qkv = try loadCatLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, &.{ qn, kn, vn }, ctx.weight_mode);
+                    lb.qsa_o_proj = try loadLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.o_proj.weight", .{li}) catch unreachable, ctx.weight_mode);
+                    lb.qsa_q_norm_1p = try loadOnePlusF32(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.q_norm.weight", .{li}) catch unreachable);
+                    lb.qsa_k_norm_1p = try loadOnePlusF32(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.k_norm.weight", .{li}) catch unreachable);
+                    lb.qsa_q_scale_1p = try loadOnePlusF32(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.q_scale", .{li}) catch unreachable);
+                    lb.qsa_sink = try loadRawF32(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.sink_logits", .{li}) catch unreachable);
+                    lb.qsa_oadapt_down = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.o_adapt_down.weight", .{li}) catch unreachable);
+                    lb.qsa_oadapt_up = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.qsa_reader.o_adapt_up.weight", .{li}) catch unreachable);
+
+                    lb.mlp_gate_proj = try loadLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.mlp.gate_proj.weight", .{li}) catch unreachable, ctx.weight_mode);
+                    lb.mlp_up_proj = try loadLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.mlp.up_proj.weight", .{li}) catch unreachable, ctx.weight_mode);
+                    lb.mlp_down_proj = try loadLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.mlp.down_proj.weight", .{li}) catch unreachable, ctx.weight_mode);
+
+                    lb.gdn.mode = gdn_modes[li];
+                    lb.gdn.target_gdn_idx = gdn_targets[li];
+                    if (lb.gdn.mode > 0) {
+                        lb.gdn.q_proj = try loadLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.q_proj.weight", .{li}) catch unreachable, ctx.weight_mode);
+                        lb.gdn.in_proj_z = try loadLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.in_proj_z.weight", .{li}) catch unreachable, ctx.weight_mode);
+                        const out_w = std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.out_proj.weight", .{li}) catch unreachable;
+                        const base_sc = std.fmt.bufPrint(&nb2, "layers.{d}.clsm_gate.base_scale", .{li}) catch unreachable;
+                        lb.gdn.out_proj_scaled = try loadGatedLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, out_w, base_sc, true, ctx.weight_mode);
+                        lb.gdn.norm_w = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.norm.weight", .{li}) catch unreachable);
+                        if (lb.gdn.mode == 1) {
+                            lb.gdn.conv_w = try loadRawBf16(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.conv_q_weight", .{li}) catch unreachable);
+                        } else {
+                            lb.gdn.kv_proj = try loadLinear(ctx.alloc, ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.kv_proj.weight", .{li}) catch unreachable, ctx.weight_mode);
+                            const an = std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.in_proj_a.weight", .{li}) catch unreachable;
+                            const bn = std.fmt.bufPrint(&nb2, "layers.{d}.gdn_reader.in_proj_b.weight", .{li}) catch unreachable;
+                            lb.gdn.in_proj_ab = try loadStackedBf16(ctx.alloc, ctx.rt, ctx.idx, &local_pool, &.{ an, bn });
+                            const cqn = std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.conv_q_weight", .{li}) catch unreachable;
+                            const ckvn = std.fmt.bufPrint(&nb2, "layers.{d}.gdn_reader.conv_kv_weight", .{li}) catch unreachable;
+                            lb.gdn.conv_w = try loadStackedBf16(ctx.alloc, ctx.rt, ctx.idx, &local_pool, &.{ cqn, ckvn });
+                            lb.gdn.dt_bias = try loadRawF32(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.dt_bias", .{li}) catch unreachable);
+                            lb.gdn.a_log = try loadRawF32(ctx.rt, ctx.idx, &local_pool, std.fmt.bufPrint(&nb1, "layers.{d}.gdn_reader.A_log", .{li}) catch unreachable);
+                        }
+                    }
                 }
-            }
+            };
+            const lctx = LayerLoadCtx{
+                .alloc = allocator,
+                .rt = rt,
+                .idx = &idx,
+                .weight_mode = weight_mode,
+                .ctx_inject = &self.ctx_inject,
+                .layers = &self.layers,
+            };
+            try parallel_load.parallelFor(5, 5, &lctx, LayerLoadCtx.loadOne);
         }
 
         // 4. Final norm + Pre-MLP 2-Hop Minimal Spine + Single-E Tail Corrector.
+        var name_buf: [128]u8 = undefined;
         self.final_norm_w = try loadRawBf16(rt, &idx, &pool, "norm.weight");
         self.pfx_q = try loadRawBf16(rt, &idx, &pool, "bridge.pfx_q.weight");
         self.pfx_kv = try loadStackedBf16(allocator, rt, &idx, &pool, &.{ "bridge.pfx_k.weight", "bridge.pfx_v.weight" });
@@ -545,9 +537,9 @@ pub const Qwen4NativeDSpine2 = struct {
         var raw_inv_temp: [2]f32 = .{ 0.0, 0.0 };
         var write_scales: [2]f32 = .{ 0.0, 0.0 };
         var read_res_scales: [2]f32 = .{ 1.0, 1.0 };
-        try readTensorBytes(&idx, &pool, "bridge.raw_inv_temp", std.mem.sliceAsBytes(&raw_inv_temp));
-        try readTensorBytes(&idx, &pool, "bridge.write_scales", std.mem.sliceAsBytes(&write_scales));
-        try readTensorBytes(&idx, &pool, "bridge.read_res_scales", std.mem.sliceAsBytes(&read_res_scales));
+        try idx.preadInto(&pool, "bridge.raw_inv_temp", std.mem.sliceAsBytes(&raw_inv_temp));
+        try idx.preadInto(&pool, "bridge.write_scales", std.mem.sliceAsBytes(&write_scales));
+        try idx.preadInto(&pool, "bridge.read_res_scales", std.mem.sliceAsBytes(&read_res_scales));
 
         const hop_lids = [_]i32{ 3, 4 };
         for (0..2) |hi| {
@@ -839,10 +831,6 @@ fn bf16ToF32(h: u16) f32 {
 }
 
 const f32ToBf16 = st_mod.f32ToBf16;
-
-fn readTensorBytes(idx: *const TensorIndex, pool: *FdPool, name: []const u8, dst: []u8) !void {
-    try idx.preadInto(pool, name, dst);
-}
 
 fn loadRawTyped(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8, expected: st_mod.DType) !Buf {
     const info = idx.get(name) orelse return error.TensorNotFound;

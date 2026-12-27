@@ -15,12 +15,33 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const sf = @import("../../native_loader/safetensors.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
+const parallel_load = @import("parallel_load.zig");
 
 pub const MetalRuntime = rt_mod.MetalRuntime;
 pub const DmlxBuf = rt_mod.Buf;
 pub const TensorStore = ts_mod.TensorStore;
 pub const DequantPolicy = ts_mod.DequantPolicy;
 pub const LinearSpec = ts_mod.LinearSpec;
+
+pub const RuntimeHandle = struct {
+    rt: *MetalRuntime,
+    owns_rt: bool,
+
+    pub fn deinit(self: RuntimeHandle, allocator: std.mem.Allocator) void {
+        if (self.owns_rt) {
+            self.rt.deinit();
+            allocator.destroy(self.rt);
+        }
+    }
+};
+
+pub fn acquireRuntime(allocator: std.mem.Allocator, shared_rt: ?*MetalRuntime) !RuntimeHandle {
+    if (shared_rt) |r| return .{ .rt = r, .owns_rt = false };
+    const owned = try allocator.create(MetalRuntime);
+    errdefer allocator.destroy(owned);
+    owned.* = try MetalRuntime.init(0.75);
+    return .{ .rt = owned, .owns_rt = true };
+}
 
 pub const WeightKind = enum(i32) {
     q4_g64 = 0,
@@ -1016,19 +1037,20 @@ pub fn loadEmbedBf16(
     const b_u16: [*]const u16 = @ptrCast(@alignCast(b_raw.ptr));
     const dst_u16: [*]u16 = @ptrCast(@alignCast(out.ptr().?));
 
-    const n_workers: usize = 4;
     const DeqCtx = struct {
         w: [*]const u32,
         s: [*]const u16,
         b: [*]const u16,
         dst: [*]u16,
         h: usize,
-        start: usize,
-        end: usize,
-        fn run(ctx: *@This()) void {
+        v: usize,
+        stride: usize,
+        fn runChunk(ctx: *const @This(), wi: usize) !void {
+            const st_r = @min(wi * ctx.stride, ctx.v);
+            const en_r = @min(st_r + ctx.stride, ctx.v);
             const groups = ctx.h / 64;
             const row_words = ctx.h / 8;
-            for (ctx.start..ctx.end) |row| {
+            for (st_r..en_r) |row| {
                 const wr = ctx.w + row * row_words;
                 const sr = ctx.s + row * groups;
                 const br = ctx.b + row * groups;
@@ -1036,13 +1058,13 @@ pub fn loadEmbedBf16(
                 for (0..groups) |g| {
                     const sc: f32 = @bitCast(@as(u32, sr[g]) << 16);
                     const bi: f32 = @bitCast(@as(u32, br[g]) << 16);
-                    for (0..8) |wi| {
-                        const word = wr[g * 8 + wi];
+                    for (0..8) |widx| {
+                        const word = wr[g * 8 + widx];
                         inline for (0..8) |nib| {
                             const q: f32 = @floatFromInt((word >> @intCast(nib * 4)) & 0xF);
                             const f: f32 = q * sc + bi;
                             const bits: u32 = @bitCast(f);
-                            dr[g * 64 + wi * 8 + nib] = if (rne)
+                            dr[g * 64 + widx * 8 + nib] = if (rne)
                                 @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16)
                             else
                                 @truncate(bits >> 16);
@@ -1052,18 +1074,16 @@ pub fn loadEmbedBf16(
             }
         }
     };
-    var ctxs: [n_workers]DeqCtx = undefined;
-    var threads: [n_workers]?std.Thread = .{null} ** n_workers;
-    const stride = (v_u + n_workers - 1) / n_workers;
-    for (0..n_workers) |wi| {
-        const st_r = @min(wi * stride, v_u);
-        const en_r = @min(st_r + stride, v_u);
-        ctxs[wi] = .{ .w = w_u32, .s = s_u16, .b = b_u16, .dst = dst_u16, .h = h_u, .start = st_r, .end = en_r };
-        if (wi > 0 and st_r < en_r) threads[wi] = std.Thread.spawn(.{}, DeqCtx.run, .{&ctxs[wi]}) catch null;
-    }
-    DeqCtx.run(&ctxs[0]);
-    for (1..n_workers) |wi| {
-        if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) DeqCtx.run(&ctxs[wi]);
-    }
+    const n_workers: usize = 4;
+    const ctx = DeqCtx{
+        .w = w_u32,
+        .s = s_u16,
+        .b = b_u16,
+        .dst = dst_u16,
+        .h = h_u,
+        .v = v_u,
+        .stride = (v_u + n_workers - 1) / n_workers,
+    };
+    try parallel_load.parallelFor(n_workers, n_workers, &ctx, DeqCtx.runChunk);
     return out;
 }

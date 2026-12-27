@@ -223,6 +223,256 @@ pub fn drainQueue(queue: ?*anyopaque) void {
     mtl.dmlx_mtl_cmdbuf_wait(cb);
 }
 
+pub fn initDeviceQueue(
+    mtl_device_opt: ?*anyopaque,
+    mtl_queue_opt: ?*anyopaque,
+    dev_out: *?*anyopaque,
+    queue_out: *?*anyopaque,
+    shared_queue_out: *bool,
+) bool {
+    if (mtl_device_opt) |d| {
+        const dev = shim.retain(d) orelse return false;
+        if (mtl_queue_opt) |q| {
+            dev_out.* = dev;
+            queue_out.* = shim.retain(q);
+            shared_queue_out.* = true;
+            return queue_out.* != null;
+        }
+        const q = mtl.dmlx_mtl_create_queue(dev) orelse {
+            mtl.dmlx_mtl_release(dev);
+            return false;
+        };
+        dev_out.* = dev;
+        queue_out.* = q;
+        shared_queue_out.* = false;
+        return true;
+    }
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return false;
+    const q = mtl.dmlx_mtl_create_queue(dev) orelse {
+        mtl.dmlx_mtl_release(dev);
+        return false;
+    };
+    dev_out.* = dev;
+    queue_out.* = q;
+    shared_queue_out.* = false;
+    return true;
+}
+
+pub fn deinitDeviceQueue(dev: *?*anyopaque, queue: *?*anyopaque, shared_queue: bool) void {
+    if (!shared_queue) drainQueue(queue.*);
+    shim.release(queue);
+    shim.release(dev);
+}
+
+pub fn waitReleaseCb(cb_ptr: *?*anyopaque) void {
+    if (cb_ptr.*) |cb| {
+        mtl.dmlx_mtl_cmdbuf_wait(cb);
+        shim.release(cb_ptr);
+    }
+}
+
+pub fn ensureLazyBuf(
+    dev: *anyopaque,
+    slot: *?*anyopaque,
+    nbytes: usize,
+    private: bool,
+    rset: ?*anyopaque,
+) ?*anyopaque {
+    if (slot.*) |b| return b;
+    const b = shim.allocBuf(dev, nbytes, private) orelse return null;
+    if (rset) |r| {
+        mtl.dmlx_mtl_residency_add(r, b);
+        mtl.dmlx_mtl_residency_commit(r);
+    }
+    slot.* = b;
+    return b;
+}
+
+pub fn profFlushCb(
+    enabled: bool,
+    queue: *anyopaque,
+    cb_slot: *?*anyopaque,
+    enc_slot: *?*anyopaque,
+    ec: *shim.EncoderCache,
+    acc_ms: *f64,
+    concurrent: bool,
+) bool {
+    if (!enabled) return true;
+    if (enc_slot.*) |e| {
+        mtl.dmlx_mtl_enc_end(e);
+        mtl.dmlx_mtl_release(e);
+        enc_slot.* = null;
+    }
+    if (cb_slot.*) |c| {
+        mtl.dmlx_mtl_cmdbuf_commit(c);
+        mtl.dmlx_mtl_cmdbuf_wait(c);
+        acc_ms.* += mtl.dmlx_mtl_cmdbuf_gpu_duration_ms(c);
+        mtl.dmlx_mtl_release(c);
+        cb_slot.* = null;
+    }
+    const next_cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return false;
+    const next_enc = mtl.dmlx_mtl_enc_compute(next_cb, if (concurrent) 1 else 0) orelse {
+        mtl.dmlx_mtl_release(next_cb);
+        return false;
+    };
+    cb_slot.* = next_cb;
+    enc_slot.* = next_enc;
+    ec.reset();
+    return true;
+}
+
+pub fn DeferredGdnSlot(comptime max_gdn: usize) type {
+    return struct {
+        valid: bool = false,
+        acc_len: u32 = 0,
+        row_off: u32 = 0,
+        flushed_mask: u64 = 0,
+        ssm_ptrs: [max_gdn]?*anyopaque = .{null} ** max_gdn,
+        ssm_nbytes: [max_gdn]usize = .{0} ** max_gdn,
+    };
+}
+
+pub const BufOff = struct {
+    buf: ?*anyopaque,
+    off: usize,
+};
+
+pub inline fn bo(b: ?*anyopaque, off: usize) BufOff {
+    return .{ .buf = b, .off = off };
+}
+
+pub const RawBytes = struct {
+    ptr: *const anyopaque,
+    len: usize,
+};
+
+pub inline fn rb(ptr: *const anyopaque, len: usize) RawBytes {
+    return .{ .ptr = ptr, .len = len };
+}
+
+/// Zero-overhead comptime-unrolled compute encoder wrapper over `EncoderCache`.
+pub const CmdEncoder = struct {
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+
+    pub inline fn init(enc: *anyopaque, ec: *shim.EncoderCache) CmdEncoder {
+        return .{ .enc = enc, .ec = ec };
+    }
+
+    pub inline fn pso(self: CmdEncoder, p: ?*anyopaque) void {
+        self.ec.setPso(self.enc, p);
+    }
+
+    pub inline fn buf(self: CmdEncoder, b: ?*anyopaque, off: usize, idx: u32) void {
+        self.ec.setBuf(self.enc, b, off, idx);
+    }
+
+    pub inline fn slice(self: CmdEncoder, s: BufSlice, idx: u32) void {
+        self.ec.setBuf(self.enc, s.buf, s.offset, idx);
+    }
+
+    pub inline fn q4(self: CmdEncoder, q: *const Q4Buf, base_idx: u32) void {
+        ecSetQ4(self.enc, self.ec, q, base_idx);
+    }
+
+    pub inline fn val(self: CmdEncoder, v: anytype, idx: u32) void {
+        const T = @TypeOf(v);
+        const tmp: T = v;
+        self.ec.setBytes(self.enc, &tmp, @sizeOf(T), idx);
+    }
+
+    pub inline fn bytes(self: CmdEncoder, ptr: *const anyopaque, len: usize, idx: u32) void {
+        self.ec.setBytes(self.enc, ptr, len, idx);
+    }
+
+    pub inline fn bind(self: CmdEncoder, args: anytype) void {
+        self.bindFrom(0, args);
+    }
+
+    pub inline fn bindFrom(self: CmdEncoder, comptime start_idx: u32, args: anytype) void {
+        comptime var idx: u32 = start_idx;
+        inline for (args) |arg| {
+            const T = @TypeOf(arg);
+            if (T == ?*anyopaque or T == *anyopaque) {
+                self.buf(arg, 0, idx);
+                idx += 1;
+            } else if (T == @TypeOf(null)) {
+                self.buf(null, 0, idx);
+                idx += 1;
+            } else if (T == BufOff) {
+                self.buf(arg.buf, arg.off, idx);
+                idx += 1;
+            } else if (T == BufSlice) {
+                self.slice(arg, idx);
+                idx += 1;
+            } else if (T == *const Q4Buf or T == *Q4Buf) {
+                self.q4(arg, idx);
+                idx += 3;
+            } else if (T == Q4Buf) {
+                self.q4(&arg, idx);
+                idx += 3;
+            } else if (T == *const LinearBuf or T == *LinearBuf) {
+                self.slice(arg.w, idx);
+                self.slice(arg.scales, idx + 1);
+                self.slice(arg.biases, idx + 2);
+                idx += 3;
+            } else if (T == LinearBuf) {
+                self.slice(arg.w, idx);
+                self.slice(arg.scales, idx + 1);
+                self.slice(arg.biases, idx + 2);
+                idx += 3;
+            } else if (T == RawBytes) {
+                self.bytes(arg.ptr, arg.len, idx);
+                idx += 1;
+            } else {
+                comptime {
+                    if (@typeInfo(T) == .pointer) {
+                        @compileError("CmdEncoder.bind: pass value or vc.rb(ptr, len), not raw pointer " ++ @typeName(T));
+                    }
+                }
+                self.val(arg, idx);
+                idx += 1;
+            }
+        }
+    }
+
+    pub inline fn runTg(self: CmdEncoder, p: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) void {
+        self.pso(p);
+        self.bind(args);
+        mtl.dmlx_mtl_enc_dispatch_tg(self.enc, grid[0], grid[1], grid[2], tg[0], tg[1], tg[2]);
+    }
+
+    pub inline fn runTgB(self: CmdEncoder, p: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) void {
+        self.runTg(p, args, grid, tg);
+        mtl.dmlx_mtl_enc_barrier(self.enc);
+    }
+
+    pub inline fn runThreads(self: CmdEncoder, p: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) void {
+        self.pso(p);
+        self.bind(args);
+        mtl.dmlx_mtl_enc_dispatch_threads(self.enc, grid[0], grid[1], grid[2], tg[0], tg[1], tg[2]);
+    }
+
+    pub inline fn runThreadsB(self: CmdEncoder, p: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) void {
+        self.runThreads(p, args, grid, tg);
+        mtl.dmlx_mtl_enc_barrier(self.enc);
+    }
+
+    pub inline fn runIndirect(self: CmdEncoder, p: ?*anyopaque, args: anytype, ibuf: ?*anyopaque, off: usize, tg: [3]u32) void {
+        self.pso(p);
+        self.bind(args);
+        mtl.dmlx_mtl_enc_dispatch_indirect(self.enc, ibuf, off, tg[0], tg[1], tg[2]);
+    }
+
+    pub inline fn barrier(self: CmdEncoder) void {
+        mtl.dmlx_mtl_enc_barrier(self.enc);
+    }
+
+    pub inline fn reset(self: CmdEncoder) void {
+        self.ec.reset();
+    }
+};
+
 pub inline fn f32Bits(v: f32) u32 {
     return @bitCast(v);
 }
@@ -312,7 +562,7 @@ pub fn releaseField(field_ptr: anytype) void {
     const FT = @typeInfo(@TypeOf(field_ptr)).pointer.child;
     if (FT == ?*anyopaque) {
         shim.release(field_ptr);
-    } else if (FT == BufSlice or FT == CachedBufSlice or FT == Q4Buf) {
+    } else if (FT == BufSlice or FT == CachedBufSlice or FT == Q4Buf or FT == LinearBuf) {
         field_ptr.deinit();
     } else switch (@typeInfo(FT)) {
         .array => {

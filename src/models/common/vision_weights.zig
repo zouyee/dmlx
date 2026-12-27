@@ -12,6 +12,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../../metal_infer/multimodal_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const nw = @import("native_weights.zig");
+const parallel_load = @import("parallel_load.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -106,18 +107,48 @@ pub const VisionLinear = struct {
         var buf = try rt.allocBuf(n_out * k_in * @sizeOf(u16), false);
         errdefer rt.freeBuf(&buf);
         const dst = buf.asSlice(u16);
-        for (0..n_out) |r| {
-            const w_row = w_packed[r * words_per_row .. (r + 1) * words_per_row];
-            const s_row = scales_f32[r * groups_per_row .. (r + 1) * groups_per_row];
-            const b_row = biases_f32[r * groups_per_row .. (r + 1) * groups_per_row];
-            const dst_row = dst[r * k_in .. (r + 1) * k_in];
-            for (0..k_in) |c| {
-                const g = c / group_size;
-                const shift: u5 = @intCast((c % 8) * 4);
-                const q: f32 = @floatFromInt((w_row[c / 8] >> shift) & 0xF);
-                dst_row[c] = st_mod.f32ToBf16(q * s_row[g] + b_row[g]);
+        const DeqCtx = struct {
+            w: []const u32,
+            s: []const f32,
+            b: []const f32,
+            dst: []u16,
+            n_out: usize,
+            words_per_row: usize,
+            groups_per_row: usize,
+            k_in: usize,
+            group_size: usize,
+            stride: usize,
+            fn run(ctx: *const @This(), worker_idx: usize) !void {
+                const r0 = @min(worker_idx * ctx.stride, ctx.n_out);
+                const r1 = @min(r0 + ctx.stride, ctx.n_out);
+                for (r0..r1) |r| {
+                    const w_row = ctx.w[r * ctx.words_per_row .. (r + 1) * ctx.words_per_row];
+                    const s_row = ctx.s[r * ctx.groups_per_row .. (r + 1) * ctx.groups_per_row];
+                    const b_row = ctx.b[r * ctx.groups_per_row .. (r + 1) * ctx.groups_per_row];
+                    const dst_row = ctx.dst[r * ctx.k_in .. (r + 1) * ctx.k_in];
+                    for (0..ctx.k_in) |c| {
+                        const g = c / ctx.group_size;
+                        const shift: u5 = @intCast((c % 8) * 4);
+                        const q: f32 = @floatFromInt((w_row[c / 8] >> shift) & 0xF);
+                        dst_row[c] = st_mod.f32ToBf16(q * s_row[g] + b_row[g]);
+                    }
+                }
             }
-        }
+        };
+        const n_workers: usize = if (n_out >= 128) 4 else 1;
+        const dctx = DeqCtx{
+            .w = w_packed,
+            .s = scales_f32,
+            .b = biases_f32,
+            .dst = dst,
+            .n_out = n_out,
+            .words_per_row = words_per_row,
+            .groups_per_row = groups_per_row,
+            .k_in = k_in,
+            .group_size = group_size,
+            .stride = (n_out + n_workers - 1) / n_workers,
+        };
+        try parallel_load.parallelFor(n_workers, 4, &dctx, DeqCtx.run);
         return .{ .w = buf, .is_bf16 = true, .n = @intCast(n_out), .k = @intCast(k_in) };
     }
 

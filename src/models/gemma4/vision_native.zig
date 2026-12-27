@@ -106,9 +106,11 @@ pub fn resizeBicubicRescaled(
         return;
     }
 
-    // Horizontal pass: [src_h, src_w, 3] -> [src_h, dst_w, 3] f32
+    // Horizontal pass: [src_h, src_w, 3] -> [src_h, dst_w, 3] f32 (precompute 1D taps once per dx).
     const horiz = try allocator.alloc(f32, src_h * dst_w * 3);
     defer allocator.free(horiz);
+    const tap_w = try allocator.alloc(f64, @max(src_w, src_h));
+    defer allocator.free(tap_w);
 
     const sx_scale = @as(f64, @floatFromInt(src_w)) / @as(f64, @floatFromInt(dst_w));
     const sx_filter = @max(1.0, sx_scale);
@@ -123,16 +125,19 @@ pub fn resizeBicubicRescaled(
 
         var w_sum: f64 = 0.0;
         for (left..right) |sx| {
-            w_sum += bicubicKernel((@as(f64, @floatFromInt(sx)) + 0.5 - center) / sx_filter);
+            const w = bicubicKernel((@as(f64, @floatFromInt(sx)) + 0.5 - center) / sx_filter);
+            tap_w[sx] = w;
+            w_sum += w;
         }
         const inv_w = if (w_sum != 0.0) 1.0 / w_sum else 1.0;
+        for (left..right) |sx| tap_w[sx] *= inv_w;
 
         for (0..src_h) |y| {
             var c0: f64 = 0.0;
             var c1: f64 = 0.0;
             var c2: f64 = 0.0;
             for (left..right) |sx| {
-                const wt = bicubicKernel((@as(f64, @floatFromInt(sx)) + 0.5 - center) / sx_filter) * inv_w;
+                const wt = tap_w[sx];
                 const off = (y * src_w + sx) * 3;
                 c0 += @as(f64, @floatFromInt(rgb[off + 0])) * wt;
                 c1 += @as(f64, @floatFromInt(rgb[off + 1])) * wt;
@@ -159,16 +164,19 @@ pub fn resizeBicubicRescaled(
 
         var w_sum: f64 = 0.0;
         for (top..bot) |sy| {
-            w_sum += bicubicKernel((@as(f64, @floatFromInt(sy)) + 0.5 - center) / sy_filter);
+            const w = bicubicKernel((@as(f64, @floatFromInt(sy)) + 0.5 - center) / sy_filter);
+            tap_w[sy] = w;
+            w_sum += w;
         }
         const inv_w = if (w_sum != 0.0) 1.0 / w_sum else 1.0;
+        for (top..bot) |sy| tap_w[sy] *= inv_w;
 
         for (0..dst_w) |dx| {
             var c0: f64 = 0.0;
             var c1: f64 = 0.0;
             var c2: f64 = 0.0;
             for (top..bot) |sy| {
-                const wt = bicubicKernel((@as(f64, @floatFromInt(sy)) + 0.5 - center) / sy_filter) * inv_w;
+                const wt = tap_w[sy];
                 const off = (sy * dst_w + dx) * 3;
                 c0 += @as(f64, horiz[off + 0]) * wt;
                 c1 += @as(f64, horiz[off + 1]) * wt;
@@ -280,18 +288,10 @@ pub const Gemma4VisionNative = struct {
         const self = try allocator.create(Gemma4VisionNative);
         errdefer allocator.destroy(self);
 
-        var owns_rt = false;
-        const rt = if (shared_rt) |r| r else blk: {
-            const owned = try allocator.create(MetalRuntime);
-            errdefer allocator.destroy(owned);
-            owned.* = try MetalRuntime.init(0.75);
-            owns_rt = true;
-            break :blk owned;
-        };
-        errdefer if (owns_rt) {
-            rt.deinit();
-            allocator.destroy(rt);
-        };
+        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        errdefer rt_handle.deinit(allocator);
+        const rt = rt_handle.rt;
+        const owns_rt = rt_handle.owns_rt;
 
         var mm = try MmContext.init(rt);
         errdefer mm.deinit();
@@ -385,10 +385,7 @@ pub const Gemma4VisionNative = struct {
         self.allocator.free(self.pos_table_f32);
         self.patch_emb.deinit(self.rt);
         self.mm.deinit();
-        if (self.owns_rt) {
-            self.rt.deinit();
-            self.allocator.destroy(self.rt);
-        }
+        (nw.RuntimeHandle{ .rt = self.rt, .owns_rt = self.owns_rt }).deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -622,63 +619,28 @@ test "Gemma4VisionNative synthetic 1-layer safetensors encode test" {
     const POS_SZ: usize = 16;
     const OUT_H: usize = 128;
 
-    const Spec = struct { name: []const u8, s0: usize, s1: usize, s2: usize };
-    const specs = [_]Spec{
-        .{ .name = "vision_tower.patch_embedder.input_proj.weight", .s0 = H, .s1 = PDIM, .s2 = 0 },
-        .{ .name = "vision_tower.patch_embedder.position_embedding_table", .s0 = 2, .s1 = POS_SZ, .s2 = H },
-        .{ .name = "vision_tower.encoder.layers.0.input_layernorm.weight", .s0 = H, .s1 = 0, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.post_attention_layernorm.weight", .s0 = H, .s1 = 0, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.pre_feedforward_layernorm.weight", .s0 = H, .s1 = 0, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.post_feedforward_layernorm.weight", .s0 = H, .s1 = 0, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.self_attn.q_norm.weight", .s0 = HD, .s1 = 0, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.self_attn.k_norm.weight", .s0 = HD, .s1 = 0, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight", .s0 = NH * HD, .s1 = H, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.self_attn.k_proj.linear.weight", .s0 = NH * HD, .s1 = H, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.self_attn.v_proj.linear.weight", .s0 = NH * HD, .s1 = H, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.self_attn.o_proj.linear.weight", .s0 = H, .s1 = NH * HD, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.mlp.gate_proj.linear.weight", .s0 = I, .s1 = H, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.mlp.up_proj.linear.weight", .s0 = I, .s1 = H, .s2 = 0 },
-        .{ .name = "vision_tower.encoder.layers.0.mlp.down_proj.linear.weight", .s0 = H, .s1 = I, .s2 = 0 },
-        .{ .name = "vision_tower.std_bias", .s0 = H, .s1 = 0, .s2 = 0 },
-        .{ .name = "vision_tower.std_scale", .s0 = H, .s1 = 0, .s2 = 0 },
-        .{ .name = "embed_vision.embedding_projection.weight", .s0 = OUT_H, .s1 = H, .s2 = 0 },
+    const tf = @import("../common/toy_model_fixture.zig");
+    const specs = [_]tf.PatternSpec{
+        .{ .name = "vision_tower.patch_embedder.input_proj.weight", .shape = &.{ H, PDIM } },
+        .{ .name = "vision_tower.patch_embedder.position_embedding_table", .shape = &.{ 2, POS_SZ, H } },
+        .{ .name = "vision_tower.encoder.layers.0.input_layernorm.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.encoder.layers.0.post_attention_layernorm.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.encoder.layers.0.pre_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.encoder.layers.0.post_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "vision_tower.encoder.layers.0.self_attn.q_norm.weight", .shape = &.{HD} },
+        .{ .name = "vision_tower.encoder.layers.0.self_attn.k_norm.weight", .shape = &.{HD} },
+        .{ .name = "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight", .shape = &.{ NH * HD, H } },
+        .{ .name = "vision_tower.encoder.layers.0.self_attn.k_proj.linear.weight", .shape = &.{ NH * HD, H } },
+        .{ .name = "vision_tower.encoder.layers.0.self_attn.v_proj.linear.weight", .shape = &.{ NH * HD, H } },
+        .{ .name = "vision_tower.encoder.layers.0.self_attn.o_proj.linear.weight", .shape = &.{ H, NH * HD } },
+        .{ .name = "vision_tower.encoder.layers.0.mlp.gate_proj.linear.weight", .shape = &.{ I, H } },
+        .{ .name = "vision_tower.encoder.layers.0.mlp.up_proj.linear.weight", .shape = &.{ I, H } },
+        .{ .name = "vision_tower.encoder.layers.0.mlp.down_proj.linear.weight", .shape = &.{ H, I } },
+        .{ .name = "vision_tower.std_bias", .shape = &.{H} },
+        .{ .name = "vision_tower.std_scale", .shape = &.{H} },
+        .{ .name = "embed_vision.embedding_projection.weight", .shape = &.{ OUT_H, H } },
     };
-
-    var hdr: std.ArrayList(u8) = .empty;
-    defer hdr.deinit(alloc);
-    try hdr.append(alloc, '{');
-    var data_off: usize = 0;
-    for (specs, 0..) |sp, si| {
-        if (si > 0) try hdr.append(alloc, ',');
-        const ne = if (sp.s2 > 0) sp.s0 * sp.s1 * sp.s2 else if (sp.s1 > 0) sp.s0 * sp.s1 else sp.s0;
-        const nb = ne * @sizeOf(f32);
-        var b: [256]u8 = undefined;
-        const entry = if (sp.s2 > 0)
-            try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, sp.s1, sp.s2, data_off, data_off + nb })
-        else if (sp.s1 > 0)
-            try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, sp.s1, data_off, data_off + nb })
-        else
-            try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ sp.name, sp.s0, data_off, data_off + nb });
-        try hdr.appendSlice(alloc, entry);
-        data_off += nb;
-    }
-    try hdr.append(alloc, '}');
-
-    const payload = try alloc.alloc(f32, data_off / @sizeOf(f32));
-    defer alloc.free(payload);
-    for (payload, 0..) |*v, i| {
-        const k_i: i32 = @intCast((i * 11 + 5) % 17);
-        v.* = 0.05 + @as(f32, @floatFromInt(k_i - 8)) * 0.02;
-    }
-
-    const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
-    try std.testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    const hl = std.mem.toBytes(@as(u64, hdr.items.len));
-    try std.testing.expectEqual(@as(isize, 8), std.c.write(fd, &hl, 8));
-    try std.testing.expectEqual(@as(isize, @intCast(hdr.items.len)), std.c.write(fd, hdr.items.ptr, hdr.items.len));
-    const pb = std.mem.sliceAsBytes(payload);
-    try std.testing.expectEqual(@as(isize, @intCast(pb.len)), std.c.write(fd, pb.ptr, pb.len));
+    try tf.writePatternedSafetensors(alloc, st_path, &specs, 0.05, 11, 5, 17, 8, 0.02);
 
     var idx = try st_mod.buildIndex(alloc, dir_path);
     defer idx.deinit();

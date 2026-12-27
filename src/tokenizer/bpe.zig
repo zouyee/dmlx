@@ -494,10 +494,10 @@ pub const BpeTokenizer = struct {
         else
             try self.normalizer.normalize(arena_alloc, text);
 
-        // Pre-tokenize
+        // Pre-tokenize (arena-backed zero-dupe path)
         var segments: std.ArrayList([]const u8) = undefined;
         if (self.pre_tokenizer) |pre_tok| {
-            segments = try pre_tok.preTokenize(arena_alloc, normalized);
+            segments = try pre_tok.preTokenizeArena(arena_alloc, normalized);
         } else if (is_legacy) {
             segments = try legacyPreTokenize(arena_alloc, normalized);
         } else {
@@ -1095,58 +1095,12 @@ pub const BpeTokenizer = struct {
 };
 
 fn legacyDecode(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-    // Step 1: Replace "▁" with " "
-    var after_replace = std.ArrayList(u8).empty;
-    errdefer after_replace.deinit(allocator);
-
-    var i: usize = 0;
-    const underscore = "▁";
-    while (i < text.len) {
-        if (std.mem.startsWith(u8, text[i..], underscore)) {
-            try after_replace.append(allocator, ' ');
-            i += underscore.len;
-        } else {
-            try after_replace.append(allocator, text[i]);
-            i += 1;
-        }
-    }
-
-    // Step 2: ByteFallback (<0xXX>)
-    var after_bytes = std.ArrayList(u8).empty;
-    errdefer after_bytes.deinit(allocator);
-
-    var j: usize = 0;
-    while (j < after_replace.items.len) {
-        if (j + 6 <= after_replace.items.len and
-            after_replace.items[j] == '<' and
-            after_replace.items[j + 1] == '0' and
-            after_replace.items[j + 2] == 'x' and
-            after_replace.items[j + 5] == '>')
-        {
-            const hex_str = after_replace.items[j + 3 .. j + 5];
-            if (std.fmt.parseInt(u8, hex_str, 16)) |byte| {
-                try after_bytes.append(allocator, byte);
-                j += 6;
-                continue;
-            } else |_| {}
-        }
-        try after_bytes.append(allocator, after_replace.items[j]);
-        j += 1;
-    }
-
-    // Step 3: Strip leading space (start=1, stop=0)
-    var start: usize = 0;
-    if (after_bytes.items.len > 0 and after_bytes.items[0] == ' ') {
-        start = 1;
-    }
-
-    const final_len = after_bytes.items.len - start;
-    const final = try allocator.alloc(u8, final_len);
-    @memcpy(final, after_bytes.items[start..]);
-
-    after_replace.deinit(allocator);
-    after_bytes.deinit(allocator);
-    return final;
+    const after_replace = try (pt.ReplaceDecoder{ .pattern = "▁", .content = " " }).decode(allocator, text);
+    defer allocator.free(after_replace);
+    const after_bytes = try (pt.ByteFallbackDecoder{}).decode(allocator, after_replace);
+    defer allocator.free(after_bytes);
+    const start: usize = if (after_bytes.len > 0 and after_bytes[0] == ' ') 1 else 0;
+    return try allocator.dupe(u8, after_bytes[start..]);
 }
 
 // === JSON config parsers for normalizer / pre-tokenizer / decoder ===

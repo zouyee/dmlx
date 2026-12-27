@@ -18,6 +18,105 @@ const inkling_output = @import("inkling_output.zig");
 const muse_output = @import("muse_output.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 
+/// Length of the longest trailing suffix of `buf` that is a proper prefix of `marker`.
+/// Holding back only this suffix prevents delaying token-0 TTFT on plain text while
+/// still catching markers split arbitrarily across BPE token boundaries.
+pub fn suffixPrefixHoldback(buf: []const u8, marker: []const u8) usize {
+    if (marker.len <= 1 or buf.len == 0) return 0;
+    var k = @min(buf.len, marker.len - 1);
+    while (k > 0) : (k -= 1) {
+        if (std.mem.endsWith(u8, buf, marker[0..k])) return k;
+    }
+    return 0;
+}
+
+/// Largest prefix length `<= max_len` that does not split a UTF-8 codepoint.
+pub fn utf8SafePrefixLen(buf: []const u8, max_len: usize) usize {
+    var n = @min(max_len, buf.len);
+    while (n > 0 and n < buf.len and (buf[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
+
+/// Strip up to two leading `\n` bytes emitted immediately after `</think>`.
+pub fn stripLeadingNewlines(s: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, s, "\n\n")) return s[2..];
+    if (std.mem.startsWith(u8, s, "\n")) return s[1..];
+    return s;
+}
+
+pub fn toolOpenMarker(family: tool_calling_mod.ModelFamily) ?[]const u8 {
+    return switch (family) {
+        .qwen => "<tool_call>",
+        .llama => "<|python_tag|>",
+        .deepseek => "<|tool|>",
+        .muse_glimmer => "<atem:function_calls>",
+        .gemma4 => "<|tool_call>",
+        .inkling, .unknown => null,
+    };
+}
+
+/// Incremental `</think>` splitter for Qwen/ChatML models with thinking enabled.
+/// Holds back only bytes that match a prefix of `</think>` so first-token
+/// reasoning streams immediately with zero artificial 7-byte lag.
+pub const QwenThinkFilter = struct {
+    const close_tag = "</think>";
+
+    allocator: std.mem.Allocator,
+    in_think: bool,
+    strip_next_nl: bool = false,
+    buf: std.ArrayList(u8) = .empty,
+
+    pub const Step = struct {
+        reasoning: []const u8 = "",
+        content: []const u8 = "",
+    };
+
+    pub fn init(allocator: std.mem.Allocator, enabled: bool) QwenThinkFilter {
+        return .{ .allocator = allocator, .in_think = enabled };
+    }
+
+    pub fn deinit(self: *QwenThinkFilter) void {
+        self.buf.deinit(self.allocator);
+    }
+
+    /// Process one incoming token chunk; returned slices alias `self.buf` or `text`
+    /// and remain valid until the next `feed` / `flush` / `compact` call.
+    pub fn feed(self: *QwenThinkFilter, text: []const u8) !struct { reasoning: []const u8, content: []const u8, consume_len: usize } {
+        if (!self.in_think) {
+            if (self.strip_next_nl and text.len > 0) {
+                self.strip_next_nl = false;
+                return .{ .reasoning = "", .content = stripLeadingNewlines(text), .consume_len = 0 };
+            }
+            return .{ .reasoning = "", .content = text, .consume_len = 0 };
+        }
+        try self.buf.appendSlice(self.allocator, text);
+        if (std.mem.indexOf(u8, self.buf.items, close_tag)) |p| {
+            self.in_think = false;
+            const after = self.buf.items[p + close_tag.len ..];
+            if (after.len == 0) {
+                self.strip_next_nl = true;
+                return .{ .reasoning = self.buf.items[0..p], .content = "", .consume_len = self.buf.items.len };
+            }
+            return .{ .reasoning = self.buf.items[0..p], .content = stripLeadingNewlines(after), .consume_len = self.buf.items.len };
+        }
+        const keep = suffixPrefixHoldback(self.buf.items, close_tag);
+        const flush_len = utf8SafePrefixLen(self.buf.items, self.buf.items.len - keep);
+        return .{ .reasoning = self.buf.items[0..flush_len], .content = "", .consume_len = flush_len };
+    }
+
+    pub fn consume(self: *QwenThinkFilter, n: usize) void {
+        if (n == 0) return;
+        const rest = self.buf.items.len - n;
+        if (rest > 0) std.mem.copyForwards(u8, self.buf.items[0..rest], self.buf.items[n..]);
+        self.buf.shrinkRetainingCapacity(rest);
+    }
+
+    pub fn flushTail(self: *QwenThinkFilter) []const u8 {
+        if (!self.in_think or self.buf.items.len == 0) return "";
+        return self.buf.items;
+    }
+};
+
 /// Shared incremental `<|identifier|>` scanner used by Inkling and Muse
 /// output splitters; invokes `ctx.emit(slice)` for plain text and
 /// `ctx.applyMarker(marker)` for recognized markers.

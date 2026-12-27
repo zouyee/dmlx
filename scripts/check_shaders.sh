@@ -52,16 +52,16 @@ check_unit() {
 
 # Standalone units (no preamble)
 check_unit "metal_common"           "metal3.2" metal_common.metal
-check_unit "metal_prefill_gemm"     "metal3.2" metal_prefill_gemm.metal
 check_unit "metal_prefill_attn"     "metal3.1" metal_prefill_attn.metal
 check_unit "multimodal_native"      "metal3.2" multimodal_native.metal
-check_unit "graph_ops"              "metal3.2" graph_ops.metal
 check_unit "qwen4_ane"              "metal3.2" qwen4_ane.metal
 check_unit "ane_split"              "metal3.2" ane_split.metal
 xcrun -sdk macosx metal -std=metal3.1 -Wno-unused-function -fsyntax-only src/models/moe_kernel.metal
 echo "  [OK] dsv4_moe_kernel (metal3.1)"
 
 # Units prepended with metal_common
+check_unit "metal_prefill_gemm"     "metal3.2" metal_common.metal metal_prefill_gemm.metal
+check_unit "graph_ops"              "metal3.2" metal_common.metal graph_ops.metal
 check_unit "metal_kv_kernels"       "metal3.2" metal_common.metal metal_kv_kernels.metal
 check_unit "metal_gqa_decode"       "metal3.2" metal_common.metal metal_gqa_decode.metal
 check_unit "metal_lmhead"           "metal3.2" metal_common.metal metal_lmhead.metal

@@ -24,9 +24,9 @@ const state_mod = @import("state.zig");
 const utils_mod = @import("utils.zig");
 const http_mod = @import("http.zig");
 const sse_mod = @import("sse.zig");
-const metrics_mod = @import("metrics.zig");
 const openai_mod = @import("openai.zig");
 const responses_mod = @import("responses/mod.zig");
+const turn_mod = @import("turn.zig");
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
@@ -320,67 +320,39 @@ fn runPrompt(
         // the text prefill rejects vision-range token ids outright.
     };
 
-    const request_id = state.next_request_id.fetchAdd(1, .monotonic);
-    const req_state = try engine.RequestState.init(allocator, request_id, request_config);
-    // Pushed to the engine queue unconditionally below (no fallible call in
-    // between): wait for the engine's post-generation bookkeeping before
-    // freeing, not just for the final token event.
-    defer {
-        req_state.waitEngineDone(io);
-        req_state.deinit();
-    }
-
-    _ = state.active_requests.fetchAdd(1, .monotonic);
-    defer _ = state.active_requests.fetchSub(1, .monotonic);
-
-    var node = engine.QueueNode.init(req_state);
-    state.request_queue.push(&node);
+    var turn: turn_mod.EngineTurn = undefined;
+    try turn.start(allocator, io, state, request_config, null, null);
+    defer turn.deinit();
 
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
     var finish_reason: []const u8 = "stop";
     while (true) {
-        const event = req_state.completion.waitForToken(io) catch break;
+        const event = turn.waitToken() catch break;
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             if (e.token_text.len > 0) {
                 try all_text.appendSlice(allocator, e.token_text);
                 if (on_token) |cb| cb(on_token_ctx, e.token_text) catch |err| {
-                    req_state.requestCancel();
-                    // Drain remaining events and wait for engine so req_state can be freed safely.
-                    while (req_state.completion.waitForToken(io) catch null) |rem| {
-                        if (rem.token_text.len > 0) allocator.free(rem.token_text);
-                        if (rem.is_final) break;
-                    }
-                    req_state.waitEngineDone(io);
+                    turn.abort();
                     return err;
                 };
             }
             if (e.is_final) {
-                if (e.finish_reason) |fr| {
-                    finish_reason = switch (fr) {
-                        .stop => "stop",
-                        .length => "length",
-                        .error_ => "stop",
-                    };
-                }
+                finish_reason = turn_mod.mapFinishReason(e.finish_reason, .openai);
                 break;
             }
         } else break;
     }
 
-    // Engine may still be finishing after the final event; wait so the
-    // token_count/error reads below and the deferred deinit are race-free.
-    req_state.waitEngineDone(io);
+    turn.waitDoneAndRecordMetrics();
 
-    metrics_mod.global.addTokenCounts(@intCast(prompt_tokens.len), @intCast(req_state.token_count));
-
-    if (req_state.completion.hasError(io)) {
-        const err_msg = req_state.completion.getError(io) orelse "Generation failed";
+    if (turn.req_state.completion.hasError(io)) {
+        const err_msg = turn.req_state.completion.getError(io) orelse "Generation failed";
         return .{
             .text = try allocator.dupe(u8, ""),
             .finish_reason = finish_reason,
-            .completion_tokens = req_state.token_count,
+            .completion_tokens = turn.req_state.token_count,
             .prompt_tokens = prompt_tokens.len,
             .err = try allocator.dupe(u8, err_msg),
         };
@@ -389,7 +361,7 @@ fn runPrompt(
     return .{
         .text = try all_text.toOwnedSlice(allocator),
         .finish_reason = finish_reason,
-        .completion_tokens = req_state.token_count,
+        .completion_tokens = turn.req_state.token_count,
         .prompt_tokens = prompt_tokens.len,
         .err = null,
     };
@@ -405,12 +377,7 @@ fn appendChoiceJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, index
 }
 
 fn serverErrorBody(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
-    var escaped = std.ArrayList(u8).empty;
-    defer escaped.deinit(allocator);
-    try jsonEscapeInto(&escaped, allocator, message);
-    return std.fmt.allocPrint(allocator,
-        \\{{"error":{{"message":"{s}","type":"server_error","code":"generation_failed"}}}}
-    , .{escaped.items});
+    return utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", message);
 }
 
 pub fn handleCompletions(
