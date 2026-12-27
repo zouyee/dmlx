@@ -549,24 +549,16 @@ pub fn denseAneMinChunk(base_min: usize, has_nax: bool) usize {
 
 /// Pure channel-split helper for dense ANE+GPU hybrid FFN prefill (aligned to
 /// 2560-channel ANE MIL segments, capped at 20480 ANE channels).
-/// On Apple NAX hardware, balances ~73% ANE / ~27% NAX GPU so neither unit stalls.
-pub fn resolveDenseAneInterAuto(inter: u32, has_nax: bool, full_when_non_nax: bool) u32 {
+/// Empirical Apple M6 (12-core NAX, ~150 GB/s UMA) sweeps across Qwen3.8 and
+/// Gemma-4-31B confirm that maximizing 2560-aligned ANE channels avoids 4K
+/// O(T^2) attention + DRAM bus contention and eliminates long-context cliffs.
+pub fn resolveDenseAneInterAuto(inter: u32, _: bool, full_when_fits: bool) u32 {
     const ane_seg: u32 = 2560;
     const ane_cap: u32 = 20480;
-    if (has_nax) {
-        const target = (@as(u64, inter) * 73) / 100;
-        const segs: u32 = @intCast((target + ane_seg / 2) / ane_seg);
-        const aligned = @min(ane_cap, segs * ane_seg);
-        if (aligned >= ane_seg and inter > aligned) {
-            const rem = inter - aligned;
-            if (rem >= 512 and (rem & 63) == 0) return aligned;
-        }
-    } else {
-        if (full_when_non_nax and inter <= ane_cap) return inter;
-        const aligned = @min(ane_cap, (inter / ane_seg) * ane_seg);
-        const rem = inter - aligned;
-        if (aligned >= ane_seg and rem >= 512 and (rem & 63) == 0) return aligned;
-    }
+    if (full_when_fits and inter <= ane_cap) return inter;
+    const aligned = @min(ane_cap, (inter / ane_seg) * ane_seg);
+    const rem = inter - aligned;
+    if (aligned >= ane_seg and rem >= 512 and (rem & 63) == 0) return aligned;
     return @min(inter, ane_cap);
 }
 
@@ -633,15 +625,13 @@ test "adaptivePrefillChunkSize scales with Mac unified RAM" {
 }
 
 test "NAX hardware policies balance ANE/GPU splits and thresholds across flagship models" {
-    // Non-NAX preserves legacy splits (Qwen3.8 full ANE, Gemma4 20480/1024, Muse 17920/2048).
-    try std.testing.expectEqual(@as(u32, 17408), resolveDenseAneInterAuto(17408, false, true));
-    try std.testing.expectEqual(@as(u32, 20480), resolveDenseAneInterAuto(21504, false, false));
-    try std.testing.expectEqual(@as(u32, 17920), resolveDenseAneInterAuto(19968, false, false));
-
-    // NAX balances ~73% ANE / ~27% NAX GPU on 2560-channel MIL boundaries.
-    try std.testing.expectEqual(@as(u32, 12800), resolveDenseAneInterAuto(17408, true, true));
-    try std.testing.expectEqual(@as(u32, 15360), resolveDenseAneInterAuto(21504, true, false));
-    try std.testing.expectEqual(@as(u32, 15360), resolveDenseAneInterAuto(19968, true, false));
+    // Both non-NAX and NAX maximize 2560-aligned ANE channels (calibrated on M6 1K/4K sweeps:
+    // Qwen3.8 17408/0, Gemma4 20480/1024, Muse 17920/2048) to prevent 4K DRAM/attention cliffs.
+    for ([_]bool{ false, true }) |has_nax| {
+        try std.testing.expectEqual(@as(u32, 17408), resolveDenseAneInterAuto(17408, has_nax, true));
+        try std.testing.expectEqual(@as(u32, 20480), resolveDenseAneInterAuto(21504, has_nax, false));
+        try std.testing.expectEqual(@as(u32, 17920), resolveDenseAneInterAuto(19968, has_nax, false));
+    }
 
     // Dense ANE min-chunk rises to 512 on NAX to avoid short-prompt handoff overhead.
     try std.testing.expectEqual(@as(usize, 256), denseAneMinChunk(256, false));

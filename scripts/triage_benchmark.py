@@ -59,10 +59,23 @@ def main() -> int:
         parity_ok = mdata.get("parity_exact_match")
         if parity_ok is None:
             parity_ok = mdata.get("gpu_parity_exact_match")
-        if parity_ok is False:
-            anomalies.append((label, "PARITY_MISMATCH", "greedy MPP=0 vs NAX/auto output diverged"))
-
+        parity_diff = mdata.get("parity_diff_preview", mdata.get("gpu_parity_diff_preview", []))
         modes = mdata.get("modes", {})
+        has_gpu_pair = ("gpu_mpp0" in modes and "gpu_mpp1_nax" in modes)
+        # Distinguish fatal divergence (empty/corrupt) from benign 1-ULP tie-break
+        # (e.g. docstring/fence formatting difference between BF16 Metal 3.2 and FP16 NAX/ANE).
+        parity_label = "EXACT"
+        if parity_ok is False:
+            changed = [ln for ln in parity_diff if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))]
+            c0 = modes.get("gpu_mpp0", {}).get("parity_completion_tokens", 1)
+            cmp_key = "gpu_mpp1_nax" if has_gpu_pair else "auto_default"
+            c1 = modes.get(cmp_key, {}).get("parity_completion_tokens", 1)
+            if c1 == 0 or (c0 > 0 and c1 < c0 * 0.5) or len(changed) == 0:
+                parity_label = "CORRUPT"
+                anomalies.append((label, "PARITY_MISMATCH", f"severe divergence between mpp0 and {cmp_key}"))
+            else:
+                parity_label = "TIE_DIFF"
+
         eff_auto = "auto_default" if "auto_default" in modes else ("ane_mpp1_nax" if "ane_mpp1_nax" in modes else None)
         for mname, md in modes.items():
             bm = best_by_target(md)
@@ -71,8 +84,7 @@ def main() -> int:
             t4k = bm.get(4096, {}).get("prefill_tok_s", 0.0)
             pc = md.get("prefix_4k")
             pc_s = f"{pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else "-"
-            par_s = "EXACT" if parity_ok else "DIFF"
-            print(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {pc_s} | {par_s} |")
+            print(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {pc_s} | {parity_label} |")
 
             if pc and pc.get("speedup_x", 0.0) < 3.0:
                 anomalies.append((

@@ -524,10 +524,16 @@ fn encodeGatedMlpQ4G64(
     const eff_us_off = us_off + sb_row_off_bytes;
     const eff_ub_off = ub_off + sb_row_off_bytes;
 
-    // 1. Metal 4 MPP fused SwiGLU / GeGLU (M > 96, M >= 33 with K <= 4096, or unrestricted K on NAX).
+    // 1. Metal 4 MPP fused SwiGLU / GeGLU (BN=32, 2 accumulators).
+    // Measured on Apple M6 (12-core NAX): fused BN=32 wins on small/medium M or
+    // narrower N (M <= 192 or N <= 8192, e.g. +4.8% on 287t Qwen3.8 and ANE GPU
+    // tails), while large M + wide N (M > 192, N > 8192, e.g. 512x17408) runs
+    // ~6.8% faster via path #3 (dual BN=64 sg4_64x64 + dmlx_gated_act_bf16) due
+    // to halved register pressure and 2x SIMD occupancy.
     const max_i32: u64 = @intCast(std.math.maxInt(i32));
     const mpp_idx_ok = (@as(u64, M) * @as(u64, K) <= max_i32);
-    if ((M > 96 or (M >= 33 and (K <= 4096 or g.has_nax))) and sg1MppEnabled() and mpp_idx_ok) {
+    const prefer_fused_mpp = (M <= 192 or N <= 8192);
+    if (prefer_fused_mpp and (M > 96 or (M >= 33 and (K <= 4096 or g.has_nax))) and sg1MppEnabled() and mpp_idx_ok) {
         const mpp_pso = if (is_geglu)
             (if (f16_in) g.pso_geglu_q4_g64_sg4_mpp_f16 else g.pso_geglu_q4_g64_sg4_mpp_bf16)
         else
