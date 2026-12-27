@@ -260,6 +260,20 @@ pub const EnergyVad = struct {
     pub fn checkBargeIn(self: *EnergyVad, pcm16_le: []const u8) bool {
         return self.checkBargeInVerdict(pcm16_le) == .confirm_cancel;
     }
+
+    /// Promote a confirmed mid-stream barge-in into active speech state so
+    /// subsequent `feedPcm16` calls emit `.pause_prefetch` and `.speech_stopped`
+    /// as soon as the interrupting user finishes speaking.
+    pub fn promoteBargeInToActiveSpeech(self: *EnergyVad, buffered_samples: u64, peak_rms: f32) void {
+        self.speaking = true;
+        self.speech_samples = @max(buffered_samples, self.msToSamples(self.cfg.min_speech_ms));
+        self.silence_samples = 0;
+        self.prefetch_fired = false;
+        self.utterance_peak_rms = @max(peak_rms, self.cfg.barge_in_rms);
+        self.barge_in_samples = 0;
+        self.barge_in_paused = false;
+        self.barge_in_quiet_samples = 0;
+    }
 };
 
 const CpuTensor = struct {
@@ -618,6 +632,28 @@ pub const VoiceActivityDetector = struct {
         if (self.silero) |*s| s.reset();
     }
 
+    pub fn sampleRate(self: *const VoiceActivityDetector) u32 {
+        return if (self.energy.cfg.sample_rate > 0) self.energy.cfg.sample_rate else 24000;
+    }
+
+    pub fn setSampleRate(self: *VoiceActivityDetector, sample_rate: u32) void {
+        self.energy.cfg.sample_rate = sample_rate;
+    }
+
+    pub fn setMinSilenceMs(self: *VoiceActivityDetector, ms: u32) void {
+        self.energy.cfg.min_silence_ms = ms;
+    }
+
+    pub fn clearBargeInState(self: *VoiceActivityDetector) void {
+        self.energy.barge_in_paused = false;
+        self.energy.barge_in_samples = 0;
+        self.energy.barge_in_quiet_samples = 0;
+    }
+
+    pub fn isPrefetchArmed(self: *const VoiceActivityDetector) bool {
+        return self.energy.prefetch_fired;
+    }
+
     pub fn feedPcm16(self: *VoiceActivityDetector, pcm16_le: []const u8) VadEvent {
         if (self.silero) |*s| {
             const rms = EnergyVad.computeRmsPcm16(pcm16_le);
@@ -708,6 +744,13 @@ pub const VoiceActivityDetector = struct {
     pub fn checkBargeIn(self: *VoiceActivityDetector, pcm16_le: []const u8) bool {
         return self.energy.checkBargeIn(pcm16_le);
     }
+
+    pub fn promoteBargeInToActiveSpeech(self: *VoiceActivityDetector, buffered_bytes: usize, peak_rms: f32) void {
+        self.energy.promoteBargeInToActiveSpeech(buffered_bytes / 2, peak_rms);
+        if (self.silero) |*s| {
+            s.pending_16k.clearRetainingCapacity();
+        }
+    }
 };
 
 test "EnergyVad hysteresis, pause_prefetch, -6 dB background rejection, and false barge-in recovery" {
@@ -744,6 +787,13 @@ test "EnergyVad hysteresis, pause_prefetch, -6 dB background rejection, and fals
     try std.testing.expectEqual(BargeInVerdict.pause, vad.checkBargeInVerdict(&loud));
     try std.testing.expectEqual(BargeInVerdict.none, vad.checkBargeInVerdict(&loud));
     try std.testing.expectEqual(BargeInVerdict.confirm_cancel, vad.checkBargeInVerdict(&loud));
+
+    // 4. Barge-in promotion into active speech must reliably emit pause_prefetch & speech_stopped.
+    vad.promoteBargeInToActiveSpeech(300, EnergyVad.computeRmsPcm16(&loud));
+    try std.testing.expect(vad.speaking);
+    try std.testing.expectEqual(VadEvent.none, vad.feedPcm16(&loud));
+    try std.testing.expectEqual(VadEvent.pause_prefetch, vad.feedPcm16(&silence));
+    try std.testing.expectEqual(VadEvent.speech_stopped, vad.feedPcm16(&silence));
 }
 
 test "resamplePcm16To16kF32 anti-aliases 24kHz and passes through 16kHz" {

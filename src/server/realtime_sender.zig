@@ -31,6 +31,8 @@ pub const RealtimeSender = struct {
     started: bool = false,
     stop: bool = false,
     in_flight: bool = false,
+    audio_paused: bool = false,
+    audio_pause_deadline_ns: i128 = 0,
     peer_failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, fd: std.posix.fd_t) !*RealtimeSender {
@@ -99,10 +101,31 @@ pub const RealtimeSender = struct {
         return purged;
     }
 
+    /// Pause or resume draining droppable (audio delta) frames without stalling
+    /// the GPU inference thread. Automatically expires after `max_pause_ms` so
+    /// tentative barge-in pauses never strand outbound audio.
+    pub fn setAudioPaused(self: *RealtimeSender, paused: bool, max_pause_ms: u64) void {
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.audio_paused = paused;
+        if (paused) {
+            const now_ns = std.Io.Timestamp.now(self.io, .real).toNanoseconds();
+            self.audio_pause_deadline_ns = now_ns + @as(i128, max_pause_ms) * std.time.ns_per_ms;
+        } else {
+            self.audio_pause_deadline_ns = 0;
+        }
+        _ = pthread.pthread_cond_broadcast(&self.cond);
+    }
+
     /// Wait until all currently queued frames have finished writing to the socket.
     pub fn flush(self: *RealtimeSender) void {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.audio_paused) {
+            self.audio_paused = false;
+            self.audio_pause_deadline_ns = 0;
+            _ = pthread.pthread_cond_broadcast(&self.cond);
+        }
         while ((self.queue.len() > 0 or self.in_flight) and !self.stop and !self.hasFailed()) {
             _ = pthread.pthread_cond_wait(&self.cond, &self.mu);
         }
@@ -143,15 +166,38 @@ pub const RealtimeSender = struct {
         const self: *RealtimeSender = @ptrCast(@alignCast(raw.?));
         while (true) {
             _ = pthread.pthread_mutex_lock(&self.mu);
-            while (self.queue.len() == 0 and !self.stop) {
-                _ = pthread.pthread_cond_wait(&self.cond, &self.mu);
-            }
-            const next = self.queue.pop();
-            const should_stop = self.stop and next == null;
-            if (next != null) {
-                self.in_flight = true;
-            } else {
-                _ = pthread.pthread_cond_broadcast(&self.cond);
+            var next: ?[]u8 = null;
+            var should_stop = false;
+            while (true) {
+                if (self.audio_paused and !self.stop) {
+                    const now_ns = std.Io.Timestamp.now(self.io, .real).toNanoseconds();
+                    if (now_ns >= self.audio_pause_deadline_ns) {
+                        self.audio_paused = false;
+                        self.audio_pause_deadline_ns = 0;
+                    }
+                }
+                const skip_audio = self.audio_paused and !self.stop;
+                next = self.queue.popNext(skip_audio);
+                if (next != null) {
+                    self.in_flight = true;
+                    break;
+                }
+                if (self.stop) {
+                    should_stop = true;
+                    _ = pthread.pthread_cond_broadcast(&self.cond);
+                    break;
+                }
+                if (skip_audio and self.queue.len() > 0) {
+                    const sec: i64 = @intCast(@divTrunc(self.audio_pause_deadline_ns, std.time.ns_per_s));
+                    const nsec: i64 = @intCast(@rem(self.audio_pause_deadline_ns, std.time.ns_per_s));
+                    var ts: pthread.struct_timespec = .{
+                        .tv_sec = @intCast(sec),
+                        .tv_nsec = @intCast(nsec),
+                    };
+                    _ = pthread.pthread_cond_timedwait(&self.cond, &self.mu, &ts);
+                } else {
+                    _ = pthread.pthread_cond_wait(&self.cond, &self.mu);
+                }
             }
             _ = pthread.pthread_mutex_unlock(&self.mu);
 
@@ -230,6 +276,28 @@ test "RealtimeSender drains queued frames over socketpair and flushes cleanly" {
             .frame => |*f| {
                 defer f.deinit(allocator);
                 try std.testing.expectEqualStrings("{\"type\":\"ctrl\"}", f.payload);
+            },
+            else => return error.UnexpectedFrame,
+        }
+        // Verify pause gate holds droppable audio while letting control frames pass immediately,
+        // and auto-resumes after deadline without stalling callers.
+        sender.setAudioPaused(true, 80);
+        try std.testing.expect(try sender.enqueueText("{\"type\":\"aud_paused\"}", true));
+        try std.testing.expect(try sender.enqueueText("{\"type\":\"ctrl_bypass\"}", false));
+        var r3 = try reader.readMessage(io, 1000);
+        switch (r3) {
+            .frame => |*f| {
+                defer f.deinit(allocator);
+                try std.testing.expectEqualStrings("{\"type\":\"ctrl_bypass\"}", f.payload);
+            },
+            else => return error.UnexpectedFrame,
+        }
+        // Auto-resume after 80 ms deadline delivers the paused audio frame.
+        var r4 = try reader.readMessage(io, 1000);
+        switch (r4) {
+            .frame => |*f| {
+                defer f.deinit(allocator);
+                try std.testing.expectEqualStrings("{\"type\":\"aud_paused\"}", f.payload);
             },
             else => return error.UnexpectedFrame,
         }

@@ -16,6 +16,7 @@ test {
     _ = @import("runtime_config.zig");
     _ = @import("cli_flags.zig");
     _ = @import("audio/vad.zig");
+    _ = @import("audio/aec.zig");
     _ = @import("audio/mel.zig");
     _ = @import("models/qwen3_omni/realtime_session.zig");
     _ = @import("metal_infer/metal_runtime.zig");

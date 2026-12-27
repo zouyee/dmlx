@@ -267,6 +267,9 @@ pub const Qwen3OmniRealtimeSession = struct {
     tool_call_token_id: u32 = 151657, // "<tool_call>"
     max_reply_tokens: usize = 512,
     max_audio_frames: usize = 1500,
+    temperature: f32 = 0.0,
+    top_p: f32 = 1.0,
+    top_k: usize = 50,
     cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     rng_state: std.Random.DefaultPrng,
 
@@ -306,6 +309,54 @@ pub const Qwen3OmniRealtimeSession = struct {
 
     pub fn kvLen(self: *const Qwen3OmniRealtimeSession) usize {
         return @intCast(@max(self.pos, 0));
+    }
+
+    pub fn setVoice(self: *Qwen3OmniRealtimeSession, voice: []const u8) void {
+        self.speaker_codec_id = resolveSpeakerCodecId(voice);
+    }
+
+    pub fn setSampling(self: *Qwen3OmniRealtimeSession, temperature: f32, top_p: f32, top_k: usize) void {
+        self.temperature = if (std.math.isFinite(temperature) and temperature > 0.0) temperature else 0.0;
+        self.top_p = if (std.math.isFinite(top_p)) std.math.clamp(top_p, 0.01, 1.0) else 1.0;
+        self.top_k = if (top_k > 0) @min(top_k, 256) else 50;
+    }
+
+    /// O(1) rollback of isolated Thinker KV to `target_pos` (clamped to current length).
+    /// Bumps `state_epoch` on all layers so downstream caches invalidate cleanly.
+    pub fn rollbackKv(self: *Qwen3OmniRealtimeSession, target_pos: usize) void {
+        const cur = self.kvLen();
+        if (target_pos >= cur) return;
+        self.pos = @intCast(target_pos);
+        for (&self.thinker_kv) |*k| k.state_epoch +%= 1;
+    }
+
+    /// Append tokens (e.g. `<|im_end|>\n` turn closure) directly to Thinker KV without
+    /// running the LM head (`compute_last_logits = false`).
+    pub fn appendTokens(self: *Qwen3OmniRealtimeSession, tokens: []const u32) !void {
+        if (tokens.len == 0) return;
+        const h_dim: usize = self.bridge.runner.cfg.thinker.hidden_size;
+        if (h_dim != 2048) return error.UnsupportedQwen3OmniShape;
+        const embeds = try self.allocator.alloc(u16, tokens.len * h_dim);
+        defer self.allocator.free(embeds);
+        for (tokens, 0..) |tid, i| {
+            self.bridge.runner.embedTokenBf16(tid, embeds[i * h_dim ..][0..2048]);
+        }
+        self.bridge.lock();
+        defer self.bridge.unlock();
+        _ = try self.bridge.runner.prefillRealtimeEmbeds(
+            &self.thinker_kv,
+            &self.pos,
+            self.rope_delta,
+            embeds,
+            null,
+            null,
+            &.{},
+            null,
+            null,
+            false,
+            null,
+            null,
+        );
     }
 
     fn ensureTalkerPrefixLocked(self: *Qwen3OmniRealtimeSession, talker: *talker_mod.TalkerNativeRunner) !void {
@@ -431,6 +482,8 @@ pub const Qwen3OmniRealtimeSession = struct {
     }
 
     /// Run a full streaming Thinker -> Talker -> Code2Wav turn over isolated Thinker KV.
+    /// Caller clears stale cancellation via `clearCancel()` when starting the turn
+    /// (before AudioTower/VisionTower) so mid-encode barge-in is never lost.
     pub fn runTurn(
         self: *Qwen3OmniRealtimeSession,
         prompt_ids: []const u32,
@@ -440,7 +493,19 @@ pub const Qwen3OmniRealtimeSession = struct {
         callbacks: generation.RealtimeTurnCallbacks,
     ) !generation.RealtimeTurnResult {
         if (prompt_ids.len == 0) return error.EmptyTokens;
-        self.clearCancel();
+
+        const pre_turn_pos = self.kvLen();
+        const pre_turn_rope_delta = self.rope_delta;
+
+        if (self.cancel.load(.acquire)) {
+            return .{
+                .text_tokens = try self.allocator.alloc(u32, 0),
+                .audio_frames = 0,
+                .cancelled = true,
+                .stopped_for_tool_call = false,
+                .prompt_end_kv_pos = pre_turn_pos,
+            };
+        }
 
         const cfg = self.bridge.runner.cfg;
         const h_dim: usize = cfg.thinker.hidden_size;
@@ -545,10 +610,17 @@ pub const Qwen3OmniRealtimeSession = struct {
             null;
         defer if (tapped_bf16) |tb| self.allocator.free(tb);
 
+        const use_sampling = self.temperature > 0.0;
+        const thinker_logits_bf16: ?[]u16 = if (use_sampling)
+            try self.allocator.alloc(u16, cfg.thinker.vocab_size)
+        else
+            null;
+        defer if (thinker_logits_bf16) |lb| self.allocator.free(lb);
+
         var next_tok = blk: {
             self.bridge.lock();
             defer self.bridge.unlock();
-            break :blk try self.bridge.runner.prefillRealtimeEmbeds(
+            const prefill_tok = self.bridge.runner.prefillRealtimeEmbeds(
                 &self.thinker_kv,
                 &self.pos,
                 self.rope_delta,
@@ -558,16 +630,42 @@ pub const Qwen3OmniRealtimeSession = struct {
                 ds_spans[0..n_ds_spans],
                 if (enable_voice_out) cfg.talker.accept_hidden_layer else null,
                 tapped_bf16,
-            );
+                true,
+                thinker_logits_bf16,
+                &self.cancel,
+            ) catch |err| {
+                if (err == error.Cancelled) {
+                    self.rope_delta = pre_turn_rope_delta;
+                    return .{
+                        .text_tokens = try self.allocator.alloc(u32, 0),
+                        .audio_frames = 0,
+                        .cancelled = true,
+                        .stopped_for_tool_call = false,
+                        .prompt_end_kv_pos = pre_turn_pos,
+                    };
+                }
+                return err;
+            };
+            break :blk prefill_tok;
         };
+        if (use_sampling) {
+            next_tok = try sampleBf16Logits(
+                thinker_logits_bf16.?,
+                self.temperature,
+                self.top_p,
+                self.top_k,
+                self.rng_state.random(),
+            );
+        }
         self.rope_delta += delta_add;
+        const prompt_end_kv_pos = self.kvLen();
 
         // 4. Prepare Talker + Code2Wav streaming state if voice output is requested.
         var talker_ptr: ?*talker_mod.TalkerNativeRunner = null;
         var speech_stream: ?code2wav_mod.NativeSpeechStream = null;
         defer if (speech_stream) |*ss| ss.deinit();
 
-        if (enable_voice_out) {
+        if (enable_voice_out and !self.cancel.load(.acquire)) {
             self.bridge.lock();
             defer self.bridge.unlock();
             const tv = try self.bridge.towers.ensureTalkerAndVocoder(self.allocator, self.bridge.runner, self.bridge.model_path);
@@ -596,8 +694,10 @@ pub const Qwen3OmniRealtimeSession = struct {
 
         var out_tokens: std.ArrayListUnmanaged(u32) = .empty;
         errdefer out_tokens.deinit(self.allocator);
+        var frame_text_tokens: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer frame_text_tokens.deinit(self.allocator);
 
-        var talker_active = enable_voice_out;
+        var talker_active = enable_voice_out and talker_ptr != null;
         var talker_prefilled = false;
         var talker_eos_fed = false;
         var talker_prev_hidden: [1024]u16 = undefined;
@@ -606,16 +706,27 @@ pub const Qwen3OmniRealtimeSession = struct {
         var stopped_for_tool_call = false;
         var thinker_done = false;
         var need_thinker_step = false;
+        const turn_close_tokens = [_]u32{ cfg.im_end_token_id, 198 };
 
         // 5. Synchronous streaming Thinker + Talker + Code2Wav loop.
         while (!thinker_done or (talker_active and audio_frames < self.max_audio_frames)) {
             if (callbacks.on_poll) |poll_cb| poll_cb(callbacks.ctx);
             if (self.cancel.load(.acquire)) {
+                const spoken_tokens = if (enable_voice_out) pending_text_idx else out_tokens.items.len;
+                const in_kv = self.kvLen() -| prompt_end_kv_pos;
+                const kept_tokens = @min(spoken_tokens, in_kv);
+                self.rollbackKv(prompt_end_kv_pos + kept_tokens);
+                self.appendTokens(&turn_close_tokens) catch |err| {
+                    std.log.warn("[qwen3_omni] close interrupted turn failed: {}", .{err});
+                };
                 return .{
                     .text_tokens = try out_tokens.toOwnedSlice(self.allocator),
                     .audio_frames = audio_frames,
                     .cancelled = true,
                     .stopped_for_tool_call = stopped_for_tool_call,
+                    .prompt_end_kv_pos = prompt_end_kv_pos,
+                    .spoken_text_tokens = kept_tokens,
+                    .frame_text_tokens = try frame_text_tokens.toOwnedSlice(self.allocator),
                 };
             }
 
@@ -639,7 +750,7 @@ pub const Qwen3OmniRealtimeSession = struct {
             }
 
             // Step Talker once at least 1 spoken text token is queued (or Thinker finished).
-            if (talker_active and (pending_text_idx < pending_text_tokens.items.len or thinker_done)) {
+            if (talker_active and !self.cancel.load(.acquire) and (pending_text_idx < pending_text_tokens.items.len or thinker_done)) {
                 const tk = talker_ptr.?;
                 const ss = &speech_stream.?;
                 const logits_bf = talker_logits_bf16.?;
@@ -674,6 +785,8 @@ pub const Qwen3OmniRealtimeSession = struct {
                         try tk.projectText(&first_tok_emb, &first_tok_proj);
                     }
 
+                    if (self.cancel.load(.acquire)) continue;
+
                     const asst_dst = prefill_buf[keep_rows * 1024 ..];
                     @memcpy(asst_dst[0 .. 8 * 1024], &self.talker_asst_prefix_8);
                     addBf16Vec1024(&first_tok_proj, &self.talker_codec_bos_bf16, asst_dst[8 * 1024 ..][0..1024]);
@@ -698,8 +811,10 @@ pub const Qwen3OmniRealtimeSession = struct {
                         continue;
                     }
                     try c0_history.append(self.allocator, c0);
+                    if (self.cancel.load(.acquire)) continue;
                     try self.predictAndEmitAudio(tk, ss, c0, &talker_prev_hidden, &talker_sum_embed, callbacks);
                     audio_frames += 1;
+                    try frame_text_tokens.append(self.allocator, @intCast(pending_text_idx));
                 } else {
                     var feed_tok: ?u32 = null;
                     var feed_eos = false;
@@ -745,26 +860,40 @@ pub const Qwen3OmniRealtimeSession = struct {
                         continue;
                     }
                     try c0_history.append(self.allocator, c0);
+                    if (self.cancel.load(.acquire)) continue;
                     try self.predictAndEmitAudio(tk, ss, c0, &talker_prev_hidden, &talker_sum_embed, callbacks);
                     audio_frames += 1;
+                    try frame_text_tokens.append(self.allocator, @intCast(pending_text_idx));
                 }
             }
 
-            if (!thinker_done and need_thinker_step) {
-                self.bridge.lock();
-                defer self.bridge.unlock();
-                next_tok = try self.bridge.runner.decodeRealtimeStepBf16(
-                    &self.thinker_kv,
-                    &self.pos,
-                    self.rope_delta,
-                    next_tok,
-                );
+            if (!thinker_done and need_thinker_step and !self.cancel.load(.acquire)) {
+                {
+                    self.bridge.lock();
+                    defer self.bridge.unlock();
+                    next_tok = try self.bridge.runner.decodeRealtimeStepBf16(
+                        &self.thinker_kv,
+                        &self.pos,
+                        self.rope_delta,
+                        next_tok,
+                        thinker_logits_bf16,
+                    );
+                }
+                if (use_sampling) {
+                    next_tok = try sampleBf16Logits(
+                        thinker_logits_bf16.?,
+                        self.temperature,
+                        self.top_p,
+                        self.top_k,
+                        self.rng_state.random(),
+                    );
+                }
                 need_thinker_step = false;
             }
         }
 
         // 6. Flush remaining buffered audio frames on normal turn completion.
-        if (enable_voice_out and !stopped_for_tool_call) {
+        if (enable_voice_out and !stopped_for_tool_call and !self.cancel.load(.acquire)) {
             if (speech_stream) |*ss| {
                 const tail_pcm = blk: {
                     self.bridge.lock();
@@ -778,11 +907,22 @@ pub const Qwen3OmniRealtimeSession = struct {
             }
         }
 
+        // Close the assistant turn cleanly with `<|im_end|>\n` so the next turn's
+        // `<|im_start|>user\n` aligns strictly with Qwen3-Omni's chat template.
+        self.appendTokens(&turn_close_tokens) catch |err| {
+            std.log.warn("[qwen3_omni] close completed turn failed: {}", .{err});
+        };
+
+        const final_tokens = try out_tokens.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(final_tokens);
         return .{
-            .text_tokens = try out_tokens.toOwnedSlice(self.allocator),
+            .text_tokens = final_tokens,
             .audio_frames = audio_frames,
             .cancelled = false,
             .stopped_for_tool_call = stopped_for_tool_call,
+            .prompt_end_kv_pos = prompt_end_kv_pos,
+            .spoken_text_tokens = final_tokens.len,
+            .frame_text_tokens = try frame_text_tokens.toOwnedSlice(self.allocator),
         };
     }
 
@@ -897,6 +1037,130 @@ fn f32SliceToBf16(allocator: std.mem.Allocator, src: []const f32) ![]u16 {
     const out = try allocator.alloc(u16, src.len);
     for (src, out) |s, *d| d.* = f32ToBf16(s);
     return out;
+}
+
+/// Map Qwen3-Omni native speaker names and OpenAI Realtime voice aliases to Talker codec IDs
+/// (`spk_id` from Qwen3-Omni config.json: chelsie=2301, ethan=2302, aiden=2303).
+pub fn resolveSpeakerCodecId(voice: []const u8) u32 {
+    if (std.ascii.eqlIgnoreCase(voice, "ethan") or
+        std.ascii.eqlIgnoreCase(voice, "echo") or
+        std.ascii.eqlIgnoreCase(voice, "onyx") or
+        std.ascii.eqlIgnoreCase(voice, "verse"))
+    {
+        return 2302;
+    }
+    if (std.ascii.eqlIgnoreCase(voice, "aiden") or
+        std.ascii.eqlIgnoreCase(voice, "ash") or
+        std.ascii.eqlIgnoreCase(voice, "ballad") or
+        std.ascii.eqlIgnoreCase(voice, "sage"))
+    {
+        return 2303;
+    }
+    return 2301;
+}
+
+/// Zero-allocation top-K / nucleus top-P categorical sampler over BF16 Thinker logits.
+/// Uses a stack-backed binary min-heap (`k <= 256`) for O(V log k) worst-case selection
+/// with O(1) rejection of non-top-K vocabulary entries.
+pub fn sampleBf16Logits(
+    logits_bf16: []const u16,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    rand: std.Random,
+) !u32 {
+    if (logits_bf16.len == 0) return error.EmptyLogits;
+    const Entry = struct { id: u32, val: f32 };
+    const k = @min(@max(top_k, 1), @min(logits_bf16.len, 256));
+    var top_buf: [256]Entry = undefined;
+    const top = top_buf[0..k];
+    for (top) |*e| e.* = .{ .id = 0, .val = -std.math.inf(f32) };
+
+    for (logits_bf16, 0..) |b, i| {
+        const v = bf16ToF32(b);
+        if (!std.math.isFinite(v) or v <= top[0].val) continue;
+        // Replace min-heap root and sift down in O(log k).
+        top[0] = .{ .id = @intCast(i), .val = v };
+        var pos: usize = 0;
+        while (true) {
+            const left = pos * 2 + 1;
+            if (left >= k) break;
+            const right = left + 1;
+            const smallest = if (right < k and top[right].val < top[left].val) right else left;
+            if (top[pos].val <= top[smallest].val) break;
+            const tmp = top[pos];
+            top[pos] = top[smallest];
+            top[smallest] = tmp;
+            pos = smallest;
+        }
+    }
+
+    // Sort top-K descending (k <= 256).
+    std.mem.sort(Entry, top, {}, struct {
+        fn cmp(_: void, a: Entry, b: Entry) bool {
+            return a.val > b.val;
+        }
+    }.cmp);
+
+    if (temperature <= 0.0 or !std.math.isFinite(top[0].val)) return top[0].id;
+    const inv_t = 1.0 / temperature;
+    const max_v = top[0].val;
+
+    var probs_buf: [256]f32 = undefined;
+    const probs = probs_buf[0..k];
+    var sum_exp: f32 = 0.0;
+    var valid_n: usize = 0;
+    for (top, 0..) |e, i| {
+        if (!std.math.isFinite(e.val)) break;
+        const p = @exp((e.val - max_v) * inv_t);
+        probs[i] = p;
+        sum_exp += p;
+        valid_n = i + 1;
+    }
+    if (valid_n == 0 or sum_exp <= 0.0) return top[0].id;
+
+    // Apply nucleus top-P cutoff over sorted probabilities.
+    const clamped_p = std.math.clamp(top_p, 0.01, 1.0);
+    var keep_n: usize = 1;
+    var cum: f32 = probs[0] / sum_exp;
+    while (keep_n < valid_n and cum < clamped_p) : (keep_n += 1) {
+        cum += probs[keep_n] / sum_exp;
+    }
+
+    var kept_sum: f32 = 0.0;
+    for (probs[0..keep_n]) |p| kept_sum += p;
+    var r = rand.float(f32) * kept_sum;
+    for (0..keep_n) |i| {
+        r -= probs[i];
+        if (r <= 0.0) return top[i].id;
+    }
+    return top[keep_n - 1].id;
+}
+
+test "resolveSpeakerCodecId maps Qwen3-Omni speakers and OpenAI aliases" {
+    try std.testing.expectEqual(@as(u32, 2301), resolveSpeakerCodecId("chelsie"));
+    try std.testing.expectEqual(@as(u32, 2301), resolveSpeakerCodecId("alloy"));
+    try std.testing.expectEqual(@as(u32, 2302), resolveSpeakerCodecId("ethan"));
+    try std.testing.expectEqual(@as(u32, 2302), resolveSpeakerCodecId("Echo"));
+    try std.testing.expectEqual(@as(u32, 2303), resolveSpeakerCodecId("aiden"));
+    try std.testing.expectEqual(@as(u32, 2303), resolveSpeakerCodecId("ash"));
+}
+
+test "sampleBf16Logits respects top-k and nucleus top-p" {
+    var logits = [_]u16{f32ToBf16(-10.0)} ** 32;
+    logits[7] = f32ToBf16(5.0);
+    logits[19] = f32ToBf16(4.8);
+    var rng = std.Random.DefaultPrng.init(42);
+
+    var saw_7 = false;
+    var saw_19 = false;
+    for (0..40) |_| {
+        const tok = try sampleBf16Logits(&logits, 0.9, 0.95, 2, rng.random());
+        try std.testing.expect(tok == 7 or tok == 19);
+        if (tok == 7) saw_7 = true;
+        if (tok == 19) saw_19 = true;
+    }
+    try std.testing.expect(saw_7 and saw_19);
 }
 
 test "talker user row budget keeps prefix plus full reply inside talker KV" {

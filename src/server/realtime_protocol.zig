@@ -62,6 +62,13 @@ pub const OutSink = union(enum) {
         };
     }
 
+    pub fn setAudioPaused(self: OutSink, paused: bool, max_pause_ms: u64) void {
+        switch (self) {
+            .direct => {},
+            .queued => |s| s.setAudioPaused(paused, max_pause_ms),
+        }
+    }
+
     pub fn hasFailed(self: OutSink) bool {
         return switch (self) {
             .direct => false,
@@ -86,6 +93,7 @@ pub const SessionUpdate = struct {
     vad_create_response: ?bool = null,
     vad_interrupt_response: ?bool = null,
     input_sample_rate: ?u32 = null,
+    echo_cancellation: ?bool = null,
 
     pub fn deinit(self: *SessionUpdate, allocator: std.mem.Allocator) void {
         if (self.instructions) |s| allocator.free(s);
@@ -115,6 +123,16 @@ pub const ResponseCreateOverrides = struct {
     }
 };
 
+pub const ItemTruncate = struct {
+    item_id: []u8,
+    content_index: u32 = 0,
+    audio_end_ms: u32 = 0,
+
+    pub fn deinit(self: *ItemTruncate, allocator: std.mem.Allocator) void {
+        allocator.free(self.item_id);
+    }
+};
+
 pub const ClientEvent = union(enum) {
     would_block,
     pong,
@@ -123,6 +141,7 @@ pub const ClientEvent = union(enum) {
     session_reset,
     item_create: ItemCreate,
     item_delete,
+    item_truncate: ItemTruncate,
     input_audio_append: []u8,
     input_audio_commit,
     input_audio_clear,
@@ -134,6 +153,7 @@ pub const ClientEvent = union(enum) {
         switch (self.*) {
             .session_update => |*u| u.deinit(allocator),
             .item_create => |*it| it.deinit(allocator),
+            .item_truncate => |*tr| tr.deinit(allocator),
             .input_audio_append => |buf| allocator.free(buf),
             .response_create => |*rc| rc.deinit(allocator),
             else => {},
@@ -146,6 +166,7 @@ pub const SessionSnapshot = struct {
     has_vision: bool,
     has_incremental: bool,
     audio_output: bool = false,
+    echo_cancellation: bool = true,
     voice: []const u8 = "alloy",
     context_budget: usize,
     max_output_tokens: usize,
@@ -158,6 +179,8 @@ pub const ResponseDoneMetrics = struct {
     incremental: bool,
     compacted: bool,
     vision_cached: bool,
+    audio_prefetch_hit: bool = false,
+    kv_len: usize = 0,
     input_tokens: usize,
     output_tokens: usize,
     session_tokens: usize,
@@ -222,6 +245,12 @@ pub fn pollClientEvent(
                     return .closed;
                 },
                 .text => return parseClientJson(allocator, frame.payload),
+                .binary => {
+                    // Zero-copy raw PCM16 binary ingress fast-path (avoids JSON + base64 overhead).
+                    const owned = frame.payload;
+                    frame.payload = &.{};
+                    return .{ .input_audio_append = owned };
+                },
                 else => return .would_block,
             }
         },
@@ -253,6 +282,12 @@ pub fn parseClientJson(allocator: std.mem.Allocator, payload: []const u8) Client
         return .{ .item_create = item };
     }
     if (std.mem.eql(u8, ev_type, "conversation.item.delete")) return .item_delete;
+    if (std.mem.eql(u8, ev_type, "conversation.item.truncate")) {
+        const tr = parseItemTruncate(allocator, root_obj) catch {
+            return .{ .invalid = .{ .code = "invalid_truncate", .message = "Invalid conversation.item.truncate payload" } };
+        };
+        return .{ .item_truncate = tr };
+    }
     if (std.mem.eql(u8, ev_type, "input_image.append")) {
         const item = parseImageAppend(allocator, root_obj) catch {
             return .{ .invalid = .{ .code = "invalid_image", .message = "Invalid input_image.append payload" } };
@@ -284,6 +319,24 @@ fn parseImageAppend(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) 
     const img_str = raw orelse return error.MissingImage;
     const decoded = try decodeBase64Image(allocator, img_str);
     return .{ .image_bytes = decoded };
+}
+
+fn parseItemTruncate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !ItemTruncate {
+    const id_v = root_obj.get("item_id") orelse return error.MissingItemId;
+    if (id_v != .string or id_v.string.len == 0) return error.InvalidItemId;
+    const content_index: u32 = if (root_obj.get("content_index")) |cv|
+        (if (cv == .integer and cv.integer >= 0) @intCast(@min(cv.integer, std.math.maxInt(u32))) else 0)
+    else
+        0;
+    const audio_end_ms: u32 = if (root_obj.get("audio_end_ms")) |av|
+        (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, std.math.maxInt(u32))) else return error.InvalidAudioEndMs)
+    else
+        return error.MissingAudioEndMs;
+    return .{
+        .item_id = try allocator.dupe(u8, id_v.string),
+        .content_index = content_index,
+        .audio_end_ms = audio_end_ms,
+    };
 }
 
 fn parseResponseOverrides(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !ResponseCreateOverrides {
@@ -385,6 +438,20 @@ fn parseSessionUpdate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap
     } else if (obj.get("input_audio_format")) |v| {
         if (v == .string and std.mem.eql(u8, v.string, "pcm16_16k")) {
             out.input_sample_rate = 16000;
+        }
+    }
+
+    if (obj.get("echo_cancellation")) |ec| {
+        if (ec == .bool) out.echo_cancellation = ec.bool;
+    } else if (obj.get("audio")) |av| {
+        if (av == .object) {
+            if (av.object.get("input")) |iv| {
+                if (iv == .object) {
+                    if (iv.object.get("echo_cancellation")) |ec| {
+                        if (ec == .bool) out.echo_cancellation = ec.bool;
+                    }
+                }
+            }
         }
     }
 
@@ -547,7 +614,7 @@ pub fn writeError(sink: OutSink, allocator: std.mem.Allocator, code: []const u8,
     };
 }
 
-pub fn writeSessionEvent(sink: OutSink, allocator: std.mem.Allocator, snap: SessionSnapshot, event_type: []const u8) !void {
+pub fn formatSessionEventAlloc(allocator: std.mem.Allocator, snap: SessionSnapshot, event_type: []const u8) ![]u8 {
     var esc_model = std.ArrayList(u8).empty;
     defer esc_model.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc_model, allocator, snap.model_name);
@@ -555,11 +622,15 @@ pub fn writeSessionEvent(sink: OutSink, allocator: std.mem.Allocator, snap: Sess
     defer esc_voice.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc_voice, allocator, snap.voice);
     const mods_json: []const u8 = if (snap.audio_output) "[\"text\",\"audio\"]" else "[\"text\"]";
-    const payload = try std.fmt.allocPrint(
+    return std.fmt.allocPrint(
         allocator,
-        "{{\"type\":\"{s}\",\"session\":{{\"model\":\"{s}\",\"modalities\":{s},\"voice\":\"{s}\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"vision\":{},\"incremental_session\":{},\"context_budget\":{d},\"max_response_output_tokens\":{d},\"temperature\":{d:.3}}}}}",
-        .{ event_type, esc_model.items, mods_json, esc_voice.items, snap.has_vision, snap.has_incremental, snap.context_budget, snap.max_output_tokens, snap.temperature },
+        "{{\"type\":\"{s}\",\"session\":{{\"model\":\"{s}\",\"modalities\":{s},\"voice\":\"{s}\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"echo_cancellation\":{},\"vision\":{},\"incremental_session\":{},\"context_budget\":{d},\"max_response_output_tokens\":{d},\"temperature\":{d:.3}}}}}",
+        .{ event_type, esc_model.items, mods_json, esc_voice.items, snap.echo_cancellation, snap.has_vision, snap.has_incremental, snap.context_budget, snap.max_output_tokens, snap.temperature },
     );
+}
+
+pub fn writeSessionEvent(sink: OutSink, allocator: std.mem.Allocator, snap: SessionSnapshot, event_type: []const u8) !void {
+    const payload = try formatSessionEventAlloc(allocator, snap, event_type);
     defer allocator.free(payload);
     try sink.sendText(payload, false);
 }
@@ -567,8 +638,8 @@ pub fn writeSessionEvent(sink: OutSink, allocator: std.mem.Allocator, snap: Sess
 pub fn writeResponseCreated(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, incremental: bool, compacted: bool) !void {
     const payload = try std.fmt.allocPrint(
         allocator,
-        "{{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{d}\",\"status\":\"in_progress\",\"incremental\":{},\"compacted\":{}}}}}",
-        .{ resp_id, incremental, compacted },
+        "{{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"status\":\"in_progress\",\"incremental\":{},\"compacted\":{}}}}}",
+        .{ resp_id, resp_id, incremental, compacted },
     );
     defer allocator.free(payload);
     try sink.sendText(payload, false);
@@ -580,8 +651,8 @@ pub fn writeTextDelta(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64,
     try utils_mod.jsonEscapeInto(&esc, allocator, text);
     const payload = try std.fmt.allocPrint(
         allocator,
-        "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"delta\":\"{s}\"}}",
-        .{ resp_id, esc.items },
+        "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"{s}\"}}",
+        .{ resp_id, resp_id, esc.items },
     );
     defer allocator.free(payload);
     try sink.sendText(payload, false);
@@ -591,8 +662,8 @@ pub fn writeResponseDone(sink: OutSink, allocator: std.mem.Allocator, m: Respons
     const status_str = if (m.cancelled) "cancelled" else "completed";
     const payload = try std.fmt.allocPrint(
         allocator,
-        "{{\"type\":\"response.done\",\"response\":{{\"id\":\"resp_{d}\",\"status\":\"{s}\",\"incremental\":{},\"compacted\":{},\"vision_cached\":{},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"session_tokens\":{d}}},\"timing\":{{\"vision_ms\":{d:.1},\"ttft_ms\":{d:.1},\"decode_ms\":{d:.1},\"total_ms\":{d:.1},\"tok_s\":{d:.1}}}}}}}",
-        .{ m.resp_id, status_str, m.incremental, m.compacted, m.vision_cached, m.input_tokens, m.output_tokens, m.session_tokens, m.vision_ms, m.ttft_ms, m.decode_ms, m.total_ms, m.tok_s },
+        "{{\"type\":\"response.done\",\"response\":{{\"id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"status\":\"{s}\",\"incremental\":{},\"compacted\":{},\"vision_cached\":{},\"audio_prefetch_hit\":{},\"kv_len\":{d},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"session_tokens\":{d}}},\"timing\":{{\"vision_ms\":{d:.1},\"ttft_ms\":{d:.1},\"decode_ms\":{d:.1},\"total_ms\":{d:.1},\"tok_s\":{d:.1}}}}}}}",
+        .{ m.resp_id, m.resp_id, status_str, m.incremental, m.compacted, m.vision_cached, m.audio_prefetch_hit, m.kv_len, m.input_tokens, m.output_tokens, m.session_tokens, m.vision_ms, m.ttft_ms, m.decode_ms, m.total_ms, m.tok_s },
     );
     defer allocator.free(payload);
     try sink.sendText(payload, false);
@@ -600,6 +671,36 @@ pub fn writeResponseDone(sink: OutSink, allocator: std.mem.Allocator, m: Respons
 
 pub fn writeCancelledAck(sink: OutSink) !void {
     try sink.sendText("{\"type\":\"response.cancelled\"}", false);
+}
+
+pub fn writeOutputAudioBufferCleared(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64) !void {
+    const payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"type\":\"output_audio_buffer.cleared\",\"response_id\":\"resp_{d}\"}}",
+        .{resp_id},
+    );
+    defer allocator.free(payload);
+    try sink.sendText(payload, false);
+}
+
+pub fn writeItemTruncated(
+    sink: OutSink,
+    allocator: std.mem.Allocator,
+    item_id: []const u8,
+    content_index: u32,
+    audio_end_ms: u32,
+    kv_len: usize,
+) !void {
+    var esc = std.ArrayList(u8).empty;
+    defer esc.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&esc, allocator, item_id);
+    const payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"type\":\"conversation.item.truncated\",\"item_id\":\"{s}\",\"content_index\":{d},\"audio_end_ms\":{d},\"kv_len\":{d}}}",
+        .{ esc.items, content_index, audio_end_ms, kv_len },
+    );
+    defer allocator.free(payload);
+    try sink.sendText(payload, false);
 }
 
 pub fn writeResponseFailed(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, code: []const u8) !void {
@@ -702,8 +803,8 @@ pub fn writeAudioDelta(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64
     _ = std.base64.standard.Encoder.encode(b64, pcm_chunk);
     const payload = try std.fmt.allocPrint(
         allocator,
-        "{{\"type\":\"response.audio.delta\",\"response_id\":\"resp_{d}\",\"delta\":\"{s}\"}}",
-        .{ resp_id, b64 },
+        "{{\"type\":\"response.audio.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"{s}\"}}",
+        .{ resp_id, resp_id, b64 },
     );
     defer allocator.free(payload);
     // Audio deltas are droppable under backpressure so slow peers never stall Metal decode.
@@ -794,4 +895,15 @@ test "decodeBase64Image and parseClientJson handle data URLs and events" {
     defer asst.deinit(allocator);
     try std.testing.expect(asst == .item_create);
     try std.testing.expectEqualStrings("Done.", asst.item_create.text.?);
+
+    var tr = parseClientJson(allocator, "{\"type\":\"conversation.item.truncate\",\"item_id\":\"item_asst_3\",\"content_index\":0,\"audio_end_ms\":640}");
+    defer tr.deinit(allocator);
+    try std.testing.expect(tr == .item_truncate);
+    try std.testing.expectEqualStrings("item_asst_3", tr.item_truncate.item_id);
+    try std.testing.expectEqual(@as(u32, 640), tr.item_truncate.audio_end_ms);
+
+    var ec = parseClientJson(allocator, "{\"type\":\"session.update\",\"session\":{\"audio\":{\"input\":{\"echo_cancellation\":false}}}}");
+    defer ec.deinit(allocator);
+    try std.testing.expect(ec == .session_update);
+    try std.testing.expectEqual(@as(?bool, false), ec.session_update.echo_cancellation);
 }

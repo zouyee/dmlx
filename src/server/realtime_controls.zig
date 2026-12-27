@@ -322,6 +322,32 @@ pub const BoundedFrameQueue = struct {
         return f.payload;
     }
 
+    /// Pop the next eligible frame. When `skip_droppable` is true (tentative
+    /// barge-in audio pause), control frames bypass paused audio frames in FIFO
+    /// order while audio deltas remain queued for instant resume or purge.
+    pub fn popNext(self: *BoundedFrameQueue, skip_droppable: bool) ?[]u8 {
+        if (!skip_droppable) return self.pop();
+        if (self.count == 0) return null;
+        const cap = self.buf.len;
+        for (0..self.count) |offset| {
+            const slot = (self.head + offset) % cap;
+            if (!self.buf[slot].droppable) {
+                const payload = self.buf[slot].payload;
+                self.total_bytes -= payload.len;
+                var i: usize = offset;
+                while (i + 1 < self.count) : (i += 1) {
+                    const dst = (self.head + i) % cap;
+                    const src = (self.head + i + 1) % cap;
+                    self.buf[dst] = self.buf[src];
+                }
+                self.count -= 1;
+                if (self.count == 0) self.head = 0;
+                return payload;
+            }
+        }
+        return null;
+    }
+
     /// Immediately evict all queued droppable (audio delta) frames while preserving
     /// non-droppable control/tool frames in FIFO order. Used on confirmed barge-in
     /// so stale audio stops draining within a single frame instead of seconds.
@@ -464,4 +490,26 @@ test "realtime_controls: 7 SGLive safety & protocol regression cases" {
         _ = try q3.push("c", false);
     }
     try std.testing.expectError(error.QueueOverflow, q3.push("c", false));
+
+    // 10. popNext(true) bypasses paused droppable audio frames while preserving FIFO order.
+    var q4 = BoundedFrameQueue.init(allocator, 8, 256);
+    defer q4.deinit();
+    try std.testing.expect(try q4.push("aud1", true));
+    try std.testing.expect(try q4.push("ctrl1", false));
+    try std.testing.expect(try q4.push("aud2", true));
+    try std.testing.expect(try q4.push("ctrl2", false));
+    const c1 = q4.popNext(true).?;
+    defer allocator.free(c1);
+    try std.testing.expectEqualStrings("ctrl1", c1);
+    const c2 = q4.popNext(true).?;
+    defer allocator.free(c2);
+    try std.testing.expectEqualStrings("ctrl2", c2);
+    try std.testing.expect(q4.popNext(true) == null);
+    const a1 = q4.popNext(false).?;
+    defer allocator.free(a1);
+    try std.testing.expectEqualStrings("aud1", a1);
+    const a2 = q4.popNext(false).?;
+    defer allocator.free(a2);
+    try std.testing.expectEqualStrings("aud2", a2);
+    try std.testing.expectEqual(@as(usize, 0), q4.len());
 }

@@ -50,9 +50,16 @@ pub const RealtimeTurnResult = struct {
     audio_frames: usize,
     cancelled: bool,
     stopped_for_tool_call: bool,
+    /// Thinker KV position immediately after prompt prefill (start of assistant reply).
+    prompt_end_kv_pos: usize = 0,
+    /// Number of assistant reply tokens retained in KV after barge-in or completion.
+    spoken_text_tokens: usize = 0,
+    /// Per-audio-frame (80 ms @ 12.5 Hz) cumulative spoken text token count for `conversation.item.truncate`.
+    frame_text_tokens: []u32 = &.{},
 
     pub fn deinit(self: *RealtimeTurnResult, allocator: std.mem.Allocator) void {
         allocator.free(self.text_tokens);
+        if (self.frame_text_tokens.len > 0) allocator.free(self.frame_text_tokens);
     }
 };
 
@@ -67,13 +74,20 @@ pub const RealtimeOps = struct {
     audio_start_token_id: u32 = 151647,
     audio_token_id: u32 = 151646,
     audio_end_token_id: u32 = 151648,
+    im_end_token_id: u32 = 151645,
+    newline_token_id: u32 = 198,
     preloadMultimodal: ?*const fn (model_ptr: *anyopaque) void = null,
     createSession: *const fn (model_ptr: *anyopaque, allocator: std.mem.Allocator, seed: u64) anyerror!RealtimeSessionHandle,
     destroySession: *const fn (sess: RealtimeSessionHandle, allocator: std.mem.Allocator) void,
     resetConversation: *const fn (sess: RealtimeSessionHandle) void,
     requestCancel: *const fn (sess: RealtimeSessionHandle) void,
+    clearCancel: ?*const fn (sess: RealtimeSessionHandle) void = null,
     kvLen: *const fn (sess: RealtimeSessionHandle) usize,
     setMaxReplyTokens: *const fn (sess: RealtimeSessionHandle, max_tokens: usize) void,
+    setVoice: ?*const fn (sess: RealtimeSessionHandle, voice: []const u8) void = null,
+    setSampling: ?*const fn (sess: RealtimeSessionHandle, temperature: f32, top_p: f32, top_k: usize) void = null,
+    rollbackKv: ?*const fn (sess: RealtimeSessionHandle, target_pos: usize) void = null,
+    appendTokens: ?*const fn (sess: RealtimeSessionHandle, tokens: []const u32) anyerror!void = null,
     encodeImageBytes: *const fn (sess: RealtimeSessionHandle, allocator: std.mem.Allocator, bytes: []const u8, max_pixels: i64) anyerror!RealtimeImageHandle,
     cloneImage: *const fn (img: RealtimeImageHandle, allocator: std.mem.Allocator) anyerror!RealtimeImageHandle,
     imageNumTokens: *const fn (img: RealtimeImageHandle) usize,

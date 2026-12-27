@@ -98,6 +98,11 @@ fn rtRequestCancel(sess_handle: generation.RealtimeSessionHandle) void {
     sess.requestCancel();
 }
 
+fn rtClearCancel(sess_handle: generation.RealtimeSessionHandle) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.clearCancel();
+}
+
 fn rtKvLen(sess_handle: generation.RealtimeSessionHandle) usize {
     const sess: *const realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
     return sess.kvLen();
@@ -106,6 +111,26 @@ fn rtKvLen(sess_handle: generation.RealtimeSessionHandle) usize {
 fn rtSetMaxReplyTokens(sess_handle: generation.RealtimeSessionHandle, max_tokens: usize) void {
     const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
     sess.max_reply_tokens = max_tokens;
+}
+
+fn rtSetVoice(sess_handle: generation.RealtimeSessionHandle, voice: []const u8) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.setVoice(voice);
+}
+
+fn rtSetSampling(sess_handle: generation.RealtimeSessionHandle, temperature: f32, top_p: f32, top_k: usize) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.setSampling(temperature, top_p, top_k);
+}
+
+fn rtRollbackKv(sess_handle: generation.RealtimeSessionHandle, target_pos: usize) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.rollbackKv(target_pos);
+}
+
+fn rtAppendTokens(sess_handle: generation.RealtimeSessionHandle, tokens: []const u32) anyerror!void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    try sess.appendTokens(tokens);
 }
 
 fn rtEncodeImageBytes(
@@ -177,13 +202,20 @@ pub fn buildRealtimeOps(cfg: config_mod.Qwen3OmniConfig) generation.RealtimeOps 
         .audio_start_token_id = cfg.audio_start_token_id,
         .audio_token_id = cfg.audio_token_id,
         .audio_end_token_id = cfg.audio_end_token_id,
+        .im_end_token_id = cfg.im_end_token_id,
+        .newline_token_id = 198,
         .preloadMultimodal = &rtPreloadMultimodal,
         .createSession = &rtCreateSession,
         .destroySession = &rtDestroySession,
         .resetConversation = &rtResetConversation,
         .requestCancel = &rtRequestCancel,
+        .clearCancel = &rtClearCancel,
         .kvLen = &rtKvLen,
         .setMaxReplyTokens = &rtSetMaxReplyTokens,
+        .setVoice = &rtSetVoice,
+        .setSampling = &rtSetSampling,
+        .rollbackKv = &rtRollbackKv,
+        .appendTokens = &rtAppendTokens,
         .encodeImageBytes = &rtEncodeImageBytes,
         .cloneImage = &rtCloneImage,
         .imageNumTokens = &rtImageNumTokens,
