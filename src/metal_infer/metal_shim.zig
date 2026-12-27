@@ -140,6 +140,7 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_enc_set_buf(enc: ?*anyopaque, buf: ?*anyopaque, offset: usize, index: u32) void;
     pub extern "c" fn dmlx_mtl_enc_set_bytes(enc: ?*anyopaque, data: ?*const anyopaque, len: usize, index: u32) void;
     pub extern "c" fn dmlx_mtl_enc_set_tg_mem(enc: ?*anyopaque, len: usize, index: u32) void;
+    pub extern "c" fn dmlx_mtl_enc_use_resources(enc: ?*anyopaque, bufs: [*]const ?*anyopaque, count: u32, usage: u32) void;
     pub extern "c" fn dmlx_mtl_enc_dispatch_tg(enc: ?*anyopaque, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) void;
     pub extern "c" fn dmlx_mtl_enc_dispatch_threads(enc: ?*anyopaque, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) void;
     pub extern "c" fn dmlx_mtl_enc_dispatch_indirect(enc: ?*anyopaque, indirect_buf: ?*anyopaque, indirect_off: usize, tx: u32, ty: u32, tz: u32) void;

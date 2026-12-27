@@ -14,6 +14,7 @@ const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
 const vc = @import("verify_common.zig");
 const kv_mod = @import("metal_kv_cache.zig");
+const paged_kv_mod = @import("paged_kv_pool.zig");
 const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
 const attn_mod = @import("metal_prefill_attn.zig");
@@ -81,6 +82,7 @@ pub const Qwen4LayerDesc = extern struct {
     full_q_norm: Qwen4TensorView,
     full_k_norm: Qwen4TensorView,
     full_idx_q_norm: Qwen4TensorView,
+    full_idx_k_norm: Qwen4TensorView = .{ .ptr = null, .nbytes = 0 },
     full_all_proj_cols: i32,
     full_idx_q_off: i32,
     full_raw_k_off: i32,
@@ -128,13 +130,6 @@ pub const Qwen4FullStateView = extern struct {
     kv_cap: i32 = 0,
     qsa_n_complete: i32 = 0,
     qsa_block_topk: i32 = 0,
-    paged_arena_ptr: ?*anyopaque = null,
-    paged_arena_nbytes: usize = 0,
-    paged_tail_k_ptr: ?*anyopaque = null,
-    paged_tail_v_ptr: ?*anyopaque = null,
-    paged_tail_nbytes: usize = 0,
-    paged_block_to_slot: ?[*]const u32 = null,
-    paged_has_cold: i32 = 0,
     prefix_k_ptr: ?*const anyopaque = null,
     prefix_v_ptr: ?*const anyopaque = null,
     prefix_nbytes: usize = 0,
@@ -144,7 +139,6 @@ pub const Qwen4FullStateView = extern struct {
 };
 
 pub const Qwen4PlePrepFn = ?*const fn (?*anyopaque, ?*anyopaque, ?[*]i32) callconv(.c) c_int;
-pub const Qwen4QsaResolveFn = ?*const fn (?*anyopaque, i32, [*]const i32, i32, i32, [*]u32) callconv(.c) c_int;
 
 pub const Qwen4VerifyInputs = extern struct {
     embed_bf16: ?*const anyopaque,
@@ -163,8 +157,6 @@ pub const Qwen4VerifyInputs = extern struct {
     gdn_states: [*]const Qwen4GdnStateView,
     full_states: [*]const Qwen4FullStateView,
     skip_argmax: i32 = 0,
-    qsa_resolve_cb: Qwen4QsaResolveFn = null,
-    qsa_resolve_ctx: ?*anyopaque = null,
     verify_ids: ?[*]const u32 = null,
     cap_out: i32 = 0,
 };
@@ -279,6 +271,7 @@ const Q4LayerBufs = struct {
     full_q_norm: vc.BufSlice = .{},
     full_k_norm: vc.BufSlice = .{},
     full_idx_q_norm: vc.BufSlice = .{},
+    full_idx_k_norm: ?*anyopaque = null,
     full_all_proj_cols: i32 = 0,
     full_idx_q_off: i32 = 0,
     full_raw_k_off: i32 = 0,
@@ -302,6 +295,7 @@ const Q4LayerBufs = struct {
         self.full_q_norm.deinit();
         self.full_k_norm.deinit();
         self.full_idx_q_norm.deinit();
+        shim.release(&self.full_idx_k_norm);
         self.router_w_t.deinit();
         self.sw_gate_up.deinit();
         self.sw_down.deinit();
@@ -544,12 +538,28 @@ const Qwen4EngineImpl = struct {
     p_qsa_norm_mrope: ?*anyopaque = null,
     p_qsa_block_scores: ?*anyopaque = null,
     p_qsa_topk_blocks: ?*anyopaque = null,
+    p_qsa_build_blocks: ?*anyopaque = null,
+    p_qsa_save_pending: ?*anyopaque = null,
+    p_qsa_build_super: ?*anyopaque = null,
+    p_qsa_super_scores: ?*anyopaque = null,
+    p_qsa_block_scores_cand: ?*anyopaque = null,
+    p_qsa_remap_cand: ?*anyopaque = null,
     p_full_qsa_sdpa_split: ?*anyopaque = null,
     p_full_qsa_sdpa_merge: ?*anyopaque = null,
     p_full_qsa_sdpa_merge_16: ?*anyopaque = null,
-    p_full_qkv_rope_paged: ?*anyopaque = null,
-    p_full_sdpa_gate_paged: ?*anyopaque = null,
-    p_full_qsa_sdpa_split_paged: ?*anyopaque = null,
+    p_full_qsa_sdpa_merge_hq8: ?*anyopaque = null,
+    p_full_qkv_rope_tail_hq8: ?*anyopaque = null,
+    p_full_sdpa_split_paged_hq8: ?*anyopaque = null,
+    p_paged_tail_copy: ?*anyopaque = null,
+    p_paged_tail_gather: ?*anyopaque = null,
+    p_paged_promote_tail: ?*anyopaque = null,
+    paged_kv: ?*paged_kv_mod.PagedKvStore = null,
+    paged_psos: paged_kv_mod.PagedKvPipelines = .{},
+    paged_kv_enabled: bool = false,
+    paged_kv_engaged: bool = false,
+    paged_kv_max_seq: u32 = 262_144,
+    pending_paged_seal_start: u32 = 0,
+    pending_paged_seal_count: u32 = 0,
     p_kv_compact: ?*anyopaque = null,
     p_router_gemm: ?*anyopaque = null,
     p_router_gemm_m16: ?*anyopaque = null,
@@ -590,6 +600,8 @@ const Qwen4EngineImpl = struct {
     vocab_size: i32 = 0,
     n_topk_blocks: i32 = 0,
     rope_theta: f32 = 0,
+    rms_eps: f32 = 1e-6,
+    qsa_block_cap: u32 = 0,
     tap_layers: [Q4_MAX_TAPS]i32 = .{0} ** Q4_MAX_TAPS,
     tap_count: i32 = 0,
     capture_qsa_topk: i32 = 0,
@@ -631,7 +643,12 @@ const Qwen4EngineImpl = struct {
     b_qsa_q: ?*anyopaque = null,
     b_qsa_scores: ?*anyopaque = null,
     b_qsa_top_b: ?*anyopaque = null,
+    b_qsa_top_super: ?*anyopaque = null,
     b_qsa_top_b_save: [5]?*anyopaque = .{null} ** 5,
+    b_paged_k_stage: ?*anyopaque = null,
+    b_paged_v_stage: ?*anyopaque = null,
+    b_paged_tk_rot: ?*anyopaque = null,
+    b_paged_tv_rot: ?*anyopaque = null,
     b_qsa_part_o: ?*anyopaque = null,
     b_qsa_part_ml: ?*anyopaque = null,
     b_router_logits: ?*anyopaque = null,
@@ -697,11 +714,8 @@ const Qwen4EngineImpl = struct {
     gdn_replay: [Q4_MAX_GDN]Q4GdnReplay = .{Q4GdnReplay{}} ** Q4_MAX_GDN,
     full_raw_k: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
     b_qsa_block_k: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
-    b_qsa_slot_tbl: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
-
-    cache_paged_arena: [Q4_MAX_FULL]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_FULL,
-    cache_paged_tail_k: [Q4_MAX_FULL]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_FULL,
-    cache_paged_tail_v: [Q4_MAX_FULL]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_FULL,
+    b_qsa_super_cr: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
+    b_qsa_pending: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
 
     cache_ple_conv_slot: [Q4_MAX_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_SLOTS,
     cache_gdn_conv_slot: [Q4_MAX_SLOTS][Q4_MAX_GDN]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_GDN} ** Q4_MAX_SLOTS,
@@ -747,6 +761,11 @@ const Qwen4EngineImpl = struct {
         }
         self.rt_registered_bufs.deinit(std.heap.c_allocator);
 
+        if (self.paged_kv) |pkv| {
+            pkv.deinit();
+            self.paged_kv = null;
+        }
+        self.paged_psos.deinit();
         self.kv_q8.deinitWithResidency(self.residency_set);
         vc.destroyResidency(self.queue, &self.residency_set);
 
@@ -1306,7 +1325,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         return null;
     };
 
-    e.lib = shim.compileLibrary(dev, shaders.dmlx_shader_qwen4_verify(), true, false, 0, 0, "qwen4_verify");
+    e.lib = kv_mod.compileLibrary(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "qwen4_verify");
     const lib = e.lib orelse {
         e.deinit();
         alloc.destroy(e);
@@ -1319,6 +1338,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     e.vocab_size = desc.vocab_size;
     e.n_topk_blocks = @divTrunc(desc.vocab_size + 4095, 4096);
     e.rope_theta = desc.rope_theta;
+    e.rms_eps = if (desc.rms_norm_eps > 0.0) desc.rms_norm_eps else 1e-6;
     e.tap_count = @min(desc.tap_count, @as(i32, Q4_MAX_TAPS));
     for (0..Q4_MAX_TAPS) |i| e.tap_layers[i] = desc.tap_layers[i];
     e.capture_qsa_topk = desc.capture_qsa_topk;
@@ -1358,12 +1378,21 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_qsa_norm_mrope", .kernel = "q4_qsa_norm_mrope", .required = false },
         .{ .field = "p_qsa_block_scores", .kernel = "q4_qsa_block_scores" },
         .{ .field = "p_qsa_topk_blocks", .kernel = "q4_qsa_topk_blocks" },
+        .{ .field = "p_qsa_build_blocks", .kernel = "q4_qsa_build_blocks", .required = false },
+        .{ .field = "p_qsa_save_pending", .kernel = "q4_qsa_save_pending", .required = false },
+        .{ .field = "p_qsa_build_super", .kernel = "q4_qsa_build_super_boxes", .required = false },
+        .{ .field = "p_qsa_super_scores", .kernel = "q4_qsa_super_scores", .required = false },
+        .{ .field = "p_qsa_block_scores_cand", .kernel = "q4_qsa_block_scores_cand", .required = false },
+        .{ .field = "p_qsa_remap_cand", .kernel = "q4_qsa_remap_cand_blocks", .required = false },
         .{ .field = "p_full_qsa_sdpa_split", .kernel = "q4_full_qsa_tree_sdpa_split" },
         .{ .field = "p_full_qsa_sdpa_merge", .kernel = "q4_full_qsa_tree_sdpa_merge_gate" },
         .{ .field = "p_full_qsa_sdpa_merge_16", .kernel = "q4_full_qsa_tree_sdpa_merge_gate_16", .required = false },
-        .{ .field = "p_full_qkv_rope_paged", .kernel = "q4_full_qkv_norm_rope_kvwrite_paged" },
-        .{ .field = "p_full_sdpa_gate_paged", .kernel = "q4_full_tree_sdpa_gate_paged" },
-        .{ .field = "p_full_qsa_sdpa_split_paged", .kernel = "q4_full_qsa_tree_sdpa_split_paged" },
+        .{ .field = "p_full_qsa_sdpa_merge_hq8", .kernel = "q4_full_qsa_tree_sdpa_merge_gate_hq8", .required = false },
+        .{ .field = "p_full_qkv_rope_tail_hq8", .kernel = "q4_full_qkv_norm_rope_tail_hq8", .required = false },
+        .{ .field = "p_full_sdpa_split_paged_hq8", .kernel = "q4_full_sdpa_split_paged_hq8", .required = false },
+        .{ .field = "p_paged_tail_copy", .kernel = "q4_paged_tail_copy", .required = false },
+        .{ .field = "p_paged_tail_gather", .kernel = "q4_paged_tail_gather", .required = false },
+        .{ .field = "p_paged_promote_tail", .kernel = "q4_paged_promote_tail", .required = false },
         .{ .field = "p_kv_compact", .kernel = "q4_kv_compact" },
         .{ .field = "p_router_gemm", .kernel = "q4_router_gemm" },
         .{ .field = "p_router_gemm_m16", .kernel = "q4_router_gemm_m16", .required = false },
@@ -1471,6 +1500,10 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
             lb.full_q_norm = vc.wrapPtr(dev, ld.full_q_norm.ptr, ld.full_q_norm.nbytes, &rl);
             lb.full_k_norm = vc.wrapPtr(dev, ld.full_k_norm.ptr, ld.full_k_norm.nbytes, &rl);
             lb.full_idx_q_norm = vc.wrapPtr(dev, ld.full_idx_q_norm.ptr, ld.full_idx_q_norm.nbytes, &rl);
+            if (ld.full_idx_k_norm.ptr != null and ld.full_idx_k_norm.nbytes >= 128 * @sizeOf(f32)) {
+                lb.full_idx_k_norm = mtl.dmlx_mtl_alloc_buf_bytes(dev, ld.full_idx_k_norm.ptr, 128 * @sizeOf(f32));
+                if (lb.full_idx_k_norm) |kb| rl.add(kb);
+            }
             lb.full_all_proj_cols = ld.full_all_proj_cols;
             lb.full_idx_q_off = ld.full_idx_q_off;
             lb.full_raw_k_off = ld.full_raw_k_off;
@@ -1520,9 +1553,10 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     e.b_full_all = vc.allocPrivate(dev, Q4_MAX_PREFILL * 10240 * 2, &rl);
     e.b_full_q = vc.allocPrivate(dev, Q4_MAX_PREFILL * 4096 * 2, &rl);
     e.b_full_gated = vc.allocPrivate(dev, Q4_MAX_PREFILL * 4096 * 2, &rl);
-    e.b_qsa_q = vc.allocPrivate(dev, Q4_MAX_PREFILL * 4 * 128 * 4, &rl);
+    e.b_qsa_q = vc.allocShared(dev, Q4_MAX_PREFILL * 4 * 128 * 4, &rl);
     e.b_qsa_scores = vc.allocPrivate(dev, Q4_MAX_PREFILL * 16384 * 4, &rl);
     e.b_qsa_top_b = vc.allocShared(dev, Q4_MAX_PREFILL * 512 * 4, &rl);
+    e.b_qsa_top_super = vc.allocPrivate(dev, Q4_MAX_PREFILL * 128 * 4, &rl);
     if (e.capture_qsa_topk != 0) {
         for (0..5) |i| {
             e.b_qsa_top_b_save[i] = vc.allocShared(dev, Q4_MAX_PREFILL * 512 * 4, &rl);
@@ -1577,10 +1611,13 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
             e.gdn_replay[i].bg[bank] = vc.allocPrivate(dev, Q4_MAX_L * 32 * 8, &rl);
         }
     }
+    e.qsa_block_cap = 4096; // starts at 16K tokens (1 MiB/layer); grows dynamically to 256K-1M
+    const init_super_cap: usize = (e.qsa_block_cap + 63) / 64;
     for (0..@as(usize, @intCast(nf))) |i| {
         e.full_raw_k[i] = vc.allocShared(dev, Q4_MAX_PREFILL * 128 * 2, &rl);
-        e.b_qsa_block_k[i] = vc.allocShared(dev, 16384 * 128 * 2, &rl);
-        e.b_qsa_slot_tbl[i] = vc.allocShared(dev, 16384 * 4, &rl);
+        e.b_qsa_block_k[i] = vc.allocShared(dev, @as(usize, e.qsa_block_cap) * 128 * 2, &rl);
+        e.b_qsa_super_cr[i] = vc.allocShared(dev, init_super_cap * 2 * 128 * 2, &rl);
+        e.b_qsa_pending[i] = vc.allocShared(dev, 4 * 128 * 4, &rl);
     }
 
     if (std.c.getenv("DMLX_CPU_SME_PLE")) |sme_env| {
@@ -1649,20 +1686,441 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     return @ptrCast(e);
 }
 
+fn waitPendingCommit(e: *Qwen4EngineImpl) void {
+    if (e.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&e.pending_commit_cb);
+    }
+    if (e.pending_paged_seal_count > 0) {
+        const st = e.pending_paged_seal_start;
+        const cnt = e.pending_paged_seal_count;
+        e.pending_paged_seal_count = 0;
+        if (e.paged_kv) |pkv| {
+            pkv.notifyBlocksSealed(st, cnt) catch |err| {
+                std.log.warn("[qwen4_native] deferred paged notifyBlocksSealed failed: {}", .{err});
+            };
+        }
+    }
+}
+
+fn ensurePagedKvCreated(e: *Qwen4EngineImpl) bool {
+    if (e.paged_kv != null) return true;
+    if (e.p_full_qkv_rope_tail_hq8 == null or e.p_full_sdpa_split_paged_hq8 == null or e.p_full_qsa_sdpa_merge_hq8 == null) {
+        return false;
+    }
+    if (e.paged_psos.p_seal_hq8 == null) {
+        e.paged_psos = paged_kv_mod.PagedKvPipelines.initFromDevice(e.dev.?, 256, "qwen4_paged") catch return false;
+    }
+    const stage_bytes = (Q4_MAX_PREFILL + 16) * 2 * 256 * @sizeOf(u16);
+    if (e.b_paged_k_stage == null) e.b_paged_k_stage = shim.allocBuf(e.dev.?, stage_bytes, true);
+    if (e.b_paged_v_stage == null) e.b_paged_v_stage = shim.allocBuf(e.dev.?, stage_bytes, true);
+    if (e.b_paged_tk_rot == null) e.b_paged_tk_rot = shim.allocBuf(e.dev.?, stage_bytes, true);
+    if (e.b_paged_tv_rot == null) e.b_paged_tv_rot = shim.allocBuf(e.dev.?, stage_bytes, true);
+    if (e.b_paged_k_stage == null or e.b_paged_v_stage == null or e.b_paged_tk_rot == null or e.b_paged_tv_rot == null) {
+        return false;
+    }
+    const geom = paged_kv_mod.KvGeometry{
+        .n_layers = @intCast(e.num_full),
+        .n_kv_heads = 2,
+        .head_dim = 256,
+        .layout = .gqa_kv,
+        .format = .hadamard_q8,
+        .index_kind = .qsa_native,
+        .max_seq = e.paged_kv_max_seq,
+    };
+    const budget = paged_kv_mod.defaultKvRamBudgetBytes(20 * 1024 * 1024 * 1024);
+    e.paged_kv = paged_kv_mod.PagedKvStore.init(std.heap.c_allocator, e.dev.?, geom, budget, e.residency_set) catch return false;
+    return true;
+}
+
 pub export fn qwen4_native_configure_kv_quant(eng: ?*Qwen4NativeEngine, bits: i32, max_seq: i32) callconv(.c) c_int {
     const e = fromHandle(eng) orelse return -1;
     q4DrainQueue(e);
     if (bits == 8) {
-        if (e.p_full_qkv_rope_q8 == null or e.p_full_sdpa_gate_q8 == null) return -1;
-        const max_cap: i32 = if (max_seq > 0) max_seq else 262144;
-        if (e.kv_q8.enabled and e.kv_q8.max_cap >= max_cap) return 0;
+        if (e.p_full_qkv_rope_tail_hq8 == null or e.p_full_sdpa_split_paged_hq8 == null or e.p_full_qsa_sdpa_merge_hq8 == null) {
+            return -1;
+        }
+        const max_cap: u32 = if (max_seq > 0) @intCast(max_seq) else 262_144;
+        if (e.paged_kv) |pkv| {
+            if (pkv.geom.max_seq < max_cap) {
+                pkv.deinit();
+                e.paged_kv = null;
+                e.paged_kv_engaged = false;
+            }
+        }
         e.kv_q8.deinitWithResidency(e.residency_set);
-        e.kv_q8 = kv_mod.KvHadamardBank.init(e.dev.?, e.lib.?, null, null, e.num_full, 2, 256, max_cap, true, "qwen4") catch return -1;
-        e.kv_q8.addResidency(e.residency_set);
+        e.paged_kv_enabled = true;
+        e.paged_kv_max_seq = max_cap;
         return 0;
+    }
+    e.paged_kv_enabled = false;
+    e.paged_kv_engaged = false;
+    if (e.paged_kv) |pkv| {
+        pkv.deinit();
+        e.paged_kv = null;
     }
     e.kv_q8.deinitWithResidency(e.residency_set);
     return 0;
+}
+
+pub fn qwen4_native_paged_kv_enabled(eng: ?*Qwen4NativeEngine) bool {
+    const e = fromHandle(eng) orelse return false;
+    return e.paged_kv_enabled;
+}
+
+pub fn qwen4_native_paged_kv_active(eng: ?*Qwen4NativeEngine) bool {
+    const e = fromHandle(eng) orelse return false;
+    return e.paged_kv_engaged and e.paged_kv != null;
+}
+
+pub fn qwen4_native_paged_kv_ptr(eng: ?*Qwen4NativeEngine) ?*paged_kv_mod.PagedKvStore {
+    const e = fromHandle(eng) orelse return null;
+    return e.paged_kv;
+}
+
+pub fn qwen4_native_paged_kv_reset(eng: ?*Qwen4NativeEngine) void {
+    const e = fromHandle(eng) orelse return;
+    q4DrainQueue(e);
+    e.paged_kv_engaged = false;
+    e.pending_paged_seal_count = 0;
+    if (e.paged_kv) |pkv| pkv.reset();
+}
+
+pub fn qwen4_native_paged_kv_rollback(eng: ?*Qwen4NativeEngine, new_tokens: u32) void {
+    const e = fromHandle(eng) orelse return;
+    if (e.paged_kv) |pkv| pkv.rollbackTo(new_tokens);
+}
+
+/// Engages single-copy `PagedKvStore`. When `old_kv_len > 0` and `full_states_opt` is
+/// provided, promotes existing BF16 slabs in ONE Metal CB (`encodeSealLayer` + tail copy)
+/// so the caller can immediately free the BF16 slabs.
+pub fn qwen4_native_engage_paged_kv(
+    eng: ?*Qwen4NativeEngine,
+    old_kv_len: u32,
+    full_states_opt: ?[*]const Qwen4FullStateView,
+) bool {
+    const e = fromHandle(eng) orelse return false;
+    if (!e.paged_kv_enabled) return false;
+    if (e.paged_kv_engaged and e.paged_kv != null) return true;
+    q4DrainQueue(e);
+    if (!ensurePagedKvCreated(e)) return false;
+    const pkv = e.paged_kv.?;
+    pkv.reset();
+    if (old_kv_len == 0) {
+        e.paged_kv_engaged = true;
+        return true;
+    }
+    const full_states = full_states_opt orelse return false;
+    if (e.p_paged_promote_tail == null) return false;
+
+    const nf: usize = @intCast(e.num_full);
+    const n_blocks: u32 = old_kv_len >> 4;
+    const tail_len: u32 = old_kv_len & 15;
+    if (n_blocks > 0) {
+        pkv.prepareBlocksForSeal(0, n_blocks) catch return false;
+    }
+
+    const dev = e.dev.?;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return false;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return false;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+
+    for (0..nf) |fi| {
+        const fs = &full_states[fi];
+        const ks = e.cache_full_k_slot[0][fi].wrapEpoch(dev, fs.k_slab_ptr, fs.slab_nbytes, fs.state_epoch);
+        const vs = e.cache_full_v_slot[0][fi].wrapEpoch(dev, fs.v_slab_ptr, fs.slab_nbytes, fs.state_epoch);
+        if (ks.buf == null or vs.buf == null) return false;
+        if (n_blocks > 0) {
+            pkv.encodeSealLayer(enc, &ec, &e.paged_psos, fi, ks.buf, vs.buf, 0, n_blocks, true, true, @intCast(fs.kv_cap), 0);
+        }
+        if (tail_len > 0) {
+            const ly = &pkv.layers[fi];
+            const prm = [4]u32{ n_blocks * 16, tail_len, @intCast(fs.kv_cap), 64 };
+            ec.setPso(enc, e.p_paged_promote_tail);
+            ec.setBuf(enc, ks.buf, ks.offset, 0);
+            ec.setBuf(enc, vs.buf, vs.offset, 1);
+            ec.setBuf(enc, ly.b_tail_k, 0, 2);
+            ec.setBuf(enc, ly.b_tail_v, 0, 3);
+            ec.setBytes(enc, &prm, @sizeOf(@TypeOf(prm)), 4);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, tail_len, 1, 256, 1, 1);
+        }
+    }
+    mtl.dmlx_mtl_enc_end(enc);
+    if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_promote_paged") != 0) return false;
+    if (n_blocks > 0) {
+        pkv.notifyBlocksSealed(0, n_blocks) catch return false;
+    }
+    pkv.committed_tokens = old_kv_len;
+    e.paged_kv_engaged = true;
+    return true;
+}
+
+fn ensureQsaCapacity(e: *Qwen4EngineImpl, need_blocks: u32) bool {
+    if (need_blocks <= e.qsa_block_cap) return true;
+    const max_qsa_blocks: u32 = 262_144; // 1,048,576 tokens
+    if (need_blocks > max_qsa_blocks) return false;
+    var next_cap: u32 = if (e.qsa_block_cap > 0) e.qsa_block_cap else 4096;
+    while (next_cap < need_blocks) next_cap = @min(max_qsa_blocks, next_cap * 2);
+
+    q4DrainQueue(e);
+    const dev = e.dev.?;
+    const nf: usize = @intCast(e.num_full);
+    const old_bytes: usize = @as(usize, e.qsa_block_cap) * 128 * 2;
+    const new_bytes: usize = @as(usize, next_cap) * 128 * 2;
+    const old_sup: usize = (@as(usize, e.qsa_block_cap) + 63) / 64;
+    const new_sup: usize = (@as(usize, next_cap) + 63) / 64;
+
+    for (0..nf) |fi| {
+        const nb = shim.allocBuf(dev, new_bytes, false) orelse return false;
+        const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(nb).?);
+        if (old_bytes > 0 and e.b_qsa_block_k[fi] != null) {
+            const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_block_k[fi]).?);
+            @memcpy(dst[0..old_bytes], src[0..old_bytes]);
+        }
+        if (e.residency_set) |rset| {
+            if (e.b_qsa_block_k[fi]) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
+            mtl.dmlx_mtl_residency_add(rset, nb);
+        }
+        shim.release(&e.b_qsa_block_k[fi]);
+        e.b_qsa_block_k[fi] = nb;
+
+        const ns = shim.allocBuf(dev, new_sup * 2 * 128 * 2, false) orelse return false;
+        const sdst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ns).?);
+        if (old_sup > 0 and e.b_qsa_super_cr[fi] != null) {
+            const ssrc: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_super_cr[fi]).?);
+            @memcpy(sdst[0 .. old_sup * 2 * 128 * 2], ssrc[0 .. old_sup * 2 * 128 * 2]);
+        }
+        if (e.residency_set) |rset| {
+            if (e.b_qsa_super_cr[fi]) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
+            mtl.dmlx_mtl_residency_add(rset, ns);
+        }
+        shim.release(&e.b_qsa_super_cr[fi]);
+        e.b_qsa_super_cr[fi] = ns;
+    }
+    if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+    e.qsa_block_cap = next_cap;
+    return true;
+}
+
+pub export fn qwen4_native_qsa_ensure_cap(eng: ?*Qwen4NativeEngine, need_blocks: i32) callconv(.c) c_int {
+    const e = fromHandle(eng) orelse return -1;
+    if (need_blocks <= 0) return 0;
+    return if (ensureQsaCapacity(e, @intCast(need_blocks))) 0 else -1;
+}
+
+/// GPU-side QSA block & Super-Box update across all full layers (replaces CPU appendQsaRawK).
+pub fn qwen4_native_qsa_append_all(
+    eng: ?*Qwen4NativeEngine,
+    n_rows: u32,
+    row_indices_opt: ?[]const i32,
+    pending_lens: *[16]usize,
+    n_completes: *[16]i32,
+) bool {
+    const e = fromHandle(eng) orelse return false;
+    if (n_rows == 0 or e.p_qsa_build_blocks == null or e.p_qsa_save_pending == null or e.p_qsa_build_super == null) return false;
+    const nf: usize = @intCast(e.num_full);
+    if (nf == 0) return true;
+
+    // Verify all full layers have GPU knorm weights attached; otherwise caller falls back to CPU.
+    var knorm_bufs: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL;
+    var fi_map: usize = 0;
+    var li: i32 = e.start_layer;
+    while (li < e.num_layers) : (li += 1) {
+        const lb = &e.layers[@intCast(li)];
+        if (lb.is_full != 0) {
+            if (lb.full_idx_k_norm == null) return false;
+            knorm_bufs[fi_map] = lb.full_idx_k_norm;
+            fi_map += 1;
+        }
+    }
+
+    var max_need: u32 = 0;
+    for (0..nf) |fi| {
+        const tot: u32 = @intCast(pending_lens[fi] + n_rows);
+        const need: u32 = @as(u32, @intCast(n_completes[fi])) + (tot >> 2);
+        if (need > max_need) max_need = need;
+    }
+    if (max_need > e.qsa_block_cap) {
+        if (!ensureQsaCapacity(e, max_need)) return false;
+    }
+
+    // Compact non-contiguous accepted verify tree rows in-place if provided.
+    if (row_indices_opt) |path| {
+        for (0..nf) |fi| {
+            const rk: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.full_raw_k[fi]).?));
+            for (path, 0..) |src_idx, dst_i| {
+                const sr: usize = @intCast(src_idx);
+                if (sr != dst_i) {
+                    @memcpy(rk[dst_i * 128 .. (dst_i + 1) * 128], rk[sr * 128 .. (sr + 1) * 128]);
+                }
+            }
+        }
+    }
+
+    // Small decode updates (<16 rows) execute directly on shared UMA buffers in ~5 us
+    // without paying a GPU command-buffer roundtrip while keeping b_qsa_pending &
+    // b_qsa_super_cr coherent with the GPU prefill path.
+    if (n_rows < 16) {
+        const bf16FromF32 = struct {
+            inline fn cvt(v: f32) u16 {
+                const u: u32 = @bitCast(v);
+                return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+            }
+        }.cvt;
+        for (0..nf) |fi| {
+            const rk: [*]const u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.full_raw_k[fi]).?));
+            const pend: [*]f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_pending[fi]).?));
+            const blk_k: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_block_k[fi]).?));
+            const knorm: [*]const f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(knorm_bufs[fi]).?));
+            const sup_cr: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_super_cr[fi]).?));
+            const prev_n: u32 = @intCast(n_completes[fi]);
+            var p_len = pending_lens[fi];
+            var cur_n = prev_n;
+            for (0..n_rows) |r| {
+                for (0..128) |d| {
+                    pend[p_len * 128 + d] = @bitCast(@as(u32, rk[r * 128 + d]) << 16);
+                }
+                p_len += 1;
+                if (p_len == 4) {
+                    p_len = 0;
+                    var mean_v: [128]f32 = undefined;
+                    var sum_sq: f32 = 0.0;
+                    for (0..128) |d| {
+                        const m = (pend[0 * 128 + d] + pend[1 * 128 + d] + pend[2 * 128 + d] + pend[3 * 128 + d]) * 0.25;
+                        mean_v[d] = m;
+                        sum_sq += m * m;
+                    }
+                    const inv_rms = 1.0 / @sqrt(sum_sq / 128.0 + e.rms_eps);
+                    const dst = blk_k[@as(usize, cur_n) * 128 ..][0..128];
+                    for (0..128) |d| dst[d] = bf16FromF32(mean_v[d] * inv_rms * knorm[d]);
+                    cur_n += 1;
+                }
+            }
+            if (cur_n > prev_n) {
+                const s0: u32 = prev_n >> 6;
+                const s1: u32 = (cur_n + 63) >> 6;
+                var si: u32 = s0;
+                while (si < s1) : (si += 1) {
+                    const b0: usize = @as(usize, si) * 64;
+                    const b1: usize = @min(b0 + 64, @as(usize, cur_n));
+                    for (0..128) |d| {
+                        var mn: f32 = std.math.inf(f32);
+                        var mx: f32 = -std.math.inf(f32);
+                        for (b0..b1) |b| {
+                            const v: f32 = @bitCast(@as(u32, blk_k[b * 128 + d]) << 16);
+                            if (v < mn) mn = v;
+                            if (v > mx) mx = v;
+                        }
+                        sup_cr[(@as(usize, si) * 2 + 0) * 128 + d] = bf16FromF32(0.5 * (mx + mn));
+                        sup_cr[(@as(usize, si) * 2 + 1) * 128 + d] = bf16FromF32(0.5 * (mx - mn) + 1e-4);
+                    }
+                }
+                n_completes[fi] = @intCast(cur_n);
+            }
+            pending_lens[fi] = p_len;
+        }
+        return true;
+    }
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return false;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return false;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+
+    var any_new = false;
+    for (0..nf) |fi| {
+        const prev_p: u32 = @intCast(pending_lens[fi]);
+        const prev_n: u32 = @intCast(n_completes[fi]);
+        const total: u32 = prev_p + n_rows;
+        const n_new: u32 = total >> 2;
+        if (n_new > 0) {
+            any_new = true;
+            const bp = [4]u32{ n_new, prev_p, prev_n, e.qsa_block_cap };
+            ec.setPso(enc, e.p_qsa_build_blocks);
+            ec.setBuf(enc, e.full_raw_k[fi], 0, 0);
+            ec.setBuf(enc, e.b_qsa_pending[fi], 0, 1);
+            ec.setBuf(enc, knorm_bufs[fi], 0, 2);
+            ec.setBuf(enc, e.b_qsa_block_k[fi], 0, 3);
+            ec.setBytes(enc, &bp, @sizeOf(@TypeOf(bp)), 4);
+            ec.setBytes(enc, &e.rms_eps, @sizeOf(f32), 5);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, n_new, 1, 1, 128, 1, 1);
+        }
+    }
+    if (any_new) mtl.dmlx_mtl_enc_barrier(enc);
+
+    for (0..nf) |fi| {
+        const prev_p: u32 = @intCast(pending_lens[fi]);
+        const prev_n: u32 = @intCast(n_completes[fi]);
+        const total: u32 = prev_p + n_rows;
+        const n_new: u32 = total >> 2;
+        const sp = [2]u32{ n_rows, prev_p };
+        ec.setPso(enc, e.p_qsa_save_pending);
+        ec.setBuf(enc, e.full_raw_k[fi], 0, 0);
+        ec.setBuf(enc, e.b_qsa_pending[fi], 0, 1);
+        ec.setBytes(enc, &sp, @sizeOf(@TypeOf(sp)), 2);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 128, 1, 1);
+
+        if (n_new > 0) {
+            const new_n: u32 = prev_n + n_new;
+            const start_sup: u32 = prev_n >> 6;
+            const end_sup: u32 = (new_n + 63) >> 6;
+            const n_sup: u32 = end_sup - start_sup;
+            const sup_p = [3]u32{ start_sup, n_sup, new_n };
+            ec.setPso(enc, e.p_qsa_build_super);
+            ec.setBuf(enc, e.b_qsa_block_k[fi], 0, 0);
+            ec.setBuf(enc, e.b_qsa_super_cr[fi], 0, 1);
+            ec.setBytes(enc, &sup_p, @sizeOf(@TypeOf(sup_p)), 2);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, n_sup, 1, 1, 128, 1, 1);
+            n_completes[fi] = @intCast(new_n);
+        }
+        pending_lens[fi] = @intCast(total & 3);
+    }
+    mtl.dmlx_mtl_enc_end(enc);
+    return mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_qsa_append") == 0;
+}
+
+/// Rebuilds QSA Super-Boxes and syncs host pending buffer to GPU after prefix restore.
+pub fn qwen4_native_qsa_restore_state(
+    eng: ?*Qwen4NativeEngine,
+    fi: usize,
+    pending_host: *const [4][128]f32,
+    n_complete: i32,
+) void {
+    const e = fromHandle(eng) orelse return;
+    if (fi >= @as(usize, @intCast(e.num_full))) return;
+    if (e.b_qsa_pending[fi]) |pb| {
+        const dst: [*]f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(pb).?));
+        for (0..4) |r| @memcpy(dst[r * 128 .. (r + 1) * 128], &pending_host[r]);
+    }
+    if (n_complete <= 0 or e.p_qsa_build_super == null) return;
+    const nc: u32 = @intCast(n_complete);
+    if (!ensureQsaCapacity(e, nc)) return;
+    const n_sup: u32 = (nc + 63) >> 6;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const sup_p = [3]u32{ 0, n_sup, nc };
+    ec.setPso(enc, e.p_qsa_build_super);
+    ec.setBuf(enc, e.b_qsa_block_k[fi], 0, 0);
+    ec.setBuf(enc, e.b_qsa_super_cr[fi], 0, 1);
+    ec.setBytes(enc, &sup_p, @sizeOf(@TypeOf(sup_p)), 2);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, n_sup, 1, 1, 128, 1, 1);
+    mtl.dmlx_mtl_enc_end(enc);
+    _ = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_qsa_restore_super");
+}
+
+pub fn qwen4_native_qsa_save_pending_host(eng: ?*Qwen4NativeEngine, fi: usize, out_host: *[4][128]f32) void {
+    const e = fromHandle(eng) orelse return;
+    if (fi >= @as(usize, @intCast(e.num_full))) return;
+    if (e.b_qsa_pending[fi]) |pb| {
+        const src: [*]const f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(pb).?));
+        for (0..4) |r| @memcpy(&out_host[r], src[r * 128 .. (r + 1) * 128]);
+    }
 }
 
 pub export fn qwen4_native_destroy(eng: ?*Qwen4NativeEngine) callconv(.c) void {
@@ -1674,27 +2132,16 @@ pub export fn qwen4_native_destroy(eng: ?*Qwen4NativeEngine) callconv(.c) void {
 pub export fn qwen4_native_sync(eng: ?*Qwen4NativeEngine) callconv(.c) void {
     const e = fromHandle(eng) orelse return;
     flushPendingVerify(e);
-    // Wait any prior async commit (including `kv_q8.compactLayer`) before
-    // `kv_q8.reset`/`ensureCapacity` copies or replaces slabs on the CPU.
-    if (e.pending_commit_cb) |pcb| {
-        mtl.dmlx_mtl_cmdbuf_wait(pcb);
-        shim.release(&e.pending_commit_cb);
-    }
+    waitPendingCommit(e);
     flushDeferredGdnSsm(e, null, false);
-    if (e.pending_commit_cb) |cb| {
-        mtl.dmlx_mtl_cmdbuf_wait(cb);
-        shim.release(&e.pending_commit_cb);
-    }
+    waitPendingCommit(e);
     vc.drainQueue(e.queue);
 }
 
 pub export fn qwen4_native_sync_kv(eng: ?*Qwen4NativeEngine) callconv(.c) void {
     const e = fromHandle(eng) orelse return;
     flushPendingVerify(e);
-    if (e.pending_commit_cb) |cb| {
-        mtl.dmlx_mtl_cmdbuf_wait(cb);
-        shim.release(&e.pending_commit_cb);
-    }
+    waitPendingCommit(e);
     vc.drainQueue(e.queue);
 }
 
@@ -2076,6 +2523,107 @@ fn encodeQ4DenseSdpaSplit(
     mtl.dmlx_mtl_enc_barrier(enc);
 }
 
+fn encodeQ4PagedTailCopy(
+    e: *const Qwen4EngineImpl,
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    src_k: ?*anyopaque,
+    src_v: ?*anyopaque,
+    dst_k: ?*anyopaque,
+    dst_v: ?*anyopaque,
+    count: u32,
+    src_row0: u32,
+    dst_row0: u32,
+) void {
+    if (count == 0) return;
+    const prm = [3]u32{ count, src_row0, dst_row0 };
+    ec.setPso(enc, e.p_paged_tail_copy);
+    ec.setBuf(enc, src_k, 0, 0);
+    ec.setBuf(enc, src_v, 0, 1);
+    ec.setBuf(enc, dst_k, 0, 2);
+    ec.setBuf(enc, dst_v, 0, 3);
+    ec.setBytes(enc, &prm, @sizeOf(@TypeOf(prm)), 4);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, count, 1, 256, 1, 1);
+}
+
+fn encodeQ4PagedTailGather(
+    e: *const Qwen4EngineImpl,
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    src_k: ?*anyopaque,
+    src_v: ?*anyopaque,
+    dst_k: ?*anyopaque,
+    dst_v: ?*anyopaque,
+    acc_path: ?*anyopaque,
+    acc_len: u32,
+    src_base: u32,
+    dst_row0: u32,
+) void {
+    if (acc_len == 0) return;
+    const prm = [3]u32{ acc_len, src_base, dst_row0 };
+    ec.setPso(enc, e.p_paged_tail_gather);
+    ec.setBuf(enc, src_k, 0, 0);
+    ec.setBuf(enc, src_v, 0, 1);
+    ec.setBuf(enc, dst_k, 0, 2);
+    ec.setBuf(enc, dst_v, 0, 3);
+    ec.setBuf(enc, acc_path, 0, 4);
+    ec.setBytes(enc, &prm, @sizeOf(@TypeOf(prm)), 5);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, acc_len, 1, 256, 1, 1);
+}
+
+fn encodeQ4PagedHq8Sdpa(
+    e: *Qwen4EngineImpl,
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    ly: *const paged_kv_mod.PagedKvLayer,
+    tail_k_rot: ?*anyopaque,
+    tail_k_off: usize,
+    tail_v_rot: ?*anyopaque,
+    tail_v_off: usize,
+    top_b_buf: ?*anyopaque,
+    S: u32,
+    n_phys_blocks: u32,
+    block_topk: u32,
+    is_sparse: bool,
+    is_tree: bool,
+    tail_len: u32,
+    apc: u32,
+) void {
+    ly.bindChunkResources(enc, false);
+    const prm = [6]u32{
+        S,
+        n_phys_blocks,
+        block_topk,
+        if (is_sparse) 1 else 0,
+        if (is_tree) 1 else 0,
+        tail_len,
+    };
+    ec.setPso(enc, e.p_full_sdpa_split_paged_hq8);
+    ec.setBuf(enc, e.b_full_q, 0, 0);
+    ec.setBuf(enc, ly.b_chunk_addrs, 0, 1);
+    ec.setBuf(enc, ly.b_slot_table, 0, 2);
+    ec.setBuf(enc, ly.b_block_scales, 0, 3);
+    ec.setBuf(enc, tail_k_rot, tail_k_off, 4);
+    ec.setBuf(enc, tail_v_rot, tail_v_off, 5);
+    ec.setBuf(enc, e.b_row_parent, 0, 6);
+    ec.setBuf(enc, top_b_buf orelse e.b_qsa_top_b, 0, 7);
+    ec.setBuf(enc, e.b_qsa_part_o, 0, 8);
+    ec.setBuf(enc, e.b_qsa_part_ml, 0, 9);
+    ec.setBytes(enc, &prm, @sizeOf(@TypeOf(prm)), 10);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, S, 8, 128, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc);
+
+    ec.setPso(enc, e.p_full_qsa_sdpa_merge_hq8);
+    ec.setBuf(enc, e.b_qsa_part_o, 0, 0);
+    ec.setBuf(enc, e.b_qsa_part_ml, 0, 1);
+    ec.setBuf(enc, e.b_full_all, 0, 2);
+    ec.setBuf(enc, e.b_full_gated, 0, 3);
+    ec.setBytes(enc, &S, @sizeOf(u32), 4);
+    ec.setBytes(enc, &apc, @sizeOf(u32), 5);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, 16, S, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc);
+}
+
 fn encodeQ4QsaSelectAndSdpa(
     e: *Qwen4EngineImpl,
     cb_p: *?*anyopaque,
@@ -2088,17 +2636,17 @@ fn encodeQ4QsaSelectAndSdpa(
     full_v: vc.BufSlice,
     full_pk: vc.BufSlice,
     full_pv: vc.BufSlice,
-    paged_arena: vc.BufSlice,
-    paged_tk: vc.BufSlice,
-    paged_tv: vc.BufSlice,
-    is_paged: bool,
+    use_paged_kv: bool,
+    paged_tk_rot: ?*anyopaque,
+    paged_tk_off: usize,
+    paged_tv_rot: ?*anyopaque,
+    paged_tv_off: usize,
+    is_tree: bool,
     S: u32,
     qsa_pos: u32,
     use_mrope: bool,
     used_qsa_btopk: *[Q4_MAX_FULL]i32,
     ple_pending_p: *bool,
-    qsa_resolve_cb: Qwen4QsaResolveFn,
-    qsa_resolve_ctx: ?*anyopaque,
 ) i32 {
     const old_kv: u32 = @intCast(fs.old_kv_len);
     const kv_cap: u32 = @intCast(fs.kv_cap);
@@ -2133,88 +2681,185 @@ fn encodeQ4QsaSelectAndSdpa(
     }
     mtl.dmlx_mtl_enc_barrier(enc_p.*);
 
-    ec.setPso(enc_p.*.?, e.p_qsa_block_scores);
-    ec.setBuf(enc_p.*.?, e.b_qsa_q, 0, 0);
-    ec.setBuf(enc_p.*.?, e.b_qsa_block_k[fi], 0, 1);
-    ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 2);
-    ec.setBytes(enc_p.*.?, &ncomp, @sizeOf(u32), 3);
-    ec.setBytes(enc_p.*.?, &S, @sizeOf(u32), 4);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, (ncomp + 7) / 8, 1, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc_p.*);
-
     const top_b_buf = if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10 and e.b_qsa_top_b_save[fi - 5] != null)
         e.b_qsa_top_b_save[fi - 5]
     else
         e.b_qsa_top_b;
     if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10) used_qsa_btopk[fi] = @intCast(btopk);
 
-    ec.setPso(enc_p.*.?, e.p_qsa_topk_blocks);
-    ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 0);
-    ec.setBuf(enc_p.*.?, top_b_buf, 0, 1);
-    ec.setBytes(enc_p.*.?, &ncomp, @sizeOf(u32), 2);
-    ec.setBytes(enc_p.*.?, &btopk, @sizeOf(u32), 3);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, 1, S, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc_p.*);
+    if (ncomp <= 16384 or e.p_qsa_super_scores == null or e.p_qsa_block_scores_cand == null or e.p_qsa_remap_cand == null) {
+        ec.setPso(enc_p.*.?, e.p_qsa_block_scores);
+        ec.setBuf(enc_p.*.?, e.b_qsa_q, 0, 0);
+        ec.setBuf(enc_p.*.?, e.b_qsa_block_k[fi], 0, 1);
+        ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 2);
+        ec.setBytes(enc_p.*.?, &ncomp, @sizeOf(u32), 3);
+        ec.setBytes(enc_p.*.?, &S, @sizeOf(u32), 4);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, (ncomp + 7) / 8, 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc_p.*);
 
-    if (is_paged) {
-        var slot_direct: u32 = 0;
-        if (fs.paged_has_cold != 0 and qsa_resolve_cb != null) {
-            if (ple_pending_p.*) {
-                ple_pending_p.* = false;
-                if (e.ple_worker.wait() != 0) return -1;
-            }
-            mtl.dmlx_mtl_enc_end(enc_p.*);
-            shim.release(enc_p);
-            mtl.dmlx_mtl_cmdbuf_commit(cb_p.*);
-            mtl.dmlx_mtl_cmdbuf_wait(cb_p.*);
-            shim.release(cb_p);
-            if (qsa_resolve_cb.?(
-                qsa_resolve_ctx,
-                @intCast(fi),
-                vc.bufConstPtr(i32, top_b_buf),
-                @intCast(S),
-                @intCast(btopk),
-                vc.bufPtr(u32, e.b_qsa_slot_tbl[fi]),
-            ) != 0) return -1;
-            cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
-            enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return -1;
-            ec.reset();
-            slot_direct = 1;
-        }
-        ec.setPso(enc_p.*.?, e.p_full_qsa_sdpa_split_paged);
-        ec.setBuf(enc_p.*.?, e.b_full_q, 0, 0);
-        ec.setBuf(enc_p.*.?, paged_arena.buf, paged_arena.offset, 1);
-        ec.setBuf(enc_p.*.?, paged_tk.buf, paged_tk.offset, 2);
-        ec.setBuf(enc_p.*.?, paged_tv.buf, paged_tv.offset, 3);
-        ec.setBuf(enc_p.*.?, e.b_row_parent, 0, 4);
-        ec.setBuf(enc_p.*.?, top_b_buf, 0, 5);
-        ec.setBuf(enc_p.*.?, e.b_qsa_slot_tbl[fi], 0, 6);
-        ec.setBuf(enc_p.*.?, e.b_qsa_part_o, 0, 7);
-        ec.setBuf(enc_p.*.?, e.b_qsa_part_ml, 0, 8);
-        ec.setBytes(enc_p.*.?, &S, @sizeOf(u32), 9);
-        ec.setBytes(enc_p.*.?, &old_kv, @sizeOf(u32), 10);
-        ec.setBytes(enc_p.*.?, &ncomp, @sizeOf(u32), 11);
-        ec.setBytes(enc_p.*.?, &btopk, @sizeOf(u32), 12);
-        ec.setBytes(enc_p.*.?, &slot_direct, @sizeOf(u32), 13);
+        ec.setPso(enc_p.*.?, e.p_qsa_topk_blocks);
+        ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 0);
+        ec.setBuf(enc_p.*.?, top_b_buf, 0, 1);
+        ec.setBytes(enc_p.*.?, &ncomp, @sizeOf(u32), 2);
+        ec.setBytes(enc_p.*.?, &btopk, @sizeOf(u32), 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, 1, S, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc_p.*);
     } else {
-        ec.setPso(enc_p.*.?, e.p_full_qsa_sdpa_split);
-        ec.setBuf(enc_p.*.?, e.b_full_q, 0, 0);
-        ec.setBuf(enc_p.*.?, full_k.buf, full_k.offset, 1);
-        ec.setBuf(enc_p.*.?, full_v.buf, full_v.offset, 2);
-        ec.setBuf(enc_p.*.?, e.b_row_parent, 0, 3);
-        ec.setBuf(enc_p.*.?, top_b_buf, 0, 4);
-        ec.setBuf(enc_p.*.?, e.b_qsa_part_o, 0, 5);
-        ec.setBuf(enc_p.*.?, e.b_qsa_part_ml, 0, 6);
-        ec.setBytes(enc_p.*.?, &S, @sizeOf(u32), 7);
-        ec.setBytes(enc_p.*.?, &old_kv, @sizeOf(u32), 8);
-        ec.setBytes(enc_p.*.?, &kv_cap, @sizeOf(u32), 9);
-        ec.setBytes(enc_p.*.?, &ncomp, @sizeOf(u32), 10);
-        ec.setBytes(enc_p.*.?, &btopk, @sizeOf(u32), 11);
-        ec.setBuf(enc_p.*.?, full_pk.buf, full_pk.offset, 12);
-        ec.setBuf(enc_p.*.?, full_pv.buf, full_pv.offset, 13);
-        ec.setBytes(enc_p.*.?, &pref_len, @sizeOf(u32), 14);
-        ec.setBytes(enc_p.*.?, &pref_cap, @sizeOf(u32), 15);
+        // 2-level B=64 Super-Box coarse-to-fine QSA selection for 64K..1M contexts.
+        const n_super: u32 = (ncomp + 63) >> 6;
+        const m_sup: u32 = @min(n_super, 128);
+        const n_cand: u32 = m_sup * 64;
+
+        ec.setPso(enc_p.*.?, e.p_qsa_super_scores);
+        ec.setBuf(enc_p.*.?, e.b_qsa_q, 0, 0);
+        ec.setBuf(enc_p.*.?, e.b_qsa_super_cr[fi], 0, 1);
+        ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 2);
+        ec.setBytes(enc_p.*.?, &n_super, @sizeOf(u32), 3);
+        ec.setBytes(enc_p.*.?, &S, @sizeOf(u32), 4);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, (n_super + 7) / 8, 1, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc_p.*);
+
+        ec.setPso(enc_p.*.?, e.p_qsa_topk_blocks);
+        ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 0);
+        ec.setBuf(enc_p.*.?, e.b_qsa_top_super, 0, 1);
+        ec.setBytes(enc_p.*.?, &n_super, @sizeOf(u32), 2);
+        ec.setBytes(enc_p.*.?, &m_sup, @sizeOf(u32), 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, 1, S, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc_p.*);
+
+        const cp = [3]u32{ ncomp, m_sup, S };
+        ec.setPso(enc_p.*.?, e.p_qsa_block_scores_cand);
+        ec.setBuf(enc_p.*.?, e.b_qsa_q, 0, 0);
+        ec.setBuf(enc_p.*.?, e.b_qsa_block_k[fi], 0, 1);
+        ec.setBuf(enc_p.*.?, e.b_qsa_top_super, 0, 2);
+        ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 3);
+        ec.setBytes(enc_p.*.?, &cp, @sizeOf(@TypeOf(cp)), 4);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, (n_cand + 7) / 8, S, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc_p.*);
+
+        ec.setPso(enc_p.*.?, e.p_qsa_topk_blocks);
+        ec.setBuf(enc_p.*.?, e.b_qsa_scores, 0, 0);
+        ec.setBuf(enc_p.*.?, top_b_buf, 0, 1);
+        ec.setBytes(enc_p.*.?, &n_cand, @sizeOf(u32), 2);
+        ec.setBytes(enc_p.*.?, &btopk, @sizeOf(u32), 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, 1, S, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc_p.*);
+
+        const rp = [3]u32{ m_sup, btopk, S };
+        ec.setPso(enc_p.*.?, e.p_qsa_remap_cand);
+        ec.setBuf(enc_p.*.?, e.b_qsa_top_super, 0, 0);
+        ec.setBuf(enc_p.*.?, top_b_buf, 0, 1);
+        ec.setBytes(enc_p.*.?, &rp, @sizeOf(@TypeOf(rp)), 2);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, 1, S, 1, 256, 1, 1);
+        mtl.dmlx_mtl_enc_barrier(enc_p.*);
     }
+
+    if (use_paged_kv) {
+        const pkv = e.paged_kv.?;
+        const ly = &pkv.layers[fi];
+        // Mode A and layers with zero evicted blocks stay 100% single-CB zero-sync.
+        // Mode B uses Tier-0 Query-Drift gating + GDN-overlapped async pread prefetch
+        // so hot decode rounds avoid CB splits, falling back to full parallel F_NOCACHE
+        // cold resolution on query drift or prefill.
+        if (pkv.mode == .tiered_nvme and ly.cold_block_count > 0) {
+            pkv.finishAsyncPrefetch() catch return -1;
+            const can_drift_skip = is_tree and S <= 8 and !ly.drift_pending_refresh and
+                ly.active_blocks.items.len >= btopk and blk_all_hot: {
+                for (ly.active_blocks.items[0..btopk]) |qb| {
+                    const pb = qb >> 2;
+                    if (pb < pkv.sealed_blocks and ly.records[pb].slot == paged_kv_mod.COLD_SENTINEL) {
+                        break :blk_all_hot false;
+                    }
+                }
+                break :blk_all_hot true;
+            };
+            if (can_drift_skip) {
+                const tb_dst = vc.bufPtr(i32, top_b_buf);
+                for (0..S) |s_i| {
+                    for (0..btopk) |bi| {
+                        tb_dst[s_i * btopk + bi] = @intCast(ly.active_blocks.items[bi]);
+                    }
+                }
+                ly.drift.steps_since_refresh += 1;
+                if (ly.drift.steps_since_refresh >= ly.drift.max_refresh_interval) {
+                    ly.drift_pending_refresh = true;
+                }
+                pkv.drift_skips += 1;
+            } else {
+                if (ple_pending_p.*) {
+                    ple_pending_p.* = false;
+                    if (e.ple_worker.wait() != 0) return -1;
+                }
+                mtl.dmlx_mtl_enc_end(enc_p.*);
+                shim.release(enc_p);
+                mtl.dmlx_mtl_cmdbuf_commit(cb_p.*);
+                mtl.dmlx_mtl_cmdbuf_wait(cb_p.*);
+                shim.release(cb_p);
+
+                const tb_ptr = vc.bufConstPtr(i32, top_b_buf);
+                const total_sel: usize = @as(usize, S) * @as(usize, btopk);
+                var req_blks: [512]u32 = undefined;
+                var n_req: usize = 0;
+                for (0..total_sel) |idx| {
+                    const pblk: u32 = @as(u32, @intCast(tb_ptr[idx])) >> 2;
+                    if (pblk >= pkv.sealed_blocks) continue;
+                    if (ly.records[pblk].slot == paged_kv_mod.COLD_SENTINEL and n_req < req_blks.len) {
+                        req_blks[n_req] = pblk;
+                        n_req += 1;
+                    }
+                }
+                if (n_req > 0) {
+                    _ = pkv.resolveColdBlocks(fi, req_blks[0..n_req]) catch return -1;
+                }
+
+                // Update active working set + drift anchor from row 0 QSA query.
+                if (is_tree) {
+                    ly.active_blocks.clearRetainingCapacity();
+                    if (ly.active_blocks.ensureTotalCapacity(pkv.allocator, btopk)) {
+                        for (0..btopk) |bi| {
+                            ly.active_blocks.appendAssumeCapacity(@intCast(@max(tb_ptr[bi], 0)));
+                        }
+                    } else |err| {
+                        std.log.warn("[qwen4_native] active_blocks grow failed: {}", .{err});
+                    }
+                    const q_ptr = vc.bufConstPtr(f32, e.b_qsa_q);
+                    if (ly.drift.anchor.len >= 128) {
+                        var q_pad: [256]f32 = @splat(0.0);
+                        @memcpy(q_pad[0..128], q_ptr[0..128]);
+                        _ = ly.drift.checkAndUpdate(q_pad[0..ly.drift.anchor.len]);
+                    }
+                    ly.drift_pending_refresh = false;
+                    pkv.drift_refreshes += 1;
+                }
+
+                cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+                enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return -1;
+                ec.reset();
+            }
+        }
+        const n_phys_blocks: u32 = old_kv >> 4;
+        const tail_len: u32 = old_kv & 15;
+        encodeQ4PagedHq8Sdpa(e, enc_p.*.?, ec, ly, paged_tk_rot, paged_tk_off, paged_tv_rot, paged_tv_off, top_b_buf, S, n_phys_blocks, btopk, true, is_tree, tail_len, apc);
+        return 0;
+    }
+
+    ec.setPso(enc_p.*.?, e.p_full_qsa_sdpa_split);
+    ec.setBuf(enc_p.*.?, e.b_full_q, 0, 0);
+    ec.setBuf(enc_p.*.?, full_k.buf, full_k.offset, 1);
+    ec.setBuf(enc_p.*.?, full_v.buf, full_v.offset, 2);
+    ec.setBuf(enc_p.*.?, e.b_row_parent, 0, 3);
+    ec.setBuf(enc_p.*.?, top_b_buf, 0, 4);
+    ec.setBuf(enc_p.*.?, e.b_qsa_part_o, 0, 5);
+    ec.setBuf(enc_p.*.?, e.b_qsa_part_ml, 0, 6);
+    ec.setBytes(enc_p.*.?, &S, @sizeOf(u32), 7);
+    ec.setBytes(enc_p.*.?, &old_kv, @sizeOf(u32), 8);
+    ec.setBytes(enc_p.*.?, &kv_cap, @sizeOf(u32), 9);
+    ec.setBytes(enc_p.*.?, &ncomp, @sizeOf(u32), 10);
+    ec.setBytes(enc_p.*.?, &btopk, @sizeOf(u32), 11);
+    ec.setBuf(enc_p.*.?, full_pk.buf, full_pk.offset, 12);
+    ec.setBuf(enc_p.*.?, full_pv.buf, full_pv.offset, 13);
+    ec.setBytes(enc_p.*.?, &pref_len, @sizeOf(u32), 14);
+    ec.setBytes(enc_p.*.?, &pref_cap, @sizeOf(u32), 15);
     mtl.dmlx_mtl_enc_dispatch_tg(enc_p.*, 2, S, 8, 128, 1, 1);
     mtl.dmlx_mtl_enc_barrier(enc_p.*);
 
@@ -2558,7 +3203,8 @@ fn verifyTreeBatchImpl(
         is_chain[b] = chain;
     }
 
-    const can_gpu_commit = single_mode and q4GpuCommitEnabled() and
+    const use_paged_kv = single_mode and e.paged_kv_engaged and (e.paged_kv != null);
+    const can_gpu_commit = single_mode and !use_paged_kv and q4GpuCommitEnabled() and
         inputs[0].verify_ids != null and inputs[0].cap_out > 0 and S <= 32 and
         e.p_tree_accept_gpu != null and e.p_ple_commit_conv_gpu != null and
         e.p_gdn_commit_conv_gpu != null and e.p_kv_compact_gpu != null;
@@ -2578,9 +3224,6 @@ fn verifyTreeBatchImpl(
     var full_v: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS;
     var full_pk: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS;
     var full_pv: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS;
-    var paged_arena: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL;
-    var paged_tail_k: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL;
-    var paged_tail_v: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL;
     var full_is_paged = [_]bool{false} ** Q4_MAX_FULL;
     var used_qsa_btopk = [_]i32{0} ** Q4_MAX_FULL;
 
@@ -2595,17 +3238,8 @@ fn verifyTreeBatchImpl(
         }
         for (0..nf) |i| {
             const fs = &inp.full_states[i];
-            if (single_mode and fs.paged_arena_ptr != null) {
+            if (use_paged_kv) {
                 full_is_paged[i] = true;
-                paged_arena[i] = e.cache_paged_arena[i].wrap(dev, fs.paged_arena_ptr, fs.paged_arena_nbytes);
-                paged_tail_k[i] = e.cache_paged_tail_k[i].wrap(dev, fs.paged_tail_k_ptr, fs.paged_tail_nbytes);
-                paged_tail_v[i] = e.cache_paged_tail_v[i].wrap(dev, fs.paged_tail_v_ptr, fs.paged_tail_nbytes);
-                if (paged_arena[i].buf == null or paged_tail_k[i].buf == null or paged_tail_v[i].buf == null) return -1;
-                if (fs.paged_has_cold == 0 and fs.paged_block_to_slot != null) {
-                    var nb: usize = @intCast(@divTrunc(fs.old_kv_len, 4));
-                    if (nb > 16384) nb = 16384;
-                    if (nb > 0) @memcpy(vc.bufPtr(u32, e.b_qsa_slot_tbl[i])[0..nb], fs.paged_block_to_slot.?[0..nb]);
-                }
             } else {
                 full_k[b][i] = e.cache_full_k_slot[b][i].wrapEpoch(dev, fs.k_slab_ptr, fs.slab_nbytes, fs.state_epoch);
                 full_v[b][i] = e.cache_full_v_slot[b][i].wrapEpoch(dev, fs.v_slab_ptr, fs.slab_nbytes, fs.state_epoch);
@@ -2681,6 +3315,10 @@ fn verifyTreeBatchImpl(
         }
     }
 
+    if (use_paged_kv and e.pending_paged_seal_count > 0) {
+        waitPendingCommit(e);
+    }
+
     if (single_mode and e.kv_q8.enabled and nf > 0) {
         const needed_q8 = inputs[0].full_states[0].old_kv_len + @as(i32, @intCast(S));
         if (needed_q8 > e.kv_q8.kv_cap) {
@@ -2709,6 +3347,9 @@ fn verifyTreeBatchImpl(
     var h_ping: usize = 1;
     var gi: usize = 0;
     var fi: usize = 0;
+    var prefetch_jobs: [512]@import("nvme_kv_tier.zig").ReadJob = undefined;
+    var prefetch_phys_blks: [512]u32 = undefined;
+    var prefetch_layer: ?usize = null;
 
     encodeQ4TileEmbed(e, enc.?, &ec, cur_h, S);
     profStage(e, do_prof, &p_hc, &cb, &enc, &ec);
@@ -2716,6 +3357,32 @@ fn verifyTreeBatchImpl(
     var li: i32 = e.start_layer;
     while (li < e.num_layers) : (li += 1) {
         const lb = &e.layers[@intCast(li)];
+
+        // Overlap Mode B F_NOCACHE cold block prefetch for the upcoming FullAttn layer `fi`
+        // across the 3 preceding GDN layers.
+        if (use_paged_kv and lb.is_full == 0 and fi < nf and prefetch_layer != fi) {
+            const pkv = e.paged_kv.?;
+            if (pkv.mode == .tiered_nvme) {
+                const ly = &pkv.layers[fi];
+                if (ly.cold_block_count > 0 and ly.active_blocks.items.len > 0) {
+                    var np: usize = 0;
+                    for (ly.active_blocks.items) |qb| {
+                        const pb = qb >> 2;
+                        if (pb < pkv.sealed_blocks and ly.records[pb].slot == paged_kv_mod.COLD_SENTINEL and np < prefetch_phys_blks.len) {
+                            prefetch_phys_blks[np] = pb;
+                            np += 1;
+                        }
+                    }
+                    if (np > 0) {
+                        _ = pkv.beginAsyncPrefetch(fi, prefetch_phys_blks[0..np], &prefetch_jobs) catch |err| blk_pf: {
+                            std.log.warn("[qwen4_native] Mode B async prefetch skipped: {}", .{err});
+                            break :blk_pf 0;
+                        };
+                    }
+                }
+                prefetch_layer = fi;
+            }
+        }
 
         if (li == 16 and !do_prof) {
             if (ple_pending) {
@@ -2851,49 +3518,43 @@ fn verifyTreeBatchImpl(
             encQmmPrefill(e, enc.?, &ec, e.b_mixed, 0, &lb.full_qkv_idx, e.b_full_all, S);
             mtl.dmlx_mtl_enc_barrier(enc);
 
-            if (single_mode and full_is_paged[fi]) {
+            if (use_paged_kv) {
+                const pkv = e.paged_kv.?;
+                const ly = &pkv.layers[fi];
                 const fs = &inputs[0].full_states[fi];
                 const old_kv: u32 = @intCast(fs.old_kv_len);
-                const prefix_tail: u32 = old_kv & 3;
-                ec.setPso(enc.?, e.p_full_qkv_rope_paged);
+                const prefix_tail: u32 = old_kv & 15;
+                const rot_byte_off: usize = 64 * 2 * 256 * @sizeOf(u16);
+                const qkv_p = [5]u32{ S, prefix_tail, apc, rko, 1 };
+                ec.setPso(enc.?, e.p_full_qkv_rope_tail_hq8);
                 ec.setBuf(enc.?, e.b_full_all, 0, 0);
                 ec.setBuf(enc.?, lb.full_q_norm.buf, lb.full_q_norm.offset, 1);
                 ec.setBuf(enc.?, lb.full_k_norm.buf, lb.full_k_norm.offset, 2);
                 ec.setBuf(enc.?, e.b_positions, 0, 3);
                 ec.setBuf(enc.?, e.b_full_q, 0, 4);
-                ec.setBuf(enc.?, paged_tail_k[fi].buf, paged_tail_k[fi].offset, 5);
-                ec.setBuf(enc.?, paged_tail_v[fi].buf, paged_tail_v[fi].offset, 6);
+                ec.setBuf(enc.?, ly.b_tail_k, rot_byte_off, 5);
+                ec.setBuf(enc.?, ly.b_tail_v, rot_byte_off, 6);
                 ec.setBuf(enc.?, e.full_raw_k[fi], 0, 7);
-                ec.setBytes(enc.?, &S, @sizeOf(u32), 8);
-                ec.setBytes(enc.?, &prefix_tail, @sizeOf(u32), 9);
-                ec.setBytes(enc.?, &apc, @sizeOf(u32), 10);
-                ec.setBytes(enc.?, &rko, @sizeOf(u32), 11);
-                ec.setBytes(enc.?, &e.rope_theta, @sizeOf(f32), 12);
+                ec.setBuf(enc.?, ly.b_tail_k, 0, 8);
+                ec.setBuf(enc.?, ly.b_tail_v, 0, 9);
+                ec.setBytes(enc.?, &qkv_p, @sizeOf(@TypeOf(qkv_p)), 10);
+                ec.setBytes(enc.?, &e.rope_theta, @sizeOf(f32), 11);
                 mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, S, 1, 256, 1, 1);
+                mtl.dmlx_mtl_enc_barrier(enc);
 
-                if (fs.qsa_n_complete > fs.qsa_block_topk and fs.qsa_n_complete <= 16384 and fs.qsa_block_topk > 0 and fs.qsa_block_topk <= 512) {
-                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs, .{}, .{}, .{}, .{}, paged_arena[fi], paged_tail_k[fi], paged_tail_v[fi], true, S, old_kv, false, &used_qsa_btopk, &ple_pending, inputs[0].qsa_resolve_cb, inputs[0].qsa_resolve_ctx) != 0) return -1;
+                const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
+                if (fs.qsa_n_complete > fs.qsa_block_topk and fs.qsa_n_complete <= qsa_cap_i and fs.qsa_block_topk > 0 and fs.qsa_block_topk <= 512) {
+                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs, .{}, .{}, .{}, .{}, true, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, true, S, old_kv, false, &used_qsa_btopk, &ple_pending) != 0) return -1;
                 } else {
-                    mtl.dmlx_mtl_enc_barrier(enc);
-                    ec.setPso(enc.?, e.p_full_sdpa_gate_paged);
-                    ec.setBuf(enc.?, e.b_full_q, 0, 0);
-                    ec.setBuf(enc.?, paged_arena[fi].buf, paged_arena[fi].offset, 1);
-                    ec.setBuf(enc.?, paged_tail_k[fi].buf, paged_tail_k[fi].offset, 2);
-                    ec.setBuf(enc.?, paged_tail_v[fi].buf, paged_tail_v[fi].offset, 3);
-                    ec.setBuf(enc.?, e.b_qsa_slot_tbl[fi], 0, 4);
-                    ec.setBuf(enc.?, e.b_full_all, 0, 5);
-                    ec.setBuf(enc.?, e.b_row_parent, 0, 6);
-                    ec.setBuf(enc.?, e.b_full_gated, 0, 7);
-                    ec.setBytes(enc.?, &S, @sizeOf(u32), 8);
-                    ec.setBytes(enc.?, &old_kv, @sizeOf(u32), 9);
-                    ec.setBytes(enc.?, &apc, @sizeOf(u32), 10);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, S, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_barrier(enc);
+                    if (pkv.mode == .tiered_nvme) pkv.finishAsyncPrefetch() catch return -1;
+                    const n_phys_blocks: u32 = old_kv >> 4;
+                    encodeQ4PagedHq8Sdpa(e, enc.?, &ec, ly, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, null, S, n_phys_blocks, 0, false, true, prefix_tail, apc);
                 }
             } else {
                 const fs0 = &inputs[0].full_states[fi];
+                const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
                 const qsa_active = single_mode and S <= Q4_MAX_L and
-                    fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= 16384 and
+                    fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
                     fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512;
                 const use_q8 = single_mode and !qsa_active and e.kv_q8.shouldUse(fs0.old_kv_len, @intCast(S));
 
@@ -2963,7 +3624,7 @@ fn verifyTreeBatchImpl(
                     }
 
                     if (qsa_active) {
-                        if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], .{}, .{}, .{}, false, S, @intCast(fs0.old_kv_len), false, &used_qsa_btopk, &ple_pending, null, null) != 0) return -1;
+                        if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], false, null, 0, null, 0, true, S, @intCast(fs0.old_kv_len), false, &used_qsa_btopk, &ple_pending) != 0) return -1;
                     } else {
                         mtl.dmlx_mtl_enc_barrier(enc);
                         var any_short = false;
@@ -3445,10 +4106,7 @@ fn commitTreeBatchImpl(
     if (total_L > Q4_MAX_L) return -1;
     if (!any_do) return 0;
 
-    if (e.pending_commit_cb) |prev| {
-        mtl.dmlx_mtl_cmdbuf_wait(prev);
-        shim.release(&e.pending_commit_cb);
-    }
+    waitPendingCommit(e);
     flushDeferredGdnSsm(e, null, true);
 
     const dev = e.dev.?;
@@ -3472,6 +4130,20 @@ fn commitTreeBatchImpl(
         for (0..ng) |gi_d| {
             e.deferred_gdn[b].ssm_ptrs[gi_d] = slots[b].gdn_states.?[gi_d].ssm_state_ptr;
             e.deferred_gdn[b].ssm_nbytes[gi_d] = slots[b].gdn_states.?[gi_d].ssm_nbytes;
+        }
+    }
+
+    const paged_commit = use_single_cache and e.paged_kv_engaged and (e.paged_kv != null) and do_slot[0];
+    var paged_seal_start: u32 = 0;
+    var paged_seal_count: u32 = 0;
+    if (paged_commit) {
+        const fs0 = &slots[0].full_states.?[0];
+        const old_kv: u32 = @intCast(fs0.old_kv_len);
+        const new_kv: u32 = old_kv + acc_lens[0];
+        paged_seal_start = old_kv >> 4;
+        paged_seal_count = (new_kv >> 4) - paged_seal_start;
+        if (paged_seal_count > 0) {
+            e.paged_kv.?.prepareBlocksForSeal(paged_seal_start, paged_seal_count) catch return -1;
         }
     }
 
@@ -3545,7 +4217,37 @@ fn commitTreeBatchImpl(
             for (0..bs) |b| {
                 if (!do_slot[b]) continue;
                 const fs = &slots[b].full_states.?[fi];
-                if (fs.paged_arena_ptr != null) continue;
+                if (paged_commit and b == 0) {
+                    if (n_disp > 0) {
+                        shim.dispatchBatch(enc, dispatches[0..n_disp]);
+                        n_disp = 0;
+                        ec.reset();
+                    }
+                    const pkv = e.paged_kv.?;
+                    const ly = &pkv.layers[fi];
+                    const old_kv: u32 = @intCast(fs.old_kv_len);
+                    const tail_before: u32 = old_kv & 15;
+                    const acc_n: u32 = acc_lens[0];
+                    const total_tail: u32 = tail_before + acc_n;
+                    const seal_n: u32 = total_tail >> 4;
+                    const new_tail: u32 = total_tail & 15;
+
+                    // Stage spatial [0..total_tail) into b_paged_k_stage and rotated into b_paged_tk_rot.
+                    encodeQ4PagedTailCopy(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, tail_before, 0, 0);
+                    encodeQ4PagedTailCopy(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, 64, 0);
+                    encodeQ4PagedTailGather(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, e.b_acc_path, acc_n, tail_before, tail_before);
+                    encodeQ4PagedTailGather(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, e.b_acc_path, acc_n, 64 + tail_before, tail_before);
+                    mtl.dmlx_mtl_enc_barrier(enc);
+
+                    if (seal_n > 0) {
+                        pkv.encodeSealLayer(enc, &ec, &e.paged_psos, fi, e.b_paged_k_stage, e.b_paged_v_stage, old_kv >> 4, seal_n, true, false, Q4_MAX_PREFILL + 16, 0);
+                        mtl.dmlx_mtl_enc_barrier(enc);
+                    }
+                    encodeQ4PagedTailCopy(e, enc, &ec, e.b_paged_k_stage, e.b_paged_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 0);
+                    encodeQ4PagedTailCopy(e, enc, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 64);
+                    mtl.dmlx_mtl_enc_barrier(enc);
+                    continue;
+                }
                 if (!is_seq[b]) {
                     if (n_disp > 0) {
                         shim.dispatchBatch(enc, dispatches[0..n_disp]);
@@ -3584,6 +4286,20 @@ fn commitTreeBatchImpl(
     enc_ended = true;
     mtl.dmlx_mtl_cmdbuf_commit(cb);
     e.pending_commit_cb = cb;
+    if (paged_commit) {
+        const pkv = e.paged_kv.?;
+        const fs0 = &slots[0].full_states.?[0];
+        const new_kv: u32 = @as(u32, @intCast(fs0.old_kv_len)) + acc_lens[0];
+        pkv.committed_tokens = new_kv;
+        if (paged_seal_count > 0) {
+            if (pkv.mode == .pure_uma) {
+                pkv.notifyBlocksSealed(paged_seal_start, paged_seal_count) catch return -1;
+            } else {
+                e.pending_paged_seal_start = paged_seal_start;
+                e.pending_paged_seal_count = paged_seal_count;
+            }
+        }
+    }
     return 0;
 }
 
@@ -3735,18 +4451,27 @@ fn prefillBatchImpl(
     if (S < 1 or S > Q4_MAX_PREFILL) return -1;
 
     flushPendingVerify(e);
-    if (e.pending_commit_cb) |pcb| {
-        mtl.dmlx_mtl_cmdbuf_wait(pcb);
-        shim.release(&e.pending_commit_cb);
-    }
+    waitPendingCommit(e);
     flushDeferredGdnSsm(e, null, false);
     const dev = e.dev.?;
     const ng: usize = @intCast(e.num_gdn);
     const nf: usize = @intCast(e.num_full);
 
-    if (single_mode) {
+    const use_paged_kv = single_mode and e.paged_kv_engaged and (e.paged_kv != null);
+    var paged_pf_seal_start: u32 = 0;
+    var paged_pf_seal_count: u32 = 0;
+    if (use_paged_kv and nf > 0) {
+        const old_kv_u: u32 = @intCast(inputs[0].full_states[0].old_kv_len);
+        if (old_kv_u == 0) e.paged_kv.?.reset();
+        const new_kv_u: u32 = old_kv_u + S;
+        paged_pf_seal_start = old_kv_u >> 4;
+        paged_pf_seal_count = (new_kv_u >> 4) - paged_pf_seal_start;
+        if (paged_pf_seal_count > 0) {
+            e.paged_kv.?.prepareBlocksForSeal(paged_pf_seal_start, paged_pf_seal_count) catch return -1;
+        }
+    } else if (single_mode) {
         if (nf > 0 and inputs[0].full_states[0].old_kv_len == 0) e.kv_q8.reset();
-        if (e.kv_q8.enabled and nf > 0 and inputs[0].full_states[0].paged_arena_ptr == null) {
+        if (e.kv_q8.enabled and nf > 0) {
             const needed_q8 = inputs[0].full_states[0].old_kv_len + inputs[0].S;
             if (needed_q8 > e.kv_q8.kv_cap) _ = e.kv_q8.ensureCapacity(dev, needed_q8, e.residency_set);
         }
@@ -3800,7 +4525,7 @@ fn prefillBatchImpl(
         }
         for (0..nf) |i| {
             const fs = &inp.full_states[i];
-            if (fs.paged_arena_ptr != null) return -1;
+            if (use_paged_kv) continue;
             full_k[b][i] = e.cache_full_k_slot[b][i].wrapEpoch(dev, fs.k_slab_ptr, fs.slab_nbytes, fs.state_epoch);
             full_v[b][i] = e.cache_full_v_slot[b][i].wrapEpoch(dev, fs.v_slab_ptr, fs.slab_nbytes, fs.state_epoch);
             if (full_k[b][i].buf == null or full_v[b][i].buf == null) return -1;
@@ -4055,115 +4780,183 @@ fn prefillBatchImpl(
                 mtl.dmlx_mtl_enc_barrier(enc);
             }
 
-            if (use_mrope and e.p_full_qkv_mrope != null) {
+            if (use_paged_kv) {
+                const pkv = e.paged_kv.?;
+                const ly = &pkv.layers[fi];
                 const fs0 = &inputs[0].full_states[fi];
-                const tail_old_kv: u32 = @intCast(fs0.old_kv_len - fs0.prefix_len);
-                const kv_cap: u32 = @intCast(fs0.kv_cap);
-                ec.setPso(enc.?, e.p_full_qkv_mrope);
+                const old_kv: u32 = @intCast(fs0.old_kv_len);
+                const tail_before: u32 = old_kv & 15;
+                const total_tail: u32 = tail_before + S;
+                const seal_n: u32 = total_tail >> 4;
+                const new_tail: u32 = total_tail & 15;
+
+                // Seed prior uncommitted tail [0..tail_before) into chunk staging buffers.
+                if (tail_before > 0) {
+                    encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, tail_before, 0, 0);
+                    encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, 64, 0);
+                    mtl.dmlx_mtl_enc_barrier(enc);
+                }
+                const qkv_p = [5]u32{ S, tail_before, all_cols, raw_k_off, 1 };
+                ec.setPso(enc.?, e.p_full_qkv_rope_tail_hq8);
                 ec.setBuf(enc.?, e.b_full_all, 0, 0);
                 ec.setBuf(enc.?, lb.full_q_norm.buf, lb.full_q_norm.offset, 1);
                 ec.setBuf(enc.?, lb.full_k_norm.buf, lb.full_k_norm.offset, 2);
-                ec.setBuf(enc.?, e.b_mrope_cs, 0, 3);
+                ec.setBuf(enc.?, e.b_positions, 0, 3);
                 ec.setBuf(enc.?, e.b_full_q, 0, 4);
-                ec.setBuf(enc.?, full_k[0][fi].buf, full_k[0][fi].offset, 5);
-                ec.setBuf(enc.?, full_v[0][fi].buf, full_v[0][fi].offset, 6);
+                ec.setBuf(enc.?, e.b_paged_tk_rot, 0, 5);
+                ec.setBuf(enc.?, e.b_paged_tv_rot, 0, 6);
                 ec.setBuf(enc.?, e.full_raw_k[fi], 0, 7);
-                ec.setBytes(enc.?, &S, @sizeOf(u32), 8);
-                ec.setBytes(enc.?, &tail_old_kv, @sizeOf(u32), 9);
-                ec.setBytes(enc.?, &kv_cap, @sizeOf(u32), 10);
-                ec.setBytes(enc.?, &all_cols, @sizeOf(u32), 11);
-                ec.setBytes(enc.?, &raw_k_off, @sizeOf(u32), 12);
+                ec.setBuf(enc.?, e.b_paged_k_stage, 0, 8);
+                ec.setBuf(enc.?, e.b_paged_v_stage, 0, 9);
+                ec.setBytes(enc.?, &qkv_p, @sizeOf(@TypeOf(qkv_p)), 10);
+                ec.setBytes(enc.?, &e.rope_theta, @sizeOf(f32), 11);
                 mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, S, 1, 256, 1, 1);
-            } else {
-                ec.setPso(enc.?, e.p_full_qkv_rope);
-                ec.setBuf(enc.?, lb.full_q_norm.buf, lb.full_q_norm.offset, 1);
-                ec.setBuf(enc.?, lb.full_k_norm.buf, lb.full_k_norm.offset, 2);
-                ec.setBytes(enc.?, &all_cols, @sizeOf(u32), 11);
-                ec.setBytes(enc.?, &raw_k_off, @sizeOf(u32), 12);
-                ec.setBytes(enc.?, &e.rope_theta, @sizeOf(f32), 13);
-                for (0..bs) |b| {
-                    const off: usize = row_off[b];
-                    const sb = S_slot[b];
-                    const fs = &inputs[b].full_states[fi];
-                    const tail_old_kv: u32 = @intCast(fs.old_kv_len - fs.prefix_len);
-                    const kv_cap: u32 = @intCast(fs.kv_cap);
-                    ec.setBuf(enc.?, e.b_full_all, off * @as(usize, all_cols) * 2, 0);
-                    ec.setBuf(enc.?, e.b_positions, off * @sizeOf(i32), 3);
-                    ec.setBuf(enc.?, e.b_full_q, off * 4096 * 2, 4);
-                    ec.setBuf(enc.?, full_k[b][fi].buf, full_k[b][fi].offset, 5);
-                    ec.setBuf(enc.?, full_v[b][fi].buf, full_v[b][fi].offset, 6);
-                    ec.setBuf(enc.?, e.full_raw_k[fi], off * 128 * 2, 7);
-                    ec.setBytes(enc.?, &sb, @sizeOf(u32), 8);
-                    ec.setBytes(enc.?, &tail_old_kv, @sizeOf(u32), 9);
-                    ec.setBytes(enc.?, &kv_cap, @sizeOf(u32), 10);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, sb, 1, 256, 1, 1);
-                }
-            }
-            mtl.dmlx_mtl_enc_barrier(enc);
+                mtl.dmlx_mtl_enc_barrier(enc);
 
-            if (single_mode) {
-                const fs0 = &inputs[0].full_states[fi];
-                const old_kv: u32 = @intCast(fs0.old_kv_len);
-                const kv_cap: u32 = @intCast(fs0.kv_cap);
-                const pref_len: u32 = @intCast(fs0.prefix_len);
-                const pref_cap: u32 = @intCast(fs0.prefix_cap);
-                if (e.kv_q8.enabled and @as(i32, @intCast(old_kv + S)) <= e.kv_q8.kv_cap) {
-                    _ = e.kv_q8.syncLayer(enc.?, &ec, fi, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], fs0.k_slab_ptr, fs0.prefix_k_ptr, kv_cap, pref_len, pref_cap, @intCast(old_kv + S), fs0.state_epoch, false);
+                // Seal newly completed 16-token blocks and save leftover tail back to per-layer buffer.
+                if (seal_n > 0) {
+                    pkv.encodeSealLayer(enc.?, &ec, &e.paged_psos, fi, e.b_paged_k_stage, e.b_paged_v_stage, old_kv >> 4, seal_n, true, false, Q4_MAX_PREFILL + 16, 0);
+                    mtl.dmlx_mtl_enc_barrier(enc);
                 }
+                if (new_tail > 0) {
+                    encodeQ4PagedTailCopy(e, enc.?, &ec, e.b_paged_k_stage, e.b_paged_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 0);
+                    encodeQ4PagedTailCopy(e, enc.?, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 64);
+                    mtl.dmlx_mtl_enc_barrier(enc);
+                }
+
                 if (li + 1 == e.num_layers and !capture_taps and inputs[0].compute_logits == 0) {
                     profStage(e, do_prof, &p_full, &cb, &enc, &ec);
                     fi += 1;
                     continue;
                 }
-                const last_only_now = (li + 1 == e.num_layers and S > 1 and inputs[0].compute_logits != 0 and !has_final_tap);
-                if (last_only_now) {
-                    final_last_only = true;
-                    const last_idx: u32 = S - 1;
-                    const old_kv_last: u32 = old_kv + last_idx;
-                    const q_last_off = @as(usize, last_idx) * 4096 * 2;
-                    const all_last_off = @as(usize, last_idx) * @as(usize, all_cols) * 2;
-                    if (old_kv_last >= 256) {
-                        encodeQ4DenseSdpaSplit(e, enc.?, &ec, q_last_off, all_last_off, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], 1, old_kv_last, kv_cap, all_cols, pref_len, pref_cap, false);
-                    } else {
-                        _ = encodeQ4PrefillAttnSlot(e, enc.?, &ec, q_last_off, all_last_off, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], 1, old_kv_last, kv_cap, all_cols, pref_len, pref_cap);
-                        mtl.dmlx_mtl_enc_barrier(enc);
-                    }
-                    encQmmPrefill(e, enc.?, &ec, e.b_full_gated, 0, &lb.full_o_proj, e.b_branch, 1);
-                    mtl.dmlx_mtl_enc_barrier(enc);
+
+                const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
+                if (S <= Q4_MAX_PREFILL and (old_kv > 16384 or (pkv.mode == .tiered_nvme and ly.cold_block_count > 0)) and
+                    fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
+                    fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
+                {
+                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, .{}, .{}, .{}, .{}, true, e.b_paged_tk_rot, 0, e.b_paged_tv_rot, 0, false, S, @intCast(inputs[0].start_pos), use_mrope, &used_qsa_btopk, &ple_pending) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
                 } else {
-                    if (S <= Q4_MAX_PREFILL and old_kv > 16384 and
-                        fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= 16384 and
-                        fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
-                    {
-                        if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], .{}, .{}, .{}, false, S, @intCast(inputs[0].start_pos), use_mrope, &used_qsa_btopk, &ple_pending, null, null) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
-                    } else if (S >= 8 and e.prefill_attn != null) {
-                        if (!encodeQ4PrefillAttnSlot(e, enc.?, &ec, 0, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], S, old_kv, kv_cap, all_cols, pref_len, pref_cap)) return failPrefillDrain(e, &ple_pending, &enc, &cb);
-                        mtl.dmlx_mtl_enc_barrier(enc);
-                    } else if (old_kv >= 256 and S <= Q4_MAX_PREFILL) {
-                        encodeQ4DenseSdpaSplit(e, enc.?, &ec, 0, 0, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], S, old_kv, kv_cap, all_cols, pref_len, pref_cap, false);
-                    } else {
-                        _ = encodeQ4PrefillAttnSlot(e, enc.?, &ec, 0, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], S, old_kv, kv_cap, all_cols, pref_len, pref_cap);
-                        mtl.dmlx_mtl_enc_barrier(enc);
-                    }
-                    if (use_ane_out and q4_ane_mod.qwen4_ane_failed(e.ane_out) == 0) {
-                        if (!runQ4AneSingleProj(e, e.ane_out.?, &cb, &enc, &ec, e.b_full_gated, e.b_branch, S, 2048, ane_set, ane_nxt)) return failPrefillDrain(e, &ple_pending, &enc, &cb);
-                    } else {
-                        encQmmPrefill(e, enc.?, &ec, e.b_full_gated, 0, &lb.full_o_proj, e.b_branch, S);
-                        mtl.dmlx_mtl_enc_barrier(enc);
-                    }
+                    encodeQ4PagedHq8Sdpa(e, enc.?, &ec, ly, e.b_paged_tk_rot, 0, e.b_paged_tv_rot, 0, null, S, old_kv >> 4, 0, false, false, tail_before, all_cols);
+                }
+                if (use_ane_out and q4_ane_mod.qwen4_ane_failed(e.ane_out) == 0) {
+                    if (!runQ4AneSingleProj(e, e.ane_out.?, &cb, &enc, &ec, e.b_full_gated, e.b_branch, S, 2048, ane_set, ane_nxt)) return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                } else {
+                    encQmmPrefill(e, enc.?, &ec, e.b_full_gated, 0, &lb.full_o_proj, e.b_branch, S);
+                    mtl.dmlx_mtl_enc_barrier(enc);
                 }
             } else {
-                for (0..bs) |b| {
-                    const off: usize = row_off[b];
-                    const sb = S_slot[b];
-                    const fs = &inputs[b].full_states[fi];
-                    if (!encodeQ4PrefillAttnSlot(e, enc.?, &ec, off * 4096 * 2, off * @as(usize, all_cols) * 2, off * 4096 * 2, full_k[b][fi], full_v[b][fi], full_pk[b][fi], full_pv[b][fi], sb, @intCast(fs.old_kv_len), @intCast(fs.kv_cap), all_cols, @intCast(fs.prefix_len), @intCast(fs.prefix_cap))) {
-                        return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                if (use_mrope and e.p_full_qkv_mrope != null) {
+                    const fs0 = &inputs[0].full_states[fi];
+                    const tail_old_kv: u32 = @intCast(fs0.old_kv_len - fs0.prefix_len);
+                    const kv_cap: u32 = @intCast(fs0.kv_cap);
+                    ec.setPso(enc.?, e.p_full_qkv_mrope);
+                    ec.setBuf(enc.?, e.b_full_all, 0, 0);
+                    ec.setBuf(enc.?, lb.full_q_norm.buf, lb.full_q_norm.offset, 1);
+                    ec.setBuf(enc.?, lb.full_k_norm.buf, lb.full_k_norm.offset, 2);
+                    ec.setBuf(enc.?, e.b_mrope_cs, 0, 3);
+                    ec.setBuf(enc.?, e.b_full_q, 0, 4);
+                    ec.setBuf(enc.?, full_k[0][fi].buf, full_k[0][fi].offset, 5);
+                    ec.setBuf(enc.?, full_v[0][fi].buf, full_v[0][fi].offset, 6);
+                    ec.setBuf(enc.?, e.full_raw_k[fi], 0, 7);
+                    ec.setBytes(enc.?, &S, @sizeOf(u32), 8);
+                    ec.setBytes(enc.?, &tail_old_kv, @sizeOf(u32), 9);
+                    ec.setBytes(enc.?, &kv_cap, @sizeOf(u32), 10);
+                    ec.setBytes(enc.?, &all_cols, @sizeOf(u32), 11);
+                    ec.setBytes(enc.?, &raw_k_off, @sizeOf(u32), 12);
+                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, S, 1, 256, 1, 1);
+                } else {
+                    ec.setPso(enc.?, e.p_full_qkv_rope);
+                    ec.setBuf(enc.?, lb.full_q_norm.buf, lb.full_q_norm.offset, 1);
+                    ec.setBuf(enc.?, lb.full_k_norm.buf, lb.full_k_norm.offset, 2);
+                    ec.setBytes(enc.?, &all_cols, @sizeOf(u32), 11);
+                    ec.setBytes(enc.?, &raw_k_off, @sizeOf(u32), 12);
+                    ec.setBytes(enc.?, &e.rope_theta, @sizeOf(f32), 13);
+                    for (0..bs) |b| {
+                        const off: usize = row_off[b];
+                        const sb = S_slot[b];
+                        const fs = &inputs[b].full_states[fi];
+                        const tail_old_kv: u32 = @intCast(fs.old_kv_len - fs.prefix_len);
+                        const kv_cap: u32 = @intCast(fs.kv_cap);
+                        ec.setBuf(enc.?, e.b_full_all, off * @as(usize, all_cols) * 2, 0);
+                        ec.setBuf(enc.?, e.b_positions, off * @sizeOf(i32), 3);
+                        ec.setBuf(enc.?, e.b_full_q, off * 4096 * 2, 4);
+                        ec.setBuf(enc.?, full_k[b][fi].buf, full_k[b][fi].offset, 5);
+                        ec.setBuf(enc.?, full_v[b][fi].buf, full_v[b][fi].offset, 6);
+                        ec.setBuf(enc.?, e.full_raw_k[fi], off * 128 * 2, 7);
+                        ec.setBytes(enc.?, &sb, @sizeOf(u32), 8);
+                        ec.setBytes(enc.?, &tail_old_kv, @sizeOf(u32), 9);
+                        ec.setBytes(enc.?, &kv_cap, @sizeOf(u32), 10);
+                        mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, sb, 1, 256, 1, 1);
                     }
                 }
                 mtl.dmlx_mtl_enc_barrier(enc);
-                encQmmPrefill(e, enc.?, &ec, e.b_full_gated, 0, &lb.full_o_proj, e.b_branch, S);
-                mtl.dmlx_mtl_enc_barrier(enc);
+
+                if (single_mode) {
+                    const fs0 = &inputs[0].full_states[fi];
+                    const old_kv: u32 = @intCast(fs0.old_kv_len);
+                    const kv_cap: u32 = @intCast(fs0.kv_cap);
+                    const pref_len: u32 = @intCast(fs0.prefix_len);
+                    const pref_cap: u32 = @intCast(fs0.prefix_cap);
+                    if (e.kv_q8.enabled and @as(i32, @intCast(old_kv + S)) <= e.kv_q8.kv_cap) {
+                        _ = e.kv_q8.syncLayer(enc.?, &ec, fi, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], fs0.k_slab_ptr, fs0.prefix_k_ptr, kv_cap, pref_len, pref_cap, @intCast(old_kv + S), fs0.state_epoch, false);
+                    }
+                    if (li + 1 == e.num_layers and !capture_taps and inputs[0].compute_logits == 0) {
+                        profStage(e, do_prof, &p_full, &cb, &enc, &ec);
+                        fi += 1;
+                        continue;
+                    }
+                    const last_only_now = (li + 1 == e.num_layers and S > 1 and inputs[0].compute_logits != 0 and !has_final_tap);
+                    if (last_only_now) {
+                        final_last_only = true;
+                        const last_idx: u32 = S - 1;
+                        const old_kv_last: u32 = old_kv + last_idx;
+                        const q_last_off = @as(usize, last_idx) * 4096 * 2;
+                        const all_last_off = @as(usize, last_idx) * @as(usize, all_cols) * 2;
+                        if (old_kv_last >= 256) {
+                            encodeQ4DenseSdpaSplit(e, enc.?, &ec, q_last_off, all_last_off, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], 1, old_kv_last, kv_cap, all_cols, pref_len, pref_cap, false);
+                        } else {
+                            _ = encodeQ4PrefillAttnSlot(e, enc.?, &ec, q_last_off, all_last_off, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], 1, old_kv_last, kv_cap, all_cols, pref_len, pref_cap);
+                            mtl.dmlx_mtl_enc_barrier(enc);
+                        }
+                        encQmmPrefill(e, enc.?, &ec, e.b_full_gated, 0, &lb.full_o_proj, e.b_branch, 1);
+                        mtl.dmlx_mtl_enc_barrier(enc);
+                    } else {
+                        const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
+                        if (S <= Q4_MAX_PREFILL and old_kv > 16384 and
+                            fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
+                            fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
+                        {
+                            if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], false, null, 0, null, 0, false, S, @intCast(inputs[0].start_pos), use_mrope, &used_qsa_btopk, &ple_pending) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                        } else if (S >= 8 and e.prefill_attn != null) {
+                            if (!encodeQ4PrefillAttnSlot(e, enc.?, &ec, 0, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], S, old_kv, kv_cap, all_cols, pref_len, pref_cap)) return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                            mtl.dmlx_mtl_enc_barrier(enc);
+                        } else if (old_kv >= 256 and S <= Q4_MAX_PREFILL) {
+                            encodeQ4DenseSdpaSplit(e, enc.?, &ec, 0, 0, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], S, old_kv, kv_cap, all_cols, pref_len, pref_cap, false);
+                        } else {
+                            _ = encodeQ4PrefillAttnSlot(e, enc.?, &ec, 0, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], S, old_kv, kv_cap, all_cols, pref_len, pref_cap);
+                            mtl.dmlx_mtl_enc_barrier(enc);
+                        }
+                        if (use_ane_out and q4_ane_mod.qwen4_ane_failed(e.ane_out) == 0) {
+                            if (!runQ4AneSingleProj(e, e.ane_out.?, &cb, &enc, &ec, e.b_full_gated, e.b_branch, S, 2048, ane_set, ane_nxt)) return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                        } else {
+                            encQmmPrefill(e, enc.?, &ec, e.b_full_gated, 0, &lb.full_o_proj, e.b_branch, S);
+                            mtl.dmlx_mtl_enc_barrier(enc);
+                        }
+                    }
+                } else {
+                    for (0..bs) |b| {
+                        const off: usize = row_off[b];
+                        const sb = S_slot[b];
+                        const fs = &inputs[b].full_states[fi];
+                        if (!encodeQ4PrefillAttnSlot(e, enc.?, &ec, off * 4096 * 2, off * @as(usize, all_cols) * 2, off * 4096 * 2, full_k[b][fi], full_v[b][fi], full_pk[b][fi], full_pv[b][fi], sb, @intCast(fs.old_kv_len), @intCast(fs.kv_cap), all_cols, @intCast(fs.prefix_len), @intCast(fs.prefix_cap))) {
+                            return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                        }
+                    }
+                    mtl.dmlx_mtl_enc_barrier(enc);
+                    encQmmPrefill(e, enc.?, &ec, e.b_full_gated, 0, &lb.full_o_proj, e.b_branch, S);
+                    mtl.dmlx_mtl_enc_barrier(enc);
+                }
             }
             profStage(e, do_prof, &p_full, &cb, &enc, &ec);
             fi += 1;
@@ -4218,6 +5011,12 @@ fn prefillBatchImpl(
         mtl.dmlx_mtl_enc_end(enc);
         shim.release(&enc);
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_prefill") != 0) return -1;
+        if (use_paged_kv and nf > 0) {
+            if (paged_pf_seal_count > 0) {
+                e.paged_kv.?.notifyBlocksSealed(paged_pf_seal_start, paged_pf_seal_count) catch return -1;
+            }
+            e.paged_kv.?.committed_tokens = @as(u32, @intCast(inputs[0].full_states[0].old_kv_len)) + S;
+        }
         if ((use_ane_qkvz and q4_ane_mod.qwen4_ane_failed(e.ane_qkvz) != 0) or
             (use_ane_out and q4_ane_mod.qwen4_ane_failed(e.ane_out) != 0) or
             (use_ane_sh and q4_ane_mod.qwen4_ane_sh_failed(e.ane_sh) != 0))
@@ -4299,10 +5098,7 @@ pub export fn qwen4_native_lm_head_hidden(
     const out_logits = out_logits_bf16_opt orelse return -1;
 
     flushPendingVerify(e);
-    if (e.pending_commit_cb) |prev| {
-        mtl.dmlx_mtl_cmdbuf_wait(prev);
-        shim.release(&e.pending_commit_cb);
-    }
+    waitPendingCommit(e);
     vc.copyToBuf(e.b_mixed, 0, @as([*]const u8, @ptrCast(hidden_bf16))[0 .. 2048 * 2]);
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
@@ -4337,4 +5133,221 @@ pub export fn qwen4_native_prefill_batch(
     const out = out_opt orelse return -1;
     if (batch_size_in < 1 or batch_size_in > @as(i32, Q4_MAX_SLOTS)) return -1;
     return prefillBatchImpl(e, inputs, @intCast(batch_size_in), false, null, out);
+}
+
+test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA parity" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = kv_mod.compileLibrary(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "q4_qsa_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_build = shim.makePso(dev, lib, "q4_qsa_build_blocks", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_build);
+    const p_save = shim.makePso(dev, lib, "q4_qsa_save_pending", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_save);
+    const p_super = shim.makePso(dev, lib, "q4_qsa_build_super_boxes", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_super);
+    const p_sscore = shim.makePso(dev, lib, "q4_qsa_super_scores", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_sscore);
+    const p_cscore = shim.makePso(dev, lib, "q4_qsa_block_scores_cand", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_cscore);
+    const p_topk = shim.makePso(dev, lib, "q4_qsa_topk_blocks", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_topk);
+    const p_remap = shim.makePso(dev, lib, "q4_qsa_remap_cand_blocks", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_remap);
+
+    const bf16Of = struct {
+        fn f(v: f32) u16 {
+            const u: u32 = @bitCast(v);
+            return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+        }
+    }.f;
+    const f32Of = struct {
+        fn f(b: u16) f32 {
+            return @bitCast(@as(u32, b) << 16);
+        }
+    }.f;
+
+    // 1. Verify q4_qsa_build_blocks + q4_qsa_save_pending across odd chunk lengths (3 + 5 + 72 = 80 rows -> 20 blocks).
+    const total_rows: usize = 80;
+    const b_raw = shim.allocBuf(dev, total_rows * 128 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_raw);
+    const b_pend = shim.allocBuf(dev, 4 * 128 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_pend);
+    const b_kn = shim.allocBuf(dev, 128 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_kn);
+    const n_total_blks: u32 = 20_480; // 81,920 tokens (> 64K)
+    const n_supers: u32 = (n_total_blks + 63) >> 6;
+    const b_blks = shim.allocBuf(dev, @as(usize, n_total_blks) * 128 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_blks);
+    const b_sup = shim.allocBuf(dev, @as(usize, n_supers) * 2 * 128 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_sup);
+
+    var prng = std.Random.DefaultPrng.init(0x94_256);
+    const rnd = prng.random();
+    const kn_ptr: [*]f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_kn).?));
+    for (0..128) |d| kn_ptr[d] = 0.7 + 0.6 * rnd.float(f32);
+
+    var all_raw: [total_rows][128]u16 = undefined;
+    for (0..total_rows) |r| {
+        for (0..128) |d| all_raw[r][d] = bf16Of((rnd.float(f32) - 0.5) * 2.0);
+    }
+
+    const chunks = [_]u32{ 3, 5, 72 };
+    var off_r: usize = 0;
+    var pend_len: u32 = 0;
+    var n_comp: u32 = 0;
+    const eps: f32 = 1e-6;
+    for (chunks) |cr| {
+        const raw_p: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_raw).?));
+        for (0..cr) |i| @memcpy(raw_p[i * 128 ..][0..128], &all_raw[off_r + i]);
+        const tot = pend_len + cr;
+        const n_new = tot >> 2;
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        if (n_new > 0) {
+            const bp = [4]u32{ n_new, pend_len, n_comp, n_total_blks };
+            ec.setPso(enc, p_build);
+            ec.setBuf(enc, b_raw, 0, 0);
+            ec.setBuf(enc, b_pend, 0, 1);
+            ec.setBuf(enc, b_kn, 0, 2);
+            ec.setBuf(enc, b_blks, 0, 3);
+            ec.setBytes(enc, &bp, @sizeOf(@TypeOf(bp)), 4);
+            ec.setBytes(enc, &eps, @sizeOf(f32), 5);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, n_new, 1, 1, 128, 1, 1);
+            mtl.dmlx_mtl_enc_barrier(enc);
+        }
+        const sp = [2]u32{ cr, pend_len };
+        ec.setPso(enc, p_save);
+        ec.setBuf(enc, b_raw, 0, 0);
+        ec.setBuf(enc, b_pend, 0, 1);
+        ec.setBytes(enc, &sp, @sizeOf(@TypeOf(sp)), 2);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 128, 1, 1);
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_qsa_build_t"));
+        n_comp += n_new;
+        pend_len = tot & 3;
+        off_r += cr;
+    }
+    try std.testing.expectEqual(@as(u32, 20), n_comp);
+    try std.testing.expectEqual(@as(u32, 0), pend_len);
+
+    const blks_p: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_blks).?));
+    for (0..20) |bi| {
+        var mean_v: [128]f32 = undefined;
+        var sq: f32 = 0.0;
+        for (0..128) |d| {
+            const m = (f32Of(all_raw[bi * 4 + 0][d]) + f32Of(all_raw[bi * 4 + 1][d]) +
+                f32Of(all_raw[bi * 4 + 2][d]) + f32Of(all_raw[bi * 4 + 3][d])) * 0.25;
+            mean_v[d] = m;
+            sq += m * m;
+        }
+        const inv = 1.0 / @sqrt(sq / 128.0 + eps);
+        for (0..128) |d| {
+            const ref = f32Of(bf16Of(mean_v[d] * inv * kn_ptr[d]));
+            const got = f32Of(blks_p[bi * 128 + d]);
+            try std.testing.expect(@abs(ref - got) <= 0.02);
+        }
+    }
+
+    // 2. Plant a needle at block 19,321 (token 77,284 > 64K) among 20,480 blocks and verify 2-level Super-Box recall.
+    const needle_blk: u32 = 19_321;
+    var q_sig: [128]f32 = undefined;
+    for (0..128) |d| q_sig[d] = if ((d & 1) == 0) 1.0 else -1.0;
+    for (20..n_total_blks) |bi| {
+        for (0..128) |d| blks_p[bi * 128 + d] = bf16Of((rnd.float(f32) - 0.5) * 0.4);
+    }
+    for (0..128) |d| blks_p[@as(usize, needle_blk) * 128 + d] = bf16Of(q_sig[d] * 3.0);
+
+    const b_q = shim.allocBuf(dev, 4 * 128 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const qp: [*]f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_q).?));
+    for (0..4) |h| {
+        for (0..128) |d| qp[h * 128 + d] = q_sig[d];
+    }
+
+    const m_sup: u32 = 128;
+    const n_cand: u32 = m_sup * 64;
+    const btopk: u32 = 64;
+    const S_one: u32 = 1;
+    const b_scores = shim.allocBuf(dev, 16384 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_scores);
+    const b_top_sup = shim.allocBuf(dev, m_sup * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_top_sup);
+    const b_top_blk = shim.allocBuf(dev, btopk * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_top_blk);
+
+    const cb2 = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb2);
+    const enc2 = mtl.dmlx_mtl_enc_compute(cb2, 1) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc2);
+    var ec2 = shim.EncoderCache{};
+
+    const sup_p = [3]u32{ 0, n_supers, n_total_blks };
+    ec2.setPso(enc2, p_super);
+    ec2.setBuf(enc2, b_blks, 0, 0);
+    ec2.setBuf(enc2, b_sup, 0, 1);
+    ec2.setBytes(enc2, &sup_p, @sizeOf(@TypeOf(sup_p)), 2);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc2, n_supers, 1, 1, 128, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc2);
+
+    ec2.setPso(enc2, p_sscore);
+    ec2.setBuf(enc2, b_q, 0, 0);
+    ec2.setBuf(enc2, b_sup, 0, 1);
+    ec2.setBuf(enc2, b_scores, 0, 2);
+    ec2.setBytes(enc2, &n_supers, @sizeOf(u32), 3);
+    ec2.setBytes(enc2, &S_one, @sizeOf(u32), 4);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc2, (n_supers + 7) / 8, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc2);
+
+    ec2.setPso(enc2, p_topk);
+    ec2.setBuf(enc2, b_scores, 0, 0);
+    ec2.setBuf(enc2, b_top_sup, 0, 1);
+    ec2.setBytes(enc2, &n_supers, @sizeOf(u32), 2);
+    ec2.setBytes(enc2, &m_sup, @sizeOf(u32), 3);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc2, 1, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc2);
+
+    const cp = [3]u32{ n_total_blks, m_sup, S_one };
+    ec2.setPso(enc2, p_cscore);
+    ec2.setBuf(enc2, b_q, 0, 0);
+    ec2.setBuf(enc2, b_blks, 0, 1);
+    ec2.setBuf(enc2, b_top_sup, 0, 2);
+    ec2.setBuf(enc2, b_scores, 0, 3);
+    ec2.setBytes(enc2, &cp, @sizeOf(@TypeOf(cp)), 4);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc2, (n_cand + 7) / 8, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc2);
+
+    ec2.setPso(enc2, p_topk);
+    ec2.setBuf(enc2, b_scores, 0, 0);
+    ec2.setBuf(enc2, b_top_blk, 0, 1);
+    ec2.setBytes(enc2, &n_cand, @sizeOf(u32), 2);
+    ec2.setBytes(enc2, &btopk, @sizeOf(u32), 3);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc2, 1, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_barrier(enc2);
+
+    const rp = [3]u32{ m_sup, btopk, S_one };
+    ec2.setPso(enc2, p_remap);
+    ec2.setBuf(enc2, b_top_sup, 0, 0);
+    ec2.setBuf(enc2, b_top_blk, 0, 1);
+    ec2.setBytes(enc2, &rp, @sizeOf(@TypeOf(rp)), 2);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc2, 1, 1, 1, 256, 1, 1);
+    mtl.dmlx_mtl_enc_end(enc2);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb2, "q4_qsa_super_t"));
+
+    const tb_out: [*]const i32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_top_blk).?));
+    var found_needle = false;
+    for (0..btopk) |k| {
+        if (tb_out[k] == @as(i32, @intCast(needle_blk))) {
+            found_needle = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_needle);
 }

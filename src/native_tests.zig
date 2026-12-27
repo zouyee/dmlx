@@ -19,9 +19,12 @@ test {
     _ = @import("audio/mel.zig");
     _ = @import("models/qwen3_omni/realtime_session.zig");
     _ = @import("metal_infer/metal_runtime.zig");
+    _ = @import("metal_infer/nvme_kv_tier.zig");
+    _ = @import("metal_infer/paged_kv_pool.zig");
     _ = @import("metal_infer/metal_prefill_gemm.zig");
     _ = @import("metal_infer/metal_prefill_attn.zig");
     _ = @import("metal_infer/metal_lmhead.zig");
+    _ = @import("metal_infer/qwen4_verify.zig");
     _ = @import("metal_infer/gemma4_verify.zig");
     _ = @import("metal_infer/ane_split.zig");
     _ = @import("models/gemma4/config.zig");

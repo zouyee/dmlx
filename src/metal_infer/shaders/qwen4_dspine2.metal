@@ -820,7 +820,8 @@ kernel void ds2_conv2_finish_add_rmsnorm(
 // ----------------------------------------------------------------------------
 
 // Grid: (18, 7, 1) [0..15=Q heads, 16..17=KV heads; y=slot 0..6], TG: (256, 1, 1).
-kernel void ds2_qsa_qkv_prep(
+template <bool ROT_WHT>
+kernel void ds2_qsa_qkv_prep_tpl(
     const device bfloat* qkv_all [[buffer(0)]],   // [7, 9216] (Q+gate 8192, K 512, V 512)
     const device float* q_norm_1p [[buffer(1)]],  // [256]
     const device float* q_scale_1p [[buffer(2)]], // [16, 256]
@@ -845,6 +846,7 @@ kernel void ds2_qsa_qkv_prep(
     float ssq = simd_sum(val * val);
     threadgroup float sh[8];
     threadgroup float rbuf[64];
+    threadgroup float wbuf[256];
     if ((d & 31u) == 0u) sh[d >> 5u] = ssq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (d < 32u) {
@@ -869,21 +871,47 @@ kernel void ds2_qsa_qkv_prep(
     }
     if (is_q) {
         const float qs = float(bfloat(q_scale_1p[hid * 256u + d]));
+        float qv = nv * qs;
+        if (ROT_WHT) {
+            wbuf[d] = qv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dmlx_wht256_tg(wbuf, d);
+            qv = wbuf[d];
+        }
         const uint gsub = hid & 7u;
         const uint m_row = s * 8u + gsub;
-        q_grp[(kvh * 56u + m_row) * 256u + d] = bfloat(nv * qs);
+        q_grp[(kvh * 56u + m_row) * 256u + d] = bfloat(qv);
     } else {
         const uint dst = (kvh * 7u + s) * 256u + d;
-        k_blk[dst] = bfloat(nv);
-        v_blk[dst] = qkv_all[row_base + 8704u + kvh * 256u + d];
+        float kv = nv;
+        float vv = float(qkv_all[row_base + 8704u + kvh * 256u + d]);
+        if (ROT_WHT) {
+            wbuf[d] = kv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dmlx_wht256_tg(wbuf, d);
+            kv = wbuf[d];
+            wbuf[d] = vv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dmlx_wht256_tg(wbuf, d);
+            vv = wbuf[d];
+        }
+        k_blk[dst] = bfloat(kv);
+        v_blk[dst] = bfloat(vv);
     }
 }
 
+template [[host_name("ds2_qsa_qkv_prep")]] kernel void ds2_qsa_qkv_prep_tpl<false>(
+    const device bfloat*, const device float*, const device float*, const device float*,
+    device bfloat*, device bfloat*, device bfloat*, constant uint&, constant float&, constant float&, uint, uint2);
+template [[host_name("ds2_qsa_qkv_prep_hq8")]] kernel void ds2_qsa_qkv_prep_tpl<true>(
+    const device bfloat*, const device float*, const device float*, const device float*,
+    device bfloat*, device bfloat*, device bfloat*, constant uint&, constant float&, constant float&, uint, uint2);
+
 struct Ds2QsaSdpaParams {
     uint kv_len;     // total committed target KV length
-    uint prefix_len; // read-only shared prefix length (0 if none)
-    uint prefix_cap;
-    uint tail_cap;
+    uint prefix_len; // read-only shared prefix length (0 if none); in paged mode: sealed_blocks * 16
+    uint prefix_cap; // in paged mode: sealed_blocks
+    uint tail_cap;   // in paged mode: 64
     uint use_sel;    // 0 => dense [0..kv_len), 1 => sparse sel_slots[0..sel_cnt)
     uint sel_cnt;
     uint split_k;    // 16
@@ -976,8 +1004,107 @@ kernel void ds2_qsa_sdpa_split(
     }
 }
 
+// Paged Hadamard-Q8 Split-K QSA SDPA reading target PagedKvStore 16 KiB chunks directly.
+// Grid: (split_k=16, n_kvh=2, 14) [z = s*2 + half_g], TG: (32, 4, 1).
+kernel void ds2_qsa_sdpa_split_paged_hq8(
+    const device bfloat* q_grp [[buffer(0)]],           // [2, 56, 256] (WHT-rotated)
+    const device DmlxKvChunkPtr* chunks [[buffer(1)]],
+    const device uint* slot_table [[buffer(2)]],
+    const device half* block_scales [[buffer(3)]],
+    const device bfloat* tail_k_rot [[buffer(4)]],      // [64, 2, 256] (WHT-rotated)
+    const device bfloat* tail_v_rot [[buffer(5)]],      // [64, 2, 256] (WHT-rotated)
+    const device int* sel_slots [[buffer(6)]],          // [2048] logical positions when use_sel!=0
+    device float* o_part [[buffer(7)]],                 // [2, 16, 56, 256] (WHT-rotated)
+    device float* lse_part [[buffer(8)]],               // [2, 16, 56]
+    constant Ds2QsaSdpaParams& p [[buffer(9)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint lane = tid3.x;
+    const uint wy = tid3.y;
+    const uint sk = tgid.x;
+    const uint kvh = tgid.y;
+    const uint s = tgid.z >> 1u;
+    const uint g = ((tgid.z & 1u) << 2u) + wy;
+    const uint m_row = s * 8u + g;
+
+    const uint total_n = (p.use_sel != 0u) ? p.sel_cnt : p.kv_len;
+    const uint chunk = (total_n + p.split_k - 1u) / p.split_k;
+    const uint n_start = sk * chunk;
+    const uint n_end = min(n_start + chunk, total_n);
+
+    const uint part_idx = (kvh * p.split_k + sk) * 56u + m_row;
+    if (n_start >= n_end) {
+        if (lane == 0u) lse_part[part_idx] = -1.0e30f;
+        return;
+    }
+
+    const device bfloat4* q4 = (const device bfloat4*)(q_grp + (kvh * 56u + m_row) * 256u);
+    const float4 q0 = float4(q4[lane]) * 0.0625f;
+    const float4 q1 = float4(q4[lane + 32u]) * 0.0625f;
+    float4 o0 = float4(0.0f);
+    float4 o1 = float4(0.0f);
+    float mv = -1.0e30f;
+    float lv = 0.0f;
+
+    const device bfloat4* tk4 = (const device bfloat4*)tail_k_rot;
+    const device bfloat4* tv4 = (const device bfloat4*)tail_v_rot;
+
+    for (uint idx = n_start; idx < n_end; ++idx) {
+        int pos = (p.use_sel != 0u) ? sel_slots[idx] : int(idx);
+        if (pos < 0 || uint(pos) >= p.kv_len) continue;
+        if (uint(pos) < p.prefix_len) {
+            const uint pblk = uint(pos) >> 4u;
+            if (pblk >= p.prefix_cap) continue;
+            const uint phys_slot = slot_table[pblk];
+            if (phys_slot == 0xFFFFFFFFu) continue;
+            const uint t = uint(pos) & 15u;
+            const device uchar* slot_base = chunks[phys_slot >> 6u].data + (size_t)(phys_slot & 63u) * 16384u;
+            const size_t sc_base = (size_t)pblk * 64u;
+            const float ksc = float(block_scales[sc_base + (size_t)t * 2u + kvh]);
+            const float vsc = float(block_scales[sc_base + (16u + (size_t)t) * 2u + kvh]);
+            const device char4* kp4 = (const device char4*)(slot_base + (size_t)(t * 2u + kvh) * 256u);
+            const device char4* vp4 = (const device char4*)(slot_base + 8192u + (size_t)(t * 2u + kvh) * 256u);
+            const float sc = simd_sum(dot(q0, float4(kp4[lane])) + dot(q1, float4(kp4[lane + 32u]))) * ksc;
+            const float m_new = max(mv, sc);
+            const float a0 = exp(mv - m_new);
+            const float pj = exp(sc - m_new);
+            const float pjv = pj * vsc;
+            o0 = o0 * a0 + pjv * float4(vp4[lane]);
+            o1 = o1 * a0 + pjv * float4(vp4[lane + 32u]);
+            lv = lv * a0 + pj;
+            mv = m_new;
+        } else {
+            const uint ti = uint(pos) - p.prefix_len;
+            if (ti >= p.tail_cap) continue;
+            const size_t off4 = ((size_t)ti * 2u + (size_t)kvh) * 64u;
+            const float4 k0 = float4(tk4[off4 + lane]);
+            const float4 k1 = float4(tk4[off4 + lane + 32u]);
+            const float4 v0 = float4(tv4[off4 + lane]);
+            const float4 v1 = float4(tv4[off4 + lane + 32u]);
+            const float sc = simd_sum(dot(q0, k0) + dot(q1, k1));
+            const float m_new = max(mv, sc);
+            const float a0 = exp(mv - m_new);
+            const float pj = exp(sc - m_new);
+            o0 = o0 * a0 + pj * v0;
+            o1 = o1 * a0 + pj * v1;
+            lv = lv * a0 + pj;
+            mv = m_new;
+        }
+    }
+
+    const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+    device float4* o4_dst = (device float4*)(o_part + part_idx * 256u);
+    o4_dst[lane] = o0 * inv_l;
+    o4_dst[lane + 32u] = o1 * inv_l;
+    if (lane == 0u) {
+        lse_part[part_idx] = (lv > 0.0f) ? (mv + log(lv)) : -1.0e30f;
+    }
+}
+
 // Grid: (16, 7, 1) [qh, s], TG: (256, 1, 1).
-kernel void ds2_qsa_combine_blk7_sink_gate(
+template <bool INV_WHT>
+kernel void ds2_qsa_combine_tpl(
     const device bfloat* q_grp [[buffer(0)]],      // [2, 56, 256]
     const device bfloat* k_blk [[buffer(1)]],      // [2, 7, 256]
     const device bfloat* v_blk [[buffer(2)]],      // [2, 7, 256]
@@ -1025,6 +1152,7 @@ kernel void ds2_qsa_combine_blk7_sink_gate(
     float l_blk = 0.0f;
     float o_blk = 0.0f;
     threadgroup float sh[8];
+    threadgroup float wbuf[256];
     const uint warp = d >> 5u;
     const uint lane = d & 31u;
     for (uint j = 0u; j <= s; ++j) {
@@ -1046,7 +1174,7 @@ kernel void ds2_qsa_combine_blk7_sink_gate(
     o_blk /= l_blk;
     float lse_blk = m_blk + log(l_blk);
 
-    // 3. Merge prefix + block + sink_logits + sigmoid gate
+    // 3. Merge prefix + block + sink_logits + optional inverse WHT + sigmoid gate
     float lse_kv = lse_blk;
     if (lse_pre > -1.0e20f) {
         float m_kv = max(lse_pre, lse_blk);
@@ -1057,10 +1185,24 @@ kernel void ds2_qsa_combine_blk7_sink_gate(
     float lse_all = m_all + log(exp(lse_kv - m_all) + exp(s_sink - m_all));
     float w_pre = (lse_pre > -1.0e20f) ? exp(lse_pre - lse_all) : 0.0f;
     float w_blk = exp(lse_blk - lse_all);
+    float ao_pre = w_pre * o_pre + w_blk * o_blk;
+    if (INV_WHT) {
+        wbuf[d] = ao_pre;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dmlx_wht256_tg(wbuf, d);
+        ao_pre = wbuf[d];
+    }
     float gate = float(qkv_all[s * 9216u + qh * 512u + 256u + d]);
-    float ao = (w_pre * o_pre + w_blk * o_blk) / (1.0f + exp(-gate));
+    float ao = ao_pre / (1.0f + exp(-gate));
     ao_heads[s * 4096u + qh * 256u + d] = bfloat(ao);
 }
+
+template [[host_name("ds2_qsa_combine_blk7_sink_gate")]] kernel void ds2_qsa_combine_tpl<false>(
+    const device bfloat*, const device bfloat*, const device bfloat*, const device bfloat*,
+    const device float*, const device float*, const device float*, device bfloat*, constant uint&, uint, uint2);
+template [[host_name("ds2_qsa_combine_blk7_sink_gate_hq8")]] kernel void ds2_qsa_combine_tpl<true>(
+    const device bfloat*, const device bfloat*, const device bfloat*, const device bfloat*,
+    const device float*, const device float*, const device float*, device bfloat*, constant uint&, uint, uint2);
 
 // ----------------------------------------------------------------------------
 // 6. CLSM GDN Reader (Conv4+SiLU+L2Norm Prep & Register-Resident WY7 Kernel)

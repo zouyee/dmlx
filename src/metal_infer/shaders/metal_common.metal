@@ -2294,6 +2294,46 @@ static inline float dmlx_tg_absmax256(float v, threadgroup float* red, uint tid)
     return max(m0, m1);
 }
 
+// 512-point normalized FWHT (1/sqrt(512)) executed by 256 threads (2 elements/thread).
+static inline void dmlx_wht512_tg(threadgroup float* buf, uint tid) {
+    // Pass 0..7 on lower half [0..256) and upper half [256..512) sequentially via 256 threads,
+    // then butterfly stride=256 and scale by 1/sqrt(512) = 0.04419417382415922f.
+    #pragma unroll
+    for (uint half_i = 0u; half_i < 2u; ++half_i) {
+        const uint base = half_i * 256u;
+        float v = buf[base + tid];
+        #pragma unroll
+        for (uint stride = 1u; stride <= 16u; stride <<= 1u) {
+            const float b = simd_shuffle_xor(v, ushort(stride));
+            v = ((tid & stride) == 0u) ? (v + b) : (b - v);
+        }
+        buf[base + tid] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint stride = 32u; stride <= 128u; stride <<= 1u) {
+            const float b = buf[base + (tid ^ stride)];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            v = ((tid & stride) == 0u) ? (v + b) : (b - v);
+            buf[base + tid] = v;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    const float lo = buf[tid];
+    const float hi = buf[256u + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    buf[tid] = (lo + hi) * 0.04419417382415922f;
+    buf[256u + tid] = (lo - hi) * 0.04419417382415922f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline float dmlx_tg_absmax512(float v0, float v1, threadgroup float* red, uint tid) {
+    return dmlx_tg_absmax256(max(abs(v0), abs(v1)), red, tid);
+}
+
+struct DmlxKvChunkPtr {
+    device uchar* data;
+};
+
 // Convert BF16 KV [start_pos .. start_pos + grid.y) -> Hadamard+INT8 KV slabs.
 // Supports both contiguous (prefix_len == 0) and two-segment (prefix + active) layouts.
 // Grid: (num_kv_heads, n_tokens, 1), TG: (HD, 1, 1).

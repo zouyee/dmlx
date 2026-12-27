@@ -815,8 +815,6 @@ pub const Qwen38NativeRunner = struct {
                 .compute_argmax = 1,
                 .gdn_states = &gdn_views,
                 .attn_states = &attn_views,
-                .quest_resolve_cb = null,
-                .quest_resolve_ctx = null,
             };
             var vout: q38_nv.Qwen38VerifyOutputs = undefined;
             if (q38_nv.qwen38_native_verify_tree(self.eng, &vinp, &vout) != 0) {
@@ -1096,8 +1094,6 @@ pub const Qwen38NativeRunner = struct {
             .compute_argmax = if (sample_params == null) 1 else 0,
             .gdn_states = &gdn_views,
             .attn_states = &attn_views,
-            .quest_resolve_cb = null,
-            .quest_resolve_ctx = null,
             .gpu_commit_cap_out = @intCast(@min(out_tokens.len, L)),
             .row_sample_params = if (sample_params != null) &row_rp else null,
         };
@@ -1344,8 +1340,6 @@ pub const Qwen38NativeRunner = struct {
                 .compute_argmax = if (solo_sampled) 0 else 1,
                 .gdn_states = &gdn_views,
                 .attn_states = &attn_views,
-                .quest_resolve_cb = null,
-                .quest_resolve_ctx = null,
                 .gpu_commit_cap_out = @intCast(L),
                 .row_sample_params = if (solo_sampled) &solo_rp else null,
             };
@@ -1529,8 +1523,6 @@ pub const Qwen38NativeRunner = struct {
             .compute_argmax = if (pair_sampled) 0 else 1,
             .gdn_states = &gdn_a,
             .attn_states = &attn_a,
-            .quest_resolve_cb = null,
-            .quest_resolve_ctx = null,
             .row_sample_params = if (has_rp_a) &rp_a else null,
         };
         const vinp_b: q38_nv.Qwen38VerifyInputs = .{
@@ -1541,8 +1533,6 @@ pub const Qwen38NativeRunner = struct {
             .compute_argmax = if (pair_sampled) 0 else 1,
             .gdn_states = &gdn_b,
             .attn_states = &attn_b,
-            .quest_resolve_cb = null,
-            .quest_resolve_ctx = null,
             .row_sample_params = if (has_rp_b) &rp_b else null,
         };
         var vout: q38_nv.Qwen38VerifyOutputs = undefined;

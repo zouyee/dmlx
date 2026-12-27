@@ -103,16 +103,6 @@ pub const Qwen38AttnStateView = extern struct {
     slab_nbytes: usize = 0,
     old_kv_len: i32 = 0,
     kv_cap: i32 = 0,
-    paged_arena_ptr: ?*anyopaque = null,
-    paged_arena_nbytes: usize = 0,
-    paged_tail_k_ptr: ?*anyopaque = null,
-    paged_tail_v_ptr: ?*anyopaque = null,
-    paged_tail_nbytes: usize = 0,
-    paged_slot_table: ?[*]i32 = null,
-    paged_num_active_blocks: i32 = 0,
-    paged_tail_len: i32 = 0,
-    paged_has_cold: i32 = 0,
-    paged_layer_idx: i32 = 0,
     prefix_k_ptr: ?*const anyopaque = null,
     prefix_v_ptr: ?*const anyopaque = null,
     prefix_nbytes: usize = 0,
@@ -120,14 +110,6 @@ pub const Qwen38AttnStateView = extern struct {
     prefix_cap: i32 = 0,
     state_epoch: u64 = 0,
 };
-
-pub const Qwen38QuestResolveFn = *const fn (
-    user_ctx: ?*anyopaque,
-    layer_idx: i32,
-    q8_bf16: ?*const anyopaque,
-    out_slot_table: *?[*]i32,
-    out_num_active: *i32,
-) callconv(.c) c_int;
 
 pub const Qwen38VerifyInputs = extern struct {
     token_ids: [*]const u32,
@@ -137,8 +119,6 @@ pub const Qwen38VerifyInputs = extern struct {
     compute_argmax: i32,
     gdn_states: [*]const Qwen38GdnStateView,
     attn_states: [*]const Qwen38AttnStateView,
-    quest_resolve_cb: ?Qwen38QuestResolveFn = null,
-    quest_resolve_ctx: ?*anyopaque = null,
     gpu_commit_cap_out: i32 = 0,
     row_sample_params: ?[*]const DmlxRowSampleParams = null,
     reject_rows: ?*const anyopaque = null,
@@ -302,10 +282,8 @@ const Qwen38EngineImpl = struct {
     p_gdn_commit_ssm: ?*anyopaque = null,
     p_attn_q_rope: ?*anyopaque = null,
     p_attn_kv_rope_write: ?*anyopaque = null,
-    p_attn_kv_rope_write_paged: ?*anyopaque = null,
     p_sdpa_single: ?*anyopaque = null,
     p_sdpa_partial: ?*anyopaque = null,
-    p_sdpa_partial_paged: ?*anyopaque = null,
     p_sdpa_combine: ?*anyopaque = null,
     p_attn_kv_compact: ?*anyopaque = null,
     p_tree_accept_gpu: ?*anyopaque = null,
@@ -477,11 +455,6 @@ const Qwen38EngineImpl = struct {
     attn_v_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_pk_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_pv_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
-    paged_arena_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
-    paged_tail_k_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
-    paged_tail_v_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
-    buf_paged_slots: [MAX_ATTN]?*anyopaque = .{null} ** MAX_ATTN,
-    paged_slots_cap: [MAX_ATTN]i32 = .{0} ** MAX_ATTN,
 
     prof_flag: bool = false,
     prof_round: i32 = 0,
@@ -534,9 +507,6 @@ const Qwen38EngineImpl = struct {
         for (&self.attn_v_wrap_b) |*c| c.deinit();
         for (&self.attn_pk_wrap_b) |*c| c.deinit();
         for (&self.attn_pv_wrap_b) |*c| c.deinit();
-        for (&self.paged_arena_wrap) |*c| c.deinit();
-        for (&self.paged_tail_k_wrap) |*c| c.deinit();
-        for (&self.paged_tail_v_wrap) |*c| c.deinit();
 
         shim.release(&self.pending_commit_cb);
         vc.releasePrefixedFields(self, "buf_");
@@ -875,10 +845,8 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .{ .field = "p_gdn_commit_ssm", .kernel = "q38_gdn_commit_ssm" },
         .{ .field = "p_attn_q_rope", .kernel = "q38_attn_q_norm_rope" },
         .{ .field = "p_attn_kv_rope_write", .kernel = "q38_attn_kv_norm_rope_write" },
-        .{ .field = "p_attn_kv_rope_write_paged", .kernel = "q38_attn_kv_norm_rope_write_paged" },
         .{ .field = "p_sdpa_single", .kernel = "q38_sdpa_verify_single" },
         .{ .field = "p_sdpa_partial", .kernel = "q38_sdpa_verify_partial" },
-        .{ .field = "p_sdpa_partial_paged", .kernel = "q38_sdpa_verify_partial_paged" },
         .{ .field = "p_sdpa_combine", .kernel = "q38_sdpa_verify_combine" },
         .{ .field = "p_attn_kv_compact", .kernel = "q38_attn_kv_compact" },
         .{ .field = "p_tree_accept_gpu", .kernel = "q38_tree_accept_gpu", .required = false },
@@ -1027,10 +995,6 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
     eng.buf_sdpa_opart = shim.allocBuf(dev_nn, @as(usize, @intCast(MAX_SPLITS)) * 24 * 8 * 256 * 4, false);
     eng.buf_sdpa_mlpart = shim.allocBuf(dev_nn, @as(usize, @intCast(MAX_SPLITS)) * 24 * 8 * 2 * 4, false);
     eng.buf_attn_gated = shim.allocBuf(dev_nn, MAX_L * 6144 * 2, false);
-    for (0..MAX_ATTN) |a| {
-        eng.paged_slots_cap[a] = 16384;
-        eng.buf_paged_slots[a] = shim.allocBuf(dev_nn, @as(usize, @intCast(eng.paged_slots_cap[a])) * @sizeOf(i32), false);
-    }
 
     var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen.deinit(std.heap.c_allocator);
@@ -1518,7 +1482,6 @@ fn qwen38VerifyTreeImpl(
             gdn_idx += 1;
         } else {
             const as = &in.attn_states[attn_idx];
-            const is_paged = in_b_opt == null and as.paged_arena_ptr != null;
 
             encodeQmm(enc.?, &ec, eng, eng.buf_normed, 0, &lb.attn_q, eng.buf_attn_q_lin, 0, L, false);
             encodeQmm(enc.?, &ec, eng, eng.buf_normed, 0, &lb.attn_k, eng.buf_attn_k_lin, 0, L, false);
@@ -1529,119 +1492,7 @@ fn qwen38VerifyTreeImpl(
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.attn_head_dim)));
             const scale_bits = vc.f32Bits(scale);
 
-            if (is_paged) {
-                const arena_buf = eng.paged_arena_wrap[attn_idx].wrap(dev, as.paged_arena_ptr, as.paged_arena_nbytes);
-                const tk_buf = eng.paged_tail_k_wrap[attn_idx].wrap(dev, as.paged_tail_k_ptr, as.paged_tail_nbytes);
-                const tv_buf = eng.paged_tail_v_wrap[attn_idx].wrap(dev, as.paged_tail_v_ptr, as.paged_tail_nbytes);
-
-                const q_params = [2]u32{ @intCast(L_a), eps_bits };
-                ec.setPso(enc.?, eng.p_attn_q_rope);
-                ec.setBuf(enc.?, eng.buf_attn_q_lin, 0, 0);
-                ec.setBuf(enc.?, lb.attn_q_norm.buf, lb.attn_q_norm.offset, 1);
-                ec.setBuf(enc.?, eng.buf_attn_cos, 0, 2);
-                ec.setBuf(enc.?, eng.buf_attn_sin, 0, 3);
-                ec.setBuf(enc.?, eng.buf_attn_q8, 0, 4);
-                ec.setBytes(enc.?, &q_params, @sizeOf(@TypeOf(q_params)), 5);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc.?, 24, 8, 1, 256, 1, 1);
-
-                const kv_params = [3]u32{ @intCast(as.paged_tail_len), 16, eps_bits };
-                ec.setPso(enc.?, eng.p_attn_kv_rope_write_paged);
-                ec.setBuf(enc.?, eng.buf_attn_k_lin, 0, 0);
-                ec.setBuf(enc.?, eng.buf_attn_v_lin, 0, 1);
-                ec.setBuf(enc.?, lb.attn_k_norm.buf, lb.attn_k_norm.offset, 2);
-                ec.setBuf(enc.?, eng.buf_attn_cos, 0, 3);
-                ec.setBuf(enc.?, eng.buf_attn_sin, 0, 4);
-                ec.setBuf(enc.?, tk_buf.buf, tk_buf.offset, 5);
-                ec.setBuf(enc.?, tv_buf.buf, tv_buf.offset, 6);
-                ec.setBytes(enc.?, &kv_params, @sizeOf(@TypeOf(kv_params)), 7);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc.?, 4, @intCast(L_a), 1, 256, 1, 1);
-
-                var active_slots_ptr = as.paged_slot_table;
-                var num_active = as.paged_num_active_blocks;
-                if (as.paged_has_cold != 0 and in.quest_resolve_cb != null) {
-                    mtl.dmlx_mtl_enc_end(enc.?);
-                    mtl.dmlx_mtl_release(enc.?);
-                    enc = null;
-                    mtl.dmlx_mtl_cmdbuf_commit(cb.?);
-                    mtl.dmlx_mtl_cmdbuf_wait(cb.?);
-                    mtl.dmlx_mtl_release(cb.?);
-                    cb = null;
-
-                    var resolved_ptr: ?[*]i32 = null;
-                    var resolved_n: i32 = 0;
-                    if (in.quest_resolve_cb.?(in.quest_resolve_ctx, as.paged_layer_idx, mtl.dmlx_mtl_buf_contents(eng.buf_attn_q8), &resolved_ptr, &resolved_n) != 0) {
-                        return -5;
-                    }
-                    active_slots_ptr = resolved_ptr;
-                    num_active = resolved_n;
-                    cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -1;
-                    enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
-                    ec.reset();
-                } else {
-                    mtl.dmlx_mtl_enc_barrier(enc.?);
-                }
-
-                if (num_active > eng.paged_slots_cap[attn_idx]) {
-                    var new_cap = eng.paged_slots_cap[attn_idx] * 2;
-                    while (new_cap < num_active) new_cap *= 2;
-                    const next_b = shim.allocBuf(dev, @as(usize, @intCast(new_cap)) * @sizeOf(i32), false) orelse return -1;
-                    shim.release(&eng.buf_paged_slots[attn_idx]);
-                    eng.buf_paged_slots[attn_idx] = next_b;
-                    eng.paged_slots_cap[attn_idx] = new_cap;
-                }
-                if (num_active > 0 and active_slots_ptr != null) {
-                    const na_u: usize = @intCast(num_active);
-                    @memcpy(vc.bufPtr(i32, eng.buf_paged_slots[attn_idx])[0..na_u], active_slots_ptr.?[0..na_u]);
-                }
-
-                const tail_total = as.paged_tail_len + L_a;
-                const tail_chunks = @divTrunc(tail_total + 7, 8);
-                const total_chunks = num_active + tail_chunks;
-                const eff_kv_len = num_active * 8 + tail_total;
-                const target_splits: i32 = if (eff_kv_len <= 512) 1 else if (eff_kv_len <= 4096) 10 else 15;
-                var chunk_blocks = @divTrunc(@divTrunc(total_chunks + target_splits - 1, target_splits) + 3, 4) * 4;
-                if (chunk_blocks < 64) chunk_blocks = 64;
-                if (chunk_blocks > 256) chunk_blocks = 256;
-                var n_splits = @divTrunc(total_chunks + chunk_blocks - 1, chunk_blocks);
-                if (n_splits < 1) n_splits = 1;
-                if (n_splits > MAX_SPLITS) {
-                    n_splits = MAX_SPLITS;
-                    chunk_blocks = @divTrunc(@divTrunc(total_chunks + MAX_SPLITS - 1, MAX_SPLITS) + 3, 4) * 4;
-                }
-
-                const p_sdpa = [8]u32{
-                    @intCast(num_active),
-                    @intCast(L_a),
-                    @intCast(chunk_blocks),
-                    @intCast(n_splits),
-                    scale_bits,
-                    1,
-                    @intCast(as.paged_tail_len),
-                    @intCast(total_chunks),
-                };
-                ec.setPso(enc.?, eng.p_sdpa_partial_paged);
-                ec.setBuf(enc.?, eng.buf_attn_q8, 0, 0);
-                ec.setBuf(enc.?, arena_buf.buf, arena_buf.offset, 1);
-                ec.setBuf(enc.?, tk_buf.buf, tk_buf.offset, 2);
-                ec.setBuf(enc.?, tv_buf.buf, tv_buf.offset, 3);
-                ec.setBuf(enc.?, eng.buf_paged_slots[attn_idx], 0, 4);
-                ec.setBytes(enc.?, &p_sdpa, @sizeOf(@TypeOf(p_sdpa)), 5);
-                ec.setBuf(enc.?, eng.buf_attn_mask, 0, 6);
-                ec.setBuf(enc.?, eng.buf_sdpa_opart, 0, 7);
-                ec.setBuf(enc.?, eng.buf_sdpa_mlpart, 0, 8);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc.?, 4, @intCast(n_splits), 1, 768, 1, 1);
-                mtl.dmlx_mtl_enc_barrier(enc.?);
-
-                ec.setPso(enc.?, eng.p_sdpa_combine);
-                ec.setBuf(enc.?, eng.buf_sdpa_opart, 0, 0);
-                ec.setBuf(enc.?, eng.buf_sdpa_mlpart, 0, 1);
-                ec.setBytes(enc.?, &p_sdpa, @sizeOf(@TypeOf(p_sdpa)), 2);
-                ec.setBuf(enc.?, eng.buf_attn_gated, 0, 3);
-                ec.setBuf(enc.?, eng.buf_attn_q_lin, 0, 4);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(L_a), 24, 1, 256, 1, 1);
-                mtl.dmlx_mtl_enc_barrier(enc.?);
-                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_attn_core)) return -1;
-            } else {
+            {
                 const k_slab = eng.attn_k_wrap[attn_idx].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
                 const v_slab = eng.attn_v_wrap[attn_idx].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
 
@@ -2071,7 +1922,6 @@ fn qwen38VerifyTreeImpl(
         }
         for (0..attn_cnt) |a| {
             const as = &in.attn_states[a];
-            if (as.paged_arena_ptr != null) continue;
             const k_slab = eng.attn_k_wrap[a].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
             const v_slab = eng.attn_v_wrap[a].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
             const cp = [2]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap) };
@@ -2141,7 +1991,6 @@ fn qwen38VerifyTreeImpl(
                 if (is_seq != 0) {
                     for (0..attn_cnt) |a| {
                         const as = &in.attn_states[a];
-                        if (as.paged_arena_ptr != null) continue;
                         if (eng.kv_q8[0].shouldUse(as.old_kv_len, @intCast(al))) {
                             eng.kv_q8[0].layers[a].synced_len = as.old_kv_len + @as(i32, @intCast(al));
                         }
@@ -2152,7 +2001,6 @@ fn qwen38VerifyTreeImpl(
                             var comp_ec = shim.EncoderCache{};
                             for (0..attn_cnt) |a| {
                                 const as = &in.attn_states[a];
-                                if (as.paged_arena_ptr != null) continue;
                                 if (eng.kv_q8[0].shouldUse(as.old_kv_len, @intCast(al))) {
                                     eng.kv_q8[0].compactLayer(q8enc, &comp_ec, a, as.old_kv_len, eng.buf_path, @intCast(al));
                                 }
@@ -2303,7 +2151,6 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
         if (need_compact[s]) {
             for (0..attn_cnt) |a| {
                 const as = &attn_states[a];
-                if (as.paged_arena_ptr != null) continue;
                 const k_wrap = if (s == 0) &eng.attn_k_wrap[a] else &eng.attn_k_wrap_b[a];
                 const v_wrap = if (s == 0) &eng.attn_v_wrap[a] else &eng.attn_v_wrap_b[a];
                 const k_slab = k_wrap.wrap(dev, as.k_slab_ptr, as.slab_nbytes);
@@ -2322,7 +2169,6 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
         } else if (eng.kv_q8[s].enabled) {
             for (0..attn_cnt) |a| {
                 const as = &attn_states[a];
-                if (as.paged_arena_ptr != null) continue;
                 if (eng.kv_q8[s].shouldUse(as.old_kv_len, path_lens[s])) {
                     eng.kv_q8[s].layers[a].synced_len = as.old_kv_len + path_lens[s];
                 }
@@ -2643,7 +2489,6 @@ pub export fn qwen38_native_prefill_chunk(
             gdn_cnt += 1;
         } else {
             const as = &inp.attn_states[attn_cnt];
-            if (as.paged_arena_ptr != null) return -1;
             attn_k[attn_cnt] = eng.attn_k_wrap[attn_cnt].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
             attn_v[attn_cnt] = eng.attn_v_wrap[attn_cnt].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
             if (attn_k[attn_cnt].buf == null or attn_v[attn_cnt].buf == null) return -1;
@@ -3307,7 +3152,6 @@ pub export fn qwen38_native_ane_prefill_chunk(
         } else {
             attn_map[l] = a_cnt;
             const as = &inp.attn_states[a_cnt];
-            if (as.paged_arena_ptr != null) return -1;
             attn_k[a_cnt] = eng.attn_k_wrap[a_cnt].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
             attn_v[a_cnt] = eng.attn_v_wrap[a_cnt].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
             if (attn_k[a_cnt].buf == null or attn_v[a_cnt].buf == null) return -1;

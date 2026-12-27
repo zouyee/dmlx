@@ -11,6 +11,7 @@
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const ds2_nv = @import("../../metal_infer/qwen4_dspine2.zig");
+const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const weights_mod = @import("native_weights.zig");
 const state_mod = @import("native_state.zig");
@@ -747,6 +748,7 @@ pub const Qwen4NativeDSpine2 = struct {
         self: *Qwen4NativeDSpine2,
         slot: usize,
         states: *const Qwen4NativeStates,
+        paged_kv: ?*const paged_kv_mod.PagedKvStore,
         anc_tok: u32,
         temperature: f32,
         top_p: f32,
@@ -780,6 +782,12 @@ pub const Qwen4NativeDSpine2 = struct {
             const fi = 5 + li;
             if (fi < states.full.len) {
                 const fa = &states.full[fi];
+                const p_ly: ?*const paged_kv_mod.PagedKvLayer = if (slot == 0)
+                    (if (paged_kv) |pkv| (if (fi < pkv.layers.len) &pkv.layers[fi] else null) else null)
+                else
+                    null;
+                const p_sealed: i32 = if (p_ly != null) @intCast(paged_kv.?.sealed_blocks) else 0;
+                const p_committed: i32 = if (p_ly != null) @intCast(paged_kv.?.committed_tokens) else fa.offset;
                 inp.qsa[li] = .{
                     .tail_k_ptr = fa.k_cache.constPtr(),
                     .tail_v_ptr = fa.v_cache.constPtr(),
@@ -787,13 +795,14 @@ pub const Qwen4NativeDSpine2 = struct {
                     .prefix_k_ptr = null,
                     .prefix_v_ptr = null,
                     .prefix_nbytes = 0,
-                    .kv_len = fa.offset,
-                    .prefix_len = 0,
-                    .prefix_cap = 0,
-                    .tail_cap = fa.tail_cap,
+                    .kv_len = p_committed,
+                    .prefix_len = p_sealed * 16,
+                    .prefix_cap = p_sealed,
+                    .tail_cap = if (p_ly != null) 64 else fa.tail_cap,
                     .sel_slots = if (st.qsa_sel_cnt[li] > 0) &st.qsa_sel_slots[li] else null,
                     .sel_cnt = st.qsa_sel_cnt[li],
                     .state_epoch = fa.state_epoch,
+                    .paged_layer = p_ly,
                 };
             }
         }

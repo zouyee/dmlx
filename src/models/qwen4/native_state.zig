@@ -241,6 +241,18 @@ pub const Qwen4NativeStates = struct {
             _ = try f.ensureTailCap(self.rt, extra_rows);
         }
     }
+
+    /// Releases BF16 KV slabs while preserving logical `offset` after promoting
+    /// a session into single-copy `PagedKvStore`.
+    pub fn freeFullSlabs(self: *Qwen4NativeStates) void {
+        for (self.full) |*f| {
+            self.rt.freeBuf(&f.k_cache);
+            self.rt.freeBuf(&f.v_cache);
+            f.tail_cap = 0;
+            f.state_epoch +%= 1;
+        }
+        self.rt.residencyCommit();
+    }
 };
 
 test "Qwen4NativeStates alloc and grow preserve existing KV rows" {

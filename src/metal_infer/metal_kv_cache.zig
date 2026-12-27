@@ -983,6 +983,154 @@ pub const KvSnapshot = struct {
     ) bool {
         return self.restoreImpl(layers, 0, 0, n_kv_heads, head_dims);
     }
+
+    const SERIAL_MAGIC: u32 = 0x4B56_534E; // "KVSN"
+    const SERIAL_VER: u32 = 1;
+
+    /// Serializes this snapshot into a contiguous byte buffer for L2 NVMe persistence.
+    pub fn serialize(self: *const KvSnapshot, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, self.total_bytes + 128 + self.layers.len * 36);
+        const appendPod = struct {
+            fn f(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) !void {
+                try list.appendSlice(a, std.mem.asBytes(&v));
+            }
+        }.f;
+        try appendPod(allocator, &out, u32, SERIAL_MAGIC);
+        try appendPod(allocator, &out, u32, SERIAL_VER);
+        try appendPod(allocator, &out, i32, self.num_layers);
+        try appendPod(allocator, &out, i32, self.n_kv_heads);
+        try appendPod(allocator, &out, i32, self.head_dim);
+        try appendPod(allocator, &out, i32, self.valid_len);
+        for (self.layers) |*ly| {
+            try appendPod(allocator, &out, i32, @intFromEnum(ly.format));
+            try appendPod(allocator, &out, i32, ly.is_sliding);
+            try appendPod(allocator, &out, i32, ly.n_kv_heads);
+            try appendPod(allocator, &out, i32, ly.head_dim);
+            try appendPod(allocator, &out, i32, ly.rows);
+            try appendPod(allocator, &out, u64, ly.k_data.len);
+            try appendPod(allocator, &out, u64, ly.v_data.len);
+            try appendPod(allocator, &out, u64, ly.k_meta.len);
+            try appendPod(allocator, &out, u64, ly.v_meta.len);
+            if (ly.k_data.len > 0) try out.appendSlice(allocator, ly.k_data);
+            if (ly.v_data.len > 0) try out.appendSlice(allocator, ly.v_data);
+            if (ly.k_meta.len > 0) try out.appendSlice(allocator, ly.k_meta);
+            if (ly.v_meta.len > 0) try out.appendSlice(allocator, ly.v_meta);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn deserialize(bytes: []const u8) ?*KvSnapshot {
+        var pos: usize = 0;
+        const readPod = struct {
+            fn f(src: []const u8, p: *usize, comptime T: type) ?T {
+                if (p.* + @sizeOf(T) > src.len) return null;
+                var v: T = undefined;
+                @memcpy(std.mem.asBytes(&v), src[p.* .. p.* + @sizeOf(T)]);
+                p.* += @sizeOf(T);
+                return v;
+            }
+        }.f;
+        const magic = readPod(bytes, &pos, u32) orelse return null;
+        const ver = readPod(bytes, &pos, u32) orelse return null;
+        if (magic != SERIAL_MAGIC or ver != SERIAL_VER) return null;
+        const num_layers = readPod(bytes, &pos, i32) orelse return null;
+        const n_kv_heads = readPod(bytes, &pos, i32) orelse return null;
+        const head_dim = readPod(bytes, &pos, i32) orelse return null;
+        const valid_len = readPod(bytes, &pos, i32) orelse return null;
+        if (num_layers <= 0 or num_layers > 256) return null;
+
+        const alloc = std.heap.c_allocator;
+        const nl: usize = @intCast(num_layers);
+        const snap = alloc.create(KvSnapshot) catch return null;
+        snap.* = .{
+            .num_layers = num_layers,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .valid_len = valid_len,
+            .total_bytes = @sizeOf(KvSnapshot) + nl * @sizeOf(KvLayerSnap),
+        };
+        snap.layers = alloc.alloc(KvLayerSnap, nl) catch {
+            alloc.destroy(snap);
+            return null;
+        };
+        @memset(snap.layers, .{});
+
+        for (snap.layers) |*ly| {
+            const fmt_i32 = readPod(bytes, &pos, i32) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.format = std.enums.fromInt(KvFormat, fmt_i32) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.is_sliding = readPod(bytes, &pos, i32) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.n_kv_heads = readPod(bytes, &pos, i32) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.head_dim = readPod(bytes, &pos, i32) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.rows = readPod(bytes, &pos, i32) orelse {
+                snap.deinit();
+                return null;
+            };
+            const kd_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            });
+            const vd_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            });
+            const km_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            });
+            const vm_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            });
+            if (pos + kd_len + vd_len + km_len + vm_len > bytes.len) {
+                snap.deinit();
+                return null;
+            }
+            const copyField = struct {
+                fn f(a: std.mem.Allocator, src: []const u8, p: *usize, n: usize, tot: *usize) ?[]u8 {
+                    if (n == 0) return &.{};
+                    const dst = a.alloc(u8, n) catch return null;
+                    @memcpy(dst, src[p.* .. p.* + n]);
+                    p.* += n;
+                    tot.* += n;
+                    return dst;
+                }
+            }.f;
+            ly.k_data = copyField(alloc, bytes, &pos, kd_len, &snap.total_bytes) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.v_data = copyField(alloc, bytes, &pos, vd_len, &snap.total_bytes) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.k_meta = copyField(alloc, bytes, &pos, km_len, &snap.total_bytes) orelse {
+                snap.deinit();
+                return null;
+            };
+            ly.v_meta = copyField(alloc, bytes, &pos, vm_len, &snap.total_bytes) orelse {
+                snap.deinit();
+                return null;
+            };
+        }
+        return snap;
+    }
 };
 
 test "metal_kv_cache BF16/Q8/Q4 write, flash split, dynamic growth, and snapshot parity" {

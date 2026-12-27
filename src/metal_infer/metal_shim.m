@@ -399,6 +399,27 @@ void dmlx_mtl_enc_set_tg_mem(void *enc, size_t len, uint32_t index) {
     [(__bridge id<MTLComputeCommandEncoder>)enc setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)index];
 }
 
+void dmlx_mtl_enc_use_resources(void *enc, void *const *bufs, uint32_t count, uint32_t usage) {
+    if (!enc || !bufs || count == 0) return;
+    MTLResourceUsage u = 0;
+    if (usage & 1u) u |= MTLResourceUsageRead;
+    if (usage & 2u) u |= MTLResourceUsageWrite;
+    if (u == 0) u = MTLResourceUsageRead;
+    // Stack buffer covers up to 256 chunk buffers per call; loop for larger counts.
+    id<MTLResource> stack_res[256];
+    uint32_t off = 0;
+    while (off < count) {
+        uint32_t n = 0;
+        while (off < count && n < 256) {
+            if (bufs[off]) stack_res[n++] = (__bridge id<MTLResource>)bufs[off];
+            off++;
+        }
+        if (n > 0) {
+            [(__bridge id<MTLComputeCommandEncoder>)enc useResources:stack_res count:(NSUInteger)n usage:u];
+        }
+    }
+}
+
 void dmlx_mtl_enc_dispatch_tg(
     void *enc,
     uint32_t gx, uint32_t gy, uint32_t gz,

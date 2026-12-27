@@ -14,6 +14,7 @@ const shaders = @import("shaders.zig");
 const vc = @import("verify_common.zig");
 const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
+const paged_kv_mod = @import("paged_kv_pool.zig");
 const draft_tree = @import("../models/common/draft_tree.zig");
 
 const mtl = shim.c_api;
@@ -148,6 +149,7 @@ pub const Qwen4Ds2QsaView = extern struct {
     sel_cnt: i32 = 0,
     _pad: u32 = 0,
     state_epoch: u64 = 0,
+    paged_layer: ?*const paged_kv_mod.PagedKvLayer = null,
 };
 
 pub const Qwen4Ds2StepInputs = extern struct {
@@ -402,8 +404,11 @@ const Qwen4DSpine2EngineImpl = struct {
     p_conv2_prep: ?*anyopaque = null,
     p_conv2_finish: ?*anyopaque = null,
     p_qsa_qkv_prep: ?*anyopaque = null,
+    p_qsa_qkv_prep_hq8: ?*anyopaque = null,
     p_qsa_sdpa_split: ?*anyopaque = null,
+    p_qsa_sdpa_split_paged_hq8: ?*anyopaque = null,
     p_qsa_combine: ?*anyopaque = null,
+    p_qsa_combine_hq8: ?*anyopaque = null,
     p_gdn_conv4_prep: ?*anyopaque = null,
     p_gdn_state_wy7: ?*anyopaque = null,
     p_swiglu_bf16: ?*anyopaque = null,
@@ -920,8 +925,11 @@ pub fn qwen4_dspine2_create(desc_opt: ?*const Qwen4Ds2ModelDesc) ?*Qwen4DSpine2E
         .{ .field = "p_conv2_prep", .kernel = "ds2_conv2_prep" },
         .{ .field = "p_conv2_finish", .kernel = "ds2_conv2_finish_add_rmsnorm" },
         .{ .field = "p_qsa_qkv_prep", .kernel = "ds2_qsa_qkv_prep" },
+        .{ .field = "p_qsa_qkv_prep_hq8", .kernel = "ds2_qsa_qkv_prep_hq8", .required = false },
         .{ .field = "p_qsa_sdpa_split", .kernel = "ds2_qsa_sdpa_split" },
+        .{ .field = "p_qsa_sdpa_split_paged_hq8", .kernel = "ds2_qsa_sdpa_split_paged_hq8", .required = false },
         .{ .field = "p_qsa_combine", .kernel = "ds2_qsa_combine_blk7_sink_gate" },
+        .{ .field = "p_qsa_combine_hq8", .kernel = "ds2_qsa_combine_blk7_sink_gate_hq8", .required = false },
         .{ .field = "p_gdn_conv4_prep", .kernel = "ds2_gdn_conv4_prep" },
         .{ .field = "p_gdn_state_wy7", .kernel = "ds2_gdn_state_wy7_norm" },
         .{ .field = "p_swiglu_bf16", .kernel = "ds2_swiglu_bf16" },
@@ -1353,7 +1361,9 @@ pub fn qwen4_dspine2_draft_step(
         mtl.dmlx_mtl_enc_barrier(enc);
 
         // Stage B: QSA qkv_prep + GDN conv4_prep
-        ec.setPso(enc, e.p_qsa_qkv_prep);
+        const qv = &inp.qsa[li];
+        const use_paged_hq8 = (qv.paged_layer != null and e.p_qsa_qkv_prep_hq8 != null and e.p_qsa_sdpa_split_paged_hq8 != null and e.p_qsa_combine_hq8 != null);
+        ec.setPso(enc, if (use_paged_hq8) e.p_qsa_qkv_prep_hq8 else e.p_qsa_qkv_prep);
         ec.setBuf(enc, e.b_qsa_qkv, 0, 0);
         ec.setBuf(enc, lb.qsa_q_norm_1p.buf, lb.qsa_q_norm_1p.offset, 1);
         ec.setBuf(enc, lb.qsa_q_scale_1p.buf, lb.qsa_q_scale_1p.offset, 2);
@@ -1392,27 +1402,45 @@ pub fn qwen4_dspine2_draft_step(
         mtl.dmlx_mtl_enc_barrier(enc);
 
         // Stage C: QSA sdpa_split + GDN state_wy7
-        const qv = &inp.qsa[li];
+        const has_valid_kv = use_paged_hq8 or (qv.tail_k_ptr != null and qv.tail_v_ptr != null and qv.tail_nbytes > 0);
         const sp = Ds2QsaSdpaParams{
-            .kv_len = if (qv.kv_len > 0) @intCast(qv.kv_len) else 0,
-            .prefix_len = if (qv.prefix_len > 0) @intCast(qv.prefix_len) else 0,
-            .prefix_cap = if (qv.prefix_cap > 0) @intCast(qv.prefix_cap) else 0,
-            .tail_cap = if (qv.tail_cap > 0) @intCast(qv.tail_cap) else 0,
-            .use_sel = if (qv.sel_slots != null and qv.sel_cnt > 0) 1 else 0,
-            .sel_cnt = if (qv.sel_cnt > 0) @intCast(qv.sel_cnt) else 0,
+            .kv_len = if (has_valid_kv and qv.kv_len > 0) @intCast(qv.kv_len) else 0,
+            .prefix_len = if (has_valid_kv and qv.prefix_len > 0) @intCast(qv.prefix_len) else 0,
+            .prefix_cap = if (has_valid_kv and qv.prefix_cap > 0) @intCast(qv.prefix_cap) else 0,
+            .tail_cap = if (has_valid_kv and qv.tail_cap > 0) @intCast(qv.tail_cap) else 0,
+            .use_sel = if (has_valid_kv and qv.sel_slots != null and qv.sel_cnt > 0) 1 else 0,
+            .sel_cnt = if (has_valid_kv and qv.sel_cnt > 0) @intCast(qv.sel_cnt) else 0,
             .split_k = split_k,
         };
-        ec.setPso(enc, e.p_qsa_sdpa_split);
-        ec.setBuf(enc, e.b_q_grp, 0, 0);
-        ec.setBuf(enc, qsa_k[li].buf, qsa_k[li].offset, 1);
-        ec.setBuf(enc, qsa_v[li].buf, qsa_v[li].offset, 2);
-        ec.setBuf(enc, qsa_pk[li].buf, qsa_pk[li].offset, 3);
-        ec.setBuf(enc, qsa_pv[li].buf, qsa_pv[li].offset, 4);
-        ec.setBuf(enc, e.b_qsa_sel[li], 0, 5);
-        ec.setBuf(enc, e.b_o_part, 0, 6);
-        ec.setBuf(enc, e.b_lse_part, 0, 7);
-        ec.setBytes(enc, &sp, @sizeOf(Ds2QsaSdpaParams), 8);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, split_k, 2, 14, 32, 4, 1);
+        if (use_paged_hq8) {
+            const ly = qv.paged_layer.?;
+            ly.bindChunkResources(enc, false);
+            const rot_byte_off: usize = 64 * 2 * 256 * @sizeOf(u16);
+            ec.setPso(enc, e.p_qsa_sdpa_split_paged_hq8);
+            ec.setBuf(enc, e.b_q_grp, 0, 0);
+            ec.setBuf(enc, ly.b_chunk_addrs, 0, 1);
+            ec.setBuf(enc, ly.b_slot_table, 0, 2);
+            ec.setBuf(enc, ly.b_block_scales, 0, 3);
+            ec.setBuf(enc, ly.b_tail_k, rot_byte_off, 4);
+            ec.setBuf(enc, ly.b_tail_v, rot_byte_off, 5);
+            ec.setBuf(enc, e.b_qsa_sel[li], 0, 6);
+            ec.setBuf(enc, e.b_o_part, 0, 7);
+            ec.setBuf(enc, e.b_lse_part, 0, 8);
+            ec.setBytes(enc, &sp, @sizeOf(Ds2QsaSdpaParams), 9);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, split_k, 2, 14, 32, 4, 1);
+        } else {
+            ec.setPso(enc, e.p_qsa_sdpa_split);
+            ec.setBuf(enc, e.b_q_grp, 0, 0);
+            ec.setBuf(enc, qsa_k[li].buf, qsa_k[li].offset, 1);
+            ec.setBuf(enc, qsa_v[li].buf, qsa_v[li].offset, 2);
+            ec.setBuf(enc, qsa_pk[li].buf, qsa_pk[li].offset, 3);
+            ec.setBuf(enc, qsa_pv[li].buf, qsa_pv[li].offset, 4);
+            ec.setBuf(enc, e.b_qsa_sel[li], 0, 5);
+            ec.setBuf(enc, e.b_o_part, 0, 6);
+            ec.setBuf(enc, e.b_lse_part, 0, 7);
+            ec.setBytes(enc, &sp, @sizeOf(Ds2QsaSdpaParams), 8);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, split_k, 2, 14, 32, 4, 1);
+        }
 
         if (has_go != 0) {
             const ssm_src = if (gd.target_gdn_idx == 26) gdn_ssm34 else gdn_ssm38;
@@ -1439,7 +1467,7 @@ pub fn qwen4_dspine2_draft_step(
         mtl.dmlx_mtl_enc_barrier(enc);
 
         // Stage D: QSA combine + GDN out_proj_scaled
-        ec.setPso(enc, e.p_qsa_combine);
+        ec.setPso(enc, if (use_paged_hq8) e.p_qsa_combine_hq8 else e.p_qsa_combine);
         ec.setBuf(enc, e.b_q_grp, 0, 0);
         ec.setBuf(enc, e.b_k_blk, 0, 1);
         ec.setBuf(enc, e.b_v_blk, 0, 2);

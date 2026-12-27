@@ -11,6 +11,8 @@
 
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
+const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
+const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
@@ -29,7 +31,7 @@ const FdPool = st_mod.FdPool;
 const MAX_GPU_PREFILL_CHUNK: usize = 512;
 const MAX_ANE_PREFILL_CHUNK: usize = 2560;
 const MAX_PREFIX_SLOTS: usize = 8;
-const MAX_PREFIX_TOKENS: usize = 32_768;
+const MAX_PREFIX_TOKENS: usize = 262_144;
 
 pub const SamDecision = struct {
     bypass_n: usize,
@@ -175,6 +177,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         spec: native_spec.NativeSpecPlanner,
         slot1_spec: ?native_spec.NativeSpecPlanner = null,
         prefix_slots: prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS),
+        prefix_l2: ?nvme_mod.L2PrefixStore = null,
+        prefix_l2_model_tag: ?[]u8 = null,
+        prefix_l2_model_hash: u64 = 0,
         flags: RuntimeFlags,
         pending_prefix_save: bool = false,
         pending_prefix_tokens: []u32 = &.{},
@@ -281,6 +286,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             );
             errdefer Traits.destroyEngine(eng);
 
+            const l2_tag: ?[]u8 = allocator.dupe(u8, model_path) catch null;
+            const l2_mhash = nvme_mod.hashTokensAndModel(l2_tag orelse Traits.log_tag, kv_bits, &.{});
+            const l2_store = if (nvme_mod.L2PrefixStore.enabledByEnv())
+                nvme_mod.L2PrefixStore.init(allocator, null) catch null
+            else
+                null;
             self.* = .{
                 .allocator = allocator,
                 .rt = rt,
@@ -294,6 +305,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .pos = 0,
                 .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
                 .prefix_slots = prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
+                .prefix_l2 = l2_store,
+                .prefix_l2_model_tag = l2_tag,
+                .prefix_l2_model_hash = l2_mhash,
                 .flags = RuntimeFlags.load(),
             };
             _ = self.ensureAneFfn();
@@ -303,6 +317,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn deinit(self: *Self) void {
             self.clearPendingPrefixSave();
             self.prefix_slots.deinit(self.allocator);
+            if (self.prefix_l2) |*l2| l2.deinit();
+            if (self.prefix_l2_model_tag) |t| self.allocator.free(t);
             self.spec.deinit();
             if (self.slot1_spec) |*s1| s1.deinit();
             if (self.df2) |df2| df2.deinit();
@@ -350,6 +366,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.eng = next_eng;
             if (self.df2) |df2| _ = self.applyTapLayers(df2);
             self.full_attn_kv_bits = eff_bits;
+            self.prefix_l2_model_hash = nvme_mod.hashTokensAndModel(
+                self.prefix_l2_model_tag orelse Traits.log_tag,
+                eff_bits,
+                &.{},
+            );
             self.pos = 0;
             self.slot1_pos = 0;
         }
@@ -591,12 +612,66 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) void {
             self.clearPendingPrefixSave();
             if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
-            if (self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null) > self.prefix_slots.max_bytes) return;
+            const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
+            if (est > self.prefix_slots.max_bytes and (self.prefix_l2 == null or tokens.len < 4096)) return;
             const toks_copy = self.allocator.dupe(u32, tokens) catch return;
             self.pending_prefix_tokens = toks_copy;
             self.pending_prefix_first_tok = first_token_id;
             self.pending_prefix_logits_bf16 = self.allocLogitsBf16(last_logits_f32);
             self.pending_prefix_save = true;
+        }
+
+        fn saveSnapshotToL2(
+            self: *Self,
+            tokens: []const u32,
+            kv_snap: Traits.KvSnapshot,
+            df2_ring: ?*const native_df2.Qwen4NativeDFlash2.RingSnapshot,
+            first_token_id: ?u32,
+            last_logits_bf16: ?[]const u16,
+        ) void {
+            const l2 = &(self.prefix_l2 orelse return);
+            const raw_snap: *const kv_mod.KvSnapshot = @ptrCast(@alignCast(kv_snap));
+            const snap_bytes = raw_snap.serialize(self.allocator) catch return;
+            defer self.allocator.free(snap_bytes);
+
+            var extra: std.ArrayListUnmanaged(u8) = .empty;
+            defer extra.deinit(self.allocator);
+            const appendPod = struct {
+                fn f(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) !void {
+                    try list.appendSlice(a, std.mem.asBytes(&v));
+                }
+            }.f;
+            appendPod(self.allocator, &extra, u32, 0x4341_4249) catch return; // "CABI"
+            appendPod(self.allocator, &extra, u8, if (df2_ring != null) 1 else 0) catch return;
+            const l_len: u32 = if (last_logits_bf16) |lb| @intCast(lb.len) else 0;
+            appendPod(self.allocator, &extra, u32, l_len) catch return;
+            if (last_logits_bf16) |lb| {
+                if (lb.len > 0) extra.appendSlice(self.allocator, std.mem.sliceAsBytes(lb)) catch return;
+            }
+            if (df2_ring) |ring| {
+                appendPod(self.allocator, &extra, i64, ring.ring_fed) catch return;
+                appendPod(self.allocator, &extra, i32, ring.ring_write) catch return;
+                for (0..5) |ri| {
+                    appendPod(self.allocator, &extra, u32, @intCast(ring.ring_k[ri].len)) catch return;
+                    extra.appendSlice(self.allocator, ring.ring_k[ri]) catch return;
+                    appendPod(self.allocator, &extra, u32, @intCast(ring.ring_v[ri].len)) catch return;
+                    extra.appendSlice(self.allocator, ring.ring_v[ri]) catch return;
+                }
+            }
+
+            const tag = self.prefix_l2_model_tag orelse Traits.log_tag;
+            const key_hash = nvme_mod.hashTokensAndModel(tag, self.full_attn_kv_bits, tokens);
+            l2.saveMeta(key_hash, .{
+                .n_layers = @intCast(self.layers.len),
+                .n_tokens = @intCast(tokens.len),
+                .first_token_id = first_token_id orelse 0,
+                .has_first_token = if (first_token_id != null) 1 else 0,
+                .meta_blob_bytes = snap_bytes.len,
+                .extra_blob_bytes = extra.items.len,
+                .tokens_hash = key_hash,
+                .model_hash = self.prefix_l2_model_hash,
+            }, tokens, snap_bytes, extra.items) catch return;
+            l2.pruneOldest(16);
         }
 
         fn savePrefixSnapshotBf16(
@@ -607,35 +682,63 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             last_logits_bf16: ?[]const u16,
         ) void {
             if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
-            if (self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null) > self.prefix_slots.max_bytes) return;
+            const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null);
+            const fits_l1 = (est <= self.prefix_slots.max_bytes);
+            const want_l2 = (slot == 0 and self.prefix_l2 != null and tokens.len >= 4096);
+            if (!fits_l1 and !want_l2) return;
             const vocab = self.cfg.text.vocab_size;
-            if (self.prefix_slots.findExact(tokens)) |idx| {
-                const existing = &self.prefix_slots.slots[idx].?;
-                if (self.df2 == null or existing.df2_ring != null) {
-                    if (first_token_id) |ft| {
-                        existing.first_token_id = ft;
-                        existing.has_first_token = true;
-                    }
-                    if (last_logits_bf16) |lp| {
-                        if (existing.last_logits_bf16.len == 0 and lp.len >= vocab) {
-                            if (self.allocator.dupe(u16, lp[0..vocab])) |lbuf| {
-                                existing.last_logits_bf16 = lbuf;
-                            } else |_| {}
+            if (fits_l1) {
+                if (self.prefix_slots.findExact(tokens)) |idx| {
+                    const existing = &self.prefix_slots.slots[idx].?;
+                    if (self.df2 == null or existing.df2_ring != null) {
+                        if (first_token_id) |ft| {
+                            existing.first_token_id = ft;
+                            existing.has_first_token = true;
                         }
+                        if (last_logits_bf16) |lp| {
+                            if (existing.last_logits_bf16.len == 0 and lp.len >= vocab) {
+                                if (self.allocator.dupe(u16, lp[0..vocab])) |lbuf| {
+                                    existing.last_logits_bf16 = lbuf;
+                                } else |_| {}
+                            }
+                        }
+                        self.prefix_slots.touch(idx);
+                        return;
                     }
-                    self.prefix_slots.touch(idx);
-                    return;
                 }
             }
             if (self.df2) |df2| df2.sync();
             const kv_snap = Traits.snapshotKv(self.eng, @intCast(slot), @intCast(tokens.len)) orelse return;
+            var df2_ring_opt: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null;
+            if (self.df2) |df2| {
+                df2_ring_opt = df2.captureRing(self.allocator, slot) catch {
+                    Traits.snapshotDestroy(kv_snap);
+                    return;
+                };
+            }
+            if (want_l2) {
+                self.saveSnapshotToL2(
+                    tokens,
+                    kv_snap,
+                    if (df2_ring_opt) |*r| r else null,
+                    first_token_id,
+                    last_logits_bf16,
+                );
+            }
+            if (!fits_l1) {
+                if (df2_ring_opt) |*r| r.deinit(self.allocator);
+                Traits.snapshotDestroy(kv_snap);
+                return;
+            }
             const toks_copy = self.allocator.dupe(u32, tokens) catch {
+                if (df2_ring_opt) |*r| r.deinit(self.allocator);
                 Traits.snapshotDestroy(kv_snap);
                 return;
             };
             var entry = PrefixSlot{
                 .tokens = toks_copy,
                 .kv_snap = kv_snap,
+                .df2_ring = df2_ring_opt,
                 .first_token_id = first_token_id orelse 0,
                 .has_first_token = (first_token_id != null),
             };
@@ -645,12 +748,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                         entry.last_logits_bf16 = lbuf;
                     } else |_| {}
                 }
-            }
-            if (self.df2) |df2| {
-                entry.df2_ring = df2.captureRing(self.allocator, slot) catch {
-                    entry.deinit(self.allocator);
-                    return;
-                };
             }
             _ = self.prefix_slots.put(self.allocator, entry);
         }
@@ -812,12 +909,21 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
             }.ok;
             const vocab = self.cfg.text.vocab_size;
-            const hit_idx = self.prefix_slots.findBestMatchFiltered(
+            const hit_idx_opt = self.prefix_slots.findBestMatchFiltered(
                 tokens,
                 true,
                 Ctx{ .want_df2 = self.df2 != null, .need_logits = out_logits_f32 != null, .vocab = vocab },
                 pred,
-            ) orelse return 0;
+            );
+            const l1_len: usize = if (hit_idx_opt) |idx| self.prefix_slots.slots[idx].?.tokens.len else 0;
+
+            if (slot == 0 and self.prefix_l2 != null and tokens.len >= 4096) {
+                if (self.tryRestoreL2Prefix(tokens, out_logits_f32, pos_ptr, exact_first_tok, l1_len)) |l2_reused| {
+                    return l2_reused;
+                }
+            }
+
+            const hit_idx = hit_idx_opt orelse return 0;
 
             self.prefix_slots.touch(hit_idx);
             const snap = &self.prefix_slots.slots[hit_idx].?;
@@ -846,6 +952,88 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 exact_first_tok.* = snap.first_token_id;
             }
             return reused;
+        }
+
+        fn tryRestoreL2Prefix(
+            self: *Self,
+            tokens: []const u32,
+            out_logits_f32: ?[]f32,
+            pos_ptr: *i32,
+            exact_first_tok: *?u32,
+            min_len: usize,
+        ) ?usize {
+            const l2 = &(self.prefix_l2 orelse return null);
+            const m = l2.findBestMatch(self.prefix_l2_model_hash, tokens, true, true) orelse return null;
+            if (m.matched_tokens <= min_len) return null;
+            var loaded = (l2.loadMeta(m.key_hash) catch return null) orelse return null;
+            defer loaded.deinit(self.allocator);
+
+            var pos: usize = 0;
+            const readPod = struct {
+                fn f(src: []const u8, p: *usize, comptime T: type) ?T {
+                    if (p.* + @sizeOf(T) > src.len) return null;
+                    var v: T = undefined;
+                    @memcpy(std.mem.asBytes(&v), src[p.* .. p.* + @sizeOf(T)]);
+                    p.* += @sizeOf(T);
+                    return v;
+                }
+            }.f;
+            const magic = readPod(loaded.extra_blob, &pos, u32) orelse return null;
+            if (magic != 0x4341_4249) return null;
+            const has_df2 = (readPod(loaded.extra_blob, &pos, u8) orelse return null) != 0;
+            if (self.df2 != null and !has_df2) return null;
+            const l_len: usize = readPod(loaded.extra_blob, &pos, u32) orelse return null;
+            const vocab = self.cfg.text.vocab_size;
+            if (m.matched_tokens == tokens.len and out_logits_f32 != null and l_len < vocab) return null;
+            const l_bytes = l_len * @sizeOf(u16);
+            if (pos + l_bytes > loaded.extra_blob.len) return null;
+            const logits_raw = loaded.extra_blob[pos .. pos + l_bytes];
+            pos += l_bytes;
+
+            var ring_opt: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null;
+            defer if (ring_opt) |*r| r.deinit(self.allocator);
+            if (has_df2) {
+                var ring = native_df2.Qwen4NativeDFlash2.RingSnapshot{};
+                errdefer ring.deinit(self.allocator);
+                ring.ring_fed = readPod(loaded.extra_blob, &pos, i64) orelse return null;
+                ring.ring_write = readPod(loaded.extra_blob, &pos, i32) orelse return null;
+                for (0..5) |ri| {
+                    const kl: usize = readPod(loaded.extra_blob, &pos, u32) orelse return null;
+                    if (pos + kl > loaded.extra_blob.len) return null;
+                    if (kl > 0) ring.ring_k[ri] = self.allocator.dupe(u8, loaded.extra_blob[pos .. pos + kl]) catch return null;
+                    pos += kl;
+                    const vl: usize = readPod(loaded.extra_blob, &pos, u32) orelse return null;
+                    if (pos + vl > loaded.extra_blob.len) return null;
+                    if (vl > 0) ring.ring_v[ri] = self.allocator.dupe(u8, loaded.extra_blob[pos .. pos + vl]) catch return null;
+                    pos += vl;
+                }
+                ring_opt = ring;
+            }
+
+            const snap_raw = kv_mod.KvSnapshot.deserialize(loaded.meta_blob) orelse return null;
+            defer snap_raw.deinit();
+            const opaque_snap: Traits.KvSnapshot = @ptrCast(snap_raw);
+            if (Traits.restoreKv(self.eng, 0, opaque_snap) != 0) return null;
+            if (self.df2) |df2| {
+                if (ring_opt) |*ring| {
+                    df2.restoreRing(0, ring) catch return null;
+                }
+            }
+            pos_ptr.* = @intCast(m.matched_tokens);
+            std.log.info("[{s}] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                Traits.log_tag,
+                m.matched_tokens,
+                tokens.len,
+                tokens.len - m.matched_tokens,
+            });
+            if (m.matched_tokens == tokens.len) {
+                if (out_logits_f32) |dst| {
+                    const l16 = std.mem.bytesAsSlice(u16, logits_raw);
+                    for (0..vocab) |vi| dst[vi] = @bitCast(@as(u32, l16[vi]) << 16);
+                }
+                exact_first_tok.* = m.first_token_id;
+            }
+            return m.matched_tokens;
         }
 
         pub fn forwardTokens(self: *Self, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {

@@ -14,6 +14,7 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
+const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const qwen4_ane_mod = @import("../../metal_infer/qwen4_ane.zig");
 const qwen38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const weights_mod = @import("native_weights.zig");
@@ -332,7 +333,7 @@ pub const Qwen4NativeRunner = struct {
         self.df2 = null;
         self.ds2 = null;
         self.max_draft_nodes = 7;
-        self.prefix_store = prefix_mod.NativePrefixStore.init(allocator);
+        self.prefix_store = prefix_mod.NativePrefixStore.initWithModel(allocator, model_path);
         self.active_tokens = .empty;
         self.pending_reset = false;
         self.pending_prefix_save = false;
@@ -570,7 +571,28 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
+    fn maybeEngagePagedKv(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) bool {
+        if (states != &self.states or !qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) return false;
+        if (qwen4_nv.qwen4_native_paged_kv_active(self.eng)) return true;
+        const n_full = states.full.len;
+        if (n_full == 0) return false;
+        const old_kv: u32 = @intCast(@max(states.full[0].offset, 0));
+        const projected: u32 = old_kv + @as(u32, @intCast(@max(extra_rows, 0)));
+        if (projected <= paged_kv_mod.pagedThresholdTokens()) return false;
+
+        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        if (old_kv > 0) {
+            for (0..n_full) |fi| full_views[fi] = states.full[fi].toView(self.qsa_n_complete[fi], 64);
+        }
+        if (!qwen4_nv.qwen4_native_engage_paged_kv(self.eng, old_kv, if (old_kv > 0) &full_views else null)) {
+            return false;
+        }
+        states.freeFullSlabs();
+        return true;
+    }
+
     fn ensureTailCapsSynced(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) !void {
+        if (self.maybeEngagePagedKv(states, extra_rows)) return;
         if (states.needsTailGrow(extra_rows)) {
             qwen4_nv.qwen4_native_sync_kv(self.eng);
         }
@@ -604,7 +626,59 @@ pub const Qwen4NativeRunner = struct {
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
-            if (self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits)) |snap| {
+            const l1_snap = self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits);
+            const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
+            const l2_hit = self.prefix_store.tryRestoreFromL2(
+                tokens,
+                &self.states,
+                self.eng,
+                &self.qsa_pending,
+                &self.qsa_pending_len,
+                &self.qsa_n_complete,
+                self.df2,
+                self.ds2,
+                true,
+                want_full_logits,
+                l1_len,
+            ) catch |err| blk_l2e: {
+                std.log.warn("[qwen4_native] L2 prefix restore failed: {}", .{err});
+                break :blk_l2e null;
+            };
+            if (l2_hit) |hit| {
+                self.active_tokens.clearRetainingCapacity();
+                try self.active_tokens.appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
+                run_tokens = tokens[hit.matched_tokens..];
+                std.log.info("[qwen4_native] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                    hit.matched_tokens,
+                    tokens.len,
+                    run_tokens.len,
+                });
+                if (run_tokens.len == 0) {
+                    if (!want_full_logits) {
+                        const out_id = hit.first_token_id;
+                        self.spec.recordPrompt(tokens, out_id);
+                        return out_id;
+                    }
+                    var raw_logits: ?*const anyopaque = null;
+                    if (qwen4_nv.qwen4_native_lm_head_hidden(self.eng, &hit.last_hidden_bf16, &raw_logits) != 0) {
+                        return error.Qwen4NativePrefillFailed;
+                    }
+                    const lptr: [*]const u16 = @ptrCast(@alignCast(raw_logits orelse return error.MissingLogits));
+                    var best_id: u32 = 0;
+                    var best_val: f32 = -std.math.inf(f32);
+                    const dst = out_logits_f32.?;
+                    for (0..vocab) |v| {
+                        const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
+                        dst[v] = f;
+                        if (f > best_val) {
+                            best_val = f;
+                            best_id = @intCast(v);
+                        }
+                    }
+                    self.spec.recordPrompt(tokens, best_id);
+                    return best_id;
+                }
+            } else if (l1_snap) |snap| {
                 try prefix_mod.NativePrefixStore.restore(
                     snap,
                     &self.states,
@@ -650,6 +724,7 @@ pub const Qwen4NativeRunner = struct {
                     return best_id;
                 }
             } else {
+                qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
                 try self.states.resetAsync();
                 if (self.df2) |d| d.reset();
                 if (self.ds2) |d| d.resetSlot(0);
@@ -752,11 +827,13 @@ pub const Qwen4NativeRunner = struct {
                 }
             }
 
-            // Advance FullAttn KV offsets and commit incremental QSA block_k entries.
-            for (0..n_full) |fi| {
-                self.states.full[fi].offset += @intCast(chunk_len);
-                if (pout.full_raw_k[fi]) |raw_ptr| {
-                    self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
+            // Advance FullAttn KV offsets and commit incremental QSA block_k + Super-Box entries.
+            for (0..n_full) |fi| self.states.full[fi].offset += @intCast(chunk_len);
+            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk_len), null, &self.qsa_pending_len, &self.qsa_n_complete)) {
+                for (0..n_full) |fi| {
+                    if (pout.full_raw_k[fi]) |raw_ptr| {
+                        self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
+                    }
                 }
             }
             if (self.ds2) |ds2| {
@@ -910,9 +987,11 @@ pub const Qwen4NativeRunner = struct {
                 break :blk_vs if (vs > 0) @intCast(spec_common.vocab_split_slow) else 0;
             };
             var ds2_toks: [7]u32 = undefined;
+            const pkv_opt = if (qwen4_nv.qwen4_native_paged_kv_active(self.eng)) qwen4_nv.qwen4_native_paged_kv_ptr(self.eng) else null;
             _ = try ds2.draftChain(
                 0,
                 &self.states,
+                pkv_opt,
                 anchor_tok,
                 draft_temp,
                 draft_top_p,
@@ -1160,14 +1239,16 @@ pub const Qwen4NativeRunner = struct {
             acc_rows[0 .. acc_len * nh],
         );
 
-        // Advance FullAttn KV offsets and QSA block_k for accepted rows.
-        for (0..n_full) |fi| {
-            self.states.full[fi].offset += @intCast(acc_len);
-            if (vout.full_raw_k[fi]) |raw_ptr| {
-                const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
-                for (0..acc_len) |k| {
-                    const row_idx: usize = @intCast(accepted_path[k]);
-                    self.appendQsaRawK(fi, base_u16 + row_idx * QSA_DIM, 1);
+        // Advance FullAttn KV offsets and QSA block_k + Super-Box for accepted rows.
+        for (0..n_full) |fi| self.states.full[fi].offset += @intCast(acc_len);
+        if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(acc_len), accepted_path[0..acc_len], &self.qsa_pending_len, &self.qsa_n_complete)) {
+            for (0..n_full) |fi| {
+                if (vout.full_raw_k[fi]) |raw_ptr| {
+                    const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
+                    for (0..acc_len) |k| {
+                        const row_idx: usize = @intCast(accepted_path[k]);
+                        self.appendQsaRawK(fi, base_u16 + row_idx * QSA_DIM, 1);
+                    }
                 }
             }
         }
@@ -1423,6 +1504,7 @@ pub const Qwen4NativeRunner = struct {
                     return true;
                 }
             } else {
+                if (slot == 0) qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
                 try st.resetAsync();
                 self.rt.waitPendingClears();
             }
@@ -1495,11 +1577,13 @@ pub const Qwen4NativeRunner = struct {
             }
         }
 
-        for (0..n_full) |fi| {
-            st.full[fi].offset += @intCast(chunk_len);
-            if (slot == 0) {
-                if (pout.full_raw_k[fi]) |raw_ptr| {
-                    self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
+        for (0..n_full) |fi| st.full[fi].offset += @intCast(chunk_len);
+        if (slot == 0) {
+            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk_len), null, &self.qsa_pending_len, &self.qsa_n_complete)) {
+                for (0..n_full) |fi| {
+                    if (pout.full_raw_k[fi]) |raw_ptr| {
+                        self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
+                    }
                 }
             }
         }
@@ -1572,6 +1656,7 @@ pub const Qwen4NativeRunner = struct {
             const slot = slots[i];
             if (self.df2) |d| try d.resetSlot(slot);
             if (slot == 0) {
+                qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
                 try self.states.resetAsync();
                 self.spec.reset();
                 self.active_tokens.clearRetainingCapacity();
@@ -1714,6 +1799,57 @@ pub const Qwen4NativeRunner = struct {
             out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
             return;
         }
+        // When slot 0 is running on single-copy PagedKvStore, step it on its dedicated
+        // paged path and batch the remaining non-paged slots cleanly.
+        if (B > 1 and qwen4_nv.qwen4_native_paged_kv_active(self.eng)) {
+            var slot0_idx: ?usize = null;
+            for (active_slots, 0..) |sl, idx| {
+                if (sl == 0) {
+                    slot0_idx = idx;
+                    break;
+                }
+            }
+            if (slot0_idx) |s0| {
+                if (sample_params) |ps| {
+                    if (ps[s0].temperature > 0.0) {
+                        out_counts[s0] = try self.stepSpeculativeSampled(anchors[s0], ps[s0], &out_tokens[s0]);
+                    } else {
+                        out_counts[s0] = try self.stepSpeculative(anchors[s0], &out_tokens[s0]);
+                    }
+                } else {
+                    out_counts[s0] = try self.stepSpeculative(anchors[s0], &out_tokens[s0]);
+                }
+                var rem_slots: [16]usize = undefined;
+                var rem_anchors: [16]u32 = undefined;
+                var rem_params: [16]generation.NativeSampleParams = undefined;
+                var rem_out: [16][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+                var rem_cnts: [16]usize = undefined;
+                var rem_map: [16]usize = undefined;
+                var nr: usize = 0;
+                for (0..B) |i| {
+                    if (i == s0) continue;
+                    rem_slots[nr] = active_slots[i];
+                    rem_anchors[nr] = anchors[i];
+                    if (sample_params) |ps| rem_params[nr] = ps[i];
+                    rem_map[nr] = i;
+                    nr += 1;
+                }
+                if (nr > 0) {
+                    try self.stepBatchSpeculativeImpl(
+                        rem_slots[0..nr],
+                        rem_anchors[0..nr],
+                        if (sample_params != null) rem_params[0..nr] else null,
+                        rem_out[0..nr],
+                        rem_cnts[0..nr],
+                    );
+                    for (0..nr) |k| {
+                        out_tokens[rem_map[k]] = rem_out[k];
+                        out_counts[rem_map[k]] = rem_cnts[k];
+                    }
+                }
+                return;
+            }
+        }
 
         var slot_seeds: [16]u64 = .{0} ** 16;
         if (sample_params) |ps| {
@@ -1778,7 +1914,8 @@ pub const Qwen4NativeRunner = struct {
                     var dummy_rej = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
                     const vs_b = spec_common.selectVocabSplit(need_df2_anchors[k], &.{});
                     const vocab_split_b: u32 = if (self.flags.dspine2_full_vocab) 0 else (if (vs_b > 0) @intCast(spec_common.vocab_split_slow) else 0);
-                    _ = try ds2.draftChain(slot, st, need_df2_anchors[k], t_k, tp_k, tk_k, vocab_split_b, slot_seeds[bi], &ds2_toks, &dummy_rej);
+                    const pkv_b = if (slot == 0 and qwen4_nv.qwen4_native_paged_kv_active(self.eng)) qwen4_nv.qwen4_native_paged_kv_ptr(self.eng) else null;
+                    _ = try ds2.draftChain(slot, st, pkv_b, need_df2_anchors[k], t_k, tp_k, tk_k, vocab_split_b, slot_seeds[bi], &ds2_toks, &dummy_rej);
                     const take = @min(round_nodes, 7);
                     for (0..take) |j| {
                         draft_toks[bi][j] = ds2_toks[j];
@@ -2076,8 +2213,6 @@ pub const Qwen4NativeRunner = struct {
     }
 
     fn appendQsaRawK(self: *Qwen4NativeRunner, fi: usize, raw_bf16: [*]const u16, n_rows: usize) void {
-        const blk_ptr_raw = qwen4_nv.qwen4_native_qsa_block_k_ptr(self.eng, @intCast(fi)) orelse return;
-        const blk_bf16: [*]u16 = @ptrCast(@alignCast(blk_ptr_raw));
         const knorm = &self.weights.qsa_knorm_f32[fi];
         const eps = self.weights.cfg.rms_norm_eps;
 
@@ -2092,7 +2227,9 @@ pub const Qwen4NativeRunner = struct {
             if (self.qsa_pending_len[fi] == QSA_COMPRESS) {
                 self.qsa_pending_len[fi] = 0;
                 const blk_idx: usize = @intCast(self.qsa_n_complete[fi]);
-                if (blk_idx < 16384) {
+                if (qwen4_nv.qwen4_native_qsa_ensure_cap(self.eng, @intCast(blk_idx + 1)) == 0) {
+                    const blk_ptr_raw = qwen4_nv.qwen4_native_qsa_block_k_ptr(self.eng, @intCast(fi)) orelse return;
+                    const blk_bf16: [*]u16 = @ptrCast(@alignCast(blk_ptr_raw));
                     var mean_v: [QSA_DIM]f32 = undefined;
                     var sum_sq: f32 = 0.0;
                     for (0..QSA_DIM) |d| {

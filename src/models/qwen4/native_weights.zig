@@ -254,6 +254,7 @@ pub const Qwen4NativeWeights = struct {
         out_desc: *qwen4_nv.Qwen4ModelDesc,
     ) void {
         out_layers.* = std.mem.zeroes([40]qwen4_nv.Qwen4LayerDesc);
+        var full_i: usize = 0;
         for (self.layers, 0..) |*layer, li| {
             var ld = &out_layers[li];
             ld.attn_hc = layer.attn_hc.toView();
@@ -275,6 +276,13 @@ pub const Qwen4NativeWeights = struct {
                     ld.full_q_norm = .{ .ptr = fa.q_norm.constPtr(), .nbytes = fa.q_norm.nbytes() };
                     ld.full_k_norm = .{ .ptr = fa.k_norm.constPtr(), .nbytes = fa.k_norm.nbytes() };
                     ld.full_idx_q_norm = .{ .ptr = fa.idx_q_norm.constPtr(), .nbytes = fa.idx_q_norm.nbytes() };
+                    if (full_i < self.qsa_knorm_f32.len) {
+                        ld.full_idx_k_norm = .{
+                            .ptr = @ptrCast(&self.qsa_knorm_f32[full_i]),
+                            .nbytes = 128 * @sizeOf(f32),
+                        };
+                    }
+                    full_i += 1;
                     ld.full_all_proj_cols = fa.all_proj_cols;
                     ld.full_idx_q_off = fa.idx_q_off;
                     ld.full_raw_k_off = fa.raw_k_off;
