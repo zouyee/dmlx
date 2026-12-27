@@ -1,18 +1,19 @@
 # dmlx Makefile — Aggregates build, test, and verification commands.
 #
 # Usage:
-#   make              — Build the CLI binary
-#   make test         — Run Zig unit tests
-#   make verify       — Run DeepSeek V4 verification suite
-#   make benchmark    — Run full benchmark (build + unit test + perf + e2e + report)
-#   make check        — Run everything (build + test + verify + benchmark)
+#   make                  — Build the CLI binary
+#   make check-invariants — Run static invariants & Metal shader checks
+#   make test             — Run static checks, build, and full Zig unit tests
+#   make verify           — Run DeepSeek V4 verification suite
+#   make benchmark        — Run full benchmark (build + unit test + perf + e2e + report)
+#   make check            — Run everything (build + test + verify + benchmark)
 #
 # Environment variables:
 #   MODEL_PATH        — Path to DeepSeek V4 model (default: ~/models/DeepSeek-V4-Flash-4bit)
 #   MAX_TTFT_MS       — TTFT threshold for benchmark (default: 500)
 #   MAX_ITL_MS        — ITL threshold for benchmark (default: 150)
 
-.PHONY: all build test clean bundle verify release-smoke e2e benchmark check
+.PHONY: all build check-invariants test clean bundle verify release-smoke e2e benchmark check
 
 # Default target
 all: build
@@ -34,9 +35,17 @@ build:
 	@echo "✅ Build complete: $(CLI)"
 
 # ------------------------------------------------------------------
+# Static invariants & shader syntax
+# ------------------------------------------------------------------
+check-invariants:
+	@echo "🔍 Running static invariants & shader checks..."
+	cd "$(PROJECT_DIR)" && zig build check-invariants && zig build check-shaders
+	@echo "✅ Static checks passed"
+
+# ------------------------------------------------------------------
 # Test
 # ------------------------------------------------------------------
-test: build
+test: build check-invariants
 	@echo ""
 	@echo "🧪 Running Zig unit tests..."
 	cd "$(PROJECT_DIR)" && zig build test

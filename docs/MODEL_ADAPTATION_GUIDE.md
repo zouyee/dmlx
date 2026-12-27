@@ -136,15 +136,15 @@ Compute the chip's decode bandwidth floor (`active_weight_bytes / real_dram_bw`)
    ```
    This keeps full leak and use-after-free checking while eliminating the unwinder deadlock.
 3. **Cross-hardware bandwidth/RAM-tier test portability**: Never hardcode `48 GB Pro` defaults (`7`) when testing `NativeSpecPlanner.init(..., 7)` — assert against `planner.max_nodes` because base 16-32 GB Macs clamp `adaptiveSpecMaxDraftNodes` to `4`.
-4. **Never pass `-Dtest-filter` to `zig build test`**: Filtering strips exported C symbols referenced by link units; always run full `zig build test` (or `zig build test-native-only` during fast inner-loop checks).
+4. **Never pass `-Dtest-filter` to `zig build test`**: Filtering strips exported C symbols referenced by link units; always run full `zig build test` (or `zig build test-core` during fast inner-loop checks).
 5. **Pure-Zig Metal/ANE lifetime & formatting guardrails**:
    - Never release or evict a wrapped/cached `MTLBuffer` while a `commandBufferWithUnretainedReferences` (`unretained = 1`) referencing it is still executing on the GPU; drain `pending_cb` / `pending_commit_cb` before overwriting shared input buffers or destroying the engine.
    - Pair every `+1` `metal_shim` / `ane_shim` handle with `defer shim.release(&h)` (or `deinit`), and unregister from `DmlxMetalRuntime` / `MTLResidencySet` before releasing buffers.
    - Never reuse a single stack format buffer across multi-segment MIL/code generation loops when earlier slices remain live (e.g., `ane_split.zig` `generateMil` uses explicit `i - 1` naming to avoid self-referential adds at `hs >= 3` / `ds >= 3`).
 
 ### Pre-Merge Verification Gate
-1. **Formatting & Full Unit Tests**: `zig fmt --check build.zig src/`, `zig build test-native-only`, and full `zig build test` (all pass, zero hangs).
-2. **Release Builds**: `zig build -Doptimize=ReleaseFast` and `zig build native-only -Doptimize=ReleaseFast`.
+1. **Formatting, Static Invariants & Full Unit Tests**: `zig fmt --check build.zig src/`, `zig build check-invariants`, `zig build test-core`, and full `zig build test` (all pass, zero hangs).
+2. **Release Build**: `zig build -Doptimize=ReleaseFast`.
 3. **Shader & Kernel Tests** (whenever `.m`, `.h`, `.metal`, `src/metal_infer/*.zig`, or `src/models/deepseek_v4/*.zig` changed): `zig build check-shaders`, `bash scripts/run_kernel_tests.sh`, and `bash scripts/run_mla_attention_test.sh`.
 4. **Exact Greedy Parity (New Model)**: Byte-for-byte match against `mlx_vlm` / `mlx_lm` on factual, code, thinking, and vision prompts with both `--speculative-mtp 0` and `--speculative-mtp 7`.
 5. **Release Natural-Stop Smoke Matrix**: `python3 scripts/verify_release_smoke.py` across all locally available flagship models (verifies clean startup, `finish_reason == "stop"`, `0 < completion_tokens < max_tokens // 2`, and non-zero `/metrics` MTP/DFlash2 telemetry).

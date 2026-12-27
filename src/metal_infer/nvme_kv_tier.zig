@@ -535,7 +535,10 @@ fn copyFileNoCache(src_z: [:0]const u8, dst_z: [:0]const u8) !void {
     var off: u64 = 0;
     while (true) {
         const n = std.c.pread(sfd, &buf, buf.len, @intCast(off));
-        if (n < 0) return error.NvmeReadFailed;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.NvmeReadFailed;
+        }
         if (n == 0) break;
         const nu: usize = @intCast(n);
         try pwriteFullFd(dfd, buf[0..nu], off);

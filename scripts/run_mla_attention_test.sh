@@ -11,9 +11,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_DIR}"
 
-zig build test-native-only -Dtest-filter=Dsv4KvCache
-zig build test-native-only -Dtest-filter=Dsv4Mla
-zig build test-native-only -Dtest-filter=Dsv4MoeExecutor
-zig build test-native-only -Dtest-filter=DSpark
-zig build test-native-only -Dtest-filter=Dsv4NativeRunner
+zig build test-core -Dtest-filter=Dsv4KvCache
+zig build test-core -Dtest-filter=Dsv4Mla
+zig build test-core -Dtest-filter=Dsv4MoeExecutor
+zig build test-core -Dtest-filter=DSpark
+zig build test-core -Dtest-filter=Dsv4NativeRunner
 echo "[run_mla_attention_test] ALL DSV4 PURE-ZIG METAL TESTS PASSED"

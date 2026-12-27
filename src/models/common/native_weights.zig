@@ -628,12 +628,7 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (std.c.fstat(fd, &st) != 0 or st.size < 0) return error.StatFailed;
     const buf = try allocator.alloc(u8, @intCast(st.size));
     errdefer allocator.free(buf);
-    var off: usize = 0;
-    while (off < buf.len) {
-        const n = std.c.pread(fd, buf.ptr + off, buf.len - off, @intCast(off));
-        if (n <= 0) return error.ReadFailed;
-        off += @intCast(n);
-    }
+    sf.preadFullFd(fd, buf, 0) catch return error.ReadFailed;
     return buf;
 }
 

@@ -27,39 +27,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-zig-
 
-      - name: Install mlx-c
-        run: |
-          brew install --formula mlx-c
-          # Ensure headers are linked into /opt/homebrew/include
-          brew link mlx-c 2>/dev/null || true
-          brew link mlx 2>/dev/null || true
-
-      - name: Configure mlx-c paths
-        run: |
-          # Find the actual mlx-c prefix (Cellar path)
-          MLX_C_CELLAR=$(brew --prefix mlx-c)
-          echo "mlx-c installed at: $MLX_C_CELLAR"
-          echo "MLX_C_PREFIX=$MLX_C_CELLAR" >> $GITHUB_ENV
-
-          # Verify headers exist
-          if [ -f "$MLX_C_CELLAR/include/mlx/c/array.h" ]; then
-            echo "Headers found at $MLX_C_CELLAR/include/mlx/c/"
-          elif [ -f "/opt/homebrew/include/mlx/c/array.h" ]; then
-            echo "Headers found at /opt/homebrew/include/mlx/c/"
-            echo "MLX_C_PREFIX=/opt/homebrew" >> $GITHUB_ENV
-          else
-            echo "ERROR: mlx-c headers not found"
-            find "$MLX_C_CELLAR" -name "array.h" 2>/dev/null || true
-            find /opt/homebrew/include -name "array.h" -path "*/mlx*" 2>/dev/null || true
-            exit 1
-          fi
-
-          # Verify library exists
-          ls -la "$MLX_C_CELLAR/lib/libmlxc.dylib" 2>/dev/null || \
-            ls -la /opt/homebrew/lib/libmlxc.dylib 2>/dev/null || \
-            { echo "ERROR: libmlxc.dylib not found"; exit 1; }
-
-      - name: Build (Zero-MLX default)
+      - name: Build (ReleaseFast)
         run: |
           zig build -Doptimize=ReleaseFast
           if otool -L zig-out/bin/dmlx | grep -E 'libmlx'; then
@@ -67,8 +35,13 @@ jobs:
             exit 1
           fi
 
-      - name: Run native-only unit tests
-        run: zig build test-native-only
+      - name: Check static invariants & Metal shaders
+        run: |
+          zig build check-invariants
+          zig build check-shaders
+
+      - name: Run core unit tests
+        run: zig build test-core
 
       - name: Run unit tests
         run: |
@@ -93,4 +66,4 @@ jobs:
           echo "standalone harnesses OK"
 
       - name: Check formatting
-        run: zig fmt --check src/
+        run: zig fmt --check build.zig src/

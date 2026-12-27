@@ -38,10 +38,11 @@ DeepSeek V4 native path and its memory constraints.
   `imageio_decode.m`, `macos_tts.m`) + 20 standalone pure-ASCII `.metal`
   shaders under `src/metal_infer/shaders/` (+ `src/models/moe_kernel.metal`).
 - Build: `zig build -Doptimize=ReleaseFast` (Zig 0.16+, pure native Metal + ANE, zero external ML runtime). Binary: `zig-out/bin/dmlx`.
-- Test: `make test` and `zig build check-shaders`. Metal/ANE or `deepseek_v4`
-  changes also need `bash scripts/run_kernel_tests.sh` and
-  `bash scripts/run_mla_attention_test.sh`. Never pass `-Dtest-filter` to
-  `zig build test` (use `zig build test-native-only` for fast inner-loop runs).
+- Test: `make test` (runs `zig build check-invariants`, `zig build check-shaders`,
+  and `zig build test`). Metal/ANE or `deepseek_v4` changes also need
+  `bash scripts/run_kernel_tests.sh` and `bash scripts/run_mla_attention_test.sh`.
+  Never pass `-Dtest-filter` to `zig build test` (use `zig build test-core` for
+  fast inner-loop runs; `test-native-only` remains as an alias).
 - Benchmarks: `make benchmark` (requires local models). Attach raw artifacts
   when reporting numbers; see [README.md](README.md#benchmarks) for the
   measurement protocol.

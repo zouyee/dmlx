@@ -173,18 +173,7 @@ pub fn build(b: *std.Build) void {
     cli.headerpad_max_install_names = true;
     b.installArtifact(cli);
 
-    // --- Zero-MLX Pure Native CLI (`zig build native-only`) & Focused Tests ---
-    const native_cli = b.addExecutable(.{
-        .name = "dmlx-native",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/native_main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    native_cli.root_module.addImport("build_options", build_options.createModule());
-
+    // --- Focused Core Metal/ANE/Runner Unit Tests (`zig build test-core`) ---
     const native_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/native_tests.zig"),
@@ -195,23 +184,23 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     native_tests.root_module.addImport("build_options", build_options.createModule());
-
-    inline for (.{ native_cli, native_tests }) |nt| {
-        nt.root_module.linkLibrary(native_objc_lib);
-        nt.root_module.linkFramework("Metal", .{});
-        nt.root_module.linkFramework("Foundation", .{});
-        nt.root_module.linkFramework("Accelerate", .{});
-        nt.root_module.linkFramework("IOSurface", .{});
-        nt.root_module.linkFramework("ImageIO", .{});
-        nt.root_module.linkFramework("CoreGraphics", .{});
-    }
-    const install_native_cli = b.addInstallArtifact(native_cli, .{});
-    const native_only_step = b.step("native-only", "Build pure Zero-MLX dmlx-native binary");
-    native_only_step.dependOn(&install_native_cli.step);
+    native_tests.root_module.linkLibrary(native_objc_lib);
+    native_tests.root_module.linkFramework("Metal", .{});
+    native_tests.root_module.linkFramework("Foundation", .{});
+    native_tests.root_module.linkFramework("Accelerate", .{});
+    native_tests.root_module.linkFramework("IOSurface", .{});
+    native_tests.root_module.linkFramework("ImageIO", .{});
+    native_tests.root_module.linkFramework("CoreGraphics", .{});
 
     const run_native_tests = b.addRunArtifact(native_tests);
-    const native_test_step = b.step("test-native-only", "Run focused native Metal/ANE unit tests");
+    const test_core_step = b.step("test-core", "Run focused Metal/ANE/runner core unit tests (supports -Dtest-filter)");
+    test_core_step.dependOn(&run_native_tests.step);
+    const native_test_step = b.step("test-native-only", "Alias for test-core");
     native_test_step.dependOn(&run_native_tests.step);
+
+    const check_invariants_cmd = b.addSystemCommand(&.{ "bash", "scripts/check_invariants.sh" });
+    const check_invariants_step = b.step("check-invariants", "Enforce static architecture, concurrency, and I/O invariants");
+    check_invariants_step.dependOn(&check_invariants_cmd.step);
 
     const check_shaders_cmd = b.addSystemCommand(&.{ "bash", "scripts/check_shaders.sh" });
     const check_shaders_step = b.step("check-shaders", "Validate pure-ASCII and xcrun metal syntax across all .metal shaders");

@@ -7,6 +7,7 @@
 /// MLX-free config.json parser for DeepSeek-V4-Flash.
 /// Only std.json — no MLX dependency.
 const std = @import("std");
+const safetensors = @import("safetensors.zig");
 
 pub const DSV4NativeConfig = struct {
     num_hidden_layers: u32 = 43,
@@ -62,14 +63,8 @@ pub fn parse(allocator: std.mem.Allocator, model_dir: []const u8) !DSV4NativeCon
     if (file_size > 4 * 1024 * 1024) return error.ConfigTooLarge;
 
     const content = try allocator.alloc(u8, file_size);
-    errdefer allocator.free(content);
-    var total: usize = 0;
-    while (total < file_size) {
-        const n = std.c.pread(fd, content.ptr + total, file_size - total, @intCast(total));
-        if (n <= 0) return error.ReadFailed;
-        total += @intCast(n);
-    }
     defer allocator.free(content);
+    safetensors.preadFullFd(fd, content, 0) catch return error.ReadFailed;
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();

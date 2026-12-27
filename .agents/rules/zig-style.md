@@ -10,6 +10,7 @@
 Before ANY commit:
 ```bash
 zig fmt --check build.zig src/
+zig build check-invariants
 zig build check-shaders
 zig build -Doptimize=ReleaseFast
 zig build test
@@ -21,7 +22,7 @@ bash scripts/run_kernel_tests.sh
 bash scripts/run_mla_attention_test.sh
 ```
 
-Never pass `-Dtest-filter` to `zig build test` (filtering strips exported C-ABI symbols referenced by link units); use `zig build test-native-only` for fast inner-loop verification.
+Never pass `-Dtest-filter` to `zig build test` (filtering strips exported C-ABI symbols referenced by link units); use `zig build test-core` for fast inner-loop verification.
 
 ## Code Style (Zig Stdlib Conventions)
 
