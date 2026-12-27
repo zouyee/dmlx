@@ -282,6 +282,8 @@ const Gemma4EngineImpl = struct {
 
     kv_slots: [G4_MAX_SLOTS]?[]kv_cache.KvLayer = .{ null, null },
     slot_valid_len: [G4_MAX_SLOTS]i32 = .{ 0, 0 },
+    pending_commit_cb: ?*anyopaque = null,
+    q_f32_cap: i32 = 16,
 
     b_dummy: ?*anyopaque = null,
     b_tok_ids: ?*anyopaque = null,
@@ -321,6 +323,7 @@ const Gemma4EngineImpl = struct {
 
     fn deinit(self: *Gemma4EngineImpl) void {
         const alloc = std.heap.c_allocator;
+        waitPendingCommit(self);
         vc.drainQueue(self.queue);
         vc.destroyResidency(self.queue, &self.residency_set);
 
@@ -367,6 +370,64 @@ const Gemma4EngineImpl = struct {
 
 fn asEngine(e: ?*Gemma4NativeEngine) ?*Gemma4EngineImpl {
     return @ptrCast(@alignCast(e orelse return null));
+}
+
+fn waitPendingCommit(e: *Gemma4EngineImpl) void {
+    if (e.pending_commit_cb) |cb| {
+        mtl.dmlx_mtl_cmdbuf_wait(cb);
+        shim.release(&e.pending_commit_cb);
+    }
+}
+
+fn replaceG4ResBuf(e: *Gemma4EngineImpl, slot: *?*anyopaque, new_buf: *anyopaque) void {
+    const old = slot.*;
+    slot.* = new_buf;
+    if (e.residency_set) |rset| {
+        if (old) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
+        mtl.dmlx_mtl_residency_add(rset, new_buf);
+        mtl.dmlx_mtl_residency_commit(rset);
+    }
+    if (old) |ob| mtl.dmlx_mtl_release(ob);
+}
+
+fn ensureG4Scratch(e: *Gemma4EngineImpl, need_q_f32_rows: i32, need_kv_f32: bool, need_unfused_mlp: bool) bool {
+    const dev = e.dev orelse return false;
+    const grow_q = need_q_f32_rows > e.q_f32_cap;
+    const alloc_kv = need_kv_f32 and (e.b_k_f32 == null or e.b_v_f32 == null);
+    const alloc_mlp = need_unfused_mlp and (e.b_mlp_gate == null or e.b_mlp_up == null);
+    if (!grow_q and !alloc_kv and !alloc_mlp) return true;
+    waitPendingCommit(e);
+    vc.drainQueue(e.queue);
+    if (grow_q) {
+        const cap: i32 = @min(@max(need_q_f32_rows, e.q_f32_cap * 2), @as(i32, G4_MAX_HALF));
+        const nb = shim.allocBuf(dev, @as(usize, @intCast(cap)) * @as(usize, @intCast(e.max_q_dim)) * @sizeOf(f32), true) orelse return false;
+        replaceG4ResBuf(e, &e.b_q_f32, nb);
+        e.q_f32_cap = cap;
+    }
+    if (alloc_kv) {
+        const kv_bytes = G4_MAX_HALF * @as(usize, @intCast(e.max_kv_dim)) * @sizeOf(f32);
+        if (e.b_k_f32 == null) {
+            const bk = shim.allocBuf(dev, kv_bytes, true) orelse return false;
+            replaceG4ResBuf(e, &e.b_k_f32, bk);
+        }
+        if (e.b_v_f32 == null) {
+            const bv = shim.allocBuf(dev, kv_bytes, true) orelse return false;
+            replaceG4ResBuf(e, &e.b_v_f32, bv);
+        }
+    }
+    if (alloc_mlp) {
+        const raw_elem: usize = if (e.layers[0].q_proj.weight_kind == @intFromEnum(WeightKind.f32)) @sizeOf(f32) else @sizeOf(u16);
+        const mlp_bytes = G4_MAX_HALF * @as(usize, @intCast(e.I)) * raw_elem;
+        if (e.b_mlp_gate == null) {
+            const bg = shim.allocBuf(dev, mlp_bytes, true) orelse return false;
+            replaceG4ResBuf(e, &e.b_mlp_gate, bg);
+        }
+        if (e.b_mlp_up == null) {
+            const bu = shim.allocBuf(dev, mlp_bytes, true) orelse return false;
+            replaceG4ResBuf(e, &e.b_mlp_up, bu);
+        }
+    }
+    return true;
 }
 
 fn wrapLinear(dev: *anyopaque, v: Gemma4LinearView, rl: *vc.ResidencyList, out: *G4LinearBuf) bool {
@@ -442,6 +503,7 @@ fn ensureKvSlotCap(e: *Gemma4EngineImpl, slot: i32, needed_cap: i32) bool {
     for (arr, 0..) |*kv, li| {
         if (kv.is_sliding != 0) continue;
         if (needed_cap > kv.kv_cap) {
+            if (!grew) waitPendingCommit(e);
             if (!kv.ensureCapacity(
                 e.dev.?,
                 e.layers[li].num_kv_heads,
@@ -1217,8 +1279,8 @@ fn encodeQkNormRopeKv(
     d.setBuf(4, lb.k_norm.buf, lb.k_norm.offset);
     d.setBuf(5, e.b_q_f32, q_f32_off);
     d.setBuf(6, e.b_q_bf16, q_bf16_off);
-    d.setBuf(7, e.b_k_f32, kv_f32_off);
-    d.setBuf(8, e.b_v_f32, kv_f32_off);
+    d.setBuf(7, e.b_k_f32 orelse e.b_dummy, if (e.b_k_f32 != null) kv_f32_off else 0);
+    d.setBuf(8, e.b_v_f32 orelse e.b_dummy, if (e.b_v_f32 != null) kv_f32_off else 0);
     d.setBuf(9, e.b_pos, pos_off);
     d.setBytes(10, &qp);
     d.setBuf(11, kv.k_data, 0);
@@ -1466,8 +1528,31 @@ fn forwardCore(
 ) c_int {
     if (n_tokens <= 0 or n_tokens > @as(i32, G4_MAX_HALF) or start_pos < 0) return -1;
     if (token_ids == null and inputs_f32 == null) return -1;
+    waitPendingCommit(e);
     const slot: usize = @intCast(e.active_slot);
     if (!ensureKvSlotCap(e, e.active_slot, start_pos + n_tokens)) return -2;
+
+    const H = e.H;
+    const use_f16_prefill: i32 = if (e.layers[0].q_proj.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
+    const lm_is_f16: i32 = if (e.lm_head.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
+    const use_fused_geglu = (n_tokens <= 96 or prefill_gemm_mod.dmlx_prefill_gemm_has_mpp_q4(e.prefill_gemm) != 0) and
+        (H & 127) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4);
+    var need_q_f32: i32 = 0;
+    var need_kv_f32 = false;
+    if (n_tokens > e.q_f32_cap or e.full_attn_kv_bits == 4) {
+        const kv_arr = e.kv_slots[slot].?;
+        for (e.layers, 0..) |lb, li| {
+            const kv = &kv_arr[li];
+            if (fusedKvWriteFmt(kv, lb.head_dim) == 0) need_kv_f32 = true;
+            const will_pf = (parents == null) and
+                (kv.format == .bf16 or kv.format == .q8_gs32) and
+                (lb.head_dim == 128 or lb.head_dim == 256 or lb.head_dim == 512) and
+                (bidir_group_ids != null or n_tokens > 16) and
+                e.prefill_attn != null;
+            if (!will_pf and n_tokens > need_q_f32) need_q_f32 = n_tokens;
+        }
+    }
+    if (!ensureG4Scratch(e, need_q_f32, need_kv_f32, !use_fused_geglu)) return -2;
 
     const ntu: usize = @intCast(n_tokens);
     var is_tree = false;
@@ -1501,12 +1586,6 @@ fn forwardCore(
         const cnt: usize = ntu * @as(usize, @intCast(e.H));
         vc.copyToBuf(e.b_h, 0, std.mem.sliceAsBytes(inp[0..cnt]));
     }
-
-    const H = e.H;
-    const use_f16_prefill: i32 = if (e.layers[0].q_proj.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
-    const lm_is_f16: i32 = if (e.lm_head.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
-    const use_fused_geglu = (n_tokens <= 96 or prefill_gemm_mod.dmlx_prefill_gemm_has_mpp_q4(e.prefill_gemm) != 0) and
-        (H & 127) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4);
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
@@ -1801,15 +1880,14 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     e.b_q_raw = vc.allocPrivate(dev.?, G4_MAX_HALF * max_qdu * raw_elem, &rl);
     e.b_k_raw = vc.allocPrivate(dev.?, G4_MAX_HALF * max_kvdu * raw_elem, &rl);
     e.b_v_raw = vc.allocPrivate(dev.?, G4_MAX_HALF * max_kvdu * raw_elem, &rl);
-    e.b_q_f32 = vc.allocPrivate(dev.?, G4_MAX_HALF * max_qdu * @sizeOf(f32), &rl);
+    // Start b_q_f32 at 16 rows (1 MiB vs 84 MiB on 31B); b_k_f32/b_v_f32 (Q4 KV only) and
+    // b_mlp_gate/b_mlp_up (unfused GeGLU fallback only) allocate lazily via ensureG4Scratch.
+    e.q_f32_cap = 16;
+    e.b_q_f32 = vc.allocPrivate(dev.?, 16 * max_qdu * @sizeOf(f32), &rl);
     e.b_q_bf16 = vc.allocPrivate(dev.?, G4_MAX_HALF * max_qdu * @sizeOf(u16), &rl);
-    e.b_k_f32 = vc.allocPrivate(dev.?, G4_MAX_HALF * max_kvdu * @sizeOf(f32), &rl);
-    e.b_v_f32 = vc.allocPrivate(dev.?, G4_MAX_HALF * max_kvdu * @sizeOf(f32), &rl);
     e.b_attn_out = vc.allocPrivate(dev.?, pad_half * max_qdu * @sizeOf(u16), &rl);
     e.b_part_o = vc.allocPrivate(dev.?, 16 * nhu * 16 * max_hdu * @sizeOf(f32), &rl);
     e.b_part_ml = vc.allocPrivate(dev.?, 16 * nhu * 16 * 2 * @sizeOf(f32), &rl);
-    e.b_mlp_gate = vc.allocPrivate(dev.?, G4_MAX_HALF * iu * raw_elem, &rl);
-    e.b_mlp_up = vc.allocPrivate(dev.?, G4_MAX_HALF * iu * raw_elem, &rl);
     e.b_mlp_act = vc.allocPrivate(dev.?, pad_half * iu * @sizeOf(u16), &rl);
     e.b_logits = vc.allocShared(dev.?, G4_MAX_LOGIT_ROWS * vu * @sizeOf(f32), &rl);
     e.b_argmax_pv = vc.allocPrivate(dev.?, G4_MAX_LOGIT_ROWS * 16 * @sizeOf(f32), &rl);
@@ -1821,8 +1899,8 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     e.b_reject_rows = vc.allocShared(dev.?, G4_MAX_LOGIT_ROWS * @sizeOf(vc.DmlxRejectRow), &rl);
 
     if (e.b_dummy == null or e.b_h == null or e.b_norm == null or e.b_q_raw == null or
-        e.b_q_f32 == null or e.b_q_bf16 == null or e.b_attn_out == null or e.b_mlp_gate == null or
-        e.b_mlp_up == null or e.b_mlp_act == null or e.b_logits == null or e.b_reject_rows == null)
+        e.b_q_f32 == null or e.b_q_bf16 == null or e.b_attn_out == null or
+        e.b_mlp_act == null or e.b_logits == null or e.b_reject_rows == null)
     {
         gemma4_native_destroy(@ptrCast(e));
         return null;
@@ -1846,6 +1924,7 @@ pub export fn gemma4_native_destroy(e_opt: ?*Gemma4NativeEngine) callconv(.c) vo
 
 pub export fn gemma4_native_reset_kv(e_opt: ?*Gemma4NativeEngine) callconv(.c) void {
     const e = asEngine(e_opt) orelse return;
+    waitPendingCommit(e);
     const su: usize = @intCast(e.active_slot);
     if (e.kv_slots[su]) |arr| {
         for (arr) |*kv| kv.reset();
@@ -1861,6 +1940,7 @@ pub export fn gemma4_native_rollback_kv(e_opt: ?*Gemma4NativeEngine, new_pos: i3
 pub export fn gemma4_native_rollback_kv_slot(e_opt: ?*Gemma4NativeEngine, slot: i32, new_pos: i32) callconv(.c) void {
     const e = asEngine(e_opt) orelse return;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return;
+    waitPendingCommit(e);
     e.slot_valid_len[@intCast(slot)] = @max(new_pos, 0);
 }
 
@@ -2170,14 +2250,16 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     const out_a = out_a_opt orelse return -1;
     const out_b = out_b_opt orelse return -1;
     if (n_a <= 0 or n_b <= 0 or n_a + n_b > 16) return -1;
+    waitPendingCommit(e);
     if (e.kv_slots[1] == null and !allocKvSlot(e, 1, null)) return -2;
     if (!ensureKvSlotCap(e, 0, pos_a + n_a) or !ensureKvSlotCap(e, 1, pos_b + n_b)) return -2;
+    const use_fused_geglu = ((e.H & 127) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4));
+    if (!ensureG4Scratch(e, 0, e.full_attn_kv_bits == 4, !use_fused_geglu)) return -2;
 
     const M = n_a + n_b;
     const nau: usize = @intCast(n_a);
     const nbu: usize = @intCast(n_b);
     const mu: usize = @intCast(M);
-    const H = e.H;
 
     const toks = vc.bufPtr(u32, e.b_tok_ids);
     @memcpy(toks[0..nau], ids_a[0..nau]);
@@ -2207,7 +2289,6 @@ pub export fn gemma4_native_verify_pair_trees_ex(
 
     const use_f16_act: i32 = if (e.layers[0].q_proj.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
     const lm_is_f16: i32 = if (e.lm_head.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
-    const use_fused_geglu = ((H & 127) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4));
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
@@ -2493,7 +2574,10 @@ pub export fn gemma4_native_prefill_ane(
     if (ane_inter == 0 or @as(i32, @intCast(ane_inter)) > e.I) return -1;
     const gpu_tail: i32 = e.I - @as(i32, @intCast(ane_inter));
     const slot: usize = @intCast(e.active_slot);
+    waitPendingCommit(e);
     if (!ensureKvSlotCap(e, e.active_slot, start_pos + n_tokens)) return -2;
+    const need_ane_mlp = (gpu_tail > 0 and ((e.H & 127) != 0 or prefill_gemm_mod.dmlx_prefill_gemm_has_mpp_q4(e.prefill_gemm) == 0));
+    if (!ensureG4Scratch(e, 0, e.full_attn_kv_bits == 4, need_ane_mlp)) return -2;
 
     const lm_is_f16: i32 = if (e.lm_head.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
     const ntu: usize = @intCast(n_tokens);
@@ -2616,15 +2700,20 @@ pub export fn gemma4_native_commit_tree_slot(
     e.slot_valid_len[su] = start_pos + acc_len;
     if (is_identity) return 0;
 
+    waitPendingCommit(e);
     vc.copyToBuf(e.b_acc_path, 0, std.mem.sliceAsBytes(accepted_path[0..alu]));
-    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
-    defer mtl.dmlx_mtl_release(cb);
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -3;
-    defer mtl.dmlx_mtl_release(enc);
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -2;
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
+        mtl.dmlx_mtl_release(cb);
+        return -3;
+    };
 
     encodeCommitSlotBatch(e, enc, su, start_pos, acc_len, 0, null);
     mtl.dmlx_mtl_enc_end(enc);
-    return mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "gemma4_commit_tree");
+    mtl.dmlx_mtl_release(enc);
+    mtl.dmlx_mtl_cmdbuf_commit(cb);
+    e.pending_commit_cb = cb;
+    return 0;
 }
 
 pub export fn gemma4_native_snapshot_kv(
@@ -2634,6 +2723,7 @@ pub export fn gemma4_native_snapshot_kv(
 ) callconv(.c) ?*Gemma4KvSnapshot {
     const e = asEngine(e_raw) orelse return null;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or valid_len < 0) return null;
+    waitPendingCommit(e);
     const kv_arr = e.kv_slots[@intCast(slot)] orelse return null;
     const alloc = std.heap.c_allocator;
     const nl = e.layers.len;
@@ -2660,6 +2750,7 @@ pub export fn gemma4_native_restore_kv(
     const snap: *const kv_cache.KvSnapshot = @ptrCast(@alignCast(snap_raw orelse return -1));
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or snap.num_layers != e.num_layers) return -1;
     const su: usize = @intCast(slot);
+    waitPendingCommit(e);
     if (e.kv_slots[su] == null and !allocKvSlot(e, slot, null)) return -2;
     if (snap.valid_len > 0 and !ensureKvSlotCap(e, slot, snap.valid_len)) return -2;
 

@@ -391,6 +391,8 @@ pub const SileroVad = struct {
     cell: [lstm_hidden]f32 = .{0.0} ** lstm_hidden,
     context: [context_samples]f32 = .{0.0} ** context_samples,
     pending_16k: std.ArrayList(f32) = .empty,
+    /// Reused per-frame activation scratch; avoids 7 heap alloc/free pairs every 32 ms.
+    scratch: ?std.heap.ArenaAllocator = null,
 
     pub fn load(allocator: std.mem.Allocator, model_path: []const u8) !SileroVad {
         var index = if (std.mem.endsWith(u8, model_path, ".safetensors")) blk: {
@@ -462,6 +464,7 @@ pub const SileroVad = struct {
 
     pub fn deinit(self: *SileroVad) void {
         self.reset();
+        if (self.scratch) |*sc| sc.deinit();
         self.pending_16k.deinit(self.allocator);
         self.stft_w.deinit(self.allocator);
         self.conv1_w.deinit(self.allocator);
@@ -499,13 +502,17 @@ pub const SileroVad = struct {
         }
         @memcpy(&self.context, samples_512[chunk_samples - context_samples ..]);
 
-        const stft = try conv1dCpu(self.allocator, win[0 .. win_len + self.pad], win_len + self.pad, 1, &self.stft_w, null, self.hop_length, 0, false);
-        defer self.allocator.free(stft.data);
+        if (self.scratch == null) {
+            self.scratch = std.heap.ArenaAllocator.init(self.allocator);
+        }
+        _ = self.scratch.?.reset(.retain_capacity);
+        const sa = self.scratch.?.allocator();
+
+        const stft = try conv1dCpu(sa, win[0 .. win_len + self.pad], win_len + self.pad, 1, &self.stft_w, null, self.hop_length, 0, false);
         if (stft.c_out < self.cutoff * 2) return error.InvalidTensorShape;
 
         const frames = stft.l_out;
-        const mag = try self.allocator.alloc(f32, frames * self.cutoff);
-        defer self.allocator.free(mag);
+        const mag = try sa.alloc(f32, frames * self.cutoff);
         for (0..frames) |t| {
             const row = stft.data[t * stft.c_out ..];
             const dst = mag[t * self.cutoff ..];
@@ -516,21 +523,16 @@ pub const SileroVad = struct {
             }
         }
 
-        const c1 = try conv1dCpu(self.allocator, mag, frames, self.cutoff, &self.conv1_w, self.conv1_b.data, 1, 1, true);
-        defer self.allocator.free(c1.data);
-        const c2 = try conv1dCpu(self.allocator, c1.data, c1.l_out, c1.c_out, &self.conv2_w, self.conv2_b.data, 2, 1, true);
-        defer self.allocator.free(c2.data);
-        const c3 = try conv1dCpu(self.allocator, c2.data, c2.l_out, c2.c_out, &self.conv3_w, self.conv3_b.data, 2, 1, true);
-        defer self.allocator.free(c3.data);
-        const c4 = try conv1dCpu(self.allocator, c3.data, c3.l_out, c3.c_out, &self.conv4_w, self.conv4_b.data, 1, 1, true);
-        defer self.allocator.free(c4.data);
+        const c1 = try conv1dCpu(sa, mag, frames, self.cutoff, &self.conv1_w, self.conv1_b.data, 1, 1, true);
+        const c2 = try conv1dCpu(sa, c1.data, c1.l_out, c1.c_out, &self.conv2_w, self.conv2_b.data, 2, 1, true);
+        const c3 = try conv1dCpu(sa, c2.data, c2.l_out, c2.c_out, &self.conv3_w, self.conv3_b.data, 2, 1, true);
+        const c4 = try conv1dCpu(sa, c3.data, c3.l_out, c3.c_out, &self.conv4_w, self.conv4_b.data, 1, 1, true);
 
         const steps = c4.l_out;
         const c4_dim = c4.c_out;
         if (steps == 0 or c4_dim != self.lstm_wx.shape[1]) return error.InvalidTensorShape;
 
-        const h_relu = try self.allocator.alloc(f32, steps * lstm_hidden);
-        defer self.allocator.free(h_relu);
+        const h_relu = try sa.alloc(f32, steps * lstm_hidden);
 
         var gates: [4 * lstm_hidden]f32 = undefined;
         for (0..steps) |step| {
@@ -556,8 +558,7 @@ pub const SileroVad = struct {
             }
         }
 
-        const final_lin = try conv1dCpu(self.allocator, h_relu, steps, lstm_hidden, &self.final_w, self.final_b.data, 1, 0, false);
-        defer self.allocator.free(final_lin.data);
+        const final_lin = try conv1dCpu(sa, h_relu, steps, lstm_hidden, &self.final_w, self.final_b.data, 1, 0, false);
         if (final_lin.data.len == 0) return error.InvalidTensorShape;
 
         var prob_sum: f32 = 0.0;

@@ -25,29 +25,7 @@ const TensorIndex = st_mod.TensorIndex;
 const FdPool = st_mod.FdPool;
 const Qwen4Config = loader_mod.Qwen4Config;
 
-pub const NativeQ4 = struct {
-    w: Buf = .{},
-    scales: Buf = .{},
-    biases: Buf = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-
-    pub fn deinit(self: *NativeQ4, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.biases);
-    }
-
-    pub fn toView(self: *const NativeQ4) qwen4_nv.Qwen4Q4View {
-        return .{
-            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
-            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
-            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
-            .k = self.k,
-            .n = self.n,
-        };
-    }
-};
+pub const NativeQ4 = nw.NativeQ4For(qwen4_nv.Qwen4Q4View);
 
 pub const NativeHc = struct {
     hc_norm: Buf = .{},

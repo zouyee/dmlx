@@ -644,31 +644,7 @@ pub fn detectLocalModelArch(allocator: std.mem.Allocator, io: std.Io, dir_path: 
 
 /// True when `arch` matches a model family implemented in `dmlx`.
 pub fn isSupportedArch(arch: []const u8) bool {
-    const known = [_][]const u8{
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen3ForCausalLM",
-        "Qwen2ForCausalLM",
-        "DeepseekV3ForCausalLM",
-        "DeepseekV4ForCausalLM",
-        "Inkling2ForCausalLM",
-        "Inkling2ForConditionalGeneration",
-        "MuseGlimmerForCausalLM",
-        "MuseGlimmerForConditionalGeneration",
-        "Gemma4ForCausalLM",
-        "Gemma4ForConditionalGeneration",
-        "LlamaForCausalLM",
-        "MistralForCausalLM",
-        "Gemma2ForCausalLM",
-        "Gemma3ForCausalLM",
-        "Glm4ForCausalLM",
-        "Phi3ForCausalLM",
-        "LlavaForConditionalGeneration",
-    };
-    for (known) |k| {
-        if (std.mem.eql(u8, arch, k)) return true;
-    }
-    return false;
+    return @import("model_registry.zig").model_registry.has(arch);
 }
 
 test "catalog registers Qwen3.8 DSpine and DFlash2 drafters" {

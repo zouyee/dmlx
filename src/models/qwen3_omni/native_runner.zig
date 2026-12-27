@@ -106,29 +106,7 @@ const OmniSlotState = struct {
     }
 };
 
-const NativeQ4 = struct {
-    w: Buf = .{},
-    scales: Buf = .{},
-    biases: Buf = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-
-    fn deinit(self: *NativeQ4, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.biases);
-    }
-
-    fn toView(self: *const NativeQ4) omni_nv.Qwen3OmniQ4View {
-        return .{
-            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
-            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
-            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
-            .k = self.k,
-            .n = self.n,
-        };
-    }
-};
+const NativeQ4 = nw.NativeQ4For(omni_nv.Qwen3OmniQ4View);
 
 const NativeLayerWeights = struct {
     input_ln: Buf = .{},
@@ -439,19 +417,7 @@ pub const Qwen3OmniNativeRunner = struct {
         }
     }
 
-    fn argmaxBf16(row: []const u16, dst_f32: ?[]f32) u32 {
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        for (row, 0..) |raw, v| {
-            const f: f32 = @bitCast(@as(u32, raw) << 16);
-            if (dst_f32) |dst| dst[v] = f;
-            if (f > best_val) {
-                best_val = f;
-                best_id = @intCast(v);
-            }
-        }
-        return best_id;
-    }
+    const argmaxBf16 = nw.argmaxBf16;
 
     pub fn forwardTokens(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;

@@ -12,7 +12,6 @@ const std = @import("std");
 const proto = @import("realtime_protocol.zig");
 const state_mod = @import("state.zig");
 const generation = @import("../generation.zig");
-const vision_prompt = @import("../vision_prompt.zig");
 const vad_mod = @import("../audio/vad.zig");
 const controls_mod = @import("realtime_controls.zig");
 const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
@@ -64,10 +63,6 @@ pub const RealtimeSession = struct {
     max_output_tokens: usize = default_max_output_tokens,
     context_budget: usize = default_context_budget,
 
-    // Dedicated KV bank slot (0 = HTTP/general, 1 = /v1/realtime) so concurrent
-    // HTTP requests never evict this live Realtime session's KV cache.
-    kv_slot_id: u8 = 1,
-
     // Atomic barge-in flag decoupled from WebSocket framing
     cancel_flag: CancelFlag = .{},
 
@@ -78,27 +73,20 @@ pub const RealtimeSession = struct {
     vad_create_response: bool = true,
     vad_interrupt_response: bool = true,
     vad_in_speech: bool = false,
-    vad_speech_samples: usize = 0,
-    vad_silence_samples: usize = 0,
-    vad_barge_samples: usize = 0,
     /// True while user is actively speaking or tentative barge-in is paused (#2, #10).
     actions_frozen_by_speech: bool = false,
     barge_in_paused: bool = false,
     barge_audio_buf: std.ArrayList(u8) = .empty,
-    /// Optional ROI crop image kept separate from full-screen `latest_frame_bytes` (#5).
+    /// Optional ROI crop image kept separate from full-screen `pending_image` (#5).
     pending_crop_image: ?[]u8 = null,
     /// Stuck-loop action-effect circuit breaker (#3).
     stuck_breaker: controls_mod.ActionStuckBreaker = .{},
     /// True when the preceding turn emitted at least one desktop tool call.
     last_turn_had_action: bool = false,
 
-    // Live incremental session tracking + KV ownership guard (`session_id` / `last_req_id`)
-    session_id: u64 = 0,
+    // Live incremental session tracking
     session_active: bool = false,
     session_tokens: usize = 0,
-    last_req_id: u64 = 0,
-    last_emitted_token: ?u32 = null,
-    last_was_stopped: bool = true,
     response_seq: u64 = 0,
     audio_item_seq: u64 = 0,
 
@@ -118,10 +106,7 @@ pub const RealtimeSession = struct {
     cached_asst_open_toks: ?[]u32 = null,
     stt_thread: ?std.Thread = null,
 
-    // Rolling context for automatic compaction + zero-copy UMA vision cache
-    latest_frame_bytes: ?[]u8 = null,
     recent_actions: std.ArrayList([]u8) = .empty,
-    vision_cache: vision_prompt.VisionFeatureCache = .{},
     stats: SessionStats = .{},
 
     pub fn init(allocator: std.mem.Allocator) !RealtimeSession {
@@ -170,10 +155,8 @@ pub const RealtimeSession = struct {
             if (self.rt_ops) |ops| ops.freeImage(img, self.allocator);
             self.rt_cached_image = null;
         }
-        if (self.latest_frame_bytes) |img| self.allocator.free(img);
         for (self.recent_actions.items) |rec| self.allocator.free(rec);
         self.recent_actions.deinit(self.allocator);
-        self.vision_cache.deinit(self.allocator);
     }
 
     pub fn requestBargeIn(self: *RealtimeSession) void {
@@ -188,8 +171,6 @@ pub const RealtimeSession = struct {
         self.vad.reset();
         self.session_active = false;
         self.session_tokens = 0;
-        self.last_emitted_token = null;
-        self.last_was_stopped = true;
         self.pending_text.clearRetainingCapacity();
         if (self.pending_frame_note) |note| {
             self.allocator.free(note);
@@ -226,13 +207,8 @@ pub const RealtimeSession = struct {
             self.allocator.free(img);
             self.pending_image = null;
         }
-        if (self.latest_frame_bytes) |img| {
-            self.allocator.free(img);
-            self.latest_frame_bytes = null;
-        }
         for (self.recent_actions.items) |rec| self.allocator.free(rec);
         self.recent_actions.clearRetainingCapacity();
-        self.vision_cache.clear(self.allocator);
     }
 
     pub fn applyUpdate(self: *RealtimeSession, upd: *proto.SessionUpdate) void {
@@ -268,9 +244,6 @@ pub const RealtimeSession = struct {
             if (!ve) {
                 self.vad.reset();
                 self.vad_in_speech = false;
-                self.vad_speech_samples = 0;
-                self.vad_silence_samples = 0;
-                self.vad_barge_samples = 0;
             }
         }
         if (upd.vad_silence_ms) |ms| {
@@ -302,9 +275,6 @@ pub const RealtimeSession = struct {
             if (self.pending_image) |old| self.allocator.free(old);
             self.pending_image = img;
             item.image_bytes = null;
-            const latest_copy = try self.allocator.dupe(u8, img);
-            if (self.latest_frame_bytes) |old| self.allocator.free(old);
-            self.latest_frame_bytes = latest_copy;
             // Screen frames (e.g. Freefall 1fps capture) attach a rolling screen-context
             // note to each image item; replace the latest note instead of appending it on
             // every frame so idle screen updates never bloat the next turn's prompt.
@@ -449,18 +419,6 @@ pub const RealtimeSession = struct {
             .temperature = self.temperature,
         };
     }
-
-    pub fn hasIsolatedSlot(state: *const ServerState) bool {
-        return state.vtable.realtime != null;
-    }
-
-    pub fn kvOwnedBySession(self: *const RealtimeSession, state: *const ServerState) bool {
-        if (!self.session_active) return false;
-        if (hasIsolatedSlot(state)) {
-            return self.session_id != 0 and state.active_realtime_session_id.load(.acquire) == self.session_id;
-        }
-        return state.next_request_id.load(.acquire) == self.last_req_id + 1;
-    }
 };
 
 test "CancelFlag atomic trigger and reset" {
@@ -565,14 +523,14 @@ test "realtime session routes crop image separately and trips stuck_breaker afte
     var session = try RealtimeSession.init(allocator);
     defer session.deinit();
 
-    // 1. Full screen followed by ROI crop preserves latest_frame_bytes and populates pending_crop_image.
+    // 1. Full screen followed by ROI crop preserves pending_image and populates pending_crop_image.
     var full_item = proto.ItemCreate{
         .text = try allocator.dupe(u8, "Frontmost app: Safari (1440x900)"),
         .image_bytes = try allocator.dupe(u8, "full-screen-bytes"),
     };
     defer full_item.deinit(allocator);
     try session.ingestItem(&full_item);
-    try std.testing.expectEqualStrings("full-screen-bytes", session.latest_frame_bytes.?);
+    try std.testing.expectEqualStrings("full-screen-bytes", session.pending_image.?);
     try std.testing.expect(session.pending_crop_image == null);
 
     var crop_item = proto.ItemCreate{
@@ -581,7 +539,7 @@ test "realtime session routes crop image separately and trips stuck_breaker afte
     };
     defer crop_item.deinit(allocator);
     try session.ingestItem(&crop_item);
-    try std.testing.expectEqualStrings("full-screen-bytes", session.latest_frame_bytes.?);
+    try std.testing.expectEqualStrings("full-screen-bytes", session.pending_image.?);
     try std.testing.expectEqualStrings("crop-bytes", session.pending_crop_image.?);
 
     // 2. Real PNG fixture: passive frames never trip breaker; 3 identical post-action frames trip it.

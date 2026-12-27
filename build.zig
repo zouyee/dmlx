@@ -52,11 +52,6 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version_string);
 
-    const zig_regex = b.dependency("zig_regex", .{
-        .target = target,
-        .optimize = optimize,
-    });
-
     // Single shared Objective-C static library (compiled ONCE across CLI & test suites).
     const native_objc_lib = addNativeObjcLib(b, "dmlx-native-objc", target, optimize);
 
@@ -123,7 +118,6 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     lib_tests.root_module.addImport("build_options", build_options.createModule());
-    lib_tests.root_module.addImport("regex", zig_regex.module("regex"));
     lib_tests.root_module.linkLibrary(native_objc_lib);
     lib_tests.root_module.addCSourceFile(.{
         .file = b.path("src/audio/macos_tts.m"),
@@ -161,7 +155,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    cli.root_module.addImport("regex", zig_regex.module("regex"));
     cli.root_module.addImport("build_options", build_options.createModule());
     cli.root_module.linkLibrary(native_objc_lib);
     cli.root_module.addCSourceFile(.{
@@ -191,7 +184,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     native_cli.root_module.addImport("build_options", build_options.createModule());
-    native_cli.root_module.addImport("regex", zig_regex.module("regex"));
 
     const native_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -203,7 +195,6 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     native_tests.root_module.addImport("build_options", build_options.createModule());
-    native_tests.root_module.addImport("regex", zig_regex.module("regex"));
 
     inline for (.{ native_cli, native_tests }) |nt| {
         nt.root_module.linkLibrary(native_objc_lib);

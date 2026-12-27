@@ -17,6 +17,7 @@ const gguf = @import("../../native_loader/gguf.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
 const graph_mod = @import("../common/graph_engine.zig");
 const runner_mod = @import("../common/generic_runner.zig");
+const jh = @import("../common/json_helpers.zig");
 
 const ModelVTable = generation.ModelVTable;
 
@@ -74,40 +75,6 @@ fn defaultMaxSeq(raw_max: usize) usize {
     return @min(raw_max, cap);
 }
 
-fn jsonUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
-        .float => |f| if (f >= 0) @intFromFloat(f) else null,
-        else => null,
-    };
-}
-
-fn jsonF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .float => |f| @floatCast(f),
-        .integer => |i| @floatFromInt(i),
-        else => null,
-    };
-}
-
-fn jsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .bool => |b| b,
-        else => null,
-    };
-}
-
-fn jsonString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .string => |s| s,
-        else => null,
-    };
-}
-
 pub fn parseRecipeFromConfigJson(
     allocator: std.mem.Allocator,
     config_json: []const u8,
@@ -126,49 +93,49 @@ pub fn parseRecipeFromConfigJson(
         break :blk root_obj;
     };
 
-    const hidden_size = jsonUsize(obj, "hidden_size") orelse return error.MissingHiddenSize;
-    const num_layers = jsonUsize(obj, "num_hidden_layers") orelse return error.MissingNumLayers;
-    const n_heads = jsonUsize(obj, "num_attention_heads") orelse return error.MissingNumHeads;
-    const n_kv_heads = jsonUsize(obj, "num_key_value_heads") orelse n_heads;
-    const head_dim = jsonUsize(obj, "head_dim") orelse @divExact(hidden_size, n_heads);
-    const num_experts = jsonUsize(obj, "num_experts") orelse
-        jsonUsize(obj, "num_local_experts") orelse
-        jsonUsize(obj, "n_routed_experts") orelse 0;
-    const top_k = jsonUsize(obj, "num_experts_per_tok") orelse
-        jsonUsize(obj, "top_k_experts") orelse
+    const hidden_size = jh.getOptInt(usize, obj, "hidden_size") orelse return error.MissingHiddenSize;
+    const num_layers = jh.getOptInt(usize, obj, "num_hidden_layers") orelse return error.MissingNumLayers;
+    const n_heads = jh.getOptInt(usize, obj, "num_attention_heads") orelse return error.MissingNumHeads;
+    const n_kv_heads = jh.getOptInt(usize, obj, "num_key_value_heads") orelse n_heads;
+    const head_dim = jh.getOptInt(usize, obj, "head_dim") orelse @divExact(hidden_size, n_heads);
+    const num_experts = jh.getOptInt(usize, obj, "num_experts") orelse
+        jh.getOptInt(usize, obj, "num_local_experts") orelse
+        jh.getOptInt(usize, obj, "n_routed_experts") orelse 0;
+    const top_k = jh.getOptInt(usize, obj, "num_experts_per_tok") orelse
+        jh.getOptInt(usize, obj, "top_k_experts") orelse
         (if (num_experts > 0) @as(usize, 2) else 0);
-    const moe_inter_size = jsonUsize(obj, "moe_intermediate_size") orelse
-        jsonUsize(obj, "intermediate_size") orelse 0;
-    const intermediate_size = jsonUsize(obj, "intermediate_size") orelse
+    const moe_inter_size = jh.getOptInt(usize, obj, "moe_intermediate_size") orelse
+        jh.getOptInt(usize, obj, "intermediate_size") orelse 0;
+    const intermediate_size = jh.getOptInt(usize, obj, "intermediate_size") orelse
         (if (num_experts > 0) moe_inter_size else return error.MissingIntermediateSize);
-    const shared_inter_size = jsonUsize(obj, "shared_expert_intermediate_size") orelse 0;
-    const decoder_sparse_step = jsonUsize(obj, "decoder_sparse_step") orelse 1;
-    const first_k_dense = jsonUsize(obj, "first_k_dense_replace") orelse 0;
-    const enable_moe_block = jsonBool(obj, "enable_moe_block") orelse false;
-    const norm_topk_prob = jsonBool(obj, "norm_topk_prob") orelse true;
-    const route_scale = jsonF32(obj, "routed_scaling_factor") orelse 1.0;
-    const scoring_func = jsonString(obj, "scoring_func") orelse "";
+    const shared_inter_size = jh.getOptInt(usize, obj, "shared_expert_intermediate_size") orelse 0;
+    const decoder_sparse_step = jh.getOptInt(usize, obj, "decoder_sparse_step") orelse 1;
+    const first_k_dense = jh.getOptInt(usize, obj, "first_k_dense_replace") orelse 0;
+    const enable_moe_block = jh.getBool(obj, "enable_moe_block", false);
+    const norm_topk_prob = jh.getBool(obj, "norm_topk_prob", true);
+    const route_scale = jh.getFloat(f32, obj, "routed_scaling_factor", 1.0);
+    const scoring_func = jh.getOptStr(obj, "scoring_func") orelse "";
     const router_kind: graph_mod.RouterNormKind = if (std.mem.eql(u8, scoring_func, "sigmoid"))
         .sigmoid_bias
     else if (enable_moe_block)
         .topk_softmax
     else
         .softmax_all;
-    const vocab_size = jsonUsize(obj, "vocab_size") orelse return error.MissingVocabSize;
-    const max_pos = jsonUsize(obj, "max_position_embeddings") orelse 8192;
-    const rms_eps = jsonF32(obj, "rms_norm_eps") orelse 1e-6;
-    const rope_theta = jsonF32(obj, "rope_theta") orelse 10000.0;
-    const partial_rotary = jsonF32(obj, "partial_rotary_factor") orelse 1.0;
+    const vocab_size = jh.getOptInt(usize, obj, "vocab_size") orelse return error.MissingVocabSize;
+    const max_pos = jh.getInt(usize, obj, "max_position_embeddings", 8192);
+    const rms_eps = jh.getFloat(f32, obj, "rms_norm_eps", 1e-6);
+    const rope_theta = jh.getFloat(f32, obj, "rope_theta", 10000.0);
+    const partial_rotary = jh.getFloat(f32, obj, "partial_rotary_factor", 1.0);
     const rope_dim = blk_r: {
         const raw: usize = @intFromFloat(@round(@as(f32, @floatFromInt(head_dim)) * partial_rotary));
         break :blk_r @min(head_dim, (raw / 2) * 2);
     };
-    const tie_word_embeddings = jsonBool(obj, "tie_word_embeddings") orelse
-        jsonBool(root_obj, "tie_word_embeddings") orelse false;
+    const tie_word_embeddings = jh.getOptBool(obj, "tie_word_embeddings") orelse
+        jh.getBool(root_obj, "tie_word_embeddings", false);
 
-    const model_type = jsonString(obj, "model_type") orelse jsonString(root_obj, "model_type") orelse "";
+    const model_type = jh.getOptStr(obj, "model_type") orelse jh.getOptStr(root_obj, "model_type") orelse "";
     const is_gemma = std.mem.indexOf(u8, model_type, "gemma") != null;
-    const hidden_act = jsonString(obj, "hidden_act") orelse jsonString(obj, "hidden_activation") orelse "";
+    const hidden_act = jh.getOptStr(obj, "hidden_act") orelse jh.getOptStr(obj, "hidden_activation") orelse "";
     const ffn_kind: graph_mod.FfnKind = if (is_gemma or std.mem.indexOf(u8, hidden_act, "gelu") != null)
         .dense_geglu
     else
@@ -195,9 +162,9 @@ pub fn parseRecipeFromConfigJson(
             store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.router.per_expert_scale", .{weight_prefix})));
     const has_shared_gate = num_experts > 0 and
         store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.shared_expert_gate.weight", .{weight_prefix}));
-    const sliding_window = jsonUsize(obj, "sliding_window") orelse 0;
-    const sliding_pattern = jsonUsize(obj, "sliding_window_pattern") orelse 0;
-    const query_pre_attn_scalar = jsonF32(obj, "query_pre_attn_scalar") orelse 0.0;
+    const sliding_window = jh.getInt(usize, obj, "sliding_window", 0);
+    const sliding_pattern = jh.getInt(usize, obj, "sliding_window_pattern", 0);
+    const query_pre_attn_scalar = jh.getFloat(f32, obj, "query_pre_attn_scalar", 0.0);
     const attn_scale: f32 = if (query_pre_attn_scalar > 0.0)
         1.0 / @sqrt(query_pre_attn_scalar)
     else

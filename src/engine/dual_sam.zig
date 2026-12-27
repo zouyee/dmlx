@@ -97,7 +97,9 @@ pub const DualSam = struct {
 
         self.prev_same.ensureTotalCapacity(allocator, tokens.len) catch return;
         if (self.head4.capacity() < tokens.len) {
-            self.head4.ensureTotalCapacity(allocator, @intCast(@min(tokens.len * 2, 1 << 20))) catch {};
+            self.head4.ensureTotalCapacity(allocator, @intCast(@min(tokens.len * 2, 1 << 20))) catch |err| {
+                std.log.debug("dual_sam: head4 pre-reserve skipped: {}", .{err});
+            };
         }
 
         const start = self.indexed_len;

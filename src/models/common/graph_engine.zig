@@ -25,12 +25,11 @@ const sf = @import("../../native_loader/safetensors.zig");
 const gguf = @import("../../native_loader/gguf.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
 const residency_mod = @import("expert_residency.zig");
-const streaming_mod = @import("streaming_moe.zig");
+const parallel_load = @import("parallel_load.zig");
 
 pub const MetalRuntime = rt_mod.MetalRuntime;
 pub const DmlxBuf = rt_mod.Buf;
 pub const TensorStore = ts_mod.TensorStore;
-pub const StreamingMoeExecutor = streaming_mod.StreamingMoeExecutor;
 
 pub const FfnKind = enum {
     dense_swiglu,
@@ -58,93 +57,6 @@ pub const MoeRecipe = struct {
     shared_intermediate_size: usize = 0,
     has_shared_gate: bool = false,
     has_parallel_dense_mlp: bool = false,
-};
-
-/// Fixed packed per-expert byte layout for `StreamingMoeExecutor` SSD streaming:
-/// contiguous `[gate | up | down]` stored either in BF16 or affine Q4_G64.
-pub const StreamingExpertLayout = struct {
-    is_q4: bool,
-    inter_dim: usize,
-    hidden_dim: usize,
-    gate_w_off: usize,
-    gate_s_off: usize,
-    gate_b_off: usize,
-    up_w_off: usize,
-    up_s_off: usize,
-    up_b_off: usize,
-    down_w_off: usize,
-    down_s_off: usize,
-    down_b_off: usize,
-    total_bytes: usize,
-
-    pub fn init(is_q4: bool, inter_dim: usize, hidden_dim: usize) StreamingExpertLayout {
-        if (!is_q4) {
-            const gu_bytes = inter_dim * hidden_dim * @sizeOf(u16);
-            const dn_bytes = hidden_dim * inter_dim * @sizeOf(u16);
-            return .{
-                .is_q4 = false,
-                .inter_dim = inter_dim,
-                .hidden_dim = hidden_dim,
-                .gate_w_off = 0,
-                .gate_s_off = 0,
-                .gate_b_off = 0,
-                .up_w_off = gu_bytes,
-                .up_s_off = 0,
-                .up_b_off = 0,
-                .down_w_off = 2 * gu_bytes,
-                .down_s_off = 0,
-                .down_b_off = 0,
-                .total_bytes = 2 * gu_bytes + dn_bytes,
-            };
-        }
-        const gu_w = inter_dim * (hidden_dim / 8) * @sizeOf(u32);
-        const gu_sb = inter_dim * (hidden_dim / 64) * @sizeOf(u16);
-        const dn_w = hidden_dim * (inter_dim / 8) * @sizeOf(u32);
-        const dn_sb = hidden_dim * (inter_dim / 64) * @sizeOf(u16);
-        const g_w: usize = 0;
-        const g_s = g_w + gu_w;
-        const g_b = g_s + gu_sb;
-        const u_w = g_b + gu_sb;
-        const u_s = u_w + gu_w;
-        const u_b = u_s + gu_sb;
-        const d_w = u_b + gu_sb;
-        const d_s = d_w + dn_w;
-        const d_b = d_s + dn_sb;
-        return .{
-            .is_q4 = true,
-            .inter_dim = inter_dim,
-            .hidden_dim = hidden_dim,
-            .gate_w_off = g_w,
-            .gate_s_off = g_s,
-            .gate_b_off = g_b,
-            .up_w_off = u_w,
-            .up_s_off = u_s,
-            .up_b_off = u_b,
-            .down_w_off = d_w,
-            .down_s_off = d_s,
-            .down_b_off = d_b,
-            .total_bytes = d_b + dn_sb,
-        };
-    }
-};
-
-pub const GraphStreamingMoeSpec = struct {
-    layout: StreamingExpertLayout,
-    config: streaming_mod.StreamingMoeConfig,
-};
-
-/// Extensible per-layer custom operator hook (for non-standard architectural
-/// modules such as Gemma 4 PLE, Depth-Attention, or custom residual transforms).
-pub const CustomOpDesc = struct {
-    ctx: ?*anyopaque = null,
-    encode_post_layer: *const fn (
-        ctx: ?*anyopaque,
-        layer_idx: usize,
-        enc: ?*anyopaque,
-        hidden_buf: ?*anyopaque,
-        seq_len: usize,
-        hidden_size: usize,
-    ) void,
 };
 
 pub const LayerRecipe = struct {
@@ -179,8 +91,6 @@ pub const ModelRecipe = struct {
     prefer_q4_weights: bool = false,
     weight_prefix: []const u8 = "model",
     layers: []const LayerRecipe,
-    custom_post_layer: ?CustomOpDesc = null,
-    streaming_moe: ?GraphStreamingMoeSpec = null,
 };
 
 pub const INITIAL_KV_CAP: usize = 256;
@@ -401,11 +311,6 @@ pub const DmlxGraphEngine = struct {
     final_norm: DmlxBuf = .{},
     lm_head: nw.NativeLinear = .{},
     layers: []LayerWeights = &.{},
-
-    // Optional SSD streaming MoE executor
-    streaming_exec: ?StreamingMoeExecutor = null,
-    streaming_layout: ?StreamingExpertLayout = null,
-    streaming_last_s: usize = 0,
     pin_routed_experts: bool = true,
 
     // Scratch buffers (allocated once, grown on demand up to max_seq_len)
@@ -440,9 +345,6 @@ pub const DmlxGraphEngine = struct {
     b_shared_out: DmlxBuf = .{},
     b_shared_gate: DmlxBuf = .{},
     b_moe_dummy_f32: DmlxBuf = .{},
-    b_stream_one_exp: DmlxBuf = .{},
-    b_stream_one_off: DmlxBuf = .{},
-    b_stream_one_cnt: DmlxBuf = .{},
 
     kv_len: usize = 0,
     kv_cap: usize = 0,
@@ -517,13 +419,8 @@ pub const DmlxGraphEngine = struct {
             return error.PipelineCreateFailed;
         }
 
-        if (recipe.streaming_moe) |sm| {
-            self.streaming_exec = try StreamingMoeExecutor.init(allocator, sm.config);
-            self.streaming_layout = sm.layout;
-        }
-
         // Resolve unified MoE expert residency policy upfront before allocating expert slabs.
-        if (plan.has_moe and self.streaming_exec == null) {
+        if (plan.has_moe) {
             var est_routed_bytes: u64 = 0;
             var one_exp_bytes: usize = 0;
             const bpe: u64 = if (recipe.prefer_q4_weights) 1 else 2;
@@ -573,137 +470,147 @@ pub const DmlxGraphEngine = struct {
             }
         }
 
-        // Load per-layer weights + KV slabs
+        // Load per-layer weights in parallel across workers for multi-layer models.
         self.layers = try allocator.alloc(LayerWeights, recipe.layers.len);
         for (self.layers) |*lw| lw.* = .{};
 
-        for (recipe.layers, 0..) |lr, li| {
-            const lw = &self.layers[li];
-            lw.layer_scalar = lr.layer_scalar;
+        const LayerLoadCtx = struct {
+            rt: *MetalRuntime,
+            store: *const TensorStore,
+            pool: ?*sf.FdPool,
+            recipe: *const ModelRecipe,
+            layers: []LayerWeights,
+            pin_routed_experts: bool,
+            allocator: std.mem.Allocator,
 
-            const in_norm_n = if (is_gguf)
-                try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_norm.weight", .{li})
-            else
-                try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.input_layernorm.weight", .{ recipe.weight_prefix, li });
-            lw.input_norm = try nw.loadVectorF32Buf(rt, store, pool, in_norm_n, recipe.hidden_size, true, allocator);
+            fn loadOne(ctx: *const @This(), li: usize) !void {
+                const lr = ctx.recipe.layers[li];
+                const lw = &ctx.layers[li];
+                const is_g = ctx.store.isGguf();
+                var lnbuf: [256]u8 = undefined;
+                lw.layer_scalar = lr.layer_scalar;
 
-            if (lr.has_post_attn_norm) {
-                const pan = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.post_attention_norm.weight", .{li})
+                const in_norm_n = if (is_g)
+                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_norm.weight", .{li})
                 else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.post_attention_layernorm.weight", .{ recipe.weight_prefix, li });
-                lw.post_attn_norm = try nw.loadVectorF32Buf(rt, store, pool, pan, recipe.hidden_size, true, allocator);
-            }
-            if (lr.has_pre_ffn_norm) {
-                const pfn = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_norm.weight", .{li})
-                else if (lr.has_post_attn_norm)
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.pre_feedforward_layernorm.weight", .{ recipe.weight_prefix, li })
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.post_attention_layernorm.weight", .{ recipe.weight_prefix, li });
-                lw.pre_ffn_norm = try nw.loadVectorF32Buf(rt, store, pool, pfn, recipe.hidden_size, true, allocator);
-            }
-            if (lr.has_post_ffn_norm) {
-                const post_ffn = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.post_ffw_norm.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.post_feedforward_layernorm.weight", .{ recipe.weight_prefix, li });
-                lw.post_ffn_norm = try nw.loadVectorF32Buf(rt, store, pool, post_ffn, recipe.hidden_size, true, allocator);
-            }
-            if (lr.has_q_norm) {
-                const qn = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_q_norm.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.self_attn.q_norm.weight", .{ recipe.weight_prefix, li });
-                lw.q_norm = try nw.loadVectorF32Buf(rt, store, pool, qn, lr.head_dim, true, allocator);
-            }
-            if (lr.has_k_norm) {
-                const kn = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_k_norm.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.self_attn.k_norm.weight", .{ recipe.weight_prefix, li });
-                lw.k_norm = try nw.loadVectorF32Buf(rt, store, pool, kn, lr.head_dim, true, allocator);
-            }
+                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.input_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
+                lw.input_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, in_norm_n, ctx.recipe.hidden_size, true, ctx.allocator);
 
-            // Optional per-layer scalar tensor (Gemma 4 `layer_scalar`)
-            if (!is_gguf) {
-                const ls_name = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.layer_scalar", .{ recipe.weight_prefix, li });
-                if (store.hasTensor(ls_name)) {
-                    var one: [1]f32 = undefined;
-                    try store.loadVectorF32(pool, ls_name, &one, allocator);
-                    lw.layer_scalar = one[0];
+                if (lr.has_post_attn_norm) {
+                    const pan = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.post_attention_norm.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.post_attention_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
+                    lw.post_attn_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, pan, ctx.recipe.hidden_size, true, ctx.allocator);
+                }
+                if (lr.has_pre_ffn_norm) {
+                    const pfn = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_norm.weight", .{li})
+                    else if (lr.has_post_attn_norm)
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.pre_feedforward_layernorm.weight", .{ ctx.recipe.weight_prefix, li })
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.post_attention_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
+                    lw.pre_ffn_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, pfn, ctx.recipe.hidden_size, true, ctx.allocator);
+                }
+                if (lr.has_post_ffn_norm) {
+                    const post_ffn = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.post_ffw_norm.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.post_feedforward_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
+                    lw.post_ffn_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, post_ffn, ctx.recipe.hidden_size, true, ctx.allocator);
+                }
+                if (lr.has_q_norm) {
+                    const qn = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_q_norm.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.q_norm.weight", .{ ctx.recipe.weight_prefix, li });
+                    lw.q_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, qn, lr.head_dim, true, ctx.allocator);
+                }
+                if (lr.has_k_norm) {
+                    const kn = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_k_norm.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.k_norm.weight", .{ ctx.recipe.weight_prefix, li });
+                    lw.k_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, kn, lr.head_dim, true, ctx.allocator);
+                }
+
+                if (!is_g) {
+                    const ls_name = try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.layer_scalar", .{ ctx.recipe.weight_prefix, li });
+                    if (ctx.store.hasTensor(ls_name)) {
+                        var one: [1]f32 = undefined;
+                        try ctx.store.loadVectorF32(ctx.pool, ls_name, &one, ctx.allocator);
+                        lw.layer_scalar = one[0];
+                    }
+                }
+
+                const qn = if (is_g)
+                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_q.weight", .{li})
+                else
+                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.q_proj", .{ ctx.recipe.weight_prefix, li });
+                lw.q_proj = try nw.loadLinearFromStore(ctx.rt, ctx.store, ctx.pool, qn, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+
+                const kn = if (is_g)
+                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_k.weight", .{li})
+                else
+                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.k_proj", .{ ctx.recipe.weight_prefix, li });
+                lw.k_proj = try nw.loadLinearFromStore(ctx.rt, ctx.store, ctx.pool, kn, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+
+                if (!lr.k_eq_v) {
+                    const vn = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_v.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.v_proj", .{ ctx.recipe.weight_prefix, li });
+                    lw.v_proj = try nw.loadLinearFromStore(ctx.rt, ctx.store, ctx.pool, vn, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+                }
+
+                const on = if (is_g)
+                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_output.weight", .{li})
+                else
+                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.o_proj", .{ ctx.recipe.weight_prefix, li });
+                lw.o_proj = try nw.loadLinearFromStore(ctx.rt, ctx.store, ctx.pool, on, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+
+                if (lr.moe) |moe_cfg| {
+                    try loadLayerMoeWeights(ctx.rt, ctx.store, ctx.pool, ctx.recipe, li, moe_cfg, lw, ctx.pin_routed_experts, ctx.allocator);
+                } else {
+                    const gn = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_gate.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.mlp.gate_proj", .{ ctx.recipe.weight_prefix, li });
+                    lw.gate_proj = try nw.loadLinearFromStore(ctx.rt, ctx.store, ctx.pool, gn, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+
+                    const un = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_up.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.mlp.up_proj", .{ ctx.recipe.weight_prefix, li });
+                    lw.up_proj = try nw.loadLinearFromStore(ctx.rt, ctx.store, ctx.pool, un, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+
+                    const dn = if (is_g)
+                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_down.weight", .{li})
+                    else
+                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.mlp.down_proj", .{ ctx.recipe.weight_prefix, li });
+                    lw.down_proj = try nw.loadLinearFromStore(ctx.rt, ctx.store, ctx.pool, dn, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
                 }
             }
-
-            const qn = if (is_gguf)
-                try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_q.weight", .{li})
-            else
-                try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.self_attn.q_proj", .{ recipe.weight_prefix, li });
-            lw.q_proj = try nw.loadLinearFromStore(rt, store, pool, qn, recipe.prefer_q4_weights, true, allocator);
-
-            const kn = if (is_gguf)
-                try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_k.weight", .{li})
-            else
-                try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.self_attn.k_proj", .{ recipe.weight_prefix, li });
-            lw.k_proj = try nw.loadLinearFromStore(rt, store, pool, kn, recipe.prefer_q4_weights, true, allocator);
-
-            if (!lr.k_eq_v) {
-                const vn = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_v.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.self_attn.v_proj", .{ recipe.weight_prefix, li });
-                lw.v_proj = try nw.loadLinearFromStore(rt, store, pool, vn, recipe.prefer_q4_weights, true, allocator);
-            }
-
-            const on = if (is_gguf)
-                try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_output.weight", .{li})
-            else
-                try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.self_attn.o_proj", .{ recipe.weight_prefix, li });
-            lw.o_proj = try nw.loadLinearFromStore(rt, store, pool, on, recipe.prefer_q4_weights, true, allocator);
-
-            if (lr.moe) |moe_cfg| {
-                try loadLayerMoeWeights(
-                    rt,
-                    store,
-                    pool,
-                    &recipe,
-                    li,
-                    moe_cfg,
-                    lw,
-                    self.streaming_exec != null,
-                    self.pin_routed_experts,
-                    allocator,
-                );
-            } else {
-                const gn = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.mlp.gate_proj", .{ recipe.weight_prefix, li });
-                lw.gate_proj = try nw.loadLinearFromStore(rt, store, pool, gn, recipe.prefer_q4_weights, true, allocator);
-
-                const un = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_up.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.mlp.up_proj", .{ recipe.weight_prefix, li });
-                lw.up_proj = try nw.loadLinearFromStore(rt, store, pool, un, recipe.prefer_q4_weights, true, allocator);
-
-                const dn = if (is_gguf)
-                    try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_down.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.mlp.down_proj", .{ recipe.weight_prefix, li });
-                lw.down_proj = try nw.loadLinearFromStore(rt, store, pool, dn, recipe.prefer_q4_weights, true, allocator);
-            }
+        };
+        const lctx = LayerLoadCtx{
+            .rt = rt,
+            .store = store,
+            .pool = pool,
+            .recipe = &recipe,
+            .layers = self.layers,
+            .pin_routed_experts = self.pin_routed_experts,
+            .allocator = allocator,
+        };
+        if (recipe.layers.len > 1) {
+            try parallel_load.parallelFor(recipe.layers.len, 4, &lctx, LayerLoadCtx.loadOne);
+        } else if (recipe.layers.len == 1) {
+            try LayerLoadCtx.loadOne(&lctx, 0);
         }
 
         self.b_dummy_norm = try rt.allocBuf(plan.max_head_dim * @sizeOf(f32), false);
         if (plan.has_moe) {
             self.b_moe_dummy_f32 = try rt.allocBuf(@max(plan.max_experts, @as(usize, 64)) * @sizeOf(f32), false);
             @memset(self.b_moe_dummy_f32.asSlice(f32), 0.0);
-            if (self.streaming_exec != null) {
-                self.b_stream_one_exp = try rt.allocBuf(@sizeOf(u32), false);
-                self.b_stream_one_off = try rt.allocBuf(@sizeOf(u32), false);
-                self.b_stream_one_cnt = try rt.allocBuf(@sizeOf(u32), false);
-            }
         }
         try self.ensureKvCap(@min(plan.max_kv_cap, INITIAL_KV_CAP));
         try self.ensureScratch(32);
@@ -713,16 +620,9 @@ pub const DmlxGraphEngine = struct {
 
     fn releaseInternalResources(self: *DmlxGraphEngine) void {
         self.rt.syncQueue();
-        if (self.streaming_exec) |*se| {
-            se.deinit();
-            self.streaming_exec = null;
-        }
         self.freeScratch();
         self.rt.freeBuf(&self.b_dummy_norm);
         self.rt.freeBuf(&self.b_moe_dummy_f32);
-        self.rt.freeBuf(&self.b_stream_one_exp);
-        self.rt.freeBuf(&self.b_stream_one_off);
-        self.rt.freeBuf(&self.b_stream_one_cnt);
         for (self.layers) |*lw| lw.deinit(self.rt);
         if (self.layers.len > 0) self.allocator.free(self.layers);
         self.lm_head.deinit(self.rt);
@@ -962,13 +862,6 @@ pub const DmlxGraphEngine = struct {
         const tok_dst = self.b_tok_ids.asSlice(u32);
         @memcpy(tok_dst[0..S], tokens);
 
-        if (self.streaming_exec) |*se| {
-            if (self.streaming_last_s > 1 and S == 1) {
-                _ = se.onPrefillToDecodeTransition(se.cache.floor_slots);
-            }
-            self.streaming_last_s = S;
-        }
-
         var cb: ?*anyopaque = shim.c_api.dmlx_mtl_cmdbuf_create(self.rt.queue(), 0) orelse return error.CmdBufCreateFailed;
         defer shim.release(&cb);
         var enc: ?*anyopaque = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncoderCreateFailed;
@@ -1124,7 +1017,7 @@ pub const DmlxGraphEngine = struct {
             } else self.b_hidden.raw.mtl_buf;
 
             if (lr.moe) |moe_cfg| {
-                try self.encodeMoeFfn(&cb, &enc, li, lr, moe_cfg, lw, ffn_in, S);
+                try self.encodeMoeFfn(enc.?, lr, moe_cfg, lw, ffn_in, S);
             } else {
                 try self.encodeLinear(enc.?, ffn_in, &lw.gate_proj, self.b_gate.raw.mtl_buf, S);
                 try self.encodeLinear(enc.?, ffn_in, &lw.up_proj, self.b_up.raw.mtl_buf, S);
@@ -1159,10 +1052,6 @@ pub const DmlxGraphEngine = struct {
                 d[0].setBuf(0, self.b_hidden.raw.mtl_buf, 0);
                 d[0].setBytes(1, &sp);
                 shim.dispatchBatch(enc.?, &d);
-            }
-
-            if (self.recipe.custom_post_layer) |hook| {
-                hook.encode_post_layer(hook.ctx, li, enc.?, self.b_hidden.raw.mtl_buf, S, H);
             }
         }
 
@@ -1228,9 +1117,7 @@ pub const DmlxGraphEngine = struct {
 
     fn encodeMoeFfn(
         self: *DmlxGraphEngine,
-        cb_p: *?*anyopaque,
-        enc_p: *?*anyopaque,
-        layer_idx: usize,
+        enc: *anyopaque,
         lr: LayerRecipe,
         moe_cfg: MoeRecipe,
         lw: *const LayerWeights,
@@ -1244,7 +1131,7 @@ pub const DmlxGraphEngine = struct {
         const has_shared_gate = has_shared and lw.shared_expert_gate.isLoaded();
 
         // 1. Router projection + GPU top-K routing
-        try self.encodeLinear(enc_p.*.?, ffn_in, &lw.router_proj, self.b_router_logits.raw.mtl_buf, S);
+        try self.encodeLinear(enc, ffn_in, &lw.router_proj, self.b_router_logits.raw.mtl_buf, S);
         {
             const rp = GraphMoeRouteParams{
                 .S = @intCast(S),
@@ -1267,7 +1154,7 @@ pub const DmlxGraphEngine = struct {
             d[0].setBuf(3, self.b_topk_ids.raw.mtl_buf, 0);
             d[0].setBuf(4, self.b_topk_weights.raw.mtl_buf, 0);
             d[0].setBytes(5, &rp);
-            shim.dispatchBatch(enc_p.*.?, &d);
+            shim.dispatchBatch(enc, &d);
         }
 
         // 2. Expert-bucketed pack into unique active expert groups
@@ -1292,14 +1179,14 @@ pub const DmlxGraphEngine = struct {
             d[0].setBuf(5, self.b_indirect_gu.raw.mtl_buf, 0);
             d[0].setBuf(6, self.b_indirect_dn.raw.mtl_buf, 0);
             d[0].setBytes(7, &pp);
-            shim.dispatchBatch(enc_p.*.?, &d);
+            shim.dispatchBatch(enc, &d);
         }
 
         // 3. Optional shared dense expert or parallel dense MLP
         if (has_shared) {
             const sh_i = lw.shared_gate_proj.n;
-            try self.encodeLinear(enc_p.*.?, ffn_in, &lw.shared_gate_proj, self.b_gate.raw.mtl_buf, S);
-            try self.encodeLinear(enc_p.*.?, ffn_in, &lw.shared_up_proj, self.b_up.raw.mtl_buf, S);
+            try self.encodeLinear(enc, ffn_in, &lw.shared_gate_proj, self.b_gate.raw.mtl_buf, S);
+            try self.encodeLinear(enc, ffn_in, &lw.shared_up_proj, self.b_up.raw.mtl_buf, S);
             const total_si: u32 = @intCast(S * sh_i);
             const ap = GraphActParams{ .total = total_si, .is_geglu = is_geglu };
             var d: [1]shim.Dispatch = .{.{ .pso = self.p_gated_act, .grid = .{ (total_si + 255) / 256, 1, 1 }, .tg = .{ 256, 1, 1 } }};
@@ -1307,53 +1194,73 @@ pub const DmlxGraphEngine = struct {
             d[0].setBuf(1, self.b_up.raw.mtl_buf, 0);
             d[0].setBuf(2, self.b_act.raw.mtl_buf, 0);
             d[0].setBytes(3, &ap);
-            shim.dispatchBatch(enc_p.*.?, &d);
-            try self.encodeLinear(enc_p.*.?, self.b_act.raw.mtl_buf, &lw.shared_down_proj, self.b_shared_out.raw.mtl_buf, S);
+            shim.dispatchBatch(enc, &d);
+            try self.encodeLinear(enc, self.b_act.raw.mtl_buf, &lw.shared_down_proj, self.b_shared_out.raw.mtl_buf, S);
             if (has_shared_gate) {
-                try self.encodeLinear(enc_p.*.?, ffn_in, &lw.shared_expert_gate, self.b_shared_gate.raw.mtl_buf, S);
+                try self.encodeLinear(enc, ffn_in, &lw.shared_expert_gate, self.b_shared_gate.raw.mtl_buf, S);
             }
         }
 
-        // 4. Routed experts execution: resident single-CB indirect dispatch OR SSD streaming overlap
-        if (lw.experts.isLoaded()) {
-            const gu_q4 = lw.experts.gate.kind == .q4_g64 and lw.experts.up.kind == .q4_g64;
-            const dn_q4 = lw.experts.down.kind == .q4_g64;
-            self.encodeMoeGateUpDown(
-                enc_p.*.?,
-                ffn_in,
-                gu_q4,
-                dn_q4,
-                if (gu_q4) lw.experts.gate.q4.w.raw.mtl_buf else lw.experts.gate.dense.raw.mtl_buf,
-                0,
-                if (gu_q4) lw.experts.gate.q4.scales.raw.mtl_buf else null,
-                0,
-                if (gu_q4) lw.experts.gate.q4.biases.raw.mtl_buf else null,
-                0,
-                if (gu_q4) lw.experts.up.q4.w.raw.mtl_buf else lw.experts.up.dense.raw.mtl_buf,
-                0,
-                if (gu_q4) lw.experts.up.q4.scales.raw.mtl_buf else null,
-                0,
-                if (gu_q4) lw.experts.up.q4.biases.raw.mtl_buf else null,
-                0,
-                if (dn_q4) lw.experts.down.q4.w.raw.mtl_buf else lw.experts.down.dense.raw.mtl_buf,
-                0,
-                if (dn_q4) lw.experts.down.q4.scales.raw.mtl_buf else null,
-                0,
-                if (dn_q4) lw.experts.down.q4.biases.raw.mtl_buf else null,
-                0,
-                self.b_work_experts.raw.mtl_buf,
-                self.b_work_offsets.raw.mtl_buf,
-                self.b_work_counts.raw.mtl_buf,
-                .{ .N = @intCast(I), .K = @intCast(H), .top_k = @intCast(moe_cfg.top_k), .flag = is_geglu, .w_is_f32 = if (lw.experts.gate.kind == .f32) 1 else 0 },
-                .{ .N = @intCast(H), .K = @intCast(I), .top_k = @intCast(moe_cfg.top_k), .flag = if (lw.experts.down.kind == .f32) 1 else 0 },
-                null,
-                null,
-            );
-        } else if (self.streaming_exec != null and self.streaming_layout != null) {
-            try self.executeStreamingMoeLayer(cb_p, enc_p, layer_idx, moe_cfg, ffn_in, is_geglu);
+        // 4. Resident routed experts single-CB indirect dispatch
+        if (!lw.experts.isLoaded()) return error.MoeExpertsNotLoaded;
+        const gu_q4 = lw.experts.gate.kind == .q4_g64 and lw.experts.up.kind == .q4_g64;
+        const dn_q4 = lw.experts.down.kind == .q4_g64;
+        const gu_p = GraphMoeGemmParams{ .N = @intCast(I), .K = @intCast(H), .top_k = @intCast(moe_cfg.top_k), .flag = is_geglu, .w_is_f32 = if (lw.experts.gate.kind == .f32) 1 else 0 };
+        const dn_p = GraphMoeGemmParams{ .N = @intCast(H), .K = @intCast(I), .top_k = @intCast(moe_cfg.top_k), .flag = if (lw.experts.down.kind == .f32) 1 else 0 };
+
+        if (gu_q4) {
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_q4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, ffn_in, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.w.raw.mtl_buf, 0, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.scales.raw.mtl_buf, 0, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.q4.biases.raw.mtl_buf, 0, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.w.raw.mtl_buf, 0, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.scales.raw.mtl_buf, 0, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.q4.biases.raw.mtl_buf, 0, 6);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 7);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 8);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 9);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 10);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 11);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 12);
         } else {
-            return error.MoeExpertsNotLoaded;
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_bf16);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, ffn_in, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.gate.dense.raw.mtl_buf, 0, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.up.dense.raw.mtl_buf, 0, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 6);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 7);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 8);
         }
+        shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_gu.raw.mtl_buf, 0, 256, 1, 1);
+
+        if (dn_q4) {
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_q4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.w.raw.mtl_buf, 0, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.scales.raw.mtl_buf, 0, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.q4.biases.raw.mtl_buf, 0, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 6);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 7);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 8);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 9);
+        } else {
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_bf16);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, lw.experts.down.dense.raw.mtl_buf, 0, 1);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_experts.raw.mtl_buf, 0, 2);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_offsets.raw.mtl_buf, 0, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_counts.raw.mtl_buf, 0, 4);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 5);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 6);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 7);
+        }
+        shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_dn.raw.mtl_buf, 0, 256, 1, 1);
 
         // 5. Deterministic weighted sum + optional shared expert merge
         {
@@ -1375,224 +1282,8 @@ pub const DmlxGraphEngine = struct {
             d[0].setBuf(3, if (has_shared_gate) self.b_shared_gate.raw.mtl_buf else self.b_moe_dummy_f32.raw.mtl_buf, 0);
             d[0].setBuf(4, self.b_proj_out.raw.mtl_buf, 0);
             d[0].setBytes(5, &rp);
-            shim.dispatchBatch(enc_p.*.?, &d);
+            shim.dispatchBatch(enc, &d);
         }
-    }
-
-    fn encodeMoeGateUpDown(
-        self: *DmlxGraphEngine,
-        enc: *anyopaque,
-        x_buf: ?*anyopaque,
-        gu_q4: bool,
-        dn_q4: bool,
-        g_w: ?*anyopaque,
-        g_w_off: usize,
-        g_s: ?*anyopaque,
-        g_s_off: usize,
-        g_b: ?*anyopaque,
-        g_b_off: usize,
-        u_w: ?*anyopaque,
-        u_w_off: usize,
-        u_s: ?*anyopaque,
-        u_s_off: usize,
-        u_b: ?*anyopaque,
-        u_b_off: usize,
-        d_w: ?*anyopaque,
-        d_w_off: usize,
-        d_s: ?*anyopaque,
-        d_s_off: usize,
-        d_b: ?*anyopaque,
-        d_b_off: usize,
-        work_exp: ?*anyopaque,
-        work_off: ?*anyopaque,
-        work_cnt: ?*anyopaque,
-        gu_p: GraphMoeGemmParams,
-        dn_p: GraphMoeGemmParams,
-        direct_gx_gu: ?u32,
-        direct_gx_dn: ?u32,
-    ) void {
-        if (gu_q4) {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_q4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, x_buf, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_w, g_w_off, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_s, g_s_off, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_b, g_b_off, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_w, u_w_off, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_s, u_s_off, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_b, u_b_off, 6);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 7);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 8);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 9);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 10);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 11);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 12);
-        } else {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_gu_bf16);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, x_buf, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, g_w, g_w_off, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, u_w, u_w_off, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 6);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 7);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &gu_p, @sizeOf(GraphMoeGemmParams), 8);
-        }
-        if (direct_gx_gu) |gx| {
-            shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, gx, 1, 1, 256, 1, 1);
-        } else {
-            shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_gu.raw.mtl_buf, 0, 256, 1, 1);
-        }
-
-        if (dn_q4) {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_q4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_w, d_w_off, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_s, d_s_off, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_b, d_b_off, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 6);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 7);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 8);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 9);
-        } else {
-            shim.c_api.dmlx_mtl_enc_set_pso(enc, self.p_moe_dn_bf16);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_mid.raw.mtl_buf, 0, 0);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, d_w, d_w_off, 1);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_exp, 0, 2);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_off, 0, 3);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, work_cnt, 0, 4);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_work_pairs.raw.mtl_buf, 0, 5);
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, self.b_moe_out.raw.mtl_buf, 0, 6);
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &dn_p, @sizeOf(GraphMoeGemmParams), 7);
-        }
-        if (direct_gx_dn) |gx| {
-            shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, gx, 1, 1, 256, 1, 1);
-        } else {
-            shim.c_api.dmlx_mtl_enc_dispatch_indirect(enc, self.b_indirect_dn.raw.mtl_buf, 0, 256, 1, 1);
-        }
-    }
-
-    /// Executes routed experts via `StreamingMoeExecutor` (`LrfuExpertCache` +
-    /// `F_NOCACHE` pread) with resident-hit/SSD-miss overlap over zero-copy Metal views.
-    fn executeStreamingMoeLayer(
-        self: *DmlxGraphEngine,
-        cb_p: *?*anyopaque,
-        enc_p: *?*anyopaque,
-        layer_idx: usize,
-        moe_cfg: MoeRecipe,
-        ffn_in: ?*anyopaque,
-        is_geglu: u32,
-    ) !void {
-        const se = &self.streaming_exec.?;
-        const layout = self.streaming_layout.?;
-        const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
-        const H = self.recipe.hidden_size;
-        const I = moe_cfg.moe_intermediate_size;
-
-        // Finish pre-routing work so CPU can read the packed active-expert buckets.
-        shim.c_api.dmlx_mtl_enc_end(enc_p.*.?);
-        shim.release(enc_p);
-        if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, "graph_moe_route_sync") != 0) {
-            return error.MetalCommandFailed;
-        }
-        shim.release(cb_p);
-
-        const n_active: usize = self.b_indirect_gu.asSlice(u32)[1];
-        const work_exp = self.b_work_experts.asSlice(u32)[0..n_active];
-        const work_off = self.b_work_offsets.asSlice(u32)[0..n_active];
-        const work_cnt = self.b_work_counts.asSlice(u32)[0..n_active];
-
-        // Process active experts in batches bounded by `streaming_mod.MAX_ACTIVE_EXPERTS`.
-        var base_idx: usize = 0;
-        while (base_idx < n_active) {
-            const batch_n = @min(n_active - base_idx, streaming_mod.MAX_ACTIVE_EXPERTS);
-            var handle = try se.beginLayer(layer_idx, work_exp[base_idx .. base_idx + batch_n]);
-            defer se.endLayer(&handle);
-
-            const dispatchOneExpert = struct {
-                fn run(
-                    eng: *DmlxGraphEngine,
-                    mtl_dev: *anyopaque,
-                    lay: StreamingExpertLayout,
-                    slot_ptr: [*]const u8,
-                    bucket_off: u32,
-                    bucket_cnt: u32,
-                    top_k: u32,
-                    geglu_flag: u32,
-                    x_buf: ?*anyopaque,
-                ) !void {
-                    var slice = shim.wrapNoCopy(mtl_dev, slot_ptr, lay.total_bytes);
-                    defer slice.deinit();
-                    if (slice.buf == null) return error.MetalWrapFailed;
-
-                    // Single-expert bucket metadata (`eid = 0` relative to `slice.offset`).
-                    eng.b_stream_one_exp.asSlice(u32)[0] = 0;
-                    eng.b_stream_one_off.asSlice(u32)[0] = bucket_off;
-                    eng.b_stream_one_cnt.asSlice(u32)[0] = bucket_cnt;
-
-                    const ecb = shim.c_api.dmlx_mtl_cmdbuf_create(eng.rt.queue(), 0) orelse return error.CmdBufCreateFailed;
-                    defer shim.c_api.dmlx_mtl_release(ecb);
-                    const eenc = shim.c_api.dmlx_mtl_enc_compute(ecb, 0) orelse return error.EncoderCreateFailed;
-                    defer shim.c_api.dmlx_mtl_release(eenc);
-
-                    eng.encodeMoeGateUpDown(
-                        eenc,
-                        x_buf,
-                        lay.is_q4,
-                        lay.is_q4,
-                        slice.buf,
-                        slice.offset + lay.gate_w_off,
-                        slice.buf,
-                        slice.offset + lay.gate_s_off,
-                        slice.buf,
-                        slice.offset + lay.gate_b_off,
-                        slice.buf,
-                        slice.offset + lay.up_w_off,
-                        slice.buf,
-                        slice.offset + lay.up_s_off,
-                        slice.buf,
-                        slice.offset + lay.up_b_off,
-                        slice.buf,
-                        slice.offset + lay.down_w_off,
-                        slice.buf,
-                        slice.offset + lay.down_s_off,
-                        slice.buf,
-                        slice.offset + lay.down_b_off,
-                        eng.b_stream_one_exp.raw.mtl_buf,
-                        eng.b_stream_one_off.raw.mtl_buf,
-                        eng.b_stream_one_cnt.raw.mtl_buf,
-                        .{ .N = @intCast(lay.inter_dim), .K = @intCast(lay.hidden_dim), .top_k = top_k, .flag = geglu_flag, .w_is_f32 = 0 },
-                        .{ .N = @intCast(lay.hidden_dim), .K = @intCast(lay.inter_dim), .top_k = top_k, .flag = 0 },
-                        @intCast((lay.inter_dim + 7) / 8),
-                        @intCast((lay.hidden_dim + 7) / 8),
-                    );
-                    shim.c_api.dmlx_mtl_enc_end(eenc);
-                    if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(ecb, "graph_moe_stream_exp") != 0) {
-                        return error.MetalCommandFailed;
-                    }
-                }
-            }.run;
-
-            // Phase 1: execute resident cache hits while SSD pread finishes misses in parallel.
-            for (0..handle.plan.resident_count) |ri| {
-                const bi = base_idx + handle.plan.resident_expert_pos[ri];
-                try dispatchOneExpert(self, dev, layout, se.slotPtr(handle.plan.resident_slots[ri]), work_off[bi], work_cnt[bi], @intCast(moe_cfg.top_k), is_geglu, ffn_in);
-            }
-            // Phase 2: wait for SSD pread misses, then execute newly populated DMA slots.
-            try se.waitMissing(&handle);
-            for (0..handle.plan.missing_count) |mi| {
-                const bi = base_idx + handle.plan.missing_expert_pos[mi];
-                try dispatchOneExpert(self, dev, layout, se.slotPtr(handle.plan.missing_slots[mi]), work_off[bi], work_cnt[bi], @intCast(moe_cfg.top_k), is_geglu, ffn_in);
-            }
-            base_idx += batch_n;
-        }
-
-        _ = H;
-        _ = I;
-        cb_p.* = shim.c_api.dmlx_mtl_cmdbuf_create(self.rt.queue(), 0) orelse return error.CmdBufCreateFailed;
-        enc_p.* = shim.c_api.dmlx_mtl_enc_compute(cb_p.*, 0) orelse return error.EncoderCreateFailed;
     }
 };
 
@@ -1604,7 +1295,6 @@ fn loadLayerMoeWeights(
     li: usize,
     moe_cfg: MoeRecipe,
     lw: *LayerWeights,
-    use_streaming: bool,
     pin_routed_experts: bool,
     allocator: std.mem.Allocator,
 ) !void {
@@ -1670,22 +1360,20 @@ fn loadLayerMoeWeights(
         }
     }
 
-    // 4. Routed experts (skip GPU resident load when backed by `StreamingMoeExecutor`)
-    if (!use_streaming) {
-        lw.experts = try nw.loadExpertBankFromStore(
-            rt,
-            store,
-            pool,
-            recipe.weight_prefix,
-            li,
-            moe_cfg.num_experts,
-            moe_cfg.moe_intermediate_size,
-            recipe.hidden_size,
-            recipe.prefer_q4_weights,
-            pin_routed_experts,
-            allocator,
-        );
-    }
+    // 4. Routed experts
+    lw.experts = try nw.loadExpertBankFromStore(
+        rt,
+        store,
+        pool,
+        recipe.weight_prefix,
+        li,
+        moe_cfg.num_experts,
+        moe_cfg.moe_intermediate_size,
+        recipe.hidden_size,
+        recipe.prefer_q4_weights,
+        pin_routed_experts,
+        allocator,
+    );
 
     // 5. Optional shared dense expert or parallel dense MLP
     if (moe_cfg.shared_intermediate_size > 0 or moe_cfg.has_parallel_dense_mlp) {
@@ -1752,22 +1440,7 @@ fn cpuMatvec(w: []const f32, x: []const f32, out: []f32, rows: usize, cols: usiz
     }
 }
 
-fn cpuApplyRope(v: []f32, pos: usize, rope_dim: usize, theta: f32) void {
-    if (rope_dim < 2) return;
-    const half = rope_dim / 2;
-    for (0..half) |i| {
-        const inv_freq = 1.0 / std.math.pow(f32, theta, @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(rope_dim)));
-        const ang = @as(f32, @floatFromInt(pos)) * inv_freq;
-        const c = @cos(ang);
-        const s = @sin(ang);
-        const x0 = v[i];
-        const x1 = v[i + half];
-        v[i] = x0 * c - x1 * s;
-        v[i + half] = x0 * s + x1 * c;
-    }
-}
-
-test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, layer_scalar, CustomOp) from real safetensors matching CPU reference" {
+test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, layer_scalar) from real safetensors matching CPU reference" {
     const alloc = std.testing.allocator;
     const tmp_path = "/tmp/dmlx_test_graph_engine_gemma_style.safetensors";
     defer _ = std.c.unlink(tmp_path);
@@ -1885,17 +1558,6 @@ test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, l
     var pool = sf.FdPool.init(alloc);
     defer pool.deinit();
 
-    var custom_calls: usize = 0;
-    const hook = CustomOpDesc{
-        .ctx = &custom_calls,
-        .encode_post_layer = struct {
-            fn f(ctx: ?*anyopaque, _: usize, _: ?*anyopaque, _: ?*anyopaque, _: usize, _: usize) void {
-                const cnt: *usize = @ptrCast(@alignCast(ctx.?));
-                cnt.* += 1;
-            }
-        }.f,
-    };
-
     const layer_recipes = [_]LayerRecipe{.{
         .n_heads = NH,
         .n_kv_heads = NKV,
@@ -1920,7 +1582,6 @@ test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, l
         .embed_scale = @sqrt(@as(f32, @floatFromInt(H))),
         .tie_word_embeddings = true,
         .layers = &layer_recipes,
-        .custom_post_layer = hook,
     }, &store, &pool);
     defer eng.deinit();
 
@@ -1929,7 +1590,6 @@ test "DmlxGraphEngine executes Gemma-style recipe (unit_offset, GeGLU, k_eq_v, l
     var logits_inc: [V]f32 = undefined;
     _ = try eng.forwardStep(prompt[0..3], null, null);
     const tok_inc = try eng.forwardStep(prompt[3..4], null, &logits_inc);
-    try std.testing.expectEqual(@as(usize, 2), custom_calls);
 
     eng.reset();
     var logits_full: [V]f32 = undefined;
@@ -2334,12 +1994,10 @@ fn cpuMoeFfnRef(
     }
 }
 
-test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared gate + streaming SSD) matches CPU FP32 reference" {
+test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared gate) matches CPU FP32 reference" {
     const alloc = std.testing.allocator;
     const st_path = "/tmp/dmlx_test_graph_engine_moe_q4.safetensors";
-    const blob_path = "/tmp/dmlx_test_graph_engine_moe_stream.bin";
     defer _ = std.c.unlink(st_path);
-    defer _ = std.c.unlink(blob_path);
 
     const H: usize = 64;
     const I: usize = 64;
@@ -2420,29 +2078,6 @@ test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared 
     gguf.quantizeRowsF32ToMlxQ4G64(ex_g, E * I, H, g_w, g_s, g_b);
     gguf.quantizeRowsF32ToMlxQ4G64(ex_u, E * I, H, u_w, u_s, u_b);
     gguf.quantizeRowsF32ToMlxQ4G64(ex_d, E * H, I, d_w, d_s, d_b);
-
-    // Write packed streaming blob (`[gate | up | down]` per expert) to disk.
-    const layout = StreamingExpertLayout.init(true, I, H);
-    {
-        const blob = try alloc.alloc(u8, E * layout.total_bytes);
-        defer alloc.free(blob);
-        for (0..E) |e| {
-            const base = e * layout.total_bytes;
-            @memcpy(blob[base + layout.gate_w_off ..][0 .. w_words_gu * 4], std.mem.sliceAsBytes(g_w[e * w_words_gu ..][0..w_words_gu]));
-            @memcpy(blob[base + layout.gate_s_off ..][0 .. sb_gu * 2], std.mem.sliceAsBytes(g_s[e * sb_gu ..][0..sb_gu]));
-            @memcpy(blob[base + layout.gate_b_off ..][0 .. sb_gu * 2], std.mem.sliceAsBytes(g_b[e * sb_gu ..][0..sb_gu]));
-            @memcpy(blob[base + layout.up_w_off ..][0 .. w_words_gu * 4], std.mem.sliceAsBytes(u_w[e * w_words_gu ..][0..w_words_gu]));
-            @memcpy(blob[base + layout.up_s_off ..][0 .. sb_gu * 2], std.mem.sliceAsBytes(u_s[e * sb_gu ..][0..sb_gu]));
-            @memcpy(blob[base + layout.up_b_off ..][0 .. sb_gu * 2], std.mem.sliceAsBytes(u_b[e * sb_gu ..][0..sb_gu]));
-            @memcpy(blob[base + layout.down_w_off ..][0 .. w_words_dn * 4], std.mem.sliceAsBytes(d_w[e * w_words_dn ..][0..w_words_dn]));
-            @memcpy(blob[base + layout.down_s_off ..][0 .. sb_dn * 2], std.mem.sliceAsBytes(d_s[e * sb_dn ..][0..sb_dn]));
-            @memcpy(blob[base + layout.down_b_off ..][0 .. sb_dn * 2], std.mem.sliceAsBytes(d_b[e * sb_dn ..][0..sb_dn]));
-        }
-        const fd = std.c.open(blob_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        try std.testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        _ = std.c.write(fd, blob.ptr, blob.len);
-    }
 
     // Write safetensors file with 3D Q4_G64 `mlp.switch_mlp.*` + shared expert + shared gate.
     {
@@ -2590,40 +2225,6 @@ test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared 
     };
     try std.testing.expectEqual(cpu_best, gpu_t0);
     for (0..V) |v| try std.testing.expectApproxEqAbs(cpu_l0[v], gpu_l0[v], 0.12);
-
-    // B. SSD-Streaming MoE engine (`StreamingMoeExecutor` + `LrfuExpertCache` + `F_NOCACHE` pread)
-    // Must produce bit-consistent logits and argmax with Resident GPU MoE!
-    const layer_blobs = [_]streaming_mod.LayerBlobSpec{.{
-        .path = blob_path,
-        .base_offset = 0,
-        .expert_stride = layout.total_bytes,
-    }};
-    const eng_stream = try DmlxGraphEngine.initFromStore(alloc, &rt, .{
-        .arch_name = "moe_q4_streaming",
-        .vocab_size = V,
-        .hidden_size = H,
-        .max_seq_len = 64,
-        .tie_word_embeddings = true,
-        .layers = &lrs,
-        .streaming_moe = .{
-            .layout = layout,
-            .config = .{
-                .n_slots = 4, // smaller than E=8 to force real LRFU eviction & SSD pread!
-                .expert_size = layout.total_bytes,
-                .n_io_threads = 2,
-                .layers = &layer_blobs,
-                .floor_slots = 2,
-            },
-        },
-    }, &store, &pool);
-    defer eng_stream.deinit();
-
-    var stream_logits: [V]f32 = undefined;
-    _ = try eng_stream.forwardStep(seq[0..3], null, null);
-    const t_stream = try eng_stream.forwardStep(seq[3..4], null, &stream_logits);
-    try std.testing.expectEqual(t_inc, t_stream);
-    for (0..V) |v| try std.testing.expectApproxEqAbs(logits_inc[v], stream_logits[v], 0.02);
-    try std.testing.expect(eng_stream.streaming_exec.?.bytes_read_ssd > 0);
 }
 
 test "DmlxGraphEngine declarative MoE handles fused gate_up_proj, topk_softmax+per_expert_scale+GeGLU, and sigmoid_bias" {

@@ -316,44 +316,77 @@ fn melToHzSlaney(mel: f64) f64 {
     return f_min + f_sp * mel;
 }
 
-/// Build Whisper/librosa Slaney Mel filterbank of shape `[n_mels, n_freqs]`
-/// stored in row-major `[m * n_freqs + f]` order.
-pub fn buildMelFilterbankTransposed(allocator: std.mem.Allocator, n_mels: usize) ![]f32 {
-    const weights = try allocator.alloc(f32, n_mels * n_freqs);
+fn fillMelFilterbank(weights: []f32, n_mels: usize, bin_start: ?[]u16, bin_end: ?[]u16) void {
     @memset(weights, 0.0);
-
     const mel_min = hzToMelSlaney(0.0);
     const mel_max = hzToMelSlaney(@as(f64, @floatFromInt(sample_rate)) / 2.0);
-    const n_pts = n_mels + 2;
-    const mel_pts = try allocator.alloc(f64, n_pts);
-    defer allocator.free(mel_pts);
-    for (0..n_pts) |i| {
-        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n_pts - 1));
-        mel_pts[i] = melToHzSlaney(mel_min + t * (mel_max - mel_min));
-    }
+    const inv_pts = 1.0 / @as(f64, @floatFromInt(n_mels + 1));
 
-    const fft_freqs = try allocator.alloc(f64, n_freqs);
-    defer allocator.free(fft_freqs);
+    var fft_freqs: [n_freqs]f64 = undefined;
     for (0..n_freqs) |f| {
         fft_freqs[f] = (@as(f64, @floatFromInt(f)) * @as(f64, @floatFromInt(sample_rate))) / @as(f64, @floatFromInt(n_fft));
     }
 
     for (0..n_mels) |m| {
-        const f_left = mel_pts[m];
-        const f_center = mel_pts[m + 1];
-        const f_right = mel_pts[m + 2];
+        const f_left = melToHzSlaney(mel_min + (@as(f64, @floatFromInt(m)) * inv_pts) * (mel_max - mel_min));
+        const f_center = melToHzSlaney(mel_min + (@as(f64, @floatFromInt(m + 1)) * inv_pts) * (mel_max - mel_min));
+        const f_right = melToHzSlaney(mel_min + (@as(f64, @floatFromInt(m + 2)) * inv_pts) * (mel_max - mel_min));
         const denom_l = f_center - f_left;
         const denom_r = f_right - f_center;
         const enorm = 2.0 / (f_right - f_left);
+        var s: u16 = n_freqs;
+        var e: u16 = 0;
         for (0..n_freqs) |f| {
             const hz = fft_freqs[f];
             const lower = if (denom_l > 0.0) (hz - f_left) / denom_l else 0.0;
             const upper = if (denom_r > 0.0) (f_right - hz) / denom_r else 0.0;
-            const v = @max(0.0, @min(lower, upper)) * enorm;
-            weights[m * n_freqs + f] = @floatCast(v);
+            const v: f32 = @floatCast(@max(0.0, @min(lower, upper)) * enorm);
+            weights[m * n_freqs + f] = v;
+            if (v > 0.0) {
+                if (s == n_freqs) s = @intCast(f);
+                e = @intCast(f + 1);
+            }
         }
+        if (bin_start) |bs| bs[m] = if (s < e) s else 0;
+        if (bin_end) |be| be[m] = if (s < e) e else 0;
     }
+}
+
+/// Build Whisper/librosa Slaney Mel filterbank of shape `[n_mels, n_freqs]`
+/// stored in row-major `[m * n_freqs + f]` order.
+pub fn buildMelFilterbankTransposed(allocator: std.mem.Allocator, n_mels: usize) ![]f32 {
+    const weights = try allocator.alloc(f32, n_mels * n_freqs);
+    fillMelFilterbank(weights, n_mels, null, null);
     return weights;
+}
+
+const CachedFilterbankView = struct {
+    weights: []const f32,
+    bin_start: []const u16,
+    bin_end: []const u16,
+};
+
+fn StaticMelCache(comptime M: usize) type {
+    return struct {
+        // 0 = uninitialized, 1 = initializing, 2 = ready
+        var state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+        var weights: [M * n_freqs]f32 = undefined;
+        var bin_start: [M]u16 = undefined;
+        var bin_end: [M]u16 = undefined;
+
+        fn get() CachedFilterbankView {
+            while (true) {
+                const s = state.load(.acquire);
+                if (s == 2) return .{ .weights = &weights, .bin_start = &bin_start, .bin_end = &bin_end };
+                if (s == 0 and state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+                    fillMelFilterbank(&weights, M, &bin_start, &bin_end);
+                    state.store(2, .release);
+                    return .{ .weights = &weights, .bin_start = &bin_start, .bin_end = &bin_end };
+                }
+                std.atomic.spinLoopHint();
+            }
+        }
+    };
 }
 
 pub const LogMelResult = struct {
@@ -408,27 +441,27 @@ pub fn computeLogMelSpectrogramFrames(
         break :blk h;
     };
 
-    const fb = try buildMelFilterbankTransposed(allocator, n_mels);
-    defer allocator.free(fb);
+    var owned_fb: ?[]f32 = null;
+    defer if (owned_fb) |buf| allocator.free(buf);
+    var owned_bs: ?[]u16 = null;
+    defer if (owned_bs) |buf| allocator.free(buf);
+    var owned_be: ?[]u16 = null;
+    defer if (owned_be) |buf| allocator.free(buf);
 
-    // Precompute non-zero frequency ranges per Mel bin (triangular filters are ~95% sparse).
-    const bin_start = try allocator.alloc(usize, n_mels);
-    defer allocator.free(bin_start);
-    const bin_end = try allocator.alloc(usize, n_mels);
-    defer allocator.free(bin_end);
-    for (0..n_mels) |m| {
-        const row = fb[m * n_freqs .. (m + 1) * n_freqs];
-        var s: usize = n_freqs;
-        var e: usize = 0;
-        for (row, 0..) |v, f| {
-            if (v > 0.0) {
-                if (s == n_freqs) s = f;
-                e = f + 1;
-            }
-        }
-        bin_start[m] = if (s < e) s else 0;
-        bin_end[m] = if (s < e) e else 0;
-    }
+    const view: CachedFilterbankView = switch (n_mels) {
+        128 => StaticMelCache(128).get(),
+        80 => StaticMelCache(80).get(),
+        else => blk: {
+            owned_fb = try allocator.alloc(f32, n_mels * n_freqs);
+            owned_bs = try allocator.alloc(u16, n_mels);
+            owned_be = try allocator.alloc(u16, n_mels);
+            fillMelFilterbank(owned_fb.?, n_mels, owned_bs.?, owned_be.?);
+            break :blk .{ .weights = owned_fb.?, .bin_start = owned_bs.?, .bin_end = owned_be.? };
+        },
+    };
+    const fb = view.weights;
+    const bin_start = view.bin_start;
+    const bin_end = view.bin_end;
 
     const out = try allocator.alloc(f32, n_mels * out_frames);
     errdefer allocator.free(out);

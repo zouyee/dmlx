@@ -1058,10 +1058,11 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
     const uint d0 = lane * (V4 * 4u);
 
     const device bfloat4 *qp = (const device bfloat4 *)(q_rot + ((size_t)s * (size_t)p.n_heads + (size_t)h) * (size_t)HD + d0);
-    const float4 q0 = float4(qp[0]) * p.attn_scale;
-    const float4 q1 = (V4 >= 2u) ? (float4(qp[1]) * p.attn_scale) : float4(0.0f);
-    const float4 q2 = (V4 == 4u) ? (float4(qp[2]) * p.attn_scale) : float4(0.0f);
-    const float4 q3 = (V4 == 4u) ? (float4(qp[3]) * p.attn_scale) : float4(0.0f);
+    const float sc_log2 = p.attn_scale * M_LOG2E_F;
+    const float4 q0 = float4(qp[0]) * sc_log2;
+    const float4 q1 = (V4 >= 2u) ? (float4(qp[1]) * sc_log2) : float4(0.0f);
+    const float4 q2 = (V4 == 4u) ? (float4(qp[2]) * sc_log2) : float4(0.0f);
+    const float4 q3 = (V4 == 4u) ? (float4(qp[3]) * sc_log2) : float4(0.0f);
 
     float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
     float m_i = -1e38f;
@@ -1091,8 +1092,8 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
             const float sc = simd_sum(dot_p) * ksc;
 
             const float m_new = max(m_i, sc);
-            const float alpha = exp(m_i - m_new);
-            const float pv = exp(sc - m_new);
+            const float alpha = fast::exp2(m_i - m_new);
+            const float pv = fast::exp2(sc - m_new);
             l_i = l_i * alpha + pv;
             m_i = m_new;
 
@@ -1137,8 +1138,8 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
             const float sc = simd_sum(dot_p);
 
             const float m_new = max(m_i, sc);
-            const float alpha = exp(m_i - m_new);
-            const float pv = exp(sc - m_new);
+            const float alpha = fast::exp2(m_i - m_new);
+            const float pv = fast::exp2(sc - m_new);
             l_i = l_i * alpha + pv;
             m_i = m_new;
 
@@ -1188,7 +1189,7 @@ kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl(
     #pragma unroll
     for (uint sp = 0u; sp < 8u; ++sp) {
         const float2 ml = part_ml[base_slot + sp];
-        const float wi = (ml.y > 0.0f) ? exp(ml.x - m_max) : 0.0f;
+        const float wi = (ml.y > 0.0f) ? fast::exp2(ml.x - m_max) : 0.0f;
         w[sp] = wi;
         l_tot += ml.y * wi;
     }
@@ -1214,11 +1215,6 @@ kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl(
 
 // Generic 4-pass MSB radix Top-K selector for Hadamard DC-Box / Super-Box scores.
 // Grid: (1, S, 1), TG: (256, 1, 1).
-static inline uint dmlx_kv_float_to_ord(float v) {
-    const uint u = as_type<uint>(v);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-
 kernel void dmlx_kv_topk_blocks(
     const device float *scores       [[buffer(0)]],
     device int *top_idx              [[buffer(1)]],
@@ -1227,87 +1223,8 @@ kernel void dmlx_kv_topk_blocks(
     uint tid                         [[thread_index_in_threadgroup]],
     uint2 tgid                       [[threadgroup_position_in_grid]])
 {
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5u;
-    const uint s = tgid.y;
-    const size_t base = (size_t)s * (size_t)n_eval;
-
-    threadgroup atomic_uint hist[256];
-    threadgroup uint sg_cnt[8], sg_off[8];
-    threadgroup uint tg_prefix, tg_rem, tg_written;
-
-    if (tid == 0u) { tg_prefix = 0u; tg_rem = k_out; tg_written = 0u; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int p = 0; p < 4; ++p) {
-        const uint shift = uint(24 - p * 8);
-        const uint mask = (p == 0) ? 0u : (0xFFFFFFFFu << (shift + 8u));
-        const uint pref = tg_prefix;
-        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint b = tid; b < n_eval; b += 256u) {
-            const uint k = dmlx_kv_float_to_ord(scores[base + b]);
-            if ((k & mask) == pref) {
-                atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint rev_bin = 255u - tid;
-        const uint cnt = atomic_load_explicit(&hist[rev_bin], memory_order_relaxed);
-        const uint sg_exc = simd_prefix_exclusive_sum(cnt);
-        const uint sg_sum = simd_sum(cnt);
-        if (lane == 0u) sg_cnt[sg] = sg_sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            const uint v = (lane < 8u) ? sg_cnt[lane] : 0u;
-            const uint off = simd_prefix_exclusive_sum(v);
-            if (lane < 8u) sg_off[lane] = off;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint above = sg_off[sg] + sg_exc;
-        const uint rem = tg_rem;
-        if (above < rem && above + cnt >= rem) {
-            tg_prefix = pref | (rev_bin << shift);
-            tg_rem = rem - above;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const uint thresh_key = tg_prefix;
-    const size_t out_base = (size_t)s * (size_t)k_out;
-    for (int pass = 0; pass < 2; ++pass) {
-        if (tg_written >= k_out) break;
-        for (uint chunk = 0u; chunk < n_eval; chunk += 256u) {
-            const uint base_pos = tg_written;
-            if (base_pos >= k_out) break;
-            const uint b = chunk + tid;
-            bool match = false;
-            if (b < n_eval) {
-                const uint k = dmlx_kv_float_to_ord(scores[base + b]);
-                match = (pass == 0) ? (k > thresh_key) : (k == thresh_key);
-            }
-            const uint m = match ? 1u : 0u;
-            const uint sg_rank = simd_prefix_exclusive_sum(m);
-            const uint sg_tot = simd_sum(m);
-            if (lane == 0u) sg_cnt[sg] = sg_tot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                const uint c = (lane < 8u) ? sg_cnt[lane] : 0u;
-                const uint pref = simd_prefix_exclusive_sum(c);
-                const uint tot = simd_sum(c);
-                if (lane < 8u) sg_off[lane] = pref;
-                if (lane == 0u) tg_written = base_pos + tot;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (match) {
-                const uint idx = base_pos + sg_off[sg] + sg_rank;
-                if (idx < k_out) top_idx[out_base + idx] = int(b);
-            }
-        }
-    }
+    threadgroup DmlxRadixTopkScratch sc;
+    dmlx_radix_topk_blocks_impl(scores, top_idx, n_eval, k_out, tid, tgid.y, sc);
 }
 
 // Expand Top-M Super-Box indices (row 0) into child physical block IDs [0..m_sup*64).

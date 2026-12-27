@@ -67,29 +67,7 @@ const NativeResizeMlp = struct {
     }
 };
 
-const NativeQ4 = struct {
-    w: Buf = .{},
-    scales: Buf = .{},
-    biases: Buf = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-
-    fn deinit(self: *NativeQ4, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.biases);
-    }
-
-    fn toView(self: *const NativeQ4) omni_nv.Qwen3OmniQ4View {
-        return .{
-            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
-            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
-            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
-            .k = self.k,
-            .n = self.n,
-        };
-    }
-};
+const NativeQ4 = nw.NativeQ4For(omni_nv.Qwen3OmniQ4View);
 
 const NativeTalkerLayer = struct {
     input_ln: Buf = .{},

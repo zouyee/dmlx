@@ -48,6 +48,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     // Initialize Server V2 fields.
     server_state.request_queue = engine.RequestQueue.init();
     server_state.embed_queue = engine.EmbedQueue.init();
+    server_state.embed_queue.wake_target = &server_state.request_queue;
     server_state.engine_running = std.atomic.Value(bool).init(true);
     server_state.active_requests = std.atomic.Value(u32).init(0);
     server_state.next_request_id = std.atomic.Value(u64).init(1);
@@ -135,7 +136,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     defer allocator.free(pending_embeds);
     for (pending_embeds) |er| {
         er.err = error.ServerShuttingDown;
-        er.done.store(true, .release);
+        er.markDone();
     }
 
     // Wait for in-flight requests to complete (up to 30 seconds).

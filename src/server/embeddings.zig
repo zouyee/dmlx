@@ -80,9 +80,7 @@ pub fn engineEmbedRunner(ctx_ptr: *anyopaque, allocator: std.mem.Allocator, ids:
     const state: *state_mod.ServerState = @ptrCast(@alignCast(ctx_ptr));
     var task = engine.EmbedTask{ .ids = ids, .allocator = allocator };
     state.embed_queue.push(&task);
-    while (!task.done.load(.acquire)) {
-        state.io.sleep(.fromMilliseconds(1), .awake) catch |err| std.log.debug("embeddings: ignored error: {}", .{err});
-    }
+    task.waitDone();
     if (task.err) |err| return err;
     return task.result.?;
 }
@@ -174,29 +172,29 @@ pub fn handleEmbeddingsRequest(
     // would overflow).
     var out = std.ArrayList(u8).empty;
     defer out.deinit(allocator);
+    const est_dim: usize = if (embeddings.items.len > 0) embeddings.items[0].len else 0;
+    try out.ensureTotalCapacity(allocator, 256 + embeddings.items.len * (64 + est_dim * 12));
     try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[");
+    var num_buf: [64]u8 = undefined;
     for (embeddings.items, 0..) |vec, i| {
         if (i != 0) try out.append(allocator, ',');
-        const head = try std.fmt.allocPrint(allocator, "{{\"object\":\"embedding\",\"index\":{d},\"embedding\":", .{i});
-        defer allocator.free(head);
+        const head = std.fmt.bufPrint(&num_buf, "{{\"object\":\"embedding\",\"index\":{d},\"embedding\":", .{i}) catch unreachable;
         try out.appendSlice(allocator, head);
         if (std.mem.eql(u8, encoding_format, "base64")) {
             // Little-endian f32 bytes, base64-encoded (host is LE arm64;
             // OpenAI's base64 format is LE f32 too).
             const bytes = std.mem.sliceAsBytes(vec);
             const enc = std.base64.standard.Encoder;
-            const b64 = try allocator.alloc(u8, enc.calcSize(bytes.len));
-            defer allocator.free(b64);
-            _ = enc.encode(b64, bytes);
+            const b64_len = enc.calcSize(bytes.len);
             try out.append(allocator, '"');
-            try out.appendSlice(allocator, b64);
+            const dst = try out.addManyAsSlice(allocator, b64_len);
+            _ = enc.encode(dst, bytes);
             try out.append(allocator, '"');
         } else {
             try out.append(allocator, '[');
             for (vec, 0..) |v, j| {
                 if (j != 0) try out.append(allocator, ',');
-                const num = try std.fmt.allocPrint(allocator, "{d}", .{v});
-                defer allocator.free(num);
+                const num = std.fmt.bufPrint(&num_buf, "{d}", .{v}) catch unreachable;
                 try out.appendSlice(allocator, num);
             }
             try out.append(allocator, ']');

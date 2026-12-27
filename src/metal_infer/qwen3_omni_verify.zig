@@ -424,21 +424,8 @@ fn asThinker(eng: ?*Qwen3OmniNativeEngine) ?*ThinkerImpl {
     return @ptrCast(@alignCast(eng orelse return null));
 }
 
-var omni_lib_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var omni_lib_dev: ?*anyopaque = null;
-var omni_lib_cached: ?*anyopaque = null;
-
 fn acquireOmniLibrary(dev: *anyopaque, tag: [*:0]const u8) ?*anyopaque {
-    _ = std.c.pthread_mutex_lock(&omni_lib_mu);
-    defer _ = std.c.pthread_mutex_unlock(&omni_lib_mu);
-    if (omni_lib_cached) |cached| {
-        if (omni_lib_dev == dev) return shim.retain(cached);
-    }
-    const compiled = shim.compileLibrary(dev, shaders.dmlx_shader_qwen3_omni_verify(), true, true, 0, 0, tag) orelse return null;
-    if (omni_lib_cached) |old| mtl.dmlx_mtl_release(old);
-    omni_lib_dev = dev;
-    omni_lib_cached = shim.retain(compiled);
-    return compiled;
+    return shim.compileLibrary(dev, shaders.dmlx_shader_qwen3_omni_verify(), true, true, 0, 0, tag);
 }
 
 pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) callconv(.c) ?*Qwen3OmniNativeEngine {
@@ -540,14 +527,14 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     }
 
     const vocab_u: usize = @intCast(desc.vocab_size);
-    eng.b_h = vc.allocShared(dev, OMNI_MAX_BATCH * 2048 * 2, &res);
-    eng.b_normed = vc.allocShared(dev, OMNI_MAX_BATCH * 2048 * 2, &res);
-    eng.b_qkv = vc.allocShared(dev, OMNI_MAX_BATCH * 5120 * 2, &res);
-    eng.b_q_rope = vc.allocShared(dev, OMNI_MAX_BATCH * 4096 * 2, &res);
-    eng.b_attn_out = vc.allocShared(dev, OMNI_MAX_BATCH * 4096 * 2, &res);
-    eng.b_top_idx = vc.allocShared(dev, OMNI_MAX_BATCH * 8 * @sizeOf(u32), &res);
-    eng.b_top_w = vc.allocShared(dev, OMNI_MAX_BATCH * 8 * @sizeOf(f32), &res);
-    eng.b_moe_mid = vc.allocShared(dev, OMNI_MAX_BATCH * 8 * 768 * 2, &res);
+    eng.b_h = vc.allocPrivate(dev, OMNI_MAX_BATCH * 2048 * 2, &res);
+    eng.b_normed = vc.allocPrivate(dev, OMNI_MAX_BATCH * 2048 * 2, &res);
+    eng.b_qkv = vc.allocPrivate(dev, OMNI_MAX_BATCH * 5120 * 2, &res);
+    eng.b_q_rope = vc.allocPrivate(dev, OMNI_MAX_BATCH * 4096 * 2, &res);
+    eng.b_attn_out = vc.allocPrivate(dev, OMNI_MAX_BATCH * 4096 * 2, &res);
+    eng.b_top_idx = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * @sizeOf(u32), &res);
+    eng.b_top_w = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * @sizeOf(f32), &res);
+    eng.b_moe_mid = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * 768 * 2, &res);
     eng.b_logits = vc.allocShared(dev, OMNI_MAX_BATCH * vocab_u * 2, &res);
     eng.b_batch_toks = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(u32), &res);
     eng.b_batch_pos = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(i32), &res);
@@ -1962,14 +1949,14 @@ pub export fn qwen3_omni_talker_native_create(desc_opt: ?*const Qwen3OmniTalkerD
 
     eng.b_h = vc.allocShared(dev, 1024 * 2, &res);
     eng.b_normed = vc.allocShared(dev, 1024 * 2, &res);
-    eng.b_qkv = vc.allocShared(dev, 2560 * 2, &res);
-    eng.b_q_rope = vc.allocShared(dev, 2048 * 2, &res);
-    eng.b_attn_out = vc.allocShared(dev, 2048 * 2, &res);
-    eng.b_top_idx = vc.allocShared(dev, 6 * @sizeOf(u32), &res);
-    eng.b_top_w = vc.allocShared(dev, 6 * @sizeOf(f32), &res);
-    eng.b_sh_gate = vc.allocShared(dev, @sizeOf(f32), &res);
-    eng.b_moe_mid = vc.allocShared(dev, 6 * 384 * 2, &res);
-    eng.b_sh_mid = vc.allocShared(dev, 768 * 2, &res);
+    eng.b_qkv = vc.allocPrivate(dev, 2560 * 2, &res);
+    eng.b_q_rope = vc.allocPrivate(dev, 2048 * 2, &res);
+    eng.b_attn_out = vc.allocPrivate(dev, 2048 * 2, &res);
+    eng.b_top_idx = vc.allocPrivate(dev, 6 * @sizeOf(u32), &res);
+    eng.b_top_w = vc.allocPrivate(dev, 6 * @sizeOf(f32), &res);
+    eng.b_sh_gate = vc.allocPrivate(dev, @sizeOf(f32), &res);
+    eng.b_moe_mid = vc.allocPrivate(dev, 6 * 384 * 2, &res);
+    eng.b_sh_mid = vc.allocPrivate(dev, 768 * 2, &res);
     eng.b_logits = vc.allocShared(dev, @as(usize, @intCast(desc.vocab_size)) * 2, &res);
 
     eng.rset = res.createSet(dev, queue, "qwen3_omni_talker");
@@ -2594,8 +2581,8 @@ pub export fn qwen3_omni_codepred_native_create(desc_opt: ?*const Qwen3OmniCodeP
         ml.gate_proj = quantizeCpBf16ToQ4(dev, ld.gate_proj.ptr, 3072, 1024, &res);
         ml.up_proj = quantizeCpBf16ToQ4(dev, ld.up_proj.ptr, 3072, 1024, &res);
         ml.down_proj = quantizeCpBf16ToQ4(dev, ld.down_proj.ptr, 1024, 3072, &res);
-        eng.kv_k[i] = vc.allocShared(dev, 8 * 32 * 128 * 2, &res);
-        eng.kv_v[i] = vc.allocShared(dev, 8 * 32 * 128 * 2, &res);
+        eng.kv_k[i] = vc.allocPrivate(dev, 8 * 32 * 128 * 2, &res);
+        eng.kv_v[i] = vc.allocPrivate(dev, 8 * 32 * 128 * 2, &res);
     }
 
     eng.final_norm = vc.wrapPtr(dev, desc.final_norm.ptr, desc.final_norm.nbytes, &res);
@@ -2611,14 +2598,14 @@ pub export fn qwen3_omni_codepred_native_create(desc_opt: ?*const Qwen3OmniCodeP
     eng.b_past = vc.allocShared(dev, 1024 * 2, &res);
     eng.b_h = vc.allocShared(dev, 1024 * 2, &res);
     eng.b_sum_embed = vc.allocShared(dev, 1024 * 2, &res);
-    eng.b_normed = vc.allocShared(dev, 1024 * 2, &res);
-    eng.b_q = vc.allocShared(dev, 2048 * 2, &res);
-    eng.b_k = vc.allocShared(dev, 1024 * 2, &res);
-    eng.b_v = vc.allocShared(dev, 1024 * 2, &res);
-    eng.b_q_rope = vc.allocShared(dev, 2048 * 2, &res);
-    eng.b_attn_out = vc.allocShared(dev, 2048 * 2, &res);
-    eng.b_mid = vc.allocShared(dev, 3072 * 2, &res);
-    eng.b_logits = vc.allocShared(dev, 2048 * 2, &res);
+    eng.b_normed = vc.allocPrivate(dev, 1024 * 2, &res);
+    eng.b_q = vc.allocPrivate(dev, 2048 * 2, &res);
+    eng.b_k = vc.allocPrivate(dev, 1024 * 2, &res);
+    eng.b_v = vc.allocPrivate(dev, 1024 * 2, &res);
+    eng.b_q_rope = vc.allocPrivate(dev, 2048 * 2, &res);
+    eng.b_attn_out = vc.allocPrivate(dev, 2048 * 2, &res);
+    eng.b_mid = vc.allocPrivate(dev, 3072 * 2, &res);
+    eng.b_logits = vc.allocPrivate(dev, 2048 * 2, &res);
     eng.b_out_codes = vc.allocShared(dev, 15 * @sizeOf(u32), &res);
 
     eng.rset = res.createSet(dev, queue, "qwen3_omni_codepred");

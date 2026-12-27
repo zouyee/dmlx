@@ -21,7 +21,7 @@ const weights_mod = @import("native_weights.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
-const df2_mod = @import("native_dflash2.zig");
+const df2_mod = @import("../common/native_dflash2.zig");
 const ds2_mod = @import("native_dspine2.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_spec = @import("../common/native_speculative.zig");
@@ -362,6 +362,71 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
+    fn initQwen4DFlash2(self: *Qwen4NativeRunner, drafter_dir: []const u8) !*Qwen4NativeDFlash2 {
+        // Parallel-dequantize backbone embed_tokens into 16 KiB-aligned unified memory
+        // so Metal wraps it zero-copy for GPU-side df2_gather_embed_bf16.
+        const vocab: usize = @intCast(self.weights.embed_tokens.n);
+        const h: usize = @intCast(self.weights.embed_tokens.k);
+        const page_elems = (vocab * h + 8191) & ~@as(usize, 8191);
+        const embed_bf16 = try self.allocator.alignedAlloc(u16, .fromByteUnits(16384), page_elems);
+        errdefer self.allocator.free(embed_bf16);
+        {
+            const n_workers: usize = 4;
+            const EmbedCtx = struct {
+                bw: *const Qwen4NativeWeights,
+                dst: []u16,
+                h: usize,
+                start: usize,
+                end: usize,
+                err: ?anyerror = null,
+                fn run(ctx: *@This()) void {
+                    var id_chunk: [256]u32 = undefined;
+                    var base: usize = ctx.start;
+                    while (base < ctx.end) : (base += id_chunk.len) {
+                        const cnt = @min(id_chunk.len, ctx.end - base);
+                        for (0..cnt) |i| id_chunk[i] = @intCast(base + i);
+                        ctx.bw.dequantizeEmbedRows(id_chunk[0..cnt], ctx.dst[base * ctx.h .. (base + cnt) * ctx.h]) catch |e| {
+                            ctx.err = e;
+                            return;
+                        };
+                    }
+                }
+            };
+            var ctxs: [n_workers]EmbedCtx = undefined;
+            var threads: [n_workers]?std.Thread = .{null} ** n_workers;
+            const stride = (vocab + n_workers - 1) / n_workers;
+            for (0..n_workers) |wi| {
+                const st_row = @min(wi * stride, vocab);
+                const en_row = @min(st_row + stride, vocab);
+                ctxs[wi] = .{ .bw = &self.weights, .dst = embed_bf16, .h = h, .start = st_row, .end = en_row };
+                if (wi > 0 and st_row < en_row) threads[wi] = std.Thread.spawn(.{}, EmbedCtx.run, .{&ctxs[wi]}) catch null;
+            }
+            EmbedCtx.run(&ctxs[0]);
+            for (1..n_workers) |wi| {
+                if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) EmbedCtx.run(&ctxs[wi]);
+            }
+            for (&ctxs) |*c| if (c.err) |e| return e;
+        }
+        const lm = self.weights.lmHead();
+        const df2 = try Qwen4NativeDFlash2.initWithTargetSpec(self.allocator, &self.rt, drafter_dir, .{
+            .vocab_size = @intCast(vocab),
+            .vocab_split = 148288,
+            .vocab_trail = 248000,
+            .subset_split = 98304,
+            .softcap_after = 0,
+            .embed_bf16 = .{ .ptr = embed_bf16.ptr, .nbytes = embed_bf16.len * 2 },
+            .lm_head = .{
+                .w = .{ .ptr = lm.w.constPtr(), .nbytes = lm.w.nbytes() },
+                .scales = .{ .ptr = lm.scales.constPtr(), .nbytes = lm.scales.nbytes() },
+                .biases = .{ .ptr = lm.biases.constPtr(), .nbytes = lm.biases.nbytes() },
+                .k = lm.k,
+                .n = lm.n,
+            },
+        });
+        df2.embed_bf16_owned = embed_bf16;
+        return df2;
+    }
+
     pub fn enableDFlash2(self: *Qwen4NativeRunner, drafter_dir: []const u8, max_draft: usize) !void {
         if (self.df2 != null or self.ds2 != null) return;
         if (ds2_mod.isDSpine2Dir(self.allocator, drafter_dir)) {
@@ -381,7 +446,7 @@ pub const Qwen4NativeRunner = struct {
             });
             return;
         }
-        const df2 = try Qwen4NativeDFlash2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
+        const df2 = try self.initQwen4DFlash2(drafter_dir);
         errdefer df2.deinit();
         try self.swapNativeEngine(df2.cfg.target_layer_ids[0..df2.cfg.target_layer_count], false);
         // Qwen4's S=8 MoE verify tile has low marginal per-row cost and switches between
@@ -484,10 +549,12 @@ pub const Qwen4NativeRunner = struct {
     }
 
     pub fn reset(self: *Qwen4NativeRunner) !void {
+        if (self.pending_reset) return;
+        const had_pending = self.pending_prefix_save;
         self.flushPendingPrefixSave();
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| d.sync();
-        if (self.active_tokens.items.len >= 32) {
+        if (!had_pending and self.active_tokens.items.len >= 32) {
             self.prefix_store.save(
                 self.active_tokens.items,
                 &self.states,
@@ -614,6 +681,7 @@ pub const Qwen4NativeRunner = struct {
     ) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         self.flushPendingPrefixSave();
+        if (self.df2) |df2| df2.sync();
         const h: usize = @intCast(self.weights.cfg.hidden_size);
         const vocab = self.vocabSize();
         if (out_logits_f32) |dst| {
@@ -1010,18 +1078,8 @@ pub const Qwen4NativeRunner = struct {
                 has_reject_rows = true;
             }
         } else {
-            const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse {
-                const one = [_]u32{anchor_tok};
-                if (sample_params) |p| {
-                    const logits = try self.allocator.alloc(f32, self.vocabSize());
-                    defer self.allocator.free(logits);
-                    _ = try self.forwardTokens(&one, logits);
-                    out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
-                } else {
-                    out_tokens[0] = try self.forwardTokens(&one, null);
-                }
-                return 1;
-            };
+            const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse
+                return native_spec.plainStepFallback(self, self.vocabSize(), anchor_tok, sample_params, out_tokens);
             // Always fill the full 8-row sg8 verify tile (1 anchor + 7 draft nodes):
             // fixed dense/HC/GDN/FullAttn/LM-head + DFlash2 overhead (~17ms) makes shrinking
             // to S=6..7 save <8% while losing up to 29% of draft tree budget.
@@ -1059,16 +1117,7 @@ pub const Qwen4NativeRunner = struct {
         }
 
         if (n_draft == 0) {
-            const one = [_]u32{anchor_tok};
-            if (sample_params) |p| {
-                const logits = try self.allocator.alloc(f32, self.vocabSize());
-                defer self.allocator.free(logits);
-                _ = try self.forwardTokens(&one, logits);
-                out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
-            } else {
-                out_tokens[0] = try self.forwardTokens(&one, null);
-            }
-            return 1;
+            return native_spec.plainStepFallback(self, self.vocabSize(), anchor_tok, sample_params, out_tokens);
         }
 
         // Verify tree: [anchor, draft_0, ..., draft_{n_draft-1}], total L <= 32

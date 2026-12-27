@@ -188,6 +188,61 @@ pub fn supportsMetal4() bool {
     return c_api.dmlx_mtl_supports_metal4() != 0;
 }
 
+const LIB_CACHE_CAP: usize = 64;
+
+const LibCacheEntry = struct {
+    dev: ?*anyopaque = null,
+    hash: u64 = 0,
+    total_len: usize = 0,
+    flags: u8 = 0,
+    lang_major: u32 = 0,
+    lang_minor: u32 = 0,
+    lib: ?*anyopaque = null,
+};
+
+var lib_cache_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var lib_cache: [LIB_CACHE_CAP]LibCacheEntry = .{LibCacheEntry{}} ** LIB_CACHE_CAP;
+var lib_cache_next: usize = 0;
+
+fn libCacheLookup(dev: *anyopaque, hash: u64, total_len: usize, flags: u8, lang_major: u32, lang_minor: u32) ?*anyopaque {
+    _ = std.c.pthread_mutex_lock(&lib_cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&lib_cache_mu);
+    for (lib_cache) |entry| {
+        if (entry.lib != null and entry.dev == dev and entry.hash == hash and
+            entry.total_len == total_len and entry.flags == flags and
+            entry.lang_major == lang_major and entry.lang_minor == lang_minor)
+        {
+            return retain(entry.lib);
+        }
+    }
+    return null;
+}
+
+fn libCacheStore(dev: *anyopaque, hash: u64, total_len: usize, flags: u8, lang_major: u32, lang_minor: u32, lib: *anyopaque) void {
+    _ = std.c.pthread_mutex_lock(&lib_cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&lib_cache_mu);
+    for (lib_cache) |entry| {
+        if (entry.lib != null and entry.dev == dev and entry.hash == hash and
+            entry.total_len == total_len and entry.flags == flags and
+            entry.lang_major == lang_major and entry.lang_minor == lang_minor)
+        {
+            return;
+        }
+    }
+    const slot = lib_cache_next;
+    lib_cache_next = (lib_cache_next + 1) % LIB_CACHE_CAP;
+    if (lib_cache[slot].lib) |old| c_api.dmlx_mtl_release(old);
+    lib_cache[slot] = .{
+        .dev = dev,
+        .hash = hash,
+        .total_len = total_len,
+        .flags = flags,
+        .lang_major = lang_major,
+        .lang_minor = lang_minor,
+        .lib = retain(lib),
+    };
+}
+
 pub fn compileLibrary(
     dev: *anyopaque,
     src: [*:0]const u8,
@@ -197,7 +252,11 @@ pub fn compileLibrary(
     lang_minor: u32,
     tag: [*:0]const u8,
 ) ?*anyopaque {
-    return c_api.dmlx_mtl_compile_library(
+    const slice = std.mem.span(src);
+    const hash = std.hash.Wyhash.hash(0, slice);
+    const flags: u8 = (@as(u8, @intFromBool(include_common))) | (@as(u8, @intFromBool(fast_math)) << 1);
+    if (libCacheLookup(dev, hash, slice.len, flags, lang_major, lang_minor)) |cached| return cached;
+    const lib = c_api.dmlx_mtl_compile_library(
         dev,
         src,
         if (include_common) 1 else 0,
@@ -205,7 +264,9 @@ pub fn compileLibrary(
         lang_major,
         lang_minor,
         tag,
-    );
+    ) orelse return null;
+    libCacheStore(dev, hash, slice.len, flags, lang_major, lang_minor, lib);
+    return lib;
 }
 
 pub fn makePso(dev: *anyopaque, lib: *anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque {
@@ -235,7 +296,18 @@ pub fn compileLibraryMulti(
     lang_minor: u32,
     tag: [*:0]const u8,
 ) ?*anyopaque {
-    return c_api.dmlx_mtl_compile_library_multi(
+    var hasher = std.hash.Wyhash.init(0);
+    var total_len: usize = 0;
+    for (srcs) |s| {
+        const slice = std.mem.span(s);
+        hasher.update(slice);
+        hasher.update(&[_]u8{0xff});
+        total_len += slice.len + 1;
+    }
+    const hash = hasher.final();
+    const flags: u8 = (@as(u8, @intFromBool(fast_math)) << 1) | 4;
+    if (libCacheLookup(dev, hash, total_len, flags, lang_major, lang_minor)) |cached| return cached;
+    const lib = c_api.dmlx_mtl_compile_library_multi(
         dev,
         srcs.ptr,
         @intCast(srcs.len),
@@ -243,7 +315,9 @@ pub fn compileLibraryMulti(
         lang_major,
         lang_minor,
         tag,
-    );
+    ) orelse return null;
+    libCacheStore(dev, hash, total_len, flags, lang_major, lang_minor, lib);
+    return lib;
 }
 
 /// Pure-Zig compute encoder state cache avoiding redundant FFI calls for

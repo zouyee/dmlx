@@ -13,7 +13,7 @@ const st_mod = @import("../../native_loader/safetensors.zig");
 const ink2_nv = @import("../../metal_infer/inkling2_verify.zig");
 const ink2_loader = @import("loader.zig");
 const runtime_config = @import("../../runtime_config.zig");
-const native_df2 = @import("../qwen4/native_dflash2.zig");
+const native_df2 = @import("../common/native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const draft_tree = @import("../common/draft_tree.zig");
 const nw = @import("../common/native_weights.zig");
@@ -103,29 +103,7 @@ const Ink2PrefixSlot = struct {
     }
 };
 
-const NativeQ4 = struct {
-    w: Buf = .{},
-    scales: Buf = .{},
-    biases: Buf = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-
-    fn deinit(self: *NativeQ4, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.biases);
-    }
-
-    fn toView(self: *const NativeQ4) ink2_nv.Ink2Q4View {
-        return .{
-            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
-            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
-            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
-            .k = self.k,
-            .n = self.n,
-        };
-    }
-};
+const NativeQ4 = nw.NativeQ4For(ink2_nv.Ink2Q4View);
 
 const NativeExperts = struct {
     w: Buf = .{},
@@ -1112,17 +1090,7 @@ pub const Inkling2NativeRunner = struct {
         return &self.prefix_slots.slots[hit_idx].?;
     }
 
-    fn argmaxF32(logits: []const f32) u32 {
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        for (logits, 0..) |val, idx| {
-            if (val > best_val) {
-                best_val = val;
-                best_id = @intCast(idx);
-            }
-        }
-        return best_id;
-    }
+    const argmaxF32 = nw.argmaxF32;
 
     pub fn forwardTokensWithVision(
         self: *Inkling2NativeRunner,
@@ -1131,6 +1099,7 @@ pub const Inkling2NativeRunner = struct {
         vision_f32: []const f32,
         out_logits_f32: ?[]f32,
     ) !u32 {
+        if (self.df2) |df2| df2.sync();
         if (tokens.len == 0) return error.EmptyTokens;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         if (out_logits_f32) |dst| {
@@ -1340,18 +1309,8 @@ pub const Inkling2NativeRunner = struct {
         if (used_bypass) {
             if (self.df2) |df2| df2.sync();
         } else {
-            const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse {
-                const one = [_]u32{anchor_tok};
-                if (sample_params) |p| {
-                    const logits = try self.allocator.alloc(f32, self.cfg.unpadded_vocab_size);
-                    defer self.allocator.free(logits);
-                    _ = try self.forwardTokens(&one, logits);
-                    out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
-                } else {
-                    out_tokens[0] = try self.forwardTokens(&one, null);
-                }
-                return 1;
-            };
+            const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse
+                return native_spec.plainStepFallback(self, self.cfg.unpadded_vocab_size, anchor_tok, sample_params, out_tokens);
             const round_nodes: usize = self.flags.df2_tree_nodes;
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
             var chain_buf: [15]u32 = undefined;
@@ -1387,16 +1346,7 @@ pub const Inkling2NativeRunner = struct {
         const t1 = if (prof) std.c.mach_absolute_time() else 0;
 
         if (n_draft == 0) {
-            const one = [_]u32{anchor_tok};
-            if (sample_params) |p| {
-                const logits = try self.allocator.alloc(f32, self.cfg.unpadded_vocab_size);
-                defer self.allocator.free(logits);
-                _ = try self.forwardTokens(&one, logits);
-                out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
-            } else {
-                out_tokens[0] = try self.forwardTokens(&one, null);
-            }
-            return 1;
+            return native_spec.plainStepFallback(self, self.cfg.unpadded_vocab_size, anchor_tok, sample_params, out_tokens);
         }
 
         const L: usize = @min(1 + n_draft, @min(@as(usize, 16), out_tokens.len));

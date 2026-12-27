@@ -46,114 +46,32 @@ fn inkling2Loader(
     return inkling2_adapter.load(allocator, model_path, io);
 }
 
-const resolveDrafterDir = spec_common.resolveDrafterDir;
-
-fn qwen4Loader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    io: std.Io,
-) anyerror!ModelVTable {
-    return qwen4_adapter.load(allocator, config_json, model_path, io);
-}
-
-fn qwen3OmniLoader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    io: std.Io,
-) anyerror!ModelVTable {
-    return qwen3_omni_adapter.load(allocator, config_json, model_path, io);
-}
-
-fn museGlimmerLoader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    io: std.Io,
-) anyerror!ModelVTable {
-    return muse_glimmer_adapter.load(allocator, config_json, model_path, io);
-}
-
-fn gemma4Loader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    io: std.Io,
-) anyerror!ModelVTable {
-    return gemma4_adapter.load(allocator, config_json, model_path, io);
-}
-
-fn deepseekV4Loader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    io: std.Io,
-) anyerror!ModelVTable {
-    return deepseek_v4_adapter.load(allocator, config_json, model_path, io);
-}
-
-fn genericGraphLoader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    io: std.Io,
-) anyerror!ModelVTable {
-    return generic_adapter.load(allocator, config_json, model_path, io);
-}
-
-// ============================================================
-// Compile-time architecture → loader registry
-// ============================================================
-
 pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
-    .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
-    .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
-    .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
+    .{ "Qwen3_5ForConditionalGeneration", qwen38_adapter.load },
+    .{ "Qwen4MoeForConditionalGeneration", qwen4_adapter.load },
+    .{ "Qwen3OmniMoeForConditionalGeneration", qwen3_omni_adapter.load },
     .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
-    .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
-    .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
-    .{ "Gemma4ForConditionalGeneration", gemma4Loader },
-    .{ "Gemma4ForCausalLM", gemma4Loader },
-    .{ "DeepseekV4ForCausalLM", deepseekV4Loader },
-    .{ "LlamaForCausalLM", genericGraphLoader },
-    .{ "MistralForCausalLM", genericGraphLoader },
-    .{ "MixtralForCausalLM", genericGraphLoader },
-    .{ "Qwen2ForCausalLM", genericGraphLoader },
-    .{ "Qwen2MoeForCausalLM", genericGraphLoader },
-    .{ "Qwen3ForCausalLM", genericGraphLoader },
-    .{ "Qwen3MoeForCausalLM", genericGraphLoader },
-    .{ "OlmoeForCausalLM", genericGraphLoader },
-    .{ "Gemma2ForCausalLM", genericGraphLoader },
-    .{ "Gemma3ForCausalLM", genericGraphLoader },
-    .{ "Gemma3ForConditionalGeneration", genericGraphLoader },
-    .{ "GenericGguf", genericGraphLoader },
+    .{ "MuseGlimmerForConditionalGeneration", muse_glimmer_adapter.load },
+    .{ "MuseGlimmerForCausalLM", muse_glimmer_adapter.load },
+    .{ "Gemma4ForConditionalGeneration", gemma4_adapter.load },
+    .{ "Gemma4ForCausalLM", gemma4_adapter.load },
+    .{ "DeepseekV4ForCausalLM", deepseek_v4_adapter.load },
+    .{ "LlamaForCausalLM", generic_adapter.load },
+    .{ "MistralForCausalLM", generic_adapter.load },
+    .{ "MixtralForCausalLM", generic_adapter.load },
+    .{ "Qwen2ForCausalLM", generic_adapter.load },
+    .{ "Qwen2MoeForCausalLM", generic_adapter.load },
+    .{ "Qwen3ForCausalLM", generic_adapter.load },
+    .{ "Qwen3MoeForCausalLM", generic_adapter.load },
+    .{ "OlmoeForCausalLM", generic_adapter.load },
+    .{ "Gemma2ForCausalLM", generic_adapter.load },
+    .{ "Gemma3ForCausalLM", generic_adapter.load },
+    .{ "Gemma3ForConditionalGeneration", generic_adapter.load },
+    .{ "GenericGguf", generic_adapter.load },
 });
 
-/// All architecture names known to the registry.
-pub const supported_architectures = [_][]const u8{
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen4MoeForConditionalGeneration",
-    "Qwen3OmniMoeForConditionalGeneration",
-    "Inkling2LoopForConditionalGeneration",
-    "MuseGlimmerForConditionalGeneration",
-    "MuseGlimmerForCausalLM",
-    "Gemma4ForConditionalGeneration",
-    "Gemma4ForCausalLM",
-    "DeepseekV4ForCausalLM",
-    "LlamaForCausalLM",
-    "MistralForCausalLM",
-    "MixtralForCausalLM",
-    "Qwen2ForCausalLM",
-    "Qwen2MoeForCausalLM",
-    "Qwen3ForCausalLM",
-    "Qwen3MoeForCausalLM",
-    "OlmoeForCausalLM",
-    "Gemma2ForCausalLM",
-    "Gemma3ForCausalLM",
-    "Gemma3ForConditionalGeneration",
-    "GenericGguf",
-};
+/// All architecture names known to the registry (single source of truth).
+pub const supported_architectures = model_registry.keys();
 
 // ============================================================
 // Public lookup helper
@@ -187,19 +105,6 @@ pub fn getLoader(arch_name: []const u8) RegistryError!ModelLoader {
         return RegistryError.UnsupportedArchitecture;
     };
 }
-
-fn qwen38Loader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    io: std.Io,
-) anyerror!ModelVTable {
-    return qwen38_adapter.load(allocator, config_json, model_path, io);
-}
-
-// ============================================================
-// Tests
-// ============================================================
 
 test "DFlash2 vocab tiers fall back from 48K to 148K to full" {
     const select = spec_common.selectVocabSplit;

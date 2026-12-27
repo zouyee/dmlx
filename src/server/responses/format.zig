@@ -85,11 +85,11 @@ pub fn formatResponseJson(
     defer escaped_model.deinit(allocator);
     try jsonEscapeInto(&escaped_model, allocator, model);
 
-    const incomplete = if (st.incomplete_reason) |r|
-        try std.fmt.allocPrint(allocator, "{{\"reason\":\"{s}\"}}", .{r})
+    var inc_buf: [64]u8 = undefined;
+    const incomplete: []const u8 = if (st.incomplete_reason) |r|
+        std.fmt.bufPrint(&inc_buf, "{{\"reason\":\"{s}\"}}", .{r}) catch "null"
     else
-        try allocator.dupe(u8, "null");
-    defer allocator.free(incomplete);
+        "null";
 
     return std.fmt.allocPrint(allocator,
         \\{{"id":"{s}","object":"response","created_at":{d},"status":"{s}","model":"{s}","output":{s},"usage":{{"input_tokens":{d},"input_tokens_details":{{"cached_tokens":{d}}},"output_tokens":{d},"total_tokens":{d}}},"error":null,"incomplete_details":{s}}}
@@ -314,13 +314,28 @@ pub fn createdPayload(allocator: std.mem.Allocator, resp_id: []const u8, created
     , .{ resp_id, created_at, escaped_model });
 }
 
+pub fn formatTextDeltaInto(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    resp_id: []const u8,
+    msg_id: []const u8,
+    delta: []const u8,
+) !void {
+    out.clearRetainingCapacity();
+    try out.appendSlice(allocator, "{\"type\":\"response.output_text.delta\",\"response_id\":\"");
+    try out.appendSlice(allocator, resp_id);
+    try out.appendSlice(allocator, "\",\"item_id\":\"");
+    try out.appendSlice(allocator, msg_id);
+    try out.appendSlice(allocator, "\",\"output_index\":0,\"content_index\":0,\"delta\":\"");
+    try jsonEscapeInto(out, allocator, delta);
+    try out.appendSlice(allocator, "\"}");
+}
+
 pub fn textDeltaPayload(allocator: std.mem.Allocator, resp_id: []const u8, msg_id: []const u8, delta: []const u8) ![]u8 {
-    var escaped_delta = std.ArrayList(u8).empty;
-    defer escaped_delta.deinit(allocator);
-    try jsonEscapeInto(&escaped_delta, allocator, delta);
-    return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.output_text.delta","response_id":"{s}","item_id":"{s}","output_index":0,"content_index":0,"delta":"{s}"}}
-    , .{ resp_id, msg_id, escaped_delta.items });
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try formatTextDeltaInto(&out, allocator, resp_id, msg_id, delta);
+    return out.toOwnedSlice(allocator);
 }
 
 pub fn textDonePayload(allocator: std.mem.Allocator, resp_id: []const u8, msg_id: []const u8, text: []const u8) ![]u8 {

@@ -543,28 +543,29 @@ kernel void muse_bf16_mma_sg4(
     }
 }
 
-// Fast 16-nibble (uint2) Q4 dot product within a single 64-elem group:
-// 1x scale/bias load per 16 weights + branchless half2 0x64006400u dequant.
+// Branchless half2 0x64006400u nibble dequant (exact integers 0..15) for 8 nibbles -> dot with (xa, xb).
+static inline float muse_q4_dot8_raw(uint w, float4 xa, float4 xb) {
+    const half2 h0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const float2 s = fma(float2(h0), float2(xa.x, xb.x),
+                     fma(float2(h1), float2(xa.y, xb.y),
+                     fma(float2(h2), float2(xa.z, xb.z), float2(h3) * float2(xa.w, xb.w))));
+    return s.x + s.y;
+}
+
+// Fast 16-nibble (uint2) Q4 dot product within a single 64-elem group.
 static inline float muse_q4_dot16(
     const uint2 w2,
     device const bfloat4 *x4,
     const float sc,
     const float bi
 ) {
-    const float4 x0 = float4(x4[0]);
-    const float4 x1 = float4(x4[1]);
-    const float4 x2 = float4(x4[2]);
-    const float4 x3 = float4(x4[3]);
-    const uint w0 = w2.x;
-    const uint w1 = w2.y;
-    const float4 q0 = float4(float(w0 & 0xFu), float((w0 >> 4) & 0xFu), float((w0 >> 8) & 0xFu), float((w0 >> 12) & 0xFu));
-    const float4 q1 = float4(float((w0 >> 16) & 0xFu), float((w0 >> 20) & 0xFu), float((w0 >> 24) & 0xFu), float((w0 >> 28) & 0xFu));
-    const float4 q2 = float4(float(w1 & 0xFu), float((w1 >> 4) & 0xFu), float((w1 >> 8) & 0xFu), float((w1 >> 12) & 0xFu));
-    const float4 q3 = float4(float((w1 >> 16) & 0xFu), float((w1 >> 20) & 0xFu), float((w1 >> 24) & 0xFu), float((w1 >> 28) & 0xFu));
-    const float dp = dot(x0, q0) + dot(x1, q1) + dot(x2, q2) + dot(x3, q3);
+    const float4 x0 = float4(x4[0]), x1 = float4(x4[1]), x2 = float4(x4[2]), x3 = float4(x4[3]);
+    const float dp = muse_q4_dot8_raw(w2.x, x0, x1) + muse_q4_dot8_raw(w2.y, x2, x3);
     const float4 xs = x0 + x1 + x2 + x3;
-    const float xsum = xs.x + xs.y + xs.z + xs.w;
-    return dp * sc + xsum * bi;
+    return dp * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
 }
 
 // ---------------------------------------------------------------------------
@@ -958,19 +959,11 @@ kernel void muse_q4_gate_up_swiglu_gemv(
             const float xsum = xs.x + xs.y + xs.z + xs.w;
 
             const uint2 wg2 = wgr2[pk2];
-            const float dpg =
-                dot(x0, float4(float(wg2.x & 0xFu), float((wg2.x >> 4) & 0xFu), float((wg2.x >> 8) & 0xFu), float((wg2.x >> 12) & 0xFu))) +
-                dot(x1, float4(float((wg2.x >> 16) & 0xFu), float((wg2.x >> 20) & 0xFu), float((wg2.x >> 24) & 0xFu), float((wg2.x >> 28) & 0xFu))) +
-                dot(x2, float4(float(wg2.y & 0xFu), float((wg2.y >> 4) & 0xFu), float((wg2.y >> 8) & 0xFu), float((wg2.y >> 12) & 0xFu))) +
-                dot(x3, float4(float((wg2.y >> 16) & 0xFu), float((wg2.y >> 20) & 0xFu), float((wg2.y >> 24) & 0xFu), float((wg2.y >> 28) & 0xFu)));
+            const float dpg = muse_q4_dot8_raw(wg2.x, x0, x1) + muse_q4_dot8_raw(wg2.y, x2, x3);
             acc_g += dpg * float(sgr[g]) + xsum * float(bgr[g]);
 
             const uint2 wu2 = wur2[pk2];
-            const float dpu =
-                dot(x0, float4(float(wu2.x & 0xFu), float((wu2.x >> 4) & 0xFu), float((wu2.x >> 8) & 0xFu), float((wu2.x >> 12) & 0xFu))) +
-                dot(x1, float4(float((wu2.x >> 16) & 0xFu), float((wu2.x >> 20) & 0xFu), float((wu2.x >> 24) & 0xFu), float((wu2.x >> 28) & 0xFu))) +
-                dot(x2, float4(float(wu2.y & 0xFu), float((wu2.y >> 4) & 0xFu), float((wu2.y >> 8) & 0xFu), float((wu2.y >> 12) & 0xFu))) +
-                dot(x3, float4(float((wu2.y >> 16) & 0xFu), float((wu2.y >> 20) & 0xFu), float((wu2.y >> 24) & 0xFu), float((wu2.y >> 28) & 0xFu)));
+            const float dpu = muse_q4_dot8_raw(wu2.x, x0, x1) + muse_q4_dot8_raw(wu2.y, x2, x3);
             acc_u += dpu * float(sur[g]) + xsum * float(bur[g]);
         }
     } else {
@@ -1018,67 +1011,10 @@ kernel void muse_q4_mma_sg4(
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint tid                     [[thread_index_in_threadgroup]])
 {
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const uint fm = dmlx_mma_fm(lane);
-    const uint fn_ = dmlx_mma_fn(lane);
-
-    const int col = int(tgid.x * 8u + fm);
-    const int col_safe = min(col, N - 1);
-    const int row0 = int(tgid.y * 8u + fn_);
-    const int row1 = row0 + 1;
-    const int r0_safe = min(row0, T - 1);
-    const int r1_safe = min(row1, T - 1);
-
-    const size_t kx = (size_t)(fm * 4u);
-    device const bfloat *x0 = x + (size_t)r0_safe * (size_t)K + kx;
-    device const bfloat *x1 = x + (size_t)r1_safe * (size_t)K + kx;
-    const int groups_k = K >> 6;
-    device const uchar *w_row = w_bytes + (size_t)col_safe * (size_t)(K >> 1);
-    device const bfloat *s_row = scales + (size_t)col_safe * (size_t)groups_k;
-    device const bfloat *b_row = biases + (size_t)col_safe * (size_t)groups_k;
-
-    float2 out_v = float2(0.0f);
-    for (int g = int(sg); g < groups_k; g += 4) {
-        simdgroup_matrix<float, 8, 8> acc = simdgroup_matrix<float, 8, 8>(0.0f);
-        float2 xsum = float2(0.0f);
-        device const uchar *wb = w_row + (size_t)g * 32u;
-        #pragma unroll
-        for (int qd = 0; qd < 2; ++qd) {
-            const size_t kq = (size_t)g * 64u + (size_t)qd * 32u;
-            const bfloat4 va = *((device const bfloat4 *)(x0 + kq));
-            const bfloat4 vb = *((device const bfloat4 *)(x1 + kq));
-            xsum += float2(
-                float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
-                float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
-            const uint wd = ((device const uint *)(wb + (size_t)qd * 16u))[fn_ >> 1u];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint pr = ((wd >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
-                simdgroup_matrix<bfloat, 8, 8> ma, mb;
-                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
-                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
-                mb.thread_elements()[0] = va[j];
-                mb.thread_elements()[1] = vb[j];
-                simdgroup_multiply_accumulate(acc, ma, mb, acc);
-            }
-        }
-        xsum += float2(simd_shuffle_xor(xsum.x, 2), simd_shuffle_xor(xsum.y, 2));
-        xsum += float2(simd_shuffle_xor(xsum.x, 4), simd_shuffle_xor(xsum.y, 4));
-        xsum += float2(simd_shuffle_xor(xsum.x, 16), simd_shuffle_xor(xsum.y, 16));
-        const float s = float(s_row[g]);
-        const float b = float(b_row[g]);
-        out_v += s * float2(acc.thread_elements()[0], acc.thread_elements()[1]) + (b - 128.0f * s) * xsum;
-    }
-
     threadgroup float2 part[4 * 32];
-    part[sg * 32u + lane] = out_v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && col < N) {
-        float2 tot = part[lane] + part[32u + lane] + part[64u + lane] + part[96u + lane];
-        if (row0 < T) out[(size_t)row0 * (size_t)N + (size_t)col] = tot.x;
-        if (row1 < T) out[(size_t)row1 * (size_t)N + (size_t)col] = tot.y;
-    }
+    dmlx_q4_bf16_qmm_tile_impl<1, 1, 4, bfloat, float, true>(
+        x, w_bytes, scales, biases, out, uint(T), uint(K), uint(N),
+        tgid.y * 8u, (long)tgid.x * 8, tid, part);
 }
 
 // Wide uint4 (128-bit) Q4 g64 MMA verify kernels delegating to metal_common.metal.

@@ -119,58 +119,22 @@ pub fn loadAll(
     const a = arena.allocator();
     errdefer arena.deinit();
 
-    var w: EngineWeights = undefined;
-    // Initialize all nullable/slice fields to empty/null
-    w.attn = [_]?AttnWeightPtrs{null} ** 64;
-    w.tid2eid = [_]?[]const i64{null} ** 64;
-    w.gate_biases = [_]?[]const f32{null} ** 64;
-    w.input_norms = [_][]const f32{&.{}} ** 64;
-    w.attn_norms = [_][]const f32{&.{}} ** 64;
-    w.gate_projs = [_][]const f32{&.{}} ** 64;
-    const empty_qw = QuantWeightPtrs{
-        .packed_ptr = &.{},
-        .scales = &.{},
-        .biases = &.{},
-        .out_dim = 0,
-        .in_dim = 0,
-        .group_size = 64,
+    var w: EngineWeights = .{
+        .embed = &.{},
+        .lm_head = &.{},
+        .final_norm = &.{},
+        .n_layers = cfg.num_hidden_layers,
     };
-    w.shared_gate = [_]QuantWeightPtrs{empty_qw} ** 64;
-    w.shared_up = [_]QuantWeightPtrs{empty_qw} ** 64;
-    w.shared_down = [_]QuantWeightPtrs{empty_qw} ** 64;
-    w.attn_hc_fn = [_][]const f32{&.{}} ** 64;
-    w.attn_hc_base = [_][]const f32{&.{}} ** 64;
-    w.attn_hc_scale = [_][]const f32{&.{}} ** 64;
-    w.ffn_hc_fn = [_][]const f32{&.{}} ** 64;
-    w.ffn_hc_base = [_][]const f32{&.{}} ** 64;
-    w.ffn_hc_scale = [_][]const f32{&.{}} ** 64;
-    w.n_layers = cfg.num_hidden_layers;
-    // Compressor/Indexer init (T2C.1)
-    w.compress_ratio = [_]u32{0} ** 64;
-    w.comp_wkv = [_]?QuantWeightPtrs{null} ** 64;
-    w.comp_wgate = [_]?QuantWeightPtrs{null} ** 64;
-    w.comp_ape = [_][]const f32{&.{}} ** 64;
-    w.comp_norm = [_][]const f32{&.{}} ** 64;
-    w.idx_wq_b = [_]?QuantWeightPtrs{null} ** 64;
-    w.idx_weights_proj = [_]?QuantWeightPtrs{null} ** 64;
-    w.idx_comp_wkv = [_]?QuantWeightPtrs{null} ** 64;
-    w.idx_comp_wgate = [_]?QuantWeightPtrs{null} ** 64;
-    w.idx_comp_ape = [_][]const f32{&.{}} ** 64;
-    w.idx_comp_norm = [_][]const f32{&.{}} ** 64;
 
-    // =========================================================================
-    // Embed tokens: keep native packed affine 4-bit (row dequant on read,
-    // bit-exact by construction). Dense f32 (2.1GB) only as fallback.
-    // =========================================================================
     const empty_q = QuantWeightPtrs{ .packed_ptr = &[_]u32{}, .scales = &[_]f32{}, .biases = &[_]f32{}, .out_dim = 0, .in_dim = 0, .group_size = 64 };
     const want_dense_head = std.c.getenv("DMLX_DENSE_HEAD") != null;
     w.embed_q = loadQuantWeight(a, idx, "model.embed_tokens", 64) catch empty_q;
     w.lm_head_q = loadQuantWeight(a, idx, "lm_head", 64) catch empty_q;
     const need_dense = want_dense_head or w.embed_q.packed_ptr.len == 0 or w.lm_head_q.packed_ptr.len == 0;
     if (need_dense) {
-        const embed_f32 = try dequantAffineF32(a, idx, "model.embed_tokens", cfg.vocab_size, cfg.hidden_size, 64);
+        const embed_f32 = try dequantAffineF32(a, allocator, idx, "model.embed_tokens", cfg.vocab_size, cfg.hidden_size, 64);
         w.embed = embed_f32;
-        const lm_head_f32 = try dequantAffineF32(a, idx, "lm_head", cfg.vocab_size, cfg.hidden_size, 64);
+        const lm_head_f32 = try dequantAffineF32(a, allocator, idx, "lm_head", cfg.vocab_size, cfg.hidden_size, 64);
         w.lm_head = lm_head_f32;
     } else {
         w.embed = &[_]f32{};
@@ -246,7 +210,7 @@ pub fn loadAll(
             // Shape: [8192, 512] U32 = 8 groups × (N_HEADS/O_GROUPS) × HEAD_DIM × (in_dim/8)
             // in_dim = 4096, out_dim = 8192 (= O_GROUPS * O_LORA_RANK = 8 * 1024)
             // After dequant: [8192, 4096] F32
-            ap.wo_a_dense = try dequantAffineF32(a, idx, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 8192, 4096, 64);
+            ap.wo_a_dense = try dequantAffineF32(a, allocator, idx, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 8192, 4096, 64);
         } else {
             ap.wo_a_dense = &[_]f32{};
         }
@@ -378,6 +342,7 @@ fn loadQuantWeight(
 /// Formula: w[row, col] = scales[row, col/gs] * nibble[row, col] + biases[row, col/gs]
 fn dequantAffineF32(
     a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     idx: *const TensorIndex,
     base_name: []const u8,
     out_dim: u32,
@@ -387,21 +352,21 @@ fn dequantAffineF32(
     var buf: [512]u8 = undefined;
 
     const weight_name = try std.fmt.bufPrint(&buf, "{s}.weight", .{base_name});
-    const packed_data = try idx.loadU32(weight_name, a);
-    defer a.free(packed_data);
+    const packed_data = try idx.loadU32(weight_name, scratch);
+    defer scratch.free(packed_data);
 
     var buf2: [512]u8 = undefined;
     const scales_name = try std.fmt.bufPrint(&buf2, "{s}.scales", .{base_name});
-    const scales = try idx.loadBF16AsF32(scales_name, a);
-    defer a.free(scales);
+    const scales = try idx.loadBF16AsF32(scales_name, scratch);
+    defer scratch.free(scales);
 
     var buf3: [512]u8 = undefined;
     const biases_name = try std.fmt.bufPrint(&buf3, "{s}.biases", .{base_name});
     const biases = if (idx.get(biases_name) != null)
-        try idx.loadBF16AsF32(biases_name, a)
+        try idx.loadBF16AsF32(biases_name, scratch)
     else
-        try a.alloc(f32, 0);
-    defer a.free(biases);
+        try scratch.alloc(f32, 0);
+    defer scratch.free(biases);
 
     const out = try a.alloc(f32, out_dim * in_dim);
     const num_groups = in_dim / group_size;

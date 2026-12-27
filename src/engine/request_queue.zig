@@ -63,28 +63,40 @@ pub const RequestQueue = struct {
                 // CAS failed, retry with the updated head
                 current_head = updated_head;
             } else {
-                // Wake idle engine thread immediately via Darwin ulock.
-                _ = self.wake_counter.fetchAdd(1, .release);
-                _ = std.c.__ulock_wake(
-                    @bitCast(@as(u32, 0x00000001)),
-                    @ptrCast(&self.wake_counter),
-                    0,
-                );
+                self.wake();
                 return;
             }
         }
     }
 
-    /// Block until a request is pushed or `timeout_us` elapses.
-    pub fn waitForWork(self: *RequestQueue, timeout_us: u32) void {
-        const expected = self.wake_counter.load(.acquire);
-        if (self.head.load(.acquire) != null) return;
+    /// Wake idle engine thread immediately via Darwin ulock.
+    pub fn wake(self: *RequestQueue) void {
+        _ = self.wake_counter.fetchAdd(1, .release);
+        _ = std.c.__ulock_wake(
+            @bitCast(@as(u32, 0x00000001)),
+            @ptrCast(&self.wake_counter),
+            0,
+        );
+    }
+
+    pub fn loadWakeCounter(self: *const RequestQueue) u32 {
+        return self.wake_counter.load(.acquire);
+    }
+
+    pub fn waitWithCounter(self: *RequestQueue, expected: u32, timeout_us: u32) void {
         _ = std.c.__ulock_wait(
             @bitCast(@as(u32, 0x00000001)),
             @ptrCast(&self.wake_counter),
             @as(u64, expected),
             timeout_us,
         );
+    }
+
+    /// Block until a request is pushed or `timeout_us` elapses.
+    pub fn waitForWork(self: *RequestQueue, timeout_us: u32) void {
+        const expected = self.loadWakeCounter();
+        if (self.head.load(.acquire) != null) return;
+        self.waitWithCounter(expected, timeout_us);
     }
 
     /// Drain all pending requests (called from Engine fiber).

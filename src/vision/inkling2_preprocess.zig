@@ -14,7 +14,7 @@ pub const merge_size: usize = 2;
 pub const cell_size: usize = patch_size * merge_size;
 pub const patch_width: usize = 3 * patch_size * patch_size;
 pub const max_image_tokens: usize = 1024;
-const max_image_file_bytes: usize = 64 * 1024 * 1024;
+pub const readFileBytes = @import("qwen38_preprocess.zig").readFileBytes;
 
 fn compositeAlpha(color: u8, alpha: u8, background: u8) u8 {
     return @intCast((@as(u32, color) * alpha + @as(u32, background) * (255 - alpha) + 127) / 255);
@@ -103,28 +103,6 @@ pub fn preprocessImageBytesCpu(allocator: std.mem.Allocator, bytes: []const u8) 
     const w: usize = @intCast(x);
     const h: usize = @intCast(y);
     return preprocessRgbaCpu(allocator, rgba[0 .. w * h * 4], h, w);
-}
-
-pub fn readFileBytes(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const path_z = try allocator.dupeZ(u8, path);
-    defer allocator.free(path_z);
-    const fd = std.c.open(path_z.ptr, .{});
-    if (fd < 0) return switch (@as(std.c.E, @enumFromInt(std.c._errno().*))) {
-        .NOENT => error.FileNotFound,
-        .ACCES => error.AccessDenied,
-        else => error.OpenFailed,
-    };
-    defer _ = std.c.close(fd);
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    var chunk: [1 << 16]u8 = undefined;
-    while (true) {
-        const n = try std.posix.read(fd, &chunk);
-        if (n == 0) break;
-        if (buf.items.len + n > max_image_file_bytes) return error.FileTooLarge;
-        try buf.appendSlice(allocator, chunk[0..n]);
-    }
-    return buf.toOwnedSlice(allocator);
 }
 
 pub const ImageGeometry = struct {

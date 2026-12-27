@@ -342,7 +342,6 @@ fn handleMidStreamClientEvent(
         },
         .input_audio_clear => {
             session.input_audio_buf.clearRetainingCapacity();
-            session.vad_barge_samples = 0;
         },
         .session_update => |*upd| session.applyUpdate(upd),
     }
@@ -436,7 +435,6 @@ fn runOmniRealtimeResponseOnWorker(
         return;
     };
     const turn_t0 = monotonicNs();
-    session.vad_barge_samples = 0;
 
     const user_text = try session.pending_text.toOwnedSlice(allocator);
     defer allocator.free(user_text);
@@ -1068,8 +1066,6 @@ pub fn handleRealtimeConnection(
                 session.vad_in_speech = false;
                 session.barge_in_paused = false;
                 session.actions_frozen_by_speech = false;
-                session.vad_speech_samples = 0;
-                session.vad_silence_samples = 0;
                 session.vad.reset();
                 try proto.writeAudioBufferCleared(sink);
             },

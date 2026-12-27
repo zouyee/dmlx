@@ -108,59 +108,6 @@ pub const ActionStuckBreaker = struct {
     }
 };
 
-/// Foreground App UI element entry for `#N` prompt injection & CJK-safe lookup (#4).
-pub const UiElement = struct {
-    id: u32,
-    role: []const u8,
-    label: []const u8,
-    x: i32,
-    y: i32,
-};
-
-pub fn formatUiElementTable(allocator: std.mem.Allocator, app_name: []const u8, elements: []const UiElement) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "[Foreground App: ");
-    try out.appendSlice(allocator, app_name);
-    try out.appendSlice(allocator, " | UI Elements (use click #N)]\n");
-    for (elements) |el| {
-        const line = try std.fmt.allocPrint(allocator, "#{d} [{s}] \"{s}\" ({d},{d})\n", .{
-            el.id, el.role, el.label, el.x, el.y,
-        });
-        defer allocator.free(line);
-        try out.appendSlice(allocator, line);
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-/// Resolve either `#N` direct element ID or UTF-8/CJK + ASCII label query
-/// (e.g. `@"搜索框"`, `"搜索框"`, `"#3"`, `"Search"`) against `elements` (#4).
-pub fn resolveUiElement(elements: []const UiElement, raw_query: []const u8) ?UiElement {
-    var q = std.mem.trim(u8, raw_query, " \t\r\n");
-    if (q.len == 0) return null;
-    if (q[0] == '@') q = std.mem.trim(u8, q[1..], " \t\"'");
-    q = std.mem.trim(u8, q, "\"'");
-    if (q.len == 0) return null;
-
-    if (q[0] == '#') {
-        const id = std.fmt.parseInt(u32, q[1..], 10) catch return null;
-        for (elements) |el| {
-            if (el.id == id) return el;
-        }
-        return null;
-    }
-
-    // Pass 1: exact match (case-insensitive for ASCII, byte-exact for UTF-8/CJK).
-    for (elements) |el| {
-        if (eqlIgnoreAsciiCase(el.label, q)) return el;
-    }
-    // Pass 2: substring match (supports CJK descriptions like "搜索框" in "携程搜索框").
-    for (elements) |el| {
-        if (containsIgnoreCase(el.label, q) or containsIgnoreCase(q, el.label)) return el;
-    }
-    return null;
-}
-
 /// Detect emergency stop phrases (Chinese & English) for immediate turn abort
 /// and action freeze (#6).
 pub fn isEmergencyStopPhrase(text: []const u8) bool {
@@ -403,38 +350,6 @@ pub const BoundedFrameQueue = struct {
     }
 };
 
-/// Zero-cost prompt/history n-gram suffix drafter (#19): searches the longest
-/// matching suffix (`max_n` down to `min_n`) in `history` and proposes up to
-/// `draft_len` continuation tokens for speculative verification.
-pub fn proposePromptNgramDraft(
-    history: []const u32,
-    min_n: usize,
-    max_n: usize,
-    out_draft: []u32,
-) usize {
-    if (history.len < min_n + 1 or out_draft.len == 0) return 0;
-    const hi_n = @min(max_n, history.len - 1);
-    var n: usize = hi_n;
-    while (n >= min_n) : (n -= 1) {
-        const needle = history[history.len - n ..];
-        // Scan backward so the most recent matching context wins.
-        var pos: usize = history.len - n;
-        while (pos > 0) {
-            pos -= 1;
-            if (std.mem.eql(u32, history[pos .. pos + n], needle)) {
-                const avail = history.len - (pos + n);
-                const take = @min(avail, out_draft.len);
-                if (take > 0) {
-                    @memcpy(out_draft[0..take], history[pos + n .. pos + n + take]);
-                    return take;
-                }
-            }
-        }
-        if (n == min_n) break;
-    }
-    return 0;
-}
-
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0 or haystack.len < needle.len) return false;
     var i: usize = 0;
@@ -482,18 +397,7 @@ test "realtime_controls: 7 SGLive safety & protocol regression cases" {
     try std.testing.expectEqual(ActionStuckBreaker.StepVerdict.changed, breaker.observePostAction(thumb_b));
     try std.testing.expectEqual(@as(u32, 0), breaker.consecutive_no_change);
 
-    // 3. UI element table supports #N direct lookup AND Chinese label matching (#4).
-    const elems = [_]UiElement{
-        .{ .id = 1, .role = "TextField", .label = "携程搜索框", .x = 420, .y = 120 },
-        .{ .id = 2, .role = "Button", .label = "查询机票", .x = 680, .y = 120 },
-    };
-    const table = try formatUiElementTable(allocator, "Safari", &elems);
-    defer allocator.free(table);
-    try std.testing.expect(std.mem.indexOf(u8, table, "#1 [TextField] \"携程搜索框\"") != null);
-    try std.testing.expectEqual(@as(u32, 2), resolveUiElement(&elems, "#2").?.id);
-    try std.testing.expectEqual(@as(u32, 1), resolveUiElement(&elems, "@\"搜索框\"").?.id);
-
-    // 4. Emergency stop words & Chinese command normalization (#6).
+    // 3. Emergency stop words & Chinese command normalization (#6).
     try std.testing.expect(isEmergencyStopPhrase("停一下！"));
     try std.testing.expect(isEmergencyStopPhrase("别点了"));
     try std.testing.expect(isEmergencyStopPhrase("Stop!"));
@@ -545,14 +449,7 @@ test "realtime_controls: 7 SGLive safety & protocol regression cases" {
     try std.testing.expectEqualStrings("ctrl_b", p1);
     try std.testing.expectEqual(@as(usize, 0), q2.total_bytes);
 
-    // 8. Prompt n-gram drafter recovers repeated code/text continuation (#19).
-    const hist = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 20, 30, 40 };
-    var draft: [3]u32 = undefined;
-    const n_draft = proposePromptNgramDraft(&hist, 3, 5, &draft);
-    try std.testing.expectEqual(@as(usize, 3), n_draft);
-    try std.testing.expectEqualSlices(u32, &.{ 50, 60, 70 }, draft[0..n_draft]);
-
-    // 9. Oversized droppable frame drops itself without evicting existing valid frames,
+    // 7. Oversized droppable frame drops itself without evicting existing valid frames,
     //    and non-droppable overflow hits hard safety ceiling.
     var q3 = BoundedFrameQueue.init(allocator, 2, 16);
     defer q3.deinit();

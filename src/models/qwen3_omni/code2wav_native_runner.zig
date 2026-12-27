@@ -13,6 +13,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const c2w = @import("../../metal_infer/code2wav_native.zig");
 const config_mod = @import("config.zig");
+const nw = @import("../common/native_weights.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -22,29 +23,7 @@ const Code2WavConfig = config_mod.Code2WavConfig;
 pub const samples_per_frame: usize = 1920;
 pub const sample_rate: usize = 24000;
 
-const NativeQ4 = struct {
-    w: Buf = .{},
-    scales: Buf = .{},
-    biases: Buf = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-
-    fn deinit(self: *NativeQ4, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.biases);
-    }
-
-    fn toView(self: *const NativeQ4) c2w.Q4View {
-        return .{
-            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
-            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
-            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
-            .k = self.k,
-            .n = self.n,
-        };
-    }
-};
+const NativeQ4 = nw.NativeQ4For(c2w.Q4View);
 
 const NativeBiasLinear = struct {
     proj: NativeQ4 = .{},

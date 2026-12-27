@@ -506,32 +506,57 @@ pub inline fn f32ToF16(val: f32) u16 {
     return @bitCast(h);
 }
 
+fn computeFp8E4m3Lut() [256]f32 {
+    @setEvalBranchQuota(10000);
+    var lut: [256]f32 = undefined;
+    for (0..256) |i| {
+        const bits: u8 = @intCast(i);
+        const sign: f32 = if ((bits & 0x80) != 0) -1.0 else 1.0;
+        const exp: u32 = (bits >> 3) & 0x0F;
+        const man: u32 = bits & 0x07;
+        if (exp == 0x0F and man == 0x07) {
+            lut[i] = 0.0;
+        } else if (exp == 0) {
+            lut[i] = if (man == 0) 0.0 else sign * (@as(f32, @floatFromInt(man)) / 8.0) * @as(f32, 1.0 / 64.0);
+        } else {
+            const p2: f32 = @bitCast(@as(u32, @intCast(@as(i32, @intCast(exp)) - 7 + 127)) << 23);
+            lut[i] = sign * (1.0 + @as(f32, @floatFromInt(man)) / 8.0) * p2;
+        }
+    }
+    return lut;
+}
+
+fn computeFp8E5m2Lut() [256]f32 {
+    @setEvalBranchQuota(10000);
+    var lut: [256]f32 = undefined;
+    for (0..256) |i| {
+        const bits: u8 = @intCast(i);
+        const sign: f32 = if ((bits & 0x80) != 0) -1.0 else 1.0;
+        const exp: u32 = (bits >> 2) & 0x1F;
+        const man: u32 = bits & 0x03;
+        if (exp == 0x1F) {
+            lut[i] = 0.0;
+        } else if (exp == 0) {
+            lut[i] = if (man == 0) 0.0 else sign * (@as(f32, @floatFromInt(man)) / 4.0) * @as(f32, 1.0 / 16384.0);
+        } else {
+            const p2: f32 = @bitCast(@as(u32, @intCast(@as(i32, @intCast(exp)) - 15 + 127)) << 23);
+            lut[i] = sign * (1.0 + @as(f32, @floatFromInt(man)) / 4.0) * p2;
+        }
+    }
+    return lut;
+}
+
+const fp8_e4m3_lut = computeFp8E4m3Lut();
+const fp8_e5m2_lut = computeFp8E5m2Lut();
+
 /// OCP FP8 E4M3FN (1 sign, 4 exponent bias=7, 3 mantissa, no Inf, 0x7F/0xFF = NaN -> 0.0).
 pub inline fn fp8E4m3ToF32(bits: u8) f32 {
-    const sign: f32 = if ((bits & 0x80) != 0) -1.0 else 1.0;
-    const exp: u32 = (bits >> 3) & 0x0F;
-    const man: u32 = bits & 0x07;
-    if (exp == 0x0F and man == 0x07) return 0.0;
-    if (exp == 0) {
-        if (man == 0) return 0.0;
-        return sign * (@as(f32, @floatFromInt(man)) / 8.0) * std.math.ldexp(@as(f32, 1.0), -6);
-    }
-    const val = (1.0 + @as(f32, @floatFromInt(man)) / 8.0) * std.math.ldexp(@as(f32, 1.0), @as(i32, @intCast(exp)) - 7);
-    return sign * val;
+    return fp8_e4m3_lut[bits];
 }
 
 /// IEEE/OCP FP8 E5M2 (1 sign, 5 exponent bias=15, 2 mantissa).
 pub inline fn fp8E5m2ToF32(bits: u8) f32 {
-    const sign: f32 = if ((bits & 0x80) != 0) -1.0 else 1.0;
-    const exp: u32 = (bits >> 2) & 0x1F;
-    const man: u32 = bits & 0x03;
-    if (exp == 0x1F) return 0.0;
-    if (exp == 0) {
-        if (man == 0) return 0.0;
-        return sign * (@as(f32, @floatFromInt(man)) / 4.0) * std.math.ldexp(@as(f32, 1.0), -14);
-    }
-    const val = (1.0 + @as(f32, @floatFromInt(man)) / 4.0) * std.math.ldexp(@as(f32, 1.0), @as(i32, @intCast(exp)) - 15);
-    return sign * val;
+    return fp8_e5m2_lut[bits];
 }
 
 /// OCP MX E8M0 unsigned power-of-two scale (`2^(bits - 127)`, 0xFF = NaN -> 0.0).

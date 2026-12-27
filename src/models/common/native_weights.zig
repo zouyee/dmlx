@@ -49,6 +49,65 @@ pub const NativeQ4 = struct {
     }
 };
 
+/// Parameterized Metal Q4 weight triple whose `.toView()` converts directly into
+/// a model-specific C-ABI Q4 view struct without per-model struct duplication.
+pub fn NativeQ4For(comptime ViewT: type) type {
+    return struct {
+        w: DmlxBuf = .{},
+        scales: DmlxBuf = .{},
+        biases: DmlxBuf = .{},
+        k: i32 = 0,
+        n: i32 = 0,
+
+        pub fn isLoaded(self: *const @This()) bool {
+            return !self.w.isEmpty() and !self.scales.isEmpty() and !self.biases.isEmpty();
+        }
+
+        pub fn deinit(self: *@This(), rt: *MetalRuntime) void {
+            rt.freeBuf(&self.w);
+            rt.freeBuf(&self.scales);
+            rt.freeBuf(&self.biases);
+            self.* = .{};
+        }
+
+        pub fn toView(self: *const @This()) ViewT {
+            return .{
+                .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
+                .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
+                .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
+                .k = self.k,
+                .n = self.n,
+            };
+        }
+    };
+}
+
+pub fn argmaxF32(logits: []const f32) u32 {
+    var best_id: u32 = 0;
+    var best_val: f32 = -std.math.inf(f32);
+    for (logits, 0..) |val, idx| {
+        if (val > best_val) {
+            best_val = val;
+            best_id = @intCast(idx);
+        }
+    }
+    return best_id;
+}
+
+pub fn argmaxBf16(row: []const u16, dst_f32: ?[]f32) u32 {
+    var best_id: u32 = 0;
+    var best_val: f32 = -std.math.inf(f32);
+    for (row, 0..) |raw, v| {
+        const f: f32 = @bitCast(@as(u32, raw) << 16);
+        if (dst_f32) |dst| dst[v] = f;
+        if (f > best_val) {
+            best_val = f;
+            best_id = @intCast(v);
+        }
+    }
+    return best_id;
+}
+
 pub const NativeLinear = struct {
     kind: WeightKind = .q4_g64,
     q4: NativeQ4 = .{},

@@ -101,24 +101,39 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
     const prompt_val = obj.get("prompt") orelse
         return invalidRequest(allocator, "missing_prompt", "'prompt' is required (string or array of strings)");
     var prompts = std.ArrayList([]u8).empty;
-    defer {
+    errdefer {
         for (prompts.items) |p| allocator.free(p);
         prompts.deinit(allocator);
     }
     switch (prompt_val) {
         .string => |s| try prompts.append(allocator, try allocator.dupe(u8, s)),
         .array => |items| {
-            if (items.items.len == 0)
+            if (items.items.len == 0) {
+                prompts.deinit(allocator);
                 return invalidRequest(allocator, "invalid_prompt", "'prompt' array must not be empty");
+            }
             for (items.items) |item| {
                 switch (item) {
                     .string => |s| try prompts.append(allocator, try allocator.dupe(u8, s)),
-                    else => return invalidRequest(allocator, "invalid_prompt", "'prompt' array items must be strings"),
+                    else => {
+                        for (prompts.items) |p| allocator.free(p);
+                        prompts.deinit(allocator);
+                        return invalidRequest(allocator, "invalid_prompt", "'prompt' array items must be strings");
+                    },
                 }
             }
         },
-        else => return invalidRequest(allocator, "invalid_prompt", "'prompt' must be a string or an array of strings"),
+        else => {
+            prompts.deinit(allocator);
+            return invalidRequest(allocator, "invalid_prompt", "'prompt' must be a string or an array of strings");
+        },
     }
+    const prompts_owned = try prompts.toOwnedSlice(allocator);
+    var prompts_transferred = false;
+    defer if (!prompts_transferred) {
+        for (prompts_owned) |p| allocator.free(p);
+        allocator.free(prompts_owned);
+    };
 
     var max_tokens: ?u32 = null;
     if (obj.get("max_tokens")) |v| {
@@ -196,13 +211,14 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
     }
 
     var stop: ?[][]u8 = null;
-    errdefer if (stop) |stops| {
+    var stop_transferred = false;
+    defer if (!stop_transferred) if (stop) |stops| {
         for (stops) |s| allocator.free(s);
         allocator.free(stops);
     };
     if (obj.get("stop")) |v| {
         var stops = std.ArrayList([]u8).empty;
-        defer {
+        errdefer {
             for (stops.items) |s| allocator.free(s);
             stops.deinit(allocator);
         }
@@ -212,41 +228,32 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
                 for (items.items) |item| {
                     switch (item) {
                         .string => |s| try stops.append(allocator, try allocator.dupe(u8, s)),
-                        else => return invalidRequest(allocator, "invalid_stop", "'stop' array items must be strings"),
+                        else => {
+                            for (stops.items) |s| allocator.free(s);
+                            stops.deinit(allocator);
+                            return invalidRequest(allocator, "invalid_stop", "'stop' array items must be strings");
+                        },
                     }
                 }
             },
             .null => {},
-            else => return invalidRequest(allocator, "invalid_stop", "'stop' must be a string or an array of strings"),
+            else => {
+                stops.deinit(allocator);
+                return invalidRequest(allocator, "invalid_stop", "'stop' must be a string or an array of strings");
+            },
         }
         if (stops.items.len > 0) {
-            const owned = try allocator.alloc([]u8, stops.items.len);
-            var n_owned: usize = 0;
-            errdefer {
-                for (owned[0..n_owned]) |s| allocator.free(s);
-                allocator.free(owned);
-            }
-            for (stops.items, 0..) |s, i| {
-                owned[i] = try allocator.dupe(u8, s);
-                n_owned += 1;
-            }
-            stop = owned;
+            stop = try stops.toOwnedSlice(allocator);
+        } else {
+            stops.deinit(allocator);
         }
     }
 
     const model_owned = try allocator.dupe(u8, model);
     errdefer allocator.free(model_owned);
-    const prompts_owned = try allocator.alloc([]u8, prompts.items.len);
-    var n_prompts_owned: usize = 0;
-    errdefer {
-        for (prompts_owned[0..n_prompts_owned]) |p| allocator.free(p);
-        allocator.free(prompts_owned);
-    }
-    for (prompts.items, 0..) |p, i| {
-        prompts_owned[i] = try allocator.dupe(u8, p);
-        n_prompts_owned += 1;
-    }
 
+    prompts_transferred = true;
+    stop_transferred = true;
     return .{ .ok = .{
         .model = model_owned,
         .prompts = prompts_owned,

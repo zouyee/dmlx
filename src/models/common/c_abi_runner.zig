@@ -15,7 +15,7 @@ const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const ane_split_mod = @import("../../metal_infer/ane_split.zig");
-const native_df2 = @import("../qwen4/native_dflash2.zig");
+const native_df2 = @import("native_dflash2.zig");
 const native_spec = @import("native_speculative.zig");
 const draft_tree = @import("draft_tree.zig");
 const nw = @import("native_weights.zig");
@@ -155,6 +155,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
     return struct {
         const Self = @This();
+        const L2SavedEntry = struct { key_hash: u64 = 0, n_tokens: u32 = 0, has_ft: bool = false, has_logits: bool = false };
 
         allocator: std.mem.Allocator,
         rt: MetalRuntime,
@@ -180,6 +181,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         prefix_l2: ?nvme_mod.L2PrefixStore = null,
         prefix_l2_model_tag: ?[]u8 = null,
         prefix_l2_model_hash: u64 = 0,
+        l2_saved: [16]L2SavedEntry = .{L2SavedEntry{}} ** 16,
+        l2_saved_next: usize = 0,
         flags: RuntimeFlags,
         pending_prefix_save: bool = false,
         pending_prefix_tokens: []u32 = &.{},
@@ -630,6 +633,18 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             last_logits_bf16: ?[]const u16,
         ) void {
             const l2 = &(self.prefix_l2 orelse return);
+            const tag = self.prefix_l2_model_tag orelse Traits.log_tag;
+            const key_hash = nvme_mod.hashTokensAndModel(tag, self.full_attn_kv_bits, tokens);
+            const want_ft = (first_token_id != null);
+            const want_logits = (last_logits_bf16 != null and last_logits_bf16.?.len > 0);
+            for (self.l2_saved) |e| {
+                if (e.key_hash == key_hash and e.n_tokens == @as(u32, @intCast(tokens.len)) and
+                    (!want_ft or e.has_ft) and (!want_logits or e.has_logits))
+                {
+                    return;
+                }
+            }
+
             const raw_snap: *const kv_mod.KvSnapshot = @ptrCast(@alignCast(kv_snap));
             const snap_bytes = raw_snap.serialize(self.allocator) catch return;
             defer self.allocator.free(snap_bytes);
@@ -659,18 +674,23 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
             }
 
-            const tag = self.prefix_l2_model_tag orelse Traits.log_tag;
-            const key_hash = nvme_mod.hashTokensAndModel(tag, self.full_attn_kv_bits, tokens);
             l2.saveMeta(key_hash, .{
                 .n_layers = @intCast(self.layers.len),
                 .n_tokens = @intCast(tokens.len),
                 .first_token_id = first_token_id orelse 0,
-                .has_first_token = if (first_token_id != null) 1 else 0,
+                .has_first_token = if (want_ft) 1 else 0,
                 .meta_blob_bytes = snap_bytes.len,
                 .extra_blob_bytes = extra.items.len,
                 .tokens_hash = key_hash,
                 .model_hash = self.prefix_l2_model_hash,
             }, tokens, snap_bytes, extra.items) catch return;
+            self.l2_saved[self.l2_saved_next] = .{
+                .key_hash = key_hash,
+                .n_tokens = @intCast(tokens.len),
+                .has_ft = want_ft,
+                .has_logits = want_logits,
+            };
+            self.l2_saved_next = (self.l2_saved_next + 1) % self.l2_saved.len;
             l2.pruneOldest(16);
         }
 
@@ -1039,6 +1059,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn forwardTokens(self: *Self, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
             if (tokens.len == 0) return error.EmptyTokens;
             self.flushPendingPrefixSave();
+            if (self.df2) |df2| df2.sync();
             if (out_logits_f32) |dst| {
                 if (dst.len < self.cfg.text.vocab_size) return error.OutputBufferTooSmall;
             }
@@ -1083,6 +1104,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         }
 
         pub fn prefillSlot(self: *Self, slot: usize, tokens: []const u32) !u32 {
+            if (self.df2) |df2| df2.sync();
             if (slot > 1) return error.InvalidSlot;
             if (slot == 0) {
                 try self.reset();
@@ -1722,6 +1744,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             vision_embeds_f32: []const f32,
             out_logits_f32: []f32,
         ) !u32 {
+            if (self.df2) |df2| df2.sync();
             return Traits.forwardWithVisionEmbeds(self, tokens, image_token_id, vision_embeds_f32, out_logits_f32);
         }
     };

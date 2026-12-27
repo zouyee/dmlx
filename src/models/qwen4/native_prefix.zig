@@ -13,7 +13,7 @@
 const std = @import("std");
 const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
-const df2_mod = @import("native_dflash2.zig");
+const df2_mod = @import("../common/native_dflash2.zig");
 const ds2_mod = @import("native_dspine2.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
@@ -152,12 +152,21 @@ pub const RestoredPrefixHit = struct {
     from_l2: bool = false,
 };
 
+const L2SavedEntry = struct {
+    key_hash: u64 = 0,
+    has_first_tok: bool = false,
+    has_hidden: bool = false,
+    valid: bool = false,
+};
+
 pub const NativePrefixStore = struct {
     allocator: std.mem.Allocator,
     cache: prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS),
     l2: ?nvme_mod.L2PrefixStore = null,
     model_tag: ?[]u8 = null,
     model_hash: u64 = 0,
+    l2_saved: [16]L2SavedEntry = .{L2SavedEntry{}} ** 16,
+    l2_saved_next: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) NativePrefixStore {
         return initWithModel(allocator, "qwen4");
@@ -199,8 +208,19 @@ pub const NativePrefixStore = struct {
         last_hidden_bf16: ?[*]const u16,
     ) !void {
         const l2 = &(self.l2 orelse return);
-        if (tokens.len < 256) return;
+        if (tokens.len < 4096) return;
         const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return;
+        const tag = self.model_tag orelse "qwen4";
+        const key_hash = nvme_mod.hashTokensAndModel(tag, 8, tokens);
+        const want_ft = (first_token_id != null);
+        const want_lh = (last_hidden_bf16 != null);
+        for (&self.l2_saved) |*ent| {
+            if (ent.valid and ent.key_hash == key_hash and
+                (!want_ft or ent.has_first_tok) and (!want_lh or ent.has_hidden))
+            {
+                return;
+            }
+        }
         qwen4_nv.qwen4_native_sync(eng);
 
         var w = BlobWriter{ .allocator = self.allocator };
@@ -275,10 +295,26 @@ pub const NativePrefixStore = struct {
             try w.writeBytes(std.mem.asBytes(&d.slot0));
         }
 
-        const tag = self.model_tag orelse "qwen4";
-        const key_hash = nvme_mod.hashTokensAndModel(tag, 8, tokens);
         try pkv.saveToL2Prefix(l2, key_hash, self.model_hash, tokens, first_token_id, w.buf.items);
         l2.pruneOldest(L2_MAX_ENTRIES);
+        var updated = false;
+        for (&self.l2_saved) |*ent| {
+            if (ent.valid and ent.key_hash == key_hash) {
+                ent.has_first_tok = ent.has_first_tok or want_ft;
+                ent.has_hidden = ent.has_hidden or want_lh;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            self.l2_saved[self.l2_saved_next] = .{
+                .key_hash = key_hash,
+                .has_first_tok = want_ft,
+                .has_hidden = want_lh,
+                .valid = true,
+            };
+            self.l2_saved_next = (self.l2_saved_next + 1) % self.l2_saved.len;
+        }
         std.log.info("[qwen4_native] saved L2 NVMe prefix snapshot ({d} tokens, key={x:0>16}, extra={d} MiB)", .{
             tokens.len,
             key_hash,

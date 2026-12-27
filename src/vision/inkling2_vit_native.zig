@@ -14,6 +14,7 @@ const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
 const st_mod = @import("../native_loader/safetensors.zig");
 const vit_ane_mod = @import("vit_ane.zig");
+const qwen_vit = @import("qwen_vit_native.zig");
 const ink_cfg_mod = @import("../models/inkling2/loader.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -21,48 +22,8 @@ const Buf = rt_mod.Buf;
 const MmContext = mm_mod.MmContext;
 const FdPool = st_mod.FdPool;
 const VisionConfig = ink_cfg_mod.VisionConfig;
-
-const NativeLinear = struct {
-    w: Buf = .{},
-    b: Buf = .{},
-    has_bias: bool = false,
-    is_bf16: bool = true,
-    n: i32 = 0,
-    k: i32 = 0,
-
-    fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        if (self.has_bias) rt.freeBuf(&self.b);
-    }
-
-    fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, want_bias: bool) !NativeLinear {
-        var wb: [256]u8 = undefined;
-        const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{stem});
-        const wi = idx.get(w_name) orelse return error.MissingTensor;
-        if (wi.shape.len != 2) return error.UnexpectedLinearShape;
-        var lin: NativeLinear = .{
-            .n = @intCast(wi.shape[0]),
-            .k = @intCast(wi.shape[1]),
-            .is_bf16 = (wi.dtype == .BF16),
-        };
-        errdefer lin.deinit(rt);
-        lin.w = try loadRaw(rt, idx, pool, w_name);
-        if (want_bias) {
-            var bb: [256]u8 = undefined;
-            const b_name = try std.fmt.bufPrint(&bb, "{s}.bias", .{stem});
-            if (idx.get(b_name) != null) {
-                lin.b = try loadRaw(rt, idx, pool, b_name);
-                lin.has_bias = true;
-            }
-        }
-        return lin;
-    }
-
-    fn apply(self: *const NativeLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool) !void {
-        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
-        try mm.gemm(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res);
-    }
-};
+const NativeLinear = qwen_vit.NativeLinear;
+const loadRaw = qwen_vit.loadRaw;
 
 const NativeInkBlock = struct {
     norm1_w: Buf = .{},
@@ -320,19 +281,20 @@ pub const Inkling2VitNative = struct {
         }
 
         const inter: usize = @intCast(self.blocks[0].fc1.n);
-        var b_norm = try self.rt.allocBuf(rows * H * @sizeOf(f32), false);
+        const gpu_priv = self.ane_backend == null;
+        var b_norm = try self.rt.allocBuf(rows * H * @sizeOf(f32), gpu_priv);
         defer self.rt.freeBuf(&b_norm);
-        var b_q = try self.rt.allocBuf(rows * H * @sizeOf(f32), false);
+        var b_q = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_q);
-        var b_k = try self.rt.allocBuf(rows * H * @sizeOf(f32), false);
+        var b_k = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_k);
-        var b_v = try self.rt.allocBuf(rows * H * @sizeOf(f32), false);
+        var b_v = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_v);
-        var b_attn = try self.rt.allocBuf(rows * H * @sizeOf(f32), false);
+        var b_attn = try self.rt.allocBuf(rows * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_attn);
-        var b_proj = try self.rt.allocBuf(rows * H * @sizeOf(f32), false);
+        var b_proj = try self.rt.allocBuf(rows * H * @sizeOf(f32), gpu_priv);
         defer self.rt.freeBuf(&b_proj);
-        var b_ffn = try self.rt.allocBuf(rows * inter * @sizeOf(f32), false);
+        var b_ffn = try self.rt.allocBuf(rows * inter * @sizeOf(f32), gpu_priv);
         defer self.rt.freeBuf(&b_ffn);
 
         const r_i32: i32 = @intCast(rows);
@@ -387,7 +349,7 @@ pub const Inkling2VitNative = struct {
         defer self.rt.freeBuf(&b_patches_only);
         @memcpy(@as([*]f32, @ptrCast(@alignCast(b_patches_only.ptr().?)))[0 .. patches * H], h_dst[H .. rows * H]);
 
-        var b_m1 = try self.rt.allocBuf(n_merged * m1_out * @sizeOf(f32), false);
+        var b_m1 = try self.rt.allocBuf(n_merged * m1_out * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_m1);
         var b_out = try self.rt.allocBuf(n_merged * out_dim * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_out);
@@ -416,15 +378,6 @@ fn axisTap(index: usize, size: usize, side: usize) AxisTap {
         result.weight[offset] = @max(1.0 - @abs(src - raw), 0.0);
     }
     return result;
-}
-
-fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
 }
 
 test "Inkling2VitNative zero-MLX real Inkling-2-Mini checkpoint smoke test" {

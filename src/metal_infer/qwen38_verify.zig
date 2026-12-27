@@ -259,7 +259,6 @@ const Qwen38EngineImpl = struct {
     p_qmm_ct2_k6144: ?*anyopaque = null,
     p_qmm_ct2_k17408: ?*anyopaque = null,
     p_qmm_ct1: ?*anyopaque = null,
-    p_qmm_lmhead: ?*anyopaque = null,
     p_qmm_swiglu: ?*anyopaque = null,
     p_qmm_sg16_k5120: ?*anyopaque = null,
     p_qmm_sg16_k6144: ?*anyopaque = null,
@@ -295,8 +294,6 @@ const Qwen38EngineImpl = struct {
     kv_q8: [2]kv_mod.KvHadamardBank = .{ .{}, .{} },
     p_argmax_part: ?*anyopaque = null,
     p_argmax_reduce: ?*anyopaque = null,
-    p_sample_part: ?*anyopaque = null,
-    p_sample_reduce: ?*anyopaque = null,
 
     prefill_gemm: ?*prefill_gemm_mod.c_api.DmlxPrefillGemm = null,
     lmhead: ?*lmhead_mod.DmlxLmHead = null,
@@ -568,11 +565,7 @@ fn encodeQmm(
             nsg = 4;
             ct = 2;
         }
-    } else if (is_lmhead) {
-        pso = eng.p_qmm_lmhead;
-        nsg = 8;
-        ct = 4;
-    } else if (@rem(qw.n, 32) == 0 and qw.k == 5120) {
+    } else if (is_lmhead or (@rem(qw.n, 32) == 0 and qw.k == 5120)) {
         pso = eng.p_qmm_ct2_k5120;
         nsg = 8;
         ct = 4;
@@ -822,7 +815,6 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .{ .field = "p_qmm_ct2_k6144", .kernel = "q38_qmm_sg8_ct2_k6144" },
         .{ .field = "p_qmm_ct2_k17408", .kernel = "q38_qmm_sg8_ct2_k17408" },
         .{ .field = "p_qmm_ct1", .kernel = "q38_qmm_sg8_ct1" },
-        .{ .field = "p_qmm_lmhead", .kernel = "q38_qmm_sg8_lmhead" },
         .{ .field = "p_qmm_swiglu", .kernel = "q38_qmm_sg8_swiglu" },
         .{ .field = "p_qmm_sg16_k5120", .kernel = "q38_qmm_sg16_ct2_k5120", .required = false },
         .{ .field = "p_qmm_sg16_k6144", .kernel = "q38_qmm_sg16_ct2_k6144", .required = false },
@@ -857,8 +849,6 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .{ .field = "p_sdpa_verify_q8", .kernel = "q38_sdpa_verify_q8", .required = false },
         .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_bf16" },
         .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
-        .{ .field = "p_sample_part", .kernel = "dmlx_sample_topk_part_bf16" },
-        .{ .field = "p_sample_reduce", .kernel = "dmlx_sample_topk_reduce_dual" },
         .{ .field = "p_qmm_tile32_half", .kernel = "q38_qmm_tile32_half" },
         .{ .field = "p_silu_mul_to_half", .kernel = "q38_silu_mul_to_half" },
         .{ .field = "p_gdn_pf_conv_post", .kernel = "q38_gdn_prefill_conv_post" },
@@ -937,69 +927,71 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
     const hu: usize = @intCast(eng.H);
     const iu: usize = @intCast(eng.I);
     const vu: usize = @intCast(eng.V);
-    eng.buf_ids = shim.allocBuf(dev_nn, MAX_L * @sizeOf(u32), false);
-    eng.buf_parents = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_acc_meta = shim.allocBuf(dev_nn, 2 * @sizeOf(u32), false);
-    eng.buf_h = shim.allocBuf(dev_nn, MAX_L * hu * 2, false);
-    eng.buf_normed = shim.allocBuf(dev_nn, MAX_L * hu * 2, false);
-    eng.buf_branch = shim.allocBuf(dev_nn, MAX_L * hu * 2, false);
-    eng.buf_mlp_mid = shim.allocBuf(dev_nn, MAX_L * iu * 2, false);
-    eng.buf_tap = shim.allocBuf(dev_nn, MAX_L * 5 * hu * 2, false);
-    eng.buf_logits = shim.allocBuf(dev_nn, MAX_L * vu * 2, false);
-    eng.buf_argmax = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_argmax_pv = shim.allocBuf(dev_nn, MAX_L * 16 * @sizeOf(f32), false);
-    eng.buf_argmax_pi = shim.allocBuf(dev_nn, MAX_L * 16 * @sizeOf(i32), false);
-    eng.buf_sample_pv = shim.allocBuf(dev_nn, MAX_L * 32 * 32 * @sizeOf(f32), false);
-    eng.buf_sample_pi = shim.allocBuf(dev_nn, MAX_L * 32 * 32 * @sizeOf(i32), false);
-    eng.buf_sample_kpos = shim.allocBuf(dev_nn, MAX_L * @sizeOf(u64), false);
-    eng.buf_sample_out = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
+    var res_list = vc.ResidencyList{};
+    defer res_list.deinit();
 
-    eng.buf_gdn_z = shim.allocBuf(dev_nn, MAX_L * 6144 * 2, false);
-    eng.buf_gdn_a = shim.allocBuf(dev_nn, MAX_L * 48 * 2, false);
-    eng.buf_gdn_b = shim.allocBuf(dev_nn, MAX_L * 48 * 2, false);
-    eng.buf_gdn_q_full = shim.allocBuf(dev_nn, MAX_L * 16 * 128 * 4, false);
-    eng.buf_gdn_y = shim.allocBuf(dev_nn, MAX_L * 48 * 128 * 4, false);
-    eng.buf_gdn_gated = shim.allocBuf(dev_nn, MAX_L * 6144 * 2, false);
-    eng.buf_conv_idx = shim.allocBuf(dev_nn, MAX_L * 4 * @sizeOf(i32), false);
-    eng.buf_dfs_node = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_dfs_load = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_dfs_save = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_path = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_conv_idx_b = shim.allocBuf(dev_nn, MAX_L * 4 * @sizeOf(i32), false);
-    eng.buf_dfs_node_b = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_dfs_load_b = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_dfs_save_b = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_path_b = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_deferred_path[0] = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
-    eng.buf_deferred_path[1] = shim.allocBuf(dev_nn, MAX_L * @sizeOf(i32), false);
+    // CPU-touched buffers use Shared storage; GPU-only scratch uses Private storage.
+    eng.buf_ids = vc.allocShared(dev_nn, MAX_L * @sizeOf(u32), &res_list);
+    eng.buf_parents = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_acc_meta = vc.allocShared(dev_nn, 2 * @sizeOf(u32), &res_list);
+    eng.buf_h = vc.allocShared(dev_nn, MAX_L * hu * 2, &res_list);
+    eng.buf_normed = vc.allocPrivate(dev_nn, MAX_L * hu * 2, &res_list);
+    eng.buf_branch = vc.allocPrivate(dev_nn, MAX_L * hu * 2, &res_list);
+    eng.buf_mlp_mid = vc.allocPrivate(dev_nn, MAX_L * iu * 2, &res_list);
+    eng.buf_tap = vc.allocShared(dev_nn, MAX_L * 5 * hu * 2, &res_list);
+    eng.buf_logits = vc.allocShared(dev_nn, MAX_L * vu * 2, &res_list);
+    eng.buf_argmax = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_argmax_pv = vc.allocPrivate(dev_nn, MAX_L * 16 * @sizeOf(f32), &res_list);
+    eng.buf_argmax_pi = vc.allocPrivate(dev_nn, MAX_L * 16 * @sizeOf(i32), &res_list);
+    eng.buf_sample_pv = vc.allocPrivate(dev_nn, MAX_L * 32 * 32 * @sizeOf(f32), &res_list);
+    eng.buf_sample_pi = vc.allocPrivate(dev_nn, MAX_L * 32 * 32 * @sizeOf(i32), &res_list);
+    eng.buf_sample_kpos = vc.allocShared(dev_nn, MAX_L * @sizeOf(u64), &res_list);
+    eng.buf_sample_out = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+
+    eng.buf_gdn_z = vc.allocPrivate(dev_nn, MAX_L * 6144 * 2, &res_list);
+    eng.buf_gdn_a = vc.allocPrivate(dev_nn, MAX_L * 48 * 2, &res_list);
+    eng.buf_gdn_b = vc.allocPrivate(dev_nn, MAX_L * 48 * 2, &res_list);
+    eng.buf_gdn_q_full = vc.allocPrivate(dev_nn, MAX_L * 16 * 128 * 4, &res_list);
+    eng.buf_gdn_y = vc.allocPrivate(dev_nn, MAX_L * 48 * 128 * 4, &res_list);
+    eng.buf_gdn_gated = vc.allocPrivate(dev_nn, MAX_L * 6144 * 2, &res_list);
+    eng.buf_conv_idx = vc.allocShared(dev_nn, MAX_L * 4 * @sizeOf(i32), &res_list);
+    eng.buf_dfs_node = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_dfs_load = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_dfs_save = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_path = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_conv_idx_b = vc.allocShared(dev_nn, MAX_L * 4 * @sizeOf(i32), &res_list);
+    eng.buf_dfs_node_b = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_dfs_load_b = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_dfs_save_b = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_path_b = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_deferred_path[0] = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
+    eng.buf_deferred_path[1] = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
     eng.num_gdn = @min(gdn_cnt, MAX_GDN);
 
     for (0..eng.num_gdn) |g| {
-        eng.gdn_tape[g].qkv_lin = shim.allocBuf(dev_nn, MAX_L * 10240 * 2, false);
+        eng.gdn_tape[g].qkv_lin = vc.allocPrivate(dev_nn, MAX_L * 10240 * 2, &res_list);
         for (0..2) |bank| {
-            eng.gdn_tape[g].k_full[bank] = shim.allocBuf(dev_nn, MAX_L * 16 * 128 * 4, false);
-            eng.gdn_tape[g].v_out[bank] = shim.allocBuf(dev_nn, MAX_L * 48 * 128 * 4, false);
-            eng.gdn_tape[g].beta[bank] = shim.allocBuf(dev_nn, MAX_L * 48 * 4, false);
-            eng.gdn_tape[g].g[bank] = shim.allocBuf(dev_nn, MAX_L * 48 * 4, false);
+            eng.gdn_tape[g].k_full[bank] = vc.allocPrivate(dev_nn, MAX_L * 16 * 128 * 4, &res_list);
+            eng.gdn_tape[g].v_out[bank] = vc.allocPrivate(dev_nn, MAX_L * 48 * 128 * 4, &res_list);
+            eng.gdn_tape[g].beta[bank] = vc.allocPrivate(dev_nn, MAX_L * 48 * 4, &res_list);
+            eng.gdn_tape[g].g[bank] = vc.allocPrivate(dev_nn, MAX_L * 48 * 4, &res_list);
         }
     }
 
-    eng.buf_attn_q_lin = shim.allocBuf(dev_nn, MAX_L * 12288 * 2, false);
-    eng.buf_attn_k_lin = shim.allocBuf(dev_nn, MAX_L * 1024 * 2, false);
-    eng.buf_attn_v_lin = shim.allocBuf(dev_nn, MAX_L * 1024 * 2, false);
-    eng.buf_attn_q8 = shim.allocBuf(dev_nn, 2 * 24 * 8 * 256 * 2, false);
-    eng.buf_attn_cos = shim.allocBuf(dev_nn, MAX_L * 64 * 4, false);
-    eng.buf_attn_sin = shim.allocBuf(dev_nn, MAX_L * 64 * 4, false);
-    eng.buf_attn_mask = shim.allocBuf(dev_nn, MAX_L * MAX_L, false);
-    eng.buf_attn_mask_b = shim.allocBuf(dev_nn, MAX_L * MAX_L, false);
-    eng.buf_sdpa_opart = shim.allocBuf(dev_nn, @as(usize, @intCast(MAX_SPLITS)) * 24 * 8 * 256 * 4, false);
-    eng.buf_sdpa_mlpart = shim.allocBuf(dev_nn, @as(usize, @intCast(MAX_SPLITS)) * 24 * 8 * 2 * 4, false);
-    eng.buf_attn_gated = shim.allocBuf(dev_nn, MAX_L * 6144 * 2, false);
+    eng.buf_attn_q_lin = vc.allocPrivate(dev_nn, MAX_L * 12288 * 2, &res_list);
+    eng.buf_attn_k_lin = vc.allocPrivate(dev_nn, MAX_L * 1024 * 2, &res_list);
+    eng.buf_attn_v_lin = vc.allocPrivate(dev_nn, MAX_L * 1024 * 2, &res_list);
+    eng.buf_attn_q8 = vc.allocPrivate(dev_nn, 2 * 24 * 8 * 256 * 2, &res_list);
+    eng.buf_attn_cos = vc.allocShared(dev_nn, MAX_L * 64 * 4, &res_list);
+    eng.buf_attn_sin = vc.allocShared(dev_nn, MAX_L * 64 * 4, &res_list);
+    eng.buf_attn_mask = vc.allocShared(dev_nn, MAX_L * MAX_L, &res_list);
+    eng.buf_attn_mask_b = vc.allocShared(dev_nn, MAX_L * MAX_L, &res_list);
+    eng.buf_sdpa_opart = vc.allocPrivate(dev_nn, @as(usize, @intCast(MAX_SPLITS)) * 24 * 8 * 256 * 4, &res_list);
+    eng.buf_sdpa_mlpart = vc.allocPrivate(dev_nn, @as(usize, @intCast(MAX_SPLITS)) * 24 * 8 * 2 * 4, &res_list);
+    eng.buf_attn_gated = vc.allocPrivate(dev_nn, MAX_L * 6144 * 2, &res_list);
 
     var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen.deinit(std.heap.c_allocator);
-    var res_list = vc.ResidencyList{};
-    defer res_list.deinit();
 
     const addUnique = struct {
         fn add(rl: *vc.ResidencyList, map: *std.AutoHashMapUnmanaged(usize, void), b_opt: ?*anyopaque) void {
@@ -2247,30 +2239,32 @@ fn ensurePrefillScratch(eng: *Qwen38EngineImpl) bool {
     const H: usize = @intCast(eng.H);
     const I: usize = @intCast(eng.I);
     const V: usize = @intCast(eng.V);
+    const phase_row_bytes: usize = @max(I * 2, 24576);
     eng.pf_h = shim.allocBuf(dev, S * H * 2, false);
-    eng.pf_normed = shim.allocBuf(dev, S * H * 2, false);
-    eng.pf_branch = shim.allocBuf(dev, S * H * 2, false);
-    eng.pf_mlp_gate = shim.allocBuf(dev, S * I * 2, false);
-    eng.pf_mlp_up = shim.allocBuf(dev, S * I * 2, false);
-    eng.pf_mlp_mid = shim.allocBuf(dev, S * I * 2, false);
+    eng.pf_normed = shim.allocBuf(dev, S * H * 2, true);
+    eng.pf_branch = shim.allocBuf(dev, S * H * 2, true);
+    // Disjoint-phase Private scratch arenas across MLP / GDN / Full-Attn prefill sublayers.
+    eng.pf_mlp_gate = shim.allocBuf(dev, S * phase_row_bytes, true);
+    eng.pf_mlp_up = shim.allocBuf(dev, S * phase_row_bytes, true);
+    eng.pf_mlp_mid = shim.allocBuf(dev, S * phase_row_bytes, true);
     eng.pf_tap = shim.allocBuf(dev, S * 5 * H * 2, false);
     eng.pf_logits = shim.allocBuf(dev, V * 2, false);
-    eng.pf_gdn_qkv = shim.allocBuf(dev, S * 10240 * 2, false);
-    eng.pf_gdn_z = shim.allocBuf(dev, S * 6144 * 2, false);
-    eng.pf_gdn_a = shim.allocBuf(dev, S * 48 * 2, false);
-    eng.pf_gdn_b = shim.allocBuf(dev, S * 48 * 2, false);
-    eng.pf_gdn_q = shim.allocBuf(dev, S * 16 * 128 * 4, false);
-    eng.pf_gdn_k = shim.allocBuf(dev, S * 16 * 128 * 4, false);
-    eng.pf_gdn_v = shim.allocBuf(dev, S * 48 * 128 * 4, false);
-    eng.pf_gdn_beta = shim.allocBuf(dev, S * 48 * 4, false);
-    eng.pf_gdn_g = shim.allocBuf(dev, S * 48 * 4, false);
-    eng.pf_gdn_y = shim.allocBuf(dev, S * 48 * 128 * 4, false);
-    eng.pf_gdn_gated = shim.allocBuf(dev, S * 6144 * 2, false);
-    eng.pf_attn_q_lin = shim.allocBuf(dev, S * 12288 * 2, false);
-    eng.pf_attn_q = shim.allocBuf(dev, S * 24 * 256 * 2, false);
-    eng.pf_attn_k_lin = shim.allocBuf(dev, S * 1024 * 2, false);
-    eng.pf_attn_v_lin = shim.allocBuf(dev, S * 1024 * 2, false);
-    eng.pf_attn_gated = shim.allocBuf(dev, S * 6144 * 2, false);
+    eng.pf_gdn_qkv = shim.retain(eng.pf_mlp_gate);
+    eng.pf_gdn_z = shim.allocBuf(dev, S * 6144 * 2, true);
+    eng.pf_gdn_a = shim.allocBuf(dev, S * 48 * 2, true);
+    eng.pf_gdn_b = shim.allocBuf(dev, S * 48 * 2, true);
+    eng.pf_gdn_q = shim.allocBuf(dev, S * 16 * 128 * 4, true);
+    eng.pf_gdn_k = shim.allocBuf(dev, S * 16 * 128 * 4, true);
+    eng.pf_gdn_v = shim.retain(eng.pf_mlp_mid);
+    eng.pf_gdn_beta = shim.allocBuf(dev, S * 48 * 4, true);
+    eng.pf_gdn_g = shim.allocBuf(dev, S * 48 * 4, true);
+    eng.pf_gdn_y = shim.retain(eng.pf_mlp_up);
+    eng.pf_gdn_gated = shim.allocBuf(dev, S * 6144 * 2, true);
+    eng.pf_attn_q_lin = shim.retain(eng.pf_mlp_gate);
+    eng.pf_attn_q = shim.retain(eng.pf_mlp_up);
+    eng.pf_attn_k_lin = shim.allocBuf(dev, S * 1024 * 2, true);
+    eng.pf_attn_v_lin = shim.allocBuf(dev, S * 1024 * 2, true);
+    eng.pf_attn_gated = shim.retain(eng.pf_gdn_gated);
     eng.pf_attn_cos = shim.allocBuf(dev, S * 64 * 4, false);
     eng.pf_attn_sin = shim.allocBuf(dev, S * 64 * 4, false);
 
@@ -2670,27 +2664,27 @@ fn ensureAnePrefillScratch(eng: *Qwen38EngineImpl, need_half: u32, need_tap: boo
         const V: usize = @intCast(eng.V);
         for (0..2) |h| {
             eng.ane_h[h] = shim.allocBuf(dev, S * H * 2, false);
-            eng.ane_normed[h] = shim.allocBuf(dev, pad * H * 2, false);
-            eng.ane_normed2[h] = shim.allocBuf(dev, pad * H * 2, false);
-            eng.ane_gpu_ffn[h] = shim.allocBuf(dev, S * H * 2, false);
+            eng.ane_normed[h] = shim.allocBuf(dev, pad * H * 2, true);
+            eng.ane_normed2[h] = shim.allocBuf(dev, pad * H * 2, true);
+            eng.ane_gpu_ffn[h] = shim.allocBuf(dev, S * H * 2, true);
         }
-        eng.ane_branch = shim.allocBuf(dev, S * H * 2, false);
-        eng.ane_gdn_qkv = shim.allocBuf(dev, S * 10240 * 2, false);
-        eng.ane_gdn_z = shim.allocBuf(dev, S * 6144 * 2, false);
-        eng.ane_gdn_a = shim.allocBuf(dev, S * 48 * 2, false);
-        eng.ane_gdn_b = shim.allocBuf(dev, S * 48 * 2, false);
-        eng.ane_gdn_q = shim.allocBuf(dev, S * 16 * 128 * 4, false);
-        eng.ane_gdn_k = shim.allocBuf(dev, S * 16 * 128 * 4, false);
-        eng.ane_gdn_v = shim.allocBuf(dev, S * 48 * 128 * 4, false);
-        eng.ane_gdn_beta = shim.allocBuf(dev, S * 48 * 4, false);
-        eng.ane_gdn_g = shim.allocBuf(dev, S * 48 * 4, false);
-        eng.ane_gdn_y = shim.allocBuf(dev, S * 48 * 128 * 4, false);
-        eng.ane_gdn_gated = shim.allocBuf(dev, pad * 6144 * 2, false);
-        eng.ane_attn_q_lin = shim.allocBuf(dev, S * 12288 * 2, false);
-        eng.ane_attn_q = shim.allocBuf(dev, S * 24 * 256 * 2, false);
-        eng.ane_attn_k_lin = shim.allocBuf(dev, S * 1024 * 2, false);
-        eng.ane_attn_v_lin = shim.allocBuf(dev, S * 1024 * 2, false);
-        eng.ane_attn_gated = shim.allocBuf(dev, pad * 6144 * 2, false);
+        eng.ane_branch = shim.allocBuf(dev, S * H * 2, true);
+        eng.ane_gdn_qkv = shim.allocBuf(dev, S * 10240 * 2, true);
+        eng.ane_gdn_z = shim.allocBuf(dev, S * 6144 * 2, true);
+        eng.ane_gdn_a = shim.allocBuf(dev, S * 48 * 2, true);
+        eng.ane_gdn_b = shim.allocBuf(dev, S * 48 * 2, true);
+        eng.ane_gdn_q = shim.allocBuf(dev, S * 16 * 128 * 4, true);
+        eng.ane_gdn_k = shim.allocBuf(dev, S * 16 * 128 * 4, true);
+        eng.ane_gdn_v = shim.allocBuf(dev, S * 48 * 128 * 4, true);
+        eng.ane_gdn_beta = shim.allocBuf(dev, S * 48 * 4, true);
+        eng.ane_gdn_g = shim.allocBuf(dev, S * 48 * 4, true);
+        eng.ane_gdn_y = shim.allocBuf(dev, S * 48 * 128 * 4, true);
+        eng.ane_gdn_gated = shim.allocBuf(dev, pad * 6144 * 2, true);
+        eng.ane_attn_q_lin = shim.allocBuf(dev, S * 12288 * 2, true);
+        eng.ane_attn_q = shim.allocBuf(dev, S * 24 * 256 * 2, true);
+        eng.ane_attn_k_lin = shim.allocBuf(dev, S * 1024 * 2, true);
+        eng.ane_attn_v_lin = shim.allocBuf(dev, S * 1024 * 2, true);
+        eng.ane_attn_gated = shim.allocBuf(dev, pad * 6144 * 2, true);
         eng.ane_attn_cos = shim.allocBuf(dev, (2 * S) * 64 * 4, false);
         eng.ane_attn_sin = shim.allocBuf(dev, (2 * S) * 64 * 4, false);
         eng.ane_logits = shim.allocBuf(dev, V * 2, false);

@@ -241,8 +241,11 @@ pub const EngineLoop = struct {
             }
 
             if (new_requests.len == 0) {
-                const wait_us: u32 = if (self.embed_queue != null) 1_000 else 10_000;
-                self.request_queue.waitForWork(wait_us);
+                const expected = self.request_queue.loadWakeCounter();
+                const embed_empty = if (self.embed_queue) |eq| eq.isEmpty() else true;
+                if (self.request_queue.isEmpty() and embed_empty) {
+                    self.request_queue.waitWithCounter(expected, 10_000);
+                }
             }
         }
 
@@ -267,7 +270,7 @@ pub const EngineLoop = struct {
             } else {
                 task.err = error.EmbeddingNotSupported;
             }
-            task.done.store(true, .release);
+            task.markDone();
         }
     }
 
@@ -277,7 +280,7 @@ pub const EngineLoop = struct {
         defer self.allocator.free(tasks);
         for (tasks) |task| {
             task.err = err;
-            task.done.store(true, .release);
+            task.markDone();
         }
     }
 

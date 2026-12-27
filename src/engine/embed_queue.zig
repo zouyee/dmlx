@@ -16,6 +16,10 @@
 /// Same intrusive-list pattern as RequestQueue (wait-free push via CAS,
 /// drain via atomic swap + reversal for FIFO).
 const std = @import("std");
+const RequestQueue = @import("request_queue.zig").RequestQueue;
+
+const ul_compare_and_wait: u32 = 0x00000001;
+const ul_wake_all: u32 = 0x00000101;
 
 /// One pending embedding task: raw token ids in, L2-normalized embedding
 /// out. Owned by the pushing fiber; must stay valid until `done` is set.
@@ -26,15 +30,33 @@ pub const EmbedTask = struct {
     allocator: std.mem.Allocator,
     result: ?[]f32 = null,
     err: ?anyerror = null,
-    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 0 = pending, 1 = complete; ulock-backed so HTTP handlers never 1ms-poll.
+    done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     next: std.atomic.Value(?*EmbedTask) = std.atomic.Value(?*EmbedTask).init(null),
+
+    pub fn markDone(self: *EmbedTask) void {
+        self.done.store(1, .release);
+        _ = std.c.__ulock_wake(@bitCast(ul_wake_all), @ptrCast(&self.done), 0);
+    }
+
+    pub fn waitDone(self: *EmbedTask) void {
+        while (self.done.load(.acquire) == 0) {
+            _ = std.c.__ulock_wait(@bitCast(ul_compare_and_wait), @ptrCast(&self.done), 0, 100_000);
+        }
+    }
 };
 
 pub const EmbedQueue = struct {
     head: std.atomic.Value(?*EmbedTask),
+    /// Optional RequestQueue whose ulock wakes the idle engine thread on push.
+    wake_target: ?*RequestQueue = null,
 
     pub fn init() EmbedQueue {
         return .{ .head = std.atomic.Value(?*EmbedTask).init(null) };
+    }
+
+    pub fn isEmpty(self: *const EmbedQueue) bool {
+        return self.head.load(.acquire) == null;
     }
 
     /// Push a task (called from HTTP fiber, wait-free). The task must remain
@@ -46,6 +68,7 @@ pub const EmbedQueue = struct {
             if (self.head.cmpxchgWeak(current_head, task, .release, .monotonic)) |updated| {
                 current_head = updated;
             } else {
+                if (self.wake_target) |rq| rq.wake();
                 return;
             }
         }

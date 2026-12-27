@@ -202,24 +202,19 @@ fn errorBodyStatus(allocator: std.mem.Allocator, body: []const u8) u16 {
 // until response.created. Trivial to add later if a client needs it.
 // ------------------------------------------------------------------
 
-fn sendResponsesEvent(sse: *sse_mod.SSEWriter, allocator: std.mem.Allocator, event: []const u8, payload: []const u8) !void {
-    _ = allocator;
-    try sse.sendNamedEvent(event, payload);
-}
-
 /// Accumulate one token's text and emit the output_text.delta SSE event.
 fn deliverResponsesDelta(
     sse: *sse_mod.SSEWriter,
     allocator: std.mem.Allocator,
+    delta_buf: *std.ArrayList(u8),
     all_text: *std.ArrayList(u8),
     token_text: []const u8,
     resp_id: []const u8,
     msg_id: []const u8,
 ) !void {
     try all_text.appendSlice(allocator, token_text);
-    const delta_payload = try format.textDeltaPayload(allocator, resp_id, msg_id, token_text);
-    defer allocator.free(delta_payload);
-    try sendResponsesEvent(sse, allocator, "response.output_text.delta", delta_payload);
+    try format.formatTextDeltaInto(delta_buf, allocator, resp_id, msg_id, token_text);
+    try sse.sendNamedEvent("response.output_text.delta", delta_buf.items);
 }
 
 fn handleResponsesStream(
@@ -304,7 +299,7 @@ fn handleResponsesStream(
 
     const created_payload = try format.createdPayload(allocator, resp_id, created, escaped_model.items);
     defer allocator.free(created_payload);
-    try sendResponsesEvent(&sse, allocator, "response.created", created_payload);
+    try sse.sendNamedEvent("response.created", created_payload);
 
     _ = state.active_requests.fetchAdd(1, .monotonic);
     defer _ = state.active_requests.fetchSub(1, .monotonic);
@@ -329,6 +324,8 @@ fn handleResponsesStream(
 
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
+    var delta_buf = std.ArrayList(u8).empty;
+    defer delta_buf.deinit(allocator);
     var finish_reason: []const u8 = "stop";
     const family = openai_mod.toolFamily(state, req.model);
     const thinking_off = openai_mod.isThinkingDisabled(state, req);
@@ -402,7 +399,7 @@ fn handleResponsesStream(
                     // full output is available, after the loop.
                     try all_text.appendSlice(allocator, delta);
                 } else {
-                    deliverResponsesDelta(&sse, allocator, &all_text, delta, resp_id, msg_id) catch |err| {
+                    deliverResponsesDelta(&sse, allocator, &delta_buf, &all_text, delta, resp_id, msg_id) catch |err| {
                         streaming_mod.abortStream(io, req_state, allocator);
                         return err;
                     };
@@ -447,7 +444,7 @@ fn handleResponsesStream(
         if (store) try state.response_store.put(resp_id, failed_response);
         const failed_payload = try format.failedPayload(allocator, failed_response);
         defer allocator.free(failed_payload);
-        try sendResponsesEvent(&sse, allocator, "response.failed", failed_payload);
+        try sse.sendNamedEvent("response.failed", failed_payload);
         return;
     }
 
@@ -477,7 +474,7 @@ fn handleResponsesStream(
                     try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, "");
                     const added_payload = try format.itemAddedPayload(allocator, resp_id, item_buf.items, i);
                     defer allocator.free(added_payload);
-                    try sendResponsesEvent(&sse, allocator, "response.output_item.added", added_payload);
+                    try sse.sendNamedEvent("response.output_item.added", added_payload);
 
                     const args_done_payload = try format.functionCallArgumentsDonePayload(
                         allocator,
@@ -488,13 +485,13 @@ fn handleResponsesStream(
                         call.function.arguments,
                     );
                     defer allocator.free(args_done_payload);
-                    try sendResponsesEvent(&sse, allocator, "response.function_call_arguments.done", args_done_payload);
+                    try sse.sendNamedEvent("response.function_call_arguments.done", args_done_payload);
 
                     item_buf.clearRetainingCapacity();
                     try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, call.function.arguments);
                     const payload = try format.itemDonePayload(allocator, resp_id, item_buf.items, i);
                     defer allocator.free(payload);
-                    try sendResponsesEvent(&sse, allocator, "response.output_item.done", payload);
+                    try sse.sendNamedEvent("response.output_item.done", payload);
                 }
 
                 const final_response = try format.formatResponseJson(
@@ -512,7 +509,7 @@ fn handleResponsesStream(
                 if (store) try state.response_store.put(resp_id, final_response);
                 const completed_payload = try format.completedPayload(allocator, final_response);
                 defer allocator.free(completed_payload);
-                try sendResponsesEvent(&sse, allocator, "response.completed", completed_payload);
+                try sse.sendNamedEvent("response.completed", completed_payload);
                 return;
             }
         }
@@ -526,23 +523,22 @@ fn handleResponsesStream(
             try format.appendMessageItem(&item_buf, allocator, msg_id, "");
             const added_payload = try format.itemAddedPayload(allocator, resp_id, item_buf.items, 0);
             defer allocator.free(added_payload);
-            try sendResponsesEvent(&sse, allocator, "response.output_item.added", added_payload);
+            try sse.sendNamedEvent("response.output_item.added", added_payload);
 
-            const delta_payload = try format.textDeltaPayload(allocator, resp_id, msg_id, all_text.items);
-            defer allocator.free(delta_payload);
-            try sendResponsesEvent(&sse, allocator, "response.output_text.delta", delta_payload);
+            try format.formatTextDeltaInto(&delta_buf, allocator, resp_id, msg_id, all_text.items);
+            try sse.sendNamedEvent("response.output_text.delta", delta_buf.items);
 
             item_buf.clearRetainingCapacity();
             try format.appendMessageItem(&item_buf, allocator, msg_id, all_text.items);
             const done_payload = try format.itemDonePayload(allocator, resp_id, item_buf.items, 0);
             defer allocator.free(done_payload);
-            try sendResponsesEvent(&sse, allocator, "response.output_item.done", done_payload);
+            try sse.sendNamedEvent("response.output_item.done", done_payload);
         }
     }
 
     const done_payload = try format.textDonePayload(allocator, resp_id, msg_id, all_text.items);
     defer allocator.free(done_payload);
-    try sendResponsesEvent(&sse, allocator, "response.output_text.done", done_payload);
+    try sse.sendNamedEvent("response.output_text.done", done_payload);
 
     const output_json = try format.buildTextOutputJson(allocator, msg_id, all_text.items);
     defer allocator.free(output_json);
@@ -561,7 +557,7 @@ fn handleResponsesStream(
     if (store) try state.response_store.put(resp_id, final_response);
     const completed_payload = try format.completedPayload(allocator, final_response);
     defer allocator.free(completed_payload);
-    try sendResponsesEvent(&sse, allocator, "response.completed", completed_payload);
+    try sse.sendNamedEvent("response.completed", completed_payload);
 }
 
 test "errorBodyStatus maps server_error to 500, others to 400" {

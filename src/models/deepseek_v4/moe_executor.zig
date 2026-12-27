@@ -599,21 +599,22 @@ pub const Dsv4MoeExecutor = struct {
             }
         }
 
-        // 2. Shared expert across all B tokens on GPU.
+        // 2. Submit shared expert GPU work async so it overlaps with wave-0 SSD preads.
         const x_dst: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_x).?));
         @memcpy(x_dst[0 .. batch_tokens * dim], x_normed_all[0 .. batch_tokens * dim]);
+        const se_cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
+        var se_waited = false;
+        defer {
+            if (!se_waited) c_mtl.dmlx_mtl_cmdbuf_wait(se_cb);
+            c_mtl.dmlx_mtl_release(se_cb);
+        }
         {
-            const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
-            defer c_mtl.dmlx_mtl_release(cb);
-            const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
+            const enc = c_mtl.dmlx_mtl_enc_compute(se_cb, 0) orelse return error.MetalEncoderFailed;
             defer c_mtl.dmlx_mtl_release(enc);
             self.encSharedExpert(enc, layer_idx, @intCast(batch_tokens));
             c_mtl.dmlx_mtl_enc_end(enc);
-            if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_se_batch") != 0) {
-                return error.MetalCommandFailed;
-            }
+            c_mtl.dmlx_mtl_cmdbuf_commit(se_cb);
         }
-        const se_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_se_out).?));
 
         // Per-(token, rank) output staging so final accumulation matches scalar rank order.
         const pair_outs = try self.allocator.alloc(f32, batch_tokens * k * dim);
@@ -623,122 +624,118 @@ pub const Dsv4MoeExecutor = struct {
         const st = &(self.streaming orelse return error.StreamingMoeNotInitialized);
         const use_bucket6 = self.canUseFast6() and self.pso_bucket6_gate_up != null and self.pso_bucket6_down != null;
         const wave_cap = @min(if (use_bucket6) @as(usize, 6) else MAX_TOP_K, st.cache.slots.len);
+        const bin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_in).?));
+        const bout_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_out).?));
+
         var u_off: usize = 0;
         while (u_off < n_unique) {
             const wave_n = @min(wave_cap, n_unique - u_off);
             const wave_eids = unique_eids[u_off .. u_off + wave_n];
             var handle = try st.beginLayer(layer_idx, wave_eids);
             defer st.endLayer(&handle);
-            try st.waitMissing(&handle);
 
-            if (use_bucket6 and wave_n <= 6) {
-                var wrapped: [6]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** 6;
-                defer for (&wrapped) |*ws| ws.deinit();
-                var slot_bufs: [6]*anyopaque = undefined;
-                var slot_offs: [6]usize = undefined;
-                var group_counts = [_]u32{0} ** 6;
-                var match_toks: [max_pairs]usize = undefined;
-                var match_ranks: [max_pairs]usize = undefined;
-                var total_rows: usize = 0;
+            // Dispatch resident hits first (overlaps with SSD preads for missing experts), then missing.
+            const phases = [_]struct { pos: []const usize, slots: []const usize, is_missing: bool }{
+                .{ .pos = handle.plan.resident_expert_pos[0..handle.plan.resident_count], .slots = handle.plan.resident_slots[0..handle.plan.resident_count], .is_missing = false },
+                .{ .pos = handle.plan.missing_expert_pos[0..handle.plan.missing_count], .slots = handle.plan.missing_slots[0..handle.plan.missing_count], .is_missing = true },
+            };
+            for (phases) |ph| {
+                if (ph.is_missing) try st.waitMissing(&handle);
+                if (ph.pos.len == 0) continue;
 
-                const bin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_in).?));
-                for (0..wave_n) |wi| {
-                    const eid = wave_eids[wi];
-                    const slot = handle.plan.slot_for_expert[wi];
-                    wrapped[wi] = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
-                    if (wrapped[wi].buf == null) return error.MetalNoCopyWrapFailed;
-                    slot_bufs[wi] = wrapped[wi].buf.?;
-                    slot_offs[wi] = wrapped[wi].offset;
-
-                    var cnt: u32 = 0;
-                    for (0..batch_tokens) |t| {
-                        for (0..k) |r| {
-                            if (pair_eids[t * k + r] == eid) {
-                                match_toks[total_rows] = t;
-                                match_ranks[total_rows] = r;
-                                @memcpy(bin_ptr[total_rows * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
-                                total_rows += 1;
-                                cnt += 1;
-                            }
-                        }
-                    }
-                    group_counts[wi] = cnt;
-                }
-                if (total_rows > 0) {
-                    for (wave_n..6) |pad_i| {
-                        slot_bufs[pad_i] = slot_bufs[0];
-                        slot_offs[pad_i] = slot_offs[0];
-                    }
-                    const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
-                    defer c_mtl.dmlx_mtl_release(cb);
-                    const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
-                    defer c_mtl.dmlx_mtl_release(enc);
-
-                    self.encBucket6Experts(enc, slot_bufs, slot_offs, group_counts, @intCast(total_rows));
-                    c_mtl.dmlx_mtl_enc_end(enc);
-                    if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket6") != 0) {
-                        return error.MetalCommandFailed;
-                    }
-
-                    const bout_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_out).?));
-                    for (0..total_rows) |ri| {
-                        const dst = pair_outs[(match_toks[ri] * k + match_ranks[ri]) * dim ..][0..dim];
-                        @memcpy(dst, bout_ptr[ri * dim ..][0..dim]);
-                    }
-                }
-            } else {
-                for (0..wave_n) |wi| {
-                    const eid = wave_eids[wi];
+                if (use_bucket6 and ph.pos.len <= 6) {
+                    var wrapped: [6]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** 6;
+                    defer for (&wrapped) |*ws| ws.deinit();
+                    var slot_bufs: [6]*anyopaque = undefined;
+                    var slot_offs: [6]usize = undefined;
+                    var group_counts = [_]u32{0} ** 6;
                     var match_toks: [max_pairs]usize = undefined;
                     var match_ranks: [max_pairs]usize = undefined;
-                    var m_count: usize = 0;
-                    for (0..batch_tokens) |t| {
-                        for (0..k) |r| {
-                            if (pair_eids[t * k + r] == eid) {
-                                match_toks[m_count] = t;
-                                match_ranks[m_count] = r;
-                                m_count += 1;
+                    var total_rows: usize = 0;
+
+                    for (ph.pos, ph.slots, 0..) |wi, slot, gi| {
+                        const eid = wave_eids[wi];
+                        wrapped[gi] = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
+                        if (wrapped[gi].buf == null) return error.MetalNoCopyWrapFailed;
+                        slot_bufs[gi] = wrapped[gi].buf.?;
+                        slot_offs[gi] = wrapped[gi].offset;
+                        var cnt: u32 = 0;
+                        for (0..batch_tokens) |t| {
+                            for (0..k) |r| {
+                                if (pair_eids[t * k + r] == eid) {
+                                    match_toks[total_rows] = t;
+                                    match_ranks[total_rows] = r;
+                                    @memcpy(bin_ptr[total_rows * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
+                                    total_rows += 1;
+                                    cnt += 1;
+                                }
                             }
                         }
+                        group_counts[gi] = cnt;
                     }
-                    if (m_count == 0) continue;
-
-                    const slot = handle.plan.slot_for_expert[wi];
-                    var ws = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
-                    defer ws.deinit();
-                    if (ws.buf == null) return error.MetalNoCopyWrapFailed;
-
-                    const bin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_in).?));
-                    var m_off: usize = 0;
-                    while (m_off < m_count) {
-                        const chunk_m = @min(self.cfg.max_batch_tokens, m_count - m_off);
-                        for (0..chunk_m) |mi| {
-                            const t = match_toks[m_off + mi];
-                            @memcpy(bin_ptr[mi * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
+                    if (total_rows > 0) {
+                        for (ph.pos.len..6) |pad_i| {
+                            slot_bufs[pad_i] = slot_bufs[0];
+                            slot_offs[pad_i] = slot_offs[0];
                         }
-
                         const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
                         defer c_mtl.dmlx_mtl_release(cb);
                         const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
                         defer c_mtl.dmlx_mtl_release(enc);
-
-                        self.encBucketMxfp4Expert(enc, ws.buf.?, ws.offset, @intCast(chunk_m));
+                        self.encBucket6Experts(enc, slot_bufs, slot_offs, group_counts, @intCast(total_rows));
                         c_mtl.dmlx_mtl_enc_end(enc);
-                        if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket") != 0) {
-                            return error.MetalCommandFailed;
+                        if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket6") != 0) return error.MetalCommandFailed;
+                        for (0..total_rows) |ri| {
+                            @memcpy(pair_outs[(match_toks[ri] * k + match_ranks[ri]) * dim ..][0..dim], bout_ptr[ri * dim ..][0..dim]);
                         }
-
-                        const bout_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_out).?));
-                        for (0..chunk_m) |mi| {
-                            const dst = pair_outs[(match_toks[m_off + mi] * k + match_ranks[m_off + mi]) * dim ..][0..dim];
-                            @memcpy(dst, bout_ptr[mi * dim ..][0..dim]);
+                    }
+                } else {
+                    for (ph.pos, ph.slots) |wi, slot| {
+                        const eid = wave_eids[wi];
+                        var match_toks: [max_pairs]usize = undefined;
+                        var match_ranks: [max_pairs]usize = undefined;
+                        var m_count: usize = 0;
+                        for (0..batch_tokens) |t| {
+                            for (0..k) |r| {
+                                if (pair_eids[t * k + r] == eid) {
+                                    match_toks[m_count] = t;
+                                    match_ranks[m_count] = r;
+                                    m_count += 1;
+                                }
+                            }
                         }
-                        m_off += chunk_m;
+                        if (m_count == 0) continue;
+                        var ws = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
+                        defer ws.deinit();
+                        if (ws.buf == null) return error.MetalNoCopyWrapFailed;
+                        var m_off: usize = 0;
+                        while (m_off < m_count) {
+                            const chunk_m = @min(self.cfg.max_batch_tokens, m_count - m_off);
+                            for (0..chunk_m) |mi| {
+                                @memcpy(bin_ptr[mi * dim ..][0..dim], x_normed_all[match_toks[m_off + mi] * dim ..][0..dim]);
+                            }
+                            const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
+                            defer c_mtl.dmlx_mtl_release(cb);
+                            const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
+                            defer c_mtl.dmlx_mtl_release(enc);
+                            self.encBucketMxfp4Expert(enc, ws.buf.?, ws.offset, @intCast(chunk_m));
+                            c_mtl.dmlx_mtl_enc_end(enc);
+                            if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket") != 0) return error.MetalCommandFailed;
+                            for (0..chunk_m) |mi| {
+                                @memcpy(pair_outs[(match_toks[m_off + mi] * k + match_ranks[m_off + mi]) * dim ..][0..dim], bout_ptr[mi * dim ..][0..dim]);
+                            }
+                            m_off += chunk_m;
+                        }
                     }
                 }
             }
             u_off += wave_n;
         }
+
+        c_mtl.dmlx_mtl_cmdbuf_wait(se_cb);
+        se_waited = true;
+        if (c_mtl.dmlx_mtl_cmdbuf_has_error(se_cb) != 0) return error.MetalCommandFailed;
+        const se_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_se_out).?));
 
         // Deterministic combine in scalar rank order, adding shared expert last.
         for (0..batch_tokens) |t| {

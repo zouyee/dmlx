@@ -24,7 +24,7 @@ const kv_slab = @import("../common/kv_slab.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const draft_tree = @import("../common/draft_tree.zig");
-const native_df2 = @import("../qwen4/native_dflash2.zig");
+const native_df2 = @import("../common/native_dflash2.zig");
 const mrope_mod = @import("mrope.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -39,29 +39,7 @@ const INITIAL_KV_CAP: i32 = 1024;
 const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_SNAP_TOKENS: usize = 32768;
 
-const NativeQ4 = struct {
-    w: Buf = .{},
-    scales: Buf = .{},
-    biases: Buf = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-
-    fn deinit(self: *NativeQ4, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.biases);
-    }
-
-    fn toView(self: *const NativeQ4) q38_nv.Qwen38Q4View {
-        return .{
-            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
-            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
-            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
-            .k = self.k,
-            .n = self.n,
-        };
-    }
-};
+const NativeQ4 = nw.NativeQ4For(q38_nv.Qwen38Q4View);
 
 const NativeLayerWeights = struct {
     is_attn: bool = false,
@@ -699,6 +677,7 @@ pub const Qwen38NativeRunner = struct {
         out_logits_f32: ?[]f32,
     ) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
+        if (self.df2) |d| d.sync();
         const vocab: usize = @intCast(self.cfg.vocab_size);
         if (out_logits_f32) |dst| {
             if (dst.len < vocab) return error.OutputBufferTooSmall;
@@ -1042,16 +1021,7 @@ pub const Qwen38NativeRunner = struct {
             self.spec.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
         }
         if (n_draft == 0) {
-            const one = [_]u32{anchor_tok};
-            if (sample_params) |p| {
-                const logits = try self.allocator.alloc(f32, self.cfg.vocab_size);
-                defer self.allocator.free(logits);
-                _ = try self.forwardTokens(&one, logits);
-                out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
-            } else {
-                out_tokens[0] = try self.forwardTokens(&one, null);
-            }
-            return 1;
+            return native_spec.plainStepFallback(self, self.cfg.vocab_size, anchor_tok, sample_params, out_tokens);
         }
 
         const L: usize = @min(1 + n_draft, @min(@as(usize, 16), out_tokens.len));

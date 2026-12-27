@@ -582,7 +582,7 @@ fn encQmmM16CachedF(
         encGenericQ4(e, enc, ec, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, input_is_f16, is_f32_out);
         return;
     }
-    const dims = [4]i32{ M, out_stride, n_off, out_off };
+    const dims = [5]i32{ M, out_stride, n_off, out_off, @intCast(q.k) };
     ec.setPso(enc, pso);
     ec.setBuf(enc, x, x_off, 0);
     vc.ecSetQ4(enc, ec, q, 1);
@@ -665,7 +665,7 @@ fn encQmmBn32(
     out_off: i32,
     wk: i32,
 ) void {
-    const dims = [4]i32{ M, out_stride, n_off, out_off };
+    const dims = [5]i32{ M, out_stride, n_off, out_off, @intCast(q.k) };
     ec.setPso(enc, pso);
     ec.setBuf(enc, x, x_off, 0);
     vc.ecSetQ4(enc, ec, q, 1);
@@ -698,7 +698,7 @@ fn encLmHeadF(
         return;
     }
     if (e.pso_qmm_lm_head_nsplit != null and @rem(N_cur, 64) == 0) {
-        const dims = [4]i32{ M, out_stride, n_off, out_off };
+        const dims = [5]i32{ M, out_stride, n_off, out_off, @intCast(q.k) };
         ec.setPso(enc, e.pso_qmm_lm_head_nsplit);
         ec.setBuf(enc, x, x_off, 0);
         vc.ecSetQ4(enc, ec, q, 1);
@@ -875,7 +875,7 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
 
     const d = dev.?;
     e.pso_rmsnorm = shim.makePso(d, lib, "df2_rmsnorm", "dflash2_native");
-    const is_q8_draft = (is_q4 and desc.draft_bits == 8);
+    const is_q8_draft = (desc.draft_bits == 8);
     if (is_generic_q4) {
         e.wk_H = 8;
         e.swiglu_wk = 8;
@@ -883,65 +883,42 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
         e.wk_fc = 8;
         e.wk_sel = 8;
     } else if (is_q4) {
-        e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_k2048", "dflash2_native");
-        e.pso_qmm_lm_head_nsplit = shim.makePso(d, lib, "df2_qmm_k2048_nsplit", "dflash2_native");
-        if (is_q8_draft) {
-            e.pso_qmm_k5120 = shim.makePso(d, lib, "df2_qmm_q8_k2048", "dflash2_native");
-            e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_q8_k2048_f32", "dflash2_native");
-            e.pso_qmm_k17408 = shim.makePso(d, lib, "df2_qmm_q8_k6144", "dflash2_native");
-            e.pso_qmm_k25600 = shim.makePso(d, lib, "df2_qmm_q8_k10240", "dflash2_native");
-            e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
-            e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_q8_k2048", "dflash2_native");
-            e.pso_qkv_k2048 = shim.makePso(d, lib, "df2_qkv_qmm_q8_k2048", "dflash2_native");
-            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_q8_k2048_m16", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_qmm_q8_k2048_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
-            e.pso_qmm_k6144_m16 = shim.makePso(d, lib, "df2_qmm_q8_k6144_m16", "dflash2_native");
-            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_q8_k2048_m16", "dflash2_native");
-            e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_k2048_m16", "dflash2_native");
-        } else {
-            e.pso_qmm_k5120 = shim.retain(e.pso_qmm_lm_head);
-            e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_k2048_f32", "dflash2_native");
-            e.pso_qmm_k17408 = shim.makePso(d, lib, "df2_qmm_k6144", "dflash2_native");
-            e.pso_qmm_k25600 = shim.makePso(d, lib, "df2_qmm_k10240", "dflash2_native");
-            e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
-            e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_k2048", "dflash2_native");
-            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_k2048_m16", "dflash2_native");
-            e.pso_qkv_k2048 = shim.makePso(d, lib, "df2_qkv_qmm_k2048", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_qmm_k2048_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
-            e.pso_qmm_k6144_m16 = shim.makePso(d, lib, "df2_qmm_k6144_m16", "dflash2_native");
-            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_k2048_m16", "dflash2_native");
-            e.pso_qmm_lm_head_m16 = shim.retain(e.pso_qmm_k2048_m16);
-        }
+        e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_q4_wk8", "dflash2_native");
+        e.pso_qmm_lm_head_nsplit = shim.makePso(d, lib, "df2_qmm_nsplit", "dflash2_native");
+        e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_q4_wk8_m16", "dflash2_native");
+        e.pso_qmm_k5120 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8", "dflash2_native") else shim.retain(e.pso_qmm_lm_head);
+        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_f32" else "df2_qmm_q4_wk8_f32", "dflash2_native");
+        e.pso_qmm_k17408 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk16" else "df2_qmm_q4_wk16", "dflash2_native");
+        e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k17408);
+        e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
+        e.pso_swiglu_k5120 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk4" else "df2_swiglu_q4_wk4", "dflash2_native");
+        e.pso_qkv_k2048 = shim.makePso(d, lib, if (is_q8_draft) "df2_qkv_q8_wk8" else "df2_qkv_q4_wk8", "dflash2_native");
+        e.pso_qmm_k2048_m16 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8_m16", "dflash2_native") else shim.retain(e.pso_qmm_lm_head_m16);
+        e.pso_qkv_k2048_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qkv_q8_wk8_m16" else "df2_qkv_q4_wk8_m16", "dflash2_native");
+        e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
+        e.pso_qmm_k6144_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk16_m16" else "df2_qmm_q4_wk16_m16", "dflash2_native");
+        e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk4_m16" else "df2_swiglu_q4_wk4_m16", "dflash2_native");
         e.wk_H = 8;
         e.swiglu_wk = 4;
         e.wk_I = 16;
         e.wk_fc = 16;
         e.wk_sel = 8;
     } else if (is_ink2) {
-        e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_k2304", "dflash2_native");
-        e.pso_qmm_lm_head_nsplit = shim.makePso(d, lib, "df2_qmm_k2304_nsplit", "dflash2_native");
-        e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_k2304_m16", "dflash2_native");
-        if (desc.draft_bits == 8) {
-            e.pso_qmm_k5120 = shim.makePso(d, lib, "df2_qmm_q8_k2304", "dflash2_native");
-            e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_q8_k2304_f32", "dflash2_native");
-            e.pso_qmm_k17408 = shim.makePso(d, lib, "df2_qmm_q8_k6912", "dflash2_native");
-            e.pso_qmm_k25600 = shim.makePso(d, lib, "df2_qmm_q8_k9216", "dflash2_native");
-            e.pso_qmm_k4096 = shim.makePso(d, lib, "df2_qmm_q8_k4096", "dflash2_native");
-            e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_q8_k2304", "dflash2_native");
-            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_q8_k2304_m16", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_qmm_q8_k2304_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.makePso(d, lib, "df2_qmm_q8_k4096_m16", "dflash2_native");
-            e.pso_qmm_k6144_m16 = shim.makePso(d, lib, "df2_qmm_q8_k6912_m16", "dflash2_native");
-            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_q8_k2304_m16", "dflash2_native");
-        } else {
-            e.pso_qmm_k5120 = shim.retain(e.pso_qmm_lm_head);
-            e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_k2304_f32", "dflash2_native");
-            e.pso_qmm_k17408 = shim.makePso(d, lib, "df2_qmm_k6912", "dflash2_native");
-            e.pso_qmm_k25600 = shim.makePso(d, lib, "df2_qmm_k9216", "dflash2_native");
-            e.pso_qmm_k4096 = shim.makePso(d, lib, "df2_qmm_k4096", "dflash2_native");
-            e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_k2304", "dflash2_native");
+        e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_q4_wk9", "dflash2_native");
+        e.pso_qmm_lm_head_nsplit = shim.makePso(d, lib, "df2_qmm_nsplit", "dflash2_native");
+        e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_q4_wk9_m16", "dflash2_native");
+        e.pso_qmm_k5120 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk9", "dflash2_native") else shim.retain(e.pso_qmm_lm_head);
+        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk9_f32" else "df2_qmm_q4_wk9_f32", "dflash2_native");
+        e.pso_qmm_k17408 = shim.retain(e.pso_qmm_k5120);
+        e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k5120);
+        e.pso_qmm_k4096 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_q4_wk8", "dflash2_native");
+        e.pso_swiglu_k5120 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk6" else "df2_swiglu_q4_wk6", "dflash2_native");
+        if (is_q8_draft) {
+            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_q8_wk9_m16", "dflash2_native");
+            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_q8_wk9_m16", "dflash2_native");
+            e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
+            e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k2048_m16);
+            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_q8_wk6_m16", "dflash2_native");
         }
         e.wk_H = 9;
         e.swiglu_wk = 6;
@@ -951,53 +928,38 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
     } else if (is_muse) {
         e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_k6656", "dflash2_native");
         e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_k6656_m16", "dflash2_native");
-        if (desc.draft_bits == 8) {
-            e.pso_qmm_k5120 = shim.makePso(d, lib, "df2_qmm_q8_k6656", "dflash2_native");
-            e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_q8_k6656_f32", "dflash2_native");
-            e.pso_qmm_k17408 = shim.makePso(d, lib, "df2_qmm_q8_k19968_m16", "dflash2_native");
-            e.pso_qmm_k25600 = shim.makePso(d, lib, "df2_qmm_q8_k33280", "dflash2_native");
-            e.pso_qmm_k4096 = shim.makePso(d, lib, "df2_qmm_q8_k4096", "dflash2_native");
-            e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_q8_k6656_m16", "dflash2_native");
-            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_q8_k6656_m16", "dflash2_native");
-            e.pso_qmm_k5120_m16_f32 = shim.makePso(d, lib, "df2_qmm_q8_k6656_m16_f32", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_qmm_q8_k6656_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.makePso(d, lib, "df2_qmm_q8_k4096_wk8_m16", "dflash2_native");
-            e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k17408);
-            e.pso_swiglu_k2048_m16 = shim.retain(e.pso_swiglu_k5120);
-        } else {
-            e.pso_qmm_k5120 = shim.retain(e.pso_qmm_lm_head);
-            e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_k6656_f32", "dflash2_native");
-            e.pso_qmm_k17408 = shim.makePso(d, lib, "df2_qmm_k19968_m16", "dflash2_native");
-            e.pso_qmm_k25600 = shim.makePso(d, lib, "df2_qmm_k33280", "dflash2_native");
-            e.pso_qmm_k4096 = shim.makePso(d, lib, "df2_qmm_k4096", "dflash2_native");
-            e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_k6656_m16", "dflash2_native");
-            e.pso_qmm_k2048_m16 = shim.retain(e.pso_qmm_lm_head_m16);
-            e.pso_qmm_k5120_m16_f32 = shim.makePso(d, lib, "df2_qmm_k6656_m16_f32", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_qmm_k6656_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.makePso(d, lib, "df2_qmm_k4096_m16", "dflash2_native");
-            e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k17408);
-            e.pso_swiglu_k2048_m16 = shim.retain(e.pso_swiglu_k5120);
-        }
+        e.pso_qmm_k5120 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8", "dflash2_native") else shim.retain(e.pso_qmm_lm_head);
+        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_f32" else "df2_qmm_k6656_f32", "dflash2_native");
+        e.pso_qmm_k2048_m16 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8_m16", "dflash2_native") else shim.retain(e.pso_qmm_lm_head_m16);
+        e.pso_qmm_k17408 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_k19968_m16", "dflash2_native");
+        e.pso_qmm_k25600 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_k33280", "dflash2_native");
+        e.pso_qmm_k4096 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_k4096", "dflash2_native");
+        e.pso_swiglu_k5120 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk8_m16" else "df2_swiglu_k6656_m16", "dflash2_native");
+        e.pso_qmm_k5120_m16_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_m16_f32" else "df2_qmm_k6656_m16_f32", "dflash2_native");
+        e.pso_qkv_k2048_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qkv_q8_wk8_m16" else "df2_qkv_qmm_k6656_m16", "dflash2_native");
+        e.pso_qmm_o_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_k4096_m16", "dflash2_native");
+        e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k17408);
+        e.pso_swiglu_k2048_m16 = shim.retain(e.pso_swiglu_k5120);
         e.wk_H = 8;
         e.swiglu_wk = 8;
         e.wk_I = 8;
         e.wk_fc = 8;
         e.wk_sel = 8;
     } else {
-        e.pso_qmm_k5120 = shim.makePso(d, lib, "df2_qmm_k5120", "dflash2_native");
+        e.pso_qmm_k5120 = shim.makePso(d, lib, "df2_qmm_q4_wk8", "dflash2_native");
         e.pso_qmm_lm_head = shim.retain(e.pso_qmm_k5120);
-        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_k5120_f32", "dflash2_native");
-        e.pso_qmm_k17408 = shim.makePso(d, lib, "df2_qmm_k17408", "dflash2_native");
-        e.pso_qmm_k25600 = shim.makePso(d, lib, "df2_qmm_k25600", "dflash2_native");
-        e.pso_qmm_k4096 = shim.makePso(d, lib, "df2_qmm_k4096", "dflash2_native");
-        e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_k5120", "dflash2_native");
-        e.pso_qkv_k2048 = shim.makePso(d, lib, "df2_qkv_qmm_k5120", "dflash2_native");
+        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_q4_wk8_f32", "dflash2_native");
+        e.pso_qmm_k17408 = shim.retain(e.pso_qmm_k5120);
+        e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k5120);
+        e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
+        e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_q4_wk8", "dflash2_native");
+        e.pso_qkv_k2048 = shim.makePso(d, lib, "df2_qkv_q4_wk8", "dflash2_native");
         if (desc.is_dspine == 0) {
-            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_k5120_m16", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_qmm_k5120_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.makePso(d, lib, "df2_qmm_k4096_m16", "dflash2_native");
-            e.pso_qmm_k6144_m16 = shim.makePso(d, lib, "df2_qmm_k17408_m16", "dflash2_native");
-            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_k5120_m16", "dflash2_native");
+            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_q4_wk8_m16", "dflash2_native");
+            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_q4_wk8_m16", "dflash2_native");
+            e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
+            e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k2048_m16);
+            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_q4_wk8_m16", "dflash2_native");
             e.pso_qmm_lm_head_m16 = shim.retain(e.pso_qmm_k2048_m16);
         }
         e.wk_H = 8;
@@ -1220,66 +1182,68 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
     const batch_rows: usize = if (has_m16) @max(DF2_MAX_DRAFT_SLOTS * 8, blk_rows) else blk_rows;
     const pair_p: usize = if (blk_rows > 8) blk_rows else if (has_m16) 16 else 7;
     const batch_p: usize = if (has_m16) @max(DF2_MAX_DRAFT_SLOTS * 8, blk_rows) else (blk_rows - 1);
-    const buf_H: usize = @max(@as(usize, @intCast(e.H)), 5120);
-    const buf_I: usize = @max(@as(usize, @intCast(e.I)), 17408);
-    const buf_Q: usize = @max(@as(usize, @intCast(e.nh * e.hd)), 4096);
-    const buf_KV: usize = @max(@as(usize, @intCast(e.nkv * e.hd)), 1024);
-    const dyn_w: usize = @intCast(@max(0, 2 * e.conv_ks * e.conv_g));
-    const buf_DYN: usize = @max(dyn_w, 1280);
-    const buf_FC_IN: usize = @max(5 * @as(usize, @intCast(e.H)), 25600);
-    const buf_nh: usize = @max(@as(usize, @intCast(e.nh)), 32);
-    const buf_hd: usize = @max(@as(usize, @intCast(e.hd)), 128);
+    const partial_rows: usize = @max(@as(usize, 16), blk_rows);
+    const buf_H: usize = @max(@as(usize, @intCast(e.H)), 1);
+    const buf_I: usize = @max(@as(usize, @intCast(e.I)), 1);
+    const buf_Q: usize = @max(@as(usize, @intCast(e.nh * e.hd)), 1);
+    const buf_KV: usize = @max(@as(usize, @intCast(e.nkv * e.hd)), 1);
+    const buf_DYN: usize = @max(@as(usize, @intCast(@max(0, 2 * e.conv_ks * e.conv_g))), 1);
+    const buf_FC_IN: usize = @max(@as(usize, @intCast(e.fc.k)), 1);
+    const buf_nh: usize = @max(@as(usize, @intCast(e.nh)), 1);
+    const buf_hd: usize = @max(@as(usize, @intCast(e.hd)), 1);
 
-    e.buf_h = shim.allocBuf(d, batch_rows * buf_H * 2, false);
-    e.buf_xn = shim.allocBuf(d, batch_rows * buf_H * 2, false);
-    e.buf_dyn = shim.allocBuf(d, batch_rows * buf_DYN * 2, false);
-    e.buf_prep = shim.allocBuf(d, batch_rows * buf_H * 2, false);
-    e.buf_q = shim.allocBuf(d, batch_rows * buf_Q * 2, false);
-    e.buf_pk = shim.allocBuf(d, batch_rows * buf_KV * 2, false);
-    e.buf_pv = shim.allocBuf(d, batch_rows * buf_KV * 2, false);
-    e.buf_attn_out = shim.allocBuf(d, batch_rows * buf_Q * 2, false);
-    e.buf_branch = shim.allocBuf(d, batch_rows * buf_H * 2, false);
-    e.buf_mlp_mid = shim.allocBuf(d, batch_rows * buf_I * 2, false);
-    e.buf_partial_o = shim.allocBuf(d, 2 * 8 * buf_nh * DF2_MAX_SPLITS * buf_hd * 4, false);
-    e.buf_partial_m = shim.allocBuf(d, 2 * 8 * buf_nh * DF2_MAX_SPLITS * 4, false);
-    e.buf_partial_l = shim.allocBuf(d, 2 * 8 * buf_nh * DF2_MAX_SPLITS * 4, false);
-    e.buf_logits = shim.allocBuf(d, pair_p * @as(usize, @intCast(e.vocab)) * 2, false);
-    e.buf_hp = shim.allocBuf(d, batch_p * 256 * 4, false);
-    e.buf_cand_ids = shim.allocBuf(d, batch_p * 64 * 4, false);
-    e.buf_unary = shim.allocBuf(d, batch_p * 64 * 4, false);
-    e.buf_topk_part_ids = shim.allocBuf(d, pair_p * 32 * 64 * 4, false);
-    e.buf_topk_part_vals = shim.allocBuf(d, pair_p * 32 * 64 * 4, false);
+    var rl = vc.ResidencyList{};
+    defer rl.deinit();
 
-    e.buf_tap_gather = shim.allocBuf(d, DF2_MAX_OBS_ROWS * buf_FC_IN * 2, false);
-    e.buf_ctx_proj = shim.allocBuf(d, DF2_MAX_OBS_ROWS * buf_H * 2, false);
-    e.buf_ctx_norm = shim.allocBuf(d, DF2_MAX_OBS_ROWS * buf_H * 2, false);
+    // CPU-touched buffers stay Shared; all GPU-only scratch uses Private storage.
+    e.buf_h = vc.allocShared(d, batch_rows * buf_H * 2, &rl);
+    e.buf_xn = vc.allocPrivate(d, batch_rows * buf_H * 2, &rl);
+    e.buf_dyn = vc.allocPrivate(d, batch_rows * buf_DYN * 2, &rl);
+    e.buf_prep = vc.allocShared(d, batch_rows * buf_H * 2, &rl);
+    e.buf_q = vc.allocPrivate(d, batch_rows * buf_Q * 2, &rl);
+    e.buf_pk = vc.allocPrivate(d, batch_rows * buf_KV * 2, &rl);
+    e.buf_pv = vc.allocPrivate(d, batch_rows * buf_KV * 2, &rl);
+    e.buf_attn_out = vc.allocPrivate(d, batch_rows * buf_Q * 2, &rl);
+    e.buf_branch = vc.allocPrivate(d, batch_rows * buf_H * 2, &rl);
+    e.buf_mlp_mid = vc.allocPrivate(d, batch_rows * buf_I * 2, &rl);
+    e.buf_partial_o = vc.allocPrivate(d, partial_rows * buf_nh * DF2_MAX_SPLITS * buf_hd * 4, &rl);
+    e.buf_partial_m = vc.allocPrivate(d, partial_rows * buf_nh * DF2_MAX_SPLITS * 4, &rl);
+    e.buf_partial_l = vc.allocPrivate(d, partial_rows * buf_nh * DF2_MAX_SPLITS * 4, &rl);
+    e.buf_logits = vc.allocPrivate(d, pair_p * @as(usize, @intCast(e.vocab)) * 2, &rl);
+    e.buf_hp = vc.allocShared(d, batch_p * 256 * 4, &rl);
+    e.buf_cand_ids = vc.allocShared(d, batch_p * 64 * 4, &rl);
+    e.buf_unary = vc.allocShared(d, batch_p * 64 * 4, &rl);
+    e.buf_topk_part_ids = vc.allocPrivate(d, pair_p * 32 * 64 * 4, &rl);
+    e.buf_topk_part_vals = vc.allocPrivate(d, pair_p * 32 * 64 * 4, &rl);
+
+    e.buf_tap_gather = vc.allocShared(d, DF2_MAX_OBS_ROWS * buf_FC_IN * 2, &rl);
+    e.buf_ctx_proj = vc.allocPrivate(d, DF2_MAX_OBS_ROWS * buf_H * 2, &rl);
+    e.buf_ctx_norm = vc.allocPrivate(d, DF2_MAX_OBS_ROWS * buf_H * 2, &rl);
     for (0..nl) |l| {
-        e.buf_obs_k[l] = shim.allocBuf(d, DF2_MAX_OBS_ROWS * buf_KV * 2, false);
-        e.buf_obs_v[l] = shim.allocBuf(d, DF2_MAX_OBS_ROWS * buf_KV * 2, false);
+        e.buf_obs_k[l] = vc.allocPrivate(d, DF2_MAX_OBS_ROWS * buf_KV * 2, &rl);
+        e.buf_obs_v[l] = vc.allocPrivate(d, DF2_MAX_OBS_ROWS * buf_KV * 2, &rl);
     }
 
     if (desc.is_dspine != 0) {
         const cu: usize = @intCast(e.ds_C);
         const ru: usize = @intCast(e.ds_R);
         const hu: usize = @intCast(e.H);
-        e.ds_buf_raw = shim.allocBuf(d, 8 * hu * 2, false);
-        e.ds_buf_norm = shim.allocBuf(d, 8 * hu * 2, false);
-        e.ds_buf_rms = shim.allocBuf(d, 8 * 4, false);
-        e.ds_buf_proj = shim.allocBuf(d, 8 * cu * 2, false);
-        e.ds_buf_codes = shim.allocBuf(d, 8 * cu * 2, false);
-        e.ds_buf_packed = shim.allocBuf(d, 8 * 3 * ru * 2, false);
-        e.ds_buf_msg = shim.allocBuf(d, 7 * ru * 2, false);
-        e.ds_buf_delta = shim.allocBuf(d, 7 * hu * 2, false);
-        e.ds_buf_t_e = shim.allocBuf(d, 36 * cu * 2, false);
-        e.ds_buf_t_tsv = shim.allocBuf(d, 36 * 2 * ru * 2, false);
-        e.ds_buf_t_msg = shim.allocBuf(d, 36 * ru * 2, false);
-        e.ds_buf_t_delta = shim.allocBuf(d, 36 * hu * 2, false);
-        e.ds_buf_t_xn = shim.allocBuf(d, 36 * hu * 2, false);
-        e.ds_buf_table = shim.allocBuf(d, 36 * 16 * 4, false);
+        e.ds_buf_raw = vc.allocPrivate(d, 8 * hu * 2, &rl);
+        e.ds_buf_norm = vc.allocPrivate(d, 8 * hu * 2, &rl);
+        e.ds_buf_rms = vc.allocPrivate(d, 8 * 4, &rl);
+        e.ds_buf_proj = vc.allocPrivate(d, 8 * cu * 2, &rl);
+        e.ds_buf_codes = vc.allocPrivate(d, 8 * cu * 2, &rl);
+        e.ds_buf_packed = vc.allocPrivate(d, 8 * 3 * ru * 2, &rl);
+        e.ds_buf_msg = vc.allocPrivate(d, 7 * ru * 2, &rl);
+        e.ds_buf_delta = vc.allocPrivate(d, 7 * hu * 2, &rl);
+        e.ds_buf_t_e = vc.allocPrivate(d, 36 * cu * 2, &rl);
+        e.ds_buf_t_tsv = vc.allocPrivate(d, 36 * 2 * ru * 2, &rl);
+        e.ds_buf_t_msg = vc.allocPrivate(d, 36 * ru * 2, &rl);
+        e.ds_buf_t_delta = vc.allocPrivate(d, 36 * hu * 2, &rl);
+        e.ds_buf_t_xn = vc.allocPrivate(d, 36 * hu * 2, &rl);
+        e.ds_buf_table = vc.allocShared(d, 36 * 16 * 4, &rl);
     }
 
-    var rl = vc.ResidencyList{};
-    defer rl.deinit();
     rl.addQ4(&e.fc);
     rl.addSlice(e.hidden_norm);
     rl.addSlice(e.final_norm);
@@ -1301,31 +1265,7 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
         rl.addQ4(&wl.gate_proj);
         rl.addQ4(&wl.up_proj);
         rl.addQ4(&wl.down_proj);
-        rl.add(e.buf_obs_k[l]);
-        rl.add(e.buf_obs_v[l]);
     }
-    rl.add(e.buf_h);
-    rl.add(e.buf_xn);
-    rl.add(e.buf_dyn);
-    rl.add(e.buf_prep);
-    rl.add(e.buf_q);
-    rl.add(e.buf_pk);
-    rl.add(e.buf_pv);
-    rl.add(e.buf_attn_out);
-    rl.add(e.buf_branch);
-    rl.add(e.buf_mlp_mid);
-    rl.add(e.buf_partial_o);
-    rl.add(e.buf_partial_m);
-    rl.add(e.buf_partial_l);
-    rl.add(e.buf_logits);
-    rl.add(e.buf_hp);
-    rl.add(e.buf_cand_ids);
-    rl.add(e.buf_unary);
-    rl.add(e.buf_topk_part_ids);
-    rl.add(e.buf_topk_part_vals);
-    rl.add(e.buf_tap_gather);
-    rl.add(e.buf_ctx_proj);
-    rl.add(e.buf_ctx_norm);
     if (desc.is_dspine != 0) {
         rl.addSlice(e.ds_codebook);
         rl.addSlice(e.ds_packed_w);
@@ -1335,20 +1275,6 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
             rl.addSlice(e.ds_read_w[l]);
             rl.addSlice(e.ds_write_w[l]);
         }
-        rl.add(e.ds_buf_raw);
-        rl.add(e.ds_buf_norm);
-        rl.add(e.ds_buf_rms);
-        rl.add(e.ds_buf_proj);
-        rl.add(e.ds_buf_codes);
-        rl.add(e.ds_buf_packed);
-        rl.add(e.ds_buf_msg);
-        rl.add(e.ds_buf_delta);
-        rl.add(e.ds_buf_t_e);
-        rl.add(e.ds_buf_t_tsv);
-        rl.add(e.ds_buf_t_msg);
-        rl.add(e.ds_buf_t_delta);
-        rl.add(e.ds_buf_t_xn);
-        rl.add(e.ds_buf_table);
     }
     e.residency_set = rl.createSet(d, e.queue.?, "dflash2_native");
 
@@ -1382,6 +1308,70 @@ fn wrapTapNoCopy(e: *DFlash2Impl, tap_bf16: ?*const anyopaque, total_bytes: usiz
     return e.tap_wrap_slice;
 }
 
+fn encodeObserveProjections(
+    e: *DFlash2Impl,
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    in_buf: ?*anyopaque,
+    in_base_off: usize,
+    k: i32,
+    use_u4_obs: bool,
+) void {
+    const row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
+    const h_stride: usize = @as(usize, @intCast(e.H)) * 2;
+    const kv_dim = e.nkv * e.hd;
+    const kv_stride: usize = @as(usize, @intCast(kv_dim)) * 2;
+    const nl: usize = @intCast(e.num_layers);
+
+    if (e.is_generic_q4 and !use_u4_obs) {
+        encGenericQ4(e, enc, ec, in_buf, in_base_off, &e.fc, e.buf_ctx_proj, 0, k, e.H, e.H, 0, 0, 0, 0);
+    } else {
+        var r0: i32 = 0;
+        while (r0 < k) : (r0 += 8) {
+            const m_cur: i32 = @min(k - r0, 8);
+            const r0u: usize = @intCast(r0);
+            const in_off = in_base_off + r0u * row_bytes;
+            const out_off = r0u * h_stride;
+            if (use_u4_obs) {
+                encQmmM16Cached(e, enc, ec, e.pso_qmm_k25600, in_buf, in_off, &e.fc, e.buf_ctx_proj, out_off, m_cur, e.H, e.H, 0, 0, e.wk_fc);
+            } else {
+                encQmmBn32(enc, ec, e.pso_qmm_k25600, in_buf, in_off, &e.fc, e.buf_ctx_proj, out_off, m_cur, e.H, e.H, 0, 0, e.wk_fc);
+            }
+        }
+    }
+    mtl.dmlx_mtl_enc_barrier(enc);
+
+    encRmsNorm(enc, ec, e.pso_rmsnorm, e.buf_ctx_proj, e.hidden_norm, e.buf_ctx_norm, @intCast(e.H), e.rms_eps, 0, @intCast(k));
+    mtl.dmlx_mtl_enc_barrier(enc);
+
+    if (e.is_generic_q4 and !use_u4_obs) {
+        for (0..nl) |l| {
+            const wl = &e.layers[l];
+            encGenericQ4(e, enc, ec, e.buf_ctx_norm, 0, &wl.k_proj, e.buf_obs_k[l], 0, k, kv_dim, kv_dim, 0, 0, 0, 0);
+            encGenericQ4(e, enc, ec, e.buf_ctx_norm, 0, &wl.v_proj, e.buf_obs_v[l], 0, k, kv_dim, kv_dim, 0, 0, 0, 0);
+        }
+    } else {
+        var r0: i32 = 0;
+        while (r0 < k) : (r0 += 8) {
+            const m_cur: i32 = @min(k - r0, 8);
+            const r0u: usize = @intCast(r0);
+            const in_off = r0u * h_stride;
+            const out_off = r0u * kv_stride;
+            for (0..nl) |l| {
+                const wl = &e.layers[l];
+                if (use_u4_obs) {
+                    encQmmM16Cached(e, enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.k_proj, e.buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
+                    encQmmM16Cached(e, enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.v_proj, e.buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
+                } else {
+                    encQmmBn32(enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.k_proj, e.buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
+                    encQmmBn32(enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.v_proj, e.buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
+                }
+            }
+        }
+    }
+    mtl.dmlx_mtl_enc_barrier(enc);
+}
+
 fn encodeObserveBody(
     e: *DFlash2Impl,
     enc: *anyopaque,
@@ -1395,7 +1385,6 @@ fn encodeObserveBody(
     ring_slots: i32,
     capacity: i32,
 ) void {
-    const row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
     if (tap_gpu.buf != null and e.pso_gather_tap_rows != null) {
         const row_elems: u32 = @intCast(e.fc.k);
         const row_vecs: u32 = row_elems >> 2;
@@ -1410,44 +1399,9 @@ fn encodeObserveBody(
     }
 
     const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= df2U4MinH());
-    var r0: i32 = 0;
-    while (r0 < k) : (r0 += 8) {
-        const m_cur: i32 = @min(k - r0, 8);
-        const r0u: usize = @intCast(r0);
-        const in_off = r0u * row_bytes;
-        const out_off = r0u * @as(usize, @intCast(e.H)) * 2;
-        if (use_u4_obs and m_cur >= 1) {
-            encQmmM16Cached(e, enc, ec, e.pso_qmm_k25600, e.buf_tap_gather, in_off, &e.fc, e.buf_ctx_proj, out_off, m_cur, e.H, e.H, 0, 0, e.wk_fc);
-        } else {
-            encQmmBn32(enc, ec, e.pso_qmm_k25600, e.buf_tap_gather, in_off, &e.fc, e.buf_ctx_proj, out_off, m_cur, e.H, e.H, 0, 0, e.wk_fc);
-        }
-    }
-    mtl.dmlx_mtl_enc_barrier(enc);
+    encodeObserveProjections(e, enc, ec, e.buf_tap_gather, 0, k, use_u4_obs);
 
-    encRmsNorm(enc, ec, e.pso_rmsnorm, e.buf_ctx_proj, e.hidden_norm, e.buf_ctx_norm, @intCast(e.H), e.rms_eps, 0, @intCast(k));
-    mtl.dmlx_mtl_enc_barrier(enc);
-
-    const kv_dim = e.nkv * e.hd;
     const nl: usize = @intCast(e.num_layers);
-    r0 = 0;
-    while (r0 < k) : (r0 += 8) {
-        const m_cur: i32 = @min(k - r0, 8);
-        const r0u: usize = @intCast(r0);
-        const in_off = r0u * @as(usize, @intCast(e.H)) * 2;
-        const out_off = r0u * @as(usize, @intCast(kv_dim)) * 2;
-        for (0..nl) |l| {
-            const wl = &e.layers[l];
-            if (use_u4_obs and m_cur >= 1) {
-                encQmmM16Cached(e, enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.k_proj, e.buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-                encQmmM16Cached(e, enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.v_proj, e.buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-            } else {
-                encQmmBn32(enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.k_proj, e.buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-                encQmmBn32(enc, ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.v_proj, e.buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-            }
-        }
-    }
-    mtl.dmlx_mtl_enc_barrier(enc);
-
     const params = [7]u32{
         @intCast(e.nkv),
         @truncate(@as(u64, @bitCast(fed_start))),
@@ -1633,43 +1587,9 @@ pub export fn dflash2_native_observe_decode_batch(
         mtl.dmlx_mtl_enc_barrier(enc);
     }
 
-    var r0: i32 = 0;
-    while (r0 < k_tot) : (r0 += 8) {
-        const m_cur: i32 = @min(k_tot - r0, 8);
-        const r0u: usize = @intCast(r0);
-        const in_off = r0u * row_bytes;
-        const out_off = r0u * @as(usize, @intCast(e.H)) * 2;
-        if (e.is_generic_q4) {
-            encGenericQ4(e, enc, &ec, e.buf_tap_gather, in_off, &e.fc, e.buf_ctx_proj, out_off, m_cur, e.H, e.H, 0, 0, 0, 0);
-        } else {
-            encQmmBn32(enc, &ec, e.pso_qmm_k25600, e.buf_tap_gather, in_off, &e.fc, e.buf_ctx_proj, out_off, m_cur, e.H, e.H, 0, 0, e.wk_fc);
-        }
-    }
-    mtl.dmlx_mtl_enc_barrier(enc);
-
-    encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_ctx_proj, e.hidden_norm, e.buf_ctx_norm, @intCast(e.H), e.rms_eps, 0, @intCast(k_tot));
-    mtl.dmlx_mtl_enc_barrier(enc);
+    encodeObserveProjections(e, enc, &ec, e.buf_tap_gather, 0, k_tot, false);
 
     const kv_dim = e.nkv * e.hd;
-    for (0..nl) |l| {
-        const wl = &e.layers[l];
-        r0 = 0;
-        while (r0 < k_tot) : (r0 += 8) {
-            const m_cur: i32 = @min(k_tot - r0, 8);
-            const r0u: usize = @intCast(r0);
-            const in_off = r0u * @as(usize, @intCast(e.H)) * 2;
-            const out_off = r0u * @as(usize, @intCast(kv_dim)) * 2;
-            if (e.is_generic_q4) {
-                encGenericQ4(e, enc, &ec, e.buf_ctx_norm, in_off, &wl.k_proj, e.buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, 0, 0);
-                encGenericQ4(e, enc, &ec, e.buf_ctx_norm, in_off, &wl.v_proj, e.buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, 0, 0);
-            } else {
-                encQmmBn32(enc, &ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.k_proj, e.buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-                encQmmBn32(enc, &ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.v_proj, e.buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-            }
-        }
-    }
-    mtl.dmlx_mtl_enc_barrier(enc);
-
     for (0..nl) |l| {
         const wl = &e.layers[l];
         ec.setPso(enc, e.pso_observe_kv_write);
@@ -1735,47 +1655,14 @@ pub export fn dflash2_native_observe_prefill(
     };
     var ec = shim.EncoderCache{};
 
-    const kv_dim = e.nkv * e.hd;
     const nl: usize = @intCast(e.num_layers);
     var off: i32 = 0;
     while (off < count) : (off += @as(i32, DF2_MAX_OBS_ROWS)) {
         const b_cur: i32 = @min(count - off, @as(i32, DF2_MAX_OBS_ROWS));
         if (off > 0) mtl.dmlx_mtl_enc_barrier(enc);
 
-        if (e.is_generic_q4) {
-            const in_off = tap_slice.offset + @as(usize, @intCast(start_row + off)) * row_bytes;
-            encGenericQ4(e, enc, &ec, tap_slice.buf, in_off, &e.fc, e.buf_ctx_proj, 0, b_cur, e.H, e.H, 0, 0, 0, 0);
-        } else {
-            var r0: i32 = 0;
-            while (r0 < b_cur) : (r0 += 8) {
-                const m_cur: i32 = @min(b_cur - r0, 8);
-                const in_off = tap_slice.offset + @as(usize, @intCast(start_row + off + r0)) * row_bytes;
-                const out_off = @as(usize, @intCast(r0)) * @as(usize, @intCast(e.H)) * 2;
-                encQmmBn32(enc, &ec, e.pso_qmm_k25600, tap_slice.buf, in_off, &e.fc, e.buf_ctx_proj, out_off, m_cur, e.H, e.H, 0, 0, e.wk_fc);
-            }
-        }
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_ctx_proj, e.hidden_norm, e.buf_ctx_norm, @intCast(e.H), e.rms_eps, 0, @intCast(b_cur));
-        mtl.dmlx_mtl_enc_barrier(enc);
-
-        for (0..nl) |l| {
-            const wl = &e.layers[l];
-            if (e.is_generic_q4) {
-                encGenericQ4(e, enc, &ec, e.buf_ctx_norm, 0, &wl.k_proj, e.buf_obs_k[l], 0, b_cur, kv_dim, kv_dim, 0, 0, 0, 0);
-                encGenericQ4(e, enc, &ec, e.buf_ctx_norm, 0, &wl.v_proj, e.buf_obs_v[l], 0, b_cur, kv_dim, kv_dim, 0, 0, 0, 0);
-            } else {
-                var r0: i32 = 0;
-                while (r0 < b_cur) : (r0 += 8) {
-                    const m_cur: i32 = @min(b_cur - r0, 8);
-                    const in_off = @as(usize, @intCast(r0)) * @as(usize, @intCast(e.H)) * 2;
-                    const out_off = @as(usize, @intCast(r0)) * @as(usize, @intCast(kv_dim)) * 2;
-                    encQmmBn32(enc, &ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.k_proj, e.buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-                    encQmmBn32(enc, &ec, e.pso_qmm_k5120, e.buf_ctx_norm, in_off, &wl.v_proj, e.buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e.wk_H);
-                }
-            }
-        }
-        mtl.dmlx_mtl_enc_barrier(enc);
+        const in_base = tap_slice.offset + @as(usize, @intCast(start_row + off)) * row_bytes;
+        encodeObserveProjections(e, enc, &ec, tap_slice.buf, in_base, b_cur, false);
 
         const fed_cur: i64 = fed_start + @as(i64, off);
         const write_cur: i32 = @intCast(@mod(@as(i64, write_start) + @as(i64, off), @as(i64, capacity)));
@@ -2017,7 +1904,7 @@ fn draftFrontImpl(
             encQmmM16CachedF(e, enc.?, &ec, e.pso_qmm_k5120, e.buf_prep, 0, &wl.k_proj, e.buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e.wk_H, use_f16_df2);
             encQmmM16CachedF(e, enc.?, &ec, e.pso_qmm_k5120, e.buf_prep, 0, &wl.v_proj, e.buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e.wk_H, use_f16_df2);
         } else if (use_m16 and e.pso_qkv_k2048_m16 != null) {
-            const qkv_dims = [3]i32{ L, q_dim, kv_dim };
+            const qkv_dims = [4]i32{ L, q_dim, kv_dim, e.H };
             ec.setPso(enc.?, e.pso_qkv_k2048_m16);
             ec.setBuf(enc.?, e.buf_prep, 0, 0);
             vc.ecSetQ4(enc.?, &ec, &wl.q_proj, 1);
@@ -2029,7 +1916,7 @@ fn draftFrontImpl(
             ec.setBytes(enc.?, &qkv_dims, @sizeOf(@TypeOf(qkv_dims)), 13);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(q_dim + 2 * kv_dim, 16)), 1, 1, @intCast(e.wk_H * 32), 1, 1);
         } else if (!use_m16 and e.pso_qkv_k2048 != null) {
-            const qkv_dims = [3]i32{ L, q_dim, kv_dim };
+            const qkv_dims = [4]i32{ L, q_dim, kv_dim, e.H };
             ec.setPso(enc.?, e.pso_qkv_k2048);
             ec.setBuf(enc.?, e.buf_prep, 0, 0);
             vc.ecSetQ4(enc.?, &ec, &wl.q_proj, 1);
@@ -2115,9 +2002,9 @@ fn draftFrontImpl(
         }
 
         if (use_f16_df2 != 0 or e.is_generic_q4) {
-            encQmmM16CachedF(e, enc.?, &ec, e.pso_qmm_o_m16, e.buf_attn_out, 0, &wl.o_proj, e.buf_branch, 0, L, e.H, e.H, 0, 0, 8, use_f16_df2);
+            encQmmM16CachedF(e, enc.?, &ec, e.pso_qmm_o_m16, e.buf_attn_out, 0, &wl.o_proj, e.buf_branch, 0, L, e.H, e.H, 0, 0, e.wk_H, use_f16_df2);
         } else if (use_m16 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= min_h_u4 and L >= 2 and L <= 16)) {
-            encQmmM16Cached(e, enc.?, &ec, e.pso_qmm_o_m16, e.buf_attn_out, 0, &wl.o_proj, e.buf_branch, 0, L, e.H, e.H, 0, 0, 8);
+            encQmmM16Cached(e, enc.?, &ec, e.pso_qmm_o_m16, e.buf_attn_out, 0, &wl.o_proj, e.buf_branch, 0, L, e.H, e.H, 0, 0, e.wk_H);
         } else if (e.nh * e.hd == 4096) {
             encQmmK4096(enc.?, &ec, e.pso_qmm_k4096, e.buf_attn_out, &wl.o_proj, e.buf_branch, L, e.H);
         } else {
@@ -2200,7 +2087,7 @@ fn draftFrontImpl(
         } else {
             const sw_pso = if (use_m16) e.pso_swiglu_k2048_m16 else e.pso_swiglu_k5120;
             const sw_bn: i32 = if (use_m16 or (e.pso_swiglu_k2048_m16 != null and sw_pso == e.pso_swiglu_k2048_m16)) 8 else 16;
-            const sdims = [2]i32{ L, e.I };
+            const sdims = [3]i32{ L, e.I, e.H };
             ec.setPso(enc.?, sw_pso);
             ec.setBuf(enc.?, e.buf_prep, 0, 0);
             vc.ecSetQ4(enc.?, &ec, &wl.gate_proj, 1);
@@ -2556,7 +2443,7 @@ fn draftFrontChunk(
             var b0: usize = 0;
             while (b0 < bu) : (b0 += 2) {
                 const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-                const qkv_dims = [3]i32{ b_cnt * L, q_dim, kv_dim };
+                const qkv_dims = [4]i32{ b_cnt * L, q_dim, kv_dim, e.H };
                 ec.setBuf(enc, e.buf_prep, b0 * stride_h, 0);
                 ec.setBuf(enc, e.buf_q, b0 * stride_q, 10);
                 ec.setBuf(enc, e.buf_pk, b0 * stride_kv, 11);
@@ -2751,7 +2638,7 @@ fn draftFrontChunk(
             var b0: usize = 0;
             while (b0 < bu) : (b0 += 2) {
                 const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-                const sdims = [2]i32{ b_cnt * L, e.I };
+                const sdims = [3]i32{ b_cnt * L, e.I, e.H };
                 ec.setBuf(enc, e.buf_prep, b0 * stride_h, 0);
                 ec.setBuf(enc, e.buf_mlp_mid, b0 * stride_mlp, 7);
                 ec.setBytes(enc, &sdims, @sizeOf(@TypeOf(sdims)), 8);
@@ -2970,7 +2857,7 @@ fn dspineDraftImpl(
     for (0..nl) |l| {
         const wl = &e.layers[l];
         if (!use_gen_proj and e.pso_qkv_k2048 != null) {
-            const qkv_dims = [3]i32{ M, q_dim, kv_dim };
+            const qkv_dims = [4]i32{ M, q_dim, kv_dim, e.H };
             ec.setPso(enc, e.pso_qkv_k2048);
             ec.setBuf(enc, e.buf_xn, 0, 0);
             vc.ecSetQ4(enc, &ec, &wl.q_proj, 1);
@@ -3092,7 +2979,7 @@ fn dspineDraftImpl(
         {
             ec.reset();
         } else {
-            const sdims = [2]i32{ M, e.I };
+            const sdims = [3]i32{ M, e.I, e.H };
             ec.setPso(enc, e.pso_swiglu_k5120);
             ec.setBuf(enc, e.buf_xn, 0, 0);
             vc.ecSetQ4(enc, &ec, &wl.gate_proj, 1);

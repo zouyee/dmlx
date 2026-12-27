@@ -15,7 +15,6 @@
 
 const std = @import("std");
 const generation = @import("../../generation.zig");
-const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const sampling = @import("../../sampling.zig");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const sf = @import("../../native_loader/safetensors.zig");
@@ -157,10 +156,7 @@ pub const GenericNativeRunner = struct {
         const logits = try self.allocator.alloc(f32, self.vocab_size);
         defer self.allocator.free(logits);
         _ = try self.engine.forwardStep(&.{anchor_tok}, null, logits);
-        var ht = try HostTensor.fromData(self.allocator, f32, logits, &.{@intCast(self.vocab_size)});
-        defer ht.deinit();
-        const k = if (params.top_k == 0) self.vocab_size else params.top_k;
-        const tok = try sampling.topKTopPSampler(ht, self.allocator, params.temperature, k, params.top_p, params.rand);
+        const tok = sampling.sampleFastF32(logits, params.temperature, params.top_k, params.top_p, params.rand);
         out_tokens[0] = tok;
         self.spec.recordTokens(&.{tok});
         return 1;

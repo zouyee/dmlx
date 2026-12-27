@@ -39,7 +39,7 @@ pub const QwenVitConfig = struct {
     prefix: []const u8 = "vision_tower",
 };
 
-const NativeLinear = struct {
+pub const NativeLinear = struct {
     w: Buf = .{},
     b: Buf = .{},
     has_bias: bool = false,
@@ -47,12 +47,12 @@ const NativeLinear = struct {
     n: i32 = 0,
     k: i32 = 0,
 
-    fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
+    pub fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
         rt.freeBuf(&self.w);
         if (self.has_bias) rt.freeBuf(&self.b);
     }
 
-    fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8) !NativeLinear {
+    pub fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, want_bias: bool) !NativeLinear {
         var wb: [256]u8 = undefined;
         var bb: [256]u8 = undefined;
         const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{stem});
@@ -65,15 +65,17 @@ const NativeLinear = struct {
         };
         errdefer lin.deinit(rt);
         lin.w = try loadRaw(rt, idx, pool, w_name);
-        const b_name = try std.fmt.bufPrint(&bb, "{s}.bias", .{stem});
-        if (idx.get(b_name) != null) {
-            lin.b = try loadRaw(rt, idx, pool, b_name);
-            lin.has_bias = true;
+        if (want_bias) {
+            const b_name = try std.fmt.bufPrint(&bb, "{s}.bias", .{stem});
+            if (idx.get(b_name) != null) {
+                lin.b = try loadRaw(rt, idx, pool, b_name);
+                lin.has_bias = true;
+            }
         }
         return lin;
     }
 
-    fn apply(self: *const NativeLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool) !void {
+    pub fn apply(self: *const NativeLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool) !void {
         const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
         try mm.gemm(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res);
     }
@@ -128,8 +130,8 @@ const NativeMerger = struct {
         errdefer m.deinit(rt);
         m.norm_w = try loadRaw(rt, idx, pool, nw_name);
         m.norm_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm.bias", .{stem}));
-        m.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc1", .{stem}));
-        m.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc2", .{stem}));
+        m.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc1", .{stem}), true);
+        m.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc2", .{stem}), true);
         return m;
     }
 };
@@ -259,12 +261,12 @@ pub const QwenVitNative = struct {
                 .ln_is_bf16 = (n1i.dtype == .BF16),
                 .norm1_w = try loadRaw(rt, idx, pool, n1_name),
                 .norm1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm1.bias", .{blk_p})),
-                .qkv = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.qkv", .{blk_p})),
-                .proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.proj", .{blk_p})),
+                .qkv = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.qkv", .{blk_p}), true),
+                .proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.proj", .{blk_p}), true),
                 .norm2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.weight", .{blk_p})),
                 .norm2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.bias", .{blk_p})),
-                .fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc1", .{blk_p})),
-                .fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc2", .{blk_p})),
+                .fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc1", .{blk_p}), true),
+                .fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc2", .{blk_p}), true),
             };
         }
 
@@ -360,24 +362,25 @@ pub const QwenVitNative = struct {
             grid_w,
         );
 
-        // Scratch GPU buffers
-        var b_h = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        // Scratch GPU buffers: Private whenever ANE does not read them via CPU ptr().
+        const gpu_priv = self.ane_backend == null;
+        var b_h = try self.rt.allocBuf(N * H * @sizeOf(f32), gpu_priv);
         defer self.rt.freeBuf(&b_h);
-        var b_norm = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_norm = try self.rt.allocBuf(N * H * @sizeOf(f32), gpu_priv);
         defer self.rt.freeBuf(&b_norm);
-        var b_qkv = try self.rt.allocBuf(N * 3 * H * @sizeOf(f32), false);
+        var b_qkv = try self.rt.allocBuf(N * 3 * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_qkv);
-        var b_q = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_q = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_q);
-        var b_k = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_k = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_k);
-        var b_v = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_v = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_v);
-        var b_attn = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_attn = try self.rt.allocBuf(N * H * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_attn);
-        var b_ffn = try self.rt.allocBuf(N * inter * @sizeOf(f32), false);
+        var b_ffn = try self.rt.allocBuf(N * inter * @sizeOf(f32), gpu_priv);
         defer self.rt.freeBuf(&b_ffn);
-        var b_m1 = try self.rt.allocBuf(n_merged * (H * m2) * @sizeOf(f32), false);
+        var b_m1 = try self.rt.allocBuf(n_merged * (H * m2) * @sizeOf(f32), true);
         defer self.rt.freeBuf(&b_m1);
         var b_out = try self.rt.allocBuf(n_merged * out_h * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_out);
@@ -557,7 +560,7 @@ pub const QwenVitNative = struct {
     }
 };
 
-fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
+pub fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
     const info = idx.get(name) orelse return error.MissingTensor;
     const nb: usize = @intCast(info.data_len);
     var buf = try rt.allocBuf(nb, false);

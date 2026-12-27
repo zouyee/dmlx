@@ -14,6 +14,7 @@
 //!   prompt/intra-gen bypass proposals and draft-prefix tail grafting.
 
 const std = @import("std");
+const generation = @import("../../generation.zig");
 const dual_sam_mod = @import("../../engine/dual_sam.zig");
 const mtp_ctrl = @import("../../engine/mtp_depth_controller.zig");
 const metrics_mod = @import("../../server/metrics.zig");
@@ -719,6 +720,27 @@ pub fn unpackCommittedTokens(
         out_path[i] = committed_path[i];
     }
     return acc_len;
+}
+
+/// Single-token non-speculative fallback shared across native runners when no
+/// drafter or bypass candidate is available (`n_draft == 0` or `df2 == null`).
+pub fn plainStepFallback(
+    runner: anytype,
+    vocab_size: usize,
+    anchor_tok: u32,
+    sample_params: ?generation.NativeSampleParams,
+    out_tokens: []u32,
+) !usize {
+    const one = [_]u32{anchor_tok};
+    if (sample_params) |p| {
+        const logits = try runner.allocator.alloc(f32, vocab_size);
+        defer runner.allocator.free(logits);
+        _ = try runner.forwardTokens(&one, logits);
+        out_tokens[0] = verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+    } else {
+        out_tokens[0] = try runner.forwardTokens(&one, null);
+    }
+    return 1;
 }
 
 test "NativeSpecPlanner bypass hits repeated prompt suffix and adaptive shrinks on miss" {

@@ -374,6 +374,7 @@ const MuseEngineImpl = struct {
     b_gate: ?*anyopaque = null,
     b_fd_o: ?*anyopaque = null,
     b_fd_ml: ?*anyopaque = null,
+    fd_cap: i32 = 0,
     b_attn_f32: ?*anyopaque = null,
     b_attn_bf16: ?*anyopaque = null,
     b_proj_out: ?*anyopaque = null,
@@ -734,6 +735,52 @@ fn ensureKvCapSlot(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tokens: i3
 
 fn ensureKvCap(eng: *MuseEngineImpl, start_pos: i32, n_tokens: i32) i32 {
     return ensureKvCapSlot(eng, eng.active_slot, start_pos, n_tokens);
+}
+
+fn ensureMuseFlashScratch(eng: *MuseEngineImpl, need_rows: i32) i32 {
+    if (need_rows <= eng.fd_cap) return 0;
+    const dev = eng.dev orelse return -1;
+    const cap: i32 = @min(@max(need_rows, eng.fd_cap * 2), eng.max_ane_half_tokens);
+    const cu: usize = @intCast(cap);
+    const nh: usize = @intCast(eng.num_heads);
+    const hd: usize = @intCast(eng.head_dim);
+    drainPendingCommit(eng);
+    vc.drainQueue(eng.queue);
+    const new_o = shim.allocBuf(dev, cu * nh * MUSE_FLASH_NSPLIT * hd * @sizeOf(f32), true) orelse return -2;
+    const new_ml = shim.allocBuf(dev, cu * nh * MUSE_FLASH_NSPLIT * 2 * @sizeOf(f32), true) orelse {
+        mtl.dmlx_mtl_release(new_o);
+        return -2;
+    };
+    const old_o = eng.b_fd_o;
+    const old_ml = eng.b_fd_ml;
+    eng.b_fd_o = new_o;
+    eng.b_fd_ml = new_ml;
+    eng.fd_cap = cap;
+    if (eng.residency_set) |rset| {
+        if (old_o) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
+        if (old_ml) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
+        mtl.dmlx_mtl_residency_add(rset, new_o);
+        mtl.dmlx_mtl_residency_add(rset, new_ml);
+        mtl.dmlx_mtl_residency_commit(rset);
+    }
+    if (old_o) |ob| mtl.dmlx_mtl_release(ob);
+    if (old_ml) |ob| mtl.dmlx_mtl_release(ob);
+    return 0;
+}
+
+fn needsMuseFlashFallback(eng: *const MuseEngineImpl, slot: usize, n_tokens: i32, pair_n_b: i32, can_prefill_attn: bool) bool {
+    if (pair_n_b > 0 or !can_prefill_attn) return true;
+    const H = eng.hidden_size;
+    if ((H & 63) != 0) return true;
+    for (eng.layers) |*lb| {
+        const kv = &lb.kv_slot[slot];
+        const is_q8_online = kv.format == .q8_gs32 and lb.is_sliding == 0;
+        const mma_ok = (kv.format == .bf16 or is_q8_online) and
+            lb.gate_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.gate_proj.group_size == 64;
+        if (!mma_ok) return true;
+    }
+    _ = n_tokens;
+    return false;
 }
 
 fn encodeMuseFlashMergeGate(
@@ -1186,6 +1233,13 @@ fn runForwardImpl(
     const I = eng.intermediate_size;
     const V = eng.vocab_size;
 
+    const plan = resolveDispatchPlan(eng, n_tokens);
+    const ref_slot: usize = if (pair_n_b > 0) 0 else @intCast(eng.active_slot);
+    if (n_tokens > eng.fd_cap and needsMuseFlashFallback(eng, ref_slot, n_tokens, pair_n_b, plan.can_prefill_attn)) {
+        const fd_rc = ensureMuseFlashScratch(eng, n_tokens);
+        if (fd_rc != 0) return fd_rc;
+    }
+
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
         mtl.dmlx_mtl_release(cb);
@@ -1259,7 +1313,6 @@ fn runForwardImpl(
     const h_cur = eng.b_h0;
     const h_alt = eng.b_h1;
 
-    const plan = resolveDispatchPlan(eng, n_tokens);
     const use_f16_prefill = plan.use_f16_act;
 
     ec.setPso(enc.?, eng.pso_centered_rms);
@@ -1274,7 +1327,6 @@ fn runForwardImpl(
     mtl.dmlx_mtl_enc_barrier(enc.?);
 
     for (eng.layers, 0..) |*lb, li| {
-        const ref_slot: usize = if (pair_n_b > 0) 0 else @intCast(eng.active_slot);
         const kv_ref = &lb.kv_slot[ref_slot];
         const is_q8_online = kv_ref.format == .q8_gs32 and lb.is_sliding == 0;
         const use_prefill_attn_mma = pair_n_b == 0 and plan.can_prefill_attn and
@@ -2301,29 +2353,32 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.b_token_ids = vc.allocShared(dev_nn, 2 * T_ANE * @sizeOf(u32), &res_list);
     eng.b_h0 = vc.allocShared(dev_nn, T * H * @sizeOf(f32), &res_list);
     eng.b_h1 = vc.allocShared(dev_nn, T * H * @sizeOf(f32), &res_list);
-    eng.b_norm_f32 = shim.allocBuf(dev_nn, T_ANE * H * @sizeOf(f32), true);
-    eng.b_norm_bf16 = shim.allocBuf(dev_nn, (T_ANE + 64) * H * @sizeOf(u16), true);
-    eng.b_q = shim.allocBuf(dev_nn, T_ANE * Q * @sizeOf(f32), true);
-    eng.b_q_bf16 = shim.allocBuf(dev_nn, T_ANE * Q * @sizeOf(u16), true);
-    eng.b_k = shim.allocBuf(dev_nn, T_ANE * KV * @sizeOf(f32), true);
-    eng.b_v = shim.allocBuf(dev_nn, T_ANE * KV * @sizeOf(f32), true);
-    eng.b_gate = shim.allocBuf(dev_nn, T_ANE * Q * @sizeOf(f32), true);
-    eng.b_fd_o = shim.allocBuf(dev_nn, T_ANE * nh * MUSE_FLASH_NSPLIT * hd * @sizeOf(f32), true);
-    eng.b_fd_ml = shim.allocBuf(dev_nn, T_ANE * nh * MUSE_FLASH_NSPLIT * 2 * @sizeOf(f32), true);
-    eng.b_attn_f32 = shim.allocBuf(dev_nn, T_ANE * Q * @sizeOf(f32), true);
-    eng.b_attn_bf16 = shim.allocBuf(dev_nn, (T_ANE + 64) * Q * @sizeOf(u16), true);
-    eng.b_proj_out = shim.allocBuf(dev_nn, T_ANE * H * @sizeOf(f32), true);
-    eng.b_mlp_gate = shim.allocBuf(dev_nn, T * I * @sizeOf(f32), true);
-    eng.b_mlp_up = shim.allocBuf(dev_nn, T * I * @sizeOf(f32), true);
-    eng.b_mlp_act_f32 = shim.allocBuf(dev_nn, T * I * @sizeOf(f32), true);
-    eng.b_mlp_act_bf16 = shim.allocBuf(dev_nn, T * I * @sizeOf(u16), true);
+    eng.b_norm_f32 = vc.allocPrivate(dev_nn, T_ANE * H * @sizeOf(f32), &res_list);
+    eng.b_norm_bf16 = vc.allocPrivate(dev_nn, (T_ANE + 64) * H * @sizeOf(u16), &res_list);
+    eng.b_q = vc.allocPrivate(dev_nn, T_ANE * Q * @sizeOf(f32), &res_list);
+    eng.b_q_bf16 = vc.allocPrivate(dev_nn, T_ANE * Q * @sizeOf(u16), &res_list);
+    eng.b_k = vc.allocPrivate(dev_nn, T_ANE * KV * @sizeOf(f32), &res_list);
+    eng.b_v = vc.allocPrivate(dev_nn, T_ANE * KV * @sizeOf(f32), &res_list);
+    eng.b_gate = vc.allocPrivate(dev_nn, T_ANE * Q * @sizeOf(f32), &res_list);
+    // Start flash split scratch at TL=16 rows (2 MiB vs 160 MiB); prefill uses prefill_attn MMA
+    // and only grows lazily via ensureMuseFlashScratch on non-MMA fallback.
+    eng.fd_cap = @intCast(TL);
+    eng.b_fd_o = vc.allocPrivate(dev_nn, TL * nh * MUSE_FLASH_NSPLIT * hd * @sizeOf(f32), &res_list);
+    eng.b_fd_ml = vc.allocPrivate(dev_nn, TL * nh * MUSE_FLASH_NSPLIT * 2 * @sizeOf(f32), &res_list);
+    eng.b_attn_f32 = vc.allocPrivate(dev_nn, T_ANE * Q * @sizeOf(f32), &res_list);
+    eng.b_attn_bf16 = vc.allocPrivate(dev_nn, (T_ANE + 64) * Q * @sizeOf(u16), &res_list);
+    eng.b_proj_out = vc.allocPrivate(dev_nn, T_ANE * H * @sizeOf(f32), &res_list);
+    eng.b_mlp_gate = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
+    eng.b_mlp_up = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
+    eng.b_mlp_act_f32 = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
+    eng.b_mlp_act_bf16 = vc.allocPrivate(dev_nn, T * I * @sizeOf(u16), &res_list);
     eng.b_logits = vc.allocShared(dev_nn, TL * V * @sizeOf(f32), &res_list);
     const max_argmax_parts = @max(V / 16, @as(usize, MUSE_ARGMAX_SHARDS));
-    eng.b_argmax_val = shim.allocBuf(dev_nn, TL * max_argmax_parts * @sizeOf(f32), true);
-    eng.b_argmax_idx = shim.allocBuf(dev_nn, TL * max_argmax_parts * @sizeOf(i32), true);
+    eng.b_argmax_val = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(f32), &res_list);
+    eng.b_argmax_idx = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(i32), &res_list);
     eng.b_argmax_out = vc.allocShared(dev_nn, TL * @sizeOf(i32), &res_list);
-    eng.b_sample_pv = shim.allocBuf(dev_nn, TL * 32 * 32 * @sizeOf(f32), true);
-    eng.b_sample_pi = shim.allocBuf(dev_nn, TL * 32 * 32 * @sizeOf(i32), true);
+    eng.b_sample_pv = vc.allocPrivate(dev_nn, TL * 32 * 32 * @sizeOf(f32), &res_list);
+    eng.b_sample_pi = vc.allocPrivate(dev_nn, TL * 32 * 32 * @sizeOf(i32), &res_list);
     eng.b_sample_key_pos = vc.allocShared(dev_nn, TL * @sizeOf(u64), &res_list);
     eng.b_dummy_rej = vc.allocShared(dev_nn, @sizeOf(vc.DmlxRejectRow), &res_list);
     if (eng.b_dummy_rej) |b| @memset(vc.bufBytes(b)[0..@sizeOf(vc.DmlxRejectRow)], 0);
@@ -2640,6 +2695,11 @@ pub export fn muse_glimmer_native_prefill_ane(
 
     const kv_rc = ensureKvCap(eng, start_pos, n_tokens);
     if (kv_rc != 0) return kv_rc;
+    const ane_plan = resolveDispatchPlan(eng, nb);
+    if (nb > eng.fd_cap and needsMuseFlashFallback(eng, @intCast(eng.active_slot), nb, 0, ane_plan.can_prefill_attn)) {
+        const fd_rc = ensureMuseFlashScratch(eng, nb);
+        if (fd_rc != 0) return fd_rc;
+    }
 
     const dev = eng.dev orelse return -1;
     const queue = eng.queue orelse return -1;

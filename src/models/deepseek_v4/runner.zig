@@ -21,6 +21,7 @@ const chunk_planner = @import("../../native_chunk_planner.zig");
 const streaming_mod = @import("../common/streaming_moe.zig");
 const residency_mod = @import("../common/expert_residency.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const nw = @import("../common/native_weights.zig");
 const metrics_mod = @import("../../server/metrics.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const generation = @import("../../generation.zig");
@@ -703,17 +704,7 @@ fn rmsNormRow(x: []const f32, weight: []const f32, out: []f32, eps: f32) void {
     }
 }
 
-fn argmaxF32(xs: []const f32) u32 {
-    var best: usize = 0;
-    var bv = xs[0];
-    for (1..xs.len) |i| {
-        if (xs[i] > bv) {
-            bv = xs[i];
-            best = i;
-        }
-    }
-    return @intCast(best);
-}
+const argmaxF32 = nw.argmaxF32;
 
 // ============================================================================
 // End-to-End Synthetic DeepSeek-V4 Integration Test (Real Metal + Real Disk)

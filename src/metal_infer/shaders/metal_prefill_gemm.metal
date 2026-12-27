@@ -1368,18 +1368,33 @@ static inline void dmlx_swiglu_q4_g64_u4_m8_impl(
 
     simdgroup_matrix<float, 8, 8> g0 = simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_matrix<float, 8, 8> u0 = simdgroup_matrix<float, 8, 8>(0.0f);
-    for (uint k = sgid * 128u; k < K; k += WK * 128u) {
-        const uint kw = k >> 3u, kg = k >> 6u;
-        const vec<half, 8> xa0 = dmlx_load_half8<InT>(x0 + k);
-        const vec<half, 8> xb0 = dmlx_load_half8<InT>(x0 + k + 8u);
-        const vec<half, 8> xa1 = dmlx_load_half8<InT>(x1 + k);
-        const vec<half, 8> xb1 = dmlx_load_half8<InT>(x1 + k + 8u);
-        const uint4 gwq0 = *((const device uint4 *)(gw0 + kw));
-        const uint4 uwq0 = *((const device uint4 *)(uw0 + kw));
-        const half gsc0 = half(gs0[kg]), gbs0 = half(gb0[kg]);
-        const half usc0 = half(us0[kg]), ubs0 = half(ub0[kg]);
-        DMLX_U4_MMA_STEP_M8(g0, gwq0, gsc0, gbs0, xa0, xa1, xb0, xb1);
-        DMLX_U4_MMA_STEP_M8(u0, uwq0, usc0, ubs0, xa0, xa1, xb0, xb1);
+    uint k = sgid * 128u;
+    if (k < K) {
+        uint kw = k >> 3u, kg = k >> 6u;
+        uint4 gwq0 = *((const device uint4 *)(gw0 + kw));
+        uint4 uwq0 = *((const device uint4 *)(uw0 + kw));
+        half gsc0 = half(gs0[kg]), gbs0 = half(gb0[kg]);
+        half usc0 = half(us0[kg]), ubs0 = half(ub0[kg]);
+        for (; k < K; k += WK * 128u) {
+            const vec<half, 8> xa0 = dmlx_load_half8<InT>(x0 + k);
+            const vec<half, 8> xb0 = dmlx_load_half8<InT>(x0 + k + 8u);
+            const vec<half, 8> xa1 = dmlx_load_half8<InT>(x1 + k);
+            const vec<half, 8> xb1 = dmlx_load_half8<InT>(x1 + k + 8u);
+            const uint kn = k + WK * 128u;
+            uint4 n_gwq0 = gwq0, n_uwq0 = uwq0;
+            half n_gsc0 = gsc0, n_gbs0 = gbs0, n_usc0 = usc0, n_ubs0 = ubs0;
+            if (kn < K) {
+                const uint kwn = kn >> 3u, kgn = kn >> 6u;
+                n_gwq0 = *((const device uint4 *)(gw0 + kwn));
+                n_uwq0 = *((const device uint4 *)(uw0 + kwn));
+                n_gsc0 = half(gs0[kgn]); n_gbs0 = half(gb0[kgn]);
+                n_usc0 = half(us0[kgn]); n_ubs0 = half(ub0[kgn]);
+            }
+            DMLX_U4_MMA_STEP_M8(g0, gwq0, gsc0, gbs0, xa0, xa1, xb0, xb1);
+            DMLX_U4_MMA_STEP_M8(u0, uwq0, usc0, ubs0, xa0, xa1, xb0, xb1);
+            gwq0 = n_gwq0; uwq0 = n_uwq0;
+            gsc0 = n_gsc0; gbs0 = n_gbs0; usc0 = n_usc0; ubs0 = n_ubs0;
+        }
     }
 
     if (sgid > 0u) {
@@ -1461,22 +1476,37 @@ static inline void dmlx_swiglu_q4_g64_u4_m16_impl(
     simdgroup_matrix<float, 8, 8> ua = simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_matrix<float, 8, 8> gb_m = simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_matrix<float, 8, 8> ub_m = simdgroup_matrix<float, 8, 8>(0.0f);
-    for (uint k = sgid * 128u; k < K; k += WK * 128u) {
-        const uint kw = k >> 3u, kg = k >> 6u;
-        const uint4 gwq = *((const device uint4 *)(gw + kw));
-        const uint4 uwq = *((const device uint4 *)(uw + kw));
-        const half gsc = half(gs[kg]), gbs = half(gb[kg]);
-        const half usc = half(us[kg]), ubs = half(ub[kg]);
-        const vec<half, 8> xa0 = dmlx_load_half8<InT>(x0a + k);
-        const vec<half, 8> xb0 = dmlx_load_half8<InT>(x0a + k + 8u);
-        const vec<half, 8> xa1 = dmlx_load_half8<InT>(x1a + k);
-        const vec<half, 8> xb1 = dmlx_load_half8<InT>(x1a + k + 8u);
-        const vec<half, 8> ya0 = dmlx_load_half8<InT>(x0b + k);
-        const vec<half, 8> yb0 = dmlx_load_half8<InT>(x0b + k + 8u);
-        const vec<half, 8> ya1 = dmlx_load_half8<InT>(x1b + k);
-        const vec<half, 8> yb1 = dmlx_load_half8<InT>(x1b + k + 8u);
-        DMLX_U4_MMA_STEP_M16(ga, gb_m, gwq, gsc, gbs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
-        DMLX_U4_MMA_STEP_M16(ua, ub_m, uwq, usc, ubs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+    uint k = sgid * 128u;
+    if (k < K) {
+        uint kw = k >> 3u, kg = k >> 6u;
+        uint4 gwq = *((const device uint4 *)(gw + kw));
+        uint4 uwq = *((const device uint4 *)(uw + kw));
+        half gsc = half(gs[kg]), gbs = half(gb[kg]);
+        half usc = half(us[kg]), ubs = half(ub[kg]);
+        for (; k < K; k += WK * 128u) {
+            const vec<half, 8> xa0 = dmlx_load_half8<InT>(x0a + k);
+            const vec<half, 8> xb0 = dmlx_load_half8<InT>(x0a + k + 8u);
+            const vec<half, 8> xa1 = dmlx_load_half8<InT>(x1a + k);
+            const vec<half, 8> xb1 = dmlx_load_half8<InT>(x1a + k + 8u);
+            const vec<half, 8> ya0 = dmlx_load_half8<InT>(x0b + k);
+            const vec<half, 8> yb0 = dmlx_load_half8<InT>(x0b + k + 8u);
+            const vec<half, 8> ya1 = dmlx_load_half8<InT>(x1b + k);
+            const vec<half, 8> yb1 = dmlx_load_half8<InT>(x1b + k + 8u);
+            const uint kn = k + WK * 128u;
+            uint4 n_gwq = gwq, n_uwq = uwq;
+            half n_gsc = gsc, n_gbs = gbs, n_usc = usc, n_ubs = ubs;
+            if (kn < K) {
+                const uint kwn = kn >> 3u, kgn = kn >> 6u;
+                n_gwq = *((const device uint4 *)(gw + kwn));
+                n_uwq = *((const device uint4 *)(uw + kwn));
+                n_gsc = half(gs[kgn]); n_gbs = half(gb[kgn]);
+                n_usc = half(us[kgn]); n_ubs = half(ub[kgn]);
+            }
+            DMLX_U4_MMA_STEP_M16(ga, gb_m, gwq, gsc, gbs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+            DMLX_U4_MMA_STEP_M16(ua, ub_m, uwq, usc, ubs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+            gwq = n_gwq; uwq = n_uwq;
+            gsc = n_gsc; gbs = n_gbs; usc = n_usc; ubs = n_ubs;
+        }
     }
 
     if (sgid > 0u) {

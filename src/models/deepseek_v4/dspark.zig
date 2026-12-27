@@ -57,21 +57,6 @@ extern "c" fn cblas_sgemv(
 extern "c" fn cblas_sdot(n: c_int, x: [*]const f32, incx: c_int, y: [*]const f32, incy: c_int) f32;
 extern "c" fn cblas_saxpy(n: c_int, alpha: f32, x: [*]const f32, incx: c_int, y: [*]f32, incy: c_int) void;
 
-pub const FP8Weight = struct {
-    weight: ?[]u8 = null,
-    scale: ?[]u8 = null,
-    out_dim: usize = 0,
-    in_dim: usize = 0,
-    block_size: usize = 128,
-
-    pub fn deinit(self: *FP8Weight, allocator: std.mem.Allocator) void {
-        if (self.weight) |w| allocator.free(w);
-        if (self.scale) |s| allocator.free(s);
-        self.weight = null;
-        self.scale = null;
-    }
-};
-
 pub const DSparkLayerWeights = struct {
     wq_a_f32: ?[]f32 = null,
     wq_b_f32: ?[]f32 = null,
@@ -701,19 +686,21 @@ pub fn sampleMarkovBias(
     for (0..block_size) |k| {
         const lk = draft_logits[k * vocab_size ..][0..vocab_size];
         const w1_row = w1[prev_token * markov_rank ..][0..markov_rank];
-        for (0..vocab_size) |v| {
-            const w2_row = w2[v * markov_rank ..][0..markov_rank];
-            var acc: f32 = 0.0;
-            var r: usize = 0;
-            while (r + 7 < markov_rank) : (r += 8) {
-                acc += w1_row[r + 0] * w2_row[r + 0] + w1_row[r + 1] * w2_row[r + 1] +
-                    w1_row[r + 2] * w2_row[r + 2] + w1_row[r + 3] * w2_row[r + 3] +
-                    w1_row[r + 4] * w2_row[r + 4] + w1_row[r + 5] * w2_row[r + 5] +
-                    w1_row[r + 6] * w2_row[r + 6] + w1_row[r + 7] * w2_row[r + 7];
-            }
-            while (r < markov_rank) : (r += 1) acc += w1_row[r] * w2_row[r];
-            lk[v] += acc;
-        }
+        // Accelerate/AMX GEMV: lk += W2 @ w1_row (replaces ~66M scalar MAC loop).
+        cblas_sgemv(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            @intCast(vocab_size),
+            @intCast(markov_rank),
+            1.0,
+            w2.ptr,
+            @intCast(markov_rank),
+            w1_row.ptr,
+            1,
+            1.0,
+            lk.ptr,
+            1,
+        );
         var best: usize = 0;
         var best_val = lk[0];
         for (1..vocab_size) |v| {
