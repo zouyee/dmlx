@@ -664,7 +664,7 @@ struct Ds2QsaSdpaParams {
     uint kv_len;     // total committed target KV length
     uint prefix_len; // read-only shared prefix length (0 if none); in paged mode: sealed_blocks * 16
     uint prefix_cap; // in paged mode: sealed_blocks
-    uint tail_cap;   // in paged mode: 64
+    uint tail_cap;   // in paged mode: TAIL_ROT_ROW0 (80)
     uint use_sel;    // 0 => dense [0..kv_len), 1 => sparse sel_slots[0..sel_cnt)
     uint sel_cnt;
     uint split_k;    // 16
@@ -730,8 +730,10 @@ static inline void ds2_qsa_sdpa_split_impl(
             if (pblk >= p.prefix_cap) continue;
             const uint phys_slot = slot_table[pblk];
             if (phys_slot == 0xFFFFFFFFu) continue;
+            const uint cid = phys_slot >> 6u;
+            if (cid >= 4096u || chunks[cid].data == nullptr) continue;
             const uint t = uint(pos) & 15u;
-            const device uchar* slot_base = chunks[phys_slot >> 6u].data + (size_t)(phys_slot & 63u) * 16384u;
+            const device uchar* slot_base = chunks[cid].data + (size_t)(phys_slot & 63u) * 16384u;
             const size_t sc_base = (size_t)pblk * 64u;
             const float ksc = float(block_scales[sc_base + (size_t)t * 2u + kvh]);
             v_scale = float(block_scales[sc_base + (16u + (size_t)t) * 2u + kvh]);

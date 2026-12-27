@@ -6,7 +6,8 @@ IMG=${1:-/tmp/bench_photo_1024.png}
 MAXTOK=${2:-128}
 PORT=8186
 MODEL=~/models/Qwen3.8-27B-4bit
-DMLX=/Users/zouyee/work/code/dmlx/zig-out/bin/dmlx
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DMLX="${DMLX_BIN:-$SCRIPT_DIR/../zig-out/bin/dmlx}"
 B64=$(base64 -i "$IMG" | tr -d '\n')
 BODY=$(python3 -c "
 import json,sys

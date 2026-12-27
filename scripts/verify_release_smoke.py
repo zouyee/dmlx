@@ -21,6 +21,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -74,9 +75,11 @@ def resolve_model_path(candidates: list[str]) -> Path | None:
     return None
 
 
-def wait_ready(base_url: str, timeout_s: float = 120.0) -> None:
+def wait_ready(base_url: str, proc: subprocess.Popen | None = None, timeout_s: float = 120.0) -> None:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"Server exited early with code {proc.returncode}")
         try:
             with urllib.request.urlopen(f"{base_url}/v1/models", timeout=2.0) as r:
                 if r.status == 200:
@@ -94,10 +97,11 @@ def run_single_model(bin_path: str, key: str, spec: dict, port: int, max_tokens:
 
     cmd = [bin_path, "serve", "--model", str(model_path), "--port", str(port), *spec["extra_args"]]
     t_start = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    log_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
     base_url = f"http://127.0.0.1:{port}"
     try:
-        wait_ready(base_url, timeout_s=150.0)
+        wait_ready(base_url, proc=proc, timeout_s=150.0)
         ready_s = time.monotonic() - t_start
         payload = json.dumps(
             {
@@ -150,6 +154,7 @@ def run_single_model(bin_path: str, key: str, spec: dict, port: int, max_tokens:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        log_file.close()
 
 
 def main() -> int:

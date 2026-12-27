@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const catalog = @import("../../catalog.zig");
 const generation = @import("../../generation.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
@@ -43,6 +44,13 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
     if (depth == 0) {
         runner.disableSpeculative();
         return false;
+    }
+    if (catalog.loadDrafterPref(allocator, "qwen4")) |pref| {
+        defer allocator.free(pref);
+        if (std.ascii.eqlIgnoreCase(pref, "none")) {
+            runner.disableSpeculative();
+            return false;
+        }
     }
     const dir_opt = resolveQwen4DrafterDir(allocator) catch |err| {
         std.log.warn("[qwen4] Zero-MLX native drafter dir resolution failed ({}); staying in plain decode", .{err});

@@ -137,6 +137,12 @@ pub const MuseGlimmerConfig = struct {
         if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
             cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
             cfg.quant_bits = jh.getInt(u32, q, "bits", cfg.quant_bits);
+            if ((cfg.quant_bits != 3 and cfg.quant_bits != 4) or
+                (cfg.quant_group_size != 32 and cfg.quant_group_size != 64 and cfg.quant_group_size != 128))
+            {
+                std.log.warn("[MuseGlimmer] unsupported quantization bits={d} group_size={d}", .{ cfg.quant_bits, cfg.quant_group_size });
+                return error.UnsupportedQuantization;
+            }
         }
 
         const tc = jh.getObject(root, "text_config") orelse root;

@@ -242,7 +242,7 @@ pub const GgufStore = struct {
         defer _ = std.c.close(fd);
 
         var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.StatFailed;
+        if (std.c.fstat(fd, &st) != 0 or st.size < 0) return error.StatFailed;
         const file_size: u64 = @intCast(st.size);
 
         var reader = FileCursor{ .fd = fd, .file_size = file_size };
@@ -257,6 +257,7 @@ pub const GgufStore = struct {
         const n_tensors = try reader.readInt(u64);
         const n_kv = try reader.readInt(u64);
         if (n_tensors > 1_000_000 or n_kv > 1_000_000) return error.CorruptGgufHeader;
+        if (n_tensors > file_size / 24) return error.CorruptGgufHeader;
 
         var shard_align: u64 = DEFAULT_ALIGNMENT;
         for (0..n_kv) |_| {
@@ -306,7 +307,10 @@ pub const GgufStore = struct {
             const n_dims = try reader.readInt(u32);
             if (n_dims == 0 or n_dims > 4) return error.UnsupportedGgufDims;
             var ne = [4]u64{ 1, 1, 1, 1 };
-            for (0..n_dims) |d| ne[d] = try reader.readInt(u64);
+            for (0..n_dims) |d| {
+                ne[d] = try reader.readInt(u64);
+                if (ne[d] == 0) return error.CorruptGgufHeader;
+            }
             const t_raw = try reader.readInt(u32);
             const ggml_type = try GgmlType.fromU32(t_raw);
             const rel_offset = try reader.readInt(u64);
@@ -320,12 +324,14 @@ pub const GgufStore = struct {
         }
 
         const data_base = try alignUpChecked(reader.offset, shard_align);
+        if (n_tensors > 0 and data_base > file_size) return error.CorruptGgufOffset;
 
         for (raw_list.items) |*rt| {
             var n_elems: u64 = 1;
             for (0..rt.n_dims) |d| {
                 n_elems = std.math.mul(u64, n_elems, rt.ne[d]) catch return error.CorruptGgufHeader;
             }
+            if (n_elems > std.math.maxInt(usize)) return error.CorruptGgufHeader;
             const bs: u64 = rt.ggml_type.blockSize();
             const ts: u64 = rt.ggml_type.typeSize();
             if (rt.ne[0] % bs != 0) return error.UnalignedGgufBlock;
@@ -408,13 +414,15 @@ pub const GgufStore = struct {
         if (!info.ggml_type.isDequantSupported()) return error.UnsupportedGgmlType;
         const total_rows = info.rows();
         const n_cols = info.cols();
-        if (row_start + row_count > total_rows) return error.RowRangeOutOfBounds;
-        if (dst_f32.len != row_count * n_cols) return error.UnexpectedTensorSize;
+        if (row_start > total_rows or row_count > total_rows - row_start) return error.RowRangeOutOfBounds;
+        const expected_elems = std.math.mul(usize, row_count, n_cols) catch return error.UnexpectedTensorSize;
+        if (dst_f32.len != expected_elems) return error.UnexpectedTensorSize;
         if (row_count == 0) return;
 
         const row_bytes = info.rowBytes();
-        const total_bytes = row_count * row_bytes;
-        const byte_off = info.data_offset + @as(u64, row_start) * @as(u64, row_bytes);
+        const total_bytes = std.math.mul(usize, row_count, row_bytes) catch return error.UnexpectedTensorSize;
+        const byte_delta = std.math.mul(u64, @as(u64, row_start), @as(u64, row_bytes)) catch return error.RowRangeOutOfBounds;
+        const byte_off = std.math.add(u64, info.data_offset, byte_delta) catch return error.RowRangeOutOfBounds;
 
         if (info.ggml_type == .F32) {
             try preadShard(pool, info.shard_path, std.mem.sliceAsBytes(dst_f32), byte_off);
@@ -444,9 +452,11 @@ pub const GgufStore = struct {
         scratch_alloc: std.mem.Allocator,
     ) !void {
         const info = self.tensors.get(name) orelse return error.TensorNotFound;
+        const total_rows = info.rows();
         const n_cols = info.cols();
-        if (row_start + row_count > info.rows()) return error.RowRangeOutOfBounds;
-        if (dst_f16.len != row_count * n_cols) return error.UnexpectedTensorSize;
+        if (row_start > total_rows or row_count > total_rows - row_start) return error.RowRangeOutOfBounds;
+        const expected_elems = std.math.mul(usize, row_count, n_cols) catch return error.UnexpectedTensorSize;
+        if (dst_f16.len != expected_elems) return error.UnexpectedTensorSize;
         if (row_count == 0) return;
 
         if (info.ggml_type == .F16) {
@@ -796,6 +806,7 @@ const FileCursor = struct {
     fn readString(self: *FileCursor, allocator: std.mem.Allocator) ![]u8 {
         const len = try self.readInt(u64);
         if (len > 16 * 1024 * 1024) return error.GgufStringTooLarge;
+        if (len > self.file_size -| self.offset) return error.UnexpectedEof;
         const out = try allocator.alloc(u8, @intCast(len));
         errdefer allocator.free(out);
         try self.readExact(out);

@@ -17,7 +17,7 @@ kernel void muse_embed_rms_tpl(
     const uint lane = tid & 31u;
     const uint sg = tid >> 5u;
     const uint nsg = tg_size >> 5u;
-    const int id = min(int(token_ids[t_idx]), V - 1);
+    const uint id = (V > 0) ? min(token_ids[t_idx], uint(V - 1)) : 0u;
     device const T *er = embed_w + (size_t)id * (size_t)H;
     device float *orow = out + (size_t)t_idx * (size_t)H;
 
@@ -56,7 +56,7 @@ kernel void muse_embed_rms_q4(
     const uint lane = tid & 31u;
     const uint sg = tid >> 5u;
     const uint nsg = tg_size >> 5u;
-    const int id = min(int(token_ids[t_idx]), V - 1);
+    const uint id = (V > 0) ? min(token_ids[t_idx], uint(V - 1)) : 0u;
     const int packed_h = H >> 3;
     const int groups_h = H / group_size;
     device const uint *wr = w_q4 + (size_t)id * (size_t)packed_h;
@@ -1517,17 +1517,24 @@ inline void muse_kv_compact_bf16_impl(
     device bfloat *k_cache, device bfloat *v_cache, PathPtr path,
     int start_pos, int kv_cap, int is_sliding, int hd, int acc_len, int kvh, uint tid
 ) {
-    if (int(tid) >= hd || hd > 128 || acc_len <= 0) return;
+    if (int(tid) >= hd || hd > 128 || acc_len <= 0 || kv_cap <= 0) return;
+    const int n = min(acc_len, 16);
     const size_t head_base = (size_t)kvh * (size_t)kv_cap * (size_t)hd + (size_t)tid;
     bfloat rk[16], rv[16];
-    for (int i = 0; i < acc_len; ++i) {
+    for (int i = 0; i < n; ++i) {
         const int src_pos = start_pos + path[i];
+        if (src_pos < 0 || (!is_sliding && src_pos >= kv_cap)) {
+            rk[i] = bfloat(0.0f);
+            rv[i] = bfloat(0.0f);
+            continue;
+        }
         const int src_slot = is_sliding ? (src_pos % kv_cap) : src_pos;
         rk[i] = k_cache[head_base + (size_t)src_slot * (size_t)hd];
         rv[i] = v_cache[head_base + (size_t)src_slot * (size_t)hd];
     }
-    for (int i = 0; i < acc_len; ++i) {
+    for (int i = 0; i < n; ++i) {
         const int dst_pos = start_pos + i;
+        if (dst_pos < 0 || (!is_sliding && dst_pos >= kv_cap)) continue;
         const int dst_slot = is_sliding ? (dst_pos % kv_cap) : dst_pos;
         k_cache[head_base + (size_t)dst_slot * (size_t)hd] = rk[i];
         v_cache[head_base + (size_t)dst_slot * (size_t)hd] = rv[i];
@@ -1540,31 +1547,36 @@ inline void muse_kv_compact_q8_impl(
     int start_pos, int kv_cap, int hd, int acc_len, int kvh, uint tid
 ) {
     const int n_groups = hd >> 5;
-    if (hd > 128 || n_groups > 4 || acc_len <= 0) return;
+    if (hd > 128 || n_groups > 4 || acc_len <= 0 || kv_cap <= 0) return;
+    const int n = min(acc_len, 16);
     const size_t q8_base = (size_t)kvh * (size_t)kv_cap * (size_t)hd + (size_t)tid;
     const size_t sb_base = (size_t)kvh * (size_t)kv_cap * (size_t)n_groups + (size_t)tid;
     if (int(tid) < hd) {
         uchar rk[16], rv[16];
-        for (int i = 0; i < acc_len; ++i) {
+        for (int i = 0; i < n; ++i) {
             const int src_pos = start_pos + path[i];
+            if (src_pos < 0 || src_pos >= kv_cap) { rk[i] = 0; rv[i] = 0; continue; }
             rk[i] = k_q8[q8_base + (size_t)src_pos * (size_t)hd];
             rv[i] = v_q8[q8_base + (size_t)src_pos * (size_t)hd];
         }
-        for (int i = 0; i < acc_len; ++i) {
+        for (int i = 0; i < n; ++i) {
             const int dst_pos = start_pos + i;
+            if (dst_pos < 0 || dst_pos >= kv_cap) continue;
             k_q8[q8_base + (size_t)dst_pos * (size_t)hd] = rk[i];
             v_q8[q8_base + (size_t)dst_pos * (size_t)hd] = rv[i];
         }
     }
     if (int(tid) < n_groups) {
         bfloat2 rks[16], rvs[16];
-        for (int i = 0; i < acc_len; ++i) {
+        for (int i = 0; i < n; ++i) {
             const int src_pos = start_pos + path[i];
+            if (src_pos < 0 || src_pos >= kv_cap) { rks[i] = bfloat2(bfloat(0.0f), bfloat(0.0f)); rvs[i] = bfloat2(bfloat(0.0f), bfloat(0.0f)); continue; }
             rks[i] = k_sb[sb_base + (size_t)src_pos * (size_t)n_groups];
             rvs[i] = v_sb[sb_base + (size_t)src_pos * (size_t)n_groups];
         }
-        for (int i = 0; i < acc_len; ++i) {
+        for (int i = 0; i < n; ++i) {
             const int dst_pos = start_pos + i;
+            if (dst_pos < 0 || dst_pos >= kv_cap) continue;
             k_sb[sb_base + (size_t)dst_pos * (size_t)n_groups] = rks[i];
             v_sb[sb_base + (size_t)dst_pos * (size_t)n_groups] = rvs[i];
         }

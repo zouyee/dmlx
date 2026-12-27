@@ -1724,9 +1724,16 @@ static inline void ink2_router_topk_rows(
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 4u; ++j) {
             const uint e = lane + j * 32u;
-            const float s = dmlx_sigmoid(row_lg[e]);
+            const float raw_l = row_lg[e];
+            // Bit-level NaN/Inf check stays intact under -ffast-math.
+            const bool bad_l = ((as_type<uint>(raw_l) & 0x7F800000u) == 0x7F800000u) && ((as_type<uint>(raw_l) & 0x007FFFFFu) != 0u);
+            const float s = bad_l ? 0.0f : dmlx_sigmoid(raw_l);
+            const float rb = rbias[e];
+            const bool bad_rb = ((as_type<uint>(rb) & 0x7F800000u) == 0x7F800000u) && ((as_type<uint>(rb) & 0x007FFFFFu) != 0u);
+            const float b = s + (bad_rb ? 0.0f : rb);
+            const bool bad_b = ((as_type<uint>(b) & 0x7F800000u) == 0x7F800000u) && ((as_type<uint>(b) & 0x007FFFFFu) != 0u);
             sig[j] = s;
-            bia[j] = s + rbias[e];
+            bia[j] = bad_b ? -FLT_MAX : b;
         }
         uint chosen_e[8];
         float chosen_s[8];
@@ -1748,7 +1755,8 @@ static inline void ink2_router_topk_rows(
                 const float os = simd_shuffle_down(sv, o);
                 if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; sv = os; }
             }
-            const uint win = simd_broadcast(idx, 0);
+            uint win = simd_broadcast(idx, 0);
+            if (win >= 128u) win = k;
             const float win_s = simd_broadcast(sv, 0);
             if ((win & 31u) == lane) taken[win >> 5] = true;
             if (lane == 0u) { chosen_e[k] = win; chosen_s[k] = win_s; sum += win_s; }
@@ -2183,6 +2191,7 @@ kernel void ink2_moe_mxfp8_gate_up(
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
     const int N2 = int(params[1]), TOPK = int(params[2]), I = N2 >> 1;
     const float gcap = as_type<float>(params[3]), ucap = as_type<float>(params[4]);
     const int row0 = int(tgid.x) * 8 + int(sg) * 4;
@@ -2216,6 +2225,7 @@ kernel void ink2_moe_mxfp8_down(
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
     const int N = int(params[1]), row0 = int(tgid.x) * 8 + int(sg) * 4;
     const device uint8_t* wr = w + (ulong(expert) * ulong(N) + ulong(row0)) * 1152ul;
     const device uint8_t* sr = sc + (ulong(expert) * ulong(N) + ulong(row0)) * (1152ul / 32ul);

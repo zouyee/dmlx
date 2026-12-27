@@ -50,6 +50,8 @@ size_t dmlx_mtl_device_max_buffer_length(void *dev);
 size_t dmlx_mtl_device_recommended_max_working_set(void *dev);
 int32_t dmlx_mtl_device_gpu_gen(void *dev);
 int32_t dmlx_mtl_supports_metal4(void);
+int32_t dmlx_mtl_supports_metal4_dev(void *dev);
+int32_t dmlx_mtl_supports_nax(void *dev);
 
 // Shader Library & Compute Pipeline State (backed by MTLBinaryArchive disk cache).
 // `lang_major == 0` uses default MSL version; (3, 1) -> MSL 3.1; (4, 0) -> Metal 4.0 (macOS 26+).

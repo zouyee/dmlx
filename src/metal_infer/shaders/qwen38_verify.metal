@@ -415,7 +415,7 @@ kernel void q38_gdn_tree_conv_post(
     float4 acc = float4(0.0f);
     #pragma unroll
     for (int tap = 0; tap < 4; ++tap) {
-        const int row = conv_idx[n * 4u + uint(tap)];
+        const int row = max(conv_idx[n * 4u + uint(tap)], 0);
         const float4 xv = (row < 3)
             ? *((const device float4*)(conv_state + uint(row) * QKV + ch0))
             : float4(*((const device vec<bfloat16_t, 4>*)(qkv_lin + uint(row - 3) * QKV + ch0)));
@@ -475,8 +475,10 @@ inline void q38_gdn_dfs_loop(
     for (int step = 0; step < n_steps; ++step) {
         const int ld = dfs_load[step];
         if (ld == -1) state = base_state;
-        else if (ld >= 0) state = stk[ld];
-        const uint node = uint(dfs_node[step]);
+        else if (ld >= 0 && ld < 4) state = stk[ld];
+        const int raw_node = dfs_node[step];
+        if (raw_node < 0) continue;
+        const uint node = uint(raw_node);
         const uint tok_base = node * HVD + hv * D;
         const uint qk_base = node * HKD + hk * D;
         const uint h_idx = node * HV + hv;
@@ -490,7 +492,7 @@ inline void q38_gdn_dfs_loop(
         const float out = simd_sum((prod_q.x + prod_q.y) + (prod_q.z + prod_q.w));
         if (dk == 0u) y[tok_base + dv] = out;
         const int sv = dfs_save[step];
-        if (sv >= 0) stk[sv] = state;
+        if (sv >= 0 && sv < 4) stk[sv] = state;
     }
 }
 
@@ -522,7 +524,9 @@ static inline float4 q38_gdn_ssm_advance(
 ) {
     constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
     for (int step = 0; step < plen; ++step) {
-        const uint node = uint(path[step]);
+        const int raw_node = path[step];
+        if (raw_node < 0) continue;
+        const uint node = uint(raw_node);
         const uint tok_base = node * HVD + hv * D;
         const uint qk_base = node * HKD + hk * D;
         const uint h_idx = node * HV + hv;

@@ -153,6 +153,8 @@ pub const TensorIndex = struct {
             const abs_end = std.math.add(u64, data_base, rel_end) catch return error.InvalidSafetensors;
             if (abs_end > file_size) return error.InvalidSafetensors;
             const data_len = rel_end - rel_start;
+            const expected_bytes = std.math.mul(u64, n_elems, dtype.byteSize()) catch return error.InvalidSafetensors;
+            if (data_len != expected_bytes) return error.InvalidSafetensors;
 
             const key = try self.allocator.dupe(u8, name);
             var own_key = true;
@@ -205,8 +207,10 @@ pub const TensorIndex = struct {
     fn loadTyped(self: *const TensorIndex, comptime T: type, expected: DType, name: []const u8, allocator: std.mem.Allocator) ![]T {
         const info = self.entries.get(name) orelse return error.TensorNotFound;
         if (info.dtype != expected) return error.WrongDType;
-        if (info.data_len != info.n_elems * @sizeOf(T)) return error.UnexpectedTensorSize;
-        const out = try allocator.alloc(T, @intCast(info.n_elems));
+        const exp_len = std.math.mul(u64, info.n_elems, @sizeOf(T)) catch return error.UnexpectedTensorSize;
+        if (info.data_len != exp_len) return error.UnexpectedTensorSize;
+        const count = std.math.cast(usize, info.n_elems) orelse return error.UnexpectedTensorSize;
+        const out = try allocator.alloc(T, count);
         errdefer allocator.free(out);
         try preadFull(info.shard_path, std.mem.sliceAsBytes(out), info.data_offset);
         return out;
@@ -275,8 +279,8 @@ pub const TensorIndex = struct {
         var off: usize = 0;
         for (names) |name| {
             const info = self.entries.get(name) orelse return error.TensorNotFound;
-            const len: usize = @intCast(info.data_len);
-            if (off + len > dst.len) return error.UnexpectedTensorSize;
+            const len = std.math.cast(usize, info.data_len) orelse return error.UnexpectedTensorSize;
+            if (len > dst.len - off) return error.UnexpectedTensorSize;
             try self.preadInto(pool, name, dst[off .. off + len]);
             off += len;
         }
@@ -350,8 +354,9 @@ pub const TensorIndex = struct {
         dst_f32: []f32,
         scratch_alloc: std.mem.Allocator,
     ) !void {
-        if (dst_f32.len != rows * cols) return error.UnexpectedTensorSize;
-        const raw = try scratch_alloc.alloc(f32, rows * cols);
+        const total = std.math.mul(usize, rows, cols) catch return error.UnexpectedTensorSize;
+        if (dst_f32.len != total) return error.UnexpectedTensorSize;
+        const raw = try scratch_alloc.alloc(f32, total);
         defer scratch_alloc.free(raw);
         try self.loadAsF32Into(pool, name, raw, scratch_alloc);
         for (0..rows) |r| {
@@ -406,10 +411,16 @@ pub const FdPool = struct {
     }
 };
 
+// Darwin pread rejects nbyte >= INT32_MAX with EINVAL; chunk reads safely below 2 GiB.
+const MAX_POSIX_READ_CHUNK: usize = 128 * 1024 * 1024;
+
 pub fn preadFullFd(fd: std.c.fd_t, buf: []u8, offset: u64) !void {
     var total_read: usize = 0;
     while (total_read < buf.len) {
-        const n = std.c.pread(fd, buf.ptr + total_read, buf.len - total_read, @intCast(offset + total_read));
+        const chunk = @min(buf.len - total_read, MAX_POSIX_READ_CHUNK);
+        const cur_off = std.math.add(u64, offset, total_read) catch return error.PreadFailed;
+        const off_i64 = std.math.cast(i64, cur_off) orelse return error.PreadFailed;
+        const n = std.c.pread(fd, buf.ptr + total_read, chunk, off_i64);
         if (n < 0) {
             if (std.c.errno(n) == .INTR) continue;
             return error.PreadFailed;
@@ -563,8 +574,9 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     defer _ = std.c.close(fd);
 
     var stat: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &stat) != 0) return error.StatFailed;
-    const file_size: usize = @intCast(stat.size);
+    if (std.c.fstat(fd, &stat) != 0 or stat.size < 0) return error.StatFailed;
+    const file_size = std.math.cast(usize, stat.size) orelse return error.FileTooLarge;
+    if (file_size > 256 * 1024 * 1024) return error.FileTooLarge;
 
     const buf = try allocator.alloc(u8, file_size);
     errdefer allocator.free(buf);

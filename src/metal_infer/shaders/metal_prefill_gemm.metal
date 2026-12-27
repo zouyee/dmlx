@@ -370,11 +370,12 @@ kernel void dmlx_prefill_gather_qmm_q4_g64(
     const uint a_col_base = (tid & 1) * 16;
     const uint b_row = tid >> 1;
     const uint b_word_off = (tid & 1) * 2;
-    const uint src_row = (a_row < tile.row_count) ? sorted_src_rows[tile.row_start + a_row] : 0u;
+    const uint rcnt = min(tile.row_count, DMLX_BM);
+    const uint src_row = (a_row < rcnt) ? sorted_src_rows[tile.row_start + a_row] : 0u;
 
     for (uint k0 = 0; k0 < p.K; k0 += DMLX_BK) {
         threadgroup bfloat *a_dst = As + a_row * DMLX_A_STRIDE + a_col_base;
-        if (a_row < tile.row_count && (k0 + a_col_base + 16) <= p.K) {
+        if (a_row < rcnt && (k0 + a_col_base + 16) <= p.K) {
             const device bfloat4 *src4 = (const device bfloat4 *)(X + (ulong)src_row * p.K + k0 + a_col_base);
             #pragma unroll
             for (uint v = 0; v < 4; ++v) {
@@ -388,7 +389,7 @@ kernel void dmlx_prefill_gather_qmm_q4_g64(
             #pragma unroll
             for (uint c = 0; c < 16; ++c) {
                 uint gk = k0 + a_col_base + c;
-                a_dst[c] = (a_row < tile.row_count && gk < p.K) ? X[(ulong)src_row * p.K + gk] : bfloat(0.0f);
+                a_dst[c] = (a_row < rcnt && gk < p.K) ? X[(ulong)src_row * p.K + gk] : bfloat(0.0f);
             }
         }
 

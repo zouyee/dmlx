@@ -475,6 +475,7 @@ fn allocKvSlot(e: *Gemma4EngineImpl, slot: i32, rl: ?*vc.ResidencyList) bool {
             alloc.free(arr);
             return false;
         };
+        arr[li].sliding_window = if (lb.is_sliding != 0) e.sliding_window else 0;
     }
     e.kv_slots[su] = arr;
     e.slot_valid_len[su] = 0;
@@ -1066,6 +1067,7 @@ fn encodeEmbedAndFirstNorm(
             .use_threads = 1,
             .barrier_after = 1,
         };
+        const hv = [2]i32{ H, e.vocab };
         if (e.embed_tokens.weight_kind == @intFromEnum(WeightKind.q4)) {
             d.pso = e.p_embed_q4;
             d.setBuf(0, e.b_tok_ids, tok_off);
@@ -1073,14 +1075,14 @@ fn encodeEmbedAndFirstNorm(
             d.setBuf(2, e.embed_tokens.scales.buf, e.embed_tokens.scales.offset);
             d.setBuf(3, e.embed_tokens.biases.buf, e.embed_tokens.biases.offset);
             d.setBuf(4, e.b_h, h_off);
-            d.setBytes(5, &H);
+            d.setBytes(5, &hv);
             d.setBytes(6, &e.embed_scale);
         } else {
             d.pso = if (e.embed_tokens.weight_kind == @intFromEnum(WeightKind.bf16)) e.p_embed_bf16 else e.p_embed_f32;
             d.setBuf(0, e.b_tok_ids, tok_off);
             d.setBuf(1, e.embed_tokens.w.buf, e.embed_tokens.w.offset);
             d.setBuf(2, e.b_h, h_off);
-            d.setBytes(3, &H);
+            d.setBytes(3, &hv);
             d.setBytes(4, &e.embed_scale);
         }
         shim.dispatch(enc, &d);

@@ -1409,13 +1409,13 @@ pub fn qwen4_dspine2_draft_step(
             .prefix_cap = if (has_valid_kv and qv.prefix_cap > 0) @intCast(qv.prefix_cap) else 0,
             .tail_cap = if (has_valid_kv and qv.tail_cap > 0) @intCast(qv.tail_cap) else 0,
             .use_sel = if (has_valid_kv and qv.sel_slots != null and qv.sel_cnt > 0) 1 else 0,
-            .sel_cnt = if (has_valid_kv and qv.sel_cnt > 0) @intCast(qv.sel_cnt) else 0,
+            .sel_cnt = if (has_valid_kv and qv.sel_cnt > 0) @intCast(@min(qv.sel_cnt, 2048)) else 0,
             .split_k = split_k,
         };
         if (use_paged_hq8) {
             const ly = qv.paged_layer.?;
             ly.bindChunkResources(enc, false);
-            const rot_byte_off: usize = 64 * 2 * 256 * @sizeOf(u16);
+            const rot_byte_off: usize = @import("paged_kv_pool.zig").PagedKvLayer.TAIL_ROT_ROW0 * 2 * 256 * @sizeOf(u16);
             ec.setPso(enc, e.p_qsa_sdpa_split_paged_hq8);
             ec.setBuf(enc, e.b_q_grp, 0, 0);
             ec.setBuf(enc, ly.b_chunk_addrs, 0, 1);
@@ -1446,7 +1446,7 @@ pub fn qwen4_dspine2_draft_step(
             const ssm_src = if (gd.target_gdn_idx == 26) gdn_ssm34 else gdn_ssm38;
             const gsp = Ds2GdnStateParams{
                 .is_wy = is_wy,
-                .valid_prev = valid_prev,
+                .valid_prev = if (ssm_src.buf != e.b_dummy) valid_prev else 0,
                 .stride_zm = stride_qd,
                 .z_col_off = if (is_wy != 0) 8192 else 2048,
                 .eps = eps,

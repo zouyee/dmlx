@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const catalog = @import("../../catalog.zig");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
@@ -58,24 +59,34 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
         runner.disableSpeculative();
         return false;
     }
+    if (catalog.loadDrafterPref(allocator, "gemma4")) |pref| {
+        defer allocator.free(pref);
+        if (std.ascii.eqlIgnoreCase(pref, "none")) {
+            runner.disableSpeculative();
+            return false;
+        }
+    }
     runner.spec.setMaxNodes(@min(depth, 7));
-    const is_26b_a4b = (runner.cfg.text.hidden_size == 2816);
     const dir_opt = spec_common.resolveDrafterDir(
         allocator,
         "DMLX_GEMMA4_DFLASH2_DIR",
-        if (is_26b_a4b) "gemma-4-26b-a4b-it-dflash2" else "gemma-4-31b-it-dflash2",
-        if (is_26b_a4b) "gemma-4-26B-A4B-it-DFlash2" else "gemma-4-31b-it-DFlash2",
+        "gemma-4-31b-it-dflash2",
+        "gemma-4-31b-it-DFlash2",
     ) catch |err| {
-        std.log.warn("[gemma4] drafter dir resolution failed ({}); using Dual-SAM only", .{err});
-        return true;
+        std.log.warn("[gemma4] drafter dir resolution failed ({}); staying in plain decode", .{err});
+        runner.disableSpeculative();
+        return false;
     };
     if (dir_opt) |dir| {
         defer allocator.free(dir);
-        runner.enableDFlash2(dir, depth) catch |err| {
-            std.log.warn("[gemma4] Zero-MLX native drafter init failed ({}); using Dual-SAM only", .{err});
-        };
+        if (runner.enableDFlash2(dir, depth)) {
+            return true;
+        } else |err| {
+            std.log.warn("[gemma4] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
+        }
     }
-    return true;
+    runner.disableSpeculative();
+    return false;
 }
 
 const Gemma4Adapter = native_adapter.NativeModelAdapter(

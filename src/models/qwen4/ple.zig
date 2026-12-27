@@ -385,16 +385,7 @@ const PlePool = struct {
 };
 
 fn preadExact(fd: c_int, buf: []u8, offset: u64) !void {
-    var done: usize = 0;
-    while (done < buf.len) {
-        const n = unistd.pread(fd, buf.ptr + done, buf.len - done, @intCast(offset + done));
-        if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
-            return error.UnexpectedEof;
-        }
-        if (n == 0) return error.UnexpectedEof;
-        done += @intCast(n);
-    }
+    native_st.preadFullFd(fd, buf, offset) catch return error.UnexpectedEof;
 }
 
 /// Out-of-GPU `pread` store for the 16 quantized PLE n-gram tables.
@@ -476,10 +467,15 @@ pub const PleTableStore = struct {
             const b_name = try std.fmt.bufPrint(&b_buf, "{s}model.layers.{d}.ple.ple_embedding.ngram_embedding.{d}.biases", .{ pfx, layer_idx, h });
             const b_info = index.get(b_name) orelse return error.MissingPleTable;
 
+            if (w_info.dtype != .U32 or s_info.dtype != .BF16 or b_info.dtype != .BF16) return error.InvalidPleShape;
             if (w_info.shape.len != 2 or @as(i64, @intCast(w_info.shape[1])) != packed_cols) return error.InvalidPleShape;
             if (s_info.shape.len != 2 or @as(i64, @intCast(s_info.shape[1])) != scale_cols) return error.InvalidPleShape;
             if (b_info.shape.len != 2 or @as(i64, @intCast(b_info.shape[1])) != scale_cols) return error.InvalidPleShape;
             if (@as(i64, @intCast(w_info.shape[0])) != primes[h]) return error.PlePrimeMismatch;
+            if (s_info.shape[0] != w_info.shape[0] or b_info.shape[0] != w_info.shape[0]) return error.InvalidPleShape;
+            const exp_w_bytes = std.math.mul(u64, w_info.shape[0], weight_row_bytes) catch return error.InvalidPleShape;
+            const exp_sb_bytes = std.math.mul(u64, w_info.shape[0], scales_row_bytes) catch return error.InvalidPleShape;
+            if (w_info.data_len != exp_w_bytes or s_info.data_len != exp_sb_bytes or b_info.data_len != exp_sb_bytes) return error.InvalidPleShape;
 
             const fd_w = try native_pool.get(w_info.shard_path);
             const fd_s = try native_pool.get(s_info.shard_path);
@@ -563,9 +559,9 @@ pub const PleTableStore = struct {
 
     pub const RawBuffers = struct {
         allocator: std.mem.Allocator,
-        w_buf: []u8,
-        s_buf: []u8,
-        b_buf: []u8,
+        w_buf: []align(4) u8,
+        s_buf: []align(2) u8,
+        b_buf: []align(2) u8,
         seq_len: usize,
 
         pub fn deinit(self: *RawBuffers) void {
@@ -589,11 +585,11 @@ pub const PleTableStore = struct {
         const w_row_b = self.heads[0].weight_row_bytes;
         const s_row_b = self.heads[0].scales_row_bytes;
 
-        const w_buf = try self.allocator.alloc(u8, total_rows * w_row_b);
+        const w_buf = try self.allocator.alignedAlloc(u8, .@"4", total_rows * w_row_b);
         errdefer self.allocator.free(w_buf);
-        const s_buf = try self.allocator.alloc(u8, total_rows * s_row_b);
+        const s_buf = try self.allocator.alignedAlloc(u8, .@"2", total_rows * s_row_b);
         errdefer self.allocator.free(s_buf);
-        const b_buf = try self.allocator.alloc(u8, total_rows * s_row_b);
+        const b_buf = try self.allocator.alignedAlloc(u8, .@"2", total_rows * s_row_b);
         errdefer self.allocator.free(b_buf);
 
         // Read rows from safetensors via pread. For S < 4 (single-token decode),

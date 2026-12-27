@@ -78,14 +78,16 @@ kernel void g4_embed_lookup_q4(
     device const bfloat *scales   [[buffer(2)]],
     device const bfloat *biases   [[buffer(3)]],
     device float *out_h           [[buffer(4)]],
-    constant int &H               [[buffer(5)]],
+    constant int *hv              [[buffer(5)]], // [H, V]
     constant float &embed_scale   [[buffer(6)]],
     uint2 gid                     [[thread_position_in_grid]])
 {
+    const int H = hv[0];
+    const int V = hv[1];
     const int d = int(gid.x);
     const int t = int(gid.y);
-    if (d >= H) return;
-    const uint tid = token_ids[t];
+    if (d >= H || V <= 0) return;
+    const uint tid = min(token_ids[t], uint(V - 1));
     const size_t w_words = (size_t)(H >> 3);
     const size_t g_cnt = (size_t)(H >> 6);
     const uint word = w_q4[(size_t)tid * w_words + (size_t)(d >> 3)];
@@ -100,21 +102,23 @@ kernel void g4_embed_lookup_tpl(
     device const uint *token_ids  [[buffer(0)]],
     device const T *w             [[buffer(1)]],
     device float *out_h           [[buffer(2)]],
-    constant int &H               [[buffer(3)]],
+    constant int *hv              [[buffer(3)]], // [H, V]
     constant float &embed_scale   [[buffer(4)]],
     uint2 gid                     [[thread_position_in_grid]])
 {
+    const int H = hv[0];
+    const int V = hv[1];
     const int d = int(gid.x);
     const int t = int(gid.y);
-    if (d >= H) return;
-    const uint tid = token_ids[t];
+    if (d >= H || V <= 0) return;
+    const uint tid = min(token_ids[t], uint(V - 1));
     out_h[(size_t)t * (size_t)H + (size_t)d] = float(w[(size_t)tid * (size_t)H + (size_t)d]) * embed_scale;
 }
 
 template [[host_name("g4_embed_lookup_bf16")]]
-kernel void g4_embed_lookup_tpl<bfloat>(device const uint *, device const bfloat *, device float *, constant int &, constant float &, uint2);
+kernel void g4_embed_lookup_tpl<bfloat>(device const uint *, device const bfloat *, device float *, constant int *, constant float &, uint2);
 template [[host_name("g4_embed_lookup_f32")]]
-kernel void g4_embed_lookup_tpl<float>(device const uint *, device const float *, device float *, constant int &, constant float &, uint2);
+kernel void g4_embed_lookup_tpl<float>(device const uint *, device const float *, device float *, constant int *, constant float &, uint2);
 
 kernel void g4_rmsnorm_f32_to_16(
     device const float *x_in      [[buffer(0)]],
@@ -874,15 +878,19 @@ static inline void g4_compact_plane_tpl(
     bool do_meta,
     uint meta_col)
 {
-    for (int i = 0; i < acc_len; ++i) {
+    const int n = min(max(acc_len, 0), 16);
+    if (kv_cap <= 0 || n <= 0) return;
+    for (int i = 0; i < n; ++i) {
         const int src_p = start_pos + acc_path[i];
-        const size_t s_idx = head_slot_base + (size_t)(is_sliding ? (src_p % kv_cap) : src_p);
-        if (do_data) tg_buf[(size_t)i * (size_t)row_stride + (size_t)d] = buf[s_idx * (size_t)row_stride + (size_t)d];
-        if (do_meta) tg_meta[(size_t)i * (size_t)n_groups + (size_t)meta_col] = meta_u32[s_idx * (size_t)n_groups + (size_t)meta_col];
+        const bool ok = (src_p >= 0) && (is_sliding != 0 || src_p < kv_cap);
+        const size_t s_idx = head_slot_base + (size_t)(ok ? (is_sliding ? (src_p % kv_cap) : src_p) : 0);
+        if (do_data) tg_buf[(size_t)i * (size_t)row_stride + (size_t)d] = ok ? buf[s_idx * (size_t)row_stride + (size_t)d] : ElemT(0);
+        if (do_meta) tg_meta[(size_t)i * (size_t)n_groups + (size_t)meta_col] = ok ? meta_u32[s_idx * (size_t)n_groups + (size_t)meta_col] : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    for (int i = 0; i < acc_len; ++i) {
+    for (int i = 0; i < n; ++i) {
         const int dst_p = start_pos + i;
+        if (dst_p < 0 || (!is_sliding && dst_p >= kv_cap)) continue;
         const size_t d_idx = head_slot_base + (size_t)(is_sliding ? (dst_p % kv_cap) : dst_p);
         if (do_data) buf[d_idx * (size_t)row_stride + (size_t)d] = tg_buf[(size_t)i * (size_t)row_stride + (size_t)d];
         if (do_meta) meta_u32[d_idx * (size_t)n_groups + (size_t)meta_col] = tg_meta[(size_t)i * (size_t)n_groups + (size_t)meta_col];

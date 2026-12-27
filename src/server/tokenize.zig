@@ -216,7 +216,13 @@ test "handleTokenizeRequest rejects text above the 1MB cap" {
 test "handleTokenizeRequest matches the real Qwen tokenizer (golden parity)" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const tok_path = "/Users/zouyee/models/Qwen3.8-27B-4bit/tokenizer.json";
+    const env_tok = if (std.c.getenv("DMLX_QWEN_TOKENIZER_PATH")) |p| std.mem.span(p) else null;
+    const default_tok = if (env_tok == null) blk: {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return error.SkipZigTest);
+        break :blk try std.fs.path.join(allocator, &.{ home, "models", "Qwen3.8-27B-4bit", "tokenizer.json" });
+    } else null;
+    defer if (default_tok) |p| allocator.free(p);
+    const tok_path = env_tok orelse default_tok.?;
 
     std.Io.Dir.cwd().access(io, tok_path, .{}) catch return error.SkipZigTest;
 

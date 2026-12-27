@@ -78,6 +78,11 @@ pub const Dsv4NativeRunner = struct {
         var loader = try native_loader.NativeEngineLoader.init(allocator, model_path);
         defer loader.deinit();
         const cfg = try loader.loadConfig();
+        if (cfg.num_hidden_layers != 43 or cfg.hidden_size != 4096 or cfg.intermediate_size != 2048 or
+            cfg.n_routed_experts != 256 or cfg.expert_group_size != 32 or cfg.attn_group_size != 64)
+        {
+            return error.UnsupportedDeepSeekV4Shape;
+        }
 
         var store = try loader.loadWeights(cfg, 0);
         errdefer store.deinit();

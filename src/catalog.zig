@@ -308,10 +308,18 @@ pub fn writeConfigString(
 
     const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
     defer allocator.free(out);
-    const file = try std.Io.Dir.cwd().createFile(io, cfg_path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, out);
-    try file.writeStreamingAll(io, "\n");
+    const tmp_path = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}", .{ cfg_path, std.c.getpid() }, 0);
+    defer allocator.free(tmp_path);
+    const cfg_path_z = try allocator.dupeZ(u8, cfg_path);
+    defer allocator.free(cfg_path_z);
+    errdefer _ = std.c.unlink(tmp_path.ptr);
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, out);
+        try file.writeStreamingAll(io, "\n");
+    }
+    if (std.c.rename(tmp_path.ptr, cfg_path_z.ptr) != 0) return error.RenameFailed;
 }
 
 /// Directory where pulled models live: $DMLX_MODEL_HOME, then `model_dir` in

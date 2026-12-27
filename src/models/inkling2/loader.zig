@@ -69,6 +69,8 @@ pub const Inkling2Config = struct {
     num_passes: u16 = 3,
     gate_rank: u32 = 64,
     is_varloop: bool = false,
+    quant_bits: u8 = 4,
+    quant_group_size: u32 = 64,
     vision: VisionConfig = .{},
 
     pub fn deinit(self: *Inkling2Config) void {
@@ -233,6 +235,10 @@ pub fn parseInkling2Config(allocator: std.mem.Allocator, json_text: []const u8) 
     }
 
     cfg.vision = parseVision(root.get("vision_config"));
+    if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
+        cfg.quant_bits = jh.getInt(u8, q, "bits", cfg.quant_bits);
+        cfg.quant_group_size = jh.getInt(u32, q, "group_size", cfg.quant_group_size);
+    }
     return cfg;
 }
 

@@ -126,10 +126,44 @@ pub const TensorStore = union(enum) {
     /// (e.g. `"model.layers.0.self_attn.q_proj"`) or an explicit tensor name
     /// (e.g. `"blk.0.attn_q.weight"`).
     pub fn describeLinear(self: *const TensorStore, base_or_weight: []const u8) !LinearSpec {
+        return self.describeLinearWithCols(base_or_weight, null);
+    }
+
+    /// Resolve a linear projection descriptor using an optional expected column count to
+    /// disambiguate MLX packed U32 4-bit vs 8-bit weights (e.g. 8-bit g64 vs 4-bit g128).
+    pub fn describeLinearWithCols(self: *const TensorStore, base_or_weight: []const u8, expected_cols: ?usize) !LinearSpec {
         return switch (self.*) {
             .gguf_store => |*g| describeGgufLinear(g, base_or_weight),
-            .safetensors => |*idx| describeSafetensorsLinear(idx, base_or_weight),
+            .safetensors => |*idx| describeSafetensorsLinear(idx, base_or_weight, expected_cols),
         };
+    }
+
+    /// Validates a resolved `LinearSpec` against model config expectations so misconfigured
+    /// or unsupported quantization schemes fail closed instead of silently mis-inferring.
+    pub fn validateLinearSpec(
+        spec: *const LinearSpec,
+        expected_rows: usize,
+        expected_cols: usize,
+        expected_quant_bits: u32,
+        expected_group_size: u32,
+    ) !void {
+        _ = expected_quant_bits;
+        _ = expected_group_size;
+        if (spec.rows != expected_rows or spec.cols != expected_cols) return error.WeightShapeMismatch;
+        switch (spec.scheme) {
+            .mlx_q4_g32, .mlx_q4_g64, .mlx_q4_g128, .mlx_q8_g64 => {
+                if (spec.group_size != 32 and spec.group_size != 64 and spec.group_size != 128) {
+                    return error.UnsupportedQuantization;
+                }
+            },
+            .nvfp4_g16 => {
+                if (spec.group_size != 16) return error.UnsupportedQuantization;
+            },
+            .mxfp4_g32 => {
+                if (spec.group_size != 32) return error.UnsupportedQuantization;
+            },
+            else => {},
+        }
     }
 };
 
@@ -177,7 +211,7 @@ fn describeGgufLinear(g: *const gguf.GgufStore, base_or_weight: []const u8) !Lin
     return spec;
 }
 
-fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const u8) !LinearSpec {
+fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const u8, expected_cols: ?usize) !LinearSpec {
     const base = if (std.mem.endsWith(u8, base_or_weight, ".weight"))
         base_or_weight[0 .. base_or_weight.len - ".weight".len]
     else
@@ -199,10 +233,17 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
         if (idx.get(blk_name)) |binfo| {
             if (idx.get(scl_name) != null and binfo.shape.len >= 2) {
                 var b_rows: usize = 1;
-                for (binfo.shape[0 .. binfo.shape.len - 1]) |d| b_rows *= @intCast(d);
+                for (binfo.shape[0 .. binfo.shape.len - 1]) |d| {
+                    const du = std.math.cast(usize, d) orelse return error.InvalidTensorShape;
+                    if (du == 0) return error.InvalidTensorShape;
+                    b_rows = std.math.mul(usize, b_rows, du) catch return error.InvalidTensorShape;
+                }
+                const last_b = std.math.cast(usize, binfo.shape[binfo.shape.len - 1]) orelse return error.InvalidTensorShape;
+                if (last_b == 0) return error.InvalidTensorShape;
+                const b_cols = std.math.mul(usize, last_b, 2) catch return error.InvalidTensorShape;
                 var spec = LinearSpec{
                     .rows = b_rows,
-                    .cols = @as(usize, @intCast(binfo.shape[binfo.shape.len - 1])) * 2,
+                    .cols = b_cols,
                     .scheme = .mxfp4_g32,
                     .group_size = 32,
                 };
@@ -217,8 +258,13 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
     const w_info = idx.get(w_name).?;
     if (w_info.shape.len < 2) return error.InvalidTensorShape;
     var rows: usize = 1;
-    for (w_info.shape[0 .. w_info.shape.len - 1]) |d| rows *= @intCast(d);
-    const last_dim: usize = @intCast(w_info.shape[w_info.shape.len - 1]);
+    for (w_info.shape[0 .. w_info.shape.len - 1]) |d| {
+        const du = std.math.cast(usize, d) orelse return error.InvalidTensorShape;
+        if (du == 0) return error.InvalidTensorShape;
+        rows = std.math.mul(usize, rows, du) catch return error.InvalidTensorShape;
+    }
+    const last_dim = std.math.cast(usize, w_info.shape[w_info.shape.len - 1]) orelse return error.InvalidTensorShape;
+    if (last_dim == 0) return error.InvalidTensorShape;
 
     // 1. MLX quantized affine U32 (`{base}.scales` + `{base}.biases`)
     const mlx_s = std.fmt.bufPrint(&s_buf, "{s}.scales", .{base}) catch return error.TensorNameTooLong;
@@ -226,33 +272,41 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
     if (w_info.dtype == .U32 and idx.get(mlx_s) != null and idx.get(mlx_b) != null) {
         const s_info = idx.get(mlx_s).?;
         if (s_info.shape.len == 0) return error.InvalidTensorShape;
-        const s_cols: usize = @intCast(s_info.shape[s_info.shape.len - 1]);
+        const s_cols = std.math.cast(usize, s_info.shape[s_info.shape.len - 1]) orelse return error.InvalidTensorShape;
+        if (s_cols == 0) return error.InvalidTensorShape;
         const w_words: usize = last_dim;
-        // Distinguish 4-bit (8 elems/u32) vs 8-bit (4 elems/u32).
-        const cols_q4 = w_words * 8;
-        const cols_q8 = w_words * 4;
-        const gs_q4 = if (s_cols > 0) cols_q4 / s_cols else 64;
-        if (gs_q4 == 32 or gs_q4 == 64 or gs_q4 == 128) {
-            var spec = LinearSpec{
-                .rows = rows,
-                .cols = cols_q4,
-                .scheme = switch (gs_q4) {
-                    32 => .mlx_q4_g32,
-                    128 => .mlx_q4_g128,
-                    else => .mlx_q4_g64,
-                },
-                .group_size = gs_q4,
-            };
-            try LinearSpec.setBuf(&spec.weight_name, &spec.weight_len, w_name);
-            try LinearSpec.setBuf(&spec.scale_name, &spec.scale_len, mlx_s);
-            try LinearSpec.setBuf(&spec.aux_name, &spec.aux_len, mlx_b);
-            return spec;
+        // Distinguish 4-bit (8 elems/u32) vs 8-bit (4 elems/u32); use expected_cols
+        // when provided so MLX 8-bit g32/g64 is not misread as 4-bit g64/g128.
+        const cols_q4 = std.math.mul(usize, w_words, 8) catch return error.InvalidTensorShape;
+        const cols_q8 = std.math.mul(usize, w_words, 4) catch return error.InvalidTensorShape;
+        const try_q4 = if (expected_cols) |ec| (cols_q4 == ec) else true;
+        if (try_q4 and (cols_q4 % s_cols) == 0) {
+            const gs_q4 = cols_q4 / s_cols;
+            if (gs_q4 == 32 or gs_q4 == 64 or gs_q4 == 128) {
+                var spec = LinearSpec{
+                    .rows = rows,
+                    .cols = cols_q4,
+                    .scheme = switch (gs_q4) {
+                        32 => .mlx_q4_g32,
+                        128 => .mlx_q4_g128,
+                        else => .mlx_q4_g64,
+                    },
+                    .group_size = gs_q4,
+                };
+                try LinearSpec.setBuf(&spec.weight_name, &spec.weight_len, w_name);
+                try LinearSpec.setBuf(&spec.scale_name, &spec.scale_len, mlx_s);
+                try LinearSpec.setBuf(&spec.aux_name, &spec.aux_len, mlx_b);
+                return spec;
+            }
         }
+        if ((cols_q8 % s_cols) != 0) return error.UnsupportedQuantization;
+        const gs_q8 = cols_q8 / s_cols;
+        if (gs_q8 != 32 and gs_q8 != 64 and gs_q8 != 128) return error.UnsupportedQuantization;
         var spec = LinearSpec{
             .rows = rows,
             .cols = cols_q8,
             .scheme = .mlx_q8_g64,
-            .group_size = if (s_cols > 0) cols_q8 / s_cols else 64,
+            .group_size = gs_q8,
         };
         try LinearSpec.setBuf(&spec.weight_name, &spec.weight_len, w_name);
         try LinearSpec.setBuf(&spec.scale_name, &spec.scale_len, mlx_s);
@@ -340,8 +394,9 @@ pub const DequantPolicy = struct {
         dst_f32: []f32,
         scratch_alloc: std.mem.Allocator,
     ) !void {
-        if (row_start + row_count > spec.rows) return error.RowRangeOutOfBounds;
-        if (dst_f32.len != row_count * spec.cols) return error.UnexpectedTensorSize;
+        if (row_start > spec.rows or row_count > spec.rows - row_start) return error.RowRangeOutOfBounds;
+        const expected = std.math.mul(usize, row_count, spec.cols) catch return error.UnexpectedTensorSize;
+        if (dst_f32.len != expected) return error.UnexpectedTensorSize;
         if (row_count == 0) return;
 
         switch (store.*) {
@@ -365,8 +420,9 @@ pub const DequantPolicy = struct {
         dst_f16: []u16,
         scratch_alloc: std.mem.Allocator,
     ) !void {
-        if (row_start + row_count > spec.rows) return error.RowRangeOutOfBounds;
-        if (dst_f16.len != row_count * spec.cols) return error.UnexpectedTensorSize;
+        if (row_start > spec.rows or row_count > spec.rows - row_start) return error.RowRangeOutOfBounds;
+        const expected = std.math.mul(usize, row_count, spec.cols) catch return error.UnexpectedTensorSize;
+        if (dst_f16.len != expected) return error.UnexpectedTensorSize;
         if (row_count == 0) return;
 
         if (store.* == .gguf_store) {
@@ -495,6 +551,7 @@ fn dequantSafetensorsRowsF32(
         },
         .mlx_q4_g32, .mlx_q4_g64, .mlx_q4_g128 => {
             const gs = spec.group_size;
+            if (gs == 0 or (cols % gs) != 0 or (cols % 8) != 0) return error.InvalidTensorShape;
             const n_groups = cols / gs;
             const words_per_row = cols / 8;
             const w_raw = try scratch_alloc.alloc(u32, row_count * words_per_row);
@@ -519,6 +576,7 @@ fn dequantSafetensorsRowsF32(
         },
         .mlx_q8_g64 => {
             const gs = spec.group_size;
+            if (gs == 0 or (cols % gs) != 0 or (cols % 4) != 0) return error.InvalidTensorShape;
             const n_groups = cols / gs;
             const words_per_row = cols / 4;
             const w_raw = try scratch_alloc.alloc(u32, row_count * words_per_row);

@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const catalog = @import("../../catalog.zig");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const inkling2_vit_native = @import("../../vision/inkling2_vit_native.zig");
@@ -67,6 +68,13 @@ fn configureSpeculativeHook(
     if (depth == 0) {
         runner.disableSpeculative();
         return false;
+    }
+    if (catalog.loadDrafterPref(allocator, "inkling2")) |pref| {
+        defer allocator.free(pref);
+        if (std.ascii.eqlIgnoreCase(pref, "none")) {
+            runner.disableSpeculative();
+            return false;
+        }
     }
     const resolved = spec_common.resolveDrafterDir(
         allocator,

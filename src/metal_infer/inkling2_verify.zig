@@ -1808,6 +1808,7 @@ fn verifyTreeBatchImpl(
     if (use_gpu_sample) {
         if (batch_row_params) |brp| {
             @memcpy(all_rp[0..Lu], brp[0..Lu]);
+            const allow_rej = (n_slots == 1 and reject_rows != null);
             for (0..n_slots) |s| {
                 const depths = vc.bufConstPtr(u32, eng.buf_tree_prm[s]);
                 const base_p = slot_visits[s][0].cache_offset;
@@ -1819,6 +1820,7 @@ fn verifyTreeBatchImpl(
                         const p = base_p + @as(i32, @intCast(depths[r]));
                         all_rp[idx].key_pos = @intCast(@max(p, 0));
                     }
+                    if (!allow_rej) all_rp[idx].reject_active = 0;
                 }
             }
         } else {
@@ -2812,8 +2814,8 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
     eng.buf_argmax_pi = vc.allocPrivate(dev, MAX_L * 16 * 4, &rl);
     eng.buf_sample_pv = vc.allocPrivate(dev, MAX_L * 32 * 32 * 4, &rl);
     eng.buf_sample_pi = vc.allocPrivate(dev, MAX_L * 32 * 32 * 4, &rl);
-    eng.buf_dummy_rej = vc.allocShared(dev, @sizeOf(vc.DmlxRejectRow), &rl);
-    if (eng.buf_dummy_rej) |b| @memset(vc.bufBytes(b)[0..@sizeOf(vc.DmlxRejectRow)], 0);
+    eng.buf_dummy_rej = vc.allocShared(dev, MAX_L * @sizeOf(vc.DmlxRejectRow), &rl);
+    if (eng.buf_dummy_rej) |b| @memset(vc.bufBytes(b)[0 .. MAX_L * @sizeOf(vc.DmlxRejectRow)], 0);
 
     const nv: usize = @intCast(eng.num_visits);
     for (0..nv) |v| {

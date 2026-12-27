@@ -10,14 +10,16 @@ Scenarios (all temperature 0):
 Usage: realistic_h2h.py <base_url> <model> <label> [--out file.json]
 Run once per server, sequentially. Prints per-scenario TTFT and decode tok/s.
 """
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def read(path, n):
     with open(path) as f:
         return f.read()[:n]
 
-CODE = read("/Users/zouyee/work/code/dmlx/src/server.zig", 6000)
-PROSE = read("/Users/zouyee/work/code/dmlx/README.md", 8000)
+CODE = read(os.path.join(REPO_ROOT, "src/server.zig"), 6000)
+PROSE = read(os.path.join(REPO_ROOT, "README.md"), 8000)
 
 SCENARIOS = [
     ("code_gen", [

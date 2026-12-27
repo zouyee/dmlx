@@ -1047,7 +1047,7 @@ pub const Qwen4NativeRunner = struct {
             // Always fill the full 8-row sg8 verify tile (1 anchor + 7 draft nodes):
             // fixed dense/HC/GDN/FullAttn/LM-head + DFlash2 overhead (~17ms) makes shrinking
             // to S=6..7 save <8% while losing up to 29% of draft tree budget.
-            const round_nodes: usize = 7;
+            const round_nodes: usize = @min(self.max_draft_nodes, 7);
             const cur_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
             var lookup_toks: [15]u32 = undefined;

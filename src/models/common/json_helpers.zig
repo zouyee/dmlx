@@ -25,11 +25,17 @@ pub fn getUsizeDefault(obj: std.json.ObjectMap, key: []const u8, default: usize)
     return getUsize(obj, key) catch default;
 }
 
+fn floatToI64Checked(f: f64) ?i64 {
+    if (!std.math.isFinite(f)) return null;
+    if (f < -9.0e18 or f > 9.0e18) return null;
+    return @intFromFloat(f);
+}
+
 pub fn getOptInt(comptime T: type, obj: std.json.ObjectMap, key: []const u8) ?T {
     const v = obj.get(key) orelse return null;
     const raw: i64 = switch (v) {
         .integer => |n| n,
-        .float => |f| @intFromFloat(f),
+        .float => |f| floatToI64Checked(f) orelse return null,
         else => return null,
     };
     return std.math.cast(T, raw);
@@ -103,7 +109,7 @@ pub fn parseMropeSection(val: std.json.Value) ![3]u32 {
     for (val.array.items, 0..) |item, i| {
         const n: i64 = switch (item) {
             .integer => |v| v,
-            .float => |f| @intFromFloat(f),
+            .float => |f| floatToI64Checked(f) orelse return error.InvalidConfig,
             else => return error.InvalidConfig,
         };
         section[i] = std.math.cast(u32, n) orelse return error.InvalidConfig;
@@ -125,7 +131,7 @@ pub fn appendEosList(allocator: std.mem.Allocator, list: *std.ArrayList(u32), va
             for (arr.items) |item| {
                 const n: ?i64 = switch (item) {
                     .integer => |v| v,
-                    .float => |f| @intFromFloat(f),
+                    .float => |f| floatToI64Checked(f),
                     else => null,
                 };
                 if (n) |v| try pushOne(allocator, list, v);
@@ -139,12 +145,12 @@ pub fn appendEosIds(obj: std.json.ObjectMap, out: []u32, count: *usize) void {
     const v = obj.get("eos_token_id") orelse return;
     switch (v) {
         .integer => |n| {
-            if (n >= 0) appendUnique(out, count, @intCast(n));
+            if (std.math.cast(u32, n)) |id| appendUnique(out, count, id);
         },
         .array => |arr| {
             for (arr.items) |item| {
-                if (item == .integer and item.integer >= 0) {
-                    appendUnique(out, count, @intCast(item.integer));
+                if (item == .integer) {
+                    if (std.math.cast(u32, item.integer)) |id| appendUnique(out, count, id);
                 }
             }
         },

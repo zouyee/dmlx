@@ -868,6 +868,7 @@ inline void dmlx_radix_topk_blocks_impl(
                 const uint idx = base_pos + sc.sg_off[sg] + sg_rank;
                 if (idx < k_out) top_idx[out_base + idx] = int(b);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     for (uint i = sc.tg_written + tid; i < k_out; i += 256u) {
@@ -1587,7 +1588,8 @@ kernel void dmlx_moe_gu_swiglu_prefill_tpl(
     const uint u = tgid.y;
     const uint e = u_work_exp[u];
     const uint off = u_work_off[u];
-    const uint cnt = u_work_cnt[u];
+    const uint cnt = min(u_work_cnt[u], 16u);
+    if (cnt == 0u) return;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     threadgroup uint tg_toks[16];
@@ -1725,7 +1727,8 @@ kernel void dmlx_moe_down_prefill_tpl(
     const uint u = tgid.y;
     const uint e = u_work_exp[u];
     const uint off = u_work_off[u];
-    const uint cnt = u_work_cnt[u];
+    const uint cnt = min(u_work_cnt[u], 16u);
+    if (cnt == 0u) return;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     threadgroup uint tg_oslots[16];
@@ -1934,24 +1937,31 @@ inline void dmlx_kv_compact_bf16_impl(
     uint old_len, uint cap, uint plen,
     uint h, uint d
 ) {
-    if (d >= HD) return;
+    if (d >= HD || cap == 0u) return;
     const size_t hbase = (size_t)h * (size_t)cap;
     if (BUFFER_IN_REGS) {
-        bfloat rk[32], rv[32];
-        for (uint j = 0u; j < plen; ++j) {
-            const size_t src = (hbase + (size_t)(old_len + uint(path[j]))) * HD + d;
+        const uint n = min(plen, 64u);
+        bfloat rk[64], rv[64];
+        for (uint j = 0u; j < n; ++j) {
+            const int pj = path[j];
+            const uint src_row = (pj >= 0 && old_len + uint(pj) < cap) ? (old_len + uint(pj)) : min(old_len, cap - 1u);
+            const size_t src = (hbase + (size_t)src_row) * HD + d;
             rk[j] = k_slab[src];
             rv[j] = v_slab[src];
         }
-        for (uint j = 0u; j < plen; ++j) {
+        for (uint j = 0u; j < n; ++j) {
+            if (old_len + j >= cap) break;
             const size_t dst = (hbase + (size_t)(old_len + j)) * HD + d;
             k_slab[dst] = rk[j];
             v_slab[dst] = rv[j];
         }
     } else {
         for (uint i = 0u; i < plen; ++i) {
-            const uint src_row = old_len + uint(path[i]);
+            const int pi = path[i];
+            if (pi < 0) continue;
+            const uint src_row = old_len + uint(pi);
             const uint dst_row = old_len + i;
+            if (src_row >= cap || dst_row >= cap) continue;
             if (src_row != dst_row) {
                 k_slab[(hbase + dst_row) * HD + d] = k_slab[(hbase + src_row) * HD + d];
                 v_slab[(hbase + dst_row) * HD + d] = v_slab[(hbase + src_row) * HD + d];
@@ -2383,14 +2393,17 @@ kernel void dmlx_kv_q8_compact_tpl(
     const uint n_keep = params[2];
     const size_t head_base = (size_t)kh * (size_t)q8_cap;
     for (uint i = 0u; i < n_keep; ++i) {
-        const uint src = old_len + (uint)keep_idx[i];
+        const int ki = keep_idx[i];
         const uint dst = old_len + i;
-        if (src != dst) {
-            k_q8[(head_base + dst) * HD + tid] = k_q8[(head_base + src) * HD + tid];
-            v_q8[(head_base + dst) * HD + tid] = v_q8[(head_base + src) * HD + tid];
-            if (tid == 0u) {
-                k_sc[head_base + dst] = k_sc[head_base + src];
-                v_sc[head_base + dst] = v_sc[head_base + src];
+        if (ki >= 0 && dst < q8_cap) {
+            const uint src = old_len + (uint)ki;
+            if (src < q8_cap && src != dst) {
+                k_q8[(head_base + dst) * HD + tid] = k_q8[(head_base + src) * HD + tid];
+                v_q8[(head_base + dst) * HD + tid] = v_q8[(head_base + src) * HD + tid];
+                if (tid == 0u) {
+                    k_sc[head_base + dst] = k_sc[head_base + src];
+                    v_sc[head_base + dst] = v_sc[head_base + src];
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_device);

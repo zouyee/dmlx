@@ -33,7 +33,7 @@ const MAX_PHYS: usize = 24;
 const MAX_VISITS: usize = 48;
 const INITIAL_KV_CAP: i32 = 1024;
 const MAX_PREFIX_SLOTS: usize = 8;
-const MAX_PREFIX_TOKENS: usize = 32768;
+const MAX_PREFIX_TOKENS: usize = 262_144;
 
 const Ink2VisitSnap = struct {
     k_cache: []u8 = &.{},
@@ -498,7 +498,8 @@ pub const Inkling2NativeRunner = struct {
         if (cfg.hidden_size != 2304 or cfg.intermediate_size != 1152 or
             cfg.num_attention_heads != 24 or cfg.num_key_value_heads != 8 or cfg.head_dim != 128 or
             cfg.d_rel != 16 or cfg.num_hidden_layers != 24 or cfg.layer_visits.len != 48 or
-            cfg.n_routed_experts != 128 or cfg.num_experts_per_tok != 8)
+            cfg.n_routed_experts != 128 or cfg.num_experts_per_tok != 8 or
+            cfg.quant_bits != 4 or cfg.quant_group_size != 64)
         {
             return error.UnsupportedInkling2Shape;
         }
@@ -1344,7 +1345,7 @@ pub const Inkling2NativeRunner = struct {
         } else {
             const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse
                 return native_spec.plainStepFallback(self, self.cfg.unpadded_vocab_size, anchor_tok, sample_params, out_tokens);
-            const round_nodes: usize = self.flags.df2_tree_nodes;
+            const round_nodes: usize = @min(self.max_draft_nodes, self.flags.df2_tree_nodes);
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
             var chain_buf: [15]u32 = undefined;
             const chain_len = self.spec.queryLookupChain(&chain_buf);

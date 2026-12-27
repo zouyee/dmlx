@@ -173,7 +173,7 @@ pub const NativeKvLayer = struct {
 };
 
 const MAX_PREFIX_SLOTS: usize = 8;
-const MAX_SNAP_TOKENS: usize = 4096;
+const MAX_SNAP_TOKENS: usize = 262_144;
 const MAX_PREFILL_CHUNK: usize = runtime_config.MOE_PREFILL_MAX_CHUNK;
 
 const PrefixSnap = struct {
@@ -235,7 +235,8 @@ pub const Qwen3OmniNativeRunner = struct {
         if (cfg.thinker.num_hidden_layers != 48 or cfg.thinker.hidden_size != 2048 or
             cfg.thinker.num_attention_heads != 32 or cfg.thinker.num_key_value_heads != 4 or
             cfg.thinker.head_dim != 128 or cfg.thinker.num_experts != 128 or
-            cfg.thinker.num_experts_per_tok != 8 or cfg.thinker.moe_intermediate_size != 768)
+            cfg.thinker.num_experts_per_tok != 8 or cfg.thinker.moe_intermediate_size != 768 or
+            cfg.thinker.tie_word_embeddings or cfg.quant_bits != 4 or cfg.quant_group_size != 64)
         {
             return error.UnsupportedQwen3OmniShape;
         }
@@ -435,6 +436,11 @@ pub const Qwen3OmniNativeRunner = struct {
             is_new_prompt = true;
             if (self.findBestPrefix(tokens, out_logits_f32 == null)) |snap| {
                 try self.restorePrefixSnapshot(snap);
+                std.log.info("[qwen3_omni_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                    snap.tokens.len,
+                    tokens.len,
+                    tokens.len - snap.tokens.len,
+                });
                 if (snap.tokens.len == tokens.len and snap.has_next_tok and out_logits_f32 == null) {
                     self.spec.recordPrompt(tokens, snap.next_tok);
                     return snap.next_tok;
@@ -1098,6 +1104,8 @@ pub const Qwen3OmniNativeRunner = struct {
         const toks = self.active_tokens.items;
         if (toks.len < 16 or toks.len > MAX_SNAP_TOKENS) return;
         if (self.pos != @as(i32, @intCast(toks.len))) return;
+        const est_bytes = toks.len * @sizeOf(u32) + MAX_LAYERS * 2 * 4 * toks.len * 128 * 2;
+        if (est_bytes > self.prefix_slots.max_bytes) return;
         // Under Q8 KV mode, single-token decode writes directly to Hadamard bank without
         // growing the BF16 slab; skip snapshotting if BF16 slab does not cover `self.pos`.
         if (self.kv[0].cap < self.pos) return;

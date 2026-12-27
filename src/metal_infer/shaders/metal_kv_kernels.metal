@@ -425,6 +425,7 @@ kernel void dmlx_kv_flash_split_q8_gs32(
 struct DmlxKvSealParams {
     uint start_block;
     uint n_blocks;
+    uint block_cap;
     uint n_kv_heads;
     uint slot_bytes;
     uint v_byte_off;
@@ -451,6 +452,7 @@ struct DmlxKvDcScoreParams {
     uint n_kv_heads;
     uint n_eval;
     uint use_cand;
+    uint block_cap;
     float attn_scale;
 };
 
@@ -561,11 +563,13 @@ kernel void dmlx_kv_seal_block_hq8_tpl(
     if (hk >= p.n_kv_heads || bi_rel >= p.n_blocks) return;
 
     const uint blk = p.start_block + bi_rel;
+    if (blk >= p.block_cap) return;
     const uint phys_slot = slot_table[blk];
     if (phys_slot == 0xFFFFFFFFu) return;
 
     const uint chunk_id = phys_slot >> 6u;
     const uint local_slot = phys_slot & 63u;
+    if (chunk_id >= 4096u || chunks[chunk_id].data == nullptr) return;
     device uchar *slot_base = chunks[chunk_id].data + (size_t)local_slot * (size_t)p.slot_bytes;
     device char *k_dst_base = (device char *)slot_base;
     device char *v_dst_base = (device char *)(slot_base + (size_t)p.v_byte_off);
@@ -728,7 +732,7 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
     if (ci >= p.n_eval) return;
 
     const uint blk = (p.use_cand != 0u) ? cand_blocks[ci] : ci;
-    if (blk == 0xFFFFFFFFu) {
+    if (blk == 0xFFFFFFFFu || blk >= p.block_cap) {
         if (lane == 0u) {
             for (uint s = 0u; s < p.S; ++s) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
         }
@@ -822,11 +826,18 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
     const uint planes = (p.has_v != 0u) ? 2u : 1u;
 
     for (uint bi = b_start; bi < b_end; ++bi) {
-        const uint blk = (p.is_sparse != 0u) ? uint(top_blocks[(size_t)s * (size_t)p.block_topk + (size_t)bi]) : bi;
+        uint blk = bi;
+        if (p.is_sparse != 0u) {
+            const int raw_blk = top_blocks[(size_t)s * (size_t)p.block_topk + (size_t)bi];
+            if (raw_blk < 0) continue;
+            blk = uint(raw_blk);
+        }
         if (blk >= p.n_blocks) continue;
         const uint phys_slot = slot_table[blk];
         if (phys_slot == 0xFFFFFFFFu) continue;
-        const device uchar *slot_base = chunks[phys_slot >> 6u].data + (size_t)(phys_slot & 63u) * (size_t)p.slot_bytes;
+        const uint chunk_id = phys_slot >> 6u;
+        if (chunk_id >= 4096u || chunks[chunk_id].data == nullptr) continue;
+        const device uchar *slot_base = chunks[chunk_id].data + (size_t)(phys_slot & 63u) * (size_t)p.slot_bytes;
         const device char *k_blk = (const device char *)slot_base;
         const device char *v_blk = (p.has_v != 0u) ? (const device char *)(slot_base + (size_t)p.v_byte_off) : k_blk;
         const size_t sc_blk_base = (size_t)blk * (size_t)planes * 16u * (size_t)p.n_kv_heads;
@@ -860,21 +871,22 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
         }
     }
 
-    if (sp == 7u && (p.tail_len + p.S) > 0u) {
+    if (sp == 7u && p.tail_cap > 0u && (p.tail_len + p.S) > 0u) {
         ulong anc_mask = 0ul;
+        const uint max_s = min(p.S, 64u);
         if (p.is_tree != 0u) {
             int cur = int(s);
-            for (uint st = 0u; st < 16u && cur >= 0; ++st) {
+            for (uint st = 0u; st < 16u && cur >= 0 && uint(cur) < max_s; ++st) {
                 anc_mask |= (1ul << uint(cur));
                 cur = row_parent[cur];
             }
         }
-        const uint total_tail = p.tail_len + p.S;
+        const uint total_tail = min(p.tail_len + p.S, p.tail_cap);
         for (uint ti = 0u; ti < total_tail; ++ti) {
             if (ti >= p.tail_len) {
                 const uint r = ti - p.tail_len;
                 if (p.is_tree != 0u) {
-                    if ((anc_mask & (1ul << r)) == 0ul) continue;
+                    if (r >= 64u || (anc_mask & (1ul << r)) == 0ul) continue;
                 } else if (r > s) {
                     continue;
                 }
@@ -984,11 +996,15 @@ kernel void dmlx_kv_expand_super_cands(
     constant uint *params            [[buffer(2)]],
     uint gid                         [[thread_position_in_grid]])
 {
-    const uint m_sup = params[0], n_blocks = params[1];
+    const uint m_sup = params[0], n_blocks = params[1], n_supers = params[2];
     const uint n_cand = m_sup * 64u;
     if (gid >= n_cand) return;
-    const uint sup_id = uint(top_supers[gid >> 6u]);
-    const uint blk = sup_id * 64u + (gid & 63u);
+    const int raw_sup = top_supers[gid >> 6u];
+    if (raw_sup < 0 || uint(raw_sup) >= n_supers) {
+        cand_blocks[gid] = 0xFFFFFFFFu;
+        return;
+    }
+    const uint blk = uint(raw_sup) * 64u + (gid & 63u);
     cand_blocks[gid] = (blk < n_blocks) ? blk : 0xFFFFFFFFu;
 }
 
@@ -1002,12 +1018,12 @@ kernel void dmlx_kv_remap_cand_blocks(
     uint2 tgid                       [[threadgroup_position_in_grid]])
 {
     const uint s = tgid.y;
-    const uint k_out = params[0], S = params[1];
+    const uint k_out = params[0], S = params[1], n_cand = params[2];
     if (s >= S) return;
     const size_t base = (size_t)s * (size_t)k_out;
     for (uint i = tid; i < k_out; i += 256u) {
         const int loc = top_idx[base + i];
-        top_idx[base + i] = (loc >= 0) ? int(cand_blocks[uint(loc)]) : -1;
+        top_idx[base + i] = (loc >= 0 && uint(loc) < n_cand) ? int(cand_blocks[uint(loc)]) : -1;
     }
 }
 

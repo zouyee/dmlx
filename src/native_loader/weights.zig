@@ -243,21 +243,30 @@ fn loadQuantWeight(
     var buf: [512]u8 = undefined;
     const weight_name = try std.fmt.bufPrint(&buf, "{s}.weight", .{base_name});
     const info = idx.get(weight_name) orelse return error.TensorNotFound;
-    if (info.shape.len < 2) return error.InvalidTensorShape;
+    if (info.shape.len < 2 or info.shape[0] == 0 or info.shape[1] == 0) return error.InvalidTensorShape;
+    const out_dim = std.math.cast(i32, info.shape[0]) orelse return error.InvalidTensorShape;
+    const in_dim_u64 = std.math.mul(u64, info.shape[1], 8) catch return error.InvalidTensorShape;
+    const in_dim = std.math.cast(i32, in_dim_u64) orelse return error.InvalidTensorShape;
+    if (group_size <= 0 or @rem(in_dim, group_size) != 0) return error.InvalidTensorShape;
     const packed_data = try idx.loadU32(weight_name, a);
 
     const scales_name = try std.fmt.bufPrint(&buf, "{s}.scales", .{base_name});
-    const scales = if (idx.get(scales_name) != null) try idx.loadBF16AsF32(scales_name, a) else &[_]f32{};
+    if (idx.get(scales_name) == null) return error.MissingScaleTensor;
+    const scales = try idx.loadBF16AsF32(scales_name, a);
 
     const biases_name = try std.fmt.bufPrint(&buf, "{s}.biases", .{base_name});
-    const biases = if (idx.get(biases_name) != null) try idx.loadBF16AsF32(biases_name, a) else &[_]f32{};
+    if (idx.get(biases_name) == null) return error.MissingBiasTensor;
+    const biases = try idx.loadBF16AsF32(biases_name, a);
+
+    const exp_groups = std.math.mul(usize, @intCast(out_dim), @intCast(@divExact(in_dim, group_size))) catch return error.InvalidTensorShape;
+    if (scales.len != exp_groups or biases.len != exp_groups) return error.UnexpectedTensorSize;
 
     return .{
         .packed_ptr = packed_data,
         .scales = scales,
         .biases = biases,
-        .out_dim = @intCast(info.shape[0]),
-        .in_dim = @intCast(info.shape[1] * 8),
+        .out_dim = out_dim,
+        .in_dim = in_dim,
         .group_size = group_size,
     };
 }
@@ -286,10 +295,15 @@ fn dequantAffineF32(
     defer scratch.free(biases);
 
     if (group_size == 0 or (group_size % 8) != 0 or (in_dim % group_size) != 0) return error.InvalidTensorShape;
-    const out = try a.alloc(f32, out_dim * in_dim);
-    const num_groups = in_dim / group_size;
-    const packed_per_group = group_size / 8;
-    const packed_cols = in_dim / 8;
+    const out_elems = std.math.mul(usize, out_dim, in_dim) catch return error.InvalidTensorShape;
+    const num_groups: usize = @as(usize, in_dim) / @as(usize, group_size);
+    const packed_per_group: usize = @as(usize, group_size) / 8;
+    const packed_cols: usize = @as(usize, in_dim) / 8;
+    const exp_packed = std.math.mul(usize, out_dim, packed_cols) catch return error.InvalidTensorShape;
+    const exp_sb = std.math.mul(usize, out_dim, num_groups) catch return error.InvalidTensorShape;
+    if (packed_data.len != exp_packed or scales.len != exp_sb) return error.UnexpectedTensorSize;
+    if (biases.len != 0 and biases.len != exp_sb) return error.UnexpectedTensorSize;
+    const out = try a.alloc(f32, out_elems);
 
     for (0..out_dim) |row| {
         const packed_row = packed_data[row * packed_cols ..][0..packed_cols];

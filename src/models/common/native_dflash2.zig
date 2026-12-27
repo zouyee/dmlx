@@ -562,6 +562,8 @@ pub const Qwen4NativeDFlash2 = struct {
 
     /// Restore a previously captured `RingSnapshot` into `slot`.
     pub fn restoreRing(self: *Qwen4NativeDFlash2, slot: usize, snap: *const RingSnapshot) !void {
+        if (snap.ring_fed < 0 or snap.ring_fed > std.math.maxInt(i32)) return error.DFlash2SnapshotMismatch;
+        if (snap.ring_write < 0 or snap.ring_write >= ring_capacity) return error.DFlash2SnapshotMismatch;
         self.sync();
         const r = try self.ensureSlot(slot);
         for (0..5) |li| {

@@ -36,6 +36,8 @@ pub const Gemma4TextConfig = struct {
     eos_token_id: u32 = 1,
     turn_end_token_id: u32 = 106,
     tool_response_token_id: u32 = 50,
+    enable_moe_block: bool = false,
+    num_experts: usize = 0,
 
     // Per-layer schedule; defaults to Gemma 4's 5:1 sliding/full pattern (full at 5, 11, ..., 59).
     layer_types: []LayerKind = &.{},
@@ -135,6 +137,10 @@ pub const Gemma4Config = struct {
         if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
             cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
             cfg.quant_bits = jh.getInt(u32, q, "bits", cfg.quant_bits);
+            if (cfg.quant_bits != 4 or cfg.quant_group_size != 64) {
+                std.log.warn("[gemma4] unsupported quantization bits={d} group_size={d} (expected 4-bit g64 or unquantized)", .{ cfg.quant_bits, cfg.quant_group_size });
+                return error.UnsupportedQuantization;
+            }
         }
 
         const tc = jh.getObject(root, "text_config") orelse root;
@@ -155,6 +161,24 @@ pub const Gemma4Config = struct {
         cfg.text.final_logit_softcapping = jh.getFloat(f32, tc, "final_logit_softcapping", cfg.text.final_logit_softcapping);
         cfg.text.tie_word_embeddings = jh.getBool(tc, "tie_word_embeddings", cfg.text.tie_word_embeddings);
         cfg.text.bos_token_id = jh.getInt(u32, tc, "bos_token_id", cfg.text.bos_token_id);
+        cfg.text.enable_moe_block = jh.getBool(tc, "enable_moe_block", jh.getBool(root, "enable_moe_block", false));
+        cfg.text.num_experts = jh.getInt(usize, tc, "num_experts", jh.getInt(usize, tc, "num_routed_experts", 0));
+        if (cfg.text.enable_moe_block or cfg.text.num_experts > 0) {
+            std.log.warn(
+                "[gemma4] Gemma 4 MoE variants (enable_moe_block={}, num_experts={d}, e.g. Gemma-4-26B-A4B) are not yet supported by the dense Gemma 4 runner",
+                .{ cfg.text.enable_moe_block, cfg.text.num_experts },
+            );
+            return error.UnsupportedGemma4MoE;
+        }
+        const ple_in = jh.getInt(usize, tc, "hidden_size_per_layer_input", 0);
+        const kv_shared = jh.getInt(usize, tc, "num_kv_shared_layers", 0);
+        if (ple_in > 0 or kv_shared > 0) {
+            std.log.warn(
+                "[gemma4] Gemma 4 E2B/E4B variants (per_layer_input={d}, kv_shared={d}) are not supported by the dense Gemma 4 runner",
+                .{ ple_in, kv_shared },
+            );
+            return error.UnsupportedGemma4Variant;
+        }
 
         if (tc.get("use_bidirectional_attention")) |uba| {
             switch (uba) {
@@ -244,6 +268,9 @@ test "Gemma4Config parses 31B multimodal schedule, proportional RoPE, k_eq_v, an
         \\    "rms_norm_eps": 1e-6,
         \\    "tie_word_embeddings": true,
         \\    "use_bidirectional_attention": "vision",
+        \\    "hidden_size_per_layer_input": 0,
+        \\    "num_kv_shared_layers": 0,
+        \\    "vocab_size_per_layer_input": 262144,
         \\    "vocab_size": 262144,
         \\    "rope_parameters": {
         \\      "sliding_attention": {"rope_theta": 10000.0},
@@ -286,4 +313,29 @@ test "Gemma4Config parses 31B multimodal schedule, proportional RoPE, k_eq_v, an
     try std.testing.expectEqual(@as(usize, 27), cfg.vision.num_hidden_layers);
     try std.testing.expectEqual(@as(usize, 72), cfg.vision.head_dim);
     try std.testing.expectApproxEqAbs(@as(f32, 100.0), cfg.vision.rope_theta, 1e-4);
+}
+
+test "Gemma4Config.parse fails closed on unsupported MoE variants (e.g. Gemma-4-26B-A4B)" {
+    const json =
+        \\{
+        \\  "architectures": ["Gemma4ForConditionalGeneration"],
+        \\  "text_config": {
+        \\    "hidden_size": 2816,
+        \\    "num_hidden_layers": 30,
+        \\    "enable_moe_block": true,
+        \\    "num_experts": 128
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.UnsupportedGemma4MoE, Gemma4Config.parse(std.testing.allocator, json));
+
+    const e2b_json =
+        \\{"text_config": {"num_hidden_layers": 35, "hidden_size_per_layer_input": 256}}
+    ;
+    try std.testing.expectError(error.UnsupportedGemma4Variant, Gemma4Config.parse(std.testing.allocator, e2b_json));
+
+    const q8_json =
+        \\{"quantization": {"bits": 8, "group_size": 64}, "text_config": {"num_hidden_layers": 60}}
+    ;
+    try std.testing.expectError(error.UnsupportedQuantization, Gemma4Config.parse(std.testing.allocator, q8_json));
 }

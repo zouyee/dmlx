@@ -13,12 +13,13 @@ kernel void c2w_embed_q4(
     const uint frames = params[0];
     const uint hidden = params[1];
     const uint codebook_size = params[2];
-    if (frame >= frames || channel >= hidden) return;
+    if (frame >= frames || channel >= hidden || codebook_size == 0u) return;
     const uint groups = hidden >> 6u;
     const uint row_u32 = hidden >> 3u;
     float sum = 0.0f;
     for (uint q = 0u; q < 16u; ++q) {
-        const uint token = codes[frame * 16u + q] + q * codebook_size;
+        const uint code = min(codes[frame * 16u + q], codebook_size - 1u);
+        const uint token = code + q * codebook_size;
         const uint group = channel >> 6u;
         const uint in_group = channel & 63u;
         const uint packed = w[token * row_u32 + (group << 3u) + (in_group >> 3u)];
@@ -182,7 +183,9 @@ kernel void c2w_q4_linear(
         const float xs = (s4[0] + s4[1]) + (s4[2] + s4[3]);
         #pragma unroll
         for (uint r = 0u; r < 2u; ++r) {
-            const size_t row = (size_t)(row0 + r);
+            const uint row_u = row0 + r;
+            if (row_u >= N) continue;
+            const size_t row = (size_t)row_u;
             const uint4 wd = *((const device uint4*)(w + row * row_u32 + woff));
             const float sc = float(scales[row * num_groups + g]);
             const float bi = float(biases[row * num_groups + g]);
@@ -197,6 +200,7 @@ kernel void c2w_q4_linear(
     #pragma unroll
     for (uint r = 0u; r < 2u; ++r) {
         const uint row = row0 + r;
+        if (row >= N) continue;
         float value = (r == 0u) ? s0 : s1;
         if (has_bias != 0u) value += float(bias[row]);
         if (scale_mode == 1u) value *= float(scale[0]);
@@ -329,6 +333,7 @@ kernel void c2w_transconv1d(
             #pragma unroll
             for (uint r = 0u; r < 2u; ++r) {
                 const uint row = row0 + r;
+                if (row >= out_c) continue;
                 const float4 weight = float4(((const device bfloat4*)(w + (size_t)row * taps * in_c + tap * in_c))[i]);
                 if (r == 0u) acc0 += dot(value, weight);
                 else acc1 += dot(value, weight);
@@ -341,6 +346,7 @@ kernel void c2w_transconv1d(
     #pragma unroll
     for (uint r = 0u; r < 2u; ++r) {
         const uint row = row0 + r;
+        if (row >= out_c) continue;
         float value = (r == 0u) ? s0 : s1;
         if (output_pos < overlap_samples) value += float(previous_overlap[output_pos * out_c + row]);
         if (output_pos < emitted) out[output_pos * out_c + row] = bfloat(value + float(bias[row]));

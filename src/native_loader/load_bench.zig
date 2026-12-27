@@ -14,7 +14,13 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const model_path = "/Users/zouyee/models/DeepSeek-V4-Flash-4bit";
+    const env_path = if (std.c.getenv("DMLX_DSV4_MODEL_DIR")) |p| std.mem.span(p) else null;
+    const default_path = if (env_path == null) blk: {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return error.MissingHome);
+        break :blk try std.fs.path.join(allocator, &.{ home, "models", "DeepSeek-V4-Flash-4bit" });
+    } else null;
+    defer if (default_path) |p| allocator.free(p);
+    const model_path = env_path orelse default_path.?;
 
     var l = try loader_mod.NativeEngineLoader.init(allocator, model_path);
     defer l.deinit();

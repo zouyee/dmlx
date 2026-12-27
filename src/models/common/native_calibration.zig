@@ -46,6 +46,8 @@ pub const LinearCostFit = struct {
     n_points: usize = 0,
 };
 
+var g_calib_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+
 pub const NativeCalibration = struct {
     allocator: std.mem.Allocator,
     enabled: bool = true,
@@ -432,7 +434,8 @@ pub const NativeCalibration = struct {
         ensureParentDir(path);
         var tmp_buf: [512]u8 = undefined;
         const pid = std.c.getpid();
-        const tmp_path = std.fmt.bufPrintZ(&tmp_buf, "{s}.{d}.tmp", .{ path, pid }) catch return;
+        const seq = g_calib_seq.fetchAdd(1, .monotonic);
+        const tmp_path = std.fmt.bufPrintZ(&tmp_buf, "{s}.{d}.{d}.tmp", .{ path, pid, seq }) catch return;
         var path_z_buf: [512]u8 = undefined;
         const path_z = std.fmt.bufPrintZ(&path_z_buf, "{s}", .{path}) catch return;
 
@@ -444,7 +447,13 @@ pub const NativeCalibration = struct {
         var written: usize = 0;
         while (written < payload.len) {
             const rc = std.c.write(fd, payload.ptr + written, payload.len - written);
-            if (rc <= 0) {
+            if (rc < 0) {
+                if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+                _ = std.c.close(fd);
+                _ = std.c.unlink(tmp_path.ptr);
+                return;
+            }
+            if (rc == 0) {
                 _ = std.c.close(fd);
                 _ = std.c.unlink(tmp_path.ptr);
                 return;
@@ -470,7 +479,11 @@ pub const NativeCalibration = struct {
         var total: usize = 0;
         while (total < raw.len) {
             const rc = std.c.read(fd, raw[total..].ptr, raw.len - total);
-            if (rc <= 0) break;
+            if (rc < 0) {
+                if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+                return;
+            }
+            if (rc == 0) break;
             total += @intCast(rc);
         }
         if (total == 0) return;

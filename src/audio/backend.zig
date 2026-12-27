@@ -281,8 +281,13 @@ fn writeFileAll(path: []const u8, data: []const u8) !void {
     defer _ = std.c.close(fd);
     var off: usize = 0;
     while (off < data.len) {
-        const n = std.c.write(fd, data[off..].ptr, data.len - off);
-        if (n <= 0) return error.WriteFailed;
+        const chunk = @min(data.len - off, 128 * 1024 * 1024);
+        const n = std.c.write(fd, data[off..].ptr, chunk);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.WriteFailed;
+        }
+        if (n == 0) return error.WriteFailed;
         off += @intCast(n);
     }
 }
@@ -301,7 +306,10 @@ fn readFileAll(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize)
     var buf: [16384]u8 = undefined;
     while (true) {
         const n = std.c.read(fd, &buf, buf.len);
-        if (n < 0) return error.ReadFailed;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.ReadFailed;
+        }
         if (n == 0) break;
         const nu: usize = @intCast(n);
         if (out.items.len + nu > max_bytes) return error.FileTooLarge;

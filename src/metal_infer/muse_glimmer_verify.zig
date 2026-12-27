@@ -415,6 +415,21 @@ const MuseDispatchPlan = struct {
     can_prefill_attn: bool,
 };
 
+fn allLayersSupportF16Act(eng: *const MuseEngineImpl) bool {
+    if (eng.layers.len == 0) return false;
+    if (eng.layers[0].q_proj.weight_kind != MUSE_WEIGHT_Q4 or eng.layers[0].q_proj.group_size != 64) return false;
+    for (eng.layers) |*lb| {
+        const projs = [_]*const MuseLinearBuf{
+            &lb.q_proj, &lb.k_proj,        &lb.v_proj,      &lb.gate_proj,
+            &lb.o_proj, &lb.mlp_gate_proj, &lb.mlp_up_proj, &lb.mlp_down_proj,
+        };
+        for (projs) |p| {
+            if (p.weight_kind == MUSE_WEIGHT_BF16) return false;
+        }
+    }
+    return true;
+}
+
 fn resolveDispatchPlan(eng: *const MuseEngineImpl, n_tokens: i32) MuseDispatchPlan {
     const H = eng.hidden_size;
     const I = eng.intermediate_size;
@@ -424,9 +439,7 @@ fn resolveDispatchPlan(eng: *const MuseEngineImpl, n_tokens: i32) MuseDispatchPl
     const V = eng.vocab_size;
     const is_pf = n_tokens > MUSE_MAX_LOGITS_TOKENS;
     const pf_gemm_ready = eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0;
-    const is_q4_g64 = eng.layers.len > 0 and
-        eng.layers[0].q_proj.weight_kind == MUSE_WEIGHT_Q4 and
-        eng.layers[0].q_proj.group_size == 64;
+    const is_q4_g64 = allLayersSupportF16Act(eng);
     const dims_64 = (H & 63) == 0 and (I & 63) == 0 and ((nh * hd) & 63) == 0;
     const dims_verify_mma = (H & 127) == 0 and (I & 127) == 0 and ((nh * hd) & 127) == 0 and ((nkv * hd) & 31) == 0;
     const use_pf_gemm = is_pf and pf_gemm_ready;
@@ -503,18 +516,17 @@ fn encodeLinearOff(
         } else {
             ce.runTg(eng.pso_q3_gemv, .{ x_bf, lin, out, K, N, lin.group_size, museGroupShift(lin.group_size), x_is_f16 }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
         }
-    } else if (lin.weight_kind == MUSE_WEIGHT_BF16 and plan.is_prefill_batch and eng.prefill_gemm != null) {
-        _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_bf16(eng.prefill_gemm, enc, x_bf16, x_bf16_off, lin.w.buf, lin.w.offset, out, 0, @intCast(n_tokens), @intCast(N), @intCast(K), 1);
-        ce.reset();
-    } else {
-        const is_bf16 = (lin.weight_kind == MUSE_WEIGHT_BF16);
-        const is_mma = is_bf16 and n_tokens >= 2 and (K & 31) == 0;
-        const x_arg = if (is_bf16) x_bf else vc.bo(x_f32, x_f32_off);
-        if (is_mma) {
-            ce.runTg(eng.pso_bf16_mma_sg4, .{ x_arg, lin.w, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 128, 1, 1 });
+    } else if (lin.weight_kind == MUSE_WEIGHT_BF16) {
+        if (plan.is_prefill_batch and eng.prefill_gemm != null) {
+            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_bf16(eng.prefill_gemm, enc, x_bf16, x_bf16_off, lin.w.buf, lin.w.offset, out, 0, @intCast(n_tokens), @intCast(N), @intCast(K), 1);
+            ce.reset();
+        } else if (n_tokens >= 2 and (K & 31) == 0) {
+            ce.runTg(eng.pso_bf16_mma_sg4, .{ x_bf, lin.w, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 128, 1, 1 });
         } else {
-            ce.runTg(if (is_bf16) eng.pso_bf16_gemv else eng.pso_f32_matvec, .{ x_arg, lin.w, out, K, N }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
+            ce.runTg(eng.pso_bf16_gemv, .{ x_bf, lin.w, out, K, N }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
         }
+    } else {
+        ce.runTg(eng.pso_f32_matvec, .{ vc.bo(x_f32, x_f32_off), lin.w, out, K, N }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
     }
 }
 
@@ -578,6 +590,7 @@ fn ensureSlotAllocated(eng: *MuseEngineImpl, slot: i32) i32 {
             for (0..li) |j| eng.layers[j].kv_slot[1].deinit();
             return -2;
         };
+        lb.kv_slot[1].sliding_window = if (lb.is_sliding != 0) eng.sliding_window else 0;
     }
     if (eng.residency_set) |rset| {
         for (res_list.items.items) |buf_opt| {
@@ -1217,7 +1230,11 @@ fn runForwardImpl(
         const lmu: usize = @intCast(lm_rows);
         if (ss.row_params) |rp| {
             @memcpy(local_rp[0..lmu], rp[0..lmu]);
-            for (0..lmu) |r| local_rp[r].key_pos = kpos[r];
+            const allow_rej = ss.reject_rows != null and pair_n_b == 0;
+            for (0..lmu) |r| {
+                local_rp[r].key_pos = kpos[r];
+                if (!allow_rej) local_rp[r].reject_active = 0;
+            }
         } else {
             lmhead_mod.buildRowSampleParams(local_rp[0..lmu], ss.temp, ss.top_p, ss.top_k, ss.seed_a, ss.seed_b, if (pair_n_b > 0) @intCast(ss.split_row) else 0, kpos, ss.reject_rows != null and pair_n_b == 0);
         }
@@ -1630,6 +1647,7 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
             std.heap.c_allocator.destroy(eng);
             return null;
         };
+        lb.kv_slot[0].sliding_window = if (ld.is_sliding != 0) desc.sliding_window else 0;
     }
 
     const T: usize = @intCast(MUSE_MAX_PREFILL_TOKENS);
@@ -1677,8 +1695,8 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.b_sample_pv = vc.allocPrivate(dev_nn, TL * 32 * 32 * @sizeOf(f32), &res_list);
     eng.b_sample_pi = vc.allocPrivate(dev_nn, TL * 32 * 32 * @sizeOf(i32), &res_list);
     eng.b_sample_key_pos = vc.allocShared(dev_nn, TL * @sizeOf(u64), &res_list);
-    eng.b_dummy_rej = vc.allocShared(dev_nn, @sizeOf(vc.DmlxRejectRow), &res_list);
-    if (eng.b_dummy_rej) |b| @memset(vc.bufBytes(b)[0..@sizeOf(vc.DmlxRejectRow)], 0);
+    eng.b_dummy_rej = vc.allocShared(dev_nn, TL * @sizeOf(vc.DmlxRejectRow), &res_list);
+    if (eng.b_dummy_rej) |b| @memset(vc.bufBytes(b)[0 .. TL * @sizeOf(vc.DmlxRejectRow)], 0);
     eng.b_verify_parents = vc.allocShared(dev_nn, TL * @sizeOf(i32), &res_list);
     eng.b_acc_path = vc.allocShared(dev_nn, 32 * @sizeOf(i32), &res_list);
     eng.b_acc_meta = vc.allocShared(dev_nn, 4 * @sizeOf(u32), &res_list);
@@ -2064,8 +2082,7 @@ pub export fn muse_glimmer_native_prefill_ane(
         rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and
         (H & 63) == 0 and (eng.intermediate_size & 63) == 0 and
         ((eng.num_heads * eng.head_dim) & 63) == 0 and
-        eng.layers[0].q_proj.weight_kind == MUSE_WEIGHT_Q4 and
-        eng.layers[0].q_proj.group_size == 64) 1 else 0;
+        allLayersSupportF16Act(eng)) 1 else 0;
 
     const nt_u: usize = @intCast(n_tokens);
     @memcpy(vc.bufPtr(u32, eng.b_token_ids)[0..nt_u], token_ids[0..nt_u]);

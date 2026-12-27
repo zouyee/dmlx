@@ -28,9 +28,11 @@ PROMPTS = [
 ]
 
 
-def wait_health(timeout_s=120):
+def wait_health(proc=None, timeout_s=120):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         try:
             with urllib.request.urlopen(f"{BASE_URL}/health", timeout=2) as r:
                 if r.status == 200:
@@ -120,16 +122,16 @@ def main():
     env = os.environ.copy()
     env.setdefault("DMLX_SPEC_MAX_BATCH", "8")
     log_path = "/tmp/dmlx_nslot_e2e.log"
-    log_f = open(log_path, "w")
-    proc = subprocess.Popen(
-        [BINARY, "serve", "--model", MODEL_PATH, "--speculative-mtp", "7", "--port", str(PORT)],
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        env=env,
-    )
+    with open(log_path, "w") as log_f:
+        proc = subprocess.Popen(
+            [BINARY, "serve", "--model", MODEL_PATH, "--speculative-mtp", "7", "--port", str(PORT)],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
     try:
         print(f"[E2E] Starting dmlx serve on port {PORT} with DMLX_SPEC_MAX_BATCH={env['DMLX_SPEC_MAX_BATCH']}...")
-        if not wait_health(120):
+        if not wait_health(proc=proc, timeout_s=120):
             print("[E2E] FAIL: server did not become healthy")
             sys.exit(1)
         print("[E2E] Server healthy.")
@@ -236,7 +238,6 @@ def main():
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
-        log_f.close()
 
 
 if __name__ == "__main__":

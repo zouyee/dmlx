@@ -134,7 +134,7 @@ static inline void dmlx_prefill_gemm_bf16_mpp_impl(
     mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
     auto lhs = tX.slice(0, m0);
     auto rhs = tW.slice(0, n0);
-    auto out = op.template get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
+    auto out = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(lhs)>, remove_addrspace_t<decltype(rhs)>, float>();
     op.run(lhs, rhs, out);
     if constexpr (is_same_v<OutT, float>) {
         auto dst = tY.slice(n0, m0);
@@ -230,7 +230,7 @@ static inline void dmlx_prefill_gemm_q4_g64_sg1_mpp_impl(
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;
     auto tA_init = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
     auto a0 = tA_init.template slice<BK, BM>(0, 0);
-    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
+    auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a0)>, remove_addrspace_t<decltype(tB0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -298,7 +298,7 @@ kernel void dmlx_prefill_hc_up_mix_q4_g64_mpp(
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;
     auto tA_init = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
     auto a0 = tA_init.template slice<BK, BM>(0, 0);
-    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
+    auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a0)>, remove_addrspace_t<decltype(tB0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -361,7 +361,7 @@ static inline void dmlx_prefill_gemm_q4_g64_sg2_mpp_impl(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<2>> op;
     auto a0 = tA.template slice<BK, BM>(0, 0);
-    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
+    auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a0)>, remove_addrspace_t<decltype(tB0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -497,7 +497,7 @@ static inline void dmlx_prefill_gemm_q4_g64_sg4_impl(
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
     auto tA_init = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
     auto a0 = tA_init.template slice<BK, BM>(0, 0);
-    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
+    auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a0)>, remove_addrspace_t<decltype(tB0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -630,8 +630,8 @@ static inline void dmlx_prefill_gated_q4_g64_sg4_mpp_impl(
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
     auto tA_init = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
     auto a0 = tA_init.template slice<BK, BM>(0, 0);
-    auto acc_g = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tBg0), float>();
-    auto acc_u = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tBu0), float>();
+    auto acc_g = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a0)>, remove_addrspace_t<decltype(tBg0)>, float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a0)>, remove_addrspace_t<decltype(tBu0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc_g.get_capacity(); ++i) { acc_g[i] = 0.0f; acc_u[i] = 0.0f; }
 
@@ -689,7 +689,8 @@ kernel void dmlx_prefill_gather_qmm_q4_g64_mpp(
     const DmlxExpertTileMpp tile = tiles[tgid.y];
     constexpr int BM = 64, BN = 64, BK = 64;
     const uint n0 = tgid.x * BN;
-    if (n0 >= p.N || tile.row_count == 0u) return;
+    const uint rcnt = min(tile.row_count, (uint)BM);
+    if (n0 >= p.N || rcnt == 0u) return;
 
     const uint K = p.K, G = K >> 6u, KW = K >> 3u;
     const size_t exp_w_off = (size_t)tile.expert_id * p.N * KW;
@@ -697,7 +698,7 @@ kernel void dmlx_prefill_gather_qmm_q4_g64_mpp(
 
     threadgroup half As[BM * BK], Bs[2 * BN * BK];
     threadgroup uint tg_src[BM];
-    if (tid < (uint)BM) tg_src[tid] = (tid < tile.row_count) ? sorted_src_rows[tile.row_start + tid] : 0u;
+    if (tid < (uint)BM) tg_src[tid] = (tid < rcnt) ? sorted_src_rows[tile.row_start + tid] : 0u;
 
     using Shape = dextents<int, 2>;
     tensor<threadgroup half, Shape, tensor_inline> at(As, Shape(BK, BM), array<int, 2>{1, BK});
@@ -708,7 +709,7 @@ kernel void dmlx_prefill_gather_qmm_q4_g64_mpp(
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
+    auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tB0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -725,7 +726,7 @@ kernel void dmlx_prefill_gather_qmm_q4_g64_mpp(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint src_r = tg_src[r];
-    const bool a_ok = r < tile.row_count;
+    const bool a_ok = r < rcnt;
     threadgroup half4 *ad = (threadgroup half4 *)(As + r * BK + c);
 
     for (uint g = 0u; g < G; ++g) {
@@ -746,7 +747,7 @@ kernel void dmlx_prefill_gather_qmm_q4_g64_mpp(
         if (!acc.is_valid_element(i)) continue;
         auto idx = acc.get_multidimensional_index(i);
         const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
-        if (lr < tile.row_count && col < p.N) {
+        if (lr < rcnt && col < p.N) {
             const size_t dst = (size_t)sorted_dst_rows[tile.row_start + lr] * p.N + col;
             if (p.out_is_f32 != 0u) ((device float *)Y_raw)[dst] = acc[i];
             else ((device bfloat *)Y_raw)[dst] = bfloat(acc[i]);
@@ -767,7 +768,8 @@ kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
     const DmlxExpertTileMpp tile = tiles[tgid.y];
     constexpr int BM = 64, BN = 32, BK = 64;
     const uint n0 = tgid.x * BN;
-    if (n0 >= p.N || tile.row_count == 0u) return;
+    const uint rcnt = min(tile.row_count, (uint)BM);
+    if (n0 >= p.N || rcnt == 0u) return;
 
     const uint K = p.K, G = K >> 6u, KW = K >> 3u;
     const uint exp_rows = p.is_stacked_gu ? (2u * p.N) : p.N;
@@ -776,7 +778,7 @@ kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
 
     threadgroup half As[BM * BK], Bs[4 * BN * BK];
     threadgroup uint tg_src[BM];
-    if (tid < (uint)BM) tg_src[tid] = (tid < tile.row_count) ? sorted_src_rows[tile.row_start + tid] : 0u;
+    if (tid < (uint)BM) tg_src[tid] = (tid < rcnt) ? sorted_src_rows[tile.row_start + tid] : 0u;
 
     threadgroup half *bg0 = Bs + 0 * (BN * BK), *bu0 = Bs + 1 * (BN * BK);
     threadgroup half *bg1 = Bs + 2 * (BN * BK), *bu1 = Bs + 3 * (BN * BK);
@@ -793,8 +795,8 @@ kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto acc_g = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tBg0), float>();
-    auto acc_u = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tBu0), float>();
+    auto acc_g = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tBg0)>, float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tBu0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc_g.get_capacity(); ++i) { acc_g[i] = 0.0f; acc_u[i] = 0.0f; }
 
@@ -815,7 +817,7 @@ kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint ra = tid >> 1u, ca = (tid & 1u) * 32u, src_r = tg_src[ra];
-    const bool a_ok = ra < tile.row_count;
+    const bool a_ok = ra < rcnt;
     threadgroup half4 *ad = (threadgroup half4 *)(As + ra * BK + ca);
 
     for (uint g = 0u; g < G; ++g) {
@@ -838,7 +840,7 @@ kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
         if (!acc_g.is_valid_element(i)) continue;
         auto idx = acc_g.get_multidimensional_index(i);
         const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
-        if (lr < tile.row_count && col < p.N) {
+        if (lr < rcnt && col < p.N) {
             const size_t dst = (size_t)sorted_dst_rows[tile.row_start + lr] * p.N + col;
             const float out_v = dmlx_mpp_gated_act(acc_g[i], acc_u[i], is_geglu);
             if (p.out_is_f16 != 0u) ((device half *)Y_raw)[dst] = half(out_v);

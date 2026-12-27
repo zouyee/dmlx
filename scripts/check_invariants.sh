@@ -56,10 +56,11 @@ if found_objc != expected_objc:
 if os.path.exists("src/native_main.zig"):
     fail("single-cli", "src/native_main.zig must not exist (dmlx is the single native CLI)")
 
-# Regex patterns checked on code lines (after stripping // comments).
-re_empty_catch = re.compile(r"\bcatch\s*\{\s*\}")
+# Regex patterns checked on comment-stripped code (single-line and multi-line).
+re_empty_catch_ml = re.compile(r"\bcatch(?:\s*\|[^|]*\|)?\s*\{\s*\}")
 re_zero_pthread = re.compile(r"\bpthread_(?:mutex|cond)_t\s*=\s*\.\{\s*\}")
-re_conn_writer = re.compile(r"\bconnection\.writer\s*\(")
+re_pthread_field_decl = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:std\.c\.)?pthread_(?:mutex|cond)_t\b")
+re_conn_writer = re.compile(r"\.\s*writer\s*\(")
 re_raw_pread = re.compile(r"\bstd\.c\.pread\s*\(")
 re_raw_pwrite = re.compile(r"\bstd\.c\.pwrite\s*\(")
 re_kv_q8 = re.compile(r"\b(?:DMLX_KV_Q8|kvQ8EnvEnabled)\b")
@@ -94,20 +95,32 @@ def strip_zig_comment(line):
 
 for rel in sorted(zig_files):
     with open(rel, "r", encoding="utf-8") as fh:
-        for lineno, raw in enumerate(fh, 1):
-            code = strip_zig_comment(raw)
-            if re_empty_catch.search(code):
-                fail("no-empty-catch", f"{rel}:{lineno}: empty `catch {{}}` swallows errors silently")
-            if re_zero_pthread.search(code):
-                fail("no-zero-pthread", f"{rel}:{lineno}: zero-initialized pthread primitive (use PTHREAD_*_INITIALIZER)")
-            if rel.startswith("src/server/") and re_conn_writer.search(code):
-                fail("no-nonblock-writer", f"{rel}:{lineno}: direct `connection.writer(` on O_NONBLOCK socket (use writeAllBlocking)")
-            if rel not in allowed_pread and re_raw_pread.search(code):
-                fail("no-bare-pread", f"{rel}:{lineno}: bare `std.c.pread(` (use safetensors.preadFullFd)")
-            if rel not in allowed_pwrite and re_raw_pwrite.search(code):
-                fail("no-bare-pwrite", f"{rel}:{lineno}: bare `std.c.pwrite(` (use nvme_kv_tier.pwriteFullFd)")
-            if rel != "src/runtime_config.zig" and re_kv_q8.search(code):
-                fail("single-kv-q8-config", f"{rel}:{lineno}: KV Q8 env/config must live exclusively in src/runtime_config.zig")
+        raw_lines = fh.read().splitlines()
+    stripped_lines = [strip_zig_comment(raw) for raw in raw_lines]
+    full_code = "\n".join(stripped_lines)
+
+    for m in re_empty_catch_ml.finditer(full_code):
+        lineno = full_code.count("\n", 0, m.start()) + 1
+        fail("no-empty-catch", f"{rel}:{lineno}: empty `catch {{}}` swallows errors silently")
+
+    pthread_fields = set(re_pthread_field_decl.findall(full_code))
+    re_pthread_field_zero = (
+        re.compile(r"\.(?:" + "|".join(re.escape(f) for f in sorted(pthread_fields)) + r")\s*=\s*\.\{\s*\}")
+        if pthread_fields
+        else None
+    )
+
+    for lineno, code in enumerate(stripped_lines, 1):
+        if re_zero_pthread.search(code) or (re_pthread_field_zero and re_pthread_field_zero.search(code)):
+            fail("no-zero-pthread", f"{rel}:{lineno}: zero-initialized pthread primitive (use PTHREAD_*_INITIALIZER)")
+        if rel.startswith("src/server/") and re_conn_writer.search(code):
+            fail("no-nonblock-writer", f"{rel}:{lineno}: direct `.writer(` on O_NONBLOCK socket (use writeAllBlocking)")
+        if rel not in allowed_pread and re_raw_pread.search(code):
+            fail("no-bare-pread", f"{rel}:{lineno}: bare `std.c.pread(` (use safetensors.preadFullFd)")
+        if rel not in allowed_pwrite and re_raw_pwrite.search(code):
+            fail("no-bare-pwrite", f"{rel}:{lineno}: bare `std.c.pwrite(` (use nvme_kv_tier.pwriteFullFd)")
+        if rel != "src/runtime_config.zig" and re_kv_q8.search(code):
+            fail("single-kv-q8-config", f"{rel}:{lineno}: KV Q8 env/config must live exclusively in src/runtime_config.zig")
 
 for rel in sorted(metal_objc_files):
     with open(rel, "r", encoding="utf-8") as fh:

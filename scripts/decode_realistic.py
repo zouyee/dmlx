@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Realistic-workload decode benchmark: coherent code prompt, streaming,
 decode tok/s = (tokens-1)/(wall-TTFT). Usage: decode_realistic.py <base_url> <label> [max_tokens]"""
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 base_url, label = sys.argv[1], sys.argv[2]
 max_tokens = int(sys.argv[3]) if len(sys.argv) > 3 else 128
 
 # Realistic context: actual source code from this repo (structured, predictable).
-with open("/Users/zouyee/work/code/dmlx/src/server.zig") as f:
+with open(os.path.join(REPO_ROOT, "src/server.zig")) as f:
     code = f.read()[:6000]
 prompt = f"Here is part of a Zig source file:\n\n```zig\n{code}\n```\n\nContinue the file with the next function, keeping the same style."
 

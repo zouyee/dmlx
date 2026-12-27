@@ -24,7 +24,7 @@ def rss_bytes(pid: int) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="/Users/zouyee/models/Qwen3-Omni-30B-A3B-Instruct-4bit")
+    parser.add_argument("--model", default=os.path.expanduser("~/models/Qwen3-Omni-30B-A3B-Instruct-4bit"))
     parser.add_argument("--port", type=int, default=18120)
     parser.add_argument("--turns", type=int, default=12)
     parser.add_argument("--max-output-tokens", type=int, default=512)

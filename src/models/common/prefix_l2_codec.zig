@@ -29,7 +29,8 @@ pub const BlobWriter = struct {
     }
 
     pub fn writeLenSlice(self: *BlobWriter, bytes: []const u8) !void {
-        try self.writePod(u32, @intCast(bytes.len));
+        const len_u32 = std.math.cast(u32, bytes.len) orelse return error.L2SliceTooLarge;
+        try self.writePod(u32, len_u32);
         if (bytes.len > 0) try self.writeBytes(bytes);
     }
 
@@ -48,7 +49,7 @@ pub const BlobReader = struct {
     pos: usize = 0,
 
     pub fn readBytes(self: *BlobReader, n: usize) ![]const u8 {
-        if (self.pos + n > self.data.len) return error.CorruptL2Prefix;
+        if (n > self.data.len - self.pos) return error.CorruptL2Prefix;
         const slice = self.data[self.pos .. self.pos + n];
         self.pos += n;
         return slice;
@@ -71,6 +72,8 @@ pub const BlobReader = struct {
         errdefer ring.deinit(allocator);
         ring.ring_fed = try self.readPod(i64);
         ring.ring_write = try self.readPod(i32);
+        if (ring.ring_fed < 0 or ring.ring_fed > std.math.maxInt(i32)) return error.CorruptL2Prefix;
+        if (ring.ring_write < 0 or ring.ring_write >= df2_mod.Qwen4NativeDFlash2.ring_capacity) return error.CorruptL2Prefix;
         for (0..5) |ri| {
             const rk = try self.readLenSlice();
             if (rk.len > 0) ring.ring_k[ri] = try allocator.dupe(u8, rk);

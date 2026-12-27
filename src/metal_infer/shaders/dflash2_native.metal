@@ -1141,10 +1141,16 @@ kernel void dspine_gather_codes(
     const uint C = params[0];
     const uint K = params[1];
     const uint S = params[2];
+    const uint V = params[3];
     if (gid.x >= C) return;
     const uint p = gid.y / S;
     const uint s = gid.y % S;
-    const uint tok = uint(cand_ids[p * K + (K - S + s)]);
+    const int raw_tok = cand_ids[p * K + (K - S + s)];
+    if (raw_tok < 0 || uint(raw_tok) >= V) {
+        e_out[ulong(gid.y) * ulong(C) + gid.x] = bfloat16_t(0.0f);
+        return;
+    }
+    const uint tok = uint(raw_tok);
     const float sc = sqrt(float(C));
     e_out[ulong(gid.y) * ulong(C) + gid.x] = bfloat16_t(float(codebook[ulong(tok) * ulong(C) + gid.x]) * sc);
 }
@@ -1226,9 +1232,15 @@ kernel void dspine_table_score_q4(
     const uint K = params[1];
     const uint S = params[2]; // <= 6
     const float softcap = as_type<float>(params[3]);
+    const uint V = params[4];
     const uint k_idx = tgid.x;
     const uint p = tgid.y;
-    const uint tok = uint(cand_ids[(p + 1u) * K + k_idx]);
+    const int raw_tok = cand_ids[(p + 1u) * K + k_idx];
+    if (raw_tok < 0 || uint(raw_tok) >= V) {
+        if (tid < S) table_out[ulong(p * S + tid) * ulong(K) + ulong(k_idx)] = -INFINITY;
+        return;
+    }
+    const uint tok = uint(raw_tok);
 
     const ulong w_base = ulong(tok) * ulong(H >> 3);
     const ulong sb_base = ulong(tok) * ulong(H >> 6);

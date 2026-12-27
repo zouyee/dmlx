@@ -69,11 +69,40 @@ int32_t dmlx_mtl_device_gpu_gen(void *dev) {
     }
 }
 
-int32_t dmlx_mtl_supports_metal4(void) {
-    if (@available(macOS 26.0, *)) {
-        return 1;
+int32_t dmlx_mtl_supports_metal4_dev(void *dev) {
+    if (!dev) return 0;
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+            // Numeric literal avoids macOS 15 SDK build failures (MTLGPUFamilyMetal4 = 5002).
+            return [d supportsFamily:(MTLGPUFamily)5002] ? 1 : 0;
+        }
+        return 0;
     }
-    return 0;
+}
+
+int32_t dmlx_mtl_supports_metal4(void) {
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+            return (d && [d supportsFamily:(MTLGPUFamily)5002]) ? 1 : 0;
+        }
+        return 0;
+    }
+}
+
+int32_t dmlx_mtl_supports_nax(void *dev) {
+    if (!dev) return 0;
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+            if (![d supportsFamily:(MTLGPUFamily)5002]) return 0;
+            // Apple10+ (M5 = g17, M6 = g18+) includes dedicated NAX matrix units.
+            if ([d supportsFamily:(MTLGPUFamily)1010]) return 1;
+            return (dmlx_mtl_device_gpu_gen(dev) >= 17) ? 1 : 0;
+        }
+        return 0;
+    }
 }
 
 void *dmlx_mtl_compile_library(

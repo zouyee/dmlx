@@ -197,7 +197,7 @@ def run_suite(port: int) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/Users/zouyee/models/Inkling-2-Mini-4bit")
+    ap.add_argument("--model", default=os.path.expanduser("~/models/Inkling-2-Mini-4bit"))
     ap.add_argument("--port", type=int, default=18095)
     ap.add_argument("--mtp", type=int, default=4)
     args = ap.parse_args()
@@ -206,7 +206,7 @@ def main() -> None:
     with open(log_path, "w") as lf:
         proc = subprocess.Popen(
             [
-                "/Users/zouyee/work/code/dmlx/zig-out/bin/dmlx",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "zig-out", "bin", "dmlx"),
                 "serve",
                 "--model",
                 args.model,

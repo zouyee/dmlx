@@ -163,7 +163,7 @@ pub const Dsv4PagedKvTier = struct {
         try self.store.prepareBlocksForSeal(start_block, n_blocks);
         const cb = metal_shim.c_api.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
         defer metal_shim.c_api.dmlx_mtl_release(cb);
-        const enc = metal_shim.c_api.dmlx_mtl_enc_compute(cb, 1) orelse return error.MetalAlloc;
+        const enc = metal_shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
         defer metal_shim.c_api.dmlx_mtl_release(enc);
         var ec = metal_shim.EncoderCache{};
         for (0..self.store.layers.len) |li| {

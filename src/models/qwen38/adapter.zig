@@ -51,6 +51,10 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
         break :blk_e2 false;
     };
     const order = resolveDrafterOrder(pref, has_dspine_env, has_dflash2_env);
+    if (order.len == 0) {
+        runner.disableSpeculative();
+        return false;
+    }
     for (order) |choice| {
         switch (choice) {
             .dspine => {
@@ -75,7 +79,8 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
             },
         }
     }
-    return true;
+    runner.disableSpeculative();
+    return false;
 }
 
 const Qwen38Adapter = native_adapter.NativeModelAdapter(

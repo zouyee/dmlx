@@ -73,10 +73,16 @@ pub const TierStats = struct {
     read_errors: u64 = 0,
 };
 
+// Darwin pread/pwrite reject requests >= INT32_MAX with EINVAL; chunk transfers safely below 2 GiB.
+const MAX_POSIX_IO_CHUNK: usize = 128 * 1024 * 1024;
+
 fn pwriteFullFd(fd: std.c.fd_t, data: []const u8, offset: u64) !void {
     var done: usize = 0;
     while (done < data.len) {
-        const n = std.c.pwrite(fd, data.ptr + done, data.len - done, @intCast(offset + done));
+        const chunk = @min(data.len - done, MAX_POSIX_IO_CHUNK);
+        const cur_off = std.math.add(u64, offset, done) catch return error.NvmeWriteFailed;
+        const off_i64 = std.math.cast(i64, cur_off) orelse return error.NvmeWriteFailed;
+        const n = std.c.pwrite(fd, data.ptr + done, chunk, off_i64);
         if (n < 0) {
             if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
             return error.NvmeWriteFailed;
@@ -89,7 +95,10 @@ fn pwriteFullFd(fd: std.c.fd_t, data: []const u8, offset: u64) !void {
 fn preadFullFd(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < dst.len) {
-        const n = std.c.pread(fd, dst.ptr + done, dst.len - done, @intCast(offset + done));
+        const chunk = @min(dst.len - done, MAX_POSIX_IO_CHUNK);
+        const cur_off = std.math.add(u64, offset, done) catch return error.NvmeReadFailed;
+        const off_i64 = std.math.cast(i64, cur_off) orelse return error.NvmeReadFailed;
+        const n = std.c.pread(fd, dst.ptr + done, chunk, off_i64);
         if (n < 0) {
             if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
             return error.NvmeReadFailed;
@@ -226,6 +235,7 @@ pub const NvmeKvTier = struct {
         max_blocks_per_layer: u32,
         slot_bytes: usize,
     ) !*NvmeKvTier {
+        if (n_layers == 0 or max_blocks_per_layer == 0 or slot_bytes == 0) return error.InvalidNvmeTierConfig;
         const base_dir = dir_opt orelse blk: {
             if (std.c.getenv("DMLX_KV_CACHE_DIR")) |env| {
                 const s = std.mem.span(env);
@@ -357,6 +367,8 @@ pub const NvmeKvTier = struct {
 
     pub fn writeBlockSync(self: *NvmeKvTier, layer_idx: u32, block_idx: u32, data: []const u8) !void {
         if (layer_idx >= self.n_layers or block_idx >= self.max_blocks_per_layer) return error.NvmeBlockOutOfRange;
+        const span_blks: u64 = if (data.len == 0) 0 else (@as(u64, data.len) + @as(u64, self.slot_bytes) - 1) / @as(u64, self.slot_bytes);
+        if (span_blks > @as(u64, self.max_blocks_per_layer) - @as(u64, block_idx)) return error.NvmeBlockOutOfRange;
         const off = self.diskOffset(layer_idx, block_idx);
         pwriteFullFd(self.fd, data, off) catch |err| {
             _ = self.write_errors.fetchAdd(1, .monotonic);
@@ -368,6 +380,8 @@ pub const NvmeKvTier = struct {
 
     pub fn readBlockSync(self: *NvmeKvTier, layer_idx: u32, block_idx: u32, dst: []u8) !void {
         if (layer_idx >= self.n_layers or block_idx >= self.max_blocks_per_layer) return error.NvmeBlockOutOfRange;
+        const span_blks: u64 = if (dst.len == 0) 0 else (@as(u64, dst.len) + @as(u64, self.slot_bytes) - 1) / @as(u64, self.slot_bytes);
+        if (span_blks > @as(u64, self.max_blocks_per_layer) - @as(u64, block_idx)) return error.NvmeBlockOutOfRange;
         const off = self.diskOffset(layer_idx, block_idx);
         preadFullFd(self.fd, dst, off) catch |err| {
             _ = self.read_errors.fetchAdd(1, .monotonic);
@@ -441,14 +455,20 @@ pub const NvmeKvTier = struct {
         try self.waitPrefetch();
     }
 
-    /// Creates an O(1) APFS CoW clone of the backing `.kvbin` at `dst_path_z`.
+    /// Creates an atomic O(1) APFS CoW clone of the backing `.kvbin` at `dst_path_z`.
     pub fn cloneBackingFile(self: *NvmeKvTier, dst_path_z: [:0]const u8) !void {
         self.drainWrites();
-        _ = unlink(dst_path_z.ptr);
+        const seq = g_session_seq.fetchAdd(1, .monotonic);
+        const tmp_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}.tmp.{d}.{d}", .{ dst_path_z, getpid(), seq }, 0);
+        defer self.allocator.free(tmp_z);
+        _ = unlink(tmp_z.ptr);
+        errdefer _ = unlink(tmp_z.ptr);
+        var cloned = false;
         if (builtin.os.tag == .macos) {
-            if (clonefile(self.path_z.ptr, dst_path_z.ptr, 0) == 0) return;
+            if (clonefile(self.path_z.ptr, tmp_z.ptr, 0) == 0) cloned = true;
         }
-        try copyFileNoCache(self.path_z, dst_path_z);
+        if (!cloned) try copyFileNoCache(self.path_z, tmp_z);
+        if (std.c.rename(tmp_z.ptr, dst_path_z.ptr) != 0) return error.NvmeWriteFailed;
     }
 
     pub fn resetFile(self: *NvmeKvTier) void {
@@ -647,7 +667,8 @@ pub const L2PrefixStore = struct {
     ) !void {
         const path_z = try self.metaPath(key_hash);
         defer self.allocator.free(path_z);
-        const tmp_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}.tmp", .{path_z}, 0);
+        const seq = g_session_seq.fetchAdd(1, .monotonic);
+        const tmp_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}.tmp.{d}.{d}", .{ path_z, getpid(), seq }, 0);
         defer self.allocator.free(tmp_z);
         errdefer _ = unlink(tmp_z.ptr);
 
@@ -700,11 +721,21 @@ pub const L2PrefixStore = struct {
         defer _ = std.c.close(fd);
         enableNoCache(fd);
 
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0 or st.size < @as(i64, @intCast(@sizeOf(L2PrefixHeader)))) return null;
+        const file_size: u64 = @intCast(st.size);
+
         var hdr: L2PrefixHeader = undefined;
         var off: u64 = 0;
         preadFullFd(fd, std.mem.asBytes(&hdr), off) catch return null;
         if (!std.mem.eql(u8, &hdr.magic, "DMLXL2KV") or hdr.version != 1) return null;
         off += @sizeOf(L2PrefixHeader);
+
+        const tok_bytes = std.math.mul(u64, hdr.n_tokens, @sizeOf(u32)) catch return null;
+        const need1 = std.math.add(u64, off, tok_bytes) catch return null;
+        const need2 = std.math.add(u64, need1, hdr.meta_blob_bytes) catch return null;
+        const need_total = std.math.add(u64, need2, hdr.extra_blob_bytes) catch return null;
+        if (need_total > file_size) return null;
 
         const tokens = try self.allocator.alloc(u32, hdr.n_tokens);
         errdefer self.allocator.free(tokens);
@@ -777,6 +808,10 @@ pub const L2PrefixStore = struct {
             defer _ = std.c.close(fd);
             enableNoCache(fd);
 
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(fd, &st) != 0 or st.size < @as(i64, @intCast(@sizeOf(L2PrefixHeader)))) continue;
+            const file_size: u64 = @intCast(st.size);
+
             var hdr: L2PrefixHeader = undefined;
             preadFullFd(fd, std.mem.asBytes(&hdr), 0) catch continue;
             if (!std.mem.eql(u8, &hdr.magic, "DMLXL2KV") or hdr.version != 1) continue;
@@ -792,6 +827,18 @@ pub const L2PrefixStore = struct {
                 if (need_first_token_on_exact and hdr.has_first_token == 0) continue;
             } else if (n > prompt.len) {
                 continue;
+            }
+            const tok_bytes = std.math.mul(u64, hdr.n_tokens, @sizeOf(u32)) catch continue;
+            const need1 = std.math.add(u64, @sizeOf(L2PrefixHeader), tok_bytes) catch continue;
+            const need2 = std.math.add(u64, need1, hdr.meta_blob_bytes) catch continue;
+            const need_total = std.math.add(u64, need2, hdr.extra_blob_bytes) catch continue;
+            if (need_total > file_size) continue;
+            if (hdr.n_sealed_blocks > 0) {
+                const kv_z = self.kvbinPath(key_hash) catch continue;
+                defer self.allocator.free(kv_z);
+                const kfd = std.c.open(kv_z.ptr, std.c.O{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+                if (kfd < 0) continue;
+                _ = std.c.close(kfd);
             }
 
             tok_buf.resize(self.allocator, n) catch continue;
@@ -947,8 +994,23 @@ test "NvmeKvTier F_NOCACHE async Write-Behind, parallel pread, and APFS clonefil
 
     var loaded = (try l2.loadMeta(kh)) orelse return error.MissingL2Meta;
     defer loaded.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, extra, loaded.extra_blob);
     try std.testing.expectEqualSlices(u32, &toks, loaded.tokens);
-    try std.testing.expectEqualStrings(extra, loaded.extra_blob);
+
+    // Corrupted/truncated header declaring oversized meta_blob_bytes must fail closed before alloc.
+    const bad_kh: u64 = kh ^ 0x55AA_55AA;
+    defer l2.removeEntry(bad_kh);
+    try l2.saveMeta(bad_kh, .{
+        .n_layers = n_layers,
+        .n_kv_heads = 2,
+        .head_dim = 256,
+        .slot_bytes = slot_bytes,
+        .n_tokens = toks.len,
+        .meta_blob_bytes = 1024 * 1024 * 1024,
+        .tokens_hash = bad_kh,
+        .model_hash = mhash,
+    }, &toks, &.{}, &.{});
+    try std.testing.expect((try l2.loadMeta(bad_kh)) == null);
 
     // Clone back into a fresh session tier and verify cold block reads match byte-for-byte.
     const tier2 = try NvmeKvTier.initFromClone(alloc, kv_path, "/tmp/dmlx_test_nvme_tier", n_layers, max_blocks, slot_bytes);

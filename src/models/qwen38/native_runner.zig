@@ -37,7 +37,7 @@ const MAX_GDN: usize = 48;
 const MAX_ATTN: usize = 16;
 const INITIAL_KV_CAP: i32 = 1024;
 const MAX_PREFIX_SLOTS: usize = 8;
-const MAX_SNAP_TOKENS: usize = 32768;
+const MAX_SNAP_TOKENS: usize = 262_144;
 
 const NativeQ4 = nw.NativeQ4For(q38_nv.Qwen38Q4View);
 
@@ -303,7 +303,9 @@ pub const Qwen38NativeRunner = struct {
         if (cfg.num_hidden_layers != 64 or cfg.hidden_size != 5120 or cfg.intermediate_size != 17408 or
             cfg.num_attention_heads != 24 or cfg.num_key_value_heads != 4 or cfg.head_dim != 256 or
             cfg.linear_num_value_heads != 48 or cfg.linear_num_key_heads != 16 or
-            cfg.linear_key_head_dim != 128 or cfg.linear_conv_kernel_dim != 4)
+            cfg.linear_key_head_dim != 128 or cfg.linear_value_head_dim != 128 or
+            cfg.linear_conv_kernel_dim != 4 or cfg.full_attn_layers.len != MAX_ATTN or
+            cfg.quant_bits_default != 4 or cfg.quant_group_size != 64)
         {
             return error.UnsupportedQwen38Shape;
         }

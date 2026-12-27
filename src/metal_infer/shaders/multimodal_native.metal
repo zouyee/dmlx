@@ -429,8 +429,8 @@ kernel void mm_mha(
     int32_t k_end = p.N;
     if (p.num_spans > 0) {
         for (int32_t s = 0; s < p.num_spans; ++s) {
-            int32_t a = cu[s];
-            int32_t b = cu[s + 1];
+            int32_t a = clamp(cu[s], 0, p.N);
+            int32_t b = clamp(cu[s + 1], a, p.N);
             if (n >= a && n < b) {
                 k_start = a;
                 k_end = b;

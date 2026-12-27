@@ -571,8 +571,9 @@ kernel void q4_gdn_conv_silu_norm_tree(
     #pragma unroll
     for (uint j = 0; j < 4; ++j) {
         int a = conv_anc[t * 4u + j];
-        float xv = (a < 0) ? float(prev_conv[(3 + a) * 8192 + v_ch]) : float(in_all[a * 12352 + v_ch]);
-        float xqk = (a < 0) ? float(prev_conv[(3 + a) * 8192 + qk_ch]) : float(in_all[a * 12352 + qk_ch]);
+        const int p_idx = clamp(3 + a, 0, 2);
+        float xv = (a < 0) ? float(prev_conv[(uint)p_idx * 8192u + v_ch]) : float(in_all[(uint)a * 12352u + v_ch]);
+        float xqk = (a < 0) ? float(prev_conv[(uint)p_idx * 8192u + qk_ch]) : float(in_all[(uint)a * 12352u + qk_ch]);
         acc_v += xv * conv_w[j * 8192u + v_ch];
         acc_qk += xqk * conv_w[j * 8192u + qk_ch];
     }
@@ -629,7 +630,9 @@ inline float4 q4_gdn_prev_commit(
     float4 s = float4(srow[lane]);
     if (prev_acc_len > 0u) {
         for (uint j = 0u; j < prev_acc_len; ++j) {
-            s = q4_gdn_step(s, (uint)prev_acc_path[j], h, hk, dv, lane, nullptr, prev_k, prev_v, prev_bg, nullptr, false);
+            const int pj = prev_acc_path[j];
+            if (pj < 0) continue;
+            s = q4_gdn_step(s, (uint)pj, h, hk, dv, lane, nullptr, prev_k, prev_v, prev_bg, nullptr, false);
         }
         srow[lane] = bfloat4(s);
     }
@@ -778,8 +781,12 @@ inline void q4_commit_conv_impl(
                               : src_buf[(uint)src * IN_STRIDE + ch];
         } else {
             uint idx = len + r;
-            nv[r] = (idx < K_TAPS) ? conv_io[idx * 8192u + ch]
-                                   : src_buf[(uint)acc_path[idx - K_TAPS] * IN_STRIDE + ch];
+            if (idx < K_TAPS) {
+                nv[r] = conv_io[idx * 8192u + ch];
+            } else {
+                const int ap = acc_path[idx - K_TAPS];
+                nv[r] = (ap >= 0) ? src_buf[(uint)ap * IN_STRIDE + ch] : bfloat(0.0f);
+            }
         }
     }
     for (uint r = 0u; r < K_TAPS; ++r) conv_io[r * 8192u + ch] = nv[r];
@@ -990,7 +997,9 @@ kernel void q4_paged_tail_gather(
     const uint h = tgid.x, i = tgid.y;
     const uint acc_len = params[0], src_base = params[1], dst_row0 = params[2];
     if (h >= 2u || i >= acc_len) return;
-    const uint src_r = src_base + uint(acc_path[i]);
+    const int ap = acc_path[i];
+    if (ap < 0) return;
+    const uint src_r = src_base + uint(ap);
     const size_t s_off = ((size_t)src_r * 2u + (size_t)h) * 256u + tid;
     const size_t d_off = ((size_t)(dst_row0 + i) * 2u + (size_t)h) * 256u + tid;
     dst_k[d_off] = src_k[s_off];
@@ -1161,11 +1170,15 @@ kernel void q4_qsa_block_scores_cand(
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint ci = tgid.x * 8u + sg;
     const uint s = tgid.y;
-    const uint n_complete = params[0], m_sup = params[1], S = params[2];
+    const uint n_complete = params[0], m_sup = params[1], S = params[2], n_super = params[3];
     const uint n_cand = m_sup * 64u;
     if (s >= S || ci >= n_cand) return;
-    const uint sup_id = uint(top_supers[(size_t)s * (size_t)m_sup + (ci >> 6u)]);
-    const uint blk = sup_id * 64u + (ci & 63u);
+    const int raw_sup = top_supers[(size_t)s * (size_t)m_sup + (ci >> 6u)];
+    if (raw_sup < 0 || uint(raw_sup) >= n_super) {
+        if (lane == 0u) scores[(size_t)s * (size_t)n_cand + (size_t)ci] = -1e30f;
+        return;
+    }
+    const uint blk = uint(raw_sup) * 64u + (ci & 63u);
     if (blk >= n_complete) {
         if (lane == 0u) scores[(size_t)s * (size_t)n_cand + (size_t)ci] = -1e30f;
         return;
@@ -1192,7 +1205,7 @@ kernel void q4_qsa_remap_cand_blocks(
     uint2 tgid [[threadgroup_position_in_grid]])
 {
     const uint s = tgid.y;
-    const uint m_sup = params[0], block_topk = params[1], S = params[2];
+    const uint m_sup = params[0], block_topk = params[1], S = params[2], n_super = params[3];
     if (s >= S) return;
     for (uint bi = tid; bi < block_topk; bi += 256u) {
         const int raw_ci = top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi];
@@ -1204,7 +1217,7 @@ kernel void q4_qsa_remap_cand_blocks(
             continue;
         }
         const int raw_sup = top_supers[(size_t)s * (size_t)m_sup + sup_slot];
-        if (raw_sup < 0) {
+        if (raw_sup < 0 || uint(raw_sup) >= n_super) {
             top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi] = -1;
             continue;
         }
@@ -1326,10 +1339,11 @@ inline void q4_sdpa_gate_store(
     }
 }
 
-inline ulong q4_build_anc_mask(const device int* row_parent, uint s) {
+inline ulong q4_build_anc_mask(const device int* row_parent, uint s, uint S = 64u) {
     ulong anc_mask = 0ul;
+    const uint max_s = min(S, 64u);
     int cur = int(s);
-    for (uint step = 0u; step < 64u && cur >= 0; ++step) {
+    for (uint step = 0u; step < 64u && cur >= 0 && uint(cur) < max_s; ++step) {
         anc_mask |= (1ul << uint(cur));
         cur = row_parent[cur];
     }
@@ -1693,12 +1707,16 @@ kernel void q4_full_sdpa_split_paged_hq8(
         const device int* tb = top_blocks + (size_t)s * (size_t)block_topk;
         const uint b_start = (sp * block_topk) >> 3u, b_end = ((sp + 1u) * block_topk) >> 3u;
         for (uint bi = b_start; bi < b_end; ++bi) {
-            const uint qsa_blk = uint(tb[bi]);
+            const int raw_qb = tb[bi];
+            if (raw_qb < 0) continue;
+            const uint qsa_blk = uint(raw_qb);
             const uint pblk = qsa_blk >> 2u;
             if (pblk >= n_phys_blocks) continue;
             const uint phys_slot = slot_table[pblk];
             if (phys_slot == 0xFFFFFFFFu) continue;
-            const device uchar* slot_base = chunks[phys_slot >> 6u].data + (size_t)(phys_slot & 63u) * 16384u;
+            const uint cid = phys_slot >> 6u;
+            if (cid >= 4096u || chunks[cid].data == nullptr) continue;
+            const device uchar* slot_base = chunks[cid].data + (size_t)(phys_slot & 63u) * 16384u;
             q4_paged_hq8_4tok_step(q0a, q0b, q1a, q1b,
                 (const device char*)slot_base, (const device char*)(slot_base + 8192u),
                 block_scales, (size_t)pblk * 64u, (qsa_blk & 3u) * 4u, hk, d0,
@@ -1709,7 +1727,9 @@ kernel void q4_full_sdpa_split_paged_hq8(
         for (uint pblk = b_start; pblk < b_end; ++pblk) {
             const uint phys_slot = slot_table[pblk];
             if (phys_slot == 0xFFFFFFFFu) continue;
-            const device uchar* slot_base = chunks[phys_slot >> 6u].data + (size_t)(phys_slot & 63u) * 16384u;
+            const uint cid = phys_slot >> 6u;
+            if (cid >= 4096u || chunks[cid].data == nullptr) continue;
+            const device uchar* slot_base = chunks[cid].data + (size_t)(phys_slot & 63u) * 16384u;
             const device char* k_blk = (const device char*)slot_base;
             const device char* v_blk = (const device char*)(slot_base + 8192u);
             const size_t sc_base = (size_t)pblk * 64u;
@@ -1720,13 +1740,13 @@ kernel void q4_full_sdpa_split_paged_hq8(
         }
     }
     if (sp == 7u) {
-        const ulong anc_mask = (is_tree != 0u) ? q4_build_anc_mask(row_parent, s) : 0ul;
+        const ulong anc_mask = (is_tree != 0u) ? q4_build_anc_mask(row_parent, s, S) : 0ul;
         const uint total_tail = tail_len + S;
         for (uint ti = 0u; ti < total_tail; ++ti) {
             if (ti >= tail_len) {
                 const uint r = ti - tail_len;
                 if (is_tree != 0u) {
-                    if ((anc_mask & (1ul << r)) == 0ul) continue;
+                    if (r >= 64u || (anc_mask & (1ul << r)) == 0ul) continue;
                 } else if (r > s) {
                     continue;
                 }
@@ -2071,8 +2091,9 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
 
     uint anc_mask = 0u;
     if (sp == 15u && row_ok) {
+        const uint max_s = min(S, 8u);
         int cur = int(fm);
-        for (uint step = 0u; step < 8u && cur >= 0; ++step) {
+        for (uint step = 0u; step < 8u && cur >= 0 && uint(cur) < max_s; ++step) {
             anc_mask |= (1u << uint(cur));
             cur = row_parent[cur];
         }
@@ -3246,10 +3267,10 @@ kernel void q4_ple_conv_add_rmsnorm(
     if (s >= S) return;
     const uint base = (s * 4u + grp) * 2048u;
     const uint wbase = grp * 2048u;
-    const int a0 = ple_anc[s * 4u + 0u];
-    const int a1 = ple_anc[s * 4u + 1u];
-    const int a2 = ple_anc[s * 4u + 2u];
-    const int a3 = ple_anc[s * 4u + 3u];
+    const int a0 = max(ple_anc[s * 4u + 0u], 0);
+    const int a1 = max(ple_anc[s * 4u + 1u], 0);
+    const int a2 = max(ple_anc[s * 4u + 2u], 0);
+    const int a3 = max(ple_anc[s * 4u + 3u], 0);
     float sum_sq = 0.0f;
     float vals[8];
     for (uint i = 0u; i < 8u; ++i) {

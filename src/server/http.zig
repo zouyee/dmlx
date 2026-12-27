@@ -578,26 +578,52 @@ pub fn promptDumpPath() ?[]const u8 {
 /// first real turn. Keyed on token count, not bytes: a small request with a
 /// base64 image is byte-huge but token-cheap and must not displace the big
 /// system prompt.
+var g_prompt_dump_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_prompt_dump_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+
 pub fn maybeDumpPromptBody(io: std.Io, body: []const u8, n_tokens: usize) void {
+    _ = std.c.pthread_mutex_lock(&g_prompt_dump_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_prompt_dump_mu);
     const path = promptDumpPath() orelse return;
-    const sidecar = std.fmt.allocPrint(std.heap.page_allocator, "{s}.tokens", .{path}) catch return;
-    defer std.heap.page_allocator.free(sidecar);
+    const alloc = std.heap.page_allocator;
+    const sidecar = std.fmt.allocPrintSentinel(alloc, "{s}.tokens", .{path}, 0) catch return;
+    defer alloc.free(sidecar);
     var prev: usize = 0;
-    if (std.Io.Dir.cwd().readFileAlloc(io, sidecar, std.heap.page_allocator, .limited(64))) |t| {
-        defer std.heap.page_allocator.free(t);
+    if (std.Io.Dir.cwd().readFileAlloc(io, sidecar, alloc, .limited(64))) |t| {
+        defer alloc.free(t);
         prev = std.fmt.parseInt(usize, std.mem.trim(u8, t, " \n"), 10) catch 0;
     } else |_| {}
     if (n_tokens <= prev) return;
     if (std.fs.path.dirname(path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch |err| std.log.debug("http: ignored error: {}", .{err});
-    if (std.Io.Dir.cwd().createFile(io, path, .{}) catch null) |f| {
+    const seq = g_prompt_dump_seq.fetchAdd(1, .monotonic);
+    const path_z = alloc.dupeZ(u8, path) catch return;
+    defer alloc.free(path_z);
+    const tmp_body = std.fmt.allocPrintSentinel(alloc, "{s}.tmp.{d}.{d}", .{ path, std.c.getpid(), seq }, 0) catch return;
+    defer alloc.free(tmp_body);
+    if (std.Io.Dir.cwd().createFile(io, tmp_body, .{}) catch null) |f| {
         defer f.close(io);
-        f.writeStreamingAll(io, body) catch return;
+        f.writeStreamingAll(io, body) catch {
+            _ = std.c.unlink(tmp_body.ptr);
+            return;
+        };
+    } else return;
+    if (std.c.rename(tmp_body.ptr, path_z.ptr) != 0) {
+        _ = std.c.unlink(tmp_body.ptr);
+        return;
     }
-    const count = std.fmt.allocPrint(std.heap.page_allocator, "{d}", .{n_tokens}) catch return;
-    defer std.heap.page_allocator.free(count);
-    if (std.Io.Dir.cwd().createFile(io, sidecar, .{}) catch null) |f| {
+    const count = std.fmt.allocPrint(alloc, "{d}", .{n_tokens}) catch return;
+    defer alloc.free(count);
+    const tmp_sc = std.fmt.allocPrintSentinel(alloc, "{s}.tmp.{d}.{d}", .{ sidecar, std.c.getpid(), seq }, 0) catch return;
+    defer alloc.free(tmp_sc);
+    if (std.Io.Dir.cwd().createFile(io, tmp_sc, .{}) catch null) |f| {
         defer f.close(io);
-        f.writeStreamingAll(io, count) catch |err| std.log.debug("http: ignored error: {}", .{err});
+        f.writeStreamingAll(io, count) catch {
+            _ = std.c.unlink(tmp_sc.ptr);
+            return;
+        };
+    } else return;
+    if (std.c.rename(tmp_sc.ptr, sidecar.ptr) != 0) {
+        _ = std.c.unlink(tmp_sc.ptr);
     }
 }
 

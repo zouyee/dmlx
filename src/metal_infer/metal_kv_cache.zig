@@ -88,6 +88,7 @@ pub const KvLayer = struct {
     format: KvFormat = .bf16,
     kv_cap: i32 = 0,
     is_sliding: i32 = 0,
+    sliding_window: i32 = 0,
     kv_epoch: u64 = 0,
     k_data: ?*anyopaque = null,
     v_data: ?*anyopaque = null,
@@ -854,7 +855,11 @@ pub const KvSnapshot = struct {
                 snap.deinit();
                 return null;
             };
-            const copy_rows: i32 = if (valid_len == 0) 0 else if (kv.is_sliding != 0) @min(valid_len, kv.kv_cap) else valid_len;
+            const win: i32 = if (kv.is_sliding != 0 and kv.sliding_window > 0)
+                @min(kv.sliding_window, kv.kv_cap)
+            else
+                kv.kv_cap;
+            const copy_rows: i32 = if (valid_len == 0) 0 else if (kv.is_sliding != 0) @min(valid_len, win) else valid_len;
             if (copy_rows < 0 or copy_rows > kv.kv_cap) {
                 snap.deinit();
                 return null;
@@ -871,6 +876,10 @@ pub const KvSnapshot = struct {
             const rb = rowBytes(kv.format, hd);
             const cr: usize = @intCast(copy_rows);
             const cap: usize = @intCast(kv.kv_cap);
+            const start_pos: i32 = if (kv.is_sliding != 0) valid_len - copy_rows else 0;
+            const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
+            const n1: usize = @min(cr, cap - r0);
+            const n2: usize = cr - n1;
             const d_bytes = heads * cr * rb.data;
             dst.k_data = alloc.alloc(u8, d_bytes) catch {
                 snap.deinit();
@@ -885,10 +894,14 @@ pub const KvSnapshot = struct {
             const sk: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(k_buf).?);
             const sv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(v_buf).?);
             for (0..heads) |hk| {
-                const d_off = hk * cr * rb.data;
-                const s_off = hk * cap * rb.data;
-                @memcpy(dst.k_data[d_off .. d_off + cr * rb.data], sk[s_off .. s_off + cr * rb.data]);
-                @memcpy(dst.v_data[d_off .. d_off + cr * rb.data], sv[s_off .. s_off + cr * rb.data]);
+                const d_base = hk * cr * rb.data;
+                const s_base = hk * cap * rb.data;
+                @memcpy(dst.k_data[d_base .. d_base + n1 * rb.data], sk[s_base + r0 * rb.data .. s_base + (r0 + n1) * rb.data]);
+                @memcpy(dst.v_data[d_base .. d_base + n1 * rb.data], sv[s_base + r0 * rb.data .. s_base + (r0 + n1) * rb.data]);
+                if (n2 > 0) {
+                    @memcpy(dst.k_data[d_base + n1 * rb.data .. d_base + cr * rb.data], sk[s_base .. s_base + n2 * rb.data]);
+                    @memcpy(dst.v_data[d_base + n1 * rb.data .. d_base + cr * rb.data], sv[s_base .. s_base + n2 * rb.data]);
+                }
             }
 
             if (rb.meta > 0) {
@@ -913,10 +926,14 @@ pub const KvSnapshot = struct {
                 const skm: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(km_buf).?);
                 const svm: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(vm_buf).?);
                 for (0..heads) |hk| {
-                    const d_off = hk * cr * rb.meta;
-                    const s_off = hk * cap * rb.meta;
-                    @memcpy(dst.k_meta[d_off .. d_off + cr * rb.meta], skm[s_off .. s_off + cr * rb.meta]);
-                    @memcpy(dst.v_meta[d_off .. d_off + cr * rb.meta], svm[s_off .. s_off + cr * rb.meta]);
+                    const d_base = hk * cr * rb.meta;
+                    const s_base = hk * cap * rb.meta;
+                    @memcpy(dst.k_meta[d_base .. d_base + n1 * rb.meta], skm[s_base + r0 * rb.meta .. s_base + (r0 + n1) * rb.meta]);
+                    @memcpy(dst.v_meta[d_base .. d_base + n1 * rb.meta], svm[s_base + r0 * rb.meta .. s_base + (r0 + n1) * rb.meta]);
+                    if (n2 > 0) {
+                        @memcpy(dst.k_meta[d_base + n1 * rb.meta .. d_base + cr * rb.meta], skm[s_base .. s_base + n2 * rb.meta]);
+                        @memcpy(dst.v_meta[d_base + n1 * rb.meta .. d_base + cr * rb.meta], svm[s_base .. s_base + n2 * rb.meta]);
+                    }
                 }
             }
         }
@@ -966,8 +983,16 @@ pub const KvSnapshot = struct {
             if (src.rows == 0) continue;
             if (kv.k_data == null or kv.v_data == null or src.k_data.len == 0 or src.v_data.len == 0) return false;
             if (src.rows < 0 or src.rows > kv.kv_cap) return false;
+            if (kv.is_sliding != 0 and self.valid_len < src.rows) return false;
             const rb = rowBytes(kv.format, hd);
-            if (rb.meta > 0 and (src.k_meta.len == 0 or src.v_meta.len == 0 or kv.k_meta == null or kv.v_meta == null)) {
+            const heads_u: usize = @intCast(nh);
+            const sr_u: usize = @intCast(src.rows);
+            const head_rows = std.math.mul(usize, heads_u, sr_u) catch return false;
+            const exp_data = std.math.mul(usize, head_rows, rb.data) catch return false;
+            const exp_meta = std.math.mul(usize, head_rows, rb.meta) catch return false;
+            if (src.k_data.len != exp_data or src.v_data.len != exp_data) return false;
+            if (src.k_meta.len != exp_meta or src.v_meta.len != exp_meta) return false;
+            if (rb.meta > 0 and (kv.k_meta == null or kv.v_meta == null)) {
                 return false;
             }
         }
@@ -978,22 +1003,34 @@ pub const KvSnapshot = struct {
             const rb = rowBytes(kv.format, src.head_dim);
             const sr: usize = @intCast(src.rows);
             const cap: usize = @intCast(kv.kv_cap);
+            const start_pos: i32 = if (kv.is_sliding != 0) self.valid_len - src.rows else 0;
+            const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
+            const n1: usize = @min(sr, cap - r0);
+            const n2: usize = sr - n1;
             const dk: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.k_data.?).?);
             const dv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.v_data.?).?);
             for (0..heads) |hk| {
-                const d_off = hk * cap * rb.data;
-                const s_off = hk * sr * rb.data;
-                @memcpy(dk[d_off .. d_off + sr * rb.data], src.k_data[s_off .. s_off + sr * rb.data]);
-                @memcpy(dv[d_off .. d_off + sr * rb.data], src.v_data[s_off .. s_off + sr * rb.data]);
+                const d_base = hk * cap * rb.data;
+                const s_base = hk * sr * rb.data;
+                @memcpy(dk[d_base + r0 * rb.data .. d_base + (r0 + n1) * rb.data], src.k_data[s_base .. s_base + n1 * rb.data]);
+                @memcpy(dv[d_base + r0 * rb.data .. d_base + (r0 + n1) * rb.data], src.v_data[s_base .. s_base + n1 * rb.data]);
+                if (n2 > 0) {
+                    @memcpy(dk[d_base .. d_base + n2 * rb.data], src.k_data[s_base + n1 * rb.data .. s_base + sr * rb.data]);
+                    @memcpy(dv[d_base .. d_base + n2 * rb.data], src.v_data[s_base + n1 * rb.data .. s_base + sr * rb.data]);
+                }
             }
             if (rb.meta > 0) {
                 const dkm: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.k_meta.?).?);
                 const dvm: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.v_meta.?).?);
                 for (0..heads) |hk| {
-                    const d_off = hk * cap * rb.meta;
-                    const s_off = hk * sr * rb.meta;
-                    @memcpy(dkm[d_off .. d_off + sr * rb.meta], src.k_meta[s_off .. s_off + sr * rb.meta]);
-                    @memcpy(dvm[d_off .. d_off + sr * rb.meta], src.v_meta[s_off .. s_off + sr * rb.meta]);
+                    const d_base = hk * cap * rb.meta;
+                    const s_base = hk * sr * rb.meta;
+                    @memcpy(dkm[d_base + r0 * rb.meta .. d_base + (r0 + n1) * rb.meta], src.k_meta[s_base .. s_base + n1 * rb.meta]);
+                    @memcpy(dvm[d_base + r0 * rb.meta .. d_base + (r0 + n1) * rb.meta], src.v_meta[s_base .. s_base + n1 * rb.meta]);
+                    if (n2 > 0) {
+                        @memcpy(dkm[d_base .. d_base + n2 * rb.meta], src.k_meta[s_base + n1 * rb.meta .. s_base + sr * rb.meta]);
+                        @memcpy(dvm[d_base .. d_base + n2 * rb.meta], src.v_meta[s_base + n1 * rb.meta .. s_base + sr * rb.meta]);
+                    }
                 }
             }
         }
@@ -1019,7 +1056,7 @@ pub const KvSnapshot = struct {
     }
 
     const SERIAL_MAGIC: u32 = 0x4B56_534E; // "KVSN"
-    const SERIAL_VER: u32 = 1;
+    const SERIAL_VER: u32 = 2;
 
     /// Serializes this snapshot into a contiguous byte buffer for L2 NVMe persistence.
     pub fn serialize(self: *const KvSnapshot, allocator: std.mem.Allocator) ![]u8 {
@@ -1074,6 +1111,7 @@ pub const KvSnapshot = struct {
         const head_dim = readPod(bytes, &pos, i32) orelse return null;
         const valid_len = readPod(bytes, &pos, i32) orelse return null;
         if (num_layers <= 0 or num_layers > 256) return null;
+        if (n_kv_heads < 0 or head_dim < 0 or valid_len < 0) return null;
 
         const alloc = std.heap.c_allocator;
         const nl: usize = @intCast(num_layers);
@@ -1116,23 +1154,68 @@ pub const KvSnapshot = struct {
                 snap.deinit();
                 return null;
             };
-            const kd_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+            if (ly.n_kv_heads <= 0 or ly.head_dim <= 0 or ly.rows < 0) {
                 snap.deinit();
                 return null;
-            });
-            const vd_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+            }
+            const rb = rowBytes(ly.format, ly.head_dim);
+            const head_rows = std.math.mul(usize, @intCast(ly.n_kv_heads), @intCast(ly.rows)) catch {
                 snap.deinit();
                 return null;
-            });
-            const km_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+            };
+            const exp_data = std.math.mul(usize, head_rows, rb.data) catch {
                 snap.deinit();
                 return null;
-            });
-            const vm_len: usize = @intCast(readPod(bytes, &pos, u64) orelse {
+            };
+            const exp_meta = std.math.mul(usize, head_rows, rb.meta) catch {
                 snap.deinit();
                 return null;
-            });
-            if (pos + kd_len + vd_len + km_len + vm_len > bytes.len) {
+            };
+            const kd_u64 = readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            const vd_u64 = readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            const km_u64 = readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            const vm_u64 = readPod(bytes, &pos, u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            const kd_len = std.math.cast(usize, kd_u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            const vd_len = std.math.cast(usize, vd_u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            const km_len = std.math.cast(usize, km_u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            const vm_len = std.math.cast(usize, vm_u64) orelse {
+                snap.deinit();
+                return null;
+            };
+            if (kd_len != exp_data or vd_len != exp_data or km_len != exp_meta or vm_len != exp_meta) {
+                snap.deinit();
+                return null;
+            }
+            const layer_bytes = blk_sz: {
+                const s1 = std.math.add(usize, kd_len, vd_len) catch break :blk_sz null;
+                const s2 = std.math.add(usize, s1, km_len) catch break :blk_sz null;
+                break :blk_sz std.math.add(usize, s2, vm_len) catch null;
+            } orelse {
+                snap.deinit();
+                return null;
+            };
+            if (layer_bytes > bytes.len - pos) {
                 snap.deinit();
                 return null;
             }
@@ -1162,6 +1245,10 @@ pub const KvSnapshot = struct {
                 snap.deinit();
                 return null;
             };
+        }
+        if (pos != bytes.len) {
+            snap.deinit();
+            return null;
         }
         return snap;
     }
@@ -1254,5 +1341,70 @@ test "metal_kv_cache BF16/Q8/Q4 write, flash split, dynamic growth, and snapshot
         const restore_ptrs = [_]*KvLayer{&layer};
         try std.testing.expect(snap.restore(&restore_ptrs, n_kv_heads, head_dim));
         try std.testing.expectEqualSlices(u8, before_copy, kd_ptr[0..before_len]);
+    }
+}
+
+test "KvSnapshot sliding-window ring wrap captures only active window and round-trips through L2 serialize" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+
+    const n_kv_heads: i32 = 2;
+    const head_dim: i32 = 32;
+    const kv_cap: i32 = 10;
+    const win: i32 = 4;
+    const valid_len: i32 = 13; // Active logical positions [9, 10, 11, 12] -> ring slots [9, 0, 1, 2].
+
+    var layer = try KvLayer.alloc(dev, .bf16, n_kv_heads, kv_cap, head_dim, 1, null, null);
+    defer layer.deinit();
+    layer.sliding_window = win;
+
+    const rb = rowBytes(.bf16, head_dim);
+    const k_ptr: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(layer.k_data.?).?);
+    const v_ptr: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(layer.v_data.?).?);
+    const total_bytes: usize = @as(usize, @intCast(n_kv_heads * kv_cap)) * rb.data;
+    @memset(k_ptr[0..total_bytes], 0xEE);
+    @memset(v_ptr[0..total_bytes], 0xDD);
+
+    const active_positions = [_]i32{ 9, 10, 11, 12 };
+    for (0..@as(usize, @intCast(n_kv_heads))) |hk| {
+        for (active_positions) |pos| {
+            const slot: usize = @intCast(@mod(pos, kv_cap));
+            const off = (hk * @as(usize, @intCast(kv_cap)) + slot) * rb.data;
+            @memset(k_ptr[off .. off + rb.data], @intCast(0x10 + hk * 16 + @as(usize, @intCast(pos))));
+            @memset(v_ptr[off .. off + rb.data], @intCast(0x80 + hk * 16 + @as(usize, @intCast(pos))));
+        }
+    }
+
+    const snap_ptrs = [_]*const KvLayer{&layer};
+    const snap = KvSnapshot.capture(&snap_ptrs, n_kv_heads, head_dim, valid_len) orelse return error.SnapFailed;
+    defer snap.deinit();
+    try std.testing.expectEqual(@as(i32, win), snap.layers[0].rows);
+
+    const wire = try snap.serialize(std.testing.allocator);
+    defer std.testing.allocator.free(wire);
+    const decoded = KvSnapshot.deserialize(wire) orelse return error.DeserializeFailed;
+    defer decoded.deinit();
+
+    // Truncated or trailing-byte snapshots must fail closed.
+    try std.testing.expect(KvSnapshot.deserialize(wire[0 .. wire.len - 1]) == null);
+    var with_extra = try std.testing.allocator.alloc(u8, wire.len + 1);
+    defer std.testing.allocator.free(with_extra);
+    @memcpy(with_extra[0..wire.len], wire);
+    with_extra[wire.len] = 0;
+    try std.testing.expect(KvSnapshot.deserialize(with_extra) == null);
+
+    layer.reset();
+    const restore_ptrs = [_]*KvLayer{&layer};
+    try std.testing.expect(decoded.restore(&restore_ptrs, n_kv_heads, head_dim));
+
+    for (0..@as(usize, @intCast(n_kv_heads))) |hk| {
+        for (active_positions) |pos| {
+            const slot: usize = @intCast(@mod(pos, kv_cap));
+            const off = (hk * @as(usize, @intCast(kv_cap)) + slot) * rb.data;
+            const exp_k: u8 = @intCast(0x10 + hk * 16 + @as(usize, @intCast(pos)));
+            const exp_v: u8 = @intCast(0x80 + hk * 16 + @as(usize, @intCast(pos)));
+            try std.testing.expectEqual(exp_k, k_ptr[off]);
+            try std.testing.expectEqual(exp_v, v_ptr[off]);
+        }
     }
 }

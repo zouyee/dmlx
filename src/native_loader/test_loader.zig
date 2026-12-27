@@ -10,8 +10,29 @@ const std = @import("std");
 const loader_mod = @import("loader.zig");
 const sf = @import("safetensors.zig");
 
+fn resolveModelDir(allocator: std.mem.Allocator) ![]u8 {
+    if (std.c.getenv("DMLX_DSV4_MODEL_DIR")) |raw| {
+        const s = std.mem.span(raw);
+        if (s.len > 0) return allocator.dupe(u8, s);
+    }
+    const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else return error.SkipZigTest;
+    return std.fs.path.join(allocator, &.{ home, "models", "DeepSeek-V4-Flash-4bit" });
+}
+
+fn requireModelDir(allocator: std.mem.Allocator) ![]u8 {
+    const dir = try resolveModelDir(allocator);
+    errdefer allocator.free(dir);
+    const cfg_path = try std.fs.path.join(allocator, &.{ dir, "config.json" });
+    defer allocator.free(cfg_path);
+    const cfg_z = try allocator.dupeZ(u8, cfg_path);
+    defer allocator.free(cfg_z);
+    if (std.c.access(cfg_z.ptr, 0) != 0) return error.SkipZigTest;
+    return dir;
+}
+
 test "config parse" {
-    const model_path = "/Users/zouyee/models/DeepSeek-V4-Flash-4bit";
+    const model_path = try requireModelDir(std.testing.allocator);
+    defer std.testing.allocator.free(model_path);
     var l = try loader_mod.NativeEngineLoader.init(std.testing.allocator, model_path);
     defer l.deinit();
 
@@ -25,7 +46,8 @@ test "config parse" {
 }
 
 test "tensor index build and BF16 load" {
-    const model_path = "/Users/zouyee/models/DeepSeek-V4-Flash-4bit";
+    const model_path = try requireModelDir(std.testing.allocator);
+    defer std.testing.allocator.free(model_path);
 
     var idx = try sf.buildIndex(std.testing.allocator, model_path);
     defer idx.deinit();

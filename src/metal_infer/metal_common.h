@@ -203,10 +203,13 @@ static inline NSMutableDictionary *dmlx_attach_binary_archive(
         if (!home || !home[0]) return nil;
         uint64_t h = 14695981039346656037ULL;
         const char *dev_name = dev.name ? dev.name.UTF8String : "apple-gpu";
+        NSString *os_ver_ns = [[NSProcessInfo processInfo] operatingSystemVersionString];
+        const char *os_ver = os_ver_ns ? os_ver_ns.UTF8String : "macos";
         const char *src_utf8 = full_src ? full_src.UTF8String : "";
         const char *safe_tag = (tag && tag[0]) ? tag : "dmlx";
         uint64_t flags = ((uint64_t)lang_ver << 1) | (uint64_t)(fast_math ? 1 : 0);
         h = dmlx_fnv1a64_bytes(dev_name, strlen(dev_name), h);
+        h = dmlx_fnv1a64_bytes(os_ver, strlen(os_ver), h);
         h = dmlx_fnv1a64_bytes(safe_tag, strlen(safe_tag), h);
         h = dmlx_fnv1a64_bytes(&flags, sizeof(flags), h);
         h = dmlx_fnv1a64_bytes(src_utf8, strlen(src_utf8), h);

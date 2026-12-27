@@ -195,7 +195,7 @@ def main() -> None:
     with open(log_path, "w") as lf:
         proc = subprocess.Popen(
             [
-                "/Users/zouyee/work/code/dmlx/zig-out/bin/dmlx",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "zig-out", "bin", "dmlx"),
                 "serve",
                 "--model",
                 args.model,

@@ -323,7 +323,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .context_limit = context_limit,
         .chat_template = chat_template,
         .speculative_ngram = config.speculative_ngram,
-        .speculative_mtp = config.speculative_mtp,
+        .speculative_mtp = if (lifecycle_speculative_active) config.speculative_mtp else null,
         .speculative_active = lifecycle_speculative_active,
         .spec_max_batch = config.spec_max_batch,
         .stop_tokens = stop_tokens,

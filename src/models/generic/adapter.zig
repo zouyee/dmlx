@@ -128,13 +128,29 @@ pub fn parseRecipeFromConfigJson(
     const max_pos = jh.getInt(usize, obj, "max_position_embeddings", 8192);
     const rms_eps = jh.getFloat(f32, obj, "rms_norm_eps", 1e-6);
     const rope_theta = jh.getFloat(f32, obj, "rope_theta", 10000.0);
+    const rope_local_theta = jh.getFloat(f32, obj, "rope_local_base_freq", rope_theta);
     const partial_rotary = jh.getFloat(f32, obj, "partial_rotary_factor", 1.0);
     const rope_dim = blk_r: {
         const raw: usize = @intFromFloat(@round(@as(f32, @floatFromInt(head_dim)) * partial_rotary));
         break :blk_r @min(head_dim, (raw / 2) * 2);
     };
-    const tie_word_embeddings = jh.getOptBool(obj, "tie_word_embeddings") orelse
-        jh.getBool(root_obj, "tie_word_embeddings", false);
+    const tie_opt = jh.getOptBool(obj, "tie_word_embeddings") orelse
+        jh.getOptBool(root_obj, "tie_word_embeddings");
+    const tie_word_embeddings = tie_opt orelse false;
+    const tie_word_embeddings_explicit = (tie_opt != null);
+    const attention_bias = jh.getBool(obj, "attention_bias", false);
+    const attn_logit_softcapping = jh.getFloat(f32, obj, "attn_logit_softcapping", 0.0);
+    if (attention_bias) return error.UnsupportedAttentionBias;
+    if (attn_logit_softcapping > 0.0) return error.UnsupportedAttnSoftcap;
+
+    var quant_bits: u32 = 0;
+    var quant_group_size: u32 = 0;
+    if (jh.getObject(root_obj, "quantization") orelse jh.getObject(root_obj, "quantization_config")) |q| {
+        quant_bits = jh.getInt(u32, q, "bits", 0);
+        quant_group_size = jh.getInt(u32, q, "group_size", 0);
+        if (quant_bits != 0 and quant_bits != 4 and quant_bits != 8) return error.UnsupportedQuantization;
+        if (quant_group_size != 0 and quant_group_size != 16 and quant_group_size != 32 and quant_group_size != 64 and quant_group_size != 128) return error.UnsupportedQuantization;
+    }
 
     const model_type = jh.getOptStr(obj, "model_type") orelse jh.getOptStr(root_obj, "model_type") orelse "";
     const is_gemma = std.mem.indexOf(u8, model_type, "gemma") != null;
@@ -146,10 +162,15 @@ pub fn parseRecipeFromConfigJson(
 
     const weight_prefix: []const u8 = if (store.hasTensor("model.language_model.embed_tokens.weight"))
         "model.language_model"
+    else if (store.hasTensor("language_model.model.embed_tokens.weight"))
+        "language_model.model"
     else
         "model";
 
     var probe_buf: [160]u8 = undefined;
+    if (store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.self_attn.q_proj.bias", .{weight_prefix}))) {
+        return error.UnsupportedAttentionBias;
+    }
     const has_q_norm = store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.self_attn.q_norm.weight", .{weight_prefix}));
     const has_k_norm = store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.self_attn.k_norm.weight", .{weight_prefix}));
     const has_pre_ffn_norm = store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.pre_feedforward_layernorm.weight", .{weight_prefix}));
@@ -203,7 +224,7 @@ pub fn parseRecipeFromConfigJson(
             .head_dim = head_dim,
             .intermediate_size = intermediate_size,
             .rope_dim = rope_dim,
-            .rope_theta = rope_theta,
+            .rope_theta = if (sw > 0) rope_local_theta else rope_theta,
             .sliding_window = sw,
             .attn_scale = attn_scale,
             .has_q_norm = has_q_norm,
@@ -253,7 +274,10 @@ pub fn parseRecipeFromConfigJson(
             .norm_unit_offset = is_gemma,
             .embed_scale = embed_scale,
             .tie_word_embeddings = tie_word_embeddings,
+            .tie_word_embeddings_explicit = tie_word_embeddings_explicit,
             .prefer_q4_weights = prefer_q4,
+            .quant_bits = quant_bits,
+            .quant_group_size = quant_group_size,
             .weight_prefix = weight_prefix,
             .layers = layers,
         },
@@ -288,6 +312,9 @@ pub fn parseRecipeFromGguf(
     const n_heads = getU(g, arch, "attention.head_count", &kbuf) orelse return error.MissingHeadCount;
     const n_kv_heads = getU(g, arch, "attention.head_count_kv", &kbuf) orelse n_heads;
     const head_dim = getU(g, arch, "attention.key_length", &kbuf) orelse blk_hd: {
+        if (g.get("blk.0.attn_q.weight")) |qw| {
+            if (n_heads > 0 and qw.rows() % n_heads == 0) break :blk_hd qw.rows() / n_heads;
+        }
         if (n_heads == 0 or hidden_size % n_heads != 0) return error.InvalidHeadDim;
         break :blk_hd hidden_size / n_heads;
     };

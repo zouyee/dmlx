@@ -79,9 +79,11 @@ SCENES = [
 ]
 
 
-def wait_health(port: int, timeout_s: int = 180) -> None:
+def wait_health(port: int, proc: subprocess.Popen | None = None, timeout_s: int = 180) -> None:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"dmlx server on port {port} exited early with code {proc.returncode}")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
                 if r.status == 200:
@@ -155,13 +157,14 @@ def stream_chat(
 def bench_model(bin_path: str, model_path: str, port: int, max_tokens: int) -> dict:
     model_name = Path(model_path).name
     log_path = f"/tmp/dmlx_multiscene_{model_name}.log"
-    proc = subprocess.Popen(
-        [bin_path, "serve", "--model", model_path, "--speculative-mtp", "7", "--port", str(port)],
-        stdout=open(log_path, "w"),
-        stderr=subprocess.STDOUT,
-    )
+    with open(log_path, "w") as lf:
+        proc = subprocess.Popen(
+            [bin_path, "serve", "--model", model_path, "--speculative-mtp", "7", "--port", str(port)],
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+        )
     try:
-        wait_health(port)
+        wait_health(port, proc=proc)
         # Warmup
         stream_chat(port, model_name, [{"role": "user", "content": "Say ok."}], 16, 0.0)
 

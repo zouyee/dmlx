@@ -790,7 +790,7 @@ pub const Qwen4NativeDSpine2 = struct {
                     .kv_len = p_committed,
                     .prefix_len = p_sealed * 16,
                     .prefix_cap = p_sealed,
-                    .tail_cap = if (p_ly != null) 64 else fa.tail_cap,
+                    .tail_cap = if (p_ly != null) @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0) else fa.tail_cap,
                     .sel_slots = if (st.qsa_sel_cnt[li] > 0) &st.qsa_sel_slots[li] else null,
                     .sel_cnt = st.qsa_sel_cnt[li],
                     .state_epoch = fa.state_epoch,

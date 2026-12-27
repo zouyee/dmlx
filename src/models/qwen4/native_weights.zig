@@ -313,6 +313,17 @@ pub const Qwen4NativeWeights = struct {
         defer allocator.free(cfg_bytes);
         var cfg = try loader_mod.parseQwen4Config(allocator, cfg_bytes);
         errdefer cfg.deinit();
+        if (cfg.hidden_size != 2048 or cfg.num_hidden_layers != 40 or
+            cfg.num_attention_heads != 16 or cfg.num_key_value_heads != 2 or cfg.head_dim != 256 or
+            cfg.num_experts != 256 or cfg.moe_intermediate_size != 512 or
+            cfg.linear_num_key_heads != 16 or cfg.linear_num_value_heads != 32 or
+            cfg.quant_bits_default != 4 or cfg.quant_group_size != 64)
+        {
+            std.log.warn("[qwen4_native] unsupported Qwen4 shape/quant (H={d}, L={d}, bits={d}, gs={d})", .{
+                cfg.hidden_size, cfg.num_hidden_layers, cfg.quant_bits_default, cfg.quant_group_size,
+            });
+            return error.UnsupportedQwen4Shape;
+        }
 
         var idx = try st_mod.buildIndex(allocator, model_path);
         defer idx.deinit();
@@ -333,6 +344,8 @@ pub const Qwen4NativeWeights = struct {
             const lm_w_name = try std.fmt.bufPrint(&nb, "{s}lm_head.weight", .{pfx});
             if (idx.get(lm_w_name) != null) {
                 lm_head_owned = try loadQ4(rt, &idx, &pool, pfx, "lm_head", true);
+            } else if (!cfg.tie_word_embeddings) {
+                return error.MissingLmHead;
             }
         }
 

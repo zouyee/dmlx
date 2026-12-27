@@ -1777,7 +1777,7 @@ pub fn qwen4_native_engage_paged_kv(
     const dev = e.dev.?;
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return false;
     defer mtl.dmlx_mtl_release(cb);
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return false;
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return false;
     var enc_ended = false;
     defer {
         if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
@@ -1795,7 +1795,7 @@ pub fn qwen4_native_engage_paged_kv(
         }
         if (tail_len > 0) {
             const ly = &pkv.layers[fi];
-            const prm = [4]u32{ n_blocks * 16, tail_len, @intCast(fs.kv_cap), 64 };
+            const prm = [4]u32{ n_blocks * 16, tail_len, @intCast(fs.kv_cap), @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0) };
             ec.setPso(enc, e.p_paged_promote_tail);
             ec.setBuf(enc, ks.buf, ks.offset, 0);
             ec.setBuf(enc, vs.buf, vs.offset, 1);
@@ -2425,14 +2425,25 @@ fn encodeQ4QsaSelectAndSdpa(
         ce0.runTgB(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, top_b_buf, ncomp, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
     } else {
         // 2-level B=64 Super-Box coarse-to-fine QSA selection for 64K..1M contexts.
+        // Run dependent radix-topk & remap stages on a serial compute encoder to guarantee
+        // strict buffer hazard ordering on Metal 4 / Apple M6 drivers without splitting the CB.
         const n_super: u32 = (ncomp + 63) >> 6;
         const m_sup: u32 = @min(n_super, 128);
         const n_cand: u32 = m_sup * 64;
-        ce0.runTgB(e.p_qsa_super_scores, .{ e.b_qsa_q, e.b_qsa_super_cr[fi], e.b_qsa_scores, n_super, S }, .{ (n_super + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-        ce0.runTgB(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, e.b_qsa_top_super, n_super, m_sup }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-        ce0.runTgB(e.p_qsa_block_scores_cand, .{ e.b_qsa_q, e.b_qsa_block_k[fi], e.b_qsa_top_super, e.b_qsa_scores, [3]u32{ ncomp, m_sup, S } }, .{ (n_cand + 7) / 8, S, 1 }, .{ 256, 1, 1 });
-        ce0.runTgB(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, top_b_buf, n_cand, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-        ce0.runTgB(e.p_qsa_remap_cand, .{ e.b_qsa_top_super, top_b_buf, [3]u32{ m_sup, btopk, S } }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+        mtl.dmlx_mtl_enc_end(enc_p.*);
+        shim.release(enc_p);
+        enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 0) orelse return -1;
+        ec.reset();
+        const ce_sup = vc.CmdEncoder.init(enc_p.*.?, ec);
+        ce_sup.runTg(e.p_qsa_super_scores, .{ e.b_qsa_q, e.b_qsa_super_cr[fi], e.b_qsa_scores, n_super, S }, .{ (n_super + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+        ce_sup.runTg(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, e.b_qsa_top_super, n_super, m_sup }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+        ce_sup.runTg(e.p_qsa_block_scores_cand, .{ e.b_qsa_q, e.b_qsa_block_k[fi], e.b_qsa_top_super, e.b_qsa_scores, [4]u32{ ncomp, m_sup, S, n_super } }, .{ (n_cand + 7) / 8, S, 1 }, .{ 256, 1, 1 });
+        ce_sup.runTg(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, top_b_buf, n_cand, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+        ce_sup.runTg(e.p_qsa_remap_cand, .{ e.b_qsa_top_super, top_b_buf, [4]u32{ m_sup, btopk, S, n_super } }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+        mtl.dmlx_mtl_enc_end(enc_p.*);
+        shim.release(enc_p);
+        enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return -1;
+        ec.reset();
     }
 
     if (use_paged_kv) {
@@ -3088,7 +3099,7 @@ fn verifyTreeBatchImpl(
                 const fs = &inputs[0].full_states[fi];
                 const old_kv: u32 = @intCast(fs.old_kv_len);
                 const prefix_tail: u32 = old_kv & 15;
-                const rot_byte_off: usize = 64 * 2 * 256 * @sizeOf(u16);
+                const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 2 * 256 * @sizeOf(u16);
                 const qkv_p = [5]u32{ S, prefix_tail, apc, rko, 1 };
                 ec.setPso(enc.?, e.p_full_qkv_rope_tail_hq8);
                 ec.setBuf(enc.?, e.b_full_all, 0, 0);
@@ -3632,7 +3643,7 @@ fn commitTreeBatchImpl(
     }
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
+    const enc = mtl.dmlx_mtl_enc_compute(cb, if (paged_commit) 0 else 1) orelse {
         mtl.dmlx_mtl_release(cb);
         return -1;
     };
@@ -3742,10 +3753,11 @@ fn commitTreeBatchImpl(
                     const new_tail: u32 = total_tail & 15;
 
                     // Stage spatial [0..total_tail) into b_paged_k_stage and rotated into b_paged_tk_rot.
+                    const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
                     encodeQ4PagedTailCopy(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, tail_before, 0, 0);
-                    encodeQ4PagedTailCopy(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, 64, 0);
+                    encodeQ4PagedTailCopy(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, rot_row0, 0);
                     encodeQ4PagedTailGather(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, e.b_acc_path, acc_n, tail_before, tail_before);
-                    encodeQ4PagedTailGather(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, e.b_acc_path, acc_n, 64 + tail_before, tail_before);
+                    encodeQ4PagedTailGather(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, e.b_acc_path, acc_n, rot_row0 + tail_before, tail_before);
                     mtl.dmlx_mtl_enc_barrier(enc);
 
                     if (seal_n > 0) {
@@ -3753,7 +3765,7 @@ fn commitTreeBatchImpl(
                         mtl.dmlx_mtl_enc_barrier(enc);
                     }
                     encodeQ4PagedTailCopy(e, enc, &ec, e.b_paged_k_stage, e.b_paged_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 0);
-                    encodeQ4PagedTailCopy(e, enc, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 64);
+                    encodeQ4PagedTailCopy(e, enc, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, rot_row0);
                     mtl.dmlx_mtl_enc_barrier(enc);
                     continue;
                 }
@@ -4284,21 +4296,31 @@ fn prefillBatchImpl(
                 const new_tail: u32 = total_tail & 15;
 
                 // Seed prior uncommitted tail [0..tail_before) into chunk staging buffers.
+                const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
                 if (tail_before > 0) {
                     encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, tail_before, 0, 0);
-                    encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, 64, 0);
+                    encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, rot_row0, 0);
                     mtl.dmlx_mtl_enc_barrier(enc);
                 }
                 vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_positions, e.b_full_q, e.b_paged_tk_rot, e.b_paged_tv_rot, e.full_raw_k[fi], e.b_paged_k_stage, e.b_paged_v_stage, [5]u32{ S, tail_before, all_cols, raw_k_off, 1 }, e.rope_theta }, .{ 18, S, 1 }, .{ 256, 1, 1 });
 
                 // Seal newly completed 16-token blocks and save leftover tail back to per-layer buffer.
                 if (seal_n > 0) {
+                    // End concurrent encoder and seal on a serial encoder so indirect chunk pointer
+                    // writes are fully visible before subsequent SDPA reads on Metal 4 / M6.
+                    mtl.dmlx_mtl_enc_end(enc);
+                    shim.release(&enc);
+                    enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                    ec.reset();
                     pkv.encodeSealLayer(enc.?, &ec, &e.paged_psos, fi, e.b_paged_k_stage, e.b_paged_v_stage, old_kv >> 4, seal_n, true, false, Q4_MAX_PREFILL + 16, 0);
-                    mtl.dmlx_mtl_enc_barrier(enc);
+                    mtl.dmlx_mtl_enc_end(enc);
+                    shim.release(&enc);
+                    enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                    ec.reset();
                 }
                 if (new_tail > 0) {
                     encodeQ4PagedTailCopy(e, enc.?, &ec, e.b_paged_k_stage, e.b_paged_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 0);
-                    encodeQ4PagedTailCopy(e, enc.?, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 64);
+                    encodeQ4PagedTailCopy(e, enc.?, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, rot_row0);
                     mtl.dmlx_mtl_enc_barrier(enc);
                 }
 
@@ -4720,7 +4742,7 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
 
     const cb2 = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
     defer mtl.dmlx_mtl_release(cb2);
-    const enc2 = mtl.dmlx_mtl_enc_compute(cb2, 1) orelse return error.MetalAlloc;
+    const enc2 = mtl.dmlx_mtl_enc_compute(cb2, 0) orelse return error.MetalAlloc;
     defer mtl.dmlx_mtl_release(enc2);
     var ec2 = shim.EncoderCache{};
 
@@ -4730,7 +4752,6 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     ec2.setBuf(enc2, b_sup, 0, 1);
     ec2.setBytes(enc2, &sup_p, @sizeOf(@TypeOf(sup_p)), 2);
     mtl.dmlx_mtl_enc_dispatch_tg(enc2, n_supers, 1, 1, 128, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc2);
 
     ec2.setPso(enc2, p_sscore);
     ec2.setBuf(enc2, b_q, 0, 0);
@@ -4739,7 +4760,6 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     ec2.setBytes(enc2, &n_supers, @sizeOf(u32), 3);
     ec2.setBytes(enc2, &S_one, @sizeOf(u32), 4);
     mtl.dmlx_mtl_enc_dispatch_tg(enc2, (n_supers + 7) / 8, 1, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc2);
 
     ec2.setPso(enc2, p_topk);
     ec2.setBuf(enc2, b_scores, 0, 0);
@@ -4747,9 +4767,8 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     ec2.setBytes(enc2, &n_supers, @sizeOf(u32), 2);
     ec2.setBytes(enc2, &m_sup, @sizeOf(u32), 3);
     mtl.dmlx_mtl_enc_dispatch_tg(enc2, 1, 1, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc2);
 
-    const cp = [3]u32{ n_total_blks, m_sup, S_one };
+    const cp = [4]u32{ n_total_blks, m_sup, S_one, n_supers };
     ec2.setPso(enc2, p_cscore);
     ec2.setBuf(enc2, b_q, 0, 0);
     ec2.setBuf(enc2, b_blks, 0, 1);
@@ -4757,7 +4776,6 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     ec2.setBuf(enc2, b_scores, 0, 3);
     ec2.setBytes(enc2, &cp, @sizeOf(@TypeOf(cp)), 4);
     mtl.dmlx_mtl_enc_dispatch_tg(enc2, (n_cand + 7) / 8, 1, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc2);
 
     ec2.setPso(enc2, p_topk);
     ec2.setBuf(enc2, b_scores, 0, 0);
@@ -4765,9 +4783,8 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     ec2.setBytes(enc2, &n_cand, @sizeOf(u32), 2);
     ec2.setBytes(enc2, &btopk, @sizeOf(u32), 3);
     mtl.dmlx_mtl_enc_dispatch_tg(enc2, 1, 1, 1, 256, 1, 1);
-    mtl.dmlx_mtl_enc_barrier(enc2);
 
-    const rp = [3]u32{ m_sup, btopk, S_one };
+    const rp = [4]u32{ m_sup, btopk, S_one, n_supers };
     ec2.setPso(enc2, p_remap);
     ec2.setBuf(enc2, b_top_sup, 0, 0);
     ec2.setBuf(enc2, b_top_blk, 0, 1);

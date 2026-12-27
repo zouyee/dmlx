@@ -2645,10 +2645,10 @@ fn dspineDraftImpl(
     const ns: u32 = @as(u32, @intCast(@max(Pm1, 0))) * S;
     if (ns > 0) {
         ce.barrier();
-        const gp = [3]u32{ C, K, S };
+        const gp = [4]u32{ C, K, S, @intCast(e.vocab) };
         const tgp = [2]u32{ R, S };
         const tnp = [3]u32{ H, S, eps_bits };
-        const tsp = [4]u32{ H, K, S, vc.f32Bits(e.softcap) };
+        const tsp = [5]u32{ H, K, S, vc.f32Bits(e.softcap), @intCast(e.vocab) };
         const off_te_b: usize = @as(usize, ns) * @as(usize, C) * 2;
         const off_ttsv_b: usize = @as(usize, ns) * (2 * @as(usize, R)) * 2;
         const off_tmsg_b: usize = @as(usize, ns) * @as(usize, R) * 2;

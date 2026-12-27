@@ -195,12 +195,24 @@ pub fn loadLinearFromStore(
     scratch_alloc: std.mem.Allocator,
 ) !NativeLinear {
     const spec = try store.describeLinear(base_or_weight);
+    return loadLinearFromSpec(rt, store, pool, &spec, prefer_q4, register_residency, scratch_alloc);
+}
+
+pub fn loadLinearFromSpec(
+    rt: *MetalRuntime,
+    store: *const TensorStore,
+    pool: ?*sf.FdPool,
+    spec: *const LinearSpec,
+    prefer_q4: bool,
+    register_residency: bool,
+    scratch_alloc: std.mem.Allocator,
+) !NativeLinear {
     const use_q4 = (spec.cols % 64 == 0) and (prefer_q4 or switch (spec.scheme) {
         .dense_f32, .dense_bf16, .dense_f16 => false,
         else => true,
     });
     if (use_q4) {
-        const q4 = try loadQ4FromSpec(rt, store, pool, &spec, register_residency, scratch_alloc);
+        const q4 = try loadQ4FromSpec(rt, store, pool, spec, register_residency, scratch_alloc);
         return .{
             .kind = .q4_g64,
             .q4 = q4,
@@ -220,7 +232,7 @@ pub fn loadLinearFromStore(
         out.kind = .f32;
         out.dense = try rt.allocBuf(spec.rows * spec.cols * @sizeOf(f32), register_residency);
         const dst = out.dense.asSlice(f32)[0 .. spec.rows * spec.cols];
-        try DequantPolicy.dequantRowsF32(store, pool, &spec, 0, spec.rows, dst, scratch_alloc);
+        try DequantPolicy.dequantRowsF32(store, pool, spec, 0, spec.rows, dst, scratch_alloc);
         return out;
     }
 
@@ -232,7 +244,7 @@ pub fn loadLinearFromStore(
     }
     const tmp = try scratch_alloc.alloc(f32, spec.rows * spec.cols);
     defer scratch_alloc.free(tmp);
-    try DequantPolicy.dequantRowsF32(store, pool, &spec, 0, spec.rows, tmp, scratch_alloc);
+    try DequantPolicy.dequantRowsF32(store, pool, spec, 0, spec.rows, tmp, scratch_alloc);
     for (tmp, dst_bf16) |v, *d| d.* = sf.f32ToBf16(v);
     return out;
 }
@@ -626,7 +638,9 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     defer _ = std.c.close(fd);
     var st: std.c.Stat = undefined;
     if (std.c.fstat(fd, &st) != 0 or st.size < 0) return error.StatFailed;
-    const buf = try allocator.alloc(u8, @intCast(st.size));
+    const file_size = std.math.cast(usize, st.size) orelse return error.FileTooLarge;
+    if (file_size > 256 * 1024 * 1024) return error.FileTooLarge;
+    const buf = try allocator.alloc(u8, file_size);
     errdefer allocator.free(buf);
     sf.preadFullFd(fd, buf, 0) catch return error.ReadFailed;
     return buf;
@@ -797,16 +811,38 @@ pub fn loadRawQ4(
     k: i32,
     n: i32,
 ) !Q4Type {
+    if (k <= 0 or n <= 0 or @rem(k, 64) != 0) return error.InvalidWeightShape;
     var b: [320]u8 = undefined;
+    const w_name = try std.fmt.bufPrint(&b, "{s}.weight", .{stem});
+    const w_info = idx.get(w_name) orelse return error.MissingTensor;
+    if (w_info.dtype != .U32) return error.UnsupportedQuantization;
+    if (w_info.shape.len != 2 and w_info.shape.len != 3) return error.WeightShapeMismatch;
+    const ku: u64 = @intCast(k);
+    const nu: u64 = @intCast(n);
+    const outer: u64 = if (w_info.shape.len == 3) w_info.shape[0] else 1;
+    const rows = w_info.shape[w_info.shape.len - 2];
+    const cols_packed = w_info.shape[w_info.shape.len - 1];
+    if (outer == 0 or rows != nu or cols_packed != ku / 8) return error.WeightShapeMismatch;
+    const outer_rows = std.math.mul(u64, outer, nu) catch return error.WeightShapeMismatch;
+    const exp_w = std.math.mul(u64, std.math.mul(u64, outer_rows, ku / 8) catch return error.WeightShapeMismatch, @sizeOf(u32)) catch return error.WeightShapeMismatch;
+    const exp_sb = std.math.mul(u64, std.math.mul(u64, outer_rows, ku / 64) catch return error.WeightShapeMismatch, @sizeOf(u16)) catch return error.WeightShapeMismatch;
+    if (w_info.data_len != exp_w) return error.WeightShapeMismatch;
+
     var q: Q4Type = .{ .k = k, .n = n };
     errdefer {
         rt.freeBuf(&q.w);
         rt.freeBuf(&q.scales);
         rt.freeBuf(&q.biases);
     }
-    q.w = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.weight", .{stem}));
-    q.scales = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.scales", .{stem}));
-    q.biases = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.biases", .{stem}));
+    q.w = try loadRawBuf(rt, idx, pool, w_name);
+    const s_name = try std.fmt.bufPrint(&b, "{s}.scales", .{stem});
+    const s_info = idx.get(s_name) orelse return error.MissingTensor;
+    if (s_info.data_len != exp_sb) return error.WeightShapeMismatch;
+    q.scales = try loadRawBuf(rt, idx, pool, s_name);
+    const b_name = try std.fmt.bufPrint(&b, "{s}.biases", .{stem});
+    const b_info = idx.get(b_name) orelse return error.MissingTensor;
+    if (b_info.data_len != exp_sb) return error.WeightShapeMismatch;
+    q.biases = try loadRawBuf(rt, idx, pool, b_name);
     return q;
 }
 
@@ -942,21 +978,46 @@ pub fn loadRawLinearAny(
         lin.w = try loadRawBuf(rt, idx, pool, w_name);
 
         const s_name = try std.fmt.bufPrint(&sb, "{s}.scales", .{prefix});
-        if (idx.get(s_name) != null) {
+        if (idx.get(s_name)) |s_info| {
+            if (w_info.dtype != .U32 or k <= 0 or n <= 0 or gs <= 0 or @rem(k, gs) != 0) return error.UnsupportedQuantization;
+            const exp_sb = (@as(u64, @intCast(n)) * @as(u64, @intCast(@divExact(k, gs)))) * @sizeOf(u16);
+            if (s_info.data_len != exp_sb) return error.WeightShapeMismatch;
             lin.scales = try loadRawBuf(rt, idx, pool, s_name);
             const b_name = try std.fmt.bufPrint(&bb, "{s}.biases", .{prefix});
-            if (idx.get(b_name) != null) {
+            if (idx.get(b_name)) |b_info| {
+                if (b_info.data_len != exp_sb) return error.WeightShapeMismatch;
                 lin.biases = try loadRawBuf(rt, idx, pool, b_name);
             } else {
                 lin.biases = try rt.allocBuf(lin.scales.nbytes(), true);
+                @memset(@as([*]u8, @ptrCast(lin.biases.ptr().?))[0..lin.biases.nbytes()], 0);
             }
             const expected_q3_bytes: usize = if (detect_q3 and (@as(usize, @intCast(k)) & 31) == 0)
                 @as(usize, @intCast(n)) * ((@as(usize, @intCast(k)) >> 5) * 3) * @sizeOf(u32)
             else
                 0;
-            lin.weight_kind = if (expected_q3_bytes > 0 and w_info.data_len == expected_q3_bytes) 3 else 1;
+            const expected_q4_bytes: usize = if ((@as(usize, @intCast(k)) & 7) == 0)
+                @as(usize, @intCast(n)) * (@as(usize, @intCast(k)) >> 3) * @sizeOf(u32)
+            else
+                0;
+            if (expected_q3_bytes > 0 and w_info.data_len == expected_q3_bytes) {
+                lin.weight_kind = 3;
+            } else if (expected_q4_bytes > 0 and w_info.data_len == expected_q4_bytes) {
+                lin.weight_kind = 1;
+            } else {
+                return error.UnsupportedQuantization;
+            }
         } else {
-            lin.weight_kind = if (w_info.dtype == .F32) 0 else 2;
+            if (k <= 0 or n <= 0) return error.InvalidWeightShape;
+            const exp_elems: u64 = @as(u64, @intCast(n)) * @as(u64, @intCast(k));
+            if (w_info.dtype == .F32) {
+                if (w_info.data_len != exp_elems * @sizeOf(f32)) return error.WeightShapeMismatch;
+                lin.weight_kind = 0;
+            } else if (w_info.dtype == .BF16) {
+                if (w_info.data_len != exp_elems * @sizeOf(u16)) return error.WeightShapeMismatch;
+                lin.weight_kind = 2;
+            } else {
+                return error.UnsupportedDType;
+            }
         }
         return lin;
     }
@@ -1005,25 +1066,32 @@ pub fn loadEmbedBf16(
     const w_info = idx.get(w_name) orelse return error.MissingTensor;
     var s_buf: [256]u8 = undefined;
     const s_name = try std.fmt.bufPrint(&s_buf, "{s}.scales", .{stem});
-    if (idx.get(s_name) == null) return loadRawBuf(rt, idx, pool, w_name);
+    const v_u: usize = @intCast(vocab);
+    const h_u: usize = @intCast(hidden);
+    if (idx.get(s_name) == null) {
+        if (w_info.dtype != .BF16 or w_info.data_len != @as(u64, v_u) * @as(u64, h_u) * @sizeOf(u16)) return error.WeightShapeMismatch;
+        return loadRawBuf(rt, idx, pool, w_name);
+    }
 
     var b_buf: [256]u8 = undefined;
     const b_name = try std.fmt.bufPrint(&b_buf, "{s}.biases", .{stem});
     const s_info = idx.get(s_name).?;
     const b_info = idx.get(b_name) orelse return error.MissingTensor;
+    if ((h_u % 64) != 0 or w_info.dtype != .U32) return error.UnsupportedQuantization;
+    const exp_w = @as(u64, v_u) * @as(u64, h_u / 8) * @sizeOf(u32);
+    const exp_sb = @as(u64, v_u) * @as(u64, h_u / 64) * @sizeOf(u16);
+    if (w_info.data_len != exp_w or s_info.data_len != exp_sb or b_info.data_len != exp_sb) return error.WeightShapeMismatch;
 
-    const w_raw = try alloc.alloc(u8, @intCast(w_info.data_len));
+    const w_raw = try alloc.alignedAlloc(u8, .@"4", @intCast(w_info.data_len));
     defer alloc.free(w_raw);
-    const s_raw = try alloc.alloc(u8, @intCast(s_info.data_len));
+    const s_raw = try alloc.alignedAlloc(u8, .@"2", @intCast(s_info.data_len));
     defer alloc.free(s_raw);
-    const b_raw = try alloc.alloc(u8, @intCast(b_info.data_len));
+    const b_raw = try alloc.alignedAlloc(u8, .@"2", @intCast(b_info.data_len));
     defer alloc.free(b_raw);
     try idx.preadInto(pool, w_name, w_raw);
     try idx.preadInto(pool, s_name, s_raw);
     try idx.preadInto(pool, b_name, b_raw);
 
-    const v_u: usize = @intCast(vocab);
-    const h_u: usize = @intCast(hidden);
     var out = try rt.allocBuf(v_u * h_u * @sizeOf(u16), false);
     errdefer rt.freeBuf(&out);
 

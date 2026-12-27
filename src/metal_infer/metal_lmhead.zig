@@ -227,10 +227,10 @@ pub export fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) callconv(.
         .{ .field = "p_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
     };
     const psos_ok = vc.loadPsoTable(raw_dev, lib, h, &psos, "metal_lmhead");
-    h.buf_dummy_rej = shim.allocBuf(raw_dev, @sizeOf(draft_tree.DmlxRejectRow), false);
+    h.buf_dummy_rej = shim.allocBuf(raw_dev, 16 * @sizeOf(draft_tree.DmlxRejectRow), false);
     if (h.buf_dummy_rej) |b| {
         if (shim.c_api.dmlx_mtl_buf_contents(b)) |p| {
-            @memset(@as([*]u8, @ptrCast(p))[0..@sizeOf(draft_tree.DmlxRejectRow)], 0);
+            @memset(@as([*]u8, @ptrCast(p))[0 .. 16 * @sizeOf(draft_tree.DmlxRejectRow)], 0);
         }
     }
 
@@ -422,11 +422,17 @@ pub export fn dmlx_lmhead_encode_sample_q4_g64(
     shim.dispatch(enc, &d0);
 
     const meta = [3]u32{ n_shards, max_k, max_k };
+    var safe_rp: [16]DmlxRowSampleParams = undefined;
+    @memcpy(safe_rp[0..lu], row_params[0..lu]);
+    const use_reject = any_reject and reject_rows != null;
+    if (!use_reject) {
+        for (0..lu) |r| safe_rp[r].reject_active = 0;
+    }
     shim.c_api.dmlx_mtl_enc_set_pso(enc, h.p_sample_reduce_batch);
     shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pv, 0, 0);
     shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pi, 0, 1);
-    shim.c_api.dmlx_mtl_enc_set_bytes(enc, row_params, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
-    if (any_reject and reject_rows != null) {
+    shim.c_api.dmlx_mtl_enc_set_bytes(enc, &safe_rp, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
+    if (use_reject) {
         shim.c_api.dmlx_mtl_enc_set_bytes(enc, reject_rows, @as(usize, lu) * @sizeOf(draft_tree.DmlxRejectRow), 3);
     } else {
         shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_dummy_rej, 0, 3);

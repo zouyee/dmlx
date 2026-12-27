@@ -136,6 +136,8 @@ const DmlxPrefillGemmImpl = struct {
     pso_gather_q4_g64_mpp: ?*anyopaque = null,
     pso_gather_gated_q4_g64_mpp: ?*anyopaque = null,
 
+    has_nax: bool = false,
+
     // Fixed-size 4-slot ring (2 MiB/slot covers 100% of base_tgs<=96 Split-K shapes).
     // Buffers are allocated at most once per slot and never reallocated/freed mid-CB
     // so commandBufferWithUnretainedReferences can never hit a use-after-free page fault.
@@ -273,7 +275,8 @@ fn createGemmImpl(
         _ = vc.loadPsoTable(raw_dev, lib, g, &gs_psos, "metal_prefill_gemm");
     }
 
-    if (runtime_config.metalMppEnabled() and shim.supportsMetal4()) {
+    g.has_nax = shim.supportsNax(raw_dev);
+    if (runtime_config.metalMppEnabled() and shim.supportsMetal4Dev(raw_dev)) {
         if (shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_prefill_gemm_mpp(), false, true, 4, 0, "metal_prefill_gemm_mpp")) |mpp_lib| {
             defer shim.c_api.dmlx_mtl_release(mpp_lib);
             const mtag = "metal_prefill_gemm_mpp";
@@ -426,10 +429,11 @@ fn encodeGatedMlpQ4G64(
     const g: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
     const f16_in = input_is_f16 != 0;
 
-    // Metal 4 MPP fused SwiGLU / GeGLU for M > 96 (and medium prefill M >= 33 with K <= 4096).
+    // Metal 4 MPP fused SwiGLU / GeGLU for M > 96, medium prefill M >= 33 with K <= 4096,
+    // and unrestricted K on M5/M6 NAX devices.
     const max_i32: u64 = @intCast(std.math.maxInt(i32));
     const mpp_idx_ok = (@as(u64, M) * @as(u64, K) <= max_i32);
-    if ((M > 96 or (M >= 33 and K <= 4096)) and sg1MppEnabled() and mpp_idx_ok) {
+    if ((M > 96 or (M >= 33 and (K <= 4096 or g.has_nax))) and sg1MppEnabled() and mpp_idx_ok) {
         const mpp_pso = if (is_geglu)
             (if (f16_in) g.pso_geglu_q4_g64_sg4_mpp_f16 else g.pso_geglu_q4_g64_sg4_mpp_bf16)
         else
@@ -552,7 +556,10 @@ pub export fn dmlx_prefill_gemm_has_mpp_q4(g_opt: ?*const c_api.DmlxPrefillGemm)
     const raw = g_opt orelse return 0;
     if (!sg1MppEnabled()) return 0;
     const g: *const DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
-    return if (g.pso_q4_g64_bf16_mpp_m48 != null and g.pso_q4_g64_f16_mpp_m48 != null) 1 else 0;
+    const core_ok = g.pso_q4_g64_bf16_mpp_m48 != null and g.pso_q4_g64_f16_mpp_m48 != null;
+    const gated_ok = g.pso_swiglu_q4_g64_sg4_mpp_f16 != null and g.pso_swiglu_q4_g64_sg4_mpp_bf16 != null and
+        g.pso_geglu_q4_g64_sg4_mpp_f16 != null and g.pso_geglu_q4_g64_sg4_mpp_bf16 != null;
+    return if (core_ok and gated_ok) 1 else 0;
 }
 
 pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
@@ -579,11 +586,68 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
     out_is_f32: i32,
 ) callconv(.c) c_int {
     const raw = g_opt orelse return -1;
+    const enc = mtl_compute_enc orelse return -1;
+    if (x_buf == null or w_buf == null or s_buf == null or b_buf == null or y_buf == null) return -1;
+    if (M == 0 or N == 0 or K == 0 or (K & 63) != 0) return -2;
+    if (w_k_stride != 0 and (w_k_stride < K or (w_k_stride & 63) != 0)) return -2;
     const g: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
     const eff_stride: u32 = if (y_stride != 0) y_stride else N;
     const eff_wk: u32 = if (w_k_stride != 0) w_k_stride else K;
     const f16_in = input_is_f16 != 0;
     const use_wk6 = (K % 768 == 0) and (K % 1024 != 0);
+
+    // Metal 4 MPP Split-K (SK in {2, 4}) for K > 4096 when base TG grid under-utilizes GPU cores.
+    if (M >= 17 and M <= 96 and K > 4096 and (K & 127) == 0 and sg1MppEnabled() and g.pso_splitk_reduce != null) {
+        const splitk_pso = if (f16_in) g.pso_q4_g64_mpp_splitk_f16 else g.pso_q4_g64_mpp_splitk_bf16;
+        const max_i32_sk: u64 = @intCast(std.math.maxInt(i32));
+        const base_tgs: u64 = ((@as(u64, N) + 63) / 64) * ((@as(u64, M) + 31) / 32);
+        const sk: u32 = if (base_tgs <= 40) 4 else if (base_tgs <= 96) 2 else 0;
+        const need_bytes: u64 = @as(u64, sk) * @as(u64, M) * @as(u64, N) * @sizeOf(f32);
+        if (splitk_pso != null and sk >= 2 and need_bytes <= DmlxPrefillGemmImpl.SPLITK_SLOT_BYTES and
+            (@as(u64, M) * @as(u64, K) <= max_i32_sk) and (@as(u64, M) * @as(u64, eff_stride) <= max_i32_sk))
+        {
+            if (g.ensureSplitKBuf(@intCast(need_bytes))) |part_buf| {
+                const pad_m: usize = ((@as(usize, M) + 31) / 32) * 32;
+                const x_pad_flag: u32 = if (shim.c_api.dmlx_mtl_buf_length(x_buf) >= x_off + pad_m * @as(usize, K) * 2) 2 else 0;
+                const sk_prm = DmlxSplitKParams{
+                    .M = M,
+                    .N = N,
+                    .K = K,
+                    .split_k = sk,
+                    .out_is_f32 = (if (out_is_f32 != 0) @as(u32, 1) else 0) | x_pad_flag,
+                    .y_stride = eff_stride,
+                    .w_row_off = w_row_off,
+                    .y_col_off = y_col_off,
+                    .w_k_stride = w_k_stride,
+                };
+                var dispatches: [2]shim.Dispatch = undefined;
+                dispatches[0] = .{
+                    .pso = splitk_pso,
+                    .grid = .{ (N + 63) / 64, (M + 31) / 32, sk },
+                    .tg = .{ 128, 1, 1 },
+                    .barrier_after = 1,
+                };
+                dispatches[0].setBuf(0, x_buf, x_off);
+                dispatches[0].setBuf(1, w_buf, w_off);
+                dispatches[0].setBuf(2, s_buf, s_off);
+                dispatches[0].setBuf(3, b_buf, b_off);
+                dispatches[0].setBuf(4, part_buf, 0);
+                dispatches[0].setBytes(5, &sk_prm);
+
+                dispatches[1] = .{
+                    .pso = g.pso_splitk_reduce,
+                    .grid = .{ N, M, 1 },
+                    .tg = .{ @min(@as(u32, 32), N), @min(@as(u32, 8), M), 1 },
+                    .use_threads = 1,
+                };
+                dispatches[1].setBuf(0, part_buf, 0);
+                dispatches[1].setBuf(1, y_buf, y_off);
+                dispatches[1].setBytes(2, &sk_prm);
+                shim.dispatchBatch(enc, &dispatches);
+                return 0;
+            }
+        }
+    }
 
     const TilePlan = struct {
         pso: ?*anyopaque = null,
@@ -621,60 +685,8 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
             plan.bm = 8;
             plan.bn = if (use_u4) 16 else 32;
         }
-    } else if (M <= 16 or (f16_in and M <= 96 and K > 4096 and (K & 127) == 0)) {
-        // Metal 4 MPP Split-K (SK in {2, 4}) for K > 4096 when base TG grid under-utilizes GPU cores.
-        if (M >= 17 and M <= 96 and K > 4096 and sg1MppEnabled() and g.pso_splitk_reduce != null) {
-            const splitk_pso = if (f16_in) g.pso_q4_g64_mpp_splitk_f16 else g.pso_q4_g64_mpp_splitk_bf16;
-            const max_i32_sk: u64 = @intCast(std.math.maxInt(i32));
-            const base_tgs: u64 = ((@as(u64, N) + 63) / 64) * ((@as(u64, M) + 31) / 32);
-            const sk: u32 = if (base_tgs <= 40) 4 else if (base_tgs <= 96) 2 else 0;
-            const need_bytes: u64 = @as(u64, sk) * @as(u64, M) * @as(u64, N) * @sizeOf(f32);
-            if (splitk_pso != null and sk >= 2 and need_bytes <= DmlxPrefillGemmImpl.SPLITK_SLOT_BYTES and
-                (@as(u64, M) * @as(u64, K) <= max_i32_sk) and (@as(u64, M) * @as(u64, eff_stride) <= max_i32_sk))
-            {
-                if (g.ensureSplitKBuf(@intCast(need_bytes))) |part_buf| {
-                    const pad_m: usize = ((@as(usize, M) + 31) / 32) * 32;
-                    const x_pad_flag: u32 = if (shim.c_api.dmlx_mtl_buf_length(x_buf) >= x_off + pad_m * @as(usize, K) * 2) 2 else 0;
-                    const sk_prm = DmlxSplitKParams{
-                        .M = M,
-                        .N = N,
-                        .K = K,
-                        .split_k = sk,
-                        .out_is_f32 = (if (out_is_f32 != 0) @as(u32, 1) else 0) | x_pad_flag,
-                        .y_stride = eff_stride,
-                        .w_row_off = w_row_off,
-                        .y_col_off = y_col_off,
-                        .w_k_stride = w_k_stride,
-                    };
-                    var dispatches: [2]shim.Dispatch = undefined;
-                    dispatches[0] = .{
-                        .pso = splitk_pso,
-                        .grid = .{ (N + 63) / 64, (M + 31) / 32, sk },
-                        .tg = .{ 128, 1, 1 },
-                        .barrier_after = 1,
-                    };
-                    dispatches[0].setBuf(0, x_buf, x_off);
-                    dispatches[0].setBuf(1, w_buf, w_off);
-                    dispatches[0].setBuf(2, s_buf, s_off);
-                    dispatches[0].setBuf(3, b_buf, b_off);
-                    dispatches[0].setBuf(4, part_buf, 0);
-                    dispatches[0].setBytes(5, &sk_prm);
-
-                    dispatches[1] = .{
-                        .pso = g.pso_splitk_reduce,
-                        .grid = .{ N, M, 1 },
-                        .tg = .{ @min(@as(u32, 32), N), @min(@as(u32, 8), M), 1 },
-                        .use_threads = 1,
-                    };
-                    dispatches[1].setBuf(0, part_buf, 0);
-                    dispatches[1].setBuf(1, y_buf, y_off);
-                    dispatches[1].setBytes(2, &sk_prm);
-                    shim.dispatchBatch(mtl_compute_enc.?, &dispatches);
-                    return 0;
-                }
-            }
-        }
-        if (M <= 16 and N >= 2048 and K <= 4096 and sg1MppEnabled()) {
+    } else if (M <= 16 or (!g.has_nax and f16_in and M <= 96 and K > 4096 and (K & 127) == 0)) {
+        if (M <= 16 and N >= 2048 and (K <= 4096 or g.has_nax) and sg1MppEnabled()) {
             if (if (f16_in) g.pso_q4_g64_f16_mpp_m16 else g.pso_q4_g64_bf16_mpp_m16) |mpp_pso| {
                 plan.pso = mpp_pso;
                 plan.tg = 64;
@@ -1940,6 +1952,10 @@ test "PrefillGemm I3 Metal 4 MPP Split-K (K > 4096) matches CPU FP32 reference" 
     defer rt.deinit();
     var gemm = try PrefillGemm.init(&rt);
     defer gemm.deinit();
+
+    if (runtime_config.metalMppEnabled() and shim.supportsMetal4Dev(rt_mod.c_api.dmlx_rt_device(rt.handle))) {
+        try std.testing.expectEqual(@as(c_int, 1), dmlx_prefill_gemm_has_mpp_q4(gemm.handle));
+    }
 
     const m: u32 = 32;
     const n: u32 = 130;

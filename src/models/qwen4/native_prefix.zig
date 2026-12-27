@@ -18,6 +18,7 @@ const ds2_mod = @import("native_dspine2.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
+const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const shim = @import("../../metal_infer/metal_shim.zig");
 
@@ -214,7 +215,7 @@ pub const NativePrefixStore = struct {
                 const tk: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_k.?).?);
                 const tv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
                 const tbytes = tail_len * row_bytes;
-                const rot_off = 64 * row_bytes;
+                const rot_off = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * row_bytes;
                 try w.writeBytes(tk[0..tbytes]);
                 try w.writeBytes(tv[0..tbytes]);
                 try w.writeBytes(tk[rot_off .. rot_off + tbytes]);
@@ -284,6 +285,23 @@ pub const NativePrefixStore = struct {
         const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return null;
         var loaded = (try pkv.restoreFromL2Prefix(l2, m.key_hash, true)) orelse return null;
         defer loaded.deinit(self.allocator);
+        if (loaded.tokens.len != m.matched_tokens or !std.mem.eql(u32, prompt[0..loaded.tokens.len], loaded.tokens)) {
+            pkv.reset();
+            return null;
+        }
+        errdefer {
+            pkv.reset();
+            states.resetAsync() catch |err| {
+                std.log.warn("[qwen4_native] L2 rollback state reset failed: {}", .{err});
+            };
+            states.rt.waitPendingClears();
+            for (0..states.full.len) |fi| {
+                qsa_pending_len[fi] = 0;
+                qsa_n_complete[fi] = 0;
+                @memset(std.mem.asBytes(&qsa_pending[fi]), 0);
+                qwen4_nv.qwen4_native_qsa_restore_state(eng, fi, &qsa_pending[fi], 0);
+            }
+        }
         states.freeFullSlabs();
 
         var r = l2_codec.BlobReader{ .data = loaded.extra_blob };
@@ -309,31 +327,31 @@ pub const NativePrefixStore = struct {
         states.ple.history = try r.readPod(ple_mod.PleHistory);
         const ple_conv = try r.readLenSlice();
         if (states.ple.conv_state.ptr()) |p| {
-            if (ple_conv.len > states.ple.conv_state.nbytes()) return error.CorruptL2Prefix;
+            if (ple_conv.len != states.ple.conv_state.nbytes()) return error.CorruptL2Prefix;
             @memcpy(@as([*]u8, @ptrCast(p))[0..ple_conv.len], ple_conv);
-        }
+        } else if (ple_conv.len != 0) return error.CorruptL2Prefix;
 
         const n_gdn = try r.readPod(u32);
         if (n_gdn != states.gdn.len) return error.CorruptL2Prefix;
         for (0..states.gdn.len) |gi| {
             const gc = try r.readLenSlice();
             if (states.gdn[gi].conv_state.ptr()) |p| {
-                if (gc.len > states.gdn[gi].conv_state.nbytes()) return error.CorruptL2Prefix;
+                if (gc.len != states.gdn[gi].conv_state.nbytes()) return error.CorruptL2Prefix;
                 @memcpy(@as([*]u8, @ptrCast(p))[0..gc.len], gc);
-            }
+            } else if (gc.len != 0) return error.CorruptL2Prefix;
             const gs = try r.readLenSlice();
             if (states.gdn[gi].ssm_state.ptr()) |p| {
-                if (gs.len > states.gdn[gi].ssm_state.nbytes()) return error.CorruptL2Prefix;
+                if (gs.len != states.gdn[gi].ssm_state.nbytes()) return error.CorruptL2Prefix;
                 @memcpy(@as([*]u8, @ptrCast(p))[0..gs.len], gs);
-            }
+            } else if (gs.len != 0) return error.CorruptL2Prefix;
         }
 
         const n_full = try r.readPod(u32);
         const tail_len = try r.readPod(u32);
-        if (n_full != states.full.len or tail_len > 64) return error.CorruptL2Prefix;
+        if (n_full != states.full.len or tail_len != (loaded.tokens.len & 15)) return error.CorruptL2Prefix;
         const row_bytes: usize = 2 * 256 * @sizeOf(u16);
         const tbytes: usize = @as(usize, tail_len) * row_bytes;
-        const rot_off: usize = 64 * row_bytes;
+        const rot_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * row_bytes;
         for (0..states.full.len) |fi| {
             const pend_bytes = try r.readBytes(@sizeOf([QSA_COMPRESS][QSA_DIM]f32));
             @memcpy(std.mem.asBytes(&qsa_pending[fi]), pend_bytes);
@@ -366,22 +384,47 @@ pub const NativePrefixStore = struct {
             states.full[fi].state_epoch +%= 1;
         }
 
+        var df2_ring_opt: ?Qwen4NativeDFlash2.RingSnapshot = null;
+        defer if (df2_ring_opt) |*ring| ring.deinit(self.allocator);
         if (r_has_df2) {
-            var ring = try r.readRingSnapshot(self.allocator);
-            defer ring.deinit(self.allocator);
-            if (df2) |d| try d.restoreRing(0, &ring);
-        } else if (df2) |d| {
-            try d.resetSlot(0);
+            df2_ring_opt = try r.readRingSnapshot(self.allocator);
         }
 
+        var ds2_tmp_opt: ?ds2_mod.DSpine2SlotState = null;
         if (r_has_ds2) {
             const ds_bytes = try r.readBytes(@sizeOf(ds2_mod.DSpine2SlotState));
-            if (ds2) |d| {
-                const dst = try d.slotState(0);
-                @memcpy(std.mem.asBytes(dst), ds_bytes);
+            const vp_off = @offsetOf(ds2_mod.DSpine2SlotState, "valid_prev");
+            if (ds_bytes[vp_off] > 1) return error.CorruptL2Prefix;
+            var tmp: ds2_mod.DSpine2SlotState = undefined;
+            @memcpy(std.mem.asBytes(&tmp), ds_bytes);
+            const kv_lim: i32 = @intCast(loaded.tokens.len);
+            for (0..5) |si| {
+                const cnt = tmp.qsa_sel_cnt[si];
+                if (cnt < 0 or cnt > 2048) return error.CorruptL2Prefix;
+                for (0..@intCast(cnt)) |k| {
+                    const sl = tmp.qsa_sel_slots[si][k];
+                    if (sl < 0 or sl >= kv_lim) return error.CorruptL2Prefix;
+                }
             }
-        } else if (ds2) |d| {
-            d.resetSlot(0);
+            ds2_tmp_opt = tmp;
+        }
+
+        if (r.pos != r.data.len) return error.CorruptL2Prefix;
+
+        if (df2) |d| {
+            if (df2_ring_opt) |*ring| {
+                try d.restoreRing(0, ring);
+            } else {
+                try d.resetSlot(0);
+            }
+        }
+        if (ds2) |d| {
+            if (ds2_tmp_opt) |tmp| {
+                const dst = try d.slotState(0);
+                dst.* = tmp;
+            } else {
+                d.resetSlot(0);
+            }
         }
 
         return hit;

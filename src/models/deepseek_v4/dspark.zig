@@ -255,7 +255,12 @@ pub const DSparkEngine = struct {
                 const fd = std.c.open(pz.ptr, .{ .ACCMODE = .RDONLY });
                 if (fd < 0) continue;
                 var st: std.c.Stat = undefined;
-                if (std.c.fstat(fd, &st) != 0 or st.size < @as(i64, @intCast(self.expert_mmap_size))) {
+                if (std.c.fstat(fd, &st) != 0) {
+                    std.log.warn("DSpark: fstat failed for {s}", .{pz});
+                    _ = std.c.close(fd);
+                    continue;
+                }
+                if (st.size < @as(i64, @intCast(self.expert_mmap_size))) {
                     std.log.warn("DSpark: ignoring truncated {s} (size={d}, need>={d})", .{ pz, st.size, self.expert_mmap_size });
                     _ = std.c.close(fd);
                     continue;

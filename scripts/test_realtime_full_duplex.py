@@ -470,7 +470,7 @@ def run_suite(port: int) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "dmlx"))
-    ap.add_argument("--model", default="/Users/zouyee/models/Qwen3-Omni-30B-A3B-Instruct-4bit")
+    ap.add_argument("--model", default=os.path.expanduser("~/models/Qwen3-Omni-30B-A3B-Instruct-4bit"))
     ap.add_argument("--port", type=int, default=18098)
     args = ap.parse_args()
 

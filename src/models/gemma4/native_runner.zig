@@ -121,7 +121,7 @@ const Gemma4Traits = struct {
 
     pub fn estimateKvSnapshotBytes(cfg: *const Gemma4Config, full_attn_kv_bits: u8, n_tokens: usize) usize {
         const text = &cfg.text;
-        const sl_rows: usize = @min(n_tokens, text.sliding_window + 1280);
+        const sl_rows: usize = @min(n_tokens, text.sliding_window);
         var total: usize = 0;
         for (0..text.num_hidden_layers) |li| {
             const hd = text.headDimForLayer(li);

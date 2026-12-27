@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const catalog = @import("../../catalog.zig");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
@@ -62,6 +63,13 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
         runner.disableSpeculative();
         return false;
     }
+    if (catalog.loadDrafterPref(allocator, "muse")) |pref| {
+        defer allocator.free(pref);
+        if (std.ascii.eqlIgnoreCase(pref, "none")) {
+            runner.disableSpeculative();
+            return false;
+        }
+    }
     runner.spec.setMaxNodes(@min(depth, 7));
     const dir_opt = spec_common.resolveDrafterDir(
         allocator,
@@ -69,16 +77,20 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
         "muse-glimmer-1.5-30b-dflash2",
         "Muse-Glimmer-1.5-30B-assistant",
     ) catch |err| {
-        std.log.warn("[MuseGlimmer] drafter dir resolution failed ({}); using Dual-SAM only", .{err});
-        return true;
+        std.log.warn("[MuseGlimmer] drafter dir resolution failed ({}); staying in plain decode", .{err});
+        runner.disableSpeculative();
+        return false;
     };
     if (dir_opt) |dir| {
         defer allocator.free(dir);
-        runner.enableDFlash2(dir, depth) catch |err| {
-            std.log.warn("[MuseGlimmer] Zero-MLX native drafter init failed ({}); using Dual-SAM only", .{err});
-        };
+        if (runner.enableDFlash2(dir, depth)) {
+            return true;
+        } else |err| {
+            std.log.warn("[MuseGlimmer] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
+        }
     }
-    return true;
+    runner.disableSpeculative();
+    return false;
 }
 
 const MuseAdapter = native_adapter.NativeModelAdapter(
