@@ -1195,9 +1195,20 @@ kernel void q4_qsa_remap_cand_blocks(
     const uint m_sup = params[0], block_topk = params[1], S = params[2];
     if (s >= S) return;
     for (uint bi = tid; bi < block_topk; bi += 256u) {
-        const uint local_ci = uint(top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi]);
-        const uint sup_id = uint(top_supers[(size_t)s * (size_t)m_sup + (local_ci >> 6u)]);
-        top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi] = int(sup_id * 64u + (local_ci & 63u));
+        const int raw_ci = top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi];
+        if (raw_ci < 0) continue;
+        const uint local_ci = uint(raw_ci);
+        const uint sup_slot = local_ci >> 6u;
+        if (sup_slot >= m_sup) {
+            top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi] = -1;
+            continue;
+        }
+        const int raw_sup = top_supers[(size_t)s * (size_t)m_sup + sup_slot];
+        if (raw_sup < 0) {
+            top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi] = -1;
+            continue;
+        }
+        top_blocks[(size_t)s * (size_t)block_topk + (size_t)bi] = int(uint(raw_sup) * 64u + (local_ci & 63u));
     }
 }
 
@@ -1590,7 +1601,9 @@ static inline void q4_full_tree_sdpa_split_impl(
         const device int* tb = top_blocks + (size_t)s * (size_t)block_topk;
         const uint b_start = (sp * block_topk) >> 3u, b_end = ((sp + 1u) * block_topk) >> 3u;
         for (uint bi = b_start; bi < b_end; ++bi) {
-            q4_split_4tok_bf16_step(q0a, q0b, q1a, q1b, pk_base, k_base, pv_base, v_base, prefix_len, (uint)tb[bi] * 4u, d0,
+            const int blk_id = tb[bi];
+            if (blk_id < 0 || uint(blk_id) >= n_complete) continue;
+            q4_split_4tok_bf16_step(q0a, q0b, q1a, q1b, pk_base, k_base, pv_base, v_base, prefix_len, uint(blk_id) * 4u, d0,
                 m0, l0, m1, l1, acc0a, acc0b, acc1a, acc1b);
         }
     } else {
@@ -1851,6 +1864,7 @@ kernel void dmlx_sample_topk64_s1(
         const uint used = min(sg_tot[0], eq_left);
         eq_written += used;
         eq_left -= used;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -1934,6 +1948,7 @@ inline void q4_sample_topk64_s2_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint used = min(sc.sg_tot[0], eq_left);
         eq_written += used; eq_left -= used;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
         for (uint i = 1u; i < K; ++i) {

@@ -298,7 +298,8 @@ pub export fn dmlx_rt_free_buf(rt_opt: ?*c_api.DmlxMetalRuntime, buf_opt: ?*c_ap
             if (rt.residency_set) |rset| {
                 _ = std.c.pthread_mutex_lock(&rt.mu);
                 mtl.dmlx_mtl_residency_remove(rset, mtl_buf);
-                rt.residency_dirty = true;
+                mtl.dmlx_mtl_residency_commit(rset);
+                rt.residency_dirty = false;
                 _ = std.c.pthread_mutex_unlock(&rt.mu);
             }
         }
@@ -697,4 +698,11 @@ test "MetalRuntime alloc, residency heartbeat, async clear, and accounting" {
 
     rt.residencyPause();
     rt.syncQueue();
+
+    // Freeing a resident buffer must commit its removal before release so
+    // residency_dirty is cleared immediately rather than leaving a dangling ref.
+    var b3 = try rt.allocBuf(4096, true);
+    rt.residencyCommit();
+    rt.freeBuf(&b3);
+    try std.testing.expect(!fromHandle(rt.handle).?.residency_dirty);
 }

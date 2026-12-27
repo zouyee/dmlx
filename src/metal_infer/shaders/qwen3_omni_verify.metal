@@ -249,6 +249,8 @@ kernel void omni_qk_norm_rope_kvwrite_q8(
     constant uint& pos [[buffer(8)]], constant uint& q8_cap [[buffer(9)]],
     constant float& rope_theta [[buffer(10)]], constant float& eps [[buffer(11)]],
     constant int& rope_pos [[buffer(12)]],
+    device bfloat* k_slab [[buffer(13)]], device bfloat* v_slab [[buffer(14)]],
+    constant uint& kv_cap [[buffer(15)]],
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     threadgroup OmniQkTg tg;
@@ -256,9 +258,10 @@ kernel void omni_qk_norm_rope_kvwrite_q8(
     const uint head = is_q ? tgid.x : (tgid.x - 32u);
     const float2 cs = omni_rope_cs(rope_pos, rope_theta, tid3.x);
     const size_t sc_off = (size_t)head * (size_t)q8_cap + (size_t)pos;
-    omni_qk_norm_rope_impl<false, true>(qkv + head * 128u, qkv + 4096u + head * 128u, qkv + 4608u + head * 128u,
-        q_norm, k_norm, q_out, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
-        tg, is_q, head, 0u, sc_off * 128u, sc_off, cs.x, cs.y, eps, tid3.x);
+    const size_t kv_off = ((size_t)head * (size_t)kv_cap + (size_t)pos) * 128u;
+    omni_qk_norm_rope_impl<true, true>(qkv + head * 128u, qkv + 4096u + head * 128u, qkv + 4608u + head * 128u,
+        q_norm, k_norm, q_out, k_slab, v_slab, k_q8, k_sc, v_q8, v_sc,
+        tg, is_q, head, kv_off, sc_off * 128u, sc_off, cs.x, cs.y, eps, tid3.x);
 }
 
 template <bool PER_SEQ_KV>

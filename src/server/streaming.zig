@@ -82,6 +82,7 @@ pub fn handleStreamingCompletion(
         .temperature = temperature,
         .top_k = if (req.top_k) |k| @as(usize, k) else server_config.top_k,
         .top_p = req.top_p orelse server_config.top_p,
+        .repetition_penalty = req.repetition_penalty orelse 1.0,
         .seed = seed,
         .stop_strings = req.stop,
         .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
@@ -119,6 +120,8 @@ pub fn handleStreamingCompletion(
     }
     defer if (structured) |*sp| sp.deinit();
 
+    var stream_finished = false;
+    var early_stopped = false;
     while (true) {
         const event = turn.waitToken() catch {
             turn.abort();
@@ -129,19 +132,24 @@ pub fn handleStreamingCompletion(
             var text: []const u8 = e.token_text;
             if (structured) |*sp| {
                 ka.stop();
-                const early_stop = streamStructuredEvent(allocator, &sse, &chunk_buf, sp, e, completion_id, created, escaped_model.items, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) turn.req_state.finalTokenCount(io) else turn.req_state.token_count, if (e.is_final) turn.req_state.cached_prompt_tokens else 0) catch {
+                const early_stop = streamStructuredEvent(allocator, &sse, &chunk_buf, sp, e, completion_id, created, escaped_model.items, tool_system != null) catch {
                     turn.abort();
                     return;
                 };
                 if (early_stop) {
+                    early_stopped = true;
+                    stream_finished = true;
                     turn.abort();
                     break;
                 }
-                if (e.is_final) break;
+                if (e.is_final) {
+                    stream_finished = true;
+                    break;
+                }
                 continue;
             }
             var think_consume: usize = 0;
-            if (think_filter.in_think or think_filter.strip_next_nl) {
+            if (think_filter.isActive()) {
                 const step = try think_filter.feed(text);
                 think_consume = step.consume_len;
                 if (step.reasoning.len > 0) {
@@ -236,14 +244,7 @@ pub fn handleStreamingCompletion(
                             turn.abort();
                             return;
                         };
-                        if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, turn.req_state.finalTokenCount(io), turn.req_state.cached_prompt_tokens) catch {
-                            turn.abort();
-                            return;
-                        };
-                        sse.sendEvent("[DONE]") catch {
-                            turn.abort();
-                            return;
-                        };
+                        stream_finished = true;
                         break;
                     }
                 } else {
@@ -272,14 +273,7 @@ pub fn handleStreamingCompletion(
                         return;
                     };
                 }
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, turn.req_state.finalTokenCount(io), turn.req_state.cached_prompt_tokens) catch {
-                    turn.abort();
-                    return;
-                };
-                sse.sendEvent("[DONE]") catch {
-                    turn.abort();
-                    return;
-                };
+                stream_finished = true;
                 break;
             }
             ka.stop();
@@ -293,14 +287,7 @@ pub fn handleStreamingCompletion(
             };
 
             if (e.is_final) {
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, turn.req_state.finalTokenCount(io), turn.req_state.cached_prompt_tokens) catch {
-                    turn.abort();
-                    return;
-                };
-                sse.sendEvent("[DONE]") catch {
-                    turn.abort();
-                    return;
-                };
+                stream_finished = true;
                 break;
             }
         } else {
@@ -308,7 +295,25 @@ pub fn handleStreamingCompletion(
         }
     }
 
+    ka.stop();
     turn.waitDoneAndRecordMetrics();
+
+    if (!early_stopped and turn.req_state.completion.hasError(io)) {
+        const err_msg = turn.req_state.completion.getError(io) orelse "Generation failed";
+        if (utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg)) |err_chunk| {
+            defer allocator.free(err_chunk);
+            sse.sendEvent(err_chunk) catch return;
+            sse.sendEvent("[DONE]") catch return;
+        } else |_| {}
+        return;
+    }
+
+    if (stream_finished) {
+        if (include_usage) {
+            sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, turn.req_state.token_count, turn.req_state.cached_prompt_tokens) catch return;
+        }
+        sse.sendEvent("[DONE]") catch return;
+    }
 }
 
 fn sendContentChunk(
@@ -335,10 +340,6 @@ fn streamStructuredEvent(
     created: u64,
     escaped_model: []const u8,
     tool_mode: bool,
-    include_usage: bool,
-    prompt_tokens: usize,
-    completion_tokens: usize,
-    cached_tokens: usize,
 ) !bool {
     const r0 = sp.reasoning().len;
     const c0 = sp.content().len;
@@ -371,8 +372,6 @@ fn streamStructuredEvent(
         if (tool_items.len > 0) try sendContentChunk(sse, chunk_buf, allocator, completion_id, created, escaped_model, tool_items, null);
         try sendContentChunk(sse, chunk_buf, allocator, completion_id, created, escaped_model, "", finish);
     }
-    if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, escaped_model, prompt_tokens, completion_tokens, cached_tokens);
-    try sse.sendEvent("[DONE]");
     return early_stop;
 }
 

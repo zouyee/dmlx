@@ -292,11 +292,13 @@ const AneSplitImpl = struct {
             if (!s.requantLayer(l, 0, cb)) return false;
             if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ane_split_row_scales") != 0) return false;
 
-            const parts = [3]ane_c.DmlxAneSurfaceHandle{ s.sg[0], s.su[0], s.sd[0] };
+            var parts = [3]ane_c.DmlxAneSurfaceHandle{ s.sg[0], s.su[0], s.sd[0] };
             const counts = [3]u32{ s.inter, s.inter, s.hidden };
             var out_off: usize = l * @as(usize, s.scales_per_layer);
             for (0..3) |k| {
-                const src: [*]const u8 = @ptrCast(parts[k].host_ptr orelse return false);
+                const locked = ane_c.dmlx_ane_shim_lock_surface(&parts[k], 1) orelse return false;
+                defer ane_c.dmlx_ane_shim_unlock_surface(&parts[k], 1);
+                const src: [*]const u8 = @ptrCast(locked);
                 const stride: usize = parts[k].stride;
                 for (0..counts[k]) |r| {
                     const row_ptr = src + r * stride;
@@ -1359,6 +1361,13 @@ pub fn runPrefillPipeline(
     const half_rows = [2]i32{ na, nb };
     const half_offs = [2]i32{ 0, na };
     const n_halves: usize = if (two_halves) 2 else 1;
+    var ok = false;
+    defer if (!ok) {
+        // Ensure any GPU signals complete before draining in-flight ANE evaluations so
+        // IOSurfaces are not overwritten by a subsequent prefill.
+        vc.drainQueue(queue);
+        if (fromHandle(ane_inst)) |s| s.gate.drain();
+    };
 
     // Layer 0 warmup: prepare weights once, then run attention + pack + queue per half.
     for (0..n_halves) |h| {
@@ -1412,6 +1421,7 @@ pub fn runPrefillPipeline(
             }
         }
     }
+    ok = true;
     return if (ane_split_failed(ane_inst) != 0) -3 else 0;
 }
 

@@ -179,6 +179,7 @@ const LayerWeights = struct {
     shared_expert_gate: nw.NativeLinear = .{},
     k_slab: DmlxBuf = .{},
     v_slab: DmlxBuf = .{},
+    kv_cap: usize = 0,
     layer_scalar: f32 = 1.0,
 
     fn deinit(self: *LayerWeights, rt: *MetalRuntime) void {
@@ -627,13 +628,13 @@ pub const DmlxGraphEngine = struct {
         self.rt.freeBuf(&self.final_norm);
         self.embed.deinit(self.rt);
         vc.releasePrefixedFields(self, "p_");
-        lmh_mod.dmlx_lmhead_destroy(self.lmhead);
-        pa.dmlx_prefill_attn_destroy(self.attn);
-        pg.dmlx_prefill_gemm_destroy(self.gemm);
     }
 
     pub fn deinit(self: *DmlxGraphEngine) void {
         self.releaseInternalResources();
+        lmh_mod.dmlx_lmhead_destroy(self.lmhead);
+        pa.dmlx_prefill_attn_destroy(self.attn);
+        pg.dmlx_prefill_gemm_destroy(self.gemm);
         self.allocator.free(self.owned_layers_recipe);
         self.allocator.destroy(self);
     }
@@ -774,13 +775,15 @@ pub const DmlxGraphEngine = struct {
         while (new_cap < needed) new_cap = @min(new_cap * 2, self.plan.max_kv_cap);
 
         if (self.kv_len > 0) self.rt.syncQueue();
+        defer self.rt.residencyCommit();
 
         for (self.recipe.layers, 0..) |lr, li| {
+            if (self.layers[li].kv_cap >= new_cap) continue;
             _ = try kv_slab.growStridedKvPair(
                 self.rt,
                 &self.layers[li].k_slab,
                 &self.layers[li].v_slab,
-                self.kv_cap,
+                self.layers[li].kv_cap,
                 self.kv_len,
                 new_cap,
                 lr.n_kv_heads,
@@ -789,9 +792,9 @@ pub const DmlxGraphEngine = struct {
                 1,
                 true,
             );
+            self.layers[li].kv_cap = new_cap;
         }
         self.kv_cap = new_cap;
-        self.rt.residencyCommit();
     }
 
     pub fn forwardStep(

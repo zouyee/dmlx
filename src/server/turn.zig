@@ -74,7 +74,11 @@ pub const EngineTurn = struct {
         }
         errdefer if (self.watch_future) |*f| f.cancel(io);
 
-        _ = state.active_requests.fetchAdd(1, .monotonic);
+        _ = state.active_requests.fetchAdd(1, .acq_rel);
+        if (!state.engine_running.load(.acquire) or engine.isShutdownRequested()) {
+            _ = state.active_requests.fetchSub(1, .acq_rel);
+            return error.ServerShuttingDown;
+        }
         state.request_queue.push(&self.node);
         self.submitted = true;
     }
@@ -105,7 +109,11 @@ pub const EngineTurn = struct {
             self.watch_future = null;
         }
         if (self.submitted) {
-            self.req_state.waitEngineDone(self.io);
+            if (!self.metrics_recorded) {
+                self.abort();
+            } else {
+                self.req_state.waitEngineDone(self.io);
+            }
             _ = self.state.active_requests.fetchSub(1, .monotonic);
             self.submitted = false;
         }

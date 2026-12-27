@@ -115,11 +115,18 @@ kernel void c2w_ring_attention(
     float max_score = -1e38f;
     float norm = 0.0f;
     float acc = 0.0f;
+    threadgroup float sg_dot[2];
+    const uint sg = tid >> 5u;
+    const uint sglane = tid & 31u;
     for (uint t = 0u; t < kv_len; ++t) {
         const uint absolute = position + 1u - kv_len + t;
         const uint slot = absolute % window;
         const size_t offset = ((size_t)head * window + slot) * 64u + lane;
-        const float score = simd_sum(query * float(k_ring[offset])) * 0.125f;
+        const float part = simd_sum(query * float(k_ring[offset]));
+        if (sglane == 0u) sg_dot[sg] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = (sg_dot[0] + sg_dot[1]) * 0.125f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const float next_max = max(max_score, score);
         const float alpha = metal::precise::exp(max_score - next_max);
         const float p = metal::precise::exp(score - next_max);
@@ -370,7 +377,7 @@ kernel void c2w_layernorm(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mean = shared_sum[0];
-    const float inv = rsqrt(shared_sq[0] - mean * mean + 1e-6f);
+    const float inv = rsqrt(max(shared_sq[0] - mean * mean, 0.0f) + 1e-6f);
     const device bfloat4* w4 = (const device bfloat4*)w;
     const device bfloat4* b4 = (const device bfloat4*)b;
     device bfloat4* o4 = (device bfloat4*)(out + row * 1024u);
@@ -423,9 +430,11 @@ kernel void c2w_swiglu(
 kernel void c2w_clamp_pcm(
     const device bfloat* x [[buffer(0)]],
     device float* out [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
     const uint index = tgid.x * 256u + tid;
+    if (index >= count) return;
     out[index] = clamp(float(x[index]), -1.0f, 1.0f);
 }

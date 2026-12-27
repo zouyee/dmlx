@@ -41,9 +41,23 @@ pub fn MpscIntrusiveList(comptime NodeT: type, comptime ItemT: type, comptime ex
             const list_head = self.head.swap(null, .acquire);
             if (list_head == null) return try allocator.alloc(ItemT, 0);
             var count: usize = 0;
+            var tail: *NodeT = list_head.?;
             var node: ?*NodeT = list_head;
-            while (node) |n| : (node = n.next.load(.monotonic)) count += 1;
-            var result = try allocator.alloc(ItemT, count);
+            while (node) |n| : (node = n.next.load(.monotonic)) {
+                tail = n;
+                count += 1;
+            }
+            const result = allocator.alloc(ItemT, count) catch |err| {
+                // Re-attach the detached LIFO chain so no producer nodes are lost on OOM.
+                var cur_head = self.head.load(.monotonic);
+                while (true) {
+                    tail.next.store(cur_head, .monotonic);
+                    if (self.head.cmpxchgWeak(cur_head, list_head, .release, .monotonic)) |updated| {
+                        cur_head = updated;
+                    } else break;
+                }
+                return err;
+            };
             var idx: usize = count;
             node = list_head;
             while (node) |n| : (node = n.next.load(.monotonic)) {
@@ -128,3 +142,32 @@ pub const RequestQueue = struct {
         return self.list.isEmpty();
     }
 };
+
+test "MpscIntrusiveList.drainAll preserves nodes on OOM" {
+    const TestNode = struct {
+        val: usize,
+        next: std.atomic.Value(?*@This()) = std.atomic.Value(?*@This()).init(null),
+    };
+    const extract = struct {
+        fn get(n: *TestNode) usize {
+            return n.val;
+        }
+    }.get;
+
+    var q = MpscIntrusiveList(TestNode, usize, extract){};
+    var n1 = TestNode{ .val = 10 };
+    var n2 = TestNode{ .val = 20 };
+    var n3 = TestNode{ .val = 30 };
+    q.push(&n1);
+    q.push(&n2);
+    q.push(&n3);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, q.drainAll(failing.allocator()));
+    try std.testing.expect(!q.isEmpty());
+
+    const items = try q.drainAll(std.testing.allocator);
+    defer std.testing.allocator.free(items);
+    try std.testing.expectEqualSlices(usize, &.{ 10, 20, 30 }, items);
+    try std.testing.expect(q.isEmpty());
+}

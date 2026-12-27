@@ -97,7 +97,10 @@ pub fn parseRecipeFromConfigJson(
     const num_layers = jh.getOptInt(usize, obj, "num_hidden_layers") orelse return error.MissingNumLayers;
     const n_heads = jh.getOptInt(usize, obj, "num_attention_heads") orelse return error.MissingNumHeads;
     const n_kv_heads = jh.getOptInt(usize, obj, "num_key_value_heads") orelse n_heads;
-    const head_dim = jh.getOptInt(usize, obj, "head_dim") orelse @divExact(hidden_size, n_heads);
+    const head_dim = jh.getOptInt(usize, obj, "head_dim") orelse blk_hd: {
+        if (n_heads == 0 or hidden_size % n_heads != 0) return error.InvalidHeadDim;
+        break :blk_hd hidden_size / n_heads;
+    };
     const num_experts = jh.getOptInt(usize, obj, "num_experts") orelse
         jh.getOptInt(usize, obj, "num_local_experts") orelse
         jh.getOptInt(usize, obj, "n_routed_experts") orelse 0;
@@ -284,7 +287,10 @@ pub fn parseRecipeFromGguf(
     const num_layers = getU(g, arch, "block_count", &kbuf) orelse return error.MissingBlockCount;
     const n_heads = getU(g, arch, "attention.head_count", &kbuf) orelse return error.MissingHeadCount;
     const n_kv_heads = getU(g, arch, "attention.head_count_kv", &kbuf) orelse n_heads;
-    const head_dim = getU(g, arch, "attention.key_length", &kbuf) orelse @divExact(hidden_size, n_heads);
+    const head_dim = getU(g, arch, "attention.key_length", &kbuf) orelse blk_hd: {
+        if (n_heads == 0 or hidden_size % n_heads != 0) return error.InvalidHeadDim;
+        break :blk_hd hidden_size / n_heads;
+    };
     const num_experts = getU(g, arch, "expert_count", &kbuf) orelse 0;
     const top_k = getU(g, arch, "expert_used_count", &kbuf) orelse (if (num_experts > 0) @as(usize, 2) else 0);
     const leading_dense = getU(g, arch, "leading_dense_block_count", &kbuf) orelse 0;

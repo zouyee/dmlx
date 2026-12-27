@@ -116,10 +116,22 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     server_state.engine_loop = engine_loop;
     engineLoopRun(&engine_loop);
 
-    // Engine stopped — perform graceful shutdown.
+    // Engine stopped — reject new admissions before draining queues and waiting.
+    server_state.engine_running.store(false, .release);
     std.log.info("Engine stopped, initiating graceful shutdown...", .{});
 
-    // Drain pending requests from the queue.
+    drainShutdownQueues(allocator, io, &server_state);
+
+    // Wait for in-flight requests to complete (up to 30 seconds).
+    waitForActiveRequests(allocator, io, &server_state);
+
+    // Final cleanup.
+    std.log.info("Shutting down, cleaning up resources...", .{});
+    server_state.deinit();
+    std.log.info("Shutdown complete.", .{});
+}
+
+fn drainShutdownQueues(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerState) void {
     const pending = server_state.request_queue.drainAll(allocator) catch blk: {
         const empty: []const *engine.RequestState = &[_]*engine.RequestState{};
         break :blk empty;
@@ -138,14 +150,6 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
         er.err = error.ServerShuttingDown;
         er.markDone();
     }
-
-    // Wait for in-flight requests to complete (up to 30 seconds).
-    waitForActiveRequests(io, &server_state);
-
-    // Final cleanup.
-    std.log.info("Shutting down, cleaning up resources...", .{});
-    server_state.deinit();
-    std.log.info("Shutdown complete.", .{});
 }
 
 fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerState, server_config: ServerConfig) void {
@@ -382,8 +386,8 @@ fn installSignalHandlers() void {
     const handler = struct {
         fn handle(signo: c_int) callconv(.c) void {
             _ = signo;
-            // NOTE: Only async-signal-safe operations here. No logging, no allocations.
-            engine.requestShutdown();
+            // Only async-signal-safe atomic store here: no logging or allocations.
+            engine.requestShutdownFromSignal();
         }
     };
 
@@ -394,13 +398,21 @@ fn installSignalHandlers() void {
     act.sa_flags = 0;
     _ = csig.sigaction(csig.SIGTERM, &act, null);
     _ = csig.sigaction(csig.SIGINT, &act, null);
+
+    const pipe_act = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &pipe_act, null);
 }
 
-fn waitForActiveRequests(io: std.Io, server_state: *ServerState) void {
+fn waitForActiveRequests(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerState) void {
     const max_wait_ns: i96 = 30_000_000_000; // 30 seconds
     const start_time = std.Io.Timestamp.now(io, .awake);
 
     while (server_state.active_requests.load(.acquire) > 0) {
+        drainShutdownQueues(allocator, io, server_state);
         const now = std.Io.Timestamp.now(io, .awake);
         const elapsed_ns = start_time.durationTo(now).toNanoseconds();
         if (elapsed_ns >= max_wait_ns) {

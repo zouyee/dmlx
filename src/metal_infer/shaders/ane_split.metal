@@ -167,7 +167,7 @@ kernel void stage(
     const uint row = tile.x * 8u + sg, block = tile.y;
     const uint src = row + p.row_off;
     const half rs = row_scale[row];
-    const float inv = 128.0f / float(rs);
+    const float inv = (rs > half(0.0h)) ? (128.0f / float(rs)) : 0.0f;
     if (!STAGE_ROT) {
         const uint col0 = p.col_off + block * 256u + lane * 8u;
         device const uint *wr = wq + (size_t)src * p.wq_stride + (col0 >> 3);

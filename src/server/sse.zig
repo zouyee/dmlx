@@ -26,25 +26,33 @@ pub const SSEWriter = struct {
     io: std.Io,
     buf: [4096]u8 = undefined,
 
+    fn writeSlices(self: *SSEWriter, parts: []const []const u8) !void {
+        const fd = self.connection.socket.handle;
+        var total: usize = 0;
+        for (parts) |p| total += p.len;
+        if (total <= self.buf.len) {
+            var pos: usize = 0;
+            for (parts) |p| {
+                @memcpy(self.buf[pos .. pos + p.len], p);
+                pos += p.len;
+            }
+            return http_mod.writeAllFd(fd, self.buf[0..pos]);
+        }
+        for (parts) |p| {
+            if (p.len > 0) try http_mod.writeAllFd(fd, p);
+        }
+    }
+
     pub fn sendEvent(self: *SSEWriter, data: []const u8) !void {
-        var w = self.connection.writer(self.io, &self.buf);
-        try writeSSEEvent(&w.interface, data);
-        try w.interface.flush();
+        try self.writeSlices(&.{ "data: ", data, "\n\n" });
     }
 
     pub fn sendNamedEvent(self: *SSEWriter, event: []const u8, data: []const u8) !void {
-        var w = self.connection.writer(self.io, &self.buf);
-        try w.interface.writeAll("event: ");
-        try w.interface.writeAll(event);
-        try w.interface.writeAll("\n");
-        try writeSSEEvent(&w.interface, data);
-        try w.interface.flush();
+        try self.writeSlices(&.{ "event: ", event, "\ndata: ", data, "\n\n" });
     }
 
     pub fn sendKeepAlive(self: *SSEWriter) !void {
-        var w = self.connection.writer(self.io, &self.buf);
-        try writeSSEKeepAlive(&w.interface);
-        try w.interface.flush();
+        try self.writeSlices(&.{": keep-alive\n\n"});
     }
 };
 

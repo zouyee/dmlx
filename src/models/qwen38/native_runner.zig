@@ -265,7 +265,6 @@ pub const Qwen38NativeRunner = struct {
 
         fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, max_draft: usize) !*ExtraSlot {
             const es = try allocator.create(ExtraSlot);
-            errdefer allocator.destroy(es);
             es.* = .{
                 .spec = native_spec.NativeSpecPlanner.init(allocator, max_draft),
             };
@@ -507,13 +506,15 @@ pub const Qwen38NativeRunner = struct {
     }
 
     pub fn deinit(self: *Qwen38NativeRunner) void {
+        // Drain GPU & deferred GDN SSM commits BEFORE freeing extra_slot / df2 / states.
+        q38_nv.qwen38_native_sync(self.eng);
+        if (self.df2) |d| d.sync();
         if (self.ane_split) |sp| ane_split_mod.ane_split_destroy(sp);
         if (self.df2) |d| d.deinit();
         if (self.extra_slot) |es| es.deinit(self.allocator, &self.rt);
         self.spec.deinit();
         self.active_tokens.deinit(self.allocator);
         self.prefix_slots.deinit(self.allocator);
-        q38_nv.qwen38_native_sync(self.eng);
         q38_nv.qwen38_native_destroy(self.eng);
         for (&self.attn_states) |*s| s.deinit(&self.rt);
         for (&self.gdn_states) |*s| s.deinit(&self.rt);
@@ -803,6 +804,8 @@ pub const Qwen38NativeRunner = struct {
         var is_new_prompt = false;
         if (self.pending_reset) {
             self.pending_reset = false;
+            self.rope_delta = 0;
+            self.has_vision_prompt = false;
             is_new_prompt = true;
             if (total_vis_rows == 0) {
                 if (self.findBestPrefix(tokens, out_logits_f32 == null)) |snap| {
@@ -833,7 +836,7 @@ pub const Qwen38NativeRunner = struct {
             }
         }
 
-        for (&self.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(run_tokens.len));
+        try self.ensureAttnCapsSynced(&self.attn_states, @intCast(run_tokens.len));
 
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
@@ -1084,15 +1087,7 @@ pub const Qwen38NativeRunner = struct {
             base_pos,
         );
 
-        var need_sync = false;
-        for (attn_states) |*s| {
-            if (s.offset + @as(i32, @intCast(L)) + 1 > s.cap) {
-                need_sync = true;
-                break;
-            }
-        }
-        if (need_sync) q38_nv.qwen38_native_sync(self.eng);
-        for (attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L));
+        try self.ensureAttnCapsSynced(attn_states, @intCast(L));
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
         for (0..MAX_GDN) |gi| gdn_views[gi] = gdn_states[gi].toView();
@@ -1151,7 +1146,9 @@ pub const Qwen38NativeRunner = struct {
         }
         for (attn_states) |*s| s.offset += @intCast(acc_len);
         if (slot == 0) {
-            try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
+            for (0..acc_len) |i| {
+                try self.active_tokens.append(self.allocator, verify_ids[@intCast(accepted_path[i])]);
+            }
             spec_ptr.observeRoundWithCal(spec_ptr.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
         } else {
             spec_ptr.observeRound(used_bypass, L -| 1, acc_len -| 1);
@@ -1179,7 +1176,18 @@ pub const Qwen38NativeRunner = struct {
         }
     }
 
+    fn ensureAttnCapsSynced(self: *Qwen38NativeRunner, attn_states: *[MAX_ATTN]NativeAttnState, add_tokens: i32) !void {
+        for (attn_states) |*s| {
+            if (s.offset + add_tokens + 1 > s.cap) {
+                q38_nv.qwen38_native_sync(self.eng);
+                break;
+            }
+        }
+        for (attn_states) |*s| try s.ensureCap(&self.rt, add_tokens);
+    }
+
     pub fn prefillSlot(self: *Qwen38NativeRunner, slot: usize, tokens: []const u32) !u32 {
+        self.flushPendingPrefixSave();
         if (slot == 0) {
             try self.reset();
             return self.forwardTokens(tokens, null);
@@ -1218,7 +1226,7 @@ pub const Qwen38NativeRunner = struct {
             const chunk_len = @min(max_chunk, run_tokens.len - pos_off);
             const is_last = (pos_off + chunk_len == run_tokens.len);
             const want_taps = (self.df2 != null) and (pos_off + chunk_len > tail_window_start);
-            for (&es.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(chunk_len));
+            try self.ensureAttnCapsSynced(&es.attn_states, @intCast(chunk_len));
             if (try self.runGpuPrefillSubchunk(
                 1,
                 &es.gdn_states,
@@ -1364,8 +1372,8 @@ pub const Qwen38NativeRunner = struct {
         var pos_b: [5]i32 = undefined;
         const L_b = native_spec.buildVerifyTree(anc_b, dt_b[0..len_b], dp_b[0..len_b], true, 8 - L_a, &ids_b, &pars_b, &pos_b, es.attn_states[0].offset);
 
-        for (&self.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L_a));
-        for (&es.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(L_b));
+        try self.ensureAttnCapsSynced(&self.attn_states, @intCast(L_a));
+        try self.ensureAttnCapsSynced(&es.attn_states, @intCast(L_b));
         var gdn_a: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_a: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
         var gdn_b: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
@@ -1467,7 +1475,9 @@ pub const Qwen38NativeRunner = struct {
         }
         for (&self.attn_states) |*s| s.offset += @intCast(acc_a);
         for (&es.attn_states) |*s| s.offset += @intCast(acc_b);
-        try self.active_tokens.appendSlice(self.allocator, ids_a[0..acc_a]);
+        for (0..acc_a) |i| {
+            try self.active_tokens.append(self.allocator, ids_a[@intCast(path_a[i])]);
+        }
         self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 2, byp_a, L_a - 1, acc_a - 1, vout.gpu_ms);
         self.spec.recordTokens(out_tokens[idx0][0..acc_a]);
         es.spec.observeRound(byp_b, L_b - 1, acc_b - 1);

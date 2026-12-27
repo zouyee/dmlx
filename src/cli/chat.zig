@@ -38,6 +38,7 @@ pub const ChatCommand = struct {
     model_path: []const u8,
     prompt: []const u8,
     system_prompt: []const u8 = "",
+    system_prompt_owned: bool = false,
     max_tokens: usize = 256,
     /// null = flag not given: model-specific recommended profile applies
     /// (Qwen3.8 chat: 1.0/20/0.95); other paths fall back to 0.8. An explicit
@@ -50,6 +51,7 @@ pub const ChatCommand = struct {
     smelt: bool = false,
     smelt_experts: f32 = 1.0,
     smelt_strategy: []const u8 = "preload", // "preload" or "stream"
+    smelt_strategy_owned: bool = false,
     smelt_cache_mb: usize = 0, // Expert cache in MB (0=Trust OS, no custom cache — recommended)
     mlock_backbone: bool = false, // Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
     prefix_cache_entries: usize = 16, // Number of prefix cache entries (0 = disabled)
@@ -63,6 +65,17 @@ pub const ChatCommand = struct {
     distributed: bool = false,
     raw: bool = false, // Skip chat template, use raw prompt completion
     images: [][]const u8 = &.{}, // --image <path> (repeatable): vision prompts
+
+    pub fn deinit(self: *const ChatCommand, allocator: std.mem.Allocator) void {
+        if (self.model_path.len > 0) allocator.free(self.model_path);
+        if (self.prompt.len > 0) allocator.free(self.prompt);
+        if (self.system_prompt_owned) allocator.free(self.system_prompt);
+        if (self.smelt_strategy_owned) allocator.free(self.smelt_strategy);
+        if (self.expert_packed_dir) |d| allocator.free(d);
+        if (self.dspark_dir) |d| allocator.free(d);
+        for (self.images) |img| allocator.free(img);
+        if (self.images.len > 0) allocator.free(self.images);
+    }
 };
 
 pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !ChatCommand {
@@ -70,6 +83,7 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
         .model_path = "",
         .prompt = "",
     };
+    errdefer cmd.deinit(allocator);
     var images = std.ArrayList([]const u8).empty;
     defer images.deinit(allocator);
     // On a parse error, release any --image strings collected so far (the
@@ -95,9 +109,13 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
         const value = if (!is_bool) args[i + 1] else "";
 
         if (std.mem.eql(u8, flag, "--model")) {
-            cmd.model_path = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
+            cmd.model_path = duped;
         } else if (std.mem.eql(u8, flag, "--prompt")) {
-            cmd.prompt = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.prompt.len > 0) allocator.free(cmd.prompt);
+            cmd.prompt = duped;
         } else if (std.mem.eql(u8, flag, "--image")) {
             try images.append(allocator, try allocator.dupe(u8, value));
         } else if (std.mem.eql(u8, flag, "--max-tokens")) {
@@ -109,7 +127,10 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
         } else if (std.mem.eql(u8, flag, "--top-p")) {
             cmd.top_p = try std.fmt.parseFloat(f32, value);
         } else if (std.mem.eql(u8, flag, "--system")) {
-            cmd.system_prompt = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.system_prompt_owned) allocator.free(cmd.system_prompt);
+            cmd.system_prompt = duped;
+            cmd.system_prompt_owned = true;
         } else if (std.mem.eql(u8, flag, "--max-kv-size")) {
             cmd.max_kv_size = memory.parseMaxKvSize(value) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, flag, "--smelt")) {
@@ -117,13 +138,18 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
         } else if (std.mem.eql(u8, flag, "--smelt-experts")) {
             cmd.smelt_experts = try std.fmt.parseFloat(f32, value);
         } else if (std.mem.eql(u8, flag, "--smelt-strategy")) {
-            cmd.smelt_strategy = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.smelt_strategy_owned) allocator.free(cmd.smelt_strategy);
+            cmd.smelt_strategy = duped;
+            cmd.smelt_strategy_owned = true;
         } else if (std.mem.eql(u8, flag, "--smelt-cache")) {
             cmd.smelt_cache_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--mlock-backbone")) {
             cmd.mlock_backbone = true;
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
-            cmd.expert_packed_dir = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.expert_packed_dir) |d| allocator.free(d);
+            cmd.expert_packed_dir = duped;
         } else if (std.mem.eql(u8, flag, "--expert-parallel")) {
             cmd.expert_parallel = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--metal-moe")) {
@@ -135,7 +161,9 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
         } else if (std.mem.eql(u8, flag, "--mlx")) {
             cmd.native = false;
         } else if (std.mem.eql(u8, flag, "--dspark")) {
-            cmd.dspark_dir = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.dspark_dir) |d| allocator.free(d);
+            cmd.dspark_dir = duped;
         } else if (std.mem.eql(u8, flag, "--distributed")) {
             cmd.distributed = true;
         } else if (std.mem.eql(u8, flag, "--seed")) {
@@ -187,12 +215,14 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
     if (cmd.expert_packed_dir) |d| root.runtime_config.setDsv4PackedDirOverride(d);
     if (cmd.dspark_dir) |d| root.runtime_config.setDsv4DsparkDirOverride(d);
 
-    const model_type = detectModelType(config_content);
-    const info = modelArchForType(model_type) orelse {
-        std.log.err("Unsupported model_type: {s}", .{model_type});
-        return error.UnsupportedArchitecture;
-    };
-    try runVTableChat(allocator, io, cmd, config_content, info.arch_name, info.default_eos);
+    if (cmd.images.len > 0) {
+        std.log.err("dmlx chat does not support --image yet; use `dmlx serve` + `/v1/chat/completions` for multimodal image input", .{});
+        return error.VisionNotSupported;
+    }
+
+    const arch_name = root.server.utils.detectArchitecture(config_content);
+    const fallback_eos: u32 = if (modelArchForType(detectModelType(config_content))) |info| info.default_eos else 2;
+    try runVTableChat(allocator, io, cmd, config_content, arch_name, fallback_eos);
 }
 
 fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, io: std.Io) void {
@@ -213,6 +243,7 @@ pub fn detectModelType(config_json: []const u8) []const u8 {
         return "qwen3_omni_moe";
     }
     if (std.mem.indexOf(u8, config_json, "\"MuseGlimmerForConditionalGeneration\"") != null or
+        std.mem.indexOf(u8, config_json, "\"MuseGlimmerForCausalLM\"") != null or
         std.mem.indexOf(u8, config_json, "\"muse_glimmer\"") != null)
     {
         return "muse_glimmer";

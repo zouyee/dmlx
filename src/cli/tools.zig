@@ -78,13 +78,8 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
     const config_content = try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024));
     defer allocator.free(config_content);
 
-    const model_type = detectModelType(config_content);
-    const arch_info = chat.modelArchForType(model_type) orelse {
-        std.log.err("Unsupported model_type for benchmark: {s}", .{model_type});
-        return error.UnsupportedArchitecture;
-    };
-
-    const loader = try root.model_registry.getLoader(arch_info.arch_name);
+    const arch_name = root.server.utils.detectArchitecture(config_content);
+    const loader = try root.model_registry.getLoader(arch_name);
     var model_vtable = try loader(allocator, config_content, cmd.model_path, io);
     defer model_vtable.deinit(model_vtable.ptr, allocator);
 

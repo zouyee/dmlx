@@ -78,6 +78,11 @@ pub fn engineEmbedRunner(ctx_ptr: *anyopaque, allocator: std.mem.Allocator, ids:
     const state_mod = @import("state.zig");
     const engine = @import("../engine/root.zig");
     const state: *state_mod.ServerState = @ptrCast(@alignCast(ctx_ptr));
+    _ = state.active_requests.fetchAdd(1, .acq_rel);
+    defer _ = state.active_requests.fetchSub(1, .acq_rel);
+    if (!state.engine_running.load(.acquire) or engine.isShutdownRequested()) {
+        return error.ServerShuttingDown;
+    }
     var task = engine.EmbedTask{ .ids = ids, .allocator = allocator };
     state.embed_queue.push(&task);
     task.waitDone();

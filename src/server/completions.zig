@@ -290,6 +290,7 @@ fn runPrompt(
     allocator: std.mem.Allocator,
     io: std.Io,
     state: *ServerState,
+    connection: std.Io.net.Stream,
     server_config: ServerConfig,
     req: ParsedRequest,
     prompt_text: []const u8,
@@ -321,7 +322,7 @@ fn runPrompt(
     };
 
     var turn: turn_mod.EngineTurn = undefined;
-    try turn.start(allocator, io, state, request_config, null, null);
+    try turn.start(allocator, io, state, request_config, null, connection);
     defer turn.deinit();
 
     var all_text = std.ArrayList(u8).empty;
@@ -430,7 +431,7 @@ pub fn handleCompletions(
     var total_prompt: usize = 0;
     var total_completion: usize = 0;
     for (req.prompts, 0..) |prompt_text, i| {
-        var result = try runPrompt(allocator, io, state, server_config, req, prompt_text, false, null, undefined);
+        var result = try runPrompt(allocator, io, state, connection, server_config, req, prompt_text, false, null, undefined);
         defer result.deinit(allocator);
         if (result.err) |err_msg| {
             const err_body = try serverErrorBody(allocator, err_msg);
@@ -537,7 +538,7 @@ fn handleCompletionsStream(
             .model_escaped = escaped_model.items,
             .index = i,
         };
-        var result = runPrompt(allocator, io, state, server_config, req, prompt_text, true, &streamTokenCb, &ctx) catch |err| {
+        var result = runPrompt(allocator, io, state, connection, server_config, req, prompt_text, true, &streamTokenCb, &ctx) catch |err| {
             if (ctx.failed) return err; // connection is gone; give up
             return err;
         };

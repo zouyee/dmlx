@@ -414,10 +414,12 @@ pub const Dsv4NativeRunner = struct {
             @memcpy(dst[0..n], self.logits_buf[0..n]);
         }
         const next_tok = argmaxF32(self.logits_buf);
-        if (start_pos == 0 and tokens.len > 1) {
+        if (start_pos == 0) {
             self.spec.recordPrompt(tokens, next_tok);
-        } else {
+        } else if (tokens.len > 1) {
             self.spec.recordTokens(tokens);
+            self.spec.recordTokens(&.{next_tok});
+        } else {
             self.spec.recordTokens(&.{next_tok});
         }
         return next_tok;

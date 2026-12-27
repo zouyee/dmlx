@@ -130,6 +130,14 @@ pub const Vocab = struct {
         while (path.pop()) |done| node_end.items[done] = @intCast(node_byte.items.len);
         const pool = try allocator.dupe(u32, order.items);
         errdefer allocator.free(pool);
+        const nb = try node_byte.toOwnedSlice(allocator);
+        errdefer allocator.free(nb);
+        const ne = try node_end.toOwnedSlice(allocator);
+        errdefer allocator.free(ne);
+        const nts = try tok_start.toOwnedSlice(allocator);
+        errdefer allocator.free(nts);
+        const ntl = try tok_len.toOwnedSlice(allocator);
+        errdefer allocator.free(ntl);
         return .{
             .allocator = allocator,
             .size = n,
@@ -137,10 +145,10 @@ pub const Vocab = struct {
             .special = special,
             .special_map = special_map,
             .plain_mask = plain_mask,
-            .node_byte = try node_byte.toOwnedSlice(allocator),
-            .node_end = try node_end.toOwnedSlice(allocator),
-            .node_tok_start = try tok_start.toOwnedSlice(allocator),
-            .node_tok_len = try tok_len.toOwnedSlice(allocator),
+            .node_byte = nb,
+            .node_end = ne,
+            .node_tok_start = nts,
+            .node_tok_len = ntl,
             .tok_pool = pool,
         };
     }

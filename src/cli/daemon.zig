@@ -187,6 +187,10 @@ pub fn runStop(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const
             break;
         };
     }
+    if (connect_mod.isServerLive(allocator, io, port)) {
+        std.debug.print("dmlx stop: server on http://127.0.0.1:{d} is still live after 3s\n", .{port});
+        return 1;
+    }
     std.debug.print("dmlx stop: stopped server on http://127.0.0.1:{d}\n", .{port});
     return 0;
 }
@@ -204,7 +208,8 @@ pub fn launchServeDaemon(allocator: std.mem.Allocator, io: std.Io, orig_args: []
         std.debug.print("dmlx serve: port {d} is already running '{s}'.\n  Restart with: dmlx stop && dmlx serve -d\n", .{ port, running });
         return 1;
     } else if (connect_mod.isServerLive(allocator, io, port)) {
-        std.debug.print("dmlx serve: port {d} is already in use by another process (try --port {d})\n", .{ port, port + 1 });
+        const alt_port: u16 = if (port < std.math.maxInt(u16)) port + 1 else 8080;
+        std.debug.print("dmlx serve: port {d} is already in use by another process (try --port {d})\n", .{ port, alt_port });
         return 1;
     }
 
@@ -334,18 +339,20 @@ pub fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const 
     defer escaped.deinit(allocator);
     try root.server.utils.jsonEscapeInto(&escaped, allocator, prompt_buf.items);
 
-    const payload = if (reasoning) |r|
-        try std.fmt.allocPrint(
+    const payload = if (reasoning) |r| blk: {
+        var escaped_r = std.ArrayList(u8).empty;
+        defer escaped_r.deinit(allocator);
+        try root.server.utils.jsonEscapeInto(&escaped_r, allocator, r);
+        break :blk try std.fmt.allocPrint(
             allocator,
             "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"reasoning_effort\":\"{s}\",\"stream\":false}}",
-            .{ escaped.items, max_tokens, r },
-        )
-    else
-        try std.fmt.allocPrint(
-            allocator,
-            "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"stream\":false}}",
-            .{ escaped.items, max_tokens },
+            .{ escaped.items, max_tokens, escaped_r.items },
         );
+    } else try std.fmt.allocPrint(
+        allocator,
+        "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"stream\":false}}",
+        .{ escaped.items, max_tokens },
+    );
     defer allocator.free(payload);
 
     const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{port});
@@ -557,6 +564,26 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 defer allocator.free(p);
                 if (catalog.isCompleteInstall(io, p, e) and found_count < found_entries.len) {
                     const badge: []const u8 = blk: {
+                        if (std.mem.startsWith(u8, e.alias, "qwen4-")) {
+                            var has_ds2 = false;
+                            var has_df2 = false;
+                            if (catalog.find("qwen4-35b-a3b-dspine2-b8")) |ce| {
+                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                                    allocator.free(cp);
+                                    has_ds2 = true;
+                                }
+                            }
+                            if (catalog.find("qwen4-35b-a3b-dflash2")) |ce| {
+                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                                    allocator.free(cp);
+                                    has_df2 = true;
+                                }
+                            }
+                            if (has_ds2 and has_df2) break :blk "[DSpine2/DF2]";
+                            if (has_ds2) break :blk "[DSpine2]";
+                            if (has_df2) break :blk "[DFlash2]";
+                            break :blk "[plain]";
+                        }
                         if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) {
                             var has_ds = false;
                             var has_df = false;
@@ -667,8 +694,17 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 }
             } else if (found_entries[pick_idx].companion) |comp| {
                 // Single-drafter DFlash2 models (Qwen4, Inkling): queue download
-                // at the end if the companion DFlash2 drafter isn't installed yet.
-                if (std.mem.indexOf(u8, comp, "dflash2") != null) {
+                // at the end if neither the companion nor Qwen4's DSpine2 drafter is installed.
+                var has_alt_drafter = false;
+                if (std.mem.startsWith(u8, chosen_model, "qwen4-")) {
+                    if (catalog.find("qwen4-35b-a3b-dspine2-b8")) |ds2| {
+                        if (try catalog.installedPath(allocator, io, ds2)) |cp| {
+                            allocator.free(cp);
+                            has_alt_drafter = true;
+                        }
+                    }
+                }
+                if (!has_alt_drafter and std.mem.indexOf(u8, comp, "dflash2") != null) {
                     if (catalog.find(comp)) |ce| {
                         if (try catalog.installedPath(allocator, io, ce)) |cp| {
                             allocator.free(cp);

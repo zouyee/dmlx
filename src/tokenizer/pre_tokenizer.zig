@@ -593,12 +593,12 @@ fn matchDeepseekWord(text: []const u8) MatchResult {
             }
         }
 
-        // Branch 4: optional whitespace, then newlines
+        // Branch 4: optional non-newline whitespace, then newlines
         {
             var j: usize = pos;
             while (j < text.len) {
                 const res = decodeCp(text[j..]) catch break;
-                if (!isWhitespaceCp(res.cp)) break;
+                if (!isWhitespaceCp(res.cp) or isNewlineCp(res.cp)) break;
                 j += res.len;
             }
             const start_newlines = j;
@@ -838,6 +838,7 @@ pub const Split = struct {
     }
 
     fn splitBorrowing(self: Split, arena_alloc: std.mem.Allocator, text: []const u8, result: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+        const base_len = result.items.len;
         var pos: usize = 0;
         while (pos < text.len) {
             const m = matchPattern(self.pattern, text[pos..]);
@@ -853,7 +854,7 @@ pub const Split = struct {
             } else {
                 if (m.start > 0) {
                     try result.append(arena_alloc, text[pos .. pos + m.end]);
-                } else if (result.items.len > 0) {
+                } else if (result.items.len > base_len) {
                     const prev = result.items[result.items.len - 1];
                     result.items[result.items.len - 1] = try std.mem.concat(arena_alloc, u8, &.{ prev, text[pos .. pos + m.end] });
                 } else {
@@ -1081,10 +1082,19 @@ pub const StripDecoder = struct {
     stop: usize,
 
     pub fn decode(self: StripDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        const begin = @min(self.start, text.len);
-        const end = if (self.stop > text.len) 0 else text.len - self.stop;
-        if (end <= begin) return try allocator.dupe(u8, "");
-        return try allocator.dupe(u8, text[begin..end]);
+        if (self.content.len == 0) return try allocator.dupe(u8, text);
+        var slice = text;
+        var stripped_start: usize = 0;
+        while (stripped_start < self.start and std.mem.startsWith(u8, slice, self.content)) {
+            slice = slice[self.content.len..];
+            stripped_start += 1;
+        }
+        var stripped_stop: usize = 0;
+        while (stripped_stop < self.stop and std.mem.endsWith(u8, slice, self.content)) {
+            slice = slice[0 .. slice.len - self.content.len];
+            stripped_stop += 1;
+        }
+        return try allocator.dupe(u8, slice);
     }
 
     pub fn deinit(self: *StripDecoder, allocator: std.mem.Allocator) void {
@@ -1206,4 +1216,42 @@ test "o200k_word: digit groups of three, case splits and trailing slash" {
         const m = matchPattern(.o200k_word, c.text);
         try std.testing.expectEqualStrings(c.first, c.text[m.start..m.end]);
     }
+}
+
+test "Split.splitBorrowing MergedWithPrevious stays isolated per segment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const sp = Split{
+        .pattern = .{ .literal_string = "," },
+        .behavior = .merged_with_previous,
+        .invert = false,
+    };
+    var out = std.ArrayList([]const u8).empty;
+    try sp.splitBorrowing(a, "abc", &out);
+    try sp.splitBorrowing(a, ",def,,g", &out);
+
+    try std.testing.expectEqual(@as(usize, 4), out.items.len);
+    try std.testing.expectEqualStrings("abc", out.items[0]);
+    try std.testing.expectEqualStrings(",", out.items[1]);
+    try std.testing.expectEqualStrings("def,,", out.items[2]);
+    try std.testing.expectEqualStrings("g", out.items[3]);
+}
+
+test "StripDecoder only strips matching content and preserves UTF-8" {
+    const allocator = std.testing.allocator;
+    const dec = StripDecoder{ .content = " ", .start = 1, .stop = 1 };
+
+    const s1 = try dec.decode(allocator, " 你好 ");
+    defer allocator.free(s1);
+    try std.testing.expectEqualStrings("你好", s1);
+
+    const s2 = try dec.decode(allocator, "你好");
+    defer allocator.free(s2);
+    try std.testing.expectEqualStrings("你好", s2);
+
+    const s3 = try dec.decode(allocator, "  hi  ");
+    defer allocator.free(s3);
+    try std.testing.expectEqualStrings(" hi ", s3);
 }

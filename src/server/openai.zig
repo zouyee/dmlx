@@ -1032,16 +1032,25 @@ pub fn generateChatCompletionParsed(
     // Freed after the engine releases the request (declared before its defer).
     const guided_schema = try guidedSchemaText(allocator, req);
     defer if (guided_schema) |text| allocator.free(text);
+    const live_family = toolFamily(state, req.model);
+    const muse_thinking_off = (live_family == .muse_glimmer) and isThinkingDisabled(state, req);
+    var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), live_family) else null;
+    if (live_structured) |*sp| {
+        if (muse_thinking_off) sp.startInContent();
+    }
+    defer if (live_structured) |*sp| sp.deinit();
+
     const request_config = engine.RequestConfig{
         .prompt_tokens = prompt_tokens,
         .max_tokens = max_tokens,
         .temperature = temperature,
         .top_k = if (req.top_k) |k| @as(usize, k) else server_config.top_k,
         .top_p = req.top_p orelse server_config.top_p,
+        .repetition_penalty = req.repetition_penalty orelse 1.0,
         .seed = seed,
         .stop_strings = req.stop,
         .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
-        .streaming = false,
+        .streaming = (live_structured != null),
         .model_name = req.model,
         .guided_json_schema = guided_schema,
         .guided_frame = guidedFrame(state),
@@ -1053,20 +1062,12 @@ pub fn generateChatCompletionParsed(
     defer turn.deinit();
 
     const t_queued = std.c.mach_absolute_time();
-    turn.req_state.queued_time_ns = @intCast(t_queued);
     const prep_ms = @as(f64, @floatFromInt(t_queued - t_entry)) * 125.0 / 3_000_000.0;
     std.log.info("[HTTP] Request {d} submitted to queue (prepare={d:.1}ms)", .{ turn.req_state.id, prep_ms });
 
     // Wait for the engine to deliver the complete response.
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
-    const live_family = toolFamily(state, req.model);
-    const muse_thinking_off = (live_family == .muse_glimmer) and isThinkingDisabled(state, req);
-    var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), live_family) else null;
-    if (live_structured) |*sp| {
-        if (muse_thinking_off) sp.startInContent();
-    }
-    defer if (live_structured) |*sp| sp.deinit();
 
     var finish_reason: []const u8 = "stop";
     const t_wait_start = std.c.mach_absolute_time();
@@ -1208,10 +1209,13 @@ pub fn generateChatCompletionParsed(
     // 9. Build standard OpenAI-compatible response
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
 
-    // JSON-escape the output text
+    // JSON-escape the output text (preserve unparsed/disabled structured tool text).
     var escaped = std.ArrayList(u8).empty;
     defer escaped.deinit(allocator);
     try jsonEscapeInto(&escaped, allocator, content_text);
+    if (family != .inkling and structured != null and tool_text.len > 0) {
+        try jsonEscapeInto(&escaped, allocator, tool_text);
+    }
 
     var escaped_model = std.ArrayList(u8).empty;
     defer escaped_model.deinit(allocator);

@@ -728,6 +728,12 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
     if (ci >= p.n_eval) return;
 
     const uint blk = (p.use_cand != 0u) ? cand_blocks[ci] : ci;
+    if (blk == 0xFFFFFFFFu) {
+        if (lane == 0u) {
+            for (uint s = 0u; s < p.S; ++s) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
+        }
+        return;
+    }
     const uint gqa = p.n_heads / p.n_kv_heads;
     constexpr uint V4 = HD >> 7u;
     const uint d0 = lane * (V4 * 4u);
@@ -817,6 +823,7 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
 
     for (uint bi = b_start; bi < b_end; ++bi) {
         const uint blk = (p.is_sparse != 0u) ? uint(top_blocks[(size_t)s * (size_t)p.block_topk + (size_t)bi]) : bi;
+        if (blk >= p.n_blocks) continue;
         const uint phys_slot = slot_table[blk];
         if (phys_slot == 0xFFFFFFFFu) continue;
         const device uchar *slot_base = chunks[phys_slot >> 6u].data + (size_t)(phys_slot & 63u) * (size_t)p.slot_bytes;
@@ -982,7 +989,7 @@ kernel void dmlx_kv_expand_super_cands(
     if (gid >= n_cand) return;
     const uint sup_id = uint(top_supers[gid >> 6u]);
     const uint blk = sup_id * 64u + (gid & 63u);
-    cand_blocks[gid] = (blk < n_blocks) ? blk : 0u;
+    cand_blocks[gid] = (blk < n_blocks) ? blk : 0xFFFFFFFFu;
 }
 
 // Remap local candidate indices in `top_idx[S, k_out]` back to global block IDs via `cand_blocks`.
@@ -999,7 +1006,8 @@ kernel void dmlx_kv_remap_cand_blocks(
     if (s >= S) return;
     const size_t base = (size_t)s * (size_t)k_out;
     for (uint i = tid; i < k_out; i += 256u) {
-        top_idx[base + i] = int(cand_blocks[uint(top_idx[base + i])]);
+        const int loc = top_idx[base + i];
+        top_idx[base + i] = (loc >= 0) ? int(cand_blocks[uint(loc)]) : -1;
     }
 }
 

@@ -10,6 +10,7 @@ const std = @import("std");
 
 /// Argmax over a raw f32 logits slice (zero allocations).
 pub fn argmaxSlice(logits: []const f32) u32 {
+    if (logits.len == 0) return 0;
     var max_idx: usize = 0;
     var max_val: f32 = -std.math.inf(f32);
     for (logits, 0..) |v, i| {
@@ -21,8 +22,23 @@ pub fn argmaxSlice(logits: []const f32) u32 {
     return @intCast(max_idx);
 }
 
+fn firstAllowedToken(mask: ?[]const u64, n: usize) u32 {
+    const m = mask orelse return 0;
+    for (0..n) |i| {
+        if (i >> 6 < m.len and (m[i >> 6] >> @intCast(i & 63)) & 1 != 0) return @intCast(i);
+    }
+    return 0;
+}
+
+fn tokenAllowed(mask: ?[]const u64, tok: u32) bool {
+    const m = mask orelse return true;
+    const i: usize = tok;
+    return i >> 6 < m.len and (m[i >> 6] >> @intCast(i & 63)) & 1 != 0;
+}
+
 /// Zero-allocation stack top-k/top-p sampler over raw f32 logits (`k <= 256`).
 pub fn sampleFastF32(logits: []const f32, temperature: f32, top_k_raw: usize, top_p: f32, rand: std.Random) u32 {
+    if (logits.len == 0) return 0;
     if (temperature <= 0.0) return argmaxSlice(logits);
     const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
     const k_lim: usize = @min(logits.len, if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64);
@@ -32,11 +48,14 @@ pub fn sampleFastF32(logits: []const f32, temperature: f32, top_k_raw: usize, to
     var top_ids: [256]u32 = .{0} ** 256;
     var min_val: f32 = -std.math.inf(f32);
     var min_idx: usize = 0;
+    var found: usize = 0;
 
     for (logits, 0..) |v, idx| {
+        if (std.math.isNan(v)) continue;
         if (v > min_val) {
             top_vals[min_idx] = v;
             top_ids[min_idx] = @intCast(idx);
+            found = @min(found + 1, k_lim);
             min_val = top_vals[0];
             min_idx = 0;
             for (1..k_lim) |j| {
@@ -47,6 +66,7 @@ pub fn sampleFastF32(logits: []const f32, temperature: f32, top_k_raw: usize, to
             }
         }
     }
+    if (found == 0) return 0;
 
     for (1..k_lim) |i| {
         const key_v = top_vals[i];
@@ -60,20 +80,22 @@ pub fn sampleFastF32(logits: []const f32, temperature: f32, top_k_raw: usize, to
         top_ids[j] = key_id;
     }
 
+    const active = found;
     const max_v = top_vals[0];
+    if (!std.math.isFinite(max_v)) return top_ids[0];
     var probs: [256]f32 = undefined;
     var sum: f32 = 0.0;
-    for (0..k_lim) |i| {
+    for (0..active) |i| {
         const p = @exp((top_vals[i] - max_v) * inv_t);
         probs[i] = p;
         sum += p;
     }
     if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
 
-    var eff_len: usize = k_lim;
+    var eff_len: usize = active;
     if (top_p > 0.0 and top_p < 1.0) {
         var cum: f32 = 0.0;
-        for (0..k_lim) |i| {
+        for (0..active) |i| {
             cum += probs[i] / sum;
             if (cum >= top_p) {
                 eff_len = i + 1;
@@ -194,13 +216,14 @@ pub const SamplerConfig = struct {
     }
 
     pub fn sampleSlice(self: *SamplerConfig, data_in: []const f32, allocator: std.mem.Allocator) !SampleResult {
+        if (data_in.len == 0) return error.NoAllowedToken;
         const masked: ?[]f32 = if (self.token_mask) |mask| try applyTokenMaskSlice(data_in, mask, allocator) else null;
         defer if (masked) |m| allocator.free(m);
         var data: []const f32 = masked orelse data_in;
 
         var penalized_buf: ?[]f32 = null;
         defer if (penalized_buf) |p| allocator.free(p);
-        if (self.repetition_penalty > 1.0) {
+        if (self.repetition_penalty > 0.0 and self.repetition_penalty != 1.0) {
             if (self.context_tokens) |ctx_tokens| {
                 if (ctx_tokens.len > 0) {
                     penalized_buf = try applyRepetitionPenaltySlice(data, ctx_tokens, self.repetition_penalty, allocator);
@@ -209,34 +232,59 @@ pub const SamplerConfig = struct {
             }
         }
 
+        const fallback_tok = firstAllowedToken(self.token_mask, data.len);
         var support: ?SparseDraftSupport = null;
         errdefer if (support) |*value| value.deinit(allocator);
-        const token: u32 = if (self.temperature <= 0.0)
-            argmaxSlice(data)
-        else if (self.top_p >= 1.0 and self.top_k >= data.len)
-            try temperatureSampleSlice(data, allocator, self.temperature, self.prng.random())
+        var token: u32 = if (self.temperature <= 0.0)
+            argmaxSliceWithFallback(data, fallback_tok)
+        else if (self.top_p >= 1.0 and (self.top_k == 0 or self.top_k >= data.len))
+            try temperatureSampleSlice(data, allocator, self.temperature, self.prng.random(), fallback_tok)
         else blk: {
-            const result = try topKTopPSampleSlice(data, allocator, self.temperature, self.top_k, self.top_p, self.prng.random(), self.want_support);
+            const result = try topKTopPSampleSlice(data, allocator, self.temperature, self.top_k, self.top_p, self.prng.random(), self.want_support, fallback_tok);
             support = result.support;
             break :blk result.token;
         };
+        if (!tokenAllowed(self.token_mask, token)) token = fallback_tok;
 
         const logprob: f32 = if (self.want_logprob) computeLogprobSlice(data, token) else 0.0;
         return .{ .token = token, .logprob = logprob, .support = support };
     }
 };
 
-fn temperatureSampleSlice(data: []const f32, allocator: std.mem.Allocator, temperature: f32, rand: std.Random) !u32 {
-    if (temperature <= 0.0) return argmaxSlice(data);
+fn argmaxSliceWithFallback(logits: []const f32, fallback_tok: u32) u32 {
+    if (logits.len == 0) return 0;
+    var max_idx: usize = fallback_tok;
+    var max_val: f32 = -std.math.inf(f32);
+    for (logits, 0..) |v, i| {
+        if (v > max_val) {
+            max_val = v;
+            max_idx = i;
+        }
+    }
+    return @intCast(max_idx);
+}
+
+fn temperatureSampleSlice(data: []const f32, allocator: std.mem.Allocator, temperature: f32, rand: std.Random, fallback_tok: u32) !u32 {
+    if (data.len == 0) return 0;
+    if (temperature <= 0.0) return argmaxSliceWithFallback(data, fallback_tok);
     const probs = try allocator.alloc(f32, data.len);
     defer allocator.free(probs);
-    var max_logit: f32 = data[0];
-    for (data[1..]) |v| max_logit = @max(max_logit, v);
+    var max_logit: f32 = -std.math.inf(f32);
+    var best_idx: usize = fallback_tok;
+    for (data, 0..) |v, i| {
+        if (!std.math.isNan(v) and v > max_logit) {
+            max_logit = v;
+            best_idx = i;
+        }
+    }
+    if (!std.math.isFinite(max_logit)) return @intCast(best_idx);
     var sum_exp: f32 = 0;
     for (data, 0..) |v, i| {
-        probs[i] = @exp((v - max_logit) / temperature);
-        sum_exp += probs[i];
+        const p = if (std.math.isNan(v)) 0.0 else @exp((v - max_logit) / temperature);
+        probs[i] = p;
+        sum_exp += p;
     }
+    if (!(sum_exp > 0.0) or !std.math.isFinite(sum_exp)) return @intCast(best_idx);
     for (probs) |*p| p.* /= sum_exp;
     return sampleFromProbs(probs, data.len, rand);
 }
@@ -249,18 +297,41 @@ fn topKTopPSampleSlice(
     p: f32,
     rand: std.Random,
     want_support: bool,
+    fallback_tok: u32,
 ) !SampleResult {
-    if (temperature <= 0.0) return .{ .token = argmaxSlice(data), .logprob = 0.0 };
-    const k_actual = @min(k, data.len);
-    if (k_actual == 0) return .{ .token = argmaxSlice(data), .logprob = 0.0 };
+    if (data.len == 0) return .{ .token = 0, .logprob = 0.0 };
+    if (temperature <= 0.0) return .{ .token = argmaxSliceWithFallback(data, fallback_tok), .logprob = 0.0 };
+    const k_actual = if (k == 0) data.len else @min(k, data.len);
+
+    const inv_t = 1.0 / temperature;
+    if (k_actual > 64) {
+        // Large-k / full-vocabulary (top_k == 0) path: collect in O(V) and sort in O(V log V)
+        // instead of O(V * k) insertion sort.
+        const all = try allocator.alloc(ScoredToken, data.len);
+        defer allocator.free(all);
+        var valid_len: usize = 0;
+        for (data, 0..) |v, i| {
+            const s = v * inv_t;
+            if (std.math.isNan(s) or std.math.isNegativeInf(s)) continue;
+            all[valid_len] = .{ .token = @intCast(i), .score = s };
+            valid_len += 1;
+        }
+        if (valid_len == 0) return .{ .token = fallback_tok, .logprob = 0.0 };
+        std.mem.sortUnstable(ScoredToken, all[0..valid_len], {}, struct {
+            fn desc(_: void, a: ScoredToken, b: ScoredToken) bool {
+                return a.score > b.score or (a.score == b.score and a.token < b.token);
+            }
+        }.desc);
+        const take = @min(k_actual, valid_len);
+        return sampleSorted(all[0..take], p, allocator, rand, want_support);
+    }
 
     const top = try allocator.alloc(ScoredToken, k_actual);
     defer allocator.free(top);
     var top_len: usize = 0;
-    const inv_t = 1.0 / temperature;
     for (data, 0..) |v, i| {
         const s = v * inv_t;
-        if (std.math.isNan(s)) continue;
+        if (std.math.isNan(s) or std.math.isNegativeInf(s)) continue;
         if (top_len == k_actual and s < top[top_len - 1].score) continue;
         var pos: usize = 0;
         while (pos < top_len and top[pos].score >= s) : (pos += 1) {}
@@ -270,7 +341,7 @@ fn topKTopPSampleSlice(
         while (j > pos) : (j -= 1) top[j] = top[j - 1];
         top[pos] = .{ .token = @intCast(i), .score = s };
     }
-    if (top_len == 0) return .{ .token = 0, .logprob = 0.0 };
+    if (top_len == 0) return .{ .token = fallback_tok, .logprob = 0.0 };
     return sampleSorted(top[0..top_len], p, allocator, rand, want_support);
 }
 
@@ -388,4 +459,33 @@ test "sampler sparse draft support is null for non-top-k sampling" {
     sampler.temperature = 0.0;
     result = try sampler.sampleSlice(&logits, allocator);
     try std.testing.expect(result.support == null);
+}
+
+test "top_k == 0 samples across full vocabulary and NaN respects token_mask" {
+    const allocator = std.testing.allocator;
+    const logits = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    var cfg = SamplerConfig.init(42);
+    cfg.temperature = 1.0;
+    cfg.top_k = 0;
+    cfg.top_p = 1.0;
+    var seen_nonzero = false;
+    for (0..32) |_| {
+        const res = try cfg.sampleSlice(&logits, allocator);
+        if (res.token != 0) seen_nonzero = true;
+    }
+    try std.testing.expect(seen_nonzero);
+
+    // Masked token 0 is forbidden; only token 3 is allowed and its logit is NaN.
+    const nan_logits = [_]f32{ 10.0, 10.0, 10.0, std.math.nan(f32) };
+    const mask = [_]u64{0b1000};
+    var masked_cfg = SamplerConfig.init(7);
+    masked_cfg.temperature = 1.0;
+    masked_cfg.top_k = 4;
+    masked_cfg.token_mask = &mask;
+    const r1 = try masked_cfg.sampleSlice(&nan_logits, allocator);
+    try std.testing.expectEqual(@as(u32, 3), r1.token);
+
+    masked_cfg.temperature = 0.0;
+    const r2 = try masked_cfg.sampleSlice(&nan_logits, allocator);
+    try std.testing.expectEqual(@as(u32, 3), r2.token);
 }

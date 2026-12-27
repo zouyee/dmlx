@@ -243,6 +243,7 @@ fn loadQuantWeight(
     var buf: [512]u8 = undefined;
     const weight_name = try std.fmt.bufPrint(&buf, "{s}.weight", .{base_name});
     const info = idx.get(weight_name) orelse return error.TensorNotFound;
+    if (info.shape.len < 2) return error.InvalidTensorShape;
     const packed_data = try idx.loadU32(weight_name, a);
 
     const scales_name = try std.fmt.bufPrint(&buf, "{s}.scales", .{base_name});
@@ -284,6 +285,7 @@ fn dequantAffineF32(
         try scratch.alloc(f32, 0);
     defer scratch.free(biases);
 
+    if (group_size == 0 or (group_size % 8) != 0 or (in_dim % group_size) != 0) return error.InvalidTensorShape;
     const out = try a.alloc(f32, out_dim * in_dim);
     const num_groups = in_dim / group_size;
     const packed_per_group = group_size / 8;

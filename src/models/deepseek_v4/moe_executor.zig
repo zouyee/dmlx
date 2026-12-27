@@ -584,9 +584,10 @@ pub const Dsv4MoeExecutor = struct {
         const x_dst: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_x).?));
         @memcpy(x_dst[0 .. batch_tokens * dim], x_normed_all[0 .. batch_tokens * dim]);
         const se_cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
+        var se_committed = false;
         var se_waited = false;
         defer {
-            if (!se_waited) c_mtl.dmlx_mtl_cmdbuf_wait(se_cb);
+            if (se_committed and !se_waited) c_mtl.dmlx_mtl_cmdbuf_wait(se_cb);
             c_mtl.dmlx_mtl_release(se_cb);
         }
         {
@@ -595,6 +596,7 @@ pub const Dsv4MoeExecutor = struct {
             self.encSharedExpert(enc, layer_idx, @intCast(batch_tokens));
             c_mtl.dmlx_mtl_enc_end(enc);
             c_mtl.dmlx_mtl_cmdbuf_commit(se_cb);
+            se_committed = true;
         }
 
         // Per-(token, rank) output staging so final accumulation matches scalar rank order.

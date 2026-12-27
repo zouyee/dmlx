@@ -231,15 +231,25 @@ fn handleResponsesStream(
 ) !void {
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
 
+    var mut_req = req;
+    openai_mod.resolveToolChoice(&mut_req) catch {
+        const err_body = try openai_mod.invalidRequestJson(allocator, "unsupported_tool_choice", "unsupported tool_choice (supported: \"auto\", \"none\")");
+        defer allocator.free(err_body);
+        status_out.* = 400;
+        try http_mod.writeJsonResponse(connection, io, 400, err_body);
+        return;
+    };
+
     // Tool definitions inject a leading system prompt (same as the chat
     // non-streaming path) so the model knows the native call format.
     var tool_system: ?[]u8 = null;
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try openai_mod.buildToolSystem(allocator, state, req);
+    tool_system = try openai_mod.buildToolSystem(allocator, state, mut_req);
+    const effective_has_tools = has_tools and (tool_system != null);
 
     // Build the prompt BEFORE committing SSE headers so preparation
     // failures still surface as a clean HTTP 400.
-    var prepared = openai_mod.preparePrompt(allocator, state, req, tool_system) catch |err| {
+    var prepared = openai_mod.preparePrompt(allocator, state, mut_req, tool_system) catch |err| {
         const msg = openai_mod.promptPreparationErrorMessage(err) orelse "prompt preparation failed";
         const err_body = try openai_mod.invalidRequestJson(allocator, @errorName(err), msg);
         defer allocator.free(err_body);
@@ -301,8 +311,8 @@ fn handleResponsesStream(
     var delta_buf = std.ArrayList(u8).empty;
     defer delta_buf.deinit(allocator);
     var finish_reason: []const u8 = "stop";
-    const family = openai_mod.toolFamily(state, req.model);
-    const thinking_off = openai_mod.isThinkingDisabled(state, req);
+    const family = openai_mod.toolFamily(state, mut_req.model);
+    const thinking_off = openai_mod.isThinkingDisabled(state, mut_req);
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     if (structured) |*sp| {
         if (family == .muse_glimmer and thinking_off) sp.startInContent();
@@ -326,17 +336,17 @@ fn handleResponsesStream(
             if (structured) |*sp| {
                 const c0 = sp.content().len;
                 try sp.feed(e.token_text);
-                early_stop = has_tools and !e.is_final and sp.shouldStop();
+                early_stop = effective_has_tools and !e.is_final and sp.shouldStop();
                 if (e.is_final or early_stop) try sp.finish();
                 delta = sp.content()[c0..];
-            } else if (think_filter.in_think or think_filter.strip_next_nl) {
+            } else if (think_filter.isActive()) {
                 const step = try think_filter.feed(delta);
                 think_consume = step.consume_len;
                 delta = step.content;
             }
             defer think_filter.consume(think_consume);
             if (delta.len > 0) {
-                if (has_tools) {
+                if (effective_has_tools) {
                     try all_text.appendSlice(allocator, delta);
                 } else {
                     deliverResponsesDelta(&sse, allocator, &delta_buf, &all_text, delta, resp_id, msg_id) catch |err| {
@@ -383,7 +393,7 @@ fn handleResponsesStream(
     // Tool turns: parse the buffered output; on any detected call emit
     // function_call items, otherwise fall through to the plain-text path
     // (the deltas were withheld, so emit the full text in one delta first).
-    if (has_tools) {
+    if (effective_has_tools) {
         const tool_text = if (structured) |*sp| sp.tool() else all_text.items;
         if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
             defer parse_result.deinit();

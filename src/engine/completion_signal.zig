@@ -112,8 +112,10 @@ pub const CompletionSignal = struct {
             .is_final = is_final,
             .finish_reason = finish_reason,
         }) catch {
+            if (is_final) self.done.store(true, .release);
             self.release();
             if (text_copy.len > 0) self.allocator.free(text_copy);
+            if (is_final) self.wakeWaiter();
             return;
         };
         if (is_final) self.done.store(true, .release);
@@ -131,10 +133,12 @@ pub const CompletionSignal = struct {
         }
         self.acquire();
         self.pending_tokens.appendSlice(self.allocator, events) catch {
+            if (any_final) self.done.store(true, .release);
             self.release();
             for (events) |ev| {
                 if (ev.token_text.len > 0) self.allocator.free(ev.token_text);
             }
+            if (any_final) self.wakeWaiter();
             return;
         };
         if (any_final) self.done.store(true, .release);

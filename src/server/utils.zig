@@ -95,10 +95,34 @@ pub fn anthropicErrorJsonAlloc(allocator: std.mem.Allocator, message: []const u8
     return out.toOwnedSlice(allocator);
 }
 
-/// Wait on a single fd via kernel `poll(2)` (replaces busy 1ms sleeps on non-blocking sockets).
+/// Wait on a single fd via kernel `poll(2)`, transparently retrying `EINTR`
+/// against the remaining monotonic deadline so signals do not abort active I/O.
 pub fn pollFd(fd: std.posix.fd_t, events: i16, timeout_ms: i32) i32 {
     var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-    return std.c.poll(&pfd, 1, timeout_ms);
+    if (timeout_ms <= 0) {
+        while (true) {
+            const rc = std.c.poll(&pfd, 1, timeout_ms);
+            if (rc < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return rc;
+        }
+    }
+    var rem_ms: i64 = timeout_ms;
+    var ts_start: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_start);
+    const start_ms: i64 = @as(i64, ts_start.sec) * 1000 + @divTrunc(@as(i64, ts_start.nsec), 1_000_000);
+    while (true) {
+        pfd[0].revents = 0;
+        const rc = std.c.poll(&pfd, 1, @intCast(rem_ms));
+        if (rc < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) {
+            var ts_now: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_now);
+            const now_ms: i64 = @as(i64, ts_now.sec) * 1000 + @divTrunc(@as(i64, ts_now.nsec), 1_000_000);
+            rem_ms = @as(i64, timeout_ms) - (now_ms - start_ms);
+            if (rem_ms <= 0) return 0;
+            continue;
+        }
+        return rc;
+    }
 }
 
 /// Detect the architecture name from config.json's "architectures" field.

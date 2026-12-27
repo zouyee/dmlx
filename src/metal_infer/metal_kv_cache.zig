@@ -185,7 +185,10 @@ pub const KvLayer = struct {
             if (grown.v_data) |b| mtl.dmlx_mtl_residency_add(rset, b);
             if (grown.k_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
             if (grown.v_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
-            if (commit_residency) mtl.dmlx_mtl_residency_commit(rset);
+            // Commit removal BEFORE self.deinit() releases the old MTLBuffers so
+            // MTLResidencySet never holds dangling non-owning allocations.
+            _ = commit_residency;
+            mtl.dmlx_mtl_residency_commit(rset);
         }
 
         const next_epoch = self.kv_epoch + 1;

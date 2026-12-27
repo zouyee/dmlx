@@ -171,9 +171,9 @@ pub fn parseMultipartForm(body: []const u8, boundary: []const u8) ?MultipartForm
         const part_start = hdr_end + 4;
         const next_delim = std.mem.indexOfPos(u8, body, part_start, delim) orelse break;
         var part_end = next_delim;
-        if (part_end >= 2 and body[part_end - 2] == '\r' and body[part_end - 1] == '\n') {
+        if (part_end >= part_start + 2 and body[part_end - 2] == '\r' and body[part_end - 1] == '\n') {
             part_end -= 2;
-        } else if (part_end >= 1 and body[part_end - 1] == '\n') {
+        } else if (part_end >= part_start + 1 and body[part_end - 1] == '\n') {
             part_end -= 1;
         }
         const part_data = body[part_start..part_end];
@@ -340,4 +340,15 @@ test "formatTranscriptResponse produces OpenAI json, text, verbose_json, srt, vt
     defer r_txt.deinit(allocator);
     try std.testing.expectEqualStrings("plain", r_txt.body);
     try std.testing.expectEqualStrings("text/plain; charset=utf-8", r_txt.content_type);
+}
+
+test "parseMultipartForm handles empty and short parts without underflow" {
+    const payload =
+        "--B\r\n" ++
+        "--B\r\n" ++
+        "Content-Disposition: form-data; name=\"file\"\r\n\r\n" ++
+        "\r\n" ++
+        "--B--\r\n";
+    const form = parseMultipartForm(payload, "B") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("", form.file_bytes.?);
 }

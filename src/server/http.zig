@@ -170,6 +170,12 @@ fn handleRequest(
                     expected_total = total;
                     if (dyn_buf.len() >= total) break;
                 } else {
+                    if (findHeaderValue(dyn_buf.items()[0..header_end], "transfer-encoding")) |te_str| {
+                        if (std.ascii.indexOfIgnoreCase(te_str, "chunked") != null) {
+                            try writeJsonResponse(connection, io, 411, "{\"error\":{\"message\":\"Transfer-Encoding: chunked is not supported; send Content-Length\",\"type\":\"invalid_request_error\",\"code\":\"length_required\"}}");
+                            return;
+                        }
+                    }
                     break; // No body expected
                 }
             }
@@ -184,6 +190,12 @@ fn handleRequest(
     }
 
     if (dyn_buf.len() == 0) return;
+    if (expected_total) |et| {
+        if (dyn_buf.len() < et) {
+            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Incomplete request body (early EOF)\",\"type\":\"invalid_request_error\",\"code\":\"incomplete_body\"}}");
+            return;
+        }
+    }
     const t_read_done = std.c.mach_absolute_time();
     const read_ms = @as(f64, @floatFromInt(t_read_done - t_http_enter)) * 125.0 / 3_000_000.0;
     const request = dyn_buf.items();
@@ -211,7 +223,10 @@ fn handleRequest(
         }
     }
 
-    const req_body: ?[]const u8 = if (header_end_cached) |he| request[he + 4 ..] else null;
+    const req_body: ?[]const u8 = if (header_end_cached) |he| blk_b: {
+        const body_end = if (expected_total) |et| @min(et, request.len) else request.len;
+        break :blk_b request[he + 4 .. body_end];
+    } else null;
     const req_hdrs: []const u8 = if (header_end_cached) |he| request[0..he] else "";
 
     if (std.mem.startsWith(u8, request, "POST /v1/chat/completions")) {
@@ -599,15 +614,23 @@ fn setNoSigPipe(fd: std.posix.fd_t) void {
     }
 }
 
-fn writeAllFd(fd: c_int, data: []const u8) !void {
+pub fn writeAllFd(fd: c_int, data: []const u8) !void {
     var remaining = data;
+    var ts_start: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_start);
+    const start_ms: i64 = @as(i64, ts_start.sec) * 1000 + @divTrunc(@as(i64, ts_start.nsec), 1_000_000);
     while (remaining.len > 0) {
         const n = unistd_c.write(fd, remaining.ptr, remaining.len);
         if (n < 0) {
             const err_no = std.c._errno().*;
             if (err_no == @intFromEnum(std.c.E.INTR)) continue;
             if (err_no == @intFromEnum(std.c.E.AGAIN)) {
-                if (utils_mod.pollFd(fd, std.c.POLL.OUT, 5000) <= 0) return error.WriteFailed;
+                var ts_now: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_now);
+                const now_ms: i64 = @as(i64, ts_now.sec) * 1000 + @divTrunc(@as(i64, ts_now.nsec), 1_000_000);
+                const rem_ms = 5000 - (now_ms - start_ms);
+                if (rem_ms <= 0) return error.WriteFailed;
+                if (utils_mod.pollFd(fd, std.c.POLL.OUT, @intCast(@min(rem_ms, 50))) < 0) return error.WriteFailed;
                 continue;
             }
             return error.WriteFailed;
@@ -618,11 +641,10 @@ fn writeAllFd(fd: c_int, data: []const u8) !void {
 }
 
 pub fn streamWriteAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
-    // Fallback: use the original buffered writer.
-    var buf: [4096]u8 = undefined;
-    var writer = stream.writer(io, &buf);
-    try writer.interface.writeAll(data);
-    try writer.interface.flush();
+    _ = io;
+    // Connections are O_NONBLOCK; route through writeAllFd + pollFd(POLL.OUT)
+    // so EAGAIN never triggers Zig 0.16 std.Io.Threaded errnoBug(.AGAIN).
+    try writeAllFd(stream.socket.handle, data);
 }
 
 /// Concurrent connection handler — runs in its own async fiber.

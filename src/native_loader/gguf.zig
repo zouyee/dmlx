@@ -269,8 +269,10 @@ pub const GgufStore = struct {
 
             if (std.mem.eql(u8, key, "general.alignment")) {
                 switch (val) {
-                    .uint => |a| if (a > 0 and (a & (a - 1)) == 0) {
+                    .uint => |a| if (a > 0 and a <= (1 << 20) and (a & (a - 1)) == 0) {
                         shard_align = a;
+                    } else {
+                        return error.CorruptGgufHeader;
                     },
                     else => {},
                 }
@@ -317,7 +319,7 @@ pub const GgufStore = struct {
             });
         }
 
-        const data_base = alignUp(reader.offset, shard_align);
+        const data_base = try alignUpChecked(reader.offset, shard_align);
 
         for (raw_list.items) |*rt| {
             var n_elems: u64 = 1;
@@ -330,7 +332,8 @@ pub const GgufStore = struct {
             const n_blocks = n_elems / bs;
             const data_len = std.math.mul(u64, n_blocks, ts) catch return error.CorruptGgufHeader;
             const abs_off = std.math.add(u64, data_base, rt.rel_offset) catch return error.CorruptGgufHeader;
-            if (abs_off + data_len > file_size) return error.CorruptGgufOffset;
+            const abs_end = std.math.add(u64, abs_off, data_len) catch return error.CorruptGgufOffset;
+            if (abs_end > file_size) return error.CorruptGgufOffset;
 
             const name_owned = try self.allocator.dupe(u8, rt.name);
             errdefer self.allocator.free(name_owned);
@@ -378,6 +381,7 @@ pub const GgufStore = struct {
             const name = std.mem.span(name_z);
             if (!std.mem.endsWith(u8, name, ".gguf")) continue;
             const full = try std.fs.path.join(allocator, &.{ path, name });
+            errdefer allocator.free(full);
             try files.append(allocator, full);
         }
         if (files.items.len == 0) return error.NoGgufFilesFound;
@@ -729,6 +733,11 @@ fn alignUp(v: u64, alignment: u64) u64 {
     return (v + alignment - 1) & ~(alignment - 1);
 }
 
+fn alignUpChecked(v: u64, alignment: u64) !u64 {
+    const bumped = std.math.add(u64, v, alignment - 1) catch return error.CorruptGgufHeader;
+    return bumped & ~(alignment - 1);
+}
+
 fn preadShard(pool: ?*sf.FdPool, shard_path: []const u8, dst: []u8, offset: u64) !void {
     if (pool) |p| {
         try sf.preadFullFd(try p.get(shard_path), dst, offset);
@@ -793,27 +802,38 @@ const FileCursor = struct {
         return out;
     }
 
+    const MAX_ARRAY_NESTING: u8 = 16;
+
     fn skipArray(self: *FileCursor) anyerror!u64 {
+        return self.skipArrayDepth(0);
+    }
+
+    fn skipArrayDepth(self: *FileCursor, depth: u8) anyerror!u64 {
+        if (depth >= MAX_ARRAY_NESTING) return error.InvalidGgufMetaType;
         const elem_t = std.enums.fromInt(MetaValueType, try self.readInt(u32)) orelse return error.InvalidGgufMetaType;
         const count = try self.readInt(u64);
         switch (elem_t) {
             .uint8, .int8, .bool_val => try self.skipBytes(count),
-            .uint16, .int16 => try self.skipBytes(count * 2),
-            .uint32, .int32, .float32 => try self.skipBytes(count * 4),
-            .uint64, .int64, .float64 => try self.skipBytes(count * 8),
-            .string, .array => for (0..count) |_| try self.skipMetaValue(elem_t),
+            .uint16, .int16 => try self.skipBytes(std.math.mul(u64, count, 2) catch return error.UnexpectedEof),
+            .uint32, .int32, .float32 => try self.skipBytes(std.math.mul(u64, count, 4) catch return error.UnexpectedEof),
+            .uint64, .int64, .float64 => try self.skipBytes(std.math.mul(u64, count, 8) catch return error.UnexpectedEof),
+            .string, .array => for (0..count) |_| try self.skipMetaValueDepth(elem_t, depth + 1),
         }
         return count;
     }
 
     fn skipMetaValue(self: *FileCursor, vt: MetaValueType) anyerror!void {
+        return self.skipMetaValueDepth(vt, 0);
+    }
+
+    fn skipMetaValueDepth(self: *FileCursor, vt: MetaValueType, depth: u8) anyerror!void {
         switch (vt) {
             .uint8, .int8, .bool_val => try self.skipBytes(1),
             .uint16, .int16 => try self.skipBytes(2),
             .uint32, .int32, .float32 => try self.skipBytes(4),
             .uint64, .int64, .float64 => try self.skipBytes(8),
             .string => try self.skipBytes(try self.readInt(u64)),
-            .array => _ = try self.skipArray(),
+            .array => _ = try self.skipArrayDepth(depth),
         }
     }
 
@@ -1010,4 +1030,63 @@ test "GgufStore parses v3 metadata and dequantizes Q8_0, Q4_K, Q6_K, IQ4_NL, Q2_
             try std.testing.expectApproxEqAbs(out256[g * 64 + k], recon, 0.2);
         }
     }
+}
+
+test "FileCursor.skipArray rejects count multiplication overflow" {
+    const tmp_path = "/tmp/dmlx_gguf_overflow_test.bin";
+    defer _ = std.c.unlink(tmp_path);
+
+    var raw: [12]u8 = undefined;
+    std.mem.writeInt(u32, raw[0..4], @intFromEnum(MetaValueType.uint64), .little);
+    std.mem.writeInt(u64, raw[4..12], std.math.maxInt(u64) / 4, .little);
+    {
+        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        try std.testing.expectEqual(@as(isize, raw.len), std.c.write(fd, &raw, raw.len));
+    }
+
+    const fd = std.c.open(tmp_path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    var cur: FileCursor = .{ .fd = fd, .file_size = raw.len };
+    try std.testing.expectError(error.UnexpectedEof, cur.skipArray());
+}
+
+test "GgufStore rejects excessive general.alignment" {
+    const allocator = std.testing.allocator;
+    const tmp_path = "/tmp/dmlx_gguf_bad_align.gguf";
+    defer _ = std.c.unlink(tmp_path);
+
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try buf.appendSlice(allocator, GGUF_MAGIC);
+    var u32b: [4]u8 = undefined;
+    var u64b: [8]u8 = undefined;
+    std.mem.writeInt(u32, &u32b, 3, .little);
+    try buf.appendSlice(allocator, &u32b); // version
+    std.mem.writeInt(u64, &u64b, 0, .little);
+    try buf.appendSlice(allocator, &u64b); // n_tensors
+    std.mem.writeInt(u64, &u64b, 1, .little);
+    try buf.appendSlice(allocator, &u64b); // n_kv
+
+    const key = "general.alignment";
+    std.mem.writeInt(u64, &u64b, key.len, .little);
+    try buf.appendSlice(allocator, &u64b);
+    try buf.appendSlice(allocator, key);
+    std.mem.writeInt(u32, &u32b, @intFromEnum(MetaValueType.uint64), .little);
+    try buf.appendSlice(allocator, &u32b);
+    std.mem.writeInt(u64, &u64b, @as(u64, 1) << 63, .little);
+    try buf.appendSlice(allocator, &u64b);
+
+    {
+        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        try std.testing.expectEqual(@as(isize, @intCast(buf.items.len)), std.c.write(fd, buf.items.ptr, buf.items.len));
+    }
+
+    var store = GgufStore.init(allocator);
+    defer store.deinit();
+    try std.testing.expectError(error.CorruptGgufHeader, store.addShard(tmp_path));
 }

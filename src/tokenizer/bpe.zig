@@ -1032,15 +1032,19 @@ pub const BpeTokenizer = struct {
     }
 
     fn encodeImpl(ptr: *anyopaque, text: []const u8, add_special_tokens: bool, allocator: std.mem.Allocator) ![]u32 {
-        _ = allocator;
         const self: *BpeTokenizer = @ptrCast(@alignCast(ptr));
-        return self.encode(text, add_special_tokens);
+        const res = try self.encode(text, add_special_tokens);
+        if (allocator.ptr == self.allocator.ptr and allocator.vtable == self.allocator.vtable) return res;
+        defer self.allocator.free(res);
+        return try allocator.dupe(u32, res);
     }
 
     fn decodeImpl(ptr: *anyopaque, ids: []const u32, allocator: std.mem.Allocator) ![]const u8 {
-        _ = allocator;
         const self: *BpeTokenizer = @ptrCast(@alignCast(ptr));
-        return self.decode(ids);
+        const res = try self.decode(ids);
+        if (allocator.ptr == self.allocator.ptr and allocator.vtable == self.allocator.vtable) return res;
+        defer self.allocator.free(res);
+        return try allocator.dupe(u8, res);
     }
 
     fn vocabSizeImpl(ptr: *anyopaque) usize {
@@ -1112,9 +1116,14 @@ fn parseNormalizer(allocator: std.mem.Allocator, val: std.json.Value) !pt.Normal
     if (std.mem.eql(u8, type_str, "Sequence")) {
         const arr = val.object.get("normalizers") orelse return .none;
         const items = try allocator.alloc(pt.Normalizer, arr.array.items.len);
-        errdefer allocator.free(items);
+        var built: usize = 0;
+        errdefer {
+            for (items[0..built]) |*it| it.deinit(allocator);
+            allocator.free(items);
+        }
         for (arr.array.items, 0..) |item, i| {
             items[i] = try parseNormalizer(allocator, item);
+            built += 1;
         }
         return .{ .sequence = .{ .normalizers = items } };
     } else if (std.mem.eql(u8, type_str, "Prepend")) {
@@ -1124,7 +1133,12 @@ fn parseNormalizer(allocator: std.mem.Allocator, val: std.json.Value) !pt.Normal
     } else if (std.mem.eql(u8, type_str, "Replace")) {
         const pattern = val.object.get("pattern") orelse return .none;
         const content = val.object.get("content") orelse return .none;
-        const pat_str = if (pattern.object.get("String")) |s| s.string else pattern.string;
+        if (content != .string) return .none;
+        const pat_str: []const u8 = switch (pattern) {
+            .string => |s| s,
+            .object => |o| if (o.get("String")) |s| (if (s == .string) s.string else return .none) else return .none,
+            else => return .none,
+        };
         const pat_owned = try allocator.dupe(u8, pat_str);
         errdefer allocator.free(pat_owned);
         const cont_owned = try allocator.dupe(u8, content.string);
@@ -1143,14 +1157,18 @@ fn parsePreTokenizer(allocator: std.mem.Allocator, val: std.json.Value) !pt.PreT
         // Parse each sub-pretokenizer, skipping unsupported ones (e.g., complex regex Split)
         // This ensures ByteLevel is still applied even if Split pattern is unsupported.
         var items_list = std.ArrayList(pt.PreTokenizer).empty;
-        defer items_list.deinit(allocator);
+        errdefer {
+            for (items_list.items) |*it| it.deinit(allocator);
+            items_list.deinit(allocator);
+        }
         for (arr.array.items) |item| {
-            const parsed = parsePreTokenizer(allocator, item) catch |err| {
+            var parsed = parsePreTokenizer(allocator, item) catch |err| {
                 // Skip unsupported sub-pretokenizers (e.g., complex regex Split)
                 // but continue parsing the rest (ByteLevel is critical)
                 std.log.debug("Skipping unsupported pre_tokenizer in Sequence: {}", .{err});
                 continue;
             };
+            errdefer parsed.deinit(allocator);
             try items_list.append(allocator, parsed);
         }
         if (items_list.items.len == 0) return error.InvalidPreTokenizer;
@@ -1223,7 +1241,12 @@ fn parseDecoder(allocator: std.mem.Allocator, val: std.json.Value) !pt.Decoder {
     } else if (std.mem.eql(u8, type_str, "Replace")) {
         const pattern = val.object.get("pattern") orelse return error.InvalidDecoder;
         const content = val.object.get("content") orelse return error.InvalidDecoder;
-        const pat_str = if (pattern.object.get("String")) |s| s.string else pattern.string;
+        if (content != .string) return error.InvalidDecoder;
+        const pat_str: []const u8 = switch (pattern) {
+            .string => |s| s,
+            .object => |o| if (o.get("String")) |s| (if (s == .string) s.string else return error.UnsupportedDecoder) else return error.UnsupportedDecoder,
+            else => return error.InvalidDecoder,
+        };
         const pat_owned = try allocator.dupe(u8, pat_str);
         errdefer allocator.free(pat_owned);
         const cont_owned = try allocator.dupe(u8, content.string);
@@ -1232,8 +1255,9 @@ fn parseDecoder(allocator: std.mem.Allocator, val: std.json.Value) !pt.Decoder {
         return .{ .fuse = .{} };
     } else if (std.mem.eql(u8, type_str, "Strip")) {
         const content = val.object.get("content") orelse return error.InvalidDecoder;
-        const start = if (val.object.get("start")) |v| @as(usize, @intCast(v.integer)) else 0;
-        const stop = if (val.object.get("stop")) |v| @as(usize, @intCast(v.integer)) else 0;
+        if (content != .string) return error.InvalidDecoder;
+        const start: usize = if (val.object.get("start")) |v| (if (v == .integer and v.integer >= 0) @intCast(v.integer) else return error.InvalidDecoder) else 0;
+        const stop: usize = if (val.object.get("stop")) |v| (if (v == .integer and v.integer >= 0) @intCast(v.integer) else return error.InvalidDecoder) else 0;
         const cont_owned = try allocator.dupe(u8, content.string);
         return .{ .strip = .{ .content = cont_owned, .start = start, .stop = stop } };
     } else if (std.mem.eql(u8, type_str, "ByteFallback")) {
@@ -1241,9 +1265,14 @@ fn parseDecoder(allocator: std.mem.Allocator, val: std.json.Value) !pt.Decoder {
     } else if (std.mem.eql(u8, type_str, "Sequence")) {
         const arr = val.object.get("decoders") orelse return error.InvalidDecoder;
         const items = try allocator.alloc(pt.Decoder, arr.array.items.len);
-        errdefer allocator.free(items);
+        var built: usize = 0;
+        errdefer {
+            for (items[0..built]) |*it| it.deinit(allocator);
+            allocator.free(items);
+        }
         for (arr.array.items, 0..) |item, i| {
             items[i] = try parseDecoder(allocator, item);
+            built += 1;
         }
         return .{ .sequence = .{ .decoders = items } };
     }

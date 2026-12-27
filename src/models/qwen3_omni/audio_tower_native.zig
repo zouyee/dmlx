@@ -54,7 +54,7 @@ const NativeConv2d = struct {
         const wi = idx.get(w_name) orelse return error.MissingTensor;
         if (wi.shape.len != 4) return error.UnexpectedConvShape;
         const is_bf16 = (wi.dtype == .BF16);
-        const elem_sz: usize = if (is_bf16) 2 else 4;
+        const is_f32 = (wi.dtype == .F32);
         const cout: usize = @intCast(wi.shape[0]);
 
         var cv: NativeConv2d = .{
@@ -64,29 +64,72 @@ const NativeConv2d = struct {
         };
         errdefer cv.deinit(rt);
 
-        if (wi.shape[3] == expected_in_c) {
-            cv.w = try loadRaw(rt, idx, pool, w_name);
+        const is_nhwc = (wi.shape[3] == expected_in_c and wi.shape[1] == 3 and wi.shape[2] == 3);
+        const is_nchw = (wi.shape[1] == expected_in_c and wi.shape[2] == 3 and wi.shape[3] == 3);
+        if (!is_nhwc and !is_nchw) return error.UnexpectedConvShape;
+
+        if (is_bf16 or is_f32) {
+            const elem_sz: usize = if (is_bf16) 2 else 4;
+            if (is_nhwc) {
+                cv.w = try loadRaw(rt, idx, pool, w_name);
+            } else {
+                const nb: usize = @intCast(wi.data_len);
+                const raw = try alloc.alloc(u8, nb);
+                defer alloc.free(raw);
+                try idx.preadInto(pool, w_name, raw);
+                cv.w = try rt.allocBuf(nb, false);
+                const dst: [*]u8 = @ptrCast(cv.w.ptr().?);
+                for (0..cout) |co| {
+                    for (0..3) |kh| {
+                        for (0..3) |kw| {
+                            for (0..expected_in_c) |ci| {
+                                const s_idx = (((co * expected_in_c + ci) * 3 + kh) * 3 + kw) * elem_sz;
+                                const d_idx = (((co * 3 + kh) * 3 + kw) * expected_in_c + ci) * elem_sz;
+                                @memcpy(dst[d_idx .. d_idx + elem_sz], raw[s_idx .. s_idx + elem_sz]);
+                            }
+                        }
+                    }
+                }
+            }
         } else {
-            // Transpose [Cout, Cin, 3, 3] -> [Cout, 3, 3, Cin]
-            const nb: usize = @intCast(wi.data_len);
-            const raw = try alloc.alloc(u8, nb);
-            defer alloc.free(raw);
-            try idx.preadInto(pool, w_name, raw);
-            cv.w = try rt.allocBuf(nb, false);
-            const dst: [*]u8 = @ptrCast(cv.w.ptr().?);
-            for (0..cout) |co| {
-                for (0..3) |kh| {
-                    for (0..3) |kw| {
-                        for (0..expected_in_c) |ci| {
-                            const s_idx = (((co * expected_in_c + ci) * 3 + kh) * 3 + kw) * elem_sz;
-                            const d_idx = (((co * 3 + kh) * 3 + kw) * expected_in_c + ci) * elem_sz;
-                            @memcpy(dst[d_idx .. d_idx + elem_sz], raw[s_idx .. s_idx + elem_sz]);
+            // F16 or other numeric dtype: decode via loadAsF32Into and store as F32.
+            const n_elems: usize = cout * expected_in_c * 9;
+            const tmp = try alloc.alloc(f32, n_elems);
+            defer alloc.free(tmp);
+            try idx.loadAsF32Into(pool, w_name, tmp, alloc);
+            cv.w = try rt.allocBuf(n_elems * @sizeOf(f32), false);
+            const dst = cv.w.asSlice(f32);
+            if (is_nhwc) {
+                @memcpy(dst[0..n_elems], tmp);
+            } else {
+                for (0..cout) |co| {
+                    for (0..3) |kh| {
+                        for (0..3) |kw| {
+                            for (0..expected_in_c) |ci| {
+                                const s_idx = ((co * expected_in_c + ci) * 3 + kh) * 3 + kw;
+                                const d_idx = ((co * 3 + kh) * 3 + kw) * expected_in_c + ci;
+                                dst[d_idx] = tmp[s_idx];
+                            }
                         }
                     }
                 }
             }
         }
-        cv.b = try loadRaw(rt, idx, pool, b_name);
+        if (is_bf16) {
+            cv.b = try loadRaw(rt, idx, pool, b_name);
+        } else {
+            const bi = idx.get(b_name) orelse return error.MissingTensor;
+            if (bi.dtype == .F32) {
+                cv.b = try loadRaw(rt, idx, pool, b_name);
+            } else {
+                const b_elems: usize = @intCast(bi.n_elems);
+                const tmp_b = try alloc.alloc(f32, b_elems);
+                defer alloc.free(tmp_b);
+                try idx.loadAsF32Into(pool, b_name, tmp_b, alloc);
+                cv.b = try rt.allocBuf(b_elems * @sizeOf(f32), false);
+                @memcpy(cv.b.asSlice(f32)[0..b_elems], tmp_b);
+            }
+        }
         return cv;
     }
 };
@@ -289,10 +332,15 @@ pub const AudioTowerNative = struct {
 
         // CB 1: 3x Conv2d stem
         try self.mm.begin();
-        try self.mm.conv2dS2P1Gelu(&b_in, &self.conv2d1.w, &self.conv2d1.b, &b_c1, @intCast(num_chunks), @intCast(mel_bins), @intCast(max_chunk_len), 1, @intCast(ds), self.conv2d1.is_bf16);
-        try self.mm.conv2dS2P1Gelu(&b_c1, &self.conv2d2.w, &self.conv2d2.b, &b_c2, @intCast(num_chunks), @intCast(h1), @intCast(w1), @intCast(ds), @intCast(ds), self.conv2d2.is_bf16);
-        try self.mm.conv2dS2P1Gelu(&b_c2, &self.conv2d3.w, &self.conv2d3.b, &b_c3, @intCast(num_chunks), @intCast(h2), @intCast(w2), @intCast(ds), @intCast(ds), self.conv2d3.is_bf16);
-        try self.mm.commitAndWait();
+        {
+            var mm_committed = false;
+            errdefer if (!mm_committed) self.mm.abort();
+            try self.mm.conv2dS2P1Gelu(&b_in, &self.conv2d1.w, &self.conv2d1.b, &b_c1, @intCast(num_chunks), @intCast(mel_bins), @intCast(max_chunk_len), 1, @intCast(ds), self.conv2d1.is_bf16);
+            try self.mm.conv2dS2P1Gelu(&b_c1, &self.conv2d2.w, &self.conv2d2.b, &b_c2, @intCast(num_chunks), @intCast(h1), @intCast(w1), @intCast(ds), @intCast(ds), self.conv2d2.is_bf16);
+            try self.mm.conv2dS2P1Gelu(&b_c2, &self.conv2d3.w, &self.conv2d3.b, &b_c3, @intCast(num_chunks), @intCast(h2), @intCast(w2), @intCast(ds), @intCast(ds), self.conv2d3.is_bf16);
+            try self.mm.commitAndWait();
+            mm_committed = true;
+        }
 
         // Transpose [B, H3, W3, C] -> unpadded [total_tokens, C * H3] in unified memory
         const feat_dim = ds * h3;
@@ -371,28 +419,33 @@ pub const AudioTowerNative = struct {
 
         // CB 2: conv_out + pos + ALL 32 encoder layers + ln_post + proj1 + GELU + proj2 in ONE CB!
         try self.mm.begin();
-        try self.conv_out.apply(&self.mm, &b_flat, &b_h, n_i32, false);
-        try self.mm.add(&b_h, &b_pos, &b_h, n_i32 * d_i32);
+        {
+            var mm_committed = false;
+            errdefer if (!mm_committed) self.mm.abort();
+            try self.conv_out.apply(&self.mm, &b_flat, &b_h, n_i32, false);
+            try self.mm.add(&b_h, &b_pos, &b_h, n_i32 * d_i32);
 
-        for (self.layers) |*layer| {
-            try self.mm.layerNorm(&b_h, &layer.ln1_w, &layer.ln1_b, &b_norm, n_i32, d_i32, 1e-5, layer.ln_is_bf16);
-            try layer.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
-            try layer.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
-            try layer.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
-            try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh, nh, hd, scale, window_aftercnn, null, 0);
-            try layer.out_proj.apply(&self.mm, &b_attn, &b_h, n_i32, true);
+            for (self.layers) |*layer| {
+                try self.mm.layerNorm(&b_h, &layer.ln1_w, &layer.ln1_b, &b_norm, n_i32, d_i32, 1e-5, layer.ln_is_bf16);
+                try layer.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
+                try layer.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
+                try layer.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
+                try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh, nh, hd, scale, window_aftercnn, null, 0);
+                try layer.out_proj.apply(&self.mm, &b_attn, &b_h, n_i32, true);
 
-            try self.mm.layerNorm(&b_h, &layer.ln2_w, &layer.ln2_b, &b_norm, n_i32, d_i32, 1e-5, layer.ln_is_bf16);
-            try layer.fc1.apply(&self.mm, &b_norm, &b_ffn, n_i32, false);
-            try self.mm.act(&b_ffn, &b_ffn, n_i32 * @as(i32, @intCast(ffn_dim)), .gelu_exact);
-            try layer.fc2.apply(&self.mm, &b_ffn, &b_h, n_i32, true);
+                try self.mm.layerNorm(&b_h, &layer.ln2_w, &layer.ln2_b, &b_norm, n_i32, d_i32, 1e-5, layer.ln_is_bf16);
+                try layer.fc1.apply(&self.mm, &b_norm, &b_ffn, n_i32, false);
+                try self.mm.act(&b_ffn, &b_ffn, n_i32 * @as(i32, @intCast(ffn_dim)), .gelu_exact);
+                try layer.fc2.apply(&self.mm, &b_ffn, &b_h, n_i32, true);
+            }
+
+            try self.mm.layerNorm(&b_h, &self.ln_post_w, &self.ln_post_b, &b_norm, n_i32, d_i32, 1e-5, self.ln_post_bf16);
+            try self.proj1.apply(&self.mm, &b_norm, &b_p1, n_i32, false);
+            try self.mm.act(&b_p1, &b_p1, n_i32 * d_i32, .gelu_exact);
+            try self.proj2.apply(&self.mm, &b_p1, &b_out, n_i32, false);
+            try self.mm.commitAndWait();
+            mm_committed = true;
         }
-
-        try self.mm.layerNorm(&b_h, &self.ln_post_w, &self.ln_post_b, &b_norm, n_i32, d_i32, 1e-5, self.ln_post_bf16);
-        try self.proj1.apply(&self.mm, &b_norm, &b_p1, n_i32, false);
-        try self.mm.act(&b_p1, &b_p1, n_i32 * d_i32, .gelu_exact);
-        try self.proj2.apply(&self.mm, &b_p1, &b_out, n_i32, false);
-        try self.mm.commitAndWait();
 
         const res = try self.allocator.alloc(f32, total_tokens * out_dim);
         const out_src: [*]const f32 = @ptrCast(@alignCast(b_out.constPtr().?));

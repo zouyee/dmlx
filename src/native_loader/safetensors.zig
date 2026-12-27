@@ -85,69 +85,98 @@ pub const TensorIndex = struct {
         if (fd < 0) return error.FileNotFound;
         defer _ = std.c.close(fd);
 
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0 or st.size < 8) return error.InvalidSafetensors;
+        const file_size: u64 = @intCast(st.size);
+
         // Read 8-byte little-endian header length
         var header_len_buf: [8]u8 = undefined;
-        const r1 = std.c.pread(fd, &header_len_buf, 8, 0);
-        if (r1 < 8) return error.InvalidSafetensors;
+        preadFullFd(fd, &header_len_buf, 0) catch return error.InvalidSafetensors;
         const header_len = std.mem.readInt(u64, &header_len_buf, .little);
         if (header_len > 256 * 1024 * 1024) return error.HeaderTooLarge;
+        const data_base = std.math.add(u64, 8, header_len) catch return error.InvalidSafetensors;
+        if (data_base > file_size) return error.InvalidSafetensors;
 
         // Read header JSON
         const header_buf = try self.allocator.alloc(u8, @intCast(header_len));
         defer self.allocator.free(header_buf);
-        const r2 = std.c.pread(fd, header_buf.ptr, @intCast(header_len), 8);
-        if (r2 < @as(isize, @intCast(header_len))) return error.InvalidSafetensors;
-
-        const data_base: u64 = 8 + header_len;
+        preadFullFd(fd, header_buf, 8) catch return error.InvalidSafetensors;
 
         // Parse JSON
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, header_buf, .{});
         defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidSafetensors;
 
         const obj = parsed.value.object;
         var it = obj.iterator();
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
             if (std.mem.eql(u8, name, "__metadata__")) continue;
-
+            if (entry.value_ptr.* != .object) return error.InvalidSafetensors;
             const info_obj = entry.value_ptr.*.object;
 
             // dtype
-            const dtype_str = info_obj.get("dtype") orelse continue;
-            const dtype = DType.fromStr(dtype_str.string) orelse continue;
+            const dtype_val = info_obj.get("dtype") orelse continue;
+            if (dtype_val != .string) return error.InvalidSafetensors;
+            const dtype = DType.fromStr(dtype_val.string) orelse continue;
 
             // shape
-            const shape_arr = (info_obj.get("shape") orelse continue).array;
-            var shape = try self.allocator.alloc(u64, shape_arr.items.len);
+            const shape_val = info_obj.get("shape") orelse continue;
+            if (shape_val != .array) return error.InvalidSafetensors;
+            const shape_arr = shape_val.array;
+            const shape = try self.allocator.alloc(u64, shape_arr.items.len);
+            var own_shape = true;
+            errdefer if (own_shape) self.allocator.free(shape);
             var n_elems: u64 = 1;
             for (shape_arr.items, 0..) |dim, i| {
+                if (dim != .integer or dim.integer < 0) return error.InvalidSafetensors;
                 shape[i] = @intCast(dim.integer);
-                n_elems *= shape[i];
+                n_elems = std.math.mul(u64, n_elems, shape[i]) catch return error.InvalidSafetensors;
             }
 
             // data_offsets
-            const offsets = (info_obj.get("data_offsets") orelse {
+            const offsets_val = info_obj.get("data_offsets") orelse {
                 self.allocator.free(shape);
+                own_shape = false;
                 continue;
-            }).array;
-            if (offsets.items.len != 2) {
-                self.allocator.free(shape);
-                continue;
+            };
+            if (offsets_val != .array) return error.InvalidSafetensors;
+            const offsets = offsets_val.array;
+            if (offsets.items.len != 2 or offsets.items[0] != .integer or offsets.items[1] != .integer) {
+                return error.InvalidSafetensors;
             }
+            if (offsets.items[0].integer < 0 or offsets.items[1].integer < 0) return error.InvalidSafetensors;
             const rel_start: u64 = @intCast(offsets.items[0].integer);
             const rel_end: u64 = @intCast(offsets.items[1].integer);
+            if (rel_end < rel_start) return error.InvalidSafetensors;
+            const abs_start = std.math.add(u64, data_base, rel_start) catch return error.InvalidSafetensors;
+            const abs_end = std.math.add(u64, data_base, rel_end) catch return error.InvalidSafetensors;
+            if (abs_end > file_size) return error.InvalidSafetensors;
             const data_len = rel_end - rel_start;
 
             const key = try self.allocator.dupe(u8, name);
+            var own_key = true;
+            errdefer if (own_key) self.allocator.free(key);
             const shard_copy = try self.allocator.dupe(u8, shard_path);
+            var own_shard = true;
+            errdefer if (own_shard) self.allocator.free(shard_copy);
+
+            if (self.entries.fetchRemove(name)) |old| {
+                self.allocator.free(old.key);
+                self.allocator.free(old.value.shape);
+                self.allocator.free(old.value.shard_path);
+            }
             try self.entries.put(key, .{
                 .dtype = dtype,
                 .shape = shape,
                 .shard_path = shard_copy,
-                .data_offset = data_base + rel_start,
+                .data_offset = abs_start,
                 .data_len = data_len,
                 .n_elems = n_elems,
             });
+            own_shape = false;
+            own_key = false;
+            own_shard = false;
         }
     }
 
@@ -365,15 +394,13 @@ pub const FdPool = struct {
         defer self.allocator.free(path_z);
         const fd = std.c.open(path_z.ptr, .{});
         if (fd < 0) return error.FileOpenFailed;
+        errdefer _ = std.c.close(fd);
         if (@import("builtin").os.tag == .macos) {
             // F_NOCACHE = 48 on macOS; ignore failure on non-caching filesystems.
             _ = std.c.fcntl(fd, 48, @as(c_int, 1));
         }
         const key = try self.allocator.dupe(u8, shard_path);
-        errdefer {
-            self.allocator.free(key);
-            _ = std.c.close(fd);
-        }
+        errdefer self.allocator.free(key);
         try self.fds.put(key, fd);
         return fd;
     }
@@ -567,14 +594,18 @@ pub fn buildIndex(allocator: std.mem.Allocator, model_dir: []const u8) !TensorIn
 
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
         defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidSafetensors;
 
         const weight_map = parsed.value.object.get("weight_map") orelse return error.NoWeightMap;
+        if (weight_map != .object) return error.NoWeightMap;
         var seen_shards = std.StringHashMap(void).init(allocator);
         defer seen_shards.deinit();
 
         var it = weight_map.object.iterator();
         while (it.next()) |entry| {
+            if (entry.value_ptr.* != .string) return error.InvalidShardPath;
             const shard_name = entry.value_ptr.*.string;
+            if (!isSafeShardRelPath(shard_name)) return error.InvalidShardPath;
             if (seen_shards.contains(shard_name)) continue;
             try seen_shards.put(shard_name, {});
 
@@ -590,6 +621,16 @@ pub fn buildIndex(allocator: std.mem.Allocator, model_dir: []const u8) !TensorIn
     defer allocator.free(single_path);
     try idx.addShard(single_path);
     return idx;
+}
+
+fn isSafeShardRelPath(path: []const u8) bool {
+    if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
+    if (std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var segs = std.mem.splitScalar(u8, path, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
 }
 
 test "FdPool preadInto, concat, pad, and transpose on real safetensors file" {
@@ -643,4 +684,32 @@ test "FdPool preadInto, concat, pad, and transpose on real safetensors file" {
     try std.testing.expectApproxEqAbs(@as(f32, 3.0), tr[1], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), tr[2], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), tr[3], 1e-6);
+}
+
+test "safetensors rejects path traversal and inverted offsets" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(!isSafeShardRelPath("../escape.safetensors"));
+    try std.testing.expect(!isSafeShardRelPath("/etc/passwd"));
+    try std.testing.expect(!isSafeShardRelPath("sub\\shard.safetensors"));
+    try std.testing.expect(isSafeShardRelPath("model-00001-of-00002.safetensors"));
+
+    const tmp_path = "/tmp/dmlx_test_bad_offsets.safetensors";
+    defer _ = std.c.unlink(tmp_path);
+    const header =
+        \\{"a":{"dtype":"BF16","shape":[2],"data_offsets":[8,4]}}
+    ;
+    {
+        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, header.len, .little);
+        _ = std.c.write(fd, &len_buf, 8);
+        _ = std.c.write(fd, header.ptr, header.len);
+        const pad = [_]u8{0} ** 16;
+        _ = std.c.write(fd, &pad, pad.len);
+    }
+    var idx = TensorIndex.init(allocator);
+    defer idx.deinit();
+    try std.testing.expectError(error.InvalidSafetensors, idx.addShard(tmp_path));
 }

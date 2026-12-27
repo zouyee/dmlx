@@ -22,11 +22,18 @@ pub const Diagnostic = schema.Diagnostic;
 /// Schema for `response_format: {"type": "json_object"}`: any JSON object.
 pub const json_object_schema = "{\"type\":\"object\"}";
 
-/// Check that `schema_text` compiles; `diag` explains a failure.
+/// Check that `schema_text` compiles and builds its initial byte automaton;
+/// `diag` explains a failure.
 pub fn validate(allocator: std.mem.Allocator, schema_text: []const u8, diag: *Diagnostic) !void {
     var g = automaton.Grammar.init(allocator);
     defer g.deinit();
     try schema.compile(&g, schema_text, diag);
+    var auto = automaton.Automaton.init(allocator, &g) catch |err| switch (err) {
+        error.GrammarTooDeep => return diag.set("response_format schema exceeds grammar nesting depth limit", .{}),
+        error.GrammarStateLimitExceeded => return diag.set("response_format schema exceeds grammar state limit", .{}),
+        else => return err,
+    };
+    auto.deinit();
 }
 
 test {

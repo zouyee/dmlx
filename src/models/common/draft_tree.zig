@@ -1296,197 +1296,160 @@ fn expandRejectTree(
     lookup_chain: []const u32,
     cost_model: VerifyCostModel,
 ) DraftTreeWithReject {
+    _ = lookup_chain;
+    _ = cost_model;
     var par_cands = [_]RejectParCands{.{}} ** 17;
-    const Item = struct {
-        value: f32,
+    const FrontierNode = struct {
         parent: i32,
-        depth: u8,
         tok: u32,
         cand_slot: u8,
+        depth: u8,
         draw_ord: u8,
-        on_chain: bool,
-        q_raw: f32,
-        cap: f32,
+        prior_score: f32,
     };
-    var queue_buf: [128]Item = undefined;
-    var queue_len: usize = 0;
-
-    const Expand = struct {
-        fn run(
-            sc: @TypeOf(scorer),
-            q_buf: *[128]Item,
-            q_len: *usize,
-            p_cands: *[17]RejectParCands,
-            v_lim: usize,
-            a_pos: i64,
-            s_seed: u64,
-            parent: i32,
-            parent_tok: u32,
-            parent_cand_slot: usize,
-            d: usize,
-            k_cap: usize,
-            max_ch: usize,
-            parent_score: f32,
-            inv_t: f32,
-            chain_tok: ?u32,
-            chain_len: usize,
-            cal_opt: ?*const DraftCalibration,
-        ) void {
-            const par_slot: usize = if (parent < 0) 0 else @as(usize, @intCast(parent)) + 1;
-            if (par_slot >= p_cands.len) return;
-            var pc = &p_cands[par_slot];
-            pc.num_cands = @intCast(k_cap);
-
-            var det: [16]f32 = undefined;
-            sc.fillRow(d, parent_tok, parent_cand_slot, pc.ids[0..k_cap], det[0..k_cap]);
-
-            var max_det: f32 = -std.math.inf(f32);
-            for (0..k_cap) |k| {
-                if (det[k] > max_det) max_det = det[k];
-            }
-            var w_sum: f32 = 0.0;
-            for (0..k_cap) |k| {
-                const w = @exp((det[k] - max_det) * inv_t);
-                pc.q[k] = w;
-                w_sum += w;
-            }
-            const inv_sum = 1.0 / @max(w_sum, 1e-30);
-            for (0..k_cap) |k| pc.q[k] *= inv_sum;
-
-            const rk = mix64(
-                s_seed +%
-                    (@as(u64, @intCast(@max(a_pos + @as(i64, @intCast(d)), 0))) *% 0x9E3779B97F4A7C15) ^
-                    (@as(u64, par_slot) *% 0x94D049BB133111EB) ^
-                    ((@as(u64, parent_tok) +% 1) *% 0xBF58476D1CE4E5B9),
-            );
-            pc.row_key = rk;
-
-            var g_key: [16]f32 = undefined;
-            for (0..k_cap) |k| {
-                g_key[k] = if (pc.q[k] > 0.0 and pc.ids[k] < v_lim)
-                    @log(pc.q[k]) + rowGumbel(rk, pc.ids[k])
-                else
-                    -std.math.inf(f32);
-            }
-
-            var taken = [_]bool{false} ** 16;
-            var left: f32 = 1.0;
-            var bound: f32 = parent_score;
-            const take = @min(max_ch, k_cap);
-            for (0..take) |c| {
-                var bk: ?usize = null;
-                for (0..k_cap) |k| {
-                    if (taken[k] or !std.math.isFinite(g_key[k])) continue;
-                    if (bk == null or g_key[k] > g_key[bk.?]) bk = k;
-                }
-                const drawn = bk orelse break;
-                taken[drawn] = true;
-                const is_chain = (chain_tok != null and pc.ids[drawn] == chain_tok.?);
-                const cap = left;
-                const est_p = if (cal_opt) |co| co.estimate(pc.q[drawn], d) else pc.q[drawn];
-                const own_raw = @min(est_p, cap);
-                const own = if (is_chain and chain_len >= 4)
-                    @max(own_raw, @min(cap, if (chain_len >= 8) @as(f32, 0.90) else @as(f32, 0.78)))
-                else
-                    own_raw;
-                left = @max(left - own_raw, 0.0);
-                bound = @min(bound, parent_score * own);
-                if (q_len.* < q_buf.len) {
-                    q_buf[q_len.*] = .{
-                        .value = bound,
-                        .parent = parent,
-                        .depth = @intCast(d + 1),
-                        .tok = pc.ids[drawn],
-                        .cand_slot = @intCast(drawn),
-                        .draw_ord = @intCast(c),
-                        .on_chain = is_chain,
-                        .q_raw = pc.q[drawn],
-                        .cap = cap,
-                    };
-                    q_len.* += 1;
-                }
-            }
-        }
-    }.run;
-
-    Expand(
-        scorer,
-        &queue_buf,
-        &queue_len,
-        &par_cands,
-        vocab_limit,
-        anchor_pos,
-        seed,
-        -1,
-        anchor_tok,
-        0,
-        0,
-        k_eff,
-        root_ch,
-        1.0,
-        inv_temp,
-        if (lookup_chain.len > 0) lookup_chain[0] else null,
-        lookup_chain.len,
-        cost_model.cal_override,
-    );
+    var frontier: [MAX_TREE_NODES + 1]FrontierNode = undefined;
+    var frontier_len: usize = 1;
+    frontier[0] = .{
+        .parent = -1,
+        .tok = anchor_tok,
+        .cand_slot = 0,
+        .depth = 0,
+        .draw_ord = 0,
+        .prior_score = 1.0,
+    };
 
     var raw: RawTree = .{};
     var raw_cand_slot: [MAX_TREE_NODES]u8 = .{0} ** MAX_TREE_NODES;
     var raw_draw_ord: [MAX_TREE_NODES]u8 = .{0} ** MAX_TREE_NODES;
-    while (raw.n < max_n and queue_len > 0) {
+
+    // Expand one parent atomically at a time. The child count `take` for each parent
+    // depends ONLY on that parent's deterministic proposal distribution `pc.q` and
+    // remaining budget (never on the Gumbel-Top-K draws `X_c` at that parent), so
+    // every node's sequential rejection step preserves the exact target distribution.
+    while (raw.n < max_n and frontier_len > 0) {
         var bi: usize = 0;
-        for (queue_buf[0..queue_len], 0..) |it, i| {
-            const best = queue_buf[bi];
-            if (it.value > best.value or
-                (it.value == best.value and it.parent == best.parent and it.draw_ord < best.draw_ord))
+        for (frontier[0..frontier_len], 0..) |fn_it, i| {
+            const best = frontier[bi];
+            if (fn_it.prior_score > best.prior_score or
+                (fn_it.prior_score == best.prior_score and fn_it.depth < best.depth) or
+                (fn_it.prior_score == best.prior_score and fn_it.depth == best.depth and fn_it.draw_ord < best.draw_ord))
             {
                 bi = i;
             }
         }
-        const it = queue_buf[bi];
-        queue_len -= 1;
-        queue_buf[bi] = queue_buf[queue_len];
+        const u = frontier[bi];
+        frontier_len -= 1;
+        frontier[bi] = frontier[frontier_len];
 
-        const n = raw.n;
-        raw.tokens[n] = it.tok;
-        raw.parents[n] = it.parent;
-        raw.depth[n] = it.depth;
-        raw.val[n] = if (it.value > 0.0) @log(it.value) else -std.math.inf(f32);
-        raw.q_raw[n] = it.q_raw;
-        raw.cap[n] = it.cap;
-        raw_cand_slot[n] = it.cand_slot;
-        raw_draw_ord[n] = it.draw_ord;
-        raw.n = n + 1;
+        if (u.depth >= P) continue;
+        const par_slot: usize = if (u.parent < 0) 0 else @as(usize, @intCast(u.parent)) + 1;
+        if (par_slot >= par_cands.len) continue;
+        var pc = &par_cands[par_slot];
+        pc.num_cands = @intCast(k_eff);
 
-        if (raw.n < max_n and it.depth < P and it.tok < vocab_limit) {
-            const next_ctok: ?u32 = if (it.on_chain and it.depth < lookup_chain.len) lookup_chain[it.depth] else null;
-            Expand(
-                scorer,
-                &queue_buf,
-                &queue_len,
-                &par_cands,
-                vocab_limit,
-                anchor_pos,
-                seed,
-                @intCast(n),
-                it.tok,
-                it.cand_slot,
-                it.depth,
-                k_eff,
-                deep_ch,
-                it.value,
-                inv_temp,
-                next_ctok,
-                lookup_chain.len,
-                cost_model.cal_override,
-            );
+        var det: [16]f32 = undefined;
+        scorer.fillRow(u.depth, u.tok, u.cand_slot, pc.ids[0..k_eff], det[0..k_eff]);
+
+        var max_det: f32 = -std.math.inf(f32);
+        for (0..k_eff) |k| {
+            if (det[k] > max_det) max_det = det[k];
+        }
+        var w_sum: f32 = 0.0;
+        for (0..k_eff) |k| {
+            const w = if (pc.ids[k] < vocab_limit and std.math.isFinite(det[k]))
+                @exp((det[k] - max_det) * inv_temp)
+            else
+                0.0;
+            pc.q[k] = w;
+            w_sum += w;
+        }
+        if (w_sum <= 0.0) continue;
+        const inv_sum = 1.0 / w_sum;
+        var q_sorted: [16]f32 = .{0.0} ** 16;
+        var n_valid: usize = 0;
+        for (0..k_eff) |k| {
+            pc.q[k] *= inv_sum;
+            if (pc.q[k] > 0.0) {
+                q_sorted[n_valid] = pc.q[k];
+                n_valid += 1;
+            }
+        }
+        // Sort descending to determine deterministic branch count from `pc.q` alone.
+        for (1..n_valid) |i| {
+            const kv = q_sorted[i];
+            var j = i;
+            while (j > 0 and kv > q_sorted[j - 1]) : (j -= 1) q_sorted[j] = q_sorted[j - 1];
+            q_sorted[j] = kv;
+        }
+        const avail = max_n - raw.n;
+        const max_ch = @min(if (u.parent < 0) root_ch else deep_ch, @min(avail, n_valid));
+        var take: usize = 0;
+        var cum_q: f32 = 0.0;
+        while (take < max_ch) : (take += 1) {
+            cum_q += q_sorted[take];
+            if (take > 0 and cum_q >= 0.98) {
+                take += 1;
+                break;
+            }
+        }
+        if (take == 0) continue;
+
+        const rk = mix64(
+            seed +%
+                (@as(u64, @intCast(@max(anchor_pos + @as(i64, @intCast(u.depth)), 0))) *% 0x9E3779B97F4A7C15) ^
+                (@as(u64, par_slot) *% 0x94D049BB133111EB) ^
+                ((@as(u64, u.tok) +% 1) *% 0xBF58476D1CE4E5B9),
+        );
+        pc.row_key = rk;
+
+        var g_key: [16]f32 = undefined;
+        for (0..k_eff) |k| {
+            g_key[k] = if (pc.q[k] > 0.0 and pc.ids[k] < vocab_limit)
+                @log(pc.q[k]) + rowGumbel(rk, pc.ids[k])
+            else
+                -std.math.inf(f32);
+        }
+
+        var taken = [_]bool{false} ** 16;
+        var left: f32 = 1.0;
+        for (0..take) |c| {
+            var bk: ?usize = null;
+            for (0..k_eff) |k| {
+                if (taken[k] or !std.math.isFinite(g_key[k])) continue;
+                if (bk == null or g_key[k] > g_key[bk.?]) bk = k;
+            }
+            const drawn = bk orelse break;
+            taken[drawn] = true;
+            const cap = left;
+            left = @max(left - pc.q[drawn], 0.0);
+
+            const n = raw.n;
+            const child_score = u.prior_score * pc.q[drawn];
+            raw.tokens[n] = pc.ids[drawn];
+            raw.parents[n] = u.parent;
+            raw.depth[n] = @intCast(u.depth + 1);
+            raw.val[n] = if (child_score > 0.0) @log(child_score) else -std.math.inf(f32);
+            raw.q_raw[n] = pc.q[drawn];
+            raw.cap[n] = cap;
+            raw_cand_slot[n] = @intCast(drawn);
+            raw_draw_ord[n] = @intCast(c);
+            raw.n = n + 1;
+
+            if (u.depth + 1 < P and pc.ids[drawn] < vocab_limit and frontier_len < frontier.len) {
+                frontier[frontier_len] = .{
+                    .parent = @intCast(n),
+                    .tok = pc.ids[drawn],
+                    .cand_slot = @intCast(drawn),
+                    .depth = @intCast(u.depth + 1),
+                    .draw_ord = @intCast(c),
+                    .prior_score = child_score,
+                };
+                frontier_len += 1;
+            }
         }
     }
 
-    const keep = if (cost_model.enabled() and cost_model.reject_prune and raw.n > 1)
-        cost_model.forReject().selectOptimalKeep(raw.val[0..raw.n])
-    else
-        raw.n;
+    const keep = raw.n;
 
     var old_to_new: [MAX_TREE_NODES]i32 = undefined;
     const tree = compactTreeDfs(&raw, keep, anchor_pos, raw_draw_ord[0..keep], &old_to_new);
@@ -2005,4 +1968,67 @@ test "DFlash2Config parses HuggingFace speculators schema (Gemma 4)" {
     try std.testing.expectEqual(@as(f32, 10000.0), cfg.rope_theta);
     try std.testing.expectEqual(@as(usize, 5), cfg.target_layer_count);
     try std.testing.expectEqualSlices(usize, &.{ 1, 17, 29, 47, 59 }, &cfg.target_layer_ids);
+}
+
+test "expandRejectTree preserves exact target distribution without selection bias" {
+    // Target p = [1/6, 5/6] over tokens {10, 20}, draft q = [3/4, 1/4].
+    // With max_nodes=2 (single-child draw) and max_nodes=3 (two-child draw),
+    // recursive rejection sampling using reject_rows[0] must recover exact p.
+    const cands = [_]i32{ 10, 20 };
+    const unary = [_]f32{ @log(@as(f32, 0.75)), @log(@as(f32, 0.25)) };
+    const table = [_]f32{ 0.0, 0.0 };
+    const p_target = [2]f32{ 1.0 / 6.0, 5.0 / 6.0 };
+
+    const budgets = [_]usize{ 2, 3 };
+    for (budgets) |max_nodes| {
+        var cnt0: usize = 0;
+        const trials: usize = 20_000;
+        for (0..trials) |t| {
+            const res = selectTreeRejectFromTableHost(
+                1,
+                2,
+                1,
+                &cands,
+                &unary,
+                &table,
+                99,
+                @intCast(t),
+                max_nodes,
+                2,
+                1.0,
+                0x517CC1B727220A95 +% @as(u64, @intCast(t)) *% 0x9E3779B97F4A7C15,
+            );
+            const rr = &res.reject_rows[0];
+            var q_rem = [2]f32{ rr.cand_q[0], rr.cand_q[1] };
+            var p_rem = p_target;
+            var picked: usize = 0;
+            var accepted = false;
+            for (0..4) |c| {
+                const ci = rr.child_idx[c];
+                if (ci == 0xFFFFFFFF) break;
+                const q_tot = q_rem[0] + q_rem[1];
+                const p_tot = p_rem[0] + p_rem[1];
+                const q_i = if (q_tot > 0.0) q_rem[ci] / q_tot else 0.0;
+                const p_i = if (p_tot > 0.0) p_rem[ci] / p_tot else 0.0;
+                const acc = if (q_i > 0.0) @min(@as(f32, 1.0), p_i / q_i) else 0.0;
+                if (rr.child_u[c] < acc) {
+                    picked = ci;
+                    accepted = true;
+                    break;
+                }
+                const r0 = @max(p_rem[0] / @max(p_tot, 1e-12) - q_rem[0] / @max(q_tot, 1e-12), 0.0);
+                const r1 = @max(p_rem[1] / @max(p_tot, 1e-12) - q_rem[1] / @max(q_tot, 1e-12), 0.0);
+                p_rem = .{ r0, r1 };
+                q_rem[ci] = 0.0;
+            }
+            if (!accepted) {
+                const r_sum = p_rem[0] + p_rem[1];
+                const p0 = if (r_sum > 0.0) p_rem[0] / r_sum else p_target[0];
+                picked = if (rr.fallback_u < p0) 0 else 1;
+            }
+            if (picked == 0) cnt0 += 1;
+        }
+        const emp0 = @as(f64, @floatFromInt(cnt0)) / @as(f64, @floatFromInt(trials));
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 6.0), emp0, 0.015);
+    }
 }

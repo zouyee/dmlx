@@ -233,6 +233,8 @@ pub const TurnCoordinator = struct {
             self.pending_prefetch = null;
         }
         _ = pthread.pthread_mutex_unlock(&self.mu);
+        _ = pthread.pthread_cond_destroy(&self.cond);
+        _ = pthread.pthread_mutex_destroy(&self.mu);
     }
 
     pub fn isTurnActive(self: *const TurnCoordinator) bool {

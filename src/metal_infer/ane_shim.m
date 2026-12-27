@@ -453,33 +453,69 @@ int dmlx_ane_shim_eval_async_events(
     if (!handle || !inputs || !outputs || n_inputs == 0 || n_outputs == 0) return -1;
     @autoreleasepool {
         DmlxAneModelBox *box = (__bridge DmlxAneModelBox *)handle;
+        id<MTLSharedEvent> sev = mtl_shared_event ? (__bridge id<MTLSharedEvent>)mtl_shared_event : nil;
         id ev_obj = nil;
-        if (mtl_shared_event && (wait_value > 0 || signal_value > 0)) {
+        if (sev && (wait_value > 0 || signal_value > 0)) {
             Class evs_cls = NSClassFromString(@"_ANESharedEvents");
             Class sig_cls = NSClassFromString(@"_ANESharedSignalEvent");
             Class wait_cls = NSClassFromString(@"_ANESharedWaitEvent");
-            id sev = (__bridge id)mtl_shared_event;
+            if (!evs_cls || !sig_cls || !wait_cls) {
+                if (signal_value > 0 && sev.signaledValue < signal_value) sev.signaledValue = signal_value;
+                if (cb) cb(cb_ctx, 0);
+                return -2;
+            }
             NSMutableArray *sigs = [NSMutableArray array];
             NSMutableArray *waits = [NSMutableArray array];
             if (signal_value > 0) {
-                [sigs addObject:[sig_cls signalEventWithValue:signal_value symbolIndex:0 eventType:0 sharedEvent:sev]];
+                id s_ev = [sig_cls signalEventWithValue:signal_value symbolIndex:0 eventType:0 sharedEvent:sev];
+                if (!s_ev) {
+                    if (sev.signaledValue < signal_value) sev.signaledValue = signal_value;
+                    if (cb) cb(cb_ctx, 0);
+                    return -2;
+                }
+                [sigs addObject:s_ev];
             }
             if (wait_value > 0) {
-                [waits addObject:[wait_cls waitEventWithValue:wait_value sharedEvent:sev eventType:0]];
+                id w_ev = [wait_cls waitEventWithValue:wait_value sharedEvent:sev eventType:0];
+                if (!w_ev) {
+                    if (signal_value > 0 && sev.signaledValue < signal_value) sev.signaledValue = signal_value;
+                    if (cb) cb(cb_ctx, 0);
+                    return -2;
+                }
+                [waits addObject:w_ev];
             }
             ev_obj = [evs_cls sharedEventsWithSignalEvents:sigs waitEvents:waits];
+            if (!ev_obj) {
+                if (signal_value > 0 && sev.signaledValue < signal_value) sev.signaledValue = signal_value;
+                if (cb) cb(cb_ctx, 0);
+                return -2;
+            }
         }
         id req = make_ane_request(inputs, n_inputs, outputs, n_outputs, ev_obj);
-        if (!req) return -2;
-        if (cb) {
-            [req setCompletionHandler:^(BOOL success, NSError *error) {
-                (void)error;
-                cb(cb_ctx, success ? 1 : 0);
-            }];
+        if (!req) {
+            if (sev && signal_value > 0 && sev.signaledValue < signal_value) sev.signaledValue = signal_value;
+            if (cb) cb(cb_ctx, 0);
+            return -2;
         }
+        __block _Atomic int finished = 0;
+        void (^finish)(BOOL) = ^(BOOL success) {
+            if (atomic_exchange(&finished, 1)) return;
+            if (!success && sev && signal_value > 0 && sev.signaledValue < signal_value) {
+                sev.signaledValue = signal_value;
+            }
+            if (cb) cb(cb_ctx, success ? 1 : 0);
+        };
+        [req setCompletionHandler:^(BOOL success, NSError *error) {
+            (void)error;
+            finish(success);
+        }];
         NSError *err = nil;
         BOOL ok = [box->client evaluateWithModel:box->model options:@{} request:req qos:qos error:&err];
-        return ok ? 0 : -3;
+        if (!ok) {
+            finish(NO);
+            return -3;
+        }
+        return 0;
     }
 }
 

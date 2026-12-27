@@ -236,7 +236,7 @@ pub const Reader = struct {
                 return err;
             };
             if (n == 0) return .closed;
-            if (self.available().len + n > self.max_payload_bytes + 16) return error.PayloadTooLarge;
+            if (self.available().len + n > self.max_payload_bytes + 16 + tmp.len) return error.PayloadTooLarge;
             try self.buf.appendSlice(self.allocator, tmp[0..n]);
         }
     }
@@ -245,9 +245,16 @@ pub const Reader = struct {
         const data = self.available();
         if (data.len < 2) return null;
         const fin = (data[0] & 0x80) != 0;
-        const opcode: Opcode = @enumFromInt(@as(u4, @truncate(data[0] & 0x0F)));
+        const opcode_raw: u4 = @truncate(data[0] & 0x0F);
+        const opcode: Opcode = @enumFromInt(opcode_raw);
         const masked = (data[1] & 0x80) != 0;
         const len7: u8 = data[1] & 0x7F;
+
+        // RFC 6455 §5.5: control frames (opcode >= 0x8) MUST NOT be fragmented
+        // and MUST have a payload length of 125 bytes or less.
+        if ((opcode_raw & 0x08) != 0 and (!fin or len7 > 125)) {
+            return error.ProtocolError;
+        }
 
         var pos: usize = 2;
         var payload_len: usize = len7;
@@ -355,4 +362,36 @@ test "WebSocket Reader decodes masked, extended-length, and fragmented frames" {
     defer m3.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 200), m3.payload.len);
     try std.testing.expectEqualSlices(u8, &f4_body, m3.payload);
+}
+
+test "WebSocket Reader rejects fragmented or >125-byte control frames" {
+    const allocator = std.testing.allocator;
+
+    // Case 1: fragmented ping (!FIN, opcode=0x9)
+    {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[0]);
+        defer _ = std.c.close(fds[1]);
+        const bad = [_]u8{ 0x09, 0x00 };
+        try writeAllNonBlocking(fds[1], std.testing.io, &bad);
+        var reader = Reader.init(allocator, fds[0], 1024);
+        defer reader.deinit();
+        try std.testing.expectError(error.ProtocolError, reader.readMessage(std.testing.io, 0));
+    }
+
+    // Case 2: ping with 126-byte extended payload
+    {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[0]);
+        defer _ = std.c.close(fds[1]);
+        const bad_hdr = [_]u8{ 0x89, 126, 0, 126 };
+        const body = [_]u8{'p'} ** 126;
+        try writeAllNonBlocking(fds[1], std.testing.io, &bad_hdr);
+        try writeAllNonBlocking(fds[1], std.testing.io, &body);
+        var reader = Reader.init(allocator, fds[0], 1024);
+        defer reader.deinit();
+        try std.testing.expectError(error.ProtocolError, reader.readMessage(std.testing.io, 0));
+    }
 }

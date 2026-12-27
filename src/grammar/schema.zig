@@ -26,7 +26,7 @@ pub const Diagnostic = struct {
         return self.buf[0..self.len];
     }
 
-    fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) error{UnsupportedSchema} {
+    pub fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) error{UnsupportedSchema} {
         const out = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..];
         self.len = out.len;
         return error.UnsupportedSchema;

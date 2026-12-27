@@ -889,7 +889,7 @@ kernel void q38_kv_norm_rope_write_bf16_tpl(
     const float eps = as_type<float>(params[2]);
     const uint h = tgid.x, l = tgid.y;
     const uint in_off = (l * HKV + h) * D;
-    const uint dst_off = (h * cap + old_len + l) * D;
+    const size_t dst_off = ((size_t)h * (size_t)cap + (size_t)(old_len + l)) * D;
     v_slab[dst_off + tid] = v_lin[in_off + tid];
     threadgroup float red[8];
     threadgroup bfloat16_t sh[RD];
@@ -1012,7 +1012,8 @@ inline void q38_sdpa_verify_dense_impl(
     const int prefix_len = int(params[8]), prefix_cap = int(params[9]);
     const int t_begin = IS_SPLIT ? (split * chunk) : 0;
     const int t_end = IS_SPLIT ? min(t_begin + chunk, T) : T;
-    const int khs = cap * D, pkhs = prefix_cap * D, tail_T = T - prefix_len;
+    const size_t khs = (size_t)cap * D, pkhs = (size_t)prefix_cap * D;
+    const int tail_T = T - prefix_len;
     if (IS_SPLIT && t_begin >= t_end) {
         if (ltid < 8u) {
             ml_part[((split * 24 + qh) * 8 + int(ltid)) * 2] = -INFINITY;
@@ -1031,10 +1032,10 @@ inline void q38_sdpa_verify_dense_impl(
     simdgroup_matrix<bfloat16_t, 8, 8> qa[8];
     #pragma unroll
     for (int dk = 0; dk < 8; ++dk) simdgroup_load(qa[dk], qp + dk * 8, D);
-    const device bfloat16_t* kh = k + h * khs + int(sg) * 64;
-    const device bfloat16_t* vh = v + h * khs + int(sg) * 64;
-    const device bfloat16_t* pkh = pk + h * pkhs + int(sg) * 64;
-    const device bfloat16_t* pvh = pv + h * pkhs + int(sg) * 64;
+    const device bfloat16_t* kh = k + (size_t)h * khs + int(sg) * 64;
+    const device bfloat16_t* vh = v + (size_t)h * khs + int(sg) * 64;
+    const device bfloat16_t* pkh = pk + (size_t)h * pkhs + int(sg) * 64;
+    const device bfloat16_t* pvh = pv + (size_t)h * pkhs + int(sg) * 64;
 
     simdgroup_matrix<float, 8, 8> o[8];
     #pragma unroll
@@ -1045,9 +1046,11 @@ inline void q38_sdpa_verify_dense_impl(
     short fn = ((qid & 2) << 1) + short((lane & 1u) << 1);
     const int fast_limit = min(t_end, use_mask ? mask_prefix_len : (T - L));
 
-    for (int t0 = t_begin; t0 < t_end; t0 += BK) {
-        const bool is_fast = (t0 + BK <= fast_limit);
+    for (int t0 = t_begin; t0 < t_end; ) {
         const bool in_prefix = (t0 < prefix_len);
+        const int seg_end = in_prefix ? min(t_end, prefix_len) : t_end;
+        const int step = min(BK, seg_end - t0);
+        const bool is_fast = (step == BK) && (t0 + BK <= fast_limit);
         const device bfloat16_t* kh_seg = in_prefix ? pkh : kh;
         const device bfloat16_t* vh_seg = in_prefix ? pvh : vh;
         const int seg_off = in_prefix ? 0 : prefix_len;
@@ -1061,8 +1064,8 @@ inline void q38_sdpa_verify_dense_impl(
             #pragma unroll
             for (int dk = 0; dk < 8; ++dk) {
                 simdgroup_matrix<bfloat16_t, 8, 8> kb0, kb1;
-                simdgroup_load(kb0, kh_seg + ts0 * D + dk * 8, D, ulong2(0, 0), true);
-                simdgroup_load(kb1, kh_seg + ts1 * D + dk * 8, D, ulong2(0, 0), true);
+                simdgroup_load(kb0, kh_seg + (size_t)ts0 * D + dk * 8, D, ulong2(0, 0), true);
+                simdgroup_load(kb1, kh_seg + (size_t)ts1 * D + dk * 8, D, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s0, qa[dk], kb0, s0);
                 simdgroup_multiply_accumulate(s1, qa[dk], kb1, s1);
             }
@@ -1087,7 +1090,7 @@ inline void q38_sdpa_verify_dense_impl(
                 for (int e = 0; e < 2; ++e) {
                     int col = cp + e, c = col >> 3, base = t0 + c * 8;
                     int key = seg_off + max(0, min(base - seg_off, seg_T - 8)) + (col & 7);
-                    bool ok = r < L && key >= base && key < t_end;
+                    bool ok = r < L && key >= base && key < seg_end;
                     if (use_mask) { if (ok && key >= mask_prefix_len) ok = mask_in[r * L + (key - mask_prefix_len)] != 0; }
                     else ok = ok && key <= T - L + r;
                     float val = Sp[spb + col] + Sp[spb + 8 * SS + col] + Sp[spb + 16 * SS + col] + Sp[spb + 24 * SS + col];
@@ -1108,12 +1111,13 @@ inline void q38_sdpa_verify_dense_impl(
             #pragma unroll
             for (int j = 0; j < 8; j += 2) {
                 simdgroup_matrix<bfloat16_t, 8, 8> vb0, vb1;
-                simdgroup_load(vb0, vh_seg + ts * D + j * 8, D);
-                simdgroup_load(vb1, vh_seg + ts * D + (j + 1) * 8, D);
+                simdgroup_load(vb0, vh_seg + (size_t)ts * D + j * 8, D);
+                simdgroup_load(vb1, vh_seg + (size_t)ts * D + (j + 1) * 8, D);
                 simdgroup_multiply_accumulate(o[j], pa, vb0, o[j]);
                 simdgroup_multiply_accumulate(o[j + 1], pa, vb1, o[j + 1]);
             }
         }
+        t0 += step;
     }
     if (IS_SPLIT) {
         device float* ob = o_part + ((split * 24 + qh) * 8) * D + int(sg) * 64;

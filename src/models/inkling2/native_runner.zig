@@ -466,7 +466,6 @@ pub const Inkling2NativeRunner = struct {
 
         fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const Inkling2Config, use_q8: bool, max_draft: usize) !*ExtraSlot {
             const es = try allocator.create(ExtraSlot);
-            errdefer allocator.destroy(es);
             es.* = .{
                 .spec = native_spec.NativeSpecPlanner.init(allocator, max_draft),
             };
@@ -1211,7 +1210,7 @@ pub const Inkling2NativeRunner = struct {
         }
 
         const rem_tokens = tokens[pos_off..];
-        for (&self.visits) |*v| try v.ensureCap(&self.rt, @intCast(rem_tokens.len));
+        try self.ensureVisitsCapSynced(&self.visits, @intCast(rem_tokens.len));
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
 
         if (rem_tokens.len == 1 and total_vis_rows == 0) {
@@ -1398,15 +1397,7 @@ pub const Inkling2NativeRunner = struct {
             0,
         );
 
-        var need_sync = false;
-        for (&self.visits) |*v| {
-            if (v.cache_len + @as(i32, @intCast(L)) + 1 > v.cache_cap) {
-                need_sync = true;
-                break;
-            }
-        }
-        if (need_sync) ink2_nv.inkling2_native_sync(self.eng);
-        for (&self.visits) |*v| try v.ensureCap(&self.rt, @intCast(L));
+        try self.ensureVisitsCapSynced(&self.visits, @intCast(L));
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
         for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
 
@@ -1548,7 +1539,18 @@ pub const Inkling2NativeRunner = struct {
         }
     }
 
+    fn ensureVisitsCapSynced(self: *Inkling2NativeRunner, visits: *[MAX_VISITS]NativeVisitState, add_tokens: i32) !void {
+        for (visits) |*v| {
+            if (v.cache_len + add_tokens + 1 > v.cache_cap) {
+                ink2_nv.inkling2_native_sync(self.eng);
+                break;
+            }
+        }
+        for (visits) |*v| try v.ensureCap(&self.rt, add_tokens);
+    }
+
     pub fn prefillSlot(self: *Inkling2NativeRunner, slot: usize, tokens: []const u32) !u32 {
+        self.flushPendingPrefixSave();
         if (slot == 0) {
             try self.reset();
             return self.forwardTokens(tokens, null);
@@ -1747,6 +1749,12 @@ pub const Inkling2NativeRunner = struct {
             }
         }
 
+        var slot_seeds: [4]u64 = .{ 0, 0, 0, 0 };
+        if (sample_params) |ps| {
+            for (0..B) |i| {
+                if (ps[i].temperature > 0.0) slot_seeds[i] = ps[i].rand.int(u64);
+            }
+        }
         if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             // Joint calibrated budget of 6 drafts across B=2 stays inside the single M=8 MMA tile
             // (2 anchors + 6 drafts = 8 rows) while dynamically routing drafts to the higher-confidence stream.
@@ -1765,7 +1773,7 @@ pub const Inkling2NativeRunner = struct {
                     4,
                     .{ t0, t1 },
                     .{ tp0, tp1 },
-                    .{ 0, 0 },
+                    .{ slot_seeds[need_df2_idx[0]], slot_seeds[need_df2_idx[1]] },
                     &pair_toks,
                     &pair_pars,
                     &pair_lens,
@@ -1852,7 +1860,7 @@ pub const Inkling2NativeRunner = struct {
                 const p = ps[i];
                 if (p.temperature > 0.0) {
                     any_sampled = true;
-                    const seed = p.rand.int(u64);
+                    const seed = slot_seeds[i];
                     const eff_k: u32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
                     const eff_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
                     for (0..slot_L[i]) |r| {

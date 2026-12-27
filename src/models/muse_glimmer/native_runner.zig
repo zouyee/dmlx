@@ -320,8 +320,6 @@ const MuseTraits = struct {
         const prefill_chunk = c_abi_runner.effectivePrefillChunk();
         const chunk_buf = try runner.allocator.alloc(f32, prefill_chunk * h);
         defer runner.allocator.free(chunk_buf);
-        const logits_chunk = try runner.allocator.alloc(f32, prefill_chunk * vocab);
-        defer runner.allocator.free(logits_chunk);
 
         var vis_cursor: usize = 0;
         var offset: usize = 0;
@@ -342,18 +340,17 @@ const MuseTraits = struct {
                     for (dst) |*v| v.* *= inv_rms;
                 }
             }
-            if (muse_nv.muse_glimmer_native_forward(
+            if (muse_nv.muse_glimmer_native_forward_embeds(
                 runner.eng,
                 chunk_buf.ptr,
                 @intCast(chunk_len),
                 runner.pos,
-                if (is_last) logits_chunk.ptr else null,
+                1,
+                if (is_last) out_logits_f32.ptr else null,
+                null,
                 null,
             ) != 0) return error.MuseNativeForwardFailed;
-            if (is_last) {
-                const last_off = (chunk_len - 1) * vocab;
-                @memcpy(out_logits_f32[0..vocab], logits_chunk[last_off .. last_off + vocab]);
-            }
+            try runner.observePrefillTaps(0, offset, chunk_len, tokens.len, is_last, tokens.len == 1);
             runner.pos += @intCast(chunk_len);
             offset += chunk_len;
         }

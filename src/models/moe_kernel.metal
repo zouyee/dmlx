@@ -365,25 +365,27 @@ kernel void dequant_matvec_affine_v2(
     device const float* br[NR0];
     for (short r = 0; r < NR0; ++r) {
         if (row0 + r < (int)out_dim) {
-            wr[r] = W_packed + (row0 + r) * pc;
-            sr[r] = scales + (row0 + r) * num_groups;
-            br[r] = biases + (row0 + r) * num_groups;
+            wr[r] = W_packed + (size_t)(row0 + r) * pc;
+            sr[r] = scales + (size_t)(row0 + r) * num_groups;
+            br[r] = biases + (size_t)(row0 + r) * num_groups;
         }
     }
 
     float sumf[NR0] = { 0.0f, 0.0f };
     for (int gg = g0; gg < (int)num_groups; gg += NSG * NQ) {
-        const uint xb = (uint)gg * group_size + (uint)il * 8u;
-        float xv[8];
-        #pragma unroll
-        for (uint i = 0u; i < 8u; ++i) xv[i] = x_row[xb + i];
-        for (short r = 0; r < NR0; ++r) {
-            if (row0 + r >= (int)out_dim) continue;
-            const float sc = sr[r][gg], bi = br[r][gg];
-            const uint32_t pw = wr[r][gg * ppg + (uint)il];
+        for (uint p = (uint)il; p < ppg; p += (uint)TPG) {
+            const uint xb = (uint)gg * group_size + p * 8u;
+            float xv[8];
             #pragma unroll
-            for (uint i = 0u; i < 8u; ++i) {
-                sumf[r] += fma(float((pw >> (i * 4u)) & 0xFu), sc * xv[i], bi * xv[i]);
+            for (uint i = 0u; i < 8u; ++i) xv[i] = x_row[xb + i];
+            for (short r = 0; r < NR0; ++r) {
+                if (row0 + r >= (int)out_dim) continue;
+                const float sc = sr[r][gg], bi = br[r][gg];
+                const uint32_t pw = wr[r][(size_t)gg * ppg + p];
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    sumf[r] += fma(float((pw >> (i * 4u)) & 0xFu), sc * xv[i], bi * xv[i]);
+                }
             }
         }
     }
@@ -616,7 +618,7 @@ kernel void mla_sdpa_decode_tg_tpl(
     uint tg [[threads_per_threadgroup]]
 ) {
     if (head >= n_heads) return;
-    threadgroup float red[32], t_m, t_s, t_score;
+    threadgroup float red[32], t_m, t_s, t_corr, t_p;
     device const QT* qh = q + (uint64_t)head * head_dim;
     if (lid == 0u) { t_m = -INFINITY; t_s = 0.0f; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -638,18 +640,23 @@ kernel void mla_sdpa_decode_tg_tpl(
             float tot = 0.0f;
             const uint n_sg = (tg + 31u) / 32u;
             for (uint g = 0u; g < n_sg; ++g) tot += red[g];
-            t_score = tot * scale;
+            const float score = tot * scale;
+            const float m_old = t_m;
+            const float m_new = max(m_old, score);
+            const float corr = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+            const float p = exp(score - m_new);
+            t_corr = corr;
+            t_p = p;
+            t_s = t_s * corr + p;
+            t_m = m_new;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float score = t_score, m_old = t_m, m_new = max(m_old, score);
-        const float corr = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-        const float p = exp(score - m_new);
+        const float corr = t_corr, p = t_p;
         for (uint i = 0u; i < n_slots; ++i) {
             const uint d = lid + i * tg;
             if (d < head_dim) acc[i] = acc[i] * corr + p * float(kvk[d]);
         }
-        if (lid == 0u) { t_s = t_s * corr + p; t_m = m_new; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 

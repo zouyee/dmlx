@@ -645,7 +645,11 @@ fn omniDecodeStepImpl(
     const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
-    defer mtl.dmlx_mtl_release(enc);
+    var enc_ended = false;
+    defer {
+        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+    }
 
     var ec = shim.EncoderCache{};
     const ce = vc.CmdEncoder.init(enc, &ec);
@@ -664,6 +668,7 @@ fn omniDecodeStepImpl(
         const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
         const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
         const kv_cap: u32 = @intCast(kv.kv_cap);
+        if (k_sl.buf == null or v_sl.buf == null or pos >= kv.kv_cap) return -4;
 
         ce.runTg(eng.p_rmsnorm, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         ce.runTg(eng.p_q4_gemv, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, @as(u32, 2048), @as(u32, 5120), @as(u32, 0) }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
@@ -674,7 +679,7 @@ fn omniDecodeStepImpl(
             _ = eng.kv_q8.syncLayer(enc, &ec, i, k_sl, v_sl, k_sl, v_sl, kv.k_slab_ptr, null, kv_cap, 0, kv_cap, pos, kv.state_epoch, sync_prefill_kv != 0);
             q8l.synced_len = pos + 1;
 
-            ce.runTg(eng.p_qk_norm_rope_kvwrite_q8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, u_pos, q8_cap, rope_theta, eps, rope_pos }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
+            ce.runTg(eng.p_qk_norm_rope_kvwrite_q8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, u_pos, q8_cap, rope_theta, eps, rope_pos, k_sl, v_sl, kv_cap }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
             if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_q8(eng.gqa_decode, enc, eng.b_q_rope, 0, q8l.kv.k_data, 0, q8l.kv.k_meta, 0, q8l.kv.v_data, 0, q8l.kv.v_meta, 0, eng.b_attn_out, 0, 32, 4, 128, kv_len, q8_cap, 0.08838834764831845) == 0) {
                 ce.reset();
@@ -711,6 +716,7 @@ fn omniDecodeStepImpl(
     }
 
     mtl.dmlx_mtl_enc_end(enc);
+    enc_ended = true;
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_decode");
     if (rc != 0) return rc;
 
@@ -845,6 +851,17 @@ pub export fn qwen3_omni_native_decode_batch(
 
     const B: u32 = @intCast(batch_size);
     const bu: usize = @intCast(batch_size);
+    var max_write_pos: u32 = 0;
+    const min_kv_cap: i32 = if (eng.num_layers > 0) kv_views[0].kv_cap else 0;
+    for (0..bu) |bi| {
+        if (write_positions[bi] < 0) return -1;
+        if (eng.num_layers > 0 and write_positions[bi] >= min_kv_cap) return -1;
+        const wp: u32 = @intCast(write_positions[bi]);
+        if (wp > max_write_pos) max_write_pos = wp;
+    }
+    const use_batch_q8 = ensureOmniBatchQ8(eng, B, max_write_pos + 1);
+    const logits_buf = ensureThinkerLogits(eng) orelse return -4;
+
     vc.copyToBuf(eng.b_batch_toks, 0, std.mem.sliceAsBytes(token_ids[0..bu]));
     vc.copyToBuf(eng.b_batch_pos, 0, std.mem.sliceAsBytes(write_positions[0..bu]));
     vc.copyToBuf(eng.b_batch_kv_start, 0, std.mem.sliceAsBytes(kv_starts[0..bu]));
@@ -853,7 +870,11 @@ pub export fn qwen3_omni_native_decode_batch(
     const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
-    defer mtl.dmlx_mtl_release(enc);
+    var enc_ended = false;
+    defer {
+        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+    }
 
     var ec = shim.EncoderCache{};
     const ce = vc.CmdEncoder.init(enc, &ec);
@@ -865,17 +886,6 @@ pub export fn qwen3_omni_native_decode_batch(
     const qkv_prm = [4]u32{ 2048, 5120, 0, B };
     const o_prm = [4]u32{ 4096, 2048, 1, B };
     const lm_prm = [4]u32{ 2048, @intCast(eng.vocab_size), 0, B };
-
-    var max_write_pos: u32 = 0;
-    const min_kv_cap: i32 = if (eng.num_layers > 0) kv_views[0].kv_cap else 0;
-    for (0..bu) |bi| {
-        if (write_positions[bi] < 0) return -1;
-        if (eng.num_layers > 0 and write_positions[bi] >= min_kv_cap) return -1;
-        const wp: u32 = @intCast(write_positions[bi]);
-        if (wp > max_write_pos) max_write_pos = wp;
-    }
-    const use_batch_q8 = ensureOmniBatchQ8(eng, B, max_write_pos + 1);
-    const logits_buf = ensureThinkerLogits(eng) orelse return -4;
 
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |i| {
@@ -916,6 +926,7 @@ pub export fn qwen3_omni_native_decode_batch(
     ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &eng.lm_head, logits_buf, lm_prm }, .{ (@as(u32, @intCast(eng.vocab_size)) + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
 
     mtl.dmlx_mtl_enc_end(enc);
+    enc_ended = true;
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_decode_batch");
     if (rc != 0) return rc;
 
@@ -1058,10 +1069,19 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
         }
     }
 
+    const logits_buf_opt: ?*anyopaque = if (opts.compute_last_logits != 0)
+        (ensureThinkerLogits(eng) orelse return -4)
+    else
+        null;
+
     const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (is_embeds) 0 else 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
-    defer mtl.dmlx_mtl_release(enc);
+    var enc_ended = false;
+    defer {
+        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+    }
 
     var ec = shim.EncoderCache{};
     const ce = vc.CmdEncoder.init(enc, &ec);
@@ -1126,7 +1146,6 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                 .head_dim = 128,
             };
             if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad) != 0) {
-                mtl.dmlx_mtl_enc_end(enc);
                 return -1;
             }
             ce.reset();
@@ -1166,7 +1185,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     }
 
     if (opts.compute_last_logits != 0) {
-        const logits_buf = ensureThinkerLogits(eng) orelse return -4;
+        const logits_buf = logits_buf_opt.?;
         const all_rows = (!is_embeds and opts.compute_last_logits == 2);
         const last_h_off: usize = if (all_rows) 0 else @as(usize, B - 1) * 2048 * 2;
         const n_vocab: u32 = @intCast(eng.vocab_size);
@@ -1186,6 +1205,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     }
 
     mtl.dmlx_mtl_enc_end(enc);
+    enc_ended = true;
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, if (is_embeds) "qwen3_omni_prefill_embeds" else "qwen3_omni_prefill_chunk");
     if (rc != 0) return rc;
 

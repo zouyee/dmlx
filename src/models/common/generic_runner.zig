@@ -85,8 +85,10 @@ pub const GenericNativeRunner = struct {
         const next_tok = try self.engine.forwardStep(tokens, null, out_logits_f32);
         if (self.engine.kv_len == tokens.len) {
             self.spec.recordPrompt(tokens, next_tok);
-        } else {
+        } else if (tokens.len > 1) {
             self.spec.recordTokens(tokens);
+            self.spec.recordTokens(&.{next_tok});
+        } else {
             self.spec.recordTokens(&.{next_tok});
         }
         return next_tok;

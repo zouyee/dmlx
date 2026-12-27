@@ -337,9 +337,10 @@ const Gemma4Traits = struct {
 
         try runner.reset();
         const prefill_chunk = c_abi_runner.effectivePrefillChunk();
-        const chunk_buf = try runner.allocator.alloc(f32, prefill_chunk * h);
+        var buf_cap: usize = prefill_chunk;
+        var chunk_buf = try runner.allocator.alloc(f32, buf_cap * h);
         defer runner.allocator.free(chunk_buf);
-        const bidir_buf = try runner.allocator.alloc(i32, prefill_chunk);
+        var bidir_buf = try runner.allocator.alloc(i32, buf_cap);
         defer runner.allocator.free(bidir_buf);
 
         var argmax_id: i32 = 0;
@@ -352,7 +353,20 @@ const Gemma4Traits = struct {
             if (offset + chunk_len < tokens.len and tokens[offset + chunk_len] == image_token_id and tokens[offset + chunk_len - 1] == image_token_id) {
                 var back = offset + chunk_len - 1;
                 while (back > offset and tokens[back] == image_token_id) : (back -= 1) {}
-                if (back > offset) chunk_len = back - offset + 1;
+                if (back > offset) {
+                    chunk_len = back - offset + 1;
+                } else {
+                    // Single image run exceeds prefill_chunk: extend up to G4_MAX_BATCH (2560)
+                    // so bidirectional vision attention stays intact inside one chunk.
+                    var fwd = offset + chunk_len;
+                    while (fwd < tokens.len and tokens[fwd] == image_token_id and (fwd - offset) < 2560) : (fwd += 1) {}
+                    chunk_len = fwd - offset;
+                    if (chunk_len > buf_cap) {
+                        chunk_buf = try runner.allocator.realloc(chunk_buf, chunk_len * h);
+                        bidir_buf = try runner.allocator.realloc(bidir_buf, chunk_len);
+                        buf_cap = chunk_len;
+                    }
+                }
             }
 
             const is_last = (offset + chunk_len == tokens.len);

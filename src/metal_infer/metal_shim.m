@@ -615,10 +615,13 @@ void dmlx_mtl_icb_reset(void *icb, uint32_t start, uint32_t count) {
 
 int dmlx_mtl_icb_set_compute(void *icb, uint32_t cmd_index, const DmlxMtlDispatch *d) {
     if (!icb || !d || !d->pso) return -1;
-    // ICB compute commands bind parameters via kernel buffers rather than setBytes.
+    // ICB compute commands bind parameters via kernel buffers rather than setBytes,
+    // and only support uniform threadgroup dispatches.
     if ((d->bytes_ptr && d->bytes_len > 0) || (d->bytes2_ptr && d->bytes2_len > 0)) return -2;
+    if (d->use_threads) return -4;
     @autoreleasepool {
         id<MTLIndirectCommandBuffer> buf = (__bridge id<MTLIndirectCommandBuffer>)icb;
+        if ((NSUInteger)cmd_index >= buf.size) return -3;
         id<MTLIndirectComputeCommand> cmd = [buf indirectComputeCommandAtIndex:(NSUInteger)cmd_index];
         if (!cmd) return -3;
         [cmd setComputePipelineState:(__bridge id<MTLComputePipelineState>)d->pso];
@@ -634,8 +637,11 @@ int dmlx_mtl_icb_set_compute(void *icb, uint32_t cmd_index, const DmlxMtlDispatc
         }
         [cmd concurrentDispatchThreadgroups:MTLSizeMake(d->grid[0], d->grid[1], d->grid[2])
                       threadsPerThreadgroup:MTLSizeMake(d->tg[0], d->tg[1], d->tg[2])];
-        if (d->barrier_after) {
-            [cmd setBarrier];
+        // MTLIndirectComputeCommand.setBarrier inserts a barrier BEFORE this command;
+        // barrier_after therefore places the barrier on the following command slot.
+        if (d->barrier_after && (NSUInteger)cmd_index + 1u < buf.size) {
+            id<MTLIndirectComputeCommand> next_cmd = [buf indirectComputeCommandAtIndex:(NSUInteger)(cmd_index + 1u)];
+            if (next_cmd) [next_cmd setBarrier];
         }
         return 0;
     }

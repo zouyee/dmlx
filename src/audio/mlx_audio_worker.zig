@@ -150,6 +150,11 @@ pub const PersistentWorker = struct {
         for ([_]posix.fd_t{ in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1] }) |fd| {
             _ = posix.fcntl(fd, posix.F.SETFD, @as(c_int, posix.FD_CLOEXEC));
         }
+        // Prevent SIGPIPE from killing the server if the Python worker exits before write().
+        const fc_nosig = @cImport(@cInclude("fcntl.h"));
+        if (@hasDecl(fc_nosig, "F_SETNOSIGPIPE")) {
+            _ = fc_nosig.fcntl(in_pipe[1], fc_nosig.F_SETNOSIGPIPE, @as(c_int, 1));
+        }
 
         const alloc = std.heap.c_allocator;
         const py_z = try alloc.dupeZ(u8, python_path);

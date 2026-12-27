@@ -63,7 +63,7 @@ pub const QwenThinkFilter = struct {
 
     allocator: std.mem.Allocator,
     in_think: bool,
-    strip_next_nl: bool = false,
+    strip_nl_remaining: u8 = 0,
     buf: std.ArrayList(u8) = .empty,
 
     pub const Step = struct {
@@ -79,25 +79,35 @@ pub const QwenThinkFilter = struct {
         self.buf.deinit(self.allocator);
     }
 
+    pub fn isActive(self: *const QwenThinkFilter) bool {
+        return self.in_think or self.strip_nl_remaining > 0;
+    }
+
+    fn stripPendingNewlines(self: *QwenThinkFilter, text: []const u8) []const u8 {
+        var i: usize = 0;
+        while (self.strip_nl_remaining > 0 and i < text.len and text[i] == '\n') {
+            i += 1;
+            self.strip_nl_remaining -= 1;
+        }
+        if (i < text.len) self.strip_nl_remaining = 0;
+        return text[i..];
+    }
+
     /// Process one incoming token chunk; returned slices alias `self.buf` or `text`
     /// and remain valid until the next `feed` / `flush` / `compact` call.
     pub fn feed(self: *QwenThinkFilter, text: []const u8) !struct { reasoning: []const u8, content: []const u8, consume_len: usize } {
         if (!self.in_think) {
-            if (self.strip_next_nl and text.len > 0) {
-                self.strip_next_nl = false;
-                return .{ .reasoning = "", .content = stripLeadingNewlines(text), .consume_len = 0 };
+            if (self.strip_nl_remaining > 0) {
+                return .{ .reasoning = "", .content = self.stripPendingNewlines(text), .consume_len = 0 };
             }
             return .{ .reasoning = "", .content = text, .consume_len = 0 };
         }
         try self.buf.appendSlice(self.allocator, text);
         if (std.mem.indexOf(u8, self.buf.items, close_tag)) |p| {
             self.in_think = false;
+            self.strip_nl_remaining = 2;
             const after = self.buf.items[p + close_tag.len ..];
-            if (after.len == 0) {
-                self.strip_next_nl = true;
-                return .{ .reasoning = self.buf.items[0..p], .content = "", .consume_len = self.buf.items.len };
-            }
-            return .{ .reasoning = self.buf.items[0..p], .content = stripLeadingNewlines(after), .consume_len = self.buf.items.len };
+            return .{ .reasoning = self.buf.items[0..p], .content = self.stripPendingNewlines(after), .consume_len = self.buf.items.len };
         }
         const keep = suffixPrefixHoldback(self.buf.items, close_tag);
         const flush_len = utf8SafePrefixLen(self.buf.items, self.buf.items.len - keep);
@@ -288,4 +298,34 @@ test "StructuredSplitter dispatches both inkling and muse_glimmer uniformly" {
     try std.testing.expectEqualStrings("plan", g4.reasoning());
     try std.testing.expectEqualStrings("answer", g4.content());
     try std.testing.expectEqual(tool_calling_mod.ModelFamily.gemma4, g4.family());
+}
+
+test "QwenThinkFilter strips up to two newlines across split post-think tokens" {
+    const allocator = std.testing.allocator;
+    {
+        var f = QwenThinkFilter.init(allocator, true);
+        defer f.deinit();
+        var content = std.ArrayList(u8).empty;
+        defer content.deinit(allocator);
+        for ([_][]const u8{ "plan", "</think>", "\n", "\n", "hi" }) |tok| {
+            const step = try f.feed(tok);
+            defer f.consume(step.consume_len);
+            if (step.content.len > 0) try content.appendSlice(allocator, step.content);
+        }
+        try std.testing.expectEqualStrings("hi", content.items);
+        try std.testing.expect(!f.isActive());
+    }
+    {
+        var f = QwenThinkFilter.init(allocator, true);
+        defer f.deinit();
+        var content = std.ArrayList(u8).empty;
+        defer content.deinit(allocator);
+        for ([_][]const u8{ "plan</think>\n", "\n\n", "hi" }) |tok| {
+            const step = try f.feed(tok);
+            defer f.consume(step.consume_len);
+            if (step.content.len > 0) try content.appendSlice(allocator, step.content);
+        }
+        try std.testing.expectEqualStrings("\nhi", content.items);
+        try std.testing.expect(!f.isActive());
+    }
 }

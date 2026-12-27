@@ -860,7 +860,7 @@ pub const ChatTemplate = struct {
         empty_think: bool,
         result: *std.ArrayList(u8),
     ) !void {
-        const enable_thinking = gemma4ThinkingEnabled(reasoning_effort, empty_think);
+        const enable_thinking = gemma4ThinkingEnabled(reasoning_effort orelse self.reasoning_effort, empty_think);
         try result.appendSlice(self.allocator, self.bos_token);
 
         var start_idx: usize = 0;

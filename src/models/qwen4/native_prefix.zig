@@ -309,6 +309,7 @@ pub const NativePrefixStore = struct {
         states.ple.history = try r.readPod(ple_mod.PleHistory);
         const ple_conv = try r.readLenSlice();
         if (states.ple.conv_state.ptr()) |p| {
+            if (ple_conv.len > states.ple.conv_state.nbytes()) return error.CorruptL2Prefix;
             @memcpy(@as([*]u8, @ptrCast(p))[0..ple_conv.len], ple_conv);
         }
 
@@ -316,30 +317,41 @@ pub const NativePrefixStore = struct {
         if (n_gdn != states.gdn.len) return error.CorruptL2Prefix;
         for (0..states.gdn.len) |gi| {
             const gc = try r.readLenSlice();
-            if (states.gdn[gi].conv_state.ptr()) |p| @memcpy(@as([*]u8, @ptrCast(p))[0..gc.len], gc);
+            if (states.gdn[gi].conv_state.ptr()) |p| {
+                if (gc.len > states.gdn[gi].conv_state.nbytes()) return error.CorruptL2Prefix;
+                @memcpy(@as([*]u8, @ptrCast(p))[0..gc.len], gc);
+            }
             const gs = try r.readLenSlice();
-            if (states.gdn[gi].ssm_state.ptr()) |p| @memcpy(@as([*]u8, @ptrCast(p))[0..gs.len], gs);
+            if (states.gdn[gi].ssm_state.ptr()) |p| {
+                if (gs.len > states.gdn[gi].ssm_state.nbytes()) return error.CorruptL2Prefix;
+                @memcpy(@as([*]u8, @ptrCast(p))[0..gs.len], gs);
+            }
         }
 
         const n_full = try r.readPod(u32);
         const tail_len = try r.readPod(u32);
-        if (n_full != states.full.len) return error.CorruptL2Prefix;
+        if (n_full != states.full.len or tail_len > 64) return error.CorruptL2Prefix;
         const row_bytes: usize = 2 * 256 * @sizeOf(u16);
         const tbytes: usize = @as(usize, tail_len) * row_bytes;
         const rot_off: usize = 64 * row_bytes;
         for (0..states.full.len) |fi| {
             const pend_bytes = try r.readBytes(@sizeOf([QSA_COMPRESS][QSA_DIM]f32));
             @memcpy(std.mem.asBytes(&qsa_pending[fi]), pend_bytes);
-            qsa_pending_len[fi] = try r.readPod(u32);
-            qsa_n_complete[fi] = try r.readPod(i32);
+            const plen = try r.readPod(u32);
+            const ncomp = try r.readPod(i32);
+            if (plen >= QSA_COMPRESS or ncomp < 0) return error.CorruptL2Prefix;
+            qsa_pending_len[fi] = plen;
+            qsa_n_complete[fi] = ncomp;
             const blk_bytes = try r.readLenSlice();
-            if (qsa_n_complete[fi] > 0) {
-                if (qwen4_nv.qwen4_native_qsa_ensure_cap(eng, qsa_n_complete[fi]) != 0) return error.OutOfMemory;
+            const expected_blk_bytes = std.math.mul(usize, @intCast(ncomp), QSA_DIM * @sizeOf(u16)) catch return error.CorruptL2Prefix;
+            if (blk_bytes.len != expected_blk_bytes) return error.CorruptL2Prefix;
+            if (ncomp > 0) {
+                if (qwen4_nv.qwen4_native_qsa_ensure_cap(eng, ncomp) != 0) return error.OutOfMemory;
                 if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {
                     @memcpy(@as([*]u8, @ptrCast(blk_raw))[0..blk_bytes.len], blk_bytes);
                 }
             }
-            qwen4_nv.qwen4_native_qsa_restore_state(eng, fi, &qsa_pending[fi], qsa_n_complete[fi]);
+            qwen4_nv.qwen4_native_qsa_restore_state(eng, fi, &qsa_pending[fi], ncomp);
 
             if (tbytes > 0 and fi < pkv.layers.len) {
                 const ly = &pkv.layers[fi];

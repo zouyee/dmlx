@@ -400,6 +400,7 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn reset(self: *Qwen3OmniNativeRunner) !void {
         self.spec.reset();
+        self.batch_dirty = true;
         if (self.active_tokens.items.len >= 16) {
             self.savePrefixSnapshot(null) catch |err| {
                 std.log.warn("[qwen3_omni_native] prefix snapshot save failed: {}", .{err});
@@ -409,12 +410,13 @@ pub const Qwen3OmniNativeRunner = struct {
     }
 
     pub fn configureKvQuant(self: *Qwen3OmniNativeRunner, bits: u8) void {
-        self.kv_quant_bits = bits;
         const max_kv_seq: i32 = @intCast(@min(self.cfg.thinker.max_position_embeddings, 262144));
         const rc = omni_nv.qwen3_omni_native_configure_kv_quant(self.eng, @intCast(bits), max_kv_seq);
         if (rc != 0) {
             std.log.warn("[qwen3_omni_native] configureKvQuant(bits={d}) failed (rc={d})", .{ bits, rc });
+            return;
         }
+        self.kv_quant_bits = bits;
     }
 
     const argmaxBf16 = nw.argmaxBf16;
@@ -446,11 +448,9 @@ pub const Qwen3OmniNativeRunner = struct {
             }
         }
 
-        // When Hadamard Q8 KV is active, single-token decode writes directly into
-        // the dynamic DmlxKvHadamardBank and does not grow the BF16 prefill slab.
-        if (run_tokens.len > 1 or self.kv_quant_bits != 8 or self.kv[0].cap == 0) {
-            for (&self.kv) |*k| try k.ensureCap(&self.rt, self.pos + @as(i32, @intCast(run_tokens.len)) + 1, self.pos);
-        }
+        // Always keep BF16 mirror KV slabs sized for single-token Q8 write-through so
+        // prefix snapshots, B=1 -> B>=2 batch transitions, and Dual-SAM stay consistent.
+        for (&self.kv) |*k| try k.ensureCap(&self.rt, self.pos + @as(i32, @intCast(run_tokens.len)) + 1, self.pos);
         var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
         for (0..MAX_LAYERS) |li| kv_views[li] = self.kv[li].toView();
 
@@ -756,8 +756,29 @@ pub const Qwen3OmniNativeRunner = struct {
         return acc_len;
     }
 
-    fn ensureBatchSlot(self: *Qwen3OmniNativeRunner, slot: usize) !*OmniSlotState {
+    fn slotKv(self: *Qwen3OmniNativeRunner, slot: usize) !*[MAX_LAYERS]NativeKvLayer {
+        if (slot == 0) return &self.kv;
         if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
+        const st = self.batch_slots[slot] orelse return error.InvalidBatchSlot;
+        return &st.kv;
+    }
+
+    fn slotPosPtr(self: *Qwen3OmniNativeRunner, slot: usize) !*i32 {
+        if (slot == 0) return &self.pos;
+        if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
+        const st = self.batch_slots[slot] orelse return error.InvalidBatchSlot;
+        return &st.pos;
+    }
+
+    fn slotInUse(self: *const Qwen3OmniNativeRunner, slot: usize) bool {
+        if (slot == 0) return self.pos > 0;
+        if (slot >= MAX_BATCH_SLOTS) return false;
+        const st = self.batch_slots[slot] orelse return false;
+        return st.in_use;
+    }
+
+    fn ensureBatchSlot(self: *Qwen3OmniNativeRunner, slot: usize) !*OmniSlotState {
+        if (slot == 0 or slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
         if (self.batch_slots[slot]) |st| return st;
         const st = try self.allocator.create(OmniSlotState);
         errdefer self.allocator.destroy(st);
@@ -771,20 +792,22 @@ pub const Qwen3OmniNativeRunner = struct {
         const row_bytes: usize = 128 * 2;
         for (0..self.last_batch_len) |bi| {
             const slot = self.last_batch_slots[bi];
-            const st = self.batch_slots[slot] orelse continue;
-            if (!st.in_use or st.pos <= 0) continue;
-            for (&st.kv) |*k| try k.ensureCap(&self.rt, st.pos + 1, 0);
-            const used_bytes: usize = @as(usize, @intCast(st.pos)) * row_bytes;
+            if (!self.slotInUse(slot)) continue;
+            const pos_val = (self.slotPosPtr(slot) catch continue).*;
+            if (pos_val <= 0) continue;
+            const kv_arr = self.slotKv(slot) catch continue;
+            for (kv_arr) |*k| try k.ensureCap(&self.rt, pos_val + 1, 0);
+            const used_bytes: usize = @as(usize, @intCast(pos_val)) * row_bytes;
             for (0..MAX_LAYERS) |li| {
                 const bk = &self.batch_kv[li];
                 if (bk.cap <= 0) continue;
                 const b_head_bytes: usize = @as(usize, @intCast(bk.cap)) * row_bytes;
                 const b_slot_bytes: usize = 4 * b_head_bytes;
-                const s_head_bytes: usize = @as(usize, @intCast(st.kv[li].cap)) * row_bytes;
+                const s_head_bytes: usize = @as(usize, @intCast(kv_arr[li].cap)) * row_bytes;
                 const ks: [*]const u8 = @ptrCast(bk.k_cache.constPtr().?);
                 const vs: [*]const u8 = @ptrCast(bk.v_cache.constPtr().?);
-                const kd: [*]u8 = @ptrCast(st.kv[li].k_cache.ptr().?);
-                const vd: [*]u8 = @ptrCast(st.kv[li].v_cache.ptr().?);
+                const kd: [*]u8 = @ptrCast(kv_arr[li].k_cache.ptr().?);
+                const vd: [*]u8 = @ptrCast(kv_arr[li].v_cache.ptr().?);
                 for (0..4) |hi| {
                     const s_off = bi * b_slot_bytes + hi * b_head_bytes;
                     const d_off = hi * s_head_bytes;
@@ -803,7 +826,11 @@ pub const Qwen3OmniNativeRunner = struct {
             std.log.warn("[qwen3_omni_native] releaseSlot({d}) flushBatchKvToSlots failed: {}", .{ slot, err });
             self.last_batch_len = 0;
         };
-        if (self.batch_slots[slot]) |st| {
+        if (slot == 0) {
+            self.reset() catch |err| {
+                std.log.warn("[qwen3_omni_native] releaseSlot(0) reset failed: {}", .{err});
+            };
+        } else if (self.batch_slots[slot]) |st| {
             st.pos = 0;
             st.in_use = false;
         }
@@ -815,6 +842,11 @@ pub const Qwen3OmniNativeRunner = struct {
         if (tokens.len == 0) return error.EmptyTokens;
 
         try self.flushBatchKvToSlots();
+        if (slot == 0) {
+            try self.reset();
+            self.batch_dirty = true;
+            return self.forwardTokens(tokens, null);
+        }
         const st = try self.ensureBatchSlot(slot);
         st.pos = 0;
         st.in_use = true;
@@ -888,12 +920,14 @@ pub const Qwen3OmniNativeRunner = struct {
         if (B == 1) {
             const slot = active_slots[0];
             if (self.last_batch_len > 0) try self.flushBatchKvToSlots();
-            const st = self.batch_slots[slot] orelse return error.InvalidBatchSlot;
-            for (&st.kv) |*k| try k.ensureCap(&self.rt, st.pos + 2, st.pos);
+            const kv_arr = try self.slotKv(slot);
+            const pos_ptr = try self.slotPosPtr(slot);
+            for (kv_arr) |*k| try k.ensureCap(&self.rt, pos_ptr.* + 2, pos_ptr.*);
             var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
-            for (0..MAX_LAYERS) |li| kv_views[li] = st.kv[li].toView();
-            const sync_flag: i32 = if (self.batch_dirty) 1 else 0;
+            for (0..MAX_LAYERS) |li| kv_views[li] = kv_arr[li].toView();
+            const sync_flag: i32 = if (self.batch_dirty or (slot == 0 and self.sync_prefill_kv_next)) 1 else 0;
             self.batch_dirty = false;
+            if (slot == 0) self.sync_prefill_kv_next = false;
             const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
                 (if (ps[0].temperature > 0.0) ps[0] else null)
             else
@@ -907,8 +941,8 @@ pub const Qwen3OmniNativeRunner = struct {
                 if (omni_nv.qwen3_omni_native_decode_step(
                     self.eng,
                     anchors[0],
-                    st.pos,
-                    st.pos,
+                    pos_ptr.*,
+                    pos_ptr.*,
                     sync_flag,
                     &kv_views,
                     self.logits_bf16_scratch.ptr,
@@ -922,8 +956,8 @@ pub const Qwen3OmniNativeRunner = struct {
                 if (omni_nv.qwen3_omni_native_decode_step_argmax(
                     self.eng,
                     anchors[0],
-                    st.pos,
-                    st.pos,
+                    pos_ptr.*,
+                    pos_ptr.*,
                     sync_flag,
                     &kv_views,
                     &out_id,
@@ -931,7 +965,10 @@ pub const Qwen3OmniNativeRunner = struct {
                 out_tokens[0][0] = out_id;
             }
             out_counts[0] = 1;
-            st.pos += 1;
+            pos_ptr.* += 1;
+            if (slot == 0) {
+                try self.active_tokens.append(self.allocator, anchors[0]);
+            }
             return;
         }
 
@@ -957,11 +994,11 @@ pub const Qwen3OmniNativeRunner = struct {
         var rope_pos: [MAX_BATCH_SLOTS]i32 = .{ 0, 0, 0, 0 };
         var cur_used: [MAX_BATCH_SLOTS]i32 = .{ 0, 0, 0, 0 };
         for (0..B) |bi| {
-            const st = self.batch_slots[active_slots[bi]] orelse return error.InvalidBatchSlot;
-            write_pos[bi] = st.pos;
-            rope_pos[bi] = st.pos;
-            cur_used[bi] = st.pos;
-            if (st.pos + 1 > max_needed) max_needed = st.pos + 1;
+            const pos_val = (try self.slotPosPtr(active_slots[bi])).*;
+            write_pos[bi] = pos_val;
+            rope_pos[bi] = pos_val;
+            cur_used[bi] = pos_val;
+            if (pos_val + 1 > max_needed) max_needed = pos_val + 1;
         }
 
         var sync_flag: i32 = 0;
@@ -970,16 +1007,17 @@ pub const Qwen3OmniNativeRunner = struct {
             for (&self.batch_kv) |*bk| try bk.ensureCap(&self.rt, max_needed, 0, cur_used[0..0]);
             const row_bytes: usize = 128 * 2;
             for (0..B) |bi| {
-                const st = self.batch_slots[active_slots[bi]] orelse return error.InvalidBatchSlot;
-                if (st.pos <= 0) continue;
-                const used_bytes: usize = @as(usize, @intCast(st.pos)) * row_bytes;
+                const pos_val = (try self.slotPosPtr(active_slots[bi])).*;
+                if (pos_val <= 0) continue;
+                const kv_arr = try self.slotKv(active_slots[bi]);
+                const used_bytes: usize = @as(usize, @intCast(pos_val)) * row_bytes;
                 for (0..MAX_LAYERS) |li| {
                     const bk = &self.batch_kv[li];
                     const b_head_bytes: usize = @as(usize, @intCast(bk.cap)) * row_bytes;
                     const b_slot_bytes: usize = 4 * b_head_bytes;
-                    const s_head_bytes: usize = @as(usize, @intCast(st.kv[li].cap)) * row_bytes;
-                    const ks: [*]const u8 = @ptrCast(st.kv[li].k_cache.constPtr().?);
-                    const vs: [*]const u8 = @ptrCast(st.kv[li].v_cache.constPtr().?);
+                    const s_head_bytes: usize = @as(usize, @intCast(kv_arr[li].cap)) * row_bytes;
+                    const ks: [*]const u8 = @ptrCast(kv_arr[li].k_cache.constPtr().?);
+                    const vs: [*]const u8 = @ptrCast(kv_arr[li].v_cache.constPtr().?);
                     const kd: [*]u8 = @ptrCast(bk.k_cache.ptr().?);
                     const vd: [*]u8 = @ptrCast(bk.v_cache.ptr().?);
                     for (0..4) |hi| {
@@ -1037,7 +1075,11 @@ pub const Qwen3OmniNativeRunner = struct {
                 out_tokens[bi][0] = argmaxBf16(row[0..vocab], null);
             }
             out_counts[bi] = 1;
-            self.batch_slots[active_slots[bi]].?.pos += 1;
+            const pos_ptr = try self.slotPosPtr(active_slots[bi]);
+            pos_ptr.* += 1;
+            if (active_slots[bi] == 0) {
+                try self.active_tokens.append(self.allocator, anchors[bi]);
+            }
         }
     }
 

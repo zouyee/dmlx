@@ -989,6 +989,7 @@ kernel void dspine_bf16_gemm(
 
     if (n_valid) {
         simdgroup_store(acc, y_sh[sg], 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint e = 0u; e < 2u; ++e) {
             const uint idx = lane + e * 32u; // 0..63

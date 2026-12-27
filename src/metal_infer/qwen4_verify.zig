@@ -1694,7 +1694,9 @@ fn ensurePagedKvCreated(e: *Qwen4EngineImpl) bool {
 
 pub export fn qwen4_native_configure_kv_quant(eng: ?*Qwen4NativeEngine, bits: i32, max_seq: i32) callconv(.c) c_int {
     const e = fromHandle(eng) orelse return -1;
+    waitPendingCommit(e);
     q4DrainQueue(e);
+    e.pending_paged_seal_count = 0;
     if (bits == 8) {
         if (e.p_full_qkv_rope_tail_hq8 == null or e.p_full_sdpa_split_paged_hq8 == null or e.p_full_qsa_sdpa_merge_hq8 == null) {
             return -1;
@@ -1776,7 +1778,11 @@ pub fn qwen4_native_engage_paged_kv(
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return false;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return false;
-    defer mtl.dmlx_mtl_release(enc);
+    var enc_ended = false;
+    defer {
+        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+    }
     var ec = shim.EncoderCache{};
 
     for (0..nf) |fi| {
@@ -1800,6 +1806,7 @@ pub fn qwen4_native_engage_paged_kv(
         }
     }
     mtl.dmlx_mtl_enc_end(enc);
+    enc_ended = true;
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_promote_paged") != 0) return false;
     if (n_blocks > 0) {
         pkv.notifyBlocksSealed(0, n_blocks) catch return false;
@@ -1824,34 +1831,42 @@ fn ensureQsaCapacity(e: *Qwen4EngineImpl, need_blocks: u32) bool {
     const old_sup: usize = (@as(usize, e.qsa_block_cap) + 63) / 64;
     const new_sup: usize = (@as(usize, next_cap) + 63) / 64;
 
+    var new_k: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL;
+    var new_s: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL;
+    var ok = true;
     for (0..nf) |fi| {
-        const nb = shim.allocBuf(dev, new_bytes, false) orelse return false;
+        const nb = shim.allocBuf(dev, new_bytes, false) orelse {
+            ok = false;
+            break;
+        };
+        new_k[fi] = nb;
+        const ns = shim.allocBuf(dev, new_sup * 2 * 128 * 2, false) orelse {
+            ok = false;
+            break;
+        };
+        new_s[fi] = ns;
         const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(nb).?);
         if (old_bytes > 0 and e.b_qsa_block_k[fi] != null) {
             const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_block_k[fi]).?);
             @memcpy(dst[0..old_bytes], src[0..old_bytes]);
         }
-        if (e.residency_set) |rset| {
-            if (e.b_qsa_block_k[fi]) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
-            mtl.dmlx_mtl_residency_add(rset, nb);
-        }
-        shim.release(&e.b_qsa_block_k[fi]);
-        e.b_qsa_block_k[fi] = nb;
-
-        const ns = shim.allocBuf(dev, new_sup * 2 * 128 * 2, false) orelse return false;
         const sdst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ns).?);
         if (old_sup > 0 and e.b_qsa_super_cr[fi] != null) {
             const ssrc: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_super_cr[fi]).?);
             @memcpy(sdst[0 .. old_sup * 2 * 128 * 2], ssrc[0 .. old_sup * 2 * 128 * 2]);
         }
-        if (e.residency_set) |rset| {
-            if (e.b_qsa_super_cr[fi]) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
-            mtl.dmlx_mtl_residency_add(rset, ns);
-        }
-        shim.release(&e.b_qsa_super_cr[fi]);
-        e.b_qsa_super_cr[fi] = ns;
     }
-    if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+    if (!ok) {
+        for (0..nf) |fi| {
+            shim.release(&new_k[fi]);
+            shim.release(&new_s[fi]);
+        }
+        return false;
+    }
+    for (0..nf) |fi| {
+        replaceQ4ResBuf(e, &e.b_qsa_block_k[fi], new_k[fi].?);
+        replaceQ4ResBuf(e, &e.b_qsa_super_cr[fi], new_s[fi].?);
+    }
     e.qsa_block_cap = next_cap;
     return true;
 }
@@ -2423,12 +2438,15 @@ fn encodeQ4QsaSelectAndSdpa(
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
         const ly = &pkv.layers[fi];
-        // Mode A and layers with zero evicted blocks stay 100% single-CB zero-sync.
-        // Mode B uses Tier-0 Query-Drift gating + GDN-overlapped async pread prefetch
-        // so hot decode rounds avoid CB splits, falling back to full parallel F_NOCACHE
-        // cold resolution on query drift or prefill.
-        if (pkv.mode == .tiered_nvme and ly.cold_block_count > 0) {
+        if (pkv.mode == .tiered_nvme) {
+            // Always drain any in-flight GDN-overlapped pread prefetch before SDPA reads
+            // hot-pool slots or slot_table, even when cold_block_count == 0.
             pkv.finishAsyncPrefetch() catch return -1;
+        }
+        if (pkv.mode == .tiered_nvme and ly.cold_block_count > 0) {
+            // Fresh GPU QSA already wrote exact per-row top_b_buf above (~0.15 ms);
+            // when all active working-set blocks are already hot, skip ONLY the CB split
+            // and host sync without overwriting top_b_buf from the CPU.
             const can_drift_skip = is_tree and S <= 8 and !ly.drift_pending_refresh and
                 ly.active_blocks.items.len >= btopk and blk_all_hot: {
                 for (ly.active_blocks.items[0..btopk]) |qb| {
@@ -2440,14 +2458,8 @@ fn encodeQ4QsaSelectAndSdpa(
                 break :blk_all_hot true;
             };
             if (can_drift_skip) {
-                const tb_dst = vc.bufPtr(i32, top_b_buf);
-                for (0..S) |s_i| {
-                    for (0..btopk) |bi| {
-                        tb_dst[s_i * btopk + bi] = @intCast(ly.active_blocks.items[bi]);
-                    }
-                }
                 ly.drift.steps_since_refresh += 1;
-                if (ly.drift.steps_since_refresh >= ly.drift.max_refresh_interval) {
+                if (ly.drift.steps_since_refresh >= @min(ly.drift.max_refresh_interval, @as(u32, 8))) {
                     ly.drift_pending_refresh = true;
                 }
                 pkv.drift_skips += 1;
@@ -2463,19 +2475,42 @@ fn encodeQ4QsaSelectAndSdpa(
                 shim.release(cb_p);
 
                 const tb_ptr = vc.bufConstPtr(i32, top_b_buf);
-                const total_sel: usize = @as(usize, S) * @as(usize, btopk);
                 var req_blks: [512]u32 = undefined;
+                // Collect ALL unique non-sink/non-local physical blocks (both hot hits and cold misses)
+                // up to evictableHotSlots(fi) so resolveColdBlocks pins hot hits during eviction and
+                // guarantees zero eviction of blocks needed by this exact attention step.
+                const local_start: u32 = if (pkv.sealed_blocks > pkv.local_blocks) pkv.sealed_blocks - pkv.local_blocks else 0;
+                const max_fetch = @min(req_blks.len, pkv.evictableHotSlots(fi));
                 var n_req: usize = 0;
-                for (0..total_sel) |idx| {
-                    const pblk: u32 = @as(u32, @intCast(tb_ptr[idx])) >> 2;
-                    if (pblk >= pkv.sealed_blocks) continue;
-                    if (ly.records[pblk].slot == paged_kv_mod.COLD_SENTINEL and n_req < req_blks.len) {
-                        req_blks[n_req] = pblk;
-                        n_req += 1;
+                var any_cold = false;
+                if (max_fetch > 0) {
+                    var step_i: usize = 0;
+                    while (step_i < S and n_req < max_fetch) : (step_i += 1) {
+                        const s_i: usize = if (is_tree) step_i else (@as(usize, S) - 1 - step_i);
+                        const row_base: usize = s_i * @as(usize, btopk);
+                        for (0..btopk) |bi| {
+                            const tb_val = tb_ptr[row_base + bi];
+                            if (tb_val < 0) continue;
+                            const pblk: u32 = @as(u32, @intCast(tb_val)) >> 2;
+                            if (pblk >= pkv.sealed_blocks) continue;
+                            if (pblk < pkv.sink_blocks or pblk >= local_start) continue;
+                            var dup = false;
+                            for (req_blks[0..n_req]) |prev| {
+                                if (prev == pblk) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (dup) continue;
+                            if (ly.records[pblk].slot == paged_kv_mod.COLD_SENTINEL) any_cold = true;
+                            req_blks[n_req] = pblk;
+                            n_req += 1;
+                            if (n_req == max_fetch) break;
+                        }
                     }
-                }
-                if (n_req > 0) {
-                    _ = pkv.resolveColdBlocks(fi, req_blks[0..n_req]) catch return -1;
+                    if (any_cold and n_req > 0) {
+                        _ = pkv.resolveColdBlocks(fi, req_blks[0..n_req]) catch return -1;
+                    }
                 }
 
                 // Update active working set + drift anchor from row 0 QSA query.
@@ -2728,6 +2763,11 @@ fn verifyTreeBatchImpl(
     }
 
     const use_paged_kv = single_mode and e.paged_kv_engaged and (e.paged_kv != null);
+    defer if (use_paged_kv) {
+        e.paged_kv.?.finishAsyncPrefetch() catch |err| {
+            std.log.warn("[qwen4_native] Mode B async prefetch drain failed: {}", .{err});
+        };
+    };
     const can_gpu_commit = single_mode and !use_paged_kv and q4GpuCommitEnabled() and
         inputs[0].verify_ids != null and inputs[0].cap_out > 0 and S <= 32 and
         e.p_tree_accept_gpu != null and e.p_ple_commit_conv_gpu != null and
@@ -2860,7 +2900,6 @@ fn verifyTreeBatchImpl(
     var h_ping: usize = 1;
     var gi: usize = 0;
     var fi: usize = 0;
-    var prefetch_jobs: [512]@import("nvme_kv_tier.zig").ReadJob = undefined;
     var prefetch_phys_blks: [512]u32 = undefined;
     var prefetch_layer: ?usize = null;
 
@@ -2878,16 +2917,28 @@ fn verifyTreeBatchImpl(
             if (pkv.mode == .tiered_nvme) {
                 const ly = &pkv.layers[fi];
                 if (ly.cold_block_count > 0 and ly.active_blocks.items.len > 0) {
+                    const local_start: u32 = if (pkv.sealed_blocks > pkv.local_blocks) pkv.sealed_blocks - pkv.local_blocks else 0;
+                    const max_pf = @min(prefetch_phys_blks.len, pkv.evictableHotSlots(fi));
                     var np: usize = 0;
+                    var any_pf_cold = false;
                     for (ly.active_blocks.items) |qb| {
+                        if (np >= max_pf) break;
                         const pb = qb >> 2;
-                        if (pb < pkv.sealed_blocks and ly.records[pb].slot == paged_kv_mod.COLD_SENTINEL and np < prefetch_phys_blks.len) {
-                            prefetch_phys_blks[np] = pb;
-                            np += 1;
+                        if (pb >= pkv.sealed_blocks or pb < pkv.sink_blocks or pb >= local_start) continue;
+                        var dup = false;
+                        for (prefetch_phys_blks[0..np]) |prev| {
+                            if (prev == pb) {
+                                dup = true;
+                                break;
+                            }
                         }
+                        if (dup) continue;
+                        if (ly.records[pb].slot == paged_kv_mod.COLD_SENTINEL) any_pf_cold = true;
+                        prefetch_phys_blks[np] = pb;
+                        np += 1;
                     }
-                    if (np > 0) {
-                        _ = pkv.beginAsyncPrefetch(fi, prefetch_phys_blks[0..np], &prefetch_jobs) catch |err| blk_pf: {
+                    if (any_pf_cold and np > 0) {
+                        _ = pkv.beginAsyncPrefetch(fi, prefetch_phys_blks[0..np]) catch |err| blk_pf: {
                             std.log.warn("[qwen4_native] Mode B async prefetch skipped: {}", .{err});
                             break :blk_pf 0;
                         };
@@ -3543,9 +3594,9 @@ fn commitTreeBatchImpl(
 
     const dev = e.dev.?;
     const ng: usize = @intCast(e.num_gdn);
-    const ap_buf = vc.bufPtr(i32, e.b_acc_path);
-    const dap_buf = vc.bufPtr(i32, e.b_deferred_acc_path);
-    e.deferred_gdn_bank = e.gdn_replay_bank;
+    const nf: usize = @intCast(e.num_full);
+    const paged_commit = use_single_cache and e.paged_kv_engaged and (e.paged_kv != null) and do_slot[0];
+
     for (0..bs) |b| {
         if (!do_slot[b]) continue;
         const al_u: usize = @intCast(slots[b].acc_len);
@@ -3553,19 +3604,46 @@ fn commitTreeBatchImpl(
         for (0..al_u) |j| {
             if (ap[j] != @as(i32, @intCast(j))) is_seq[b] = false;
         }
-        @memcpy(ap_buf[b * Q4_MAX_L ..][0..al_u], ap[0..al_u]);
-        @memcpy(dap_buf[b * Q4_MAX_L ..][0..al_u], ap[0..al_u]);
-        e.deferred_gdn[b].valid = if (ng > 0) 1 else 0;
-        e.deferred_gdn[b].acc_len = acc_lens[b];
-        e.deferred_gdn[b].row_off = row_off[b];
-        e.deferred_gdn[b].flushed_mask = 0;
-        for (0..ng) |gi_d| {
-            e.deferred_gdn[b].ssm_ptrs[gi_d] = slots[b].gdn_states.?[gi_d].ssm_state_ptr;
-            e.deferred_gdn[b].ssm_nbytes[gi_d] = slots[b].gdn_states.?[gi_d].ssm_nbytes;
+    }
+
+    // Validate all host buffer wraps and allocate Metal CB + encoder BEFORE mutating
+    // `deferred_gdn` or `paged_kv` seal state so any error leaves engine state clean.
+    var ple_bufs: [Q4_MAX_SLOTS]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_SLOTS;
+    var gdn_conv_bufs: [Q4_MAX_SLOTS][Q4_MAX_GDN]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_GDN} ** Q4_MAX_SLOTS;
+    var full_k_bufs: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS;
+    var full_v_bufs: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS;
+    for (0..bs) |b| {
+        if (!do_slot[b]) continue;
+        ple_bufs[b] = e.cache_ple_conv_slot[b].wrap(dev, slots[b].ple_conv_state_ptr, slots[b].ple_conv_nbytes);
+        if (ple_bufs[b].buf == null) return -1;
+        for (0..ng) |gi_v| {
+            const gs = &slots[b].gdn_states.?[gi_v];
+            gdn_conv_bufs[b][gi_v] = e.cache_gdn_conv_slot[b][gi_v].wrap(dev, gs.conv_state_ptr, gs.conv_nbytes);
+            if (gdn_conv_bufs[b][gi_v].buf == null) return -1;
+        }
+        if (!(paged_commit and b == 0) and !is_seq[b]) {
+            for (0..nf) |fi_v| {
+                const fs = &slots[b].full_states.?[fi_v];
+                full_k_bufs[b][fi_v] = e.cache_full_k_slot[b][fi_v].wrapEpoch(dev, fs.k_slab_ptr, fs.slab_nbytes, fs.state_epoch);
+                full_v_bufs[b][fi_v] = e.cache_full_v_slot[b][fi_v].wrapEpoch(dev, fs.v_slab_ptr, fs.slab_nbytes, fs.state_epoch);
+                if (full_k_bufs[b][fi_v].buf == null or full_v_bufs[b][fi_v].buf == null) return -1;
+            }
         }
     }
 
-    const paged_commit = use_single_cache and e.paged_kv_engaged and (e.paged_kv != null) and do_slot[0];
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
+        mtl.dmlx_mtl_release(cb);
+        return -1;
+    };
+    var enc_ended = false;
+    var cb_committed = false;
+    defer {
+        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+        if (!cb_committed) mtl.dmlx_mtl_release(cb);
+    }
+
     var paged_seal_start: u32 = 0;
     var paged_seal_count: u32 = 0;
     if (paged_commit) {
@@ -3579,26 +3657,30 @@ fn commitTreeBatchImpl(
         }
     }
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
-        mtl.dmlx_mtl_release(cb);
-        return -1;
-    };
-    var enc_ended = false;
-    defer {
-        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
-        mtl.dmlx_mtl_release(enc);
+    const ap_buf = vc.bufPtr(i32, e.b_acc_path);
+    const dap_buf = vc.bufPtr(i32, e.b_deferred_acc_path);
+    e.deferred_gdn_bank = e.gdn_replay_bank;
+    for (0..bs) |b| {
+        if (!do_slot[b]) continue;
+        const al_u: usize = @intCast(slots[b].acc_len);
+        const ap = slots[b].accepted_path.?;
+        @memcpy(ap_buf[b * Q4_MAX_L ..][0..al_u], ap[0..al_u]);
+        @memcpy(dap_buf[b * Q4_MAX_L ..][0..al_u], ap[0..al_u]);
+        e.deferred_gdn[b].valid = if (ng > 0) 1 else 0;
+        e.deferred_gdn[b].acc_len = acc_lens[b];
+        e.deferred_gdn[b].row_off = row_off[b];
+        e.deferred_gdn[b].flushed_mask = 0;
+        for (0..ng) |gi_d| {
+            e.deferred_gdn[b].ssm_ptrs[gi_d] = slots[b].gdn_states.?[gi_d].ssm_state_ptr;
+            e.deferred_gdn[b].ssm_nbytes[gi_d] = slots[b].gdn_states.?[gi_d].ssm_nbytes;
+        }
     }
 
     var dispatches: [64]shim.Dispatch = undefined;
     var n_disp: usize = 0;
     for (0..bs) |b| {
         if (!do_slot[b]) continue;
-        const ple = e.cache_ple_conv_slot[b].wrap(dev, slots[b].ple_conv_state_ptr, slots[b].ple_conv_nbytes);
-        if (ple.buf == null) {
-            mtl.dmlx_mtl_release(cb);
-            return -1;
-        }
+        const ple = ple_bufs[b];
         var d = shim.Dispatch{
             .pso = e.p_ple_commit_conv,
             .grid = .{ 32, 1, 1 },
@@ -3622,12 +3704,7 @@ fn commitTreeBatchImpl(
             const rp = &e.gdn_replay[gi];
             for (0..bs) |b| {
                 if (!do_slot[b]) continue;
-                const gs = &slots[b].gdn_states.?[gi];
-                const conv = e.cache_gdn_conv_slot[b][gi].wrap(dev, gs.conv_state_ptr, gs.conv_nbytes);
-                if (conv.buf == null) {
-                    mtl.dmlx_mtl_release(cb);
-                    return -1;
-                }
+                const conv = gdn_conv_bufs[b][gi];
                 if (n_disp == dispatches.len) {
                     shim.dispatchBatch(enc, dispatches[0..n_disp]);
                     n_disp = 0;
@@ -3686,12 +3763,8 @@ fn commitTreeBatchImpl(
                         n_disp = 0;
                         ec.reset();
                     }
-                    const ks = e.cache_full_k_slot[b][fi].wrapEpoch(dev, fs.k_slab_ptr, fs.slab_nbytes, fs.state_epoch);
-                    const vs = e.cache_full_v_slot[b][fi].wrapEpoch(dev, fs.v_slab_ptr, fs.slab_nbytes, fs.state_epoch);
-                    if (ks.buf == null or vs.buf == null) {
-                        mtl.dmlx_mtl_release(cb);
-                        return -1;
-                    }
+                    const ks = full_k_bufs[b][fi];
+                    const vs = full_v_bufs[b][fi];
                     vc.CmdEncoder.init(enc, &ec).runTg(e.p_kv_compact, .{ ks, vs, vc.bo(e.b_acc_path, b * Q4_MAX_L * @sizeOf(i32)), @as(u32, @intCast(fs.old_kv_len - fs.prefix_len)), @as(u32, @intCast(fs.kv_cap)), acc_lens[b] }, .{ 2, 1, 1 }, .{ 256, 1, 1 });
                 }
             }
@@ -3703,6 +3776,7 @@ fn commitTreeBatchImpl(
     mtl.dmlx_mtl_enc_end(enc);
     enc_ended = true;
     mtl.dmlx_mtl_cmdbuf_commit(cb);
+    cb_committed = true;
     e.pending_commit_cb = cb;
     if (paged_commit) {
         const pkv = e.paged_kv.?;
@@ -3861,6 +3935,11 @@ fn prefillBatchImpl(
     const nf: usize = @intCast(e.num_full);
 
     const use_paged_kv = single_mode and e.paged_kv_engaged and (e.paged_kv != null);
+    defer if (use_paged_kv) {
+        e.paged_kv.?.finishAsyncPrefetch() catch |err| {
+            std.log.warn("[qwen4_native] Mode B async prefetch drain failed: {}", .{err});
+        };
+    };
     if (single_mode and S > Q4_MAX_L) {
         var need_scores: u32 = 0;
         const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);

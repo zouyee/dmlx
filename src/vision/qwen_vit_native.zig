@@ -276,17 +276,17 @@ pub const QwenVitNative = struct {
             const blk_p = try std.fmt.bufPrint(&bb, "{s}.blocks.{d}", .{ p, bi });
             const n1_name = try std.fmt.bufPrint(&b, "{s}.norm1.weight", .{blk_p});
             const n1i = idx.get(n1_name) orelse return error.MissingTensor;
-            blocks[bi] = .{
-                .ln_is_bf16 = (n1i.dtype == .BF16),
-                .norm1_w = try loadRaw(rt, idx, pool, n1_name),
-                .norm1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm1.bias", .{blk_p})),
-                .qkv = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.qkv", .{blk_p}), true),
-                .proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.proj", .{blk_p}), true),
-                .norm2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.weight", .{blk_p})),
-                .norm2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.bias", .{blk_p})),
-                .fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc1", .{blk_p}), true),
-                .fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc2", .{blk_p}), true),
-            };
+            var blk: NativeVitBlock = .{ .ln_is_bf16 = (n1i.dtype == .BF16) };
+            errdefer blk.deinit(rt);
+            blk.norm1_w = try loadRaw(rt, idx, pool, n1_name);
+            blk.norm1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm1.bias", .{blk_p}));
+            blk.qkv = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.qkv", .{blk_p}), true);
+            blk.proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.proj", .{blk_p}), true);
+            blk.norm2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.weight", .{blk_p}));
+            blk.norm2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.bias", .{blk_p}));
+            blk.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc1", .{blk_p}), true);
+            blk.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc2", .{blk_p}), true);
+            blocks[bi] = blk;
         }
 
         var merger = try NativeMerger.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.merger", .{p}), false);
@@ -302,7 +302,8 @@ pub const QwenVitNative = struct {
             ds_mergers[di] = try NativeMerger.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.deepstack_merger_list.{d}", .{ p, di }), true);
         }
 
-        const ane_backend = vit_ane_mod.VitAneBackend.tryInitFromEnv(cfg.hidden, cfg.intermediate);
+        var ane_backend = vit_ane_mod.VitAneBackend.tryInitFromEnv(cfg.hidden, cfg.intermediate);
+        errdefer if (ane_backend) |*ane| ane.deinit();
 
         const ds_scratch: []Buf = if (ds_mergers.len > 0) blk: {
             const bufs = try allocator.alloc(Buf, ds_mergers.len);
@@ -363,21 +364,20 @@ pub const QwenVitNative = struct {
         const hd = H / nh;
         const half_d = hd / 2;
 
-        const gpu_priv = self.ane_backend == null;
         const sc = &self.scratch;
         try self.rt.ensureBuf(&sc.pix, N * patch_dim * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.pos, N * H * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.cos, N * half_d * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.sin, N * half_d * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.h, N * H * @sizeOf(f32), gpu_priv);
-        try self.rt.ensureBuf(&sc.norm, N * H * @sizeOf(f32), gpu_priv);
-        try self.rt.ensureBuf(&sc.qkv, N * 3 * H * @sizeOf(f32), true);
-        try self.rt.ensureBuf(&sc.q, N * H * @sizeOf(f32), true);
-        try self.rt.ensureBuf(&sc.k, N * H * @sizeOf(f32), true);
-        try self.rt.ensureBuf(&sc.v, N * H * @sizeOf(f32), true);
-        try self.rt.ensureBuf(&sc.attn, N * H * @sizeOf(f32), true);
-        try self.rt.ensureBuf(&sc.ffn, N * inter * @sizeOf(f32), gpu_priv);
-        try self.rt.ensureBuf(&sc.m1, n_merged * (H * m2) * @sizeOf(f32), true);
+        try self.rt.ensureBuf(&sc.h, N * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.norm, N * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.qkv, N * 3 * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.q, N * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.k, N * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.v, N * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.attn, N * H * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.ffn, N * inter * @sizeOf(f32), false);
+        try self.rt.ensureBuf(&sc.m1, n_merged * (H * m2) * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.out, n_merged * out_h * @sizeOf(f32), false);
         for (sc.ds) |*db| try self.rt.ensureBuf(db, n_merged * out_h * @sizeOf(f32), false);
 
@@ -395,6 +395,8 @@ pub const QwenVitNative = struct {
 
         // Entire ViT (patch embed + pos + 27 blocks + merger + DeepStack) in ONE CB
         try self.mm.begin();
+        var mm_committed = false;
+        errdefer if (!mm_committed) self.mm.abort();
         try self.mm.gemm(&sc.pix, &self.patch_w, &self.patch_b, &sc.h, n_i32, h_i32, @intCast(patch_dim), self.patch_is_bf16, false);
         try self.mm.add(&sc.h, &sc.pos, &sc.h, n_i32 * h_i32);
 
@@ -446,6 +448,7 @@ pub const QwenVitNative = struct {
         try self.mm.act(&sc.m1, &sc.m1, nm_i32 * hm2_i32, .gelu_exact);
         try self.merger.fc2.apply(&self.mm, &sc.m1, &sc.out, nm_i32, false);
         try self.mm.commitAndWait();
+        mm_committed = true;
 
         const embeds = try self.allocator.alloc(f32, n_merged * out_h);
         errdefer self.allocator.free(embeds);

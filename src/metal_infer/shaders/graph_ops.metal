@@ -325,6 +325,7 @@ kernel void graph_moe_route_topk_bf16(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float row_max = tg_red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float lsum = 0.0f;
         for (uint e = tid; e < p.E; e += 256u) { const float w = exp(tg_raw[e] - row_max); tg_raw[e] = w; lsum += w; }
         const float s = dmlx_tg_sum256(lsum, tg_red, tid);

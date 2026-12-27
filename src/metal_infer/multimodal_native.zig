@@ -148,6 +148,16 @@ pub export fn dmlx_mm_begin(ctx_opt: ?*DmlxMmCtx) callconv(.c) c_int {
     return 0;
 }
 
+pub export fn dmlx_mm_abort(ctx_opt: ?*DmlxMmCtx) callconv(.c) void {
+    const raw = ctx_opt orelse return;
+    const ctx: *DmlxMmCtxImpl = @ptrCast(@alignCast(raw));
+    if (ctx.enc) |e| {
+        shim.c_api.dmlx_mtl_enc_end(e);
+        shim.release(&ctx.enc);
+    }
+    shim.release(&ctx.cb);
+}
+
 pub export fn dmlx_mm_commit_and_wait(ctx_opt: ?*DmlxMmCtx) callconv(.c) c_int {
     const raw = ctx_opt orelse return -1;
     const ctx: *DmlxMmCtxImpl = @ptrCast(@alignCast(raw));
@@ -544,6 +554,10 @@ pub const MmContext = struct {
 
     pub fn begin(self: *MmContext) !void {
         if (dmlx_mm_begin(self.handle) != 0) return error.MmBeginFailed;
+    }
+
+    pub fn abort(self: *MmContext) void {
+        dmlx_mm_abort(self.handle);
     }
 
     pub fn commitAndWait(self: *MmContext) !void {

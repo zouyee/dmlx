@@ -211,6 +211,7 @@ pub export fn dmlx_gqa_decode_encode_bf16(
     dispatches[0].setBytes(6, &prm);
 
     if (n_splits > 1) {
+        dispatches[0].barrier_after = 1;
         dispatches[1] = .{
             .pso = if (head_dim == 128) g.pso_bf16_combine_128 else g.pso_bf16_combine_256,
             .grid = .{ num_q_heads, 1, 1 },
@@ -280,6 +281,7 @@ pub export fn dmlx_gqa_decode_encode_q8(
     dispatches[0].setBuf(5, g.split_out, 0);
     dispatches[0].setBuf(6, g.split_ml, 0);
     dispatches[0].setBytes(7, &prm);
+    dispatches[0].barrier_after = 1;
 
     dispatches[1] = .{
         .pso = g.pso_q8_combine_128,

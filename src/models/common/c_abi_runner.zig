@@ -532,6 +532,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (self.df2 != null) {
                 self.max_draft_nodes = @max(@as(usize, 1), @min(max_draft_nodes, 15));
                 self.spec.setMaxNodes(@min(self.max_draft_nodes, 7));
+                if (self.slot1_spec) |*s1| s1.setMaxNodes(@min(self.max_draft_nodes, 7));
                 return;
             }
             const lm_src = if (self.lm_head) |*lh| lh else &self.embed_tokens;
@@ -1527,7 +1528,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
                 spec_ptr.observeRoundWithCal(spec_ptr.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
             } else {
-                spec_ptr.observeRound(prop.sam_n > 0, verify_len -| 1, acc_len -| 1);
+                spec_ptr.observeRoundWithCal(null, 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
             }
             spec_ptr.recordTokens(out_tokens[0..acc_len]);
             return acc_len;
@@ -1619,6 +1620,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 null;
             const joint_per_slot_cap: usize = @min(self.max_draft_nodes, Traits.pair_joint_max_per_slot);
 
+            var used_bypass0 = false;
+            var used_bypass1 = false;
             const t_draft_start = if (self.flags.spec_profile) std.c.mach_absolute_time() else 0;
             if (self.max_draft_nodes > 0) {
                 if (self.df2) |df2| {
@@ -1662,6 +1665,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     const per_slot_cap = explicit_cap orelse @max(@as(usize, 1), @min(self.flags.pair_budget / 2, joint_per_slot_cap));
                     n0 = @min(self.spec.queryBypass(&dt0, &dp0), per_slot_cap);
                     n1 = @min(s1.queryBypass(&dt1, &dp1), per_slot_cap);
+                    used_bypass0 = (n0 > 0);
+                    used_bypass1 = (n1 > 0);
                 }
             }
 
@@ -1728,12 +1733,16 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
             }
             const t_obs_done = if (self.flags.spec_profile) std.c.mach_absolute_time() else 0;
-            if (gpu_acc0 == 0 or gpu_acc1 == 0) {
+            if (gpu_acc0 == 0) {
                 if (can_tree) {
                     if (Ops.commitTreeSlot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.NativeForwardFailed;
-                    if (Ops.commitTreeSlot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.NativeForwardFailed;
                 }
                 if (acc0 < l0) Ops.rollbackKvSlot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
+            }
+            if (gpu_acc1 == 0) {
+                if (can_tree) {
+                    if (Ops.commitTreeSlot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.NativeForwardFailed;
+                }
                 if (acc1 < l1) Ops.rollbackKvSlot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
             }
             if (self.flags.spec_profile) {
@@ -1756,8 +1765,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.pos = base_pos0 + @as(i32, @intCast(acc0));
             self.slot1_pos = base_pos1 + @as(i32, @intCast(acc1));
             const avg_acc_b2: usize = ((acc0 -| 1) + (acc1 -| 1)) / 2;
-            self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 2, false, l0 -| 1, avg_acc_b2, verify_ms);
-            s1.observeRound(false, l1 -| 1, acc1 -| 1);
+            self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 2, used_bypass0, l0 -| 1, avg_acc_b2, verify_ms);
+            s1.observeRoundWithCal(null, 2, used_bypass1, l1 -| 1, acc1 -| 1, verify_ms);
             self.spec.recordTokens(out_tokens[idx0][0..acc0]);
             s1.recordTokens(out_tokens[idx1][0..acc1]);
             out_counts[idx0] = acc0;

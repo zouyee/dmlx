@@ -167,7 +167,10 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
     const gh = dst_h / ps;
     const gw = dst_w / ps;
     const n_patches = gh * gw;
-    const patch_dim = 3 * ps * ps;
+    const base_patch_dim = 3 * ps * ps;
+    const patch_dim: usize = @intCast(vis.patch_emb.k);
+    const pt: usize = @max(@as(usize, 1), patch_dim / base_patch_dim);
+    if (pt * base_patch_dim != patch_dim) return error.InvalidVisionInput;
     const patches_f32 = try self.allocator.alloc(f32, n_patches * patch_dim);
     defer self.allocator.free(patches_f32);
     for (0..gh) |by| {
@@ -176,12 +179,14 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
             const dst_p = patches_f32[p_idx * patch_dim .. (p_idx + 1) * patch_dim];
             var off: usize = 0;
             for (0..3) |ch| {
-                for (0..ps) |py| {
-                    for (0..ps) |px| {
-                        const y = by * ps + py;
-                        const x = bx * ps + px;
-                        dst_p[off] = norm_rgb[(y * dst_w + x) * 3 + ch];
-                        off += 1;
+                for (0..pt) |_| {
+                    for (0..ps) |py| {
+                        for (0..ps) |px| {
+                            const y = by * ps + py;
+                            const x = bx * ps + px;
+                            dst_p[off] = norm_rgb[(y * dst_w + x) * 3 + ch];
+                            off += 1;
+                        }
                     }
                 }
             }
@@ -222,13 +227,13 @@ pub fn load(
     const runner = try native_runner_mod.MuseGlimmerNativeRunner.init(allocator, config_json, model_path);
     errdefer runner.deinit();
 
-    const vision_ops = generation.VisionOps{
+    const vision_ops: ?generation.VisionOps = if (runner.cfg.has_vision) .{
         .image_token_id = runner.cfg.image_token_id,
         .block_format = .muse_glimmer,
         .inspectImage = &visionInspectImage,
         .processImage = &visionProcessImage,
         .prefill = &visionPrefill,
-    };
+    } else null;
 
     std.log.info("[muse_glimmer] Native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
         runner.rt.allocatedBytes() >> 20,

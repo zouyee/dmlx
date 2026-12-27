@@ -114,6 +114,7 @@ pub const c_api = struct {
     pub const muse_glimmer_native_verify_pair_trees_ex = outer.muse_glimmer_native_verify_pair_trees_ex;
     pub const muse_glimmer_native_commit_tree_slot = outer.muse_glimmer_native_commit_tree_slot;
     pub const muse_glimmer_native_forward = outer.muse_glimmer_native_forward;
+    pub const muse_glimmer_native_forward_embeds = outer.muse_glimmer_native_forward_embeds;
     pub const muse_glimmer_native_forward_ids_ex = outer.muse_glimmer_native_forward_ids_ex;
     pub const muse_glimmer_native_prefill_ane = outer.muse_glimmer_native_prefill_ane;
     pub const muse_glimmer_native_set_tap_layers = outer.muse_glimmer_native_set_tap_layers;
@@ -1736,6 +1737,20 @@ pub export fn muse_glimmer_native_forward(
 ) callconv(.c) i32 {
     const eng = fromHandle(eng_opt) orelse return -1;
     return runForwardImpl(eng, null, inputs_f32, n_tokens, start_pos, 0, out_logits_f32, null, null, out_taps_f32, 0, 0, null, null, null, null);
+}
+
+pub export fn muse_glimmer_native_forward_embeds(
+    eng_opt: ?*c_api.OpaqueHandle,
+    inputs_f32: ?[*]const f32,
+    n_tokens: i32,
+    start_pos: i32,
+    logits_last_only: i32,
+    out_logits_f32: ?[*]f32,
+    out_argmax_ids: ?[*]i32,
+    out_taps_f32: ?[*]f32,
+) callconv(.c) i32 {
+    const eng = fromHandle(eng_opt) orelse return -1;
+    return runForwardImpl(eng, null, inputs_f32, n_tokens, start_pos, logits_last_only, out_logits_f32, out_argmax_ids, null, out_taps_f32, 0, 0, null, null, null, null);
 }
 
 pub export fn muse_glimmer_native_forward_ids_ex(

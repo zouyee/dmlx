@@ -30,6 +30,7 @@ pub const EmbedTask = @import("embed_queue.zig").EmbedTask;
 pub const EngineLoop = engine_loop.EngineLoop;
 pub const EngineConfig = engine_loop.EngineConfig;
 pub const requestShutdown = engine_loop.requestShutdown;
+pub const requestShutdownFromSignal = engine_loop.requestShutdownFromSignal;
 pub const isShutdownRequested = engine_loop.isShutdownRequested;
 pub const threadSleepMs = engine_loop.threadSleepMs;
 

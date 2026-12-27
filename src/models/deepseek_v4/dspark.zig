@@ -254,6 +254,12 @@ pub const DSparkEngine = struct {
                 const pz = std.fmt.bufPrintZ(&pbuf, "{s}/mtp_layer_{d:0>2}.bin", .{ pdir, l }) catch continue;
                 const fd = std.c.open(pz.ptr, .{ .ACCMODE = .RDONLY });
                 if (fd < 0) continue;
+                var st: std.c.Stat = undefined;
+                if (std.c.fstat(fd, &st) != 0 or st.size < @as(i64, @intCast(self.expert_mmap_size))) {
+                    std.log.warn("DSpark: ignoring truncated {s} (size={d}, need>={d})", .{ pz, st.size, self.expert_mmap_size });
+                    _ = std.c.close(fd);
+                    continue;
+                }
                 self.expert_fd[l] = fd;
                 const mapped = std.c.mmap(null, self.expert_mmap_size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
                 if (mapped != std.c.MAP_FAILED) {

@@ -890,9 +890,11 @@ fn encodeFrame(eng: *C2WEngineImpl, codes: [*]const u32, out_pcm: [*]f32) c_int 
     encodeSnake(enc, eng, current, eng.dec_snake, eng.final_snake, 1920, 96);
     encodeConv(enc, eng, eng.final_snake, &eng.dec_out, null, eng.final_bf16, 1920);
     {
+        const pcm_count: u32 = 1920;
         var d = shim.Dispatch{ .pso = eng.p_clamp, .grid = .{ 8, 1, 1 }, .tg = .{ 256, 1, 1 } };
         d.setBuf(0, eng.final_bf16, 0);
         d.setBuf(1, eng.pcm, 0);
+        d.setBytes(2, &pcm_count);
         shim.dispatch(enc, &d);
     }
 

@@ -52,6 +52,7 @@ const runConvert = cli_tools.runConvert;
 const ServerCommand = struct {
     model_path: []const u8,
     host: []const u8 = "127.0.0.1",
+    host_owned: bool = false,
     port: u16 = 8080,
     // Per-request generation ceiling (also the clamp for client max_tokens).
     // Agent harnesses request 16k; 256 silently truncated every long answer.
@@ -79,6 +80,7 @@ const ServerCommand = struct {
     smelt: bool = false,
     smelt_experts: f32 = 1.0,
     smelt_strategy: []const u8 = "preload", // "preload" or "stream"
+    smelt_strategy_owned: bool = false,
     smelt_cache_mb: usize = 0, // Expert cache in MB (0=Trust OS, no custom cache — recommended)
     mlock_backbone: bool = false, // Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
     prefix_cache_entries: usize = 16, // Number of prefix cache entries (0 = disabled)
@@ -90,6 +92,16 @@ const ServerCommand = struct {
     native: bool = true, // Native Metal engine
     dspark_dir: ?[]const u8 = null, // DSpark Markov Head weights dir (speculative decoding)
     distributed: bool = false,
+
+    fn deinit(self: *const ServerCommand, allocator: std.mem.Allocator) void {
+        if (self.model_path.len > 0) allocator.free(self.model_path);
+        if (self.host_owned) allocator.free(self.host);
+        if (self.smelt_strategy_owned) allocator.free(self.smelt_strategy);
+        if (self.expert_packed_dir) |d| allocator.free(d);
+        if (self.kv_cold_dir) |d| allocator.free(d);
+        if (self.prompt_cache_file) |f| allocator.free(f);
+        if (self.dspark_dir) |d| allocator.free(d);
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -120,12 +132,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "chat")) {
         var cmd = try parseChatArgs(allocator, args[2..]);
-        defer {
-            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
-            allocator.free(cmd.prompt);
-            for (cmd.images) |img| allocator.free(img);
-            allocator.free(cmd.images);
-        }
+        defer cmd.deinit(allocator);
         const resolved = if (cmd.model_path.len > 0)
             try catalog.resolveModelArg(allocator, init.io, cmd.model_path)
         else if (try catalog.defaultInstalledChatModel(allocator, init.io)) |picked| blk: {
@@ -149,13 +156,7 @@ pub fn main(init: std.process.Init) !void {
         try runConvert(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "server") or std.mem.eql(u8, command, "serve")) {
         const cmd = try parseServerArgs(allocator, args[2..]);
-        defer {
-            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
-            if (cmd.expert_packed_dir) |d| allocator.free(d);
-            if (cmd.kv_cold_dir) |d| allocator.free(d);
-            if (cmd.prompt_cache_file) |f| allocator.free(f);
-            if (cmd.dspark_dir) |d| allocator.free(d);
-        }
+        defer cmd.deinit(allocator);
         if (cmd.daemon) {
             std.c._exit(try launchServeDaemon(allocator, init.io, args, cmd.port));
         }
@@ -329,13 +330,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
     var cmd = ServerCommand{
         .model_path = "",
     };
-    errdefer {
-        if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
-        if (cmd.expert_packed_dir) |d| allocator.free(d);
-        if (cmd.kv_cold_dir) |d| allocator.free(d);
-        if (cmd.prompt_cache_file) |f| allocator.free(f);
-        if (cmd.dspark_dir) |d| allocator.free(d);
-    }
+    errdefer cmd.deinit(allocator);
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -349,11 +344,15 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
 
         if (std.mem.eql(u8, flag, "--model")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
+            const duped = try allocator.dupe(u8, value);
             if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
-            cmd.model_path = try allocator.dupe(u8, value);
+            cmd.model_path = duped;
         } else if (std.mem.eql(u8, flag, "--host")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.host = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.host_owned) allocator.free(cmd.host);
+            cmd.host = duped;
+            cmd.host_owned = true;
         } else if (std.mem.eql(u8, flag, "--port")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.port = try std.fmt.parseInt(u16, value, 10);
@@ -379,6 +378,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--kv-bits")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.kv_bits = try std.fmt.parseInt(u8, value, 10);
+            cmd.kv_quant_explicit = true;
             if (cmd.kv_bits == 16) {
                 cmd.kv_quant = .simple;
             } else if (cmd.kv_bits == 8) {
@@ -441,12 +441,14 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             }
         } else if (std.mem.eql(u8, flag, "--kv-cold-dir")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
+            const duped = try allocator.dupe(u8, value);
             if (cmd.kv_cold_dir) |d| allocator.free(d);
-            cmd.kv_cold_dir = try allocator.dupe(u8, value);
+            cmd.kv_cold_dir = duped;
         } else if (std.mem.eql(u8, flag, "--prompt-cache-file")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
+            const duped = try allocator.dupe(u8, value);
             if (cmd.prompt_cache_file) |f| allocator.free(f);
-            cmd.prompt_cache_file = try allocator.dupe(u8, value);
+            cmd.prompt_cache_file = duped;
         } else if (std.mem.eql(u8, flag, "--speculative-ngram")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.speculative_ngram = try std.fmt.parseInt(usize, value, 10);
@@ -475,7 +477,10 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.smelt_experts = try std.fmt.parseFloat(f32, value);
         } else if (std.mem.eql(u8, flag, "--smelt-strategy")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.smelt_strategy = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, value);
+            if (cmd.smelt_strategy_owned) allocator.free(cmd.smelt_strategy);
+            cmd.smelt_strategy = duped;
+            cmd.smelt_strategy_owned = true;
         } else if (std.mem.eql(u8, flag, "--smelt-cache") or std.mem.eql(u8, flag, "--smelt-cache-mb")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.smelt_cache_mb = try std.fmt.parseInt(usize, value, 10);
@@ -489,8 +494,9 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.prefix_cache_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
+            const duped = try allocator.dupe(u8, value);
             if (cmd.expert_packed_dir) |d| allocator.free(d);
-            cmd.expert_packed_dir = try allocator.dupe(u8, value);
+            cmd.expert_packed_dir = duped;
         } else if (std.mem.eql(u8, flag, "--expert-parallel")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.expert_parallel = try std.fmt.parseInt(usize, value, 10);
@@ -502,8 +508,9 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.native = true;
         } else if (std.mem.eql(u8, flag, "--dspark")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
+            const duped = try allocator.dupe(u8, value);
             if (cmd.dspark_dir) |d| allocator.free(d);
-            cmd.dspark_dir = try allocator.dupe(u8, value);
+            cmd.dspark_dir = duped;
         } else if (std.mem.eql(u8, flag, "--distributed")) {
             cmd.distributed = true;
         } else {

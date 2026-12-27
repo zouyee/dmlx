@@ -77,7 +77,11 @@ fn pwriteFullFd(fd: std.c.fd_t, data: []const u8, offset: u64) !void {
     var done: usize = 0;
     while (done < data.len) {
         const n = std.c.pwrite(fd, data.ptr + done, data.len - done, @intCast(offset + done));
-        if (n <= 0) return error.NvmeWriteFailed;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.NvmeWriteFailed;
+        }
+        if (n == 0) return error.NvmeWriteFailed;
         done += @intCast(n);
     }
 }
@@ -86,7 +90,11 @@ fn preadFullFd(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < dst.len) {
         const n = std.c.pread(fd, dst.ptr + done, dst.len - done, @intCast(offset + done));
-        if (n <= 0) return error.NvmeReadFailed;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.NvmeReadFailed;
+        }
+        if (n == 0) return error.NvmeReadFailed;
         done += @intCast(n);
     }
 }
@@ -348,6 +356,7 @@ pub const NvmeKvTier = struct {
     }
 
     pub fn writeBlockSync(self: *NvmeKvTier, layer_idx: u32, block_idx: u32, data: []const u8) !void {
+        if (layer_idx >= self.n_layers or block_idx >= self.max_blocks_per_layer) return error.NvmeBlockOutOfRange;
         const off = self.diskOffset(layer_idx, block_idx);
         pwriteFullFd(self.fd, data, off) catch |err| {
             _ = self.write_errors.fetchAdd(1, .monotonic);
@@ -358,6 +367,7 @@ pub const NvmeKvTier = struct {
     }
 
     pub fn readBlockSync(self: *NvmeKvTier, layer_idx: u32, block_idx: u32, dst: []u8) !void {
+        if (layer_idx >= self.n_layers or block_idx >= self.max_blocks_per_layer) return error.NvmeBlockOutOfRange;
         const off = self.diskOffset(layer_idx, block_idx);
         preadFullFd(self.fd, dst, off) catch |err| {
             _ = self.read_errors.fetchAdd(1, .monotonic);
@@ -388,7 +398,12 @@ pub const NvmeKvTier = struct {
         if (jobs.len == 0) return;
         self.rd_mu.lock();
         self.ensureReadPool();
+        while (self.rd_active_workers > 0) {
+            self.rd_done_cv.wait(&self.rd_mu);
+        }
+        self.rd_err.store(0, .release);
         if (self.rd_n_workers == 0 or jobs.len == 1) {
+            self.rd_jobs = &.{};
             self.rd_mu.unlock();
             for (jobs) |j| {
                 self.readBlockSync(j.layer_idx, j.block_idx, j.dst_ptr[0..j.nbytes]) catch {
@@ -397,12 +412,8 @@ pub const NvmeKvTier = struct {
             }
             return;
         }
-        while (self.rd_active_workers > 0) {
-            self.rd_done_cv.wait(&self.rd_mu);
-        }
         self.rd_jobs = jobs;
         self.rd_next_idx.store(0, .release);
-        self.rd_err.store(0, .release);
         self.rd_active_workers = self.rd_n_workers;
         self.rd_epoch += 1;
         self.rd_cv.broadcast();
@@ -633,28 +644,34 @@ pub const L2PrefixStore = struct {
     ) !void {
         const path_z = try self.metaPath(key_hash);
         defer self.allocator.free(path_z);
+        const tmp_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}.tmp", .{path_z}, 0);
+        defer self.allocator.free(tmp_z);
+        errdefer _ = unlink(tmp_z.ptr);
 
-        const fd = std.c.open(path_z.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-        if (fd < 0) return error.NvmeOpenFailed;
-        defer _ = std.c.close(fd);
-        enableNoCache(fd);
+        {
+            const fd = std.c.open(tmp_z.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            if (fd < 0) return error.NvmeOpenFailed;
+            defer _ = std.c.close(fd);
+            enableNoCache(fd);
 
-        var off: u64 = 0;
-        const hdr_bytes = std.mem.asBytes(&hdr);
-        try pwriteFullFd(fd, hdr_bytes, off);
-        off += hdr_bytes.len;
+            var off: u64 = 0;
+            const hdr_bytes = std.mem.asBytes(&hdr);
+            try pwriteFullFd(fd, hdr_bytes, off);
+            off += hdr_bytes.len;
 
-        const tok_bytes = std.mem.sliceAsBytes(tokens);
-        try pwriteFullFd(fd, tok_bytes, off);
-        off += tok_bytes.len;
+            const tok_bytes = std.mem.sliceAsBytes(tokens);
+            try pwriteFullFd(fd, tok_bytes, off);
+            off += tok_bytes.len;
 
-        if (meta_blob.len > 0) {
-            try pwriteFullFd(fd, meta_blob, off);
-            off += meta_blob.len;
+            if (meta_blob.len > 0) {
+                try pwriteFullFd(fd, meta_blob, off);
+                off += meta_blob.len;
+            }
+            if (extra_blob.len > 0) {
+                try pwriteFullFd(fd, extra_blob, off);
+            }
         }
-        if (extra_blob.len > 0) {
-            try pwriteFullFd(fd, extra_blob, off);
-        }
+        if (std.c.rename(tmp_z.ptr, path_z.ptr) != 0) return error.NvmeWriteFailed;
     }
 
     pub const LoadedMeta = struct {
@@ -789,14 +806,17 @@ pub const L2PrefixStore = struct {
     }
 
     pub fn removeEntry(self: *const L2PrefixStore, key_hash: u64) void {
-        if (self.metaPath(key_hash)) |p| {
-            defer self.allocator.free(p);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.fmt.bufPrintZ(&path_buf, "{s}/{x:0>16}.meta", .{ self.dir, key_hash })) |p| {
             _ = unlink(p.ptr);
-        } else |_| {}
-        if (self.kvbinPath(key_hash)) |p| {
-            defer self.allocator.free(p);
+        } else |err| {
+            std.log.warn("nvme_kv_tier: meta path too long in removeEntry: {}", .{err});
+        }
+        if (std.fmt.bufPrintZ(&path_buf, "{s}/{x:0>16}.kvbin", .{ self.dir, key_hash })) |p| {
             _ = unlink(p.ptr);
-        } else |_| {}
+        } else |err| {
+            std.log.warn("nvme_kv_tier: kvbin path too long in removeEntry: {}", .{err});
+        }
     }
 
     /// Prunes oldest `.meta`/`.kvbin` pairs when directory exceeds `max_entries`.

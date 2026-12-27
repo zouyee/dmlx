@@ -417,20 +417,25 @@ pub const PagedKvLayer = struct {
         return self;
     }
 
+    pub fn unregisterResidency(self: *PagedKvLayer, rset: *anyopaque) void {
+        for (self.chunks.items) |ch| {
+            if (ch.mtl_buf) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        }
+        if (self.b_chunk_addrs) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_slot_table) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_block_scales) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_dc_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_dc_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_super_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_super_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_tail_k) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_tail_v) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+    }
+
     pub fn deinit(self: *PagedKvLayer, allocator: std.mem.Allocator, residency_set: ?*anyopaque) void {
         if (residency_set) |rset| {
-            for (self.chunks.items) |ch| {
-                if (ch.mtl_buf) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            }
-            if (self.b_chunk_addrs) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_slot_table) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_block_scales) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_dc_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_dc_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_super_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_super_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_tail_k) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.b_tail_v) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+            self.unregisterResidency(rset);
+            mtl.dmlx_mtl_residency_commit(rset);
         }
         for (self.chunks.items) |*ch| {
             shim.release(&ch.mtl_buf);
@@ -491,6 +496,7 @@ pub const PagedKvLayer = struct {
         if (residency_set) |rset| {
             if (buf_ptr.*) |old_b| mtl.dmlx_mtl_residency_remove(rset, old_b);
             mtl.dmlx_mtl_residency_add(rset, nb);
+            mtl.dmlx_mtl_residency_commit(rset);
         }
         shim.release(buf_ptr);
         buf_ptr.* = nb;
@@ -563,20 +569,24 @@ pub const PagedKvLayer = struct {
         const gpu_addr = mtl.dmlx_mtl_buf_gpu_address(mtl_buf);
 
         const cid = self.chunks.items.len;
-        try self.chunks.append(allocator, .{
+        const base_slot: u32 = @intCast(cid * CHUNK_SLOTS);
+        const total_slots = self.slot_to_block.items.len + CHUNK_SLOTS;
+        // Reserve all backing slices before transferring raw_ptr/mtl_buf ownership into self.chunks
+        // so OOM cannot double-free via errdefer.
+        try self.chunks.ensureUnusedCapacity(allocator, 1);
+        try self.chunk_mtl_ptrs.ensureUnusedCapacity(allocator, 1);
+        try self.slot_to_block.ensureTotalCapacity(allocator, total_slots);
+        // Maintain `free_slots.capacity >= slot_to_block.items.len` so resetState()
+        // and rollbackTo() can reclaim every slot without reallocation.
+        try self.free_slots.ensureTotalCapacity(allocator, total_slots);
+
+        self.chunks.appendAssumeCapacity(.{
             .host_ptr = host_ptr,
             .mtl_buf = mtl_buf,
             .gpu_addr = gpu_addr,
             .nbytes = cbytes,
         });
-        try self.chunk_mtl_ptrs.append(allocator, mtl_buf);
-
-        const base_slot: u32 = @intCast(cid * CHUNK_SLOTS);
-        const total_slots = self.slot_to_block.items.len + CHUNK_SLOTS;
-        try self.slot_to_block.ensureTotalCapacity(allocator, total_slots);
-        // Maintain `free_slots.capacity >= slot_to_block.items.len` so resetState()
-        // and rollbackTo() can reclaim every slot without reallocation.
-        try self.free_slots.ensureTotalCapacity(allocator, total_slots);
+        self.chunk_mtl_ptrs.appendAssumeCapacity(mtl_buf);
         // Push in reverse so pop() hands out sequential slot IDs 0, 1, 2, ...
         for (0..CHUNK_SLOTS) |_| self.slot_to_block.appendAssumeCapacity(COLD_SENTINEL);
         var i: usize = CHUNK_SLOTS;
@@ -658,6 +668,11 @@ pub const PagedKvStore = struct {
     evictions: u64 = 0,
     cold_fetches: u64 = 0,
     drift_skips: u64 = 0,
+    prefetch_layer: ?usize = null,
+    prefetch_count: usize = 0,
+    prefetch_blocks: [512]u32 = undefined,
+    prefetch_slots: [512]u32 = undefined,
+    prefetch_jobs: [512]nvme_mod.ReadJob = undefined,
     drift_refreshes: u64 = 0,
 
     pub fn init(
@@ -674,7 +689,11 @@ pub const PagedKvStore = struct {
         const layers = try allocator.alloc(PagedKvLayer, geom.n_layers);
         var built: usize = 0;
         errdefer {
-            for (layers[0..built]) |*ly| ly.deinit(allocator, residency_set);
+            if (residency_set) |rset| {
+                for (layers[0..built]) |*ly| ly.unregisterResidency(rset);
+                mtl.dmlx_mtl_residency_commit(rset);
+            }
+            for (layers[0..built]) |*ly| ly.deinit(allocator, null);
             allocator.free(layers);
         }
         for (0..geom.n_layers) |li| {
@@ -702,8 +721,11 @@ pub const PagedKvStore = struct {
             nv.deinit();
             self.nvme = null;
         }
-        for (self.layers) |*ly| ly.deinit(self.allocator, self.residency_set);
-        if (self.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        if (self.residency_set) |rset| {
+            for (self.layers) |*ly| ly.unregisterResidency(rset);
+            mtl.dmlx_mtl_residency_commit(rset);
+        }
+        for (self.layers) |*ly| ly.deinit(self.allocator, null);
         self.allocator.free(self.layers);
         self.allocator.destroy(self);
     }
@@ -718,15 +740,42 @@ pub const PagedKvStore = struct {
         return self.committed_tokens % self.geom.block_tokens;
     }
 
+    /// Maximum number of physical slots on `layer_idx` that can be evicted in one batch
+    /// without violating sink or local-window pins.
+    pub fn evictableHotSlots(self: *const PagedKvStore, layer_idx: usize) usize {
+        const total = self.layers[layer_idx].slot_to_block.items.len;
+        return total -| (@as(usize, self.sink_blocks) + @as(usize, self.local_blocks));
+    }
+
     /// Truncates KV state to `new_committed_tokens`, cleanly reclaiming any sealed
     /// blocks past `new_committed_tokens / block_tokens` back to each layer's free list.
+    fn rollbackAllocatedColdBlocks(ly: *PagedKvLayer, blocks: []const u32, slots: []const u32) void {
+        const st = ly.slotTableSlice();
+        for (blocks, slots) |b, sl| {
+            st[b] = COLD_SENTINEL;
+            ly.slot_to_block.items[sl] = COLD_SENTINEL;
+            ly.free_slots.appendAssumeCapacity(sl);
+            ly.records[b].slot = COLD_SENTINEL;
+            ly.records[b].state = .cold;
+            ly.records[b].refcount -|= 1;
+        }
+    }
+
     pub fn rollbackTo(self: *PagedKvStore, new_committed_tokens: u32) void {
         if (new_committed_tokens >= self.committed_tokens) return;
         const new_sealed = new_committed_tokens / self.geom.block_tokens;
         if (new_sealed < self.sealed_blocks) {
+            if (self.nvme) |nv| {
+                self.finishAsyncPrefetch() catch |err| {
+                    std.log.warn("[paged_kv] rollbackTo finishAsyncPrefetch failed: {}", .{err});
+                };
+                nv.drainWrites();
+            }
+            const old_sealed = self.sealed_blocks;
+            self.sealed_blocks = new_sealed;
             for (self.layers) |*ly| {
                 const st = ly.slotTableSlice();
-                for (new_sealed..self.sealed_blocks) |bi| {
+                for (new_sealed..old_sealed) |bi| {
                     const rec = &ly.records[bi];
                     if (rec.slot != COLD_SENTINEL) {
                         const sl = rec.slot;
@@ -741,15 +790,25 @@ pub const PagedKvStore = struct {
                     rec.refcount = 0;
                     rec.on_disk.store(false, .release);
                 }
+                ly.active_blocks.clearRetainingCapacity();
+                ly.drift.reset();
+                ly.drift_pending_refresh = true;
                 self.updatePinsForLayer(ly);
             }
-            self.sealed_blocks = new_sealed;
         }
         self.committed_tokens = new_committed_tokens;
     }
 
     pub fn reset(self: *PagedKvStore) void {
-        if (self.nvme) |nv| nv.resetFile();
+        if (self.nvme) |nv| {
+            self.finishAsyncPrefetch() catch |err| {
+                std.log.warn("[paged_kv] reset finishAsyncPrefetch failed: {}", .{err});
+            };
+            nv.drainWrites();
+            nv.resetFile();
+        }
+        self.prefetch_layer = null;
+        self.prefetch_count = 0;
         for (self.layers) |*ly| ly.resetState();
         self.committed_tokens = 0;
         self.sealed_blocks = 0;
@@ -925,43 +984,75 @@ pub const PagedKvStore = struct {
 
     /// Resolves any cold misses in `requested_blocks` for `layer_idx` into UMA HotPool
     /// using parallel `F_NOCACHE` `pread` (zero-miss fast path does zero disk I/O).
+    /// Any already-hot block present in `requested_blocks` is pinned (`refcount += 1`)
+    /// for the duration of the batch so LRU eviction cannot evict a block needed by
+    /// the same attention step.
     pub fn resolveColdBlocks(self: *PagedKvStore, layer_idx: usize, requested_blocks: []const u32) !usize {
         const ly = &self.layers[layer_idx];
         self.lru_clock += 1;
         const tick = self.lru_clock;
 
+        var hot_hits: [512]u32 = undefined;
+        var n_hot: usize = 0;
         var miss_blocks: [512]u32 = undefined;
         var jobs: [512]nvme_mod.ReadJob = undefined;
         var n_miss: usize = 0;
 
-        // First touch all hot hits so LRU will not evict blocks needed in this exact step.
+        // First touch and pin all hot hits so LRU cannot evict blocks needed in this exact step.
         for (requested_blocks) |b| {
             if (b >= self.sealed_blocks) continue;
             const rec = &ly.records[b];
             rec.last_used_tick = tick;
-            if (rec.slot == COLD_SENTINEL and rec.state == .cold and n_miss < miss_blocks.len) {
+            if (rec.slot == COLD_SENTINEL and rec.state == .cold) {
+                if (n_miss < miss_blocks.len) {
+                    var dup = false;
+                    for (miss_blocks[0..n_miss]) |m| {
+                        if (m == b) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        miss_blocks[n_miss] = b;
+                        n_miss += 1;
+                    }
+                }
+            } else if (rec.slot != COLD_SENTINEL and n_hot < hot_hits.len) {
                 var dup = false;
-                for (miss_blocks[0..n_miss]) |m| {
-                    if (m == b) {
+                for (hot_hits[0..n_hot]) |h| {
+                    if (h == b) {
                         dup = true;
                         break;
                     }
                 }
                 if (!dup) {
-                    miss_blocks[n_miss] = b;
-                    n_miss += 1;
+                    hot_hits[n_hot] = b;
+                    n_hot += 1;
                 }
             }
         }
         if (n_miss == 0) return 0;
 
+        for (hot_hits[0..n_hot]) |b| ly.records[b].refcount += 1;
+        defer {
+            for (hot_hits[0..n_hot]) |b| ly.records[b].refcount -|= 1;
+            self.updatePinsForLayer(ly);
+        }
+
         const nv = self.nvme orelse return error.MissingNvmeTier;
         const blk_bytes = self.geom.blockDataBytes();
+        var alloc_slots: [512]u32 = undefined;
+        var n_alloc: usize = 0;
+        var committed = false;
+        errdefer if (!committed) rollbackAllocatedColdBlocks(ly, miss_blocks[0..n_alloc], alloc_slots[0..n_alloc]);
         for (0..n_miss) |i| {
             const b = miss_blocks[i];
+            // Hold refcount > 0 until readBatchSync completes so evictOneHotSlot's
+            // updatePinsForLayer() cannot downgrade or self-evict earlier batch slots.
             const slot = try self.allocSlotForBlock(ly, b);
-            ly.records[b].state = .hot;
-            ly.cold_block_count -|= 1;
+            ly.records[b].refcount += 1;
+            alloc_slots[n_alloc] = slot;
+            n_alloc += 1;
             jobs[i] = .{
                 .layer_idx = ly.layer_idx,
                 .block_idx = b,
@@ -970,50 +1061,118 @@ pub const PagedKvStore = struct {
             };
         }
         try nv.readBatchSync(jobs[0..n_miss]);
+        committed = true;
+        for (0..n_miss) |i| {
+            const b = miss_blocks[i];
+            ly.records[b].refcount -|= 1;
+            ly.records[b].state = .hot;
+        }
+        ly.cold_block_count -|= @intCast(n_miss);
         self.cold_fetches += n_miss;
         return n_miss;
     }
 
     /// Launches async `pread` prefetch for `layer_idx` (to overlap with GDN/DeltaNet GPU layers).
+    /// Jobs are copied into internal `self.prefetch_jobs` so no caller stack slice can dangle.
     pub fn beginAsyncPrefetch(
         self: *PagedKvStore,
         layer_idx: usize,
         requested_blocks: []const u32,
-        jobs_scratch: []nvme_mod.ReadJob,
     ) !usize {
+        try self.finishAsyncPrefetch();
         const ly = &self.layers[layer_idx];
+        const nv = self.nvme orelse return 0;
         self.lru_clock += 1;
         const tick = self.lru_clock;
-        var n_miss: usize = 0;
-        const nv = self.nvme orelse return 0;
-        const blk_bytes = self.geom.blockDataBytes();
 
+        var hot_hits: [512]u32 = undefined;
+        var n_hot: usize = 0;
+        var n_miss: usize = 0;
         for (requested_blocks) |b| {
             if (b >= self.sealed_blocks) continue;
             const rec = &ly.records[b];
             rec.last_used_tick = tick;
-            if (rec.slot == COLD_SENTINEL and rec.state == .cold and n_miss < jobs_scratch.len) {
-                const slot = try self.allocSlotForBlock(ly, b);
-                ly.records[b].state = .hot;
-                ly.cold_block_count -|= 1;
-                jobs_scratch[n_miss] = .{
-                    .layer_idx = ly.layer_idx,
-                    .block_idx = b,
-                    .dst_ptr = ly.slotHostPtr(self.geom, slot),
-                    .nbytes = blk_bytes,
-                };
-                n_miss += 1;
+            if (rec.slot == COLD_SENTINEL and rec.state == .cold) {
+                if (n_miss < self.prefetch_blocks.len) {
+                    var dup = false;
+                    for (self.prefetch_blocks[0..n_miss]) |m| {
+                        if (m == b) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        self.prefetch_blocks[n_miss] = b;
+                        n_miss += 1;
+                    }
+                }
+            } else if (rec.slot != COLD_SENTINEL and n_hot < hot_hits.len) {
+                var dup = false;
+                for (hot_hits[0..n_hot]) |h| {
+                    if (h == b) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    hot_hits[n_hot] = b;
+                    n_hot += 1;
+                }
             }
         }
-        if (n_miss > 0) {
-            nv.submitPrefetch(jobs_scratch[0..n_miss]);
-            self.cold_fetches += n_miss;
+        if (n_miss == 0) return 0;
+
+        for (hot_hits[0..n_hot]) |b| ly.records[b].refcount += 1;
+        defer {
+            for (hot_hits[0..n_hot]) |b| ly.records[b].refcount -|= 1;
+            self.updatePinsForLayer(ly);
         }
+
+        const blk_bytes = self.geom.blockDataBytes();
+        var n_alloc: usize = 0;
+        errdefer rollbackAllocatedColdBlocks(ly, self.prefetch_blocks[0..n_alloc], self.prefetch_slots[0..n_alloc]);
+        for (0..n_miss) |i| {
+            const b = self.prefetch_blocks[i];
+            const slot = try self.allocSlotForBlock(ly, b);
+            ly.records[b].refcount += 1;
+            self.prefetch_slots[n_alloc] = slot;
+            n_alloc += 1;
+            self.prefetch_jobs[i] = .{
+                .layer_idx = ly.layer_idx,
+                .block_idx = b,
+                .dst_ptr = ly.slotHostPtr(self.geom, slot),
+                .nbytes = blk_bytes,
+            };
+        }
+        self.prefetch_layer = layer_idx;
+        self.prefetch_count = n_miss;
+        nv.submitPrefetch(self.prefetch_jobs[0..n_miss]);
         return n_miss;
     }
 
     pub fn finishAsyncPrefetch(self: *PagedKvStore) !void {
-        if (self.nvme) |nv| try nv.waitPrefetch();
+        const nv = self.nvme orelse return;
+        const wait_res = nv.waitPrefetch();
+        if (self.prefetch_layer) |li| {
+            const n = self.prefetch_count;
+            self.prefetch_layer = null;
+            self.prefetch_count = 0;
+            const ly = &self.layers[li];
+            if (wait_res) |_| {
+                for (0..n) |i| {
+                    const b = self.prefetch_blocks[i];
+                    ly.records[b].refcount -|= 1;
+                    ly.records[b].state = .hot;
+                }
+                self.updatePinsForLayer(ly);
+                ly.cold_block_count -|= @intCast(n);
+                self.cold_fetches += n;
+            } else |err| {
+                rollbackAllocatedColdBlocks(ly, self.prefetch_blocks[0..n], self.prefetch_slots[0..n]);
+                return err;
+            }
+        }
+        try wait_res;
     }
 
     /// Encodes GPU block seal (Hadamard-Q8 + DC-Box) and Super-Box updates for one layer.
@@ -1127,6 +1286,7 @@ pub const PagedKvStore = struct {
         const dst_kvbin = try l2.kvbinPath(key_hash);
         defer self.allocator.free(dst_kvbin);
         try nv.cloneBackingFile(dst_kvbin);
+        errdefer _ = std.c.unlink(dst_kvbin.ptr);
 
         // Pack resident metadata (scales + DC-Box + Super-Box) across all layers.
         const nb: usize = self.sealed_blocks;
@@ -1177,7 +1337,7 @@ pub const PagedKvStore = struct {
             .slot_bytes = @intCast(blk_bytes),
             .n_tokens = @intCast(tokens.len),
             .n_sealed_blocks = self.sealed_blocks,
-            .max_blocks_per_layer = self.geom.maxBlocks(),
+            .max_blocks_per_layer = nv.max_blocks_per_layer,
             .first_token_id = first_token_id orelse 0,
             .has_first_token = if (first_token_id != null) 1 else 0,
             .extra_blob_bytes = extra_blob.len,
@@ -1200,7 +1360,10 @@ pub const PagedKvStore = struct {
         errdefer loaded.deinit(self.allocator);
         const hdr = loaded.header;
         if (hdr.n_layers != self.geom.n_layers or hdr.n_kv_heads != self.geom.n_kv_heads or
-            hdr.head_dim != self.geom.head_dim or hdr.slot_bytes != self.geom.blockDataBytes())
+            hdr.head_dim != self.geom.head_dim or hdr.slot_bytes != self.geom.blockDataBytes() or
+            hdr.n_sealed_blocks > self.geom.maxBlocks() or
+            hdr.max_blocks_per_layer != self.geom.maxBlocks() or
+            hdr.max_blocks_per_layer < hdr.n_sealed_blocks)
         {
             loaded.deinit(self.allocator);
             return null;
@@ -1269,8 +1432,9 @@ pub const PagedKvStore = struct {
         self.sealed_blocks = hdr.n_sealed_blocks;
         self.committed_tokens = hdr.n_tokens;
 
-        // Hydrate either all blocks (when RAM fits) or Sink + Local window.
-        const need_bytes = nb * self.geom.blockDataBytes() * self.layers.len;
+        // Hydrate either all blocks (when chunk-aligned RAM fits) or Sink + Local window.
+        const chunks_per_layer = (nb + CHUNK_SLOTS - 1) / CHUNK_SLOTS;
+        const need_bytes = chunks_per_layer * self.geom.chunkBytes() * self.layers.len;
         const do_all = hydrate_all and (need_bytes <= self.ram_budget_bytes);
         var req_buf = try self.allocator.alloc(u32, nb);
         defer self.allocator.free(req_buf);
@@ -1292,7 +1456,14 @@ pub const PagedKvStore = struct {
             self.updatePinsForLayer(&self.layers[li]);
         }
         if (do_all) {
-            self.mode = .pure_uma;
+            var all_hot = true;
+            for (self.layers) |*ly| {
+                if (ly.cold_block_count > 0) {
+                    all_hot = false;
+                    break;
+                }
+            }
+            if (all_hot) self.mode = .pure_uma;
         }
         return loaded;
     }
@@ -2000,4 +2171,116 @@ test "PagedKvStore 2-level Super-Box Hadamard DC-Box >64K sparse SDPA needle rec
     store.reset();
     try std.testing.expectEqual(@as(u32, 0), store.sealed_blocks);
     try std.testing.expectEqual(store.layers[0].slot_to_block.items.len, store.layers[0].free_slots.items.len);
+}
+
+test "PagedKvStore Mode B batch cold resolution pins in-flight slots without self-eviction" {
+    var gpa: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+
+    const geom = KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = 2,
+        .head_dim = 128,
+        .layout = .gqa_kv,
+        .format = .hadamard_q8,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = 256 * 16,
+    };
+    const blk_bytes = geom.blockDataBytes();
+    // 1-chunk hot pool (64 slots): pin 30 sinks + 30 recent -> only 4 evictable slots!
+    const store = try PagedKvStore.init(alloc, dev, geom, geom.chunkBytes(), null);
+    defer store.deinit();
+    store.sink_blocks = 30;
+    store.local_blocks = 30;
+
+    // Seal first 64 blocks (fills 1 chunk + enters Mode B write-behind), then 16 more to evict blocks 30..45.
+    try store.prepareBlocksForSeal(0, 64);
+    for (0..64) |b| {
+        const slot = store.layers[0].records[b].slot;
+        const p = store.layers[0].slotHostPtr(geom, slot);
+        @memset(p[0..blk_bytes], @intCast((b + 1) & 0xFF));
+    }
+    try store.notifyBlocksSealed(0, 64);
+    if (store.nvme) |nv| nv.drainWrites();
+
+    // Seal 4 blocks at a time (matching the 4 evictable slots) so 12 blocks become cold on NVMe.
+    var b_start: u32 = 64;
+    while (b_start < 76) : (b_start += 4) {
+        try store.prepareBlocksForSeal(b_start, 4);
+        for (b_start..b_start + 4) |b| {
+            const slot = store.layers[0].records[b].slot;
+            const p = store.layers[0].slotHostPtr(geom, slot);
+            @memset(p[0..blk_bytes], @intCast((b + 1) & 0xFF));
+        }
+        try store.notifyBlocksSealed(b_start, 4);
+        if (store.nvme) |nv| nv.drainWrites();
+    }
+    try std.testing.expectEqual(TierMode.tiered_nvme, store.mode);
+
+    // Collect 4 cold blocks (equal to total evictable slots!) and resolve them in ONE batch.
+    var cold_req: [4]u32 = undefined;
+    var n_cold: usize = 0;
+    for (0..76) |b| {
+        if (store.layers[0].records[b].slot == COLD_SENTINEL and n_cold < cold_req.len) {
+            cold_req[n_cold] = @intCast(b);
+            n_cold += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), n_cold);
+    const loaded = try store.resolveColdBlocks(0, cold_req[0..n_cold]);
+    try std.testing.expectEqual(n_cold, loaded);
+
+    // Every requested cold block must simultaneously be hot with its exact written payload!
+    for (cold_req[0..n_cold]) |b| {
+        const slot = store.layers[0].records[b].slot;
+        try std.testing.expect(slot != COLD_SENTINEL);
+        try std.testing.expectEqual(BlockState.hot, store.layers[0].records[b].state);
+        const p = store.layers[0].slotHostPtr(geom, slot);
+        try std.testing.expectEqual(@as(u8, @intCast((b + 1) & 0xFF)), p[0]);
+    }
+
+    // Collect 5 currently-cold blocks for mixed hot-protection + over-budget checks.
+    var over_req: [5]u32 = undefined;
+    var n_over: usize = 0;
+    for (0..76) |b| {
+        if (store.layers[0].records[b].slot == COLD_SENTINEL and n_over < over_req.len) {
+            over_req[n_over] = @intCast(b);
+            n_over += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), n_over);
+
+    // Requesting 1 hot hit (even with oldest LRU tick) + 3 cold misses must keep the hot hit
+    // resident and never evict it while loading the 3 cold misses.
+    const protected_hot = cold_req[0];
+    store.layers[0].records[protected_hot].last_used_tick = 0; // artificially oldest
+    var mixed_req = [4]u32{ protected_hot, over_req[0], over_req[1], over_req[2] };
+    const loaded_mixed = try store.resolveColdBlocks(0, &mixed_req);
+    try std.testing.expectEqual(@as(usize, 3), loaded_mixed);
+    try std.testing.expect(store.layers[0].records[protected_hot].slot != COLD_SENTINEL);
+    try std.testing.expectEqual(@as(u32, 0), store.layers[0].records[protected_hot].refcount);
+    for (mixed_req[1..]) |b| {
+        try std.testing.expect(store.layers[0].records[b].slot != COLD_SENTINEL);
+    }
+
+    // Requesting 5 cold blocks when only 4 evictable slots exist must fail cleanly
+    // with NoEvictableHotBlock without self-evicting or corrupting free_slots.
+    n_over = 0;
+    for (0..76) |b| {
+        if (store.layers[0].records[b].slot == COLD_SENTINEL and n_over < over_req.len) {
+            over_req[n_over] = @intCast(b);
+            n_over += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), n_over);
+    try std.testing.expectError(error.NoEvictableHotBlock, store.resolveColdBlocks(0, over_req[0..n_over]));
+    for (over_req[0..n_over]) |b| {
+        try std.testing.expectEqual(COLD_SENTINEL, store.layers[0].records[b].slot);
+        try std.testing.expectEqual(BlockState.cold, store.layers[0].records[b].state);
+        try std.testing.expectEqual(@as(u32, 0), store.layers[0].records[b].refcount);
+    }
 }

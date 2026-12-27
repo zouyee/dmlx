@@ -242,6 +242,7 @@ fn translateRequestImpl(
     defer if (tools_json) |t| allocator.free(t);
     var tool_choice_json: ?[]u8 = null;
     defer if (tool_choice_json) |t| allocator.free(t);
+    var tool_choice_is_none = false;
 
     if (!is_compact) {
         if (obj.get("temperature")) |v| {
@@ -250,6 +251,11 @@ fn translateRequestImpl(
                 .integer => |n| temperature = @floatFromInt(n),
                 .null => {},
                 else => return invalidRequest(allocator, "'temperature' must be a number"),
+            }
+            if (temperature) |t| {
+                const t32: f32 = @floatCast(t);
+                if (!std.math.isFinite(t32) or t32 < 0.0)
+                    return invalidRequest(allocator, "temperature must be a non-negative finite number");
             }
         }
         if (obj.get("top_p")) |v| {
@@ -260,7 +266,8 @@ fn translateRequestImpl(
                 else => return invalidRequest(allocator, "'top_p' must be a number"),
             }
             if (top_p) |pp| {
-                if (!(pp > 0.0 and pp <= 1.0))
+                const p32: f32 = @floatCast(pp);
+                if (!std.math.isFinite(p32) or !(p32 > 0.0 and p32 <= 1.0))
                     return invalidRequest(allocator, "top_p must be in the range (0, 1]");
             }
         }
@@ -289,8 +296,10 @@ fn translateRequestImpl(
                     for (tools.items) |tool| {
                         if (try translateToolOrNamespace(allocator, &buf, tool, &count)) |outcome| return outcome;
                     }
-                    try buf.append(allocator, ']');
-                    tools_json = try buf.toOwnedSlice(allocator);
+                    if (count > 0) {
+                        try buf.append(allocator, ']');
+                        tools_json = try buf.toOwnedSlice(allocator);
+                    }
                 },
                 else => return invalidRequest(allocator, "'tools' must be an array"),
             }
@@ -301,6 +310,7 @@ fn translateRequestImpl(
                 .string => |s| {
                     if (!std.mem.eql(u8, s, "auto") and !std.mem.eql(u8, s, "none"))
                         return invalidRequestFmt(allocator, "unsupported tool_choice '{s}' (supported: \"auto\", \"none\")", .{s});
+                    tool_choice_is_none = std.mem.eql(u8, s, "none");
                     tool_choice_json = try std.fmt.allocPrint(allocator, "\"{s}\"", .{s});
                 },
                 else => return invalidRequest(allocator, "unsupported tool_choice shape (supported: \"auto\", \"none\")"),
@@ -369,7 +379,7 @@ fn translateRequestImpl(
         .model = try allocator.dupe(u8, model),
         .stream = stream,
         .store = store,
-        .has_tools = tools_json != null,
+        .has_tools = (tools_json != null) and !tool_choice_is_none,
     } };
 }
 
@@ -1056,4 +1066,65 @@ test "translateCompactRequest preserves instructions and appends summary prompt"
     try std.testing.expectEqualStrings("You are a coding agent.", msgs[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("user", msgs[3].object.get("role").?.string);
     try std.testing.expect(std.mem.indexOf(u8, msgs[3].object.get("content").?.string, "handoff summary") != null);
+}
+
+test "translateRequest validates temperature and computes has_tools accurately" {
+    const allocator = std.testing.allocator;
+    {
+        const bad = try translateRequest(allocator,
+            \\{"input":"hi","temperature":-0.5}
+        , "m");
+        defer bad.deinit(allocator);
+        switch (bad) {
+            .err => {},
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        const empty_tools = try translateRequest(allocator,
+            \\{"input":"hi","tools":[]}
+        , "m");
+        defer empty_tools.deinit(allocator);
+        switch (empty_tools) {
+            .ok => |o| {
+                try std.testing.expect(!o.has_tools);
+                try std.testing.expect(std.mem.indexOf(u8, o.body, "\"tools\"") == null);
+            },
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        const none_choice = try translateRequest(allocator,
+            \\{"input":"hi","tools":[{"type":"function","name":"f","parameters":{}}],"tool_choice":"none"}
+        , "m");
+        defer none_choice.deinit(allocator);
+        switch (none_choice) {
+            .ok => |o| try std.testing.expect(!o.has_tools),
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "translateRequest validates f32 temperature overflow and top_p underflow" {
+    const allocator = std.testing.allocator;
+    {
+        const huge_temp = try translateRequest(allocator,
+            \\{"input":"hi","temperature":1e100}
+        , "m");
+        defer huge_temp.deinit(allocator);
+        switch (huge_temp) {
+            .err => {},
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        const tiny_top_p = try translateRequest(allocator,
+            \\{"input":"hi","top_p":1e-50}
+        , "m");
+        defer tiny_top_p.deinit(allocator);
+        switch (tiny_top_p) {
+            .err => {},
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
 }

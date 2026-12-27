@@ -225,6 +225,7 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
     const mlx_b = std.fmt.bufPrint(&a_buf, "{s}.biases", .{base}) catch return error.TensorNameTooLong;
     if (w_info.dtype == .U32 and idx.get(mlx_s) != null and idx.get(mlx_b) != null) {
         const s_info = idx.get(mlx_s).?;
+        if (s_info.shape.len == 0) return error.InvalidTensorShape;
         const s_cols: usize = @intCast(s_info.shape[s_info.shape.len - 1]);
         const w_words: usize = last_dim;
         // Distinguish 4-bit (8 elems/u32) vs 8-bit (4 elems/u32).
@@ -558,6 +559,7 @@ fn dequantSafetensorsRowsF32(
 
             const sn = spec.scaleName() orelse return error.MissingScaleTensor;
             const s_info = idx.get(sn) orelse return error.TensorNotFound;
+            if (s_info.shape.len < 2 or s_info.shape[1] == 0) return error.InvalidTensorShape;
             const s_cols: usize = @intCast(s_info.shape[1]);
             const sb_start = row_start / 128;
             const sb_end = (row_start + row_count - 1) / 128 + 1;
@@ -575,6 +577,7 @@ fn dequantSafetensorsRowsF32(
             }
         },
         .nvfp4_g16 => {
+            if ((cols % 16) != 0) return error.UnalignedColumnDim;
             const bytes_per_row = cols / 2;
             const groups_per_row = cols / 16;
             const raw = try scratch_alloc.alloc(u8, row_count * bytes_per_row);
@@ -597,6 +600,7 @@ fn dequantSafetensorsRowsF32(
             }
         },
         .mxfp4_g32 => {
+            if ((cols % 32) != 0) return error.UnalignedColumnDim;
             const bytes_per_row = cols / 2;
             const groups_per_row = cols / 32;
             const raw = try scratch_alloc.alloc(u8, row_count * bytes_per_row);

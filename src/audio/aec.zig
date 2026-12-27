@@ -94,6 +94,7 @@ pub const DuplexEchoCanceller = struct {
         self.allocator.free(self.far_snap);
         self.far_ring = &.{};
         self.far_snap = &.{};
+        _ = pthread.pthread_mutex_destroy(&self.mu);
     }
 
     pub fn setNearSampleRate(self: *DuplexEchoCanceller, sample_rate: u32) void {

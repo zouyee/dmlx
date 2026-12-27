@@ -22,6 +22,7 @@ const std = @import("std");
 const root = @import("../root.zig");
 const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
 const state_mod = @import("state.zig");
+const engine = @import("../engine/root.zig");
 const ws = @import("websocket.zig");
 const proto = @import("realtime_protocol.zig");
 const session_mod = @import("realtime_session.zig");
@@ -1258,6 +1259,13 @@ fn handleIngressAudioChunk(
 
     switch (vad_ev) {
         .none => {
+            if (session.vad_in_speech and !session.vad.isSpeaking()) {
+                // Short burst or background speech rejected on silence without emitting
+                // `.speech_stopped`: release speech/action-freeze flags cleanly.
+                session.vad_in_speech = false;
+                session.ingress_prefetch_active = false;
+                coordinator.actions_frozen.store(false, .release);
+            }
             if (!session.vad_in_speech) {
                 trimLookbackBuffer(&session.input_audio_buf, pre_roll_bytes);
             }
@@ -1320,11 +1328,20 @@ pub fn handleRealtimeConnection(
     initial_bytes: []const u8,
 ) !void {
     const fd = connection.socket.handle;
+    _ = state.active_requests.fetchAdd(1, .acq_rel);
+    defer _ = state.active_requests.fetchSub(1, .acq_rel);
+
     try ws.sendHandshake(fd, io, ws_key);
     std.log.info("[Realtime] WebSocket session opened (full-duplex)", .{});
     defer std.log.info("[Realtime] WebSocket session closed", .{});
 
     const direct_sink = proto.OutSink{ .direct = .{ .fd = fd, .io = io } };
+    if (!state.engine_running.load(.acquire) or engine.isShutdownRequested()) {
+        ws.writeCloseFrame(fd, io, 1001) catch |err| {
+            std.log.debug("[Realtime] close 1001 write failed: {}", .{err});
+        };
+        return;
+    }
     if (state.vtable.realtime == null) {
         proto.writeError(direct_sink, allocator, "omni_model_required", "/v1/realtime requires a model exposing RealtimeOps (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
         ws.writeCloseFrame(fd, io, 1008) catch |err| {
@@ -1396,7 +1413,7 @@ pub fn handleRealtimeConnection(
 
     var last_rx_ns = monotonicNs();
     var ping_sent_ns: u64 = 0;
-    while (!coordinator.peer_closed.load(.acquire) and !sender.hasFailed() and state.engine_running.load(.acquire)) {
+    while (!coordinator.peer_closed.load(.acquire) and !sender.hasFailed() and state.engine_running.load(.acquire) and !engine.isShutdownRequested()) {
         // Short 20 ms poll keeps WebSocket ingress continuously responsive during GPU turns.
         var ev = proto.pollClientEvent(allocator, io, sink, &ws_reader, 20);
         defer ev.deinit(allocator);

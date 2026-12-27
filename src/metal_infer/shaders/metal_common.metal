@@ -61,7 +61,9 @@ static inline float dmlx_tg_sum256(float acc, threadgroup float* sh8, uint tid) 
         if (lane == 0u) sh8[0] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sh8[0];
+    const float total = sh8[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
 }
 
 static inline float dmlx_tg_rmsnorm_inv256(float ssq, float inv_dim, float eps, threadgroup float* sh8, uint tid) {
@@ -103,6 +105,7 @@ static inline void dmlx_tg_argmax256(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     out_v = sh_v[0];
     out_i = sh_i[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 static inline float dmlx_gelu_tanh(float x) {
@@ -741,6 +744,7 @@ inline ushort dmlx_bf16_to_sort_key(bfloat v) {
 }
 
 static inline uint dmlx_float_to_ord_u32(float v) {
+    if (isnan(v)) return 0u;
     const uint u = as_type<uint>(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -791,6 +795,7 @@ inline void dmlx_radix_topk_blocks_impl(
         const uint shift = uint(24 - p * 8);
         const uint mask = (p == 0) ? 0u : (0xFFFFFFFFu << (shift + 8u));
         const uint pref = sc.tg_prefix;
+        const uint rem = sc.tg_rem;
 
         atomic_store_explicit(&sc.hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -826,7 +831,6 @@ inline void dmlx_radix_topk_blocks_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint above = sc.sg_off[sg] + sg_exc;
-        const uint rem = sc.tg_rem;
         if (above < rem && above + cnt >= rem) {
             sc.tg_prefix = pref | (rev_bin << shift);
             sc.tg_rem = rem - above;
@@ -865,6 +869,9 @@ inline void dmlx_radix_topk_blocks_impl(
                 if (idx < k_out) top_idx[out_base + idx] = int(b);
             }
         }
+    }
+    for (uint i = sc.tg_written + tid; i < k_out; i += 256u) {
+        top_idx[out_base + i] = -1;
     }
 }
 
@@ -2237,7 +2244,9 @@ static inline float dmlx_tg_absmax128(float v, threadgroup float* red, uint tid)
     const float m = simd_max(abs(v));
     if ((tid & 31u) == 0u) red[tid >> 5u] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return max(max(red[0], red[1]), max(red[2], red[3]));
+    const float out = max(max(red[0], red[1]), max(red[2], red[3]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return out;
 }
 
 static inline float dmlx_tg_absmax256(float v, threadgroup float* red, uint tid) {
@@ -2246,7 +2255,9 @@ static inline float dmlx_tg_absmax256(float v, threadgroup float* red, uint tid)
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float m0 = max(max(red[0], red[1]), max(red[2], red[3]));
     const float m1 = max(max(red[4], red[5]), max(red[6], red[7]));
-    return max(m0, m1);
+    const float out = max(m0, m1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return out;
 }
 
 // 512-point normalized FWHT (1/sqrt(512)) executed by 256 threads (2 elements/thread).

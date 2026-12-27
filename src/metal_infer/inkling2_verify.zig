@@ -3181,7 +3181,14 @@ pub export fn inkling2_native_prefill_chunk(
     }
 
     if (in.compute_logits != 0) {
-        const logits_buf = vc.ensureLazyBuf(eng.dev.?, &eng.buf_logits_f32, MAX_L * @as(usize, @intCast(eng.V_unpadded)) * 4, false, eng.residency_set) orelse return -1;
+        const logits_buf = vc.ensureLazyBuf(eng.dev.?, &eng.buf_logits_f32, MAX_L * @as(usize, @intCast(eng.V_unpadded)) * 4, false, eng.residency_set) orelse {
+            mtl.dmlx_mtl_enc_end(enc);
+            shim.release(&enc);
+            shim.release(&cb);
+            vc.drainQueue(eng.queue);
+            if (q8_slot) |q8s| eng.kv_q8[q8s].reset();
+            return -1;
+        };
         vc.CmdEncoder.init(enc.?, &ec).runTg(eng.p_qmm_lmhead_softcap, .{ vc.bo(eng.pf_final_half, (Su - 1) * H * 2), &eng.lm_head, logits_buf, [3]u32{ 1, @intCast(eng.V_unpadded), vc.f32Bits(eng.final_logit_softcap) } }, .{ @intCast(@divTrunc(eng.V_unpadded + 31, 32)), 1, 1 }, .{ 192, 1, 1 });
     }
 

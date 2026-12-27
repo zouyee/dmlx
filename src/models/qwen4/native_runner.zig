@@ -1488,6 +1488,8 @@ pub const Qwen4NativeRunner = struct {
             for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
             return;
         }
+        // Flush any pending slot-0 prefix snapshot BEFORE prefix lookup or df2.resetSlot(0).
+        self.flushPendingPrefixSave();
         // Preserve prefix cache hits (exact prompt or system-turn checkpoint) instead of
         // resetting and re-prefilling all tokens from scratch in the batched path.
         for (prompts) |p| {
@@ -1504,6 +1506,8 @@ pub const Qwen4NativeRunner = struct {
             const slot = slots[i];
             if (self.df2) |d| try d.resetSlot(slot);
             if (slot == 0) {
+                self.pending_reset = false;
+                self.pending_prefix_save = false;
                 qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
                 try self.states.resetAsync();
                 self.spec.reset();

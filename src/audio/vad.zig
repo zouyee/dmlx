@@ -640,6 +640,10 @@ pub const VoiceActivityDetector = struct {
         return if (self.energy.cfg.sample_rate > 0) self.energy.cfg.sample_rate else 24000;
     }
 
+    pub fn isSpeaking(self: *const VoiceActivityDetector) bool {
+        return self.energy.speaking;
+    }
+
     pub fn setSampleRate(self: *VoiceActivityDetector, sample_rate: u32) void {
         self.energy.cfg.sample_rate = sample_rate;
     }

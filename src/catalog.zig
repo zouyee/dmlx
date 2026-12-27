@@ -287,7 +287,9 @@ pub fn writeConfigString(
     if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, ja, .limited(1 << 20))) |text| {
         if (std.json.parseFromSlice(std.json.Value, ja, text, .{})) |parsed| {
             if (parsed.value == .object) root = parsed.value;
-        } else |_| {}
+        } else |err| {
+            std.log.warn("catalog: failed to parse existing {s} ({}); rewriting config", .{ cfg_path, err });
+        }
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,

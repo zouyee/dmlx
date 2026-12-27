@@ -155,7 +155,22 @@ static inline BOOL dmlx_ane_compile_and_load(
     __strong id *out_model
 ) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(mil, (CC_LONG)mil_len, digest);
+    CC_SHA256_CTX sha_ctx;
+    CC_SHA256_Init(&sha_ctx);
+    CC_SHA256_Update(&sha_ctx, mil, (CC_LONG)mil_len);
+    if (optional_weights && optional_weights.length > 0) {
+        const uint8_t sep = 0;
+        CC_SHA256_Update(&sha_ctx, &sep, 1);
+        const uint8_t *wptr = (const uint8_t *)optional_weights.bytes;
+        size_t rem = optional_weights.length;
+        while (rem > 0) {
+            const CC_LONG chunk = (rem > (size_t)UINT32_MAX) ? UINT32_MAX : (CC_LONG)rem;
+            CC_SHA256_Update(&sha_ctx, wptr, chunk);
+            wptr += chunk;
+            rem -= (size_t)chunk;
+        }
+    }
+    CC_SHA256_Final(digest, &sha_ctx);
     NSMutableString *hex = [NSMutableString string];
     for (int i = 0; i < 8; ++i) [hex appendFormat:@"%02x", digest[i]];
     NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:cache_subdir] stringByAppendingPathComponent:hex];
