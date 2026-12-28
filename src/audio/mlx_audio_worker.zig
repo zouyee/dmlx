@@ -412,6 +412,9 @@ test "PersistentWorker reuses warm subprocess across calls and restarts on model
     const echo_script =
         \\import json, os, sys
         \\proto = os.fdopen(os.dup(1), "w", buffering=1)
+        \\dn = os.open(os.devnull, os.O_WRONLY)
+        \\os.dup2(dn, 2)
+        \\os.close(dn)
         \\os.dup2(2, 1)
         \\print("noisy startup log to stderr", flush=True)
         \\model_id = sys.argv[1]
