@@ -575,6 +575,20 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
+    pub fn reclaimIdleMemory(self: *Qwen4NativeRunner) usize {
+        self.pending_prefix_save = false;
+        qwen4_nv.qwen4_native_sync(self.eng);
+        var freed: usize = self.prefix_store.cache.total_bytes;
+        self.prefix_store.cache.evictAll(self.allocator);
+        if (self.pending_reset) {
+            qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
+        }
+        if (qwen4_nv.qwen4_native_paged_kv_ptr(self.eng)) |pkv| {
+            freed += pkv.reclaimEmptyChunks(0);
+        }
+        return freed;
+    }
+
     fn maybeEngagePagedKv(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) bool {
         if (states != &self.states or !qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) return false;
         if (qwen4_nv.qwen4_native_paged_kv_active(self.eng)) return true;
@@ -873,7 +887,11 @@ pub const Qwen4NativeRunner = struct {
         if (run_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < run_tokens.len) {
             const use_qsa_chunk = (n_full > 0 and self.qsa_n_complete[0] > btopk);
-            const max_c: usize = @min(prefill_chunk, if (use_qsa_chunk) MAX_CHUNK_QSA else MAX_CHUNK_DENSE);
+            const pkv_max = if (qwen4_nv.qwen4_native_paged_kv_active(self.eng))
+                (if (qwen4_nv.qwen4_native_paged_kv_ptr(self.eng)) |pkv| pkv.maxSafePrefillTokens() else prefill_chunk)
+            else
+                prefill_chunk;
+            const max_c: usize = @min(@min(prefill_chunk, pkv_max), if (use_qsa_chunk) MAX_CHUNK_QSA else MAX_CHUNK_DENSE);
             const stop_at = if (sys_rel_cp > 0 and pos_off < sys_rel_cp) sys_rel_cp else run_tokens.len;
             const chunk_len = @min(max_c, stop_at - pos_off);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
@@ -1406,7 +1424,11 @@ pub const Qwen4NativeRunner = struct {
         }
 
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
-        const chunk_cap = @min(@max(max_chunk_tokens, 1), @min(moe_chunk, MAX_CHUNK_DENSE));
+        const pkv_max = if (slot == 0 and qwen4_nv.qwen4_native_paged_kv_active(self.eng))
+            (if (qwen4_nv.qwen4_native_paged_kv_ptr(self.eng)) |pkv| pkv.maxSafePrefillTokens() else moe_chunk)
+        else
+            moe_chunk;
+        const chunk_cap = @min(@max(max_chunk_tokens, 1), @min(@min(moe_chunk, pkv_max), MAX_CHUNK_DENSE));
         const chunk_len = @min(chunk_cap, full_prompt.len - cur_off);
         const chunk = full_prompt[cur_off .. cur_off + chunk_len];
         const is_last = (cur_off + chunk_len == full_prompt.len);

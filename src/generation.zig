@@ -208,6 +208,9 @@ pub const LifecycleOps = struct {
     configureKvQuant: ?*const fn (ctx: *anyopaque, bits: u8, group_size: usize) void = null,
     /// Optional prefix cache (L1 RAM + L2 NVMe) configuration hook (`0` disables both L1 and L2).
     configurePrefixCache: ?*const fn (ctx: *anyopaque, max_mb: ?usize, max_entries: ?usize) void = null,
+    /// Optional idle-memory reclamation hook invoked under critical pressure when no requests are active.
+    /// Returns bytes released back to the OS (e.g. idle PagedKvStore chunks and L1 prefix cache).
+    reclaimIdleMemory: ?*const fn (ctx: *anyopaque) usize = null,
     /// Optional model-declared EOS/EOT stop token IDs (legacy alias; prefer `protocol.stop_tokens`).
     stop_tokens: []const u32 = &.{},
     /// Declarative stop and tool-call protocol contract.

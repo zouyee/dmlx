@@ -2341,8 +2341,12 @@ fn encodeVisitPf(
     } else if (kv_ck.buf != null and kv_cv.buf != null) {
         const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
         const is_ring: u32 = if (local) 1 else 0;
-        const old_pos: u32 = if (local) @intCast(vs.cache_offset) else @intCast(tail_len);
-        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv, .{ kv_ck, kv_cv, eng.pf_tk, eng.pf_tv, [5]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), old_pos, is_ring } }, .{ @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), Su }, .{ 128, 1, 1 });
+        const cap_u: u32 = @intCast(vs.cache_cap);
+        // Never allow two threadgroups to write the same ring slot when S > cap.
+        const src_start: u32 = if (local and Su > cap_u) Su - cap_u else 0;
+        const commit_cnt: u32 = Su - src_start;
+        const old_pos: u32 = if (local) @as(u32, @intCast(vs.cache_offset)) + src_start else @intCast(tail_len);
+        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv, .{ kv_ck, kv_cv, eng.pf_tk, eng.pf_tv, [7]u32{ @intCast(eng.hd), Su, cap_u, old_pos, is_ring, src_start, commit_cnt } }, .{ @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), commit_cnt }, .{ 128, 1, 1 });
     }
     if (prefix_only_last) return 0;
 

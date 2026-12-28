@@ -951,7 +951,7 @@ kernel void q4_qsa_super_scores(
     }
 }
 
-// Stage 2 (>64K): Score candidate QSA blocks from Top-M Super-Boxes (`n_cand = M_sup * 64 <= 8192`).
+// Stage 2 (>64K): Score candidate QSA blocks from Top-M Super-Boxes (`n_cand = M_sup * 64 <= 16384`).
 // Grid: ((n_cand + 7) / 8, S, 1), TG: (256, 1, 1).
 kernel void q4_qsa_block_scores_cand(
     const device float* q_idx [[buffer(0)]],

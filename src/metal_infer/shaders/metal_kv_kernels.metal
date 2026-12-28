@@ -720,18 +720,16 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
     const uint ci = tgid * 8u + sg;
     if (ci >= p.n_eval) return;
 
-    const uint blk = (p.use_cand != 0u) ? cand_blocks[ci] : ci;
-    if (blk == 0xFFFFFFFFu || blk >= p.block_cap) {
-        if (lane == 0u) {
-            for (uint s = 0u; s < p.S; ++s) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
-        }
-        return;
-    }
     const uint gqa = p.n_heads / p.n_kv_heads;
     constexpr uint V4 = HD >> 7u;
     const uint d0 = lane * (V4 * 4u);
 
     for (uint s = 0u; s < p.S; ++s) {
+        const uint blk = (p.use_cand != 0u) ? cand_blocks[(size_t)s * (size_t)p.n_eval + (size_t)ci] : ci;
+        if (blk == 0xFFFFFFFFu || blk >= p.block_cap) {
+            if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
+            continue;
+        }
         float best_score = -1e38f;
         for (uint hk = 0u; hk < p.n_kv_heads; ++hk) {
             const size_t bid = (size_t)blk * (size_t)p.n_kv_heads + (size_t)hk;
@@ -752,16 +750,23 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
                 const device bfloat4 *qp = (const device bfloat4 *)(q_rot + ((size_t)s * (size_t)p.n_heads + (size_t)qh) * (size_t)HD + d0);
                 const float4 q0 = float4(qp[0]);
                 float acc = dot(q0, c0) + dot(abs(q0), r0);
+                float q2_sum = dot(q0, q0);
                 if (V4 >= 2u) {
                     const float4 q1 = float4(qp[1]);
                     acc += dot(q1, c1) + dot(abs(q1), r1);
+                    q2_sum += dot(q1, q1);
                 }
                 if (V4 == 4u) {
                     const float4 q2 = float4(qp[2]);
                     const float4 q3 = float4(qp[3]);
                     acc += dot(q2, c2) + dot(abs(q2), r2) + dot(q3, c3) + dot(abs(q3), r3);
+                    q2_sum += dot(q2, q2) + dot(q3, q3);
                 }
-                const float ub = simd_sum(acc) * p.attn_scale;
+                // Cap per-head query norm at sqrt(HD) (exact attn_scale when ||q_h|| <= sqrt(HD),
+                // normalized when ||q_h|| > sqrt(HD)) so neither loud high-norm syntactic heads
+                // nor tiny-norm inactive heads drown out retrieval heads under tight Mode B budgets.
+                const float inv_qn = rsqrt(max(simd_sum(q2_sum), float(HD)));
+                const float ub = simd_sum(acc) * inv_qn;
                 best_score = max(best_score, ub);
             }
         }
@@ -1014,19 +1019,19 @@ kernel void dmlx_kv_paged_tail_copy(
     const device bfloat *src_v       [[buffer(1)]],
     device bfloat *dst_k             [[buffer(2)]],
     device bfloat *dst_v             [[buffer(3)]],
-    constant uint *params            [[buffer(4)]], // [count, src_row0, dst_row0, n_kv_heads, head_dim]
+    constant uint *params            [[buffer(4)]], // [count, src_row0, dst_row0, n_kv_heads, head_dim, has_v]
     uint tid                         [[thread_index_in_threadgroup]],
     uint2 tgid                       [[threadgroup_position_in_grid]])
 {
     const uint count = params[0], src_row0 = params[1], dst_row0 = params[2];
-    const uint n_kv_heads = params[3], HD = params[4];
+    const uint n_kv_heads = params[3], HD = params[4], has_v = params[5];
     const uint hk = tgid.x, i = tgid.y;
     if (hk >= n_kv_heads || i >= count) return;
     const size_t s_off = ((size_t)(src_row0 + i) * (size_t)n_kv_heads + (size_t)hk) * (size_t)HD;
     const size_t d_off = ((size_t)(dst_row0 + i) * (size_t)n_kv_heads + (size_t)hk) * (size_t)HD;
     for (uint d = tid; d < HD; d += 256u) {
         dst_k[d_off + d] = src_k[s_off + d];
-        dst_v[d_off + d] = src_v[s_off + d];
+        if (has_v != 0u) dst_v[d_off + d] = src_v[s_off + d];
     }
 }
 
@@ -1038,12 +1043,12 @@ kernel void dmlx_kv_paged_tail_gather(
     device bfloat *dst_k             [[buffer(2)]],
     device bfloat *dst_v             [[buffer(3)]],
     const device int *acc_path       [[buffer(4)]],
-    constant uint *params            [[buffer(5)]], // [acc_len, src_base, dst_row0, n_kv_heads, head_dim]
+    constant uint *params            [[buffer(5)]], // [acc_len, src_base, dst_row0, n_kv_heads, head_dim, has_v]
     uint tid                         [[thread_index_in_threadgroup]],
     uint2 tgid                       [[threadgroup_position_in_grid]])
 {
     const uint acc_len = params[0], src_base = params[1], dst_row0 = params[2];
-    const uint n_kv_heads = params[3], HD = params[4];
+    const uint n_kv_heads = params[3], HD = params[4], has_v = params[5];
     const uint hk = tgid.x, i = tgid.y;
     if (hk >= n_kv_heads || i >= acc_len) return;
     const int r = acc_path[i];
@@ -1052,7 +1057,7 @@ kernel void dmlx_kv_paged_tail_gather(
     const size_t d_off = ((size_t)(dst_row0 + i) * (size_t)n_kv_heads + (size_t)hk) * (size_t)HD;
     for (uint d = tid; d < HD; d += 256u) {
         dst_k[d_off + d] = src_k[s_off + d];
-        dst_v[d_off + d] = src_v[s_off + d];
+        if (has_v != 0u) dst_v[d_off + d] = src_v[s_off + d];
     }
 }
 
@@ -1120,27 +1125,29 @@ kernel void dmlx_kv_topk_blocks(
     dmlx_radix_topk_blocks_impl(scores, top_idx, n_eval, k_out, tid, tgid.y, sc);
 }
 
-// Expand Top-M Super-Box indices (row 0) into child physical block IDs [0..m_sup*64).
-// Grid: ((m_sup * 64 + 255) / 256, 1, 1), TG: (256, 1, 1).
+// Expand Top-M Super-Box indices per row `s` into child physical block IDs [s, 0..m_sup*64).
+// Grid: ((m_sup * 64 + 255) / 256, S, 1), TG: (256, 1, 1).
 kernel void dmlx_kv_expand_super_cands(
     const device int *top_supers     [[buffer(0)]],
     device uint *cand_blocks         [[buffer(1)]],
-    constant uint *params            [[buffer(2)]],
-    uint gid                         [[thread_position_in_grid]])
+    constant uint *params            [[buffer(2)]], // [m_sup, n_blocks, n_supers, S]
+    uint2 gid                        [[thread_position_in_grid]])
 {
-    const uint m_sup = params[0], n_blocks = params[1], n_supers = params[2];
+    const uint m_sup = params[0], n_blocks = params[1], n_supers = params[2], S = params[3];
     const uint n_cand = m_sup * 64u;
-    if (gid >= n_cand) return;
-    const int raw_sup = top_supers[gid >> 6u];
+    const uint ci = gid.x, s = gid.y;
+    if (ci >= n_cand || s >= S) return;
+    const int raw_sup = top_supers[(size_t)s * (size_t)m_sup + (size_t)(ci >> 6u)];
+    const size_t out_idx = (size_t)s * (size_t)n_cand + (size_t)ci;
     if (raw_sup < 0 || uint(raw_sup) >= n_supers) {
-        cand_blocks[gid] = 0xFFFFFFFFu;
+        cand_blocks[out_idx] = 0xFFFFFFFFu;
         return;
     }
-    const uint blk = uint(raw_sup) * 64u + (gid & 63u);
-    cand_blocks[gid] = (blk < n_blocks) ? blk : 0xFFFFFFFFu;
+    const uint blk = uint(raw_sup) * 64u + (ci & 63u);
+    cand_blocks[out_idx] = (blk < n_blocks) ? blk : 0xFFFFFFFFu;
 }
 
-// Remap local candidate indices in `top_idx[S, k_out]` back to global block IDs via `cand_blocks`.
+// Remap local candidate indices in `top_idx[S, k_out]` back to global block IDs via `cand_blocks[S, n_cand]`.
 // Grid: (1, S, 1), TG: (256, 1, 1).
 kernel void dmlx_kv_remap_cand_blocks(
     const device uint *cand_blocks   [[buffer(0)]],
@@ -1153,9 +1160,10 @@ kernel void dmlx_kv_remap_cand_blocks(
     const uint k_out = params[0], S = params[1], n_cand = params[2];
     if (s >= S) return;
     const size_t base = (size_t)s * (size_t)k_out;
+    const size_t cbase = (size_t)s * (size_t)n_cand;
     for (uint i = tid; i < k_out; i += 256u) {
         const int loc = top_idx[base + i];
-        top_idx[base + i] = (loc >= 0 && uint(loc) < n_cand) ? int(cand_blocks[uint(loc)]) : -1;
+        top_idx[base + i] = (loc >= 0 && uint(loc) < n_cand) ? int(cand_blocks[cbase + uint(loc)]) : -1;
     }
 }
 

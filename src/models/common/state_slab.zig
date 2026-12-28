@@ -18,6 +18,100 @@ const MetalRuntime = rt_mod.MetalRuntime;
 
 pub const ENTRY_ALIGN_BYTES: usize = 256;
 
+pub const Sq8Header = extern struct {
+    magic: [4]u8 = .{ 'S', 'Q', '8', 1 },
+    row_elems: u32 = 0,
+    n_rows: u32 = 0,
+    reserved: u32 = 0,
+};
+
+pub fn isSq8Encoded(bytes: []const u8) bool {
+    return bytes.len >= @sizeOf(Sq8Header) and std.mem.eql(u8, bytes[0..4], &.{ 'S', 'Q', '8', 1 });
+}
+
+fn bf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+fn f32ToBf16Rne(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @truncate((bits >> 16) | 0x0040);
+    const lsb = (bits >> 16) & 1;
+    const rounded = bits +% (0x7FFF + lsb);
+    return @truncate(rounded >> 16);
+}
+
+/// Compresses row-major BF16 recurrent state bytes (`[n_rows, row_elems] bf16`) into
+/// per-row symmetric INT8 with FP32 scales (~1.94x smaller for 128-dim GDN rows).
+/// Active runtime state stays untouched BF16 so quantization error never enters the recurrence.
+pub fn quantizeBf16RowsToInt8(allocator: std.mem.Allocator, bf16_bytes: []const u8, row_elems: usize) ![]u8 {
+    if (row_elems == 0 or (bf16_bytes.len % (row_elems * 2)) != 0) return error.InvalidSq8Shape;
+    const n_rows = bf16_bytes.len / (row_elems * 2);
+    const scales_bytes = n_rows * @sizeOf(f32);
+    const q_bytes = n_rows * row_elems;
+    const out = try allocator.alloc(u8, @sizeOf(Sq8Header) + scales_bytes + q_bytes);
+    errdefer allocator.free(out);
+
+    const hdr = Sq8Header{
+        .row_elems = std.math.cast(u32, row_elems) orelse return error.InvalidSq8Shape,
+        .n_rows = std.math.cast(u32, n_rows) orelse return error.InvalidSq8Shape,
+    };
+    @memcpy(out[0..@sizeOf(Sq8Header)], std.mem.asBytes(&hdr));
+
+    const scales_dst = out[@sizeOf(Sq8Header) .. @sizeOf(Sq8Header) + scales_bytes];
+    const q_dst = out[@sizeOf(Sq8Header) + scales_bytes ..];
+    const src_u16: [*]const u16 = @ptrCast(@alignCast(bf16_bytes.ptr));
+
+    for (0..n_rows) |r| {
+        const row_src = src_u16 + r * row_elems;
+        var max_abs: f32 = 0.0;
+        for (0..row_elems) |c| {
+            const v = @abs(bf16ToF32(row_src[c]));
+            if (v > max_abs) max_abs = v;
+        }
+        const scale: f32 = if (max_abs > 0.0) max_abs / 127.0 else 0.0;
+        const inv_scale: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
+        @memcpy(scales_dst[r * 4 .. (r + 1) * 4], std.mem.asBytes(&scale));
+        const q_row = q_dst[r * row_elems .. (r + 1) * row_elems];
+        for (0..row_elems) |c| {
+            const qf = std.math.clamp(@round(bf16ToF32(row_src[c]) * inv_scale), -127.0, 127.0);
+            const qi: i8 = @intFromFloat(qf);
+            q_row[c] = @bitCast(qi);
+        }
+    }
+    return out;
+}
+
+/// Dequantizes a `quantizeBf16RowsToInt8` payload back into row-major BF16 bytes.
+pub fn dequantizeInt8ToBf16(encoded: []const u8, dst_bf16_bytes: []u8) !void {
+    if (!isSq8Encoded(encoded)) return error.InvalidSq8Payload;
+    var hdr: Sq8Header = undefined;
+    @memcpy(std.mem.asBytes(&hdr), encoded[0..@sizeOf(Sq8Header)]);
+    const row_elems: usize = hdr.row_elems;
+    const n_rows: usize = hdr.n_rows;
+    if (row_elems == 0) return error.InvalidSq8Payload;
+    const scales_bytes = std.math.mul(usize, n_rows, @sizeOf(f32)) catch return error.InvalidSq8Payload;
+    const q_bytes = std.math.mul(usize, n_rows, row_elems) catch return error.InvalidSq8Payload;
+    const expected_enc = @sizeOf(Sq8Header) + scales_bytes + q_bytes;
+    const expected_dst = std.math.mul(usize, q_bytes, 2) catch return error.InvalidSq8Payload;
+    if (encoded.len != expected_enc or dst_bf16_bytes.len != expected_dst) return error.StateSlabSizeMismatch;
+
+    const scales_src = encoded[@sizeOf(Sq8Header) .. @sizeOf(Sq8Header) + scales_bytes];
+    const q_src = encoded[@sizeOf(Sq8Header) + scales_bytes ..];
+    const dst_u16: [*]u16 = @ptrCast(@alignCast(dst_bf16_bytes.ptr));
+
+    for (0..n_rows) |r| {
+        var scale: f32 = 0.0;
+        @memcpy(std.mem.asBytes(&scale), scales_src[r * 4 .. (r + 1) * 4]);
+        const q_row = q_src[r * row_elems .. (r + 1) * row_elems];
+        const dst_row = dst_u16 + r * row_elems;
+        for (0..row_elems) |c| {
+            const qi: i8 = @bitCast(q_row[c]);
+            dst_row[c] = f32ToBf16Rne(@as(f32, @floatFromInt(qi)) * scale);
+        }
+    }
+}
+
 fn alignUp(n: usize, a: usize) usize {
     return (n + a - 1) & ~(a - 1);
 }
@@ -130,6 +224,21 @@ pub fn FixedStateSlab(comptime MAX_N: usize) type {
             if (src.len != dst.len) return error.StateSlabSizeMismatch;
             if (dst.len > 0) @memcpy(dst, src);
         }
+
+        pub fn copyToHostInt8(self: *const Self, allocator: std.mem.Allocator, row_elems: usize) ![]u8 {
+            const src = self.constBytes();
+            if (src.len == 0) return &.{};
+            return quantizeBf16RowsToInt8(allocator, src, row_elems);
+        }
+
+        pub fn restoreFromHostAuto(self: *Self, src: []const u8) !void {
+            const dst = self.bytes();
+            if (dst.len == 0 and src.len == 0) return;
+            if (isSq8Encoded(src)) {
+                return dequantizeInt8ToBf16(src, dst);
+            }
+            return self.restoreFromHost(src);
+        }
     };
 }
 
@@ -165,4 +274,56 @@ test "FixedStateSlab aligns heterogeneous entries, snapshots, and restores conti
     try std.testing.expectEqual(@as(u8, 0x5A), slab.constSliceAt(0)[0]);
     try std.testing.expectEqual(@as(u8, 0xA5), slab.constSliceAt(0)[s0.len - 1]);
     try std.testing.expectEqual(@as(u8, 0x77), slab.constSliceAt(3)[123]);
+}
+
+test "FixedStateSlab symmetric per-row INT8 snapshot compresses ~1.94x with >0.9999 cosine fidelity" {
+    var rt = try MetalRuntime.init(0.5);
+    defer rt.deinit();
+
+    const row_elems: usize = 128;
+    const n_rows: usize = 64;
+    const entry_bytes = n_rows * row_elems * 2;
+    var slab = try FixedStateSlab(4).initUniform(&rt, 2, entry_bytes, false);
+    defer slab.deinit(&rt);
+
+    var prng = std.Random.DefaultPrng.init(0x51a8_1280);
+    const rand = prng.random();
+    const raw_u16: [*]u16 = @ptrCast(@alignCast(slab.bytes().ptr));
+    const total_elems = slab.total_bytes / 2;
+    var ref_f32 = try std.testing.allocator.alloc(f32, total_elems);
+    defer std.testing.allocator.free(ref_f32);
+    for (0..total_elems) |i| {
+        const v = (rand.float(f32) - 0.5) * 4.0;
+        const b = f32ToBf16Rne(v);
+        raw_u16[i] = b;
+        ref_f32[i] = bf16ToF32(b);
+    }
+
+    const sq8 = try slab.copyToHostInt8(std.testing.allocator, row_elems);
+    defer std.testing.allocator.free(sq8);
+    try std.testing.expect(isSq8Encoded(sq8));
+    try std.testing.expect(sq8.len * 19 < slab.total_bytes * 10);
+
+    slab.zeroHost();
+    try slab.restoreFromHostAuto(sq8);
+
+    var dot_ab: f64 = 0;
+    var norm_a: f64 = 0;
+    var norm_b: f64 = 0;
+    for (0..total_elems) |i| {
+        const a: f64 = ref_f32[i];
+        const b: f64 = bf16ToF32(raw_u16[i]);
+        dot_ab += a * b;
+        norm_a += a * a;
+        norm_b += b * b;
+    }
+    const cos = dot_ab / (@sqrt(norm_a) * @sqrt(norm_b));
+    try std.testing.expect(cos > 0.9999);
+
+    // Backward-compatible raw BF16 restore via restoreFromHostAuto.
+    const raw_snap = try slab.copyToHost(std.testing.allocator);
+    defer std.testing.allocator.free(raw_snap);
+    slab.zeroHost();
+    try slab.restoreFromHostAuto(raw_snap);
+    try std.testing.expectEqualSlices(u8, raw_snap, slab.constBytes());
 }

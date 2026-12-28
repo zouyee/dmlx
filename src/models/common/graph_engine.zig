@@ -101,6 +101,10 @@ pub const ModelRecipe = struct {
 pub const INITIAL_KV_CAP: usize = 256;
 pub const SLIDING_RING_SLACK: usize = 512;
 
+fn effectiveSlidingWindow(window: usize, max_kv_cap: usize) usize {
+    return if (window > 0 and window < max_kv_cap) window else 0;
+}
+
 fn slidingRingCap(window: usize, max_kv_cap: usize) usize {
     const slack = @min(SLIDING_RING_SLACK, window);
     return @min(max_kv_cap, window + slack);
@@ -142,10 +146,11 @@ pub const DmlxGraphPlan = struct {
             max_kv = @max(max_kv, lr.n_kv_heads * lr.head_dim);
             max_inter = @max(max_inter, lr.intermediate_size);
             max_hd = @max(max_hd, lr.head_dim);
-            if (lr.sliding_window > 0) {
-                const rcap = slidingRingCap(lr.sliding_window, max_kv_cap);
-                if (rcap > lr.sliding_window) {
-                    max_sliding_chunk = @min(max_sliding_chunk, rcap - lr.sliding_window);
+            const eff_sw = effectiveSlidingWindow(lr.sliding_window, max_kv_cap);
+            if (eff_sw > 0) {
+                const rcap = slidingRingCap(eff_sw, max_kv_cap);
+                if (rcap > eff_sw) {
+                    max_sliding_chunk = @min(max_sliding_chunk, rcap - eff_sw);
                 }
             }
             if (lr.moe) |m| {
@@ -787,9 +792,10 @@ pub const DmlxGraphEngine = struct {
         const init_global_cap: i32 = @intCast(@min(self.plan.max_kv_cap, INITIAL_KV_CAP));
         var has_global = false;
         for (self.recipe.layers, 0..) |lr, li| {
-            const is_sliding: i32 = if (lr.sliding_window > 0) 1 else 0;
+            const eff_sw = effectiveSlidingWindow(lr.sliding_window, self.plan.max_kv_cap);
+            const is_sliding: i32 = if (eff_sw > 0) 1 else 0;
             const cap: i32 = if (is_sliding != 0)
-                @intCast(slidingRingCap(lr.sliding_window, self.plan.max_kv_cap))
+                @intCast(slidingRingCap(eff_sw, self.plan.max_kv_cap))
             else
                 init_global_cap;
             const fmt: kv_cache.KvFormat = if (is_sliding != 0)
@@ -807,7 +813,7 @@ pub const DmlxGraphEngine = struct {
                 null,
                 null,
             );
-            kv.sliding_window = @intCast(lr.sliding_window);
+            kv.sliding_window = @intCast(eff_sw);
             registerKvResidency(self.rt, &kv);
             self.layers[li].kv = kv;
         }
@@ -971,8 +977,10 @@ pub const DmlxGraphEngine = struct {
 
             // GQA causal attention: fast shared FlashAttention MMA for BF16 & Q8_GS32 on hd in {128, 256, 512}
             const eff_scale: f32 = if (lr.attn_scale > 0.0) lr.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(lr.head_dim))));
+            const gqa_ratio = lr.n_heads / lr.n_kv_heads;
             const use_mma_attn = (kv.format == .bf16 or kv.format == .q8_gs32) and
-                (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512);
+                (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) and
+                gqa_ratio <= 32;
             if (use_mma_attn) {
                 const desc = pa.c_api.DmlxPrefillAttnDesc{
                     .q_buf = self.b_q.raw.mtl_buf,
@@ -988,7 +996,7 @@ pub const DmlxGraphEngine = struct {
                     .n_heads = @intCast(lr.n_heads),
                     .n_kv_heads = @intCast(lr.n_kv_heads),
                     .head_dim = @intCast(lr.head_dim),
-                    .sliding_window = @intCast(lr.sliding_window),
+                    .sliding_window = @intCast(kv.sliding_window),
                     .out_is_f16 = 0,
                     .attn_scale = eff_scale,
                 };
@@ -1009,7 +1017,7 @@ pub const DmlxGraphEngine = struct {
                         .n_heads = @intCast(lr.n_heads),
                         .n_kv_heads = @intCast(lr.n_kv_heads),
                         .head_dim = @intCast(lr.head_dim),
-                        .sliding_window = @intCast(lr.sliding_window),
+                        .sliding_window = @intCast(kv.sliding_window),
                         .kv_format = kv_fmt_u,
                         .is_sliding = is_sl_u,
                         .scale = eff_scale,

@@ -56,7 +56,7 @@ pub fn load(
         .head_dim = cfg.head_dim,
         .vocab_size = cfg.vocab_size,
         .hidden_size = cfg.hidden_size,
-        .max_position_embeddings = 65536,
+        .max_position_embeddings = runner.kv_cache.max_seq,
     };
     return Adapter.createVTable(allocator, runner, model_path, {}, null, mc);
 }

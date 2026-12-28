@@ -581,6 +581,16 @@ pub fn qwen3_omni_native_paged_kv_active(eng_opt: ?*const Qwen3OmniNativeEngine)
     return eng.paged_kv_engaged and eng.paged_kv != null;
 }
 
+pub fn qwen3_omni_native_paged_kv_ptr(eng_opt: ?*Qwen3OmniNativeEngine) ?*paged_kv_mod.PagedKvStore {
+    const eng = asThinker(eng_opt) orelse return null;
+    return eng.paged_kv;
+}
+
+pub fn qwen3_omni_native_sync(eng_opt: ?*Qwen3OmniNativeEngine) void {
+    const eng = asThinker(eng_opt) orelse return;
+    vc.drainQueue(eng.queue);
+}
+
 pub fn qwen3_omni_native_paged_kv_reset(eng_opt: ?*Qwen3OmniNativeEngine) void {
     const eng = asThinker(eng_opt) orelse return;
     vc.drainQueue(eng.queue);
@@ -607,14 +617,18 @@ pub fn qwen3_omni_native_engage_paged_kv(
     if (old_kv_len > 0) {
         const kv_views = kv_views_opt orelse return -1;
         for (0..nl) |i| {
-            k_slabs[i] = eng.kv_k_cache[i].wrap(eng.dev.?, kv_views[i].k_slab_ptr, kv_views[i].slab_nbytes);
-            v_slabs[i] = eng.kv_v_cache[i].wrap(eng.dev.?, kv_views[i].v_slab_ptr, kv_views[i].slab_nbytes);
+            k_slabs[i] = eng.kv_k_cache[i].wrapEpoch(eng.dev.?, kv_views[i].k_slab_ptr, kv_views[i].slab_nbytes, kv_views[i].state_epoch);
+            v_slabs[i] = eng.kv_v_cache[i].wrapEpoch(eng.dev.?, kv_views[i].v_slab_ptr, kv_views[i].slab_nbytes, kv_views[i].state_epoch);
             if (k_slabs[i].buf == null or v_slabs[i].buf == null or kv_views[i].kv_cap < old_kv_len) return -4;
             kv_caps[i] = @intCast(kv_views[i].kv_cap);
         }
     }
     if (!pkv.promoteFromHeadMajorSlabs(eng.queue.?, &eng.paged_psos, k_slabs[0..nl], v_slabs[0..nl], kv_caps[0..nl], @intCast(old_kv_len), "omni_promote_paged")) {
         return -4;
+    }
+    for (0..nl) |i| {
+        eng.kv_k_cache[i].deinit();
+        eng.kv_v_cache[i].deinit();
     }
     eng.paged_kv_engaged = true;
     return 0;
@@ -631,7 +645,8 @@ pub fn qwen3_omni_native_paged_kv_commit_chain(
     if (!eng.paged_kv_engaged or eng.paged_kv == null) return 0;
     if (acc_len == 0) return 0;
     const pkv = eng.paged_kv.?;
-    const tail_len: u32 = pkv.committed_tokens & 15;
+    const old_committed = pkv.committed_tokens;
+    const tail_len: u32 = old_committed & 15;
     const total_rows: u32 = tail_len + acc_len;
     const n_seal: u32 = total_rows >> 4;
     const rem: u32 = total_rows & 15;
@@ -665,7 +680,7 @@ pub fn qwen3_omni_native_paged_kv_commit_chain(
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "omni_paged_commit_chain");
     if (rc != 0) return rc;
     pkv.notifyBlocksSealed(old_sealed, n_seal) catch return -4;
-    pkv.committed_tokens += acc_len;
+    pkv.committed_tokens = old_committed + acc_len;
     return 0;
 }
 
@@ -801,8 +816,8 @@ fn omniDecodeStepImpl(
             }
         } else {
             const kv = &kv_views[i];
-            const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
-            const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+            const k_sl = eng.kv_k_cache[i].wrapEpoch(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes, kv.state_epoch);
+            const v_sl = eng.kv_v_cache[i].wrapEpoch(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes, kv.state_epoch);
             const kv_cap: u32 = @intCast(kv.kv_cap);
             if (k_sl.buf == null or v_sl.buf == null or pos >= kv.kv_cap) return -4;
 
@@ -842,7 +857,7 @@ fn omniDecodeStepImpl(
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
         if (pkv_will_seal) pkv.notifyBlocksSealed(pkv_old_sealed, 1) catch return -4;
-        pkv.committed_tokens += 1;
+        pkv.committed_tokens = @as(u32, @intCast(pos)) + 1;
     }
 
     if (out_logits_bf16) |dst| {
@@ -970,8 +985,8 @@ pub export fn qwen3_omni_native_decode_batch(
     for (0..nl) |i| {
         const ml = &eng.layers[i];
         const kv = &kv_views[i];
-        const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
-        const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+        const k_sl = eng.kv_k_cache[i].wrapEpoch(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes, kv.state_epoch);
+        const v_sl = eng.kv_v_cache[i].wrapEpoch(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes, kv.state_epoch);
         const kv_cap: u32 = @intCast(kv.kv_cap);
 
         ce.runTg(eng.p_rmsnorm_batch, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
@@ -1302,8 +1317,8 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
             }
         } else {
             const kv = &opts.kv_views[i];
-            const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
-            const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+            const k_sl = eng.kv_k_cache[i].wrapEpoch(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes, kv.state_epoch);
+            const v_sl = eng.kv_v_cache[i].wrapEpoch(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes, kv.state_epoch);
             const kv_cap: u32 = @intCast(kv.kv_cap);
 
             if (use_mrope) {
@@ -1478,7 +1493,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     if (use_paged_kv and !is_verify_chain) {
         const pkv = eng.paged_kv.?;
         if (pkv_n_seal > 0) pkv.notifyBlocksSealed(pkv_old_sealed, pkv_n_seal) catch return -4;
-        pkv.committed_tokens += B;
+        pkv.committed_tokens = @as(u32, @intCast(opts.start_pos)) + B;
     }
 
     if (opts.tap_layer >= 0) {
@@ -1881,8 +1896,8 @@ fn talkerForwardImpl(
     for (0..nl) |i| {
         const ml = &eng.layers[i];
         const kv = &kv_views[i];
-        const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
-        const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+        const k_sl = eng.kv_k_cache[i].wrapEpoch(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes, kv.state_epoch);
+        const v_sl = eng.kv_v_cache[i].wrapEpoch(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes, kv.state_epoch);
         const kv_cap: u32 = @intCast(kv.kv_cap);
 
         ce.runTgB(if (is_batch) eng.p_rmsnorm_batch else eng.p_rmsnorm, .{ bh, ml.input_ln, bnorm, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });

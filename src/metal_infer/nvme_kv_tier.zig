@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const c_statvfs = @cImport(@cInclude("sys/statvfs.h"));
 
 const F_NOCACHE: c_int = 48;
 
@@ -23,6 +24,132 @@ extern "c" fn unlink(path: [*:0]const u8) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 extern "c" fn ftruncate(fd: std.c.fd_t, length: i64) c_int;
 extern "c" fn getpid() std.c.pid_t;
+extern "c" fn time(tloc: ?*i64) i64;
+
+/// Process-wide SSD wear-protection & free-space guard for `NvmeKvTier` and `L2PrefixStore`.
+/// Enforces a rolling 24h write quota (`DMLX_SSD_DAILY_WRITE_GB`, default 64 GiB, 0 = unlimited),
+/// minimum volume free headroom (`DMLX_SSD_MIN_FREE_GB`, default 4 GiB, 0 = disabled), and
+/// total L2 prefix directory byte cap (`DMLX_PREFIX_L2_MAX_GB`, default 8 GiB, 0 = unlimited).
+pub const SsdWriteGuard = struct {
+    const WINDOW_SECS: i64 = 24 * 3600;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    var mu: Mutex = .{};
+    var window_start_sec: i64 = 0;
+    var window_bytes_written: u64 = 0;
+    var quota_rejects: u64 = 0;
+    var warned_quota: bool = false;
+    var test_daily_limit_override: ?u64 = null;
+    var test_min_free_override: ?u64 = null;
+
+    pub fn dailyWriteLimitBytes() u64 {
+        if (test_daily_limit_override) |v| return v;
+        if (std.c.getenv("DMLX_SSD_DAILY_WRITE_GB")) |raw| {
+            const gb = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 64;
+            return gb *| GIB;
+        }
+        return 64 * GIB;
+    }
+
+    pub fn minFreeDiskBytes() u64 {
+        if (test_min_free_override) |v| return v;
+        if (std.c.getenv("DMLX_SSD_MIN_FREE_GB")) |raw| {
+            const gb = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 4;
+            return gb *| GIB;
+        }
+        return 4 * GIB;
+    }
+
+    pub fn l2MaxTotalBytes() u64 {
+        if (std.c.getenv("DMLX_PREFIX_L2_MAX_GB")) |raw| {
+            const gb = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 8;
+            return gb *| GIB;
+        }
+        return 8 * GIB;
+    }
+
+    pub fn diskAvailableBytes(path_z: [*:0]const u8) ?u64 {
+        var st: c_statvfs.struct_statvfs = undefined;
+        if (c_statvfs.statvfs(path_z, &st) != 0) return null;
+        const frsize: u64 = if (st.f_frsize > 0) @intCast(st.f_frsize) else @intCast(st.f_bsize);
+        const avail: u64 = @intCast(st.f_bavail);
+        return avail *| frsize;
+    }
+
+    pub fn checkWrite(path_z: [*:0]const u8, nbytes: u64) !void {
+        if (nbytes == 0) return;
+        const min_free = minFreeDiskBytes();
+        if (min_free > 0) {
+            if (diskAvailableBytes(path_z)) |avail| {
+                if (avail < min_free +| nbytes) {
+                    mu.lock();
+                    quota_rejects += 1;
+                    const do_warn = !warned_quota and test_min_free_override == null;
+                    warned_quota = true;
+                    mu.unlock();
+                    if (do_warn) {
+                        std.log.warn("[nvme_kv_tier] volume free space low ({d} MiB < {d} MiB floor); rejecting SSD write", .{
+                            avail / (1024 * 1024),
+                            min_free / (1024 * 1024),
+                        });
+                    }
+                    return error.NvmeDiskFull;
+                }
+            }
+        }
+        const limit = dailyWriteLimitBytes();
+        if (limit == 0) return;
+        const now = time(null);
+        mu.lock();
+        defer mu.unlock();
+        if (window_start_sec == 0 or now - window_start_sec >= WINDOW_SECS) {
+            window_start_sec = now;
+            window_bytes_written = 0;
+            warned_quota = false;
+        }
+        if (window_bytes_written +| nbytes > limit) {
+            quota_rejects += 1;
+            const do_warn = !warned_quota and test_daily_limit_override == null;
+            warned_quota = true;
+            if (do_warn) {
+                std.log.warn("[nvme_kv_tier] 24h SSD write quota reached ({d} MiB / {d} MiB); throttling writes", .{
+                    window_bytes_written / (1024 * 1024),
+                    limit / (1024 * 1024),
+                });
+            }
+            return error.SsdWriteQuotaExceeded;
+        }
+    }
+
+    pub fn recordWrite(nbytes: u64) void {
+        if (nbytes == 0) return;
+        const now = time(null);
+        mu.lock();
+        defer mu.unlock();
+        if (window_start_sec == 0 or now - window_start_sec >= WINDOW_SECS) {
+            window_start_sec = now;
+            window_bytes_written = 0;
+            warned_quota = false;
+        }
+        window_bytes_written +|= nbytes;
+    }
+
+    pub fn windowBytesWritten() u64 {
+        mu.lock();
+        defer mu.unlock();
+        return window_bytes_written;
+    }
+
+    pub fn setTestOverrides(daily_limit: ?u64, min_free: ?u64) void {
+        mu.lock();
+        defer mu.unlock();
+        test_daily_limit_override = daily_limit;
+        test_min_free_override = min_free;
+        window_start_sec = time(null);
+        window_bytes_written = 0;
+        warned_quota = false;
+    }
+};
 
 const Mutex = struct {
     raw: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -84,7 +211,11 @@ fn pwriteFullFd(fd: std.c.fd_t, data: []const u8, offset: u64) !void {
         const off_i64 = std.math.cast(i64, cur_off) orelse return error.NvmeWriteFailed;
         const n = std.c.pwrite(fd, data.ptr + done, chunk, off_i64);
         if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            const err_no = std.c._errno().*;
+            if (err_no == @intFromEnum(std.c.E.INTR)) continue;
+            if (err_no == @intFromEnum(std.c.E.NOSPC) or err_no == @intFromEnum(std.c.E.DQUOT)) {
+                return error.NvmeDiskFull;
+            }
             return error.NvmeWriteFailed;
         }
         if (n == 0) return error.NvmeWriteFailed;
@@ -369,11 +500,13 @@ pub const NvmeKvTier = struct {
         if (layer_idx >= self.n_layers or block_idx >= self.max_blocks_per_layer) return error.NvmeBlockOutOfRange;
         const span_blks: u64 = if (data.len == 0) 0 else (@as(u64, data.len) + @as(u64, self.slot_bytes) - 1) / @as(u64, self.slot_bytes);
         if (span_blks > @as(u64, self.max_blocks_per_layer) - @as(u64, block_idx)) return error.NvmeBlockOutOfRange;
+        try SsdWriteGuard.checkWrite(self.path_z.ptr, data.len);
         const off = self.diskOffset(layer_idx, block_idx);
         pwriteFullFd(self.fd, data, off) catch |err| {
             _ = self.write_errors.fetchAdd(1, .monotonic);
             return err;
         };
+        SsdWriteGuard.recordWrite(data.len);
         _ = self.blocks_written.fetchAdd(1, .monotonic);
         _ = self.bytes_written.fetchAdd(data.len, .monotonic);
     }
@@ -669,6 +802,11 @@ pub const L2PrefixStore = struct {
         meta_blob: []const u8,
         extra_blob: []const u8,
     ) !void {
+        const dir_z = try self.allocator.dupeZ(u8, self.dir);
+        defer self.allocator.free(dir_z);
+        const total_write: u64 = @sizeOf(L2PrefixHeader) + tokens.len * @sizeOf(u32) + meta_blob.len + extra_blob.len;
+        try SsdWriteGuard.checkWrite(dir_z.ptr, total_write);
+
         const path_z = try self.metaPath(key_hash);
         defer self.allocator.free(path_z);
         const seq = g_session_seq.fetchAdd(1, .monotonic);
@@ -700,6 +838,7 @@ pub const L2PrefixStore = struct {
             }
         }
         if (std.c.rename(tmp_z.ptr, path_z.ptr) != 0) return error.NvmeWriteFailed;
+        SsdWriteGuard.recordWrite(total_write);
     }
 
     pub const LoadedMeta = struct {
@@ -873,17 +1012,25 @@ pub const L2PrefixStore = struct {
         }
     }
 
-    /// Prunes oldest `.meta`/`.kvbin` pairs when directory exceeds `max_entries`.
+    /// Prunes oldest `.meta`/`.kvbin` pairs when directory exceeds `max_entries` or
+    /// `SsdWriteGuard.l2MaxTotalBytes()`.
     pub fn pruneOldest(self: *const L2PrefixStore, max_entries: usize) void {
-        if (max_entries == 0) return;
+        self.pruneToBudget(max_entries, SsdWriteGuard.l2MaxTotalBytes());
+    }
+
+    /// Prunes oldest `.meta`/`.kvbin` pairs until both entry count <= `max_entries`
+    /// and total on-disk bytes <= `max_bytes` (`0` = unlimited for that bound).
+    pub fn pruneToBudget(self: *const L2PrefixStore, max_entries: usize, max_bytes: u64) void {
+        if (max_entries == 0 and max_bytes == 0) return;
         const dir_z = self.allocator.dupeZ(u8, self.dir) catch return;
         defer self.allocator.free(dir_z);
         const dp = std.c.opendir(dir_z.ptr) orelse return;
         defer _ = std.c.closedir(dp);
 
-        const Item = struct { key_hash: u64, mtime_sec: i64 };
+        const Item = struct { key_hash: u64, mtime_sec: i64, total_bytes: u64 };
         var items: std.ArrayListUnmanaged(Item) = .empty;
         defer items.deinit(self.allocator);
+        var dir_total_bytes: u64 = 0;
 
         while (std.c.readdir(dp)) |ent| {
             const name = ent.name[0..ent.namlen];
@@ -897,16 +1044,40 @@ pub const L2PrefixStore = struct {
             const ok = (std.c.fstat(fd, &st) == 0);
             _ = std.c.close(fd);
             if (!ok) continue;
-            items.append(self.allocator, .{ .key_hash = key_hash, .mtime_sec = st.mtime().sec }) catch break;
+            var entry_bytes: u64 = if (st.size > 0) @intCast(st.size) else 0;
+            if (self.kvbinPath(key_hash)) |kv_z| {
+                defer self.allocator.free(kv_z);
+                const kfd = std.c.open(kv_z.ptr, std.c.O{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+                if (kfd >= 0) {
+                    var kst: std.c.Stat = undefined;
+                    if (std.c.fstat(kfd, &kst) == 0 and kst.size > 0) entry_bytes +|= @intCast(kst.size);
+                    _ = std.c.close(kfd);
+                }
+            } else |_| {}
+            dir_total_bytes +|= entry_bytes;
+            items.append(self.allocator, .{
+                .key_hash = key_hash,
+                .mtime_sec = st.mtime().sec,
+                .total_bytes = entry_bytes,
+            }) catch break;
         }
-        if (items.items.len <= max_entries) return;
+        if ((max_entries == 0 or items.items.len <= max_entries) and
+            (max_bytes == 0 or dir_total_bytes <= max_bytes)) return;
         std.mem.sort(Item, items.items, {}, struct {
             fn lt(_: void, a: Item, b: Item) bool {
                 return a.mtime_sec < b.mtime_sec;
             }
         }.lt);
-        const drop_n = items.items.len - max_entries;
-        for (items.items[0..drop_n]) |it| self.removeEntry(it.key_hash);
+        var rem_count = items.items.len;
+        var rem_bytes = dir_total_bytes;
+        for (items.items) |it| {
+            const over_entries = (max_entries > 0 and rem_count > max_entries);
+            const over_bytes = (max_bytes > 0 and rem_bytes > max_bytes and rem_count > 1);
+            if (!over_entries and !over_bytes) break;
+            self.removeEntry(it.key_hash);
+            rem_count -= 1;
+            rem_bytes -|= it.total_bytes;
+        }
     }
 };
 
@@ -1022,4 +1193,54 @@ test "NvmeKvTier F_NOCACHE async Write-Behind, parallel pread, and APFS clonefil
     @memset(dst_buf, 0);
     try tier2.readBatchSync(&rjobs);
     try std.testing.expectEqualSlices(u8, src_buf, dst_buf);
+}
+
+test "SsdWriteGuard enforces daily quota, free-space floor, and L2 byte-budget pruning" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    defer SsdWriteGuard.setTestOverrides(null, null);
+
+    // 1. Daily write quota enforcement.
+    SsdWriteGuard.setTestOverrides(32 * 1024, 0);
+    try SsdWriteGuard.checkWrite("/tmp", 16 * 1024);
+    SsdWriteGuard.recordWrite(24 * 1024);
+    try std.testing.expectError(error.SsdWriteQuotaExceeded, SsdWriteGuard.checkWrite("/tmp", 16 * 1024));
+
+    // 2. Volume free-space floor (set impossibly high floor to trigger NvmeDiskFull via statvfs).
+    SsdWriteGuard.setTestOverrides(0, std.math.maxInt(u64) / 2);
+    try std.testing.expect(SsdWriteGuard.diskAvailableBytes("/tmp") != null);
+    try std.testing.expectError(error.NvmeDiskFull, SsdWriteGuard.checkWrite("/tmp", 4096));
+
+    // 3. L2 byte-budget pruning drops oldest entry when total bytes exceed max_bytes.
+    SsdWriteGuard.setTestOverrides(0, 0);
+    var l2 = try L2PrefixStore.init(alloc, "/tmp/dmlx_test_l2_budget");
+    defer l2.deinit();
+    const toks1 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const toks2 = [_]u32{ 9, 10, 11, 12, 13, 14, 15, 16 };
+    const k1 = hashTokensAndModel("budget", 8, &toks1);
+    const k2 = hashTokensAndModel("budget", 8, &toks2);
+    defer l2.removeEntry(k1);
+    defer l2.removeEntry(k2);
+    const payload = try alloc.alloc(u8, 8192);
+    defer alloc.free(payload);
+    @memset(payload, 0xAB);
+
+    try l2.saveMeta(k1, .{ .n_tokens = toks1.len, .extra_blob_bytes = payload.len, .tokens_hash = k1, .model_hash = 77 }, &toks1, &.{}, payload);
+    try l2.saveMeta(k2, .{ .n_tokens = toks2.len, .extra_blob_bytes = payload.len, .tokens_hash = k2, .model_hash = 77 }, &toks2, &.{}, payload);
+    l2.pruneToBudget(16, 10000);
+    const m1 = try l2.loadMeta(k1);
+    defer if (m1) |*x| {
+        var mut = x.*;
+        mut.deinit(alloc);
+    };
+    const m2 = try l2.loadMeta(k2);
+    defer if (m2) |*x| {
+        var mut = x.*;
+        mut.deinit(alloc);
+    };
+    // Exactly one of the two 8 KiB entries survives under the 10,000-byte cap.
+    const survivors: usize = @as(usize, if (m1 != null) 1 else 0) + @as(usize, if (m2 != null) 1 else 0);
+    try std.testing.expectEqual(@as(usize, 1), survivors);
 }

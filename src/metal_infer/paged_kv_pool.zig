@@ -654,6 +654,43 @@ pub const PagedKvLayer = struct {
         self.cold_block_count = 0;
         self.drift_pending_refresh = true;
     }
+
+    /// Frees trailing physical 16 KiB-aligned chunks past `keep_chunks` back to the OS.
+    /// Caller must ensure no live blocks exist on this layer (`committed_tokens == 0`)
+    /// and GPU work referencing these chunks has completed.
+    pub fn reclaimTrailingChunks(
+        self: *PagedKvLayer,
+        keep_chunks: usize,
+        residency_set: ?*anyopaque,
+    ) usize {
+        if (self.chunks.items.len <= keep_chunks) return 0;
+        const addrs: [*]u64 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(self.b_chunk_addrs).?));
+        var freed_bytes: usize = 0;
+        var cid = self.chunks.items.len;
+        while (cid > keep_chunks) {
+            cid -= 1;
+            var ch = &self.chunks.items[cid];
+            if (residency_set) |rset| {
+                if (ch.mtl_buf) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+            }
+            shim.release(&ch.mtl_buf);
+            free(@ptrCast(ch.host_ptr));
+            addrs[cid] = 0;
+            freed_bytes += ch.nbytes;
+        }
+        self.chunks.shrinkRetainingCapacity(keep_chunks);
+        self.chunk_mtl_ptrs.shrinkRetainingCapacity(keep_chunks);
+        const kept_slots = keep_chunks * CHUNK_SLOTS;
+        self.slot_to_block.shrinkRetainingCapacity(kept_slots);
+        for (self.slot_to_block.items) |*b| b.* = COLD_SENTINEL;
+        self.free_slots.clearRetainingCapacity();
+        var s: usize = kept_slots;
+        while (s > 0) {
+            s -= 1;
+            self.free_slots.appendAssumeCapacity(@intCast(s));
+        }
+        return freed_bytes;
+    }
 };
 
 pub const PagedKvStats = struct {
@@ -766,11 +803,80 @@ pub const PagedKvStore = struct {
         return self.committed_tokens % self.geom.block_tokens;
     }
 
-    /// Maximum number of physical slots on `layer_idx` that can be evicted in one batch
-    /// without violating sink or local-window pins.
-    pub fn evictableHotSlots(self: *const PagedKvStore, layer_idx: usize) usize {
-        const total = self.layers[layer_idx].slot_to_block.items.len;
-        return total -| (@as(usize, self.sink_blocks) + @as(usize, self.local_blocks));
+    /// Exact number of distinct non-sink, non-local blocks on `layer_idx` that can be
+    /// simultaneously hot during the current step (accounting for sink/local pins,
+    /// refcounted blocks, and uncommitted `.pinned` slots reserved by `prepareBlocksForSeal`).
+    pub fn evictableHotSlots(self: *PagedKvStore, layer_idx: usize) usize {
+        const ly = &self.layers[layer_idx];
+        self.updatePinsForLayer(ly);
+        var hot_evictable: usize = 0;
+        for (0..self.sealed_blocks) |bi| {
+            const rec = &ly.records[bi];
+            if (rec.state == .hot and rec.slot != COLD_SENTINEL) hot_evictable += 1;
+        }
+        return hot_evictable + ly.free_slots.items.len;
+    }
+
+    pub fn hasColdBlocks(self: *const PagedKvStore) bool {
+        for (self.layers) |*ly| {
+            if (ly.cold_block_count > 0) return true;
+        }
+        return false;
+    }
+
+    /// Maximum tokens per prefill chunk guaranteed not to exhaust HotPool slots
+    /// across `prepareBlocksForSeal` + Mode B `encodePagedSdpaTiled`.
+    /// On roomy Mode A budgets this exceeds normal chunk caps; under tight Mode B
+    /// `ram_budget_bytes` it reserves at least half of non-pinned slots for cold fetches.
+    pub fn maxSafePrefillTokens(self: *const PagedKvStore) usize {
+        const layer_chunk_bytes = @as(usize, self.geom.n_layers) * self.geom.chunkBytes();
+        const max_chunks = @min(MAX_CHUNKS, @max(@as(usize, 1), self.ram_budget_bytes / layer_chunk_bytes));
+        const max_slots = max_chunks * CHUNK_SLOTS;
+        const pinned_floor = @as(usize, self.sink_blocks) + @as(usize, self.local_blocks);
+        const avail_middle = max_slots -| pinned_floor;
+        const safe_seal_blocks = @max(@as(usize, 1), avail_middle / 2);
+        return safe_seal_blocks * @as(usize, self.geom.block_tokens);
+    }
+
+    /// Returns true if any layer already has cold blocks or reserving `[start_block..start_block+n_blocks)`
+    /// will exceed `ram_budget_bytes` and trigger Mode B eviction.
+    pub fn willEvictOnSeal(self: *const PagedKvStore, start_block: u32, n_blocks: u32) bool {
+        if (self.hasColdBlocks()) return true;
+        if (n_blocks == 0) return false;
+        const cbytes = self.geom.chunkBytes();
+        var extra_chunks: usize = 0;
+        for (self.layers) |*ly| {
+            var need_slots: usize = 0;
+            const end_b = start_block + n_blocks;
+            for (start_block..end_b) |bi| {
+                if (bi >= ly.block_cap or ly.records[bi].slot == COLD_SENTINEL) need_slots += 1;
+            }
+            if (need_slots > ly.free_slots.items.len) {
+                const deficit = need_slots - ly.free_slots.items.len;
+                const add_c = (deficit + CHUNK_SLOTS - 1) / CHUNK_SLOTS;
+                if (ly.chunks.items.len + add_c > MAX_CHUNKS) return true;
+                extra_chunks += add_c;
+            }
+        }
+        if (extra_chunks == 0) return false;
+        return self.totalHotBytes() +| (extra_chunks *| cbytes) > self.ram_budget_bytes;
+    }
+
+    /// Default warm floor kept per layer across `reset()` (4 chunks = 4,096 tokens/layer).
+    pub const WARM_CHUNKS_ON_RESET: usize = 4;
+
+    /// Releases trailing physical 16 KiB-aligned chunks past `keep_chunks_per_layer`
+    /// back to macOS when the store is idle (`committed_tokens == 0 and sealed_blocks == 0`).
+    pub fn reclaimEmptyChunks(self: *PagedKvStore, keep_chunks_per_layer: usize) usize {
+        if (self.committed_tokens != 0 or self.sealed_blocks != 0) return 0;
+        var freed_total: usize = 0;
+        for (self.layers) |*ly| {
+            freed_total += ly.reclaimTrailingChunks(keep_chunks_per_layer, self.residency_set);
+        }
+        if (freed_total > 0) {
+            if (self.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        }
+        return freed_total;
     }
 
     /// Truncates KV state to `new_committed_tokens`, cleanly reclaiming any sealed
@@ -839,6 +945,7 @@ pub const PagedKvStore = struct {
         self.committed_tokens = 0;
         self.sealed_blocks = 0;
         self.lru_clock = 1;
+        _ = self.reclaimEmptyChunks(WARM_CHUNKS_ON_RESET);
     }
 
     /// Ensures the NVMe cold tier is initialized. Only switches `self.mode` to
@@ -1203,14 +1310,15 @@ pub const PagedKvStore = struct {
     }
 
     /// Encodes GPU block seal (Hadamard-Q8 + DC-Box) and Super-Box updates for one layer.
+    /// Accepts either `?*anyopaque` or `vc.BufSlice` for `k_src`/`v_src` so non-zero offsets are preserved.
     pub fn encodeSealLayer(
         self: *const PagedKvStore,
         enc: *anyopaque,
         ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
         layer_idx: usize,
-        k_src: ?*anyopaque,
-        v_src: ?*anyopaque,
+        k_src: anytype,
+        v_src: anytype,
         start_block: u32,
         n_blocks: u32,
         src_is_bf16: bool,
@@ -1238,8 +1346,14 @@ pub const PagedKvStore = struct {
             .rope_dim = self.geom.rope_dim,
         };
         const dummy = ly.b_slot_table;
+        const v_arg = if (@TypeOf(v_src) == vc.BufSlice)
+            (if (v_src.buf != null) v_src else k_src)
+        else if (@typeInfo(@TypeOf(v_src)) == .optional)
+            (v_src orelse k_src)
+        else
+            v_src;
         const ce = vc.CmdEncoder.init(enc, ec);
-        ce.runTg(psos.p_seal_hq8, .{ k_src, v_src orelse k_src, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, ly.b_dc_data orelse dummy, ly.b_dc_meta orelse dummy, sp }, .{ self.geom.n_kv_heads, n_blocks, 1 }, .{ psos.tgWidth(), 1, 1 });
+        ce.runTg(psos.p_seal_hq8, .{ k_src, v_arg, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, ly.b_dc_data orelse dummy, ly.b_dc_meta orelse dummy, sp }, .{ self.geom.n_kv_heads, n_blocks, 1 }, .{ psos.tgWidth(), 1, 1 });
 
         if (self.geom.index_kind == .hadamard_dc_box and ly.b_super_data != null) {
             ce.barrier();
@@ -1254,6 +1368,69 @@ pub const PagedKvStore = struct {
                 .stride = SUPER_BOX_STRIDE,
             };
             ce.runTg(psos.p_build_super, .{ ly.b_dc_data, ly.b_dc_meta, ly.b_super_data, ly.b_super_meta, sbp }, .{ self.geom.n_kv_heads, n_sup, 1 }, .{ psos.tgWidth(), 1, 1 });
+        }
+    }
+
+    /// Serializes uncommitted tail rows (`committed_tokens % 16`, both spatial and WHT-rotated)
+    /// across all layers for L2 prefix persistence. Caller must sync GPU first.
+    pub fn packTailBytes(self: *const PagedKvStore, allocator: std.mem.Allocator) ![]u8 {
+        const tail_len: usize = self.tailLen();
+        if (tail_len == 0) return &.{};
+        const row_bytes: usize = @as(usize, self.geom.n_kv_heads) * @as(usize, self.geom.head_dim) * @sizeOf(u16);
+        const tbytes: usize = tail_len * row_bytes;
+        const rot_off: usize = PagedKvLayer.TAIL_ROT_ROW0 * row_bytes;
+        const planes = self.geom.planes();
+        const out = try allocator.alloc(u8, self.layers.len * 2 * planes * tbytes);
+        var pos: usize = 0;
+        for (self.layers) |*ly| {
+            const tk: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_k.?).?);
+            @memcpy(out[pos .. pos + tbytes], tk[0..tbytes]);
+            pos += tbytes;
+            if (self.geom.hasV()) {
+                const tv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                @memcpy(out[pos .. pos + tbytes], tv[0..tbytes]);
+                pos += tbytes;
+            }
+            @memcpy(out[pos .. pos + tbytes], tk[rot_off .. rot_off + tbytes]);
+            pos += tbytes;
+            if (self.geom.hasV()) {
+                const tv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                @memcpy(out[pos .. pos + tbytes], tv[rot_off .. rot_off + tbytes]);
+                pos += tbytes;
+            }
+        }
+        return out;
+    }
+
+    /// Restores uncommitted tail rows packed by `packTailBytes()` across all layers.
+    pub fn unpackTailBytes(self: *PagedKvStore, data: []const u8) !void {
+        const tail_len: usize = self.tailLen();
+        if (tail_len == 0) {
+            if (data.len != 0) return error.CorruptL2Prefix;
+            return;
+        }
+        const row_bytes: usize = @as(usize, self.geom.n_kv_heads) * @as(usize, self.geom.head_dim) * @sizeOf(u16);
+        const tbytes: usize = tail_len * row_bytes;
+        const rot_off: usize = PagedKvLayer.TAIL_ROT_ROW0 * row_bytes;
+        const planes = self.geom.planes();
+        if (data.len != self.layers.len * 2 * planes * tbytes) return error.CorruptL2Prefix;
+        var pos: usize = 0;
+        for (self.layers) |*ly| {
+            const tk: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_k.?).?);
+            @memcpy(tk[0..tbytes], data[pos .. pos + tbytes]);
+            pos += tbytes;
+            if (self.geom.hasV()) {
+                const tv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                @memcpy(tv[0..tbytes], data[pos .. pos + tbytes]);
+                pos += tbytes;
+            }
+            @memcpy(tk[rot_off .. rot_off + tbytes], data[pos .. pos + tbytes]);
+            pos += tbytes;
+            if (self.geom.hasV()) {
+                const tv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                @memcpy(tv[rot_off .. rot_off + tbytes], data[pos .. pos + tbytes]);
+                pos += tbytes;
+            }
         }
     }
 
@@ -1528,7 +1705,7 @@ pub const PagedKvStore = struct {
             errdefer out.deinit();
             out.b_scores = shim.allocBuf(dev, @as(usize, max_s) * 8192 * @sizeOf(f32), false) orelse return error.OutOfMemory;
             out.b_top_super = shim.allocBuf(dev, @as(usize, max_s) * 128 * @sizeOf(i32), false) orelse return error.OutOfMemory;
-            out.b_cand_blocks = shim.allocBuf(dev, 8192 * @sizeOf(u32), false) orelse return error.OutOfMemory;
+            out.b_cand_blocks = shim.allocBuf(dev, @as(usize, max_s) * 8192 * @sizeOf(u32), false) orelse return error.OutOfMemory;
             out.b_top_blocks = shim.allocBuf(dev, @as(usize, max_s) * 512 * @sizeOf(i32), false) orelse return error.OutOfMemory;
             out.b_part_o = shim.allocBuf(dev, @as(usize, max_s) * @as(usize, max_heads) * 8 * @as(usize, head_dim) * @sizeOf(f32), true) orelse return error.OutOfMemory;
             out.b_part_ml = shim.allocBuf(dev, @as(usize, max_s) * @as(usize, max_heads) * 8 * 8, true) orelse return error.OutOfMemory;
@@ -1612,7 +1789,7 @@ pub const PagedKvStore = struct {
                 };
                 try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_super_data, ly.b_super_meta, scratch.b_cand_blocks, scratch.b_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
                 try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_super, n_sup, m_sup }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-                try encodeSerialStage(cb, psos.p_expand_super, .{ scratch.b_top_super, scratch.b_cand_blocks, [3]u32{ m_sup, nb, n_sup } }, .{ (n_cand + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+                try encodeSerialStage(cb, psos.p_expand_super, .{ scratch.b_top_super, scratch.b_cand_blocks, [4]u32{ m_sup, nb, n_sup, S } }, .{ (n_cand + 255) / 256, S, 1 }, .{ 256, 1, 1 });
                 const sp2 = DmlxKvDcScoreParams{
                     .S = S,
                     .n_heads = n_heads,
@@ -1725,7 +1902,7 @@ pub const PagedKvStore = struct {
             const s = @as(usize, SDPA_TILE_S);
             self.b_dc_scores = shim.allocBuf(dev, s * 8192 * @sizeOf(f32), false);
             self.b_dc_top_super = shim.allocBuf(dev, s * 128 * @sizeOf(i32), false);
-            self.b_dc_cand_blocks = shim.allocBuf(dev, 8192 * @sizeOf(u32), false);
+            self.b_dc_cand_blocks = shim.allocBuf(dev, s * 8192 * @sizeOf(u32), false);
             self.b_dc_top_blocks = shim.allocBuf(dev, s * 512 * @sizeOf(i32), false);
             if (self.b_dc_scores == null or self.b_dc_top_super == null or
                 self.b_dc_cand_blocks == null or self.b_dc_top_blocks == null)
@@ -1781,9 +1958,10 @@ pub const PagedKvStore = struct {
         dst_row0: u32,
     ) void {
         if (count == 0) return;
+        const has_v_u: u32 = if (self.geom.hasV() and src_v != null and dst_v != null) 1 else 0;
         vc.CmdEncoder.init(enc, ec).runTg(
             psos.p_tail_copy,
-            .{ src_k, src_v, dst_k, dst_v, [5]u32{ count, src_row0, dst_row0, self.geom.n_kv_heads, self.geom.head_dim } },
+            .{ src_k, src_v orelse src_k, dst_k, dst_v orelse dst_k, [6]u32{ count, src_row0, dst_row0, self.geom.n_kv_heads, self.geom.head_dim, has_v_u } },
             .{ self.geom.n_kv_heads, count, 1 },
             .{ psos.tgWidth(), 1, 1 },
         );
@@ -1804,9 +1982,10 @@ pub const PagedKvStore = struct {
         dst_row0: u32,
     ) void {
         if (acc_len == 0) return;
+        const has_v_u: u32 = if (self.geom.hasV() and src_v != null and dst_v != null) 1 else 0;
         vc.CmdEncoder.init(enc, ec).runTg(
             psos.p_tail_gather,
-            .{ src_k, src_v, dst_k, dst_v, acc_path, [5]u32{ acc_len, src_base, dst_row0, self.geom.n_kv_heads, self.geom.head_dim } },
+            .{ src_k, src_v orelse src_k, dst_k, dst_v orelse dst_k, acc_path, [6]u32{ acc_len, src_base, dst_row0, self.geom.n_kv_heads, self.geom.head_dim, has_v_u } },
             .{ self.geom.n_kv_heads, acc_len, 1 },
             .{ psos.tgWidth(), 1, 1 },
         );
@@ -1869,7 +2048,7 @@ pub const PagedKvStore = struct {
         for (0..nl) |li| {
             if (k_slabs[li].buf == null or v_slabs[li].buf == null) return false;
             if (n_blocks > 0) {
-                self.encodeSealLayer(enc, &ec, psos, li, k_slabs[li].buf, v_slabs[li].buf, 0, n_blocks, true, true, kv_caps[li], 0);
+                self.encodeSealLayer(enc, &ec, psos, li, k_slabs[li], v_slabs[li], 0, n_blocks, true, true, kv_caps[li], 0);
             }
             if (tail_len > 0) {
                 self.encodePromoteTail(enc, &ec, psos, li, k_slabs[li], v_slabs[li], n_blocks * 16, tail_len, kv_caps[li]);
@@ -1883,6 +2062,78 @@ pub const PagedKvStore = struct {
         }
         self.committed_tokens = old_kv_len;
         return true;
+    }
+
+    fn encodeSdpaSubTile(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        scratch: *const PagedKvScratch,
+        ly: *const PagedKvLayer,
+        q_rot: ?*anyopaque,
+        q_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        row_parent: ?*anyopaque,
+        out_buf: ?*anyopaque,
+        o_off: usize,
+        gated_out: ?GatedOutDesc,
+        row_base_idx: u32,
+        sub_s: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        use_sparse: bool,
+        btopk: u32,
+        top_blocks_off: usize,
+        sub_tail_len: u32,
+        tail_cap: u32,
+        is_tree: bool,
+        attn_scale: f32,
+    ) void {
+        const dummy = ly.b_slot_table;
+        ly.bindChunkResources(enc, false);
+        const ce = vc.CmdEncoder.init(enc, ec);
+        const sdp = DmlxKvPagedSdpaParams{
+            .S = sub_s,
+            .n_heads = n_heads,
+            .n_kv_heads = self.geom.n_kv_heads,
+            .n_blocks = n_blocks,
+            .block_topk = if (use_sparse) btopk else 0,
+            .slot_bytes = @intCast(self.geom.blockDataBytes()),
+            .v_byte_off = @intCast(self.geom.vByteOffset()),
+            .has_v = if (self.geom.hasV()) 1 else 0,
+            .tail_len = sub_tail_len,
+            .tail_cap = if (tail_k_rot != null) tail_cap else 0,
+            .is_sparse = if (use_sparse) 1 else 0,
+            .is_tree = if (is_tree) 1 else 0,
+            .attn_scale = attn_scale,
+        };
+        ce.runTgB(
+            psos.p_sdpa_split,
+            .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
+            .{ n_heads, sub_s, 8 },
+            .{ 32, 1, 1 },
+        );
+        if (gated_out) |go| {
+            const g_off = go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16);
+            const mprm = [5]u32{ n_heads, sub_s, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset };
+            ce.runTgB(
+                psos.p_sdpa_merge_gated_f16,
+                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), vc.bo(go.gate_buf, g_off), mprm },
+                .{ n_heads, sub_s, 1 },
+                .{ psos.tgWidth(), 1, 1 },
+            );
+        } else {
+            ce.runTgB(
+                psos.p_sdpa_merge,
+                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, sub_s },
+                .{ n_heads, sub_s, 1 },
+                .{ psos.tgWidth(), 1, 1 },
+            );
+        }
     }
 
     /// Encodes Split-K Paged Hadamard-Q8 SDPA + inverse FWHT merge in `SDPA_TILE_S`-row tiles
@@ -1919,26 +2170,59 @@ pub const PagedKvStore = struct {
         if (S == 0) return true;
         const ly = &self.layers[layer_idx];
         const hd: usize = self.geom.head_dim;
-        const dummy = ly.b_slot_table;
+        const row_stride_bytes: usize = @as(usize, n_heads) * hd * @sizeOf(u16);
         const want_mode_b = (self.mode == .tiered_nvme and ly.cold_block_count > 0 and n_blocks > 0 and cb_p != null and queue != null);
         if (want_mode_b and !scratch.ensureModeBScratch(self.dev)) return false;
+
+        // If every cold block fits directly in free slots (e.g. post-L2 partial hydrate),
+        // materialize them once with zero evictions so dense SDPA drops zero blocks.
+        if (want_mode_b and ly.cold_block_count > 0 and ly.cold_block_count <= ly.free_slots.items.len) {
+            var cold_buf: [512]u32 = undefined;
+            var nc: usize = 0;
+            for (0..n_blocks) |bi| {
+                if (ly.records[bi].slot == COLD_SENTINEL and ly.records[bi].state == .cold) {
+                    cold_buf[nc] = @intCast(bi);
+                    nc += 1;
+                    if (nc == cold_buf.len) {
+                        _ = self.resolveColdBlocks(layer_idx, cold_buf[0..nc]) catch return false;
+                        nc = 0;
+                    }
+                }
+            }
+            if (nc > 0) _ = self.resolveColdBlocks(layer_idx, cold_buf[0..nc]) catch return false;
+        }
+
+        const mode_b_sparse = (want_mode_b and ly.cold_block_count > 0 and self.geom.index_kind == .hadamard_dc_box);
+        const local_start: u32 = if (n_blocks > self.local_blocks) n_blocks - self.local_blocks else 0;
 
         var s0: u32 = 0;
         while (s0 < S) {
             const ts: u32 = @min(PagedKvScratch.SDPA_TILE_S, S - s0);
-            const q_off = q_rot_base_off + @as(usize, s0) * @as(usize, n_heads) * hd * @sizeOf(u16);
-            const o_off = out_base_off + @as(usize, s0) * @as(usize, n_heads) * hd * @sizeOf(u16);
+            const q_off = q_rot_base_off + @as(usize, s0) * row_stride_bytes;
+            const o_off = out_base_off + @as(usize, s0) * row_stride_bytes;
             const tile_tail_len = if (is_tree) tail_len else (tail_len + s0);
 
-            var use_sparse = false;
-            var btopk: u32 = 0;
-            if (want_mode_b and self.geom.index_kind == .hadamard_dc_box) {
+            if (mode_b_sparse) {
                 const evictable = self.evictableHotSlots(layer_idx);
-                const max_k: u32 = @intCast(@min(@as(usize, 256), evictable + self.sink_blocks + self.local_blocks));
-                if (max_k > 0 and n_blocks > max_k) {
-                    use_sparse = true;
-                    btopk = max_k;
-                    // Run DC-Box selection on a serial encoder, commit+wait, and resolve cold misses.
+                const max_fetch = @min(@as(usize, 512), evictable);
+                if (max_fetch > 0) {
+                    // Collect already-hot sink + local blocks (cost 0 evictions) so they are
+                    // ALWAYS attended to unconditionally alongside up to `max_middle` middle blocks.
+                    var pinned_list: [64]u32 = undefined;
+                    var n_pinned: usize = 0;
+                    for (0..n_blocks) |bi| {
+                        if ((bi < self.sink_blocks or bi >= local_start) and ly.records[bi].slot != COLD_SENTINEL) {
+                            if (n_pinned < pinned_list.len) {
+                                pinned_list[n_pinned] = @intCast(bi);
+                                n_pinned += 1;
+                            }
+                        }
+                    }
+                    const max_middle = @min(max_fetch, @as(usize, 256) -| n_pinned);
+                    // During multi-row prefill, pick half the middle budget per row so adjacent
+                    // query rows pack multiple rows per sub-batch (avoiding 1-row CB sync thrash).
+                    const pick_middle = if (!is_tree and ts > 1) @min(max_middle, @max(@as(usize, 8), max_middle / 2)) else max_middle;
+                    const btopk: u32 = @intCast(@min(@as(usize, 256), @min(pick_middle + n_pinned, @as(usize, n_blocks))));
                     const cb_ptr = cb_p.?;
                     mtl.dmlx_mtl_enc_end(enc_p.*);
                     shim.release(enc_p);
@@ -1961,7 +2245,7 @@ pub const PagedKvStore = struct {
                         const sp1 = DmlxKvDcScoreParams{ .S = ts, .n_heads = n_heads, .n_kv_heads = self.geom.n_kv_heads, .n_eval = n_sup, .use_cand = 0, .block_cap = n_sup, .attn_scale = attn_scale };
                         encodeSerialStage(cb_ptr.*.?, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 }) catch return false;
                         encodeSerialStage(cb_ptr.*.?, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
-                        encodeSerialStage(cb_ptr.*.?, psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [3]u32{ m_sup, n_blocks, n_sup } }, .{ (n_cand + 255) / 256, 1, 1 }, .{ 256, 1, 1 }) catch return false;
+                        encodeSerialStage(cb_ptr.*.?, psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, ts } }, .{ (n_cand + 255) / 256, ts, 1 }, .{ 256, 1, 1 }) catch return false;
                         const sp2 = DmlxKvDcScoreParams{ .S = ts, .n_heads = n_heads, .n_kv_heads = self.geom.n_kv_heads, .n_eval = n_cand, .use_cand = 1, .block_cap = n_blocks, .attn_scale = attn_scale };
                         encodeSerialStage(cb_ptr.*.?, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, 1, 1 }, .{ 256, 1, 1 }) catch return false;
                         encodeSerialStage(cb_ptr.*.?, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
@@ -1971,84 +2255,207 @@ pub const PagedKvStore = struct {
                     mtl.dmlx_mtl_cmdbuf_wait(cb_ptr.*);
                     shim.release(cb_ptr);
 
+                    // Pack rows [r0..r1) whose deduplicated non-pinned blocks fit in `max_middle`
+                    // so every attended block (all pinned sink/local + top middle blocks) is 100%
+                    // resident in HotPool before SDPA runs.
+                    const ScoredBlk = struct {
+                        blk: u32,
+                        score: f32,
+                        fn desc(_: void, a: @This(), b: @This()) bool {
+                            return a.score > b.score;
+                        }
+                    };
                     const tb_ptr = vc.bufConstPtr(i32, scratch.b_dc_top_blocks);
-                    const local_start: u32 = if (n_blocks > self.local_blocks) n_blocks - self.local_blocks else 0;
-                    var req: [512]u32 = undefined;
-                    const max_fetch = @min(req.len, evictable);
-                    var n_req: usize = 0;
-                    var any_cold = false;
-                    var row_i: usize = 0;
-                    while (row_i < ts and n_req < max_fetch) : (row_i += 1) {
-                        const base = row_i * @as(usize, btopk);
-                        for (0..btopk) |bi| {
-                            const bv = tb_ptr[base + bi];
-                            if (bv < 0) continue;
-                            const pblk: u32 = @intCast(bv);
-                            if (pblk >= n_blocks or pblk < self.sink_blocks or pblk >= local_start) continue;
-                            var dup = false;
-                            for (req[0..n_req]) |prev| {
-                                if (prev == pblk) {
-                                    dup = true;
-                                    break;
+                    // Second half of `b_dc_top_blocks` (`SDPA_TILE_S * 512` ints total) holds the
+                    // rewritten guaranteed-resident `[pinned..., middle...]` indices without aliasing
+                    // the raw GPU topk output in the first half (`<= SDPA_TILE_S * 256`).
+                    const out_tb_base: usize = @as(usize, PagedKvScratch.SDPA_TILE_S) * 256;
+                    const out_tb_ptr = vc.bufPtr(i32, scratch.b_dc_top_blocks) + out_tb_base;
+                    const has_direct_scores = (n_blocks <= 4096);
+                    const scores_ptr = vc.bufConstPtr(f32, scratch.b_dc_scores);
+                    var r0: u32 = 0;
+                    while (r0 < ts) {
+                        var req: [512]u32 = undefined;
+                        var n_req: usize = 0;
+                        var any_cold = false;
+                        var r1: u32 = r0;
+                        if (is_tree) {
+                            var cands: [512]ScoredBlk = undefined;
+                            var n_cands: usize = 0;
+                            while (r1 < ts) : (r1 += 1) {
+                                const base = @as(usize, r1) * @as(usize, btopk);
+                                const sbase = @as(usize, r1) * @as(usize, n_blocks);
+                                for (0..btopk) |bi| {
+                                    const bv = tb_ptr[base + bi];
+                                    if (bv < 0) continue;
+                                    const pblk: u32 = @intCast(bv);
+                                    if (pblk >= n_blocks) continue;
+                                    if ((pblk < self.sink_blocks or pblk >= local_start) and ly.records[pblk].slot != COLD_SENTINEL) continue;
+                                    const sc_val: f32 = if (has_direct_scores) scores_ptr[sbase + pblk] else (if (r1 == 0) 2.0 else 1.0);
+                                    var found = false;
+                                    for (cands[0..n_cands]) |*c| {
+                                        if (c.blk == pblk) {
+                                            c.score = if (has_direct_scores) @max(c.score, sc_val) else (c.score + sc_val);
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!found and n_cands < cands.len) {
+                                        cands[n_cands] = .{ .blk = pblk, .score = sc_val };
+                                        n_cands += 1;
+                                    }
                                 }
                             }
-                            if (dup) continue;
-                            if (ly.records[pblk].slot == COLD_SENTINEL) any_cold = true;
-                            req[n_req] = pblk;
-                            n_req += 1;
-                            if (n_req == max_fetch) break;
+                            if (n_cands > max_middle) {
+                                std.mem.sort(ScoredBlk, cands[0..n_cands], {}, ScoredBlk.desc);
+                            }
+                            const take = @min(n_cands, max_middle);
+                            for (0..take) |ci| {
+                                const pb = cands[ci].blk;
+                                req[ci] = pb;
+                                if (ly.records[pb].slot == COLD_SENTINEL) any_cold = true;
+                            }
+                            n_req = take;
+                        } else {
+                            while (r1 < ts) {
+                                const base = @as(usize, r1) * @as(usize, btopk);
+                                const sbase = @as(usize, r1) * @as(usize, n_blocks);
+                                var row_new: [256]ScoredBlk = undefined;
+                                var n_new: usize = 0;
+                                for (0..btopk) |bi| {
+                                    const bv = tb_ptr[base + bi];
+                                    if (bv < 0) continue;
+                                    const pblk: u32 = @intCast(bv);
+                                    if (pblk >= n_blocks) continue;
+                                    if ((pblk < self.sink_blocks or pblk >= local_start) and ly.records[pblk].slot != COLD_SENTINEL) continue;
+                                    var dup = false;
+                                    for (req[0..n_req]) |prev| {
+                                        if (prev == pblk) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!dup) {
+                                        for (row_new[0..n_new]) |prev| {
+                                            if (prev.blk == pblk) {
+                                                dup = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (dup) continue;
+                                    if (n_new < row_new.len) {
+                                        row_new[n_new] = .{
+                                            .blk = pblk,
+                                            .score = if (has_direct_scores) scores_ptr[sbase + pblk] else 0.0,
+                                        };
+                                        n_new += 1;
+                                    }
+                                }
+                                if (r1 > r0 and n_req + n_new > max_middle) break;
+                                const cap_left = max_middle - n_req;
+                                if (n_new > cap_left and has_direct_scores) {
+                                    std.mem.sort(ScoredBlk, row_new[0..n_new], {}, ScoredBlk.desc);
+                                }
+                                const take = @min(n_new, cap_left);
+                                for (0..take) |ci| {
+                                    const pb = row_new[ci].blk;
+                                    req[n_req + ci] = pb;
+                                    if (ly.records[pb].slot == COLD_SENTINEL) any_cold = true;
+                                }
+                                n_req += take;
+                                r1 += 1;
+                            }
+                        }
+                        if (any_cold and n_req > 0) {
+                            _ = self.resolveColdBlocks(layer_idx, req[0..n_req]) catch return false;
+                        }
+                        if (n_req > 0 and r0 == 0) {
+                            ly.active_blocks.clearRetainingCapacity();
+                            ly.active_blocks.appendSlice(self.allocator, req[0..n_req]) catch |err| {
+                                std.log.warn("[paged_kv] record active_blocks failed: {}", .{err});
+                            };
+                        }
+                        const sub_s = r1 - r0;
+                        const final_k: u32 = @intCast(n_pinned + n_req);
+                        for (0..sub_s) |sr| {
+                            const dst = out_tb_ptr + sr * @as(usize, final_k);
+                            for (0..n_pinned) |pi| dst[pi] = @intCast(pinned_list[pi]);
+                            for (0..n_req) |ri| dst[n_pinned + ri] = @intCast(req[ri]);
+                        }
+                        cb_ptr.* = mtl.dmlx_mtl_cmdbuf_create(queue.?, 0) orelse return false;
+                        enc_p.* = mtl.dmlx_mtl_enc_compute(cb_ptr.*, enc_concurrent) orelse return false;
+                        ec.reset();
+                        self.encodeSdpaSubTile(
+                            enc_p.*.?,
+                            ec,
+                            psos,
+                            scratch,
+                            ly,
+                            q_rot,
+                            q_off + @as(usize, r0) * row_stride_bytes,
+                            tail_k_rot,
+                            tail_k_off,
+                            tail_v_rot,
+                            tail_v_off,
+                            row_parent,
+                            out_buf,
+                            o_off + @as(usize, r0) * row_stride_bytes,
+                            gated_out,
+                            s0 + r0,
+                            sub_s,
+                            n_heads,
+                            n_blocks,
+                            true,
+                            final_k,
+                            out_tb_base * @sizeOf(i32),
+                            if (is_tree) tail_len else (tile_tail_len + r0),
+                            tail_cap,
+                            is_tree,
+                            attn_scale,
+                        );
+                        r0 = r1;
+                        if (r0 < ts) {
+                            mtl.dmlx_mtl_enc_end(enc_p.*);
+                            shim.release(enc_p);
+                            mtl.dmlx_mtl_cmdbuf_commit(cb_ptr.*);
+                            mtl.dmlx_mtl_cmdbuf_wait(cb_ptr.*);
+                            shim.release(cb_ptr);
                         }
                     }
-                    if (any_cold and n_req > 0) {
-                        _ = self.resolveColdBlocks(layer_idx, req[0..n_req]) catch return false;
-                    }
-                    cb_ptr.* = mtl.dmlx_mtl_cmdbuf_create(queue.?, 0) orelse return false;
-                    enc_p.* = mtl.dmlx_mtl_enc_compute(cb_ptr.*, enc_concurrent) orelse return false;
-                    ec.reset();
+                    s0 += ts;
+                    continue;
                 }
             }
 
-            const enc = enc_p.*.?;
-            ly.bindChunkResources(enc, false);
-            const ce = vc.CmdEncoder.init(enc, ec);
-            const sdp = DmlxKvPagedSdpaParams{
-                .S = ts,
-                .n_heads = n_heads,
-                .n_kv_heads = self.geom.n_kv_heads,
-                .n_blocks = n_blocks,
-                .block_topk = if (use_sparse) btopk else 0,
-                .slot_bytes = @intCast(self.geom.blockDataBytes()),
-                .v_byte_off = @intCast(self.geom.vByteOffset()),
-                .has_v = if (self.geom.hasV()) 1 else 0,
-                .tail_len = tile_tail_len,
-                .tail_cap = if (tail_k_rot != null) tail_cap else 0,
-                .is_sparse = if (use_sparse) 1 else 0,
-                .is_tree = if (is_tree) 1 else 0,
-                .attn_scale = attn_scale,
-            };
-            ce.runTgB(
-                psos.p_sdpa_split,
-                .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, if (use_sparse) scratch.b_dc_top_blocks else dummy, vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
-                .{ n_heads, ts, 8 },
-                .{ 32, 1, 1 },
+            self.encodeSdpaSubTile(
+                enc_p.*.?,
+                ec,
+                psos,
+                scratch,
+                ly,
+                q_rot,
+                q_off,
+                tail_k_rot,
+                tail_k_off,
+                tail_v_rot,
+                tail_v_off,
+                row_parent,
+                out_buf,
+                o_off,
+                gated_out,
+                s0,
+                ts,
+                n_heads,
+                n_blocks,
+                false,
+                0,
+                0,
+                tile_tail_len,
+                tail_cap,
+                is_tree,
+                attn_scale,
             );
-            if (gated_out) |go| {
-                const g_off = go.gate_base_off + @as(usize, s0) * @as(usize, go.gate_row_stride) * @sizeOf(u16);
-                const mprm = [5]u32{ n_heads, ts, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset };
-                ce.runTgB(
-                    psos.p_sdpa_merge_gated_f16,
-                    .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), vc.bo(go.gate_buf, g_off), mprm },
-                    .{ n_heads, ts, 1 },
-                    .{ psos.tgWidth(), 1, 1 },
-                );
-            } else {
-                ce.runTgB(
-                    psos.p_sdpa_merge,
-                    .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, ts },
-                    .{ n_heads, ts, 1 },
-                    .{ psos.tgWidth(), 1, 1 },
-                );
-            }
             s0 += ts;
         }
         return true;
@@ -2856,4 +3263,198 @@ test "PagedKvStore promoteFromHeadMajorSlabs and gated/ungated tiled SDPA parity
     }
     const cos = dot_ab / (@sqrt(norm_a) * @sqrt(norm_b));
     try std.testing.expect(cos > 0.999);
+
+    // Verify tail pack/unpack round-trip preserves exact tail bytes.
+    const packed_tail = try store.packTailBytes(alloc);
+    defer alloc.free(packed_tail);
+    try std.testing.expect(packed_tail.len > 0);
+    const tail_k_ptr = vc.bufPtr(u8, ly.b_tail_k.?);
+    @memset(tail_k_ptr[0 .. @as(usize, store.tailLen()) * n_kv_heads * hd * 2], 0);
+    try store.unpackTailBytes(packed_tail);
+    const packed_tail2 = try store.packTailBytes(alloc);
+    defer alloc.free(packed_tail2);
+    try std.testing.expectEqualSlices(u8, packed_tail, packed_tail2);
+}
+
+test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offset promote, and chunk reclaim" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const alloc = std.testing.allocator;
+    const n_heads: u32 = 4;
+    const n_kv_heads: u32 = 2;
+    const hd: u16 = 128;
+    const geom = KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = n_kv_heads,
+        .head_dim = hd,
+        .layout = .gqa_kv,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = 512 * 16,
+    };
+    var psos = try PagedKvPipelines.initFromDevice(dev, hd, "test_paged_modeb_fix");
+    defer psos.deinit();
+
+    // 1. Non-zero BufSlice.offset in promoteFromHeadMajorSlabs (offset = 4096 bytes).
+    {
+        var store_off = try PagedKvStore.init(alloc, dev, geom, 16 * geom.chunkBytes(), null);
+        defer store_off.deinit();
+        const pad: usize = 4096;
+        const kv_cap: u32 = 32;
+        const old_kv: u32 = 20;
+        const slab_bytes = @as(usize, n_kv_heads) * kv_cap * hd * 2;
+        const bk = shim.allocBuf(dev, pad + slab_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(bk);
+        const bv = shim.allocBuf(dev, pad + slab_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(bv);
+        @memset(vc.bufPtr(u8, bk)[0 .. pad + slab_bytes], 0);
+        @memset(vc.bufPtr(u8, bv)[0 .. pad + slab_bytes], 0);
+        // Put recognizable non-zero BF16 1.0 (0x3F80) only AFTER `pad`.
+        const k_dst: [*]u16 = @ptrCast(@alignCast(vc.bufPtr(u8, bk) + pad));
+        const v_dst: [*]u16 = @ptrCast(@alignCast(vc.bufPtr(u8, bv) + pad));
+        for (0..n_kv_heads * kv_cap * hd) |i| {
+            k_dst[i] = 0x3F80;
+            v_dst[i] = 0x3F80;
+        }
+        const ks = [_]vc.BufSlice{.{ .buf = bk, .offset = pad }};
+        const vs = [_]vc.BufSlice{.{ .buf = bv, .offset = pad }};
+        const caps = [_]u32{kv_cap};
+        try std.testing.expect(store_off.promoteFromHeadMajorSlabs(queue, &psos, &ks, &vs, &caps, old_kv, "test_promote_off"));
+        // Verify sealed block 0 has non-zero FP16 scale (if offset was dropped it read all zeros!).
+        const sc_ptr = vc.bufConstPtr(f16, store_off.layers[0].b_block_scales.?);
+        try std.testing.expect(@as(f32, @floatCast(sc_ptr[0])) > 0.001);
+
+        // Verify reclaimEmptyChunks releases chunks beyond warm floor and down to 0.
+        try store_off.prepareBlocksForSeal(1, 6 * CHUNK_SLOTS);
+        try std.testing.expect(store_off.layers[0].chunks.items.len > PagedKvStore.WARM_CHUNKS_ON_RESET);
+        store_off.reset();
+        try std.testing.expectEqual(PagedKvStore.WARM_CHUNKS_ON_RESET, store_off.layers[0].chunks.items.len);
+        const freed0 = store_off.reclaimEmptyChunks(0);
+        try std.testing.expectEqual(PagedKvStore.WARM_CHUNKS_ON_RESET * geom.chunkBytes(), freed0);
+        try std.testing.expectEqual(@as(usize, 0), store_off.layers[0].chunks.items.len);
+        try std.testing.expectEqual(@as(usize, 0), store_off.totalHotBytes());
+    }
+
+    // 2. Mode B multi-row (S = 4) encodePagedSdpaTiled while `prepareBlocksForSeal` has pinned slots
+    //    AND `n_blocks <= 256` (previously hit bugs 2a, 2b, and 2c).
+    const store = try PagedKvStore.init(alloc, dev, geom, geom.chunkBytes(), null);
+    defer store.deinit();
+    store.sink_blocks = 4;
+    store.local_blocks = 16;
+
+    var scratch: PagedKvStore.PagedKvScratch = .{};
+    defer scratch.deinit();
+    try std.testing.expect(scratch.ensureReady(dev, n_heads, n_kv_heads, hd, 80));
+
+    // Seal 72 blocks into a 64-slot (1-chunk) budget so 8 middle blocks are cold on NVMe.
+    const chunk_toks: u32 = 16 * 16; // 16 blocks per batch
+    const src_bytes = @as(usize, chunk_toks) * n_kv_heads * hd * 2;
+    const b_k_src = shim.allocBuf(dev, src_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k_src);
+    const b_v_src = shim.allocBuf(dev, src_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v_src);
+    const kp = vc.bufPtr(u16, b_k_src);
+    const vp = vc.bufPtr(u16, b_v_src);
+    var prng = std.Random.DefaultPrng.init(0xB00B_1234);
+    const rand = prng.random();
+    const toBf16 = struct {
+        fn f(x: f32) u16 {
+            return @truncate(@as(u32, @bitCast(x)) >> 16);
+        }
+    }.f;
+    for (0..chunk_toks * n_kv_heads * hd) |i| {
+        kp[i] = toBf16((rand.float(f32) - 0.5) * 1.0);
+        vp[i] = toBf16((rand.float(f32) - 0.5) * 1.0);
+    }
+
+    const batches = [_]u32{ 32, 32, 8 };
+    var b_cur: u32 = 0;
+    for (batches) |nb_step| {
+        var rem = nb_step;
+        while (rem > 0) {
+            const step = @min(rem, @as(u32, 16));
+            try store.prepareBlocksForSeal(b_cur, step);
+            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.OutOfMemory;
+            defer mtl.dmlx_mtl_release(cb);
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.OutOfMemory;
+            var ec = shim.EncoderCache{};
+            store.encodeSealLayer(enc, &ec, &psos, 0, b_k_src, b_v_src, b_cur, step, true, false, chunk_toks, 0);
+            mtl.dmlx_mtl_enc_end(enc);
+            mtl.dmlx_mtl_release(enc);
+            try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "modeb_seal"));
+            try store.notifyBlocksSealed(b_cur, step);
+            if (store.nvme) |nv| nv.drainWrites();
+            b_cur += step;
+            rem -= step;
+        }
+    }
+    try std.testing.expectEqual(TierMode.tiered_nvme, store.mode);
+    try std.testing.expect(store.hasColdBlocks());
+
+    // Reserve 20 more uncommitted blocks (simulating prefill chunk calling prepareBlocksForSeal
+    // before encodePagedSdpaTiled): evictableHotSlots MUST reflect only remaining evictable hot slots.
+    try std.testing.expectEqual(@as(usize, 352), store.maxSafePrefillTokens());
+    try std.testing.expect(store.willEvictOnSeal(b_cur, 20));
+    try store.prepareBlocksForSeal(b_cur, 20);
+    try std.testing.expectEqual(@as(usize, 24), store.evictableHotSlots(0)); // 64 - 4 sink - 16 local - 20 pinned
+
+    const S: u32 = 4;
+    const q_bytes = @as(usize, S) * n_heads * hd * 2;
+    const b_q = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_out = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out);
+    for (0..S * n_heads * hd) |i| vc.bufPtr(u16, b_q)[i] = toBf16((rand.float(f32) - 0.5) * 1.0);
+
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.OutOfMemory;
+    defer shim.release(&cb);
+    var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.OutOfMemory;
+    var ec = shim.EncoderCache{};
+    const ok = store.encodePagedSdpaTiled(
+        &enc,
+        &cb,
+        queue,
+        &ec,
+        &psos,
+        &scratch,
+        0,
+        b_q,
+        0,
+        null,
+        0,
+        null,
+        0,
+        null,
+        b_out,
+        0,
+        null,
+        S,
+        n_heads,
+        store.sealed_blocks,
+        0,
+        0,
+        false,
+        1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+        0,
+    );
+    if (enc) |e| {
+        mtl.dmlx_mtl_enc_end(e);
+        mtl.dmlx_mtl_release(e);
+        enc = null;
+    }
+    try std.testing.expect(ok);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "modeb_sdpa_multirow"));
+    // Verify outputs are finite non-zero BF16 across all 4 rows.
+    const out_u16 = vc.bufConstPtr(u16, b_out);
+    for (0..S) |s| {
+        var row_energy: f32 = 0;
+        for (0..n_heads * hd) |j| {
+            const v: f32 = @bitCast(@as(u32, out_u16[s * n_heads * hd + j]) << 16);
+            try std.testing.expect(std.math.isFinite(v));
+            row_energy += @abs(v);
+        }
+        try std.testing.expect(row_energy > 0.01);
+    }
 }

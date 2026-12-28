@@ -186,7 +186,8 @@ pub fn parseRecipeFromConfigJson(
             store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.router.per_expert_scale", .{weight_prefix})));
     const has_shared_gate = num_experts > 0 and
         store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.shared_expert_gate.weight", .{weight_prefix}));
-    const sliding_window = jh.getInt(usize, obj, "sliding_window", 0);
+    const use_sliding_window = jh.getBool(obj, "use_sliding_window", true);
+    const sliding_window: usize = if (use_sliding_window) jh.getInt(usize, obj, "sliding_window", 0) else 0;
     const sliding_pattern = jh.getInt(usize, obj, "sliding_window_pattern", 0);
     const query_pre_attn_scalar = jh.getFloat(f32, obj, "query_pre_attn_scalar", 0.0);
     const attn_scale: f32 = if (query_pre_attn_scalar > 0.0)
@@ -680,4 +681,24 @@ test "generic adapter loads Qwen3MoeForCausalLM safetensors (per-expert 2D) and 
     try std.testing.expectEqualSlices(u32, &.{31}, vt_gm.lifecycle.?.effectiveStopTokens());
     const t_gm = try vt_gm.native_decode.?.forward(vt_gm.ptr, &.{ 1, 2, 3, 4 }, null);
     try std.testing.expect(t_gm < V);
+
+    // 3. `use_sliding_window: false` with `sliding_window > max_seq_len` (standard Qwen2/Qwen3 config)
+    //    must disable sliding window instead of failing `kv_cap < sliding_window` in MMA attention.
+    const sw_off_cfg =
+        \\{"architectures":["Qwen3MoeForCausalLM"],"model_type":"qwen3_moe","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":64,"norm_topk_prob":true,"vocab_size":32,"max_position_embeddings":128,"use_sliding_window":false,"sliding_window":32768,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true,"eos_token_id":[31]}
+    ;
+    var vt_sw_off = try load(alloc, sw_off_cfg, st_path, std.testing.io);
+    defer vt_sw_off.deinit(vt_sw_off.ptr, alloc);
+    const t_sw_off = try vt_sw_off.native_decode.?.forward(vt_sw_off.ptr, &.{ 1, 2, 3, 4 }, null);
+    try std.testing.expect(t_sw_off < V);
+
+    // 4. `use_sliding_window: true` with `sliding_window >= max_seq_len` must degrade cleanly
+    //    to full attention without `error.MetalAttnFailed`.
+    const sw_big_cfg =
+        \\{"architectures":["Qwen3MoeForCausalLM"],"model_type":"qwen3_moe","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":64,"norm_topk_prob":true,"vocab_size":32,"max_position_embeddings":128,"use_sliding_window":true,"sliding_window":32768,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true,"eos_token_id":[31]}
+    ;
+    var vt_sw_big = try load(alloc, sw_big_cfg, st_path, std.testing.io);
+    defer vt_sw_big.deinit(vt_sw_big.ptr, alloc);
+    const t_sw_big = try vt_sw_big.native_decode.?.forward(vt_sw_big.ptr, &.{ 1, 2, 3, 4 }, null);
+    try std.testing.expect(t_sw_big < V);
 }

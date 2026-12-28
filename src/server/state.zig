@@ -26,18 +26,49 @@ const ServerConfig = config_mod.ServerConfig;
 // Model state (loaded via ModelRegistry at startup)
 // ------------------------------------------------------------------
 
-/// Extract max_position_embeddings from config.json text (first occurrence;
-/// top-level for most models, nested under text_config for qwen3_5). 0 when
-/// absent.
-fn parseMaxPositionEmbeddings(config_content: []const u8) usize {
-    const key = "\"max_position_embeddings\":";
-    const idx = std.mem.indexOf(u8, config_content, key) orelse return 0;
-    var rest = config_content[idx + key.len ..];
-    rest = std.mem.trimStart(u8, rest, " \t");
-    var end: usize = 0;
-    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
-    if (end == 0) return 0;
-    return std.fmt.parseInt(usize, rest[0..end], 10) catch 0;
+fn readPositiveJsonInt(obj: std.json.ObjectMap, key: []const u8) usize {
+    const val = obj.get(key) orelse return 0;
+    return switch (val) {
+        .integer => |n| if (n > 0) std.math.cast(usize, n) orelse 0 else 0,
+        else => 0,
+    };
+}
+
+fn readContextLenFromObj(obj: std.json.ObjectMap) usize {
+    const mpe = readPositiveJsonInt(obj, "max_position_embeddings");
+    if (mpe > 0) return mpe;
+    return readPositiveJsonInt(obj, "model_max_length");
+}
+
+/// Extract text model context length from config.json, preferring nested text
+/// sub-configs (`thinker_config.text_config`, `text_config`, `llm_config`) over
+/// top-level fields so earlier `vision_config`/`audio_config` blocks never shadow it.
+fn parseMaxPositionEmbeddings(allocator: std.mem.Allocator, config_content: []const u8) usize {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_content, .{}) catch return 0;
+    defer parsed.deinit();
+    if (parsed.value != .object) return 0;
+    const root_obj = parsed.value.object;
+    if (root_obj.get("thinker_config")) |tc| {
+        if (tc == .object) {
+            if (tc.object.get("text_config")) |ttc| {
+                if (ttc == .object) {
+                    const n = readContextLenFromObj(ttc.object);
+                    if (n > 0) return n;
+                }
+            }
+            const n = readContextLenFromObj(tc.object);
+            if (n > 0) return n;
+        }
+    }
+    for ([_][]const u8{ "text_config", "llm_config" }) |sub_key| {
+        if (root_obj.get(sub_key)) |sub| {
+            if (sub == .object) {
+                const n = readContextLenFromObj(sub.object);
+                if (n > 0) return n;
+            }
+        }
+    }
+    return readContextLenFromObj(root_obj);
 }
 
 fn parseEosTokenIds(allocator: std.mem.Allocator, config_content: []const u8) ![]const u32 {
@@ -65,6 +96,24 @@ test "parseEosTokenIds reads integer and array forms" {
     const many = try parseEosTokenIds(allocator, "{\"eos_token_id\":[3,7]}");
     defer allocator.free(many);
     try std.testing.expectEqualSlices(u32, &.{ 3, 7 }, many);
+}
+
+test "parseMaxPositionEmbeddings ignores earlier vision_config and handles nested text_config" {
+    const alloc = std.testing.allocator;
+    const multimodal =
+        \\{"vision_config":{"max_position_embeddings":4096},"text_config":{"max_position_embeddings":262144}}
+    ;
+    try std.testing.expectEqual(@as(usize, 262144), parseMaxPositionEmbeddings(alloc, multimodal));
+
+    const omni =
+        \\{"audio_config":{"max_position_embeddings":1500},"thinker_config":{"text_config":{"max_position_embeddings":65536}}}
+    ;
+    try std.testing.expectEqual(@as(usize, 65536), parseMaxPositionEmbeddings(alloc, omni));
+
+    const model_max =
+        \\{"text_config": {"model_max_length" : 131072}}
+    ;
+    try std.testing.expectEqual(@as(usize, 131072), parseMaxPositionEmbeddings(alloc, model_max));
 }
 
 pub const ServerState = struct {
@@ -109,12 +158,21 @@ pub const ServerState = struct {
     }
 
     /// Re-check memory pressure before rejecting a request with 503.
-    /// After a large prefill (16K-32K), MLX can transiently hold >10 GB in its
-    /// buffer pool until cleared; flushing the pool and re-sampling immediately
-    /// prevents false-positive 503s between back-to-back agent turns.
+    /// When no active requests are in flight, reclaims idle PagedKvStore chunks and
+    /// L1 host prefix caches first so post-long-context memory drops immediately.
     pub fn reclaimAndCheckPressure(self: *ServerState) memory_mod.PressureLevel {
         const cached = self.systemPressureLevel();
         if (cached != .critical) return cached;
+        if (self.active_requests.load(.acquire) == 0) {
+            if (self.vtable.lifecycle) |lc| {
+                if (lc.reclaimIdleMemory) |reclaim| {
+                    const freed = reclaim(self.vtable.ptr);
+                    if (freed > 0) {
+                        std.log.info("[memory_guard] reclaimed {d} MiB idle KV/prefix memory under critical pressure", .{freed >> 20});
+                    }
+                }
+            }
+        }
         const fresh = memory_mod.samplePressureLevel(0.92, 0.95);
         self.system_pressure.store(@intFromEnum(fresh), .release);
         if (fresh == .critical and self.active_requests.load(.acquire) == 0) {
@@ -294,7 +352,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
-    const raw_cfg_max_pos: usize = if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(config_content);
+    const raw_cfg_max_pos: usize = if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(allocator, config_content);
     const advertised_max_len: usize = if (raw_cfg_max_pos > 0) @min(raw_cfg_max_pos, effective_max_seq) else effective_max_seq;
 
     var server_state = ServerState{

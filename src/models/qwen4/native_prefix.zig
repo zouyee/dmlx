@@ -17,6 +17,7 @@ const df2_mod = @import("../common/native_dflash2.zig");
 const ds2_mod = @import("native_dspine2.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const kv_slab = @import("../common/kv_slab.zig");
+const state_slab = @import("../common/state_slab.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
@@ -198,7 +199,13 @@ pub const NativePrefixStore = struct {
             const cb = g.conv_state.nbytes();
             try w.writeLenSlice(if (g.conv_state.constPtr()) |p| @as([*]const u8, @ptrCast(p))[0..cb] else &.{});
             const sb = g.ssm_state.nbytes();
-            try w.writeLenSlice(if (g.ssm_state.constPtr()) |p| @as([*]const u8, @ptrCast(p))[0..sb] else &.{});
+            if (g.ssm_state.constPtr()) |p| {
+                const sq8 = try state_slab.quantizeBf16RowsToInt8(self.allocator, @as([*]const u8, @ptrCast(p))[0..sb], 128);
+                defer self.allocator.free(sq8);
+                try w.writeLenSlice(sq8);
+            } else {
+                try w.writeLenSlice(&.{});
+            }
         }
 
         const n_full = states.full.len;
@@ -297,11 +304,11 @@ pub const NativePrefixStore = struct {
         if (!qwen4_nv.qwen4_native_engage_paged_kv(eng, 0, null)) return null;
         const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return null;
         if (!try pkv.restoreFromLoadedMeta(l2, m.key_hash, &loaded, true)) {
-            pkv.reset();
+            qwen4_nv.qwen4_native_paged_kv_reset(eng);
             return null;
         }
         errdefer {
-            pkv.reset();
+            qwen4_nv.qwen4_native_paged_kv_reset(eng);
             states.resetAsync() catch |err| {
                 std.log.warn("[qwen4_native] L2 rollback state reset failed: {}", .{err});
             };
@@ -352,8 +359,13 @@ pub const NativePrefixStore = struct {
             } else if (gc.len != 0) return error.CorruptL2Prefix;
             const gs = try r.readLenSlice();
             if (states.gdn[gi].ssm_state.ptr()) |p| {
-                if (gs.len != states.gdn[gi].ssm_state.nbytes()) return error.CorruptL2Prefix;
-                @memcpy(@as([*]u8, @ptrCast(p))[0..gs.len], gs);
+                const dst = @as([*]u8, @ptrCast(p))[0..states.gdn[gi].ssm_state.nbytes()];
+                if (state_slab.isSq8Encoded(gs)) {
+                    state_slab.dequantizeInt8ToBf16(gs, dst) catch return error.CorruptL2Prefix;
+                } else {
+                    if (gs.len != dst.len) return error.CorruptL2Prefix;
+                    @memcpy(dst, gs);
+                }
             } else if (gs.len != 0) return error.CorruptL2Prefix;
         }
 
@@ -550,7 +562,7 @@ pub const NativePrefixStore = struct {
         snap.qsa_n_complete = qsa_n_complete.*;
 
         snap.conv_slab = try states.conv_slab.copyToHost(self.allocator);
-        snap.ssm_slab = try states.ssm_slab.copyToHost(self.allocator);
+        snap.ssm_slab = try states.ssm_slab.copyToHostInt8(self.allocator, 128);
 
         const n_full = states.full.len;
         snap.full_k = try self.allocator.alloc([]u8, n_full);
@@ -620,7 +632,7 @@ pub const NativePrefixStore = struct {
 
         states.ple.history = snap.ple_history;
         try states.conv_slab.restoreFromHost(snap.conv_slab);
-        try states.ssm_slab.restoreFromHost(snap.ssm_slab);
+        try states.ssm_slab.restoreFromHostAuto(snap.ssm_slab);
 
         for (0..states.full.len) |fi| {
             const fs = &states.full[fi];

@@ -995,7 +995,10 @@ pub const Inkling2NativeRunner = struct {
     pub fn configureKvQuant(self: *Inkling2NativeRunner, bits: u8) void {
         self.clearPendingPrefixSave();
         ink2_nv.inkling2_native_sync(self.eng);
-        const want_q8 = (bits == 8);
+        if (bits == 4) {
+            std.log.warn("[inkling2_native] --kv-quant q4 is not supported for Inkling-2-Mini global visits; clamping to 8-bit affine KV", .{});
+        }
+        const want_q8 = (bits > 0 and bits <= 8);
         if (want_q8 != self.use_q8) {
             self.prefix_slots.evictAll(self.allocator);
         }
@@ -1014,6 +1017,11 @@ pub const Inkling2NativeRunner = struct {
                 }
             }
         }
+    }
+
+    fn effectivePrefillChunk(self: *const Inkling2NativeRunner) usize {
+        const ring_cap = @as(usize, self.cfg.sliding_window_size) + LOCAL_RING_SLACK;
+        return @min(runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens, ring_cap);
     }
 
     pub fn forwardTokens(self: *Inkling2NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
@@ -1377,7 +1385,7 @@ pub const Inkling2NativeRunner = struct {
 
         var vis_off: usize = 0;
         var last_logits: ?[*]const f32 = null;
-        const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
+        const prefill_chunk = self.effectivePrefillChunk();
         if (rem_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < tokens.len) {
             const stop_at = if (sys_checkpoint > 0 and pos_off < sys_checkpoint) sys_checkpoint else tokens.len;
@@ -1717,7 +1725,7 @@ pub const Inkling2NativeRunner = struct {
 
         for (&es.visits) |*v| try v.ensureCap(&self.rt, @intCast(tokens.len - pos_off));
         var last_logits: ?[*]const f32 = null;
-        const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
+        const prefill_chunk = self.effectivePrefillChunk();
         if (tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < tokens.len) {
             const chunk_len = @min(prefill_chunk, tokens.len - pos_off);
@@ -1785,7 +1793,7 @@ pub const Inkling2NativeRunner = struct {
             for (visits) |*v| try v.ensureCap(&self.rt, @intCast(full_prompt.len - cur_off));
         }
 
-        const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
+        const prefill_chunk = self.effectivePrefillChunk();
         const chunk_cap = @min(@max(max_chunk_tokens, 1), prefill_chunk);
         const chunk_len = @min(chunk_cap, full_prompt.len - cur_off);
         const is_last = (cur_off + chunk_len == full_prompt.len);

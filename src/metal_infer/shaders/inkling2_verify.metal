@@ -3336,21 +3336,23 @@ kernel void ink2_pf_commit_kv(
     device bfloat16_t* v_slab      [[buffer(1)]],
     const device bfloat16_t* tk    [[buffer(2)]],
     const device bfloat16_t* tv    [[buffer(3)]],
-    constant uint* params          [[buffer(4)]], // [HD, S, cap, old_len, is_ring]
+    constant uint* params          [[buffer(4)]], // [HD, S_src, cap, old_len, is_ring, src_start, count]
     uint3 gid                      [[thread_position_in_grid]]
 ) {
     const uint HD = params[0];
-    const uint S = params[1];
+    const uint S_src = params[1];
     const uint cap = params[2];
     const uint old_len = params[3];
     const uint is_ring = params[4];
+    const uint src_start = params[5];
+    const uint count = params[6];
     const uint d = gid.x;
     const uint h = gid.y;
     const uint i = gid.z;
-    if (d >= HD || i >= S) return;
+    if (d >= HD || i >= count) return;
     const uint dst_row = is_ring ? ((old_len + i) % cap) : (old_len + i);
     const ulong dst_off = (ulong(h) * ulong(cap) + ulong(dst_row)) * ulong(HD) + d;
-    const ulong src_off = (ulong(h) * ulong(S) + ulong(i)) * ulong(HD) + d;
+    const ulong src_off = (ulong(h) * ulong(S_src) + ulong(src_start + i)) * ulong(HD) + d;
     k_slab[dst_off] = tk[src_off];
     v_slab[dst_off] = tv[src_off];
 }

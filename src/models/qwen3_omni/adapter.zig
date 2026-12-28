@@ -240,7 +240,7 @@ pub fn load(
             .head_dim = runner.cfg.thinker.head_dim,
             .vocab_size = runner.cfg.thinker.vocab_size,
             .hidden_size = runner.cfg.thinker.hidden_size,
-            .max_position_embeddings = runner.cfg.thinker.max_position_embeddings,
+            .max_position_embeddings = @min(runner.cfg.thinker.max_position_embeddings, 262_144),
         },
     );
 }

@@ -111,10 +111,11 @@ pub const GenericNativeRunner = struct {
 
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
+        const spec_cap = @min(@min(out_tokens.len, 16), @max(self.engine.plan.max_sliding_chunk, @as(usize, 1)));
         const n_draft = self.spec.queryWideBypass(
             &draft_toks,
             &draft_pars,
-            @min(out_tokens.len, 16),
+            spec_cap,
             spec_mod.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
             spec_mod.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
             spec_mod.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
