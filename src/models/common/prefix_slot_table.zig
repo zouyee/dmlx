@@ -50,13 +50,42 @@ pub fn PrefixCache(comptime Slot: type, comptime max_slots: usize) type {
         lru_tick: u64 = 0,
         total_bytes: usize = 0,
         max_bytes: usize = 0,
+        max_entries: usize = max_slots,
 
         pub fn initDefault() Self {
-            return .{ .max_bytes = defaultPrefixCacheByteBudget() };
+            return .{ .max_bytes = defaultPrefixCacheByteBudget(), .max_entries = max_slots };
         }
 
         pub fn initWithBudget(max_bytes: usize) Self {
-            return .{ .max_bytes = max_bytes };
+            return .{ .max_bytes = max_bytes, .max_entries = max_slots };
+        }
+
+        pub fn isDisabled(self: *const Self) bool {
+            return self.max_bytes == 0 or self.max_entries == 0;
+        }
+
+        pub fn occupiedCount(self: *const Self) usize {
+            var n: usize = 0;
+            for (&self.slots) |*slot_opt| {
+                if (slot_opt.* != null) n += 1;
+            }
+            return n;
+        }
+
+        pub fn configure(self: *Self, allocator: std.mem.Allocator, max_mb: ?usize, max_entries: ?usize) void {
+            if (max_mb) |mb| self.max_bytes = mb *| (1024 * 1024);
+            if (max_entries) |n| self.max_entries = @min(n, max_slots);
+            if (self.isDisabled()) {
+                self.evictAll(allocator);
+                return;
+            }
+            while (self.total_bytes > self.max_bytes or self.occupiedCount() > self.max_entries) {
+                const victim = self.oldestOccupiedSlot() orelse break;
+                const old = &self.slots[victim].?;
+                self.total_bytes -|= old.byteSize();
+                old.deinit(allocator);
+                self.slots[victim] = null;
+            }
         }
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
@@ -96,6 +125,7 @@ pub fn PrefixCache(comptime Slot: type, comptime max_slots: usize) type {
             ctx: anytype,
             comptime pred: fn (@TypeOf(ctx), *const Slot, bool) bool,
         ) ?usize {
+            if (self.isDisabled()) return null;
             var best_idx: ?usize = null;
             var best_len: usize = 0;
             for (&self.slots, 0..) |*slot_opt, idx| {
@@ -140,7 +170,7 @@ pub fn PrefixCache(comptime Slot: type, comptime max_slots: usize) type {
         pub fn put(self: *Self, allocator: std.mem.Allocator, entry_val: Slot) bool {
             var entry = entry_val;
             const new_bytes = entry.byteSize();
-            if (self.max_bytes == 0 or new_bytes > self.max_bytes) {
+            if (self.isDisabled() or new_bytes > self.max_bytes) {
                 entry.deinit(allocator);
                 return false;
             }
@@ -159,8 +189,8 @@ pub fn PrefixCache(comptime Slot: type, comptime max_slots: usize) type {
                 }
             }
 
-            // Evict least-recently-used entries until byte budget has room.
-            while (self.total_bytes > self.max_bytes - new_bytes) {
+            // Evict least-recently-used entries until byte budget and entry cap have room.
+            while (self.total_bytes > self.max_bytes - new_bytes or self.occupiedCount() >= self.max_entries) {
                 const victim = self.oldestOccupiedSlot() orelse break;
                 const old = &self.slots[victim].?;
                 self.total_bytes -|= old.byteSize();
@@ -473,4 +503,17 @@ test "PrefixCache: byte budget LRU eviction, allow_exact guard, and oversized re
     cache.evictAll(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), cache.total_bytes);
     try std.testing.expectEqual(@as(usize, 4), deinits);
+
+    // configure(max_mb=0) or configure(max_entries=0) disables lookups and rejects inserts.
+    cache.configure(std.testing.allocator, 1, 1);
+    try std.testing.expect(cache.put(std.testing.allocator, .{ .toks = &a, .bytes = 30, .deinit_count = &deinits }));
+    try std.testing.expect(cache.put(std.testing.allocator, .{ .toks = &c, .bytes = 30, .deinit_count = &deinits }));
+    try std.testing.expectEqual(@as(usize, 1), cache.occupiedCount());
+    try std.testing.expect(cache.hasExact(&c));
+    cache.configure(std.testing.allocator, 0, null);
+    try std.testing.expect(cache.isDisabled());
+    try std.testing.expectEqual(@as(usize, 0), cache.occupiedCount());
+    try std.testing.expect(!cache.put(std.testing.allocator, .{ .toks = &a, .bytes = 10, .deinit_count = &deinits }));
+    cache.configure(std.testing.allocator, 1, 0);
+    try std.testing.expect(cache.isDisabled());
 }

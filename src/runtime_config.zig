@@ -515,10 +515,10 @@ pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
     return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
 }
 
-/// Resolve effective native prefill chunk size for dense models.
-pub fn prefillChunkSize() PrefillChunkConfig {
-    return prefillChunkSizeForDevice(1, false);
-}
+/// Minimum prompt length before persisting a prefix KV snapshot to L2 NVMe.
+/// Avoids serializing ~30+ MiB of GDN/KV recurrent state for tiny prompts whose
+/// prefill takes only a few milliseconds.
+pub const L2_PREFIX_MIN_TOKENS: usize = 1024;
 
 /// Whether ANE heterogeneous prefill offload is enabled (default true; disable with `DMLX_ANE=0`).
 pub fn anePrefillEnabled() bool {
@@ -552,7 +552,7 @@ pub fn denseAneMinChunk(base_min: usize, has_nax: bool) usize {
 /// Empirical Apple M6 (12-core NAX, ~150 GB/s UMA) sweeps across Qwen3.8 and
 /// Gemma-4-31B confirm that maximizing 2560-aligned ANE channels avoids 4K
 /// O(T^2) attention + DRAM bus contention and eliminates long-context cliffs.
-pub fn resolveDenseAneInterAuto(inter: u32, _: bool, full_when_fits: bool) u32 {
+pub fn resolveDenseAneInterAuto(inter: u32, full_when_fits: bool) u32 {
     const ane_seg: u32 = 2560;
     const ane_cap: u32 = 20480;
     if (full_when_fits and inter <= ane_cap) return inter;
@@ -562,19 +562,28 @@ pub fn resolveDenseAneInterAuto(inter: u32, _: bool, full_when_fits: bool) u32 {
     return @min(inter, ane_cap);
 }
 
+/// Parse an explicit `DMLX_ANE_GPU_INTER` override string, returning null on invalid input
+/// so callers cleanly fall back to auto instead of silently forcing full ANE.
+pub fn parseDenseAneGpuInterOverride(raw: []const u8, inter: u32) ?u32 {
+    const ane_cap: u32 = 20480;
+    const g = std.fmt.parseInt(u32, raw, 10) catch return null;
+    if (g == 0 and inter <= ane_cap) return inter;
+    if (g >= 512 and g < inter and (g % 512) == 0 and (inter - g) <= ane_cap) return inter - g;
+    return null;
+}
+
 /// Single source of truth for dense ANE/GPU FFN intermediate-channel split.
 /// Priority: `DMLX_ANE_GPU_INTER` > `DMLX_ANE_HYBRID_SPLIT` > hardware auto policy.
-pub fn resolveDenseAneInter(inter: u32, has_nax: bool, full_when_non_nax: bool) u32 {
+pub fn resolveDenseAneInter(inter: u32, full_when_fits: bool) u32 {
     const ane_cap: u32 = 20480;
     if (envStr("DMLX_ANE_GPU_INTER")) |raw| {
-        const g = std.fmt.parseInt(u32, raw, 10) catch 0;
-        if (g == 0 and inter <= ane_cap) return inter;
-        if (g >= 512 and g < inter and (g % 512) == 0 and (inter - g) <= ane_cap) return inter - g;
+        if (parseDenseAneGpuInterOverride(raw, inter)) |ane_i| return ane_i;
+        std.log.warn("invalid DMLX_ANE_GPU_INTER='{s}' for inter={d}; falling back to auto", .{ raw, inter });
     }
     if (envFlagSet("DMLX_ANE_HYBRID_SPLIT") and inter > 2048) {
         return @min(inter - 2048, ane_cap);
     }
-    return resolveDenseAneInterAuto(inter, has_nax, full_when_non_nax);
+    return resolveDenseAneInterAuto(inter, full_when_fits);
 }
 
 pub const MetalMppPolicy = struct {
@@ -624,14 +633,18 @@ test "adaptivePrefillChunkSize scales with Mac unified RAM" {
     try std.testing.expectEqual(@as(usize, 2432), adaptivePrefillChunkSizeForMoeSingleHalf(48 * gib, 128));
 }
 
-test "NAX hardware policies balance ANE/GPU splits and thresholds across flagship models" {
-    // Both non-NAX and NAX maximize 2560-aligned ANE channels (calibrated on M6 1K/4K sweeps:
+test "Dense ANE split maximizes 2560-aligned channels and validates overrides" {
+    // Maximize 2560-aligned ANE channels (calibrated on M6 1K/4K sweeps:
     // Qwen3.8 17408/0, Gemma4 20480/1024, Muse 17920/2048) to prevent 4K DRAM/attention cliffs.
-    for ([_]bool{ false, true }) |has_nax| {
-        try std.testing.expectEqual(@as(u32, 17408), resolveDenseAneInterAuto(17408, has_nax, true));
-        try std.testing.expectEqual(@as(u32, 20480), resolveDenseAneInterAuto(21504, has_nax, false));
-        try std.testing.expectEqual(@as(u32, 17920), resolveDenseAneInterAuto(19968, has_nax, false));
-    }
+    try std.testing.expectEqual(@as(u32, 17408), resolveDenseAneInterAuto(17408, true));
+    try std.testing.expectEqual(@as(u32, 20480), resolveDenseAneInterAuto(21504, false));
+    try std.testing.expectEqual(@as(u32, 17920), resolveDenseAneInterAuto(19968, false));
+
+    // Malformed or out-of-range DMLX_ANE_GPU_INTER returns null instead of forcing full ANE.
+    try std.testing.expectEqual(@as(?u32, null), parseDenseAneGpuInterOverride("abc", 17408));
+    try std.testing.expectEqual(@as(?u32, null), parseDenseAneGpuInterOverride("100", 17408));
+    try std.testing.expectEqual(@as(?u32, 17408), parseDenseAneGpuInterOverride("0", 17408));
+    try std.testing.expectEqual(@as(?u32, 19456), parseDenseAneGpuInterOverride("2048", 21504));
 
     // Dense ANE min-chunk rises to 512 on NAX to avoid short-prompt handoff overhead.
     try std.testing.expectEqual(@as(usize, 256), denseAneMinChunk(256, false));

@@ -138,7 +138,9 @@ pub const Gemma4Config = struct {
             cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
             cfg.quant_bits = jh.getInt(u32, q, "bits", cfg.quant_bits);
             if (cfg.quant_bits != 4 or cfg.quant_group_size != 64) {
-                std.log.warn("[gemma4] unsupported quantization bits={d} group_size={d} (expected 4-bit g64 or unquantized)", .{ cfg.quant_bits, cfg.quant_group_size });
+                if (!@import("builtin").is_test) {
+                    std.log.warn("[gemma4] unsupported quantization bits={d} group_size={d} (expected 4-bit g64 or unquantized)", .{ cfg.quant_bits, cfg.quant_group_size });
+                }
                 return error.UnsupportedQuantization;
             }
         }
@@ -164,19 +166,23 @@ pub const Gemma4Config = struct {
         cfg.text.enable_moe_block = jh.getBool(tc, "enable_moe_block", jh.getBool(root, "enable_moe_block", false));
         cfg.text.num_experts = jh.getInt(usize, tc, "num_experts", jh.getInt(usize, tc, "num_routed_experts", 0));
         if (cfg.text.enable_moe_block or cfg.text.num_experts > 0) {
-            std.log.warn(
-                "[gemma4] Gemma 4 MoE variants (enable_moe_block={}, num_experts={d}, e.g. Gemma-4-26B-A4B) are not yet supported by the dense Gemma 4 runner",
-                .{ cfg.text.enable_moe_block, cfg.text.num_experts },
-            );
+            if (!@import("builtin").is_test) {
+                std.log.warn(
+                    "[gemma4] Gemma 4 MoE variants (enable_moe_block={}, num_experts={d}, e.g. Gemma-4-26B-A4B) are not yet supported by the dense Gemma 4 runner",
+                    .{ cfg.text.enable_moe_block, cfg.text.num_experts },
+                );
+            }
             return error.UnsupportedGemma4MoE;
         }
         const ple_in = jh.getInt(usize, tc, "hidden_size_per_layer_input", 0);
         const kv_shared = jh.getInt(usize, tc, "num_kv_shared_layers", 0);
         if (ple_in > 0 or kv_shared > 0) {
-            std.log.warn(
-                "[gemma4] Gemma 4 E2B/E4B variants (per_layer_input={d}, kv_shared={d}) are not supported by the dense Gemma 4 runner",
-                .{ ple_in, kv_shared },
-            );
+            if (!@import("builtin").is_test) {
+                std.log.warn(
+                    "[gemma4] Gemma 4 E2B/E4B variants (per_layer_input={d}, kv_shared={d}) are not supported by the dense Gemma 4 runner",
+                    .{ ple_in, kv_shared },
+                );
+            }
             return error.UnsupportedGemma4Variant;
         }
 

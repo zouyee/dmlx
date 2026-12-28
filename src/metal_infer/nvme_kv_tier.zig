@@ -618,6 +618,10 @@ pub const L2PrefixStore = struct {
             const mb = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1024;
             if (mb == 0) return false;
         }
+        if (std.c.getenv("DMLX_PREFIX_CACHE_ENTRIES")) |raw| {
+            const entries = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 16;
+            if (entries == 0) return false;
+        }
         return true;
     }
 

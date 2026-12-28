@@ -50,8 +50,6 @@ pub fn isLegacyIgnoredValueFlag(flag: []const u8) bool {
         std.mem.eql(u8, flag, "--smelt-strategy") or
         std.mem.eql(u8, flag, "--smelt-cache") or
         std.mem.eql(u8, flag, "--smelt-cache-mb") or
-        std.mem.eql(u8, flag, "--prefix-cache-entries") or
-        std.mem.eql(u8, flag, "--prefix-cache-mb") or
         std.mem.eql(u8, flag, "--expert-parallel");
 }
 

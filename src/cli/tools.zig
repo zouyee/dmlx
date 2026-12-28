@@ -27,6 +27,7 @@ pub const BenchmarkCommand = struct {
     output_tokens: usize = 128,
     warmup_runs: usize = 1,
     num_runs: usize = 3,
+    keep_prefix_cache: bool = false,
 };
 
 pub fn parseBenchmarkArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !BenchmarkCommand {
@@ -54,6 +55,8 @@ pub fn parseBenchmarkArgs(allocator: std.mem.Allocator, args: []const [:0]const 
         } else if (std.mem.eql(u8, flag, "--num-runs")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.num_runs = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, flag, "--keep-prefix-cache")) {
+            cmd.keep_prefix_cache = true;
         } else {
             std.log.err("unknown benchmark option: {s}", .{flag});
             return error.UnknownFlag;
@@ -85,12 +88,24 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
 
     const nd = model_vtable.native_decode orelse return error.NativeDecodeUnavailable;
 
+    // Disable both L1 RAM and L2 NVMe prefix caching by default so benchmark TTFT
+    // measures genuine cold prefill instead of cache restore.
+    if (!cmd.keep_prefix_cache) {
+        if (model_vtable.lifecycle) |lc| {
+            if (lc.configurePrefixCache) |cfg_pc| {
+                cfg_pc(model_vtable.ptr, 0, 0);
+            }
+        }
+    }
+
     const bench_config = benchmark_mod.BenchmarkConfig{
         .model_path = cmd.model_path,
         .input_tokens = cmd.input_tokens,
         .output_tokens = cmd.output_tokens,
         .warmup_runs = cmd.warmup_runs,
         .num_runs = cmd.num_runs,
+        .vocab_size = if (model_vtable.config.vocab_size > 0) model_vtable.config.vocab_size else 32000,
+        .keep_prefix_cache = cmd.keep_prefix_cache,
     };
 
     const BenchState = struct {
@@ -119,7 +134,7 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
     BenchState.s_model = model_vtable;
     BenchState.s_nd = nd;
 
-    const result = try benchmark_mod.runBenchmark(bench_config, &BenchState.generate);
+    const result = try benchmark_mod.runBenchmark(allocator, bench_config, &BenchState.generate);
     benchmark_mod.printResults(result);
 }
 

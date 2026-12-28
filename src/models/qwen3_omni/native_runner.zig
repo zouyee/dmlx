@@ -434,6 +434,13 @@ pub const Qwen3OmniNativeRunner = struct {
         self.kv_quant_bits = bits;
     }
 
+    pub fn configurePrefixCache(self: *Qwen3OmniNativeRunner, max_mb: ?usize, max_entries: ?usize) void {
+        self.prefix_slots.configure(self.allocator, max_mb, max_entries);
+        if (self.prefix_slots.isDisabled()) {
+            self.pending_prefix_save = false;
+        }
+    }
+
     const argmaxBf16 = nw.argmaxBf16;
 
     pub fn forwardTokens(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
@@ -512,7 +519,7 @@ pub const Qwen3OmniNativeRunner = struct {
         // Causal chunked prefill sharing Q4 weight loads across tokens.
         const matched_offset = tokens.len - run_tokens.len;
         const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt) {
+            if (is_new_prompt and !self.prefix_slots.isDisabled()) {
                 if (prefix_table.findChatSystemBoundary(tokens, .{
                     .start_tok = self.cfg.im_start_token_id,
                     .end_tok = self.cfg.im_end_token_id,

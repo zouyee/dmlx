@@ -21,6 +21,7 @@ const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const shim = @import("../../metal_infer/metal_shim.zig");
+const runtime_config = @import("../../runtime_config.zig");
 
 const Qwen4NativeStates = state_mod.Qwen4NativeStates;
 const Qwen4NativeDFlash2 = df2_mod.Qwen4NativeDFlash2;
@@ -142,6 +143,20 @@ pub const NativePrefixStore = struct {
         if (self.model_tag) |t| self.allocator.free(t);
     }
 
+    pub fn isDisabled(self: *const NativePrefixStore) bool {
+        return self.cache.isDisabled() and self.l2 == null;
+    }
+
+    pub fn configure(self: *NativePrefixStore, max_mb: ?usize, max_entries: ?usize) void {
+        self.cache.configure(self.allocator, max_mb, max_entries);
+        if (self.cache.isDisabled()) {
+            if (self.l2) |*l2| {
+                l2.deinit();
+                self.l2 = null;
+            }
+        }
+    }
+
     fn savePagedToL2(
         self: *NativePrefixStore,
         tokens: []const u32,
@@ -156,7 +171,7 @@ pub const NativePrefixStore = struct {
         last_hidden_bf16: ?[*]const u16,
     ) !void {
         const l2 = &(self.l2 orelse return);
-        if (tokens.len < 128) return;
+        if (tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS) return;
         const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return;
         const tag = self.model_tag orelse "qwen4";
         const key_hash = nvme_mod.hashTokensAndModel(tag, 8, tokens);
@@ -477,6 +492,7 @@ pub const NativePrefixStore = struct {
         first_token_id: ?u32,
         last_hidden_bf16: ?[*]const u16,
     ) !void {
+        if (self.isDisabled()) return;
         if (tokens.len < 8 or tokens.len > MAX_SNAP_TOKENS) return;
         if (states.full.len == 0) return;
         const offset = states.full[0].offset;

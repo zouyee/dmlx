@@ -69,6 +69,8 @@ const ServerCommand = struct {
     kv_quant_explicit: bool = false,
     speculative_mtp: ?usize = null, // MTP/DFlash2/DSpine speculative decoding (auto-enabled at 7 when drafter is installed)
     spec_max_batch: ?usize = null, // Explicit max concurrent slots for speculative batching (null = auto by RAM)
+    prefix_cache_entries: ?usize = null, // Explicit L1 prefix cache slot cap (0 disables L1 + L2)
+    prefix_cache_mb: ?usize = null, // Explicit L1 prefix cache MiB budget (0 disables L1 + L2)
     unix_socket: ?[]const u8 = null, // Optional Unix Domain Socket path (--unix-socket /tmp/dmlx.sock)
     speculative_explicit_off: bool = false,
     daemon: bool = false,
@@ -190,6 +192,8 @@ pub fn main(init: std.process.Init) !void {
             .kv_quant = eff_kv_quant,
             .speculative_mtp = effective_spec_mtp,
             .spec_max_batch = cmd.spec_max_batch,
+            .prefix_cache_entries = cmd.prefix_cache_entries,
+            .prefix_cache_mb = cmd.prefix_cache_mb,
             .unix_socket = cmd.unix_socket,
             .expert_packed_dir = cmd.expert_packed_dir,
             .dspark_dir = cmd.dspark_dir,
@@ -272,15 +276,15 @@ fn printUsage() void {
         \\    --qsa-topk <n>              QSA sparse attention budget: 512|1024|2048 (default: 2048)
         \\    --kv-tier <t>               ram|ssd (default: ram; ssd requires --kv-cold-dir <path>)
         \\    --system-mem-guard <f>      Shed load when RAM used >= fraction (default: 0.92, 0 disables)
-        \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables (default: 16)
-        \\    --prefix-cache-mb <n>       Prefix snapshot budget in MiB, 0 disables (default: 4096)
+        \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables L1+L2 (default: auto)
+        \\    --prefix-cache-mb <n>       Prefix snapshot budget in MiB, 0 disables L1+L2 (default: auto by RAM)
         \\    --mlx / --native            Engine path (DeepSeek V4 native default)
         \\    --smelt / --mlock-backbone  MoE partial loading / lock backbone in RAM
         \\    --vit-ane / --no-vit-ane    Offload native ViT MLP to CoreAI ANE (default: off)
         \\    --distributed               Enable distributed tensor parallelism
         \\
         \\Model tools:
-        \\  dmlx benchmark --model <path> [--input-tokens <n>] [--output-tokens <n>]
+        \\  dmlx benchmark --model <path> [--input-tokens <n>] [--output-tokens <n>] [--keep-prefix-cache]
         \\
     , .{});
 }
@@ -390,6 +394,12 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--spec-max-batch")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.spec_max_batch = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            cmd.prefix_cache_entries = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, flag, "--prefix-cache-mb")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            cmd.prefix_cache_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--unix-socket")) {
             cmd.unix_socket = try cli_flags.nextFlagValue(flag, args, &i);
         } else if (std.mem.eql(u8, flag, "--no-speculative")) {

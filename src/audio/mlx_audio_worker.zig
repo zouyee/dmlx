@@ -173,10 +173,12 @@ pub const PersistentWorker = struct {
         if (pid == 0) {
             _ = posix.dup2(in_pipe[0], 0);
             _ = posix.dup2(out_pipe[1], 1);
-            _ = posix.close(in_pipe[0]);
-            _ = posix.close(in_pipe[1]);
-            _ = posix.close(out_pipe[0]);
-            _ = posix.close(out_pipe[1]);
+            // Close all inherited FDs >= 3 so the child never keeps Zig's test
+            // runner `--listen=-` IPC pipe or server listening sockets open.
+            var fd: posix.fd_t = 3;
+            while (fd < 4096) : (fd += 1) {
+                _ = posix.close(fd);
+            }
             var argv = [_:null]?[*:0]const u8{
                 py_z.ptr,
                 flag_u.ptr,

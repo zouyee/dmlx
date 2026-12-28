@@ -894,6 +894,13 @@ pub const Inkling2NativeRunner = struct {
         std.log.info("[inkling2_native] Zero-MLX native DFlash2 enabled (dir={s}, depth={d})", .{ drafter_dir, self.max_draft_nodes });
     }
 
+    pub fn configurePrefixCache(self: *Inkling2NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
+        self.prefix_slots.configure(self.allocator, max_mb, max_entries);
+        if (self.prefix_slots.isDisabled()) {
+            self.clearPendingPrefixSave();
+        }
+    }
+
     pub fn configureKvQuant(self: *Inkling2NativeRunner, bits: u8) void {
         self.clearPendingPrefixSave();
         ink2_nv.inkling2_native_sync(self.eng);
@@ -1241,7 +1248,7 @@ pub const Inkling2NativeRunner = struct {
         }
 
         const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt and total_vis_rows == 0) {
+            if (is_new_prompt and total_vis_rows == 0 and !self.prefix_slots.isDisabled()) {
                 if (prefix_table.findChatSystemBoundary(tokens, .{
                     .start_tok = 200002,
                     .end_tok = 200010,

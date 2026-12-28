@@ -203,6 +203,8 @@ pub const LifecycleOps = struct {
     configureSpeculative: ?*const fn (ctx: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool = null,
     /// Optional KV cache quantization configuration hook invoked before `configureSpeculative`.
     configureKvQuant: ?*const fn (ctx: *anyopaque, bits: u8, group_size: usize) void = null,
+    /// Optional prefix cache (L1 RAM + L2 NVMe) configuration hook (`0` disables both L1 and L2).
+    configurePrefixCache: ?*const fn (ctx: *anyopaque, max_mb: ?usize, max_entries: ?usize) void = null,
     /// Optional model-declared EOS/EOT stop token IDs (legacy alias; prefer `protocol.stop_tokens`).
     stop_tokens: []const u32 = &.{},
     /// Declarative stop and tool-call protocol contract.

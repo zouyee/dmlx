@@ -523,6 +523,11 @@ inline fn makePso(dev: *anyopaque, lib: *anyopaque, name: [*:0]const u8) ?*anyop
     return shim.makePso(dev, lib, name, "qwen38_native");
 }
 
+fn hasNaxMpp(eng: *const Qwen38EngineImpl) bool {
+    return prefill_gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0 and
+        prefill_gemm_mod.dmlx_prefill_gemm_has_mpp_q4(eng.prefill_gemm) != 0;
+}
+
 fn encodeQmm(
     enc: *anyopaque,
     ec_opt: ?*shim.EncoderCache,
@@ -536,7 +541,7 @@ fn encodeQmm(
     is_lmhead: bool,
 ) void {
     if (M >= 9 and M <= 16 and !is_lmhead and eng.prefill_gemm != null and
-        prefill_gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0 and (qw.k & 63) == 0 and
+        hasNaxMpp(eng) and (qw.k & 63) == 0 and
         prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(
             eng.prefill_gemm,
             enc,
@@ -2030,28 +2035,28 @@ fn encodeQmmPrefill(
         ce.runTg(pso, .{ x, qw, y, dims }, .{ @intCast(@divTrunc(qw.n + 8 * ct - 1, 8 * ct)), 1, 1 }, .{ nsg * 32, 1, 1 });
         return;
     }
-    if (S >= 17 and prefill_gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0 and
-        rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and (qw.k & 63) == 0)
-    {
-        _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(eng.prefill_gemm, enc, x, 0, qw.w.buf, qw.w.offset, qw.scales.buf, qw.scales.offset, qw.biases.buf, qw.biases.offset, y, 0, S, @intCast(qw.n), @intCast(qw.k), 0);
-        return;
+    // On NAX with Metal 4 MPP active, S >= 17 outruns legacy Metal 3.2 sg32/sg40 kernels;
+    // when MPP is disabled (e.g. DMLX_METAL_MPP=0) or non-NAX, keep sg32/sg40 for S <= 40.
+    const prefer_gemm64 = (S >= 17 and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and eng.prefill_gemm != null and (qw.k & 63) == 0);
+    if (!(prefer_gemm64 and hasNaxMpp(eng))) {
+        if (S <= 32 and @rem(qw.n, 16) == 0 and eng.p_qmm_sg32_k5120 != null and
+            (qw.k == 5120 or qw.k == 6144 or qw.k == 17408))
+        {
+            const pso = if (qw.k == 5120) eng.p_qmm_sg32_k5120 else if (qw.k == 6144) eng.p_qmm_sg32_k6144 else eng.p_qmm_sg32_k17408;
+            ce.runTg(pso, .{ x, qw, y, dims }, .{ @intCast(@divTrunc(qw.n, 16)), 1, 1 }, .{ 256, 1, 1 });
+            return;
+        }
+        if (S <= 40 and @rem(qw.n, 8) == 0 and eng.p_qmm_sg40_k5120 != null and
+            (qw.k == 5120 or qw.k == 6144 or qw.k == 17408))
+        {
+            const pso = if (qw.k == 5120) eng.p_qmm_sg40_k5120 else if (qw.k == 6144) eng.p_qmm_sg40_k6144 else eng.p_qmm_sg40_k17408;
+            ce.runTg(pso, .{ x, qw, y, dims }, .{ @intCast(@divTrunc(qw.n, 8)), 1, 1 }, .{ 256, 1, 1 });
+            return;
+        }
     }
-    if (S <= 32 and @rem(qw.n, 16) == 0 and eng.p_qmm_sg32_k5120 != null and
-        (qw.k == 5120 or qw.k == 6144 or qw.k == 17408))
+    if (prefer_gemm64 and
+        prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(eng.prefill_gemm, enc, x, 0, qw.w.buf, qw.w.offset, qw.scales.buf, qw.scales.offset, qw.biases.buf, qw.biases.offset, y, 0, S, @intCast(qw.n), @intCast(qw.k), 0) == 0)
     {
-        const pso = if (qw.k == 5120) eng.p_qmm_sg32_k5120 else if (qw.k == 6144) eng.p_qmm_sg32_k6144 else eng.p_qmm_sg32_k17408;
-        ce.runTg(pso, .{ x, qw, y, dims }, .{ @intCast(@divTrunc(qw.n, 16)), 1, 1 }, .{ 256, 1, 1 });
-        return;
-    }
-    if (S <= 40 and @rem(qw.n, 8) == 0 and eng.p_qmm_sg40_k5120 != null and
-        (qw.k == 5120 or qw.k == 6144 or qw.k == 17408))
-    {
-        const pso = if (qw.k == 5120) eng.p_qmm_sg40_k5120 else if (qw.k == 6144) eng.p_qmm_sg40_k6144 else eng.p_qmm_sg40_k17408;
-        ce.runTg(pso, .{ x, qw, y, dims }, .{ @intCast(@divTrunc(qw.n, 8)), 1, 1 }, .{ 256, 1, 1 });
-        return;
-    }
-    if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and eng.prefill_gemm != null and S >= 17 and (qw.k & 63) == 0) {
-        _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(eng.prefill_gemm, enc, x, 0, qw.w.buf, qw.w.offset, qw.scales.buf, qw.scales.offset, qw.biases.buf, qw.biases.offset, y, 0, S, @intCast(qw.n), @intCast(qw.k), 0);
         return;
     }
     ce.runTg(eng.p_qmm_tile32_half, .{ x, qw, y, [3]u32{ S, @intCast(qw.k), @intCast(qw.n) } }, .{ @intCast(@divTrunc(qw.n + 15, 16)), (S + 31) / 32, 1 }, .{ 128, 1, 1 });
@@ -2227,14 +2232,14 @@ pub export fn qwen38_native_prefill_chunk(
         }
         mtl.dmlx_mtl_enc_barrier(enc.?);
 
-        const has_nax = prefill_gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0;
+        const use_nax_mpp = hasNaxMpp(eng);
         const sw_pso_opt: ?*anyopaque = if (S <= 8)
             eng.p_qmm_swiglu
         else if (S <= 16)
             eng.p_qmm_sg16_swiglu
         else if (S <= 32)
             eng.p_qmm_sg32_swiglu
-        else if (S <= 40 and !has_nax)
+        else if (S <= 40 and !use_nax_mpp)
             eng.p_qmm_sg40_swiglu
         else
             null;

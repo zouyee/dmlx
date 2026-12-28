@@ -48,6 +48,7 @@ pub fn NativeModelAdapter(
     const has_step_batch_sampled = @hasDecl(Runner, "stepBatchSpeculativeSampled");
     const has_release_slot = @hasDecl(Runner, "releaseSlot");
     const has_configure_kv_quant = @hasDecl(Runner, "configureKvQuant");
+    const has_configure_prefix_cache = @hasDecl(Runner, "configurePrefixCache");
     const has_extra_deinit = switch (@typeInfo(ExtraState)) {
         .@"struct", .@"union", .@"enum" => @hasDecl(ExtraState, "deinit"),
         else => false,
@@ -201,6 +202,15 @@ pub fn NativeModelAdapter(
             }
         }
 
+        fn configurePrefixCacheFn(ptr: *anyopaque, max_mb: ?usize, max_entries: ?usize) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.lock();
+            defer self.unlock();
+            if (comptime has_configure_prefix_cache) {
+                self.runner.configurePrefixCache(max_mb, max_entries);
+            }
+        }
+
         pub fn deinitFn(ptr: *anyopaque, allocator: std.mem.Allocator) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (has_extra_deinit) self.extra.deinit();
@@ -232,6 +242,7 @@ pub fn NativeModelAdapter(
         pub const lifecycle_ops = generation.LifecycleOps{
             .internal_cache = true,
             .configureKvQuant = if (hooks.configure_kv_quant != null or has_configure_kv_quant) &configureKvQuantFn else null,
+            .configurePrefixCache = if (has_configure_prefix_cache) &configurePrefixCacheFn else null,
             .configureSpeculative = if (hooks.configure_speculative != null or hooks.configure_speculative_with_path != null) &configureSpeculativeFn else null,
             .stop_tokens = hooks.stop_tokens,
             .protocol = hooks.stop_protocol orelse .{ .stop_tokens = hooks.stop_tokens },

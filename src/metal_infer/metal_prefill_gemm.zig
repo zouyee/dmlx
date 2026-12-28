@@ -194,21 +194,17 @@ const DmlxPrefillGemmImpl = struct {
         if (need_bytes == 0) return false;
         if (self.gated_scratch_g != null and self.gated_scratch_u != null and self.gated_scratch_bytes >= need_bytes) return true;
         const dev = self.dev orelse return false;
+        const retire_count: usize = @as(usize, @intFromBool(self.gated_scratch_g != null)) +
+            @as(usize, @intFromBool(self.gated_scratch_u != null));
+        if (retire_count > 0) {
+            self.retired_bufs.ensureUnusedCapacity(std.heap.c_allocator, retire_count) catch return false;
+        }
         const new_bytes = @max(need_bytes, self.gated_scratch_bytes * 2);
         const ng = shim.allocBuf(dev, new_bytes, true) orelse return false;
         const nu = shim.allocBuf(dev, new_bytes, true) orelse {
             shim.c_api.dmlx_mtl_release(ng);
             return false;
         };
-        const retire_count: usize = @as(usize, @intFromBool(self.gated_scratch_g != null)) +
-            @as(usize, @intFromBool(self.gated_scratch_u != null));
-        if (retire_count > 0) {
-            self.retired_bufs.ensureUnusedCapacity(std.heap.c_allocator, retire_count) catch {
-                shim.c_api.dmlx_mtl_release(ng);
-                shim.c_api.dmlx_mtl_release(nu);
-                return false;
-            };
-        }
         if (self.gated_scratch_g) |old_g| self.retired_bufs.appendAssumeCapacity(old_g);
         if (self.gated_scratch_u) |old_u| self.retired_bufs.appendAssumeCapacity(old_u);
         self.gated_scratch_g = ng;

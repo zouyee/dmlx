@@ -259,6 +259,11 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         if (lc.configureKvQuant) |cfg_kv| {
             cfg_kv(vtable.ptr, config.kv_quant.bits(), config.kv_quant.groupSize());
         }
+        if (lc.configurePrefixCache) |cfg_pc| {
+            if (config.prefix_cache_mb != null or config.prefix_cache_entries != null) {
+                cfg_pc(vtable.ptr, config.prefix_cache_mb, config.prefix_cache_entries);
+            }
+        }
         if (lc.configureSpeculative) |cfg_spec| {
             lifecycle_speculative_active = cfg_spec(vtable.ptr, config.speculative_mtp, effective_max_seq, io);
         }

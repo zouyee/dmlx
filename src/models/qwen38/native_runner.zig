@@ -622,12 +622,19 @@ pub const Qwen38NativeRunner = struct {
         }
     }
 
+    pub fn configurePrefixCache(self: *Qwen38NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
+        self.prefix_slots.configure(self.allocator, max_mb, max_entries);
+        if (self.prefix_slots.isDisabled()) {
+            self.pending_prefix_save = false;
+        }
+    }
+
     fn ensureAneSplit(self: *Qwen38NativeRunner) ?*ane_split_mod.AneSplit {
         if (self.ane_split) |sp| return sp;
         const has_nax = self.rt.hasNax();
         if (self.ane_split_tried or !runtime_config.aneEnabledForModel(1, has_nax)) return null;
         self.ane_split_tried = true;
-        const ane_inter_i = runtime_config.resolveDenseAneInter(17408, has_nax, true);
+        const ane_inter_i = runtime_config.resolveDenseAneInter(17408, true);
         if (ane_inter_i == 17408) {
             var gate: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
             var up: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
@@ -878,7 +885,7 @@ pub const Qwen38NativeRunner = struct {
         const tail_window_start: usize = run_tokens.len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
         const matched_offset = tokens.len - run_tokens.len;
         const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt and total_vis_rows == 0) {
+            if (is_new_prompt and total_vis_rows == 0 and !self.prefix_slots.isDisabled()) {
                 if (prefix_table.findChatSystemBoundary(tokens, .{
                     .start_tok = 248045,
                     .end_tok = 248046,
@@ -987,6 +994,8 @@ pub const Qwen38NativeRunner = struct {
                 }
             }
             if (is_sys_cp) {
+                // Mid-prefill sync copies SSM (~75 MB) + KV so subsequent turns sharing the system
+                // prompt skip prefill; adds one-time TTFT on the cold turn (disabled via --prefix-cache-mb 0).
                 if (self.df2) |d| d.sync();
                 self.savePrefixSnapshotTokens(tokens[0..sys_checkpoint], null) catch |err| {
                     std.log.warn("[qwen38_native] system-boundary prefix save failed: {}", .{err});

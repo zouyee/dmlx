@@ -523,6 +523,17 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.slot1_pos = 0;
         }
 
+        pub fn configurePrefixCache(self: *Self, max_mb: ?usize, max_entries: ?usize) void {
+            self.prefix_slots.configure(self.allocator, max_mb, max_entries);
+            if (self.prefix_slots.isDisabled()) {
+                self.clearPendingPrefixSave();
+                if (self.prefix_l2) |*l2| {
+                    l2.deinit();
+                    self.prefix_l2 = null;
+                }
+            }
+        }
+
         pub fn disableSpeculative(self: *Self) void {
             self.max_draft_nodes = 0;
             self.spec.disable();
@@ -657,7 +668,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 dv[i] = makeAneView(&l.mlp_down_proj);
             }
 
-            const ane_inter: u32 = runtime_config.resolveDenseAneInter(inter, has_nax, false);
+            const ane_inter: u32 = runtime_config.resolveDenseAneInter(inter, false);
 
             self.ane_ffn = ane_split_mod.ane_split_create_dims_strided_act(
                 gv.ptr,
@@ -736,9 +747,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             last_logits_f32: ?[]const f32,
         ) void {
             self.clearPendingPrefixSave();
+            if (self.prefix_slots.isDisabled() and self.prefix_l2 == null) return;
             if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
-            if (est > self.prefix_slots.max_bytes and (self.prefix_l2 == null or tokens.len < 4096)) return;
+            if (est > self.prefix_slots.max_bytes and (self.prefix_l2 == null or tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS)) return;
             const lp_opt: ?[]const f32 = if (last_logits_f32) |lp|
                 (if (lp.len >= self.cfg.text.vocab_size) lp[0..self.cfg.text.vocab_size] else null)
             else
@@ -809,8 +821,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) void {
             if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null);
-            const fits_l1 = (est <= self.prefix_slots.max_bytes);
-            const want_l2 = (slot == 0 and self.prefix_l2 != null and (tokens.len >= 4096 or (!fits_l1 and tokens.len >= 128)));
+            const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
+            const want_l2 = (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
             if (!fits_l1 and !want_l2) return;
             const vocab = self.cfg.text.vocab_size;
             if (fits_l1) {
@@ -887,8 +899,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) void {
             if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
-            const fits_l1 = (est <= self.prefix_slots.max_bytes);
-            const want_l2 = (slot == 0 and self.prefix_l2 != null and (tokens.len >= 4096 or (!fits_l1 and tokens.len >= 128)));
+            const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
+            const want_l2 = (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
             if (!fits_l1 and !want_l2) return;
             const lbuf = self.allocLogitsBf16(last_logits_f32);
             defer if (lbuf.len > 0) self.allocator.free(lbuf);
@@ -1045,7 +1057,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             );
             const l1_len: usize = if (hit_idx_opt) |idx| self.prefix_slots.slots[idx].?.tokens.len else 0;
 
-            if (slot == 0 and self.prefix_l2 != null and (tokens.len >= 4096 or (l1_len == 0 and tokens.len >= 128))) {
+            if (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS) {
                 if (self.tryRestoreL2Prefix(tokens, out_logits_f32, pos_ptr, exact_first_tok, l1_len)) |l2_reused| {
                     return l2_reused;
                 }
@@ -1168,7 +1180,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
 
             const sys_checkpoint: usize = blk_sys: {
-                if (is_new_prompt) {
+                if (is_new_prompt and (!self.prefix_slots.isDisabled() or self.prefix_l2 != null)) {
                     if (prefix_table.findChatSystemBoundary(tokens, Traits.chat_boundary)) |cp| {
                         // When DFlash2 is attached, observePrefillWindow skips chunks before
                         // `tokens.len - ring_capacity`, so only snapshot the system boundary

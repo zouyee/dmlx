@@ -575,6 +575,13 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
+    pub fn configurePrefixCache(self: *Qwen4NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
+        self.prefix_store.configure(max_mb, max_entries);
+        if (self.prefix_store.isDisabled()) {
+            self.pending_prefix_save = false;
+        }
+    }
+
     fn maybeEngagePagedKv(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) bool {
         if (states != &self.states or !qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) return false;
         if (qwen4_nv.qwen4_native_paged_kv_active(self.eng)) return true;
@@ -849,7 +856,7 @@ pub const Qwen4NativeRunner = struct {
 
         const matched_offset = tokens.len - run_tokens.len;
         const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt) {
+            if (is_new_prompt and !self.prefix_store.isDisabled()) {
                 if (prefix_table.findChatSystemBoundary(tokens, .{
                     .start_tok = 248045,
                     .end_tok = 248046,
