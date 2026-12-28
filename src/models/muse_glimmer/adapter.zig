@@ -5,7 +5,6 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const catalog = @import("../../catalog.zig");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
@@ -53,46 +52,6 @@ fn maxVisionPixels(vcfg: config_mod.MuseGlimmerVisionConfig) i64 {
 
 const MuseVisionExtra = vis_mixin.VisionExtra(vision_native_mod.MuseGlimmerVisionNative);
 
-fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
-    const runner: *native_runner_mod.MuseGlimmerNativeRunner = @ptrCast(@alignCast(raw_runner));
-    const depth = speculative_mtp orelse {
-        runner.disableSpeculative();
-        return false;
-    };
-    if (depth == 0) {
-        runner.disableSpeculative();
-        return false;
-    }
-    if (catalog.loadDrafterPref(allocator, "muse")) |pref| {
-        defer allocator.free(pref);
-        if (std.ascii.eqlIgnoreCase(pref, "none")) {
-            runner.disableSpeculative();
-            return false;
-        }
-    }
-    runner.spec.setMaxNodes(@min(depth, 7));
-    const dir_opt = spec_common.resolveDrafterDir(
-        allocator,
-        "DMLX_MUSE_DFLASH2_DIR",
-        "muse-glimmer-1.5-30b-dflash2",
-        "Muse-Glimmer-1.5-30B-assistant",
-    ) catch |err| {
-        std.log.warn("[MuseGlimmer] drafter dir resolution failed ({}); staying in plain decode", .{err});
-        runner.disableSpeculative();
-        return false;
-    };
-    if (dir_opt) |dir| {
-        defer allocator.free(dir);
-        if (runner.enableDFlash2(dir, depth)) {
-            return true;
-        } else |err| {
-            std.log.warn("[MuseGlimmer] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
-        }
-    }
-    runner.disableSpeculative();
-    return false;
-}
-
 const MuseAdapter = native_adapter.NativeModelAdapter(
     native_runner_mod.MuseGlimmerNativeRunner,
     MuseVisionExtra,
@@ -100,7 +59,14 @@ const MuseAdapter = native_adapter.NativeModelAdapter(
         .max_batch_slots = 2,
         .stop_tokens = &muse_stop_tokens,
         .stop_protocol = muse_stop_protocol,
-        .configure_speculative = &configureSpeculativeHook,
+        .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.MuseGlimmerNativeRunner, .{
+            .log_tag = "MuseGlimmer",
+            .pref_key = "muse",
+            .env_var = "DMLX_MUSE_DFLASH2_DIR",
+            .slug = "muse-glimmer-1.5-30b-dflash2",
+            .legacy_name = "Muse-Glimmer-1.5-30B-assistant",
+            .set_max_nodes_before = true,
+        }),
     },
 );
 

@@ -17,23 +17,7 @@ pub const LoadError = error{
 
 /// Vision-tower hyperparameters from top-level `vision_config`. Field names
 /// match what the Task-3 `Qwen38VitConfig` consumes; mapping from the JSON
-/// keys: depth->depth, hidden->hidden_size, heads->num_heads,
-/// intermediate->intermediate_size, patch->patch_size,
-/// temporal_patch->temporal_patch_size, merge->spatial_merge_size,
-/// out_hidden->out_hidden_size, num_pos->num_position_embeddings,
-/// in_ch->in_channels.
-pub const Qwen38VisionConfig = struct {
-    depth: u32 = 27,
-    hidden: u32 = 1152,
-    heads: u32 = 16,
-    intermediate: u32 = 4304,
-    patch: u32 = 16,
-    temporal_patch: u32 = 2,
-    merge: u32 = 2,
-    out_hidden: u32 = 5120,
-    num_pos: u32 = 2304,
-    in_ch: u32 = 3,
-};
+pub const Qwen38VisionConfig = jh.QwenVisionConfig;
 
 pub const Qwen38Config = struct {
     allocator: std.mem.Allocator,
@@ -57,7 +41,7 @@ pub const Qwen38Config = struct {
     full_attn_layers: []u32 = &.{},
     quant_bits_default: u8 = 4,
     quant_group_size: u32 = 64,
-    vision: Qwen38VisionConfig = .{},
+    vision: Qwen38VisionConfig = .{ .out_hidden = 5120 },
     image_token_id: u32 = 248056,
     video_token_id: u32 = 248057,
     vision_start_token_id: u32 = 248053,
@@ -80,11 +64,6 @@ pub const Qwen38Config = struct {
     /// Rotary dims = head_dim * partial_rotary_factor (64 for the real config).
     pub fn rotaryDims(self: *const Qwen38Config) usize {
         return @intFromFloat(@as(f32, @floatFromInt(self.head_dim)) * self.partial_rotary_factor);
-    }
-
-    /// kv-group ratio: value heads per key head (3 for the real config).
-    pub fn kvGroupRatio(self: *const Qwen38Config) u32 {
-        return self.linear_num_value_heads / self.linear_num_key_heads;
     }
 };
 
@@ -133,18 +112,7 @@ pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Q
     }
 
     // Vision tower config (top-level `vision_config`).
-    if (jh.getObject(obj, "vision_config")) |v| {
-        cfg.vision.depth = jh.getInt(u32, v, "depth", cfg.vision.depth);
-        cfg.vision.hidden = jh.getInt(u32, v, "hidden_size", cfg.vision.hidden);
-        cfg.vision.heads = jh.getInt(u32, v, "num_heads", cfg.vision.heads);
-        cfg.vision.intermediate = jh.getInt(u32, v, "intermediate_size", cfg.vision.intermediate);
-        cfg.vision.patch = jh.getInt(u32, v, "patch_size", cfg.vision.patch);
-        cfg.vision.temporal_patch = jh.getInt(u32, v, "temporal_patch_size", cfg.vision.temporal_patch);
-        cfg.vision.merge = jh.getInt(u32, v, "spatial_merge_size", cfg.vision.merge);
-        cfg.vision.out_hidden = jh.getInt(u32, v, "out_hidden_size", cfg.vision.out_hidden);
-        cfg.vision.num_pos = jh.getInt(u32, v, "num_position_embeddings", cfg.vision.num_pos);
-        cfg.vision.in_ch = jh.getInt(u32, v, "in_channels", cfg.vision.in_ch);
-    }
+    cfg.vision.parseInto(obj);
 
     // Special token ids for image/video spans.
     cfg.image_token_id = jh.getInt(u32, obj, "image_token_id", cfg.image_token_id);

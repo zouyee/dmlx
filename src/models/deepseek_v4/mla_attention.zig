@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const metal_shim = @import("../../metal_infer/metal_shim.zig");
+const vc = @import("../../metal_infer/verify_common.zig");
 const weights_mod = @import("../../native_loader/weights.zig");
 const kv_mod = @import("kv_transaction.zig");
 
@@ -263,14 +264,17 @@ pub const Dsv4Mla = struct {
         errdefer self.deinit();
 
         const lib = self.lib orelse return error.ShaderCompileFailed;
-        self.pso_dq_bf16 = metal_shim.makePso(dev, lib, "dequant_matvec_affine_bf16in_bf16out", "dsv4_mla") orelse return error.PsoBuildFailed;
-        self.pso_dq_bf16_grp8 = metal_shim.makePso(dev, lib, "dequant_matvec_affine_bf16in_f32out_grp8", "dsv4_mla") orelse return error.PsoBuildFailed;
-        self.pso_dq_v2 = metal_shim.makePso(dev, lib, "dequant_matvec_affine_v2", "dsv4_mla") orelse return error.PsoBuildFailed;
-        self.pso_rms_bf16 = metal_shim.makePso(dev, lib, "rms_norm_rows_bf16in_bf16out", "dsv4_mla") orelse return error.PsoBuildFailed;
-        self.pso_rope_bf16 = metal_shim.makePso(dev, lib, "rope_tail_interleaved_bf16", "dsv4_mla") orelse return error.PsoBuildFailed;
-        self.pso_bf16_to_f16 = metal_shim.makePso(dev, lib, "bf16_to_f16_row", "dsv4_mla") orelse return error.PsoBuildFailed;
-        self.pso_sdpa_decode = metal_shim.makePso(dev, lib, "mla_sdpa_decode_bfloat", "dsv4_mla") orelse return error.PsoBuildFailed;
-        self.pso_sdpa_batch = metal_shim.makePso(dev, lib, "mla_sdpa_batch_f16_kv", "dsv4_mla") orelse return error.PsoBuildFailed;
+        const pso_specs = [_]vc.PsoSpec{
+            .{ .field = "pso_dq_bf16", .kernel = "dequant_matvec_affine_bf16in_bf16out" },
+            .{ .field = "pso_dq_bf16_grp8", .kernel = "dequant_matvec_affine_bf16in_f32out_grp8" },
+            .{ .field = "pso_dq_v2", .kernel = "dequant_matvec_affine_v2" },
+            .{ .field = "pso_rms_bf16", .kernel = "rms_norm_rows_bf16in_bf16out" },
+            .{ .field = "pso_rope_bf16", .kernel = "rope_tail_interleaved_bf16" },
+            .{ .field = "pso_bf16_to_f16", .kernel = "bf16_to_f16_row" },
+            .{ .field = "pso_sdpa_decode", .kernel = "mla_sdpa_decode_bfloat" },
+            .{ .field = "pso_sdpa_batch", .kernel = "mla_sdpa_batch_f16_kv" },
+        };
+        if (!vc.loadPsoTable(dev, lib, &self, &pso_specs, "dsv4_mla")) return error.PsoBuildFailed;
 
         const max_b = @max(@as(usize, 1), cfg.max_batch_tokens);
         self.buf_x_bf16 = metal_shim.allocBuf(dev, max_b * cfg.dim * @sizeOf(u16), false) orelse return error.OutOfMemory;
@@ -314,27 +318,8 @@ pub const Dsv4Mla = struct {
 
     pub fn deinit(self: *Dsv4Mla) void {
         self.freeLayers();
-        metal_shim.release(&self.buf_x_bf16);
-        metal_shim.release(&self.buf_q_lora);
-        metal_shim.release(&self.buf_q_normed);
-        metal_shim.release(&self.buf_q_full);
-        metal_shim.release(&self.buf_q_headed);
-        metal_shim.release(&self.buf_kv_raw);
-        metal_shim.release(&self.buf_kv_normed);
-        metal_shim.release(&self.buf_sdpa_out);
-        metal_shim.release(&self.buf_o_concat);
-        metal_shim.release(&self.buf_out_f32);
-        metal_shim.release(&self.buf_cos);
-        metal_shim.release(&self.buf_sin);
-
-        metal_shim.release(&self.pso_dq_bf16);
-        metal_shim.release(&self.pso_dq_bf16_grp8);
-        metal_shim.release(&self.pso_dq_v2);
-        metal_shim.release(&self.pso_rms_bf16);
-        metal_shim.release(&self.pso_rope_bf16);
-        metal_shim.release(&self.pso_bf16_to_f16);
-        metal_shim.release(&self.pso_sdpa_decode);
-        metal_shim.release(&self.pso_sdpa_batch);
+        vc.releasePrefixedFields(self, "buf_");
+        vc.releasePrefixedFields(self, "pso_");
         metal_shim.release(&self.lib);
     }
 
@@ -383,6 +368,8 @@ pub const Dsv4Mla = struct {
 
         const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
         defer c_mtl.dmlx_mtl_release(enc);
+        var ec = metal_shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
 
         const b_u32: u32 = @intCast(batch_tokens);
         const nh_u32: u32 = @intCast(self.cfg.n_heads);
@@ -392,106 +379,82 @@ pub const Dsv4Mla = struct {
         const kv_rank_u32: u32 = @intCast(self.cfg.kv_lora_rank);
         const q_rank_u32: u32 = @intCast(self.cfg.q_lora_rank);
         const eps = self.cfg.rms_norm_eps;
-        const has_w1: u32 = 1;
-        const has_w0: u32 = 0;
-        const inv0: u32 = 0;
-        const inv1: u32 = 1;
 
-        // 2a. wq_a: x_bf16 [B, dim] -> q_lora [B, q_lora_rank]
-        self.encDqBf16(enc, &lw.wq_a, self.buf_x_bf16, self.buf_q_lora, b_u32);
-        // 2b. q_norm: rms_norm [B, q_lora_rank]
-        self.encRmsBf16(enc, self.buf_q_lora, lw.q_norm, self.buf_q_normed, b_u32, q_rank_u32, eps, has_w1);
-        // 2c. wq_b: q_normed [B, q_lora_rank] -> q_full [B, n_heads * head_dim]
-        self.encDqBf16(enc, &lw.wq_b, self.buf_q_normed, self.buf_q_full, b_u32);
-        // 2d. per-head weightless RMSNorm on Q
-        self.encRmsBf16(enc, self.buf_q_full, self.buf_q_full, self.buf_q_headed, b_u32 * nh_u32, hd_u32, eps, has_w0);
-        // 2e. Q forward YaRN RoPE
-        self.encRopeBf16(enc, self.buf_q_headed, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, inv0);
+        self.encDqBf16(ce, &lw.wq_a, self.buf_x_bf16, self.buf_q_lora, b_u32);
+        ce.runTg(self.pso_rms_bf16, .{ self.buf_q_lora, lw.q_norm, self.buf_q_normed, q_rank_u32, eps, @as(u32, 1) }, .{ b_u32, 1, 1 }, .{ 256, 1, 1 });
+        self.encDqBf16(ce, &lw.wq_b, self.buf_q_normed, self.buf_q_full, b_u32);
+        ce.runTg(self.pso_rms_bf16, .{ self.buf_q_full, self.buf_q_full, self.buf_q_headed, hd_u32, eps, @as(u32, 0) }, .{ b_u32 * nh_u32, 1, 1 }, .{ 256, 1, 1 });
+        self.encRopeBf16(ce, self.buf_q_headed, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, 0);
 
-        // 2f. wkv: x_bf16 [B, dim] -> kv_raw [B, kv_lora_rank]
-        self.encDqBf16(enc, &lw.wkv, self.buf_x_bf16, self.buf_kv_raw, b_u32);
-        // 2g. kv_norm
-        self.encRmsBf16(enc, self.buf_kv_raw, lw.kv_norm, self.buf_kv_normed, b_u32, kv_rank_u32, eps, has_w1);
-        // 2h. K forward YaRN RoPE (1 head)
-        self.encRopeBf16(enc, self.buf_kv_normed, b_u32, 1, kv_rank_u32, nd_u32, rd_u32, inv0);
+        self.encDqBf16(ce, &lw.wkv, self.buf_x_bf16, self.buf_kv_raw, b_u32);
+        ce.runTg(self.pso_rms_bf16, .{ self.buf_kv_raw, lw.kv_norm, self.buf_kv_normed, kv_rank_u32, eps, @as(u32, 1) }, .{ b_u32, 1, 1 }, .{ 256, 1, 1 });
+        self.encRopeBf16(ce, self.buf_kv_normed, b_u32, 1, kv_rank_u32, nd_u32, rd_u32, 0);
 
-        // 2i. Store new KV rows [start_pos .. start_pos + B) as f16 into persistent KV cache
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_bf16_to_f16);
         for (0..batch_tokens) |row| {
             const src_off = row * self.cfg.kv_lora_rank * @sizeOf(u16);
-            const row_idx: u32 = @intCast(start_pos + row);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_kv_normed, src_off, 0);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, kv_buf, 0, 1);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &row_idx, @sizeOf(u32), 2);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &kv_rank_u32, @sizeOf(u32), 3);
-            c_mtl.dmlx_mtl_enc_dispatch_threads(enc, kv_rank_u32, 1, 1, @min(kv_rank_u32, 256), 1, 1);
+            ce.runThreads(
+                self.pso_bf16_to_f16,
+                .{ vc.BufSlice{ .buf = self.buf_kv_normed, .offset = src_off }, kv_buf, @as(u32, @intCast(start_pos + row)), kv_rank_u32 },
+                .{ kv_rank_u32, 1, 1 },
+                .{ @min(kv_rank_u32, 256), 1, 1 },
+            );
         }
 
-        // 2j. Causal MLA SDPA with per-head attention sink
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
         if (batch_tokens == 1) {
-            const n_kv: u32 = @intCast(start_pos + 1);
-            c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_sdpa_decode);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_q_headed, 0, 0);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, kv_buf, 0, 1);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.attn_sink, 0, 2);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_sdpa_out, 0, 3);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &nh_u32, @sizeOf(u32), 4);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &hd_u32, @sizeOf(u32), 5);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &n_kv, @sizeOf(u32), 6);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &scale, @sizeOf(f32), 7);
-            c_mtl.dmlx_mtl_enc_dispatch_tg(enc, nh_u32, 1, 1, 32, 1, 1);
+            ce.runTg(
+                self.pso_sdpa_decode,
+                .{ self.buf_q_headed, kv_buf, lw.attn_sink, self.buf_sdpa_out, nh_u32, hd_u32, @as(u32, @intCast(start_pos + 1)), scale },
+                .{ nh_u32, 1, 1 },
+                .{ 32, 1, 1 },
+            );
         } else {
-            const committed_u32: u32 = @intCast(start_pos);
-            c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_sdpa_batch);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_q_headed, 0, 0);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, kv_buf, 0, 1);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.attn_sink, 0, 2);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_sdpa_out, 0, 3);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &b_u32, @sizeOf(u32), 4);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &committed_u32, @sizeOf(u32), 5);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &nh_u32, @sizeOf(u32), 6);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &scale, @sizeOf(f32), 7);
-            c_mtl.dmlx_mtl_enc_dispatch_tg(enc, b_u32 * nh_u32, 1, 1, 32, 1, 1);
+            ce.runTg(
+                self.pso_sdpa_batch,
+                .{ self.buf_q_headed, kv_buf, lw.attn_sink, self.buf_sdpa_out, b_u32, @as(u32, @intCast(start_pos)), nh_u32, scale },
+                .{ b_u32 * nh_u32, 1, 1 },
+                .{ 32, 1, 1 },
+            );
         }
 
-        // 2k. Inverse YaRN RoPE on SDPA output
-        self.encRopeBf16(enc, self.buf_sdpa_out, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, inv1);
+        self.encRopeBf16(ce, self.buf_sdpa_out, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, 1);
 
-        // 2l. Grouped wo_a (packed affine 4-bit, single dispatch across all 8 groups)
         {
-            const out_g: u32 = @intCast(self.cfg.o_lora_rank);
-            const grp_in: u32 = @intCast(self.cfg.groupInDim());
-            const gs: u32 = lw.wo_a.group_size;
             const total_out_g: u32 = @intCast(self.cfg.o_groups * self.cfg.o_lora_rank);
-            c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_dq_bf16_grp8);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.wo_a.packed_buf, lw.wo_a.packed_off, 0);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.wo_a.scales_buf, lw.wo_a.scales_off, 1);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.wo_a.biases_buf, lw.wo_a.biases_off, 2);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_sdpa_out, 0, 3);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_o_concat, 0, 4);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &out_g, @sizeOf(u32), 5);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &grp_in, @sizeOf(u32), 6);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &gs, @sizeOf(u32), 7);
-            c_mtl.dmlx_mtl_enc_dispatch_threads(enc, total_out_g, b_u32, 1, @min(total_out_g, 256), 1, 1);
+            ce.runThreads(
+                self.pso_dq_bf16_grp8,
+                .{
+                    vc.BufSlice{ .buf = lw.wo_a.packed_buf, .offset = lw.wo_a.packed_off },
+                    vc.BufSlice{ .buf = lw.wo_a.scales_buf, .offset = lw.wo_a.scales_off },
+                    vc.BufSlice{ .buf = lw.wo_a.biases_buf, .offset = lw.wo_a.biases_off },
+                    self.buf_sdpa_out,
+                    self.buf_o_concat,
+                    @as(u32, @intCast(self.cfg.o_lora_rank)),
+                    @as(u32, @intCast(self.cfg.groupInDim())),
+                    lw.wo_a.group_size,
+                },
+                .{ total_out_g, b_u32, 1 },
+                .{ @min(total_out_g, 256), 1, 1 },
+            );
         }
 
-        // 2m. wo_b: dequant_matvec_affine_v2 ([B, o_groups*o_lora_rank] f32 -> [B, dim] f32)
         {
-            const od: u32 = lw.wo_b.out_dim;
-            const id_: u32 = lw.wo_b.in_dim;
-            const gs: u32 = lw.wo_b.group_size;
-            c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_dq_v2);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.wo_b.packed_buf, lw.wo_b.packed_off, 0);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.wo_b.scales_buf, lw.wo_b.scales_off, 1);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, lw.wo_b.biases_buf, lw.wo_b.biases_off, 2);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_o_concat, 0, 3);
-            c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_out_f32, 0, 4);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &od, @sizeOf(u32), 5);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &id_, @sizeOf(u32), 6);
-            c_mtl.dmlx_mtl_enc_set_bytes(enc, &gs, @sizeOf(u32), 7);
             c_mtl.dmlx_mtl_enc_set_tg_mem(enc, 256, 0);
-            c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (od + 1) / 2, b_u32, 1, 32, 4, 1);
+            ce.runTg(
+                self.pso_dq_v2,
+                .{
+                    vc.BufSlice{ .buf = lw.wo_b.packed_buf, .offset = lw.wo_b.packed_off },
+                    vc.BufSlice{ .buf = lw.wo_b.scales_buf, .offset = lw.wo_b.scales_off },
+                    vc.BufSlice{ .buf = lw.wo_b.biases_buf, .offset = lw.wo_b.biases_off },
+                    self.buf_o_concat,
+                    self.buf_out_f32,
+                    lw.wo_b.out_dim,
+                    lw.wo_b.in_dim,
+                    lw.wo_b.group_size,
+                },
+                .{ (lw.wo_b.out_dim + 1) / 2, b_u32, 1 },
+                .{ 32, 4, 1 },
+            );
         }
 
         c_mtl.dmlx_mtl_enc_end(enc);
@@ -505,48 +468,32 @@ pub const Dsv4Mla = struct {
 
     fn encDqBf16(
         self: *const Dsv4Mla,
-        enc: *anyopaque,
+        ce: vc.CmdEncoder,
         w: *const MetalQuantBufs,
         x_buf: ?*anyopaque,
         out_buf: ?*anyopaque,
         batch_rows: u32,
     ) void {
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_dq_bf16);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, w.packed_buf, w.packed_off, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, w.scales_buf, w.scales_off, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, w.biases_buf, w.biases_off, 2);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, x_buf, 0, 3);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, out_buf, 0, 4);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &w.out_dim, @sizeOf(u32), 5);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &w.in_dim, @sizeOf(u32), 6);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &w.group_size, @sizeOf(u32), 7);
-        c_mtl.dmlx_mtl_enc_dispatch_threads(enc, w.out_dim, batch_rows, 1, @min(w.out_dim, 256), 1, 1);
-    }
-
-    fn encRmsBf16(
-        self: *const Dsv4Mla,
-        enc: *anyopaque,
-        x_buf: ?*anyopaque,
-        w_buf: ?*anyopaque,
-        out_buf: ?*anyopaque,
-        n_rows: u32,
-        row_dim: u32,
-        eps: f32,
-        has_weight: u32,
-    ) void {
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_rms_bf16);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, x_buf, 0, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, w_buf, 0, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, out_buf, 0, 2);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &row_dim, @sizeOf(u32), 3);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &eps, @sizeOf(f32), 4);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &has_weight, @sizeOf(u32), 5);
-        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, n_rows, 1, 1, 256, 1, 1);
+        ce.runThreads(
+            self.pso_dq_bf16,
+            .{
+                vc.BufSlice{ .buf = w.packed_buf, .offset = w.packed_off },
+                vc.BufSlice{ .buf = w.scales_buf, .offset = w.scales_off },
+                vc.BufSlice{ .buf = w.biases_buf, .offset = w.biases_off },
+                x_buf,
+                out_buf,
+                w.out_dim,
+                w.in_dim,
+                w.group_size,
+            },
+            .{ w.out_dim, batch_rows, 1 },
+            .{ @min(w.out_dim, 256), 1, 1 },
+        );
     }
 
     fn encRopeBf16(
         self: *const Dsv4Mla,
-        enc: *anyopaque,
+        ce: vc.CmdEncoder,
         q_buf: ?*anyopaque,
         batch_rows: u32,
         n_heads: u32,
@@ -556,22 +503,16 @@ pub const Dsv4Mla = struct {
         inverse: u32,
     ) void {
         const half: u32 = rope_dim / 2;
-        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_rope_bf16);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, q_buf, 0, 0);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_cos, 0, 1);
-        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_sin, 0, 2);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &n_heads, @sizeOf(u32), 3);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &head_dim, @sizeOf(u32), 4);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &nope_dim, @sizeOf(u32), 5);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &rope_dim, @sizeOf(u32), 6);
-        c_mtl.dmlx_mtl_enc_set_bytes(enc, &inverse, @sizeOf(u32), 7);
-        c_mtl.dmlx_mtl_enc_dispatch_threads(enc, n_heads * half, batch_rows, 1, half, 1, 1);
+        ce.runThreads(
+            self.pso_rope_bf16,
+            .{ q_buf, self.buf_cos, self.buf_sin, n_heads, head_dim, nope_dim, rope_dim, inverse },
+            .{ n_heads * half, batch_rows, 1 },
+            .{ half, 1, 1 },
+        );
     }
 };
 
-// ============================================================================
-// Synthetic-weight real Metal GPU integration tests (no model files required)
-// ============================================================================
+// Synthetic-weight real Metal GPU integration tests (no model files required).
 
 fn makeSyntheticQuantWeight(
     allocator: std.mem.Allocator,

@@ -99,9 +99,32 @@ pub fn nestedBoolDefault(sub: ?std.json.ObjectMap, top: std.json.ObjectMap, key:
     return getBool(top, key, default);
 }
 
-pub fn nestedInt(comptime T: type, root: std.json.ObjectMap, sub_key: []const u8, key: []const u8, default: T) T {
-    return nestedIntDefault(T, getObject(root, sub_key), root, key, default);
-}
+pub const QwenVisionConfig = struct {
+    depth: u32 = 27,
+    hidden: u32 = 1152,
+    heads: u32 = 16,
+    intermediate: u32 = 4304,
+    patch: u32 = 16,
+    temporal_patch: u32 = 2,
+    merge: u32 = 2,
+    out_hidden: u32 = 2048,
+    num_pos: u32 = 2304,
+    in_ch: u32 = 3,
+
+    pub fn parseInto(self: *QwenVisionConfig, root: std.json.ObjectMap) void {
+        const v = getObject(root, "vision_config") orelse return;
+        self.depth = getInt(u32, v, "depth", self.depth);
+        self.hidden = getInt(u32, v, "hidden_size", self.hidden);
+        self.heads = getInt(u32, v, "num_heads", self.heads);
+        self.intermediate = getInt(u32, v, "intermediate_size", self.intermediate);
+        self.patch = getInt(u32, v, "patch_size", self.patch);
+        self.temporal_patch = getInt(u32, v, "temporal_patch_size", self.temporal_patch);
+        self.merge = getInt(u32, v, "spatial_merge_size", self.merge);
+        self.out_hidden = getInt(u32, v, "out_hidden_size", self.out_hidden);
+        self.num_pos = getInt(u32, v, "num_position_embeddings", self.num_pos);
+        self.in_ch = getInt(u32, v, "in_channels", self.in_ch);
+    }
+};
 
 pub fn parseMropeSection(val: std.json.Value) ![3]u32 {
     if (val != .array or val.array.items.len != 3) return error.InvalidConfig;
@@ -135,23 +158,6 @@ pub fn appendEosList(allocator: std.mem.Allocator, list: *std.ArrayList(u32), va
                     else => null,
                 };
                 if (n) |v| try pushOne(allocator, list, v);
-            }
-        },
-        else => {},
-    }
-}
-
-pub fn appendEosIds(obj: std.json.ObjectMap, out: []u32, count: *usize) void {
-    const v = obj.get("eos_token_id") orelse return;
-    switch (v) {
-        .integer => |n| {
-            if (std.math.cast(u32, n)) |id| appendUnique(out, count, id);
-        },
-        .array => |arr| {
-            for (arr.items) |item| {
-                if (item == .integer) {
-                    if (std.math.cast(u32, item.integer)) |id| appendUnique(out, count, id);
-                }
             }
         },
         else => {},

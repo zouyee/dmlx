@@ -269,6 +269,74 @@ pub fn findChatSystemBoundary(tokens: []const u32, spec: ChatSystemBoundarySpec)
     return null;
 }
 
+/// Deferred post-prefill prefix snapshot payload shared across native runners
+/// to keep host KV snapshot memcpy + drafter sync off the TTFT critical path.
+pub const DeferredPrefixSave = struct {
+    active: bool = false,
+    tokens: []u32 = &.{},
+    first_tok: u32 = 0,
+    logits_bf16: []u16 = &.{},
+
+    pub const Taken = struct {
+        tokens: []u32,
+        first_tok: u32,
+        logits_bf16: []u16,
+
+        pub fn deinit(self: Taken, allocator: std.mem.Allocator) void {
+            if (self.tokens.len > 0) allocator.free(self.tokens);
+            if (self.logits_bf16.len > 0) allocator.free(self.logits_bf16);
+        }
+    };
+
+    pub fn clear(self: *DeferredPrefixSave, allocator: std.mem.Allocator) void {
+        self.active = false;
+        if (self.tokens.len > 0) {
+            allocator.free(self.tokens);
+            self.tokens = &.{};
+        }
+        if (self.logits_bf16.len > 0) {
+            allocator.free(self.logits_bf16);
+            self.logits_bf16 = &.{};
+        }
+    }
+
+    pub fn armF32(
+        self: *DeferredPrefixSave,
+        allocator: std.mem.Allocator,
+        tokens: []const u32,
+        first_tok: u32,
+        logits_f32: ?[]const f32,
+    ) void {
+        self.clear(allocator);
+        const toks_copy = allocator.dupe(u32, tokens) catch return;
+        self.tokens = toks_copy;
+        self.first_tok = first_tok;
+        if (logits_f32) |lp| {
+            if (allocator.alloc(u16, lp.len)) |lbuf| {
+                for (lp, 0..) |v, i| {
+                    const bits: u32 = @bitCast(v);
+                    lbuf[i] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+                }
+                self.logits_bf16 = lbuf;
+            } else |_| {}
+        }
+        self.active = true;
+    }
+
+    pub fn take(self: *DeferredPrefixSave) ?Taken {
+        if (!self.active) return null;
+        const out = Taken{
+            .tokens = self.tokens,
+            .first_tok = self.first_tok,
+            .logits_bf16 = self.logits_bf16,
+        };
+        self.active = false;
+        self.tokens = &.{};
+        self.logits_bf16 = &.{};
+        return out;
+    }
+};
+
 test "findChatSystemBoundary merges consecutive system turns and respects min_turn_ends" {
     const START: u32 = 248045;
     const END: u32 = 248046;

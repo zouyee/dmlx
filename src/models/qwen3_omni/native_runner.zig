@@ -221,6 +221,8 @@ pub const Qwen3OmniNativeRunner = struct {
     prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
+    pending_prefix_save: bool = false,
+    pending_prefix_first_tok: u32 = 0,
     sync_prefill_kv_next: bool = false,
     spec: native_spec.NativeSpecPlanner,
     batch_kv: [MAX_LAYERS]NativeBatchKvLayer = @splat(.{}),
@@ -399,10 +401,22 @@ pub const Qwen3OmniNativeRunner = struct {
         self.allocator.destroy(self);
     }
 
+    fn flushPendingPrefixSave(self: *Qwen3OmniNativeRunner) void {
+        if (!self.pending_prefix_save) return;
+        self.pending_prefix_save = false;
+        if (self.active_tokens.items.len >= 16) {
+            self.savePrefixSnapshot(self.pending_prefix_first_tok) catch |err| {
+                std.log.warn("[qwen3_omni_native] deferred prompt prefix save failed: {}", .{err});
+            };
+        }
+    }
+
     pub fn reset(self: *Qwen3OmniNativeRunner) !void {
+        const had_pending = self.pending_prefix_save;
+        self.flushPendingPrefixSave();
         self.spec.reset();
         self.batch_dirty = true;
-        if (self.active_tokens.items.len >= 16) {
+        if (!had_pending and self.active_tokens.items.len >= 16) {
             self.savePrefixSnapshot(null) catch |err| {
                 std.log.warn("[qwen3_omni_native] prefix snapshot save failed: {}", .{err});
             };
@@ -424,6 +438,7 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn forwardTokens(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
+        self.flushPendingPrefixSave();
         const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
         if (out_logits_f32) |dst| {
             if (dst.len < vocab) return error.OutputBufferTooSmall;
@@ -550,9 +565,8 @@ pub const Qwen3OmniNativeRunner = struct {
         self.sync_prefill_kv_next = true;
         try self.active_tokens.appendSlice(self.allocator, run_tokens);
         if (is_new_prompt and self.active_tokens.items.len >= 16) {
-            self.savePrefixSnapshot(last_id) catch |err| {
-                std.log.warn("[qwen3_omni_native] prompt prefix save failed: {}", .{err});
-            };
+            self.pending_prefix_first_tok = last_id;
+            self.pending_prefix_save = true;
         }
         if (is_new_prompt) self.spec.recordPrompt(tokens, last_id) else self.spec.recordTokens(&.{last_id});
         return last_id;
@@ -724,6 +738,7 @@ pub const Qwen3OmniNativeRunner = struct {
     /// Falls back to single-token `decode_step_argmax` when Dual-SAM has no match.
     pub fn stepSpeculative(self: *Qwen3OmniNativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
         if (out_tokens.len == 0) return 0;
+        self.flushPendingPrefixSave();
         var draft_toks: [7]u32 = undefined;
         var draft_pars: [7]i32 = undefined;
         const n_raw: usize = self.spec.queryBypass(&draft_toks, &draft_pars);
@@ -945,6 +960,7 @@ pub const Qwen3OmniNativeRunner = struct {
         const B = active_slots.len;
         if (B == 0) return;
         if (B > MAX_BATCH_SLOTS) return error.InvalidBatchSize;
+        self.flushPendingPrefixSave();
 
         // Solo fast path: avoid batch_kv packing; run directly on slot KV.
         if (B == 1) {

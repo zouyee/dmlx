@@ -5,7 +5,6 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const catalog = @import("../../catalog.zig");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
@@ -49,46 +48,6 @@ fn effectiveMaxSoftTokens(vcfg: config_mod.Gemma4VisionConfig) usize {
 
 const Gemma4VisionExtra = vis_mixin.VisionExtra(vision_native_mod.Gemma4VisionNative);
 
-fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
-    const runner: *native_runner_mod.Gemma4NativeRunner = @ptrCast(@alignCast(raw_runner));
-    const depth = speculative_mtp orelse {
-        runner.disableSpeculative();
-        return false;
-    };
-    if (depth == 0) {
-        runner.disableSpeculative();
-        return false;
-    }
-    if (catalog.loadDrafterPref(allocator, "gemma4")) |pref| {
-        defer allocator.free(pref);
-        if (std.ascii.eqlIgnoreCase(pref, "none")) {
-            runner.disableSpeculative();
-            return false;
-        }
-    }
-    runner.spec.setMaxNodes(@min(depth, 7));
-    const dir_opt = spec_common.resolveDrafterDir(
-        allocator,
-        "DMLX_GEMMA4_DFLASH2_DIR",
-        "gemma-4-31b-it-dflash2",
-        "gemma-4-31b-it-DFlash2",
-    ) catch |err| {
-        std.log.warn("[gemma4] drafter dir resolution failed ({}); staying in plain decode", .{err});
-        runner.disableSpeculative();
-        return false;
-    };
-    if (dir_opt) |dir| {
-        defer allocator.free(dir);
-        if (runner.enableDFlash2(dir, depth)) {
-            return true;
-        } else |err| {
-            std.log.warn("[gemma4] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
-        }
-    }
-    runner.disableSpeculative();
-    return false;
-}
-
 const Gemma4Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Gemma4NativeRunner,
     Gemma4VisionExtra,
@@ -96,7 +55,14 @@ const Gemma4Adapter = native_adapter.NativeModelAdapter(
         .max_batch_slots = 2,
         .stop_tokens = &gemma4_stop_tokens,
         .stop_protocol = gemma4_stop_protocol,
-        .configure_speculative = &configureSpeculativeHook,
+        .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.Gemma4NativeRunner, .{
+            .log_tag = "gemma4",
+            .pref_key = "gemma4",
+            .env_var = "DMLX_GEMMA4_DFLASH2_DIR",
+            .slug = "gemma-4-31b-it-dflash2",
+            .legacy_name = "gemma-4-31b-it-DFlash2",
+            .set_max_nodes_before = true,
+        }),
     },
 );
 

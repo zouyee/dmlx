@@ -64,10 +64,6 @@ pub const NativeFullAttnState = struct {
         self.tail_cap = 0;
     }
 
-    pub fn prefixLen(_: *const NativeFullAttnState) i32 {
-        return 0;
-    }
-
     pub fn tailLen(self: *const NativeFullAttnState) i32 {
         return self.offset;
     }

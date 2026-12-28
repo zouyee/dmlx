@@ -298,14 +298,12 @@ pub const Qwen4NativeRunner = struct {
         return qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
     }
 
-    fn swapNativeEngine(self: *Qwen4NativeRunner, tap_ids: ?[]const usize, capture_qsa_topk: bool) !void {
-        qwen4_nv.qwen4_native_sync(self.eng);
-        const next_eng = try createNativeEngine(&self.weights, &self.rt, tap_ids, capture_qsa_topk, false);
-        qwen4_nv.qwen4_native_destroy(self.eng);
-        self.eng = next_eng;
-        self.configureKvQuant(self.kv_quant_bits);
-        if (self.ane_inited) {
-            qwen4_nv.qwen4_native_attach_ane(self.eng, self.ane_qkvz, self.ane_out, self.ane_sh);
+    fn configureTapsInPlace(self: *Qwen4NativeRunner, tap_ids: []const usize, capture_qsa_topk: bool) !void {
+        var layers: [qwen4_nv.Q4_MAX_TAPS]i32 = .{-1} ** qwen4_nv.Q4_MAX_TAPS;
+        const cnt = @min(tap_ids.len, qwen4_nv.Q4_MAX_TAPS);
+        for (0..cnt) |i| layers[i] = @intCast(tap_ids[i]);
+        if (qwen4_nv.qwen4_native_set_taps(self.eng, @intCast(cnt), &layers, if (capture_qsa_topk) 1 else 0) != 0) {
+            return error.Qwen4NativeEngineCreateFailed;
         }
     }
 
@@ -366,40 +364,22 @@ pub const Qwen4NativeRunner = struct {
     }
 
     fn initQwen4DFlash2(self: *Qwen4NativeRunner, drafter_dir: []const u8) !*Qwen4NativeDFlash2 {
-        // Parallel-dequantize backbone embed_tokens into 16 KiB-aligned unified memory
-        // so Metal wraps it zero-copy for GPU-side df2_gather_embed_bf16.
-        const vocab: usize = @intCast(self.weights.embed_tokens.n);
-        const h: usize = @intCast(self.weights.embed_tokens.k);
-        const page_elems = (vocab * h + 8191) & ~@as(usize, 8191);
-        const embed_bf16 = try self.allocator.alignedAlloc(u16, .fromByteUnits(16384), page_elems);
-        errdefer self.allocator.free(embed_bf16);
-        {
-            const chunk_rows: usize = 256;
-            const n_chunks = (vocab + chunk_rows - 1) / chunk_rows;
-            const EmbedCtx = struct {
-                bw: *const Qwen4NativeWeights,
-                dst: []u16,
-                vocab: usize,
-                h: usize,
-                fn run(ctx: *const @This(), ci: usize) !void {
-                    var id_chunk: [chunk_rows]u32 = undefined;
-                    const base = ci * chunk_rows;
-                    const cnt = @min(chunk_rows, ctx.vocab - base);
-                    for (0..cnt) |i| id_chunk[i] = @intCast(base + i);
-                    try ctx.bw.dequantizeEmbedRows(id_chunk[0..cnt], ctx.dst[base * ctx.h .. (base + cnt) * ctx.h]);
-                }
-            };
-            const ectx = EmbedCtx{ .bw = &self.weights, .dst = embed_bf16, .vocab = vocab, .h = h };
-            try parallel_load.parallelFor(n_chunks, 4, &ectx, EmbedCtx.run);
-        }
+        // Wrap backbone Q4 embed_tokens directly on GPU (saves 1.02 GB CPU BF16 dequant + startup time).
+        const emb = &self.weights.embed_tokens;
         const lm = self.weights.lmHead();
-        const df2 = try Qwen4NativeDFlash2.initWithTargetSpec(self.allocator, &self.rt, drafter_dir, .{
-            .vocab_size = @intCast(vocab),
+        return Qwen4NativeDFlash2.initWithTargetSpec(self.allocator, &self.rt, drafter_dir, .{
+            .vocab_size = emb.n,
             .vocab_split = 148288,
             .vocab_trail = 248000,
             .subset_split = 98304,
             .softcap_after = 0,
-            .embed_bf16 = .{ .ptr = embed_bf16.ptr, .nbytes = embed_bf16.len * 2 },
+            .embed_q4 = .{
+                .w = .{ .ptr = emb.w.constPtr(), .nbytes = emb.w.nbytes() },
+                .scales = .{ .ptr = emb.scales.constPtr(), .nbytes = emb.scales.nbytes() },
+                .biases = .{ .ptr = emb.biases.constPtr(), .nbytes = emb.biases.nbytes() },
+                .k = emb.k,
+                .n = emb.n,
+            },
             .lm_head = .{
                 .w = .{ .ptr = lm.w.constPtr(), .nbytes = lm.w.nbytes() },
                 .scales = .{ .ptr = lm.scales.constPtr(), .nbytes = lm.scales.nbytes() },
@@ -408,8 +388,6 @@ pub const Qwen4NativeRunner = struct {
                 .n = lm.n,
             },
         });
-        df2.embed_bf16_owned = embed_bf16;
-        return df2;
     }
 
     pub fn enableDFlash2(self: *Qwen4NativeRunner, drafter_dir: []const u8, max_draft: usize) !void {
@@ -417,7 +395,7 @@ pub const Qwen4NativeRunner = struct {
         if (ds2_mod.isDSpine2Dir(self.allocator, drafter_dir)) {
             const ds2 = try Qwen4NativeDSpine2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
             errdefer ds2.deinit();
-            try self.swapNativeEngine(&ds2_mod.dspine2_tap_ids, true);
+            try self.configureTapsInPlace(&ds2_mod.dspine2_tap_ids, true);
             self.ds2 = ds2;
             self.max_draft_nodes = @min(@max(max_draft, 1), 7);
             self.spec.setMaxNodes(self.max_draft_nodes);
@@ -433,7 +411,7 @@ pub const Qwen4NativeRunner = struct {
         }
         const df2 = try self.initQwen4DFlash2(drafter_dir);
         errdefer df2.deinit();
-        try self.swapNativeEngine(df2.cfg.target_layer_ids[0..df2.cfg.target_layer_count], false);
+        try self.configureTapsInPlace(df2.cfg.target_layer_ids[0..df2.cfg.target_layer_count], false);
         // Qwen4's S=8 MoE verify tile has low marginal per-row cost and switches between
         // FP32 QMV (cnt<=2) and BF16 MMA (cnt>=3) by routed expert count. Keeping greedy
         // drafting on the static block_size=8 defaults (use_cal=false, tau=1.5, unpruned
@@ -713,7 +691,9 @@ pub const Qwen4NativeRunner = struct {
             .gdn_states = &gdn_views,
             .full_states = &full_views,
         };
-        if (self.df2) |df2| df2.sync();
+        if (want_taps) {
+            if (self.df2) |df2| df2.sync();
+        }
         var pout: qwen4_nv.Qwen4PrefillOutputs = std.mem.zeroes(qwen4_nv.Qwen4PrefillOutputs);
         if (qwen4_nv.qwen4_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
             return error.Qwen4NativePrefillFailed;

@@ -96,10 +96,6 @@ pub const MuseGlimmerVisionConfig = struct {
         }
         return (idx + 1) % 4 == 0 or idx + 1 == self.num_hidden_layers;
     }
-
-    pub fn patchDim(self: *const MuseGlimmerVisionConfig) usize {
-        return self.patch_temporal * 3 * self.patch_size * self.patch_size;
-    }
 };
 
 pub const MuseGlimmerConfig = struct {

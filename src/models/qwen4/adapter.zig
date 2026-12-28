@@ -5,7 +5,6 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const catalog = @import("../../catalog.zig");
 const generation = @import("../../generation.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
@@ -35,42 +34,6 @@ fn resolveQwen4DrafterDir(allocator: std.mem.Allocator) !?[]u8 {
     return spec_common.resolveDrafterDir(allocator, "DMLX_QWEN4_DFLASH2_DIR", "qwen4-35b-a3b-dflash2", "Qwen4-35B-A3B-Dflash2");
 }
 
-fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
-    const runner: *native_runner_mod.Qwen4NativeRunner = @ptrCast(@alignCast(raw_runner));
-    const depth = speculative_mtp orelse {
-        runner.disableSpeculative();
-        return false;
-    };
-    if (depth == 0) {
-        runner.disableSpeculative();
-        return false;
-    }
-    if (catalog.loadDrafterPref(allocator, "qwen4")) |pref| {
-        defer allocator.free(pref);
-        if (std.ascii.eqlIgnoreCase(pref, "none")) {
-            runner.disableSpeculative();
-            return false;
-        }
-    }
-    const dir_opt = resolveQwen4DrafterDir(allocator) catch |err| {
-        std.log.warn("[qwen4] Zero-MLX native drafter dir resolution failed ({}); staying in plain decode", .{err});
-        runner.disableSpeculative();
-        return false;
-    };
-    const dir = dir_opt orelse {
-        std.log.warn("[qwen4] Zero-MLX native DSpine/DFlash2 drafter not found; staying in plain decode", .{});
-        runner.disableSpeculative();
-        return false;
-    };
-    defer allocator.free(dir);
-    runner.enableDFlash2(dir, depth) catch |err| {
-        std.log.warn("[qwen4] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
-        runner.disableSpeculative();
-        return false;
-    };
-    return true;
-}
-
 const Qwen4Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Qwen4NativeRunner,
     void,
@@ -78,7 +41,11 @@ const Qwen4Adapter = native_adapter.NativeModelAdapter(
         .max_batch_slots = 16,
         .stop_tokens = &qwen4_stop_tokens,
         .stop_protocol = qwen4_stop_protocol,
-        .configure_speculative = &configureSpeculativeHook,
+        .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.Qwen4NativeRunner, .{
+            .log_tag = "qwen4",
+            .pref_key = "qwen4",
+            .resolver = &resolveQwen4DrafterDir,
+        }),
     },
 );
 

@@ -136,35 +136,10 @@ pub const Dsv4NativeRunner = struct {
         const floor_slots = @max(@as(usize, 32), cache_slots / 3);
         const n_io_threads = std.math.clamp(runtime_config.envUsize("DMLX_DSV4_IO_THREADS") orelse 6, 1, 18);
 
-        const self = try allocator.create(Dsv4NativeRunner);
-        errdefer allocator.destroy(self);
-
-        var rt = try metal_runtime.MetalRuntime.init(0.70);
-        errdefer rt.deinit();
-        const dev = rt.device() orelse return error.MetalDeviceUnavailable;
-        const queue = rt.queue() orelse return error.MetalQueueUnavailable;
-
-        const shared_lib = metal_shim.compileLibrary(
-            dev,
-            mla_mod.moe_kernel_msl.ptr,
-            false,
-            true,
-            3,
-            1,
-            "dsv4_moe_kernel",
-        ) orelse return error.ShaderCompileFailed;
-        errdefer {
-            var tmp: ?*anyopaque = shared_lib;
-            metal_shim.release(&tmp);
-        }
-
         const max_kv: usize = if (runtime_config.envUsize("DMLX_DSV4_MAX_SEQ")) |s|
             std.math.clamp(s, 256, 65536)
         else
             8192;
-
-        var kv_cache = try kv_mod.Dsv4KvCache.init(allocator, dev, n_layers, max_kv, cfg.kv_lora_rank);
-        errdefer kv_cache.deinit();
 
         const mla_cfg = mla_mod.MlaConfig{
             .dim = dim,
@@ -179,10 +154,6 @@ pub const Dsv4NativeRunner = struct {
             .rms_norm_eps = cfg.rms_norm_eps,
             .max_batch_tokens = MAX_CHUNK,
         };
-        var mla = try mla_mod.Dsv4Mla.init(allocator, dev, queue, shared_lib, mla_cfg);
-        errdefer mla.deinit();
-        try mla.loadLayers(store.weights.attn[0..n_layers]);
-
         const moe_cfg = moe_mod.MoeConfig{
             .n_layers = n_layers,
             .dim = dim,
@@ -199,22 +170,6 @@ pub const Dsv4NativeRunner = struct {
             .n_io_threads = n_io_threads,
             .half_life_steps = 64.0,
         };
-        var moe = try moe_mod.Dsv4MoeExecutor.init(allocator, dev, queue, shared_lib, moe_cfg, layer_specs);
-        errdefer moe.deinit();
-        try moe.loadWeights(&store.weights);
-
-        const residual_buf = try allocator.alloc(f32, MAX_CHUNK * MHC_MULT * dim);
-        errdefer allocator.free(residual_buf);
-        const sublayer_in = try allocator.alloc(f32, MAX_CHUNK * dim);
-        errdefer allocator.free(sublayer_in);
-        const normed_buf = try allocator.alloc(f32, MAX_CHUNK * dim);
-        errdefer allocator.free(normed_buf);
-        const attn_out = try allocator.alloc(f32, MAX_CHUNK * dim);
-        errdefer allocator.free(attn_out);
-        const ffn_out = try allocator.alloc(f32, MAX_CHUNK * dim);
-        errdefer allocator.free(ffn_out);
-        const logits_buf = try allocator.alloc(f32, cfg.vocab_size);
-        errdefer allocator.free(logits_buf);
 
         var dspark_opt: ?dspark_mod.DSparkEngine = null;
         var dspark_draft_logits: []f32 = &.{};
@@ -224,7 +179,6 @@ pub const Dsv4NativeRunner = struct {
             if (dspark_draft_logits.len > 0) allocator.free(dspark_draft_logits);
             if (dspark_hidden3_batch.len > 0) allocator.free(dspark_hidden3_batch);
         }
-
         const effective_dspark_dir = dspark_dir_opt orelse runtime_config.dsv4DsparkDir();
         if (effective_dspark_dir) |ddir| {
             if (dspark_mod.DSparkEngine.init(allocator, ddir, packed_dir, cfg.vocab_size)) |ds| {
@@ -237,28 +191,21 @@ pub const Dsv4NativeRunner = struct {
             }
         }
 
-        self.* = .{
-            .allocator = allocator,
-            .config = cfg,
-            .weight_store = store,
-            .weights = store.weights,
-            .rt = rt,
-            .shared_lib = shared_lib,
-            .kv_cache = kv_cache,
-            .mla = mla,
-            .moe = moe,
-            .dspark = dspark_opt,
-            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 5, model_path),
-            .residual_buf = residual_buf,
-            .sublayer_in = sublayer_in,
-            .normed_buf = normed_buf,
-            .attn_out = attn_out,
-            .ffn_out = ffn_out,
-            .logits_buf = logits_buf,
-            .dspark_draft_logits = dspark_draft_logits,
-            .dspark_hidden3_batch = dspark_hidden3_batch,
-            .layer_paths = layer_paths,
-        };
+        const self = try initWithComponents(
+            allocator,
+            cfg,
+            store,
+            store.weights,
+            mla_cfg,
+            moe_cfg,
+            layer_specs,
+            max_kv,
+            native_spec.NativeSpecPlanner.initWithCalibration(allocator, 5, model_path),
+            layer_paths,
+            dspark_opt,
+            dspark_draft_logits,
+            dspark_hidden3_batch,
+        );
         std.log.info(
             "[dsv4] Pure-Zig Metal runner ready (layers={d}, vocab={d}, kv_max={d}, lrfu_slots={d}, floor={d})",
             .{ n_layers, cfg.vocab_size, max_kv, cache_slots, floor_slots },
@@ -277,6 +224,41 @@ pub const Dsv4NativeRunner = struct {
         layer_specs: []const streaming_mod.LayerBlobSpec,
         max_kv: usize,
     ) !*Dsv4NativeRunner {
+        return initWithComponents(
+            allocator,
+            cfg,
+            null,
+            weights,
+            mla_cfg,
+            moe_cfg,
+            layer_specs,
+            max_kv,
+            native_spec.NativeSpecPlanner.init(allocator, 5),
+            &.{},
+            null,
+            &.{},
+            &.{},
+        );
+    }
+
+    fn initWithComponents(
+        allocator: std.mem.Allocator,
+        cfg: config_mod.DSV4NativeConfig,
+        weight_store: ?native_loader.NativeWeightStore,
+        weights: weights_mod.EngineWeights,
+        mla_cfg: mla_mod.MlaConfig,
+        moe_cfg: moe_mod.MoeConfig,
+        layer_specs: []const streaming_mod.LayerBlobSpec,
+        max_kv: usize,
+        spec: native_spec.NativeSpecPlanner,
+        layer_paths: [][]u8,
+        dspark_opt: ?dspark_mod.DSparkEngine,
+        dspark_draft_logits: []f32,
+        dspark_hidden3_batch: []f32,
+    ) !*Dsv4NativeRunner {
+        var spec_mut = spec;
+        errdefer spec_mut.deinit();
+
         const self = try allocator.create(Dsv4NativeRunner);
         errdefer allocator.destroy(self);
 
@@ -329,20 +311,24 @@ pub const Dsv4NativeRunner = struct {
         self.* = .{
             .allocator = allocator,
             .config = cfg,
-            .weight_store = null,
+            .weight_store = weight_store,
             .weights = weights,
             .rt = rt,
             .shared_lib = shared_lib,
             .kv_cache = kv_cache,
             .mla = mla,
             .moe = moe,
-            .spec = native_spec.NativeSpecPlanner.init(allocator, 5),
+            .dspark = dspark_opt,
+            .spec = spec_mut,
             .residual_buf = residual_buf,
             .sublayer_in = sublayer_in,
             .normed_buf = normed_buf,
             .attn_out = attn_out,
             .ffn_out = ffn_out,
             .logits_buf = logits_buf,
+            .dspark_draft_logits = dspark_draft_logits,
+            .dspark_hidden3_batch = dspark_hidden3_batch,
+            .layer_paths = layer_paths,
         };
         return self;
     }

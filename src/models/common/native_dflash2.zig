@@ -103,6 +103,7 @@ pub const TargetSpec = struct {
     draft_bits: i32 = 4,
     embed_scale: f32 = 1.0,
     embed_tied_q4: bool = false,
+    embed_q4: q38_nv.Qwen38Q4View = .{ .w = .{ .ptr = null, .nbytes = 0 }, .scales = .{ .ptr = null, .nbytes = 0 }, .biases = .{ .ptr = null, .nbytes = 0 }, .k = 0, .n = 0 },
     embed_bf16: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
     embed_norm_f32: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
     lm_head: q38_nv.Qwen38Q4View,
@@ -446,6 +447,7 @@ pub const Qwen4NativeDFlash2 = struct {
             .runtime = @ptrCast(rt.handle),
             .embed_scale = target.embed_scale,
             .embed_tied_q4 = if (target.embed_tied_q4) 1 else 0,
+            .embed_q4 = target.embed_q4,
         };
 
         const eng = df2_nv.dflash2_native_create(&desc) orelse return error.DFlash2NativeCreateFailed;

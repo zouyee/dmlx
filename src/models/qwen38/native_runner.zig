@@ -1156,7 +1156,7 @@ pub const Qwen38NativeRunner = struct {
             }
             if (vout.tap_bf16) |tp| {
                 if (slot == 0) {
-                    try d.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
+                    try d.observeTapDeferred(tp, @intCast(L), accepted_path[0..acc_len]);
                 } else {
                     var paths: [1][8]i32 = .{@splat(0)};
                     const n_obs = @min(acc_len, 8);

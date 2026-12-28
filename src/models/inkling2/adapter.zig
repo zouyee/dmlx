@@ -5,7 +5,6 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const catalog = @import("../../catalog.zig");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const inkling2_vit_native = @import("../../vision/inkling2_vit_native.zig");
@@ -16,7 +15,6 @@ const native_adapter = @import("../common/native_adapter.zig");
 const vis_mixin = @import("../common/vision_adapter_mixin.zig");
 const native_runner_mod = @import("native_runner.zig");
 
-const posix = @cImport(@cInclude("unistd.h"));
 const drafter_companion_dir = "Inkling-2-Mini-DFlash2";
 
 // Inkling-2 stop token: `<|return|>` (200006).
@@ -27,89 +25,7 @@ pub const inkling2_stop_protocol = generation.StopProtocol{
     .tool_protocol = .inkling_channel,
 };
 
-fn isDrafterDir(allocator: std.mem.Allocator, dir: []const u8) bool {
-    for ([_][]const u8{ "config.json", "model.safetensors" }) |file| {
-        const path = std.fs.path.joinZ(allocator, &.{ dir, file }) catch return false;
-        defer allocator.free(path);
-        if (posix.access(path.ptr, posix.F_OK) != 0) return false;
-    }
-    return true;
-}
-
-fn hasVisionTower(allocator: std.mem.Allocator, model_path: []const u8) !bool {
-    var index = try native_st.buildIndex(allocator, model_path);
-    defer index.deinit();
-    var it = index.entries.iterator();
-    while (it.next()) |entry| {
-        const k = entry.key_ptr.*;
-        if (std.mem.startsWith(u8, k, "model.vision_tower.") or
-            std.mem.startsWith(u8, k, "vision_tower.") or
-            std.mem.indexOf(u8, k, "vision_tower.") != null)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 const Inkling2VisionExtra = vis_mixin.VisionExtra(inkling2_vit_native.Inkling2VitNative);
-
-fn configureSpeculativeHook(
-    raw_runner: *anyopaque,
-    model_path: []const u8,
-    allocator: std.mem.Allocator,
-    speculative_mtp: ?usize,
-) bool {
-    const runner: *native_runner_mod.Inkling2NativeRunner = @ptrCast(@alignCast(raw_runner));
-    const depth = speculative_mtp orelse {
-        runner.disableSpeculative();
-        return false;
-    };
-    if (depth == 0) {
-        runner.disableSpeculative();
-        return false;
-    }
-    if (catalog.loadDrafterPref(allocator, "inkling2")) |pref| {
-        defer allocator.free(pref);
-        if (std.ascii.eqlIgnoreCase(pref, "none")) {
-            runner.disableSpeculative();
-            return false;
-        }
-    }
-    const resolved = spec_common.resolveDrafterDir(
-        allocator,
-        "DMLX_INKLING2_DFLASH2_DIR",
-        "inkling-2-mini-dflash2",
-        drafter_companion_dir,
-    ) catch null;
-    defer if (resolved) |p| allocator.free(p);
-
-    const parent = std.fs.path.dirname(model_path) orelse ".";
-    const local_candidates = [_][]const u8{
-        std.fs.path.join(allocator, &.{ model_path, "drafter" }) catch {
-            runner.disableSpeculative();
-            return false;
-        },
-        std.fs.path.join(allocator, &.{ parent, drafter_companion_dir }) catch {
-            runner.disableSpeculative();
-            return false;
-        },
-    };
-    defer for (local_candidates) |p| allocator.free(p);
-    const dir: []const u8 = if (resolved) |r| r else blk: {
-        for (local_candidates) |cand| {
-            if (isDrafterDir(allocator, cand)) break :blk cand;
-        }
-        runner.disableSpeculative();
-        return false;
-    };
-    runner.enableDFlash2(dir, depth) catch |err| {
-        std.log.warn("[inkling2] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
-        runner.disableSpeculative();
-        return false;
-    };
-    return true;
-}
 
 const Inkling2Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Inkling2NativeRunner,
@@ -118,7 +34,14 @@ const Inkling2Adapter = native_adapter.NativeModelAdapter(
         .max_batch_slots = 4,
         .stop_tokens = &inkling2_stop_tokens,
         .stop_protocol = inkling2_stop_protocol,
-        .configure_speculative_with_path = &configureSpeculativeHook,
+        .configure_speculative_with_path = spec_common.makeConfigureWithPathHook(native_runner_mod.Inkling2NativeRunner, .{
+            .log_tag = "inkling2",
+            .pref_key = "inkling2",
+            .env_var = "DMLX_INKLING2_DFLASH2_DIR",
+            .slug = "inkling-2-mini-dflash2",
+            .legacy_name = drafter_companion_dir,
+            .local_companion = drafter_companion_dir,
+        }),
     },
 );
 
@@ -190,7 +113,7 @@ pub fn load(
     defer allocator.free(cfg_bytes);
     const runner = try native_runner_mod.Inkling2NativeRunner.init(allocator, cfg_bytes, model_path);
     errdefer runner.deinit();
-    const vision_available = try hasVisionTower(allocator, model_path);
+    const vision_available = runner.has_vision_tower;
     const vision_ops: ?generation.VisionOps = if (vision_available) .{
         .image_token_id = runner.cfg.image_token_id,
         .block_format = .inkling2,

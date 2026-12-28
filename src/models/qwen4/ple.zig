@@ -239,19 +239,18 @@ const PlePool = struct {
         _ = unistd.pthread_mutex_unlock(&mu);
     }
 
-    fn processItem(idx: usize) bool {
-        const nh = job_heads.len;
-        const w_row_b = job_w_row_b;
-        const s_row_b = job_s_row_b;
-        const h = idx % nh;
-        const r = job_rows[idx];
-        const hm = job_heads[h];
-        if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) {
-            recordErr(error.InvalidPleRow);
-            return false;
-        }
+    fn readCachedRow(
+        hm: HeadTableMeta,
+        h: usize,
+        r: i64,
+        w_dst: []u8,
+        s_dst: []u8,
+        b_dst: []u8,
+    ) !void {
+        if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) return error.InvalidPleRow;
         const row: u64 = @intCast(r);
-        const w_dst = job_w_buf[idx * w_row_b .. (idx + 1) * w_row_b];
+        const w_row_b = hm.weight_row_bytes;
+        const s_row_b = hm.scales_row_bytes;
         if (h < head_mus.len and hm.w_cache_tags != null and hm.w_cache_data != null) {
             const tags = hm.w_cache_tags.?;
             const data = hm.w_cache_data.?;
@@ -262,40 +261,71 @@ const PlePool = struct {
             if (hit) @memcpy(w_dst, c_slice);
             _ = unistd.pthread_mutex_unlock(&head_mus[h]);
             if (!hit) {
-                preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b) catch |e| {
-                    recordErr(e);
-                    return false;
-                };
+                try preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b);
                 _ = unistd.pthread_mutex_lock(&head_mus[h]);
                 @memcpy(c_slice, w_dst);
                 tags[slot] = row;
                 _ = unistd.pthread_mutex_unlock(&head_mus[h]);
             }
         } else {
-            preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b) catch |e| {
-                recordErr(e);
-                return false;
-            };
+            try preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b);
         }
         if (hm.scales_host) |sh| {
             const off: usize = @intCast(row * s_row_b);
-            @memcpy(job_s_buf[idx * s_row_b .. (idx + 1) * s_row_b], sh[off .. off + s_row_b]);
+            @memcpy(s_dst, sh[off .. off + s_row_b]);
         } else {
-            preadExact(hm.fd, job_s_buf[idx * s_row_b .. (idx + 1) * s_row_b], hm.scales_off + row * s_row_b) catch |e| {
-                recordErr(e);
-                return false;
-            };
+            try preadExact(hm.fd, s_dst, hm.scales_off + row * s_row_b);
         }
         if (hm.biases_host) |bh| {
             const off: usize = @intCast(row * s_row_b);
-            @memcpy(job_b_buf[idx * s_row_b .. (idx + 1) * s_row_b], bh[off .. off + s_row_b]);
+            @memcpy(b_dst, bh[off .. off + s_row_b]);
         } else {
-            preadExact(hm.fd, job_b_buf[idx * s_row_b .. (idx + 1) * s_row_b], hm.biases_off + row * s_row_b) catch |e| {
-                recordErr(e);
-                return false;
-            };
+            try preadExact(hm.fd, b_dst, hm.biases_off + row * s_row_b);
         }
+    }
+
+    fn processItem(idx: usize) bool {
+        const nh = job_heads.len;
+        const w_row_b = job_w_row_b;
+        const s_row_b = job_s_row_b;
+        const h = idx % nh;
+        readCachedRow(
+            job_heads[h],
+            h,
+            job_rows[idx],
+            job_w_buf[idx * w_row_b .. (idx + 1) * w_row_b],
+            job_s_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+            job_b_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+        ) catch |e| {
+            recordErr(e);
+            return false;
+        };
         return true;
+    }
+
+    fn readInline(
+        heads: []const HeadTableMeta,
+        rows: []const i64,
+        w_buf: []u8,
+        s_buf: []u8,
+        b_buf: []u8,
+        w_row_b: usize,
+        s_row_b: usize,
+        total_rows: usize,
+    ) !void {
+        ensureInit();
+        const nh = heads.len;
+        for (0..total_rows) |idx| {
+            const h = idx % nh;
+            try readCachedRow(
+                heads[h],
+                h,
+                rows[idx],
+                w_buf[idx * w_row_b .. (idx + 1) * w_row_b],
+                s_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+                b_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+            );
+        }
     }
 
     fn runSlice(ti: usize, n_total: usize) void {
@@ -592,34 +622,8 @@ pub const PleTableStore = struct {
         const b_buf = try self.allocator.alignedAlloc(u8, .@"2", total_rows * s_row_b);
         errdefer self.allocator.free(b_buf);
 
-        // Read rows from safetensors via pread. For S < 4 (single-token decode),
-        // run inline with zero thread overhead; for verify (S=4..16) and prefill
-        // (S >= 16), fan out across 8-12 threads to saturate Apple NVMe queue depth!
         if (seq_len < 4) {
-            for (0..seq_len) |t| {
-                const base = t * num_heads;
-                for (0..num_heads) |h| {
-                    const idx = base + h;
-                    const r = rows[idx];
-                    const hm = self.heads[h];
-                    if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) return error.InvalidPleRow;
-                    const row: u64 = @intCast(r);
-
-                    try preadExact(hm.fd, w_buf[idx * w_row_b .. (idx + 1) * w_row_b], hm.weight_off + row * w_row_b);
-                    if (hm.scales_host) |sh| {
-                        const off: usize = @intCast(row * s_row_b);
-                        @memcpy(s_buf[idx * s_row_b .. (idx + 1) * s_row_b], sh[off .. off + s_row_b]);
-                    } else {
-                        try preadExact(hm.fd, s_buf[idx * s_row_b .. (idx + 1) * s_row_b], hm.scales_off + row * s_row_b);
-                    }
-                    if (hm.biases_host) |bh| {
-                        const off: usize = @intCast(row * s_row_b);
-                        @memcpy(b_buf[idx * s_row_b .. (idx + 1) * s_row_b], bh[off .. off + s_row_b]);
-                    } else {
-                        try preadExact(hm.fd, b_buf[idx * s_row_b .. (idx + 1) * s_row_b], hm.biases_off + row * s_row_b);
-                    }
-                }
-            }
+            try PlePool.readInline(self.heads, rows, w_buf, s_buf, b_buf, w_row_b, s_row_b, total_rows);
         } else {
             try PlePool.dispatch(self.heads, rows, w_buf, s_buf, b_buf, w_row_b, s_row_b, total_rows);
         }
@@ -689,14 +693,18 @@ pub const PleTableStore = struct {
         const total_rows = seq_len * num_heads;
         const w_row_b: usize = @intCast(self.packed_cols * 4);
         const s_row_b: usize = @intCast(self.scale_cols * 2);
-        if (total_rows <= 128 and w_row_b <= 64 and s_row_b <= 4 and seq_len >= 4) {
+        if (total_rows <= 128 and w_row_b <= 64 and s_row_b <= 4) {
             var w_stack: [128 * 64]u8 align(4) = undefined;
             var s_stack: [128 * 4]u8 align(2) = undefined;
             var b_stack: [128 * 4]u8 align(2) = undefined;
             const w_sl = w_stack[0 .. total_rows * w_row_b];
             const s_sl = s_stack[0 .. total_rows * s_row_b];
             const b_sl = b_stack[0 .. total_rows * s_row_b];
-            PlePool.dispatch(self.heads, rows, w_sl, s_sl, b_sl, w_row_b, s_row_b, total_rows) catch return false;
+            if (seq_len < 4) {
+                PlePool.readInline(self.heads, rows, w_sl, s_sl, b_sl, w_row_b, s_row_b, total_rows) catch return false;
+            } else {
+                PlePool.dispatch(self.heads, rows, w_sl, s_sl, b_sl, w_row_b, s_row_b, total_rows) catch return false;
+            }
             const raw: RawBuffers = .{
                 .allocator = self.allocator,
                 .w_buf = w_sl,

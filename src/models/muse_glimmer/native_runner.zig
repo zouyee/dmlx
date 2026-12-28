@@ -140,31 +140,35 @@ const MuseTraits = struct {
     ) !c_abi_runner.DFlash2InitResult {
         const vocab: usize = cfg.text.vocab_size;
         const h: usize = cfg.text.hidden_size;
-        const embed_bf16 = try allocator.alloc(u16, vocab * h);
-        errdefer allocator.free(embed_bf16);
+        const use_q4_embed = (embed_tokens.weight_kind == q4_weight_kind and embed_tokens.group_size == 64 and (h & 63) == 0);
+        var embed_bf16: ?[]u16 = null;
+        errdefer if (embed_bf16) |eb| allocator.free(eb);
+        if (!use_q4_embed) {
+            const eb = try allocator.alloc(u16, vocab * h);
+            embed_bf16 = eb;
+            const chunk_rows: usize = 4096;
+            const n_chunks = (vocab + chunk_rows - 1) / chunk_rows;
+            const DeqCtx = struct {
+                emb: *const nw.RawLinear,
+                dst: []u16,
+                vocab: usize,
+                h: usize,
 
-        const chunk_rows: usize = 4096;
-        const n_chunks = (vocab + chunk_rows - 1) / chunk_rows;
-        const DeqCtx = struct {
-            emb: *const nw.RawLinear,
-            dst: []u16,
-            vocab: usize,
-            h: usize,
-
-            fn run(ctx: *const @This(), ci: usize) !void {
-                var row_f32: [8192]f32 = undefined;
-                const row = row_f32[0..ctx.h];
-                const start = ci * chunk_rows;
-                const end = @min(start + chunk_rows, ctx.vocab);
-                for (start..end) |tid| {
-                    ctx.emb.dequantRowF32(@intCast(tid), ctx.vocab, ctx.h, 1.0, row);
-                    const dst_row = ctx.dst[tid * ctx.h .. (tid + 1) * ctx.h];
-                    for (row, 0..) |v, c| dst_row[c] = st_mod.f32ToBf16(v);
+                fn run(ctx: *const @This(), ci: usize) !void {
+                    var row_f32: [8192]f32 = undefined;
+                    const row = row_f32[0..ctx.h];
+                    const start = ci * chunk_rows;
+                    const end = @min(start + chunk_rows, ctx.vocab);
+                    for (start..end) |tid| {
+                        ctx.emb.dequantRowF32(@intCast(tid), ctx.vocab, ctx.h, 1.0, row);
+                        const dst_row = ctx.dst[tid * ctx.h .. (tid + 1) * ctx.h];
+                        for (row, 0..) |v, c| dst_row[c] = st_mod.f32ToBf16(v);
+                    }
                 }
-            }
-        };
-        const dctx = DeqCtx{ .emb = embed_tokens, .dst = embed_bf16, .vocab = vocab, .h = h };
-        try parallel_load.parallelFor(n_chunks, 4, &dctx, DeqCtx.run);
+            };
+            const dctx = DeqCtx{ .emb = embed_tokens, .dst = eb, .vocab = vocab, .h = h };
+            try parallel_load.parallelFor(n_chunks, 4, &dctx, DeqCtx.run);
+        }
 
         const lm_q38: q38_nv.Qwen38Q4View = .{
             .w = .{ .ptr = lm_src.w.constPtr(), .nbytes = lm_src.w.nbytes() },
@@ -173,6 +177,13 @@ const MuseTraits = struct {
             .k = lm_src.k,
             .n = lm_src.n,
         };
+        const emb_q38: q38_nv.Qwen38Q4View = if (use_q4_embed) .{
+            .w = .{ .ptr = embed_tokens.w.constPtr(), .nbytes = embed_tokens.w.nbytes() },
+            .scales = .{ .ptr = embed_tokens.scales.constPtr(), .nbytes = embed_tokens.scales.nbytes() },
+            .biases = .{ .ptr = embed_tokens.biases.constPtr(), .nbytes = embed_tokens.biases.nbytes() },
+            .k = embed_tokens.k,
+            .n = embed_tokens.n,
+        } else .{ .w = .{ .ptr = null, .nbytes = 0 }, .scales = .{ .ptr = null, .nbytes = 0 }, .biases = .{ .ptr = null, .nbytes = 0 }, .k = 0, .n = 0 };
         const draft_bits: i32 = blk_db: {
             if (std.c.getenv("DMLX_DF2_DRAFT_BITS")) |raw| {
                 const v = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 4;
@@ -195,7 +206,8 @@ const MuseTraits = struct {
             .final_logit_softcap = 0.0,
             .output_multiplier = 1.0,
             .draft_bits = draft_bits,
-            .embed_bf16 = .{ .ptr = embed_bf16.ptr, .nbytes = embed_bf16.len * 2 },
+            .embed_q4 = emb_q38,
+            .embed_bf16 = if (embed_bf16) |eb| .{ .ptr = eb.ptr, .nbytes = eb.len * 2 } else .{ .ptr = null, .nbytes = 0 },
             .lm_head = lm_q38,
         });
         return .{ .df2 = df2, .tap_shift = 0, .embed_bf16_host = embed_bf16 };
@@ -317,7 +329,7 @@ const MuseTraits = struct {
         const n_vis_rows = vision_embeds_f32.len / h;
 
         try runner.reset();
-        const prefill_chunk = c_abi_runner.effectivePrefillChunk();
+        const prefill_chunk = c_abi_runner.effectivePrefillChunkForDevice(runner.rt.hasNax());
         const chunk_buf = try runner.allocator.alloc(f32, prefill_chunk * h);
         defer runner.allocator.free(chunk_buf);
 

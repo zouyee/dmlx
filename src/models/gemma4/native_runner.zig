@@ -336,7 +336,7 @@ const Gemma4Traits = struct {
         const embed_scale = runner.cfg.text.embedScale();
 
         try runner.reset();
-        const prefill_chunk = c_abi_runner.effectivePrefillChunk();
+        const prefill_chunk = c_abi_runner.effectivePrefillChunkForDevice(runner.rt.hasNax());
         var buf_cap: usize = prefill_chunk;
         var chunk_buf = try runner.allocator.alloc(f32, buf_cap * h);
         defer runner.allocator.free(chunk_buf);

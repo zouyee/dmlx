@@ -40,6 +40,7 @@ pub const NativeSpecPlanner = struct {
     pos_reached: [native_cal.MAX_DRAFT + 1]f32 = .{0.0} ** (native_cal.MAX_DRAFT + 1),
     pos_accepted: [native_cal.MAX_DRAFT + 1]f32 = .{0.0} ** (native_cal.MAX_DRAFT + 1),
     cal: ?NativeCalibration = null,
+    logits_scratch: []f32 = &.{},
 
     pub fn init(allocator: std.mem.Allocator, max_nodes: usize) NativeSpecPlanner {
         if (max_nodes == 0) {
@@ -82,8 +83,21 @@ pub const NativeSpecPlanner = struct {
             }
             cal.deinit();
         }
+        if (self.logits_scratch.len > 0) {
+            self.allocator.free(self.logits_scratch);
+            self.logits_scratch = &.{};
+        }
         self.sam.deinit(self.allocator);
         self.history.deinit(self.allocator);
+    }
+
+    pub fn ensureLogitsScratch(self: *NativeSpecPlanner, vocab_size: usize) ![]f32 {
+        if (self.logits_scratch.len < vocab_size) {
+            const grown = try self.allocator.alloc(f32, vocab_size);
+            if (self.logits_scratch.len > 0) self.allocator.free(self.logits_scratch);
+            self.logits_scratch = grown;
+        }
+        return self.logits_scratch[0..vocab_size];
     }
 
     pub fn calibrationPtr(self: *NativeSpecPlanner) ?*NativeCalibration {
@@ -778,22 +792,6 @@ pub fn fillRowSampleParams(
     }
 }
 
-/// Unpack GPU-committed speculative tokens/path (`gpu_committed`) into caller output buffers.
-pub fn unpackCommittedTokens(
-    committed_len: i32,
-    committed_tokens: []const u32,
-    committed_path: []const i32,
-    out_path: []i32,
-    out_tokens: []u32,
-) usize {
-    const acc_len: usize = @min(@as(usize, @intCast(@max(committed_len, 1))), @min(out_tokens.len, out_path.len));
-    for (0..acc_len) |i| {
-        out_tokens[i] = committed_tokens[i];
-        out_path[i] = committed_path[i];
-    }
-    return acc_len;
-}
-
 /// Single-token non-speculative fallback shared across native runners when no
 /// drafter or bypass candidate is available (`n_draft == 0` or `df2 == null`).
 pub fn plainStepFallback(
@@ -805,8 +803,7 @@ pub fn plainStepFallback(
 ) !usize {
     const one = [_]u32{anchor_tok};
     if (sample_params) |p| {
-        const logits = try runner.allocator.alloc(f32, vocab_size);
-        defer runner.allocator.free(logits);
+        const logits = try runner.spec.ensureLogitsScratch(vocab_size);
         _ = try runner.forwardTokens(&one, logits);
         out_tokens[0] = verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
     } else {

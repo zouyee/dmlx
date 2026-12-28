@@ -927,22 +927,27 @@ pub fn loadSwitchGateUp(
         const ui = idx.get(u_name) orelse return error.MissingTensor;
         const g_len: usize = @intCast(gi.data_len);
         const u_len: usize = @intCast(ui.data_len);
-        const g_tmp = try alloc.alloc(u8, g_len);
-        defer alloc.free(g_tmp);
-        const u_tmp = try alloc.alloc(u8, u_len);
-        defer alloc.free(u_tmp);
-        try idx.preadInto(pool, g_name, g_tmp);
-        try idx.preadInto(pool, u_name, u_tmp);
-
         var buf = try rt.allocBuf(g_len + u_len, false);
         errdefer rt.freeBuf(&buf);
         const dst: [*]u8 = @ptrCast(buf.ptr().?);
         const e_g = g_len / eff_e;
         const e_u = u_len / eff_e;
         const e_tot = e_g + e_u;
-        for (0..eff_e) |e| {
-            @memcpy(dst[e * e_tot .. e * e_tot + e_g], g_tmp[e * e_g .. (e + 1) * e_g]);
-            @memcpy(dst[e * e_tot + e_g .. (e + 1) * e_tot], u_tmp[e * e_u .. (e + 1) * e_u]);
+        const chunk_e = @min(eff_e, @as(usize, 32));
+        const g_tmp = try alloc.alloc(u8, chunk_e * e_g);
+        defer alloc.free(g_tmp);
+        const u_tmp = try alloc.alloc(u8, chunk_e * e_u);
+        defer alloc.free(u_tmp);
+        var e0: usize = 0;
+        while (e0 < eff_e) : (e0 += chunk_e) {
+            const cnt = @min(chunk_e, eff_e - e0);
+            try idx.preadRangeInto(pool, g_name, @as(u64, e0) * e_g, g_tmp[0 .. cnt * e_g]);
+            try idx.preadRangeInto(pool, u_name, @as(u64, e0) * e_u, u_tmp[0 .. cnt * e_u]);
+            for (0..cnt) |j| {
+                const e = e0 + j;
+                @memcpy(dst[e * e_tot .. e * e_tot + e_g], g_tmp[j * e_g .. (j + 1) * e_g]);
+                @memcpy(dst[e * e_tot + e_g .. (e + 1) * e_tot], u_tmp[j * e_u .. (j + 1) * e_u]);
+            }
         }
         switch (fi) {
             0 => q.w = buf,

@@ -84,6 +84,123 @@ pub fn resolveDrafterDir(
     return null;
 }
 
+fn isValidDrafterDir(allocator: std.mem.Allocator, dir: []const u8) bool {
+    for ([_][]const u8{ "config.json", "model.safetensors" }) |file| {
+        const path = std.fs.path.joinZ(allocator, &.{ dir, file }) catch return false;
+        defer allocator.free(path);
+        if (std.c.access(path.ptr, std.c.F_OK) != 0) return false;
+    }
+    return true;
+}
+
+pub const DrafterHookSpec = struct {
+    log_tag: []const u8,
+    pref_key: ?[]const u8 = null,
+    env_var: ?[:0]const u8 = null,
+    slug: []const u8 = "",
+    legacy_name: []const u8 = "",
+    set_max_nodes_before: bool = false,
+    resolver: ?*const fn (std.mem.Allocator) anyerror!?[]u8 = null,
+    local_companion: ?[]const u8 = null,
+};
+
+fn configureDrafterCommon(
+    comptime RunnerT: type,
+    comptime spec: DrafterHookSpec,
+    runner: *RunnerT,
+    model_path_opt: ?[]const u8,
+    allocator: std.mem.Allocator,
+    speculative_mtp: ?usize,
+) bool {
+    const depth = speculative_mtp orelse {
+        runner.disableSpeculative();
+        return false;
+    };
+    if (depth == 0) {
+        runner.disableSpeculative();
+        return false;
+    }
+    if (comptime spec.pref_key) |pk| {
+        const catalog = @import("../../catalog.zig");
+        if (catalog.loadDrafterPref(allocator, pk)) |pref| {
+            defer allocator.free(pref);
+            if (std.ascii.eqlIgnoreCase(pref, "none")) {
+                runner.disableSpeculative();
+                return false;
+            }
+        }
+    }
+    if (comptime spec.set_max_nodes_before) {
+        runner.spec.setMaxNodes(@min(depth, 7));
+    }
+    if (comptime (spec.env_var == null and spec.resolver == null)) {
+        runner.spec.setMaxNodes(depth);
+        return true;
+    }
+    const dir_opt: ?[]u8 = if (comptime spec.resolver) |res_fn|
+        res_fn(allocator) catch |err| {
+            std.log.warn("[{s}] drafter dir resolution failed ({}); staying in plain decode", .{ spec.log_tag, err });
+            runner.disableSpeculative();
+            return false;
+        }
+    else
+        resolveDrafterDir(allocator, spec.env_var.?, spec.slug, spec.legacy_name) catch |err| {
+            std.log.warn("[{s}] drafter dir resolution failed ({}); staying in plain decode", .{ spec.log_tag, err });
+            runner.disableSpeculative();
+            return false;
+        };
+    defer if (dir_opt) |d| allocator.free(d);
+
+    var local_found: ?[]u8 = null;
+    defer if (local_found) |lf| allocator.free(lf);
+    const chosen_dir: ?[]const u8 = dir_opt orelse blk_loc: {
+        if (comptime spec.local_companion) |comp| {
+            if (model_path_opt) |mp| {
+                const parent = std.fs.path.dirname(mp) orelse ".";
+                const cands = [_][]const u8{
+                    std.fs.path.join(allocator, &.{ mp, "drafter" }) catch break :blk_loc null,
+                    std.fs.path.join(allocator, &.{ parent, comp }) catch break :blk_loc null,
+                };
+                defer for (cands) |p| allocator.free(p);
+                for (cands) |cand| {
+                    if (isValidDrafterDir(allocator, cand)) {
+                        local_found = allocator.dupe(u8, cand) catch null;
+                        break :blk_loc local_found;
+                    }
+                }
+            }
+        }
+        break :blk_loc null;
+    };
+
+    const dir = chosen_dir orelse {
+        runner.disableSpeculative();
+        return false;
+    };
+    runner.enableDFlash2(dir, depth) catch |err| {
+        std.log.warn("[{s}] Zero-MLX native drafter init failed ({}); staying in plain decode", .{ spec.log_tag, err });
+        runner.disableSpeculative();
+        return false;
+    };
+    return true;
+}
+
+pub fn makeConfigureHook(comptime RunnerT: type, comptime spec: DrafterHookSpec) *const fn (*anyopaque, std.mem.Allocator, ?usize) bool {
+    return &(struct {
+        fn hook(raw_runner: *anyopaque, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
+            return configureDrafterCommon(RunnerT, spec, @ptrCast(@alignCast(raw_runner)), null, allocator, speculative_mtp);
+        }
+    }).hook;
+}
+
+pub fn makeConfigureWithPathHook(comptime RunnerT: type, comptime spec: DrafterHookSpec) *const fn (*anyopaque, []const u8, std.mem.Allocator, ?usize) bool {
+    return &(struct {
+        fn hook(raw_runner: *anyopaque, model_path: []const u8, allocator: std.mem.Allocator, speculative_mtp: ?usize) bool {
+            return configureDrafterCommon(RunnerT, spec, @ptrCast(@alignCast(raw_runner)), model_path, allocator, speculative_mtp);
+        }
+    }).hook;
+}
+
 test "speculative_common.selectVocabSplit: tier escalation and trail bypass" {
     try std.testing.expectEqual(vocab_split_fast, selectVocabSplit(100, &.{ 12, 4096 }));
     try std.testing.expectEqual(vocab_split_64k, selectVocabSplit(50000, &.{12}));

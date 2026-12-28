@@ -17,18 +17,7 @@ pub const LoadError = error{
     UnsupportedArchitecture,
 };
 
-pub const Qwen4VisionConfig = struct {
-    depth: u32 = 27,
-    hidden: u32 = 1152,
-    heads: u32 = 16,
-    intermediate: u32 = 4304,
-    patch: u32 = 16,
-    temporal_patch: u32 = 2,
-    merge: u32 = 2,
-    out_hidden: u32 = 2048,
-    num_pos: u32 = 2304,
-    in_ch: u32 = 3,
-};
+pub const Qwen4VisionConfig = jh.QwenVisionConfig;
 
 pub const Qwen4Config = struct {
     allocator: std.mem.Allocator,
@@ -268,18 +257,7 @@ pub fn parseQwen4Config(allocator: std.mem.Allocator, json_text: []const u8) !Qw
     cfg.video_token_id = jh.getInt(u32, obj, "video_token_id", cfg.video_token_id);
     cfg.vision_start_token_id = jh.getInt(u32, obj, "vision_start_token_id", cfg.vision_start_token_id);
     cfg.vision_end_token_id = jh.getInt(u32, obj, "vision_end_token_id", cfg.vision_end_token_id);
-    if (jh.getObject(obj, "vision_config")) |v| {
-        cfg.vision.depth = jh.getInt(u32, v, "depth", cfg.vision.depth);
-        cfg.vision.hidden = jh.getInt(u32, v, "hidden_size", cfg.vision.hidden);
-        cfg.vision.heads = jh.getInt(u32, v, "num_heads", cfg.vision.heads);
-        cfg.vision.intermediate = jh.getInt(u32, v, "intermediate_size", cfg.vision.intermediate);
-        cfg.vision.patch = jh.getInt(u32, v, "patch_size", cfg.vision.patch);
-        cfg.vision.temporal_patch = jh.getInt(u32, v, "temporal_patch_size", cfg.vision.temporal_patch);
-        cfg.vision.merge = jh.getInt(u32, v, "spatial_merge_size", cfg.vision.merge);
-        cfg.vision.out_hidden = jh.getInt(u32, v, "out_hidden_size", cfg.vision.out_hidden);
-        cfg.vision.num_pos = jh.getInt(u32, v, "num_position_embeddings", cfg.vision.num_pos);
-        cfg.vision.in_ch = jh.getInt(u32, v, "in_channels", cfg.vision.in_ch);
-    }
+    cfg.vision.parseInto(obj);
 
     if (cfg.hc_count == 0 or cfg.hidden_size == 0 or cfg.indexer_compress_ratio == 0 or cfg.ngram_size < 2) {
         return LoadError.InvalidConfig;

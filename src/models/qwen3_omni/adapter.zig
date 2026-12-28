@@ -7,6 +7,7 @@
 const std = @import("std");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
+const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
 pub const config_mod = @import("config.zig");
 pub const native_runner_mod = @import("native_runner.zig");
@@ -25,20 +26,6 @@ pub const qwen3_omni_stop_protocol = generation.StopProtocol{
     .tool_protocol = .standard_xml,
 };
 
-fn configureSpeculativeHook(raw_runner: *anyopaque, _: std.mem.Allocator, speculative_mtp: ?usize) bool {
-    const runner: *native_runner_mod.Qwen3OmniNativeRunner = @ptrCast(@alignCast(raw_runner));
-    const depth = speculative_mtp orelse {
-        runner.disableSpeculative();
-        return false;
-    };
-    if (depth == 0) {
-        runner.disableSpeculative();
-        return false;
-    }
-    runner.spec.setMaxNodes(depth);
-    return true;
-}
-
 const Qwen3OmniAdapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Qwen3OmniNativeRunner,
     realtime_session_mod.MultimodalTowers,
@@ -46,7 +33,9 @@ const Qwen3OmniAdapter = native_adapter.NativeModelAdapter(
         .max_batch_slots = 4,
         .stop_tokens = &omni_stop_tokens,
         .stop_protocol = qwen3_omni_stop_protocol,
-        .configure_speculative = &configureSpeculativeHook,
+        .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.Qwen3OmniNativeRunner, .{
+            .log_tag = "qwen3_omni",
+        }),
     },
 );
 

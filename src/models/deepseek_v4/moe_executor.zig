@@ -161,6 +161,7 @@ pub const Dsv4MoeExecutor = struct {
     // Optional streaming SSD executor (present when packed layer blobs are mounted)
     streaming: ?streaming_mod.StreamingMoeExecutor = null,
     layers: []LayerMoeWeights = &.{},
+    batch_pair_outs: []f32 = &.{},
 
     // Embedding & LM Head weights (quantized preferred, dense F32 fallback)
     embed_f32: []const f32 = &.{},
@@ -300,6 +301,10 @@ pub const Dsv4MoeExecutor = struct {
     }
 
     pub fn deinit(self: *Dsv4MoeExecutor) void {
+        if (self.batch_pair_outs.len > 0) {
+            self.allocator.free(self.batch_pair_outs);
+            self.batch_pair_outs = &.{};
+        }
         self.freeLayers();
         self.lm_head_q.deinit();
         if (self.streaming) |*st| st.deinit();
@@ -600,8 +605,13 @@ pub const Dsv4MoeExecutor = struct {
         }
 
         // Per-(token, rank) output staging so final accumulation matches scalar rank order.
-        const pair_outs = try self.allocator.alloc(f32, batch_tokens * k * dim);
-        defer self.allocator.free(pair_outs);
+        const need_pair = batch_tokens * k * dim;
+        if (self.batch_pair_outs.len < need_pair) {
+            const grown = try self.allocator.alloc(f32, need_pair);
+            if (self.batch_pair_outs.len > 0) self.allocator.free(self.batch_pair_outs);
+            self.batch_pair_outs = grown;
+        }
+        const pair_outs = self.batch_pair_outs[0..need_pair];
         @memset(pair_outs, 0.0);
 
         const st = &(self.streaming orelse return error.StreamingMoeNotInitialized);

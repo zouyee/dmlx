@@ -563,8 +563,14 @@ pub fn sampleCodec0(
 ) !u32 {
     const n = logits_f32.len;
     if (n == 0) return eos_id;
-    const scores = try allocator.alloc(f32, n);
-    defer allocator.free(scores);
+    var stack_scores: [3072]f32 = undefined;
+    var heap_scores: ?[]f32 = null;
+    defer if (heap_scores) |hs| allocator.free(hs);
+    const scores: []f32 = if (n <= stack_scores.len) stack_scores[0..n] else blk_hs: {
+        const hs = try allocator.alloc(f32, n);
+        heap_scores = hs;
+        break :blk_hs hs;
+    };
     @memcpy(scores, logits_f32);
 
     const rep_penalty: f32 = 1.05;

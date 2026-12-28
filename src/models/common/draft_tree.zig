@@ -669,12 +669,6 @@ pub const VerifyCostModel = struct {
         return self.base_ms > 0.0 and self.per_row_ms > 0.0;
     }
 
-    pub fn forReject(self: VerifyCostModel) VerifyCostModel {
-        var m = self;
-        if (m.reject_per_row_ms > 0.0) m.per_row_ms = m.reject_per_row_ms;
-        return m;
-    }
-
     pub fn stepMs(self: VerifyCostModel, total_rows: usize) f32 {
         const l_f: f32 = @floatFromInt(total_rows);
         return self.base_ms + self.per_row_ms * l_f + (if (total_rows > 8) self.over8_bump_ms else 0.0);

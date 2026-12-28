@@ -262,10 +262,13 @@ pub const NativePrefixStore = struct {
         if (m.matched_tokens <= min_tokens) return null;
 
         // Pre-validate compatibility flags in extra_blob before mutating live engine state.
-        var peek = (try l2.loadMeta(m.key_hash)) orelse return null;
-        defer peek.deinit(self.allocator);
-        if (peek.extra_blob.len < 16) return null;
-        var pr = l2_codec.BlobReader{ .data = peek.extra_blob };
+        var loaded = (try l2.loadMeta(m.key_hash)) orelse return null;
+        defer loaded.deinit(self.allocator);
+        if (loaded.tokens.len != m.matched_tokens or !std.mem.eql(u32, prompt[0..loaded.tokens.len], loaded.tokens)) {
+            return null;
+        }
+        if (loaded.extra_blob.len < 16) return null;
+        var pr = l2_codec.BlobReader{ .data = loaded.extra_blob };
         const magic = pr.readPod(u32) catch return null;
         const ver = pr.readPod(u32) catch return null;
         if (magic != L2_EXTRA_MAGIC or ver != L2_EXTRA_VERSION) return null;
@@ -283,9 +286,7 @@ pub const NativePrefixStore = struct {
         qwen4_nv.qwen4_native_sync(eng);
         if (!qwen4_nv.qwen4_native_engage_paged_kv(eng, 0, null)) return null;
         const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return null;
-        var loaded = (try pkv.restoreFromL2Prefix(l2, m.key_hash, true)) orelse return null;
-        defer loaded.deinit(self.allocator);
-        if (loaded.tokens.len != m.matched_tokens or !std.mem.eql(u32, prompt[0..loaded.tokens.len], loaded.tokens)) {
+        if (!try pkv.restoreFromLoadedMeta(l2, m.key_hash, &loaded, true)) {
             pkv.reset();
             return null;
         }

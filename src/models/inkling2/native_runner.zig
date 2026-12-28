@@ -410,11 +410,8 @@ pub const Inkling2NativeRunner = struct {
     use_q8: bool = true,
     extra_slots: [3]?*ExtraSlot = .{ null, null, null },
     flags: RuntimeFlags = .{},
-    // Deferred post-prefill snapshot save removes sync + 48-visit KV memcpy from TTFT.
-    pending_prefix_save: bool = false,
-    pending_prefix_tokens: []u32 = &.{},
-    pending_prefix_first_tok: u32 = 0,
-    pending_prefix_logits_bf16: []u16 = &.{},
+    has_vision_tower: bool = false,
+    pending_prefix: prefix_table.DeferredPrefixSave = .{},
 
     const RuntimeFlags = struct {
         spec_profile: bool = false,
@@ -512,6 +509,16 @@ pub const Inkling2NativeRunner = struct {
 
         var idx = try st_mod.buildIndex(allocator, model_path);
         defer idx.deinit();
+        var has_vision_tower = false;
+        {
+            var it = idx.entries.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.indexOf(u8, entry.key_ptr.*, "vision_tower.") != null) {
+                    has_vision_tower = true;
+                    break;
+                }
+            }
+        }
         var pool = FdPool.init(allocator);
         defer pool.deinit();
 
@@ -732,6 +739,7 @@ pub const Inkling2NativeRunner = struct {
             .prefix_slots = prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
             .use_q8 = use_q8,
             .flags = RuntimeFlags.load(),
+            .has_vision_tower = has_vision_tower,
         };
         for (&self.visits) |*v| v.reset();
         self.configureKvQuant(if (use_q8) 8 else 16);
@@ -770,30 +778,13 @@ pub const Inkling2NativeRunner = struct {
     }
 
     fn clearPendingPrefixSave(self: *Inkling2NativeRunner) void {
-        self.pending_prefix_save = false;
-        if (self.pending_prefix_tokens.len > 0) {
-            self.allocator.free(self.pending_prefix_tokens);
-            self.pending_prefix_tokens = &.{};
-        }
-        if (self.pending_prefix_logits_bf16.len > 0) {
-            self.allocator.free(self.pending_prefix_logits_bf16);
-            self.pending_prefix_logits_bf16 = &.{};
-        }
+        self.pending_prefix.clear(self.allocator);
     }
 
     fn flushPendingPrefixSave(self: *Inkling2NativeRunner) void {
-        if (!self.pending_prefix_save) return;
-        const toks = self.pending_prefix_tokens;
-        const first_tok = self.pending_prefix_first_tok;
-        const logits_bf16 = self.pending_prefix_logits_bf16;
-        self.pending_prefix_save = false;
-        self.pending_prefix_tokens = &.{};
-        self.pending_prefix_logits_bf16 = &.{};
-        defer {
-            if (toks.len > 0) self.allocator.free(toks);
-            if (logits_bf16.len > 0) self.allocator.free(logits_bf16);
-        }
-        self.savePrefixSnapshotInner(toks, first_tok, if (logits_bf16.len > 0) logits_bf16 else null) catch |err| {
+        const taken = self.pending_prefix.take() orelse return;
+        defer taken.deinit(self.allocator);
+        self.savePrefixSnapshotInner(taken.tokens, taken.first_tok, if (taken.logits_bf16.len > 0) taken.logits_bf16 else null) catch |err| {
             std.log.warn("[inkling2_native] deferred prefix snapshot save failed: {}", .{err});
         };
     }
@@ -801,17 +792,9 @@ pub const Inkling2NativeRunner = struct {
     fn deferPrefixSnapshot(self: *Inkling2NativeRunner, tokens: []const u32, first_token_id: u32, last_logits_f32: ?[*]const f32) void {
         self.clearPendingPrefixSave();
         if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
-        const toks_copy = self.allocator.dupe(u32, tokens) catch return;
-        self.pending_prefix_tokens = toks_copy;
-        self.pending_prefix_first_tok = first_token_id;
-        if (last_logits_f32) |lp| {
-            const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-            if (self.allocator.alloc(u16, vocab)) |lbuf| {
-                for (0..vocab) |vi| lbuf[vi] = st_mod.f32ToBf16(lp[vi]);
-                self.pending_prefix_logits_bf16 = lbuf;
-            } else |_| {}
-        }
-        self.pending_prefix_save = true;
+        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
+        const lp_opt: ?[]const f32 = if (last_logits_f32) |lp| lp[0..vocab] else null;
+        self.pending_prefix.armF32(self.allocator, tokens, first_token_id, lp_opt);
     }
 
     pub fn reset(self: *Inkling2NativeRunner) !void {
@@ -1134,7 +1117,9 @@ pub const Inkling2NativeRunner = struct {
             .vision_count = @intCast(vis_count),
             .image_token_id = if (vis_count > 0) image_token_id else 0,
         };
-        if (self.df2) |df2| df2.sync();
+        if (want_taps) {
+            if (self.df2) |df2| df2.sync();
+        }
         var pout: ink2_nv.Ink2PrefillOutputs = std.mem.zeroes(ink2_nv.Ink2PrefillOutputs);
         if (ink2_nv.inkling2_native_prefill_chunk(self.eng, &pinp, &pout) != 0) return error.Inkling2NativePrefillFailed;
         if (self.df2) |df2| {
@@ -1500,7 +1485,7 @@ pub const Inkling2NativeRunner = struct {
                 df2.observeVerifyTree(sample_params != null, verify_ids[0..L], parents[0..L], vout.argmax_ids[0..L]);
             }
             if (vout.tap_bf16) |tp| {
-                try df2.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
+                try df2.observeTapDeferred(tp, @intCast(L), accepted_path[0..acc_len]);
             }
         }
         if (vout.gpu_committed == 0) {

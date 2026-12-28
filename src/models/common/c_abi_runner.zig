@@ -332,10 +332,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         prefix_l2_model_hash: u64 = 0,
         l2_saved: l2_codec.L2SavedRing = .{},
         flags: RuntimeFlags,
-        pending_prefix_save: bool = false,
-        pending_prefix_tokens: []u32 = &.{},
-        pending_prefix_first_tok: u32 = 0,
-        pending_prefix_logits_bf16: []u16 = &.{},
+        pending_prefix: prefix_table.DeferredPrefixSave = .{},
 
         pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*Self {
             const self = try allocator.create(Self);
@@ -699,32 +696,20 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         }
 
         fn clearPendingPrefixSave(self: *Self) void {
-            self.pending_prefix_save = false;
-            if (self.pending_prefix_tokens.len > 0) {
-                self.allocator.free(self.pending_prefix_tokens);
-                self.pending_prefix_tokens = &.{};
-            }
-            if (self.pending_prefix_logits_bf16.len > 0) {
-                self.allocator.free(self.pending_prefix_logits_bf16);
-                self.pending_prefix_logits_bf16 = &.{};
-            }
+            self.pending_prefix.clear(self.allocator);
         }
 
         fn flushPendingPrefixSave(self: *Self) void {
-            if (!self.pending_prefix_save) return;
-            const toks = self.pending_prefix_tokens;
-            const first_tok = self.pending_prefix_first_tok;
-            const logits_bf16 = self.pending_prefix_logits_bf16;
-            self.pending_prefix_save = false;
-            self.pending_prefix_tokens = &.{};
-            self.pending_prefix_logits_bf16 = &.{};
-            defer {
-                if (toks.len > 0) self.allocator.free(toks);
-                if (logits_bf16.len > 0) self.allocator.free(logits_bf16);
-            }
-            if (toks.len < 32 or toks.len > MAX_PREFIX_TOKENS) return;
-            if (self.pos != @as(i32, @intCast(toks.len))) return;
-            self.savePrefixSnapshotBf16(0, toks, first_tok, if (logits_bf16.len > 0) logits_bf16 else null);
+            const taken = self.pending_prefix.take() orelse return;
+            defer taken.deinit(self.allocator);
+            if (taken.tokens.len < 32 or taken.tokens.len > MAX_PREFIX_TOKENS) return;
+            if (self.pos != @as(i32, @intCast(taken.tokens.len))) return;
+            self.savePrefixSnapshotBf16(
+                0,
+                taken.tokens,
+                taken.first_tok,
+                if (taken.logits_bf16.len > 0) taken.logits_bf16 else null,
+            );
         }
 
         fn estimatePrefixSnapshotBytes(self: *const Self, n_tokens: usize, has_logits: bool) usize {
@@ -754,11 +739,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
             if (est > self.prefix_slots.max_bytes and (self.prefix_l2 == null or tokens.len < 4096)) return;
-            const toks_copy = self.allocator.dupe(u32, tokens) catch return;
-            self.pending_prefix_tokens = toks_copy;
-            self.pending_prefix_first_tok = first_token_id;
-            self.pending_prefix_logits_bf16 = self.allocLogitsBf16(last_logits_f32);
-            self.pending_prefix_save = true;
+            const lp_opt: ?[]const f32 = if (last_logits_f32) |lp|
+                (if (lp.len >= self.cfg.text.vocab_size) lp[0..self.cfg.text.vocab_size] else null)
+            else
+                null;
+            self.pending_prefix.armF32(self.allocator, tokens, first_token_id, lp_opt);
         }
 
         fn saveSnapshotToL2(
@@ -957,9 +942,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             while (offset < tokens.len) {
                 const stop_at = if (offset < sys_checkpoint) sys_checkpoint else tokens.len;
                 const rem = stop_at - offset;
-                if (self.df2) |df2| {
-                    if (tokens.len > 1) df2.sync();
-                }
                 if (ane_opt) |ane| {
                     if (rem >= ane_min_tokens and ane_split_mod.ane_split_failed(ane) == 0) {
                         const ane_chunk = @min(self.flags.ane_chunk, rem);
@@ -1508,7 +1490,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
                 if (Ops.tapsBf16(self.eng)) |tap_ptr| {
                     if (slot == 0) {
-                        try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
+                        try df2.observeTapDeferred(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
                     } else {
                         var paths: [1][8]i32 = .{@splat(0)};
                         const n_obs = @min(acc_len, 8);
