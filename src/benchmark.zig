@@ -134,7 +134,7 @@ pub fn printResults(result: BenchmarkResult) void {
         \\  TTFT (time to first token): {d:.2} ms
         \\  Cold prefill throughput:     {d:.1} tokens/s
         \\  ITL  (inter-token latency):  {d:.2} ms
-        \\  Decode throughput:           {d:.2} tokens/s
+        \\  End-to-end throughput:       {d:.2} tokens/s
         \\  Peak memory:                 {d:.1} MB
         \\
     , .{

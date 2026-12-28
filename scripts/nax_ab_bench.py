@@ -104,7 +104,10 @@ def make_unique_prompt(target_tokens: int, salt: str) -> str:
         "local", "global", "shared", "packed", "dense", "sparse", "linear", "native",
         "metal", "device", "driver", "shader", "compute", "encoder", "command", "target",
     ]
-    n_words = max(16, int(target_tokens * 0.94))
+    # Reserve ~64 tokens for the unique system salt + chat template wrapper so
+    # `target=1024` lands at ~990-1015 tokens (<= 1024 chunk boundary) instead of
+    # spilling 27 tokens into a second full weight pass.
+    n_words = max(16, int(max(32, target_tokens - 64) * 0.94))
     seed = sum((idx + 1) * ord(ch) for idx, ch in enumerate(salt))
     out = [f"Session {salt} systems note:"]
     for i in range(n_words):
