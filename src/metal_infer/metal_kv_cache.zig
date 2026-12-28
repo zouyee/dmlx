@@ -283,7 +283,6 @@ pub const KvPipelines = struct {
     pso_write_q4_gs32: ?*anyopaque = null,
     pso_write_q8_gs32: ?*anyopaque = null,
     pso_flash_bf16: ?*anyopaque = null,
-    pso_flash_bf16_vec4: ?*anyopaque = null,
     pso_flash_q4_gs32: ?*anyopaque = null,
     pso_flash_q8_gs32: ?*anyopaque = null,
 
@@ -293,13 +292,11 @@ pub const KvPipelines = struct {
             .pso_write_q4_gs32 = shim.makePso(dev, lib, "dmlx_kv_write_q4_gs32", tag),
             .pso_write_q8_gs32 = shim.makePso(dev, lib, "dmlx_kv_write_q8_gs32", tag),
             .pso_flash_bf16 = shim.makePso(dev, lib, "dmlx_kv_flash_split_bf16", tag),
-            .pso_flash_bf16_vec4 = shim.makePso(dev, lib, "dmlx_kv_flash_split_bf16_vec4", tag),
             .pso_flash_q4_gs32 = shim.makePso(dev, lib, "dmlx_kv_flash_split_q4_gs32", tag),
             .pso_flash_q8_gs32 = shim.makePso(dev, lib, "dmlx_kv_flash_split_q8_gs32", tag),
         };
         if (p.pso_write_bf16 == null or p.pso_write_q4_gs32 == null or
-            p.pso_write_q8_gs32 == null or
-            p.pso_flash_bf16 == null or p.pso_flash_bf16_vec4 == null or
+            p.pso_write_q8_gs32 == null or p.pso_flash_bf16 == null or
             p.pso_flash_q4_gs32 == null or p.pso_flash_q8_gs32 == null)
         {
             p.deinit();
@@ -313,7 +310,6 @@ pub const KvPipelines = struct {
         shim.release(&self.pso_write_q4_gs32);
         shim.release(&self.pso_write_q8_gs32);
         shim.release(&self.pso_flash_bf16);
-        shim.release(&self.pso_flash_bf16_vec4);
         shim.release(&self.pso_flash_q4_gs32);
         shim.release(&self.pso_flash_q8_gs32);
     }
@@ -397,15 +393,12 @@ pub const KvPipelines = struct {
                 grid,
                 .{ 32, 1, 1 },
             ),
-            .bf16, .hadamard_q8 => {
-                const use_vec4 = (head_dim == 128 or head_dim == 256 or head_dim == 512);
-                ce.runTg(
-                    if (use_vec4) self.pso_flash_bf16_vec4 else self.pso_flash_bf16,
-                    .{ vc.bo(q_f32, q_off), layer.k_data, layer.v_data, vc.bo(part_o, o_off), vc.bo(part_ml, ml_off), n_heads, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding, sliding_window, attn_scale },
-                    grid,
-                    .{ 32, 1, 1 },
-                );
-            },
+            .bf16, .hadamard_q8 => ce.runTg(
+                self.pso_flash_bf16,
+                .{ vc.bo(q_f32, q_off), layer.k_data, layer.v_data, vc.bo(part_o, o_off), vc.bo(part_ml, ml_off), n_heads, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding, sliding_window, attn_scale },
+                grid,
+                .{ 32, 1, 1 },
+            ),
         }
     }
 
@@ -700,67 +693,98 @@ pub fn pickHadamardPrefillSlot(banks: []const KvHadamardBank, raw_k_ptr: ?*const
     return null;
 }
 
-pub fn KvHadamardPool(comptime max_slots: usize) type {
-    return struct {
-        banks: [max_slots]KvHadamardBank = .{KvHadamardBank{}} ** max_slots,
+pub fn addLayerResidency(rset: ?*anyopaque, kv: *const KvLayer) void {
+    const r = rset orelse return;
+    if (kv.k_data) |b| mtl.dmlx_mtl_residency_add(r, b);
+    if (kv.v_data) |b| mtl.dmlx_mtl_residency_add(r, b);
+    if (kv.k_meta) |b| mtl.dmlx_mtl_residency_add(r, b);
+    if (kv.v_meta) |b| mtl.dmlx_mtl_residency_add(r, b);
+}
 
-        pub fn configure(
-            self: *@This(),
-            dev: *anyopaque,
-            lib: *anyopaque,
-            residency_set: ?*anyopaque,
-            num_layers: i32,
-            num_kv_heads: i32,
-            head_dim: i32,
-            max_cap: i32,
-            bits: i32,
-            tag: [*:0]const u8,
-        ) c_int {
-            self.deinitWithResidency(residency_set);
-            if (bits == 0 or bits == 16) return 0;
-            if (bits != 8) return -1;
-            const eff_max: i32 = if (max_cap > 0) max_cap else 131072;
-            for (0..max_slots) |s| {
-                self.banks[s] = KvHadamardBank.init(
-                    dev,
-                    lib,
-                    null,
-                    null,
-                    num_layers,
-                    num_kv_heads,
-                    head_dim,
-                    eff_max,
-                    true,
-                    tag,
-                ) catch {
-                    self.deinitWithResidency(residency_set);
-                    return -1;
-                };
-                self.banks[s].addResidency(residency_set);
+/// Grow all non-sliding KV layers in `layers` to at least `needed_cap`, batching
+/// Metal residency updates into a single commit before releasing old buffers.
+/// Calls `before_first_grow(ctx)` once lazily if any layer actually grows.
+pub fn growFullLayers(
+    dev: *anyopaque,
+    layers: []const *KvLayer,
+    per_layer_heads: ?[]const i32,
+    per_layer_hd: ?[]const i32,
+    fixed_heads: i32,
+    fixed_hd: i32,
+    needed_cap: i32,
+    valid_len: i32,
+    max_cap: i32,
+    residency_set: ?*anyopaque,
+    before_grow_ctx: anytype,
+    comptime before_first_grow: ?fn (@TypeOf(before_grow_ctx)) void,
+) bool {
+    var grew = false;
+    var old_layers: std.ArrayListUnmanaged(KvLayer) = .empty;
+    defer {
+        if (grew) {
+            if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        }
+        for (old_layers.items) |*ol| ol.deinit();
+        old_layers.deinit(std.heap.c_allocator);
+    }
+    for (layers, 0..) |kv, li| {
+        if (kv.is_sliding != 0 or needed_cap <= kv.kv_cap) continue;
+        if (!grew) {
+            if (before_first_grow) |f| f(before_grow_ctx);
+        }
+        const nh = if (per_layer_heads) |ph| ph[li] else fixed_heads;
+        const hd = if (per_layer_hd) |pd| pd[li] else fixed_hd;
+        var old = KvLayer{};
+        if (!kv.ensureCapacityDeferred(dev, nh, hd, needed_cap, valid_len, max_cap, residency_set, &old)) {
+            return false;
+        }
+        if (old.k_data != null) {
+            grew = true;
+            old_layers.append(std.heap.c_allocator, old) catch {
+                if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+                old.deinit();
+            };
+        }
+    }
+    return true;
+}
+
+fn copyRingHeads(
+    dst_k: [*]u8,
+    dst_v: [*]u8,
+    src_k: [*]const u8,
+    src_v: [*]const u8,
+    heads: usize,
+    rows: usize,
+    cap: usize,
+    r0: usize,
+    row_bytes: usize,
+    to_ring: bool,
+) void {
+    const n1 = @min(rows, cap - r0);
+    const n2 = rows - n1;
+    const b1 = n1 * row_bytes;
+    const b2 = n2 * row_bytes;
+    const br0 = r0 * row_bytes;
+    for (0..heads) |hk| {
+        const ring_base = hk * cap * row_bytes;
+        const flat_base = hk * rows * row_bytes;
+        if (to_ring) {
+            @memcpy(dst_k[ring_base + br0 .. ring_base + br0 + b1], src_k[flat_base .. flat_base + b1]);
+            @memcpy(dst_v[ring_base + br0 .. ring_base + br0 + b1], src_v[flat_base .. flat_base + b1]);
+            if (n2 > 0) {
+                @memcpy(dst_k[ring_base .. ring_base + b2], src_k[flat_base + b1 .. flat_base + b1 + b2]);
+                @memcpy(dst_v[ring_base .. ring_base + b2], src_v[flat_base + b1 .. flat_base + b1 + b2]);
             }
-            return 0;
+        } else {
+            @memcpy(dst_k[flat_base .. flat_base + b1], src_k[ring_base + br0 .. ring_base + br0 + b1]);
+            @memcpy(dst_v[flat_base .. flat_base + b1], src_v[ring_base + br0 .. ring_base + br0 + b1]);
+            if (n2 > 0) {
+                @memcpy(dst_k[flat_base + b1 .. flat_base + b1 + b2], src_k[ring_base .. ring_base + b2]);
+                @memcpy(dst_v[flat_base + b1 .. flat_base + b1 + b2], src_v[ring_base .. ring_base + b2]);
+            }
         }
-
-        pub fn deinitWithResidency(self: *@This(), residency_set: ?*anyopaque) void {
-            for (0..max_slots) |s| self.banks[s].deinitWithResidency(residency_set);
-        }
-
-        pub fn deinit(self: *@This()) void {
-            for (0..max_slots) |s| self.banks[s].deinit();
-        }
-
-        pub fn resetAll(self: *@This()) void {
-            for (0..max_slots) |s| self.banks[s].reset();
-        }
-
-        pub fn resetSlot(self: *@This(), slot: usize) void {
-            if (slot < max_slots) self.banks[slot].reset();
-        }
-
-        pub fn pickPrefillSlot(self: *const @This(), raw_k_ptr: ?*const anyopaque) ?usize {
-            return pickHadamardPrefillSlot(&self.banks, raw_k_ptr);
-        }
-    };
+    }
 }
 
 pub const KvLayerSnap = struct {
@@ -862,8 +886,6 @@ pub const KvSnapshot = struct {
             const cap: usize = @intCast(kv.kv_cap);
             const start_pos: i32 = if (kv.is_sliding != 0) valid_len - copy_rows else 0;
             const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
-            const n1: usize = @min(cr, cap - r0);
-            const n2: usize = cr - n1;
             const d_bytes = heads * cr * rb.data;
             dst.k_data = alloc.alloc(u8, d_bytes) catch {
                 snap.deinit();
@@ -874,19 +896,7 @@ pub const KvSnapshot = struct {
                 return null;
             };
             snap.total_bytes += 2 * d_bytes;
-
-            const sk: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(k_buf).?);
-            const sv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(v_buf).?);
-            for (0..heads) |hk| {
-                const d_base = hk * cr * rb.data;
-                const s_base = hk * cap * rb.data;
-                @memcpy(dst.k_data[d_base .. d_base + n1 * rb.data], sk[s_base + r0 * rb.data .. s_base + (r0 + n1) * rb.data]);
-                @memcpy(dst.v_data[d_base .. d_base + n1 * rb.data], sv[s_base + r0 * rb.data .. s_base + (r0 + n1) * rb.data]);
-                if (n2 > 0) {
-                    @memcpy(dst.k_data[d_base + n1 * rb.data .. d_base + cr * rb.data], sk[s_base .. s_base + n2 * rb.data]);
-                    @memcpy(dst.v_data[d_base + n1 * rb.data .. d_base + cr * rb.data], sv[s_base .. s_base + n2 * rb.data]);
-                }
-            }
+            copyRingHeads(dst.k_data.ptr, dst.v_data.ptr, vc.bufConstBytes(k_buf), vc.bufConstBytes(v_buf), heads, cr, cap, r0, rb.data, false);
 
             if (rb.meta > 0) {
                 const km_buf = kv.k_meta orelse {
@@ -907,18 +917,7 @@ pub const KvSnapshot = struct {
                     return null;
                 };
                 snap.total_bytes += 2 * m_bytes;
-                const skm: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(km_buf).?);
-                const svm: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(vm_buf).?);
-                for (0..heads) |hk| {
-                    const d_base = hk * cr * rb.meta;
-                    const s_base = hk * cap * rb.meta;
-                    @memcpy(dst.k_meta[d_base .. d_base + n1 * rb.meta], skm[s_base + r0 * rb.meta .. s_base + (r0 + n1) * rb.meta]);
-                    @memcpy(dst.v_meta[d_base .. d_base + n1 * rb.meta], svm[s_base + r0 * rb.meta .. s_base + (r0 + n1) * rb.meta]);
-                    if (n2 > 0) {
-                        @memcpy(dst.k_meta[d_base + n1 * rb.meta .. d_base + cr * rb.meta], skm[s_base .. s_base + n2 * rb.meta]);
-                        @memcpy(dst.v_meta[d_base + n1 * rb.meta .. d_base + cr * rb.meta], svm[s_base .. s_base + n2 * rb.meta]);
-                    }
-                }
+                copyRingHeads(dst.k_meta.ptr, dst.v_meta.ptr, vc.bufConstBytes(km_buf), vc.bufConstBytes(vm_buf), heads, cr, cap, r0, rb.meta, false);
             }
         }
         return snap;
@@ -989,33 +988,9 @@ pub const KvSnapshot = struct {
             const cap: usize = @intCast(kv.kv_cap);
             const start_pos: i32 = if (kv.is_sliding != 0) self.valid_len - src.rows else 0;
             const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
-            const n1: usize = @min(sr, cap - r0);
-            const n2: usize = sr - n1;
-            const dk: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.k_data.?).?);
-            const dv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.v_data.?).?);
-            for (0..heads) |hk| {
-                const d_base = hk * cap * rb.data;
-                const s_base = hk * sr * rb.data;
-                @memcpy(dk[d_base + r0 * rb.data .. d_base + (r0 + n1) * rb.data], src.k_data[s_base .. s_base + n1 * rb.data]);
-                @memcpy(dv[d_base + r0 * rb.data .. d_base + (r0 + n1) * rb.data], src.v_data[s_base .. s_base + n1 * rb.data]);
-                if (n2 > 0) {
-                    @memcpy(dk[d_base .. d_base + n2 * rb.data], src.k_data[s_base + n1 * rb.data .. s_base + sr * rb.data]);
-                    @memcpy(dv[d_base .. d_base + n2 * rb.data], src.v_data[s_base + n1 * rb.data .. s_base + sr * rb.data]);
-                }
-            }
+            copyRingHeads(vc.bufBytes(kv.k_data.?), vc.bufBytes(kv.v_data.?), src.k_data.ptr, src.v_data.ptr, heads, sr, cap, r0, rb.data, true);
             if (rb.meta > 0) {
-                const dkm: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.k_meta.?).?);
-                const dvm: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(kv.v_meta.?).?);
-                for (0..heads) |hk| {
-                    const d_base = hk * cap * rb.meta;
-                    const s_base = hk * sr * rb.meta;
-                    @memcpy(dkm[d_base + r0 * rb.meta .. d_base + (r0 + n1) * rb.meta], src.k_meta[s_base .. s_base + n1 * rb.meta]);
-                    @memcpy(dvm[d_base + r0 * rb.meta .. d_base + (r0 + n1) * rb.meta], src.v_meta[s_base .. s_base + n1 * rb.meta]);
-                    if (n2 > 0) {
-                        @memcpy(dkm[d_base .. d_base + n2 * rb.meta], src.k_meta[s_base + n1 * rb.meta .. s_base + sr * rb.meta]);
-                        @memcpy(dvm[d_base .. d_base + n2 * rb.meta], src.v_meta[s_base + n1 * rb.meta .. s_base + sr * rb.meta]);
-                    }
-                }
+                copyRingHeads(vc.bufBytes(kv.k_meta.?), vc.bufBytes(kv.v_meta.?), src.k_meta.ptr, src.v_meta.ptr, heads, sr, cap, r0, rb.meta, true);
             }
         }
         return true;

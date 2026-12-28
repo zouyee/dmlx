@@ -251,7 +251,7 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
                 simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (j0 + BK < jend) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (row_ok) {
@@ -288,29 +288,34 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
         const device bfloat*, device OUT_T*, constant DmlxPrefillAttnParams&, const device int*, \
         const device void*, const device void*, const device void*, const device void*, uint, uint, uint, uint2)
 
+#if !defined(DMLX_PREFILL_ATTN_HD) || DMLX_PREFILL_ATTN_HD == 128
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_bf16,         128u, bfloat, false, false);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_bf16_gate,    128u, bfloat, true,  false);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_f16,          128u, half,   false, false);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_f16_gate,     128u, half,   true,  false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_bf16,         256u, bfloat, false, false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_bf16_gate,    256u, bfloat, true,  false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_f16,          256u, half,   false, false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_f16_gate,     256u, half,   true,  false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_bf16,         512u, bfloat, false, false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_bf16_gate,    512u, bfloat, true,  false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_f16,          512u, half,   false, false);
-INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_f16_gate,     512u, half,   true,  false);
-
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_bf16_q8,      128u, bfloat, false, true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_bf16_gate_q8, 128u, bfloat, true,  true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_f16_q8,       128u, half,   false, true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd128_f16_gate_q8,  128u, half,   true,  true);
+#endif
+#if !defined(DMLX_PREFILL_ATTN_HD) || DMLX_PREFILL_ATTN_HD == 256
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_bf16,         256u, bfloat, false, false);
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_bf16_gate,    256u, bfloat, true,  false);
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_f16,          256u, half,   false, false);
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_f16_gate,     256u, half,   true,  false);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_bf16_q8,      256u, bfloat, false, true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_bf16_gate_q8, 256u, bfloat, true,  true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_f16_q8,       256u, half,   false, true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd256_f16_gate_q8,  256u, half,   true,  true);
+#endif
+#if !defined(DMLX_PREFILL_ATTN_HD) || DMLX_PREFILL_ATTN_HD == 512
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_bf16,         512u, bfloat, false, false);
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_bf16_gate,    512u, bfloat, true,  false);
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_f16,          512u, half,   false, false);
+INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_f16_gate,     512u, half,   true,  false);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_bf16_q8,      512u, bfloat, false, true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_bf16_gate_q8, 512u, bfloat, true,  true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_f16_q8,       512u, half,   false, true);
 INST_PREFILL_ATTN(dmlx_prefill_attn_hd512_f16_gate_q8,  512u, half,   true,  true);
+#endif
 #undef INST_PREFILL_ATTN

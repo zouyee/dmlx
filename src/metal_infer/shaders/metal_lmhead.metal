@@ -2,9 +2,9 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-inline float dmlx_lmh_post_val(float v, bool round_bf16, float softcap) {
+inline float dmlx_lmh_post_val(float v, bool round_bf16, float softcap, float inv_softcap) {
     if (round_bf16) v = float(bfloat16_t(v));
-    if (softcap > 0.0f) v = softcap * tanh(v / softcap);
+    if (softcap > 0.0f) v = softcap * tanh(v * inv_softcap);
     return v;
 }
 
@@ -246,6 +246,7 @@ kernel void dmlx_lmhead_q4_g64_topk_tpl(
     const uint n_shards = params[3], shard_k = clamp(params[4], 1u, 32u);
     const bool round_bf16 = (params[5] != 0u);
     const float softcap = as_type<float>(params[6]);
+    const float inv_softcap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     if (M <= 0) return;
 
     const uint n_tiles = (uint(V) + uint(BN) - 1u) / uint(BN);
@@ -280,8 +281,8 @@ kernel void dmlx_lmhead_q4_g64_topk_tpl(
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     if (int(rows[r]) < M) {
-                        tg_tile_v[rows[r] * 16u + 0u + fm] = dmlx_lmh_post_val(vs[r].x, round_bf16, softcap);
-                        tg_tile_v[rows[r] * 16u + 8u + fm] = dmlx_lmh_post_val(vs[r].y, round_bf16, softcap);
+                        tg_tile_v[rows[r] * 16u + 0u + fm] = dmlx_lmh_post_val(vs[r].x, round_bf16, softcap, inv_softcap);
+                        tg_tile_v[rows[r] * 16u + 8u + fm] = dmlx_lmh_post_val(vs[r].y, round_bf16, softcap, inv_softcap);
                     }
                 }
             } else {
@@ -290,10 +291,10 @@ kernel void dmlx_lmhead_q4_g64_topk_tpl(
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     if (int(rows[r]) < M) {
-                        tg_tile_v[rows[r] * 32u +  0u + fm] = dmlx_lmh_post_val(vs[r].x, round_bf16, softcap);
-                        tg_tile_v[rows[r] * 32u +  8u + fm] = dmlx_lmh_post_val(vs[r].y, round_bf16, softcap);
-                        tg_tile_v[rows[r] * 32u + 16u + fm] = dmlx_lmh_post_val(vs[r].z, round_bf16, softcap);
-                        tg_tile_v[rows[r] * 32u + 24u + fm] = dmlx_lmh_post_val(vs[r].w, round_bf16, softcap);
+                        tg_tile_v[rows[r] * 32u +  0u + fm] = dmlx_lmh_post_val(vs[r].x, round_bf16, softcap, inv_softcap);
+                        tg_tile_v[rows[r] * 32u +  8u + fm] = dmlx_lmh_post_val(vs[r].y, round_bf16, softcap, inv_softcap);
+                        tg_tile_v[rows[r] * 32u + 16u + fm] = dmlx_lmh_post_val(vs[r].z, round_bf16, softcap, inv_softcap);
+                        tg_tile_v[rows[r] * 32u + 24u + fm] = dmlx_lmh_post_val(vs[r].w, round_bf16, softcap, inv_softcap);
                     }
                 }
             }

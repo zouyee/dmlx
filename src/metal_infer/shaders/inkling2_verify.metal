@@ -992,55 +992,36 @@ static inline void ink2_rel_tree_sdpa_impl(
     }
 }
 
-kernel void ink2_rel_tree_sdpa(
-    const device float* Q          [[buffer(0)]],
-    const device float* REL        [[buffer(1)]],
-    const device bfloat16_t* CK    [[buffer(2)]],
-    const device bfloat16_t* CV    [[buffer(3)]],
-    const device bfloat16_t* TK    [[buffer(4)]],
-    const device bfloat16_t* TV    [[buffer(5)]],
-    const device bfloat16_t* RJ    [[buffer(6)]],
-    const device bfloat16_t* QRG   [[buffer(7)]],
-    const device uint* tree_prm    [[buffer(8)]],
-    device half* O_half            [[buffer(9)]],
-    constant uint* params          [[buffer(10)]],
-    const device bfloat16_t* PK    [[buffer(11)]],
-    const device bfloat16_t* PV    [[buffer(12)]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint2 tgid                     [[threadgroup_position_in_grid]]
+template <uint GQA>
+kernel void ink2_rel_tree_sdpa_tpl(
+    const device float* Q [[buffer(0)]], const device float* REL [[buffer(1)]],
+    const device bfloat16_t* CK [[buffer(2)]], const device bfloat16_t* CV [[buffer(3)]],
+    const device bfloat16_t* TK [[buffer(4)]], const device bfloat16_t* TV [[buffer(5)]],
+    const device bfloat16_t* RJ [[buffer(6)]], const device bfloat16_t* QRG [[buffer(7)]],
+    const device uint* tree_prm [[buffer(8)]], device half* O_half [[buffer(9)]],
+    constant uint* params [[buffer(10)]], const device bfloat16_t* PK [[buffer(11)]],
+    const device bfloat16_t* PV [[buffer(12)]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     threadgroup float tm[8], tl[8], tf[8];
     threadgroup float4 to[8 * 32];
-    ink2_rel_tree_sdpa_impl<false, 1u, 8u, 4u>(
+    ink2_rel_tree_sdpa_impl<false, GQA, 8u, 4u>(
         Q, REL, CK, CV, TK, TV, RJ, QRG, tree_prm, O_half, nullptr, nullptr, nullptr,
         params, PK, PV, tm, tl, tf, to, sg, lane, tgid.x, tgid.y, 0u);
 }
 
-kernel void ink2_rel_tree_sdpa_gqa3(
-    const device float* Q          [[buffer(0)]],
-    const device float* REL        [[buffer(1)]],
-    const device bfloat16_t* CK    [[buffer(2)]],
-    const device bfloat16_t* CV    [[buffer(3)]],
-    const device bfloat16_t* TK    [[buffer(4)]],
-    const device bfloat16_t* TV    [[buffer(5)]],
-    const device bfloat16_t* RJ    [[buffer(6)]],
-    const device bfloat16_t* QRG   [[buffer(7)]],
-    const device uint* tree_prm    [[buffer(8)]],
-    device half* O_half            [[buffer(9)]],
-    constant uint* params          [[buffer(10)]],
-    const device bfloat16_t* PK    [[buffer(11)]],
-    const device bfloat16_t* PV    [[buffer(12)]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint2 tgid                     [[threadgroup_position_in_grid]]
-) {
-    threadgroup float tm[8], tl[8], tf[8];
-    threadgroup float4 to[8 * 32];
-    ink2_rel_tree_sdpa_impl<false, 3u, 8u, 4u>(
-        Q, REL, CK, CV, TK, TV, RJ, QRG, tree_prm, O_half, nullptr, nullptr, nullptr,
-        params, PK, PV, tm, tl, tf, to, sg, lane, tgid.x, tgid.y, 0u);
-}
+template [[host_name("ink2_rel_tree_sdpa")]]
+kernel void ink2_rel_tree_sdpa_tpl<1u>(
+    const device float*, const device float*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device uint*, device half*, constant uint*, const device bfloat16_t*, const device bfloat16_t*,
+    uint, uint, uint2);
+template [[host_name("ink2_rel_tree_sdpa_gqa3")]]
+kernel void ink2_rel_tree_sdpa_tpl<3u>(
+    const device float*, const device float*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device uint*, device half*, constant uint*, const device bfloat16_t*, const device bfloat16_t*,
+    uint, uint, uint2);
 
 kernel void ink2_rel_tree_sdpa_gqa3_split(
     const device float* Q          [[buffer(0)]],
@@ -1207,6 +1188,63 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split(
     ink2_rel_tree_sdpa_coop_split_impl<false>(
         Q, REL, CK, CV, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         TK, TV, RJ, QRG, tree_prm, part_m, part_l, part_o, params, PK, PV, K_sm, V_sm, sg, lane, tgid);
+}
+
+static inline float ink2_rel_bias_dot(
+    const device float* rel_p, const device bfloat16_t* RJ,
+    uint dist, uint DREL, uint R, uint is_local
+) {
+    float bias = 0.0f;
+    for (uint dr = 0u; dr < DREL; ++dr) bias += rel_p[dr] * float(RJ[ulong(dr) * ulong(R) + dist]);
+    if (is_local) bias = float(bfloat16_t(bias));
+    return bias * M_LOG2E_F;
+}
+
+template <uint KT, uint DF, uint LDK>
+static inline void ink2_mma_sdpa_online_pv(
+    thread simdgroup_matrix<float, 8, 8> sf[KT],
+    const threadgroup bfloat16_t* V_sm,
+    thread float& m, thread float& l,
+    thread simdgroup_matrix<float, 8, 8> of[DF]
+) {
+    float tile_m = -INFINITY;
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < KT; ++t)
+        tile_m = max(tile_m, max(sf[t].thread_elements()[0], sf[t].thread_elements()[1]));
+    tile_m = max(tile_m, simd_shuffle_xor(tile_m, 1u));
+    tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
+
+    const float nm = max(m, tile_m);
+    const float f = (nm > -1e30f && m > -1e30f) ? fast::exp2(m - nm) : 0.0f;
+    float tile_l = 0.0f;
+    simdgroup_matrix<bfloat, 8, 8> pb[KT];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < KT; ++t) {
+        const float p0 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[0] - nm) : 0.0f;
+        const float p1 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[1] - nm) : 0.0f;
+        pb[t].thread_elements()[0] = bfloat(p0);
+        pb[t].thread_elements()[1] = bfloat(p1);
+        tile_l += p0 + p1;
+    }
+    tile_l += simd_shuffle_xor(tile_l, 1u);
+    tile_l += simd_shuffle_xor(tile_l, 8u);
+    m = nm;
+    l = l * f + tile_l;
+
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF; ++d) {
+        of[d].thread_elements()[0] *= f;
+        of[d].thread_elements()[1] *= f;
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < KT; ++t) {
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            simdgroup_matrix<bfloat, 8, 8> vb;
+            simdgroup_load(vb, V_sm + (t * 8u) * LDK + d * 8u, LDK);
+            simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
+        }
+    }
 }
 
 // Hardware FP32 MMA cooperative split-K tree SDPA for Inkling2 GQA=3, HD=128, L<=8.
@@ -1402,59 +1440,13 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
                             sf[t].thread_elements()[c] = -INFINITY;
                         } else {
                             const uint dist = pos_r - key_pos;
-                            if (dist < R) {
-                                float bias = 0.0f;
-                                for (uint dr = 0u; dr < DREL; ++dr) {
-                                    bias += rel_p[dr] * float(RJ[ulong(dr) * ulong(R) + dist]);
-                                }
-                                if (is_local) bias = float(bfloat16_t(bias));
-                                sf[t].thread_elements()[c] += bias * M_LOG2E_F;
-                            }
+                            if (dist < R) sf[t].thread_elements()[c] += ink2_rel_bias_dot(rel_p, RJ, dist, DREL, R, is_local);
                         }
                     }
                 }
             }
         }
-
-        float tile_m = -INFINITY;
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            tile_m = max(tile_m, max(sf[t].thread_elements()[0], sf[t].thread_elements()[1]));
-        }
-        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 1u));
-        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
-
-        const float nm = max(m, tile_m);
-        const float f = (nm > -1e30f && m > -1e30f) ? fast::exp2(m - nm) : 0.0f;
-        float tile_l = 0.0f;
-        simdgroup_matrix<bfloat, 8, 8> pb[KT];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            const float p0 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[0] - nm) : 0.0f;
-            const float p1 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[1] - nm) : 0.0f;
-            pb[t].thread_elements()[0] = bfloat(p0);
-            pb[t].thread_elements()[1] = bfloat(p1);
-            tile_l += p0 + p1;
-        }
-        tile_l += simd_shuffle_xor(tile_l, 1u);
-        tile_l += simd_shuffle_xor(tile_l, 8u);
-        m = nm;
-        l = l * f + tile_l;
-
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            of[d].thread_elements()[0] *= f;
-            of[d].thread_elements()[1] *= f;
-        }
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            #pragma clang loop unroll(full)
-            for (uint d = 0u; d < DF; ++d) {
-                simdgroup_matrix<bfloat, 8, 8> vb;
-                simdgroup_load(vb, V_sm + (t * 8u) * LDK + d * 8u, LDK);
-                simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
-            }
-        }
+        ink2_mma_sdpa_online_pv<KT, DF, LDK>(sf, V_sm, m, l, of);
     }
 
     // Tree self/ancestor tokens (L <= 8) processed on split 0 via single 8x8 MMA tile.
@@ -1463,28 +1455,22 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         const device bfloat16_t* tvp = TV + ulong(kvh) * ulong(L) * ulong(HD);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < 8u * (HD / 4u); i += NT) {
-            const uint row = i >> 5u;
-            const uint col = i & 31u;
-            if (row < L) {
-                *((threadgroup vec<bfloat16_t, 4>*)(K_sm + row * LDK + col * 4u)) =
-                    ((const device vec<bfloat16_t, 4>*)(tkp + ulong(row) * ulong(HD)))[col];
-                *((threadgroup vec<bfloat16_t, 4>*)(V_sm + row * LDK + col * 4u)) =
-                    ((const device vec<bfloat16_t, 4>*)(tvp + ulong(row) * ulong(HD)))[col];
-            } else {
-                *((threadgroup vec<bfloat16_t, 4>*)(K_sm + row * LDK + col * 4u)) = vec<bfloat16_t, 4>(0);
-                *((threadgroup vec<bfloat16_t, 4>*)(V_sm + row * LDK + col * 4u)) = vec<bfloat16_t, 4>(0);
-            }
+            const uint row = i >> 5u, col = i & 31u;
+            *((threadgroup vec<bfloat16_t, 4>*)(K_sm + row * LDK + col * 4u)) =
+                (row < L) ? ((const device vec<bfloat16_t, 4>*)(tkp + ulong(row) * ulong(HD)))[col] : vec<bfloat16_t, 4>(0);
+            *((threadgroup vec<bfloat16_t, 4>*)(V_sm + row * LDK + col * 4u)) =
+                (row < L) ? ((const device vec<bfloat16_t, 4>*)(tvp + ulong(row) * ulong(HD)))[col] : vec<bfloat16_t, 4>(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_matrix<float, 8, 8> sf = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> sf[1] = { simdgroup_matrix<float, 8, 8>(0.0f) };
         #pragma clang loop unroll(full)
         for (uint d = 0u; d < DF; ++d) {
             simdgroup_matrix<bfloat, 8, 8> qb, kb;
             qb.thread_elements()[0] = q_reg[d][0];
             qb.thread_elements()[1] = q_reg[d][1];
             simdgroup_load(kb, K_sm + d * 8u, LDK, ulong2(0), true);
-            simdgroup_multiply_accumulate(sf, qb, kb, sf);
+            simdgroup_multiply_accumulate(sf[0], qb, kb, sf[0]);
         }
 
         const device float* rel_p = REL + (ulong(r_clamped) * ulong(NH) + ulong(h)) * ulong(DREL);
@@ -1492,47 +1478,14 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         for (uint c = 0u; c < 2u; ++c) {
             const uint k = fn + c;
             if (k >= L || ((anc_mask >> k) & 1u) == 0u) {
-                sf.thread_elements()[c] = -INFINITY;
+                sf[0].thread_elements()[c] = -INFINITY;
             } else {
-                const uint depth_k = tree_prm[k];
-                const uint dist = depth_r - depth_k;
-                if (window > 0u && dist >= window) {
-                    sf.thread_elements()[c] = -INFINITY;
-                } else if (dist < R) {
-                    float bias = 0.0f;
-                    for (uint dr = 0u; dr < DREL; ++dr) {
-                        bias += rel_p[dr] * float(RJ[ulong(dr) * ulong(R) + dist]);
-                    }
-                    if (is_local) bias = float(bfloat16_t(bias));
-                    sf.thread_elements()[c] += bias * M_LOG2E_F;
-                }
+                const uint dist = depth_r - tree_prm[k];
+                if (window > 0u && dist >= window) sf[0].thread_elements()[c] = -INFINITY;
+                else if (dist < R) sf[0].thread_elements()[c] += ink2_rel_bias_dot(rel_p, RJ, dist, DREL, R, is_local);
             }
         }
-
-        float tile_m = max(sf.thread_elements()[0], sf.thread_elements()[1]);
-        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 1u));
-        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
-        const float nm = max(m, tile_m);
-        const float f = (nm > -1e30f && m > -1e30f) ? fast::exp2(m - nm) : 0.0f;
-        simdgroup_matrix<bfloat, 8, 8> pb;
-        const float p0 = (nm > -1e30f) ? fast::exp2(sf.thread_elements()[0] - nm) : 0.0f;
-        const float p1 = (nm > -1e30f) ? fast::exp2(sf.thread_elements()[1] - nm) : 0.0f;
-        pb.thread_elements()[0] = bfloat(p0);
-        pb.thread_elements()[1] = bfloat(p1);
-        float tile_l = p0 + p1;
-        tile_l += simd_shuffle_xor(tile_l, 1u);
-        tile_l += simd_shuffle_xor(tile_l, 8u);
-        m = nm;
-        l = l * f + tile_l;
-
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            of[d].thread_elements()[0] *= f;
-            of[d].thread_elements()[1] *= f;
-            simdgroup_matrix<bfloat, 8, 8> vb;
-            simdgroup_load(vb, V_sm + d * 8u, LDK);
-            simdgroup_multiply_accumulate(of[d], pb, vb, of[d]);
-        }
+        ink2_mma_sdpa_online_pv<1u, DF, LDK>(sf, V_sm, m, l, of);
     }
 
     if (row_ok) {
@@ -1802,10 +1755,11 @@ kernel void ink2_moe_router_topk_plan(
 // ============================================================
 // 9. Grouped-by-Expert NVFP4 MoE (GS=16): Gate/Up + SwiGLU & Down
 // ============================================================
-static inline void ink2_nvfp4_fill_lut_1k(threadgroup half2* lut, uint tid, uint nt) {
+template <int SCALE_MUL>
+static inline void ink2_nvfp4_fill_lut_tpl(threadgroup half2* lut, uint tid, uint nt) {
     for (uint i = tid; i < 256u; i += nt) {
         const uint t = (i & 0x0Fu) | ((i & 0xF0u) << 12);
-        lut[i] = as_type<half2>(((t & 0x70007u) << 9) | ((t & 0x80008u) << 12)) * 1024.0h;
+        lut[i] = as_type<half2>(((t & 0x70007u) << 9) | ((t & 0x80008u) << 12)) * half(SCALE_MUL);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -1816,8 +1770,22 @@ static inline float ink2_nv_scale_lut(uint8_t b) {
 }
 
 static inline half ink2_swi_softcap_h(float gv, float uv, float gcap, float ucap) {
-    return half(bfloat16_t((metal::precise::tanh(gv / gcap) * gcap * dmlx_sigmoid(gv)) *
-                           (metal::precise::tanh(uv / ucap) * ucap)));
+    return half(bfloat16_t((metal::fast::tanh(gv / gcap) * gcap * dmlx_sigmoid(gv)) *
+                           (metal::fast::tanh(uv / ucap) * ucap)));
+}
+
+static inline half ink2_mx_fp8_raw_h(uint8_t b) {
+    const ushort v = b & 127u;
+    const ushort u = (v << 7) | (((v + 1u) >> 7) << 14) | (ushort((b >> 7) & 1u) << 15);
+    return as_type<half>(u);
+}
+
+static inline float ink2_mx_fp8(uint8_t b) {
+    return float(ink2_mx_fp8_raw_h(b)) * 256.0f;
+}
+
+static inline float ink2_mx_e8m0(uint8_t b) {
+    return as_type<float>(b == 0u ? 0x400000u : (b == 0xFFu ? 0x7FC00000u : uint(b) << 23));
 }
 
 static inline void ink2_swi_softcap_store2(
@@ -1914,130 +1882,6 @@ static inline void ink2_nvfp4_tile_lut(
     }
 }
 
-template <int V>
-static inline void ink2_nvfp4_gu_step(
-    const device bfloat16_t* x, const thread int* src,
-    const device uint32_t* wr, const device uint8_t* sr,
-    uint lane, const threadgroup half2* lut,
-    device half* act, int pos, int take, int row0, float inv, float gcap, float ucap
-) {
-    float acc[V][4];
-    ink2_nvfp4_tile_lut<2304, V, 16>(x, src, wr, sr, 2304 / 8, 2304 / 16, lane, lut, acc);
-    if (lane == 0u) {
-        #pragma clang loop unroll(full)
-        for (int v = 0; v < V; ++v) {
-            if (v < take) ink2_swi_softcap_store2(act, pos + v, 1152, row0, acc[v][0], acc[v][1], acc[v][2], acc[v][3], inv, gcap, ucap);
-        }
-    }
-}
-
-template <int V>
-static inline void ink2_nvfp4_down_step(
-    const device half* act, const thread int* src, const thread int* dst_p,
-    const device uint32_t* wr, const device uint8_t* sr,
-    uint lane, const threadgroup half2* lut,
-    device bfloat16_t* pair_out, int take, int row0, float inv
-) {
-    float acc[V][4];
-    ink2_nvfp4_tile_lut<1152, V, 8>(act, src, wr, sr, 1152 / 8, 1152 / 16, lane, lut, acc);
-    if (lane == 0u) {
-        #pragma clang loop unroll(full)
-        for (int v = 0; v < V; ++v) {
-            if (v < take) ink2_bf16_store4(pair_out, dst_p[v], 2304, row0, acc[v][0], acc[v][1], acc[v][2], acc[v][3], inv);
-        }
-    }
-}
-
-// Grouped NVFP4 gate_up (K=2304, N2=2304) -> act [P, 1152] half.
-kernel void ink2_moe_nvfp4_gate_up(
-    const device bfloat16_t* x     [[buffer(0)]],
-    const device uint32_t* w       [[buffer(1)]],
-    const device uint8_t* sc       [[buffer(2)]],
-    const device float* gs         [[buffer(3)]],
-    const device int* rowmap       [[buffer(4)]],
-    const device int* active_meta  [[buffer(5)]],
-    device half* act               [[buffer(6)]],
-    constant uint* params          [[buffer(7)]], // [K, N2, topk, gcap_bits, ucap_bits]
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint2 tgid                     [[threadgroup_position_in_grid]]
-) {
-    const int t = int(tgid.y);
-    if (t >= active_meta[0]) return;
-    threadgroup half2 lut[256];
-    ink2_nvfp4_fill_lut_1k(lut, sg * 32u + lane, 128u);
-
-    const int expert = active_meta[1 + t * 3 + 0];
-    const int beg = active_meta[1 + t * 3 + 1];
-    const int end = active_meta[1 + t * 3 + 2];
-    const int TOPK = int(params[2]);
-    const float gcap = as_type<float>(params[3]), ucap = as_type<float>(params[4]);
-    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
-    const float inv = gs[expert] / 2688.0f;
-    const device uint32_t* wr = w + (ulong(expert) * 2304ul + ulong(row0)) * (2304ul / 8ul);
-    const device uint8_t* sr = sc + (ulong(expert) * 2304ul + ulong(row0)) * (2304ul / 16ul);
-
-    for (int pos = beg; pos < end; ) {
-        const int rem = end - pos, take = min(rem, 4);
-        int src[4];
-        #pragma clang loop unroll(full)
-        for (int v = 0; v < 4; ++v) src[v] = rowmap[min(pos + v, end - 1)] / TOPK;
-        if (rem == 1) ink2_nvfp4_gu_step<1>(x, src, wr, sr, lane, lut, act, pos, 1, row0, inv, gcap, ucap);
-        else if (rem == 2) ink2_nvfp4_gu_step<2>(x, src, wr, sr, lane, lut, act, pos, 2, row0, inv, gcap, ucap);
-        else ink2_nvfp4_gu_step<4>(x, src, wr, sr, lane, lut, act, pos, take, row0, inv, gcap, ucap);
-        pos += take;
-    }
-}
-
-// Grouped NVFP4 down (K=1152, N=2304).
-kernel void ink2_moe_nvfp4_down(
-    const device half* act         [[buffer(0)]],
-    const device uint32_t* w       [[buffer(1)]],
-    const device uint8_t* sc       [[buffer(2)]],
-    const device float* gs         [[buffer(3)]],
-    const device int* rowmap       [[buffer(4)]],
-    const device int* active_meta  [[buffer(5)]],
-    device bfloat16_t* pair_out    [[buffer(6)]],
-    constant uint* params          [[buffer(7)]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint2 tgid                     [[threadgroup_position_in_grid]]
-) {
-    const int t = int(tgid.y);
-    if (t >= active_meta[0]) return;
-    threadgroup half2 lut[256];
-    ink2_nvfp4_fill_lut_1k(lut, sg * 32u + lane, 128u);
-
-    const int expert = active_meta[1 + t * 3 + 0];
-    const int beg = active_meta[1 + t * 3 + 1];
-    const int end = active_meta[1 + t * 3 + 2];
-    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
-    const float inv = gs[expert] / 2688.0f;
-    const device uint32_t* wr = w + (ulong(expert) * 2304ul + ulong(row0)) * (1152ul / 8ul);
-    const device uint8_t* sr = sc + (ulong(expert) * 2304ul + ulong(row0)) * (1152ul / 16ul);
-
-    for (int pos = beg; pos < end; ) {
-        const int rem = end - pos, take = min(rem, 4);
-        int src[4], dst_p[4];
-        #pragma clang loop unroll(full)
-        for (int v = 0; v < 4; ++v) { const int p = min(pos + v, end - 1); src[v] = p; dst_p[v] = rowmap[p]; }
-        if (rem == 1) ink2_nvfp4_down_step<1>(act, src, dst_p, wr, sr, lane, lut, pair_out, 1, row0, inv);
-        else if (rem == 2) ink2_nvfp4_down_step<2>(act, src, dst_p, wr, sr, lane, lut, pair_out, 2, row0, inv);
-        else ink2_nvfp4_down_step<4>(act, src, dst_p, wr, sr, lane, lut, pair_out, take, row0, inv);
-        pos += take;
-    }
-}
-
-static inline float ink2_mx_fp8(uint8_t b) {
-    const ushort v = b & 127u;
-    const ushort u = (v << 7) | (((v + 1u) >> 7) << 14) | (ushort((b >> 7) & 1u) << 15);
-    return float(as_type<half>(u)) * 256.0f;
-}
-
-static inline float ink2_mx_e8m0(uint8_t b) {
-    return as_type<float>(b == 0u ? 0x400000u : (b == 0xFFu ? 0x7FC00000u : uint(b) << 23));
-}
-
 template <int K, int V, typename TA>
 static inline void ink2_mxfp8_tile(
     const device TA* x,
@@ -2087,102 +1931,122 @@ static inline void ink2_mxfp8_tile(
     }
 }
 
-template <int V>
-static inline void ink2_mxfp8_gu_step(
-    const device bfloat16_t* x, const thread int* src,
-    const device uint8_t* wr, const device uint8_t* sr,
-    uint lane, device half* act, int pos, int take, int I, int row0, float gcap, float ucap
+template <bool IS_MXFP8, bool IS_DOWN, int V>
+static inline void ink2_moe_small_step(
+    const device void* x_raw, const thread int* src, const thread int* dst_p,
+    const device void* wr_raw, const device uint8_t* sr,
+    uint lane, const threadgroup half2* lut,
+    device void* out_raw, int pos, int take, int out_cols, int row0, float inv, float gcap, float ucap
 ) {
     float acc[V][4];
-    ink2_mxfp8_tile<2304, V>(x, src, wr, sr, 2304 / 32, lane, acc);
+    if (IS_MXFP8) {
+        if (IS_DOWN) ink2_mxfp8_tile<1152, V>((const device half*)x_raw, src, (const device uint8_t*)wr_raw, sr, 1152 / 32, lane, acc);
+        else         ink2_mxfp8_tile<2304, V>((const device bfloat16_t*)x_raw, src, (const device uint8_t*)wr_raw, sr, 2304 / 32, lane, acc);
+    } else {
+        if (IS_DOWN) ink2_nvfp4_tile_lut<1152, V, 8>((const device half*)x_raw, src, (const device uint32_t*)wr_raw, sr, 1152 / 8, 1152 / 16, lane, lut, acc);
+        else         ink2_nvfp4_tile_lut<2304, V, 16>((const device bfloat16_t*)x_raw, src, (const device uint32_t*)wr_raw, sr, 2304 / 8, 2304 / 16, lane, lut, acc);
+    }
     if (lane == 0u) {
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            if (v < take) ink2_swi_softcap_store2(act, pos + v, I, row0, acc[v][0], acc[v][1], acc[v][2], acc[v][3], 1.0f, gcap, ucap);
+            if (v >= take) break;
+            if (IS_DOWN) ink2_bf16_store4((device bfloat16_t*)out_raw, dst_p[v], out_cols, row0, acc[v][0], acc[v][1], acc[v][2], acc[v][3], inv);
+            else         ink2_swi_softcap_store2((device half*)out_raw, pos + v, out_cols, row0, acc[v][0], acc[v][1], acc[v][2], acc[v][3], inv, gcap, ucap);
         }
     }
 }
 
-template <int V>
-static inline void ink2_mxfp8_down_step(
-    const device half* act, const thread int* src, const thread int* dst_p,
-    const device uint8_t* wr, const device uint8_t* sr,
-    uint lane, device bfloat16_t* pair_out, int take, int N, int row0
+template <bool IS_MXFP8, bool IS_DOWN>
+static inline void ink2_moe_small_loop(
+    const device void* x_raw, const device void* wr_raw, const device uint8_t* sr,
+    const device int* rowmap, int beg, int end, int topk,
+    uint lane, const threadgroup half2* lut,
+    device void* out_raw, int out_cols, int row0, float inv, float gcap, float ucap
 ) {
-    float acc[V][4];
-    ink2_mxfp8_tile<1152, V>(act, src, wr, sr, 1152 / 32, lane, acc);
-    if (lane == 0u) {
+    for (int pos = beg; pos < end; ) {
+        const int rem = end - pos, take = min(rem, 4);
+        int src[4], dst_p[4];
         #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            if (v < take) ink2_bf16_store4(pair_out, dst_p[v], N, row0, acc[v][0], acc[v][1], acc[v][2], acc[v][3], 1.0f);
+        for (int v = 0; v < 4; ++v) {
+            const int p = min(pos + v, end - 1);
+            src[v] = IS_DOWN ? p : (rowmap[p] / topk);
+            dst_p[v] = IS_DOWN ? rowmap[p] : 0;
         }
+        if (rem == 1) ink2_moe_small_step<IS_MXFP8, IS_DOWN, 1>(x_raw, src, dst_p, wr_raw, sr, lane, lut, out_raw, pos, 1, out_cols, row0, inv, gcap, ucap);
+        else if (rem == 2) ink2_moe_small_step<IS_MXFP8, IS_DOWN, 2>(x_raw, src, dst_p, wr_raw, sr, lane, lut, out_raw, pos, 2, out_cols, row0, inv, gcap, ucap);
+        else ink2_moe_small_step<IS_MXFP8, IS_DOWN, 4>(x_raw, src, dst_p, wr_raw, sr, lane, lut, out_raw, pos, take, out_cols, row0, inv, gcap, ucap);
+        pos += take;
     }
+}
+
+kernel void ink2_moe_nvfp4_gate_up(
+    const device bfloat16_t* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
+    const device uint8_t* sc [[buffer(2)]], const device float* gs [[buffer(3)]],
+    const device int* rowmap [[buffer(4)]], const device int* active_meta [[buffer(5)]],
+    device half* act [[buffer(6)]], constant uint* params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    threadgroup half2 lut[256];
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
+    const ulong off = ulong(expert) * 2304ul + ulong(row0);
+    ink2_moe_small_loop<false, false>(x, w + off * (2304ul / 8ul), sc + off * (2304ul / 16ul),
+        rowmap, beg, end, int(params[2]), lane, lut, act, 1152, row0, gs[expert] / 2688.0f, as_type<float>(params[3]), as_type<float>(params[4]));
+}
+
+kernel void ink2_moe_nvfp4_down(
+    const device half* act [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
+    const device uint8_t* sc [[buffer(2)]], const device float* gs [[buffer(3)]],
+    const device int* rowmap [[buffer(4)]], const device int* active_meta [[buffer(5)]],
+    device bfloat16_t* pair_out [[buffer(6)]], constant uint* params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    threadgroup half2 lut[256];
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
+    const ulong off = ulong(expert) * 2304ul + ulong(row0);
+    ink2_moe_small_loop<false, true>(act, w + off * (1152ul / 8ul), sc + off * (1152ul / 16ul),
+        rowmap, beg, end, 0, lane, lut, pair_out, 2304, row0, gs[expert] / 2688.0f, 0.0f, 0.0f);
 }
 
 kernel void ink2_moe_mxfp8_gate_up(
-    const device bfloat16_t* x     [[buffer(0)]],
-    const device uint8_t* w        [[buffer(1)]],
-    const device uint8_t* sc       [[buffer(2)]],
-    const device int* rowmap       [[buffer(3)]],
-    const device int* active_meta  [[buffer(4)]],
-    device half* act               [[buffer(5)]],
-    constant uint* params          [[buffer(6)]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint2 tgid                     [[threadgroup_position_in_grid]]
+    const device bfloat16_t* x [[buffer(0)]], const device uint8_t* w [[buffer(1)]],
+    const device uint8_t* sc [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], device half* act [[buffer(5)]],
+    constant uint* params [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
     if (expert < 0 || expert >= 128) return;
-    const int N2 = int(params[1]), TOPK = int(params[2]), I = N2 >> 1;
-    const float gcap = as_type<float>(params[3]), ucap = as_type<float>(params[4]);
-    const int row0 = int(tgid.x) * 8 + int(sg) * 4;
-    const device uint8_t* wr = w + (ulong(expert) * ulong(N2) + ulong(row0)) * 2304ul;
-    const device uint8_t* sr = sc + (ulong(expert) * ulong(N2) + ulong(row0)) * (2304ul / 32ul);
-
-    for (int pos = beg; pos < end; ) {
-        const int nv = end - pos, take = min(nv, 4);
-        int src[4];
-        #pragma unroll
-        for (int v = 0; v < 4; ++v) src[v] = rowmap[min(pos + v, end - 1)] / TOPK;
-        if (nv == 1) ink2_mxfp8_gu_step<1>(x, src, wr, sr, lane, act, pos, 1, I, row0, gcap, ucap);
-        else if (nv == 2) ink2_mxfp8_gu_step<2>(x, src, wr, sr, lane, act, pos, 2, I, row0, gcap, ucap);
-        else ink2_mxfp8_gu_step<4>(x, src, wr, sr, lane, act, pos, take, I, row0, gcap, ucap);
-        pos += take;
-    }
+    const int N2 = int(params[1]), row0 = int(tgid.x) * 8 + int(sg) * 4;
+    const ulong off = ulong(expert) * ulong(N2) + ulong(row0);
+    ink2_moe_small_loop<true, false>(x, w + off * 2304ul, sc + off * (2304ul / 32ul),
+        rowmap, beg, end, int(params[2]), lane, nullptr, act, N2 >> 1, row0, 1.0f, as_type<float>(params[3]), as_type<float>(params[4]));
 }
 
 kernel void ink2_moe_mxfp8_down(
-    const device half* act         [[buffer(0)]],
-    const device uint8_t* w        [[buffer(1)]],
-    const device uint8_t* sc       [[buffer(2)]],
-    const device int* rowmap       [[buffer(3)]],
-    const device int* active_meta  [[buffer(4)]],
-    device bfloat16_t* pair_out    [[buffer(5)]],
-    constant uint* params          [[buffer(6)]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint2 tgid                     [[threadgroup_position_in_grid]]
+    const device half* act [[buffer(0)]], const device uint8_t* w [[buffer(1)]],
+    const device uint8_t* sc [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], device bfloat16_t* pair_out [[buffer(5)]],
+    constant uint* params [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
     if (expert < 0 || expert >= 128) return;
     const int N = int(params[1]), row0 = int(tgid.x) * 8 + int(sg) * 4;
-    const device uint8_t* wr = w + (ulong(expert) * ulong(N) + ulong(row0)) * 1152ul;
-    const device uint8_t* sr = sc + (ulong(expert) * ulong(N) + ulong(row0)) * (1152ul / 32ul);
-
-    for (int pos = beg; pos < end; ) {
-        const int nv = end - pos, take = min(nv, 4);
-        int src[4], dst_p[4];
-        #pragma unroll
-        for (int v = 0; v < 4; ++v) { const int p = min(pos + v, end - 1); src[v] = p; dst_p[v] = rowmap[p]; }
-        if (nv == 1) ink2_mxfp8_down_step<1>(act, src, dst_p, wr, sr, lane, pair_out, 1, N, row0);
-        else if (nv == 2) ink2_mxfp8_down_step<2>(act, src, dst_p, wr, sr, lane, pair_out, 2, N, row0);
-        else ink2_mxfp8_down_step<4>(act, src, dst_p, wr, sr, lane, pair_out, take, N, row0);
-        pos += take;
-    }
+    const ulong off = ulong(expert) * ulong(N) + ulong(row0);
+    ink2_moe_small_loop<true, true>(act, w + off * 1152ul, sc + off * (1152ul / 32ul),
+        rowmap, beg, end, 0, lane, nullptr, pair_out, N, row0, 1.0f, 0.0f, 0.0f);
 }
 
 // Vectorized weighted sum of TOPK expert outputs -> tape conv_in[3] [L, H] bf16
@@ -3058,14 +2922,6 @@ kernel void ink2_pf_moe_gather(
     }
 }
 
-static inline void ink2_nvfp4_fill_lut(threadgroup half2* lut, uint tid, uint nt) {
-    for (uint i = tid; i < 256u; i += nt) {
-        const uint t = (i & 0x0Fu) | ((i & 0xF0u) << 12);
-        lut[i] = as_type<half2>(((t & 0x70007u) << 9) | ((t & 0x80008u) << 12)) * 256.0h;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
 static inline half ink2_nv_scale_16k(uint8_t b) {
     return as_type<half>(ushort((b & 127u) << 7)) * 16384.0h;
 }
@@ -3107,12 +2963,6 @@ static inline void ink2_wide_mma(
                 simdgroup_multiply_accumulate(acc[i * TN + j], af, bf[j], acc[i * TN + j]);
         }
     }
-}
-
-static inline half ink2_mx_fp8_raw_h(uint8_t b) {
-    const ushort v = b & 127u;
-    const ushort u = (v << 7) | (((v + 1u) >> 7) << 14) | (ushort((b >> 7) & 1u) << 15);
-    return as_type<half>(u);
 }
 
 static inline void ink2_mx_fp8x16(uint4 q4, float sc, threadgroup half* dst) {
@@ -3190,10 +3040,8 @@ static inline void ink2_wide_tile_impl(
             else { q2_cur = *((const device uint2*)(w4 + kn / 8)); sb_cur = srow[kn / 16]; }
         }
         if (arows <= 0) continue;
-        if (n_m8 >= 4) ink2_wide_mma<4, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
-        else if (n_m8 == 3) ink2_wide_mma<3, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
-        else if (n_m8 == 2) ink2_wide_mma<2, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
-        else ink2_wide_mma<1, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
+        if (n_m8 >= 3) ink2_wide_mma<4, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
+        else           ink2_wide_mma<2, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
     }
 }
 
@@ -3400,13 +3248,12 @@ kernel void ink2_pf_moe_nvfp4_gate_up(
     threadgroup half2 lut[256];
     if (cnt >= 5) {
         if (tgid.x >= uint(N2 / 128)) return;
-        ink2_nvfp4_fill_lut(lut, sg * 32u + lane, 128u);
+        ink2_nvfp4_fill_lut_tpl<256>(lut, sg * 32u + lane, 128u);
         const int row0 = (int(tgid.x) * 4 + int(sg)) * 32;
         simdgroup_matrix<float, 8, 8> acc[4];
         ink2_nvfp4_mma_rows<4, K, N2>(xs + ulong(beg) * ulong(K), w, sc, expert, row0, lane, lut, acc);
         const float inv = gs[expert] / 2688.0f * 16384.0f;
-        const int fm = int(((lane / 4u) & 4u) + (lane / 2u) % 4u);
-        const int fn = int(((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u);
+        const int fm = int(dmlx_mma_fm(lane)), fn = int(dmlx_mma_fn(lane));
         #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             const float2 mine = float2(acc[b].thread_elements()[0], acc[b].thread_elements()[1]);
@@ -3425,18 +3272,11 @@ kernel void ink2_pf_moe_nvfp4_gate_up(
         return;
     }
 
-    ink2_nvfp4_fill_lut_1k(lut, sg * 32u + lane, 128u);
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
     const int row0 = int(tgid.x) * 16 + int(sg) * 4;
-    const float inv = gs[expert] / 2688.0f;
-    const device uint32_t* wr = w + (ulong(expert) * 2304ul + ulong(row0)) * (2304ul / 8ul);
-    const device uint8_t* sr = sc + (ulong(expert) * 2304ul + ulong(row0)) * (2304ul / 16ul);
-    int src[4];
-    #pragma unroll
-    for (int v = 0; v < 4; ++v) src[v] = rowmap[min(beg + v, end - 1)] / TOPK;
-    if (cnt == 1) ink2_nvfp4_gu_step<1>(x, src, wr, sr, lane, lut, act, beg, 1, row0, inv, gcap, ucap);
-    else if (cnt == 2) ink2_nvfp4_gu_step<2>(x, src, wr, sr, lane, lut, act, beg, 2, row0, inv, gcap, ucap);
-    else if (cnt == 3) ink2_nvfp4_gu_step<3>(x, src, wr, sr, lane, lut, act, beg, 3, row0, inv, gcap, ucap);
-    else ink2_nvfp4_gu_step<4>(x, src, wr, sr, lane, lut, act, beg, 4, row0, inv, gcap, ucap);
+    const ulong off = ulong(expert) * 2304ul + ulong(row0);
+    ink2_moe_small_loop<false, false>(x, w + off * (2304ul / 8ul), sc + off * (2304ul / 16ul),
+        rowmap, beg, end, TOPK, lane, lut, act, I, row0, gs[expert] / 2688.0f, gcap, ucap);
 }
 
 kernel void ink2_pf_moe_nvfp4_down(
@@ -3461,7 +3301,7 @@ kernel void ink2_pf_moe_nvfp4_down(
     threadgroup half2 lut[256];
     if (cnt >= 5) {
         if (tgid.x >= uint(N / 128)) return;
-        ink2_nvfp4_fill_lut(lut, sg * 32u + lane, 128u);
+        ink2_nvfp4_fill_lut_tpl<256>(lut, sg * 32u + lane, 128u);
         const int row0 = (int(tgid.x) * 4 + int(sg)) * 32;
         simdgroup_matrix<float, 8, 8> acc[4];
         ink2_nvfp4_mma_rows<4, K, N>(act + ulong(beg) * ulong(K), w, sc, expert, row0, lane, lut, acc);
@@ -3479,18 +3319,11 @@ kernel void ink2_pf_moe_nvfp4_down(
         return;
     }
 
-    ink2_nvfp4_fill_lut_1k(lut, sg * 32u + lane, 128u);
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
     const int row0 = int(tgid.x) * 16 + int(sg) * 4;
-    const float inv = gs[expert] / 2688.0f;
-    const device uint32_t* wr = w + (ulong(expert) * ulong(N) + ulong(row0)) * ulong(K / 8);
-    const device uint8_t* sr = sc + (ulong(expert) * ulong(N) + ulong(row0)) * ulong(K / 16);
-    int src[4], dst_p[4];
-    #pragma unroll
-    for (int v = 0; v < 4; ++v) { const int p = min(beg + v, end - 1); src[v] = p; dst_p[v] = rowmap[p]; }
-    if (cnt == 1) ink2_nvfp4_down_step<1>(act, src, dst_p, wr, sr, lane, lut, pair_out, 1, row0, inv);
-    else if (cnt == 2) ink2_nvfp4_down_step<2>(act, src, dst_p, wr, sr, lane, lut, pair_out, 2, row0, inv);
-    else if (cnt == 3) ink2_nvfp4_down_step<3>(act, src, dst_p, wr, sr, lane, lut, pair_out, 3, row0, inv);
-    else ink2_nvfp4_down_step<4>(act, src, dst_p, wr, sr, lane, lut, pair_out, 4, row0, inv);
+    const ulong off = ulong(expert) * ulong(N) + ulong(row0);
+    ink2_moe_small_loop<false, true>(act, w + off * ulong(K / 8), sc + off * ulong(K / 16),
+        rowmap, beg, end, 0, lane, lut, pair_out, N, row0, gs[expert] / 2688.0f, 0.0f, 0.0f);
 }
 
 kernel void ink2_pf_commit_conv(

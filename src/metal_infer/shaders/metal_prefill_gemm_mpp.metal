@@ -14,20 +14,8 @@ struct DmlxSwiGluParamsMpp {
     uint M, N, K, out_is_f16;
 };
 
-struct DmlxGatherQmmParamsMpp {
-    uint num_tiles, N, K, out_is_f32;
-};
-
-struct DmlxGatherGatedParamsMpp {
-    uint num_tiles, N, K, act_kind, out_is_f16, is_stacked_gu, _pad0, _pad1;
-};
-
 struct DmlxGatherIndParamsMpp {
     uint N, K, act_kind, out_is_f16, is_stacked_gu, src_shift, pair_is_u16, out_is_f32;
-};
-
-struct DmlxExpertTileMpp {
-    uint expert_id, row_start, row_count, _pad;
 };
 
 static inline float dmlx_mpp_gelu_tanh(float x) {
@@ -439,13 +427,14 @@ kernel void dmlx_prefill_gemm_q4_g64_sg2_64x32_f16(
     dmlx_prefill_gemm_q4_g64_sg2_mpp_impl<half, half, 64, true>(X, W_q, scales, biases, Y_raw, p, Bs, tgid, tid);
 }
 
-// Shared 4-SG BK=64 double-buffered Q4_G64 K-loop for sg4_64x64 (BM=64) and mpp_splitk (BM=32).
-template <typename InT, int BM, bool FULL_M, typename OpT, typename TbT, typename AccT>
+// Shared 4-SG BK=64 double-buffered Q4_G64 K-loop for sg4_64x64, mpp_splitk, and fused gated MLP.
+template <typename InT, int BM, bool FULL_M, bool IS_GATED, typename OpT, typename TbT, typename AccT>
 static inline void dmlx_mpp_sg4_kloop(
     device InT *X, uint M, uint m0, uint K, uint g_start, uint steps, bool n_ok,
     device const uint *wr_base, device const bfloat *sc_base, device const bfloat *bi_base,
     threadgroup half4 *bd0, threadgroup half4 *bd1,
-    thread OpT &op, thread TbT &tB0, thread TbT &tB1, thread AccT &acc
+    thread OpT &op, thread TbT &tB0, thread TbT &tB1, thread TbT &tBu0, thread TbT &tBu1,
+    thread AccT &acc, thread AccT &acc_u
 ) {
     constexpr int BK = 64;
     using Shape = dextents<int, 2>;
@@ -466,10 +455,12 @@ static inline void dmlx_mpp_sg4_kloop(
         }
         if constexpr (FULL_M) {
             auto sa = tA.template slice<BK, BM>(int((g_start + s) * 64u), 0);
-            if (s & 1u) op.run(sa, tB1, acc); else op.run(sa, tB0, acc);
+            if (s & 1u) { op.run(sa, tB1, acc); if constexpr (IS_GATED) op.run(sa, tBu1, acc_u); }
+            else        { op.run(sa, tB0, acc); if constexpr (IS_GATED) op.run(sa, tBu0, acc_u); }
         } else {
             auto sa = tX.slice(int((g_start + s) * 64u), int(m0));
-            if (s & 1u) op.run(sa, tB1, acc); else op.run(sa, tB0, acc);
+            if (s & 1u) { op.run(sa, tB1, acc); if constexpr (IS_GATED) op.run(sa, tBu1, acc_u); }
+            else        { op.run(sa, tB0, acc); if constexpr (IS_GATED) op.run(sa, tBu0, acc_u); }
         }
     }
 }
@@ -515,8 +506,8 @@ static inline void dmlx_prefill_gemm_q4_g64_sg4_impl(
         threadgroup half4 *bd0 = (threadgroup half4 *)(Bs_raw + r * BK + c);
         threadgroup half4 *bd1 = (threadgroup half4 *)(Bs_raw + BN * BK + r * BK + c);
         const uint steps = g_end - g_start;
-        if (full_m) dmlx_mpp_sg4_kloop<InT, BM, true>(X, M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
-        else        dmlx_mpp_sg4_kloop<InT, BM, false>(X, M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, acc);
+        if (full_m) dmlx_mpp_sg4_kloop<InT, BM, true, false>(X, M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, tB0, tB1, acc, acc);
+        else        dmlx_mpp_sg4_kloop<InT, BM, false, false>(X, M, m0, K, g_start, steps, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tB0, tB1, tB0, tB1, acc, acc);
     }
 
     if constexpr (IS_SPLITK) {
@@ -569,42 +560,6 @@ kernel void dmlx_prefill_gemm_splitk_reduce(
     else ((device bfloat *)Y_raw)[dst] = bfloat(acc);
 }
 
-template <typename InT, bool FULL_M, typename OpT, typename TbT, typename AccT>
-static inline void dmlx_mpp_gated_kloop(
-    device InT *X, uint M, uint m0, uint K, uint G, bool n_ok,
-    device const uint *wr_base, device const bfloat *sc_base, device const bfloat *bi_base,
-    threadgroup half4 *bd0, threadgroup half4 *bd1,
-    thread OpT &op, thread TbT &tBg0, thread TbT &tBu0, thread TbT &tBg1, thread TbT &tBu1,
-    thread AccT &acc_g, thread AccT &acc_u
-) {
-    constexpr int BM = 64, BK = 64;
-    using Shape = dextents<int, 2>;
-    tensor<device InT, Shape, tensor_inline> tX(X, Shape(int(K), int(M)), array<int, 2>{1, int(K)});
-    auto tA = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
-
-    if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)wr_base), half(sc_base[0]), half(bi_base[0]), bd0);
-    else dmlx_mpp_zero_half4_8(bd0);
-
-    for (uint g = 0u; g < G; ++g) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gn = g + 1u;
-        if (gn < G) {
-            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
-            if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)(wr_base + gn * 8u)), half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
-            else dmlx_mpp_zero_half4_8(bd_nxt);
-        }
-        if constexpr (FULL_M) {
-            auto sa = tA.template slice<BK, BM>(int(g * 64u), 0);
-            if (g & 1u) { op.run(sa, tBg1, acc_g); op.run(sa, tBu1, acc_u); }
-            else        { op.run(sa, tBg0, acc_g); op.run(sa, tBu0, acc_u); }
-        } else {
-            auto sa = tX.slice(int(g * 64u), int(m0));
-            if (g & 1u) { op.run(sa, tBg1, acc_g); op.run(sa, tBu1, acc_u); }
-            else        { op.run(sa, tBg0, acc_g); op.run(sa, tBu0, acc_u); }
-        }
-    }
-}
-
 template <typename InT, bool IS_GEGLU>
 static inline void dmlx_prefill_gated_q4_g64_sg4_mpp_impl(
     device InT *X,
@@ -647,8 +602,8 @@ static inline void dmlx_prefill_gated_q4_g64_sg4_mpp_impl(
     threadgroup half4 *bd0 = (threadgroup half4 *)((is_up ? bu0 : bg0) + r * BK + c);
     threadgroup half4 *bd1 = (threadgroup half4 *)((is_up ? bu1 : bg1) + r * BK + c);
 
-    if (full_m) dmlx_mpp_gated_kloop<InT, true>(X, p.M, m0, K, G, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tBg0, tBu0, tBg1, tBu1, acc_g, acc_u);
-    else        dmlx_mpp_gated_kloop<InT, false>(X, p.M, m0, K, G, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tBg0, tBu0, tBg1, tBu1, acc_g, acc_u);
+    if (full_m) dmlx_mpp_sg4_kloop<InT, BM, true, true>(X, p.M, m0, K, 0u, G, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tBg0, tBg1, tBu0, tBu1, acc_g, acc_u);
+    else        dmlx_mpp_sg4_kloop<InT, BM, false, true>(X, p.M, m0, K, 0u, G, n_ok, wr_base, sc_base, bi_base, bd0, bd1, op, tBg0, tBg1, tBu0, tBu1, acc_g, acc_u);
 
     #pragma unroll
     for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
@@ -681,92 +636,27 @@ DMLX_DEFINE_GATED_MPP(dmlx_prefill_geglu_q4_g64_sg4_mpp_f16,   half,   true)
 DMLX_DEFINE_GATED_MPP(dmlx_prefill_geglu_q4_g64_sg4_mpp_bf16,  bfloat, true)
 #undef DMLX_DEFINE_GATED_MPP
 
-static inline void dmlx_gather_qmm_q4_g64_mpp_core(
-    const device bfloat *X, const device uint *W_q,
-    const device bfloat *scales, const device bfloat *biases,
-    device void *Y_raw, uint expert_id, uint rcnt, uint N, uint K, bool out_f32,
-    threadgroup uint *tg_src, threadgroup uint *tg_dst,
-    threadgroup half *As, threadgroup half *Bs,
-    uint n0, uint tid
-) {
-    constexpr int BM = 64, BN = 64, BK = 64;
-    const uint G = K >> 6u, KW = K >> 3u;
-    const size_t exp_w_off = (size_t)expert_id * N * KW;
-    const size_t exp_sb_off = (size_t)expert_id * N * G;
-
-    using Shape = dextents<int, 2>;
-    tensor<threadgroup half, Shape, tensor_inline> at(As, Shape(BK, BM), array<int, 2>{1, BK});
-    tensor<threadgroup half, Shape, tensor_inline> bt0(Bs, Shape(BK, BN), array<int, 2>{1, BK});
-    tensor<threadgroup half, Shape, tensor_inline> bt1(Bs + BN * BK, Shape(BK, BN), array<int, 2>{1, BK});
-    auto tA = at.template slice<BK, BM>(0, 0), tB0 = bt0.template slice<BK, BN>(0, 0), tB1 = bt1.template slice<BK, BN>(0, 0);
-
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tB0)>, float>();
-    #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-
-    const uint r = tid >> 1u, c = (tid & 1u) * 32u, n_col = n0 + r;
-    const bool n_ok = n_col < N;
-    device const uint *wr_base = n_ok ? (W_q + exp_w_off + (size_t)n_col * KW + (c >> 3u)) : W_q;
-    device const bfloat *sc_base = n_ok ? (scales + exp_sb_off + (size_t)n_col * G) : scales;
-    device const bfloat *bi_base = n_ok ? (biases + exp_sb_off + (size_t)n_col * G) : biases;
-    threadgroup half4 *bd0 = (threadgroup half4 *)(Bs + r * BK + c);
-    threadgroup half4 *bd1 = (threadgroup half4 *)(Bs + BN * BK + r * BK + c);
-
-    if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)wr_base), half(sc_base[0]), half(bi_base[0]), bd0);
-    else dmlx_mpp_zero_half4_8(bd0);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint src_r = tg_src[r];
-    const bool a_ok = r < rcnt;
-    threadgroup half4 *ad = (threadgroup half4 *)(As + r * BK + c);
-
-    for (uint g = 0u; g < G; ++g) {
-        dmlx_mpp_stage_bf16_32_to_half(X + (size_t)src_r * K + g * 64u + c, a_ok, ad);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gn = g + 1u;
-        if (gn < G) {
-            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
-            if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)(wr_base + gn * 8u)), half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
-            else dmlx_mpp_zero_half4_8(bd_nxt);
-        }
-        if (g & 1u) op.run(tA, tB1, acc); else op.run(tA, tB0, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-        if (!acc.is_valid_element(i)) continue;
-        auto idx = acc.get_multidimensional_index(i);
-        const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
-        if (lr < rcnt && col < N) {
-            const size_t dst = (size_t)tg_dst[lr] * N + col;
-            if (out_f32) ((device float *)Y_raw)[dst] = acc[i];
-            else ((device bfloat *)Y_raw)[dst] = bfloat(acc[i]);
-        }
-    }
-}
-
-static inline void dmlx_gather_gated_qmm_q4_g64_mpp_core(
+template <bool IS_GATED>
+static inline void dmlx_gather_ind_q4_g64_mpp_core(
     const device bfloat *X,
     const device uint *GW_q, const device bfloat *GS, const device bfloat *GB,
     const device uint *UW_q, const device bfloat *US, const device bfloat *UB,
     device void *Y_raw, uint expert_id, uint rcnt, uint N, uint K,
-    bool is_geglu, bool out_f16, bool is_stacked_gu,
+    bool is_geglu, bool out_alt, bool is_stacked_gu,
     threadgroup uint *tg_src, threadgroup uint *tg_dst,
     threadgroup half *As, threadgroup half *Bs,
     uint n0, uint tid
 ) {
-    constexpr int BM = 64, BN = 32, BK = 64;
+    constexpr int BM = 64, BN = IS_GATED ? 32 : 64, BK = 64;
     const uint G = K >> 6u, KW = K >> 3u;
-    const uint exp_rows = is_stacked_gu ? (2u * N) : N;
+    const uint exp_rows = (IS_GATED && is_stacked_gu) ? (2u * N) : N;
     const size_t exp_w_off = (size_t)expert_id * exp_rows * KW;
     const size_t exp_sb_off = (size_t)expert_id * exp_rows * G;
 
-    threadgroup half *bg0 = Bs + 0 * (BN * BK), *bu0 = Bs + 1 * (BN * BK);
-    threadgroup half *bg1 = Bs + 2 * (BN * BK), *bu1 = Bs + 3 * (BN * BK);
+    threadgroup half *bg0 = Bs;
+    threadgroup half *bu0 = IS_GATED ? (Bs + BN * BK) : Bs;
+    threadgroup half *bg1 = Bs + (IS_GATED ? 2 : 1) * (BN * BK);
+    threadgroup half *bu1 = IS_GATED ? (Bs + 3 * (BN * BK)) : bg1;
     using Shape = dextents<int, 2>;
     tensor<threadgroup half, Shape, tensor_inline> at(As, Shape(BK, BM), array<int, 2>{1, BK});
     tensor<threadgroup half, Shape, tensor_inline> tg0(bg0, Shape(BK, BN), array<int, 2>{1, BK});
@@ -783,14 +673,19 @@ static inline void dmlx_gather_gated_qmm_q4_g64_mpp_core(
     auto acc_g = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tBg0)>, float>();
     auto acc_u = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tBu0)>, float>();
     #pragma unroll
-    for (ushort i = 0; i < acc_g.get_capacity(); ++i) { acc_g[i] = 0.0f; acc_u[i] = 0.0f; }
+    for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
+        acc_g[i] = 0.0f;
+        if constexpr (IS_GATED) acc_u[i] = 0.0f;
+    }
 
-    const uint is_up = tid >> 6u, rem = tid & 63u, rb = rem >> 1u, cb = (rem & 1u) * 32u, n_col = n0 + rb;
+    const uint is_up = IS_GATED ? (tid >> 6u) : 0u;
+    const uint rem = IS_GATED ? (tid & 63u) : tid;
+    const uint rb = rem >> 1u, cb = (rem & 1u) * 32u, n_col = n0 + rb;
     const bool n_ok = n_col < N;
-    const uint row_in_exp = (is_up && is_stacked_gu) ? (N + n_col) : n_col;
-    const device uint *w_src = (is_up && !is_stacked_gu) ? UW_q : GW_q;
-    const device bfloat *s_src = (is_up && !is_stacked_gu) ? US : GS;
-    const device bfloat *b_src = (is_up && !is_stacked_gu) ? UB : GB;
+    const uint row_in_exp = (IS_GATED && is_up && is_stacked_gu) ? (N + n_col) : n_col;
+    const device uint *w_src = (IS_GATED && is_up && !is_stacked_gu) ? UW_q : GW_q;
+    const device bfloat *s_src = (IS_GATED && is_up && !is_stacked_gu) ? US : GS;
+    const device bfloat *b_src = (IS_GATED && is_up && !is_stacked_gu) ? UB : GB;
     device const uint *wr_base = n_ok ? (w_src + exp_w_off + (size_t)row_in_exp * KW + (cb >> 3u)) : GW_q;
     device const bfloat *sc_base = n_ok ? (s_src + exp_sb_off + (size_t)row_in_exp * G) : GS;
     device const bfloat *bi_base = n_ok ? (b_src + exp_sb_off + (size_t)row_in_exp * G) : GB;
@@ -814,9 +709,9 @@ static inline void dmlx_gather_gated_qmm_q4_g64_mpp_core(
             if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)(wr_base + gn * 8u)), half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
             else dmlx_mpp_zero_half4_8(bd_nxt);
         }
-        if (g & 1u) { op.run(tA, tBg1, acc_g); op.run(tA, tBu1, acc_u); }
-        else        { op.run(tA, tBg0, acc_g); op.run(tA, tBu0, acc_u); }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (g & 1u) { op.run(tA, tBg1, acc_g); if constexpr (IS_GATED) op.run(tA, tBu1, acc_u); }
+        else        { op.run(tA, tBg0, acc_g); if constexpr (IS_GATED) op.run(tA, tBu0, acc_u); }
+        if (gn < G) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma unroll
@@ -826,54 +721,16 @@ static inline void dmlx_gather_gated_qmm_q4_g64_mpp_core(
         const uint lr = uint(idx[1]), col = n0 + uint(idx[0]);
         if (lr < rcnt && col < N) {
             const size_t dst = (size_t)tg_dst[lr] * N + col;
-            const float out_v = dmlx_mpp_gated_act(acc_g[i], acc_u[i], is_geglu);
-            if (out_f16) ((device half *)Y_raw)[dst] = half(out_v);
-            else ((device bfloat *)Y_raw)[dst] = bfloat(out_v);
+            if constexpr (IS_GATED) {
+                const float out_v = dmlx_mpp_gated_act(acc_g[i], acc_u[i], is_geglu);
+                if (out_alt) ((device half *)Y_raw)[dst] = half(out_v);
+                else ((device bfloat *)Y_raw)[dst] = bfloat(out_v);
+            } else {
+                if (out_alt) ((device float *)Y_raw)[dst] = acc_g[i];
+                else ((device bfloat *)Y_raw)[dst] = bfloat(acc_g[i]);
+            }
         }
     }
-}
-
-kernel void dmlx_prefill_gather_qmm_q4_g64_mpp(
-    const device bfloat *X [[buffer(0)]], const device uint *W_q [[buffer(1)]],
-    const device bfloat *scales [[buffer(2)]], const device bfloat *biases [[buffer(3)]],
-    const device DmlxExpertTileMpp *tiles [[buffer(4)]],
-    const device uint *sorted_src_rows [[buffer(5)]], const device uint *sorted_dst_rows [[buffer(6)]],
-    device void *Y_raw [[buffer(7)]], constant DmlxGatherQmmParamsMpp &p [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    if (tgid.y >= p.num_tiles) return;
-    const DmlxExpertTileMpp tile = tiles[tgid.y];
-    const uint n0 = tgid.x * 64u, rcnt = min(tile.row_count, 64u);
-    if (n0 >= p.N || rcnt == 0u) return;
-    threadgroup half As[64 * 64], Bs[2 * 64 * 64];
-    threadgroup uint tg_src[64], tg_dst[64];
-    if (tid < 64u) {
-        tg_src[tid] = (tid < rcnt) ? sorted_src_rows[tile.row_start + tid] : 0u;
-        tg_dst[tid] = (tid < rcnt) ? sorted_dst_rows[tile.row_start + tid] : 0u;
-    }
-    dmlx_gather_qmm_q4_g64_mpp_core(X, W_q, scales, biases, Y_raw, tile.expert_id, rcnt, p.N, p.K, p.out_is_f32 != 0u, tg_src, tg_dst, As, Bs, n0, tid);
-}
-
-kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
-    const device bfloat *X [[buffer(0)]],
-    const device uint *GW_q [[buffer(1)]], const device bfloat *GS [[buffer(2)]], const device bfloat *GB [[buffer(3)]],
-    const device uint *UW_q [[buffer(4)]], const device bfloat *US [[buffer(5)]], const device bfloat *UB [[buffer(6)]],
-    const device DmlxExpertTileMpp *tiles [[buffer(7)]],
-    const device uint *sorted_src_rows [[buffer(8)]], const device uint *sorted_dst_rows [[buffer(9)]],
-    device void *Y_raw [[buffer(10)]], constant DmlxGatherGatedParamsMpp &p [[buffer(11)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    if (tgid.y >= p.num_tiles) return;
-    const DmlxExpertTileMpp tile = tiles[tgid.y];
-    const uint n0 = tgid.x * 32u, rcnt = min(tile.row_count, 64u);
-    if (n0 >= p.N || rcnt == 0u) return;
-    threadgroup half As[64 * 64], Bs[4 * 32 * 64];
-    threadgroup uint tg_src[64], tg_dst[64];
-    if (tid < 64u) {
-        tg_src[tid] = (tid < rcnt) ? sorted_src_rows[tile.row_start + tid] : 0u;
-        tg_dst[tid] = (tid < rcnt) ? sorted_dst_rows[tile.row_start + tid] : 0u;
-    }
-    dmlx_gather_gated_qmm_q4_g64_mpp_core(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, tile.expert_id, rcnt, p.N, p.K, p.act_kind != 0u, p.out_is_f16 != 0u, p.is_stacked_gu != 0u, tg_src, tg_dst, As, Bs, n0, tid);
 }
 
 static inline void dmlx_mpp_load_ind_rows(
@@ -904,7 +761,7 @@ kernel void dmlx_prefill_gather_ind_q4_g64_mpp(
     threadgroup half As[64 * 64], Bs[2 * 64 * 64];
     threadgroup uint tg_src[64], tg_dst[64];
     dmlx_mpp_load_ind_rows(pairs_raw, work_off[u], rcnt, p.pair_is_u16, p.src_shift, tid, tg_src, tg_dst);
-    dmlx_gather_qmm_q4_g64_mpp_core(X, W_q, scales, biases, Y_raw, work_exp[u], rcnt, p.N, p.K, p.out_is_f32 != 0u, tg_src, tg_dst, As, Bs, n0, tid);
+    dmlx_gather_ind_q4_g64_mpp_core<false>(X, W_q, scales, biases, W_q, scales, biases, Y_raw, work_exp[u], rcnt, p.N, p.K, false, p.out_is_f32 != 0u, false, tg_src, tg_dst, As, Bs, n0, tid);
 }
 
 kernel void dmlx_prefill_gather_gated_ind_q4_g64_mpp(
@@ -921,5 +778,5 @@ kernel void dmlx_prefill_gather_gated_ind_q4_g64_mpp(
     threadgroup half As[64 * 64], Bs[4 * 32 * 64];
     threadgroup uint tg_src[64], tg_dst[64];
     dmlx_mpp_load_ind_rows(pairs_raw, work_off[u], rcnt, p.pair_is_u16, p.src_shift, tid, tg_src, tg_dst);
-    dmlx_gather_gated_qmm_q4_g64_mpp_core(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, work_exp[u], rcnt, p.N, p.K, p.act_kind != 0u, p.out_is_f16 != 0u, p.is_stacked_gu != 0u, tg_src, tg_dst, As, Bs, n0, tid);
+    dmlx_gather_ind_q4_g64_mpp_core<true>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, work_exp[u], rcnt, p.N, p.K, p.act_kind != 0u, p.out_is_f16 != 0u, p.is_stacked_gu != 0u, tg_src, tg_dst, As, Bs, n0, tid);
 }

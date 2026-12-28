@@ -31,18 +31,8 @@ const PF_MAX_TILES: usize = 4096;
 const MAX_BLOCKS: usize = 8;
 const MAX_TAPS: usize = 4;
 
-pub const Ink2TensorView = extern struct {
-    ptr: ?*const anyopaque,
-    nbytes: usize,
-};
-
-pub const Ink2Q4View = extern struct {
-    w: Ink2TensorView,
-    scales: Ink2TensorView,
-    biases: Ink2TensorView,
-    k: i32,
-    n: i32,
-};
+pub const Ink2TensorView = vc.TensorView;
+pub const Ink2Q4View = vc.Q4View;
 
 pub const Ink2Nvfp4ExpertsView = extern struct {
     w: Ink2TensorView,
@@ -2035,72 +2025,54 @@ fn ensurePfScratch(eng: *Ink2EngineImpl) bool {
     const nkv: usize = @intCast(eng.nkv);
     const hd: usize = @intCast(eng.hd);
 
-    eng.pf_emb_raw = vc.allocShared(dev, PF_MAX_L * H * 2, null);
-    eng.pf_vis_stage = vc.allocShared(dev, PF_MAX_L * H * 2, null);
-    eng.pf_h = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
-    eng.pf_prelude_h = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
-    eng.pf_normed_res = vc.allocPrivate(dev, PF_MAX_L * H * 4, null);
-    eng.pf_blocks = vc.allocPrivate(dev, MAX_BLOCKS * PF_MAX_L * H * 4, null);
-    eng.pf_prelude_blocks = vc.allocPrivate(dev, MAX_BLOCKS * PF_MAX_L * H * 4, null);
-    eng.pf_bank_blocks = vc.allocPrivate(dev, MAX_BLOCKS * PF_MAX_L * H * 4, null);
-    eng.pf_bank_hidden = vc.allocPrivate(dev, PF_MAX_L * H * 4, null);
-    eng.pf_messages = vc.allocPrivate(dev, 4 * PF_MAX_L * H * 4, null);
-    eng.pf_messages_alt = vc.allocPrivate(dev, 4 * PF_MAX_L * H * 4, null);
-    eng.pf_depth_out = vc.allocPrivate(dev, 3 * PF_MAX_L * H * 4, null);
-    eng.pf_gate_jn = vc.allocPrivate(dev, 3 * PF_MAX_L * 2 * H * 2, null);
-    eng.pf_gate_pf = vc.allocPrivate(dev, 3 * PF_MAX_L * 64 * 4, null);
-    eng.pf_qkv_in = vc.allocPrivate(dev, 3 * PF_MAX_L * H * 2, null);
-    eng.pf_mlp_in_h = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
-    eng.pf_mlp_in_bf16 = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
-    eng.pf_residual = vc.allocPrivate(dev, PF_MAX_L * H * 4, null);
-    eng.pf_normed_states = vc.allocPrivate(dev, PF_MAX_L * H * 4, null);
-
-    eng.pf_qrg = vc.allocPrivate(dev, PF_MAX_L * 6552 * 2, null);
-    eng.pf_k_dyn_proj = vc.allocPrivate(dev, PF_MAX_L * 1056 * 2, null);
-    eng.pf_v_dyn_proj = vc.allocPrivate(dev, PF_MAX_L * 1056 * 2, null);
-    eng.pf_k_conv = vc.allocPrivate(dev, PF_MAX_L * 1024 * 2, null);
-    eng.pf_v_conv = vc.allocPrivate(dev, PF_MAX_L * 1024 * 2, null);
-    eng.pf_qt = vc.allocPrivate(dev, 24 * PF_MAX_L * 128 * 4, null);
-    eng.pf_rel = vc.allocPrivate(dev, PF_MAX_L * 24 * 16 * 4, null);
-    eng.pf_attn_gated_h = vc.allocPrivate(dev, PF_MAX_L * 3072 * 2, null);
-    eng.pf_tk = vc.allocPrivate(dev, nkv * PF_MAX_L * hd * 2, null);
-    eng.pf_tv = vc.allocPrivate(dev, nkv * PF_MAX_L * hd * 2, null);
-    eng.pf_conv_in[0] = vc.allocPrivate(dev, PF_MAX_L * 2048 * 2, null);
-    eng.pf_conv_in[1] = vc.allocPrivate(dev, PF_MAX_L * 1024 * 2, null);
-    eng.pf_conv_in[2] = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
-    eng.pf_conv_in[3] = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
-
-    eng.pf_router_logits = vc.allocPrivate(dev, PF_MAX_L * 128 * 4, null);
-    eng.pf_eids = vc.allocPrivate(dev, PF_MAX_L * 8 * 4, null);
-    eng.pf_rw = vc.allocPrivate(dev, PF_MAX_L * 8 * 4, null);
-    eng.pf_rowmap = vc.allocPrivate(dev, PF_MAX_L * 8 * 4, null);
-    eng.pf_active_meta = vc.allocPrivate(dev, (1 + 3 * PF_MAX_TILES) * 4, null);
-    eng.pf_moe_xs = vc.allocPrivate(dev, (PF_MAX_L * 8 + 8) * H * 2, null);
-    eng.pf_moe_act = vc.allocPrivate(dev, (PF_MAX_L * 8 + 8) * I * 2, null);
-    eng.pf_moe_pair_out = vc.allocPrivate(dev, PF_MAX_L * 8 * H * 2, null);
-
-    eng.pf_conv_idx = vc.allocShared(dev, PF_MAX_L * 4 * 4, null);
-    eng.pf_tau = vc.allocShared(dev, PF_MAX_L * 4, null);
-    eng.pf_final_half = vc.allocPrivate(dev, PF_MAX_L * H * 2, null);
-    eng.pf_final_bf16 = vc.allocShared(dev, PF_MAX_L * H * 2, null);
-    eng.pf_tap = vc.allocShared(dev, PF_MAX_L * MAX_TAPS * H * 2, null);
-    const all_ok = eng.pf_emb_raw != null and eng.pf_vis_stage != null and eng.pf_h != null and
-        eng.pf_prelude_h != null and eng.pf_normed_res != null and eng.pf_blocks != null and
-        eng.pf_prelude_blocks != null and eng.pf_bank_blocks != null and eng.pf_bank_hidden != null and
-        eng.pf_messages != null and eng.pf_messages_alt != null and eng.pf_depth_out != null and
-        eng.pf_gate_jn != null and eng.pf_gate_pf != null and eng.pf_qkv_in != null and
-        eng.pf_mlp_in_h != null and eng.pf_mlp_in_bf16 != null and eng.pf_residual != null and
-        eng.pf_normed_states != null and eng.pf_qrg != null and eng.pf_k_dyn_proj != null and
-        eng.pf_v_dyn_proj != null and eng.pf_k_conv != null and eng.pf_v_conv != null and
-        eng.pf_qt != null and eng.pf_rel != null and eng.pf_attn_gated_h != null and
-        eng.pf_tk != null and eng.pf_tv != null and eng.pf_conv_in[0] != null and
-        eng.pf_conv_in[1] != null and eng.pf_conv_in[2] != null and eng.pf_conv_in[3] != null and
-        eng.pf_router_logits != null and eng.pf_eids != null and eng.pf_rw != null and
-        eng.pf_rowmap != null and eng.pf_active_meta != null and eng.pf_moe_xs != null and
-        eng.pf_moe_act != null and eng.pf_moe_pair_out != null and eng.pf_conv_idx != null and
-        eng.pf_tau != null and eng.pf_final_half != null and eng.pf_final_bf16 != null and
-        eng.pf_tap != null;
-    if (!all_ok) {
+    if (!vc.allocBufs(dev, &.{
+        .{ .slot = &eng.pf_emb_raw, .bytes = PF_MAX_L * H * 2 },
+        .{ .slot = &eng.pf_vis_stage, .bytes = PF_MAX_L * H * 2 },
+        .{ .slot = &eng.pf_h, .bytes = PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_prelude_h, .bytes = PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_normed_res, .bytes = PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_blocks, .bytes = MAX_BLOCKS * PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_prelude_blocks, .bytes = MAX_BLOCKS * PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_bank_blocks, .bytes = MAX_BLOCKS * PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_bank_hidden, .bytes = PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_messages, .bytes = 4 * PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_messages_alt, .bytes = 4 * PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_depth_out, .bytes = 3 * PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_gate_jn, .bytes = 3 * PF_MAX_L * 2 * H * 2, .private = true },
+        .{ .slot = &eng.pf_gate_pf, .bytes = 3 * PF_MAX_L * 64 * 4, .private = true },
+        .{ .slot = &eng.pf_qkv_in, .bytes = 3 * PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_mlp_in_h, .bytes = PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_mlp_in_bf16, .bytes = PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_residual, .bytes = PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_normed_states, .bytes = PF_MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.pf_qrg, .bytes = PF_MAX_L * 6552 * 2, .private = true },
+        .{ .slot = &eng.pf_k_dyn_proj, .bytes = PF_MAX_L * 1056 * 2, .private = true },
+        .{ .slot = &eng.pf_v_dyn_proj, .bytes = PF_MAX_L * 1056 * 2, .private = true },
+        .{ .slot = &eng.pf_k_conv, .bytes = PF_MAX_L * 1024 * 2, .private = true },
+        .{ .slot = &eng.pf_v_conv, .bytes = PF_MAX_L * 1024 * 2, .private = true },
+        .{ .slot = &eng.pf_qt, .bytes = 24 * PF_MAX_L * 128 * 4, .private = true },
+        .{ .slot = &eng.pf_rel, .bytes = PF_MAX_L * 24 * 16 * 4, .private = true },
+        .{ .slot = &eng.pf_attn_gated_h, .bytes = PF_MAX_L * 3072 * 2, .private = true },
+        .{ .slot = &eng.pf_tk, .bytes = nkv * PF_MAX_L * hd * 2, .private = true },
+        .{ .slot = &eng.pf_tv, .bytes = nkv * PF_MAX_L * hd * 2, .private = true },
+        .{ .slot = &eng.pf_conv_in[0], .bytes = PF_MAX_L * 2048 * 2, .private = true },
+        .{ .slot = &eng.pf_conv_in[1], .bytes = PF_MAX_L * 1024 * 2, .private = true },
+        .{ .slot = &eng.pf_conv_in[2], .bytes = PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_conv_in[3], .bytes = PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_router_logits, .bytes = PF_MAX_L * 128 * 4, .private = true },
+        .{ .slot = &eng.pf_eids, .bytes = PF_MAX_L * 8 * 4, .private = true },
+        .{ .slot = &eng.pf_rw, .bytes = PF_MAX_L * 8 * 4, .private = true },
+        .{ .slot = &eng.pf_rowmap, .bytes = PF_MAX_L * 8 * 4, .private = true },
+        .{ .slot = &eng.pf_active_meta, .bytes = (1 + 3 * PF_MAX_TILES) * 4, .private = true },
+        .{ .slot = &eng.pf_moe_xs, .bytes = (PF_MAX_L * 8 + 8) * H * 2, .private = true },
+        .{ .slot = &eng.pf_moe_act, .bytes = (PF_MAX_L * 8 + 8) * I * 2, .private = true },
+        .{ .slot = &eng.pf_moe_pair_out, .bytes = PF_MAX_L * 8 * H * 2, .private = true },
+        .{ .slot = &eng.pf_conv_idx, .bytes = PF_MAX_L * 4 * 4 },
+        .{ .slot = &eng.pf_tau, .bytes = PF_MAX_L * 4 },
+        .{ .slot = &eng.pf_final_half, .bytes = PF_MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.pf_final_bf16, .bytes = PF_MAX_L * H * 2 },
+        .{ .slot = &eng.pf_tap, .bytes = PF_MAX_L * MAX_TAPS * H * 2 },
+    }, null)) {
         eng.releasePfScratch();
         return false;
     }
@@ -2760,66 +2732,67 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
     const nkv: usize = @intCast(eng.nkv);
     const hd: usize = @intCast(eng.hd);
 
-    eng.buf_emb_raw = vc.allocShared(dev, MAX_L * H * 2, &rl);
-    eng.buf_h = vc.allocPrivate(dev, MAX_L * H * 2, &rl);
-    eng.buf_prelude_h = vc.allocPrivate(dev, MAX_L * H * 2, &rl);
-    eng.buf_normed_res = vc.allocPrivate(dev, MAX_L * H * 4, &rl);
-    eng.buf_blocks = vc.allocPrivate(dev, MAX_BLOCKS * MAX_L * H * 4, &rl);
-    eng.buf_prelude_blocks = vc.allocPrivate(dev, MAX_BLOCKS * MAX_L * H * 4, &rl);
-    eng.buf_bank_blocks = vc.allocPrivate(dev, MAX_BLOCKS * MAX_L * H * 4, &rl);
-    eng.buf_bank_hidden = vc.allocPrivate(dev, MAX_L * H * 4, &rl);
-    eng.buf_messages = vc.allocPrivate(dev, 4 * MAX_L * H * 4, &rl);
-    eng.buf_depth_out = vc.allocPrivate(dev, 3 * MAX_L * H * 4, &rl);
-    eng.buf_gate_jn = vc.allocPrivate(dev, 3 * MAX_L * 2 * H * 2, &rl);
-    eng.buf_gate_pf = vc.allocPrivate(dev, 3 * MAX_L * 64 * 4, &rl);
-    eng.buf_qkv_in = vc.allocPrivate(dev, 3 * MAX_L * H * 2, &rl);
-    eng.buf_mlp_in_h = vc.allocPrivate(dev, MAX_L * H * 2, &rl);
-    eng.buf_mlp_in_bf16 = vc.allocPrivate(dev, MAX_L * H * 2, &rl);
-    eng.buf_residual = vc.allocPrivate(dev, MAX_L * H * 4, &rl);
-    eng.buf_normed_states = vc.allocPrivate(dev, MAX_L * H * 4, &rl);
-
-    eng.buf_qrg = vc.allocPrivate(dev, MAX_L * 6552 * 2, &rl);
-    eng.buf_k_dyn_proj = vc.allocPrivate(dev, MAX_L * 1056 * 2, &rl);
-    eng.buf_v_dyn_proj = vc.allocPrivate(dev, MAX_L * 1056 * 2, &rl);
-    eng.buf_k_conv = vc.allocPrivate(dev, MAX_L * 1024 * 2, &rl);
-    eng.buf_v_conv = vc.allocPrivate(dev, MAX_L * 1024 * 2, &rl);
-    eng.buf_qt = vc.allocPrivate(dev, 24 * MAX_L * 128 * 4, &rl);
-    eng.buf_rel = vc.allocPrivate(dev, MAX_L * 24 * 16 * 4, &rl);
-    eng.buf_attn_gated_h = vc.allocPrivate(dev, MAX_L * 3072 * 2, &rl);
-    eng.buf_sdpa_part_m = vc.allocPrivate(dev, MAX_BATCH_SLOTS * MAX_L * 24 * 16 * 4, &rl);
-    eng.buf_sdpa_part_l = vc.allocPrivate(dev, MAX_BATCH_SLOTS * MAX_L * 24 * 16 * 4, &rl);
-    eng.buf_sdpa_part_o = vc.allocPrivate(dev, MAX_BATCH_SLOTS * MAX_L * 24 * 16 * 128 * 4, &rl);
-
-    eng.buf_router_logits = vc.allocPrivate(dev, MAX_L * 128 * 4, &rl);
-    eng.buf_eids = vc.allocPrivate(dev, MAX_L * 8 * 4, &rl);
-    eng.buf_rw = vc.allocPrivate(dev, MAX_L * 8 * 4, &rl);
-    eng.buf_rowmap = vc.allocPrivate(dev, MAX_L * 8 * 4, &rl);
-    eng.buf_active_meta = vc.allocPrivate(dev, (1 + 3 * MAX_L * 8) * 4, &rl);
-    eng.buf_moe_indirect = vc.allocPrivate(dev, 6 * @sizeOf(u32), &rl);
-    eng.buf_moe_act = vc.allocPrivate(dev, MAX_L * 8 * I * 2, &rl);
-    eng.buf_moe_pair_out = vc.allocPrivate(dev, MAX_L * 8 * H * 2, &rl);
-
-    eng.buf_tau = vc.allocShared(dev, MAX_L * 4, &rl);
+    if (!vc.allocBufs(dev, &.{
+        .{ .slot = &eng.buf_emb_raw, .bytes = MAX_L * H * 2 },
+        .{ .slot = &eng.buf_h, .bytes = MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.buf_prelude_h, .bytes = MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.buf_normed_res, .bytes = MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_blocks, .bytes = MAX_BLOCKS * MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_prelude_blocks, .bytes = MAX_BLOCKS * MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_bank_blocks, .bytes = MAX_BLOCKS * MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_bank_hidden, .bytes = MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_messages, .bytes = 4 * MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_depth_out, .bytes = 3 * MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_gate_jn, .bytes = 3 * MAX_L * 2 * H * 2, .private = true },
+        .{ .slot = &eng.buf_gate_pf, .bytes = 3 * MAX_L * 64 * 4, .private = true },
+        .{ .slot = &eng.buf_qkv_in, .bytes = 3 * MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.buf_mlp_in_h, .bytes = MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.buf_mlp_in_bf16, .bytes = MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.buf_residual, .bytes = MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_normed_states, .bytes = MAX_L * H * 4, .private = true },
+        .{ .slot = &eng.buf_qrg, .bytes = MAX_L * 6552 * 2, .private = true },
+        .{ .slot = &eng.buf_k_dyn_proj, .bytes = MAX_L * 1056 * 2, .private = true },
+        .{ .slot = &eng.buf_v_dyn_proj, .bytes = MAX_L * 1056 * 2, .private = true },
+        .{ .slot = &eng.buf_k_conv, .bytes = MAX_L * 1024 * 2, .private = true },
+        .{ .slot = &eng.buf_v_conv, .bytes = MAX_L * 1024 * 2, .private = true },
+        .{ .slot = &eng.buf_qt, .bytes = 24 * MAX_L * 128 * 4, .private = true },
+        .{ .slot = &eng.buf_rel, .bytes = MAX_L * 24 * 16 * 4, .private = true },
+        .{ .slot = &eng.buf_attn_gated_h, .bytes = MAX_L * 3072 * 2, .private = true },
+        .{ .slot = &eng.buf_sdpa_part_m, .bytes = MAX_BATCH_SLOTS * MAX_L * 24 * 16 * 4, .private = true },
+        .{ .slot = &eng.buf_sdpa_part_l, .bytes = MAX_BATCH_SLOTS * MAX_L * 24 * 16 * 4, .private = true },
+        .{ .slot = &eng.buf_sdpa_part_o, .bytes = MAX_BATCH_SLOTS * MAX_L * 24 * 16 * 128 * 4, .private = true },
+        .{ .slot = &eng.buf_router_logits, .bytes = MAX_L * 128 * 4, .private = true },
+        .{ .slot = &eng.buf_eids, .bytes = MAX_L * 8 * 4, .private = true },
+        .{ .slot = &eng.buf_rw, .bytes = MAX_L * 8 * 4, .private = true },
+        .{ .slot = &eng.buf_rowmap, .bytes = MAX_L * 8 * 4, .private = true },
+        .{ .slot = &eng.buf_active_meta, .bytes = (1 + 3 * MAX_L * 8) * 4, .private = true },
+        .{ .slot = &eng.buf_moe_indirect, .bytes = 6 * @sizeOf(u32), .private = true },
+        .{ .slot = &eng.buf_moe_act, .bytes = MAX_L * 8 * I * 2, .private = true },
+        .{ .slot = &eng.buf_moe_pair_out, .bytes = MAX_L * 8 * H * 2, .private = true },
+        .{ .slot = &eng.buf_tau, .bytes = MAX_L * 4 },
+        .{ .slot = &eng.buf_verify_ids, .bytes = MAX_L * 4 },
+        .{ .slot = &eng.buf_verify_parents, .bytes = MAX_L * 4 },
+        .{ .slot = &eng.buf_acc_meta, .bytes = 4 },
+        .{ .slot = &eng.buf_final_half, .bytes = MAX_L * H * 2, .private = true },
+        .{ .slot = &eng.buf_final_bf16, .bytes = MAX_L * H * 2 },
+        .{ .slot = &eng.buf_tap, .bytes = MAX_L * MAX_TAPS * H * 2 },
+        .{ .slot = &eng.buf_argmax, .bytes = MAX_L * 4 },
+        .{ .slot = &eng.buf_argmax_pv, .bytes = MAX_L * 16 * 4, .private = true },
+        .{ .slot = &eng.buf_argmax_pi, .bytes = MAX_L * 16 * 4, .private = true },
+        .{ .slot = &eng.buf_sample_pv, .bytes = MAX_L * 32 * 32 * 4, .private = true },
+        .{ .slot = &eng.buf_sample_pi, .bytes = MAX_L * 32 * 32 * 4, .private = true },
+        .{ .slot = &eng.buf_dummy_rej, .bytes = MAX_L * @sizeOf(vc.DmlxRejectRow) },
+    }, &rl)) {
+        eng.deinit();
+        alloc.destroy(eng);
+        return null;
+    }
     for (0..MAX_BATCH_SLOTS) |s| {
         eng.buf_conv_idx[s] = vc.allocShared(dev, MAX_L * 4 * 4, &rl);
         eng.buf_tree_prm[s] = vc.allocShared(dev, 2 * MAX_L * 4, &rl);
         eng.buf_path[s] = vc.allocShared(dev, MAX_L * 4, &rl);
     }
-    eng.buf_verify_ids = vc.allocShared(dev, MAX_L * 4, &rl);
-    eng.buf_verify_parents = vc.allocShared(dev, MAX_L * 4, &rl);
-    eng.buf_acc_meta = vc.allocShared(dev, 4, &rl);
-
-    eng.buf_final_half = vc.allocPrivate(dev, MAX_L * H * 2, &rl);
-    eng.buf_final_bf16 = vc.allocShared(dev, MAX_L * H * 2, &rl);
-    eng.buf_tap = vc.allocShared(dev, MAX_L * MAX_TAPS * H * 2, &rl);
-    // buf_logits_f32 allocates lazily via vc.ensureLazyBuf only when raw logits are requested (~9.7 MiB saved).
-    eng.buf_argmax = vc.allocShared(dev, MAX_L * 4, &rl);
-    eng.buf_argmax_pv = vc.allocPrivate(dev, MAX_L * 16 * 4, &rl);
-    eng.buf_argmax_pi = vc.allocPrivate(dev, MAX_L * 16 * 4, &rl);
-    eng.buf_sample_pv = vc.allocPrivate(dev, MAX_L * 32 * 32 * 4, &rl);
-    eng.buf_sample_pi = vc.allocPrivate(dev, MAX_L * 32 * 32 * 4, &rl);
-    eng.buf_dummy_rej = vc.allocShared(dev, MAX_L * @sizeOf(vc.DmlxRejectRow), &rl);
-    if (eng.buf_dummy_rej) |b| @memset(vc.bufBytes(b)[0 .. MAX_L * @sizeOf(vc.DmlxRejectRow)], 0);
+    @memset(vc.bufBytes(eng.buf_dummy_rej)[0 .. MAX_L * @sizeOf(vc.DmlxRejectRow)], 0);
 
     const nv: usize = @intCast(eng.num_visits);
     for (0..nv) |v| {

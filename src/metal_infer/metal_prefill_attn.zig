@@ -35,8 +35,17 @@ const DmlxPrefillAttnParams = extern struct {
 pub const DmlxPrefillAttnImpl = struct {
     dev: ?*anyopaque = null,
     queue: ?*anyopaque = null,
-    lib: ?*anyopaque = null,
+    libs: [3]?*anyopaque = .{ null, null, null },
     pso: [2][3][2][2]?*anyopaque = .{.{.{.{ null, null }} ** 2} ** 3} ** 2,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    shared_rt: ?*rt_mod.c_api.DmlxMetalRuntime = null,
+    refcount: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+
+    const hd_defines = [3][*:0]const u8{
+        "#define DMLX_PREFILL_ATTN_HD 128",
+        "#define DMLX_PREFILL_ATTN_HD 256",
+        "#define DMLX_PREFILL_ATTN_HD 512",
+    };
 
     fn deinit(self: *DmlxPrefillAttnImpl) void {
         for (0..2) |qi| {
@@ -48,15 +57,23 @@ pub const DmlxPrefillAttnImpl = struct {
                 }
             }
         }
-        shim.release(&self.lib);
+        for (&self.libs) |*l| shim.release(l);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
         shim.release(&self.queue);
         shim.release(&self.dev);
     }
 
     fn getPso(self: *DmlxPrefillAttnImpl, qi: usize, hi: usize, oi: usize, gi: usize) ?*anyopaque {
         if (self.pso[qi][hi][oi][gi]) |p| return p;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.pso[qi][hi][oi][gi]) |p| return p;
         const dev = self.dev orelse return null;
-        const lib = self.lib orelse return null;
+        const lib = self.libs[hi] orelse blk: {
+            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], false, shaders.dmlx_shader_metal_prefill_attn(), true, 3, 1, "metal_prefill_attn") orelse return null;
+            self.libs[hi] = compiled;
+            break :blk compiled;
+        };
         const p = shim.makePso(dev, lib, k_prefill_attn_names[qi][hi][oi][gi], "metal_prefill_attn") orelse return null;
         self.pso[qi][hi][oi][gi] = p;
         return p;
@@ -97,22 +114,29 @@ const k_prefill_attn_names = [2][3][2][2][*:0]const u8{
 fn createPrefillAttnImpl(borrowed_dev: ?*anyopaque, borrowed_queue: ?*anyopaque) ?*DmlxPrefillAttnImpl {
     const raw_dev = borrowed_dev orelse return null;
     const raw_queue = borrowed_queue orelse return null;
-    const lib = shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_prefill_attn(), false, true, 3, 1, "metal_prefill_attn") orelse return null;
-
-    const a = std.heap.c_allocator.create(DmlxPrefillAttnImpl) catch {
-        shim.c_api.dmlx_mtl_release(lib);
-        return null;
-    };
+    const a = std.heap.c_allocator.create(DmlxPrefillAttnImpl) catch return null;
     a.* = .{
         .dev = shim.retain(raw_dev),
         .queue = shim.retain(raw_queue),
-        .lib = lib,
     };
     return a;
 }
 
 pub export fn dmlx_prefill_attn_create(rt: ?*rt_mod.c_api.DmlxMetalRuntime) callconv(.c) ?*c_api.DmlxPrefillAttn {
     const r = rt orelse return null;
+    if (rt_mod.sharedPrefillAttnSlot(r)) |shared| {
+        _ = std.c.pthread_mutex_lock(shared.mu);
+        defer _ = std.c.pthread_mutex_unlock(shared.mu);
+        if (shared.slot.*) |existing| {
+            const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(existing));
+            _ = a.refcount.fetchAdd(1, .acq_rel);
+            return @ptrCast(a);
+        }
+        const a = createPrefillAttnImpl(rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r)) orelse return null;
+        a.shared_rt = r;
+        shared.slot.* = @ptrCast(a);
+        return @ptrCast(a);
+    }
     const a = createPrefillAttnImpl(rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r)) orelse return null;
     return @ptrCast(a);
 }
@@ -125,6 +149,20 @@ pub export fn dmlx_prefill_attn_create_with_device(mtl_dev: ?*anyopaque, mtl_que
 pub export fn dmlx_prefill_attn_destroy(a_opt: ?*c_api.DmlxPrefillAttn) callconv(.c) void {
     const raw = a_opt orelse return;
     const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(raw));
+    if (a.shared_rt) |r| {
+        if (rt_mod.sharedPrefillAttnSlot(r)) |shared| {
+            _ = std.c.pthread_mutex_lock(shared.mu);
+            const prev = a.refcount.fetchSub(1, .acq_rel);
+            if (prev > 1) {
+                _ = std.c.pthread_mutex_unlock(shared.mu);
+                return;
+            }
+            if (shared.slot.* == @as(?*anyopaque, @ptrCast(a))) shared.slot.* = null;
+            _ = std.c.pthread_mutex_unlock(shared.mu);
+        }
+    } else if (a.refcount.fetchSub(1, .acq_rel) > 1) {
+        return;
+    }
     a.deinit();
     std.heap.c_allocator.destroy(a);
 }

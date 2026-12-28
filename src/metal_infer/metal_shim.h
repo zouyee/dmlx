@@ -75,6 +75,14 @@ void *dmlx_mtl_compile_library_multi(
     const char *tag
 );
 void *dmlx_mtl_make_pso(void *dev, void *lib, const char *fn_name, const char *tag);
+void dmlx_mtl_make_psos_batch(
+    void *dev,
+    void *lib,
+    const char *const *fn_names,
+    void **out_psos,
+    uint32_t count,
+    const char *tag
+);
 void *dmlx_mtl_make_pso_icb(void *dev, void *lib, const char *fn_name, const char *tag);
 void *dmlx_mtl_make_pso_bool_const(
     void *dev,

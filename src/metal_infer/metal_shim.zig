@@ -97,6 +97,14 @@ pub const c_api = struct {
         tag: [*:0]const u8,
     ) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_make_pso(dev: ?*anyopaque, lib: ?*anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_make_psos_batch(
+        dev: ?*anyopaque,
+        lib: ?*anyopaque,
+        fn_names: [*]const [*:0]const u8,
+        out_psos: [*]?*anyopaque,
+        count: u32,
+        tag: [*:0]const u8,
+    ) void;
     pub extern "c" fn dmlx_mtl_make_pso_icb(dev: ?*anyopaque, lib: ?*anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_make_pso_bool_const(
         dev: ?*anyopaque,

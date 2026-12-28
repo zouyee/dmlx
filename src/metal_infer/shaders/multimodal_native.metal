@@ -539,23 +539,3 @@ kernel void mm_conv2d_s2p1_gelu(
     size_t out_idx = (((size_t)b * p.Hout + ho) * p.Wout + wo) * p.Cout + co;
     Out[out_idx] = mm_gelu_exact(acc);
 }
-
-kernel void mm_cast_f32_to_bf16(
-    device const float* X [[buffer(0)]],
-    device bfloat*      Y [[buffer(1)]],
-    constant int32_t& count [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (int32_t(gid) >= count) return;
-    Y[gid] = bfloat(X[gid]);
-}
-
-kernel void mm_cast_bf16_to_f32(
-    device const bfloat* X [[buffer(0)]],
-    device float*        Y [[buffer(1)]],
-    constant int32_t& count [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (int32_t(gid) >= count) return;
-    Y[gid] = float(X[gid]);
-}

@@ -26,18 +26,8 @@ const mtl = shim.c_api;
 
 pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
 
-pub const Qwen38TensorView = extern struct {
-    ptr: ?*const anyopaque,
-    nbytes: usize,
-};
-
-pub const Qwen38Q4View = extern struct {
-    w: Qwen38TensorView,
-    scales: Qwen38TensorView,
-    biases: Qwen38TensorView,
-    k: i32,
-    n: i32,
-};
+pub const Qwen38TensorView = vc.TensorView;
+pub const Qwen38Q4View = vc.Q4View;
 
 pub const Qwen38LayerDesc = extern struct {
     is_attn: i32,
@@ -237,6 +227,49 @@ const GdnTapeSlot = struct {
         }
     }
 };
+
+fn fillQ38RopeCosSin(
+    cos_p: [*]f32,
+    sin_p: [*]f32,
+    rd: usize,
+    row_stride: usize,
+    theta: f32,
+    count: usize,
+    start_pos: ?i32,
+    pos_a: ?[*]const i32,
+    len_a: usize,
+    pos_b: ?[*]const i32,
+    duplicate_halves: bool,
+) void {
+    const half_rd = rd / 2;
+    var inv_freq: [128]f64 = .{0} ** 128;
+    const rd_f: f64 = @floatFromInt(rd);
+    const theta_f: f64 = @floatCast(theta);
+    for (0..half_rd) |i| {
+        inv_freq[i] = std.math.pow(f64, theta_f, -2.0 * @as(f64, @floatFromInt(i)) / rd_f);
+    }
+    for (0..count) |s| {
+        const p_i32: i32 = if (start_pos) |sp|
+            sp + @as(i32, @intCast(s))
+        else if (s < len_a)
+            pos_a.?[s]
+        else
+            pos_b.?[s - len_a];
+        const pos: f64 = @floatFromInt(p_i32);
+        const base = s * row_stride;
+        for (0..half_rd) |i| {
+            const ang = pos * inv_freq[i];
+            const cv: f32 = @floatCast(@cos(ang));
+            const sv: f32 = @floatCast(@sin(ang));
+            cos_p[base + i] = cv;
+            sin_p[base + i] = sv;
+            if (duplicate_halves) {
+                cos_p[base + half_rd + i] = cv;
+                sin_p[base + half_rd + i] = sv;
+            }
+        }
+    }
+}
 
 const Q38DeferredGdnSlot = struct {
     valid: bool = false,
@@ -1312,25 +1345,21 @@ fn qwen38VerifyTreeImpl(
         );
     }
 
-    const cos_p = vc.bufPtr(f32, eng.buf_attn_cos);
-    const sin_p = vc.bufPtr(f32, eng.buf_attn_sin);
+    // Hoisted inv_freq avoids Lu * half_rd pow() calls per step.
     const rd: usize = @intCast(eng.attn_rotary_dims);
-    const half_rd = rd / 2;
-    const rd_f: f64 = @floatFromInt(eng.attn_rotary_dims);
-    const theta_f: f64 = @floatCast(eng.rope_theta);
-    for (0..Lu) |l| {
-        const pos: f64 = @floatFromInt(if (l < Lau) in.positions[l] else in_b_opt.?.positions[l - Lau]);
-        for (0..half_rd) |i| {
-            const freq = 1.0 / std.math.pow(f64, theta_f, (2.0 * @as(f64, @floatFromInt(i))) / rd_f);
-            const ang = pos * freq;
-            const cv: f32 = @floatCast(@cos(ang));
-            const sv: f32 = @floatCast(@sin(ang));
-            cos_p[l * rd + i] = cv;
-            cos_p[l * rd + half_rd + i] = cv;
-            sin_p[l * rd + i] = sv;
-            sin_p[l * rd + half_rd + i] = sv;
-        }
-    }
+    fillQ38RopeCosSin(
+        vc.bufPtr(f32, eng.buf_attn_cos),
+        vc.bufPtr(f32, eng.buf_attn_sin),
+        rd,
+        rd,
+        eng.rope_theta,
+        Lu,
+        null,
+        in.positions,
+        Lau,
+        if (in_b_opt) |in_b| in_b.positions else null,
+        true,
+    );
 
     const mask_p = vc.bufBytes(eng.buf_attn_mask);
     @memset(mask_p[0 .. Lau * Lau], 0);
@@ -2107,27 +2136,12 @@ pub export fn qwen38_native_prefill_chunk(
     const cos_p = vc.bufPtr(f32, eng.pf_attn_cos);
     const sin_p = vc.bufPtr(f32, eng.pf_attn_sin);
     const rd: usize = @intCast(eng.attn_rotary_dims);
-    const half_rd = rd / 2;
     if (inp.mrope_cos != null and inp.mrope_sin != null) {
         const cs_elems = Su * rd;
         @memcpy(cos_p[0..cs_elems], inp.mrope_cos.?[0..cs_elems]);
         @memcpy(sin_p[0..cs_elems], inp.mrope_sin.?[0..cs_elems]);
     } else {
-        const rd_f: f64 = @floatFromInt(eng.attn_rotary_dims);
-        const theta_f: f64 = @floatCast(eng.rope_theta);
-        for (0..Su) |s| {
-            const pos: f64 = @floatFromInt(inp.start_pos + @as(i32, @intCast(s)));
-            for (0..half_rd) |i| {
-                const freq = 1.0 / std.math.pow(f64, theta_f, (2.0 * @as(f64, @floatFromInt(i))) / rd_f);
-                const ang = pos * freq;
-                const cv: f32 = @floatCast(@cos(ang));
-                const sv: f32 = @floatCast(@sin(ang));
-                cos_p[s * rd + i] = cv;
-                cos_p[s * rd + half_rd + i] = cv;
-                sin_p[s * rd + i] = sv;
-                sin_p[s * rd + half_rd + i] = sv;
-            }
-        }
+        fillQ38RopeCosSin(cos_p, sin_p, rd, rd, eng.rope_theta, Su, inp.start_pos, null, 0, null, true);
     }
 
     var gdn_conv: [MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_GDN;
@@ -2237,7 +2251,7 @@ pub export fn qwen38_native_prefill_chunk(
             eng.p_qmm_swiglu
         else if (S <= 16)
             eng.p_qmm_sg16_swiglu
-        else if (S <= 32)
+        else if (S <= 32 and !use_nax_mpp)
             eng.p_qmm_sg32_swiglu
         else if (S <= 40 and !use_nax_mpp)
             eng.p_qmm_sg40_swiglu
@@ -2539,15 +2553,9 @@ fn encodeQ38AneGpuFfnTail(
         cb,
         eng.ane_normed2[half].?,
         0,
-        lb.mlp_gate.w,
-        lb.mlp_gate.scales,
-        lb.mlp_gate.biases,
-        lb.mlp_up.w,
-        lb.mlp_up.scales,
-        lb.mlp_up.biases,
-        lb.mlp_down.w,
-        lb.mlp_down.scales,
-        lb.mlp_down.biases,
+        &lb.mlp_gate,
+        &lb.mlp_up,
+        &lb.mlp_down,
         eng.ane_gpu_act.?,
         eng.ane_gpu_ffn[half].?,
         0,
@@ -2652,23 +2660,19 @@ pub export fn qwen38_native_ane_prefill_chunk(
         @memcpy(h1[s * H .. (s + 1) * H], embed_src[tu * H .. (tu + 1) * H]);
     }
 
-    const cos_p = vc.bufPtr(f32, eng.ane_attn_cos);
-    const sin_p = vc.bufPtr(f32, eng.ane_attn_sin);
-    const half_rd: usize = @intCast(@divTrunc(eng.attn_rotary_dims, 2));
-    var inv_freq: [64]f64 = .{0} ** 64;
-    const rd_f: f64 = @floatFromInt(eng.attn_rotary_dims);
-    const theta_f: f64 = @floatCast(eng.rope_theta);
-    for (0..half_rd) |i| {
-        inv_freq[i] = std.math.pow(f64, theta_f, -2.0 * @as(f64, @floatFromInt(i)) / rd_f);
-    }
-    for (0..Su) |s| {
-        const pos: f64 = @floatFromInt(inp.start_pos + @as(i32, @intCast(s)));
-        for (0..half_rd) |i| {
-            const ang = pos * inv_freq[i];
-            cos_p[s * 64 + i] = @floatCast(@cos(ang));
-            sin_p[s * 64 + i] = @floatCast(@sin(ang));
-        }
-    }
+    fillQ38RopeCosSin(
+        vc.bufPtr(f32, eng.ane_attn_cos),
+        vc.bufPtr(f32, eng.ane_attn_sin),
+        @intCast(eng.attn_rotary_dims),
+        64,
+        eng.rope_theta,
+        Su,
+        inp.start_pos,
+        null,
+        0,
+        null,
+        false,
+    );
 
     var gdn_conv: [MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_GDN;
     var gdn_ssm: [MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_GDN;

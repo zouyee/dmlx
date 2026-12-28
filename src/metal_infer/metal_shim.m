@@ -6,6 +6,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -241,6 +242,26 @@ void *dmlx_mtl_make_pso(void *dev, void *lib, const char *fn_name, const char *t
     }
 }
 
+void dmlx_mtl_make_psos_batch(
+    void *dev,
+    void *lib,
+    const char *const *fn_names,
+    void **out_psos,
+    uint32_t count,
+    const char *tag
+) {
+    if (!dev || !lib || !fn_names || !out_psos || count == 0) return;
+    id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+    id<MTLLibrary> l = (__bridge id<MTLLibrary>)lib;
+    const char *safe_tag = (tag && tag[0]) ? tag : "dmlx_mtl";
+    dispatch_apply((size_t)count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        @autoreleasepool {
+            id<MTLComputePipelineState> pso = fn_names[i] ? dmlx_make_pso(d, l, fn_names[i], safe_tag) : nil;
+            out_psos[i] = pso ? (void *)CFBridgingRetain(pso) : NULL;
+        }
+    });
+}
+
 void *dmlx_mtl_make_pso_icb(void *dev, void *lib, const char *fn_name, const char *tag) {
     if (!dev || !lib || !fn_name) return NULL;
     @autoreleasepool {
@@ -257,17 +278,8 @@ void *dmlx_mtl_make_pso_icb(void *dev, void *lib, const char *fn_name, const cha
         MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
         desc.computeFunction = fn;
         desc.supportIndirectCommandBuffers = YES;
-        NSError *err = nil;
-        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithDescriptor:desc
-                                                                           options:MTLPipelineOptionNone
-                                                                        reflection:nil
-                                                                             error:&err];
-        if (!pso) {
-            fprintf(stderr, "[%s] ICB PSO build failed for %s: %s\n",
-                    safe_tag, fn_name, err ? err.localizedDescription.UTF8String : "unknown");
-            return NULL;
-        }
-        return (void *)CFBridgingRetain(pso);
+        id<MTLComputePipelineState> pso = dmlx_make_pso_desc(d, l, desc, fn_name, safe_tag);
+        return pso ? (void *)CFBridgingRetain(pso) : NULL;
     }
 }
 
@@ -295,13 +307,10 @@ void *dmlx_mtl_make_pso_bool_const(
                     safe_tag, fn_name, err ? err.localizedDescription.UTF8String : "unknown");
             return NULL;
         }
-        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            fprintf(stderr, "[%s] PSO build failed for %s: %s\n",
-                    safe_tag, fn_name, err ? err.localizedDescription.UTF8String : "unknown");
-            return NULL;
-        }
-        return (void *)CFBridgingRetain(pso);
+        MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        id<MTLComputePipelineState> pso = dmlx_make_pso_desc(d, l, desc, fn_name, safe_tag);
+        return pso ? (void *)CFBridgingRetain(pso) : NULL;
     }
 }
 

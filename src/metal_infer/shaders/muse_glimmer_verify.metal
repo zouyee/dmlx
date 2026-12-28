@@ -1048,7 +1048,8 @@ kernel void muse_qk_norm_rope_kv_q4_gs32(
     if (rope_theta > 0.0f) {
         for (int d = 0; d < half_d; ++d) {
             const float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
-            const float c = cos(freq), s = sin(freq);
+            float s;
+            const float c = sincos(freq, s);
             const float x0 = vec[d], x1 = vec[d + half_d];
             vec[d] = x0 * c - x1 * s; vec[d + half_d] = x1 * c + x0 * s;
         }
@@ -1100,7 +1101,9 @@ kernel void muse_qk_norm_rope_only(
 }
 
 // Unified HD=128 4-GQA-heads/TG SDPA (single-pass gated & split-tree stage 1, BF16 & Q8_GS32).
-struct MuseSdpaTg { float sh_m[4]; float sh_l[4]; float4 sh_o[4 * 32]; };
+// Staging all 4 heads simultaneously (8.1 KB TG) replaces 7 serial barriers with 1 barrier
+// and lets all 4 simdgroups reduce and write their assigned GQA head in parallel.
+struct MuseSdpaTg { float sh_m[4][4]; float sh_l[4][4]; float4 sh_o[4][4][32]; };
 
 template <bool IS_Q8, bool IS_SPLIT>
 inline void muse_sdpa_hd128_impl(
@@ -1185,40 +1188,40 @@ inline void muse_sdpa_hd128_impl(
     const float4 os[4] = { o0, o1, o2, o3 };
     #pragma unroll
     for (int qi = 0; qi < 4; ++qi) {
-        if (qi > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) { tg.sh_m[sg] = ms[qi]; tg.sh_l[sg] = ls[qi]; }
-        tg.sh_o[sg * 32u + lane] = os[qi];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float m_max = -1e38f;
-            #pragma unroll
-            for (int s = 0; s < 4; ++s) { if (tg.sh_l[s] > 0.0f && tg.sh_m[s] > m_max) m_max = tg.sh_m[s]; }
-            float l_tot = 0.0f;
-            float4 o_tot = float4(0.0f);
-            #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                if (tg.sh_l[s] > 0.0f) {
-                    const float w = metal::fast::exp2(tg.sh_m[s] - m_max);
-                    l_tot += tg.sh_l[s] * w;
-                    o_tot += tg.sh_o[(uint)s * 32u + lane] * w;
-                }
+        if (lane == 0u) { tg.sh_m[qi][sg] = ms[qi]; tg.sh_l[qi][sg] = ls[qi]; }
+        tg.sh_o[qi][sg][lane] = os[qi];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const int qi = int(sg);
+        float m_max = -1e38f;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) { if (tg.sh_l[qi][s] > 0.0f && tg.sh_m[qi][s] > m_max) m_max = tg.sh_m[qi][s]; }
+        float l_tot = 0.0f;
+        float4 o_tot = float4(0.0f);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (tg.sh_l[qi][s] > 0.0f) {
+                const float w = metal::fast::exp2(tg.sh_m[qi][s] - m_max);
+                l_tot += tg.sh_l[qi][s] * w;
+                o_tot += tg.sh_o[qi][s][lane] * w;
             }
-            if (IS_SPLIT) {
-                const size_t part_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)(h0 + qi)) * 8u + (size_t)sp;
-                if (lane == 0u) part_ml[part_slot] = (l_tot > 0.0f) ? float2(m_max * 0.6931471805599453f, l_tot) : float2(-1e38f, 0.0f);
-                ((device float4 *)(part_o + part_slot * 128u))[lane] = o_tot;
+        }
+        if (IS_SPLIT) {
+            const size_t part_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)(h0 + qi)) * 8u + (size_t)sp;
+            if (lane == 0u) part_ml[part_slot] = (l_tot > 0.0f) ? float2(m_max * 0.6931471805599453f, l_tot) : float2(-1e38f, 0.0f);
+            ((device float4 *)(part_o + part_slot * 128u))[lane] = o_tot;
+        } else {
+            const size_t q_off = q_base + (size_t)qi * 128u;
+            const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            const float4 gv = ((device const float4 *)(gate_buf + q_off))[lane];
+            const float4 val = (o_tot * inv_l) * float4(dmlx_sigmoid(gv.x), dmlx_sigmoid(gv.y), dmlx_sigmoid(gv.z), dmlx_sigmoid(gv.w));
+            if (out_f16 != 0) {
+                ((device half4 *)(out_bf16 + q_off))[lane] = half4(val);
             } else {
-                const size_t q_off = q_base + (size_t)qi * 128u;
-                const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-                const float4 gv = ((device const float4 *)(gate_buf + q_off))[lane];
-                const float4 val = (o_tot * inv_l) * float4(dmlx_sigmoid(gv.x), dmlx_sigmoid(gv.y), dmlx_sigmoid(gv.z), dmlx_sigmoid(gv.w));
-                if (out_f16 != 0) {
-                    ((device half4 *)(out_bf16 + q_off))[lane] = half4(val);
-                } else {
-                    ((device float4 *)(out_f32 + q_off))[lane] = val;
-                    device bfloat *ob = out_bf16 + q_off + lane * 4u;
-                    ob[0] = bfloat(val.x); ob[1] = bfloat(val.y); ob[2] = bfloat(val.z); ob[3] = bfloat(val.w);
-                }
+                ((device float4 *)(out_f32 + q_off))[lane] = val;
+                device bfloat *ob = out_bf16 + q_off + lane * 4u;
+                ob[0] = bfloat(val.x); ob[1] = bfloat(val.y); ob[2] = bfloat(val.z); ob[3] = bfloat(val.w);
             }
         }
     }

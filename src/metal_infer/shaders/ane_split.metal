@@ -112,6 +112,10 @@ kernel void requant(
         }
     }
     peak = max(tg_max256(peak, red, tid), 1e-30f);
+    if (p.out_stride[0] == 0u) {
+        if (tid == 0) sout[(size_t)row * p.scale_stride] = half(peak * (128.0f / 127.0f));
+        return;
+    }
     const float inv = 127.0f / peak;
     if (!RQ_ROT) {
         const uint nb256 = p.cols / 256u;

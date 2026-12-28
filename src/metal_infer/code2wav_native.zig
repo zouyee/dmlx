@@ -10,19 +10,10 @@
 const std = @import("std");
 const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
+const vc = @import("verify_common.zig");
 
-pub const TensorView = extern struct {
-    ptr: ?*const anyopaque,
-    nbytes: usize,
-};
-
-pub const Q4View = extern struct {
-    w: TensorView,
-    scales: TensorView,
-    biases: TensorView,
-    k: i32,
-    n: i32,
-};
+pub const TensorView = vc.TensorView;
+pub const Q4View = vc.Q4View;
 
 pub const LinearView = extern struct {
     projection: Q4View,

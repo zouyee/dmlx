@@ -52,6 +52,8 @@ const RuntimeImpl = struct {
     residency_active: bool = false,
     hb_stop: bool = false,
     hb_thread: ?std.Thread = null,
+    shared_prefill_gemm: ?*anyopaque = null,
+    shared_prefill_attn: ?*anyopaque = null,
 
     fn heartbeatLoop(self: *RuntimeImpl) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -213,6 +215,16 @@ pub export fn dmlx_rt_device(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c
 pub export fn dmlx_rt_queue(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) ?*anyopaque {
     const rt = fromConstHandle(rt_opt) orelse return null;
     return rt.queue;
+}
+
+pub fn sharedPrefillGemmSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?struct { mu: *std.c.pthread_mutex_t, slot: *?*anyopaque } {
+    const rt = fromHandle(rt_opt) orelse return null;
+    return .{ .mu = &rt.mu, .slot = &rt.shared_prefill_gemm };
+}
+
+pub fn sharedPrefillAttnSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?struct { mu: *std.c.pthread_mutex_t, slot: *?*anyopaque } {
+    const rt = fromHandle(rt_opt) orelse return null;
+    return .{ .mu = &rt.mu, .slot = &rt.shared_prefill_attn };
 }
 
 pub export fn dmlx_rt_shared_event(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) ?*anyopaque {

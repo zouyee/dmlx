@@ -44,8 +44,6 @@ const DmlxMmCtxImpl = struct {
     pso_split_qkv: ?*anyopaque = null,
     pso_mha: ?*anyopaque = null,
     pso_conv2d: ?*anyopaque = null,
-    pso_f32_bf16: ?*anyopaque = null,
-    pso_bf16_f32: ?*anyopaque = null,
     cb: ?*anyopaque = null,
     enc: ?*anyopaque = null,
 
@@ -100,8 +98,6 @@ pub export fn dmlx_mm_ctx_create(rt_opt: ?*anyopaque) callconv(.c) ?*DmlxMmCtx {
         .{ .field = "pso_split_qkv", .kernel = "mm_split_qkv" },
         .{ .field = "pso_mha", .kernel = "mm_mha" },
         .{ .field = "pso_conv2d", .kernel = "mm_conv2d_s2p1_gelu" },
-        .{ .field = "pso_f32_bf16", .kernel = "mm_cast_f32_to_bf16" },
-        .{ .field = "pso_bf16_f32", .kernel = "mm_cast_bf16_to_f32" },
     };
     if (ctx.dummy_buf == null or !vc.loadPsoTable(raw_dev, lib, ctx, &pso_specs, "multimodal_native")) {
         ctx.deinit();
@@ -155,18 +151,20 @@ pub export fn dmlx_mm_commit_and_wait(ctx_opt: ?*DmlxMmCtx) callconv(.c) c_int {
     return if (has_err == 0) 0 else -2;
 }
 
-pub export fn dmlx_mm_gemm(
+fn encodeGemm(
     ctx_opt: ?*DmlxMmCtx,
     x_f32: ?*const DmlxBuf,
+    x_off: usize,
     w: ?*const DmlxBuf,
     bias_opt: ?*const DmlxBuf,
     out_f32: ?*DmlxBuf,
+    out_off: usize,
     M: i32,
     N: i32,
     K: i32,
     w_is_bf16: i32,
     add_residual: i32,
-) callconv(.c) c_int {
+) c_int {
     const raw = ctx_opt orelse return -1;
     const ctx: *DmlxMmCtxImpl = @ptrCast(@alignCast(raw));
     const enc = ctx.enc orelse return -1;
@@ -185,13 +183,28 @@ pub export fn dmlx_mm_gemm(
         .grid = .{ @intCast(@divTrunc(N + 31, 32)), @intCast(@divTrunc(M + 31, 32)), 1 },
         .tg = .{ 128, 1, 1 },
     };
-    d.setBuf(0, mtlOf(x_f32, ctx.dummy_buf), 0);
+    d.setBuf(0, mtlOf(x_f32, ctx.dummy_buf), x_off);
     d.setBuf(1, mtlOf(w, ctx.dummy_buf), 0);
     d.setBuf(2, mtlOf(bias_opt, ctx.dummy_buf), 0);
-    d.setBuf(3, mtlOf(out_f32, ctx.dummy_buf), 0);
+    d.setBuf(3, mtlOf(out_f32, ctx.dummy_buf), out_off);
     d.setBytes(4, &p);
     shim.dispatch(enc, &d);
     return 0;
+}
+
+pub export fn dmlx_mm_gemm(
+    ctx_opt: ?*DmlxMmCtx,
+    x_f32: ?*const DmlxBuf,
+    w: ?*const DmlxBuf,
+    bias_opt: ?*const DmlxBuf,
+    out_f32: ?*DmlxBuf,
+    M: i32,
+    N: i32,
+    K: i32,
+    w_is_bf16: i32,
+    add_residual: i32,
+) callconv(.c) c_int {
+    return encodeGemm(ctx_opt, x_f32, 0, w, bias_opt, out_f32, 0, M, N, K, w_is_bf16, add_residual);
 }
 
 pub export fn dmlx_mm_layernorm(
@@ -558,8 +571,25 @@ pub const MmContext = struct {
         w_is_bf16: bool,
         add_residual: bool,
     ) !void {
+        return self.gemmOffset(x_f32, 0, w, bias_opt, out_f32, 0, M, N, K, w_is_bf16, add_residual);
+    }
+
+    pub fn gemmOffset(
+        self: *MmContext,
+        x_f32: *const Buf,
+        x_off_bytes: usize,
+        w: *const Buf,
+        bias_opt: ?*const Buf,
+        out_f32: *Buf,
+        out_off_bytes: usize,
+        M: i32,
+        N: i32,
+        K: i32,
+        w_is_bf16: bool,
+        add_residual: bool,
+    ) !void {
         const b_ptr: ?*const DmlxBuf = if (bias_opt) |b| &b.raw else null;
-        if (dmlx_mm_gemm(self.handle, &x_f32.raw, &w.raw, b_ptr, &out_f32.raw, M, N, K, if (w_is_bf16) 1 else 0, if (add_residual) 1 else 0) != 0) {
+        if (encodeGemm(self.handle, &x_f32.raw, x_off_bytes, &w.raw, b_ptr, &out_f32.raw, out_off_bytes, M, N, K, if (w_is_bf16) 1 else 0, if (add_residual) 1 else 0) != 0) {
             return error.MmGemmFailed;
         }
     }

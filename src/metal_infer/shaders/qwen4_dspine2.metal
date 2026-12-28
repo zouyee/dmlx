@@ -842,28 +842,30 @@ kernel void ds2_qsa_combine_tpl(
         lse_pre = m_pre + log(l_pre);
     }
 
-    // 2. Exact 7x7 causal in-block attention over j = 0..s
+    // 2. Exact 7x7 causal in-block attention over j = 0..s (1 barrier total instead of 2*(s+1)).
     const float qs = float(q_grp[(kvh * 56u + m_row) * 256u + d]);
     float m_blk = -1.0e30f;
     float l_blk = 0.0f;
     float o_blk = 0.0f;
-    threadgroup float sh[8];
+    threadgroup float sh[7][8];
     threadgroup float wbuf[256];
     const uint warp = d >> 5u;
     const uint lane = d & 31u;
+    float vj_reg[7];
     for (uint j = 0u; j <= s; ++j) {
         const uint kv_off = (kvh * 7u + j) * 256u + d;
-        float kj = float(k_blk[kv_off]);
-        float vj = float(v_blk[kv_off]);
-        float ps = simd_sum(qs * kj);
-        if (lane == 0u) sh[warp] = ps;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc = (sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7]) * 0.0625f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float m_new = max(m_blk, sc);
-        float a0 = exp(m_blk - m_new);
-        float pj = exp(sc - m_new);
-        o_blk = o_blk * a0 + pj * vj;
+        const float ps = simd_sum(qs * float(k_blk[kv_off]));
+        if (lane == 0u) sh[j][warp] = ps;
+        vj_reg[j] = float(v_blk[kv_off]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0u; j <= s; ++j) {
+        const float sc = (sh[j][0] + sh[j][1] + sh[j][2] + sh[j][3]
+                        + sh[j][4] + sh[j][5] + sh[j][6] + sh[j][7]) * 0.0625f;
+        const float m_new = max(m_blk, sc);
+        const float a0 = exp(m_blk - m_new);
+        const float pj = exp(sc - m_new);
+        o_blk = o_blk * a0 + pj * vj_reg[j];
         l_blk = l_blk * a0 + pj;
         m_blk = m_new;
     }
@@ -969,40 +971,33 @@ kernel void ds2_gdn_conv4_prep(
         dtb = dt_bias[hv];
     }
 
-    threadgroup float sh[4];
+    // Stage all 7 Q/K norm reductions before a single barrier (up to 28 barriers -> 1).
+    threadgroup float sh_q[7][4];
+    threadgroup float sh_k[7][4];
     const uint warp = d >> 5u;
     const uint lane = d & 31u;
+    float q_silu[7];
+    float k_silu[7];
 
     for (uint s = 0u; s < 7u; ++s) {
         const uint row_off = s * p.stride_qd;
         const float q_cur = float(qkvzab[row_off + q_col]);
         const float qc = cw_q3 * q_cur + cw_q2 * qm1 + cw_q1 * qm2 + cw_q0 * qm3;
-        const float q_silu = qc / (1.0f + exp(-qc));
-        float qsq = simd_sum(q_silu * q_silu);
-        if (lane == 0u) sh[warp] = qsq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float q_inv = rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) + 1.0e-6f);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        q_out[(hv * 7u + s) * 128u + d] = q_silu * q_inv;
+        q_silu[s] = qc / (1.0f + exp(-qc));
+        const float qsq = simd_sum(q_silu[s] * q_silu[s]);
+        if (lane == 0u) sh_q[s][warp] = qsq;
         qm3 = qm2; qm2 = qm1; qm1 = q_cur;
 
         if (p.is_wy != 0u) {
             const float k_cur = float(qkvzab[row_off + k_col]);
             const float v_cur = float(qkvzab[row_off + v_col]);
             const float kc = cw_k3 * k_cur + cw_k2 * km1 + cw_k1 * km2 + cw_k0 * km3;
-            const float k_silu = kc / (1.0f + exp(-kc));
-            float ksq = simd_sum(k_silu * k_silu);
-            if (lane == 0u) sh[warp] = ksq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float k_inv = rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) + 1.0e-6f);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            k_silu[s] = kc / (1.0f + exp(-kc));
+            const float ksq = simd_sum(k_silu[s] * k_silu[s]);
+            if (lane == 0u) sh_k[s][warp] = ksq;
 
             const float vc = cw_v3 * v_cur + cw_v2 * vm1 + cw_v1 * vm2 + cw_v0 * vm3;
-            const float v_silu = vc / (1.0f + exp(-vc));
-
-            const uint dst = (hv * 7u + s) * 128u + d;
-            k_out[dst] = k_silu * k_inv;
-            v_out[dst] = v_silu;
+            v_out[(hv * 7u + s) * 128u + d] = vc / (1.0f + exp(-vc));
             km3 = km2; km2 = km1; km1 = k_cur;
             vm3 = vm2; vm2 = vm1; vm1 = v_cur;
 
@@ -1014,6 +1009,16 @@ kernel void ds2_gdn_conv4_prep(
                 g_out[hv * 7u + s] = -exp_a * sp;
                 beta_out[hv * 7u + s] = 1.0f / (1.0f + exp(-b_val));
             }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < 7u; ++s) {
+        const uint dst = (hv * 7u + s) * 128u + d;
+        const float q_inv = rsqrt((sh_q[s][0] + sh_q[s][1] + sh_q[s][2] + sh_q[s][3]) + 1.0e-6f);
+        q_out[dst] = q_silu[s] * q_inv;
+        if (p.is_wy != 0u) {
+            const float k_inv = rsqrt((sh_k[s][0] + sh_k[s][1] + sh_k[s][2] + sh_k[s][3]) + 1.0e-6f);
+            k_out[dst] = k_silu[s] * k_inv;
         }
     }
 }
@@ -1052,7 +1057,7 @@ kernel void ds2_gdn_state_wy7_norm(
     threadgroup float k_tg[7][128];
     threadgroup float rq_tg[7][128];
     threadgroup float rk_tg[7][128];
-    threadgroup float sh4[4];
+    threadgroup float sh4[7][4];
 
     for (uint s = 0u; s < 7u; ++s) {
         q_tg[s][tid] = q_hv[base_hv + s * 128u + tid];
@@ -1171,18 +1176,17 @@ kernel void ds2_gdn_state_wy7_norm(
         }
     }
 
-    // 3. Head-wise RMSNorm + sigmoid(z) gate.
+    // 3. Head-wise RMSNorm + sigmoid(z) gate (14 barriers -> 1).
     const float nw = float(norm_w[tid]);
     for (uint s = 0u; s < 7u; ++s) {
-        float os = o_val[s];
-        float ssq = simd_sum(os * os);
-        if (lane == 0u) sh4[warp] = ssq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_o = rsqrt((sh4[0] + sh4[1] + sh4[2] + sh4[3]) * (1.0f / 128.0f) + p.eps);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float zs = float(z_in[s * p.stride_zm + p.z_col_off + hv * 128u + tid]);
-        float og = os * inv_o * nw / (1.0f + exp(-zs));
-        o_out[s * 4096u + hv * 128u + tid] = bfloat(og);
+        const float ssq = simd_sum(o_val[s] * o_val[s]);
+        if (lane == 0u) sh4[s][warp] = ssq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < 7u; ++s) {
+        const float inv_o = rsqrt((sh4[s][0] + sh4[s][1] + sh4[s][2] + sh4[s][3]) * (1.0f / 128.0f) + p.eps);
+        const float zs = float(z_in[s * p.stride_zm + p.z_col_off + hv * 128u + tid]);
+        o_out[s * 4096u + hv * 128u + tid] = bfloat(o_val[s] * inv_o * nw / (1.0f + exp(-zs)));
     }
 }
 
@@ -1330,22 +1334,23 @@ kernel void ds2_spine7_alibi(
     float l_sum = 0.0f;
     float agg_v = 0.0f;
 
-    threadgroup float sh[2];
+    threadgroup float sh[7][2];
     const uint warp = d >> 5u;
     const uint lane = d & 31u;
+    float vj_reg[7];
 
     for (uint j = 0u; j <= i; ++j) {
-        const float kj = float(kv_spine[j * 1024u + h * 64u + d]);
-        const float vj = float(kv_spine[j * 1024u + 512u + h * 64u + d]);
-        float ps = simd_sum(qi * kj);
-        if (lane == 0u) sh[warp] = ps;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc = (sh[0] + sh[1]) * 0.125f + alibi[(h * 7u + i) * 7u + j];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float m_new = max(m_val, sc);
-        float a0 = exp(m_val - m_new);
-        float pj = exp(sc - m_new);
-        agg_v = agg_v * a0 + pj * vj;
+        const float ps = simd_sum(qi * float(kv_spine[j * 1024u + h * 64u + d]));
+        if (lane == 0u) sh[j][warp] = ps;
+        vj_reg[j] = float(kv_spine[j * 1024u + 512u + h * 64u + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0u; j <= i; ++j) {
+        const float sc = (sh[j][0] + sh[j][1]) * 0.125f + alibi[(h * 7u + i) * 7u + j];
+        const float m_new = max(m_val, sc);
+        const float a0 = exp(m_val - m_new);
+        const float pj = exp(sc - m_new);
+        agg_v = agg_v * a0 + pj * vj_reg[j];
         l_sum = l_sum * a0 + pj;
         m_val = m_new;
     }

@@ -35,10 +35,7 @@ pub const WeightKind = enum(i32) {
     bf16 = 2,
 };
 
-pub const Gemma4TensorView = extern struct {
-    ptr: ?*const anyopaque = null,
-    nbytes: usize = 0,
-};
+pub const Gemma4TensorView = vc.TensorView;
 
 pub const Gemma4LinearView = extern struct {
     w: Gemma4TensorView = .{},
@@ -377,14 +374,7 @@ fn waitPendingCommit(e: *Gemma4EngineImpl) void {
 }
 
 fn replaceG4ResBuf(e: *Gemma4EngineImpl, slot: *?*anyopaque, new_buf: *anyopaque) void {
-    const old = slot.*;
-    slot.* = new_buf;
-    if (e.residency_set) |rset| {
-        if (old) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
-        mtl.dmlx_mtl_residency_add(rset, new_buf);
-        mtl.dmlx_mtl_residency_commit(rset);
-    }
-    if (old) |ob| mtl.dmlx_mtl_release(ob);
+    vc.replaceResidencyBuf(e.residency_set, slot, new_buf);
 }
 
 fn ensureG4Scratch(e: *Gemma4EngineImpl, need_q_f32_rows: i32, need_kv_f32: bool, need_unfused_mlp: bool) bool {
@@ -481,12 +471,7 @@ fn allocKvSlot(e: *Gemma4EngineImpl, slot: i32, rl: ?*vc.ResidencyList) bool {
     e.slot_valid_len[su] = 0;
     if (rl == null) {
         if (e.residency_set) |rset| {
-            for (arr) |*kv| {
-                if (kv.k_data) |b| mtl.dmlx_mtl_residency_add(rset, b);
-                if (kv.v_data) |b| mtl.dmlx_mtl_residency_add(rset, b);
-                if (kv.k_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
-                if (kv.v_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
-            }
+            for (arr) |*kv| kv_cache.addLayerResidency(rset, kv);
             mtl.dmlx_mtl_residency_commit(rset);
         }
     }
@@ -497,45 +482,24 @@ fn ensureKvSlotCap(e: *Gemma4EngineImpl, slot: i32, needed_cap: i32) bool {
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return false;
     const su: usize = @intCast(slot);
     const arr = e.kv_slots[su] orelse return false;
-    var grew = false;
-    var old_layers: std.ArrayListUnmanaged(kv_cache.KvLayer) = .empty;
-    defer {
-        if (grew) {
-            if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-        }
-        for (old_layers.items) |*ol| ol.deinit();
-        old_layers.deinit(std.heap.c_allocator);
+    const nl = arr.len;
+    const alloc = std.heap.c_allocator;
+    const ptrs = alloc.alloc(*kv_cache.KvLayer, nl) catch return false;
+    defer alloc.free(ptrs);
+    const heads = alloc.alloc(i32, nl) catch return false;
+    defer alloc.free(heads);
+    const hds = alloc.alloc(i32, nl) catch return false;
+    defer alloc.free(hds);
+    for (0..nl) |li| {
+        ptrs[li] = &arr[li];
+        heads[li] = e.layers[li].num_kv_heads;
+        hds[li] = e.layers[li].head_dim;
     }
-    for (arr, 0..) |*kv, li| {
-        if (kv.is_sliding != 0) continue;
-        if (needed_cap > kv.kv_cap) {
-            if (!grew) waitPendingCommit(e);
-            var old = kv_cache.KvLayer{};
-            if (!kv.ensureCapacityDeferred(
-                e.dev.?,
-                e.layers[li].num_kv_heads,
-                e.layers[li].head_dim,
-                needed_cap,
-                e.slot_valid_len[su],
-                e.max_kv_cap,
-                e.residency_set,
-                &old,
-            )) {
-                return false;
-            }
-            if (old.k_data != null) {
-                grew = true;
-                old_layers.append(std.heap.c_allocator, old) catch {
-                    if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-                    old.deinit();
-                };
-            }
-        }
+    if (!kv_cache.growFullLayers(e.dev.?, ptrs, heads, hds, 0, 0, needed_cap, e.slot_valid_len[su], e.max_kv_cap, e.residency_set, e, waitPendingCommit)) {
+        return false;
     }
-    if (grew) {
-        for (arr) |*kv| {
-            if (kv.is_sliding == 0 and kv.kv_cap > e.kv_cap) e.kv_cap = kv.kv_cap;
-        }
+    for (arr) |*kv| {
+        if (kv.is_sliding == 0 and kv.kv_cap > e.kv_cap) e.kv_cap = kv.kv_cap;
     }
     return true;
 }
@@ -965,43 +929,22 @@ fn encodeLmHeadAndSampleEx(
     if (encodeLinear(e, enc, e.b_norm, x_off, &e.lm_head, logits_buf, 0, n_rows, V, H, 0, 0, norm_is_f16, 1) != 0) return -1;
     mtl.dmlx_mtl_enc_barrier(enc);
 
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
     if (e.final_logit_softcap > 0.0 and (want_logits or any_sampled)) {
         const count: i32 = n_rows * V;
-        var sd = shim.Dispatch{
-            .pso = e.p_softcap,
-            .grid = .{ @intCast(count), 1, 1 },
-            .tg = .{ 256, 1, 1 },
-            .use_threads = 1,
-            .barrier_after = 1,
-        };
-        sd.setBuf(0, logits_buf, 0);
-        sd.setBytes(1, &count);
-        sd.setBytes(2, &e.final_logit_softcap);
-        shim.dispatch(enc, &sd);
+        ce.runThreadsB(e.p_softcap, .{ logits_buf, count, e.final_logit_softcap }, .{ @intCast(count), 1, 1 }, .{ 256, 1, 1 });
     }
 
     if (!want_argmax and !any_sampled) return 0;
 
     if (!any_sampled) {
-        const vu: u32 = @intCast(V);
-        var dispatches: [2]shim.Dispatch = .{
-            .{ .pso = e.p_argmax_part, .grid = .{ 16, @intCast(n_rows), 1 }, .tg = .{ 256, 1, 1 }, .barrier_after = 1 },
-            .{ .pso = e.p_argmax_reduce, .grid = .{ @intCast(n_rows), 1, 1 }, .tg = .{ 32, 1, 1 } },
-        };
-        dispatches[0].setBuf(0, logits_buf, 0);
-        dispatches[0].setBuf(1, e.b_argmax_pv, 0);
-        dispatches[0].setBuf(2, e.b_argmax_pi, 0);
-        dispatches[0].setBytes(3, &vu);
-        dispatches[1].setBuf(0, e.b_argmax_pv, 0);
-        dispatches[1].setBuf(1, e.b_argmax_pi, 0);
-        dispatches[1].setBuf(2, e.b_argmax_out, 0);
-        shim.dispatchBatch(enc, &dispatches);
+        ce.runTgB(e.p_argmax_part, .{ logits_buf, e.b_argmax_pv, e.b_argmax_pi, @as(u32, @intCast(V)) }, .{ 16, @intCast(n_rows), 1 }, .{ 256, 1, 1 });
+        ce.runTg(e.p_argmax_reduce, .{ e.b_argmax_pv, e.b_argmax_pi, e.b_argmax_out }, .{ @intCast(n_rows), 1, 1 }, .{ 32, 1, 1 });
         return 0;
     }
 
     const eff_k = lmhead_mod.maxRowTopK(rp_slice);
-    var ec = shim.EncoderCache{};
-    const ce = vc.CmdEncoder.init(enc, &ec);
     ce.runTgB(e.p_sample_part, .{ logits_buf, e.b_sample_pv, e.b_sample_pi, [2]u32{ @intCast(V), eff_k } }, .{ 32, @intCast(n_rows), 1 }, .{ 256, 1, 1 });
     ce.pso(e.p_sample_reduce_batch);
     ce.bind(.{ e.b_sample_pv, e.b_sample_pi, vc.rb(rp_slice.ptr, nru * @sizeOf(DmlxRowSampleParams)) });
@@ -2326,15 +2269,9 @@ fn encodeAneHalfPackAndTail(
         cb,
         e.b_norm.?,
         b_off,
-        lb.mlp_gate.w,
-        lb.mlp_gate.scales,
-        lb.mlp_gate.biases,
-        lb.mlp_up.w,
-        lb.mlp_up.scales,
-        lb.mlp_up.biases,
-        lb.mlp_down.w,
-        lb.mlp_down.scales,
-        lb.mlp_down.biases,
+        &lb.mlp_gate,
+        &lb.mlp_up,
+        &lb.mlp_down,
         e.b_mlp_act.?,
         e.b_branch.?,
         b_off,

@@ -15,7 +15,6 @@ const ane = @import("ane_shim.zig");
 const vc = @import("verify_common.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const shaders = @import("shaders.zig");
-const q38_nv = @import("qwen38_verify.zig");
 const rt_mod = @import("metal_runtime.zig");
 
 const mtl = shim.c_api;
@@ -197,66 +196,9 @@ const AneSplitImpl = struct {
         return "sd";
     }
 
-    fn encodeRequant(
-        s: *const AneSplitImpl,
-        enc: *anyopaque,
-        first: usize,
-        p: RqParams,
-        scale: ane_c.DmlxAneSurfaceHandle,
-        outs: []const ane_c.DmlxAneSurfaceHandle,
-        rows: u32,
-    ) void {
-        mtl.dmlx_mtl_enc_set_pso(enc, if (p.rotate != 0) s.requant_down else s.requant_rows);
-        for (0..3) |i| {
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[first + i], s.offsets[first + i], @intCast(i));
-        }
-        mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(RqParams), 3);
-        mtl.dmlx_mtl_enc_set_buf(enc, scale.mtl_buf, 0, 4);
-        for (0..8) |i| {
-            const idx = if (i < outs.len) i else outs.len - 1;
-            mtl.dmlx_mtl_enc_set_buf(enc, outs[idx].mtl_buf, 0, @intCast(5 + i));
-        }
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, rows, 1, 1, 256, 1, 1);
-    }
-
-    fn requantLayer(s: *AneSplitImpl, layer: usize, set: usize, cb: *anyopaque) bool {
-        s.barrier(cb);
-        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return false;
-        defer mtl.dmlx_mtl_release(enc);
-
-        var p = RqParams{
-            .wq_stride = s.hidden / 8,
-            .sb_stride = s.hidden / 64,
-            .cols = s.hidden,
-            .seg = ANE_FFN_SEG,
-            .scale_stride = s.sg[set].stride / 2,
-        };
-        for (0..s.h_segs) |i| p.out_stride[i] = s.wg[set][i].stride;
-        s.encodeRequant(enc, layer * 9, p, s.sg[set], s.wg[set][0..s.h_segs], s.inter);
-
-        p.scale_stride = s.su[set].stride / 2;
-        for (0..s.h_segs) |i| p.out_stride[i] = s.wu[set][i].stride;
-        s.encodeRequant(enc, layer * 9 + 3, p, s.su[set], s.wu[set][0..s.h_segs], s.inter);
-
-        var d = RqParams{
-            .wq_stride = s.full_inter / 8,
-            .sb_stride = s.full_inter / 64,
-            .cols = s.inter,
-            .rotate = 1,
-            .seg = ANE_FFN_SEG,
-            .scale_stride = s.sd[set].stride / 2,
-        };
-        for (0..s.down_segs) |i| d.out_stride[i] = s.wd[set][i].stride;
-        s.encodeRequant(enc, layer * 9 + 6, d, s.sd[set], s.wd[set][0..s.down_segs], s.hidden);
-
-        mtl.dmlx_mtl_enc_end(enc);
-        s.barrier(cb);
-        return true;
-    }
-
     fn encodeStage(
         s: *const AneSplitImpl,
-        enc: *anyopaque,
+        ce: vc.CmdEncoder,
         first: usize,
         p: StageParams,
         scale_off: usize,
@@ -265,18 +207,11 @@ const AneSplitImpl = struct {
         rows: u32,
         blocks: u32,
     ) void {
-        mtl.dmlx_mtl_enc_set_pso(enc, if (p.rot != 0) s.stage_rot else s.stage_plain);
-        for (0..3) |i| {
-            mtl.dmlx_mtl_enc_set_buf(enc, s.weights[first + i], s.offsets[first + i], @intCast(i));
-        }
-        mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(StageParams), 3);
-        mtl.dmlx_mtl_enc_set_buf(enc, s.row_scales, scale_off, 4);
-        mtl.dmlx_mtl_enc_set_buf(enc, scale.mtl_buf, 0, 5);
-        for (0..8) |i| {
-            const idx = if (i < outs.len) i else outs.len - 1;
-            mtl.dmlx_mtl_enc_set_buf(enc, outs[idx].mtl_buf, 0, @intCast(6 + i));
-        }
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, rows / 8, blocks, 1, 256, 1, 1);
+        ce.pso(if (p.rot != 0) s.stage_rot else s.stage_plain);
+        for (0..3) |i| ce.buf(s.weights[first + i], s.offsets[first + i], @intCast(i));
+        ce.bindFrom(3, .{ p, vc.bo(s.row_scales, scale_off), scale.mtl_buf });
+        for (0..8) |i| ce.buf(outs[@min(i, outs.len - 1)].mtl_buf, 0, @intCast(6 + i));
+        mtl.dmlx_mtl_enc_dispatch_tg(ce.enc, rows / 8, blocks, 1, 256, 1, 1);
     }
 
     fn computeRowScales(s: *AneSplitImpl) bool {
@@ -284,30 +219,35 @@ const AneSplitImpl = struct {
         s.row_scales = mtl.dmlx_mtl_alloc_buf(s.dev, total_bytes, 0) orelse return false;
         const q = mtl.dmlx_mtl_create_queue(s.dev) orelse return false;
         defer mtl.dmlx_mtl_release(q);
-        const dst: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(s.row_scales) orelse return false));
+        const cb = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return false;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return false;
+        defer mtl.dmlx_mtl_release(enc);
 
-        for (0..s.layers) |l| {
-            const cb = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return false;
-            defer mtl.dmlx_mtl_release(cb);
-            if (!s.requantLayer(l, 0, cb)) return false;
-            if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ane_split_row_scales") != 0) return false;
-
-            var parts = [3]ane_c.DmlxAneSurfaceHandle{ s.sg[0], s.su[0], s.sd[0] };
-            const counts = [3]u32{ s.inter, s.inter, s.hidden };
-            var out_off: usize = l * @as(usize, s.scales_per_layer);
-            for (0..3) |k| {
-                const locked = ane_c.dmlx_ane_shim_lock_surface(&parts[k], 1) orelse return false;
-                defer ane_c.dmlx_ane_shim_unlock_surface(&parts[k], 1);
-                const src: [*]const u8 = @ptrCast(locked);
-                const stride: usize = parts[k].stride;
-                for (0..counts[k]) |r| {
-                    const row_ptr = src + r * stride;
-                    dst[out_off + r] = std.mem.readInt(u16, row_ptr[0..2], .little);
-                }
-                out_off += counts[k];
+        // Scales-only pass (out_stride[0] == 0): write all layers' row scales directly
+        // into `s.row_scales` in one single CB with zero IOSurface writes or CPU locks.
+        var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+        const encodeScaleOnly = struct {
+            fn run(st: *const AneSplitImpl, c: vc.CmdEncoder, first: usize, p: RqParams, scale_byte_off: usize, rows: u32) void {
+                c.pso(if (p.rotate != 0) st.requant_down else st.requant_rows);
+                for (0..3) |i| c.buf(st.weights[first + i], st.offsets[first + i], @intCast(i));
+                c.bindFrom(3, .{ p, vc.bo(st.row_scales, scale_byte_off) });
+                for (0..8) |i| c.buf(st.row_scales, 0, @intCast(5 + i));
+                mtl.dmlx_mtl_enc_dispatch_tg(c.enc, rows, 1, 1, 256, 1, 1);
             }
+        }.run;
+
+        const p_gu = RqParams{ .wq_stride = s.hidden / 8, .sb_stride = s.hidden / 64, .cols = s.hidden, .seg = ANE_FFN_SEG, .scale_stride = 1 };
+        const p_down = RqParams{ .wq_stride = s.full_inter / 8, .sb_stride = s.full_inter / 64, .cols = s.inter, .rotate = 1, .seg = ANE_FFN_SEG, .scale_stride = 1 };
+        for (0..s.layers) |l| {
+            const base_off: usize = l * @as(usize, s.scales_per_layer) * 2;
+            encodeScaleOnly(s, ce, l * 9, p_gu, base_off, s.inter);
+            encodeScaleOnly(s, ce, l * 9 + 3, p_gu, base_off + @as(usize, s.inter) * 2, s.inter);
+            encodeScaleOnly(s, ce, l * 9 + 6, p_down, base_off + @as(usize, s.inter) * 4, s.hidden);
         }
-        return true;
+        mtl.dmlx_mtl_enc_end(enc);
+        return mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ane_split_row_scales") == 0;
     }
 
     fn buildRotationBlob(alloc: std.mem.Allocator, inter: u32) ![]u8 {
@@ -429,41 +369,35 @@ const AneSplitImpl = struct {
             }
             try out.print(alloc, "        tensor<fp16, [1, 1, {d}, 1]> sd_t = tensor_buffer_to_tensor<ios17>(input = sd);\n", .{H});
 
+            const emitSumScale = struct {
+                fn run(a: std.mem.Allocator, o: *std.ArrayListUnmanaged(u8), pfx: []const u8, out_n: []const u8, sc_n: []const u8, n_segs: u32, dim: u32, r: u32) !void {
+                    for (1..n_segs) |i| {
+                        if (i == 1) {
+                            try o.print(a, "        tensor<fp16, [1, 1, {d}, {d}]> {s}_sum1 = add(x = {s}0, y = {s}1);\n", .{ dim, r, pfx, pfx, pfx });
+                        } else {
+                            try o.print(a, "        tensor<fp16, [1, 1, {d}, {d}]> {s}_sum{d} = add(x = {s}_sum{d}, y = {s}{d});\n", .{ dim, r, pfx, i, pfx, i - 1, pfx, i });
+                        }
+                    }
+                    if (n_segs == 1) {
+                        try o.print(a, "        tensor<fp16, [1, 1, {d}, {d}]> {s} = mul(x = {s}0, y = {s});\n", .{ dim, r, out_n, pfx, sc_n });
+                    } else {
+                        try o.print(a, "        tensor<fp16, [1, 1, {d}, {d}]> {s} = mul(x = {s}_sum{d}, y = {s});\n", .{ dim, r, out_n, pfx, n_segs - 1, sc_n });
+                    }
+                }
+            }.run;
+
             for (0..hs) |i| {
                 try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> x{d}_d = dequantize(input = x{d}_t, scale = fp16(0x1p-7));\n", .{ s.h_seg_w[i], rows, i, i });
             }
-            for (0..hs) |i| {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> wg{d}_d = dequantize(input = wg{d}_t, scale = fp16(0x1p-7));\n", .{ I, s.h_seg_w[i], i, i });
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gm{d} = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wg{d}_d, y = x{d}_d);\n", .{ I, rows, i, i, i });
-            }
-            for (1..hs) |i| {
-                if (i == 1) {
-                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gm_sum1 = add(x = gm0, y = gm1);\n", .{ I, rows });
-                } else {
-                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gm_sum{d} = add(x = gm_sum{d}, y = gm{d});\n", .{ I, rows, i, i - 1, i });
+            for ([_]struct { w: []const u8, m: []const u8, o: []const u8, sc: []const u8 }{
+                .{ .w = "wg", .m = "gm", .o = "gs", .sc = "sg_t" },
+                .{ .w = "wu", .m = "um", .o = "us", .sc = "su_t" },
+            }) |proj| {
+                for (0..hs) |i| {
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> {s}{d}_d = dequantize(input = {s}{d}_t, scale = fp16(0x1p-7));\n", .{ I, s.h_seg_w[i], proj.w, i, proj.w, i });
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> {s}{d} = matmul(transpose_x = bool(false), transpose_y = bool(false), x = {s}{d}_d, y = x{d}_d);\n", .{ I, rows, proj.m, i, proj.w, i, i });
                 }
-            }
-            if (hs == 1) {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gs = mul(x = gm0, y = sg_t);\n", .{ I, rows });
-            } else {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gs = mul(x = gm_sum{d}, y = sg_t);\n", .{ I, rows, hs - 1 });
-            }
-
-            for (0..hs) |i| {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> wu{d}_d = dequantize(input = wu{d}_t, scale = fp16(0x1p-7));\n", .{ I, s.h_seg_w[i], i, i });
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> um{d} = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wu{d}_d, y = x{d}_d);\n", .{ I, rows, i, i, i });
-            }
-            for (1..hs) |i| {
-                if (i == 1) {
-                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> um_sum1 = add(x = um0, y = um1);\n", .{ I, rows });
-                } else {
-                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> um_sum{d} = add(x = um_sum{d}, y = um{d});\n", .{ I, rows, i, i - 1, i });
-                }
-            }
-            if (hs == 1) {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> us = mul(x = um0, y = su_t);\n", .{ I, rows });
-            } else {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> us = mul(x = um_sum{d}, y = su_t);\n", .{ I, rows, hs - 1 });
+                try emitSumScale(alloc, &out, proj.m, proj.o, proj.sc, hs, I, rows);
             }
 
             try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gt = mul(x = gs, y = tx_t);\n", .{ I, rows });
@@ -512,18 +446,7 @@ const AneSplitImpl = struct {
                     try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> dm{d} = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wd{d}_d, y = hd{d});\n", .{ H, rows, i, i, i });
                 }
             }
-            for (1..ds) |i| {
-                if (i == 1) {
-                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> dm_sum1 = add(x = dm0, y = dm1);\n", .{ H, rows });
-                } else {
-                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> dm_sum{d} = add(x = dm_sum{d}, y = dm{d});\n", .{ H, rows, i, i - 1, i });
-                }
-            }
-            if (ds == 1) {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> ds = mul(x = dm0, y = sd_t);\n", .{ H, rows });
-            } else {
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> ds = mul(x = dm_sum{d}, y = sd_t);\n", .{ H, rows, ds - 1 });
-            }
+            try emitSumScale(alloc, &out, "dm", "ds", "sd_t", ds, H, rows);
             try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> yt = concat(axis = int32(2), interleave = bool(false), values = (ds, hscale));\n", .{ H + 1, rows });
             try out.print(alloc, "        tensor_buffer<fp16, shape=[1, 1, {d}, {d}], strides=[{d}, {d}, {d}, 1], interleave_factors=[1, 1, 1, 1]> y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([{d}, {d}, {d}, 1]));\n", .{ H + 1, rows, y_plane, y_plane, y_es, y_plane, y_plane, y_es });
             try out.appendSlice(alloc, "    } -> (y);\n");
@@ -627,33 +550,20 @@ const AneSplitImpl = struct {
 
         const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
         defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
 
         if ((pack_rows & 31) == 0 and (s.hidden & 31) == 0 and s.pack_scale != null and s.pack_tile != null) {
-            mtl.dmlx_mtl_enc_set_pso(enc, s.pack_scale);
-            mtl.dmlx_mtl_enc_set_buf(enc, xb, xo, 0);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(PackParams), 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.tx[half].mtl_buf, 0, 2);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.pack_inv[half], 0, 3);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, pack_rows, 1, 1, 256, 1, 1);
-
-            mtl.dmlx_mtl_enc_set_pso(enc, s.pack_tile);
-            mtl.dmlx_mtl_enc_set_buf(enc, xb, xo, 0);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(PackParams), 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, s.pack_inv[half], 0, 2);
-            for (0..4) |k| {
-                const idx = if (k < s.h_segs) k else s.h_segs - 1;
-                mtl.dmlx_mtl_enc_set_buf(enc, s.x[half][idx].mtl_buf, 0, @intCast(3 + k));
-            }
+            ce.runTg(s.pack_scale, .{ vc.bo(xb, xo), p, s.tx[half].mtl_buf, s.pack_inv[half] }, .{ pack_rows, 1, 1 }, .{ 256, 1, 1 });
+            ce.pso(s.pack_tile);
+            ce.bind(.{ vc.bo(xb, xo), p, s.pack_inv[half] });
+            for (0..4) |k| ce.buf(s.x[half][@min(k, s.h_segs - 1)].mtl_buf, 0, @intCast(3 + k));
             mtl.dmlx_mtl_enc_dispatch_tg(enc, pack_rows / 32, s.hidden / 32, 1, 32, 8, 1);
         } else {
-            mtl.dmlx_mtl_enc_set_pso(enc, s.pack);
-            mtl.dmlx_mtl_enc_set_buf(enc, xb, xo, 0);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &p, @sizeOf(PackParams), 1);
-            for (0..4) |k| {
-                const idx = if (k < s.h_segs) k else s.h_segs - 1;
-                mtl.dmlx_mtl_enc_set_buf(enc, s.x[half][idx].mtl_buf, 0, @intCast(2 + k));
-            }
-            mtl.dmlx_mtl_enc_set_buf(enc, s.tx[half].mtl_buf, 0, 6);
+            ce.pso(s.pack);
+            ce.bind(.{ vc.bo(xb, xo), p });
+            for (0..4) |k| ce.buf(s.x[half][@min(k, s.h_segs - 1)].mtl_buf, 0, @intCast(2 + k));
+            ce.buf(s.tx[half].mtl_buf, 0, 6);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, pack_rows, 1, 1, 256, 1, 1);
         }
         mtl.dmlx_mtl_enc_end(enc);
@@ -855,128 +765,6 @@ pub export fn ane_split_create_dims_strided_act(
     return @ptrCast(s);
 }
 
-pub export fn ane_split_create_dims_strided(
-    gate: ?[*]const DmlxAneQ4View,
-    up: ?[*]const DmlxAneQ4View,
-    down: ?[*]const DmlxAneQ4View,
-    layers: c_int,
-    hidden_dim: u32,
-    inter_dim: u32,
-    full_inter_dim: u32,
-    min_r: u32,
-    row_step: u32,
-    num_funcs: u32,
-    mil: ?[*]const u8,
-    mil_len: usize,
-) callconv(.c) ?*AneSplit {
-    return ane_split_create_dims_strided_act(
-        gate,
-        up,
-        down,
-        layers,
-        hidden_dim,
-        inter_dim,
-        full_inter_dim,
-        min_r,
-        row_step,
-        num_funcs,
-        @intFromEnum(ActKind.silu),
-        mil,
-        mil_len,
-    );
-}
-
-pub export fn ane_split_create_dims(
-    gate: ?[*]const DmlxAneQ4View,
-    up: ?[*]const DmlxAneQ4View,
-    down: ?[*]const DmlxAneQ4View,
-    layers: c_int,
-    hidden_dim: u32,
-    inter_dim: u32,
-    min_r: u32,
-    row_step: u32,
-    num_funcs: u32,
-    mil: ?[*]const u8,
-    mil_len: usize,
-) callconv(.c) ?*AneSplit {
-    return ane_split_create_dims_strided(
-        gate,
-        up,
-        down,
-        layers,
-        hidden_dim,
-        inter_dim,
-        inter_dim,
-        min_r,
-        row_step,
-        num_funcs,
-        mil,
-        mil_len,
-    );
-}
-
-pub export fn ane_split_create(
-    gate_opt: ?[*]const q38_nv.Qwen38Q4View,
-    up_opt: ?[*]const q38_nv.Qwen38Q4View,
-    down_opt: ?[*]const q38_nv.Qwen38Q4View,
-    layers_in: c_int,
-    mil: ?[*]const u8,
-    mil_len: usize,
-) callconv(.c) ?*AneSplit {
-    const gate = gate_opt orelse return null;
-    const up = up_opt orelse return null;
-    const down = down_opt orelse return null;
-    if (layers_in <= 0) return null;
-    const alloc = std.heap.c_allocator;
-    const n: usize = @intCast(layers_in);
-    const gv = alloc.alloc(DmlxAneQ4View, n) catch return null;
-    defer alloc.free(gv);
-    const uv = alloc.alloc(DmlxAneQ4View, n) catch return null;
-    defer alloc.free(uv);
-    const dv = alloc.alloc(DmlxAneQ4View, n) catch return null;
-    defer alloc.free(dv);
-
-    for (0..n) |l| {
-        gv[l] = .{
-            .w_ptr = gate[l].w.ptr,
-            .w_nbytes = gate[l].w.nbytes,
-            .scales_ptr = gate[l].scales.ptr,
-            .scales_nbytes = gate[l].scales.nbytes,
-            .biases_ptr = gate[l].biases.ptr,
-            .biases_nbytes = gate[l].biases.nbytes,
-        };
-        uv[l] = .{
-            .w_ptr = up[l].w.ptr,
-            .w_nbytes = up[l].w.nbytes,
-            .scales_ptr = up[l].scales.ptr,
-            .scales_nbytes = up[l].scales.nbytes,
-            .biases_ptr = up[l].biases.ptr,
-            .biases_nbytes = up[l].biases.nbytes,
-        };
-        dv[l] = .{
-            .w_ptr = down[l].w.ptr,
-            .w_nbytes = down[l].w.nbytes,
-            .scales_ptr = down[l].scales.ptr,
-            .scales_nbytes = down[l].scales.nbytes,
-            .biases_ptr = down[l].biases.ptr,
-            .biases_nbytes = down[l].biases.nbytes,
-        };
-    }
-    return ane_split_create_dims(
-        gv.ptr,
-        uv.ptr,
-        dv.ptr,
-        layers_in,
-        5120,
-        17408,
-        ANE_SPLIT_MIN_ROWS,
-        ANE_SPLIT_ROW_STEP,
-        ANE_SPLIT_FUNCTIONS,
-        mil,
-        mil_len,
-    );
-}
-
 pub export fn ane_split_destroy(s_opt: ?*AneSplit) callconv(.c) void {
     const s = fromHandle(s_opt) orelse return;
     s.destroy();
@@ -997,6 +785,8 @@ pub export fn ane_split_prepare(
     // Gate, up, and down write disjoint IOSurfaces so concurrent dispatch overlaps all three.
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
     defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
 
     const base = layer * @as(usize, s.scales_per_layer) * 2;
     var p = StageParams{
@@ -1008,12 +798,12 @@ pub export fn ane_split_prepare(
         .rot = 0,
         .n_segs = s.h_segs,
     };
-    s.encodeStage(enc, layer * 9, p, base, s.sg[set], s.wg[set][0..s.h_segs], s.inter, s.hidden / 256);
+    s.encodeStage(ce, layer * 9, p, base, s.sg[set], s.wg[set][0..s.h_segs], s.inter, s.hidden / 256);
 
     p.out_stride0 = s.wu[set][0].stride;
     p.out_stride_last = s.wu[set][s.h_segs - 1].stride;
     p.scale_stride = s.su[set].stride / 2;
-    s.encodeStage(enc, layer * 9 + 3, p, base + @as(usize, s.inter) * 2, s.su[set], s.wu[set][0..s.h_segs], s.inter, s.hidden / 256);
+    s.encodeStage(ce, layer * 9 + 3, p, base + @as(usize, s.inter) * 2, s.su[set], s.wu[set][0..s.h_segs], s.inter, s.hidden / 256);
 
     const d = StageParams{
         .wq_stride = s.full_inter / 8,
@@ -1024,7 +814,7 @@ pub export fn ane_split_prepare(
         .rot = 1,
         .n_segs = s.down_segs,
     };
-    s.encodeStage(enc, layer * 9 + 6, d, base + @as(usize, s.inter) * 4, s.sd[set], s.wd[set][0..s.down_segs], s.hidden, s.inter / ANE_FFN_ROT);
+    s.encodeStage(ce, layer * 9 + 6, d, base + @as(usize, s.inter) * 4, s.sd[set], s.wd[set][0..s.down_segs], s.hidden, s.inter / ANE_FFN_ROT);
 
     mtl.dmlx_mtl_enc_end(enc);
     return 0;
@@ -1215,22 +1005,15 @@ pub fn splitTwoHalves(total: i32, max_half: i32) ?TwoHalfSplit {
 }
 
 /// Shared GPU FFN tail encoder for columns `[ane_inter .. full_inter)` not
-/// covered by ANE. Attempts fused Q4 SwiGLU/GeGLU GEMM first, falling back to
-/// caller-supplied `encodeUnfusedAct` if needed, followed by k-strided Q4 down.
+/// covered by ANE. Accepts any Q4/Linear buffer struct exposing `.w`, `.scales`, `.biases`.
 pub fn encodeGpuFfnTailQ4(
     prefill_gemm: *prefill_gemm_mod.c_api.DmlxPrefillGemm,
     cb: *anyopaque,
     x_buf: *anyopaque,
     x_off: usize,
-    gate_w: vc.BufSlice,
-    gate_s: vc.BufSlice,
-    gate_b: vc.BufSlice,
-    up_w: vc.BufSlice,
-    up_s: vc.BufSlice,
-    up_b: vc.BufSlice,
-    down_w: vc.BufSlice,
-    down_s: vc.BufSlice,
-    down_b: vc.BufSlice,
+    gate: anytype,
+    up: anytype,
+    down: anytype,
     act_buf: *anyopaque,
     out_buf: *anyopaque,
     out_off: usize,
@@ -1254,18 +1037,18 @@ pub fn encodeGpuFfnTailQ4(
         enc,
         x_buf,
         x_off,
-        gate_w.buf,
-        gate_w.offset,
-        gate_s.buf,
-        gate_s.offset,
-        gate_b.buf,
-        gate_b.offset,
-        up_w.buf,
-        up_w.offset,
-        up_s.buf,
-        up_s.offset,
-        up_b.buf,
-        up_b.offset,
+        gate.w.buf,
+        gate.w.offset,
+        gate.scales.buf,
+        gate.scales.offset,
+        gate.biases.buf,
+        gate.biases.offset,
+        up.w.buf,
+        up.w.offset,
+        up.scales.buf,
+        up.scales.offset,
+        up.biases.buf,
+        up.biases.offset,
         act_buf,
         0,
         rows,
@@ -1277,19 +1060,19 @@ pub fn encodeGpuFfnTailQ4(
         1,
     ) != 0) return -1;
     mtl.dmlx_mtl_enc_barrier(enc);
-    const down_w_off = down_w.offset + @as(usize, ane_inter >> 3) * @sizeOf(u32);
-    const down_s_off = down_s.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
-    const down_b_off = down_b.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
+    const down_w_off = down.w.offset + @as(usize, ane_inter >> 3) * @sizeOf(u32);
+    const down_s_off = down.scales.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
+    const down_b_off = down.biases.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
     return prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_kstrided(
         prefill_gemm,
         enc,
         act_buf,
         0,
-        down_w.buf,
+        down.w.buf,
         down_w_off,
-        down_s.buf,
+        down.scales.buf,
         down_s_off,
-        down_b.buf,
+        down.biases.buf,
         down_b_off,
         out_buf,
         out_off,

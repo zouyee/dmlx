@@ -23,6 +23,29 @@ pub const PAGE_SIZE_16K: usize = 16384;
 pub const BufSlice = shim.WrappedSlice;
 pub const DmlxRejectRow = draft_tree.DmlxRejectRow;
 
+pub const TensorView = extern struct {
+    ptr: ?*const anyopaque = null,
+    nbytes: usize = 0,
+};
+
+pub const Q4View = extern struct {
+    w: TensorView = .{},
+    scales: TensorView = .{},
+    biases: TensorView = .{},
+    k: i32 = 0,
+    n: i32 = 0,
+};
+
+pub const LinearView = extern struct {
+    w: TensorView = .{},
+    scales: TensorView = .{},
+    biases: TensorView = .{},
+    k: i32 = 0,
+    n: i32 = 0,
+    group_size: i32 = 64,
+    weight_kind: i32 = 0,
+};
+
 pub const DmlxTreeAcceptSlot = extern struct {
     row_off: u32 = 0,
     L: u32 = 0,
@@ -194,6 +217,10 @@ pub fn wrapPtr(dev: *anyopaque, ptr: ?*const anyopaque, nbytes: usize, res: ?*Re
     return s;
 }
 
+pub fn wrapView(dev: *anyopaque, v: TensorView, res: ?*ResidencyList) BufSlice {
+    return wrapPtr(dev, v.ptr, v.nbytes, res);
+}
+
 pub fn wrapQ4(
     dev: *anyopaque,
     w_ptr: ?*const anyopaque,
@@ -213,6 +240,36 @@ pub fn wrapQ4(
         .k = k,
         .n = n,
     };
+}
+
+pub fn wrapQ4View(dev: *anyopaque, v: Q4View, res: ?*ResidencyList) Q4Buf {
+    return wrapQ4(dev, v.w.ptr, v.w.nbytes, v.scales.ptr, v.scales.nbytes, v.biases.ptr, v.biases.nbytes, v.k, v.n, res);
+}
+
+pub fn wrapLinearView(dev: *anyopaque, v: LinearView, res: ?*ResidencyList) LinearBuf {
+    return .{
+        .w = wrapView(dev, v.w, res),
+        .scales = wrapView(dev, v.scales, res),
+        .biases = wrapView(dev, v.biases, res),
+        .k = v.k,
+        .n = v.n,
+        .group_size = v.group_size,
+        .weight_kind = v.weight_kind,
+    };
+}
+
+pub const BufAlloc = struct {
+    slot: *?*anyopaque,
+    bytes: usize,
+    private: bool = false,
+};
+
+pub fn allocBufs(dev: *anyopaque, specs: []const BufAlloc, res: ?*ResidencyList) bool {
+    for (specs) |sp| {
+        sp.slot.* = if (sp.private) allocPrivate(dev, sp.bytes, res) else allocShared(dev, sp.bytes, res);
+        if (sp.slot.* == null) return false;
+    }
+    return true;
 }
 
 pub fn allocShared(dev: *anyopaque, nbytes: usize, res: ?*ResidencyList) ?*anyopaque {
@@ -605,7 +662,7 @@ pub const PsoSpec = struct {
     required: bool = true,
 };
 
-/// Load a comptime table of Metal compute PSOs into fields of `ptr`.
+/// Load a comptime table of Metal compute PSOs into fields of `ptr` in parallel via GCD.
 /// Returns `true` iff every entry with `required == true` succeeded.
 pub fn loadPsoTable(
     dev: *anyopaque,
@@ -615,6 +672,20 @@ pub fn loadPsoTable(
     tag: [*:0]const u8,
 ) bool {
     var ok = true;
+    if (comptime specs.len >= 4) {
+        const names = comptime blk: {
+            var arr: [specs.len][*:0]const u8 = undefined;
+            for (specs, 0..) |s, i| arr[i] = s.kernel;
+            break :blk arr;
+        };
+        var out: [specs.len]?*anyopaque = .{null} ** specs.len;
+        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &out, @intCast(specs.len), tag);
+        inline for (specs, 0..) |spec, i| {
+            @field(ptr, spec.field) = out[i];
+            if (spec.required and out[i] == null) ok = false;
+        }
+        return ok;
+    }
     inline for (specs) |spec| {
         const pso = shim.makePso(dev, lib, spec.kernel, tag);
         @field(ptr, spec.field) = pso;

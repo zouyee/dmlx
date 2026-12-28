@@ -134,7 +134,7 @@ static inline float4 dmlx_kv_q4_nib4(uint w, uint sh, float sc, float bi) {
         float((w >> (sh + 12u)) & 0xFu)), sc, bi);
 }
 
-template <int FMT, bool IS_TREE, bool FORCE_VEC4 = false>
+template <int FMT, bool IS_TREE>
 static inline void dmlx_kv_flash_split_core(
     device const float *q_buf,
     device const void *k_data_raw,
@@ -176,7 +176,7 @@ static inline void dmlx_kv_flash_split_core(
     if (head_dim <= 0 || head_dim > 512) return;
     if (FMT != 0 && (n_groups <= 0 || n_groups > 16)) return;
 
-    const bool use_vec4 = FORCE_VEC4 || (head_dim == 128 || head_dim == 256 || head_dim == 512);
+    const bool use_vec4 = (head_dim == 128 || head_dim == 256 || head_dim == 512);
     if (s_begin >= s_end) {
         if (lane == 0u) part_ml[part_slot] = float2(-1e38f, 0.0f);
         if (use_vec4) {
@@ -363,20 +363,6 @@ static inline void dmlx_kv_flash_split_core(
     for (int r = 0; r < n_iter; ++r) po[(r << 5) + int(lane)] = o_reg[r];
 }
 
-kernel void dmlx_kv_flash_split_bf16_vec4(
-    device const float *q_buf [[buffer(0)]], device const bfloat *k_cache [[buffer(1)]],
-    device const bfloat *v_cache [[buffer(2)]], device float *part_o [[buffer(3)]],
-    device float2 *part_ml [[buffer(4)]], constant int &n_heads [[buffer(5)]],
-    constant int &n_kv_heads [[buffer(6)]], constant int &head_dim [[buffer(7)]],
-    constant int &kv_cap [[buffer(8)]], constant int &start_pos [[buffer(9)]],
-    constant int &is_sliding [[buffer(10)]], constant int &sliding_window [[buffer(11)]],
-    constant float &attn_scale [[buffer(12)]], uint3 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    dmlx_kv_flash_split_core<0, false, true>(q_buf, k_cache, nullptr, v_cache, nullptr, part_o, part_ml,
-        nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
-}
-
 kernel void dmlx_kv_flash_split_bf16(
     device const float *q_buf [[buffer(0)]], device const bfloat *k_cache [[buffer(1)]],
     device const bfloat *v_cache [[buffer(2)]], device float *part_o [[buffer(3)]],
@@ -387,7 +373,7 @@ kernel void dmlx_kv_flash_split_bf16(
     constant float &attn_scale [[buffer(12)]], uint3 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    dmlx_kv_flash_split_core<0, false, false>(q_buf, k_cache, nullptr, v_cache, nullptr, part_o, part_ml,
+    dmlx_kv_flash_split_core<0, false>(q_buf, k_cache, nullptr, v_cache, nullptr, part_o, part_ml,
         nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
 }
 
@@ -402,7 +388,7 @@ kernel void dmlx_kv_flash_split_q4_gs32(
     constant float &attn_scale [[buffer(14)]], uint3 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    dmlx_kv_flash_split_core<1, false, false>(q_buf, k_q4, k_sb, v_q4, v_sb, part_o, part_ml,
+    dmlx_kv_flash_split_core<1, false>(q_buf, k_q4, k_sb, v_q4, v_sb, part_o, part_ml,
         nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
 }
 
@@ -417,7 +403,7 @@ kernel void dmlx_kv_flash_split_q8_gs32(
     constant float &attn_scale [[buffer(14)]], uint3 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    dmlx_kv_flash_split_core<2, false, false>(q_buf, k_q8, k_sb, v_q8, v_sb, part_o, part_ml,
+    dmlx_kv_flash_split_core<2, false>(q_buf, k_q8, k_sb, v_q8, v_sb, part_o, part_ml,
         nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
 }
 #endif // !DMLX_KV_PAGED_ONLY

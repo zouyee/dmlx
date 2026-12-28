@@ -408,7 +408,7 @@ kernel void g4_flash_merge(
 
 // Unified KV-shared Split-K FlashDecoding for hd in {256, 512} (BF16/Q8_GS32).
 // Preserves full FP32 staging in threadgroup memory so Q8_GS32 KV never truncates to BF16.
-// hd=256: 8 SGs x 2 queries = 16 queries/TG, BK=4; hd=512: 8 SGs x 1 query = 8 queries/TG, BK=2.
+// Both hd=256 and hd=512 stage BK=4 rows (8 KB / 16 KB TG) to halve barrier frequency on hd=512 global layers.
 template <uint HD>
 kernel void g4_tree_flash_split_shared_tpl(
     device const float *q_buf      [[buffer(0)]],
@@ -428,7 +428,7 @@ kernel void g4_tree_flash_split_shared_tpl(
     uint lane                      [[thread_index_in_simdgroup]])
 {
     constexpr uint Q_PER_SG = (HD == 256u) ? 2u : 1u;
-    constexpr uint BK = (HD == 256u) ? 4u : 2u;
+    constexpr uint BK = 4u;
     constexpr uint V4 = HD >> 7u; // 2 for hd=256, 4 for hd=512
     constexpr uint GROUPS_PER_ROW = HD >> 5u;
 
@@ -484,27 +484,31 @@ kernel void g4_tree_flash_split_shared_tpl(
     device const uchar *v_q8 = (device const uchar *)v_data_raw;
     constexpr uint V4_PER_ROW = HD >> 2u; // 64 for hd=256, 128 for hd=512
     constexpr uint LB_SHIFT = (HD == 256u) ? 6u : 7u;
-    const int lb_idx = int(tid >> LB_SHIFT);
+    constexpr int LB_STRIDE = (HD == 256u) ? 4 : 2;
+    const int lb_base = int(tid >> LB_SHIFT);
     const uint ld_off = (tid & (V4_PER_ROW - 1u)) << 2u;
     const uint lg_idx = ld_off >> 5u;
 
     for (int kp0 = s_begin; kp0 < s_end; kp0 += int(BK)) {
         const int bk = min(int(BK), s_end - kp0);
-        if (lb_idx < bk) {
-            const int kp = kp0 + lb_idx;
-            const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
-            const size_t sidx = head_slot_base + (size_t)slot;
-            const size_t el = sidx * HD + (size_t)ld_off;
-            threadgroup float4 *kdst = (threadgroup float4 *)(ks + (uint)lb_idx * HD + ld_off);
-            threadgroup float4 *vdst = (threadgroup float4 *)(vs + (uint)lb_idx * HD + ld_off);
-            if (p.kv_fmt == 0) {
-                *kdst = float4(*((device const bfloat4 *)(k_bf16 + el)));
-                *vdst = float4(*((device const bfloat4 *)(v_bf16 + el)));
-            } else {
-                const size_t sb = sidx * GROUPS_PER_ROW + (size_t)lg_idx;
-                const bfloat2 ksb = k_meta[sb], vsb = v_meta[sb];
-                *kdst = fma(float4(*((device const uchar4 *)(k_q8 + el))), float(ksb.x), float(ksb.y));
-                *vdst = fma(float4(*((device const uchar4 *)(v_q8 + el))), float(vsb.x), float(vsb.y));
+        #pragma unroll
+        for (int lb_idx = lb_base; lb_idx < int(BK); lb_idx += LB_STRIDE) {
+            if (lb_idx < bk) {
+                const int kp = kp0 + lb_idx;
+                const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
+                const size_t sidx = head_slot_base + (size_t)slot;
+                const size_t el = sidx * HD + (size_t)ld_off;
+                threadgroup float4 *kdst = (threadgroup float4 *)(ks + (uint)lb_idx * HD + ld_off);
+                threadgroup float4 *vdst = (threadgroup float4 *)(vs + (uint)lb_idx * HD + ld_off);
+                if (p.kv_fmt == 0) {
+                    *kdst = float4(*((device const bfloat4 *)(k_bf16 + el)));
+                    *vdst = float4(*((device const bfloat4 *)(v_bf16 + el)));
+                } else {
+                    const size_t sb = sidx * GROUPS_PER_ROW + (size_t)lg_idx;
+                    const bfloat2 ksb = k_meta[sb], vsb = v_meta[sb];
+                    *kdst = fma(float4(*((device const uchar4 *)(k_q8 + el))), float(ksb.x), float(ksb.y));
+                    *vdst = fma(float4(*((device const uchar4 *)(v_q8 + el))), float(vsb.x), float(vsb.y));
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -537,7 +541,7 @@ kernel void g4_tree_flash_split_shared_tpl(
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (kp0 + int(BK) < s_end) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma unroll

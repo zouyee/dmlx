@@ -285,35 +285,26 @@ static inline id<MTLLibrary> dmlx_compile_library(
     return lib;
 }
 
-static inline id<MTLComputePipelineState> dmlx_make_pso(
+static inline id<MTLComputePipelineState> dmlx_make_pso_desc(
     id<MTLDevice> dev,
     id<MTLLibrary> lib,
+    MTLComputePipelineDescriptor *desc,
     const char *name,
     const char *tag
 ) {
-    NSString *fn_name = [NSString stringWithUTF8String:name];
-    id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
-    if (!fn) {
-        fprintf(stderr, "[%s] missing Metal function: %s\n", tag, name);
-        return nil;
-    }
     NSError *err = nil;
     id<MTLComputePipelineState> pso = nil;
     if (@available(macOS 11.0, *)) {
         NSMutableDictionary *meta = objc_getAssociatedObject(lib, &kDmlxBinArchiveAssocKey);
         id<MTLBinaryArchive> arch = meta ? meta[@"archive"] : nil;
         if (arch) {
-            MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
-            desc.computeFunction = fn;
             desc.binaryArchives = @[arch];
-            // Fast path: load directly from binary archive without recompiling or dirtying cache.
             pso = [dev newComputePipelineStateWithDescriptor:desc
                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                   reflection:nil
                                                        error:&err];
             if (pso) return pso;
             err = nil;
-            // Cache miss: compile and persist into the binary archive asynchronously.
             pso = [dev newComputePipelineStateWithDescriptor:desc
                                                      options:MTLPipelineOptionNone
                                                   reflection:nil
@@ -330,12 +321,32 @@ static inline id<MTLComputePipelineState> dmlx_make_pso(
             err = nil;
         }
     }
-    pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    pso = [dev newComputePipelineStateWithDescriptor:desc
+                                             options:MTLPipelineOptionNone
+                                          reflection:nil
+                                               error:&err];
     if (!pso) {
         fprintf(stderr, "[%s] PSO build failed for %s: %s\n",
                 tag, name, err ? err.localizedDescription.UTF8String : "unknown");
     }
     return pso;
+}
+
+static inline id<MTLComputePipelineState> dmlx_make_pso(
+    id<MTLDevice> dev,
+    id<MTLLibrary> lib,
+    const char *name,
+    const char *tag
+) {
+    NSString *fn_name = [NSString stringWithUTF8String:name];
+    id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
+    if (!fn) {
+        fprintf(stderr, "[%s] missing Metal function: %s\n", tag, name);
+        return nil;
+    }
+    MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
+    desc.computeFunction = fn;
+    return dmlx_make_pso_desc(dev, lib, desc, name, tag);
 }
 
 // Avoid pinning multi-GB weight residency sets on <=32 GB unified-memory Macs where

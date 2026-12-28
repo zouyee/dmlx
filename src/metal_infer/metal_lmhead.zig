@@ -200,7 +200,16 @@ pub fn maxRowTopK(row_params: []const DmlxRowSampleParams) u32 {
 
 pub export fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) callconv(.c) ?*DmlxLmHead {
     const raw_dev = mtl_device orelse return null;
-    const lib = shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_lmhead(), true, true, 0, 0, "metal_lmhead") orelse return null;
+    const lib = shim.compileLibraryWithDefines(
+        raw_dev,
+        "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_COMMON_NEED_SAMPLE_REDUCE 1",
+        true,
+        shaders.dmlx_shader_metal_lmhead(),
+        true,
+        0,
+        0,
+        "metal_lmhead",
+    ) orelse return null;
     defer shim.c_api.dmlx_mtl_release(lib);
 
     const h = std.heap.c_allocator.create(DmlxLmHeadImpl) catch return null;

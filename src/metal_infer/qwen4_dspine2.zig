@@ -25,10 +25,7 @@ comptime {
     }
 }
 
-pub const Qwen4Ds2BufView = extern struct {
-    ptr: ?*const anyopaque = null,
-    nbytes: usize = 0,
-};
+pub const Qwen4Ds2BufView = vc.TensorView;
 
 pub const Qwen4Ds2LinView = extern struct {
     is_q4: i32 = 0,
@@ -1162,7 +1159,7 @@ pub fn qwen4_dspine2_draft_step(
     else
         vc.BufSlice{ .buf = e.b_dummy, .offset = 0 };
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
     var enc_ended = false;

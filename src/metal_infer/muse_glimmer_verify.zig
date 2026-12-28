@@ -30,10 +30,7 @@ const MUSE_FLASH_NSPLIT: u32 = 8;
 const MUSE_ARGMAX_SHARDS: u32 = 16;
 
 pub const c_api = struct {
-    pub const MuseTensorView = extern struct {
-        ptr: ?*const anyopaque,
-        nbytes: usize,
-    };
+    pub const MuseTensorView = vc.TensorView;
 
     pub const MuseWeightKind = enum(i32) {
         f32 = 0,
@@ -42,15 +39,7 @@ pub const c_api = struct {
         q3 = 3,
     };
 
-    pub const MuseLinearView = extern struct {
-        w: MuseTensorView,
-        scales: MuseTensorView,
-        biases: MuseTensorView,
-        k: i32,
-        n: i32,
-        group_size: i32,
-        weight_kind: i32,
-    };
+    pub const MuseLinearView = vc.LinearView;
 
     pub const MuseLayerDesc = extern struct {
         is_sliding: i32,
@@ -608,44 +597,18 @@ fn ensureKvCapSlot(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tokens: i3
     if (needed_cap > eng.kv_capacity_slot[su]) {
         if (needed_cap > eng.max_kv_capacity) return -2;
         const dev = eng.dev orelse return -1;
-        drainPendingCommit(eng);
+        const ptrs = std.heap.c_allocator.alloc(*kv_mod.KvLayer, eng.layers.len) catch return -2;
+        defer std.heap.c_allocator.free(ptrs);
+        for (eng.layers, 0..) |*lb, i| ptrs[i] = &lb.kv_slot[su];
+        if (!kv_mod.growFullLayers(dev, ptrs, null, null, eng.num_kv_heads, eng.head_dim, needed_cap, start_pos, eng.max_kv_capacity, eng.residency_set, eng, drainPendingCommit)) {
+            return -2;
+        }
         var min_full_cap: i32 = 0;
-        var grew_any = false;
-        var grow_ok = true;
-        var old_layers: std.ArrayListUnmanaged(kv_mod.KvLayer) = .empty;
-        defer {
-            if (grew_any) {
-                if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-            }
-            for (old_layers.items) |*ol| ol.deinit();
-            old_layers.deinit(std.heap.c_allocator);
-        }
         for (eng.layers) |*lb| {
-            if (lb.is_sliding != 0) continue;
-            var old = kv_mod.KvLayer{};
-            if (!lb.kv_slot[su].ensureCapacityDeferred(
-                dev,
-                eng.num_kv_heads,
-                eng.head_dim,
-                needed_cap,
-                start_pos,
-                eng.max_kv_capacity,
-                eng.residency_set,
-                &old,
-            )) {
-                grow_ok = false;
-                break;
+            if (lb.is_sliding == 0 and (min_full_cap == 0 or lb.kv_slot[su].kv_cap < min_full_cap)) {
+                min_full_cap = lb.kv_slot[su].kv_cap;
             }
-            if (old.k_data != null) {
-                grew_any = true;
-                old_layers.append(std.heap.c_allocator, old) catch {
-                    if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-                    old.deinit();
-                };
-            }
-            if (min_full_cap == 0 or lb.kv_slot[su].kv_cap < min_full_cap) min_full_cap = lb.kv_slot[su].kv_cap;
         }
-        if (!grow_ok) return -2;
         eng.kv_capacity_slot[su] = if (min_full_cap > 0) min_full_cap else needed_cap;
         if (slot == eng.active_slot) eng.kv_capacity = eng.kv_capacity_slot[su];
     }
@@ -1023,7 +986,7 @@ fn runForwardImpl(
         if (fd_rc != 0) return fd_rc;
     }
 
-    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -1;
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
         mtl.dmlx_mtl_release(cb);
         return -1;
@@ -1223,7 +1186,8 @@ fn runForwardImpl(
     }
     const want_gpu_sample = sample_spec != null and (sample_spec.?.temp > 0.0 or any_row_sampled) and out_argmax_ids != null and out_logits_f32 == null;
     const use_fused_lm_argmax = !want_gpu_sample and out_logits_f32 == null and out_argmax_ids != null and
-        lm_f16 != 0 and eng.lm_head.k == 6656 and (V & 31) == 0 and !lm_plan.is_prefill_batch;
+        lm_f16 != 0 and eng.lm_head.weight_kind == MUSE_WEIGHT_Q4 and eng.lm_head.group_size == 64 and
+        (eng.lm_head.k & 127) == 0 and (V & 31) == 0 and !lm_plan.is_prefill_batch;
     const use_fused_lm_sample = want_gpu_sample and eng.lmhead != null and lm_rows <= 16 and
         eng.lm_head.weight_kind == MUSE_WEIGHT_Q4 and eng.lm_head.group_size == 64 and
         (eng.lm_head.k & 127) == 0 and !lm_plan.is_prefill_batch;
@@ -1449,15 +1413,9 @@ fn encodeMuseAneGpuFfnTail(
         cb,
         eng.b_norm_bf16.?,
         0,
-        lb.mlp_gate_proj.w,
-        lb.mlp_gate_proj.scales,
-        lb.mlp_gate_proj.biases,
-        lb.mlp_up_proj.w,
-        lb.mlp_up_proj.scales,
-        lb.mlp_up_proj.biases,
-        lb.mlp_down_proj.w,
-        lb.mlp_down_proj.scales,
-        lb.mlp_down_proj.biases,
+        &lb.mlp_gate_proj,
+        &lb.mlp_up_proj,
+        &lb.mlp_down_proj,
         eng.b_ane_gpu_act.?,
         eng.b_ane_gpu_ffn[half].?,
         0,
@@ -2021,15 +1979,21 @@ pub export fn muse_glimmer_native_prefill_ane(
     const max_half = eng.max_ane_half_tokens;
     if (n_tokens < 2 or n_tokens > 2 * max_half) return -1;
     if (eng.embed_tokens.w.buf == null or ane_split_mod.ane_split_failed(ane) != 0) return -1;
-    const na = @divTrunc(n_tokens, 2);
-    const nb = n_tokens - na;
-    if (na > max_half or nb > max_half) return -1;
+    const na, const nb = blk_sp: {
+        if (n_tokens <= max_half and n_tokens < 2 * ane_split_mod.min_rows) {
+            break :blk_sp .{ n_tokens, @as(i32, 0) };
+        }
+        const sp = ane_split_mod.splitTwoHalves(n_tokens, max_half) orelse return -1;
+        break :blk_sp .{ sp.na, sp.nb };
+    };
+    const peak_half = @max(na, nb);
+    const last_half_rows = if (nb > 0) nb else na;
 
     const kv_rc = ensureKvCap(eng, start_pos, n_tokens);
     if (kv_rc != 0) return kv_rc;
-    const ane_plan = resolveDispatchPlan(eng, nb);
-    if (nb > eng.fd_cap and needsMuseFlashFallback(eng, @intCast(eng.active_slot), nb, 0, ane_plan.can_prefill_attn)) {
-        const fd_rc = ensureMuseFlashScratch(eng, nb);
+    const ane_plan = resolveDispatchPlan(eng, peak_half);
+    if (peak_half > eng.fd_cap and needsMuseFlashFallback(eng, @intCast(eng.active_slot), peak_half, 0, ane_plan.can_prefill_attn)) {
+        const fd_rc = ensureMuseFlashScratch(eng, peak_half);
         if (fd_rc != 0) return fd_rc;
     }
 
@@ -2093,7 +2057,7 @@ pub export fn muse_glimmer_native_prefill_ane(
         eng: *MuseEngineImpl,
         ane: *ane_split_mod.AneSplit,
         start_pos: i32,
-        nb: i32,
+        last_half_rows: i32,
         norm_tg: u32,
         use_f16_prefill: i32,
         ane_inter: u32,
@@ -2144,7 +2108,7 @@ pub export fn muse_glimmer_native_prefill_ane(
             const e = c.eng;
             const hu: usize = @intCast(e.hidden_size);
             const VV = e.vocab_size;
-            const last_row: usize = @intCast(c.nb - 1);
+            const last_row: usize = @intCast(c.last_half_rows - 1);
             const use_fast_argmax = c.out_logits_f32 == null and c.out_argmax_ids != null and
                 e.lm_head.weight_kind == MUSE_WEIGHT_Q4 and e.lm_head.group_size == 64 and (e.lm_head.k & 127) == 0 and
                 lmhead_mod.encodeArgmaxQ4(e.lmhead, enc, true, e.b_norm_bf16, last_row * hu * @sizeOf(u16), true, false, &e.lm_head, e.b_argmax_out, 0, 1, e.lm_head.k, VV);
@@ -2171,7 +2135,7 @@ pub export fn muse_glimmer_native_prefill_ane(
         .eng = eng,
         .ane = ane,
         .start_pos = start_pos,
-        .nb = nb,
+        .last_half_rows = last_half_rows,
         .norm_tg = norm_tg,
         .use_f16_prefill = use_f16_prefill,
         .ane_inter = ane_inter,

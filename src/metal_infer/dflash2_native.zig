@@ -585,7 +585,7 @@ fn encQmmM16CachedF(
     }
     const is_q4_weight = (q == &e.lm_head or e.draft_bits == 4);
     if (e.prefill_gemm != null and is_q4_weight and
-        (is_f32_out == 0 or input_is_f16 != 0) and M >= 1 and M <= 16 and e.H >= df2U4MinH() and
+        (is_f32_out == 0 or input_is_f16 != 0) and M >= 1 and e.H >= df2U4MinH() and
         N_cur >= 256 and q.k > 0 and (q.k & 63) == 0)
     {
         encGenericQ4(e, enc, ec, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, input_is_f16, is_f32_out);
@@ -993,91 +993,142 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
         e.wk_I = 8;
         e.wk_fc = 8;
         e.wk_sel = 8;
-    } else if (is_q4) {
-        e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_q4_wk8", "dflash2_native");
-        e.pso_qmm_lm_head_nsplit = shim.makePso(d, lib, "df2_qmm_nsplit", "dflash2_native");
-        e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_q4_wk8_m16", "dflash2_native");
-        e.pso_qmm_k5120 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8", "dflash2_native") else shim.retain(e.pso_qmm_lm_head);
-        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_f32" else "df2_qmm_q4_wk8_f32", "dflash2_native");
-        e.pso_qmm_k17408 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk16" else "df2_qmm_q4_wk16", "dflash2_native");
-        e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k17408);
-        e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
-        e.pso_swiglu_k5120 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk4" else "df2_swiglu_q4_wk4", "dflash2_native");
-        e.pso_qkv_k2048 = shim.makePso(d, lib, if (is_q8_draft) "df2_qkv_q8_wk8" else "df2_qkv_q4_wk8", "dflash2_native");
-        e.pso_qmm_k2048_m16 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8_m16", "dflash2_native") else shim.retain(e.pso_qmm_lm_head_m16);
-        e.pso_qkv_k2048_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qkv_q8_wk8_m16" else "df2_qkv_q4_wk8_m16", "dflash2_native");
-        e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
-        e.pso_qmm_k6144_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk16_m16" else "df2_qmm_q4_wk16_m16", "dflash2_native");
-        e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk4_m16" else "df2_swiglu_q4_wk4_m16", "dflash2_native");
-        e.wk_H = 8;
-        e.swiglu_wk = 4;
-        e.wk_I = 16;
-        e.wk_fc = 16;
-        e.wk_sel = 8;
-    } else if (is_ink2) {
-        e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_q4_wk9", "dflash2_native");
-        e.pso_qmm_lm_head_nsplit = shim.makePso(d, lib, "df2_qmm_nsplit", "dflash2_native");
-        e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_q4_wk9_m16", "dflash2_native");
-        e.pso_qmm_k5120 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk9", "dflash2_native") else shim.retain(e.pso_qmm_lm_head);
-        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk9_f32" else "df2_qmm_q4_wk9_f32", "dflash2_native");
-        e.pso_qmm_k17408 = shim.retain(e.pso_qmm_k5120);
-        e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k5120);
-        e.pso_qmm_k4096 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_q4_wk8", "dflash2_native");
-        e.pso_swiglu_k5120 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk6" else "df2_swiglu_q4_wk6", "dflash2_native");
-        if (is_q8_draft) {
-            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_q8_wk9_m16", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_q8_wk9_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
-            e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k2048_m16);
-            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_q8_wk6_m16", "dflash2_native");
-        }
-        e.wk_H = 9;
-        e.swiglu_wk = 6;
-        e.wk_I = 9;
-        e.wk_fc = 9;
-        e.wk_sel = 9;
-    } else if (is_muse) {
-        e.pso_qmm_lm_head = shim.makePso(d, lib, "df2_qmm_k6656", "dflash2_native");
-        e.pso_qmm_lm_head_m16 = shim.makePso(d, lib, "df2_qmm_k6656_m16", "dflash2_native");
-        e.pso_qmm_k5120 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8", "dflash2_native") else shim.retain(e.pso_qmm_lm_head);
-        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_f32" else "df2_qmm_k6656_f32", "dflash2_native");
-        e.pso_qmm_k2048_m16 = if (is_q8_draft) shim.makePso(d, lib, "df2_qmm_q8_wk8_m16", "dflash2_native") else shim.retain(e.pso_qmm_lm_head_m16);
-        e.pso_qmm_k17408 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_k19968_m16", "dflash2_native");
-        e.pso_qmm_k25600 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_k33280", "dflash2_native");
-        e.pso_qmm_k4096 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_k4096", "dflash2_native");
-        e.pso_swiglu_k5120 = shim.makePso(d, lib, if (is_q8_draft) "df2_swiglu_q8_wk8_m16" else "df2_swiglu_k6656_m16", "dflash2_native");
-        e.pso_qmm_k5120_m16_f32 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_m16_f32" else "df2_qmm_k6656_m16_f32", "dflash2_native");
-        e.pso_qkv_k2048_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qkv_q8_wk8_m16" else "df2_qkv_qmm_k6656_m16", "dflash2_native");
-        e.pso_qmm_o_m16 = shim.makePso(d, lib, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_k4096_m16", "dflash2_native");
-        e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k17408);
-        e.pso_swiglu_k2048_m16 = shim.retain(e.pso_swiglu_k5120);
-        e.wk_H = 8;
-        e.swiglu_wk = 8;
-        e.wk_I = 8;
-        e.wk_fc = 8;
-        e.wk_sel = 8;
     } else {
-        e.pso_qmm_k5120 = shim.makePso(d, lib, "df2_qmm_q4_wk8", "dflash2_native");
-        e.pso_qmm_lm_head = shim.retain(e.pso_qmm_k5120);
-        e.pso_qmm_k5120_f32 = shim.makePso(d, lib, "df2_qmm_q4_wk8_f32", "dflash2_native");
-        e.pso_qmm_k17408 = shim.retain(e.pso_qmm_k5120);
-        e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k5120);
-        e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
-        e.pso_swiglu_k5120 = shim.makePso(d, lib, "df2_swiglu_q4_wk8", "dflash2_native");
-        e.pso_qkv_k2048 = shim.makePso(d, lib, "df2_qkv_q4_wk8", "dflash2_native");
-        if (desc.is_dspine == 0) {
-            e.pso_qmm_k2048_m16 = shim.makePso(d, lib, "df2_qmm_q4_wk8_m16", "dflash2_native");
-            e.pso_qkv_k2048_m16 = shim.makePso(d, lib, "df2_qkv_q4_wk8_m16", "dflash2_native");
-            e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
-            e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k2048_m16);
-            e.pso_swiglu_k2048_m16 = shim.makePso(d, lib, "df2_swiglu_q4_wk8_m16", "dflash2_native");
-            e.pso_qmm_lm_head_m16 = shim.retain(e.pso_qmm_k2048_m16);
+        // Batch-compile all unique profile kernels via GCD instead of serial makePso calls.
+        const Df2Slot = struct { dst: *?*anyopaque, name: ?[*:0]const u8 };
+        var slots: [16]Df2Slot = undefined;
+        var ns: usize = 0;
+        const addSlot = struct {
+            fn f(arr: *[16]Df2Slot, n: *usize, dst: *?*anyopaque, name: ?[*:0]const u8) void {
+                arr[n.*] = .{ .dst = dst, .name = name };
+                n.* += 1;
+            }
+        }.f;
+        if (is_q4) {
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head, "df2_qmm_q4_wk8");
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head_nsplit, "df2_qmm_nsplit");
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head_m16, "df2_qmm_q4_wk8_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_q4_wk8");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120_f32, if (is_q8_draft) "df2_qmm_q8_wk8_f32" else "df2_qmm_q4_wk8_f32");
+            addSlot(&slots, &ns, &e.pso_qmm_k17408, if (is_q8_draft) "df2_qmm_q8_wk16" else "df2_qmm_q4_wk16");
+            addSlot(&slots, &ns, &e.pso_swiglu_k5120, if (is_q8_draft) "df2_swiglu_q8_wk4" else "df2_swiglu_q4_wk4");
+            addSlot(&slots, &ns, &e.pso_qkv_k2048, if (is_q8_draft) "df2_qkv_q8_wk8" else "df2_qkv_q4_wk8");
+            addSlot(&slots, &ns, &e.pso_qmm_k2048_m16, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_q4_wk8_m16");
+            addSlot(&slots, &ns, &e.pso_qkv_k2048_m16, if (is_q8_draft) "df2_qkv_q8_wk8_m16" else "df2_qkv_q4_wk8_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_k6144_m16, if (is_q8_draft) "df2_qmm_q8_wk16_m16" else "df2_qmm_q4_wk16_m16");
+            addSlot(&slots, &ns, &e.pso_swiglu_k2048_m16, if (is_q8_draft) "df2_swiglu_q8_wk4_m16" else "df2_swiglu_q4_wk4_m16");
+            e.wk_H = 8;
+            e.swiglu_wk = 4;
+            e.wk_I = 16;
+            e.wk_fc = 16;
+            e.wk_sel = 8;
+        } else if (is_ink2) {
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head, "df2_qmm_q4_wk9");
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head_nsplit, "df2_qmm_nsplit");
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head_m16, "df2_qmm_q4_wk9_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120, if (is_q8_draft) "df2_qmm_q8_wk9" else "df2_qmm_q4_wk9");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120_f32, if (is_q8_draft) "df2_qmm_q8_wk9_f32" else "df2_qmm_q4_wk9_f32");
+            addSlot(&slots, &ns, &e.pso_qmm_k4096, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_q4_wk8");
+            addSlot(&slots, &ns, &e.pso_swiglu_k5120, if (is_q8_draft) "df2_swiglu_q8_wk6" else "df2_swiglu_q4_wk6");
+            if (is_q8_draft) {
+                addSlot(&slots, &ns, &e.pso_qmm_k2048_m16, "df2_qmm_q8_wk9_m16");
+                addSlot(&slots, &ns, &e.pso_qkv_k2048_m16, "df2_qkv_q8_wk9_m16");
+                addSlot(&slots, &ns, &e.pso_swiglu_k2048_m16, "df2_swiglu_q8_wk6_m16");
+            }
+            e.wk_H = 9;
+            e.swiglu_wk = 6;
+            e.wk_I = 9;
+            e.wk_fc = 9;
+            e.wk_sel = 9;
+        } else if (is_muse) {
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head, "df2_qmm_k6656");
+            addSlot(&slots, &ns, &e.pso_qmm_lm_head_m16, "df2_qmm_k6656_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_k6656");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120_f32, if (is_q8_draft) "df2_qmm_q8_wk8_f32" else "df2_qmm_k6656_f32");
+            addSlot(&slots, &ns, &e.pso_qmm_k2048_m16, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_k6656_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_k17408, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_k19968_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_k25600, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_k33280");
+            addSlot(&slots, &ns, &e.pso_qmm_k4096, if (is_q8_draft) "df2_qmm_q8_wk8" else "df2_qmm_k4096");
+            addSlot(&slots, &ns, &e.pso_swiglu_k5120, if (is_q8_draft) "df2_swiglu_q8_wk8_m16" else "df2_swiglu_k6656_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120_m16_f32, if (is_q8_draft) "df2_qmm_q8_wk8_m16_f32" else "df2_qmm_k6656_m16_f32");
+            addSlot(&slots, &ns, &e.pso_qkv_k2048_m16, if (is_q8_draft) "df2_qkv_q8_wk8_m16" else "df2_qkv_qmm_k6656_m16");
+            addSlot(&slots, &ns, &e.pso_qmm_o_m16, if (is_q8_draft) "df2_qmm_q8_wk8_m16" else "df2_qmm_k4096_m16");
+            e.wk_H = 8;
+            e.swiglu_wk = 8;
+            e.wk_I = 8;
+            e.wk_fc = 8;
+            e.wk_sel = 8;
+        } else {
+            addSlot(&slots, &ns, &e.pso_qmm_k5120, "df2_qmm_q4_wk8");
+            addSlot(&slots, &ns, &e.pso_qmm_k5120_f32, "df2_qmm_q4_wk8_f32");
+            addSlot(&slots, &ns, &e.pso_swiglu_k5120, "df2_swiglu_q4_wk8");
+            addSlot(&slots, &ns, &e.pso_qkv_k2048, "df2_qkv_q4_wk8");
+            if (desc.is_dspine == 0) {
+                addSlot(&slots, &ns, &e.pso_qmm_k2048_m16, "df2_qmm_q4_wk8_m16");
+                addSlot(&slots, &ns, &e.pso_qkv_k2048_m16, "df2_qkv_q4_wk8_m16");
+                addSlot(&slots, &ns, &e.pso_swiglu_k2048_m16, "df2_swiglu_q4_wk8_m16");
+            }
+            e.wk_H = 8;
+            e.swiglu_wk = 8;
+            e.wk_I = 8;
+            e.wk_fc = 8;
+            e.wk_sel = 8;
         }
-        e.wk_H = 8;
-        e.swiglu_wk = 8;
-        e.wk_I = 8;
-        e.wk_fc = 8;
-        e.wk_sel = 8;
+        var uniq_names: [16][*:0]const u8 = undefined;
+        var slot_map: [16]usize = undefined;
+        var n_uniq: usize = 0;
+        for (0..ns) |i| {
+            const nm = slots[i].name.?;
+            const nm_s = std.mem.span(nm);
+            var found: ?usize = null;
+            for (0..n_uniq) |u| {
+                if (std.mem.eql(u8, std.mem.span(uniq_names[u]), nm_s)) {
+                    found = u;
+                    break;
+                }
+            }
+            if (found) |u| {
+                slot_map[i] = u;
+            } else {
+                uniq_names[n_uniq] = nm;
+                slot_map[i] = n_uniq;
+                n_uniq += 1;
+            }
+        }
+        var uniq_psos: [16]?*anyopaque = .{null} ** 16;
+        mtl.dmlx_mtl_make_psos_batch(d, lib, &uniq_names, &uniq_psos, @intCast(n_uniq), "dflash2_native");
+        var first_used: [16]bool = .{false} ** 16;
+        for (0..ns) |i| {
+            const u = slot_map[i];
+            slots[i].dst.* = if (!first_used[u]) uniq_psos[u] else shim.retain(uniq_psos[u]);
+            first_used[u] = true;
+        }
+        // Populate shared aliases per profile.
+        if (is_q4) {
+            e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k17408);
+            e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
+            e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
+        } else if (is_ink2) {
+            e.pso_qmm_k17408 = shim.retain(e.pso_qmm_k5120);
+            e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k5120);
+            if (is_q8_draft) {
+                e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
+                e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k2048_m16);
+            }
+        } else if (is_muse) {
+            e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k17408);
+            e.pso_swiglu_k2048_m16 = shim.retain(e.pso_swiglu_k5120);
+        } else {
+            e.pso_qmm_lm_head = shim.retain(e.pso_qmm_k5120);
+            e.pso_qmm_k17408 = shim.retain(e.pso_qmm_k5120);
+            e.pso_qmm_k25600 = shim.retain(e.pso_qmm_k5120);
+            e.pso_qmm_k4096 = shim.retain(e.pso_qmm_k5120);
+            if (desc.is_dspine == 0) {
+                e.pso_qmm_o_m16 = shim.retain(e.pso_qmm_k2048_m16);
+                e.pso_qmm_k6144_m16 = shim.retain(e.pso_qmm_k2048_m16);
+                e.pso_qmm_lm_head_m16 = shim.retain(e.pso_qmm_k2048_m16);
+            }
+        }
     }
 
     const common_psos = [_]vc.PsoSpec{
@@ -1140,7 +1191,12 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
         return null;
     }
 
-    e.prefill_gemm = prefill_gemm_mod.dmlx_prefill_gemm_create_with_device(d, e.queue);
+    // Share the runtime's cached DmlxPrefillGemm when available to avoid recompiling
+    // metal_prefill_gemm + Metal 4.0 MPP shaders a second time during model startup.
+    e.prefill_gemm = if (desc.runtime) |r|
+        prefill_gemm_mod.dmlx_prefill_gemm_create(@ptrCast(r))
+    else
+        prefill_gemm_mod.dmlx_prefill_gemm_create_with_device(d, e.queue);
     if (is_generic_q4 and e.prefill_gemm == null) {
         shared_lm.deinit();
         dflash2_native_destroy(@ptrCast(e));
@@ -1547,6 +1603,30 @@ fn encodeGatherEmbed(e: *DFlash2Impl, enc: *anyopaque, ec: *shim.EncoderCache, b
     }
 }
 
+fn prepareTapGather(
+    e: *DFlash2Impl,
+    tap_bf16: *const anyopaque,
+    tap_rows_total: i32,
+    paths: []const i32,
+) ?vc.BufSlice {
+    for (paths) |r| {
+        if (r < 0 or r >= tap_rows_total) return null;
+    }
+    const row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
+    const tap_gpu = if (e.pso_gather_tap_rows != null)
+        wrapTapNoCopy(e, tap_bf16, @as(usize, @intCast(tap_rows_total)) * row_bytes)
+    else
+        vc.BufSlice{};
+    if (tap_gpu.buf == null) {
+        const dst = vc.bufBytes(e.buf_tap_gather);
+        const src: [*]const u8 = @ptrCast(tap_bf16);
+        for (paths, 0..) |r, i| {
+            @memcpy(dst[i * row_bytes ..][0..row_bytes], src[@as(usize, @intCast(r)) * row_bytes ..][0..row_bytes]);
+        }
+    }
+    return tap_gpu;
+}
+
 pub export fn dflash2_native_observe_decode(
     eng_raw: ?*DFlash2NativeEngine,
     tap_bf16_opt: ?*const anyopaque,
@@ -1567,24 +1647,7 @@ pub export fn dflash2_native_observe_decode(
     e.waitPendingObserve();
     refreshRingCache(e, rings);
 
-    const ku: usize = @intCast(k);
-    for (0..ku) |i| {
-        const r = accepted_path[i];
-        if (r < 0 or r >= tap_rows_total) return -2;
-    }
-    const row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
-    const tap_gpu = if (e.pso_gather_tap_rows != null)
-        wrapTapNoCopy(e, tap_bf16, @as(usize, @intCast(tap_rows_total)) * row_bytes)
-    else
-        vc.BufSlice{};
-    if (tap_gpu.buf == null) {
-        const dst = vc.bufBytes(e.buf_tap_gather);
-        const src: [*]const u8 = @ptrCast(tap_bf16);
-        for (0..ku) |i| {
-            const r: usize = @intCast(accepted_path[i]);
-            @memcpy(dst[i * row_bytes ..][0..row_bytes], src[r * row_bytes ..][0..row_bytes]);
-        }
-    }
+    const tap_gpu = prepareTapGather(e, tap_bf16, tap_rows_total, accepted_path[0..@intCast(k)]) orelse return -2;
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -2;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
@@ -1627,7 +1690,6 @@ pub export fn dflash2_native_observe_decode_batch(
 
     var ring_k: [DF2_RING_CACHE_SLOTS][DF2_MAX_LAYERS]vc.BufSlice = undefined;
     var ring_v: [DF2_RING_CACHE_SLOTS][DF2_MAX_LAYERS]vc.BufSlice = undefined;
-    const row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
     var flat_paths: [DF2_MAX_OBS_ROWS]i32 = undefined;
     const nl: usize = @intCast(e.num_layers);
 
@@ -1639,26 +1701,10 @@ pub export fn dflash2_native_observe_decode_batch(
         }
         const sku: usize = @intCast(slots[b].k);
         const ro: usize = @intCast(row_off[b]);
-        for (0..sku) |i| {
-            const r = slots[b].accepted_path[i];
-            if (r < 0 or r >= tap_rows_total) return -2;
-            flat_paths[ro + i] = r;
-        }
+        @memcpy(flat_paths[ro .. ro + sku], slots[b].accepted_path[0..sku]);
     }
 
-    const tap_gpu = if (e.pso_gather_tap_rows != null)
-        wrapTapNoCopy(e, tap_bf16, @as(usize, @intCast(tap_rows_total)) * row_bytes)
-    else
-        vc.BufSlice{};
-    const ktot_u: usize = @intCast(k_tot);
-    if (tap_gpu.buf == null) {
-        const dst = vc.bufBytes(e.buf_tap_gather);
-        const src: [*]const u8 = @ptrCast(tap_bf16);
-        for (0..ktot_u) |i| {
-            const r: usize = @intCast(flat_paths[i]);
-            @memcpy(dst[i * row_bytes ..][0..row_bytes], src[r * row_bytes ..][0..row_bytes]);
-        }
-    }
+    const tap_gpu = prepareTapGather(e, tap_bf16, tap_rows_total, flat_paths[0..@intCast(k_tot)]) orelse return -2;
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -2;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
@@ -1836,24 +1882,7 @@ fn draftFrontImpl(
 
     var tap_gpu = vc.BufSlice{};
     if (has_obs) {
-        const oku: usize = @intCast(obs_k);
-        for (0..oku) |i| {
-            const r = obs_accepted_path.?[i];
-            if (r < 0 or r >= obs_tap_rows_total) return -2;
-        }
-        const obs_row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
-        tap_gpu = if (e.pso_gather_tap_rows != null)
-            wrapTapNoCopy(e, obs_tap_bf16, @as(usize, @intCast(obs_tap_rows_total)) * obs_row_bytes)
-        else
-            vc.BufSlice{};
-        if (tap_gpu.buf == null) {
-            const dst = vc.bufBytes(e.buf_tap_gather);
-            const src: [*]const u8 = @ptrCast(obs_tap_bf16.?);
-            for (0..oku) |i| {
-                const r: usize = @intCast(obs_accepted_path.?[i]);
-                @memcpy(dst[i * obs_row_bytes ..][0..obs_row_bytes], src[r * obs_row_bytes ..][0..obs_row_bytes]);
-            }
-        }
+        tap_gpu = prepareTapGather(e, obs_tap_bf16.?, obs_tap_rows_total, obs_accepted_path.?[0..@intCast(obs_k)]) orelse return -2;
     }
 
     const gpu_embed = canGpuGatherEmbed(e);
@@ -1865,7 +1894,7 @@ fn draftFrontImpl(
         }
     }
 
-    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -2;
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
     defer shim.release(&cb);
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -3;
     var enc_ended = false;
@@ -2242,7 +2271,7 @@ fn draftFrontChunk(
         }
     }
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -2;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -3;
     defer mtl.dmlx_mtl_release(enc);
@@ -2256,7 +2285,11 @@ fn draftFrontChunk(
         mtl.dmlx_mtl_enc_barrier(enc);
     }
 
+    const use_batch_f16: i32 = if ((e.is_generic_q4 or (e.draft_bits == 4 and e.H >= df2U4MinH())) and
+        e.prefill_gemm != null and (e.H & 127) == 0 and e.pso_conv_finish_add_rmsnorm != null) 1 else 0;
     const conv_params = [5]u32{ @intCast(L), @intCast(e.H), @intCast(e.conv_ks), @intCast(e.conv_gs), @intCast(e.conv_g) };
+    const conv_prep_p = [5]u32{ @intCast(L), @intCast(e.H), @intCast(e.conv_ks), @intCast(e.conv_gs), @as(u32, @intCast(e.conv_g)) | (if (use_batch_f16 != 0) ((@as(u32, 1) << 16) | (@as(u32, 1) << 17)) else 0) };
+    const cn_p = [7]u32{ @intCast(L), @intCast(e.H), @intCast(e.conv_ks), @intCast(e.conv_gs), @intCast(e.conv_g), vc.f32Bits(e.rms_eps), if (use_batch_f16 != 0) (@as(u32, 1) << 16) else 0 };
     const sdpa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(e.hd)));
     const q_dim = e.nh * e.hd;
     const dyn_dim = 2 * e.conv_ks * e.conv_g;
@@ -2283,48 +2316,55 @@ fn draftFrontChunk(
 
     const ce = vc.CmdEncoder.init(enc, &ec);
     const h_tgs: u32 = @intCast(@divTrunc(e.H + 255, 256));
+    const single_gemm = (use_batch_f16 != 0 or e.is_generic_q4);
     for (0..nl) |l| {
         const wl = &e.layers[l];
         if (l == 0 or e.pso_conv_finish_add_rmsnorm == null) {
-            encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_h, wl.input_ln, e.buf_xn, @intCast(e.H), e.rms_eps, 0, @intCast(M_all));
+            encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_h, wl.input_ln, e.buf_xn, @intCast(e.H), e.rms_eps, if (use_batch_f16 != 0) (@as(u32, 1) << 16) else 0, @intCast(M_all));
             ce.barrier();
         }
 
-        var b0: usize = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-            encQmmM16Cached(e, enc, &ec, e.pso_qmm_k2048_m16, e.buf_xn, b0 * stride_h, &wl.attn_conv.kernel_proj, e.buf_dyn, b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e.wk_H);
+        if (single_gemm) {
+            encQmmM16CachedF(e, enc, &ec, e.pso_qmm_k2048_m16, e.buf_xn, 0, &wl.attn_conv.kernel_proj, e.buf_dyn, 0, M_all, dyn_dim, dyn_dim, 0, 0, e.wk_H, use_batch_f16);
+        } else {
+            var b0: usize = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
+                encQmmM16Cached(e, enc, &ec, e.pso_qmm_k2048_m16, e.buf_xn, b0 * stride_h, &wl.attn_conv.kernel_proj, e.buf_dyn, b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e.wk_H);
+            }
         }
         ce.barrier();
 
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-            ce.runTg(e.pso_conv_prepare, .{ vc.bo(e.buf_xn, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.attn_conv.base_kernel, vc.bo(e.buf_prep, b0 * stride_h), conv_params }, .{ h_tgs, @intCast(L), b_cnt }, .{ 256, 1, 1 });
-        }
-        ce.barrier();
+        ce.runTgB(e.pso_conv_prepare, .{ e.buf_xn, e.buf_dyn, wl.attn_conv.base_kernel, e.buf_prep, conv_prep_p }, .{ h_tgs, @intCast(L), @intCast(B) }, .{ 256, 1, 1 });
 
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-            encDf2Qkv(e, ce, wl, e.buf_prep, b0 * stride_h, b0 * stride_q, b0 * stride_kv, b_cnt * L, true, 0, false);
-        }
-        ce.barrier();
-
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-            const qkp = [7]u32{ @intCast(e.nh), @intCast(e.nkv), @intCast(L), @bitCast(slots[b0].q_off), if (b_cnt == 2) @bitCast(slots[b0 + 1].q_off) else 0, vc.f32Bits(e.rms_eps), vc.f32Bits(e.rope_theta) };
-            ce.runTg(e.pso_qk_norm_rope_fused, .{ vc.bo(e.buf_q, b0 * stride_q), vc.bo(e.buf_pk, b0 * stride_kv), wl.q_norm, wl.k_norm, qkp }, .{ @intCast(e.nh + e.nkv), @intCast(L), b_cnt }, .{ @intCast(e.hd), 1, 1 });
+        if (single_gemm) {
+            encDf2Qkv(e, ce, wl, e.buf_prep, 0, 0, 0, M_all, true, use_batch_f16, true);
+        } else {
+            var b0: usize = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
+                encDf2Qkv(e, ce, wl, e.buf_prep, b0 * stride_h, b0 * stride_q, b0 * stride_kv, b_cnt * L, true, 0, false);
+            }
         }
         ce.barrier();
 
         {
+            var b0: usize = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
+                const qkp = [7]u32{ @intCast(e.nh), @intCast(e.nkv), @intCast(L), @bitCast(slots[b0].q_off), if (b_cnt == 2) @bitCast(slots[b0 + 1].q_off) else 0, vc.f32Bits(e.rms_eps), vc.f32Bits(e.rope_theta) };
+                ce.runTg(e.pso_qk_norm_rope_fused, .{ vc.bo(e.buf_q, b0 * stride_q), vc.bo(e.buf_pk, b0 * stride_kv), wl.q_norm, wl.k_norm, qkp }, .{ @intCast(e.nh + e.nkv), @intCast(L), b_cnt }, .{ @intCast(e.hd), 1, 1 });
+            }
+        }
+        ce.barrier();
+
+        {
+            const sdpa_mode: u32 = if (use_batch_f16 != 0) 2 else 0;
             var any_single = false;
             for (0..bu) |b| {
                 if (n_splits[b] != 1) continue;
                 any_single = true;
-                encDf2RingSdpaPartial(e, ce, b * stride_q, ring_k[b][l], ring_v[b][l], b * stride_kv, 0, 0, L, slots[b].ctx_len, slots[b].capacity, 1, sdpa_scale, 0);
+                encDf2RingSdpaPartial(e, ce, b * stride_q, ring_k[b][l], ring_v[b][l], b * stride_kv, 0, 0, L, slots[b].ctx_len, slots[b].capacity, 1, sdpa_scale, sdpa_mode);
             }
             if (any_single) ce.barrier();
 
@@ -2333,86 +2373,75 @@ fn draftFrontChunk(
                 const m_cnt: usize = if (multi_cnt - mi >= 2) 2 else 1;
                 for (0..m_cnt) |j| {
                     const b = multi_split_slots[mi + j];
-                    encDf2RingSdpaPartial(e, ce, b * stride_q, ring_k[b][l], ring_v[b][l], b * stride_kv, if (j == 0) 0 else off_po_b, if (j == 0) 0 else off_pm_b, L, slots[b].ctx_len, slots[b].capacity, n_splits[b], sdpa_scale, 0);
+                    encDf2RingSdpaPartial(e, ce, b * stride_q, ring_k[b][l], ring_v[b][l], b * stride_kv, if (j == 0) 0 else off_po_b, if (j == 0) 0 else off_pm_b, L, slots[b].ctx_len, slots[b].capacity, n_splits[b], sdpa_scale, sdpa_mode);
                 }
                 ce.barrier();
                 for (0..m_cnt) |j| {
                     const b = multi_split_slots[mi + j];
-                    encDf2RingSdpaReduce(e, ce, if (j == 0) 0 else off_po_b, if (j == 0) 0 else off_pm_b, b * stride_q, n_splits[b], @intCast(L), false);
+                    encDf2RingSdpaReduce(e, ce, if (j == 0) 0 else off_po_b, if (j == 0) 0 else off_pm_b, b * stride_q, n_splits[b], @intCast(L), use_batch_f16 != 0);
                 }
                 ce.barrier();
             }
         }
 
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-            encQmmM16Cached(e, enc, &ec, e.pso_qmm_o_m16, e.buf_attn_out, b0 * stride_q, &wl.o_proj, e.buf_branch, b0 * stride_h, b_cnt * L, e.H, e.H, 0, 0, e.wk_H);
+        if (single_gemm) {
+            encQmmM16CachedF(e, enc, &ec, e.pso_qmm_o_m16, e.buf_attn_out, 0, &wl.o_proj, e.buf_branch, 0, M_all, e.H, e.H, 0, 0, e.wk_H, use_batch_f16);
+        } else {
+            var b0: usize = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
+                encQmmM16Cached(e, enc, &ec, e.pso_qmm_o_m16, e.buf_attn_out, b0 * stride_q, &wl.o_proj, e.buf_branch, b0 * stride_h, b_cnt * L, e.H, e.H, 0, 0, e.wk_H);
+            }
         }
         ce.barrier();
 
         if (e.pso_conv_finish_add_rmsnorm != null) {
-            const cn_p = [7]u32{ @intCast(L), @intCast(e.H), @intCast(e.conv_ks), @intCast(e.conv_gs), @intCast(e.conv_g), vc.f32Bits(e.rms_eps), 0 };
-            b0 = 0;
-            while (b0 < bu) : (b0 += 2) {
-                const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-                ce.runTg(e.pso_conv_finish_add_rmsnorm, .{ vc.bo(e.buf_branch, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.attn_conv.base_kernel, vc.bo(e.buf_h, b0 * stride_h), wl.post_attn_ln, vc.bo(e.buf_xn, b0 * stride_h), cn_p }, .{ 1, @intCast(L), b_cnt }, .{ 1024, 1, 1 });
-            }
-            ce.barrier();
+            ce.runTgB(e.pso_conv_finish_add_rmsnorm, .{ e.buf_branch, e.buf_dyn, wl.attn_conv.base_kernel, e.buf_h, wl.post_attn_ln, e.buf_xn, cn_p }, .{ 1, @intCast(L), @intCast(B) }, .{ 1024, 1, 1 });
         } else {
-            b0 = 0;
-            while (b0 < bu) : (b0 += 2) {
-                const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-                ce.runTg(e.pso_conv_finish_add, .{ vc.bo(e.buf_branch, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.attn_conv.base_kernel, vc.bo(e.buf_h, b0 * stride_h), conv_params }, .{ h_tgs, @intCast(L), b_cnt }, .{ 256, 1, 1 });
-            }
-            ce.barrier();
+            ce.runTgB(e.pso_conv_finish_add, .{ e.buf_branch, e.buf_dyn, wl.attn_conv.base_kernel, e.buf_h, conv_params }, .{ h_tgs, @intCast(L), @intCast(B) }, .{ 256, 1, 1 });
             encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_h, wl.post_attn_ln, e.buf_xn, @intCast(e.H), e.rms_eps, 0, @intCast(M_all));
             ce.barrier();
         }
 
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-            encQmmM16Cached(e, enc, &ec, e.pso_qmm_k2048_m16, e.buf_xn, b0 * stride_h, &wl.mlp_conv.kernel_proj, e.buf_dyn, b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e.wk_H);
+        if (single_gemm) {
+            encQmmM16CachedF(e, enc, &ec, e.pso_qmm_k2048_m16, e.buf_xn, 0, &wl.mlp_conv.kernel_proj, e.buf_dyn, 0, M_all, dyn_dim, dyn_dim, 0, 0, e.wk_H, use_batch_f16);
+        } else {
+            var b0: usize = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
+                encQmmM16Cached(e, enc, &ec, e.pso_qmm_k2048_m16, e.buf_xn, b0 * stride_h, &wl.mlp_conv.kernel_proj, e.buf_dyn, b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e.wk_H);
+            }
         }
         ce.barrier();
 
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-            ce.runTg(e.pso_conv_prepare, .{ vc.bo(e.buf_xn, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.mlp_conv.base_kernel, vc.bo(e.buf_prep, b0 * stride_h), conv_params }, .{ h_tgs, @intCast(L), b_cnt }, .{ 256, 1, 1 });
+        ce.runTgB(e.pso_conv_prepare, .{ e.buf_xn, e.buf_dyn, wl.mlp_conv.base_kernel, e.buf_prep, conv_prep_p }, .{ h_tgs, @intCast(L), @intCast(B) }, .{ 256, 1, 1 });
+
+        if (single_gemm) {
+            encDf2Swiglu(e, ce, wl, e.buf_prep, 0, 0, M_all, true, use_batch_f16, true);
+        } else {
+            var b0: usize = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
+                encDf2Swiglu(e, ce, wl, e.buf_prep, b0 * stride_h, b0 * stride_mlp, b_cnt * L, true, 0, e.is_generic_q4);
+            }
         }
         ce.barrier();
 
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-            encDf2Swiglu(e, ce, wl, e.buf_prep, b0 * stride_h, b0 * stride_mlp, b_cnt * L, true, 0, e.is_generic_q4);
-        }
-        ce.barrier();
-
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
-            encQmmM16Cached(e, enc, &ec, e.pso_qmm_k6144_m16, e.buf_mlp_mid, b0 * stride_mlp, &wl.down_proj, e.buf_branch, b0 * stride_h, b_cnt * L, e.H, e.H, 0, 0, e.wk_I);
+        if (single_gemm) {
+            encQmmM16CachedF(e, enc, &ec, e.pso_qmm_k6144_m16, e.buf_mlp_mid, 0, &wl.down_proj, e.buf_branch, 0, M_all, e.H, e.H, 0, 0, e.wk_I, use_batch_f16);
+        } else {
+            var b0: usize = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: i32 = if (bu - b0 >= 2) 2 else 1;
+                encQmmM16Cached(e, enc, &ec, e.pso_qmm_k6144_m16, e.buf_mlp_mid, b0 * stride_mlp, &wl.down_proj, e.buf_branch, b0 * stride_h, b_cnt * L, e.H, e.H, 0, 0, e.wk_I);
+            }
         }
         ce.barrier();
 
         if (e.pso_conv_finish_add_rmsnorm != null and l + 1 < nl) {
-            const cn_p = [7]u32{ @intCast(L), @intCast(e.H), @intCast(e.conv_ks), @intCast(e.conv_gs), @intCast(e.conv_g), vc.f32Bits(e.rms_eps), 0 };
-            b0 = 0;
-            while (b0 < bu) : (b0 += 2) {
-                const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-                ce.runTg(e.pso_conv_finish_add_rmsnorm, .{ vc.bo(e.buf_branch, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.mlp_conv.base_kernel, vc.bo(e.buf_h, b0 * stride_h), e.layers[l + 1].input_ln, vc.bo(e.buf_xn, b0 * stride_h), cn_p }, .{ 1, @intCast(L), b_cnt }, .{ 1024, 1, 1 });
-            }
-            ce.barrier();
+            ce.runTgB(e.pso_conv_finish_add_rmsnorm, .{ e.buf_branch, e.buf_dyn, wl.mlp_conv.base_kernel, e.buf_h, e.layers[l + 1].input_ln, e.buf_xn, cn_p }, .{ 1, @intCast(L), @intCast(B) }, .{ 1024, 1, 1 });
         } else {
-            b0 = 0;
-            while (b0 < bu) : (b0 += 2) {
-                const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-                ce.runTg(e.pso_conv_finish_add, .{ vc.bo(e.buf_branch, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.mlp_conv.base_kernel, vc.bo(e.buf_h, b0 * stride_h), conv_params }, .{ h_tgs, @intCast(L), b_cnt }, .{ 256, 1, 1 });
-            }
-            ce.barrier();
+            ce.runTgB(e.pso_conv_finish_add, .{ e.buf_branch, e.buf_dyn, wl.mlp_conv.base_kernel, e.buf_h, conv_params }, .{ h_tgs, @intCast(L), @intCast(B) }, .{ 256, 1, 1 });
         }
     }
 
@@ -2420,31 +2449,29 @@ fn draftFrontChunk(
 
     for (0..bu) |b| {
         const dst_off = b * @as(usize, @intCast(P_eff)) * @as(usize, @intCast(e.H)) * 2;
-        encRmsNormOff(enc, &ec, e.pso_rmsnorm, e.buf_h, b * stride_h, e.final_norm, e.buf_xn, dst_off, @intCast(e.H), e.rms_eps, 1, @intCast(P_eff));
+        encRmsNormOff(enc, &ec, e.pso_rmsnorm, e.buf_h, b * stride_h, e.final_norm, e.buf_xn, dst_off, @intCast(e.H), e.rms_eps, 1 | (if (use_batch_f16 != 0) (@as(u32, 1) << 16) else 0), @intCast(P_eff));
     }
     mtl.dmlx_mtl_enc_barrier(enc);
 
     const total_p_rows = B * P_eff;
-    var r0: i32 = 0;
-    while (r0 < total_p_rows) : (r0 += 8) {
-        const m_cur: i32 = @min(total_p_rows - r0, 8);
-        const r0u: usize = @intCast(r0);
-        const xn_off = r0u * @as(usize, @intCast(e.H)) * 2;
-        const hp_off = r0u * @as(usize, @intCast(e.sel_rank)) * 4;
-        if (e.is_generic_q4) {
-            encGenericQ4(e, enc, &ec, e.buf_xn, xn_off, &e.selector_hp, e.buf_hp, hp_off, m_cur, e.sel_rank, e.sel_rank, 0, 0, 0, 1);
-        } else {
-            encQmmBn32(enc, &ec, e.pso_qmm_k5120_f32, e.buf_xn, xn_off, &e.selector_hp, e.buf_hp, hp_off, m_cur, e.sel_rank, e.sel_rank, 0, 0, e.wk_sel);
+    if (single_gemm) {
+        encQmmM16CachedF(e, enc, &ec, e.pso_qmm_k5120_m16_f32, e.buf_xn, 0, &e.selector_hp, e.buf_hp, 0, total_p_rows, e.sel_rank, e.sel_rank, 0, 0, e.wk_sel, use_batch_f16);
+    } else {
+        var r0: i32 = 0;
+        while (r0 < total_p_rows) : (r0 += 8) {
+            const m_cur: i32 = @min(total_p_rows - r0, 8);
+            const r0u: usize = @intCast(r0);
+            encQmmBn32(enc, &ec, e.pso_qmm_k5120_f32, e.buf_xn, r0u * @as(usize, @intCast(e.H)) * 2, &e.selector_hp, e.buf_hp, r0u * @as(usize, @intCast(e.sel_rank)) * 4, m_cur, e.sel_rank, e.sel_rank, 0, 0, e.wk_sel);
         }
     }
 
-    r0 = 0;
+    var r0: i32 = 0;
     while (r0 < total_p_rows) : (r0 += 16) {
         const m_cur: i32 = @min(total_p_rows - r0, 16);
         const r0u: usize = @intCast(r0);
         const xn_off = r0u * @as(usize, @intCast(e.H)) * 2;
         const cand_off = r0u * @as(usize, @intCast(e.sel_topk)) * 4;
-        const lm = encodeDf2LmSplit(e, enc, &ec, xn_off, m_cur, vocab_split, m_cur > 8, 0, false);
+        const lm = encodeDf2LmSplit(e, enc, &ec, xn_off, m_cur, vocab_split, m_cur > 8, use_batch_f16, false);
         mtl.dmlx_mtl_enc_barrier(enc);
 
         const tp = [6]u32{ @intCast(lm.v_cur), @intCast(e.sel_topk), @intCast(lm.v_split), @intCast(lm.v_gap), vc.f32Bits(e.softcap), @intCast(e.softcap_after) };

@@ -33,15 +33,12 @@ static inline void dmlx_dequant_q4_word_to_half(uint word, half2 sc2, half2 bi2,
 }
 
 // Direct register-to-device store for 4x4 8x8 MMA accumulators (eliminates 32 barriers/SG).
-template <bool IS_GATHER>
 static inline void dmlx_mma_store_32x32(
     thread simdgroup_matrix<float, 8, 8> acc[4][4],
     device void *Y_raw,
     uint out_is_f32,
     uint m0, uint n0, uint sg_m, uint sg_n,
     uint M, uint N, uint y_stride,
-    const device uint *sorted_dst_rows,
-    uint row_start,
     uint lane)
 {
     const uint fm = dmlx_mma_fm(lane);
@@ -50,11 +47,9 @@ static inline void dmlx_mma_store_32x32(
     device bfloat *Yb = (device bfloat *)Y_raw;
     #pragma unroll
     for (uint i = 0; i < 4; ++i) {
-        const uint lr = sg_m + i * 8u + fm;
-        const uint r = m0 + lr;
-        if (IS_GATHER ? (lr < M) : (r < M)) {
-            const uint dst_r = IS_GATHER ? sorted_dst_rows[row_start + lr] : r;
-            const ulong row_base = (ulong)dst_r * y_stride;
+        const uint r = m0 + sg_m + i * 8u + fm;
+        if (r < M) {
+            const ulong row_base = (ulong)r * y_stride;
             #pragma unroll
             for (uint j = 0; j < 4; ++j) {
                 const uint c = n0 + sg_n + j * 8u + fn;
@@ -72,375 +67,162 @@ static inline void dmlx_mma_store_32x32(
     }
 }
 
-// Y[M, N] = X[M, K] @ dequant(W_q4[N, K/8], S[N, K/64], B[N, K/64])^T
-// Threadgroup: 128 threads (4 simdgroups). Grid: (ceil(N/64), ceil(M/64), 1).
 template <typename InT, typename InVec4>
-static inline void dmlx_prefill_qmm_q4_g64_impl(
+static inline void dmlx_stage_mat_64x32_half(
+    const device InT *src, uint rows, uint K, uint row0, uint k0, uint row, uint col_base,
+    threadgroup half *dst, uint stride
+) {
+    const uint gr = row0 + row;
+    threadgroup half *d = dst + row * stride + col_base;
+    if (gr < rows && ((K & 3u) == 0u) && (k0 + col_base + 16u) <= K) {
+        const device InVec4 *s4 = (const device InVec4 *)(src + (ulong)gr * K + k0 + col_base);
+        #pragma unroll
+        for (uint v = 0; v < 4; ++v) {
+            const InVec4 tmp = s4[v];
+            *((threadgroup half4 *)(d + v * 4u)) = half4(half(tmp[0]), half(tmp[1]), half(tmp[2]), half(tmp[3]));
+        }
+    } else {
+        #pragma unroll
+        for (uint c = 0; c < 16u; ++c) {
+            const uint gk = k0 + col_base + c;
+            d[c] = (gr < rows && gk < K) ? half(src[(ulong)gr * K + gk]) : half(0.0h);
+        }
+    }
+}
+
+static inline void dmlx_stage_q4_64x32_half(
+    const device uint *W, const device bfloat *S, const device bfloat *B,
+    uint N, uint k_words_in, uint k_words, uint k_groups, uint n0, uint k0, uint row, uint word_off,
+    threadgroup half *dst
+) {
+    const uint gn = n0 + row;
+    threadgroup half *b_dst = dst + row * DMLX_B_STRIDE + word_off * 8u;
+    if (gn < N) {
+        const uint g = k0 >> 6;
+        const half2 sc2 = half2(half(S[(ulong)gn * k_groups + g]));
+        const half2 bi2 = half2(half(B[(ulong)gn * k_groups + g]));
+        const uint w_base = (k0 >> 3) + word_off;
+        const uint2 w2 = (w_base + 1u < k_words_in)
+            ? *((const device uint2 *)(W + (ulong)gn * k_words + w_base))
+            : uint2((w_base < k_words_in) ? W[(ulong)gn * k_words + w_base] : 0u, 0u);
+        dmlx_dequant_q4_word_to_half(w2.x, sc2, bi2, b_dst + 0);
+        dmlx_dequant_q4_word_to_half(w2.y, sc2, bi2, b_dst + 8);
+    } else {
+        #pragma unroll
+        for (uint v = 0; v < 4; ++v) *((threadgroup half4 *)(b_dst + v * 4u)) = half4(0.0h);
+    }
+}
+
+// Double-buffered 64x64x32 FP16 MMA GEMM (20.5 KB TG, 1 barrier per K-tile).
+// IS_Q4=true: affine Q4 g64 weights; IS_Q4=false: dense BF16 weights.
+template <bool IS_Q4, typename InT, typename InVec4>
+static inline void dmlx_prefill_mma64_impl(
     const device InT    *X,
-    const device uint   *W,
+    const device void   *W_raw,
     const device bfloat *S,
     const device bfloat *B,
     device void         *Y_raw,
     constant DmlxQmmParams &p,
-    threadgroup half    *As,
-    threadgroup half    *Bs,
-    uint3 tgid,
-    uint tid,
-    uint sg
+    threadgroup half    *As_raw,
+    threadgroup half    *Bs_raw,
+    uint3 tgid, uint tid, uint sg
 ) {
     const uint m0 = tgid.y * DMLX_BM;
     const uint n0 = tgid.x * DMLX_BN;
     if (m0 >= p.M || n0 >= p.N) return;
 
-    const uint sg_m = (sg >> 1) * 32;
-    const uint sg_n = (sg & 1) * 32;
+    const uint sg_m = (sg >> 1) * 32u;
+    const uint sg_n = (sg & 1) * 32u;
+    constexpr uint A_TILE = DMLX_BM * DMLX_A_STRIDE;
+    constexpr uint B_TILE = DMLX_BN * DMLX_B_STRIDE;
 
     simdgroup_matrix<float, 8, 8> acc[4][4];
     #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
+    for (uint i = 0; i < 4; ++i)
         #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
+        for (uint j = 0; j < 4; ++j)
             acc[i][j] = simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
 
     const uint k_words_in = p.K >> 3;
     const uint w_k = p.w_k_stride ? p.w_k_stride : p.K;
     const uint k_words = w_k >> 3;
     const uint k_groups = w_k >> 6;
+    const uint row = tid >> 1;
+    const uint col_base = (tid & 1) * 16u;
+    const uint word_off = (tid & 1) * 2u;
+    const device uint *Wq = (const device uint *)W_raw;
+    const device bfloat *Wb = (const device bfloat *)W_raw;
 
-    const uint a_row = tid >> 1;
-    const uint a_col_base = (tid & 1) * 16;
-
-    const uint b_row = tid >> 1;
-    const uint b_word_off = (tid & 1) * 2;
-
-    for (uint k0 = 0; k0 < p.K; k0 += DMLX_BK) {
-        // Load A tile [64, 32] as half
-        const uint gm = m0 + a_row;
-        threadgroup half *a_dst = As + a_row * DMLX_A_STRIDE + a_col_base;
-        if (gm < p.M && (k0 + a_col_base + 16) <= p.K) {
-            const device InVec4 *src4 = (const device InVec4 *)(X + (ulong)gm * p.K + k0 + a_col_base);
-            #pragma unroll
-            for (uint v = 0; v < 4; ++v) {
-                InVec4 tmp = src4[v];
-                *((threadgroup half4 *)(a_dst + v * 4)) = half4(half(tmp[0]), half(tmp[1]), half(tmp[2]), half(tmp[3]));
-            }
-        } else {
-            #pragma unroll
-            for (uint c = 0; c < 16; ++c) {
-                uint gk = k0 + a_col_base + c;
-                a_dst[c] = (gm < p.M && gk < p.K) ? half(X[(ulong)gm * p.K + gk]) : half(0.0h);
-            }
-        }
-
-        // Load & dequantize B tile [64, 32] from affine Q4 g64 into half
-        const uint gn = n0 + b_row;
-        threadgroup half *b_dst = Bs + b_row * DMLX_B_STRIDE + b_word_off * 8;
-        if (gn < p.N) {
-            const uint g = k0 >> 6;
-            const half2 sc2 = half2(half(S[(ulong)gn * k_groups + g]));
-            const half2 bi2 = half2(half(B[(ulong)gn * k_groups + g]));
-            const uint w_base = (k0 >> 3) + b_word_off;
-            const uint2 w2 = (w_base + 1 < k_words_in)
-                ? *((const device uint2 *)(W + (ulong)gn * k_words + w_base))
-                : uint2((w_base < k_words_in) ? W[(ulong)gn * k_words + w_base] : 0u, 0u);
-            dmlx_dequant_q4_word_to_half(w2.x, sc2, bi2, b_dst + 0);
-            dmlx_dequant_q4_word_to_half(w2.y, sc2, bi2, b_dst + 8);
-        } else {
-            #pragma unroll
-            for (uint v = 0; v < 4; ++v) *((threadgroup half4 *)(b_dst + v * 4)) = half4(0.0h);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Compute 32x32 += As[sg_m..+32, 0..32] @ Bs[sg_n..+32, 0..32]^T using FP16 hardware MMA
-        #pragma unroll
-        for (uint kk = 0; kk < DMLX_BK; kk += 8) {
-            simdgroup_matrix<half, 8, 8> ma[4];
-            simdgroup_matrix<half, 8, 8> mb[4];
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                simdgroup_load(ma[i], As + (sg_m + i * 8) * DMLX_A_STRIDE + kk, DMLX_A_STRIDE, ulong2(0, 0), false);
-            }
-            #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
-                simdgroup_load(mb[j], Bs + (sg_n + j * 8) * DMLX_B_STRIDE + kk, DMLX_B_STRIDE, ulong2(0, 0), true);
-            }
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                #pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
-                }
-            }
-        }
-
+    const uint n_tiles = (p.K + DMLX_BK - 1u) / DMLX_BK;
+    if (n_tiles > 0u) {
+        dmlx_stage_mat_64x32_half<InT, InVec4>(X, p.M, p.K, m0, 0u, row, col_base, As_raw, DMLX_A_STRIDE);
+        if (IS_Q4) dmlx_stage_q4_64x32_half(Wq, S, B, p.N, k_words_in, k_words, k_groups, n0, 0u, row, word_off, Bs_raw);
+        else       dmlx_stage_mat_64x32_half<bfloat, bfloat4>(Wb, p.N, p.K, n0, 0u, row, col_base, Bs_raw, DMLX_B_STRIDE);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    dmlx_mma_store_32x32<false>(acc, Y_raw, p.out_is_f32, m0, n0, sg_m, sg_n, p.M, p.N, p.y_stride ? p.y_stride : p.N, nullptr, 0u, tid & 31u);
+    for (uint t = 0u; t < n_tiles; ++t) {
+        const uint cur = t & 1u;
+        const uint nxt = cur ^ 1u;
+        threadgroup half *As_cur = As_raw + cur * A_TILE;
+        threadgroup half *Bs_cur = Bs_raw + cur * B_TILE;
+        if (t + 1u < n_tiles) {
+            const uint kn = (t + 1u) * DMLX_BK;
+            dmlx_stage_mat_64x32_half<InT, InVec4>(X, p.M, p.K, m0, kn, row, col_base, As_raw + nxt * A_TILE, DMLX_A_STRIDE);
+            if (IS_Q4) dmlx_stage_q4_64x32_half(Wq, S, B, p.N, k_words_in, k_words, k_groups, n0, kn, row, word_off, Bs_raw + nxt * B_TILE);
+            else       dmlx_stage_mat_64x32_half<bfloat, bfloat4>(Wb, p.N, p.K, n0, kn, row, col_base, Bs_raw + nxt * B_TILE, DMLX_B_STRIDE);
+        }
+        #pragma unroll
+        for (uint kk = 0; kk < DMLX_BK; kk += 8) {
+            simdgroup_matrix<half, 8, 8> ma[4], mb[4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                simdgroup_load(ma[i], As_cur + (sg_m + i * 8u) * DMLX_A_STRIDE + kk, DMLX_A_STRIDE, ulong2(0, 0), false);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(mb[j], Bs_cur + (sg_n + j * 8u) * DMLX_B_STRIDE + kk, DMLX_B_STRIDE, ulong2(0, 0), true);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+        }
+        if (t + 1u < n_tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    dmlx_mma_store_32x32(acc, Y_raw, p.out_is_f32, m0, n0, sg_m, sg_n, p.M, p.N, (IS_Q4 && p.y_stride) ? p.y_stride : p.N, tid & 31u);
 }
 
 kernel void dmlx_prefill_qmm_q4_g64(
-    const device bfloat *X      [[buffer(0)]],
-    const device uint   *W      [[buffer(1)]],
-    const device bfloat *S      [[buffer(2)]],
-    const device bfloat *B      [[buffer(3)]],
-    device void         *Y_raw  [[buffer(4)]],
-    constant DmlxQmmParams &p   [[buffer(5)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint sg    [[simdgroup_index_in_threadgroup]]
+    const device bfloat *X [[buffer(0)]], const device uint *W [[buffer(1)]],
+    const device bfloat *S [[buffer(2)]], const device bfloat *B [[buffer(3)]],
+    device void *Y_raw [[buffer(4)]], constant DmlxQmmParams &p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half As[DMLX_BM * DMLX_A_STRIDE];
-    threadgroup half Bs[DMLX_BN * DMLX_B_STRIDE];
-    dmlx_prefill_qmm_q4_g64_impl<bfloat, bfloat4>(X, W, S, B, Y_raw, p, As, Bs, tgid, tid, sg);
+    threadgroup half As[2 * DMLX_BM * DMLX_A_STRIDE];
+    threadgroup half Bs[2 * DMLX_BN * DMLX_B_STRIDE];
+    dmlx_prefill_mma64_impl<true, bfloat, bfloat4>(X, W, S, B, Y_raw, p, As, Bs, tgid, tid, sg);
 }
 
 kernel void dmlx_prefill_qmm_q4_g64_f16(
-    const device half   *X      [[buffer(0)]],
-    const device uint   *W      [[buffer(1)]],
-    const device bfloat *S      [[buffer(2)]],
-    const device bfloat *B      [[buffer(3)]],
-    device void         *Y_raw  [[buffer(4)]],
-    constant DmlxQmmParams &p   [[buffer(5)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint sg    [[simdgroup_index_in_threadgroup]]
+    const device half *X [[buffer(0)]], const device uint *W [[buffer(1)]],
+    const device bfloat *S [[buffer(2)]], const device bfloat *B [[buffer(3)]],
+    device void *Y_raw [[buffer(4)]], constant DmlxQmmParams &p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half As[DMLX_BM * DMLX_A_STRIDE];
-    threadgroup half Bs[DMLX_BN * DMLX_B_STRIDE];
-    dmlx_prefill_qmm_q4_g64_impl<half, half4>(X, W, S, B, Y_raw, p, As, Bs, tgid, tid, sg);
+    threadgroup half As[2 * DMLX_BM * DMLX_A_STRIDE];
+    threadgroup half Bs[2 * DMLX_BN * DMLX_B_STRIDE];
+    dmlx_prefill_mma64_impl<true, half, half4>(X, W, S, B, Y_raw, p, As, Bs, tgid, tid, sg);
 }
 
-// Dense BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T
 kernel void dmlx_prefill_gemm_bf16(
-    const device bfloat *X      [[buffer(0)]],
-    const device bfloat *W      [[buffer(1)]],
-    device void         *Y_raw  [[buffer(2)]],
-    constant DmlxQmmParams &p   [[buffer(3)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint sg    [[simdgroup_index_in_threadgroup]]
+    const device bfloat *X [[buffer(0)]], const device bfloat *W [[buffer(1)]],
+    device void *Y_raw [[buffer(2)]], constant DmlxQmmParams &p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint m0 = tgid.y * DMLX_BM;
-    const uint n0 = tgid.x * DMLX_BN;
-    if (m0 >= p.M || n0 >= p.N) return;
-
-    const uint sg_m = (sg >> 1) * 32;
-    const uint sg_n = (sg & 1) * 32;
-
-    threadgroup half As[DMLX_BM * DMLX_A_STRIDE];
-    threadgroup half Bs[DMLX_BN * DMLX_B_STRIDE];
-
-    simdgroup_matrix<float, 8, 8> acc[4][4];
-    #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
-            acc[i][j] = simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
-
-    const uint row = tid >> 1;
-    const uint col_base = (tid & 1) * 16;
-
-    for (uint k0 = 0; k0 < p.K; k0 += DMLX_BK) {
-        const uint gm = m0 + row;
-        threadgroup half *a_dst = As + row * DMLX_A_STRIDE + col_base;
-        if (gm < p.M && ((p.K & 3u) == 0u) && (k0 + col_base + 16) <= p.K) {
-            const device bfloat4 *src4 = (const device bfloat4 *)(X + (ulong)gm * p.K + k0 + col_base);
-            #pragma unroll
-            for (uint v = 0; v < 4; ++v) {
-                bfloat4 tmp = src4[v];
-                *((threadgroup half4 *)(a_dst + v * 4)) = half4(half(tmp[0]), half(tmp[1]), half(tmp[2]), half(tmp[3]));
-            }
-        } else {
-            #pragma unroll
-            for (uint c = 0; c < 16; ++c) {
-                uint gk = k0 + col_base + c;
-                a_dst[c] = (gm < p.M && gk < p.K) ? half(X[(ulong)gm * p.K + gk]) : half(0.0h);
-            }
-        }
-
-        const uint gn = n0 + row;
-        threadgroup half *b_dst = Bs + row * DMLX_B_STRIDE + col_base;
-        if (gn < p.N && ((p.K & 3u) == 0u) && (k0 + col_base + 16) <= p.K) {
-            const device bfloat4 *src4 = (const device bfloat4 *)(W + (ulong)gn * p.K + k0 + col_base);
-            #pragma unroll
-            for (uint v = 0; v < 4; ++v) {
-                bfloat4 tmp = src4[v];
-                *((threadgroup half4 *)(b_dst + v * 4)) = half4(half(tmp[0]), half(tmp[1]), half(tmp[2]), half(tmp[3]));
-            }
-        } else {
-            #pragma unroll
-            for (uint c = 0; c < 16; ++c) {
-                uint gk = k0 + col_base + c;
-                b_dst[c] = (gn < p.N && gk < p.K) ? half(W[(ulong)gn * p.K + gk]) : half(0.0h);
-            }
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma unroll
-        for (uint kk = 0; kk < DMLX_BK; kk += 8) {
-            simdgroup_matrix<half, 8, 8> ma[4];
-            simdgroup_matrix<half, 8, 8> mb[4];
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                simdgroup_load(ma[i], As + (sg_m + i * 8) * DMLX_A_STRIDE + kk, DMLX_A_STRIDE, ulong2(0, 0), false);
-            }
-            #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
-                simdgroup_load(mb[j], Bs + (sg_n + j * 8) * DMLX_B_STRIDE + kk, DMLX_B_STRIDE, ulong2(0, 0), true);
-            }
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                #pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
-                }
-            }
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    dmlx_mma_store_32x32<false>(acc, Y_raw, p.out_is_f32, m0, n0, sg_m, sg_n, p.M, p.N, p.N, nullptr, 0u, tid & 31u);
-}
-
-struct DmlxGatherQmmParams {
-    uint num_tiles;
-    uint N;
-    uint K;
-    uint out_is_f32;
-};
-
-struct DmlxExpertTile {
-    uint expert_id;
-    uint row_start;
-    uint row_count; // 1..64
-    uint _pad;
-};
-
-// Grouped MoE Q4 Prefill GEMM:
-// Each threadgroup (tgid.y = tile_idx, tgid.x = n_tile) computes rows [row_start..row_start+row_count)
-// using sorted_src_rows[r] to gather X[src_row, :] and writing Y[dst_row, :] (indexed by sorted_dst_rows[r]).
-kernel void dmlx_prefill_gather_qmm_q4_g64(
-    const device bfloat *X               [[buffer(0)]],
-    const device uint   *W               [[buffer(1)]],
-    const device bfloat *S               [[buffer(2)]],
-    const device bfloat *B               [[buffer(3)]],
-    const device DmlxExpertTile *tiles   [[buffer(4)]],
-    const device uint   *sorted_src_rows [[buffer(5)]],
-    const device uint   *sorted_dst_rows [[buffer(6)]],
-    device void         *Y_raw           [[buffer(7)]],
-    constant DmlxGatherQmmParams &p      [[buffer(8)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint sg    [[simdgroup_index_in_threadgroup]]
-) {
-    if (tgid.y >= p.num_tiles) return;
-    const DmlxExpertTile tile = tiles[tgid.y];
-    const uint n0 = tgid.x * DMLX_BN;
-    if (n0 >= p.N || tile.row_count == 0) return;
-
-    const uint sg_m = (sg >> 1) * 32;
-    const uint sg_n = (sg & 1) * 32;
-
-    threadgroup bfloat As[DMLX_BM * DMLX_A_STRIDE];
-    threadgroup bfloat Bs[DMLX_BN * DMLX_B_STRIDE];
-
-    simdgroup_matrix<float, 8, 8> acc[4][4];
-    #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
-            acc[i][j] = simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
-
-    const uint k_words = p.K >> 3;
-    const uint k_groups = p.K >> 6;
-    const ulong exp_w_off = (ulong)tile.expert_id * p.N * k_words;
-    const ulong exp_sb_off = (ulong)tile.expert_id * p.N * k_groups;
-
-    const uint a_row = tid >> 1;
-    const uint a_col_base = (tid & 1) * 16;
-    const uint b_row = tid >> 1;
-    const uint b_word_off = (tid & 1) * 2;
-    const uint rcnt = min(tile.row_count, DMLX_BM);
-    const uint src_row = (a_row < rcnt) ? sorted_src_rows[tile.row_start + a_row] : 0u;
-
-    for (uint k0 = 0; k0 < p.K; k0 += DMLX_BK) {
-        threadgroup bfloat *a_dst = As + a_row * DMLX_A_STRIDE + a_col_base;
-        if (a_row < rcnt && (k0 + a_col_base + 16) <= p.K) {
-            const device bfloat4 *src4 = (const device bfloat4 *)(X + (ulong)src_row * p.K + k0 + a_col_base);
-            #pragma unroll
-            for (uint v = 0; v < 4; ++v) {
-                bfloat4 tmp = src4[v];
-                a_dst[v * 4 + 0] = tmp[0];
-                a_dst[v * 4 + 1] = tmp[1];
-                a_dst[v * 4 + 2] = tmp[2];
-                a_dst[v * 4 + 3] = tmp[3];
-            }
-        } else {
-            #pragma unroll
-            for (uint c = 0; c < 16; ++c) {
-                uint gk = k0 + a_col_base + c;
-                a_dst[c] = (a_row < rcnt && gk < p.K) ? X[(ulong)src_row * p.K + gk] : bfloat(0.0f);
-            }
-        }
-
-        const uint gn = n0 + b_row;
-        threadgroup bfloat *b_dst = Bs + b_row * DMLX_B_STRIDE + b_word_off * 8;
-        if (gn < p.N) {
-            const uint g = k0 >> 6;
-            const float sc = float(S[exp_sb_off + (ulong)gn * k_groups + g]);
-            const float bi = float(B[exp_sb_off + (ulong)gn * k_groups + g]);
-            const uint w_base = (k0 >> 3) + b_word_off;
-            #pragma unroll
-            for (uint wi = 0; wi < 2; ++wi) {
-                uint word = (w_base + wi < k_words) ? W[exp_w_off + (ulong)gn * k_words + w_base + wi] : 0u;
-                #pragma unroll
-                for (uint nib = 0; nib < 8; ++nib) {
-                    float q = float((word >> (nib * 4)) & 0xFu);
-                    b_dst[wi * 8 + nib] = bfloat(q * sc + bi);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (uint c = 0; c < 16; ++c) b_dst[c] = bfloat(0.0f);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma unroll
-        for (uint kk = 0; kk < DMLX_BK; kk += 8) {
-            simdgroup_matrix<bfloat, 8, 8> ma[4];
-            simdgroup_matrix<bfloat, 8, 8> mb[4];
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                simdgroup_load(ma[i], As + (sg_m + i * 8) * DMLX_A_STRIDE + kk, DMLX_A_STRIDE, ulong2(0, 0), false);
-            }
-            #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
-                simdgroup_load(mb[j], Bs + (sg_n + j * 8) * DMLX_B_STRIDE + kk, DMLX_B_STRIDE, ulong2(0, 0), true);
-            }
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                #pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
-                }
-            }
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    dmlx_mma_store_32x32<true>(acc, Y_raw, p.out_is_f32, 0u, n0, sg_m, sg_n, tile.row_count, p.N, p.N, sorted_dst_rows, tile.row_start, tid & 31u);
+    threadgroup half As[2 * DMLX_BM * DMLX_A_STRIDE];
+    threadgroup half Bs[2 * DMLX_BN * DMLX_B_STRIDE];
+    dmlx_prefill_mma64_impl<false, bfloat, bfloat4>(X, W, nullptr, nullptr, Y_raw, p, As, Bs, tgid, tid, sg);
 }
 // Deferred-scale Q4_G64 simdgroup_matrix QMM (BN=32, BK=64, WK=8, 256 threads/TG).
 // Avoids per-nibble FP dequant on Apple Silicon by mapping q in 0..15 directly to
@@ -649,10 +431,9 @@ DMLX_DEFINE_DS_QMM(dmlx_qmm_q4_g64_ds_m16_f16,  half,   true)
 DMLX_DEFINE_DS_QMM(dmlx_qmm_q4_g64_ds_m16_bf16, bfloat, true)
 #undef DMLX_DEFINE_DS_QMM
 
-// Strided-K WK={6,8} (192/256 threads/TG) Q4 QMM for M<=8 (IS_M16=false, BN=16) and M<=16 (IS_M16=true, BN=8).
-// Templatized across GS in {32, 64, 128} with reads-first K-loop prefetching.
-template <typename InT, uint WK, uint GS, bool IS_M16>
-static inline void dmlx_qmm_q4_gs_u4_impl(
+// Strided-K WK={6,8} (192/256 threads/TG) Q4_G64 QMM for M<=8 (BN=16) and M<=16 (BN=8) with reads-first K-loop prefetching.
+template <typename InT, uint WK, bool IS_M16>
+static inline void dmlx_qmm_q4_g64_u4_impl(
     const device InT    *X,
     const device uint   *W_q,
     const device bfloat *scales,
@@ -665,7 +446,6 @@ static inline void dmlx_qmm_q4_gs_u4_impl(
     uint lane
 ) {
     constexpr uint BN = IS_M16 ? 8u : 16u;
-    constexpr uint GS_SHIFT = (GS == 32u) ? 5u : ((GS == 64u) ? 6u : 7u);
     const uint col0 = tgid.x * BN;
     const uint m0 = tgid.y * (IS_M16 ? 16u : 8u);
     if (col0 >= p.N || m0 >= p.M) return;
@@ -679,8 +459,8 @@ static inline void dmlx_qmm_q4_gs_u4_impl(
     const uint c1 = min(c1_l, p.N - 1u) + p.w_row_off;
 
     const uint K = p.K, w_k = p.w_k_stride ? p.w_k_stride : K;
-    const uint KW = w_k >> 3u, G = w_k >> GS_SHIFT;
-    const uint g_off = (GS == 32u) ? (fn_ >> 1u) : ((GS == 64u) ? (fn_ >> 2u) : 0u);
+    const uint KW = w_k >> 3u, G = w_k >> 6u;
+    const uint g_off = fn_ >> 2u;
     const uint w_lane_off = fn_ * 2u;
     const device uint *w0 = W_q + (size_t)c0 * KW + w_lane_off;
     const device uint *w1 = W_q + (size_t)c1 * KW + w_lane_off;
@@ -698,7 +478,7 @@ static inline void dmlx_qmm_q4_gs_u4_impl(
     const uint k_step = WK * 128u;
     uint k = sgid * 128u;
     if (k < K) {
-        const uint kw0 = k >> 3u, kg0 = k >> GS_SHIFT;
+        const uint kw0 = k >> 3u, kg0 = k >> 6u;
         vec<half, 8> xa0 = dmlx_load_h8(x0a + k), xb0 = dmlx_load_h8(x0a + k + 8u);
         vec<half, 8> xa1 = dmlx_load_h8(x1a + k), xb1 = dmlx_load_h8(x1a + k + 8u);
         vec<half, 8> ya0, yb0, ya1, yb1;
@@ -716,7 +496,7 @@ static inline void dmlx_qmm_q4_gs_u4_impl(
             uint4 n_wq0, n_wq1;
             half n_sc0 = 0.0h, n_bs0 = 0.0h, n_sc1 = 0.0h, n_bs1 = 0.0h;
             if (kn < K) {
-                const uint kwn = kn >> 3u, kgn = kn >> GS_SHIFT;
+                const uint kwn = kn >> 3u, kgn = kn >> 6u;
                 n_xa0 = dmlx_load_h8(x0a + kn); n_xb0 = dmlx_load_h8(x0a + kn + 8u);
                 n_xa1 = dmlx_load_h8(x1a + kn); n_xb1 = dmlx_load_h8(x1a + kn + 8u);
                 if (IS_M16) {
@@ -936,7 +716,7 @@ DMLX_DEFINE_GATED_U4(dmlx_geglu_q4_g64_u4_m16_wk6_f16,   half,   true,  6u, true
 DMLX_DEFINE_GATED_U4(dmlx_geglu_q4_g64_u4_m16_wk6_bf16,  bfloat, true,  6u, true,  4)
 #undef DMLX_DEFINE_GATED_U4
 
-#define DMLX_DEFINE_QMM_U4(NAME, INTYPE, IS_M16, WK_VAL, GS_VAL) \
+#define DMLX_DEFINE_QMM_U4(NAME, INTYPE, IS_M16, WK_VAL) \
 kernel void NAME( \
     const device INTYPE *X      [[buffer(0)]], \
     const device uint   *W_q    [[buffer(1)]], \
@@ -949,27 +729,17 @@ kernel void NAME( \
     uint lane  [[thread_index_in_simdgroup]] \
 ) { \
     threadgroup float2 part[(WK_VAL - 1) * 2 * 32]; \
-    dmlx_qmm_q4_gs_u4_impl<INTYPE, WK_VAL, GS_VAL, IS_M16>(X, W_q, scales, biases, Y_raw, p, part, tgid, sgid, lane); \
+    dmlx_qmm_q4_g64_u4_impl<INTYPE, WK_VAL, IS_M16>(X, W_q, scales, biases, Y_raw, p, part, tgid, sgid, lane); \
 }
 
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_f16,        half,   false, 8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_bf16,       bfloat, false, 8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_f16,    half,   false, 6u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_bf16,   bfloat, false, 6u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_f16,       half,   true,  8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_bf16,      bfloat, true,  8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_f16,   half,   true,  6u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_bf16,  bfloat, true,  6u, 64u)
-#ifndef DMLX_SKIP_TEST_GS_KERNELS
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m8_f16,       half,   false, 8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m8_bf16,      bfloat, false, 8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m16_f16,      half,   true,  8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m16_bf16,     bfloat, true,  8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m8_f16,      half,   false, 8u, 128u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m8_bf16,     bfloat, false, 8u, 128u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_f16,     half,   true,  8u, 128u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_bf16,    bfloat, true,  8u, 128u)
-#endif
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_f16,        half,   false, 8u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_bf16,       bfloat, false, 8u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_f16,    half,   false, 6u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_bf16,   bfloat, false, 6u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_f16,       half,   true,  8u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_bf16,      bfloat, true,  8u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_f16,   half,   true,  6u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_bf16,  bfloat, true,  6u)
 #undef DMLX_DEFINE_QMM_U4
 
 struct DmlxGatedActParams {
@@ -989,13 +759,7 @@ kernel void dmlx_gated_act_bf16(
     if (gid >= p.total) return;
     const float g = float(gate[gid]);
     const float u = float(up[gid]);
-    float act;
-    if (p.is_geglu != 0u) {
-        const float x = 0.7978845608f * (g + 0.044715f * g * g * g);
-        act = 0.5f * g * (1.0f + tanh(clamp(x, -15.0f, 15.0f)));
-    } else {
-        act = g / (1.0f + exp(-g));
-    }
+    const float act = (p.is_geglu != 0u) ? dmlx_gelu_tanh(g) : (g / (1.0f + exp(-g)));
     const float v = act * u;
     if (p.out_is_f16 != 0u) ((device half *)y_raw)[gid] = half(v);
     else ((device bfloat *)y_raw)[gid] = bfloat(v);

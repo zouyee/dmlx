@@ -28,18 +28,8 @@ const OMNI_PF_MAX_TILES: usize = 2048;
 const TALKER_MAX_LAYERS: usize = 32;
 const TALKER_MAX_PREFILL_CHUNK: u32 = 64;
 
-pub const Qwen3OmniTensorView = extern struct {
-    ptr: ?*const anyopaque = null,
-    nbytes: usize = 0,
-};
-
-pub const Qwen3OmniQ4View = extern struct {
-    w: Qwen3OmniTensorView = .{},
-    scales: Qwen3OmniTensorView = .{},
-    biases: Qwen3OmniTensorView = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-};
+pub const Qwen3OmniTensorView = vc.TensorView;
+pub const Qwen3OmniQ4View = vc.Q4View;
 
 pub const Qwen3OmniResizeMlpDesc = extern struct {
     fc1: Qwen3OmniQ4View = .{},
@@ -425,7 +415,7 @@ fn asThinker(eng: ?*Qwen3OmniNativeEngine) ?*ThinkerImpl {
 }
 
 fn acquireOmniLibrary(dev: *anyopaque, tag: [*:0]const u8) ?*anyopaque {
-    return shim.compileLibrary(dev, shaders.dmlx_shader_qwen3_omni_verify(), true, true, 0, 0, tag);
+    return shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_qwen3_omni_verify(), true, 0, 0, tag);
 }
 
 pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) callconv(.c) ?*Qwen3OmniNativeEngine {

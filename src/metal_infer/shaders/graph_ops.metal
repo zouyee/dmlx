@@ -130,9 +130,12 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
 
     if (p.rope_dim >= 2u) {
         const uint half_r = p.rope_dim >> 1;
+        const float neg_log2_theta_over_r = -2.0f * log2(p.rope_theta) / float(p.rope_dim);
         for (uint i = tid; i < half_r; i += 256u) {
-            const float ang = float(pos) / pow(p.rope_theta, float(2u * i) / float(p.rope_dim));
-            const float c = cos(ang), sn = sin(ang), x0 = tg_vec[i], x1 = tg_vec[i + half_r];
+            const float ang = float(pos) * fast::exp2(float(i) * neg_log2_theta_over_r);
+            float c;
+            const float sn = sincos(ang, c);
+            const float x0 = tg_vec[i], x1 = tg_vec[i + half_r];
             tg_vec[i] = x0 * c - x1 * sn;
             tg_vec[i + half_r] = x0 * sn + x1 * c;
         }
@@ -149,7 +152,7 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
 
 struct GraphAttnParams { uint S, old_kv_len, kv_cap, n_heads, n_kv_heads, head_dim, sliding_window; float scale; };
 
-// General exact causal GQA attention for arbitrary head_dim (including 64 for toy models).
+// General exact causal GQA attention for arbitrary head_dim <= 512 (1 simdgroup/head, zero barriers).
 kernel void graph_gqa_causal_attn_bf16(
     const device bfloat16_t* q_buf  [[buffer(0)]],
     const device bfloat16_t* k_slab [[buffer(1)]],
@@ -157,7 +160,7 @@ kernel void graph_gqa_causal_attn_bf16(
     device bfloat16_t* out_buf      [[buffer(3)]],
     constant GraphAttnParams& p     [[buffer(4)]],
     uint2 tgid                      [[threadgroup_position_in_grid]],
-    uint tid                        [[thread_index_in_threadgroup]]
+    uint lane                       [[thread_index_in_simdgroup]]
 ) {
     const uint h = tgid.x, s = tgid.y;
     if (h >= p.n_heads || s >= p.S) return;
@@ -170,32 +173,39 @@ kernel void graph_gqa_causal_attn_bf16(
     const device bfloat16_t* vh_base = v_slab + (ulong)kv_h * p.kv_cap * hd;
     const float sc_log2 = p.scale * M_LOG2E_F;
 
-    threadgroup float tg_q[512], tg_out[512], tg_dot[8], tg_m, tg_l, tg_alpha, tg_prob;
-    for (uint d = tid; d < hd; d += 256u) { tg_q[d] = float(q_row[d]) * sc_log2; tg_out[d] = 0.0f; }
-    if (tid == 0u) { tg_m = -INFINITY; tg_l = 0.0f; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    float q_reg[16], o_reg[16];
+    const uint n_iter = (hd + 31u) >> 5u;
+    for (uint r = 0u; r < n_iter; ++r) {
+        const uint d = (r << 5u) + lane;
+        q_reg[r] = (d < hd) ? (float(q_row[d]) * sc_log2) : 0.0f;
+        o_reg[r] = 0.0f;
+    }
+    float m_i = -INFINITY, l_i = 0.0f;
     for (uint t = kv_start; t < kv_end; ++t) {
         const device bfloat16_t* kt = kh_base + (ulong)t * hd;
-        float dot = 0.0f;
-        for (uint d = tid; d < hd; d += 256u) dot += tg_q[d] * float(kt[d]);
-        const float score = dmlx_tg_sum256(dot, tg_dot, tid);
-        if (tid == 0u) {
-            const float m_new = max(tg_m, score);
-            const float alpha = fast::exp2(tg_m - m_new);
-            const float prob = fast::exp2(score - m_new);
-            tg_l = tg_l * alpha + prob; tg_m = m_new; tg_alpha = alpha; tg_prob = prob;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float alpha = tg_alpha, prob = tg_prob;
         const device bfloat16_t* vt = vh_base + (ulong)t * hd;
-        for (uint d = tid; d < hd; d += 256u) tg_out[d] = tg_out[d] * alpha + prob * float(vt[d]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float dot_p = 0.0f;
+        for (uint r = 0u; r < n_iter; ++r) {
+            const uint d = (r << 5u) + lane;
+            if (d < hd) dot_p += q_reg[r] * float(kt[d]);
+        }
+        const float score = simd_sum(dot_p);
+        const float m_new = max(m_i, score);
+        const float alpha = fast::exp2(m_i - m_new);
+        const float prob = fast::exp2(score - m_new);
+        l_i = l_i * alpha + prob;
+        m_i = m_new;
+        for (uint r = 0u; r < n_iter; ++r) {
+            const uint d = (r << 5u) + lane;
+            if (d < hd) o_reg[r] = o_reg[r] * alpha + prob * float(vt[d]);
+        }
     }
-
-    const float inv_l = (tg_l > 0.0f) ? (1.0f / tg_l) : 0.0f;
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
     device bfloat16_t* out_row = out_buf + ((ulong)s * p.n_heads + h) * hd;
-    for (uint d = tid; d < hd; d += 256u) out_row[d] = bfloat16_t(tg_out[d] * inv_l);
+    for (uint r = 0u; r < n_iter; ++r) {
+        const uint d = (r << 5u) + lane;
+        if (d < hd) out_row[d] = bfloat16_t(o_reg[r] * inv_l);
+    }
 }
 
 struct GraphActParams { uint total, is_geglu; };
@@ -334,15 +344,24 @@ kernel void graph_moe_route_topk_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0u) {
-        uint sel_id[16]; float sel_w[16];
-        for (uint k = 0u; k < p.top_k; ++k) {
-            float best_r = -INFINITY; uint best_e = 0u;
-            for (uint e = 0u; e < p.E; ++e) {
-                if (tg_used[e] == 0u && tg_rank[e] > best_r) { best_r = tg_rank[e]; best_e = e; }
-            }
+    threadgroup int tg_i[8];
+    threadgroup uint sel_id[16];
+    threadgroup float sel_w[16];
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float lv = -INFINITY; int li = 0x7FFFFFFF;
+        for (uint e = tid; e < p.E; e += 256u) {
+            if (tg_used[e] == 0u && tg_rank[e] > lv) { lv = tg_rank[e]; li = int(e); }
+        }
+        float gv; int gi;
+        dmlx_tg_argmax256(lv, li, tid, tg_red, tg_i, gv, gi);
+        if (tid == 0u) {
+            const uint best_e = uint(max(gi, 0));
             tg_used[best_e] = 1u; sel_id[k] = best_e; sel_w[k] = tg_raw[best_e];
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
         if (p.router_kind == 1u) {
             float m = -INFINITY, s = 0.0f;
             for (uint k = 0u; k < p.top_k; ++k) m = max(m, sel_w[k]);

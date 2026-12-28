@@ -197,34 +197,27 @@ inline void q38_gdn_conv_post_store(
     }
 }
 
-kernel void q38_gdn_tree_conv_post(
-    const device float* conv_state  [[buffer(0)]],
-    const device bfloat16_t* qkv_lin[[buffer(1)]],
-    const device float* conv_w      [[buffer(2)]],
-    const device int* conv_idx      [[buffer(3)]],
-    const device float* q_norm_w    [[buffer(4)]],
-    const device float* k_norm_w    [[buffer(5)]],
-    const device bfloat16_t* a_in   [[buffer(6)]],
-    const device bfloat16_t* b_in   [[buffer(7)]],
-    const device float* dt_bias     [[buffer(8)]],
-    const device float* e_a_log     [[buffer(9)]],
-    device float* q_full            [[buffer(10)]],
-    device float* k_full            [[buffer(11)]],
-    device float* v_out             [[buffer(12)]],
-    device float* beta_out          [[buffer(13)]],
-    device float* g_out             [[buffer(14)]],
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint2 tgid                      [[threadgroup_position_in_grid]]
+template <bool IS_TREE>
+static inline void q38_gdn_conv_post_impl(
+    const device float* conv_state, const device bfloat16_t* qkv_lin, const device float* conv_w,
+    const device int* conv_idx, uint S,
+    const device float* q_norm_w, const device float* k_norm_w,
+    const device bfloat16_t* a_in, const device bfloat16_t* b_in,
+    const device float* dt_bias, const device float* e_a_log,
+    device float* q_full, device float* k_full, device float* v_out,
+    device float* beta_out, device float* g_out, uint tid, uint2 tgid
 ) {
     constexpr uint NTOT = 80, D = 128, QKV = 10240;
     const uint lane = tid & 31u;
     const uint work = tgid.y * 4u + (tid >> 5);
-    const uint n = work / NTOT, hs = work % NTOT;
+    const uint n = work / NTOT;
+    if (!IS_TREE && n >= S) return;
+    const uint hs = work % NTOT;
     const uint ch0 = hs * D + lane * 4u;
     float4 acc = float4(0.0f);
     #pragma unroll
     for (int tap = 0; tap < 4; ++tap) {
-        const int row = max(conv_idx[n * 4u + uint(tap)], 0);
+        const int row = IS_TREE ? max(conv_idx[n * 4u + uint(tap)], 0) : (int(n) + tap);
         const float4 xv = (row < 3)
             ? *((const device float4*)(conv_state + uint(row) * QKV + ch0))
             : float4(*((const device vec<bfloat16_t, 4>*)(qkv_lin + uint(row - 3) * QKV + ch0)));
@@ -233,42 +226,32 @@ kernel void q38_gdn_tree_conv_post(
     q38_gdn_conv_post_store(acc, n, hs, lane, q_norm_w, k_norm_w, a_in, b_in, dt_bias, e_a_log, q_full, k_full, v_out, beta_out, g_out);
 }
 
-kernel void q38_gdn_prefill_conv_post(
-    const device float* conv_state  [[buffer(0)]],
-    const device bfloat16_t* qkv_lin[[buffer(1)]],
-    const device float* conv_w      [[buffer(2)]],
-    const device float* q_norm_w    [[buffer(3)]],
-    const device float* k_norm_w    [[buffer(4)]],
-    const device bfloat16_t* a_in   [[buffer(5)]],
-    const device bfloat16_t* b_in   [[buffer(6)]],
-    const device float* dt_bias     [[buffer(7)]],
-    const device float* e_a_log     [[buffer(8)]],
-    device float* q_full            [[buffer(9)]],
-    device float* k_full            [[buffer(10)]],
-    device float* v_out             [[buffer(11)]],
-    device float* beta_out          [[buffer(12)]],
-    device float* g_out             [[buffer(13)]],
-    constant uint* S_in             [[buffer(14)]],
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint2 tgid                      [[threadgroup_position_in_grid]]
+kernel void q38_gdn_tree_conv_post(
+    const device float* conv_state [[buffer(0)]], const device bfloat16_t* qkv_lin [[buffer(1)]],
+    const device float* conv_w [[buffer(2)]], const device int* conv_idx [[buffer(3)]],
+    const device float* q_norm_w [[buffer(4)]], const device float* k_norm_w [[buffer(5)]],
+    const device bfloat16_t* a_in [[buffer(6)]], const device bfloat16_t* b_in [[buffer(7)]],
+    const device float* dt_bias [[buffer(8)]], const device float* e_a_log [[buffer(9)]],
+    device float* q_full [[buffer(10)]], device float* k_full [[buffer(11)]],
+    device float* v_out [[buffer(12)]], device float* beta_out [[buffer(13)]], device float* g_out [[buffer(14)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint NTOT = 80, D = 128, QKV = 10240;
-    const uint lane = tid & 31u;
-    const uint work = tgid.y * 4u + (tid >> 5);
-    const uint n = work / NTOT;
-    if (n >= S_in[0]) return;
-    const uint hs = work % NTOT;
-    const uint ch0 = hs * D + lane * 4u;
-    float4 acc = float4(0.0f);
-    #pragma unroll
-    for (int tap = 0; tap < 4; ++tap) {
-        const int src_row = int(n) + tap;
-        const float4 xv = (src_row < 3)
-            ? *((const device float4*)(conv_state + uint(src_row) * QKV + ch0))
-            : float4(*((const device vec<bfloat16_t, 4>*)(qkv_lin + uint(src_row - 3) * QKV + ch0)));
-        acc = fma(xv, *((const device float4*)(conv_w + uint(tap) * QKV + ch0)), acc);
-    }
-    q38_gdn_conv_post_store(acc, n, hs, lane, q_norm_w, k_norm_w, a_in, b_in, dt_bias, e_a_log, q_full, k_full, v_out, beta_out, g_out);
+    q38_gdn_conv_post_impl<true>(conv_state, qkv_lin, conv_w, conv_idx, 0u, q_norm_w, k_norm_w,
+        a_in, b_in, dt_bias, e_a_log, q_full, k_full, v_out, beta_out, g_out, tid, tgid);
+}
+
+kernel void q38_gdn_prefill_conv_post(
+    const device float* conv_state [[buffer(0)]], const device bfloat16_t* qkv_lin [[buffer(1)]],
+    const device float* conv_w [[buffer(2)]], const device float* q_norm_w [[buffer(3)]],
+    const device float* k_norm_w [[buffer(4)]], const device bfloat16_t* a_in [[buffer(5)]],
+    const device bfloat16_t* b_in [[buffer(6)]], const device float* dt_bias [[buffer(7)]],
+    const device float* e_a_log [[buffer(8)]], device float* q_full [[buffer(9)]],
+    device float* k_full [[buffer(10)]], device float* v_out [[buffer(11)]],
+    device float* beta_out [[buffer(12)]], device float* g_out [[buffer(13)]], constant uint* S_in [[buffer(14)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    q38_gdn_conv_post_impl<false>(conv_state, qkv_lin, conv_w, nullptr, S_in[0], q_norm_w, k_norm_w,
+        a_in, b_in, dt_bias, e_a_log, q_full, k_full, v_out, beta_out, g_out, tid, tgid);
 }
 
 inline void q38_gdn_dfs_loop(
@@ -941,14 +924,14 @@ inline void q38_sdpa_verify_dense_impl(
             ml_part[((split * 24 + qh) * 8 + int(ltid)) * 2 + 1] = st_l[q_local * 8u + ltid];
         }
     } else if (fm < L) {
-        const float total = st_l[fm];
+        const float inv_total = 1.0f / st_l[fm];
         const uint col_base = uint(sg) * 64u + uint(fn);
         const device bfloat16_t* gb = q_pack + (uint(fm) * 24u + uint(qh)) * 512u + 256u + col_base;
         device half* ob = out + (uint(fm) * 24u + uint(qh)) * 256u + col_base;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const float av0 = float(bfloat16_t(o[j].thread_elements()[0] / total));
-            const float av1 = float(bfloat16_t(o[j].thread_elements()[1] / total));
+            const float av0 = float(bfloat16_t(o[j].thread_elements()[0] * inv_total));
+            const float av1 = float(bfloat16_t(o[j].thread_elements()[1] * inv_total));
             ob[j * 8 + 0] = half(bfloat16_t(av0 * (1.0f / (1.0f + exp(-float(gb[j * 8 + 0]))))));
             ob[j * 8 + 1] = half(bfloat16_t(av1 * (1.0f / (1.0f + exp(-float(gb[j * 8 + 1]))))));
         }
