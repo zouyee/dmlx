@@ -160,6 +160,9 @@ pub const Dsv4MoeExecutor = struct {
 
     // Optional streaming SSD executor (present when packed layer blobs are mounted)
     streaming: ?streaming_mod.StreamingMoeExecutor = null,
+    // Persistent zero-copy Metal wrapper over `streaming.cache.slab` (or per-slot fallback).
+    cache_slab_wrap: metal_shim.WrappedSlice = .{},
+    cache_slot_wraps: []metal_shim.WrappedSlice = &.{},
     layers: []LayerMoeWeights = &.{},
     batch_pair_outs: []f32 = &.{},
 
@@ -248,6 +251,17 @@ pub const Dsv4MoeExecutor = struct {
                 .half_life_steps = cfg.half_life_steps,
                 .floor_slots = @min(cfg.floor_slots, @max(cfg.cache_slots, cfg.top_k * 2)),
             });
+            const cache = &self.streaming.?.cache;
+            self.cache_slab_wrap = metal_shim.wrapNoCopy(dev, cache.slab.ptr, cache.slab.len);
+            if (self.cache_slab_wrap.buf == null) {
+                const wraps = try allocator.alloc(metal_shim.WrappedSlice, cache.slots.len);
+                @memset(wraps, .{});
+                self.cache_slot_wraps = wraps;
+                for (cache.slots, 0..) |sl, si| {
+                    wraps[si] = metal_shim.wrapNoCopy(dev, sl.data.ptr, layout.total_bytes);
+                    if (wraps[si].buf == null) return error.MetalNoCopyWrapFailed;
+                }
+            }
         }
 
         return self;
@@ -307,10 +321,27 @@ pub const Dsv4MoeExecutor = struct {
         }
         self.freeLayers();
         self.lm_head_q.deinit();
+        // Release Metal wrappers before freeing the underlying `LrfuExpertCache` DMA slab.
+        self.cache_slab_wrap.deinit();
+        if (self.cache_slot_wraps.len > 0) {
+            for (self.cache_slot_wraps) |*w| w.deinit();
+            self.allocator.free(self.cache_slot_wraps);
+            self.cache_slot_wraps = &.{};
+        }
         if (self.streaming) |*st| st.deinit();
         vc.releasePrefixedFields(self, "buf_");
         vc.releasePrefixedFields(self, "pso_");
         metal_shim.release(&self.lib);
+    }
+
+    const SlotMetalRef = struct { buf: *anyopaque, offset: usize };
+
+    inline fn slotMetalRef(self: *const Dsv4MoeExecutor, st: *const streaming_mod.StreamingMoeExecutor, slot: usize) SlotMetalRef {
+        if (self.cache_slab_wrap.buf) |b| {
+            return .{ .buf = b, .offset = self.cache_slab_wrap.offset + st.cache.slotOffset(slot) };
+        }
+        const ws = self.cache_slot_wraps[slot];
+        return .{ .buf = ws.buf.?, .offset = ws.offset };
     }
 
     /// Reclaim cold physical expert pages after prefill -> decode phase switch.
@@ -442,9 +473,6 @@ pub const Dsv4MoeExecutor = struct {
 
             self.encSharedExpert(enc, layer_idx, 1);
 
-            var wrapped: [MAX_TOP_K]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** MAX_TOP_K;
-            defer for (&wrapped) |*ws| ws.deinit();
-
             const use_gather6 = handle.plan.missing_count == 0 and active_k == 6 and
                 self.canUseFast6() and self.pso_gather6_gate_up != null and self.pso_gather6_down != null;
             if (use_gather6) {
@@ -452,21 +480,16 @@ pub const Dsv4MoeExecutor = struct {
                 var slot_offs: [6]usize = undefined;
                 for (0..6) |ri| {
                     const pos = handle.plan.resident_expert_pos[ri];
-                    const slot = handle.plan.resident_slots[ri];
-                    wrapped[ri] = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
-                    if (wrapped[ri].buf == null) return error.MetalNoCopyWrapFailed;
-                    slot_bufs[pos] = wrapped[ri].buf.?;
-                    slot_offs[pos] = wrapped[ri].offset;
+                    const ref = self.slotMetalRef(st, handle.plan.resident_slots[ri]);
+                    slot_bufs[pos] = ref.buf;
+                    slot_offs[pos] = ref.offset;
                 }
                 self.encGather6Experts(enc, slot_bufs, slot_offs);
             } else {
                 for (0..handle.plan.resident_count) |ri| {
                     const pos = handle.plan.resident_expert_pos[ri];
-                    const slot = handle.plan.resident_slots[ri];
-                    const blob_ptr = st.slotPtr(slot);
-                    wrapped[ri] = metal_shim.wrapNoCopy(self.dev, blob_ptr, self.layout.total_bytes);
-                    if (wrapped[ri].buf == null) return error.MetalNoCopyWrapFailed;
-                    self.encSingleMxfp4Expert(enc, wrapped[ri].buf.?, wrapped[ri].offset, pos);
+                    const ref = self.slotMetalRef(st, handle.plan.resident_slots[ri]);
+                    self.encSingleMxfp4Expert(enc, ref.buf, ref.offset, pos);
                 }
             }
 
@@ -477,13 +500,10 @@ pub const Dsv4MoeExecutor = struct {
             enc_ended = true;
 
             if (handle.plan.missing_count == 0) {
-                // Zero misses: single command buffer completes the entire MoE layer.
                 if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb1, "dsv4_moe_resident") != 0) {
                     return error.MetalCommandFailed;
                 }
             } else {
-                // Overlap: commit CB1 immediately without waiting, wait for SSD preads, then always
-                // wait for unretained CB1 before releasing `wrapped` or unpinning cache slots.
                 c_mtl.dmlx_mtl_cmdbuf_commit(cb1);
                 const wait_res = st.waitMissing(&handle);
                 c_mtl.dmlx_mtl_cmdbuf_wait(cb1);
@@ -503,16 +523,10 @@ pub const Dsv4MoeExecutor = struct {
                 c_mtl.dmlx_mtl_release(enc);
             }
 
-            var wrapped: [MAX_TOP_K]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** MAX_TOP_K;
-            defer for (&wrapped) |*ws| ws.deinit();
-
             for (0..handle.plan.missing_count) |mi| {
                 const pos = handle.plan.missing_expert_pos[mi];
-                const slot = handle.plan.missing_slots[mi];
-                const blob_ptr = st.slotPtr(slot);
-                wrapped[mi] = metal_shim.wrapNoCopy(self.dev, blob_ptr, self.layout.total_bytes);
-                if (wrapped[mi].buf == null) return error.MetalNoCopyWrapFailed;
-                self.encSingleMxfp4Expert(enc, wrapped[mi].buf.?, wrapped[mi].offset, pos);
+                const ref = self.slotMetalRef(st, handle.plan.missing_slots[mi]);
+                self.encSingleMxfp4Expert(enc, ref.buf, ref.offset, pos);
             }
 
             self.encMoeCombine(enc, @intCast(active_k));
@@ -637,8 +651,6 @@ pub const Dsv4MoeExecutor = struct {
                 if (ph.pos.len == 0) continue;
 
                 if (use_bucket6 and ph.pos.len <= 6) {
-                    var wrapped: [6]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** 6;
-                    defer for (&wrapped) |*ws| ws.deinit();
                     var slot_bufs: [6]*anyopaque = undefined;
                     var slot_offs: [6]usize = undefined;
                     var group_counts = [_]u32{0} ** 6;
@@ -648,10 +660,9 @@ pub const Dsv4MoeExecutor = struct {
 
                     for (ph.pos, ph.slots, 0..) |wi, slot, gi| {
                         const eid = wave_eids[wi];
-                        wrapped[gi] = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
-                        if (wrapped[gi].buf == null) return error.MetalNoCopyWrapFailed;
-                        slot_bufs[gi] = wrapped[gi].buf.?;
-                        slot_offs[gi] = wrapped[gi].offset;
+                        const ref = self.slotMetalRef(st, slot);
+                        slot_bufs[gi] = ref.buf;
+                        slot_offs[gi] = ref.offset;
                         var cnt: u32 = 0;
                         for (0..batch_tokens) |t| {
                             for (0..k) |r| {
@@ -698,9 +709,7 @@ pub const Dsv4MoeExecutor = struct {
                             }
                         }
                         if (m_count == 0) continue;
-                        var ws = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
-                        defer ws.deinit();
-                        if (ws.buf == null) return error.MetalNoCopyWrapFailed;
+                        const ref = self.slotMetalRef(st, slot);
                         var m_off: usize = 0;
                         while (m_off < m_count) {
                             const chunk_m = @min(self.cfg.max_batch_tokens, m_count - m_off);
@@ -711,7 +720,7 @@ pub const Dsv4MoeExecutor = struct {
                             defer c_mtl.dmlx_mtl_release(cb);
                             const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
                             defer c_mtl.dmlx_mtl_release(enc);
-                            self.encBucketMxfp4Expert(enc, ws.buf.?, ws.offset, @intCast(chunk_m));
+                            self.encBucketMxfp4Expert(enc, ref.buf, ref.offset, @intCast(chunk_m));
                             c_mtl.dmlx_mtl_enc_end(enc);
                             if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket") != 0) return error.MetalCommandFailed;
                             for (0..chunk_m) |mi| {

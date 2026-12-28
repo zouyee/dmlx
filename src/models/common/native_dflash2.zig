@@ -58,19 +58,7 @@ const NativeDf2Layer = struct {
     down_proj: NativeQ4 = .{},
 
     fn deinit(self: *NativeDf2Layer, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.input_ln_f32);
-        rt.freeBuf(&self.post_attn_ln_f32);
-        self.q_proj.deinit(rt);
-        self.k_proj.deinit(rt);
-        self.v_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        rt.freeBuf(&self.q_norm_f32);
-        rt.freeBuf(&self.k_norm_f32);
-        self.attn_conv.deinit(rt);
-        self.mlp_conv.deinit(rt);
-        self.gate_proj.deinit(rt);
-        self.up_proj.deinit(rt);
-        self.down_proj.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toDesc(self: *const NativeDf2Layer) df2_nv.DFlash2LayerDesc {
@@ -268,25 +256,20 @@ pub const Qwen4NativeDFlash2 = struct {
         errdefer allocator.destroy(self);
 
         // Native DSpine Metal engine expects affine Q4 backbone + BF16 bridge.
+        // Overlap `fc` + norms + selector/bridge loading & CPU quantization with all 5 layers.
         const dbits: u8 = if (is_dspine) 4 else if (target.draft_bits == 8) 8 else 4;
-        var fc = try loadBf16Quantized(allocator, rt, &idx, &pool, "fc.weight", dbits);
+        var fc: NativeQ4 = .{};
         errdefer fc.deinit(rt);
-        var hidden_norm_f32 = try loadAsF32Buf(allocator, rt, &idx, &pool, "hidden_norm.weight");
+        var hidden_norm_f32: Buf = .{};
         errdefer rt.freeBuf(&hidden_norm_f32);
-        var norm_f32 = try loadAsF32Buf(allocator, rt, &idx, &pool, "norm.weight");
+        var norm_f32: Buf = .{};
         errdefer rt.freeBuf(&norm_f32);
-        if (target.output_multiplier != 1.0) {
-            const norm_w = norm_f32.asSlice(f32);
-            for (norm_w) |*v| v.* *= target.output_multiplier;
-        }
-
         var selector_hp: NativeQ4 = .{};
         errdefer selector_hp.deinit(rt);
         var predecessor_cb: Buf = .{};
         errdefer rt.freeBuf(&predecessor_cb);
         var successor_cb: Buf = .{};
         errdefer rt.freeBuf(&successor_cb);
-
         var ds_codebook: Buf = .{};
         errdefer rt.freeBuf(&ds_codebook);
         var ds_read_w: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} };
@@ -299,96 +282,130 @@ pub const Qwen4NativeDFlash2 = struct {
         errdefer rt.freeBuf(&ds_pg_pv_w);
         var ds_gate_bias_f32: Buf = .{};
         errdefer rt.freeBuf(&ds_gate_bias_f32);
-
-        if (is_dspine) {
-            ds_codebook = try loadRawBuf(rt, &idx, &pool, "selected_prefix_bridge.codebook");
-            ds_gate_bias_f32 = try loadAsF32Buf(allocator, rt, &idx, &pool, "selected_prefix_bridge.gate.bias");
-            {
-                const early_info = idx.get("selected_prefix_bridge.early_read_weights") orelse return error.TensorNotFound;
-                const early_raw = try allocator.alloc(u8, @intCast(early_info.data_len));
-                defer allocator.free(early_raw);
-                try idx.preadInto(&pool, "selected_prefix_bridge.early_read_weights", early_raw);
-                const slice_bytes = early_raw.len / 4;
-                for (0..4) |li| {
-                    ds_read_w[li] = try rt.allocBuf(slice_bytes, false);
-                    @memcpy(ds_read_w[li].bytes(), early_raw[li * slice_bytes .. (li + 1) * slice_bytes]);
-                }
-                ds_read_w[4] = try loadRawBuf(rt, &idx, &pool, "selected_prefix_bridge.read_weight");
-            }
-            {
-                const fw_info = idx.get("selected_prefix_bridge.feature_write_weights") orelse return error.TensorNotFound;
-                const fw_raw = try allocator.alloc(u8, @intCast(fw_info.data_len));
-                defer allocator.free(fw_raw);
-                try idx.preadInto(&pool, "selected_prefix_bridge.feature_write_weights", fw_raw);
-                const slice_bytes = fw_raw.len / 5;
-                for (0..5) |li| {
-                    ds_write_w[li] = try rt.allocBuf(slice_bytes, false);
-                    @memcpy(ds_write_w[li].bytes(), fw_raw[li * slice_bytes .. (li + 1) * slice_bytes]);
-                }
-            }
-            const gw_info = idx.get("selected_prefix_bridge.gate.weight") orelse return error.TensorNotFound;
-            const part_bytes: usize = @intCast(gw_info.data_len);
-            ds_packed_w = try rt.allocBuf(3 * part_bytes, false);
-            ds_pg_pv_w = try rt.allocBuf(2 * part_bytes, false);
-            try idx.loadConcatAxis0Into(&pool, &.{
-                "selected_prefix_bridge.gate.weight",
-                "selected_prefix_bridge.predecessor_gate.weight",
-                "selected_prefix_bridge.prev.weight",
-            }, ds_packed_w.bytes());
-            @memcpy(ds_pg_pv_w.bytes(), ds_packed_w.bytes()[part_bytes .. 3 * part_bytes]);
-        } else {
-            selector_hp = try loadBf16Quantized(allocator, rt, &idx, &pool, "candidate_selector.hidden_projection.weight", dbits);
-            predecessor_cb = try loadRawBuf(rt, &idx, &pool, "candidate_selector.predecessor_codebook");
-            successor_cb = try loadRawBuf(rt, &idx, &pool, "candidate_selector.successor_codebook");
-        }
-
         var layers: [5]NativeDf2Layer = .{ .{}, .{}, .{}, .{}, .{} };
         errdefer for (&layers) |*l| l.deinit(rt);
 
         {
-            const LayerCtx = struct {
+            const LoadCtx = struct {
                 alloc: std.mem.Allocator,
                 rt: *MetalRuntime,
                 idx: *const TensorIndex,
                 pool: *FdPool,
                 bits: u8,
                 dspine: bool,
+                out_mult: f32,
+                fc: *NativeQ4,
+                hidden_norm_f32: *Buf,
+                norm_f32: *Buf,
+                selector_hp: *NativeQ4,
+                predecessor_cb: *Buf,
+                successor_cb: *Buf,
+                ds_codebook: *Buf,
+                ds_read_w: *[5]Buf,
+                ds_write_w: *[5]Buf,
+                ds_packed_w: *Buf,
+                ds_pg_pv_w: *Buf,
+                ds_gate_bias_f32: *Buf,
                 layers: *[5]NativeDf2Layer,
 
-                fn loadOne(ctx: *const @This(), li: usize) !void {
-                    var nb: [256]u8 = undefined;
-                    var l: NativeDf2Layer = .{};
-                    errdefer l.deinit(ctx.rt);
-                    l.input_ln_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.input_layernorm.weight", .{li}));
-                    l.post_attn_ln_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{li}));
-                    l.q_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{li}), ctx.bits);
-                    l.k_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{li}), ctx.bits);
-                    l.v_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{li}), ctx.bits);
-                    l.o_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}), ctx.bits);
-                    l.q_norm_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{li}));
-                    l.k_norm_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{li}));
-                    if (!ctx.dspine) {
-                        l.attn_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{li}));
-                        l.attn_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), ctx.bits);
-                        l.mlp_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{li}));
-                        l.mlp_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), ctx.bits);
+                fn runTask(ctx: *const @This(), task: usize) !void {
+                    if (task < 5) {
+                        const li = task;
+                        var nb: [256]u8 = undefined;
+                        var l: NativeDf2Layer = .{};
+                        errdefer l.deinit(ctx.rt);
+                        l.input_ln_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.input_layernorm.weight", .{li}));
+                        l.post_attn_ln_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{li}));
+                        l.q_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{li}), ctx.bits);
+                        l.k_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{li}), ctx.bits);
+                        l.v_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{li}), ctx.bits);
+                        l.o_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}), ctx.bits);
+                        l.q_norm_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{li}));
+                        l.k_norm_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{li}));
+                        if (!ctx.dspine) {
+                            l.attn_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{li}));
+                            l.attn_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), ctx.bits);
+                            l.mlp_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{li}));
+                            l.mlp_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), ctx.bits);
+                        }
+                        l.gate_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}), ctx.bits);
+                        l.up_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{li}), ctx.bits);
+                        l.down_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{li}), ctx.bits);
+                        ctx.layers[li] = l;
+                        return;
                     }
-                    l.gate_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}), ctx.bits);
-                    l.up_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{li}), ctx.bits);
-                    l.down_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{li}), ctx.bits);
-                    ctx.layers[li] = l;
+                    ctx.fc.* = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, "fc.weight", ctx.bits);
+                    ctx.hidden_norm_f32.* = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, "hidden_norm.weight");
+                    ctx.norm_f32.* = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, "norm.weight");
+                    if (ctx.out_mult != 1.0) {
+                        for (ctx.norm_f32.asSlice(f32)) |*v| v.* *= ctx.out_mult;
+                    }
+                    if (ctx.dspine) {
+                        ctx.ds_codebook.* = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, "selected_prefix_bridge.codebook");
+                        ctx.ds_gate_bias_f32.* = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, "selected_prefix_bridge.gate.bias");
+                        {
+                            const early_info = ctx.idx.get("selected_prefix_bridge.early_read_weights") orelse return error.TensorNotFound;
+                            const early_raw = try ctx.alloc.alloc(u8, @intCast(early_info.data_len));
+                            defer ctx.alloc.free(early_raw);
+                            try ctx.idx.preadInto(ctx.pool, "selected_prefix_bridge.early_read_weights", early_raw);
+                            const slice_bytes = early_raw.len / 4;
+                            for (0..4) |li| {
+                                ctx.ds_read_w[li] = try ctx.rt.allocBuf(slice_bytes, false);
+                                @memcpy(ctx.ds_read_w[li].bytes(), early_raw[li * slice_bytes .. (li + 1) * slice_bytes]);
+                            }
+                            ctx.ds_read_w[4] = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, "selected_prefix_bridge.read_weight");
+                        }
+                        {
+                            const fw_info = ctx.idx.get("selected_prefix_bridge.feature_write_weights") orelse return error.TensorNotFound;
+                            const fw_raw = try ctx.alloc.alloc(u8, @intCast(fw_info.data_len));
+                            defer ctx.alloc.free(fw_raw);
+                            try ctx.idx.preadInto(ctx.pool, "selected_prefix_bridge.feature_write_weights", fw_raw);
+                            const slice_bytes = fw_raw.len / 5;
+                            for (0..5) |li| {
+                                ctx.ds_write_w[li] = try ctx.rt.allocBuf(slice_bytes, false);
+                                @memcpy(ctx.ds_write_w[li].bytes(), fw_raw[li * slice_bytes .. (li + 1) * slice_bytes]);
+                            }
+                        }
+                        const gw_info = ctx.idx.get("selected_prefix_bridge.gate.weight") orelse return error.TensorNotFound;
+                        const part_bytes: usize = @intCast(gw_info.data_len);
+                        ctx.ds_packed_w.* = try ctx.rt.allocBuf(3 * part_bytes, false);
+                        ctx.ds_pg_pv_w.* = try ctx.rt.allocBuf(2 * part_bytes, false);
+                        try ctx.idx.loadConcatAxis0Into(ctx.pool, &.{
+                            "selected_prefix_bridge.gate.weight",
+                            "selected_prefix_bridge.predecessor_gate.weight",
+                            "selected_prefix_bridge.prev.weight",
+                        }, ctx.ds_packed_w.bytes());
+                        @memcpy(ctx.ds_pg_pv_w.bytes(), ctx.ds_packed_w.bytes()[part_bytes .. 3 * part_bytes]);
+                    } else {
+                        ctx.selector_hp.* = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, "candidate_selector.hidden_projection.weight", ctx.bits);
+                        ctx.predecessor_cb.* = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, "candidate_selector.predecessor_codebook");
+                        ctx.successor_cb.* = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, "candidate_selector.successor_codebook");
+                    }
                 }
             };
-            const lctx = LayerCtx{
+            const lctx = LoadCtx{
                 .alloc = allocator,
                 .rt = rt,
                 .idx = &idx,
                 .pool = &pool,
                 .bits = dbits,
                 .dspine = is_dspine,
+                .out_mult = target.output_multiplier,
+                .fc = &fc,
+                .hidden_norm_f32 = &hidden_norm_f32,
+                .norm_f32 = &norm_f32,
+                .selector_hp = &selector_hp,
+                .predecessor_cb = &predecessor_cb,
+                .successor_cb = &successor_cb,
+                .ds_codebook = &ds_codebook,
+                .ds_read_w = &ds_read_w,
+                .ds_write_w = &ds_write_w,
+                .ds_packed_w = &ds_packed_w,
+                .ds_pg_pv_w = &ds_pg_pv_w,
+                .ds_gate_bias_f32 = &ds_gate_bias_f32,
                 .layers = &layers,
             };
-            try parallel_load.parallelFor(5, 5, &lctx, LayerCtx.loadOne);
+            try parallel_load.parallelFor(6, 6, &lctx, LoadCtx.runTask);
         }
 
         var ring0 = try Df2RingSlot.init(rt, cfg.num_key_value_heads, cfg.head_dim, target.subset_split > 0, false);
@@ -1241,6 +1258,83 @@ pub const Qwen4NativeDFlash2 = struct {
         );
         out_lens[0] = copyTreeToSlotOut(&pair.a, &out_toks[0], &out_pars[0]);
         out_lens[1] = copyTreeToSlotOut(&pair.b, &out_toks[1], &out_pars[1]);
+    }
+
+    /// Unified single-slot tap observation: slot 0 uses deferred observe->draft fusion,
+    /// non-zero slots observe directly via batch API.
+    pub fn observeTapSingleSlot(
+        self: *Qwen4NativeDFlash2,
+        slot: usize,
+        tap_bf16: *const anyopaque,
+        verify_len: usize,
+        acc_path: []const i32,
+    ) !void {
+        if (slot == 0) {
+            try self.observeTapDeferred(tap_bf16, @intCast(verify_len), acc_path);
+            return;
+        }
+        var paths: [1][8]i32 = .{@splat(0)};
+        const n_obs = @min(acc_path.len, 8);
+        for (0..n_obs) |i| paths[0][i] = acc_path[i];
+        try self.observeTapBatch(tap_bf16, @intCast(verify_len), &.{slot}, &paths, &.{n_obs});
+    }
+
+    /// Unified batch drafting dispatcher shared across multi-slot runners:
+    /// routes 2-slot joint batches to `draftPairJoint`, general non-empty batches to
+    /// `draftBatch`, and syncs when all slots hit bypass.
+    pub fn draftForBatch(
+        self: *Qwen4NativeDFlash2,
+        batch_size: usize,
+        need_slots: []const usize,
+        need_anchors: []const u32,
+        need_idx: []const usize,
+        use_pair_joint: bool,
+        pair_budget: usize,
+        per_slot_nodes: usize,
+        temps_top_p: ?[2]f32,
+        top_ps_pair: ?[2]f32,
+        slot_seeds: []const u64,
+        out_toks: [][7]u32,
+        out_pars: [][7]i32,
+        out_lens: []usize,
+    ) !void {
+        const n_df2 = need_slots.len;
+        if (batch_size == 2 and n_df2 == 2 and use_pair_joint) {
+            var pair_toks: [2][7]u32 = undefined;
+            var pair_pars: [2][7]i32 = undefined;
+            var pair_lens: [2]usize = .{ 0, 0 };
+            try self.draftPairJoint(
+                .{ need_slots[0], need_slots[1] },
+                .{ need_anchors[0], need_anchors[1] },
+                pair_budget,
+                4,
+                temps_top_p orelse .{ 0.0, 0.0 },
+                top_ps_pair orelse .{ 1.0, 1.0 },
+                .{ slot_seeds[need_idx[0]], slot_seeds[need_idx[1]] },
+                &pair_toks,
+                &pair_pars,
+                &pair_lens,
+            );
+            for (0..2) |k| {
+                const bi = need_idx[k];
+                out_toks[bi] = pair_toks[k];
+                out_pars[bi] = pair_pars[k];
+                out_lens[bi] = @min(pair_lens[k], 7);
+            }
+        } else if (n_df2 > 0) {
+            var b_toks: [16][7]u32 = undefined;
+            var b_pars: [16][7]i32 = undefined;
+            var b_lens: [16]usize = .{0} ** 16;
+            try self.draftBatch(need_slots, need_anchors, per_slot_nodes, b_toks[0..n_df2], b_pars[0..n_df2], b_lens[0..n_df2]);
+            for (0..n_df2) |k| {
+                const bi = need_idx[k];
+                out_toks[bi] = b_toks[k];
+                out_pars[bi] = b_pars[k];
+                out_lens[bi] = @min(b_lens[k], per_slot_nodes);
+            }
+        } else {
+            self.sync();
+        }
     }
 
     pub fn observeTapBatch(

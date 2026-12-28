@@ -105,6 +105,7 @@ pub const EngineLoop = struct {
     running: std.atomic.Value(bool),
     max_batch_size: usize,
     pending_serial: std.ArrayList(*RequestState) = .empty,
+    pending_head: usize = 0,
     speculative_mtp: ?usize,
     spec_max_batch: ?usize,
     embed_queue: ?*EmbedQueue,
@@ -205,12 +206,24 @@ pub const EngineLoop = struct {
         return memory_mod.getProcessFootprintBytes() +| est_add < wired_cap;
     }
 
-    pub fn canAdmitConcurrentSlot(self: *const EngineLoop) bool {
-        return self.canAdmitConcurrentSlotForTokens(0);
-    }
-
     pub fn stop(self: *EngineLoop) void {
         self.running.store(false, .release);
+    }
+
+    fn popPendingSerial(self: *EngineLoop) ?*RequestState {
+        if (self.pending_head >= self.pending_serial.items.len) return null;
+        const req = self.pending_serial.items[self.pending_head];
+        self.pending_head += 1;
+        if (self.pending_head >= self.pending_serial.items.len) {
+            self.pending_serial.clearRetainingCapacity();
+            self.pending_head = 0;
+        } else if (self.pending_head >= 64 and self.pending_head * 2 >= self.pending_serial.items.len) {
+            const rem = self.pending_serial.items.len - self.pending_head;
+            std.mem.copyForwards(*RequestState, self.pending_serial.items[0..rem], self.pending_serial.items[self.pending_head..]);
+            self.pending_serial.shrinkRetainingCapacity(rem);
+            self.pending_head = 0;
+        }
+        return req;
     }
 
     pub fn run(self: *EngineLoop) void {
@@ -235,10 +248,10 @@ pub const EngineLoop = struct {
                     self.processRequest(req);
                 };
             }
-            while (self.pending_serial.items.len > 0) {
+            while (self.pending_head < self.pending_serial.items.len) {
                 if (!self.running.load(.acquire) or g_shutdown_requested.load(.acquire)) break;
                 self.drainEmbedTasks();
-                const req = self.pending_serial.orderedRemove(0);
+                const req = self.popPendingSerial() orelse break;
                 if (req.isCancelled()) {
                     req.completion.deliverError(self.io, "Request cancelled");
                     req.markEngineDone();
@@ -265,8 +278,7 @@ pub const EngineLoop = struct {
         } else |err| {
             std.log.warn("EngineLoop: shutdown request_queue drain failed: {}", .{err});
         }
-        while (self.pending_serial.items.len > 0) {
-            const req = self.pending_serial.orderedRemove(0);
+        while (self.popPendingSerial()) |req| {
             req.completion.deliverError(self.io, "Server shutting down");
             req.markEngineDone();
         }
@@ -539,7 +551,7 @@ pub const EngineLoop = struct {
                 }
             }
         }
-        var i: usize = 0;
+        var i: usize = self.pending_head;
         while (i < self.pending_serial.items.len) {
             const cand = self.pending_serial.items[i];
             if (cand.isCancelled()) {
@@ -553,6 +565,7 @@ pub const EngineLoop = struct {
                     i += 1;
                     continue;
                 }
+                if (i == self.pending_head) return self.popPendingSerial();
                 return self.pending_serial.orderedRemove(i);
             }
             i += 1;
@@ -623,6 +636,12 @@ pub const EngineLoop = struct {
     fn emitNativeToken(self: *EngineLoop, req: *RequestState, tok: u32) !bool {
         var dummy = tok;
         return self.emitNativeBurst(req, &.{tok}, &dummy);
+    }
+
+    fn recordCachedPromptTokens(self: *EngineLoop, nd: *const generation_mod.NativeDecodeOps, req: *RequestState, slot: usize) void {
+        if (nd.lastCachedTokens) |cb| {
+            req.cached_prompt_tokens = @min(cb(self.model.ptr, slot), req.prompt_tokens.len);
+        }
     }
 
     fn prefillNativeSlotWithSampling(
@@ -772,6 +791,7 @@ pub const EngineLoop = struct {
                     if (!ok_mask[i]) continue;
                     const s = admit_slots[i];
                     const r = admit_reqs[i];
+                    st.loop.recordCachedPromptTokens(st.nd, r, s);
                     st.reqs[s] = r;
                     st.owned[s] = admit_owned[i];
                     st.phase[s] = .decoding;
@@ -927,6 +947,7 @@ pub const EngineLoop = struct {
                             break :blk_err null;
                         };
                         if (finished_pf) |pf_done| {
+                            if (prev_off == 0) self.recordCachedPromptTokens(nd, r, pf_s);
                             if (pf_done) {
                                 st.phase[pf_s] = .decoding;
                                 st.prefill_off[pf_s] = r.prompt_tokens.len;
@@ -1028,6 +1049,7 @@ pub const EngineLoop = struct {
         if (use_rep_penalty) initSampler(req);
 
         var first_tok = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf);
+        self.recordCachedPromptTokens(nd, req, 0);
         if (use_rep_penalty or !greedy) {
             first_tok = try self.sampleWithOptionalRepPenalty(
                 req,
@@ -1056,6 +1078,7 @@ pub const EngineLoop = struct {
         defer self.allocator.free(logits_buf);
 
         _ = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf);
+        self.recordCachedPromptTokens(nd, req, 0);
         while (true) {
             try self.prepareGuided(req);
             var res = try req.sampler.sampleSliceInPlace(logits_buf, self.allocator);
@@ -1155,6 +1178,7 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
         decode_steps_during_prefill: usize = 0,
         prefill_in_progress: bool = false,
         slot_len: [16]usize = .{0} ** 16,
+        slot_cached: [16]usize = .{0} ** 16,
 
         fn reset(_: *anyopaque) anyerror!void {}
         fn forward(_: *anyopaque, _: []const u32, _: ?[]f32) anyerror!u32 {
@@ -1164,7 +1188,12 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
         fn prefillSlot(raw: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.slot_len[slot] = tokens.len;
+            self.slot_cached[slot] = if (slot == 1) 2 else 0;
             return @intCast(slot % 4);
+        }
+        fn lastCachedTokens(raw: *anyopaque, slot: usize) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.slot_cached[slot];
         }
         fn prefillSlotChunk(
             raw: *anyopaque,
@@ -1177,6 +1206,7 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
         ) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.chunk_calls += 1;
+            if (offset == 0) self.slot_cached[slot] = 128;
             const take = @min(max_chunk_tokens, full_prompt.len - offset);
             const next_off = offset + take;
             self.slot_len[slot] = next_off;
@@ -1222,6 +1252,7 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
         .reset = &SyntheticEngine.reset,
         .forward = &SyntheticEngine.forward,
         .batch = &batch_ops,
+        .lastCachedTokens = &SyntheticEngine.lastCachedTokens,
     };
     const model = ModelVTable{
         .native_decode = &decode_ops,
@@ -1259,6 +1290,8 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
     try loop.runNativeBatchSession(reqs[0], &decode_ops, &batch_ops, &rel1);
     try std.testing.expect(rel1);
     try std.testing.expectEqual(@as(usize, 8), synth.max_seen_batch);
+    try std.testing.expectEqual(@as(usize, 0), reqs[0].cached_prompt_tokens);
+    try std.testing.expectEqual(@as(usize, 2), reqs[1].cached_prompt_tokens);
     for (reqs) |r| try std.testing.expectEqual(@as(usize, 4), r.token_count);
 
     // 2) Chunked-prefill interleaving: long 600-token prompt arrives while slot 0 decodes.
@@ -1289,4 +1322,5 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
     try std.testing.expect(synth.decode_steps_during_prefill >= 2);
     try std.testing.expectEqual(@as(usize, 6), req_decode.token_count);
     try std.testing.expectEqual(@as(usize, 3), req_long.token_count);
+    try std.testing.expectEqual(@as(usize, 128), req_long.cached_prompt_tokens);
 }

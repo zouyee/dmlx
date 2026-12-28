@@ -79,8 +79,8 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
             },
         }
     }
-    runner.disableSpeculative();
-    return false;
+    std.log.info("[qwen38_native] no companion drafter loaded; using Dual-SAM lookup only", .{});
+    return true;
 }
 
 const Qwen38Adapter = native_adapter.NativeModelAdapter(

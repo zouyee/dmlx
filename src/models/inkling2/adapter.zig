@@ -40,6 +40,7 @@ const Inkling2Adapter = native_adapter.NativeModelAdapter(
             .env_var = "DMLX_INKLING2_DFLASH2_DIR",
             .slug = "inkling-2-mini-dflash2",
             .legacy_name = drafter_companion_dir,
+            .fallback_to_sam = true,
             .local_companion = drafter_companion_dir,
         }),
     },

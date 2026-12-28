@@ -256,6 +256,7 @@ pub const Qwen38NativeRunner = struct {
     df2: ?*native_df2.Qwen4NativeDFlash2 = null,
     ane_split: ?*ane_split_mod.AneSplit = null,
     ane_split_tried: bool = false,
+    last_cached_tokens: [2]usize = .{ 0, 0 },
     extra_slot: ?*ExtraSlot = null,
 
     const ExtraSlot = struct {
@@ -409,7 +410,7 @@ pub const Qwen38NativeRunner = struct {
                 .prefix = prefix,
                 .layers = &layers,
             };
-            try parallel_load.parallelFor(MAX_LAYERS, 4, &wctx, WorkerCtx.loadOne);
+            try parallel_load.parallelFor(MAX_LAYERS, 8, &wctx, WorkerCtx.loadOne);
         }
 
         // Allocate 48 GDN states and 16 FullAttn states
@@ -569,6 +570,10 @@ pub const Qwen38NativeRunner = struct {
         self.pending_reset = true;
     }
 
+    pub fn lastCachedPromptTokens(self: *const Qwen38NativeRunner, slot: usize) usize {
+        return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
+    }
+
     pub fn disableSpeculative(self: *Qwen38NativeRunner) void {
         self.spec.disable();
         if (self.extra_slot) |es| es.spec.disable();
@@ -635,44 +640,35 @@ pub const Qwen38NativeRunner = struct {
         if (self.ane_split_tried or !runtime_config.aneEnabledForModel(1, has_nax)) return null;
         self.ane_split_tried = true;
         const ane_inter_i = runtime_config.resolveDenseAneInter(17408, true);
-        if (ane_inter_i == 17408) {
-            var gate: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
-            var up: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
-            var down: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
-            for (0..MAX_LAYERS) |li| {
-                gate[li] = self.layers[li].mlp_gate.toView();
-                up[li] = self.layers[li].mlp_up.toView();
-                down[li] = self.layers[li].mlp_down.toView();
+        var gate: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
+        var up: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
+        var down: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
+        const toAne = struct {
+            fn f(v: q38_nv.Qwen38Q4View) ane_split_mod.DmlxAneQ4View {
+                return .{ .w_ptr = v.w.ptr, .w_nbytes = v.w.nbytes, .scales_ptr = v.scales.ptr, .scales_nbytes = v.scales.nbytes, .biases_ptr = v.biases.ptr, .biases_nbytes = v.biases.nbytes };
             }
-            const mil = @embedFile("../../metal_infer/ane_split_ffn.mil");
-            self.ane_split = ane_split_mod.ane_split_create(&gate, &up, &down, MAX_LAYERS, mil.ptr, mil.len);
-        } else {
-            var gate: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
-            var up: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
-            var down: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
-            for (0..MAX_LAYERS) |li| {
-                const g = self.layers[li].mlp_gate.toView();
-                const u = self.layers[li].mlp_up.toView();
-                const d = self.layers[li].mlp_down.toView();
-                gate[li] = .{ .w_ptr = g.w.ptr, .w_nbytes = g.w.nbytes, .scales_ptr = g.scales.ptr, .scales_nbytes = g.scales.nbytes, .biases_ptr = g.biases.ptr, .biases_nbytes = g.biases.nbytes };
-                up[li] = .{ .w_ptr = u.w.ptr, .w_nbytes = u.w.nbytes, .scales_ptr = u.scales.ptr, .scales_nbytes = u.scales.nbytes, .biases_ptr = u.biases.ptr, .biases_nbytes = u.biases.nbytes };
-                down[li] = .{ .w_ptr = d.w.ptr, .w_nbytes = d.w.nbytes, .scales_ptr = d.scales.ptr, .scales_nbytes = d.scales.nbytes, .biases_ptr = d.biases.ptr, .biases_nbytes = d.biases.nbytes };
-            }
-            self.ane_split = ane_split_mod.ane_split_create_dims_strided(
-                &gate,
-                &up,
-                &down,
-                MAX_LAYERS,
-                5120,
-                ane_inter_i,
-                17408,
-                128,
-                128,
-                10,
-                null,
-                0,
-            );
+        }.f;
+        for (0..MAX_LAYERS) |li| {
+            gate[li] = toAne(self.layers[li].mlp_gate.toView());
+            up[li] = toAne(self.layers[li].mlp_up.toView());
+            down[li] = toAne(self.layers[li].mlp_down.toView());
         }
+        const mil: ?[]const u8 = if (ane_inter_i == 17408) @embedFile("../../metal_infer/ane_split_ffn.mil") else null;
+        self.ane_split = ane_split_mod.ane_split_create_dims_strided_act(
+            &gate,
+            &up,
+            &down,
+            MAX_LAYERS,
+            5120,
+            ane_inter_i,
+            17408,
+            128,
+            128,
+            10,
+            @intFromEnum(ane_split_mod.ActKind.silu),
+            if (mil) |m| m.ptr else null,
+            if (mil) |m| m.len else 0,
+        );
         if (self.ane_split != null) {
             const ai = ane_split_mod.ane_split_inter(self.ane_split.?);
             std.log.info("[qwen38_native] 2-step hybrid ANE+GPU split prefill enabled (ANE_I={d}, GPU_I={d}, max_rows={d})", .{ ai, 17408 - ai, 2 * ane_split_mod.max_rows });
@@ -809,9 +805,11 @@ pub const Qwen38NativeRunner = struct {
             self.rope_delta = 0;
             self.has_vision_prompt = false;
             is_new_prompt = true;
+            self.last_cached_tokens[0] = 0;
             if (total_vis_rows == 0) {
                 if (self.findBestPrefix(tokens, out_logits_f32 == null)) |snap| {
                     try self.restorePrefixSnapshotSlot(0, &self.gdn_states, &self.attn_states, snap);
+                    self.last_cached_tokens[0] = snap.tokens.len;
                     if (snap.tokens.len == tokens.len and snap.has_next_tok and out_logits_f32 == null) {
                         std.log.info("[qwen38_native] prefix cache exact hit: reused {d}/{d} tokens", .{
                             snap.tokens.len,
@@ -1164,14 +1162,7 @@ pub const Qwen38NativeRunner = struct {
                 d.observeVerifyTree(sample_params != null, verify_ids[0..L], parents[0..L], vout.argmax_ids[0..L]);
             }
             if (vout.tap_bf16) |tp| {
-                if (slot == 0) {
-                    try d.observeTapDeferred(tp, @intCast(L), accepted_path[0..acc_len]);
-                } else {
-                    var paths: [1][8]i32 = .{@splat(0)};
-                    const n_obs = @min(acc_len, 8);
-                    for (0..n_obs) |i| paths[0][i] = accepted_path[i];
-                    try d.observeTapBatch(tp, @intCast(L), &.{slot}, &paths, &.{n_obs});
-                }
+                try d.observeTapSingleSlot(slot, tp, L, accepted_path[0..acc_len]);
             }
         }
         if (vout.gpu_committed == 0) {
@@ -1232,10 +1223,12 @@ pub const Qwen38NativeRunner = struct {
         if (self.df2) |d| try d.resetSlot(1);
         const es = try self.ensureExtraSlot();
         es.clear();
+        self.last_cached_tokens[1] = 0;
 
         var run_tokens = tokens;
         if (self.findBestPrefix(tokens, true)) |snap| {
             try self.restorePrefixSnapshotSlot(1, &es.gdn_states, &es.attn_states, snap);
+            self.last_cached_tokens[1] = snap.tokens.len;
             if (snap.tokens.len == tokens.len and snap.has_next_tok) {
                 std.log.info("[qwen38_native] slot 1 prefix cache exact hit: reused {d}/{d} tokens", .{
                     snap.tokens.len,
@@ -1347,11 +1340,9 @@ pub const Qwen38NativeRunner = struct {
 
         const seed_a: u64 = if (sample_params) |ps| (if (ps[idx0].temperature > 0.0) ps[idx0].rand.int(u64) else 0) else 0;
         const seed_b: u64 = if (sample_params) |ps| (if (ps[idx1].temperature > 0.0) ps[idx1].rand.int(u64) else 0) else 0;
-        const temps_pair: [2]f32 = if (sample_params) |ps| .{ ps[idx0].temperature, ps[idx1].temperature } else .{ 0.0, 0.0 };
-        const top_ps_pair: [2]f32 = if (sample_params) |ps| .{
-            if (ps[idx0].top_p > 0.0 and ps[idx0].top_p <= 1.0) ps[idx0].top_p else 1.0,
-            if (ps[idx1].top_p > 0.0 and ps[idx1].top_p <= 1.0) ps[idx1].top_p else 1.0,
-        } else .{ 1.0, 1.0 };
+        const pair_cfg = native_spec.extractPairTempsTopP(sample_params, idx0, idx1);
+        const temps_pair = pair_cfg.temps;
+        const top_ps_pair = pair_cfg.top_ps;
 
         if (if (self.spec.max_nodes > 0) self.df2 else null) |d| {
             if (!byp_a and !byp_b) {

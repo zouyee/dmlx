@@ -74,6 +74,12 @@ pub const NativeFullAttnState = struct {
 
     /// Ensures the mutable tail KV slab can hold `offset + extra_rows` tokens.
     pub fn ensureTailCap(self: *NativeFullAttnState, rt: *MetalRuntime, extra_rows: i32) !bool {
+        const grew = try self.ensureTailCapDeferred(rt, extra_rows);
+        if (grew) rt.residencyCommit();
+        return grew;
+    }
+
+    pub fn ensureTailCapDeferred(self: *NativeFullAttnState, rt: *MetalRuntime, extra_rows: i32) !bool {
         const need: usize = @intCast(@max(self.offset + extra_rows, 0));
         const old_cap: usize = @intCast(@max(self.tail_cap, 0));
         if (need <= old_cap and !self.k_cache.isEmpty()) return false;
@@ -93,7 +99,6 @@ pub const NativeFullAttnState = struct {
         );
         self.tail_cap = @intCast(new_cap);
         self.state_epoch +%= 1;
-        rt.residencyCommit();
         return true;
     }
 
@@ -233,9 +238,11 @@ pub const Qwen4NativeStates = struct {
     }
 
     pub fn ensureAllTailCaps(self: *Qwen4NativeStates, extra_rows: i32) !void {
+        var grew = false;
         for (self.full) |*f| {
-            _ = try f.ensureTailCap(self.rt, extra_rows);
+            if (try f.ensureTailCapDeferred(self.rt, extra_rows)) grew = true;
         }
+        if (grew) self.rt.residencyCommit();
     }
 
     /// Releases BF16 KV slabs while preserving logical `offset` after promoting

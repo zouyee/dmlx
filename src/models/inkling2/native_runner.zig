@@ -18,6 +18,7 @@ const native_spec = @import("../common/native_speculative.zig");
 const draft_tree = @import("../common/draft_tree.zig");
 const nw = @import("../common/native_weights.zig");
 const parallel_load = @import("../common/parallel_load.zig");
+const kv_slab = @import("../common/kv_slab.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
@@ -219,12 +220,7 @@ const NativeLayerWeights = struct {
 };
 
 fn copyStrided8Heads(dst: [*]u8, dst_stride: usize, src: [*]const u8, src_stride: usize, src_off: usize, copy_bytes: usize) void {
-    for (0..8) |hi| {
-        @memcpy(
-            dst[hi * dst_stride .. hi * dst_stride + copy_bytes],
-            src[hi * src_stride + src_off .. hi * src_stride + src_off + copy_bytes],
-        );
-    }
+    kv_slab.copyStridedHeads(dst, dst_stride, src, src_stride, 8, src_off, copy_bytes);
 }
 
 const NativeVisitState = struct {
@@ -408,6 +404,7 @@ pub const Inkling2NativeRunner = struct {
     spec: native_spec.NativeSpecPlanner,
     prefix_slots: prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS),
     use_q8: bool = true,
+    last_cached_tokens: [4]usize = .{0} ** 4,
     extra_slots: [3]?*ExtraSlot = .{ null, null, null },
     flags: RuntimeFlags = .{},
     has_vision_tower: bool = false,
@@ -522,7 +519,7 @@ pub const Inkling2NativeRunner = struct {
         var pool = FdPool.init(allocator);
         defer pool.deinit();
 
-        var embed_bf16 = try loadEmbedBf16(allocator, &rt, &idx, &pool, "model.language_model.embed_tokens", cfg.vocab_size, cfg.hidden_size);
+        var embed_bf16 = try nw.loadEmbedBf16(allocator, &rt, &idx, &pool, "model.language_model.embed_tokens", cfg.vocab_size, cfg.hidden_size, true);
         errdefer rt.freeBuf(&embed_bf16);
         var embed_norm_bf16 = try loadRawBuf(&rt, &idx, &pool, "model.language_model.embed_norm.weight");
         errdefer rt.freeBuf(&embed_norm_bf16);
@@ -532,7 +529,7 @@ pub const Inkling2NativeRunner = struct {
         errdefer rt.freeBuf(&final_norm_bf16);
         var message_input_query_f32 = try loadF32Buf(allocator, &rt, &idx, &pool, "model.language_model.message_input.query");
         errdefer rt.freeBuf(&message_input_query_f32);
-        var lm_head = try loadQ4Buf(&rt, &idx, &pool, "lm_head", @intCast(cfg.hidden_size), @intCast(cfg.vocab_size));
+        var lm_head = try nw.loadRawQ4(NativeQ4, &rt, &idx, &pool, "lm_head", @intCast(cfg.hidden_size), @intCast(cfg.vocab_size));
         errdefer lm_head.deinit(&rt);
 
         var layers: [MAX_PHYS]NativeLayerWeights = @splat(.{});
@@ -580,7 +577,7 @@ pub const Inkling2NativeRunner = struct {
                     lw.post_attn_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_layernorm.weight", .{p}));
 
                     try loadFusedInProj(ctx.rt, ctx.idx, ctx.pool, sa, local, 2304, &lw);
-                    lw.o_proj = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.o_proj", .{sa}), 3072, 2304);
+                    lw.o_proj = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.o_proj", .{sa}), 3072, 2304);
                     lw.rel_logits_proj_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.rel_logits_proj.proj", .{sa}));
                     lw.q_l2_clip_scale_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.q_l2_clip.scale", .{sa}));
                     lw.rel_l2_clip_scale_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.rel_l2_clip.scale", .{sa}));
@@ -613,7 +610,7 @@ pub const Inkling2NativeRunner = struct {
                 .pool = &pool,
                 .layers = &layers,
             };
-            try parallel_load.parallelFor(MAX_PHYS, 4, &wctx, WorkerCtx.loadOne);
+            try parallel_load.parallelFor(MAX_PHYS, 8, &wctx, WorkerCtx.loadOne);
         }
 
         const use_q8 = runtime_config.defaultKvQuantBits() == 8;
@@ -844,6 +841,10 @@ pub const Inkling2NativeRunner = struct {
                 self.ane_out != null,
             });
         }
+    }
+
+    pub fn lastCachedPromptTokens(self: *const Inkling2NativeRunner, slot: usize) usize {
+        return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
     }
 
     pub fn disableSpeculative(self: *Inkling2NativeRunner) void {
@@ -1176,10 +1177,12 @@ pub const Inkling2NativeRunner = struct {
         const is_new_prompt = (self.visits[0].cache_offset == 0);
         const want_full_logits = (out_logits_f32 != null);
         var pos_off: usize = 0;
+        if (is_new_prompt) self.last_cached_tokens[0] = 0;
         if (is_new_prompt and total_vis_rows == 0) {
             if (self.findPrefixSlot(tokens, want_full_logits, vocab)) |snap| {
                 if (self.restorePrefixSnapshot(snap)) {
                     pos_off = snap.tokens.len;
+                    self.last_cached_tokens[0] = pos_off;
                     std.log.info("[inkling2_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                         pos_off,
                         tokens.len,
@@ -1580,10 +1583,12 @@ pub const Inkling2NativeRunner = struct {
         ink2_nv.inkling2_native_sync(self.eng);
         const es = try self.ensureExtraSlot(slot);
         es.reset();
+        self.last_cached_tokens[slot] = 0;
         var pos_off: usize = 0;
         if (self.findPrefixSlot(tokens, false, 0)) |snap| {
             if (self.restorePrefixSnapshotSlot(snap, &es.visits, slot)) {
                 pos_off = snap.tokens.len;
+                self.last_cached_tokens[slot] = pos_off;
                 std.log.info("[inkling2_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                     slot,
                     pos_off,
@@ -1639,6 +1644,7 @@ pub const Inkling2NativeRunner = struct {
 
         var cur_off = offset;
         if (offset == 0) {
+            self.last_cached_tokens[slot] = 0;
             if (slot == 0) {
                 for (&self.visits) |*v| v.reset();
                 self.spec.reset();
@@ -1768,62 +1774,27 @@ pub const Inkling2NativeRunner = struct {
             }
         }
 
-        var slot_seeds: [4]u64 = .{ 0, 0, 0, 0 };
-        if (sample_params) |ps| {
-            for (0..B) |i| {
-                if (ps[i].temperature > 0.0) slot_seeds[i] = ps[i].rand.int(u64);
-            }
-        }
+        var slot_seeds: [4]u64 = undefined;
+        native_spec.initBatchSeeds(sample_params, slot_seeds[0..B]);
         if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             // Joint calibrated budget of 6 drafts across B=2 stays inside the single M=8 MMA tile
             // (2 anchors + 6 drafts = 8 rows) while dynamically routing drafts to the higher-confidence stream.
-            if (B == 2 and n_need_df2 == 2 and self.flags.use_pair_joint) {
-                var pair_toks: [2][7]u32 = undefined;
-                var pair_pars: [2][7]i32 = undefined;
-                var pair_lens: [2]usize = .{ 0, 0 };
-                const t0: f32 = if (sample_params) |ps| ps[need_df2_idx[0]].temperature else 0.0;
-                const t1: f32 = if (sample_params) |ps| ps[need_df2_idx[1]].temperature else 0.0;
-                const tp0: f32 = if (sample_params) |ps| (if (ps[need_df2_idx[0]].top_p > 0.0 and ps[need_df2_idx[0]].top_p <= 1.0) ps[need_df2_idx[0]].top_p else 1.0) else 1.0;
-                const tp1: f32 = if (sample_params) |ps| (if (ps[need_df2_idx[1]].top_p > 0.0 and ps[need_df2_idx[1]].top_p <= 1.0) ps[need_df2_idx[1]].top_p else 1.0) else 1.0;
-                try df2.draftPairJoint(
-                    .{ need_df2_slots[0], need_df2_slots[1] },
-                    .{ need_df2_ancs[0], need_df2_ancs[1] },
-                    self.flags.b2_budget,
-                    4,
-                    .{ t0, t1 },
-                    .{ tp0, tp1 },
-                    .{ slot_seeds[need_df2_idx[0]], slot_seeds[need_df2_idx[1]] },
-                    &pair_toks,
-                    &pair_pars,
-                    &pair_lens,
-                );
-                for (0..2) |j| {
-                    const bi = need_df2_idx[j];
-                    draft_lens[bi] = @min(pair_lens[j], 7);
-                    draft_toks[bi] = pair_toks[j];
-                    draft_pars[bi] = pair_pars[j];
-                }
-            } else if (n_need_df2 > 0) {
-                var b_toks: [4][7]u32 = undefined;
-                var b_pars: [4][7]i32 = undefined;
-                var b_lens: [4]usize = .{ 0, 0, 0, 0 };
-                try df2.draftBatch(
-                    need_df2_slots[0..n_need_df2],
-                    need_df2_ancs[0..n_need_df2],
-                    max_draft_per_slot,
-                    b_toks[0..n_need_df2],
-                    b_pars[0..n_need_df2],
-                    b_lens[0..n_need_df2],
-                );
-                for (0..n_need_df2) |j| {
-                    const bi = need_df2_idx[j];
-                    draft_lens[bi] = @min(b_lens[j], max_draft_per_slot);
-                    draft_toks[bi] = b_toks[j];
-                    draft_pars[bi] = b_pars[j];
-                }
-            } else {
-                df2.sync();
-            }
+            const pair_cfg = if (B == 2 and n_need_df2 == 2) native_spec.extractPairTempsTopP(sample_params, need_df2_idx[0], need_df2_idx[1]) else native_spec.PairSampleConfig{ .temps = .{ 0.0, 0.0 }, .top_ps = .{ 1.0, 1.0 } };
+            try df2.draftForBatch(
+                B,
+                need_df2_slots[0..n_need_df2],
+                need_df2_ancs[0..n_need_df2],
+                need_df2_idx[0..n_need_df2],
+                self.flags.use_pair_joint,
+                self.flags.b2_budget,
+                max_draft_per_slot,
+                pair_cfg.temps,
+                pair_cfg.top_ps,
+                slot_seeds[0..B],
+                draft_toks[0..B],
+                draft_pars[0..B],
+                draft_lens[0..B],
+            );
         }
 
         var vids: [4][8]u32 = undefined;
@@ -1952,10 +1923,6 @@ pub const Inkling2NativeRunner = struct {
 const loadRawBuf = nw.loadRawBuf;
 const loadF32Buf = nw.loadF32Buf;
 
-fn loadQ4Buf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, k: i32, n: i32) !NativeQ4 {
-    return nw.loadRawQ4(NativeQ4, rt, idx, pool, stem, k, n);
-}
-
 fn loadExperts(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, num_experts: i32, k: i32, n: i32) !NativeExperts {
     var b: [256]u8 = undefined;
     var ex: NativeExperts = .{ .num_experts = num_experts, .k = k, .n = n };
@@ -2065,16 +2032,4 @@ fn loadMsgGates(
         .num_streams = @intCast(gates.len),
         .rank = rank,
     };
-}
-
-fn loadEmbedBf16(
-    alloc: std.mem.Allocator,
-    rt: *MetalRuntime,
-    idx: *const st_mod.TensorIndex,
-    pool: *FdPool,
-    stem: []const u8,
-    vocab: u32,
-    hidden: u32,
-) !Buf {
-    return nw.loadEmbedBf16(alloc, rt, idx, pool, stem, vocab, hidden, true);
 }

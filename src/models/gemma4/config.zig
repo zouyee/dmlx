@@ -134,9 +134,7 @@ pub const Gemma4Config = struct {
         cfg.eoi_token_id = jh.getInt(u32, root, "eoi_token_id", cfg.eoi_token_id);
         cfg.text.tie_word_embeddings = jh.getBool(root, "tie_word_embeddings", cfg.text.tie_word_embeddings);
 
-        if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
-            cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
-            cfg.quant_bits = jh.getInt(u32, q, "bits", cfg.quant_bits);
+        if (jh.parseQuantConfig(root, &cfg.quant_bits, &cfg.quant_group_size)) {
             if (cfg.quant_bits != 4 or cfg.quant_group_size != 64) {
                 if (!@import("builtin").is_test) {
                     std.log.warn("[gemma4] unsupported quantization bits={d} group_size={d} (expected 4-bit g64 or unquantized)", .{ cfg.quant_bits, cfg.quant_group_size });
@@ -211,19 +209,7 @@ pub const Gemma4Config = struct {
         for (0..n_layers) |i| {
             types[i] = if ((i + 1) % 6 == 0) .full_attention else .sliding_attention;
         }
-        if (tc.get("layer_types")) |lt| {
-            if (lt == .array) {
-                for (lt.array.items, 0..) |item, i| {
-                    if (i >= n_layers) break;
-                    if (item == .string) {
-                        types[i] = if (std.mem.eql(u8, item.string, "full_attention"))
-                            .full_attention
-                        else
-                            .sliding_attention;
-                    }
-                }
-            }
-        }
+        jh.parseLayerKinds(LayerKind, tc, "layer_types", "full_attention", .full_attention, .sliding_attention, types);
         cfg.text.layer_types = types;
 
         if (jh.getObject(root, "vision_config")) |vc| {

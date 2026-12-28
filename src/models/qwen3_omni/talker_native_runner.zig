@@ -139,32 +139,20 @@ const NativeKvLayer = struct {
     }
 
     fn ensureCap(self: *NativeKvLayer, rt: *MetalRuntime, needed: i32, used: i32) !void {
-        if (needed <= self.cap) return;
-        var new_cap: i32 = if (self.cap == 0) INITIAL_KV_CAP else self.cap;
-        while (new_cap < needed) new_cap *= 2;
-        const row_bytes: usize = 128 * 2;
-        const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * row_bytes;
-        var nk = try rt.allocBuf(2 * new_head_bytes, false);
-        errdefer rt.freeBuf(&nk);
-        var nv = try rt.allocBuf(2 * new_head_bytes, false);
-        errdefer rt.freeBuf(&nv);
-        if (used > 0 and self.cap > 0) {
-            const old_head_bytes: usize = @as(usize, @intCast(self.cap)) * row_bytes;
-            const used_bytes: usize = @as(usize, @intCast(used)) * row_bytes;
-            const ks: [*]const u8 = @ptrCast(self.k_cache.constPtr().?);
-            const vs: [*]const u8 = @ptrCast(self.v_cache.constPtr().?);
-            const kd: [*]u8 = @ptrCast(nk.ptr().?);
-            const vd: [*]u8 = @ptrCast(nv.ptr().?);
-            for (0..2) |hi| {
-                @memcpy(kd[hi * new_head_bytes .. hi * new_head_bytes + used_bytes], ks[hi * old_head_bytes .. hi * old_head_bytes + used_bytes]);
-                @memcpy(vd[hi * new_head_bytes .. hi * new_head_bytes + used_bytes], vs[hi * old_head_bytes .. hi * old_head_bytes + used_bytes]);
-            }
-        }
-        rt.freeBuf(&self.k_cache);
-        rt.freeBuf(&self.v_cache);
-        self.k_cache = nk;
-        self.v_cache = nv;
-        self.cap = new_cap;
+        const new_cap = try @import("../common/kv_slab.zig").growStridedKvPair(
+            rt,
+            &self.k_cache,
+            &self.v_cache,
+            @intCast(@max(self.cap, 0)),
+            @intCast(@max(used, 0)),
+            @intCast(@max(needed, 0)),
+            2,
+            128 * 2,
+            INITIAL_KV_CAP,
+            1,
+            false,
+        );
+        self.cap = @intCast(new_cap);
     }
 
     fn toView(self: *NativeKvLayer) omni_nv.Qwen3OmniKvView {

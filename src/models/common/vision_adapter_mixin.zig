@@ -13,6 +13,7 @@ const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const gpu_lock = @import("../../gpu_lock.zig");
 const nw = @import("native_weights.zig");
+const st_mod = @import("../../native_loader/safetensors.zig");
 
 pub fn VisionExtra(comptime Encoder: type) type {
     return struct {
@@ -24,6 +25,26 @@ pub fn VisionExtra(comptime Encoder: type) type {
             self.encoder = null;
         }
     };
+}
+
+/// Lazily loads an optional vision encoder exposing `loadIfPresent(alloc, rt, idx, pool, cfg)`
+/// while caller holds `adapter.mu`.
+pub fn ensureVisionIfPresent(comptime Encoder: type, adapter: anytype) !*Encoder {
+    if (adapter.extra.encoder) |v| return v;
+    if (adapter.extra.checked) return error.VisionModelNotLoaded;
+    adapter.extra.checked = true;
+    var idx = try st_mod.buildIndex(adapter.allocator, adapter.model_path);
+    defer idx.deinit();
+    var pool = st_mod.FdPool.init(adapter.allocator);
+    defer pool.deinit();
+    adapter.extra.encoder = try Encoder.loadIfPresent(
+        adapter.allocator,
+        &adapter.runner.rt,
+        &idx,
+        &pool,
+        adapter.runner.cfg,
+    );
+    return adapter.extra.encoder orelse error.VisionModelNotLoaded;
 }
 
 pub const ImageBytes = struct {

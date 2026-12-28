@@ -16,6 +16,7 @@ const ple_mod = @import("ple.zig");
 const df2_mod = @import("../common/native_dflash2.zig");
 const ds2_mod = @import("native_dspine2.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
+const kv_slab = @import("../common/kv_slab.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
@@ -595,18 +596,17 @@ pub const NativePrefixStore = struct {
 
             snap.full_k[fi] = try self.allocator.alloc(u8, n_kv * head_used_bytes);
             snap.full_v[fi] = try self.allocator.alloc(u8, n_kv * head_used_bytes);
-            const k_src: [*]const u8 = @ptrCast(fs.k_cache.constPtr().?);
-            const v_src: [*]const u8 = @ptrCast(fs.v_cache.constPtr().?);
-            for (0..n_kv) |hi| {
-                @memcpy(
-                    snap.full_k[fi][hi * head_used_bytes .. (hi + 1) * head_used_bytes],
-                    k_src[hi * head_cap_bytes .. hi * head_cap_bytes + head_used_bytes],
-                );
-                @memcpy(
-                    snap.full_v[fi][hi * head_used_bytes .. (hi + 1) * head_used_bytes],
-                    v_src[hi * head_cap_bytes .. hi * head_cap_bytes + head_used_bytes],
-                );
-            }
+            kv_slab.copyStridedKvPair(
+                snap.full_k[fi].ptr,
+                snap.full_v[fi].ptr,
+                head_used_bytes,
+                @ptrCast(fs.k_cache.constPtr().?),
+                @ptrCast(fs.v_cache.constPtr().?),
+                head_cap_bytes,
+                n_kv,
+                0,
+                head_used_bytes,
+            );
 
             if (qsa_n_complete[fi] > 0) {
                 if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {
@@ -668,18 +668,17 @@ pub const NativePrefixStore = struct {
             const head_used_bytes = off_u * row_bytes;
             const head_cap_bytes = cap_u * row_bytes;
 
-            const k_dst: [*]u8 = @ptrCast(fs.k_cache.ptr().?);
-            const v_dst: [*]u8 = @ptrCast(fs.v_cache.ptr().?);
-            for (0..n_kv) |hi| {
-                @memcpy(
-                    k_dst[hi * head_cap_bytes .. hi * head_cap_bytes + head_used_bytes],
-                    snap.full_k[fi][hi * head_used_bytes .. (hi + 1) * head_used_bytes],
-                );
-                @memcpy(
-                    v_dst[hi * head_cap_bytes .. hi * head_cap_bytes + head_used_bytes],
-                    snap.full_v[fi][hi * head_used_bytes .. (hi + 1) * head_used_bytes],
-                );
-            }
+            kv_slab.copyStridedKvPair(
+                @ptrCast(fs.k_cache.ptr().?),
+                @ptrCast(fs.v_cache.ptr().?),
+                head_cap_bytes,
+                snap.full_k[fi].ptr,
+                snap.full_v[fi].ptr,
+                head_used_bytes,
+                n_kv,
+                0,
+                head_used_bytes,
+            );
             fs.offset = snap.full_offset;
             fs.state_epoch +%= 1;
 

@@ -437,6 +437,7 @@ pub const OnlineDraftCalibrator = struct {
         feature: f32,
         accepted: bool,
         cap: f32,
+        cap_logit: f64,
     };
 
     const ModeState = struct {
@@ -501,6 +502,7 @@ pub const OnlineDraftCalibrator = struct {
                         .feature = @log(qc / (1.0 - qc)),
                         .accepted = accepted,
                         .cap = c,
+                        .cap_logit = if (c < 1.0) logitF64(@as(f64, c)) else std.math.inf(f64),
                     };
                     if (m.len < MAX_LABELS) {
                         m.labels[m.len] = lbl;
@@ -530,7 +532,7 @@ pub const OnlineDraftCalibrator = struct {
     }
 
     fn isCapped(lbl: Label, z: f64) bool {
-        return lbl.cap < 1.0 and z > logitF64(@as(f64, lbl.cap));
+        return lbl.cap < 1.0 and z > lbl.cap_logit;
     }
 
     fn objective(labels: []const Label, theta: *const [K_PARAMS]f64, prior: *const [K_PARAMS]f64) f64 {

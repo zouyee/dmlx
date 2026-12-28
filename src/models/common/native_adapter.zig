@@ -49,6 +49,7 @@ pub fn NativeModelAdapter(
     const has_release_slot = @hasDecl(Runner, "releaseSlot");
     const has_configure_kv_quant = @hasDecl(Runner, "configureKvQuant");
     const has_configure_prefix_cache = @hasDecl(Runner, "configurePrefixCache");
+    const has_last_cached_tokens = @hasDecl(Runner, "lastCachedPromptTokens");
     const has_extra_deinit = switch (@typeInfo(ExtraState)) {
         .@"struct", .@"union", .@"enum" => @hasDecl(ExtraState, "deinit"),
         else => false,
@@ -176,6 +177,13 @@ pub fn NativeModelAdapter(
             self.runner.releaseSlot(slot);
         }
 
+        fn lastCachedTokens(ptr: *anyopaque, slot: usize) usize {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.lock();
+            defer self.unlock();
+            return self.runner.lastCachedPromptTokens(slot);
+        }
+
         fn configureSpeculativeFn(ptr: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool {
             _ = max_seq_len;
             _ = io;
@@ -237,6 +245,7 @@ pub fn NativeModelAdapter(
             .stepSpeculative = if (has_step_spec) &stepSpeculative else null,
             .stepSpeculativeSampled = if (has_step_spec_sampled) &stepSpeculativeSampled else null,
             .batch = if (has_prefill_slot and has_step_batch and has_release_slot) &batch_ops else null,
+            .lastCachedTokens = if (has_last_cached_tokens) &lastCachedTokens else null,
         };
 
         pub const lifecycle_ops = generation.LifecycleOps{

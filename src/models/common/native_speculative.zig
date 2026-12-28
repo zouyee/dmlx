@@ -530,6 +530,33 @@ pub const SampledTokenResult = struct {
     accepted: bool,
 };
 
+pub fn initBatchSeeds(sample_params: ?[]const generation.NativeSampleParams, seeds: []u64) void {
+    @memset(seeds, 0);
+    if (sample_params) |ps| {
+        for (0..@min(ps.len, seeds.len)) |i| {
+            if (ps[i].temperature > 0.0) seeds[i] = ps[i].rand.int(u64);
+        }
+    }
+}
+
+pub const PairSampleConfig = struct {
+    temps: [2]f32,
+    top_ps: [2]f32,
+};
+
+pub fn extractPairTempsTopP(sample_params: ?[]const generation.NativeSampleParams, idx0: usize, idx1: usize) PairSampleConfig {
+    const ps = sample_params orelse return .{ .temps = .{ 0.0, 0.0 }, .top_ps = .{ 1.0, 1.0 } };
+    const p0 = ps[idx0];
+    const p1 = ps[idx1];
+    return .{
+        .temps = .{ p0.temperature, p1.temperature },
+        .top_ps = .{
+            if (p0.top_p > 0.0 and p0.top_p <= 1.0) p0.top_p else 1.0,
+            if (p1.top_p > 0.0 and p1.top_p <= 1.0) p1.top_p else 1.0,
+        },
+    };
+}
+
 const TopKTopPState = struct {
     top_vals: [256]f32,
     top_ids: [256]u32,

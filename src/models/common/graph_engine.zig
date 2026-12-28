@@ -502,54 +502,43 @@ pub const DmlxGraphEngine = struct {
                 const lw = &ctx.layers[li];
                 const is_g = ctx.store.isGguf();
                 var lnbuf: [256]u8 = undefined;
+                const NameFmt = struct {
+                    buf: *[256]u8,
+                    is_g: bool,
+                    pfx: []const u8,
+                    li: usize,
+                    fn fmt(f: *const @This(), g_suf: []const u8, hf_suf: []const u8) ![]const u8 {
+                        return if (f.is_g)
+                            std.fmt.bufPrint(f.buf, "blk.{d}.{s}", .{ f.li, g_suf })
+                        else
+                            std.fmt.bufPrint(f.buf, "{s}.layers.{d}.{s}", .{ f.pfx, f.li, hf_suf });
+                    }
+                    fn loadVec(f: *const @This(), c: anytype, g_suf: []const u8, hf_suf: []const u8, len: usize) !DmlxBuf {
+                        return nw.loadVectorF32Buf(c.rt, c.store, c.pool, try f.fmt(g_suf, hf_suf), len, true, c.allocator);
+                    }
+                    fn loadLin(f: *const @This(), c: anytype, g_suf: []const u8, hf_suf: []const u8, rows: usize, cols: usize) !nw.NativeLinear {
+                        return loadCheckedLinear(c.rt, c.store, c.pool, try f.fmt(g_suf, hf_suf), rows, cols, c.recipe.quant_bits, c.recipe.quant_group_size, c.recipe.prefer_q4_weights, true, c.allocator);
+                    }
+                };
+                const nf = NameFmt{ .buf = &lnbuf, .is_g = is_g, .pfx = ctx.recipe.weight_prefix, .li = li };
                 lw.layer_scalar = lr.layer_scalar;
 
-                const in_norm_n = if (is_g)
-                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_norm.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.input_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
-                lw.input_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, in_norm_n, ctx.recipe.hidden_size, true, ctx.allocator);
-
+                lw.input_norm = try nf.loadVec(ctx, "attn_norm.weight", "input_layernorm.weight", ctx.recipe.hidden_size);
                 if (lr.has_post_attn_norm) {
-                    const pan = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.post_attention_norm.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.post_attention_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
-                    lw.post_attn_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, pan, ctx.recipe.hidden_size, true, ctx.allocator);
+                    lw.post_attn_norm = try nf.loadVec(ctx, "post_attention_norm.weight", "post_attention_layernorm.weight", ctx.recipe.hidden_size);
                 }
                 if (lr.has_pre_ffn_norm) {
-                    const pfn = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_norm.weight", .{li})
-                    else if (lr.has_post_attn_norm)
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.pre_feedforward_layernorm.weight", .{ ctx.recipe.weight_prefix, li })
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.post_attention_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
-                    lw.pre_ffn_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, pfn, ctx.recipe.hidden_size, true, ctx.allocator);
+                    const hf_pfn: []const u8 = if (lr.has_post_attn_norm) "pre_feedforward_layernorm.weight" else "post_attention_layernorm.weight";
+                    lw.pre_ffn_norm = try nf.loadVec(ctx, "ffn_norm.weight", hf_pfn, ctx.recipe.hidden_size);
                 }
                 if (lr.has_post_ffn_norm) {
-                    const post_ffn = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.post_ffw_norm.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.post_feedforward_layernorm.weight", .{ ctx.recipe.weight_prefix, li });
-                    lw.post_ffn_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, post_ffn, ctx.recipe.hidden_size, true, ctx.allocator);
+                    lw.post_ffn_norm = try nf.loadVec(ctx, "post_ffw_norm.weight", "post_feedforward_layernorm.weight", ctx.recipe.hidden_size);
                 }
-                if (lr.has_q_norm) {
-                    const qn = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_q_norm.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.q_norm.weight", .{ ctx.recipe.weight_prefix, li });
-                    lw.q_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, qn, lr.head_dim, true, ctx.allocator);
-                }
-                if (lr.has_k_norm) {
-                    const kn = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_k_norm.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.k_norm.weight", .{ ctx.recipe.weight_prefix, li });
-                    lw.k_norm = try nw.loadVectorF32Buf(ctx.rt, ctx.store, ctx.pool, kn, lr.head_dim, true, ctx.allocator);
-                }
+                if (lr.has_q_norm) lw.q_norm = try nf.loadVec(ctx, "attn_q_norm.weight", "self_attn.q_norm.weight", lr.head_dim);
+                if (lr.has_k_norm) lw.k_norm = try nf.loadVec(ctx, "attn_k_norm.weight", "self_attn.k_norm.weight", lr.head_dim);
 
                 if (!is_g) {
-                    const ls_name = try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.layer_scalar", .{ ctx.recipe.weight_prefix, li });
+                    const ls_name = try nf.fmt("", "layer_scalar");
                     if (ctx.store.hasTensor(ls_name)) {
                         var one: [1]f32 = undefined;
                         try ctx.store.loadVectorF32(ctx.pool, ls_name, &one, ctx.allocator);
@@ -557,52 +546,19 @@ pub const DmlxGraphEngine = struct {
                     }
                 }
 
-                const qn = if (is_g)
-                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_q.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.q_proj", .{ ctx.recipe.weight_prefix, li });
-                lw.q_proj = try loadCheckedLinear(ctx.rt, ctx.store, ctx.pool, qn, lr.n_heads * lr.head_dim, ctx.recipe.hidden_size, ctx.recipe.quant_bits, ctx.recipe.quant_group_size, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
-
-                const kn = if (is_g)
-                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_k.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.k_proj", .{ ctx.recipe.weight_prefix, li });
-                lw.k_proj = try loadCheckedLinear(ctx.rt, ctx.store, ctx.pool, kn, lr.n_kv_heads * lr.head_dim, ctx.recipe.hidden_size, ctx.recipe.quant_bits, ctx.recipe.quant_group_size, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
-
+                lw.q_proj = try nf.loadLin(ctx, "attn_q.weight", "self_attn.q_proj", lr.n_heads * lr.head_dim, ctx.recipe.hidden_size);
+                lw.k_proj = try nf.loadLin(ctx, "attn_k.weight", "self_attn.k_proj", lr.n_kv_heads * lr.head_dim, ctx.recipe.hidden_size);
                 if (!lr.k_eq_v) {
-                    const vn = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_v.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.v_proj", .{ ctx.recipe.weight_prefix, li });
-                    lw.v_proj = try loadCheckedLinear(ctx.rt, ctx.store, ctx.pool, vn, lr.n_kv_heads * lr.head_dim, ctx.recipe.hidden_size, ctx.recipe.quant_bits, ctx.recipe.quant_group_size, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+                    lw.v_proj = try nf.loadLin(ctx, "attn_v.weight", "self_attn.v_proj", lr.n_kv_heads * lr.head_dim, ctx.recipe.hidden_size);
                 }
-
-                const on = if (is_g)
-                    try std.fmt.bufPrint(&lnbuf, "blk.{d}.attn_output.weight", .{li})
-                else
-                    try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.self_attn.o_proj", .{ ctx.recipe.weight_prefix, li });
-                lw.o_proj = try loadCheckedLinear(ctx.rt, ctx.store, ctx.pool, on, ctx.recipe.hidden_size, lr.n_heads * lr.head_dim, ctx.recipe.quant_bits, ctx.recipe.quant_group_size, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+                lw.o_proj = try nf.loadLin(ctx, "attn_output.weight", "self_attn.o_proj", ctx.recipe.hidden_size, lr.n_heads * lr.head_dim);
 
                 if (lr.moe) |moe_cfg| {
                     try loadLayerMoeWeights(ctx.rt, ctx.store, ctx.pool, ctx.recipe, li, moe_cfg, lw, ctx.pin_routed_experts, ctx.allocator);
                 } else {
-                    const gn = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_gate.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.mlp.gate_proj", .{ ctx.recipe.weight_prefix, li });
-                    lw.gate_proj = try loadCheckedLinear(ctx.rt, ctx.store, ctx.pool, gn, lr.intermediate_size, ctx.recipe.hidden_size, ctx.recipe.quant_bits, ctx.recipe.quant_group_size, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
-
-                    const un = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_up.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.mlp.up_proj", .{ ctx.recipe.weight_prefix, li });
-                    lw.up_proj = try loadCheckedLinear(ctx.rt, ctx.store, ctx.pool, un, lr.intermediate_size, ctx.recipe.hidden_size, ctx.recipe.quant_bits, ctx.recipe.quant_group_size, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
-
-                    const dn = if (is_g)
-                        try std.fmt.bufPrint(&lnbuf, "blk.{d}.ffn_down.weight", .{li})
-                    else
-                        try std.fmt.bufPrint(&lnbuf, "{s}.layers.{d}.mlp.down_proj", .{ ctx.recipe.weight_prefix, li });
-                    lw.down_proj = try loadCheckedLinear(ctx.rt, ctx.store, ctx.pool, dn, ctx.recipe.hidden_size, lr.intermediate_size, ctx.recipe.quant_bits, ctx.recipe.quant_group_size, ctx.recipe.prefer_q4_weights, true, ctx.allocator);
+                    lw.gate_proj = try nf.loadLin(ctx, "ffn_gate.weight", "mlp.gate_proj", lr.intermediate_size, ctx.recipe.hidden_size);
+                    lw.up_proj = try nf.loadLin(ctx, "ffn_up.weight", "mlp.up_proj", lr.intermediate_size, ctx.recipe.hidden_size);
+                    lw.down_proj = try nf.loadLin(ctx, "ffn_down.weight", "mlp.down_proj", ctx.recipe.hidden_size, lr.intermediate_size);
                 }
             }
         };
@@ -616,7 +572,7 @@ pub const DmlxGraphEngine = struct {
             .allocator = allocator,
         };
         if (recipe.layers.len > 1) {
-            try parallel_load.parallelFor(recipe.layers.len, 4, &lctx, LayerLoadCtx.loadOne);
+            try parallel_load.parallelFor(recipe.layers.len, 8, &lctx, LayerLoadCtx.loadOne);
         } else if (recipe.layers.len == 1) {
             try LayerLoadCtx.loadOne(&lctx, 0);
         }
@@ -930,7 +886,7 @@ pub const DmlxGraphEngine = struct {
                         .sliding_window = @intCast(lr.sliding_window),
                         .scale = eff_scale,
                     },
-                }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
+                }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 32, 1, 1 });
             }
 
             // O-projection + optional post-attention norm + residual add
@@ -1219,6 +1175,25 @@ fn loadCheckedLinear(
     return lin;
 }
 
+fn probeLayerCandidate(
+    store: *const TensorStore,
+    nbuf: *[256]u8,
+    pfx: []const u8,
+    li: usize,
+    cands: []const []const u8,
+    comptime linear_probe: bool,
+) !?[]const u8 {
+    for (cands) |cand| {
+        const name = try std.fmt.bufPrint(nbuf, "{s}.layers.{d}.{s}", .{ pfx, li, cand });
+        if (linear_probe) {
+            if (store.describeLinear(name)) |_| return name else |_| {}
+        } else {
+            if (store.hasTensor(name)) return name;
+        }
+    }
+    return null;
+}
+
 fn loadLayerMoeWeights(
     rt: *MetalRuntime,
     store: *const TensorStore,
@@ -1234,61 +1209,28 @@ fn loadLayerMoeWeights(
     var nbuf: [256]u8 = undefined;
 
     // 1. Router projection (keep BF16/F32 precision for exact top-K routing)
-    if (is_gguf) {
-        const rn = try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp.weight", .{li});
-        lw.router_proj = try nw.loadLinearFromStore(rt, store, pool, rn, false, true, allocator);
-    } else {
-        const router_cands = [_][]const u8{
-            "mlp.gate",
-            "block_sparse_moe.gate",
-            "router.proj",
-            "mlp.router",
-        };
-        var loaded_router = false;
-        for (router_cands) |cand| {
-            const rn = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.{s}", .{ recipe.weight_prefix, li, cand });
-            if (store.describeLinear(rn)) |_| {
-                lw.router_proj = try nw.loadLinearFromStore(rt, store, pool, rn, false, true, allocator);
-                loaded_router = true;
-                break;
-            } else |_| {}
-        }
-        if (!loaded_router) return error.MoeRouterNotFound;
-    }
+    const router_name: []const u8 = if (is_gguf)
+        try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp.weight", .{li})
+    else
+        (try probeLayerCandidate(store, &nbuf, recipe.weight_prefix, li, &.{ "mlp.gate", "block_sparse_moe.gate", "router.proj", "mlp.router" }, true)) orelse
+            return error.MoeRouterNotFound;
+    lw.router_proj = try nw.loadLinearFromStore(rt, store, pool, router_name, false, true, allocator);
 
     // 2. Optional router bias (`e_score_correction_bias` / `gate.bias` / `ffn_gate_inp.bias`)
     if (moe_cfg.has_router_bias) {
-        if (is_gguf) {
+        const bias_name: ?[]const u8 = if (is_gguf) blk_b: {
             const bn = try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp.bias", .{li});
-            if (store.hasTensor(bn)) {
-                lw.router_bias = try nw.loadVectorF32Buf(rt, store, pool, bn, moe_cfg.num_experts, true, allocator);
-            }
-        } else {
-            const bias_cands = [_][]const u8{
-                "mlp.gate.e_score_correction_bias",
-                "mlp.gate.bias",
-                "block_sparse_moe.gate.bias",
-                "router.proj.bias",
-            };
-            for (bias_cands) |bc| {
-                const bn = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.{s}", .{ recipe.weight_prefix, li, bc });
-                if (store.hasTensor(bn)) {
-                    lw.router_bias = try nw.loadVectorF32Buf(rt, store, pool, bn, moe_cfg.num_experts, true, allocator);
-                    break;
-                }
-            }
+            break :blk_b if (store.hasTensor(bn)) bn else null;
+        } else try probeLayerCandidate(store, &nbuf, recipe.weight_prefix, li, &.{ "mlp.gate.e_score_correction_bias", "mlp.gate.bias", "block_sparse_moe.gate.bias", "router.proj.bias" }, false);
+        if (bias_name) |bn| {
+            lw.router_bias = try nw.loadVectorF32Buf(rt, store, pool, bn, moe_cfg.num_experts, true, allocator);
         }
     }
 
     // 3. Optional per-expert output scale (e.g. Gemma 4 `router.per_expert_scale`)
     if (moe_cfg.has_per_expert_scale and !is_gguf) {
-        const ps_cands = [_][]const u8{ "router.per_expert_scale", "mlp.router.per_expert_scale", "mlp.per_expert_scale" };
-        for (ps_cands) |psc| {
-            const pn = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.{s}", .{ recipe.weight_prefix, li, psc });
-            if (store.hasTensor(pn)) {
-                lw.per_expert_scale = try nw.loadVectorF32Buf(rt, store, pool, pn, moe_cfg.num_experts, true, allocator);
-                break;
-            }
+        if (try probeLayerCandidate(store, &nbuf, recipe.weight_prefix, li, &.{ "router.per_expert_scale", "mlp.router.per_expert_scale", "mlp.per_expert_scale" }, false)) |pn| {
+            lw.per_expert_scale = try nw.loadVectorF32Buf(rt, store, pool, pn, moe_cfg.num_experts, true, allocator);
         }
     }
 
@@ -1309,51 +1251,44 @@ fn loadLayerMoeWeights(
 
     // 5. Optional shared dense expert or parallel dense MLP
     if (moe_cfg.shared_intermediate_size > 0 or moe_cfg.has_parallel_dense_mlp) {
-        const exp_shared_inter = if (moe_cfg.shared_intermediate_size > 0) moe_cfg.shared_intermediate_size else recipe.layers[li].intermediate_size;
-        var loaded_shared = false;
+        const si = if (moe_cfg.shared_intermediate_size > 0) moe_cfg.shared_intermediate_size else recipe.layers[li].intermediate_size;
+        const g_sufs: [3][]const u8 = if (is_gguf)
+            .{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" }
+        else
+            .{ "gate_proj", "up_proj", "down_proj" };
+        var matched_stem_buf: [192]u8 = undefined;
+        var matched_stem: ?[]const u8 = null;
         if (is_gguf) {
-            const sg = try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_shexp.weight", .{li});
-            if (store.hasTensor(sg)) {
-                lw.shared_gate_proj = try loadCheckedLinear(rt, store, pool, sg, exp_shared_inter, recipe.hidden_size, recipe.quant_bits, recipe.quant_group_size, recipe.prefer_q4_weights, true, allocator);
-                const su = try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_up_shexp.weight", .{li});
-                lw.shared_up_proj = try loadCheckedLinear(rt, store, pool, su, exp_shared_inter, recipe.hidden_size, recipe.quant_bits, recipe.quant_group_size, recipe.prefer_q4_weights, true, allocator);
-                const sd = try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_down_shexp.weight", .{li});
-                lw.shared_down_proj = try loadCheckedLinear(rt, store, pool, sd, recipe.hidden_size, exp_shared_inter, recipe.quant_bits, recipe.quant_group_size, recipe.prefer_q4_weights, true, allocator);
-                loaded_shared = true;
-                if (moe_cfg.has_shared_gate) {
-                    const sgn = try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp_shexp.weight", .{li});
-                    if (store.hasTensor(sgn)) {
-                        lw.shared_expert_gate = try nw.loadLinearFromStore(rt, store, pool, sgn, false, true, allocator);
-                    }
-                }
-            }
+            const sg = try std.fmt.bufPrint(&nbuf, "blk.{d}.{s}", .{ li, g_sufs[0] });
+            if (store.hasTensor(sg)) matched_stem = try std.fmt.bufPrint(&matched_stem_buf, "blk.{d}", .{li});
         } else {
-            const sh_cands = [_][]const u8{
-                "mlp.shared_expert",
-                "mlp.shared_experts",
-                "mlp",
-            };
-            for (sh_cands) |sc| {
-                if (std.mem.eql(u8, sc, "mlp") and !moe_cfg.has_parallel_dense_mlp) continue;
+            const cands = if (moe_cfg.has_parallel_dense_mlp)
+                &[_][]const u8{ "mlp.shared_expert", "mlp.shared_experts", "mlp" }
+            else
+                &[_][]const u8{ "mlp.shared_expert", "mlp.shared_experts" };
+            for (cands) |sc| {
                 const sg = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.{s}.gate_proj", .{ recipe.weight_prefix, li, sc });
                 if (store.describeLinear(sg)) |_| {
-                    lw.shared_gate_proj = try loadCheckedLinear(rt, store, pool, sg, exp_shared_inter, recipe.hidden_size, recipe.quant_bits, recipe.quant_group_size, recipe.prefer_q4_weights, true, allocator);
-                    const su = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.{s}.up_proj", .{ recipe.weight_prefix, li, sc });
-                    lw.shared_up_proj = try loadCheckedLinear(rt, store, pool, su, exp_shared_inter, recipe.hidden_size, recipe.quant_bits, recipe.quant_group_size, recipe.prefer_q4_weights, true, allocator);
-                    const sd = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.{s}.down_proj", .{ recipe.weight_prefix, li, sc });
-                    lw.shared_down_proj = try loadCheckedLinear(rt, store, pool, sd, recipe.hidden_size, exp_shared_inter, recipe.quant_bits, recipe.quant_group_size, recipe.prefer_q4_weights, true, allocator);
-                    loaded_shared = true;
+                    matched_stem = try std.fmt.bufPrint(&matched_stem_buf, "{s}.layers.{d}.{s}", .{ recipe.weight_prefix, li, sc });
                     break;
                 } else |_| {}
             }
-            if (moe_cfg.has_shared_gate) {
-                const sgn = try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.mlp.shared_expert_gate", .{ recipe.weight_prefix, li });
-                if (store.describeLinear(sgn)) |_| {
-                    lw.shared_expert_gate = try nw.loadLinearFromStore(rt, store, pool, sgn, false, true, allocator);
-                } else |_| {}
-            }
         }
-        if (!loaded_shared) return error.MissingSharedExpert;
+        const stem = matched_stem orelse return error.MissingSharedExpert;
+        const dims = [3][2]usize{ .{ si, recipe.hidden_size }, .{ si, recipe.hidden_size }, .{ recipe.hidden_size, si } };
+        const dsts = [3]*nw.NativeLinear{ &lw.shared_gate_proj, &lw.shared_up_proj, &lw.shared_down_proj };
+        for (0..3) |pi| {
+            const nm = try std.fmt.bufPrint(&nbuf, "{s}.{s}", .{ stem, g_sufs[pi] });
+            dsts[pi].* = try loadCheckedLinear(rt, store, pool, nm, dims[pi][0], dims[pi][1], recipe.quant_bits, recipe.quant_group_size, recipe.prefer_q4_weights, true, allocator);
+        }
+        if (moe_cfg.has_shared_gate) {
+            const sgn = if (is_gguf)
+                try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp_shexp.weight", .{li})
+            else
+                try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.mlp.shared_expert_gate", .{ recipe.weight_prefix, li });
+            const exists = if (is_gguf) store.hasTensor(sgn) else if (store.describeLinear(sgn)) |_| true else |_| false;
+            if (exists) lw.shared_expert_gate = try nw.loadLinearFromStore(rt, store, pool, sgn, false, true, allocator);
+        }
     }
 }
 

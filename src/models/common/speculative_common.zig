@@ -100,9 +100,33 @@ pub const DrafterHookSpec = struct {
     slug: []const u8 = "",
     legacy_name: []const u8 = "",
     set_max_nodes_before: bool = false,
+    /// When true, missing or failed neural drafter initialization keeps lossless
+    /// Dual-SAM lookup active instead of forcing plain decode. Explicit
+    /// `--no-speculative`, `depth == 0`, and catalog `pref == "none"` still
+    /// disable speculative decoding completely.
+    fallback_to_sam: bool = false,
     resolver: ?*const fn (std.mem.Allocator) anyerror!?[]u8 = null,
     local_companion: ?[]const u8 = null,
 };
+
+fn finishWithoutNeuralDrafter(
+    comptime RunnerT: type,
+    comptime spec: DrafterHookSpec,
+    runner: *RunnerT,
+    depth: usize,
+) bool {
+    if (comptime spec.fallback_to_sam) {
+        const eff = @min(depth, 7);
+        runner.spec.setMaxNodes(eff);
+        if (comptime @hasField(RunnerT, "max_draft_nodes")) {
+            runner.max_draft_nodes = eff;
+        }
+        std.log.info("[{s}] no companion drafter loaded; using Dual-SAM lookup only", .{spec.log_tag});
+        return true;
+    }
+    runner.disableSpeculative();
+    return false;
+}
 
 fn configureDrafterCommon(
     comptime RunnerT: type,
@@ -139,15 +163,13 @@ fn configureDrafterCommon(
     }
     const dir_opt: ?[]u8 = if (comptime spec.resolver) |res_fn|
         res_fn(allocator) catch |err| {
-            std.log.warn("[{s}] drafter dir resolution failed ({}); staying in plain decode", .{ spec.log_tag, err });
-            runner.disableSpeculative();
-            return false;
+            std.log.warn("[{s}] drafter dir resolution failed ({})", .{ spec.log_tag, err });
+            return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
         }
     else
         resolveDrafterDir(allocator, spec.env_var.?, spec.slug, spec.legacy_name) catch |err| {
-            std.log.warn("[{s}] drafter dir resolution failed ({}); staying in plain decode", .{ spec.log_tag, err });
-            runner.disableSpeculative();
-            return false;
+            std.log.warn("[{s}] drafter dir resolution failed ({})", .{ spec.log_tag, err });
+            return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
         };
     defer if (dir_opt) |d| allocator.free(d);
 
@@ -173,14 +195,10 @@ fn configureDrafterCommon(
         break :blk_loc null;
     };
 
-    const dir = chosen_dir orelse {
-        runner.disableSpeculative();
-        return false;
-    };
+    const dir = chosen_dir orelse return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
     runner.enableDFlash2(dir, depth) catch |err| {
-        std.log.warn("[{s}] Zero-MLX native drafter init failed ({}); staying in plain decode", .{ spec.log_tag, err });
-        runner.disableSpeculative();
-        return false;
+        std.log.warn("[{s}] Zero-MLX native drafter init failed ({})", .{ spec.log_tag, err });
+        return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
     };
     return true;
 }
@@ -209,4 +227,88 @@ test "speculative_common.selectVocabSplit: tier escalation and trail bypass" {
     try std.testing.expectEqual(@as(i32, 0), selectVocabSplit(160000, &.{12}));
     // Special control tokens >= vocab_trail do not force full-vocab fallback.
     try std.testing.expectEqual(vocab_split_fast, selectVocabSplit(248046, &.{ 248044, 12 }));
+}
+
+test "speculative_common.configureDrafterCommon: SAM fallback preserves explicit disable and falls back on missing/failing drafter" {
+    const SpecStub = struct {
+        max_nodes: usize = 0,
+        pub fn setMaxNodes(self: *@This(), n: usize) void {
+            self.max_nodes = n;
+        }
+    };
+    const RunnerStub = struct {
+        spec: SpecStub = .{},
+        max_draft_nodes: usize = 0,
+        disabled: bool = false,
+        fail_enable: bool = false,
+
+        pub fn disableSpeculative(self: *@This()) void {
+            self.disabled = true;
+            self.max_draft_nodes = 0;
+            self.spec.max_nodes = 0;
+        }
+
+        pub fn enableDFlash2(self: *@This(), _: []const u8, depth: usize) !void {
+            if (self.fail_enable) return error.DrafterLoadFailed;
+            self.max_draft_nodes = depth;
+            self.spec.setMaxNodes(@min(depth, 7));
+        }
+    };
+
+    const ResolverNone = struct {
+        fn resolve(_: std.mem.Allocator) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    const ResolverDir = struct {
+        fn resolve(alloc: std.mem.Allocator) anyerror!?[]u8 {
+            return try alloc.dupe(u8, "/nonexistent/dflash2");
+        }
+    };
+
+    const sam_hook = makeConfigureHook(RunnerStub, .{
+        .log_tag = "test_sam",
+        .fallback_to_sam = true,
+        .set_max_nodes_before = true,
+        .resolver = &ResolverNone.resolve,
+    });
+    const strict_hook = makeConfigureHook(RunnerStub, .{
+        .log_tag = "test_strict",
+        .fallback_to_sam = false,
+        .resolver = &ResolverNone.resolve,
+    });
+    const fail_sam_hook = makeConfigureHook(RunnerStub, .{
+        .log_tag = "test_fail_sam",
+        .fallback_to_sam = true,
+        .resolver = &ResolverDir.resolve,
+    });
+
+    // Explicit --no-speculative (null) or depth=0 disables even with fallback_to_sam.
+    var r_off = RunnerStub{};
+    try std.testing.expect(!sam_hook(&r_off, std.testing.allocator, null));
+    try std.testing.expect(r_off.disabled);
+    try std.testing.expectEqual(@as(usize, 0), r_off.spec.max_nodes);
+
+    var r_zero = RunnerStub{};
+    try std.testing.expect(!sam_hook(&r_zero, std.testing.allocator, 0));
+    try std.testing.expect(r_zero.disabled);
+
+    // Missing drafter with fallback_to_sam keeps Dual-SAM active at min(depth, 7).
+    var r_sam = RunnerStub{};
+    try std.testing.expect(sam_hook(&r_sam, std.testing.allocator, 9));
+    try std.testing.expect(!r_sam.disabled);
+    try std.testing.expectEqual(@as(usize, 7), r_sam.spec.max_nodes);
+    try std.testing.expectEqual(@as(usize, 7), r_sam.max_draft_nodes);
+
+    // Failed enableDFlash2 with fallback_to_sam also preserves Dual-SAM.
+    var r_fail_sam = RunnerStub{ .fail_enable = true };
+    try std.testing.expect(fail_sam_hook(&r_fail_sam, std.testing.allocator, 5));
+    try std.testing.expect(!r_fail_sam.disabled);
+    try std.testing.expectEqual(@as(usize, 5), r_fail_sam.spec.max_nodes);
+    try std.testing.expectEqual(@as(usize, 5), r_fail_sam.max_draft_nodes);
+
+    // fallback_to_sam=false disables speculative decoding when drafter is absent.
+    var r_strict = RunnerStub{};
+    try std.testing.expect(!strict_hook(&r_strict, std.testing.allocator, 7));
+    try std.testing.expect(r_strict.disabled);
 }

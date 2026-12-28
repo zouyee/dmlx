@@ -169,6 +169,9 @@ pub const NativeDecodeOps = struct {
     ) anyerror!usize = null,
     /// Optional multi-slot continuous batching hooks.
     batch: ?*const NativeBatchOps = null,
+    /// Optional hook returning prompt tokens served from L1/L2 prefix cache on
+    /// the most recent prefill for `slot` (0 on cache miss).
+    lastCachedTokens: ?*const fn (ctx: *anyopaque, slot: usize) usize = null,
 };
 
 /// Declarative tool-call framing protocol for response/stream splitters.

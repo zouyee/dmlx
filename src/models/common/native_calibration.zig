@@ -70,12 +70,22 @@ pub const NativeCalibration = struct {
     total_updates: u32 = 0,
     dirty: bool = false,
     probe_counter: u32 = 0,
+    pair_gate_enabled: bool = true,
+
+    fn readPairGateEnabled() bool {
+        if (std.c.getenv("DMLX_SPEC_PAIR_GATE")) |raw| {
+            const s = std.mem.span(raw);
+            if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+        }
+        return true;
+    }
 
     pub fn init(allocator: std.mem.Allocator, model_id: []const u8) NativeCalibration {
         var self = NativeCalibration{
             .allocator = allocator,
             .enabled = std.c.getenv("DMLX_NO_ADAPTIVE_DRAFT") == null,
             .persist_enabled = std.c.getenv("DMLX_NO_CALIBRATION") == null,
+            .pair_gate_enabled = readPairGateEnabled(),
         };
         self.hw_sig_len = detectHardwareSignature(&self.hw_sig);
         if (self.persist_enabled) {
@@ -164,9 +174,6 @@ pub const NativeCalibration = struct {
 
         self.total_updates += 1;
         self.dirty = true;
-        if (self.persist_enabled and (self.total_updates % 128 == 0)) {
-            if (self.cache_path) |p| self.saveToFile(p);
-        }
     }
 
     /// Fits `cost_ms(L) = c0 + c1 * L` via OLS across all observed `(B, n)` points where `L = B * (n + 1)`.
@@ -241,11 +248,7 @@ pub const NativeCalibration = struct {
     ) bool {
         _ = batch_draft_nodes;
         _ = single_draft_nodes;
-        if (batch_size <= 1 or batch_size > MAX_BATCH or !self.enabled) return true;
-        if (std.c.getenv("DMLX_SPEC_PAIR_GATE")) |raw| {
-            const s = std.mem.span(raw);
-            if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return true;
-        }
+        if (batch_size <= 1 or batch_size > MAX_BATCH or !self.enabled or !self.pair_gate_enabled) return true;
         const bi = batch_size - 1;
         if (self.batch_tps_samples[0] < 4 or self.batch_tps_samples[bi] < 4) return true;
 

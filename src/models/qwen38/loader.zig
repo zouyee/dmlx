@@ -150,11 +150,7 @@ pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Q
         }
     }
 
-    // Top-level quantization defaults.
-    if (jh.getObject(obj, "quantization")) |q| {
-        cfg.quant_bits_default = jh.getInt(u8, q, "bits", cfg.quant_bits_default);
-        cfg.quant_group_size = jh.getInt(u32, q, "group_size", cfg.quant_group_size);
-    }
+    _ = jh.parseQuantConfig(obj, &cfg.quant_bits_default, &cfg.quant_group_size);
 
     return cfg;
 }

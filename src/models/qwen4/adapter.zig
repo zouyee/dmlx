@@ -44,6 +44,7 @@ const Qwen4Adapter = native_adapter.NativeModelAdapter(
         .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.Qwen4NativeRunner, .{
             .log_tag = "qwen4",
             .pref_key = "qwen4",
+            .fallback_to_sam = true,
             .resolver = &resolveQwen4DrafterDir,
         }),
     },

@@ -246,11 +246,7 @@ pub fn parseQwen4Config(allocator: std.mem.Allocator, json_text: []const u8) !Qw
     }
     cfg.eos_token_ids = try eos_list.toOwnedSlice(allocator);
 
-    // Quantization defaults
-    if (jh.getObject(obj, "quantization") orelse jh.getObject(obj, "quantization_config")) |qo| {
-        cfg.quant_bits_default = jh.getInt(u8, qo, "bits", cfg.quant_bits_default);
-        cfg.quant_group_size = jh.getInt(u32, qo, "group_size", cfg.quant_group_size);
-    }
+    _ = jh.parseQuantConfig(obj, &cfg.quant_bits_default, &cfg.quant_group_size);
 
     // Vision config + token IDs
     cfg.image_token_id = jh.getInt(u32, obj, "image_token_id", cfg.image_token_id);

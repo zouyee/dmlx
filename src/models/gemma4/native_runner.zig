@@ -148,20 +148,7 @@ const Gemma4Traits = struct {
         lm_src: *const nw.RawLinear,
         drafter_dir: []const u8,
     ) !c_abi_runner.DFlash2InitResult {
-        const lm_q38: q38_nv.Qwen38Q4View = .{
-            .w = .{ .ptr = lm_src.w.constPtr(), .nbytes = lm_src.w.nbytes() },
-            .scales = .{ .ptr = lm_src.scales.constPtr(), .nbytes = lm_src.scales.nbytes() },
-            .biases = .{ .ptr = lm_src.biases.constPtr(), .nbytes = lm_src.biases.nbytes() },
-            .k = lm_src.k,
-            .n = lm_src.n,
-        };
-        const draft_bits: i32 = blk_db: {
-            if (std.c.getenv("DMLX_DF2_DRAFT_BITS")) |raw| {
-                const v = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 4;
-                if (v == 4 or v == 8) break :blk_db v;
-            }
-            break :blk_db 4;
-        };
+        const draft_bits = nw.readDraftBitsEnv();
         const df2_embed_scale: f32 = blk_es: {
             if (std.c.getenv("DMLX_GEMMA4_DF2_EMBED_SCALE")) |raw| {
                 if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| break :blk_es v else |_| {}
@@ -195,7 +182,7 @@ const Gemma4Traits = struct {
             .draft_bits = draft_bits,
             .embed_scale = df2_embed_scale,
             .embed_tied_q4 = true,
-            .lm_head = lm_q38,
+            .lm_head = lm_src.toQ4View(q38_nv.Qwen38Q4View),
         });
         // vLLM speculators aux_hidden_state_layer_ids index input to layers[id] (= output of layers[id - 1]).
         var tap_shift: i32 = if (df2.cfg.is_speculators) -1 else 0;

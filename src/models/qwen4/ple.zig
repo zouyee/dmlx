@@ -9,6 +9,8 @@
 const std = @import("std");
 const loader = @import("loader.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
+const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 const unistd = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
@@ -212,7 +214,7 @@ pub const HeadTableMeta = struct {
 };
 
 const PlePool = struct {
-    const N_WORKERS: usize = 63; // + main thread = 64 total (max 2 preads/thread for S=8, 16 heads)
+    const N_WORKERS: usize = 12; // bounded to core count; avoids 63-thread wake storms on 12-core Apple Silicon
     var init_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
     var mu: unistd.pthread_mutex_t = std.mem.zeroes(unistd.pthread_mutex_t);
     var cv_start: unistd.pthread_cond_t = std.mem.zeroes(unistd.pthread_cond_t);
@@ -231,6 +233,7 @@ const PlePool = struct {
     var job_w_row_b: usize = 0;
     var job_s_row_b: usize = 0;
     var job_total: usize = 0;
+    var job_miss_indices: ?[]const usize = null;
     var job_err: ?anyerror = null;
 
     fn recordErr(e: anyerror) void {
@@ -239,37 +242,7 @@ const PlePool = struct {
         _ = unistd.pthread_mutex_unlock(&mu);
     }
 
-    fn readCachedRow(
-        hm: HeadTableMeta,
-        h: usize,
-        r: i64,
-        w_dst: []u8,
-        s_dst: []u8,
-        b_dst: []u8,
-    ) !void {
-        if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) return error.InvalidPleRow;
-        const row: u64 = @intCast(r);
-        const w_row_b = hm.weight_row_bytes;
-        const s_row_b = hm.scales_row_bytes;
-        if (h < head_mus.len and hm.w_cache_tags != null and hm.w_cache_data != null) {
-            const tags = hm.w_cache_tags.?;
-            const data = hm.w_cache_data.?;
-            const slot: usize = @intCast((row ^ (row >> 14)) & HeadTableMeta.CACHE_MASK);
-            const c_slice = data[slot * w_row_b .. (slot + 1) * w_row_b];
-            _ = unistd.pthread_mutex_lock(&head_mus[h]);
-            const hit = (tags[slot] == row);
-            if (hit) @memcpy(w_dst, c_slice);
-            _ = unistd.pthread_mutex_unlock(&head_mus[h]);
-            if (!hit) {
-                try preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b);
-                _ = unistd.pthread_mutex_lock(&head_mus[h]);
-                @memcpy(c_slice, w_dst);
-                tags[slot] = row;
-                _ = unistd.pthread_mutex_unlock(&head_mus[h]);
-            }
-        } else {
-            try preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b);
-        }
+    inline fn copyScalesBiases(hm: HeadTableMeta, row: u64, s_row_b: usize, s_dst: []u8, b_dst: []u8) !void {
         if (hm.scales_host) |sh| {
             const off: usize = @intCast(row * s_row_b);
             @memcpy(s_dst, sh[off .. off + s_row_b]);
@@ -284,6 +257,41 @@ const PlePool = struct {
         }
     }
 
+    fn readCachedRow(
+        hm: HeadTableMeta,
+        h: usize,
+        r: i64,
+        w_dst: []u8,
+        s_dst: []u8,
+        b_dst: []u8,
+        use_lock: bool,
+    ) !void {
+        if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) return error.InvalidPleRow;
+        const row: u64 = @intCast(r);
+        const w_row_b = hm.weight_row_bytes;
+        const s_row_b = hm.scales_row_bytes;
+        if (h < head_mus.len and hm.w_cache_tags != null and hm.w_cache_data != null) {
+            const tags = hm.w_cache_tags.?;
+            const data = hm.w_cache_data.?;
+            const slot: usize = @intCast((row ^ (row >> 14)) & HeadTableMeta.CACHE_MASK);
+            const c_slice = data[slot * w_row_b .. (slot + 1) * w_row_b];
+            if (use_lock) _ = unistd.pthread_mutex_lock(&head_mus[h]);
+            const hit = (tags[slot] == row);
+            if (hit) @memcpy(w_dst, c_slice);
+            if (use_lock) _ = unistd.pthread_mutex_unlock(&head_mus[h]);
+            if (!hit) {
+                try preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b);
+                if (use_lock) _ = unistd.pthread_mutex_lock(&head_mus[h]);
+                @memcpy(c_slice, w_dst);
+                tags[slot] = row;
+                if (use_lock) _ = unistd.pthread_mutex_unlock(&head_mus[h]);
+            }
+        } else {
+            try preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b);
+        }
+        try copyScalesBiases(hm, row, s_row_b, s_dst, b_dst);
+    }
+
     fn processItem(idx: usize) bool {
         const nh = job_heads.len;
         const w_row_b = job_w_row_b;
@@ -296,6 +304,7 @@ const PlePool = struct {
             job_w_buf[idx * w_row_b .. (idx + 1) * w_row_b],
             job_s_buf[idx * s_row_b .. (idx + 1) * s_row_b],
             job_b_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+            true,
         ) catch |e| {
             recordErr(e);
             return false;
@@ -313,7 +322,8 @@ const PlePool = struct {
         s_row_b: usize,
         total_rows: usize,
     ) !void {
-        ensureInit();
+        _ = std.c.pthread_mutex_lock(&dispatch_mu);
+        defer _ = std.c.pthread_mutex_unlock(&dispatch_mu);
         const nh = heads.len;
         for (0..total_rows) |idx| {
             const h = idx % nh;
@@ -324,11 +334,19 @@ const PlePool = struct {
                 w_buf[idx * w_row_b .. (idx + 1) * w_row_b],
                 s_buf[idx * s_row_b .. (idx + 1) * s_row_b],
                 b_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+                false,
             );
         }
     }
 
     fn runSlice(ti: usize, n_total: usize) void {
+        if (job_miss_indices) |misses| {
+            var pos: usize = ti;
+            while (pos < misses.len) : (pos += n_total) {
+                if (!processItem(misses[pos])) return;
+            }
+            return;
+        }
         const total = job_total;
         var idx: usize = ti;
         while (idx < total) : (idx += n_total) {
@@ -384,10 +402,56 @@ const PlePool = struct {
         s_row_b: usize,
         total_rows: usize,
     ) !void {
-        ensureInit();
         _ = std.c.pthread_mutex_lock(&dispatch_mu);
         defer _ = std.c.pthread_mutex_unlock(&dispatch_mu);
-        const nw = active_workers;
+
+        // Scan direct-mapped host cache inline on the caller thread first (zero locks, zero thread wakes)
+        // so high-hit verify steps never wake worker threads; dispatch only cache misses when > 4 miss.
+        var miss_buf: [512]usize = undefined;
+        var miss_slice: ?[]const usize = null;
+        if (total_rows <= miss_buf.len) {
+            const nh = heads.len;
+            var n_miss: usize = 0;
+            for (0..total_rows) |idx| {
+                const h = idx % nh;
+                const hm = heads[h];
+                const r = rows[idx];
+                if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) return error.InvalidPleRow;
+                const row: u64 = @intCast(r);
+                if (hm.w_cache_tags != null and hm.w_cache_data != null and hm.scales_host != null and hm.biases_host != null) {
+                    const slot: usize = @intCast((row ^ (row >> 14)) & HeadTableMeta.CACHE_MASK);
+                    if (hm.w_cache_tags.?[slot] == row) {
+                        @memcpy(w_buf[idx * w_row_b ..][0..w_row_b], hm.w_cache_data.?[slot * w_row_b ..][0..w_row_b]);
+                        const soff: usize = @intCast(row * s_row_b);
+                        @memcpy(s_buf[idx * s_row_b ..][0..s_row_b], hm.scales_host.?[soff..][0..s_row_b]);
+                        @memcpy(b_buf[idx * s_row_b ..][0..s_row_b], hm.biases_host.?[soff..][0..s_row_b]);
+                        continue;
+                    }
+                }
+                miss_buf[n_miss] = idx;
+                n_miss += 1;
+            }
+            if (n_miss == 0) return;
+            if (n_miss <= 4) {
+                for (miss_buf[0..n_miss]) |idx| {
+                    const h = idx % nh;
+                    try readCachedRow(
+                        heads[h],
+                        h,
+                        rows[idx],
+                        w_buf[idx * w_row_b .. (idx + 1) * w_row_b],
+                        s_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+                        b_buf[idx * s_row_b .. (idx + 1) * s_row_b],
+                        false,
+                    );
+                }
+                return;
+            }
+            miss_slice = miss_buf[0..n_miss];
+        }
+
+        ensureInit();
+        const n_workers = active_workers;
         _ = unistd.pthread_mutex_lock(&mu);
         job_heads = heads;
         job_rows = rows;
@@ -397,15 +461,16 @@ const PlePool = struct {
         job_w_row_b = w_row_b;
         job_s_row_b = s_row_b;
         job_total = total_rows;
+        job_miss_indices = miss_slice;
         job_err = null;
         done_count.store(0, .release);
         epoch +%= 1;
-        if (nw > 0) _ = unistd.pthread_cond_broadcast(&cv_start);
+        if (n_workers > 0) _ = unistd.pthread_cond_broadcast(&cv_start);
         _ = unistd.pthread_mutex_unlock(&mu);
-        runSlice(nw, nw + 1);
-        if (nw > 0 and done_count.load(.acquire) < @as(u32, @intCast(nw))) {
+        runSlice(n_workers, n_workers + 1);
+        if (n_workers > 0 and done_count.load(.acquire) < @as(u32, @intCast(n_workers))) {
             _ = unistd.pthread_mutex_lock(&mu);
-            while (done_count.load(.acquire) < @as(u32, @intCast(nw))) {
+            while (done_count.load(.acquire) < @as(u32, @intCast(n_workers))) {
                 _ = unistd.pthread_cond_wait(&cv_done, &mu);
             }
             _ = unistd.pthread_mutex_unlock(&mu);
@@ -464,9 +529,13 @@ pub const PleTableStore = struct {
         errdefer native_pool.deinit();
 
         const heads = try allocator.alloc(HeadTableMeta, num_heads);
-        var built_heads: usize = 0;
+        const head_ready = try allocator.alloc(bool, num_heads);
+        defer allocator.free(head_ready);
+        @memset(head_ready, false);
         errdefer {
-            for (heads[0..built_heads]) |hm| {
+            for (0..num_heads) |hi| {
+                if (!head_ready[hi]) continue;
+                const hm = heads[hi];
                 if (hm.scales_host) |sb| allocator.free(sb);
                 if (hm.biases_host) |bb| allocator.free(bb);
                 if (hm.w_cache_tags) |t| allocator.free(t);
@@ -485,6 +554,16 @@ pub const PleTableStore = struct {
         const scale_cols: i32 = @divExact(head_dim, group_size);
         const weight_row_bytes: usize = @intCast(packed_cols * 4);
         const scales_row_bytes: usize = @intCast(scale_cols * 2);
+
+        const HeadInitMeta = struct {
+            fd: c_int,
+            weight_off: u64,
+            scales_off: u64,
+            biases_off: u64,
+            num_rows: u64,
+        };
+        const metas = try allocator.alloc(HeadInitMeta, num_heads);
+        defer allocator.free(metas);
 
         var w_buf: [256]u8 = undefined;
         var s_buf: [256]u8 = undefined;
@@ -511,66 +590,91 @@ pub const PleTableStore = struct {
             const fd_s = try native_pool.get(s_info.shard_path);
             const fd_b = try native_pool.get(b_info.shard_path);
             if (fd_w != fd_s or fd_w != fd_b) return error.PleCrossShardUnsupported;
-
-            const num_rows_u: u64 = w_info.shape[0];
-            const sb_bytes: usize = @intCast(num_rows_u * scales_row_bytes);
-            var scales_host: ?[]u8 = null;
-            var biases_host: ?[]u8 = null;
-            if (sb_bytes <= 128 * 1024 * 1024) {
-                if (allocator.alloc(u8, sb_bytes)) |sb| {
-                    if (preadExact(fd_w, sb, s_info.data_offset)) {
-                        scales_host = sb;
-                    } else |err| {
-                        std.log.warn("[qwen4/ple] failed to preload scales for head {}: {}", .{ h, err });
-                        allocator.free(sb);
-                    }
-                } else |err| {
-                    std.log.warn("[qwen4/ple] OOM preloading scales for head {}: {}", .{ h, err });
-                }
-                if (allocator.alloc(u8, sb_bytes)) |bb| {
-                    if (preadExact(fd_w, bb, b_info.data_offset)) {
-                        biases_host = bb;
-                    } else |err| {
-                        std.log.warn("[qwen4/ple] failed to preload biases for head {}: {}", .{ h, err });
-                        allocator.free(bb);
-                    }
-                } else |err| {
-                    std.log.warn("[qwen4/ple] OOM preloading biases for head {}: {}", .{ h, err });
-                }
-            }
             _ = unistd.fcntl(fd_w, unistd.F_RDAHEAD, @as(c_int, 0));
-
-            var w_cache_tags: ?[]u64 = null;
-            var w_cache_data: ?[]u8 = null;
-            if (allocator.alloc(u64, HeadTableMeta.CACHE_SLOTS)) |tags| {
-                if (allocator.alloc(u8, HeadTableMeta.CACHE_SLOTS * weight_row_bytes)) |data| {
-                    @memset(tags, std.math.maxInt(u64));
-                    w_cache_tags = tags;
-                    w_cache_data = data;
-                } else |err| {
-                    std.log.warn("[qwen4/ple] OOM allocating weight cache data for head {}: {}", .{ h, err });
-                    allocator.free(tags);
-                }
-            } else |err| {
-                std.log.warn("[qwen4/ple] OOM allocating weight cache tags for head {}: {}", .{ h, err });
-            }
-
-            heads[h] = .{
+            metas[h] = .{
                 .fd = fd_w,
                 .weight_off = w_info.data_offset,
-                .weight_row_bytes = weight_row_bytes,
                 .scales_off = s_info.data_offset,
-                .scales_row_bytes = scales_row_bytes,
                 .biases_off = b_info.data_offset,
-                .biases_row_bytes = scales_row_bytes,
-                .num_rows = num_rows_u,
-                .scales_host = scales_host,
-                .biases_host = biases_host,
-                .w_cache_tags = w_cache_tags,
-                .w_cache_data = w_cache_data,
+                .num_rows = w_info.shape[0],
             };
-            built_heads += 1;
         }
+
+        const LoadCtx = struct {
+            allocator: std.mem.Allocator,
+            metas: []const HeadInitMeta,
+            heads: []HeadTableMeta,
+            head_ready: []bool,
+            weight_row_bytes: usize,
+            scales_row_bytes: usize,
+
+            fn loadOne(ctx: *const @This(), h: usize) !void {
+                const m = ctx.metas[h];
+                const sb_bytes: usize = @intCast(m.num_rows * ctx.scales_row_bytes);
+                var scales_host: ?[]u8 = null;
+                var biases_host: ?[]u8 = null;
+                if (sb_bytes <= 128 * 1024 * 1024) {
+                    if (ctx.allocator.alloc(u8, sb_bytes)) |sb| {
+                        if (preadExact(m.fd, sb, m.scales_off)) {
+                            scales_host = sb;
+                        } else |err| {
+                            std.log.warn("[qwen4/ple] failed to preload scales for head {}: {}", .{ h, err });
+                            ctx.allocator.free(sb);
+                        }
+                    } else |err| {
+                        std.log.warn("[qwen4/ple] OOM preloading scales for head {}: {}", .{ h, err });
+                    }
+                    if (ctx.allocator.alloc(u8, sb_bytes)) |bb| {
+                        if (preadExact(m.fd, bb, m.biases_off)) {
+                            biases_host = bb;
+                        } else |err| {
+                            std.log.warn("[qwen4/ple] failed to preload biases for head {}: {}", .{ h, err });
+                            ctx.allocator.free(bb);
+                        }
+                    } else |err| {
+                        std.log.warn("[qwen4/ple] OOM preloading biases for head {}: {}", .{ h, err });
+                    }
+                }
+                var w_cache_tags: ?[]u64 = null;
+                var w_cache_data: ?[]u8 = null;
+                if (ctx.allocator.alloc(u64, HeadTableMeta.CACHE_SLOTS)) |tags| {
+                    if (ctx.allocator.alloc(u8, HeadTableMeta.CACHE_SLOTS * ctx.weight_row_bytes)) |data| {
+                        @memset(tags, std.math.maxInt(u64));
+                        w_cache_tags = tags;
+                        w_cache_data = data;
+                    } else |err| {
+                        std.log.warn("[qwen4/ple] OOM allocating weight cache data for head {}: {}", .{ h, err });
+                        ctx.allocator.free(tags);
+                    }
+                } else |err| {
+                    std.log.warn("[qwen4/ple] OOM allocating weight cache tags for head {}: {}", .{ h, err });
+                }
+                ctx.heads[h] = .{
+                    .fd = m.fd,
+                    .weight_off = m.weight_off,
+                    .weight_row_bytes = ctx.weight_row_bytes,
+                    .scales_off = m.scales_off,
+                    .scales_row_bytes = ctx.scales_row_bytes,
+                    .biases_off = m.biases_off,
+                    .biases_row_bytes = ctx.scales_row_bytes,
+                    .num_rows = m.num_rows,
+                    .scales_host = scales_host,
+                    .biases_host = biases_host,
+                    .w_cache_tags = w_cache_tags,
+                    .w_cache_data = w_cache_data,
+                };
+                ctx.head_ready[h] = true;
+            }
+        };
+        const lctx = LoadCtx{
+            .allocator = allocator,
+            .metas = metas,
+            .heads = heads,
+            .head_ready = head_ready,
+            .weight_row_bytes = weight_row_bytes,
+            .scales_row_bytes = scales_row_bytes,
+        };
+        try parallel_load.parallelFor(num_heads, 8, &lctx, LoadCtx.loadOne);
 
         return .{
             .allocator = allocator,
@@ -658,6 +762,18 @@ pub const PleTableStore = struct {
         const s_u16: [*]const u16 = @ptrCast(@alignCast(raw.s_buf.ptr));
         const b_u16: [*]const u16 = @ptrCast(@alignCast(raw.b_buf.ptr));
 
+        if (self.bits == 4 and gs == 64 and (hd & 63) == 0) {
+            for (0..total_rows) |r| {
+                nw.dequantQ4G64RowBf16(
+                    w_u32[r * pcols ..][0..pcols],
+                    s_u16[r * scols ..][0..scols],
+                    b_u16[r * scols ..][0..scols],
+                    out_bf16[r * hd ..][0..hd],
+                    true,
+                );
+            }
+            return true;
+        }
         for (0..total_rows) |r| {
             const w_row = w_u32[r * pcols .. (r + 1) * pcols];
             const s_row = s_u16[r * scols .. (r + 1) * scols];

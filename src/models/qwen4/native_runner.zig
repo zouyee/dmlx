@@ -143,6 +143,7 @@ pub const Qwen4NativeRunner = struct {
     pending_prefix_last_hidden: [2048]u16 = .{0} ** 2048,
     spec: native_spec.NativeSpecPlanner,
     kv_quant_bits: u8 = 8,
+    last_cached_tokens: [16]usize = .{0} ** 16,
     extra_slots: [15]?ExtraSlot = .{null} ** 15,
     flags: RuntimeFlags = .{},
 
@@ -350,9 +351,11 @@ pub const Qwen4NativeRunner = struct {
         self.extra_slots = .{null} ** 15;
         self.flags = RuntimeFlags.load();
         self.configureKvQuant(self.kv_quant_bits);
-        self.ensureAne();
-
         return self;
+    }
+
+    pub fn lastCachedPromptTokens(self: *const Qwen4NativeRunner, slot: usize) usize {
+        return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
     }
 
     pub fn disableSpeculative(self: *Qwen4NativeRunner) void {
@@ -399,10 +402,6 @@ pub const Qwen4NativeRunner = struct {
             self.ds2 = ds2;
             self.max_draft_nodes = @min(@max(max_draft, 1), 7);
             self.spec.setMaxNodes(self.max_draft_nodes);
-            for (1..4) |s| {
-                _ = self.ensureExtraSlot(s) catch break;
-                _ = ds2.slotState(s) catch break;
-            }
             std.log.info("[qwen4] Zero-MLX native DSpine2-b8 active from {s} (max_draft={d}, zero_draft_kv=true)", .{
                 drafter_dir,
                 self.max_draft_nodes,
@@ -427,12 +426,6 @@ pub const Qwen4NativeRunner = struct {
         self.df2 = df2;
         self.max_draft_nodes = @min(@max(max_draft, 1), 7);
         self.spec.setMaxNodes(self.max_draft_nodes);
-        // Pre-warm extra batch slots (1..3) so concurrent bursts avoid cold
-        // Metal buffer allocation and MTLResidencySet commits on the request path.
-        for (1..4) |s| {
-            _ = self.ensureExtraSlot(s) catch break;
-            _ = df2.ensureSlot(s) catch break;
-        }
         std.log.info("[qwen4] Zero-MLX native DFlash2 active from {s} (max_draft={d}, taps={any})", .{
             drafter_dir,
             self.max_draft_nodes,
@@ -780,6 +773,7 @@ pub const Qwen4NativeRunner = struct {
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
+            self.last_cached_tokens[0] = 0;
             const l1_snap = self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits);
             const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
             const l2_hit = self.prefix_store.tryRestoreFromL2(
@@ -799,6 +793,7 @@ pub const Qwen4NativeRunner = struct {
                 break :blk_l2e null;
             };
             if (l2_hit) |hit| {
+                self.last_cached_tokens[0] = hit.matched_tokens;
                 self.active_tokens.clearRetainingCapacity();
                 try self.active_tokens.appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
                 run_tokens = tokens[hit.matched_tokens..];
@@ -822,6 +817,7 @@ pub const Qwen4NativeRunner = struct {
                     self.ds2,
                     0,
                 );
+                self.last_cached_tokens[0] = snap.tokens.len;
                 self.active_tokens.clearRetainingCapacity();
                 try self.active_tokens.appendSlice(self.allocator, snap.tokens);
                 run_tokens = tokens[snap.tokens.len..];
@@ -1090,7 +1086,6 @@ pub const Qwen4NativeRunner = struct {
             .rp = row_parent[0..L],
             .next_hist = self.states.ple.history,
         };
-        const nh = self.weights.ple.table_store.heads.len;
 
         var conv_anc: [32 * 4]i32 = undefined;
         var dfs_tape: [64]i32 = undefined;
@@ -1204,14 +1199,7 @@ pub const Qwen4NativeRunner = struct {
         }
 
         // Advance PLE history for accepted input tokens along the winning path.
-        var acc_rows: [32 * 16]i64 = undefined;
-        self.states.ple.history.hashTokens(
-            accepted_in_toks[0..acc_len],
-            &self.weights.ple.table_store.mults,
-            self.weights.ple.table_store.primes,
-            self.weights.ple.table_store.heads_per_ngram,
-            acc_rows[0 .. acc_len * nh],
-        );
+        self.states.ple.history.advance(accepted_in_toks[0..acc_len]);
 
         // Advance FullAttn KV offsets and QSA block_k + Super-Box for accepted rows.
         for (0..n_full) |fi| self.states.full[fi].offset += @intCast(acc_len);
@@ -1299,6 +1287,7 @@ pub const Qwen4NativeRunner = struct {
 
         const es = try self.ensureExtraSlot(slot);
         es.spec.reset();
+        self.last_cached_tokens[slot] = 0;
         var run_tokens = tokens;
         if (self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, false)) |snap| {
             try prefix_mod.NativePrefixStore.restore(
@@ -1312,6 +1301,7 @@ pub const Qwen4NativeRunner = struct {
                 self.ds2,
                 slot,
             );
+            self.last_cached_tokens[slot] = snap.tokens.len;
             run_tokens = tokens[snap.tokens.len..];
             std.log.info("[qwen4_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                 slot,
@@ -1374,6 +1364,7 @@ pub const Qwen4NativeRunner = struct {
             if (self.df2) |d| try d.resetSlot(slot);
             if (self.ds2) |d| d.resetSlot(slot);
             sp.reset();
+            self.last_cached_tokens[slot] = 0;
             if (slot == 0) {
                 self.pending_reset = false;
                 self.active_tokens.clearRetainingCapacity();
@@ -1393,6 +1384,7 @@ pub const Qwen4NativeRunner = struct {
                     slot,
                 );
                 cur_off = snap.tokens.len;
+                self.last_cached_tokens[slot] = cur_off;
                 if (slot == 0) {
                     try self.active_tokens.appendSlice(self.allocator, snap.tokens);
                 }
@@ -1475,6 +1467,7 @@ pub const Qwen4NativeRunner = struct {
 
         for (0..B) |i| {
             const slot = slots[i];
+            if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] = 0;
             if (self.df2) |d| try d.resetSlot(slot);
             if (slot == 0) {
                 self.pending_reset = false;
@@ -1671,12 +1664,8 @@ pub const Qwen4NativeRunner = struct {
             }
         }
 
-        var slot_seeds: [16]u64 = .{0} ** 16;
-        if (sample_params) |ps| {
-            for (0..B) |i| {
-                if (ps[i].temperature > 0.0) slot_seeds[i] = ps[i].rand.int(u64);
-            }
-        }
+        var slot_seeds: [16]u64 = undefined;
+        native_spec.initBatchSeeds(sample_params, slot_seeds[0..B]);
 
         const cal_rec = if (self.spec.calibrationPtr()) |cal|
             cal.recommendBatchDraftBudget(B, 1, 7, 64)
@@ -1748,61 +1737,26 @@ pub const Qwen4NativeRunner = struct {
             // Qwen4's 248K vocab makes draftPairJoint's max_per=4 (8 lm_head rows) slower than
             // symmetric draftBatch (3+3 = 6 lm_head rows) and starves T>0 slots in mixed batches.
             // Keep pair-joint opt-in via DMLX_Q4_PAIR_JOINT=1 while using NativeCalibration for sizing.
-            const use_pair_joint = (B == 2 and n_df2 == 2 and self.flags.use_pair_joint);
-            if (use_pair_joint) {
-                const b2_budget: usize = self.flags.b2_budget_override orelse @max(@as(usize, 2), @min(cal_rec.total_draft_budget, 10));
-                var pair_toks: [2][7]u32 = undefined;
-                var pair_pars: [2][7]i32 = undefined;
-                var pair_lens: [2]usize = .{ 0, 0 };
-                const idx0 = need_df2_idx[0];
-                const idx1 = need_df2_idx[1];
-                const t0: f32 = if (sample_params) |ps| ps[idx0].temperature else 0.0;
-                const t1: f32 = if (sample_params) |ps| ps[idx1].temperature else 0.0;
-                const tp0: f32 = if (sample_params) |ps| (if (ps[idx0].top_p > 0.0 and ps[idx0].top_p <= 1.0) ps[idx0].top_p else 1.0) else 1.0;
-                const tp1: f32 = if (sample_params) |ps| (if (ps[idx1].top_p > 0.0 and ps[idx1].top_p <= 1.0) ps[idx1].top_p else 1.0) else 1.0;
-                try df2.draftPairJoint(
-                    .{ need_df2_slots[0], need_df2_slots[1] },
-                    .{ need_df2_anchors[0], need_df2_anchors[1] },
-                    b2_budget,
-                    4,
-                    .{ t0, t1 },
-                    .{ tp0, tp1 },
-                    .{ slot_seeds[idx0], slot_seeds[idx1] },
-                    &pair_toks,
-                    &pair_pars,
-                    &pair_lens,
-                );
-                for (0..2) |k| {
-                    const bi = need_df2_idx[k];
-                    draft_toks[bi] = pair_toks[k];
-                    draft_pars[bi] = pair_pars[k];
-                    draft_lens[bi] = pair_lens[k];
-                }
-            } else if (n_df2 > 0) {
-                var df2_out_toks: [16][7]u32 = undefined;
-                var df2_out_pars: [16][7]i32 = undefined;
-                var df2_out_lens: [16]usize = .{0} ** 16;
-                try df2.draftBatch(
-                    need_df2_slots[0..n_df2],
-                    need_df2_anchors[0..n_df2],
-                    round_nodes,
-                    df2_out_toks[0..n_df2],
-                    df2_out_pars[0..n_df2],
-                    df2_out_lens[0..n_df2],
-                );
-                for (0..n_df2) |k| {
-                    const bi = need_df2_idx[k];
-                    draft_toks[bi] = df2_out_toks[k];
-                    draft_pars[bi] = df2_out_pars[k];
-                    draft_lens[bi] = df2_out_lens[k];
-                }
-            } else {
-                df2.sync();
-            }
+            const b2_budget: usize = self.flags.b2_budget_override orelse @max(@as(usize, 2), @min(cal_rec.total_draft_budget, 10));
+            const pair_cfg = if (B == 2 and n_df2 == 2) native_spec.extractPairTempsTopP(sample_params, need_df2_idx[0], need_df2_idx[1]) else native_spec.PairSampleConfig{ .temps = .{ 0.0, 0.0 }, .top_ps = .{ 1.0, 1.0 } };
+            try df2.draftForBatch(
+                B,
+                need_df2_slots[0..n_df2],
+                need_df2_anchors[0..n_df2],
+                need_df2_idx[0..n_df2],
+                self.flags.use_pair_joint,
+                b2_budget,
+                round_nodes,
+                pair_cfg.temps,
+                pair_cfg.top_ps,
+                slot_seeds[0..B],
+                draft_toks[0..B],
+                draft_pars[0..B],
+                draft_lens[0..B],
+            );
         }
 
         const h: usize = @intCast(self.weights.cfg.hidden_size);
-        const nh = self.weights.ple.table_store.heads.len;
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
         const btopk = self.qsaBtopk();
@@ -1983,14 +1937,7 @@ pub const Qwen4NativeRunner = struct {
             const slot = active_slots[i];
             const st = try self.slotStates(slot);
             const al = acc_lens[i];
-            var acc_rows: [8 * 16]i64 = undefined;
-            st.ple.history.hashTokens(
-                acc_in_toks[i][0..al],
-                &self.weights.ple.table_store.mults,
-                self.weights.ple.table_store.primes,
-                self.weights.ple.table_store.heads_per_ngram,
-                acc_rows[0 .. al * nh],
-            );
+            st.ple.history.advance(acc_in_toks[i][0..al]);
             for (0..n_full) |fi| {
                 st.full[fi].offset += @intCast(al);
                 if (slot == 0) {

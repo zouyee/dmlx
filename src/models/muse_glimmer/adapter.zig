@@ -11,7 +11,6 @@ const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
 pub const config_mod = @import("config.zig");
 pub const native_runner_mod = @import("native_runner.zig");
 pub const vision_native_mod = @import("vision_native.zig");
-const st_mod = @import("../../native_loader/safetensors.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
 const vis_mixin = @import("../common/vision_adapter_mixin.zig");
@@ -66,27 +65,10 @@ const MuseAdapter = native_adapter.NativeModelAdapter(
             .slug = "muse-glimmer-1.5-30b-dflash2",
             .legacy_name = "Muse-Glimmer-1.5-30B-assistant",
             .set_max_nodes_before = true,
+            .fallback_to_sam = true,
         }),
     },
 );
-
-fn ensureVisionLocked(self: *MuseAdapter) !*vision_native_mod.MuseGlimmerVisionNative {
-    if (self.extra.encoder) |v| return v;
-    if (self.extra.checked) return error.VisionModelNotLoaded;
-    self.extra.checked = true;
-    var idx = try st_mod.buildIndex(self.allocator, self.model_path);
-    defer idx.deinit();
-    var pool = st_mod.FdPool.init(self.allocator);
-    defer pool.deinit();
-    self.extra.encoder = try vision_native_mod.MuseGlimmerVisionNative.loadIfPresent(
-        self.allocator,
-        &self.runner.rt,
-        &idx,
-        &pool,
-        self.runner.cfg,
-    );
-    return self.extra.encoder orelse error.VisionModelNotLoaded;
-}
 
 fn visionInspectImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageInfo {
     const self: *MuseAdapter = @ptrCast(@alignCast(ptr));
@@ -117,7 +99,7 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
     const self: *MuseAdapter = @ptrCast(@alignCast(ptr));
     self.lock();
     defer self.unlock();
-    const vis = try ensureVisionLocked(self);
+    const vis = try vis_mixin.ensureVisionIfPresent(vision_native_mod.MuseGlimmerVisionNative, self);
     const vcfg = self.runner.cfg.vision;
     const factor: i64 = @intCast(vcfg.patch_size * vcfg.merge_size);
 

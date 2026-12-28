@@ -51,10 +51,6 @@ pub fn effectivePrefillChunkForDevice(has_nax: bool) usize {
     return @min(target, MAX_GPU_PREFILL_CHUNK);
 }
 
-pub fn effectivePrefillChunk() usize {
-    return effectivePrefillChunkForDevice(false);
-}
-
 fn parseEnvUsize(name: [*:0]const u8) ?usize {
     const raw = std.c.getenv(name) orelse return null;
     return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch null;
@@ -80,39 +76,22 @@ fn CAbiOps(comptime Traits: type) type {
     const M = Traits.c_mod;
     const p = Traits.c_prefix ++ "_native_";
     return struct {
-        pub fn destroyEngine(eng: Traits.Engine) void {
-            @field(M, p ++ "destroy")(eng);
-        }
-        pub fn resetKv(eng: Traits.Engine) void {
-            @field(M, p ++ "reset_kv")(eng);
-        }
-        pub fn rollbackKv(eng: Traits.Engine, new_pos: i32) void {
-            @field(M, p ++ "rollback_kv")(eng, new_pos);
-        }
-        pub fn rollbackKvSlot(eng: Traits.Engine, slot: i32, new_pos: i32) void {
-            @field(M, p ++ "rollback_kv_slot")(eng, slot, new_pos);
-        }
-        pub fn selectSlot(eng: Traits.Engine, slot: i32) i32 {
-            return @intCast(@field(M, p ++ "select_slot")(eng, slot));
-        }
-        pub fn setTapLayers(eng: Traits.Engine, layers_ptr: [*]const i32, count: i32) i32 {
-            return @intCast(@field(M, p ++ "set_tap_layers")(eng, layers_ptr, count));
-        }
-        pub fn tapsBf16(eng: Traits.Engine) ?*const anyopaque {
-            return @field(M, p ++ "taps_bf16")(eng);
-        }
-        pub fn snapshotKv(eng: Traits.Engine, slot: i32, valid_len: i32) ?Traits.KvSnapshot {
-            return @field(M, p ++ "snapshot_kv")(eng, slot, valid_len);
-        }
-        pub fn restoreKv(eng: Traits.Engine, slot: i32, snap: Traits.KvSnapshot) i32 {
-            return @intCast(@field(M, p ++ "restore_kv")(eng, slot, snap));
-        }
-        pub fn snapshotDestroy(snap: Traits.KvSnapshot) void {
-            @field(M, p ++ "snapshot_destroy")(snap);
-        }
-        pub fn snapshotBytes(snap: Traits.KvSnapshot) usize {
-            return @field(M, p ++ "snapshot_bytes")(snap);
-        }
+        pub const destroyEngine = @field(M, p ++ "destroy");
+        pub const resetKv = @field(M, p ++ "reset_kv");
+        pub const rollbackKv = @field(M, p ++ "rollback_kv");
+        pub const rollbackKvSlot = @field(M, p ++ "rollback_kv_slot");
+        pub const selectSlot = @field(M, p ++ "select_slot");
+        pub const setTapLayers = @field(M, p ++ "set_tap_layers");
+        pub const tapsBf16 = @field(M, p ++ "taps_bf16");
+        pub const snapshotKv = @field(M, p ++ "snapshot_kv");
+        pub const restoreKv = @field(M, p ++ "restore_kv");
+        pub const snapshotDestroy = @field(M, p ++ "snapshot_destroy");
+        pub const snapshotBytes = @field(M, p ++ "snapshot_bytes");
+        pub const prefillAne = @field(M, p ++ "prefill_ane");
+        pub const verifyTreeChained = @field(M, p ++ "verify_tree_chained");
+        pub const verifyPairTreesEx = @field(M, p ++ "verify_pair_trees_ex");
+        pub const commitTreeSlot = @field(M, p ++ "commit_tree_slot");
+
         pub fn forwardIdsEx(
             eng: Traits.Engine,
             ids: [*]const u32,
@@ -127,95 +106,6 @@ fn CAbiOps(comptime Traits: type) type {
                 return @intCast(f(eng, ids, n, pos, logits_last_only, out_logits, out_argmax, null, null));
             }
             return @intCast(f(eng, ids, n, pos, logits_last_only, out_logits, out_argmax, null));
-        }
-        pub fn prefillAne(
-            eng: Traits.Engine,
-            ane: *ane_split_mod.AneSplit,
-            ids: [*]const u32,
-            n: i32,
-            pos: i32,
-            logits_last_only: i32,
-            out_logits: ?[*]f32,
-            out_argmax: ?[*]i32,
-        ) i32 {
-            return @intCast(@field(M, p ++ "prefill_ane")(eng, ane, ids, n, pos, logits_last_only, out_logits, out_argmax));
-        }
-        pub fn verifyTreeChained(
-            eng: Traits.Engine,
-            ids: [*]const u32,
-            parents: [*]const i32,
-            L: i32,
-            start_pos: i32,
-            out_tokens: [*]i32,
-            temp: f32,
-            top_k: i32,
-            top_p: f32,
-            seed: u64,
-            reject_rows: ?*const anyopaque,
-            cap_out: i32,
-            out_acc_len: ?*i32,
-            out_acc_path: ?[*]i32,
-        ) i32 {
-            return @intCast(@field(M, p ++ "verify_tree_chained")(
-                eng,
-                ids,
-                parents,
-                L,
-                start_pos,
-                out_tokens,
-                temp,
-                top_k,
-                top_p,
-                seed,
-                reject_rows,
-                cap_out,
-                out_acc_len,
-                out_acc_path,
-            ));
-        }
-        pub fn verifyPairTreesEx(
-            eng: Traits.Engine,
-            ids_a: [*]const u32,
-            pars_a: [*]const i32,
-            n_a: i32,
-            pos_a: i32,
-            ids_b: [*]const u32,
-            pars_b: [*]const i32,
-            n_b: i32,
-            pos_b: i32,
-            row_rp: ?[*]const Traits.RowSampleParams,
-            out_a: [*]i32,
-            out_b: [*]i32,
-            cap_a: i32,
-            cap_b: i32,
-            acc_a: *i32,
-            path_a: [*]i32,
-            acc_b: *i32,
-            path_b: [*]i32,
-        ) i32 {
-            return @intCast(@field(M, p ++ "verify_pair_trees_ex")(
-                eng,
-                ids_a,
-                pars_a,
-                n_a,
-                pos_a,
-                ids_b,
-                pars_b,
-                n_b,
-                pos_b,
-                row_rp,
-                out_a,
-                out_b,
-                cap_a,
-                cap_b,
-                acc_a,
-                path_a,
-                acc_b,
-                path_b,
-            ));
-        }
-        pub fn commitTreeSlot(eng: Traits.Engine, slot: i32, start_pos: i32, path: [*]const i32, acc_len: i32) i32 {
-            return @intCast(@field(M, p ++ "commit_tree_slot")(eng, slot, start_pos, path, acc_len));
         }
     };
 }
@@ -324,6 +214,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         full_attn_kv_bits: u8,
         pos: i32,
         slot1_pos: i32 = 0,
+        last_cached_tokens: [2]usize = .{ 0, 0 },
         spec: native_spec.NativeSpecPlanner,
         slot1_spec: ?native_spec.NativeSpecPlanner = null,
         prefix_slots: prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS),
@@ -418,7 +309,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .cfg = &cfg,
                 .layers = layers,
             };
-            try parallel_load.parallelFor(n_layers, 4, &lctx, LoadCtx.loadOne);
+            try parallel_load.parallelFor(n_layers, 8, &lctx, LoadCtx.loadOne);
 
             const pol_bits = runtime_config.defaultKvQuantBits();
             const kv_bits: u8 = if (pol_bits == 16) 0 else pol_bits;
@@ -532,6 +423,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     self.prefix_l2 = null;
                 }
             }
+        }
+
+        pub fn lastCachedPromptTokens(self: *const Self, slot: usize) usize {
+            return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
         }
 
         pub fn disableSpeculative(self: *Self) void {
@@ -1173,6 +1068,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (is_new_prompt) {
                 var exact_tok: ?u32 = null;
                 offset = self.tryRestorePrefix(0, tokens, out_logits_f32, &self.pos, &exact_tok);
+                self.last_cached_tokens[0] = offset;
                 if (exact_tok) |ft| {
                     self.spec.recordPrompt(tokens, ft);
                     return ft;
@@ -1229,6 +1125,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
             var exact_tok: ?u32 = null;
             const offset = self.tryRestorePrefix(1, tokens, null, &self.slot1_pos, &exact_tok);
+            self.last_cached_tokens[1] = offset;
             if (exact_tok) |ft| {
                 s1.recordPrompt(tokens, ft);
                 return ft;
@@ -1501,14 +1398,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     df2.observeVerifyTree(sampled, ids[0..verify_len], parents[0..verify_len], pred_ids[0..verify_len]);
                 }
                 if (Ops.tapsBf16(self.eng)) |tap_ptr| {
-                    if (slot == 0) {
-                        try df2.observeTapDeferred(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
-                    } else {
-                        var paths: [1][8]i32 = .{@splat(0)};
-                        const n_obs = @min(acc_len, 8);
-                        for (0..n_obs) |i| paths[0][i] = acc_path[i];
-                        try df2.observeTapBatch(tap_ptr, @intCast(verify_len), &.{slot}, &paths, &.{n_obs});
-                    }
+                    try df2.observeTapSingleSlot(slot, tap_ptr, verify_len, acc_path[0..acc_len]);
                 }
             }
             const t3 = if (prof) std.c.mach_absolute_time() else 0;
@@ -1646,17 +1536,14 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                         const pair_a = [_]u32{ anchors[idx0], anchors[idx1] };
                         try df2.draftBatchWithBranching(&pair_s, &pair_a, ec, pair_max_ch, &bt_toks, &bt_pars, &bt_lens);
                     } else {
-                        const t0: f32 = if (p0_opt) |p| p.temperature else 0.0;
-                        const t1: f32 = if (p1_opt) |p| p.temperature else 0.0;
-                        const tp0: f32 = if (p0_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-                        const tp1: f32 = if (p1_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                        const pair_cfg = native_spec.extractPairTempsTopP(sample_params, idx0, idx1);
                         try df2.draftPairJoint(
                             .{ 0, 1 },
                             .{ anchors[idx0], anchors[idx1] },
                             self.flags.pair_budget,
                             pair_max_ch,
-                            .{ t0, t1 },
-                            .{ tp0, tp1 },
+                            pair_cfg.temps,
+                            pair_cfg.top_ps,
                             .{ seed0, seed1 },
                             &bt_toks,
                             &bt_pars,

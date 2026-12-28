@@ -12,6 +12,41 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
 
+/// Copy `copy_bytes` per head from `[n_heads, src_head_stride]` starting at `src_row_off`
+/// into `[n_heads, dst_head_stride]` starting at offset 0.
+pub fn copyStridedHeads(
+    dst: [*]u8,
+    dst_head_stride: usize,
+    src: [*]const u8,
+    src_head_stride: usize,
+    n_heads: usize,
+    src_row_off: usize,
+    copy_bytes: usize,
+) void {
+    for (0..n_heads) |h| {
+        @memcpy(
+            dst[h * dst_head_stride ..][0..copy_bytes],
+            src[h * src_head_stride + src_row_off ..][0..copy_bytes],
+        );
+    }
+}
+
+/// Copy `copy_bytes` per head for a strided K/V buffer pair.
+pub fn copyStridedKvPair(
+    dst_k: [*]u8,
+    dst_v: [*]u8,
+    dst_head_stride: usize,
+    src_k: [*]const u8,
+    src_v: [*]const u8,
+    src_head_stride: usize,
+    n_heads: usize,
+    src_row_off: usize,
+    copy_bytes: usize,
+) void {
+    copyStridedHeads(dst_k, dst_head_stride, src_k, src_head_stride, n_heads, src_row_off, copy_bytes);
+    copyStridedHeads(dst_v, dst_head_stride, src_v, src_head_stride, n_heads, src_row_off, copy_bytes);
+}
+
 /// Doubles and aligns a strided `[n_kv_heads, cap, row_bytes]` K/V buffer pair
 /// to hold at least `need_rows`, preserving `copy_rows` per head.
 /// Returns the new capacity (or `old_cap` unchanged if no growth occurred).
@@ -42,17 +77,17 @@ pub fn growStridedKvPair(
 
     if (copy_rows > 0 and !k_buf.isEmpty()) {
         rt.waitPendingClears();
-        const old_k_bytes = k_buf.bytes();
-        const old_v_bytes = v_buf.bytes();
-        const new_k_bytes = new_k.bytes();
-        const new_v_bytes = new_v.bytes();
-        const len = copy_rows * row_bytes;
-        for (0..n_kv_heads) |h| {
-            const src_off = h * old_cap * row_bytes;
-            const dst_off = h * new_cap * row_bytes;
-            @memcpy(new_k_bytes[dst_off .. dst_off + len], old_k_bytes[src_off .. src_off + len]);
-            @memcpy(new_v_bytes[dst_off .. dst_off + len], old_v_bytes[src_off .. src_off + len]);
-        }
+        copyStridedKvPair(
+            @ptrCast(new_k.ptr().?),
+            @ptrCast(new_v.ptr().?),
+            new_cap * row_bytes,
+            @ptrCast(k_buf.constPtr().?),
+            @ptrCast(v_buf.constPtr().?),
+            old_cap * row_bytes,
+            n_kv_heads,
+            0,
+            copy_rows * row_bytes,
+        );
     }
 
     rt.freeBuf(k_buf);

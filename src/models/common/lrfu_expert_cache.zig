@@ -103,6 +103,7 @@ pub const PrefetchPlan = struct {
 
 pub const LrfuExpertCache = struct {
     allocator: std.mem.Allocator,
+    slab: []u8,
     slots: []Slot,
     map: std.AutoHashMap(ExpertKey, usize),
     expert_size: usize,
@@ -130,24 +131,24 @@ pub const LrfuExpertCache = struct {
         const page_size: usize = 16384;
         const align_bytes: usize = if (expert_size >= ALIGN_2MB) ALIGN_2MB else page_size;
         const aligned_len = (expert_size + align_bytes - 1) & ~@as(usize, align_bytes - 1);
+        const total_slab_bytes = std.math.mul(usize, n_slots, aligned_len) catch return error.OutOfMemory;
+
+        // Allocate one contiguous page/2MB-aligned DMA slab so Metal can bind it once with
+        // per-slot offsets (eliminating per-token wrapNoCopy) while preserving per-slot MADV_DONTNEED.
+        var slab_ptr: ?*anyopaque = null;
+        if (std.c.posix_memalign(&slab_ptr, align_bytes, total_slab_bytes) != 0) {
+            return error.OutOfMemory;
+        }
+        errdefer std.c.free(slab_ptr.?);
+        const slab = @as([*]u8, @ptrCast(slab_ptr.?))[0..total_slab_bytes];
 
         const slots = try allocator.alloc(Slot, n_slots);
-        var allocated: usize = 0;
-        errdefer {
-            for (0..allocated) |i| std.c.free(@ptrCast(slots[i].data.ptr));
-            allocator.free(slots);
-        }
-
+        errdefer allocator.free(slots);
         for (0..n_slots) |i| {
-            var ptr: ?*anyopaque = null;
-            if (std.c.posix_memalign(&ptr, align_bytes, aligned_len) != 0) {
-                return error.OutOfMemory;
-            }
             slots[i] = .{
-                .data = @as([*]u8, @ptrCast(ptr.?))[0..expert_size],
+                .data = slab[i * aligned_len ..][0..expert_size],
                 .aligned_len = aligned_len,
             };
-            allocated += 1;
         }
 
         var map = std.AutoHashMap(ExpertKey, usize).init(allocator);
@@ -161,6 +162,7 @@ pub const LrfuExpertCache = struct {
 
         return .{
             .allocator = allocator,
+            .slab = slab,
             .slots = slots,
             .map = map,
             .expert_size = expert_size,
@@ -172,10 +174,12 @@ pub const LrfuExpertCache = struct {
 
     pub fn deinit(self: *LrfuExpertCache) void {
         self.map.deinit();
-        for (self.slots) |slot| {
-            std.c.free(@ptrCast(slot.data.ptr));
-        }
+        std.c.free(@ptrCast(self.slab.ptr));
         self.allocator.free(self.slots);
+    }
+
+    pub fn slotOffset(self: *const LrfuExpertCache, slot_idx: usize) usize {
+        return slot_idx * self.aligned_len;
     }
 
     /// Partition `expert_ids` into `resident` (already in cache) and `missing`

@@ -164,13 +164,29 @@ pub fn appendEosList(allocator: std.mem.Allocator, list: *std.ArrayList(u32), va
     }
 }
 
-pub fn appendUnique(out: []u32, count: *usize, tok: u32) void {
-    for (out[0..count.*]) |existing| {
-        if (existing == tok) return;
-    }
-    if (count.* < out.len) {
-        out[count.*] = tok;
-        count.* += 1;
+pub fn parseQuantConfig(root: std.json.ObjectMap, bits: anytype, group_size: anytype) bool {
+    const q = getObject(root, "quantization") orelse getObject(root, "quantization_config") orelse return false;
+    bits.* = getInt(@TypeOf(bits.*), q, "bits", bits.*);
+    group_size.* = getInt(@TypeOf(group_size.*), q, "group_size", group_size.*);
+    return true;
+}
+
+pub fn parseLayerKinds(
+    comptime KindT: type,
+    obj: std.json.ObjectMap,
+    key: []const u8,
+    match_str: []const u8,
+    on_match: KindT,
+    on_other: KindT,
+    out: []KindT,
+) void {
+    const lt = obj.get(key) orelse return;
+    if (lt != .array) return;
+    for (lt.array.items, 0..) |item, i| {
+        if (i >= out.len) break;
+        if (item == .string) {
+            out[i] = if (std.mem.eql(u8, item.string, match_str)) on_match else on_other;
+        }
     }
 }
 

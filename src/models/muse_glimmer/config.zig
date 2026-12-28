@@ -130,9 +130,7 @@ pub const MuseGlimmerConfig = struct {
         cfg.out_hidden_size = jh.getInt(usize, root, "out_hidden_size", cfg.out_hidden_size);
         cfg.projector_hidden_size = jh.getInt(usize, root, "projector_hidden_size", cfg.projector_hidden_size);
 
-        if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
-            cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
-            cfg.quant_bits = jh.getInt(u32, q, "bits", cfg.quant_bits);
+        if (jh.parseQuantConfig(root, &cfg.quant_bits, &cfg.quant_group_size)) {
             if ((cfg.quant_bits != 3 and cfg.quant_bits != 4) or
                 (cfg.quant_group_size != 32 and cfg.quant_group_size != 64 and cfg.quant_group_size != 128))
             {
@@ -187,19 +185,7 @@ pub const MuseGlimmerConfig = struct {
             thetas[i] = if (is_full) 0.0 else cfg.text.rope_theta;
         }
 
-        if (tc.get("layer_types")) |lt| {
-            if (lt == .array) {
-                for (lt.array.items, 0..) |item, i| {
-                    if (i >= n_layers) break;
-                    if (item == .string) {
-                        types[i] = if (std.mem.eql(u8, item.string, "full_attention"))
-                            .full_attention
-                        else
-                            .sliding_attention;
-                    }
-                }
-            }
-        }
+        jh.parseLayerKinds(LayerKind, tc, "layer_types", "full_attention", .full_attention, .sliding_attention, types);
         if (tc.get("layer_rope_theta")) |lrt| {
             if (lrt == .array) {
                 for (lrt.array.items, 0..) |item, i| {

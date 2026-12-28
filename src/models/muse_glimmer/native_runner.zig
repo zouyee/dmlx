@@ -167,30 +167,15 @@ const MuseTraits = struct {
                 }
             };
             const dctx = DeqCtx{ .emb = embed_tokens, .dst = eb, .vocab = vocab, .h = h };
-            try parallel_load.parallelFor(n_chunks, 4, &dctx, DeqCtx.run);
+            try parallel_load.parallelFor(n_chunks, 8, &dctx, DeqCtx.run);
         }
 
-        const lm_q38: q38_nv.Qwen38Q4View = .{
-            .w = .{ .ptr = lm_src.w.constPtr(), .nbytes = lm_src.w.nbytes() },
-            .scales = .{ .ptr = lm_src.scales.constPtr(), .nbytes = lm_src.scales.nbytes() },
-            .biases = .{ .ptr = lm_src.biases.constPtr(), .nbytes = lm_src.biases.nbytes() },
-            .k = lm_src.k,
-            .n = lm_src.n,
-        };
-        const emb_q38: q38_nv.Qwen38Q4View = if (use_q4_embed) .{
-            .w = .{ .ptr = embed_tokens.w.constPtr(), .nbytes = embed_tokens.w.nbytes() },
-            .scales = .{ .ptr = embed_tokens.scales.constPtr(), .nbytes = embed_tokens.scales.nbytes() },
-            .biases = .{ .ptr = embed_tokens.biases.constPtr(), .nbytes = embed_tokens.biases.nbytes() },
-            .k = embed_tokens.k,
-            .n = embed_tokens.n,
-        } else .{ .w = .{ .ptr = null, .nbytes = 0 }, .scales = .{ .ptr = null, .nbytes = 0 }, .biases = .{ .ptr = null, .nbytes = 0 }, .k = 0, .n = 0 };
-        const draft_bits: i32 = blk_db: {
-            if (std.c.getenv("DMLX_DF2_DRAFT_BITS")) |raw| {
-                const v = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 4;
-                if (v == 4 or v == 8) break :blk_db v;
-            }
-            break :blk_db 4;
-        };
+        const lm_q38 = lm_src.toQ4View(q38_nv.Qwen38Q4View);
+        const emb_q38: q38_nv.Qwen38Q4View = if (use_q4_embed)
+            embed_tokens.toQ4View(q38_nv.Qwen38Q4View)
+        else
+            .{ .w = .{ .ptr = null, .nbytes = 0 }, .scales = .{ .ptr = null, .nbytes = 0 }, .biases = .{ .ptr = null, .nbytes = 0 }, .k = 0, .n = 0 };
+        const draft_bits = nw.readDraftBitsEnv();
         const muse_vsplit: i32 = blk_vs: {
             if (std.c.getenv("DMLX_MUSE_DF2_VSPLIT")) |raw| {
                 if (std.fmt.parseInt(i32, std.mem.span(raw), 10)) |v| break :blk_vs v else |_| {}

@@ -11,7 +11,6 @@ const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
 pub const config_mod = @import("config.zig");
 pub const native_runner_mod = @import("native_runner.zig");
 pub const vision_native_mod = @import("vision_native.zig");
-const st_mod = @import("../../native_loader/safetensors.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
 const vis_mixin = @import("../common/vision_adapter_mixin.zig");
@@ -62,27 +61,10 @@ const Gemma4Adapter = native_adapter.NativeModelAdapter(
             .slug = "gemma-4-31b-it-dflash2",
             .legacy_name = "gemma-4-31b-it-DFlash2",
             .set_max_nodes_before = true,
+            .fallback_to_sam = true,
         }),
     },
 );
-
-fn ensureVisionLocked(self: *Gemma4Adapter) !*vision_native_mod.Gemma4VisionNative {
-    if (self.extra.encoder) |v| return v;
-    if (self.extra.checked) return error.VisionModelNotLoaded;
-    self.extra.checked = true;
-    var idx = try st_mod.buildIndex(self.allocator, self.model_path);
-    defer idx.deinit();
-    var pool = st_mod.FdPool.init(self.allocator);
-    defer pool.deinit();
-    self.extra.encoder = try vision_native_mod.Gemma4VisionNative.loadIfPresent(
-        self.allocator,
-        &self.runner.rt,
-        &idx,
-        &pool,
-        self.runner.cfg,
-    );
-    return self.extra.encoder orelse error.VisionModelNotLoaded;
-}
 
 fn visionInspectImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageInfo {
     const self: *Gemma4Adapter = @ptrCast(@alignCast(ptr));
@@ -108,7 +90,7 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
     const self: *Gemma4Adapter = @ptrCast(@alignCast(ptr));
     self.lock();
     defer self.unlock();
-    const vis = try ensureVisionLocked(self);
+    const vis = try vis_mixin.ensureVisionIfPresent(vision_native_mod.Gemma4VisionNative, self);
     const vcfg = self.runner.cfg.vision;
 
     var img = try vis_mixin.loadImageBytes(self.allocator, image);

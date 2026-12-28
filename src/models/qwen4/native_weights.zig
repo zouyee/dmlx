@@ -194,34 +194,20 @@ pub const Qwen4NativeWeights = struct {
         const h: usize = @intCast(self.embed_tokens.k);
         const vocab: usize = @intCast(self.embed_tokens.n);
         if (out_bf16.len < ids.len * h) return error.OutputBufferTooSmall;
-
         const w_u32 = self.embed_tokens.w.asConstSlice(u32);
         const s_bf16 = self.embed_tokens.scales.asConstSlice(u16);
         const b_bf16 = self.embed_tokens.biases.asConstSlice(u16);
         const k_words = h / 8;
         const k_groups = h / 64;
-
         for (ids, 0..) |raw_id, row| {
             const id: usize = if (@as(usize, raw_id) < vocab) @intCast(raw_id) else 0;
-            const dst = out_bf16[row * h .. (row + 1) * h];
-            const w_row = w_u32[id * k_words .. (id + 1) * k_words];
-            const s_row = s_bf16[id * k_groups .. (id + 1) * k_groups];
-            const b_row = b_bf16[id * k_groups .. (id + 1) * k_groups];
-            for (0..k_groups) |g| {
-                const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
-                const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
-                for (0..8) |wi| {
-                    const word = w_row[g * 8 + wi];
-                    const base = g * 64 + wi * 8;
-                    inline for (0..8) |nib| {
-                        const q: f32 = @floatFromInt((word >> (nib * 4)) & 0xF);
-                        const val: f32 = q * sc + bi;
-                        const u: u32 = @bitCast(val);
-                        const round: u32 = 0x7FFF + ((u >> 16) & 1);
-                        dst[base + nib] = @truncate((u + round) >> 16);
-                    }
-                }
-            }
+            nw.dequantQ4G64RowBf16(
+                w_u32[id * k_words ..][0..k_words],
+                s_bf16[id * k_groups ..][0..k_groups],
+                b_bf16[id * k_groups ..][0..k_groups],
+                out_bf16[row * h ..][0..h],
+                true,
+            );
         }
     }
 
@@ -334,26 +320,62 @@ pub const Qwen4NativeWeights = struct {
         const has_lm_prefix = idx.get("language_model.model.embed_tokens.weight") != null;
         const pfx: []const u8 = if (has_lm_prefix) "language_model." else "";
 
-        var embed_tokens = try loadQ4(rt, &idx, &pool, pfx, "model.embed_tokens", false);
-        errdefer embed_tokens.deinit(rt);
-
+        // Overlap ~600 MB embed/lm_head/final_mixer I/O concurrently with 1.28 GB PLE load.
+        var embed_opt: ?NativeQ4 = null;
+        errdefer if (embed_opt) |*e| e.deinit(rt);
         var lm_head_owned: ?NativeQ4 = null;
         errdefer if (lm_head_owned) |*lm| lm.deinit(rt);
-        {
-            var nb: [256]u8 = undefined;
-            const lm_w_name = try std.fmt.bufPrint(&nb, "{s}lm_head.weight", .{pfx});
-            if (idx.get(lm_w_name) != null) {
-                lm_head_owned = try loadQ4(rt, &idx, &pool, pfx, "lm_head", true);
-            } else if (!cfg.tie_word_embeddings) {
-                return error.MissingLmHead;
+        var final_mixer_opt: ?NativeHc = null;
+        errdefer if (final_mixer_opt) |*fm| fm.deinit(rt);
+        var ple_opt: ?NativePle = null;
+        errdefer if (ple_opt) |*p| p.deinit(rt);
+
+        const TopCtx = struct {
+            allocator: std.mem.Allocator,
+            rt: *MetalRuntime,
+            idx: *const TensorIndex,
+            pool: *FdPool,
+            cfg: *const Qwen4Config,
+            pfx: []const u8,
+            embed_opt: *?NativeQ4,
+            lm_head_owned: *?NativeQ4,
+            final_mixer_opt: *?NativeHc,
+            ple_opt: *?NativePle,
+
+            fn run(c: *const @This(), task: usize) !void {
+                switch (task) {
+                    0 => c.embed_opt.* = try loadQ4(c.rt, c.idx, c.pool, c.pfx, "model.embed_tokens"),
+                    1 => {
+                        var nb: [256]u8 = undefined;
+                        const lm_w_name = try std.fmt.bufPrint(&nb, "{s}lm_head.weight", .{c.pfx});
+                        if (c.idx.get(lm_w_name) != null) {
+                            c.lm_head_owned.* = try loadQ4(c.rt, c.idx, c.pool, c.pfx, "lm_head");
+                        } else if (!c.cfg.tie_word_embeddings) {
+                            return error.MissingLmHead;
+                        }
+                    },
+                    2 => c.final_mixer_opt.* = try loadHc(c.rt, c.idx, c.pool, c.pfx, "model.hyper_connection_mixer", false),
+                    3 => c.ple_opt.* = try loadPle(c.allocator, c.rt, c.idx, c.pool, c.cfg, c.pfx, 1),
+                    else => unreachable,
+                }
             }
-        }
-
-        var final_mixer = try loadHc(rt, &idx, &pool, pfx, "model.hyper_connection_mixer", false);
-        errdefer final_mixer.deinit(rt);
-
-        var ple = try loadPle(allocator, rt, &idx, &pool, &cfg, pfx, 1);
-        errdefer ple.deinit(rt);
+        };
+        const tctx = TopCtx{
+            .allocator = allocator,
+            .rt = rt,
+            .idx = &idx,
+            .pool = &pool,
+            .cfg = &cfg,
+            .pfx = pfx,
+            .embed_opt = &embed_opt,
+            .lm_head_owned = &lm_head_owned,
+            .final_mixer_opt = &final_mixer_opt,
+            .ple_opt = &ple_opt,
+        };
+        try parallel_load.parallelFor(4, 4, &tctx, TopCtx.run);
+        const embed_tokens = embed_opt.?;
+        const final_mixer = final_mixer_opt.?;
+        const ple = ple_opt.?;
 
         const n_layers: usize = @intCast(cfg.num_hidden_layers);
         const layers = try allocator.alloc(NativeLayer, n_layers);
@@ -421,7 +443,7 @@ pub const Qwen4NativeWeights = struct {
             .full_idx_map = &full_idx_map,
             .qsa_knorm_f32 = &qsa_knorm_f32,
         };
-        try parallel_load.parallelFor(n_layers, 4, &wctx, WorkerCtx.loadOne);
+        try parallel_load.parallelFor(n_layers, 8, &wctx, WorkerCtx.loadOne);
 
         rt.residencyCommit();
 
@@ -440,14 +462,12 @@ pub const Qwen4NativeWeights = struct {
     }
 };
 
-fn loadBuf(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8, resident: bool) !Buf {
-    _ = resident;
+fn loadBuf(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8) !Buf {
     return nw.loadRawBuf(rt, idx, pool, name) catch |err|
         if (err == error.MissingTensor) error.TensorNotFound else err;
 }
 
-fn loadQ4(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, pfx: []const u8, base: []const u8, resident: bool) !NativeQ4 {
-    _ = resident;
+fn loadQ4(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, pfx: []const u8, base: []const u8) !NativeQ4 {
     var sb: [256]u8 = undefined;
     var wb: [256]u8 = undefined;
     const stem = try std.fmt.bufPrint(&sb, "{s}{s}", .{ pfx, base });
@@ -459,75 +479,6 @@ fn loadQ4(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, pfx: []cons
         if (err == error.MissingTensor) error.TensorNotFound else err;
 }
 
-fn loadQ4ConcatAxis0(
-    rt: *MetalRuntime,
-    idx: *const TensorIndex,
-    pool: *FdPool,
-    pfx: []const u8,
-    bases: []const []const u8,
-    pad_rows: usize,
-    resident: bool,
-) !NativeQ4 {
-    var w_names_buf: [4][256]u8 = undefined;
-    var s_names_buf: [4][256]u8 = undefined;
-    var b_names_buf: [4][256]u8 = undefined;
-    var w_names: [4][]const u8 = undefined;
-    var s_names: [4][]const u8 = undefined;
-    var b_names: [4][]const u8 = undefined;
-
-    var total_n: usize = 0;
-    var k: i32 = 0;
-    var w_bytes: usize = 0;
-    var s_bytes: usize = 0;
-    var b_bytes: usize = 0;
-    var w_row_bytes: usize = 0;
-    var s_row_bytes: usize = 0;
-    var b_row_bytes: usize = 0;
-
-    for (bases, 0..) |base, i| {
-        w_names[i] = try std.fmt.bufPrint(&w_names_buf[i], "{s}{s}.weight", .{ pfx, base });
-        s_names[i] = try std.fmt.bufPrint(&s_names_buf[i], "{s}{s}.scales", .{ pfx, base });
-        b_names[i] = try std.fmt.bufPrint(&b_names_buf[i], "{s}{s}.biases", .{ pfx, base });
-        const wi = idx.get(w_names[i]) orelse return error.TensorNotFound;
-        const si = idx.get(s_names[i]) orelse return error.TensorNotFound;
-        const bi = idx.get(b_names[i]) orelse return error.TensorNotFound;
-        const rows: usize = @intCast(wi.shape[0]);
-        const this_k: i32 = @intCast(wi.shape[1] * 8);
-        if (i == 0) {
-            k = this_k;
-            w_row_bytes = @intCast(wi.data_len / rows);
-            s_row_bytes = @intCast(si.data_len / rows);
-            b_row_bytes = @intCast(bi.data_len / rows);
-        }
-        total_n += rows;
-        w_bytes += @intCast(wi.data_len);
-        s_bytes += @intCast(si.data_len);
-        b_bytes += @intCast(bi.data_len);
-    }
-
-    const final_n = if (pad_rows > total_n) pad_rows else total_n;
-    const final_w_bytes = final_n * w_row_bytes;
-    const final_s_bytes = final_n * s_row_bytes;
-    const final_b_bytes = final_n * b_row_bytes;
-
-    _ = resident;
-    var w = try rt.allocBuf(final_w_bytes, false);
-    errdefer rt.freeBuf(&w);
-    var s = try rt.allocBuf(final_s_bytes, false);
-    errdefer rt.freeBuf(&s);
-    var b = try rt.allocBuf(final_b_bytes, false);
-    errdefer rt.freeBuf(&b);
-
-    try idx.loadConcatAxis0Into(pool, w_names[0..bases.len], w.bytes()[0..w_bytes]);
-    try idx.loadConcatAxis0Into(pool, s_names[0..bases.len], s.bytes()[0..s_bytes]);
-    try idx.loadConcatAxis0Into(pool, b_names[0..bases.len], b.bytes()[0..b_bytes]);
-    if (final_w_bytes > w_bytes) @memset(w.bytes()[w_bytes..], 0);
-    if (final_s_bytes > s_bytes) @memset(s.bytes()[s_bytes..], 0);
-    if (final_b_bytes > b_bytes) @memset(b.bytes()[b_bytes..], 0);
-
-    return .{ .w = w, .scales = s, .biases = b, .k = k, .n = @intCast(final_n) };
-}
-
 fn loadHc(
     rt: *MetalRuntime,
     idx: *const TensorIndex,
@@ -537,17 +488,17 @@ fn loadHc(
     has_inject: bool,
 ) !NativeHc {
     var nb: [256]u8 = undefined;
-    var hc_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}{s}.hc_norm.weight", .{ pfx, base }), true);
+    var hc_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}{s}.hc_norm.weight", .{ pfx, base }));
     errdefer rt.freeBuf(&hc_norm);
 
     const down_base = try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base});
     const pad_rows: usize = if (has_inject) 288 else 0;
-    var down = try loadQ4ConcatAxis0(rt, idx, pool, pfx, &.{down_base}, pad_rows, true);
+    var down = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &.{down_base}, pad_rows);
     errdefer down.deinit(rt);
 
     var ub: [256]u8 = undefined;
     const up_base = try std.fmt.bufPrint(&ub, "{s}.input_mix_weight_up", .{base});
-    var up = try loadQ4(rt, idx, pool, pfx, up_base, true);
+    var up = try loadQ4(rt, idx, pool, pfx, up_base);
     errdefer up.deinit(rt);
 
     return .{ .hc_norm = hc_norm, .down = down, .up = up, .has_inject = has_inject };
@@ -581,15 +532,15 @@ fn loadPle(
     errdefer table_store.deinit();
 
     var nb: [256]u8 = undefined;
-    var key_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.ple.key_proj", .{layer_idx}), true);
+    var key_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.ple.key_proj", .{layer_idx}));
     errdefer key_proj.deinit(rt);
-    var value_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.ple.value_proj", .{layer_idx}), true);
+    var value_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.ple.value_proj", .{layer_idx}));
     errdefer value_proj.deinit(rt);
-    var norm_key = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.ple.norm_key.weight", .{ pfx, layer_idx }), true);
+    var norm_key = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.ple.norm_key.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&norm_key);
-    var norm_query = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.ple.norm_query.weight", .{ pfx, layer_idx }), true);
+    var norm_query = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.ple.norm_query.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&norm_query);
-    var norm_conv = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.ple.norm_conv.weight", .{ pfx, layer_idx }), true);
+    var norm_conv = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.ple.norm_conv.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&norm_conv);
 
     // Slice conv1d.weight [8192, 4, 1] bf16 -> 4 x [8192] bf16
@@ -637,11 +588,11 @@ fn loadGdn(
         try std.fmt.bufPrint(&b2, "model.layers.{d}.linear_attn.in_proj_a", .{layer_idx}),
         try std.fmt.bufPrint(&b3, "model.layers.{d}.linear_attn.in_proj_b", .{layer_idx}),
     };
-    var in_proj_all = try loadQ4ConcatAxis0(rt, idx, pool, pfx, &bases, 0, true);
+    var in_proj_all = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &bases, 0);
     errdefer in_proj_all.deinit(rt);
 
     var nb: [256]u8 = undefined;
-    var out_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.linear_attn.out_proj", .{layer_idx}), true);
+    var out_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.linear_attn.out_proj", .{layer_idx}));
     errdefer out_proj.deinit(rt);
 
     const qkv_dim: usize = @intCast(cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim);
@@ -681,7 +632,7 @@ fn loadGdn(
         try idx.loadAsF32Into(pool, dname, dt_bias.asSlice(f32), allocator);
     }
 
-    var norm_w = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.norm.weight", .{ pfx, layer_idx }), true);
+    var norm_w = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.norm.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&norm_w);
 
     return .{
@@ -714,18 +665,18 @@ fn loadFullAttn(
         try std.fmt.bufPrint(&b2, "model.layers.{d}.self_attn.v_proj", .{layer_idx}),
         try std.fmt.bufPrint(&b3, "model.layers.{d}.self_attn.indexer.index_qk_proj", .{layer_idx}),
     };
-    var qkv_idx_proj = try loadQ4ConcatAxis0(rt, idx, pool, pfx, &bases, 0, true);
+    var qkv_idx_proj = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &bases, 0);
     errdefer qkv_idx_proj.deinit(rt);
 
     var nb: [256]u8 = undefined;
-    var o_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj", .{layer_idx}), true);
+    var o_proj = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj", .{layer_idx}));
     errdefer o_proj.deinit(rt);
 
-    var q_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.self_attn.q_norm.weight", .{ pfx, layer_idx }), true);
+    var q_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.self_attn.q_norm.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&q_norm);
-    var k_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.self_attn.k_norm.weight", .{ pfx, layer_idx }), true);
+    var k_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.self_attn.k_norm.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&k_norm);
-    var idx_q_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.self_attn.indexer.q_layernorm.weight", .{ pfx, layer_idx }), true);
+    var idx_q_norm = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.self_attn.indexer.q_layernorm.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&idx_q_norm);
 
     if (out_knorm_f32) |kn_dst| {
@@ -748,19 +699,6 @@ fn loadFullAttn(
     };
 }
 
-fn loadSwitchGateUp(
-    allocator: std.mem.Allocator,
-    rt: *MetalRuntime,
-    idx: *const TensorIndex,
-    pool: *FdPool,
-    pfx: []const u8,
-    layer_idx: u32,
-) !NativeQ4 {
-    var pb: [288]u8 = undefined;
-    const sw_pfx = try std.fmt.bufPrint(&pb, "{s}model.layers.{d}.mlp.switch_mlp", .{ pfx, layer_idx });
-    return nw.loadSwitchGateUp(NativeQ4, allocator, rt, idx, pool, sw_pfx, 0, 0, 0);
-}
-
 fn loadMoE(
     allocator: std.mem.Allocator,
     rt: *MetalRuntime,
@@ -769,15 +707,15 @@ fn loadMoE(
     pfx: []const u8,
     layer_idx: u32,
 ) !NativeMoE {
-    var nb: [256]u8 = undefined;
-    // Note: gate.weight is stored as [256, 2048] row-major bf16, which qwen4_verify.m reads directly.
-    var router_w = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.mlp.gate.weight", .{ pfx, layer_idx }), true);
+    var nb: [288]u8 = undefined;
+    var router_w = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.mlp.gate.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&router_w);
 
-    var sw_gu = try loadSwitchGateUp(allocator, rt, idx, pool, pfx, layer_idx);
+    const sw_pfx = try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.mlp.switch_mlp", .{ pfx, layer_idx });
+    var sw_gu = try nw.loadSwitchGateUp(NativeQ4, allocator, rt, idx, pool, sw_pfx, 0, 0, 0);
     errdefer sw_gu.deinit(rt);
 
-    var sw_d = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.switch_mlp.down_proj", .{layer_idx}), true);
+    var sw_d = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.switch_mlp.down_proj", .{layer_idx}));
     errdefer sw_d.deinit(rt);
 
     var b0: [256]u8 = undefined;
@@ -788,10 +726,10 @@ fn loadMoE(
         try std.fmt.bufPrint(&b1, "model.layers.{d}.mlp.shared_expert.up_proj", .{layer_idx}),
         try std.fmt.bufPrint(&b2, "model.layers.{d}.mlp.shared_expert_gate", .{layer_idx}),
     };
-    var sh_gu = try loadQ4ConcatAxis0(rt, idx, pool, pfx, &sh_bases, 1056, true);
+    var sh_gu = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &sh_bases, 1056);
     errdefer sh_gu.deinit(rt);
 
-    var sh_d = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.shared_expert.down_proj", .{layer_idx}), true);
+    var sh_d = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.shared_expert.down_proj", .{layer_idx}));
     errdefer sh_d.deinit(rt);
 
     return .{

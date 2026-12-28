@@ -797,24 +797,6 @@ pub const Qwen3OmniRealtimeSession = struct {
                         try tk.prefillTalker(prefill_buf, &talker_prev_hidden, logits_bf);
                     }
                     talker_prefilled = true;
-
-                    bf16SliceToF32(logits_bf, logits_f);
-                    const c0 = try talker_mod.sampleCodec0(
-                        self.allocator,
-                        logits_f,
-                        c0_history.items,
-                        cfg.talker.codec_eos_token_id,
-                        self.rng_state.random(),
-                    );
-                    if (c0 == cfg.talker.codec_eos_token_id) {
-                        talker_active = false;
-                        continue;
-                    }
-                    try c0_history.append(self.allocator, c0);
-                    if (self.cancel.load(.acquire)) continue;
-                    try self.predictAndEmitAudio(tk, ss, c0, &talker_prev_hidden, &talker_sum_embed, callbacks);
-                    audio_frames += 1;
-                    try frame_text_tokens.append(self.allocator, @intCast(pending_text_idx));
                 } else {
                     var feed_tok: ?u32 = null;
                     var feed_eos = false;
@@ -846,25 +828,25 @@ pub const Qwen3OmniRealtimeSession = struct {
                         defer self.bridge.unlock();
                         try tk.stepTalker(&talker_in_bf16, &talker_prev_hidden, logits_bf);
                     }
-
-                    bf16SliceToF32(logits_bf, logits_f);
-                    const c0 = try talker_mod.sampleCodec0(
-                        self.allocator,
-                        logits_f,
-                        c0_history.items,
-                        cfg.talker.codec_eos_token_id,
-                        self.rng_state.random(),
-                    );
-                    if (c0 == cfg.talker.codec_eos_token_id) {
-                        talker_active = false;
-                        continue;
-                    }
-                    try c0_history.append(self.allocator, c0);
-                    if (self.cancel.load(.acquire)) continue;
-                    try self.predictAndEmitAudio(tk, ss, c0, &talker_prev_hidden, &talker_sum_embed, callbacks);
-                    audio_frames += 1;
-                    try frame_text_tokens.append(self.allocator, @intCast(pending_text_idx));
                 }
+
+                bf16SliceToF32(logits_bf, logits_f);
+                const c0 = try talker_mod.sampleCodec0(
+                    self.allocator,
+                    logits_f,
+                    c0_history.items,
+                    cfg.talker.codec_eos_token_id,
+                    self.rng_state.random(),
+                );
+                if (c0 == cfg.talker.codec_eos_token_id) {
+                    talker_active = false;
+                    continue;
+                }
+                try c0_history.append(self.allocator, c0);
+                if (self.cancel.load(.acquire)) continue;
+                try self.predictAndEmitAudio(tk, ss, c0, &talker_prev_hidden, &talker_sum_embed, callbacks);
+                audio_frames += 1;
+                try frame_text_tokens.append(self.allocator, @intCast(pending_text_idx));
             }
 
             if (!thinker_done and need_thinker_step and !self.cancel.load(.acquire)) {
@@ -1003,8 +985,11 @@ pub fn fillMropeCosSin64(
 fn emitPcm16(allocator: std.mem.Allocator, pcm_f32: []const f32, callbacks: generation.RealtimeTurnCallbacks) !void {
     const cb = callbacks.on_audio_pcm16 orelse return;
     if (pcm_f32.len == 0) return;
-    const bytes = try allocator.alloc(u8, pcm_f32.len * 2);
-    defer allocator.free(bytes);
+    var stack_buf: [8192]u8 = undefined;
+    const need = pcm_f32.len * 2;
+    const heap_buf: ?[]u8 = if (need > stack_buf.len) try allocator.alloc(u8, need) else null;
+    defer if (heap_buf) |hb| allocator.free(hb);
+    const bytes = if (heap_buf) |hb| hb else stack_buf[0..need];
     for (pcm_f32, 0..) |s, i| {
         const clamped = std.math.clamp(s, -1.0, 1.0);
         const v: i16 = @intFromFloat(@round(clamped * 32767.0));
@@ -1013,15 +998,9 @@ fn emitPcm16(allocator: std.mem.Allocator, pcm_f32: []const f32, callbacks: gene
     try cb(callbacks.ctx, bytes);
 }
 
-inline fn bf16ToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
-
-inline fn f32ToBf16(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    const lsb = (bits >> 16) & 1;
-    return @truncate((bits +% (0x7FFF +% lsb)) >> 16);
-}
+const st_conv = @import("../../native_loader/safetensors.zig");
+const bf16ToF32 = st_conv.bf16ToF32;
+const f32ToBf16 = st_conv.f32ToBf16;
 
 fn addBf16Vec1024(a: *const [1024]u16, b: *const [1024]u16, dst: *[1024]u16) void {
     for (0..1024) |i| {

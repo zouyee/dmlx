@@ -68,13 +68,17 @@ const NativeBatchKvLayer = struct {
             for (0..active_b) |bi| {
                 const used = used_per_b[bi];
                 if (used <= 0) continue;
-                const used_bytes: usize = @as(usize, @intCast(used)) * row_bytes;
-                for (0..4) |hi| {
-                    const s_off = bi * old_slot_bytes + hi * old_head_bytes;
-                    const d_off = bi * new_slot_bytes + hi * new_head_bytes;
-                    @memcpy(kd[d_off .. d_off + used_bytes], ks[s_off .. s_off + used_bytes]);
-                    @memcpy(vd[d_off .. d_off + used_bytes], vs[s_off .. s_off + used_bytes]);
-                }
+                kv_slab.copyStridedKvPair(
+                    kd + bi * new_slot_bytes,
+                    vd + bi * new_slot_bytes,
+                    new_head_bytes,
+                    ks + bi * old_slot_bytes,
+                    vs + bi * old_slot_bytes,
+                    old_head_bytes,
+                    4,
+                    0,
+                    @as(usize, @intCast(used)) * row_bytes,
+                );
             }
         }
         rt.freeBuf(&self.k_cache);
@@ -231,6 +235,7 @@ pub const Qwen3OmniNativeRunner = struct {
     last_batch_slots: [MAX_BATCH_SLOTS]usize = .{ 0, 0, 0, 0 },
     last_batch_len: usize = 0,
     batch_dirty: bool = true,
+    last_cached_tokens: [MAX_BATCH_SLOTS]usize = .{0} ** MAX_BATCH_SLOTS,
 
     pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*Qwen3OmniNativeRunner {
         const cfg = try Qwen3OmniConfig.parse(allocator, config_json);
@@ -255,11 +260,11 @@ pub const Qwen3OmniNativeRunner = struct {
         defer pool.deinit();
 
         const p = "thinker.language_model.model.";
-        var embed_tokens = try loadQ4Buf(&rt, &idx, &pool, p ++ "embed_tokens", 2048, @intCast(cfg.thinker.vocab_size));
+        var embed_tokens = try nw.loadRawQ4(NativeQ4, &rt, &idx, &pool, p ++ "embed_tokens", 2048, @intCast(cfg.thinker.vocab_size));
         errdefer embed_tokens.deinit(&rt);
         var final_norm = try loadRawBuf(&rt, &idx, &pool, p ++ "norm.weight");
         errdefer rt.freeBuf(&final_norm);
-        var lm_head = try loadQ4Buf(&rt, &idx, &pool, "thinker.language_model.lm_head", 2048, @intCast(cfg.thinker.vocab_size));
+        var lm_head = try nw.loadRawQ4(NativeQ4, &rt, &idx, &pool, "thinker.language_model.lm_head", 2048, @intCast(cfg.thinker.vocab_size));
         errdefer lm_head.deinit(&rt);
 
         var layers: [MAX_LAYERS]NativeLayerWeights = @splat(.{});
@@ -284,16 +289,16 @@ pub const Qwen3OmniNativeRunner = struct {
                     lw.post_ln = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_attention_layernorm.weight", .{base}));
                     lw.q_norm = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.q_norm.weight", .{base}));
                     lw.k_norm = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.k_norm.weight", .{base}));
-                    lw.qkv_proj = try loadConcatQ4(ctx.rt, ctx.idx, ctx.pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 2048, 5120);
-                    lw.o_proj = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.o_proj", .{base}), 4096, 2048);
-                    lw.router = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate", .{base}), 2048, 128);
-                    lw.sw_gate_up = try loadSwitchGateUp(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, base, 128, 768, 2048);
-                    lw.sw_down = try loadQ4Buf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.down_proj", .{base}), 768, 2048);
+                    lw.qkv_proj = try nw.loadConcatQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 2048, 5120);
+                    lw.o_proj = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.o_proj", .{base}), 4096, 2048);
+                    lw.router = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate", .{base}), 2048, 128);
+                    lw.sw_gate_up = try nw.loadSwitchGateUp(NativeQ4, ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp", .{base}), 128, 768, 2048);
+                    lw.sw_down = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.down_proj", .{base}), 768, 2048);
                     ctx.layers[li] = lw;
                 }
             };
             const wctx = WorkerCtx{ .alloc = allocator, .rt = &rt, .idx = &idx, .pool = &pool, .layers = &layers };
-            try parallel_load.parallelFor(MAX_LAYERS, 4, &wctx, WorkerCtx.loadOne);
+            try parallel_load.parallelFor(MAX_LAYERS, 8, &wctx, WorkerCtx.loadOne);
         }
 
         var kv: [MAX_LAYERS]NativeKvLayer = @splat(.{});
@@ -443,6 +448,10 @@ pub const Qwen3OmniNativeRunner = struct {
 
     const argmaxBf16 = nw.argmaxBf16;
 
+    pub fn lastCachedPromptTokens(self: *const Qwen3OmniNativeRunner, slot: usize) usize {
+        return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
+    }
+
     pub fn forwardTokens(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         self.flushPendingPrefixSave();
@@ -456,8 +465,10 @@ pub const Qwen3OmniNativeRunner = struct {
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
+            self.last_cached_tokens[0] = 0;
             if (self.findBestPrefix(tokens, out_logits_f32 == null)) |snap| {
                 try self.restorePrefixSnapshot(snap);
+                self.last_cached_tokens[0] = snap.tokens.len;
                 std.log.info("[qwen3_omni_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                     snap.tokens.len,
                     tokens.len,
@@ -858,14 +869,17 @@ pub const Qwen3OmniNativeRunner = struct {
                 const s_head_bytes: usize = @as(usize, @intCast(kv_arr[li].cap)) * row_bytes;
                 const ks: [*]const u8 = @ptrCast(bk.k_cache.constPtr().?);
                 const vs: [*]const u8 = @ptrCast(bk.v_cache.constPtr().?);
-                const kd: [*]u8 = @ptrCast(kv_arr[li].k_cache.ptr().?);
-                const vd: [*]u8 = @ptrCast(kv_arr[li].v_cache.ptr().?);
-                for (0..4) |hi| {
-                    const s_off = bi * b_slot_bytes + hi * b_head_bytes;
-                    const d_off = hi * s_head_bytes;
-                    @memcpy(kd[d_off .. d_off + used_bytes], ks[s_off .. s_off + used_bytes]);
-                    @memcpy(vd[d_off .. d_off + used_bytes], vs[s_off .. s_off + used_bytes]);
-                }
+                kv_slab.copyStridedKvPair(
+                    @ptrCast(kv_arr[li].k_cache.ptr().?),
+                    @ptrCast(kv_arr[li].v_cache.ptr().?),
+                    s_head_bytes,
+                    ks + bi * b_slot_bytes,
+                    vs + bi * b_slot_bytes,
+                    b_head_bytes,
+                    4,
+                    0,
+                    used_bytes,
+                );
             }
         }
         self.last_batch_len = 0;
@@ -902,6 +916,7 @@ pub const Qwen3OmniNativeRunner = struct {
         const st = try self.ensureBatchSlot(slot);
         st.pos = 0;
         st.in_use = true;
+        self.last_cached_tokens[slot] = 0;
 
         const tok_len_i: i32 = @intCast(tokens.len);
         for (&st.kv) |*k| try k.ensureCap(&self.rt, tok_len_i + 1, 0);
@@ -1069,16 +1084,19 @@ pub const Qwen3OmniNativeRunner = struct {
                     const b_head_bytes: usize = @as(usize, @intCast(bk.cap)) * row_bytes;
                     const b_slot_bytes: usize = 4 * b_head_bytes;
                     const s_head_bytes: usize = @as(usize, @intCast(kv_arr[li].cap)) * row_bytes;
-                    const ks: [*]const u8 = @ptrCast(kv_arr[li].k_cache.constPtr().?);
-                    const vs: [*]const u8 = @ptrCast(kv_arr[li].v_cache.constPtr().?);
                     const kd: [*]u8 = @ptrCast(bk.k_cache.ptr().?);
                     const vd: [*]u8 = @ptrCast(bk.v_cache.ptr().?);
-                    for (0..4) |hi| {
-                        const s_off = hi * s_head_bytes;
-                        const d_off = bi * b_slot_bytes + hi * b_head_bytes;
-                        @memcpy(kd[d_off .. d_off + used_bytes], ks[s_off .. s_off + used_bytes]);
-                        @memcpy(vd[d_off .. d_off + used_bytes], vs[s_off .. s_off + used_bytes]);
-                    }
+                    kv_slab.copyStridedKvPair(
+                        kd + bi * b_slot_bytes,
+                        vd + bi * b_slot_bytes,
+                        b_head_bytes,
+                        @ptrCast(kv_arr[li].k_cache.constPtr().?),
+                        @ptrCast(kv_arr[li].v_cache.constPtr().?),
+                        s_head_bytes,
+                        4,
+                        0,
+                        used_bytes,
+                    );
                 }
             }
             for (0..B) |bi| self.last_batch_slots[bi] = active_slots[bi];
@@ -1217,35 +1235,3 @@ pub const Qwen3OmniNativeRunner = struct {
 };
 
 const loadRawBuf = nw.loadRawBuf;
-
-fn loadQ4Buf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, k: i32, n: i32) !NativeQ4 {
-    return nw.loadRawQ4(NativeQ4, rt, idx, pool, stem, k, n);
-}
-
-fn loadConcatQ4(
-    rt: *MetalRuntime,
-    idx: *const st_mod.TensorIndex,
-    pool: *FdPool,
-    base: []const u8,
-    comptime parts: []const []const u8,
-    k: i32,
-    n: i32,
-) !NativeQ4 {
-    return nw.loadConcatQ4(NativeQ4, rt, idx, pool, base, parts, k, n);
-}
-
-/// Interleaves per-expert gate_proj [E, I, ...] and up_proj [E, I, ...] along axis 1 into [E, 2*I, ...].
-fn loadSwitchGateUp(
-    alloc: std.mem.Allocator,
-    rt: *MetalRuntime,
-    idx: *const st_mod.TensorIndex,
-    pool: *FdPool,
-    base: []const u8,
-    num_experts: usize,
-    inter: i32,
-    k: i32,
-) !NativeQ4 {
-    var pb: [288]u8 = undefined;
-    const pfx = try std.fmt.bufPrint(&pb, "{s}.mlp.switch_mlp", .{base});
-    return nw.loadSwitchGateUp(NativeQ4, alloc, rt, idx, pool, pfx, num_experts, inter, k);
-}

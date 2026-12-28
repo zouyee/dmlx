@@ -579,14 +579,18 @@ pub const RawLinear = struct {
         switch (self.weight_kind) {
             1 => {
                 const gs: usize = @intCast(self.group_size);
-                const w_u32 = self.w.asSlice(u32);
-                const s_bf16 = self.scales.asSlice(u16);
-                const b_bf16 = self.biases.asSlice(u16);
+                const w_u32 = self.w.asConstSlice(u32);
+                const s_bf16 = self.scales.asConstSlice(u16);
+                const b_bf16 = self.biases.asConstSlice(u16);
                 const words_per_row = hidden_size / 8;
                 const groups_per_row = hidden_size / gs;
                 const w_row = w_u32[tid * words_per_row .. (tid + 1) * words_per_row];
                 const s_row = s_bf16[tid * groups_per_row .. (tid + 1) * groups_per_row];
                 const b_row = b_bf16[tid * groups_per_row .. (tid + 1) * groups_per_row];
+                if (gs == 64 and (hidden_size & 63) == 0) {
+                    dequantQ4G64RowF32(w_row, s_row, b_row, scale, dst[0..hidden_size]);
+                    return;
+                }
                 for (0..hidden_size) |c| {
                     const g = c / gs;
                     const shift: u5 = @intCast((c % 8) * 4);
@@ -597,7 +601,7 @@ pub const RawLinear = struct {
                 }
             },
             2 => {
-                const w_bf16 = self.w.asSlice(u16);
+                const w_bf16 = self.w.asConstSlice(u16);
                 const row = w_bf16[tid * hidden_size .. (tid + 1) * hidden_size];
                 for (0..hidden_size) |c| {
                     const v: f32 = @bitCast(@as(u32, row[c]) << 16);
@@ -605,7 +609,7 @@ pub const RawLinear = struct {
                 }
             },
             else => {
-                const w_f32 = self.w.asSlice(f32);
+                const w_f32 = self.w.asConstSlice(f32);
                 const row = w_f32[tid * hidden_size .. (tid + 1) * hidden_size];
                 if (scale == 1.0) {
                     @memcpy(dst[0..hidden_size], row);
@@ -614,6 +618,16 @@ pub const RawLinear = struct {
                 }
             },
         }
+    }
+
+    pub fn toQ4View(self: *const RawLinear, comptime ViewT: type) ViewT {
+        return .{
+            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
+            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
+            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
+            .k = self.k,
+            .n = self.n,
+        };
     }
 
     pub fn toCView(self: *const RawLinear, comptime ViewT: type) ViewT {
@@ -628,6 +642,95 @@ pub const RawLinear = struct {
         };
     }
 };
+
+/// SIMD `@Vector(8, f32)` row dequantization for MLX affine Q4_G64 into F32.
+pub fn dequantQ4G64RowF32(
+    w_row: []const u32,
+    s_row: []const u16,
+    b_row: []const u16,
+    scale: f32,
+    dst: []f32,
+) void {
+    const U8 = @Vector(8, u32);
+    const F8 = @Vector(8, f32);
+    const shifts: @Vector(8, u5) = .{ 0, 4, 8, 12, 16, 20, 24, 28 };
+    const mask: U8 = @splat(0xF);
+    const groups = dst.len / 64;
+    for (0..groups) |g| {
+        const sc_f: f32 = @bitCast(@as(u32, s_row[g]) << 16);
+        const bi_f: f32 = @bitCast(@as(u32, b_row[g]) << 16);
+        const sc_v: F8 = @splat(sc_f * scale);
+        const bi_v: F8 = @splat(bi_f * scale);
+        for (0..8) |wi| {
+            const word_v: U8 = @splat(w_row[g * 8 + wi]);
+            const qf: F8 = @floatFromInt((word_v >> shifts) & mask);
+            dst[g * 64 + wi * 8 ..][0..8].* = qf * sc_v + bi_v;
+        }
+    }
+}
+
+/// SIMD `@Vector(8, f32)` row dequantization for MLX affine Q4_G64 into BF16.
+pub fn dequantQ4G64RowBf16(
+    w_row: []const u32,
+    s_row: []const u16,
+    b_row: []const u16,
+    dst: []u16,
+    comptime rne: bool,
+) void {
+    const U8 = @Vector(8, u32);
+    const F8 = @Vector(8, f32);
+    const shifts: @Vector(8, u5) = .{ 0, 4, 8, 12, 16, 20, 24, 28 };
+    const mask: U8 = @splat(0xF);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const ones: U8 = @splat(1);
+    const bias_rne: U8 = @splat(0x7FFF);
+    const groups = dst.len / 64;
+    for (0..groups) |g| {
+        const sc_v: F8 = @splat(@as(f32, @bitCast(@as(u32, s_row[g]) << 16)));
+        const bi_v: F8 = @splat(@as(f32, @bitCast(@as(u32, b_row[g]) << 16)));
+        for (0..8) |wi| {
+            const word_v: U8 = @splat(w_row[g * 8 + wi]);
+            const qf: F8 = @floatFromInt((word_v >> shifts) & mask);
+            const bits: U8 = @bitCast(qf * sc_v + bi_v);
+            const shifted: U8 = if (rne)
+                (bits +% bias_rne +% ((bits >> shift16) & ones)) >> shift16
+            else
+                bits >> shift16;
+            const bf16_v: @Vector(8, u16) = @truncate(shifted);
+            dst[g * 64 + wi * 8 ..][0..8].* = bf16_v;
+        }
+    }
+}
+
+/// Comptime-reflected release of all `DmlxBuf`, sub-structs with `deinit(*MetalRuntime)`,
+/// and fixed arrays of either on `ptr.*`.
+pub fn releaseOwnedMetalFields(ptr: anytype, rt: *MetalRuntime) void {
+    const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+    inline for (@typeInfo(T).@"struct".fields) |f| {
+        const FT = f.type;
+        if (FT == DmlxBuf) {
+            rt.freeBuf(&@field(ptr, f.name));
+        } else if (@typeInfo(FT) == .@"struct" and @hasDecl(FT, "deinit")) {
+            @field(ptr, f.name).deinit(rt);
+        } else if (@typeInfo(FT) == .array) {
+            const ET = @typeInfo(FT).array.child;
+            if (ET == DmlxBuf) {
+                for (&@field(ptr, f.name)) |*el| rt.freeBuf(el);
+            } else if (@typeInfo(ET) == .@"struct" and @hasDecl(ET, "deinit")) {
+                for (&@field(ptr, f.name)) |*el| el.deinit(rt);
+            }
+        }
+    }
+}
+
+/// Parse `DMLX_DF2_DRAFT_BITS` (`4` or `8`, default `4`).
+pub fn readDraftBitsEnv() i32 {
+    if (std.c.getenv("DMLX_DF2_DRAFT_BITS")) |raw| {
+        const v = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 4;
+        if (v == 4 or v == 8) return v;
+    }
+    return 4;
+}
 
 /// Read an entire local file via POSIX `open`/`fstat`/`pread` into an owned buffer.
 pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -679,17 +782,29 @@ pub fn packBf16ToAffineMetal(
     const k_words = k / 8;
     const w_u32 = if (bits == 4) bw.asSlice(u32) else @as([]u32, &.{});
 
+    const F8 = @Vector(8, f32);
+    const U8 = @Vector(8, u32);
+    const zero8: F8 = @splat(0.0);
+    const qmax8: F8 = @splat(q_max);
+    const shift16: @Vector(8, u5) = @splat(16);
+
     for (0..n) |r| {
         const row = raw_bf16[r * k .. (r + 1) * k];
         for (0..k_groups) |g| {
             const grp = row[g * 64 .. (g + 1) * 64];
-            var mn: f32 = std.math.inf(f32);
-            var mx: f32 = -std.math.inf(f32);
-            for (grp) |hv| {
-                const fv: f32 = @bitCast(@as(u32, hv) << 16);
-                if (fv < mn) mn = fv;
-                if (fv > mx) mx = fv;
+            var vals: [8]F8 = undefined;
+            var vmin: F8 = @splat(std.math.inf(f32));
+            var vmax: F8 = @splat(-std.math.inf(f32));
+            inline for (0..8) |vi| {
+                const raw16: @Vector(8, u16) = grp[vi * 8 ..][0..8].*;
+                const bits32: U8 = @as(U8, raw16) << shift16;
+                const fv: F8 = @bitCast(bits32);
+                vals[vi] = fv;
+                vmin = @min(vmin, fv);
+                vmax = @max(vmax, fv);
             }
+            const mn = @reduce(.Min, vmin);
+            const mx = @reduce(.Max, vmax);
             const span = mx - mn;
             const sc_h = sf.f32ToBf16(if (span > 0.0) span / q_max else 0.0);
             const mn_h = sf.f32ToBf16(mn);
@@ -697,23 +812,22 @@ pub fn packBf16ToAffineMetal(
             b_bf16[r * k_groups + g] = mn_h;
             const sc_f: f32 = @bitCast(@as(u32, sc_h) << 16);
             const mn_f: f32 = @bitCast(@as(u32, mn_h) << 16);
-            const inv_sc: f32 = if (sc_f > 0.0) 1.0 / sc_f else 0.0;
+            const inv_sc_v: F8 = @splat(if (sc_f > 0.0) 1.0 / sc_f else 0.0);
+            const mn_v: F8 = @splat(mn_f);
 
             if (bits == 8) {
                 const dst_g = w_u8[r * k + g * 64 .. r * k + (g + 1) * 64];
-                for (0..64) |i| {
-                    const fv: f32 = @bitCast(@as(u32, grp[i]) << 16);
-                    dst_g[i] = @intFromFloat(std.math.clamp(@round((fv - mn_f) * inv_sc), @as(f32, 0.0), 255.0));
+                inline for (0..8) |vi| {
+                    const qf = @min(@max(@round((vals[vi] - mn_v) * inv_sc_v), zero8), qmax8);
+                    const qu: @Vector(8, u8) = @intFromFloat(qf);
+                    dst_g[vi * 8 ..][0..8].* = qu;
                 }
             } else {
-                for (0..8) |wi| {
-                    var packed_w: u32 = 0;
-                    for (0..8) |nib| {
-                        const fv: f32 = @bitCast(@as(u32, grp[wi * 8 + nib]) << 16);
-                        const q_u: u32 = @intFromFloat(std.math.clamp(@round((fv - mn_f) * inv_sc), @as(f32, 0.0), 15.0));
-                        packed_w |= (q_u << @intCast(nib * 4));
-                    }
-                    w_u32[r * k_words + g * 8 + wi] = packed_w;
+                inline for (0..8) |wi| {
+                    const qf = @min(@max(@round((vals[wi] - mn_v) * inv_sc_v), zero8), qmax8);
+                    const qu: U8 = @intFromFloat(qf);
+                    const shifts: @Vector(8, u5) = .{ 0, 4, 8, 12, 16, 20, 24, 28 };
+                    w_u32[r * k_words + g * 8 + wi] = @reduce(.Or, qu << shifts);
                 }
             }
         }
@@ -846,6 +960,58 @@ pub fn loadRawQ4(
     return q;
 }
 
+/// Concatenate `{pfx}{base}.{weight,scales,biases}` tensors along axis 0, optionally
+/// zero-padding rows up to `pad_rows` (used by Qwen4 HC/shared_expert alignments).
+pub fn loadConcatQ4Padded(
+    comptime Q4Type: type,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    pfx: []const u8,
+    bases: []const []const u8,
+    pad_rows: usize,
+) !Q4Type {
+    var names_buf: [4][256]u8 = undefined;
+    var names: [4][]const u8 = undefined;
+    var total_n: usize = 0;
+    var k: i32 = 0;
+    for (bases, 0..) |base, i| {
+        const wn = try std.fmt.bufPrint(&names_buf[i], "{s}{s}.weight", .{ pfx, base });
+        const wi = idx.get(wn) orelse return error.TensorNotFound;
+        if (i == 0) k = @intCast(wi.shape[1] * 8);
+        total_n += @intCast(wi.shape[0]);
+    }
+    const final_n = @max(pad_rows, total_n);
+    var q: Q4Type = .{ .k = k, .n = @intCast(final_n) };
+    errdefer {
+        rt.freeBuf(&q.w);
+        rt.freeBuf(&q.scales);
+        rt.freeBuf(&q.biases);
+    }
+    inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
+        var used_bytes: usize = 0;
+        var row_bytes: usize = 0;
+        for (bases, 0..) |base, i| {
+            names[i] = try std.fmt.bufPrint(&names_buf[i], "{s}{s}.{s}", .{ pfx, base, field });
+            const info = idx.get(names[i]) orelse return error.TensorNotFound;
+            if (i == 0) row_bytes = @intCast(info.data_len / info.shape[0]);
+            used_bytes += @intCast(info.data_len);
+        }
+        const final_bytes = final_n * row_bytes;
+        var buf = try rt.allocBuf(final_bytes, false);
+        errdefer rt.freeBuf(&buf);
+        try idx.loadConcatAxis0Into(pool, names[0..bases.len], buf.bytes()[0..used_bytes]);
+        if (final_bytes > used_bytes) @memset(buf.bytes()[used_bytes..], 0);
+        switch (fi) {
+            0 => q.w = buf,
+            1 => q.scales = buf,
+            2 => q.biases = buf,
+            else => unreachable,
+        }
+    }
+    return q;
+}
+
 /// Concatenate multiple `{base}.{part}.{weight,scales,biases}` tensors along axis 0.
 pub fn loadConcatQ4(
     comptime Q4Type: type,
@@ -920,6 +1086,7 @@ pub fn loadSwitchGateUp(
         rt.freeBuf(&q.scales);
         rt.freeBuf(&q.biases);
     }
+    _ = alloc;
     inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
         const g_name = try std.fmt.bufPrint(&gb, "{s}.gate_proj.{s}", .{ switch_prefix, field });
         const u_name = try std.fmt.bufPrint(&ub, "{s}.up_proj.{s}", .{ switch_prefix, field });
@@ -933,22 +1100,8 @@ pub fn loadSwitchGateUp(
         const e_g = g_len / eff_e;
         const e_u = u_len / eff_e;
         const e_tot = e_g + e_u;
-        const chunk_e = @min(eff_e, @as(usize, 32));
-        const g_tmp = try alloc.alloc(u8, chunk_e * e_g);
-        defer alloc.free(g_tmp);
-        const u_tmp = try alloc.alloc(u8, chunk_e * e_u);
-        defer alloc.free(u_tmp);
-        var e0: usize = 0;
-        while (e0 < eff_e) : (e0 += chunk_e) {
-            const cnt = @min(chunk_e, eff_e - e0);
-            try idx.preadRangeInto(pool, g_name, @as(u64, e0) * e_g, g_tmp[0 .. cnt * e_g]);
-            try idx.preadRangeInto(pool, u_name, @as(u64, e0) * e_u, u_tmp[0 .. cnt * e_u]);
-            for (0..cnt) |j| {
-                const e = e0 + j;
-                @memcpy(dst[e * e_tot .. e * e_tot + e_g], g_tmp[j * e_g .. (j + 1) * e_g]);
-                @memcpy(dst[e * e_tot + e_g .. (e + 1) * e_tot], u_tmp[j * e_u .. (j + 1) * e_u]);
-            }
-        }
+        try idx.preadStridedBlocksInto(pool, g_name, dst, e_g, e_tot, eff_e);
+        try idx.preadStridedBlocksInto(pool, u_name, dst + e_g, e_u, e_tot, eff_e);
         switch (fi) {
             0 => q.w = buf,
             1 => q.scales = buf,
@@ -1119,30 +1272,17 @@ pub fn loadEmbedBf16(
             const groups = ctx.h / 64;
             const row_words = ctx.h / 8;
             for (st_r..en_r) |row| {
-                const wr = ctx.w + row * row_words;
-                const sr = ctx.s + row * groups;
-                const br = ctx.b + row * groups;
-                const dr = ctx.dst + row * ctx.h;
-                for (0..groups) |g| {
-                    const sc: f32 = @bitCast(@as(u32, sr[g]) << 16);
-                    const bi: f32 = @bitCast(@as(u32, br[g]) << 16);
-                    for (0..8) |widx| {
-                        const word = wr[g * 8 + widx];
-                        inline for (0..8) |nib| {
-                            const q: f32 = @floatFromInt((word >> @intCast(nib * 4)) & 0xF);
-                            const f: f32 = q * sc + bi;
-                            const bits: u32 = @bitCast(f);
-                            dr[g * 64 + widx * 8 + nib] = if (rne)
-                                @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16)
-                            else
-                                @truncate(bits >> 16);
-                        }
-                    }
-                }
+                dequantQ4G64RowBf16(
+                    ctx.w[row * row_words ..][0..row_words],
+                    ctx.s[row * groups ..][0..groups],
+                    ctx.b[row * groups ..][0..groups],
+                    ctx.dst[row * ctx.h ..][0..ctx.h],
+                    rne,
+                );
             }
         }
     };
-    const n_workers: usize = 4;
+    const n_workers: usize = 8;
     const ctx = DeqCtx{
         .w = w_u32,
         .s = s_u16,

@@ -54,11 +54,16 @@ pub fn readSysctlString(name: [*:0]const u8, buf: []u8, out_len: *usize) bool {
     return true;
 }
 
+var cached_total_ram_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(std.math.maxInt(u64));
+
 pub fn detectTotalRamBytes() u64 {
     if (builtin.os.tag != .macos) return 0;
+    const cached = cached_total_ram_bytes.load(.acquire);
+    if (cached != std.math.maxInt(u64)) return cached;
     var mem_bytes: u64 = 0;
     var mem_len: usize = @sizeOf(u64);
-    if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0) != 0) return 0;
+    if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0) != 0) mem_bytes = 0;
+    cached_total_ram_bytes.store(mem_bytes, .release);
     return mem_bytes;
 }
 
