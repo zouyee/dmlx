@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Automated post-benchmark anomaly triage & baseline diff gate for dmlx.
 
-Consumes `summary.json` produced by the M6 / Apple Silicon A/B harness (and an
-optional `--baseline prev_summary.json`), prints a comparison table, and checks
-explicit performance/parity invariants so every benchmark run closes the
-test -> analyze -> optimize loop instead of silently accepting anomalies.
+Consumes `summary.json` produced by `scripts/nax_ab_bench.py` (and an optional
+`--baseline prev_summary.json`), prints a comparison table, and enforces strict
+performance, parity, cache-isolation, and observability invariants.
 
 Exit codes:
   0: All invariants pass (zero unaddressed anomalies).
@@ -33,50 +32,102 @@ def extract_models(doc: dict) -> dict[str, dict]:
     return out
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("summary", help="Path to current summary.json")
-    ap.add_argument("--baseline", help="Optional baseline summary.json for delta comparison")
-    ap.add_argument("--expect-nax", action="store_true", help="Require nax=true observability in logs")
-    args = ap.parse_args()
+def is_moe_model(label: str, mdata: dict) -> bool:
+    if isinstance(mdata.get("is_moe"), bool):
+        return mdata["is_moe"]
+    ne = mdata.get("num_experts")
+    if isinstance(ne, int) and ne > 1:
+        return True
+    # Legacy fallback when older summary files lack explicit metadata.
+    return any(tok in label.lower() for tok in ("qwen4", "inkling", "omni", "a3b", "a4b", "moe"))
 
-    cur = json.loads(Path(args.summary).read_text(encoding="utf-8"))
-    base = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
 
-    anomalies: list[tuple[str, str, str]] = []  # (model, code, detail)
+def classify_parity(
+    mdata: dict,
+    modes: dict,
+    allow_tie_diff: bool,
+    min_tie_similarity: float,
+) -> tuple[str, str | None]:
+    """Return (display_label, anomaly_detail_or_None)."""
+    parity_ok = mdata.get("parity_exact_match")
+    if parity_ok is None:
+        parity_ok = mdata.get("gpu_parity_exact_match")
+    if parity_ok is True:
+        return "EXACT", None
+    if parity_ok is None:
+        return "MISSING", "parity_exact_match missing from summary"
+
+    has_gpu_pair = ("gpu_mpp0" in modes and "gpu_mpp1_nax" in modes)
+    cmp_key = "gpu_mpp1_nax" if has_gpu_pair else "auto_default"
+    c0 = modes.get("gpu_mpp0", {}).get("parity_completion_tokens", 0)
+    c1 = modes.get(cmp_key, {}).get("parity_completion_tokens", 0)
+    parity_diff = mdata.get("parity_diff_preview", mdata.get("gpu_parity_diff_preview"))
+    changed = (
+        [ln for ln in parity_diff if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))]
+        if isinstance(parity_diff, list)
+        else []
+    )
+    sim = mdata.get("parity_similarity")
+
+    if c1 == 0 or c0 == 0:
+        return "CORRUPT", f"zero completion tokens (mpp0={c0}, {cmp_key}={c1})"
+    len_ratio = min(c0, c1) / max(c0, c1)
+    if len(changed) == 0:
+        return "CORRUPT", "parity_exact_match=False but parity_diff_preview is missing or empty"
+    if len_ratio < 0.90:
+        return "CORRUPT", f"completion length diverged (mpp0={c0}, {cmp_key}={c1}, ratio={len_ratio:.2f})"
+    if not isinstance(sim, (int, float)) or sim < min_tie_similarity:
+        sim_s = f"{sim:.3f}" if isinstance(sim, (int, float)) else "missing"
+        return (
+            f"DIFF({sim_s})",
+            f"non-exact greedy output between mpp0 and {cmp_key} (similarity={sim_s} < {min_tie_similarity:.2f})",
+        )
+    if allow_tie_diff:
+        return f"TIE_DIFF({sim:.3f})", None
+    return (
+        f"NON_EXACT({sim:.3f})",
+        f"greedy mismatch between mpp0 and {cmp_key} (similarity={sim:.3f}; pass --allow-tie-diff to downgrade verified ULP ties)",
+    )
+
+
+def evaluate_summary(
+    cur: dict,
+    base: dict | None = None,
+    expect_nax: bool = False,
+    allow_tie_diff: bool = False,
+    min_tie_similarity: float = 0.90,
+) -> tuple[list[str], list[tuple[str, str, str]]]:
+    lines: list[str] = []
+    anomalies: list[tuple[str, str, str]] = []
     models = extract_models(cur)
     base_models = extract_models(base) if base else {}
 
-    print(f"# Benchmark Triage ({cur.get('host', '?')} @ {cur.get('timestamp', '?')})\n")
-    print("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | Prefix 4K | Parity |")
-    print("| --- | --- | ---: | ---: | ---: | --- | --- |")
+    lines.append(f"# Benchmark Triage ({cur.get('host', '?')} @ {cur.get('timestamp', '?')})\n")
+    lines.append("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | Prefix 4K | Parity |")
+    lines.append("| --- | --- | ---: | ---: | ---: | --- | --- |")
 
     for label, mdata in models.items():
         if mdata.get("status") != "PASS":
             anomalies.append((label, "RUN_FAILED", f"status={mdata.get('status')}"))
             continue
 
-        parity_ok = mdata.get("parity_exact_match")
-        if parity_ok is None:
-            parity_ok = mdata.get("gpu_parity_exact_match")
-        parity_diff = mdata.get("parity_diff_preview", mdata.get("gpu_parity_diff_preview", []))
         modes = mdata.get("modes", {})
-        has_gpu_pair = ("gpu_mpp0" in modes and "gpu_mpp1_nax" in modes)
-        # Distinguish fatal divergence (empty/corrupt) from benign 1-ULP tie-break
-        # (e.g. docstring/fence formatting difference between BF16 Metal 3.2 and FP16 NAX/ANE).
-        parity_label = "EXACT"
-        if parity_ok is False:
-            changed = [ln for ln in parity_diff if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))]
-            c0 = modes.get("gpu_mpp0", {}).get("parity_completion_tokens", 1)
-            cmp_key = "gpu_mpp1_nax" if has_gpu_pair else "auto_default"
-            c1 = modes.get(cmp_key, {}).get("parity_completion_tokens", 1)
-            if c1 == 0 or (c0 > 0 and c1 < c0 * 0.5) or len(changed) == 0:
-                parity_label = "CORRUPT"
-                anomalies.append((label, "PARITY_MISMATCH", f"severe divergence between mpp0 and {cmp_key}"))
-            else:
-                parity_label = "TIE_DIFF"
+        parity_label, parity_err = classify_parity(mdata, modes, allow_tie_diff, min_tie_similarity)
+        if parity_err is not None:
+            anomalies.append((label, "PARITY_MISMATCH", parity_err))
+
+        iso = mdata.get("prefix_disable_check")
+        if isinstance(iso, dict) and not iso.get("passed", False):
+            anomalies.append((
+                label,
+                "PREFIX_DISABLE_LEAK",
+                f"--prefix-cache-mb 0 leaked cache: {iso.get('detail', iso)}",
+            ))
 
         eff_auto = "auto_default" if "auto_default" in modes else ("ane_mpp1_nax" if "ane_mpp1_nax" in modes else None)
+        b_label = label.replace("_27b", "").replace("_35b_a3b", "")
+        b_entry = base_models.get(label) or base_models.get(b_label)
+
         for mname, md in modes.items():
             bm = best_by_target(md)
             t256 = bm.get(256, {}).get("prefill_tok_s", 0.0)
@@ -84,7 +135,17 @@ def main() -> int:
             t4k = bm.get(4096, {}).get("prefill_tok_s", 0.0)
             pc = md.get("prefix_4k")
             pc_s = f"{pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else "-"
-            print(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {pc_s} | {parity_label} |")
+            lines.append(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {pc_s} | {parity_label} |")
+
+            # Cold prefill trials must not silently consume cached tokens.
+            for row in md.get("prefill", []):
+                ct = row.get("best", {}).get("cached_tokens", 0)
+                if ct and ct > 0:
+                    anomalies.append((
+                        label,
+                        "COLD_PREFILL_CONTAMINATED",
+                        f"{mname} tgt={row.get('target')}: cached_tokens={ct} (expected 0)",
+                    ))
 
             if pc and pc.get("speedup_x", 0.0) < 3.0:
                 anomalies.append((
@@ -94,23 +155,40 @@ def main() -> int:
                 ))
 
             if mname == eff_auto:
-                if args.expect_nax:
+                if expect_nax:
                     joined = "\n".join(md.get("key_log_lines", md.get("metal_log_lines", [])))
                     if "nax=true" not in joined or "metal4_mpp=true" not in joined:
                         anomalies.append((label, "NAX_LOG_MISSING", f"{mname} log missing metal4_mpp=true nax=true"))
-                if t1k > 0 and t4k > 0 and t4k < 0.85 * t1k:
-                    anomalies.append((
-                        label,
-                        "LONG_CONTEXT_CLIFF",
-                        f"{mname} 4K ({t4k:.1f}) < 0.85 * 1K ({t1k:.1f})",
-                    ))
+                if t1k > 0 and t4k > 0:
+                    cur_ratio = t4k / t1k
+                    base_ratio = None
+                    if b_entry and "modes" in b_entry and eff_auto in b_entry["modes"]:
+                        bb = best_by_target(b_entry["modes"][eff_auto])
+                        b1k = bb.get(1024, {}).get("prefill_tok_s", 0.0)
+                        b4k = bb.get(4096, {}).get("prefill_tok_s", 0.0)
+                        if b1k > 0 and b4k > 0:
+                            base_ratio = b4k / b1k
+                    if base_ratio is not None:
+                        if cur_ratio < 0.85 * base_ratio:
+                            anomalies.append((
+                                label,
+                                "LONG_CONTEXT_CLIFF",
+                                f"{mname} 4K/1K ratio {cur_ratio:.2f} < 0.85 * baseline {base_ratio:.2f}",
+                            ))
+                    else:
+                        min_ratio = 0.65 if mdata.get("is_full_attn") else 0.80
+                        if cur_ratio < min_ratio:
+                            anomalies.append((
+                                label,
+                                "LONG_CONTEXT_CLIFF",
+                                f"{mname} 4K ({t4k:.1f}) < {min_ratio:.2f} * 1K ({t1k:.1f})",
+                            ))
 
         # Cross-mode checks
         if "gpu_mpp0" in modes and "gpu_mpp1_nax" in modes:
             b0 = best_by_target(modes["gpu_mpp0"])
             b1 = best_by_target(modes["gpu_mpp1_nax"])
-            is_moe = "qwen4" in label or "inkling" in label or "omni" in label
-            min_gain = 1.35 if is_moe else 1.50
+            min_gain = 1.35 if is_moe_model(label, mdata) else 1.50
             for tgt in (1024, 4096):
                 v0 = b0.get(tgt, {}).get("prefill_tok_s", 0.0)
                 v1 = b1.get(tgt, {}).get("prefill_tok_s", 0.0)
@@ -135,8 +213,6 @@ def main() -> int:
                     ))
 
         # Baseline regression check
-        b_label = label.replace("_27b", "").replace("_35b_a3b", "")
-        b_entry = base_models.get(label) or base_models.get(b_label)
         if b_entry and "modes" in b_entry and eff_auto and eff_auto in modes:
             ba = best_by_target(modes[eff_auto])
             b_modes = b_entry["modes"]
@@ -153,15 +229,40 @@ def main() -> int:
                         f"tgt={tgt}: {eff_auto} ({va:.1f}) < 0.95 * baseline_best ({b_best:.1f})",
                     ))
 
-    print("")
+    lines.append("")
     if not anomalies:
-        print("VERDICT: PASS (0 anomalies)")
-        return 0
+        lines.append("VERDICT: PASS (0 anomalies)")
+    else:
+        lines.append(f"VERDICT: NEEDS_OPTIMIZATION ({len(anomalies)} anomalies)")
+        for model, code, detail in anomalies:
+            lines.append(f"  - [{code}] {model}: {detail}")
+    return lines, anomalies
 
-    print(f"VERDICT: NEEDS_OPTIMIZATION ({len(anomalies)} anomalies)")
-    for model, code, detail in anomalies:
-        print(f"  - [{code}] {model}: {detail}")
-    return 2
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("summary", help="Path to current summary.json")
+    ap.add_argument("--baseline", help="Optional baseline summary.json for delta comparison")
+    ap.add_argument("--expect-nax", action="store_true", help="Require nax=true observability in logs")
+    ap.add_argument(
+        "--allow-tie-diff",
+        action="store_true",
+        help="Downgrade non-exact greedy outputs to warnings ONLY when quantitative similarity >= --min-tie-similarity and length ratio >= 0.90",
+    )
+    ap.add_argument("--min-tie-similarity", type=float, default=0.90, help="Minimum SequenceMatcher similarity for --allow-tie-diff (default: 0.90)")
+    args = ap.parse_args()
+
+    cur = json.loads(Path(args.summary).read_text(encoding="utf-8"))
+    base = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
+    lines, anomalies = evaluate_summary(
+        cur,
+        base=base,
+        expect_nax=args.expect_nax,
+        allow_tie_diff=args.allow_tie_diff,
+        min_tie_similarity=args.min_tie_similarity,
+    )
+    print("\n".join(lines))
+    return 0 if not anomalies else 2
 
 
 if __name__ == "__main__":

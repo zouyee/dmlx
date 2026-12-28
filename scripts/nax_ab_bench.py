@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Reproducible Apple Silicon NAX / ANE / PrefixCache A/B benchmark harness.
+
+Produces `summary.json` consumed by `scripts/triage_benchmark.py`.
+Key isolation guarantees:
+  - Cold prefill and greedy parity runs explicitly pass `--prefix-cache-mb 0
+    --prefix-cache-entries 0` and `DMLX_PREFIX_L2=0` so neither L1 RAM nor
+    cross-process L2 NVMe caches can contaminate prefill latency.
+  - Verifies on `auto_default` that `--prefix-cache-mb 0 --prefix-cache-entries 0`
+    actually yields `cached_tokens == 0` on repeated identical prompts and does not
+    hit L2 NVMe (`prefix_disable_check`).
+  - Runs 4K system-prompt prefix reuse (`prefix_4k`) in a separate L1-enabled,
+    L2-disabled (`DMLX_PREFIX_L2=0`) session so cold->warm speedup measures pure
+    in-process prefix reuse rather than stale disk cache from earlier runs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+
+DEFAULT_MODELS = [
+    ("qwen38_27b", "~/.cache/dmlx/models/Qwen3.8-27B-4bit", 18921),
+    ("qwen4_35b_a3b", "~/.cache/dmlx/models/Qwen4-35B-A3B-4bit", 18922),
+    ("gemma4_31b", "~/models/Gemma-4-31b-4bit", 18923),
+    ("muse_30b", "~/models/Muse-Glimmer-1.5-30B-MLX-4bit", 18924),
+]
+
+
+def wait_ready(base_url: str, proc: subprocess.Popen, timeout_s: float = 240.0) -> float:
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited early with rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"{base_url}/v1/models", timeout=2.0) as r:
+                if r.status == 200:
+                    return time.monotonic() - t0
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise TimeoutError(f"server not ready within {timeout_s}s")
+
+
+def stop_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    time.sleep(2.0)
+
+
+def http_json(url: str, payload: dict, timeout_s: float = 300.0) -> tuple[dict, float]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    return body, time.monotonic() - t0
+
+
+def read_model_metadata(model_path: Path) -> dict:
+    cfg_path = model_path / "config.json"
+    if not cfg_path.exists():
+        return {"num_experts": 1, "is_moe": False, "is_full_attn": False}
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    tc = raw.get("text_config", raw)
+    num_experts = int(tc.get("num_experts") or tc.get("n_routed_experts") or 1)
+    layer_types = tc.get("layer_types") or []
+    n_layers = int(tc.get("num_hidden_layers") or len(layer_types) or 0)
+    full_cnt = sum(1 for x in layer_types if "full" in str(x)) if layer_types else n_layers
+    is_full_attn = (n_layers > 0 and full_cnt == n_layers)
+    return {
+        "num_experts": num_experts,
+        "is_moe": num_experts > 1,
+        "is_full_attn": is_full_attn,
+        "num_hidden_layers": n_layers,
+        "hidden_size": int(tc.get("hidden_size") or 0),
+        "intermediate_size": int(tc.get("intermediate_size") or 0),
+    }
+
+
+def make_unique_prompt(target_tokens: int, salt: str) -> str:
+    vocab = [
+        "the", "system", "memory", "kernel", "matrix", "buffer", "cache", "stream",
+        "vector", "scalar", "thread", "group", "layer", "model", "token", "block",
+        "window", "index", "table", "graph", "queue", "frame", "clock", "cycle",
+        "state", "value", "scale", "range", "limit", "check", "guard", "route",
+        "input", "output", "batch", "chunk", "slice", "shape", "width", "depth",
+        "speed", "power", "flush", "sync", "wait", "read", "write", "stride",
+        "local", "global", "shared", "packed", "dense", "sparse", "linear", "native",
+        "metal", "device", "driver", "shader", "compute", "encoder", "command", "target",
+    ]
+    n_words = max(16, int(target_tokens * 0.94))
+    seed = sum((idx + 1) * ord(ch) for idx, ch in enumerate(salt))
+    out = [f"Session {salt} systems note:"]
+    for i in range(n_words):
+        out.append(vocab[(i * 11 + seed + (i // 17) * 5) % len(vocab)])
+    return " ".join(out)
+
+
+def clean_env(extra_env: dict[str, str]) -> dict[str, str]:
+    env = os.environ.copy()
+    for k in (
+        "DMLX_ANE",
+        "DMLX_METAL_MPP",
+        "DMLX_DISABLE_MPP",
+        "DMLX_ANE_GPU_INTER",
+        "DMLX_PREFILL_CHUNK",
+        "DMLX_PREFIX_L2",
+        "DMLX_PREFIX_CACHE_MB",
+        "DMLX_PREFIX_CACHE_ENTRIES",
+    ):
+        env.pop(k, None)
+    env.update(extra_env)
+    return env
+
+
+def run_ab_for_model(
+    bin_path: str,
+    label: str,
+    model_path: Path,
+    out_dir: Path,
+    port: int,
+    prefill_targets: list[int],
+) -> dict:
+    if not model_path.exists():
+        return {"status": "SKIP", "reason": f"missing {model_path}"}
+
+    meta = read_model_metadata(model_path)
+    modes = [
+        ("gpu_mpp0", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "0"}),
+        ("gpu_mpp1_nax", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "1"}),
+        ("auto_default", {}),
+    ]
+    parity_prompt = (
+        "Write a concise Python function `merge_intervals(intervals)` that merges overlapping "
+        "closed integer intervals and explain its time complexity in two short sentences."
+    )
+    results: dict[str, dict] = {}
+    prefix_disable_check: dict | None = None
+
+    for mode_name, extra_env in modes:
+        log_path = out_dir / f"ab_{label}_{mode_name}.log"
+        # On auto_default, omit DMLX_PREFIX_L2=0 so the run proves `--prefix-cache-mb 0
+        # --prefix-cache-entries 0` alone disables both L1 RAM and L2 NVMe prefix caches.
+        mode_env = extra_env if mode_name == "auto_default" else {**extra_env, "DMLX_PREFIX_L2": "0"}
+        env = clean_env(mode_env)
+        cmd = [
+            bin_path, "serve",
+            "--model", str(model_path),
+            "--port", str(port),
+            "--no-speculative",
+            "--prefix-cache-mb", "0",
+            "--prefix-cache-entries", "0",
+        ]
+        with open(log_path, "w", encoding="utf-8") as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
+            try:
+                ready_s = wait_ready(f"http://127.0.0.1:{port}", proc)
+                http_json(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    {
+                        "model": model_path.name,
+                        "messages": [{"role": "user", "content": "Say ok"}],
+                        "max_tokens": 4,
+                        "temperature": 0.0,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                p_body, p_dt = http_json(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    {
+                        "model": model_path.name,
+                        "messages": [{"role": "user", "content": parity_prompt}],
+                        "max_tokens": 96,
+                        "temperature": 0.0,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                msg = p_body["choices"][0]["message"]
+                parity_text = (msg.get("reasoning_content") or "") + "\n<<CONTENT>>\n" + (msg.get("content") or "")
+                p_usage = p_body.get("usage", {})
+                (out_dir / f"parity_{label}_{mode_name}.txt").write_text(parity_text, encoding="utf-8")
+
+                pf_rows = []
+                for tgt in prefill_targets:
+                    trials = []
+                    for tr in range(2):
+                        salt = f"ab_{label}_{mode_name}_{tgt}_t{tr}_{int(time.time())}"
+                        prompt = make_unique_prompt(tgt, salt)
+                        b, dt = http_json(
+                            f"http://127.0.0.1:{port}/v1/chat/completions",
+                            {
+                                "model": model_path.name,
+                                "messages": [
+                                    {"role": "system", "content": f"Cold trial {salt}."},
+                                    {"role": "user", "content": prompt},
+                                ],
+                                "max_tokens": 1,
+                                "temperature": 0.0,
+                                "chat_template_kwargs": {"enable_thinking": False},
+                            },
+                        )
+                        usage = b.get("usage", {})
+                        pt = usage.get("prompt_tokens", 0)
+                        ct = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+                        delta = max(1, pt - ct)
+                        trials.append({
+                            "prompt_tokens": pt,
+                            "cached_tokens": ct,
+                            "delta_tokens": delta,
+                            "elapsed_s": round(dt, 4),
+                            "prefill_tok_s": round(delta / dt, 1) if dt > 0 else 0.0,
+                        })
+                    best = max(trials, key=lambda x: x["prefill_tok_s"])
+                    pf_rows.append({"target": tgt, "trials": trials, "best": best})
+
+                # On auto_default, verify `--prefix-cache-mb 0 --prefix-cache-entries 0` truly blocks repeat reuse.
+                if mode_name == "auto_default":
+                    rep_sys = make_unique_prompt(1536, f"disable_check_{label}_{int(time.time())}")
+                    b_r1, dt_r1 = http_json(
+                        f"http://127.0.0.1:{port}/v1/chat/completions",
+                        {
+                            "model": model_path.name,
+                            "messages": [
+                                {"role": "system", "content": rep_sys},
+                                {"role": "user", "content": "Reply one word: one."},
+                            ],
+                            "max_tokens": 1,
+                            "temperature": 0.0,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                        },
+                    )
+                    b_r2, dt_r2 = http_json(
+                        f"http://127.0.0.1:{port}/v1/chat/completions",
+                        {
+                            "model": model_path.name,
+                            "messages": [
+                                {"role": "system", "content": rep_sys},
+                                {"role": "user", "content": "Reply one word: two."},
+                            ],
+                            "max_tokens": 1,
+                            "temperature": 0.0,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                        },
+                    )
+                    ct2 = b_r2.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0)
+                    prefix_disable_check = {
+                        "passed": ct2 == 0,
+                        "first_s": round(dt_r1, 3),
+                        "second_s": round(dt_r2, 3),
+                        "second_cached_tokens": ct2,
+                        "detail": f"repeat prompt cached_tokens={ct2}, first={dt_r1:.2f}s, second={dt_r2:.2f}s",
+                    }
+
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+                if mode_name == "auto_default" and "l2 nvme prefix cache hit" in log_text.lower():
+                    prefix_disable_check = {
+                        "passed": False,
+                        "detail": "L2 NVMe prefix cache hit logged despite --prefix-cache-mb 0",
+                    }
+
+                key_lines = [
+                    ln for ln in log_text.splitlines()
+                    if any(k in ln.lower() for k in ("prefill_gemm", "ane_i=", "hybrid ane", "prefix cache hit", "speculative"))
+                ][:25]
+                comp_toks = p_usage.get("completion_tokens", 0)
+                results[mode_name] = {
+                    "ready_s": round(ready_s, 2),
+                    "parity_completion_tokens": comp_toks,
+                    "parity_elapsed_s": round(p_dt, 3),
+                    "parity_tok_s": round(comp_toks / p_dt, 1) if p_dt > 0 else 0.0,
+                    "prefill": pf_rows,
+                    "prefix_4k": None,
+                    "key_log_lines": key_lines,
+                    "log": str(log_path),
+                }
+            finally:
+                stop_proc(proc)
+
+    # Separate L1-enabled, L2-disabled session on auto_default to measure pure in-process 4K prefix reuse.
+    pc_log_path = out_dir / f"ab_{label}_prefix4k.log"
+    pc_env = clean_env({"DMLX_PREFIX_L2": "0"})
+    with open(pc_log_path, "w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            [bin_path, "serve", "--model", str(model_path), "--port", str(port), "--no-speculative"],
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            env=pc_env,
+        )
+        try:
+            wait_ready(f"http://127.0.0.1:{port}", proc)
+            shared_4k = make_unique_prompt(4096, f"pc4k_{label}_{int(time.time())}")
+            b1, dt1 = http_json(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                {
+                    "model": model_path.name,
+                    "messages": [
+                        {"role": "system", "content": shared_4k},
+                        {"role": "user", "content": "Answer with one word: alpha."},
+                    ],
+                    "max_tokens": 1,
+                    "temperature": 0.0,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            )
+            b2, dt2 = http_json(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                {
+                    "model": model_path.name,
+                    "messages": [
+                        {"role": "system", "content": shared_4k},
+                        {"role": "user", "content": "Answer with one word: beta."},
+                    ],
+                    "max_tokens": 1,
+                    "temperature": 0.0,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            )
+            results["auto_default"]["prefix_4k"] = {
+                "cold_tokens": b1.get("usage", {}).get("prompt_tokens", 0),
+                "cold_s": round(dt1, 3),
+                "warm_tokens": b2.get("usage", {}).get("prompt_tokens", 0),
+                "warm_cached_tokens": b2.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0),
+                "warm_s": round(dt2, 3),
+                "speedup_x": round(dt1 / dt2, 2) if dt2 > 0 else 0.0,
+            }
+        finally:
+            stop_proc(proc)
+
+    t0_txt = (out_dir / f"parity_{label}_gpu_mpp0.txt").read_text(encoding="utf-8")
+    t1_txt = (out_dir / f"parity_{label}_gpu_mpp1_nax.txt").read_text(encoding="utf-8")
+    ta_txt = (out_dir / f"parity_{label}_auto_default.txt").read_text(encoding="utf-8")
+    exact_match = (t0_txt == t1_txt)
+    sim_nax = round(difflib.SequenceMatcher(None, t0_txt, t1_txt).ratio(), 4)
+    sim_auto = round(difflib.SequenceMatcher(None, t0_txt, ta_txt).ratio(), 4)
+    diff_lines = (
+        []
+        if exact_match
+        else list(difflib.unified_diff(t0_txt.splitlines(), t1_txt.splitlines(), fromfile="gpu_mpp0", tofile="gpu_mpp1_nax", lineterm=""))[:40]
+    )
+    return {
+        "status": "PASS",
+        "model": str(model_path),
+        **meta,
+        "parity_exact_match": exact_match,
+        "parity_similarity": sim_nax,
+        "parity_auto_exact_match": (t0_txt == ta_txt),
+        "parity_auto_similarity": sim_auto,
+        "parity_diff_preview": diff_lines,
+        "prefix_disable_check": prefix_disable_check,
+        "modes": results,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run reproducible 3-way NAX/ANE/PrefixCache A/B benchmark.")
+    ap.add_argument("--bin", default="./zig-out/bin/dmlx", help="Path to dmlx binary")
+    ap.add_argument("--out-dir", required=True, help="Output directory for logs and summary.json")
+    ap.add_argument("--models", default="", help="Optional comma-separated subset of labels (e.g. qwen38_27b,qwen4_35b_a3b)")
+    ap.add_argument("--include-16k", action="store_true", help="Include 16384-token cold prefill point")
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    selected = {s.strip() for s in args.models.split(",") if s.strip()}
+    prefill_targets = [256, 1024, 4096] + ([16384] if args.include_16k else [])
+
+    summary = {
+        "host": os.uname().nodename,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "models": {},
+    }
+    for label, raw_path, port in DEFAULT_MODELS:
+        if selected and label not in selected:
+            continue
+        path = Path(raw_path).expanduser()
+        print(f"=== Benchmarking {label} ({path}) ===", flush=True)
+        res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets)
+        summary["models"][label] = res
+        print(
+            f"--- {label}: status={res['status']} parity={res.get('parity_exact_match')} "
+            f"sim={res.get('parity_similarity')} auto_sim={res.get('parity_auto_similarity')} "
+            f"disable_ok={res.get('prefix_disable_check', {}).get('passed')}",
+            flush=True,
+        )
+        for mname, mdata in res.get("modes", {}).items():
+            row_s = ", ".join(
+                f"{r['best']['delta_tokens']}t(c={r['best']['cached_tokens']})={r['best']['prefill_tok_s']}tok/s"
+                for r in mdata.get("prefill", [])
+            )
+            pc = mdata.get("prefix_4k")
+            pc_s = f" | prefix_4k: {pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else ""
+            print(f"  {mname:14s} (ready={mdata['ready_s']}s): {row_s}{pc_s}", flush=True)
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    print(f"DONE -> {out_dir / 'summary.json'}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

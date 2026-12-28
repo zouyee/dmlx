@@ -165,7 +165,7 @@ dmlx serve --model ~/models/gemma-4-31b-it-4bit --speculative-mtp 7 --port 8080
 dmlx serve --model ~/models/Qwen3-Omni-30B-A3B-Instruct-4bit --port 8080
 ```
 
-Companion drafters in `~/.cache/dmlx/models/` or sibling directories are discovered automatically (override with `DMLX_QWEN4_DFLASH2_DIR`, `DMLX_QWEN38_DFLASH2_DIR`, `DMLX_QWEN38_MTP_DIR`, etc.). Disable ANE offload with `DMLX_ANE=0`; enable INT8 KV compression with `DMLX_KV_Q8=1`.
+Companion drafters in `~/.cache/dmlx/models/` or sibling directories are discovered automatically (override with `DMLX_QWEN4_DFLASH2_DIR`, `DMLX_QWEN38_DFLASH2_DIR`, `DMLX_MUSE_DFLASH2_DIR`, `DMLX_GEMMA4_DFLASH2_DIR`). Runtime toggles: `DMLX_ANE=0|1` overrides ANE offload (on Apple NAX hardware, sparse MoE models with `>= 64` experts default ANE off while dense models keep 2560-aligned hybrid ANE+NAX with `min_chunk=512`), `DMLX_METAL_MPP=0|1` toggles Metal 4 MPP prefill GEMM, `DMLX_PREFIX_L2=0` disables NVMe L2 prefix persistence, and `--prefix-cache-mb 0` / `--prefix-cache-entries 0` disables both L1 RAM and L2 NVMe prefix caching (also disabled by default in `dmlx benchmark`; pass `--keep-prefix-cache` to measure cache-hit TTFT).
 
 ### Zero-wait restarts for agent workloads
 
@@ -177,7 +177,7 @@ Companion drafters in `~/.cache/dmlx/models/` or sibling directories are discove
 
 ## Benchmarks
 
-Every number below is tied to a specific model, hardware host, protocol, and raw artifact. Do not compare figures across different prompt templates, thinking modes, sampling settings, or cache states.
+Every number below is tied to a specific model, hardware host, protocol, and raw artifact. Do not compare figures across different prompt templates, thinking modes, sampling settings, or cache states. For reproducible cold prefill & NAX/ANE A/B validation, run `python3 scripts/nax_ab_bench.py --out-dir /tmp/nax_ab` followed by `python3 scripts/triage_benchmark.py --expect-nax /tmp/nax_ab/summary.json` (always disable L1 and L2 prefix caches via `--prefix-cache-mb 0 --prefix-cache-entries 0` / `DMLX_PREFIX_L2=0` when measuring cold prefill).
 
 ### Head-to-Head vs Splash 1.9.1 (v0.0.16, Apple M4 Pro 48 GB)
 
