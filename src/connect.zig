@@ -305,7 +305,7 @@ fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u1
             const path = try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home});
             defer allocator.free(path);
             if (apply) {
-                const changed = try applyCodexImpl(allocator, io, path, port, false);
+                const changed = try applyCodexImpl(allocator, io, path, port, model_id, false);
                 std.debug.print("    ok  codex        -> {s}{s}\n", .{ path, if (changed) "" else " (already configured)" });
             } else {
                 std.debug.print("    --  codex        ({s})\n", .{path});
@@ -371,6 +371,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
             }
         },
         .codex => {
+            const ctx_win = contextWindowForModel(model_id);
             std.debug.print(
                 \\
                 \\== codex ==
@@ -380,19 +381,24 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\  base_url = "http://127.0.0.1:{d}/v1"
                 \\  wire_api = "responses"
                 \\
-                \\Then run: codex --profile dmlx  (or set model_provider/model)
+                \\Codex profile (~/.codex/dmlx.config.toml, Profile V2):
+                \\  model = "{s}"
+                \\  model_provider = "dmlx"
+                \\  model_context_window = {d}
+                \\
+                \\Then run: codex --profile dmlx
                 \\Note: /v1/responses supports function tools; reasoning /
                 \\encrypted-content fields are accepted but ignored.
                 \\For agent work use model "{s}" (super-adapter); plain chat
                 \\can use "qwen3.8-27b-4bit".
                 \\
-            , .{ port, agentModelAlias });
+            , .{ port, model_id, ctx_win, agentModelAlias });
             if (apply) {
                 const path = try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home});
                 defer allocator.free(path);
-                _ = try applyCodexImpl(allocator, io, path, port, true);
+                _ = try applyCodexImpl(allocator, io, path, port, model_id, true);
             } else {
-                std.debug.print("  (or run with --apply to append the provider to ~/.codex/config.toml)\n", .{});
+                std.debug.print("  (or run with --apply to write provider + ~/.codex/dmlx.config.toml profile)\n", .{});
             }
         },
         .pi => {
@@ -646,7 +652,17 @@ fn applyOpenCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8,
     if (verbose) std.debug.print("  wrote: {s}\n", .{path});
 }
 
-fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, verbose: bool) !bool {
+fn contextWindowForModel(model_id: []const u8) i64 {
+    if (std.ascii.eqlIgnoreCase(model_id, "qwen4-35b-a3b-4bit")) return 131072;
+    if (std.ascii.eqlIgnoreCase(model_id, "inkling-2-mini-4bit")) return 32768;
+    return 40960;
+}
+
+fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !bool {
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const profile_path = try std.fmt.allocPrint(allocator, "{s}/dmlx.config.toml", .{dir});
+    defer allocator.free(profile_path);
+
     const block = try std.fmt.allocPrint(allocator,
         \\
         \\[model_providers.dmlx]
@@ -657,32 +673,63 @@ fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, po
     , .{port});
     defer allocator.free(block);
 
-    var existing: []const u8 = "";
+    var cfg_written = false;
     if (std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20))) |text| {
-        existing = text;
-        if (std.mem.indexOf(u8, text, "[model_providers.dmlx]") != null) {
-            allocator.free(text);
-            if (verbose) std.debug.print("  already present: {s} (no changes)\n", .{path});
-            return false;
+        defer allocator.free(text);
+        if (std.mem.indexOf(u8, text, "[model_providers.dmlx]") == null) {
+            const merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ text, block });
+            defer allocator.free(merged);
+            try backupIfMissing(allocator, io, path, text);
+            try writeFileAll(allocator, io, path, merged);
+            cfg_written = true;
         }
-        try backupIfMissing(allocator, io, path, text);
     } else |err| switch (err) {
         error.FileNotFound => {
-            if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+            try std.Io.Dir.cwd().createDirPath(io, dir);
+            try writeFileAll(allocator, io, path, block[1..]);
+            cfg_written = true;
         },
         else => return err,
     }
-    defer if (existing.len > 0) allocator.free(existing);
 
-    const merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ existing, block });
-    defer allocator.free(merged);
-    try writeFileAll(allocator, io, path, merged);
-    if (verbose) {
-        std.debug.print("  wrote: {s}\n", .{path});
-        std.debug.print("  note: set 'model_provider = \"dmlx\"' and 'model = \"" ++ agentModelAlias ++
-            "\"' to use it by default\n", .{});
+    const ctx_win = contextWindowForModel(model_id);
+    const profile_content = try std.fmt.allocPrint(allocator,
+        \\model = "{s}"
+        \\model_provider = "dmlx"
+        \\model_context_window = {d}
+        \\
+    , .{ model_id, ctx_win });
+    defer allocator.free(profile_content);
+
+    var profile_matches = false;
+    if (std.Io.Dir.cwd().readFileAlloc(io, profile_path, allocator, .limited(1 << 20))) |cur| {
+        defer allocator.free(cur);
+        profile_matches = std.mem.eql(u8, cur, profile_content);
+        if (!profile_matches) {
+            try backupIfMissing(allocator, io, profile_path, cur);
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            try std.Io.Dir.cwd().createDirPath(io, dir);
+        },
+        else => return err,
     }
-    return true;
+    const prof_written = !profile_matches;
+    if (prof_written) {
+        try writeFileAll(allocator, io, profile_path, profile_content);
+    }
+
+    const changed = cfg_written or prof_written;
+    if (verbose) {
+        if (!changed) {
+            std.debug.print("  already present: {s} + {s} (no changes)\n", .{ path, profile_path });
+        } else {
+            if (cfg_written) std.debug.print("  wrote: {s}\n", .{path});
+            if (prof_written) std.debug.print("  wrote: {s}\n", .{profile_path});
+            std.debug.print("  run: codex --profile dmlx\n", .{});
+        }
+    }
+    return changed;
 }
 
 fn applyPiImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
@@ -826,4 +873,42 @@ test "applyPi creates and merges models.json while preserving existing providers
     const backup = try std.Io.Dir.cwd().readFileAlloc(io, models_path ++ ".bak-dmlx", allocator, .limited(1 << 16));
     defer allocator.free(backup);
     try std.testing.expect(std.mem.indexOf(u8, backup, "\"custom\"") != null);
+}
+
+test "applyCodex writes Profile V2 dmlx.config.toml with context window and is idempotent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_dir = "/tmp/dmlx-connect-codex-test";
+    try std.Io.Dir.cwd().deleteTree(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch |err| {
+        std.log.warn("test cleanup failed for {s}: {}", .{ tmp_dir, err });
+    };
+
+    const cfg_path = tmp_dir ++ "/config.toml";
+    const prof_path = tmp_dir ++ "/dmlx.config.toml";
+
+    try std.testing.expect(try applyCodexImpl(allocator, io, cfg_path, 8080, "qwen4-35b-a3b-4bit", false));
+    try std.testing.expect(!(try applyCodexImpl(allocator, io, cfg_path, 8080, "qwen4-35b-a3b-4bit", false)));
+
+    const cfg = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1 << 16));
+    defer allocator.free(cfg);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, "[model_providers.dmlx]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, "http://127.0.0.1:8080/v1") != null);
+
+    const prof = try std.Io.Dir.cwd().readFileAlloc(io, prof_path, allocator, .limited(1 << 16));
+    defer allocator.free(prof);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "model = \"qwen4-35b-a3b-4bit\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "model_provider = \"dmlx\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "model_context_window = 131072") != null);
+
+    // Changing model updates profile and writes backup without touching config.toml.
+    try std.testing.expect(try applyCodexImpl(allocator, io, cfg_path, 8080, "qwen3.8-27b-4bit", false));
+    const prof2 = try std.Io.Dir.cwd().readFileAlloc(io, prof_path, allocator, .limited(1 << 16));
+    defer allocator.free(prof2);
+    try std.testing.expect(std.mem.indexOf(u8, prof2, "model = \"qwen3.8-27b-4bit\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof2, "model_context_window = 40960") != null);
+    const prof_bak = try std.Io.Dir.cwd().readFileAlloc(io, prof_path ++ ".bak-dmlx", allocator, .limited(1 << 16));
+    defer allocator.free(prof_bak);
+    try std.testing.expect(std.mem.indexOf(u8, prof_bak, "qwen4-35b-a3b-4bit") != null);
 }

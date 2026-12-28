@@ -2090,7 +2090,7 @@ pub const PagedKvStore = struct {
         top_blocks_off: usize,
         sub_tail_len: u32,
         tail_cap: u32,
-        is_tree: bool,
+        is_tree_mode: u32,
         attn_scale: f32,
     ) void {
         const dummy = ly.b_slot_table;
@@ -2108,7 +2108,7 @@ pub const PagedKvStore = struct {
             .tail_len = sub_tail_len,
             .tail_cap = if (tail_k_rot != null) tail_cap else 0,
             .is_sparse = if (use_sparse) 1 else 0,
-            .is_tree = if (is_tree) 1 else 0,
+            .is_tree = is_tree_mode,
             .attn_scale = attn_scale,
         };
         ce.runTgB(
@@ -2257,7 +2257,9 @@ pub const PagedKvStore = struct {
 
                     // Pack rows [r0..r1) whose deduplicated non-pinned blocks fit in `max_middle`
                     // so every attended block (all pinned sink/local + top middle blocks) is 100%
-                    // resident in HotPool before SDPA runs.
+                    // resident in HotPool before SDPA runs. Works identically for both causal prefill
+                    // and speculative verify trees (`is_tree_mode = 1 + r0`), preventing draft rows
+                    // from displacing anchor blocks under tight 1-chunk Mode B budgets.
                     const ScoredBlk = struct {
                         blk: u32,
                         score: f32,
@@ -2279,93 +2281,54 @@ pub const PagedKvStore = struct {
                         var n_req: usize = 0;
                         var any_cold = false;
                         var r1: u32 = r0;
-                        if (is_tree) {
-                            var cands: [512]ScoredBlk = undefined;
-                            var n_cands: usize = 0;
-                            while (r1 < ts) : (r1 += 1) {
-                                const base = @as(usize, r1) * @as(usize, btopk);
-                                const sbase = @as(usize, r1) * @as(usize, n_blocks);
-                                for (0..btopk) |bi| {
-                                    const bv = tb_ptr[base + bi];
-                                    if (bv < 0) continue;
-                                    const pblk: u32 = @intCast(bv);
-                                    if (pblk >= n_blocks) continue;
-                                    if ((pblk < self.sink_blocks or pblk >= local_start) and ly.records[pblk].slot != COLD_SENTINEL) continue;
-                                    const sc_val: f32 = if (has_direct_scores) scores_ptr[sbase + pblk] else (if (r1 == 0) 2.0 else 1.0);
-                                    var found = false;
-                                    for (cands[0..n_cands]) |*c| {
-                                        if (c.blk == pblk) {
-                                            c.score = if (has_direct_scores) @max(c.score, sc_val) else (c.score + sc_val);
-                                            found = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!found and n_cands < cands.len) {
-                                        cands[n_cands] = .{ .blk = pblk, .score = sc_val };
-                                        n_cands += 1;
+                        while (r1 < ts) {
+                            const base = @as(usize, r1) * @as(usize, btopk);
+                            const sbase = @as(usize, r1) * @as(usize, n_blocks);
+                            var row_new: [256]ScoredBlk = undefined;
+                            var n_new: usize = 0;
+                            for (0..btopk) |bi| {
+                                const bv = tb_ptr[base + bi];
+                                if (bv < 0) continue;
+                                const pblk: u32 = @intCast(bv);
+                                if (pblk >= n_blocks) continue;
+                                if ((pblk < self.sink_blocks or pblk >= local_start) and ly.records[pblk].slot != COLD_SENTINEL) continue;
+                                var dup = false;
+                                for (req[0..n_req]) |prev| {
+                                    if (prev == pblk) {
+                                        dup = true;
+                                        break;
                                     }
                                 }
-                            }
-                            if (n_cands > max_middle) {
-                                std.mem.sort(ScoredBlk, cands[0..n_cands], {}, ScoredBlk.desc);
-                            }
-                            const take = @min(n_cands, max_middle);
-                            for (0..take) |ci| {
-                                const pb = cands[ci].blk;
-                                req[ci] = pb;
-                                if (ly.records[pb].slot == COLD_SENTINEL) any_cold = true;
-                            }
-                            n_req = take;
-                        } else {
-                            while (r1 < ts) {
-                                const base = @as(usize, r1) * @as(usize, btopk);
-                                const sbase = @as(usize, r1) * @as(usize, n_blocks);
-                                var row_new: [256]ScoredBlk = undefined;
-                                var n_new: usize = 0;
-                                for (0..btopk) |bi| {
-                                    const bv = tb_ptr[base + bi];
-                                    if (bv < 0) continue;
-                                    const pblk: u32 = @intCast(bv);
-                                    if (pblk >= n_blocks) continue;
-                                    if ((pblk < self.sink_blocks or pblk >= local_start) and ly.records[pblk].slot != COLD_SENTINEL) continue;
-                                    var dup = false;
-                                    for (req[0..n_req]) |prev| {
-                                        if (prev == pblk) {
+                                if (!dup) {
+                                    for (row_new[0..n_new]) |prev| {
+                                        if (prev.blk == pblk) {
                                             dup = true;
                                             break;
                                         }
                                     }
-                                    if (!dup) {
-                                        for (row_new[0..n_new]) |prev| {
-                                            if (prev.blk == pblk) {
-                                                dup = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if (dup) continue;
-                                    if (n_new < row_new.len) {
-                                        row_new[n_new] = .{
-                                            .blk = pblk,
-                                            .score = if (has_direct_scores) scores_ptr[sbase + pblk] else 0.0,
-                                        };
-                                        n_new += 1;
-                                    }
                                 }
-                                if (r1 > r0 and n_req + n_new > max_middle) break;
-                                const cap_left = max_middle - n_req;
-                                if (n_new > cap_left and has_direct_scores) {
-                                    std.mem.sort(ScoredBlk, row_new[0..n_new], {}, ScoredBlk.desc);
+                                if (dup) continue;
+                                if (n_new < row_new.len) {
+                                    row_new[n_new] = .{
+                                        .blk = pblk,
+                                        .score = if (has_direct_scores) scores_ptr[sbase + pblk] else 0.0,
+                                    };
+                                    n_new += 1;
                                 }
-                                const take = @min(n_new, cap_left);
-                                for (0..take) |ci| {
-                                    const pb = row_new[ci].blk;
-                                    req[n_req + ci] = pb;
-                                    if (ly.records[pb].slot == COLD_SENTINEL) any_cold = true;
-                                }
-                                n_req += take;
-                                r1 += 1;
                             }
+                            if (r1 > r0 and n_req + n_new > max_middle) break;
+                            const cap_left = max_middle - n_req;
+                            if (n_new > cap_left and has_direct_scores) {
+                                std.mem.sort(ScoredBlk, row_new[0..n_new], {}, ScoredBlk.desc);
+                            }
+                            const take = @min(n_new, cap_left);
+                            for (0..take) |ci| {
+                                const pb = row_new[ci].blk;
+                                req[n_req + ci] = pb;
+                                if (ly.records[pb].slot == COLD_SENTINEL) any_cold = true;
+                            }
+                            n_req += take;
+                            r1 += 1;
                         }
                         if (any_cold and n_req > 0) {
                             _ = self.resolveColdBlocks(layer_idx, req[0..n_req]) catch return false;
@@ -2411,7 +2374,7 @@ pub const PagedKvStore = struct {
                             out_tb_base * @sizeOf(i32),
                             if (is_tree) tail_len else (tile_tail_len + r0),
                             tail_cap,
-                            is_tree,
+                            if (is_tree) (1 + r0) else 0,
                             attn_scale,
                         );
                         r0 = r1;
@@ -2453,7 +2416,7 @@ pub const PagedKvStore = struct {
                 0,
                 tile_tail_len,
                 tail_cap,
-                is_tree,
+                if (is_tree) @as(u32, 1) else @as(u32, 0),
                 attn_scale,
             );
             s0 += ts;

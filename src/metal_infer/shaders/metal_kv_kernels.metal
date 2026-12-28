@@ -867,15 +867,19 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
 
     if (sp == 7u && p.tail_cap > 0u && (p.tail_len + p.S) > 0u) {
         ulong anc_mask = 0ul;
-        const uint max_s = min(p.S, 64u);
+        // `p.is_tree` encodes `1 + tree_row_off` when non-zero so Mode B tree verification
+        // can split speculative tree rows across sub-batches without losing `row_parent` indexing.
+        const uint tree_row_off = (p.is_tree != 0u) ? (p.is_tree - 1u) : 0u;
+        const uint total_rows = tree_row_off + p.S;
+        const uint max_s = min(total_rows, 64u);
         if (p.is_tree != 0u) {
-            int cur = int(s);
+            int cur = int(tree_row_off + s);
             for (uint st = 0u; st < 16u && cur >= 0 && uint(cur) < max_s; ++st) {
                 anc_mask |= (1ul << uint(cur));
                 cur = row_parent[cur];
             }
         }
-        const uint total_tail = min(p.tail_len + p.S, p.tail_cap);
+        const uint total_tail = min(p.tail_len + total_rows, p.tail_cap);
         for (uint ti = 0u; ti < total_tail; ++ti) {
             if (ti >= p.tail_len) {
                 const uint r = ti - p.tail_len;

@@ -677,6 +677,8 @@ def run_single_task(
                 f'model_providers.bench.base_url="{base_url}"',
                 "-c",
                 'model_providers.bench.wire_api="responses"',
+                "-c",
+                "model_context_window=131072",
                 task.prompt,
             ]
 
@@ -689,6 +691,7 @@ def run_single_task(
                 env=env,
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
                 timeout=task.timeout_s,
             )
             pi_rc = proc.returncode

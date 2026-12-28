@@ -57,7 +57,7 @@ supported:
 DMLX_CHAT_EMPTY_THINK=1 dmlx serve --model qwen3.8-27b-4bit --port 8080
 dmlx connect                 # list harnesses, detect installed CLIs
 dmlx connect claude-code --apply   # merges ANTHROPIC_* env into ~/.claude/settings.json
-dmlx connect codex --apply         # appends [model_providers.dmlx] to ~/.codex/config.toml
+dmlx connect codex --apply         # appends [model_providers.dmlx] to ~/.codex/config.toml + writes ~/.codex/dmlx.config.toml profile
 dmlx connect aider             # prints OPENAI_API_BASE exports
 dmlx connect cline             # prints Cline provider fields
 ```

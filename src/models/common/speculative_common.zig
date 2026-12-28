@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const vocab_split_fast: i32 = 49152;
 pub const vocab_split_64k: i32 = 65536;
@@ -163,12 +164,12 @@ fn configureDrafterCommon(
     }
     const dir_opt: ?[]u8 = if (comptime spec.resolver) |res_fn|
         res_fn(allocator) catch |err| {
-            std.log.warn("[{s}] drafter dir resolution failed ({})", .{ spec.log_tag, err });
+            if (!builtin.is_test) std.log.warn("[{s}] drafter dir resolution failed ({})", .{ spec.log_tag, err });
             return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
         }
     else
         resolveDrafterDir(allocator, spec.env_var.?, spec.slug, spec.legacy_name) catch |err| {
-            std.log.warn("[{s}] drafter dir resolution failed ({})", .{ spec.log_tag, err });
+            if (!builtin.is_test) std.log.warn("[{s}] drafter dir resolution failed ({})", .{ spec.log_tag, err });
             return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
         };
     defer if (dir_opt) |d| allocator.free(d);
@@ -197,7 +198,7 @@ fn configureDrafterCommon(
 
     const dir = chosen_dir orelse return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
     runner.enableDFlash2(dir, depth) catch |err| {
-        std.log.warn("[{s}] Zero-MLX native drafter init failed ({})", .{ spec.log_tag, err });
+        if (!builtin.is_test) std.log.warn("[{s}] Zero-MLX native drafter init failed ({})", .{ spec.log_tag, err });
         return finishWithoutNeuralDrafter(RunnerT, spec, runner, depth);
     };
     return true;

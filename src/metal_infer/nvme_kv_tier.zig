@@ -24,6 +24,7 @@ extern "c" fn unlink(path: [*:0]const u8) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 extern "c" fn ftruncate(fd: std.c.fd_t, length: i64) c_int;
 extern "c" fn getpid() std.c.pid_t;
+extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
 extern "c" fn time(tloc: ?*i64) i64;
 
 /// Process-wide SSD wear-protection & free-space guard for `NvmeKvTier` and `L2PrefixStore`.
@@ -257,6 +258,36 @@ fn ensureDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8) !void 
     }
 }
 
+/// Unlinks stale `kv_<pid>_*.kvbin` cold-tier backing files left behind by
+/// terminated processes whose PID no longer exists (`ESRCH`). Live processes'
+/// files and non-matching files are never touched.
+pub fn cleanupOrphanKvBins(allocator: std.mem.Allocator, base_dir: []const u8) usize {
+    const dir_z = allocator.dupeZ(u8, base_dir) catch return 0;
+    defer allocator.free(dir_z);
+    const dp = std.c.opendir(dir_z.ptr) orelse return 0;
+    defer _ = std.c.closedir(dp);
+
+    const my_pid = getpid();
+    var removed: usize = 0;
+    while (std.c.readdir(dp)) |ent| {
+        const name = ent.name[0..ent.namlen];
+        if (!std.mem.startsWith(u8, name, "kv_") or !std.mem.endsWith(u8, name, ".kvbin")) continue;
+        const rest = name[3..];
+        const sep = std.mem.indexOfScalar(u8, rest, '_') orelse continue;
+        const pid_val = std.fmt.parseInt(std.c.pid_t, rest[0..sep], 10) catch continue;
+        if (pid_val <= 0 or pid_val == my_pid) continue;
+        if (kill(pid_val, 0) != 0 and std.c._errno().* == @intFromEnum(std.c.E.SRCH)) {
+            const full_z = std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ base_dir, name }, 0) catch continue;
+            defer allocator.free(full_z);
+            if (unlink(full_z.ptr) == 0) removed += 1;
+        }
+    }
+    if (removed > 0 and !builtin.is_test) {
+        std.log.info("[nvme_kv_tier] swept {d} orphan cold-tier .kvbin file(s) in {s}", .{ removed, base_dir });
+    }
+    return removed;
+}
+
 /// Deterministic `F_NOCACHE` cold-block store with async Write-Behind and
 /// parallel `pread` prefetch worker pool.
 pub const NvmeKvTier = struct {
@@ -319,6 +350,7 @@ pub const NvmeKvTier = struct {
             break :blk "/tmp/dmlx_kv_tier";
         };
         try ensureDirRecursive(allocator, base_dir);
+        _ = cleanupOrphanKvBins(allocator, base_dir);
 
         const seq = g_session_seq.fetchAdd(1, .monotonic);
         const path_z = try std.fmt.allocPrintSentinel(
@@ -375,6 +407,7 @@ pub const NvmeKvTier = struct {
             break :blk "/tmp/dmlx_kv_tier";
         };
         try ensureDirRecursive(allocator, base_dir);
+        _ = cleanupOrphanKvBins(allocator, base_dir);
 
         const seq = g_session_seq.fetchAdd(1, .monotonic);
         const path_z = try std.fmt.allocPrintSentinel(
@@ -1243,4 +1276,33 @@ test "SsdWriteGuard enforces daily quota, free-space floor, and L2 byte-budget p
     // Exactly one of the two 8 KiB entries survives under the 10,000-byte cap.
     const survivors: usize = @as(usize, if (m1 != null) 1 else 0) + @as(usize, if (m2 != null) 1 else 0);
     try std.testing.expectEqual(@as(usize, 1), survivors);
+}
+
+test "cleanupOrphanKvBins removes dead-PID backing files while preserving live PID files" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const dir = "/tmp/dmlx_test_orphan_sweep";
+    try ensureDirRecursive(alloc, dir);
+
+    const dead_path = try std.fmt.allocPrintSentinel(alloc, "{s}/kv_99999999_0.kvbin", .{dir}, 0);
+    defer alloc.free(dead_path);
+    const live_path = try std.fmt.allocPrintSentinel(alloc, "{s}/kv_{d}_99999.kvbin", .{ dir, getpid() }, 0);
+    defer alloc.free(live_path);
+    defer _ = unlink(dead_path.ptr);
+    defer _ = unlink(live_path.ptr);
+
+    const flags = std.c.O{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true };
+    const fd_dead = std.c.open(dead_path.ptr, flags, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd_dead >= 0);
+    _ = std.c.close(fd_dead);
+    const fd_live = std.c.open(live_path.ptr, flags, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd_live >= 0);
+    _ = std.c.close(fd_live);
+
+    const removed = cleanupOrphanKvBins(alloc, dir);
+    try std.testing.expectEqual(@as(usize, 1), removed);
+    try std.testing.expect(std.c.access(dead_path.ptr, std.c.F_OK) != 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.access(live_path.ptr, std.c.F_OK));
 }

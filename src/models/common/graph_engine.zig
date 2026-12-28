@@ -149,9 +149,7 @@ pub const DmlxGraphPlan = struct {
             const eff_sw = effectiveSlidingWindow(lr.sliding_window, max_kv_cap);
             if (eff_sw > 0) {
                 const rcap = slidingRingCap(eff_sw, max_kv_cap);
-                if (rcap > eff_sw) {
-                    max_sliding_chunk = @min(max_sliding_chunk, rcap - eff_sw);
-                }
+                max_sliding_chunk = @min(max_sliding_chunk, @max(@as(usize, 1), rcap -| eff_sw));
             }
             if (lr.moe) |m| {
                 if (m.num_experts == 0 or m.num_experts > 512) return error.InvalidMoeConfig;

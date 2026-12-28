@@ -65,7 +65,7 @@ All 6 flagship models run in one **Zero-MLX Native Metal + ANE** binary (`7.9 MB
 - **Native `/v1/realtime`:** single-model full-duplex Audio-in + Vision-in + 24 kHz Voice-out + `<tool_call>` on Qwen3-Omni (`90.4 ms` first-audio, `41.1 ms` barge-in, 0 OOM across 100+ turns).
 
 ### 4. Memory-bounded & verifiable
-- **Long-context memory compression:** orthogonal Walsh-Hadamard + INT8 KV (`DMLX_KV_Q8`), Apple-MFlashKV 16K NVMe SSD tiered KV, CPU `pread` PLE streaming (~8 GB RSS for Qwen4-35B-A3B), and automatic bounded **LRFU expert caching** on `<=24 GB` Macs.
+- **Long-context memory compression:** 2-tier Zero-MLX KV (`KvLayer` BF16/Q8/Q4 + O(1) sliding ring for Tier 1; `PagedKvStore` 16-token Hadamard-Q8 + DC-Box/Super-Box + `F_NOCACHE` NVMe Mode B + APFS `clonefile()` L2 prefix cache for Tier 2), CPU `pread` PLE streaming (~8 GB RSS for Qwen4-35B-A3B), and automatic bounded **LRFU expert caching** on `<=24 GB` Macs.
 - **Transparent benchmarks:** every headline figure links to its raw JSON artifact, discloses temperature / context / hardware, and pairs parity checks with `top1 - top2` logit margin classification (`scripts/verify_native_matrix.py`).
 
 ---
@@ -119,7 +119,7 @@ Pulled models land in `~/.cache/dmlx/models/` (override with `DMLX_MODEL_HOME`).
 dmlx connect                     # list harnesses, detect installed CLIs
 dmlx connect --all --apply       # wire every detected harness at once
 dmlx connect claude-code --apply # merge ANTHROPIC_* env into ~/.claude/settings.json
-dmlx connect codex --apply       # append [model_providers.dmlx] to ~/.codex/config.toml (/v1/responses)
+dmlx connect codex --apply       # append [model_providers.dmlx] to ~/.codex/config.toml + write ~/.codex/dmlx.config.toml profile
 dmlx connect pi --apply          # merge providers.dmlx into ~/.pi/agent/models.json
 dmlx connect opencode --apply    # merge provider.dmlx into ~/.config/opencode/opencode.json
 dmlx connect dsh --apply         # write dsh profile patches (web/headless/dsh-tui)
@@ -356,7 +356,7 @@ src/
 │   ├── qwen38/                      Qwen3.8-27B Zero-MLX runner, ANE, DSpine/DFlash2/MTP & LoRA
 │   ├── gemma4/                      Gemma 4 31B-IT Zero-MLX runner, 27L ViT vision, ANE GeGLU & DFlash2
 │   └── qwen3_omni/                  Qwen3-Omni Thinker, AudioTower, VisionTower, Talker & Realtime session
-├── kvcache/                         KV-cache strategies & Apple-MFlashKV paged SSD tiered store
+├── metal_infer/                     Zero-MLX Metal/ANE/SME engines, 2-tier KV (`metal_kv_cache.zig`, `paged_kv_pool.zig`, `nvme_kv_tier.zig`), and 21 `.metal` shaders
 ├── tokenizer/                       BPE & streaming detokenizer
 └── guided.zig                       regex and JSON-constrained decoding
 
@@ -373,7 +373,7 @@ docs/                                adaptation guides, agent E2E playbook, KV m
 |---|---|
 | [Model Adaptation Guide](docs/MODEL_ADAPTATION_GUIDE.md) | Blueprint for bringing up new Zero-MLX models and drafters |
 | [Agent E2E Optimization](docs/AGENT_E2E_OPTIMIZATION.md) | Coding-agent latency & prefix-cache optimization playbook |
-| [KV Context & Memory Guide](docs/KV_CONTEXT_MEMORY_GUIDE.md) | Dynamic KV, Hadamard+INT8 KV, and MFlashKV SSD tiering |
+| [KV Context & Memory Guide](docs/KV_CONTEXT_MEMORY_GUIDE.md) | 2-tier KV (`KvLayer` + `PagedKvStore`), Hadamard-Q8, and NVMe SSD tiering |
 | [DeepSeek V4 benchmark report](docs/en/analysis/performance-benchmark.md) | 284B SSD-streamed MoE benchmark, protocol & telemetry |
 | [Qwen3.8 MTP engineering history](HANDOFF.md) | Optimization campaign, measurement corrections & remaining limits |
 | [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) | Development workflow & release history |
