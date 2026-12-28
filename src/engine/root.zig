@@ -16,8 +16,6 @@ pub const dual_sam = @import("dual_sam.zig");
 
 pub const RequestState = request_state.RequestState;
 pub const RequestConfig = request_state.RequestConfig;
-pub const ApiFormat = request_state.ApiFormat;
-pub const FinishReason = request_state.FinishReason;
 
 pub const CompletionSignal = completion_signal.CompletionSignal;
 pub const TokenEvent = completion_signal.TokenEvent;

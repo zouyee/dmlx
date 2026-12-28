@@ -31,14 +31,32 @@ pub fn nextFlagValue(flag: []const u8, args: []const [:0]const u8, idx: *usize) 
     return args[idx.*];
 }
 
-pub fn isBooleanFlag(flag: []const u8, include_raw: bool) bool {
+pub fn isLegacyIgnoredBoolFlag(flag: []const u8) bool {
     return std.mem.eql(u8, flag, "--smelt") or
         std.mem.eql(u8, flag, "--mlock-backbone") or
         std.mem.eql(u8, flag, "--metal-moe") or
         std.mem.eql(u8, flag, "--metal-full") or
         std.mem.eql(u8, flag, "--native") or
         std.mem.eql(u8, flag, "--mlx") or
-        std.mem.eql(u8, flag, "--distributed") or
+        std.mem.eql(u8, flag, "--distributed");
+}
+
+pub fn isLegacyIgnoredValueFlag(flag: []const u8) bool {
+    return std.mem.eql(u8, flag, "--kv-strategy") or
+        std.mem.eql(u8, flag, "--kv-tier") or
+        std.mem.eql(u8, flag, "--kv-cold-dir") or
+        std.mem.eql(u8, flag, "--prompt-cache-file") or
+        std.mem.eql(u8, flag, "--smelt-experts") or
+        std.mem.eql(u8, flag, "--smelt-strategy") or
+        std.mem.eql(u8, flag, "--smelt-cache") or
+        std.mem.eql(u8, flag, "--smelt-cache-mb") or
+        std.mem.eql(u8, flag, "--prefix-cache-entries") or
+        std.mem.eql(u8, flag, "--prefix-cache-mb") or
+        std.mem.eql(u8, flag, "--expert-parallel");
+}
+
+pub fn isBooleanFlag(flag: []const u8, include_raw: bool) bool {
+    return isLegacyIgnoredBoolFlag(flag) or
         std.mem.eql(u8, flag, "--no-speculative") or
         std.mem.eql(u8, flag, "--vit-ane") or
         std.mem.eql(u8, flag, "--no-vit-ane") or

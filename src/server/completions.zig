@@ -401,20 +401,6 @@ pub fn handleCompletions(
         .ok => |o| o,
     };
 
-    if (state.context_limit > 0) {
-        const max_tokens = if (req.max_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
-        for (req.prompts) |prompt_text| {
-            const tokens = try state.tokenizer_strategy.encode(prompt_text, false, allocator);
-            defer allocator.free(tokens);
-            const msg = (try state.contextLimitMessage(allocator, tokens.len, max_tokens)) orelse continue;
-            defer allocator.free(msg);
-            const err_body = try openai_mod.invalidRequestJson(allocator, "context_length_exceeded", msg);
-            defer allocator.free(err_body);
-            status_out.* = 400;
-            try http_mod.writeJsonResponse(connection, io, 400, err_body);
-            return;
-        }
-    }
     const completion_id = try responses_mod.randomHexId(allocator, io, "cmpl-");
     defer allocator.free(completion_id);
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
@@ -471,24 +457,25 @@ const StreamCtx = struct {
     created: u64,
     model_escaped: []const u8,
     index: usize,
+    chunk_buf: std.ArrayList(u8) = .empty,
     failed: bool = false,
 };
 
 fn streamTokenCb(ctx_ptr: *anyopaque, token_text: []const u8) anyerror!void {
     const ctx: *StreamCtx = @ptrCast(@alignCast(ctx_ptr));
-    const chunk = formatStreamChunk(ctx.allocator, ctx.completion_id, ctx.created, ctx.model_escaped, ctx.index, token_text, null) catch {
+    formatStreamChunkInto(&ctx.chunk_buf, ctx.allocator, ctx.completion_id, ctx.created, ctx.model_escaped, ctx.index, token_text, null) catch {
         ctx.failed = true;
         return error.StreamChunkFailed;
     };
-    defer ctx.allocator.free(chunk);
-    ctx.sse.sendEvent(chunk) catch {
+    ctx.sse.sendEvent(ctx.chunk_buf.items) catch {
         ctx.failed = true;
         return error.StreamSendFailed;
     };
 }
 
-/// Format one streaming chunk. Null token_text + finish_reason = final chunk.
-fn formatStreamChunk(
+/// Format one streaming chunk into reusable `out` (zero steady-state allocations).
+fn formatStreamChunkInto(
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     completion_id: []const u8,
     created: u64,
@@ -496,18 +483,21 @@ fn formatStreamChunk(
     index: usize,
     token_text: ?[]const u8,
     finish_reason: ?[]const u8,
-) ![]u8 {
-    var escaped = std.ArrayList(u8).empty;
-    defer escaped.deinit(allocator);
-    if (token_text) |t| try jsonEscapeInto(&escaped, allocator, t);
-    const finish_part = if (finish_reason) |fr|
-        try std.fmt.allocPrint(allocator, "\"{s}\"", .{fr})
-    else
-        try allocator.dupe(u8, "null");
-    defer allocator.free(finish_part);
-    return std.fmt.allocPrint(allocator,
-        \\{{"id":"{s}","object":"text_completion","created":{d},"model":"{s}","choices":[{{"text":"{s}","index":{d},"finish_reason":{s},"logprobs":null}}]}}
-    , .{ completion_id, created, model_escaped, escaped.items, index, finish_part });
+) !void {
+    out.clearRetainingCapacity();
+    try out.print(allocator, "{{\"id\":\"{s}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"text\":\"", .{
+        completion_id,
+        created,
+        model_escaped,
+    });
+    if (token_text) |t| try jsonEscapeInto(out, allocator, t);
+    try out.print(allocator, "\",\"index\":{d},\"finish_reason\":", .{index});
+    if (finish_reason) |fr| {
+        try out.print(allocator, "\"{s}\"", .{fr});
+    } else {
+        try out.appendSlice(allocator, "null");
+    }
+    try out.appendSlice(allocator, ",\"logprobs\":null}]}");
 }
 
 fn handleCompletionsStream(
@@ -529,6 +519,9 @@ fn handleCompletionsStream(
     defer escaped_model.deinit(allocator);
     try jsonEscapeInto(&escaped_model, allocator, req.model);
 
+    var chunk_buf = std.ArrayList(u8).empty;
+    defer chunk_buf.deinit(allocator);
+
     for (req.prompts, 0..) |prompt_text, i| {
         var ctx = StreamCtx{
             .sse = &sse,
@@ -537,7 +530,9 @@ fn handleCompletionsStream(
             .created = created,
             .model_escaped = escaped_model.items,
             .index = i,
+            .chunk_buf = chunk_buf,
         };
+        defer chunk_buf = ctx.chunk_buf;
         var result = runPrompt(allocator, io, state, connection, server_config, req, prompt_text, true, &streamTokenCb, &ctx) catch |err| {
             if (ctx.failed) return err; // connection is gone; give up
             return err;
@@ -545,21 +540,15 @@ fn handleCompletionsStream(
         defer result.deinit(allocator);
 
         if (result.err) |err_msg| {
-            var escaped_err = std.ArrayList(u8).empty;
-            defer escaped_err.deinit(allocator);
-            try jsonEscapeInto(&escaped_err, allocator, err_msg);
-            const err_chunk = try std.fmt.allocPrint(allocator,
-                \\{{"error":{{"message":"{s}","type":"server_error","code":"generation_failed"}}}}
-            , .{escaped_err.items});
+            const err_chunk = try utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg);
             defer allocator.free(err_chunk);
             try sse.sendEvent(err_chunk);
             try sse.sendEvent("[DONE]");
             return;
         }
 
-        const final_chunk = try formatStreamChunk(allocator, completion_id, created, escaped_model.items, i, "", result.finish_reason);
-        defer allocator.free(final_chunk);
-        try sse.sendEvent(final_chunk);
+        try formatStreamChunkInto(&ctx.chunk_buf, allocator, completion_id, created, escaped_model.items, i, "", result.finish_reason);
+        try sse.sendEvent(ctx.chunk_buf.items);
     }
     try sse.sendEvent("[DONE]");
 }
@@ -648,9 +637,10 @@ test "parseRequest rejects messages-style fields and bad values" {
 
 test "formatStreamChunk shape" {
     const allocator = std.testing.allocator;
-    const chunk = try formatStreamChunk(allocator, "cmpl-ab12", 1794458459, "Qwen3", 2, "he\"llo\n", null);
-    defer allocator.free(chunk);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, chunk, .{});
+    var chunk_buf = std.ArrayList(u8).empty;
+    defer chunk_buf.deinit(allocator);
+    try formatStreamChunkInto(&chunk_buf, allocator, "cmpl-ab12", 1794458459, "Qwen3", 2, "he\"llo\n", null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, chunk_buf.items, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try std.testing.expectEqualStrings("cmpl-ab12", obj.get("id").?.string);
@@ -661,9 +651,8 @@ test "formatStreamChunk shape" {
     try std.testing.expect(std.meta.activeTag(choice.get("finish_reason").?) == .null);
     try std.testing.expect(std.meta.activeTag(choice.get("logprobs").?) == .null);
 
-    const final = try formatStreamChunk(allocator, "cmpl-ab12", 1794458459, "Qwen3", 0, "", "length");
-    defer allocator.free(final);
-    const fp = try std.json.parseFromSlice(std.json.Value, allocator, final, .{});
+    try formatStreamChunkInto(&chunk_buf, allocator, "cmpl-ab12", 1794458459, "Qwen3", 0, "", "length");
+    const fp = try std.json.parseFromSlice(std.json.Value, allocator, chunk_buf.items, .{});
     defer fp.deinit();
     try std.testing.expectEqualStrings(
         "length",

@@ -13,6 +13,8 @@ const std = @import("std");
 pub const StopMatcher = struct {
     stop_strings: []const []const u8,
     text: std.ArrayList(u8) = .empty,
+    /// Offset of the held-back tail inside `text`; compacted on the next `push`
+    /// so memory stays O(max_stop_len) while the previous returned slice remains valid.
     emitted: usize = 0,
     stopped: bool = false,
 
@@ -28,10 +30,14 @@ pub const StopMatcher = struct {
     /// `final`, nothing is held back. The slice is valid until the next call.
     pub fn push(self: *StopMatcher, allocator: std.mem.Allocator, delta: []const u8, final: bool) ![]const u8 {
         if (self.stopped) return "";
+        if (self.emitted > 0) {
+            const rest = self.text.items.len - self.emitted;
+            if (rest > 0) std.mem.copyForwards(u8, self.text.items[0..rest], self.text.items[self.emitted..]);
+            self.text.shrinkRetainingCapacity(rest);
+            self.emitted = 0;
+        }
         try self.text.appendSlice(allocator, delta);
-        // A match cannot start before `emitted`: held-back text covers every
-        // suffix that is a stop-string prefix.
-        const tail = self.text.items[self.emitted..];
+        const tail = self.text.items;
         if (firstStopIndex(tail, self.stop_strings)) |cut| {
             self.stopped = true;
             self.emitted = self.text.items.len;
@@ -51,7 +57,7 @@ pub const StopMatcher = struct {
             }
         }
         const out = tail[0 .. tail.len - hold];
-        self.emitted += out.len;
+        self.emitted = out.len;
         return out;
     }
 };

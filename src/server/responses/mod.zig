@@ -261,14 +261,6 @@ fn handleResponsesStream(
     const prompt_tokens = prepared.tokens;
 
     const max_tokens = if (req.max_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
-    if (try state.contextLimitMessage(allocator, prompt_tokens.len, max_tokens)) |msg| {
-        defer allocator.free(msg);
-        const err_body = try openai_mod.invalidRequestJson(allocator, "context_length_exceeded", msg);
-        defer allocator.free(err_body);
-        status_out.* = 400;
-        try http_mod.writeJsonResponse(connection, io, 400, err_body);
-        return;
-    }
     const temperature = req.temperature orelse server_config.temperature;
     const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
 

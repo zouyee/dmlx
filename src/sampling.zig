@@ -217,21 +217,40 @@ pub const SamplerConfig = struct {
 
     pub fn sampleSlice(self: *SamplerConfig, data_in: []const f32, allocator: std.mem.Allocator) !SampleResult {
         if (data_in.len == 0) return error.NoAllowedToken;
-        const masked: ?[]f32 = if (self.token_mask) |mask| try applyTokenMaskSlice(data_in, mask, allocator) else null;
-        defer if (masked) |m| allocator.free(m);
-        var data: []const f32 = masked orelse data_in;
+        const need_mut = self.token_mask != null or
+            (self.repetition_penalty > 0.0 and self.repetition_penalty != 1.0 and self.context_tokens != null and self.context_tokens.?.len > 0);
+        if (need_mut) {
+            const copy = try allocator.dupe(f32, data_in);
+            defer allocator.free(copy);
+            return self.sampleSliceInPlace(copy, allocator);
+        }
+        return self.samplePrepared(data_in, allocator);
+    }
 
-        var penalized_buf: ?[]f32 = null;
-        defer if (penalized_buf) |p| allocator.free(p);
+    /// Zero-copy in-place variant of `sampleSlice`: applies `token_mask` and
+    /// `repetition_penalty` directly into `data_mut` using a stack bitset
+    /// (up to 262,144 vocab) instead of allocating per-step logit copies.
+    pub fn sampleSliceInPlace(self: *SamplerConfig, data_mut: []f32, allocator: std.mem.Allocator) !SampleResult {
+        if (data_mut.len == 0) return error.NoAllowedToken;
+        if (self.token_mask) |mask| {
+            var any = false;
+            for (data_mut, 0..) |*v, i| {
+                const allowed = i >> 6 < mask.len and (mask[i >> 6] >> @intCast(i & 63)) & 1 != 0;
+                if (!allowed) v.* = -std.math.inf(f32) else any = true;
+            }
+            if (!any) return error.NoAllowedToken;
+        }
         if (self.repetition_penalty > 0.0 and self.repetition_penalty != 1.0) {
             if (self.context_tokens) |ctx_tokens| {
                 if (ctx_tokens.len > 0) {
-                    penalized_buf = try applyRepetitionPenaltySlice(data, ctx_tokens, self.repetition_penalty, allocator);
-                    data = penalized_buf.?;
+                    try applyRepetitionPenaltyInPlace(data_mut, ctx_tokens, self.repetition_penalty, allocator);
                 }
             }
         }
+        return self.samplePrepared(data_mut, allocator);
+    }
 
+    fn samplePrepared(self: *SamplerConfig, data: []const f32, allocator: std.mem.Allocator) !SampleResult {
         const fallback_tok = firstAllowedToken(self.token_mask, data.len);
         var support: ?SparseDraftSupport = null;
         errdefer if (support) |*value| value.deinit(allocator);
@@ -345,33 +364,27 @@ fn topKTopPSampleSlice(
     return sampleSorted(top[0..top_len], p, allocator, rand, want_support);
 }
 
-fn applyTokenMaskSlice(data: []const f32, mask: []const u64, allocator: std.mem.Allocator) ![]f32 {
-    const out = try allocator.alloc(f32, data.len);
-    errdefer allocator.free(out);
-    var any = false;
-    for (out, 0..) |*o, i| {
-        const allowed = i >> 6 < mask.len and (mask[i >> 6] >> @intCast(i & 63)) & 1 != 0;
-        o.* = if (allowed) data[i] else -std.math.inf(f32);
-        any = any or allowed;
-    }
-    if (!any) return error.NoAllowedToken;
-    return out;
-}
-
-fn applyRepetitionPenaltySlice(data: []const f32, context_tokens: []const u32, penalty: f32, allocator: std.mem.Allocator) ![]f32 {
-    const penalized = try allocator.dupe(f32, data);
-    errdefer allocator.free(penalized);
-    var seen = std.AutoHashMap(u32, void).init(allocator);
-    defer seen.deinit();
+fn applyRepetitionPenaltyInPlace(data: []f32, context_tokens: []const u32, penalty: f32, allocator: std.mem.Allocator) !void {
+    const n_words = (data.len + 63) >> 6;
+    var stack_bits: [4096]u64 = undefined; // covers up to 262,144 vocab on stack
+    var heap_bits: ?[]u64 = null;
+    defer if (heap_bits) |hb| allocator.free(hb);
+    const bits: []u64 = if (n_words <= stack_bits.len) stack_bits[0..n_words] else blk_hb: {
+        const hb = try allocator.alloc(u64, n_words);
+        heap_bits = hb;
+        break :blk_hb hb;
+    };
+    @memset(bits, 0);
     for (context_tokens) |tok| {
-        if (tok < penalized.len) {
-            const gop = try seen.getOrPut(tok);
-            if (!gop.found_existing) {
-                if (penalized[tok] > 0) penalized[tok] /= penalty else penalized[tok] *= penalty;
+        if (tok < data.len) {
+            const w = tok >> 6;
+            const m = @as(u64, 1) << @intCast(tok & 63);
+            if ((bits[w] & m) == 0) {
+                bits[w] |= m;
+                if (data[tok] > 0) data[tok] /= penalty else data[tok] *= penalty;
             }
         }
     }
-    return penalized;
 }
 
 fn computeLogprobSlice(data: []const f32, target_token: u32) f32 {

@@ -598,10 +598,6 @@ pub fn handleAnthropicMessages(
 
     // Generate
     const capped_max = @min(max_tokens, @as(u32, @intCast(server_config.max_tokens)));
-    if (try state.contextLimitMessage(allocator, prompt_tokens.len, capped_max)) |msg| {
-        defer allocator.free(msg);
-        return reject(connection, io, status_out, allocator, msg);
-    }
     const seed = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
 
     // Submit to engine queue.
@@ -629,7 +625,6 @@ pub fn handleAnthropicMessages(
         .stop_tokens = state.stop_tokens,
         .streaming = want_stream or (has_tools and structured != null),
         .model_name = model,
-        .api_format = .anthropic,
     };
 
     if (want_stream) {

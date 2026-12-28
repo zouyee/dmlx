@@ -24,17 +24,6 @@ pub const SamplerConfig = sampling_mod.SamplerConfig;
 const ul_compare_and_wait: u32 = 0x00000001;
 const ul_wake_all: u32 = 0x00000101;
 
-pub const ApiFormat = enum {
-    openai,
-    anthropic,
-};
-
-pub const FinishReason = enum {
-    stop,
-    length,
-    error_,
-};
-
 pub const RequestConfig = struct {
     prompt_tokens: []const u32,
     max_tokens: usize,
@@ -47,7 +36,6 @@ pub const RequestConfig = struct {
     stop_tokens: []const u32 = &.{},
     streaming: bool = true,
     model_name: []const u8 = "default",
-    api_format: ApiFormat = .openai,
     guided_json_schema: ?[]const u8 = null,
     guided_frame: grammar.Frame = .plain,
     /// Ownership transfers to RequestState on init().
@@ -67,7 +55,6 @@ pub const RequestState = struct {
     streaming: bool,
     stop_strings: ?[]const []const u8,
     stop_tokens: []const u32,
-    api_format: ApiFormat,
     model_name: []const u8,
     guided_json_schema: ?[]const u8,
     guided_frame: grammar.Frame,
@@ -109,7 +96,6 @@ pub const RequestState = struct {
             .streaming = config.streaming,
             .stop_strings = config.stop_strings,
             .stop_tokens = config.stop_tokens,
-            .api_format = config.api_format,
             .model_name = config.model_name,
             .guided_json_schema = config.guided_json_schema,
             .guided_frame = config.guided_frame,
@@ -152,10 +138,6 @@ pub const RequestState = struct {
         self.cancel_requested.store(true, .release);
     }
 
-    pub fn isEngineDone(self: *const RequestState) bool {
-        return self.engine_done.load(.acquire) != 0;
-    }
-
     pub fn markEngineDone(self: *RequestState) void {
         self.engine_done.store(1, .release);
         _ = std.c.__ulock_wake(@bitCast(ul_wake_all), @ptrCast(&self.engine_done), 0);
@@ -168,10 +150,5 @@ pub const RequestState = struct {
         while (self.engine_done.load(.acquire) == 0) {
             _ = std.c.__ulock_wait(@bitCast(ul_compare_and_wait), @ptrCast(&self.engine_done), 0, 100_000);
         }
-    }
-
-    pub fn finalTokenCount(self: *RequestState, io: std.Io) usize {
-        self.waitEngineDone(io);
-        return self.token_count;
     }
 };

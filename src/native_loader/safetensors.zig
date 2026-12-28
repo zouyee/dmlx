@@ -46,7 +46,8 @@ pub const DType = enum {
 pub const TensorInfo = struct {
     dtype: DType,
     shape: []u64,
-    shard_path: []u8,
+    /// Borrowed from `TensorIndex.shard_paths` (shared across all tensors in the same shard).
+    shard_path: []const u8,
     /// Absolute file offset (from start of file, including 8-byte header prefix)
     data_offset: u64,
     data_len: u64,
@@ -58,11 +59,13 @@ pub const TensorInfo = struct {
 pub const TensorIndex = struct {
     allocator: std.mem.Allocator,
     entries: std.StringHashMap(TensorInfo),
+    shard_paths: std.ArrayList([]u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) TensorIndex {
         return .{
             .allocator = allocator,
             .entries = std.StringHashMap(TensorInfo).init(allocator),
+            .shard_paths = .empty,
         };
     }
 
@@ -71,9 +74,10 @@ pub const TensorIndex = struct {
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
             self.allocator.free(entry.value_ptr.*.shape);
-            self.allocator.free(entry.value_ptr.*.shard_path);
         }
         self.entries.deinit();
+        for (self.shard_paths.items) |p| self.allocator.free(p);
+        self.shard_paths.deinit(self.allocator);
     }
 
     /// Parse one safetensors shard header and add tensors to index.
@@ -106,6 +110,9 @@ pub const TensorIndex = struct {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, header_buf, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidSafetensors;
+
+        const shared_shard = try self.allocator.dupe(u8, shard_path);
+        try self.shard_paths.append(self.allocator, shared_shard);
 
         const obj = parsed.value.object;
         var it = obj.iterator();
@@ -159,26 +166,21 @@ pub const TensorIndex = struct {
             const key = try self.allocator.dupe(u8, name);
             var own_key = true;
             errdefer if (own_key) self.allocator.free(key);
-            const shard_copy = try self.allocator.dupe(u8, shard_path);
-            var own_shard = true;
-            errdefer if (own_shard) self.allocator.free(shard_copy);
 
             if (self.entries.fetchRemove(name)) |old| {
                 self.allocator.free(old.key);
                 self.allocator.free(old.value.shape);
-                self.allocator.free(old.value.shard_path);
             }
             try self.entries.put(key, .{
                 .dtype = dtype,
                 .shape = shape,
-                .shard_path = shard_copy,
+                .shard_path = shared_shard,
                 .data_offset = abs_start,
                 .data_len = data_len,
                 .n_elems = n_elems,
             });
             own_shape = false;
             own_key = false;
-            own_shard = false;
         }
     }
 
@@ -197,14 +199,18 @@ pub const TensorIndex = struct {
 
     /// Load tensor as F32 (converts BF16/F16/FP8 when needed).
     pub fn loadF32(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]f32 {
+        return self.loadF32Pool(null, name, allocator);
+    }
+
+    pub fn loadF32Pool(self: *const TensorIndex, pool: ?*FdPool, name: []const u8, allocator: std.mem.Allocator) ![]f32 {
         const info = self.entries.get(name) orelse return error.TensorNotFound;
         const out = try allocator.alloc(f32, @intCast(info.n_elems));
         errdefer allocator.free(out);
-        try self.loadAsF32Into(null, name, out, allocator);
+        try self.loadAsF32Into(pool, name, out, allocator);
         return out;
     }
 
-    fn loadTyped(self: *const TensorIndex, comptime T: type, expected: DType, name: []const u8, allocator: std.mem.Allocator) ![]T {
+    fn loadTyped(self: *const TensorIndex, comptime T: type, expected: DType, pool: ?*FdPool, name: []const u8, allocator: std.mem.Allocator) ![]T {
         const info = self.entries.get(name) orelse return error.TensorNotFound;
         if (info.dtype != expected) return error.WrongDType;
         const exp_len = std.math.mul(u64, info.n_elems, @sizeOf(T)) catch return error.UnexpectedTensorSize;
@@ -212,20 +218,28 @@ pub const TensorIndex = struct {
         const count = std.math.cast(usize, info.n_elems) orelse return error.UnexpectedTensorSize;
         const out = try allocator.alloc(T, count);
         errdefer allocator.free(out);
-        try preadFull(info.shard_path, std.mem.sliceAsBytes(out), info.data_offset);
+        try self.preadInto(pool, name, std.mem.sliceAsBytes(out));
         return out;
     }
 
     pub fn loadU32(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]u32 {
-        return self.loadTyped(u32, .U32, name, allocator);
+        return self.loadTyped(u32, .U32, null, name, allocator);
+    }
+
+    pub fn loadU32Pool(self: *const TensorIndex, pool: ?*FdPool, name: []const u8, allocator: std.mem.Allocator) ![]u32 {
+        return self.loadTyped(u32, .U32, pool, name, allocator);
     }
 
     pub fn loadU8(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]u8 {
-        return self.loadTyped(u8, .U8, name, allocator);
+        return self.loadTyped(u8, .U8, null, name, allocator);
     }
 
     pub fn loadI64(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]i64 {
-        return self.loadTyped(i64, .I64, name, allocator);
+        return self.loadTyped(i64, .I64, null, name, allocator);
+    }
+
+    pub fn loadI64Pool(self: *const TensorIndex, pool: ?*FdPool, name: []const u8, allocator: std.mem.Allocator) ![]i64 {
+        return self.loadTyped(i64, .I64, pool, name, allocator);
     }
 
     /// Load BF16 tensor and convert scales/biases to F32.

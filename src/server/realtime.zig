@@ -813,6 +813,7 @@ const DuplexWorkerContext = struct {
             tool_filter: ToolCallStreamFilter = .{},
             generated: std.ArrayList(u8) = .empty,
             emitted_tool_cursor: usize = 0,
+            tool_scan_cursor: usize = 0,
             streamed_tool_calls: usize = 0,
             played_text_bytes: usize = 0,
             audio_emitted: bool = false,
@@ -824,12 +825,18 @@ const DuplexWorkerContext = struct {
 
             fn emitCompletedToolCalls(c: *@This()) void {
                 if (!c.has_tools or c.isAborted() or c.coordinator.actions_frozen.load(.acquire)) return;
+                const close_tag = "</tool_call>";
                 while (true) {
-                    const tail = c.generated.items[c.emitted_tool_cursor..];
-                    const close_rel = std.mem.indexOf(u8, tail, "</tool_call>") orelse break;
-                    const block_end = c.emitted_tool_cursor + close_rel + "</tool_call>".len;
+                    const scan_from = @max(c.emitted_tool_cursor, c.tool_scan_cursor);
+                    const tail = c.generated.items[scan_from..];
+                    const close_rel = std.mem.indexOf(u8, tail, close_tag) orelse {
+                        c.tool_scan_cursor = @max(c.emitted_tool_cursor, c.generated.items.len -| (close_tag.len - 1));
+                        break;
+                    };
+                    const block_end = scan_from + close_rel + close_tag.len;
                     const block = c.generated.items[c.emitted_tool_cursor..block_end];
                     c.emitted_tool_cursor = block_end;
+                    c.tool_scan_cursor = block_end;
                     if (tool_calling.parse(c.allocator, block, c.model_family) catch null) |parsed_init| {
                         var parsed = parsed_init;
                         defer parsed.deinit();

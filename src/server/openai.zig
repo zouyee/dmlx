@@ -847,25 +847,32 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
 
     var tokens: []u32 = undefined;
     if (prefix_tokens) |pt| {
-        defer allocator.free(pt);
         if (hit_len == prompt_text.len) {
-            tokens = try allocator.dupe(u32, pt);
-        } else {
-            const suffix = try state.tokenizer_strategy.encode(prompt_text[hit_len..], false, allocator);
-            defer allocator.free(suffix);
-            tokens = try allocator.alloc(u32, pt.len + suffix.len);
-            @memcpy(tokens[0..pt.len], pt);
-            @memcpy(tokens[pt.len..], suffix);
+            std.log.info("[openai] token prefix cache hit: {d}/{d} tokens reused", .{ pt.len, pt.len });
+            return pt;
         }
+        defer allocator.free(pt);
+        const suffix = try state.tokenizer_strategy.encode(prompt_text[hit_len..], false, allocator);
+        defer allocator.free(suffix);
+        tokens = try allocator.alloc(u32, pt.len + suffix.len);
+        @memcpy(tokens[0..pt.len], pt);
+        @memcpy(tokens[pt.len..], suffix);
         std.log.info("[openai] token prefix cache hit: {d}/{d} tokens reused", .{ pt.len, tokens.len });
     } else {
         tokens = try state.tokenizer_strategy.encode(prompt_text, false, allocator);
     }
     errdefer allocator.free(tokens);
 
-    // Store: replace the identical prompt, else evict the oldest.
+    // Allocate cache copy outside the spinlock; free evicted entry after unlocking.
+    const cache_alloc = std.heap.c_allocator;
+    const p_copy = cache_alloc.dupe(u8, prompt_text) catch return tokens;
+    const t_copy = cache_alloc.dupe(u32, tokens) catch {
+        cache_alloc.free(p_copy);
+        return tokens;
+    };
+
+    var evicted: ?TokenPrefixEntry = null;
     tpLock();
-    defer tpUnlock();
     token_prefix_access += 1;
     var slot: usize = 0;
     var found = false;
@@ -892,23 +899,18 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
             }
         }
     }
-    const cache_alloc = std.heap.c_allocator;
-    if (token_prefix_cache[slot]) |*ent| {
-        cache_alloc.free(ent.prompt);
-        cache_alloc.free(ent.tokens);
-        token_prefix_cache[slot] = null;
-    }
-    const p_copy = cache_alloc.dupe(u8, prompt_text) catch return tokens;
-    errdefer cache_alloc.free(p_copy);
-    const t_copy = cache_alloc.dupe(u32, tokens) catch {
-        cache_alloc.free(p_copy);
-        return tokens;
-    };
+    evicted = token_prefix_cache[slot];
     token_prefix_cache[slot] = .{
         .prompt = p_copy,
         .tokens = t_copy,
         .last_access = token_prefix_access,
     };
+    tpUnlock();
+
+    if (evicted) |ent| {
+        cache_alloc.free(ent.prompt);
+        cache_alloc.free(ent.tokens);
+    }
     return tokens;
 }
 
@@ -916,24 +918,6 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
 // Tool-calling prompt injection (shared by streaming + non-streaming)
 // ------------------------------------------------------------------
 
-/// Error body for a chat request whose prompt plus max_tokens exceeds the
-/// server's context limit, or whose prompt cannot be prepared; null when it
-/// fits. Runs before any engine work so the caller can answer 400.
-pub fn contextLimitRejection(allocator: std.mem.Allocator, state: *ServerState, request: ChatCompletionRequest, server_config: ServerConfig) !?[]u8 {
-    if (state.context_limit == 0) return null;
-    var req = request;
-    resolveToolChoice(&req) catch unreachable;
-    const tool_system = try buildToolSystem(allocator, state, req);
-    defer if (tool_system) |ts| allocator.free(ts);
-    const prompt_tokens = countPromptTokens(allocator, state, req, tool_system) catch |err| {
-        const msg = promptPreparationErrorMessage(err) orelse return err;
-        return try invalidRequestJson(allocator, @errorName(err), msg);
-    };
-    const max_tokens = if (req.max_tokens orelse req.max_completion_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
-    const msg = (try state.contextLimitMessage(allocator, prompt_tokens, max_tokens)) orelse return null;
-    defer allocator.free(msg);
-    return try invalidRequestJson(allocator, "context_length_exceeded", msg);
-}
 /// Build the tool-calling system prompt for a request, or null when the
 /// request carries no usable tool definitions. Caller owns the string.
 pub fn buildToolSystem(allocator: std.mem.Allocator, state: *const ServerState, req: ChatCompletionRequest) !?[]u8 {
@@ -1017,9 +1001,7 @@ pub fn generateChatCompletionParsed(
 
     var prepared = preparePrompt(allocator, state, req, tool_system) catch |err| {
         const msg = promptPreparationErrorMessage(err) orelse return err;
-        return try std.fmt.allocPrint(allocator,
-            \\{{"error":{{"message":"{s}","type":"invalid_request_error","code":"{s}"}}}}
-        , .{ msg, @errorName(err) });
+        return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", @errorName(err), msg);
     };
     defer prepared.deinit(allocator);
     const prompt_tokens = prepared.tokens;
@@ -1124,17 +1106,26 @@ pub fn generateChatCompletionParsed(
     var tool_text: []const u8 = final_text;
     var inkling = InklingSplit.init(allocator);
     defer inkling.deinit();
-    var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
-    if (structured) |*sp| {
+    // Reuse `live_structured` if already fed during the token loop; otherwise initialize once.
+    var post_structured: ?structured_output.StructuredSplitter = if (family != .inkling and live_structured == null)
+        structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family)
+    else
+        null;
+    if (post_structured) |*sp| {
         if (family == .muse_glimmer and isThinkingDisabled(state, req)) sp.startInContent();
     }
-    defer if (structured) |*sp| sp.deinit();
+    defer if (post_structured) |*sp| sp.deinit();
     if (family == .inkling) {
         try inkling.run(final_text, tool_system != null);
         content_text = inkling.content.items;
         reasoning = inkling.splitter.reasoning.items;
         tool_text = inkling.splitter.tool.items;
-    } else if (structured) |*sp| {
+    } else if (live_structured) |*sp| {
+        try sp.finish();
+        content_text = sp.content();
+        reasoning = sp.reasoning();
+        tool_text = sp.tool();
+    } else if (post_structured) |*sp| {
         try sp.feed(final_text);
         try sp.finish();
         content_text = sp.content();
@@ -1213,7 +1204,7 @@ pub fn generateChatCompletionParsed(
     var escaped = std.ArrayList(u8).empty;
     defer escaped.deinit(allocator);
     try jsonEscapeInto(&escaped, allocator, content_text);
-    if (family != .inkling and structured != null and tool_text.len > 0) {
+    if (family != .inkling and (live_structured != null or post_structured != null) and tool_text.len > 0) {
         try jsonEscapeInto(&escaped, allocator, tool_text);
     }
 

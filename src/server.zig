@@ -31,8 +31,6 @@ pub const realtime_protocol = @import("server/realtime_protocol.zig");
 pub const realtime = @import("server/realtime.zig");
 
 pub const ServerConfig = config.ServerConfig;
-pub const KvStrategy = config.KvStrategy;
-pub const KvTier = config.KvTier;
 pub const KvQuant = config.KvQuant;
 pub const ServerState = state.ServerState;
 

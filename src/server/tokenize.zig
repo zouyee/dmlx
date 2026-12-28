@@ -20,6 +20,7 @@
 /// Errors:   OpenAI-style {"error":{...,"type":"invalid_request_error",...}}
 const std = @import("std");
 const root = @import("../root.zig");
+const utils_mod = @import("utils.zig");
 
 const TokenizerStrategy = root.tokenizer.TokenizerStrategy;
 
@@ -38,9 +39,7 @@ pub const TokenizeResult = struct {
 };
 
 fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, message: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
-        \\{{"error":{{"message":"{s}","type":"invalid_request_error","code":"{s}"}}}}
-    , .{ message, code });
+    return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", code, message);
 }
 
 /// Build the success body: {"tokens":[...],"count":N}.

@@ -367,10 +367,28 @@ pub const EngineLoop = struct {
         const detok = &req.stream_detok.?;
         const is_stop = generation_mod.isStopToken(token, req.stop_tokens);
         const delta: ?[]u8 = if (is_stop) null else detok.addToken(token) catch null;
-        defer if (delta) |d| self.allocator.free(d);
         var tail: ?[]u8 = null;
-        defer if (tail) |t| self.allocator.free(t);
         if (is_final) tail = detok.flush() catch null;
+        if (tail == null) {
+            if (delta) |d| {
+                if (d.len == 0) {
+                    self.allocator.free(d);
+                    return "";
+                }
+                return d;
+            }
+            return "";
+        }
+        if (delta == null) {
+            const t = tail.?;
+            if (t.len == 0) {
+                self.allocator.free(t);
+                return "";
+            }
+            return t;
+        }
+        defer self.allocator.free(delta.?);
+        defer self.allocator.free(tail.?);
         return joinDeltas(self.allocator, delta, tail) catch "";
     }
 
@@ -395,14 +413,17 @@ pub const EngineLoop = struct {
     fn sampleWithOptionalRepPenalty(
         self: *EngineLoop,
         req: *RequestState,
-        logits: []const f32,
+        logits: anytype,
         gen_config: GenerateConfig,
         prng: *std.Random.DefaultPrng,
         rep_ctx: ?[]const u32,
     ) !u32 {
         if (rep_ctx) |ctx| {
             req.sampler.context_tokens = ctx;
-            var res = try req.sampler.sampleSlice(logits, self.allocator);
+            var res = if (@typeInfo(@TypeOf(logits)).pointer.is_const)
+                try req.sampler.sampleSlice(logits, self.allocator)
+            else
+                try req.sampler.sampleSliceInPlace(logits, self.allocator);
             defer res.deinit(self.allocator);
             return res.token;
         }
@@ -1037,7 +1058,7 @@ pub const EngineLoop = struct {
         _ = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf);
         while (true) {
             try self.prepareGuided(req);
-            var res = try req.sampler.sampleSlice(logits_buf, self.allocator);
+            var res = try req.sampler.sampleSliceInPlace(logits_buf, self.allocator);
             defer res.deinit(self.allocator);
             const token = res.token;
 

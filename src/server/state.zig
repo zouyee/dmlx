@@ -67,20 +67,6 @@ test "parseEosTokenIds reads integer and array forms" {
     try std.testing.expectEqualSlices(u32, &.{ 3, 7 }, many);
 }
 
-fn contextLimitMessageFor(allocator: std.mem.Allocator, limit: usize, prompt_tokens: usize, max_new_tokens: usize) !?[]u8 {
-    if (limit == 0 or prompt_tokens + max_new_tokens <= limit) return null;
-    return try std.fmt.allocPrint(allocator, "prompt ({d} tokens) plus max_tokens ({d}) exceeds this server's context limit of {d} tokens; shorten the prompt or lower max_tokens", .{ prompt_tokens, max_new_tokens, limit });
-}
-
-test "contextLimitMessageFor rejects only requests over the limit" {
-    const allocator = std.testing.allocator;
-    try std.testing.expect((try contextLimitMessageFor(allocator, 0, 1 << 30, 10)) == null);
-    try std.testing.expect((try contextLimitMessageFor(allocator, 4096, 4000, 96)) == null);
-    const msg = (try contextLimitMessageFor(allocator, 4096, 4000, 97)).?;
-    defer allocator.free(msg);
-    try std.testing.expectEqualStrings("prompt (4000 tokens) plus max_tokens (97) exceeds this server's context limit of 4096 tokens; shorten the prompt or lower max_tokens", msg);
-}
-
 pub const ServerState = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -89,7 +75,6 @@ pub const ServerState = struct {
     tokenizer_backend: *root.tokenizer.BpeTokenizer,
     chat_template: root.tokenizer.ChatTemplate,
     model_name: []const u8,
-    speculative_ngram: ?usize,
     speculative_mtp: ?usize,
     speculative_active: bool = false,
     spec_max_batch: ?usize,
@@ -102,9 +87,6 @@ pub const ServerState = struct {
     /// unknown. /v1/models reports it as max_model_len so clients can show
     /// context-usage percentages.
     max_model_len: usize = 0,
-    /// Enforced limit on prompt plus generation tokens; 0 = not enforced.
-    /// When set, max_model_len reports it.
-    context_limit: usize = 0,
     /// In-memory Responses API object store (GET/DELETE /v1/responses/{id}).
     response_store: response_store_mod.ResponseStore,
 
@@ -139,11 +121,6 @@ pub const ServerState = struct {
             return .warn;
         }
         return fresh;
-    }
-    /// Message for the 400 sent when a prompt plus its generation budget
-    /// exceeds the context limit; null when it fits. Caller frees.
-    pub fn contextLimitMessage(self: *const ServerState, allocator: std.mem.Allocator, prompt_tokens: usize, max_new_tokens: usize) !?[]u8 {
-        return contextLimitMessageFor(allocator, self.context_limit, prompt_tokens, max_new_tokens);
     }
 
     pub fn stopProtocol(self: *const ServerState) root.generation.StopProtocol {
@@ -287,10 +264,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
-    const context_limit: usize = 0;
-
     std.log.info("Model loaded: {s} ({d} layers, {d} kv_heads, {d} head_dim, max_seq={d})", .{
-        arch_name, mc.num_layers, mc.num_kv_heads, mc.head_dim, if (context_limit > 0) context_limit else effective_max_seq,
+        arch_name, mc.num_layers, mc.num_kv_heads, mc.head_dim, effective_max_seq,
     });
 
     var stop_tokens: []const u32 = &.{};
@@ -322,10 +297,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .tokenizer_backend = tokenizer_backend,
         .model_name = model_name,
         .start_time_unix = start_time_unix,
-        .max_model_len = if (context_limit > 0) context_limit else if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(config_content),
-        .context_limit = context_limit,
+        .max_model_len = if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(config_content),
         .chat_template = chat_template,
-        .speculative_ngram = config.speculative_ngram,
         .speculative_mtp = if (lifecycle_speculative_active) config.speculative_mtp else null,
         .speculative_active = lifecycle_speculative_active,
         .spec_max_batch = config.spec_max_batch,

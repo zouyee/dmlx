@@ -65,41 +65,20 @@ const ServerCommand = struct {
     system_mem_guard_pct: f32 = 0.92,
     // -- Production server config parameters (wired from ServerConfig) --
     kv_bits: u8 = 8,
-    kv_strategy: root.server.KvStrategy = .paged_quantized,
     kv_quant: root.server.KvQuant = .q8,
     kv_quant_explicit: bool = false,
-    kv_tier: root.server.KvTier = .ram,
-    kv_cold_dir: ?[]const u8 = null,
-    prompt_cache_file: ?[]const u8 = null,
-    speculative_ngram: ?usize = null,
     speculative_mtp: ?usize = null, // MTP/DFlash2/DSpine speculative decoding (auto-enabled at 7 when drafter is installed)
     spec_max_batch: ?usize = null, // Explicit max concurrent slots for speculative batching (null = auto by RAM)
     unix_socket: ?[]const u8 = null, // Optional Unix Domain Socket path (--unix-socket /tmp/dmlx.sock)
     speculative_explicit_off: bool = false,
     daemon: bool = false,
-    smelt: bool = false,
-    smelt_experts: f32 = 1.0,
-    smelt_strategy: []const u8 = "preload", // "preload" or "stream"
-    smelt_strategy_owned: bool = false,
-    smelt_cache_mb: usize = 0, // Expert cache in MB (0=Trust OS, no custom cache — recommended)
-    mlock_backbone: bool = false, // Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
-    prefix_cache_entries: usize = 16, // Number of prefix cache entries (0 = disabled)
-    prefix_cache_mb: usize = 4096, // Prefix state snapshot budget in MiB (0 = disabled)
     expert_packed_dir: ?[]const u8 = null, // Path to packed_experts/ for Flash-MoE parallel pread
-    expert_parallel: usize = 6, // Number of parallel pread threads (Flash-MoE mode)
-    metal_moe: bool = false, // Use Metal MoE kernels
-    metal_full: bool = false, // Full-metal engine (attention + mHC + MoE in engine.c)
-    native: bool = true, // Native Metal engine
     dspark_dir: ?[]const u8 = null, // DSpark Markov Head weights dir (speculative decoding)
-    distributed: bool = false,
 
     fn deinit(self: *const ServerCommand, allocator: std.mem.Allocator) void {
         if (self.model_path.len > 0) allocator.free(self.model_path);
         if (self.host_owned) allocator.free(self.host);
-        if (self.smelt_strategy_owned) allocator.free(self.smelt_strategy);
         if (self.expert_packed_dir) |d| allocator.free(d);
-        if (self.kv_cold_dir) |d| allocator.free(d);
-        if (self.prompt_cache_file) |f| allocator.free(f);
         if (self.dspark_dir) |d| allocator.free(d);
     }
 };
@@ -177,7 +156,7 @@ pub fn main(init: std.process.Init) !void {
         // explicitly disabled via `--no-speculative`, `--speculative-mtp 0`,
         // or `--speculative-ngram`. If no drafter is installed, server startup
         // cleanly falls back to plain decode.
-        const effective_spec_mtp: ?usize = if (cmd.speculative_explicit_off or cmd.speculative_ngram != null)
+        const effective_spec_mtp: ?usize = if (cmd.speculative_explicit_off)
             null
         else if (cmd.speculative_mtp) |n|
             (if (n == 0) null else n)
@@ -208,27 +187,11 @@ pub fn main(init: std.process.Init) !void {
             .max_kv_size = cmd.max_kv_size,
             .system_mem_guard_pct = cmd.system_mem_guard_pct,
             .kv_bits = eff_kv_bits,
-            .kv_strategy = cmd.kv_strategy,
             .kv_quant = eff_kv_quant,
-            .kv_tier = cmd.kv_tier,
-            .kv_cold_dir = cmd.kv_cold_dir,
-            .prompt_cache_file = cmd.prompt_cache_file,
-            .speculative_ngram = cmd.speculative_ngram,
             .speculative_mtp = effective_spec_mtp,
             .spec_max_batch = cmd.spec_max_batch,
             .unix_socket = cmd.unix_socket,
-            .smelt = cmd.smelt,
-            .smelt_experts = cmd.smelt_experts,
-            .smelt_strategy = cmd.smelt_strategy,
-            .smelt_cache_mb = cmd.smelt_cache_mb,
-            .mlock_backbone = cmd.mlock_backbone,
-            .prefix_cache_entries = cmd.prefix_cache_entries,
-            .prefix_cache_mb = cmd.prefix_cache_mb,
             .expert_packed_dir = cmd.expert_packed_dir,
-            .expert_parallel = cmd.expert_parallel,
-            .metal_moe = cmd.metal_moe,
-            .metal_full = cmd.metal_full,
-            .native = cmd.native,
             .dspark_dir = cmd.dspark_dir,
         };
         try root.server.start(allocator, init.io, server_config);
@@ -388,19 +351,6 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             } else {
                 return error.InvalidArgument;
             }
-        } else if (std.mem.eql(u8, flag, "--kv-strategy")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            if (std.mem.eql(u8, value, "standard")) {
-                cmd.kv_strategy = .standard;
-            } else if (std.mem.eql(u8, value, "paged")) {
-                cmd.kv_strategy = .paged;
-            } else if (std.mem.eql(u8, value, "quantized")) {
-                cmd.kv_strategy = .quantized;
-            } else if (std.mem.eql(u8, value, "paged_quantized")) {
-                cmd.kv_strategy = .paged_quantized;
-            } else {
-                return error.InvalidArgument;
-            }
         } else if (std.mem.eql(u8, flag, "--kv-quant")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.kv_quant_explicit = true;
@@ -430,28 +380,9 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
                 return error.InvalidArgument;
             }
             root.runtime_config.setQsaTopkOverride(k);
-        } else if (std.mem.eql(u8, flag, "--kv-tier")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            if (std.mem.eql(u8, value, "ram")) {
-                cmd.kv_tier = .ram;
-            } else if (std.mem.eql(u8, value, "ssd")) {
-                cmd.kv_tier = .ssd;
-            } else {
-                return error.InvalidArgument;
-            }
-        } else if (std.mem.eql(u8, flag, "--kv-cold-dir")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.kv_cold_dir) |d| allocator.free(d);
-            cmd.kv_cold_dir = duped;
-        } else if (std.mem.eql(u8, flag, "--prompt-cache-file")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.prompt_cache_file) |f| allocator.free(f);
-            cmd.prompt_cache_file = duped;
         } else if (std.mem.eql(u8, flag, "--speculative-ngram")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.speculative_ngram = try std.fmt.parseInt(usize, value, 10);
+            _ = try cli_flags.nextFlagValue(flag, args, &i);
+            cmd.speculative_explicit_off = true;
         } else if (std.mem.eql(u8, flag, "--speculative-mtp")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.speculative_mtp = try std.fmt.parseInt(usize, value, 10);
@@ -470,49 +401,20 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             root.runtime_config.setVitAneOverride(false);
         } else if (std.mem.eql(u8, flag, "--daemon") or std.mem.eql(u8, flag, "-d")) {
             cmd.daemon = true;
-        } else if (std.mem.eql(u8, flag, "--smelt")) {
-            cmd.smelt = true;
-        } else if (std.mem.eql(u8, flag, "--smelt-experts")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.smelt_experts = try std.fmt.parseFloat(f32, value);
-        } else if (std.mem.eql(u8, flag, "--smelt-strategy")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.smelt_strategy_owned) allocator.free(cmd.smelt_strategy);
-            cmd.smelt_strategy = duped;
-            cmd.smelt_strategy_owned = true;
-        } else if (std.mem.eql(u8, flag, "--smelt-cache") or std.mem.eql(u8, flag, "--smelt-cache-mb")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.smelt_cache_mb = try std.fmt.parseInt(usize, value, 10);
-        } else if (std.mem.eql(u8, flag, "--mlock-backbone")) {
-            cmd.mlock_backbone = true;
-        } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.prefix_cache_entries = try std.fmt.parseInt(usize, value, 10);
-        } else if (std.mem.eql(u8, flag, "--prefix-cache-mb")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.prefix_cache_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             const duped = try allocator.dupe(u8, value);
             if (cmd.expert_packed_dir) |d| allocator.free(d);
             cmd.expert_packed_dir = duped;
-        } else if (std.mem.eql(u8, flag, "--expert-parallel")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            cmd.expert_parallel = try std.fmt.parseInt(usize, value, 10);
-        } else if (std.mem.eql(u8, flag, "--metal-moe")) {
-            cmd.metal_moe = true;
-        } else if (std.mem.eql(u8, flag, "--metal-full")) {
-            cmd.metal_full = true;
-        } else if (std.mem.eql(u8, flag, "--native")) {
-            cmd.native = true;
         } else if (std.mem.eql(u8, flag, "--dspark")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             const duped = try allocator.dupe(u8, value);
             if (cmd.dspark_dir) |d| allocator.free(d);
             cmd.dspark_dir = duped;
-        } else if (std.mem.eql(u8, flag, "--distributed")) {
-            cmd.distributed = true;
+        } else if (cli_flags.isLegacyIgnoredBoolFlag(flag)) {
+            // Accepted as no-ops for backward compatibility with older benchmark scripts.
+        } else if (cli_flags.isLegacyIgnoredValueFlag(flag)) {
+            _ = try cli_flags.nextFlagValue(flag, args, &i);
         } else {
             std.log.err("unknown serve option: {s}", .{flag});
             return error.UnknownFlag;

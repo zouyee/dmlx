@@ -48,21 +48,8 @@ pub const ChatCommand = struct {
     top_p: f32 = 1.0,
     seed: ?u64 = null,
     max_kv_size: memory.MaxKvSize = .auto,
-    smelt: bool = false,
-    smelt_experts: f32 = 1.0,
-    smelt_strategy: []const u8 = "preload", // "preload" or "stream"
-    smelt_strategy_owned: bool = false,
-    smelt_cache_mb: usize = 0, // Expert cache in MB (0=Trust OS, no custom cache — recommended)
-    mlock_backbone: bool = false, // Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
-    prefix_cache_entries: usize = 16, // Number of prefix cache entries (0 = disabled)
-    prefix_cache_mb: usize = 4096, // Prefix state snapshot budget in MiB (0 = disabled)
-    expert_packed_dir: ?[]const u8 = null, // Path to packed_experts/ for Flash-MoE parallel pread
-    expert_parallel: usize = 6, // Number of parallel pread threads (Flash-MoE mode)
-    metal_moe: bool = false, // Use Metal MoE kernels instead of MLX switch_mlp
-    metal_full: bool = false, // Full-metal engine (attention + mHC + MoE in engine.c)
-    native: bool = false, // MLX-free native engine (no MLX runtime)
-    dspark_dir: ?[]const u8 = null, // DSpark Markov Head weights dir (speculative decoding)
-    distributed: bool = false,
+    expert_packed_dir: ?[]const u8 = null,
+    dspark_dir: ?[]const u8 = null,
     raw: bool = false, // Skip chat template, use raw prompt completion
     images: [][]const u8 = &.{}, // --image <path> (repeatable): vision prompts
 
@@ -70,7 +57,6 @@ pub const ChatCommand = struct {
         if (self.model_path.len > 0) allocator.free(self.model_path);
         if (self.prompt.len > 0) allocator.free(self.prompt);
         if (self.system_prompt_owned) allocator.free(self.system_prompt);
-        if (self.smelt_strategy_owned) allocator.free(self.smelt_strategy);
         if (self.expert_packed_dir) |d| allocator.free(d);
         if (self.dspark_dir) |d| allocator.free(d);
         for (self.images) |img| allocator.free(img);
@@ -133,39 +119,14 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
             cmd.system_prompt_owned = true;
         } else if (std.mem.eql(u8, flag, "--max-kv-size")) {
             cmd.max_kv_size = memory.parseMaxKvSize(value) catch return error.InvalidArgument;
-        } else if (std.mem.eql(u8, flag, "--smelt")) {
-            cmd.smelt = true;
-        } else if (std.mem.eql(u8, flag, "--smelt-experts")) {
-            cmd.smelt_experts = try std.fmt.parseFloat(f32, value);
-        } else if (std.mem.eql(u8, flag, "--smelt-strategy")) {
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.smelt_strategy_owned) allocator.free(cmd.smelt_strategy);
-            cmd.smelt_strategy = duped;
-            cmd.smelt_strategy_owned = true;
-        } else if (std.mem.eql(u8, flag, "--smelt-cache")) {
-            cmd.smelt_cache_mb = try std.fmt.parseInt(usize, value, 10);
-        } else if (std.mem.eql(u8, flag, "--mlock-backbone")) {
-            cmd.mlock_backbone = true;
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
             const duped = try allocator.dupe(u8, value);
             if (cmd.expert_packed_dir) |d| allocator.free(d);
             cmd.expert_packed_dir = duped;
-        } else if (std.mem.eql(u8, flag, "--expert-parallel")) {
-            cmd.expert_parallel = try std.fmt.parseInt(usize, value, 10);
-        } else if (std.mem.eql(u8, flag, "--metal-moe")) {
-            cmd.metal_moe = true;
-        } else if (std.mem.eql(u8, flag, "--metal-full")) {
-            cmd.metal_full = true;
-        } else if (std.mem.eql(u8, flag, "--native")) {
-            cmd.native = true;
-        } else if (std.mem.eql(u8, flag, "--mlx")) {
-            cmd.native = false;
         } else if (std.mem.eql(u8, flag, "--dspark")) {
             const duped = try allocator.dupe(u8, value);
             if (cmd.dspark_dir) |d| allocator.free(d);
             cmd.dspark_dir = duped;
-        } else if (std.mem.eql(u8, flag, "--distributed")) {
-            cmd.distributed = true;
         } else if (std.mem.eql(u8, flag, "--seed")) {
             cmd.seed = try std.fmt.parseInt(u64, value, 10);
         } else if (std.mem.eql(u8, flag, "--raw")) {
@@ -184,6 +145,8 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
                 return error.InvalidArgument;
             }
             root.runtime_config.setQsaTopkOverride(k);
+        } else if (cli_flags.isLegacyIgnoredBoolFlag(flag) or cli_flags.isLegacyIgnoredValueFlag(flag)) {
+            // Accepted as no-ops for backward compatibility.
         } else {
             std.log.err("unknown chat option: {s}", .{flag});
             return error.UnknownFlag;

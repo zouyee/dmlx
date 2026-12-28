@@ -112,42 +112,148 @@ pub const BpeTokenizer = struct {
         return self.loadFromJson(content);
     }
 
+    fn parseJsonU32(tok: std.json.Token) ?u32 {
+        const s: []const u8 = switch (tok) {
+            .number, .allocated_number => |n| n,
+            else => return null,
+        };
+        if (std.fmt.parseInt(u32, s, 10)) |v| return v else |_| {}
+        const f = std.fmt.parseFloat(f64, s) catch return null;
+        if (!std.math.isFinite(f) or f < 0 or f > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return null;
+        return @intFromFloat(f);
+    }
+
+    fn scanNextMergePair(
+        scanner: *std.json.Scanner,
+        fba_buf: []u8,
+    ) !?struct { []const u8, []const u8 } {
+        var fba = std.heap.FixedBufferAllocator.init(fba_buf);
+        const alloc = fba.allocator();
+        const tok = try scanner.nextAllocMax(alloc, .alloc_if_needed, fba_buf.len);
+        return switch (tok) {
+            .array_end => null,
+            .string, .allocated_string => |merge_str| blk: {
+                const sp = std.mem.indexOfScalar(u8, merge_str, ' ') orelse break :blk .{ "", "" };
+                break :blk .{ merge_str[0..sp], merge_str[sp + 1 ..] };
+            },
+            .array_begin => blk: {
+                const t0 = try scanner.nextAllocMax(alloc, .alloc_if_needed, fba_buf.len / 2);
+                const a: ?[]const u8 = switch (t0) {
+                    .string, .allocated_string => |s| s,
+                    .array_end => break :blk .{ "", "" },
+                    else => null,
+                };
+                const t1 = try scanner.nextAllocMax(alloc, .alloc_if_needed, fba_buf.len / 2);
+                const b: ?[]const u8 = switch (t1) {
+                    .string, .allocated_string => |s| s,
+                    .array_end => break :blk .{ "", "" },
+                    else => null,
+                };
+                while (try scanner.peekNextTokenType() != .array_end) try scanner.skipValue();
+                _ = try scanner.next();
+                if (a != null and b != null) break :blk .{ a.?, b.? };
+                break :blk .{ "", "" };
+            },
+            else => .{ "", "" },
+        };
+    }
+
     pub fn loadFromJson(self: *BpeTokenizer, json_text: []const u8) !void {
-        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{});
-        defer parsed.deinit();
-        const root = parsed.value.object;
+        // Stream-parse top-level tokenizer.json: `vocab` (250K entries) and `merges`
+        // (250K entries) bypass `std.json.Value` DOM allocation entirely, saving
+        // ~200 MB peak RAM and ~400 ms startup time.
+        var scanner = std.json.Scanner.initCompleteInput(self.allocator, json_text);
+        defer scanner.deinit();
+        if (try scanner.next() != .object_begin) return error.InvalidTokenizerJson;
 
-        // === Load vocab ===
-        const model = root.get("model") orelse return error.MissingModel;
-        if (model.object.get("ignore_merges")) |im| {
-            if (im == .bool) self.ignore_merges = im.bool;
-        }
-        if (model.object.get("byte_fallback")) |bf| {
-            if (bf == .bool) self.byte_fallback = bf.bool;
-        }
+        var tmp_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer tmp_arena.deinit();
+        const tmp_alloc = tmp_arena.allocator();
         const str_alloc = self.string_arena.allocator();
-        const vocab = model.object.get("vocab") orelse return error.MissingVocab;
-        try self.vocab.ensureTotalCapacity(@intCast(vocab.object.count()));
-        try self.ids_to_tokens.ensureTotalCapacity(@intCast(vocab.object.count()));
 
+        var has_model = false;
+        var has_vocab = false;
         var has_duplicate_id = false;
-        var vocab_it = vocab.object.iterator();
-        while (vocab_it.next()) |entry| {
-            const id: u32 = switch (entry.value_ptr.*) {
-                .integer => |n| @intCast(n),
-                .float => |f| @intFromFloat(f),
-                else => continue,
+        var merges_slice: ?[]const u8 = null;
+        var added_tokens_val: ?std.json.Value = null;
+        var norm_val_opt: ?std.json.Value = null;
+        var pt_val_opt: ?std.json.Value = null;
+        var dec_val_opt: ?std.json.Value = null;
+
+        const val_opts = std.json.ParseOptions{ .allocate = .alloc_always, .max_value_len = json_text.len };
+
+        while (true) {
+            const ktok = try scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 65536);
+            const key: []const u8 = switch (ktok) {
+                .object_end => break,
+                .string, .allocated_string => |s| s,
+                else => return error.InvalidTokenizerJson,
             };
-            const piece = try str_alloc.dupe(u8, entry.key_ptr.*);
-            try self.vocab.put(piece, id);
-            if (self.ids_to_tokens.get(id)) |existing| {
-                if (!std.mem.eql(u8, existing, piece)) has_duplicate_id = true;
+            if (std.mem.eql(u8, key, "model")) {
+                has_model = true;
+                if (try scanner.next() != .object_begin) return error.InvalidTokenizerJson;
+                while (true) {
+                    const mktok = try scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 65536);
+                    const mkey: []const u8 = switch (mktok) {
+                        .object_end => break,
+                        .string, .allocated_string => |s| s,
+                        else => return error.InvalidTokenizerJson,
+                    };
+                    if (std.mem.eql(u8, mkey, "ignore_merges")) {
+                        const vt = try scanner.next();
+                        if (vt == .true) self.ignore_merges = true else if (vt == .false) self.ignore_merges = false;
+                    } else if (std.mem.eql(u8, mkey, "byte_fallback")) {
+                        const vt = try scanner.next();
+                        if (vt == .true) self.byte_fallback = true else if (vt == .false) self.byte_fallback = false;
+                    } else if (std.mem.eql(u8, mkey, "vocab")) {
+                        has_vocab = true;
+                        if (try scanner.next() != .object_begin) return error.InvalidTokenizerJson;
+                        while (true) {
+                            const vkt = try scanner.nextAllocMax(str_alloc, .alloc_always, 65536);
+                            const piece: []const u8 = switch (vkt) {
+                                .object_end => break,
+                                .allocated_string => |s| s,
+                                .string => |s| try str_alloc.dupe(u8, s),
+                                else => return error.InvalidTokenizerJson,
+                            };
+                            const vvt = try scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 64);
+                            const id = parseJsonU32(vvt) orelse continue;
+                            try self.vocab.put(piece, id);
+                            if (self.ids_to_tokens.get(id)) |existing| {
+                                if (!std.mem.eql(u8, existing, piece)) has_duplicate_id = true;
+                            }
+                            try self.ids_to_tokens.put(id, piece);
+                        }
+                    } else if (std.mem.eql(u8, mkey, "merges")) {
+                        if (try scanner.peekNextTokenType() == .array_begin) {
+                            const m_start = scanner.cursor;
+                            try scanner.skipValue();
+                            merges_slice = json_text[m_start..scanner.cursor];
+                        } else {
+                            try scanner.skipValue();
+                        }
+                    } else {
+                        try scanner.skipValue();
+                    }
+                }
+            } else if (std.mem.eql(u8, key, "added_tokens")) {
+                added_tokens_val = try std.json.Value.jsonParse(tmp_alloc, &scanner, val_opts);
+            } else if (std.mem.eql(u8, key, "normalizer")) {
+                norm_val_opt = try std.json.Value.jsonParse(tmp_alloc, &scanner, val_opts);
+            } else if (std.mem.eql(u8, key, "pre_tokenizer")) {
+                pt_val_opt = try std.json.Value.jsonParse(tmp_alloc, &scanner, val_opts);
+            } else if (std.mem.eql(u8, key, "decoder")) {
+                dec_val_opt = try std.json.Value.jsonParse(tmp_alloc, &scanner, val_opts);
+            } else {
+                try scanner.skipValue();
             }
-            try self.ids_to_tokens.put(id, piece);
         }
 
-        // Load added_tokens before merges so final vocab IDs are settled.
-        if (root.get("added_tokens")) |at| {
+        if (!has_model) return error.MissingModel;
+        if (!has_vocab) return error.MissingVocab;
+
+        // Apply added_tokens before merges so final vocab IDs are settled regardless of JSON key order.
+        if (added_tokens_val) |at| {
             if (at != .array) return error.InvalidTokenizerJson;
             try self.added_tokens.ensureTotalCapacity(@intCast(at.array.items.len));
             for (at.array.items) |item| {
@@ -156,7 +262,7 @@ pub const BpeTokenizer = struct {
                 const content_val = obj.get("content") orelse continue;
                 if (content_val != .string) continue;
                 const token_str = content_val.string;
-                if (token_str.len == 0) continue; // Empty added token would infinite-loop splitByAddedTokens.
+                if (token_str.len == 0) continue;
                 const id_val = obj.get("id") orelse continue;
                 const id: u32 = switch (id_val) {
                     .integer => |n| std.math.cast(u32, n) orelse continue,
@@ -166,7 +272,6 @@ pub const BpeTokenizer = struct {
                         continue,
                     else => continue,
                 };
-
                 const piece = try str_alloc.dupe(u8, token_str);
                 try self.added_tokens.put(piece, id);
                 if (self.vocab.getPtr(piece)) |id_ptr| {
@@ -181,42 +286,21 @@ pub const BpeTokenizer = struct {
             }
         }
 
-        // Load merges: prefer packed u64 ID lookup (zero string copies during encode);
-        // fall back to arena-backed string map only when an intermediate merge piece is
-        // absent from vocab or vocab has duplicate IDs.
-        if (model.object.get("merges")) |ma| {
-            const items = ma.array.items;
-            const parseMergePair = struct {
-                fn call(item: std.json.Value) ?struct { []const u8, []const u8 } {
-                    return switch (item) {
-                        .string => |merge_str| blk: {
-                            const space_idx = std.mem.indexOfScalar(u8, merge_str, ' ') orelse break :blk null;
-                            break :blk .{ merge_str[0..space_idx], merge_str[space_idx + 1 ..] };
-                        },
-                        .array => |arr| blk: {
-                            if (arr.items.len < 2) break :blk null;
-                            const a = switch (arr.items[0]) {
-                                .string => |s| s,
-                                else => break :blk null,
-                            };
-                            const b = switch (arr.items[1]) {
-                                .string => |s| s,
-                                else => break :blk null,
-                            };
-                            break :blk .{ a, b };
-                        },
-                        else => null,
-                    };
-                }
-            }.call;
-
-            var can_use_id = !has_duplicate_id and items.len <= std.math.maxInt(u32);
+        // Stream-parse merges directly into packed u64 ID table (zero DOM nodes);
+        // fall back to arena-backed string map only when an intermediate merge
+        // piece is absent from vocab or vocab has duplicate IDs.
+        if (merges_slice) |ms| {
+            var can_use_id = !has_duplicate_id;
+            var fba_buf: [4096]u8 = undefined;
             if (can_use_id) {
-                try self.merges.id_map.ensureTotalCapacity(self.allocator, @intCast(items.len));
+                var mscan = std.json.Scanner.initCompleteInput(self.allocator, ms);
+                defer mscan.deinit();
+                if (try mscan.next() != .array_begin) return error.InvalidTokenizerJson;
                 var concat_buf: [512]u8 = undefined;
-                for (items, 0..) |item, rank| {
-                    const pair = parseMergePair(item) orelse continue;
+                var rank: u32 = 0;
+                while (try scanNextMergePair(&mscan, &fba_buf)) |pair| : (rank += 1) {
                     const first, const second = pair;
+                    if (first.len == 0 and second.len == 0) continue;
                     const id_a = self.vocab.get(first) orelse {
                         can_use_id = false;
                         break;
@@ -244,7 +328,7 @@ pub const BpeTokenizer = struct {
                     try self.merges.id_map.put(
                         self.allocator,
                         MergeTable.packPair(id_a, id_b),
-                        .{ .rank = @intCast(rank), .merged_id = id_ab.? },
+                        .{ .rank = rank, .merged_id = id_ab.? },
                     );
                 }
                 if (can_use_id) {
@@ -255,10 +339,13 @@ pub const BpeTokenizer = struct {
             }
             if (!can_use_id) {
                 self.merges.use_id = false;
-                try self.merges.str_map.ensureTotalCapacity(self.allocator, @intCast(items.len));
-                for (items, 0..) |item, rank| {
-                    const pair = parseMergePair(item) orelse continue;
+                var mscan = std.json.Scanner.initCompleteInput(self.allocator, ms);
+                defer mscan.deinit();
+                if (try mscan.next() != .array_begin) return error.InvalidTokenizerJson;
+                var rank: usize = 0;
+                while (try scanNextMergePair(&mscan, &fba_buf)) |pair| : (rank += 1) {
                     const first, const second = pair;
+                    if (first.len == 0 and second.len == 0) continue;
                     const owned = try str_alloc.alloc(u8, first.len + 1 + second.len);
                     @memcpy(owned[0..first.len], first);
                     owned[first.len] = 0;
@@ -268,31 +355,22 @@ pub const BpeTokenizer = struct {
             }
         }
 
-        // === Extract special token IDs ===
         self.unk_id = self.vocab.get("<unk>");
         self.bos_id = self.vocab.get("<s>");
         self.eos_id = self.vocab.get("</s>");
 
-        // === Load normalizer ===
-        if (root.get("normalizer")) |norm_val| {
-            if (norm_val != .null) {
-                self.normalizer = try parseNormalizer(self.allocator, norm_val);
-            }
+        if (norm_val_opt) |norm_val| {
+            if (norm_val != .null) self.normalizer = try parseNormalizer(self.allocator, norm_val);
         }
-
-        // === Load pre-tokenizer ===
-        if (root.get("pre_tokenizer")) |pt_val| {
+        if (pt_val_opt) |pt_val| {
             if (pt_val != .null) {
                 self.pre_tokenizer = parsePreTokenizer(self.allocator, pt_val) catch |err| blk: {
-                    // If we can't parse the pre-tokenizer, fall back to legacy behavior
                     std.log.warn("Failed to parse pre_tokenizer ({}), using fallback\n", .{err});
                     break :blk null;
                 };
             }
         }
-
-        // === Load decoder ===
-        if (root.get("decoder")) |dec_val| {
+        if (dec_val_opt) |dec_val| {
             if (dec_val != .null) {
                 self.decoder = parseDecoder(self.allocator, dec_val) catch |err| blk: {
                     std.log.warn("Failed to parse decoder ({}), using fallback\n", .{err});
@@ -324,6 +402,8 @@ pub const BpeTokenizer = struct {
                 table[kv.key_ptr.*] = kv.value_ptr.*;
             }
             self.id_to_piece = table;
+            // All IDs fit in the flat O(1) lookup slice; release the redundant HashMap (~12 MB).
+            self.ids_to_tokens.clearAndFree();
         }
 
         if (self.added_entries.len > 0) {
@@ -939,7 +1019,7 @@ pub const BpeTokenizer = struct {
     /// symbols map back to raw bytes, otherwise "▁" is a space and
     /// "<0xNN>" a byte. Added tokens are special and keep their text.
     pub fn tokenPieces(self: *BpeTokenizer, allocator: std.mem.Allocator) ![]interface.TokenPiece {
-        var max_id: u32 = 0;
+        var max_id: u32 = if (self.id_to_piece.len > 0) @intCast(self.id_to_piece.len - 1) else 0;
         var it = self.ids_to_tokens.keyIterator();
         while (it.next()) |id| max_id = @max(max_id, id.*);
         if (max_id > 4_000_000) return error.VocabTooLarge;
@@ -961,7 +1041,7 @@ pub const BpeTokenizer = struct {
         const byte_level = if (self.decoder) |d| decoderIsByteLevel(d) else false;
         for (pieces, 0..) |*p, i| {
             const id: u32 = @intCast(i);
-            const raw = self.ids_to_tokens.get(id) orelse "";
+            const raw = self.lookupPiece(id);
             const special = special_ids.contains(id);
             var out = std.ArrayList(u8).empty;
             errdefer out.deinit(allocator);

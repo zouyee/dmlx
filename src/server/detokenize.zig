@@ -37,9 +37,7 @@ pub const DetokenizeResult = struct {
 };
 
 fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, message: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
-        \\{{"error":{{"message":"{s}","type":"invalid_request_error","code":"{s}"}}}}
-    , .{ message, code });
+    return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", code, message);
 }
 
 /// Parse {"tokens":[...]}, validating every element. Returns owned []u32.

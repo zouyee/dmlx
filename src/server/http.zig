@@ -94,38 +94,30 @@ fn handleRequest(
     var dyn_buf = DynamicBuffer.init(16 * 1024 * 1024);
     defer dyn_buf.deinit(allocator);
 
-    var read_buf: [4096]u8 = undefined;
+    var read_buf: [65536]u8 = undefined;
 
-    // Read the complete HTTP request (headers + body).
-    //
-    // Design note: We use std.posix.read on an O_NONBLOCK socket instead of
-    // std.Io.net.Stream.reader. The Zig 0.16.0 Threaded backend's netReadPosix
-    // treats EAGAIN as a bug (errnoBug), which makes std.Io.Reader unreliable
-    // on non-blocking sockets. On blocking sockets, readSliceShort attempts to
-    // fill the entire buffer, causing the worker thread to block indefinitely
-    // when the client has sent all data but keeps the connection open.
-    //
-    // Reference: omlx (Python/FastAPI) and SwiftLM (Swift/Hummingbird) both
-    // delegate HTTP request parsing to mature frameworks (Starlette/Hummingbird)
-    // rather than handling raw socket reads themselves. In Zig 0.16.0, where
-    // a production-grade HTTP framework is not yet available, std.posix.read
-    // + O_NONBLOCK + explicit timeout is the most robust approach.
+    // Non-blocking std.posix.read + explicit poll timeout avoids Zig 0.16
+    // Threaded netReadPosix treating EAGAIN as an error while preventing
+    // indefinite blocking on keep-alive connections.
     var expected_total: ?usize = null;
     var header_end_cached: ?usize = null;
     var timed_out = false;
     const max_request_bytes: usize = 16 * 1024 * 1024;
     const t_http_enter = std.c.mach_absolute_time();
-    const read_start = std.Io.Timestamp.now(io, .awake);
-    const read_timeout_ns: i96 = 5_000_000_000; // 5 seconds total read timeout
+    var read_start: ?std.Io.Timestamp = null;
+    const read_timeout_ns: i96 = 5_000_000_000;
     while (true) {
         const bytes_read = std.posix.read(connection.socket.handle, &read_buf) catch |err| {
             if (err == error.WouldBlock) {
-                // If we already know how many bytes to expect, check if we're done.
                 if (expected_total) |et| {
                     if (dyn_buf.len() >= et) break;
                 }
-                // Check total read timeout.
-                const elapsed = std.Io.Timestamp.durationTo(read_start, std.Io.Timestamp.now(io, .awake)).toNanoseconds();
+                const now = std.Io.Timestamp.now(io, .awake);
+                const start_ts = read_start orelse blk_rs: {
+                    read_start = now;
+                    break :blk_rs now;
+                };
+                const elapsed = std.Io.Timestamp.durationTo(start_ts, now).toNanoseconds();
                 if (elapsed >= read_timeout_ns) {
                     std.log.warn("[HTTP] Read timeout after {d}ms, received {d} bytes", .{
                         @divTrunc(elapsed, 1_000_000),
@@ -169,6 +161,7 @@ fn handleRequest(
                     }
                     expected_total = total;
                     if (dyn_buf.len() >= total) break;
+                    try dyn_buf.ensureUnusedCapacity(allocator, total - dyn_buf.len());
                 } else {
                     if (findHeaderValue(dyn_buf.items()[0..header_end], "transfer-encoding")) |te_str| {
                         if (std.ascii.indexOfIgnoreCase(te_str, "chunked") != null) {
@@ -242,12 +235,6 @@ fn handleRequest(
             defer parsed.deinit();
 
             if (try openai_mod.validateChatRequest(allocator, parsed.value)) |err_body| {
-                defer allocator.free(err_body);
-                status_code = 400;
-                try writeJsonResponse(connection, io, 400, err_body);
-                return;
-            }
-            if (try openai_mod.contextLimitRejection(allocator, state, parsed.value, server_config)) |err_body| {
                 defer allocator.free(err_body);
                 status_code = 400;
                 try writeJsonResponse(connection, io, 400, err_body);
