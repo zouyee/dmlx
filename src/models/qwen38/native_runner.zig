@@ -21,6 +21,7 @@ const native_spec = @import("../common/native_speculative.zig");
 const nw = @import("../common/native_weights.zig");
 const parallel_load = @import("../common/parallel_load.zig");
 const kv_slab = @import("../common/kv_slab.zig");
+const state_slab = @import("../common/state_slab.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const draft_tree = @import("../common/draft_tree.zig");
@@ -95,22 +96,40 @@ const NativeLayerWeights = struct {
     }
 };
 
-const NativeGdnState = struct {
-    conv_state: Buf = .{}, // [3, 10240] f32
-    ssm_state: Buf = .{}, // [48, 128, 128] bf16 (FP32 recurrence in registers)
+const GdnConvSlab = state_slab.FixedStateSlab(MAX_GDN);
+const GdnSsmSlab = state_slab.FixedStateSlab(MAX_GDN);
 
-    fn deinit(self: *NativeGdnState, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.conv_state);
-        rt.freeBuf(&self.ssm_state);
+const GdnSlabPair = struct {
+    conv: GdnConvSlab = .{},
+    ssm: GdnSsmSlab = .{},
+
+    fn init(rt: *MetalRuntime) !GdnSlabPair {
+        var pair: GdnSlabPair = .{};
+        pair.conv = try GdnConvSlab.initUniform(rt, MAX_GDN, 3 * 10240 * 4, false);
+        errdefer pair.conv.deinit(rt);
+        pair.ssm = try GdnSsmSlab.initUniform(rt, MAX_GDN, 48 * 128 * 128 * 2, false);
+        return pair;
     }
 
-    fn toView(self: *NativeGdnState) q38_nv.Qwen38GdnStateView {
-        return .{
-            .conv_state_ptr = self.conv_state.ptr(),
-            .conv_nbytes = self.conv_state.nbytes(),
-            .ssm_state_ptr = self.ssm_state.ptr(),
-            .ssm_nbytes = self.ssm_state.nbytes(),
-        };
+    fn deinit(self: *GdnSlabPair, rt: *MetalRuntime) void {
+        self.ssm.deinit(rt);
+        self.conv.deinit(rt);
+    }
+
+    fn zeroHost(self: *GdnSlabPair) void {
+        self.conv.zeroHost();
+        self.ssm.zeroHost();
+    }
+
+    fn fillViews(self: *GdnSlabPair, out: *[MAX_GDN]q38_nv.Qwen38GdnStateView) void {
+        for (0..MAX_GDN) |gi| {
+            out[gi] = .{
+                .conv_state_ptr = self.conv.ptrAt(gi),
+                .conv_nbytes = self.conv.nbytesAt(gi),
+                .ssm_state_ptr = self.ssm.ptrAt(gi),
+                .ssm_nbytes = self.ssm.nbytesAt(gi),
+            };
+        }
     }
 };
 
@@ -159,8 +178,8 @@ const NativeAttnState = struct {
 
 const PrefixSnap = struct {
     tokens: []u32 = &.{},
-    gdn_conv: [MAX_GDN][]u8 = .{&.{}} ** MAX_GDN,
-    gdn_ssm: [MAX_GDN][]u8 = .{&.{}} ** MAX_GDN,
+    gdn_conv_slab: []u8 = &.{},
+    gdn_ssm_slab: []u8 = &.{},
     attn_k: [MAX_ATTN][]u8 = .{&.{}} ** MAX_ATTN,
     attn_v: [MAX_ATTN][]u8 = .{&.{}} ** MAX_ATTN,
     df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
@@ -174,9 +193,7 @@ const PrefixSnap = struct {
     }
 
     pub fn byteSize(self: *const PrefixSnap) usize {
-        var total: usize = self.tokens.len * @sizeOf(u32);
-        for (self.gdn_conv) |b| total += b.len;
-        for (self.gdn_ssm) |b| total += b.len;
+        var total: usize = self.tokens.len * @sizeOf(u32) + self.gdn_conv_slab.len + self.gdn_ssm_slab.len;
         for (self.attn_k) |b| total += b.len;
         for (self.attn_v) |b| total += b.len;
         if (self.df2_ring) |*r| total += r.byteSize();
@@ -185,8 +202,8 @@ const PrefixSnap = struct {
 
     pub fn deinit(self: *PrefixSnap, alloc: std.mem.Allocator) void {
         if (self.tokens.len > 0) alloc.free(self.tokens);
-        for (&self.gdn_conv) |*b| if (b.len > 0) alloc.free(b.*);
-        for (&self.gdn_ssm) |*b| if (b.len > 0) alloc.free(b.*);
+        if (self.gdn_conv_slab.len > 0) alloc.free(self.gdn_conv_slab);
+        if (self.gdn_ssm_slab.len > 0) alloc.free(self.gdn_ssm_slab);
         for (&self.attn_k) |*b| if (b.len > 0) alloc.free(b.*);
         for (&self.attn_v) |*b| if (b.len > 0) alloc.free(b.*);
         if (self.df2_ring) |*r| r.deinit(alloc);
@@ -241,7 +258,7 @@ pub const Qwen38NativeRunner = struct {
     gdn_q_norm_const: Buf,
     gdn_k_norm_const: Buf,
     layers: [MAX_LAYERS]NativeLayerWeights,
-    gdn_states: [MAX_GDN]NativeGdnState,
+    gdn_slabs: GdnSlabPair,
     attn_states: [MAX_ATTN]NativeAttnState,
     eng: *q38_nv.Qwen38NativeEngine,
     prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
@@ -260,7 +277,7 @@ pub const Qwen38NativeRunner = struct {
     extra_slot: ?*ExtraSlot = null,
 
     const ExtraSlot = struct {
-        gdn_states: [MAX_GDN]NativeGdnState = .{NativeGdnState{}} ** MAX_GDN,
+        gdn_slabs: GdnSlabPair = .{},
         attn_states: [MAX_ATTN]NativeAttnState = .{NativeAttnState{}} ** MAX_ATTN,
         spec: native_spec.NativeSpecPlanner,
 
@@ -270,25 +287,19 @@ pub const Qwen38NativeRunner = struct {
                 .spec = native_spec.NativeSpecPlanner.init(allocator, max_draft),
             };
             errdefer es.deinit(allocator, rt);
-            for (&es.gdn_states) |*s| {
-                s.conv_state = try rt.allocBuf(3 * 10240 * 4, false);
-                s.ssm_state = try rt.allocBuf(48 * 128 * 128 * 2, false);
-            }
+            es.gdn_slabs = try GdnSlabPair.init(rt);
             return es;
         }
 
         fn deinit(self: *ExtraSlot, allocator: std.mem.Allocator, rt: *MetalRuntime) void {
             self.spec.deinit();
             for (&self.attn_states) |*s| s.deinit(rt);
-            for (&self.gdn_states) |*s| s.deinit(rt);
+            self.gdn_slabs.deinit(rt);
             allocator.destroy(self);
         }
 
         fn clear(self: *ExtraSlot) void {
-            for (&self.gdn_states) |*s| {
-                if (s.conv_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.conv_state.nbytes()], 0);
-                if (s.ssm_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.ssm_state.nbytes()], 0);
-            }
+            self.gdn_slabs.zeroHost();
             for (&self.attn_states) |*s| {
                 s.offset = 0;
                 s.state_epoch +%= 1;
@@ -413,13 +424,9 @@ pub const Qwen38NativeRunner = struct {
             try parallel_load.parallelFor(MAX_LAYERS, 8, &wctx, WorkerCtx.loadOne);
         }
 
-        // Allocate 48 GDN states and 16 FullAttn states
-        var gdn_states: [MAX_GDN]NativeGdnState = @splat(.{});
-        errdefer for (&gdn_states) |*s| s.deinit(&rt);
-        for (0..MAX_GDN) |gi| {
-            gdn_states[gi].conv_state = try rt.allocBuf(3 * 10240 * 4, false);
-            gdn_states[gi].ssm_state = try rt.allocBuf(48 * 128 * 128 * 2, false);
-        }
+        // Allocate contiguous GDN conv/SSM slabs (2 buffers instead of 96) and 16 FullAttn states.
+        var gdn_slabs = try GdnSlabPair.init(&rt);
+        errdefer gdn_slabs.deinit(&rt);
 
         var attn_states: [MAX_ATTN]NativeAttnState = @splat(.{});
         errdefer for (&attn_states) |*s| s.deinit(&rt);
@@ -494,7 +501,7 @@ pub const Qwen38NativeRunner = struct {
             .gdn_q_norm_const = gdn_q_norm_const,
             .gdn_k_norm_const = gdn_k_norm_const,
             .layers = layers,
-            .gdn_states = gdn_states,
+            .gdn_slabs = gdn_slabs,
             .attn_states = attn_states,
             .eng = eng,
             .prefix_slots = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault(),
@@ -520,7 +527,7 @@ pub const Qwen38NativeRunner = struct {
         self.prefix_slots.deinit(self.allocator);
         q38_nv.qwen38_native_destroy(self.eng);
         for (&self.attn_states) |*s| s.deinit(&self.rt);
-        for (&self.gdn_states) |*s| s.deinit(&self.rt);
+        self.gdn_slabs.deinit(&self.rt);
         for (&self.layers) |*l| l.deinit(&self.rt);
         self.rt.freeBuf(&self.gdn_k_norm_const);
         self.rt.freeBuf(&self.gdn_q_norm_const);
@@ -533,10 +540,7 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn clearStates(self: *Qwen38NativeRunner) !void {
-        for (&self.gdn_states) |*s| {
-            if (s.conv_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.conv_state.nbytes()], 0);
-            if (s.ssm_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.ssm_state.nbytes()], 0);
-        }
+        self.gdn_slabs.zeroHost();
         for (&self.attn_states) |*s| {
             s.offset = 0;
             s.state_epoch +%= 1;
@@ -685,7 +689,7 @@ pub const Qwen38NativeRunner = struct {
     fn runGpuPrefillSubchunk(
         self: *Qwen38NativeRunner,
         slot: usize,
-        gdn_states: *[MAX_GDN]NativeGdnState,
+        gdn_slabs: *GdnSlabPair,
         attn_states: *[MAX_ATTN]NativeAttnState,
         chunk: []const u32,
         chunk_off: usize,
@@ -695,7 +699,7 @@ pub const Qwen38NativeRunner = struct {
     ) !?[*]const u16 {
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-        for (0..MAX_GDN) |gi| gdn_views[gi] = gdn_states[gi].toView();
+        gdn_slabs.fillViews(&gdn_views);
         for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toView();
         const pinp: q38_nv.Qwen38PrefillInputs = .{
             .token_ids = chunk.ptr,
@@ -808,7 +812,7 @@ pub const Qwen38NativeRunner = struct {
             self.last_cached_tokens[0] = 0;
             if (total_vis_rows == 0) {
                 if (self.findBestPrefix(tokens, out_logits_f32 == null)) |snap| {
-                    try self.restorePrefixSnapshotSlot(0, &self.gdn_states, &self.attn_states, snap);
+                    try self.restorePrefixSnapshotSlot(0, &self.gdn_slabs, &self.attn_states, snap);
                     self.last_cached_tokens[0] = snap.tokens.len;
                     if (snap.tokens.len == tokens.len and snap.has_next_tok and out_logits_f32 == null) {
                         std.log.info("[qwen38_native] prefix cache exact hit: reused {d}/{d} tokens", .{
@@ -843,7 +847,7 @@ pub const Qwen38NativeRunner = struct {
 
         // Fast single-token greedy decode via qwen38_native_verify_tree(L=1, compute_argmax=1) + commit_tree.
         if (run_tokens.len == 1 and out_logits_f32 == null and total_vis_rows == 0) {
-            for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
+            self.gdn_slabs.fillViews(&gdn_views);
             for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
             const pos: i32 = self.attn_states[0].offset + self.rope_delta;
             const parents = [_]i32{-1};
@@ -923,7 +927,7 @@ pub const Qwen38NativeRunner = struct {
                 }
             }
             const avail_vis = if (vis_off < total_vis_rows) @min(chunk_vis, total_vis_rows - vis_off) else 0;
-            for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
+            self.gdn_slabs.fillViews(&gdn_views);
             for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
 
             const pinp: q38_nv.Qwen38PrefillInputs = .{
@@ -959,7 +963,7 @@ pub const Qwen38NativeRunner = struct {
                         const sub_taps = (self.df2 != null) and (pos_off + sub_off + sub_len > tail_window_start);
                         if (try self.runGpuPrefillSubchunk(
                             0,
-                            &self.gdn_states,
+                            &self.gdn_slabs,
                             &self.attn_states,
                             chunk[sub_off .. sub_off + sub_len],
                             pos_off + sub_off,
@@ -1050,7 +1054,7 @@ pub const Qwen38NativeRunner = struct {
         if (out_tokens.len == 0) return 0;
         self.flushPendingPrefixSave();
 
-        const gdn_states = if (slot == 0) &self.gdn_states else &(try self.ensureExtraSlot()).gdn_states;
+        const gdn_slabs = if (slot == 0) &self.gdn_slabs else &(try self.ensureExtraSlot()).gdn_slabs;
         const attn_states = if (slot == 0) &self.attn_states else &(try self.ensureExtraSlot()).attn_states;
         const spec_ptr = if (slot == 0) &self.spec else &(try self.ensureExtraSlot()).spec;
         const base_pos: i32 = attn_states[0].offset + (if (slot == 0) self.rope_delta else 0);
@@ -1123,7 +1127,7 @@ pub const Qwen38NativeRunner = struct {
         try self.ensureAttnCapsSynced(attn_states, @intCast(L));
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-        for (0..MAX_GDN) |gi| gdn_views[gi] = gdn_states[gi].toView();
+        gdn_slabs.fillViews(&gdn_views);
         for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toView();
 
         var row_rp: [16]q38_nv.DmlxRowSampleParams = undefined;
@@ -1227,7 +1231,7 @@ pub const Qwen38NativeRunner = struct {
 
         var run_tokens = tokens;
         if (self.findBestPrefix(tokens, true)) |snap| {
-            try self.restorePrefixSnapshotSlot(1, &es.gdn_states, &es.attn_states, snap);
+            try self.restorePrefixSnapshotSlot(1, &es.gdn_slabs, &es.attn_states, snap);
             self.last_cached_tokens[1] = snap.tokens.len;
             if (snap.tokens.len == tokens.len and snap.has_next_tok) {
                 std.log.info("[qwen38_native] slot 1 prefix cache exact hit: reused {d}/{d} tokens", .{
@@ -1257,7 +1261,7 @@ pub const Qwen38NativeRunner = struct {
             try self.ensureAttnCapsSynced(&es.attn_states, @intCast(chunk_len));
             if (try self.runGpuPrefillSubchunk(
                 1,
-                &es.gdn_states,
+                &es.gdn_slabs,
                 &es.attn_states,
                 run_tokens[pos_off .. pos_off + chunk_len],
                 pos_off,
@@ -1404,10 +1408,8 @@ pub const Qwen38NativeRunner = struct {
         var attn_a: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
         var gdn_b: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_b: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-        for (0..MAX_GDN) |gi| {
-            gdn_a[gi] = self.gdn_states[gi].toView();
-            gdn_b[gi] = es.gdn_states[gi].toView();
-        }
+        self.gdn_slabs.fillViews(&gdn_a);
+        es.gdn_slabs.fillViews(&gdn_b);
         for (0..MAX_ATTN) |ai| {
             attn_a[ai] = self.attn_states[ai].toView();
             attn_b[ai] = es.attn_states[ai].toView();
@@ -1555,14 +1557,8 @@ pub const Qwen38NativeRunner = struct {
         };
         errdefer snap.deinit(self.allocator);
         snap.tokens = try self.allocator.dupe(u32, toks);
-        for (0..MAX_GDN) |gi| {
-            const cb = self.gdn_states[gi].conv_state.nbytes();
-            snap.gdn_conv[gi] = try self.allocator.alloc(u8, cb);
-            @memcpy(snap.gdn_conv[gi], @as([*]const u8, @ptrCast(self.gdn_states[gi].conv_state.constPtr().?))[0..cb]);
-            const sb = self.gdn_states[gi].ssm_state.nbytes();
-            snap.gdn_ssm[gi] = try self.allocator.alloc(u8, sb);
-            @memcpy(snap.gdn_ssm[gi], @as([*]const u8, @ptrCast(self.gdn_states[gi].ssm_state.constPtr().?))[0..sb]);
-        }
+        snap.gdn_conv_slab = try self.gdn_slabs.conv.copyToHost(self.allocator);
+        snap.gdn_ssm_slab = try self.gdn_slabs.ssm.copyToHost(self.allocator);
         const off_u: usize = @intCast(off);
         const head_used = off_u * 256 * 2;
         for (0..MAX_ATTN) |ai| {
@@ -1586,16 +1582,14 @@ pub const Qwen38NativeRunner = struct {
     fn restorePrefixSnapshotSlot(
         self: *Qwen38NativeRunner,
         slot: usize,
-        gdn_states: *[MAX_GDN]NativeGdnState,
+        gdn_slabs: *GdnSlabPair,
         attn_states: *[MAX_ATTN]NativeAttnState,
         snap: *const PrefixSnap,
     ) !void {
         q38_nv.qwen38_native_sync(self.eng);
         for (attn_states) |*s| try s.ensureCap(&self.rt, snap.offset);
-        for (0..MAX_GDN) |gi| {
-            @memcpy(@as([*]u8, @ptrCast(gdn_states[gi].conv_state.ptr().?))[0..snap.gdn_conv[gi].len], snap.gdn_conv[gi]);
-            @memcpy(@as([*]u8, @ptrCast(gdn_states[gi].ssm_state.ptr().?))[0..snap.gdn_ssm[gi].len], snap.gdn_ssm[gi]);
-        }
+        try gdn_slabs.conv.restoreFromHost(snap.gdn_conv_slab);
+        try gdn_slabs.ssm.restoreFromHost(snap.gdn_ssm_slab);
         const off_u: usize = @intCast(snap.offset);
         const head_used = off_u * 256 * 2;
         for (0..MAX_ATTN) |ai| {

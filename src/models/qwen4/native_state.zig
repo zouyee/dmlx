@@ -14,6 +14,7 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const kv_slab = @import("../common/kv_slab.zig");
+const state_slab = @import("../common/state_slab.zig");
 const loader_mod = @import("loader.zig");
 const ple_mod = @import("ple.zig");
 
@@ -21,22 +22,31 @@ const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
 const Qwen4Config = loader_mod.Qwen4Config;
 
+pub const MAX_GDN_LAYERS: usize = 32;
+pub const ConvSlab = state_slab.FixedStateSlab(MAX_GDN_LAYERS + 1);
+pub const SsmSlab = state_slab.FixedStateSlab(MAX_GDN_LAYERS);
+
+/// Non-owning slice view into a contiguous `FixedStateSlab` Metal buffer.
+pub const SlabSliceView = struct {
+    raw_ptr: ?*anyopaque = null,
+    len: usize = 0,
+
+    pub fn ptr(self: *const SlabSliceView) ?*anyopaque {
+        return self.raw_ptr;
+    }
+
+    pub fn constPtr(self: *const SlabSliceView) ?*const anyopaque {
+        return self.raw_ptr;
+    }
+
+    pub fn nbytes(self: *const SlabSliceView) usize {
+        return self.len;
+    }
+};
+
 pub const NativeGdnState = struct {
-    conv_state: Buf = .{}, // [1, 3, 8192] bf16
-    ssm_state: Buf = .{}, // [1, 32, 128, 128] bf16 (FP32 recurrence in registers)
-
-    pub fn init(rt: *MetalRuntime, qkv_dim: usize, hv: usize, dv: usize, dk: usize) !NativeGdnState {
-        var conv = try rt.allocBuf(3 * qkv_dim * 2, true);
-        errdefer rt.freeBuf(&conv);
-        var ssm = try rt.allocBuf(hv * dv * dk * @sizeOf(u16), true);
-        errdefer rt.freeBuf(&ssm);
-        return .{ .conv_state = conv, .ssm_state = ssm };
-    }
-
-    pub fn deinit(self: *NativeGdnState, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.conv_state);
-        rt.freeBuf(&self.ssm_state);
-    }
+    conv_state: SlabSliceView = .{}, // [1, 3, 8192] bf16 (view into Qwen4NativeStates.conv_slab)
+    ssm_state: SlabSliceView = .{}, // [1, 32, 128, 128] bf16 (view into Qwen4NativeStates.ssm_slab)
 
     pub fn toView(self: *const NativeGdnState) qwen4_nv.Qwen4GdnStateView {
         return .{
@@ -122,25 +132,15 @@ pub const NativeFullAttnState = struct {
 };
 
 pub const NativePleState = struct {
-    conv_state: Buf = .{}, // [1, 9, 8192] bf16
+    conv_state: SlabSliceView = .{}, // [1, 9, 8192] bf16 (trailing entry in Qwen4NativeStates.conv_slab)
     history: ple_mod.PleHistory,
-
-    pub fn init(rt: *MetalRuntime, hyper_width: usize, eos_token_id: u32) !NativePleState {
-        const conv = try rt.allocBuf(9 * hyper_width * 2, true);
-        return .{
-            .conv_state = conv,
-            .history = ple_mod.PleHistory.init(eos_token_id),
-        };
-    }
-
-    pub fn deinit(self: *NativePleState, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.conv_state);
-    }
 };
 
 pub const Qwen4NativeStates = struct {
     allocator: std.mem.Allocator,
     rt: *MetalRuntime,
+    conv_slab: ConvSlab,
+    ssm_slab: SsmSlab,
     ple: NativePleState,
     gdn: []NativeGdnState,
     full: []NativeFullAttnState,
@@ -153,24 +153,34 @@ pub const Qwen4NativeStates = struct {
         for (0..n_layers) |li| {
             if (cfg.isFullAttention(@intCast(li))) n_full += 1 else n_gdn += 1;
         }
+        if (n_gdn > MAX_GDN_LAYERS) return error.StateSlabOverflow;
 
         const qkv_dim: usize = @intCast(cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim);
         const hv: usize = @intCast(cfg.linear_num_value_heads);
         const dv: usize = @intCast(cfg.linear_value_head_dim);
         const dk: usize = @intCast(cfg.linear_key_head_dim);
 
-        var ple = try NativePleState.init(rt, @intCast(cfg.hyperWidth()), cfg.ple_eos_token_id);
-        errdefer ple.deinit(rt);
+        var conv_sizes: [MAX_GDN_LAYERS + 1]usize = undefined;
+        for (0..n_gdn) |i| conv_sizes[i] = 3 * qkv_dim * 2;
+        conv_sizes[n_gdn] = 9 * @as(usize, @intCast(cfg.hyperWidth())) * 2;
+        var conv_slab = try ConvSlab.init(rt, conv_sizes[0 .. n_gdn + 1], true);
+        errdefer conv_slab.deinit(rt);
+
+        var ssm_slab = try SsmSlab.initUniform(rt, n_gdn, hv * dv * dk * @sizeOf(u16), true);
+        errdefer ssm_slab.deinit(rt);
+
+        const ple: NativePleState = .{
+            .conv_state = .{ .raw_ptr = conv_slab.ptrAt(n_gdn), .len = conv_slab.nbytesAt(n_gdn) },
+            .history = ple_mod.PleHistory.init(cfg.ple_eos_token_id),
+        };
 
         const gdn = try allocator.alloc(NativeGdnState, n_gdn);
-        var built_gdn: usize = 0;
-        errdefer {
-            for (gdn[0..built_gdn]) |*g| g.deinit(rt);
-            allocator.free(gdn);
-        }
+        errdefer allocator.free(gdn);
         for (0..n_gdn) |i| {
-            gdn[i] = try NativeGdnState.init(rt, qkv_dim, hv, dv, dk);
-            built_gdn += 1;
+            gdn[i] = .{
+                .conv_state = .{ .raw_ptr = conv_slab.ptrAt(i), .len = conv_slab.nbytesAt(i) },
+                .ssm_state = .{ .raw_ptr = ssm_slab.ptrAt(i), .len = ssm_slab.nbytesAt(i) },
+            };
         }
 
         const full = try allocator.alloc(NativeFullAttnState, n_full);
@@ -188,6 +198,8 @@ pub const Qwen4NativeStates = struct {
         var self = Qwen4NativeStates{
             .allocator = allocator,
             .rt = rt,
+            .conv_slab = conv_slab,
+            .ssm_slab = ssm_slab,
             .ple = ple,
             .gdn = gdn,
             .full = full,
@@ -202,25 +214,22 @@ pub const Qwen4NativeStates = struct {
         self.rt.waitPendingClears();
         for (self.full) |*f| f.deinit(self.rt);
         self.allocator.free(self.full);
-        for (self.gdn) |*g| g.deinit(self.rt);
         self.allocator.free(self.gdn);
-        self.ple.deinit(self.rt);
+        self.ssm_slab.deinit(self.rt);
+        self.conv_slab.deinit(self.rt);
     }
 
-    /// Resets PLE conv, all GDN states, and FullAttn offsets using a single batched async GPU blit clear.
+    /// Resets PLE conv, all GDN states, and FullAttn offsets via 2 contiguous async GPU blit clears.
     pub fn resetAsync(self: *Qwen4NativeStates) !void {
-        var clear_list: [64]rt_mod.c_api.DmlxBuf = undefined;
+        var clear_list: [2]rt_mod.c_api.DmlxBuf = undefined;
         var n: usize = 0;
-        clear_list[n] = self.ple.conv_state.raw;
-        n += 1;
-        for (self.gdn) |*g| {
-            if (n + 2 > clear_list.len) {
-                try self.rt.clearAsync(clear_list[0..n]);
-                n = 0;
-            }
-            clear_list[n] = g.conv_state.raw;
-            clear_list[n + 1] = g.ssm_state.raw;
-            n += 2;
+        if (self.conv_slab.total_bytes > 0) {
+            clear_list[n] = self.conv_slab.buf.raw;
+            n += 1;
+        }
+        if (self.ssm_slab.total_bytes > 0) {
+            clear_list[n] = self.ssm_slab.buf.raw;
+            n += 1;
         }
         if (n > 0) try self.rt.clearAsync(clear_list[0..n]);
         self.ple.history = ple_mod.PleHistory.init(self.eos_token_id);

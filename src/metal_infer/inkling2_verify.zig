@@ -328,12 +328,10 @@ const Ink2LayerBufs = struct {
 const Ink2VisitTape = struct {
     tk: ?*anyopaque = null,
     tv: ?*anyopaque = null,
-    conv_in: [4]?*anyopaque = .{null} ** 4,
 
     fn deinit(self: *Ink2VisitTape) void {
         shim.release(&self.tk);
         shim.release(&self.tv);
-        for (&self.conv_in) |*c| shim.release(c);
     }
 };
 
@@ -401,11 +399,11 @@ const Ink2EngineImpl = struct {
     p_moe_mxfp8_down: ?*anyopaque = null,
     p_moe_reduce_post_mlp_conv: ?*anyopaque = null,
     p_post_mlp_conv_res: ?*anyopaque = null,
-    p_commit_conv: ?*anyopaque = null,
+    p_commit_conv_batch: ?*anyopaque = null,
     p_commit_kv: ?*anyopaque = null,
     p_commit_kv_affine8_g64: ?*anyopaque = null,
     p_tree_accept_gpu: ?*anyopaque = null,
-    p_commit_conv_gpu: ?*anyopaque = null,
+    p_commit_conv_batch_gpu: ?*anyopaque = null,
     p_commit_kv_gpu: ?*anyopaque = null,
     p_commit_kv_affine8_g64_gpu: ?*anyopaque = null,
     p_argmax_part: ?*anyopaque = null,
@@ -543,6 +541,8 @@ const Ink2EngineImpl = struct {
     buf_sample_pv: ?*anyopaque = null,
     buf_sample_pi: ?*anyopaque = null,
     buf_dummy_rej: ?*anyopaque = null,
+    buf_tape_conv_in: ?*anyopaque = null,
+    buf_conv_commit_descs: ?*anyopaque = null,
 
     tape: [MAX_VISITS]Ink2VisitTape = .{Ink2VisitTape{}} ** MAX_VISITS,
     k_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
@@ -553,7 +553,7 @@ const Ink2EngineImpl = struct {
     kb_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
     vs_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
     vb_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
-    conv_wrap: [MAX_BATCH_SLOTS][MAX_VISITS][4]vc.CachedBufSlice = .{.{.{vc.CachedBufSlice{}} ** 4} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
+    conv_slab_wrap: [MAX_BATCH_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_BATCH_SLOTS,
 
     // Lazy prefill scratch
     pf_alloc: bool = false,
@@ -698,7 +698,7 @@ const Ink2EngineImpl = struct {
         for (&self.kb_wrap) |*row| for (row) |*c| c.deinit();
         for (&self.vs_wrap) |*row| for (row) |*c| c.deinit();
         for (&self.vb_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.conv_wrap) |*row| for (row) |*v| for (v) |*c| c.deinit();
+        for (&self.conv_slab_wrap) |*c| c.deinit();
         for (&self.tape) |*t| t.deinit();
 
         self.releasePfScratch();
@@ -973,14 +973,41 @@ fn encodeInk2AttnInputPrep(
     return .{ 0, 0, 0 };
 }
 
+fn ink2TapeConvElemOff(H: usize, visit: usize, s: usize) usize {
+    const per_visit = MAX_L * (2048 + 2 * H);
+    const sub: usize = switch (s) {
+        0 => 0,
+        1 => MAX_L * 1024,
+        2 => MAX_L * 2048,
+        else => MAX_L * (2048 + H),
+    };
+    return visit * per_visit + sub;
+}
+
+fn wrapSlotConvSlab(eng: *Ink2EngineImpl, slot: usize, visits: [*]const Ink2VisitStateView) vc.BufSlice {
+    const nv: usize = @intCast(eng.num_visits);
+    if (nv == 0) return .{};
+    const base_ptr = visits[0].conv_ptr[0] orelse return .{};
+    const last = &visits[nv - 1];
+    const last_ptr = last.conv_ptr[3] orelse return .{};
+    if (@intFromPtr(last_ptr) < @intFromPtr(base_ptr)) return .{};
+    const total_bytes = (@intFromPtr(last_ptr) - @intFromPtr(base_ptr)) + last.conv_nbytes[3];
+    return eng.conv_slab_wrap[slot].wrap(eng.dev.?, base_ptr, total_bytes);
+}
+
+fn slotConvSlice(eng: *Ink2EngineImpl, slot: usize, visits: [*]const Ink2VisitStateView, visit_idx: usize, s: usize) vc.BufSlice {
+    const slab = wrapSlotConvSlab(eng, slot, visits);
+    return vc.subSliceFromBase(slab, visits[0].conv_ptr[0], visits[visit_idx].conv_ptr[s]);
+}
+
 fn encodeInk2CopySlicePair(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
     eng: *Ink2EngineImpl,
     k_src: ?*anyopaque,
-    k_dst: ?*anyopaque,
+    k_dst: vc.BufOff,
     v_src: ?*anyopaque,
-    v_dst: ?*anyopaque,
+    v_dst: vc.BufOff,
     lb: *const Ink2LayerBufs,
     k_rows: i32,
     v_rows: i32,
@@ -997,8 +1024,8 @@ fn encodeInk2SconvPair(
     eng: *Ink2EngineImpl,
     local: bool,
     lb: *const Ink2LayerBufs,
-    conv_in0: ?*anyopaque,
-    conv_in1: ?*anyopaque,
+    conv_in0: vc.BufOff,
+    conv_in1: vc.BufOff,
     k_off_b: usize,
     v_off_b: usize,
     k_dyn_buf: ?*anyopaque,
@@ -1018,7 +1045,7 @@ fn encodeInk2SconvPair(
 ) void {
     const dims = [2]u32{ @intCast(lb.in_k), @intCast(lb.in_v) };
     const rstrides = [2]u32{ @intCast(k_rows), @intCast(v_rows) };
-    const cins = [2]?*anyopaque{ conv_in0, conv_in1 };
+    const cins = [2]vc.BufOff{ conv_in0, conv_in1 };
     const offs = [2]usize{ k_off_b, v_off_b };
     const dyns = [2]?*anyopaque{ k_dyn_buf, v_dyn_buf };
     const doffs = [2]usize{ k_dyn_off_b, v_dyn_off_b };
@@ -1028,11 +1055,11 @@ fn encodeInk2SconvPair(
     const outs = [2]?*anyopaque{ k_out, v_out };
     const ce = vc.CmdEncoder.init(enc, ec);
     for (0..2) |j| {
-        const st_arg = vc.bo(csts[j].buf orelse cins[j], if (csts[j].buf != null) csts[j].offset else 0);
+        const st_arg = vc.bo(csts[j].buf orelse cins[j].buf, if (csts[j].buf != null) csts[j].offset else 0);
         if (local) {
-            ce.runTg(eng.p_tree_sconv_static, .{ vc.bo(cins[j], offs[j]), st_arg, ws[j], cidx_buf, vc.bo(outs[j], offs[j]), [4]u32{ dims[j], 0, dims[j], hsts[j] } }, .{ (dims[j] + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
+            ce.runTg(eng.p_tree_sconv_static, .{ vc.bo(cins[j].buf, cins[j].off + offs[j]), st_arg, ws[j], cidx_buf, vc.bo(outs[j], offs[j]), [4]u32{ dims[j], 0, dims[j], hsts[j] } }, .{ (dims[j] + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
         } else {
-            ce.runTg(eng.p_tree_sconv_dynamic, .{ vc.bo(cins[j], offs[j]), vc.bo(dyns[j], doffs[j]), st_arg, ws[j], cidx_buf, vc.bo(outs[j], offs[j]), [5]u32{ dims[j], @intCast(eng.nkv), dims[j], rstrides[j], hsts[j] } }, .{ (dims[j] + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
+            ce.runTg(eng.p_tree_sconv_dynamic, .{ vc.bo(cins[j].buf, cins[j].off + offs[j]), vc.bo(dyns[j], doffs[j]), st_arg, ws[j], cidx_buf, vc.bo(outs[j], offs[j]), [5]u32{ dims[j], @intCast(eng.nkv), dims[j], rstrides[j], hsts[j] } }, .{ (dims[j] + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
         }
     }
 }
@@ -1062,7 +1089,7 @@ fn encodeInk2PostAttnConvRes(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
     eng: *Ink2EngineImpl,
-    conv_in2: ?*anyopaque,
+    conv_in2: vc.BufOff,
     cst2: vc.BufSlice,
     has_st2: u32,
     lb: *const Ink2LayerBufs,
@@ -1076,8 +1103,8 @@ fn encodeInk2PostAttnConvRes(
     const H: u32 = @intCast(eng.H);
     const h_off_bf16 = row_off * @as(usize, H) * 2;
     const h_off_f32 = row_off * @as(usize, H) * 4;
-    const st_arg = vc.bo(cst2.buf orelse conv_in2, if (cst2.buf != null) cst2.offset else 0);
-    vc.CmdEncoder.init(enc, ec).runTg(eng.p_post_attn_conv_res, .{ vc.bo(conv_in2, h_off_bf16), st_arg, lb.post_attn_conv_w_bf16, vc.bo(h_buf, h_off_bf16), cidx_buf, vc.bo(res_buf, h_off_f32), [3]u32{ H, if (new_block) 0 else 1, has_st2 } }, .{ (H + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
+    const st_arg = vc.bo(cst2.buf orelse conv_in2.buf, if (cst2.buf != null) cst2.offset else 0);
+    vc.CmdEncoder.init(enc, ec).runTg(eng.p_post_attn_conv_res, .{ vc.bo(conv_in2.buf, conv_in2.off + h_off_bf16), st_arg, lb.post_attn_conv_w_bf16, vc.bo(h_buf, h_off_bf16), cidx_buf, vc.bo(res_buf, h_off_f32), [3]u32{ H, if (new_block) 0 else 1, has_st2 } }, .{ (H + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
 }
 
 fn encodeInk2MlpInputPrep(
@@ -1109,7 +1136,7 @@ fn encodeInk2PostMlpConvRes(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
     eng: *Ink2EngineImpl,
-    conv_in3: ?*anyopaque,
+    conv_in3: vc.BufOff,
     cst3: vc.BufSlice,
     has_st3: u32,
     lb: *const Ink2LayerBufs,
@@ -1122,8 +1149,8 @@ fn encodeInk2PostMlpConvRes(
     const H: u32 = @intCast(eng.H);
     const h_off_bf16 = row_off * @as(usize, H) * 2;
     const h_off_f32 = row_off * @as(usize, H) * 4;
-    const st_arg = vc.bo(cst3.buf orelse conv_in3, if (cst3.buf != null) cst3.offset else 0);
-    vc.CmdEncoder.init(enc, ec).runTg(eng.p_post_mlp_conv_res, .{ vc.bo(conv_in3, h_off_bf16), st_arg, lb.post_mlp_conv_w_bf16, vc.bo(res_buf, h_off_f32), cidx_buf, vc.bo(h_buf, h_off_bf16), [2]u32{ H, has_st3 } }, .{ (H + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
+    const st_arg = vc.bo(cst3.buf orelse conv_in3.buf, if (cst3.buf != null) cst3.offset else 0);
+    vc.CmdEncoder.init(enc, ec).runTg(eng.p_post_mlp_conv_res, .{ vc.bo(conv_in3.buf, conv_in3.off + h_off_bf16), st_arg, lb.post_mlp_conv_w_bf16, vc.bo(res_buf, h_off_f32), cidx_buf, vc.bo(h_buf, h_off_bf16), [2]u32{ H, has_st3 } }, .{ (H + 255) / 256, sL, 1 }, .{ 256, 1, 1 });
 }
 
 fn encodeInk2FinalNorm(
@@ -1262,11 +1289,17 @@ fn encodeVisit(
         const tgs_q = @divTrunc(qrg_rows + bn - 1, bn);
         const tgs_k = @divTrunc(k_rows + bn - 1, bn);
         const tgs_v = @divTrunc(v_rows + bn - 1, bn);
-        vc.CmdEncoder.init(enc, ec).runTg(if (use_m16) eng.p_qmm_in_proj_k2304_m16 else eng.p_qmm_in_proj_k2304, .{ vc.bo(eng.buf_qkv_in, qkv_offs[0]), vc.bo(eng.buf_qkv_in, qkv_offs[1]), vc.bo(eng.buf_qkv_in, qkv_offs[2]), &lb.in_proj, eng.buf_qrg, if (local) tp.conv_in[0] else eng.buf_k_dyn_proj, if (local) tp.conv_in[1] else eng.buf_v_dyn_proj, [6]i32{ L, qrg_rows, k_rows, v_rows, tgs_q, tgs_k } }, .{ @intCast(tgs_q + tgs_k + tgs_v), if (use_m16) 1 else @intCast(@divTrunc(L + 7, 8)), 1 }, .{ 192, 1, 1 });
+        const cin0 = vc.bo(eng.buf_tape_conv_in, ink2TapeConvElemOff(@intCast(H), log_u, 0) * 2);
+        const cin1 = vc.bo(eng.buf_tape_conv_in, ink2TapeConvElemOff(@intCast(H), log_u, 1) * 2);
+        vc.CmdEncoder.init(enc, ec).runTg(if (use_m16) eng.p_qmm_in_proj_k2304_m16 else eng.p_qmm_in_proj_k2304, .{ vc.bo(eng.buf_qkv_in, qkv_offs[0]), vc.bo(eng.buf_qkv_in, qkv_offs[1]), vc.bo(eng.buf_qkv_in, qkv_offs[2]), &lb.in_proj, eng.buf_qrg, if (local) cin0 else vc.bo(eng.buf_k_dyn_proj, 0), if (local) cin1 else vc.bo(eng.buf_v_dyn_proj, 0), [6]i32{ L, qrg_rows, k_rows, v_rows, tgs_q, tgs_k } }, .{ @intCast(tgs_q + tgs_k + tgs_v), if (use_m16) 1 else @intCast(@divTrunc(L + 7, 8)), 1 }, .{ 192, 1, 1 });
     }
+    const cin0 = vc.bo(eng.buf_tape_conv_in, ink2TapeConvElemOff(@intCast(H), log_u, 0) * 2);
+    const cin1 = vc.bo(eng.buf_tape_conv_in, ink2TapeConvElemOff(@intCast(H), log_u, 1) * 2);
+    const cin2 = vc.bo(eng.buf_tape_conv_in, ink2TapeConvElemOff(@intCast(H), log_u, 2) * 2);
+    const cin3 = vc.bo(eng.buf_tape_conv_in, ink2TapeConvElemOff(@intCast(H), log_u, 3) * 2);
     maybeBarrier(enc, prof);
     if (!local) {
-        encodeInk2CopySlicePair(enc, ec, eng, eng.buf_k_dyn_proj, tp.conv_in[0], eng.buf_v_dyn_proj, tp.conv_in[1], lb, k_rows, v_rows, Lu);
+        encodeInk2CopySlicePair(enc, ec, eng, eng.buf_k_dyn_proj, cin0, eng.buf_v_dyn_proj, cin1, lb, k_rows, v_rows, Lu);
         maybeBarrier(enc, prof);
     }
 
@@ -1276,20 +1309,18 @@ fn encodeVisit(
         enc = enc_p.*.?;
     }
     for (0..n_slots) |slot| {
-        const vs = &slot_visits[slot][log_u];
-        const cw = &eng.conv_wrap[slot][log_u];
         const row_off: usize = @intCast(slot_row_off[slot]);
         const sL: u32 = @intCast(slot_L[slot]);
-        const cst0 = cw[0].wrap(dev, vs.conv_ptr[0], vs.conv_nbytes[0]);
-        const cst1 = cw[1].wrap(dev, vs.conv_ptr[1], vs.conv_nbytes[1]);
+        const cst0 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 0);
+        const cst1 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 1);
         encodeInk2SconvPair(
             enc,
             ec,
             eng,
             local,
             lb,
-            tp.conv_in[0],
-            tp.conv_in[1],
+            cin0,
+            cin1,
             row_off * @as(usize, @intCast(lb.in_k)) * 2,
             row_off * @as(usize, @intCast(lb.in_v)) * 2,
             eng.buf_k_dyn_proj,
@@ -1442,7 +1473,7 @@ fn encodeVisit(
         prof.ms_conv_sdpa += profSyncMs(eng.queue, cb_p, enc_p, ec);
         enc = enc_p.*.?;
     }
-    encodeQmmK3072(enc, ec, eng, eng.buf_attn_gated_h, 0, &lb.o_proj, tp.conv_in[2], 0, L, eng.H, eng.H);
+    encodeQmmK3072(enc, ec, eng, eng.buf_attn_gated_h, 0, &lb.o_proj, cin2.buf, cin2.off, L, eng.H, eng.H);
     maybeBarrier(enc, prof);
     if (prof.enabled) {
         prof.ms_o_proj += profSyncMs(eng.queue, cb_p, enc_p, ec);
@@ -1456,9 +1487,8 @@ fn encodeVisit(
         n_blocks.* += 1;
     }
     for (0..n_slots) |slot| {
-        const vs = &slot_visits[slot][log_u];
-        const cst2 = eng.conv_wrap[slot][log_u][2].wrap(dev, vs.conv_ptr[2], vs.conv_nbytes[2]);
-        encodeInk2PostAttnConvRes(enc, ec, eng, tp.conv_in[2], cst2, if (cst2.buf != null) 1 else 0, lb, eng.buf_h, eng.buf_conv_idx[slot], eng.buf_residual, @intCast(slot_row_off[slot]), new_block, @intCast(slot_L[slot]));
+        const cst2 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 2);
+        encodeInk2PostAttnConvRes(enc, ec, eng, cin2, cst2, if (cst2.buf != null) 1 else 0, lb, eng.buf_h, eng.buf_conv_idx[slot], eng.buf_residual, @intCast(slot_row_off[slot]), new_block, @intCast(slot_L[slot]));
     }
 
     // 9. MLP Depth Attention + optional MLP message gate + Post-attention LayerNorm
@@ -1515,20 +1545,18 @@ fn encodeVisit(
     if (fuseReduceEnabled() and eng.p_moe_reduce_post_mlp_conv != null) {
         const ce = vc.CmdEncoder.init(enc, ec);
         for (0..n_slots) |slot| {
-            const vs = &slot_visits[slot][log_u];
             const row_off: usize = @intCast(slot_row_off[slot]);
             const sL: u32 = @intCast(slot_L[slot]);
-            const cst3 = eng.conv_wrap[slot][log_u][3].wrap(dev, vs.conv_ptr[3], vs.conv_nbytes[3]);
-            ce.runTg(eng.p_moe_reduce_post_mlp_conv, .{ vc.bo(eng.buf_moe_pair_out, row_off * @as(usize, @intCast(eng.top_k)) * @as(usize, H) * 2), vc.bo(eng.buf_rw, row_off * @as(usize, @intCast(eng.top_k)) * 4), vc.bo(cst3.buf orelse tp.conv_in[3], if (cst3.buf != null) cst3.offset else 0), lb.post_mlp_conv_w_bf16, vc.bo(eng.buf_residual, row_off * @as(usize, H) * 4), eng.buf_conv_idx[slot], vc.bo(tp.conv_in[3], row_off * @as(usize, H) * 2), vc.bo(eng.buf_h, row_off * @as(usize, H) * 2), [4]u32{ H, @intCast(eng.top_k), sL, if (cst3.buf != null) 1 else 0 } }, .{ (H + 31) / 32, 1, 1 }, .{ 32, 1, 1 });
+            const cst3 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 3);
+            ce.runTg(eng.p_moe_reduce_post_mlp_conv, .{ vc.bo(eng.buf_moe_pair_out, row_off * @as(usize, @intCast(eng.top_k)) * @as(usize, H) * 2), vc.bo(eng.buf_rw, row_off * @as(usize, @intCast(eng.top_k)) * 4), vc.bo(cst3.buf orelse cin3.buf, if (cst3.buf != null) cst3.offset else 0), lb.post_mlp_conv_w_bf16, vc.bo(eng.buf_residual, row_off * @as(usize, H) * 4), eng.buf_conv_idx[slot], vc.bo(cin3.buf, cin3.off + row_off * @as(usize, H) * 2), vc.bo(eng.buf_h, row_off * @as(usize, H) * 2), [4]u32{ H, @intCast(eng.top_k), sL, if (cst3.buf != null) 1 else 0 } }, .{ (H + 31) / 32, 1, 1 }, .{ 32, 1, 1 });
         }
     } else {
         const h4 = H >> 2;
-        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_moe_reduce_vec4, .{ eng.buf_moe_pair_out, eng.buf_rw, tp.conv_in[3], [2]u32{ h4, @intCast(eng.top_k) } }, .{ (h4 + 255) / 256, Lu, 1 }, .{ 256, 1, 1 });
+        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_moe_reduce_vec4, .{ eng.buf_moe_pair_out, eng.buf_rw, cin3, [2]u32{ h4, @intCast(eng.top_k) } }, .{ (h4 + 255) / 256, Lu, 1 }, .{ 256, 1, 1 });
         maybeBarrier(enc, prof);
         for (0..n_slots) |slot| {
-            const vs = &slot_visits[slot][log_u];
-            const cst3 = eng.conv_wrap[slot][log_u][3].wrap(dev, vs.conv_ptr[3], vs.conv_nbytes[3]);
-            encodeInk2PostMlpConvRes(enc, ec, eng, tp.conv_in[3], cst3, if (cst3.buf != null) 1 else 0, lb, eng.buf_residual, eng.buf_conv_idx[slot], eng.buf_h, @intCast(slot_row_off[slot]), @intCast(slot_L[slot]));
+            const cst3 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 3);
+            encodeInk2PostMlpConvRes(enc, ec, eng, cin3, cst3, if (cst3.buf != null) 1 else 0, lb, eng.buf_residual, eng.buf_conv_idx[slot], eng.buf_h, @intCast(slot_row_off[slot]), @intCast(slot_L[slot]));
         }
     }
     maybeBarrier(enc, prof);
@@ -1602,8 +1630,27 @@ fn encodeInk2CommitVisitsBatch(
     comptime gpu_driven: bool,
 ) void {
     const dev = eng.dev.?;
-    const dims = [4]u32{ 1024, 1024, @intCast(eng.H), @intCast(eng.H) };
     const nv: usize = @intCast(eng.num_visits);
+    // Single 2D-grid dispatch per slot commits all 4*nv conv states from the contiguous tape slab.
+    var conv_ec: shim.EncoderCache = .{};
+    for (0..n_slots) |slot| {
+        const conv_slab = wrapSlotConvSlab(eng, slot, slot_visits[slot]);
+        vc.encodeCommitConvBatch(
+            enc,
+            &conv_ec,
+            if (gpu_driven) eng.p_commit_conv_batch_gpu else eng.p_commit_conv_batch,
+            conv_slab,
+            eng.buf_tape_conv_in,
+            vc.bo(eng.buf_path[slot], 0),
+            eng.buf_conv_commit_descs,
+            @intCast(eng.H),
+            @intCast(nv * 4),
+            @intCast(slot_row_off[slot]),
+            if (gpu_driven) null else slot_path_len.?[slot],
+            if (gpu_driven) eng.buf_acc_meta else null,
+        );
+    }
+
     var dispatches: [64]shim.Dispatch = undefined;
     var prm_buf: [64][5]u32 = undefined;
     var n_disp: usize = 0;
@@ -1616,35 +1663,6 @@ fn encodeInk2CommitVisitsBatch(
             const sL: u32 = @intCast(slot_L[slot]);
             const row_off: usize = @intCast(slot_row_off[slot]);
             const plen: u32 = if (gpu_driven) 0 else slot_path_len.?[slot];
-
-            for (0..4) |s| {
-                const cst = eng.conv_wrap[slot][v][s].wrap(dev, vs.conv_ptr[s], vs.conv_nbytes[s]);
-                if (cst.buf == null) continue;
-                if (n_disp == dispatches.len) {
-                    shim.dispatchBatch(enc, dispatches[0..n_disp]);
-                    n_disp = 0;
-                }
-                const cin_off = row_off * @as(usize, dims[s]) * 2;
-                var d = shim.Dispatch{
-                    .pso = if (gpu_driven) eng.p_commit_conv_gpu else eng.p_commit_conv,
-                    .grid = .{ (dims[s] + 255) / 256, 1, 1 },
-                    .tg = .{ 256, 1, 1 },
-                };
-                d.setBuf(0, cst.buf, cst.offset);
-                d.setBuf(1, tp.conv_in[s], cin_off);
-                d.setBuf(2, pbuf, 0);
-                if (gpu_driven) {
-                    prm_buf[n_disp][0] = dims[s];
-                    d.setBytesSlice(3, &prm_buf[n_disp], @sizeOf(u32));
-                    d.setBuf(4, eng.buf_acc_meta, 0);
-                } else {
-                    prm_buf[n_disp][0] = dims[s];
-                    prm_buf[n_disp][1] = plen;
-                    d.setBytesSlice(3, &prm_buf[n_disp], 2 * @sizeOf(u32));
-                }
-                dispatches[n_disp] = d;
-                n_disp += 1;
-            }
 
             const ck = eng.k_wrap[slot][v].wrap(dev, vs.k_slab_ptr, vs.slab_nbytes);
             const cv = eng.v_wrap[slot][v].wrap(dev, vs.v_slab_ptr, vs.slab_nbytes);
@@ -1770,7 +1788,7 @@ fn verifyTreeBatchImpl(
         want_gpu_ids and
         gpu_commit_cap_out > 0 and
         eng.p_tree_accept_gpu != null and
-        eng.p_commit_conv_gpu != null and
+        eng.p_commit_conv_batch_gpu != null and
         eng.p_commit_kv_gpu != null and
         eng.p_commit_kv_affine8_g64_gpu != null;
 
@@ -2179,7 +2197,7 @@ fn encodeVisitPf(
     }
     if (!local) {
         if (!use_ane_qrg) maybeBarrier(enc, prof);
-        encodeInk2CopySlicePair(enc, ec, eng, eng.pf_k_dyn_proj, eng.pf_conv_in[0], eng.pf_v_dyn_proj, eng.pf_conv_in[1], lb, k_rows, v_rows, Su);
+        encodeInk2CopySlicePair(enc, ec, eng, eng.pf_k_dyn_proj, vc.bo(eng.pf_conv_in[0], 0), eng.pf_v_dyn_proj, vc.bo(eng.pf_conv_in[1], 0), lb, k_rows, v_rows, Su);
         if (use_ane_qrg) maybeBarrier(enc, prof);
     }
 
@@ -2190,8 +2208,8 @@ fn encodeVisitPf(
     } else if (!use_ane_qrg) {
         mtl.dmlx_mtl_enc_barrier(enc);
     }
-    const cst0 = eng.conv_wrap[0][log_u][0].wrap(dev, vs.conv_ptr[0], vs.conv_nbytes[0]);
-    const cst1 = eng.conv_wrap[0][log_u][1].wrap(dev, vs.conv_ptr[1], vs.conv_nbytes[1]);
+    const cst0 = slotConvSlice(eng, 0, in.visits, log_u, 0);
+    const cst1 = slotConvSlice(eng, 0, in.visits, log_u, 1);
     const has_st0: u32 = if (cst0.buf != null and has_prior != 0) 1 else 0;
     const has_st1: u32 = if (cst1.buf != null and has_prior != 0) 1 else 0;
     encodeInk2SconvPair(
@@ -2200,8 +2218,8 @@ fn encodeVisitPf(
         eng,
         local,
         lb,
-        eng.pf_conv_in[0],
-        eng.pf_conv_in[1],
+        vc.bo(eng.pf_conv_in[0], 0),
+        vc.bo(eng.pf_conv_in[1], 0),
         0,
         0,
         eng.pf_k_dyn_proj,
@@ -2389,9 +2407,9 @@ fn encodeVisitPf(
 
     // 8. Post-attention conv + residual + in-place conv[2] update
     {
-        const cst2 = eng.conv_wrap[0][log_u][2].wrap(dev, vs.conv_ptr[2], vs.conv_nbytes[2]);
+        const cst2 = slotConvSlice(eng, 0, in.visits, log_u, 2);
         const has_st2: u32 = if (cst2.buf != null and has_prior != 0) 1 else 0;
-        encodeInk2PostAttnConvRes(enc, ec, eng, eng.pf_conv_in[2], cst2, has_st2, lb, eng.pf_h, eng.pf_conv_idx, eng.pf_residual, 0, new_block, Su);
+        encodeInk2PostAttnConvRes(enc, ec, eng, vc.bo(eng.pf_conv_in[2], 0), cst2, has_st2, lb, eng.pf_h, eng.pf_conv_idx, eng.pf_residual, 0, new_block, Su);
         maybeBarrier(enc, prof);
         encodePfCommitConv(enc, ec, eng, cst2, eng.pf_conv_in[2], H, S, has_st2);
     }
@@ -2490,9 +2508,9 @@ fn encodeVisitPf(
 
     // 11. Post-MLP conv + residual + in-place conv[3] update
     {
-        const cst3 = eng.conv_wrap[0][log_u][3].wrap(dev, vs.conv_ptr[3], vs.conv_nbytes[3]);
+        const cst3 = slotConvSlice(eng, 0, in.visits, log_u, 3);
         const has_st3: u32 = if (cst3.buf != null and has_prior != 0) 1 else 0;
-        encodeInk2PostMlpConvRes(enc, ec, eng, eng.pf_conv_in[3], cst3, has_st3, lb, eng.pf_residual, eng.pf_conv_idx, eng.pf_h, 0, Su);
+        encodeInk2PostMlpConvRes(enc, ec, eng, vc.bo(eng.pf_conv_in[3], 0), cst3, has_st3, lb, eng.pf_residual, eng.pf_conv_idx, eng.pf_h, 0, Su);
         maybeBarrier(enc, prof);
         encodePfCommitConv(enc, ec, eng, cst3, eng.pf_conv_in[3], H, S, has_st3);
     }
@@ -2622,11 +2640,11 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_moe_mxfp8_down", .kernel = "ink2_moe_mxfp8_down", .required = false },
         .{ .field = "p_moe_reduce_post_mlp_conv", .kernel = "ink2_moe_reduce_post_mlp_conv", .required = false },
         .{ .field = "p_post_mlp_conv_res", .kernel = "ink2_post_mlp_conv_res", .required = false },
-        .{ .field = "p_commit_conv", .kernel = "ink2_commit_conv", .required = false },
+        .{ .field = "p_commit_conv_batch", .kernel = "dmlx_commit_conv_batch_bf16" },
         .{ .field = "p_commit_kv", .kernel = "ink2_commit_kv", .required = false },
         .{ .field = "p_commit_kv_affine8_g64", .kernel = "ink2_commit_kv_affine8_g64", .required = false },
         .{ .field = "p_tree_accept_gpu", .kernel = "ink2_tree_accept_gpu", .required = false },
-        .{ .field = "p_commit_conv_gpu", .kernel = "ink2_commit_conv_gpu", .required = false },
+        .{ .field = "p_commit_conv_batch_gpu", .kernel = "dmlx_commit_conv_batch_bf16_gpu", .required = false },
         .{ .field = "p_commit_kv_gpu", .kernel = "ink2_commit_kv_gpu", .required = false },
         .{ .field = "p_commit_kv_affine8_g64_gpu", .kernel = "ink2_commit_kv_affine8_g64_gpu", .required = false },
         .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_f32", .required = false },
@@ -2795,13 +2813,29 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
     @memset(vc.bufBytes(eng.buf_dummy_rej)[0 .. MAX_L * @sizeOf(vc.DmlxRejectRow)], 0);
 
     const nv: usize = @intCast(eng.num_visits);
+    eng.buf_tape_conv_in = vc.allocPrivate(dev, nv * MAX_L * (2048 + 2 * H) * 2, &rl);
+    var conv_descs: [MAX_VISITS * 4]vc.DmlxConvCommitDesc = undefined;
+    const conv_dims = [4]usize{ 1024, 1024, H, H };
+    var st_elem_off: usize = 0;
     for (0..nv) |v| {
         eng.tape[v].tk = vc.allocPrivate(dev, nkv * MAX_L * hd * 2, &rl);
         eng.tape[v].tv = vc.allocPrivate(dev, nkv * MAX_L * hd * 2, &rl);
-        eng.tape[v].conv_in[0] = vc.allocPrivate(dev, MAX_L * 1024 * 2, &rl);
-        eng.tape[v].conv_in[1] = vc.allocPrivate(dev, MAX_L * 1024 * 2, &rl);
-        eng.tape[v].conv_in[2] = vc.allocPrivate(dev, MAX_L * H * 2, &rl);
-        eng.tape[v].conv_in[3] = vc.allocPrivate(dev, MAX_L * H * 2, &rl);
+        for (0..4) |s| {
+            conv_descs[v * 4 + s] = .{
+                .state_elem_off = @intCast(st_elem_off),
+                .tape_elem_off = @intCast(ink2TapeConvElemOff(H, v, s)),
+                .channels = @intCast(conv_dims[s]),
+                .in_stride = @intCast(conv_dims[s]),
+                .taps = 3,
+            };
+            st_elem_off += std.mem.alignForward(usize, 3 * conv_dims[s], 128);
+        }
+    }
+    eng.buf_conv_commit_descs = vc.makeConvDescBuf(dev, conv_descs[0 .. nv * 4], &rl);
+    if (eng.buf_tape_conv_in == null or eng.buf_conv_commit_descs == null) {
+        eng.deinit();
+        alloc.destroy(eng);
+        return null;
     }
 
     eng.residency_set = rl.createSet(dev, queue, "inkling2_native");

@@ -19,6 +19,7 @@ const draft_tree = @import("../common/draft_tree.zig");
 const nw = @import("../common/native_weights.zig");
 const parallel_load = @import("../common/parallel_load.zig");
 const kv_slab = @import("../common/kv_slab.zig");
+const state_slab = @import("../common/state_slab.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
@@ -35,6 +36,18 @@ const MAX_VISITS: usize = 48;
 const INITIAL_KV_CAP: i32 = 1024;
 const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_PREFIX_TOKENS: usize = 262_144;
+const ConvSlab = state_slab.FixedStateSlab(MAX_VISITS * 4);
+
+fn initInk2ConvSlab(rt: *MetalRuntime, hidden_size: usize) !ConvSlab {
+    const conv_dims = [4]usize{ 1024, 1024, hidden_size, hidden_size };
+    var sizes: [MAX_VISITS * 4]usize = undefined;
+    for (0..MAX_VISITS) |vi| {
+        for (0..4) |ci| {
+            sizes[vi * 4 + ci] = 3 * conv_dims[ci] * 2;
+        }
+    }
+    return ConvSlab.init(rt, &sizes, false);
+}
 
 const Ink2VisitSnap = struct {
     k_cache: []u8 = &.{},
@@ -43,17 +56,14 @@ const Ink2VisitSnap = struct {
     k_biases: []u8 = &.{},
     v_scales: []u8 = &.{},
     v_biases: []u8 = &.{},
-    conv: [4][]u8 = .{&.{}} ** 4,
     cache_start: i32 = 0,
     cache_len: i32 = 0,
     cache_offset: i32 = 0,
     is_affine8: bool = false,
 
     fn byteSize(self: *const Ink2VisitSnap) usize {
-        var total: usize = self.k_cache.len + self.v_cache.len +
+        return self.k_cache.len + self.v_cache.len +
             self.k_scales.len + self.k_biases.len + self.v_scales.len + self.v_biases.len;
-        for (self.conv) |c| total += c.len;
-        return total;
     }
 
     fn deinit(self: *Ink2VisitSnap, allocator: std.mem.Allocator) void {
@@ -63,10 +73,6 @@ const Ink2VisitSnap = struct {
         if (self.k_biases.len > 0) allocator.free(self.k_biases);
         if (self.v_scales.len > 0) allocator.free(self.v_scales);
         if (self.v_biases.len > 0) allocator.free(self.v_biases);
-        for (&self.conv) |*c| {
-            if (c.len > 0) allocator.free(c.*);
-            c.* = &.{};
-        }
         self.* = .{};
     }
 };
@@ -74,6 +80,7 @@ const Ink2VisitSnap = struct {
 const Ink2PrefixSlot = struct {
     tokens: []u32 = &.{},
     visits: [MAX_VISITS]Ink2VisitSnap = .{Ink2VisitSnap{}} ** MAX_VISITS,
+    conv_slab: []u8 = &.{},
     df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
     use_q8: bool = true,
     first_token_id: u32 = 0,
@@ -86,7 +93,7 @@ const Ink2PrefixSlot = struct {
     }
 
     pub fn byteSize(self: *const Ink2PrefixSlot) usize {
-        var total: usize = self.tokens.len * @sizeOf(u32) + self.last_logits_bf16.len * @sizeOf(u16);
+        var total: usize = self.tokens.len * @sizeOf(u32) + self.last_logits_bf16.len * @sizeOf(u16) + self.conv_slab.len;
         for (&self.visits) |*v| total += v.byteSize();
         if (self.df2_ring) |*r| total += r.byteSize();
         return total;
@@ -95,6 +102,7 @@ const Ink2PrefixSlot = struct {
     pub fn deinit(self: *Ink2PrefixSlot, allocator: std.mem.Allocator) void {
         if (self.tokens.len > 0) allocator.free(self.tokens);
         if (self.last_logits_bf16.len > 0) allocator.free(self.last_logits_bf16);
+        if (self.conv_slab.len > 0) allocator.free(self.conv_slab);
         for (&self.visits) |*v| v.deinit(allocator);
         if (self.df2_ring) |*r| {
             r.deinit(allocator);
@@ -230,7 +238,6 @@ const NativeVisitState = struct {
     k_biases: Buf = .{},
     v_scales: Buf = .{},
     v_biases: Buf = .{},
-    conv: [4]Buf = .{ .{}, .{}, .{}, .{} }, // [1, 3, C] bf16 (C=1024 for 0,1; C=2304 for 2,3)
     cache_start: i32 = 0,
     cache_len: i32 = 0,
     cache_offset: i32 = 0,
@@ -242,10 +249,6 @@ const NativeVisitState = struct {
     fn init(rt: *MetalRuntime, window: i32, use_q8: bool) !NativeVisitState {
         var s: NativeVisitState = .{ .window = window, .is_affine8 = (window == 0 and use_q8) };
         errdefer s.deinit(rt);
-        const conv_dims = [4]usize{ 1024, 1024, 2304, 2304 };
-        for (0..4) |ci| {
-            s.conv[ci] = try rt.allocBuf(3 * conv_dims[ci] * 2, false);
-        }
         try s.ensureCap(rt, INITIAL_KV_CAP);
         return s;
     }
@@ -257,7 +260,6 @@ const NativeVisitState = struct {
         rt.freeBuf(&self.k_biases);
         rt.freeBuf(&self.v_scales);
         rt.freeBuf(&self.v_biases);
-        for (&self.conv) |*c| rt.freeBuf(c);
         self.cache_start = 0;
         self.cache_len = 0;
         self.cache_offset = 0;
@@ -269,9 +271,6 @@ const NativeVisitState = struct {
         self.cache_len = 0;
         self.cache_offset = 0;
         self.state_epoch +%= 1;
-        for (&self.conv) |*c| {
-            if (c.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..c.nbytes()], 0);
-        }
     }
 
     fn setAffine8(self: *NativeVisitState, rt: *MetalRuntime, use_q8: bool) !void {
@@ -360,7 +359,8 @@ const NativeVisitState = struct {
         self.cache_len = keep;
     }
 
-    fn toView(self: *NativeVisitState) ink2_nv.Ink2VisitStateView {
+    fn toView(self: *NativeVisitState, conv_slab: *const ConvSlab, vi: usize) ink2_nv.Ink2VisitStateView {
+        const base = vi * 4;
         return .{
             .k_slab_ptr = self.k_cache.ptr(),
             .v_slab_ptr = self.v_cache.ptr(),
@@ -369,8 +369,18 @@ const NativeVisitState = struct {
             .cache_len = self.cache_len,
             .cache_offset = self.cache_offset,
             .cache_cap = self.cache_cap,
-            .conv_ptr = .{ self.conv[0].ptr(), self.conv[1].ptr(), self.conv[2].ptr(), self.conv[3].ptr() },
-            .conv_nbytes = .{ self.conv[0].nbytes(), self.conv[1].nbytes(), self.conv[2].nbytes(), self.conv[3].nbytes() },
+            .conv_ptr = .{
+                conv_slab.ptrAt(base + 0),
+                conv_slab.ptrAt(base + 1),
+                conv_slab.ptrAt(base + 2),
+                conv_slab.ptrAt(base + 3),
+            },
+            .conv_nbytes = .{
+                conv_slab.nbytesAt(base + 0),
+                conv_slab.nbytesAt(base + 1),
+                conv_slab.nbytesAt(base + 2),
+                conv_slab.nbytesAt(base + 3),
+            },
             .is_affine8 = if (self.is_affine8) 1 else 0,
             .k_scales_ptr = self.k_scales.ptr(),
             .state_epoch = self.state_epoch,
@@ -394,6 +404,7 @@ pub const Inkling2NativeRunner = struct {
     lm_head: NativeQ4,
     layers: [MAX_PHYS]NativeLayerWeights,
     visits: [MAX_VISITS]NativeVisitState,
+    conv_slab: ConvSlab = .{},
     eng: *ink2_nv.Ink2NativeEngine,
     ane_inited: bool = false,
     ane_qrg: ?*qwen4_ane_mod.Qwen4Ane = null,
@@ -456,6 +467,7 @@ pub const Inkling2NativeRunner = struct {
 
     const ExtraSlot = struct {
         visits: [MAX_VISITS]NativeVisitState = @splat(.{}),
+        conv_slab: ConvSlab = .{},
         spec: native_spec.NativeSpecPlanner,
 
         fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const Inkling2Config, use_q8: bool, max_draft: usize) !*ExtraSlot {
@@ -464,23 +476,26 @@ pub const Inkling2NativeRunner = struct {
                 .spec = native_spec.NativeSpecPlanner.init(allocator, max_draft),
             };
             errdefer es.deinit(allocator, rt);
+            es.conv_slab = try initInk2ConvSlab(rt, cfg.hidden_size);
             for (0..MAX_VISITS) |vi| {
                 const phys = cfg.layer_visits[vi];
                 const win: i32 = if (cfg.isLocalPhysicalLayer(@intCast(phys))) @intCast(cfg.sliding_window_size) else 0;
                 es.visits[vi] = try NativeVisitState.init(rt, win, use_q8);
             }
-            for (&es.visits) |*v| v.reset();
+            es.reset();
             return es;
         }
 
         fn deinit(self: *ExtraSlot, allocator: std.mem.Allocator, rt: *MetalRuntime) void {
             self.spec.deinit();
+            self.conv_slab.deinit(rt);
             for (&self.visits) |*v| v.deinit(rt);
             allocator.destroy(self);
         }
 
         fn reset(self: *ExtraSlot) void {
             self.spec.reset();
+            self.conv_slab.zeroHost();
             for (&self.visits) |*v| v.reset();
         }
     };
@@ -617,6 +632,8 @@ pub const Inkling2NativeRunner = struct {
 
         var visits: [MAX_VISITS]NativeVisitState = @splat(.{});
         errdefer for (&visits) |*v| v.deinit(&rt);
+        var conv_slab = try initInk2ConvSlab(&rt, cfg.hidden_size);
+        errdefer conv_slab.deinit(&rt);
         for (0..MAX_VISITS) |vi| {
             const phys = cfg.layer_visits[vi];
             const win: i32 = if (cfg.isLocalPhysicalLayer(@intCast(phys))) @intCast(cfg.sliding_window_size) else 0;
@@ -731,6 +748,7 @@ pub const Inkling2NativeRunner = struct {
             .lm_head = lm_head,
             .layers = layers,
             .visits = visits,
+            .conv_slab = conv_slab,
             .eng = eng,
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
             .prefix_slots = prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
@@ -738,6 +756,7 @@ pub const Inkling2NativeRunner = struct {
             .flags = RuntimeFlags.load(),
             .has_vision_tower = has_vision_tower,
         };
+        self.conv_slab.zeroHost();
         for (&self.visits) |*v| v.reset();
         self.configureKvQuant(if (use_q8) 8 else 16);
         self.ensureAne();
@@ -761,6 +780,7 @@ pub const Inkling2NativeRunner = struct {
         if (self.ane_qrg) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         ink2_nv.inkling2_native_destroy(self.eng);
+        self.conv_slab.deinit(&self.rt);
         for (&self.visits) |*v| v.deinit(&self.rt);
         for (&self.layers) |*l| l.deinit(&self.rt);
         self.lm_head.deinit(&self.rt);
@@ -799,6 +819,7 @@ pub const Inkling2NativeRunner = struct {
         ink2_nv.inkling2_native_sync(self.eng);
         if (self.df2) |d| d.reset();
         self.spec.reset();
+        self.conv_slab.zeroHost();
         for (&self.visits) |*v| v.reset();
     }
 
@@ -962,6 +983,7 @@ pub const Inkling2NativeRunner = struct {
         errdefer entry.deinit(self.allocator);
 
         entry.tokens = try self.allocator.dupe(u32, tokens);
+        entry.conv_slab = try self.conv_slab.copyToHost(self.allocator);
         for (0..MAX_VISITS) |vi| {
             const v = &self.visits[vi];
             const dst = &entry.visits[vi];
@@ -1000,11 +1022,6 @@ pub const Inkling2NativeRunner = struct {
                     copyStrided8Heads(dst.v_biases.ptr, sb_head_used, @ptrCast(v.v_biases.constPtr().?), sb_head_cap, sb_head_drop, sb_head_used);
                 }
             }
-            for (0..4) |ci| {
-                const cb = v.conv[ci].nbytes();
-                dst.conv[ci] = try self.allocator.alloc(u8, cb);
-                @memcpy(dst.conv[ci], @as([*]const u8, @ptrCast(v.conv[ci].constPtr().?))[0..cb]);
-            }
         }
         if (first_token_id) |ft| {
             entry.first_token_id = ft;
@@ -1019,18 +1036,25 @@ pub const Inkling2NativeRunner = struct {
         _ = self.prefix_slots.put(self.allocator, entry);
     }
 
+    fn slotConvSlab(self: *Inkling2NativeRunner, slot: usize) !*ConvSlab {
+        if (slot == 0) return &self.conv_slab;
+        return &(try self.ensureExtraSlot(slot)).conv_slab;
+    }
+
     fn restorePrefixSnapshot(self: *Inkling2NativeRunner, snap: *const Ink2PrefixSlot) !void {
-        return self.restorePrefixSnapshotSlot(snap, &self.visits, 0);
+        return self.restorePrefixSnapshotSlot(snap, &self.visits, &self.conv_slab, 0);
     }
 
     fn restorePrefixSnapshotSlot(
         self: *Inkling2NativeRunner,
         snap: *const Ink2PrefixSlot,
         visits: *[MAX_VISITS]NativeVisitState,
+        conv_slab: *ConvSlab,
         slot: usize,
     ) !void {
         if (snap.use_q8 != self.use_q8) return error.KvFormatMismatch;
         ink2_nv.inkling2_native_sync(self.eng);
+        try conv_slab.restoreFromHost(snap.conv_slab);
         for (0..MAX_VISITS) |vi| {
             const v = &visits[vi];
             const src = &snap.visits[vi];
@@ -1055,9 +1079,6 @@ pub const Inkling2NativeRunner = struct {
                     copyStrided8Heads(@ptrCast(v.v_scales.ptr().?), sb_head_cap, src.v_scales.ptr, sb_head_used, 0, sb_head_used);
                     copyStrided8Heads(@ptrCast(v.v_biases.ptr().?), sb_head_cap, src.v_biases.ptr, sb_head_used, 0, sb_head_used);
                 }
-            }
-            for (0..4) |ci| {
-                @memcpy(@as([*]u8, @ptrCast(v.conv[ci].ptr().?))[0..src.conv[ci].len], src.conv[ci]);
             }
             v.cache_start = src.cache_start;
             v.cache_len = src.cache_len;
@@ -1113,8 +1134,9 @@ pub const Inkling2NativeRunner = struct {
     ) !?[*]const f32 {
         const tail_window_start: usize = total_len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
         const want_taps = (self.df2 != null) and (chunk_off + chunk.len > tail_window_start);
+        const conv_slab = try self.slotConvSlab(slot);
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
-        for (0..MAX_VISITS) |vi| vviews[vi] = visits[vi].toView();
+        for (0..MAX_VISITS) |vi| vviews[vi] = visits[vi].toView(conv_slab, vi);
         const pinp: ink2_nv.Ink2PrefillInputs = .{
             .token_ids = chunk.ptr,
             .S = @intCast(chunk.len),
@@ -1199,6 +1221,7 @@ pub const Inkling2NativeRunner = struct {
                     }
                 } else |err| {
                     std.log.warn("[inkling2_native] prefix restore failed: {}", .{err});
+                    self.conv_slab.zeroHost();
                     for (&self.visits) |*v| v.reset();
                     if (self.df2) |df2| df2.reset();
                 }
@@ -1210,7 +1233,7 @@ pub const Inkling2NativeRunner = struct {
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
 
         if (rem_tokens.len == 1 and total_vis_rows == 0) {
-            for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
+            for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView(&self.conv_slab, vi);
             const parents = [_]i32{-1};
             const want_logits = (out_logits_f32 != null);
             const vinp: ink2_nv.Ink2VerifyInputs = .{
@@ -1421,7 +1444,7 @@ pub const Inkling2NativeRunner = struct {
 
         try self.ensureVisitsCapSynced(&self.visits, @intCast(L));
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
-        for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
+        for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView(&self.conv_slab, vi);
 
         const use_gpu_sample: bool = if (sample_params) |p| p.temperature > 0.0 else false;
         if (use_gpu_sample and use_reject and !has_reject_rows and used_bypass) {
@@ -1550,6 +1573,7 @@ pub const Inkling2NativeRunner = struct {
         if (slot == 0) {
             if (self.df2) |df2| df2.reset();
             self.spec.reset();
+            self.conv_slab.zeroHost();
             for (&self.visits) |*v| v.reset();
         } else if (slot <= 3) {
             if (self.df2) |df2| {
@@ -1586,7 +1610,7 @@ pub const Inkling2NativeRunner = struct {
         self.last_cached_tokens[slot] = 0;
         var pos_off: usize = 0;
         if (self.findPrefixSlot(tokens, false, 0)) |snap| {
-            if (self.restorePrefixSnapshotSlot(snap, &es.visits, slot)) {
+            if (self.restorePrefixSnapshotSlot(snap, &es.visits, &es.conv_slab, slot)) {
                 pos_off = snap.tokens.len;
                 self.last_cached_tokens[slot] = pos_off;
                 std.log.info("[inkling2_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
@@ -1646,6 +1670,7 @@ pub const Inkling2NativeRunner = struct {
         if (offset == 0) {
             self.last_cached_tokens[slot] = 0;
             if (slot == 0) {
+                self.conv_slab.zeroHost();
                 for (&self.visits) |*v| v.reset();
                 self.spec.reset();
             } else {
@@ -1654,12 +1679,14 @@ pub const Inkling2NativeRunner = struct {
             }
         }
         const visits = try self.slotVisits(slot);
+        const conv_slab = try self.slotConvSlab(slot);
         const sp = try self.slotSpec(slot);
         if (offset == 0) {
             if (self.df2) |df2| try df2.resetSlot(slot);
             if (self.findPrefixSlot(full_prompt, false, 0)) |snap| {
-                if (self.restorePrefixSnapshotSlot(snap, visits, slot)) {
+                if (self.restorePrefixSnapshotSlot(snap, visits, conv_slab, slot)) {
                     cur_off = snap.tokens.len;
+                    self.last_cached_tokens[slot] = cur_off;
                     if (cur_off >= full_prompt.len) {
                         sp.recordPrompt(full_prompt, snap.first_token_id);
                         out_consumed.* = full_prompt.len;
@@ -1667,6 +1694,7 @@ pub const Inkling2NativeRunner = struct {
                         return true;
                     }
                 } else |_| {
+                    conv_slab.zeroHost();
                     for (visits) |*v| v.reset();
                     if (self.df2) |df2| try df2.resetSlot(slot);
                 }
@@ -1833,8 +1861,9 @@ pub const Inkling2NativeRunner = struct {
         var bslots: [4]ink2_nv.Ink2BatchSlotInput = undefined;
         for (0..B) |i| {
             const vs_arr = try self.slotVisits(active_slots[i]);
+            const cs_ptr = try self.slotConvSlab(active_slots[i]);
             for (vs_arr) |*v| try v.ensureCap(&self.rt, @intCast(slot_L[i]));
-            for (0..MAX_VISITS) |vi| vviews[i][vi] = vs_arr[vi].toView();
+            for (0..MAX_VISITS) |vi| vviews[i][vi] = vs_arr[vi].toView(cs_ptr, vi);
             bslots[i] = .{
                 .token_ids = &vids[i],
                 .parents = &pars[i],

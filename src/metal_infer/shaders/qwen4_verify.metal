@@ -673,63 +673,25 @@ kernel void q4_gdn_out_gate(
 
 
 
-template <uint K_TAPS, uint IN_STRIDE, bool IS_CHAIN>
-inline void q4_commit_conv_impl(
-    device bfloat* conv_io, const device bfloat* src_buf,
-    const device int* acc_path, uint len, uint ch
-) {
-    if (ch >= 8192u) return;
-    bfloat nv[K_TAPS];
-    for (uint r = 0u; r < K_TAPS; ++r) {
-        if (IS_CHAIN) {
-            int src = int(len) - int(K_TAPS) + int(r);
-            nv[r] = (src < 0) ? conv_io[(uint)(int(K_TAPS) + src) * 8192u + ch]
-                              : src_buf[(uint)src * IN_STRIDE + ch];
-        } else {
-            uint idx = len + r;
-            if (idx < K_TAPS) {
-                nv[r] = conv_io[idx * 8192u + ch];
-            } else {
-                const int ap = acc_path[idx - K_TAPS];
-                nv[r] = (ap >= 0) ? src_buf[(uint)ap * IN_STRIDE + ch] : bfloat(0.0f);
-            }
-        }
-    }
-    for (uint r = 0u; r < K_TAPS; ++r) conv_io[r * 8192u + ch] = nv[r];
-}
-
-template <uint K_TAPS, uint IN_STRIDE>
-kernel void q4_commit_conv_path_tpl(
-    device bfloat* conv_io [[buffer(0)]], const device bfloat* src [[buffer(1)]],
-    const device int* acc_path [[buffer(2)]], constant uint& acc_len [[buffer(3)]],
-    uint ch [[thread_position_in_grid]])
-{ q4_commit_conv_impl<K_TAPS, IN_STRIDE, false>(conv_io, src, acc_path, acc_len, ch); }
-
 template <uint K_TAPS, uint IN_STRIDE>
 kernel void q4_commit_conv_chain_tpl(
     device bfloat* conv_io [[buffer(0)]], const device bfloat* src [[buffer(1)]],
     constant uint& S [[buffer(2)]], uint ch [[thread_position_in_grid]])
-{ q4_commit_conv_impl<K_TAPS, IN_STRIDE, true>(conv_io, src, nullptr, S, ch); }
+{
+    if (ch >= 8192u) return;
+    bfloat nv[K_TAPS];
+    for (uint r = 0u; r < K_TAPS; ++r) {
+        int pos = int(S) - int(K_TAPS) + int(r);
+        nv[r] = (pos < 0) ? conv_io[uint(int(K_TAPS) + pos) * 8192u + ch]
+                          : src[uint(pos) * IN_STRIDE + ch];
+    }
+    for (uint r = 0u; r < K_TAPS; ++r) conv_io[r * 8192u + ch] = nv[r];
+}
 
-template <uint K_TAPS, uint IN_STRIDE>
-kernel void q4_commit_conv_gpu_tpl(
-    device bfloat* conv_io [[buffer(0)]], const device bfloat* src [[buffer(1)]],
-    const device int* acc_path [[buffer(2)]], const device uint* acc_meta [[buffer(3)]],
-    uint ch [[thread_position_in_grid]])
-{ q4_commit_conv_impl<K_TAPS, IN_STRIDE, false>(conv_io, src, acc_path, acc_meta[0], ch); }
-
-template [[host_name("q4_gdn_commit_conv")]] kernel void q4_commit_conv_path_tpl<3u, 12352u>(
-    device bfloat*, const device bfloat*, const device int*, constant uint&, uint);
-template [[host_name("q4_ple_commit_conv")]] kernel void q4_commit_conv_path_tpl<9u, 8192u>(
-    device bfloat*, const device bfloat*, const device int*, constant uint&, uint);
 template [[host_name("q4_gdn_commit_conv_chain")]] kernel void q4_commit_conv_chain_tpl<3u, 12352u>(
     device bfloat*, const device bfloat*, constant uint&, uint);
 template [[host_name("q4_ple_commit_conv_chain")]] kernel void q4_commit_conv_chain_tpl<9u, 8192u>(
     device bfloat*, const device bfloat*, constant uint&, uint);
-template [[host_name("q4_gdn_commit_conv_gpu")]] kernel void q4_commit_conv_gpu_tpl<3u, 12352u>(
-    device bfloat*, const device bfloat*, const device int*, const device uint*, uint);
-template [[host_name("q4_ple_commit_conv_gpu")]] kernel void q4_commit_conv_gpu_tpl<9u, 8192u>(
-    device bfloat*, const device bfloat*, const device int*, const device uint*, uint);
 
 // ---------------------------------------------------------------------------
 // 5. FullAttn QKV Norm + RoPE + KV Write + Tree/Prefill/Split SDPA + QSA

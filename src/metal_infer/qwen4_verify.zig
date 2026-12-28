@@ -294,13 +294,11 @@ const Q4LayerBufs = struct {
 };
 
 const Q4GdnReplay = struct {
-    in_all: ?*anyopaque = null,
     k: [2]?*anyopaque = .{ null, null },
     v: [2]?*anyopaque = .{ null, null },
     bg: [2]?*anyopaque = .{ null, null },
 
     fn deinit(self: *Q4GdnReplay) void {
-        shim.release(&self.in_all);
         for (0..2) |b| {
             shim.release(&self.k[b]);
             shim.release(&self.v[b]);
@@ -431,7 +429,8 @@ const Qwen4EngineImpl = struct {
     p_tile_embed_rmsnorm: ?*anyopaque = null,
     p_ple_gate_c_in: ?*anyopaque = null,
     p_ple_conv_add_rmsnorm: ?*anyopaque = null,
-    p_ple_commit_conv: ?*anyopaque = null,
+    p_commit_conv_batch: ?*anyopaque = null,
+    p_commit_conv_batch_gpu: ?*anyopaque = null,
     p_hc_combine_rmsnorm: ?*anyopaque = null,
     p_moe_hc_combine_rmsnorm: ?*anyopaque = null,
     p_hc_down_act_sg8: ?*anyopaque = null,
@@ -450,7 +449,6 @@ const Qwen4EngineImpl = struct {
     p_gdn_wide_tree_fused: ?*anyopaque = null,
     p_gdn_wide_chain_fused: ?*anyopaque = null,
     p_gdn_out_gate: ?*anyopaque = null,
-    p_gdn_commit_conv: ?*anyopaque = null,
     p_gdn_commit_ssm_bg: ?*anyopaque = null,
     p_full_qkv_rope: ?*anyopaque = null,
     p_full_qkv_mrope: ?*anyopaque = null,
@@ -513,8 +511,6 @@ const Qwen4EngineImpl = struct {
     p_moe_down_qmv_prefill: ?*anyopaque = null,
     p_ple_commit_conv_chain: ?*anyopaque = null,
     p_tree_accept_gpu: ?*anyopaque = null,
-    p_ple_commit_conv_gpu: ?*anyopaque = null,
-    p_gdn_commit_conv_gpu: ?*anyopaque = null,
     p_kv_compact_gpu: ?*anyopaque = null,
 
     num_layers: i32 = 0,
@@ -602,8 +598,7 @@ const Qwen4EngineImpl = struct {
     pending_sample_commit: i32 = 0,
     pending_sample_cap_out: i32 = 0,
     pending_sample_cur_bank: usize = 0,
-    pending_ple_conv: vc.BufSlice = .{},
-    pending_gdn_conv: [Q4_MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_GDN,
+    pending_conv_slab: vc.BufSlice = .{},
     pending_gdn_ssm_ptrs: [Q4_MAX_GDN]?*anyopaque = .{null} ** Q4_MAX_GDN,
     pending_gdn_ssm_nbytes: [Q4_MAX_GDN]usize = .{0} ** Q4_MAX_GDN,
     pending_full_k: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL,
@@ -630,15 +625,17 @@ const Qwen4EngineImpl = struct {
     b_pf_pairs: ?*anyopaque = null,
     b_pf_logits: ?*anyopaque = null,
 
+    b_conv_replay_slab: ?*anyopaque = null,
+    b_conv_commit_descs: ?*anyopaque = null,
+
     gdn_replay: [Q4_MAX_GDN]Q4GdnReplay = .{Q4GdnReplay{}} ** Q4_MAX_GDN,
     full_raw_k: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
     b_qsa_block_k: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
     b_qsa_super_cr: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
     b_qsa_pending: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL,
 
-    cache_ple_conv_slot: [Q4_MAX_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_SLOTS,
-    cache_gdn_conv_slot: [Q4_MAX_SLOTS][Q4_MAX_GDN]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_GDN} ** Q4_MAX_SLOTS,
-    cache_gdn_ssm_slot: [Q4_MAX_SLOTS][Q4_MAX_GDN]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_GDN} ** Q4_MAX_SLOTS,
+    cache_conv_slab_slot: [Q4_MAX_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_SLOTS,
+    cache_ssm_slab_slot: [Q4_MAX_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_SLOTS,
     cache_full_k_slot: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
     cache_full_v_slot: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
     cache_full_pk_slot: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
@@ -744,17 +741,21 @@ fn wrapPle(dev: *anyopaque, v: *const Qwen4PleDesc, out: *Q4PleBuf, rl: ?*vc.Res
     return true;
 }
 
-fn encSg8(enc: *anyopaque, ec: *shim.EncoderCache, pso: ?*anyopaque, x_buf: ?*anyopaque, x_off: usize, q4: *const vc.Q4Buf, out_buf: ?*anyopaque, M: u32) void {
+fn encSg8(enc: *anyopaque, ec: *shim.EncoderCache, pso: ?*anyopaque, x_buf: ?*anyopaque, x_off: usize, q4: *const vc.Q4Buf, out_buf: ?*anyopaque, out_off: usize, M: u32) void {
     const K: u32 = @intCast(q4.k);
     const N: u32 = @intCast(q4.n);
-    vc.CmdEncoder.init(enc, ec).runTg(pso, .{ vc.bo(x_buf, x_off), q4, out_buf, M, K, N }, .{ N / 16, 1, 1 }, .{ 128, 1, 1 });
+    vc.CmdEncoder.init(enc, ec).runTg(pso, .{ vc.bo(x_buf, x_off), q4, vc.bo(out_buf, out_off), M, K, N }, .{ N / 16, 1, 1 }, .{ 128, 1, 1 });
 }
 
 fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x_buf: ?*anyopaque, x_off: usize, q4: *const vc.Q4Buf, out_buf: ?*anyopaque, M: u32) void {
+    encQmmPrefillOff(e, enc, ec, x_buf, x_off, q4, out_buf, 0, M);
+}
+
+fn encQmmPrefillOff(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x_buf: ?*anyopaque, x_off: usize, q4: *const vc.Q4Buf, out_buf: ?*anyopaque, out_off: usize, M: u32) void {
     const K: u32 = @intCast(q4.k);
     const N: u32 = @intCast(q4.n);
     if (M == 1 and e.p_qmv_1row != null and (K & 63) == 0) {
-        vc.CmdEncoder.init(enc, ec).runTg(e.p_qmv_1row, .{ vc.bo(x_buf, x_off), q4, out_buf, K, N }, .{ (N + 15) / 16, 1, 1 }, .{ 128, 1, 1 });
+        vc.CmdEncoder.init(enc, ec).runTg(e.p_qmv_1row, .{ vc.bo(x_buf, x_off), q4, vc.bo(out_buf, out_off), K, N }, .{ (N + 15) / 16, 1, 1 }, .{ 128, 1, 1 });
         return;
     }
     if (M >= 9 and M <= 16 and e.prefill_gemm != null and (K & 127) == 0) {
@@ -770,7 +771,7 @@ fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x
             q4.biases.buf,
             q4.biases.offset,
             out_buf,
-            0,
+            out_off,
             M,
             N,
             K,
@@ -781,7 +782,7 @@ fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x
         }
     }
     if (M <= 8) {
-        encSg8(enc, ec, e.p_sg8_qmm, x_buf, x_off, q4, out_buf, M);
+        encSg8(enc, ec, e.p_sg8_qmm, x_buf, x_off, q4, out_buf, out_off, M);
         return;
     }
     const prefill_min_m: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 17 else 65;
@@ -798,7 +799,7 @@ fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x
             q4.biases.buf,
             q4.biases.offset,
             out_buf,
-            0,
+            out_off,
             M,
             N,
             K,
@@ -813,7 +814,7 @@ fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x
         .{ e.p_qmm_tile32, (M + 31) >> 5, N / 16 }
     else
         .{ e.p_qmm_tile16, N / 16, (M + 15) >> 4 };
-    vc.CmdEncoder.init(enc, ec).runTg(pso, .{ vc.BufSlice{ .buf = x_buf, .offset = x_off }, q4, out_buf, M, K, N }, .{ gx, gy, 1 }, .{ 128, 1, 1 });
+    vc.CmdEncoder.init(enc, ec).runTg(pso, .{ vc.BufSlice{ .buf = x_buf, .offset = x_off }, q4, vc.bo(out_buf, out_off), M, K, N }, .{ gx, gy, 1 }, .{ 128, 1, 1 });
 }
 
 fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, hc: *const Q4HcBuf, S: u32) void {
@@ -957,6 +958,17 @@ fn flushDeferredGdnSsmMask(
     };
     const dev = e.dev.?;
     const ng: usize = @min(@as(usize, @intCast(e.num_gdn)), 64);
+    var ssm_slabs: [Q4_MAX_SLOTS]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_SLOTS;
+    for (0..Q4_MAX_SLOTS) |b| {
+        if (!e.deferred_gdn[b].valid or (skip_mask != null and skip_mask.?[b])) continue;
+        if (ng > 0) {
+            const base = e.deferred_gdn[b].ssm_ptrs[0] orelse continue;
+            const last = e.deferred_gdn[b].ssm_ptrs[ng - 1] orelse continue;
+            if (@intFromPtr(last) < @intFromPtr(base)) continue;
+            const total = (@intFromPtr(last) - @intFromPtr(base)) + e.deferred_gdn[b].ssm_nbytes[ng - 1];
+            ssm_slabs[b] = e.cache_ssm_slab_slot[b].wrap(dev, base, total);
+        }
+    }
     var dispatches: [64]shim.Dispatch = undefined;
     var n_disp: usize = 0;
     for (0..ng) |gi| {
@@ -966,7 +978,7 @@ fn flushDeferredGdnSsmMask(
             if (!e.deferred_gdn[b].valid or (skip_mask != null and skip_mask.?[b])) continue;
             if (((e.deferred_gdn[b].flushed_mask >> @intCast(gi)) & 1) != 0) continue;
             const off: usize = e.deferred_gdn[b].row_off;
-            const ssm = e.cache_gdn_ssm_slot[b][gi].wrap(dev, e.deferred_gdn[b].ssm_ptrs[gi], e.deferred_gdn[b].ssm_nbytes[gi]);
+            const ssm = vc.subSliceFromBase(ssm_slabs[b], e.deferred_gdn[b].ssm_ptrs[0], e.deferred_gdn[b].ssm_ptrs[gi]);
             if (ssm.buf == null) continue;
             if (n_disp == dispatches.len) {
                 shim.dispatchBatch(enc, dispatches[0..n_disp]);
@@ -1106,7 +1118,8 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_tile_embed_rmsnorm", .kernel = "q4_tile_embed_rmsnorm" },
         .{ .field = "p_ple_gate_c_in", .kernel = "q4_ple_gate_c_in" },
         .{ .field = "p_ple_conv_add_rmsnorm", .kernel = "q4_ple_conv_add_rmsnorm" },
-        .{ .field = "p_ple_commit_conv", .kernel = "q4_ple_commit_conv" },
+        .{ .field = "p_commit_conv_batch", .kernel = "dmlx_commit_conv_batch_bf16" },
+        .{ .field = "p_commit_conv_batch_gpu", .kernel = "dmlx_commit_conv_batch_bf16_gpu", .required = false },
         .{ .field = "p_hc_combine_rmsnorm", .kernel = "q4_hc_combine_rmsnorm" },
         .{ .field = "p_moe_hc_combine_rmsnorm", .kernel = "q4_moe_hc_combine_rmsnorm" },
         .{ .field = "p_hc_down_act_sg8", .kernel = "q4_hc_down_act_sg8" },
@@ -1124,7 +1137,6 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_gdn_wide_tree_fused", .kernel = "q4_gdn_wide_tree_fused" },
         .{ .field = "p_gdn_wide_chain_fused", .kernel = "q4_gdn_wide_chain_fused" },
         .{ .field = "p_gdn_out_gate", .kernel = "q4_gdn_out_gate" },
-        .{ .field = "p_gdn_commit_conv", .kernel = "q4_gdn_commit_conv" },
         .{ .field = "p_gdn_commit_ssm_bg", .kernel = "q4_gdn_commit_ssm_bg" },
         .{ .field = "p_full_qkv_rope", .kernel = "q4_full_qkv_norm_rope_kvwrite" },
         .{ .field = "p_full_qkv_mrope", .kernel = "q4_full_qkv_norm_mrope_kvwrite", .required = false },
@@ -1179,8 +1191,6 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_moe_down_qmv_prefill", .kernel = "q4_moe_down_qmv_prefill" },
         .{ .field = "p_ple_commit_conv_chain", .kernel = "q4_ple_commit_conv_chain" },
         .{ .field = "p_tree_accept_gpu", .kernel = "q4_tree_accept_gpu", .required = false },
-        .{ .field = "p_ple_commit_conv_gpu", .kernel = "q4_ple_commit_conv_gpu", .required = false },
-        .{ .field = "p_gdn_commit_conv_gpu", .kernel = "q4_gdn_commit_conv_gpu", .required = false },
         .{ .field = "p_kv_compact_gpu", .kernel = "q4_kv_compact_gpu", .required = false },
     };
     const psos_ok = vc.loadPsoTable(dev, lib, e, &qwen4_psos, "qwen4_verify");
@@ -1366,13 +1376,36 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         e.b_tap_out = vc.allocShared(dev, Q4_MAX_PREFILL * Q4_MAX_TAPS * 2048 * 2, &rl);
     }
 
-    for (0..@as(usize, @intCast(ng))) |i| {
-        e.gdn_replay[i].in_all = vc.allocPrivate(dev, Q4_MAX_L * 12352 * 2, &rl);
+    const ng_u: usize = @intCast(ng);
+    const conv_replay_elems = ng_u * Q4_MAX_L * 12352 + Q4_MAX_L * 8192;
+    e.b_conv_replay_slab = vc.allocPrivate(dev, conv_replay_elems * 2, &rl);
+    var conv_descs: [Q4_MAX_GDN + 1]vc.DmlxConvCommitDesc = undefined;
+    for (0..ng_u) |i| {
+        conv_descs[i] = .{
+            .state_elem_off = @intCast(i * 3 * 8192),
+            .tape_elem_off = @intCast(i * Q4_MAX_L * 12352),
+            .channels = 8192,
+            .in_stride = 12352,
+            .taps = 3,
+        };
         for (0..2) |bank| {
             e.gdn_replay[i].k[bank] = vc.allocPrivate(dev, Q4_MAX_L * 2048 * 4, &rl);
             e.gdn_replay[i].v[bank] = vc.allocPrivate(dev, Q4_MAX_L * 4096 * 4, &rl);
             e.gdn_replay[i].bg[bank] = vc.allocPrivate(dev, Q4_MAX_L * 32 * 8, &rl);
         }
+    }
+    conv_descs[ng_u] = .{
+        .state_elem_off = @intCast(ng_u * 3 * 8192),
+        .tape_elem_off = @intCast(ng_u * Q4_MAX_L * 12352),
+        .channels = 8192,
+        .in_stride = 8192,
+        .taps = 9,
+    };
+    e.b_conv_commit_descs = vc.makeConvDescBuf(dev, conv_descs[0 .. ng_u + 1], &rl);
+    if (e.b_conv_replay_slab == null or e.b_conv_commit_descs == null) {
+        e.deinit();
+        alloc.destroy(e);
+        return null;
     }
     e.qsa_block_cap = 4096; // starts at 16K tokens (1 MiB/layer); grows dynamically to 256K-1M
     const init_super_cap: usize = (e.qsa_block_cap + 63) / 64;
@@ -1963,8 +1996,7 @@ fn encodeQ4GpuTreeCommit(
     enc: *anyopaque,
     S: u32,
     cap_out: u32,
-    ple_conv: vc.BufSlice,
-    gdn_conv: []const vc.BufSlice,
+    conv_slab: vc.BufSlice,
     full_k: []const vc.BufSlice,
     full_v: []const vc.BufSlice,
     full_is_paged: []const bool,
@@ -1994,42 +2026,31 @@ fn encodeQ4GpuTreeCommit(
     dispatches[n_disp] = d_acc;
     n_disp += 1;
 
-    var d_ple = shim.Dispatch{
-        .pso = e.p_ple_commit_conv_gpu,
-        .grid = .{ 32, 1, 1 },
+    var row_off_zero: u32 = 0;
+    var d_conv = shim.Dispatch{
+        .pso = e.p_commit_conv_batch_gpu,
+        .grid = .{ 32, @intCast(e.num_gdn + 1), 1 },
         .tg = .{ 256, 1, 1 },
     };
-    d_ple.setBuf(0, ple_conv.buf, ple_conv.offset);
-    d_ple.setBuf(1, e.b_ple_c_in, 0);
-    d_ple.setBuf(2, e.b_acc_path, 0);
-    d_ple.setBuf(3, e.b_acc_meta, 0);
-    dispatches[n_disp] = d_ple;
+    d_conv.setBuf(0, conv_slab.buf, conv_slab.offset);
+    d_conv.setBuf(1, e.b_conv_replay_slab, 0);
+    d_conv.setBuf(2, e.b_acc_path, 0);
+    d_conv.setBuf(3, e.b_conv_commit_descs, 0);
+    d_conv.setBuf(4, e.b_acc_meta, 0);
+    d_conv.setBytes(5, &row_off_zero);
+    dispatches[n_disp] = d_conv;
     n_disp += 1;
 
-    var gi_c: usize = 0;
     var fi_c: usize = 0;
     var li_c: i32 = e.start_layer;
     while (li_c < e.num_layers) : (li_c += 1) {
-        if (n_disp == dispatches.len) {
-            shim.dispatchBatch(enc, dispatches[0..n_disp]);
-            n_disp = 0;
-        }
         const lb_c = &e.layers[@intCast(li_c)];
-        if (lb_c.is_full == 0) {
-            var d = shim.Dispatch{
-                .pso = e.p_gdn_commit_conv_gpu,
-                .grid = .{ 32, 1, 1 },
-                .tg = .{ 256, 1, 1 },
-            };
-            d.setBuf(0, gdn_conv[gi_c].buf, gdn_conv[gi_c].offset);
-            d.setBuf(1, e.gdn_replay[gi_c].in_all, 0);
-            d.setBuf(2, e.b_acc_path, 0);
-            d.setBuf(3, e.b_acc_meta, 0);
-            dispatches[n_disp] = d;
-            n_disp += 1;
-            gi_c += 1;
-        } else {
+        if (lb_c.is_full != 0) {
             if (!full_is_paged[fi_c]) {
+                if (n_disp == dispatches.len) {
+                    shim.dispatchBatch(enc, dispatches[0..n_disp]);
+                    n_disp = 0;
+                }
                 tail_old_arr[n_disp] = @intCast(full_old_kv[fi_c] - full_prefix_len[fi_c]);
                 kv_cap_arr[n_disp] = @intCast(full_kv_cap[fi_c]);
                 var d = shim.Dispatch{
@@ -2088,6 +2109,7 @@ fn encodeQ4PleSublayer(
     h_ping_p: *usize,
     lb: *const Q4LayerBufs,
     ple_convs: []const vc.BufSlice,
+    ple_c_in: vc.BufOff,
     row_off: []const u32,
     S_slot: []const u32,
     S: u32,
@@ -2098,7 +2120,7 @@ fn encodeQ4PleSublayer(
     encQmmPrefill(e, enc, ec, e.b_ple_emb_in, 0, &e.ple.value_proj, e.b_ple_val, S);
     ce.barrier();
 
-    ce.runTgB(e.p_ple_gate_c_in, .{ e.b_ple_key_raw, cur_h_p.*, e.b_ple_val, e.ple.norm_key, e.ple.norm_query, e.ple.norm_conv, e.b_ple_gated, e.b_ple_c_in, S }, .{ 1, 4, S }, .{ 256, 1, 1 });
+    ce.runTgB(e.p_ple_gate_c_in, .{ e.b_ple_key_raw, cur_h_p.*, e.b_ple_val, e.ple.norm_key, e.ple.norm_query, e.ple.norm_conv, e.b_ple_gated, ple_c_in, S }, .{ 1, 4, S }, .{ 256, 1, 1 });
 
     const next_h = e.b_h[h_ping_p.*];
     h_ping_p.* ^= 1;
@@ -2106,7 +2128,7 @@ fn encodeQ4PleSublayer(
         const h_off = @as(usize, row_off[b]) * 8192 * 2;
         const pa_off = @as(usize, row_off[b]) * 4 * @sizeOf(i32);
         const sb = S_slot[b];
-        ce.runTg(e.p_ple_conv_add_rmsnorm, .{ vc.bo(cur_h_p.*, h_off), vc.bo(e.b_ple_gated, h_off), ple_convs[b], vc.bo(e.b_ple_c_in, h_off), e.ple.conv_taps[0], e.ple.conv_taps[1], e.ple.conv_taps[2], e.ple.conv_taps[3], vc.bo(e.b_ple_anc, pa_off), lb.attn_hc.hc_norm, vc.bo(next_h, h_off), vc.bo(e.b_normed, h_off), sb }, .{ 1, 4, sb }, .{ 256, 1, 1 });
+        ce.runTg(e.p_ple_conv_add_rmsnorm, .{ vc.bo(cur_h_p.*, h_off), vc.bo(e.b_ple_gated, h_off), ple_convs[b], vc.bo(ple_c_in.buf, ple_c_in.off + h_off), e.ple.conv_taps[0], e.ple.conv_taps[1], e.ple.conv_taps[2], e.ple.conv_taps[3], vc.bo(e.b_ple_anc, pa_off), lb.attn_hc.hc_norm, vc.bo(next_h, h_off), vc.bo(e.b_normed, h_off), sb }, .{ 1, 4, sb }, .{ 256, 1, 1 });
     }
     ce.barrier();
     cur_h_p.* = next_h;
@@ -2114,7 +2136,7 @@ fn encodeQ4PleSublayer(
     if (commit_chain) {
         for (0..ple_convs.len) |b| {
             const h_off = @as(usize, row_off[b]) * 8192 * 2;
-            ce.runTg(e.p_ple_commit_conv_chain, .{ ple_convs[b], vc.bo(e.b_ple_c_in, h_off), S_slot[b] }, .{ 32, 1, 1 }, .{ 256, 1, 1 });
+            ce.runTg(e.p_ple_commit_conv_chain, .{ ple_convs[b], vc.bo(ple_c_in.buf, ple_c_in.off + h_off), S_slot[b] }, .{ 32, 1, 1 }, .{ 256, 1, 1 });
         }
     }
 }
@@ -2623,6 +2645,7 @@ fn encodeQ4MoeSublayer(
 }
 
 const Q4SlotWrapBufs = struct {
+    conv_slab: [Q4_MAX_SLOTS]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_SLOTS,
     ple_conv: [Q4_MAX_SLOTS]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_SLOTS,
     gdn_conv: [Q4_MAX_SLOTS][Q4_MAX_GDN]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_GDN} ** Q4_MAX_SLOTS,
     gdn_ssm: [Q4_MAX_SLOTS][Q4_MAX_GDN]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_GDN} ** Q4_MAX_SLOTS,
@@ -2631,6 +2654,23 @@ const Q4SlotWrapBufs = struct {
     full_pk: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
     full_pv: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
 };
+
+fn wrapQ4ConvSlab(
+    e: *Qwen4EngineImpl,
+    dev: *anyopaque,
+    slot: usize,
+    gdn_states: [*]const Qwen4GdnStateView,
+    ng: usize,
+    ple_ptr: ?*anyopaque,
+    ple_nbytes: usize,
+) vc.BufSlice {
+    const base_ptr = if (ng > 0) gdn_states[0].conv_state_ptr else ple_ptr;
+    const bp = base_ptr orelse return .{};
+    const pp = ple_ptr orelse return .{};
+    if (@intFromPtr(pp) < @intFromPtr(bp)) return .{};
+    const total = (@intFromPtr(pp) - @intFromPtr(bp)) + ple_nbytes;
+    return e.cache_conv_slab_slot[slot].wrap(dev, bp, total);
+}
 
 fn wrapQ4SlotStates(
     e: *Qwen4EngineImpl,
@@ -2644,12 +2684,23 @@ fn wrapQ4SlotStates(
 ) bool {
     for (0..bs) |b| {
         const inp = &inputs[b];
-        out.ple_conv[b] = e.cache_ple_conv_slot[b].wrap(dev, inp.ple_conv_state_ptr, inp.ple_conv_nbytes);
+        out.conv_slab[b] = wrapQ4ConvSlab(e, dev, b, inp.gdn_states, ng, inp.ple_conv_state_ptr, inp.ple_conv_nbytes);
+        if (out.conv_slab[b].buf == null) return false;
+        const conv_base = if (ng > 0) inp.gdn_states[0].conv_state_ptr else inp.ple_conv_state_ptr;
+        out.ple_conv[b] = vc.subSliceFromBase(out.conv_slab[b], conv_base, inp.ple_conv_state_ptr);
         if (out.ple_conv[b].buf == null) return false;
-        for (0..ng) |i| {
-            out.gdn_conv[b][i] = e.cache_gdn_conv_slot[b][i].wrap(dev, inp.gdn_states[i].conv_state_ptr, inp.gdn_states[i].conv_nbytes);
-            out.gdn_ssm[b][i] = e.cache_gdn_ssm_slot[b][i].wrap(dev, inp.gdn_states[i].ssm_state_ptr, inp.gdn_states[i].ssm_nbytes);
-            if (out.gdn_conv[b][i].buf == null or out.gdn_ssm[b][i].buf == null) return false;
+        if (ng > 0) {
+            const ssm_base = inp.gdn_states[0].ssm_state_ptr orelse return false;
+            const ssm_last = inp.gdn_states[ng - 1].ssm_state_ptr orelse return false;
+            if (@intFromPtr(ssm_last) < @intFromPtr(ssm_base)) return false;
+            const ssm_total = (@intFromPtr(ssm_last) - @intFromPtr(ssm_base)) + inp.gdn_states[ng - 1].ssm_nbytes;
+            const ssm_slab = e.cache_ssm_slab_slot[b].wrap(dev, ssm_base, ssm_total);
+            if (ssm_slab.buf == null) return false;
+            for (0..ng) |i| {
+                out.gdn_conv[b][i] = vc.subSliceFromBase(out.conv_slab[b], conv_base, inp.gdn_states[i].conv_state_ptr);
+                out.gdn_ssm[b][i] = vc.subSliceFromBase(ssm_slab, ssm_base, inp.gdn_states[i].ssm_state_ptr);
+                if (out.gdn_conv[b][i].buf == null or out.gdn_ssm[b][i].buf == null) return false;
+            }
         }
         if (use_paged_kv) continue;
         for (0..nf) |i| {
@@ -2775,8 +2826,8 @@ fn verifyTreeBatchImpl(
     };
     const can_gpu_commit = single_mode and !use_paged_kv and q4GpuCommitEnabled() and
         inputs[0].verify_ids != null and inputs[0].cap_out > 0 and S <= 32 and
-        e.p_tree_accept_gpu != null and e.p_ple_commit_conv_gpu != null and
-        e.p_gdn_commit_conv_gpu != null and e.p_kv_compact_gpu != null;
+        e.p_tree_accept_gpu != null and e.p_commit_conv_batch_gpu != null and
+        e.p_kv_compact_gpu != null;
     const fuse_gpu_commit = (!skip_argmax and can_gpu_commit);
     if (can_gpu_commit) {
         @memcpy(vc.bufPtr(u32, e.b_verify_ids)[0..@intCast(S)], inputs[0].verify_ids.?[0..@intCast(S)]);
@@ -2924,7 +2975,7 @@ fn verifyTreeBatchImpl(
                 enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
                 ec.reset();
             }
-            encodeQ4PleSublayer(e, enc.?, &ec, &cur_h, &h_ping, lb, ple_conv[0..bs], row_off[0..bs], S_slot[0..bs], S, false);
+            encodeQ4PleSublayer(e, enc.?, &ec, &cur_h, &h_ping, lb, ple_conv[0..bs], vc.bo(e.b_conv_replay_slab, ng * Q4_MAX_L * 12352 * 2), row_off[0..bs], S_slot[0..bs], S, false);
             profStage(e, do_prof, &p_ple, &cb, &enc, &ec);
         }
 
@@ -2934,7 +2985,8 @@ fn verifyTreeBatchImpl(
 
         if (lb.is_full == 0) {
             const rp = &e.gdn_replay[gi];
-            encQmmPrefill(e, enc.?, &ec, e.b_mixed, 0, &lb.gdn_in_all, rp.in_all, S);
+            const gdn_in_off = gi * Q4_MAX_L * 12352 * 2;
+            encQmmPrefillOff(e, enc.?, &ec, e.b_mixed, 0, &lb.gdn_in_all, e.b_conv_replay_slab, gdn_in_off, S);
             mtl.dmlx_mtl_enc_barrier(enc);
             profStage(e, do_prof, &p_gdn_qmm, &cb, &enc, &ec);
 
@@ -2942,7 +2994,7 @@ fn verifyTreeBatchImpl(
             for (0..bs) |b| {
                 const off: usize = row_off[b];
                 const sb = S_slot[b];
-                ce_g.runTg(e.p_gdn_conv_norm_tree, .{ gdn_conv[b][gi], vc.bo(rp.in_all, off * 12352 * 2), lb.gdn_conv_w, vc.bo(e.b_conv_anc, off * 4 * @sizeOf(i32)), vc.bo(e.b_gdn_q, off * 2048 * 4), vc.bo(rp.k[cur_bank], off * 2048 * 4), vc.bo(rp.v[cur_bank], off * 4096 * 4), sb, lb.gdn_neg_exp_a, lb.gdn_dt_bias, vc.bo(rp.bg[cur_bank], off * 32 * 8) }, .{ 1, 32, sb }, .{ 128, 1, 1 });
+                ce_g.runTg(e.p_gdn_conv_norm_tree, .{ gdn_conv[b][gi], vc.bo(e.b_conv_replay_slab, gdn_in_off + off * 12352 * 2), lb.gdn_conv_w, vc.bo(e.b_conv_anc, off * 4 * @sizeOf(i32)), vc.bo(e.b_gdn_q, off * 2048 * 4), vc.bo(rp.k[cur_bank], off * 2048 * 4), vc.bo(rp.v[cur_bank], off * 4096 * 4), sb, lb.gdn_neg_exp_a, lb.gdn_dt_bias, vc.bo(rp.bg[cur_bank], off * 32 * 8) }, .{ 1, 32, sb }, .{ 128, 1, 1 });
             }
             ce_g.barrier();
 
@@ -2983,7 +3035,7 @@ fn verifyTreeBatchImpl(
             }
             ce_g.barrier();
 
-            ce_g.runTgB(e.p_gdn_out_gate, .{ e.b_gdn_y, rp.in_all, lb.gdn_norm_w, e.b_gdn_flat, S }, .{ 1, 32, S }, .{ 128, 1, 1 });
+            ce_g.runTgB(e.p_gdn_out_gate, .{ e.b_gdn_y, vc.bo(e.b_conv_replay_slab, gdn_in_off), lb.gdn_norm_w, e.b_gdn_flat, S }, .{ 1, 32, S }, .{ 128, 1, 1 });
             profStage(e, do_prof, &p_gdn_ssm, &cb, &enc, &ec);
 
             encQmmPrefill(e, enc.?, &ec, e.b_gdn_flat, 0, &lb.gdn_out_proj, e.b_branch, S);
@@ -3089,7 +3141,7 @@ fn verifyTreeBatchImpl(
                 f_pfx[fi_c] = inputs[0].full_states[fi_c].prefix_len;
                 f_cap[fi_c] = inputs[0].full_states[fi_c].kv_cap;
             }
-            encodeQ4GpuTreeCommit(e, enc.?, S, @intCast(inputs[0].cap_out), ple_conv[0], gdn_conv[0][0..ng], full_k[0][0..nf], full_v[0][0..nf], full_is_paged[0..nf], f_old[0..nf], f_pfx[0..nf], f_cap[0..nf]);
+            encodeQ4GpuTreeCommit(e, enc.?, S, @intCast(inputs[0].cap_out), sw.conv_slab[0], full_k[0][0..nf], full_v[0][0..nf], full_is_paged[0..nf], f_old[0..nf], f_pfx[0..nf], f_cap[0..nf]);
         }
     }
 
@@ -3107,9 +3159,8 @@ fn verifyTreeBatchImpl(
             e.pending_sample_commit = 1;
             e.pending_sample_cap_out = inputs[0].cap_out;
             e.pending_sample_cur_bank = cur_bank;
-            e.pending_ple_conv = ple_conv[0];
+            e.pending_conv_slab = sw.conv_slab[0];
             for (0..ng) |gi_s| {
-                e.pending_gdn_conv[gi_s] = gdn_conv[0][gi_s];
                 e.pending_gdn_ssm_ptrs[gi_s] = inputs[0].gdn_states[gi_s].ssm_state_ptr;
                 e.pending_gdn_ssm_nbytes[gi_s] = inputs[0].gdn_states[gi_s].ssm_nbytes;
             }
@@ -3339,9 +3390,8 @@ fn sampleLmHeadImpl(
 
     if (do_sample_commit) {
         mtl.dmlx_mtl_enc_barrier(enc);
-        const ng_s: usize = @intCast(e.num_gdn);
         const nf_s: usize = @intCast(e.num_full);
-        encodeQ4GpuTreeCommit(e, enc.?, S, @intCast(e.pending_sample_cap_out), e.pending_ple_conv, e.pending_gdn_conv[0..ng_s], e.pending_full_k[0..nf_s], e.pending_full_v[0..nf_s], e.pending_full_is_paged[0..nf_s], e.pending_full_old_kv[0..nf_s], e.pending_full_prefix_len[0..nf_s], e.pending_full_kv_cap[0..nf_s]);
+        encodeQ4GpuTreeCommit(e, enc.?, S, @intCast(e.pending_sample_cap_out), e.pending_conv_slab, e.pending_full_k[0..nf_s], e.pending_full_v[0..nf_s], e.pending_full_is_paged[0..nf_s], e.pending_full_old_kv[0..nf_s], e.pending_full_prefix_len[0..nf_s], e.pending_full_kv_cap[0..nf_s]);
     }
 
     mtl.dmlx_mtl_enc_end(enc);
@@ -3507,19 +3557,13 @@ fn commitTreeBatchImpl(
 
     // Validate all host buffer wraps and allocate Metal CB + encoder BEFORE mutating
     // `deferred_gdn` or `paged_kv` seal state so any error leaves engine state clean.
-    var ple_bufs: [Q4_MAX_SLOTS]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_SLOTS;
-    var gdn_conv_bufs: [Q4_MAX_SLOTS][Q4_MAX_GDN]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_GDN} ** Q4_MAX_SLOTS;
+    var conv_slabs: [Q4_MAX_SLOTS]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_SLOTS;
     var full_k_bufs: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS;
     var full_v_bufs: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.BufSlice = .{.{vc.BufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS;
     for (0..bs) |b| {
         if (!do_slot[b]) continue;
-        ple_bufs[b] = e.cache_ple_conv_slot[b].wrap(dev, slots[b].ple_conv_state_ptr, slots[b].ple_conv_nbytes);
-        if (ple_bufs[b].buf == null) return -1;
-        for (0..ng) |gi_v| {
-            const gs = &slots[b].gdn_states.?[gi_v];
-            gdn_conv_bufs[b][gi_v] = e.cache_gdn_conv_slot[b][gi_v].wrap(dev, gs.conv_state_ptr, gs.conv_nbytes);
-            if (gdn_conv_bufs[b][gi_v].buf == null) return -1;
-        }
+        conv_slabs[b] = wrapQ4ConvSlab(e, dev, b, slots[b].gdn_states.?, ng, slots[b].ple_conv_state_ptr, slots[b].ple_conv_nbytes);
+        if (conv_slabs[b].buf == null) return -1;
         if (!(paged_commit and b == 0) and !is_seq[b]) {
             for (0..nf) |fi_v| {
                 const fs = &slots[b].full_states.?[fi_v];
@@ -3575,53 +3619,32 @@ fn commitTreeBatchImpl(
         }
     }
 
-    var dispatches: [64]shim.Dispatch = undefined;
-    var n_disp: usize = 0;
+    var ec = shim.EncoderCache{};
     for (0..bs) |b| {
         if (!do_slot[b]) continue;
-        const ple = ple_bufs[b];
-        var d = shim.Dispatch{
-            .pso = e.p_ple_commit_conv,
-            .grid = .{ 32, 1, 1 },
-            .tg = .{ 256, 1, 1 },
-        };
-        d.setBuf(0, ple.buf, ple.offset);
-        d.setBuf(1, e.b_ple_c_in, @as(usize, row_off[b]) * 8192 * 2);
-        d.setBuf(2, e.b_acc_path, b * Q4_MAX_L * @sizeOf(i32));
-        d.setBytes(3, &acc_lens[b]);
-        dispatches[n_disp] = d;
-        n_disp += 1;
+        vc.encodeCommitConvBatch(
+            enc,
+            &ec,
+            e.p_commit_conv_batch,
+            conv_slabs[b],
+            e.b_conv_replay_slab,
+            vc.bo(e.b_acc_path, b * Q4_MAX_L * @sizeOf(i32)),
+            e.b_conv_commit_descs,
+            8192,
+            @intCast(ng + 1),
+            row_off[b],
+            acc_lens[b],
+            null,
+        );
     }
 
-    var ec = shim.EncoderCache{};
-    var gi: usize = 0;
+    var dispatches: [64]shim.Dispatch = undefined;
+    var n_disp: usize = 0;
     var fi: usize = 0;
     var li: i32 = e.start_layer;
     while (li < e.num_layers) : (li += 1) {
         const lb = &e.layers[@intCast(li)];
-        if (lb.is_full == 0) {
-            const rp = &e.gdn_replay[gi];
-            for (0..bs) |b| {
-                if (!do_slot[b]) continue;
-                const conv = gdn_conv_bufs[b][gi];
-                if (n_disp == dispatches.len) {
-                    shim.dispatchBatch(enc, dispatches[0..n_disp]);
-                    n_disp = 0;
-                }
-                var d = shim.Dispatch{
-                    .pso = e.p_gdn_commit_conv,
-                    .grid = .{ 32, 1, 1 },
-                    .tg = .{ 256, 1, 1 },
-                };
-                d.setBuf(0, conv.buf, conv.offset);
-                d.setBuf(1, rp.in_all, @as(usize, row_off[b]) * 12352 * 2);
-                d.setBuf(2, e.b_acc_path, b * Q4_MAX_L * @sizeOf(i32));
-                d.setBytes(3, &acc_lens[b]);
-                dispatches[n_disp] = d;
-                n_disp += 1;
-            }
-            gi += 1;
-        } else {
+        if (lb.is_full != 0) {
             for (0..bs) |b| {
                 if (!do_slot[b]) continue;
                 const fs = &slots[b].full_states.?[fi];
@@ -4016,7 +4039,7 @@ fn prefillBatchImpl(
                 enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
                 ec.reset();
             }
-            encodeQ4PleSublayer(e, enc.?, &ec, &cur_h, &h_ping, lb, ple_conv[0..bs], row_off[0..bs], S_slot[0..bs], S, true);
+            encodeQ4PleSublayer(e, enc.?, &ec, &cur_h, &h_ping, lb, ple_conv[0..bs], vc.bo(e.b_ple_c_in, 0), row_off[0..bs], S_slot[0..bs], S, true);
             profStage(e, do_prof, &p_ple, &cb, &enc, &ec);
         }
 

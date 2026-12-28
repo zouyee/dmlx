@@ -48,6 +48,8 @@ pub const vit_ane_tests = @import("vision/vit_ane.zig");
 pub const lrfu_expert_cache_tests = @import("models/common/lrfu_expert_cache.zig");
 pub const streaming_moe_tests = @import("models/common/streaming_moe.zig");
 pub const prefix_slot_table_tests = @import("models/common/prefix_slot_table.zig");
+pub const state_slab_tests = @import("models/common/state_slab.zig");
+pub const verify_common_tests = @import("metal_infer/verify_common.zig");
 pub const native_weights_common_tests = @import("models/common/native_weights.zig");
 pub const native_adapter_tests = @import("models/common/native_adapter.zig");
 pub const graph_engine_tests = @import("models/common/graph_engine.zig");
@@ -143,6 +145,8 @@ test {
     _ = lrfu_expert_cache_tests;
     _ = streaming_moe_tests;
     _ = prefix_slot_table_tests;
+    _ = state_slab_tests;
+    _ = verify_common_tests;
     _ = native_weights_common_tests;
     _ = native_adapter_tests;
     _ = graph_engine_tests;

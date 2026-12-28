@@ -385,45 +385,6 @@ kernel void q38_gdn_verify_tail(
     *((device half4*)(out + row * 128u + lane * 4u)) = half4(vec<bfloat16_t, 4>((g * sig) * yw));
 }
 
-inline void q38_gdn_commit_conv_impl(device float* conv_state, const device bfloat16_t* qkv, const device int* path, int plen, uint ch) {
-    constexpr uint QKV = 10240;
-    if (ch >= QKV) return;
-    float old0 = conv_state[0 * QKV + ch], old1 = conv_state[1 * QKV + ch], old2 = conv_state[2 * QKV + ch];
-    float nw[3];
-    for (int s = 0; s < 3; ++s) {
-        int idx = plen - 3 + s;
-        if (idx < 0) {
-            int oi = 3 + idx;
-            nw[s] = (oi == 0) ? old0 : (oi == 1) ? old1 : old2;
-        } else {
-            nw[s] = float(qkv[uint(path[idx]) * QKV + ch]);
-        }
-    }
-    conv_state[0 * QKV + ch] = nw[0];
-    conv_state[1 * QKV + ch] = nw[1];
-    conv_state[2 * QKV + ch] = nw[2];
-}
-
-kernel void q38_gdn_commit_conv(
-    device float* conv_state     [[buffer(0)]],
-    const device bfloat16_t* qkv [[buffer(1)]],
-    const device int* path       [[buffer(2)]],
-    constant int* path_len_in    [[buffer(3)]],
-    uint ch                      [[thread_position_in_grid]]
-) {
-    q38_gdn_commit_conv_impl(conv_state, qkv, path, path_len_in[0], ch);
-}
-
-kernel void q38_gdn_commit_conv_gpu(
-    device float* conv_state     [[buffer(0)]],
-    const device bfloat16_t* qkv [[buffer(1)]],
-    const device int* path       [[buffer(2)]],
-    const device uint* acc_meta  [[buffer(3)]],
-    uint ch                      [[thread_position_in_grid]]
-) {
-    q38_gdn_commit_conv_impl(conv_state, qkv, path, int(acc_meta[0]), ch);
-}
-
 kernel void q38_gdn_commit_ssm(
     device bfloat16_t* s_io   [[buffer(0)]],
     const device float* k     [[buffer(1)]],

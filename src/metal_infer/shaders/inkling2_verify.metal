@@ -2188,16 +2188,6 @@ static inline void ink2_commit_kv_impl(
     }
 }
 
-kernel void ink2_commit_conv(
-    device bfloat16_t* st          [[buffer(0)]],
-    const device bfloat16_t* xin   [[buffer(1)]],
-    const device int* path         [[buffer(2)]],
-    constant uint* params          [[buffer(3)]], // [C, path_len]
-    uint ch                        [[thread_position_in_grid]]
-) {
-    ink2_commit_conv_impl<true>(st, xin, path, params[0], params[1], 1u, 0u, params[0], ch);
-}
-
 kernel void ink2_commit_kv(
     device bfloat16_t* k_slab      [[buffer(0)]],
     device bfloat16_t* v_slab      [[buffer(1)]],
@@ -3622,17 +3612,6 @@ kernel void ink2_tree_accept_gpu(
     uint tid                       [[thread_position_in_grid]])
 {
     dmlx_tree_accept_gpu_impl<false>(argmax_ids, verify_ids, parents, acc_path, nullptr, acc_meta, params[0], params[1], tid);
-}
-
-kernel void ink2_commit_conv_gpu(
-    device bfloat16_t* st          [[buffer(0)]],
-    const device bfloat16_t* xin   [[buffer(1)]],
-    const device int* path         [[buffer(2)]],
-    constant uint& C               [[buffer(3)]],
-    const device uint* acc_meta    [[buffer(4)]],
-    uint ch                        [[thread_position_in_grid]])
-{
-    ink2_commit_conv_impl<true>(st, xin, path, C, acc_meta[0], 1u, 0u, C, ch);
 }
 
 kernel void ink2_commit_kv_gpu(

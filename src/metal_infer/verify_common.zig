@@ -694,6 +694,65 @@ pub fn loadPsoTable(
     return ok;
 }
 
+/// Shared descriptor entry consumed by `dmlx_commit_conv_batch_*` in `metal_common.metal`.
+pub const DmlxConvCommitDesc = extern struct {
+    state_elem_off: u32 = 0,
+    tape_elem_off: u32 = 0,
+    channels: u32 = 0,
+    in_stride: u32 = 0,
+    taps: u32 = 3,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+/// Computes a zero-cost `BufSlice` offset inside an already-wrapped contiguous `StateSlab`.
+pub fn subSliceFromBase(base: BufSlice, base_ptr: ?*const anyopaque, elem_ptr: ?*const anyopaque) BufSlice {
+    const bp = base_ptr orelse return .{};
+    const ep = elem_ptr orelse return .{};
+    if (base.buf == null) return .{};
+    const b_addr = @intFromPtr(bp);
+    const e_addr = @intFromPtr(ep);
+    if (e_addr < b_addr) return .{};
+    return .{ .buf = base.buf, .offset = base.offset + (e_addr - b_addr) };
+}
+
+/// Allocates a shared Metal buffer populated with a static `DmlxConvCommitDesc` table.
+pub fn makeConvDescBuf(dev: *anyopaque, descs: []const DmlxConvCommitDesc, rl: ?*ResidencyList) ?*anyopaque {
+    const nbytes = descs.len * @sizeOf(DmlxConvCommitDesc);
+    const buf = allocShared(dev, nbytes, rl) orelse return null;
+    if (nbytes > 0) {
+        const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(buf) orelse return buf);
+        @memcpy(dst[0..nbytes], std.mem.sliceAsBytes(descs));
+    }
+    return buf;
+}
+
+/// Encodes a single 2D-grid dispatch updating all conv states in `conv_slab` for one batch slot.
+pub fn encodeCommitConvBatch(
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    pso: ?*anyopaque,
+    conv_slab: BufSlice,
+    tape_slab: ?*anyopaque,
+    path_buf: BufOff,
+    desc_buf: ?*anyopaque,
+    max_channels: u32,
+    num_entries: u32,
+    row_off: u32,
+    cpu_plen: ?u32,
+    gpu_acc_meta: ?*anyopaque,
+) void {
+    if (pso == null or conv_slab.buf == null or tape_slab == null or path_buf.buf == null or desc_buf == null or num_entries == 0 or max_channels == 0) return;
+    const ce = CmdEncoder.init(enc, ec);
+    const grid = [3]u32{ (max_channels + 255) / 256, num_entries, 1 };
+    if (cpu_plen) |plen| {
+        ce.runTg(pso, .{ conv_slab, tape_slab, path_buf, desc_buf, [2]u32{ row_off, plen } }, grid, .{ 256, 1, 1 });
+    } else if (gpu_acc_meta) |meta| {
+        ce.runTg(pso, .{ conv_slab, tape_slab, path_buf, desc_buf, meta, row_off }, grid, .{ 256, 1, 1 });
+    }
+}
+
 test "verify_common.releasePrefixedFields releases handles, arrays, and slices while skipping scalars" {
     const DummyEngine = struct {
         b_one: ?*anyopaque = null,
@@ -709,4 +768,163 @@ test "verify_common.releasePrefixedFields releases handles, arrays, and slices w
     try std.testing.expectEqual(@as(u32, 42), eng.b_cap);
     try std.testing.expect(eng.b_one == null);
     try std.testing.expect(eng.b_arr[0] == null and eng.b_arr[1] == null);
+}
+
+test "verify_common.dmlx_commit_conv_batch matches CPU reference on heterogeneous BF16 and F32 slabs" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = shim.compileLibrary(dev, "kernel void _dummy_conv_test() {}", true, false, 3, 2, "conv_batch_test") orelse return error.MetalCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_bf16 = shim.makePso(dev, lib, "dmlx_commit_conv_batch_bf16", "conv_test") orelse return error.MetalPsoFailed;
+    defer mtl.dmlx_mtl_release(p_bf16);
+    const p_bf16_gpu = shim.makePso(dev, lib, "dmlx_commit_conv_batch_bf16_gpu", "conv_test") orelse return error.MetalPsoFailed;
+    defer mtl.dmlx_mtl_release(p_bf16_gpu);
+    const p_f32 = shim.makePso(dev, lib, "dmlx_commit_conv_batch_f32_bf16", "conv_test") orelse return error.MetalPsoFailed;
+    defer mtl.dmlx_mtl_release(p_f32);
+    const p_f32_gpu = shim.makePso(dev, lib, "dmlx_commit_conv_batch_f32_bf16_gpu", "conv_test") orelse return error.MetalPsoFailed;
+    defer mtl.dmlx_mtl_release(p_f32_gpu);
+
+    // Heterogeneous BF16 test: entry 0 (W=3, C=16, in_stride=24) + entry 1 (W=9, C=32, in_stride=32).
+    const descs_bf16 = [_]DmlxConvCommitDesc{
+        .{ .state_elem_off = 0, .tape_elem_off = 0, .channels = 16, .in_stride = 24, .taps = 3 },
+        .{ .state_elem_off = 128, .tape_elem_off = 8 * 24, .channels = 32, .in_stride = 32, .taps = 9 },
+    };
+    const b_desc_bf16 = makeConvDescBuf(dev, &descs_bf16, null) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_desc_bf16);
+
+    const st_elems = 128 + 9 * 32;
+    const tp_elems = 8 * 24 + 8 * 32;
+    const b_st = allocShared(dev, st_elems * 2, null) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_st);
+    const b_tp = allocShared(dev, tp_elems * 2, null) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tp);
+    const b_path = allocShared(dev, 8 * 4, null) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_path);
+    const b_meta = allocShared(dev, 4 * 4, null) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_meta);
+
+    const st_ptr: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_st).?));
+    const tp_ptr: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_tp).?));
+    const path_ptr: [*]i32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_path).?));
+    const meta_ptr: [*]u32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_meta).?));
+
+    for (0..st_elems) |i| st_ptr[i] = f32ToBf16(@as(f32, @floatFromInt(i % 29)) + 1.0);
+    for (0..tp_elems) |i| tp_ptr[i] = f32ToBf16(@as(f32, @floatFromInt((i * 7) % 31)) + 100.0);
+    path_ptr[0] = 0;
+    path_ptr[1] = 2;
+    path_ptr[2] = 1;
+    meta_ptr[0] = 2; // plen = 2 (tests partial shift for W=3 and W=9)
+
+    var ref_bf16: [st_elems]u16 = undefined;
+    @memcpy(&ref_bf16, st_ptr[0..st_elems]);
+    const row_off: u32 = 3;
+    for ([_]u32{ 2, 3 }) |step_plen| {
+        const use_gpu = (step_plen == 3);
+        meta_ptr[0] = step_plen;
+        // Compute exact CPU reference before launching GPU.
+        for (descs_bf16) |d| {
+            var tmp: [9 * 32]u16 = undefined;
+            for (0..d.taps) |r| {
+                for (0..d.channels) |ch| {
+                    const idx = step_plen + r;
+                    tmp[r * d.channels + ch] = if (idx < d.taps)
+                        ref_bf16[d.state_elem_off + idx * d.channels + ch]
+                    else
+                        tp_ptr[d.tape_elem_off + (row_off + @as(u32, @intCast(path_ptr[idx - d.taps]))) * d.in_stride + ch];
+                }
+            }
+            for (0..d.taps) |r| {
+                for (0..d.channels) |ch| {
+                    ref_bf16[d.state_elem_off + r * d.channels + ch] = tmp[r * d.channels + ch];
+                }
+            }
+        }
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalCmdBufFailed;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
+        var ec: shim.EncoderCache = .{};
+        encodeCommitConvBatch(
+            enc,
+            &ec,
+            if (use_gpu) p_bf16_gpu else p_bf16,
+            .{ .buf = b_st, .offset = 0 },
+            b_tp,
+            bo(b_path, 0),
+            b_desc_bf16,
+            32,
+            2,
+            row_off,
+            if (use_gpu) null else step_plen,
+            if (use_gpu) b_meta else null,
+        );
+        mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+        mtl.dmlx_mtl_cmdbuf_commit(cb);
+        mtl.dmlx_mtl_cmdbuf_wait(cb);
+
+        for (descs_bf16) |d| {
+            const len = d.taps * d.channels;
+            try std.testing.expectEqualSlices(u16, ref_bf16[d.state_elem_off .. d.state_elem_off + len], st_ptr[d.state_elem_off .. d.state_elem_off + len]);
+        }
+    }
+
+    // F32 state <- BF16 tape test (Qwen3.8 layout: W=3, C=32).
+    const descs_f32 = [_]DmlxConvCommitDesc{
+        .{ .state_elem_off = 0, .tape_elem_off = 0, .channels = 32, .in_stride = 32, .taps = 3 },
+        .{ .state_elem_off = 96, .tape_elem_off = 8 * 32, .channels = 32, .in_stride = 32, .taps = 3 },
+    };
+    const b_desc_f32 = makeConvDescBuf(dev, &descs_f32, null) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_desc_f32);
+    const b_st_f32 = allocShared(dev, 192 * 4, null) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_st_f32);
+    const st_f32: [*]f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_st_f32).?));
+    var ref_f32: [192]f32 = undefined;
+    for (0..192) |i| {
+        st_f32[i] = @as(f32, @floatFromInt(i)) * 0.5;
+        ref_f32[i] = st_f32[i];
+    }
+    for ([_]u32{ 1, 2 }) |step_plen| {
+        const use_gpu = (step_plen == 2);
+        meta_ptr[0] = step_plen;
+        for (descs_f32) |d| {
+            var tmp: [96]f32 = undefined;
+            for (0..3) |r| {
+                for (0..32) |ch| {
+                    const idx = step_plen + r;
+                    tmp[r * 32 + ch] = if (idx < 3)
+                        ref_f32[d.state_elem_off + idx * 32 + ch]
+                    else
+                        bf16ToF32(tp_ptr[d.tape_elem_off + (1 + @as(u32, @intCast(path_ptr[idx - 3]))) * 32 + ch]);
+                }
+            }
+            @memcpy(ref_f32[d.state_elem_off .. d.state_elem_off + 96], &tmp);
+        }
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalCmdBufFailed;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
+        var ec: shim.EncoderCache = .{};
+        encodeCommitConvBatch(
+            enc,
+            &ec,
+            if (use_gpu) p_f32_gpu else p_f32,
+            .{ .buf = b_st_f32, .offset = 0 },
+            b_tp,
+            bo(b_path, 0),
+            b_desc_f32,
+            32,
+            2,
+            1,
+            if (use_gpu) null else step_plen,
+            if (use_gpu) b_meta else null,
+        );
+        mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+        mtl.dmlx_mtl_cmdbuf_commit(cb);
+        mtl.dmlx_mtl_cmdbuf_wait(cb);
+        try std.testing.expectEqualSlices(f32, &ref_f32, st_f32[0..192]);
+    }
 }

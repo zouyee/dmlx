@@ -2204,3 +2204,118 @@ inline void dmlx_sdpa_verify_q8_hd256_impl(
     const float gs = USE_BITMASK ? float(bfloat(1.0f / (1.0f + exp(-gv)))) : (1.0f / (1.0f + exp(-gv)));
     out_vec[tid] = OutT(bfloat(av * gs));
 }
+
+// ---------------------------------------------------------------------------
+// Shared batched 1D causal Conv state commit across contiguous StateSlab
+// ---------------------------------------------------------------------------
+struct DmlxConvCommitDesc {
+    uint state_elem_off;
+    uint tape_elem_off;
+    uint channels;
+    uint in_stride;
+    uint taps;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+template <typename StateT, typename InT>
+static inline void dmlx_commit_conv_batch_impl(
+    device StateT* conv_slab,
+    const device InT* tape_slab,
+    const device int* acc_path,
+    const device DmlxConvCommitDesc* descs,
+    uint row_off,
+    uint plen,
+    uint2 gid
+) {
+    const DmlxConvCommitDesc d = descs[gid.y];
+    const uint ch = gid.x;
+    if (ch >= d.channels) return;
+    const uint C = d.channels;
+    const uint W = d.taps;
+    device StateT* st = conv_slab + ulong(d.state_elem_off);
+    const device InT* src = tape_slab + ulong(d.tape_elem_off);
+    if (W == 3u) {
+        const StateT o0 = st[0ul * ulong(C) + ch];
+        const StateT o1 = st[1ul * ulong(C) + ch];
+        const StateT o2 = st[2ul * ulong(C) + ch];
+        StateT n0, n1, n2;
+        for (uint r = 0u; r < 3u; ++r) {
+            const uint idx = plen + r;
+            StateT val;
+            if (idx < 3u) {
+                val = (idx == 0u) ? o0 : ((idx == 1u) ? o1 : o2);
+            } else {
+                const int ap = acc_path[idx - 3u];
+                val = (ap >= 0) ? StateT(src[ulong(row_off + uint(ap)) * ulong(d.in_stride) + ch]) : StateT(0.0f);
+            }
+            if (r == 0u) n0 = val; else if (r == 1u) n1 = val; else n2 = val;
+        }
+        st[0ul * ulong(C) + ch] = n0;
+        st[1ul * ulong(C) + ch] = n1;
+        st[2ul * ulong(C) + ch] = n2;
+        return;
+    }
+    StateT nv[16];
+    for (uint r = 0u; r < W; ++r) {
+        const uint idx = plen + r;
+        if (idx < W) {
+            nv[r] = st[ulong(idx) * ulong(C) + ch];
+        } else {
+            const int ap = acc_path[idx - W];
+            nv[r] = (ap >= 0) ? StateT(src[ulong(row_off + uint(ap)) * ulong(d.in_stride) + ch]) : StateT(0.0f);
+        }
+    }
+    for (uint r = 0u; r < W; ++r) {
+        st[ulong(r) * ulong(C) + ch] = nv[r];
+    }
+}
+
+#ifndef DMLX_COMMON_HELPERS_ONLY
+kernel void dmlx_commit_conv_batch_bf16(
+    device bfloat16_t* conv_slab            [[buffer(0)]],
+    const device bfloat16_t* tape_slab      [[buffer(1)]],
+    const device int* acc_path              [[buffer(2)]],
+    const device DmlxConvCommitDesc* descs  [[buffer(3)]],
+    constant uint* meta                     [[buffer(4)]], // [row_off, plen]
+    uint2 gid                               [[thread_position_in_grid]]
+) {
+    dmlx_commit_conv_batch_impl<bfloat16_t, bfloat16_t>(conv_slab, tape_slab, acc_path, descs, meta[0], meta[1], gid);
+}
+
+kernel void dmlx_commit_conv_batch_bf16_gpu(
+    device bfloat16_t* conv_slab            [[buffer(0)]],
+    const device bfloat16_t* tape_slab      [[buffer(1)]],
+    const device int* acc_path              [[buffer(2)]],
+    const device DmlxConvCommitDesc* descs  [[buffer(3)]],
+    const device uint* acc_meta             [[buffer(4)]], // acc_meta[0] = plen
+    constant uint& row_off                  [[buffer(5)]],
+    uint2 gid                               [[thread_position_in_grid]]
+) {
+    dmlx_commit_conv_batch_impl<bfloat16_t, bfloat16_t>(conv_slab, tape_slab, acc_path, descs, row_off, acc_meta[0], gid);
+}
+
+kernel void dmlx_commit_conv_batch_f32_bf16(
+    device float* conv_slab                 [[buffer(0)]],
+    const device bfloat16_t* tape_slab      [[buffer(1)]],
+    const device int* acc_path              [[buffer(2)]],
+    const device DmlxConvCommitDesc* descs  [[buffer(3)]],
+    constant uint* meta                     [[buffer(4)]], // [row_off, plen]
+    uint2 gid                               [[thread_position_in_grid]]
+) {
+    dmlx_commit_conv_batch_impl<float, bfloat16_t>(conv_slab, tape_slab, acc_path, descs, meta[0], meta[1], gid);
+}
+
+kernel void dmlx_commit_conv_batch_f32_bf16_gpu(
+    device float* conv_slab                 [[buffer(0)]],
+    const device bfloat16_t* tape_slab      [[buffer(1)]],
+    const device int* acc_path              [[buffer(2)]],
+    const device DmlxConvCommitDesc* descs  [[buffer(3)]],
+    const device uint* acc_meta             [[buffer(4)]], // acc_meta[0] = plen
+    constant uint& row_off                  [[buffer(5)]],
+    uint2 gid                               [[thread_position_in_grid]]
+) {
+    dmlx_commit_conv_batch_impl<float, bfloat16_t>(conv_slab, tape_slab, acc_path, descs, row_off, acc_meta[0], gid);
+}
+#endif

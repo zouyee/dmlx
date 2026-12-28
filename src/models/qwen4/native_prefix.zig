@@ -39,9 +39,8 @@ const L2_MAX_ENTRIES: usize = 16;
 
 pub const NativePrefixSnap = struct {
     tokens: []u32 = &.{},
-    gdn_conv: [][]u8 = &.{},
-    gdn_ssm: [][]u8 = &.{},
-    ple_conv: []u8 = &.{},
+    conv_slab: []u8 = &.{},
+    ssm_slab: []u8 = &.{},
     ple_history: ple_mod.PleHistory = ple_mod.PleHistory.init(0),
     full_k: [][]u8 = &.{},
     full_v: [][]u8 = &.{},
@@ -63,9 +62,7 @@ pub const NativePrefixSnap = struct {
     }
 
     pub fn byteSize(self: *const NativePrefixSnap) usize {
-        var total: usize = self.tokens.len * @sizeOf(u32) + self.ple_conv.len;
-        for (self.gdn_conv) |b| total += b.len;
-        for (self.gdn_ssm) |b| total += b.len;
+        var total: usize = self.tokens.len * @sizeOf(u32) + self.conv_slab.len + self.ssm_slab.len;
         for (self.full_k) |b| total += b.len;
         for (self.full_v) |b| total += b.len;
         for (self.qsa_block_k) |b| total += b.len;
@@ -76,11 +73,8 @@ pub const NativePrefixSnap = struct {
 
     pub fn deinit(self: *NativePrefixSnap, allocator: std.mem.Allocator) void {
         if (self.tokens.len > 0) allocator.free(self.tokens);
-        for (self.gdn_conv) |b| if (b.len > 0) allocator.free(b);
-        if (self.gdn_conv.len > 0) allocator.free(self.gdn_conv);
-        for (self.gdn_ssm) |b| if (b.len > 0) allocator.free(b);
-        if (self.gdn_ssm.len > 0) allocator.free(self.gdn_ssm);
-        if (self.ple_conv.len > 0) allocator.free(self.ple_conv);
+        if (self.conv_slab.len > 0) allocator.free(self.conv_slab);
+        if (self.ssm_slab.len > 0) allocator.free(self.ssm_slab);
         for (self.full_k) |b| if (b.len > 0) allocator.free(b);
         if (self.full_k.len > 0) allocator.free(self.full_k);
         for (self.full_v) |b| if (b.len > 0) allocator.free(b);
@@ -555,29 +549,8 @@ pub const NativePrefixStore = struct {
         snap.qsa_pending_len = qsa_pending_len.*;
         snap.qsa_n_complete = qsa_n_complete.*;
 
-        const ple_bytes = states.ple.conv_state.nbytes();
-        snap.ple_conv = try self.allocator.alloc(u8, ple_bytes);
-        if (states.ple.conv_state.constPtr()) |p| {
-            @memcpy(snap.ple_conv, @as([*]const u8, @ptrCast(p))[0..ple_bytes]);
-        }
-
-        const n_gdn = states.gdn.len;
-        snap.gdn_conv = try self.allocator.alloc([]u8, n_gdn);
-        @memset(snap.gdn_conv, &.{});
-        snap.gdn_ssm = try self.allocator.alloc([]u8, n_gdn);
-        @memset(snap.gdn_ssm, &.{});
-        for (0..n_gdn) |gi| {
-            const cb = states.gdn[gi].conv_state.nbytes();
-            snap.gdn_conv[gi] = try self.allocator.alloc(u8, cb);
-            if (states.gdn[gi].conv_state.constPtr()) |p| {
-                @memcpy(snap.gdn_conv[gi], @as([*]const u8, @ptrCast(p))[0..cb]);
-            }
-            const sb = states.gdn[gi].ssm_state.nbytes();
-            snap.gdn_ssm[gi] = try self.allocator.alloc(u8, sb);
-            if (states.gdn[gi].ssm_state.constPtr()) |p| {
-                @memcpy(snap.gdn_ssm[gi], @as([*]const u8, @ptrCast(p))[0..sb]);
-            }
-        }
+        snap.conv_slab = try states.conv_slab.copyToHost(self.allocator);
+        snap.ssm_slab = try states.ssm_slab.copyToHost(self.allocator);
 
         const n_full = states.full.len;
         snap.full_k = try self.allocator.alloc([]u8, n_full);
@@ -646,18 +619,8 @@ pub const NativePrefixStore = struct {
         try states.ensureAllTailCaps(snap.full_offset);
 
         states.ple.history = snap.ple_history;
-        if (states.ple.conv_state.ptr()) |p| {
-            @memcpy(@as([*]u8, @ptrCast(p))[0..snap.ple_conv.len], snap.ple_conv);
-        }
-
-        for (0..states.gdn.len) |gi| {
-            if (states.gdn[gi].conv_state.ptr()) |p| {
-                @memcpy(@as([*]u8, @ptrCast(p))[0..snap.gdn_conv[gi].len], snap.gdn_conv[gi]);
-            }
-            if (states.gdn[gi].ssm_state.ptr()) |p| {
-                @memcpy(@as([*]u8, @ptrCast(p))[0..snap.gdn_ssm[gi].len], snap.gdn_ssm[gi]);
-            }
-        }
+        try states.conv_slab.restoreFromHost(snap.conv_slab);
+        try states.ssm_slab.restoreFromHost(snap.ssm_slab);
 
         for (0..states.full.len) |fi| {
             const fs = &states.full[fi];
