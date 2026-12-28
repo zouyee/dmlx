@@ -2272,7 +2272,7 @@ static inline void dmlx_commit_conv_batch_impl(
     }
 }
 
-#ifndef DMLX_COMMON_HELPERS_ONLY
+#if !defined(DMLX_COMMON_HELPERS_ONLY) || defined(DMLX_COMMON_NEED_CONV_COMMIT)
 kernel void dmlx_commit_conv_batch_bf16(
     device bfloat16_t* conv_slab            [[buffer(0)]],
     const device bfloat16_t* tape_slab      [[buffer(1)]],

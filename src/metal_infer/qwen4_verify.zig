@@ -1067,6 +1067,19 @@ var q4_pf_prof_s256_done: i32 = 0;
 // C-ABI Exports: Lifecycle
 // ----------------------------------------------------------------------------
 
+fn compileQ4VerifyLib(dev: *anyopaque, tag: [*:0]const u8) ?*anyopaque {
+    return shim.compileLibraryWithDefines(
+        dev,
+        "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_COMMON_NEED_CONV_COMMIT 1",
+        true,
+        shaders.dmlx_shader_qwen4_verify(),
+        false,
+        3,
+        2,
+        tag,
+    );
+}
+
 pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c) ?*Qwen4NativeEngine {
     const desc = desc_opt orelse return null;
     if (desc.num_layers <= desc.start_layer or desc.num_layers > @as(i32, Q4_MAX_LAYERS)) return null;
@@ -1096,7 +1109,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         return null;
     };
 
-    e.lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "qwen4_verify");
+    e.lib = compileQ4VerifyLib(dev, "qwen4_verify");
     const lib = e.lib orelse {
         e.deinit();
         alloc.destroy(e);
@@ -4438,8 +4451,13 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
     defer mtl.dmlx_mtl_release(queue);
 
-    const lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "q4_qsa_test") orelse return error.MetalLibraryCompileFailed;
+    const lib = compileQ4VerifyLib(dev, "q4_qsa_test") orelse return error.MetalLibraryCompileFailed;
     defer mtl.dmlx_mtl_release(lib);
+
+    const p_conv_batch = shim.makePso(dev, lib, "dmlx_commit_conv_batch_bf16", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_conv_batch);
+    const p_conv_batch_gpu = shim.makePso(dev, lib, "dmlx_commit_conv_batch_bf16_gpu", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_conv_batch_gpu);
 
     const p_build = shim.makePso(dev, lib, "q4_qsa_build_blocks", "t") orelse return error.PsoFailed;
     defer mtl.dmlx_mtl_release(p_build);
