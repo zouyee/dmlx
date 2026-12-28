@@ -10,27 +10,29 @@ struct DmlxGqaDecodeParams {
 };
 
 // Unified BF16 FlashDecoding Split-K core (HD in {128, 256}).
-// Each simdgroup owns one Q head and cooperatively stages 1 KV row/barrier, cutting KV DRAM bandwidth by gqa_group.
-template <uint HD, typename StageT>
-static inline void dmlx_gqa_decode_split_impl(
-    const device bfloat* q_in,
-    const device bfloat* k_slab,
-    const device bfloat* v_slab,
-    device float4* split_out,
-    device float2* split_ml,
-    device bfloat* attn_out,
-    constant DmlxGqaDecodeParams& prm,
-    threadgroup StageT ks[8][HD >> 2u],
-    threadgroup StageT vs[8][HD >> 2u],
-    uint tid,
-    uint kh,
-    uint sp
-) {
+// Each simdgroup owns one Q head and cooperatively stages 1 raw bfloat4 KV row
+// per barrier (4 KiB/TG at HD=128, 8 KiB/TG at HD=256 without FP16 range loss).
+template <uint HD>
+kernel void dmlx_gqa_decode_bf16_split_tpl(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_slab [[buffer(1)]],
+    const device bfloat* v_slab [[buffer(2)]],
+    device float4* split_out [[buffer(3)]],
+    device float2* split_ml [[buffer(4)]],
+    device bfloat* attn_out [[buffer(5)]],
+    constant DmlxGqaDecodeParams& prm [[buffer(6)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
     constexpr uint V4 = HD >> 7u;       // 1 for hd=128, 2 for hd=256
     constexpr uint STRIDE4 = HD >> 2u;  // 32 for hd=128, 64 for hd=256
+    threadgroup bfloat4 ks[8][STRIDE4], vs[8][STRIDE4];
+    const uint tid = tid3.x;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     const uint G = prm.gqa_group;
+    const uint kh = tgid.x;
+    const uint sp = tgid.y;
     const uint qh = kh * G + sg;
     const uint kv_len = prm.kv_len;
     const uint kv_cap = prm.kv_cap;
@@ -61,8 +63,8 @@ static inline void dmlx_gqa_decode_split_impl(
             #pragma unroll
             for (uint v = 0u; v < V4; ++v) {
                 const uint idx = lane + v * 32u;
-                ks[sg][idx] = StageT(float4(kb_head[off + v * 32u]));
-                vs[sg][idx] = StageT(float4(vb_head[off + v * 32u]));
+                ks[sg][idx] = kb_head[off + v * 32u];
+                vs[sg][idx] = vb_head[off + v * 32u];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -94,27 +96,6 @@ static inline void dmlx_gqa_decode_split_impl(
         #pragma unroll
         for (uint v = 0u; v < V4; ++v) split_out[out_idx * STRIDE4 + lane + v * 32u] = acc[v];
         if (lane == 0u) split_ml[out_idx] = float2(m, l);
-    }
-}
-
-template <uint HD>
-kernel void dmlx_gqa_decode_bf16_split_tpl(
-    const device bfloat* q_in [[buffer(0)]],
-    const device bfloat* k_slab [[buffer(1)]],
-    const device bfloat* v_slab [[buffer(2)]],
-    device float4* split_out [[buffer(3)]],
-    device float2* split_ml [[buffer(4)]],
-    device bfloat* attn_out [[buffer(5)]],
-    constant DmlxGqaDecodeParams& prm [[buffer(6)]],
-    uint3 tid3 [[thread_position_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]])
-{
-    if (HD == 128u) {
-        threadgroup float4 ks[8][HD >> 2u], vs[8][HD >> 2u];
-        dmlx_gqa_decode_split_impl<HD, float4>(q_in, k_slab, v_slab, split_out, split_ml, attn_out, prm, ks, vs, tid3.x, tgid.x, tgid.y);
-    } else {
-        threadgroup half4 ks[8][HD >> 2u], vs[8][HD >> 2u];
-        dmlx_gqa_decode_split_impl<HD, half4>(q_in, k_slab, v_slab, split_out, split_ml, attn_out, prm, ks, vs, tid3.x, tgid.x, tgid.y);
     }
 }
 

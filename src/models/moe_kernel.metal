@@ -13,17 +13,22 @@ static inline float fp8_e8m0_to_float(uint8_t s) {
     return as_type<float>((uint)s << 23);
 }
 
-constant float NIBBLE_TO_FLOAT[16] = {
-     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+// 32-byte constant half LUT fits in uniform registers; paired with direct
+// device float4/uint4 reads (0 B threadgroup memory on M3+ Dynamic Caching).
+constant half NIBBLE_TO_HALF[16] = {
+     0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
 };
 
-static inline float mxfp4_word_dot(uint32_t pw, float sf, const threadgroup float* x) {
-    float acc = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 8u; ++i) {
-        acc += NIBBLE_TO_FLOAT[(pw >> (i * 4u)) & 0xFu] * sf * x[i];
-    }
+static inline float mxfp4_word_dot_f4(uint32_t pw, float4 x0, float4 x1) {
+    float acc = float(NIBBLE_TO_HALF[pw & 0xFu]) * x0.x;
+    acc = fma(float(NIBBLE_TO_HALF[(pw >> 4u) & 0xFu]), x0.y, acc);
+    acc = fma(float(NIBBLE_TO_HALF[(pw >> 8u) & 0xFu]), x0.z, acc);
+    acc = fma(float(NIBBLE_TO_HALF[(pw >> 12u) & 0xFu]), x0.w, acc);
+    acc = fma(float(NIBBLE_TO_HALF[(pw >> 16u) & 0xFu]), x1.x, acc);
+    acc = fma(float(NIBBLE_TO_HALF[(pw >> 20u) & 0xFu]), x1.y, acc);
+    acc = fma(float(NIBBLE_TO_HALF[(pw >> 24u) & 0xFu]), x1.z, acc);
+    acc = fma(float(NIBBLE_TO_HALF[(pw >> 28u) & 0xFu]), x1.w, acc);
     return acc;
 }
 
@@ -61,46 +66,85 @@ static inline uint select_bucket6_slot(uint flat_row, constant uint* group_count
     return 6u;
 }
 
-// Shared MXFP4 gate+up+SwiGLU row dot over staged threadgroup input x_shared.
+// Direct-device MXFP4 gate+up+SwiGLU row dot (E8M0 scale hoisted per group).
 template <bool FROM_BLOB>
 static inline float mxfp4_gate_up_row_eval(
     device const uint32_t* g_row, device const uint8_t* g_s,
     device const uint32_t* u_row, device const uint8_t* u_s,
     device const uint32_t* blob, uint gs_byte_base, uint us_byte_base,
-    const threadgroup float* x_shared,
+    device const float* x,
     uint num_groups, uint group_size, uint simd_lane
 ) {
     const uint ppg = group_size / 8u;
+    device const float4* x4 = (device const float4*)x;
     float ga = 0.0f, ua = 0.0f;
-    for (uint g = simd_lane; g < num_groups; g += 32u) {
-        const float gsf = FROM_BLOB ? blob_e8m0_scale(blob, gs_byte_base + g) : fp8_e8m0_to_float(g_s[g]);
-        const float usf = FROM_BLOB ? blob_e8m0_scale(blob, us_byte_base + g) : fp8_e8m0_to_float(u_s[g]);
-        const uint bp = g * ppg, bx = g * group_size;
-        for (uint p = 0u; p < ppg; ++p) {
-            const uint x0 = bx + p * 8u;
-            ga += mxfp4_word_dot(g_row[bp + p], gsf, x_shared + x0);
-            ua += mxfp4_word_dot(u_row[bp + p], usf, x_shared + x0);
+    if (ppg == 4u) {
+        device const uint4* g4 = (device const uint4*)g_row;
+        device const uint4* u4 = (device const uint4*)u_row;
+        for (uint g = simd_lane; g < num_groups; g += 32u) {
+            const float gsf = FROM_BLOB ? blob_e8m0_scale(blob, gs_byte_base + g) : fp8_e8m0_to_float(g_s[g]);
+            const float usf = FROM_BLOB ? blob_e8m0_scale(blob, us_byte_base + g) : fp8_e8m0_to_float(u_s[g]);
+            const uint4 gw = g4[g], uw = u4[g];
+            device const float4* xp = x4 + g * 8u;
+            float gl = 0.0f, ul = 0.0f;
+            { const float4 a = xp[0], b = xp[1]; gl += mxfp4_word_dot_f4(gw.x, a, b); ul += mxfp4_word_dot_f4(uw.x, a, b); }
+            { const float4 a = xp[2], b = xp[3]; gl += mxfp4_word_dot_f4(gw.y, a, b); ul += mxfp4_word_dot_f4(uw.y, a, b); }
+            { const float4 a = xp[4], b = xp[5]; gl += mxfp4_word_dot_f4(gw.z, a, b); ul += mxfp4_word_dot_f4(uw.z, a, b); }
+            { const float4 a = xp[6], b = xp[7]; gl += mxfp4_word_dot_f4(gw.w, a, b); ul += mxfp4_word_dot_f4(uw.w, a, b); }
+            ga = fma(gl, gsf, ga);
+            ua = fma(ul, usf, ua);
+        }
+    } else {
+        for (uint g = simd_lane; g < num_groups; g += 32u) {
+            const float gsf = FROM_BLOB ? blob_e8m0_scale(blob, gs_byte_base + g) : fp8_e8m0_to_float(g_s[g]);
+            const float usf = FROM_BLOB ? blob_e8m0_scale(blob, us_byte_base + g) : fp8_e8m0_to_float(u_s[g]);
+            const uint bp = g * ppg, bx4 = g * (group_size / 4u);
+            float gl = 0.0f, ul = 0.0f;
+            for (uint p = 0u; p < ppg; ++p) {
+                const float4 a = x4[bx4 + p * 2u], b = x4[bx4 + p * 2u + 1u];
+                gl += mxfp4_word_dot_f4(g_row[bp + p], a, b);
+                ul += mxfp4_word_dot_f4(u_row[bp + p], a, b);
+            }
+            ga = fma(gl, gsf, ga);
+            ua = fma(ul, usf, ua);
         }
     }
     const float gv = simd_sum(ga), uv = simd_sum(ua);
     return (float)(bfloat)limited_swiglu_f(gv, uv);
 }
 
-// Shared MXFP4 down-projection row dot over staged threadgroup input x_shared.
+// Direct-device MXFP4 down-projection row dot (E8M0 scale hoisted per group).
 template <bool FROM_BLOB>
 static inline float mxfp4_down_row_eval(
     device const uint32_t* w_row, device const uint8_t* sc,
     device const uint32_t* blob, uint s_byte_base,
-    const threadgroup float* x_shared,
+    device const float* x,
     uint num_groups, uint group_size, uint simd_lane
 ) {
     const uint ppg = group_size / 8u;
+    device const float4* x4 = (device const float4*)x;
     float acc = 0.0f;
-    for (uint g = simd_lane; g < num_groups; g += 32u) {
-        const float sf = FROM_BLOB ? blob_e8m0_scale(blob, s_byte_base + g) : fp8_e8m0_to_float(sc[g]);
-        const uint bp = g * ppg, bx = g * group_size;
-        for (uint p = 0u; p < ppg; ++p) {
-            acc += mxfp4_word_dot(w_row[bp + p], sf, x_shared + bx + p * 8u);
+    if (ppg == 4u) {
+        device const uint4* w4 = (device const uint4*)w_row;
+        for (uint g = simd_lane; g < num_groups; g += 32u) {
+            const float sf = FROM_BLOB ? blob_e8m0_scale(blob, s_byte_base + g) : fp8_e8m0_to_float(sc[g]);
+            const uint4 w = w4[g];
+            device const float4* xp = x4 + g * 8u;
+            float l = mxfp4_word_dot_f4(w.x, xp[0], xp[1]);
+            l += mxfp4_word_dot_f4(w.y, xp[2], xp[3]);
+            l += mxfp4_word_dot_f4(w.z, xp[4], xp[5]);
+            l += mxfp4_word_dot_f4(w.w, xp[6], xp[7]);
+            acc = fma(l, sf, acc);
+        }
+    } else {
+        for (uint g = simd_lane; g < num_groups; g += 32u) {
+            const float sf = FROM_BLOB ? blob_e8m0_scale(blob, s_byte_base + g) : fp8_e8m0_to_float(sc[g]);
+            const uint bp = g * ppg, bx4 = g * (group_size / 4u);
+            float l = 0.0f;
+            for (uint p = 0u; p < ppg; ++p) {
+                l += mxfp4_word_dot_f4(w_row[bp + p], x4[bx4 + p * 2u], x4[bx4 + p * 2u + 1u]);
+            }
+            acc = fma(l, sf, acc);
         }
     }
     return (float)(bfloat)simd_sum(acc);
@@ -112,18 +156,15 @@ kernel void fused_gate_up_swiglu(
     device const float* x [[buffer(4)]], device float* out [[buffer(5)]],
     constant uint& out_dim [[buffer(6)]], constant uint& in_dim [[buffer(7)]],
     constant uint& group_size [[buffer(8)]],
-    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float x_shared[4096];
-    for (uint i = lid; i < in_dim; i += 256u) x_shared[i] = x[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid * 8u + simd_group;
     if (row >= out_dim) return;
     const uint pc = in_dim / 8u, ng = in_dim / group_size;
     const float val = mxfp4_gate_up_row_eval<false>(
         gate_W + row * pc, gate_s + row * ng, up_W + row * pc, up_s + row * ng,
-        nullptr, 0u, 0u, x_shared, ng, group_size, simd_lane);
+        nullptr, 0u, 0u, x, ng, group_size, simd_lane);
     if (simd_lane == 0u) out[row] = val;
 }
 
@@ -132,17 +173,14 @@ kernel void dequant_matvec_4bit(
     device const float* x [[buffer(2)]], device float* out [[buffer(3)]],
     constant uint& out_dim [[buffer(4)]], constant uint& in_dim [[buffer(5)]],
     constant uint& group_size [[buffer(6)]],
-    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float x_shared[4096];
-    for (uint i = lid; i < in_dim; i += 256u) x_shared[i] = x[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid * 8u + simd_group;
     if (row >= out_dim) return;
     const uint pc = in_dim / 8u, ng = in_dim / group_size;
     const float val = mxfp4_down_row_eval<false>(
-        W_packed + row * pc, scales + row * ng, nullptr, 0u, x_shared, ng, group_size, simd_lane);
+        W_packed + row * pc, scales + row * ng, nullptr, 0u, x, ng, group_size, simd_lane);
     if (simd_lane == 0u) out[row] = val;
 }
 
@@ -172,21 +210,17 @@ kernel void bucket_mxfp4_gate_up_swiglu(
     device const float* input_rows [[buffer(4)]], device float* output_rows [[buffer(5)]],
     constant uint& bucket_count [[buffer(6)]], constant uint& out_dim [[buffer(7)]],
     constant uint& in_dim [[buffer(8)]], constant uint& group_size [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
     const uint token = tgid.y;
-    const bool valid = token < bucket_count;
-    threadgroup float x_shared[4096];
-    for (uint c = lid; c < in_dim; c += 256u) x_shared[c] = valid ? input_rows[(size_t)token * in_dim + c] : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid.x * 8u + simd_group;
-    if (!valid || row >= out_dim) return;
+    if (token >= bucket_count || row >= out_dim) return;
     const uint pc = in_dim / 8u, ng = in_dim / group_size;
     const float val = mxfp4_gate_up_row_eval<false>(
         gate_W + (size_t)row * pc, gate_s + (size_t)row * ng,
         up_W + (size_t)row * pc, up_s + (size_t)row * ng,
-        nullptr, 0u, 0u, x_shared, ng, group_size, simd_lane);
+        nullptr, 0u, 0u, input_rows + (size_t)token * in_dim, ng, group_size, simd_lane);
     if (simd_lane == 0u) output_rows[(size_t)token * out_dim + row] = val;
 }
 
@@ -195,19 +229,16 @@ kernel void bucket_mxfp4_down(
     device const float* input_rows [[buffer(2)]], device float* output_rows [[buffer(3)]],
     constant uint& bucket_count [[buffer(4)]], constant uint& out_dim [[buffer(5)]],
     constant uint& in_dim [[buffer(6)]], constant uint& group_size [[buffer(7)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
     const uint token = tgid.y;
-    const bool valid = token < bucket_count;
-    threadgroup float x_shared[4096];
-    for (uint c = lid; c < in_dim; c += 256u) x_shared[c] = valid ? input_rows[(size_t)token * in_dim + c] : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid.x * 8u + simd_group;
-    if (!valid || row >= out_dim) return;
+    if (token >= bucket_count || row >= out_dim) return;
     const uint pc = in_dim / 8u, ng = in_dim / group_size;
     const float val = mxfp4_down_row_eval<false>(
-        weights + (size_t)row * pc, scales + (size_t)row * ng, nullptr, 0u, x_shared, ng, group_size, simd_lane);
+        weights + (size_t)row * pc, scales + (size_t)row * ng,
+        nullptr, 0u, input_rows + (size_t)token * in_dim, ng, group_size, simd_lane);
     if (simd_lane == 0u) output_rows[(size_t)token * out_dim + row] = val;
 }
 
@@ -224,21 +255,18 @@ kernel void bucket6_mxfp4_gate_up_swiglu(
     device const uint32_t* blob4 [[buffer(4)]], device const uint32_t* blob5 [[buffer(5)]],
     device const float* input_rows [[buffer(6)]], device float* output_rows [[buffer(7)]],
     constant uint& group_base [[buffer(8)]], constant uint* group_counts [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
     const uint slot = select_bucket6_slot(tgid.y, group_counts);
-    const bool valid = slot < 6u;
-    const uint bucket_row = group_base + tgid.y;
-    threadgroup float x_shared[4096];
-    for (uint c = lid; c < 4096u; c += 256u) x_shared[c] = valid ? input_rows[(size_t)bucket_row * 4096u + c] : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid.x * 8u + simd_group;
-    if (!valid || row >= 2048u) return;
+    if (slot >= 6u || row >= 2048u) return;
+    const uint bucket_row = group_base + tgid.y;
     device const uint32_t* blob = select_blob6(slot, blob0, blob1, blob2, blob3, blob4, blob5);
     const float val = mxfp4_gate_up_row_eval<true>(
         blob + (size_t)row * 512u, nullptr, blob + BLOB_UP_W_U32 + (size_t)row * 512u, nullptr,
-        blob, BLOB_GATE_S_BYTE + row * 128u, BLOB_UP_S_BYTE + row * 128u, x_shared, 128u, 32u, simd_lane);
+        blob, BLOB_GATE_S_BYTE + row * 128u, BLOB_UP_S_BYTE + row * 128u,
+        input_rows + (size_t)bucket_row * 4096u, 128u, 32u, simd_lane);
     if (simd_lane == 0u) output_rows[(size_t)bucket_row * 2048u + row] = val;
 }
 
@@ -248,21 +276,18 @@ kernel void bucket6_mxfp4_down(
     device const uint32_t* blob4 [[buffer(4)]], device const uint32_t* blob5 [[buffer(5)]],
     device const float* input_rows [[buffer(6)]], device float* output_rows [[buffer(7)]],
     constant uint& group_base [[buffer(8)]], constant uint* group_counts [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
     const uint slot = select_bucket6_slot(tgid.y, group_counts);
-    const bool valid = slot < 6u;
-    const uint bucket_row = group_base + tgid.y;
-    threadgroup float x_shared[2048];
-    for (uint c = lid; c < 2048u; c += 256u) x_shared[c] = valid ? input_rows[(size_t)bucket_row * 2048u + c] : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid.x * 8u + simd_group;
-    if (!valid || row >= 4096u) return;
+    if (slot >= 6u || row >= 4096u) return;
+    const uint bucket_row = group_base + tgid.y;
     device const uint32_t* blob = select_blob6(slot, blob0, blob1, blob2, blob3, blob4, blob5);
     const float val = mxfp4_down_row_eval<true>(
         blob + BLOB_DOWN_W_U32 + (size_t)row * 256u, nullptr,
-        blob, BLOB_DOWN_S_BYTE + row * 64u, x_shared, 64u, 32u, simd_lane);
+        blob, BLOB_DOWN_S_BYTE + row * 64u,
+        input_rows + (size_t)bucket_row * 2048u, 64u, 32u, simd_lane);
     if (simd_lane == 0u) output_rows[(size_t)bucket_row * 4096u + row] = val;
 }
 
@@ -295,18 +320,15 @@ kernel void gather6_gate_up_swiglu(
     device const uint32_t* blob2 [[buffer(2)]], device const uint32_t* blob3 [[buffer(3)]],
     device const uint32_t* blob4 [[buffer(4)]], device const uint32_t* blob5 [[buffer(5)]],
     device const float* x [[buffer(6)]], device float* out [[buffer(7)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint3 lid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float x_shared[4096];
-    for (uint i = lid3.x; i < 4096u; i += 256u) x_shared[i] = x[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid.x * 8u + simd_group;
     if (row >= 2048u) return;
     device const uint32_t* blob = select_blob6(tgid.y, blob0, blob1, blob2, blob3, blob4, blob5);
     const float val = mxfp4_gate_up_row_eval<true>(
         blob + (size_t)row * 512u, nullptr, blob + BLOB_UP_W_U32 + (size_t)row * 512u, nullptr,
-        blob, BLOB_GATE_S_BYTE + row * 128u, BLOB_UP_S_BYTE + row * 128u, x_shared, 128u, 32u, simd_lane);
+        blob, BLOB_GATE_S_BYTE + row * 128u, BLOB_UP_S_BYTE + row * 128u, x, 128u, 32u, simd_lane);
     if (simd_lane == 0u) out[tgid.y * 2048u + row] = val;
 }
 
@@ -315,19 +337,15 @@ kernel void gather6_down(
     device const uint32_t* blob2 [[buffer(2)]], device const uint32_t* blob3 [[buffer(3)]],
     device const uint32_t* blob4 [[buffer(4)]], device const uint32_t* blob5 [[buffer(5)]],
     device const float* x_mid [[buffer(6)]], device float* out [[buffer(7)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint3 lid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float x_shared[2048];
-    device const float* my_xmid = x_mid + tgid.y * 2048u;
-    for (uint i = lid3.x; i < 2048u; i += 256u) x_shared[i] = my_xmid[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid.x * 8u + simd_group;
     if (row >= 4096u) return;
     device const uint32_t* blob = select_blob6(tgid.y, blob0, blob1, blob2, blob3, blob4, blob5);
     const float val = mxfp4_down_row_eval<true>(
         blob + BLOB_DOWN_W_U32 + (size_t)row * 256u, nullptr,
-        blob, BLOB_DOWN_S_BYTE + row * 64u, x_shared, 64u, 32u, simd_lane);
+        blob, BLOB_DOWN_S_BYTE + row * 64u, x_mid + tgid.y * 2048u, 64u, 32u, simd_lane);
     if (simd_lane == 0u) out[tgid.y * 4096u + row] = val;
 }
 
@@ -688,29 +706,25 @@ kernel void dequant_matvec_int8_e8m0(
     device const float* x [[buffer(2)]], device float* out [[buffer(3)]],
     constant uint& out_dim [[buffer(4)]], constant uint& in_dim [[buffer(5)]],
     constant uint& block_size [[buffer(6)]],
-    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float x_shared[4096];
-    for (uint i = lid; i < in_dim; i += 256u) x_shared[i] = x[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid * 8u + simd_group;
     if (row >= out_dim) return;
 
     const uint ng = in_dim / block_size;
-    device const int8_t* wr = W + row * in_dim;
-    device const uint8_t* sc = scales + row * ng;
+    const uint n4 = block_size >> 2u;
+    device const int8_t* wr = W + (size_t)row * in_dim;
+    device const uint8_t* sc = scales + (size_t)row * ng;
     float acc = 0.0f;
     for (uint g = simd_lane; g < ng; g += 32u) {
         const float sf = fp8_e8m0_to_float(sc[g]);
         const uint base_idx = g * block_size;
+        device const char4* w4 = (device const char4*)(wr + base_idx);
+        device const float4* x4 = (device const float4*)(x + base_idx);
         float local_acc = 0.0f;
-        for (uint i = 0u; i < block_size; i += 4u) {
-            const uint idx = base_idx + i;
-            local_acc += (float)wr[idx] * x_shared[idx] + (float)wr[idx + 1u] * x_shared[idx + 1u]
-                       + (float)wr[idx + 2u] * x_shared[idx + 2u] + (float)wr[idx + 3u] * x_shared[idx + 3u];
-        }
-        acc += local_acc * sf;
+        for (uint i = 0u; i < n4; ++i) local_acc += dot(float4(w4[i]), x4[i]);
+        acc = fma(local_acc, sf, acc);
     }
     const float sum = simd_sum(acc);
     if (simd_lane == 0u) out[row] = sum;
@@ -722,30 +736,31 @@ kernel void fused_gate_up_swiglu_int8_e8m0(
     device const float* x [[buffer(4)]], device float* out [[buffer(5)]],
     constant uint& out_dim [[buffer(6)]], constant uint& in_dim [[buffer(7)]],
     constant uint& block_size [[buffer(8)]],
-    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float x_shared[4096];
-    for (uint i = lid; i < in_dim; i += 256u) x_shared[i] = x[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tgid * 8u + simd_group;
     if (row >= out_dim) return;
 
     const uint ng = in_dim / block_size;
-    device const int8_t* g_row = gate_W + row * in_dim, *u_row = up_W + row * in_dim;
-    device const uint8_t* g_s = gate_s + row * ng, *u_s = up_s + row * ng;
+    const uint n4 = block_size >> 2u;
+    device const int8_t* g_row = gate_W + (size_t)row * in_dim, *u_row = up_W + (size_t)row * in_dim;
+    device const uint8_t* g_s = gate_s + (size_t)row * ng, *u_s = up_s + (size_t)row * ng;
     float ga = 0.0f, ua = 0.0f;
     for (uint g = simd_lane; g < ng; g += 32u) {
         const float gsf = fp8_e8m0_to_float(g_s[g]), usf = fp8_e8m0_to_float(u_s[g]);
         const uint base_idx = g * block_size;
+        device const char4* g4 = (device const char4*)(g_row + base_idx);
+        device const char4* u4 = (device const char4*)(u_row + base_idx);
+        device const float4* x4 = (device const float4*)(x + base_idx);
         float gl = 0.0f, ul = 0.0f;
-        for (uint i = 0u; i < block_size; i += 4u) {
-            const uint idx = base_idx + i;
-            const float x0 = x_shared[idx], x1 = x_shared[idx + 1u], x2 = x_shared[idx + 2u], x3 = x_shared[idx + 3u];
-            gl += (float)g_row[idx] * x0 + (float)g_row[idx + 1u] * x1 + (float)g_row[idx + 2u] * x2 + (float)g_row[idx + 3u] * x3;
-            ul += (float)u_row[idx] * x0 + (float)u_row[idx + 1u] * x1 + (float)u_row[idx + 2u] * x2 + (float)u_row[idx + 3u] * x3;
+        for (uint i = 0u; i < n4; ++i) {
+            const float4 xv = x4[i];
+            gl += dot(float4(g4[i]), xv);
+            ul += dot(float4(u4[i]), xv);
         }
-        ga += gl * gsf; ua += ul * usf;
+        ga = fma(gl, gsf, ga);
+        ua = fma(ul, usf, ua);
     }
     const float gv = simd_sum(ga), uv = simd_sum(ua);
     if (simd_lane == 0u) out[row] = limited_swiglu_f(gv, uv);
