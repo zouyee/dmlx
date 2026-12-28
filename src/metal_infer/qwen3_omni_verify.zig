@@ -1257,7 +1257,6 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     }
 
     if (opts.compute_last_logits != 0) {
-        const logits_buf = logits_buf_opt.?;
         const all_rows = (!is_embeds and opts.compute_last_logits == 2);
         const last_h_off: usize = if (all_rows) 0 else @as(usize, B - 1) * 2048 * 2;
         const n_vocab: u32 = @intCast(eng.vocab_size);
@@ -1265,14 +1264,20 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
 
         ce.runTg(if (all_rows) eng.p_rmsnorm_batch else eng.p_rmsnorm, .{ vc.bo(eng.pf_h, last_h_off), eng.final_norm, eng.pf_normed, eps }, .{ 1, if (all_rows) B else 1, 1 }, .{ 256, 1, 1 });
 
-        if (all_rows) {
-            ce.runTg(eng.p_q4_gemv_batch, .{ eng.pf_normed, &eng.lm_head, logits_buf, [4]u32{ 2048, n_vocab, 0, B } }, .{ vocab_tgs, 1, 1 }, .{ 128, 1, 1 });
+        const used_fused_argmax = !all_rows and opts.out_last_logits_bf16 == null and opts.out_last_token_id != null and
+            lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc, false, eng.pf_normed, 0, true, false, &eng.lm_head, eng.b_argmax_tok, 0, 1, 2048, @intCast(n_vocab));
+        if (used_fused_argmax) {
+            ce.reset();
         } else {
-            ce.runTg(eng.p_q4_gemv, .{ eng.pf_normed, &eng.lm_head, logits_buf, @as(u32, 2048), n_vocab, @as(u32, 0) }, .{ vocab_tgs, 1, 1 }, .{ 128, 1, 1 });
-        }
-
-        if (opts.out_last_token_id != null and eng.p_argmax_bf16 != null) {
-            ce.runTg(eng.p_argmax_bf16, .{ logits_buf, eng.b_argmax_tok, n_vocab }, .{ 1, if (all_rows) B else 1, 1 }, .{ 256, 1, 1 });
+            const logits_buf = logits_buf_opt.?;
+            if (all_rows) {
+                ce.runTg(eng.p_q4_gemv_batch, .{ eng.pf_normed, &eng.lm_head, logits_buf, [4]u32{ 2048, n_vocab, 0, B } }, .{ vocab_tgs, 1, 1 }, .{ 128, 1, 1 });
+            } else {
+                ce.runTg(eng.p_q4_gemv, .{ eng.pf_normed, &eng.lm_head, logits_buf, @as(u32, 2048), n_vocab, @as(u32, 0) }, .{ vocab_tgs, 1, 1 }, .{ 128, 1, 1 });
+            }
+            if (opts.out_last_token_id != null and eng.p_argmax_bf16 != null) {
+                ce.runTg(eng.p_argmax_bf16, .{ logits_buf, eng.b_argmax_tok, n_vocab }, .{ 1, if (all_rows) B else 1, 1 }, .{ 256, 1, 1 });
+            }
         }
     }
 

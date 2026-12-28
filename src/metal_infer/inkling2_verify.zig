@@ -2143,7 +2143,8 @@ fn encodeVisitPf(
     const local = lb.is_local != 0;
     const has_prior: u32 = if (vs.cache_offset > 0) 1 else 0;
     const s_tiles8: u32 = (Su + 7) / 8;
-    const use_gemm64 = (S >= 128 and eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0);
+    const min_gemm64_m: i32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0) 17 else 65;
+    const use_gemm64 = (S >= min_gemm64_m and eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0);
     const scr = eng.prefillScratch();
     const stream_bytes_f: usize = PF_MAX_L * @as(usize, H) * 4;
 
@@ -2462,6 +2463,11 @@ fn encodeVisitPf(
         }
         const prm = [5]u32{ H, @intCast(2 * eng.I), @intCast(eng.top_k), vc.f32Bits(eng.mlp_gate_softcap), vc.f32Bits(eng.mlp_up_softcap) };
         const ce_u = vc.CmdEncoder.init(enc, ec);
+        if (use_wide_moe) {
+            // Zero pf_moe_pair_out concurrently with wide_up (disjoint buffers) to eliminate a per-layer barrier.
+            const total_elems4: u32 = (Su * H) >> 2;
+            ce_u.runTg(eng.p_pf_zero_f32, .{ eng.pf_moe_pair_out, total_elems4 }, .{ (total_elems4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        }
         if (use_wide_nvfp4) {
             ce_u.runTg(eng.p_pf_moe_nvfp4_wide_up, .{ eng.pf_moe_xs, lb.gate_up_experts.w, lb.gate_up_experts.scales, lb.gate_up_experts.global_scale, eng.pf_active_meta, eng.pf_moe_act, prm }, .{ @intCast(@divTrunc(2 * eng.I, 64)), max_tiles, 1 }, .{ 128, 1, 1 });
         } else if (use_wide_mxfp8) {
@@ -2483,8 +2489,6 @@ fn encodeVisitPf(
         const ce_d = vc.CmdEncoder.init(enc, ec);
         if (use_wide_moe) {
             const total_elems4: u32 = (Su * H) >> 2;
-            ce_d.runTg(eng.p_pf_zero_f32, .{ eng.pf_moe_pair_out, total_elems4 }, .{ (total_elems4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
-            maybeBarrier(enc, prof);
             if (use_wide_nvfp4) {
                 ce_d.runTg(eng.p_pf_moe_nvfp4_wide_down, .{ eng.pf_moe_act, lb.down_experts.w, lb.down_experts.scales, lb.down_experts.global_scale, eng.pf_rowmap, eng.pf_active_meta, eng.pf_rw, eng.pf_moe_pair_out }, .{ H / 64, max_tiles, 1 }, .{ 128, 1, 1 });
             } else {

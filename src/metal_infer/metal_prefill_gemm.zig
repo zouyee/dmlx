@@ -275,7 +275,11 @@ fn createGemmImpl(
     const raw_dev = borrowed_dev orelse return null;
     const raw_queue = borrowed_queue orelse return null;
 
-    const lib = shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_prefill_gemm(), true, true, 3, 2, "metal_prefill_gemm") orelse return null;
+    const defines: [*:0]const u8 = if (@import("builtin").is_test)
+        "#define DMLX_COMMON_HELPERS_ONLY 1"
+    else
+        "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_SKIP_TEST_GS_KERNELS 1";
+    const lib = shim.compileLibraryWithDefines(raw_dev, defines, true, shaders.dmlx_shader_metal_prefill_gemm(), true, 3, 2, "metal_prefill_gemm") orelse return null;
     defer shim.c_api.dmlx_mtl_release(lib);
 
     const g = std.heap.c_allocator.create(DmlxPrefillGemmImpl) catch return null;

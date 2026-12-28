@@ -9,6 +9,7 @@
 //! Indirect Command Buffer (ICB) recording with KV-epoch invalidation.
 
 const std = @import("std");
+const shaders = @import("shaders.zig");
 
 pub const MAX_BIND_BUFS: usize = 16;
 
@@ -283,6 +284,44 @@ pub fn compileLibrary(
     ) orelse return null;
     libCacheStore(dev, hash, slice.len, flags, lang_major, lang_minor, lib);
     return lib;
+}
+
+pub fn compileLibraryWithDefines(
+    dev: *anyopaque,
+    defines: [*:0]const u8,
+    include_common: bool,
+    src: [*:0]const u8,
+    fast_math: bool,
+    lang_major: u32,
+    lang_minor: u32,
+    tag: [*:0]const u8,
+) ?*anyopaque {
+    if (include_common) {
+        const srcs = [_][*:0]const u8{ defines, shaders.dmlx_shader_metal_common(), src };
+        return compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
+    }
+    const srcs = [_][*:0]const u8{ defines, src };
+    return compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
+}
+
+pub fn compileLibraryHelpersOnly(
+    dev: *anyopaque,
+    src: [*:0]const u8,
+    fast_math: bool,
+    lang_major: u32,
+    lang_minor: u32,
+    tag: [*:0]const u8,
+) ?*anyopaque {
+    return compileLibraryWithDefines(
+        dev,
+        "#define DMLX_COMMON_HELPERS_ONLY 1",
+        true,
+        src,
+        fast_math,
+        lang_major,
+        lang_minor,
+        tag,
+    );
 }
 
 pub fn makePso(dev: *anyopaque, lib: *anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque {

@@ -491,7 +491,7 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
         shim.c_api.dmlx_mtl_release(dev);
         return null;
     };
-    const lib = shim.compileLibrary(dev, shaders.dmlx_shader_code2wav_native(), true, true, 0, 0, "code2wav_native") orelse {
+    const lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_code2wav_native(), true, 0, 0, "code2wav_native") orelse {
         shim.c_api.dmlx_mtl_release(queue);
         shim.c_api.dmlx_mtl_release(dev);
         return null;

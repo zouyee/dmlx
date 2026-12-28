@@ -28,11 +28,14 @@ const DmlxPrefillAttnParams = extern struct {
     gate_head_offset: u32,
     scale_log2: f32,
     has_bidir: u32,
+    q_blocks_per_tg: u32,
+    k_eq_v: u32,
 };
 
 pub const DmlxPrefillAttnImpl = struct {
     dev: ?*anyopaque = null,
     queue: ?*anyopaque = null,
+    lib: ?*anyopaque = null,
     pso: [2][3][2][2]?*anyopaque = .{.{.{.{ null, null }} ** 2} ** 3} ** 2,
 
     fn deinit(self: *DmlxPrefillAttnImpl) void {
@@ -45,8 +48,18 @@ pub const DmlxPrefillAttnImpl = struct {
                 }
             }
         }
+        shim.release(&self.lib);
         shim.release(&self.queue);
         shim.release(&self.dev);
+    }
+
+    fn getPso(self: *DmlxPrefillAttnImpl, qi: usize, hi: usize, oi: usize, gi: usize) ?*anyopaque {
+        if (self.pso[qi][hi][oi][gi]) |p| return p;
+        const dev = self.dev orelse return null;
+        const lib = self.lib orelse return null;
+        const p = shim.makePso(dev, lib, k_prefill_attn_names[qi][hi][oi][gi], "metal_prefill_attn") orelse return null;
+        self.pso[qi][hi][oi][gi] = p;
+        return p;
     }
 };
 
@@ -85,27 +98,16 @@ fn createPrefillAttnImpl(borrowed_dev: ?*anyopaque, borrowed_queue: ?*anyopaque)
     const raw_dev = borrowed_dev orelse return null;
     const raw_queue = borrowed_queue orelse return null;
     const lib = shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_prefill_attn(), false, true, 3, 1, "metal_prefill_attn") orelse return null;
-    defer shim.c_api.dmlx_mtl_release(lib);
 
-    const a = std.heap.c_allocator.create(DmlxPrefillAttnImpl) catch return null;
+    const a = std.heap.c_allocator.create(DmlxPrefillAttnImpl) catch {
+        shim.c_api.dmlx_mtl_release(lib);
+        return null;
+    };
     a.* = .{
         .dev = shim.retain(raw_dev),
         .queue = shim.retain(raw_queue),
+        .lib = lib,
     };
-    for (0..2) |qi| {
-        for (0..3) |hi| {
-            for (0..2) |oi| {
-                for (0..2) |gi| {
-                    const pso = shim.makePso(raw_dev, lib, k_prefill_attn_names[qi][hi][oi][gi], "metal_prefill_attn") orelse {
-                        a.deinit();
-                        std.heap.c_allocator.destroy(a);
-                        return null;
-                    };
-                    a.pso[qi][hi][oi][gi] = pso;
-                }
-            }
-        }
-    }
     return a;
 }
 
@@ -171,7 +173,7 @@ pub export fn dmlx_prefill_attn_encode(
     }
     const out_idx: usize = if (d.out_is_f16 != 0) 1 else 0;
     const gate_idx: usize = if (d.gate_buf != null) 1 else 0;
-    const pso = a.pso[kv_q8_idx][hd_idx][out_idx][gate_idx] orelse return -1;
+    const pso = a.getPso(kv_q8_idx, hd_idx, out_idx, gate_idx) orelse return -1;
 
     const pk = if (d.prefix_len > 0) d.prefix_k_slab else d.k_slab;
     const pk_off = if (d.prefix_len > 0) d.prefix_k_off else d.k_off;
@@ -191,6 +193,18 @@ pub export fn dmlx_prefill_attn_encode(
     const bidir_off = if (d.bidir_group_ids != null) d.bidir_group_ids_off else d.q_off;
 
     const eff_scale: f32 = if (d.attn_scale > 0.0) d.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(d.head_dim))));
+    const s_blocks8: u32 = (d.S + 7) / 8;
+    const heads_per_tg_le256: u32 = @min(gqa_ratio, 8);
+    // Pack multiple 8-row Q blocks per TG for low-GQA layers (e.g. Gemma 4 sliding gqa=2)
+    // so each TG fills 8 simdgroups and reuses ks/vs TG staging 4x across queries.
+    const q_blocks_per_tg: u32 = if (hd_idx != 2 and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
+        @min(8 / heads_per_tg_le256, s_blocks8)
+    else
+        1;
+    const k_eq_v: u32 = if (d.k_slab == d.v_slab and d.k_off == d.v_off and
+        (kv_q8_idx == 0 or (d.k_meta == d.v_meta and d.k_meta_off == d.v_meta_off)) and
+        (d.prefix_len == 0 or (d.prefix_k_slab == d.prefix_v_slab and d.prefix_k_off == d.prefix_v_off and
+            (kv_q8_idx == 0 or (d.prefix_k_meta == d.prefix_v_meta and d.prefix_k_meta_off == d.prefix_v_meta_off))))) 1 else 0;
     const prm = DmlxPrefillAttnParams{
         .S = d.S,
         .old_kv_len = d.old_kv_len,
@@ -206,6 +220,8 @@ pub export fn dmlx_prefill_attn_encode(
         .gate_head_offset = d.gate_head_offset,
         .scale_log2 = eff_scale * LOG2E,
         .has_bidir = if (d.bidir_group_ids != null) 1 else 0,
+        .q_blocks_per_tg = q_blocks_per_tg,
+        .k_eq_v = k_eq_v,
     };
 
     var disp = shim.Dispatch{ .pso = pso };
@@ -226,13 +242,13 @@ pub export fn dmlx_prefill_attn_encode(
     if (hd_idx == 2) {
         const heads_per_tg: u32 = @min(gqa_ratio, 4);
         const head_groups = (gqa_ratio + 3) / 4;
-        disp.grid = .{ d.n_kv_heads * head_groups, (d.S + 7) / 8, 1 };
+        disp.grid = .{ d.n_kv_heads * head_groups, s_blocks8, 1 };
         disp.tg = .{ heads_per_tg * 2 * 32, 1, 1 };
     } else {
-        const sg_per_tg: u32 = @min(gqa_ratio, 8);
         const sg_groups = (gqa_ratio + 7) / 8;
-        disp.grid = .{ d.n_kv_heads * sg_groups, (d.S + 7) / 8, 1 };
-        disp.tg = .{ sg_per_tg * 32, 1, 1 };
+        const y_blocks = (s_blocks8 + q_blocks_per_tg - 1) / q_blocks_per_tg;
+        disp.grid = .{ d.n_kv_heads * sg_groups, y_blocks, 1 };
+        disp.tg = .{ heads_per_tg_le256 * q_blocks_per_tg * 32, 1, 1 };
     }
     shim.dispatch(enc, &disp);
     return 0;
@@ -885,4 +901,82 @@ test "PrefillAttn 2-segment Q8_GS32 (prefix_len > 0) matches CPU FP32 reference 
         }
         try std.testing.expect(max_diff < 1.5e-2);
     }
+}
+
+test "PrefillAttn low-GQA multi-q-block (Gemma4 HD=256 gqa=2) and HD=512 k_eq_v match CPU reference" {
+    var rt = try rt_mod.MetalRuntime.init(0.5);
+    defer rt.deinit();
+    var attn = try PrefillAttn.init(&rt);
+    defer attn.deinit();
+
+    // Gemma 4 sliding: HD=256, GQA=2, non-multiple S=37 -> q_blocks_per_tg=4 (with tail rows masked)
+    try runCaseAndCheck(std.testing.allocator, &rt, &attn, 37, 19, 0, 8, 4, 256, 32, false, false, 808);
+    // Gemma 4 global HD=512 with k_eq_v (k_slab == v_slab)
+    const S: u32 = 21;
+    const old_kv: u32 = 17;
+    const total_kv = old_kv + S;
+    const nh: u32 = 8;
+    const nkv: u32 = 1;
+    const hd: u32 = 512;
+    var bq = try rt.allocBuf(@as(usize, S) * nh * hd * 2, false);
+    defer rt.freeBuf(&bq);
+    var bkv = try rt.allocBuf(@as(usize, nkv) * total_kv * hd * 2, false);
+    defer rt.freeBuf(&bkv);
+    var bo = try rt.allocBuf(@as(usize, S) * nh * hd * 2, false);
+    defer rt.freeBuf(&bo);
+    const q_s = bq.asSlice(u16);
+    const kv_s = bkv.asSlice(u16);
+    var prng = std.Random.DefaultPrng.init(0x5120_beef_1234);
+    const rand = prng.random();
+    for (0..q_s.len) |i| q_s[i] = f32ToBf16((rand.float(f32) * 2.0 - 1.0) * 0.35);
+    for (0..kv_s.len) |i| kv_s[i] = f32ToBf16((rand.float(f32) * 2.0 - 1.0) * 0.35);
+
+    var desc = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+    desc.q_buf = bq.raw.mtl_buf;
+    desc.k_slab = bkv.raw.mtl_buf;
+    desc.v_slab = bkv.raw.mtl_buf;
+    desc.out_buf = bo.raw.mtl_buf;
+    desc.S = S;
+    desc.old_kv_len = old_kv;
+    desc.kv_cap = total_kv;
+    desc.n_heads = nh;
+    desc.n_kv_heads = nkv;
+    desc.head_dim = hd;
+    try attn.run(&desc);
+
+    const alloc = std.testing.allocator;
+    const scores = try alloc.alloc(f32, total_kv);
+    defer alloc.free(scores);
+    const out_s = bo.asConstSlice(u16);
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    var max_diff: f32 = 0.0;
+    for (0..S) |r| {
+        const qpos = old_kv + @as(u32, @intCast(r));
+        for (0..nh) |h| {
+            var smax: f32 = -std.math.inf(f32);
+            for (0..total_kv) |kp| {
+                if (kp > qpos) {
+                    scores[kp] = -std.math.inf(f32);
+                    continue;
+                }
+                var dot: f32 = 0.0;
+                for (0..hd) |d| dot += bf16ToF32(q_s[(r * nh + h) * hd + d]) * bf16ToF32(kv_s[kp * hd + d]);
+                scores[kp] = dot * scale;
+                if (scores[kp] > smax) smax = scores[kp];
+            }
+            var lsum: f32 = 0.0;
+            for (0..total_kv) |kp| {
+                if (std.math.isFinite(scores[kp])) {
+                    scores[kp] = @exp(scores[kp] - smax);
+                    lsum += scores[kp];
+                } else scores[kp] = 0.0;
+            }
+            for (0..hd) |d| {
+                var acc: f32 = 0.0;
+                for (0..total_kv) |kp| acc += (scores[kp] / lsum) * bf16ToF32(kv_s[kp * hd + d]);
+                max_diff = @max(max_diff, @abs(bf16ToF32(out_s[(r * nh + h) * hd + d]) - acc));
+            }
+        }
+    }
+    try std.testing.expect(max_diff < 1.5e-2);
 }

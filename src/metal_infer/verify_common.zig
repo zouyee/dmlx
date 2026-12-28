@@ -170,6 +170,24 @@ pub fn destroyResidency(queue: ?*anyopaque, rset: *?*anyopaque) void {
     }
 }
 
+/// Swap a buffer slot in a residency set. When `commit` is false, caller MUST call
+/// `dmlx_mtl_residency_commit(rset)` before releasing the returned old buffer.
+pub fn replaceResidencyBufDeferred(rset: ?*anyopaque, slot: *?*anyopaque, new_buf: *anyopaque) ?*anyopaque {
+    const old = slot.*;
+    slot.* = new_buf;
+    if (rset) |r| {
+        if (old) |ob| mtl.dmlx_mtl_residency_remove(r, ob);
+        mtl.dmlx_mtl_residency_add(r, new_buf);
+    }
+    return old;
+}
+
+pub fn replaceResidencyBuf(rset: ?*anyopaque, slot: *?*anyopaque, new_buf: *anyopaque) void {
+    const old = replaceResidencyBufDeferred(rset, slot, new_buf);
+    if (rset) |r| mtl.dmlx_mtl_residency_commit(r);
+    if (old) |ob| mtl.dmlx_mtl_release(ob);
+}
+
 pub fn wrapPtr(dev: *anyopaque, ptr: ?*const anyopaque, nbytes: usize, res: ?*ResidencyList) BufSlice {
     const s = shim.wrapNoCopy(dev, ptr, nbytes);
     if (res) |rl| rl.add(s.buf);
@@ -390,6 +408,7 @@ pub const CmdEncoder = struct {
     }
 
     pub inline fn bindFrom(self: CmdEncoder, comptime start_idx: u32, args: anytype) void {
+        @setEvalBranchQuota(10000);
         comptime var idx: u32 = start_idx;
         inline for (args) |arg| {
             const T = @TypeOf(arg);

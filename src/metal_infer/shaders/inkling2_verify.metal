@@ -878,89 +878,9 @@ static inline void ink2_sdpa_tree_tail(
     }
 }
 
-kernel void ink2_rel_tree_sdpa(
-    const device float* Q          [[buffer(0)]],
-    const device float* REL        [[buffer(1)]],
-    const device bfloat16_t* CK    [[buffer(2)]],
-    const device bfloat16_t* CV    [[buffer(3)]],
-    const device bfloat16_t* TK    [[buffer(4)]],
-    const device bfloat16_t* TV    [[buffer(5)]],
-    const device bfloat16_t* RJ    [[buffer(6)]],
-    const device bfloat16_t* QRG   [[buffer(7)]],
-    const device uint* tree_prm    [[buffer(8)]],
-    device half* O_half            [[buffer(9)]],
-    constant uint* params          [[buffer(10)]],
-    const device bfloat16_t* PK    [[buffer(11)]],
-    const device bfloat16_t* PV    [[buffer(12)]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint2 tgid                     [[threadgroup_position_in_grid]]
-) {
-    constexpr uint NSG = 8u, U = 4u;
-    const uint NH = params[0], NKV = params[1], HD = params[2], DREL = params[3], R = params[4];
-    const uint L = params[5], cap = params[6], cache_start = params[7], offset = params[8];
-    const uint window = params[9], qrg_stride = params[10], gate_off = params[11], sink_off = params[12];
-    const float scale = as_type<float>(params[13]);
-    const uint is_local = params[14], prefix_len = params[15], prefix_cap = params[16];
-
-    const uint h = tgid.x, r = tgid.y, kvh = h / (NH / NKV);
-    const uint depth_r = tree_prm[r], anc_mask = tree_prm[MAX_L + r], pos_r = offset + depth_r;
-    const uint key_from = (window > 0u && pos_r + 1u > window) ? (pos_r + 1u - window) : 0u;
-    const uint comm_start = key_from < offset ? (key_from - cache_start) : 0u;
-    const uint n_comm = key_from < offset ? (offset - key_from) : 0u;
-
-    const device float* qp = Q + (ulong(h) * ulong(L) + ulong(r)) * ulong(HD) + lane * 4u;
-    float4 q[1] = { float4(qp[0], qp[1], qp[2], qp[3]) * scale };
-    float rel[1] = { lane < DREL ? REL[(ulong(r) * ulong(NH) + ulong(h)) * ulong(DREL) + lane] : 0.0f };
-    float m[1] = { (sg == 0u) ? float(QRG[ulong(r) * ulong(qrg_stride) + ulong(sink_off) + h]) : -FLT_MAX };
-    float l[1] = { (sg == 0u) ? 1.0f : 0.0f };
-    float4 o[1] = { float4(0.0f) };
-
-    const device bfloat16_t* ckp = CK + ulong(kvh) * ulong(cap) * ulong(HD) + lane * 4u;
-    const device bfloat16_t* cvp = CV + ulong(kvh) * ulong(cap) * ulong(HD) + lane * 4u;
-    const device bfloat16_t* pkp = PK + ulong(kvh) * ulong(prefix_cap) * ulong(HD) + lane * 4u;
-    const device bfloat16_t* pvp = PV + ulong(kvh) * ulong(prefix_cap) * ulong(HD) + lane * 4u;
-    for (uint i0 = sg; i0 < n_comm; i0 += NSG * U) {
-        float4 kr[U], vr[U];
-        float br[U];
-        #pragma unroll
-        for (uint u = 0; u < U; ++u) {
-            const uint i = min(i0 + NSG * u, n_comm - 1u);
-            const uint idx = comm_start + i, dist = pos_r - (key_from + i);
-            kr[u] = ink2_to_f4(*((const device vec<bfloat16_t, 4>*)dmlx_kv_row(pkp, ckp, prefix_len, idx, HD)));
-            vr[u] = ink2_to_f4(*((const device vec<bfloat16_t, 4>*)dmlx_kv_row(pvp, cvp, prefix_len, idx, HD)));
-            br[u] = (lane < DREL && dist < R) ? float(RJ[ulong(lane) * ulong(R) + dist]) : 0.0f;
-        }
-        #pragma unroll
-        for (uint u = 0; u < U; ++u) {
-            if (i0 + NSG * u >= n_comm) break;
-            ink2_sdpa_online_step(q[0], rel[0], kr[u], vr[u], br[u], true, is_local, m[0], l[0], o[0]);
-        }
-    }
-    ink2_sdpa_tree_tail<1u>(TK, TV, RJ, tree_prm, kvh, L, HD, DREL, R, anc_mask, depth_r, window, is_local, sg, NSG, lane, q, rel, m, l, o);
-
-    threadgroup float tm[NSG], tl[NSG], tf[NSG];
-    threadgroup float4 to[NSG][32];
-    if (lane == 0u) { tm[sg] = m[0]; tl[sg] = l[0]; }
-    to[sg][lane] = o[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const float mine = lane < NSG ? tm[lane] : -FLT_MAX;
-        const float max_m = simd_max(mine);
-        const float factor = lane < NSG ? fast::exp(mine - max_m) : 0.0f;
-        const float den = simd_sum(lane < NSG ? tl[lane] * factor : 0.0f);
-        if (lane < NSG) tf[lane] = factor;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        float4 acc = float4(0.0f);
-        #pragma unroll
-        for (uint s = 0; s < NSG; ++s) acc += to[s][lane] * tf[s];
-        ink2_sdpa_gate_store4(acc, den, is_local, QRG, O_half, r, h, NH, HD, qrg_stride, gate_off, lane);
-    }
-}
-
-// Unified GQA-3 relative tree SDPA (non-split NSG=8/U=4 and split-K NSG=4/U=2).
-template <bool IS_SPLIT, uint NSG, uint U>
-static inline void ink2_rel_tree_sdpa_gqa3_impl(
+// Unified relative tree SDPA (GQA=1 non-split, GQA=3 non-split NSG=8/U=4, GQA=3 split-K NSG=4/U=2).
+template <bool IS_SPLIT, uint GQA, uint NSG, uint U>
+static inline void ink2_rel_tree_sdpa_impl(
     const device float* Q, const device float* REL,
     const device bfloat16_t* CK, const device bfloat16_t* CV,
     const device bfloat16_t* TK, const device bfloat16_t* TV,
@@ -969,10 +889,9 @@ static inline void ink2_rel_tree_sdpa_gqa3_impl(
     device half* O_half, device float* part_m, device float* part_l, device float* part_o,
     constant uint* params, const device bfloat16_t* PK, const device bfloat16_t* PV,
     threadgroup float* tm, threadgroup float* tl, threadgroup float* tf, threadgroup float4* to,
-    uint sg, uint lane, uint kvh, uint r, uint sp
+    uint sg, uint lane, uint grp_idx, uint r, uint sp
 ) {
-    constexpr uint GQA = 3u;
-    const uint NH = params[0], HD = params[2], DREL = params[3], R = params[4];
+    const uint NH = params[0], NKV = params[1], HD = params[2], DREL = params[3], R = params[4];
     const uint L = params[5], cap = params[6], cache_start = params[7], offset = params[8];
     const uint window = params[9], qrg_stride = params[10], gate_off = params[11], sink_off = params[12];
     const float scale = as_type<float>(params[13]);
@@ -981,7 +900,8 @@ static inline void ink2_rel_tree_sdpa_gqa3_impl(
     const uint prefix_len = params[IS_SPLIT ? 16 : 15];
     const uint prefix_cap = params[IS_SPLIT ? 17 : 16];
 
-    const uint h0 = kvh * GQA;
+    const uint h0 = (GQA == 1u) ? grp_idx : (grp_idx * GQA);
+    const uint kvh = (GQA == 1u) ? (grp_idx / (NH / NKV)) : grp_idx;
     const uint depth_r = tree_prm[r], anc_mask = tree_prm[MAX_L + r], pos_r = offset + depth_r;
     const uint key_from = (window > 0u && pos_r + 1u > window) ? (pos_r + 1u - window) : 0u;
     const uint comm_start = key_from < offset ? (key_from - cache_start) : 0u;
@@ -1068,8 +988,33 @@ static inline void ink2_rel_tree_sdpa_gqa3_impl(
                 po[0] = acc.x; po[1] = acc.y; po[2] = acc.z; po[3] = acc.w;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (GQA > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+kernel void ink2_rel_tree_sdpa(
+    const device float* Q          [[buffer(0)]],
+    const device float* REL        [[buffer(1)]],
+    const device bfloat16_t* CK    [[buffer(2)]],
+    const device bfloat16_t* CV    [[buffer(3)]],
+    const device bfloat16_t* TK    [[buffer(4)]],
+    const device bfloat16_t* TV    [[buffer(5)]],
+    const device bfloat16_t* RJ    [[buffer(6)]],
+    const device bfloat16_t* QRG   [[buffer(7)]],
+    const device uint* tree_prm    [[buffer(8)]],
+    device half* O_half            [[buffer(9)]],
+    constant uint* params          [[buffer(10)]],
+    const device bfloat16_t* PK    [[buffer(11)]],
+    const device bfloat16_t* PV    [[buffer(12)]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint2 tgid                     [[threadgroup_position_in_grid]]
+) {
+    threadgroup float tm[8], tl[8], tf[8];
+    threadgroup float4 to[8 * 32];
+    ink2_rel_tree_sdpa_impl<false, 1u, 8u, 4u>(
+        Q, REL, CK, CV, TK, TV, RJ, QRG, tree_prm, O_half, nullptr, nullptr, nullptr,
+        params, PK, PV, tm, tl, tf, to, sg, lane, tgid.x, tgid.y, 0u);
 }
 
 kernel void ink2_rel_tree_sdpa_gqa3(
@@ -1092,7 +1037,7 @@ kernel void ink2_rel_tree_sdpa_gqa3(
 ) {
     threadgroup float tm[8], tl[8], tf[8];
     threadgroup float4 to[8 * 32];
-    ink2_rel_tree_sdpa_gqa3_impl<false, 8u, 4u>(
+    ink2_rel_tree_sdpa_impl<false, 3u, 8u, 4u>(
         Q, REL, CK, CV, TK, TV, RJ, QRG, tree_prm, O_half, nullptr, nullptr, nullptr,
         params, PK, PV, tm, tl, tf, to, sg, lane, tgid.x, tgid.y, 0u);
 }
@@ -1119,7 +1064,7 @@ kernel void ink2_rel_tree_sdpa_gqa3_split(
 ) {
     threadgroup float tm[4], tl[4], tf[4];
     threadgroup float4 to[4 * 32];
-    ink2_rel_tree_sdpa_gqa3_impl<true, 4u, 2u>(
+    ink2_rel_tree_sdpa_impl<true, 3u, 4u, 2u>(
         Q, REL, CK, CV, TK, TV, RJ, QRG, tree_prm, nullptr, part_m, part_l, part_o,
         params, PK, PV, tm, tl, tf, to, sg, lane, tgid.y, tgid.x, tgid.z);
 }
@@ -1341,12 +1286,11 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
 
     const float q_scale = scale * M_LOG2E_F;
     const device float* qrow = Q + (ulong(h) * ulong(L) + ulong(r_clamped)) * ulong(HD) + fn;
-    simdgroup_matrix<float, 8, 8> qf[DF];
+    bfloat2 q_reg[DF];
     simdgroup_matrix<float, 8, 8> of[DF];
     #pragma clang loop unroll(full)
     for (uint d = 0u; d < DF; ++d) {
-        qf[d].thread_elements()[0] = q_scale * qrow[d * 8u];
-        qf[d].thread_elements()[1] = q_scale * qrow[d * 8u + 1u];
+        q_reg[d] = bfloat2(bfloat(q_scale * qrow[d * 8u]), bfloat(q_scale * qrow[d * 8u + 1u]));
         of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
@@ -1431,12 +1375,14 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
 
         #pragma clang loop unroll(full)
         for (uint d = 0u; d < DF; ++d) {
+            simdgroup_matrix<bfloat, 8, 8> qb;
+            qb.thread_elements()[0] = q_reg[d][0];
+            qb.thread_elements()[1] = q_reg[d][1];
             #pragma clang loop unroll(full)
             for (uint t = 0u; t < KT; ++t) {
-                simdgroup_matrix<float, 8, 8> kf;
-                kf.thread_elements()[0] = float(K_sm[(t * 8u + fn) * LDK + d * 8u + fm]);
-                kf.thread_elements()[1] = float(K_sm[(t * 8u + fn + 1u) * LDK + d * 8u + fm]);
-                simdgroup_multiply_accumulate(sf[t], qf[d], kf, sf[t]);
+                simdgroup_matrix<bfloat, 8, 8> kb;
+                simdgroup_load(kb, K_sm + (t * 8u) * LDK + d * 8u, LDK, ulong2(0), true);
+                simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
             }
         }
 
@@ -1479,15 +1425,15 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
 
         const float nm = max(m, tile_m);
-        const float f = (nm > -1e30f && m > -1e30f) ? exp2(m - nm) : 0.0f;
+        const float f = (nm > -1e30f && m > -1e30f) ? fast::exp2(m - nm) : 0.0f;
         float tile_l = 0.0f;
-        simdgroup_matrix<float, 8, 8> pf[KT];
+        simdgroup_matrix<bfloat, 8, 8> pb[KT];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < KT; ++t) {
-            const float p0 = (nm > -1e30f) ? exp2(sf[t].thread_elements()[0] - nm) : 0.0f;
-            const float p1 = (nm > -1e30f) ? exp2(sf[t].thread_elements()[1] - nm) : 0.0f;
-            pf[t].thread_elements()[0] = p0;
-            pf[t].thread_elements()[1] = p1;
+            const float p0 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[0] - nm) : 0.0f;
+            const float p1 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[1] - nm) : 0.0f;
+            pb[t].thread_elements()[0] = bfloat(p0);
+            pb[t].thread_elements()[1] = bfloat(p1);
             tile_l += p0 + p1;
         }
         tile_l += simd_shuffle_xor(tile_l, 1u);
@@ -1504,11 +1450,9 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         for (uint t = 0u; t < KT; ++t) {
             #pragma clang loop unroll(full)
             for (uint d = 0u; d < DF; ++d) {
-                simdgroup_matrix<float, 8, 8> vf;
-                const vec<bfloat16_t, 2> vv = *((const threadgroup vec<bfloat16_t, 2>*)(V_sm + (t * 8u + fm) * LDK + d * 8u + fn));
-                vf.thread_elements()[0] = float(vv[0]);
-                vf.thread_elements()[1] = float(vv[1]);
-                simdgroup_multiply_accumulate(of[d], pf[t], vf, of[d]);
+                simdgroup_matrix<bfloat, 8, 8> vb;
+                simdgroup_load(vb, V_sm + (t * 8u) * LDK + d * 8u, LDK);
+                simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
             }
         }
     }
@@ -1536,10 +1480,11 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         simdgroup_matrix<float, 8, 8> sf = simdgroup_matrix<float, 8, 8>(0.0f);
         #pragma clang loop unroll(full)
         for (uint d = 0u; d < DF; ++d) {
-            simdgroup_matrix<float, 8, 8> kf;
-            kf.thread_elements()[0] = float(K_sm[fn * LDK + d * 8u + fm]);
-            kf.thread_elements()[1] = float(K_sm[(fn + 1u) * LDK + d * 8u + fm]);
-            simdgroup_multiply_accumulate(sf, qf[d], kf, sf);
+            simdgroup_matrix<bfloat, 8, 8> qb, kb;
+            qb.thread_elements()[0] = q_reg[d][0];
+            qb.thread_elements()[1] = q_reg[d][1];
+            simdgroup_load(kb, K_sm + d * 8u, LDK, ulong2(0), true);
+            simdgroup_multiply_accumulate(sf, qb, kb, sf);
         }
 
         const device float* rel_p = REL + (ulong(r_clamped) * ulong(NH) + ulong(h)) * ulong(DREL);
@@ -1568,12 +1513,12 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         tile_m = max(tile_m, simd_shuffle_xor(tile_m, 1u));
         tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
         const float nm = max(m, tile_m);
-        const float f = (nm > -1e30f && m > -1e30f) ? exp2(m - nm) : 0.0f;
-        simdgroup_matrix<float, 8, 8> pf;
-        const float p0 = (nm > -1e30f) ? exp2(sf.thread_elements()[0] - nm) : 0.0f;
-        const float p1 = (nm > -1e30f) ? exp2(sf.thread_elements()[1] - nm) : 0.0f;
-        pf.thread_elements()[0] = p0;
-        pf.thread_elements()[1] = p1;
+        const float f = (nm > -1e30f && m > -1e30f) ? fast::exp2(m - nm) : 0.0f;
+        simdgroup_matrix<bfloat, 8, 8> pb;
+        const float p0 = (nm > -1e30f) ? fast::exp2(sf.thread_elements()[0] - nm) : 0.0f;
+        const float p1 = (nm > -1e30f) ? fast::exp2(sf.thread_elements()[1] - nm) : 0.0f;
+        pb.thread_elements()[0] = bfloat(p0);
+        pb.thread_elements()[1] = bfloat(p1);
         float tile_l = p0 + p1;
         tile_l += simd_shuffle_xor(tile_l, 1u);
         tile_l += simd_shuffle_xor(tile_l, 8u);
@@ -1584,11 +1529,9 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         for (uint d = 0u; d < DF; ++d) {
             of[d].thread_elements()[0] *= f;
             of[d].thread_elements()[1] *= f;
-            simdgroup_matrix<float, 8, 8> vf;
-            const vec<bfloat16_t, 2> vv = *((const threadgroup vec<bfloat16_t, 2>*)(V_sm + fm * LDK + d * 8u + fn));
-            vf.thread_elements()[0] = float(vv[0]);
-            vf.thread_elements()[1] = float(vv[1]);
-            simdgroup_multiply_accumulate(of[d], pf, vf, of[d]);
+            simdgroup_matrix<bfloat, 8, 8> vb;
+            simdgroup_load(vb, V_sm + d * 8u, LDK);
+            simdgroup_multiply_accumulate(of[d], pb, vb, of[d]);
         }
     }
 
@@ -3192,7 +3135,7 @@ static inline void ink2_wide_tile_impl(
     threadgroup half* As, threadgroup half* Bs,
     uint tid, uint sg, thread simdgroup_matrix<float, 8, 8>* acc
 ) {
-    constexpr int LD = BK, SGN = BN / SW, TN = SW / 8;
+    constexpr int LD = BK + 8, SGN = BN / SW, TN = SW / 8;
     constexpr int NT = (BM / 32) * SGN * 32, AV = BM * BK / NT, K_SPLIT = NT / BN;
     constexpr int BW = BK * BN / NT / 8;
     const int sm = int(sg) / SGN, sn = int(sg) % SGN;
@@ -3324,7 +3267,7 @@ kernel void ink2_pf_moe_nvfp4_wide_up(
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2], n0 = int(tgid.x) * 64;
-    threadgroup half As[64 * 32], Bs[64 * 32];
+    threadgroup half As[64 * 40], Bs[64 * 40];
     simdgroup_matrix<float, 8, 8> acc[16];
     ink2_wide_tile_impl<false, 64, 64, 32, 32, 2304, 2304>(xs, w, sc, expert, n0, end - begin, begin, As, Bs, tid, sg, acc);
     ink2_wide_up_epilogue(acc, act, begin, end, n0, gs[expert] * (256.0f / 2688.0f), as_type<float>(params[3]), as_type<float>(params[4]), sg, lane);
@@ -3341,7 +3284,7 @@ kernel void ink2_pf_moe_nvfp4_wide_down(
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2], n0 = int(tgid.x) * 64;
-    threadgroup half As[64 * 32], Bs[64 * 32];
+    threadgroup half As[64 * 40], Bs[64 * 40];
     simdgroup_matrix<float, 8, 8> acc[16];
     ink2_wide_tile_impl<false, 64, 64, 32, 32, 1152, 2304>(act, w, sc, expert, n0, end - begin, begin, As, Bs, tid, sg, acc);
     ink2_wide_down_epilogue(acc, rowmap, rw, out_f32, begin, end, n0, gs[expert] * (256.0f / 2688.0f), sg, lane);
@@ -3357,7 +3300,7 @@ kernel void ink2_pf_moe_mxfp8_wide_up(
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2], n0 = int(tgid.x) * 64;
-    threadgroup half As[64 * 32], Bs[64 * 32];
+    threadgroup half As[64 * 40], Bs[64 * 40];
     simdgroup_matrix<float, 8, 8> acc[16];
     ink2_wide_tile_impl<true, 64, 64, 32, 32, 2304, 2304>(xs, w, sc, expert, n0, end - begin, begin, As, Bs, tid, sg, acc);
     ink2_wide_up_epilogue(acc, act, begin, end, n0, 1.0f, as_type<float>(params[3]), as_type<float>(params[4]), sg, lane);
@@ -3373,7 +3316,7 @@ kernel void ink2_pf_moe_mxfp8_wide_down(
     const int t = int(tgid.y);
     if (t >= active_meta[0]) return;
     const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2], n0 = int(tgid.x) * 64;
-    threadgroup half As[64 * 32], Bs[64 * 32];
+    threadgroup half As[64 * 40], Bs[64 * 40];
     simdgroup_matrix<float, 8, 8> acc[16];
     ink2_wide_tile_impl<true, 64, 64, 32, 32, 1152, 2304>(act, w, sc, expert, n0, end - begin, begin, As, Bs, tid, sg, acc);
     ink2_wide_down_epilogue(acc, rowmap, rw, out_f32, begin, end, n0, 1.0f, sg, lane);

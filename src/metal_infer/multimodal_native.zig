@@ -11,6 +11,7 @@ const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
 const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
+const vc = @import("verify_common.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -54,22 +55,7 @@ const DmlxMmCtxImpl = struct {
             shim.release(&self.enc);
         }
         shim.release(&self.cb);
-        shim.release(&self.pso_gemm);
-        shim.release(&self.pso_layernorm);
-        shim.release(&self.pso_rmsnorm);
-        shim.release(&self.pso_act);
-        shim.release(&self.pso_swiglu);
-        shim.release(&self.pso_geglu);
-        shim.release(&self.pso_add);
-        shim.release(&self.pso_mul_add_vec);
-        shim.release(&self.pso_rope_2d);
-        shim.release(&self.pso_rope_2d_split);
-        shim.release(&self.pso_rope_interleaved);
-        shim.release(&self.pso_split_qkv);
-        shim.release(&self.pso_mha);
-        shim.release(&self.pso_conv2d);
-        shim.release(&self.pso_f32_bf16);
-        shim.release(&self.pso_bf16_f32);
+        vc.releasePrefixedFields(self, "pso_");
         shim.release(&self.dummy_buf);
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -99,29 +85,25 @@ pub export fn dmlx_mm_ctx_create(rt_opt: ?*anyopaque) callconv(.c) ?*DmlxMmCtx {
         .queue = shim.retain(raw_queue),
     };
     ctx.dummy_buf = shim.allocBuf(raw_dev, 64, false);
-    ctx.pso_gemm = shim.makePso(raw_dev, lib, "mm_gemm_tiled", "multimodal_native");
-    ctx.pso_layernorm = shim.makePso(raw_dev, lib, "mm_layernorm", "multimodal_native");
-    ctx.pso_rmsnorm = shim.makePso(raw_dev, lib, "mm_rmsnorm", "multimodal_native");
-    ctx.pso_act = shim.makePso(raw_dev, lib, "mm_act", "multimodal_native");
-    ctx.pso_swiglu = shim.makePso(raw_dev, lib, "mm_swiglu", "multimodal_native");
-    ctx.pso_geglu = shim.makePso(raw_dev, lib, "mm_geglu", "multimodal_native");
-    ctx.pso_add = shim.makePso(raw_dev, lib, "mm_add", "multimodal_native");
-    ctx.pso_mul_add_vec = shim.makePso(raw_dev, lib, "mm_mul_add_vec", "multimodal_native");
-    ctx.pso_rope_2d = shim.makePso(raw_dev, lib, "mm_rope_2d", "multimodal_native");
-    ctx.pso_rope_2d_split = shim.makePso(raw_dev, lib, "mm_rope_2d_split", "multimodal_native");
-    ctx.pso_rope_interleaved = shim.makePso(raw_dev, lib, "mm_rope_interleaved", "multimodal_native");
-    ctx.pso_split_qkv = shim.makePso(raw_dev, lib, "mm_split_qkv", "multimodal_native");
-    ctx.pso_mha = shim.makePso(raw_dev, lib, "mm_mha", "multimodal_native");
-    ctx.pso_conv2d = shim.makePso(raw_dev, lib, "mm_conv2d_s2p1_gelu", "multimodal_native");
-    ctx.pso_f32_bf16 = shim.makePso(raw_dev, lib, "mm_cast_f32_to_bf16", "multimodal_native");
-    ctx.pso_bf16_f32 = shim.makePso(raw_dev, lib, "mm_cast_bf16_to_f32", "multimodal_native");
-
-    if (ctx.dummy_buf == null or ctx.pso_gemm == null or ctx.pso_layernorm == null or ctx.pso_rmsnorm == null or
-        ctx.pso_act == null or ctx.pso_swiglu == null or ctx.pso_geglu == null or ctx.pso_add == null or
-        ctx.pso_mul_add_vec == null or ctx.pso_rope_2d == null or ctx.pso_rope_2d_split == null or
-        ctx.pso_rope_interleaved == null or ctx.pso_split_qkv == null or ctx.pso_mha == null or
-        ctx.pso_conv2d == null or ctx.pso_f32_bf16 == null or ctx.pso_bf16_f32 == null)
-    {
+    const pso_specs = [_]vc.PsoSpec{
+        .{ .field = "pso_gemm", .kernel = "mm_gemm_tiled" },
+        .{ .field = "pso_layernorm", .kernel = "mm_layernorm" },
+        .{ .field = "pso_rmsnorm", .kernel = "mm_rmsnorm" },
+        .{ .field = "pso_act", .kernel = "mm_act" },
+        .{ .field = "pso_swiglu", .kernel = "mm_swiglu" },
+        .{ .field = "pso_geglu", .kernel = "mm_geglu" },
+        .{ .field = "pso_add", .kernel = "mm_add" },
+        .{ .field = "pso_mul_add_vec", .kernel = "mm_mul_add_vec" },
+        .{ .field = "pso_rope_2d", .kernel = "mm_rope_2d" },
+        .{ .field = "pso_rope_2d_split", .kernel = "mm_rope_2d_split" },
+        .{ .field = "pso_rope_interleaved", .kernel = "mm_rope_interleaved" },
+        .{ .field = "pso_split_qkv", .kernel = "mm_split_qkv" },
+        .{ .field = "pso_mha", .kernel = "mm_mha" },
+        .{ .field = "pso_conv2d", .kernel = "mm_conv2d_s2p1_gelu" },
+        .{ .field = "pso_f32_bf16", .kernel = "mm_cast_f32_to_bf16" },
+        .{ .field = "pso_bf16_f32", .kernel = "mm_cast_bf16_to_f32" },
+    };
+    if (ctx.dummy_buf == null or !vc.loadPsoTable(raw_dev, lib, ctx, &pso_specs, "multimodal_native")) {
         ctx.deinit();
         std.heap.c_allocator.destroy(ctx);
         return null;

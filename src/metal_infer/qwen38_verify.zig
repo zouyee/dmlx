@@ -305,8 +305,6 @@ const Qwen38EngineImpl = struct {
     p_gdn_pf_rec: ?*anyopaque = null,
     p_gdn_pf_pipe: ?*anyopaque = null,
     p_attn_pf_q_rope: ?*anyopaque = null,
-    p_attn_pf_sdpa_gate: ?*anyopaque = null,
-    p_attn_pf_sdpa_gate_bm2: ?*anyopaque = null,
     p_add_rmsnorm_bf16: ?*anyopaque = null,
     p_ane_join_add_rmsnorm: ?*anyopaque = null,
     p_ane_tap_copy: ?*anyopaque = null,
@@ -316,8 +314,6 @@ const Qwen38EngineImpl = struct {
     ane_normed: [2]?*anyopaque = .{ null, null },
     ane_normed2: [2]?*anyopaque = .{ null, null },
     ane_gpu_ffn: [2]?*anyopaque = .{ null, null },
-    ane_gpu_gate: ?*anyopaque = null,
-    ane_gpu_up: ?*anyopaque = null,
     ane_gpu_act: ?*anyopaque = null,
     ane_gpu_inter_cap: u32 = 0,
     ane_branch: ?*anyopaque = null,
@@ -539,6 +535,30 @@ fn encodeQmm(
     M: i32,
     is_lmhead: bool,
 ) void {
+    if (M >= 9 and M <= 16 and !is_lmhead and eng.prefill_gemm != null and
+        prefill_gemm_mod.dmlx_prefill_gemm_has_nax(eng.prefill_gemm) != 0 and (qw.k & 63) == 0 and
+        prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(
+            eng.prefill_gemm,
+            enc,
+            x_buf,
+            x_off,
+            qw.w.buf,
+            qw.w.offset,
+            qw.scales.buf,
+            qw.scales.offset,
+            qw.biases.buf,
+            qw.biases.offset,
+            y_buf,
+            y_off,
+            @intCast(M),
+            @intCast(qw.n),
+            @intCast(qw.k),
+            0,
+        ) == 0)
+    {
+        if (ec_opt) |ec| ec.reset();
+        return;
+    }
     const dims = [3]i32{ M, qw.k, qw.n };
     var pso: ?*anyopaque = null;
     var nsg: u32 = 8;
@@ -852,8 +872,6 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .{ .field = "p_gdn_pf_rec", .kernel = "q38_gdn_prefill_rec" },
         .{ .field = "p_gdn_pf_pipe", .kernel = "q38_gdn_prefill_pipe", .required = false },
         .{ .field = "p_attn_pf_q_rope", .kernel = "q38_prefill_q_norm_rope" },
-        .{ .field = "p_attn_pf_sdpa_gate", .kernel = "q38_prefill_sdpa_gate" },
-        .{ .field = "p_attn_pf_sdpa_gate_bm2", .kernel = "q38_prefill_sdpa_gate_bm2", .required = false },
         .{ .field = "p_add_rmsnorm_bf16", .kernel = "q38_add_rmsnorm_bf16", .required = false },
         .{ .field = "p_ane_join_add_rmsnorm", .kernel = "q38_ane_join_add_rmsnorm", .required = false },
         .{ .field = "p_ane_tap_copy", .kernel = "q38_ane_tap_copy", .required = false },
@@ -868,7 +886,11 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
 
     eng.prefill_gemm = prefill_gemm_mod.dmlx_prefill_gemm_create_with_device(dev_nn, queue_nn);
     eng.lmhead = lmhead_mod.dmlx_lmhead_create_with_device(dev_nn);
-    eng.prefill_attn = prefill_attn_mod.dmlx_prefill_attn_create_with_device(dev_nn, queue_nn);
+    eng.prefill_attn = prefill_attn_mod.dmlx_prefill_attn_create_with_device(dev_nn, queue_nn) orelse {
+        eng.deinit();
+        std.heap.c_allocator.destroy(eng);
+        return null;
+    };
 
     eng.num_layers = desc.num_layers;
     eng.H = desc.hidden_size;
@@ -1520,36 +1542,32 @@ fn qwen38VerifyTreeImpl(
                     if (L_s > 8) {
                         const p_len_s: u32 = if (as_s.prefix_len > 0) @intCast(as_s.prefix_len) else 0;
                         const p_cap_s: u32 = if (as_s.prefix_len > 0) @intCast(as_s.prefix_cap) else @intCast(as_s.kv_cap);
-                        if (eng.prefill_attn != null and kv_len_arr[slot] >= 128) {
-                            var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
-                            ad.q_buf = eng.buf_attn_q8;
-                            ad.k_slab = ks_arr[slot].buf;
-                            ad.k_off = ks_arr[slot].offset;
-                            ad.v_slab = vs_arr[slot].buf;
-                            ad.v_off = vs_arr[slot].offset;
-                            ad.out_buf = eng.buf_attn_gated;
-                            ad.prefix_k_slab = pks_arr[slot].buf;
-                            ad.prefix_k_off = pks_arr[slot].offset;
-                            ad.prefix_v_slab = pvs_arr[slot].buf;
-                            ad.prefix_v_off = pvs_arr[slot].offset;
-                            ad.prefix_len = p_len_s;
-                            ad.prefix_cap = p_cap_s;
-                            ad.gate_buf = eng.buf_attn_q_lin;
-                            ad.gate_row_stride = 24 * 512;
-                            ad.gate_head_stride = 512;
-                            ad.gate_head_offset = 256;
-                            ad.S = @intCast(L_s);
-                            ad.old_kv_len = @intCast(as_s.old_kv_len);
-                            ad.kv_cap = @intCast(as_s.kv_cap);
-                            ad.n_heads = 24;
-                            ad.n_kv_heads = 4;
-                            ad.head_dim = 256;
-                            ad.out_is_f16 = 1;
-                            if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc.?, &ad) != 0) return -1;
-                            ce_a.reset();
-                        } else {
-                            ce_a.runTg(eng.p_attn_pf_sdpa_gate, .{ eng.buf_attn_q8, ks_arr[slot], vs_arr[slot], eng.buf_attn_q_lin, eng.buf_attn_gated, [5]u32{ @intCast(L_s), @intCast(as_s.old_kv_len), @intCast(as_s.kv_cap), p_len_s, p_cap_s }, pks_arr[slot], pvs_arr[slot] }, .{ 4, @intCast(L_s), 1 }, .{ 256, 1, 1 });
-                        }
+                        var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
+                        ad.q_buf = eng.buf_attn_q8;
+                        ad.k_slab = ks_arr[slot].buf;
+                        ad.k_off = ks_arr[slot].offset;
+                        ad.v_slab = vs_arr[slot].buf;
+                        ad.v_off = vs_arr[slot].offset;
+                        ad.out_buf = eng.buf_attn_gated;
+                        ad.prefix_k_slab = pks_arr[slot].buf;
+                        ad.prefix_k_off = pks_arr[slot].offset;
+                        ad.prefix_v_slab = pvs_arr[slot].buf;
+                        ad.prefix_v_off = pvs_arr[slot].offset;
+                        ad.prefix_len = p_len_s;
+                        ad.prefix_cap = p_cap_s;
+                        ad.gate_buf = eng.buf_attn_q_lin;
+                        ad.gate_row_stride = 24 * 512;
+                        ad.gate_head_stride = 512;
+                        ad.gate_head_offset = 256;
+                        ad.S = @intCast(L_s);
+                        ad.old_kv_len = @intCast(as_s.old_kv_len);
+                        ad.kv_cap = @intCast(as_s.kv_cap);
+                        ad.n_heads = 24;
+                        ad.n_kv_heads = 4;
+                        ad.head_dim = 256;
+                        ad.out_is_f16 = 1;
+                        if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc.?, &ad) != 0) return -1;
+                        ce_a.reset();
                         continue;
                     }
                     if (use_q8_arr[slot]) {
@@ -2464,39 +2482,32 @@ fn encodeQ38PrefillMixer(
             }
         }
 
-        const sd_params = [5]u32{ rows, kv_len, kv_cap, prefix_len, prefix_cap };
-        var used_mma_attn = false;
-        if (eng.prefill_attn != null and rows >= 8 and (kv_len + rows) >= 128) {
-            var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
-            ad.q_buf = s.attn_q;
-            ad.k_slab = attn_k[ai].buf;
-            ad.k_off = attn_k[ai].offset;
-            ad.v_slab = attn_v[ai].buf;
-            ad.v_off = attn_v[ai].offset;
-            ad.out_buf = s.attn_gated;
-            ad.prefix_k_slab = attn_pk[ai].buf;
-            ad.prefix_k_off = attn_pk[ai].offset;
-            ad.prefix_v_slab = attn_pv[ai].buf;
-            ad.prefix_v_off = attn_pv[ai].offset;
-            ad.prefix_len = prefix_len;
-            ad.prefix_cap = prefix_cap;
-            ad.gate_buf = s.attn_q_lin;
-            ad.gate_row_stride = 24 * 512;
-            ad.gate_head_stride = 512;
-            ad.gate_head_offset = 256;
-            ad.S = rows;
-            ad.old_kv_len = kv_len;
-            ad.kv_cap = kv_cap;
-            ad.n_heads = 24;
-            ad.n_kv_heads = 4;
-            ad.head_dim = 256;
-            ad.out_is_f16 = 1;
-            used_mma_attn = (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad) == 0);
-        }
-        if (!used_mma_attn) {
-            const use_bm2 = (eng.p_attn_pf_sdpa_gate_bm2 != null and rows >= 8 and !(eng.prefill_attn != null and (kv_len + rows) >= 128));
-            ce.runTg(if (use_bm2) eng.p_attn_pf_sdpa_gate_bm2 else eng.p_attn_pf_sdpa_gate, .{ s.attn_q, attn_k[ai], attn_v[ai], s.attn_q_lin, s.attn_gated, sd_params, attn_pk[ai], attn_pv[ai] }, .{ 4, if (use_bm2) (rows + 1) / 2 else rows, 1 }, .{ 256, 1, 1 });
-        }
+        var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
+        ad.q_buf = s.attn_q;
+        ad.k_slab = attn_k[ai].buf;
+        ad.k_off = attn_k[ai].offset;
+        ad.v_slab = attn_v[ai].buf;
+        ad.v_off = attn_v[ai].offset;
+        ad.out_buf = s.attn_gated;
+        ad.prefix_k_slab = attn_pk[ai].buf;
+        ad.prefix_k_off = attn_pk[ai].offset;
+        ad.prefix_v_slab = attn_pv[ai].buf;
+        ad.prefix_v_off = attn_pv[ai].offset;
+        ad.prefix_len = prefix_len;
+        ad.prefix_cap = prefix_cap;
+        ad.gate_buf = s.attn_q_lin;
+        ad.gate_row_stride = 24 * 512;
+        ad.gate_head_stride = 512;
+        ad.gate_head_offset = 256;
+        ad.S = rows;
+        ad.old_kv_len = kv_len;
+        ad.kv_cap = kv_cap;
+        ad.n_heads = 24;
+        ad.n_kv_heads = 4;
+        ad.head_dim = 256;
+        ad.out_is_f16 = 1;
+        _ = prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad);
+        ce.reset();
         ce.barrier();
         encodeQmmPrefill(enc, eng, s.attn_gated, &lb.attn_o, s.branch, rows);
     }
@@ -2743,23 +2754,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
         if (eng.prefill_gemm == null or (gpu_inter & 63) != 0) return -1;
         if (eng.ane_gpu_inter_cap < gpu_inter) {
             const cap: usize = @intCast(eng.ane_cap_half);
-            const pad = cap + 64;
-            const g_buf = shim.allocBuf(dev, cap * @as(usize, gpu_inter) * 2, true) orelse return -1;
-            const u_buf = shim.allocBuf(dev, cap * @as(usize, gpu_inter) * 2, true) orelse {
-                mtl.dmlx_mtl_release(g_buf);
-                return -1;
-            };
-            const a_buf = shim.allocBuf(dev, pad * @as(usize, gpu_inter) * 2, true) orelse {
-                mtl.dmlx_mtl_release(g_buf);
-                mtl.dmlx_mtl_release(u_buf);
-                return -1;
-            };
-            shim.release(&eng.ane_gpu_gate);
-            shim.release(&eng.ane_gpu_up);
-            shim.release(&eng.ane_gpu_act);
-            eng.ane_gpu_gate = g_buf;
-            eng.ane_gpu_up = u_buf;
-            eng.ane_gpu_act = a_buf;
+            const a_buf = shim.allocBuf(dev, (cap + 64) * @as(usize, gpu_inter) * 2, true) orelse return -1;
+            vc.replaceResidencyBuf(eng.residency_set, &eng.ane_gpu_act, a_buf);
             eng.ane_gpu_inter_cap = gpu_inter;
         }
     }

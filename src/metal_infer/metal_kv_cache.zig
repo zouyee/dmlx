@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const shim = @import("metal_shim.zig");
+const vc = @import("verify_common.zig");
 const shaders = @import("shaders.zig");
 
 const mtl = shim.c_api;
@@ -77,9 +78,32 @@ pub fn compileLibrary(
     tag: [*:0]const u8,
 ) ?*anyopaque {
     const srcs = [_][*:0]const u8{
+        "#define DMLX_KV_DENSE_ONLY 1",
         shaders.dmlx_shader_metal_common(),
         shaders.dmlx_shader_metal_kv_kernels(),
         model_msl,
+    };
+    return shim.compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
+}
+
+pub fn compilePagedLibrary(
+    dev: *anyopaque,
+    head_dim: u16,
+    fast_math: bool,
+    lang_major: u32,
+    lang_minor: u32,
+    tag: [*:0]const u8,
+) ?*anyopaque {
+    const defines: [*:0]const u8 = switch (head_dim) {
+        128 => "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_KV_PAGED_ONLY 1\n#define DMLX_KV_PAGED_HD 128",
+        256 => "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_KV_PAGED_ONLY 1\n#define DMLX_KV_PAGED_HD 256",
+        512 => "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_KV_PAGED_ONLY 1\n#define DMLX_KV_PAGED_HD 512",
+        else => "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_KV_PAGED_ONLY 1",
+    };
+    const srcs = [_][*:0]const u8{
+        defines,
+        shaders.dmlx_shader_metal_common(),
+        shaders.dmlx_shader_metal_kv_kernels(),
     };
     return shim.compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
 }
@@ -147,7 +171,7 @@ pub const KvLayer = struct {
         shim.release(&self.v_meta);
     }
 
-    pub fn ensureCapacity(
+    pub fn ensureCapacityDeferred(
         self: *KvLayer,
         dev: *anyopaque,
         n_kv_heads: i32,
@@ -156,8 +180,9 @@ pub const KvLayer = struct {
         valid_len: i32,
         max_cap: i32,
         residency_set: ?*anyopaque,
-        commit_residency: bool,
+        out_old: *KvLayer,
     ) bool {
+        out_old.* = .{};
         if (self.is_sliding != 0) return true;
         if (needed_cap <= self.kv_cap) return true;
         if (needed_cap > max_cap) return false;
@@ -186,16 +211,36 @@ pub const KvLayer = struct {
             if (grown.v_data) |b| mtl.dmlx_mtl_residency_add(rset, b);
             if (grown.k_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
             if (grown.v_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
-            // Commit removal BEFORE self.deinit() releases the old MTLBuffers so
-            // MTLResidencySet never holds dangling non-owning allocations.
-            _ = commit_residency;
-            mtl.dmlx_mtl_residency_commit(rset);
         }
 
-        const next_epoch = self.kv_epoch + 1;
-        self.deinit();
-        grown.kv_epoch = next_epoch;
+        out_old.* = self.*;
+        grown.kv_epoch = self.kv_epoch + 1;
         self.* = grown;
+        return true;
+    }
+
+    pub fn ensureCapacity(
+        self: *KvLayer,
+        dev: *anyopaque,
+        n_kv_heads: i32,
+        head_dim: i32,
+        needed_cap: i32,
+        valid_len: i32,
+        max_cap: i32,
+        residency_set: ?*anyopaque,
+        commit_residency: bool,
+    ) bool {
+        var old = KvLayer{};
+        if (!self.ensureCapacityDeferred(dev, n_kv_heads, head_dim, needed_cap, valid_len, max_cap, residency_set, &old)) {
+            return false;
+        }
+        _ = commit_residency;
+        if (old.k_data != null) {
+            // Commit removal BEFORE old.deinit() releases the old MTLBuffers so
+            // MTLResidencySet never holds dangling non-owning allocations.
+            if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+            old.deinit();
+        }
         return true;
     }
 };
@@ -288,44 +333,24 @@ pub const KvPipelines = struct {
         n_tokens: i32,
     ) void {
         if (n_kv_heads <= 0 or n_tokens <= 0) return;
-        switch (layer.format) {
-            .q4_gs32, .q8_gs32 => {
-                ec.setPso(enc, if (layer.format == .q4_gs32) self.pso_write_q4_gs32 else self.pso_write_q8_gs32);
-                ec.setBuf(enc, k_f32, k_off, 0);
-                ec.setBuf(enc, v_f32, v_off, 1);
-                ec.setBuf(enc, layer.k_data, 0, 2);
-                ec.setBuf(enc, layer.k_meta, 0, 3);
-                ec.setBuf(enc, layer.v_data, 0, 4);
-                ec.setBuf(enc, layer.v_meta, 0, 5);
-                ec.setBytes(enc, &n_kv_heads, @sizeOf(i32), 6);
-                ec.setBytes(enc, &head_dim, @sizeOf(i32), 7);
-                ec.setBytes(enc, &layer.kv_cap, @sizeOf(i32), 8);
-                ec.setBytes(enc, &start_pos, @sizeOf(i32), 9);
-                ec.setBytes(enc, &layer.is_sliding, @sizeOf(i32), 10);
-            },
-            .bf16, .hadamard_q8 => {
-                ec.setPso(enc, self.pso_write_bf16);
-                ec.setBuf(enc, k_f32, k_off, 0);
-                ec.setBuf(enc, v_f32, v_off, 1);
-                ec.setBuf(enc, layer.k_data, 0, 2);
-                ec.setBuf(enc, layer.v_data, 0, 3);
-                ec.setBytes(enc, &n_kv_heads, @sizeOf(i32), 4);
-                ec.setBytes(enc, &head_dim, @sizeOf(i32), 5);
-                ec.setBytes(enc, &layer.kv_cap, @sizeOf(i32), 6);
-                ec.setBytes(enc, &start_pos, @sizeOf(i32), 7);
-                ec.setBytes(enc, &layer.is_sliding, @sizeOf(i32), 8);
-            },
-        }
+        const ce = vc.CmdEncoder.init(enc, ec);
         const tg_x: u32 = @intCast(@min(n_kv_heads, 64));
-        mtl.dmlx_mtl_enc_dispatch_threads(
-            enc,
-            @intCast(n_kv_heads),
-            @intCast(n_tokens),
-            1,
-            tg_x,
-            1,
-            1,
-        );
+        const grid = [3]u32{ @intCast(n_kv_heads), @intCast(n_tokens), 1 };
+        const tg = [3]u32{ tg_x, 1, 1 };
+        switch (layer.format) {
+            .q4_gs32, .q8_gs32 => ce.runThreads(
+                if (layer.format == .q4_gs32) self.pso_write_q4_gs32 else self.pso_write_q8_gs32,
+                .{ vc.bo(k_f32, k_off), vc.bo(v_f32, v_off), layer.k_data, layer.k_meta, layer.v_data, layer.v_meta, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding },
+                grid,
+                tg,
+            ),
+            .bf16, .hadamard_q8 => ce.runThreads(
+                self.pso_write_bf16,
+                .{ vc.bo(k_f32, k_off), vc.bo(v_f32, v_off), layer.k_data, layer.v_data, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding },
+                grid,
+                tg,
+            ),
+        }
     }
 
     pub fn encodeWrite(
@@ -363,52 +388,25 @@ pub const KvPipelines = struct {
         n_tokens: i32,
     ) void {
         if (n_heads <= 0 or n_kv_heads <= 0 or head_dim <= 0 or n_tokens <= 0) return;
+        const ce = vc.CmdEncoder.init(enc, ec);
+        const grid = [3]u32{ @intCast(n_heads), @intCast(n_tokens), FLASH_NSPLIT };
         switch (layer.format) {
-            .q4_gs32, .q8_gs32 => {
-                ec.setPso(enc, if (layer.format == .q4_gs32) self.pso_flash_q4_gs32 else self.pso_flash_q8_gs32);
-                ec.setBuf(enc, q_f32, q_off, 0);
-                ec.setBuf(enc, layer.k_data, 0, 1);
-                ec.setBuf(enc, layer.k_meta, 0, 2);
-                ec.setBuf(enc, layer.v_data, 0, 3);
-                ec.setBuf(enc, layer.v_meta, 0, 4);
-                ec.setBuf(enc, part_o, o_off, 5);
-                ec.setBuf(enc, part_ml, ml_off, 6);
-                ec.setBytes(enc, &n_heads, @sizeOf(i32), 7);
-                ec.setBytes(enc, &n_kv_heads, @sizeOf(i32), 8);
-                ec.setBytes(enc, &head_dim, @sizeOf(i32), 9);
-                ec.setBytes(enc, &layer.kv_cap, @sizeOf(i32), 10);
-                ec.setBytes(enc, &start_pos, @sizeOf(i32), 11);
-                ec.setBytes(enc, &layer.is_sliding, @sizeOf(i32), 12);
-                ec.setBytes(enc, &sliding_window, @sizeOf(i32), 13);
-                ec.setBytes(enc, &attn_scale, @sizeOf(f32), 14);
-            },
+            .q4_gs32, .q8_gs32 => ce.runTg(
+                if (layer.format == .q4_gs32) self.pso_flash_q4_gs32 else self.pso_flash_q8_gs32,
+                .{ vc.bo(q_f32, q_off), layer.k_data, layer.k_meta, layer.v_data, layer.v_meta, vc.bo(part_o, o_off), vc.bo(part_ml, ml_off), n_heads, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding, sliding_window, attn_scale },
+                grid,
+                .{ 32, 1, 1 },
+            ),
             .bf16, .hadamard_q8 => {
                 const use_vec4 = (head_dim == 128 or head_dim == 256 or head_dim == 512);
-                ec.setPso(enc, if (use_vec4) self.pso_flash_bf16_vec4 else self.pso_flash_bf16);
-                ec.setBuf(enc, q_f32, q_off, 0);
-                ec.setBuf(enc, layer.k_data, 0, 1);
-                ec.setBuf(enc, layer.v_data, 0, 2);
-                ec.setBuf(enc, part_o, o_off, 3);
-                ec.setBuf(enc, part_ml, ml_off, 4);
-                ec.setBytes(enc, &n_heads, @sizeOf(i32), 5);
-                ec.setBytes(enc, &n_kv_heads, @sizeOf(i32), 6);
-                ec.setBytes(enc, &head_dim, @sizeOf(i32), 7);
-                ec.setBytes(enc, &layer.kv_cap, @sizeOf(i32), 8);
-                ec.setBytes(enc, &start_pos, @sizeOf(i32), 9);
-                ec.setBytes(enc, &layer.is_sliding, @sizeOf(i32), 10);
-                ec.setBytes(enc, &sliding_window, @sizeOf(i32), 11);
-                ec.setBytes(enc, &attn_scale, @sizeOf(f32), 12);
+                ce.runTg(
+                    if (use_vec4) self.pso_flash_bf16_vec4 else self.pso_flash_bf16,
+                    .{ vc.bo(q_f32, q_off), layer.k_data, layer.v_data, vc.bo(part_o, o_off), vc.bo(part_ml, ml_off), n_heads, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding, sliding_window, attn_scale },
+                    grid,
+                    .{ 32, 1, 1 },
+                );
             },
         }
-        mtl.dmlx_mtl_enc_dispatch_tg(
-            enc,
-            @intCast(n_heads),
-            @intCast(n_tokens),
-            FLASH_NSPLIT,
-            32,
-            1,
-            1,
-        );
     }
 
     pub fn encodeFlashSplit(
@@ -587,8 +585,12 @@ pub const KvHadamardBank = struct {
     pub fn ensureCapacity(self: *KvHadamardBank, dev: *anyopaque, needed_len: i32, residency_set: ?*anyopaque) bool {
         if (!self.enabled or needed_len <= self.kv_cap) return true;
         if (needed_len > self.max_cap) return false;
-        for (self.layers) |*ly| {
-            if (!ly.kv.ensureCapacity(
+        const old_layers = std.heap.c_allocator.alloc(KvLayer, self.layers.len) catch return false;
+        defer std.heap.c_allocator.free(old_layers);
+        @memset(old_layers, .{});
+        var grown_cnt: usize = 0;
+        for (self.layers, 0..) |*ly, i| {
+            if (!ly.kv.ensureCapacityDeferred(
                 dev,
                 self.num_kv_heads,
                 self.head_dim,
@@ -596,13 +598,18 @@ pub const KvHadamardBank = struct {
                 ly.synced_len,
                 self.max_cap,
                 residency_set,
-                false,
+                &old_layers[i],
             )) {
+                if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+                for (0..grown_cnt) |j| old_layers[j].deinit();
                 self.deinitWithResidency(residency_set);
                 return false;
             }
+            grown_cnt += 1;
         }
+        // Single residency commit across all layers before releasing superseded MTLBuffers.
         if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        for (old_layers) |*ol| ol.deinit();
         self.kv_cap = self.layers[0].kv.kv_cap;
         self.kv_epoch += 1;
         return true;
@@ -648,31 +655,13 @@ pub const KvHadamardBank = struct {
         ly.synced_len = old_kv_len;
         if (count <= 0) return false;
 
-        const params = [5]u32{
-            bf16_cap,
-            @intCast(self.kv_cap),
-            prefix_len,
-            prefix_cap,
-            @intCast(start_pos),
-        };
-        ec.setPso(enc, self.p_bf16_to_q8);
-        ec.setBuf(enc, k_bf16.buf, k_bf16.offset, 0);
-        ec.setBuf(enc, v_bf16.buf, v_bf16.offset, 1);
-        ec.setBuf(enc, pk_bf16.buf, pk_bf16.offset, 2);
-        ec.setBuf(enc, pv_bf16.buf, pv_bf16.offset, 3);
-        ec.setBuf(enc, ly.kv.k_data, 0, 4);
-        ec.setBuf(enc, ly.kv.k_meta, 0, 5);
-        ec.setBuf(enc, ly.kv.v_data, 0, 6);
-        ec.setBuf(enc, ly.kv.v_meta, 0, 7);
-        ec.setBytes(enc, &params, @sizeOf(@TypeOf(params)), 8);
-        mtl.dmlx_mtl_enc_dispatch_tg(
-            enc,
-            @intCast(self.num_kv_heads),
-            @intCast(count),
-            1,
-            @intCast(self.head_dim),
-            1,
-            1,
+        const params = [5]u32{ bf16_cap, @intCast(self.kv_cap), prefix_len, prefix_cap, @intCast(start_pos) };
+        const ce = vc.CmdEncoder.init(enc, ec);
+        ce.runTg(
+            self.p_bf16_to_q8,
+            .{ k_bf16, v_bf16, pk_bf16, pv_bf16, ly.kv.k_data, ly.kv.k_meta, ly.kv.v_data, ly.kv.v_meta, params },
+            .{ @intCast(self.num_kv_heads), @intCast(count), 1 },
+            .{ @intCast(self.head_dim), 1, 1 },
         );
         return true;
     }
@@ -688,19 +677,14 @@ pub const KvHadamardBank = struct {
     ) void {
         if (!self.enabled or n_keep <= 0) return;
         const ly = &self.layers[layer_idx];
-        const params = [3]u32{
-            @intCast(old_kv_len),
-            @intCast(self.kv_cap),
-            @intCast(n_keep),
-        };
-        ec.setPso(enc, self.p_q8_compact);
-        ec.setBuf(enc, ly.kv.k_data, 0, 0);
-        ec.setBuf(enc, ly.kv.k_meta, 0, 1);
-        ec.setBuf(enc, ly.kv.v_data, 0, 2);
-        ec.setBuf(enc, ly.kv.v_meta, 0, 3);
-        ec.setBuf(enc, keep_idx_buf, 0, 4);
-        ec.setBytes(enc, &params, @sizeOf(@TypeOf(params)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(self.num_kv_heads), 1, 1, @intCast(self.head_dim), 1, 1);
+        const params = [3]u32{ @intCast(old_kv_len), @intCast(self.kv_cap), @intCast(n_keep) };
+        const ce = vc.CmdEncoder.init(enc, ec);
+        ce.runTg(
+            self.p_q8_compact,
+            .{ ly.kv.k_data, ly.kv.k_meta, ly.kv.v_data, ly.kv.v_meta, keep_idx_buf, params },
+            .{ @intCast(self.num_kv_heads), 1, 1 },
+            .{ @intCast(self.head_dim), 1, 1 },
+        );
         ly.synced_len = old_kv_len + n_keep;
     }
 };

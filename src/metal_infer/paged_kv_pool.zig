@@ -16,6 +16,7 @@ const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
 const kv_mod = @import("metal_kv_cache.zig");
 const nvme_mod = @import("nvme_kv_tier.zig");
+const vc = @import("verify_common.zig");
 
 const mtl = shim.c_api;
 
@@ -176,7 +177,7 @@ pub const PagedKvPipelines = struct {
     p_remap_cand: ?*anyopaque = null,
 
     pub fn initFromDevice(dev: *anyopaque, head_dim: u16, tag: [*:0]const u8) !PagedKvPipelines {
-        const lib = kv_mod.compileLibrary(dev, "", false, 3, 2, tag) orelse return error.MetalLibraryCompileFailed;
+        const lib = kv_mod.compilePagedLibrary(dev, head_dim, false, 3, 2, tag) orelse return error.MetalLibraryCompileFailed;
         var out = init(dev, lib, head_dim, tag) catch |err| {
             mtl.dmlx_mtl_release(lib);
             return err;
@@ -1217,23 +1218,14 @@ pub const PagedKvStore = struct {
             .rope_dim = self.geom.rope_dim,
         };
         const dummy = ly.b_slot_table;
-        ec.setPso(enc, psos.p_seal_hq8);
-        ec.setBuf(enc, k_src, 0, 0);
-        ec.setBuf(enc, v_src orelse k_src, 0, 1);
-        ec.setBuf(enc, ly.b_chunk_addrs, 0, 2);
-        ec.setBuf(enc, ly.b_slot_table, 0, 3);
-        ec.setBuf(enc, ly.b_block_scales, 0, 4);
-        ec.setBuf(enc, ly.b_dc_data orelse dummy, 0, 5);
-        ec.setBuf(enc, ly.b_dc_meta orelse dummy, 0, 6);
-        ec.setBytes(enc, &sp, @sizeOf(DmlxKvSealParams), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, self.geom.n_kv_heads, n_blocks, 1, psos.tgWidth(), 1, 1);
+        const ce = vc.CmdEncoder.init(enc, ec);
+        ce.runTg(psos.p_seal_hq8, .{ k_src, v_src orelse k_src, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, ly.b_dc_data orelse dummy, ly.b_dc_meta orelse dummy, sp }, .{ self.geom.n_kv_heads, n_blocks, 1 }, .{ psos.tgWidth(), 1, 1 });
 
         if (self.geom.index_kind == .hadamard_dc_box and ly.b_super_data != null) {
-            mtl.dmlx_mtl_enc_barrier(enc);
+            ce.barrier();
             const start_sup = start_block / SUPER_BOX_STRIDE;
             const end_blk = start_block + n_blocks;
-            const end_sup = (end_blk + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
-            const n_sup = end_sup - start_sup;
+            const n_sup = (end_blk + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE - start_sup;
             const sbp = DmlxKvSuperBoxParams{
                 .start_super = start_sup,
                 .n_supers = n_sup,
@@ -1241,13 +1233,7 @@ pub const PagedKvStore = struct {
                 .n_kv_heads = self.geom.n_kv_heads,
                 .stride = SUPER_BOX_STRIDE,
             };
-            ec.setPso(enc, psos.p_build_super);
-            ec.setBuf(enc, ly.b_dc_data, 0, 0);
-            ec.setBuf(enc, ly.b_dc_meta, 0, 1);
-            ec.setBuf(enc, ly.b_super_data, 0, 2);
-            ec.setBuf(enc, ly.b_super_meta, 0, 3);
-            ec.setBytes(enc, &sbp, @sizeOf(DmlxKvSuperBoxParams), 4);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, self.geom.n_kv_heads, n_sup, 1, psos.tgWidth(), 1, 1);
+            ce.runTg(psos.p_build_super, .{ ly.b_dc_data, ly.b_dc_meta, ly.b_super_data, ly.b_super_meta, sbp }, .{ self.geom.n_kv_heads, n_sup, 1 }, .{ psos.tgWidth(), 1, 1 });
         }
     }
 
@@ -1366,6 +1352,23 @@ pub const PagedKvStore = struct {
     ) !?nvme_mod.L2PrefixStore.LoadedMeta {
         var loaded = (try l2.loadMeta(key_hash)) orelse return null;
         errdefer loaded.deinit(self.allocator);
+        if (!try self.restoreFromLoadedMeta(l2, key_hash, &loaded, hydrate_all)) {
+            loaded.deinit(self.allocator);
+            return null;
+        }
+        return loaded;
+    }
+
+    /// Restores an L2 prefix from a caller-provided `LoadedMeta`, avoiding a duplicate
+    /// ~80 MB `F_NOCACHE` metadata read when the caller already loaded `LoadedMeta` to
+    /// inspect tokens or extra state.
+    pub fn restoreFromLoadedMeta(
+        self: *PagedKvStore,
+        l2: *const nvme_mod.L2PrefixStore,
+        key_hash: u64,
+        loaded: *const nvme_mod.L2PrefixStore.LoadedMeta,
+        hydrate_all: bool,
+    ) !bool {
         const hdr = loaded.header;
         if (hdr.n_layers != self.geom.n_layers or hdr.n_kv_heads != self.geom.n_kv_heads or
             hdr.head_dim != self.geom.head_dim or hdr.block_tokens != self.geom.block_tokens or
@@ -1377,8 +1380,7 @@ pub const PagedKvStore = struct {
             hdr.max_blocks_per_layer != self.geom.maxBlocks() or
             hdr.max_blocks_per_layer < hdr.n_sealed_blocks)
         {
-            loaded.deinit(self.allocator);
-            return null;
+            return false;
         }
 
         const nb: usize = hdr.n_sealed_blocks;
@@ -1394,8 +1396,7 @@ pub const PagedKvStore = struct {
                 loaded.meta_blob.len,
                 expected_meta_len,
             });
-            loaded.deinit(self.allocator);
-            return null;
+            return false;
         }
 
         const src_kvbin = try l2.kvbinPath(key_hash);
@@ -1487,7 +1488,7 @@ pub const PagedKvStore = struct {
             }
             if (all_hot) self.mode = .pure_uma;
         }
-        return loaded;
+        return true;
     }
 
     /// Reusable GPU scratch for generic 1-level / 2-level Hadamard DC-Box sparse SDPA.
@@ -1529,6 +1530,14 @@ pub const PagedKvStore = struct {
     /// Split-K Paged Hadamard-Q8 SDPA + single inverse FWHT merge onto `cb`.
     /// Each dependent stage uses its own serial compute encoder on `cb` so inter-stage
     /// buffer writes are strictly ordered on every Apple Silicon GPU (M1-M6 / macOS 15-27).
+    fn encodeSerialStage(cb: *anyopaque, pso: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) !void {
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        vc.CmdEncoder.init(enc, &ec).runTg(pso, args, grid, tg);
+        mtl.dmlx_mtl_enc_end(enc);
+    }
+
     pub fn encodeDcBoxSparseSdpa(
         self: *const PagedKvStore,
         cb: *anyopaque,
@@ -1556,133 +1565,46 @@ pub const PagedKvStore = struct {
 
         if (use_sparse) {
             if (nb <= 4096) {
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    const sp = DmlxKvDcScoreParams{
-                        .S = S,
-                        .n_heads = n_heads,
-                        .n_kv_heads = self.geom.n_kv_heads,
-                        .n_eval = nb,
-                        .use_cand = 0,
-                        .block_cap = nb,
-                        .attn_scale = attn_scale,
-                    };
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_dcbox_score);
-                    mtl.dmlx_mtl_enc_set_buf(enc, q_rot, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, ly.b_dc_data, 0, 1);
-                    mtl.dmlx_mtl_enc_set_buf(enc, ly.b_dc_meta, 0, 2);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_cand_blocks, 0, 3);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_scores, 0, 4);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &sp, @sizeOf(DmlxKvDcScoreParams), 5);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, (nb + 7) / 8, 1, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_topk_blocks);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_scores, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_top_blocks, 0, 1);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &nb, @sizeOf(u32), 2);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &btopk, @sizeOf(u32), 3);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, S, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
+                const sp = DmlxKvDcScoreParams{
+                    .S = S,
+                    .n_heads = n_heads,
+                    .n_kv_heads = self.geom.n_kv_heads,
+                    .n_eval = nb,
+                    .use_cand = 0,
+                    .block_cap = nb,
+                    .attn_scale = attn_scale,
+                };
+                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_dc_data, ly.b_dc_meta, scratch.b_cand_blocks, scratch.b_scores, sp }, .{ (nb + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_blocks, nb, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
             } else {
                 // 2-level B=64 Super-Box coarse-to-fine selection (>64K..1M tokens).
                 const n_sup: u32 = (nb + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
                 const m_sup: u32 = @min(n_sup, @as(u32, 128));
                 const n_cand: u32 = m_sup * SUPER_BOX_STRIDE;
-
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    const sp1 = DmlxKvDcScoreParams{
-                        .S = S,
-                        .n_heads = n_heads,
-                        .n_kv_heads = self.geom.n_kv_heads,
-                        .n_eval = n_sup,
-                        .use_cand = 0,
-                        .block_cap = n_sup,
-                        .attn_scale = attn_scale,
-                    };
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_dcbox_score);
-                    mtl.dmlx_mtl_enc_set_buf(enc, q_rot, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, ly.b_super_data, 0, 1);
-                    mtl.dmlx_mtl_enc_set_buf(enc, ly.b_super_meta, 0, 2);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_cand_blocks, 0, 3);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_scores, 0, 4);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &sp1, @sizeOf(DmlxKvDcScoreParams), 5);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, (n_sup + 7) / 8, 1, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_topk_blocks);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_scores, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_top_super, 0, 1);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &n_sup, @sizeOf(u32), 2);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &m_sup, @sizeOf(u32), 3);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, S, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    const ep = [3]u32{ m_sup, nb, n_sup };
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_expand_super);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_top_super, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_cand_blocks, 0, 1);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &ep, @sizeOf(@TypeOf(ep)), 2);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, (n_cand + 255) / 256, 1, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    const sp2 = DmlxKvDcScoreParams{
-                        .S = S,
-                        .n_heads = n_heads,
-                        .n_kv_heads = self.geom.n_kv_heads,
-                        .n_eval = n_cand,
-                        .use_cand = 1,
-                        .block_cap = nb,
-                        .attn_scale = attn_scale,
-                    };
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_dcbox_score);
-                    mtl.dmlx_mtl_enc_set_buf(enc, q_rot, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, ly.b_dc_data, 0, 1);
-                    mtl.dmlx_mtl_enc_set_buf(enc, ly.b_dc_meta, 0, 2);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_cand_blocks, 0, 3);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_scores, 0, 4);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &sp2, @sizeOf(DmlxKvDcScoreParams), 5);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, (n_cand + 7) / 8, 1, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_topk_blocks);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_scores, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_top_blocks, 0, 1);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &n_cand, @sizeOf(u32), 2);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &btopk, @sizeOf(u32), 3);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, S, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
-                {
-                    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-                    defer mtl.dmlx_mtl_release(enc);
-                    const rp = [3]u32{ btopk, S, n_cand };
-                    mtl.dmlx_mtl_enc_set_pso(enc, psos.p_remap_cand);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_cand_blocks, 0, 0);
-                    mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_top_blocks, 0, 1);
-                    mtl.dmlx_mtl_enc_set_bytes(enc, &rp, @sizeOf(@TypeOf(rp)), 2);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, S, 1, 256, 1, 1);
-                    mtl.dmlx_mtl_enc_end(enc);
-                }
+                const sp1 = DmlxKvDcScoreParams{
+                    .S = S,
+                    .n_heads = n_heads,
+                    .n_kv_heads = self.geom.n_kv_heads,
+                    .n_eval = n_sup,
+                    .use_cand = 0,
+                    .block_cap = n_sup,
+                    .attn_scale = attn_scale,
+                };
+                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_super_data, ly.b_super_meta, scratch.b_cand_blocks, scratch.b_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_super, n_sup, m_sup }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+                try encodeSerialStage(cb, psos.p_expand_super, .{ scratch.b_top_super, scratch.b_cand_blocks, [3]u32{ m_sup, nb, n_sup } }, .{ (n_cand + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+                const sp2 = DmlxKvDcScoreParams{
+                    .S = S,
+                    .n_heads = n_heads,
+                    .n_kv_heads = self.geom.n_kv_heads,
+                    .n_eval = n_cand,
+                    .use_cand = 1,
+                    .block_cap = nb,
+                    .attn_scale = attn_scale,
+                };
+                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_dc_data, ly.b_dc_meta, scratch.b_cand_blocks, scratch.b_scores, sp2 }, .{ (n_cand + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_blocks, n_cand, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+                try encodeSerialStage(cb, psos.p_remap_cand, .{ scratch.b_cand_blocks, scratch.b_top_blocks, [3]u32{ btopk, S, n_cand } }, .{ 1, S, 1 }, .{ 256, 1, 1 });
             }
         }
 
@@ -1705,33 +1627,16 @@ pub const PagedKvStore = struct {
                 .is_tree = if (is_tree) 1 else 0,
                 .attn_scale = attn_scale,
             };
-            mtl.dmlx_mtl_enc_set_pso(enc, psos.p_sdpa_split);
-            mtl.dmlx_mtl_enc_set_buf(enc, q_rot, 0, 0);
-            mtl.dmlx_mtl_enc_set_buf(enc, ly.b_chunk_addrs, 0, 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, ly.b_slot_table, 0, 2);
-            mtl.dmlx_mtl_enc_set_buf(enc, ly.b_block_scales, 0, 3);
-            mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_top_blocks, 0, 4);
-            mtl.dmlx_mtl_enc_set_buf(enc, tail_k_rot orelse dummy, 0, 5);
-            mtl.dmlx_mtl_enc_set_buf(enc, tail_v_rot orelse dummy, 0, 6);
-            mtl.dmlx_mtl_enc_set_buf(enc, row_parent orelse dummy, 0, 7);
-            mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_part_o, 0, 8);
-            mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_part_ml, 0, 9);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &sdp, @sizeOf(DmlxKvPagedSdpaParams), 10);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, n_heads, S, 8, 32, 1, 1);
+            var ec = shim.EncoderCache{};
+            vc.CmdEncoder.init(enc, &ec).runTg(
+                psos.p_sdpa_split,
+                .{ q_rot, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, scratch.b_top_blocks, tail_k_rot orelse dummy, tail_v_rot orelse dummy, row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
+                .{ n_heads, S, 8 },
+                .{ 32, 1, 1 },
+            );
             mtl.dmlx_mtl_enc_end(enc);
         }
-        {
-            const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-            defer mtl.dmlx_mtl_release(enc);
-            mtl.dmlx_mtl_enc_set_pso(enc, psos.p_sdpa_merge);
-            mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_part_o, 0, 0);
-            mtl.dmlx_mtl_enc_set_buf(enc, scratch.b_part_ml, 0, 1);
-            mtl.dmlx_mtl_enc_set_buf(enc, out_bf16, 0, 2);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &n_heads, @sizeOf(u32), 3);
-            mtl.dmlx_mtl_enc_set_bytes(enc, &S, @sizeOf(u32), 4);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, n_heads, S, 1, psos.tgWidth(), 1, 1);
-            mtl.dmlx_mtl_enc_end(enc);
-        }
+        try encodeSerialStage(cb, psos.p_sdpa_merge, .{ scratch.b_part_o, scratch.b_part_ml, out_bf16, n_heads, S }, .{ n_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
     }
 
     pub fn stats(self: *const PagedKvStore) PagedKvStats {
@@ -1790,7 +1695,7 @@ test "PagedKvStore GPU seal, Hadamard DC-Box exact upper bound, Super-Box, paged
     const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalQueueFailed;
     defer mtl.dmlx_mtl_release(queue);
 
-    const lib = kv_mod.compileLibrary(dev, "", true, 3, 2, "paged_kv_test") orelse return error.ShaderCompileFailed;
+    const lib = kv_mod.compilePagedLibrary(dev, 256, true, 3, 2, "paged_kv_test") orelse return error.ShaderCompileFailed;
     defer mtl.dmlx_mtl_release(lib);
 
     const HD: u16 = 256;

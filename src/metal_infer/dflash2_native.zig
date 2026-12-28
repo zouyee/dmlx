@@ -91,6 +91,13 @@ pub const DFlash2ModelDesc = extern struct {
     runtime: ?*anyopaque = null,
     embed_scale: f32 = 1.0,
     embed_tied_q4: i32 = 0,
+    embed_q4: q38_nv.Qwen38Q4View = .{
+        .w = .{ .ptr = null, .nbytes = 0 },
+        .scales = .{ .ptr = null, .nbytes = 0 },
+        .biases = .{ .ptr = null, .nbytes = 0 },
+        .k = 0,
+        .n = 0,
+    },
 };
 
 pub const DFlash2RingLayerView = extern struct {
@@ -281,6 +288,7 @@ const DFlash2Impl = struct {
     embed_q4_w: ?[*]const u32 = null,
     embed_q4_s: ?[*]const u16 = null,
     embed_q4_b: ?[*]const u16 = null,
+    embed_q4_buf: vc.Q4Buf = .{},
 
     embed_host_ptr: ?*const anyopaque = null,
     embed_nbytes: usize = 0,
@@ -374,6 +382,7 @@ const DFlash2Impl = struct {
         for (&self.ring_cache) |*ent| ent.deinit();
         self.embed_buf.deinit();
         self.embed_norm.deinit();
+        self.embed_q4_buf.deinit();
         self.tap_wrap_slice.deinit();
         self.fc.deinit();
         self.hidden_norm.deinit();
@@ -951,7 +960,7 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
         return null;
     }
 
-    const lib = shim.compileLibrary(dev.?, shaders.dmlx_shader_dflash2_native(), true, true, 3, 2, "dflash2_native") orelse {
+    const lib = shim.compileLibraryHelpersOnly(dev.?, shaders.dmlx_shader_dflash2_native(), true, 3, 2, "dflash2_native") orelse {
         shared_lm.deinit();
         shim.release(&q);
         shim.release(&dev);
@@ -1164,9 +1173,21 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
 
     e.embed_host_ptr = desc.embed_bf16.ptr;
     e.embed_nbytes = desc.embed_bf16.nbytes;
-    e.embed_tied_q4 = (desc.embed_tied_q4 != 0 and desc.lm_head.w.ptr != null and
+    const has_untied_embed_q4 = (desc.embed_q4.w.ptr != null and
+        desc.embed_q4.scales.ptr != null and desc.embed_q4.biases.ptr != null and (e.H & 63) == 0);
+    const has_tied_embed_q4 = (desc.embed_tied_q4 != 0 and desc.lm_head.w.ptr != null and
         desc.lm_head.scales.ptr != null and desc.lm_head.biases.ptr != null and (e.H & 63) == 0);
-    if (e.embed_tied_q4) {
+    e.embed_tied_q4 = has_tied_embed_q4 or has_untied_embed_q4;
+    if (has_untied_embed_q4) {
+        if (!wrapQ4(d, desc.embed_q4, &e.embed_q4_buf)) {
+            shared_lm.deinit();
+            dflash2_native_destroy(@ptrCast(e));
+            return null;
+        }
+        e.embed_q4_w = @ptrCast(@alignCast(desc.embed_q4.w.ptr.?));
+        e.embed_q4_s = @ptrCast(@alignCast(desc.embed_q4.scales.ptr.?));
+        e.embed_q4_b = @ptrCast(@alignCast(desc.embed_q4.biases.ptr.?));
+    } else if (has_tied_embed_q4) {
         e.embed_q4_w = @ptrCast(@alignCast(desc.lm_head.w.ptr.?));
         e.embed_q4_s = @ptrCast(@alignCast(desc.lm_head.scales.ptr.?));
         e.embed_q4_b = @ptrCast(@alignCast(desc.lm_head.biases.ptr.?));
@@ -1350,6 +1371,7 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
     rl.addSlice(e.hidden_norm);
     rl.addSlice(e.final_norm);
     rl.addQ4(&e.lm_head);
+    if (e.embed_q4_buf.isValid()) rl.addQ4(&e.embed_q4_buf);
     for (0..nl) |l| {
         const wl = &e.layers[l];
         rl.addSlice(wl.input_ln);
@@ -1501,8 +1523,12 @@ fn encodeObserveBody(
     }
 }
 
+fn activeEmbedQ4(e: *const DFlash2Impl) *const vc.Q4Buf {
+    return if (e.embed_q4_buf.isValid()) &e.embed_q4_buf else &e.lm_head;
+}
+
 fn canGpuGatherEmbed(e: *const DFlash2Impl) bool {
-    if (e.embed_tied_q4 and e.pso_gather_embed_q4 != null and e.lm_head.w.buf != null) return true;
+    if (e.embed_tied_q4 and e.pso_gather_embed_q4 != null and activeEmbedQ4(e).w.buf != null) return true;
     if (!e.embed_tied_q4 and e.embed_buf.buf != null and e.pso_gather_embed_bf16 != null) return true;
     return false;
 }
@@ -1514,7 +1540,7 @@ fn encodeGatherEmbed(e: *DFlash2Impl, enc: *anyopaque, ec: *shim.EncoderCache, b
     const ids_bytes = vc.rb(block_ids, @as(usize, @intCast(L)) * @sizeOf(u32));
     if (e.embed_tied_q4) {
         const words: u32 = @as(u32, @intCast(e.H)) >> 3;
-        ce.runTgB(e.pso_gather_embed_q4, .{ &e.lm_head, ids_bytes, dst_buf, gp }, .{ (words + 255) / 256, @intCast(L), 1 }, .{ 256, 1, 1 });
+        ce.runTgB(e.pso_gather_embed_q4, .{ activeEmbedQ4(e), ids_bytes, dst_buf, gp }, .{ (words + 255) / 256, @intCast(L), 1 }, .{ 256, 1, 1 });
     } else {
         const h4: u32 = @as(u32, @intCast(e.H)) >> 2;
         ce.runTgB(e.pso_gather_embed_bf16, .{ e.embed_buf, ids_bytes, dst_buf, gp }, .{ (h4 + 255) / 256, @intCast(L), 1 }, .{ 256, 1, 1 });
@@ -1646,7 +1672,8 @@ pub export fn dflash2_native_observe_decode_batch(
         encDf2GatherTap(e, ce, tap_gpu, &flat_paths, k_tot, tap_rows_total);
     }
 
-    encodeObserveProjections(e, enc, &ec, e.buf_tap_gather, 0, k_tot, false);
+    const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= df2U4MinH());
+    encodeObserveProjections(e, enc, &ec, e.buf_tap_gather, 0, k_tot, use_u4_obs);
 
     const kv_dim = e.nkv * e.hd;
     for (0..nl) |l| {
@@ -1704,7 +1731,8 @@ pub export fn dflash2_native_observe_prefill(
         if (off > 0) mtl.dmlx_mtl_enc_barrier(enc);
 
         const in_base = tap_slice.offset + @as(usize, @intCast(start_row + off)) * row_bytes;
-        encodeObserveProjections(e, enc, &ec, tap_slice.buf, in_base, b_cur, false);
+        const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= df2U4MinH());
+        encodeObserveProjections(e, enc, &ec, tap_slice.buf, in_base, b_cur, use_u4_obs);
 
         const fed_cur: i64 = fed_start + @as(i64, off);
         const write_cur: i32 = @intCast(@mod(@as(i64, write_start) + @as(i64, off), @as(i64, capacity)));
@@ -2194,12 +2222,23 @@ fn draftFrontChunk(
         }
     }
 
-    const row_bytes: usize = @as(usize, @intCast(e.H)) * 2;
-    const h_dst = vc.bufBytes(if (e.embed_norm.buf != null) e.buf_prep else e.buf_h);
-    for (0..bu) |b| {
-        for (0..8) |i| {
-            const tid: u32 = if (slots[b].block_ids[i] >= @as(u32, @intCast(e.vocab))) 0 else slots[b].block_ids[i];
-            copyEmbedRow(e, h_dst + (b * 8 + i) * row_bytes, tid);
+    const gpu_embed = canGpuGatherEmbed(e) and M_all <= @as(i32, DF2_MAX_DRAFT_SLOTS * 8);
+    var stacked_ids: [DF2_MAX_DRAFT_SLOTS * 8]u32 = undefined;
+    if (gpu_embed) {
+        for (0..bu) |b| {
+            for (0..8) |i| {
+                const tid = slots[b].block_ids[i];
+                stacked_ids[b * 8 + i] = if (tid >= @as(u32, @intCast(e.vocab))) 0 else tid;
+            }
+        }
+    } else {
+        const row_bytes: usize = @as(usize, @intCast(e.H)) * 2;
+        const h_dst = vc.bufBytes(if (e.embed_norm.buf != null) e.buf_prep else e.buf_h);
+        for (0..bu) |b| {
+            for (0..8) |i| {
+                const tid: u32 = if (slots[b].block_ids[i] >= @as(u32, @intCast(e.vocab))) 0 else slots[b].block_ids[i];
+                copyEmbedRow(e, h_dst + (b * 8 + i) * row_bytes, tid);
+            }
         }
     }
 
@@ -2209,6 +2248,9 @@ fn draftFrontChunk(
     defer mtl.dmlx_mtl_release(enc);
     var ec = shim.EncoderCache{};
 
+    if (gpu_embed) {
+        encodeGatherEmbed(e, enc, &ec, &stacked_ids, M_all);
+    }
     if (e.embed_norm.buf != null) {
         encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_prep, e.embed_norm, e.buf_h, @intCast(e.H), e.rms_eps, 0, @intCast(M_all));
         mtl.dmlx_mtl_enc_barrier(enc);
@@ -2243,8 +2285,10 @@ fn draftFrontChunk(
     const h_tgs: u32 = @intCast(@divTrunc(e.H + 255, 256));
     for (0..nl) |l| {
         const wl = &e.layers[l];
-        encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_h, wl.input_ln, e.buf_xn, @intCast(e.H), e.rms_eps, 0, @intCast(M_all));
-        ce.barrier();
+        if (l == 0 or e.pso_conv_finish_add_rmsnorm == null) {
+            encRmsNorm(enc, &ec, e.pso_rmsnorm, e.buf_h, wl.input_ln, e.buf_xn, @intCast(e.H), e.rms_eps, 0, @intCast(M_all));
+            ce.barrier();
+        }
 
         var b0: usize = 0;
         while (b0 < bu) : (b0 += 2) {
@@ -2354,12 +2398,22 @@ fn draftFrontChunk(
         }
         ce.barrier();
 
-        b0 = 0;
-        while (b0 < bu) : (b0 += 2) {
-            const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
-            ce.runTg(e.pso_conv_finish_add, .{ vc.bo(e.buf_branch, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.mlp_conv.base_kernel, vc.bo(e.buf_h, b0 * stride_h), conv_params }, .{ h_tgs, @intCast(L), b_cnt }, .{ 256, 1, 1 });
+        if (e.pso_conv_finish_add_rmsnorm != null and l + 1 < nl) {
+            const cn_p = [7]u32{ @intCast(L), @intCast(e.H), @intCast(e.conv_ks), @intCast(e.conv_gs), @intCast(e.conv_g), vc.f32Bits(e.rms_eps), 0 };
+            b0 = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
+                ce.runTg(e.pso_conv_finish_add_rmsnorm, .{ vc.bo(e.buf_branch, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.mlp_conv.base_kernel, vc.bo(e.buf_h, b0 * stride_h), e.layers[l + 1].input_ln, vc.bo(e.buf_xn, b0 * stride_h), cn_p }, .{ 1, @intCast(L), b_cnt }, .{ 1024, 1, 1 });
+            }
+            ce.barrier();
+        } else {
+            b0 = 0;
+            while (b0 < bu) : (b0 += 2) {
+                const b_cnt: u32 = if (bu - b0 >= 2) 2 else 1;
+                ce.runTg(e.pso_conv_finish_add, .{ vc.bo(e.buf_branch, b0 * stride_h), vc.bo(e.buf_dyn, b0 * stride_dyn), wl.mlp_conv.base_kernel, vc.bo(e.buf_h, b0 * stride_h), conv_params }, .{ h_tgs, @intCast(L), b_cnt }, .{ 256, 1, 1 });
+            }
+            ce.barrier();
         }
-        ce.barrier();
     }
 
     const P_eff: i32 = if (max_nodes > 0 and max_nodes < P) max_nodes else P;

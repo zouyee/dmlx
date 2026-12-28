@@ -17,6 +17,8 @@ struct DmlxPrefillAttnParams {
     uint gate_head_offset;
     float scale_log2;
     uint has_bidir;
+    uint q_blocks_per_tg;
+    uint k_eq_v;
 };
 
 template <uint HD, bool KV_IS_Q8>
@@ -83,15 +85,18 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
 
     const uint heads_per_tg = min(p.gqa_ratio, SPLIT_D ? 4u : 8u);
     const uint head_groups = SPLIT_D ? ((p.gqa_ratio + 3u) / 4u) : ((p.gqa_ratio + 7u) / 8u);
-    const uint nt = heads_per_tg * (SPLIT_D ? 64u : 32u);
+    const uint q_blocks = SPLIT_D ? 1u : max(p.q_blocks_per_tg, 1u);
+    const uint nt = heads_per_tg * (SPLIT_D ? 64u : (q_blocks * 32u));
 
     const uint hk = tgid.x / head_groups;
     const uint grp = tgid.x % head_groups;
-    const uint row0 = tgid.y * BQ;
-    if (row0 >= p.S || hk >= p.n_kv_heads) return;
+    const uint row0_tg = tgid.y * q_blocks * BQ;
+    if (row0_tg >= p.S || hk >= p.n_kv_heads) return;
 
-    const uint local_h = SPLIT_D ? (sg >> 1u) : sg;
+    const uint local_h = SPLIT_D ? (sg >> 1u) : (sg % heads_per_tg);
     const uint sg_half = SPLIT_D ? (sg & 1u) : 0u;
+    const uint q_blk = SPLIT_D ? 0u : (sg / heads_per_tg);
+    const uint row0 = row0_tg + q_blk * BQ;
     const uint d_off = sg_half * 256u;
     const uint h = hk * p.gqa_ratio + grp * heads_per_tg + local_h;
     const bool head_ok = (h < (hk + 1u) * p.gqa_ratio) && (h < p.n_heads);
@@ -116,8 +121,8 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
     float m = -INFINITY;
     float l = 0.0f;
 
-    const uint first_qpos = p.old_kv_len + row0;
-    const uint last_row = min(row0 + BQ, p.S) - 1u;
+    const uint first_qpos = p.old_kv_len + row0_tg;
+    const uint last_row = min(row0_tg + q_blocks * BQ, p.S) - 1u;
     uint jend = p.old_kv_len + last_row + 1u;
     if (p.has_bidir != 0u) {
         const int last_g = bidir_ids[last_row];
@@ -163,10 +168,7 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
             #pragma clang loop unroll(full)
             for (uint t = 0u; t < KT; ++t) {
                 simdgroup_matrix<bfloat, 8, 8> kb;
-                const uint krow = t * 8u + fn;
-                const uint kcol = d_off + d * 8u + fm;
-                kb.thread_elements()[0] = ks[(krow + 0u) * LDK + kcol];
-                kb.thread_elements()[1] = ks[(krow + 1u) * LDK + kcol];
+                simdgroup_load(kb, ks + (t * 8u) * LDK + d_off + d * 8u, LDK, ulong2(0), true);
                 simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
             }
         }
@@ -206,13 +208,13 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
         const bool valid_m = (nm > -1e30f);
         const float f = valid_m ? fast::exp2(m - nm) : 0.0f;
         float psum = 0.0f;
-        simdgroup_matrix<float, 8, 8> pf[KT];
+        simdgroup_matrix<bfloat, 8, 8> pb[KT];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < KT; ++t) {
             #pragma clang loop unroll(full)
             for (uint e = 0u; e < 2u; ++e) {
                 const float pv = valid_m ? fast::exp2(sf[t].thread_elements()[e] - nm) : 0.0f;
-                pf[t].thread_elements()[e] = pv;
+                pb[t].thread_elements()[e] = bfloat(pv);
                 psum += pv;
             }
         }
@@ -226,7 +228,7 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
             of[d].thread_elements()[1] *= f;
         }
 
-        if (SPLIT_D) {
+        if (SPLIT_D && p.k_eq_v == 0u) {
             for (uint i = tid; i < TOTAL_V4; i += nt) {
                 const uint r = i / V4_PER_ROW;
                 const uint c4 = (i % V4_PER_ROW) * 4u;
@@ -244,11 +246,9 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
         for (uint t = 0u; t < KT; ++t) {
             #pragma clang loop unroll(full)
             for (uint d = 0u; d < DF; ++d) {
-                simdgroup_matrix<float, 8, 8> vf;
-                const bfloat2 vv = *((const threadgroup bfloat2 *)(v_stage + (t * 8u + fm) * LDK + d_off + d * 8u + fn));
-                vf.thread_elements()[0] = float(vv[0]);
-                vf.thread_elements()[1] = float(vv[1]);
-                simdgroup_multiply_accumulate(of[d], pf[t], vf, of[d]);
+                simdgroup_matrix<bfloat, 8, 8> vb;
+                simdgroup_load(vb, v_stage + (t * 8u) * LDK + d_off + d * 8u, LDK);
+                simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

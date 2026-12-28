@@ -457,6 +457,30 @@ static inline float muse_q4_dot16(
 // Q4 Affine GEMV (T == 1 or general group_size): 4 simdgroups = 4 rows/TG,
 // 64-bit uint2 coalesced nibble loads (1x scale/bias per 16 weights for gs=64).
 // ---------------------------------------------------------------------------
+inline float muse_q4_gemv_row_dot(
+    device const bfloat4 *x4, device const uint *wr,
+    device const bfloat *sr, device const bfloat *br,
+    int packed_k, int group_size, int group_shift, uint lane
+) {
+    float acc = 0.0f;
+    if (group_shift >= 4 && (packed_k & 1) == 0) {
+        const int packed2 = packed_k >> 1;
+        device const uint2 *wr2 = (device const uint2 *)wr;
+        for (int pk2 = int(lane); pk2 < packed2; pk2 += 32) {
+            const int g = (pk2 << 4) >> group_shift;
+            acc += muse_q4_dot16(wr2[pk2], x4 + pk2 * 4, float(sr[g]), float(br[g]));
+        }
+    } else {
+        for (int pk = int(lane); pk < packed_k; pk += 32) {
+            const int g = (group_shift >= 0) ? ((pk << 3) >> group_shift) : ((pk << 3) / group_size);
+            const float4 xa = float4(x4[pk * 2]), xb = float4(x4[pk * 2 + 1]);
+            const float4 xs = xa + xb;
+            acc += muse_q4_dot8_raw(wr[pk], xa, xb) * float(sr[g]) + (xs.x + xs.y + xs.z + xs.w) * float(br[g]);
+        }
+    }
+    return simd_sum(acc);
+}
+
 kernel void muse_q4_gemv_bf16(
     device const bfloat *x       [[buffer(0)]],
     device const uint *w_q4      [[buffer(1)]],
@@ -470,53 +494,18 @@ kernel void muse_q4_gemv_bf16(
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint tid                     [[thread_index_in_threadgroup]])
 {
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const int row = int(tgid.x * 4u + sg);
-    const int t_idx = int(tgid.y);
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int row = int(tgid.x * 4u + sg), t_idx = int(tgid.y);
     if (row >= N) return;
-
     const int packed_k = K >> 3;
     const int groups_k = (group_shift >= 0) ? (K >> group_shift) : (K / group_size);
-    device const bfloat4 *x4 = (device const bfloat4 *)(x + (size_t)t_idx * (size_t)K);
-    device const uint *wr = w_q4 + (size_t)row * (size_t)packed_k;
-    device const bfloat *sr = scales + (size_t)row * (size_t)groups_k;
-    device const bfloat *br = biases + (size_t)row * (size_t)groups_k;
-
-    float acc = 0.0f;
-    if (group_shift >= 4 && (packed_k & 1) == 0) {
-        const int packed2 = packed_k >> 1;
-        device const uint2 *wr2 = (device const uint2 *)wr;
-        for (int pk2 = int(lane); pk2 < packed2; pk2 += 32) {
-            const int g = (pk2 << 4) >> group_shift;
-            acc += muse_q4_dot16(wr2[pk2], x4 + pk2 * 4, float(sr[g]), float(br[g]));
-        }
-    } else {
-        for (int pk = int(lane); pk < packed_k; pk += 32) {
-            const uint word = wr[pk];
-            const int k_base = pk << 3;
-            const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
-            const float sc = float(sr[g]);
-            const float bi = float(br[g]);
-            const float4 xa = float4(x4[pk * 2]);
-            const float4 xb = float4(x4[pk * 2 + 1]);
-            const float4 qa = float4(
-                float((word)       & 0xFu),
-                float((word >> 4)  & 0xFu),
-                float((word >> 8)  & 0xFu),
-                float((word >> 12) & 0xFu));
-            const float4 qb = float4(
-                float((word >> 16) & 0xFu),
-                float((word >> 20) & 0xFu),
-                float((word >> 24) & 0xFu),
-                float((word >> 28) & 0xFu));
-            acc += (dot(xa, qa) + dot(xb, qb)) * sc + (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w) * bi;
-        }
-    }
-    float total = simd_sum(acc);
-    if (lane == 0u) {
-        out[(size_t)t_idx * (size_t)N + (size_t)row] = total;
-    }
+    const float total = muse_q4_gemv_row_dot(
+        (device const bfloat4 *)(x + (size_t)t_idx * (size_t)K),
+        w_q4 + (size_t)row * (size_t)packed_k,
+        scales + (size_t)row * (size_t)groups_k,
+        biases + (size_t)row * (size_t)groups_k,
+        packed_k, group_size, group_shift, lane);
+    if (lane == 0u) out[(size_t)t_idx * (size_t)N + (size_t)row] = total;
 }
 
 // ---------------------------------------------------------------------------
@@ -758,38 +747,8 @@ kernel void muse_q4_qkvg_gemv(
         dst = out_g;
     }
 
-    device const bfloat4 *x4 = (device const bfloat4 *)x;
-    float acc = 0.0f;
-    if (group_shift >= 4 && (packed_k & 1) == 0) {
-        const int packed2 = packed_k >> 1;
-        device const uint2 *wr2 = (device const uint2 *)wr;
-        for (int pk2 = int(lane); pk2 < packed2; pk2 += 32) {
-            const int g = (pk2 << 4) >> group_shift;
-            acc += muse_q4_dot16(wr2[pk2], x4 + pk2 * 4, float(sr[g]), float(br[g]));
-        }
-    } else {
-        for (int pk = int(lane); pk < packed_k; pk += 32) {
-            const uint word = wr[pk];
-            const int k_base = pk << 3;
-            const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
-            const float sc = float(sr[g]);
-            const float bi = float(br[g]);
-            const float4 xa = float4(x4[pk * 2]);
-            const float4 xb = float4(x4[pk * 2 + 1]);
-            const float4 qa = float4(
-                float((word)       & 0xFu),
-                float((word >> 4)  & 0xFu),
-                float((word >> 8)  & 0xFu),
-                float((word >> 12) & 0xFu));
-            const float4 qb = float4(
-                float((word >> 16) & 0xFu),
-                float((word >> 20) & 0xFu),
-                float((word >> 24) & 0xFu),
-                float((word >> 28) & 0xFu));
-            acc += (dot(xa, qa) + dot(xb, qb)) * sc + (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w) * bi;
-        }
-    }
-    float total = simd_sum(acc);
+    const float total = muse_q4_gemv_row_dot(
+        (device const bfloat4 *)x, wr, sr, br, packed_k, group_size, group_shift, lane);
     if (lane == 0u) dst[local_row] = total;
 }
 
@@ -853,21 +812,12 @@ kernel void muse_q4_gate_up_swiglu_gemv(
         }
     } else {
         for (int pk = int(lane); pk < packed_k; pk += 32) {
-            const int k_base = pk << 3;
-            const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
-            const float4 xa = float4(x4[pk * 2]);
-            const float4 xb = float4(x4[pk * 2 + 1]);
-            const float xsum = xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w;
-
-            const uint wg = wgr[pk];
-            const float4 qga = float4(float(wg & 0xFu), float((wg >> 4) & 0xFu), float((wg >> 8) & 0xFu), float((wg >> 12) & 0xFu));
-            const float4 qgb = float4(float((wg >> 16) & 0xFu), float((wg >> 20) & 0xFu), float((wg >> 24) & 0xFu), float((wg >> 28) & 0xFu));
-            acc_g += (dot(xa, qga) + dot(xb, qgb)) * float(sgr[g]) + xsum * float(bgr[g]);
-
-            const uint wu = wur[pk];
-            const float4 qua = float4(float(wu & 0xFu), float((wu >> 4) & 0xFu), float((wu >> 8) & 0xFu), float((wu >> 12) & 0xFu));
-            const float4 qub = float4(float((wu >> 16) & 0xFu), float((wu >> 20) & 0xFu), float((wu >> 24) & 0xFu), float((wu >> 28) & 0xFu));
-            acc_u += (dot(xa, qua) + dot(xb, qub)) * float(sur[g]) + xsum * float(bur[g]);
+            const int g = (group_shift >= 0) ? ((pk << 3) >> group_shift) : ((pk << 3) / group_size);
+            const float4 xa = float4(x4[pk * 2]), xb = float4(x4[pk * 2 + 1]);
+            const float4 xs = xa + xb;
+            const float xsum = xs.x + xs.y + xs.z + xs.w;
+            acc_g += muse_q4_dot8_raw(wgr[pk], xa, xb) * float(sgr[g]) + xsum * float(bgr[g]);
+            acc_u += muse_q4_dot8_raw(wur[pk], xa, xb) * float(sur[g]) + xsum * float(bur[g]);
         }
     }
     float gv = simd_sum(acc_g);
@@ -973,79 +923,23 @@ kernel void muse_q4_g64_u4_m8_qkvg_f16(
     uint lane                    [[thread_index_in_simdgroup]],
     uint2 tgid                   [[threadgroup_position_in_grid]])
 {
-    constexpr int BK = 128, WK = 8, TN = 2, BN = 16;
-    const int gcol = int(tgid.x) * BN;
+    const uint gcol = tgid.x * 16u;
     device const uchar *w_bytes;
-    device const bfloat *scales;
-    device const bfloat *biases;
+    device const bfloat *scales, *biases;
     device float *out;
-    int local_col;
-    int out_N;
-    if (gcol < Nq) {
-        local_col = gcol; out_N = Nq; w_bytes = wq; scales = sq; biases = bq; out = out_q;
-    } else if (gcol < Nq + Nk) {
-        local_col = gcol - Nq; out_N = Nk; w_bytes = wk; scales = sk; biases = bk; out = out_k;
-    } else if (gcol < Nq + 2 * Nk) {
-        local_col = gcol - Nq - Nk; out_N = Nk; w_bytes = wv; scales = sv; biases = bv; out = out_v;
+    int local_col, out_N;
+    if (int(gcol) < Nq) {
+        local_col = int(gcol); out_N = Nq; w_bytes = wq; scales = sq; biases = bq; out = out_q;
+    } else if (int(gcol) < Nq + Nk) {
+        local_col = int(gcol) - Nq; out_N = Nk; w_bytes = wk; scales = sk; biases = bk; out = out_k;
+    } else if (int(gcol) < Nq + 2 * Nk) {
+        local_col = int(gcol) - Nq - Nk; out_N = Nk; w_bytes = wv; scales = sv; biases = bv; out = out_v;
     } else {
-        local_col = gcol - Nq - 2 * Nk; out_N = Nq; w_bytes = wg; scales = sg_buf; biases = bg_buf; out = out_g;
+        local_col = int(gcol) - Nq - 2 * Nk; out_N = Nq; w_bytes = wg; scales = sg_buf; biases = bg_buf; out = out_g;
     }
-
-    const long row_bytes = long(K) >> 1;
-    const int groups = K >> 6;
-    const uint qid = lane >> 2;
-    const uint fm = (qid & 4) | ((lane >> 1) & 3);
-    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
-    const int r0 = int(fn_);
-    const int r1 = r0 + 1;
-    const device uchar *wl = w_bytes + (long(local_col) + long(fm)) * row_bytes + 8 * fn_;
-    const device half *x0 = x + long(min(r0, T - 1)) * long(K) + 16 * fm;
-    const device half *x1 = x + long(min(r1, T - 1)) * long(K) + 16 * fm;
-
-    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
-    const int g_off = int(fn_) >> 2;
-    const long sb_base = (long(local_col) + long(fm)) * long(groups) + long(g_off);
-
-    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
-        const vec<half, 8> xa0 = *((const device vec<half, 8> *)(x0 + k));
-        const vec<half, 8> xb0 = *((const device vec<half, 8> *)(x0 + k + 8));
-        const vec<half, 8> xa1 = *((const device vec<half, 8> *)(x1 + k));
-        const vec<half, 8> xb1 = *((const device vec<half, 8> *)(x1 + k + 8));
-        const int kg = k >> 6;
-        const uint4 wq0 = *((const device uint4 *)(wl + 0 * row_bytes + (k >> 1)));
-        const uint4 wq1 = *((const device uint4 *)(wl + 8 * row_bytes + (k >> 1)));
-        const half sc0 = half(scales[sb_base + 0 * long(groups) + kg]);
-        const half bs0 = half(biases[sb_base + 0 * long(groups) + kg]);
-        const half sc1 = half(scales[sb_base + 8 * long(groups) + kg]);
-        const half bs1 = half(biases[sb_base + 8 * long(groups) + kg]);
-        DMLX_Q4_HALF_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
-        DMLX_Q4_HALF_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
-    }
-
     threadgroup float2 part[7 * 2 * 32];
-    if (sgid > 0) {
-        part[((int(sgid) - 1) * TN + 0) * 32 + int(lane)] = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        part[((int(sgid) - 1) * TN + 1) * 32 + int(lane)] = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0) {
-        float2 t0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        float2 t1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-        #pragma unroll
-        for (int wk = 0; wk < WK - 1; ++wk) {
-            t0 += part[(wk * TN + 0) * 32 + int(lane)];
-            t1 += part[(wk * TN + 1) * 32 + int(lane)];
-        }
-        if (r0 < T) {
-            out[long(r0) * long(out_N) + long(local_col) + 0 + long(fm)] = t0.x;
-            out[long(r0) * long(out_N) + long(local_col) + 8 + long(fm)] = t1.x;
-        }
-        if (r1 < T) {
-            out[long(r1) * long(out_N) + long(local_col) + 0 + long(fm)] = t0.y;
-            out[long(r1) * long(out_N) + long(local_col) + 8 + long(fm)] = t1.y;
-        }
-    }
+    dmlx_qmm_mma_tile_impl<half, float, 0, 8, 1, 2, false, false>(
+        x, w_bytes, scales, biases, out, part, T, K, out_N, local_col, local_col, out_N, sgid, lane, 0u, 0u);
 }
 
 struct MuseTreeMeta {

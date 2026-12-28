@@ -498,11 +498,20 @@ fn ensureKvSlotCap(e: *Gemma4EngineImpl, slot: i32, needed_cap: i32) bool {
     const su: usize = @intCast(slot);
     const arr = e.kv_slots[su] orelse return false;
     var grew = false;
+    var old_layers: std.ArrayListUnmanaged(kv_cache.KvLayer) = .empty;
+    defer {
+        if (grew) {
+            if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        }
+        for (old_layers.items) |*ol| ol.deinit();
+        old_layers.deinit(std.heap.c_allocator);
+    }
     for (arr, 0..) |*kv, li| {
         if (kv.is_sliding != 0) continue;
         if (needed_cap > kv.kv_cap) {
             if (!grew) waitPendingCommit(e);
-            if (!kv.ensureCapacity(
+            var old = kv_cache.KvLayer{};
+            if (!kv.ensureCapacityDeferred(
                 e.dev.?,
                 e.layers[li].num_kv_heads,
                 e.layers[li].head_dim,
@@ -510,18 +519,20 @@ fn ensureKvSlotCap(e: *Gemma4EngineImpl, slot: i32, needed_cap: i32) bool {
                 e.slot_valid_len[su],
                 e.max_kv_cap,
                 e.residency_set,
-                false,
+                &old,
             )) {
-                if (grew) {
-                    if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-                }
                 return false;
             }
-            grew = true;
+            if (old.k_data != null) {
+                grew = true;
+                old_layers.append(std.heap.c_allocator, old) catch {
+                    if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+                    old.deinit();
+                };
+            }
         }
     }
     if (grew) {
-        if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
         for (arr) |*kv| {
             if (kv.is_sliding == 0 and kv.kv_cap > e.kv_cap) e.kv_cap = kv.kv_cap;
         }

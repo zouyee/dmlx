@@ -454,6 +454,7 @@ kernel void g4_tree_flash_split_shared_tpl(
     float4 qv[Q_PER_SG][V4], ov[Q_PER_SG][V4];
     float mv[Q_PER_SG], lv[Q_PER_SG];
 
+    const float scale_log2 = p.attn_scale * 1.4426950408889634f;
     #pragma unroll
     for (uint qi = 0u; qi < Q_PER_SG; ++qi) {
         const int q_idx = q_grp * int(8u * Q_PER_SG) + int(sg * Q_PER_SG + qi);
@@ -468,7 +469,7 @@ kernel void g4_tree_flash_split_shared_tpl(
         device const float4 *qh = (device const float4 *)(q_buf + ((size_t)t_idx[qi] * (size_t)p.n_heads + (size_t)h_idx[qi]) * HD + d0);
         #pragma unroll
         for (uint v = 0u; v < V4; ++v) {
-            qv[qi][v] = valid[qi] ? (qh[v] * p.attn_scale) : float4(0.0f);
+            qv[qi][v] = valid[qi] ? (qh[v] * scale_log2) : float4(0.0f);
             ov[qi][v] = float4(0.0f);
         }
     }
@@ -527,8 +528,8 @@ kernel void g4_tree_flash_split_shared_tpl(
                     for (uint v = 0u; v < V4; ++v) dp += dot(qv[qi][v], kv_r[v]);
                     const float sc = simd_sum(dp);
                     const float mn = max(mv[qi], sc);
-                    const float al = exp(mv[qi] - mn);
-                    const float pv = exp(sc - mn);
+                    const float al = fast::exp2(mv[qi] - mn);
+                    const float pv = fast::exp2(sc - mn);
                     lv[qi] = lv[qi] * al + pv;
                     #pragma unroll
                     for (uint v = 0u; v < V4; ++v) ov[qi][v] = fma(float4(pv), vv_r[v], ov[qi][v] * al);
@@ -556,7 +557,7 @@ kernel void g4_tree_flash_split_shared_tpl(
             }
         } else {
             const size_t ps = ((size_t)t_idx[qi] * (size_t)p.n_heads + (size_t)h_idx[qi]) * (size_t)p.n_splits + (size_t)sp;
-            if (lane == 0u) part_ml[ps] = float2(mv[qi], lv[qi]);
+            if (lane == 0u) part_ml[ps] = float2(mv[qi] > -1e30f ? (mv[qi] * 0.6931471805599453f) : -1e38f, lv[qi]);
             device float4 *po4 = (device float4 *)(part_o + ps * HD + d0);
             #pragma unroll
             for (uint v = 0u; v < V4; ++v) po4[v] = ov[qi][v];
@@ -711,10 +712,7 @@ kernel void g4_tree_sdpa_split_mma_tpl(
             #pragma clang loop unroll(full)
             for (uint t = 0u; t < KT; ++t) {
                 simdgroup_matrix<bfloat, 8, 8> kb;
-                const uint krow = t * 8u + fn;
-                const uint kcol = d_off + d * 8u + fm;
-                kb.thread_elements()[0] = ks[(krow + 0u) * LDK + kcol];
-                kb.thread_elements()[1] = ks[(krow + 1u) * LDK + kcol];
+                simdgroup_load(kb, ks + (t * 8u) * LDK + d_off + d * 8u, LDK, ulong2(0), true);
                 simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
             }
         }
@@ -747,13 +745,13 @@ kernel void g4_tree_sdpa_split_mma_tpl(
         const bool valid_m = (nm > -1e30f);
         const float f = valid_m ? fast::exp2(m - nm) : 0.0f;
         float psum = 0.0f;
-        simdgroup_matrix<float, 8, 8> pf[KT];
+        simdgroup_matrix<bfloat, 8, 8> pb[KT];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < KT; ++t) {
             #pragma clang loop unroll(full)
             for (uint e = 0u; e < 2u; ++e) {
                 const float pv = valid_m ? fast::exp2(sf[t].thread_elements()[e] - nm) : 0.0f;
-                pf[t].thread_elements()[e] = pv;
+                pb[t].thread_elements()[e] = bfloat(pv);
                 psum += pv;
             }
         }
@@ -766,7 +764,8 @@ kernel void g4_tree_sdpa_split_mma_tpl(
             of[d].thread_elements()[0] *= f;
             of[d].thread_elements()[1] *= f;
         }
-        if (SPLIT_D) {
+        const bool k_eq_v = (k_data_raw == v_data_raw) && (p.kv_fmt == 0 || k_meta == v_meta);
+        if (SPLIT_D && !k_eq_v) {
             for (uint i = tid; i < TOTAL_V4; i += nt) {
                 const uint r = i >> V4_SHIFT;
                 const uint c4 = (i & (V4_PER_ROW - 1u)) << 2u;
@@ -796,11 +795,9 @@ kernel void g4_tree_sdpa_split_mma_tpl(
         for (uint t = 0u; t < KT; ++t) {
             #pragma clang loop unroll(full)
             for (uint d = 0u; d < DF_SLICE; ++d) {
-                simdgroup_matrix<float, 8, 8> vf;
-                const bfloat2 vv = *((const threadgroup bfloat2 *)(v_stage + (t * 8u + fm) * LDK + d_off + d * 8u + fn));
-                vf.thread_elements()[0] = float(vv[0]);
-                vf.thread_elements()[1] = float(vv[1]);
-                simdgroup_multiply_accumulate(of[d], pf[t], vf, of[d]);
+                simdgroup_matrix<bfloat, 8, 8> vb;
+                simdgroup_load(vb, v_stage + (t * 8u) * LDK + d_off + d * 8u, LDK);
+                simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

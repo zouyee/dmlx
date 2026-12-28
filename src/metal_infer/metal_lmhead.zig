@@ -349,22 +349,17 @@ pub export fn dmlx_lmhead_encode_sample_q4_g64(
     const enc = mtl_compute_encoder orelse return -1;
     const row_params = row_params_opt orelse return -1;
     if (x_buf == null or w_buf == null or s_buf == null or b_buf == null or out_tokens_buf == null) return -1;
-    if (L <= 0 or L > 16 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
+    if (L <= 0 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
 
-    const lu: u32 = @intCast(L);
-    var max_k: u32 = 1;
-    var any_sampled = false;
-    var any_reject = false;
-    for (0..lu) |r| {
+    const lu_total: u32 = @intCast(L);
+    var any_sampled_all = false;
+    for (0..lu_total) |r| {
         if (row_params[r].temperature > 0.0) {
-            any_sampled = true;
-            var rk = row_params[r].top_k;
-            if (rk == 0 or rk > 32) rk = 32;
-            if (rk > max_k) max_k = rk;
-            if (row_params[r].reject_active != 0) any_reject = true;
+            any_sampled_all = true;
+            break;
         }
     }
-    if (!any_sampled) {
+    if (!any_sampled_all) {
         return dmlx_lmhead_encode_argmax_q4_g64(
             raw,
             enc,
@@ -390,56 +385,110 @@ pub export fn dmlx_lmhead_encode_sample_q4_g64(
     const h: *DmlxLmHeadImpl = @ptrCast(@alignCast(raw));
     const ku: u32 = @intCast(K);
     const vu: u32 = @intCast(V);
-    const use_m16 = lu > 8;
-    const bn: u32 = if (use_m16) 16 else 32;
-    const n_tiles: u32 = (vu + bn - 1) / bn;
-    const n_shards: u32 = @min(n_tiles, 128);
-    if (!h.ensureParts(@as(usize, lu) * @as(usize, n_shards) * @as(usize, max_k))) return -3;
-
     const use_wk6 = (ku % 768 == 0) and (ku % 1024 != 0);
     const bf16 = input_is_bf16 != 0;
-    const pso = if (use_m16)
-        (if (use_wk6) (if (bf16) h.p_topk_m16_bf16_wk6 else h.p_topk_m16_f16_wk6) else (if (bf16) h.p_topk_m16_bf16_wk8 else h.p_topk_m16_f16_wk8))
-    else
-        (if (use_wk6) (if (bf16) h.p_topk_m8_bf16_wk6 else h.p_topk_m8_f16_wk6) else (if (bf16) h.p_topk_m8_bf16_wk8 else h.p_topk_m8_f16_wk8));
     const tg_threads: u32 = if (use_wk6) 192 else 256;
     const softcap_bits: u32 = if (final_logit_softcap > 0.0) @bitCast(final_logit_softcap) else 0;
+    const x_row_bytes: usize = @as(usize, ku) * @sizeOf(u16);
 
-    const prm = [7]u32{ lu, ku, vu, n_shards, max_k, if (round_bf16_cmp != 0) 1 else 0, softcap_bits };
-    var d0 = shim.Dispatch{
-        .pso = pso,
-        .grid = .{ n_shards, 1, 1 },
-        .tg = .{ tg_threads, 1, 1 },
-        .barrier_after = if (is_concurrent_enc != 0) 1 else 0,
-    };
-    d0.setBuf(0, x_buf, x_off);
-    d0.setBuf(1, w_buf, w_off);
-    d0.setBuf(2, s_buf, s_off);
-    d0.setBuf(3, b_buf, b_off);
-    d0.setBuf(4, h.buf_pv, 0);
-    d0.setBuf(5, h.buf_pi, 0);
-    d0.setBytes(6, &prm);
-    shim.dispatch(enc, &d0);
+    // Chunk L into <= 16-row tiles so multi-slot concurrent verification never spills
+    // full [L, V] logits to DRAM (avoids 60+ MiB/step allocations when L > 16).
+    var row_base: u32 = 0;
+    while (row_base < lu_total) {
+        const lu: u32 = @min(lu_total - row_base, 16);
+        var max_k: u32 = 1;
+        var any_sampled = false;
+        var any_reject = false;
+        for (0..lu) |r| {
+            const rp = row_params[row_base + r];
+            if (rp.temperature > 0.0) {
+                any_sampled = true;
+                var rk = rp.top_k;
+                if (rk == 0 or rk > 32) rk = 32;
+                if (rk > max_k) max_k = rk;
+                if (rp.reject_active != 0) any_reject = true;
+            }
+        }
+        const cur_x_off = x_off + @as(usize, row_base) * x_row_bytes;
+        const cur_out_off = out_tokens_off + @as(usize, row_base) * @sizeOf(i32);
+        if (row_base > 0 and is_concurrent_enc != 0) {
+            shim.c_api.dmlx_mtl_enc_barrier(enc);
+        }
+        if (!any_sampled) {
+            const rc = dmlx_lmhead_encode_argmax_q4_g64(
+                raw,
+                enc,
+                is_concurrent_enc,
+                x_buf,
+                cur_x_off,
+                input_is_bf16,
+                round_bf16_cmp,
+                w_buf,
+                w_off,
+                s_buf,
+                s_off,
+                b_buf,
+                b_off,
+                out_tokens_buf,
+                cur_out_off,
+                @intCast(lu),
+                K,
+                V,
+            );
+            if (rc != 0) return rc;
+            row_base += lu;
+            continue;
+        }
 
-    const meta = [3]u32{ n_shards, max_k, max_k };
-    var safe_rp: [16]DmlxRowSampleParams = undefined;
-    @memcpy(safe_rp[0..lu], row_params[0..lu]);
-    const use_reject = any_reject and reject_rows != null;
-    if (!use_reject) {
-        for (0..lu) |r| safe_rp[r].reject_active = 0;
+        const use_m16 = lu > 8;
+        const bn: u32 = if (use_m16) 16 else 32;
+        const n_tiles: u32 = (vu + bn - 1) / bn;
+        const n_shards: u32 = @min(n_tiles, 128);
+        if (!h.ensureParts(@as(usize, lu) * @as(usize, n_shards) * @as(usize, max_k))) return -3;
+
+        const pso = if (use_m16)
+            (if (use_wk6) (if (bf16) h.p_topk_m16_bf16_wk6 else h.p_topk_m16_f16_wk6) else (if (bf16) h.p_topk_m16_bf16_wk8 else h.p_topk_m16_f16_wk8))
+        else
+            (if (use_wk6) (if (bf16) h.p_topk_m8_bf16_wk6 else h.p_topk_m8_f16_wk6) else (if (bf16) h.p_topk_m8_bf16_wk8 else h.p_topk_m8_f16_wk8));
+
+        const prm = [7]u32{ lu, ku, vu, n_shards, max_k, if (round_bf16_cmp != 0) 1 else 0, softcap_bits };
+        var d0 = shim.Dispatch{
+            .pso = pso,
+            .grid = .{ n_shards, 1, 1 },
+            .tg = .{ tg_threads, 1, 1 },
+            .barrier_after = if (is_concurrent_enc != 0) 1 else 0,
+        };
+        d0.setBuf(0, x_buf, cur_x_off);
+        d0.setBuf(1, w_buf, w_off);
+        d0.setBuf(2, s_buf, s_off);
+        d0.setBuf(3, b_buf, b_off);
+        d0.setBuf(4, h.buf_pv, 0);
+        d0.setBuf(5, h.buf_pi, 0);
+        d0.setBytes(6, &prm);
+        shim.dispatch(enc, &d0);
+
+        const meta = [3]u32{ n_shards, max_k, max_k };
+        var safe_rp: [16]DmlxRowSampleParams = undefined;
+        @memcpy(safe_rp[0..lu], row_params[row_base .. row_base + lu]);
+        const use_reject = any_reject and reject_rows != null;
+        if (!use_reject) {
+            for (0..lu) |r| safe_rp[r].reject_active = 0;
+        }
+        shim.c_api.dmlx_mtl_enc_set_pso(enc, h.p_sample_reduce_batch);
+        shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pv, 0, 0);
+        shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pi, 0, 1);
+        shim.c_api.dmlx_mtl_enc_set_bytes(enc, &safe_rp, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
+        if (use_reject) {
+            const rej_base: [*]const draft_tree.DmlxRejectRow = @ptrCast(@alignCast(reject_rows.?));
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, @ptrCast(rej_base + row_base), @as(usize, lu) * @sizeOf(draft_tree.DmlxRejectRow), 3);
+        } else {
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_dummy_rej, 0, 3);
+        }
+        shim.c_api.dmlx_mtl_enc_set_buf(enc, out_tokens_buf, cur_out_off, 4);
+        shim.c_api.dmlx_mtl_enc_set_bytes(enc, &meta, @sizeOf(@TypeOf(meta)), 5);
+        shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, lu, 1, 1, 256, 1, 1);
+        row_base += lu;
     }
-    shim.c_api.dmlx_mtl_enc_set_pso(enc, h.p_sample_reduce_batch);
-    shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pv, 0, 0);
-    shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pi, 0, 1);
-    shim.c_api.dmlx_mtl_enc_set_bytes(enc, &safe_rp, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
-    if (use_reject) {
-        shim.c_api.dmlx_mtl_enc_set_bytes(enc, reject_rows, @as(usize, lu) * @sizeOf(draft_tree.DmlxRejectRow), 3);
-    } else {
-        shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_dummy_rej, 0, 3);
-    }
-    shim.c_api.dmlx_mtl_enc_set_buf(enc, out_tokens_buf, out_tokens_off, 4);
-    shim.c_api.dmlx_mtl_enc_set_bytes(enc, &meta, @sizeOf(@TypeOf(meta)), 5);
-    shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, lu, 1, 1, 256, 1, 1);
     return 0;
 }
 
@@ -465,7 +514,7 @@ fn runQ4G64SyncImpl(
     const queue = mtl_queue orelse return -1;
     if (x_ptr == null or w_ptr == null or s_ptr == null or b_ptr == null) return -1;
     const is_sample = row_params_opt != null;
-    if (L <= 0 or (is_sample and L > 16) or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
+    if (L <= 0 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
 
     const h: *DmlxLmHeadImpl = @ptrCast(@alignCast(lmh));
     const dev = h.dev orelse return -1;
@@ -843,11 +892,11 @@ fn verifyLmHeadSampleParity(
         }
     }
 
-    var row_params = [_]DmlxRowSampleParams{.{}} ** 16;
-    var rej_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
+    var row_params = [_]DmlxRowSampleParams{.{}} ** 32;
+    var rej_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 32;
     const logits = try allocator.alloc(f32, V);
     defer allocator.free(logits);
-    var expected: [16]i32 = undefined;
+    var expected: [32]i32 = undefined;
 
     for (0..L) |r| {
         for (0..V) |v| {
@@ -887,7 +936,7 @@ fn verifyLmHeadSampleParity(
         expected[r] = cpuSampleRowRef(logits, row_params[r], if (row_params[r].reject_active != 0) rej_rows[r] else null);
     }
 
-    var got: [16]i32 = undefined;
+    var got: [32]i32 = undefined;
     const rc = dmlx_lmhead_run_sample_q4_g64_sync(
         lmh,
         queue,
@@ -923,4 +972,6 @@ test "DmlxLmHead Q4_G64 fused softcap + heterogeneous Top-K sampling matches CPU
     try verifyLmHeadSampleParity(allocator, lmh, rt.queue(), 12, 1024, 311, true, true, 0.0);
     // M = 16 (full M=16), WK=6, softcap=30.0, f16 input
     try verifyLmHeadSampleParity(allocator, lmh, rt.queue(), 16, 768, 289, false, false, 30.0);
+    // M = 21 (> 16 chunked concurrent batch), WK=8, BF16 rounded, mixed greedy/Gumbel/reject across chunks
+    try verifyLmHeadSampleParity(allocator, lmh, rt.queue(), 21, 1024, 263, true, true, 0.0);
 }

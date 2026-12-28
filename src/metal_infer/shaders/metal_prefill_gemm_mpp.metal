@@ -876,6 +876,21 @@ kernel void dmlx_prefill_gather_gated_qmm_q4_g64_mpp(
     dmlx_gather_gated_qmm_q4_g64_mpp_core(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, tile.expert_id, rcnt, p.N, p.K, p.act_kind != 0u, p.out_is_f16 != 0u, p.is_stacked_gu != 0u, tg_src, tg_dst, As, Bs, n0, tid);
 }
 
+static inline void dmlx_mpp_load_ind_rows(
+    const device void *pairs_raw, uint off, uint rcnt, uint pair_is_u16, uint src_shift,
+    uint tid, threadgroup uint *tg_src, threadgroup uint *tg_dst
+) {
+    if (tid >= 64u) return;
+    if (tid < rcnt) {
+        const uint pair = pair_is_u16 ? uint(((const device ushort *)pairs_raw)[off + tid]) : ((const device uint *)pairs_raw)[off + tid];
+        tg_src[tid] = pair >> src_shift;
+        tg_dst[tid] = pair;
+    } else {
+        tg_src[tid] = 0u;
+        tg_dst[tid] = 0u;
+    }
+}
+
 kernel void dmlx_prefill_gather_ind_q4_g64_mpp(
     const device bfloat *X [[buffer(0)]], const device uint *W_q [[buffer(1)]],
     const device bfloat *scales [[buffer(2)]], const device bfloat *biases [[buffer(3)]],
@@ -884,22 +899,12 @@ kernel void dmlx_prefill_gather_ind_q4_g64_mpp(
     device void *Y_raw [[buffer(8)]], constant DmlxGatherIndParamsMpp &p [[buffer(9)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    const uint u = tgid.y, expert_id = work_exp[u], off = work_off[u], rcnt = min(work_cnt[u], 64u);
-    const uint n0 = tgid.x * 64u;
+    const uint u = tgid.y, rcnt = min(work_cnt[u], 64u), n0 = tgid.x * 64u;
     if (n0 >= p.N || rcnt == 0u) return;
     threadgroup half As[64 * 64], Bs[2 * 64 * 64];
     threadgroup uint tg_src[64], tg_dst[64];
-    if (tid < 64u) {
-        if (tid < rcnt) {
-            const uint pair = p.pair_is_u16 ? uint(((const device ushort *)pairs_raw)[off + tid]) : ((const device uint *)pairs_raw)[off + tid];
-            tg_src[tid] = pair >> p.src_shift;
-            tg_dst[tid] = pair;
-        } else {
-            tg_src[tid] = 0u;
-            tg_dst[tid] = 0u;
-        }
-    }
-    dmlx_gather_qmm_q4_g64_mpp_core(X, W_q, scales, biases, Y_raw, expert_id, rcnt, p.N, p.K, p.out_is_f32 != 0u, tg_src, tg_dst, As, Bs, n0, tid);
+    dmlx_mpp_load_ind_rows(pairs_raw, work_off[u], rcnt, p.pair_is_u16, p.src_shift, tid, tg_src, tg_dst);
+    dmlx_gather_qmm_q4_g64_mpp_core(X, W_q, scales, biases, Y_raw, work_exp[u], rcnt, p.N, p.K, p.out_is_f32 != 0u, tg_src, tg_dst, As, Bs, n0, tid);
 }
 
 kernel void dmlx_prefill_gather_gated_ind_q4_g64_mpp(
@@ -911,20 +916,10 @@ kernel void dmlx_prefill_gather_gated_ind_q4_g64_mpp(
     device void *Y_raw [[buffer(11)]], constant DmlxGatherIndParamsMpp &p [[buffer(12)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    const uint u = tgid.y, expert_id = work_exp[u], off = work_off[u], rcnt = min(work_cnt[u], 64u);
-    const uint n0 = tgid.x * 32u;
+    const uint u = tgid.y, rcnt = min(work_cnt[u], 64u), n0 = tgid.x * 32u;
     if (n0 >= p.N || rcnt == 0u) return;
     threadgroup half As[64 * 64], Bs[4 * 32 * 64];
     threadgroup uint tg_src[64], tg_dst[64];
-    if (tid < 64u) {
-        if (tid < rcnt) {
-            const uint pair = p.pair_is_u16 ? uint(((const device ushort *)pairs_raw)[off + tid]) : ((const device uint *)pairs_raw)[off + tid];
-            tg_src[tid] = pair >> p.src_shift;
-            tg_dst[tid] = pair;
-        } else {
-            tg_src[tid] = 0u;
-            tg_dst[tid] = 0u;
-        }
-    }
-    dmlx_gather_gated_qmm_q4_g64_mpp_core(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, expert_id, rcnt, p.N, p.K, p.act_kind != 0u, p.out_is_f16 != 0u, p.is_stacked_gu != 0u, tg_src, tg_dst, As, Bs, n0, tid);
+    dmlx_mpp_load_ind_rows(pairs_raw, work_off[u], rcnt, p.pair_is_u16, p.src_shift, tid, tg_src, tg_dst);
+    dmlx_gather_gated_qmm_q4_g64_mpp_core(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, work_exp[u], rcnt, p.N, p.K, p.act_kind != 0u, p.out_is_f16 != 0u, p.is_stacked_gu != 0u, tg_src, tg_dst, As, Bs, n0, tid);
 }

@@ -274,8 +274,6 @@ const MuseEngineImpl = struct {
     b_h1: ?*anyopaque = null,
     b_ane_h: [2]?*anyopaque = .{ null, null },
     b_ane_gpu_ffn: [2]?*anyopaque = .{ null, null },
-    b_ane_gpu_gate: ?*anyopaque = null,
-    b_ane_gpu_up: ?*anyopaque = null,
     b_ane_gpu_act: ?*anyopaque = null,
     ane_gpu_inter_cap: u32 = 0,
     b_norm_f32: ?*anyopaque = null,
@@ -614,10 +612,18 @@ fn ensureKvCapSlot(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tokens: i3
         var min_full_cap: i32 = 0;
         var grew_any = false;
         var grow_ok = true;
+        var old_layers: std.ArrayListUnmanaged(kv_mod.KvLayer) = .empty;
+        defer {
+            if (grew_any) {
+                if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+            }
+            for (old_layers.items) |*ol| ol.deinit();
+            old_layers.deinit(std.heap.c_allocator);
+        }
         for (eng.layers) |*lb| {
             if (lb.is_sliding != 0) continue;
-            const before_cap = lb.kv_slot[su].kv_cap;
-            if (!lb.kv_slot[su].ensureCapacity(
+            var old = kv_mod.KvLayer{};
+            if (!lb.kv_slot[su].ensureCapacityDeferred(
                 dev,
                 eng.num_kv_heads,
                 eng.head_dim,
@@ -625,16 +631,19 @@ fn ensureKvCapSlot(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tokens: i3
                 start_pos,
                 eng.max_kv_capacity,
                 eng.residency_set,
-                false,
+                &old,
             )) {
                 grow_ok = false;
                 break;
             }
-            if (lb.kv_slot[su].kv_cap != before_cap) grew_any = true;
+            if (old.k_data != null) {
+                grew_any = true;
+                old_layers.append(std.heap.c_allocator, old) catch {
+                    if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+                    old.deinit();
+                };
+            }
             if (min_full_cap == 0 or lb.kv_slot[su].kv_cap < min_full_cap) min_full_cap = lb.kv_slot[su].kv_cap;
-        }
-        if (grew_any) {
-            if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
         }
         if (!grow_ok) return -2;
         eng.kv_capacity_slot[su] = if (min_full_cap > 0) min_full_cap else needed_cap;
@@ -1147,11 +1156,20 @@ fn runForwardImpl(
         {
             ec.reset();
         } else {
-            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_gate_proj, eng.b_mlp_gate, n_tokens, use_f16_prefill);
-            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_up_proj, eng.b_mlp_up, n_tokens, use_f16_prefill);
+            const dev = eng.dev.?;
+            const fallback_bytes = @as(usize, @intCast(MUSE_MAX_PREFILL_TOKENS)) * @as(usize, @intCast(I)) * @sizeOf(f32);
+            const mg = vc.ensureLazyBuf(dev, &eng.b_mlp_gate, fallback_bytes, true, eng.residency_set) orelse return -1;
+            const mu = vc.ensureLazyBuf(dev, &eng.b_mlp_up, fallback_bytes, true, eng.residency_set) orelse return -1;
+            if (eng.b_mlp_act_f32 == null or mtl.dmlx_mtl_buf_length(eng.b_mlp_act_f32) < fallback_bytes) {
+                const grown = shim.allocBuf(dev, fallback_bytes, true) orelse return -1;
+                vc.replaceResidencyBuf(eng.residency_set, &eng.b_mlp_act_f32, grown);
+            }
+            const ma = eng.b_mlp_act_f32.?;
+            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_gate_proj, mg, n_tokens, use_f16_prefill);
+            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_up_proj, mu, n_tokens, use_f16_prefill);
             mtl.dmlx_mtl_enc_barrier(enc.?);
             const mlp_total = n_tokens * I;
-            vc.CmdEncoder.init(enc.?, &ec).runThreads(eng.pso_swiglu, .{ eng.b_mlp_gate, eng.b_mlp_up, eng.b_mlp_act_f32, eng.b_mlp_act_bf16, mlp_total, use_f16_prefill }, .{ @intCast(mlp_total), 1, 1 }, .{ @intCast(@min(mlp_total, 256)), 1, 1 });
+            vc.CmdEncoder.init(enc.?, &ec).runThreads(eng.pso_swiglu, .{ mg, mu, ma, eng.b_mlp_act_bf16, mlp_total, use_f16_prefill }, .{ @intCast(mlp_total), 1, 1 }, .{ @intCast(@min(mlp_total, 256)), 1, 1 });
         }
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_sw)) return -1;
@@ -1668,10 +1686,10 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.b_attn_f32 = vc.allocPrivate(dev_nn, T_ANE * Q * @sizeOf(f32), &res_list);
     eng.b_attn_bf16 = vc.allocPrivate(dev_nn, (T_ANE + 64) * Q * @sizeOf(u16), &res_list);
     eng.b_proj_out = vc.allocPrivate(dev_nn, T_ANE * H * @sizeOf(f32), &res_list);
-    eng.b_mlp_gate = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
-    eng.b_mlp_up = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
-    eng.b_mlp_act_f32 = vc.allocPrivate(dev_nn, T * I * @sizeOf(f32), &res_list);
-    eng.b_mlp_act_bf16 = vc.allocPrivate(dev_nn, T * I * @sizeOf(u16), &res_list);
+    // b_mlp_gate / b_mlp_up / b_mlp_act_f32 allocate lazily only on unfused non-Q4 fallback
+    // (saves ~122 MiB on Q4 Muse; 1-row T=1 GEMV writes b_mlp_act_f32 so allocate a tiny 1-row buffer up front).
+    eng.b_mlp_act_f32 = vc.allocPrivate(dev_nn, I * @sizeOf(f32), &res_list);
+    eng.b_mlp_act_bf16 = vc.allocPrivate(dev_nn, (T + 64) * I * @sizeOf(u16), &res_list);
     // b_logits allocates lazily via ensureMuseLogits only on raw-logits or non-Q4 fallback (~16.4 MiB saved).
     const max_argmax_parts = @max(V / 16, @as(usize, MUSE_ARGMAX_SHARDS));
     eng.b_argmax_val = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(f32), &res_list);
@@ -2042,22 +2060,8 @@ pub export fn muse_glimmer_native_prefill_ane(
     }
     if (has_gpu_ffn != 0 and eng.ane_gpu_inter_cap < gpu_inter) {
         const pad_rows = mh_u + 64;
-        const g_buf = shim.allocBuf(dev, mh_u * @as(usize, gpu_inter) * @sizeOf(f32), true) orelse return -2;
-        const u_buf = shim.allocBuf(dev, mh_u * @as(usize, gpu_inter) * @sizeOf(f32), true) orelse {
-            mtl.dmlx_mtl_release(g_buf);
-            return -2;
-        };
-        const a_buf = shim.allocBuf(dev, pad_rows * @as(usize, gpu_inter) * @sizeOf(u16), true) orelse {
-            mtl.dmlx_mtl_release(g_buf);
-            mtl.dmlx_mtl_release(u_buf);
-            return -2;
-        };
-        shim.release(&eng.b_ane_gpu_gate);
-        shim.release(&eng.b_ane_gpu_up);
-        shim.release(&eng.b_ane_gpu_act);
-        eng.b_ane_gpu_gate = g_buf;
-        eng.b_ane_gpu_up = u_buf;
-        eng.b_ane_gpu_act = a_buf;
+        const a_buf = shim.allocBuf(dev, pad_rows * @as(usize, gpu_inter) * @sizeOf(u16), true) orelse return -2;
+        vc.replaceResidencyBuf(eng.residency_set, &eng.b_ane_gpu_act, a_buf);
         eng.ane_gpu_inter_cap = gpu_inter;
     }
 

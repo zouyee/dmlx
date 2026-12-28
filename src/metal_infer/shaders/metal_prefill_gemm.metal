@@ -649,11 +649,10 @@ DMLX_DEFINE_DS_QMM(dmlx_qmm_q4_g64_ds_m16_f16,  half,   true)
 DMLX_DEFINE_DS_QMM(dmlx_qmm_q4_g64_ds_m16_bf16, bfloat, true)
 #undef DMLX_DEFINE_DS_QMM
 
-// Strided-K WK={6,8} (192/256 threads/TG), BN=16 (2 cols/SG, 3.5KB TG mem) Q4 QMM for M=1..8.
-// Templatized across GS in {32, 64, 128} with reads-first K-loop software prefetching so
-// DRAM loads overlap hardware MMA execution.
-template <typename InT, uint WK, uint GS>
-static inline void dmlx_qmm_q4_gs_u4_m8_impl(
+// Strided-K WK={6,8} (192/256 threads/TG) Q4 QMM for M<=8 (IS_M16=false, BN=16) and M<=16 (IS_M16=true, BN=8).
+// Templatized across GS in {32, 64, 128} with reads-first K-loop prefetching.
+template <typename InT, uint WK, uint GS, bool IS_M16>
+static inline void dmlx_qmm_q4_gs_u4_impl(
     const device InT    *X,
     const device uint   *W_q,
     const device bfloat *scales,
@@ -665,23 +664,19 @@ static inline void dmlx_qmm_q4_gs_u4_m8_impl(
     uint sgid,
     uint lane
 ) {
-    constexpr uint BN = 16u;
+    constexpr uint BN = IS_M16 ? 8u : 16u;
     constexpr uint GS_SHIFT = (GS == 32u) ? 5u : ((GS == 64u) ? 6u : 7u);
     const uint col0 = tgid.x * BN;
-    const uint m0 = tgid.y * 8u;
+    const uint m0 = tgid.y * (IS_M16 ? 16u : 8u);
     if (col0 >= p.N || m0 >= p.M) return;
 
-    const uint qid = lane >> 2u;
-    const uint fm  = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
-    const uint r0 = m0 + fn_, r1 = r0 + 1u;
-    const uint r0_s = min(r0, p.M - 1u), r1_s = min(r1, p.M - 1u);
-
-    const uint n_last = p.N - 1u;
-    const uint c0_l = col0 + 0u + fm;
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
+    const uint r0a = m0 + fn_, r1a = r0a + 1u;
+    const uint r0b = r0a + 8u, r1b = r0b + 1u;
+    const uint c0_l = col0 + fm;
     const uint c1_l = col0 + 8u + fm;
-    const uint c0 = min(c0_l, n_last) + p.w_row_off;
-    const uint c1 = min(c1_l, n_last) + p.w_row_off;
+    const uint c0 = min(c0_l, p.N - 1u) + p.w_row_off;
+    const uint c1 = min(c1_l, p.N - 1u) + p.w_row_off;
 
     const uint K = p.K, w_k = p.w_k_stride ? p.w_k_stride : K;
     const uint KW = w_k >> 3u, G = w_k >> GS_SHIFT;
@@ -692,8 +687,10 @@ static inline void dmlx_qmm_q4_gs_u4_m8_impl(
     const device bfloat *s0 = scales + (size_t)c0 * G + g_off, *b0 = biases + (size_t)c0 * G + g_off;
     const device bfloat *s1 = scales + (size_t)c1 * G + g_off, *b1 = biases + (size_t)c1 * G + g_off;
 
-    const device InT *x0 = X + (size_t)r0_s * K + fm * 16u;
-    const device InT *x1 = X + (size_t)r1_s * K + fm * 16u;
+    const device InT *x0a = X + (size_t)min(r0a, p.M - 1u) * K + fm * 16u;
+    const device InT *x1a = X + (size_t)min(r1a, p.M - 1u) * K + fm * 16u;
+    const device InT *x0b = IS_M16 ? (X + (size_t)min(r0b, p.M - 1u) * K + fm * 16u) : x0a;
+    const device InT *x1b = IS_M16 ? (X + (size_t)min(r1b, p.M - 1u) * K + fm * 16u) : x1a;
 
     simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
@@ -702,39 +699,49 @@ static inline void dmlx_qmm_q4_gs_u4_m8_impl(
     uint k = sgid * 128u;
     if (k < K) {
         const uint kw0 = k >> 3u, kg0 = k >> GS_SHIFT;
-        vec<half, 8> xa0 = dmlx_load_h8(x0 + k);
-        vec<half, 8> xb0 = dmlx_load_h8(x0 + k + 8u);
-        vec<half, 8> xa1 = dmlx_load_h8(x1 + k);
-        vec<half, 8> xb1 = dmlx_load_h8(x1 + k + 8u);
+        vec<half, 8> xa0 = dmlx_load_h8(x0a + k), xb0 = dmlx_load_h8(x0a + k + 8u);
+        vec<half, 8> xa1 = dmlx_load_h8(x1a + k), xb1 = dmlx_load_h8(x1a + k + 8u);
+        vec<half, 8> ya0, yb0, ya1, yb1;
+        if (IS_M16) {
+            ya0 = dmlx_load_h8(x0b + k); yb0 = dmlx_load_h8(x0b + k + 8u);
+            ya1 = dmlx_load_h8(x1b + k); yb1 = dmlx_load_h8(x1b + k + 8u);
+        }
         uint4 wq0 = *((const device uint4 *)(w0 + kw0));
-        uint4 wq1 = *((const device uint4 *)(w1 + kw0));
+        uint4 wq1 = IS_M16 ? uint4(0u) : *((const device uint4 *)(w1 + kw0));
         half sc0 = half(s0[kg0]), bs0 = half(b0[kg0]);
-        half sc1 = half(s1[kg0]), bs1 = half(b1[kg0]);
+        half sc1 = IS_M16 ? 0.0h : half(s1[kg0]), bs1 = IS_M16 ? 0.0h : half(b1[kg0]);
         for (;;) {
             const uint kn = k + k_step;
-            vec<half, 8> n_xa0, n_xb0, n_xa1, n_xb1;
+            vec<half, 8> n_xa0, n_xb0, n_xa1, n_xb1, n_ya0, n_yb0, n_ya1, n_yb1;
             uint4 n_wq0, n_wq1;
             half n_sc0 = 0.0h, n_bs0 = 0.0h, n_sc1 = 0.0h, n_bs1 = 0.0h;
             if (kn < K) {
                 const uint kwn = kn >> 3u, kgn = kn >> GS_SHIFT;
-                n_xa0 = dmlx_load_h8(x0 + kn);
-                n_xb0 = dmlx_load_h8(x0 + kn + 8u);
-                n_xa1 = dmlx_load_h8(x1 + kn);
-                n_xb1 = dmlx_load_h8(x1 + kn + 8u);
+                n_xa0 = dmlx_load_h8(x0a + kn); n_xb0 = dmlx_load_h8(x0a + kn + 8u);
+                n_xa1 = dmlx_load_h8(x1a + kn); n_xb1 = dmlx_load_h8(x1a + kn + 8u);
+                if (IS_M16) {
+                    n_ya0 = dmlx_load_h8(x0b + kn); n_yb0 = dmlx_load_h8(x0b + kn + 8u);
+                    n_ya1 = dmlx_load_h8(x1b + kn); n_yb1 = dmlx_load_h8(x1b + kn + 8u);
+                }
                 n_wq0 = *((const device uint4 *)(w0 + kwn));
-                n_wq1 = *((const device uint4 *)(w1 + kwn));
-                n_sc0 = half(s0[kgn]);
-                n_bs0 = half(b0[kgn]);
-                n_sc1 = half(s1[kgn]);
-                n_bs1 = half(b1[kgn]);
+                n_sc0 = half(s0[kgn]); n_bs0 = half(b0[kgn]);
+                if (!IS_M16) {
+                    n_wq1 = *((const device uint4 *)(w1 + kwn));
+                    n_sc1 = half(s1[kgn]); n_bs1 = half(b1[kgn]);
+                }
             }
-            DMLX_Q4_HALF_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
-            DMLX_Q4_HALF_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
+            if (IS_M16) {
+                DMLX_Q4_HALF_MMA_STEP_M16(acc0, acc1, wq0, sc0, bs0, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+            } else {
+                DMLX_Q4_HALF_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
+                DMLX_Q4_HALF_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
+            }
             if (kn >= K) break;
             k = kn;
             xa0 = n_xa0; xb0 = n_xb0; xa1 = n_xa1; xb1 = n_xb1;
-            wq0 = n_wq0; wq1 = n_wq1;
-            sc0 = n_sc0; bs0 = n_bs0; sc1 = n_sc1; bs1 = n_bs1;
+            if (IS_M16) { ya0 = n_ya0; yb0 = n_yb0; ya1 = n_ya1; yb1 = n_yb1; }
+            wq0 = n_wq0; sc0 = n_sc0; bs0 = n_bs0;
+            if (!IS_M16) { wq1 = n_wq1; sc1 = n_sc1; bs1 = n_bs1; }
         }
     }
 
@@ -752,128 +759,23 @@ static inline void dmlx_qmm_q4_gs_u4_m8_impl(
             a0 += part[(wk * 2u + 0u) * 32u + lane];
             a1 += part[(wk * 2u + 1u) * 32u + lane];
         }
-        dmlx_ds_store_row_pair_n(Y_raw, p.out_is_f32, p.y_stride ? p.y_stride : p.N, p.y_col_off, p.M, p.N,
-            r0, r1, c0_l, c1_l, 0u, 0u, a0, a1, float2(0.0f), float2(0.0f), false);
-    }
-}
-
-// Strided-K WK={6,8} (192/256 threads/TG), BN=8 (2 accumulators, single dequant across 16 rows) Q4 QMM.
-// Templatized across GS in {32, 64, 128} with reads-first K-loop prefetching.
-template <typename InT, uint WK, uint GS>
-static inline void dmlx_qmm_q4_gs_u4_m16_impl(
-    const device InT    *X,
-    const device uint   *W_q,
-    const device bfloat *scales,
-    const device bfloat *biases,
-    device void         *Y_raw,
-    constant DmlxQmmParams &p,
-    threadgroup float2  *part,
-    uint2 tgid,
-    uint sgid,
-    uint lane
-) {
-    constexpr uint BN = 8u;
-    constexpr uint GS_SHIFT = (GS == 32u) ? 5u : ((GS == 64u) ? 6u : 7u);
-    const uint col0 = tgid.x * BN;
-    const uint m0 = tgid.y * 16u;
-    if (col0 >= p.N || m0 >= p.M) return;
-
-    const uint qid = lane >> 2u;
-    const uint fm  = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
-    const uint r0a = m0 + fn_, r1a = r0a + 1u;
-    const uint r0b = r0a + 8u, r1b = r0b + 1u;
-    const uint r0a_s = min(r0a, p.M - 1u), r1a_s = min(r1a, p.M - 1u);
-    const uint r0b_s = min(r0b, p.M - 1u), r1b_s = min(r1b, p.M - 1u);
-
-    const uint c_l = col0 + fm;
-    const uint c = min(c_l, p.N - 1u) + p.w_row_off;
-
-    const uint K = p.K, w_k = p.w_k_stride ? p.w_k_stride : K;
-    const uint KW = w_k >> 3u, G = w_k >> GS_SHIFT;
-    const uint g_off = (GS == 32u) ? (fn_ >> 1u) : ((GS == 64u) ? (fn_ >> 2u) : 0u);
-    const uint w_lane_off = fn_ * 2u;
-    const device uint *w0 = W_q + (size_t)c * KW + w_lane_off;
-    const device bfloat *s0 = scales + (size_t)c * G + g_off, *b0 = biases + (size_t)c * G + g_off;
-
-    const device InT *x0a = X + (size_t)r0a_s * K + fm * 16u;
-    const device InT *x1a = X + (size_t)r1a_s * K + fm * 16u;
-    const device InT *x0b = X + (size_t)r0b_s * K + fm * 16u;
-    const device InT *x1b = X + (size_t)r1b_s * K + fm * 16u;
-
-    simdgroup_matrix<float, 8, 8> acca = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> accb = simdgroup_matrix<float, 8, 8>(0.0f);
-
-    const uint k_step = WK * 128u;
-    uint k = sgid * 128u;
-    if (k < K) {
-        const uint kw0 = k >> 3u, kg0 = k >> GS_SHIFT;
-        uint4 wq = *((const device uint4 *)(w0 + kw0));
-        half sc = half(s0[kg0]), bs = half(b0[kg0]);
-        vec<half, 8> xa0 = dmlx_load_h8(x0a + k);
-        vec<half, 8> xb0 = dmlx_load_h8(x0a + k + 8u);
-        vec<half, 8> xa1 = dmlx_load_h8(x1a + k);
-        vec<half, 8> xb1 = dmlx_load_h8(x1a + k + 8u);
-        vec<half, 8> ya0 = dmlx_load_h8(x0b + k);
-        vec<half, 8> yb0 = dmlx_load_h8(x0b + k + 8u);
-        vec<half, 8> ya1 = dmlx_load_h8(x1b + k);
-        vec<half, 8> yb1 = dmlx_load_h8(x1b + k + 8u);
-        for (;;) {
-            const uint kn = k + k_step;
-            uint4 n_wq;
-            half n_sc = 0.0h, n_bs = 0.0h;
-            vec<half, 8> n_xa0, n_xb0, n_xa1, n_xb1, n_ya0, n_yb0, n_ya1, n_yb1;
-            if (kn < K) {
-                const uint kwn = kn >> 3u, kgn = kn >> GS_SHIFT;
-                n_wq = *((const device uint4 *)(w0 + kwn));
-                n_sc = half(s0[kgn]);
-                n_bs = half(b0[kgn]);
-                n_xa0 = dmlx_load_h8(x0a + kn);
-                n_xb0 = dmlx_load_h8(x0a + kn + 8u);
-                n_xa1 = dmlx_load_h8(x1a + kn);
-                n_xb1 = dmlx_load_h8(x1a + kn + 8u);
-                n_ya0 = dmlx_load_h8(x0b + kn);
-                n_yb0 = dmlx_load_h8(x0b + kn + 8u);
-                n_ya1 = dmlx_load_h8(x1b + kn);
-                n_yb1 = dmlx_load_h8(x1b + kn + 8u);
-            }
-            DMLX_Q4_HALF_MMA_STEP_M16(acca, accb, wq, sc, bs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
-            if (kn >= K) break;
-            k = kn;
-            wq = n_wq; sc = n_sc; bs = n_bs;
-            xa0 = n_xa0; xb0 = n_xb0; xa1 = n_xa1; xb1 = n_xb1;
-            ya0 = n_ya0; yb0 = n_yb0; ya1 = n_ya1; yb1 = n_yb1;
-        }
-    }
-
-    if (sgid > 0u) {
-        const uint base = (sgid - 1u) * 2u;
-        part[(base + 0u) * 32u + lane] = float2(acca.thread_elements()[0], acca.thread_elements()[1]);
-        part[(base + 1u) * 32u + lane] = float2(accb.thread_elements()[0], accb.thread_elements()[1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0u) {
-        float2 ta = float2(acca.thread_elements()[0], acca.thread_elements()[1]);
-        float2 tb = float2(accb.thread_elements()[0], accb.thread_elements()[1]);
-        #pragma unroll
-        for (uint wk = 0u; wk < WK - 1u; ++wk) {
-            ta += part[(wk * 2u + 0u) * 32u + lane];
-            tb += part[(wk * 2u + 1u) * 32u + lane];
-        }
-        if (c_l < p.N) {
+        if (!IS_M16) {
+            dmlx_ds_store_row_pair_n(Y_raw, p.out_is_f32, p.y_stride ? p.y_stride : p.N, p.y_col_off, p.M, p.N,
+                r0a, r1a, c0_l, c1_l, 0u, 0u, a0, a1, float2(0.0f), float2(0.0f), false);
+        } else if (c0_l < p.N) {
             const uint y_stride = p.y_stride ? p.y_stride : p.N;
             if ((p.out_is_f32 & 1u) != 0u) {
                 device float *Yf = (device float *)Y_raw;
-                if (r0a < p.M) Yf[(size_t)r0a * y_stride + p.y_col_off + c_l] = ta.x;
-                if (r1a < p.M) Yf[(size_t)r1a * y_stride + p.y_col_off + c_l] = ta.y;
-                if (r0b < p.M) Yf[(size_t)r0b * y_stride + p.y_col_off + c_l] = tb.x;
-                if (r1b < p.M) Yf[(size_t)r1b * y_stride + p.y_col_off + c_l] = tb.y;
+                if (r0a < p.M) Yf[(size_t)r0a * y_stride + p.y_col_off + c0_l] = a0.x;
+                if (r1a < p.M) Yf[(size_t)r1a * y_stride + p.y_col_off + c0_l] = a0.y;
+                if (r0b < p.M) Yf[(size_t)r0b * y_stride + p.y_col_off + c0_l] = a1.x;
+                if (r1b < p.M) Yf[(size_t)r1b * y_stride + p.y_col_off + c0_l] = a1.y;
             } else {
                 device bfloat *Yb = (device bfloat *)Y_raw;
-                if (r0a < p.M) Yb[(size_t)r0a * y_stride + p.y_col_off + c_l] = bfloat(ta.x);
-                if (r1a < p.M) Yb[(size_t)r1a * y_stride + p.y_col_off + c_l] = bfloat(ta.y);
-                if (r0b < p.M) Yb[(size_t)r0b * y_stride + p.y_col_off + c_l] = bfloat(tb.x);
-                if (r1b < p.M) Yb[(size_t)r1b * y_stride + p.y_col_off + c_l] = bfloat(tb.y);
+                if (r0a < p.M) Yb[(size_t)r0a * y_stride + p.y_col_off + c0_l] = bfloat(a0.x);
+                if (r1a < p.M) Yb[(size_t)r1a * y_stride + p.y_col_off + c0_l] = bfloat(a0.y);
+                if (r0b < p.M) Yb[(size_t)r0b * y_stride + p.y_col_off + c0_l] = bfloat(a1.x);
+                if (r1b < p.M) Yb[(size_t)r1b * y_stride + p.y_col_off + c0_l] = bfloat(a1.y);
             }
         }
     }
@@ -1034,7 +936,7 @@ DMLX_DEFINE_GATED_U4(dmlx_geglu_q4_g64_u4_m16_wk6_f16,   half,   true,  6u, true
 DMLX_DEFINE_GATED_U4(dmlx_geglu_q4_g64_u4_m16_wk6_bf16,  bfloat, true,  6u, true,  4)
 #undef DMLX_DEFINE_GATED_U4
 
-#define DMLX_DEFINE_QMM_U4(NAME, INTYPE, IMPL, WK_VAL, GS_VAL) \
+#define DMLX_DEFINE_QMM_U4(NAME, INTYPE, IS_M16, WK_VAL, GS_VAL) \
 kernel void NAME( \
     const device INTYPE *X      [[buffer(0)]], \
     const device uint   *W_q    [[buffer(1)]], \
@@ -1047,25 +949,27 @@ kernel void NAME( \
     uint lane  [[thread_index_in_simdgroup]] \
 ) { \
     threadgroup float2 part[(WK_VAL - 1) * 2 * 32]; \
-    IMPL<INTYPE, WK_VAL, GS_VAL>(X, W_q, scales, biases, Y_raw, p, part, tgid, sgid, lane); \
+    dmlx_qmm_q4_gs_u4_impl<INTYPE, WK_VAL, GS_VAL, IS_M16>(X, W_q, scales, biases, Y_raw, p, part, tgid, sgid, lane); \
 }
 
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_f16,        half,   dmlx_qmm_q4_gs_u4_m8_impl,  8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_bf16,       bfloat, dmlx_qmm_q4_gs_u4_m8_impl,  8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_f16,    half,   dmlx_qmm_q4_gs_u4_m8_impl,  6u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_bf16,   bfloat, dmlx_qmm_q4_gs_u4_m8_impl,  6u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_f16,       half,   dmlx_qmm_q4_gs_u4_m16_impl, 8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_bf16,      bfloat, dmlx_qmm_q4_gs_u4_m16_impl, 8u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_f16,   half,   dmlx_qmm_q4_gs_u4_m16_impl, 6u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_bf16,  bfloat, dmlx_qmm_q4_gs_u4_m16_impl, 6u, 64u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m8_f16,       half,   dmlx_qmm_q4_gs_u4_m8_impl,  8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m8_bf16,      bfloat, dmlx_qmm_q4_gs_u4_m8_impl,  8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m16_f16,      half,   dmlx_qmm_q4_gs_u4_m16_impl, 8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m16_bf16,     bfloat, dmlx_qmm_q4_gs_u4_m16_impl, 8u, 32u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m8_f16,      half,   dmlx_qmm_q4_gs_u4_m8_impl,  8u, 128u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m8_bf16,     bfloat, dmlx_qmm_q4_gs_u4_m8_impl,  8u, 128u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_f16,     half,   dmlx_qmm_q4_gs_u4_m16_impl, 8u, 128u)
-DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_bf16,    bfloat, dmlx_qmm_q4_gs_u4_m16_impl, 8u, 128u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_f16,        half,   false, 8u, 64u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_bf16,       bfloat, false, 8u, 64u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_f16,    half,   false, 6u, 64u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m8_wk6_bf16,   bfloat, false, 6u, 64u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_f16,       half,   true,  8u, 64u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_bf16,      bfloat, true,  8u, 64u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_f16,   half,   true,  6u, 64u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_g64_u4_m16_wk6_bf16,  bfloat, true,  6u, 64u)
+#ifndef DMLX_SKIP_TEST_GS_KERNELS
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m8_f16,       half,   false, 8u, 32u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m8_bf16,      bfloat, false, 8u, 32u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m16_f16,      half,   true,  8u, 32u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs32_u4_m16_bf16,     bfloat, true,  8u, 32u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m8_f16,      half,   false, 8u, 128u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m8_bf16,     bfloat, false, 8u, 128u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_f16,     half,   true,  8u, 128u)
+DMLX_DEFINE_QMM_U4(dmlx_qmm_q4_gs128_u4_m16_bf16,    bfloat, true,  8u, 128u)
+#endif
 #undef DMLX_DEFINE_QMM_U4
 
 struct DmlxGatedActParams {

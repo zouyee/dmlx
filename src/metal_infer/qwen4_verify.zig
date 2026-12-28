@@ -27,7 +27,7 @@ const mtl = shim.c_api;
 const Q4_MAX_LAYERS: usize = 48;
 const Q4_MAX_GDN: usize = 36;
 const Q4_MAX_FULL: usize = 16;
-const Q4_MAX_TAPS: usize = 8;
+pub const Q4_MAX_TAPS: usize = 8;
 const Q4_MAX_L: usize = 64;
 const Q4_MAX_PREFILL: usize = @intCast(vc.MOE_PREFILL_MAX_CHUNK);
 const Q4_MAX_SLOTS: usize = 32;
@@ -903,18 +903,12 @@ fn encQmmPrefill(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, x
         .{ e.p_qmm_tile32, (M + 31) >> 5, N / 16 }
     else
         .{ e.p_qmm_tile16, N / 16, (M + 15) >> 4 };
-    ec.setPso(enc, pso);
-    ec.setBuf(enc, x_buf, x_off, 0);
-    vc.ecSetQ4(enc, ec, q4, 1);
-    ec.setBuf(enc, out_buf, 0, 4);
-    ec.setBytes(enc, &M, @sizeOf(u32), 5);
-    ec.setBytes(enc, &K, @sizeOf(u32), 6);
-    ec.setBytes(enc, &N, @sizeOf(u32), 7);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, gx, gy, 1, 128, 1, 1);
+    vc.CmdEncoder.init(enc, ec).runTg(pso, .{ vc.BufSlice{ .buf = x_buf, .offset = x_off }, q4, out_buf, M, K, N }, .{ gx, gy, 1 }, .{ 128, 1, 1 });
 }
 
 fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache, hc: *const Q4HcBuf, S: u32) void {
     const has_inj: u32 = if (hc.has_inject != 0) 1 else 0;
+    const ce = vc.CmdEncoder.init(enc, ec);
     const hc_gemm_min: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 64 else 256;
     if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and S >= hc_gemm_min and e.prefill_gemm != null and e.p_hc_down_act_post != null) {
         const lim: u32 = if (has_inj != 0) 260 else 256;
@@ -939,13 +933,7 @@ fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache,
         ec.reset();
         mtl.dmlx_mtl_enc_barrier(enc);
 
-        ec.setPso(enc, e.p_hc_down_act_post);
-        ec.setBuf(enc, e.b_ple_key_raw, 0, 0);
-        ec.setBuf(enc, e.b_act_low, 0, 1);
-        ec.setBuf(enc, e.b_inj, 0, 2);
-        ec.setBytes(enc, &S, @sizeOf(u32), 3);
-        ec.setBytes(enc, &has_inj, @sizeOf(u32), 4);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, (lim + 255) / 256, S, 1, 256, 1, 1);
+        ce.runTg(e.p_hc_down_act_post, .{ e.b_ple_key_raw, e.b_act_low, e.b_inj, S, has_inj }, .{ (lim + 255) / 256, S, 1 }, .{ 256, 1, 1 });
         mtl.dmlx_mtl_enc_barrier(enc);
 
         if (gemm_mod.dmlx_prefill_gemm_encode_hc_up_mix_q4_g64(
@@ -992,12 +980,7 @@ fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache,
         ec.reset();
         mtl.dmlx_mtl_enc_barrier(enc);
 
-        ec.setPso(enc, e.p_hc_gate_mix);
-        ec.setBuf(enc, e.b_ple_key_raw, 0, 0);
-        ec.setBuf(enc, e.b_normed, 0, 1);
-        ec.setBuf(enc, e.b_mixed, 0, 2);
-        ec.setBytes(enc, &S, @sizeOf(u32), 3);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 8, S, 1, 256, 1, 1);
+        ce.runTg(e.p_hc_gate_mix, .{ e.b_ple_key_raw, e.b_normed, e.b_mixed, S }, .{ 8, S, 1 }, .{ 256, 1, 1 });
         mtl.dmlx_mtl_enc_barrier(enc);
         return;
     }
@@ -1010,23 +993,9 @@ fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache,
     else
         .{ e.p_hc_down_act_sg8, e.p_hc_up_f32, (S + 7) >> 3 };
 
-    ec.setPso(enc, p_down);
-    ec.setBuf(enc, e.b_normed, 0, 0);
-    vc.ecSetQ4(enc, ec, &hc.down, 1);
-    ec.setBuf(enc, e.b_act_low, 0, 4);
-    ec.setBuf(enc, e.b_inj, 0, 5);
-    ec.setBytes(enc, &S, @sizeOf(u32), 6);
-    ec.setBytes(enc, &has_inj, @sizeOf(u32), 7);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, down_tgs, m_tiles, 1, 256, 1, 1);
+    ce.runTg(p_down, .{ e.b_normed, &hc.down, e.b_act_low, e.b_inj, S, has_inj }, .{ down_tgs, m_tiles, 1 }, .{ 256, 1, 1 });
     mtl.dmlx_mtl_enc_barrier(enc);
-
-    ec.setPso(enc, p_up);
-    ec.setBuf(enc, e.b_act_low, 0, 0);
-    vc.ecSetQ4(enc, ec, &hc.up, 1);
-    ec.setBuf(enc, e.b_normed, 0, 4);
-    ec.setBuf(enc, e.b_mixed, 0, 5);
-    ec.setBytes(enc, &S, @sizeOf(u32), 6);
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, m_tiles, 1, 128, 1, 1);
+    ce.runTg(p_up, .{ e.b_act_low, &hc.up, e.b_normed, e.b_mixed, S }, .{ 256, m_tiles, 1 }, .{ 128, 1, 1 });
     mtl.dmlx_mtl_enc_barrier(enc);
 }
 
@@ -1223,7 +1192,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         return null;
     };
 
-    e.lib = kv_mod.compileLibrary(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "qwen4_verify");
+    e.lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "qwen4_verify");
     const lib = e.lib orelse {
         e.deinit();
         alloc.destroy(e);
@@ -1865,12 +1834,53 @@ fn ensureQsaCapacity(e: *Qwen4EngineImpl, need_blocks: u32) bool {
         }
         return false;
     }
+    var old_k: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL;
+    var old_s: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL;
     for (0..nf) |fi| {
-        replaceQ4ResBuf(e, &e.b_qsa_block_k[fi], new_k[fi].?);
-        replaceQ4ResBuf(e, &e.b_qsa_super_cr[fi], new_s[fi].?);
+        old_k[fi] = vc.replaceResidencyBufDeferred(e.residency_set, &e.b_qsa_block_k[fi], new_k[fi].?);
+        old_s[fi] = vc.replaceResidencyBufDeferred(e.residency_set, &e.b_qsa_super_cr[fi], new_s[fi].?);
+    }
+    if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+    for (0..nf) |fi| {
+        if (old_k[fi]) |ob| mtl.dmlx_mtl_release(ob);
+        if (old_s[fi]) |ob| mtl.dmlx_mtl_release(ob);
     }
     e.qsa_block_cap = next_cap;
     return true;
+}
+
+/// Reconfigure hidden-state tap layers and QSA top-k capture in-place without
+/// rebuilding the 19 GB Metal engine.
+pub export fn qwen4_native_set_taps(
+    eng: ?*Qwen4NativeEngine,
+    tap_count: i32,
+    tap_layers_opt: ?[*]const i32,
+    capture_qsa_topk: i32,
+) callconv(.c) c_int {
+    const e = fromHandle(eng) orelse return -1;
+    waitPendingCommit(e);
+    q4DrainQueue(e);
+    const tc: usize = @intCast(std.math.clamp(tap_count, 0, Q4_MAX_TAPS));
+    e.tap_count = @intCast(tc);
+    for (0..Q4_MAX_TAPS) |i| {
+        e.tap_layers[i] = if (i < tc and tap_layers_opt != null) tap_layers_opt.?[i] else -1;
+    }
+    if (tc > 0 and e.b_tap_out == null) {
+        const dev = e.dev orelse return -2;
+        const nb = shim.allocBuf(dev, Q4_MAX_PREFILL * Q4_MAX_TAPS * 2048 * 2, false) orelse return -2;
+        replaceQ4ResBuf(e, &e.b_tap_out, nb);
+    }
+    e.capture_qsa_topk = if (capture_qsa_topk != 0) 1 else 0;
+    if (e.capture_qsa_topk != 0) {
+        const dev = e.dev orelse return -2;
+        for (0..5) |i| {
+            if (e.b_qsa_top_b_save[i] == null) {
+                const nb = shim.allocBuf(dev, Q4_MAX_PREFILL * 512 * 4, false) orelse return -2;
+                replaceQ4ResBuf(e, &e.b_qsa_top_b_save[i], nb);
+            }
+        }
+    }
+    return 0;
 }
 
 pub export fn qwen4_native_qsa_ensure_cap(eng: ?*Qwen4NativeEngine, need_blocks: i32) callconv(.c) c_int {
@@ -4674,7 +4684,7 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
     defer mtl.dmlx_mtl_release(queue);
 
-    const lib = kv_mod.compileLibrary(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "q4_qsa_test") orelse return error.MetalLibraryCompileFailed;
+    const lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_qwen4_verify(), false, 3, 2, "q4_qsa_test") orelse return error.MetalLibraryCompileFailed;
     defer mtl.dmlx_mtl_release(lib);
 
     const p_build = shim.makePso(dev, lib, "q4_qsa_build_blocks", "t") orelse return error.PsoFailed;
