@@ -154,31 +154,17 @@ kernel void omni_q4_gemv_batch(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Unified QK-Norm + RoPE / MRoPE + BF16/Q8 KV Write (9 variants)
+// 3. Unified QK-Norm + RoPE / MRoPE + BF16/Paged-HQ8 KV Write
 // ---------------------------------------------------------------------------
 struct OmniQkTg { float red[4]; float buf[128]; };
 
-static inline void omni_wht128_quant_store(
-    float val, threadgroup float* buf, threadgroup float* red,
-    device char* dst_q8, device half* dst_sc, size_t kv_off, size_t sc_off, uint tid
-) {
-    buf[tid] = val;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    dmlx_wht128_tg(buf, tid);
-    const float sc = max(dmlx_tg_absmax128(buf[tid], red, tid) / 127.0f, 1e-6f);
-    dst_q8[kv_off + tid] = char(clamp(rint(buf[tid] / sc), -127.0f, 127.0f));
-    if (tid == 0u) dst_sc[sc_off] = half(sc);
-}
-
-template <bool WRITE_BF16, bool WRITE_Q8>
 inline void omni_qk_norm_rope_impl(
     const device bfloat* q_src, const device bfloat* k_src, const device bfloat* v_src,
     const device bfloat* q_norm, const device bfloat* k_norm,
     device bfloat* q_out,
     device bfloat* k_slab, device bfloat* v_slab,
-    device char* k_q8, device half* k_sc, device char* v_q8, device half* v_sc,
     threadgroup OmniQkTg& tg,
-    bool is_q, uint head, size_t bf_kv_off, size_t q8_kv_off, size_t q8_sc_off,
+    bool is_q, uint head, size_t bf_kv_off,
     float cos_v, float sin_v, float eps, uint tid
 ) {
     const float raw = float(is_q ? q_src[tid] : k_src[tid]);
@@ -194,25 +180,11 @@ inline void omni_qk_norm_rope_impl(
     const float x0 = tg.buf[pair_idx], x1 = tg.buf[pair_idx + 64u];
     const float rot = (tid < 64u) ? (x0 * cos_v - x1 * sin_v) : (x1 * cos_v + x0 * sin_v);
 
-    if (WRITE_BF16 && !is_q) {
+    if (is_q) {
+        q_out[head * 128u + tid] = bfloat(rot);
+    } else {
         k_slab[bf_kv_off + tid] = bfloat(rot);
         v_slab[bf_kv_off + tid] = v_src[tid];
-    }
-    if (!WRITE_Q8) {
-        if (is_q) q_out[head * 128u + tid] = bfloat(rot);
-        return;
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (is_q) {
-        tg.buf[tid] = rot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        dmlx_wht128_tg(tg.buf, tid);
-        q_out[head * 128u + tid] = bfloat(tg.buf[tid]);
-    } else {
-        omni_wht128_quant_store(rot, tg.buf, tg.red, k_q8, k_sc, q8_kv_off, q8_sc_off, tid);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        omni_wht128_quant_store(float(v_src[tid]), tg.buf, tg.red, v_q8, v_sc, q8_kv_off, q8_sc_off, tid);
     }
 }
 
@@ -236,32 +208,72 @@ kernel void omni_qk_norm_rope_kvwrite(
     const uint head = is_q ? tgid.x : (tgid.x - 32u);
     const float2 cs = omni_rope_cs(rope_pos, rope_theta, tid3.x);
     const size_t kv_off = ((size_t)head * (size_t)kv_cap + (size_t)pos) * 128u;
-    omni_qk_norm_rope_impl<true, false>(qkv + head * 128u, qkv + 4096u + head * 128u, qkv + 4608u + head * 128u,
-        q_norm, k_norm, q_out, k_slab, v_slab, nullptr, nullptr, nullptr, nullptr,
-        tg, is_q, head, kv_off, 0u, 0u, cs.x, cs.y, eps, tid3.x);
+    omni_qk_norm_rope_impl(qkv + head * 128u, qkv + 4096u + head * 128u, qkv + 4608u + head * 128u,
+        q_norm, k_norm, q_out, k_slab, v_slab,
+        tg, is_q, head, kv_off, cs.x, cs.y, eps, tid3.x);
 }
 
-kernel void omni_qk_norm_rope_kvwrite_q8(
+// QK-Norm + RoPE + WHT128 for PagedKvStore: outputs WHT-rotated Q `[B, 32, 128]`
+// plus both spatial (`tail_{k,v}` at `dst_row0 + b`) and WHT-rotated (`tail_{k,v}_rot`
+// at `rot_row0 + b`) token-major `[rows, 4, 128]` BF16 rows.
+// Grid: (36, B, 1), TG: (128, 1, 1).
+kernel void omni_qk_norm_rope_tail_hq8(
     const device bfloat* qkv [[buffer(0)]], const device bfloat* q_norm [[buffer(1)]],
     const device bfloat* k_norm [[buffer(2)]], device bfloat* q_out [[buffer(3)]],
-    device char* k_q8 [[buffer(4)]], device half* k_sc [[buffer(5)]],
-    device char* v_q8 [[buffer(6)]], device half* v_sc [[buffer(7)]],
-    constant uint& pos [[buffer(8)]], constant uint& q8_cap [[buffer(9)]],
-    constant float& rope_theta [[buffer(10)]], constant float& eps [[buffer(11)]],
-    constant int& rope_pos [[buffer(12)]],
-    device bfloat* k_slab [[buffer(13)]], device bfloat* v_slab [[buffer(14)]],
-    constant uint& kv_cap [[buffer(15)]],
+    device bfloat* tail_k [[buffer(4)]], device bfloat* tail_v [[buffer(5)]],
+    device bfloat* tail_k_rot [[buffer(6)]], device bfloat* tail_v_rot [[buffer(7)]],
+    constant uint* params [[buffer(8)]], // [dst_row0, rot_row0, rope_pos_start_bits, rope_theta_bits, eps_bits]
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     threadgroup OmniQkTg tg;
+    const uint tid = tid3.x;
+    const uint b = tgid.y;
     const bool is_q = (tgid.x < 32u);
     const uint head = is_q ? tgid.x : (tgid.x - 32u);
-    const float2 cs = omni_rope_cs(rope_pos, rope_theta, tid3.x);
-    const size_t sc_off = (size_t)head * (size_t)q8_cap + (size_t)pos;
-    const size_t kv_off = ((size_t)head * (size_t)kv_cap + (size_t)pos) * 128u;
-    omni_qk_norm_rope_impl<true, true>(qkv + head * 128u, qkv + 4096u + head * 128u, qkv + 4608u + head * 128u,
-        q_norm, k_norm, q_out, k_slab, v_slab, k_q8, k_sc, v_q8, v_sc,
-        tg, is_q, head, kv_off, sc_off * 128u, sc_off, cs.x, cs.y, eps, tid3.x);
+    const device bfloat* qkv_b = qkv + (size_t)b * 5120u;
+    const device bfloat* q_src = qkv_b + (size_t)head * 128u;
+    const device bfloat* k_src = qkv_b + 4096u + (size_t)head * 128u;
+    const device bfloat* v_src = qkv_b + 4608u + (size_t)head * 128u;
+
+    const float rope_theta = as_type<float>(params[3]);
+    const float eps = as_type<float>(params[4]);
+    const float raw = float(is_q ? q_src[tid] : k_src[tid]);
+    const float sq = simd_sum(raw * raw);
+    if ((tid & 31u) == 0u) tg.red[tid >> 5u] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = rsqrt((tg.red[0] + tg.red[1] + tg.red[2] + tg.red[3]) / 128.0f + eps);
+    const float nw = float(is_q ? q_norm[tid] : k_norm[tid]);
+    tg.buf[tid] = float(bfloat(float(bfloat(raw * inv_rms)) * nw));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float2 cs = omni_rope_cs(int(params[2]) + int(b), rope_theta, tid);
+    const uint pair_idx = tid & 63u;
+    const float x0 = tg.buf[pair_idx], x1 = tg.buf[pair_idx + 64u];
+    const float rot = (tid < 64u) ? (x0 * cs.x - x1 * cs.y) : (x1 * cs.x + x0 * cs.y);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (is_q) {
+        tg.buf[tid] = rot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dmlx_wht128_tg(tg.buf, tid);
+        q_out[(size_t)b * 4096u + (size_t)head * 128u + tid] = bfloat(tg.buf[tid]);
+    } else {
+        const size_t sp_off = ((size_t)(params[0] + b) * 4u + (size_t)head) * 128u + tid;
+        const size_t rt_off = ((size_t)(params[1] + b) * 4u + (size_t)head) * 128u + tid;
+        const bfloat kr = bfloat(rot);
+        tail_k[sp_off] = kr;
+        tg.buf[tid] = float(kr);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dmlx_wht128_tg(tg.buf, tid);
+        tail_k_rot[rt_off] = bfloat(tg.buf[tid]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bfloat vv = v_src[tid];
+        tail_v[sp_off] = vv;
+        tg.buf[tid] = float(vv);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dmlx_wht128_tg(tg.buf, tid);
+        tail_v_rot[rt_off] = bfloat(tg.buf[tid]);
+    }
 }
 
 template <bool PER_SEQ_KV>
@@ -282,40 +294,15 @@ kernel void omni_qk_norm_rope_kvwrite_multi_tpl(
     const float2 cs = omni_rope_cs(rope_positions[b], rope_theta, tid3.x);
     const size_t h_idx = PER_SEQ_KV ? ((size_t)b * 4u + (size_t)head) : (size_t)head;
     const size_t kv_off = (h_idx * (size_t)kv_cap + (size_t)(uint)positions[b]) * 128u;
-    omni_qk_norm_rope_impl<true, false>(qkv_b + head * 128u, qkv_b + 4096u + head * 128u, qkv_b + 4608u + head * 128u,
-        q_norm, k_norm, q_out + (size_t)b * 4096u, k_slab, v_slab, nullptr, nullptr, nullptr, nullptr,
-        tg, is_q, head, kv_off, 0u, 0u, cs.x, cs.y, eps, tid3.x);
+    omni_qk_norm_rope_impl(qkv_b + head * 128u, qkv_b + 4096u + head * 128u, qkv_b + 4608u + head * 128u,
+        q_norm, k_norm, q_out + (size_t)b * 4096u, k_slab, v_slab,
+        tg, is_q, head, kv_off, cs.x, cs.y, eps, tid3.x);
 }
 
 template [[host_name("omni_qk_norm_rope_kvwrite_batch")]]
 kernel void omni_qk_norm_rope_kvwrite_multi_tpl<true>(const device bfloat*, const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, device bfloat*, const device int*, const device int*, constant uint&, constant float&, constant float&, uint3, uint3);
 template [[host_name("omni_qk_norm_rope_kvwrite_causal")]]
 kernel void omni_qk_norm_rope_kvwrite_multi_tpl<false>(const device bfloat*, const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, device bfloat*, const device int*, const device int*, constant uint&, constant float&, constant float&, uint3, uint3);
-
-kernel void omni_qk_norm_rope_kvwrite_batch_q8(
-    const device bfloat* qkv [[buffer(0)]], const device bfloat* q_norm [[buffer(1)]],
-    const device bfloat* k_norm [[buffer(2)]], device bfloat* q_out [[buffer(3)]],
-    device bfloat* k_slab [[buffer(4)]], device bfloat* v_slab [[buffer(5)]],
-    device char* k_q8 [[buffer(6)]], device half* k_sc [[buffer(7)]],
-    device char* v_q8 [[buffer(8)]], device half* v_sc [[buffer(9)]],
-    const device int* positions [[buffer(10)]], const device int* rope_positions [[buffer(11)]],
-    constant uint* caps [[buffer(12)]], constant float& rope_theta [[buffer(13)]], constant float& eps [[buffer(14)]],
-    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
-{
-    threadgroup OmniQkTg tg;
-    const uint b = tgid.y;
-    const bool is_q = (tgid.x < 32u);
-    const uint head = is_q ? tgid.x : (tgid.x - 32u);
-    const device bfloat* qkv_b = qkv + (size_t)b * 5120u;
-    const float2 cs = omni_rope_cs(rope_positions[b], rope_theta, tid3.x);
-    const uint pos = (uint)positions[b];
-    const size_t h_idx = (size_t)b * 4u + (size_t)head;
-    const size_t bf_off = (h_idx * (size_t)caps[0] + (size_t)pos) * 128u;
-    const size_t sc_off = h_idx * (size_t)caps[1] + (size_t)pos;
-    omni_qk_norm_rope_impl<true, true>(qkv_b + head * 128u, qkv_b + 4096u + head * 128u, qkv_b + 4608u + head * 128u,
-        q_norm, k_norm, q_out + (size_t)b * 4096u, k_slab, v_slab, k_q8, k_sc, v_q8, v_sc,
-        tg, is_q, head, bf_off, sc_off * 128u, sc_off, cs.x, cs.y, eps, tid3.x);
-}
 
 kernel void omni_qk_norm_rope_kvwrite_mrope(
     const device bfloat* qkv [[buffer(0)]], const device bfloat* q_norm [[buffer(1)]],
@@ -333,9 +320,9 @@ kernel void omni_qk_norm_rope_kvwrite_mrope(
     const device bfloat* qkv_b = qkv + (size_t)b * 5120u;
     const uint pair_idx = tid3.x & 63u;
     const size_t kv_off = ((size_t)head * (size_t)kv_cap + (size_t)(uint)positions[b]) * 128u;
-    omni_qk_norm_rope_impl<true, false>(qkv_b + head * 128u, qkv_b + 4096u + head * 128u, qkv_b + 4608u + head * 128u,
-        q_norm, k_norm, q_out + (size_t)b * 4096u, k_slab, v_slab, nullptr, nullptr, nullptr, nullptr,
-        tg, is_q, head, kv_off, 0u, 0u, mrope_cos[(size_t)b * 64u + pair_idx], mrope_sin[(size_t)b * 64u + pair_idx], eps, tid3.x);
+    omni_qk_norm_rope_impl(qkv_b + head * 128u, qkv_b + 4096u + head * 128u, qkv_b + 4608u + head * 128u,
+        q_norm, k_norm, q_out + (size_t)b * 4096u, k_slab, v_slab,
+        tg, is_q, head, kv_off, mrope_cos[(size_t)b * 64u + pair_idx], mrope_sin[(size_t)b * 64u + pair_idx], eps, tid3.x);
 }
 
 template <bool CAUSAL>
@@ -355,9 +342,9 @@ kernel void talker_qk_norm_rope_kvwrite_tpl(
     const device bfloat* qkv_b = qkv + (size_t)b * 2560u;
     const float2 cs = omni_rope_cs(int(pos), rope_theta, tid3.x);
     const size_t kv_off = ((size_t)head * (size_t)kv_cap + (size_t)pos) * 128u;
-    omni_qk_norm_rope_impl<true, false>(qkv_b + head * 128u, qkv_b + 2048u + head * 128u, qkv_b + 2304u + head * 128u,
-        q_norm, k_norm, q_out + (size_t)b * 2048u, k_slab, v_slab, nullptr, nullptr, nullptr, nullptr,
-        tg, is_q, head, kv_off, 0u, 0u, cs.x, cs.y, eps, tid3.x);
+    omni_qk_norm_rope_impl(qkv_b + head * 128u, qkv_b + 2048u + head * 128u, qkv_b + 2304u + head * 128u,
+        q_norm, k_norm, q_out + (size_t)b * 2048u, k_slab, v_slab,
+        tg, is_q, head, kv_off, cs.x, cs.y, eps, tid3.x);
 }
 
 template [[host_name("talker_qk_norm_rope_kvwrite")]]
@@ -379,51 +366,39 @@ kernel void cp_qk_norm_rope_kvwrite(
     const uint head = is_q ? tgid.x : (tgid.x - 16u);
     const float2 cs = omni_rope_cs(int(pos), rope_theta, tid3.x);
     const size_t kv_off = ((size_t)head * 32u + (size_t)pos) * 128u;
-    omni_qk_norm_rope_impl<true, false>(q_in + head * 128u, k_in + head * 128u, v_in + head * 128u,
-        q_norm, k_norm, q_out, k_slab, v_slab, nullptr, nullptr, nullptr, nullptr,
-        tg, is_q, head, kv_off, 0u, 0u, cs.x, cs.y, eps, tid3.x);
+    omni_qk_norm_rope_impl(q_in + head * 128u, k_in + head * 128u, v_in + head * 128u,
+        q_norm, k_norm, q_out, k_slab, v_slab,
+        tg, is_q, head, kv_off, cs.x, cs.y, eps, tid3.x);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Unified GQA Attention (7 variants: Thinker/Talker/CP, BF16/Q8, single/batch/causal)
+// 4. Unified BF16 GQA Attention (Thinker/Talker/CP, single/batch/causal)
 // ---------------------------------------------------------------------------
-struct OmniAttnTg { float m_sg[4]; float l_sg[4]; float4 acc_sg[4][32]; float out_buf[128]; };
+struct OmniAttnTg { float m_sg[4]; float l_sg[4]; float4 acc_sg[4][32]; };
 
-template <bool IS_Q8>
 inline void omni_gqa_attn_impl(
     const device bfloat* q_vec,
-    const device void* k_head_raw, const device half* k_sc_head,
-    const device void* v_head_raw, const device half* v_sc_head,
+    const device bfloat* k_head,
+    const device bfloat* v_head,
     device bfloat* out_vec,
     threadgroup OmniAttnTg& tg,
     uint kv_start, uint kv_end, uint tid
 ) {
     const uint sg = tid >> 5u, lane = tid & 31u;
     const float4 qv = float4(((const device bfloat4*)q_vec)[lane]) * 0.08838834764831845f;
-    const device bfloat4* k_bf = (const device bfloat4*)k_head_raw;
-    const device bfloat4* v_bf = (const device bfloat4*)v_head_raw;
-    const device char4* k_q8 = (const device char4*)k_head_raw;
-    const device char4* v_q8 = (const device char4*)v_head_raw;
+    const device bfloat4* k_bf = (const device bfloat4*)k_head;
+    const device bfloat4* v_bf = (const device bfloat4*)v_head;
 
     float m = -1e38f, l = 0.0f;
     float4 acc = float4(0.0f);
     for (uint t = kv_start + sg; t < kv_end; t += 4u) {
         const size_t off = (size_t)t * 32u + lane;
-        float score;
-        if (IS_Q8) {
-            score = simd_sum(dot(qv, float4(k_q8[off]))) * float(k_sc_head[t]);
-        } else {
-            score = simd_sum(dot(qv, float4(k_bf[off])));
-        }
+        const float score = simd_sum(dot(qv, float4(k_bf[off])));
         const float m_new = max(m, score);
         const float alpha = exp(m - m_new);
         const float p = exp(score - m_new);
         l = l * alpha + p;
-        if (IS_Q8) {
-            acc = acc * alpha + (p * float(v_sc_head[t])) * float4(v_q8[off]);
-        } else {
-            acc = acc * alpha + p * float4(v_bf[off]);
-        }
+        acc = acc * alpha + p * float4(v_bf[off]);
         m = m_new;
     }
 
@@ -440,17 +415,7 @@ inline void omni_gqa_attn_impl(
         const float gl = tg.l_sg[0] * w0 + tg.l_sg[1] * w1 + tg.l_sg[2] * w2 + tg.l_sg[3] * w3;
         const float4 gacc = (tg.acc_sg[0][lane] * w0 + tg.acc_sg[1][lane] * w1
                            + tg.acc_sg[2][lane] * w2 + tg.acc_sg[3][lane] * w3) / gl;
-        if (IS_Q8) {
-            tg.out_buf[lane * 4u + 0u] = gacc.x; tg.out_buf[lane * 4u + 1u] = gacc.y;
-            tg.out_buf[lane * 4u + 2u] = gacc.z; tg.out_buf[lane * 4u + 3u] = gacc.w;
-        } else {
-            ((device bfloat4*)out_vec)[lane] = bfloat4(gacc);
-        }
-    }
-    if (IS_Q8) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        dmlx_wht128_tg(tg.out_buf, tid);
-        out_vec[tid] = bfloat(tg.out_buf[tid]);
+        ((device bfloat4*)out_vec)[lane] = bfloat4(gacc);
     }
 }
 
@@ -462,20 +427,7 @@ kernel void omni_gqa_decode_attn(
 {
     threadgroup OmniAttnTg tg;
     const size_t hb = (size_t)(tgid.x >> 3u) * (size_t)kv_cap * 128u;
-    omni_gqa_attn_impl<false>(q_in + tgid.x * 128u, k_slab + hb, nullptr, v_slab + hb, nullptr,
-        attn_out + tgid.x * 128u, tg, 0u, kv_len, tid3.x);
-}
-
-kernel void omni_gqa_decode_attn_q8(
-    const device bfloat* q_in [[buffer(0)]], const device char* k_q8 [[buffer(1)]],
-    const device half* k_sc [[buffer(2)]], const device char* v_q8 [[buffer(3)]],
-    const device half* v_sc [[buffer(4)]], device bfloat* attn_out [[buffer(5)]],
-    constant uint& kv_len [[buffer(6)]], constant uint& q8_cap [[buffer(7)]],
-    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
-{
-    threadgroup OmniAttnTg tg;
-    const size_t hb = (size_t)(tgid.x >> 3u) * (size_t)q8_cap;
-    omni_gqa_attn_impl<true>(q_in + tgid.x * 128u, k_q8 + hb * 128u, k_sc + hb, v_q8 + hb * 128u, v_sc + hb,
+    omni_gqa_attn_impl(q_in + tgid.x * 128u, k_slab + hb, v_slab + hb,
         attn_out + tgid.x * 128u, tg, 0u, kv_len, tid3.x);
 }
 
@@ -490,7 +442,7 @@ kernel void omni_gqa_decode_attn_batch(
     const uint b = tgid.y;
     const size_t hb = ((size_t)b * 4u + (size_t)(tgid.x >> 3u)) * (size_t)kv_cap * 128u;
     const size_t qoff = (size_t)b * 4096u + tgid.x * 128u;
-    omni_gqa_attn_impl<false>(q_in + qoff, k_slab + hb, nullptr, v_slab + hb, nullptr,
+    omni_gqa_attn_impl(q_in + qoff, k_slab + hb, v_slab + hb,
         attn_out + qoff, tg, (uint)kv_starts[b], (uint)(write_positions[b] + 1), tid3.x);
 }
 
@@ -504,24 +456,8 @@ kernel void omni_gqa_causal_attn(
     const uint b = tgid.y;
     const size_t hb = (size_t)(tgid.x >> 3u) * (size_t)kv_cap * 128u;
     const size_t qoff = (size_t)b * 4096u + tgid.x * 128u;
-    omni_gqa_attn_impl<false>(q_in + qoff, k_slab + hb, nullptr, v_slab + hb, nullptr,
+    omni_gqa_attn_impl(q_in + qoff, k_slab + hb, v_slab + hb,
         attn_out + qoff, tg, 0u, (uint)(write_positions[b] + 1), tid3.x);
-}
-
-kernel void omni_gqa_decode_attn_batch_q8(
-    const device bfloat* q_in [[buffer(0)]], const device char* k_q8 [[buffer(1)]],
-    const device half* k_sc [[buffer(2)]], const device char* v_q8 [[buffer(3)]],
-    const device half* v_sc [[buffer(4)]], device bfloat* attn_out [[buffer(5)]],
-    const device int* write_positions [[buffer(6)]], const device int* kv_starts [[buffer(7)]],
-    constant uint& q8_cap [[buffer(8)]],
-    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
-{
-    threadgroup OmniAttnTg tg;
-    const uint b = tgid.y;
-    const size_t hb = ((size_t)b * 4u + (size_t)(tgid.x >> 3u)) * (size_t)q8_cap;
-    const size_t qoff = (size_t)b * 4096u + tgid.x * 128u;
-    omni_gqa_attn_impl<true>(q_in + qoff, k_q8 + hb * 128u, k_sc + hb, v_q8 + hb * 128u, v_sc + hb,
-        attn_out + qoff, tg, (uint)kv_starts[b], (uint)(write_positions[b] + 1), tid3.x);
 }
 
 kernel void talker_gqa_causal_attn(
@@ -534,7 +470,7 @@ kernel void talker_gqa_causal_attn(
     const uint b = tgid.y;
     const size_t hb = (size_t)(tgid.x >> 3u) * (size_t)kv_cap * 128u;
     const size_t qoff = (size_t)b * 2048u + tgid.x * 128u;
-    omni_gqa_attn_impl<false>(q_in + qoff, k_slab + hb, nullptr, v_slab + hb, nullptr,
+    omni_gqa_attn_impl(q_in + qoff, k_slab + hb, v_slab + hb,
         attn_out + qoff, tg, 0u, start_pos + b + 1u, tid3.x);
 }
 
@@ -546,29 +482,8 @@ kernel void cp_gqa2_attn(
 {
     threadgroup OmniAttnTg tg;
     const size_t hb = (size_t)(tgid.x >> 1u) * 32u * 128u;
-    omni_gqa_attn_impl<false>(q_in + tgid.x * 128u, k_slab + hb, nullptr, v_slab + hb, nullptr,
+    omni_gqa_attn_impl(q_in + tgid.x * 128u, k_slab + hb, v_slab + hb,
         attn_out + tgid.x * 128u, tg, 0u, kv_len, tid3.x);
-}
-
-// Batched BF16 -> Hadamard+INT8 KV conversion for BatchKVCache [B, 4, bf16_cap, 128].
-kernel void omni_bf16_to_q8_batch(
-    const device bfloat* k_bf16 [[buffer(0)]], const device bfloat* v_bf16 [[buffer(1)]],
-    device char* k_q8 [[buffer(2)]], device half* k_sc [[buffer(3)]],
-    device char* v_q8 [[buffer(4)]], device half* v_sc [[buffer(5)]],
-    const device int* write_positions [[buffer(6)]], const device int* kv_starts [[buffer(7)]],
-    constant uint* caps [[buffer(8)]],
-    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
-{
-    const uint tid = tid3.x, kh = tgid.x, t = tgid.y, b = tgid.z;
-    if (t < (uint)kv_starts[b] || t >= (uint)write_positions[b]) return;
-    const size_t h_idx = (size_t)b * 4u + (size_t)kh;
-    const size_t src_off = (h_idx * (size_t)caps[0] + (size_t)t) * 128u + (size_t)tid;
-    const size_t sc_off = h_idx * (size_t)caps[1] + (size_t)t;
-    const size_t dst_base = sc_off * 128u;
-    threadgroup float buf[128], red[4];
-    omni_wht128_quant_store(float(k_bf16[src_off]), buf, red, k_q8, k_sc, dst_base, sc_off, tid);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    omni_wht128_quant_store(float(v_bf16[src_off]), buf, red, v_q8, v_sc, dst_base, sc_off, tid);
 }
 
 // ---------------------------------------------------------------------------

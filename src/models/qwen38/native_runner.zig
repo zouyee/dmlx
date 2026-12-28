@@ -14,6 +14,7 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
+const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const q38_loader = @import("loader.zig");
@@ -145,6 +146,13 @@ const NativeAttnState = struct {
         rt.freeBuf(&self.v_cache);
         self.offset = 0;
         self.cap = 0;
+    }
+
+    fn freeSlabs(self: *NativeAttnState, rt: *MetalRuntime) void {
+        rt.freeBuf(&self.k_cache);
+        rt.freeBuf(&self.v_cache);
+        self.cap = 0;
+        self.state_epoch +%= 1;
     }
 
     fn ensureCap(self: *NativeAttnState, rt: *MetalRuntime, add_tokens: i32) !void {
@@ -540,6 +548,7 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn clearStates(self: *Qwen38NativeRunner) !void {
+        q38_nv.qwen38_native_paged_kv_reset(self.eng);
         self.gdn_slabs.zeroHost();
         for (&self.attn_states) |*s| {
             s.offset = 0;
@@ -629,6 +638,24 @@ pub const Qwen38NativeRunner = struct {
         if (rc != 0) {
             std.log.warn("[qwen38_native] configureKvQuant(bits={d}) failed (rc={d})", .{ bits, rc });
         }
+    }
+
+    fn maybeEngagePagedKv(self: *Qwen38NativeRunner, attn_states: *[MAX_ATTN]NativeAttnState, add_tokens: i32) bool {
+        if (attn_states != &self.attn_states or !q38_nv.qwen38_native_paged_kv_enabled(self.eng)) return false;
+        if (q38_nv.qwen38_native_paged_kv_active(self.eng)) return true;
+        const old_kv: u32 = @intCast(@max(attn_states[0].offset, 0));
+        const projected: u32 = old_kv + @as(u32, @intCast(@max(add_tokens, 0)));
+        if (projected <= paged_kv_mod.pagedThresholdTokens()) return false;
+
+        var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
+        if (old_kv > 0) {
+            for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toView();
+        }
+        if (!q38_nv.qwen38_native_engage_paged_kv(self.eng, old_kv, if (old_kv > 0) &attn_views else null)) {
+            return false;
+        }
+        for (attn_states) |*s| s.freeSlabs(&self.rt);
+        return true;
     }
 
     pub fn configurePrefixCache(self: *Qwen38NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
@@ -910,7 +937,7 @@ pub const Qwen38NativeRunner = struct {
         while (pos_off < run_tokens.len) {
             const stop_at = if (sys_rel_cp > 0 and pos_off < sys_rel_cp) sys_rel_cp else run_tokens.len;
             const remaining = stop_at - pos_off;
-            const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk) self.ensureAneSplit() else null;
+            const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk and !q38_nv.qwen38_native_paged_kv_has_cold(self.eng)) self.ensureAneSplit() else null;
             const chunk_len = if (ane_sp != null)
                 ane_split_mod.balancedChunkLen(remaining, ane_max_chunk, ane_min_chunk)
             else
@@ -1207,6 +1234,7 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn ensureAttnCapsSynced(self: *Qwen38NativeRunner, attn_states: *[MAX_ATTN]NativeAttnState, add_tokens: i32) !void {
+        if (self.maybeEngagePagedKv(attn_states, add_tokens)) return;
         for (attn_states) |*s| {
             if (s.offset + add_tokens + 1 > s.cap) {
                 q38_nv.qwen38_native_sync(self.eng);
@@ -1317,6 +1345,16 @@ pub const Qwen38NativeRunner = struct {
             else
                 null;
             out_counts[0] = try self.stepSpeculativeSlot(active_slots[0], anchors[0], p0, &out_tokens[0]);
+            return;
+        }
+        if (q38_nv.qwen38_native_paged_kv_active(self.eng)) {
+            for (0..B) |i| {
+                const pi: ?generation.NativeSampleParams = if (sample_params) |ps|
+                    (if (ps[i].temperature > 0.0) ps[i] else null)
+                else
+                    null;
+                out_counts[i] = try self.stepSpeculativeSlot(active_slots[i], anchors[i], pi, &out_tokens[i]);
+            }
             return;
         }
 
@@ -1534,6 +1572,7 @@ pub const Qwen38NativeRunner = struct {
 
     fn savePrefixSnapshotTokens(self: *Qwen38NativeRunner, toks: []const u32, next_tok: ?u32) !void {
         if (toks.len < 32 or toks.len > MAX_SNAP_TOKENS) return;
+        if (q38_nv.qwen38_native_paged_kv_active(self.eng)) return;
         const off = self.attn_states[0].offset;
         if (off != @as(i32, @intCast(toks.len))) return;
 
@@ -1587,6 +1626,7 @@ pub const Qwen38NativeRunner = struct {
         snap: *const PrefixSnap,
     ) !void {
         q38_nv.qwen38_native_sync(self.eng);
+        if (slot == 0) q38_nv.qwen38_native_paged_kv_reset(self.eng);
         for (attn_states) |*s| try s.ensureCap(&self.rt, snap.offset);
         try gdn_slabs.conv.restoreFromHost(snap.gdn_conv_slab);
         try gdn_slabs.ssm.restoreFromHost(snap.gdn_ssm_slab);

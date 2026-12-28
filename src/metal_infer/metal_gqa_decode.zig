@@ -33,8 +33,6 @@ pub const DmlxGqaDecode = struct {
 
     pso_bf16_split_128: ?*anyopaque = null,
     pso_bf16_combine_128: ?*anyopaque = null,
-    pso_q8_split_128: ?*anyopaque = null,
-    pso_q8_combine_128: ?*anyopaque = null,
     pso_bf16_split_256: ?*anyopaque = null,
     pso_bf16_combine_256: ?*anyopaque = null,
 
@@ -48,8 +46,6 @@ pub const DmlxGqaDecode = struct {
         shim.release(&self.split_ml);
         shim.release(&self.pso_bf16_combine_256);
         shim.release(&self.pso_bf16_split_256);
-        shim.release(&self.pso_q8_combine_128);
-        shim.release(&self.pso_q8_split_128);
         shim.release(&self.pso_bf16_combine_128);
         shim.release(&self.pso_bf16_split_128);
         shim.release(&self.queue);
@@ -115,18 +111,6 @@ fn createImpl(
         return null;
     };
     g.pso_bf16_combine_128 = p1;
-    const p2 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_q8_split_hd128", "metal_gqa_decode") orelse {
-        g.deinit();
-        std.heap.c_allocator.destroy(g);
-        return null;
-    };
-    g.pso_q8_split_128 = p2;
-    const p3 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_q8_combine_hd128", "metal_gqa_decode") orelse {
-        g.deinit();
-        std.heap.c_allocator.destroy(g);
-        return null;
-    };
-    g.pso_q8_combine_128 = p3;
     const p4 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_bf16_split_hd256", "metal_gqa_decode") orelse {
         g.deinit();
         std.heap.c_allocator.destroy(g);
@@ -224,76 +208,6 @@ pub export fn dmlx_gqa_decode_encode_bf16(
         count = 2;
     }
     shim.dispatchBatch(enc, dispatches[0..count]);
-    return 0;
-}
-
-pub export fn dmlx_gqa_decode_encode_q8(
-    g_opt: ?*DmlxGqaDecode,
-    mtl_compute_enc: ?*anyopaque,
-    q_buf: ?*anyopaque,
-    q_off: usize,
-    k_q8_buf: ?*anyopaque,
-    k_q8_off: usize,
-    k_sc_buf: ?*anyopaque,
-    k_sc_off: usize,
-    v_q8_buf: ?*anyopaque,
-    v_q8_off: usize,
-    v_sc_buf: ?*anyopaque,
-    v_sc_off: usize,
-    out_buf: ?*anyopaque,
-    out_off: usize,
-    num_q_heads: u32,
-    num_kv_heads: u32,
-    head_dim: u32,
-    kv_len: u32,
-    q8_cap: u32,
-    scale: f32,
-) callconv(.c) c_int {
-    const g = g_opt orelse return -1;
-    const enc = mtl_compute_enc orelse return -1;
-    if (q_buf == null or k_q8_buf == null or k_sc_buf == null or v_q8_buf == null or v_sc_buf == null or out_buf == null) return -1;
-    if (num_kv_heads == 0 or num_q_heads == 0 or (num_q_heads % num_kv_heads) != 0) return -1;
-    const group = num_q_heads / num_kv_heads;
-    if (group < 1 or group > 8) return -1;
-    if (head_dim != 128 or kv_len == 0) return -1;
-    if (!g.ensureSplitScratch(num_q_heads, head_dim)) return -1;
-
-    const n_splits = chooseNSplits(kv_len);
-    const prm = DmlxGqaDecodeParams{
-        .kv_len = kv_len,
-        .kv_cap = q8_cap,
-        .n_splits = n_splits,
-        .gqa_group = group,
-        .scale_log2 = scale * LOG2E,
-    };
-
-    var dispatches: [2]shim.Dispatch = undefined;
-    dispatches[0] = .{
-        .pso = g.pso_q8_split_128,
-        .grid = .{ num_kv_heads, n_splits, 1 },
-        .tg = .{ group * 32, 1, 1 },
-    };
-    dispatches[0].setBuf(0, q_buf, q_off);
-    dispatches[0].setBuf(1, k_q8_buf, k_q8_off);
-    dispatches[0].setBuf(2, k_sc_buf, k_sc_off);
-    dispatches[0].setBuf(3, v_q8_buf, v_q8_off);
-    dispatches[0].setBuf(4, v_sc_buf, v_sc_off);
-    dispatches[0].setBuf(5, g.split_out, 0);
-    dispatches[0].setBuf(6, g.split_ml, 0);
-    dispatches[0].setBytes(7, &prm);
-    dispatches[0].barrier_after = 1;
-
-    dispatches[1] = .{
-        .pso = g.pso_q8_combine_128,
-        .grid = .{ num_q_heads, 1, 1 },
-        .tg = .{ 128, 1, 1 },
-    };
-    dispatches[1].setBuf(0, g.split_out, 0);
-    dispatches[1].setBuf(1, g.split_ml, 0);
-    dispatches[1].setBuf(2, out_buf, out_off);
-    dispatches[1].setBytes(3, &n_splits);
-
-    shim.dispatchBatch(enc, &dispatches);
     return 0;
 }
 

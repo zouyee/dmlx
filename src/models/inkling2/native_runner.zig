@@ -34,6 +34,7 @@ const Inkling2Config = ink2_loader.Inkling2Config;
 const MAX_PHYS: usize = 24;
 const MAX_VISITS: usize = 48;
 const INITIAL_KV_CAP: i32 = 1024;
+const LOCAL_RING_SLACK: i32 = 512;
 const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_PREFIX_TOKENS: usize = 262_144;
 const ConvSlab = state_slab.FixedStateSlab(MAX_VISITS * 4);
@@ -231,6 +232,60 @@ fn copyStrided8Heads(dst: [*]u8, dst_stride: usize, src: [*]const u8, src_stride
     kv_slab.copyStridedHeads(dst, dst_stride, src, src_stride, 8, src_off, copy_bytes);
 }
 
+fn copyRingToLinear8Heads(
+    dst_linear: [*]u8,
+    src_ring: [*]const u8,
+    ring_cap: usize,
+    start_pos: usize,
+    len: usize,
+    row_bytes: usize,
+) void {
+    if (len == 0 or ring_cap == 0) return;
+    const first_slot = start_pos % ring_cap;
+    const seg1 = @min(len, ring_cap - first_slot);
+    const seg2 = len - seg1;
+    const linear_head = len * row_bytes;
+    const ring_head = ring_cap * row_bytes;
+    const seg1_bytes = seg1 * row_bytes;
+    const seg2_bytes = seg2 * row_bytes;
+    const slot_off = first_slot * row_bytes;
+    for (0..8) |h| {
+        const d_base = dst_linear + h * linear_head;
+        const s_base = src_ring + h * ring_head;
+        @memcpy(d_base[0..seg1_bytes], s_base[slot_off .. slot_off + seg1_bytes]);
+        if (seg2_bytes > 0) {
+            @memcpy(d_base[seg1_bytes .. seg1_bytes + seg2_bytes], s_base[0..seg2_bytes]);
+        }
+    }
+}
+
+fn copyLinearToRing8Heads(
+    dst_ring: [*]u8,
+    ring_cap: usize,
+    src_linear: [*]const u8,
+    start_pos: usize,
+    len: usize,
+    row_bytes: usize,
+) void {
+    if (len == 0 or ring_cap == 0) return;
+    const first_slot = start_pos % ring_cap;
+    const seg1 = @min(len, ring_cap - first_slot);
+    const seg2 = len - seg1;
+    const linear_head = len * row_bytes;
+    const ring_head = ring_cap * row_bytes;
+    const seg1_bytes = seg1 * row_bytes;
+    const seg2_bytes = seg2 * row_bytes;
+    const slot_off = first_slot * row_bytes;
+    for (0..8) |h| {
+        const d_base = dst_ring + h * ring_head;
+        const s_base = src_linear + h * linear_head;
+        @memcpy(d_base[slot_off .. slot_off + seg1_bytes], s_base[0..seg1_bytes]);
+        if (seg2_bytes > 0) {
+            @memcpy(d_base[0..seg2_bytes], s_base[seg1_bytes .. seg1_bytes + seg2_bytes]);
+        }
+    }
+}
+
 const NativeVisitState = struct {
     k_cache: Buf = .{}, // [1, 8, cap, 128] bf16 (or u8 when is_affine8)
     v_cache: Buf = .{},
@@ -291,18 +346,34 @@ const NativeVisitState = struct {
         try self.ensureCap(rt, INITIAL_KV_CAP);
     }
 
+    fn needsGrow(self: *const NativeVisitState, add_tokens: i32) bool {
+        // Local sliding-window visits use a fixed-cap O(1) ring (window + LOCAL_RING_SLACK).
+        if (self.window > 0) return self.cache_cap < self.window + LOCAL_RING_SLACK;
+        return self.cache_len + add_tokens + 1 > self.cache_cap;
+    }
+
     fn ensureCap(self: *NativeVisitState, rt: *MetalRuntime, add_tokens: i32) !void {
-        if (self.cache_len + add_tokens + 1 <= self.cache_cap) return;
-        const end = self.cache_start + self.cache_len;
-        const keep_from: i32 = if (self.window > 0 and end > self.window) @max(self.cache_start, end - self.window) else self.cache_start;
-        const keep = end - keep_from;
+        if (!self.needsGrow(add_tokens)) return;
+        const row_bytes: usize = if (self.is_affine8) 128 else 128 * 2;
+        if (self.window > 0) {
+            const new_cap = self.window + LOCAL_RING_SLACK;
+            const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * row_bytes;
+            var new_k = try rt.allocBuf(8 * new_head_bytes, false);
+            errdefer rt.freeBuf(&new_k);
+            var new_v = try rt.allocBuf(8 * new_head_bytes, false);
+            errdefer rt.freeBuf(&new_v);
+            rt.freeBuf(&self.k_cache);
+            rt.freeBuf(&self.v_cache);
+            self.k_cache = new_k;
+            self.v_cache = new_v;
+            self.cache_cap = new_cap;
+            self.cache_start = 0;
+            return;
+        }
+        const keep = self.cache_len;
         var new_cap: i32 = if (self.cache_cap == 0) INITIAL_KV_CAP else self.cache_cap;
         while (new_cap < keep + add_tokens + 1) new_cap *= 2;
-        if (self.window > 0 and new_cap > self.window + 512) {
-            new_cap = @max(self.window + 512, keep + add_tokens + 1);
-        }
 
-        const row_bytes: usize = if (self.is_affine8) 128 else 128 * 2;
         const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * row_bytes;
         var new_k = try rt.allocBuf(8 * new_head_bytes, false);
         errdefer rt.freeBuf(&new_k);
@@ -328,18 +399,16 @@ const NativeVisitState = struct {
 
         if (keep > 0 and self.cache_cap > 0) {
             const old_head_bytes: usize = @as(usize, @intCast(self.cache_cap)) * row_bytes;
-            const src_off: usize = @as(usize, @intCast(keep_from - self.cache_start)) * row_bytes;
             const copy_bytes: usize = @as(usize, @intCast(keep)) * row_bytes;
-            copyStrided8Heads(@ptrCast(new_k.ptr().?), new_head_bytes, @ptrCast(self.k_cache.constPtr().?), old_head_bytes, src_off, copy_bytes);
-            copyStrided8Heads(@ptrCast(new_v.ptr().?), new_head_bytes, @ptrCast(self.v_cache.constPtr().?), old_head_bytes, src_off, copy_bytes);
+            copyStrided8Heads(@ptrCast(new_k.ptr().?), new_head_bytes, @ptrCast(self.k_cache.constPtr().?), old_head_bytes, 0, copy_bytes);
+            copyStrided8Heads(@ptrCast(new_v.ptr().?), new_head_bytes, @ptrCast(self.v_cache.constPtr().?), old_head_bytes, 0, copy_bytes);
             if (self.is_affine8) {
                 const old_sb_head: usize = @as(usize, @intCast(self.cache_cap)) * sb_row_bytes;
-                const sb_src_off: usize = @as(usize, @intCast(keep_from - self.cache_start)) * sb_row_bytes;
                 const sb_copy: usize = @as(usize, @intCast(keep)) * sb_row_bytes;
-                copyStrided8Heads(@ptrCast(new_ks.ptr().?), new_sb_head, @ptrCast(self.k_scales.constPtr().?), old_sb_head, sb_src_off, sb_copy);
-                copyStrided8Heads(@ptrCast(new_kb.ptr().?), new_sb_head, @ptrCast(self.k_biases.constPtr().?), old_sb_head, sb_src_off, sb_copy);
-                copyStrided8Heads(@ptrCast(new_vs.ptr().?), new_sb_head, @ptrCast(self.v_scales.constPtr().?), old_sb_head, sb_src_off, sb_copy);
-                copyStrided8Heads(@ptrCast(new_vb.ptr().?), new_sb_head, @ptrCast(self.v_biases.constPtr().?), old_sb_head, sb_src_off, sb_copy);
+                copyStrided8Heads(@ptrCast(new_ks.ptr().?), new_sb_head, @ptrCast(self.k_scales.constPtr().?), old_sb_head, 0, sb_copy);
+                copyStrided8Heads(@ptrCast(new_kb.ptr().?), new_sb_head, @ptrCast(self.k_biases.constPtr().?), old_sb_head, 0, sb_copy);
+                copyStrided8Heads(@ptrCast(new_vs.ptr().?), new_sb_head, @ptrCast(self.v_scales.constPtr().?), old_sb_head, 0, sb_copy);
+                copyStrided8Heads(@ptrCast(new_vb.ptr().?), new_sb_head, @ptrCast(self.v_biases.constPtr().?), old_sb_head, 0, sb_copy);
             }
         }
         rt.freeBuf(&self.k_cache);
@@ -355,7 +424,7 @@ const NativeVisitState = struct {
         self.v_scales = new_vs;
         self.v_biases = new_vb;
         self.cache_cap = new_cap;
-        self.cache_start = keep_from;
+        self.cache_start = 0;
         self.cache_len = keep;
     }
 
@@ -931,11 +1000,6 @@ pub const Inkling2NativeRunner = struct {
             self.prefix_slots.evictAll(self.allocator);
         }
         self.use_q8 = want_q8;
-        _ = ink2_nv.inkling2_native_configure_kv_quant(
-            self.eng,
-            if (want_q8) 8 else 16,
-            131072,
-        );
         for (&self.visits, 0..) |*v, vi| {
             v.setAffine8(&self.rt, want_q8) catch |err| {
                 std.log.warn("inkling2_native: setAffine8(visit={d}, q8={}) failed: {}", .{ vi, want_q8, err });
@@ -987,39 +1051,48 @@ pub const Inkling2NativeRunner = struct {
         for (0..MAX_VISITS) |vi| {
             const v = &self.visits[vi];
             const dst = &entry.visits[vi];
-            // Compact local sliding visits to their active window so long prompts
-            // stay well inside the host PrefixCache byte budget.
-            const keep_len: i32 = if (v.window > 0 and v.cache_len > v.window) v.window else v.cache_len;
-            const drop_rows: i32 = v.cache_len - keep_len;
-            dst.cache_start = v.cache_start + drop_rows;
-            dst.cache_len = keep_len;
-            dst.cache_offset = v.cache_offset;
-            dst.is_affine8 = v.is_affine8;
-
-            const len_u: usize = @intCast(@max(keep_len, 0));
-            const drop_u: usize = @intCast(@max(drop_rows, 0));
+            const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
             const cap_u: usize = @intCast(@max(v.cache_cap, 0));
-            if (len_u > 0 and drop_u + len_u <= cap_u) {
-                const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
-                const head_used = len_u * row_bytes;
-                const head_drop = drop_u * row_bytes;
-                const head_cap = cap_u * row_bytes;
-                dst.k_cache = try self.allocator.alloc(u8, 8 * head_used);
-                dst.v_cache = try self.allocator.alloc(u8, 8 * head_used);
-                copyStrided8Heads(dst.k_cache.ptr, head_used, @ptrCast(v.k_cache.constPtr().?), head_cap, head_drop, head_used);
-                copyStrided8Heads(dst.v_cache.ptr, head_used, @ptrCast(v.v_cache.constPtr().?), head_cap, head_drop, head_used);
-                if (v.is_affine8) {
-                    const sb_head_used = len_u * 4;
-                    const sb_head_drop = drop_u * 4;
-                    const sb_head_cap = cap_u * 4;
-                    dst.k_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
-                    dst.k_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
-                    dst.v_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
-                    dst.v_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
-                    copyStrided8Heads(dst.k_scales.ptr, sb_head_used, @ptrCast(v.k_scales.constPtr().?), sb_head_cap, sb_head_drop, sb_head_used);
-                    copyStrided8Heads(dst.k_biases.ptr, sb_head_used, @ptrCast(v.k_biases.constPtr().?), sb_head_cap, sb_head_drop, sb_head_used);
-                    copyStrided8Heads(dst.v_scales.ptr, sb_head_used, @ptrCast(v.v_scales.constPtr().?), sb_head_cap, sb_head_drop, sb_head_used);
-                    copyStrided8Heads(dst.v_biases.ptr, sb_head_used, @ptrCast(v.v_biases.constPtr().?), sb_head_cap, sb_head_drop, sb_head_used);
+            if (v.window > 0) {
+                const keep_len: i32 = @min(v.cache_offset, v.window);
+                const keep_from: i32 = v.cache_offset - keep_len;
+                dst.cache_start = keep_from;
+                dst.cache_len = keep_len;
+                dst.cache_offset = v.cache_offset;
+                dst.is_affine8 = false;
+                const len_u: usize = @intCast(@max(keep_len, 0));
+                if (len_u > 0 and cap_u > 0) {
+                    const head_used = len_u * row_bytes;
+                    dst.k_cache = try self.allocator.alloc(u8, 8 * head_used);
+                    dst.v_cache = try self.allocator.alloc(u8, 8 * head_used);
+                    copyRingToLinear8Heads(dst.k_cache.ptr, @ptrCast(v.k_cache.constPtr().?), cap_u, @intCast(keep_from), len_u, row_bytes);
+                    copyRingToLinear8Heads(dst.v_cache.ptr, @ptrCast(v.v_cache.constPtr().?), cap_u, @intCast(keep_from), len_u, row_bytes);
+                }
+            } else {
+                dst.cache_start = 0;
+                dst.cache_len = v.cache_len;
+                dst.cache_offset = v.cache_offset;
+                dst.is_affine8 = v.is_affine8;
+                const len_u: usize = @intCast(@max(v.cache_len, 0));
+                if (len_u > 0 and len_u <= cap_u) {
+                    const head_used = len_u * row_bytes;
+                    const head_cap = cap_u * row_bytes;
+                    dst.k_cache = try self.allocator.alloc(u8, 8 * head_used);
+                    dst.v_cache = try self.allocator.alloc(u8, 8 * head_used);
+                    copyStrided8Heads(dst.k_cache.ptr, head_used, @ptrCast(v.k_cache.constPtr().?), head_cap, 0, head_used);
+                    copyStrided8Heads(dst.v_cache.ptr, head_used, @ptrCast(v.v_cache.constPtr().?), head_cap, 0, head_used);
+                    if (v.is_affine8) {
+                        const sb_head_used = len_u * 4;
+                        const sb_head_cap = cap_u * 4;
+                        dst.k_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
+                        dst.k_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
+                        dst.v_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
+                        dst.v_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
+                        copyStrided8Heads(dst.k_scales.ptr, sb_head_used, @ptrCast(v.k_scales.constPtr().?), sb_head_cap, 0, sb_head_used);
+                        copyStrided8Heads(dst.k_biases.ptr, sb_head_used, @ptrCast(v.k_biases.constPtr().?), sb_head_cap, 0, sb_head_used);
+                        copyStrided8Heads(dst.v_scales.ptr, sb_head_used, @ptrCast(v.v_scales.constPtr().?), sb_head_cap, 0, sb_head_used);
+                        copyStrided8Heads(dst.v_biases.ptr, sb_head_used, @ptrCast(v.v_biases.constPtr().?), sb_head_cap, 0, sb_head_used);
+                    }
                 }
             }
         }
@@ -1065,24 +1138,34 @@ pub const Inkling2NativeRunner = struct {
             try v.ensureCap(&self.rt, src.cache_len);
             const len_u: usize = @intCast(@max(src.cache_len, 0));
             const cap_u: usize = @intCast(@max(v.cache_cap, 0));
-            if (len_u > 0) {
-                const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
-                const head_used = len_u * row_bytes;
-                const head_cap = cap_u * row_bytes;
-                copyStrided8Heads(@ptrCast(v.k_cache.ptr().?), head_cap, src.k_cache.ptr, head_used, 0, head_used);
-                copyStrided8Heads(@ptrCast(v.v_cache.ptr().?), head_cap, src.v_cache.ptr, head_used, 0, head_used);
-                if (v.is_affine8) {
-                    const sb_head_used = len_u * 4;
-                    const sb_head_cap = cap_u * 4;
-                    copyStrided8Heads(@ptrCast(v.k_scales.ptr().?), sb_head_cap, src.k_scales.ptr, sb_head_used, 0, sb_head_used);
-                    copyStrided8Heads(@ptrCast(v.k_biases.ptr().?), sb_head_cap, src.k_biases.ptr, sb_head_used, 0, sb_head_used);
-                    copyStrided8Heads(@ptrCast(v.v_scales.ptr().?), sb_head_cap, src.v_scales.ptr, sb_head_used, 0, sb_head_used);
-                    copyStrided8Heads(@ptrCast(v.v_biases.ptr().?), sb_head_cap, src.v_biases.ptr, sb_head_used, 0, sb_head_used);
+            const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
+            if (v.window > 0) {
+                if (len_u > 0) {
+                    copyLinearToRing8Heads(@ptrCast(v.k_cache.ptr().?), cap_u, src.k_cache.ptr, @intCast(@max(src.cache_start, 0)), len_u, row_bytes);
+                    copyLinearToRing8Heads(@ptrCast(v.v_cache.ptr().?), cap_u, src.v_cache.ptr, @intCast(@max(src.cache_start, 0)), len_u, row_bytes);
                 }
+                v.cache_start = 0;
+                v.cache_len = src.cache_offset;
+                v.cache_offset = src.cache_offset;
+            } else {
+                if (len_u > 0) {
+                    const head_used = len_u * row_bytes;
+                    const head_cap = cap_u * row_bytes;
+                    copyStrided8Heads(@ptrCast(v.k_cache.ptr().?), head_cap, src.k_cache.ptr, head_used, 0, head_used);
+                    copyStrided8Heads(@ptrCast(v.v_cache.ptr().?), head_cap, src.v_cache.ptr, head_used, 0, head_used);
+                    if (v.is_affine8) {
+                        const sb_head_used = len_u * 4;
+                        const sb_head_cap = cap_u * 4;
+                        copyStrided8Heads(@ptrCast(v.k_scales.ptr().?), sb_head_cap, src.k_scales.ptr, sb_head_used, 0, sb_head_used);
+                        copyStrided8Heads(@ptrCast(v.k_biases.ptr().?), sb_head_cap, src.k_biases.ptr, sb_head_used, 0, sb_head_used);
+                        copyStrided8Heads(@ptrCast(v.v_scales.ptr().?), sb_head_cap, src.v_scales.ptr, sb_head_used, 0, sb_head_used);
+                        copyStrided8Heads(@ptrCast(v.v_biases.ptr().?), sb_head_cap, src.v_biases.ptr, sb_head_used, 0, sb_head_used);
+                    }
+                }
+                v.cache_start = src.cache_start;
+                v.cache_len = src.cache_len;
+                v.cache_offset = src.cache_offset;
             }
-            v.cache_start = src.cache_start;
-            v.cache_len = src.cache_len;
-            v.cache_offset = src.cache_offset;
             v.state_epoch +%= 1;
         }
         if (self.df2) |df2| {
@@ -1369,7 +1452,7 @@ pub const Inkling2NativeRunner = struct {
         const use_reject: bool = (sample_params != null and self.flags.allow_reject_sample);
         var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
         var has_reject_rows = false;
-        const cur_pos: i32 = self.visits[0].cache_len;
+        const cur_pos: i32 = self.visits[0].cache_offset;
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
         // Inkling-2-Mini runs 52 loop visits, so L=16 costs ~85 ms vs L=8 ~50 ms (~1.7x).
@@ -1587,7 +1670,7 @@ pub const Inkling2NativeRunner = struct {
 
     fn ensureVisitsCapSynced(self: *Inkling2NativeRunner, visits: *[MAX_VISITS]NativeVisitState, add_tokens: i32) !void {
         for (visits) |*v| {
-            if (v.cache_len + add_tokens + 1 > v.cache_cap) {
+            if (v.needsGrow(add_tokens)) {
                 ink2_nv.inkling2_native_sync(self.eng);
                 break;
             }
@@ -1849,7 +1932,7 @@ pub const Inkling2NativeRunner = struct {
             total_L += sL;
             const vs_arr = try self.slotVisits(active_slots[i]);
             for (vs_arr) |*v| {
-                if (v.cache_len + @as(i32, @intCast(sL)) + 1 > v.cache_cap) {
+                if (v.needsGrow(@intCast(sL))) {
                     need_sync = true;
                     break;
                 }
@@ -2061,4 +2144,59 @@ fn loadMsgGates(
         .num_streams = @intCast(gates.len),
         .rank = rank,
     };
+}
+
+test "Inkling2 local ring snapshot round-trip across wraparound" {
+    const alloc = std.testing.allocator;
+    const cap: usize = 16;
+    const window: usize = 10;
+    const row_bytes: usize = 4;
+    const ring = try alloc.alloc(u8, 8 * cap * row_bytes);
+    defer alloc.free(ring);
+    @memset(ring, 0);
+
+    // Simulate writing 25 tokens (wrapping 16-slot ring past 1.5x).
+    for (0..25) |pos| {
+        const slot = pos % cap;
+        for (0..8) |h| {
+            const base = (h * cap + slot) * row_bytes;
+            ring[base + 0] = @intCast(h);
+            ring[base + 1] = @intCast(pos);
+            ring[base + 2] = @intCast((pos * 7 + h) & 0xff);
+            ring[base + 3] = 0xa5;
+        }
+    }
+
+    const keep_from: usize = 25 - window;
+    const linear = try alloc.alloc(u8, 8 * window * row_bytes);
+    defer alloc.free(linear);
+    copyRingToLinear8Heads(linear.ptr, ring.ptr, cap, keep_from, window, row_bytes);
+
+    // Linear snapshot must match absolute positions [15..25) in exact chronological order.
+    for (0..window) |i| {
+        const pos = keep_from + i;
+        for (0..8) |h| {
+            const base = (h * window + i) * row_bytes;
+            try std.testing.expectEqual(@as(u8, @intCast(h)), linear[base + 0]);
+            try std.testing.expectEqual(@as(u8, @intCast(pos)), linear[base + 1]);
+            try std.testing.expectEqual(@as(u8, @intCast((pos * 7 + h) & 0xff)), linear[base + 2]);
+            try std.testing.expectEqual(@as(u8, 0xa5), linear[base + 3]);
+        }
+    }
+
+    // Restore back into a fresh ring and verify every active window position sits at pos % cap.
+    const restored = try alloc.alloc(u8, 8 * cap * row_bytes);
+    defer alloc.free(restored);
+    @memset(restored, 0);
+    copyLinearToRing8Heads(restored.ptr, cap, linear.ptr, keep_from, window, row_bytes);
+    for (keep_from..25) |pos| {
+        const slot = pos % cap;
+        for (0..8) |h| {
+            const base = (h * cap + slot) * row_bytes;
+            try std.testing.expectEqual(@as(u8, @intCast(h)), restored[base + 0]);
+            try std.testing.expectEqual(@as(u8, @intCast(pos)), restored[base + 1]);
+            try std.testing.expectEqual(@as(u8, @intCast((pos * 7 + h) & 0xff)), restored[base + 2]);
+            try std.testing.expectEqual(@as(u8, 0xa5), restored[base + 3]);
+        }
+    }
 }

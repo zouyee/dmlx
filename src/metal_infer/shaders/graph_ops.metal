@@ -77,9 +77,57 @@ kernel void graph_rmsnorm_bf16(
 
 struct GraphRopeKvParams {
     uint S, pos_start, n_heads, n_kv_heads, head_dim, rope_dim, kv_cap;
-    uint has_q_norm, has_k_norm, unit_offset, k_eq_v, _pad;
+    uint has_q_norm, has_k_norm, unit_offset, k_eq_v, kv_format, is_sliding, _pad0;
     float eps, rope_theta;
 };
+
+// Writes one FP32 vector from `vec[0..hd]` into `metal_kv_cache.KvLayer` binary layout
+// (`kv_format`: 0=BF16, 1=Q4_GS32, 2=Q8_GS32). TG size must be 256 (8 simdgroups).
+static inline void graph_write_kv_slot(
+    const threadgroup float* vec,
+    device uchar* data_raw,
+    device bfloat2* meta_raw,
+    uint h,
+    uint slot,
+    uint kv_cap,
+    uint hd,
+    uint kv_format,
+    uint tid
+) {
+    const ulong sidx = (ulong)h * (ulong)kv_cap + (ulong)slot;
+    if (kv_format == 0u) {
+        device bfloat16_t* dst = reinterpret_cast<device bfloat16_t*>(data_raw) + sidx * (ulong)hd;
+        for (uint d = tid; d < hd; d += 256u) dst[d] = bfloat16_t(vec[d]);
+        return;
+    }
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint n_groups = hd >> 5u;
+    const float qmax = (kv_format == 1u) ? 15.0f : 255.0f;
+    const int qmax_i = (kv_format == 1u) ? 15 : 255;
+    const ulong sb_base = sidx * (ulong)n_groups;
+    for (uint g = sg; g < n_groups; g += 8u) {
+        const uint d = (g << 5u) + lane;
+        const float val = vec[d];
+        const float vmin = simd_min(val);
+        const float vmax = simd_max(val);
+        const float scale = (vmax > vmin) ? ((vmax - vmin) / qmax) : 0.0f;
+        const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+        if (lane == 0u) meta_raw[sb_base + g] = bfloat2(bfloat(scale), bfloat(vmin));
+        const uint q = uint(clamp(int(rint((val - vmin) * inv)), 0, qmax_i));
+        if (kv_format == 2u) {
+            data_raw[sidx * (ulong)hd + d] = uchar(q);
+        } else {
+            uint w = q << ((lane & 7u) << 2u);
+            w |= simd_shuffle_xor(w, 1u);
+            w |= simd_shuffle_xor(w, 2u);
+            w |= simd_shuffle_xor(w, 4u);
+            if ((lane & 7u) == 0u) {
+                reinterpret_cast<device uint*>(data_raw)[sb_base * 4ul + (ulong)g * 4ul + (lane >> 3u)] = w;
+            }
+        }
+    }
+}
 
 // Grid: (n_heads + n_kv_heads, S, 1), TG: (256, 1, 1).
 kernel void graph_qk_norm_rope_kv_write_bf16(
@@ -88,9 +136,11 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     const device bfloat16_t* v_buf   [[buffer(2)]],
     const device float* q_norm_w     [[buffer(3)]],
     const device float* k_norm_w     [[buffer(4)]],
-    device bfloat16_t* k_slab        [[buffer(5)]],
-    device bfloat16_t* v_slab        [[buffer(6)]],
-    constant GraphRopeKvParams& p    [[buffer(7)]],
+    device uchar* k_data             [[buffer(5)]],
+    device bfloat2* k_meta           [[buffer(6)]],
+    device uchar* v_data             [[buffer(7)]],
+    device bfloat2* v_meta           [[buffer(8)]],
+    constant GraphRopeKvParams& p    [[buffer(9)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
@@ -101,6 +151,7 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     if (!is_q && h >= p.n_kv_heads) return;
 
     const uint hd = p.head_dim, pos = p.pos_start + s;
+    const uint slot = (p.is_sliding != 0u) ? (pos % p.kv_cap) : pos;
     const float w_bias = (p.unit_offset != 0u) ? 1.0f : 0.0f;
     threadgroup float tg_vec[512], tg_ss[8];
 
@@ -109,14 +160,9 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     for (uint d = tid; d < hd; d += 256u) tg_vec[d] = float(vec_ptr[d]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (!is_q) {
-        const ulong kv_slot = ((ulong)h * p.kv_cap + pos) * hd;
-        if (p.k_eq_v != 0u) {
-            for (uint d = tid; d < hd; d += 256u) v_slab[kv_slot + d] = bfloat16_t(tg_vec[d]);
-        } else {
-            const device bfloat16_t* vp = v_buf + base_off;
-            for (uint d = tid; d < hd; d += 256u) v_slab[kv_slot + d] = vp[d];
-        }
+    if (!is_q && p.k_eq_v != 0u) {
+        graph_write_kv_slot(tg_vec, v_data, v_meta, h, slot, p.kv_cap, hd, p.kv_format, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u)) {
@@ -145,20 +191,32 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     if (is_q) {
         for (uint d = tid; d < hd; d += 256u) vec_ptr[d] = bfloat16_t(tg_vec[d]);
     } else {
-        const ulong kv_slot = ((ulong)h * p.kv_cap + pos) * hd;
-        for (uint d = tid; d < hd; d += 256u) k_slab[kv_slot + d] = bfloat16_t(tg_vec[d]);
+        graph_write_kv_slot(tg_vec, k_data, k_meta, h, slot, p.kv_cap, hd, p.kv_format, tid);
+        if (p.k_eq_v == 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const device bfloat16_t* vp = v_buf + base_off;
+            for (uint d = tid; d < hd; d += 256u) tg_vec[d] = float(vp[d]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            graph_write_kv_slot(tg_vec, v_data, v_meta, h, slot, p.kv_cap, hd, p.kv_format, tid);
+        }
     }
 }
 
-struct GraphAttnParams { uint S, old_kv_len, kv_cap, n_heads, n_kv_heads, head_dim, sliding_window; float scale; };
+struct GraphAttnParams {
+    uint S, old_kv_len, kv_cap, n_heads, n_kv_heads, head_dim, sliding_window, kv_format, is_sliding, _pad0;
+    float scale;
+};
 
-// General exact causal GQA attention for arbitrary head_dim <= 512 (1 simdgroup/head, zero barriers).
+// General exact causal GQA attention for arbitrary head_dim <= 512 supporting
+// `metal_kv_cache.KvLayer` formats (0=BF16, 1=Q4_GS32, 2=Q8_GS32) and ring sliding window.
 kernel void graph_gqa_causal_attn_bf16(
     const device bfloat16_t* q_buf  [[buffer(0)]],
-    const device bfloat16_t* k_slab [[buffer(1)]],
-    const device bfloat16_t* v_slab [[buffer(2)]],
-    device bfloat16_t* out_buf      [[buffer(3)]],
-    constant GraphAttnParams& p     [[buffer(4)]],
+    const device uchar* k_data      [[buffer(1)]],
+    const device bfloat2* k_meta    [[buffer(2)]],
+    const device uchar* v_data      [[buffer(3)]],
+    const device bfloat2* v_meta    [[buffer(4)]],
+    device bfloat16_t* out_buf      [[buffer(5)]],
+    constant GraphAttnParams& p     [[buffer(6)]],
     uint2 tgid                      [[threadgroup_position_in_grid]],
     uint lane                       [[thread_index_in_simdgroup]]
 ) {
@@ -169,8 +227,14 @@ kernel void graph_gqa_causal_attn_bf16(
     const uint kv_end = p.old_kv_len + s + 1u;
     const uint kv_start = (p.sliding_window > 0u && kv_end > p.sliding_window) ? (kv_end - p.sliding_window) : 0u;
     const device bfloat16_t* q_row = q_buf + ((ulong)s * p.n_heads + h) * hd;
-    const device bfloat16_t* kh_base = k_slab + (ulong)kv_h * p.kv_cap * hd;
-    const device bfloat16_t* vh_base = v_slab + (ulong)kv_h * p.kv_cap * hd;
+    const ulong head_slot_base = (ulong)kv_h * (ulong)p.kv_cap;
+    const device bfloat16_t* k_bf16 = reinterpret_cast<const device bfloat16_t*>(k_data);
+    const device bfloat16_t* v_bf16 = reinterpret_cast<const device bfloat16_t*>(v_data);
+    const device uint* k_q4 = reinterpret_cast<const device uint*>(k_data);
+    const device uint* v_q4 = reinterpret_cast<const device uint*>(v_data);
+    const uint n_groups = hd >> 5u;
+    const uint word_idx = lane >> 3u;
+    const uint nib_shift = (lane & 7u) << 2u;
     const float sc_log2 = p.scale * M_LOG2E_F;
 
     float q_reg[16], o_reg[16];
@@ -182,12 +246,26 @@ kernel void graph_gqa_causal_attn_bf16(
     }
     float m_i = -INFINITY, l_i = 0.0f;
     for (uint t = kv_start; t < kv_end; ++t) {
-        const device bfloat16_t* kt = kh_base + (ulong)t * hd;
-        const device bfloat16_t* vt = vh_base + (ulong)t * hd;
+        const uint slot = (p.is_sliding != 0u) ? (t % p.kv_cap) : t;
+        const ulong sidx = head_slot_base + (ulong)slot;
+        const ulong sb_off = sidx * (ulong)n_groups;
         float dot_p = 0.0f;
         for (uint r = 0u; r < n_iter; ++r) {
             const uint d = (r << 5u) + lane;
-            if (d < hd) dot_p += q_reg[r] * float(kt[d]);
+            if (d < hd) {
+                float kf;
+                if (p.kv_format == 0u) {
+                    kf = float(k_bf16[sidx * (ulong)hd + d]);
+                } else if (p.kv_format == 1u) {
+                    const bfloat2 ksb = k_meta[sb_off + r];
+                    const uint kw = k_q4[sb_off * 4ul + (ulong)r * 4ul + word_idx];
+                    kf = float((kw >> nib_shift) & 0xFu) * float(ksb.x) + float(ksb.y);
+                } else {
+                    const bfloat2 ksb = k_meta[sb_off + r];
+                    kf = float(k_data[sidx * (ulong)hd + d]) * float(ksb.x) + float(ksb.y);
+                }
+                dot_p += q_reg[r] * kf;
+            }
         }
         const float score = simd_sum(dot_p);
         const float m_new = max(m_i, score);
@@ -197,7 +275,20 @@ kernel void graph_gqa_causal_attn_bf16(
         m_i = m_new;
         for (uint r = 0u; r < n_iter; ++r) {
             const uint d = (r << 5u) + lane;
-            if (d < hd) o_reg[r] = o_reg[r] * alpha + prob * float(vt[d]);
+            if (d < hd) {
+                float vf;
+                if (p.kv_format == 0u) {
+                    vf = float(v_bf16[sidx * (ulong)hd + d]);
+                } else if (p.kv_format == 1u) {
+                    const bfloat2 vsb = v_meta[sb_off + r];
+                    const uint vw = v_q4[sb_off * 4ul + (ulong)r * 4ul + word_idx];
+                    vf = float((vw >> nib_shift) & 0xFu) * float(vsb.x) + float(vsb.y);
+                } else {
+                    const bfloat2 vsb = v_meta[sb_off + r];
+                    vf = float(v_data[sidx * (ulong)hd + d]) * float(vsb.x) + float(vsb.y);
+                }
+                o_reg[r] = o_reg[r] * alpha + prob * vf;
+            }
         }
     }
     const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;

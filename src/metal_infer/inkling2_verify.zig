@@ -5,15 +5,13 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 //! Pure-Zig native single-command-buffer Metal verify & prefill engine for
-//! Inkling-2-Mini-4bit over `metal_shim`, `verify_common`, `metal_kv_cache`,
-//! `metal_prefill_gemm`, `metal_lmhead`, `qwen4_ane`, and
-//! `shaders/inkling2_verify.metal`. Replaces `inkling2_verify.{h,m}`.
+//! Inkling-2-Mini-4bit over `metal_shim`, `verify_common`, `metal_prefill_gemm`,
+//! `metal_lmhead`, `qwen4_ane`, and `shaders/inkling2_verify.metal`.
 
 const std = @import("std");
 const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
 const vc = @import("verify_common.zig");
-const kv_mod = @import("metal_kv_cache.zig");
 const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
@@ -434,10 +432,8 @@ const Ink2EngineImpl = struct {
     p_pf_commit_kv: ?*anyopaque = null,
     p_pf_rel_block_sdpa_affine8_g64: ?*anyopaque = null,
     p_pf_commit_kv_affine8_g64: ?*anyopaque = null,
-    p_rel_tree_sdpa_q8: ?*anyopaque = null,
     p_rel_tree_sdpa_affine8_g64: ?*anyopaque = null,
     p_rel_tree_sdpa_affine8_g64_coop_split: ?*anyopaque = null,
-    kv_q8: [MAX_BATCH_SLOTS]kv_mod.KvHadamardBank = .{kv_mod.KvHadamardBank{}} ** MAX_BATCH_SLOTS,
 
     // Dims & hyperparams
     num_physical_layers: i32 = 0,
@@ -687,7 +683,6 @@ const Ink2EngineImpl = struct {
             lmhead_mod.dmlx_lmhead_destroy(l);
             self.lmhead = null;
         }
-        for (&self.kv_q8) |*b| b.deinitWithResidency(self.residency_set);
         vc.destroyResidency(self.queue, &self.residency_set);
 
         for (&self.k_wrap) |*row| for (row) |*c| c.deinit();
@@ -1415,29 +1410,18 @@ fn encodeVisit(
             }
         }
 
-        const use_q8 = eng.kv_q8[slot].shouldUse(vs.cache_offset, 0) and
-            vs.cache_start == 0 and ck.buf != null and cv.buf != null;
-        if (use_q8) {
-            if (eng.kv_q8[slot].syncLayer(enc, ec, log_u, ck, cv, pk, pv, vs.k_slab_ptr, vs.prefix_k_ptr, @intCast(vs.cache_cap), prefix_len, prefix_cap, vs.cache_offset, vs.state_epoch, false)) {
-                mtl.dmlx_mtl_enc_barrier(enc);
-            }
-            const q8l = &eng.kv_q8[slot].layers[log_u];
-            const q8_prm = [15]u32{ @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), @intCast(eng.d_rel), @intCast(eng.rel_extent), sLu, @intCast(eng.kv_q8[slot].kv_cap), @intCast(vs.cache_start), @intCast(vs.cache_offset), window, @intCast(qrg_rows), @intCast(lb.in_q + lb.in_r), @intCast(lb.in_q + lb.in_r + lb.in_gate), vc.f32Bits(scale), if (local) 1 else 0 };
-            vc.CmdEncoder.init(enc, ec).runTg(eng.p_rel_tree_sdpa_q8, .{ vc.bo(eng.buf_qt, qt_off), vc.bo(eng.buf_rel, rel_off), q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, vc.bo(tp.tk, tk_off), vc.bo(tp.tv, tk_off), lb.rel_logits_proj_bf16, vc.bo(eng.buf_qrg, qrg_off), tprm_buf, vc.bo(eng.buf_attn_gated_h, gated_off), q8_prm }, .{ @intCast(eng.nh), sLu, 1 }, .{ 128, 1, 1 });
-            continue;
-        }
-
         const prm = [17]u32{ @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), @intCast(eng.d_rel), @intCast(eng.rel_extent), sLu, @intCast(vs.cache_cap), @intCast(vs.cache_start), @intCast(vs.cache_offset), window, @intCast(qrg_rows), @intCast(lb.in_q + lb.in_r), @intCast(lb.in_q + lb.in_r + lb.in_gate), vc.f32Bits(scale), if (local) 1 else 0, prefix_len, prefix_cap };
         const ck_arg = vc.bo(ck.buf orelse tp.tk, if (ck.buf != null) ck.offset else tk_off);
         const cv_arg = vc.bo(cv.buf orelse tp.tv, if (cv.buf != null) cv.offset else tk_off);
         const pk_arg = vc.bo(pk.buf orelse tp.tk, if (pk.buf != null) pk.offset else tk_off);
         const pv_arg = vc.bo(pv.buf orelse tp.tv, if (pv.buf != null) pv.offset else tk_off);
-        const use_coop_split = (sL > 1 and sL <= 8 and vs.cache_offset >= 512 and eng.nh == eng.nkv * 3);
+        const eff_ctx: i32 = if (local) @min(vs.cache_offset, eng.sliding_window) else vs.cache_offset;
+        const use_coop_split = (sL > 1 and sL <= 8 and eff_ctx >= 512 and eng.nh == eng.nkv * 3);
         const use_coop_mma = (use_coop_split and eng.hd == 128 and eng.p_rel_tree_sdpa_gqa3_coop_split_mma != null);
-        const use_split = (!use_coop_split and vs.cache_offset >= 3072 and eng.nh == eng.nkv * 3);
+        const use_split = (!use_coop_split and eff_ctx >= 3072 and eng.nh == eng.nkv * 3);
         const ce = vc.CmdEncoder.init(enc, ec);
         if (use_coop_split or use_split) {
-            const n_splits: u32 = if (use_coop_split and vs.cache_offset >= 3072) 16 else 8;
+            const n_splits: u32 = if (use_coop_split and eff_ctx >= 3072) 16 else 8;
             var sprm: [18]u32 = undefined;
             @memcpy(sprm[0..15], prm[0..15]);
             sprm[15] = n_splits;
@@ -1652,11 +1636,12 @@ fn encodeInk2CommitVisitsBatch(
     }
 
     var dispatches: [64]shim.Dispatch = undefined;
-    var prm_buf: [64][5]u32 = undefined;
+    var prm_buf: [64][6]u32 = undefined;
     var n_disp: usize = 0;
 
     for (0..nv) |v| {
         const tp = &eng.tape[v];
+        const is_ring: u32 = if (eng.layers[@intCast(ink2VisitPhysical(eng, @intCast(v)))].is_local != 0) 1 else 0;
         for (0..n_slots) |slot| {
             const vs = &slot_visits[slot][v];
             const pbuf = eng.buf_path[slot];
@@ -1682,7 +1667,7 @@ fn encodeInk2CommitVisitsBatch(
                             shim.dispatchBatch(enc, dispatches[0..n_disp]);
                             n_disp = 0;
                         }
-                        prm_buf[n_disp] = .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), @intCast(tail_len), plen };
+                        prm_buf[n_disp] = .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), @intCast(tail_len), plen, 0 };
                         var d = shim.Dispatch{
                             .pso = if (gpu_driven) eng.p_commit_kv_affine8_g64_gpu else eng.p_commit_kv_affine8_g64,
                             .grid = .{ 2, @intCast(eng.nkv), 1 },
@@ -1707,7 +1692,11 @@ fn encodeInk2CommitVisitsBatch(
                         shim.dispatchBatch(enc, dispatches[0..n_disp]);
                         n_disp = 0;
                     }
-                    prm_buf[n_disp] = .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), @intCast(tail_len), plen };
+                    const old_pos: u32 = if (is_ring != 0) @intCast(vs.cache_offset) else @intCast(tail_len);
+                    prm_buf[n_disp] = if (gpu_driven)
+                        .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), old_pos, is_ring, 0 }
+                    else
+                        .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), old_pos, plen, is_ring };
                     var d = shim.Dispatch{
                         .pso = if (gpu_driven) eng.p_commit_kv_gpu else eng.p_commit_kv,
                         .grid = .{ @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), 1 },
@@ -1718,7 +1707,7 @@ fn encodeInk2CommitVisitsBatch(
                     d.setBuf(2, tp.tk, tk_off);
                     d.setBuf(3, tp.tv, tk_off);
                     d.setBuf(4, pbuf, 0);
-                    d.setBytesSlice(5, &prm_buf[n_disp], (if (gpu_driven) @as(usize, 4) else 5) * @sizeOf(u32));
+                    d.setBytesSlice(5, &prm_buf[n_disp], (if (gpu_driven) @as(usize, 5) else 6) * @sizeOf(u32));
                     if (gpu_driven) d.setBuf(6, eng.buf_acc_meta, 0);
                     dispatches[n_disp] = d;
                     n_disp += 1;
@@ -1852,22 +1841,6 @@ fn verifyTreeBatchImpl(
 
     const t0 = vc.nowMs();
     var prof = Ink2Prof{ .enabled = std.c.getenv("DMLX_INK2_PROFILE") != null };
-
-    var need_q8_sync = false;
-    for (0..n_slots) |s| {
-        if (eng.kv_q8[s].enabled and slot_visits[s][0].cache_offset > eng.kv_q8[s].kv_cap) {
-            need_q8_sync = true;
-            break;
-        }
-    }
-    if (need_q8_sync) {
-        inkling2_native_sync(eng_ptr);
-        for (0..n_slots) |s| {
-            if (eng.kv_q8[s].enabled and slot_visits[s][0].cache_offset > eng.kv_q8[s].kv_cap) {
-                _ = eng.kv_q8[s].ensureCapacity(eng.dev.?, slot_visits[s][0].cache_offset, eng.residency_set);
-            }
-        }
-    }
 
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -1;
     defer shim.release(&cb);
@@ -2118,7 +2091,6 @@ fn encodeVisitPf(
     did_prefetch_msg: ?*bool,
     n_blocks: *i32,
     S: i32,
-    q8_slot: ?usize,
     in: *const Ink2PrefillInputs,
     prof: *Ink2Prof,
 ) c_int {
@@ -2368,13 +2340,9 @@ fn encodeVisitPf(
         vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv_affine8_g64, .{ kv_ck, kv_ks, kv_kb, kv_cv, kv_vs, kv_vb, eng.pf_tk, eng.pf_tv, [4]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), @intCast(tail_len) } }, .{ 2, @intCast(eng.nkv), Su }, .{ 64, 1, 1 });
     } else if (kv_ck.buf != null and kv_cv.buf != null) {
         const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
-        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv, .{ kv_ck, kv_cv, eng.pf_tk, eng.pf_tv, [4]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), @intCast(tail_len) } }, .{ @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), Su }, .{ 128, 1, 1 });
-        if (q8_slot) |q8s| {
-            if (eng.kv_q8[q8s].enabled and vs.cache_start == 0 and vs.cache_len == vs.cache_offset and vs.cache_len + S <= eng.kv_q8[q8s].kv_cap) {
-                maybeBarrier(enc, prof);
-                _ = eng.kv_q8[q8s].syncLayer(enc, ec, log_u, kv_ck, kv_cv, kv_pk, kv_pv, vs.k_slab_ptr, vs.prefix_k_ptr, @intCast(vs.cache_cap), kv_prefix_len, kv_prefix_cap, vs.cache_len + S, vs.state_epoch, false);
-            }
-        }
+        const is_ring: u32 = if (local) 1 else 0;
+        const old_pos: u32 = if (local) @intCast(vs.cache_offset) else @intCast(tail_len);
+        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv, .{ kv_ck, kv_cv, eng.pf_tk, eng.pf_tv, [5]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), old_pos, is_ring } }, .{ @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), Su }, .{ 128, 1, 1 });
     }
     if (prefix_only_last) return 0;
 
@@ -2629,7 +2597,6 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_rel_tree_sdpa_gqa3_coop_split", .kernel = "ink2_rel_tree_sdpa_gqa3_coop_split", .required = false },
         .{ .field = "p_rel_tree_sdpa_gqa3_coop_split_mma", .kernel = "ink2_rel_tree_sdpa_gqa3_coop_split_mma", .required = false },
         .{ .field = "p_rel_tree_sdpa_combine", .kernel = "ink2_rel_tree_sdpa_combine" },
-        .{ .field = "p_rel_tree_sdpa_q8", .kernel = "ink2_rel_tree_sdpa_q8", .required = false },
         .{ .field = "p_rel_tree_sdpa_affine8_g64", .kernel = "ink2_rel_tree_sdpa_affine8_g64", .required = false },
         .{ .field = "p_rel_tree_sdpa_affine8_g64_coop_split", .kernel = "ink2_rel_tree_sdpa_affine8_g64_coop_split", .required = false },
         .{ .field = "p_moe_router_gemm", .kernel = "ink2_moe_router_gemm", .required = false },
@@ -2849,34 +2816,6 @@ pub export fn inkling2_native_sync(eng_ptr: ?*Ink2NativeEngine) callconv(.c) voi
     vc.drainQueue(eng.queue);
 }
 
-pub export fn inkling2_native_configure_kv_quant(eng_ptr: ?*Ink2NativeEngine, bits: i32, max_seq: i32) callconv(.c) c_int {
-    const eng = fromHandle(eng_ptr) orelse return -1;
-    inkling2_native_sync(eng_ptr);
-    if (bits == 8) {
-        if (eng.hd != 128 or eng.p_rel_tree_sdpa_q8 == null) return -1;
-        const max_cap: i32 = if (max_seq > 0) max_seq else 131072;
-        var all_ready = true;
-        for (0..MAX_BATCH_SLOTS) |s| {
-            if (!eng.kv_q8[s].enabled or eng.kv_q8[s].max_cap < max_cap) {
-                all_ready = false;
-                break;
-            }
-        }
-        if (all_ready) return 0;
-        for (0..MAX_BATCH_SLOTS) |s| eng.kv_q8[s].deinitWithResidency(eng.residency_set);
-        for (0..MAX_BATCH_SLOTS) |s| {
-            eng.kv_q8[s] = kv_mod.KvHadamardBank.init(eng.dev.?, eng.lib.?, null, null, eng.num_visits, eng.nkv, 128, max_cap, true, "inkling2") catch {
-                for (0..s + 1) |j| eng.kv_q8[j].deinitWithResidency(eng.residency_set);
-                return -1;
-            };
-            eng.kv_q8[s].addResidency(eng.residency_set);
-        }
-        return 0;
-    }
-    for (0..MAX_BATCH_SLOTS) |s| eng.kv_q8[s].deinitWithResidency(eng.residency_set);
-    return 0;
-}
-
 pub export fn inkling2_native_destroy(eng_ptr: ?*Ink2NativeEngine) callconv(.c) void {
     const eng = fromHandle(eng_ptr) orelse return;
     eng.deinit();
@@ -2992,26 +2931,11 @@ pub export fn inkling2_native_prefill_chunk(
     const out = out_opt orelse return -1;
     if (in.S <= 0 or in.S > @as(i32, PF_MAX_L)) return -1;
 
-    // Wait any prior async commit (including `kv_q8.compactLayer`) before
-    // `kv_q8.reset`/`ensureCapacity` copies or replaces slabs on the CPU.
     if (eng.pending_commit_cb) |pcb| {
         mtl.dmlx_mtl_cmdbuf_wait(pcb);
         shim.release(&eng.pending_commit_cb);
     }
 
-    const q8_slot: ?usize = if (eng.num_visits > 0 and in.visits[0].is_affine8 == 0)
-        kv_mod.pickHadamardPrefillSlot(&eng.kv_q8, in.visits[0].k_slab_ptr)
-    else
-        null;
-    if (q8_slot) |q8s| {
-        if (eng.kv_q8[q8s].enabled) {
-            if (in.visits[0].cache_offset == 0) eng.kv_q8[q8s].reset();
-            const needed_q8 = in.visits[0].cache_offset + in.S;
-            if (needed_q8 > eng.kv_q8[q8s].kv_cap) {
-                _ = eng.kv_q8[q8s].ensureCapacity(eng.dev.?, needed_q8, eng.residency_set);
-            }
-        }
-    }
     const nv: usize = @intCast(eng.num_visits);
     for (0..nv) |v| {
         if (in.visits[v].is_affine8 != 0 and in.visits[v].prefix_len > 0) return -1;
@@ -3123,10 +3047,7 @@ pub export fn inkling2_native_prefill_chunk(
     var n_blocks: i32 = 0;
     var phys: i32 = 0;
     while (phys < eng.core_start) : (phys += 1) {
-        if (encodeVisitPf(&enc, &cb, &ec, eng, phys, phys, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, q8_slot, in, &prof) != 0) {
-            if (q8_slot) |q8s| eng.kv_q8[q8s].reset();
-            return -1;
-        }
+        if (encodeVisitPf(&enc, &cb, &ec, eng, phys, phys, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, in, &prof) != 0) return -1;
         if (in.capture_taps != 0) maybeEncodeTap(enc.?, &ec, eng, eng.pf_h, eng.pf_tap, phys, S);
     }
 
@@ -3159,10 +3080,7 @@ pub export fn inkling2_native_prefill_chunk(
             }
             var did_pf = false;
             const nxt_phys: i32 = if (pass > 0 and p_cur + 1 < eng.core_end) (p_cur + 1) else -1;
-            if (encodeVisitPf(&enc, &cb, &ec, eng, p_cur, logical, pass > 0, cur_msg, if (nxt_phys >= 0) nxt_msg else null, nxt_phys, bank_n_blocks, &did_pf, &n_blocks, S, q8_slot, in, &prof) != 0) {
-                if (q8_slot) |q8s| eng.kv_q8[q8s].reset();
-                return -1;
-            }
+            if (encodeVisitPf(&enc, &cb, &ec, eng, p_cur, logical, pass > 0, cur_msg, if (nxt_phys >= 0) nxt_msg else null, nxt_phys, bank_n_blocks, &did_pf, &n_blocks, S, in, &prof) != 0) return -1;
             if (in.capture_taps != 0) maybeEncodeTap(enc.?, &ec, eng, eng.pf_h, eng.pf_tap, logical, S);
             msg_prefetched = did_pf;
             if (did_pf) msg_slot ^= 1;
@@ -3176,10 +3094,7 @@ pub export fn inkling2_native_prefill_chunk(
     // 4. Postlude
     var p_post: i32 = eng.core_end;
     while (p_post < eng.num_physical_layers) : (p_post += 1) {
-        if (encodeVisitPf(&enc, &cb, &ec, eng, p_post, logical, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, q8_slot, in, &prof) != 0) {
-            if (q8_slot) |q8s| eng.kv_q8[q8s].reset();
-            return -1;
-        }
+        if (encodeVisitPf(&enc, &cb, &ec, eng, p_post, logical, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, in, &prof) != 0) return -1;
         if (in.capture_taps != 0) maybeEncodeTap(enc.?, &ec, eng, eng.pf_h, eng.pf_tap, logical, S);
         logical += 1;
     }
@@ -3199,7 +3114,6 @@ pub export fn inkling2_native_prefill_chunk(
             shim.release(&enc);
             shim.release(&cb);
             vc.drainQueue(eng.queue);
-            if (q8_slot) |q8s| eng.kv_q8[q8s].reset();
             return -1;
         };
         vc.CmdEncoder.init(enc.?, &ec).runTg(eng.p_qmm_lmhead_softcap, .{ vc.bo(eng.pf_final_half, (Su - 1) * H * 2), &eng.lm_head, logits_buf, [3]u32{ 1, @intCast(eng.V_unpadded), vc.f32Bits(eng.final_logit_softcap) } }, .{ @intCast(@divTrunc(eng.V_unpadded + 31, 32)), 1, 1 }, .{ 192, 1, 1 });

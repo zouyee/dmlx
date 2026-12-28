@@ -11,7 +11,7 @@
 const std = @import("std");
 const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
-const kv_cache = @import("metal_kv_cache.zig");
+const paged_kv_mod = @import("paged_kv_pool.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const prefill_attn_mod = @import("metal_prefill_attn.zig");
 const gqa_decode_mod = @import("metal_gqa_decode.zig");
@@ -235,8 +235,7 @@ const ThinkerImpl = struct {
     p_rmsnorm_router_q4_topk8: ?*anyopaque = null,
     p_moe_gu_swiglu_q4: ?*anyopaque = null,
     p_moe_down_combine_q4: ?*anyopaque = null,
-    p_qk_norm_rope_kvwrite_q8: ?*anyopaque = null,
-    p_gqa_decode_attn_q8: ?*anyopaque = null,
+    p_qk_norm_rope_tail_hq8: ?*anyopaque = null,
     p_embed_q4_batch: ?*anyopaque = null,
     p_rmsnorm_batch: ?*anyopaque = null,
     p_q4_gemv_batch: ?*anyopaque = null,
@@ -244,9 +243,6 @@ const ThinkerImpl = struct {
     p_gqa_decode_attn_batch: ?*anyopaque = null,
     p_qk_norm_rope_kvwrite_causal: ?*anyopaque = null,
     p_gqa_causal_attn: ?*anyopaque = null,
-    p_bf16_to_q8_batch: ?*anyopaque = null,
-    p_qk_norm_rope_kvwrite_batch_q8: ?*anyopaque = null,
-    p_gqa_decode_attn_batch_q8: ?*anyopaque = null,
     p_rmsnorm_router_q4_topk8_batch: ?*anyopaque = null,
     p_moe_gu_swiglu_q4_batch: ?*anyopaque = null,
     p_moe_down_combine_q4_batch: ?*anyopaque = null,
@@ -312,30 +308,13 @@ const ThinkerImpl = struct {
     kv_k_cache: [OMNI_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** OMNI_MAX_LAYERS,
     kv_v_cache: [OMNI_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** OMNI_MAX_LAYERS,
 
-    kv_q8: kv_cache.KvHadamardBank = .{},
-
-    kv_q8_bk: [OMNI_MAX_LAYERS]?*anyopaque = .{null} ** OMNI_MAX_LAYERS,
-    kv_q8_bv: [OMNI_MAX_LAYERS]?*anyopaque = .{null} ** OMNI_MAX_LAYERS,
-    kv_q8_bks: [OMNI_MAX_LAYERS]?*anyopaque = .{null} ** OMNI_MAX_LAYERS,
-    kv_q8_bvs: [OMNI_MAX_LAYERS]?*anyopaque = .{null} ** OMNI_MAX_LAYERS,
-    kv_q8_blast_k: [OMNI_MAX_LAYERS]?*const anyopaque = .{null} ** OMNI_MAX_LAYERS,
-    kv_q8_blast_b: [OMNI_MAX_LAYERS]u32 = .{0} ** OMNI_MAX_LAYERS,
-    kv_q8_bcap: u32 = 0,
-    kv_q8_bmax: u32 = 0,
-
-    fn releaseBatchQ8(self: *ThinkerImpl) void {
-        const nl: usize = @intCast(@max(self.num_layers, 0));
-        for (0..nl) |i| {
-            shim.release(&self.kv_q8_bk[i]);
-            shim.release(&self.kv_q8_bv[i]);
-            shim.release(&self.kv_q8_bks[i]);
-            shim.release(&self.kv_q8_bvs[i]);
-            self.kv_q8_blast_k[i] = null;
-            self.kv_q8_blast_b[i] = 0;
-        }
-        self.kv_q8_bcap = 0;
-        self.kv_q8_bmax = 0;
-    }
+    // Single-copy block-paged Hadamard-Q8 KV store for slot 0 (>threshold contexts).
+    paged_kv: ?*paged_kv_mod.PagedKvStore = null,
+    paged_psos: paged_kv_mod.PagedKvPipelines = .{},
+    paged_scratch: paged_kv_mod.PagedKvStore.PagedKvScratch = .{},
+    paged_kv_enabled: bool = false,
+    paged_kv_engaged: bool = false,
+    paged_kv_max_seq: u32 = 262_144,
 
     fn releasePrefillScratch(self: *ThinkerImpl) void {
         self.pf_cap = 0;
@@ -384,9 +363,13 @@ const ThinkerImpl = struct {
             gqa_decode_mod.dmlx_gqa_decode_destroy(g);
             self.gqa_decode = null;
         }
+        if (self.paged_kv) |pkv| {
+            pkv.deinit();
+            self.paged_kv = null;
+        }
+        self.paged_scratch.deinit();
+        self.paged_psos.deinit();
         vc.destroyResidency(self.queue, &self.rset);
-        self.kv_q8.deinit();
-        self.releaseBatchQ8();
         self.releasePrefillScratch();
         self.releasePrefillSharedScratch();
 
@@ -464,8 +447,7 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
         .{ .field = "p_rmsnorm_router_q4_topk8", .kernel = "omni_rmsnorm_router_q4_topk8" },
         .{ .field = "p_moe_gu_swiglu_q4", .kernel = "omni_moe_gu_swiglu_q4" },
         .{ .field = "p_moe_down_combine_q4", .kernel = "omni_moe_down_combine_q4" },
-        .{ .field = "p_qk_norm_rope_kvwrite_q8", .kernel = "omni_qk_norm_rope_kvwrite_q8" },
-        .{ .field = "p_gqa_decode_attn_q8", .kernel = "omni_gqa_decode_attn_q8" },
+        .{ .field = "p_qk_norm_rope_tail_hq8", .kernel = "omni_qk_norm_rope_tail_hq8", .required = false },
         .{ .field = "p_embed_q4_batch", .kernel = "omni_embed_q4_batch" },
         .{ .field = "p_rmsnorm_batch", .kernel = "omni_rmsnorm_batch" },
         .{ .field = "p_q4_gemv_batch", .kernel = "omni_q4_gemv_batch" },
@@ -473,9 +455,6 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
         .{ .field = "p_gqa_decode_attn_batch", .kernel = "omni_gqa_decode_attn_batch" },
         .{ .field = "p_qk_norm_rope_kvwrite_causal", .kernel = "omni_qk_norm_rope_kvwrite_causal", .required = false },
         .{ .field = "p_gqa_causal_attn", .kernel = "omni_gqa_causal_attn", .required = false },
-        .{ .field = "p_bf16_to_q8_batch", .kernel = "omni_bf16_to_q8_batch", .required = false },
-        .{ .field = "p_qk_norm_rope_kvwrite_batch_q8", .kernel = "omni_qk_norm_rope_kvwrite_batch_q8", .required = false },
-        .{ .field = "p_gqa_decode_attn_batch_q8", .kernel = "omni_gqa_decode_attn_batch_q8", .required = false },
         .{ .field = "p_rmsnorm_router_q4_topk8_batch", .kernel = "omni_rmsnorm_router_q4_topk8_batch" },
         .{ .field = "p_moe_gu_swiglu_q4_batch", .kernel = "omni_moe_gu_swiglu_q4_batch" },
         .{ .field = "p_moe_down_combine_q4_batch", .kernel = "omni_moe_down_combine_q4_batch" },
@@ -531,23 +510,8 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.b_batch_rope = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(i32), &res);
     eng.b_argmax_tok = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(u32), &res);
 
-    if (desc.kv_compress_q8 != 0) {
-        eng.kv_q8 = kv_cache.KvHadamardBank.init(
-            dev,
-            lib,
-            &res.items,
-            std.heap.c_allocator,
-            desc.num_layers,
-            4,
-            128,
-            desc.kv_max_seq,
-            true,
-            "qwen3_omni",
-        ) catch {
-            qwen3_omni_native_destroy(@ptrCast(eng));
-            return null;
-        };
-    }
+    eng.paged_kv_enabled = (desc.kv_compress_q8 != 0);
+    eng.paged_kv_max_seq = if (desc.kv_max_seq > 0) @intCast(desc.kv_max_seq) else 262_144;
 
     eng.prefill_gemm = prefill_gemm_mod.dmlx_prefill_gemm_create_with_device(dev, queue);
     eng.lmhead = lmhead_mod.dmlx_lmhead_create_with_device(dev);
@@ -555,6 +519,34 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.gqa_decode = gqa_decode_mod.dmlx_gqa_decode_create_with_device(dev, queue);
     eng.rset = res.createSet(dev, queue, "qwen3_omni");
     return @ptrCast(eng);
+}
+
+fn ensureOmniPagedKvCreated(eng: *ThinkerImpl) bool {
+    if (eng.paged_kv != null) return true;
+    if (eng.p_qk_norm_rope_tail_hq8 == null) return false;
+    const dev = eng.dev orelse return false;
+    if (eng.paged_psos.p_seal_hq8 == null) {
+        eng.paged_psos = paged_kv_mod.PagedKvPipelines.initFromDevice(dev, 128, "qwen3_omni_paged") catch return false;
+    }
+    const max_seq: u32 = @max(eng.paged_kv_max_seq, @as(u32, 8192));
+    const geom = paged_kv_mod.KvGeometry{
+        .n_layers = @intCast(eng.num_layers),
+        .n_kv_heads = 4,
+        .head_dim = 128,
+        .layout = .gqa_kv,
+        .format = .hadamard_q8,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = max_seq,
+    };
+    const budget = paged_kv_mod.defaultKvRamBudgetBytes(16 * 1024 * 1024 * 1024);
+    eng.paged_kv = paged_kv_mod.PagedKvStore.init(
+        std.heap.c_allocator,
+        dev,
+        geom,
+        budget,
+        eng.rset,
+    ) catch return false;
+    return true;
 }
 
 pub export fn qwen3_omni_native_configure_kv_quant(
@@ -565,27 +557,115 @@ pub export fn qwen3_omni_native_configure_kv_quant(
     const eng = asThinker(eng_opt) orelse return -1;
     vc.drainQueue(eng.queue);
     if (bits == 8) {
-        if (eng.p_qk_norm_rope_kvwrite_q8 == null or eng.p_gqa_decode_attn_q8 == null) return -1;
-        const max_cap: i32 = if (max_seq > 0) max_seq else 131072;
-        if (eng.kv_q8.enabled and eng.kv_q8.max_cap >= max_cap) return 0;
-        eng.kv_q8.deinitWithResidency(eng.rset);
-        eng.kv_q8 = kv_cache.KvHadamardBank.init(
-            eng.dev.?,
-            eng.lib.?,
-            null,
-            null,
-            eng.num_layers,
-            4,
-            128,
-            max_cap,
-            true,
-            "qwen3_omni",
-        ) catch return -1;
-        eng.kv_q8.addResidency(eng.rset);
+        if (eng.p_qk_norm_rope_tail_hq8 == null) return -1;
+        eng.paged_kv_enabled = true;
+        if (max_seq > 0) eng.paged_kv_max_seq = @intCast(max_seq);
         return 0;
     }
-    eng.kv_q8.deinitWithResidency(eng.rset);
-    eng.releaseBatchQ8();
+    eng.paged_kv_enabled = false;
+    eng.paged_kv_engaged = false;
+    if (eng.paged_kv) |pkv| {
+        pkv.deinit();
+        eng.paged_kv = null;
+    }
+    return 0;
+}
+
+pub fn qwen3_omni_native_paged_kv_enabled(eng_opt: ?*const Qwen3OmniNativeEngine) bool {
+    const eng: *const ThinkerImpl = @ptrCast(@alignCast(eng_opt orelse return false));
+    return eng.paged_kv_enabled and eng.p_qk_norm_rope_tail_hq8 != null;
+}
+
+pub fn qwen3_omni_native_paged_kv_active(eng_opt: ?*const Qwen3OmniNativeEngine) bool {
+    const eng: *const ThinkerImpl = @ptrCast(@alignCast(eng_opt orelse return false));
+    return eng.paged_kv_engaged and eng.paged_kv != null;
+}
+
+pub fn qwen3_omni_native_paged_kv_reset(eng_opt: ?*Qwen3OmniNativeEngine) void {
+    const eng = asThinker(eng_opt) orelse return;
+    vc.drainQueue(eng.queue);
+    eng.paged_kv_engaged = false;
+    if (eng.paged_kv) |pkv| pkv.reset();
+}
+
+/// Lazily initializes `PagedKvStore`, promotes `old_kv_len` tokens from `kv_views`
+/// BF16 slabs in a single synchronous CB, and activates single-copy paged KV for slot 0.
+pub fn qwen3_omni_native_engage_paged_kv(
+    eng_opt: ?*Qwen3OmniNativeEngine,
+    old_kv_len: i32,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+) c_int {
+    const eng = asThinker(eng_opt) orelse return -1;
+    if (!eng.paged_kv_enabled or old_kv_len < 0) return -1;
+    if (eng.paged_kv_engaged and eng.paged_kv != null) return 0;
+    if (!ensureOmniPagedKvCreated(eng)) return -2;
+    const pkv = eng.paged_kv.?;
+    const nl: usize = @intCast(eng.num_layers);
+    var k_slabs: [OMNI_MAX_LAYERS]vc.BufSlice = .{vc.BufSlice{}} ** OMNI_MAX_LAYERS;
+    var v_slabs: [OMNI_MAX_LAYERS]vc.BufSlice = .{vc.BufSlice{}} ** OMNI_MAX_LAYERS;
+    var kv_caps: [OMNI_MAX_LAYERS]u32 = .{0} ** OMNI_MAX_LAYERS;
+    if (old_kv_len > 0) {
+        const kv_views = kv_views_opt orelse return -1;
+        for (0..nl) |i| {
+            k_slabs[i] = eng.kv_k_cache[i].wrap(eng.dev.?, kv_views[i].k_slab_ptr, kv_views[i].slab_nbytes);
+            v_slabs[i] = eng.kv_v_cache[i].wrap(eng.dev.?, kv_views[i].v_slab_ptr, kv_views[i].slab_nbytes);
+            if (k_slabs[i].buf == null or v_slabs[i].buf == null or kv_views[i].kv_cap < old_kv_len) return -4;
+            kv_caps[i] = @intCast(kv_views[i].kv_cap);
+        }
+    }
+    if (!pkv.promoteFromHeadMajorSlabs(eng.queue.?, &eng.paged_psos, k_slabs[0..nl], v_slabs[0..nl], kv_caps[0..nl], @intCast(old_kv_len), "omni_promote_paged")) {
+        return -4;
+    }
+    eng.paged_kv_engaged = true;
+    return 0;
+}
+
+/// Commits `acc_len` (`1..8`) accepted tokens from the Dual-SAM verify chain
+/// staged in `ly.b_tail_{k,v}[tail_len..tail_len+chain_len)`, sealing a full
+/// 16-token block and compacting any remainder when `tail_len + acc_len >= 16`.
+pub fn qwen3_omni_native_paged_kv_commit_chain(
+    eng_opt: ?*Qwen3OmniNativeEngine,
+    acc_len: u32,
+) c_int {
+    const eng = asThinker(eng_opt) orelse return -1;
+    if (!eng.paged_kv_engaged or eng.paged_kv == null) return 0;
+    if (acc_len == 0) return 0;
+    const pkv = eng.paged_kv.?;
+    const tail_len: u32 = pkv.committed_tokens & 15;
+    const total_rows: u32 = tail_len + acc_len;
+    const n_seal: u32 = total_rows >> 4;
+    const rem: u32 = total_rows & 15;
+    if (n_seal == 0) {
+        pkv.committed_tokens += acc_len;
+        return 0;
+    }
+    const old_sealed = pkv.sealed_blocks;
+    pkv.prepareBlocksForSeal(old_sealed, n_seal) catch return -4;
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    var enc_ended = false;
+    defer {
+        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
+        mtl.dmlx_mtl_release(enc);
+    }
+    var ec = shim.EncoderCache{};
+    const nl: usize = @intCast(eng.num_layers);
+    for (0..nl) |i| {
+        const ly = &pkv.layers[i];
+        pkv.encodeSealLayer(enc, &ec, &eng.paged_psos, i, ly.b_tail_k, ly.b_tail_v, old_sealed, n_seal, true, false, total_rows, 0);
+        if (rem > 0) {
+            pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, n_seal * 16, 0);
+            pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + n_seal * 16), @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0));
+        }
+    }
+    mtl.dmlx_mtl_enc_end(enc);
+    enc_ended = true;
+    const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "omni_paged_commit_chain");
+    if (rc != 0) return rc;
+    pkv.notifyBlocksSealed(old_sealed, n_seal) catch return -4;
+    pkv.committed_tokens += acc_len;
     return 0;
 }
 
@@ -627,22 +707,39 @@ fn omniDecodeStepImpl(
     out_logits_bf16: ?*anyopaque,
     out_token_id: ?*u32,
 ) c_int {
+    _ = sync_prefill_kv;
     if ((out_logits_bf16 == null and out_token_id == null) or pos < 0) return -1;
-    if (!bypass_q8 and eng.kv_q8.enabled and pos + 1 > eng.kv_q8.kv_cap) {
-        _ = eng.kv_q8.ensureCapacity(eng.dev.?, pos + 1, eng.rset);
+
+    const use_paged_kv = (!bypass_q8 and eng.paged_kv_engaged and eng.paged_kv != null and kv_views[0].k_slab_ptr == null);
+    var pkv_tail_len: u32 = 0;
+    var pkv_old_sealed: u32 = 0;
+    var pkv_will_seal = false;
+    if (use_paged_kv) {
+        if (eng.p_qk_norm_rope_tail_hq8 == null) return -2;
+        const pkv = eng.paged_kv.?;
+        if (@as(u32, @intCast(pos)) != pkv.committed_tokens) return -4;
+        if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, 80)) return -4;
+        pkv_tail_len = pkv.committed_tokens & 15;
+        pkv_old_sealed = pkv.sealed_blocks;
+        pkv_will_seal = (pkv_tail_len + 1 == 16);
+        if (pkv_will_seal) {
+            pkv.prepareBlocksForSeal(pkv_old_sealed, 1) catch return -4;
+        }
     }
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
-    defer mtl.dmlx_mtl_release(cb);
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    defer shim.release(&cb);
+    var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     var enc_ended = false;
     defer {
-        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
-        mtl.dmlx_mtl_release(enc);
+        if (enc) |e| {
+            if (!enc_ended) mtl.dmlx_mtl_enc_end(e);
+            mtl.dmlx_mtl_release(e);
+        }
     }
 
     var ec = shim.EncoderCache{};
-    const ce = vc.CmdEncoder.init(enc, &ec);
+    var ce = vc.CmdEncoder.init(enc.?, &ec);
 
     ce.runTg(eng.p_embed_q4, .{ &eng.embed_tokens, eng.b_h, token_id }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
 
@@ -654,32 +751,64 @@ fn omniDecodeStepImpl(
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |i| {
         const ml = &eng.layers[i];
-        const kv = &kv_views[i];
-        const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
-        const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
-        const kv_cap: u32 = @intCast(kv.kv_cap);
-        if (k_sl.buf == null or v_sl.buf == null or pos >= kv.kv_cap) return -4;
 
         ce.runTg(eng.p_rmsnorm, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         ce.runTg(eng.p_q4_gemv, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, @as(u32, 2048), @as(u32, 5120), @as(u32, 0) }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
 
-        if (!bypass_q8 and eng.kv_q8.enabled and pos < eng.kv_q8.kv_cap) {
-            const q8_cap: u32 = @intCast(eng.kv_q8.kv_cap);
-            const q8l = &eng.kv_q8.layers[i];
-            _ = eng.kv_q8.syncLayer(enc, &ec, i, k_sl, v_sl, k_sl, v_sl, kv.k_slab_ptr, null, kv_cap, 0, kv_cap, pos, kv.state_epoch, sync_prefill_kv != 0);
-            q8l.synced_len = pos + 1;
+        if (use_paged_kv) {
+            const pkv = eng.paged_kv.?;
+            const ly = &pkv.layers[i];
+            const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 4 * 128 * 2;
+            const tail_prm = [5]u32{
+                pkv_tail_len,
+                @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + pkv_tail_len),
+                @bitCast(rope_pos),
+                @bitCast(rope_theta),
+                @bitCast(eps),
+            };
+            ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, tail_prm }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
-            ce.runTg(eng.p_qk_norm_rope_kvwrite_q8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, u_pos, q8_cap, rope_theta, eps, rope_pos, k_sl, v_sl, kv_cap }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
-
-            if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_q8(eng.gqa_decode, enc, eng.b_q_rope, 0, q8l.kv.k_data, 0, q8l.kv.k_meta, 0, q8l.kv.v_data, 0, q8l.kv.v_meta, 0, eng.b_attn_out, 0, 32, 4, 128, kv_len, q8_cap, 0.08838834764831845) == 0) {
-                ce.reset();
-            } else {
-                ce.runTg(eng.p_gqa_decode_attn_q8, .{ eng.b_q_rope, q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, eng.b_attn_out, kv_len, q8_cap }, .{ 32, 1, 1 }, .{ 128, 1, 1 });
+            if (!pkv.encodePagedSdpaTiled(
+                &enc,
+                &cb,
+                eng.queue,
+                &ec,
+                &eng.paged_psos,
+                &eng.paged_scratch,
+                i,
+                eng.b_q_rope,
+                0,
+                ly.b_tail_k,
+                rot_byte_off,
+                ly.b_tail_v,
+                rot_byte_off,
+                null,
+                eng.b_attn_out,
+                0,
+                null,
+                1,
+                32,
+                pkv_old_sealed,
+                pkv_tail_len,
+                @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0),
+                false,
+                0.08838834764831845,
+                0,
+            )) return -4;
+            ce = vc.CmdEncoder.init(enc.?, &ec);
+            if (pkv_will_seal) {
+                pkv.encodeSealLayer(enc.?, &ec, &eng.paged_psos, i, ly.b_tail_k, ly.b_tail_v, pkv_old_sealed, 1, true, false, 16, 0);
             }
         } else {
+            const kv = &kv_views[i];
+            const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
+            const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+            const kv_cap: u32 = @intCast(kv.kv_cap);
+            if (k_sl.buf == null or v_sl.buf == null or pos >= kv.kv_cap) return -4;
+
             ce.runTg(eng.p_qk_norm_rope_kvwrite, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, u_pos, kv_cap, rope_theta, eps, rope_pos }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
-            if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_bf16(eng.gqa_decode, enc, eng.b_q_rope, 0, k_sl.buf, k_sl.offset, v_sl.buf, v_sl.offset, eng.b_attn_out, 0, 32, 4, 128, kv_len, kv_cap, 0.08838834764831845) == 0) {
+            if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_bf16(eng.gqa_decode, enc.?, eng.b_q_rope, 0, k_sl.buf, k_sl.offset, v_sl.buf, v_sl.offset, eng.b_attn_out, 0, 32, 4, 128, kv_len, kv_cap, 0.08838834764831845) == 0) {
                 ce.reset();
             } else {
                 ce.runTg(eng.p_gqa_decode_attn, .{ eng.b_q_rope, k_sl, v_sl, eng.b_attn_out, kv_len, kv_cap }, .{ 32, 1, 1 }, .{ 128, 1, 1 });
@@ -696,7 +825,7 @@ fn omniDecodeStepImpl(
 
     const n_vocab: u32 = @intCast(eng.vocab_size);
     if (out_token_id != null and out_logits_bf16 == null and
-        lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc, false, eng.b_normed, 0, true, true, &eng.lm_head, eng.b_argmax_tok, 0, 1, 2048, eng.vocab_size))
+        lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc.?, false, eng.b_normed, 0, true, true, &eng.lm_head, eng.b_argmax_tok, 0, 1, 2048, eng.vocab_size))
     {} else {
         const logits_buf = ensureThinkerLogits(eng) orelse return -4;
         ce.runTg(eng.p_q4_gemv, .{ eng.b_normed, &eng.lm_head, logits_buf, @as(u32, 2048), n_vocab, @as(u32, 0) }, .{ (n_vocab + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
@@ -705,10 +834,16 @@ fn omniDecodeStepImpl(
         }
     }
 
-    mtl.dmlx_mtl_enc_end(enc);
+    mtl.dmlx_mtl_enc_end(enc.?);
     enc_ended = true;
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_decode");
     if (rc != 0) return rc;
+
+    if (use_paged_kv) {
+        const pkv = eng.paged_kv.?;
+        if (pkv_will_seal) pkv.notifyBlocksSealed(pkv_old_sealed, 1) catch return -4;
+        pkv.committed_tokens += 1;
+    }
 
     if (out_logits_bf16) |dst| {
         const bytes: usize = @as(usize, @intCast(eng.vocab_size)) * 2;
@@ -751,7 +886,7 @@ pub export fn qwen3_omni_native_decode_step_argmax(
 }
 
 /// BF16-KV single-token decode for isolated sessions (e.g. `/v1/realtime`).
-/// Reads and writes directly in `kv_views` BF16 slabs without touching HTTP `kv_q8`.
+/// Reads and writes directly in `kv_views` BF16 slabs without touching HTTP paged KV.
 pub export fn qwen3_omni_native_decode_step_bf16(
     eng: ?*Qwen3OmniNativeEngine,
     token_id: u32,
@@ -764,48 +899,6 @@ pub export fn qwen3_omni_native_decode_step_bf16(
     const impl = asThinker(eng) orelse return -1;
     const kv_views = kv_views_opt orelse return -1;
     return omniDecodeStepImpl(impl, token_id, pos, rope_pos, 0, true, kv_views, out_logits_bf16, out_token_id);
-}
-
-fn ensureOmniBatchQ8(eng: *ThinkerImpl, B: u32, needed_cap: u32) bool {
-    if (!eng.kv_q8.enabled or eng.p_bf16_to_q8_batch == null or
-        eng.p_qk_norm_rope_kvwrite_batch_q8 == null or eng.p_gqa_decode_attn_batch_q8 == null)
-    {
-        return false;
-    }
-    const max_cap: u32 = if (eng.kv_q8.max_cap > 0) @intCast(eng.kv_q8.max_cap) else 262144;
-    if (needed_cap == 0 or needed_cap > max_cap or B == 0 or B > OMNI_MAX_BATCH) return false;
-    if (eng.kv_q8_bcap >= needed_cap and eng.kv_q8_bmax >= B and eng.kv_q8_bk[0] != null) return true;
-
-    eng.releaseBatchQ8();
-
-    var new_cap64: u64 = if (eng.kv_q8_bcap > 0) eng.kv_q8_bcap else 1024;
-    while (new_cap64 < needed_cap and new_cap64 < max_cap) new_cap64 <<= 1;
-    if (new_cap64 > max_cap) new_cap64 = max_cap;
-    const new_cap: u32 = @intCast(new_cap64);
-    var new_b: u32 = if (eng.kv_q8_bmax > 0) eng.kv_q8_bmax else 4;
-    while (new_b < B) new_b = @min(@as(u32, OMNI_MAX_BATCH), new_b * 2);
-
-    const dev = eng.dev orelse return false;
-    const q8_bytes: usize = @as(usize, new_b) * 4 * @as(usize, new_cap) * 128;
-    const sc_bytes: usize = @as(usize, new_b) * 4 * @as(usize, new_cap) * 2;
-    const nl: usize = @intCast(eng.num_layers);
-    for (0..nl) |i| {
-        eng.kv_q8_bk[i] = shim.allocBuf(dev, q8_bytes, false);
-        eng.kv_q8_bv[i] = shim.allocBuf(dev, q8_bytes, false);
-        eng.kv_q8_bks[i] = shim.allocBuf(dev, sc_bytes, false);
-        eng.kv_q8_bvs[i] = shim.allocBuf(dev, sc_bytes, false);
-        eng.kv_q8_blast_k[i] = null;
-        eng.kv_q8_blast_b[i] = 0;
-        if (eng.kv_q8_bk[i] == null or eng.kv_q8_bv[i] == null or
-            eng.kv_q8_bks[i] == null or eng.kv_q8_bvs[i] == null)
-        {
-            eng.releaseBatchQ8();
-            return false;
-        }
-    }
-    eng.kv_q8_bcap = new_cap;
-    eng.kv_q8_bmax = new_b;
-    return true;
 }
 
 pub export fn qwen3_omni_native_decode_batch(
@@ -841,15 +934,11 @@ pub export fn qwen3_omni_native_decode_batch(
 
     const B: u32 = @intCast(batch_size);
     const bu: usize = @intCast(batch_size);
-    var max_write_pos: u32 = 0;
     const min_kv_cap: i32 = if (eng.num_layers > 0) kv_views[0].kv_cap else 0;
     for (0..bu) |bi| {
         if (write_positions[bi] < 0) return -1;
         if (eng.num_layers > 0 and write_positions[bi] >= min_kv_cap) return -1;
-        const wp: u32 = @intCast(write_positions[bi]);
-        if (wp > max_write_pos) max_write_pos = wp;
     }
-    const use_batch_q8 = ensureOmniBatchQ8(eng, B, max_write_pos + 1);
     const logits_buf = ensureThinkerLogits(eng) orelse return -4;
 
     vc.copyToBuf(eng.b_batch_toks, 0, std.mem.sliceAsBytes(token_ids[0..bu]));
@@ -894,19 +983,8 @@ pub export fn qwen3_omni_native_decode_batch(
             ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, qkv_prm }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
         }
 
-        if (use_batch_q8) {
-            const caps = [2]u32{ kv_cap, eng.kv_q8_bcap };
-            if ((sync_prefill_kv != 0 or eng.kv_q8_blast_k[i] != kv.k_slab_ptr or eng.kv_q8_blast_b[i] != B) and max_write_pos > 0) {
-                ce.runTg(eng.p_bf16_to_q8_batch, .{ k_sl, v_sl, eng.kv_q8_bk[i], eng.kv_q8_bks[i], eng.kv_q8_bv[i], eng.kv_q8_bvs[i], eng.b_batch_pos, eng.b_batch_kv_start, caps }, .{ 4, max_write_pos, B }, .{ 128, 1, 1 });
-            }
-            eng.kv_q8_blast_k[i] = kv.k_slab_ptr;
-            eng.kv_q8_blast_b[i] = B;
-            ce.runTg(eng.p_qk_norm_rope_kvwrite_batch_q8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.kv_q8_bk[i], eng.kv_q8_bks[i], eng.kv_q8_bv[i], eng.kv_q8_bvs[i], eng.b_batch_pos, eng.b_batch_rope, caps, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
-            ce.runTg(eng.p_gqa_decode_attn_batch_q8, .{ eng.b_q_rope, eng.kv_q8_bk[i], eng.kv_q8_bks[i], eng.kv_q8_bv[i], eng.kv_q8_bvs[i], eng.b_attn_out, eng.b_batch_pos, eng.b_batch_kv_start, eng.kv_q8_bcap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
-        } else {
-            ce.runTg(eng.p_qk_norm_rope_kvwrite_batch, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.b_batch_pos, eng.b_batch_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
-            ce.runTg(eng.p_gqa_decode_attn_batch, .{ eng.b_q_rope, k_sl, v_sl, eng.b_attn_out, eng.b_batch_pos, eng.b_batch_kv_start, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
-        }
+        ce.runTg(eng.p_qk_norm_rope_kvwrite_batch, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.b_batch_pos, eng.b_batch_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_gqa_decode_attn_batch, .{ eng.b_q_rope, k_sl, v_sl, eng.b_attn_out, eng.b_batch_pos, eng.b_batch_kv_start, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
 
         ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_attn_out, &ml.o_proj, eng.b_h, o_prm }, .{ 256, 1, 1 }, .{ 128, 1, 1 });
         encodeThinkerBatchMoe(eng, ce, ml, eng.b_h, eng.b_normed, eng.b_top_idx, eng.b_top_w, eng.b_moe_mid, B, eps);
@@ -1015,18 +1093,41 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     const S = opts.S;
     const is_embeds = opts.in_embeds_bf16 != null;
     if (opts.start_pos < 0 or S < 1 or S > @as(i32, OMNI_MAX_PREFILL)) return -1;
-    if (eng.num_layers > 0 and (opts.kv_views[0].kv_cap <= 0 or opts.start_pos + S > opts.kv_views[0].kv_cap)) return -1;
+    const use_paged_kv = (!is_embeds and eng.paged_kv_engaged and eng.paged_kv != null and opts.kv_views[0].k_slab_ptr == null);
+    if (!use_paged_kv and eng.num_layers > 0 and (opts.kv_views[0].kv_cap <= 0 or opts.start_pos + S > opts.kv_views[0].kv_cap)) return -1;
     if (!is_embeds and opts.compute_last_logits == 2 and S > @as(i32, OMNI_MAX_BATCH)) return -1;
     if (opts.tap_layer >= eng.num_layers) return -1;
     if (opts.tap_layer >= 0 and opts.out_tapped_bf16 == null) return -1;
-    if (eng.p_qk_norm_rope_kvwrite_causal == null or eng.p_gqa_causal_attn == null) return -2;
+    if (!use_paged_kv and (eng.p_qk_norm_rope_kvwrite_causal == null or eng.p_gqa_causal_attn == null)) return -2;
+    if (use_paged_kv and eng.p_qk_norm_rope_tail_hq8 == null) return -2;
     if (is_embeds and (eng.p_copy_bf16 == null or eng.p_add_bf16_inplace == null)) return -2;
     const use_mrope = (opts.mrope_cos != null and opts.mrope_sin != null);
     if (use_mrope and eng.p_qk_norm_rope_kvwrite_mrope == null) return -2;
 
-    if (!is_embeds and opts.start_pos == 0) eng.kv_q8.reset();
     const B: u32 = @intCast(S);
     const bu: usize = @intCast(S);
+    const is_verify_chain = (!is_embeds and opts.compute_last_logits == 2);
+    var pkv_tail_len: u32 = 0;
+    var pkv_total_rows: u32 = 0;
+    var pkv_n_seal: u32 = 0;
+    var pkv_rem: u32 = 0;
+    var pkv_old_sealed: u32 = 0;
+    if (use_paged_kv) {
+        const pkv = eng.paged_kv.?;
+        if (@as(u32, @intCast(opts.start_pos)) != pkv.committed_tokens) return -4;
+        pkv_tail_len = pkv.committed_tokens & 15;
+        pkv_total_rows = pkv_tail_len + B;
+        pkv_old_sealed = pkv.sealed_blocks;
+        if (is_verify_chain) {
+            if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, 80)) return -4;
+        } else {
+            pkv_n_seal = pkv_total_rows >> 4;
+            pkv_rem = pkv_total_rows & 15;
+            if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, pkv_total_rows)) return -4;
+            if (pkv_n_seal > 0) pkv.prepareBlocksForSeal(pkv_old_sealed, pkv_n_seal) catch return -4;
+        }
+    }
+
     if (ensureOmniPrefillScratch(eng, B) != 0) return -4;
     if (is_embeds and ensureOmniPrefillSharedScratch(eng, B) != 0) return -4;
 
@@ -1064,17 +1165,19 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     else
         null;
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (is_embeds) 0 else 1) orelse return -2;
-    defer mtl.dmlx_mtl_release(cb);
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (is_embeds or use_paged_kv) 0 else 1) orelse return -2;
+    defer shim.release(&cb);
+    var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     var enc_ended = false;
     defer {
-        if (!enc_ended) mtl.dmlx_mtl_enc_end(enc);
-        mtl.dmlx_mtl_release(enc);
+        if (enc) |e| {
+            if (!enc_ended) mtl.dmlx_mtl_enc_end(e);
+            mtl.dmlx_mtl_release(e);
+        }
     }
 
     var ec = shim.EncoderCache{};
-    const ce = vc.CmdEncoder.init(enc, &ec);
+    var ce = vc.CmdEncoder.init(enc.?, &ec);
     const copy_count4: u32 = B * 512;
     if (is_embeds) {
         ce.runTg(eng.p_copy_bf16, .{ eng.pf_io_shared, eng.pf_h, copy_count4 }, .{ (copy_count4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
@@ -1088,7 +1191,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     const qkv_prm = [4]u32{ 2048, 5120, 0, B };
     const o_prm = [4]u32{ 4096, 2048, 1, B };
     const use_gemm64 = (B >= 16 and eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0);
-    const use_attn_mma = (B >= 16 and eng.prefill_attn != null);
+    const use_attn_mma = (!use_paged_kv and B >= 16 and eng.prefill_attn != null);
     const use_moe_mma = (B >= 16 and eng.p_moe_pack_prefill != null and
         eng.p_moe_gu_swiglu_prefill != null and eng.p_moe_down_prefill != null and
         eng.p_moe_reduce_add_prefill != null);
@@ -1096,55 +1199,149 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |i| {
         const ml = &eng.layers[i];
-        const kv = &opts.kv_views[i];
-        const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
-        const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
-        const kv_cap: u32 = @intCast(kv.kv_cap);
 
         ce.runTg(eng.p_rmsnorm_batch, .{ eng.pf_h, ml.input_ln, eng.pf_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
 
         if (use_gemm64) {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc, eng.pf_normed, 0, ml.qkv_proj.w.buf, ml.qkv_proj.w.offset, ml.qkv_proj.scales.buf, ml.qkv_proj.scales.offset, ml.qkv_proj.biases.buf, ml.qkv_proj.biases.offset, eng.pf_qkv, 0, B, 5120, 2048, 0);
+            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc.?, eng.pf_normed, 0, ml.qkv_proj.w.buf, ml.qkv_proj.w.offset, ml.qkv_proj.scales.buf, ml.qkv_proj.scales.offset, ml.qkv_proj.biases.buf, ml.qkv_proj.biases.offset, eng.pf_qkv, 0, B, 5120, 2048, 0);
             ce.reset();
         } else {
             ce.runTg(eng.p_q4_gemv_batch, .{ eng.pf_normed, &ml.qkv_proj, eng.pf_qkv, qkv_prm }, .{ 640, b_tiles, 1 }, .{ 128, 1, 1 });
         }
 
-        if (use_mrope) {
-            ce.runTg(eng.p_qk_norm_rope_kvwrite_mrope, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_mrope_cos, eng.pf_mrope_sin, kv_cap, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
-        } else {
-            ce.runTg(eng.p_qk_norm_rope_kvwrite_causal, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
-        }
-
-        if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
-
-        if (use_attn_mma) {
-            const ad = prefill_attn_mod.c_api.DmlxPrefillAttnDesc{
-                .q_buf = eng.pf_q_rope,
-                .q_off = 0,
-                .k_slab = k_sl.buf,
-                .k_off = k_sl.offset,
-                .v_slab = v_sl.buf,
-                .v_off = v_sl.offset,
-                .out_buf = eng.pf_attn_out,
-                .out_off = 0,
-                .S = B,
-                .old_kv_len = @intCast(opts.start_pos),
-                .kv_cap = kv_cap,
-                .n_heads = 32,
-                .n_kv_heads = 4,
-                .head_dim = 128,
-            };
-            if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad) != 0) {
-                return -1;
+        if (use_paged_kv) {
+            const pkv = eng.paged_kv.?;
+            const ly = &pkv.layers[i];
+            const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 4 * 128 * 2;
+            if (is_verify_chain) {
+                const tail_prm = [5]u32{
+                    pkv_tail_len,
+                    @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + pkv_tail_len),
+                    @bitCast(opts.rope_pos_start),
+                    @bitCast(rope_theta),
+                    @bitCast(eps),
+                };
+                ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+                if (!pkv.encodePagedSdpaTiled(
+                    &enc,
+                    &cb,
+                    eng.queue,
+                    &ec,
+                    &eng.paged_psos,
+                    &eng.paged_scratch,
+                    i,
+                    eng.pf_q_rope,
+                    0,
+                    ly.b_tail_k,
+                    rot_byte_off,
+                    ly.b_tail_v,
+                    rot_byte_off,
+                    null,
+                    eng.pf_attn_out,
+                    0,
+                    null,
+                    B,
+                    32,
+                    pkv_old_sealed,
+                    pkv_tail_len,
+                    @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0),
+                    false,
+                    0.08838834764831845,
+                    0,
+                )) return -4;
+                ce = vc.CmdEncoder.init(enc.?, &ec);
+            } else {
+                if (pkv_tail_len > 0) {
+                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, pkv_tail_len, 0, 0);
+                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, pkv_tail_len, @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0), 0);
+                }
+                const tail_prm = [5]u32{
+                    pkv_tail_len,
+                    pkv_tail_len,
+                    @bitCast(opts.rope_pos_start),
+                    @bitCast(rope_theta),
+                    @bitCast(eps),
+                };
+                ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+                if (pkv_n_seal > 0) {
+                    pkv.encodeSealLayer(enc.?, &ec, &eng.paged_psos, i, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, pkv_old_sealed, pkv_n_seal, true, false, pkv_total_rows, 0);
+                }
+                if (pkv_rem > 0) {
+                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, ly.b_tail_k, ly.b_tail_v, pkv_rem, pkv_n_seal * 16, 0);
+                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, ly.b_tail_k, ly.b_tail_v, pkv_rem, pkv_n_seal * 16, @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0));
+                }
+                if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
+                if (!pkv.encodePagedSdpaTiled(
+                    &enc,
+                    &cb,
+                    eng.queue,
+                    &ec,
+                    &eng.paged_psos,
+                    &eng.paged_scratch,
+                    i,
+                    eng.pf_q_rope,
+                    0,
+                    eng.paged_scratch.b_tk_rot,
+                    0,
+                    eng.paged_scratch.b_tv_rot,
+                    0,
+                    null,
+                    eng.pf_attn_out,
+                    0,
+                    null,
+                    B,
+                    32,
+                    pkv_old_sealed,
+                    pkv_tail_len,
+                    pkv_total_rows,
+                    false,
+                    0.08838834764831845,
+                    0,
+                )) return -4;
+                ce = vc.CmdEncoder.init(enc.?, &ec);
             }
-            ce.reset();
         } else {
-            ce.runTg(eng.p_gqa_causal_attn, .{ eng.pf_q_rope, k_sl, v_sl, eng.pf_attn_out, eng.pf_pos, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
+            const kv = &opts.kv_views[i];
+            const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
+            const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+            const kv_cap: u32 = @intCast(kv.kv_cap);
+
+            if (use_mrope) {
+                ce.runTg(eng.p_qk_norm_rope_kvwrite_mrope, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_mrope_cos, eng.pf_mrope_sin, kv_cap, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+            } else {
+                ce.runTg(eng.p_qk_norm_rope_kvwrite_causal, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+            }
+
+            if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
+
+            if (use_attn_mma) {
+                const ad = prefill_attn_mod.c_api.DmlxPrefillAttnDesc{
+                    .q_buf = eng.pf_q_rope,
+                    .q_off = 0,
+                    .k_slab = k_sl.buf,
+                    .k_off = k_sl.offset,
+                    .v_slab = v_sl.buf,
+                    .v_off = v_sl.offset,
+                    .out_buf = eng.pf_attn_out,
+                    .out_off = 0,
+                    .S = B,
+                    .old_kv_len = @intCast(opts.start_pos),
+                    .kv_cap = kv_cap,
+                    .n_heads = 32,
+                    .n_kv_heads = 4,
+                    .head_dim = 128,
+                };
+                if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc.?, &ad) != 0) {
+                    return -1;
+                }
+                ce.reset();
+            } else {
+                ce.runTg(eng.p_gqa_causal_attn, .{ eng.pf_q_rope, k_sl, v_sl, eng.pf_attn_out, eng.pf_pos, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
+            }
         }
 
         if (use_gemm64 and eng.p_add_bf16_inplace != null) {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc, eng.pf_attn_out, 0, ml.o_proj.w.buf, ml.o_proj.w.offset, ml.o_proj.scales.buf, ml.o_proj.scales.offset, ml.o_proj.biases.buf, ml.o_proj.biases.offset, eng.pf_normed, 0, B, 2048, 4096, 0);
+            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc.?, eng.pf_attn_out, 0, ml.o_proj.w.buf, ml.o_proj.w.offset, ml.o_proj.scales.buf, ml.o_proj.scales.offset, ml.o_proj.biases.buf, ml.o_proj.biases.offset, eng.pf_normed, 0, B, 2048, 4096, 0);
             ce.reset();
             ce.runTg(eng.p_add_bf16_inplace, .{ eng.pf_h, eng.pf_normed, copy_count4 }, .{ (copy_count4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
         } else {
@@ -1159,7 +1356,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
             if (use_mpp_moe) {
                 _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(
                     eng.prefill_gemm,
-                    enc,
+                    enc.?,
                     eng.pf_normed,
                     0,
                     ml.sw_gate_up.w.buf,
@@ -1197,7 +1394,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                 ce.barrier();
                 _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_gather_indirect_q4_g64(
                     eng.prefill_gemm,
-                    enc,
+                    enc.?,
                     eng.pf_moe_mid,
                     0,
                     ml.sw_down.w.buf,
@@ -1257,7 +1454,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
         ce.runTg(if (all_rows) eng.p_rmsnorm_batch else eng.p_rmsnorm, .{ vc.bo(eng.pf_h, last_h_off), eng.final_norm, eng.pf_normed, eps }, .{ 1, if (all_rows) B else 1, 1 }, .{ 256, 1, 1 });
 
         const used_fused_argmax = !all_rows and opts.out_last_logits_bf16 == null and opts.out_last_token_id != null and
-            lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc, false, eng.pf_normed, 0, true, false, &eng.lm_head, eng.b_argmax_tok, 0, 1, 2048, @intCast(n_vocab));
+            lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc.?, false, eng.pf_normed, 0, true, false, &eng.lm_head, eng.b_argmax_tok, 0, 1, 2048, @intCast(n_vocab));
         if (used_fused_argmax) {
             ce.reset();
         } else {
@@ -1273,10 +1470,16 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
         }
     }
 
-    mtl.dmlx_mtl_enc_end(enc);
+    mtl.dmlx_mtl_enc_end(enc.?);
     enc_ended = true;
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, if (is_embeds) "qwen3_omni_prefill_embeds" else "qwen3_omni_prefill_chunk");
     if (rc != 0) return rc;
+
+    if (use_paged_kv and !is_verify_chain) {
+        const pkv = eng.paged_kv.?;
+        if (pkv_n_seal > 0) pkv.notifyBlocksSealed(pkv_old_sealed, pkv_n_seal) catch return -4;
+        pkv.committed_tokens += B;
+    }
 
     if (opts.tap_layer >= 0) {
         if (opts.out_tapped_bf16) |dst_tap| {

@@ -13,7 +13,7 @@
 const std = @import("std");
 const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
-const kv_mod = @import("metal_kv_cache.zig");
+const paged_kv_mod = @import("paged_kv_pool.zig");
 const rt_mod = @import("metal_runtime.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const prefill_attn_mod = @import("metal_prefill_attn.zig");
@@ -323,10 +323,15 @@ const Qwen38EngineImpl = struct {
     p_tree_accept_gpu: ?*anyopaque = null,
     p_commit_conv_batch_gpu: ?*anyopaque = null,
     p_attn_kv_compact_gpu: ?*anyopaque = null,
-    p_attn_q_rope_wht: ?*anyopaque = null,
-    p_attn_kv_rope_write_q8: ?*anyopaque = null,
-    p_sdpa_verify_q8: ?*anyopaque = null,
-    kv_q8: [2]kv_mod.KvHadamardBank = .{ .{}, .{} },
+    p_attn_pf_q_rope_wht: ?*anyopaque = null,
+    p_attn_kv_rope_tail_hq8: ?*anyopaque = null,
+    paged_kv: ?*paged_kv_mod.PagedKvStore = null,
+    paged_psos: paged_kv_mod.PagedKvPipelines = .{},
+    paged_scratch: paged_kv_mod.PagedKvStore.PagedKvScratch = .{},
+    paged_kv_enabled: bool = false,
+    paged_kv_engaged: bool = false,
+    paged_kv_max_seq: u32 = 262_144,
+    num_attn: usize = 0,
     p_argmax_part: ?*anyopaque = null,
     p_argmax_reduce: ?*anyopaque = null,
 
@@ -495,9 +500,13 @@ const Qwen38EngineImpl = struct {
     }
 
     fn deinit(self: *Qwen38EngineImpl) void {
+        if (self.paged_kv) |pkv| {
+            pkv.deinit();
+            self.paged_kv = null;
+        }
+        self.paged_scratch.deinit();
+        self.paged_psos.deinit();
         vc.destroyResidency(self.queue, &self.residency_set);
-        self.kv_q8[0].deinit();
-        self.kv_q8[1].deinit();
         if (self.prefill_gemm) |pg| {
             prefill_gemm_mod.dmlx_prefill_gemm_destroy(pg);
             self.prefill_gemm = null;
@@ -925,9 +934,8 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .{ .field = "p_tree_accept_gpu", .kernel = "q38_tree_accept_gpu", .required = false },
         .{ .field = "p_commit_conv_batch_gpu", .kernel = "dmlx_commit_conv_batch_f32_bf16_gpu", .required = false },
         .{ .field = "p_attn_kv_compact_gpu", .kernel = "q38_attn_kv_compact_gpu", .required = false },
-        .{ .field = "p_attn_q_rope_wht", .kernel = "q38_attn_q_norm_rope_wht", .required = false },
-        .{ .field = "p_attn_kv_rope_write_q8", .kernel = "q38_attn_kv_norm_rope_write_q8", .required = false },
-        .{ .field = "p_sdpa_verify_q8", .kernel = "q38_sdpa_verify_q8", .required = false },
+        .{ .field = "p_attn_pf_q_rope_wht", .kernel = "q38_prefill_q_norm_rope_wht", .required = false },
+        .{ .field = "p_attn_kv_rope_tail_hq8", .kernel = "q38_attn_kv_norm_rope_write_tail_hq8", .required = false },
         .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_bf16" },
         .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
         .{ .field = "p_qmm_tile32_half", .kernel = "q38_qmm_tile32_half" },
@@ -1045,6 +1053,7 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
     eng.buf_deferred_path[0] = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
     eng.buf_deferred_path[1] = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
     eng.num_gdn = @min(gdn_cnt, MAX_GDN);
+    eng.num_attn = nl -| eng.num_gdn;
     if (eng.num_gdn > 0) {
         eng.buf_gdn_qkv_tape = vc.allocPrivate(dev_nn, eng.num_gdn * Q38_QKV_TAPE_LAYER_BYTES, &res_list);
         var cdescs: [MAX_GDN]vc.DmlxConvCommitDesc = undefined;
@@ -1133,11 +1142,6 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         }
     }
     eng.residency_set = res_list.createSet(dev_nn, queue_nn, "qwen38_native");
-    if (eng.residency_set) |rset| {
-        for (0..2) |s| {
-            if (eng.kv_q8[s].enabled) eng.kv_q8[s].addResidency(rset);
-        }
-    }
 
     return @ptrCast(eng);
 }
@@ -1162,35 +1166,118 @@ pub export fn qwen38_native_set_tap_layers(eng_ptr: ?*Qwen38NativeEngine, tap_la
     eng.tap_layers = tap_layers.*;
 }
 
+fn ensurePagedKvCreated(eng: *Qwen38EngineImpl) bool {
+    if (eng.paged_kv != null) return true;
+    const dev = eng.dev orelse return false;
+    if (eng.p_attn_pf_q_rope_wht == null or eng.p_attn_kv_rope_tail_hq8 == null or eng.num_attn == 0) return false;
+    if (eng.paged_psos.p_seal_hq8 == null) {
+        eng.paged_psos = paged_kv_mod.PagedKvPipelines.initFromDevice(dev, 256, "qwen38_paged") catch return false;
+    }
+    if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, 80)) return false;
+    const geom = paged_kv_mod.KvGeometry{
+        .n_layers = @intCast(eng.num_attn),
+        .n_kv_heads = 4,
+        .head_dim = 256,
+        .layout = .gqa_kv,
+        .format = .hadamard_q8,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = eng.paged_kv_max_seq,
+    };
+    const budget = paged_kv_mod.defaultKvRamBudgetBytes(15 * 1024 * 1024 * 1024);
+    eng.paged_kv = paged_kv_mod.PagedKvStore.init(std.heap.c_allocator, dev, geom, budget, eng.residency_set) catch return false;
+    return true;
+}
+
 pub export fn qwen38_native_configure_kv_quant(eng_ptr: ?*Qwen38NativeEngine, bits: i32, max_seq: i32) callconv(.c) c_int {
     const eng = fromHandle(eng_ptr) orelse return -1;
     qwen38_native_sync(eng_ptr);
-    const dev = eng.dev orelse return -1;
-    const lib = eng.lib orelse return -1;
     if (bits == 8) {
-        if (eng.p_attn_q_rope_wht == null or eng.p_attn_kv_rope_write_q8 == null or eng.p_sdpa_verify_q8 == null) return -1;
-        const max_cap: i32 = if (max_seq > 0) max_seq else 131072;
-        if (eng.kv_q8[0].enabled and eng.kv_q8[0].max_cap >= max_cap and
-            eng.kv_q8[1].enabled and eng.kv_q8[1].max_cap >= max_cap)
-        {
-            return 0;
+        if (eng.p_attn_pf_q_rope_wht == null or eng.p_attn_kv_rope_tail_hq8 == null) return -1;
+        const max_cap: u32 = if (max_seq > 0) @intCast(max_seq) else 262_144;
+        if (eng.paged_kv) |pkv| {
+            if (pkv.geom.max_seq < max_cap) {
+                pkv.deinit();
+                eng.paged_kv = null;
+                eng.paged_kv_engaged = false;
+            }
         }
-        var n_attn: i32 = 0;
-        for (0..@as(usize, @intCast(eng.num_layers))) |l| {
-            if (eng.layers[l].is_attn != 0) n_attn += 1;
-        }
-        for (0..2) |s| eng.kv_q8[s].deinitWithResidency(eng.residency_set);
-        for (0..2) |s| {
-            eng.kv_q8[s] = kv_mod.KvHadamardBank.init(dev, lib, null, null, n_attn, 4, 256, max_cap, true, "qwen38") catch {
-                for (0..s + 1) |j| eng.kv_q8[j].deinitWithResidency(eng.residency_set);
-                return -1;
-            };
-            eng.kv_q8[s].addResidency(eng.residency_set);
-        }
+        eng.paged_kv_enabled = true;
+        eng.paged_kv_max_seq = max_cap;
         return 0;
     }
-    for (0..2) |s| eng.kv_q8[s].deinitWithResidency(eng.residency_set);
+    eng.paged_kv_enabled = false;
+    eng.paged_kv_engaged = false;
+    if (eng.paged_kv) |pkv| {
+        pkv.deinit();
+        eng.paged_kv = null;
+    }
+    eng.paged_scratch.deinit();
     return 0;
+}
+
+pub fn qwen38_native_paged_kv_enabled(eng_ptr: ?*Qwen38NativeEngine) bool {
+    const eng = fromHandle(eng_ptr) orelse return false;
+    return eng.paged_kv_enabled;
+}
+
+pub fn qwen38_native_paged_kv_active(eng_ptr: ?*Qwen38NativeEngine) bool {
+    const eng = fromHandle(eng_ptr) orelse return false;
+    return eng.paged_kv_engaged and eng.paged_kv != null;
+}
+
+pub fn qwen38_native_paged_kv_has_cold(eng_ptr: ?*Qwen38NativeEngine) bool {
+    const eng = fromHandle(eng_ptr) orelse return false;
+    const pkv = eng.paged_kv orelse return false;
+    if (!eng.paged_kv_engaged or pkv.mode != .tiered_nvme) return false;
+    for (pkv.layers) |*ly| {
+        if (ly.cold_block_count > 0) return true;
+    }
+    return false;
+}
+
+pub fn qwen38_native_paged_kv_reset(eng_ptr: ?*Qwen38NativeEngine) void {
+    const eng = fromHandle(eng_ptr) orelse return;
+    qwen38_native_sync(eng_ptr);
+    eng.paged_kv_engaged = false;
+    if (eng.paged_kv) |pkv| pkv.reset();
+}
+
+/// Engages single-copy `PagedKvStore`, promoting any existing `old_kv_len` BF16 slabs
+/// in ONE Metal CommandBuffer so the caller can immediately free the BF16 slabs.
+pub fn qwen38_native_engage_paged_kv(
+    eng_ptr: ?*Qwen38NativeEngine,
+    old_kv_len: u32,
+    attn_states_opt: ?[*]const Qwen38AttnStateView,
+) bool {
+    const eng = fromHandle(eng_ptr) orelse return false;
+    if (!eng.paged_kv_enabled) return false;
+    if (eng.paged_kv_engaged and eng.paged_kv != null) return true;
+    qwen38_native_sync(eng_ptr);
+    if (!ensurePagedKvCreated(eng)) return false;
+    const pkv = eng.paged_kv.?;
+    if (old_kv_len == 0) {
+        pkv.reset();
+        eng.paged_kv_engaged = true;
+        return true;
+    }
+    const attn_states = attn_states_opt orelse return false;
+    const dev = eng.dev orelse return false;
+    const queue = eng.queue orelse return false;
+    const na = eng.num_attn;
+    var k_slabs: [MAX_ATTN]vc.BufSlice = undefined;
+    var v_slabs: [MAX_ATTN]vc.BufSlice = undefined;
+    var caps: [MAX_ATTN]u32 = undefined;
+    for (0..na) |ai| {
+        const as = &attn_states[ai];
+        k_slabs[ai] = eng.attn_k_wrap[ai].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
+        v_slabs[ai] = eng.attn_v_wrap[ai].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
+        caps[ai] = @intCast(as.kv_cap);
+    }
+    if (!pkv.promoteFromHeadMajorSlabs(queue, &eng.paged_psos, k_slabs[0..na], v_slabs[0..na], caps[0..na], old_kv_len, "q38_promote_paged")) {
+        return false;
+    }
+    eng.paged_kv_engaged = true;
+    return true;
 }
 
 pub export fn qwen38_native_destroy(eng_ptr: ?*Qwen38NativeEngine) callconv(.c) void {
@@ -1294,13 +1381,9 @@ fn qwen38VerifyTreeImpl(
     const Lbu: usize = @intCast(L_b);
     const Lu: usize = @intCast(L);
 
-    const grow_a = eng.kv_q8[0].enabled and (in.attn_states[0].old_kv_len + L_a > eng.kv_q8[0].kv_cap);
-    const grow_b = in_b_opt != null and eng.kv_q8[1].enabled and (in_b_opt.?.attn_states[0].old_kv_len + L_b > eng.kv_q8[1].kv_cap);
-    if (grow_a or grow_b) {
-        qwen38_native_sync(eng_ptr);
-        if (grow_a) _ = eng.kv_q8[0].ensureCapacity(dev, in.attn_states[0].old_kv_len + L_a, eng.residency_set);
-        if (grow_b) _ = eng.kv_q8[1].ensureCapacity(dev, in_b_opt.?.attn_states[0].old_kv_len + L_b, eng.residency_set);
-    }
+    const use_paged_kv = (in_b_opt == null) and eng.paged_kv_engaged and eng.paged_kv != null and
+        (eng.num_attn > 0 and in.attn_states[0].k_slab_ptr == null);
+    if (use_paged_kv and !eng.paged_scratch.ensureReady(dev, 24, 4, 256, 80)) return -1;
 
     var matched_a: ?usize = null;
     var matched_b: ?usize = null;
@@ -1347,10 +1430,12 @@ fn qwen38VerifyTreeImpl(
     }
 
     const want_gpu_ids = in.compute_argmax != 0 or has_row_sample;
-    const fuse_gpu_commit = in_b_opt == null and want_gpu_ids and in.gpu_commit_cap_out > 0 and
+    const fuse_gpu_commit = in_b_opt == null and !use_paged_kv and want_gpu_ids and in.gpu_commit_cap_out > 0 and
         eng.p_tree_accept_gpu != null and eng.p_commit_conv_batch_gpu != null and eng.p_attn_kv_compact_gpu != null;
     if (fuse_gpu_commit) {
         @memcpy(vc.bufPtr(u32, eng.buf_ids)[0..Lau], in.token_ids[0..Lau]);
+        @memcpy(vc.bufPtr(i32, eng.buf_parents)[0..Lau], in.parents[0..Lau]);
+    } else if (use_paged_kv) {
         @memcpy(vc.bufPtr(i32, eng.buf_parents)[0..Lau], in.parents[0..Lau]);
     }
 
@@ -1541,7 +1626,44 @@ fn qwen38VerifyTreeImpl(
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.attn_head_dim)));
             const scale_bits = vc.f32Bits(scale);
 
-            {
+            if (use_paged_kv) {
+                const pkv = eng.paged_kv.?;
+                const ly = &pkv.layers[attn_idx];
+                const tail_len: u32 = pkv.tailLen();
+                const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+                const ce_a = vc.CmdEncoder.init(enc.?, &ec);
+                ce_a.runTg(eng.p_attn_pf_q_rope_wht, .{ eng.buf_attn_q_lin, lb.attn_q_norm, eng.buf_attn_cos, eng.buf_attn_sin, eng.buf_attn_q8, [2]u32{ @intCast(L_a), eps_bits } }, .{ 24, @intCast(L_a), 1 }, .{ 256, 1, 1 });
+                ce_a.runTgB(eng.p_attn_kv_rope_tail_hq8, .{ eng.buf_attn_k_lin, eng.buf_attn_v_lin, lb.attn_k_norm, eng.buf_attn_cos, eng.buf_attn_sin, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, [3]u32{ tail_len, rot_row0 + tail_len, eps_bits } }, .{ 4, @intCast(L_a), 1 }, .{ 256, 1, 1 });
+                const rot_byte_off = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 4 * 256 * @sizeOf(u16);
+                if (!pkv.encodePagedSdpaTiled(
+                    &enc,
+                    &cb,
+                    queue,
+                    &ec,
+                    &eng.paged_psos,
+                    &eng.paged_scratch,
+                    attn_idx,
+                    eng.buf_attn_q8,
+                    0,
+                    ly.b_tail_k,
+                    rot_byte_off,
+                    ly.b_tail_v,
+                    rot_byte_off,
+                    eng.buf_parents,
+                    eng.buf_attn_gated,
+                    0,
+                    .{ .gate_buf = eng.buf_attn_q_lin, .gate_row_stride = 12288, .gate_head_stride = 512, .gate_head_offset = 256 },
+                    @intCast(L_a),
+                    24,
+                    pkv.sealed_blocks,
+                    tail_len,
+                    tail_len + @as(u32, @intCast(L_a)),
+                    L_a <= 8,
+                    scale,
+                    1,
+                )) return -1;
+                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_attn_core)) return -1;
+            } else {
                 const ce_a = vc.CmdEncoder.init(enc.?, &ec);
                 const k_slab = eng.attn_k_wrap[attn_idx].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
                 const v_slab = eng.attn_v_wrap[attn_idx].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
@@ -1559,7 +1681,6 @@ fn qwen38VerifyTreeImpl(
                 var row_off_arr: [2]usize = .{ 0, 0 };
                 var mask_arr: [2]?*anyopaque = .{ null, null };
                 var as_arr: [2]*const Qwen38AttnStateView = .{ as, as };
-                var use_q8_arr = [2]bool{ false, false };
 
                 for (0..n_slots) |slot| {
                     const L_s = if (slot == 0) L_a else L_b;
@@ -1598,29 +1719,17 @@ fn qwen38VerifyTreeImpl(
                     n_splits_arr[slot] = n_splits;
                     chunk_arr[slot] = chunk;
 
-                    const use_q8 = eng.kv_q8[slot].shouldUse(as_s.old_kv_len, L_s);
-                    use_q8_arr[slot] = use_q8;
-
                     const q_params = [2]u32{ @intCast(L_s), eps_bits };
-                    const q_pso = if (L_s > 8) eng.p_attn_pf_q_rope else if (use_q8) eng.p_attn_q_rope_wht else eng.p_attn_q_rope;
+                    const q_pso = if (L_s > 8) eng.p_attn_pf_q_rope else eng.p_attn_q_rope;
                     ce_a.runTg(q_pso, .{ vc.bo(eng.buf_attn_q_lin, row_off * 12288 * 2), lb.attn_q_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), vc.bo(eng.buf_attn_q8, if (L_s > 8) 0 else slot * q8_stride), q_params }, .{ 24, if (L_s > 8) @intCast(L_s) else 8, 1 }, .{ 256, 1, 1 });
 
-                    if (use_q8) {
-                        const p_len_s: u32 = if (as_s.prefix_len > 0) @intCast(as_s.prefix_len) else 0;
-                        const p_cap_s: u32 = if (as_s.prefix_len > 0) @intCast(as_s.prefix_cap) else @intCast(as_s.kv_cap);
-                        _ = eng.kv_q8[slot].syncLayer(enc.?, &ec, attn_idx, ks, vs, pks, pvs, as_s.k_slab_ptr, as_s.prefix_k_ptr, @intCast(as_s.kv_cap), p_len_s, p_cap_s, as_s.old_kv_len, as_s.state_epoch, false);
-                        const q8l = &eng.kv_q8[slot].layers[attn_idx];
-                        const kv_params_q8 = [5]u32{ @intCast(as_s.old_kv_len - as_s.prefix_len), @intCast(as_s.kv_cap), eps_bits, @intCast(as_s.old_kv_len), @intCast(eng.kv_q8[slot].kv_cap) };
-                        ce_a.runTg(eng.p_attn_kv_rope_write_q8, .{ vc.bo(eng.buf_attn_k_lin, row_off * 1024 * 2), vc.bo(eng.buf_attn_v_lin, row_off * 1024 * 2), lb.attn_k_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), ks, vs, q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, kv_params_q8 }, .{ 4, @intCast(L_s), 1 }, .{ 256, 1, 1 });
-                    } else {
-                        const kv_params = [3]u32{ @intCast(as_s.old_kv_len - as_s.prefix_len), @intCast(as_s.kv_cap), eps_bits };
-                        ce_a.runTg(eng.p_attn_kv_rope_write, .{ vc.bo(eng.buf_attn_k_lin, row_off * 1024 * 2), vc.bo(eng.buf_attn_v_lin, row_off * 1024 * 2), lb.attn_k_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), ks, vs, kv_params }, .{ 4, @intCast(L_s), 1 }, .{ 256, 1, 1 });
-                    }
+                    const kv_params = [3]u32{ @intCast(as_s.old_kv_len - as_s.prefix_len), @intCast(as_s.kv_cap), eps_bits };
+                    ce_a.runTg(eng.p_attn_kv_rope_write, .{ vc.bo(eng.buf_attn_k_lin, row_off * 1024 * 2), vc.bo(eng.buf_attn_v_lin, row_off * 1024 * 2), lb.attn_k_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), ks, vs, kv_params }, .{ 4, @intCast(L_s), 1 }, .{ 256, 1, 1 });
                 }
                 ce_a.barrier();
 
-                const all_single = (n_slots == 1 and (use_q8_arr[0] or n_splits_arr[0] == 1)) or
-                    (n_slots == 2 and (use_q8_arr[0] or n_splits_arr[0] == 1) and (use_q8_arr[1] or n_splits_arr[1] == 1));
+                const all_single = (n_slots == 1 and n_splits_arr[0] == 1) or
+                    (n_slots == 2 and n_splits_arr[0] == 1 and n_splits_arr[1] == 1);
                 for (0..n_slots) |slot| {
                     const L_s = Ls_arr[slot];
                     const row_off = row_off_arr[slot];
@@ -1654,11 +1763,6 @@ fn qwen38VerifyTreeImpl(
                         ad.out_is_f16 = 1;
                         if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc.?, &ad) != 0) return -1;
                         ce_a.reset();
-                        continue;
-                    }
-                    if (use_q8_arr[slot]) {
-                        const q8l = &eng.kv_q8[slot].layers[attn_idx];
-                        ce_a.runTg(eng.p_sdpa_verify_q8, .{ vc.bo(eng.buf_attn_q8, slot * q8_stride), q8l.kv.k_data, q8l.kv.k_meta, q8l.kv.v_data, q8l.kv.v_meta, [5]u32{ @intCast(kv_len_arr[slot]), @intCast(L_s), @intCast(as_s.old_kv_len), @intCast(eng.kv_q8[slot].kv_cap), scale_bits }, mask_arr[slot], vc.bo(eng.buf_attn_gated, row_off * 6144 * 2), vc.bo(eng.buf_attn_q_lin, row_off * 12288 * 2) }, .{ 24, @intCast(L_s), 1 }, .{ 256, 1, 1 });
                         continue;
                     }
                     const p_len_s: u32 = if (as_s.prefix_len > 0) @intCast(as_s.prefix_len) else 0;
@@ -1790,7 +1894,6 @@ fn qwen38VerifyTreeImpl(
     if (fuse_gpu_commit) {
         const meta = vc.bufConstPtr(u32, eng.buf_acc_meta);
         const al = meta[0];
-        const is_seq = meta[1];
         if (al >= 1 and al <= @as(u32, @intCast(L_a))) {
             const alu: usize = @intCast(al);
             @memcpy(out.accepted_path[0..alu], vc.bufConstPtr(i32, eng.buf_path)[0..alu]);
@@ -1802,39 +1905,6 @@ fn qwen38VerifyTreeImpl(
             eng.deferred_gdn[0].row_off = 0;
             eng.deferred_gdn[0].ssm_base_ptr = if (eng.num_gdn > 0) in.gdn_states[0].ssm_state_ptr else null;
             eng.deferred_gdn[0].ssm_total_nbytes = eng.num_gdn * Q38_SSM_STRIDE;
-            if (eng.kv_q8[0].enabled) {
-                var attn_cnt: usize = 0;
-                for (0..nl) |i| {
-                    if (eng.layers[i].is_attn != 0) attn_cnt += 1;
-                }
-                if (is_seq != 0) {
-                    for (0..attn_cnt) |a| {
-                        const as = &in.attn_states[a];
-                        if (eng.kv_q8[0].shouldUse(as.old_kv_len, @intCast(al))) {
-                            eng.kv_q8[0].layers[a].synced_len = as.old_kv_len + @as(i32, @intCast(al));
-                        }
-                    }
-                } else {
-                    if (mtl.dmlx_mtl_cmdbuf_create(queue, 0)) |q8cb| {
-                        if (mtl.dmlx_mtl_enc_compute(q8cb, 1)) |q8enc| {
-                            var comp_ec = shim.EncoderCache{};
-                            for (0..attn_cnt) |a| {
-                                const as = &in.attn_states[a];
-                                if (eng.kv_q8[0].shouldUse(as.old_kv_len, @intCast(al))) {
-                                    eng.kv_q8[0].compactLayer(q8enc, &comp_ec, a, as.old_kv_len, eng.buf_path, @intCast(al));
-                                }
-                            }
-                            mtl.dmlx_mtl_enc_end(q8enc);
-                            mtl.dmlx_mtl_release(q8enc);
-                            mtl.dmlx_mtl_cmdbuf_commit(q8cb);
-                            shim.release(&eng.pending_commit_cb);
-                            eng.pending_commit_cb = q8cb;
-                        } else {
-                            mtl.dmlx_mtl_release(q8cb);
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -1922,16 +1992,30 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
         eng.deferred_gdn[s].ssm_total_nbytes = eng.num_gdn * Q38_SSM_STRIDE;
     }
 
+    const slot0_paged = (path_lens[0] > 0) and (path_lens[1] == 0) and eng.paged_kv_engaged and
+        eng.paged_kv != null and (eng.num_attn > 0 and slots[0].attn_states.?[0].k_slab_ptr == null);
+    var paged_n_seal: u32 = 0;
+    var paged_tail_len: u32 = 0;
+    var paged_seal_start: u32 = 0;
+    if (slot0_paged) {
+        const pkv = eng.paged_kv.?;
+        if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, 80)) return -1;
+        paged_tail_len = pkv.tailLen();
+        const new_tail = paged_tail_len + @as(u32, @intCast(path_lens[0]));
+        paged_n_seal = new_tail >> 4;
+        paged_seal_start = pkv.sealed_blocks;
+        if (paged_n_seal > 0) {
+            pkv.prepareBlocksForSeal(paged_seal_start, paged_n_seal) catch return -1;
+        }
+    }
+
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
+    const enc = mtl.dmlx_mtl_enc_compute(cb, if (slot0_paged and (need_compact[0] or paged_n_seal > 0)) 0 else 1) orelse {
         mtl.dmlx_mtl_release(cb);
         return -1;
     };
 
-    var attn_cnt: usize = 0;
-    for (0..@as(usize, @intCast(eng.num_layers))) |i| {
-        if (eng.layers[i].is_attn != 0) attn_cnt += 1;
-    }
+    const attn_cnt = eng.num_attn;
 
     var ec = shim.EncoderCache{};
     if (eng.num_gdn > 0) {
@@ -1953,10 +2037,35 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
             );
         }
     }
-    for (0..2) |s| {
-        if (path_lens[s] <= 0) continue;
-        const attn_states = slots[s].attn_states.?;
-        if (need_compact[s]) {
+    if (slot0_paged) {
+        const pkv = eng.paged_kv.?;
+        const acc_u: u32 = @intCast(path_lens[0]);
+        const new_tail = paged_tail_len + acc_u;
+        const rem = new_tail & 15;
+        const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+        const scr_p = &eng.paged_scratch;
+        for (0..attn_cnt) |a| {
+            const ly = &pkv.layers[a];
+            if (need_compact[0]) {
+                pkv.encodeTailGather(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_k_stage, scr_p.b_v_stage, path_bufs[0], acc_u, paged_tail_len, 0);
+                pkv.encodeTailGather(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_tk_rot, scr_p.b_tv_rot, path_bufs[0], acc_u, rot_row0 + paged_tail_len, 0);
+                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_k_stage, scr_p.b_v_stage, ly.b_tail_k, ly.b_tail_v, acc_u, 0, paged_tail_len);
+                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_tk_rot, scr_p.b_tv_rot, ly.b_tail_k, ly.b_tail_v, acc_u, 0, rot_row0 + paged_tail_len);
+            }
+            if (paged_n_seal > 0) {
+                pkv.encodeSealLayer(enc, &ec, &eng.paged_psos, a, ly.b_tail_k, ly.b_tail_v, paged_seal_start, paged_n_seal, true, false, 0, 0);
+                if (rem > 0) {
+                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_k_stage, scr_p.b_v_stage, rem, paged_n_seal * 16, 0);
+                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_tk_rot, scr_p.b_tv_rot, rem, rot_row0 + paged_n_seal * 16, 0);
+                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_k_stage, scr_p.b_v_stage, ly.b_tail_k, ly.b_tail_v, rem, 0, 0);
+                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_tk_rot, scr_p.b_tv_rot, ly.b_tail_k, ly.b_tail_v, rem, 0, rot_row0);
+                }
+            }
+        }
+    } else {
+        for (0..2) |s| {
+            if (path_lens[s] <= 0 or !need_compact[s]) continue;
+            const attn_states = slots[s].attn_states.?;
             for (0..attn_cnt) |a| {
                 const as = &attn_states[a];
                 const k_wrap = if (s == 0) &eng.attn_k_wrap[a] else &eng.attn_k_wrap_b[a];
@@ -1964,25 +2073,26 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
                 const k_slab = k_wrap.wrap(dev, as.k_slab_ptr, as.slab_nbytes);
                 const v_slab = v_wrap.wrap(dev, as.v_slab_ptr, as.slab_nbytes);
                 vc.CmdEncoder.init(enc, &ec).runThreads(eng.p_attn_kv_compact, .{ k_slab, v_slab, path_bufs[s], [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_lens[s]) } }, .{ 256, 4, 1 }, .{ 64, 1, 1 });
-                if (eng.kv_q8[s].shouldUse(as.old_kv_len, path_lens[s])) {
-                    eng.kv_q8[s].compactLayer(enc, &ec, a, as.old_kv_len, path_bufs[s], path_lens[s]);
-                }
-            }
-        } else if (eng.kv_q8[s].enabled) {
-            for (0..attn_cnt) |a| {
-                const as = &attn_states[a];
-                if (eng.kv_q8[s].shouldUse(as.old_kv_len, path_lens[s])) {
-                    eng.kv_q8[s].layers[a].synced_len = as.old_kv_len + path_lens[s];
-                }
             }
         }
     }
 
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
-    mtl.dmlx_mtl_cmdbuf_commit(cb);
-    shim.release(&eng.pending_commit_cb);
-    eng.pending_commit_cb = cb;
+    if (slot0_paged and paged_n_seal > 0) {
+        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q38_paged_seal_commit") != 0) {
+            mtl.dmlx_mtl_release(cb);
+            return -1;
+        }
+        mtl.dmlx_mtl_release(cb);
+        eng.paged_kv.?.notifyBlocksSealed(paged_seal_start, paged_n_seal) catch return -1;
+        eng.paged_kv.?.committed_tokens += @intCast(path_lens[0]);
+    } else {
+        mtl.dmlx_mtl_cmdbuf_commit(cb);
+        shim.release(&eng.pending_commit_cb);
+        eng.pending_commit_cb = cb;
+        if (slot0_paged) eng.paged_kv.?.committed_tokens += @intCast(path_lens[0]);
+    }
     return 0;
 }
 
@@ -2206,15 +2316,17 @@ pub export fn qwen38_native_prefill_chunk(
     var gdn_cnt: usize = 0;
     var attn_cnt: usize = 0;
 
-    const q8_slot = kv_mod.pickHadamardPrefillSlot(&eng.kv_q8, inp.attn_states[0].k_slab_ptr);
-    if (q8_slot) |qs| {
-        if (eng.kv_q8[qs].enabled) {
-            if (inp.attn_states[0].old_kv_len == 0) eng.kv_q8[qs].reset();
-            const needed_q8 = inp.attn_states[0].old_kv_len + S;
-            if (needed_q8 > eng.kv_q8[qs].kv_cap) {
-                _ = eng.kv_q8[qs].ensureCapacity(dev, needed_q8, eng.residency_set);
-            }
-        }
+    const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
+        (eng.num_attn > 0 and inp.attn_states[0].k_slab_ptr == null);
+    const old_kv0: u32 = if (eng.num_attn > 0) @intCast(inp.attn_states[0].old_kv_len) else 0;
+    const S_u32: u32 = @intCast(S);
+    const paged_old_sealed: u32 = old_kv0 >> 4;
+    const paged_new_blks: u32 = if (use_paged_kv) (((old_kv0 + S_u32) >> 4) - paged_old_sealed) else 0;
+    if (use_paged_kv) {
+        const pkv = eng.paged_kv.?;
+        if (old_kv0 == 0) pkv.reset();
+        if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, S_u32 + 16)) return -1;
+        if (paged_new_blks > 0) pkv.prepareBlocksForSeal(paged_old_sealed, paged_new_blks) catch return -1;
     }
 
     const pf_conv_slab = wrapQ38GdnSlab(dev, &eng.gdn_conv_slab_wrap[0], inp.gdn_states, eng.num_gdn, false);
@@ -2228,25 +2340,27 @@ pub export fn qwen38_native_prefill_chunk(
             gdn_ssm[gdn_cnt] = slabLayerSlice(pf_ssm_slab, gdn_cnt, Q38_SSM_STRIDE);
             gdn_cnt += 1;
         } else {
-            const as = &inp.attn_states[attn_cnt];
-            attn_k[attn_cnt] = eng.attn_k_wrap[attn_cnt].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
-            attn_v[attn_cnt] = eng.attn_v_wrap[attn_cnt].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
-            if (attn_k[attn_cnt].buf == null or attn_v[attn_cnt].buf == null) return -1;
-            if (as.prefix_len > 0 and as.prefix_k_ptr != null and as.prefix_v_ptr != null) {
-                attn_pk[attn_cnt] = eng.attn_pk_wrap[attn_cnt].wrap(dev, as.prefix_k_ptr, as.prefix_nbytes);
-                attn_pv[attn_cnt] = eng.attn_pv_wrap[attn_cnt].wrap(dev, as.prefix_v_ptr, as.prefix_nbytes);
-                if (attn_pk[attn_cnt].buf == null or attn_pv[attn_cnt].buf == null) return -1;
-            } else {
-                attn_pk[attn_cnt] = attn_k[attn_cnt];
-                attn_pv[attn_cnt] = attn_v[attn_cnt];
+            if (!use_paged_kv) {
+                const as = &inp.attn_states[attn_cnt];
+                attn_k[attn_cnt] = eng.attn_k_wrap[attn_cnt].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
+                attn_v[attn_cnt] = eng.attn_v_wrap[attn_cnt].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
+                if (attn_k[attn_cnt].buf == null or attn_v[attn_cnt].buf == null) return -1;
+                if (as.prefix_len > 0 and as.prefix_k_ptr != null and as.prefix_v_ptr != null) {
+                    attn_pk[attn_cnt] = eng.attn_pk_wrap[attn_cnt].wrap(dev, as.prefix_k_ptr, as.prefix_nbytes);
+                    attn_pv[attn_cnt] = eng.attn_pv_wrap[attn_cnt].wrap(dev, as.prefix_v_ptr, as.prefix_nbytes);
+                    if (attn_pk[attn_cnt].buf == null or attn_pv[attn_cnt].buf == null) return -1;
+                } else {
+                    attn_pk[attn_cnt] = attn_k[attn_cnt];
+                    attn_pv[attn_cnt] = attn_v[attn_cnt];
+                }
             }
             attn_cnt += 1;
         }
     }
 
     const t0 = vc.nowMs();
-    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -1;
-    defer mtl.dmlx_mtl_release(cb);
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -1;
+    defer shim.release(&cb);
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
     defer if (enc) |e| {
         mtl.dmlx_mtl_enc_end(e);
@@ -2255,10 +2369,9 @@ pub export fn qwen38_native_prefill_chunk(
 
     const eps_bits = vc.f32Bits(eng.rms_norm_eps);
     const norm_params = [2]u32{ @intCast(eng.H), eps_bits };
-    const S_u32: u32 = @intCast(S);
     var pf_ec = shim.EncoderCache{};
-    const ce_pf = vc.CmdEncoder.init(enc.?, &pf_ec);
-    ce_pf.runTgB(eng.p_embed_rmsnorm, .{ eng.pf_h, eng.layers[0].ln1_f32, eng.pf_normed, norm_params }, .{ S_u32, 1, 1 }, .{ 1024, 1, 1 });
+    const ce_pf_init = vc.CmdEncoder.init(enc.?, &pf_ec);
+    ce_pf_init.runTgB(eng.p_embed_rmsnorm, .{ eng.pf_h, eng.layers[0].ln1_f32, eng.pf_normed, norm_params }, .{ S_u32, 1, 1 }, .{ 1024, 1, 1 });
 
     const pf_scr = Q38MixerScratch{
         .h = eng.pf_h,
@@ -2290,15 +2403,17 @@ pub export fn qwen38_native_prefill_chunk(
     for (0..nl) |layer| {
         const lb = &eng.layers[layer];
         if (lb.is_attn == 0) {
-            encodeQ38PrefillMixer(enc.?, eng, &pf_scr, layer, S_u32, 0, gi, null, 0, 0, 0, 0, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_pk, &attn_pv, null, q8_slot, eps_bits, false);
+            if (!encodeQ38PrefillMixer(&enc, &cb, queue, eng, &pf_scr, layer, S_u32, 0, gi, null, 0, 0, 0, 0, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_pk, &attn_pv, false, eps_bits, false)) return -1;
             gi += 1;
         } else {
             const as = &inp.attn_states[ai];
             const p_len_u: u32 = if (as.prefix_len > 0) @intCast(as.prefix_len) else 0;
             const p_cap_u: u32 = if (as.prefix_len > 0) @intCast(as.prefix_cap) else @intCast(as.kv_cap);
-            encodeQ38PrefillMixer(enc.?, eng, &pf_scr, layer, S_u32, 0, null, ai, @intCast(as.old_kv_len), @intCast(as.kv_cap), p_len_u, p_cap_u, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_pk, &attn_pv, as, q8_slot, eps_bits, false);
+            if (!encodeQ38PrefillMixer(&enc, &cb, queue, eng, &pf_scr, layer, S_u32, 0, null, ai, @intCast(as.old_kv_len), @intCast(as.kv_cap), p_len_u, p_cap_u, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_pk, &attn_pv, use_paged_kv, eps_bits, false)) return -1;
             ai += 1;
         }
+        pf_ec.reset();
+        const ce_pf = vc.CmdEncoder.init(enc.?, &pf_ec);
         mtl.dmlx_mtl_enc_barrier(enc.?);
 
         const use_nax_mpp = hasNaxMpp(eng);
@@ -2380,6 +2495,11 @@ pub export fn qwen38_native_prefill_chunk(
     mtl.dmlx_mtl_release(enc.?);
     enc = null;
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen38_prefill") != 0) return -1;
+    if (use_paged_kv) {
+        const pkv = eng.paged_kv.?;
+        if (paged_new_blks > 0) pkv.notifyBlocksSealed(paged_old_sealed, paged_new_blks) catch return -1;
+        pkv.committed_tokens = old_kv0 + S_u32;
+    }
     const t1 = vc.nowMs();
 
     out.gpu_ms = t1 - t0;
@@ -2479,7 +2599,9 @@ const Q38MixerScratch = struct {
 };
 
 fn encodeQ38PrefillMixer(
-    enc: *anyopaque,
+    enc_p: *?*anyopaque,
+    cb_p: ?*?*anyopaque,
+    queue: ?*anyopaque,
     eng: *Qwen38EngineImpl,
     s: *const Q38MixerScratch,
     layer: usize,
@@ -2500,16 +2622,16 @@ fn encodeQ38PrefillMixer(
     attn_v: []const vc.BufSlice,
     attn_pk: []const vc.BufSlice,
     attn_pv: []const vc.BufSlice,
-    attn_view: ?*const Qwen38AttnStateView,
-    q8_slot: ?usize,
+    use_paged_kv: bool,
     eps_bits: u32,
     ln2_bf16: bool,
-) void {
+) bool {
     const lb = &eng.layers[layer];
     const H: u32 = @intCast(eng.H);
     const norm_params = [2]u32{ H, eps_bits };
     var ec = shim.EncoderCache{};
-    const ce = vc.CmdEncoder.init(enc, &ec);
+    var enc = enc_p.*.?;
+    var ce = vc.CmdEncoder.init(enc, &ec);
 
     if (lb.is_attn == 0) {
         const gi = gi_opt.?;
@@ -2545,49 +2667,104 @@ fn encodeQ38PrefillMixer(
         ce.reset();
 
         const cos_off: usize = @as(usize, row_off) * 64 * 4;
-        ce.runTg(eng.p_attn_pf_q_rope, .{ s.attn_q_lin, lb.attn_q_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), s.attn_q, [2]u32{ rows, eps_bits } }, .{ 24, rows, 1 }, .{ 256, 1, 1 });
-        ce.runTgB(eng.p_attn_kv_rope_write, .{ s.attn_k_lin, s.attn_v_lin, lb.attn_k_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), attn_k[ai], attn_v[ai], [3]u32{ kv_len - prefix_len, kv_cap, eps_bits } }, .{ 4, rows, 1 }, .{ 256, 1, 1 });
+        if (use_paged_kv) {
+            const pkv = eng.paged_kv.?;
+            const ly = &pkv.layers[ai];
+            const scr_p = &eng.paged_scratch;
+            const n_sealed: u32 = kv_len >> 4;
+            const tail_len: u32 = kv_len & 15;
+            const total_stage: u32 = tail_len + rows;
+            const n_new_blks: u32 = total_stage >> 4;
+            const new_tail: u32 = total_stage & 15;
+            const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.attn_head_dim)));
 
-        if (q8_slot) |qs| {
-            if (attn_view) |av| {
-                if (eng.kv_q8[qs].enabled and @as(i32, @intCast(kv_len + rows)) <= eng.kv_q8[qs].kv_cap) {
-                    _ = eng.kv_q8[qs].syncLayer(enc, &ec, ai, attn_k[ai], attn_v[ai], attn_pk[ai], attn_pv[ai], av.k_slab_ptr, av.prefix_k_ptr, kv_cap, prefix_len, prefix_cap, @intCast(kv_len + rows), av.state_epoch, false);
-                }
+            if (tail_len > 0) {
+                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_k_stage, scr_p.b_v_stage, tail_len, 0, 0);
+                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_tk_rot, scr_p.b_tv_rot, tail_len, rot_row0, 0);
             }
-        }
+            ce.runTg(eng.p_attn_pf_q_rope_wht, .{ s.attn_q_lin, lb.attn_q_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), s.attn_q, [2]u32{ rows, eps_bits } }, .{ 24, rows, 1 }, .{ 256, 1, 1 });
+            ce.runTgB(eng.p_attn_kv_rope_tail_hq8, .{ s.attn_k_lin, s.attn_v_lin, lb.attn_k_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), scr_p.b_k_stage, scr_p.b_v_stage, scr_p.b_tk_rot, scr_p.b_tv_rot, [3]u32{ tail_len, tail_len, eps_bits } }, .{ 4, rows, 1 }, .{ 256, 1, 1 });
 
-        var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
-        ad.q_buf = s.attn_q;
-        ad.k_slab = attn_k[ai].buf;
-        ad.k_off = attn_k[ai].offset;
-        ad.v_slab = attn_v[ai].buf;
-        ad.v_off = attn_v[ai].offset;
-        ad.out_buf = s.attn_gated;
-        ad.prefix_k_slab = attn_pk[ai].buf;
-        ad.prefix_k_off = attn_pk[ai].offset;
-        ad.prefix_v_slab = attn_pv[ai].buf;
-        ad.prefix_v_off = attn_pv[ai].offset;
-        ad.prefix_len = prefix_len;
-        ad.prefix_cap = prefix_cap;
-        ad.gate_buf = s.attn_q_lin;
-        ad.gate_row_stride = 24 * 512;
-        ad.gate_head_stride = 512;
-        ad.gate_head_offset = 256;
-        ad.S = rows;
-        ad.old_kv_len = kv_len;
-        ad.kv_cap = kv_cap;
-        ad.n_heads = 24;
-        ad.n_kv_heads = 4;
-        ad.head_dim = 256;
-        ad.out_is_f16 = 1;
-        _ = prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad);
-        ce.reset();
-        ce.barrier();
-        encodeQmmPrefill(enc, eng, s.attn_gated, &lb.attn_o, s.branch, rows);
+            if (!pkv.encodePagedSdpaTiled(
+                enc_p,
+                cb_p,
+                queue,
+                &ec,
+                &eng.paged_psos,
+                scr_p,
+                ai,
+                s.attn_q,
+                0,
+                scr_p.b_tk_rot,
+                0,
+                scr_p.b_tv_rot,
+                0,
+                null,
+                s.attn_gated,
+                0,
+                .{ .gate_buf = s.attn_q_lin, .gate_row_stride = 12288, .gate_head_stride = 512, .gate_head_offset = 256 },
+                rows,
+                24,
+                n_sealed,
+                tail_len,
+                total_stage,
+                false,
+                scale,
+                1,
+            )) return false;
+            enc = enc_p.*.?;
+            ce = vc.CmdEncoder.init(enc, &ec);
+
+            if (n_new_blks > 0) {
+                pkv.encodeSealLayer(enc, &ec, &eng.paged_psos, ai, scr_p.b_k_stage, scr_p.b_v_stage, n_sealed, n_new_blks, true, false, 0, 0);
+                ce.barrier();
+            }
+            if (new_tail > 0) {
+                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_k_stage, scr_p.b_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, 0);
+                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_tk_rot, scr_p.b_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, rot_row0);
+                ce.barrier();
+            }
+            ce.reset();
+            encodeQmmPrefill(enc, eng, s.attn_gated, &lb.attn_o, s.branch, rows);
+        } else {
+            ce.runTg(eng.p_attn_pf_q_rope, .{ s.attn_q_lin, lb.attn_q_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), s.attn_q, [2]u32{ rows, eps_bits } }, .{ 24, rows, 1 }, .{ 256, 1, 1 });
+            ce.runTgB(eng.p_attn_kv_rope_write, .{ s.attn_k_lin, s.attn_v_lin, lb.attn_k_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), attn_k[ai], attn_v[ai], [3]u32{ kv_len - prefix_len, kv_cap, eps_bits } }, .{ 4, rows, 1 }, .{ 256, 1, 1 });
+
+            var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
+            ad.q_buf = s.attn_q;
+            ad.k_slab = attn_k[ai].buf;
+            ad.k_off = attn_k[ai].offset;
+            ad.v_slab = attn_v[ai].buf;
+            ad.v_off = attn_v[ai].offset;
+            ad.out_buf = s.attn_gated;
+            ad.prefix_k_slab = attn_pk[ai].buf;
+            ad.prefix_k_off = attn_pk[ai].offset;
+            ad.prefix_v_slab = attn_pv[ai].buf;
+            ad.prefix_v_off = attn_pv[ai].offset;
+            ad.prefix_len = prefix_len;
+            ad.prefix_cap = prefix_cap;
+            ad.gate_buf = s.attn_q_lin;
+            ad.gate_row_stride = 24 * 512;
+            ad.gate_head_stride = 512;
+            ad.gate_head_offset = 256;
+            ad.S = rows;
+            ad.old_kv_len = kv_len;
+            ad.kv_cap = kv_cap;
+            ad.n_heads = 24;
+            ad.n_kv_heads = 4;
+            ad.head_dim = 256;
+            ad.out_is_f16 = 1;
+            _ = prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad);
+            ce.reset();
+            ce.barrier();
+            encodeQmmPrefill(enc, eng, s.attn_gated, &lb.attn_o, s.branch, rows);
+        }
     }
     ce.barrier();
     ce.reset();
     ce.runTg(if (ln2_bf16) eng.p_add_rmsnorm_bf16 else eng.p_add_rmsnorm, .{ s.h, s.branch, lb.ln2_f32, s.n2, norm_params }, .{ rows, 1, 1 }, .{ 256, 1, 1 });
+    return true;
 }
 
 fn encodeQ38AneGpuFfnTail(
@@ -2655,10 +2832,7 @@ fn encodeAneJoinHalf(
     }
 }
 
-fn aneFailDrain(eng: *Qwen38EngineImpl, q8_slot: ?usize) c_int {
-    if (q8_slot) |qs| {
-        if (eng.kv_q8[qs].enabled) eng.kv_q8[qs].reset();
-    }
+fn aneFailDrain(eng: *Qwen38EngineImpl) c_int {
     vc.drainQueue(eng.queue);
     return -1;
 }
@@ -2685,6 +2859,9 @@ pub export fn qwen38_native_ane_prefill_chunk(
     const nb = split.nb;
     const max_half = @max(na, nb);
 
+    const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
+        (eng.num_attn > 0 and inp.attn_states[0].k_slab_ptr == null);
+    if (use_paged_kv and qwen38_native_paged_kv_has_cold(eng_ptr)) return -1;
     const dev = eng.dev orelse return -1;
     const queue = eng.queue orelse return -1;
 
@@ -2769,31 +2946,33 @@ pub export fn qwen38_native_ane_prefill_chunk(
             g_cnt += 1;
         } else {
             attn_map[l] = a_cnt;
-            const as = &inp.attn_states[a_cnt];
-            attn_k[a_cnt] = eng.attn_k_wrap[a_cnt].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
-            attn_v[a_cnt] = eng.attn_v_wrap[a_cnt].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
-            if (attn_k[a_cnt].buf == null or attn_v[a_cnt].buf == null) return -1;
-            if (as.prefix_len > 0 and as.prefix_k_ptr != null and as.prefix_v_ptr != null) {
-                attn_pk[a_cnt] = eng.attn_pk_wrap[a_cnt].wrap(dev, as.prefix_k_ptr, as.prefix_nbytes);
-                attn_pv[a_cnt] = eng.attn_pv_wrap[a_cnt].wrap(dev, as.prefix_v_ptr, as.prefix_nbytes);
-                if (attn_pk[a_cnt].buf == null or attn_pv[a_cnt].buf == null) return -1;
-            } else {
-                attn_pk[a_cnt] = attn_k[a_cnt];
-                attn_pv[a_cnt] = attn_v[a_cnt];
+            if (!use_paged_kv) {
+                const as = &inp.attn_states[a_cnt];
+                attn_k[a_cnt] = eng.attn_k_wrap[a_cnt].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
+                attn_v[a_cnt] = eng.attn_v_wrap[a_cnt].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
+                if (attn_k[a_cnt].buf == null or attn_v[a_cnt].buf == null) return -1;
+                if (as.prefix_len > 0 and as.prefix_k_ptr != null and as.prefix_v_ptr != null) {
+                    attn_pk[a_cnt] = eng.attn_pk_wrap[a_cnt].wrap(dev, as.prefix_k_ptr, as.prefix_nbytes);
+                    attn_pv[a_cnt] = eng.attn_pv_wrap[a_cnt].wrap(dev, as.prefix_v_ptr, as.prefix_nbytes);
+                    if (attn_pk[a_cnt].buf == null or attn_pv[a_cnt].buf == null) return -1;
+                } else {
+                    attn_pk[a_cnt] = attn_k[a_cnt];
+                    attn_pv[a_cnt] = attn_v[a_cnt];
+                }
             }
             a_cnt += 1;
         }
     }
 
-    const q8_slot: ?usize = if (a_cnt > 0) kv_mod.pickHadamardPrefillSlot(&eng.kv_q8, inp.attn_states[0].k_slab_ptr) else null;
-    if (q8_slot) |qs| {
-        if (eng.kv_q8[qs].enabled) {
-            if (inp.attn_states[0].old_kv_len == 0) eng.kv_q8[qs].reset();
-            const needed_q8 = inp.attn_states[0].old_kv_len + S;
-            if (needed_q8 > eng.kv_q8[qs].kv_cap) {
-                _ = eng.kv_q8[qs].ensureCapacity(dev, needed_q8, eng.residency_set);
-            }
-        }
+    const old_kv0: u32 = if (a_cnt > 0) @intCast(inp.attn_states[0].old_kv_len) else 0;
+    const S_u32: u32 = @intCast(S);
+    const paged_old_sealed: u32 = old_kv0 >> 4;
+    const paged_new_blks: u32 = if (use_paged_kv) (((old_kv0 + S_u32) >> 4) - paged_old_sealed) else 0;
+    if (use_paged_kv) {
+        const pkv = eng.paged_kv.?;
+        if (old_kv0 == 0) pkv.reset();
+        if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, @as(u32, @intCast(max_half)) + 16)) return -1;
+        if (paged_new_blks > 0) pkv.prepareBlocksForSeal(paged_old_sealed, paged_new_blks) catch return -1;
     }
 
     const ane_y_buf = [2]?*anyopaque{
@@ -2841,7 +3020,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         gpu_inter: u32,
         has_gpu_ffn: u32,
         cp_b: u32,
-        q8_slot: ?usize,
+        use_paged_kv: bool,
         ane_y_buf: [2]?*anyopaque,
         ane_tx_buf: [2]?*anyopaque,
         y_stride: [2]u32,
@@ -2897,7 +3076,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
                 .attn_cos = e.ane_attn_cos,
                 .attn_sin = e.ane_attn_sin,
             };
-            encodeQ38PrefillMixer(enc, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) c.cp_b else 0, c.attn_k, c.attn_v, c.attn_pk, c.attn_pv, if (ai) |a| &c.inp.attn_states[a] else null, c.q8_slot, c.eps_bits, true);
+            var enc_mut: ?*anyopaque = enc;
+            if (!encodeQ38PrefillMixer(&enc_mut, null, null, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) c.cp_b else 0, c.attn_k, c.attn_v, c.attn_pk, c.attn_pv, c.use_paged_kv, c.eps_bits, true)) return -1;
             return 0;
         }
         pub fn packAndTail(c: *const Q38AneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, _: i32) c_int {
@@ -2935,7 +3115,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         .gpu_inter = gpu_inter,
         .has_gpu_ffn = has_gpu_ffn,
         .cp_b = cp_b,
-        .q8_slot = q8_slot,
+        .use_paged_kv = use_paged_kv,
         .ane_y_buf = ane_y_buf,
         .ane_tx_buf = ane_tx_buf,
         .y_stride = y_stride,
@@ -2951,7 +3131,12 @@ pub export fn qwen38_native_ane_prefill_chunk(
         .attn_pv = &attn_pv,
     };
     if (ane_split_mod.runPrefillPipeline(ane, queue, nl, na, nb, &ctx, Hooks, "qwen38_prefill_ane") != 0) {
-        return aneFailDrain(eng, q8_slot);
+        return aneFailDrain(eng);
+    }
+    if (use_paged_kv) {
+        const pkv = eng.paged_kv.?;
+        if (paged_new_blks > 0) pkv.notifyBlocksSealed(paged_old_sealed, paged_new_blks) catch return -1;
+        pkv.committed_tokens = old_kv0 + S_u32;
     }
 
     const t1 = vc.nowMs();

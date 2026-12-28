@@ -294,6 +294,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
+    const raw_cfg_max_pos: usize = if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(config_content);
+    const advertised_max_len: usize = if (raw_cfg_max_pos > 0) @min(raw_cfg_max_pos, effective_max_seq) else effective_max_seq;
+
     var server_state = ServerState{
         .allocator = allocator,
         .io = io,
@@ -302,7 +305,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .tokenizer_backend = tokenizer_backend,
         .model_name = model_name,
         .start_time_unix = start_time_unix,
-        .max_model_len = if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(config_content),
+        .max_model_len = advertised_max_len,
         .chat_template = chat_template,
         .speculative_mtp = if (lifecycle_speculative_active) config.speculative_mtp else null,
         .speculative_active = lifecycle_speculative_active,

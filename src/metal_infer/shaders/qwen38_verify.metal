@@ -623,9 +623,9 @@ kernel void q38_q_norm_rope_tpl(
 
 template [[host_name("q38_attn_q_norm_rope")]] kernel void q38_q_norm_rope_tpl<true, false>(
     const device bfloat16_t*, const device float*, const device float*, const device float*, device bfloat16_t*, constant uint*, uint, uint2);
-template [[host_name("q38_attn_q_norm_rope_wht")]] kernel void q38_q_norm_rope_tpl<true, true>(
-    const device bfloat16_t*, const device float*, const device float*, const device float*, device bfloat16_t*, constant uint*, uint, uint2);
 template [[host_name("q38_prefill_q_norm_rope")]] kernel void q38_q_norm_rope_tpl<false, false>(
+    const device bfloat16_t*, const device float*, const device float*, const device float*, device bfloat16_t*, constant uint*, uint, uint2);
+template [[host_name("q38_prefill_q_norm_rope_wht")]] kernel void q38_q_norm_rope_tpl<false, true>(
     const device bfloat16_t*, const device float*, const device float*, const device float*, device bfloat16_t*, constant uint*, uint, uint2);
 
 template <uint TAG>
@@ -656,54 +656,48 @@ kernel void q38_kv_norm_rope_write_bf16_tpl(
 template [[host_name("q38_attn_kv_norm_rope_write")]] kernel void q38_kv_norm_rope_write_bf16_tpl<0u>(
     const device bfloat16_t*, const device bfloat16_t*, const device float*, const device float*, const device float*, device bfloat16_t*, device bfloat16_t*, constant uint*, uint, uint2);
 
-kernel void q38_attn_kv_norm_rope_write_q8(
+// Token-major spatial + Hadamard-rotated K/V tail write for single-copy PagedKvStore.
+// Grid: (4, L, 1), TG: (256, 1, 1).
+kernel void q38_attn_kv_norm_rope_write_tail_hq8(
     const device bfloat16_t* k_lin [[buffer(0)]],
     const device bfloat16_t* v_lin [[buffer(1)]],
     const device float* k_norm_w   [[buffer(2)]],
     const device float* cos_in     [[buffer(3)]],
     const device float* sin_in     [[buffer(4)]],
-    device bfloat16_t* k_slab      [[buffer(5)]],
-    device bfloat16_t* v_slab      [[buffer(6)]],
-    device char* k_q8              [[buffer(7)]],
-    device half* k_sc              [[buffer(8)]],
-    device char* v_q8              [[buffer(9)]],
-    device half* v_sc              [[buffer(10)]],
-    constant uint* params          [[buffer(11)]],
+    device bfloat16_t* tail_k      [[buffer(5)]],
+    device bfloat16_t* tail_v      [[buffer(6)]],
+    device bfloat16_t* tail_k_rot  [[buffer(7)]],
+    device bfloat16_t* tail_v_rot  [[buffer(8)]],
+    constant uint* params          [[buffer(9)]], // [dst_row0, rot_row0, eps_bits]
     uint tid                       [[thread_index_in_threadgroup]],
     uint2 tgid                     [[threadgroup_position_in_grid]]
 ) {
     constexpr uint HKV = 4, D = 256, RD = 64;
-    const uint bf16_old = params[0], bf16_cap = params[1];
+    const uint dst_row0 = params[0], rot_row0 = params[1];
     const float eps = as_type<float>(params[2]);
-    const uint q8_old = params[3], q8_cap = params[4];
     const uint h = tgid.x, l = tgid.y;
     const uint in_off = (l * HKV + h) * D;
-    const size_t bf16_dst = ((size_t)h * (size_t)bf16_cap + (size_t)(bf16_old + l)) * D;
-    const size_t q8_dst = ((size_t)h * (size_t)q8_cap + (size_t)(q8_old + l)) * D;
-    const size_t sc_dst = (size_t)h * (size_t)q8_cap + (size_t)(q8_old + l);
+    const size_t sp_off = ((size_t)(dst_row0 + l) * HKV + (size_t)h) * D;
+    const size_t rot_off = ((size_t)(rot_row0 + l) * HKV + (size_t)h) * D;
 
     const bfloat16_t v_val = v_lin[in_off + tid];
-    v_slab[bf16_dst + tid] = v_val;
+    tail_v[sp_off + tid] = v_val;
     threadgroup float red[8];
     threadgroup bfloat16_t sh[RD];
     const bfloat16_t krot_bf = q38_norm_partial_rope_hd256(float(k_lin[in_off + tid]), k_norm_w, cos_in + l * RD, sin_in + l * RD, eps, tid, red, sh);
-    k_slab[bf16_dst + tid] = krot_bf;
+    tail_k[sp_off + tid] = krot_bf;
 
     threadgroup float wbuf[256];
     wbuf[tid] = float(krot_bf);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     dmlx_wht256_tg(wbuf, tid);
-    const float k_scale = max(dmlx_tg_absmax256(wbuf[tid], red, tid) / 127.0f, 1e-6f);
-    k_q8[q8_dst + tid] = char(clamp(rint(wbuf[tid] / k_scale), -127.0f, 127.0f));
-    if (tid == 0u) k_sc[sc_dst] = half(k_scale);
+    tail_k_rot[rot_off + tid] = bfloat16_t(wbuf[tid]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     wbuf[tid] = float(v_val);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     dmlx_wht256_tg(wbuf, tid);
-    const float v_scale = max(dmlx_tg_absmax256(wbuf[tid], red, tid) / 127.0f, 1e-6f);
-    v_q8[q8_dst + tid] = char(clamp(rint(wbuf[tid] / v_scale), -127.0f, 127.0f));
-    if (tid == 0u) v_sc[sc_dst] = half(v_scale);
+    tail_v_rot[rot_off + tid] = bfloat16_t(wbuf[tid]);
 }
 
 // Unified FlashAttention verify softmax step (shared across single, partial, and paged partial).
@@ -958,29 +952,6 @@ kernel void q38_sdpa_verify_combine(
     const float av = float(bfloat16_t(acc / total));
     const float gv = float(q_pack[(uint(r) * 24u + uint(qh)) * 512u + 256u + d]);
     out[(uint(r) * 24u + uint(qh)) * 256u + d] = half(bfloat16_t(av * (1.0f / (1.0f + exp(-gv)))));
-}
-
-kernel void q38_sdpa_verify_q8(
-    const device bfloat16_t* q      [[buffer(0)]],
-    const device char* k_q8         [[buffer(1)]],
-    const device half* k_sc         [[buffer(2)]],
-    const device char* v_q8         [[buffer(3)]],
-    const device half* v_sc         [[buffer(4)]],
-    constant uint* params           [[buffer(5)]],
-    const device uchar* mask_in     [[buffer(6)]],
-    device half* out                [[buffer(7)]],
-    const device bfloat16_t* q_pack [[buffer(8)]],
-    uint3 tid3                      [[thread_position_in_threadgroup]],
-    uint3 tgid                      [[threadgroup_position_in_grid]]
-) {
-    threadgroup DmlxSdpaQ8Tg tg;
-    const uint qh = tgid.x, l = tgid.y;
-    const uint T = params[0], L = params[1], mask_prefix = params[2], q8_cap = params[3];
-    dmlx_sdpa_verify_q8_hd256_impl<false, half>(
-        q + (qh * 8u + l) * 256u, k_q8, k_sc, v_q8, v_sc,
-        q_pack + (l * 24u + qh) * 512u + 256u, mask_in, 0ul,
-        out + (l * 24u + qh) * 256u, tg,
-        qh / 6u, min(mask_prefix, T), T, mask_prefix, l, L, q8_cap, as_type<float>(params[4]), tid3.x);
 }
 
 kernel void q38_qmm_tile32_half(

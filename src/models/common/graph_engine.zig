@@ -20,8 +20,9 @@ const shaders = @import("../../metal_infer/shaders.zig");
 const pg = @import("../../metal_infer/metal_prefill_gemm.zig");
 const pa = @import("../../metal_infer/metal_prefill_attn.zig");
 const lmh_mod = @import("../../metal_infer/metal_lmhead.zig");
+const kv_cache = @import("../../metal_infer/metal_kv_cache.zig");
+const runtime_config = @import("../../runtime_config.zig");
 const nw = @import("native_weights.zig");
-const kv_slab = @import("kv_slab.zig");
 const sf = @import("../../native_loader/safetensors.zig");
 const gguf = @import("../../native_loader/gguf.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
@@ -98,6 +99,12 @@ pub const ModelRecipe = struct {
 };
 
 pub const INITIAL_KV_CAP: usize = 256;
+pub const SLIDING_RING_SLACK: usize = 512;
+
+fn slidingRingCap(window: usize, max_kv_cap: usize) usize {
+    const slack = @min(SLIDING_RING_SLACK, window);
+    return @min(max_kv_cap, window + slack);
+}
 
 pub const DmlxGraphPlan = struct {
     max_q_dim: usize,
@@ -105,6 +112,7 @@ pub const DmlxGraphPlan = struct {
     max_inter_dim: usize,
     max_head_dim: usize,
     max_kv_cap: usize,
+    max_sliding_chunk: usize = std.math.maxInt(usize),
     max_experts: usize = 0,
     max_top_k: usize = 0,
     max_moe_inter_dim: usize = 0,
@@ -122,6 +130,8 @@ pub const DmlxGraphPlan = struct {
         var max_k: usize = 0;
         var max_mi: usize = 0;
         var has_moe = false;
+        const max_kv_cap = @max(recipe.max_seq_len, @as(usize, 64));
+        var max_sliding_chunk: usize = std.math.maxInt(usize);
         for (recipe.layers) |lr| {
             if (lr.n_heads == 0 or lr.n_kv_heads == 0 or lr.head_dim == 0 or lr.head_dim > 512) {
                 return error.InvalidLayerRecipe;
@@ -132,6 +142,12 @@ pub const DmlxGraphPlan = struct {
             max_kv = @max(max_kv, lr.n_kv_heads * lr.head_dim);
             max_inter = @max(max_inter, lr.intermediate_size);
             max_hd = @max(max_hd, lr.head_dim);
+            if (lr.sliding_window > 0) {
+                const rcap = slidingRingCap(lr.sliding_window, max_kv_cap);
+                if (rcap > lr.sliding_window) {
+                    max_sliding_chunk = @min(max_sliding_chunk, rcap - lr.sliding_window);
+                }
+            }
             if (lr.moe) |m| {
                 if (m.num_experts == 0 or m.num_experts > 512) return error.InvalidMoeConfig;
                 if (m.top_k == 0 or m.top_k > 16 or m.top_k > m.num_experts) return error.InvalidMoeConfig;
@@ -148,7 +164,8 @@ pub const DmlxGraphPlan = struct {
             .max_kv_dim = max_kv,
             .max_inter_dim = max_inter,
             .max_head_dim = max_hd,
-            .max_kv_cap = @max(recipe.max_seq_len, @as(usize, 64)),
+            .max_kv_cap = max_kv_cap,
+            .max_sliding_chunk = max_sliding_chunk,
             .max_experts = max_e,
             .max_top_k = max_k,
             .max_moe_inter_dim = max_mi,
@@ -180,9 +197,7 @@ const LayerWeights = struct {
     shared_up_proj: nw.NativeLinear = .{},
     shared_down_proj: nw.NativeLinear = .{},
     shared_expert_gate: nw.NativeLinear = .{},
-    k_slab: DmlxBuf = .{},
-    v_slab: DmlxBuf = .{},
-    kv_cap: usize = 0,
+    kv: kv_cache.KvLayer = .{},
     layer_scalar: f32 = 1.0,
 
     fn deinit(self: *LayerWeights, rt: *MetalRuntime) void {
@@ -207,10 +222,25 @@ const LayerWeights = struct {
         self.shared_up_proj.deinit(rt);
         self.shared_down_proj.deinit(rt);
         self.shared_expert_gate.deinit(rt);
-        rt.freeBuf(&self.k_slab);
-        rt.freeBuf(&self.v_slab);
+        unregisterKvResidency(rt, &self.kv);
+        rt.residencyCommit();
+        self.kv.deinit();
     }
 };
+
+fn registerKvResidency(rt: *MetalRuntime, kv: *const kv_cache.KvLayer) void {
+    if (kv.k_data) |b| _ = rt_mod.dmlx_rt_register_external_buf(rt.handle, b, 0);
+    if (kv.v_data) |b| _ = rt_mod.dmlx_rt_register_external_buf(rt.handle, b, 0);
+    if (kv.k_meta) |b| _ = rt_mod.dmlx_rt_register_external_buf(rt.handle, b, 0);
+    if (kv.v_meta) |b| _ = rt_mod.dmlx_rt_register_external_buf(rt.handle, b, 0);
+}
+
+fn unregisterKvResidency(rt: *MetalRuntime, kv: *const kv_cache.KvLayer) void {
+    if (kv.k_data) |b| rt_mod.dmlx_rt_unregister_external_buf(rt.handle, b, 0);
+    if (kv.v_data) |b| rt_mod.dmlx_rt_unregister_external_buf(rt.handle, b, 0);
+    if (kv.k_meta) |b| rt_mod.dmlx_rt_unregister_external_buf(rt.handle, b, 0);
+    if (kv.v_meta) |b| rt_mod.dmlx_rt_unregister_external_buf(rt.handle, b, 0);
+}
 
 const GraphEmbedParams = extern struct { S: u32, H: u32, V: u32, scale: f32 };
 const GraphRmsParams = extern struct { S: u32, H: u32, eps: f32, unit_offset: u32 };
@@ -226,7 +256,9 @@ const GraphRopeKvParams = extern struct {
     has_k_norm: u32,
     unit_offset: u32,
     k_eq_v: u32,
-    _pad: u32 = 0,
+    kv_format: u32,
+    is_sliding: u32,
+    _pad0: u32 = 0,
     eps: f32,
     rope_theta: f32,
 };
@@ -238,6 +270,9 @@ const GraphAttnParams = extern struct {
     n_kv_heads: u32,
     head_dim: u32,
     sliding_window: u32,
+    kv_format: u32,
+    is_sliding: u32,
+    _pad0: u32 = 0,
     scale: f32,
 };
 const GraphActParams = extern struct { total: u32, is_geglu: u32 };
@@ -354,6 +389,7 @@ pub const DmlxGraphEngine = struct {
 
     kv_len: usize = 0,
     kv_cap: usize = 0,
+    kv_bits: u8 = 16,
 
     pub fn initFromStore(
         allocator: std.mem.Allocator,
@@ -582,7 +618,8 @@ pub const DmlxGraphEngine = struct {
             self.moe_dummy_f32 = try rt.allocBuf(@max(plan.max_experts, @as(usize, 64)) * @sizeOf(f32), false);
             @memset(self.moe_dummy_f32.asSlice(f32), 0.0);
         }
-        try self.ensureKvCap(@min(plan.max_kv_cap, INITIAL_KV_CAP));
+        self.kv_bits = runtime_config.defaultKvQuantBits();
+        try self.initKvLayers();
         try self.ensureScratch(32);
         rt.residencyCommit();
         return self;
@@ -729,15 +766,59 @@ pub const DmlxGraphEngine = struct {
         ce.runTg(self.p_rmsnorm, .{ x_buf, w_buf, out_buf, rp }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
     }
 
-    /// Execute a forward pass for `tokens[0..S]` (prefill, single-token decode, or
-    /// linear chain verify) in ONE Metal command buffer.
-    /// - Writes argmax token IDs for all `S` positions into `out_argmax_all` when non-null.
-    /// - Writes last-token F32 logits into `out_last_logits_f32` when non-null.
-    /// - Returns the greedy argmax token ID for the final position `S - 1`.
-    fn ensureKvCap(self: *DmlxGraphEngine, needed: usize) !void {
-        if (needed <= self.kv_cap) return;
-        if (needed > self.plan.max_kv_cap) return error.ContextLengthExceeded;
+    pub fn configureKvQuant(self: *DmlxGraphEngine, bits: u8) !void {
+        const eff: u8 = if (bits == 4 or bits == 8) bits else 16;
+        if (eff == self.kv_bits and self.kv_cap > 0) return;
+        self.rt.syncQueue();
+        for (self.layers) |*lw| unregisterKvResidency(self.rt, &lw.kv);
+        self.rt.residencyCommit();
+        for (self.layers) |*lw| lw.kv.deinit();
+        self.kv_bits = eff;
+        self.kv_len = 0;
+        self.kv_cap = 0;
+        try self.initKvLayers();
+        self.rt.residencyCommit();
+    }
 
+    /// Allocates fixed-cap BF16 ring `KvLayer`s for sliding-window layers and initial
+    /// quantized (`BF16 / Q8_GS32 / Q4_GS32`) `KvLayer`s for global full-attention layers.
+    fn initKvLayers(self: *DmlxGraphEngine) !void {
+        const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
+        const init_global_cap: i32 = @intCast(@min(self.plan.max_kv_cap, INITIAL_KV_CAP));
+        var has_global = false;
+        for (self.recipe.layers, 0..) |lr, li| {
+            const is_sliding: i32 = if (lr.sliding_window > 0) 1 else 0;
+            const cap: i32 = if (is_sliding != 0)
+                @intCast(slidingRingCap(lr.sliding_window, self.plan.max_kv_cap))
+            else
+                init_global_cap;
+            const fmt: kv_cache.KvFormat = if (is_sliding != 0)
+                .bf16
+            else
+                kv_cache.KvFormat.fromBits(@intCast(self.kv_bits), @intCast(lr.head_dim));
+            if (is_sliding == 0) has_global = true;
+            var kv = try kv_cache.KvLayer.alloc(
+                dev,
+                fmt,
+                @intCast(lr.n_kv_heads),
+                cap,
+                @intCast(lr.head_dim),
+                is_sliding,
+                null,
+                null,
+            );
+            kv.sliding_window = @intCast(lr.sliding_window);
+            registerKvResidency(self.rt, &kv);
+            self.layers[li].kv = kv;
+        }
+        self.kv_cap = if (has_global) @intCast(init_global_cap) else self.plan.max_kv_cap;
+    }
+
+    fn ensureKvCap(self: *DmlxGraphEngine, needed: usize) !void {
+        if (needed > self.plan.max_kv_cap) return error.ContextLengthExceeded;
+        if (needed <= self.kv_cap) return;
+
+        const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
         var new_cap: usize = if (self.kv_cap == 0)
             @min(self.plan.max_kv_cap, INITIAL_KV_CAP)
         else
@@ -746,29 +827,58 @@ pub const DmlxGraphEngine = struct {
         while (new_cap < needed) new_cap = @min(new_cap * 2, self.plan.max_kv_cap);
 
         if (self.kv_len > 0) self.rt.syncQueue();
-        defer self.rt.residencyCommit();
 
+        // Only global layers grow; sliding-window layers stay O(1) in their fixed ring slab.
+        const max_cap_i: i32 = @intCast(self.plan.max_kv_cap);
+        const need_i: i32 = @intCast(new_cap);
+        const valid_i: i32 = @intCast(self.kv_len);
         for (self.recipe.layers, 0..) |lr, li| {
-            if (self.layers[li].kv_cap >= new_cap) continue;
-            _ = try kv_slab.growStridedKvPair(
-                self.rt,
-                &self.layers[li].k_slab,
-                &self.layers[li].v_slab,
-                self.layers[li].kv_cap,
-                self.kv_len,
-                new_cap,
-                lr.n_kv_heads,
-                lr.head_dim * @sizeOf(u16),
-                new_cap,
-                1,
-                true,
-            );
-            self.layers[li].kv_cap = new_cap;
+            const kv = &self.layers[li].kv;
+            if (kv.is_sliding != 0 or kv.kv_cap >= need_i) continue;
+            var old_kv = kv_cache.KvLayer{};
+            if (!kv.ensureCapacityDeferred(dev, @intCast(lr.n_kv_heads), @intCast(lr.head_dim), need_i, valid_i, max_cap_i, null, &old_kv)) {
+                return error.OutOfMemory;
+            }
+            if (old_kv.k_data != null) {
+                unregisterKvResidency(self.rt, &old_kv);
+                registerKvResidency(self.rt, kv);
+                self.rt.residencyCommit();
+                old_kv.deinit();
+            }
         }
         self.kv_cap = new_cap;
     }
 
+    /// Execute a forward pass for `tokens[0..S]` (prefill, single-token decode, or
+    /// linear chain verify), chunking automatically to preserve sliding-window ring slack.
     pub fn forwardStep(
+        self: *DmlxGraphEngine,
+        tokens: []const u32,
+        out_argmax_all: ?[]i32,
+        out_last_logits_f32: ?[]f32,
+    ) !u32 {
+        if (tokens.len == 0) return error.EmptyTokenSlice;
+        const max_chunk = self.plan.max_sliding_chunk;
+        if (tokens.len <= max_chunk) {
+            return self.forwardStepSingleChunk(tokens, out_argmax_all, out_last_logits_f32);
+        }
+        var off: usize = 0;
+        var last_tok: u32 = 0;
+        while (off < tokens.len) {
+            const len = @min(max_chunk, tokens.len - off);
+            const is_last = (off + len == tokens.len);
+            const arg_slice: ?[]i32 = if (out_argmax_all) |dst| dst[off .. off + len] else null;
+            last_tok = try self.forwardStepSingleChunk(
+                tokens[off .. off + len],
+                arg_slice,
+                if (is_last) out_last_logits_f32 else null,
+            );
+            off += len;
+        }
+        return last_tok;
+    }
+
+    fn forwardStepSingleChunk(
         self: *DmlxGraphEngine,
         tokens: []const u32,
         out_argmax_all: ?[]i32,
@@ -818,21 +928,28 @@ pub const DmlxGraphEngine = struct {
 
         for (self.recipe.layers, 0..) |lr, li| {
             const lw = &self.layers[li];
+            const kv = &lw.kv;
+            const kv_fmt_u: u32 = @intCast(@intFromEnum(kv.format));
+            const is_sl_u: u32 = if (kv.is_sliding != 0) 1 else 0;
+            const k_meta_buf = kv.k_meta orelse self.dummy_norm.raw.mtl_buf;
+            const v_meta_buf = kv.v_meta orelse self.dummy_norm.raw.mtl_buf;
 
             self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, lw.input_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
             try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.q_proj, self.b_q.raw.mtl_buf, S);
             try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.k_proj, self.b_k.raw.mtl_buf, S);
             if (!lr.k_eq_v) try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.v_proj, self.b_v.raw.mtl_buf, S);
 
-            // Fused Q/K norm + RoPE + KV slab write
+            // Fused Q/K norm + RoPE + KvLayer write (BF16 / Q8_GS32 / Q4_GS32 + sliding ring)
             ce.runTg(self.p_qk_rope_kv, .{
                 self.b_q.raw.mtl_buf,
                 self.b_k.raw.mtl_buf,
                 if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
                 if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
                 if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                lw.k_slab.raw.mtl_buf,
-                lw.v_slab.raw.mtl_buf,
+                kv.k_data,
+                k_meta_buf,
+                kv.v_data,
+                v_meta_buf,
                 GraphRopeKvParams{
                     .S = @intCast(S),
                     .pos_start = @intCast(self.kv_len),
@@ -840,27 +957,34 @@ pub const DmlxGraphEngine = struct {
                     .n_kv_heads = @intCast(lr.n_kv_heads),
                     .head_dim = @intCast(lr.head_dim),
                     .rope_dim = @intCast(lr.rope_dim),
-                    .kv_cap = @intCast(self.kv_cap),
+                    .kv_cap = @intCast(kv.kv_cap),
                     .has_q_norm = if (lr.has_q_norm) 1 else 0,
                     .has_k_norm = if (lr.has_k_norm) 1 else 0,
                     .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
                     .k_eq_v = if (lr.k_eq_v) 1 else 0,
+                    .kv_format = kv_fmt_u,
+                    .is_sliding = is_sl_u,
                     .eps = self.recipe.rms_norm_eps,
                     .rope_theta = lr.rope_theta,
                 },
             }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
 
-            // GQA causal attention: fast shared FlashAttention for hd in {128, 256, 512}
+            // GQA causal attention: fast shared FlashAttention MMA for BF16 & Q8_GS32 on hd in {128, 256, 512}
             const eff_scale: f32 = if (lr.attn_scale > 0.0) lr.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(lr.head_dim))));
-            if (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) {
+            const use_mma_attn = (kv.format == .bf16 or kv.format == .q8_gs32) and
+                (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512);
+            if (use_mma_attn) {
                 const desc = pa.c_api.DmlxPrefillAttnDesc{
                     .q_buf = self.b_q.raw.mtl_buf,
-                    .k_slab = lw.k_slab.raw.mtl_buf,
-                    .v_slab = lw.v_slab.raw.mtl_buf,
+                    .k_slab = kv.k_data,
+                    .v_slab = kv.v_data,
                     .out_buf = self.b_attn_out.raw.mtl_buf,
+                    .k_meta = kv.k_meta,
+                    .v_meta = kv.v_meta,
+                    .kv_is_q8 = if (kv.format == .q8_gs32) 1 else 0,
                     .S = @intCast(S),
                     .old_kv_len = @intCast(self.kv_len),
-                    .kv_cap = @intCast(self.kv_cap),
+                    .kv_cap = @intCast(kv.kv_cap),
                     .n_heads = @intCast(lr.n_heads),
                     .n_kv_heads = @intCast(lr.n_kv_heads),
                     .head_dim = @intCast(lr.head_dim),
@@ -873,17 +997,21 @@ pub const DmlxGraphEngine = struct {
             } else {
                 ce.runTg(self.p_gqa_attn, .{
                     self.b_q.raw.mtl_buf,
-                    lw.k_slab.raw.mtl_buf,
-                    lw.v_slab.raw.mtl_buf,
+                    kv.k_data,
+                    k_meta_buf,
+                    kv.v_data,
+                    v_meta_buf,
                     self.b_attn_out.raw.mtl_buf,
                     GraphAttnParams{
                         .S = @intCast(S),
                         .old_kv_len = @intCast(self.kv_len),
-                        .kv_cap = @intCast(self.kv_cap),
+                        .kv_cap = @intCast(kv.kv_cap),
                         .n_heads = @intCast(lr.n_heads),
                         .n_kv_heads = @intCast(lr.n_kv_heads),
                         .head_dim = @intCast(lr.head_dim),
                         .sliding_window = @intCast(lr.sliding_window),
+                        .kv_format = kv_fmt_u,
+                        .is_sliding = is_sl_u,
                         .scale = eff_scale,
                     },
                 }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 32, 1, 1 });
@@ -2132,4 +2260,145 @@ test "DmlxGraphEngine declarative MoE handles fused gate_up_proj, topk_softmax+p
     try std.testing.expectEqual(@as(u32, 2), eng.b_topk_ids.asSlice(u32)[1]);
     try std.testing.expectEqual(cpu_best, gpu_t0);
     for (0..V) |v| try std.testing.expectApproxEqAbs(cpu_l0[v], gpu_l0[v], 0.04);
+}
+
+test "DmlxGraphEngine KvLayer sliding-window ring wraparound and Q8/Q4 quantization parity" {
+    const alloc = std.testing.allocator;
+    const tmp_path = "/tmp/dmlx_test_graph_kv_layer.safetensors";
+    defer _ = std.c.unlink(tmp_path);
+
+    const H: usize = 128;
+    const I: usize = 128;
+    const NH: usize = 2;
+    const NKV: usize = 1;
+    const HD: usize = 128; // exercises metal_prefill_attn MMA (BF16 + Q8_GS32 + ring) and graph_gqa_causal_attn (Q4_GS32)
+    const V: usize = 32;
+
+    var prng = std.Random.DefaultPrng.init(0xC4CA_8804);
+    const rng = prng.random();
+
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.4);
+    defer alloc.free(emb);
+    const ones_h = try alloc.alloc(f32, H);
+    defer alloc.free(ones_h);
+    @memset(ones_h, 1.0);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.15);
+    defer alloc.free(wq);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.15);
+    defer alloc.free(wk);
+    const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.15);
+    defer alloc.free(wv);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.15);
+    defer alloc.free(wo);
+    const wg = try tf.makeRandVec(alloc, rng, I * H, 0.15);
+    defer alloc.free(wg);
+    const wu = try tf.makeRandVec(alloc, rng, I * H, 0.15);
+    defer alloc.free(wu);
+    const wd = try tf.makeRandVec(alloc, rng, H * I, 0.15);
+    defer alloc.free(wd);
+
+    {
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, ones_h);
+        var nb: [128]u8 = undefined;
+        for (0..2) |li| {
+            try sb.addF32(try std.fmt.bufPrint(&nb, "model.layers.{d}.input_layernorm.weight", .{li}), &.{H}, ones_h);
+            try sb.addF32(try std.fmt.bufPrint(&nb, "model.layers.{d}.post_attention_layernorm.weight", .{li}), &.{H}, ones_h);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ NH * HD, H }, wq);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ NKV * HD, H }, wk);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ NKV * HD, H }, wv);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ H, NH * HD }, wo);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ I, H }, wg);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ I, H }, wu);
+            try sb.addBf16(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ H, I }, wd);
+        }
+        try sb.writeToFile(tmp_path);
+    }
+
+    var rt = try MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var store = try TensorStore.open(alloc, tmp_path);
+    defer store.deinit();
+    var pool = sf.FdPool.init(alloc);
+    defer pool.deinit();
+
+    // Layer 0: sliding window = 8 (ring_cap = 16); Layer 1: global full-attention (quantized Q8/Q4).
+    const lrs = [_]LayerRecipe{
+        .{ .n_heads = NH, .n_kv_heads = NKV, .head_dim = HD, .intermediate_size = I, .rope_dim = HD, .sliding_window = 8 },
+        .{ .n_heads = NH, .n_kv_heads = NKV, .head_dim = HD, .intermediate_size = I, .rope_dim = HD, .sliding_window = 0 },
+    };
+    const eng = try DmlxGraphEngine.initFromStore(alloc, &rt, .{
+        .arch_name = "kv_layer_hybrid_toy",
+        .vocab_size = V,
+        .hidden_size = H,
+        .max_seq_len = 64,
+        .tie_word_embeddings = true,
+        .layers = &lrs,
+    }, &store, &pool);
+    defer eng.deinit();
+
+    // 40 tokens => wraps layer 0's 16-slot ring buffer 2.5x while staying O(1) capacity.
+    var seq: [40]u32 = undefined;
+    for (0..40) |i| seq[i] = @intCast((i * 7 + 3) % V);
+
+    try eng.configureKvQuant(16);
+    try std.testing.expectEqual(kv_cache.KvFormat.bf16, eng.layers[0].kv.format);
+    try std.testing.expectEqual(@as(i32, 16), eng.layers[0].kv.kv_cap);
+    try std.testing.expectEqual(kv_cache.KvFormat.bf16, eng.layers[1].kv.format);
+    var l_bf16_chunked: [V]f32 = undefined;
+    _ = try eng.forwardStep(seq[0..39], null, null);
+    const t_bf16 = try eng.forwardStep(seq[39..40], null, &l_bf16_chunked);
+    try std.testing.expectEqual(@as(i32, 16), eng.layers[0].kv.kv_cap);
+
+    // Compare ring-wrapped BF16 against single-pass chunked prefill of all 40 tokens.
+    eng.reset();
+    var l_bf16_full: [V]f32 = undefined;
+    const t_bf16_full = try eng.forwardStep(&seq, null, &l_bf16_full);
+    try std.testing.expectEqual(t_bf16, t_bf16_full);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(l_bf16_chunked[v], l_bf16_full[v], 0.03);
+    const bf16_global_bytes = shim.c_api.dmlx_mtl_buf_length(eng.layers[1].kv.k_data.?);
+
+    // Q8_GS32 (single-copy on global layer 1 via metal_prefill_attn MMA; layer 0 remains BF16 ring).
+    try eng.configureKvQuant(8);
+    try std.testing.expectEqual(kv_cache.KvFormat.bf16, eng.layers[0].kv.format);
+    try std.testing.expectEqual(kv_cache.KvFormat.q8_gs32, eng.layers[1].kv.format);
+    var l_q8: [V]f32 = undefined;
+    _ = try eng.forwardStep(seq[0..39], null, null);
+    const t_q8 = try eng.forwardStep(seq[39..40], null, &l_q8);
+    try std.testing.expectEqual(t_bf16, t_q8);
+    const q8_global_bytes = shim.c_api.dmlx_mtl_buf_length(eng.layers[1].kv.k_data.?) + shim.c_api.dmlx_mtl_buf_length(eng.layers[1].kv.k_meta.?);
+    try std.testing.expect(q8_global_bytes * 10 < bf16_global_bytes * 6); // < 60% of BF16
+
+    // Q4_GS32 (single-copy on global layer 1 via graph_gqa_causal_attn; layer 0 remains BF16 ring).
+    try eng.configureKvQuant(4);
+    try std.testing.expectEqual(kv_cache.KvFormat.bf16, eng.layers[0].kv.format);
+    try std.testing.expectEqual(kv_cache.KvFormat.q4_gs32, eng.layers[1].kv.format);
+    var l_q4: [V]f32 = undefined;
+    _ = try eng.forwardStep(seq[0..39], null, null);
+    _ = try eng.forwardStep(seq[39..40], null, &l_q4);
+    const q4_global_bytes = shim.c_api.dmlx_mtl_buf_length(eng.layers[1].kv.k_data.?) + shim.c_api.dmlx_mtl_buf_length(eng.layers[1].kv.k_meta.?);
+    try std.testing.expect(q4_global_bytes * 10 < bf16_global_bytes * 4); // < 40% of BF16
+
+    // Check cosine similarity of Q8 and Q4 logits vs exact BF16 reference.
+    var dot8: f64 = 0;
+    var dot4: f64 = 0;
+    var nb: f64 = 0;
+    var n8: f64 = 0;
+    var n4: f64 = 0;
+    for (0..V) |v| {
+        const b: f64 = l_bf16_chunked[v];
+        const q8: f64 = l_q8[v];
+        const q4: f64 = l_q4[v];
+        dot8 += b * q8;
+        dot4 += b * q4;
+        nb += b * b;
+        n8 += q8 * q8;
+        n4 += q4 * q4;
+    }
+    const cos8 = dot8 / (@sqrt(nb) * @sqrt(n8));
+    const cos4 = dot4 / (@sqrt(nb) * @sqrt(n4));
+    try std.testing.expect(cos8 > 0.999);
+    try std.testing.expect(cos4 > 0.99);
 }

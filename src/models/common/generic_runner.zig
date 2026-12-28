@@ -81,6 +81,12 @@ pub const GenericNativeRunner = struct {
         self.spec.disable();
     }
 
+    pub fn configureKvQuant(self: *GenericNativeRunner, bits: u8) void {
+        self.engine.configureKvQuant(bits) catch |err| {
+            std.log.warn("[generic_native] configureKvQuant(bits={d}) failed: {}", .{ bits, err });
+        };
+    }
+
     pub fn forwardTokens(self: *GenericNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         const next_tok = try self.engine.forwardStep(tokens, null, out_logits_f32);
         if (self.engine.kv_len == tokens.len) {

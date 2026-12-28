@@ -11,6 +11,7 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const omni_nv = @import("../../metal_infer/qwen3_omni_verify.zig");
+const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const nw = @import("../common/native_weights.zig");
 const parallel_load = @import("../common/parallel_load.zig");
@@ -148,6 +149,13 @@ pub const NativeKvLayer = struct {
         self.cap = 0;
     }
 
+    pub fn freeSlabs(self: *NativeKvLayer, rt: *MetalRuntime) void {
+        rt.freeBuf(&self.k_cache);
+        rt.freeBuf(&self.v_cache);
+        self.cap = 0;
+        self.state_epoch +%= 1;
+    }
+
     pub fn ensureCap(self: *NativeKvLayer, rt: *MetalRuntime, needed: i32, used: i32) !void {
         const new_cap = try kv_slab.growStridedKvPair(
             rt,
@@ -227,7 +235,6 @@ pub const Qwen3OmniNativeRunner = struct {
     pending_reset: bool = false,
     pending_prefix_save: bool = false,
     pending_prefix_first_tok: u32 = 0,
-    sync_prefill_kv_next: bool = false,
     spec: native_spec.NativeSpecPlanner,
     batch_kv: [MAX_LAYERS]NativeBatchKvLayer = @splat(.{}),
     batch_slots: [MAX_BATCH_SLOTS]?*OmniSlotState = .{ null, null, null, null },
@@ -452,6 +459,22 @@ pub const Qwen3OmniNativeRunner = struct {
         return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
     }
 
+    fn ensureSlot0Kv(self: *Qwen3OmniNativeRunner, add_tokens: i32) !void {
+        if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng)) return;
+        const projected = self.pos + add_tokens;
+        if (self.kv_quant_bits == 8 and omni_nv.qwen3_omni_native_paged_kv_enabled(self.eng) and
+            projected > paged_kv_mod.pagedThresholdTokens())
+        {
+            var views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
+            for (0..MAX_LAYERS) |li| views[li] = self.kv[li].toView();
+            if (omni_nv.qwen3_omni_native_engage_paged_kv(self.eng, self.pos, &views) == 0) {
+                for (&self.kv) |*k| k.freeSlabs(&self.rt);
+                return;
+            }
+        }
+        for (&self.kv) |*k| try k.ensureCap(&self.rt, projected + 1, self.pos);
+    }
+
     pub fn forwardTokens(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         self.flushPendingPrefixSave();
@@ -480,30 +503,26 @@ pub const Qwen3OmniNativeRunner = struct {
                 }
                 run_tokens = tokens[snap.tokens.len..];
             } else {
+                omni_nv.qwen3_omni_native_paged_kv_reset(self.eng);
                 self.pos = 0;
                 for (&self.kv) |*k| k.state_epoch +%= 1;
                 self.active_tokens.clearRetainingCapacity();
-                self.sync_prefill_kv_next = false;
             }
         }
 
-        // Always keep BF16 mirror KV slabs sized for single-token Q8 write-through so
-        // prefix snapshots, B=1 -> B>=2 batch transitions, and Dual-SAM stay consistent.
-        for (&self.kv) |*k| try k.ensureCap(&self.rt, self.pos + @as(i32, @intCast(run_tokens.len)) + 1, self.pos);
+        try self.ensureSlot0Kv(@intCast(run_tokens.len));
         var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
         for (0..MAX_LAYERS) |li| kv_views[li] = self.kv[li].toView();
 
         var last_id: u32 = 0;
         if (run_tokens.len == 1) {
-            const sync_flag: i32 = if (self.sync_prefill_kv_next) 1 else 0;
-            self.sync_prefill_kv_next = false;
             if (out_logits_f32) |dst| {
                 if (omni_nv.qwen3_omni_native_decode_step(
                     self.eng,
                     run_tokens[0],
                     self.pos,
                     self.pos,
-                    sync_flag,
+                    0,
                     &kv_views,
                     self.logits_bf16_scratch.ptr,
                 ) != 0) return error.Qwen3OmniNativeDecodeFailed;
@@ -515,7 +534,7 @@ pub const Qwen3OmniNativeRunner = struct {
                     run_tokens[0],
                     self.pos,
                     self.pos,
-                    sync_flag,
+                    0,
                     &kv_views,
                     &out_id,
                 ) != 0) return error.Qwen3OmniNativeDecodeFailed;
@@ -580,7 +599,6 @@ pub const Qwen3OmniNativeRunner = struct {
                     out_id;
             }
         }
-        self.sync_prefill_kv_next = true;
         try self.active_tokens.appendSlice(self.allocator, run_tokens);
         if (is_new_prompt and self.active_tokens.items.len >= 16) {
             self.pending_prefix_first_tok = last_id;
@@ -783,7 +801,7 @@ pub const Qwen3OmniNativeRunner = struct {
         }
 
         const base_pos = self.pos;
-        for (&self.kv) |*k| try k.ensureCap(&self.rt, base_pos + @as(i32, @intCast(chain_len)) + 1, base_pos);
+        try self.ensureSlot0Kv(@intCast(chain_len));
         var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
         for (0..MAX_LAYERS) |li| kv_views[li] = self.kv[li].toView();
 
@@ -811,8 +829,12 @@ pub const Qwen3OmniNativeRunner = struct {
             if (acc_len >= chain_len or verify_ids[acc_len] != pred) break;
         }
 
+        if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng)) {
+            if (omni_nv.qwen3_omni_native_paged_kv_commit_chain(self.eng, @intCast(acc_len)) != 0) {
+                return error.Qwen3OmniNativeDecodeFailed;
+            }
+        }
         self.pos = base_pos + @as(i32, @intCast(acc_len));
-        self.sync_prefill_kv_next = true;
         try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
         self.spec.observeBypassRoundWithCal(self.spec.calibrationPtr(), 1, chain_len - 1, acc_len - 1, round_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
@@ -855,6 +877,7 @@ pub const Qwen3OmniNativeRunner = struct {
         const row_bytes: usize = 128 * 2;
         for (0..self.last_batch_len) |bi| {
             const slot = self.last_batch_slots[bi];
+            if (slot == 0 and omni_nv.qwen3_omni_native_paged_kv_active(self.eng)) continue;
             if (!self.slotInUse(slot)) continue;
             const pos_val = (self.slotPosPtr(slot) catch continue).*;
             if (pos_val <= 0) continue;
@@ -990,12 +1013,14 @@ pub const Qwen3OmniNativeRunner = struct {
             if (self.last_batch_len > 0) try self.flushBatchKvToSlots();
             const kv_arr = try self.slotKv(slot);
             const pos_ptr = try self.slotPosPtr(slot);
-            for (kv_arr) |*k| try k.ensureCap(&self.rt, pos_ptr.* + 2, pos_ptr.*);
+            if (slot == 0) {
+                try self.ensureSlot0Kv(1);
+            } else {
+                for (kv_arr) |*k| try k.ensureCap(&self.rt, pos_ptr.* + 2, pos_ptr.*);
+            }
             var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
             for (0..MAX_LAYERS) |li| kv_views[li] = kv_arr[li].toView();
-            const sync_flag: i32 = if (self.batch_dirty or (slot == 0 and self.sync_prefill_kv_next)) 1 else 0;
             self.batch_dirty = false;
-            if (slot == 0) self.sync_prefill_kv_next = false;
             const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
                 (if (ps[0].temperature > 0.0) ps[0] else null)
             else
@@ -1011,7 +1036,7 @@ pub const Qwen3OmniNativeRunner = struct {
                     anchors[0],
                     pos_ptr.*,
                     pos_ptr.*,
-                    sync_flag,
+                    0,
                     &kv_views,
                     self.logits_bf16_scratch.ptr,
                 ) != 0) return error.Qwen3OmniNativeDecodeFailed;
@@ -1026,7 +1051,7 @@ pub const Qwen3OmniNativeRunner = struct {
                     anchors[0],
                     pos_ptr.*,
                     pos_ptr.*,
-                    sync_flag,
+                    0,
                     &kv_views,
                     &out_id,
                 ) != 0) return error.Qwen3OmniNativeDecodeFailed;
@@ -1038,6 +1063,55 @@ pub const Qwen3OmniNativeRunner = struct {
                 try self.active_tokens.append(self.allocator, anchors[0]);
             }
             return;
+        }
+
+        // Slot 0 uses single-copy PagedKvStore once engaged; step it solo so BF16 batch_kv
+        // stays dedicated to non-paged slots without re-materializing BF16 slabs for slot 0.
+        if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng)) {
+            var s0_idx: ?usize = null;
+            for (active_slots, 0..) |sl, bi| {
+                if (sl == 0) {
+                    s0_idx = bi;
+                    break;
+                }
+            }
+            if (s0_idx) |idx0| {
+                const one_slot = [_]usize{0};
+                const one_anchor = [_]u32{anchors[idx0]};
+                const one_param: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[idx0 .. idx0 + 1] else null;
+                try self.stepBatchSpeculativeImpl(&one_slot, &one_anchor, one_param, out_tokens[idx0 .. idx0 + 1], out_counts[idx0 .. idx0 + 1]);
+
+                var rem_slots: [MAX_BATCH_SLOTS]usize = undefined;
+                var rem_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
+                var rem_params: [MAX_BATCH_SLOTS]generation.NativeSampleParams = undefined;
+                var rem_out: [MAX_BATCH_SLOTS][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+                var rem_counts: [MAX_BATCH_SLOTS]usize = undefined;
+                var rem_orig: [MAX_BATCH_SLOTS]usize = undefined;
+                var n_rem: usize = 0;
+                for (0..B) |bi| {
+                    if (bi == idx0) continue;
+                    rem_slots[n_rem] = active_slots[bi];
+                    rem_anchors[n_rem] = anchors[bi];
+                    if (sample_params) |ps| rem_params[n_rem] = ps[bi];
+                    rem_orig[n_rem] = bi;
+                    n_rem += 1;
+                }
+                if (n_rem > 0) {
+                    try self.stepBatchSpeculativeImpl(
+                        rem_slots[0..n_rem],
+                        rem_anchors[0..n_rem],
+                        if (sample_params != null) rem_params[0..n_rem] else null,
+                        rem_out[0..n_rem],
+                        rem_counts[0..n_rem],
+                    );
+                    for (0..n_rem) |ri| {
+                        const oi = rem_orig[ri];
+                        out_tokens[oi] = rem_out[ri];
+                        out_counts[oi] = rem_counts[ri];
+                    }
+                }
+                return;
+            }
         }
 
         const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
@@ -1170,12 +1244,11 @@ pub const Qwen3OmniNativeRunner = struct {
     }
 
     fn savePrefixSnapshotTokens(self: *Qwen3OmniNativeRunner, toks: []const u32, next_tok: ?u32) !void {
+        if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng)) return;
         if (toks.len < 16 or toks.len > MAX_SNAP_TOKENS) return;
         if (self.pos != @as(i32, @intCast(toks.len))) return;
         const est_bytes = toks.len * @sizeOf(u32) + MAX_LAYERS * 2 * 4 * toks.len * 128 * 2;
         if (est_bytes > self.prefix_slots.max_bytes) return;
-        // Under Q8 KV mode, single-token decode writes directly to Hadamard bank without
-        // growing the BF16 slab; skip snapshotting if BF16 slab does not cover `self.pos`.
         if (self.kv[0].cap < self.pos) return;
 
         if (self.prefix_slots.findExact(toks)) |idx| {
@@ -1213,6 +1286,7 @@ pub const Qwen3OmniNativeRunner = struct {
     }
 
     fn restorePrefixSnapshot(self: *Qwen3OmniNativeRunner, snap: *const PrefixSnap) !void {
+        omni_nv.qwen3_omni_native_paged_kv_reset(self.eng);
         for (&self.kv) |*k| try k.ensureCap(&self.rt, snap.pos + 1, 0);
         const pos_u: usize = @intCast(snap.pos);
         const head_used = pos_u * 128 * 2;
@@ -1228,7 +1302,6 @@ pub const Qwen3OmniNativeRunner = struct {
         }
         self.pos = snap.pos;
         for (&self.kv) |*k| k.state_epoch +%= 1;
-        self.sync_prefill_kv_next = true;
         self.active_tokens.clearRetainingCapacity();
         try self.active_tokens.appendSlice(self.allocator, snap.tokens);
     }
