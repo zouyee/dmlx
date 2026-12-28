@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""Self-tests for scripts/triage_benchmark.py parity and metadata invariants."""
+"""Self-tests for scripts/triage_benchmark.py and scripts/nax_ab_bench.py."""
 
 from __future__ import annotations
 
+import json
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
-import triage_benchmark as tb
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import nax_ab_bench as nab  # noqa: E402
+import triage_benchmark as tb  # noqa: E402
 
 
 def _make_summary(
@@ -20,7 +30,28 @@ def _make_summary(
     c1: int = 96,
     nax_gain: float = 2.5,
     cached_tokens: int = 0,
+    non_best_trial_cached: int = 0,
+    prefix_disable_check: dict | None = ...,
+    prefix_4k: dict | None = None,
 ) -> dict:
+    if prefix_disable_check is ...:
+        prefix_disable_check = {
+            "passed": True,
+            "first_s": 2.0,
+            "second_s": 2.01,
+            "second_cached_tokens": 0,
+            "pair_kv_reused_tokens": 0,
+            "pair_l2_hit_lines": 0,
+            "total_l2_hit_lines": 0,
+        }
+    if prefix_4k is None:
+        prefix_4k = {
+            "cold_s": 10.0,
+            "warm_s": 0.4,
+            "speedup_x": 25.0,
+            "warm_cached_tokens": 3900,
+            "warm_kv_reused_tokens": 3900,
+        }
     model_entry: dict = {
         "status": "PASS",
         "parity_exact_match": parity_exact,
@@ -38,7 +69,14 @@ def _make_summary(
             "gpu_mpp1_nax": {
                 "parity_completion_tokens": c1,
                 "prefill": [
-                    {"target": 256, "best": {"prefill_tok_s": 80.0 * nax_gain, "cached_tokens": cached_tokens}},
+                    {
+                        "target": 256,
+                        "trials": [
+                            {"prefill_tok_s": 70.0 * nax_gain, "cached_tokens": non_best_trial_cached},
+                            {"prefill_tok_s": 80.0 * nax_gain, "cached_tokens": cached_tokens},
+                        ],
+                        "best": {"prefill_tok_s": 80.0 * nax_gain, "cached_tokens": cached_tokens},
+                    },
                     {"target": 1024, "best": {"prefill_tok_s": 100.0 * nax_gain, "cached_tokens": 0}},
                     {"target": 4096, "best": {"prefill_tok_s": 95.0 * nax_gain, "cached_tokens": 0}},
                 ],
@@ -50,11 +88,13 @@ def _make_summary(
                     {"target": 1024, "best": {"prefill_tok_s": 100.0 * nax_gain, "cached_tokens": 0}},
                     {"target": 4096, "best": {"prefill_tok_s": 95.0 * nax_gain, "cached_tokens": 0}},
                 ],
-                "prefix_4k": {"cold_s": 10.0, "warm_s": 0.4, "speedup_x": 25.0},
+                "prefix_4k": prefix_4k,
                 "key_log_lines": ["prefill_gemm: metal4_mpp=true nax=true"],
             },
         },
     }
+    if prefix_disable_check is not None:
+        model_entry["prefix_disable_check"] = prefix_disable_check
     if is_moe is not None:
         model_entry["is_moe"] = is_moe
     if num_experts is not None:
@@ -111,7 +151,6 @@ class TriageBenchmarkTests(unittest.TestCase):
         self.assertEqual(a_opt_in, [])
 
     def test_moe_detected_from_metadata_not_label(self) -> None:
-        # Gemma-4-26B-A4B has num_experts=128 -> must use MoE 1.35x threshold, not dense 1.50x.
         doc = _make_summary(label="gemma4_26b", is_moe=True, num_experts=128, nax_gain=1.42)
         _, anomalies = tb.evaluate_summary(doc, expect_nax=True)
         self.assertEqual(anomalies, [])
@@ -120,6 +159,88 @@ class TriageBenchmarkTests(unittest.TestCase):
         doc = _make_summary(cached_tokens=135)
         _, anomalies = tb.evaluate_summary(doc, expect_nax=True)
         self.assertTrue(any(code == "COLD_PREFILL_CONTAMINATED" for _, code, _ in anomalies))
+
+    def test_cold_prefill_non_best_trial_contamination_rejected(self) -> None:
+        doc = _make_summary(cached_tokens=0, non_best_trial_cached=256)
+        _, anomalies = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertTrue(any(code == "COLD_PREFILL_CONTAMINATED" for _, code, _ in anomalies))
+
+    def test_skip_is_not_run_failed_and_fail_includes_error(self) -> None:
+        doc = _make_summary()
+        doc["models"]["missing_model"] = {"status": "SKIP", "reason": "missing /tmp/none"}
+        doc["models"]["broken_model"] = {"status": "FAIL", "error": "RuntimeError: port busy"}
+        lines, anomalies = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertTrue(any("missing_model | SKIP" in ln for ln in lines))
+        self.assertFalse(any(m == "missing_model" for m, _, _ in anomalies))
+        fail_anoms = [d for m, c, d in anomalies if m == "broken_model" and c == "RUN_FAILED"]
+        self.assertEqual(len(fail_anoms), 1)
+        self.assertIn("port busy", fail_anoms[0])
+
+    def test_missing_prefix_disable_check_flags_unverified(self) -> None:
+        doc = _make_summary(prefix_disable_check=None)
+        _, anomalies = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertTrue(any(code == "PREFIX_DISABLE_UNVERIFIED" for _, code, _ in anomalies))
+
+    def test_counter_leak_flags_prefix_disable_even_if_passed_true(self) -> None:
+        doc = _make_summary(
+            prefix_disable_check={
+                "passed": True,
+                "pair_kv_reused_tokens": 1480,
+                "pair_l2_hit_lines": 0,
+                "total_l2_hit_lines": 0,
+            }
+        )
+        _, anomalies = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertTrue(any(code == "PREFIX_DISABLE_LEAK" for _, code, _ in anomalies))
+
+    def test_prefix_4k_usage_missing_detected(self) -> None:
+        doc = _make_summary(
+            prefix_4k={
+                "cold_s": 10.0,
+                "warm_s": 0.4,
+                "speedup_x": 25.0,
+                "warm_cached_tokens": 0,
+                "warm_kv_reused_tokens": 3900,
+            }
+        )
+        _, anomalies = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertTrue(any(code == "PREFIX_USAGE_MISSING" for _, code, _ in anomalies))
+
+    def test_read_kv_prefix_stats_ignores_openai_token_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "srv.log"
+            log.write_text(
+                "\n".join([
+                    "info: [openai] token prefix cache hit: reused 500/600 tokens",
+                    "info: [qwen4_native] prefix cache hit: reused 1024/1100 tokens (delta=76)",
+                    "info: [qwen38_native] prefix cache exact hit: reused 256/256 tokens",
+                    "info: [qwen4_native] L2 NVMe prefix cache hit: reused 2048/2100 tokens (delta=52)",
+                ]),
+                encoding="utf-8",
+            )
+            kv_reused, l2_hits = nab.read_kv_prefix_stats(log)
+            self.assertEqual(kv_reused, 1024 + 256 + 2048)
+            self.assertEqual(l2_hits, 1)
+
+    def test_nax_ab_main_isolates_model_exceptions_and_writes_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+
+            def fake_run(_bin, label, _path, _out, _port, _targets):
+                if label == "qwen38_27b":
+                    raise RuntimeError("boom on qwen38")
+                return {"status": "SKIP", "reason": "missing", "prefix_disable_check": None}
+
+            with (
+                mock.patch.object(nab, "run_ab_for_model", side_effect=fake_run),
+                mock.patch.object(sys, "argv", ["nax_ab_bench.py", "--out-dir", str(out_dir), "--models", "qwen38_27b,qwen4_35b_a3b"]),
+            ):
+                rc = nab.main()
+            self.assertEqual(rc, 0)
+            saved = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["models"]["qwen38_27b"]["status"], "FAIL")
+            self.assertIn("boom on qwen38", saved["models"]["qwen38_27b"]["error"])
+            self.assertEqual(saved["models"]["qwen4_35b_a3b"]["status"], "SKIP")
 
 
 if __name__ == "__main__":

@@ -23,12 +23,14 @@ pub const ResponseStore = struct {
     /// Insertion order of ids (oldest first) for FIFO eviction. Entries
     /// reference the same owned id copies as `map` keys.
     order: std.ArrayList([]u8),
+    order_head: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) ResponseStore {
         return .{
             .allocator = allocator,
             .map = std.StringHashMap([]u8).init(allocator),
             .order = std.ArrayList([]u8).empty,
+            .order_head = 0,
         };
     }
 
@@ -67,12 +69,19 @@ pub const ResponseStore = struct {
             self.order.appendAssumeCapacity(id_copy);
         }
 
-        while (self.order.items.len > max_entries) {
-            const oldest = self.order.orderedRemove(0);
+        while (self.order.items.len - self.order_head > max_entries) {
+            const oldest = self.order.items[self.order_head];
+            self.order_head += 1;
             if (self.map.fetchRemove(oldest)) |kv| {
                 self.allocator.free(kv.key);
                 self.allocator.free(kv.value);
             }
+        }
+        if (self.order_head >= max_entries and self.order_head * 2 >= self.order.items.len) {
+            const rem = self.order.items.len - self.order_head;
+            std.mem.copyForwards([]u8, self.order.items[0..rem], self.order.items[self.order_head..]);
+            self.order.shrinkRetainingCapacity(rem);
+            self.order_head = 0;
         }
     }
 
@@ -89,9 +98,17 @@ pub const ResponseStore = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const kv = self.map.fetchRemove(id) orelse return false;
-        for (self.order.items, 0..) |oid, i| {
+        for (self.order.items[self.order_head..], self.order_head..) |oid, i| {
             if (oid.ptr == kv.key.ptr) {
-                _ = self.order.orderedRemove(i);
+                if (i == self.order_head) {
+                    self.order_head += 1;
+                    if (self.order_head == self.order.items.len) {
+                        self.order.clearRetainingCapacity();
+                        self.order_head = 0;
+                    }
+                } else {
+                    _ = self.order.orderedRemove(i);
+                }
                 break;
             }
         }

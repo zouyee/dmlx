@@ -132,10 +132,6 @@ pub const Metrics = struct {
         return total;
     }
 
-    pub fn addMtpDrafts(self: *Metrics, proposed: u64, accepted: u64) void {
-        self.addMtpRound(proposed, accepted, 0);
-    }
-
     pub fn addMtpRound(self: *Metrics, proposed: u64, accepted: u64, verify_us: u64) void {
         _ = self.mtp_drafts_total.fetchAdd(proposed, .monotonic);
         _ = self.mtp_accepted_drafts_total.fetchAdd(accepted, .monotonic);
@@ -283,7 +279,7 @@ test "render produces valid Prometheus text exposition" {
     m.recordRequest(Metrics.routeIndex("GET /health HTTP/1.1"), 200, 2_000_000_000);
     m.recordRequest(Metrics.routeIndex("POST /v1/chat/completions HTTP/1.1"), 400, 1_000_000);
     m.addTokenCounts(17, 42);
-    m.addMtpDrafts(10, 7);
+    m.addMtpRound(10, 7, 0);
     m.addPhases(.{ 2_000_000, 1_500_000_000, 500_000_000, null, null, null });
 
     const body = try m.render(allocator, 3, 1000, 1061);

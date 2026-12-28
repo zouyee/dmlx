@@ -17,56 +17,11 @@
 const std = @import("std");
 const structured_output = @import("structured_output.zig");
 
-pub const Splitter = struct {
-    allocator: std.mem.Allocator,
-    reasoning: std.ArrayList(u8) = .empty,
-    content: std.ArrayList(u8) = .empty,
-    tool: std.ArrayList(u8) = .empty,
-    pending: std.ArrayList(u8) = .empty,
-    header: std.ArrayList(u8) = .empty,
-    state: State = .header,
-    tool_eom_stop: bool = false,
+const MusePolicy = struct {
+    pub const max_marker: usize = 24;
+    pub const initial_state: structured_output.ChannelState = .header;
 
-    const State = enum { outside, header, reasoning, content, tool };
-    const max_marker = 24;
-
-    pub fn init(allocator: std.mem.Allocator) Splitter {
-        return .{ .allocator = allocator };
-    }
-
-    pub fn startInContent(self: *Splitter) void {
-        self.state = .content;
-    }
-
-    pub fn deinit(self: *Splitter) void {
-        self.reasoning.deinit(self.allocator);
-        self.content.deinit(self.allocator);
-        self.tool.deinit(self.allocator);
-        self.pending.deinit(self.allocator);
-        self.header.deinit(self.allocator);
-    }
-
-    pub fn feed(self: *Splitter, text: []const u8) !void {
-        try structured_output.feedPipeMarkers(max_marker, &self.pending, self.allocator, text, self);
-    }
-
-    pub fn finish(self: *Splitter) !void {
-        try self.emit(self.pending.items);
-        self.pending.clearRetainingCapacity();
-        self.state = .outside;
-    }
-
-    pub fn emit(self: *Splitter, text: []const u8) !void {
-        if (text.len == 0) return;
-        switch (self.state) {
-            .outside, .content => try self.content.appendSlice(self.allocator, text),
-            .header => try self.header.appendSlice(self.allocator, text),
-            .reasoning => try self.reasoning.appendSlice(self.allocator, text),
-            .tool => try self.tool.appendSlice(self.allocator, text),
-        }
-    }
-
-    fn classifyHeader(header: []const u8) State {
+    fn classifyHeader(header: []const u8) structured_output.ChannelState {
         const at = std.mem.indexOf(u8, header, "to=") orelse return .content;
         const rest = header[at + 3 ..];
         const end = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
@@ -78,7 +33,7 @@ pub const Splitter = struct {
         return .tool;
     }
 
-    pub fn applyMarker(self: *Splitter, m: []const u8) !bool {
+    pub fn applyMarker(self: anytype, m: []const u8) !bool {
         if (std.mem.eql(u8, m, "<|start|>")) {
             self.header.clearRetainingCapacity();
             self.state = .header;
@@ -106,6 +61,8 @@ pub const Splitter = struct {
         return true;
     }
 };
+
+pub const Splitter = structured_output.ChannelSplitter(MusePolicy);
 
 test "Muse Splitter: splits to=self, to=commentary, to=tool, and to=user for any chunking" {
     const allocator = std.testing.allocator;

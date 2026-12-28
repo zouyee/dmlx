@@ -12,7 +12,7 @@ const std = @import("std");
 /// Generated token text may contain partial UTF-8 sequences (byte-level BPE
 /// tokens split at a max_tokens boundary). JSON must be valid Unicode, so
 /// invalid bytes are replaced with U+FFFD instead of being copied verbatim.
-pub fn jsonEscapeInto(list: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
+pub fn jsonEscapeInto(list: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
     try list.ensureUnusedCapacity(allocator, text.len);
     var i: usize = 0;
     while (i < text.len) {
@@ -37,9 +37,8 @@ pub fn jsonEscapeInto(list: *std.ArrayList(u8), allocator: std.mem.Allocator, te
             '\t' => try list.appendSlice(allocator, "\\t"),
             else => {
                 if (ch < 0x20) {
-                    var buf: [6]u8 = undefined;
-                    const s = try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{ch});
-                    try list.appendSlice(allocator, s);
+                    const hex = "0123456789abcdef";
+                    try list.appendSlice(allocator, &.{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0xF] });
                 } else {
                     const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch {
                         try list.appendSlice(allocator, "\xEF\xBF\xBD");
@@ -152,6 +151,3 @@ pub fn detectArchitecture(config_json: []const u8) []const u8 {
     }
     return "LlamaForCausalLM";
 }
-
-/// Keep-alive threshold in milliseconds (5 seconds).
-pub const keep_alive_threshold_ms: i64 = 5000;

@@ -261,10 +261,6 @@ pub const EnergyVad = struct {
         return .none;
     }
 
-    pub fn checkBargeIn(self: *EnergyVad, pcm16_le: []const u8) bool {
-        return self.checkBargeInVerdict(pcm16_le) == .confirm_cancel;
-    }
-
     /// Promote a confirmed mid-stream barge-in into active speech state so
     /// subsequent `feedPcm16` calls emit `.pause_prefetch` and `.speech_stopped`
     /// as soon as the interrupting user finishes speaking.
@@ -320,6 +316,20 @@ fn loadCpuTensor(allocator: std.mem.Allocator, index: *const native_st.TensorInd
     };
 }
 
+inline fn dotF32Simd(a: []const f32, b: []const f32) f32 {
+    const Vec8 = @Vector(8, f32);
+    var acc_v: Vec8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= a.len) : (i += 8) {
+        const av: Vec8 = a[i..][0..8].*;
+        const bv: Vec8 = b[i..][0..8].*;
+        acc_v = @mulAdd(Vec8, av, bv, acc_v);
+    }
+    var acc: f32 = @reduce(.Add, acc_v);
+    while (i < a.len) : (i += 1) acc += a[i] * b[i];
+    return acc;
+}
+
 fn conv1dCpu(
     allocator: std.mem.Allocator,
     x: []const f32,
@@ -359,9 +369,7 @@ fn conv1dCpu(
                 if (t_in < 0 or t_in >= @as(isize, @intCast(l_in))) continue;
                 const x_row = x[@as(usize, @intCast(t_in)) * c_in ..][0..c_in];
                 const w_row = w.data[w_oc_base + k * c_in ..][0..c_in];
-                for (0..c_in) |ic| {
-                    acc += x_row[ic] * w_row[ic];
-                }
+                acc += dotF32Simd(x_row, w_row);
             }
             if (apply_relu and acc < 0.0) acc = 0.0;
             out[t_out * c_out + oc] = acc;
@@ -556,12 +564,9 @@ pub const SileroVad = struct {
         for (0..steps) |step| {
             const x_step = c4.data[step * c4_dim ..][0..c4_dim];
             for (0..4 * lstm_hidden) |g| {
-                var acc = self.lstm_bias.data[g];
                 const wx_row = self.lstm_wx.data[g * c4_dim ..][0..c4_dim];
-                for (0..c4_dim) |j| acc += wx_row[j] * x_step[j];
                 const wh_row = self.lstm_wh.data[g * lstm_hidden ..][0..lstm_hidden];
-                for (0..lstm_hidden) |j| acc += wh_row[j] * self.hidden[j];
-                gates[g] = acc;
+                gates[g] = self.lstm_bias.data[g] + dotF32Simd(wx_row, x_step) + dotF32Simd(wh_row, &self.hidden);
             }
             for (0..lstm_hidden) |j| {
                 const ig = sigmoidF32(gates[j]);
@@ -706,10 +711,6 @@ pub const VoiceActivityDetector = struct {
 
     pub fn checkBargeInVerdict(self: *VoiceActivityDetector, pcm16_le: []const u8) BargeInVerdict {
         return self.energy.checkBargeInVerdict(pcm16_le);
-    }
-
-    pub fn checkBargeIn(self: *VoiceActivityDetector, pcm16_le: []const u8) bool {
-        return self.energy.checkBargeIn(pcm16_le);
     }
 
     pub fn promoteBargeInToActiveSpeech(self: *VoiceActivityDetector, buffered_bytes: usize, peak_rms: f32) void {

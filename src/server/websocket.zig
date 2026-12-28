@@ -90,7 +90,8 @@ pub fn writeAllNonBlocking(fd: std.posix.fd_t, io: std.Io, data: []const u8) !vo
     }
 }
 
-/// Send an unmasked server-to-client WebSocket frame.
+/// Send an unmasked server-to-client WebSocket frame, coalescing header + small
+/// payloads into one syscall to halve per-frame kernel overhead.
 pub fn writeFrame(fd: std.posix.fd_t, io: std.Io, opcode: Opcode, payload: []const u8) !void {
     var hdr: [10]u8 = undefined;
     hdr[0] = 0x80 | @as(u8, @intFromEnum(opcode));
@@ -106,10 +107,19 @@ pub fn writeFrame(fd: std.posix.fd_t, io: std.Io, opcode: Opcode, payload: []con
         std.mem.writeInt(u64, hdr[2..10], @intCast(payload.len), .big);
         hdr_len = 10;
     }
-    try writeAllNonBlocking(fd, io, hdr[0..hdr_len]);
-    if (payload.len > 0) {
-        try writeAllNonBlocking(fd, io, payload);
+    if (payload.len == 0) {
+        try writeAllNonBlocking(fd, io, hdr[0..hdr_len]);
+        return;
     }
+    var stack_frame: [4096]u8 = undefined;
+    if (hdr_len + payload.len <= stack_frame.len) {
+        @memcpy(stack_frame[0..hdr_len], hdr[0..hdr_len]);
+        @memcpy(stack_frame[hdr_len .. hdr_len + payload.len], payload);
+        try writeAllNonBlocking(fd, io, stack_frame[0 .. hdr_len + payload.len]);
+        return;
+    }
+    try writeAllNonBlocking(fd, io, hdr[0..hdr_len]);
+    try writeAllNonBlocking(fd, io, payload);
 }
 
 pub fn writeTextFrame(fd: std.posix.fd_t, io: std.Io, text: []const u8) !void {

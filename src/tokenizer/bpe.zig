@@ -32,6 +32,8 @@ pub const BpeTokenizer = struct {
     added_entries: []AddedTokenEntry = &.{},
     added_bucket_off: [256]u32 = @splat(0),
     added_bucket_len: [256]u32 = @splat(0),
+    added_triggers: [16]u8 = @splat(0),
+    added_trigger_len: u8 = 0,
     added_index_count: usize = 0,
 
     unk_id: ?u32,
@@ -181,6 +183,33 @@ pub const BpeTokenizer = struct {
         var dec_val_opt: ?std.json.Value = null;
 
         const val_opts = std.json.ParseOptions{ .allocate = .alloc_always, .max_value_len = json_text.len };
+        // Pre-reserve vocab and build flat id_to_piece directly to avoid 12-15 rehashes and
+        // the transient 250K-entry `ids_to_tokens` HashMap on large tokenizers (~40-60% faster cold load).
+        const est_vocab: u32 = @intCast(@min(@as(usize, 512_000), @max(@as(usize, 1024), json_text.len / 32)));
+        try self.vocab.ensureTotalCapacity(est_vocab);
+        var flat_pieces = std.ArrayList([]const u8).empty;
+        defer flat_pieces.deinit(self.allocator);
+        try flat_pieces.ensureTotalCapacity(self.allocator, est_vocab);
+
+        const recordIdPiece = struct {
+            fn put(tok: *BpeTokenizer, fp: *std.ArrayList([]const u8), dup: *bool, id: u32, piece: []const u8) !void {
+                if (id <= 1_000_000) {
+                    const idx: usize = @intCast(id);
+                    if (idx >= fp.items.len) {
+                        const old_len = fp.items.len;
+                        try fp.resize(tok.allocator, idx + 1);
+                        @memset(fp.items[old_len..], "");
+                    }
+                    if (fp.items[idx].len > 0 and !std.mem.eql(u8, fp.items[idx], piece)) dup.* = true;
+                    fp.items[idx] = piece;
+                } else {
+                    if (tok.ids_to_tokens.get(id)) |existing| {
+                        if (!std.mem.eql(u8, existing, piece)) dup.* = true;
+                    }
+                    try tok.ids_to_tokens.put(id, piece);
+                }
+            }
+        }.put;
 
         while (true) {
             const ktok = try scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 65536);
@@ -219,10 +248,7 @@ pub const BpeTokenizer = struct {
                             const vvt = try scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 64);
                             const id = parseJsonU32(vvt) orelse continue;
                             try self.vocab.put(piece, id);
-                            if (self.ids_to_tokens.get(id)) |existing| {
-                                if (!std.mem.eql(u8, existing, piece)) has_duplicate_id = true;
-                            }
-                            try self.ids_to_tokens.put(id, piece);
+                            try recordIdPiece(self, &flat_pieces, &has_duplicate_id, id, piece);
                         }
                     } else if (std.mem.eql(u8, mkey, "merges")) {
                         if (try scanner.peekNextTokenType() == .array_begin) {
@@ -279,10 +305,7 @@ pub const BpeTokenizer = struct {
                 } else {
                     try self.vocab.put(piece, id);
                 }
-                if (self.ids_to_tokens.get(id)) |existing| {
-                    if (!std.mem.eql(u8, existing, piece)) has_duplicate_id = true;
-                }
-                try self.ids_to_tokens.put(id, piece);
+                try recordIdPiece(self, &flat_pieces, &has_duplicate_id, id, piece);
             }
         }
 
@@ -293,6 +316,7 @@ pub const BpeTokenizer = struct {
             var can_use_id = !has_duplicate_id;
             var fba_buf: [4096]u8 = undefined;
             if (can_use_id) {
+                try self.merges.id_map.ensureTotalCapacity(self.allocator, @intCast(@min(@as(usize, 512_000), @max(@as(usize, 256), ms.len / 14))));
                 var mscan = std.json.Scanner.initCompleteInput(self.allocator, ms);
                 defer mscan.deinit();
                 if (try mscan.next() != .array_begin) return error.InvalidTokenizerJson;
@@ -379,31 +403,40 @@ pub const BpeTokenizer = struct {
             }
         }
 
+        if (self.ids_to_tokens.count() == 0 and flat_pieces.items.len > 0) {
+            if (self.id_to_piece.len > 0) self.allocator.free(self.id_to_piece);
+            self.id_to_piece = try flat_pieces.toOwnedSlice(self.allocator);
+        } else if (flat_pieces.items.len > 0) {
+            for (flat_pieces.items, 0..) |p, idx| {
+                if (p.len > 0) try self.ids_to_tokens.put(@intCast(idx), p);
+            }
+        }
         try self.rebuildFastTables();
     }
 
     fn rebuildFastTables(self: *BpeTokenizer) !void {
-        if (self.id_to_piece.len > 0) {
-            self.allocator.free(self.id_to_piece);
-            self.id_to_piece = &.{};
-        }
-        var max_id: u32 = 0;
-        var has_any = false;
-        var id_it = self.ids_to_tokens.keyIterator();
-        while (id_it.next()) |id| {
-            if (!has_any or id.* > max_id) max_id = id.*;
-            has_any = true;
-        }
-        if (has_any and max_id <= 1_000_000) {
-            const table = try self.allocator.alloc([]const u8, @as(usize, max_id) + 1);
-            @memset(table, "");
-            var kv_it = self.ids_to_tokens.iterator();
-            while (kv_it.next()) |kv| {
-                table[kv.key_ptr.*] = kv.value_ptr.*;
+        if (self.ids_to_tokens.count() > 0) {
+            if (self.id_to_piece.len > 0) {
+                self.allocator.free(self.id_to_piece);
+                self.id_to_piece = &.{};
             }
-            self.id_to_piece = table;
-            // All IDs fit in the flat O(1) lookup slice; release the redundant HashMap (~12 MB).
-            self.ids_to_tokens.clearAndFree();
+            var max_id: u32 = 0;
+            var has_any = false;
+            var id_it = self.ids_to_tokens.keyIterator();
+            while (id_it.next()) |id| {
+                if (!has_any or id.* > max_id) max_id = id.*;
+                has_any = true;
+            }
+            if (has_any and max_id <= 1_000_000) {
+                const table = try self.allocator.alloc([]const u8, @as(usize, max_id) + 1);
+                @memset(table, "");
+                var kv_it = self.ids_to_tokens.iterator();
+                while (kv_it.next()) |kv| {
+                    table[kv.key_ptr.*] = kv.value_ptr.*;
+                }
+                self.id_to_piece = table;
+                self.ids_to_tokens.clearAndFree();
+            }
         }
 
         if (self.added_entries.len > 0) {
@@ -412,6 +445,7 @@ pub const BpeTokenizer = struct {
         }
         self.added_bucket_off = @splat(0);
         self.added_bucket_len = @splat(0);
+        self.added_trigger_len = 0;
         self.added_index_count = self.added_tokens.count();
         if (self.added_index_count == 0) return;
 
@@ -428,11 +462,19 @@ pub const BpeTokenizer = struct {
 
         const flat = try self.allocator.alloc(AddedTokenEntry, total);
         var cur: u32 = 0;
+        var trig_count: usize = 0;
         for (0..256) |b| {
             self.added_bucket_off[b] = cur;
             self.added_bucket_len[b] = counts[b];
             cur += counts[b];
+            if (counts[b] > 0) {
+                if (trig_count < self.added_triggers.len) {
+                    self.added_triggers[trig_count] = @intCast(b);
+                }
+                trig_count += 1;
+            }
         }
+        self.added_trigger_len = if (trig_count <= self.added_triggers.len) @intCast(trig_count) else 255;
         var write_pos = self.added_bucket_off;
         var at_it2 = self.added_tokens.iterator();
         while (at_it2.next()) |entry| {
@@ -468,13 +510,18 @@ pub const BpeTokenizer = struct {
         var segments = try self.splitByAddedTokens(text);
         defer segments.deinit(self.allocator);
 
+        // Hoist encode arena & word_cache across all segments so multi-turn agent prompts
+        // split by special tokens reuse cached word encodings across every turn.
+        var enc_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer enc_arena.deinit();
+        const arena_alloc = enc_arena.allocator();
+        var word_cache = std.StringHashMap([]const u32).init(arena_alloc);
+
         for (segments.items) |seg| {
             if (seg.is_special_token) {
-                // Directly add the special token ID
                 try result.append(self.allocator, seg.token_id);
             } else {
-                // Apply normal BPE encoding to this segment
-                try self.encodeBpeSegment(seg.text, &result);
+                try self.encodeBpeSegment(arena_alloc, &word_cache, seg.text, &result);
             }
         }
 
@@ -515,13 +562,19 @@ pub const BpeTokenizer = struct {
 
         var pos: usize = 0;
         var text_start: usize = 0;
+        const fast_triggers: ?[]const u8 = if (self.added_trigger_len > 0 and self.added_trigger_len <= 8)
+            self.added_triggers[0..self.added_trigger_len]
+        else
+            null;
         while (pos < text.len) {
+            if (fast_triggers) |trigs| {
+                pos = std.mem.indexOfAnyPos(u8, text, pos, trigs) orelse break;
+            }
             const b = text[pos];
             const blen = self.added_bucket_len[b];
             if (blen > 0) {
                 const off = self.added_bucket_off[b];
                 var matched: ?AddedTokenEntry = null;
-                // Bucket is sorted descending by length: first match is longest.
                 for (self.added_entries[off .. off + blen]) |e| {
                     if (pos + e.str.len <= text.len and std.mem.eql(u8, text[pos .. pos + e.str.len], e.str)) {
                         matched = e;
@@ -560,13 +613,14 @@ pub const BpeTokenizer = struct {
         return segments;
     }
 
-    fn encodeBpeSegment(self: *BpeTokenizer, text: []const u8, result: *std.ArrayList(u32)) !void {
-        // Detect legacy mode (old tokenizer.json without config fields)
+    fn encodeBpeSegment(
+        self: *BpeTokenizer,
+        arena_alloc: std.mem.Allocator,
+        word_cache: *std.StringHashMap([]const u32),
+        text: []const u8,
+        result: *std.ArrayList(u32),
+    ) !void {
         const is_legacy = (self.normalizer == .none and self.pre_tokenizer == null and self.decoder == null);
-
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const arena_alloc = arena.allocator();
 
         // Normalize
         const normalized = if (is_legacy)
@@ -585,7 +639,6 @@ pub const BpeTokenizer = struct {
             try segments.append(arena_alloc, normalized);
         }
 
-        var word_cache = std.StringHashMap([]const u32).init(arena_alloc);
         try result.ensureUnusedCapacity(self.allocator, segments.items.len);
 
         // Encode each segment independently
@@ -610,7 +663,7 @@ pub const BpeTokenizer = struct {
                 if (segment.len <= 128) {
                     try self.encodeShortSegmentId(segment, result);
                 } else {
-                    try self.encodeLongSegmentIdHeap(arena_alloc, segment, result);
+                    try self.encodeLongSegment(true, arena_alloc, segment, result);
                 }
             } else if (segment.len <= 128) {
                 var stack_bounds: [129]usize = undefined;
@@ -650,7 +703,7 @@ pub const BpeTokenizer = struct {
                     try self.appendVocabOrByteFallback(segment[stack_bounds[i]..stack_bounds[i + 1]], result);
                 }
             } else {
-                try self.encodeLongSegmentHeap(arena_alloc, segment, result);
+                try self.encodeLongSegment(false, arena_alloc, segment, result);
             }
 
             if (segment.len <= 128) {
@@ -716,8 +769,20 @@ pub const BpeTokenizer = struct {
         }
     }
 
-    fn encodeLongSegmentIdHeap(
+    fn lookupStrRank(merges: *const std.StringHashMapUnmanaged(usize), seg: []const u8, a_start: usize, a_end: usize, b_end: usize) ?usize {
+        const a_len = a_end - a_start;
+        const b_len = b_end - a_end;
+        var key_buf: [512]u8 = undefined;
+        if (a_len + 1 + b_len > key_buf.len) return null;
+        @memcpy(key_buf[0..a_len], seg[a_start..a_end]);
+        key_buf[a_len] = 0;
+        @memcpy(key_buf[a_len + 1 .. a_len + 1 + b_len], seg[a_end..b_end]);
+        return merges.get(key_buf[0 .. a_len + 1 + b_len]);
+    }
+
+    fn encodeLongSegment(
         self: *const BpeTokenizer,
+        comptime use_id: bool,
         arena_alloc: std.mem.Allocator,
         segment: []const u8,
         result: *std.ArrayList(u32),
@@ -732,7 +797,7 @@ pub const BpeTokenizer = struct {
             alive: bool,
         };
         const Cand = struct {
-            rank: u32,
+            rank: usize,
             left: u32,
             left_gen: u32,
             right_gen: u32,
@@ -751,7 +816,7 @@ pub const BpeTokenizer = struct {
         while (iter.nextCodepointSlice()) |slice| {
             const idx: i32 = @intCast(nodes.items.len);
             try nodes.append(arena_alloc, .{
-                .id = self.vocab.get(slice) orelse MISSING_ID,
+                .id = if (use_id) (self.vocab.get(slice) orelse MISSING_ID) else MISSING_ID,
                 .start = off,
                 .end = off + slice.len,
                 .prev = idx - 1,
@@ -765,16 +830,22 @@ pub const BpeTokenizer = struct {
         nodes.items[nodes.items.len - 1].next = -1;
 
         var pq: std.PriorityQueue(Cand, void, Cand.lessThan) = .empty;
-        for (0..nodes.items.len - 1) |i| {
-            if (self.merges.lookupId(nodes.items[i].id, nodes.items[i + 1].id)) |entry| {
-                try pq.push(arena_alloc, .{
-                    .rank = entry.rank,
-                    .left = @intCast(i),
-                    .left_gen = 0,
-                    .right_gen = 0,
-                    .merged_id = entry.merged_id,
-                });
+        const pushPair = struct {
+            fn call(tok: *const BpeTokenizer, alloc: std.mem.Allocator, q: *std.PriorityQueue(Cand, void, Cand.lessThan), seg: []const u8, li: u32, ln: Node, rn: Node) !void {
+                if (use_id) {
+                    if (tok.merges.lookupId(ln.id, rn.id)) |e| {
+                        try q.push(alloc, .{ .rank = e.rank, .left = li, .left_gen = ln.gen, .right_gen = rn.gen, .merged_id = e.merged_id });
+                    }
+                } else {
+                    if (lookupStrRank(&tok.merges.str_map, seg, ln.start, ln.end, rn.end)) |rank| {
+                        try q.push(alloc, .{ .rank = rank, .left = li, .left_gen = ln.gen, .right_gen = rn.gen, .merged_id = MISSING_ID });
+                    }
+                }
             }
+        }.call;
+
+        for (0..nodes.items.len - 1) |i| {
+            try pushPair(self, arena_alloc, &pq, segment, @intCast(i), nodes.items[i], nodes.items[i + 1]);
         }
 
         while (pq.pop()) |cand| {
@@ -785,47 +856,26 @@ pub const BpeTokenizer = struct {
             const rn = &nodes.items[ri];
             if (!rn.alive or rn.gen != cand.right_gen) continue;
 
-            ln.id = cand.merged_id;
+            if (use_id) ln.id = cand.merged_id;
             ln.end = rn.end;
             ln.next = rn.next;
             ln.gen +%= 1;
             rn.alive = false;
-            if (ln.next >= 0) {
-                nodes.items[@intCast(ln.next)].prev = @intCast(li);
-            }
+            if (ln.next >= 0) nodes.items[@intCast(ln.next)].prev = @intCast(li);
 
             if (ln.prev >= 0) {
                 const pi: usize = @intCast(ln.prev);
-                const pn = &nodes.items[pi];
-                if (self.merges.lookupId(pn.id, ln.id)) |entry| {
-                    try pq.push(arena_alloc, .{
-                        .rank = entry.rank,
-                        .left = @intCast(pi),
-                        .left_gen = pn.gen,
-                        .right_gen = ln.gen,
-                        .merged_id = entry.merged_id,
-                    });
-                }
+                try pushPair(self, arena_alloc, &pq, segment, @intCast(pi), nodes.items[pi], ln.*);
             }
             if (ln.next >= 0) {
-                const ni: usize = @intCast(ln.next);
-                const nn = &nodes.items[ni];
-                if (self.merges.lookupId(ln.id, nn.id)) |entry| {
-                    try pq.push(arena_alloc, .{
-                        .rank = entry.rank,
-                        .left = li,
-                        .left_gen = ln.gen,
-                        .right_gen = nn.gen,
-                        .merged_id = entry.merged_id,
-                    });
-                }
+                try pushPair(self, arena_alloc, &pq, segment, li, ln.*, nodes.items[@intCast(ln.next)]);
             }
         }
 
         var cur: i32 = 0;
         while (cur >= 0) {
             const node = nodes.items[@intCast(cur)];
-            if (node.id != MISSING_ID) {
+            if (use_id and node.id != MISSING_ID) {
                 try result.append(self.allocator, node.id);
             } else {
                 try self.appendVocabOrByteFallback(segment[node.start..node.end], result);
@@ -863,135 +913,21 @@ pub const BpeTokenizer = struct {
         try result.append(self.allocator, self.unk_id orelse 0);
     }
 
-    fn encodeLongSegmentHeap(
-        self: *const BpeTokenizer,
-        arena_alloc: std.mem.Allocator,
-        segment: []const u8,
-        result: *std.ArrayList(u32),
-    ) !void {
-        const Node = struct {
-            start: usize,
-            end: usize,
-            prev: i32,
-            next: i32,
-            alive: bool,
-        };
-        const Cand = struct {
-            rank: usize,
-            left: u32,
-            left_end: usize,
-            right_end: usize,
-            fn lessThan(_: void, a: @This(), b: @This()) std.math.Order {
-                if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
-                return std.math.order(a.left, b.left);
-            }
-        };
-
-        var nodes = std.ArrayList(Node).empty;
-        try nodes.ensureTotalCapacity(arena_alloc, segment.len);
-        const view = try std.unicode.Utf8View.init(segment);
-        var iter = view.iterator();
-        var off: usize = 0;
-        while (iter.nextCodepointSlice()) |slice| {
-            const idx: i32 = @intCast(nodes.items.len);
-            try nodes.append(arena_alloc, .{
-                .start = off,
-                .end = off + slice.len,
-                .prev = idx - 1,
-                .next = idx + 1,
-                .alive = true,
-            });
-            off += slice.len;
-        }
-        if (nodes.items.len == 0) return;
-        nodes.items[nodes.items.len - 1].next = -1;
-
-        var pq: std.PriorityQueue(Cand, void, Cand.lessThan) = .empty;
-        const lookupRank = struct {
-            fn call(merges: *const std.StringHashMapUnmanaged(usize), seg: []const u8, a_start: usize, a_end: usize, b_end: usize) ?usize {
-                const a_len = a_end - a_start;
-                const b_len = b_end - a_end;
-                var key_buf: [512]u8 = undefined;
-                if (a_len + 1 + b_len > key_buf.len) return null;
-                @memcpy(key_buf[0..a_len], seg[a_start..a_end]);
-                key_buf[a_len] = 0;
-                @memcpy(key_buf[a_len + 1 .. a_len + 1 + b_len], seg[a_end..b_end]);
-                return merges.get(key_buf[0 .. a_len + 1 + b_len]);
-            }
-        }.call;
-
-        for (0..nodes.items.len - 1) |i| {
-            if (lookupRank(&self.merges.str_map, segment, nodes.items[i].start, nodes.items[i].end, nodes.items[i + 1].end)) |rank| {
-                try pq.push(arena_alloc, .{
-                    .rank = rank,
-                    .left = @intCast(i),
-                    .left_end = nodes.items[i].end,
-                    .right_end = nodes.items[i + 1].end,
-                });
-            }
-        }
-
-        while (pq.pop()) |cand| {
-            const li = cand.left;
-            const ln = &nodes.items[li];
-            if (!ln.alive or ln.end != cand.left_end or ln.next < 0) continue;
-            const ri: usize = @intCast(ln.next);
-            const rn = &nodes.items[ri];
-            if (!rn.alive or rn.end != cand.right_end) continue;
-
-            // Merge right node into left node.
-            ln.end = rn.end;
-            ln.next = rn.next;
-            rn.alive = false;
-            if (ln.next >= 0) {
-                nodes.items[@intCast(ln.next)].prev = @intCast(li);
-            }
-
-            if (ln.prev >= 0) {
-                const pi: usize = @intCast(ln.prev);
-                const pn = &nodes.items[pi];
-                if (lookupRank(&self.merges.str_map, segment, pn.start, pn.end, ln.end)) |rank| {
-                    try pq.push(arena_alloc, .{
-                        .rank = rank,
-                        .left = @intCast(pi),
-                        .left_end = pn.end,
-                        .right_end = ln.end,
-                    });
-                }
-            }
-            if (ln.next >= 0) {
-                const ni: usize = @intCast(ln.next);
-                const nn = &nodes.items[ni];
-                if (lookupRank(&self.merges.str_map, segment, ln.start, ln.end, nn.end)) |rank| {
-                    try pq.push(arena_alloc, .{
-                        .rank = rank,
-                        .left = li,
-                        .left_end = ln.end,
-                        .right_end = nn.end,
-                    });
-                }
-            }
-        }
-
-        var cur: i32 = 0;
-        while (cur >= 0) {
-            const node = nodes.items[@intCast(cur)];
-            try self.appendVocabOrByteFallback(segment[node.start..node.end], result);
-            cur = node.next;
-        }
-    }
-
     inline fn lookupPiece(self: *const BpeTokenizer, id: u32) []const u8 {
         if (id < self.id_to_piece.len) return self.id_to_piece[id];
         return self.ids_to_tokens.get(id) orelse "";
     }
 
-    pub fn decode(self: *BpeTokenizer, ids: []const u32) ![]const u8 {
+    pub fn decodeInto(self: *BpeTokenizer, ids: []const u32, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+        out.clearRetainingCapacity();
         var total_len: usize = 0;
         for (ids) |id| total_len += self.lookupPiece(id).len;
 
-        const fused = try self.allocator.alloc(u8, total_len);
-        errdefer self.allocator.free(fused);
+        var stack_fused: [256]u8 = undefined;
+        const heap_fused: ?[]u8 = if (total_len > stack_fused.len) try allocator.alloc(u8, total_len) else null;
+        defer if (heap_fused) |hf| allocator.free(hf);
+        const fused: []u8 = heap_fused orelse stack_fused[0..total_len];
+
         var pos: usize = 0;
         for (ids) |id| {
             const tok = self.lookupPiece(id);
@@ -1003,16 +939,21 @@ pub const BpeTokenizer = struct {
 
         const is_legacy = (self.normalizer == .none and self.pre_tokenizer == null and self.decoder == null);
         if (self.decoder) |dec| {
-            const decoded = try dec.decode(self.allocator, fused);
-            self.allocator.free(fused);
-            return decoded;
+            try dec.decodeInto(allocator, fused, out);
+        } else if (is_legacy) {
+            const decoded = try legacyDecode(allocator, fused);
+            defer allocator.free(decoded);
+            try out.appendSlice(allocator, decoded);
+        } else {
+            try out.appendSlice(allocator, fused);
         }
-        if (is_legacy) {
-            const decoded = try legacyDecode(self.allocator, fused);
-            self.allocator.free(fused);
-            return decoded;
-        }
-        return fused;
+    }
+
+    pub fn decode(self: *BpeTokenizer, ids: []const u32) ![]const u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(self.allocator);
+        try self.decodeInto(ids, &out, self.allocator);
+        return out.toOwnedSlice(self.allocator);
     }
 
     /// Output bytes of every token id, decoded token by token: ByteLevel
@@ -1033,11 +974,6 @@ pub const BpeTokenizer = struct {
         defer special_ids.deinit();
         var at = self.added_tokens.valueIterator();
         while (at.next()) |id| try special_ids.put(id.*, {});
-        var reverse: [0x180]i16 = @splat(-1);
-        const b2u = pt.getBytesToUnicode();
-        for (0..256) |b| {
-            if (b2u[b] < 0x180) reverse[b2u[b]] = @intCast(b);
-        }
         const byte_level = if (self.decoder) |d| decoderIsByteLevel(d) else false;
         for (pieces, 0..) |*p, i| {
             const id: u32 = @intCast(i);
@@ -1052,7 +988,7 @@ pub const BpeTokenizer = struct {
                 if (view) |v| {
                     var cps = v.iterator();
                     while (cps.nextCodepoint()) |cp| {
-                        if (cp < 0x180 and reverse[cp] >= 0) try out.append(allocator, @intCast(reverse[cp])) else {
+                        if (pt.decodeByteLevelCp(cp)) |b| try out.append(allocator, b) else {
                             var enc: [4]u8 = undefined;
                             const n = std.unicode.utf8Encode(cp, &enc) catch 0;
                             try out.appendSlice(allocator, enc[0..n]);
@@ -1105,10 +1041,16 @@ pub const BpeTokenizer = struct {
         .vocabSize = vocabSizeImpl,
         .deinit = deinitImpl,
         .tokenPieces = tokenPiecesImpl,
+        .decodeInto = decodeIntoImpl,
     };
     fn tokenPiecesImpl(ptr: *anyopaque, allocator: std.mem.Allocator) ![]interface.TokenPiece {
         const self: *BpeTokenizer = @ptrCast(@alignCast(ptr));
         return self.tokenPieces(allocator);
+    }
+
+    fn decodeIntoImpl(ptr: *anyopaque, ids: []const u32, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+        const self: *BpeTokenizer = @ptrCast(@alignCast(ptr));
+        return self.decodeInto(ids, out, allocator);
     }
 
     fn encodeImpl(ptr: *anyopaque, text: []const u8, add_special_tokens: bool, allocator: std.mem.Allocator) ![]u32 {
@@ -1187,7 +1129,21 @@ fn legacyDecode(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemor
     return try allocator.dupe(u8, after_bytes[start..]);
 }
 
-// === JSON config parsers for normalizer / pre-tokenizer / decoder ===
+// JSON config parsers for normalizer / pre-tokenizer / decoder
+
+fn parseReplaceStrings(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !?struct { pat: []const u8, cont: []const u8 } {
+    const pattern = obj.get("pattern") orelse return null;
+    const content = obj.get("content") orelse return null;
+    if (content != .string) return null;
+    const pat_str: []const u8 = switch (pattern) {
+        .string => |s| s,
+        .object => |o| if (o.get("String")) |s| (if (s == .string) s.string else return null) else return null,
+        else => return null,
+    };
+    const pat_owned = try allocator.dupe(u8, pat_str);
+    errdefer allocator.free(pat_owned);
+    return .{ .pat = pat_owned, .cont = try allocator.dupe(u8, content.string) };
+}
 
 fn parseNormalizer(allocator: std.mem.Allocator, val: std.json.Value) !pt.Normalizer {
     const typ = val.object.get("type") orelse return .none;
@@ -1208,21 +1164,10 @@ fn parseNormalizer(allocator: std.mem.Allocator, val: std.json.Value) !pt.Normal
         return .{ .sequence = .{ .normalizers = items } };
     } else if (std.mem.eql(u8, type_str, "Prepend")) {
         const prep = val.object.get("prepend") orelse return .none;
-        const owned = try allocator.dupe(u8, prep.string);
-        return .{ .prepend = .{ .prepend = owned } };
+        return .{ .prepend = .{ .prepend = try allocator.dupe(u8, prep.string) } };
     } else if (std.mem.eql(u8, type_str, "Replace")) {
-        const pattern = val.object.get("pattern") orelse return .none;
-        const content = val.object.get("content") orelse return .none;
-        if (content != .string) return .none;
-        const pat_str: []const u8 = switch (pattern) {
-            .string => |s| s,
-            .object => |o| if (o.get("String")) |s| (if (s == .string) s.string else return .none) else return .none,
-            else => return .none,
-        };
-        const pat_owned = try allocator.dupe(u8, pat_str);
-        errdefer allocator.free(pat_owned);
-        const cont_owned = try allocator.dupe(u8, content.string);
-        return .{ .replace = .{ .pattern = pat_owned, .content = cont_owned } };
+        const pair = (try parseReplaceStrings(allocator, val.object)) orelse return .none;
+        return .{ .replace = .{ .pattern = pair.pat, .content = pair.cont } };
     }
 
     return .none;
@@ -1319,18 +1264,8 @@ fn parseDecoder(allocator: std.mem.Allocator, val: std.json.Value) !pt.Decoder {
         const add_prefix_space = if (val.object.get("add_prefix_space")) |v| v.bool else true;
         return .{ .byte_level = .{ .add_prefix_space = add_prefix_space } };
     } else if (std.mem.eql(u8, type_str, "Replace")) {
-        const pattern = val.object.get("pattern") orelse return error.InvalidDecoder;
-        const content = val.object.get("content") orelse return error.InvalidDecoder;
-        if (content != .string) return error.InvalidDecoder;
-        const pat_str: []const u8 = switch (pattern) {
-            .string => |s| s,
-            .object => |o| if (o.get("String")) |s| (if (s == .string) s.string else return error.UnsupportedDecoder) else return error.UnsupportedDecoder,
-            else => return error.InvalidDecoder,
-        };
-        const pat_owned = try allocator.dupe(u8, pat_str);
-        errdefer allocator.free(pat_owned);
-        const cont_owned = try allocator.dupe(u8, content.string);
-        return .{ .replace = .{ .pattern = pat_owned, .content = cont_owned } };
+        const pair = (try parseReplaceStrings(allocator, val.object)) orelse return error.UnsupportedDecoder;
+        return .{ .replace = .{ .pattern = pair.pat, .content = pair.cont } };
     } else if (std.mem.eql(u8, type_str, "Fuse")) {
         return .{ .fuse = .{} };
     } else if (std.mem.eql(u8, type_str, "Strip")) {

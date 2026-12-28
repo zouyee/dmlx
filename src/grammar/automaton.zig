@@ -166,10 +166,6 @@ pub const Automaton = struct {
         return self.continues.items[state];
     }
 
-    pub fn stateCount(self: *const Automaton) usize {
-        return self.sets.items.len;
-    }
-
     pub fn step(self: *Automaton, state: u32, b: u8) !u32 {
         const idx = @as(usize, state) * 256 + b;
         const cached = self.trans.items[idx];

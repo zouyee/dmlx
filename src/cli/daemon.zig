@@ -564,53 +564,32 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 defer allocator.free(p);
                 if (catalog.isCompleteInstall(io, p, e) and found_count < found_entries.len) {
                     const badge: []const u8 = blk: {
-                        if (std.mem.startsWith(u8, e.alias, "qwen4-")) {
-                            var has_ds2 = false;
-                            var has_df2 = false;
-                            if (catalog.find("qwen4-35b-a3b-dspine2-b8")) |ce| {
-                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                                    allocator.free(cp);
-                                    has_ds2 = true;
+                        const Probe = struct {
+                            fn isInstalled(alloc: std.mem.Allocator, io2: std.Io, alias: []const u8) !bool {
+                                const ce = catalog.find(alias) orelse return false;
+                                if (try catalog.installedPath(alloc, io2, ce)) |cp| {
+                                    alloc.free(cp);
+                                    return true;
                                 }
+                                return false;
                             }
-                            if (catalog.find("qwen4-35b-a3b-dflash2")) |ce| {
-                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                                    allocator.free(cp);
-                                    has_df2 = true;
-                                }
-                            }
-                            if (has_ds2 and has_df2) break :blk "[DSpine2/DF2]";
-                            if (has_ds2) break :blk "[DSpine2]";
-                            if (has_df2) break :blk "[DFlash2]";
-                            break :blk "[plain]";
-                        }
-                        if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) {
-                            var has_ds = false;
-                            var has_df = false;
-                            if (catalog.find("qwen3.8-27b-dspine")) |ce| {
-                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                                    allocator.free(cp);
-                                    has_ds = true;
-                                }
-                            }
-                            if (catalog.find("qwen3.8-27b-dflash2")) |ce| {
-                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                                    allocator.free(cp);
-                                    has_df = true;
-                                }
-                            }
-                            if (has_ds and has_df) break :blk "[DSpine/DF2]";
-                            if (has_ds) break :blk "[DSpine]";
-                            if (has_df) break :blk "[DFlash2]";
+                        };
+                        const dual_specs = [_]struct { pfx: []const u8, a: []const u8, b: []const u8, both: []const u8, only_a: []const u8 }{
+                            .{ .pfx = "qwen4-", .a = "qwen4-35b-a3b-dspine2-b8", .b = "qwen4-35b-a3b-dflash2", .both = "[DSpine2/DF2]", .only_a = "[DSpine2]" },
+                            .{ .pfx = "qwen3.8-", .a = "qwen3.8-27b-dspine", .b = "qwen3.8-27b-dflash2", .both = "[DSpine/DF2]", .only_a = "[DSpine]" },
+                        };
+                        for (dual_specs) |sp| {
+                            if (!std.mem.startsWith(u8, e.alias, sp.pfx)) continue;
+                            const has_a = try Probe.isInstalled(allocator, io, sp.a);
+                            const has_b = try Probe.isInstalled(allocator, io, sp.b);
+                            if (has_a and has_b) break :blk sp.both;
+                            if (has_a) break :blk sp.only_a;
+                            if (has_b) break :blk "[DFlash2]";
                             break :blk "[plain]";
                         }
                         if (e.companion) |comp| {
-                            if (catalog.find(comp)) |ce| {
-                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                                    allocator.free(cp);
-                                    if (std.mem.indexOf(u8, comp, "dflash2") != null) break :blk "[DFlash2]";
-                                    break :blk "[MTP]";
-                                }
+                            if (try Probe.isInstalled(allocator, io, comp)) {
+                                break :blk if (std.mem.indexOf(u8, comp, "dflash2") != null) "[DFlash2]" else "[MTP]";
                             }
                         }
                         break :blk "[plain]";

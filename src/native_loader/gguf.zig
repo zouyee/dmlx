@@ -470,49 +470,6 @@ pub const GgufStore = struct {
         try self.dequantRowsF32(pool, name, row_start, row_count, tmp, scratch_alloc);
         for (tmp, dst_f16) |v, *d| d.* = sf.f32ToF16(v);
     }
-
-    /// Stream and repack any supported GGUF 2D weight tensor directly into dmlx's
-    /// native MLX Q4_G64 affine layout (`w_u32`, `scales_bf16`, `biases_bf16`).
-    pub fn repackToMlxQ4G64(
-        self: *const GgufStore,
-        pool: ?*sf.FdPool,
-        name: []const u8,
-        dst_w_u32: []u32,
-        dst_scales_bf16: []u16,
-        dst_biases_bf16: []u16,
-        scratch_alloc: std.mem.Allocator,
-    ) !void {
-        const info = self.tensors.get(name) orelse return error.TensorNotFound;
-        const n_rows = info.rows();
-        const n_cols = info.cols();
-        if (n_cols == 0 or (n_cols % 64) != 0) return error.UnalignedColumnDim;
-        const n_groups = n_cols / 64;
-        if (dst_w_u32.len != n_rows * (n_cols / 8) or
-            dst_scales_bf16.len != n_rows * n_groups or
-            dst_biases_bf16.len != n_rows * n_groups)
-        {
-            return error.UnexpectedTensorSize;
-        }
-
-        const chunk_rows: usize = @min(n_rows, 64);
-        const row_buf = try scratch_alloc.alloc(f32, chunk_rows * n_cols);
-        defer scratch_alloc.free(row_buf);
-
-        var r: usize = 0;
-        while (r < n_rows) {
-            const take = @min(chunk_rows, n_rows - r);
-            try self.dequantRowsF32(pool, name, r, take, row_buf[0 .. take * n_cols], scratch_alloc);
-            quantizeRowsF32ToMlxQ4G64(
-                row_buf[0 .. take * n_cols],
-                take,
-                n_cols,
-                dst_w_u32[r * (n_cols / 8) .. (r + take) * (n_cols / 8)],
-                dst_scales_bf16[r * n_groups .. (r + take) * n_groups],
-                dst_biases_bf16[r * n_groups .. (r + take) * n_groups],
-            );
-            r += take;
-        }
-    }
 };
 
 /// Quantize dense F32 rows `[rows, cols]` (`cols % 64 == 0`) into dmlx affine Q4_G64.
@@ -833,10 +790,6 @@ const FileCursor = struct {
         return count;
     }
 
-    fn skipMetaValue(self: *FileCursor, vt: MetaValueType) anyerror!void {
-        return self.skipMetaValueDepth(vt, 0);
-    }
-
     fn skipMetaValueDepth(self: *FileCursor, vt: MetaValueType, depth: u8) anyerror!void {
         switch (vt) {
             .uint8, .int8, .bool_val => try self.skipBytes(1),
@@ -1029,8 +982,8 @@ test "GgufStore parses v3 metadata and dequantizes Q8_0, Q4_K, Q6_K, IQ4_NL, Q2_
     var w_q4: [32]u32 = undefined;
     var s_bf16: [4]u16 = undefined;
     var b_bf16: [4]u16 = undefined;
-    try store.repackToMlxQ4G64(&pool, "t_q4k", &w_q4, &s_bf16, &b_bf16, alloc);
     try store.dequantRowsF32(&pool, "t_q4k", 0, 1, &out256, alloc);
+    quantizeRowsF32ToMlxQ4G64(&out256, 1, 256, &w_q4, &s_bf16, &b_bf16);
     for (0..4) |g| {
         const s = sf.bf16ToF32(s_bf16[g]);
         const b_val = sf.bf16ToF32(b_bf16[g]);

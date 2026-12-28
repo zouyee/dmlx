@@ -22,11 +22,6 @@ const writeSSEHeaders = sse_mod.writeSSEHeaders;
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
 
-pub const abortStream = turn_mod.abortStream;
-pub const peerClosed = turn_mod.peerClosed;
-pub const watchDisconnect = turn_mod.watchDisconnect;
-pub const keepAliveLoop = turn_mod.keepAliveLoop;
-
 pub fn handleStreamingCompletion(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -104,12 +99,31 @@ pub fn handleStreamingCompletion(
     const tool_family = openai_mod.toolFamily(state, req.model);
     const tool_marker: ?[]const u8 = if (tool_system != null) structured_output.toolOpenMarker(tool_family) else null;
     const buffer_for_tools = tool_system != null;
-    const ToolMode = enum { deciding, streaming, buffering };
-    var tool_mode: ToolMode = .deciding;
-    var buffered = std.ArrayList(u8).empty;
-    defer buffered.deinit(allocator);
-    var holdback = std.ArrayList(u8).empty;
-    defer holdback.deinit(allocator);
+    var tool_filter = structured_output.ToolMarkerFilter.init(allocator, tool_marker);
+    defer tool_filter.deinit();
+    var deciding_prefix = true;
+    const EmitCtx = struct {
+        ka: *turn_mod.KeepAlive,
+        sse: *sse_mod.SSEWriter,
+        chunk_buf: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+        completion_id: u64,
+        created: u64,
+        escaped_model: []const u8,
+        fn emit(c: *@This(), slice: []const u8) !void {
+            c.ka.stop();
+            try sendContentChunk(c.sse, c.chunk_buf, c.allocator, c.completion_id, c.created, c.escaped_model, slice, null);
+        }
+    };
+    var emit_ctx = EmitCtx{
+        .ka = &ka,
+        .sse = &sse,
+        .chunk_buf = &chunk_buf,
+        .allocator = allocator,
+        .completion_id = completion_id,
+        .created = created,
+        .escaped_model = escaped_model.items,
+    };
 
     var think_filter = structured_output.QwenThinkFilter.init(allocator, !openai_mod.isThinkingDisabled(state, req) and tool_family == .qwen);
     defer think_filter.deinit();
@@ -182,64 +196,37 @@ pub fn handleStreamingCompletion(
 
             if (buffer_for_tools) {
                 if (tool_marker) |marker| {
-                    if (tool_mode == .streaming) {
-                        try holdback.appendSlice(allocator, text);
-                    } else {
-                        try buffered.appendSlice(allocator, text);
-                    }
-                    while (true) {
-                        switch (tool_mode) {
-                            .deciding => {
-                                const trimmed = std.mem.trimStart(u8, buffered.items, " \t\n\r");
-                                const n = @min(trimmed.len, marker.len);
-                                if (std.mem.eql(u8, trimmed[0..n], marker[0..n])) {
-                                    if (trimmed.len >= marker.len) tool_mode = .buffering;
-                                    break;
-                                }
-                                tool_mode = .streaming;
-                                try holdback.appendSlice(allocator, buffered.items);
-                                buffered.clearRetainingCapacity();
-                            },
-                            .streaming => {
-                                if (std.mem.indexOf(u8, holdback.items, marker)) |p| {
-                                    if (p > 0) {
-                                        ka.stop();
-                                        sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, holdback.items[0..p], null) catch {
-                                            turn.abort();
-                                            return;
-                                        };
-                                    }
-                                    try buffered.appendSlice(allocator, holdback.items[p..]);
-                                    holdback.clearRetainingCapacity();
-                                    tool_mode = .buffering;
-                                } else {
-                                    const keep = structured_output.suffixPrefixHoldback(holdback.items, marker);
-                                    const flush_len = structured_output.utf8SafePrefixLen(holdback.items, holdback.items.len - keep);
-                                    if (flush_len > 0) {
-                                        ka.stop();
-                                        sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, holdback.items[0..flush_len], null) catch {
-                                            turn.abort();
-                                            return;
-                                        };
-                                        const rest = holdback.items.len - flush_len;
-                                        std.mem.copyForwards(u8, holdback.items[0..rest], holdback.items[flush_len..]);
-                                        holdback.shrinkRetainingCapacity(rest);
-                                    }
-                                }
-                                break;
-                            },
-                            .buffering => break,
-                        }
-                    }
-                    if (!e.is_final) continue;
-                    ka.stop();
-                    if (tool_mode == .streaming) {
-                        if (holdback.items.len > 0) {
-                            sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, holdback.items, null) catch {
+                    if (deciding_prefix) {
+                        try tool_filter.buffered.appendSlice(allocator, text);
+                        const trimmed = std.mem.trimStart(u8, tool_filter.buffered.items, " \t\n\r");
+                        const n = @min(trimmed.len, marker.len);
+                        if (std.mem.eql(u8, trimmed[0..n], marker[0..n])) {
+                            if (trimmed.len >= marker.len) {
+                                deciding_prefix = false;
+                                tool_filter.buffering = true;
+                            }
+                        } else {
+                            deciding_prefix = false;
+                            const init_bytes = try tool_filter.buffered.toOwnedSlice(allocator);
+                            defer allocator.free(init_bytes);
+                            tool_filter.feed(init_bytes, &emit_ctx, EmitCtx.emit) catch {
                                 turn.abort();
                                 return;
                             };
                         }
+                    } else {
+                        tool_filter.feed(text, &emit_ctx, EmitCtx.emit) catch {
+                            turn.abort();
+                            return;
+                        };
+                    }
+                    if (!e.is_final) continue;
+                    ka.stop();
+                    if (!deciding_prefix and !tool_filter.buffering) {
+                        tool_filter.flushHoldback(&emit_ctx, EmitCtx.emit) catch {
+                            turn.abort();
+                            return;
+                        };
                         sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "", finish_str.?) catch {
                             turn.abort();
                             return;
@@ -248,13 +235,13 @@ pub fn handleStreamingCompletion(
                         break;
                     }
                 } else {
-                    try buffered.appendSlice(allocator, text);
+                    try tool_filter.buffered.appendSlice(allocator, text);
                     if (!e.is_final) continue;
                     ka.stop();
                 }
                 const finish = finish_str.?;
                 var sent = false;
-                if (tool_calling_mod.parse(allocator, buffered.items, tool_family) catch null) |pr| {
+                if (tool_calling_mod.parse(allocator, tool_filter.buffered.items, tool_family) catch null) |pr| {
                     defer pr.deinit();
                     if (pr.calls.len > 0) {
                         const calls_json = try openai_mod.formatToolCallsDeltaJson(allocator, pr.calls);
@@ -268,7 +255,7 @@ pub fn handleStreamingCompletion(
                     }
                 }
                 if (!sent) {
-                    sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, buffered.items, finish) catch {
+                    sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, tool_filter.buffered.items, finish) catch {
                         turn.abort();
                         return;
                     };
@@ -403,17 +390,4 @@ fn sendUsageChunk(
     , .{ completion_id, created, escaped_model, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens });
     defer allocator.free(chunk);
     try sse.sendEvent(chunk);
-}
-
-test "peerClosed reports a closed peer and not an open one" {
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[0]);
-    try std.testing.expect(!peerClosed(fds[0]));
-    try std.testing.expectEqual(@as(isize, 1), std.c.write(fds[1], "x", 1));
-    try std.testing.expect(!peerClosed(fds[0]));
-    var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
-    _ = std.c.close(fds[1]);
-    try std.testing.expect(peerClosed(fds[0]));
 }

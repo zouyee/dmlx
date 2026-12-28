@@ -107,8 +107,15 @@ def evaluate_summary(
     lines.append("| --- | --- | ---: | ---: | ---: | --- | --- |")
 
     for label, mdata in models.items():
-        if mdata.get("status") != "PASS":
-            anomalies.append((label, "RUN_FAILED", f"status={mdata.get('status')}"))
+        status = mdata.get("status")
+        if status == "SKIP":
+            reason = mdata.get("reason") or "skipped"
+            lines.append(f"| {label} | SKIP | - | - | - | {reason} | - |")
+            continue
+        if status != "PASS":
+            detail = mdata.get("error") or mdata.get("reason") or ""
+            suffix = f" ({detail})" if detail else ""
+            anomalies.append((label, "RUN_FAILED", f"status={status}{suffix}"))
             continue
 
         modes = mdata.get("modes", {})
@@ -116,15 +123,26 @@ def evaluate_summary(
         if parity_err is not None:
             anomalies.append((label, "PARITY_MISMATCH", parity_err))
 
+        eff_auto = "auto_default" if "auto_default" in modes else ("ane_mpp1_nax" if "ane_mpp1_nax" in modes else None)
         iso = mdata.get("prefix_disable_check")
-        if isinstance(iso, dict) and not iso.get("passed", False):
+        if eff_auto == "auto_default" and not isinstance(iso, dict):
             anomalies.append((
                 label,
-                "PREFIX_DISABLE_LEAK",
-                f"--prefix-cache-mb 0 leaked cache: {iso.get('detail', iso)}",
+                "PREFIX_DISABLE_UNVERIFIED",
+                "auto_default present but prefix_disable_check is missing",
             ))
+        elif isinstance(iso, dict):
+            pair_kv = int(iso.get("pair_kv_reused_tokens") or 0)
+            pair_l2 = int(iso.get("pair_l2_hit_lines") or 0)
+            total_l2 = int(iso.get("total_l2_hit_lines") or 0)
+            api_ct2 = int(iso.get("second_cached_tokens") or 0)
+            if (not iso.get("passed", False)) or pair_kv > 0 or pair_l2 > 0 or total_l2 > 0 or api_ct2 > 0:
+                anomalies.append((
+                    label,
+                    "PREFIX_DISABLE_LEAK",
+                    f"--prefix-cache-mb 0 leaked cache: {iso.get('detail', iso)}",
+                ))
 
-        eff_auto = "auto_default" if "auto_default" in modes else ("ane_mpp1_nax" if "ane_mpp1_nax" in modes else None)
         b_label = label.replace("_27b", "").replace("_35b_a3b", "")
         b_entry = base_models.get(label) or base_models.get(b_label)
 
@@ -137,21 +155,38 @@ def evaluate_summary(
             pc_s = f"{pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else "-"
             lines.append(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {pc_s} | {parity_label} |")
 
-            # Cold prefill trials must not silently consume cached tokens.
+            # Every cold prefill trial (not just best) must not silently consume cached tokens.
             for row in md.get("prefill", []):
-                ct = row.get("best", {}).get("cached_tokens", 0)
-                if ct and ct > 0:
-                    anomalies.append((
-                        label,
-                        "COLD_PREFILL_CONTAMINATED",
-                        f"{mname} tgt={row.get('target')}: cached_tokens={ct} (expected 0)",
-                    ))
+                trials = row.get("trials")
+                if not isinstance(trials, list) or not trials:
+                    trials = [row.get("best", {})]
+                for idx, tr in enumerate(trials):
+                    if not isinstance(tr, dict):
+                        continue
+                    ct = max(
+                        int(tr.get("cached_tokens") or 0),
+                        int(tr.get("api_cached_tokens") or 0),
+                        int(tr.get("kv_prefix_reused_tokens") or 0),
+                    )
+                    l2_hits = int(tr.get("l2_hit_lines") or 0)
+                    if ct > 0 or l2_hits > 0:
+                        anomalies.append((
+                            label,
+                            "COLD_PREFILL_CONTAMINATED",
+                            f"{mname} tgt={row.get('target')} trial={idx}: cached_tokens={ct} l2_hits={l2_hits} (expected 0)",
+                        ))
 
             if pc and pc.get("speedup_x", 0.0) < 3.0:
                 anomalies.append((
                     label,
                     "PREFIX_CACHE_MISS",
                     f"{mname}: 4K system prompt speedup only {pc['speedup_x']}x ({pc['cold_s']}s -> {pc['warm_s']}s)",
+                ))
+            if pc and int(pc.get("warm_kv_reused_tokens") or 0) > 0 and int(pc.get("warm_cached_tokens") or 0) == 0:
+                anomalies.append((
+                    label,
+                    "PREFIX_USAGE_MISSING",
+                    f"{mname}: 4K prefix reused {pc['warm_kv_reused_tokens']} KV tokens but API usage.cached_tokens=0",
                 ))
 
             if mname == eff_auto:

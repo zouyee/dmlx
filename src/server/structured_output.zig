@@ -55,6 +55,57 @@ pub fn toolOpenMarker(family: tool_calling_mod.ModelFamily) ?[]const u8 {
     };
 }
 
+/// Incremental holdback filter that streams plain text while buffering once
+/// `marker` appears (holding back only trailing proper prefixes of `marker`).
+pub const ToolMarkerFilter = struct {
+    allocator: std.mem.Allocator,
+    marker: ?[]const u8,
+    buffering: bool = false,
+    holdback: std.ArrayList(u8) = .empty,
+    buffered: std.ArrayList(u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, marker: ?[]const u8) ToolMarkerFilter {
+        return .{ .allocator = allocator, .marker = marker };
+    }
+
+    pub fn deinit(self: *ToolMarkerFilter) void {
+        self.holdback.deinit(self.allocator);
+        self.buffered.deinit(self.allocator);
+    }
+
+    /// Feed `text` and invoke `emit_fn(ctx, slice)` for every safe plain-text prefix.
+    pub fn feed(self: *ToolMarkerFilter, text: []const u8, ctx: anytype, comptime emit_fn: anytype) !void {
+        if (text.len == 0) return;
+        const marker = self.marker orelse return emit_fn(ctx, text);
+        if (self.buffering) {
+            try self.buffered.appendSlice(self.allocator, text);
+            return;
+        }
+        try self.holdback.appendSlice(self.allocator, text);
+        if (std.mem.indexOf(u8, self.holdback.items, marker)) |p| {
+            if (p > 0) try emit_fn(ctx, self.holdback.items[0..p]);
+            try self.buffered.appendSlice(self.allocator, self.holdback.items[p..]);
+            self.holdback.clearRetainingCapacity();
+            self.buffering = true;
+            return;
+        }
+        const keep = suffixPrefixHoldback(self.holdback.items, marker);
+        const flush_len = utf8SafePrefixLen(self.holdback.items, self.holdback.items.len - keep);
+        if (flush_len > 0) {
+            try emit_fn(ctx, self.holdback.items[0..flush_len]);
+            const rest = self.holdback.items.len - flush_len;
+            std.mem.copyForwards(u8, self.holdback.items[0..rest], self.holdback.items[flush_len..]);
+            self.holdback.shrinkRetainingCapacity(rest);
+        }
+    }
+
+    pub fn flushHoldback(self: *ToolMarkerFilter, ctx: anytype, comptime emit_fn: anytype) !void {
+        if (self.holdback.items.len == 0) return;
+        try emit_fn(ctx, self.holdback.items);
+        self.holdback.clearRetainingCapacity();
+    }
+};
+
 /// Incremental `</think>` splitter for Qwen/ChatML models with thinking enabled.
 /// Holds back only bytes that match a prefix of `</think>` so first-token
 /// reasoning streams immediately with zero artificial 7-byte lag.
@@ -166,6 +217,64 @@ pub fn feedPipeMarkers(
     const rest = buf.len - pos;
     std.mem.copyForwards(u8, pending.items[0..rest], buf[pos..]);
     pending.shrinkRetainingCapacity(rest);
+}
+
+pub const ChannelState = enum { outside, header, reasoning, content, tool };
+
+/// Shared incremental channel splitter parameterized by model-specific marker policy.
+pub fn ChannelSplitter(comptime Policy: type) type {
+    return struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        reasoning: std.ArrayList(u8) = .empty,
+        content: std.ArrayList(u8) = .empty,
+        tool: std.ArrayList(u8) = .empty,
+        pending: std.ArrayList(u8) = .empty,
+        header: std.ArrayList(u8) = .empty,
+        state: ChannelState = Policy.initial_state,
+        tool_eom_stop: bool = false,
+
+        pub fn init(allocator: std.mem.Allocator) Self {
+            return .{ .allocator = allocator };
+        }
+
+        pub fn startInContent(self: *Self) void {
+            self.state = .content;
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.reasoning.deinit(self.allocator);
+            self.content.deinit(self.allocator);
+            self.tool.deinit(self.allocator);
+            self.pending.deinit(self.allocator);
+            self.header.deinit(self.allocator);
+        }
+
+        pub fn feed(self: *Self, text: []const u8) !void {
+            try feedPipeMarkers(Policy.max_marker, &self.pending, self.allocator, text, self);
+        }
+
+        pub fn finish(self: *Self) !void {
+            try self.emit(self.pending.items);
+            self.pending.clearRetainingCapacity();
+            if (@hasDecl(Policy, "onFinish")) try Policy.onFinish(self);
+            self.state = .outside;
+        }
+
+        pub fn emit(self: *Self, text: []const u8) !void {
+            if (text.len == 0) return;
+            switch (self.state) {
+                .outside, .content => try self.content.appendSlice(self.allocator, text),
+                .header => try self.header.appendSlice(self.allocator, text),
+                .reasoning => try self.reasoning.appendSlice(self.allocator, text),
+                .tool => try self.tool.appendSlice(self.allocator, text),
+            }
+        }
+
+        pub fn applyMarker(self: *Self, m: []const u8) !bool {
+            return Policy.applyMarker(self, m);
+        }
+    };
 }
 
 pub const StructuredSplitter = union(enum) {

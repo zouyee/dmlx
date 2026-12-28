@@ -281,7 +281,59 @@ pub fn pollClientEvent(
     }
 }
 
+/// Zero-DOM fast path for high-frequency (50 Hz) `input_audio_buffer.append` frames.
+/// Parses a flat JSON object containing unescaped `"type":"input_audio_buffer.append"` and `"audio":"<b64>"`.
+fn tryParseAudioAppendFast(allocator: std.mem.Allocator, payload: []const u8) ?ClientEvent {
+    const trimmed = std.mem.trim(u8, payload, " \t\r\n");
+    if (trimmed.len < 40 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return null;
+    if (std.mem.indexOf(u8, trimmed, "\"input_audio_buffer.append\"") == null) return null;
+
+    var pos: usize = 1;
+    var is_audio_append = false;
+    var b64_slice: ?[]const u8 = null;
+    while (pos < trimmed.len - 1) {
+        while (pos < trimmed.len - 1 and (trimmed[pos] == ' ' or trimmed[pos] == '\t' or trimmed[pos] == '\r' or trimmed[pos] == '\n' or trimmed[pos] == ',')) : (pos += 1) {}
+        if (pos >= trimmed.len - 1) break;
+        if (trimmed[pos] != '"') return null;
+        pos += 1;
+        const k_start = pos;
+        while (pos < trimmed.len - 1 and trimmed[pos] != '"') : (pos += 1) {
+            if (trimmed[pos] == '\\') return null;
+        }
+        if (pos >= trimmed.len - 1) return null;
+        const key = trimmed[k_start..pos];
+        pos += 1;
+        while (pos < trimmed.len - 1 and (trimmed[pos] == ' ' or trimmed[pos] == '\t' or trimmed[pos] == '\r' or trimmed[pos] == '\n')) : (pos += 1) {}
+        if (pos >= trimmed.len - 1 or trimmed[pos] != ':') return null;
+        pos += 1;
+        while (pos < trimmed.len - 1 and (trimmed[pos] == ' ' or trimmed[pos] == '\t' or trimmed[pos] == '\r' or trimmed[pos] == '\n')) : (pos += 1) {}
+        if (pos >= trimmed.len - 1 or trimmed[pos] != '"') return null;
+        pos += 1;
+        const v_start = pos;
+        while (pos < trimmed.len - 1 and trimmed[pos] != '"') : (pos += 1) {
+            if (trimmed[pos] == '\\') return null;
+        }
+        if (pos >= trimmed.len - 1) return null;
+        const val = trimmed[v_start..pos];
+        pos += 1;
+
+        if (std.mem.eql(u8, key, "type")) {
+            if (!std.mem.eql(u8, val, "input_audio_buffer.append")) return null;
+            is_audio_append = true;
+        } else if (std.mem.eql(u8, key, "audio")) {
+            b64_slice = val;
+        }
+    }
+    if (!is_audio_append) return null;
+    const b64 = b64_slice orelse return .{ .invalid = .{ .code = "invalid_audio", .message = "Missing base64 'audio' field" } };
+    const decoded = decodeBase64Image(allocator, b64) catch {
+        return .{ .invalid = .{ .code = "invalid_audio", .message = "Invalid base64 in input_audio_buffer.append" } };
+    };
+    return .{ .input_audio_append = decoded };
+}
+
 pub fn parseClientJson(allocator: std.mem.Allocator, payload: []const u8) ClientEvent {
+    if (tryParseAudioAppendFast(allocator, payload)) |fast_ev| return fast_ev;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch {
         return .{ .invalid = .{ .code = "invalid_json", .message = "WebSocket message must be valid JSON" } };
     };
@@ -636,27 +688,32 @@ fn sendJsonEvent(
 }
 
 pub fn writeError(sink: OutSink, allocator: std.mem.Allocator, code: []const u8, message: []const u8) void {
-    var esc_msg = std.ArrayList(u8).empty;
-    defer esc_msg.deinit(allocator);
-    utils_mod.jsonEscapeInto(&esc_msg, allocator, message) catch return;
-    sendJsonEvent(sink, allocator, false, "{{\"type\":\"error\",\"error\":{{\"code\":\"{s}\",\"message\":\"{s}\"}}}}", .{ code, esc_msg.items }) catch |err| {
+    const alloc = sink.allocForSend(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    out.print(alloc, "{{\"type\":\"error\",\"error\":{{\"code\":\"{s}\",\"message\":\"", .{code}) catch return;
+    utils_mod.jsonEscapeInto(&out, alloc, message) catch return;
+    out.appendSlice(alloc, "\"}}") catch return;
+    const payload = out.toOwnedSlice(alloc) catch return;
+    sink.sendOwnedText(alloc, payload, false) catch |err| {
         std.log.debug("[Realtime] sendError write failed: {}", .{err});
     };
 }
 
 pub fn formatSessionEventAlloc(allocator: std.mem.Allocator, snap: SessionSnapshot, event_type: []const u8) ![]u8 {
-    var esc_model = std.ArrayList(u8).empty;
-    defer esc_model.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_model, allocator, snap.model_name);
-    var esc_voice = std.ArrayList(u8).empty;
-    defer esc_voice.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_voice, allocator, snap.voice);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"type\":\"{s}\",\"session\":{{\"model\":\"", .{event_type});
+    try utils_mod.jsonEscapeInto(&out, allocator, snap.model_name);
     const mods_json: []const u8 = if (snap.audio_output) "[\"text\",\"audio\"]" else "[\"text\"]";
-    return std.fmt.allocPrint(
+    try out.print(allocator, "\",\"modalities\":{s},\"voice\":\"", .{mods_json});
+    try utils_mod.jsonEscapeInto(&out, allocator, snap.voice);
+    try out.print(
         allocator,
-        "{{\"type\":\"{s}\",\"session\":{{\"model\":\"{s}\",\"modalities\":{s},\"voice\":\"{s}\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"echo_cancellation\":{},\"vision\":{},\"incremental_session\":{},\"context_budget\":{d},\"max_response_output_tokens\":{d},\"temperature\":{d:.3}}}}}",
-        .{ event_type, esc_model.items, mods_json, esc_voice.items, snap.echo_cancellation, snap.has_vision, snap.has_incremental, snap.context_budget, snap.max_output_tokens, snap.temperature },
+        "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"echo_cancellation\":{},\"vision\":{},\"incremental_session\":{},\"context_budget\":{d},\"max_response_output_tokens\":{d},\"temperature\":{d:.3}}}}}",
+        .{ snap.echo_cancellation, snap.has_vision, snap.has_incremental, snap.context_budget, snap.max_output_tokens, snap.temperature },
     );
+    return out.toOwnedSlice(allocator);
 }
 
 pub fn writeSessionEvent(sink: OutSink, allocator: std.mem.Allocator, snap: SessionSnapshot, event_type: []const u8) !void {
@@ -676,16 +733,14 @@ pub fn writeResponseCreated(sink: OutSink, allocator: std.mem.Allocator, resp_id
 }
 
 pub fn writeTextDelta(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, text: []const u8) !void {
-    var esc = std.ArrayList(u8).empty;
-    defer esc.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc, allocator, text);
-    try sendJsonEvent(
-        sink,
-        allocator,
-        false,
-        "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"{s}\"}}",
-        .{ resp_id, resp_id, esc.items },
-    );
+    const alloc = sink.allocForSend(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, text.len + 96);
+    try out.print(alloc, "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"", .{ resp_id, resp_id });
+    try utils_mod.jsonEscapeInto(&out, alloc, text);
+    try out.appendSlice(alloc, "\"}");
+    try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }
 
 pub fn writeResponseDone(sink: OutSink, allocator: std.mem.Allocator, m: ResponseDoneMetrics) !void {
@@ -715,16 +770,13 @@ pub fn writeItemTruncated(
     audio_end_ms: u32,
     kv_len: usize,
 ) !void {
-    var esc = std.ArrayList(u8).empty;
-    defer esc.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc, allocator, item_id);
-    try sendJsonEvent(
-        sink,
-        allocator,
-        false,
-        "{{\"type\":\"conversation.item.truncated\",\"item_id\":\"{s}\",\"content_index\":{d},\"audio_end_ms\":{d},\"kv_len\":{d}}}",
-        .{ esc.items, content_index, audio_end_ms, kv_len },
-    );
+    const alloc = sink.allocForSend(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "{\"type\":\"conversation.item.truncated\",\"item_id\":\"");
+    try utils_mod.jsonEscapeInto(&out, alloc, item_id);
+    try out.print(alloc, "\",\"content_index\":{d},\"audio_end_ms\":{d},\"kv_len\":{d}}}", .{ content_index, audio_end_ms, kv_len });
+    try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }
 
 pub fn writeResponseFailed(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, code: []const u8) !void {
@@ -761,43 +813,41 @@ pub fn writeFunctionCallDone(
     name: []const u8,
     arguments_json: []const u8,
 ) !void {
-    var esc_cid = std.ArrayList(u8).empty;
-    defer esc_cid.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_cid, allocator, call_id);
-    var esc_name = std.ArrayList(u8).empty;
-    defer esc_name.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_name, allocator, name);
-    var esc_args = std.ArrayList(u8).empty;
-    defer esc_args.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_args, allocator, arguments_json);
-    try sendJsonEvent(
-        sink,
-        allocator,
-        false,
-        "{{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"resp_{d}\",\"call_id\":\"{s}\",\"name\":\"{s}\",\"arguments\":\"{s}\"}}",
-        .{ resp_id, esc_cid.items, esc_name.items, esc_args.items },
-    );
+    const alloc = sink.allocForSend(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.print(alloc, "{{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"resp_{d}\",\"call_id\":\"", .{resp_id});
+    try utils_mod.jsonEscapeInto(&out, alloc, call_id);
+    try out.appendSlice(alloc, "\",\"name\":\"");
+    try utils_mod.jsonEscapeInto(&out, alloc, name);
+    try out.appendSlice(alloc, "\",\"arguments\":\"");
+    try utils_mod.jsonEscapeInto(&out, alloc, arguments_json);
+    try out.appendSlice(alloc, "\"}");
+    try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
+
     // Also emit GA `response.output_item.done` so OpenAI Realtime GA clients dispatch the completed tool call.
-    try sendJsonEvent(
-        sink,
-        allocator,
-        false,
-        "{{\"type\":\"response.output_item.done\",\"response_id\":\"resp_{d}\",\"item\":{{\"id\":\"fc_{s}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"{s}\",\"name\":\"{s}\",\"arguments\":\"{s}\"}}}}",
-        .{ resp_id, esc_cid.items, esc_cid.items, esc_name.items, esc_args.items },
-    );
+    var ga = std.ArrayList(u8).empty;
+    errdefer ga.deinit(alloc);
+    try ga.print(alloc, "{{\"type\":\"response.output_item.done\",\"response_id\":\"resp_{d}\",\"item\":{{\"id\":\"fc_", .{resp_id});
+    try utils_mod.jsonEscapeInto(&ga, alloc, call_id);
+    try ga.appendSlice(alloc, "\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"");
+    try utils_mod.jsonEscapeInto(&ga, alloc, call_id);
+    try ga.appendSlice(alloc, "\",\"name\":\"");
+    try utils_mod.jsonEscapeInto(&ga, alloc, name);
+    try ga.appendSlice(alloc, "\",\"arguments\":\"");
+    try utils_mod.jsonEscapeInto(&ga, alloc, arguments_json);
+    try ga.appendSlice(alloc, "\"}}}");
+    try sink.sendOwnedText(alloc, try ga.toOwnedSlice(alloc), false);
 }
 
 pub fn writeInputAudioTranscriptCompleted(sink: OutSink, allocator: std.mem.Allocator, item_id: u64, transcript: []const u8) !void {
-    var esc = std.ArrayList(u8).empty;
-    defer esc.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc, allocator, transcript);
-    try sendJsonEvent(
-        sink,
-        allocator,
-        false,
-        "{{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"audio_{d}\",\"content_index\":0,\"transcript\":\"{s}\"}}",
-        .{ item_id, esc.items },
-    );
+    const alloc = sink.allocForSend(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.print(alloc, "{{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"audio_{d}\",\"content_index\":0,\"transcript\":\"", .{item_id});
+    try utils_mod.jsonEscapeInto(&out, alloc, transcript);
+    try out.appendSlice(alloc, "\"}");
+    try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }
 
 pub fn writeAudioDelta(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, pcm_chunk: []const u8) !void {
@@ -823,16 +873,13 @@ pub fn writeAudioDone(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64)
 }
 
 pub fn writeAudioTranscriptDone(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64, transcript: []const u8) !void {
-    var esc = std.ArrayList(u8).empty;
-    defer esc.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc, allocator, transcript);
-    try sendJsonEvent(
-        sink,
-        allocator,
-        false,
-        "{{\"type\":\"response.audio_transcript.done\",\"response_id\":\"resp_{d}\",\"transcript\":\"{s}\"}}",
-        .{ resp_id, esc.items },
-    );
+    const alloc = sink.allocForSend(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.print(alloc, "{{\"type\":\"response.audio_transcript.done\",\"response_id\":\"resp_{d}\",\"transcript\":\"", .{resp_id});
+    try utils_mod.jsonEscapeInto(&out, alloc, transcript);
+    try out.appendSlice(alloc, "\"}");
+    try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }
 
 test "decodeBase64Image and parseClientJson handle data URLs and events" {
@@ -859,6 +906,16 @@ test "decodeBase64Image and parseClientJson handle data URLs and events" {
     defer app.deinit(allocator);
     try std.testing.expect(app == .item_create);
     try std.testing.expectEqualStrings("world", app.item_create.image_bytes.?);
+
+    // Exercise zero-DOM fast path for 50 Hz input_audio_buffer.append and fallback on escaped strings.
+    var aud = parseClientJson(allocator, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"aGVsbG8=\"}");
+    defer aud.deinit(allocator);
+    try std.testing.expect(aud == .input_audio_append);
+    try std.testing.expectEqualStrings("hello", aud.input_audio_append);
+
+    var aud_esc = parseClientJson(allocator, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"d29y\\u0062GQ=\"}");
+    defer aud_esc.deinit(allocator);
+    try std.testing.expect(aud_esc == .input_audio_append);
 
     var rc = parseClientJson(allocator, "{\"type\":\"response.create\",\"response\":{\"max_output_tokens\":48,\"temperature\":0.2}}");
     defer rc.deinit(allocator);

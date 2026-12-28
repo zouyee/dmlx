@@ -17,57 +17,15 @@
 const std = @import("std");
 const structured_output = @import("structured_output.zig");
 
-pub const Splitter = struct {
-    allocator: std.mem.Allocator,
-    reasoning: std.ArrayList(u8) = .empty,
-    content: std.ArrayList(u8) = .empty,
-    tool: std.ArrayList(u8) = .empty,
-    pending: std.ArrayList(u8) = .empty,
-    header: std.ArrayList(u8) = .empty,
-    state: State = .outside,
+const InklingPolicy = struct {
+    pub const max_marker: usize = 40;
+    pub const initial_state: structured_output.ChannelState = .outside;
 
-    const State = enum { outside, header, reasoning, content, tool };
-    /// Longest marker the model can emit; a "<|" with no "|>" within this
-    /// many bytes is plain text.
-    const max_marker = 40;
-
-    pub fn init(allocator: std.mem.Allocator) Splitter {
-        return .{ .allocator = allocator };
-    }
-
-    pub fn deinit(self: *Splitter) void {
-        self.reasoning.deinit(self.allocator);
-        self.content.deinit(self.allocator);
-        self.tool.deinit(self.allocator);
-        self.pending.deinit(self.allocator);
-        self.header.deinit(self.allocator);
-    }
-
-    pub fn feed(self: *Splitter, text: []const u8) !void {
-        try structured_output.feedPipeMarkers(max_marker, &self.pending, self.allocator, text, self);
-    }
-
-    /// Flush held-back text and close an unterminated tool block so the
-    /// tool parser still sees (and can recover) a truncated payload.
-    pub fn finish(self: *Splitter) !void {
-        try self.emit(self.pending.items);
-        self.pending.clearRetainingCapacity();
+    pub fn onFinish(self: anytype) !void {
         if (self.state == .tool) try self.tool.appendSlice(self.allocator, "<|end_message|>");
-        self.state = .outside;
     }
 
-    pub fn emit(self: *Splitter, text: []const u8) !void {
-        if (text.len == 0) return;
-        switch (self.state) {
-            .outside, .content => try self.content.appendSlice(self.allocator, text),
-            .header => try self.header.appendSlice(self.allocator, text),
-            .reasoning => try self.reasoning.appendSlice(self.allocator, text),
-            .tool => try self.tool.appendSlice(self.allocator, text),
-        }
-    }
-
-    /// Apply a structural marker; false when it is not one (literal text).
-    pub fn applyMarker(self: *Splitter, m: []const u8) !bool {
+    pub fn applyMarker(self: anytype, m: []const u8) !bool {
         if (std.mem.eql(u8, m, "<|message_model|>")) {
             if (self.state == .tool) try self.tool.appendSlice(self.allocator, "<|end_message|>");
             self.header.clearRetainingCapacity();
@@ -96,6 +54,8 @@ pub const Splitter = struct {
         return true;
     }
 };
+
+pub const Splitter = structured_output.ChannelSplitter(InklingPolicy);
 
 test "Splitter: thinking, text and tool blocks split identically for any chunking" {
     const allocator = std.testing.allocator;

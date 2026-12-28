@@ -274,14 +274,12 @@ fn printUsage() void {
         \\    --kv-strategy <s>           standard|paged|quantized|paged_quantized (default: paged_quantized)
         \\    --kv-quant <q>              off|q8|q4|q4_gs32 (default: q8); Inkling: 8|off
         \\    --qsa-topk <n>              QSA sparse attention budget: 512|1024|2048 (default: 2048)
-        \\    --kv-tier <t>               ram|ssd (default: ram; ssd requires --kv-cold-dir <path>)
         \\    --system-mem-guard <f>      Shed load when RAM used >= fraction (default: 0.92, 0 disables)
         \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables L1+L2 (default: auto)
         \\    --prefix-cache-mb <n>       Prefix snapshot budget in MiB, 0 disables L1+L2 (default: auto by RAM)
-        \\    --mlx / --native            Engine path (DeepSeek V4 native default)
-        \\    --smelt / --mlock-backbone  MoE partial loading / lock backbone in RAM
         \\    --vit-ane / --no-vit-ane    Offload native ViT MLP to CoreAI ANE (default: off)
         \\    --distributed               Enable distributed tensor parallelism
+        \\    Legacy no-ops (ignored):    --mlx, --native, --kv-tier, --smelt, --mlock-backbone
         \\
         \\Model tools:
         \\  dmlx benchmark --model <path> [--input-tokens <n>] [--output-tokens <n>] [--keep-prefix-cache]

@@ -168,6 +168,17 @@ pub const PersistentWorker = struct {
         const model_z = try alloc.dupeZ(u8, model_id);
         defer alloc.free(model_z);
 
+        // Query RLIMIT_NOFILE before fork() so the child stays strictly async-signal-safe
+        // while closing inherited FDs even when ulimit -n exceeds 4096.
+        const max_fd: posix.fd_t = blk_rl: {
+            var rl: std.c.rlimit = undefined;
+            if (std.c.getrlimit(.NOFILE, &rl) == 0 and rl.cur > 0) {
+                const clamped = @min(@max(rl.cur, 4096), 65_536);
+                break :blk_rl @intCast(clamped);
+            }
+            break :blk_rl 4096;
+        };
+
         const pid = posix.fork();
         if (pid < 0) return error.ForkFailed;
         if (pid == 0) {
@@ -176,7 +187,7 @@ pub const PersistentWorker = struct {
             // Close all inherited FDs >= 3 so the child never keeps Zig's test
             // runner `--listen=-` IPC pipe or server listening sockets open.
             var fd: posix.fd_t = 3;
-            while (fd < 4096) : (fd += 1) {
+            while (fd < max_fd) : (fd += 1) {
                 _ = posix.close(fd);
             }
             var argv = [_:null]?[*:0]const u8{

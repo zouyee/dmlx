@@ -184,6 +184,15 @@ pub fn watchDisconnect(io: std.Io, connection: std.Io.net.Stream, req_state: *en
     }
 }
 
-pub fn keepAliveLoop(io_arg: std.Io, sse_arg: *sse_mod.SSEWriter, stop_flag: *std.atomic.Value(bool)) void {
-    keepAliveWorker(io_arg, sse_arg, stop_flag, .comment);
+test "peerClosed reports a closed peer and not an open one" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    try std.testing.expect(!peerClosed(fds[0]));
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(fds[1], "x", 1));
+    try std.testing.expect(!peerClosed(fds[0]));
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
+    _ = std.c.close(fds[1]);
+    try std.testing.expect(peerClosed(fds[0]));
 }

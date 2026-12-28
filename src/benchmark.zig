@@ -35,6 +35,7 @@ pub const BenchmarkResult = struct {
     itl_ms: f64,
     throughput_tps: f64,
     peak_memory_mb: f64,
+    prefix_cache_kept: bool = false,
 };
 
 pub const RunMetrics = struct {
@@ -124,21 +125,27 @@ pub fn runBenchmark(
         .itl_ms = mean_itl_ms,
         .throughput_tps = throughput,
         .peak_memory_mb = peak_mb,
+        .prefix_cache_kept = config.keep_prefix_cache,
     };
 }
 
 pub fn printResults(result: BenchmarkResult) void {
+    const prefill_label = if (result.prefix_cache_kept)
+        "Warm prefix-cache tput:     "
+    else
+        "Cold prefill throughput:    ";
     std.debug.print(
         \\
         \\=== Benchmark Results ===
         \\  TTFT (time to first token): {d:.2} ms
-        \\  Cold prefill throughput:     {d:.1} tokens/s
+        \\  {s} {d:.1} tokens/s
         \\  ITL  (inter-token latency):  {d:.2} ms
         \\  End-to-end throughput:       {d:.2} tokens/s
         \\  Peak memory:                 {d:.1} MB
         \\
     , .{
         result.ttft_ms,
+        prefill_label,
         result.prefill_tps,
         result.itl_ms,
         result.throughput_tps,
@@ -246,5 +253,6 @@ test "runBenchmark with keep_prefix_cache reuses identical prompt" {
     }, &Recorder.generate);
     try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
     try std.testing.expectEqual(Recorder.first_toks[0], Recorder.first_toks[1]);
+    try std.testing.expect(result.prefix_cache_kept);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), result.ttft_ms, 0.01);
 }

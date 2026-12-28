@@ -11,16 +11,6 @@ const utils_mod = @import("utils.zig");
 const streamWriteAll = http_mod.streamWriteAll;
 const jsonEscapeInto = utils_mod.jsonEscapeInto;
 
-pub fn writeSSEEvent(writer: anytype, data: []const u8) !void {
-    try writer.writeAll("data: ");
-    try writer.writeAll(data);
-    try writer.writeAll("\n\n");
-}
-
-pub fn writeSSEKeepAlive(writer: anytype) !void {
-    try writer.writeAll(": keep-alive\n\n");
-}
-
 pub const SSEWriter = struct {
     connection: std.Io.net.Stream,
     io: std.Io,
@@ -104,39 +94,4 @@ pub fn formatSSEChunkInto(
         try out.appendSlice(allocator, "null");
     }
     try out.appendSlice(allocator, "}]}");
-}
-
-pub fn formatSSEChunk(
-    allocator: std.mem.Allocator,
-    completion_id: u64,
-    created: u64,
-    model_name: []const u8,
-    token_text: ?[]const u8,
-    finish_reason: ?[]const u8,
-) ![]u8 {
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, model_name);
-
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try formatSSEChunkInto(&out, allocator, completion_id, created, escaped_model.items, "content", token_text, finish_reason);
-    return out.toOwnedSlice(allocator);
-}
-
-pub fn formatSSEChunkReasoning(
-    allocator: std.mem.Allocator,
-    completion_id: u64,
-    created: u64,
-    model_name: []const u8,
-    token_text: []const u8,
-) ![]u8 {
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, model_name);
-
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try formatSSEChunkInto(&out, allocator, completion_id, created, escaped_model.items, "reasoning_content", token_text, null);
-    return out.toOwnedSlice(allocator);
 }

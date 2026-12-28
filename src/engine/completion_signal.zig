@@ -157,20 +157,6 @@ pub const CompletionSignal = struct {
         self.wakeWaiter();
     }
 
-    pub fn deliverDone(self: *CompletionSignal, io: std.Io, finish_reason: TokenEvent.FinishReason) void {
-        _ = io;
-        self.acquire();
-        self.pending_tokens.append(self.allocator, .{
-            .token_id = 0,
-            .token_text = "",
-            .is_final = true,
-            .finish_reason = finish_reason,
-        }) catch |err| std.log.debug("completion_signal: ignored error: {}", .{err});
-        self.done.store(true, .release);
-        self.release();
-        self.wakeWaiter();
-    }
-
     /// Block until a token is available or generation is done.
     /// Caller owns non-empty `TokenEvent.token_text` and must free it with `self.allocator`.
     pub fn waitForToken(self: *CompletionSignal, io: std.Io) std.Io.Cancelable!?TokenEvent {

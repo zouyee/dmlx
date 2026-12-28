@@ -60,7 +60,6 @@ const NativeInkBlock = struct {
 
 const InkScratch = struct {
     pix: Buf = .{},
-    patch: Buf = .{},
     h: Buf = .{},
     cos: Buf = .{},
     sin: Buf = .{},
@@ -71,7 +70,6 @@ const InkScratch = struct {
     attn: Buf = .{},
     proj: Buf = .{},
     ffn: Buf = .{},
-    patches_only: Buf = .{},
     m1: Buf = .{},
     out: Buf = .{},
 
@@ -239,7 +237,6 @@ pub const Inkling2VitNative = struct {
         const out_dim: usize = @intCast(self.merger2.n);
         const sc = &self.scratch;
         try self.rt.ensureBuf(&sc.pix, patches * patch_w * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.patch, patches * H * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.h, rows * H * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.cos, rows * hd * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.sin, rows * hd * @sizeOf(f32), false);
@@ -250,42 +247,50 @@ pub const Inkling2VitNative = struct {
         try self.rt.ensureBuf(&sc.attn, rows * H * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.proj, rows * H * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.ffn, rows * inter * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.patches_only, patches * H * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.m1, n_merged * m1_out * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.out, n_merged * out_dim * @sizeOf(f32), false);
 
         @memcpy(sc.pix.asSlice(f32)[0 .. patches * patch_w], pixels_f32[0 .. patches * patch_w]);
 
-        // CB 1: patch_embedding GEMM -> host prepend CLS + add bilinear pos_embed
-        try self.mm.begin();
-        {
-            var mm_committed = false;
-            errdefer if (!mm_committed) self.mm.abort();
-            try self.patch.apply(&self.mm, &sc.pix, &sc.patch, @intCast(patches), false);
-            try self.mm.commitAndWait();
-            mm_committed = true;
-        }
-
+        // Pre-fill sc.h with [CLS+cls_pos, bilinear pos_embed...] on CPU before entering GPU so
+        // patch_embedding + pre_layernorm + all ViT blocks + 2x2 merger execute in ONE CB.
         const h_dst = sc.h.asSlice(f32);
-        const p_src = sc.patch.asConstSlice(f32);
         @memcpy(h_dst[0..H], self.cls_combined_f32);
 
         const side = self.cfg.posemb_grid_size;
         const blocks_w = grid_w / merge;
+        const Vec8 = @Vector(8, f32);
         for (0..patches) |i| {
             const row = i / (merge * merge * blocks_w) * merge + (i / merge) % merge;
             const col = (i / (merge * merge)) % blocks_w * merge + i % merge;
             const rt_tap = axisTap(row, grid_h, side);
             const ct_tap = axisTap(col, grid_w, side);
+            const o00 = @as(usize, @intCast(rt_tap.index[0] * @as(i32, @intCast(side)) + ct_tap.index[0])) * H;
+            const o01 = @as(usize, @intCast(rt_tap.index[0] * @as(i32, @intCast(side)) + ct_tap.index[1])) * H;
+            const o10 = @as(usize, @intCast(rt_tap.index[1] * @as(i32, @intCast(side)) + ct_tap.index[0])) * H;
+            const o11 = @as(usize, @intCast(rt_tap.index[1] * @as(i32, @intCast(side)) + ct_tap.index[1])) * H;
+            const w00 = rt_tap.weight[0] * ct_tap.weight[0];
+            const w01 = rt_tap.weight[0] * ct_tap.weight[1];
+            const w10 = rt_tap.weight[1] * ct_tap.weight[0];
+            const w11 = rt_tap.weight[1] * ct_tap.weight[1];
+            const v00: Vec8 = @splat(w00);
+            const v01: Vec8 = @splat(w01);
+            const v10: Vec8 = @splat(w10);
+            const v11: Vec8 = @splat(w11);
             const out_row = h_dst[(i + 1) * H .. (i + 2) * H];
-            @memcpy(out_row, p_src[i * H .. (i + 1) * H]);
-            for (0..2) |a| {
-                for (0..2) |b_i| {
-                    const tidx: usize = @intCast(rt_tap.index[a] * @as(i32, @intCast(side)) + ct_tap.index[b_i]);
-                    const wt = rt_tap.weight[a] * ct_tap.weight[b_i];
-                    const pos_row = self.pos_table_f32[tidx * H .. (tidx + 1) * H];
-                    for (0..H) |d| out_row[d] += pos_row[d] * wt;
-                }
+            var d: usize = 0;
+            while (d + 8 <= H) : (d += 8) {
+                const p00: Vec8 = self.pos_table_f32[o00 + d ..][0..8].*;
+                const p01: Vec8 = self.pos_table_f32[o01 + d ..][0..8].*;
+                const p10: Vec8 = self.pos_table_f32[o10 + d ..][0..8].*;
+                const p11: Vec8 = self.pos_table_f32[o11 + d ..][0..8].*;
+                out_row[d..][0..8].* = @mulAdd(Vec8, p11, v11, @mulAdd(Vec8, p10, v10, @mulAdd(Vec8, p01, v01, p00 * v00)));
+            }
+            while (d < H) : (d += 1) {
+                out_row[d] = self.pos_table_f32[o00 + d] * w00 +
+                    self.pos_table_f32[o01 + d] * w01 +
+                    self.pos_table_f32[o10 + d] * w10 +
+                    self.pos_table_f32[o11 + d] * w11;
             }
         }
 
@@ -329,11 +334,13 @@ pub const Inkling2VitNative = struct {
         const hd_i32: i32 = @intCast(hd);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-        // CB 2: pre_layernorm + all ViT blocks in ONE CB
+        // Single CB: patch_embedding (+pos_embed residual) -> pre_layernorm -> all ViT blocks -> 2x2 merger
+        const cls_row_bytes = H * @sizeOf(f32);
         try self.mm.begin();
         {
             var mm_committed = false;
             errdefer if (!mm_committed) self.mm.abort();
+            try self.patch.applyOffset(&self.mm, &sc.pix, 0, &sc.h, cls_row_bytes, @intCast(patches), true);
             try self.mm.layerNorm(&sc.h, &self.pre_norm_w, &self.pre_norm_b, &sc.h, r_i32, h_i32, self.cfg.layer_norm_eps, self.pre_norm_bf16);
             for (self.blocks) |*blk| {
                 try self.mm.layerNorm(&sc.h, &blk.norm1_w, &blk.norm1_b, &sc.norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.ln_is_bf16);
@@ -368,18 +375,8 @@ pub const Inkling2VitNative = struct {
                 );
                 try self.mm.mulAddVec(&sc.proj, &blk.lambda2, &sc.h, r_i32, h_i32, blk.lam_is_bf16);
             }
-            try self.mm.commitAndWait();
-            mm_committed = true;
-        }
-
-        // Drop CLS row 0 -> reshape [n_merged, H * merge^2] -> merger1 -> GELU_EXACT -> merger2
-        @memcpy(sc.patches_only.asSlice(f32)[0 .. patches * H], h_dst[H .. rows * H]);
-
-        try self.mm.begin();
-        {
-            var mm_committed = false;
-            errdefer if (!mm_committed) self.mm.abort();
-            try self.merger1.apply(&self.mm, &sc.patches_only, &sc.m1, @intCast(n_merged), false);
+            // Skip CLS row 0 via buffer offset -> reshape [n_merged, H * merge^2] -> merger1 -> GELU_EXACT -> merger2
+            try self.merger1.applyOffset(&self.mm, &sc.h, cls_row_bytes, &sc.m1, 0, @intCast(n_merged), false);
             try self.mm.act(&sc.m1, &sc.m1, @intCast(n_merged * m1_out), .gelu_exact);
             try self.merger2.apply(&self.mm, &sc.m1, &sc.out, @intCast(n_merged), false);
             try self.mm.commitAndWait();

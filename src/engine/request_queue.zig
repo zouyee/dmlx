@@ -125,13 +125,6 @@ pub const RequestQueue = struct {
         );
     }
 
-    /// Block until a request is pushed or `timeout_us` elapses.
-    pub fn waitForWork(self: *RequestQueue, timeout_us: u32) void {
-        const expected = self.loadWakeCounter();
-        if (!self.list.isEmpty()) return;
-        self.waitWithCounter(expected, timeout_us);
-    }
-
     /// Drain all pending requests in FIFO order. Caller owns the returned slice.
     pub fn drainAll(self: *RequestQueue, allocator: std.mem.Allocator) ![]*RequestState {
         return self.list.drainAll(allocator);

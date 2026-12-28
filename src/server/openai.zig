@@ -15,7 +15,6 @@ const utils_mod = @import("utils.zig");
 const state_mod = @import("state.zig");
 const vision_prompt = @import("../vision_prompt.zig");
 const metrics_mod = @import("metrics.zig");
-const inkling_output = @import("inkling_output.zig");
 const structured_output = @import("structured_output.zig");
 const turn_mod = @import("turn.zig");
 const grammar = @import("../grammar/mod.zig");
@@ -616,6 +615,22 @@ fn tokenizeMessages(
         for (parsed_args.items) |*p| p.deinit();
         parsed_args.deinit(allocator);
     }
+    var tool_id_names = std.StringHashMapUnmanaged([]const u8).empty;
+    defer tool_id_names.deinit(allocator);
+    if (family == .inkling or family == .gemma4) {
+        for (req_messages) |m| {
+            const tc = m.tool_calls orelse continue;
+            if (tc != .array) continue;
+            for (tc.array.items) |call| {
+                if (call != .object) continue;
+                const cid = call.object.get("id") orelse continue;
+                const f = call.object.get("function") orelse continue;
+                if (cid != .string or f != .object) continue;
+                const n = f.object.get("name") orelse continue;
+                if (n == .string) try tool_id_names.put(allocator, cid.string, n.string);
+            }
+        }
+    }
     if (extra_system) |sys| {
         try messages.append(allocator, .{ .role = if (family == .inkling) "tool_declare" else "system", .content = sys });
     }
@@ -636,7 +651,8 @@ fn tokenizeMessages(
         var call_blocks: []const u8 = "";
         if (family == .inkling or family == .gemma4) {
             if (std.mem.eql(u8, role, "tool")) {
-                name = req_messages[i].name orelse inklingToolName(req_messages, req_messages[i].tool_call_id) orelse "";
+                name = req_messages[i].name orelse
+                    (if (req_messages[i].tool_call_id) |tid| tool_id_names.get(tid) else null) orelse "";
             } else if (std.mem.eql(u8, role, "assistant")) {
                 if (req_messages[i].tool_calls) |tc| {
                     var buf = std.ArrayList(u8).empty;
@@ -711,25 +727,6 @@ fn tokenizeMessages(
     return tokenizeWithPrefixReuse(allocator, state, prompt_text);
 }
 
-/// Tool name for a role=tool message, from the assistant call it answers.
-fn inklingToolName(req_messages: []const ChatCompletionRequest.Message, tool_call_id: ?[]const u8) ?[]const u8 {
-    const id = tool_call_id orelse return null;
-    for (req_messages) |m| {
-        const tc = m.tool_calls orelse continue;
-        if (tc != .array) continue;
-        for (tc.array.items) |call| {
-            if (call != .object) continue;
-            const cid = call.object.get("id") orelse continue;
-            if (cid != .string or !std.mem.eql(u8, cid.string, id)) continue;
-            const f = call.object.get("function") orelse continue;
-            if (f != .object) continue;
-            const n = f.object.get("name") orelse continue;
-            if (n == .string) return n.string;
-        }
-    }
-    return null;
-}
-
 /// Tool-call family for a request: the loaded template decides for
 /// Inkling (its markup is model-specific), else the model name.
 /// Per-request empty-think override from `chat_template_kwargs.enable_thinking`,
@@ -756,33 +753,22 @@ pub fn emptyThinkFor(state: *const ServerState, req: ChatCompletionRequest) bool
 /// True when the rendered prompt ends with an already-closed think block
 /// (`<think></think>`), so the model output starts directly in `content`
 /// rather than inside `reasoning_content`.
-pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest) bool {
+pub fn isThinkingDisabledWith(state: *const ServerState, empty_think_override: ?bool, req_effort: ?[]const u8) bool {
     if (state.chat_template.plain_chatml) return true;
-    const empty_think = emptyThinkFor(state, req);
+    const empty_think = empty_think_override orelse state.chat_template.empty_think;
     if (empty_think) return true;
-    if (state.chat_template.template_type == .qwen4) {
-        const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
-        const effort = root.tokenizer.ChatTemplate.qwen4EffortLevel(
-            req_effort orelse state.chat_template.reasoning_effort,
-            empty_think,
-        );
-        return std.mem.eql(u8, effort, "off");
-    }
-    if (state.chat_template.template_type == .muse_glimmer) {
-        const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
-        return root.tokenizer.ChatTemplate.museThinkingOff(
-            req_effort orelse state.chat_template.reasoning_effort,
-            empty_think,
-        );
-    }
-    if (state.chat_template.template_type == .gemma4) {
-        const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
-        return !root.tokenizer.ChatTemplate.gemma4ThinkingEnabled(
-            req_effort orelse state.chat_template.reasoning_effort,
-            empty_think,
-        );
-    }
-    return false;
+    const eff = req_effort orelse state.chat_template.reasoning_effort;
+    return switch (state.chat_template.template_type) {
+        .qwen4 => std.mem.eql(u8, root.tokenizer.ChatTemplate.qwen4EffortLevel(eff, empty_think), "off"),
+        .muse_glimmer => root.tokenizer.ChatTemplate.museThinkingOff(eff, empty_think),
+        .gemma4 => !root.tokenizer.ChatTemplate.gemma4ThinkingEnabled(eff, empty_think),
+        else => false,
+    };
+}
+
+pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest) bool {
+    const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
+    return isThinkingDisabledWith(state, emptyThinkOverride(req), req_effort);
 }
 
 pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod.ModelFamily {
@@ -808,36 +794,46 @@ pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod
 const TokenPrefixEntry = struct {
     prompt: []u8,
     tokens: []u32,
+    head_hash: u64,
     last_access: u64,
 };
 const token_prefix_cap = 4;
 var token_prefix_cache: [token_prefix_cap]?TokenPrefixEntry = .{ null, null, null, null };
 var token_prefix_access: u64 = 0;
-var token_prefix_lock = std.atomic.Value(u32).init(0);
+var token_prefix_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+
+inline fn promptHeadHash(s: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, s[0..@min(s.len, 64)]);
+}
 
 fn tpLock() void {
-    while (token_prefix_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    _ = std.c.pthread_mutex_lock(&token_prefix_mu);
 }
 fn tpUnlock() void {
-    token_prefix_lock.store(0, .release);
+    _ = std.c.pthread_mutex_unlock(&token_prefix_mu);
 }
 
 pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState, prompt_text: []const u8) ![]u32 {
     // Lookup: longest cached prompt that is a prefix of this one.
+    const req_head_hash = promptHeadHash(prompt_text);
     var hit: ?usize = null;
     var hit_len: usize = 0;
+    var cached_tok_len: usize = 0;
+    var prefix_tokens: ?[]u32 = null;
     tpLock();
     for (&token_prefix_cache, 0..) |*e, i| {
         if (e.*) |ent| {
-            if (ent.prompt.len <= prompt_text.len and ent.prompt.len > hit_len and
-                std.mem.eql(u8, ent.prompt, prompt_text[0..ent.prompt.len]))
-            {
-                hit = i;
-                hit_len = ent.prompt.len;
+            if (ent.prompt.len <= prompt_text.len and ent.prompt.len > hit_len) {
+                if (ent.prompt.len >= 64 and ent.head_hash != req_head_hash) continue;
+                if (ent.prompt.len > 0 and ent.prompt[ent.prompt.len - 1] != prompt_text[ent.prompt.len - 1]) continue;
+                if (std.mem.eql(u8, ent.prompt, prompt_text[0..ent.prompt.len])) {
+                    hit = i;
+                    hit_len = ent.prompt.len;
+                    cached_tok_len = ent.tokens.len;
+                }
             }
         }
     }
-    var prefix_tokens: ?[]u32 = null;
     if (hit) |i| {
         token_prefix_access += 1;
         token_prefix_cache[i].?.last_access = token_prefix_access;
@@ -863,7 +859,7 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     }
     errdefer allocator.free(tokens);
 
-    // Allocate cache copy outside the spinlock; free evicted entry after unlocking.
+    // Allocate cache copy outside the mutex; free evicted entry after unlocking.
     const cache_alloc = std.heap.c_allocator;
     const p_copy = cache_alloc.dupe(u8, prompt_text) catch return tokens;
     const t_copy = cache_alloc.dupe(u32, tokens) catch {
@@ -878,7 +874,7 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     var found = false;
     for (&token_prefix_cache, 0..) |*e, i| {
         if (e.*) |ent| {
-            if (std.mem.eql(u8, ent.prompt, prompt_text)) {
+            if (ent.prompt.len == prompt_text.len and ent.head_hash == req_head_hash and std.mem.eql(u8, ent.prompt, prompt_text)) {
                 slot = i;
                 found = true;
                 break;
@@ -903,6 +899,7 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     token_prefix_cache[slot] = .{
         .prompt = p_copy,
         .tokens = t_copy,
+        .head_hash = req_head_hash,
         .last_access = token_prefix_access,
     };
     tpUnlock();
@@ -1104,10 +1101,8 @@ pub fn generateChatCompletionParsed(
     var content_text: []const u8 = final_text;
     var reasoning: []const u8 = "";
     var tool_text: []const u8 = final_text;
-    var inkling = InklingSplit.init(allocator);
-    defer inkling.deinit();
     // Reuse `live_structured` if already fed during the token loop; otherwise initialize once.
-    var post_structured: ?structured_output.StructuredSplitter = if (family != .inkling and live_structured == null)
+    var post_structured: ?structured_output.StructuredSplitter = if (live_structured == null)
         structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family)
     else
         null;
@@ -1115,12 +1110,7 @@ pub fn generateChatCompletionParsed(
         if (family == .muse_glimmer and isThinkingDisabled(state, req)) sp.startInContent();
     }
     defer if (post_structured) |*sp| sp.deinit();
-    if (family == .inkling) {
-        try inkling.run(final_text, tool_system != null);
-        content_text = inkling.content.items;
-        reasoning = inkling.splitter.reasoning.items;
-        tool_text = inkling.splitter.tool.items;
-    } else if (live_structured) |*sp| {
+    if (live_structured) |*sp| {
         try sp.finish();
         content_text = sp.content();
         reasoning = sp.reasoning();
@@ -1204,7 +1194,7 @@ pub fn generateChatCompletionParsed(
     var escaped = std.ArrayList(u8).empty;
     defer escaped.deinit(allocator);
     try jsonEscapeInto(&escaped, allocator, content_text);
-    if (family != .inkling and (live_structured != null or post_structured != null) and tool_text.len > 0) {
+    if ((live_structured != null or post_structured != null) and tool_text.len > 0) {
         try jsonEscapeInto(&escaped, allocator, tool_text);
     }
 
@@ -1227,39 +1217,6 @@ pub fn generateChatCompletionParsed(
         req_state.cached_prompt_tokens,
     });
 }
-
-/// Inkling output split for whole-response endpoints. Invoke blocks that
-/// are not consumed as tool calls (tool mode off, or unparseable) are kept
-/// in `content` verbatim so no generated text is dropped.
-pub const InklingSplit = struct {
-    splitter: inkling_output.Splitter,
-    content: std.ArrayList(u8) = .empty,
-
-    pub fn init(allocator: std.mem.Allocator) InklingSplit {
-        return .{ .splitter = inkling_output.Splitter.init(allocator) };
-    }
-
-    pub fn deinit(self: *InklingSplit) void {
-        self.content.deinit(self.splitter.allocator);
-        self.splitter.deinit();
-    }
-
-    pub fn run(self: *InklingSplit, text: []const u8, tool_mode: bool) !void {
-        const allocator = self.splitter.allocator;
-        try self.splitter.feed(text);
-        try self.splitter.finish();
-        try self.content.appendSlice(allocator, self.splitter.content.items);
-        const tools = self.splitter.tool.items;
-        if (tools.len == 0) return;
-        if (tool_mode) {
-            if (try tool_calling_mod.parse(allocator, tools, .inkling)) |pr| {
-                pr.deinit();
-                return;
-            }
-        }
-        try self.content.appendSlice(allocator, tools);
-    }
-};
 
 // ------------------------------------------------------------------
 // SSE streaming completion handler (using Generation API streamGenerate)

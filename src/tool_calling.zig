@@ -14,10 +14,9 @@
 /// The parser is model-family-agnostic at the top level — it tries each format
 /// in order and returns the first successful parse.
 const std = @import("std");
+const server_utils = @import("server/utils.zig");
 
-// ============================================================
 // Public Types
-// ============================================================
 
 /// A single parsed tool call.
 pub const ToolCall = struct {
@@ -64,9 +63,7 @@ pub const ModelFamily = enum {
     unknown,
 };
 
-// ============================================================
 // Top-level API
-// ============================================================
 
 /// Parse generated text for tool calls.
 /// Tries all known formats and returns the first match.
@@ -104,44 +101,73 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, family: ModelFamily
 
 /// Detect model family from model name string.
 pub fn detectFamily(model_name: []const u8) ModelFamily {
-    // Check case-insensitively without allocating
-    const Check = struct {
-        fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-            var h_i: usize = 0;
-            while (h_i + needle.len <= haystack.len) : (h_i += 1) {
-                var match = true;
-                for (needle, 0..) |n_ch, n_i| {
-                    if (std.ascii.toLower(haystack[h_i + n_i]) != std.ascii.toLower(n_ch)) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) return true;
-            }
-            return false;
-        }
-    };
-    if (Check.containsIgnoreCase(model_name, "llama") or
-        Check.containsIgnoreCase(model_name, "mistral"))
+    if (std.ascii.indexOfIgnoreCase(model_name, "llama") != null or
+        std.ascii.indexOfIgnoreCase(model_name, "mistral") != null)
         return .llama;
-    if (Check.containsIgnoreCase(model_name, "qwen"))
-        return .qwen;
-    if (Check.containsIgnoreCase(model_name, "deepseek"))
-        return .deepseek;
-    if (Check.containsIgnoreCase(model_name, "inkling"))
-        return .inkling;
-    if (Check.containsIgnoreCase(model_name, "glimmer") or
-        Check.containsIgnoreCase(model_name, "muse"))
+    if (std.ascii.indexOfIgnoreCase(model_name, "qwen") != null) return .qwen;
+    if (std.ascii.indexOfIgnoreCase(model_name, "deepseek") != null) return .deepseek;
+    if (std.ascii.indexOfIgnoreCase(model_name, "inkling") != null) return .inkling;
+    if (std.ascii.indexOfIgnoreCase(model_name, "glimmer") != null or
+        std.ascii.indexOfIgnoreCase(model_name, "muse") != null)
         return .muse_glimmer;
-    if (Check.containsIgnoreCase(model_name, "gemma-4") or
-        Check.containsIgnoreCase(model_name, "gemma4"))
+    if (std.ascii.indexOfIgnoreCase(model_name, "gemma-4") != null or
+        std.ascii.indexOfIgnoreCase(model_name, "gemma4") != null)
         return .gemma4;
     return .unknown;
 }
 
-// ============================================================
+fn makeToolCall(allocator: std.mem.Allocator, fn_name_owned: []const u8, args_owned: []const u8) !ToolCall {
+    errdefer {
+        allocator.free(fn_name_owned);
+        allocator.free(args_owned);
+    }
+    const id = try newCallId(allocator);
+    errdefer allocator.free(id);
+    const type_str = try allocator.dupe(u8, "function");
+    return .{
+        .id = id,
+        .type = type_str,
+        .function = .{ .name = fn_name_owned, .arguments = args_owned },
+    };
+}
+
+const ToolCallList = struct {
+    allocator: std.mem.Allocator,
+    items: std.ArrayList(ToolCall) = .empty,
+
+    fn deinit(self: *ToolCallList) void {
+        for (self.items.items) |*call| {
+            self.allocator.free(call.id);
+            self.allocator.free(call.type);
+            self.allocator.free(call.function.name);
+            self.allocator.free(call.function.arguments);
+        }
+        self.items.deinit(self.allocator);
+    }
+
+    fn append(self: *ToolCallList, call: ToolCall) !void {
+        errdefer {
+            self.allocator.free(call.id);
+            self.allocator.free(call.type);
+            self.allocator.free(call.function.name);
+            self.allocator.free(call.function.arguments);
+        }
+        try self.items.append(self.allocator, call);
+    }
+
+    fn finish(self: *ToolCallList) !?ParseResult {
+        if (self.items.items.len == 0) {
+            self.items.deinit(self.allocator);
+            return null;
+        }
+        return ParseResult{
+            .calls = try self.items.toOwnedSlice(self.allocator),
+            .allocator = self.allocator,
+        };
+    }
+};
+
 // Llama Format: <|python_tag|>{"name": "...", "arguments": {...}}
-// ============================================================
 
 fn parseLlamaFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
     const tag = "<|python_tag|>";
@@ -152,24 +178,14 @@ fn parseLlamaFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResul
     return try parseSingleToolCallJson(allocator, json_text);
 }
 
-// ============================================================
 // Qwen Format: <tool_call>\n{...}\n</tool_call>
-// ============================================================
 
 fn parseQwenFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
     const open_tag = "<tool_call>";
     const close_tag = "</tool_call>";
 
-    var calls = std.ArrayList(ToolCall).empty;
-    errdefer {
-        for (calls.items) |*call| {
-            allocator.free(call.id);
-            allocator.free(call.type);
-            allocator.free(call.function.name);
-            allocator.free(call.function.arguments);
-        }
-        calls.deinit(allocator);
-    }
+    var calls = ToolCallList{ .allocator = allocator };
+    errdefer calls.deinit();
 
     var search_start: usize = 0;
     while (search_start < text.len) {
@@ -191,26 +207,16 @@ fn parseQwenFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
                 try parseQwenFunctionBlock(allocator, content)
             else
                 try parseToolCallObject(allocator, content);
-            if (call) |c| try calls.append(allocator, c);
+            if (call) |c| try calls.append(c);
         }
         search_start = if (close_idx_opt) |ci| ci + close_tag.len else text.len;
     }
 
-    if (calls.items.len == 0) {
-        calls.deinit(allocator);
-        return null;
-    }
-
-    return ParseResult{
-        .calls = try calls.toOwnedSlice(allocator),
-        .allocator = allocator,
-    };
+    return calls.finish();
 }
 
-// ============================================================
 // Qwen native format (Qwen3.5/3.8 chat template):
 //   <function=NAME>\n<parameter=key>\nvalue\n</parameter>\n...</function>
-// ============================================================
 
 /// Parse the inner content of a <tool_call> block in native function form.
 /// Reconstructs arguments as a JSON object: parameter values that parse as
@@ -257,27 +263,10 @@ fn parseQwenFunctionBlock(allocator: std.mem.Allocator, content: []const u8) !?T
         pos = val_close + "</parameter>".len;
     }
     try args.append(allocator, '}');
-
-    const id = try newCallId(allocator);
-    errdefer allocator.free(id);
-    const type_str = try allocator.dupe(u8, "function");
-    errdefer allocator.free(type_str);
-    const args_owned = try args.toOwnedSlice(allocator);
-    errdefer allocator.free(args_owned);
-
-    return ToolCall{
-        .id = id,
-        .type = type_str,
-        .function = .{
-            .name = fn_name,
-            .arguments = args_owned,
-        },
-    };
+    return try makeToolCall(allocator, fn_name, try args.toOwnedSlice(allocator));
 }
 
-// ============================================================
 // DeepSeek Format: <｜tool｜>{...}  (or similar)
-// ============================================================
 
 fn parseDeepSeekFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
     // DeepSeek uses various tool markers; try common ones
@@ -296,9 +285,7 @@ fn parseDeepSeekFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseRe
     return null;
 }
 
-// ============================================================
 // Generic JSON Format: {"name": "...", "arguments": {...}}
-// ============================================================
 
 fn parseGenericJsonFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
     // Look for JSON object with "name" and "arguments" keys
@@ -325,35 +312,13 @@ fn parseGenericJsonFormat(allocator: std.mem.Allocator, text: []const u8) !?Pars
     return try parseSingleToolCallJson(allocator, text[brace_start..end]);
 }
 
-// ============================================================
 // JSON Object Parsing Helpers
-// ============================================================
 
 fn parseSingleToolCallJson(allocator: std.mem.Allocator, json_text: []const u8) !?ParseResult {
-    var calls = std.ArrayList(ToolCall).empty;
-    errdefer {
-        for (calls.items) |*call| {
-            allocator.free(call.id);
-            allocator.free(call.type);
-            allocator.free(call.function.name);
-            allocator.free(call.function.arguments);
-        }
-        calls.deinit(allocator);
-    }
-
-    if (try parseToolCallObject(allocator, json_text)) |call| {
-        try calls.append(allocator, call);
-    }
-
-    if (calls.items.len == 0) {
-        calls.deinit(allocator);
-        return null;
-    }
-
-    return ParseResult{
-        .calls = try calls.toOwnedSlice(allocator),
-        .allocator = allocator,
-    };
+    var calls = ToolCallList{ .allocator = allocator };
+    errdefer calls.deinit();
+    if (try parseToolCallObject(allocator, json_text)) |call| try calls.append(call);
+    return calls.finish();
 }
 
 fn sortedObjectKeys(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![][]const u8 {
@@ -383,27 +348,10 @@ fn parseToolCallObject(allocator: std.mem.Allocator, json_text: []const u8) !?To
         .object => try std.json.Stringify.valueAlloc(allocator, a, .{}),
         else => try allocator.dupe(u8, "{}"),
     } else try allocator.dupe(u8, "{}");
-    errdefer allocator.free(args);
-
-    const id = try newCallId(allocator);
-    errdefer allocator.free(id);
-
-    const type_str = try allocator.dupe(u8, "function");
-    errdefer allocator.free(type_str);
-
-    return ToolCall{
-        .id = id,
-        .type = type_str,
-        .function = .{
-            .name = fn_name,
-            .arguments = args,
-        },
-    };
+    return try makeToolCall(allocator, fn_name, args);
 }
 
-// ============================================================
 // Prompt Building — inject tool definitions into system message
-// ============================================================
 
 /// Build a tool-calling system prompt from tool definitions.
 /// Caller owns returned string.
@@ -512,23 +460,7 @@ fn buildQwenToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefiniti
 /// Append a JSON-quoted string literal (with escapes) to `buf`.
 pub fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try buf.append(allocator, '"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            else => {
-                if (ch < 0x20) {
-                    const hex = "0123456789abcdef";
-                    try buf.appendSlice(allocator, &.{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0xf] });
-                } else {
-                    try buf.append(allocator, ch);
-                }
-            },
-        }
-    }
+    try server_utils.jsonEscapeInto(buf, allocator, s);
     try buf.append(allocator, '"');
 }
 
@@ -637,16 +569,8 @@ fn parseAtemFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
 
     if (std.mem.indexOf(u8, text, invoke_open) == null) return null;
 
-    var calls = std.ArrayList(ToolCall).empty;
-    errdefer {
-        for (calls.items) |*call| {
-            allocator.free(call.id);
-            allocator.free(call.type);
-            allocator.free(call.function.name);
-            allocator.free(call.function.arguments);
-        }
-        calls.deinit(allocator);
-    }
+    var calls = ToolCallList{ .allocator = allocator };
+    errdefer calls.deinit();
 
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, invoke_open)) |inv_start| {
@@ -687,10 +611,6 @@ fn parseAtemFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
         }
         try args_json.append(allocator, '}');
 
-        const call_id = try newCallId(allocator);
-        errdefer allocator.free(call_id);
-        const call_type = try allocator.dupe(u8, "function");
-        errdefer allocator.free(call_type);
         const unescaped_name = try unescapeXmlAttr(allocator, raw_name);
         const fn_name = blk_name: {
             if (normalizeAtemToolName(unescaped_name)) |norm| {
@@ -701,22 +621,11 @@ fn parseAtemFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
             break :blk_name unescaped_name;
         };
         errdefer allocator.free(fn_name);
-        const fn_args = try args_json.toOwnedSlice(allocator);
-        errdefer allocator.free(fn_args);
-
-        try calls.append(allocator, .{
-            .id = call_id,
-            .type = call_type,
-            .function = .{ .name = fn_name, .arguments = fn_args },
-        });
+        try calls.append(try makeToolCall(allocator, fn_name, try args_json.toOwnedSlice(allocator)));
         pos = if (body_end < text.len) body_end + invoke_close.len else text.len;
     }
 
-    if (calls.items.len == 0) return null;
-    return ParseResult{
-        .calls = try calls.toOwnedSlice(allocator),
-        .allocator = allocator,
-    };
+    return calls.finish();
 }
 
 /// Normalizes ATEM namespaced tool names when a model duplicates the tool name
@@ -805,9 +714,7 @@ pub fn newCallId(allocator: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(allocator, "call_{s}", .{&hex});
 }
 
-// ============================================================
 // Inkling 2 format
-// ============================================================
 
 const inkling_header = "<|message_model|>";
 const inkling_invoke = "<|content_invoke_tool_json|>";
@@ -817,16 +724,8 @@ const inkling_end = "<|end_message|>";
 /// {"name":..,"args":{..}}; truncated or loosely shaped payloads are
 /// recovered when the arguments object can still be read.
 fn parseInklingFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
-    var calls = std.ArrayList(ToolCall).empty;
-    errdefer {
-        for (calls.items) |*call| {
-            allocator.free(call.id);
-            allocator.free(call.type);
-            allocator.free(call.function.name);
-            allocator.free(call.function.arguments);
-        }
-        calls.deinit(allocator);
-    }
+    var calls = ToolCallList{ .allocator = allocator };
+    errdefer calls.deinit();
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, inkling_invoke)) |at| {
         const header_name = if (std.mem.lastIndexOf(u8, text[0..at], inkling_header)) |h|
@@ -837,14 +736,10 @@ fn parseInklingFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseRes
         const body_end = std.mem.indexOfPos(u8, text, body_start, inkling_end) orelse text.len;
         pos = body_end;
         if (try parseInklingPayload(allocator, text[body_start..body_end], header_name)) |call| {
-            try calls.append(allocator, call);
+            try calls.append(call);
         }
     }
-    if (calls.items.len == 0) {
-        calls.deinit(allocator);
-        return null;
-    }
-    return ParseResult{ .calls = try calls.toOwnedSlice(allocator), .allocator = allocator };
+    return calls.finish();
 }
 
 /// Parse a payload as a JSON object. Text after the first balanced object
@@ -925,11 +820,7 @@ fn parseInklingPayload(allocator: std.mem.Allocator, payload: []const u8, header
     const fn_name = try allocator.dupe(u8, name);
     errdefer allocator.free(fn_name);
     const args = try std.json.Stringify.valueAlloc(allocator, args_value, .{});
-    errdefer allocator.free(args);
-    const id = try newCallId(allocator);
-    errdefer allocator.free(id);
-    const type_str = try allocator.dupe(u8, "function");
-    return ToolCall{ .id = id, .type = type_str, .function = .{ .name = fn_name, .arguments = args } };
+    return try makeToolCall(allocator, fn_name, args);
 }
 
 /// Write `value` as compact JSON with object keys sorted (recursively),
@@ -1248,6 +1139,25 @@ pub fn appendGemma4ArgValue(buf: *std.ArrayList(u8), allocator: std.mem.Allocato
     }
 }
 
+fn appendGemma4Required(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, items: []const std.json.Value) !void {
+    try buf.appendSlice(allocator, "required:[");
+    for (items, 0..) |ri, idx| {
+        if (idx > 0) try buf.append(allocator, ',');
+        if (ri == .string) {
+            try buf.appendSlice(allocator, gemma4_str_delim);
+            try buf.appendSlice(allocator, ri.string);
+            try buf.appendSlice(allocator, gemma4_str_delim);
+        }
+    }
+    try buf.append(allocator, ']');
+}
+
+fn appendGemma4TypeField(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, typ: []const u8) !void {
+    try buf.appendSlice(allocator, "type:" ++ gemma4_str_delim);
+    try appendGemma4Upper(buf, allocator, typ);
+    try buf.appendSlice(allocator, gemma4_str_delim);
+}
+
 fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, props: std.json.ObjectMap) !void {
     const keys = try sortedObjectKeys(allocator, props);
     defer allocator.free(keys);
@@ -1258,8 +1168,7 @@ fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator,
         if (!first) try buf.append(allocator, ',');
         first = false;
         try buf.appendSlice(allocator, k);
-        try buf.append(allocator, ':');
-        try buf.append(allocator, '{');
+        try buf.appendSlice(allocator, ":{");
         var add_comma = false;
         if (val.object.get("description")) |d| {
             if (d == .string and d.string.len > 0) {
@@ -1298,20 +1207,9 @@ fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator,
                             try appendGemma4Properties(buf, allocator, ival.object);
                             try buf.append(allocator, '}');
                         } else if (std.mem.eql(u8, ik, "required") and ival == .array) {
-                            try buf.appendSlice(allocator, "required:[");
-                            for (ival.array.items, 0..) |ri, idx| {
-                                if (idx > 0) try buf.append(allocator, ',');
-                                if (ri == .string) {
-                                    try buf.appendSlice(allocator, gemma4_str_delim);
-                                    try buf.appendSlice(allocator, ri.string);
-                                    try buf.appendSlice(allocator, gemma4_str_delim);
-                                }
-                            }
-                            try buf.append(allocator, ']');
+                            try appendGemma4Required(buf, allocator, ival.array.items);
                         } else if (std.mem.eql(u8, ik, "type") and ival == .string) {
-                            try buf.appendSlice(allocator, "type:" ++ gemma4_str_delim);
-                            try appendGemma4Upper(buf, allocator, ival.string);
-                            try buf.appendSlice(allocator, gemma4_str_delim);
+                            try appendGemma4TypeField(buf, allocator, ival.string);
                         } else {
                             try buf.appendSlice(allocator, ik);
                             try buf.append(allocator, ':');
@@ -1340,23 +1238,13 @@ fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator,
             if (val.object.get("required")) |rv| {
                 if (rv == .array and rv.array.items.len > 0) {
                     if (add_comma) try buf.append(allocator, ',') else add_comma = true;
-                    try buf.appendSlice(allocator, "required:[");
-                    for (rv.array.items, 0..) |ri, idx| {
-                        if (idx > 0) try buf.append(allocator, ',');
-                        if (ri == .string) {
-                            try buf.appendSlice(allocator, gemma4_str_delim);
-                            try buf.appendSlice(allocator, ri.string);
-                            try buf.appendSlice(allocator, gemma4_str_delim);
-                        }
-                    }
-                    try buf.append(allocator, ']');
+                    try appendGemma4Required(buf, allocator, rv.array.items);
                 }
             }
         }
         if (add_comma) try buf.append(allocator, ',');
-        try buf.appendSlice(allocator, "type:" ++ gemma4_str_delim);
-        try appendGemma4Upper(buf, allocator, typ_str);
-        try buf.appendSlice(allocator, gemma4_str_delim ++ "}");
+        try appendGemma4TypeField(buf, allocator, typ_str);
+        try buf.append(allocator, '}');
     }
 }
 
@@ -1385,25 +1273,16 @@ fn buildGemma4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefini
                         }
                         if (parsed.value.object.get("required")) |rv| {
                             if (rv == .array and rv.array.items.len > 0) {
-                                try buf.appendSlice(allocator, "required:[");
-                                for (rv.array.items, 0..) |ri, idx| {
-                                    if (idx > 0) try buf.append(allocator, ',');
-                                    if (ri == .string) {
-                                        try buf.appendSlice(allocator, gemma4_str_delim);
-                                        try buf.appendSlice(allocator, ri.string);
-                                        try buf.appendSlice(allocator, gemma4_str_delim);
-                                    }
-                                }
-                                try buf.appendSlice(allocator, "],");
+                                try appendGemma4Required(&buf, allocator, rv.array.items);
+                                try buf.append(allocator, ',');
                             }
                         }
                         const ptype: []const u8 = if (parsed.value.object.get("type")) |tv| switch (tv) {
                             .string => |s| s,
                             else => "object",
                         } else "object";
-                        try buf.appendSlice(allocator, "type:" ++ gemma4_str_delim);
-                        try appendGemma4Upper(&buf, allocator, ptype);
-                        try buf.appendSlice(allocator, gemma4_str_delim ++ "}");
+                        try appendGemma4TypeField(&buf, allocator, ptype);
+                        try buf.append(allocator, '}');
                     }
                 } else |_| {}
             }
@@ -1598,16 +1477,8 @@ fn parseGemma4Format(allocator: std.mem.Allocator, text: []const u8) !?ParseResu
     const close_tag = "<tool_call|>";
     if (std.mem.indexOf(u8, text, open_tag) == null) return null;
 
-    var calls = std.ArrayList(ToolCall).empty;
-    errdefer {
-        for (calls.items) |*call| {
-            allocator.free(call.id);
-            allocator.free(call.type);
-            allocator.free(call.function.name);
-            allocator.free(call.function.arguments);
-        }
-        calls.deinit(allocator);
-    }
+    var calls = ToolCallList{ .allocator = allocator };
+    errdefer calls.deinit();
 
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, open_tag)) |open_idx| {
@@ -1634,30 +1505,12 @@ fn parseGemma4Format(allocator: std.mem.Allocator, text: []const u8) !?ParseResu
             try json_args.appendSlice(allocator, "{}");
         };
 
-        const call_id = try newCallId(allocator);
-        errdefer allocator.free(call_id);
-        const call_type = try allocator.dupe(u8, "function");
-        errdefer allocator.free(call_type);
         const fn_name = try allocator.dupe(u8, fn_name_raw);
         errdefer allocator.free(fn_name);
-        const fn_args = try json_args.toOwnedSlice(allocator);
-        errdefer allocator.free(fn_args);
-
-        try calls.append(allocator, .{
-            .id = call_id,
-            .type = call_type,
-            .function = .{ .name = fn_name, .arguments = fn_args },
-        });
+        try calls.append(try makeToolCall(allocator, fn_name, try json_args.toOwnedSlice(allocator)));
     }
 
-    if (calls.items.len == 0) {
-        calls.deinit(allocator);
-        return null;
-    }
-    return ParseResult{
-        .calls = try calls.toOwnedSlice(allocator),
-        .allocator = allocator,
-    };
+    return calls.finish();
 }
 
 test "parseGemma4Format and buildGemma4ToolPrompt match Gemma 4 contract" {

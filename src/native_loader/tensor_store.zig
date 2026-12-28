@@ -520,6 +520,95 @@ fn readScalarF32(idx: *const sf.TensorIndex, pool: ?*sf.FdPool, name: []const u8
     return one[0];
 }
 
+fn dequantMlxAffineRows(
+    comptime bits: u4,
+    idx: *const sf.TensorIndex,
+    pool: ?*sf.FdPool,
+    spec: *const LinearSpec,
+    row_start: usize,
+    row_count: usize,
+    dst_f32: []f32,
+    scratch_alloc: std.mem.Allocator,
+) !void {
+    const elems_per_word: usize = 32 / @as(usize, bits);
+    const cols = spec.cols;
+    const gs = spec.group_size;
+    if (gs == 0 or (cols % gs) != 0 or (cols % elems_per_word) != 0) return error.InvalidTensorShape;
+    const n_groups = cols / gs;
+    const words_per_row = cols / elems_per_word;
+    const w_raw = try scratch_alloc.alloc(u32, row_count * words_per_row);
+    defer scratch_alloc.free(w_raw);
+    try idx.preadRangeInto(pool, spec.weightName(), @as(u64, row_start) * words_per_row * 4, std.mem.sliceAsBytes(w_raw));
+
+    const sn = spec.scaleName() orelse return error.MissingScaleTensor;
+    const bn = spec.auxName() orelse return error.MissingBiasTensor;
+    const s_f32 = try loadScaleRangeF32(idx, pool, sn, row_start, row_count, n_groups, scratch_alloc);
+    defer scratch_alloc.free(s_f32);
+    const b_f32 = try loadScaleRangeF32(idx, pool, bn, row_start, row_count, n_groups, scratch_alloc);
+    defer scratch_alloc.free(b_f32);
+
+    const Vec = @Vector(elems_per_word, f32);
+    const shifts = comptime blk: {
+        var s: @Vector(elems_per_word, u5) = undefined;
+        for (0..elems_per_word) |k| s[k] = @intCast(k * @as(usize, bits));
+        break :blk s;
+    };
+    const qmask: @Vector(elems_per_word, u32) = @splat((@as(u32, 1) << bits) - 1);
+    const words_per_group = gs / elems_per_word;
+    for (0..row_count) |r| {
+        const dst_row = dst_f32[r * cols ..][0..cols];
+        const w_row = w_raw[r * words_per_row ..][0..words_per_row];
+        for (0..n_groups) |g| {
+            const sv: Vec = @splat(s_f32[r * n_groups + g]);
+            const bv: Vec = @splat(b_f32[r * n_groups + g]);
+            for (0..words_per_group) |wp| {
+                const pw: @Vector(elems_per_word, u32) = @splat(w_row[g * words_per_group + wp]);
+                const qv: Vec = @floatFromInt((pw >> shifts) & qmask);
+                dst_row[g * gs + wp * elems_per_word ..][0..elems_per_word].* = @mulAdd(Vec, qv, sv, bv);
+            }
+        }
+    }
+}
+
+fn dequantFp4Rows(
+    comptime is_nvfp4: bool,
+    idx: *const sf.TensorIndex,
+    pool: ?*sf.FdPool,
+    spec: *const LinearSpec,
+    row_start: usize,
+    row_count: usize,
+    dst_f32: []f32,
+    scratch_alloc: std.mem.Allocator,
+) !void {
+    const blk_elems: usize = if (is_nvfp4) 16 else 32;
+    const blk_bytes: usize = blk_elems / 2;
+    const cols = spec.cols;
+    if ((cols % blk_elems) != 0) return error.UnalignedColumnDim;
+    const bytes_per_row = cols / 2;
+    const groups_per_row = cols / blk_elems;
+    const raw = try scratch_alloc.alloc(u8, row_count * bytes_per_row);
+    defer scratch_alloc.free(raw);
+    try idx.preadRangeInto(pool, spec.weightName(), @as(u64, row_start) * bytes_per_row, raw);
+
+    const sn = spec.scaleName() orelse return error.MissingScaleTensor;
+    const s_raw = try scratch_alloc.alloc(u8, row_count * groups_per_row);
+    defer scratch_alloc.free(s_raw);
+    try idx.preadRangeInto(pool, sn, @as(u64, row_start) * groups_per_row, s_raw);
+    const g_scale: f32 = if (is_nvfp4) (if (spec.auxName()) |an| try readScalarF32(idx, pool, an, scratch_alloc) else 1.0) else 1.0;
+
+    for (0..row_count) |r| {
+        for (0..groups_per_row) |g| {
+            const p: *const [blk_bytes]u8 = @ptrCast(&raw[r * bytes_per_row + g * blk_bytes]);
+            const out_blk: *[blk_elems]f32 = @ptrCast(&dst_f32[r * cols + g * blk_elems]);
+            if (is_nvfp4) {
+                sf.dequantNvfp4Block(p, s_raw[r * groups_per_row + g], g_scale, out_blk);
+            } else {
+                sf.dequantMxfp4Block(p, s_raw[r * groups_per_row + g], out_blk);
+            }
+        }
+    }
+}
+
 fn dequantSafetensorsRowsF32(
     idx: *const sf.TensorIndex,
     pool: ?*sf.FdPool,
@@ -549,56 +638,8 @@ fn dequantSafetensorsRowsF32(
             try idx.preadRangeInto(pool, spec.weightName(), off, std.mem.sliceAsBytes(raw));
             for (raw, dst_f32) |h, *d| d.* = sf.f16ToF32(h);
         },
-        .mlx_q4_g32, .mlx_q4_g64, .mlx_q4_g128 => {
-            const gs = spec.group_size;
-            if (gs == 0 or (cols % gs) != 0 or (cols % 8) != 0) return error.InvalidTensorShape;
-            const n_groups = cols / gs;
-            const words_per_row = cols / 8;
-            const w_raw = try scratch_alloc.alloc(u32, row_count * words_per_row);
-            defer scratch_alloc.free(w_raw);
-            try idx.preadRangeInto(pool, spec.weightName(), @as(u64, row_start) * words_per_row * 4, std.mem.sliceAsBytes(w_raw));
-
-            const sn = spec.scaleName() orelse return error.MissingScaleTensor;
-            const bn = spec.auxName() orelse return error.MissingBiasTensor;
-            const s_f32 = try loadScaleRangeF32(idx, pool, sn, row_start, row_count, n_groups, scratch_alloc);
-            defer scratch_alloc.free(s_f32);
-            const b_f32 = try loadScaleRangeF32(idx, pool, bn, row_start, row_count, n_groups, scratch_alloc);
-            defer scratch_alloc.free(b_f32);
-
-            for (0..row_count) |r| {
-                for (0..cols) |c| {
-                    const word = w_raw[r * words_per_row + c / 8];
-                    const nib: f32 = @floatFromInt((word >> @intCast((c % 8) * 4)) & 0x0F);
-                    const g = c / gs;
-                    dst_f32[r * cols + c] = nib * s_f32[r * n_groups + g] + b_f32[r * n_groups + g];
-                }
-            }
-        },
-        .mlx_q8_g64 => {
-            const gs = spec.group_size;
-            if (gs == 0 or (cols % gs) != 0 or (cols % 4) != 0) return error.InvalidTensorShape;
-            const n_groups = cols / gs;
-            const words_per_row = cols / 4;
-            const w_raw = try scratch_alloc.alloc(u32, row_count * words_per_row);
-            defer scratch_alloc.free(w_raw);
-            try idx.preadRangeInto(pool, spec.weightName(), @as(u64, row_start) * words_per_row * 4, std.mem.sliceAsBytes(w_raw));
-
-            const sn = spec.scaleName() orelse return error.MissingScaleTensor;
-            const bn = spec.auxName() orelse return error.MissingBiasTensor;
-            const s_f32 = try loadScaleRangeF32(idx, pool, sn, row_start, row_count, n_groups, scratch_alloc);
-            defer scratch_alloc.free(s_f32);
-            const b_f32 = try loadScaleRangeF32(idx, pool, bn, row_start, row_count, n_groups, scratch_alloc);
-            defer scratch_alloc.free(b_f32);
-
-            for (0..row_count) |r| {
-                for (0..cols) |c| {
-                    const word = w_raw[r * words_per_row + c / 4];
-                    const q: f32 = @floatFromInt((word >> @intCast((c % 4) * 8)) & 0xFF);
-                    const g = c / gs;
-                    dst_f32[r * cols + c] = q * s_f32[r * n_groups + g] + b_f32[r * n_groups + g];
-                }
-            }
-        },
+        .mlx_q4_g32, .mlx_q4_g64, .mlx_q4_g128 => try dequantMlxAffineRows(4, idx, pool, spec, row_start, row_count, dst_f32, scratch_alloc),
+        .mlx_q8_g64 => try dequantMlxAffineRows(8, idx, pool, spec, row_start, row_count, dst_f32, scratch_alloc),
         .hf_fp8_e4m3_tensor, .hf_fp8_e5m2_tensor => {
             const raw = try scratch_alloc.alloc(u8, row_count * cols);
             defer scratch_alloc.free(raw);
@@ -634,50 +675,8 @@ fn dequantSafetensorsRowsF32(
                 }
             }
         },
-        .nvfp4_g16 => {
-            if ((cols % 16) != 0) return error.UnalignedColumnDim;
-            const bytes_per_row = cols / 2;
-            const groups_per_row = cols / 16;
-            const raw = try scratch_alloc.alloc(u8, row_count * bytes_per_row);
-            defer scratch_alloc.free(raw);
-            try idx.preadRangeInto(pool, spec.weightName(), @as(u64, row_start) * bytes_per_row, raw);
-
-            const sn = spec.scaleName() orelse return error.MissingScaleTensor;
-            const s_raw = try scratch_alloc.alloc(u8, row_count * groups_per_row);
-            defer scratch_alloc.free(s_raw);
-            try idx.preadRangeInto(pool, sn, @as(u64, row_start) * groups_per_row, s_raw);
-
-            const g_scale: f32 = if (spec.auxName()) |an| try readScalarF32(idx, pool, an, scratch_alloc) else 1.0;
-
-            for (0..row_count) |r| {
-                for (0..groups_per_row) |g| {
-                    const p8: *const [8]u8 = @ptrCast(&raw[r * bytes_per_row + g * 8]);
-                    const out16: *[16]f32 = @ptrCast(&dst_f32[r * cols + g * 16]);
-                    sf.dequantNvfp4Block(p8, s_raw[r * groups_per_row + g], g_scale, out16);
-                }
-            }
-        },
-        .mxfp4_g32 => {
-            if ((cols % 32) != 0) return error.UnalignedColumnDim;
-            const bytes_per_row = cols / 2;
-            const groups_per_row = cols / 32;
-            const raw = try scratch_alloc.alloc(u8, row_count * bytes_per_row);
-            defer scratch_alloc.free(raw);
-            try idx.preadRangeInto(pool, spec.weightName(), @as(u64, row_start) * bytes_per_row, raw);
-
-            const sn = spec.scaleName() orelse return error.MissingScaleTensor;
-            const s_raw = try scratch_alloc.alloc(u8, row_count * groups_per_row);
-            defer scratch_alloc.free(s_raw);
-            try idx.preadRangeInto(pool, sn, @as(u64, row_start) * groups_per_row, s_raw);
-
-            for (0..row_count) |r| {
-                for (0..groups_per_row) |g| {
-                    const p16: *const [16]u8 = @ptrCast(&raw[r * bytes_per_row + g * 16]);
-                    const out32: *[32]f32 = @ptrCast(&dst_f32[r * cols + g * 32]);
-                    sf.dequantMxfp4Block(p16, s_raw[r * groups_per_row + g], out32);
-                }
-            }
-        },
+        .nvfp4_g16 => try dequantFp4Rows(true, idx, pool, spec, row_start, row_count, dst_f32, scratch_alloc),
+        .mxfp4_g32 => try dequantFp4Rows(false, idx, pool, spec, row_start, row_count, dst_f32, scratch_alloc),
         else => return error.UnsupportedQuantScheme,
     }
 }

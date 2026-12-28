@@ -163,56 +163,45 @@ fn commitOmniInputAudio(
 
 /// Suppresses `<tool_call>...` from streamed `response.text.delta` events so UI
 /// captions never flash raw tool JSON; tool calls are emitted via
-/// `response.function_call_arguments.done`.
+/// `response.function_call_arguments.done`. Reuses `structured_output.suffixPrefixHoldback`
+/// with a stack holdback buffer and zero per-token allocations when no tag is active.
 const ToolCallStreamFilter = struct {
-    hold: [11]u8 = undefined,
+    const tag = "<tool_call>";
+    hold: [tag.len - 1]u8 = undefined,
     hold_len: usize = 0,
     suppressed: bool = false,
 
-    const tag = "<tool_call>";
+    fn feedInto(self: *ToolCallStreamFilter, allocator: std.mem.Allocator, out: *std.ArrayList(u8), chunk: []const u8) !void {
+        out.clearRetainingCapacity();
+        if (self.suppressed or chunk.len == 0) return;
+        const total = self.hold_len + chunk.len;
+        try out.ensureUnusedCapacity(allocator, total);
+        out.appendSliceAssumeCapacity(self.hold[0..self.hold_len]);
+        out.appendSliceAssumeCapacity(chunk);
+        self.hold_len = 0;
 
-    fn feed(self: *ToolCallStreamFilter, allocator: std.mem.Allocator, chunk: []const u8) ![]u8 {
-        if (self.suppressed or chunk.len == 0) return allocator.alloc(u8, 0);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        for (chunk) |ch| {
-            if (self.suppressed) break;
-            if (self.hold_len > 0 or ch == '<') {
-                if (ch == tag[self.hold_len]) {
-                    self.hold[self.hold_len] = ch;
-                    self.hold_len += 1;
-                    if (self.hold_len == tag.len) {
-                        self.hold_len = 0;
-                        self.suppressed = true;
-                        break;
-                    }
-                    continue;
-                }
-                if (self.hold_len > 0) {
-                    try out.appendSlice(allocator, self.hold[0..self.hold_len]);
-                    self.hold_len = 0;
-                }
-                if (ch == '<') {
-                    self.hold[0] = '<';
-                    self.hold_len = 1;
-                } else {
-                    try out.append(allocator, ch);
-                }
-            } else {
-                try out.append(allocator, ch);
-            }
+        if (std.mem.indexOf(u8, out.items, tag)) |p| {
+            out.shrinkRetainingCapacity(p);
+            self.suppressed = true;
+            return;
         }
-        return out.toOwnedSlice(allocator);
+        const keep = @import("structured_output.zig").suffixPrefixHoldback(out.items, tag);
+        if (keep > 0) {
+            const emit_len = out.items.len - keep;
+            @memcpy(self.hold[0..keep], out.items[emit_len..]);
+            self.hold_len = keep;
+            out.shrinkRetainingCapacity(emit_len);
+        }
     }
 
-    fn flush(self: *ToolCallStreamFilter, allocator: std.mem.Allocator) ![]u8 {
+    fn takeTail(self: *ToolCallStreamFilter) []const u8 {
         if (self.suppressed or self.hold_len == 0) {
             self.hold_len = 0;
-            return allocator.alloc(u8, 0);
+            return "";
         }
-        const rem = try allocator.dupe(u8, self.hold[0..self.hold_len]);
+        const n = self.hold_len;
         self.hold_len = 0;
-        return rem;
+        return self.hold[0..n];
     }
 };
 
@@ -318,6 +307,17 @@ const DuplexWorkerContext = struct {
         return sess;
     }
 
+    fn destroySessionResources(session: *RealtimeSession) void {
+        if (session.rt_cached_image) |img| {
+            if (session.rt_ops) |ops| ops.freeImage(img, session.allocator);
+            session.rt_cached_image = null;
+        }
+        if (session.rt_session) |sess| {
+            if (session.rt_ops) |ops| ops.destroySession(sess, session.allocator);
+            session.rt_session = null;
+        }
+    }
+
     fn runMain(self: *DuplexWorkerContext) void {
         defer {
             // Destroy GPU-backed RealtimeSession & cached image on worker exit before
@@ -328,14 +328,7 @@ const DuplexWorkerContext = struct {
                     session: *RealtimeSession,
                     fn exec(ptr: *anyopaque) anyerror!void {
                         const a: *@This() = @ptrCast(@alignCast(ptr));
-                        if (a.session.rt_cached_image) |img| {
-                            if (a.session.rt_ops) |ops| ops.freeImage(img, a.session.allocator);
-                            a.session.rt_cached_image = null;
-                        }
-                        if (a.session.rt_session) |sess| {
-                            if (a.session.rt_ops) |ops| ops.destroySession(sess, a.session.allocator);
-                            a.session.rt_session = null;
-                        }
+                        destroySessionResources(a.session);
                     }
                 };
                 var cargs = CleanArgs{ .session = self.session };
@@ -343,14 +336,7 @@ const DuplexWorkerContext = struct {
                     std.log.warn("[Realtime] worker teardown GPU run failed ({}); falling back to direct lock", .{err});
                     gpu_lock.lock();
                     defer gpu_lock.unlock();
-                    if (self.session.rt_cached_image) |img| {
-                        if (self.session.rt_ops) |ops| ops.freeImage(img, self.session.allocator);
-                        self.session.rt_cached_image = null;
-                    }
-                    if (self.session.rt_session) |sess| {
-                        if (self.session.rt_ops) |ops| ops.destroySession(sess, self.session.allocator);
-                        self.session.rt_session = null;
-                    }
+                    destroySessionResources(self.session);
                 };
             }
         }
@@ -856,11 +842,12 @@ const DuplexWorkerContext = struct {
                 if (piece.len == 0 or c.isAborted()) return;
                 try c.generated.appendSlice(c.allocator, piece);
                 c.emitCompletedToolCalls();
-                const visible = if (c.has_tools)
-                    try c.tool_filter.feed(c.allocator, piece)
-                else
-                    try c.allocator.dupe(u8, piece);
-                defer c.allocator.free(visible);
+                var filtered: std.ArrayList(u8) = .empty;
+                defer filtered.deinit(c.allocator);
+                const visible: []const u8 = if (c.has_tools) blk: {
+                    try c.tool_filter.feedInto(c.allocator, &filtered, piece);
+                    break :blk filtered.items;
+                } else piece;
                 if (visible.len > 0) {
                     proto.writeTextDelta(c.sink, c.allocator, c.resp_id, visible) catch {
                         c.coordinator.peer_closed.store(true, .release);
@@ -880,16 +867,14 @@ const DuplexWorkerContext = struct {
                     };
                 }
                 if (c.has_tools and !c.isAborted()) {
-                    if (c.tool_filter.flush(c.allocator) catch null) |rem| {
-                        defer c.allocator.free(rem);
-                        if (rem.len > 0) {
-                            proto.writeTextDelta(c.sink, c.allocator, c.resp_id, rem) catch {
-                                c.coordinator.peer_closed.store(true, .release);
-                                c.rt_ops.requestCancel(c.rt_sess);
-                                return;
-                            };
-                            c.played_text_bytes = c.generated.items.len;
-                        }
+                    const rem = c.tool_filter.takeTail();
+                    if (rem.len > 0) {
+                        proto.writeTextDelta(c.sink, c.allocator, c.resp_id, rem) catch {
+                            c.coordinator.peer_closed.store(true, .release);
+                            c.rt_ops.requestCancel(c.rt_sess);
+                            return;
+                        };
+                        c.played_text_bytes = c.generated.items.len;
                     }
                 }
             }
@@ -1570,23 +1555,19 @@ test "ToolCallStreamFilter and stripToolCallBlocks" {
     var flt = ToolCallStreamFilter{};
     var acc: std.ArrayList(u8) = .empty;
     defer acc.deinit(std.testing.allocator);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(std.testing.allocator);
     for ([_][]const u8{ "x < 5 and ", "<tool", "_call>", "{\"name\":\"act\"}", "</tool_call>" }) |part| {
-        const vis = try flt.feed(std.testing.allocator, part);
-        defer std.testing.allocator.free(vis);
-        try acc.appendSlice(std.testing.allocator, vis);
+        try flt.feedInto(std.testing.allocator, &scratch, part);
+        try acc.appendSlice(std.testing.allocator, scratch.items);
     }
-    const flt_tail = try flt.flush(std.testing.allocator);
-    defer std.testing.allocator.free(flt_tail);
-    try acc.appendSlice(std.testing.allocator, flt_tail);
+    try acc.appendSlice(std.testing.allocator, flt.takeTail());
     try std.testing.expectEqualStrings("x < 5 and ", acc.items);
     try std.testing.expect(flt.suppressed);
 
-    // Trailing partial `<tool_call>` prefix must be emitted on flush() instead of dropped.
+    // Trailing partial `<tool_call>` prefix must be emitted on takeTail() instead of dropped.
     var flt2 = ToolCallStreamFilter{};
-    const p1 = try flt2.feed(std.testing.allocator, "value <t");
-    defer std.testing.allocator.free(p1);
-    try std.testing.expectEqualStrings("value ", p1);
-    const p2 = try flt2.flush(std.testing.allocator);
-    defer std.testing.allocator.free(p2);
-    try std.testing.expectEqualStrings("<t", p2);
+    try flt2.feedInto(std.testing.allocator, &scratch, "value <t");
+    try std.testing.expectEqualStrings("value ", scratch.items);
+    try std.testing.expectEqualStrings("<t", flt2.takeTail());
 }

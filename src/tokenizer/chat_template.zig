@@ -35,18 +35,6 @@ pub const ChatTemplateType = enum {
     muse_glimmer,
     gemma4,
     raw, // No formatting, just concatenate messages
-
-    pub fn fromString(name: []const u8) ChatTemplateType {
-        if (std.mem.eql(u8, name, "deepseek")) return .deepseek;
-        if (std.mem.eql(u8, name, "chatml")) return .chatml;
-        if (std.mem.eql(u8, name, "qwen4")) return .qwen4;
-        if (std.mem.eql(u8, name, "llama3")) return .llama3;
-        if (std.mem.eql(u8, name, "glm")) return .glm;
-        if (std.mem.eql(u8, name, "inkling")) return .inkling;
-        if (std.mem.eql(u8, name, "muse_glimmer")) return .muse_glimmer;
-        if (std.mem.eql(u8, name, "gemma4")) return .gemma4;
-        return .raw;
-    }
 };
 
 pub const ChatTemplate = struct {
@@ -689,15 +677,6 @@ pub const ChatTemplate = struct {
         return tail[start..end];
     }
 
-    fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-        if (needle.len == 0 or haystack.len < needle.len) return false;
-        var i: usize = 0;
-        while (i + needle.len <= haystack.len) : (i += 1) {
-            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-        }
-        return false;
-    }
-
     /// Muse Glimmer 1.5 chat template (`tokenizers/glimmer_1_5/chat_template.jinja`):
     /// - `<|begin_of_text|><|start|>system<|message|>...Knowledge cutoff...Reasoning strength: N...# Valid recipients...<|eot|>`
     /// - `<|start|>user<|message|>...<|eot|>`
@@ -730,7 +709,7 @@ pub const ChatTemplate = struct {
                 var norm_sys = std.ArrayList(u8).empty;
                 defer norm_sys.deinit(self.allocator);
                 try appendMuseSystemNormalized(self.allocator, &norm_sys, messages[0].content);
-                has_custom_strength = containsAsciiIgnoreCase(norm_sys.items, "reasoning strength:");
+                has_custom_strength = std.ascii.indexOfIgnoreCase(norm_sys.items, "reasoning strength:") != null;
                 has_tool_defs = std.mem.indexOf(u8, norm_sys.items, "// Function schemas") != null;
                 first_tool_name = extractFirstMuseToolName(messages[0].content);
                 try result.appendSlice(self.allocator, "\n\n");
@@ -743,32 +722,30 @@ pub const ChatTemplate = struct {
             try result.appendSlice(self.allocator, strength);
             try result.append(self.allocator, '.');
         }
+        try result.appendSlice(
+            self.allocator,
+            "\n\nUse the appropriate recipient for each message:\n\n" ++
+                "- \"self\": private reasoning and tool planning.\n" ++
+                "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+        );
         if (has_tool_defs) {
-            try result.appendSlice(
-                self.allocator,
-                "\n\nUse the appropriate recipient for each message:\n\n" ++
-                    "- \"self\": private reasoning and tool planning.\n" ++
-                    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
-                    "- \"tool\" or \"[tool name]\": the name of the tool to call.\n" ++
-                    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
-                    "# Valid recipients: \"self\", \"commentary\", \"[func_name]",
-            );
+            try result.appendSlice(self.allocator, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        }
+        try result.appendSlice(
+            self.allocator,
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+                "# Valid recipients: \"self\", \"commentary\"",
+        );
+        if (has_tool_defs) {
+            try result.appendSlice(self.allocator, ", \"[func_name]");
             if (first_tool_name) |fname| {
                 try result.appendSlice(self.allocator, " (e.g., ");
                 try appendMuseHeaderEscaped(self.allocator, result, fname);
                 try result.append(self.allocator, ')');
             }
-            try result.appendSlice(self.allocator, "\", \"user\".<|eot|>");
-        } else {
-            try result.appendSlice(
-                self.allocator,
-                "\n\nUse the appropriate recipient for each message:\n\n" ++
-                    "- \"self\": private reasoning and tool planning.\n" ++
-                    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
-                    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
-                    "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>",
-            );
+            try result.append(self.allocator, '"');
         }
+        try result.appendSlice(self.allocator, ", \"user\".<|eot|>");
 
         for (messages[start_idx..]) |msg| {
             if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
@@ -1176,138 +1153,6 @@ test "applyQwen4: thinking on/off, multi-turn reasoning, and native tool role" {
     const et_str = try tpl.applyWithOptions(msgs[0..1], true, null, true);
     defer allocator.free(et_str);
     try std.testing.expectEqualStrings(off_str, et_str);
-}
-
-/// Format an incremental user turn (for live KV continuation without re-emitting
-/// the system prompt) matching `template_type`.
-pub fn formatIncrementalTurn(
-    allocator: std.mem.Allocator,
-    template_type: ChatTemplateType,
-    close_prev_assistant: bool,
-    image_block: ?[]const u8,
-    user_text: []const u8,
-    skip_thinking: bool,
-) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    const default_prompt = "Observe the updated screen and output the next action.";
-    switch (template_type) {
-        .inkling => {
-            if (close_prev_assistant) {
-                try out.appendSlice(allocator, "<|end_message|><|content_model_end_sampling|>");
-            }
-            if (image_block) |ib| {
-                try out.appendSlice(allocator, "<|message_user|>");
-                try out.appendSlice(allocator, ib);
-                try out.appendSlice(allocator, "<|end_message|>");
-            }
-            if (user_text.len > 0 or image_block == null) {
-                try out.appendSlice(allocator, "<|message_user|><|content_text|>");
-                try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
-                try out.appendSlice(allocator, "<|end_message|>");
-            }
-            if (skip_thinking) {
-                try out.appendSlice(allocator, "<|message_model|><|content_text|>");
-            }
-        },
-        .qwen4 => {
-            if (close_prev_assistant) {
-                try out.appendSlice(allocator, "<|im_end|>\n");
-            }
-            try out.appendSlice(allocator, "<|im_start|>user\n");
-            if (image_block) |ib| try out.appendSlice(allocator, ib);
-            try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
-            try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think>");
-            if (skip_thinking) {
-                try out.appendSlice(allocator, "</think>");
-            }
-        },
-        .gemma4 => {
-            if (close_prev_assistant) {
-                try out.appendSlice(allocator, "<turn|>\n");
-            }
-            try out.appendSlice(allocator, "<|turn>user\n");
-            if (image_block) |ib| try out.appendSlice(allocator, ib);
-            try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
-            try out.appendSlice(allocator, "<turn|>\n<|turn>model\n");
-            if (skip_thinking) {
-                try out.appendSlice(allocator, "<|channel>thought\n<channel|>");
-            }
-        },
-        else => {
-            if (close_prev_assistant) {
-                try out.appendSlice(allocator, "<|im_end|>\n");
-            }
-            try out.appendSlice(allocator, "<|im_start|>user\n");
-            if (image_block) |ib| try out.appendSlice(allocator, ib);
-            try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
-            try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n");
-            if (skip_thinking) {
-                try out.appendSlice(allocator, "<think>\n\n</think>\n\n");
-            }
-        },
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-/// Optional direct-answer prefix appended after `applyWithOptions` when
-/// `reasoning_effort == "none"` for templates whose cold generation prompt
-/// does not open the text content channel automatically.
-pub fn directAnswerSuffix(template_type: ChatTemplateType, skip_thinking: bool) []const u8 {
-    if (template_type == .inkling and skip_thinking) return "<|message_model|><|content_text|>";
-    return "";
-}
-
-/// Strip model-internal message/content control tokens from streamed output
-/// text deltas so clients receive clean text/JSON directly.
-pub fn stripOutputControlTokens(allocator: std.mem.Allocator, template_type: ChatTemplateType, input: []const u8) ![]u8 {
-    if (template_type != .inkling) return allocator.dupe(u8, input);
-    const markers = [_][]const u8{
-        "<|message_model|>",
-        "<|content_text|>",
-        "<|end_message|>",
-        "<|content_model_end_sampling|>",
-    };
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    var i: usize = 0;
-    while (i < input.len) {
-        var matched = false;
-        for (markers) |m| {
-            if (std.mem.startsWith(u8, input[i..], m)) {
-                i += m.len;
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-            try out.append(allocator, input[i]);
-            i += 1;
-        }
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-test "formatIncrementalTurn and stripOutputControlTokens handle Inkling, Qwen4, and ChatML" {
-    const allocator = std.testing.allocator;
-    const t_ink = try formatIncrementalTurn(allocator, .inkling, true, "<|content_image|><|unused_200054|>", "click Save", true);
-    defer allocator.free(t_ink);
-    try std.testing.expectEqualStrings(
-        "<|end_message|><|content_model_end_sampling|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>click Save<|end_message|><|message_model|><|content_text|>",
-        t_ink,
-    );
-
-    const t_q4 = try formatIncrementalTurn(allocator, .qwen4, false, null, "ping", true);
-    defer allocator.free(t_q4);
-    try std.testing.expectEqualStrings("<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n<think></think>", t_q4);
-
-    const t_cml = try formatIncrementalTurn(allocator, .chatml, true, null, "ping", true);
-    defer allocator.free(t_cml);
-    try std.testing.expectEqualStrings("<|im_end|>\n<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", t_cml);
-
-    const cleaned = try stripOutputControlTokens(allocator, .inkling, "<|message_model|><|content_text|>{\"action\":\"click\"}<|end_message|>");
-    defer allocator.free(cleaned);
-    try std.testing.expectEqualStrings("{\"action\":\"click\"}", cleaned);
 }
 
 test "Muse Glimmer chat template renders strength, escaping, recipients, and tool outputs" {

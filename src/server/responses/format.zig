@@ -118,6 +118,46 @@ pub fn buildTextOutputJson(allocator: std.mem.Allocator, msg_id: []const u8, tex
     return out.toOwnedSlice(allocator);
 }
 
+const ChatSummary = struct {
+    created: u64,
+    model: []const u8,
+    finish: []const u8,
+    message: std.json.ObjectMap,
+    content: ?[]const u8,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_input_tokens: usize,
+};
+
+fn extractChatSummary(obj: std.json.ObjectMap) ChatSummary {
+    const choice = obj.get("choices").?.array.items[0].object;
+    const message = choice.get("message").?.object;
+    const usage = obj.get("usage").?.object;
+    const cached: usize = blk: {
+        const details = usage.get("prompt_tokens_details") orelse break :blk 0;
+        if (details != .object) break :blk 0;
+        const ct = details.object.get("cached_tokens") orelse break :blk 0;
+        if (ct != .integer or ct.integer < 0) break :blk 0;
+        break :blk @intCast(ct.integer);
+    };
+    return .{
+        .created = @intCast(obj.get("created").?.integer),
+        .model = obj.get("model").?.string,
+        .finish = switch (choice.get("finish_reason") orelse .null) {
+            .string => |s| s,
+            else => "stop",
+        },
+        .message = message,
+        .content = switch (message.get("content") orelse .null) {
+            .string => |s| s,
+            else => null,
+        },
+        .input_tokens = @intCast(usage.get("prompt_tokens").?.integer),
+        .output_tokens = @intCast(usage.get("completion_tokens").?.integer),
+        .cached_input_tokens = cached,
+    };
+}
+
 /// Wrap a successful chat-completion response body in a Responses object.
 /// Tool calls in the chat body become function_call output items; text
 /// content (when present) becomes a leading message item.
@@ -130,42 +170,19 @@ pub fn buildResponseObject(
 ) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, chat_body, .{});
     defer parsed.deinit();
-    const obj = parsed.value.object;
-
-    const created: u64 = @intCast(obj.get("created").?.integer);
-    const model = obj.get("model").?.string;
-    const choice = obj.get("choices").?.array.items[0].object;
-    const finish = switch (choice.get("finish_reason") orelse .null) {
-        .string => |s| s,
-        else => "stop",
-    };
-    const message = choice.get("message").?.object;
-    const text: ?[]const u8 = switch (message.get("content") orelse .null) {
-        .string => |s| s,
-        else => null,
-    };
-    const usage = obj.get("usage").?.object;
-    const input_tokens: usize = @intCast(usage.get("prompt_tokens").?.integer);
-    const output_tokens: usize = @intCast(usage.get("completion_tokens").?.integer);
-    const cached_input_tokens: usize = blk: {
-        const details = usage.get("prompt_tokens_details") orelse break :blk 0;
-        if (details != .object) break :blk 0;
-        const ct = details.object.get("cached_tokens") orelse break :blk 0;
-        if (ct != .integer or ct.integer < 0) break :blk 0;
-        break :blk @intCast(ct.integer);
-    };
+    const s = extractChatSummary(parsed.value.object);
 
     var output = std.ArrayList(u8).empty;
     defer output.deinit(allocator);
     try output.append(allocator, '[');
     var n_items: usize = 0;
-    if (text) |t| {
+    if (s.content) |t| {
         if (t.len > 0) {
             try appendMessageItem(&output, allocator, msg_id, t);
             n_items += 1;
         }
     }
-    if (message.get("tool_calls")) |tcs| {
+    if (s.message.get("tool_calls")) |tcs| {
         if (tcs == .array) {
             for (tcs.array.items) |tc| {
                 if (tc != .object) continue;
@@ -174,20 +191,18 @@ pub fn buildResponseObject(
                     else => continue,
                 };
                 const call_id = switch (tc.object.get("id") orelse continue) {
-                    .string => |s| s,
+                    .string => |v| v,
                     else => continue,
                 };
                 const name = switch (f.get("name") orelse continue) {
-                    .string => |s| s,
+                    .string => |v| v,
                     else => continue,
                 };
                 const arguments: []const u8 = switch (f.get("arguments") orelse .null) {
-                    .string => |s| s,
+                    .string => |v| v,
                     else => "{}",
                 };
                 if (n_items > 0) try output.append(allocator, ',');
-                // The item id mirrors the call id; both must round-trip so
-                // the client's function_call_output references line up.
                 try appendFunctionCallItem(&output, allocator, call_id, call_id, name, arguments);
                 n_items += 1;
             }
@@ -195,7 +210,7 @@ pub fn buildResponseObject(
     }
     try output.append(allocator, ']');
 
-    return formatResponseJson(allocator, resp_id, created, model, output.items, finish, input_tokens, cached_input_tokens, output_tokens);
+    return formatResponseJson(allocator, resp_id, s.created, s.model, output.items, s.finish, s.input_tokens, s.cached_input_tokens, s.output_tokens);
 }
 
 /// Wrap a successful chat-completion summarization body into an OpenAI
@@ -209,45 +224,17 @@ pub fn buildCompactionObject(
 ) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, chat_body, .{});
     defer parsed.deinit();
-    const obj = parsed.value.object;
+    const s = extractChatSummary(parsed.value.object);
 
-    const created: u64 = @intCast(obj.get("created").?.integer);
-    const choice = obj.get("choices").?.array.items[0].object;
-    const message = choice.get("message").?.object;
-    const summary: []const u8 = switch (message.get("content") orelse .null) {
-        .string => |s| s,
-        else => "",
-    };
-    const usage = obj.get("usage").?.object;
-    const input_tokens: usize = @intCast(usage.get("prompt_tokens").?.integer);
-    const output_tokens: usize = @intCast(usage.get("completion_tokens").?.integer);
-    const cached_input_tokens: usize = blk: {
-        const details = usage.get("prompt_tokens_details") orelse break :blk 0;
-        if (details != .object) break :blk 0;
-        const ct = details.object.get("cached_tokens") orelse break :blk 0;
-        if (ct != .integer or ct.integer < 0) break :blk 0;
-        break :blk @intCast(ct.integer);
-    };
-
-    const encrypted = try translate.encodeCompactionContent(allocator, summary);
+    const encrypted = try translate.encodeCompactionContent(allocator, s.content orelse "");
     defer allocator.free(encrypted);
 
-    var esc_enc = std.ArrayList(u8).empty;
-    defer esc_enc.deinit(allocator);
-    try jsonEscapeInto(&esc_enc, allocator, encrypted);
-
-    return std.fmt.allocPrint(allocator,
-        \\{{"id":"{s}","object":"response.compaction","created_at":{d},"output":[{{"id":"{s}","type":"compaction","encrypted_content":"{s}"}}],"usage":{{"input_tokens":{d},"input_tokens_details":{{"cached_tokens":{d}}},"output_tokens":{d},"output_tokens_details":{{"reasoning_tokens":0}},"total_tokens":{d}}}}}
-    , .{
-        resp_id,
-        created,
-        cmp_id,
-        esc_enc.items,
-        input_tokens,
-        cached_input_tokens,
-        output_tokens,
-        input_tokens + output_tokens,
-    });
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"id\":\"{s}\",\"object\":\"response.compaction\",\"created_at\":{d},\"output\":[{{\"id\":\"{s}\",\"type\":\"compaction\",\"encrypted_content\":\"", .{ resp_id, s.created, cmp_id });
+    try jsonEscapeInto(&out, allocator, encrypted);
+    try out.print(allocator, "\"}}],\"usage\":{{\"input_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}},\"output_tokens\":{d},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{d}}}}}", .{ s.input_tokens, s.cached_input_tokens, s.output_tokens, s.input_tokens + s.output_tokens });
+    return out.toOwnedSlice(allocator);
 }
 
 /// Wrap a FAILED chat-path error body in a failed Responses object (status
@@ -260,48 +247,34 @@ pub fn buildFailedResponseObject(
     created_at: u64,
     model: []const u8,
 ) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, chat_error_body, .{}) catch null;
+    defer if (parsed) |*p| p.deinit();
     var message: []const u8 = "generation failed";
     var err_type: []const u8 = "server_error";
-    var message_owned: ?[]u8 = null;
-    defer if (message_owned) |m| allocator.free(m);
-    var type_owned: ?[]u8 = null;
-    defer if (type_owned) |t| allocator.free(t);
-    if (std.json.parseFromSlice(std.json.Value, allocator, chat_error_body, .{}) catch null) |parsed| {
-        defer parsed.deinit();
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("error")) |e| {
+    if (parsed) |p| {
+        if (p.value == .object) {
+            if (p.value.object.get("error")) |e| {
                 if (e == .object) {
-                    // Dupe: the parsed tree dies at this block's end.
-                    if (e.object.get("message")) |m| {
-                        if (m == .string) {
-                            message_owned = try allocator.dupe(u8, m.string);
-                            message = message_owned.?;
-                        }
-                    }
-                    if (e.object.get("type")) |t| {
-                        if (t == .string) {
-                            type_owned = try allocator.dupe(u8, t.string);
-                            err_type = type_owned.?;
-                        }
-                    }
+                    if (e.object.get("message")) |m| if (m == .string) {
+                        message = m.string;
+                    };
+                    if (e.object.get("type")) |t| if (t == .string) {
+                        err_type = t.string;
+                    };
                 }
             }
         }
     }
-    var escaped_message = std.ArrayList(u8).empty;
-    defer escaped_message.deinit(allocator);
-    try jsonEscapeInto(&escaped_message, allocator, message);
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, model);
-
-    var escaped_type = std.ArrayList(u8).empty;
-    defer escaped_type.deinit(allocator);
-    try jsonEscapeInto(&escaped_type, allocator, err_type);
-
-    return std.fmt.allocPrint(allocator,
-        \\{{"id":"{s}","object":"response","created_at":{d},"status":"failed","model":"{s}","output":[],"error":{{"message":"{s}","type":"{s}"}},"incomplete_details":null}}
-    , .{ resp_id, created_at, escaped_model.items, escaped_message.items, escaped_type.items });
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"id\":\"{s}\",\"object\":\"response\",\"created_at\":{d},\"status\":\"failed\",\"model\":\"", .{ resp_id, created_at });
+    try jsonEscapeInto(&out, allocator, model);
+    try out.appendSlice(allocator, "\",\"output\":[],\"error\":{\"message\":\"");
+    try jsonEscapeInto(&out, allocator, message);
+    try out.appendSlice(allocator, "\",\"type\":\"");
+    try jsonEscapeInto(&out, allocator, err_type);
+    try out.appendSlice(allocator, "\"},\"incomplete_details\":null}");
+    return out.toOwnedSlice(allocator);
 }
 
 // ------------------------------------------------------------------
@@ -339,12 +312,12 @@ pub fn textDeltaPayload(allocator: std.mem.Allocator, resp_id: []const u8, msg_i
 }
 
 pub fn textDonePayload(allocator: std.mem.Allocator, resp_id: []const u8, msg_id: []const u8, text: []const u8) ![]u8 {
-    var escaped_full = std.ArrayList(u8).empty;
-    defer escaped_full.deinit(allocator);
-    try jsonEscapeInto(&escaped_full, allocator, text);
-    return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.output_text.done","response_id":"{s}","item_id":"{s}","output_index":0,"content_index":0,"text":"{s}"}}
-    , .{ resp_id, msg_id, escaped_full.items });
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"type\":\"response.output_text.done\",\"response_id\":\"{s}\",\"item_id\":\"{s}\",\"output_index\":0,\"content_index\":0,\"text\":\"", .{ resp_id, msg_id });
+    try jsonEscapeInto(&out, allocator, text);
+    try out.appendSlice(allocator, "\"}");
+    return out.toOwnedSlice(allocator);
 }
 
 /// `response.function_call_arguments.done` signaling completion of a tool
@@ -357,15 +330,14 @@ pub fn functionCallArgumentsDonePayload(
     name: []const u8,
     arguments: []const u8,
 ) ![]u8 {
-    var esc_name = std.ArrayList(u8).empty;
-    defer esc_name.deinit(allocator);
-    try jsonEscapeInto(&esc_name, allocator, name);
-    var esc_args = std.ArrayList(u8).empty;
-    defer esc_args.deinit(allocator);
-    try jsonEscapeInto(&esc_args, allocator, arguments);
-    return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.function_call_arguments.done","response_id":"{s}","item_id":"{s}","output_index":{d},"name":"{s}","arguments":"{s}"}}
-    , .{ resp_id, item_id, output_index, esc_name.items, esc_args.items });
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"{s}\",\"item_id\":\"{s}\",\"output_index\":{d},\"name\":\"", .{ resp_id, item_id, output_index });
+    try jsonEscapeInto(&out, allocator, name);
+    try out.appendSlice(allocator, "\",\"arguments\":\"");
+    try jsonEscapeInto(&out, allocator, arguments);
+    try out.appendSlice(allocator, "\"}");
+    return out.toOwnedSlice(allocator);
 }
 
 /// `response.output_item.done` carrying a complete output item JSON object

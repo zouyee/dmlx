@@ -31,8 +31,10 @@ pub fn maskHas(mask: []const u64, id: usize) bool {
 pub const Vocab = struct {
     allocator: std.mem.Allocator,
     size: usize,
-    /// Owned copies of every token's bytes, indexed by id.
-    bytes: [][]u8,
+    /// Single contiguous backing storage for all token byte slices (1 alloc instead of 250K).
+    bytes_pool: []u8,
+    /// Slices into `bytes_pool`, indexed by token id.
+    bytes: [][]const u8,
     special: []bool,
     /// O(1) lookup of special token text -> first token id (keys alias `bytes[id]`).
     special_map: std.StringHashMapUnmanaged(u32) = .empty,
@@ -48,15 +50,18 @@ pub const Vocab = struct {
 
     pub fn init(allocator: std.mem.Allocator, pieces: []const TokenPiece) !Vocab {
         const n = pieces.len;
-        const bytes = try allocator.alloc([]u8, n);
-        var filled: usize = 0;
-        errdefer {
-            for (bytes[0..filled]) |b| allocator.free(b);
-            allocator.free(bytes);
-        }
+        var total_bytes: usize = 0;
+        for (pieces) |p| total_bytes += p.bytes.len;
+        const bytes_pool = try allocator.alloc(u8, total_bytes);
+        errdefer allocator.free(bytes_pool);
+        const bytes = try allocator.alloc([]const u8, n);
+        errdefer allocator.free(bytes);
+        var cursor: usize = 0;
         for (pieces, bytes) |p, *b| {
-            b.* = try allocator.dupe(u8, p.bytes);
-            filled += 1;
+            const sl = bytes_pool[cursor .. cursor + p.bytes.len];
+            @memcpy(sl, p.bytes);
+            b.* = sl;
+            cursor += p.bytes.len;
         }
         const special = try allocator.alloc(bool, n);
         errdefer allocator.free(special);
@@ -67,6 +72,7 @@ pub const Vocab = struct {
         errdefer special_map.deinit(allocator);
         var order: std.ArrayList(u32) = .empty;
         defer order.deinit(allocator);
+        try order.ensureTotalCapacity(allocator, n);
         for (pieces, 0..) |p, i| {
             special[i] = p.special;
             if (p.special) {
@@ -76,10 +82,10 @@ pub const Vocab = struct {
             }
             if (p.bytes.len == 0) continue;
             maskSet(plain_mask, i);
-            try order.append(allocator, @intCast(i));
+            order.appendAssumeCapacity(@intCast(i));
         }
         const Ctx = struct {
-            b: [][]u8,
+            b: [][]const u8,
             fn less(ctx: @This(), x: u32, y: u32) bool {
                 return switch (std.mem.order(u8, ctx.b[x], ctx.b[y])) {
                     .lt => true,
@@ -141,6 +147,7 @@ pub const Vocab = struct {
         return .{
             .allocator = allocator,
             .size = n,
+            .bytes_pool = bytes_pool,
             .bytes = bytes,
             .special = special,
             .special_map = special_map,
@@ -156,8 +163,8 @@ pub const Vocab = struct {
     pub fn deinit(self: *Vocab) void {
         const a = self.allocator;
         self.special_map.deinit(a);
-        for (self.bytes) |b| a.free(b);
         a.free(self.bytes);
+        a.free(self.bytes_pool);
         a.free(self.special);
         a.free(self.plain_mask);
         a.free(self.node_byte);
@@ -181,11 +188,16 @@ pub const Vocab = struct {
     pub fn fillMask(self: *const Vocab, auto: *Automaton, state: u32, out: []u64) !void {
         @memset(out, 0);
         const Item = struct { node: u32, state: u32 };
-        var stack: std.ArrayList(Item) = .empty;
-        defer stack.deinit(self.allocator);
-        try stack.ensureTotalCapacity(self.allocator, 256);
-        stack.appendAssumeCapacity(.{ .node = 0, .state = state });
-        while (stack.pop()) |it| {
+        var stack_inline: [512]Item = undefined;
+        var sp: usize = 1;
+        stack_inline[0] = .{ .node = 0, .state = state };
+        var overflow: std.ArrayList(Item) = .empty;
+        defer overflow.deinit(self.allocator);
+        while (sp > 0 or overflow.items.len > 0) {
+            const it = if (overflow.items.len > 0) overflow.pop().? else blk: {
+                sp -= 1;
+                break :blk stack_inline[sp];
+            };
             const len = self.node_tok_len[it.node];
             if (len > 0) {
                 const start = self.node_tok_start[it.node];
@@ -195,7 +207,14 @@ pub const Vocab = struct {
             const end = self.node_end[it.node];
             while (c < end) : (c = self.node_end[c]) {
                 const next = try auto.step(it.state, self.node_byte[c]);
-                if (next != automaton.dead) try stack.append(self.allocator, .{ .node = c, .state = next });
+                if (next != automaton.dead) {
+                    if (sp < stack_inline.len) {
+                        stack_inline[sp] = .{ .node = c, .state = next };
+                        sp += 1;
+                    } else {
+                        try overflow.append(self.allocator, .{ .node = c, .state = next });
+                    }
+                }
             }
         }
     }

@@ -80,6 +80,11 @@ pub const NativeLinear = struct {
         const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
         try mm.gemm(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res);
     }
+
+    pub fn applyOffset(self: *const NativeLinear, mm: *MmContext, x: *const Buf, x_off_bytes: usize, out: *Buf, out_off_bytes: usize, M: i32, add_res: bool) !void {
+        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
+        try mm.gemmOffset(x, x_off_bytes, &self.w, b_ptr, out, out_off_bytes, M, self.n, self.k, self.is_bf16, add_res);
+    }
 };
 
 const NativeVitBlock = struct {
@@ -499,7 +504,20 @@ pub const QwenVitNative = struct {
                             const w10: f32 = @floatCast(dh * (1.0 - dw));
                             const w11: f32 = @floatCast(dh * dw);
                             const out_row = dst[cursor * H .. (cursor + 1) * H];
-                            for (0..H) |d| {
+                            const Vec8 = @Vector(8, f32);
+                            const v00: Vec8 = @splat(w00);
+                            const v01: Vec8 = @splat(w01);
+                            const v10: Vec8 = @splat(w10);
+                            const v11: Vec8 = @splat(w11);
+                            var d: usize = 0;
+                            while (d + 8 <= H) : (d += 8) {
+                                const p00: Vec8 = self.pos_embed_f32[o00 + d ..][0..8].*;
+                                const p01: Vec8 = self.pos_embed_f32[o01 + d ..][0..8].*;
+                                const p10: Vec8 = self.pos_embed_f32[o10 + d ..][0..8].*;
+                                const p11: Vec8 = self.pos_embed_f32[o11 + d ..][0..8].*;
+                                out_row[d..][0..8].* = @mulAdd(Vec8, p11, v11, @mulAdd(Vec8, p10, v10, @mulAdd(Vec8, p01, v01, p00 * v00)));
+                            }
+                            while (d < H) : (d += 1) {
                                 out_row[d] = self.pos_embed_f32[o00 + d] * w00 +
                                     self.pos_embed_f32[o01 + d] * w01 +
                                     self.pos_embed_f32[o10 + d] * w10 +
@@ -527,8 +545,10 @@ pub const QwenVitNative = struct {
             inv[j] = std.math.pow(f64, ROPE_THETA, -2.0 * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(rot_dim)));
         }
 
-        const trig = try self.allocator.alloc(f32, max_hw * n_freq * 2);
-        defer self.allocator.free(trig);
+        const trig_len = max_hw * n_freq * 2;
+        var trig_stack: [4096]f32 = undefined;
+        const trig = if (trig_len <= trig_stack.len) trig_stack[0..trig_len] else try self.allocator.alloc(f32, trig_len);
+        defer if (trig_len > trig_stack.len) self.allocator.free(trig);
         const cos_tbl = trig[0 .. max_hw * n_freq];
         const sin_tbl = trig[max_hw * n_freq ..];
         for (0..max_hw) |p| {

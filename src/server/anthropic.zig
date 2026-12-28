@@ -76,32 +76,25 @@ const ResponseBlock = union(enum) {
     tool_use: ToolUseBlock,
 };
 
-fn writeEscaped(w: anytype, allocator: std.mem.Allocator, text: []const u8) !void {
-    var escaped = std.ArrayList(u8).empty;
-    defer escaped.deinit(allocator);
-    try jsonEscapeInto(&escaped, allocator, text);
-    try w.appendSlice(allocator, escaped.items);
-}
-
 /// Serialize one content block into `out` (`{"type":"thinking",...}`,
 /// `{"type":"text",...}`, or `{"type":"tool_use",...}`).
 fn appendContentBlockJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, block: ResponseBlock) !void {
     switch (block) {
         .thinking => |t| {
             try out.appendSlice(allocator, "{\"type\":\"thinking\",\"thinking\":\"");
-            try writeEscaped(out, allocator, t);
+            try jsonEscapeInto(out, allocator, t);
             try out.appendSlice(allocator, "\"}");
         },
         .text => |t| {
             try out.appendSlice(allocator, "{\"type\":\"text\",\"text\":\"");
-            try writeEscaped(out, allocator, t);
+            try jsonEscapeInto(out, allocator, t);
             try out.appendSlice(allocator, "\"}");
         },
         .tool_use => |tu| {
             try out.appendSlice(allocator, "{\"type\":\"tool_use\",\"id\":\"");
-            try writeEscaped(out, allocator, tu.id);
+            try jsonEscapeInto(out, allocator, tu.id);
             try out.appendSlice(allocator, "\",\"name\":\"");
-            try writeEscaped(out, allocator, tu.name);
+            try jsonEscapeInto(out, allocator, tu.name);
             try out.appendSlice(allocator, "\",\"input\":");
             var valid_obj = false;
             if (tu.input_json.len > 0) {
@@ -243,19 +236,15 @@ const AnthropicStreamEmitter = struct {
     block_index: usize = 0,
     open_block: OpenBlock = .none,
     emitted_any_block: bool = false,
-    tool_marker: ?[]const u8 = null,
-    buffering_tools: bool = false,
-    holdback: std.ArrayList(u8) = .empty,
-    tool_buf: std.ArrayList(u8) = .empty,
+    tool_filter: structured_output.ToolMarkerFilter,
     ev_buf: std.ArrayList(u8) = .empty,
 
     fn init(allocator: std.mem.Allocator, sse: *sse_mod.SSEWriter, tool_marker: ?[]const u8) AnthropicStreamEmitter {
-        return .{ .allocator = allocator, .sse = sse, .tool_marker = tool_marker };
+        return .{ .allocator = allocator, .sse = sse, .tool_filter = structured_output.ToolMarkerFilter.init(allocator, tool_marker) };
     }
 
     fn deinit(self: *AnthropicStreamEmitter) void {
-        self.holdback.deinit(self.allocator);
-        self.tool_buf.deinit(self.allocator);
+        self.tool_filter.deinit();
         self.ev_buf.deinit(self.allocator);
     }
 
@@ -306,28 +295,7 @@ const AnthropicStreamEmitter = struct {
     }
 
     fn feedContent(self: *AnthropicStreamEmitter, text: []const u8) !void {
-        if (text.len == 0) return;
-        const marker = self.tool_marker orelse return self.emitTextDeltaRaw(text);
-        if (self.buffering_tools) {
-            try self.tool_buf.appendSlice(self.allocator, text);
-            return;
-        }
-        try self.holdback.appendSlice(self.allocator, text);
-        if (std.mem.indexOf(u8, self.holdback.items, marker)) |p| {
-            if (p > 0) try self.emitTextDeltaRaw(self.holdback.items[0..p]);
-            try self.tool_buf.appendSlice(self.allocator, self.holdback.items[p..]);
-            self.holdback.clearRetainingCapacity();
-            self.buffering_tools = true;
-            return;
-        }
-        const keep = structured_output.suffixPrefixHoldback(self.holdback.items, marker);
-        const flush_len = structured_output.utf8SafePrefixLen(self.holdback.items, self.holdback.items.len - keep);
-        if (flush_len > 0) {
-            try self.emitTextDeltaRaw(self.holdback.items[0..flush_len]);
-            const rest = self.holdback.items.len - flush_len;
-            std.mem.copyForwards(u8, self.holdback.items[0..rest], self.holdback.items[flush_len..]);
-            self.holdback.shrinkRetainingCapacity(rest);
-        }
+        try self.tool_filter.feed(text, self, emitTextDeltaRaw);
     }
 
     fn emitToolUse(self: *AnthropicStreamEmitter, id: []const u8, name: []const u8, input_json: []const u8) !void {
@@ -361,12 +329,9 @@ const AnthropicStreamEmitter = struct {
         cached_input_tokens: usize,
         output_tokens: usize,
     ) !void {
-        if (self.holdback.items.len > 0) {
-            try self.emitTextDeltaRaw(self.holdback.items);
-            self.holdback.clearRetainingCapacity();
-        }
+        try self.tool_filter.flushHoldback(self, emitTextDeltaRaw);
         var stop_reason = initial_stop_reason;
-        const parse_src: []const u8 = if (extra_tool_text) |et| et else self.tool_buf.items;
+        const parse_src: []const u8 = if (extra_tool_text) |et| et else self.tool_filter.buffered.items;
         var emitted_tools = false;
         if (parse_tools and parse_src.len > 0) {
             if (try tool_calling_mod.parse(self.allocator, parse_src, family)) |pr| {
@@ -601,13 +566,7 @@ pub fn handleAnthropicMessages(
     const seed = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
 
     // Submit to engine queue.
-    const eff_empty = state.chat_template.plain_chatml or (empty_think_override orelse state.chat_template.empty_think);
-    const thinking_off = eff_empty or switch (state.chat_template.template_type) {
-        .qwen4 => std.mem.eql(u8, root.tokenizer.ChatTemplate.qwen4EffortLevel(state.chat_template.reasoning_effort, eff_empty), "off"),
-        .muse_glimmer => root.tokenizer.ChatTemplate.museThinkingOff(state.chat_template.reasoning_effort, eff_empty),
-        .gemma4 => !root.tokenizer.ChatTemplate.gemma4ThinkingEnabled(state.chat_template.reasoning_effort, eff_empty),
-        else => false,
-    };
+    const thinking_off = openai_mod.isThinkingDisabledWith(state, empty_think_override, null);
 
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     if (structured) |*sp| {
@@ -711,7 +670,7 @@ pub fn handleAnthropicMessages(
             var ev_err = std.ArrayList(u8).empty;
             defer ev_err.deinit(allocator);
             ev_err.appendSlice(allocator, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"") catch return;
-            writeEscaped(&ev_err, allocator, err_msg) catch return;
+            jsonEscapeInto(&ev_err, allocator, err_msg) catch return;
             ev_err.appendSlice(allocator, "\"}}") catch return;
             sse.sendNamedEvent("error", ev_err.items) catch return;
             return;
@@ -778,7 +737,7 @@ pub fn handleAnthropicMessages(
         var err_buf = std.ArrayList(u8).empty;
         defer err_buf.deinit(allocator);
         try err_buf.appendSlice(allocator, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"");
-        try writeEscaped(&err_buf, allocator, err_msg);
+        try jsonEscapeInto(&err_buf, allocator, err_msg);
         try err_buf.appendSlice(allocator, "\"}}");
         status_out.* = 500;
         try writeJsonResponse(connection, io, 500, err_buf.items);

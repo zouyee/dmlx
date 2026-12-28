@@ -103,6 +103,132 @@ fn nowMs() u64 {
     return @intCast(ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000));
 }
 
+const LockedArena = struct {
+    arena: *std.heap.ArenaAllocator,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+
+    fn allocator(self: *LockedArena) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LockedArena = @ptrCast(@alignCast(ctx));
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.arena.allocator().rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LockedArena = @ptrCast(@alignCast(ctx));
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.arena.allocator().rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LockedArena = @ptrCast(@alignCast(ctx));
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.arena.allocator().rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LockedArena = @ptrCast(@alignCast(ctx));
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.arena.allocator().rawFree(memory, alignment, ret_addr);
+    }
+};
+
+fn loadSingleLayer(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    idx: *const TensorIndex,
+    pool: *safetensors.FdPool,
+    cfg: DSV4NativeConfig,
+    w: *EngineWeights,
+    i: usize,
+    want_dense_woa_env: bool,
+) !void {
+    var name_buf: [256]u8 = undefined;
+    var pfx_buf: [128]u8 = undefined;
+    var sub_buf: [160]u8 = undefined;
+
+    w.input_norms[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_norm.weight", .{i}), a);
+    w.attn_norms[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn_norm.weight", .{i}), a);
+    w.gate_projs[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.weight", .{i}), a);
+
+    const bias_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.e_score_correction_bias", .{i});
+    if (idx.get(bias_name) != null) w.gate_biases[i] = try idx.loadF32Pool(pool, bias_name, a);
+
+    const tid2eid_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.tid2eid", .{i});
+    if (idx.get(tid2eid_name) != null) w.tid2eid[i] = try idx.loadI64Pool(pool, tid2eid_name, a);
+
+    var ap: AttnWeightPtrs = undefined;
+    const layer_prefix = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn", .{i});
+    ap.wq_a = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wq_a", .{layer_prefix}), 64);
+    ap.q_norm = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.q_norm.weight", .{layer_prefix}), a);
+    ap.wq_b = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wq_b", .{layer_prefix}), 64);
+    ap.wkv = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{layer_prefix}), 64);
+    ap.kv_norm = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.kv_norm.weight", .{layer_prefix}), a);
+
+    ap.wo_a = loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 64) catch .{};
+    const want_dense = want_dense_woa_env or ap.wo_a.packed_ptr.len == 0;
+    ap.wo_a_dense = if (want_dense)
+        try dequantAffineF32(a, scratch, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 8192, 4096, 64)
+    else
+        &.{};
+    ap.wo_b = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wo_b", .{layer_prefix}), 64);
+
+    const sink_name = try std.fmt.bufPrint(&name_buf, "{s}.attn_sink", .{layer_prefix});
+    ap.attn_sink = if (idx.get(sink_name) != null) try idx.loadF32Pool(pool, sink_name, a) else &.{};
+    w.attn[i] = ap;
+
+    const se_prefix = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.ffn.shared_experts", .{i});
+    w.shared_gate[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.gate_proj", .{se_prefix}), 64);
+    w.shared_up[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.up_proj", .{se_prefix}), 64);
+    w.shared_down[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.down_proj", .{se_prefix}), 64);
+
+    const ahc = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn_hc", .{i});
+    w.attn_hc_fn[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.fn", .{ahc}), a);
+    w.attn_hc_base[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.base", .{ahc}), a);
+    w.attn_hc_scale[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.scale", .{ahc}), a);
+
+    const fhc = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.ffn_hc", .{i});
+    w.ffn_hc_fn[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.fn", .{fhc}), a);
+    w.ffn_hc_base[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.base", .{fhc}), a);
+    w.ffn_hc_scale[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.scale", .{fhc}), a);
+
+    const ratio = cfg.compress_ratios[i];
+    w.compress_ratio[i] = ratio;
+    if (ratio > 0) {
+        const comp_base = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn.compressor", .{i});
+        w.comp_wkv[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{comp_base}), 64);
+        w.comp_wgate[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wgate", .{comp_base}), 64);
+        w.comp_ape[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.ape", .{comp_base}), a);
+        w.comp_norm[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.norm.weight", .{comp_base}), a);
+
+        if (ratio == 4) {
+            const idx_base = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn.indexer", .{i});
+            w.idx_wq_b[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wq_b", .{idx_base}), 64);
+            w.idx_weights_proj[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.weights_proj", .{idx_base}), 64);
+            const ic_base = try std.fmt.bufPrint(&sub_buf, "{s}.compressor", .{idx_base});
+            w.idx_comp_wkv[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{ic_base}), 64);
+            w.idx_comp_wgate[i] = try loadQuantWeight(a, idx, pool, try std.fmt.bufPrint(&name_buf, "{s}.wgate", .{ic_base}), 64);
+            w.idx_comp_ape[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.ape", .{ic_base}), a);
+            w.idx_comp_norm[i] = try idx.loadF32Pool(pool, try std.fmt.bufPrint(&name_buf, "{s}.norm.weight", .{ic_base}), a);
+        }
+    }
+}
+
 /// Load all weights from safetensors index into engine-ready structures.
 /// Returns a NativeWeightStore that owns all memory via an arena.
 /// progress_fn: optional callback called each layer, fn(layer: usize, total: usize) void
@@ -139,83 +265,78 @@ pub fn loadAll(
     }
 
     w.final_norm = try idx.loadF32Pool(&pool, "model.norm.weight", a);
+    const want_dense_woa_env = std.c.getenv("DMLX_WOA_F32") != null or std.c.getenv("DMLX_USE_Q8_WOA") != null;
 
-    var name_buf: [256]u8 = undefined;
-    var pfx_buf: [128]u8 = undefined;
-    var sub_buf: [160]u8 = undefined;
+    if (cfg.num_hidden_layers > 0) {
+        var locked_arena = LockedArena{ .arena = &arena };
+        defer _ = std.c.pthread_mutex_destroy(&locked_arena.mu);
+        const Shared = struct {
+            locked: *LockedArena,
+            scratch: std.mem.Allocator,
+            idx: *const TensorIndex,
+            cfg: DSV4NativeConfig,
+            w: *EngineWeights,
+            want_dense_woa_env: bool,
+            t_start: u64,
+            timeout_ms: u64,
+            progress_fn: ?*const fn (layer: usize, total: usize) void,
+            next_layer: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            done_layers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            err_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+            first_err: ?anyerror = null,
+            failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    for (0..cfg.num_hidden_layers) |i| {
-        if (timeout_ms > 0 and (nowMs() - t_start) > timeout_ms) return error.LoadTimeout;
-        if (progress_fn) |cb| cb(i, cfg.num_hidden_layers);
-
-        w.input_norms[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_norm.weight", .{i}), a);
-        w.attn_norms[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn_norm.weight", .{i}), a);
-        w.gate_projs[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.weight", .{i}), a);
-
-        const bias_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.e_score_correction_bias", .{i});
-        if (idx.get(bias_name) != null) w.gate_biases[i] = try idx.loadF32Pool(&pool, bias_name, a);
-
-        const tid2eid_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.ffn.gate.tid2eid", .{i});
-        if (idx.get(tid2eid_name) != null) w.tid2eid[i] = try idx.loadI64Pool(&pool, tid2eid_name, a);
-
-        var ap: AttnWeightPtrs = undefined;
-        const layer_prefix = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn", .{i});
-        ap.wq_a = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wq_a", .{layer_prefix}), 64);
-        ap.q_norm = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.q_norm.weight", .{layer_prefix}), a);
-        ap.wq_b = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wq_b", .{layer_prefix}), 64);
-        ap.wkv = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{layer_prefix}), 64);
-        ap.kv_norm = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.kv_norm.weight", .{layer_prefix}), a);
-
-        // Keep native packed affine 4-bit wo_a unless dense fallback is requested or packed tensors are absent.
-        ap.wo_a = loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 64) catch .{};
-        const want_dense = std.c.getenv("DMLX_WOA_F32") != null or
-            std.c.getenv("DMLX_USE_Q8_WOA") != null or
-            ap.wo_a.packed_ptr.len == 0;
-        ap.wo_a_dense = if (want_dense)
-            try dequantAffineF32(a, allocator, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wo_a", .{layer_prefix}), 8192, 4096, 64)
-        else
-            &.{};
-        ap.wo_b = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wo_b", .{layer_prefix}), 64);
-
-        const sink_name = try std.fmt.bufPrint(&name_buf, "{s}.attn_sink", .{layer_prefix});
-        ap.attn_sink = if (idx.get(sink_name) != null) try idx.loadF32Pool(&pool, sink_name, a) else &.{};
-        w.attn[i] = ap;
-
-        const se_prefix = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.ffn.shared_experts", .{i});
-        w.shared_gate[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.gate_proj", .{se_prefix}), 64);
-        w.shared_up[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.up_proj", .{se_prefix}), 64);
-        w.shared_down[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.down_proj", .{se_prefix}), 64);
-
-        const ahc = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn_hc", .{i});
-        w.attn_hc_fn[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.fn", .{ahc}), a);
-        w.attn_hc_base[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.base", .{ahc}), a);
-        w.attn_hc_scale[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.scale", .{ahc}), a);
-
-        const fhc = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.ffn_hc", .{i});
-        w.ffn_hc_fn[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.fn", .{fhc}), a);
-        w.ffn_hc_base[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.base", .{fhc}), a);
-        w.ffn_hc_scale[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.scale", .{fhc}), a);
-
-        const ratio = cfg.compress_ratios[i];
-        w.compress_ratio[i] = ratio;
-        if (ratio > 0) {
-            const comp_base = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn.compressor", .{i});
-            w.comp_wkv[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{comp_base}), 64);
-            w.comp_wgate[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wgate", .{comp_base}), 64);
-            w.comp_ape[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.ape", .{comp_base}), a);
-            w.comp_norm[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.norm.weight", .{comp_base}), a);
-
-            if (ratio == 4) {
-                const idx_base = try std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.attn.indexer", .{i});
-                w.idx_wq_b[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wq_b", .{idx_base}), 64);
-                w.idx_weights_proj[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.weights_proj", .{idx_base}), 64);
-                const ic_base = try std.fmt.bufPrint(&sub_buf, "{s}.compressor", .{idx_base});
-                w.idx_comp_wkv[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wkv", .{ic_base}), 64);
-                w.idx_comp_wgate[i] = try loadQuantWeight(a, idx, &pool, try std.fmt.bufPrint(&name_buf, "{s}.wgate", .{ic_base}), 64);
-                w.idx_comp_ape[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.ape", .{ic_base}), a);
-                w.idx_comp_norm[i] = try idx.loadF32Pool(&pool, try std.fmt.bufPrint(&name_buf, "{s}.norm.weight", .{ic_base}), a);
+            fn run(self: *@This()) void {
+                var w_pool = safetensors.FdPool.init(self.scratch);
+                defer w_pool.deinit();
+                const sync_a = self.locked.allocator();
+                while (!self.failed.load(.acquire)) {
+                    const li = self.next_layer.fetchAdd(1, .monotonic);
+                    if (li >= self.cfg.num_hidden_layers) break;
+                    if (self.timeout_ms > 0 and (nowMs() - self.t_start) > self.timeout_ms) {
+                        self.recordErr(error.LoadTimeout);
+                        return;
+                    }
+                    loadSingleLayer(sync_a, self.scratch, self.idx, &w_pool, self.cfg, self.w, li, self.want_dense_woa_env) catch |err| {
+                        self.recordErr(err);
+                        return;
+                    };
+                    const done = self.done_layers.fetchAdd(1, .monotonic);
+                    if (self.progress_fn) |cb| cb(done, self.cfg.num_hidden_layers);
+                }
             }
+
+            fn recordErr(self: *@This(), err: anyerror) void {
+                _ = std.c.pthread_mutex_lock(&self.err_mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.err_mu);
+                if (self.first_err == null) self.first_err = err;
+                self.failed.store(true, .release);
+            }
+        };
+
+        var shared = Shared{
+            .locked = &locked_arena,
+            .scratch = allocator,
+            .idx = idx,
+            .cfg = cfg,
+            .w = &w,
+            .want_dense_woa_env = want_dense_woa_env,
+            .t_start = t_start,
+            .timeout_ms = timeout_ms,
+            .progress_fn = progress_fn,
+        };
+        defer _ = std.c.pthread_mutex_destroy(&shared.err_mu);
+
+        const n_workers = @min(cfg.num_hidden_layers, 8);
+        var threads: [7]?std.Thread = .{null} ** 7;
+        for (0..n_workers - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch null;
         }
+        shared.run();
+        for (threads[0 .. n_workers - 1]) |t_opt| {
+            if (t_opt) |t| t.join();
+        }
+        if (shared.first_err) |err| return err;
     }
 
     w.hc_head_fn = try idx.loadF32Pool(&pool, "model.hc_head.fn", a);
@@ -309,22 +430,24 @@ fn dequantAffineF32(
     if (biases.len != 0 and biases.len != exp_sb) return error.UnexpectedTensorSize;
     const out = try a.alloc(f32, out_elems);
 
+    const Vec8 = @Vector(8, f32);
+    const shifts = @Vector(8, u5){ 0, 4, 8, 12, 16, 20, 24, 28 };
+    const mask4: @Vector(8, u32) = @splat(0xF);
     for (0..out_dim) |row| {
         const packed_row = packed_data[row * packed_cols ..][0..packed_cols];
         const scale_row = scales[row * num_groups ..][0..num_groups];
         const bias_row = if (biases.len > 0) biases[row * num_groups ..][0..num_groups] else null;
+        const dst_row = out[row * in_dim ..][0..in_dim];
 
         for (0..num_groups) |g| {
-            const scale = scale_row[g];
-            const bias = if (bias_row) |br| br[g] else 0.0;
+            const sv: Vec8 = @splat(scale_row[g]);
+            const bv: Vec8 = @splat(if (bias_row) |br| br[g] else 0.0);
             const col_base = g * group_size;
 
             for (0..packed_per_group) |p| {
-                const pw = packed_row[g * packed_per_group + p];
-                for (0..8) |k| {
-                    const nibble: f32 = @floatFromInt((pw >> @intCast(k * 4)) & 0xF);
-                    out[row * in_dim + col_base + p * 8 + k] = scale * nibble + bias;
-                }
+                const pw_v: @Vector(8, u32) = @splat(packed_row[g * packed_per_group + p]);
+                const nibs: Vec8 = @floatFromInt((pw_v >> shifts) & mask4);
+                dst_row[col_base + p * 8 ..][0..8].* = @mulAdd(Vec8, nibs, sv, bv);
             }
         }
     }

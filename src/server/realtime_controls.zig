@@ -132,7 +132,7 @@ pub fn isEmergencyStopPhrase(text: []const u8) bool {
         "hold on",
     };
     for (exact_stops) |s| {
-        if (eqlIgnoreAsciiCase(trimmed, s)) return true;
+        if (std.ascii.eqlIgnoreCase(trimmed, s)) return true;
     }
     const prefix_stops = [_][]const u8{
         "停一下",
@@ -388,25 +388,11 @@ pub const BoundedFrameQueue = struct {
 };
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (eqlIgnoreAsciiCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
+    return needle.len > 0 and std.ascii.indexOfIgnoreCase(haystack, needle) != null;
 }
 
 fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
-    if (haystack.len < prefix.len) return false;
-    return eqlIgnoreAsciiCase(haystack[0..prefix.len], prefix);
-}
-
-fn eqlIgnoreAsciiCase(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |ca, cb| {
-        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
-    }
-    return true;
+    return std.ascii.startsWithIgnoreCase(haystack, prefix);
 }
 
 // ------------------------------------------------------------------

@@ -35,6 +35,8 @@ pub const VTable = struct {
     deinit: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
     /// Raw bytes of every token id (index = id), for structured output.
     tokenPieces: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]TokenPiece = null,
+    /// Optional buffer-reusing decode path for zero-alloc streaming detokenization.
+    decodeInto: ?*const fn (ptr: *anyopaque, ids: []const u32, out: *std.ArrayList(u8), allocator: std.mem.Allocator) anyerror!void = null,
 };
 /// Bytes one token id contributes to the output. Added (special) tokens are
 /// flagged so grammars never match them as text.
@@ -63,6 +65,20 @@ pub const TokenizerStrategy = struct {
         allocator: std.mem.Allocator,
     ) ![]const u8 {
         return self.vtable.decode(self.ptr, ids, allocator);
+    }
+
+    /// Decode token IDs into caller-owned `out`, reusing its capacity when supported.
+    pub fn decodeInto(
+        self: TokenizerStrategy,
+        ids: []const u32,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !void {
+        if (self.vtable.decodeInto) |f| return f(self.ptr, ids, out, allocator);
+        out.clearRetainingCapacity();
+        const s = try self.vtable.decode(self.ptr, ids, allocator);
+        defer allocator.free(@constCast(s));
+        try out.appendSlice(allocator, s);
     }
 
     /// Per-id byte strings (caller frees with `freeTokenPieces`), or

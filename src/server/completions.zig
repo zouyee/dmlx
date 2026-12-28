@@ -433,16 +433,13 @@ pub fn handleCompletions(
     }
     try choices.append(allocator, ']');
 
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, req.model);
-
-    const response = try std.fmt.allocPrint(allocator,
-        \\{{"id":"{s}","object":"text_completion","created":{d},"model":"{s}","choices":{s},"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
-    , .{ completion_id, created, escaped_model.items, choices.items, total_prompt, total_completion, total_prompt + total_completion });
-    defer allocator.free(response);
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(allocator);
+    try resp.print(allocator, "{{\"id\":\"{s}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"", .{ completion_id, created });
+    try jsonEscapeInto(&resp, allocator, req.model);
+    try resp.print(allocator, "\",\"choices\":{s},\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{ choices.items, total_prompt, total_completion, total_prompt + total_completion });
     status_out.* = 200;
-    try http_mod.writeJsonResponseAlloc(connection, 200, response);
+    try http_mod.writeJsonResponse(connection, io, 200, resp.items);
 }
 
 // ------------------------------------------------------------------

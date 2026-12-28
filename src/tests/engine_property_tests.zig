@@ -253,13 +253,16 @@ test "Property 5.5: SSE Chunk Encoding — formatSSEChunk produces valid JSON wi
     const allocator = std.testing.allocator;
     const sse_mod = @import("../server/sse.zig");
 
+    var chunk_buf = std.ArrayList(u8).empty;
+    defer chunk_buf.deinit(allocator);
+
     for (0..100) |i| {
         const created = @as(u64, @intCast(i + 1000));
         const completion_id = created;
 
         // Test with content
-        const chunk = sse_mod.formatSSEChunk(allocator, completion_id, created, "test-model", "hello", null) catch continue;
-        defer allocator.free(chunk);
+        sse_mod.formatSSEChunkInto(&chunk_buf, allocator, completion_id, created, "test-model", "content", "hello", null) catch continue;
+        const chunk = chunk_buf.items;
 
         // Property: chunk is valid JSON
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, chunk, .{}) catch {

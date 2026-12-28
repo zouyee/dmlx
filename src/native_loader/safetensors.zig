@@ -80,7 +80,8 @@ pub const TensorIndex = struct {
         self.shard_paths.deinit(self.allocator);
     }
 
-    /// Parse one safetensors shard header and add tensors to index.
+    /// Parse one safetensors shard header via streaming JSON scanner (zero DOM tree)
+    /// and add tensors to index.
     pub fn addShard(self: *TensorIndex, shard_path: []const u8) !void {
         const shard_path_z = try self.allocator.dupeZ(u8, shard_path);
         defer self.allocator.free(shard_path_z);
@@ -93,7 +94,6 @@ pub const TensorIndex = struct {
         if (std.c.fstat(fd, &st) != 0 or st.size < 8) return error.InvalidSafetensors;
         const file_size: u64 = @intCast(st.size);
 
-        // Read 8-byte little-endian header length
         var header_len_buf: [8]u8 = undefined;
         preadFullFd(fd, &header_len_buf, 0) catch return error.InvalidSafetensors;
         const header_len = std.mem.readInt(u64, &header_len_buf, .little);
@@ -101,60 +101,107 @@ pub const TensorIndex = struct {
         const data_base = std.math.add(u64, 8, header_len) catch return error.InvalidSafetensors;
         if (data_base > file_size) return error.InvalidSafetensors;
 
-        // Read header JSON
         const header_buf = try self.allocator.alloc(u8, @intCast(header_len));
         defer self.allocator.free(header_buf);
         preadFullFd(fd, header_buf, 8) catch return error.InvalidSafetensors;
 
-        // Parse JSON
-        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, header_buf, .{});
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidSafetensors;
+        var scanner = std.json.Scanner.initCompleteInput(self.allocator, header_buf);
+        defer scanner.deinit();
+        if ((scanner.next() catch return error.InvalidSafetensors) != .object_begin) return error.InvalidSafetensors;
 
         const shared_shard = try self.allocator.dupe(u8, shard_path);
         try self.shard_paths.append(self.allocator, shared_shard);
+        try self.entries.ensureUnusedCapacity(@intCast(@max(@as(usize, 16), header_buf.len / 110)));
 
-        const obj = parsed.value.object;
-        var it = obj.iterator();
-        while (it.next()) |entry| {
-            const name = entry.key_ptr.*;
-            if (std.mem.eql(u8, name, "__metadata__")) continue;
-            if (entry.value_ptr.* != .object) return error.InvalidSafetensors;
-            const info_obj = entry.value_ptr.*.object;
+        var tmp_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer tmp_arena.deinit();
+        const tmp_alloc = tmp_arena.allocator();
 
-            // dtype
-            const dtype_val = info_obj.get("dtype") orelse continue;
-            if (dtype_val != .string) return error.InvalidSafetensors;
-            const dtype = DType.fromStr(dtype_val.string) orelse continue;
-
-            // shape
-            const shape_val = info_obj.get("shape") orelse continue;
-            if (shape_val != .array) return error.InvalidSafetensors;
-            const shape_arr = shape_val.array;
-            const shape = try self.allocator.alloc(u64, shape_arr.items.len);
-            var own_shape = true;
-            errdefer if (own_shape) self.allocator.free(shape);
-            var n_elems: u64 = 1;
-            for (shape_arr.items, 0..) |dim, i| {
-                if (dim != .integer or dim.integer < 0) return error.InvalidSafetensors;
-                shape[i] = @intCast(dim.integer);
-                n_elems = std.math.mul(u64, n_elems, shape[i]) catch return error.InvalidSafetensors;
-            }
-
-            // data_offsets
-            const offsets_val = info_obj.get("data_offsets") orelse {
-                self.allocator.free(shape);
-                own_shape = false;
-                continue;
+        while (true) {
+            _ = tmp_arena.reset(.retain_capacity);
+            const ktok = scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 65536) catch return error.InvalidSafetensors;
+            const name: []const u8 = switch (ktok) {
+                .object_end => break,
+                .string, .allocated_string => |s| s,
+                else => return error.InvalidSafetensors,
             };
-            if (offsets_val != .array) return error.InvalidSafetensors;
-            const offsets = offsets_val.array;
-            if (offsets.items.len != 2 or offsets.items[0] != .integer or offsets.items[1] != .integer) {
-                return error.InvalidSafetensors;
+            if (std.mem.eql(u8, name, "__metadata__")) {
+                scanner.skipValue() catch return error.InvalidSafetensors;
+                continue;
             }
-            if (offsets.items[0].integer < 0 or offsets.items[1].integer < 0) return error.InvalidSafetensors;
-            const rel_start: u64 = @intCast(offsets.items[0].integer);
-            const rel_end: u64 = @intCast(offsets.items[1].integer);
+            if ((scanner.next() catch return error.InvalidSafetensors) != .object_begin) return error.InvalidSafetensors;
+
+            var dtype_opt: ?DType = null;
+            var has_dtype_field = false;
+            var shape_buf: [16]u64 = undefined;
+            var shape_len: usize = 0;
+            var has_shape = false;
+            var n_elems: u64 = 1;
+            var has_offsets = false;
+            var rel_start: u64 = 0;
+            var rel_end: u64 = 0;
+
+            while (true) {
+                const ftok = scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 1024) catch return error.InvalidSafetensors;
+                const fkey: []const u8 = switch (ftok) {
+                    .object_end => break,
+                    .string, .allocated_string => |s| s,
+                    else => return error.InvalidSafetensors,
+                };
+                if (std.mem.eql(u8, fkey, "dtype")) {
+                    has_dtype_field = true;
+                    const dt = scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 64) catch return error.InvalidSafetensors;
+                    const dstr: []const u8 = switch (dt) {
+                        .string, .allocated_string => |s| s,
+                        else => return error.InvalidSafetensors,
+                    };
+                    dtype_opt = DType.fromStr(dstr);
+                } else if (std.mem.eql(u8, fkey, "shape")) {
+                    if ((scanner.next() catch return error.InvalidSafetensors) != .array_begin) return error.InvalidSafetensors;
+                    has_shape = true;
+                    shape_len = 0;
+                    n_elems = 1;
+                    while (true) {
+                        const nt = scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 64) catch return error.InvalidSafetensors;
+                        switch (nt) {
+                            .array_end => break,
+                            .number, .allocated_number => |ns| {
+                                const dim = std.fmt.parseInt(u64, ns, 10) catch return error.InvalidSafetensors;
+                                if (shape_len >= shape_buf.len) return error.InvalidSafetensors;
+                                shape_buf[shape_len] = dim;
+                                shape_len += 1;
+                                n_elems = std.math.mul(u64, n_elems, dim) catch return error.InvalidSafetensors;
+                            },
+                            else => return error.InvalidSafetensors,
+                        }
+                    }
+                } else if (std.mem.eql(u8, fkey, "data_offsets")) {
+                    if ((scanner.next() catch return error.InvalidSafetensors) != .array_begin) return error.InvalidSafetensors;
+                    var offs: [2]u64 = undefined;
+                    var oi: usize = 0;
+                    while (true) {
+                        const nt = scanner.nextAllocMax(tmp_alloc, .alloc_if_needed, 64) catch return error.InvalidSafetensors;
+                        switch (nt) {
+                            .array_end => break,
+                            .number, .allocated_number => |ns| {
+                                if (oi >= 2) return error.InvalidSafetensors;
+                                offs[oi] = std.fmt.parseInt(u64, ns, 10) catch return error.InvalidSafetensors;
+                                oi += 1;
+                            },
+                            else => return error.InvalidSafetensors,
+                        }
+                    }
+                    if (oi != 2) return error.InvalidSafetensors;
+                    rel_start = offs[0];
+                    rel_end = offs[1];
+                    has_offsets = true;
+                } else {
+                    scanner.skipValue() catch return error.InvalidSafetensors;
+                }
+            }
+
+            if (!has_dtype_field or !has_shape or !has_offsets) continue;
+            const dtype = dtype_opt orelse continue;
             if (rel_end < rel_start) return error.InvalidSafetensors;
             const abs_start = std.math.add(u64, data_base, rel_start) catch return error.InvalidSafetensors;
             const abs_end = std.math.add(u64, data_base, rel_end) catch return error.InvalidSafetensors;
@@ -163,6 +210,9 @@ pub const TensorIndex = struct {
             const expected_bytes = std.math.mul(u64, n_elems, dtype.byteSize()) catch return error.InvalidSafetensors;
             if (data_len != expected_bytes) return error.InvalidSafetensors;
 
+            const shape = try self.allocator.dupe(u64, shape_buf[0..shape_len]);
+            var own_shape = true;
+            errdefer if (own_shape) self.allocator.free(shape);
             const key = try self.allocator.dupe(u8, name);
             var own_key = true;
             errdefer if (own_key) self.allocator.free(key);
@@ -230,14 +280,6 @@ pub const TensorIndex = struct {
         return self.loadTyped(u32, .U32, pool, name, allocator);
     }
 
-    pub fn loadU8(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]u8 {
-        return self.loadTyped(u8, .U8, null, name, allocator);
-    }
-
-    pub fn loadI64(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]i64 {
-        return self.loadTyped(i64, .I64, null, name, allocator);
-    }
-
     pub fn loadI64Pool(self: *const TensorIndex, pool: ?*FdPool, name: []const u8, allocator: std.mem.Allocator) ![]i64 {
         return self.loadTyped(i64, .I64, pool, name, allocator);
     }
@@ -280,6 +322,88 @@ pub const TensorIndex = struct {
             try preadFullFd(fd, dst, abs_off);
         } else {
             try preadFull(info.shard_path, dst, abs_off);
+        }
+    }
+
+    /// Scatter-read `block_count` contiguous slices of `block_len` bytes from tensor `name`
+    /// directly into `dst` at stride `block_stride` using POSIX `preadv`, avoiding temporary
+    /// buffers and CPU `@memcpy` during interleaved MoE `gate_proj`/`up_proj` loading.
+    pub fn preadStridedBlocksInto(
+        self: *const TensorIndex,
+        pool: ?*FdPool,
+        name: []const u8,
+        dst: [*]u8,
+        block_len: usize,
+        block_stride: usize,
+        block_count: usize,
+    ) !void {
+        const info = self.entries.get(name) orelse return error.TensorNotFound;
+        const expected = std.math.mul(u64, block_len, block_count) catch return error.UnexpectedTensorSize;
+        if (expected != info.data_len) return error.UnexpectedTensorSize;
+        if (block_len == 0 or block_count == 0) return;
+
+        var owned_fd: ?c_int = null;
+        const fd: c_int = if (pool) |p|
+            try p.get(info.shard_path)
+        else blk: {
+            const path_z = try self.allocator.dupeZ(u8, info.shard_path);
+            defer self.allocator.free(path_z);
+            const raw_fd = std.c.open(path_z.ptr, .{});
+            if (raw_fd < 0) return error.FileOpenFailed;
+            owned_fd = raw_fd;
+            break :blk raw_fd;
+        };
+        defer if (owned_fd) |f| {
+            _ = std.c.close(f);
+        };
+
+        const preadv_fn = struct {
+            extern "c" fn preadv(fildes: c_int, iov: [*]const std.posix.iovec, iovcnt: c_int, offset: i64) isize;
+        }.preadv;
+
+        const MAX_IOV: usize = 128;
+        var iovs: [MAX_IOV]std.posix.iovec = undefined;
+        var b0: usize = 0;
+        var file_off: u64 = info.data_offset;
+        while (b0 < block_count) {
+            // Keep each preadv batch <= 128 MiB and <= MAX_IOV vectors for macOS limits.
+            var cnt: usize = 0;
+            var batch_bytes: usize = 0;
+            while (b0 + cnt < block_count and cnt < MAX_IOV) : (cnt += 1) {
+                if (cnt > 0 and batch_bytes + block_len > 128 * 1024 * 1024) break;
+                iovs[cnt] = .{ .base = dst + (b0 + cnt) * block_stride, .len = block_len };
+                batch_bytes += block_len;
+            }
+            var cur_idx: usize = 0;
+            var cur_off: usize = 0;
+            var rem: usize = batch_bytes;
+            while (rem > 0) {
+                if (cur_off > 0) {
+                    iovs[cur_idx].base += cur_off;
+                    iovs[cur_idx].len -= cur_off;
+                    cur_off = 0;
+                }
+                const off_i64 = std.math.cast(i64, file_off) orelse return error.InvalidOffset;
+                const n = preadv_fn(fd, iovs[cur_idx..cnt].ptr, @intCast(cnt - cur_idx), off_i64);
+                if (n < 0) {
+                    if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+                    return error.ReadFailed;
+                }
+                if (n == 0) return error.UnexpectedEof;
+                var got: usize = @intCast(n);
+                file_off += got;
+                rem -= got;
+                while (got > 0 and cur_idx < cnt) {
+                    if (got >= iovs[cur_idx].len) {
+                        got -= iovs[cur_idx].len;
+                        cur_idx += 1;
+                    } else {
+                        cur_off = got;
+                        got = 0;
+                    }
+                }
+            }
+            b0 += cnt;
         }
     }
 

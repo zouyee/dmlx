@@ -10,9 +10,6 @@ const std = @import("std");
 const root = @import("../root.zig");
 const benchmark_mod = @import("../benchmark.zig");
 const cli_flags = @import("../cli_flags.zig");
-const chat = @import("chat.zig");
-
-const detectModelType = chat.detectModelType;
 
 pub const ConvertCommand = struct {
     input_path: []const u8,

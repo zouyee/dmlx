@@ -36,6 +36,7 @@ pub const StreamingDetokenizer = struct {
     /// First post-anchor token delta retained for one-time suffix-independence check.
     probe_tok_end: usize,
     probe_delta: []u8,
+    decode_buf: std.ArrayList(u8),
 
     const WindowMode = enum { warmup, verifying, active, fallback };
     const max_anchor_tokens: usize = 8;
@@ -54,16 +55,18 @@ pub const StreamingDetokenizer = struct {
             .committed_bytes = 0,
             .probe_tok_end = 0,
             .probe_delta = &.{},
+            .decode_buf = .empty,
         };
     }
 
     pub fn deinit(self: *StreamingDetokenizer) void {
         self.tokens.deinit(self.allocator);
+        self.decode_buf.deinit(self.allocator);
         if (self.anchor_decoded.len > 0) self.allocator.free(self.anchor_decoded);
         if (self.probe_delta.len > 0) self.allocator.free(self.probe_delta);
     }
 
-    fn decodeWindow(self: *StreamingDetokenizer, tail_tokens: []const u32) ![]const u8 {
+    fn decodeWindowInto(self: *StreamingDetokenizer, tail_tokens: []const u32, dst: *std.ArrayList(u8)) ![]const u8 {
         const total = self.anchor_tok_len + tail_tokens.len;
         var stack_buf: [64]u32 = undefined;
         const buf: []u32 = if (total <= stack_buf.len)
@@ -74,7 +77,8 @@ pub const StreamingDetokenizer = struct {
 
         @memcpy(buf[0..self.anchor_tok_len], self.tokens.items[0..self.anchor_tok_len]);
         @memcpy(buf[self.anchor_tok_len..], tail_tokens);
-        return self.tokenizer.decode(buf, self.allocator);
+        try self.tokenizer.decodeInto(buf, dst, self.allocator);
+        return dst.items;
     }
 
     fn disableWindow(self: *StreamingDetokenizer) void {
@@ -90,8 +94,8 @@ pub const StreamingDetokenizer = struct {
     }
 
     fn addTokenFull(self: *StreamingDetokenizer) !?[]u8 {
-        const full = try self.tokenizer.decode(self.tokens.items, self.allocator);
-        defer freeConst(self.allocator, full);
+        try self.tokenizer.decodeInto(self.tokens.items, &self.decode_buf, self.allocator);
+        const full = self.decode_buf.items;
 
         if (full.len < self.emitted_len) return null;
         const pending = full[self.emitted_len..];
@@ -121,8 +125,9 @@ pub const StreamingDetokenizer = struct {
                 }
             } else {
                 const second_slice = self.tokens.items[self.probe_tok_end..];
-                const only2 = try self.decodeWindow(second_slice);
-                defer freeConst(self.allocator, only2);
+                var probe_buf = std.ArrayList(u8).empty;
+                defer probe_buf.deinit(self.allocator);
+                const only2 = try self.decodeWindowInto(second_slice, &probe_buf);
                 const anchor_len = self.anchor_decoded.len;
                 const d1 = self.probe_delta;
                 const expected_d2 = full[self.committed_bytes + d1.len ..];
@@ -152,8 +157,7 @@ pub const StreamingDetokenizer = struct {
             return self.addTokenFull();
         }
 
-        const win = try self.decodeWindow(self.tokens.items[self.tail_start..]);
-        defer freeConst(self.allocator, win);
+        const win = try self.decodeWindowInto(self.tokens.items[self.tail_start..], &self.decode_buf);
 
         const anchor_len = self.anchor_decoded.len;
         if (win.len < anchor_len or !std.mem.eql(u8, win[0..anchor_len], self.anchor_decoded)) {
@@ -187,8 +191,7 @@ pub const StreamingDetokenizer = struct {
 
         if (self.window_mode == .active) {
             if (self.tail_start == self.tokens.items.len) return null;
-            const win = try self.decodeWindow(self.tokens.items[self.tail_start..]);
-            defer freeConst(self.allocator, win);
+            const win = try self.decodeWindowInto(self.tokens.items[self.tail_start..], &self.decode_buf);
             const anchor_len = self.anchor_decoded.len;
             if (win.len >= anchor_len and std.mem.eql(u8, win[0..anchor_len], self.anchor_decoded)) {
                 const tail_bytes = win[anchor_len..];
@@ -201,8 +204,8 @@ pub const StreamingDetokenizer = struct {
             self.disableWindow();
         }
 
-        const full = try self.tokenizer.decode(self.tokens.items, self.allocator);
-        defer freeConst(self.allocator, full);
+        try self.tokenizer.decodeInto(self.tokens.items, &self.decode_buf, self.allocator);
+        const full = self.decode_buf.items;
 
         if (full.len <= self.emitted_len) return null;
         const delta = try self.allocator.dupe(u8, full[self.emitted_len..]);
@@ -239,8 +242,4 @@ fn hasPartialByteFallbackTail(bytes: []const u8) bool {
         if (!std.ascii.isHex(c)) return false;
     }
     return true;
-}
-
-fn freeConst(allocator: std.mem.Allocator, s: []const u8) void {
-    allocator.free(@constCast(s));
 }

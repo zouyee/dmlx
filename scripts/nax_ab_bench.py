@@ -20,11 +20,36 @@ import argparse
 import difflib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+
+_KV_PREFIX_HIT_RE = re.compile(r"prefix cache (?:exact )?hit:\s+reused\s+(\d+)/(\d+)\s+tokens", re.IGNORECASE)
+
+
+def read_kv_prefix_stats(log_path: Path) -> tuple[int, int]:
+    """Return `(total_kv_reused_tokens, l2_hit_lines)` parsed from a server log.
+
+    Ignores `[openai]` prompt-tokenization cache lines so only real KV/SSM
+    prefix-cache reuse inside native runners is counted.
+    """
+    if not log_path.exists():
+        return 0, 0
+    kv_reused = 0
+    l2_hits = 0
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        low = line.lower()
+        if "[openai]" in low:
+            continue
+        if "l2 nvme prefix cache hit" in low:
+            l2_hits += 1
+        m = _KV_PREFIX_HIT_RE.search(line)
+        if m:
+            kv_reused += int(m.group(1))
+    return kv_reused, l2_hits
 
 
 DEFAULT_MODELS = [
@@ -205,6 +230,7 @@ def run_ab_for_model(
                     for tr in range(2):
                         salt = f"ab_{label}_{mode_name}_{tgt}_t{tr}_{int(time.time())}"
                         prompt = make_unique_prompt(tgt, salt)
+                        kv_before, l2_before = read_kv_prefix_stats(log_path)
                         b, dt = http_json(
                             f"http://127.0.0.1:{port}/v1/chat/completions",
                             {
@@ -218,13 +244,20 @@ def run_ab_for_model(
                                 "chat_template_kwargs": {"enable_thinking": False},
                             },
                         )
+                        kv_after, l2_after = read_kv_prefix_stats(log_path)
+                        kv_reused = max(0, kv_after - kv_before)
+                        l2_delta = max(0, l2_after - l2_before)
                         usage = b.get("usage", {})
                         pt = usage.get("prompt_tokens", 0)
-                        ct = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+                        api_ct = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+                        ct = max(api_ct, kv_reused)
                         delta = max(1, pt - ct)
                         trials.append({
                             "prompt_tokens": pt,
                             "cached_tokens": ct,
+                            "api_cached_tokens": api_ct,
+                            "kv_prefix_reused_tokens": kv_reused,
+                            "l2_hit_lines": l2_delta,
                             "delta_tokens": delta,
                             "elapsed_s": round(dt, 4),
                             "prefill_tok_s": round(delta / dt, 1) if dt > 0 else 0.0,
@@ -235,6 +268,7 @@ def run_ab_for_model(
                 # On auto_default, verify `--prefix-cache-mb 0 --prefix-cache-entries 0` truly blocks repeat reuse.
                 if mode_name == "auto_default":
                     rep_sys = make_unique_prompt(1536, f"disable_check_{label}_{int(time.time())}")
+                    kv_before, l2_before = read_kv_prefix_stats(log_path)
                     b_r1, dt_r1 = http_json(
                         f"http://127.0.0.1:{port}/v1/chat/completions",
                         {
@@ -261,21 +295,28 @@ def run_ab_for_model(
                             "chat_template_kwargs": {"enable_thinking": False},
                         },
                     )
+                    kv_after, l2_after = read_kv_prefix_stats(log_path)
+                    pair_kv_reused = max(0, kv_after - kv_before)
+                    pair_l2_hits = max(0, l2_after - l2_before)
+                    _, total_l2_hits = read_kv_prefix_stats(log_path)
                     ct2 = b_r2.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0)
+                    passed = (ct2 == 0 and pair_kv_reused == 0 and pair_l2_hits == 0 and total_l2_hits == 0)
                     prefix_disable_check = {
-                        "passed": ct2 == 0,
+                        "passed": passed,
                         "first_s": round(dt_r1, 3),
                         "second_s": round(dt_r2, 3),
                         "second_cached_tokens": ct2,
-                        "detail": f"repeat prompt cached_tokens={ct2}, first={dt_r1:.2f}s, second={dt_r2:.2f}s",
+                        "pair_kv_reused_tokens": pair_kv_reused,
+                        "pair_l2_hit_lines": pair_l2_hits,
+                        "total_l2_hit_lines": total_l2_hits,
+                        "detail": (
+                            f"repeat prompt api_cached={ct2}, kv_reused={pair_kv_reused}, "
+                            f"pair_l2={pair_l2_hits}, total_l2={total_l2_hits}, "
+                            f"first={dt_r1:.2f}s, second={dt_r2:.2f}s"
+                        ),
                     }
 
                 log_text = log_path.read_text(encoding="utf-8", errors="replace")
-                if mode_name == "auto_default" and "l2 nvme prefix cache hit" in log_text.lower():
-                    prefix_disable_check = {
-                        "passed": False,
-                        "detail": "L2 NVMe prefix cache hit logged despite --prefix-cache-mb 0",
-                    }
 
                 key_lines = [
                     ln for ln in log_text.splitlines()
@@ -321,6 +362,7 @@ def run_ab_for_model(
                     "chat_template_kwargs": {"enable_thinking": False},
                 },
             )
+            pc_kv_before, _ = read_kv_prefix_stats(pc_log_path)
             b2, dt2 = http_json(
                 f"http://127.0.0.1:{port}/v1/chat/completions",
                 {
@@ -334,11 +376,13 @@ def run_ab_for_model(
                     "chat_template_kwargs": {"enable_thinking": False},
                 },
             )
+            pc_kv_after, _ = read_kv_prefix_stats(pc_log_path)
             results["auto_default"]["prefix_4k"] = {
                 "cold_tokens": b1.get("usage", {}).get("prompt_tokens", 0),
                 "cold_s": round(dt1, 3),
                 "warm_tokens": b2.get("usage", {}).get("prompt_tokens", 0),
                 "warm_cached_tokens": b2.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0),
+                "warm_kv_reused_tokens": max(0, pc_kv_after - pc_kv_before),
                 "warm_s": round(dt2, 3),
                 "speedup_x": round(dt1 / dt2, 2) if dt2 > 0 else 0.0,
             }
@@ -393,23 +437,34 @@ def main() -> int:
             continue
         path = Path(raw_path).expanduser()
         print(f"=== Benchmarking {label} ({path}) ===", flush=True)
-        res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets)
+        try:
+            res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets)
+        except Exception as exc:
+            res = {
+                "status": "FAIL",
+                "model": str(path),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         summary["models"][label] = res
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        iso = res.get("prefix_disable_check")
+        disable_ok = iso.get("passed") if isinstance(iso, dict) else None
+        extra_msg = f" error={res['error']}" if res.get("error") else (f" reason={res['reason']}" if res.get("reason") else "")
         print(
-            f"--- {label}: status={res['status']} parity={res.get('parity_exact_match')} "
+            f"--- {label}: status={res.get('status')} parity={res.get('parity_exact_match')} "
             f"sim={res.get('parity_similarity')} auto_sim={res.get('parity_auto_similarity')} "
-            f"disable_ok={res.get('prefix_disable_check', {}).get('passed')}",
+            f"disable_ok={disable_ok}{extra_msg}",
             flush=True,
         )
-        for mname, mdata in res.get("modes", {}).items():
+        for mname, mdata in (res.get("modes") or {}).items():
             row_s = ", ".join(
-                f"{r['best']['delta_tokens']}t(c={r['best']['cached_tokens']})={r['best']['prefill_tok_s']}tok/s"
+                f"{r['best'].get('delta_tokens', 0)}t(c={r['best'].get('cached_tokens', 0)})={r['best'].get('prefill_tok_s', 0.0)}tok/s"
                 for r in mdata.get("prefill", [])
+                if isinstance(r.get("best"), dict)
             )
             pc = mdata.get("prefix_4k")
-            pc_s = f" | prefix_4k: {pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else ""
-            print(f"  {mname:14s} (ready={mdata['ready_s']}s): {row_s}{pc_s}", flush=True)
-        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            pc_s = f" | prefix_4k: {pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x, api_c={pc.get('warm_cached_tokens', 0)})" if pc else ""
+            print(f"  {mname:14s} (ready={mdata.get('ready_s', 0.0)}s): {row_s}{pc_s}", flush=True)
 
     print(f"DONE -> {out_dir / 'summary.json'}", flush=True)
     return 0
