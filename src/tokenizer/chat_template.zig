@@ -198,7 +198,7 @@ pub const ChatTemplate = struct {
             .qwen4 => try self.applyQwen4(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .llama3 => try self.applyLlama3(messages, add_generation_prompt, &result),
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
-            .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, &result),
+            .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .muse_glimmer => try self.applyMuseGlimmer(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .gemma4 => try self.applyGemma4(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .raw => try self.applyRaw(messages, add_generation_prompt, &result),
@@ -466,9 +466,14 @@ pub const ChatTemplate = struct {
         return null;
     }
 
-    fn applyInkling(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8, result: *std.ArrayList(u8)) !void {
+    fn applyInkling(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8, empty_think: bool, result: *std.ArrayList(u8)) !void {
         _ = add_generation_prompt;
-        const level = if (reasoning_effort) |e| inklingEffortLevel(e) orelse return error.InvalidReasoningEffort else "0.9";
+        const level = if (empty_think)
+            "0"
+        else if (reasoning_effort) |e|
+            inklingEffortLevel(e) orelse return error.InvalidReasoningEffort
+        else
+            "0.9";
         var effort_emitted = false;
         for (messages) |msg| {
             if (std.mem.eql(u8, msg.role, "tool_declare")) {
@@ -1118,6 +1123,14 @@ test "applyInkling: reasoning effort, tool declare and tool turn follow the jinj
     const levels = [_][2][]const u8{ .{ "none", "0" }, .{ "medium", "0.7" }, .{ "high", "0.9" }, .{ "max", "0.99" } };
     for (levels) |l| try std.testing.expectEqualStrings(l[1], ChatTemplate.inklingEffortLevel(l[0]).?);
     try std.testing.expectError(error.InvalidReasoningEffort, tpl.applyWithEffort(messages[1..2], true, "bogus"));
+
+    const no_think = try tpl.applyWithOptions(messages[1..2], true, null, true);
+    defer allocator.free(no_think);
+    try std.testing.expectEqualStrings(
+        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>" ++
+            "<|message_user|><|content_text|>Weather?<|end_message|>",
+        no_think,
+    );
 }
 
 test "applyQwen4: thinking on/off, multi-turn reasoning, and native tool role" {

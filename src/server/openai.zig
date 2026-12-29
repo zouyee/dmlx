@@ -760,6 +760,7 @@ pub fn isThinkingDisabledWith(state: *const ServerState, empty_think_override: ?
     const eff = req_effort orelse state.chat_template.reasoning_effort;
     return switch (state.chat_template.template_type) {
         .qwen4 => std.mem.eql(u8, root.tokenizer.ChatTemplate.qwen4EffortLevel(eff, empty_think), "off"),
+        .inkling => std.mem.eql(u8, root.tokenizer.ChatTemplate.inklingEffortLevel(eff) orelse "0.9", "0"),
         .muse_glimmer => root.tokenizer.ChatTemplate.museThinkingOff(eff, empty_think),
         .gemma4 => !root.tokenizer.ChatTemplate.gemma4ThinkingEnabled(eff, empty_think),
         else => false,
