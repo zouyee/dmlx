@@ -203,6 +203,7 @@ test {
     _ = @import("metal_infer/metal_kv_cache.zig");
     _ = @import("metal_infer/metal_gqa_decode.zig");
     _ = @import("metal_infer/qwen4_ane.zig");
+    _ = @import("metal_infer/qwen38_verify.zig");
     _ = p0_invariants_tests;
     _ = agent_http_integration_tests;
 }

@@ -337,8 +337,9 @@ kernel void dmlx_prefill_attn_mpp_tpl(
                 auto idx = s_ct.get_multidimensional_index(i);
                 const float nm = row_m_tg[q_grp][uint(idx[1])];
                 const float pv = (nm > -1e30f) ? fast::exp2(s_ct[i] - nm) : 0.0f;
-                s_ct[i] = pv;
-                p_bf16[i] = bfloat(pv);
+                const bfloat pb = bfloat(pv);
+                s_ct[i] = float(pb);
+                p_bf16[i] = pb;
             }
             mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::sum, 0.0f);
             #pragma unroll
@@ -433,8 +434,9 @@ kernel void dmlx_prefill_attn_mpp_tpl(
                 const bool valid_m = (nm > -1e30f);
                 const float f = valid_m ? fast::exp2(prev_m - nm) : 0.0f;
                 const float pv = valid_m ? fast::exp2(val - nm) : 0.0f;
-                const float psum = simd_sum(pv);
-                p_dst[r_loc * BK + lane] = bfloat(pv);
+                const bfloat pb = bfloat(pv);
+                const float psum = simd_sum(float(pb));
+                p_dst[r_loc * BK + lane] = pb;
                 if (lane == 0u) {
                     row_m_tg[q_grp][r_loc] = nm;
                     row_f[q_grp][r_loc] = f;
@@ -860,8 +862,9 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
                 auto idx = s_ct.get_multidimensional_index(i);
                 const float nm = row_m_tg[q_grp][uint(idx[1])];
                 const float pv = (nm > -1e30f) ? fast::exp2(s_ct[i] - nm) : 0.0f;
-                s_ct[i] = pv;
-                p_bf16[i] = bfloat(pv);
+                const bfloat pb = bfloat(pv);
+                s_ct[i] = float(pb);
+                p_bf16[i] = pb;
             }
             mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::sum, 0.0f);
             #pragma unroll
@@ -953,8 +956,9 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
                 const bool valid_m = (nm > -1e30f);
                 const float f = valid_m ? fast::exp2(prev_m - nm) : 0.0f;
                 const float pv = valid_m ? fast::exp2(val - nm) : 0.0f;
-                const float psum = simd_sum(pv);
-                p_dst[r_loc * BK + lane] = bfloat(pv);
+                const bfloat pb = bfloat(pv);
+                const float psum = simd_sum(float(pb));
+                p_dst[r_loc * BK + lane] = pb;
                 if (lane == 0u) {
                     row_m_tg[q_grp][r_loc] = nm;
                     row_f[q_grp][r_loc] = f;

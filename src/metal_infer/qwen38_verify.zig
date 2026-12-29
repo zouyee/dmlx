@@ -241,7 +241,6 @@ fn fillQ38RopeCosSin(
     pos_a: ?[*]const i32,
     len_a: usize,
     pos_b: ?[*]const i32,
-    duplicate_halves: bool,
 ) void {
     const half_rd = rd / 2;
     var inv_freq: [128]f64 = .{0} ** 128;
@@ -265,10 +264,10 @@ fn fillQ38RopeCosSin(
             const sv: f32 = @floatCast(@sin(ang));
             cos_p[base + i] = cv;
             sin_p[base + i] = sv;
-            if (duplicate_halves) {
-                cos_p[base + half_rd + i] = cv;
-                sin_p[base + half_rd + i] = sv;
-            }
+            // q38_norm_partial_rope_hd256 indexes cos_row[tid]/sin_row[tid] for all
+            // tid in [0..rd), so both rotary halves must always be populated.
+            cos_p[base + half_rd + i] = cv;
+            sin_p[base + half_rd + i] = sv;
         }
     }
 }
@@ -489,6 +488,12 @@ const Qwen38EngineImpl = struct {
     prof_round: i32 = 0,
 
     fn releaseAneBuffers(self: *Qwen38EngineImpl) void {
+        if (self.residency_set) |r| {
+            if (self.ane_gpu_act) |b| {
+                mtl.dmlx_mtl_residency_remove(r, b);
+                mtl.dmlx_mtl_residency_commit(r);
+            }
+        }
         vc.releasePrefixedFields(self, "ane_");
         self.ane_gpu_inter_cap = 0;
         self.ane_cap_half = 0;
@@ -1486,7 +1491,6 @@ fn qwen38VerifyTreeImpl(
         in.positions,
         Lau,
         if (in_b_opt) |in_b| in_b.positions else null,
-        true,
     );
 
     const mask_p = vc.bufBytes(eng.buf_attn_mask);
@@ -2339,7 +2343,7 @@ pub export fn qwen38_native_prefill_chunk(
             @memcpy(h_dst[s * H .. (s + 1) * H], vis_src.?[vu * H .. (vu + 1) * H]);
             vis_idx += 1;
         } else {
-            if (@as(i32, @intCast(tid)) >= eng.V) return -1;
+            if (tid >= @as(u32, @intCast(eng.V))) return -1;
             const tu: usize = @intCast(tid);
             @memcpy(h_dst[s * H .. (s + 1) * H], embed_src[tu * H .. (tu + 1) * H]);
         }
@@ -2353,7 +2357,7 @@ pub export fn qwen38_native_prefill_chunk(
         @memcpy(cos_p[0..cs_elems], inp.mrope_cos.?[0..cs_elems]);
         @memcpy(sin_p[0..cs_elems], inp.mrope_sin.?[0..cs_elems]);
     } else {
-        fillQ38RopeCosSin(cos_p, sin_p, rd, rd, eng.rope_theta, Su, inp.start_pos, null, 0, null, true);
+        fillQ38RopeCosSin(cos_p, sin_p, rd, rd, eng.rope_theta, Su, inp.start_pos, null, 0, null);
     }
 
     var gdn_conv: [MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_GDN;
@@ -2934,13 +2938,13 @@ pub export fn qwen38_native_ane_prefill_chunk(
     const Su: usize = @intCast(S);
     for (0..nau) |s| {
         const tid = inp.token_ids[s];
-        if (@as(i32, @intCast(tid)) >= eng.V) return -1;
+        if (tid >= @as(u32, @intCast(eng.V))) return -1;
         const tu: usize = @intCast(tid);
         @memcpy(h0[s * H .. (s + 1) * H], embed_src[tu * H .. (tu + 1) * H]);
     }
     for (0..nbu) |s| {
         const tid = inp.token_ids[nau + s];
-        if (@as(i32, @intCast(tid)) >= eng.V) return -1;
+        if (tid >= @as(u32, @intCast(eng.V))) return -1;
         const tu: usize = @intCast(tid);
         @memcpy(h1[s * H .. (s + 1) * H], embed_src[tu * H .. (tu + 1) * H]);
     }
@@ -2956,7 +2960,6 @@ pub export fn qwen38_native_ane_prefill_chunk(
         null,
         0,
         null,
-        false,
     );
 
     var gdn_conv: [MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_GDN;
@@ -3208,4 +3211,21 @@ pub export fn qwen38_native_ane_prefill_chunk(
         null;
     out.tap_bf16 = if (inp.capture_taps != 0) mtl.dmlx_mtl_buf_contents(eng.ane_tap) else null;
     return 0;
+}
+
+test "fillQ38RopeCosSin populates both rotary halves identically for ANE and GPU prefill" {
+    const rd: usize = 64;
+    const count: usize = 4;
+    var cos_buf = [_]f32{0.0} ** (count * rd);
+    var sin_buf = [_]f32{0.0} ** (count * rd);
+    fillQ38RopeCosSin(&cos_buf, &sin_buf, rd, rd, 10_000_000.0, count, 17, null, 0, null);
+    for (0..count) |s| {
+        const base = s * rd;
+        for (0..32) |i| {
+            try std.testing.expectEqual(cos_buf[base + i], cos_buf[base + 32 + i]);
+            try std.testing.expectEqual(sin_buf[base + i], sin_buf[base + 32 + i]);
+        }
+        // Position >= 17 must have non-zero sin in the upper rotary half [32..63].
+        try std.testing.expect(@abs(sin_buf[base + 32]) > 1e-4);
+    }
 }

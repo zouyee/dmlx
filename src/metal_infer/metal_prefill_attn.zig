@@ -272,9 +272,10 @@ pub export fn dmlx_prefill_attn_encode(
     }
     const out_idx: usize = if (d.out_is_f16 != 0) 1 else 0;
     const gate_idx: usize = if (d.gate_buf != null) 1 else 0;
-    // V3 MPP stages both BF16 and Q8_GS32 through kv_tg, so it supports contiguous, 2-segment
-    // prefix, and ring wrap-around slabs uniformly; keep S < 16 on BQ=8 Metal 3.1.
-    const can_mpp = a.mpp_enabled_hd[hd_idx] and d.S >= 16;
+    // Keep short cold prompts (S < 64 and total KV < 256) on Metal 3.1 exact FP32-MMA BQ=8:
+    // BQ=32 MPP tiles are >50% padded/causally masked below S=64 and cast P to BF16 for
+    // negligible attention FLOPs. All chunks S >= 64 and long-context warm tails >= 256 use MPP.
+    const can_mpp = a.mpp_enabled_hd[hd_idx] and (d.S >= 64 or (d.S >= 16 and total_kv_needed >= 256));
     const mpp_pso = if (can_mpp) a.getMppPso(kv_q8_idx, hd_idx, out_idx, gate_idx) else null;
     const use_mpp = (mpp_pso != null);
     const pso = if (use_mpp) mpp_pso.? else (a.getPso(kv_q8_idx, hd_idx, out_idx, gate_idx) orelse return -1);
@@ -866,10 +867,12 @@ test "PrefillAttn 2-segment Q8_GS32 (prefix_len > 0) matches CPU FP32 reference 
     defer attn.deinit();
 
     const cases = [_]struct { hd: u32, nh: u32, nkv: u32, pfx: u32, old_kv: u32, s: u32, k_eq_v: bool }{
-        // Contiguous single-segment Q8_GS32 (exercises Metal 4.0 direct bfloat x uint8_t MPP path).
-        .{ .hd = 128, .nh = 16, .nkv = 1, .pfx = 0, .old_kv = 25, .s = 19, .k_eq_v = false },
+        // Contiguous single-segment Q8_GS32 (S >= 64 exercises Metal 4.0 MPP path; S < 64 exercises Metal 3.1).
+        .{ .hd = 128, .nh = 16, .nkv = 1, .pfx = 0, .old_kv = 25, .s = 64, .k_eq_v = false },
+        .{ .hd = 256, .nh = 8, .nkv = 2, .pfx = 0, .old_kv = 21, .s = 67, .k_eq_v = false },
+        .{ .hd = 512, .nh = 8, .nkv = 1, .pfx = 0, .old_kv = 20, .s = 64, .k_eq_v = true },
+        // Short single-segment Q8_GS32 (Metal 3.1 exact FP32 path).
         .{ .hd = 256, .nh = 8, .nkv = 2, .pfx = 0, .old_kv = 21, .s = 17, .k_eq_v = false },
-        .{ .hd = 512, .nh = 8, .nkv = 1, .pfx = 0, .old_kv = 20, .s = 21, .k_eq_v = true },
         // 2-segment prefix-stitched Q8_GS32 (exercises Metal 3.1 2-segment fallback).
         .{ .hd = 128, .nh = 8, .nkv = 2, .pfx = 19, .old_kv = 25, .s = 13, .k_eq_v = false },
         .{ .hd = 256, .nh = 8, .nkv = 2, .pfx = 17, .old_kv = 21, .s = 11, .k_eq_v = false },
@@ -1037,6 +1040,12 @@ test "PrefillAttn low-GQA multi-q-block (Gemma4 HD=256 gqa=2) and HD=512 k_eq_v 
 
     // Gemma 4 sliding: HD=256, GQA=2, non-multiple S=37 -> q_blocks_per_tg=4 (with tail rows masked)
     try runCaseAndCheck(std.testing.allocator, &rt, &attn, 37, 19, 0, 8, 4, 256, 32, false, false, 808);
+    // MPP FlashAttention threshold coverage: S >= 64 non-multiple (73) across hd=128/256/512
+    // and warm long-context tail (S=19, old_kv=256 -> total_kv=275 >= 256).
+    try runCaseAndCheck(std.testing.allocator, &rt, &attn, 73, 0, 0, 8, 2, 128, 0, false, false, 901);
+    try runCaseAndCheck(std.testing.allocator, &rt, &attn, 73, 0, 0, 8, 2, 256, 0, true, true, 902);
+    try runCaseAndCheck(std.testing.allocator, &rt, &attn, 64, 16, 0, 8, 1, 512, 0, false, false, 903);
+    try runCaseAndCheck(std.testing.allocator, &rt, &attn, 19, 256, 0, 8, 2, 256, 0, true, false, 904);
     // Gemma 4 global HD=512 with k_eq_v (k_slab == v_slab)
     const S: u32 = 21;
     const old_kv: u32 = 17;
