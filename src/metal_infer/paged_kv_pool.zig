@@ -2219,20 +2219,17 @@ pub const PagedKvStore = struct {
             (if (go.out_is_f16) psos.p_prefill_mpp_f16_gate else psos.p_prefill_mpp_bf16_gate)
         else
             psos.p_prefill_mpp_bf16;
-        const use_mpp = (mpp_pso != null);
+        const use_mpp = (mpp_pso != null and S >= 16);
         const is_split_d = (self.geom.head_dim == 512);
         const s_blocks8: u32 = (S + 7) / 8;
-        const s_blocks16: u32 = (S + 15) / 16;
+        const mpp_bq: u32 = if (self.geom.head_dim == 128) 16 else 32;
+        const mpp_s_blocks: u32 = (S + mpp_bq - 1) / mpp_bq;
         const heads_per_tg_le256: u32 = @min(gqa, 8);
-        const mpp_q_cap: u32 = switch (self.geom.head_dim) {
-            128 => 8,
-            256 => 4,
-            else => 2,
-        };
+        const mpp_q_cap: u32 = if (self.geom.head_dim == 128) 8 else 1;
         const mpp_head_groups: u32 = (gqa + mpp_q_cap - 1) / mpp_q_cap;
         const mpp_heads_per_tg: u32 = (gqa + mpp_head_groups - 1) / mpp_head_groups;
         const q_blocks_per_tg: u32 = if (use_mpp)
-            (if (mpp_heads_per_tg < mpp_q_cap and s_blocks16 > 1) @min(mpp_q_cap / mpp_heads_per_tg, s_blocks16) else 1)
+            (if (mpp_heads_per_tg < mpp_q_cap and mpp_s_blocks > 1) @min(mpp_q_cap / mpp_heads_per_tg, mpp_s_blocks) else 1)
         else if (!is_split_d and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
             @min(8 / heads_per_tg_le256, s_blocks8)
         else
@@ -2267,9 +2264,9 @@ pub const PagedKvStore = struct {
             .q_blocks_per_tg = q_blocks_per_tg,
             .scale_log2 = attn_scale * LOG2E,
         };
-        const d_splits: u32 = @as(u32, self.geom.head_dim) / 128;
+        const d_splits: u32 = if (self.geom.head_dim == 128) 1 else (@as(u32, self.geom.head_dim) / 64);
         const grid: [3]u32 = if (use_mpp)
-            .{ self.geom.n_kv_heads * mpp_head_groups, (s_blocks16 + q_blocks_per_tg - 1) / q_blocks_per_tg, 1 }
+            .{ self.geom.n_kv_heads * mpp_head_groups, (mpp_s_blocks + q_blocks_per_tg - 1) / q_blocks_per_tg, 1 }
         else if (is_split_d)
             .{ self.geom.n_kv_heads * ((gqa + 3) / 4), s_blocks8, 1 }
         else

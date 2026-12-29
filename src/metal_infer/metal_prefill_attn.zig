@@ -272,10 +272,9 @@ pub export fn dmlx_prefill_attn_encode(
     }
     const out_idx: usize = if (d.out_is_f16 != 0) 1 else 0;
     const gate_idx: usize = if (d.gate_buf != null) 1 else 0;
-    const is_ring = (d.sliding_window > 0 and d.prefix_len == 0 and total_kv_needed > d.kv_cap);
-    // BF16 MPP reads K/V directly from device slabs (0 KiB K/V staging) for contiguous slabs;
-    // Q8_GS32 MPP handles single-segment, 2-segment prefix, and ring wrap-around via its 16 KiB union.
-    const can_mpp = a.mpp_enabled_hd[hd_idx] and (kv_q8_idx != 0 or (d.prefix_len == 0 and !is_ring));
+    // V3 MPP stages both BF16 and Q8_GS32 through kv_tg, so it supports contiguous, 2-segment
+    // prefix, and ring wrap-around slabs uniformly; keep S < 16 on BQ=8 Metal 3.1.
+    const can_mpp = a.mpp_enabled_hd[hd_idx] and d.S >= 16;
     const mpp_pso = if (can_mpp) a.getMppPso(kv_q8_idx, hd_idx, out_idx, gate_idx) else null;
     const use_mpp = (mpp_pso != null);
     const pso = if (use_mpp) mpp_pso.? else (a.getPso(kv_q8_idx, hd_idx, out_idx, gate_idx) orelse return -1);
@@ -299,19 +298,15 @@ pub export fn dmlx_prefill_attn_encode(
 
     const eff_scale: f32 = if (d.attn_scale > 0.0) d.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(d.head_dim))));
     const s_blocks8: u32 = (d.S + 7) / 8;
-    const s_blocks16: u32 = (d.S + 15) / 16;
+    const mpp_bq: u32 = if (hd_idx == 0) 16 else 32;
+    const mpp_s_blocks: u32 = (d.S + mpp_bq - 1) / mpp_bq;
     const heads_per_tg_le256: u32 = @min(gqa_ratio, 8);
-    const mpp_q_cap: u32 = switch (hd_idx) {
-        0 => 8,
-        1 => 4,
-        else => 2,
-    };
+    const mpp_q_cap: u32 = if (hd_idx == 0) 8 else 1;
     const mpp_head_groups: u32 = (gqa_ratio + mpp_q_cap - 1) / mpp_q_cap;
     const mpp_heads_per_tg: u32 = (gqa_ratio + mpp_head_groups - 1) / mpp_head_groups;
-    // Pack multiple Q blocks per TG for low-GQA layers (e.g. Gemma 4 sliding gqa=2)
-    // so each TG fills its simdgroup slots and reuses K/V loads across queries.
+    // Pack multiple Q blocks per TG for low-GQA layers (e.g. Gemma 4 sliding gqa=2).
     const q_blocks_per_tg: u32 = if (use_mpp)
-        (if (mpp_heads_per_tg < mpp_q_cap and s_blocks16 > 1) @min(mpp_q_cap / mpp_heads_per_tg, s_blocks16) else 1)
+        (if (mpp_heads_per_tg < mpp_q_cap and mpp_s_blocks > 1) @min(mpp_q_cap / mpp_heads_per_tg, mpp_s_blocks) else 1)
     else if (hd_idx != 2 and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
         @min(8 / heads_per_tg_le256, s_blocks8)
     else
@@ -355,8 +350,8 @@ pub export fn dmlx_prefill_attn_encode(
     disp.setBuf(12, pvm, pvm_off);
 
     if (use_mpp) {
-        const d_splits: u32 = d.head_dim / 128;
-        const y_blocks = (s_blocks16 + q_blocks_per_tg - 1) / q_blocks_per_tg;
+        const d_splits: u32 = if (hd_idx == 0) 1 else (d.head_dim / 64);
+        const y_blocks = (mpp_s_blocks + q_blocks_per_tg - 1) / q_blocks_per_tg;
         disp.grid = .{ d.n_kv_heads * mpp_head_groups, y_blocks, 1 };
         disp.tg = .{ mpp_heads_per_tg * q_blocks_per_tg * d_splits * 32, 1, 1 };
     } else if (hd_idx == 2) {
@@ -1127,10 +1122,11 @@ test "AttnBench64K: PrefillAttn 8K/32K/64K GPU throughput (Gemma4 HD=512 + Muse 
         hd: u32,
         full_layers: u32,
         kv_q8: bool,
+        k_eq_v: bool = false,
     };
     const specs = [_]BenchSpec{
-        .{ .name = "Gemma4-31B-Q8", .nh = 32, .nkv = 4, .hd = 512, .full_layers = 10, .kv_q8 = true },
-        .{ .name = "Gemma4-31B-BF16", .nh = 32, .nkv = 4, .hd = 512, .full_layers = 10, .kv_q8 = false },
+        .{ .name = "Gemma4-31B-Q8", .nh = 32, .nkv = 4, .hd = 512, .full_layers = 10, .kv_q8 = true, .k_eq_v = true },
+        .{ .name = "Gemma4-31B-BF16", .nh = 32, .nkv = 4, .hd = 512, .full_layers = 10, .kv_q8 = false, .k_eq_v = true },
         .{ .name = "Muse-30B-Q8", .nh = 32, .nkv = 2, .hd = 128, .full_layers = 13, .kv_q8 = true },
         .{ .name = "Muse-30B-BF16", .nh = 32, .nkv = 2, .hd = 128, .full_layers = 13, .kv_q8 = false },
     };
@@ -1179,7 +1175,7 @@ test "AttnBench64K: PrefillAttn 8K/32K/64K GPU throughput (Gemma4 HD=512 + Muse 
             var desc = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
             desc.q_buf = bq.raw.mtl_buf;
             desc.k_slab = bk.raw.mtl_buf;
-            desc.v_slab = bv.raw.mtl_buf;
+            desc.v_slab = if (sp.k_eq_v) bk.raw.mtl_buf else bv.raw.mtl_buf;
             desc.out_buf = bo.raw.mtl_buf;
             desc.S = S;
             desc.old_kv_len = old_kv;
@@ -1190,7 +1186,7 @@ test "AttnBench64K: PrefillAttn 8K/32K/64K GPU throughput (Gemma4 HD=512 + Muse 
             if (sp.kv_q8) {
                 desc.kv_is_q8 = 1;
                 desc.k_meta = bkm.raw.mtl_buf;
-                desc.v_meta = bvm.raw.mtl_buf;
+                desc.v_meta = if (sp.k_eq_v) bkm.raw.mtl_buf else bvm.raw.mtl_buf;
             }
             // Warmup + 3 timed iterations (take median).
             try attn.run(&desc);

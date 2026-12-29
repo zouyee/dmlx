@@ -35,7 +35,7 @@ DeepSeek V4 native path and its memory constraints.
 
 - Architecture boundary: pure-Zig orchestration (`0` `.c` files, exact 4 thin
   Objective-C Apple-framework leaf shims: `metal_shim.m`, `ane_shim.m`,
-  `imageio_decode.m`, `macos_tts.m`) + 20 standalone pure-ASCII `.metal`
+  `imageio_decode.m`, `macos_tts.m`) + 21 standalone pure-ASCII `.metal`
   shaders under `src/metal_infer/shaders/` (+ `src/models/moe_kernel.metal`).
 - Build: `zig build -Doptimize=ReleaseFast` (Zig 0.16+, pure native Metal + ANE, zero external ML runtime). Binary: `zig-out/bin/dmlx`.
 - Test: `make test` (runs `zig build check-invariants`, `zig build check-shaders`,
