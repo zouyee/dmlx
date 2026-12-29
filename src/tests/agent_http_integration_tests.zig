@@ -48,6 +48,10 @@ fn buildByteTokenizerJson(allocator: std.mem.Allocator) ![]u8 {
 fn noopDeinit(_: *anyopaque, _: std.mem.Allocator) void {}
 
 const LoopbackHarness = struct {
+    // Use thread-safe leak-checking DebugAllocator without MachO stack unwinding:
+    // shallow spawned `std.Thread` stacks unwind into macOS 27 libsystem_pthread.dylib
+    // where Zig 0.16's MachO compact unwinder panics while holding SelfInfo's mutex.
+    gpa: std.heap.DebugAllocator(.{ .stack_trace_frames = 0, .thread_safe = true }),
     allocator: std.mem.Allocator,
     io: std.Io,
     state: server.ServerState,
@@ -60,9 +64,13 @@ const LoopbackHarness = struct {
     worker_thread: ?std.Thread,
     dummy_model: u8,
 
-    fn init(allocator: std.mem.Allocator, io: std.Io, replies: []const ScriptedReply) !*LoopbackHarness {
-        const self = try allocator.create(LoopbackHarness);
-        errdefer allocator.destroy(self);
+    fn init(outer_allocator: std.mem.Allocator, io: std.Io, replies: []const ScriptedReply) !*LoopbackHarness {
+        const self = try outer_allocator.create(LoopbackHarness);
+        errdefer outer_allocator.destroy(self);
+
+        self.gpa = .init;
+        errdefer _ = self.gpa.deinit();
+        const allocator = self.gpa.allocator();
 
         const tok_json = try buildByteTokenizerJson(allocator);
         defer allocator.free(tok_json);
@@ -85,65 +93,63 @@ const LoopbackHarness = struct {
             l.deinit(io);
         }
 
-        self.* = .{
+        self.allocator = allocator;
+        self.io = io;
+        self.dummy_model = 0;
+        self.state = .{
             .allocator = allocator,
             .io = io,
-            .dummy_model = 0,
-            .state = .{
-                .allocator = allocator,
-                .io = io,
-                .vtable = .{
-                    .deinit = noopDeinit,
-                    .config = .{
-                        .num_layers = 40,
-                        .num_kv_heads = 2,
-                        .head_dim = 256,
-                        .vocab_size = 261,
-                        .hidden_size = 2048,
-                        .max_position_embeddings = 262_144,
-                    },
-                    .ptr = undefined,
+            .vtable = .{
+                .deinit = noopDeinit,
+                .config = .{
+                    .num_layers = 40,
+                    .num_kv_heads = 2,
+                    .head_dim = 256,
+                    .vocab_size = 261,
+                    .hidden_size = 2048,
+                    .max_position_embeddings = 262_144,
                 },
-                .tokenizer_strategy = undefined,
-                .tokenizer_backend = tok_backend,
-                .chat_template = root.tokenizer.ChatTemplate.initQwen4(allocator),
-                .model_name = model_name,
-                .speculative_mtp = null,
-                .speculative_active = false,
-                .spec_max_batch = null,
-                .running = true,
-                .stop_tokens = stop_tokens,
-                .start_time_unix = 1_798_500_000,
-                .max_model_len = 262_144,
-                .response_store = server.response_store.ResponseStore.init(allocator),
-                .request_queue = engine.RequestQueue.init(),
-                .embed_queue = engine.EmbedQueue.init(),
-                .engine_loop = null,
-                .engine_running = std.atomic.Value(bool).init(true),
-                .active_requests = std.atomic.Value(u32).init(0),
-                .next_request_id = std.atomic.Value(u64).init(1),
-                .system_pressure = std.atomic.Value(u8).init(0),
+                .ptr = undefined,
             },
-            .config = .{
-                .model_path = "/models/Qwen4-35B-A3B-4bit",
-                .host = "127.0.0.1",
-                .port = 0,
-                .system_mem_guard_pct = 0.0,
-            },
-            .listener = listener,
-            .replies = replies,
-            .reply_idx = std.atomic.Value(usize).init(0),
-            .captured = .empty,
-            .stop = std.atomic.Value(bool).init(false),
-            .worker_thread = null,
+            .tokenizer_strategy = undefined,
+            .tokenizer_backend = tok_backend,
+            .chat_template = root.tokenizer.ChatTemplate.initQwen4(allocator),
+            .model_name = model_name,
+            .speculative_mtp = null,
+            .speculative_active = false,
+            .spec_max_batch = null,
+            .running = true,
+            .stop_tokens = stop_tokens,
+            .start_time_unix = 1_798_500_000,
+            .max_model_len = 262_144,
+            .response_store = server.response_store.ResponseStore.init(allocator),
+            .request_queue = engine.RequestQueue.init(),
+            .embed_queue = engine.EmbedQueue.init(),
+            .engine_loop = null,
+            .engine_running = std.atomic.Value(bool).init(true),
+            .active_requests = std.atomic.Value(u32).init(0),
+            .next_request_id = std.atomic.Value(u64).init(1),
+            .system_pressure = std.atomic.Value(u8).init(0),
         };
+        self.config = .{
+            .model_path = "/models/Qwen4-35B-A3B-4bit",
+            .host = "127.0.0.1",
+            .port = 0,
+            .system_mem_guard_pct = 0.0,
+        };
+        self.listener = listener;
+        self.replies = replies;
+        self.reply_idx = std.atomic.Value(usize).init(0);
+        self.captured = .empty;
+        self.stop = std.atomic.Value(bool).init(false);
+        self.worker_thread = null;
         self.state.vtable.ptr = &self.dummy_model;
         self.state.tokenizer_strategy = self.state.tokenizer_backend.asStrategy();
         self.worker_thread = try std.Thread.spawn(.{}, workerMain, .{self});
         return self;
     }
 
-    fn deinit(self: *LoopbackHarness) void {
+    fn deinit(self: *LoopbackHarness, outer_allocator: std.mem.Allocator) void {
         self.stop.store(true, .release);
         self.state.request_queue.wake();
         if (self.worker_thread) |t| t.join();
@@ -151,7 +157,9 @@ const LoopbackHarness = struct {
         for (self.captured.items) |cap| self.allocator.free(cap.prompt_text);
         self.captured.deinit(self.allocator);
         self.state.deinit();
-        self.allocator.destroy(self);
+        const leak_status = self.gpa.deinit();
+        std.debug.assert(leak_status == .ok);
+        outer_allocator.destroy(self);
     }
 
     fn workerMain(self: *LoopbackHarness) void {
@@ -288,7 +296,7 @@ test "pi HTTP loopback: streaming tool_call turn, empty_think override, cached_t
         },
     };
     var h = try LoopbackHarness.init(allocator, std.testing.io, &replies);
-    defer h.deinit();
+    defer h.deinit(allocator);
 
     const turn1_req =
         \\{
@@ -317,7 +325,7 @@ test "pi HTTP loopback: streaming tool_call turn, empty_think override, cached_t
     ;
 
     const r1 = try h.sendHttp("POST", "/v1/chat/completions", turn1_req);
-    defer r1.deinit(allocator);
+    defer r1.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), r1.status);
     try std.testing.expect(std.mem.indexOf(u8, r1.headers, "text/event-stream") != null);
     try std.testing.expect(std.mem.indexOf(u8, r1.body, "<tool_call>") == null);
@@ -354,7 +362,7 @@ test "pi HTTP loopback: streaming tool_call turn, empty_think override, cached_t
         \\}
     ;
     const r2 = try h.sendHttp("POST", "/v1/chat/completions", turn2_req);
-    defer r2.deinit(allocator);
+    defer r2.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), r2.status);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, r2.body, .{});
     defer parsed.deinit();
@@ -386,7 +394,7 @@ test "codex HTTP loopback: /v1/responses streaming tool call, think stripping, R
         },
     };
     var h = try LoopbackHarness.init(allocator, std.testing.io, &replies);
-    defer h.deinit();
+    defer h.deinit(allocator);
 
     const codex_turn1 =
         \\{
@@ -414,7 +422,7 @@ test "codex HTTP loopback: /v1/responses streaming tool call, think stripping, R
     ;
 
     const r1 = try h.sendHttp("POST", "/v1/responses", codex_turn1);
-    defer r1.deinit(allocator);
+    defer r1.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), r1.status);
     try std.testing.expect(std.mem.indexOf(u8, r1.headers, "text/event-stream") != null);
     try std.testing.expect(std.mem.indexOf(u8, r1.body, "event: response.created\n") != null);
@@ -444,16 +452,16 @@ test "codex HTTP loopback: /v1/responses streaming tool call, think stripping, R
     const get_path = try std.fmt.allocPrint(allocator, "/v1/responses/{s}", .{resp_id});
     defer allocator.free(get_path);
     const rg = try h.sendHttp("GET", get_path, null);
-    defer rg.deinit(allocator);
+    defer rg.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), rg.status);
     try std.testing.expect(std.mem.indexOf(u8, rg.body, resp_id) != null);
     try std.testing.expect(std.mem.indexOf(u8, rg.body, "\"name\":\"exec_command\"") != null);
 
     const rd = try h.sendHttp("DELETE", get_path, null);
-    defer rd.deinit(allocator);
+    defer rd.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), rd.status);
     const rg2 = try h.sendHttp("GET", get_path, null);
-    defer rg2.deinit(allocator);
+    defer rg2.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 404), rg2.status);
 
     // Multi-turn continuation passing function_call + function_call_output back to /v1/responses.
@@ -472,7 +480,7 @@ test "codex HTTP loopback: /v1/responses streaming tool call, think stripping, R
     defer allocator.free(codex_turn2);
 
     const r2 = try h.sendHttp("POST", "/v1/responses", codex_turn2);
-    defer r2.deinit(allocator);
+    defer r2.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), r2.status);
     const p2 = try std.json.parseFromSlice(std.json.Value, allocator, r2.body, .{});
     defer p2.deinit();
@@ -486,28 +494,28 @@ test "codex HTTP loopback: /v1/responses streaming tool call, think stripping, R
 test "agent HTTP loopback: health, models max_model_len, metrics, and invalid request 400 boundaries" {
     const allocator = std.testing.allocator;
     var h = try LoopbackHarness.init(allocator, std.testing.io, &.{});
-    defer h.deinit();
+    defer h.deinit(allocator);
 
     const rh = try h.sendHttp("GET", "/health", null);
-    defer rh.deinit(allocator);
+    defer rh.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), rh.status);
     try std.testing.expect(std.mem.indexOf(u8, rh.body, "Qwen4MoeForConditionalGeneration") != null);
 
     const rm = try h.sendHttp("GET", "/v1/models", null);
-    defer rm.deinit(allocator);
+    defer rm.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), rm.status);
     try std.testing.expect(std.mem.indexOf(u8, rm.body, "\"max_model_len\":262144") != null);
 
     const bad_chat = try h.sendHttp("POST", "/v1/chat/completions", "{\"model\":\"qwen4\",\"temperature\":-1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
-    defer bad_chat.deinit(allocator);
+    defer bad_chat.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 400), bad_chat.status);
 
     const bad_resp = try h.sendHttp("POST", "/v1/responses", "{\"model\":\"qwen4\",\"top_p\":0,\"input\":\"hi\"}");
-    defer bad_resp.deinit(allocator);
+    defer bad_resp.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 400), bad_resp.status);
 
     const rmet = try h.sendHttp("GET", "/metrics", null);
-    defer rmet.deinit(allocator);
+    defer rmet.deinit(h.allocator);
     try std.testing.expectEqual(@as(u16, 200), rmet.status);
     try std.testing.expect(std.mem.indexOf(u8, rmet.body, "dmlx_requests_total") != null);
 }
