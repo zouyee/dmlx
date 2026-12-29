@@ -41,9 +41,9 @@ if printf '%s\n' "$STAGED" | grep -qE '\.metal$|^scripts/check_shaders\.sh$'; th
     bash scripts/check_shaders.sh
 fi
 
-# 4. Python benchmark/triage unit tests whenever those scripts change.
-if printf '%s\n' "$STAGED" | grep -qE '^scripts/(nax_ab_bench|triage_benchmark|test_triage_benchmark)\.py$'; then
-    python3 -m unittest scripts/test_triage_benchmark.py
+# 4. Python benchmark/triage/agent-gate unit tests whenever those scripts change.
+if printf '%s\n' "$STAGED" | grep -qE '^scripts/(nax_ab_bench|triage_benchmark|test_triage_benchmark|run_agent_e2e|test_run_agent_e2e)\.py$'; then
+    python3 -m unittest scripts/test_triage_benchmark.py scripts/test_run_agent_e2e.py
 fi
 
 echo "[pre-commit] OK"

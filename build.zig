@@ -213,8 +213,8 @@ pub fn build(b: *std.Build) void {
     const native_test_step = b.step("test-native-only", "Alias for test-core");
     native_test_step.dependOn(&run_native_tests.step);
 
-    const test_scripts_cmd = b.addSystemCommand(&.{ "python3", "-m", "unittest", "scripts/test_triage_benchmark.py" });
-    const test_scripts_step = b.step("test-scripts", "Run Python benchmark and triage self-tests");
+    const test_scripts_cmd = b.addSystemCommand(&.{ "python3", "-m", "unittest", "scripts/test_triage_benchmark.py", "scripts/test_run_agent_e2e.py" });
+    const test_scripts_step = b.step("test-scripts", "Run Python benchmark, triage, and agent-E2E self-tests");
     test_scripts_step.dependOn(&test_scripts_cmd.step);
 
     const check_invariants_cmd = b.addSystemCommand(&.{ "bash", "scripts/check_invariants.sh" });

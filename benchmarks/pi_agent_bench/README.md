@@ -19,13 +19,28 @@ Unlike synthetic single-turn `tok/s` benchmarks, this suite measures real multi-
 
 ## Quick Start
 
-1. Start `dmlx serve` (example with Qwen4-35B-A3B + DFlash2 + ANE):
+### Automated one-command gate (recommended)
+
+Starts an isolated `dmlx serve` on an ephemeral free port with `DMLX_CHAT_EMPTY_THINK=1`, runs both `pi` and `codex`, asserts 100% pass rate, zero `unsupported call:` errors, and minimum speculative acceptance rate from `/metrics`, then shuts down cleanly:
+
+```bash
+# Full 4-task pi + codex integration gate (default: Qwen4-35B-A3B-4bit)
+make test-agents
+
+# Fast 1-task smoke gate (bugfix_lru_cache across pi + codex)
+make test-agents-fast
+
+# Custom model or flags
+python3 scripts/run_agent_e2e.py --model Qwen4-35B-A3B-4bit --harnesses pi,codex --require-all-harnesses
+```
+
+### Manual server + benchmark
+
+1. Start `dmlx serve` (example with Qwen4-35B-A3B + DFlash2):
    ```bash
-   DMLX_QWEN4_DFLASH2_DIR=~/models/Qwen4-35B-A3B-Dflash2 \
    DMLX_CHAT_EMPTY_THINK=1 \
    dmlx serve \
      --model ~/models/Qwen4-35B-A3B-4bit \
-     --mlx \
      --speculative-mtp 7 \
      --port 8080
    ```

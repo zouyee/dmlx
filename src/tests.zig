@@ -94,6 +94,7 @@ pub const dsv4_dspark_tests = @import("models/deepseek_v4/dspark.zig");
 pub const dsv4_runner_tests = @import("models/deepseek_v4/runner.zig");
 pub const c_abi_leaves_tests = @import("metal_infer/c_abi_leaves.zig");
 pub const p0_invariants_tests = @import("tests/p0_invariants_tests.zig");
+pub const agent_http_integration_tests = @import("tests/agent_http_integration_tests.zig");
 
 test {
     _ = host_tensor_tests;
@@ -203,4 +204,5 @@ test {
     _ = @import("metal_infer/metal_gqa_decode.zig");
     _ = @import("metal_infer/qwen4_ane.zig");
     _ = p0_invariants_tests;
+    _ = agent_http_integration_tests;
 }

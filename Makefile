@@ -5,6 +5,8 @@
 #   make check-invariants — Run static invariants & Metal shader checks
 #   make test             — Run static checks, Zig unit tests, and Python script tests
 #   make test-real-models — Run opt-in local checkpoint multimodal/audio smoke tests
+#   make test-agents      — Run full pi + codex E2E integration gate against local model
+#   make test-agents-fast — Run 1-task pi + codex E2E smoke gate (bugfix_lru_cache)
 #   make install-hooks    — Configure git core.hooksPath to versioned .githooks/
 #   make verify           — Run DeepSeek V4 & Metal kernel verification suite
 #   make benchmark        — Run full benchmark (build + unit test + perf + e2e + report)
@@ -15,15 +17,17 @@
 #   MAX_TTFT_MS       — TTFT threshold for benchmark (default: 500)
 #   MAX_ITL_MS        — ITL threshold for benchmark (default: 150)
 
-.PHONY: all build check-invariants test test-real-models install-hooks clean bundle verify release-smoke e2e benchmark check
+.PHONY: all build check-invariants test test-real-models test-agents test-agents-fast install-hooks clean bundle verify release-smoke e2e benchmark check
 
 # Default target
 all: build
 
 # Paths
-PROJECT_DIR := $(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
-MODEL_PATH  ?= $(HOME)/models/DeepSeek-V4-Flash-4bit
-CLI         := $(PROJECT_DIR)/zig-out/bin/dmlx
+PROJECT_DIR     := $(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
+MODEL_PATH      ?= $(HOME)/models/DeepSeek-V4-Flash-4bit
+AGENT_MODEL     ?= Qwen4-35B-A3B-4bit
+AGENT_HARNESSES ?= pi,codex
+CLI             := $(PROJECT_DIR)/zig-out/bin/dmlx
 
 # Build options
 ZIG_BUILD_OPTS := -Doptimize=ReleaseFast
@@ -58,6 +62,17 @@ test-real-models:
 	cd "$(PROJECT_DIR)" && DMLX_REAL_MODEL_TESTS=1 zig build test-lib \
 		-Dtest-filter=TalkerNativeRunner,AudioTowerNative,Code2WavNativeRunner,QwenVitNative,Inkling2VitNative
 	@echo "✅ Real-model smoke tests passed"
+
+test-agents: build
+	@echo "🤖 Running full pi + codex E2E integration gate ($(AGENT_MODEL))..."
+	python3 "$(PROJECT_DIR)/scripts/run_agent_e2e.py" \
+		--bin "$(CLI)" --model "$(AGENT_MODEL)" --harnesses "$(AGENT_HARNESSES)"
+
+test-agents-fast: build
+	@echo "🤖 Running fast 1-task pi + codex E2E smoke gate ($(AGENT_MODEL))..."
+	python3 "$(PROJECT_DIR)/scripts/run_agent_e2e.py" \
+		--bin "$(CLI)" --model "$(AGENT_MODEL)" --harnesses "$(AGENT_HARNESSES)" \
+		--tasks bugfix_lru_cache
 
 install-hooks:
 	cd "$(PROJECT_DIR)" && chmod +x .githooks/pre-commit .githooks/pre-push && git config core.hooksPath .githooks
