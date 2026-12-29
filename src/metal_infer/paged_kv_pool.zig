@@ -161,6 +161,7 @@ pub const DmlxKvPagedSdpaParams = extern struct {
     is_sparse: u32,
     is_tree: u32,
     attn_scale: f32,
+    n_splits: u32 = 8,
 };
 
 pub const DmlxKvPagedPrefillMmaParams = extern struct {
@@ -1906,7 +1907,7 @@ pub const PagedKvStore = struct {
             );
             mtl.dmlx_mtl_enc_end(enc);
         }
-        try encodeSerialStage(cb, psos.p_sdpa_merge, .{ scratch.b_part_o, scratch.b_part_ml, out_bf16, n_heads, S }, .{ n_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
+        try encodeSerialStage(cb, psos.p_sdpa_merge, .{ scratch.b_part_o, scratch.b_part_ml, out_bf16, n_heads, S, @as(u32, 8) }, .{ n_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
     }
 
     /// Reusable per-engine staging + tiled Split-K SDPA scratch for single-copy `PagedKvStore`.
@@ -2310,6 +2311,11 @@ pub const PagedKvStore = struct {
         const dummy = ly.b_slot_table;
         ly.bindChunkResources(enc, false);
         const ce = vc.CmdEncoder.init(enc, ec);
+        const max_splits_cap: u32 = @min(@as(u32, 32), (PagedKvScratch.SDPA_TILE_S * 8) / @max(sub_s, 1));
+        const n_splits: u32 = if (iter_blks >= 32)
+            @max(@as(u32, 8), @min(max_splits_cap, (iter_blks + 7) / 8))
+        else
+            @min(@as(u32, 8), max_splits_cap);
         const sdp = DmlxKvPagedSdpaParams{
             .S = sub_s,
             .n_heads = n_heads,
@@ -2324,18 +2330,19 @@ pub const PagedKvStore = struct {
             .is_sparse = if (use_sparse) 1 else 0,
             .is_tree = is_tree_mode,
             .attn_scale = attn_scale,
+            .n_splits = n_splits,
         };
         const gqa = n_heads / self.geom.n_kv_heads;
         const grp_y: u32 = if (gqa >= 1 and gqa <= 16 and (n_heads % gqa) == 0) gqa else 1;
         ce.runTgB(
             psos.p_sdpa_split,
             .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
-            .{ n_heads / grp_y, sub_s, 8 },
+            .{ n_heads / grp_y, sub_s, n_splits },
             .{ 32, grp_y, 1 },
         );
         if (gated_out) |go| {
             const g_off = go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16);
-            const mprm = [5]u32{ n_heads, sub_s, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset };
+            const mprm = [6]u32{ n_heads, sub_s, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset, n_splits };
             ce.runTgB(
                 psos.p_sdpa_merge_gated_f16,
                 .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), vc.bo(go.gate_buf, g_off), mprm },
@@ -2345,7 +2352,7 @@ pub const PagedKvStore = struct {
         } else {
             ce.runTgB(
                 psos.p_sdpa_merge,
-                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, sub_s },
+                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, sub_s, n_splits },
                 .{ n_heads, sub_s, 1 },
                 .{ psos.tgWidth(), 1, 1 },
             );
@@ -2947,12 +2954,14 @@ test "PagedKvStore GPU seal, Hadamard DC-Box exact upper bound, Super-Box, paged
 
         const nh_u: u32 = N_HEADS;
         const s_u: u32 = 1;
+        const ns_u: u32 = 8;
         ec.setPso(enc, psos.p_sdpa_merge);
         ec.setBuf(enc, part_o_buf, 0, 0);
         ec.setBuf(enc, part_ml_buf, 0, 1);
         ec.setBuf(enc, out_bf16_buf, 0, 2);
         ec.setBytes(enc, &nh_u, @sizeOf(u32), 3);
         ec.setBytes(enc, &s_u, @sizeOf(u32), 4);
+        ec.setBytes(enc, &ns_u, @sizeOf(u32), 5);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, N_HEADS, 1, 1, psos.tgWidth(), 1, 1);
         mtl.dmlx_mtl_enc_end(enc);
         try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "paged_sdpa"));

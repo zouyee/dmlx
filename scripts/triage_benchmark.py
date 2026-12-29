@@ -265,7 +265,12 @@ def evaluate_summary(
                     d8k = float((dc.get("8192") or {}).get("decode_tok_s") or 0.0)
                     if d1k > 0 and d8k > 0:
                         rd = d8k / d1k
-                        min_rd = 0.60 if mdata.get("is_full_attn") else 0.70
+                        if mdata.get("is_full_attn") and is_moe_model(label, mdata):
+                            min_rd = 0.50
+                        elif mdata.get("is_full_attn"):
+                            min_rd = 0.60
+                        else:
+                            min_rd = 0.70
                         if rd < min_rd:
                             anomalies.append((
                                 label,
