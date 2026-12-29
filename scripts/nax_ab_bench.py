@@ -160,8 +160,10 @@ def http_stream_decode(url: str, payload: dict, timeout_s: float = 300.0) -> dic
     gen_s = max(0.0, t_end - (first_tok_t or t_end))
     comp_toks = int(usage.get("completion_tokens") or chunks)
     decode_tok_s = round(max(comp_toks - 1, 1) / gen_s, 1) if gen_s > 0 and comp_toks > 1 else 0.0
+    api_ct = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     return {
         "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "api_cached_tokens": api_ct,
         "completion_tokens": comp_toks,
         "ttft_s": round(ttft_s, 4),
         "gen_s": round(gen_s, 4),
@@ -242,6 +244,7 @@ def clean_env(extra_env: dict[str, str]) -> dict[str, str]:
     for k in (
         "DMLX_ANE",
         "DMLX_METAL_MPP",
+        "DMLX_METAL_ATTN_MPP",
         "DMLX_DISABLE_MPP",
         "DMLX_ANE_GPU_INTER",
         "DMLX_PREFILL_CHUNK",
@@ -346,37 +349,61 @@ def run_ab_for_model(
                 (out_dir / f"parity_{label}_{mode_name}.txt").write_text(parity_text, encoding="utf-8")
 
                 pf_rows = []
+                decode_curve: dict[str, dict] = {}
                 peak_rss_mb = sample_rss_mb(proc.pid)
                 cur_targets = mode_prefill_targets(mode_name, prefill_targets, profile)
                 for tgt in cur_targets:
                     n_trials = 1 if (profile == "fast" or tgt >= 8192) else 2
-                    req_timeout = max(300.0, float(tgt) / 15.0)
+                    fuse_decode = (mode_name == "auto_default" and tgt >= 8192)
+                    req_timeout = max(300.0, float(tgt) / 15.0 + (120.0 if fuse_decode else 0.0))
                     trials = []
                     for tr in range(n_trials):
                         salt = f"ab_{label}_{mode_name}_{tgt}_t{tr}_{int(time.time())}"
                         prompt = make_unique_prompt(tgt, salt)
                         kv_before, l2_before = read_kv_prefix_stats(log_path)
-                        b, dt = http_json(
-                            f"http://127.0.0.1:{port}/v1/chat/completions",
-                            {
-                                "model": model_path.name,
-                                "messages": [
-                                    {"role": "system", "content": f"Cold trial {salt}."},
-                                    {"role": "user", "content": prompt},
-                                ],
-                                "max_tokens": 1,
-                                "temperature": 0.0,
-                                "chat_template_kwargs": {"enable_thinking": False},
-                            },
-                            timeout_s=req_timeout,
-                        )
+                        if fuse_decode:
+                            dec_row = http_stream_decode(
+                                f"http://127.0.0.1:{port}/v1/chat/completions",
+                                {
+                                    "model": model_path.name,
+                                    "messages": [
+                                        {"role": "system", "content": f"Cold trial {salt}."},
+                                        {"role": "user", "content": prompt + "\nList 40 prime numbers separated by spaces."},
+                                    ],
+                                    "max_tokens": 48,
+                                    "temperature": 0.0,
+                                    "chat_template_kwargs": {"enable_thinking": False},
+                                },
+                                timeout_s=req_timeout,
+                            )
+                            dt = dec_row["ttft_s"]
+                            pt = dec_row["prompt_tokens"]
+                            api_ct = dec_row.get("api_cached_tokens", 0)
+                            decode_curve[str(tgt)] = {
+                                k: v for k, v in dec_row.items() if k != "api_cached_tokens"
+                            }
+                        else:
+                            b, dt = http_json(
+                                f"http://127.0.0.1:{port}/v1/chat/completions",
+                                {
+                                    "model": model_path.name,
+                                    "messages": [
+                                        {"role": "system", "content": f"Cold trial {salt}."},
+                                        {"role": "user", "content": prompt},
+                                    ],
+                                    "max_tokens": 1,
+                                    "temperature": 0.0,
+                                    "chat_template_kwargs": {"enable_thinking": False},
+                                },
+                                timeout_s=req_timeout,
+                            )
+                            usage = b.get("usage", {})
+                            pt = usage.get("prompt_tokens", 0)
+                            api_ct = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
                         peak_rss_mb = max(peak_rss_mb, sample_rss_mb(proc.pid))
                         kv_after, l2_after = read_kv_prefix_stats(log_path)
                         kv_reused = max(0, kv_after - kv_before)
                         l2_delta = max(0, l2_after - l2_before)
-                        usage = b.get("usage", {})
-                        pt = usage.get("prompt_tokens", 0)
-                        api_ct = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
                         ct = max(api_ct, kv_reused)
                         delta = max(1, pt - ct)
                         trials.append({
@@ -393,29 +420,30 @@ def run_ab_for_model(
                     pf_rows.append({"target": tgt, "trials": trials, "best": best})
 
                 # On auto_default, verify `--prefix-cache-mb 0 --prefix-cache-entries 0` truly blocks repeat reuse
-                # and sample long-context decode scaling (1K vs requested >=8K targets).
-                decode_curve: dict[str, dict] = {}
+                # and capture the 1K decode baseline whenever >=8K long-context targets were run.
                 if mode_name == "auto_default":
-                    long_dec_targets = [t for t in prefill_targets if t >= 8192]
-                    if long_dec_targets:
-                        for d_tgt in [1024, *long_dec_targets]:
-                            d_salt = f"dec_{label}_{d_tgt}_{int(time.time())}"
-                            d_prompt = make_unique_prompt(d_tgt, d_salt)
-                            decode_curve[str(d_tgt)] = http_stream_decode(
-                                f"http://127.0.0.1:{port}/v1/chat/completions",
-                                {
-                                    "model": model_path.name,
-                                    "messages": [
-                                        {"role": "system", "content": f"Decode scaling {d_salt}."},
-                                        {"role": "user", "content": d_prompt + "\nList 40 prime numbers separated by spaces."},
-                                    ],
-                                    "max_tokens": 48,
-                                    "temperature": 0.0,
-                                    "chat_template_kwargs": {"enable_thinking": False},
-                                },
-                                timeout_s=max(300.0, float(d_tgt) / 15.0 + 120.0),
-                            )
-                            peak_rss_mb = max(peak_rss_mb, sample_rss_mb(proc.pid))
+                    if any(t >= 8192 for t in cur_targets):
+                        d_salt = f"dec_{label}_1024_{int(time.time())}"
+                        d_prompt = make_unique_prompt(1024, d_salt)
+                        dec_1k = http_stream_decode(
+                            f"http://127.0.0.1:{port}/v1/chat/completions",
+                            {
+                                "model": model_path.name,
+                                "messages": [
+                                    {"role": "system", "content": f"Decode scaling {d_salt}."},
+                                    {"role": "user", "content": d_prompt + "\nList 40 prime numbers separated by spaces."},
+                                ],
+                                "max_tokens": 48,
+                                "temperature": 0.0,
+                                "chat_template_kwargs": {"enable_thinking": False},
+                            },
+                            timeout_s=300.0,
+                        )
+                        decode_curve = {
+                            "1024": {k: v for k, v in dec_1k.items() if k != "api_cached_tokens"},
+                            **decode_curve,
+                        }
+                        peak_rss_mb = max(peak_rss_mb, sample_rss_mb(proc.pid))
                     rep_sys = make_unique_prompt(1536, f"disable_check_{label}_{int(time.time())}")
                     kv_before, l2_before = read_kv_prefix_stats(log_path)
                     b_r1, dt_r1 = http_json(

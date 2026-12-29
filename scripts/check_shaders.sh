@@ -91,6 +91,9 @@ spawn_unit "gemma4_verify"          "metal3.2" metal_common.metal metal_kv_kerne
 # Metal 4.0 MPP units
 if [[ "$HAS_METAL4" == "1" ]]; then
     spawn_unit "metal_prefill_gemm_mpp" "metal4.0" metal_prefill_gemm_mpp.metal
+    spawn_unit "metal_prefill_attn_mpp" "metal4.0" metal_prefill_attn_mpp.metal
+    printf '#define DMLX_PAGED_ATTN_MPP 1\n' > "$TMPDIR/paged_mpp_def.metal"
+    spawn_unit "metal_paged_attn_mpp"   "metal4.0" "$TMPDIR/paged_mpp_def.metal" metal_prefill_attn_mpp.metal
 else
     echo "  [SKIP] Metal 4.0 MPP shaders (toolchain lacks -std=metal4.0)"
 fi

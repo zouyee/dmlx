@@ -590,6 +590,22 @@ pub fn metalMppEnabled() bool {
     return metalMppPolicy().enabled;
 }
 
+/// Hardware-aware Metal 4 MPP FlashAttention policy:
+/// - Explicit `DMLX_METAL_ATTN_MPP=0|1` overrides auto (when Metal 4 is supported).
+/// - Global `DMLX_METAL_MPP=0` / `DMLX_DISABLE_MPP=1` disables MPP attention too.
+/// - Auto: enabled for all head_dims on Apple NAX GPUs (`has_nax == true`), and for
+///   `head_dim >= 256` on non-NAX Metal 4 GPUs (eliminating HD=512 register spill for
+///   ~2.0-2.2x speedup and accelerating HD=256 PagedKV, while keeping HD=128 on Metal 3.1
+///   dual-buffer MMA with zero regression).
+pub fn metalAttnMppEnabled(has_metal4: bool, has_nax: bool, head_dim: u32) bool {
+    if (!has_metal4) return false;
+    if (envStr("DMLX_METAL_ATTN_MPP")) |raw| {
+        return !std.mem.eql(u8, raw, "0") and !std.ascii.eqlIgnoreCase(raw, "false") and !std.ascii.eqlIgnoreCase(raw, "off");
+    }
+    if (!metalMppEnabled()) return false;
+    return has_nax or head_dim >= 256;
+}
+
 export fn dmlx_runtime_metal_mpp_enabled() c_int {
     return if (metalMppEnabled()) 1 else 0;
 }
@@ -684,4 +700,17 @@ test "kvQuantPolicy: explicit CLI wins and default is unified q8" {
 
     const def = kvQuantPolicy(null, null);
     try std.testing.expect(def.bits == 8 or def.explicit);
+}
+
+test "metalAttnMppEnabled differentiates NAX vs non-NAX Metal 4 head dims" {
+    try std.testing.expect(!metalAttnMppEnabled(false, true, 512));
+    try std.testing.expect(!metalAttnMppEnabled(false, false, 256));
+    if (envStr("DMLX_METAL_ATTN_MPP") == null and metalMppEnabled()) {
+        try std.testing.expect(metalAttnMppEnabled(true, true, 128));
+        try std.testing.expect(metalAttnMppEnabled(true, true, 256));
+        try std.testing.expect(metalAttnMppEnabled(true, true, 512));
+        try std.testing.expect(!metalAttnMppEnabled(true, false, 128));
+        try std.testing.expect(metalAttnMppEnabled(true, false, 256));
+        try std.testing.expect(metalAttnMppEnabled(true, false, 512));
+    }
 }

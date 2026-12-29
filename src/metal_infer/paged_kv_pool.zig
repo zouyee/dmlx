@@ -17,6 +17,7 @@ const shaders = @import("shaders.zig");
 const kv_mod = @import("metal_kv_cache.zig");
 const nvme_mod = @import("nvme_kv_tier.zig");
 const vc = @import("verify_common.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 const mtl = shim.c_api;
 
@@ -187,6 +188,7 @@ pub const DmlxKvPagedPrefillMmaParams = extern struct {
 pub const PagedKvPipelines = struct {
     head_dim: u16 = 0,
     owned_lib: ?*anyopaque = null,
+    owned_mpp_lib: ?*anyopaque = null,
     p_wht_rows: ?*anyopaque = null,
     p_seal_hq8: ?*anyopaque = null,
     p_build_super: ?*anyopaque = null,
@@ -197,6 +199,9 @@ pub const PagedKvPipelines = struct {
     p_prefill_mma_bf16: ?*anyopaque = null,
     p_prefill_mma_bf16_gate: ?*anyopaque = null,
     p_prefill_mma_f16_gate: ?*anyopaque = null,
+    p_prefill_mpp_bf16: ?*anyopaque = null,
+    p_prefill_mpp_bf16_gate: ?*anyopaque = null,
+    p_prefill_mpp_f16_gate: ?*anyopaque = null,
     p_tail_copy: ?*anyopaque = null,
     p_tail_gather: ?*anyopaque = null,
     p_promote_tail: ?*anyopaque = null,
@@ -299,11 +304,49 @@ pub const PagedKvPipelines = struct {
                 return error.PagedKvPipelineFailed;
             }
         }
+        if (runtime_config.metalAttnMppEnabled(shim.supportsMetal4Dev(dev), shim.supportsNax(dev), head_dim)) {
+            const mpp_def: [*:0]const u8 = switch (head_dim) {
+                128 => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 128",
+                256 => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 256",
+                else => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 512",
+            };
+            if (shim.compileLibraryWithDefines(dev, mpp_def, false, shaders.dmlx_shader_metal_prefill_attn_mpp(), true, 4, 0, tag)) |mpp_lib| {
+                const mpp_names: [3][*:0]const u8 = switch (head_dim) {
+                    128 => .{
+                        "dmlx_kv_paged_prefill_mpp_bf16_128",
+                        "dmlx_kv_paged_prefill_mpp_bf16_gate_128",
+                        "dmlx_kv_paged_prefill_mpp_f16_gate_128",
+                    },
+                    256 => .{
+                        "dmlx_kv_paged_prefill_mpp_bf16_256",
+                        "dmlx_kv_paged_prefill_mpp_bf16_gate_256",
+                        "dmlx_kv_paged_prefill_mpp_f16_gate_256",
+                    },
+                    else => .{
+                        "dmlx_kv_paged_prefill_mpp_bf16_512",
+                        "dmlx_kv_paged_prefill_mpp_bf16_gate_512",
+                        "dmlx_kv_paged_prefill_mpp_f16_gate_512",
+                    },
+                };
+                var mpp_psos: [3]?*anyopaque = .{ null, null, null };
+                mtl.dmlx_mtl_make_psos_batch(dev, mpp_lib, &mpp_names, &mpp_psos, 3, tag);
+                if (mpp_psos[0] != null and mpp_psos[1] != null and mpp_psos[2] != null) {
+                    out.owned_mpp_lib = mpp_lib;
+                    out.p_prefill_mpp_bf16 = mpp_psos[0];
+                    out.p_prefill_mpp_bf16_gate = mpp_psos[1];
+                    out.p_prefill_mpp_f16_gate = mpp_psos[2];
+                } else {
+                    for (&mpp_psos) |*mp| shim.release(mp);
+                    mtl.dmlx_mtl_release(mpp_lib);
+                }
+            }
+        }
         return out;
     }
 
     pub fn deinit(self: *PagedKvPipelines) void {
         vc.releasePrefixedFields(self, "p_");
+        shim.release(&self.owned_mpp_lib);
         shim.release(&self.owned_lib);
     }
 
@@ -2172,14 +2215,31 @@ pub const PagedKvStore = struct {
         const dummy = ly.b_slot_table;
         ly.bindChunkResources(enc, false);
         const gqa = n_heads / self.geom.n_kv_heads;
+        const mpp_pso = if (gated_out) |go|
+            (if (go.out_is_f16) psos.p_prefill_mpp_f16_gate else psos.p_prefill_mpp_bf16_gate)
+        else
+            psos.p_prefill_mpp_bf16;
+        const use_mpp = (mpp_pso != null);
         const is_split_d = (self.geom.head_dim == 512);
         const s_blocks8: u32 = (S + 7) / 8;
+        const s_blocks16: u32 = (S + 15) / 16;
         const heads_per_tg_le256: u32 = @min(gqa, 8);
-        const q_blocks_per_tg: u32 = if (!is_split_d and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
+        const mpp_q_cap: u32 = switch (self.geom.head_dim) {
+            128 => 8,
+            256 => 4,
+            else => 2,
+        };
+        const mpp_head_groups: u32 = (gqa + mpp_q_cap - 1) / mpp_q_cap;
+        const mpp_heads_per_tg: u32 = (gqa + mpp_head_groups - 1) / mpp_head_groups;
+        const q_blocks_per_tg: u32 = if (use_mpp)
+            (if (mpp_heads_per_tg < mpp_q_cap and s_blocks16 > 1) @min(mpp_q_cap / mpp_heads_per_tg, s_blocks16) else 1)
+        else if (!is_split_d and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
             @min(8 / heads_per_tg_le256, s_blocks8)
         else
             1;
-        const pso = if (gated_out) |go|
+        const pso = if (use_mpp)
+            mpp_pso
+        else if (gated_out) |go|
             (if (go.out_is_f16) psos.p_prefill_mma_f16_gate else psos.p_prefill_mma_bf16_gate)
         else
             psos.p_prefill_mma_bf16;
@@ -2207,12 +2267,17 @@ pub const PagedKvStore = struct {
             .q_blocks_per_tg = q_blocks_per_tg,
             .scale_log2 = attn_scale * LOG2E,
         };
-        const grid: [3]u32 = if (is_split_d)
+        const d_splits: u32 = @as(u32, self.geom.head_dim) / 128;
+        const grid: [3]u32 = if (use_mpp)
+            .{ self.geom.n_kv_heads * mpp_head_groups, (s_blocks16 + q_blocks_per_tg - 1) / q_blocks_per_tg, 1 }
+        else if (is_split_d)
             .{ self.geom.n_kv_heads * ((gqa + 3) / 4), s_blocks8, 1 }
         else
             .{ self.geom.n_kv_heads * ((gqa + 7) / 8), (s_blocks8 + q_blocks_per_tg - 1) / q_blocks_per_tg, 1 };
         const split_heads_per_tg: u32 = @min(gqa, 4);
-        const tg: [3]u32 = if (is_split_d)
+        const tg: [3]u32 = if (use_mpp)
+            .{ mpp_heads_per_tg * q_blocks_per_tg * d_splits * 32, 1, 1 }
+        else if (is_split_d)
             .{ split_heads_per_tg * 64, 1, 1 }
         else
             .{ heads_per_tg_le256 * q_blocks_per_tg * 32, 1, 1 };

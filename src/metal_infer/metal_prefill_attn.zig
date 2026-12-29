@@ -10,6 +10,7 @@ const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
 const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 const LOG2E: f32 = 1.4426950408889634;
 
@@ -37,6 +38,9 @@ pub const DmlxPrefillAttnImpl = struct {
     queue: ?*anyopaque = null,
     libs: [3]?*anyopaque = .{ null, null, null },
     pso: [2][3][2][2]?*anyopaque = .{.{.{.{ null, null }} ** 2} ** 3} ** 2,
+    mpp_libs: [3]?*anyopaque = .{ null, null, null },
+    mpp_pso: [2][3][2][2]?*anyopaque = .{.{.{.{ null, null }} ** 2} ** 3} ** 2,
+    mpp_enabled_hd: [3]bool = .{ false, false, false },
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     shared_rt: ?*rt_mod.c_api.DmlxMetalRuntime = null,
     refcount: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
@@ -53,11 +57,13 @@ pub const DmlxPrefillAttnImpl = struct {
                 for (0..2) |oi| {
                     for (0..2) |gi| {
                         shim.release(&self.pso[qi][hi][oi][gi]);
+                        shim.release(&self.mpp_pso[qi][hi][oi][gi]);
                     }
                 }
             }
         }
         for (&self.libs) |*l| shim.release(l);
+        for (&self.mpp_libs) |*l| shim.release(l);
         _ = std.c.pthread_mutex_destroy(&self.mu);
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -78,6 +84,54 @@ pub const DmlxPrefillAttnImpl = struct {
         @atomicStore(?*anyopaque, &self.pso[qi][hi][oi][gi], p, .release);
         return p;
     }
+
+    fn getMppPso(self: *DmlxPrefillAttnImpl, qi: usize, hi: usize, oi: usize, gi: usize) ?*anyopaque {
+        if (!self.mpp_enabled_hd[hi]) return null;
+        if (@atomicLoad(?*anyopaque, &self.mpp_pso[qi][hi][oi][gi], .acquire)) |p| return p;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.mpp_pso[qi][hi][oi][gi]) |p| return p;
+        const dev = self.dev orelse return null;
+        const lib = self.mpp_libs[hi] orelse blk: {
+            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], false, shaders.dmlx_shader_metal_prefill_attn_mpp(), true, 4, 0, "metal_prefill_attn_mpp") orelse return null;
+            self.mpp_libs[hi] = compiled;
+            break :blk compiled;
+        };
+        const p = shim.makePso(dev, lib, k_prefill_attn_mpp_names[qi][hi][oi][gi], "metal_prefill_attn_mpp") orelse return null;
+        @atomicStore(?*anyopaque, &self.mpp_pso[qi][hi][oi][gi], p, .release);
+        return p;
+    }
+};
+
+const k_prefill_attn_mpp_names = [2][3][2][2][*:0]const u8{
+    .{
+        .{
+            .{ "dmlx_prefill_attn_mpp_hd128_bf16", "dmlx_prefill_attn_mpp_hd128_bf16_gate" },
+            .{ "dmlx_prefill_attn_mpp_hd128_f16", "dmlx_prefill_attn_mpp_hd128_f16_gate" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_mpp_hd256_bf16", "dmlx_prefill_attn_mpp_hd256_bf16_gate" },
+            .{ "dmlx_prefill_attn_mpp_hd256_f16", "dmlx_prefill_attn_mpp_hd256_f16_gate" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_mpp_hd512_bf16", "dmlx_prefill_attn_mpp_hd512_bf16_gate" },
+            .{ "dmlx_prefill_attn_mpp_hd512_f16", "dmlx_prefill_attn_mpp_hd512_f16_gate" },
+        },
+    },
+    .{
+        .{
+            .{ "dmlx_prefill_attn_mpp_hd128_bf16_q8", "dmlx_prefill_attn_mpp_hd128_bf16_gate_q8" },
+            .{ "dmlx_prefill_attn_mpp_hd128_f16_q8", "dmlx_prefill_attn_mpp_hd128_f16_gate_q8" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_mpp_hd256_bf16_q8", "dmlx_prefill_attn_mpp_hd256_bf16_gate_q8" },
+            .{ "dmlx_prefill_attn_mpp_hd256_f16_q8", "dmlx_prefill_attn_mpp_hd256_f16_gate_q8" },
+        },
+        .{
+            .{ "dmlx_prefill_attn_mpp_hd512_bf16_q8", "dmlx_prefill_attn_mpp_hd512_bf16_gate_q8" },
+            .{ "dmlx_prefill_attn_mpp_hd512_f16_q8", "dmlx_prefill_attn_mpp_hd512_f16_gate_q8" },
+        },
+    },
 };
 
 const k_prefill_attn_names = [2][3][2][2][*:0]const u8{
@@ -114,10 +168,17 @@ const k_prefill_attn_names = [2][3][2][2][*:0]const u8{
 fn createPrefillAttnImpl(borrowed_dev: ?*anyopaque, borrowed_queue: ?*anyopaque) ?*DmlxPrefillAttnImpl {
     const raw_dev = borrowed_dev orelse return null;
     const raw_queue = borrowed_queue orelse return null;
+    const has_m4 = shim.supportsMetal4Dev(raw_dev);
+    const has_nax = shim.supportsNax(raw_dev);
     const a = std.heap.c_allocator.create(DmlxPrefillAttnImpl) catch return null;
     a.* = .{
         .dev = shim.retain(raw_dev),
         .queue = shim.retain(raw_queue),
+        .mpp_enabled_hd = .{
+            runtime_config.metalAttnMppEnabled(has_m4, has_nax, 128),
+            runtime_config.metalAttnMppEnabled(has_m4, has_nax, 256),
+            runtime_config.metalAttnMppEnabled(has_m4, has_nax, 512),
+        },
     };
     return a;
 }
@@ -211,7 +272,13 @@ pub export fn dmlx_prefill_attn_encode(
     }
     const out_idx: usize = if (d.out_is_f16 != 0) 1 else 0;
     const gate_idx: usize = if (d.gate_buf != null) 1 else 0;
-    const pso = a.getPso(kv_q8_idx, hd_idx, out_idx, gate_idx) orelse return -1;
+    const is_ring = (d.sliding_window > 0 and d.prefix_len == 0 and total_kv_needed > d.kv_cap);
+    // BF16 MPP reads K/V directly from device slabs (0 KiB K/V staging) for contiguous slabs;
+    // Q8_GS32 MPP handles single-segment, 2-segment prefix, and ring wrap-around via its 16 KiB union.
+    const can_mpp = a.mpp_enabled_hd[hd_idx] and (kv_q8_idx != 0 or (d.prefix_len == 0 and !is_ring));
+    const mpp_pso = if (can_mpp) a.getMppPso(kv_q8_idx, hd_idx, out_idx, gate_idx) else null;
+    const use_mpp = (mpp_pso != null);
+    const pso = if (use_mpp) mpp_pso.? else (a.getPso(kv_q8_idx, hd_idx, out_idx, gate_idx) orelse return -1);
 
     const pk = if (d.prefix_len > 0) d.prefix_k_slab else d.k_slab;
     const pk_off = if (d.prefix_len > 0) d.prefix_k_off else d.k_off;
@@ -232,10 +299,20 @@ pub export fn dmlx_prefill_attn_encode(
 
     const eff_scale: f32 = if (d.attn_scale > 0.0) d.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(d.head_dim))));
     const s_blocks8: u32 = (d.S + 7) / 8;
+    const s_blocks16: u32 = (d.S + 15) / 16;
     const heads_per_tg_le256: u32 = @min(gqa_ratio, 8);
-    // Pack multiple 8-row Q blocks per TG for low-GQA layers (e.g. Gemma 4 sliding gqa=2)
-    // so each TG fills 8 simdgroups and reuses ks/vs TG staging 4x across queries.
-    const q_blocks_per_tg: u32 = if (hd_idx != 2 and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
+    const mpp_q_cap: u32 = switch (hd_idx) {
+        0 => 8,
+        1 => 4,
+        else => 2,
+    };
+    const mpp_head_groups: u32 = (gqa_ratio + mpp_q_cap - 1) / mpp_q_cap;
+    const mpp_heads_per_tg: u32 = (gqa_ratio + mpp_head_groups - 1) / mpp_head_groups;
+    // Pack multiple Q blocks per TG for low-GQA layers (e.g. Gemma 4 sliding gqa=2)
+    // so each TG fills its simdgroup slots and reuses K/V loads across queries.
+    const q_blocks_per_tg: u32 = if (use_mpp)
+        (if (mpp_heads_per_tg < mpp_q_cap and s_blocks16 > 1) @min(mpp_q_cap / mpp_heads_per_tg, s_blocks16) else 1)
+    else if (hd_idx != 2 and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
         @min(8 / heads_per_tg_le256, s_blocks8)
     else
         1;
@@ -277,7 +354,12 @@ pub export fn dmlx_prefill_attn_encode(
     disp.setBuf(11, pkm, pkm_off);
     disp.setBuf(12, pvm, pvm_off);
 
-    if (hd_idx == 2) {
+    if (use_mpp) {
+        const d_splits: u32 = d.head_dim / 128;
+        const y_blocks = (s_blocks16 + q_blocks_per_tg - 1) / q_blocks_per_tg;
+        disp.grid = .{ d.n_kv_heads * mpp_head_groups, y_blocks, 1 };
+        disp.tg = .{ mpp_heads_per_tg * q_blocks_per_tg * d_splits * 32, 1, 1 };
+    } else if (hd_idx == 2) {
         const heads_per_tg: u32 = @min(gqa_ratio, 4);
         const head_groups = (gqa_ratio + 3) / 4;
         disp.grid = .{ d.n_kv_heads * head_groups, s_blocks8, 1 };
@@ -788,10 +870,15 @@ test "PrefillAttn 2-segment Q8_GS32 (prefix_len > 0) matches CPU FP32 reference 
     var attn = try PrefillAttn.init(&rt);
     defer attn.deinit();
 
-    const cases = [_]struct { hd: u32, nh: u32, nkv: u32, pfx: u32, old_kv: u32, s: u32 }{
-        .{ .hd = 128, .nh = 8, .nkv = 2, .pfx = 19, .old_kv = 25, .s = 13 },
-        .{ .hd = 256, .nh = 8, .nkv = 2, .pfx = 17, .old_kv = 21, .s = 11 },
-        .{ .hd = 512, .nh = 4, .nkv = 1, .pfx = 16, .old_kv = 20, .s = 9 },
+    const cases = [_]struct { hd: u32, nh: u32, nkv: u32, pfx: u32, old_kv: u32, s: u32, k_eq_v: bool }{
+        // Contiguous single-segment Q8_GS32 (exercises Metal 4.0 direct bfloat x uint8_t MPP path).
+        .{ .hd = 128, .nh = 16, .nkv = 1, .pfx = 0, .old_kv = 25, .s = 19, .k_eq_v = false },
+        .{ .hd = 256, .nh = 8, .nkv = 2, .pfx = 0, .old_kv = 21, .s = 17, .k_eq_v = false },
+        .{ .hd = 512, .nh = 8, .nkv = 1, .pfx = 0, .old_kv = 20, .s = 21, .k_eq_v = true },
+        // 2-segment prefix-stitched Q8_GS32 (exercises Metal 3.1 2-segment fallback).
+        .{ .hd = 128, .nh = 8, .nkv = 2, .pfx = 19, .old_kv = 25, .s = 13, .k_eq_v = false },
+        .{ .hd = 256, .nh = 8, .nkv = 2, .pfx = 17, .old_kv = 21, .s = 11, .k_eq_v = false },
+        .{ .hd = 512, .nh = 4, .nkv = 1, .pfx = 16, .old_kv = 20, .s = 9, .k_eq_v = false },
     };
 
     for (cases, 0..) |tc, ci| {
@@ -860,13 +947,19 @@ test "PrefillAttn 2-segment Q8_GS32 (prefix_len > 0) matches CPU FP32 reference 
 
                 const q_dst_v = (if (in_pfx) pv_q8 else v_q8)[(hk * cap + slot) * tc.hd ..][0..tc.hd];
                 const m_dst_v = (if (in_pfx) pvm_s else vm_s)[(hk * cap + slot) * ng * 2 ..][0 .. ng * 2];
-                for (tmp_row) |*x| x.* = (rand.float(f32) - 0.5) * 2.0;
-                quantizeRowQ8Gs32(tmp_row, q_dst_v, m_dst_v, tc.hd);
-                for (0..tc.hd) |d| {
-                    const g = d / 32;
-                    const sc = bf16ToF32(m_dst_v[g * 2 + 0]);
-                    const bs = bf16ToF32(m_dst_v[g * 2 + 1]);
-                    ref_v[(hk * total_kv + kp) * tc.hd + d] = @as(f32, @floatFromInt(q_dst_v[d])) * sc + bs;
+                if (tc.k_eq_v) {
+                    @memcpy(q_dst_v, q_dst_k);
+                    @memcpy(m_dst_v, m_dst_k);
+                    for (0..tc.hd) |d| ref_v[(hk * total_kv + kp) * tc.hd + d] = ref_k[(hk * total_kv + kp) * tc.hd + d];
+                } else {
+                    for (tmp_row) |*x| x.* = (rand.float(f32) - 0.5) * 2.0;
+                    quantizeRowQ8Gs32(tmp_row, q_dst_v, m_dst_v, tc.hd);
+                    for (0..tc.hd) |d| {
+                        const g = d / 32;
+                        const sc = bf16ToF32(m_dst_v[g * 2 + 0]);
+                        const bs = bf16ToF32(m_dst_v[g * 2 + 1]);
+                        ref_v[(hk * total_kv + kp) * tc.hd + d] = @as(f32, @floatFromInt(q_dst_v[d])) * sc + bs;
+                    }
                 }
             }
         }
@@ -874,15 +967,15 @@ test "PrefillAttn 2-segment Q8_GS32 (prefix_len > 0) matches CPU FP32 reference 
         var desc = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
         desc.q_buf = bq.raw.mtl_buf;
         desc.k_slab = bk.raw.mtl_buf;
-        desc.v_slab = bv.raw.mtl_buf;
-        desc.prefix_k_slab = bpk.raw.mtl_buf;
-        desc.prefix_v_slab = bpv.raw.mtl_buf;
+        desc.v_slab = if (tc.k_eq_v) bk.raw.mtl_buf else bv.raw.mtl_buf;
+        desc.prefix_k_slab = if (tc.pfx > 0) bpk.raw.mtl_buf else null;
+        desc.prefix_v_slab = if (tc.pfx > 0) (if (tc.k_eq_v) bpk.raw.mtl_buf else bpv.raw.mtl_buf) else null;
         desc.prefix_len = tc.pfx;
-        desc.prefix_cap = pfx_cap;
+        desc.prefix_cap = if (tc.pfx > 0) pfx_cap else 0;
         desc.k_meta = bkm.raw.mtl_buf;
-        desc.v_meta = bvm.raw.mtl_buf;
-        desc.prefix_k_meta = bpkm.raw.mtl_buf;
-        desc.prefix_v_meta = bpvm.raw.mtl_buf;
+        desc.v_meta = if (tc.k_eq_v) bkm.raw.mtl_buf else bvm.raw.mtl_buf;
+        desc.prefix_k_meta = if (tc.pfx > 0) bpkm.raw.mtl_buf else null;
+        desc.prefix_v_meta = if (tc.pfx > 0) (if (tc.k_eq_v) bpkm.raw.mtl_buf else bpvm.raw.mtl_buf) else null;
         desc.kv_is_q8 = 1;
         desc.out_buf = bo.raw.mtl_buf;
         desc.S = tc.s;

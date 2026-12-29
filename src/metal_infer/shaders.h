@@ -18,6 +18,7 @@ const char *dmlx_shader_metal_kv_kernels(void);
 const char *dmlx_shader_metal_prefill_gemm(void);
 const char *dmlx_shader_metal_prefill_gemm_mpp(void);
 const char *dmlx_shader_metal_prefill_attn(void);
+const char *dmlx_shader_metal_prefill_attn_mpp(void);
 const char *dmlx_shader_metal_gqa_decode(void);
 const char *dmlx_shader_metal_lmhead(void);
 const char *dmlx_shader_multimodal_native(void);

@@ -16,6 +16,7 @@ pub const metal_kv_kernels: [:0]const u8 = @embedFile("shaders/metal_kv_kernels.
 pub const metal_prefill_gemm: [:0]const u8 = @embedFile("shaders/metal_prefill_gemm.metal");
 pub const metal_prefill_gemm_mpp: [:0]const u8 = @embedFile("shaders/metal_prefill_gemm_mpp.metal");
 pub const metal_prefill_attn: [:0]const u8 = @embedFile("shaders/metal_prefill_attn.metal");
+pub const metal_prefill_attn_mpp: [:0]const u8 = @embedFile("shaders/metal_prefill_attn_mpp.metal");
 pub const metal_gqa_decode: [:0]const u8 = @embedFile("shaders/metal_gqa_decode.metal");
 pub const metal_lmhead: [:0]const u8 = @embedFile("shaders/metal_lmhead.metal");
 pub const multimodal_native: [:0]const u8 = @embedFile("shaders/multimodal_native.metal");
@@ -46,6 +47,9 @@ pub export fn dmlx_shader_metal_prefill_gemm_mpp() callconv(.c) [*:0]const u8 {
 }
 pub export fn dmlx_shader_metal_prefill_attn() callconv(.c) [*:0]const u8 {
     return metal_prefill_attn.ptr;
+}
+pub export fn dmlx_shader_metal_prefill_attn_mpp() callconv(.c) [*:0]const u8 {
+    return metal_prefill_attn_mpp.ptr;
 }
 pub export fn dmlx_shader_metal_gqa_decode() callconv(.c) [*:0]const u8 {
     return metal_gqa_decode.ptr;
@@ -96,6 +100,7 @@ pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{
     .{ .name = "metal_prefill_gemm.metal", .src = metal_prefill_gemm },
     .{ .name = "metal_prefill_gemm_mpp.metal", .src = metal_prefill_gemm_mpp },
     .{ .name = "metal_prefill_attn.metal", .src = metal_prefill_attn },
+    .{ .name = "metal_prefill_attn_mpp.metal", .src = metal_prefill_attn_mpp },
     .{ .name = "metal_gqa_decode.metal", .src = metal_gqa_decode },
     .{ .name = "metal_lmhead.metal", .src = metal_lmhead },
     .{ .name = "multimodal_native.metal", .src = multimodal_native },
