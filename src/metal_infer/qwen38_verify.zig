@@ -244,11 +244,8 @@ fn fillQ38RopeCosSin(
 ) void {
     const half_rd = rd / 2;
     var inv_freq: [128]f64 = .{0} ** 128;
-    const rd_f: f64 = @floatFromInt(rd);
-    const theta_f: f64 = @floatCast(theta);
-    for (0..half_rd) |i| {
-        inv_freq[i] = std.math.pow(f64, theta_f, -2.0 * @as(f64, @floatFromInt(i)) / rd_f);
-    }
+    vc.fillRopeInvFreq(inv_freq[0..half_rd], rd, theta);
+    const two_pi: f64 = 2.0 * std.math.pi;
     for (0..count) |s| {
         const p_i32: i32 = if (start_pos) |sp|
             sp + @as(i32, @intCast(s))
@@ -259,7 +256,7 @@ fn fillQ38RopeCosSin(
         const pos: f64 = @floatFromInt(p_i32);
         const base = s * row_stride;
         for (0..half_rd) |i| {
-            const ang = pos * inv_freq[i];
+            const ang = @rem(pos * inv_freq[i], two_pi);
             const cv: f32 = @floatCast(@cos(ang));
             const sv: f32 = @floatCast(@sin(ang));
             cos_p[base + i] = cv;

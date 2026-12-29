@@ -1761,6 +1761,12 @@ pub export fn gemma4_native_rollback_kv_slot(e_opt: ?*Gemma4NativeEngine, slot: 
     e.slot_valid_len[@intCast(slot)] = @max(new_pos, 0);
 }
 
+pub export fn gemma4_native_set_max_kv_capacity(e_opt: ?*Gemma4NativeEngine, max_cap: i32) callconv(.c) void {
+    const e = asEngine(e_opt) orelse return;
+    if (max_cap <= 0) return;
+    e.max_kv_cap = @max(max_cap, e.kv_cap);
+}
+
 pub export fn gemma4_native_select_slot(e_opt: ?*Gemma4NativeEngine, slot: i32) callconv(.c) c_int {
     const e = asEngine(e_opt) orelse return -1;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return -1;

@@ -28,8 +28,8 @@ pub const AdapterHooks = struct {
         allocator: std.mem.Allocator,
         speculative_mtp: ?usize,
     ) bool = null,
-    /// Optional model-specific `configureKvQuant(runner, bits, group_size)` hook.
-    configure_kv_quant: ?*const fn (runner_ptr: *anyopaque, bits: u8, group_size: usize) void = null,
+    /// Optional model-specific `configureKvQuant(runner, bits, group_size, max_seq_len)` hook.
+    configure_kv_quant: ?*const fn (runner_ptr: *anyopaque, bits: u8, group_size: usize, max_seq_len: usize) void = null,
 };
 
 /// Generates a thread-safe `ModelVTable` adapter for any native `Runner` plus
@@ -200,14 +200,14 @@ pub fn NativeModelAdapter(
             return false;
         }
 
-        fn configureKvQuantFn(ptr: *anyopaque, bits: u8, group_size: usize) void {
+        fn configureKvQuantFn(ptr: *anyopaque, bits: u8, group_size: usize, max_seq_len: usize) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             self.lock();
             defer self.unlock();
             if (hooks.configure_kv_quant) |cb| {
-                cb(@ptrCast(self.runner), bits, group_size);
+                cb(@ptrCast(self.runner), bits, group_size, max_seq_len);
             } else if (comptime has_configure_kv_quant) {
-                self.runner.configureKvQuant(bits);
+                self.runner.configureKvQuant(bits, max_seq_len);
             }
         }
 

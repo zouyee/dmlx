@@ -24,6 +24,7 @@ pub const Qwen38Config = struct {
     hidden_size: u32 = 5120,
     num_hidden_layers: u32 = 64,
     vocab_size: u32 = 248320,
+    max_position_embeddings: u32 = 262_144,
     intermediate_size: u32 = 17408,
     num_attention_heads: u32 = 24,
     num_key_value_heads: u32 = 4,
@@ -89,6 +90,7 @@ pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Q
     cfg.hidden_size = jh.nestedIntDefault(u32, text, obj, "hidden_size", cfg.hidden_size);
     cfg.num_hidden_layers = jh.nestedIntDefault(u32, text, obj, "num_hidden_layers", cfg.num_hidden_layers);
     cfg.vocab_size = jh.nestedIntDefault(u32, text, obj, "vocab_size", cfg.vocab_size);
+    cfg.max_position_embeddings = jh.nestedIntDefault(u32, text, obj, "max_position_embeddings", cfg.max_position_embeddings);
     cfg.intermediate_size = jh.nestedIntDefault(u32, text, obj, "intermediate_size", cfg.intermediate_size);
     cfg.num_attention_heads = jh.nestedIntDefault(u32, text, obj, "num_attention_heads", cfg.num_attention_heads);
     cfg.num_key_value_heads = jh.nestedIntDefault(u32, text, obj, "num_key_value_heads", cfg.num_key_value_heads);
@@ -311,6 +313,7 @@ test "parseQwen38Config: missing fields fall back to real-config defaults" {
     defer cfg.deinit();
     try std.testing.expectEqual(@as(u32, 5120), cfg.hidden_size);
     try std.testing.expectEqual(@as(u32, 248320), cfg.vocab_size);
+    try std.testing.expectEqual(@as(u32, 262_144), cfg.max_position_embeddings);
     try std.testing.expectEqual(@as(u32, 17408), cfg.intermediate_size);
     try std.testing.expectEqual(@as(usize, 0), cfg.eos_token_ids.len);
     try std.testing.expect(!cfg.isFullAttention(0));

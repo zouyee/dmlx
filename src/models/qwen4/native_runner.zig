@@ -352,7 +352,7 @@ pub const Qwen4NativeRunner = struct {
         self.ane_inited = false;
         self.extra_slots = .{null} ** 15;
         self.flags = RuntimeFlags.load();
-        self.configureKvQuant(self.kv_quant_bits);
+        self.configureKvQuant(self.kv_quant_bits, self.weights.cfg.max_position_embeddings);
         return self;
     }
 
@@ -558,15 +558,17 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
-    pub fn configureKvQuant(self: *Qwen4NativeRunner, bits: u8) void {
+    pub fn configureKvQuant(self: *Qwen4NativeRunner, bits: u8, max_seq_len: usize) void {
         const eff_bits: u8 = if (bits == 4) blk: {
             std.log.warn("[qwen4_native] Hadamard Q4 KV is not enabled on Qwen4; keeping Hadamard Q8 KV instead of falling back to BF16", .{});
             break :blk 8;
         } else bits;
         self.kv_quant_bits = eff_bits;
-        const rc = qwen4_nv.qwen4_native_configure_kv_quant(self.eng, @intCast(eff_bits), 262144);
+        const model_max: usize = @max(@as(usize, self.weights.cfg.max_position_embeddings), 4096);
+        const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
+        const rc = qwen4_nv.qwen4_native_configure_kv_quant(self.eng, @intCast(eff_bits), @intCast(eff_max));
         if (rc != 0) {
-            std.log.warn("[qwen4_native] configureKvQuant(bits={d}) failed (rc={d})", .{ eff_bits, rc });
+            std.log.warn("[qwen4_native] configureKvQuant(bits={d}, max_seq={d}) failed (rc={d})", .{ eff_bits, eff_max, rc });
         }
     }
 

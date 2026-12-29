@@ -826,12 +826,15 @@ pub const DmlxGraphEngine = struct {
         if (needed <= self.kv_cap) return;
 
         const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
-        var new_cap: usize = if (self.kv_cap == 0)
+        const cur_cap: i32 = @intCast(if (self.kv_cap == 0)
             @min(self.plan.max_kv_cap, INITIAL_KV_CAP)
         else
-            self.kv_cap;
-        if (new_cap == 0) new_cap = 64;
-        while (new_cap < needed) new_cap = @min(new_cap * 2, self.plan.max_kv_cap);
+            self.kv_cap);
+        const new_cap: usize = @intCast(kv_cache.KvLayer.nextCapacity(
+            cur_cap,
+            @intCast(needed),
+            @intCast(self.plan.max_kv_cap),
+        ));
 
         if (self.kv_len > 0) self.rt.syncQueue();
 

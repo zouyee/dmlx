@@ -201,6 +201,7 @@ const Gemma4Traits = struct {
         lm_head: ?*const nw.RawLinear,
         layers: []const NativeLayerWeights,
         kv_bits: u8,
+        max_seq_len: usize,
     ) !Engine {
         const ldescs = try allocator.alloc(g4_nv.Gemma4LayerDesc, layers.len);
         defer allocator.free(ldescs);
@@ -230,7 +231,7 @@ const Gemma4Traits = struct {
             };
         }
 
-        const max_cap: i32 = @intCast(@max(cfg.text.max_position_embeddings, 4096));
+        const max_cap: i32 = @intCast(@max(if (max_seq_len > 0) @min(max_seq_len, cfg.text.max_position_embeddings) else cfg.text.max_position_embeddings, 4096));
         const desc: g4_nv.Gemma4ModelDesc = .{
             .num_layers = @intCast(layers.len),
             .hidden_size = @intCast(cfg.text.hidden_size),

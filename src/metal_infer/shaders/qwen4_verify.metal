@@ -700,10 +700,10 @@ static inline const device bfloat* q4_kv_row(
     const device bfloat* pk_base, const device bfloat* tk_base, uint prefix_len, uint pos)
 { return dmlx_kv_row(pk_base, tk_base, prefix_len, pos, 256u); }
 
-template <uint HD, bool IS_MROPE>
+template <uint HD>
 inline float q4_norm_rope_head_impl(
-    float val, float nw, uint d, float pos_val, float rope_theta,
-    const device float* mrope_row, threadgroup float* shared, threadgroup float* rbuf
+    float val, float nw, uint d,
+    const device float* rope_row, threadgroup float* shared, threadgroup float* rbuf
 ) {
     constexpr uint NSG = HD / 32u;
     float ssq = simd_sum(val * val);
@@ -719,36 +719,34 @@ inline float q4_norm_rope_head_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (d < 64u) {
         const uint pair = d & 31u;
-        float cs, sn;
-        if (IS_MROPE) {
-            cs = mrope_row[pair];
-            sn = mrope_row[32u + pair];
-        } else {
-            const float ang = pos_val * pow(rope_theta, -2.0f * float(pair) / 64.0f);
-            cs = cos(ang); sn = sin(ang);
-        }
+        const float cs = rope_row[pair];
+        const float sn = rope_row[32u + pair];
         const float x0 = rbuf[pair], x1 = rbuf[pair + 32u];
         nv = (d < 32u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
     }
     return nv;
 }
 
-template <bool IS_MROPE>
-static inline void q4_full_qkv_norm_kvwrite_impl(
-    const device bfloat* all_proj, const device bfloat* q_norm_w, const device bfloat* k_norm_w,
-    const device int* positions, const device float* mrope_cs,
-    device bfloat* q_out, device bfloat* k_slab, device bfloat* v_slab, device bfloat* raw_k_out,
-    uint S, uint old_kv_len, uint kv_cap, uint all_proj_cols, uint raw_k_off, float rope_theta,
-    threadgroup float* shared, threadgroup float* rbuf, uint d, uint blk, uint s)
+kernel void q4_full_qkv_norm_rope_kvwrite(
+    const device bfloat* all_proj [[buffer(0)]], const device bfloat* q_norm_w [[buffer(1)]],
+    const device bfloat* k_norm_w [[buffer(2)]], const device float* rope_cs [[buffer(3)]],
+    device bfloat* q_out [[buffer(4)]], device bfloat* k_slab [[buffer(5)]],
+    device bfloat* v_slab [[buffer(6)]], device bfloat* raw_k_out [[buffer(7)]],
+    constant uint& S [[buffer(8)]], constant uint& old_kv_len [[buffer(9)]],
+    constant uint& kv_cap [[buffer(10)]], constant uint& all_proj_cols [[buffer(11)]],
+    constant uint& raw_k_off [[buffer(12)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
+    const uint d = tid3.x, blk = tgid.x, s = tgid.y;
     if (s >= S) return;
+    threadgroup float shared[8], rbuf[64];
     const uint row_base = s * all_proj_cols;
     const bool is_q = (blk < 16u);
     const uint h = is_q ? blk : (blk - 16u);
     const uint src_off = is_q ? (row_base + h * 512u + d) : (row_base + 8192u + h * 256u + d);
-    const float nv = q4_norm_rope_head_impl<256u, IS_MROPE>(
+    const float nv = q4_norm_rope_head_impl<256u>(
         float(all_proj[src_off]), is_q ? float(q_norm_w[d]) : float(k_norm_w[d]),
-        d, IS_MROPE ? 0.0f : float(positions[s]), rope_theta, IS_MROPE ? (mrope_cs + s * 64u) : nullptr, shared, rbuf);
+        d, rope_cs + s * 64u, shared, rbuf);
     if (is_q) {
         q_out[(s * 16u + h) * 256u + d] = bfloat(nv);
     } else {
@@ -759,44 +757,16 @@ static inline void q4_full_qkv_norm_kvwrite_impl(
     }
 }
 
-kernel void q4_full_qkv_norm_rope_kvwrite(
-    const device bfloat* all_proj [[buffer(0)]], const device bfloat* q_norm_w [[buffer(1)]],
-    const device bfloat* k_norm_w [[buffer(2)]], const device int* positions [[buffer(3)]],
-    device bfloat* q_out [[buffer(4)]], device bfloat* k_slab [[buffer(5)]],
-    device bfloat* v_slab [[buffer(6)]], device bfloat* raw_k_out [[buffer(7)]],
-    constant uint& S [[buffer(8)]], constant uint& old_kv_len [[buffer(9)]],
-    constant uint& kv_cap [[buffer(10)]], constant uint& all_proj_cols [[buffer(11)]],
-    constant uint& raw_k_off [[buffer(12)]], constant float& rope_theta [[buffer(13)]],
-    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
-{
-    threadgroup float shared[8], rbuf[64];
-    q4_full_qkv_norm_kvwrite_impl<false>(all_proj, q_norm_w, k_norm_w, positions, nullptr, q_out, k_slab, v_slab, raw_k_out, S, old_kv_len, kv_cap, all_proj_cols, raw_k_off, rope_theta, shared, rbuf, tid3.x, tgid.x, tgid.y);
-}
-
-kernel void q4_full_qkv_norm_mrope_kvwrite(
-    const device bfloat* all_proj [[buffer(0)]], const device bfloat* q_norm_w [[buffer(1)]],
-    const device bfloat* k_norm_w [[buffer(2)]], const device float* mrope_cs [[buffer(3)]],
-    device bfloat* q_out [[buffer(4)]], device bfloat* k_slab [[buffer(5)]],
-    device bfloat* v_slab [[buffer(6)]], device bfloat* raw_k_out [[buffer(7)]],
-    constant uint& S [[buffer(8)]], constant uint& old_kv_len [[buffer(9)]],
-    constant uint& kv_cap [[buffer(10)]], constant uint& all_proj_cols [[buffer(11)]],
-    constant uint& raw_k_off [[buffer(12)]],
-    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
-{
-    threadgroup float shared[8], rbuf[64];
-    q4_full_qkv_norm_kvwrite_impl<true>(all_proj, q_norm_w, k_norm_w, nullptr, mrope_cs, q_out, k_slab, v_slab, raw_k_out, S, old_kv_len, kv_cap, all_proj_cols, raw_k_off, 0.0f, shared, rbuf, tid3.x, tgid.x, tgid.y);
-}
-
 // Paged Hadamard-Q8 QKV norm+RoPE+WHT write: outputs Hadamard-rotated Q, writes
 // Hadamard-rotated K/V into tail_k_rot/tail_v_rot (at `prefix_tail + s`), spatial
 // BF16 K/V into staging `k_stage/v_stage` for 16-tok sealing, and `raw_k_out`.
 kernel void q4_full_qkv_norm_rope_tail_hq8(
     const device bfloat* all_proj [[buffer(0)]], const device bfloat* q_norm_w [[buffer(1)]],
-    const device bfloat* k_norm_w [[buffer(2)]], const device int* positions [[buffer(3)]],
+    const device bfloat* k_norm_w [[buffer(2)]], const device float* rope_cs [[buffer(3)]],
     device bfloat* q_out [[buffer(4)]], device bfloat* tail_k_rot [[buffer(5)]],
     device bfloat* tail_v_rot [[buffer(6)]], device bfloat* raw_k_out [[buffer(7)]],
     device bfloat* k_stage [[buffer(8)]], device bfloat* v_stage [[buffer(9)]],
-    constant uint* params [[buffer(10)]], constant float& rope_theta [[buffer(11)]],
+    constant uint* params [[buffer(10)]],
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     const uint d = tid3.x, blk = tgid.x, s = tgid.y, S = params[0];
@@ -807,9 +777,9 @@ kernel void q4_full_qkv_norm_rope_tail_hq8(
     const uint h = is_q ? blk : (blk - 16u);
     const uint src_off = is_q ? (row_base + h * 512u + d) : (row_base + 8192u + h * 256u + d);
     threadgroup float shared[8], rbuf[64], wbuf[256];
-    const float nv = q4_norm_rope_head_impl<256u, false>(
+    const float nv = q4_norm_rope_head_impl<256u>(
         float(all_proj[src_off]), is_q ? float(q_norm_w[d]) : float(k_norm_w[d]),
-        d, float(positions[s]), rope_theta, nullptr, shared, rbuf);
+        d, rope_cs + s * 64u, shared, rbuf);
     wbuf[d] = float(bfloat(nv));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     dmlx_wht256_tg(wbuf, d);
@@ -1022,23 +992,7 @@ kernel void q4_qsa_remap_cand_blocks(
 
 kernel void q4_qsa_norm_rope(
     const device bfloat* all_proj [[buffer(0)]], const device bfloat* q_norm_w [[buffer(1)]],
-    device float* q_idx_out [[buffer(2)]], constant uint& S [[buffer(3)]],
-    constant uint& old_kv_len [[buffer(4)]], constant uint& all_proj_cols [[buffer(5)]],
-    constant uint& idx_q_off [[buffer(6)]], constant float& rope_theta [[buffer(7)]],
-    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
-{
-    const uint d = tid3.x, h = tgid.x, s = tgid.y;
-    if (s >= S || h >= 4u) return;
-    threadgroup float shared[4], rbuf[64];
-    const float nv = q4_norm_rope_head_impl<128u, false>(
-        float(all_proj[s * all_proj_cols + idx_q_off + h * 128u + d]), float(q_norm_w[d]),
-        d, float(old_kv_len + s), rope_theta, nullptr, shared, rbuf);
-    q_idx_out[(s * 4u + h) * 128u + d] = float(bfloat(nv));
-}
-
-kernel void q4_qsa_norm_mrope(
-    const device bfloat* all_proj [[buffer(0)]], const device bfloat* q_norm_w [[buffer(1)]],
-    const device float* mrope_cs [[buffer(2)]], device float* q_idx_out [[buffer(3)]],
+    const device float* rope_cs [[buffer(2)]], device float* q_idx_out [[buffer(3)]],
     constant uint& S [[buffer(4)]], constant uint& all_proj_cols [[buffer(5)]],
     constant uint& idx_q_off [[buffer(6)]],
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
@@ -1046,9 +1000,9 @@ kernel void q4_qsa_norm_mrope(
     const uint d = tid3.x, h = tgid.x, s = tgid.y;
     if (s >= S || h >= 4u) return;
     threadgroup float shared[4], rbuf[64];
-    const float nv = q4_norm_rope_head_impl<128u, true>(
+    const float nv = q4_norm_rope_head_impl<128u>(
         float(all_proj[s * all_proj_cols + idx_q_off + h * 128u + d]), float(q_norm_w[d]),
-        d, 0.0f, 0.0f, mrope_cs + s * 64u, shared, rbuf);
+        d, rope_cs + s * 64u, shared, rbuf);
     q_idx_out[(s * 4u + h) * 128u + d] = float(bfloat(nv));
 }
 

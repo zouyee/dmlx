@@ -169,6 +169,25 @@ pub const KvLayer = struct {
         shim.release(&self.v_meta);
     }
 
+    pub const LINEAR_GROW_THRESHOLD: i64 = 32_768;
+    pub const LINEAR_GROW_STEP: i64 = 32_768;
+
+    /// Computes next global KV capacity: power-of-two doubling up to 32K, then
+    /// linear `+32768` increments to bound transient reallocation peaks at 128K-1M.
+    pub fn nextCapacity(cur_cap: i32, needed_cap: i32, max_cap: i32) i32 {
+        if (needed_cap <= cur_cap) return cur_cap;
+        var next: i64 = if (cur_cap > 0) cur_cap else 64;
+        while (next < needed_cap) {
+            if (next < LINEAR_GROW_THRESHOLD) {
+                next *= 2;
+            } else {
+                next += LINEAR_GROW_STEP;
+            }
+        }
+        if (next > max_cap) next = max_cap;
+        return @intCast(next);
+    }
+
     pub fn ensureCapacityDeferred(
         self: *KvLayer,
         dev: *anyopaque,
@@ -185,10 +204,7 @@ pub const KvLayer = struct {
         if (needed_cap <= self.kv_cap) return true;
         if (needed_cap > max_cap) return false;
 
-        var next_cap: i64 = if (self.kv_cap > 0) self.kv_cap else 64;
-        while (next_cap < needed_cap) next_cap *= 2;
-        if (next_cap > max_cap) next_cap = max_cap;
-        const new_cap: i32 = @intCast(next_cap);
+        const new_cap = nextCapacity(self.kv_cap, needed_cap, max_cap);
 
         var grown = KvLayer.alloc(dev, self.format, n_kv_heads, new_cap, head_dim, 0, null, null) catch return false;
         const copy_len = std.math.clamp(valid_len, 0, self.kv_cap);
@@ -1102,4 +1118,16 @@ test "KvSnapshot sliding-window ring wrap captures only active window and round-
             try std.testing.expectEqual(exp_v, v_ptr[off]);
         }
     }
+}
+
+test "KvLayer.nextCapacity doubles below 32K and steps linearly by +32768 above 32K" {
+    try std.testing.expectEqual(@as(i32, 32), KvLayer.nextCapacity(16, 24, 64));
+    try std.testing.expectEqual(@as(i32, 8_192), KvLayer.nextCapacity(4_096, 4_097, 262_144));
+    try std.testing.expectEqual(@as(i32, 32_768), KvLayer.nextCapacity(16_384, 16_385, 262_144));
+    try std.testing.expectEqual(@as(i32, 65_536), KvLayer.nextCapacity(32_768, 32_769, 262_144));
+    try std.testing.expectEqual(@as(i32, 98_304), KvLayer.nextCapacity(65_536, 65_537, 262_144));
+    try std.testing.expectEqual(@as(i32, 163_840), KvLayer.nextCapacity(131_072, 131_073, 262_144));
+    try std.testing.expectEqual(@as(i32, 98_304), KvLayer.nextCapacity(4_096, 70_000, 262_144));
+    try std.testing.expectEqual(@as(i32, 262_144), KvLayer.nextCapacity(229_376, 240_000, 262_144));
+    try std.testing.expectEqual(@as(i32, 120), KvLayer.nextCapacity(0, 100, 120));
 }

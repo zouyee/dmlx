@@ -188,14 +188,19 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
     try runVTableChat(allocator, io, cmd, config_content, arch_name, fallback_eos);
 }
 
-fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, io: std.Io) void {
+fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, max_kv_size: memory.MaxKvSize, io: std.Io) void {
     const lc = vtable.lifecycle orelse return;
+    const model_max_pos: usize = if (vtable.config.max_position_embeddings > 0) vtable.config.max_position_embeddings else 131_072;
+    const effective_max_seq: usize = switch (max_kv_size) {
+        .explicit => |n| @min(n, model_max_pos),
+        .auto => model_max_pos,
+    };
     const kv_pol = root.runtime_config.kvQuantPolicy(null, null);
     if (lc.configureKvQuant) |cfg_kv| {
-        cfg_kv(vtable.ptr, kv_pol.bits, kv_pol.group_size);
+        cfg_kv(vtable.ptr, kv_pol.bits, kv_pol.group_size, effective_max_seq);
     }
     if (lc.configureSpeculative) |cfg_spec| {
-        _ = cfg_spec(vtable.ptr, 7, 8192, io);
+        _ = cfg_spec(vtable.ptr, 7, effective_max_seq, io);
     }
 }
 
@@ -253,7 +258,7 @@ fn runVTableChat(
     const loader = try root.model_registry.getLoader(arch_name);
     var vtable = try loader(allocator, config_content, cmd.model_path, io);
     defer vtable.deinit(vtable.ptr, allocator);
-    configureVTableLifecycle(&vtable, io);
+    configureVTableLifecycle(&vtable, cmd.max_kv_size, io);
 
     const nd = vtable.native_decode orelse return error.NativeDecodeUnavailable;
 

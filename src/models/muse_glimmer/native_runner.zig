@@ -207,6 +207,7 @@ const MuseTraits = struct {
         lm_head: ?*const nw.RawLinear,
         layers: []const NativeLayerWeights,
         kv_bits: u8,
+        max_seq_len: usize,
     ) !Engine {
         const ldescs = try allocator.alloc(muse_nv.MuseLayerDesc, layers.len);
         defer allocator.free(ldescs);
@@ -230,7 +231,7 @@ const MuseTraits = struct {
             };
         }
 
-        const max_cap: i32 = @intCast(@max(cfg.text.max_position_embeddings, 4096));
+        const max_cap: i32 = @intCast(@max(if (max_seq_len > 0) @min(max_seq_len, cfg.text.max_position_embeddings) else cfg.text.max_position_embeddings, 4096));
         const desc: muse_nv.MuseModelDesc = .{
             .num_layers = @intCast(layers.len),
             .hidden_size = @intCast(cfg.text.hidden_size),
@@ -640,4 +641,37 @@ test "MuseGlimmerNativeRunner mixed 3-bit MLP parity (T=1 GEMV and T=4 MMA)" {
     const t1_q3 = try r_q3.forwardTokens(&next1, l_q3);
     try std.testing.expectEqual(t1_ref, t1_q3);
     for (l_ref, l_q3) |a, b| try std.testing.expect(@abs(a - b) < 2e-2);
+
+    // Exercise Q4 KV path (verifies q_bf16 + host f64 rope_cs bindings) and max_seq cap updates.
+    r_ref.configureKvQuant(4, 4096);
+    try std.testing.expectEqual(@as(u8, 4), r_ref.full_attn_kv_bits);
+    try std.testing.expectEqual(@as(usize, 4096), r_ref.max_seq_len);
+    const t4_q4 = try r_ref.forwardTokens(&prompt, l_ref);
+    try std.testing.expect(t4_q4 < V);
+    for (l_ref) |v| try std.testing.expect(std.math.isFinite(v));
+
+    // Exercise sliding-window host f64 RoPE kernel at 1M token position.
+    const cfg_sw_json =
+        \\{"text_config":{"vocab_size":32,"hidden_size":128,"intermediate_size":256,
+        \\"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
+        \\"head_dim":64,"max_position_embeddings":1048576,"sliding_window":64,
+        \\"rope_theta":500000.0,"layer_types":["sliding_attention"]}}
+    ;
+    const r_sw = try MuseGlimmerNativeRunner.init(alloc, cfg_sw_json, dir_ref);
+    defer r_sw.deinit();
+    var argmax_id = [_]i32{-1};
+    const rc_1m = muse_nv.muse_glimmer_native_forward_ids_ex(
+        r_sw.eng,
+        &prompt,
+        4,
+        1_048_570,
+        1,
+        l_ref.ptr,
+        &argmax_id,
+        null,
+        null,
+    );
+    try std.testing.expectEqual(@as(i32, 0), rc_1m);
+    try std.testing.expect(argmax_id[0] >= 0 and argmax_id[0] < @as(i32, @intCast(V)));
+    for (l_ref) |v| try std.testing.expect(std.math.isFinite(v));
 }

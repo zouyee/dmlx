@@ -204,8 +204,8 @@ pub const LifecycleOps = struct {
     internal_cache: bool = true,
     /// Optional speculative/native-Metal startup hook invoked by ServerState at startup.
     configureSpeculative: ?*const fn (ctx: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool = null,
-    /// Optional KV cache quantization configuration hook invoked before `configureSpeculative`.
-    configureKvQuant: ?*const fn (ctx: *anyopaque, bits: u8, group_size: usize) void = null,
+    /// Optional KV cache quantization & effective max-sequence configuration hook invoked before `configureSpeculative`.
+    configureKvQuant: ?*const fn (ctx: *anyopaque, bits: u8, group_size: usize, max_seq_len: usize) void = null,
     /// Optional prefix cache (L1 RAM + L2 NVMe) configuration hook (`0` disables both L1 and L2).
     configurePrefixCache: ?*const fn (ctx: *anyopaque, max_mb: ?usize, max_entries: ?usize) void = null,
     /// Optional idle-memory reclamation hook invoked under critical pressure when no requests are active.

@@ -827,7 +827,7 @@ pub const Inkling2NativeRunner = struct {
         };
         self.conv_slab.zeroHost();
         for (&self.visits) |*v| v.reset();
-        self.configureKvQuant(if (use_q8) 8 else 16);
+        self.configureKvQuant(if (use_q8) 8 else 16, @min(@as(usize, self.cfg.model_max_length), 131_072));
         self.ensureAne();
         return self;
     }
@@ -1014,7 +1014,8 @@ pub const Inkling2NativeRunner = struct {
         return freed;
     }
 
-    pub fn configureKvQuant(self: *Inkling2NativeRunner, bits: u8) void {
+    pub fn configureKvQuant(self: *Inkling2NativeRunner, bits: u8, max_seq_len: usize) void {
+        _ = max_seq_len;
         self.clearPendingPrefixSave();
         ink2_nv.inkling2_native_sync(self.eng);
         if (bits == 4) {

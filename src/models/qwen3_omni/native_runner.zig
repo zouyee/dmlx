@@ -352,7 +352,7 @@ pub const Qwen3OmniNativeRunner = struct {
         }
 
         const kv_q8_flag: i32 = if (runtime_config.defaultKvQuantBits() == 8) 1 else 0;
-        const max_kv_seq: i32 = @intCast(@min(cfg.thinker.max_position_embeddings, 262144));
+        const max_kv_seq: i32 = @intCast(@max(cfg.thinker.max_position_embeddings, 4096));
 
         const desc: omni_nv.Qwen3OmniModelDesc = .{
             .num_layers = MAX_LAYERS,
@@ -457,11 +457,12 @@ pub const Qwen3OmniNativeRunner = struct {
         self.pending_reset = true;
     }
 
-    pub fn configureKvQuant(self: *Qwen3OmniNativeRunner, bits: u8) void {
-        const max_kv_seq: i32 = @intCast(@min(self.cfg.thinker.max_position_embeddings, 262144));
-        const rc = omni_nv.qwen3_omni_native_configure_kv_quant(self.eng, @intCast(bits), max_kv_seq);
+    pub fn configureKvQuant(self: *Qwen3OmniNativeRunner, bits: u8, max_seq_len: usize) void {
+        const model_max: usize = @max(self.cfg.thinker.max_position_embeddings, 4096);
+        const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
+        const rc = omni_nv.qwen3_omni_native_configure_kv_quant(self.eng, @intCast(bits), @intCast(eff_max));
         if (rc != 0) {
-            std.log.warn("[qwen3_omni_native] configureKvQuant(bits={d}) failed (rc={d})", .{ bits, rc });
+            std.log.warn("[qwen3_omni_native] configureKvQuant(bits={d}, max_seq={d}) failed (rc={d})", .{ bits, eff_max, rc });
             return;
         }
         self.kv_quant_bits = bits;

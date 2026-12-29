@@ -10,6 +10,7 @@
 //! and 2-slot weight-shared continuous batching.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
@@ -32,7 +33,6 @@ const FdPool = st_mod.FdPool;
 const MAX_GPU_PREFILL_CHUNK: usize = 512;
 const MAX_ANE_PREFILL_CHUNK: usize = 2560;
 const MAX_PREFIX_SLOTS: usize = 8;
-const MAX_PREFIX_TOKENS: usize = 262_144;
 
 pub const SamDecision = struct {
     bypass_n: usize,
@@ -81,6 +81,7 @@ fn CAbiOps(comptime Traits: type) type {
         pub const rollbackKv = @field(M, p ++ "rollback_kv");
         pub const rollbackKvSlot = @field(M, p ++ "rollback_kv_slot");
         pub const selectSlot = @field(M, p ++ "select_slot");
+        pub const setMaxKvCapacity = @field(M, p ++ "set_max_kv_capacity");
         pub const setTapLayers = @field(M, p ++ "set_tap_layers");
         pub const tapsBf16 = @field(M, p ++ "taps_bf16");
         pub const snapshotKv = @field(M, p ++ "snapshot_kv");
@@ -212,6 +213,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         max_draft_nodes: usize = 7,
         last_acc_len: usize = 0,
         full_attn_kv_bits: u8,
+        max_seq_len: usize,
         pos: i32,
         slot1_pos: i32 = 0,
         last_cached_tokens: [2]usize = .{ 0, 0 },
@@ -313,6 +315,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
             const pol_bits = runtime_config.defaultKvQuantBits();
             const kv_bits: u8 = if (pol_bits == 16) 0 else pol_bits;
+            const init_max_seq: usize = @max(cfg.text.max_position_embeddings, 4096);
             const eng = try Traits.buildEngine(
                 allocator,
                 &rt,
@@ -322,6 +325,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 if (lm_head) |*lh| lh else null,
                 layers,
                 kv_bits,
+                init_max_seq,
             );
             errdefer Ops.destroyEngine(eng);
 
@@ -341,6 +345,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .layers = layers,
                 .eng = eng,
                 .full_attn_kv_bits = kv_bits,
+                .max_seq_len = init_max_seq,
                 .pos = 0,
                 .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
                 .prefix_slots = prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
@@ -383,12 +388,20 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             return Ops.setTapLayers(self.eng, &tap_layers, @intCast(df2.cfg.target_layer_count)) == 0;
         }
 
-        pub fn configureKvQuant(self: *Self, bits: u8) void {
+        pub fn configureKvQuant(self: *Self, bits: u8, max_seq_len: usize) void {
             const eff_bits: u8 = if (bits == 16) 0 else bits;
-            if (eff_bits == 4) {
+            const model_max: usize = @max(self.cfg.text.max_position_embeddings, 4096);
+            const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else self.max_seq_len;
+            if (eff_bits == 4 and !builtin.is_test) {
                 std.log.warn("[{s}] Q4 KV cache enabled (lossy compression; validate near-tie parity via scripts/verify_native_matrix.py --kv-quant q4)", .{Traits.log_tag});
             }
-            if (eff_bits == self.full_attn_kv_bits) return;
+            if (eff_bits == self.full_attn_kv_bits) {
+                if (eff_max != self.max_seq_len) {
+                    Ops.setMaxKvCapacity(self.eng, @intCast(eff_max));
+                    self.max_seq_len = eff_max;
+                }
+                return;
+            }
             const next_eng = Traits.buildEngine(
                 self.allocator,
                 &self.rt,
@@ -398,6 +411,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 if (self.lm_head) |*lh| lh else null,
                 self.layers,
                 eff_bits,
+                eff_max,
             ) catch return;
             if (self.df2) |df2| df2.sync();
             Ops.destroyEngine(self.eng);
@@ -405,6 +419,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.eng = next_eng;
             if (self.df2) |df2| _ = self.applyTapLayers(df2);
             self.full_attn_kv_bits = eff_bits;
+            self.max_seq_len = eff_max;
             self.prefix_l2_model_hash = nvme_mod.hashTokensAndModel(
                 self.prefix_l2_model_tag orelse Traits.log_tag,
                 eff_bits,
@@ -616,7 +631,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         fn flushPendingPrefixSave(self: *Self) void {
             const taken = self.pending_prefix.take() orelse return;
             defer taken.deinit(self.allocator);
-            if (taken.tokens.len < 32 or taken.tokens.len > MAX_PREFIX_TOKENS) return;
+            if (taken.tokens.len < 32 or taken.tokens.len > self.max_seq_len) return;
             if (self.pos != @as(i32, @intCast(taken.tokens.len))) return;
             self.savePrefixSnapshotBf16(
                 0,
@@ -651,7 +666,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) void {
             self.clearPendingPrefixSave();
             if (self.prefix_slots.isDisabled() and self.prefix_l2 == null) return;
-            if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+            if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
             if (est > self.prefix_slots.max_bytes and (self.prefix_l2 == null or tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS)) return;
             const lp_opt: ?[]const f32 = if (last_logits_f32) |lp|
@@ -722,7 +737,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             first_token_id: ?u32,
             last_logits_bf16: ?[]const u16,
         ) void {
-            if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+            if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null);
             const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
             const want_l2 = (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
@@ -815,7 +830,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             first_token_id: ?u32,
             last_logits_f32: ?[]const f32,
         ) void {
-            if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+            if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
             const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
             const want_l2 = (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);

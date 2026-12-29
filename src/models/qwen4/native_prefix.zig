@@ -31,7 +31,7 @@ const Qwen4NativeDSpine2 = ds2_mod.Qwen4NativeDSpine2;
 const mtl = shim.c_api;
 
 const MAX_SLOTS: usize = 8;
-const MAX_SNAP_TOKENS: usize = 262_144;
+const MAX_SNAP_TOKENS: usize = 1_048_576;
 const QSA_COMPRESS: usize = 4;
 const QSA_DIM: usize = 128;
 const L2_EXTRA_MAGIC: u32 = 0x5134_4C32; // "Q4L2"

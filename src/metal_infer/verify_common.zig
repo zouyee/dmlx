@@ -156,6 +156,51 @@ pub fn buildTreeMeta(
     return is_tree;
 }
 
+/// Fill `inv_freq[0..rot_dim/2]` in f64 for RoPE dimension `rot_dim` and base `theta`.
+pub fn fillRopeInvFreq(inv_freq: []f64, rot_dim: usize, theta: f32) void {
+    const half = rot_dim / 2;
+    const rd_f: f64 = @floatFromInt(rot_dim);
+    const theta_f: f64 = @floatCast(theta);
+    for (0..half) |i| {
+        inv_freq[i] = std.math.pow(f64, theta_f, -2.0 * @as(f64, @floatFromInt(i)) / rd_f);
+    }
+}
+
+/// Fill one packed RoPE row `[cos[0..half], sin[0..half]]` using f64 `2*pi` range
+/// reduction so phase accuracy stays within 1 ULP through 1M+ token positions.
+pub fn fillRopeCosSinRowPacked(dst: [*]f32, inv_freq: []const f64, pos: i32) void {
+    const half = inv_freq.len;
+    const pos_f: f64 = @floatFromInt(pos);
+    const two_pi: f64 = 2.0 * std.math.pi;
+    for (0..half) |i| {
+        const ang = @rem(pos_f * inv_freq[i], two_pi);
+        dst[i] = @floatCast(@cos(ang));
+        dst[half + i] = @floatCast(@sin(ang));
+    }
+}
+
+/// Fill packed RoPE rows (`[positions.len, rot_dim]`, each `[cos[0..half], sin[0..half]]`).
+pub fn fillRopeCosSinPacked(dst: [*]f32, positions: []const i32, rot_dim: usize, theta: f32) void {
+    const half = rot_dim / 2;
+    std.debug.assert(half <= 256);
+    var inv_freq: [256]f64 = undefined;
+    fillRopeInvFreq(inv_freq[0..half], rot_dim, theta);
+    for (positions, 0..) |p, s| {
+        fillRopeCosSinRowPacked(dst + s * rot_dim, inv_freq[0..half], p);
+    }
+}
+
+/// Fill `count` packed RoPE rows for sequential positions `[start_pos .. start_pos + count)`.
+pub fn fillRopeCosSinPackedSeq(dst: [*]f32, start_pos: i32, count: usize, rot_dim: usize, theta: f32) void {
+    const half = rot_dim / 2;
+    std.debug.assert(half <= 256);
+    var inv_freq: [256]f64 = undefined;
+    fillRopeInvFreq(inv_freq[0..half], rot_dim, theta);
+    for (0..count) |s| {
+        fillRopeCosSinRowPacked(dst + s * rot_dim, inv_freq[0..half], start_pos + @as(i32, @intCast(s)));
+    }
+}
+
 pub const ResidencyList = struct {
     items: std.ArrayListUnmanaged(?*anyopaque) = .empty,
 
@@ -926,5 +971,35 @@ test "verify_common.dmlx_commit_conv_batch matches CPU reference on heterogeneou
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         mtl.dmlx_mtl_cmdbuf_wait(cb);
         try std.testing.expectEqualSlices(f32, &ref_f32, st_f32[0..192]);
+    }
+}
+
+test "fillRopeCosSinPacked preserves phase accuracy at 1M token positions" {
+    const positions = [_]i32{ 0, 17, 262_144, 1_048_575 };
+    const configs = [_]struct { rd: usize, theta: f32 }{
+        .{ .rd = 64, .theta = 10_000_000.0 },
+        .{ .rd = 128, .theta = 500_000.0 },
+    };
+    var buf: [4 * 128]f32 = undefined;
+    var seq_buf: [2 * 128]f32 = undefined;
+    const two_pi: f64 = 2.0 * std.math.pi;
+    for (configs) |cfg| {
+        const half = cfg.rd / 2;
+        fillRopeCosSinPacked(&buf, &positions, cfg.rd, cfg.theta);
+        for (positions, 0..) |pos, s| {
+            const row = buf[s * cfg.rd .. (s + 1) * cfg.rd];
+            for (0..half) |i| {
+                const inv_f = std.math.pow(f64, @as(f64, cfg.theta), -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(cfg.rd)));
+                const ang = @rem(@as(f64, @floatFromInt(pos)) * inv_f, two_pi);
+                const exp_c: f32 = @floatCast(@cos(ang));
+                const exp_s: f32 = @floatCast(@sin(ang));
+                try std.testing.expectApproxEqAbs(exp_c, row[i], 1e-6);
+                try std.testing.expectApproxEqAbs(exp_s, row[half + i], 1e-6);
+                const norm_sq = @as(f64, row[i]) * @as(f64, row[i]) + @as(f64, row[half + i]) * @as(f64, row[half + i]);
+                try std.testing.expectApproxEqAbs(@as(f64, 1.0), norm_sq, 1e-6);
+            }
+        }
+        fillRopeCosSinPackedSeq(&seq_buf, 1_048_574, 2, cfg.rd, cfg.theta);
+        try std.testing.expectEqualSlices(f32, buf[3 * cfg.rd .. 4 * cfg.rd], seq_buf[cfg.rd .. 2 * cfg.rd]);
     }
 }

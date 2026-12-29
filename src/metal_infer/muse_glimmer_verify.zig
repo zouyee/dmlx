@@ -94,6 +94,7 @@ pub const c_api = struct {
     pub const muse_glimmer_native_reset_kv = outer.muse_glimmer_native_reset_kv;
     pub const muse_glimmer_native_rollback_kv = outer.muse_glimmer_native_rollback_kv;
     pub const muse_glimmer_native_select_slot = outer.muse_glimmer_native_select_slot;
+    pub const muse_glimmer_native_set_max_kv_capacity = outer.muse_glimmer_native_set_max_kv_capacity;
     pub const muse_glimmer_native_rollback_kv_slot = outer.muse_glimmer_native_rollback_kv_slot;
     pub const muse_glimmer_native_snapshot_kv = outer.muse_glimmer_native_snapshot_kv;
     pub const muse_glimmer_native_restore_kv = outer.muse_glimmer_native_restore_kv;
@@ -143,6 +144,7 @@ const MuseLinearBuf = vc.LinearBuf;
 const MuseLayerBuf = struct {
     is_sliding: i32 = 0,
     rope_theta: f32 = 0,
+    rope_table_idx: i32 = -1,
     input_ln: ?*anyopaque = null,
     post_attn_ln: ?*anyopaque = null,
     pre_ffn_ln: ?*anyopaque = null,
@@ -253,6 +255,9 @@ const MuseEngineImpl = struct {
     tap_count: i32 = 0,
     max_ane_half_tokens: i32 = MUSE_MAX_PREFILL_TOKENS,
     all_layers_f16_ok: bool = false,
+    rope_thetas: [4]f32 = .{ 0, 0, 0, 0 },
+    rope_theta_count: usize = 0,
+    rope_table_stride_rows: usize = 0,
 
     embed_tokens: MuseLinearBuf = .{},
     final_norm: ?*anyopaque = null,
@@ -260,6 +265,7 @@ const MuseEngineImpl = struct {
     layers: []MuseLayerBuf = &.{},
 
     b_token_ids: ?*anyopaque = null,
+    b_rope_cs: ?*anyopaque = null,
     b_h0: ?*anyopaque = null,
     b_h1: ?*anyopaque = null,
     b_ane_h: [2]?*anyopaque = .{ null, null },
@@ -681,6 +687,56 @@ fn encodeMuseFlashMergeGate(
     vc.CmdEncoder.init(enc, ec).runTg(eng.pso_flash_merge_gate, .{ vc.bo(eng.b_fd_o, fd_o_off), vc.bo(eng.b_fd_ml, fd_ml_off), vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), vc.bo(eng.b_attn_bf16, q_bf16_off), eng.num_heads, eng.head_dim, use_f16_prefill }, .{ @intCast(eng.num_heads), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
 }
 
+fn fillMuseRopeSlice(
+    dst_table: [*]f32,
+    hd: usize,
+    theta: f32,
+    row_off: usize,
+    n_sub: usize,
+    start_pos: i32,
+    tree_opt: ?*const MuseTreeMetaHost,
+) void {
+    const is_tree = tree_opt != null and (tree_opt.?.enabled & 1) != 0;
+    if (!is_tree) {
+        vc.fillRopeCosSinPackedSeq(dst_table + row_off * hd, start_pos, n_sub, hd, theta);
+        return;
+    }
+    const half = hd / 2;
+    var inv_freq: [256]f64 = undefined;
+    vc.fillRopeInvFreq(inv_freq[0..half], hd, theta);
+    const tm = tree_opt.?;
+    for (0..n_sub) |t_idx| {
+        const pos = start_pos + @as(i32, @intCast(tm.depth[t_idx]));
+        vc.fillRopeCosSinRowPacked(dst_table + (row_off + t_idx) * hd, inv_freq[0..half], pos);
+    }
+}
+
+fn fillMuseRopeTables(
+    eng: *MuseEngineImpl,
+    start_pos: i32,
+    n_tokens: i32,
+    pair_n_b: i32,
+    pair_pos_b: i32,
+    tree_a: ?*const MuseTreeMetaHost,
+    tree_b: ?*const MuseTreeMetaHost,
+) void {
+    if (eng.rope_theta_count == 0 or eng.b_rope_cs == null) return;
+    const hd: usize = @intCast(eng.head_dim);
+    const stride_elems = eng.rope_table_stride_rows * hd;
+    const base_ptr = vc.bufPtr(f32, eng.b_rope_cs);
+    for (0..eng.rope_theta_count) |ti| {
+        const dst = base_ptr + ti * stride_elems;
+        const theta = eng.rope_thetas[ti];
+        if (pair_n_b > 0) {
+            const n_a: usize = @intCast(n_tokens - pair_n_b);
+            fillMuseRopeSlice(dst, hd, theta, 0, n_a, start_pos, tree_a);
+            fillMuseRopeSlice(dst, hd, theta, n_a, @intCast(pair_n_b), pair_pos_b, tree_b);
+        } else {
+            fillMuseRopeSlice(dst, hd, theta, 0, @intCast(n_tokens), start_pos, tree_a);
+        }
+    }
+}
+
 fn encodeMuseKvWriteSlice(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
@@ -688,6 +744,7 @@ fn encodeMuseKvWriteSlice(
     lb: *MuseLayerBuf,
     slot: i32,
     row_off: i32,
+    rope_row_off: i32,
     n_sub: i32,
     start_pos: i32,
     use_prefill_attn_mma: bool,
@@ -705,18 +762,22 @@ fn encodeMuseKvWriteSlice(
     const q_f32_off = ro * @as(usize, @intCast(nh * hd)) * @sizeOf(f32);
     const q_bf16_off = ro * @as(usize, @intCast(nh * hd)) * @sizeOf(u16);
     const kv_f32_off = ro * @as(usize, @intCast(nkv * hd)) * @sizeOf(f32);
+    const use_rope: i32 = if (lb.rope_table_idx >= 0) 1 else 0;
+    const rope_tbl: usize = if (lb.rope_table_idx >= 0) @intCast(lb.rope_table_idx) else 0;
+    const rope_off = (rope_tbl * eng.rope_table_stride_rows + @as(usize, @intCast(rope_row_off))) * @as(usize, @intCast(hd)) * @sizeOf(f32);
+    const rope_arg = vc.bo(eng.b_rope_cs, rope_off);
     const ce = vc.CmdEncoder.init(enc, ec);
 
     if (kv.format == .bf16) {
         var rope_meta = tree_meta.*;
         if (!use_prefill_attn_mma or is_tree) rope_meta.enabled |= 2;
-        ce.runTg(eng.pso_qk_rope_kv_bf16, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), kv.k_data, kv.v_data, nh, nkv, hd, kv.kv_cap, start_pos, lb.is_sliding, eng.sliding_window, lb.rope_theta, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_meta }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
+        ce.runTg(eng.pso_qk_rope_kv_bf16, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), kv.k_data, kv.v_data, nh, nkv, hd, kv.kv_cap, start_pos, lb.is_sliding, eng.sliding_window, use_rope, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_meta, rope_arg }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
     } else if (kv.format == .q4_gs32 and lb.is_sliding == 0) {
-        ce.runThreads(eng.pso_qk_rope_kv_q4, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), kv.k_data, kv.k_meta, kv.v_data, kv.v_meta, nh, nkv, hd, kv.kv_cap, start_pos, lb.rope_theta, eng.rms_norm_eps, eng.qk_scale_factor }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ @intCast(nh + nkv), 1, 1 });
+        ce.runThreads(eng.pso_qk_rope_kv_q4, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), kv.k_data, kv.k_meta, kv.v_data, kv.v_meta, nh, nkv, hd, kv.kv_cap, start_pos, use_rope, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_arg }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ @intCast(nh + nkv), 1, 1 });
     } else {
         var rope_meta = tree_meta.*;
         if (!use_prefill_attn_mma or is_tree) rope_meta.enabled |= 2;
-        ce.runTgB(eng.pso_qk_rope_only, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), nh, nkv, hd, start_pos, lb.rope_theta, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_meta }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
+        ce.runTgB(eng.pso_qk_rope_only, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), nh, nkv, hd, start_pos, use_rope, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_meta, rope_arg }, .{ @intCast(nh + nkv), @intCast(n_sub), 1 }, .{ 32, 1, 1 });
         eng.kv_psos.encodeWriteOff(enc, ec, kv, eng.b_k, kv_f32_off, eng.b_v, kv_f32_off, nkv, hd, start_pos, n_sub);
     }
 }
@@ -815,13 +876,14 @@ fn encodeMuseKvAndAttnSlice(
     lb: *MuseLayerBuf,
     slot: i32,
     row_off: i32,
+    rope_row_off: i32,
     n_sub: i32,
     start_pos: i32,
     use_prefill_attn_mma: bool,
     use_f16_prefill: i32,
     tree_meta_opt: ?*const MuseTreeMetaHost,
 ) i32 {
-    encodeMuseKvWriteSlice(enc, ec, eng, lb, slot, row_off, n_sub, start_pos, use_prefill_attn_mma, tree_meta_opt);
+    encodeMuseKvWriteSlice(enc, ec, eng, lb, slot, row_off, rope_row_off, n_sub, start_pos, use_prefill_attn_mma, tree_meta_opt);
     mtl.dmlx_mtl_enc_barrier(enc);
     return encodeMuseAttnSlice(enc, ec, eng, lb, slot, row_off, n_sub, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_meta_opt);
 }
@@ -1018,6 +1080,8 @@ fn runForwardImpl(
     var norm_tg: u32 = 256;
     while (norm_tg > @as(u32, @intCast(H)) and norm_tg > 32) norm_tg >>= 1;
 
+    fillMuseRopeTables(eng, start_pos, n_tokens, pair_n_b, pair_pos_b, tree_a, tree_b);
+
     if (token_ids) |tids| {
         const nt: usize = @intCast(n_tokens);
         @memcpy(vc.bufPtr(u32, eng.b_token_ids)[0..nt], tids[0..nt]);
@@ -1083,13 +1147,13 @@ fn runForwardImpl(
         mtl.dmlx_mtl_enc_barrier(enc.?);
         if (pair_n_b > 0) {
             const n_a = n_tokens - pair_n_b;
-            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, tree_a);
-            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, tree_b);
+            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 0, 0, 0, n_a, start_pos, false, tree_a);
+            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, n_a, pair_n_b, pair_pos_b, false, tree_b);
             mtl.dmlx_mtl_enc_barrier(enc.?);
             if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, use_f16_prefill, tree_a) != 0) return -1;
             if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
         } else {
-            if (encodeMuseKvAndAttnSlice(enc.?, &ec, eng, lb, eng.active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_a) != 0) return -1;
+            if (encodeMuseKvAndAttnSlice(enc.?, &ec, eng, lb, eng.active_slot, 0, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_a) != 0) return -1;
         }
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_attn)) return -1;
@@ -1351,6 +1415,7 @@ fn encodeMuseAneAttnSublayer(
     h_buf: ?*anyopaque,
     n_tokens: i32,
     start_pos: i32,
+    rope_row_off: i32,
     norm_tg: u32,
     use_f16_prefill: i32,
 ) i32 {
@@ -1370,7 +1435,7 @@ fn encodeMuseAneAttnSublayer(
     encodeMuseGateProj(enc, ec, eng, lb, n_tokens, use_prefill_attn_mma, use_f16_prefill);
     mtl.dmlx_mtl_enc_barrier(enc);
 
-    if (encodeMuseKvAndAttnSlice(enc, ec, eng, lb, eng.active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, null) != 0) {
+    if (encodeMuseKvAndAttnSlice(enc, ec, eng, lb, eng.active_slot, 0, rope_row_off, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, null) != 0) {
         return -1;
     }
 
@@ -1571,6 +1636,28 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         const lb = &eng.layers[i];
         lb.is_sliding = ld.is_sliding;
         lb.rope_theta = ld.rope_theta;
+        lb.rope_table_idx = -1;
+        if (ld.rope_theta > 0.0) {
+            var found: ?usize = null;
+            for (0..eng.rope_theta_count) |ti| {
+                if (eng.rope_thetas[ti] == ld.rope_theta) {
+                    found = ti;
+                    break;
+                }
+            }
+            if (found) |ti| {
+                lb.rope_table_idx = @intCast(ti);
+            } else {
+                if (eng.rope_theta_count >= eng.rope_thetas.len) {
+                    eng.deinit();
+                    std.heap.c_allocator.destroy(eng);
+                    return null;
+                }
+                eng.rope_thetas[eng.rope_theta_count] = ld.rope_theta;
+                lb.rope_table_idx = @intCast(eng.rope_theta_count);
+                eng.rope_theta_count += 1;
+            }
+        }
         lb.input_ln = wrapTensorCopy(dev_nn, ld.input_ln_f32, &res_list);
         lb.post_attn_ln = wrapTensorCopy(dev_nn, ld.post_attn_ln_f32, &res_list);
         lb.pre_ffn_ln = wrapTensorCopy(dev_nn, ld.pre_ffn_ln_f32, &res_list);
@@ -1622,6 +1709,14 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     const KV: usize = @as(usize, @intCast(desc.num_kv_heads)) * hd;
 
     eng.b_token_ids = vc.allocShared(dev_nn, 2 * T_ANE * @sizeOf(u32), &res_list);
+    eng.rope_table_stride_rows = 2 * T_ANE;
+    const rope_tables = @max(eng.rope_theta_count, @as(usize, 1));
+    eng.b_rope_cs = vc.allocShared(dev_nn, rope_tables * eng.rope_table_stride_rows * hd * @sizeOf(f32), &res_list);
+    if (eng.b_token_ids == null or eng.b_rope_cs == null) {
+        eng.deinit();
+        std.heap.c_allocator.destroy(eng);
+        return null;
+    }
     eng.b_h0 = vc.allocShared(dev_nn, T * H * @sizeOf(f32), &res_list);
     eng.b_h1 = vc.allocShared(dev_nn, T * H * @sizeOf(f32), &res_list);
     eng.b_norm_f32 = vc.allocPrivate(dev_nn, T_ANE * H * @sizeOf(f32), &res_list);
@@ -1672,6 +1767,12 @@ pub export fn muse_glimmer_native_destroy(eng_opt: ?*c_api.OpaqueHandle) callcon
     const eng = fromHandle(eng_opt) orelse return;
     eng.deinit();
     std.heap.c_allocator.destroy(eng);
+}
+
+pub export fn muse_glimmer_native_set_max_kv_capacity(eng_opt: ?*c_api.OpaqueHandle, max_cap: i32) callconv(.c) void {
+    const eng = fromHandle(eng_opt) orelse return;
+    if (max_cap <= 0) return;
+    eng.max_kv_capacity = @max(max_cap, eng.kv_capacity);
 }
 
 pub export fn muse_glimmer_native_select_slot(eng_opt: ?*c_api.OpaqueHandle, slot: i32) callconv(.c) i32 {
@@ -2035,6 +2136,7 @@ pub export fn muse_glimmer_native_prefill_ane(
 
     const nt_u: usize = @intCast(n_tokens);
     @memcpy(vc.bufPtr(u32, eng.b_token_ids)[0..nt_u], token_ids[0..nt_u]);
+    fillMuseRopeTables(eng, start_pos, n_tokens, 0, 0, null, null);
 
     const ane_y = [2]?*anyopaque{
         ane_split_mod.ane_split_output_buf(ane, 0),
@@ -2074,7 +2176,7 @@ pub export fn muse_glimmer_native_prefill_ane(
             if (is_first) {
                 encodeMuseEmbedAndLn0(enc, &ec, c.eng, @as(usize, @intCast(row_off)) * @sizeOf(u32), c.eng.b_ane_h[h], rows, c.norm_tg, c.use_f16_prefill);
             }
-            return encodeMuseAneAttnSublayer(enc, &ec, c.eng, li, c.eng.b_ane_h[h], rows, c.start_pos + row_off, c.norm_tg, c.use_f16_prefill);
+            return encodeMuseAneAttnSublayer(enc, &ec, c.eng, li, c.eng.b_ane_h[h], rows, c.start_pos + row_off, row_off, c.norm_tg, c.use_f16_prefill);
         }
         pub fn packAndTail(c: *MuseAneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, _: i32) c_int {
             const packFn = if (c.use_f16_prefill != 0) &ane_split_mod.ane_split_pack_buf_f16 else &ane_split_mod.ane_split_pack_buf;

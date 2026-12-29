@@ -950,17 +950,15 @@ inline void muse_qk_norm_rope_simd_impl(
     device float *q_buf, device float *k_buf, device const float *v_buf,
     device bfloat *k_cache, device bfloat *v_cache, device bfloat *q_bf16,
     int n_heads, int n_kv_heads, int head_dim, int kv_cap, int start_pos,
-    int is_sliding, float rope_theta, float eps, float qk_scale,
-    constant MuseTreeMeta &tree, uint2 tgid, uint lane
+    int is_sliding, int use_rope, float eps, float qk_scale,
+    constant MuseTreeMeta &tree, const device float *rope_cs, uint2 tgid, uint lane
 ) {
     const int h = int(tgid.x);
     const int t_idx = int(tgid.y);
     if (h >= n_heads + n_kv_heads) return;
     const int half_d = head_dim >> 1;
     const int kv_pos = start_pos + t_idx;
-    const int pos = start_pos + ((tree.enabled & 1u) != 0u ? int(tree.depth[t_idx]) : t_idx);
     const bool write_qb = ((tree.enabled & 2u) == 0u);
-    const float inv_log_theta = (rope_theta > 0.0f) ? (-log2(rope_theta) / float(head_dim)) : 0.0f;
 
     const bool is_q = (h < n_heads);
     const int lh = is_q ? h : (h - n_heads);
@@ -977,10 +975,10 @@ inline void muse_qk_norm_rope_simd_impl(
     device bfloat *kc = WRITE_KV ? (k_cache + ((size_t)lh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim) : nullptr;
     device bfloat *vc = WRITE_KV ? (v_cache + ((size_t)lh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim) : nullptr;
 
-    if (rope_theta > 0.0f) {
+    if (use_rope != 0) {
+        const device float *cs_row = rope_cs + (size_t)t_idx * (size_t)head_dim;
         for (int d = int(lane); d < half_d; d += 32) {
-            const float freq = float(pos) * exp2(float(2 * d) * inv_log_theta);
-            const float c = cos(freq), s = sin(freq);
+            const float c = cs_row[d], s = cs_row[d + half_d];
             const float x0 = vec[d] * inv_rms, x1 = vec[d + half_d] * inv_rms;
             const float r0 = x0 * c - x1 * s, r1 = x1 * c + x0 * s;
             vec[d] = r0; vec[d + half_d] = r1;
@@ -1010,13 +1008,14 @@ kernel void muse_qk_norm_rope_kv_bf16(
     constant int &n_heads [[buffer(5)]], constant int &n_kv_heads [[buffer(6)]], constant int &head_dim [[buffer(7)]],
     constant int &kv_cap [[buffer(8)]], constant int &start_pos [[buffer(9)]],
     constant int &is_sliding [[buffer(10)]], constant int &sliding_window [[buffer(11)]],
-    constant float &rope_theta [[buffer(12)]], constant float &eps [[buffer(13)]], constant float &qk_scale [[buffer(14)]],
+    constant int &use_rope [[buffer(12)]], constant float &eps [[buffer(13)]], constant float &qk_scale [[buffer(14)]],
     device bfloat *q_bf16 [[buffer(15)]], constant MuseTreeMeta &tree [[buffer(16)]],
+    const device float *rope_cs [[buffer(17)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
 {
     (void)sliding_window;
     muse_qk_norm_rope_simd_impl<true>(q_buf, k_buf, v_buf, k_cache, v_cache, q_bf16,
-        n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, rope_theta, eps, qk_scale, tree, tgid, lane);
+        n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, use_rope, eps, qk_scale, tree, rope_cs, tgid, lane);
 }
 
 // Fused QK-Norm + Q * qk_scale + optional RoPE + Q4_GS32 KV quantize/write.
@@ -1026,8 +1025,9 @@ kernel void muse_qk_norm_rope_kv_q4_gs32(
     device uint *v_q4 [[buffer(5)]], device bfloat2 *v_sb [[buffer(6)]],
     constant int &n_heads [[buffer(7)]], constant int &n_kv_heads [[buffer(8)]], constant int &head_dim [[buffer(9)]],
     constant int &kv_cap [[buffer(10)]], constant int &start_pos [[buffer(11)]],
-    constant float &rope_theta [[buffer(12)]], constant float &eps [[buffer(13)]], constant float &qk_scale [[buffer(14)]],
-    device bfloat *q_bf16 [[buffer(15)]], uint2 gid [[thread_position_in_grid]])
+    constant int &use_rope [[buffer(12)]], constant float &eps [[buffer(13)]], constant float &qk_scale [[buffer(14)]],
+    device bfloat *q_bf16 [[buffer(15)]], const device float *rope_cs [[buffer(16)]],
+    uint2 gid [[thread_position_in_grid]])
 {
     const int h = int(gid.x), t_idx = int(gid.y);
     if (h >= n_heads + n_kv_heads) return;
@@ -1041,11 +1041,10 @@ kernel void muse_qk_norm_rope_kv_q4_gs32(
     for (int d = 0; d < head_dim; ++d) sum_sq += vec[d] * vec[d];
     const float inv_rms = rsqrt(sum_sq / float(head_dim) + eps) * (is_q ? qk_scale : 1.0f);
     for (int d = 0; d < head_dim; ++d) vec[d] *= inv_rms;
-    if (rope_theta > 0.0f) {
+    if (use_rope != 0) {
+        const device float *cs_row = rope_cs + (size_t)t_idx * (size_t)head_dim;
         for (int d = 0; d < half_d; ++d) {
-            const float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
-            float s;
-            const float c = sincos(freq, s);
+            const float c = cs_row[d], s = cs_row[d + half_d];
             const float x0 = vec[d], x1 = vec[d + half_d];
             vec[d] = x0 * c - x1 * s; vec[d + half_d] = x1 * c + x0 * s;
         }
@@ -1088,12 +1087,13 @@ kernel void muse_qk_norm_rope_kv_q4_gs32(
 kernel void muse_qk_norm_rope_only(
     device float *q_buf [[buffer(0)]], device float *k_buf [[buffer(1)]],
     constant int &n_heads [[buffer(2)]], constant int &n_kv_heads [[buffer(3)]], constant int &head_dim [[buffer(4)]],
-    constant int &start_pos [[buffer(5)]], constant float &rope_theta [[buffer(6)]], constant float &eps [[buffer(7)]],
+    constant int &start_pos [[buffer(5)]], constant int &use_rope [[buffer(6)]], constant float &eps [[buffer(7)]],
     constant float &qk_scale [[buffer(8)]], device bfloat *q_bf16 [[buffer(9)]], constant MuseTreeMeta &tree [[buffer(10)]],
+    const device float *rope_cs [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
 {
     muse_qk_norm_rope_simd_impl<false>(q_buf, k_buf, nullptr, nullptr, nullptr, q_bf16,
-        n_heads, n_kv_heads, head_dim, 1, start_pos, 0, rope_theta, eps, qk_scale, tree, tgid, lane);
+        n_heads, n_kv_heads, head_dim, 1, start_pos, 0, use_rope, eps, qk_scale, tree, rope_cs, tgid, lane);
 }
 
 // Unified HD=128 4-GQA-heads/TG SDPA (single-pass gated & split-tree stage 1, BF16 & Q8_GS32).

@@ -420,7 +420,7 @@ pub fn configurePagedKv(
         if (!pso_ready) return -1;
         const max_cap: u32 = if (max_seq > 0) @intCast(max_seq) else 262_144;
         if (store_slot.*) |pkv| {
-            if (pkv.geom.max_seq < max_cap) {
+            if (pkv.geom.max_seq != max_cap) {
                 pkv.deinit();
                 store_slot.* = null;
                 engaged.* = false;

@@ -76,7 +76,7 @@ pub fn load(
             .head_dim = runner.weights.cfg.head_dim,
             .vocab_size = runner.weights.cfg.vocab_size,
             .hidden_size = runner.weights.cfg.hidden_size,
-            .max_position_embeddings = 262_144,
+            .max_position_embeddings = runner.weights.cfg.max_position_embeddings,
         },
     );
 }

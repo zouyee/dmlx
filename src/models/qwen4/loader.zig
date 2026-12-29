@@ -26,6 +26,7 @@ pub const Qwen4Config = struct {
     hidden_size: u32 = 2048,
     num_hidden_layers: u32 = 40,
     vocab_size: u32 = 248320,
+    max_position_embeddings: u32 = 1_048_576,
     tie_word_embeddings: bool = false,
     rms_norm_eps: f32 = 1e-6,
 
@@ -137,6 +138,7 @@ pub fn parseQwen4Config(allocator: std.mem.Allocator, json_text: []const u8) !Qw
     cfg.hidden_size = jh.nestedIntDefault(u32, text, obj, "hidden_size", cfg.hidden_size);
     cfg.num_hidden_layers = jh.nestedIntDefault(u32, text, obj, "num_hidden_layers", cfg.num_hidden_layers);
     cfg.vocab_size = jh.nestedIntDefault(u32, text, obj, "vocab_size", cfg.vocab_size);
+    cfg.max_position_embeddings = jh.nestedIntDefault(u32, text, obj, "max_position_embeddings", cfg.max_position_embeddings);
     cfg.tie_word_embeddings = jh.nestedBoolDefault(text, obj, "tie_word_embeddings", cfg.tie_word_embeddings);
     cfg.rms_norm_eps = jh.nestedFloatDefault(f32, text, obj, "rms_norm_eps", cfg.rms_norm_eps);
 
@@ -277,6 +279,7 @@ test "parseQwen4Config: parses Qwen4-35B-A3B config fields accurately" {
         \\    "hidden_size": 2048,
         \\    "num_hidden_layers": 40,
         \\    "vocab_size": 248320,
+        \\    "max_position_embeddings": 1048576,
         \\    "eos_token_id": 248044,
         \\    "full_attention_interval": 4,
         \\    "num_attention_heads": 16,
@@ -329,6 +332,7 @@ test "parseQwen4Config: parses Qwen4-35B-A3B config fields accurately" {
 
     try std.testing.expectEqual(@as(u32, 2048), cfg.hidden_size);
     try std.testing.expectEqual(@as(u32, 40), cfg.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 1_048_576), cfg.max_position_embeddings);
     try std.testing.expectEqual(@as(u32, 8192), cfg.hyperWidth());
     try std.testing.expectEqual(@as(usize, 64), cfg.rotaryDims());
     try std.testing.expect(cfg.gdn_sigmoid_gate);

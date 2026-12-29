@@ -537,7 +537,7 @@ pub const Qwen38NativeRunner = struct {
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
         };
         try self.clearStates();
-        self.configureKvQuant(runtime_config.defaultKvQuantBits());
+        self.configureKvQuant(runtime_config.defaultKvQuantBits(), self.cfg.max_position_embeddings);
         _ = self.ensureAneSplit();
         return self;
     }
@@ -654,10 +654,12 @@ pub const Qwen38NativeRunner = struct {
         std.log.info("[qwen38_native] Zero-MLX native {s} enabled (dir={s}, taps={any})", .{ label, drafter_dir, taps });
     }
 
-    pub fn configureKvQuant(self: *Qwen38NativeRunner, bits: u8) void {
-        const rc = q38_nv.qwen38_native_configure_kv_quant(self.eng, @intCast(bits), 262144);
+    pub fn configureKvQuant(self: *Qwen38NativeRunner, bits: u8, max_seq_len: usize) void {
+        const model_max: usize = @max(@as(usize, self.cfg.max_position_embeddings), 4096);
+        const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
+        const rc = q38_nv.qwen38_native_configure_kv_quant(self.eng, @intCast(bits), @intCast(eff_max));
         if (rc != 0) {
-            std.log.warn("[qwen38_native] configureKvQuant(bits={d}) failed (rc={d})", .{ bits, rc });
+            std.log.warn("[qwen38_native] configureKvQuant(bits={d}, max_seq={d}) failed (rc={d})", .{ bits, eff_max, rc });
         }
     }
 

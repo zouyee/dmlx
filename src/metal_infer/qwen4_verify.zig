@@ -450,12 +450,10 @@ const Qwen4EngineImpl = struct {
     p_gdn_out_gate: ?*anyopaque = null,
     p_gdn_commit_ssm_bg: ?*anyopaque = null,
     p_full_qkv_rope: ?*anyopaque = null,
-    p_full_qkv_mrope: ?*anyopaque = null,
     p_full_sdpa_gate: ?*anyopaque = null,
     p_full_dense_sdpa_split: ?*anyopaque = null,
     p_full_dense_sdpa_split_mma: ?*anyopaque = null,
     p_qsa_norm_rope: ?*anyopaque = null,
-    p_qsa_norm_mrope: ?*anyopaque = null,
     p_qsa_block_scores: ?*anyopaque = null,
     p_qsa_topk_blocks: ?*anyopaque = null,
     p_qsa_build_blocks: ?*anyopaque = null,
@@ -474,7 +472,7 @@ const Qwen4EngineImpl = struct {
     paged_psos: paged_kv_mod.PagedKvPipelines = .{},
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
-    paged_kv_max_seq: u32 = 262_144,
+    paged_kv_max_seq: u32 = 1_048_576,
     pending_paged_seal_start: u32 = 0,
     pending_paged_seal_count: u32 = 0,
     p_kv_compact: ?*anyopaque = null,
@@ -581,8 +579,7 @@ const Qwen4EngineImpl = struct {
     b_argmax_ids: ?*anyopaque = null,
     b_conv_anc: ?*anyopaque = null,
     b_dfs_tape: ?*anyopaque = null,
-    b_positions: ?*anyopaque = null,
-    b_mrope_cs: ?*anyopaque = null,
+    b_rope_cs: ?*anyopaque = null,
     b_row_parent: ?*anyopaque = null,
     b_acc_path: ?*anyopaque = null,
     b_deferred_acc_path: ?*anyopaque = null,
@@ -1148,12 +1145,10 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_gdn_out_gate", .kernel = "q4_gdn_out_gate" },
         .{ .field = "p_gdn_commit_ssm_bg", .kernel = "q4_gdn_commit_ssm_bg" },
         .{ .field = "p_full_qkv_rope", .kernel = "q4_full_qkv_norm_rope_kvwrite" },
-        .{ .field = "p_full_qkv_mrope", .kernel = "q4_full_qkv_norm_mrope_kvwrite", .required = false },
         .{ .field = "p_full_sdpa_gate", .kernel = "q4_full_tree_sdpa_gate" },
         .{ .field = "p_full_dense_sdpa_split", .kernel = "q4_full_dense_tree_sdpa_split" },
         .{ .field = "p_full_dense_sdpa_split_mma", .kernel = "q4_full_dense_tree_sdpa_split_mma", .required = false },
         .{ .field = "p_qsa_norm_rope", .kernel = "q4_qsa_norm_rope" },
-        .{ .field = "p_qsa_norm_mrope", .kernel = "q4_qsa_norm_mrope", .required = false },
         .{ .field = "p_qsa_block_scores", .kernel = "q4_qsa_block_scores" },
         .{ .field = "p_qsa_topk_blocks", .kernel = "q4_qsa_topk_blocks" },
         .{ .field = "p_qsa_build_blocks", .kernel = "q4_qsa_build_blocks", .required = false },
@@ -1347,8 +1342,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .slot = &e.b_argmax_ids, .bytes = Q4_MAX_L * 4 },
         .{ .slot = &e.b_conv_anc, .bytes = Q4_MAX_PREFILL * 4 * 4 },
         .{ .slot = &e.b_dfs_tape, .bytes = Q4_MAX_SLOTS * 64 * 4 },
-        .{ .slot = &e.b_positions, .bytes = Q4_MAX_PREFILL * 4 },
-        .{ .slot = &e.b_mrope_cs, .bytes = Q4_MAX_PREFILL * 64 * 4 },
+        .{ .slot = &e.b_rope_cs, .bytes = Q4_MAX_PREFILL * 64 * 4 },
         .{ .slot = &e.b_row_parent, .bytes = Q4_MAX_PREFILL * 4 },
         .{ .slot = &e.b_acc_path, .bytes = Q4_MAX_SLOTS * Q4_MAX_L * 4 },
         .{ .slot = &e.b_deferred_acc_path, .bytes = Q4_MAX_SLOTS * Q4_MAX_L * 4 },
@@ -2244,8 +2238,6 @@ fn encodeQ4QsaSelectAndSdpa(
     paged_tv_off: usize,
     is_tree: bool,
     S: u32,
-    qsa_pos: u32,
-    use_mrope: bool,
     used_qsa_btopk: *[Q4_MAX_FULL]i32,
     ple_pending_p: *bool,
 ) i32 {
@@ -2259,11 +2251,7 @@ fn encodeQ4QsaSelectAndSdpa(
     const btopk: u32 = @intCast(fs.qsa_block_topk);
 
     const ce0 = vc.CmdEncoder.init(enc_p.*.?, ec);
-    if (use_mrope and e.p_qsa_norm_mrope != null) {
-        ce0.runTgB(e.p_qsa_norm_mrope, .{ e.b_full_all, lb.full_idx_q_norm, e.b_mrope_cs, e.b_qsa_q, S, apc, iqo }, .{ 4, S, 1 }, .{ 128, 1, 1 });
-    } else {
-        ce0.runTgB(e.p_qsa_norm_rope, .{ e.b_full_all, lb.full_idx_q_norm, e.b_qsa_q, S, qsa_pos, apc, iqo, e.rope_theta }, .{ 4, S, 1 }, .{ 128, 1, 1 });
-    }
+    ce0.runTgB(e.p_qsa_norm_rope, .{ e.b_full_all, lb.full_idx_q_norm, e.b_rope_cs, e.b_qsa_q, S, apc, iqo }, .{ 4, S, 1 }, .{ 128, 1, 1 });
 
     const top_b_buf = if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10 and e.b_qsa_top_b_save[fi - 5] != null)
         e.b_qsa_top_b_save[fi - 5]
@@ -2771,7 +2759,7 @@ fn verifyTreeBatchImpl(
     const pa_dst = vc.bufPtr(i32, e.b_ple_anc);
     const ca_dst = vc.bufPtr(i32, e.b_conv_anc);
     const dt_dst = vc.bufPtr(i32, e.b_dfs_tape);
-    const pos_dst = vc.bufPtr(i32, e.b_positions);
+    const rope_dst = vc.bufPtr(f32, e.b_rope_cs);
     const rp_dst = vc.bufPtr(i32, e.b_row_parent);
 
     var is_chain = [_]bool{false} ** Q4_MAX_SLOTS;
@@ -2788,7 +2776,7 @@ fn verifyTreeBatchImpl(
         }
         @memcpy(ca_dst[off * 4 ..][0 .. sb * 4], inp.conv_anc[0 .. sb * 4]);
         @memcpy(dt_dst[b * 64 ..][0..@intCast(inp.dfs_len)], inp.dfs_tape[0..@intCast(inp.dfs_len)]);
-        @memcpy(pos_dst[off..][0..sb], inp.positions[0..sb]);
+        vc.fillRopeCosSinPacked(rope_dst + off * 64, inp.positions[0..sb], 64, e.rope_theta);
         @memcpy(rp_dst[off..][0..sb], inp.row_parent[0..sb]);
 
         var chain = (inp.dfs_len == @as(i32, @intCast(sb)));
@@ -3040,11 +3028,11 @@ fn verifyTreeBatchImpl(
                 const old_kv: u32 = @intCast(fs.old_kv_len);
                 const prefix_tail: u32 = old_kv & 15;
                 const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 2 * 256 * @sizeOf(u16);
-                vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_positions, e.b_full_q, vc.bo(ly.b_tail_k, rot_byte_off), vc.bo(ly.b_tail_v, rot_byte_off), e.full_raw_k[fi], ly.b_tail_k, ly.b_tail_v, [5]u32{ S, prefix_tail, apc, rko, 1 }, e.rope_theta }, .{ 18, S, 1 }, .{ 256, 1, 1 });
+                vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_rope_cs, e.b_full_q, vc.bo(ly.b_tail_k, rot_byte_off), vc.bo(ly.b_tail_v, rot_byte_off), e.full_raw_k[fi], ly.b_tail_k, ly.b_tail_v, [5]u32{ S, prefix_tail, apc, rko, 1 } }, .{ 18, S, 1 }, .{ 256, 1, 1 });
 
                 const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
                 if (fs.qsa_n_complete > fs.qsa_block_topk and fs.qsa_n_complete <= qsa_cap_i and fs.qsa_block_topk > 0 and fs.qsa_block_topk <= 512) {
-                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs, .{}, .{}, .{}, .{}, true, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, true, S, old_kv, false, &used_qsa_btopk, &ple_pending) != 0) return -1;
+                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs, .{}, .{}, .{}, .{}, true, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, true, S, &used_qsa_btopk, &ple_pending) != 0) return -1;
                 } else {
                     if (pkv.mode == .tiered_nvme) pkv.finishAsyncPrefetch() catch return -1;
                     const n_phys_blocks: u32 = old_kv >> 4;
@@ -3063,11 +3051,11 @@ fn verifyTreeBatchImpl(
                         const off: usize = row_off[b];
                         const sb = S_slot[b];
                         const fs = &inputs[b].full_states[fi];
-                        ce_f.runTg(e.p_full_qkv_rope, .{ vc.bo(e.b_full_all, off * @as(usize, apc) * 2), lb.full_q_norm, lb.full_k_norm, vc.bo(e.b_positions, off * @sizeOf(i32)), vc.bo(e.b_full_q, off * 4096 * 2), full_k[b][fi], full_v[b][fi], vc.bo(e.full_raw_k[fi], off * 128 * 2), sb, @as(u32, @intCast(fs.old_kv_len - fs.prefix_len)), @as(u32, @intCast(fs.kv_cap)), apc, rko, e.rope_theta }, .{ 18, sb, 1 }, .{ 256, 1, 1 });
+                        ce_f.runTg(e.p_full_qkv_rope, .{ vc.bo(e.b_full_all, off * @as(usize, apc) * 2), lb.full_q_norm, lb.full_k_norm, vc.bo(e.b_rope_cs, off * 64 * @sizeOf(f32)), vc.bo(e.b_full_q, off * 4096 * 2), full_k[b][fi], full_v[b][fi], vc.bo(e.full_raw_k[fi], off * 128 * 2), sb, @as(u32, @intCast(fs.old_kv_len - fs.prefix_len)), @as(u32, @intCast(fs.kv_cap)), apc, rko }, .{ 18, sb, 1 }, .{ 256, 1, 1 });
                     }
 
                     if (qsa_active) {
-                        if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], false, null, 0, null, 0, true, S, @intCast(fs0.old_kv_len), false, &used_qsa_btopk, &ple_pending) != 0) return -1;
+                        if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], false, null, 0, null, 0, true, S, &used_qsa_btopk, &ple_pending) != 0) return -1;
                     } else {
                         ce_f.barrier();
                         var any_short = false;
@@ -3882,11 +3870,11 @@ fn prefillBatchImpl(
     const ple_dst = vc.bufBytes(e.b_ple_emb_in);
     const pa_dst = vc.bufPtr(i32, e.b_ple_anc);
     const ca_dst = vc.bufPtr(i32, e.b_conv_anc);
-    const pos_dst = vc.bufPtr(i32, e.b_positions);
+    const rope_dst = vc.bufPtr(f32, e.b_rope_cs);
     const rp_dst = vc.bufPtr(i32, e.b_row_parent);
     const use_mrope = single_mode and inputs[0].mrope_cos_sin != null;
     if (use_mrope) {
-        @memcpy(vc.bufPtr(f32, e.b_mrope_cs)[0 .. @as(usize, S) * 64], inputs[0].mrope_cos_sin.?[0 .. @as(usize, S) * 64]);
+        @memcpy(rope_dst[0 .. @as(usize, S) * 64], inputs[0].mrope_cos_sin.?[0 .. @as(usize, S) * 64]);
     }
     for (0..bs) |b| {
         const inp = &inputs[b];
@@ -3900,9 +3888,11 @@ fn prefillBatchImpl(
             @memcpy(ple_dst[off * 2048 * 2 ..][0 .. sb * 2048 * 2], ple_src[0 .. sb * 2048 * 2]);
             @memcpy(pa_dst[off * 4 ..][0 .. sb * 4], inp.ple_anc.?[0 .. sb * 4]);
         }
+        if (!use_mrope) {
+            vc.fillRopeCosSinPackedSeq(rope_dst + off * 64, inp.start_pos, sb, 64, e.rope_theta);
+        }
         for (0..sb) |r| {
             const ri: i32 = @intCast(r);
-            pos_dst[off + r] = inp.start_pos + ri;
             rp_dst[off + r] = if (r == 0) -1 else (ri - 1);
             for (0..4) |j| ca_dst[(off + r) * 4 + j] = ri - 3 + @as(i32, @intCast(j));
         }
@@ -4134,7 +4124,7 @@ fn prefillBatchImpl(
                     encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, rot_row0, 0);
                     mtl.dmlx_mtl_enc_barrier(enc);
                 }
-                vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_positions, e.b_full_q, e.b_paged_tk_rot, e.b_paged_tv_rot, e.full_raw_k[fi], e.b_paged_k_stage, e.b_paged_v_stage, [5]u32{ S, tail_before, all_cols, raw_k_off, 1 }, e.rope_theta }, .{ 18, S, 1 }, .{ 256, 1, 1 });
+                vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_rope_cs, e.b_full_q, e.b_paged_tk_rot, e.b_paged_tv_rot, e.full_raw_k[fi], e.b_paged_k_stage, e.b_paged_v_stage, [5]u32{ S, tail_before, all_cols, raw_k_off, 1 } }, .{ 18, S, 1 }, .{ 256, 1, 1 });
 
                 // Seal newly completed 16-token blocks and save leftover tail back to per-layer buffer.
                 if (seal_n > 0) {
@@ -4167,7 +4157,7 @@ fn prefillBatchImpl(
                     fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
                     fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
                 {
-                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, .{}, .{}, .{}, .{}, true, e.b_paged_tk_rot, 0, e.b_paged_tv_rot, 0, false, S, @intCast(inputs[0].start_pos), use_mrope, &used_qsa_btopk, &ple_pending) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, .{}, .{}, .{}, .{}, true, e.b_paged_tk_rot, 0, e.b_paged_tv_rot, 0, false, S, &used_qsa_btopk, &ple_pending) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
                 } else {
                     encodeQ4PagedHq8Sdpa(e, enc.?, &ec, ly, e.b_paged_tk_rot, 0, e.b_paged_tv_rot, 0, null, S, old_kv >> 4, 0, false, false, tail_before, all_cols);
                 }
@@ -4179,16 +4169,11 @@ fn prefillBatchImpl(
                 }
             } else {
                 const ce_pf_qkv = vc.CmdEncoder.init(enc.?, &ec);
-                if (use_mrope and e.p_full_qkv_mrope != null) {
-                    const fs0 = &inputs[0].full_states[fi];
-                    ce_pf_qkv.runTg(e.p_full_qkv_mrope, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_mrope_cs, e.b_full_q, full_k[0][fi], full_v[0][fi], e.full_raw_k[fi], S, @as(u32, @intCast(fs0.old_kv_len - fs0.prefix_len)), @as(u32, @intCast(fs0.kv_cap)), all_cols, raw_k_off }, .{ 18, S, 1 }, .{ 256, 1, 1 });
-                } else {
-                    for (0..bs) |b| {
-                        const off: usize = row_off[b];
-                        const sb = S_slot[b];
-                        const fs = &inputs[b].full_states[fi];
-                        ce_pf_qkv.runTg(e.p_full_qkv_rope, .{ vc.bo(e.b_full_all, off * @as(usize, all_cols) * 2), lb.full_q_norm, lb.full_k_norm, vc.bo(e.b_positions, off * @sizeOf(i32)), vc.bo(e.b_full_q, off * 4096 * 2), full_k[b][fi], full_v[b][fi], vc.bo(e.full_raw_k[fi], off * 128 * 2), sb, @as(u32, @intCast(fs.old_kv_len - fs.prefix_len)), @as(u32, @intCast(fs.kv_cap)), all_cols, raw_k_off, e.rope_theta }, .{ 18, sb, 1 }, .{ 256, 1, 1 });
-                    }
+                for (0..bs) |b| {
+                    const off: usize = row_off[b];
+                    const sb = S_slot[b];
+                    const fs = &inputs[b].full_states[fi];
+                    ce_pf_qkv.runTg(e.p_full_qkv_rope, .{ vc.bo(e.b_full_all, off * @as(usize, all_cols) * 2), lb.full_q_norm, lb.full_k_norm, vc.bo(e.b_rope_cs, off * 64 * @sizeOf(f32)), vc.bo(e.b_full_q, off * 4096 * 2), full_k[b][fi], full_v[b][fi], vc.bo(e.full_raw_k[fi], off * 128 * 2), sb, @as(u32, @intCast(fs.old_kv_len - fs.prefix_len)), @as(u32, @intCast(fs.kv_cap)), all_cols, raw_k_off }, .{ 18, sb, 1 }, .{ 256, 1, 1 });
                 }
                 ce_pf_qkv.barrier();
 
@@ -4224,7 +4209,7 @@ fn prefillBatchImpl(
                             fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
                             fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
                         {
-                            if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], false, null, 0, null, 0, false, S, @intCast(inputs[0].start_pos), use_mrope, &used_qsa_btopk, &ple_pending) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
+                            if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], false, null, 0, null, 0, false, S, &used_qsa_btopk, &ple_pending) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
                         } else if (S >= 8 and e.prefill_attn != null) {
                             if (!encodeQ4PrefillAttnSlot(e, enc.?, &ec, 0, 0, 0, full_k[0][fi], full_v[0][fi], full_pk[0][fi], full_pv[0][fi], S, old_kv, kv_cap, all_cols, pref_len, pref_cap)) return failPrefillDrain(e, &ple_pending, &enc, &cb);
                             mtl.dmlx_mtl_enc_barrier(enc);
@@ -4632,4 +4617,128 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
         }
     }
     try std.testing.expect(found_needle);
+}
+
+test "Qwen4 GPU RoPE and QSA kernels match f64 host reference at 1M token positions" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = compileQ4VerifyLib(dev, "q4_rope_1m_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_qkv = shim.makePso(dev, lib, "q4_full_qkv_norm_rope_kvwrite", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_qkv);
+    const p_qsa = shim.makePso(dev, lib, "q4_qsa_norm_rope", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_qsa);
+
+    const bf16Of = struct {
+        fn f(v: f32) u16 {
+            const u: u32 = @bitCast(v);
+            return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+        }
+    }.f;
+    const f32Of = struct {
+        fn f(b: u16) f32 {
+            return @bitCast(@as(u32, b) << 16);
+        }
+    }.f;
+
+    const S: u32 = 2;
+    const apc: u32 = 9856; // 8192 (16*512 Q+gate) + 512 (2*256 K) + 512 (2*256 V) + 512 (4*128 idx_q) + 128 (raw_k)
+    const idx_q_off: u32 = 9216;
+    const raw_k_off: u32 = 9728;
+    const kv_cap: u32 = 4;
+    const old_kv_len: u32 = 1;
+    const positions = [_]i32{ 1_048_574, 1_048_575 };
+    const theta: f32 = 10_000_000.0;
+
+    const b_all = shim.allocBuf(dev, @as(usize, S) * apc * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_all);
+    const b_qn = shim.allocBuf(dev, 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qn);
+    const b_kn = shim.allocBuf(dev, 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_kn);
+    const b_in = shim.allocBuf(dev, 128 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_in);
+    const b_cs = shim.allocBuf(dev, @as(usize, S) * 64 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_cs);
+    const b_q = shim.allocBuf(dev, @as(usize, S) * 16 * 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_ks = shim.allocBuf(dev, 2 * @as(usize, kv_cap) * 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ks);
+    const b_vs = shim.allocBuf(dev, 2 * @as(usize, kv_cap) * 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_vs);
+    const b_rk = shim.allocBuf(dev, @as(usize, S) * 128 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_rk);
+    const b_qsa = shim.allocBuf(dev, @as(usize, S) * 4 * 128 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qsa);
+
+    const all_p = vc.bufPtr(u16, b_all);
+    for (0..@as(usize, S) * apc) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.1;
+        all_p[i] = bf16Of(v);
+    }
+    const qn_p = vc.bufPtr(u16, b_qn);
+    const kn_p = vc.bufPtr(u16, b_kn);
+    const in_p = vc.bufPtr(u16, b_in);
+    for (0..256) |d| {
+        qn_p[d] = bf16Of(1.0);
+        kn_p[d] = bf16Of(1.0);
+    }
+    for (0..128) |d| in_p[d] = bf16Of(1.0);
+
+    const cs_p = vc.bufPtr(f32, b_cs);
+    vc.fillRopeCosSinPacked(cs_p, &positions, 64, theta);
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
+    ce.runTg(p_qkv, .{ b_all, b_qn, b_kn, b_cs, b_q, b_ks, b_vs, b_rk, S, old_kv_len, kv_cap, apc, raw_k_off }, .{ 18, S, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_qsa, .{ b_all, b_in, b_cs, b_qsa, S, apc, idx_q_off }, .{ 4, S, 1 }, .{ 128, 1, 1 });
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_rope_1m_t"));
+
+    // Verify Q head 0 and QSA head 0 at row 1 (pos = 1,048,575) against f64 CPU reference.
+    const row1_q_src = all_p[apc .. apc + 256];
+    var ssq: f64 = 0.0;
+    for (0..256) |d| {
+        const x: f64 = f32Of(row1_q_src[d]);
+        ssq += x * x;
+    }
+    const inv_rms: f32 = @floatCast(1.0 / @sqrt(ssq / 256.0 + 1e-6));
+    const q_out_p = vc.bufConstPtr(u16, b_q);
+    for (0..64) |d| {
+        const pair = d & 31;
+        const x0 = f32Of(bf16Of(f32Of(row1_q_src[pair]) * inv_rms));
+        const x1 = f32Of(bf16Of(f32Of(row1_q_src[pair + 32]) * inv_rms));
+        const cs = cs_p[64 + pair];
+        const sn = cs_p[64 + 32 + pair];
+        const exp = if (d < 32) (x0 * cs - x1 * sn) else (x1 * cs + x0 * sn);
+        const got = f32Of(q_out_p[16 * 256 + d]);
+        try std.testing.expectApproxEqAbs(exp, got, 2e-2);
+    }
+
+    const row1_qsa_src = all_p[apc + idx_q_off .. apc + idx_q_off + 128];
+    var qsa_ssq: f64 = 0.0;
+    for (0..128) |d| {
+        const x: f64 = f32Of(row1_qsa_src[d]);
+        qsa_ssq += x * x;
+    }
+    const qsa_inv: f32 = @floatCast(1.0 / @sqrt(qsa_ssq / 128.0 + 1e-6));
+    const qsa_out_p = vc.bufConstPtr(f32, b_qsa);
+    for (0..64) |d| {
+        const pair = d & 31;
+        const x0 = f32Of(bf16Of(f32Of(row1_qsa_src[pair]) * qsa_inv));
+        const x1 = f32Of(bf16Of(f32Of(row1_qsa_src[pair + 32]) * qsa_inv));
+        const cs = cs_p[64 + pair];
+        const sn = cs_p[64 + 32 + pair];
+        const exp = if (d < 32) (x0 * cs - x1 * sn) else (x1 * cs + x0 * sn);
+        const got = qsa_out_p[4 * 128 + d];
+        try std.testing.expectApproxEqAbs(exp, got, 2e-2);
+    }
 }

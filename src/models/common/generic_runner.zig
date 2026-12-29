@@ -81,9 +81,12 @@ pub const GenericNativeRunner = struct {
         self.spec.disable();
     }
 
-    pub fn configureKvQuant(self: *GenericNativeRunner, bits: u8) void {
+    pub fn configureKvQuant(self: *GenericNativeRunner, bits: u8, max_seq_len: usize) void {
+        if (max_seq_len > 0 and max_seq_len < self.engine.plan.max_kv_cap) {
+            self.engine.plan.max_kv_cap = @max(max_seq_len, 64);
+        }
         self.engine.configureKvQuant(bits) catch |err| {
-            std.log.warn("[generic_native] configureKvQuant(bits={d}) failed: {}", .{ bits, err });
+            std.log.warn("[generic_native] configureKvQuant(bits={d}, max_seq={d}) failed: {}", .{ bits, max_seq_len, err });
         };
     }
 
