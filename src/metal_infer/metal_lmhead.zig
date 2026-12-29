@@ -55,8 +55,11 @@ const DmlxLmHeadImpl = struct {
     buf_pi: ?*anyopaque = null,
     buf_dummy_rej: ?*anyopaque = null,
     part_cap: usize = 0,
+    retired_bufs: std.ArrayListUnmanaged(?*anyopaque) = .empty,
 
     fn deinit(self: *DmlxLmHeadImpl) void {
+        for (self.retired_bufs.items) |*b| shim.release(b);
+        self.retired_bufs.deinit(std.heap.c_allocator);
         vc.releasePrefixedFields(self, "buf_");
         vc.releasePrefixedFields(self, "p_");
         shim.release(&self.dev);
@@ -65,14 +68,21 @@ const DmlxLmHeadImpl = struct {
     fn ensureParts(self: *DmlxLmHeadImpl, needed: usize) bool {
         if (needed <= self.part_cap and self.buf_pv != null and self.buf_pi != null) return true;
         const dev = self.dev orelse return false;
+        const retire_count: usize = @as(usize, @intFromBool(self.buf_pv != null)) +
+            @as(usize, @intFromBool(self.buf_pi != null));
+        if (retire_count > 0) {
+            self.retired_bufs.ensureUnusedCapacity(std.heap.c_allocator, retire_count) catch return false;
+        }
         const cap = @max(needed, @as(usize, 65536));
         const pv = shim.allocBuf(dev, cap * @sizeOf(f32), true) orelse return false;
         const pi = shim.allocBuf(dev, cap * @sizeOf(u32), true) orelse {
             shim.c_api.dmlx_mtl_release(pv);
             return false;
         };
-        shim.release(&self.buf_pv);
-        shim.release(&self.buf_pi);
+        // Defer release of prior buffers until deinit so unretained CBs encoding
+        // earlier chunks of the same batch never observe a freed Metal allocation.
+        if (self.buf_pv) |old_pv| self.retired_bufs.appendAssumeCapacity(old_pv);
+        if (self.buf_pi) |old_pi| self.retired_bufs.appendAssumeCapacity(old_pi);
         self.buf_pv = pv;
         self.buf_pi = pi;
         self.part_cap = cap;

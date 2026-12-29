@@ -268,19 +268,18 @@ pub const Code2WavNativeRunner = struct {
         errdefer for (&layers) |*l| l.deinit(rt);
         var buf: [320]u8 = undefined;
         for (0..8) |i| {
-            layers[i] = .{
-                .input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.input_layernorm.weight", .{i})),
-                .post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.post_attention_layernorm.weight", .{i})),
-                .q_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.q_proj", .{i})),
-                .k_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.k_proj", .{i})),
-                .v_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.v_proj", .{i})),
-                .o_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.o_proj", .{i})),
-                .attn_scale = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn_layer_scale.scale", .{i})),
-                .gate_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp.gate_proj", .{i})),
-                .up_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp.up_proj", .{i})),
-                .down_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp.down_proj", .{i})),
-                .mlp_scale = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp_layer_scale.scale", .{i})),
-            };
+            const l = &layers[i];
+            l.input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.input_layernorm.weight", .{i}));
+            l.post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.post_attention_layernorm.weight", .{i}));
+            l.q_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.q_proj", .{i}));
+            l.k_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.k_proj", .{i}));
+            l.v_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.v_proj", .{i}));
+            l.o_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn.o_proj", .{i}));
+            l.attn_scale = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.self_attn_layer_scale.scale", .{i}));
+            l.gate_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp.gate_proj", .{i}));
+            l.up_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp.up_proj", .{i}));
+            l.down_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp.down_proj", .{i}));
+            l.mlp_scale = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "code2wav.pre_transformer.layers.{d}.mlp_layer_scale.scale", .{i}));
         }
 
         var upsample: [2]NativeUpsample = @splat(.{});
@@ -290,15 +289,14 @@ pub const Code2WavNativeRunner = struct {
             var p1: [128]u8 = undefined;
             const s0 = try std.fmt.bufPrint(&p0, "code2wav.upsample.{d}.0", .{i});
             const s1 = try std.fmt.bufPrint(&p1, "code2wav.upsample.{d}.1", .{i});
-            upsample[i] = .{
-                .transconv = try loadTransConv(rt, idx, pool, s0, 2, 2),
-                .dwconv = try loadConv(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.dwconv", .{s1}), 7, 1, 1, @intCast(cfg.hidden_size)),
-                .norm_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.norm.weight", .{s1})),
-                .norm_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.norm.bias", .{s1})),
-                .pwconv1 = try loadBiasLinear(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.pwconv1", .{s1})),
-                .pwconv2 = try loadBiasLinear(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.pwconv2", .{s1})),
-                .gamma = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.gamma", .{s1})),
-            };
+            const u = &upsample[i];
+            u.transconv = try loadTransConv(rt, idx, pool, s0, 2, 2);
+            u.dwconv = try loadConv(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.dwconv", .{s1}), 7, 1, 1, @intCast(cfg.hidden_size));
+            u.norm_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.norm.weight", .{s1}));
+            u.norm_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.norm.bias", .{s1}));
+            u.pwconv1 = try loadBiasLinear(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.pwconv1", .{s1}));
+            u.pwconv2 = try loadBiasLinear(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.pwconv2", .{s1}));
+            u.gamma = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.gamma", .{s1}));
         }
 
         var dec_in = try loadConv(rt, idx, pool, "code2wav.decoder.0", 7, 1, 1, 1);
@@ -315,12 +313,11 @@ pub const Code2WavNativeRunner = struct {
             for (0..3) |ri| {
                 var rbuf: [160]u8 = undefined;
                 const rp = try std.fmt.bufPrint(&rbuf, "code2wav.decoder.{d}.block.{d}", .{ di, ri + 2 });
-                dec_blocks[bi].residual[ri] = .{
-                    .act1 = try loadSnake(allocator, rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.act1", .{rp})),
-                    .conv1 = try loadConv(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.conv1", .{rp}), 7, dilations[ri], 1, 1),
-                    .act2 = try loadSnake(allocator, rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.act2", .{rp})),
-                    .conv2 = try loadConv(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.conv2", .{rp}), 1, 1, 1, 1),
-                };
+                const res = &dec_blocks[bi].residual[ri];
+                res.act1 = try loadSnake(allocator, rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.act1", .{rp}));
+                res.conv1 = try loadConv(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.conv1", .{rp}), 7, dilations[ri], 1, 1);
+                res.act2 = try loadSnake(allocator, rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.act2", .{rp}));
+                res.conv2 = try loadConv(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.conv2", .{rp}), 1, 1, 1, 1);
             }
         }
 

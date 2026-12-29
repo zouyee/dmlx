@@ -162,8 +162,7 @@ pub const GenericNativeRunner = struct {
         if (params.temperature <= 0.0) {
             return self.stepSpeculative(anchor_tok, out_tokens);
         }
-        const logits = try self.allocator.alloc(f32, self.vocab_size);
-        defer self.allocator.free(logits);
+        const logits = try self.spec.ensureLogitsScratch(self.vocab_size);
         _ = try self.engine.forwardStep(&.{anchor_tok}, null, logits);
         const tok = sampling.sampleFastF32(logits, params.temperature, params.top_k, params.top_p, params.rand);
         out_tokens[0] = tok;

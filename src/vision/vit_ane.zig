@@ -24,6 +24,10 @@ const mm_mod = @import("../metal_infer/multimodal_native.zig");
 const Buf = rt_mod.Buf;
 const MmContext = mm_mod.MmContext;
 
+comptime {
+    _ = @import("../metal_infer/vit_ane.zig");
+}
+
 const DmlxVitAne = opaque {};
 const DmlxVitAneMlp = opaque {};
 

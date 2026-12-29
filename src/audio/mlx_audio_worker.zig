@@ -281,12 +281,32 @@ fn readShebangPython(allocator: std.mem.Allocator, bin_path: []const u8) ?[]u8 {
     return allocator.dupe(u8, target) catch null;
 }
 
+const PythonPathCacheEntry = struct {
+    cli_buf: [64]u8 = .{0} ** 64,
+    cli_len: usize = 0,
+    py_buf: [512]u8 = .{0} ** 512,
+    py_len: usize = 0,
+};
+var py_cache_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
+var py_cache_entries: [4]PythonPathCacheEntry = .{PythonPathCacheEntry{}} ** 4;
+var py_cache_len: usize = 0;
+
 /// Resolve the Python executable for `mlx-audio` workers.
-/// Priority: `DMLX_MLX_AUDIO_PYTHON` > shebang of `mlx_audio.{tts,stt}.generate` > `python3`.
+/// Priority: `DMLX_MLX_AUDIO_PYTHON` > cached/shebang of `mlx_audio.{tts,stt}.generate` > `python3`.
 pub fn resolvePythonPath(allocator: std.mem.Allocator, io: std.Io, cli_name: []const u8) ![]u8 {
     if (runtime_config.mlxAudioPython()) |py| {
         return allocator.dupe(u8, py);
     }
+    if (cli_name.len <= 64) {
+        _ = pthread.pthread_mutex_lock(&py_cache_mu);
+        defer _ = pthread.pthread_mutex_unlock(&py_cache_mu);
+        for (py_cache_entries[0..py_cache_len]) |*ent| {
+            if (ent.cli_len == cli_name.len and std.mem.eql(u8, ent.cli_buf[0..ent.cli_len], cli_name)) {
+                return allocator.dupe(u8, ent.py_buf[0..ent.py_len]);
+            }
+        }
+    }
+    var resolved: ?[]u8 = null;
     const res = std.process.run(allocator, io, .{
         .argv = &.{ "which", cli_name },
         .stdout_limit = .limited(4096),
@@ -301,10 +321,30 @@ pub fn resolvePythonPath(allocator: std.mem.Allocator, io: std.Io, cli_name: []c
         };
         if (ok) {
             const bin_path = std.mem.trim(u8, r.stdout, " \t\r\n");
-            if (readShebangPython(allocator, bin_path)) |py| return py;
+            if (readShebangPython(allocator, bin_path)) |py| resolved = py;
         }
     }
-    return allocator.dupe(u8, "python3");
+    const result = resolved orelse try allocator.dupe(u8, "python3");
+    if (cli_name.len <= 64 and result.len <= 512) {
+        _ = pthread.pthread_mutex_lock(&py_cache_mu);
+        defer _ = pthread.pthread_mutex_unlock(&py_cache_mu);
+        var found = false;
+        for (py_cache_entries[0..py_cache_len]) |*ent| {
+            if (ent.cli_len == cli_name.len and std.mem.eql(u8, ent.cli_buf[0..ent.cli_len], cli_name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found and py_cache_len < py_cache_entries.len) {
+            var ent = &py_cache_entries[py_cache_len];
+            @memcpy(ent.cli_buf[0..cli_name.len], cli_name);
+            ent.cli_len = cli_name.len;
+            @memcpy(ent.py_buf[0..result.len], result);
+            ent.py_len = result.len;
+            py_cache_len += 1;
+        }
+    }
+    return result;
 }
 
 fn exchangeJsonWorker(

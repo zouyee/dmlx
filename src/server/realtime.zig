@@ -797,6 +797,7 @@ const DuplexWorkerContext = struct {
             has_tools: bool,
             model_family: tool_calling.ModelFamily,
             tool_filter: ToolCallStreamFilter = .{},
+            filtered: std.ArrayList(u8) = .empty,
             generated: std.ArrayList(u8) = .empty,
             emitted_tool_cursor: usize = 0,
             tool_scan_cursor: usize = 0,
@@ -842,11 +843,10 @@ const DuplexWorkerContext = struct {
                 if (piece.len == 0 or c.isAborted()) return;
                 try c.generated.appendSlice(c.allocator, piece);
                 c.emitCompletedToolCalls();
-                var filtered: std.ArrayList(u8) = .empty;
-                defer filtered.deinit(c.allocator);
                 const visible: []const u8 = if (c.has_tools) blk: {
-                    try c.tool_filter.feedInto(c.allocator, &filtered, piece);
-                    break :blk filtered.items;
+                    c.filtered.clearRetainingCapacity();
+                    try c.tool_filter.feedInto(c.allocator, &c.filtered, piece);
+                    break :blk c.filtered.items;
                 } else piece;
                 if (visible.len > 0) {
                     proto.writeTextDelta(c.sink, c.allocator, c.resp_id, visible) catch {
@@ -943,6 +943,7 @@ const DuplexWorkerContext = struct {
             .model_family = tool_calling.detectFamily(state.model_name),
         };
         defer cb_ctx.detok.deinit();
+        defer cb_ctx.filtered.deinit(allocator);
         defer cb_ctx.generated.deinit(allocator);
 
         rt_ops.setMaxReplyTokens(rt_sess, job.max_output_tokens);

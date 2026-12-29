@@ -41,7 +41,7 @@ fn admitMemoryOrReject(
     server_config: ServerConfig,
     status_code: *u16,
 ) !bool {
-    if (state.reclaimAndCheckPressure() == .critical) {
+    if (state.reclaimAndCheckPressure(server_config.system_mem_guard_pct) == .critical) {
         status_code.* = 503;
         try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
         return false;

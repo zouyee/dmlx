@@ -48,10 +48,7 @@ kernel void graph_embed_q4_g64(
 ) {
     if (gid.x >= p.H || gid.y >= p.S) return;
     const uint tid = min(tok_ids[gid.y], p.V - 1u), d = gid.x;
-    const uint word = w_q[(ulong)tid * (p.H >> 3) + (d >> 3)];
-    const uint nib = (word >> ((d & 7u) * 4u)) & 0xFu;
-    const ulong sg_idx = (ulong)tid * (p.H >> 6) + (d >> 6);
-    out[(ulong)gid.y * p.H + d] = bfloat16_t((float(nib) * float(scales[sg_idx]) + float(biases[sg_idx])) * p.scale);
+    out[(ulong)gid.y * p.H + d] = bfloat16_t(dmlx_q4_g64_embed_val(w_q, scales, biases, tid, d, p.H) * p.scale);
 }
 
 struct GraphRmsParams { uint S, H; float eps; uint unit_offset; };

@@ -236,11 +236,22 @@ class TriageBenchmarkTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["nax_ab_bench.py", "--out-dir", str(out_dir), "--models", "qwen38_27b,qwen4_35b_a3b"]),
             ):
                 rc = nab.main()
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 1)
             saved = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["models"]["qwen38_27b"]["status"], "FAIL")
             self.assertIn("boom on qwen38", saved["models"]["qwen38_27b"]["error"])
             self.assertEqual(saved["models"]["qwen4_35b_a3b"]["status"], "SKIP")
+
+    def test_all_skip_and_auto_parity_mismatch_rejected(self) -> None:
+        all_skip = {"host": "t", "timestamp": "now", "models": {"m": {"status": "SKIP", "reason": "missing"}}}
+        _, a_skip = tb.evaluate_summary(all_skip)
+        self.assertTrue(any(code == "NO_MODELS_RUN" for _, code, _ in a_skip))
+
+        doc = _make_summary()
+        doc["models"]["gemma4_31b"]["parity_auto_exact_match"] = False
+        doc["models"]["gemma4_31b"]["parity_auto_similarity"] = 0.62
+        _, a_auto = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertTrue(any(code == "AUTO_PARITY_MISMATCH" for _, code, _ in a_auto))
 
 
 if __name__ == "__main__":

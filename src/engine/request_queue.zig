@@ -17,6 +17,7 @@
 /// HTTP handler fiber and lives until the Engine drains it.
 const std = @import("std");
 const RequestState = @import("request_state.zig").RequestState;
+const cs_mod = @import("completion_signal.zig");
 
 /// Lock-free intrusive MPSC stack with FIFO reversal on drain.
 pub fn MpscIntrusiveList(comptime NodeT: type, comptime ItemT: type, comptime extractFn: fn (*NodeT) ItemT) type {
@@ -105,11 +106,7 @@ pub const RequestQueue = struct {
     /// Wake idle engine thread immediately via Darwin ulock.
     pub fn wake(self: *RequestQueue) void {
         _ = self.wake_counter.fetchAdd(1, .release);
-        _ = std.c.__ulock_wake(
-            @bitCast(@as(u32, 0x00000001)),
-            @ptrCast(&self.wake_counter),
-            0,
-        );
+        cs_mod.ulockWakeOne(&self.wake_counter);
     }
 
     pub fn loadWakeCounter(self: *const RequestQueue) u32 {
@@ -117,12 +114,7 @@ pub const RequestQueue = struct {
     }
 
     pub fn waitWithCounter(self: *RequestQueue, expected: u32, timeout_us: u32) void {
-        _ = std.c.__ulock_wait(
-            @bitCast(@as(u32, 0x00000001)),
-            @ptrCast(&self.wake_counter),
-            @as(u64, expected),
-            timeout_us,
-        );
+        cs_mod.ulockWait(&self.wake_counter, expected, timeout_us);
     }
 
     /// Drain all pending requests in FIFO order. Caller owns the returned slice.

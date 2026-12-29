@@ -43,14 +43,6 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_ane_shim_free_surface(surf: *DmlxAneSurfaceHandle) void;
     pub extern "c" fn dmlx_ane_shim_lock_surface(surf: *DmlxAneSurfaceHandle, read_only: i32) ?*anyopaque;
     pub extern "c" fn dmlx_ane_shim_unlock_surface(surf: *DmlxAneSurfaceHandle, read_only: i32) void;
-    pub extern "c" fn dmlx_ane_shim_eval_sync(
-        handle: *DmlxAneModelHandle,
-        inputs: [*]const DmlxAneSurfaceHandle,
-        n_inputs: u32,
-        outputs: [*]const DmlxAneSurfaceHandle,
-        n_outputs: u32,
-        qos: u32,
-    ) c_int;
     pub extern "c" fn dmlx_ane_shim_resolve_procedure(
         handle: *DmlxAneModelHandle,
         proc_name: [*:0]const u8,
@@ -78,49 +70,12 @@ pub const c_api = struct {
         cb: ?DmlxAneCompletionFn,
         cb_ctx: ?*anyopaque,
     ) c_int;
-    pub extern "c" fn dmlx_ane_shim_eval_named_sync(
-        handle: *DmlxAneModelHandle,
-        proc_name: [*:0]const u8,
-        input_names: [*]const [*:0]const u8,
-        inputs: [*]const DmlxAneSurfaceHandle,
-        n_inputs: u32,
-        output: *const DmlxAneSurfaceHandle,
-        qos: u32,
-    ) c_int;
-    pub extern "c" fn dmlx_ane_shim_eval_async_events(
-        handle: *DmlxAneModelHandle,
-        inputs: [*]const DmlxAneSurfaceHandle,
-        n_inputs: u32,
-        outputs: [*]const DmlxAneSurfaceHandle,
-        n_outputs: u32,
-        mtl_shared_event: ?*anyopaque,
-        wait_value: u64,
-        signal_value: u64,
-        qos: u32,
-        cb: ?DmlxAneCompletionFn,
-        cb_ctx: ?*anyopaque,
-    ) c_int;
     pub extern "c" fn dmlx_ane_shim_discover_procedures(
         handle: *DmlxAneModelHandle,
         proc_prefix: [*:0]const u8,
         max_funcs: u32,
         out_rows: [*]u32,
         out_count: *u32,
-    ) c_int;
-    pub extern "c" fn dmlx_ane_shim_eval_named_async_events(
-        handle: *DmlxAneModelHandle,
-        proc_name: [*:0]const u8,
-        input_names: [*]const [*:0]const u8,
-        inputs: [*]const DmlxAneSurfaceHandle,
-        n_inputs: u32,
-        output: *const DmlxAneSurfaceHandle,
-        mtl_shared_event: ?*anyopaque,
-        wait_value: u64,
-        signal_value: u64,
-        timeout_sec: u32,
-        qos: u32,
-        cb: ?DmlxAneCompletionFn,
-        cb_ctx: ?*anyopaque,
     ) c_int;
 };
 

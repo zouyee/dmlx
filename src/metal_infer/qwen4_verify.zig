@@ -1519,9 +1519,6 @@ fn ensurePagedKvCreated(e: *Qwen4EngineImpl) bool {
     if (e.p_full_qkv_rope_tail_hq8 == null or e.p_full_sdpa_split_paged_hq8 == null or e.p_full_qsa_sdpa_merge_hq8 == null) {
         return false;
     }
-    if (e.paged_psos.p_seal_hq8 == null) {
-        e.paged_psos = paged_kv_mod.PagedKvPipelines.initFromDevice(e.dev.?, 256, "qwen4_paged") catch return false;
-    }
     const stage_bytes = (Q4_MAX_PREFILL + 16) * 2 * 256 * @sizeOf(u16);
     if (e.b_paged_k_stage == null) e.b_paged_k_stage = shim.allocBuf(e.dev.?, stage_bytes, true);
     if (e.b_paged_v_stage == null) e.b_paged_v_stage = shim.allocBuf(e.dev.?, stage_bytes, true);
@@ -1530,7 +1527,7 @@ fn ensurePagedKvCreated(e: *Qwen4EngineImpl) bool {
     if (e.b_paged_k_stage == null or e.b_paged_v_stage == null or e.b_paged_tk_rot == null or e.b_paged_tv_rot == null) {
         return false;
     }
-    const geom = paged_kv_mod.KvGeometry{
+    return paged_kv_mod.ensurePagedKvStore(&e.paged_kv, &e.paged_psos, e.dev.?, .{
         .n_layers = @intCast(e.num_full),
         .n_kv_heads = 2,
         .head_dim = 256,
@@ -1538,10 +1535,7 @@ fn ensurePagedKvCreated(e: *Qwen4EngineImpl) bool {
         .format = .hadamard_q8,
         .index_kind = .qsa_native,
         .max_seq = e.paged_kv_max_seq,
-    };
-    const budget = paged_kv_mod.defaultKvRamBudgetBytes(20 * 1024 * 1024 * 1024);
-    e.paged_kv = paged_kv_mod.PagedKvStore.init(std.heap.c_allocator, e.dev.?, geom, budget, e.residency_set) catch return false;
-    return true;
+    }, 20 * 1024 * 1024 * 1024, e.residency_set, "qwen4_paged");
 }
 
 pub export fn qwen4_native_configure_kv_quant(eng: ?*Qwen4NativeEngine, bits: i32, max_seq: i32) callconv(.c) c_int {
@@ -1549,29 +1543,16 @@ pub export fn qwen4_native_configure_kv_quant(eng: ?*Qwen4NativeEngine, bits: i3
     waitPendingCommit(e);
     q4DrainQueue(e);
     e.pending_paged_seal_count = 0;
-    if (bits == 8) {
-        if (e.p_full_qkv_rope_tail_hq8 == null or e.p_full_sdpa_split_paged_hq8 == null or e.p_full_qsa_sdpa_merge_hq8 == null) {
-            return -1;
-        }
-        const max_cap: u32 = if (max_seq > 0) @intCast(max_seq) else 262_144;
-        if (e.paged_kv) |pkv| {
-            if (pkv.geom.max_seq < max_cap) {
-                pkv.deinit();
-                e.paged_kv = null;
-                e.paged_kv_engaged = false;
-            }
-        }
-        e.paged_kv_enabled = true;
-        e.paged_kv_max_seq = max_cap;
-        return 0;
-    }
-    e.paged_kv_enabled = false;
-    e.paged_kv_engaged = false;
-    if (e.paged_kv) |pkv| {
-        pkv.deinit();
-        e.paged_kv = null;
-    }
-    return 0;
+    return paged_kv_mod.configurePagedKv(
+        &e.paged_kv,
+        &e.paged_kv_enabled,
+        &e.paged_kv_engaged,
+        &e.paged_kv_max_seq,
+        null,
+        bits,
+        max_seq,
+        e.p_full_qkv_rope_tail_hq8 != null and e.p_full_sdpa_split_paged_hq8 != null and e.p_full_qsa_sdpa_merge_hq8 != null,
+    );
 }
 
 pub fn qwen4_native_paged_kv_enabled(eng: ?*Qwen4NativeEngine) bool {
@@ -1613,6 +1594,10 @@ pub fn qwen4_native_engage_paged_kv(
     const pkv = e.paged_kv.?;
     pkv.reset();
     if (old_kv_len == 0) {
+        for (0..@as(usize, @intCast(e.num_full))) |fi| {
+            e.cache_full_k_slot[0][fi].deinit();
+            e.cache_full_v_slot[0][fi].deinit();
+        }
         e.paged_kv_engaged = true;
         return true;
     }
@@ -1631,6 +1616,10 @@ pub fn qwen4_native_engage_paged_kv(
     }
     if (!pkv.promoteFromHeadMajorSlabs(e.queue.?, &e.paged_psos, k_slabs[0..nf], v_slabs[0..nf], kv_caps[0..nf], old_kv_len, "q4_promote_paged")) {
         return false;
+    }
+    for (0..nf) |fi| {
+        e.cache_full_k_slot[0][fi].deinit();
+        e.cache_full_v_slot[0][fi].deinit();
     }
     e.paged_kv_engaged = true;
     return true;
@@ -1683,16 +1672,9 @@ fn ensureQsaCapacity(e: *Qwen4EngineImpl, need_blocks: u32) bool {
         }
         return false;
     }
-    var old_k: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL;
-    var old_s: [Q4_MAX_FULL]?*anyopaque = .{null} ** Q4_MAX_FULL;
     for (0..nf) |fi| {
-        old_k[fi] = vc.replaceResidencyBufDeferred(e.residency_set, &e.b_qsa_block_k[fi], new_k[fi].?);
-        old_s[fi] = vc.replaceResidencyBufDeferred(e.residency_set, &e.b_qsa_super_cr[fi], new_s[fi].?);
-    }
-    if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-    for (0..nf) |fi| {
-        if (old_k[fi]) |ob| mtl.dmlx_mtl_release(ob);
-        if (old_s[fi]) |ob| mtl.dmlx_mtl_release(ob);
+        replaceQ4ResBuf(e, &e.b_qsa_block_k[fi], new_k[fi].?);
+        replaceQ4ResBuf(e, &e.b_qsa_super_cr[fi], new_s[fi].?);
     }
     e.qsa_block_cap = next_cap;
     return true;
@@ -2309,8 +2291,8 @@ fn encodeQ4QsaSelectAndSdpa(
                 break :blk_all_hot true;
             };
             if (can_drift_skip) {
-                ly.drift.steps_since_refresh += 1;
-                if (ly.drift.steps_since_refresh >= @min(ly.drift.max_refresh_interval, @as(u32, 8))) {
+                ly.drift_steps += 1;
+                if (ly.drift_steps >= 8) {
                     ly.drift_pending_refresh = true;
                 }
                 pkv.drift_skips += 1;
@@ -2374,12 +2356,7 @@ fn encodeQ4QsaSelectAndSdpa(
                     } else |err| {
                         std.log.warn("[qwen4_native] active_blocks grow failed: {}", .{err});
                     }
-                    const q_ptr = vc.bufConstPtr(f32, e.b_qsa_q);
-                    if (ly.drift.anchor.len >= 128) {
-                        var q_pad: [256]f32 = @splat(0.0);
-                        @memcpy(q_pad[0..128], q_ptr[0..128]);
-                        _ = ly.drift.checkAndUpdate(q_pad[0..ly.drift.anchor.len]);
-                    }
+                    ly.drift_steps = 0;
                     ly.drift_pending_refresh = false;
                     pkv.drift_refreshes += 1;
                 }

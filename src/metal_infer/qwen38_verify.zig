@@ -1170,11 +1170,8 @@ fn ensurePagedKvCreated(eng: *Qwen38EngineImpl) bool {
     if (eng.paged_kv != null) return true;
     const dev = eng.dev orelse return false;
     if (eng.p_attn_pf_q_rope_wht == null or eng.p_attn_kv_rope_tail_hq8 == null or eng.num_attn == 0) return false;
-    if (eng.paged_psos.p_seal_hq8 == null) {
-        eng.paged_psos = paged_kv_mod.PagedKvPipelines.initFromDevice(dev, 256, "qwen38_paged") catch return false;
-    }
     if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, 80)) return false;
-    const geom = paged_kv_mod.KvGeometry{
+    return paged_kv_mod.ensurePagedKvStore(&eng.paged_kv, &eng.paged_psos, dev, .{
         .n_layers = @intCast(eng.num_attn),
         .n_kv_heads = 4,
         .head_dim = 256,
@@ -1182,37 +1179,22 @@ fn ensurePagedKvCreated(eng: *Qwen38EngineImpl) bool {
         .format = .hadamard_q8,
         .index_kind = .hadamard_dc_box,
         .max_seq = eng.paged_kv_max_seq,
-    };
-    const budget = paged_kv_mod.defaultKvRamBudgetBytes(15 * 1024 * 1024 * 1024);
-    eng.paged_kv = paged_kv_mod.PagedKvStore.init(std.heap.c_allocator, dev, geom, budget, eng.residency_set) catch return false;
-    return true;
+    }, 15 * 1024 * 1024 * 1024, eng.residency_set, "qwen38_paged");
 }
 
 pub export fn qwen38_native_configure_kv_quant(eng_ptr: ?*Qwen38NativeEngine, bits: i32, max_seq: i32) callconv(.c) c_int {
     const eng = fromHandle(eng_ptr) orelse return -1;
     qwen38_native_sync(eng_ptr);
-    if (bits == 8) {
-        if (eng.p_attn_pf_q_rope_wht == null or eng.p_attn_kv_rope_tail_hq8 == null) return -1;
-        const max_cap: u32 = if (max_seq > 0) @intCast(max_seq) else 262_144;
-        if (eng.paged_kv) |pkv| {
-            if (pkv.geom.max_seq < max_cap) {
-                pkv.deinit();
-                eng.paged_kv = null;
-                eng.paged_kv_engaged = false;
-            }
-        }
-        eng.paged_kv_enabled = true;
-        eng.paged_kv_max_seq = max_cap;
-        return 0;
-    }
-    eng.paged_kv_enabled = false;
-    eng.paged_kv_engaged = false;
-    if (eng.paged_kv) |pkv| {
-        pkv.deinit();
-        eng.paged_kv = null;
-    }
-    eng.paged_scratch.deinit();
-    return 0;
+    return paged_kv_mod.configurePagedKv(
+        &eng.paged_kv,
+        &eng.paged_kv_enabled,
+        &eng.paged_kv_engaged,
+        &eng.paged_kv_max_seq,
+        &eng.paged_scratch,
+        bits,
+        max_seq,
+        eng.p_attn_pf_q_rope_wht != null and eng.p_attn_kv_rope_tail_hq8 != null,
+    );
 }
 
 pub fn qwen38_native_paged_kv_enabled(eng_ptr: ?*Qwen38NativeEngine) bool {
@@ -1227,12 +1209,7 @@ pub fn qwen38_native_paged_kv_active(eng_ptr: ?*Qwen38NativeEngine) bool {
 
 pub fn qwen38_native_paged_kv_has_cold(eng_ptr: ?*Qwen38NativeEngine) bool {
     const eng = fromHandle(eng_ptr) orelse return false;
-    const pkv = eng.paged_kv orelse return false;
-    if (!eng.paged_kv_engaged or pkv.mode != .tiered_nvme) return false;
-    for (pkv.layers) |*ly| {
-        if (ly.cold_block_count > 0) return true;
-    }
-    return false;
+    return paged_kv_mod.storeHasColdBlocks(eng.paged_kv, eng.paged_kv_engaged);
 }
 
 pub fn qwen38_native_paged_kv_ptr(eng_ptr: ?*Qwen38NativeEngine) ?*paged_kv_mod.PagedKvStore {
@@ -1242,11 +1219,7 @@ pub fn qwen38_native_paged_kv_ptr(eng_ptr: ?*Qwen38NativeEngine) ?*paged_kv_mod.
 
 pub fn qwen38_native_paged_kv_will_evict(eng_ptr: ?*Qwen38NativeEngine, old_kv_len: u32, add_tokens: u32) bool {
     const eng = fromHandle(eng_ptr) orelse return false;
-    if (!eng.paged_kv_engaged) return false;
-    const pkv = eng.paged_kv orelse return false;
-    const old_sealed = old_kv_len >> 4;
-    const new_blks = ((old_kv_len + add_tokens) >> 4) -| old_sealed;
-    return pkv.willEvictOnSeal(old_sealed, new_blks);
+    return paged_kv_mod.storeWillEvictOnAdd(eng.paged_kv, eng.paged_kv_engaged, old_kv_len, add_tokens);
 }
 
 pub fn qwen38_native_paged_kv_reset(eng_ptr: ?*Qwen38NativeEngine) void {
@@ -2132,10 +2105,9 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
             if (paged_n_seal > 0) {
                 pkv.encodeSealLayer(enc, &ec, &eng.paged_psos, a, ly.b_tail_k, ly.b_tail_v, paged_seal_start, paged_n_seal, true, false, 0, 0);
                 if (rem > 0) {
-                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_k_stage, scr_p.b_v_stage, rem, paged_n_seal * 16, 0);
-                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_tk_rot, scr_p.b_tv_rot, rem, rot_row0 + paged_n_seal * 16, 0);
-                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_k_stage, scr_p.b_v_stage, ly.b_tail_k, ly.b_tail_v, rem, 0, 0);
-                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_tk_rot, scr_p.b_tv_rot, ly.b_tail_k, ly.b_tail_v, rem, 0, rot_row0);
+                    // rem = new_tail & 15 <= 15 and paged_n_seal * 16 >= 16 > rem, so src and dst ranges are disjoint.
+                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, paged_n_seal * 16, 0);
+                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, rot_row0 + paged_n_seal * 16, rot_row0);
                 }
             }
         }

@@ -109,7 +109,6 @@ void dmlx_mtl_cmdbuf_wait(void *cb);
 int dmlx_mtl_cmdbuf_commit_and_wait(void *cb, const char *tag);
 int dmlx_mtl_cmdbuf_has_error(void *cb);
 double dmlx_mtl_cmdbuf_gpu_duration_ms(void *cb);
-void dmlx_mtl_cmdbuf_keep_alive(void *cb, void *obj);
 
 // Blit Encoder.
 void *dmlx_mtl_blit_begin(void *cb);
@@ -121,8 +120,6 @@ void dmlx_mtl_blit_end(void *blit);
 void *dmlx_mtl_event_create(void *dev);
 void *dmlx_mtl_shared_event_create(void *dev);
 void *dmlx_mtl_shared_event_listener_create(const char *label);
-uint64_t dmlx_mtl_shared_event_signaled_value(void *event);
-void dmlx_mtl_shared_event_set_signaled_value(void *event, uint64_t value);
 int dmlx_mtl_shared_event_wait_host(void *event, void *listener, uint64_t value, uint64_t timeout_ms);
 void dmlx_mtl_cmdbuf_signal_event(void *cb, void *event, uint64_t value);
 void dmlx_mtl_cmdbuf_wait_event(void *cb, void *event, uint64_t value);

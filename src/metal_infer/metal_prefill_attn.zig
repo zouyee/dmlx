@@ -64,7 +64,7 @@ pub const DmlxPrefillAttnImpl = struct {
     }
 
     fn getPso(self: *DmlxPrefillAttnImpl, qi: usize, hi: usize, oi: usize, gi: usize) ?*anyopaque {
-        if (self.pso[qi][hi][oi][gi]) |p| return p;
+        if (@atomicLoad(?*anyopaque, &self.pso[qi][hi][oi][gi], .acquire)) |p| return p;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.pso[qi][hi][oi][gi]) |p| return p;
@@ -75,7 +75,7 @@ pub const DmlxPrefillAttnImpl = struct {
             break :blk compiled;
         };
         const p = shim.makePso(dev, lib, k_prefill_attn_names[qi][hi][oi][gi], "metal_prefill_attn") orelse return null;
-        self.pso[qi][hi][oi][gi] = p;
+        @atomicStore(?*anyopaque, &self.pso[qi][hi][oi][gi], p, .release);
         return p;
     }
 };

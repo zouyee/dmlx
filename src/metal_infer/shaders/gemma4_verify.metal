@@ -88,13 +88,7 @@ kernel void g4_embed_lookup_q4(
     const int t = int(gid.y);
     if (d >= H || V <= 0) return;
     const uint tid = min(token_ids[t], uint(V - 1));
-    const size_t w_words = (size_t)(H >> 3);
-    const size_t g_cnt = (size_t)(H >> 6);
-    const uint word = w_q4[(size_t)tid * w_words + (size_t)(d >> 3)];
-    const uint nib = (word >> uint((d & 7) * 4)) & 0xFu;
-    const size_t sb_idx = (size_t)tid * g_cnt + (size_t)(d >> 6);
-    const float v = (float(nib) * float(scales[sb_idx]) + float(biases[sb_idx])) * embed_scale;
-    out_h[(size_t)t * (size_t)H + (size_t)d] = v;
+    out_h[(size_t)t * (size_t)H + (size_t)d] = dmlx_q4_g64_embed_val(w_q4, scales, biases, tid, uint(d), uint(H)) * embed_scale;
 }
 
 template <typename T>
@@ -382,22 +376,7 @@ kernel void g4_flash_merge(
     const int t = int(tgid.y);
     if (h >= n_heads || int(d) >= head_dim) return;
     const size_t base = ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)n_splits;
-    float m_max = -1e38f;
-    for (int s = 0; s < n_splits; ++s) {
-        const float2 ml = part_ml[base + (size_t)s];
-        if (ml.y > 0.0f) m_max = max(m_max, ml.x);
-    }
-    float l_sum = 0.0f;
-    float o_sum = 0.0f;
-    for (int s = 0; s < n_splits; ++s) {
-        const float2 ml = part_ml[base + (size_t)s];
-        if (ml.y > 0.0f) {
-            const float w = exp(ml.x - m_max);
-            l_sum += ml.y * w;
-            o_sum += part_o[(base + (size_t)s) * (size_t)head_dim + (size_t)d] * w;
-        }
-    }
-    const float res = (l_sum > 0.0f) ? (o_sum / l_sum) : 0.0f;
+    const float res = dmlx_splitk_merge_dyn_elem(part_o, part_ml, base, n_splits, head_dim, d);
     const size_t out_idx = ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)head_dim + (size_t)d;
     if (out_is_f16 != 0) {
         ((device half *)out_raw)[out_idx] = half(res);

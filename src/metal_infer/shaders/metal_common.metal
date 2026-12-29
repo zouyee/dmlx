@@ -26,6 +26,88 @@ static inline float dmlx_silu(float v) {
     return v * dmlx_sigmoid(v);
 }
 
+// Single-element Q4_G64 affine embedding lookup (group_size = 64, 8 nibbles per uint32).
+static inline float dmlx_q4_g64_embed_val(
+    const device uint* w_q4,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    uint row_id,
+    uint d,
+    uint H
+) {
+    const uint word = w_q4[(size_t)row_id * (size_t)(H >> 3u) + (size_t)(d >> 3u)];
+    const uint nib = (word >> ((d & 7u) * 4u)) & 0xFu;
+    const size_t sb_idx = (size_t)row_id * (size_t)(H >> 6u) + (size_t)(d >> 6u);
+    return float(nib) * float(scales[sb_idx]) + float(biases[sb_idx]);
+}
+
+// Shared Split-K softmax merge weights for fixed NSPLIT (EXP2=true uses fast::exp2, else exp).
+template <uint NSPLIT, bool EXP2>
+static inline float dmlx_splitk_merge_weights(
+    const device float2* part_ml,
+    size_t base_slot,
+    thread float w_out[NSPLIT]
+) {
+    float m_max = -1e38f;
+    float2 ml[NSPLIT];
+    #pragma unroll
+    for (uint sp = 0u; sp < NSPLIT; ++sp) {
+        ml[sp] = part_ml[base_slot + sp];
+        if (ml[sp].y > 0.0f && ml[sp].x > m_max) m_max = ml[sp].x;
+    }
+    float l_tot = 0.0f;
+    #pragma unroll
+    for (uint sp = 0u; sp < NSPLIT; ++sp) {
+        const float wi = (ml[sp].y > 0.0f) ? (EXP2 ? fast::exp2(ml[sp].x - m_max) : exp(ml[sp].x - m_max)) : 0.0f;
+        w_out[sp] = wi;
+        l_tot += ml[sp].y * wi;
+    }
+    return (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+}
+
+template <uint NSPLIT, bool EXP2>
+static inline float dmlx_splitk_merge_elem(
+    const device float* part_o,
+    const device float2* part_ml,
+    size_t base_slot,
+    uint head_dim,
+    uint d
+) {
+    float w[NSPLIT];
+    const float inv_l = dmlx_splitk_merge_weights<NSPLIT, EXP2>(part_ml, base_slot, w);
+    float o_tot = 0.0f;
+    #pragma unroll
+    for (uint sp = 0u; sp < NSPLIT; ++sp) {
+        if (w[sp] > 0.0f) o_tot += part_o[(base_slot + sp) * (size_t)head_dim + (size_t)d] * w[sp];
+    }
+    return o_tot * inv_l;
+}
+
+static inline float dmlx_splitk_merge_dyn_elem(
+    const device float* part_o,
+    const device float2* part_ml,
+    size_t base_slot,
+    int n_splits,
+    int head_dim,
+    uint d
+) {
+    float m_max = -1e38f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = part_ml[base_slot + (size_t)s];
+        if (ml.y > 0.0f) m_max = max(m_max, ml.x);
+    }
+    float l_sum = 0.0f, o_sum = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = part_ml[base_slot + (size_t)s];
+        if (ml.y > 0.0f) {
+            const float w = exp(ml.x - m_max);
+            l_sum += ml.y * w;
+            o_sum += part_o[(base_slot + (size_t)s) * (size_t)head_dim + (size_t)d] * w;
+        }
+    }
+    return (l_sum > 0.0f) ? (o_sum / l_sum) : 0.0f;
+}
+
 // Two-level simdgroup reduction across `nsg <= 32` simdgroups using `red[33]`.
 static inline float dmlx_tg_sum(
     float acc,
@@ -1003,7 +1085,7 @@ inline vec<half, 8> dmlx_load_h8<bfloat16_t>(const device bfloat16_t* p) {
 // Unified Q4/Q8_G64 uint4 MMA QMM tile across arbitrary MT (8-row strips) and NT (8-col strips).
 // Uses DMLX_Q4_HALF_MMA_STEP_M16 / DMLX_Q8_BF16_MMA_STEP_M16 to dequantize each weight tile once per pair of M-strips.
 // Pass K_CONST == 0 to use runtime `K_rt`.
-template <typename InT, typename OutT, int K_CONST, int WK, int MT, int NT, bool IS_Q8, bool CLAMP_N>
+template <typename InT, typename OutT, int K_CONST, int WK, int MT, int NT, bool IS_Q8, bool CLAMP_N, bool SOFTCAP_BF16 = false>
 inline void dmlx_qmm_mma_tile_impl(
     const device InT* x,
     const device uchar* w_bytes,
@@ -1012,7 +1094,7 @@ inline void dmlx_qmm_mma_tile_impl(
     device OutT* y,
     threadgroup float2* part,
     int M, int K_rt, int N, int w_row_off, int y_col_off, int y_stride,
-    uint sgid, uint lane, uint tgx, uint tgy = 0u
+    uint sgid, uint lane, uint tgx, uint tgy = 0u, float softcap = 0.0f
 ) {
     constexpr int BK = 128, BN = NT * 8, TN = MT * NT;
     const int K = (K_CONST > 0) ? K_CONST : K_rt;
@@ -1137,8 +1219,14 @@ inline void dmlx_qmm_mma_tile_impl(
                 for (int wk = 0; wk < WK - 1; ++wk) t += part[(wk * TN + m * NT + n) * 32 + int(lane)];
                 const long y_col = loc_col + long(n * 8) + long(fm);
                 if (!CLAMP_N || y_col < N) {
-                    if (ok0) y[base0 + y_col] = OutT(t.x);
-                    if (ok1) y[base1 + y_col] = OutT(t.y);
+                    if (SOFTCAP_BF16) {
+                        const float inv_cap = 1.0f / softcap;
+                        if (ok0) y[base0 + y_col] = OutT(metal::precise::tanh(float(bfloat16_t(t.x)) * inv_cap) * softcap);
+                        if (ok1) y[base1 + y_col] = OutT(metal::precise::tanh(float(bfloat16_t(t.y)) * inv_cap) * softcap);
+                    } else {
+                        if (ok0) y[base0 + y_col] = OutT(t.x);
+                        if (ok1) y[base1 + y_col] = OutT(t.y);
+                    }
                 }
             }
         }
@@ -1640,6 +1728,36 @@ inline void dmlx_tree_accept_gpu_impl(
     if (WRITE_DEFERRED) acc_meta[1] = is_seq;
 }
 
+// Generic register-buffered KV row-pair compaction (supports linear and sliding-ring caches).
+template <typename T, typename PathPtr>
+static inline void dmlx_kv_compact_rows_impl(
+    device T* k_buf, device T* v_buf, PathPtr path,
+    int start_pos, int kv_cap, int is_sliding, int stride, int acc_len, int kvh, uint tid
+) {
+    if (int(tid) >= stride || acc_len <= 0 || kv_cap <= 0) return;
+    const int n = min(acc_len, 16);
+    const size_t base = (size_t)kvh * (size_t)kv_cap * (size_t)stride + (size_t)tid;
+    T rk[16], rv[16];
+    for (int i = 0; i < n; ++i) {
+        const int src_pos = start_pos + path[i];
+        if (src_pos < 0 || (!is_sliding && src_pos >= kv_cap)) {
+            rk[i] = T(0);
+            rv[i] = T(0);
+            continue;
+        }
+        const int src_slot = is_sliding ? (src_pos % kv_cap) : src_pos;
+        rk[i] = k_buf[base + (size_t)src_slot * (size_t)stride];
+        rv[i] = v_buf[base + (size_t)src_slot * (size_t)stride];
+    }
+    for (int i = 0; i < n; ++i) {
+        const int dst_pos = start_pos + i;
+        if (dst_pos < 0 || (!is_sliding && dst_pos >= kv_cap)) continue;
+        const int dst_slot = is_sliding ? (dst_pos % kv_cap) : dst_pos;
+        k_buf[base + (size_t)dst_slot * (size_t)stride] = rk[i];
+        v_buf[base + (size_t)dst_slot * (size_t)stride] = rv[i];
+    }
+}
+
 // Shared BF16 KV slab tree-accept compaction (ascending order, no TG scratch needed).
 template <uint HD, bool BUFFER_IN_REGS>
 inline void dmlx_kv_compact_bf16_impl(
@@ -1949,34 +2067,36 @@ static inline float dmlx_tg_absmax256(float v, threadgroup float* red, uint tid)
 }
 
 // 512-point normalized FWHT (1/sqrt(512)) executed by 256 threads (2 elements/thread).
+// Both 256-point halves run in parallel inside one pass (8 barriers instead of 16).
 static inline void dmlx_wht512_tg(threadgroup float* buf, uint tid) {
-    // Pass 0..7 on lower half [0..256) and upper half [256..512) sequentially via 256 threads,
-    // then butterfly stride=256 and scale by 1/sqrt(512) = 0.04419417382415922f.
+    float v0 = buf[tid];
+    float v1 = buf[256u + tid];
     #pragma unroll
-    for (uint half_i = 0u; half_i < 2u; ++half_i) {
-        const uint base = half_i * 256u;
-        float v = buf[base + tid];
-        #pragma unroll
-        for (uint stride = 1u; stride <= 16u; stride <<= 1u) {
-            const float b = simd_shuffle_xor(v, ushort(stride));
-            v = ((tid & stride) == 0u) ? (v + b) : (b - v);
-        }
-        buf[base + tid] = v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint stride = 32u; stride <= 128u; stride <<= 1u) {
-            const float b = buf[base + (tid ^ stride)];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            v = ((tid & stride) == 0u) ? (v + b) : (b - v);
-            buf[base + tid] = v;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+    for (uint stride = 1u; stride <= 16u; stride <<= 1u) {
+        const float b0 = simd_shuffle_xor(v0, ushort(stride));
+        const float b1 = simd_shuffle_xor(v1, ushort(stride));
+        const bool lo_lane = (tid & stride) == 0u;
+        v0 = lo_lane ? (v0 + b0) : (b0 - v0);
+        v1 = lo_lane ? (v1 + b1) : (b1 - v1);
     }
-    const float lo = buf[tid];
-    const float hi = buf[256u + tid];
+    buf[tid] = v0;
+    buf[256u + tid] = v1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    buf[tid] = (lo + hi) * 0.04419417382415922f;
-    buf[256u + tid] = (lo - hi) * 0.04419417382415922f;
+    #pragma unroll
+    for (uint stride = 32u; stride <= 128u; stride <<= 1u) {
+        const uint mate = tid ^ stride;
+        const float b0 = buf[mate];
+        const float b1 = buf[256u + mate];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool lo_lane = (tid & stride) == 0u;
+        v0 = lo_lane ? (v0 + b0) : (b0 - v0);
+        v1 = lo_lane ? (v1 + b1) : (b1 - v1);
+        buf[tid] = v0;
+        buf[256u + tid] = v1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    buf[tid] = (v0 + v1) * 0.04419417382415922f;
+    buf[256u + tid] = (v0 - v1) * 0.04419417382415922f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 

@@ -1585,6 +1585,35 @@ static inline uint q4_radix256_eq_offset(
     return cur_written;
 }
 
+static inline ushort q4_radix256_find_cut16(
+    const thread ushort keys[16],
+    const thread bool valid[16],
+    uint K, uint tid, uint lane, uint sg,
+    threadgroup atomic_uint* hist, threadgroup uint* sg_tot,
+    threadgroup uint* cut_hi, threadgroup uint* above_hi,
+    threadgroup uint* cut_lo, threadgroup uint* above_lo
+) {
+    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    if (tid == 0u) { *cut_hi = 0u; *above_hi = 0u; *cut_lo = 0u; *above_lo = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i)
+        if (valid[i]) atomic_fetch_add_explicit(&hist[keys[i] >> 8u], 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dmlx_radix256_find_cut(hist, K, tid, lane, sg, sg_tot, cut_hi, above_hi);
+    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint target_hi = *cut_hi;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i)
+        if (valid[i] && (uint(keys[i]) >> 8u) == target_hi)
+            atomic_fetch_add_explicit(&hist[keys[i] & 0xFFu], 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rem_k = (K > *above_hi) ? (K - *above_hi) : 0u;
+    if (rem_k > 0u) dmlx_radix256_find_cut(hist, rem_k, tid, lane, sg, sg_tot, cut_lo, above_lo);
+    return ushort((target_hi << 8u) | *cut_lo);
+}
+
 kernel void dmlx_sample_topk64_s1(
     const device bfloat* logits [[buffer(0)]],
     device float* cand_val [[buffer(1)]],
@@ -1597,6 +1626,7 @@ kernel void dmlx_sample_topk64_s1(
 {
     const uint tid = tid3.x, lane = tid & 31u, sg = tid >> 5u, blk = tgid.x, row = tgid.y;
     ushort keys[16];
+    bool valid[16];
     const uint block_base = blk * 4096u;
     const size_t row_base = (size_t)row * (size_t)V;
     #pragma unroll
@@ -1604,51 +1634,21 @@ kernel void dmlx_sample_topk64_s1(
         const uint col4 = block_base + ((uint)i * 256u + tid) * 4u;
         if (col4 + 3u < V) {
             const bfloat4 bv = *((const device bfloat4*)(logits + row_base + (size_t)col4));
-            keys[i * 4 + 0] = dmlx_bf16_to_sort_key(bv[0]);
-            keys[i * 4 + 1] = dmlx_bf16_to_sort_key(bv[1]);
-            keys[i * 4 + 2] = dmlx_bf16_to_sort_key(bv[2]);
-            keys[i * 4 + 3] = dmlx_bf16_to_sort_key(bv[3]);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { keys[i * 4 + j] = dmlx_bf16_to_sort_key(bv[j]); valid[i * 4 + j] = true; }
         } else {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint col = col4 + (uint)j;
+                valid[i * 4 + j] = (col < V);
                 keys[i * 4 + j] = (col < V) ? dmlx_bf16_to_sort_key(logits[row_base + (size_t)col]) : 0x0000u;
             }
         }
     }
     threadgroup atomic_uint hist[256], out_cursor;
     threadgroup uint sg_tot[8], cut_hi, above_hi, cut_lo, above_lo;
-    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
-    if (tid == 0u) { cut_hi = 0u; above_hi = 0u; cut_lo = 0u; above_lo = 0u; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint col4 = block_base + ((uint)i * 256u + tid) * 4u;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (col4 + (uint)j < V) atomic_fetch_add_explicit(&hist[keys[i * 4 + j] >> 8u], 1u, memory_order_relaxed);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    dmlx_radix256_find_cut(hist, K, tid, lane, sg, sg_tot, &cut_hi, &above_hi);
-    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint target_hi = cut_hi;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint col4 = block_base + ((uint)i * 256u + tid) * 4u;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const ushort kv = keys[i * 4 + j];
-            if (col4 + (uint)j < V && (uint(kv) >> 8u) == target_hi)
-                atomic_fetch_add_explicit(&hist[kv & 0xFFu], 1u, memory_order_relaxed);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint rem_k = (K > above_hi) ? (K - above_hi) : 0u;
-    if (rem_k > 0u) dmlx_radix256_find_cut(hist, rem_k, tid, lane, sg, sg_tot, &cut_lo, &above_lo);
+    const ushort cut_key = q4_radix256_find_cut16(keys, valid, K, tid, lane, sg, hist, sg_tot, &cut_hi, &above_hi, &cut_lo, &above_lo);
 
-    const ushort cut_key = ushort((target_hi << 8u) | cut_lo);
     const size_t out_base = ((size_t)row * (size_t)B + (size_t)blk) * (size_t)K;
     if (tid == 0u) atomic_store_explicit(&out_cursor, 0u, memory_order_relaxed);
     if (tid < K) { cand_val[out_base + tid] = -INFINITY; cand_id[out_base + tid] = 0x7fffffff; }
@@ -1659,10 +1659,10 @@ kernel void dmlx_sample_topk64_s1(
         const uint col4 = block_base + ((uint)i * 256u + tid) * 4u;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint col = col4 + (uint)j;
-            if (col < V && keys[i * 4 + j] > cut_key) {
+            if (valid[i * 4 + j] && keys[i * 4 + j] > cut_key) {
                 const uint dst = atomic_fetch_add_explicit(&out_cursor, 1u, memory_order_relaxed);
                 if (dst < K) {
+                    const uint col = col4 + (uint)j;
                     cand_val[out_base + dst] = float(logits[row_base + (size_t)col]);
                     cand_id[out_base + dst] = (int)col;
                 }
@@ -1676,15 +1676,15 @@ kernel void dmlx_sample_topk64_s1(
         const uint col4 = block_base + ((uint)i * 256u + tid) * 4u;
         uint c_eq = 0u;
         #pragma unroll
-        for (int j = 0; j < 4; ++j) if (col4 + (uint)j < V && keys[i * 4 + j] == cut_key) c_eq++;
+        for (int j = 0; j < 4; ++j) if (valid[i * 4 + j] && keys[i * 4 + j] == cut_key) c_eq++;
         const uint cur_left = eq_left;
         uint pos = 0u;
         const uint cur_written = q4_radix256_eq_offset(c_eq, tid, lane, sg, sg_tot, eq_written, eq_left, pos);
         if (c_eq > 0u && pos < cur_left) {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint col = col4 + (uint)j;
-                if (col < V && keys[i * 4 + j] == cut_key && pos < cur_left) {
+                if (valid[i * 4 + j] && keys[i * 4 + j] == cut_key && pos < cur_left) {
+                    const uint col = col4 + (uint)j;
                     cand_val[out_base + cur_written + pos] = float(logits[row_base + (size_t)col]);
                     cand_id[out_base + cur_written + pos] = (int)col;
                     pos++;
@@ -1715,7 +1715,7 @@ inline void q4_sample_topk64_s2_impl(
     threadgroup Q4SampleTopk64S2Scratch& sc
 ) {
     const uint lane = tid & 31u, sg = tid >> 5u;
-    float vals[16]; int ids[16]; ushort keys[16];
+    float vals[16]; int ids[16]; ushort keys[16]; bool valid[16];
     const size_t in_base = (size_t)row * (size_t)N;
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
@@ -1723,33 +1723,18 @@ inline void q4_sample_topk64_s2_impl(
         if (col < N) {
             const float v = cand_val[in_base + col];
             const int id = cand_id[in_base + col];
-            vals[i] = v; ids[i] = id;
-            keys[i] = (id != 0x7fffffff) ? dmlx_bf16_to_sort_key(bfloat(v)) : 0x0000u;
+            vals[i] = v; ids[i] = id; valid[i] = (id != 0x7fffffff);
+            keys[i] = valid[i] ? dmlx_bf16_to_sort_key(bfloat(v)) : 0x0000u;
         } else {
-            vals[i] = -INFINITY; ids[i] = 0x7fffffff; keys[i] = 0x0000u;
+            vals[i] = -INFINITY; ids[i] = 0x7fffffff; valid[i] = false; keys[i] = 0x0000u;
         }
     }
-    atomic_store_explicit(&sc.hist[tid], 0u, memory_order_relaxed);
-    if (tid == 0u) { sc.cut_hi = 0u; sc.above_hi = 0u; sc.cut_lo = 0u; sc.above_lo = 0u; atomic_store_explicit(&sc.out_cursor, 0u, memory_order_relaxed); }
+    if (tid == 0u) atomic_store_explicit(&sc.out_cursor, 0u, memory_order_relaxed);
     if (tid < 64u) { sc.top_val[tid] = -INFINITY; sc.top_id[tid] = 0x7fffffff; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) if (ids[i] != 0x7fffffff) atomic_fetch_add_explicit(&sc.hist[keys[i] >> 8u], 1u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    dmlx_radix256_find_cut(sc.hist, K, tid, lane, sg, sc.sg_tot, &sc.cut_hi, &sc.above_hi);
-    atomic_store_explicit(&sc.hist[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint target_hi = sc.cut_hi;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) if (ids[i] != 0x7fffffff && (uint(keys[i]) >> 8u) == target_hi) atomic_fetch_add_explicit(&sc.hist[keys[i] & 0xFFu], 1u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint rem_k = (K > sc.above_hi) ? (K - sc.above_hi) : 0u;
-    if (rem_k > 0u) dmlx_radix256_find_cut(sc.hist, rem_k, tid, lane, sg, sc.sg_tot, &sc.cut_lo, &sc.above_lo);
-
-    const ushort cut_key = ushort((target_hi << 8u) | sc.cut_lo);
+    const ushort cut_key = q4_radix256_find_cut16(keys, valid, K, tid, lane, sg, sc.hist, sc.sg_tot, &sc.cut_hi, &sc.above_hi, &sc.cut_lo, &sc.above_lo);
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
-        if (ids[i] != 0x7fffffff && keys[i] > cut_key) {
+        if (valid[i] && keys[i] > cut_key) {
             const uint dst = atomic_fetch_add_explicit(&sc.out_cursor, 1u, memory_order_relaxed);
             if (dst < K) { sc.top_val[dst] = vals[i]; sc.top_id[dst] = ids[i]; }
         }
@@ -1758,7 +1743,7 @@ inline void q4_sample_topk64_s2_impl(
     uint eq_written = min(atomic_load_explicit(&sc.out_cursor, memory_order_relaxed), K);
     uint eq_left = (K > eq_written) ? (K - eq_written) : 0u;
     for (int i = 0; i < 16 && eq_left > 0u; ++i) {
-        const uint c_eq = (ids[i] != 0x7fffffff && keys[i] == cut_key) ? 1u : 0u;
+        const uint c_eq = (valid[i] && keys[i] == cut_key) ? 1u : 0u;
         const uint cur_left = eq_left;
         uint pos = 0u;
         const uint cur_written = q4_radix256_eq_offset(c_eq, tid, lane, sg, sc.sg_tot, eq_written, eq_left, pos);
@@ -2045,18 +2030,7 @@ kernel void q4_merge_gate_tpl(
     const uint d = tid3.x, h = tgid.x, s = tgid.y;
     if (s >= S || h >= 16u) return;
     const size_t base_slot = ((size_t)s * 16u + (size_t)h) * NSPLIT;
-    float m_max = -1e38f;
-    float2 ml[NSPLIT];
-    #pragma unroll
-    for (uint sp = 0u; sp < NSPLIT; ++sp) { ml[sp] = part_ml[base_slot + sp]; if (ml[sp].x > m_max) m_max = ml[sp].x; }
-    float l_tot = 0.0f, o_tot = 0.0f;
-    #pragma unroll
-    for (uint sp = 0u; sp < NSPLIT; ++sp) {
-        const float w = (ml[sp].y > 0.0f) ? exp(ml[sp].x - m_max) : 0.0f;
-        l_tot += ml[sp].y * w;
-        o_tot += part_o[(base_slot + sp) * 256u + d] * w;
-    }
-    float a_f = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+    float a_f = dmlx_splitk_merge_elem<NSPLIT, false>(part_o, part_ml, base_slot, 256u, d);
     if (INV_WHT) {
         threadgroup float wbuf[256];
         wbuf[d] = a_f;
@@ -2453,27 +2427,22 @@ static inline void q4_bf16_mma_dot_rows(
     }
 }
 
-static inline float2 q4_bf16_mma_dot_1row(
-    const device bfloat* x0, const device bfloat* x1,
-    const device uchar* w_base, const device bfloat* sc_base, const device bfloat* bs_base,
-    long row, int n_groups, uint fn_
+static inline uint q4_unpack_mask_slots(
+    uint m, uint sl, uint tid,
+    threadgroup uint* tg_toks, threadgroup uint* tg_oslots, threadgroup uint* tg_cnt
 ) {
-    const long r_idx[1] = { row };
-    float2 out_v[1];
-    q4_bf16_mma_dot_rows<1>(x0, x1, w_base, sc_base, bs_base, r_idx, n_groups, fn_, out_v);
-    return out_v[0];
-}
-
-static inline void q4_bf16_mma_dot_2rows(
-    const device bfloat* x0, const device bfloat* x1,
-    const device uchar* w_base, const device bfloat* sc_base, const device bfloat* bs_base,
-    long r0, long r1, int n_groups, uint fn_,
-    thread float2& out0, thread float2& out1
-) {
-    const long r_idx[2] = { r0, r1 };
-    float2 out_v[2];
-    q4_bf16_mma_dot_rows<2>(x0, x1, w_base, sc_base, bs_base, r_idx, n_groups, fn_, out_v);
-    out0 = out_v[0]; out1 = out_v[1];
+    if (tid == 0u) {
+        uint cnt = 0u;
+        while (m) {
+            const uint t = ctz(m); m &= (m - 1u);
+            if (tg_toks != nullptr) tg_toks[cnt] = t;
+            tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
+            cnt++;
+        }
+        tg_cnt[0] = cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return tg_cnt[0];
 }
 
 template <bool LOWREG>
@@ -2488,18 +2457,7 @@ kernel void q4_moe_gu_swiglu_sg8_tpl(
     if (e == 0xFFFFFFFFu) return;
     const uint sg = tid >> 5u, lane = tid & 31u;
     threadgroup uint tg_toks[8], tg_oslots[8], tg_cnt[1];
-    if (tid == 0u) {
-        uint m = u_masks[u], sl = u_slots[u], cnt = 0u;
-        while (m) {
-            uint t = ctz(m); m &= (m - 1u);
-            tg_toks[cnt] = t;
-            tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
-            cnt++;
-        }
-        tg_cnt[0] = cnt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint cnt = tg_cnt[0];
+    const uint cnt = q4_unpack_mask_slots(u_masks[u], u_slots[u], tid, tg_toks, tg_oslots, tg_cnt);
     if (cnt == 0u) return;
     const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
     const bool r0 = fn_ < cnt, r1 = (fn_ + 1u) < cnt;
@@ -2508,16 +2466,18 @@ kernel void q4_moe_gu_swiglu_sg8_tpl(
     const device bfloat* x1 = x + (size_t)tg_toks[min(fn_ + 1u, cnt - 1u)] * 2048u + kx;
     const long ng0 = (long)tgid.x * 32 + (long)sg * 8 + (long)fm;
     const long row_g0 = (long)e * 1024 + ng0, row_u0 = row_g0 + 512;
-    float2 out_g0, out_u0;
+    float2 out_v[2];
     if (LOWREG) {
-        out_g0 = q4_bf16_mma_dot_1row(x0, x1, w_gu, sc_gu, bs_gu, row_g0, 32, fn_);
-        out_u0 = q4_bf16_mma_dot_1row(x0, x1, w_gu, sc_gu, bs_gu, row_u0, 32, fn_);
+        const long rg[1] = { row_g0 }, ru[1] = { row_u0 };
+        q4_bf16_mma_dot_rows<1>(x0, x1, w_gu, sc_gu, bs_gu, rg, 32, fn_, &out_v[0]);
+        q4_bf16_mma_dot_rows<1>(x0, x1, w_gu, sc_gu, bs_gu, ru, 32, fn_, &out_v[1]);
     } else {
-        q4_bf16_mma_dot_2rows(x0, x1, w_gu, sc_gu, bs_gu, row_g0, row_u0, 32, fn_, out_g0, out_u0);
+        const long rr[2] = { row_g0, row_u0 };
+        q4_bf16_mma_dot_rows<2>(x0, x1, w_gu, sc_gu, bs_gu, rr, 32, fn_, out_v);
     }
     const size_t n_col = (size_t)ng0;
-    if (r0) mid[(size_t)tg_oslots[fn_] * 512u + n_col] = bfloat(float(bfloat(out_g0.x / (1.0f + exp(-out_g0.x)))) * float(bfloat(out_u0.x)));
-    if (r1) mid[(size_t)tg_oslots[fn_ + 1u] * 512u + n_col] = bfloat(float(bfloat(out_g0.y / (1.0f + exp(-out_g0.y)))) * float(bfloat(out_u0.y)));
+    if (r0) mid[(size_t)tg_oslots[fn_] * 512u + n_col] = bfloat(float(bfloat(out_v[0].x / (1.0f + exp(-out_v[0].x)))) * float(bfloat(out_v[1].x)));
+    if (r1) mid[(size_t)tg_oslots[fn_ + 1u] * 512u + n_col] = bfloat(float(bfloat(out_v[0].y / (1.0f + exp(-out_v[0].y)))) * float(bfloat(out_v[1].y)));
 }
 
 template [[host_name("q4_moe_gu_swiglu_sg8")]] kernel void q4_moe_gu_swiglu_sg8_tpl<false>(
@@ -2539,17 +2499,7 @@ kernel void q4_moe_down_sg8_tpl(
     if (e == 0xFFFFFFFFu) return;
     const uint sg = tid >> 5u, lane = tid & 31u;
     threadgroup uint tg_oslots[8], tg_cnt[1];
-    if (tid == 0u) {
-        uint m = u_masks[u], sl = u_slots[u], cnt = 0u;
-        while (m) {
-            uint t = ctz(m); m &= (m - 1u);
-            tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
-            cnt++;
-        }
-        tg_cnt[0] = cnt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint cnt = tg_cnt[0];
+    const uint cnt = q4_unpack_mask_slots(u_masks[u], u_slots[u], tid, nullptr, tg_oslots, tg_cnt);
     if (cnt == 0u) return;
     const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
     const bool r0 = fn_ < cnt, r1 = (fn_ + 1u) < cnt;
@@ -2558,15 +2508,17 @@ kernel void q4_moe_down_sg8_tpl(
     const device bfloat* x1 = mid + (size_t)tg_oslots[min(fn_ + 1u, cnt - 1u)] * 512u + kx;
     const long n0 = (long)tgid.x * 64 + (long)sg * 16 + (long)fm;
     const long r0_row = (long)e * 2048 + n0;
-    float2 out0, out1;
+    float2 out_v[2];
     if (LOWREG) {
-        out0 = q4_bf16_mma_dot_1row(x0, x1, w_d, sc_d, bs_d, r0_row, 8, fn_);
-        out1 = q4_bf16_mma_dot_1row(x0, x1, w_d, sc_d, bs_d, r0_row + 8, 8, fn_);
+        const long r_a[1] = { r0_row }, r_b[1] = { r0_row + 8 };
+        q4_bf16_mma_dot_rows<1>(x0, x1, w_d, sc_d, bs_d, r_a, 8, fn_, &out_v[0]);
+        q4_bf16_mma_dot_rows<1>(x0, x1, w_d, sc_d, bs_d, r_b, 8, fn_, &out_v[1]);
     } else {
-        q4_bf16_mma_dot_2rows(x0, x1, w_d, sc_d, bs_d, r0_row, r0_row + 8, 8, fn_, out0, out1);
+        const long rr[2] = { r0_row, r0_row + 8 };
+        q4_bf16_mma_dot_rows<2>(x0, x1, w_d, sc_d, bs_d, rr, 8, fn_, out_v);
     }
-    if (r0) { d_out[(size_t)tg_oslots[fn_] * 2048u + (size_t)n0] = bfloat(out0.x); d_out[(size_t)tg_oslots[fn_] * 2048u + (size_t)(n0 + 8)] = bfloat(out1.x); }
-    if (r1) { d_out[(size_t)tg_oslots[fn_ + 1u] * 2048u + (size_t)n0] = bfloat(out0.y); d_out[(size_t)tg_oslots[fn_ + 1u] * 2048u + (size_t)(n0 + 8)] = bfloat(out1.y); }
+    if (r0) { d_out[(size_t)tg_oslots[fn_] * 2048u + (size_t)n0] = bfloat(out_v[0].x); d_out[(size_t)tg_oslots[fn_] * 2048u + (size_t)(n0 + 8)] = bfloat(out_v[1].x); }
+    if (r1) { d_out[(size_t)tg_oslots[fn_ + 1u] * 2048u + (size_t)n0] = bfloat(out_v[0].y); d_out[(size_t)tg_oslots[fn_ + 1u] * 2048u + (size_t)(n0 + 8)] = bfloat(out_v[1].y); }
 }
 
 template [[host_name("q4_moe_down_sg8")]] kernel void q4_moe_down_sg8_tpl<false>(
@@ -2693,9 +2645,7 @@ kernel void q4_lm_head_logits_tpl(
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     const uint tid = tid3.x, sg = tid >> 5u, lane = tid & 31u;
-    const uint qid = lane >> 2u;
-    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
     const uint m_base = tgid.x * (IS_M16 ? 16u : 8u);
     const uint row0 = m_base + fn_, row1 = row0 + 1u;
     const bool r0 = row0 < S, r1 = row1 < S;

@@ -285,18 +285,15 @@ pub const KvPipelines = struct {
     pso_flash_q8_gs32: ?*anyopaque = null,
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, tag: [*:0]const u8) !KvPipelines {
-        var p = KvPipelines{
-            .pso_write_bf16 = shim.makePso(dev, lib, "dmlx_kv_write_bf16", tag),
-            .pso_write_q4_gs32 = shim.makePso(dev, lib, "dmlx_kv_write_q4_gs32", tag),
-            .pso_write_q8_gs32 = shim.makePso(dev, lib, "dmlx_kv_write_q8_gs32", tag),
-            .pso_flash_bf16 = shim.makePso(dev, lib, "dmlx_kv_flash_split_bf16", tag),
-            .pso_flash_q4_gs32 = shim.makePso(dev, lib, "dmlx_kv_flash_split_q4_gs32", tag),
-            .pso_flash_q8_gs32 = shim.makePso(dev, lib, "dmlx_kv_flash_split_q8_gs32", tag),
-        };
-        if (p.pso_write_bf16 == null or p.pso_write_q4_gs32 == null or
-            p.pso_write_q8_gs32 == null or p.pso_flash_bf16 == null or
-            p.pso_flash_q4_gs32 == null or p.pso_flash_q8_gs32 == null)
-        {
+        var p = KvPipelines{};
+        if (!vc.loadPsoTable(dev, lib, &p, &.{
+            .{ .field = "pso_write_bf16", .kernel = "dmlx_kv_write_bf16" },
+            .{ .field = "pso_write_q4_gs32", .kernel = "dmlx_kv_write_q4_gs32" },
+            .{ .field = "pso_write_q8_gs32", .kernel = "dmlx_kv_write_q8_gs32" },
+            .{ .field = "pso_flash_bf16", .kernel = "dmlx_kv_flash_split_bf16" },
+            .{ .field = "pso_flash_q4_gs32", .kernel = "dmlx_kv_flash_split_q4_gs32" },
+            .{ .field = "pso_flash_q8_gs32", .kernel = "dmlx_kv_flash_split_q8_gs32" },
+        }, tag)) {
             p.deinit();
             return error.KvPipelineBuildFailed;
         }
@@ -304,12 +301,7 @@ pub const KvPipelines = struct {
     }
 
     pub fn deinit(self: *KvPipelines) void {
-        shim.release(&self.pso_write_bf16);
-        shim.release(&self.pso_write_q4_gs32);
-        shim.release(&self.pso_write_q8_gs32);
-        shim.release(&self.pso_flash_bf16);
-        shim.release(&self.pso_flash_q4_gs32);
-        shim.release(&self.pso_flash_q8_gs32);
+        vc.releasePrefixedFields(self, "pso_");
     }
 
     pub fn encodeWriteOff(

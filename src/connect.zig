@@ -282,7 +282,7 @@ fn backupIfMissing(allocator: std.mem.Allocator, io: std.Io, path: []const u8, t
         else => return err,
     }
     try writeFileAll(allocator, io, backup, text);
-    std.debug.print("  backup: {s}\n", .{backup});
+    if (!@import("builtin").is_test) std.debug.print("  backup: {s}\n", .{backup});
 }
 
 /// Concise 1-line-per-harness output used by `--all` so wiring 5 agents does

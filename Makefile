@@ -71,8 +71,9 @@ bundle: build
 # ------------------------------------------------------------------
 verify: build
 	@echo ""
-	@echo "🔍 Running DeepSeek V4 verification suite..."
-	"$(PROJECT_DIR)/scripts/verify-deepseek-v4-fix.sh" "$(MODEL_PATH)"
+	@echo "🔍 Running DeepSeek V4 & Metal kernel verification suite..."
+	bash "$(PROJECT_DIR)/scripts/run_kernel_tests.sh"
+	bash "$(PROJECT_DIR)/scripts/run_mla_attention_test.sh"
 
 # ------------------------------------------------------------------
 # Release natural-stop smoke matrix (5 flagship native models)

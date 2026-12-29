@@ -224,7 +224,7 @@ pub const DualSam = struct {
         // offset d inside the probe window, cap the unconfirmed first probe at d+1
         // so we do not spend a wide verify bucket past the divergence point.
         var divergence_offset: usize = 0;
-        if (disagree_cap_enabled and match_cnt > 1 and best_avail >= 2) {
+        if (disagree_cap_enabled and streak == 0 and match_cnt > 1 and best_avail >= 2) {
             const lim = @min(@min(best_ml, max_disagree_window), @min(take, best_avail));
             var p2 = head;
             var scan2: usize = 0;

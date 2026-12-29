@@ -177,15 +177,16 @@ pub fn parseRecipeFromConfigJson(
     const has_post_ffn_norm = store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.post_feedforward_layernorm.weight", .{weight_prefix}));
     const has_post_attn_norm = has_pre_ffn_norm and
         store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.post_attention_layernorm.weight", .{weight_prefix}));
+    const first_moe_layer = if (first_k_dense < num_layers) first_k_dense else 0;
     const has_moe_bias = num_experts > 0 and
-        (store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.gate.e_score_correction_bias", .{weight_prefix})) or
-            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.gate.bias", .{weight_prefix})) or
-            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.block_sparse_moe.gate.bias", .{weight_prefix})));
+        (store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.mlp.gate.e_score_correction_bias", .{ weight_prefix, first_moe_layer })) or
+            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.mlp.gate.bias", .{ weight_prefix, first_moe_layer })) or
+            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.block_sparse_moe.gate.bias", .{ weight_prefix, first_moe_layer })));
     const has_per_expert_scale = num_experts > 0 and
-        (store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.router.per_expert_scale", .{weight_prefix})) or
-            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.router.per_expert_scale", .{weight_prefix})));
+        (store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.router.per_expert_scale", .{ weight_prefix, first_moe_layer })) or
+            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.mlp.router.per_expert_scale", .{ weight_prefix, first_moe_layer })));
     const has_shared_gate = num_experts > 0 and
-        store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.shared_expert_gate.weight", .{weight_prefix}));
+        store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.mlp.shared_expert_gate.weight", .{ weight_prefix, first_moe_layer }));
     const use_sliding_window = jh.getBool(obj, "use_sliding_window", true);
     const sliding_window: usize = if (use_sliding_window) jh.getInt(usize, obj, "sliding_window", 0) else 0;
     const sliding_pattern = jh.getInt(usize, obj, "sliding_window_pattern", 0);

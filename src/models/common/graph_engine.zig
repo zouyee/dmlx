@@ -663,9 +663,8 @@ pub const DmlxGraphEngine = struct {
     fn ensureLogitsScratch(self: *DmlxGraphEngine, seq_len: usize) !void {
         if (seq_len <= self.b_logits_cap_s and !self.b_logits.isEmpty()) return;
         self.rt.freeBuf(&self.b_logits);
-        const cap = @max(seq_len, @as(usize, 32));
-        self.b_logits = try self.rt.allocBuf(cap * self.recipe.vocab_size * @sizeOf(u16), false);
-        self.b_logits_cap_s = cap;
+        self.b_logits = try self.rt.allocBuf(seq_len * self.recipe.vocab_size * @sizeOf(u16), false);
+        self.b_logits_cap_s = seq_len;
     }
 
     fn ensureScratch(self: *DmlxGraphEngine, seq_len: usize) !void {
@@ -760,13 +759,17 @@ pub const DmlxGraphEngine = struct {
     }
 
     fn encodeRmsNorm(self: *DmlxGraphEngine, ce: vc.CmdEncoder, x_buf: ?*anyopaque, w_buf: ?*anyopaque, out_buf: ?*anyopaque, S: usize) void {
+        self.encodeRmsNormOff(ce, x_buf, 0, w_buf, out_buf, S);
+    }
+
+    fn encodeRmsNormOff(self: *DmlxGraphEngine, ce: vc.CmdEncoder, x_buf: ?*anyopaque, x_off: usize, w_buf: ?*anyopaque, out_buf: ?*anyopaque, S: usize) void {
         const rp = GraphRmsParams{
             .S = @intCast(S),
             .H = @intCast(self.recipe.hidden_size),
             .eps = self.recipe.rms_norm_eps,
             .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
         };
-        ce.runTg(self.p_rmsnorm, .{ x_buf, w_buf, out_buf, rp }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(self.p_rmsnorm, .{ vc.BufOff{ .buf = x_buf, .off = x_off }, w_buf, out_buf, rp }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
     }
 
     pub fn configureKvQuant(self: *DmlxGraphEngine, bits: u8) !void {
@@ -895,9 +898,11 @@ pub const DmlxGraphEngine = struct {
 
         const H = self.recipe.hidden_size;
         const V = self.recipe.vocab_size;
+        const lm_rows: usize = if (out_argmax_all != null) S else 1;
+        const lm_in_off: usize = if (out_argmax_all != null) 0 else (S - 1) * H * @sizeOf(u16);
         const lm_ref: *const nw.NativeLinear = if (self.recipe.tie_word_embeddings) &self.embed else &self.lm_head;
         const can_use_fused_lmh = (out_last_logits_f32 == null) and (lm_ref.kind == .q4_g64) and (H % 128 == 0);
-        if (!can_use_fused_lmh) try self.ensureLogitsScratch(S);
+        if (!can_use_fused_lmh) try self.ensureLogitsScratch(lm_rows);
 
         const tok_dst = self.b_tok_ids.asSlice(u32);
         @memcpy(tok_dst[0..S], tokens);
@@ -1094,8 +1099,8 @@ pub const DmlxGraphEngine = struct {
             }
         }
 
-        // 3. Final RMSNorm + LM Head + Argmax
-        self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, self.final_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+        // 3. Final RMSNorm + LM Head + Argmax (only last row when caller does not need all-row argmax)
+        self.encodeRmsNormOff(ce, self.b_hidden.raw.mtl_buf, lm_in_off, self.final_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, lm_rows);
 
         if (can_use_fused_lmh) {
             const rc = lmh_mod.dmlx_lmhead_encode_argmax_q4_g64(
@@ -1114,14 +1119,14 @@ pub const DmlxGraphEngine = struct {
                 0,
                 self.b_argmax.raw.mtl_buf,
                 0,
-                @intCast(S),
+                @intCast(lm_rows),
                 @intCast(H),
                 @intCast(V),
             );
             if (rc != 0) return error.MetalLmHeadFailed;
         } else {
-            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, lm_ref, self.b_logits.raw.mtl_buf, S);
-            ce.runTg(self.p_argmax, .{ self.b_logits.raw.mtl_buf, self.b_argmax.raw.mtl_buf, GraphArgmaxParams{ .M = @intCast(S), .V = @intCast(V) } }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
+            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, lm_ref, self.b_logits.raw.mtl_buf, lm_rows);
+            ce.runTg(self.p_argmax, .{ self.b_logits.raw.mtl_buf, self.b_argmax.raw.mtl_buf, GraphArgmaxParams{ .M = @intCast(lm_rows), .V = @intCast(V) } }, .{ @intCast(lm_rows), 1, 1 }, .{ 256, 1, 1 });
         }
 
         shim.c_api.dmlx_mtl_enc_end(enc.?);
@@ -1137,10 +1142,10 @@ pub const DmlxGraphEngine = struct {
         }
         if (out_last_logits_f32) |dst_logits| {
             const all_bf16 = self.b_logits.asSlice(u16);
-            const last_row = all_bf16[(S - 1) * V .. S * V];
+            const last_row = all_bf16[(lm_rows - 1) * V .. lm_rows * V];
             sf.bf16SliceToF32(last_row, dst_logits[0..V]);
         }
-        return @intCast(argmax_src[S - 1]);
+        return @intCast(argmax_src[lm_rows - 1]);
     }
 
     fn encodeMoeFfn(

@@ -184,26 +184,7 @@ kernel void dequant_matvec_4bit(
     if (simd_lane == 0u) out[row] = val;
 }
 
-// Mirrors NativeActivationPair's 16-byte C ABI.
-struct NativeActivationPairGPU { uint token_id, expert_id, route_rank; float weight; };
-
-kernel void bucket_gather_f32(
-    device const float* source_rows [[buffer(0)]],
-    device const NativeActivationPairGPU* bucketed_pairs [[buffer(1)]],
-    device float* gathered_rows [[buffer(2)]],
-    constant uint& bucket_start [[buffer(3)]], constant uint& bucket_count [[buffer(4)]],
-    constant uint& batch_tokens [[buffer(5)]], constant uint& hidden_dim [[buffer(6)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
-) {
-    const uint row = tgid.y;
-    threadgroup uint source_token;
-    if (lid == 0u) source_token = (row < bucket_count) ? bucketed_pairs[bucket_start + row].token_id : UINT_MAX;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint col = tgid.x * 256u + lid;
-    if (row >= bucket_count || col >= hidden_dim || source_token >= batch_tokens) return;
-    gathered_rows[(size_t)row * hidden_dim + col] = source_rows[(size_t)source_token * hidden_dim + col];
-}
-
+// Multi-token (TM=4) weight-reusing MXFP4 gate+up+SwiGLU: reads each expert weight ONCE across up to 4 tokens.
 kernel void bucket_mxfp4_gate_up_swiglu(
     device const uint32_t* gate_W [[buffer(0)]], device const uint8_t* gate_s [[buffer(1)]],
     device const uint32_t* up_W [[buffer(2)]], device const uint8_t* up_s [[buffer(3)]],
@@ -213,17 +194,53 @@ kernel void bucket_mxfp4_gate_up_swiglu(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint token = tgid.y;
+    const uint tok0 = tgid.y * 4u;
     const uint row = tgid.x * 8u + simd_group;
-    if (token >= bucket_count || row >= out_dim) return;
-    const uint pc = in_dim / 8u, ng = in_dim / group_size;
-    const float val = mxfp4_gate_up_row_eval<false>(
-        gate_W + (size_t)row * pc, gate_s + (size_t)row * ng,
-        up_W + (size_t)row * pc, up_s + (size_t)row * ng,
-        nullptr, 0u, 0u, input_rows + (size_t)token * in_dim, ng, group_size, simd_lane);
-    if (simd_lane == 0u) output_rows[(size_t)token * out_dim + row] = val;
+    if (tok0 >= bucket_count || row >= out_dim) return;
+    const uint n_tok = min(4u, bucket_count - tok0);
+    const uint pc = in_dim / 8u, ng = in_dim / group_size, ppg = group_size / 8u;
+    device const uint32_t* g_row = gate_W + (size_t)row * pc;
+    device const uint8_t* g_s = gate_s + (size_t)row * ng;
+    device const uint32_t* u_row = up_W + (size_t)row * pc;
+    device const uint8_t* u_s = up_s + (size_t)row * ng;
+    if (n_tok == 1u || ppg != 4u) {
+        for (uint t = 0u; t < n_tok; ++t) {
+            const float val = mxfp4_gate_up_row_eval<false>(
+                g_row, g_s, u_row, u_s, nullptr, 0u, 0u,
+                input_rows + (size_t)(tok0 + t) * in_dim, ng, group_size, simd_lane);
+            if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = val;
+        }
+        return;
+    }
+    device const uint4* g4 = (device const uint4*)g_row;
+    device const uint4* u4 = (device const uint4*)u_row;
+    device const float4* x4[4];
+    #pragma unroll
+    for (uint t = 0u; t < 4u; ++t) x4[t] = (device const float4*)(input_rows + (size_t)(tok0 + min(t, n_tok - 1u)) * in_dim);
+    float ga[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float ua[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint g = simd_lane; g < ng; g += 32u) {
+        const float gsf = fp8_e8m0_to_float(g_s[g]), usf = fp8_e8m0_to_float(u_s[g]);
+        const uint4 gw = g4[g], uw = u4[g];
+        const uint g8 = g * 8u;
+        for (uint t = 0u; t < n_tok; ++t) {
+            device const float4* xp = x4[t] + g8;
+            float gl = 0.0f, ul = 0.0f;
+            { const float4 a = xp[0], b = xp[1]; gl += mxfp4_word_dot_f4(gw.x, a, b); ul += mxfp4_word_dot_f4(uw.x, a, b); }
+            { const float4 a = xp[2], b = xp[3]; gl += mxfp4_word_dot_f4(gw.y, a, b); ul += mxfp4_word_dot_f4(uw.y, a, b); }
+            { const float4 a = xp[4], b = xp[5]; gl += mxfp4_word_dot_f4(gw.z, a, b); ul += mxfp4_word_dot_f4(uw.z, a, b); }
+            { const float4 a = xp[6], b = xp[7]; gl += mxfp4_word_dot_f4(gw.w, a, b); ul += mxfp4_word_dot_f4(uw.w, a, b); }
+            ga[t] = fma(gl, gsf, ga[t]);
+            ua[t] = fma(ul, usf, ua[t]);
+        }
+    }
+    for (uint t = 0u; t < n_tok; ++t) {
+        const float gv = simd_sum(ga[t]), uv = simd_sum(ua[t]);
+        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = (float)(bfloat)limited_swiglu_f(gv, uv);
+    }
 }
 
+// Multi-token (TM=4) weight-reusing MXFP4 down-projection: reads each weight word ONCE across up to 4 tokens.
 kernel void bucket_mxfp4_down(
     device const uint32_t* weights [[buffer(0)]], device const uint8_t* scales [[buffer(1)]],
     device const float* input_rows [[buffer(2)]], device float* output_rows [[buffer(3)]],
@@ -232,14 +249,44 @@ kernel void bucket_mxfp4_down(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint token = tgid.y;
+    const uint tok0 = tgid.y * 4u;
     const uint row = tgid.x * 8u + simd_group;
-    if (token >= bucket_count || row >= out_dim) return;
-    const uint pc = in_dim / 8u, ng = in_dim / group_size;
-    const float val = mxfp4_down_row_eval<false>(
-        weights + (size_t)row * pc, scales + (size_t)row * ng,
-        nullptr, 0u, input_rows + (size_t)token * in_dim, ng, group_size, simd_lane);
-    if (simd_lane == 0u) output_rows[(size_t)token * out_dim + row] = val;
+    if (tok0 >= bucket_count || row >= out_dim) return;
+    const uint n_tok = min(4u, bucket_count - tok0);
+    const uint pc = in_dim / 8u, ng = in_dim / group_size, ppg = group_size / 8u;
+    device const uint32_t* w_row = weights + (size_t)row * pc;
+    device const uint8_t* s_row = scales + (size_t)row * ng;
+    if (n_tok == 1u || ppg != 4u) {
+        for (uint t = 0u; t < n_tok; ++t) {
+            const float val = mxfp4_down_row_eval<false>(
+                w_row, s_row, nullptr, 0u,
+                input_rows + (size_t)(tok0 + t) * in_dim, ng, group_size, simd_lane);
+            if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = val;
+        }
+        return;
+    }
+    device const uint4* w4 = (device const uint4*)w_row;
+    device const float4* x4[4];
+    #pragma unroll
+    for (uint t = 0u; t < 4u; ++t) x4[t] = (device const float4*)(input_rows + (size_t)(tok0 + min(t, n_tok - 1u)) * in_dim);
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint g = simd_lane; g < ng; g += 32u) {
+        const float sf = fp8_e8m0_to_float(s_row[g]);
+        const uint4 w = w4[g];
+        const uint g8 = g * 8u;
+        for (uint t = 0u; t < n_tok; ++t) {
+            device const float4* xp = x4[t] + g8;
+            float l = mxfp4_word_dot_f4(w.x, xp[0], xp[1]);
+            l += mxfp4_word_dot_f4(w.y, xp[2], xp[3]);
+            l += mxfp4_word_dot_f4(w.z, xp[4], xp[5]);
+            l += mxfp4_word_dot_f4(w.w, xp[6], xp[7]);
+            acc[t] = fma(l, sf, acc[t]);
+        }
+    }
+    for (uint t = 0u; t < n_tok; ++t) {
+        const float v = simd_sum(acc[t]);
+        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = (float)(bfloat)v;
+    }
 }
 
 // Byte/u32 offsets within one packed expert blob (matching packed_experts layout).
@@ -289,30 +336,6 @@ kernel void bucket6_mxfp4_down(
         blob, BLOB_DOWN_S_BYTE + row * 64u,
         input_rows + (size_t)bucket_row * 2048u, 64u, 32u, simd_lane);
     if (simd_lane == 0u) output_rows[(size_t)bucket_row * 4096u + row] = val;
-}
-
-kernel void bucket_combine_f32(
-    device const float* bucket_outputs [[buffer(0)]],
-    device const NativeActivationPairGPU* activation_pairs [[buffer(1)]],
-    device const uint* inverse_mapping [[buffer(2)]],
-    device const float* shared_outputs [[buffer(3)]],
-    device float* combined_outputs [[buffer(4)]],
-    constant uint& batch_tokens [[buffer(5)]], constant uint& pair_count [[buffer(6)]],
-    constant uint& hidden_dim [[buffer(7)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
-) {
-    const uint token = tgid.y, col = tgid.x * 256u + lid;
-    if (token >= batch_tokens || col >= hidden_dim) return;
-    float routed = 0.0f;
-    for (uint rank = 0u; rank < 6u; ++rank) {
-        const uint source = token * 6u + rank;
-        if (source >= pair_count) return;
-        const NativeActivationPairGPU pair = activation_pairs[source];
-        const uint bucket_row = inverse_mapping[source];
-        if (bucket_row >= pair_count || pair.token_id != token || pair.route_rank != rank) return;
-        routed += bucket_outputs[(size_t)bucket_row * hidden_dim + col] * pair.weight;
-    }
-    combined_outputs[(size_t)token * hidden_dim + col] = routed + shared_outputs[(size_t)token * hidden_dim + col];
 }
 
 kernel void gather6_gate_up_swiglu(
@@ -389,21 +412,27 @@ kernel void dequant_matvec_affine_v2(
         }
     }
 
+    device const float4* x4 = (device const float4*)x_row;
     float sumf[NR0] = { 0.0f, 0.0f };
     for (int gg = g0; gg < (int)num_groups; gg += NSG * NQ) {
+        float sc[NR0], bi[NR0];
+        for (short r = 0; r < NR0; ++r) {
+            const bool ok = (row0 + r < (int)out_dim);
+            sc[r] = ok ? sr[r][gg] : 0.0f;
+            bi[r] = ok ? br[r][gg] : 0.0f;
+        }
         for (uint p = (uint)il; p < ppg; p += (uint)TPG) {
-            const uint xb = (uint)gg * group_size + p * 8u;
-            float xv[8];
-            #pragma unroll
-            for (uint i = 0u; i < 8u; ++i) xv[i] = x_row[xb + i];
+            const uint xb4 = ((uint)gg * group_size + p * 8u) >> 2u;
+            const float4 xa = x4[xb4], xb = x4[xb4 + 1u];
+            const float xsum = (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
             for (short r = 0; r < NR0; ++r) {
                 if (row0 + r >= (int)out_dim) continue;
-                const float sc = sr[r][gg], bi = br[r][gg];
                 const uint32_t pw = wr[r][(size_t)gg * ppg + p];
-                #pragma unroll
-                for (uint i = 0u; i < 8u; ++i) {
-                    sumf[r] += fma(float((pw >> (i * 4u)) & 0xFu), sc * xv[i], bi * xv[i]);
-                }
+                const float qd = float(pw & 0xFu) * xa.x + float((pw >> 4u) & 0xFu) * xa.y
+                               + float((pw >> 8u) & 0xFu) * xa.z + float((pw >> 12u) & 0xFu) * xa.w
+                               + float((pw >> 16u) & 0xFu) * xb.x + float((pw >> 20u) & 0xFu) * xb.y
+                               + float((pw >> 24u) & 0xFu) * xb.z + float((pw >> 28u) & 0xFu) * xb.w;
+                sumf[r] = fma(qd, sc[r], fma(xsum, bi[r], sumf[r]));
             }
         }
     }
@@ -445,17 +474,6 @@ static inline float affine_q4_row_dot(
     return acc;
 }
 
-kernel void dequant_matvec_affine(
-    device const uint32_t* W_packed [[buffer(0)]], device const float* scales [[buffer(1)]],
-    device const float* biases [[buffer(2)]], device const float* x [[buffer(3)]],
-    device float* out [[buffer(4)]], constant uint& out_dim [[buffer(5)]],
-    constant uint& in_dim [[buffer(6)]], constant uint& group_size [[buffer(7)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    if (gid.x < out_dim) out[(size_t)gid.y * out_dim + gid.x] =
-        affine_q4_row_dot(W_packed, scales, biases, x + (size_t)gid.y * in_dim, gid.x, in_dim, group_size);
-}
-
 kernel void dequant_matvec_affine_bf16in_f32out_grp8(
     device const uint32_t* W_packed [[buffer(0)]], device const float* scales [[buffer(1)]],
     device const float* biases [[buffer(2)]], device const bfloat* x [[buffer(3)]],
@@ -479,17 +497,16 @@ kernel void dequant_matvec_affine_bf16in_bf16out(
         (bfloat)affine_q4_row_dot(W_packed, scales, biases, x + (size_t)gid.y * in_dim, gid.x, in_dim, group_size);
 }
 
-template <typename T>
-kernel void rms_norm_rows_tpl(
-    device const T* x [[buffer(0)]], device const float* weight [[buffer(1)]],
-    device T* out [[buffer(2)]], constant uint& row_dim [[buffer(3)]],
+kernel void rms_norm_rows_bf16in_bf16out(
+    device const bfloat* x [[buffer(0)]], device const float* weight [[buffer(1)]],
+    device bfloat* out [[buffer(2)]], constant uint& row_dim [[buffer(3)]],
     constant float& eps [[buffer(4)]], constant uint& has_weight [[buffer(5)]],
     uint row [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]
 ) {
     threadgroup float shared_sum[32];
-    device const T* xr = x + (uint64_t)row * row_dim;
-    device T* orow = out + (uint64_t)row * row_dim;
+    device const bfloat* xr = x + (uint64_t)row * row_dim;
+    device bfloat* orow = out + (uint64_t)row * row_dim;
     float ss = 0.0f;
     for (uint i = lid; i < row_dim; i += tg_size) { const float v = float(xr[i]); ss += v * v; }
     const float sg_ss = simd_sum(ss);
@@ -504,39 +521,8 @@ kernel void rms_norm_rows_tpl(
     const float rms_inv = rsqrt(shared_sum[0] / float(row_dim) + eps);
     for (uint i = lid; i < row_dim; i += tg_size) {
         const float v = float(xr[i]) * rms_inv;
-        orow[i] = (T)(has_weight != 0u ? v * weight[i] : v);
+        orow[i] = (bfloat)(has_weight != 0u ? v * weight[i] : v);
     }
-}
-
-template [[host_name("rms_norm_rows")]]
-kernel void rms_norm_rows_tpl<float>(device const float*, device const float*, device float*, constant uint&, constant float&, constant uint&, uint, uint, uint);
-template [[host_name("rms_norm_rows_bf16in_bf16out")]]
-kernel void rms_norm_rows_tpl<bfloat>(device const bfloat*, device const float*, device bfloat*, constant uint&, constant float&, constant uint&, uint, uint, uint);
-
-template <typename T>
-static inline void rope_tail_interleaved_elem(
-    device T* q, device const float* cos_vals, device const float* sin_vals,
-    uint n_heads, uint head_dim, uint n_nope, uint n_rope, uint inverse, uint tid, uint batch
-) {
-    const uint half_rope = n_rope >> 1u;
-    if (tid >= n_heads * half_rope) return;
-    const uint head = tid / half_rope, ic = tid % half_rope;
-    const uint64_t j0 = (uint64_t)batch * n_heads * head_dim + (uint64_t)head * head_dim + n_nope + 2u * ic;
-    const uint ri = batch * half_rope + ic;
-    const float c = cos_vals[ri], s = (inverse != 0u) ? -sin_vals[ri] : sin_vals[ri];
-    const float x0 = float(q[j0]), x1 = float(q[j0 + 1u]);
-    q[j0] = (T)(x0 * c - x1 * s);
-    q[j0 + 1u] = (T)(x0 * s + x1 * c);
-}
-
-kernel void rope_tail_interleaved(
-    device float* q [[buffer(0)]], device const float* cos_t [[buffer(1)]],
-    device const float* sin_t [[buffer(2)]], constant uint& n_heads [[buffer(3)]],
-    constant uint& head_dim [[buffer(4)]], constant uint& nope_dim [[buffer(5)]],
-    constant uint& rope_dim [[buffer(6)]], constant uint& inverse [[buffer(7)]],
-    uint tid [[thread_position_in_grid]]
-) {
-    rope_tail_interleaved_elem(q, cos_t, sin_t, n_heads, head_dim, nope_dim, rope_dim, inverse, tid, 0u);
 }
 
 kernel void rope_tail_interleaved_bf16(
@@ -546,7 +532,15 @@ kernel void rope_tail_interleaved_bf16(
     constant uint& n_rope [[buffer(6)]], constant uint& inverse [[buffer(7)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    rope_tail_interleaved_elem(q, cos_vals, sin_vals, n_heads, head_dim, n_nope, n_rope, inverse, gid.x, gid.y);
+    const uint half_rope = n_rope >> 1u;
+    if (gid.x >= n_heads * half_rope) return;
+    const uint head = gid.x / half_rope, ic = gid.x % half_rope;
+    const uint64_t j0 = (uint64_t)gid.y * n_heads * head_dim + (uint64_t)head * head_dim + n_nope + 2u * ic;
+    const uint ri = gid.y * half_rope + ic;
+    const float c = cos_vals[ri], s = (inverse != 0u) ? -sin_vals[ri] : sin_vals[ri];
+    const float x0 = float(q[j0]), x1 = float(q[j0 + 1u]);
+    q[j0] = (bfloat)(x0 * c - x1 * s);
+    q[j0 + 1u] = (bfloat)(x0 * s + x1 * c);
 }
 
 kernel void limited_swiglu(
@@ -569,37 +563,42 @@ static inline void mla_sdpa_bfloat_row_impl(
     device bfloat* oh, uint n_kv, float scale, uint tiisg
 ) {
     constexpr uint NW = 32u, SLOTS = 4u;
+    const float sc_log2 = scale * M_LOG2E_F;
+    const device bfloat4* q4 = (const device bfloat4*)qh;
     float4 qv[SLOTS], so[SLOTS];
+    #pragma unroll
     for (uint ii = 0u; ii < SLOTS; ++ii) {
-        const uint base = (ii * NW + tiisg) * 4u;
-        qv[ii] = float4(float(qh[base]), float(qh[base + 1u]), float(qh[base + 2u]), float(qh[base + 3u]));
+        qv[ii] = float4(q4[ii * NW + tiisg]) * sc_log2;
         so[ii] = float4(0.0f);
     }
     float S = 0.0f, M = -FLT_MAX / 2.0f;
     for (uint k = 0u; k < n_kv; ++k) {
-        device const half* kvk = kv + (size_t)k * 512u;
+        const device half4* kv4 = (const device half4*)(kv + (size_t)k * 512u);
+        half4 kv_reg[SLOTS];
         float mqk = 0.0f;
+        #pragma unroll
         for (uint ii = 0u; ii < SLOTS; ++ii) {
-            const uint base = (ii * NW + tiisg) * 4u;
-            mqk += dot(qv[ii], float4(*((device const half4*)(kvk + base))));
+            kv_reg[ii] = kv4[ii * NW + tiisg];
+            mqk += dot(qv[ii], float4(kv_reg[ii]));
         }
-        const float score = simd_sum(mqk) * scale;
+        const float score = simd_sum(mqk);
         const float m_new = max(M, score);
-        const float ms = exp(M - m_new), vs = exp(score - m_new);
+        const float ms = fast::exp2(M - m_new), vs = fast::exp2(score - m_new);
         S = S * ms + vs; M = m_new;
+        #pragma unroll
         for (uint ii = 0u; ii < SLOTS; ++ii) {
-            const uint base = (ii * NW + tiisg) * 4u;
-            so[ii] = so[ii] * ms + float4(*((device const half4*)(kvk + base))) * vs;
+            so[ii] = fma(float4(vs), float4(kv_reg[ii]), so[ii] * ms);
         }
     }
-    const float m_new = max(M, sink), ms = exp(M - m_new);
-    S = S * ms + exp(sink - m_new);
+    const float sink_log2 = sink * M_LOG2E_F;
+    const float m_new = max(M, sink_log2), ms = fast::exp2(M - m_new);
+    S = S * ms + fast::exp2(sink_log2 - m_new);
     const float inv_s = (S > 0.0f) ? (ms / S) : 0.0f;
+    device bfloat4* o4 = (device bfloat4*)oh;
+    #pragma unroll
     for (uint ii = 0u; ii < SLOTS; ++ii) {
         const float4 v = so[ii] * inv_s;
-        const uint base = (ii * NW + tiisg) * 4u;
-        oh[base] = (bfloat)v.x; oh[base + 1u] = (bfloat)v.y;
-        oh[base + 2u] = (bfloat)v.z; oh[base + 3u] = (bfloat)v.w;
+        o4[ii * NW + tiisg] = bfloat4(bfloat(v.x), bfloat(v.y), bfloat(v.z), bfloat(v.w));
     }
 }
 
@@ -624,144 +623,4 @@ kernel void mla_sdpa_batch_f16_kv(
     if (query >= batch_tokens || head >= n_heads) return;
     const size_t off = (size_t)query * (size_t)(n_heads * 512u) + (size_t)head * 512u;
     mla_sdpa_bfloat_row_impl(q + off, kv, sinks[head], out + off, committed_tokens + query + 1u, scale, tiisg);
-}
-
-template <typename QT, typename KVT, typename OutT, bool CAST_Q_HALF>
-kernel void mla_sdpa_decode_tg_tpl(
-    device const QT* q [[buffer(0)]], device const KVT* kv [[buffer(1)]],
-    device const float* sinks [[buffer(2)]], device OutT* out [[buffer(3)]],
-    constant uint& n_heads [[buffer(4)]], constant uint& head_dim [[buffer(5)]],
-    constant uint& n_kv [[buffer(6)]], constant float& scale [[buffer(7)]],
-    uint head [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
-    uint tg [[threads_per_threadgroup]]
-) {
-    if (head >= n_heads) return;
-    threadgroup float red[32], t_m, t_s, t_corr, t_p;
-    device const QT* qh = q + (uint64_t)head * head_dim;
-    if (lid == 0u) { t_m = -INFINITY; t_s = 0.0f; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float acc[8];
-    const uint n_slots = (head_dim + tg - 1u) / tg;
-    for (uint i = 0u; i < n_slots; ++i) acc[i] = 0.0f;
-
-    for (uint k = 0u; k < n_kv; ++k) {
-        device const KVT* kvk = kv + (uint64_t)k * head_dim;
-        float partial = 0.0f;
-        for (uint d = lid; d < head_dim; d += tg) {
-            partial += (CAST_Q_HALF ? float((half)qh[d]) : float(qh[d])) * float(kvk[d]);
-        }
-        const float dot_val = simd_sum(partial);
-        if ((lid & 31u) == 0u) red[lid >> 5u] = dot_val;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lid == 0u) {
-            float tot = 0.0f;
-            const uint n_sg = (tg + 31u) / 32u;
-            for (uint g = 0u; g < n_sg; ++g) tot += red[g];
-            const float score = tot * scale;
-            const float m_old = t_m;
-            const float m_new = max(m_old, score);
-            const float corr = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const float p = exp(score - m_new);
-            t_corr = corr;
-            t_p = p;
-            t_s = t_s * corr + p;
-            t_m = m_new;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float corr = t_corr, p = t_p;
-        for (uint i = 0u; i < n_slots; ++i) {
-            const uint d = lid + i * tg;
-            if (d < head_dim) acc[i] = acc[i] * corr + p * float(kvk[d]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (lid == 0u) {
-        const float sink = sinks[head], m_old = t_m, m_new = max(m_old, sink);
-        const float corr = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-        t_s = t_s * corr + exp(sink - m_new); t_m = m_new; red[0] = corr;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float inv_s = (t_s == 0.0f) ? 0.0f : (red[0] / t_s);
-    device OutT* oh = out + (uint64_t)head * head_dim;
-    for (uint i = 0u; i < n_slots; ++i) {
-        const uint d = lid + i * tg;
-        if (d < head_dim) oh[d] = (OutT)(acc[i] * inv_s);
-    }
-}
-
-template [[host_name("mla_sdpa_decode_f16")]]
-kernel void mla_sdpa_decode_tg_tpl<float, half, float, true>(device const float*, device const half*, device const float*, device float*, constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint);
-template [[host_name("mla_sdpa_decode")]]
-kernel void mla_sdpa_decode_tg_tpl<float, float, float, false>(device const float*, device const float*, device const float*, device float*, constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint);
-template [[host_name("mla_sdpa_decode_f16in_f16out")]]
-kernel void mla_sdpa_decode_tg_tpl<half, half, half, false>(device const half*, device const half*, device const float*, device half*, constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint);
-
-// INT8 + E8M0 scale dequantized matvec & fused gate+up+SwiGLU for DSpark MTP experts.
-kernel void dequant_matvec_int8_e8m0(
-    device const int8_t* W [[buffer(0)]], device const uint8_t* scales [[buffer(1)]],
-    device const float* x [[buffer(2)]], device float* out [[buffer(3)]],
-    constant uint& out_dim [[buffer(4)]], constant uint& in_dim [[buffer(5)]],
-    constant uint& block_size [[buffer(6)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
-) {
-    const uint row = tgid * 8u + simd_group;
-    if (row >= out_dim) return;
-
-    const uint ng = in_dim / block_size;
-    const uint n4 = block_size >> 2u;
-    device const int8_t* wr = W + (size_t)row * in_dim;
-    device const uint8_t* sc = scales + (size_t)row * ng;
-    float acc = 0.0f;
-    for (uint g = simd_lane; g < ng; g += 32u) {
-        const float sf = fp8_e8m0_to_float(sc[g]);
-        const uint base_idx = g * block_size;
-        device const char4* w4 = (device const char4*)(wr + base_idx);
-        device const float4* x4 = (device const float4*)(x + base_idx);
-        float local_acc = 0.0f;
-        for (uint i = 0u; i < n4; ++i) local_acc += dot(float4(w4[i]), x4[i]);
-        acc = fma(local_acc, sf, acc);
-    }
-    const float sum = simd_sum(acc);
-    if (simd_lane == 0u) out[row] = sum;
-}
-
-kernel void fused_gate_up_swiglu_int8_e8m0(
-    device const int8_t* gate_W [[buffer(0)]], device const uint8_t* gate_s [[buffer(1)]],
-    device const int8_t* up_W [[buffer(2)]], device const uint8_t* up_s [[buffer(3)]],
-    device const float* x [[buffer(4)]], device float* out [[buffer(5)]],
-    constant uint& out_dim [[buffer(6)]], constant uint& in_dim [[buffer(7)]],
-    constant uint& block_size [[buffer(8)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
-) {
-    const uint row = tgid * 8u + simd_group;
-    if (row >= out_dim) return;
-
-    const uint ng = in_dim / block_size;
-    const uint n4 = block_size >> 2u;
-    device const int8_t* g_row = gate_W + (size_t)row * in_dim, *u_row = up_W + (size_t)row * in_dim;
-    device const uint8_t* g_s = gate_s + (size_t)row * ng, *u_s = up_s + (size_t)row * ng;
-    float ga = 0.0f, ua = 0.0f;
-    for (uint g = simd_lane; g < ng; g += 32u) {
-        const float gsf = fp8_e8m0_to_float(g_s[g]), usf = fp8_e8m0_to_float(u_s[g]);
-        const uint base_idx = g * block_size;
-        device const char4* g4 = (device const char4*)(g_row + base_idx);
-        device const char4* u4 = (device const char4*)(u_row + base_idx);
-        device const float4* x4 = (device const float4*)(x + base_idx);
-        float gl = 0.0f, ul = 0.0f;
-        for (uint i = 0u; i < n4; ++i) {
-            const float4 xv = x4[i];
-            gl += dot(float4(g4[i]), xv);
-            ul += dot(float4(u4[i]), xv);
-        }
-        ga = fma(gl, gsf, ga);
-        ua = fma(ul, usf, ua);
-    }
-    const float gv = simd_sum(ga), uv = simd_sum(ua);
-    if (simd_lane == 0u) out[row] = limited_swiglu_f(gv, uv);
 }

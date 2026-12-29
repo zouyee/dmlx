@@ -366,20 +366,6 @@ pub fn dsv4DsparkDir() ?[]const u8 {
 // Audio & Realtime policies
 // ------------------------------------------------------------------
 
-/// Optional local directory path for the native `mlx-c` Whisper STT model
-/// (`DMLX_NATIVE_STT_MODEL`). When unset, auto-discovers installed
-/// `whisper-large-v3-turbo` from the dmlx model catalog.
-pub fn nativeSttModel() ?[]const u8 {
-    return envStr("DMLX_NATIVE_STT_MODEL");
-}
-
-/// Optional local directory path for the native `mlx-c` Kokoro TTS model
-/// (`DMLX_NATIVE_TTS_MODEL`). When unset, auto-discovers installed
-/// `kokoro-82m` from the dmlx model catalog.
-pub fn nativeTtsModel() ?[]const u8 {
-    return envStr("DMLX_NATIVE_TTS_MODEL");
-}
-
 pub fn ttsCmd() ?[]const u8 {
     return envStr("DMLX_TTS_CMD");
 }
@@ -424,14 +410,6 @@ pub fn realtimeSentenceTtsEnabled() bool {
 // ------------------------------------------------------------------
 // Server & Catalog policies
 // ------------------------------------------------------------------
-
-pub fn modelHome() ?[]const u8 {
-    return envStr("DMLX_MODEL_HOME");
-}
-
-pub fn allowLocalImages() bool {
-    return envFlagSet("DMLX_ALLOW_LOCAL_IMAGES");
-}
 
 pub fn warmupMaxTokens() ?usize {
     return envUsize("DMLX_WARMUP_MAX_TOKENS");
@@ -519,14 +497,6 @@ pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
 /// Avoids serializing ~30+ MiB of GDN/KV recurrent state for tiny prompts whose
 /// prefill takes only a few milliseconds.
 pub const L2_PREFIX_MIN_TOKENS: usize = 1024;
-
-/// Whether ANE heterogeneous prefill offload is enabled (default true; disable with `DMLX_ANE=0`).
-pub fn anePrefillEnabled() bool {
-    if (envStr("DMLX_ANE")) |v| {
-        return !std.mem.eql(u8, v, "0");
-    }
-    return true;
-}
 
 /// Model- and hardware-aware ANE prefill policy. Explicit `DMLX_ANE=0|1` always
 /// wins. When auto-selected on Apple NAX hardware, sparse MoE models

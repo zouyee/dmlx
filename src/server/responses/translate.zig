@@ -860,7 +860,7 @@ test "translateRequest accepts function tools and tool_choice" {
     const outcome = try translateRequest(allocator,
         \\{"input":"hi","tools":[{"type":"function","name":"shell","description":"run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}},"strict":false}],"tool_choice":"auto"}
     , "m");
-    defer outcome.deinit();
+    defer outcome.deinit(allocator);
     switch (outcome) {
         .err => |b| {
             std.debug.print("unexpected translate error: {s}\n", .{b});
@@ -902,7 +902,7 @@ test "translateRequest skips hosted tools, rejects bad tool shapes" {
         \\{"input":"hi","tools":[{"type":"web_search"},{"type":"image_generation"}]}
     );
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("tools").?.array.items.len);
+    try std.testing.expect(parsed.value.object.get("tools") == null);
     // Malformed function tools still 400.
     try expectTranslateErr(allocator,
         \\{"input":"hi","tools":[{"type":"function"}]}

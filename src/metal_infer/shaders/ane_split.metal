@@ -51,6 +51,25 @@ static inline void unpack_u4_f4(uint w, thread float4 &q0, thread float4 &q1) {
     q1 = float4(ha.y, hb.y, hc.y, hd.y);
 }
 
+static inline float4 wht4(float4 x) {
+    float4 a = float4(x.x + x.y, x.x - x.y, x.z + x.w, x.z - x.w);
+    return float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+}
+
+static inline void wht512_sg(thread float4 &v0, thread float4 &v1, thread float4 &v2, thread float4 &v3, uint lane) {
+    v0 = wht4(v0); v1 = wht4(v1); v2 = wht4(v2); v3 = wht4(v3);
+    float4 t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;
+    v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;
+    #pragma unroll
+    for (uint h = 1u; h < 32u; h <<= 1u) {
+        const bool hi = (lane & h) != 0u;
+        float4 o0s = simd_shuffle_xor(v0, (ushort)h); v0 = hi ? (o0s - v0) : (v0 + o0s);
+        float4 o1s = simd_shuffle_xor(v1, (ushort)h); v1 = hi ? (o1s - v1) : (v1 + o1s);
+        float4 o2s = simd_shuffle_xor(v2, (ushort)h); v2 = hi ? (o2s - v2) : (v2 + o2s);
+        float4 o3s = simd_shuffle_xor(v3, (ushort)h); v3 = hi ? (o3s - v3) : (v3 + o3s);
+    }
+}
+
 constant bool RQ_ROT [[function_constant(0)]];
 
 kernel void requant(
@@ -70,14 +89,13 @@ kernel void requant(
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
 ) {
-    threadgroup float blk[512];
     threadgroup float red[8];
     const uint src = row + p.row_off;
     device const uint *wr = wq + (size_t)src * p.wq_stride;
     const size_t sb = (size_t)src * p.sb_stride;
-    float vals[80];
     float peak = 0.0f;
     if (!RQ_ROT) {
+        float vals[80];
         const uint nb256 = p.cols / 256u;
         for (uint b = 0; b < nb256; ++b) {
             uint col = p.col_off + b * 256u + tid;
@@ -86,64 +104,58 @@ kernel void requant(
             vals[b] = w;
             peak = max(peak, fabs(w));
         }
-    } else {
-        const uint nb = p.cols / 512u;
-        for (uint b = 0; b < nb; ++b) {
-            for (uint j = 0; j < 2; ++j) {
-                uint k = tid + 256u * j;
-                uint col = p.col_off + b * 512u + k;
-                uint nib = (wr[col >> 3] >> ((col & 7u) * 4u)) & 0xFu;
-                blk[k] = bf(sc[sb + (col >> 6)]) * float(nib) + bf(bi[sb + (col >> 6)]);
+        peak = max(tg_max256(peak, red, tid), 1e-30f);
+        if (p.out_stride[0] != 0u) {
+            const float inv = 127.0f / peak;
+            for (uint b = 0; b < nb256; ++b) {
+                const uint seg = b / 10u;
+                device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
+                o[(size_t)row * p.out_stride[seg] + (b % 10u) * 256u + tid] = (char)clamp(rint(vals[b] * inv), -127.0f, 127.0f);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint h = 1; h < 512; h <<= 1) {
-                uint lo = (tid / h) * 2u * h + (tid % h);
-                float a = blk[lo], d = blk[lo + h];
-                blk[lo] = a + d;
-                blk[lo + h] = a - d;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            for (uint j = 0; j < 2; ++j) {
-                uint k = tid + 256u * j;
-                vals[2 * b + j] = blk[k] * ((((k * 17u + 3u) & 1u) != 0u) ? -1.0f : 1.0f) * 0.044194173824159216f;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            peak = max(peak, max(fabs(vals[2 * b]), fabs(vals[2 * b + 1])));
-        }
-    }
-    peak = max(tg_max256(peak, red, tid), 1e-30f);
-    if (p.out_stride[0] == 0u) {
-        if (tid == 0) sout[(size_t)row * p.scale_stride] = half(peak * (128.0f / 127.0f));
-        return;
-    }
-    const float inv = 127.0f / peak;
-    if (!RQ_ROT) {
-        const uint nb256 = p.cols / 256u;
-        for (uint b = 0; b < nb256; ++b) {
-            const uint seg = b / 10u;
-            device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
-            const uint stride = p.out_stride[seg];
-            uint off = (b % 10u) * 256u + tid;
-            o[(size_t)row * stride + off] = (char)clamp(rint(vals[b] * inv), -127.0f, 127.0f);
         }
     } else {
+        // Register-only 512-point FWHT per simdgroup (0 B blk TG, 0 WHT barriers).
+        const uint sg = tid >> 5u, lane = tid & 31u;
         const uint nb = p.cols / 512u;
-        for (uint b = 0; b < nb; ++b) {
-            const uint seg = b / 5u;
-            device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
-            const uint stride = p.out_stride[seg];
-            for (uint j = 0; j < 2; ++j) {
-                uint off = (b % 5u) * 512u + tid + 256u * j;
-                o[(size_t)row * stride + off] = (char)clamp(rint(vals[2 * b + j] * inv), -127.0f, 127.0f);
+        const float c = 0.044194173824159216f;
+        const float4 sv = float4(-c, c, -c, c);
+        float4 vals4[24];
+        for (uint b = sg, slot = 0u; b < nb; b += 8u, ++slot) {
+            const uint col0 = p.col_off + b * 512u + lane * 16u;
+            const size_t g = sb + (col0 >> 6);
+            const float s = bf(sc[g]), m = bf(bi[g]);
+            const uint2 ww = *((device const uint2 *)(wr + (col0 >> 3)));
+            float4 q0, q1, q2, q3;
+            unpack_u4_f4(ww.x, q0, q1);
+            unpack_u4_f4(ww.y, q2, q3);
+            float4 v0 = fma(q0, s, m), v1 = fma(q1, s, m), v2 = fma(q2, s, m), v3 = fma(q3, s, m);
+            wht512_sg(v0, v1, v2, v3, lane);
+            v0 *= sv; v1 *= sv; v2 *= sv; v3 *= sv;
+            const float4 m01 = max(fabs(v0), fabs(v1)), m23 = max(fabs(v2), fabs(v3));
+            const float4 mm = max(m01, m23);
+            peak = max(peak, max(max(mm.x, mm.y), max(mm.z, mm.w)));
+            if (p.out_stride[0] != 0u) {
+                vals4[slot * 4u + 0u] = v0;
+                vals4[slot * 4u + 1u] = v1;
+                vals4[slot * 4u + 2u] = v2;
+                vals4[slot * 4u + 3u] = v3;
+            }
+        }
+        peak = max(tg_max256(peak, red, tid), 1e-30f);
+        if (p.out_stride[0] != 0u) {
+            const float inv = 127.0f / peak;
+            for (uint b = sg, slot = 0u; b < nb; b += 8u, ++slot) {
+                const uint seg = b / 5u;
+                device char *o = pick_seg8(seg, o0, o1, o2, o3, o4, o5, o6, o7);
+                device char4 *dst = (device char4 *)(o + (size_t)row * p.out_stride[seg] + (b % 5u) * 512u + lane * 16u);
+                dst[0] = char4(clamp(rint(vals4[slot * 4u + 0u] * inv), -127.0f, 127.0f));
+                dst[1] = char4(clamp(rint(vals4[slot * 4u + 1u] * inv), -127.0f, 127.0f));
+                dst[2] = char4(clamp(rint(vals4[slot * 4u + 2u] * inv), -127.0f, 127.0f));
+                dst[3] = char4(clamp(rint(vals4[slot * 4u + 3u] * inv), -127.0f, 127.0f));
             }
         }
     }
     if (tid == 0) sout[(size_t)row * p.scale_stride] = half(peak * (128.0f / 127.0f));
-}
-
-static inline float4 wht4(float4 x) {
-    float4 a = float4(x.x + x.y, x.x - x.y, x.z + x.w, x.z - x.w);
-    return float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
 }
 
 constant bool STAGE_ROT [[function_constant(1)]];
@@ -200,16 +212,7 @@ kernel void stage(
         unpack_u4_f4(ww.x, q0, q1);
         unpack_u4_f4(ww.y, q2, q3);
         float4 v0 = fma(q0, s, m), v1 = fma(q1, s, m), v2 = fma(q2, s, m), v3 = fma(q3, s, m);
-        v0 = wht4(v0); v1 = wht4(v1); v2 = wht4(v2); v3 = wht4(v3);
-        float4 t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;
-        v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;
-        for (uint h = 1; h < 32; h <<= 1) {
-            const bool hi = (lane & h) != 0;
-            float4 o0s = simd_shuffle_xor(v0, (ushort)h); v0 = hi ? (o0s - v0) : (v0 + o0s);
-            float4 o1s = simd_shuffle_xor(v1, (ushort)h); v1 = hi ? (o1s - v1) : (v1 + o1s);
-            float4 o2s = simd_shuffle_xor(v2, (ushort)h); v2 = hi ? (o2s - v2) : (v2 + o2s);
-            float4 o3s = simd_shuffle_xor(v3, (ushort)h); v3 = hi ? (o3s - v3) : (v3 + o3s);
-        }
+        wht512_sg(v0, v1, v2, v3, lane);
         const float c = 0.044194173824159216f * inv;
         const float4 sv = float4(-c, c, -c, c);
         dst[0] = char4(clamp(rint(v0 * sv), -127.0f, 127.0f));

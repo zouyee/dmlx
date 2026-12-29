@@ -129,7 +129,6 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_cmdbuf_commit_and_wait(cb: ?*anyopaque, tag: [*:0]const u8) c_int;
     pub extern "c" fn dmlx_mtl_cmdbuf_has_error(cb: ?*anyopaque) c_int;
     pub extern "c" fn dmlx_mtl_cmdbuf_gpu_duration_ms(cb: ?*anyopaque) f64;
-    pub extern "c" fn dmlx_mtl_cmdbuf_keep_alive(cb: ?*anyopaque, obj: ?*anyopaque) void;
 
     pub extern "c" fn dmlx_mtl_blit_begin(cb: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_blit_fill(blit: ?*anyopaque, buf: ?*anyopaque, offset: usize, len: usize, value: u8) void;
@@ -139,8 +138,6 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_event_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_shared_event_listener_create(label: [*:0]const u8) ?*anyopaque;
-    pub extern "c" fn dmlx_mtl_shared_event_signaled_value(event: ?*anyopaque) u64;
-    pub extern "c" fn dmlx_mtl_shared_event_set_signaled_value(event: ?*anyopaque, value: u64) void;
     pub extern "c" fn dmlx_mtl_shared_event_wait_host(event: ?*anyopaque, listener: ?*anyopaque, value: u64, timeout_ms: u64) c_int;
     pub extern "c" fn dmlx_mtl_cmdbuf_signal_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;
     pub extern "c" fn dmlx_mtl_cmdbuf_wait_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;

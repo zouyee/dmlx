@@ -145,8 +145,6 @@ const AneSplitImpl = struct {
 
     event: [2]?*anyopaque = .{ null, null },
     value: [2]u64 = .{ 0, 0 },
-    order: ?*anyopaque = null,
-    order_value: u64 = 0,
     gate: InflightGate = .{ .max = ANE_SPLIT_INFLIGHT },
     failed: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
 
@@ -154,12 +152,6 @@ const AneSplitImpl = struct {
         const s: *AneSplitImpl = @ptrCast(@alignCast(ctx orelse return));
         if (success == 0) s.failed.store(1, .release);
         s.gate.release();
-    }
-
-    fn barrier(s: *AneSplitImpl, cb: ?*anyopaque) void {
-        s.order_value += 1;
-        mtl.dmlx_mtl_cmdbuf_signal_event(cb, s.order, s.order_value);
-        mtl.dmlx_mtl_cmdbuf_wait_event(cb, s.order, s.order_value);
     }
 
     fn surfFor(s: *const AneSplitImpl, half: usize, set: usize, idx: u32) ane_c.DmlxAneSurfaceHandle {
@@ -601,7 +593,6 @@ const AneSplitImpl = struct {
             shim.release(&s.event[h]);
             shim.release(&s.pack_inv[h]);
         }
-        shim.release(&s.order);
         for (s.weights) |*wb| shim.release(wb);
         const alloc = std.heap.c_allocator;
         if (s.weights.len > 0) alloc.free(s.weights);
@@ -757,7 +748,6 @@ pub export fn ane_split_create_dims_strided_act(
         if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.hidden + 1, s.max_rows, 0, &s.y[h]) != 0) return failDestroy(s);
         s.event[h] = mtl.dmlx_mtl_shared_event_create(s.dev) orelse return failDestroy(s);
     }
-    s.order = mtl.dmlx_mtl_shared_event_create(s.dev) orelse return failDestroy(s);
 
     if (!s.computeRowScales() or !s.loadProgram(mil, mil_len)) {
         return failDestroy(s);

@@ -154,8 +154,9 @@ static inline void dmlx_prefill_mma64_impl(
     const device bfloat *Wb = (const device bfloat *)W_raw;
 
     const uint n_tiles = (p.K + DMLX_BK - 1u) / DMLX_BK;
+    const bool direct_x = (sizeof(InT) == 2 && !is_same<InT, bfloat>::value) && (m0 + DMLX_BM <= p.M) && ((p.K & 31u) == 0u);
     if (n_tiles > 0u) {
-        dmlx_stage_mat_64x32_half<InT, InVec4>(X, p.M, p.K, m0, 0u, row, col_base, As_raw, DMLX_A_STRIDE);
+        if (!direct_x) dmlx_stage_mat_64x32_half<InT, InVec4>(X, p.M, p.K, m0, 0u, row, col_base, As_raw, DMLX_A_STRIDE);
         if (IS_Q4) dmlx_stage_q4_64x32_half(Wq, S, B, p.N, k_words_in, k_words, k_groups, n0, 0u, row, word_off, Bs_raw);
         else       dmlx_stage_mat_64x32_half<bfloat, bfloat4>(Wb, p.N, p.K, n0, 0u, row, col_base, Bs_raw, DMLX_B_STRIDE);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -168,16 +169,23 @@ static inline void dmlx_prefill_mma64_impl(
         threadgroup half *Bs_cur = Bs_raw + cur * B_TILE;
         if (t + 1u < n_tiles) {
             const uint kn = (t + 1u) * DMLX_BK;
-            dmlx_stage_mat_64x32_half<InT, InVec4>(X, p.M, p.K, m0, kn, row, col_base, As_raw + nxt * A_TILE, DMLX_A_STRIDE);
+            if (!direct_x) dmlx_stage_mat_64x32_half<InT, InVec4>(X, p.M, p.K, m0, kn, row, col_base, As_raw + nxt * A_TILE, DMLX_A_STRIDE);
             if (IS_Q4) dmlx_stage_q4_64x32_half(Wq, S, B, p.N, k_words_in, k_words, k_groups, n0, kn, row, word_off, Bs_raw + nxt * B_TILE);
             else       dmlx_stage_mat_64x32_half<bfloat, bfloat4>(Wb, p.N, p.K, n0, kn, row, col_base, Bs_raw + nxt * B_TILE, DMLX_B_STRIDE);
         }
+        const uint k0 = t * DMLX_BK;
         #pragma unroll
         for (uint kk = 0; kk < DMLX_BK; kk += 8) {
             simdgroup_matrix<half, 8, 8> ma[4], mb[4];
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i)
-                simdgroup_load(ma[i], As_cur + (sg_m + i * 8u) * DMLX_A_STRIDE + kk, DMLX_A_STRIDE, ulong2(0, 0), false);
+            if (direct_x) {
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    simdgroup_load(ma[i], (const device half *)X + ulong(m0 + sg_m + i * 8u) * ulong(p.K) + k0 + kk, p.K, ulong2(0, 0), false);
+            } else {
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    simdgroup_load(ma[i], As_cur + (sg_m + i * 8u) * DMLX_A_STRIDE + kk, DMLX_A_STRIDE, ulong2(0, 0), false);
+            }
             #pragma unroll
             for (uint j = 0; j < 4; ++j)
                 simdgroup_load(mb[j], Bs_cur + (sg_n + j * 8u) * DMLX_B_STRIDE + kk, DMLX_B_STRIDE, ulong2(0, 0), true);

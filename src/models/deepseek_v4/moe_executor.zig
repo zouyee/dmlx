@@ -996,6 +996,7 @@ pub const Dsv4MoeExecutor = struct {
         const od_gu: u32 = @intCast(self.cfg.intermediate);
         const id_gu: u32 = @intCast(self.cfg.dim);
         const gs: u32 = @intCast(self.cfg.expert_group_size);
+        const y_tiles: u32 = (bucket_count + 3) / 4;
         ce.runTg(self.pso_bucket_gate_up, .{
             vc.bo(blob_buf, blob_base_off + self.layout.gate_w_off),
             vc.bo(blob_buf, blob_base_off + self.layout.gate_s_off),
@@ -1007,7 +1008,7 @@ pub const Dsv4MoeExecutor = struct {
             od_gu,
             id_gu,
             gs,
-        }, .{ (od_gu + 7) / 8, bucket_count, 1 }, .{ 256, 1, 1 });
+        }, .{ (od_gu + 7) / 8, y_tiles, 1 }, .{ 256, 1, 1 });
         ce.runTg(self.pso_bucket_down, .{
             vc.bo(blob_buf, blob_base_off + self.layout.down_w_off),
             vc.bo(blob_buf, blob_base_off + self.layout.down_s_off),
@@ -1017,7 +1018,7 @@ pub const Dsv4MoeExecutor = struct {
             id_gu,
             od_gu,
             gs,
-        }, .{ (id_gu + 7) / 8, bucket_count, 1 }, .{ 256, 1, 1 });
+        }, .{ (id_gu + 7) / 8, y_tiles, 1 }, .{ 256, 1, 1 });
     }
 
     fn canUseFast6(self: *const Dsv4MoeExecutor) bool {

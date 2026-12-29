@@ -252,6 +252,7 @@ const MuseEngineImpl = struct {
     tap_layers: [5]i32 = .{ -1, -1, -1, -1, -1 },
     tap_count: i32 = 0,
     max_ane_half_tokens: i32 = MUSE_MAX_PREFILL_TOKENS,
+    all_layers_f16_ok: bool = false,
 
     embed_tokens: MuseLinearBuf = .{},
     final_norm: ?*anyopaque = null,
@@ -426,7 +427,7 @@ fn resolveDispatchPlan(eng: *const MuseEngineImpl, n_tokens: i32) MuseDispatchPl
     const V = eng.vocab_size;
     const is_pf = n_tokens > MUSE_MAX_LOGITS_TOKENS;
     const pf_gemm_ready = eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0;
-    const is_q4_g64 = allLayersSupportF16Act(eng);
+    const is_q4_g64 = eng.all_layers_f16_ok;
     const dims_64 = (H & 63) == 0 and (I & 63) == 0 and ((nh * hd) & 63) == 0;
     const dims_verify_mma = (H & 127) == 0 and (I & 127) == 0 and ((nh * hd) & 127) == 0 and ((nkv * hd) & 31) == 0;
     const use_pf_gemm = is_pf and pf_gemm_ready;
@@ -1583,13 +1584,8 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         lb.mlp_up_proj = wrapLinear(dev_nn, ld.mlp_up_proj, &res_list);
         lb.mlp_down_proj = wrapLinear(dev_nn, ld.mlp_down_proj, &res_list);
 
-        const min_sliding_cap = desc.sliding_window + MUSE_MAX_LOGITS_TOKENS;
+        const min_sliding_cap = desc.sliding_window + @max(MUSE_MAX_PREFILL_TOKENS, MUSE_MAX_ANE_HALF_TOKENS);
         const kv_cap = if (ld.is_sliding != 0) min_sliding_cap else desc.kv_capacity;
-        if (ld.is_sliding != 0 and kv_cap < min_sliding_cap) {
-            eng.deinit();
-            std.heap.c_allocator.destroy(eng);
-            return null;
-        }
         const kv_fmt: kv_mod.KvFormat = if (ld.is_sliding != 0)
             .bf16
         else
@@ -1624,7 +1620,6 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     const hd: usize = @intCast(desc.head_dim);
     const Q: usize = nh * hd;
     const KV: usize = @as(usize, @intCast(desc.num_kv_heads)) * hd;
-    const V: usize = @intCast(desc.vocab_size);
 
     eng.b_token_ids = vc.allocShared(dev_nn, 2 * T_ANE * @sizeOf(u32), &res_list);
     eng.b_h0 = vc.allocShared(dev_nn, T * H * @sizeOf(f32), &res_list);
@@ -1649,7 +1644,8 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.b_mlp_act_f32 = vc.allocPrivate(dev_nn, I * @sizeOf(f32), &res_list);
     eng.b_mlp_act_bf16 = vc.allocPrivate(dev_nn, (T + 64) * I * @sizeOf(u16), &res_list);
     // b_logits allocates lazily via ensureMuseLogits only on raw-logits or non-Q4 fallback (~16.4 MiB saved).
-    const max_argmax_parts = @max(V / 16, @as(usize, MUSE_ARGMAX_SHARDS));
+    eng.all_layers_f16_ok = allLayersSupportF16Act(eng);
+    const max_argmax_parts: usize = MUSE_ARGMAX_SHARDS;
     eng.b_argmax_val = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(f32), &res_list);
     eng.b_argmax_idx = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(i32), &res_list);
     eng.b_argmax_out = vc.allocShared(dev_nn, TL * @sizeOf(i32), &res_list);

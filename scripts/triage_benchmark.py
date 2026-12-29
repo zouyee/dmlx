@@ -106,12 +106,14 @@ def evaluate_summary(
     lines.append("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | Prefix 4K | Parity |")
     lines.append("| --- | --- | ---: | ---: | ---: | --- | --- |")
 
+    evaluated_models = 0
     for label, mdata in models.items():
         status = mdata.get("status")
         if status == "SKIP":
             reason = mdata.get("reason") or "skipped"
             lines.append(f"| {label} | SKIP | - | - | - | {reason} | - |")
             continue
+        evaluated_models += 1
         if status != "PASS":
             detail = mdata.get("error") or mdata.get("reason") or ""
             suffix = f" ({detail})" if detail else ""
@@ -122,6 +124,17 @@ def evaluate_summary(
         parity_label, parity_err = classify_parity(mdata, modes, allow_tie_diff, min_tie_similarity)
         if parity_err is not None:
             anomalies.append((label, "PARITY_MISMATCH", parity_err))
+
+        auto_exact = mdata.get("parity_auto_exact_match")
+        auto_sim = mdata.get("parity_auto_similarity")
+        if auto_exact is False:
+            if not allow_tie_diff or not isinstance(auto_sim, (int, float)) or auto_sim < min_tie_similarity:
+                sim_s = f"{auto_sim:.3f}" if isinstance(auto_sim, (int, float)) else "missing"
+                anomalies.append((
+                    label,
+                    "AUTO_PARITY_MISMATCH",
+                    f"auto_default vs gpu_mpp0 greedy mismatch (similarity={sim_s})",
+                ))
 
         eff_auto = "auto_default" if "auto_default" in modes else ("ane_mpp1_nax" if "ane_mpp1_nax" in modes else None)
         iso = mdata.get("prefix_disable_check")
@@ -224,7 +237,7 @@ def evaluate_summary(
             b0 = best_by_target(modes["gpu_mpp0"])
             b1 = best_by_target(modes["gpu_mpp1_nax"])
             min_gain = 1.35 if is_moe_model(label, mdata) else 1.50
-            for tgt in (1024, 4096):
+            for tgt in (1024, 4096, 16384):
                 v0 = b0.get(tgt, {}).get("prefill_tok_s", 0.0)
                 v1 = b1.get(tgt, {}).get("prefill_tok_s", 0.0)
                 if v0 > 0 and v1 / v0 < min_gain:
@@ -237,7 +250,7 @@ def evaluate_summary(
         if "gpu_mpp1_nax" in modes and eff_auto and eff_auto in modes:
             bg = best_by_target(modes["gpu_mpp1_nax"])
             ba = best_by_target(modes[eff_auto])
-            for tgt in (256, 1024, 4096):
+            for tgt in (256, 1024, 4096, 16384):
                 vg = bg.get(tgt, {}).get("prefill_tok_s", 0.0)
                 va = ba.get(tgt, {}).get("prefill_tok_s", 0.0)
                 if vg > 0 and va < 0.96 * vg:
@@ -247,11 +260,11 @@ def evaluate_summary(
                         f"tgt={tgt}: {eff_auto} ({va:.1f}) < 0.96 * gpu_mpp1_nax ({vg:.1f})",
                     ))
 
-        # Baseline regression check
+        # Baseline regression check (prefill + decode)
         if b_entry and "modes" in b_entry and eff_auto and eff_auto in modes:
             ba = best_by_target(modes[eff_auto])
             b_modes = b_entry["modes"]
-            for tgt in (256, 1024, 4096):
+            for tgt in (256, 1024, 4096, 16384):
                 b_best = max(
                     (best_by_target(b_modes[m]).get(tgt, {}).get("prefill_tok_s", 0.0) for m in b_modes),
                     default=0.0,
@@ -263,6 +276,20 @@ def evaluate_summary(
                         "BASELINE_REGRESSION",
                         f"tgt={tgt}: {eff_auto} ({va:.1f}) < 0.95 * baseline_best ({b_best:.1f})",
                     ))
+            b_dec = max(
+                (float(b_modes[m].get("parity_tok_s") or 0.0) for m in b_modes),
+                default=0.0,
+            )
+            c_dec = float(modes[eff_auto].get("parity_tok_s") or 0.0)
+            if b_dec > 0 and c_dec > 0 and c_dec < 0.90 * b_dec:
+                anomalies.append((
+                    label,
+                    "DECODE_REGRESSION",
+                    f"{eff_auto} decode {c_dec:.1f} tok/s < 0.90 * baseline {b_dec:.1f} tok/s",
+                ))
+
+    if evaluated_models == 0:
+        anomalies.append(("*", "NO_MODELS_RUN", "0 models evaluated (empty summary or all SKIP)"))
 
     lines.append("")
     if not anomalies:

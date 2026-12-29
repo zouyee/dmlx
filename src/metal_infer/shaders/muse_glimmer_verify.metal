@@ -436,10 +436,6 @@ kernel void muse_bf16_mma_sg4(
     }
 }
 
-static inline float muse_q4_dot8_raw(uint w, float4 xa, float4 xb) {
-    return dmlx_q4_dot8_half2(w, xa, xb);
-}
-
 // Fast 16-nibble (uint2) Q4 dot product within a single 64-elem group.
 static inline float muse_q4_dot16(
     const uint2 w2,
@@ -448,7 +444,7 @@ static inline float muse_q4_dot16(
     const float bi
 ) {
     const float4 x0 = float4(x4[0]), x1 = float4(x4[1]), x2 = float4(x4[2]), x3 = float4(x4[3]);
-    const float dp = muse_q4_dot8_raw(w2.x, x0, x1) + muse_q4_dot8_raw(w2.y, x2, x3);
+    const float dp = dmlx_q4_dot8_half2(w2.x, x0, x1) + dmlx_q4_dot8_half2(w2.y, x2, x3);
     const float4 xs = x0 + x1 + x2 + x3;
     return dp * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
 }
@@ -475,7 +471,7 @@ inline float muse_q4_gemv_row_dot(
             const int g = (group_shift >= 0) ? ((pk << 3) >> group_shift) : ((pk << 3) / group_size);
             const float4 xa = float4(x4[pk * 2]), xb = float4(x4[pk * 2 + 1]);
             const float4 xs = xa + xb;
-            acc += muse_q4_dot8_raw(wr[pk], xa, xb) * float(sr[g]) + (xs.x + xs.y + xs.z + xs.w) * float(br[g]);
+            acc += dmlx_q4_dot8_half2(wr[pk], xa, xb) * float(sr[g]) + (xs.x + xs.y + xs.z + xs.w) * float(br[g]);
         }
     }
     return simd_sum(acc);
@@ -803,11 +799,11 @@ kernel void muse_q4_gate_up_swiglu_gemv(
             const float xsum = xs.x + xs.y + xs.z + xs.w;
 
             const uint2 wg2 = wgr2[pk2];
-            const float dpg = muse_q4_dot8_raw(wg2.x, x0, x1) + muse_q4_dot8_raw(wg2.y, x2, x3);
+            const float dpg = dmlx_q4_dot8_half2(wg2.x, x0, x1) + dmlx_q4_dot8_half2(wg2.y, x2, x3);
             acc_g += dpg * float(sgr[g]) + xsum * float(bgr[g]);
 
             const uint2 wu2 = wur2[pk2];
-            const float dpu = muse_q4_dot8_raw(wu2.x, x0, x1) + muse_q4_dot8_raw(wu2.y, x2, x3);
+            const float dpu = dmlx_q4_dot8_half2(wu2.x, x0, x1) + dmlx_q4_dot8_half2(wu2.y, x2, x3);
             acc_u += dpu * float(sur[g]) + xsum * float(bur[g]);
         }
     } else {
@@ -816,8 +812,8 @@ kernel void muse_q4_gate_up_swiglu_gemv(
             const float4 xa = float4(x4[pk * 2]), xb = float4(x4[pk * 2 + 1]);
             const float4 xs = xa + xb;
             const float xsum = xs.x + xs.y + xs.z + xs.w;
-            acc_g += muse_q4_dot8_raw(wgr[pk], xa, xb) * float(sgr[g]) + xsum * float(bgr[g]);
-            acc_u += muse_q4_dot8_raw(wur[pk], xa, xb) * float(sur[g]) + xsum * float(bur[g]);
+            acc_g += dmlx_q4_dot8_half2(wgr[pk], xa, xb) * float(sgr[g]) + xsum * float(bgr[g]);
+            acc_u += dmlx_q4_dot8_half2(wur[pk], xa, xb) * float(sur[g]) + xsum * float(bur[g]);
         }
     }
     float gv = simd_sum(acc_g);
@@ -1299,24 +1295,8 @@ kernel void muse_flash_decode_merge_gate(
     if (h >= n_heads) return;
 
     const size_t base_slot = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 8u;
-    float m_arr[8];
-    float l_arr[8];
-    float m_max = -1e38f;
-    #pragma unroll
-    for (int sp = 0; sp < 8; ++sp) {
-        float2 ml = part_ml[base_slot + (size_t)sp];
-        m_arr[sp] = ml.x;
-        l_arr[sp] = ml.y;
-        if (ml.y > 0.0f && ml.x > m_max) m_max = ml.x;
-    }
     float w_arr[8];
-    float l_tot = 0.0f;
-    #pragma unroll
-    for (int sp = 0; sp < 8; ++sp) {
-        w_arr[sp] = (l_arr[sp] > 0.0f) ? exp(m_arr[sp] - m_max) : 0.0f;
-        l_tot += l_arr[sp] * w_arr[sp];
-    }
-    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const float inv_l = dmlx_splitk_merge_weights<8u, false>(part_ml, base_slot, w_arr);
 
     const size_t out_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
     device const float *gh = gate_buf + out_off;
@@ -1408,34 +1388,14 @@ struct MuseKvCompactGpuParams {
     int head_dim;
 };
 
-// Register-buffered KV compaction (zero TG memory, zero barriers, zero ring-wrap aliasing).
+// Register-buffered KV compaction delegating to metal_common.metal.
 template <typename PathPtr>
 inline void muse_kv_compact_bf16_impl(
     device bfloat *k_cache, device bfloat *v_cache, PathPtr path,
     int start_pos, int kv_cap, int is_sliding, int hd, int acc_len, int kvh, uint tid
 ) {
-    if (int(tid) >= hd || hd > 128 || acc_len <= 0 || kv_cap <= 0) return;
-    const int n = min(acc_len, 16);
-    const size_t head_base = (size_t)kvh * (size_t)kv_cap * (size_t)hd + (size_t)tid;
-    bfloat rk[16], rv[16];
-    for (int i = 0; i < n; ++i) {
-        const int src_pos = start_pos + path[i];
-        if (src_pos < 0 || (!is_sliding && src_pos >= kv_cap)) {
-            rk[i] = bfloat(0.0f);
-            rv[i] = bfloat(0.0f);
-            continue;
-        }
-        const int src_slot = is_sliding ? (src_pos % kv_cap) : src_pos;
-        rk[i] = k_cache[head_base + (size_t)src_slot * (size_t)hd];
-        rv[i] = v_cache[head_base + (size_t)src_slot * (size_t)hd];
-    }
-    for (int i = 0; i < n; ++i) {
-        const int dst_pos = start_pos + i;
-        if (dst_pos < 0 || (!is_sliding && dst_pos >= kv_cap)) continue;
-        const int dst_slot = is_sliding ? (dst_pos % kv_cap) : dst_pos;
-        k_cache[head_base + (size_t)dst_slot * (size_t)hd] = rk[i];
-        v_cache[head_base + (size_t)dst_slot * (size_t)hd] = rv[i];
-    }
+    if (hd > 128) return;
+    dmlx_kv_compact_rows_impl<bfloat>(k_cache, v_cache, path, start_pos, kv_cap, is_sliding, hd, acc_len, kvh, tid);
 }
 
 template <typename PathPtr>
@@ -1444,40 +1404,9 @@ inline void muse_kv_compact_q8_impl(
     int start_pos, int kv_cap, int hd, int acc_len, int kvh, uint tid
 ) {
     const int n_groups = hd >> 5;
-    if (hd > 128 || n_groups > 4 || acc_len <= 0 || kv_cap <= 0) return;
-    const int n = min(acc_len, 16);
-    const size_t q8_base = (size_t)kvh * (size_t)kv_cap * (size_t)hd + (size_t)tid;
-    const size_t sb_base = (size_t)kvh * (size_t)kv_cap * (size_t)n_groups + (size_t)tid;
-    if (int(tid) < hd) {
-        uchar rk[16], rv[16];
-        for (int i = 0; i < n; ++i) {
-            const int src_pos = start_pos + path[i];
-            if (src_pos < 0 || src_pos >= kv_cap) { rk[i] = 0; rv[i] = 0; continue; }
-            rk[i] = k_q8[q8_base + (size_t)src_pos * (size_t)hd];
-            rv[i] = v_q8[q8_base + (size_t)src_pos * (size_t)hd];
-        }
-        for (int i = 0; i < n; ++i) {
-            const int dst_pos = start_pos + i;
-            if (dst_pos < 0 || dst_pos >= kv_cap) continue;
-            k_q8[q8_base + (size_t)dst_pos * (size_t)hd] = rk[i];
-            v_q8[q8_base + (size_t)dst_pos * (size_t)hd] = rv[i];
-        }
-    }
-    if (int(tid) < n_groups) {
-        bfloat2 rks[16], rvs[16];
-        for (int i = 0; i < n; ++i) {
-            const int src_pos = start_pos + path[i];
-            if (src_pos < 0 || src_pos >= kv_cap) { rks[i] = bfloat2(bfloat(0.0f), bfloat(0.0f)); rvs[i] = bfloat2(bfloat(0.0f), bfloat(0.0f)); continue; }
-            rks[i] = k_sb[sb_base + (size_t)src_pos * (size_t)n_groups];
-            rvs[i] = v_sb[sb_base + (size_t)src_pos * (size_t)n_groups];
-        }
-        for (int i = 0; i < n; ++i) {
-            const int dst_pos = start_pos + i;
-            if (dst_pos < 0 || dst_pos >= kv_cap) continue;
-            k_sb[sb_base + (size_t)dst_pos * (size_t)n_groups] = rks[i];
-            v_sb[sb_base + (size_t)dst_pos * (size_t)n_groups] = rvs[i];
-        }
-    }
+    if (hd > 128 || n_groups > 4) return;
+    dmlx_kv_compact_rows_impl<uchar>(k_q8, v_q8, path, start_pos, kv_cap, 0, hd, acc_len, kvh, tid);
+    dmlx_kv_compact_rows_impl<bfloat2>(k_sb, v_sb, path, start_pos, kv_cap, 0, n_groups, acc_len, kvh, tid);
 }
 
 kernel void muse_kv_compact_bf16(

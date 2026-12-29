@@ -483,6 +483,20 @@ pub const Qwen3OmniNativeRunner = struct {
         omni_nv.qwen3_omni_native_sync(self.eng);
         var freed: usize = self.prefix_slots.total_bytes;
         self.prefix_slots.evictAll(self.allocator);
+        for (1..MAX_BATCH_SLOTS) |s| {
+            if (self.batch_slots[s]) |st| {
+                for (&st.kv) |*k| freed += k.k_cache.nbytes() + k.v_cache.nbytes();
+                st.deinit(&self.rt);
+                self.allocator.destroy(st);
+                self.batch_slots[s] = null;
+            }
+        }
+        for (&self.batch_kv) |*bk| {
+            freed += bk.k_cache.nbytes() + bk.v_cache.nbytes();
+            bk.deinit(&self.rt);
+        }
+        self.last_batch_len = 0;
+        self.batch_dirty = true;
         if (self.pending_reset) {
             omni_nv.qwen3_omni_native_paged_kv_reset(self.eng);
         }
@@ -564,25 +578,18 @@ pub const Qwen3OmniNativeRunner = struct {
         }
 
         const matched_offset = tokens.len - run_tokens.len;
-        const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt and (!self.prefix_slots.isDisabled() or self.l2 != null)) {
-                if (prefix_table.findChatSystemBoundary(tokens, .{
-                    .start_tok = self.cfg.im_start_token_id,
-                    .end_tok = self.cfg.im_end_token_id,
-                    .min_tokens = 48,
-                    .min_prefix = 32,
-                    .min_tail = 4,
-                    .min_turn_ends = 2,
-                })) |cp| {
-                    if (cp > matched_offset) break :blk_sys cp;
-                }
-            }
-            break :blk_sys 0;
-        };
-        const sys_rel_cp: usize = if (sys_checkpoint > matched_offset) sys_checkpoint - matched_offset else 0;
-        const defer_paged_for_sys = (sys_rel_cp > 0 and run_tokens.len > 1 and
-            !omni_nv.qwen3_omni_native_paged_kv_active(self.eng) and
-            sys_checkpoint <= paged_kv_mod.pagedThresholdTokens());
+        const cp_plan = prefix_table.planSystemCheckpoint(
+            tokens,
+            matched_offset,
+            is_new_prompt and (!self.prefix_slots.isDisabled() or self.l2 != null),
+            .{ .start_tok = self.cfg.im_start_token_id, .end_tok = self.cfg.im_end_token_id, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
+            null,
+            omni_nv.qwen3_omni_native_paged_kv_active(self.eng),
+            paged_kv_mod.pagedThresholdTokens(),
+        );
+        const sys_checkpoint = cp_plan.sys_checkpoint;
+        const sys_rel_cp = cp_plan.sys_rel_cp;
+        const defer_paged_for_sys = cp_plan.defer_paged_for_sys;
         try self.ensureSlot0Kv(@intCast(if (defer_paged_for_sys) sys_rel_cp else run_tokens.len));
         var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
         for (0..MAX_LAYERS) |li| kv_views[li] = self.kv[li].toView();
@@ -1007,16 +1014,43 @@ pub const Qwen3OmniNativeRunner = struct {
 
         const tok_len_i: i32 = @intCast(tokens.len);
         for (&st.kv) |*k| try k.ensureCap(&self.rt, tok_len_i + 1, 0);
+
+        var run_tokens = tokens;
+        if (self.findBestPrefix(tokens, true)) |snap| {
+            const head_used: usize = @as(usize, @intCast(snap.pos)) * 128 * 2;
+            for (0..MAX_LAYERS) |li| {
+                kv_slab.copyStridedKvPair(
+                    @ptrCast(st.kv[li].k_cache.ptr().?),
+                    @ptrCast(st.kv[li].v_cache.ptr().?),
+                    @as(usize, @intCast(st.kv[li].cap)) * 128 * 2,
+                    snap.k_layers[li].ptr,
+                    snap.v_layers[li].ptr,
+                    head_used,
+                    4,
+                    0,
+                    head_used,
+                );
+                st.kv[li].state_epoch +%= 1;
+            }
+            st.pos = snap.pos;
+            self.last_cached_tokens[slot] = snap.tokens.len;
+            if (snap.tokens.len == tokens.len and snap.has_next_tok) {
+                self.batch_dirty = true;
+                return snap.next_tok;
+            }
+            run_tokens = tokens[snap.tokens.len..];
+        }
+
         var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
         for (0..MAX_LAYERS) |li| kv_views[li] = st.kv[li].toView();
 
         const prefill_chunk = @min(MAX_PREFILL_CHUNK, runtime_config.prefillChunkSizeForMoe(128).chunk_tokens);
         var off: usize = 0;
         var last_id: u32 = 0;
-        while (off < tokens.len) {
-            const chunk_len = @min(prefill_chunk, tokens.len - off);
-            const is_last = (off + chunk_len == tokens.len);
-            const chunk = tokens[off .. off + chunk_len];
+        while (off < run_tokens.len) {
+            const chunk_len = @min(prefill_chunk, run_tokens.len - off);
+            const is_last = (off + chunk_len == run_tokens.len);
+            const chunk = run_tokens[off .. off + chunk_len];
             var out_id: u32 = 0;
             const out_tok_ptr: ?*u32 = if (is_last) &out_id else null;
             if (omni_nv.qwen3_omni_native_prefill_chunk(
@@ -1413,6 +1447,8 @@ pub const Qwen3OmniNativeRunner = struct {
             return;
         }
 
+        omni_nv.qwen3_omni_native_sync(self.eng);
+
         var snap: PrefixSnap = .{
             .pos = self.pos,
             .has_next_tok = next_tok != null,
@@ -1420,19 +1456,21 @@ pub const Qwen3OmniNativeRunner = struct {
         };
         errdefer snap.deinit(self.allocator);
         snap.tokens = try self.allocator.dupe(u32, toks);
-        const pos_u: usize = @intCast(self.pos);
-        const head_used = pos_u * 128 * 2;
+        const head_used: usize = @as(usize, @intCast(self.pos)) * 128 * 2;
         for (0..MAX_LAYERS) |li| {
-            const cap_u: usize = @intCast(self.kv[li].cap);
-            const head_cap = cap_u * 128 * 2;
             snap.k_layers[li] = try self.allocator.alloc(u8, 4 * head_used);
             snap.v_layers[li] = try self.allocator.alloc(u8, 4 * head_used);
-            const ks: [*]const u8 = @ptrCast(self.kv[li].k_cache.constPtr().?);
-            const vs: [*]const u8 = @ptrCast(self.kv[li].v_cache.constPtr().?);
-            for (0..4) |hi| {
-                @memcpy(snap.k_layers[li][hi * head_used .. (hi + 1) * head_used], ks[hi * head_cap .. hi * head_cap + head_used]);
-                @memcpy(snap.v_layers[li][hi * head_used .. (hi + 1) * head_used], vs[hi * head_cap .. hi * head_cap + head_used]);
-            }
+            kv_slab.copyStridedKvPair(
+                snap.k_layers[li].ptr,
+                snap.v_layers[li].ptr,
+                head_used,
+                @ptrCast(self.kv[li].k_cache.constPtr().?),
+                @ptrCast(self.kv[li].v_cache.constPtr().?),
+                @as(usize, @intCast(self.kv[li].cap)) * 128 * 2,
+                4,
+                0,
+                head_used,
+            );
         }
         _ = self.prefix_slots.put(self.allocator, snap);
     }
@@ -1440,17 +1478,19 @@ pub const Qwen3OmniNativeRunner = struct {
     fn restorePrefixSnapshot(self: *Qwen3OmniNativeRunner, snap: *const PrefixSnap) !void {
         omni_nv.qwen3_omni_native_paged_kv_reset(self.eng);
         for (&self.kv) |*k| try k.ensureCap(&self.rt, snap.pos + 1, 0);
-        const pos_u: usize = @intCast(snap.pos);
-        const head_used = pos_u * 128 * 2;
+        const head_used: usize = @as(usize, @intCast(snap.pos)) * 128 * 2;
         for (0..MAX_LAYERS) |li| {
-            const cap_u: usize = @intCast(self.kv[li].cap);
-            const head_cap = cap_u * 128 * 2;
-            const kd: [*]u8 = @ptrCast(self.kv[li].k_cache.ptr().?);
-            const vd: [*]u8 = @ptrCast(self.kv[li].v_cache.ptr().?);
-            for (0..4) |hi| {
-                @memcpy(kd[hi * head_cap .. hi * head_cap + head_used], snap.k_layers[li][hi * head_used .. (hi + 1) * head_used]);
-                @memcpy(vd[hi * head_cap .. hi * head_cap + head_used], snap.v_layers[li][hi * head_used .. (hi + 1) * head_used]);
-            }
+            kv_slab.copyStridedKvPair(
+                @ptrCast(self.kv[li].k_cache.ptr().?),
+                @ptrCast(self.kv[li].v_cache.ptr().?),
+                @as(usize, @intCast(self.kv[li].cap)) * 128 * 2,
+                snap.k_layers[li].ptr,
+                snap.v_layers[li].ptr,
+                head_used,
+                4,
+                0,
+                head_used,
+            );
         }
         self.pos = snap.pos;
         for (&self.kv) |*k| k.state_epoch +%= 1;

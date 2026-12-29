@@ -978,32 +978,47 @@ kernel void dspine_bf16_gemm(
     simdgroup_matrix<float, 8, 8> acc = simdgroup_matrix<float, 8, 8>(0.0f);
     const device bfloat* w_sg = (const device bfloat*)(W + ulong(min(n0, N - 8u)) * ulong(K));
 
-    // Each of 128 threads loads 2 bfloat elements of the [8, 32] X tile per BK=32 step.
-    const uint xr = tid >> 4u;        // 0..7
-    const uint xc = (tid & 15u) << 1u; // 0, 2, ..., 30
-    const bool xr_ok = (xr < m_cnt);
-
-    for (uint k0 = 0u; k0 < K; k0 += 32u) {
-        if (xr_ok) {
-            const device bfloat* xp = (const device bfloat*)(X + ulong(m0 + xr) * ulong(K) + ulong(k0 + xc));
-            x_sh[xr * 32u + xc] = xp[0];
-            x_sh[xr * 32u + xc + 1u] = xp[1];
-        } else {
-            x_sh[xr * 32u + xc] = bfloat(0.0f);
-            x_sh[xr * 32u + xc + 1u] = bfloat(0.0f);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    if (m_cnt == 8u) {
+        // Interior M-tile fast path: direct device simdgroup_load for X (0 B x_sh writes, 0 K-loop barriers).
         if (n_valid) {
-            #pragma unroll
-            for (uint kk = 0u; kk < 32u; kk += 8u) {
-                simdgroup_matrix<bfloat, 8, 8> ma, mb;
-                simdgroup_load(ma, x_sh + kk, 32);
-                simdgroup_load(mb, w_sg + ulong(k0 + kk), K, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            const device bfloat* x_base = (const device bfloat*)(X + ulong(m0) * ulong(K));
+            for (uint k0 = 0u; k0 < K; k0 += 32u) {
+                #pragma unroll
+                for (uint kk = 0u; kk < 32u; kk += 8u) {
+                    simdgroup_matrix<bfloat, 8, 8> ma, mb;
+                    simdgroup_load(ma, x_base + ulong(k0 + kk), K);
+                    simdgroup_load(mb, w_sg + ulong(k0 + kk), K, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc, ma, mb, acc);
+                }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        // Tail M-tile: stage padded rows into x_sh so out-of-bounds rows stay zeroed.
+        const uint xr = tid >> 4u;        // 0..7
+        const uint xc = (tid & 15u) << 1u; // 0, 2, ..., 30
+        const bool xr_ok = (xr < m_cnt);
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+            if (xr_ok) {
+                const device bfloat* xp = (const device bfloat*)(X + ulong(m0 + xr) * ulong(K) + ulong(k0 + xc));
+                x_sh[xr * 32u + xc] = xp[0];
+                x_sh[xr * 32u + xc + 1u] = xp[1];
+            } else {
+                x_sh[xr * 32u + xc] = bfloat(0.0f);
+                x_sh[xr * 32u + xc + 1u] = bfloat(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (n_valid) {
+                #pragma unroll
+                for (uint kk = 0u; kk < 32u; kk += 8u) {
+                    simdgroup_matrix<bfloat, 8, 8> ma, mb;
+                    simdgroup_load(ma, x_sh + kk, 32);
+                    simdgroup_load(mb, w_sg + ulong(k0 + kk), K, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc, ma, mb, acc);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (n_valid) {

@@ -234,39 +234,37 @@ pub const TalkerNativeRunner = struct {
         var pbuf: [160]u8 = undefined;
         for (0..TALKER_LAYERS) |li| {
             const base = try std.fmt.bufPrint(&pbuf, "talker.model.layers.{d}", .{li});
-            talker_layers[li] = .{
-                .input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base})),
-                .post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base})),
-                .q_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base})),
-                .k_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base})),
-                .qkv_proj = try loadConcatQ4(rt, idx, pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 1024, 2560),
-                .o_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj", .{base}), 2048, 1024),
-                .router = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate", .{base}), 1024, 128),
-                .sw_gate_up = try loadSwitchGateUp(allocator, rt, idx, pool, base, 128, 384, 1024),
-                .sw_down = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.switch_mlp.down_proj", .{base}), 384, 1024),
-                .sh_gate_up = try loadConcatQ4(rt, idx, pool, base, &.{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" }, 1024, 1536),
-                .sh_down = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert.down_proj", .{base}), 768, 1024),
-                .sh_expert_gate = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert_gate", .{base}), 1024, 1),
-            };
+            const l = &talker_layers[li];
+            l.input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base}));
+            l.post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base}));
+            l.q_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base}));
+            l.k_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base}));
+            l.qkv_proj = try loadConcatQ4(rt, idx, pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 1024, 2560);
+            l.o_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj", .{base}), 2048, 1024);
+            l.router = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate", .{base}), 1024, 128);
+            l.sw_gate_up = try loadSwitchGateUp(allocator, rt, idx, pool, base, 128, 384, 1024);
+            l.sw_down = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.switch_mlp.down_proj", .{base}), 384, 1024);
+            l.sh_gate_up = try loadConcatQ4(rt, idx, pool, base, &.{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" }, 1024, 1536);
+            l.sh_down = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert.down_proj", .{base}), 768, 1024);
+            l.sh_expert_gate = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert_gate", .{base}), 1024, 1);
         }
 
         var cp_layers: [CODEPRED_LAYERS]NativeCodePredLayer = @splat(.{});
         errdefer for (&cp_layers) |*l| l.deinit(rt);
         for (0..CODEPRED_LAYERS) |li| {
             const base = try std.fmt.bufPrint(&pbuf, "talker.code_predictor.model.layers.{d}", .{li});
-            cp_layers[li] = .{
-                .input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base})),
-                .post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base})),
-                .q_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base})),
-                .k_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base})),
-                .q_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_proj.weight", .{base})),
-                .k_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_proj.weight", .{base})),
-                .v_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.v_proj.weight", .{base})),
-                .o_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj.weight", .{base})),
-                .gate_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate_proj.weight", .{base})),
-                .up_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.up_proj.weight", .{base})),
-                .down_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.down_proj.weight", .{base})),
-            };
+            const cl = &cp_layers[li];
+            cl.input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base}));
+            cl.post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base}));
+            cl.q_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base}));
+            cl.k_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base}));
+            cl.q_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_proj.weight", .{base}));
+            cl.k_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_proj.weight", .{base}));
+            cl.v_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.v_proj.weight", .{base}));
+            cl.o_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj.weight", .{base}));
+            cl.gate_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate_proj.weight", .{base}));
+            cl.up_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.up_proj.weight", .{base}));
+            cl.down_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.down_proj.weight", .{base}));
         }
         var cp_final_norm = try loadRaw(rt, idx, pool, "talker.code_predictor.model.norm.weight");
         errdefer rt.freeBuf(&cp_final_norm);

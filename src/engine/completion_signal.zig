@@ -13,6 +13,25 @@
 const std = @import("std");
 
 const ul_compare_and_wait: u32 = 0x00000001;
+const ul_wake_all: u32 = 0x00000101;
+
+pub inline fn ulockWakeOne(addr: *std.atomic.Value(u32)) void {
+    _ = std.c.__ulock_wake(@bitCast(ul_compare_and_wait), @ptrCast(addr), 0);
+}
+
+pub inline fn ulockWakeAll(addr: *std.atomic.Value(u32)) void {
+    _ = std.c.__ulock_wake(@bitCast(ul_wake_all), @ptrCast(addr), 0);
+}
+
+pub inline fn ulockWait(addr: *std.atomic.Value(u32), expected: u32, timeout_us: u32) void {
+    _ = std.c.__ulock_wait(@bitCast(ul_compare_and_wait), @ptrCast(addr), @as(u64, expected), timeout_us);
+}
+
+pub inline fn ulockWaitFlag(flag: *std.atomic.Value(u32)) void {
+    while (flag.load(.acquire) == 0) {
+        ulockWait(flag, 0, 100_000);
+    }
+}
 
 pub const TokenEvent = struct {
     token_id: u32,
@@ -70,11 +89,11 @@ pub const CompletionSignal = struct {
 
     fn wakeWaiter(self: *CompletionSignal) void {
         _ = self.wake_counter.fetchAdd(1, .release);
-        _ = std.c.__ulock_wake(@bitCast(ul_compare_and_wait), @ptrCast(&self.wake_counter), 0);
+        ulockWakeOne(&self.wake_counter);
     }
 
     fn waitForWake(self: *CompletionSignal, expected: u32, timeout_us: u32) void {
-        _ = std.c.__ulock_wait(@bitCast(ul_compare_and_wait), @ptrCast(&self.wake_counter), @as(u64, expected), timeout_us);
+        ulockWait(&self.wake_counter, expected, timeout_us);
     }
 
     fn popLocked(self: *CompletionSignal) ?TokenEvent {
@@ -174,6 +193,34 @@ pub const CompletionSignal = struct {
             }
             self.release();
             // 100ms safety timeout prevents indefinite hangs if a wake is missed.
+            self.waitForWake(counter, 100_000);
+        }
+    }
+
+    /// Block until at least one token is available or generation is done, draining up to
+    /// `out_buf.len` queued events under a single spinlock acquisition.
+    /// Returns 0 when generation is done and no events remain.
+    pub fn waitForTokenBatch(self: *CompletionSignal, io: std.Io, out_buf: []TokenEvent) std.Io.Cancelable!usize {
+        _ = io;
+        if (out_buf.len == 0) return 0;
+        while (true) {
+            const counter = self.wake_counter.load(.acquire);
+            self.acquire();
+            var n: usize = 0;
+            while (n < out_buf.len) {
+                const ev = self.popLocked() orelse break;
+                out_buf[n] = ev;
+                n += 1;
+            }
+            if (n > 0) {
+                self.release();
+                return n;
+            }
+            if (self.done.load(.acquire)) {
+                self.release();
+                return 0;
+            }
+            self.release();
             self.waitForWake(counter, 100_000);
         }
     }

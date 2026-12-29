@@ -14,17 +14,10 @@ kernel void c2w_embed_q4(
     const uint hidden = params[1];
     const uint codebook_size = params[2];
     if (frame >= frames || channel >= hidden || codebook_size == 0u) return;
-    const uint groups = hidden >> 6u;
-    const uint row_u32 = hidden >> 3u;
     float sum = 0.0f;
     for (uint q = 0u; q < 16u; ++q) {
         const uint code = min(codes[frame * 16u + q], codebook_size - 1u);
-        const uint token = code + q * codebook_size;
-        const uint group = channel >> 6u;
-        const uint in_group = channel & 63u;
-        const uint packed = w[token * row_u32 + (group << 3u) + (in_group >> 3u)];
-        const uint nibble = (packed >> ((in_group & 7u) * 4u)) & 0xFu;
-        sum += float(nibble) * float(scales[token * groups + group]) + float(biases[token * groups + group]);
+        sum += dmlx_q4_g64_embed_val(w, scales, biases, code + q * codebook_size, channel, hidden);
     }
     out[frame * hidden + channel] = bfloat(sum / 16.0f);
 }

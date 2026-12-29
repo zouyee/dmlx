@@ -34,6 +34,9 @@ extern "c" fn time(tloc: ?*i64) i64;
 pub const SsdWriteGuard = struct {
     const WINDOW_SECS: i64 = 24 * 3600;
     const GIB: u64 = 1024 * 1024 * 1024;
+    const UNSET: u64 = std.math.maxInt(u64);
+    const STATVFS_CACHE_SECS: i64 = 4;
+    const STATVFS_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
     var mu: Mutex = .{};
     var window_start_sec: i64 = 0;
@@ -42,31 +45,38 @@ pub const SsdWriteGuard = struct {
     var warned_quota: bool = false;
     var test_daily_limit_override: ?u64 = null;
     var test_min_free_override: ?u64 = null;
+    var cached_daily_limit: std.atomic.Value(u64) = std.atomic.Value(u64).init(UNSET);
+    var cached_min_free: std.atomic.Value(u64) = std.atomic.Value(u64).init(UNSET);
+    var cached_l2_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(UNSET);
+    var statvfs_last_sec: i64 = 0;
+    var statvfs_last_avail: u64 = 0;
+    var statvfs_last_hash: u64 = 0;
+    var statvfs_bytes_since: u64 = 0;
+    var statvfs_valid: bool = false;
+
+    fn loadEnvGibCached(slot: *std.atomic.Value(u64), name: [*:0]const u8, default_gb: u64) u64 {
+        const cur = slot.load(.acquire);
+        if (cur != UNSET) return cur;
+        const val: u64 = if (std.c.getenv(name)) |raw|
+            (std.fmt.parseInt(u64, std.mem.span(raw), 10) catch default_gb) *| GIB
+        else
+            default_gb * GIB;
+        slot.store(val, .release);
+        return val;
+    }
 
     pub fn dailyWriteLimitBytes() u64 {
         if (test_daily_limit_override) |v| return v;
-        if (std.c.getenv("DMLX_SSD_DAILY_WRITE_GB")) |raw| {
-            const gb = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 64;
-            return gb *| GIB;
-        }
-        return 64 * GIB;
+        return loadEnvGibCached(&cached_daily_limit, "DMLX_SSD_DAILY_WRITE_GB", 64);
     }
 
     pub fn minFreeDiskBytes() u64 {
         if (test_min_free_override) |v| return v;
-        if (std.c.getenv("DMLX_SSD_MIN_FREE_GB")) |raw| {
-            const gb = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 4;
-            return gb *| GIB;
-        }
-        return 4 * GIB;
+        return loadEnvGibCached(&cached_min_free, "DMLX_SSD_MIN_FREE_GB", 4);
     }
 
     pub fn l2MaxTotalBytes() u64 {
-        if (std.c.getenv("DMLX_PREFIX_L2_MAX_GB")) |raw| {
-            const gb = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 8;
-            return gb *| GIB;
-        }
-        return 8 * GIB;
+        return loadEnvGibCached(&cached_l2_max, "DMLX_PREFIX_L2_MAX_GB", 8);
     }
 
     pub fn diskAvailableBytes(path_z: [*:0]const u8) ?u64 {
@@ -79,9 +89,37 @@ pub const SsdWriteGuard = struct {
 
     pub fn checkWrite(path_z: [*:0]const u8, nbytes: u64) !void {
         if (nbytes == 0) return;
+        const now = time(null);
         const min_free = minFreeDiskBytes();
         if (min_free > 0) {
-            if (diskAvailableBytes(path_z)) |avail| {
+            const path_slice = std.mem.span(path_z);
+            const path_hash = std.hash.Wyhash.hash(0, path_slice);
+            var cached_avail: ?u64 = null;
+            if (test_min_free_override == null) {
+                mu.lock();
+                if (statvfs_valid and statvfs_last_hash == path_hash and
+                    now - statvfs_last_sec < STATVFS_CACHE_SECS and
+                    statvfs_bytes_since +| nbytes < STATVFS_CACHE_BYTES and
+                    statvfs_last_avail >= min_free +| nbytes +| STATVFS_CACHE_BYTES)
+                {
+                    cached_avail = statvfs_last_avail;
+                }
+                mu.unlock();
+            }
+            const avail_opt = cached_avail orelse blk: {
+                const fresh = diskAvailableBytes(path_z);
+                if (fresh) |av| {
+                    mu.lock();
+                    statvfs_last_sec = now;
+                    statvfs_last_avail = av;
+                    statvfs_last_hash = path_hash;
+                    statvfs_bytes_since = 0;
+                    statvfs_valid = true;
+                    mu.unlock();
+                }
+                break :blk fresh;
+            };
+            if (avail_opt) |avail| {
                 if (avail < min_free +| nbytes) {
                     mu.lock();
                     quota_rejects += 1;
@@ -100,7 +138,6 @@ pub const SsdWriteGuard = struct {
         }
         const limit = dailyWriteLimitBytes();
         if (limit == 0) return;
-        const now = time(null);
         mu.lock();
         defer mu.unlock();
         if (window_start_sec == 0 or now - window_start_sec >= WINDOW_SECS) {
@@ -133,6 +170,7 @@ pub const SsdWriteGuard = struct {
             warned_quota = false;
         }
         window_bytes_written +|= nbytes;
+        statvfs_bytes_since +|= nbytes;
     }
 
     pub fn windowBytesWritten() u64 {
@@ -149,6 +187,7 @@ pub const SsdWriteGuard = struct {
         window_start_sec = time(null);
         window_bytes_written = 0;
         warned_quota = false;
+        statvfs_valid = false;
     }
 };
 
@@ -582,7 +621,7 @@ pub const NvmeKvTier = struct {
             self.rd_done_cv.wait(&self.rd_mu);
         }
         self.rd_err.store(0, .release);
-        if (self.rd_n_workers == 0 or jobs.len == 1) {
+        if (self.rd_n_workers == 0) {
             self.rd_jobs = &.{};
             self.rd_mu.unlock();
             for (jobs) |j| {

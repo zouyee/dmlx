@@ -106,7 +106,7 @@ def run_single_model(bin_path: str, key: str, spec: dict, port: int, max_tokens:
         payload = json.dumps(
             {
                 "model": model_path.name,
-                "messages": [{"role": "user", "content": "Reply with exactly two words: hello world"}],
+                "messages": [{"role": "user", "content": "Explain what a hash table is in one short sentence."}],
                 "max_tokens": max_tokens,
                 "temperature": 0.0,
             }
@@ -138,7 +138,7 @@ def run_single_model(bin_path: str, key: str, spec: dict, port: int, max_tokens:
 
         # Give async binary archive flush (2s debounce) time to persist before SIGTERM.
         time.sleep(2.5)
-        mtp_ok = (not spec.get("expect_mtp_metrics", False)) or (mtp_drafts > 0 and mtp_rounds > 0) or (comp_tokens <= 2)
+        mtp_ok = (not spec.get("expect_mtp_metrics", False)) or (mtp_drafts > 0 and mtp_rounds > 0) or (comp_tokens <= 1)
         ok = (finish_reason == "stop") and (0 < comp_tokens < max_tokens // 2) and mtp_ok
         detail = (
             f"ready={ready_s:.1f}s finish={finish_reason} tokens={comp_tokens}/{max_tokens} "
@@ -167,16 +167,23 @@ def main() -> int:
 
     keys = [m.strip() for m in args.models.split(",") if m.strip()]
     failed = 0
+    executed = 0
     for idx, key in enumerate(keys):
         if key not in FLAGSHIP_MODELS:
             print(f"[FAIL] unknown model key: {key}")
             failed += 1
             continue
         ok, detail = run_single_model(args.bin, key, FLAGSHIP_MODELS[key], args.port + idx, args.max_tokens)
-        tag = "PASS" if ok else "FAIL"
+        is_skip = detail.startswith("SKIP ")
+        if not is_skip:
+            executed += 1
+        tag = "SKIP" if is_skip else ("PASS" if ok else "FAIL")
         print(f"[{tag}] {key:10s} | {detail}")
         if not ok:
             failed += 1
+    if executed == 0:
+        print("[FAIL] 0 models executed (all skipped)")
+        return 1
     return 1 if failed else 0
 
 

@@ -194,7 +194,7 @@ pub const ChatTemplate = struct {
 
         switch (self.template_type) {
             .deepseek => try self.applyDeepSeek(messages, add_generation_prompt, &result),
-            .chatml => try self.applyChatML(messages, add_generation_prompt, empty_think_override orelse self.empty_think, &result),
+            .chatml => try self.applyChatML(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .qwen4 => try self.applyQwen4(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .llama3 => try self.applyLlama3(messages, add_generation_prompt, &result),
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
@@ -334,8 +334,8 @@ pub const ChatTemplate = struct {
         }
     }
 
-    fn applyChatML(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, empty_think: bool, result: *std.ArrayList(u8)) !void {
-        // Qwen3.5 chat_template.jinja parity (no-tools, text-only path).
+    fn applyChatML(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8, empty_think: bool, result: *std.ArrayList(u8)) !void {
+        // Qwen3.5/Qwen3.8 chat_template.jinja parity.
         //
         // Thinking ON (the HF default, enable_thinking undefined/true): a
         // system block carries the reasoning-effort instructions — merged
@@ -343,16 +343,12 @@ pub const ChatTemplate = struct {
         // and the generation prompt opens "<think>\n". empty_think maps to
         // the jinja's enable_thinking=false branch: no reasoning system
         // block and an empty think block in the generation prompt.
-        //
-        // Before 2026-11-02 this produced NEITHER the default system prompt
-        // NOR the think block, diverging from what HF/omlx send by default
-        // (and silently benching different content — see the close-decode-gap
-        // plan's 2026-11-02 content-mismatch entry).
         var start: usize = 0;
+        const eff = reasoning_effort orelse self.reasoning_effort;
         if (!self.plain_chatml and !empty_think) {
-            const instructions: ?[]const u8 = if (std.mem.eql(u8, self.reasoning_effort, "xhigh"))
+            const instructions: ?[]const u8 = if (std.mem.eql(u8, eff, "xhigh"))
                 chatml_reasoning_xhigh
-            else if (std.mem.eql(u8, self.reasoning_effort, "low"))
+            else if (std.mem.eql(u8, eff, "low"))
                 chatml_reasoning_low
             else
                 null; // "medium" (and anything else) emits no instructions
@@ -378,14 +374,20 @@ pub const ChatTemplate = struct {
             try result.appendSlice(self.allocator, "<|im_start|>");
             try result.appendSlice(self.allocator, msg.role);
             try result.appendSlice(self.allocator, "\n");
-            // Historical assistant turns carry an (empty, since our message
-            // type has no reasoning_content field) think block before the
-            // content — jinja lines 116-117, preserve_thinking default true,
-            // independent of enable_thinking.
             if (!self.plain_chatml and std.mem.eql(u8, msg.role, "assistant")) {
-                try result.appendSlice(self.allocator, "<think>\n\n</think>\n\n");
+                const reasoning = std.mem.trim(u8, msg.reasoning_content, " \t\n\r");
+                if (reasoning.len > 0) {
+                    try result.appendSlice(self.allocator, "<think>\n");
+                    try result.appendSlice(self.allocator, reasoning);
+                    try result.appendSlice(self.allocator, "\n</think>\n\n");
+                } else {
+                    try result.appendSlice(self.allocator, "<think>\n\n</think>\n\n");
+                }
             }
             try result.appendSlice(self.allocator, msg.content);
+            if (msg.tool_calls.len > 0) {
+                try result.appendSlice(self.allocator, msg.tool_calls);
+            }
             try result.appendSlice(self.allocator, "<|im_end|>\n");
         }
 

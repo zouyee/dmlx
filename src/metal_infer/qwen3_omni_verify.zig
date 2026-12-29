@@ -522,31 +522,17 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
 }
 
 fn ensureOmniPagedKvCreated(eng: *ThinkerImpl) bool {
-    if (eng.paged_kv != null) return true;
     if (eng.p_qk_norm_rope_tail_hq8 == null) return false;
     const dev = eng.dev orelse return false;
-    if (eng.paged_psos.p_seal_hq8 == null) {
-        eng.paged_psos = paged_kv_mod.PagedKvPipelines.initFromDevice(dev, 128, "qwen3_omni_paged") catch return false;
-    }
-    const max_seq: u32 = @max(eng.paged_kv_max_seq, @as(u32, 8192));
-    const geom = paged_kv_mod.KvGeometry{
+    return paged_kv_mod.ensurePagedKvStore(&eng.paged_kv, &eng.paged_psos, dev, .{
         .n_layers = @intCast(eng.num_layers),
         .n_kv_heads = 4,
         .head_dim = 128,
         .layout = .gqa_kv,
         .format = .hadamard_q8,
         .index_kind = .hadamard_dc_box,
-        .max_seq = max_seq,
-    };
-    const budget = paged_kv_mod.defaultKvRamBudgetBytes(16 * 1024 * 1024 * 1024);
-    eng.paged_kv = paged_kv_mod.PagedKvStore.init(
-        std.heap.c_allocator,
-        dev,
-        geom,
-        budget,
-        eng.rset,
-    ) catch return false;
-    return true;
+        .max_seq = @max(eng.paged_kv_max_seq, @as(u32, 8192)),
+    }, 16 * 1024 * 1024 * 1024, eng.rset, "qwen3_omni_paged");
 }
 
 pub export fn qwen3_omni_native_configure_kv_quant(
@@ -556,19 +542,16 @@ pub export fn qwen3_omni_native_configure_kv_quant(
 ) callconv(.c) c_int {
     const eng = asThinker(eng_opt) orelse return -1;
     vc.drainQueue(eng.queue);
-    if (bits == 8) {
-        if (eng.p_qk_norm_rope_tail_hq8 == null) return -1;
-        eng.paged_kv_enabled = true;
-        if (max_seq > 0) eng.paged_kv_max_seq = @intCast(max_seq);
-        return 0;
-    }
-    eng.paged_kv_enabled = false;
-    eng.paged_kv_engaged = false;
-    if (eng.paged_kv) |pkv| {
-        pkv.deinit();
-        eng.paged_kv = null;
-    }
-    return 0;
+    return paged_kv_mod.configurePagedKv(
+        &eng.paged_kv,
+        &eng.paged_kv_enabled,
+        &eng.paged_kv_engaged,
+        &eng.paged_kv_max_seq,
+        null,
+        bits,
+        max_seq,
+        eng.p_qk_norm_rope_tail_hq8 != null,
+    );
 }
 
 pub fn qwen3_omni_native_paged_kv_enabled(eng_opt: ?*const Qwen3OmniNativeEngine) bool {

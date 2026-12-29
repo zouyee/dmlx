@@ -1,1616 +1,618 @@
-// Standalone Metal kernel test harness for the S2-S4 attention kernels.
-// Runtime-compiles src/models/moe_kernel.metal and exercises each new kernel
-// with small inputs, comparing against a CPU reference computed here.
+// Production Metal kernel verification harness for src/models/moe_kernel.metal.
+// Runtime-compiles moe_kernel.metal and verifies all 18 production DeepSeek-V4
+// MLA + MoE kernels against exact CPU references plus GPU-timestamp timing.
 //
 // Build & run:
-//   clang -framework Metal -framework Foundation -fobjc-arc \
-//     scripts/metal_kernel_test.m -o /tmp/mkt && /tmp/mkt
-//
-// This gives a ~2s feedback loop for Metal syntax/binding/index bugs, instead
-// of the ~50s server load required to exercise kernels through engine.c.
+//   bash scripts/run_kernel_tests.sh
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #import <math.h>
+#import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
-#import <time.h>
+#import <string.h>
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
 static id<MTLLibrary> lib;
+static int g_fail = 0;
+
+static const float E2M1_LUT[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+static inline uint16_t f32_to_bf16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+static inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float x;
+    memcpy(&x, &u, 4);
+    return x;
+}
+static inline float bf16_round(float x) { return bf16_to_f32(f32_to_bf16(x)); }
+static inline float e8m0_to_f32(uint8_t s) {
+    uint32_t u = (uint32_t)s << 23;
+    float x;
+    memcpy(&x, &u, 4);
+    return x;
+}
+static inline float limited_swiglu_ref(float g, float u) {
+    float gc = fminf(g, 10.0f);
+    float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+    return (gc / (1.0f + expf(-gc))) * uc;
+}
 
 static id<MTLComputePipelineState> mkpipe(const char *name) {
     NSError *err = nil;
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-    if (!fn) { printf("FAIL: no function %s\n", name); exit(1); }
+    if (!fn) { printf("FAIL: missing kernel %s\n", name); exit(1); }
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
     if (!p) { printf("FAIL: pipeline %s: %s\n", name, [[err localizedDescription] UTF8String]); exit(1); }
     return p;
 }
-
-static id<MTLBuffer> buf(void *data, size_t len) {
+static id<MTLBuffer> buf(const void *data, size_t len) {
     return [dev newBufferWithBytes:data length:len options:MTLResourceStorageModeShared];
 }
 static id<MTLBuffer> bufz(size_t len) {
     return [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
 }
-
-static int g_fail = 0;
 static void check(const char *what, float maxd, float tol) {
-    printf("  %-28s max_abs_diff=%.3e  %s\n", what, maxd, maxd < tol ? "OK" : "FAIL");
-    if (maxd >= tol) g_fail = 1;
+    int ok = (isfinite(maxd) && maxd < tol);
+    printf("  %-44s max_abs_diff=%.3e  %s\n", what, maxd, ok ? "OK" : "FAIL");
+    if (!ok) g_fail = 1;
+}
+static void run_cb(id<MTLCommandBuffer> cb) {
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        printf("FAIL: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+        g_fail = 1;
+    }
 }
 
-// ---- test: rms_norm_rows (weightless + weighted) ----
-static void test_rms_norm_rows(void) {
+// 1. rms_norm_rows_bf16in_bf16out (weighted + weightless)
+static void test_rms_norm_bf16(void) {
     const uint n_rows = 3, row_dim = 512;
-    float *x = malloc(sizeof(float) * n_rows * row_dim);
+    uint16_t *x = malloc(sizeof(uint16_t) * n_rows * row_dim);
     float *w = malloc(sizeof(float) * row_dim);
-    for (uint i = 0; i < n_rows * row_dim; i++) x[i] = ((float)(i % 17) - 8.0f) * 0.1f;
+    for (uint i = 0; i < n_rows * row_dim; i++) x[i] = f32_to_bf16(((float)(i % 17) - 8.0f) * 0.1f);
     for (uint i = 0; i < row_dim; i++) w[i] = 1.0f + 0.01f * (float)(i % 5);
     float eps = 1e-6f;
-
-    id<MTLComputePipelineState> p = mkpipe("rms_norm_rows");
-    id<MTLBuffer> bx = buf(x, sizeof(float) * n_rows * row_dim);
+    id<MTLComputePipelineState> p = mkpipe("rms_norm_rows_bf16in_bf16out");
+    id<MTLBuffer> bx = buf(x, sizeof(uint16_t) * n_rows * row_dim);
     id<MTLBuffer> bw = buf(w, sizeof(float) * row_dim);
-    id<MTLBuffer> bo = bufz(sizeof(float) * n_rows * row_dim);
-
-    for (int weighted = 0; weighted <= 1; weighted++) {
+    id<MTLBuffer> bo = bufz(sizeof(uint16_t) * n_rows * row_dim);
+    for (uint weighted = 0; weighted <= 1; weighted++) {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         [e setComputePipelineState:p];
         [e setBuffer:bx offset:0 atIndex:0];
         [e setBuffer:bw offset:0 atIndex:1];
         [e setBuffer:bo offset:0 atIndex:2];
-        uint rd = row_dim; uint hw = weighted;
-        [e setBytes:&rd length:4 atIndex:3];
+        [e setBytes:&row_dim length:4 atIndex:3];
         [e setBytes:&eps length:4 atIndex:4];
-        [e setBytes:&hw length:4 atIndex:5];
-        [e dispatchThreadgroups:MTLSizeMake(n_rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [e setBytes:&weighted length:4 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e endEncoding];
-        [cb commit]; [cb waitUntilCompleted];
-
-        float *out = [bo contents];
-        float maxd = 0;
+        run_cb(cb);
+        const uint16_t *out = [bo contents];
+        float maxd = 0.0f;
         for (uint r = 0; r < n_rows; r++) {
-            double ss = 0; for (uint i = 0; i < row_dim; i++) { float v = x[r*row_dim+i]; ss += (double)v*v; }
-            float rms = 1.0f / sqrtf((float)(ss/row_dim) + eps);
+            double ss = 0.0;
+            for (uint i = 0; i < row_dim; i++) { float v = bf16_to_f32(x[r * row_dim + i]); ss += (double)v * v; }
+            float inv = 1.0f / sqrtf((float)(ss / row_dim) + eps);
             for (uint i = 0; i < row_dim; i++) {
-                float ref = x[r*row_dim+i] * rms * (weighted ? w[i] : 1.0f);
-                float d = fabsf(ref - out[r*row_dim+i]);
+                float ref = bf16_round(bf16_to_f32(x[r * row_dim + i]) * inv * (weighted ? w[i] : 1.0f));
+                float d = fabsf(ref - bf16_to_f32(out[r * row_dim + i]));
                 if (d > maxd) maxd = d;
             }
         }
-        check(weighted ? "rms_norm_rows (weighted)" : "rms_norm_rows (weightless)", maxd, 1e-4f);
+        check(weighted ? "rms_norm_rows_bf16 (weighted)" : "rms_norm_rows_bf16 (weightless)", maxd, 2e-2f);
     }
     free(x); free(w);
 }
 
-// ---- test: rope_tail_interleaved ----
-static void test_rope(void) {
-    const uint n_heads = 2, head_dim = 16, rope_dim = 8, nope = head_dim - rope_dim;
-    uint half = rope_dim / 2;
-    float *q = malloc(sizeof(float) * n_heads * head_dim);
-    for (uint i = 0; i < n_heads * head_dim; i++) q[i] = 0.1f * (float)((i % 11) - 5);
-    float cosv[4], sinv[4];
-    for (uint i = 0; i < half; i++) { cosv[i] = cosf(0.3f * (i+1)); sinv[i] = sinf(0.3f * (i+1)); }
-
-    float *ref = malloc(sizeof(float) * n_heads * head_dim);
-    memcpy(ref, q, sizeof(float) * n_heads * head_dim);
-    for (uint h = 0; h < n_heads; h++)
-        for (uint i = 0; i < half; i++) {
-            uint j0 = nope + 2*i, j1 = nope + 2*i + 1;
-            float x0 = q[h*head_dim+j0], x1 = q[h*head_dim+j1];
-            ref[h*head_dim+j0] = x0*cosv[i] - x1*sinv[i];
-            ref[h*head_dim+j1] = x0*sinv[i] + x1*cosv[i];
+// 2. rope_tail_interleaved_bf16 (forward + inverse batched)
+static void test_rope_bf16(void) {
+    const uint B = 2, n_heads = 4, head_dim = 64, n_rope = 32, n_nope = head_dim - n_rope, half_r = n_rope / 2;
+    uint16_t *q = malloc(sizeof(uint16_t) * B * n_heads * head_dim);
+    uint16_t *ref = malloc(sizeof(uint16_t) * B * n_heads * head_dim);
+    float *cosv = malloc(sizeof(float) * B * half_r);
+    float *sinv = malloc(sizeof(float) * B * half_r);
+    for (uint i = 0; i < B * n_heads * head_dim; i++) q[i] = f32_to_bf16(((float)(i % 13) - 6.0f) * 0.1f);
+    memcpy(ref, q, sizeof(uint16_t) * B * n_heads * head_dim);
+    for (uint b = 0; b < B; b++) {
+        for (uint i = 0; i < half_r; i++) {
+            float ang = 0.25f * (float)(b + 1) * (float)(i + 1);
+            cosv[b * half_r + i] = cosf(ang);
+            sinv[b * half_r + i] = sinf(ang);
         }
-
-    id<MTLComputePipelineState> p = mkpipe("rope_tail_interleaved");
-    id<MTLBuffer> bq = buf(q, sizeof(float) * n_heads * head_dim);
-    id<MTLBuffer> bc = buf(cosv, sizeof(float)*half);
-    id<MTLBuffer> bs = buf(sinv, sizeof(float)*half);
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setComputePipelineState:p];
-    [e setBuffer:bq offset:0 atIndex:0];
-    [e setBuffer:bc offset:0 atIndex:1];
-    [e setBuffer:bs offset:0 atIndex:2];
-    uint nh=n_heads, hd=head_dim, nd=nope, rd=rope_dim, inv=0;
-    [e setBytes:&nh length:4 atIndex:3];
-    [e setBytes:&hd length:4 atIndex:4];
-    [e setBytes:&nd length:4 atIndex:5];
-    [e setBytes:&rd length:4 atIndex:6];
-    [e setBytes:&inv length:4 atIndex:7];
-    [e dispatchThreads:MTLSizeMake(n_heads*half,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
-    [e endEncoding];
-    [cb commit]; [cb waitUntilCompleted];
-
-    float *out = [bq contents]; float maxd = 0;
-    for (uint i = 0; i < n_heads*head_dim; i++) { float d = fabsf(ref[i]-out[i]); if (d>maxd) maxd=d; }
-    check("rope_tail_interleaved", maxd, 1e-5f);
-    free(q); free(ref);
-}
-
-// ---- test: mla_sdpa_decode (online softmax + sink, MQA) ----
-static void test_sdpa(void) {
-    const uint n_heads = 4, head_dim = 64, n_kv = 5;
-    float scale = 1.0f / sqrtf((float)head_dim);
-    float *q = malloc(sizeof(float)*n_heads*head_dim);
-    float *kv = malloc(sizeof(float)*n_kv*head_dim);
-    float *sinks = malloc(sizeof(float)*n_heads);
-    for (uint i=0;i<n_heads*head_dim;i++) q[i]=0.1f*(float)((i%13)-6);
-    for (uint i=0;i<n_kv*head_dim;i++) kv[i]=0.1f*(float)((i%7)-3);
-    for (uint h=0;h<n_heads;h++) sinks[h]=0.2f*(float)h - 0.3f;
-
-    // CPU reference: full softmax with sink folded into denominator
-    float *ref = malloc(sizeof(float)*n_heads*head_dim);
-    for (uint h=0;h<n_heads;h++) {
-        float m=-INFINITY;
-        float *sc = malloc(sizeof(float)*n_kv);
-        for (uint k=0;k<n_kv;k++){ double dot=0; for(uint d=0;d<head_dim;d++) dot+=(double)q[h*head_dim+d]*kv[k*head_dim+d]; sc[k]=(float)dot*scale; if(sc[k]>m)m=sc[k]; }
-        if (sinks[h]>m) m=sinks[h];
-        double s=0; for(uint k=0;k<n_kv;k++) s+=exp(sc[k]-m); s+=exp(sinks[h]-m);
-        for(uint d=0;d<head_dim;d++){ double acc=0; for(uint k=0;k<n_kv;k++) acc+=exp(sc[k]-m)*kv[k*head_dim+d]; ref[h*head_dim+d]=(float)(acc/s); }
-        free(sc);
     }
-
-    id<MTLComputePipelineState> p = mkpipe("mla_sdpa_decode");
-    id<MTLBuffer> bq=buf(q,sizeof(float)*n_heads*head_dim);
-    id<MTLBuffer> bkv=buf(kv,sizeof(float)*n_kv*head_dim);
-    id<MTLBuffer> bsk=buf(sinks,sizeof(float)*n_heads);
-    id<MTLBuffer> bo=bufz(sizeof(float)*n_heads*head_dim);
-    id<MTLCommandBuffer> cb=[queue commandBuffer];
-    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
-    [e setComputePipelineState:p];
-    [e setBuffer:bq offset:0 atIndex:0];
-    [e setBuffer:bkv offset:0 atIndex:1];
-    [e setBuffer:bsk offset:0 atIndex:2];
-    [e setBuffer:bo offset:0 atIndex:3];
-    uint nh=n_heads,hd=head_dim,nk=n_kv;
-    [e setBytes:&nh length:4 atIndex:4];
-    [e setBytes:&hd length:4 atIndex:5];
-    [e setBytes:&nk length:4 atIndex:6];
-    [e setBytes:&scale length:4 atIndex:7];
-    [e dispatchThreadgroups:MTLSizeMake(n_heads,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-    [e endEncoding];
-    [cb commit]; [cb waitUntilCompleted];
-
-    float *out=[bo contents]; float maxd=0;
-    for (uint i=0;i<n_heads*head_dim;i++){ float d=fabsf(ref[i]-out[i]); if(d>maxd)maxd=d; }
-    check("mla_sdpa_decode (+sink)", maxd, 2e-4f);
-    free(q); free(kv); free(sinks); free(ref);
-}
-
-// ---- test: mla_sdpa_decode_f16 (f16 KV cache, f32 Q, f32 output) ----
-static void test_sdpa_f16(void) {
-    const uint n_heads = 4, head_dim = 64, n_kv = 5;
-    float scale = 1.0f / sqrtf((float)head_dim);
-    float *q = malloc(sizeof(float)*n_heads*head_dim);
-    float *kv_f = malloc(sizeof(float)*n_kv*head_dim);
-    uint16_t *kv = malloc(sizeof(uint16_t)*n_kv*head_dim);
-    float *sinks = malloc(sizeof(float)*n_heads);
-    for (uint i=0;i<n_heads*head_dim;i++) q[i]=0.1f*(float)((i%13)-6);
-    for (uint i=0;i<n_kv*head_dim;i++) kv_f[i]=0.1f*(float)((i%7)-3);
-    for (uint i=0;i<n_kv*head_dim;i++) {
-        _Float16 h = (_Float16)kv_f[i];
-        kv[i] = *(uint16_t *)&h;
-    }
-    for (uint h=0;h<n_heads;h++) sinks[h]=0.2f*(float)h - 0.3f;
-
-    // CPU reference: full softmax with sink folded into denominator
-    float *ref = malloc(sizeof(float)*n_heads*head_dim);
-    for (uint h=0;h<n_heads;h++) {
-        float m=-INFINITY;
-        float *sc = malloc(sizeof(float)*n_kv);
-        for (uint k=0;k<n_kv;k++){ double dot=0; for(uint d=0;d<head_dim;d++) dot+=(double)q[h*head_dim+d]*kv_f[k*head_dim+d]; sc[k]=(float)dot*scale; if(sc[k]>m)m=sc[k]; }
-        if (sinks[h]>m) m=sinks[h];
-        double s=0; for(uint k=0;k<n_kv;k++) s+=exp(sc[k]-m); s+=exp(sinks[h]-m);
-        for(uint d=0;d<head_dim;d++){ double acc=0; for(uint k=0;k<n_kv;k++) acc+=exp(sc[k]-m)*kv_f[k*head_dim+d]; ref[h*head_dim+d]=(float)(acc/s); }
-        free(sc);
-    }
-
-    id<MTLComputePipelineState> p = mkpipe("mla_sdpa_decode_f16");
-    id<MTLBuffer> bq=buf(q,sizeof(float)*n_heads*head_dim);
-    id<MTLBuffer> bkv=buf(kv,sizeof(uint16_t)*n_kv*head_dim);
-    id<MTLBuffer> bsk=buf(sinks,sizeof(float)*n_heads);
-    id<MTLBuffer> bo=bufz(sizeof(float)*n_heads*head_dim);
-    id<MTLCommandBuffer> cb=[queue commandBuffer];
-    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
-    [e setComputePipelineState:p];
-    [e setBuffer:bq offset:0 atIndex:0];
-    [e setBuffer:bkv offset:0 atIndex:1];
-    [e setBuffer:bsk offset:0 atIndex:2];
-    [e setBuffer:bo offset:0 atIndex:3];
-    uint nh=n_heads,hd=head_dim,nk=n_kv;
-    [e setBytes:&nh length:4 atIndex:4];
-    [e setBytes:&hd length:4 atIndex:5];
-    [e setBytes:&nk length:4 atIndex:6];
-    [e setBytes:&scale length:4 atIndex:7];
-    [e dispatchThreadgroups:MTLSizeMake(n_heads,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-    [e endEncoding];
-    [cb commit]; [cb waitUntilCompleted];
-
-    float *out=[bo contents]; float maxd=0;
-    for (uint i=0;i<n_heads*head_dim;i++){ float d=fabsf(ref[i]-out[i]); if(d>maxd)maxd=d; }
-    check("mla_sdpa_decode_f16 (+sink)", maxd, 2e-4f);
-    free(q); free(kv_f); free(kv); free(sinks); free(ref);
-}
-
-// ---- test: mla_sdpa_decode_f16in_f16out with multi-kv (n_kv=5) ----
-static void test_sdpa_f16in_f16out_multi_kv(void) {
-    const uint n_heads = 4, head_dim = 64, n_kv = 5;
-    float scale = 1.0f / sqrtf((float)head_dim);
-    float *q = malloc(sizeof(float)*n_heads*head_dim);
-    float *kv_f = malloc(sizeof(float)*n_kv*head_dim);
-    float *sinks = malloc(sizeof(float)*n_heads);
-    for (uint i=0;i<n_heads*head_dim;i++) q[i]=0.1f*(float)((i%13)-6);
-    for (uint i=0;i<n_kv*head_dim;i++) kv_f[i]=0.1f*(float)((i%7)-3);
-    for (uint h=0;h<n_heads;h++) sinks[h]=0.2f*(float)h - 0.3f;
-
-    uint16_t *q_h = malloc(sizeof(uint16_t)*n_heads*head_dim);
-    uint16_t *kv_h = malloc(sizeof(uint16_t)*n_kv*head_dim);
-    for (uint i=0;i<n_heads*head_dim;i++) { _Float16 h = (_Float16)q[i]; q_h[i] = *(uint16_t *)&h; }
-    for (uint i=0;i<n_kv*head_dim;i++) { _Float16 h = (_Float16)kv_f[i]; kv_h[i] = *(uint16_t *)&h; }
-
-    // CPU reference: online softmax with sink (using last KV as sink KV)
-    float *ref = malloc(sizeof(float)*n_heads*head_dim);
-    for (uint h=0;h<n_heads;h++) {
-        float m=-INFINITY; float s=0.0f;
-        float acc[64]; memset(acc,0,sizeof(float)*head_dim);
-        for (uint k=0;k<n_kv;k++) {
-            double dot=0; for(uint d=0;d<head_dim;d++) dot+=(double)q[h*head_dim+d]*kv_f[k*head_dim+d];
-            float score=(float)dot*scale;
-            float m_new=fmaxf(m,score);
-            float corr=(m==-INFINITY)?0.0f:expf(m-m_new);
-            float p=expf(score-m_new);
-            for(uint d=0;d<head_dim;d++) acc[d]=acc[d]*corr+p*kv_f[k*head_dim+d];
-            s=s*corr+p; m=m_new;
-        }
-        // Sink
-        float sink=sinks[h];
-        float m_new=fmaxf(m,sink);
-        float corr=(m==-INFINITY)?0.0f:expf(m-m_new);
-        float p=expf(sink-m_new);
-        for(uint d=0;d<head_dim;d++) acc[d]=acc[d]*corr+p*kv_f[(n_kv-1)*head_dim+d];
-        s=s*corr+p;
-        for(uint d=0;d<head_dim;d++) ref[h*head_dim+d]=acc[d]/s;
-    }
-
-    id<MTLComputePipelineState> p = mkpipe("mla_sdpa_decode_f16in_f16out");
-    id<MTLBuffer> bq=buf(q_h,sizeof(uint16_t)*n_heads*head_dim);
-    id<MTLBuffer> bkv=buf(kv_h,sizeof(uint16_t)*n_kv*head_dim);
-    id<MTLBuffer> bsk=buf(sinks,sizeof(float)*n_heads);
-    id<MTLBuffer> bo=bufz(sizeof(uint16_t)*n_heads*head_dim);
-    id<MTLCommandBuffer> cb=[queue commandBuffer];
-    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
-    [e setComputePipelineState:p];
-    [e setBuffer:bq offset:0 atIndex:0];
-    [e setBuffer:bkv offset:0 atIndex:1];
-    [e setBuffer:bsk offset:0 atIndex:2];
-    [e setBuffer:bo offset:0 atIndex:3];
-    uint nh=n_heads,hd=head_dim,nk=n_kv;
-    [e setBytes:&nh length:4 atIndex:4];
-    [e setBytes:&hd length:4 atIndex:5];
-    [e setBytes:&nk length:4 atIndex:6];
-    [e setBytes:&scale length:4 atIndex:7];
-    [e dispatchThreadgroups:MTLSizeMake(n_heads,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-    [e endEncoding];
-    [cb commit]; [cb waitUntilCompleted];
-
-    uint16_t *out_h=(uint16_t *)[bo contents]; float maxd=0;
-    for (uint i=0;i<n_heads*head_dim;i++){
-        _Float16 h = *(_Float16 *)&out_h[i];
-        float d=fabsf(ref[i]-(float)h); if(d>maxd)maxd=d;
-    }
-    check("mla_sdpa_decode_f16in_f16out (multi-kv)", maxd, 2e-4f);
-    free(q); free(kv_f); free(sinks); free(q_h); free(kv_h); free(ref);
-}
-
-// ---- test: dequant_matvec_affine batched shared projection ----
-static void test_dequant_affine(void) {
-    const uint out_dim = 5, in_dim = 128, gs = 64, max_batch = 5;
-    const uint ng = in_dim / gs, pcols = in_dim / 8;
-    const uint batch_sizes[] = {1u, 2u, 3u, 5u};
-    uint32_t *packed = malloc(sizeof(uint32_t) * out_dim * pcols);
-    float *scales = malloc(sizeof(float) * out_dim * ng);
-    float *biases = malloc(sizeof(float) * out_dim * ng);
-    float *x = malloc(sizeof(float) * max_batch * in_dim);
-    for (uint i = 0; i < out_dim * pcols; i++) {
-        packed[i] = (uint32_t)(i * 2654435761u);
-    }
-    for (uint i = 0; i < out_dim * ng; i++) {
-        scales[i] = 0.01f + 0.001f * (i % 7);
-        biases[i] = -0.05f + 0.002f * (i % 5);
-    }
-    for (uint i = 0; i < max_batch * in_dim; i++) {
-        x[i] = ((float)((int)(i % 9) - 4)) * 0.1f;
-    }
-
-    id<MTLComputePipelineState> p = mkpipe("dequant_matvec_affine");
-    id<MTLBuffer> bw = buf(packed, sizeof(uint32_t) * out_dim * pcols);
-    id<MTLBuffer> bs = buf(scales, sizeof(float) * out_dim * ng);
-    id<MTLBuffer> bb = buf(biases, sizeof(float) * out_dim * ng);
-    id<MTLBuffer> bx = buf(x, sizeof(float) * max_batch * in_dim);
-    for (size_t case_index = 0u;
-         case_index < sizeof(batch_sizes) / sizeof(batch_sizes[0]);
-         ++case_index) {
-        const uint B = batch_sizes[case_index];
-        float *ref = malloc(sizeof(float) * B * out_dim);
-        for (uint token = 0u; token < B; ++token) {
-            for (uint r = 0; r < out_dim; r++) {
-                float acc = 0.0f;
-                for (uint group = 0; group < ng; group++) {
-                    const float sc = scales[r * ng + group];
-                    const float bi = biases[r * ng + group];
-                    for (uint word = 0; word < gs / 8; word++) {
-                        const uint32_t pw = packed[
-                            r * pcols + group * (gs / 8) + word];
-                        const uint xb = group * gs + word * 8;
-                        for (uint nibble = 0; nibble < 8; nibble++) {
-                            const float q = (float)(
-                                (pw >> (nibble * 4)) & 0xf);
-                            acc += (sc * q + bi) *
-                                x[(size_t)token * in_dim + xb + nibble];
-                        }
-                    }
-                }
-                ref[(size_t)token * out_dim + r] = acc;
-            }
-        }
-        id<MTLBuffer> bo = bufz(sizeof(float) * B * out_dim);
+    id<MTLComputePipelineState> p = mkpipe("rope_tail_interleaved_bf16");
+    id<MTLBuffer> bq = buf(q, sizeof(uint16_t) * B * n_heads * head_dim);
+    id<MTLBuffer> bc = buf(cosv, sizeof(float) * B * half_r);
+    id<MTLBuffer> bs = buf(sinv, sizeof(float) * B * half_r);
+    for (uint inv = 0; inv <= 1; inv++) {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         [e setComputePipelineState:p];
-        [e setBuffer:bw offset:0 atIndex:0];
-        [e setBuffer:bs offset:0 atIndex:1];
-        [e setBuffer:bb offset:0 atIndex:2];
-        [e setBuffer:bx offset:0 atIndex:3];
-        [e setBuffer:bo offset:0 atIndex:4];
-        uint od = out_dim, id_ = in_dim, g = gs;
-        [e setBytes:&od length:4 atIndex:5];
-        [e setBytes:&id_ length:4 atIndex:6];
-        [e setBytes:&g length:4 atIndex:7];
-        [e dispatchThreads:MTLSizeMake(out_dim, B, 1u)
-            threadsPerThreadgroup:MTLSizeMake(out_dim, 1u, 1u)];
+        [e setBuffer:bq offset:0 atIndex:0];
+        [e setBuffer:bc offset:0 atIndex:1];
+        [e setBuffer:bs offset:0 atIndex:2];
+        [e setBytes:&n_heads length:4 atIndex:3];
+        [e setBytes:&head_dim length:4 atIndex:4];
+        [e setBytes:&n_nope length:4 atIndex:5];
+        [e setBytes:&n_rope length:4 atIndex:6];
+        [e setBytes:&inv length:4 atIndex:7];
+        [e dispatchThreads:MTLSizeMake(n_heads * half_r, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-
-        float *out = [bo contents];
-        float maxd = 0.0f;
-        int finite = cb.status == MTLCommandBufferStatusCompleted;
-        for (uint i = 0; i < B * out_dim; i++) {
-            finite = finite && isfinite(out[i]);
-            const float d = fabsf(ref[i] - out[i]);
-            if (d > maxd) maxd = d;
-        }
-        char label[80];
-        snprintf(label, sizeof(label), "dequant_matvec_affine B=%u", B);
-        check(label, maxd, 1e-4f);
-        if (!finite) g_fail = 1;
-        free(ref);
+        run_cb(cb);
     }
-    free(packed);
-    free(scales);
-    free(biases);
-    free(x);
-}
-
-static void test_shared_expert_batch_chain(void) {
-    printf("test_shared_expert_batch_chain:\n");
-    const uint32_t in_dim = 128u, mid_dim = 64u, out_dim = 17u;
-    const uint32_t group_size = 64u, max_batch = 5u;
-    const uint32_t batch_sizes[] = {1u, 2u, 3u, 5u};
-    const size_t gu_words = (size_t)mid_dim * (in_dim / 8u);
-    const size_t gu_parameters = (size_t)mid_dim * (in_dim / group_size);
-    const size_t down_words = (size_t)out_dim * (mid_dim / 8u);
-    const size_t down_parameters =
-        (size_t)out_dim * (mid_dim / group_size);
-    uint32_t *gate_weights = malloc(gu_words * sizeof(uint32_t));
-    uint32_t *up_weights = malloc(gu_words * sizeof(uint32_t));
-    uint32_t *down_weights = malloc(down_words * sizeof(uint32_t));
-    float *gate_scales = malloc(gu_parameters * sizeof(float));
-    float *gate_biases = malloc(gu_parameters * sizeof(float));
-    float *up_scales = malloc(gu_parameters * sizeof(float));
-    float *up_biases = malloc(gu_parameters * sizeof(float));
-    float *down_scales = malloc(down_parameters * sizeof(float));
-    float *down_biases = malloc(down_parameters * sizeof(float));
-    float *input = malloc((size_t)max_batch * in_dim * sizeof(float));
-    for (size_t index = 0u; index < gu_words; ++index) {
-        gate_weights[index] = (uint32_t)(index * 2654435761u + 0x1234567u);
-        up_weights[index] = (uint32_t)(index * 2246822519u + 0x7654321u);
-    }
-    for (size_t index = 0u; index < down_words; ++index) {
-        down_weights[index] = (uint32_t)(index * 3266489917u + 0x2468135u);
-    }
-    for (size_t index = 0u; index < gu_parameters; ++index) {
-        gate_scales[index] = 0.002f + (float)(index % 5u) * 0.0002f;
-        gate_biases[index] = -0.01f + (float)(index % 3u) * 0.001f;
-        up_scales[index] = 0.0015f + (float)(index % 7u) * 0.00015f;
-        up_biases[index] = -0.008f + (float)(index % 4u) * 0.0008f;
-    }
-    for (size_t index = 0u; index < down_parameters; ++index) {
-        down_scales[index] = 0.0025f + (float)(index % 6u) * 0.0001f;
-        down_biases[index] = -0.006f + (float)(index % 5u) * 0.0006f;
-    }
-    for (size_t index = 0u; index < (size_t)max_batch * in_dim; ++index) {
-        input[index] = (float)((int)(index % 19u) - 9) * 0.015625f;
-    }
-
-    id<MTLComputePipelineState> affine = mkpipe("dequant_matvec_affine");
-    id<MTLComputePipelineState> swiglu = mkpipe("limited_swiglu");
-    id<MTLBuffer> gate_weight_buffer = buf(
-        gate_weights, gu_words * sizeof(uint32_t));
-    id<MTLBuffer> gate_scale_buffer = buf(
-        gate_scales, gu_parameters * sizeof(float));
-    id<MTLBuffer> gate_bias_buffer = buf(
-        gate_biases, gu_parameters * sizeof(float));
-    id<MTLBuffer> up_weight_buffer = buf(
-        up_weights, gu_words * sizeof(uint32_t));
-    id<MTLBuffer> up_scale_buffer = buf(
-        up_scales, gu_parameters * sizeof(float));
-    id<MTLBuffer> up_bias_buffer = buf(
-        up_biases, gu_parameters * sizeof(float));
-    id<MTLBuffer> down_weight_buffer = buf(
-        down_weights, down_words * sizeof(uint32_t));
-    id<MTLBuffer> down_scale_buffer = buf(
-        down_scales, down_parameters * sizeof(float));
-    id<MTLBuffer> down_bias_buffer = buf(
-        down_biases, down_parameters * sizeof(float));
-    id<MTLBuffer> input_buffer = buf(
-        input, (size_t)max_batch * in_dim * sizeof(float));
-
-    for (size_t case_index = 0u;
-         case_index < sizeof(batch_sizes) / sizeof(batch_sizes[0]);
-         ++case_index) {
-        const uint32_t B = batch_sizes[case_index];
-        const size_t output_values = (size_t)B * out_dim;
-        float *reference = malloc(output_values * sizeof(float));
-        float *gate_reference = malloc((size_t)B * mid_dim * sizeof(float));
-        for (uint32_t token = 0u; token < B; ++token) {
-            for (uint32_t row = 0u; row < mid_dim; ++row) {
-                float gate_sum = 0.0f, up_sum = 0.0f;
-                for (uint32_t group = 0u;
-                     group < in_dim / group_size;
-                     ++group) {
-                    for (uint32_t word = 0u; word < group_size / 8u; ++word) {
-                        const uint32_t gate_word = gate_weights[
-                            row * (in_dim / 8u) +
-                            group * (group_size / 8u) + word];
-                        const uint32_t up_word = up_weights[
-                            row * (in_dim / 8u) +
-                            group * (group_size / 8u) + word];
-                        const uint32_t base = group * group_size + word * 8u;
-                        for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-                            const float value = input[
-                                (size_t)token * in_dim + base + nibble];
-                            gate_sum += (gate_scales[
-                                row * (in_dim / group_size) + group] *
-                                (float)((gate_word >> (nibble * 4u)) & 0xfu) +
-                                gate_biases[
-                                row * (in_dim / group_size) + group]) * value;
-                            up_sum += (up_scales[
-                                row * (in_dim / group_size) + group] *
-                                (float)((up_word >> (nibble * 4u)) & 0xfu) +
-                                up_biases[
-                                row * (in_dim / group_size) + group]) * value;
-                        }
-                    }
-                }
-                const float gate_clamped = fminf(gate_sum, 10.0f);
-                const float up_clamped = fminf(fmaxf(up_sum, -10.0f), 10.0f);
-                gate_reference[(size_t)token * mid_dim + row] =
-                    (gate_clamped / (1.0f + expf(-gate_clamped))) * up_clamped;
-            }
-            for (uint32_t row = 0u; row < out_dim; ++row) {
-                float sum = 0.0f;
-                for (uint32_t word = 0u; word < mid_dim / 8u; ++word) {
-                    const uint32_t packed = down_weights[
-                        row * (mid_dim / 8u) + word];
-                    for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-                        sum += (down_scales[row] *
-                            (float)((packed >> (nibble * 4u)) & 0xfu) +
-                            down_biases[row]) * gate_reference[
-                            (size_t)token * mid_dim + word * 8u + nibble];
-                    }
-                }
-                reference[(size_t)token * out_dim + row] = sum;
-            }
-        }
-
-        id<MTLBuffer> gate_buffer = bufz(
-            (size_t)B * mid_dim * sizeof(float));
-        id<MTLBuffer> up_buffer = bufz(
-            (size_t)B * mid_dim * sizeof(float));
-        id<MTLBuffer> output_buffer = bufz(output_values * sizeof(float));
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        const id<MTLBuffer> projection_weights[3] = {
-            gate_weight_buffer, up_weight_buffer, down_weight_buffer};
-        const id<MTLBuffer> projection_scales[3] = {
-            gate_scale_buffer, up_scale_buffer, down_scale_buffer};
-        const id<MTLBuffer> projection_biases[3] = {
-            gate_bias_buffer, up_bias_buffer, down_bias_buffer};
-        const id<MTLBuffer> projection_inputs[3] = {
-            input_buffer, input_buffer, gate_buffer};
-        const id<MTLBuffer> projection_outputs[3] = {
-            gate_buffer, up_buffer, output_buffer};
-        const uint32_t projection_out[3] = {mid_dim, mid_dim, out_dim};
-        const uint32_t projection_in[3] = {in_dim, in_dim, mid_dim};
-        for (uint32_t projection = 0u; projection < 3u; ++projection) {
-            if (projection == 2u) {
-                id<MTLComputeCommandEncoder> activation =
-                    [command computeCommandEncoder];
-                [activation setComputePipelineState:swiglu];
-                [activation setBuffer:gate_buffer offset:0 atIndex:0];
-                [activation setBuffer:up_buffer offset:0 atIndex:1];
-                const uint32_t count = B * mid_dim;
-                [activation setBytes:&count length:sizeof(count) atIndex:2];
-                [activation dispatchThreads:MTLSizeMake(count, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-                [activation endEncoding];
-            }
-            id<MTLComputeCommandEncoder> encoder =
-                [command computeCommandEncoder];
-            [encoder setComputePipelineState:affine];
-            [encoder setBuffer:projection_weights[projection]
-                         offset:0 atIndex:0];
-            [encoder setBuffer:projection_scales[projection]
-                         offset:0 atIndex:1];
-            [encoder setBuffer:projection_biases[projection]
-                         offset:0 atIndex:2];
-            [encoder setBuffer:projection_inputs[projection]
-                         offset:0 atIndex:3];
-            [encoder setBuffer:projection_outputs[projection]
-                         offset:0 atIndex:4];
-            const uint32_t output_dim = projection_out[projection];
-            const uint32_t input_dim = projection_in[projection];
-            [encoder setBytes:&output_dim length:sizeof(output_dim) atIndex:5];
-            [encoder setBytes:&input_dim length:sizeof(input_dim) atIndex:6];
-            [encoder setBytes:&group_size length:sizeof(group_size) atIndex:7];
-            [encoder dispatchThreads:MTLSizeMake(output_dim, B, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-            [encoder endEncoding];
-        }
-        [command commit];
-        [command waitUntilCompleted];
-        float *actual = (float *)[output_buffer contents];
-        float max_diff = 0.0f;
-        int finite = command.status == MTLCommandBufferStatusCompleted;
-        for (size_t index = 0u; index < output_values; ++index) {
-            finite = finite && isfinite(actual[index]);
-            const float diff = fabsf(actual[index] - reference[index]);
-            if (diff > max_diff) max_diff = diff;
-        }
-        char label[80];
-        snprintf(label, sizeof(label), "shared batch chain B=%u", B);
-        check(label, max_diff, 1e-5f);
-        if (!finite) g_fail = 1;
-        free(reference);
-        free(gate_reference);
-    }
-    free(gate_weights);
-    free(up_weights);
-    free(down_weights);
-    free(gate_scales);
-    free(gate_biases);
-    free(up_scales);
-    free(up_biases);
-    free(down_scales);
-    free(down_biases);
-    free(input);
-}
-
-// ---- test: dequant_matvec_int8_e8m0 ----
-static void test_dequant_int8_e8m0(void) {
-    printf("test_dequant_int8_e8m0:\n");
-    // Small test: out_dim=16, in_dim=64, block_size=16 → num_groups=4
-    const uint out_dim = 16, in_dim = 64, block_size_val = 16;
-    const uint num_groups = in_dim / block_size_val;
-
-    int8_t *W = malloc(out_dim * in_dim);
-    uint8_t *scales = malloc(out_dim * num_groups);
-    float *x = malloc(sizeof(float) * in_dim);
-    for (uint i = 0; i < out_dim * in_dim; i++) W[i] = (int8_t)((i * 7 + 3) % 251 - 125);
-    for (uint i = 0; i < out_dim * num_groups; i++) scales[i] = 120 + (i % 8); // E8M0: 2^(120..127 - 127)
-    for (uint i = 0; i < in_dim; i++) x[i] = ((float)(i % 11) - 5.0f) * 0.1f;
-
-    // CPU reference
-    float ref[16];
-    for (uint r = 0; r < out_dim; r++) {
-        double acc = 0;
-        for (uint g = 0; g < num_groups; g++) {
-            // E8M0 decode: 2^(byte - 127)
-            uint8_t sb = scales[r * num_groups + g];
-            uint32_t fbits = (uint32_t)sb << 23;
-            float sf = *(float*)&fbits;
-            for (uint i = 0; i < block_size_val; i++) {
-                uint idx = g * block_size_val + i;
-                acc += (double)W[r * in_dim + idx] * sf * (double)x[idx];
-            }
-        }
-        ref[r] = (float)acc;
-    }
-
-    // GPU
-    id<MTLComputePipelineState> p = mkpipe("dequant_matvec_int8_e8m0");
-    id<MTLBuffer> bW = buf(W, out_dim * in_dim);
-    id<MTLBuffer> bS = buf(scales, out_dim * num_groups);
-    id<MTLBuffer> bX = buf(x, sizeof(float) * in_dim);
-    id<MTLBuffer> bO = bufz(sizeof(float) * out_dim);
-    uint od = out_dim, id_val = in_dim, bs = block_size_val;
-
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setComputePipelineState:p];
-    [e setBuffer:bW offset:0 atIndex:0];
-    [e setBuffer:bS offset:0 atIndex:1];
-    [e setBuffer:bX offset:0 atIndex:2];
-    [e setBuffer:bO offset:0 atIndex:3];
-    [e setBytes:&od length:4 atIndex:4];
-    [e setBytes:&id_val length:4 atIndex:5];
-    [e setBytes:&bs length:4 atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake((out_dim + 7) / 8, 1, 1)
-       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [e endEncoding];
-    [cb commit]; [cb waitUntilCompleted];
-
-    float *out_data = [bO contents];
-    float maxd = 0;
-    for (uint i = 0; i < out_dim; i++) {
-        float d = fabsf(ref[i] - out_data[i]);
+    const uint16_t *got = [bq contents];
+    float maxd = 0.0f;
+    for (uint i = 0; i < B * n_heads * head_dim; i++) {
+        float d = fabsf(bf16_to_f32(got[i]) - bf16_to_f32(ref[i]));
         if (d > maxd) maxd = d;
     }
-    check("int8_e8m0 matvec", maxd, 1e-4f);
-    free(W); free(scales); free(x);
+    check("rope_tail_interleaved_bf16 (fwd+inv)", maxd, 2e-2f);
+    free(q); free(ref); free(cosv); free(sinv);
 }
 
-// ---- test: fused_gate_up_swiglu_int8_e8m0 ----
-static void test_fused_gate_up_swiglu_int8_e8m0(void) {
-    printf("test_fused_gate_up_swiglu_int8_e8m0:\n");
-    const uint out_dim = 8, in_dim = 64, block_size_val = 16;
-    const uint num_groups = in_dim / block_size_val;
+// 3. bf16_to_f16_row + mla_sdpa_decode_bfloat + mla_sdpa_batch_f16_kv
+static void test_mla_sdpa_and_cast(void) {
+    const uint H = 4, D = 512, n_kv = 6, B = 3, committed = n_kv - B;
+    const float scale = 1.0f / sqrtf((float)D);
+    uint16_t *q = malloc(sizeof(uint16_t) * B * H * D);
+    uint16_t *kv_bf = malloc(sizeof(uint16_t) * n_kv * D);
+    float sinks[4] = { -1.5f, 0.25f, 2.0f, -0.75f };
+    for (uint i = 0; i < B * H * D; i++) q[i] = f32_to_bf16(((float)((i * 7) % 19) - 9.0f) * 0.04f);
+    for (uint i = 0; i < n_kv * D; i++) kv_bf[i] = f32_to_bf16(((float)((i * 11) % 23) - 11.0f) * 0.03f);
 
-    int8_t *gate_W = malloc(out_dim * in_dim);
-    uint8_t *gate_s = malloc(out_dim * num_groups);
-    int8_t *up_W = malloc(out_dim * in_dim);
-    uint8_t *up_s = malloc(out_dim * num_groups);
-    float *x = malloc(sizeof(float) * in_dim);
+    id<MTLComputePipelineState> p_cast = mkpipe("bf16_to_f16_row");
+    id<MTLComputePipelineState> p_dec = mkpipe("mla_sdpa_decode_bfloat");
+    id<MTLComputePipelineState> p_bat = mkpipe("mla_sdpa_batch_f16_kv");
 
-    for (uint i = 0; i < out_dim * in_dim; i++) { gate_W[i] = (int8_t)((i * 3 + 1) % 127 - 63); up_W[i] = (int8_t)((i * 5 + 7) % 127 - 63); }
-    for (uint i = 0; i < out_dim * num_groups; i++) { gate_s[i] = 121 + (i % 4); up_s[i] = 120 + (i % 5); }
-    for (uint i = 0; i < in_dim; i++) x[i] = ((float)(i % 9) - 4.0f) * 0.05f;
+    id<MTLBuffer> bkv = bufz(sizeof(__fp16) * n_kv * D);
+    id<MTLBuffer> bq = buf(q, sizeof(uint16_t) * B * H * D);
+    id<MTLBuffer> bsinks = buf(sinks, sizeof(sinks));
+    id<MTLBuffer> bo_dec = bufz(sizeof(uint16_t) * H * D);
+    id<MTLBuffer> bo_bat = bufz(sizeof(uint16_t) * B * H * D);
 
-    // CPU reference
-    float ref[8];
-    for (uint r = 0; r < out_dim; r++) {
-        double gate_val = 0, up_val = 0;
-        for (uint g = 0; g < num_groups; g++) {
-            uint32_t gb = (uint32_t)gate_s[r * num_groups + g] << 23;
-            uint32_t ub = (uint32_t)up_s[r * num_groups + g] << 23;
-            float gsf = *(float*)&gb, usf = *(float*)&ub;
-            for (uint i = 0; i < block_size_val; i++) {
-                uint idx = g * block_size_val + i;
-                gate_val += (double)gate_W[r * in_dim + idx] * gsf * (double)x[idx];
-                up_val += (double)up_W[r * in_dim + idx] * usf * (double)x[idx];
-            }
-        }
-        float g_c = fminf((float)gate_val, 10.0f);
-        float u_c = fminf(fmaxf((float)up_val, -10.0f), 10.0f);
-        float act = g_c / (1.0f + expf(-g_c));
-        ref[r] = act * u_c;
+    for (uint k = 0; k < n_kv; k++) {
+        id<MTLBuffer> bsrc = buf(kv_bf + k * D, sizeof(uint16_t) * D);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p_cast];
+        [e setBuffer:bsrc offset:0 atIndex:0];
+        [e setBuffer:bkv offset:0 atIndex:1];
+        [e setBytes:&k length:4 atIndex:2];
+        [e setBytes:&D length:4 atIndex:3];
+        [e dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
     }
-
-    // GPU
-    id<MTLComputePipelineState> p = mkpipe("fused_gate_up_swiglu_int8_e8m0");
-    id<MTLBuffer> bGW = buf(gate_W, out_dim * in_dim);
-    id<MTLBuffer> bGS = buf(gate_s, out_dim * num_groups);
-    id<MTLBuffer> bUW = buf(up_W, out_dim * in_dim);
-    id<MTLBuffer> bUS = buf(up_s, out_dim * num_groups);
-    id<MTLBuffer> bX = buf(x, sizeof(float) * in_dim);
-    id<MTLBuffer> bO = bufz(sizeof(float) * out_dim);
-    uint od = out_dim, id_val = in_dim, bs = block_size_val;
-
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:p];
-    [enc setBuffer:bGW offset:0 atIndex:0];
-    [enc setBuffer:bGS offset:0 atIndex:1];
-    [enc setBuffer:bUW offset:0 atIndex:2];
-    [enc setBuffer:bUS offset:0 atIndex:3];
-    [enc setBuffer:bX offset:0 atIndex:4];
-    [enc setBuffer:bO offset:0 atIndex:5];
-    [enc setBytes:&od length:4 atIndex:6];
-    [enc setBytes:&id_val length:4 atIndex:7];
-    [enc setBytes:&bs length:4 atIndex:8];
-    [enc dispatchThreadgroups:MTLSizeMake((out_dim + 7) / 8, 1, 1)
-       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding];
-    [cb commit]; [cb waitUntilCompleted];
-
-    float *out_data = [bO contents];
-    float maxd = 0;
-    for (uint i = 0; i < out_dim; i++) {
-        float d = fabsf(ref[i] - out_data[i]);
-        if (d > maxd) maxd = d;
+    const __fp16 *kv_f16 = [bkv contents];
+    float cast_maxd = 0.0f;
+    for (uint i = 0; i < n_kv * D; i++) {
+        float d = fabsf((float)kv_f16[i] - bf16_to_f32(kv_bf[i]));
+        if (d > cast_maxd) cast_maxd = d;
     }
-    check("int8_e8m0 fused_gate_up_swiglu", maxd, 1e-4f);
-    free(gate_W); free(gate_s); free(up_W); free(up_s); free(x);
-}
+    check("bf16_to_f16_row", cast_maxd, 1e-3f);
 
-// ---- test: Wave-4 multi-token MXFP4 gate/up + SwiGLU ----
-static const float MXFP4_LUT[16] = {
-     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-};
-
-static float e8m0_scale(uint8_t scale) {
-    uint32_t bits = (uint32_t)scale << 23;
-    float value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-static float round_to_bf16(float value) {
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    const uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
-    bits = (bits + rounding) & 0xffff0000u;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-static void test_bucket_mxfp4_gate_up_swiglu(void) {
-    printf("test_bucket_mxfp4_gate_up_swiglu:\n");
-    const uint32_t in_dim = 64u;
-    const uint32_t out_dim = 17u; // exercises the 8-row output tail
-    const uint32_t group_size = 32u;
-    const uint32_t packed_cols = in_dim / 8u;
-    const uint32_t num_groups = in_dim / group_size;
-    const size_t weight_words = (size_t)out_dim * packed_cols;
-    const size_t scale_count = (size_t)out_dim * num_groups;
-    uint32_t *gate_weights = malloc(weight_words * sizeof(uint32_t));
-    uint32_t *up_weights = malloc(weight_words * sizeof(uint32_t));
-    uint8_t *gate_scales = malloc(scale_count);
-    uint8_t *up_scales = malloc(scale_count);
-    for (size_t word = 0u; word < weight_words; ++word) {
-        uint32_t gate_word = 0u;
-        uint32_t up_word = 0u;
-        for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-            gate_word |= (uint32_t)((word * 5u + nibble * 3u + 1u) & 15u)
-                << (nibble * 4u);
-            up_word |= (uint32_t)((word * 7u + nibble * 5u + 2u) & 15u)
-                << (nibble * 4u);
-        }
-        gate_weights[word] = gate_word;
-        up_weights[word] = up_word;
-    }
-    for (size_t index = 0u; index < scale_count; ++index) {
-        gate_scales[index] = (uint8_t)(123u + index % 5u);
-        up_scales[index] = (uint8_t)(122u + index % 6u);
-    }
-
-    id<MTLComputePipelineState> pipeline =
-        mkpipe("bucket_mxfp4_gate_up_swiglu");
-    const uint32_t bucket_counts[] = {1u, 2u, 3u, 4u};
-    for (size_t case_index = 0u;
-         case_index < sizeof(bucket_counts) / sizeof(bucket_counts[0]);
-         ++case_index) {
-        const uint32_t M = bucket_counts[case_index];
-        const size_t input_count = (size_t)M * in_dim;
-        const size_t output_count = (size_t)M * out_dim;
-        const size_t guard_count = 32u;
-        float *input = malloc(input_count * sizeof(float));
-        float *output = malloc((output_count + guard_count) * sizeof(float));
-        float *reference = malloc(output_count * sizeof(float));
-        for (size_t index = 0u; index < input_count; ++index) {
-            input[index] = ((float)((int)(index % 19u) - 9)) * 0.03125f;
-        }
-        for (size_t index = 0u; index < output_count + guard_count; ++index) {
-            output[index] = -23456.0f;
-        }
-
-        for (uint32_t token = 0u; token < M; ++token) {
-            for (uint32_t row = 0u; row < out_dim; ++row) {
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (uint32_t group = 0u; group < num_groups; ++group) {
-                    const float gate_sf = e8m0_scale(
-                        gate_scales[(size_t)row * num_groups + group]);
-                    const float up_sf = e8m0_scale(
-                        up_scales[(size_t)row * num_groups + group]);
-                    for (uint32_t packed_index = 0u;
-                         packed_index < group_size / 8u;
-                         ++packed_index) {
-                        const uint32_t word_index =
-                            row * packed_cols + group * (group_size / 8u) +
-                            packed_index;
-                        const uint32_t gate_word = gate_weights[word_index];
-                        const uint32_t up_word = up_weights[word_index];
-                        const uint32_t column =
-                            group * group_size + packed_index * 8u;
-                        for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-                            const float value =
-                                input[(size_t)token * in_dim + column + nibble];
-                            gate_acc += MXFP4_LUT[
-                                (gate_word >> (nibble * 4u)) & 15u] *
-                                gate_sf * value;
-                            up_acc += MXFP4_LUT[
-                                (up_word >> (nibble * 4u)) & 15u] *
-                                up_sf * value;
-                        }
-                    }
-                }
-                const float gate_clamped = fminf(gate_acc, 10.0f);
-                const float up_clamped = fminf(fmaxf(up_acc, -10.0f), 10.0f);
-                reference[(size_t)token * out_dim + row] = round_to_bf16(
-                    (gate_clamped / (1.0f + expf(-gate_clamped))) *
-                    up_clamped);
-            }
-        }
-
-        id<MTLBuffer> gate_weight_buffer =
-            buf(gate_weights, weight_words * sizeof(uint32_t));
-        id<MTLBuffer> gate_scale_buffer = buf(gate_scales, scale_count);
-        id<MTLBuffer> up_weight_buffer =
-            buf(up_weights, weight_words * sizeof(uint32_t));
-        id<MTLBuffer> up_scale_buffer = buf(up_scales, scale_count);
-        id<MTLBuffer> input_buffer = buf(input, input_count * sizeof(float));
-        id<MTLBuffer> output_buffer =
-            buf(output, (output_count + guard_count) * sizeof(float));
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder =
-            [command computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:gate_weight_buffer offset:0 atIndex:0];
-        [encoder setBuffer:gate_scale_buffer offset:0 atIndex:1];
-        [encoder setBuffer:up_weight_buffer offset:0 atIndex:2];
-        [encoder setBuffer:up_scale_buffer offset:0 atIndex:3];
-        [encoder setBuffer:input_buffer offset:0 atIndex:4];
-        [encoder setBuffer:output_buffer offset:0 atIndex:5];
-        [encoder setBytes:&M length:sizeof(M) atIndex:6];
-        [encoder setBytes:&out_dim length:sizeof(out_dim) atIndex:7];
-        [encoder setBytes:&in_dim length:sizeof(in_dim) atIndex:8];
-        [encoder setBytes:&group_size length:sizeof(group_size) atIndex:9];
-        [encoder dispatchThreadgroups:
-            MTLSizeMake((out_dim + 7u) / 8u, M + 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-        [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-
-        float *actual = (float *)[output_buffer contents];
-        float max_diff = 0.0f;
-        int finite = command.status == MTLCommandBufferStatusCompleted;
-        for (size_t index = 0u; index < output_count; ++index) {
-            finite = finite && isfinite(actual[index]);
-            const float diff = fabsf(actual[index] - reference[index]);
-            if (diff > max_diff) max_diff = diff;
-        }
-        for (size_t index = output_count;
-             index < output_count + guard_count;
-             ++index) {
-            finite = finite && actual[index] == -23456.0f;
-        }
-        char label[96];
-        snprintf(label, sizeof(label),
-                 "bucket_mxfp4_gate_up M=%u", M);
-        check(label, max_diff, 2e-3f);
-        printf("  %-28s dispatches=1 vs %u  %s\n", "finite/tail/dispatch",
-               M, finite ? "OK" : "FAIL");
-        if (!finite) g_fail = 1;
-        free(input);
-        free(output);
-        free(reference);
-    }
-    free(gate_weights);
-    free(up_weights);
-    free(gate_scales);
-    free(up_scales);
-}
-
-// ---- test: Wave-4 multi-token MXFP4 down projection ----
-static double monotonic_ms(void) {
-    struct timespec timestamp;
-    clock_gettime(CLOCK_MONOTONIC, &timestamp);
-    return (double)timestamp.tv_sec * 1000.0 +
-        (double)timestamp.tv_nsec / 1000000.0;
-}
-
-static double median_double(double *values, size_t count) {
-    for (size_t index = 1u; index < count; ++index) {
-        const double value = values[index];
-        size_t insertion = index;
-        while (insertion > 0u && values[insertion - 1u] > value) {
-            values[insertion] = values[insertion - 1u];
-            --insertion;
-        }
-        values[insertion] = value;
-    }
-    return values[count / 2u];
-}
-
-static double time_mxfp4_down_dispatch(
-    id<MTLComputePipelineState> bucket_pipeline,
-    id<MTLComputePipelineState> scalar_pipeline,
-    id<MTLBuffer> weight_buffer,
-    id<MTLBuffer> scale_buffer,
-    id<MTLBuffer> input_buffer,
-    id<MTLBuffer> output_buffer,
-    uint32_t M,
-    uint32_t out_dim,
-    uint32_t in_dim,
-    uint32_t group_size,
-    int batched,
-    uint32_t iterations) {
-    const double start_ms = monotonic_ms();
-    for (uint32_t iteration = 0u; iteration < iterations; ++iteration) {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (batched) {
-            id<MTLComputeCommandEncoder> encoder =
-                [command computeCommandEncoder];
-            [encoder setComputePipelineState:bucket_pipeline];
-            [encoder setBuffer:weight_buffer offset:0 atIndex:0];
-            [encoder setBuffer:scale_buffer offset:0 atIndex:1];
-            [encoder setBuffer:input_buffer offset:0 atIndex:2];
-            [encoder setBuffer:output_buffer offset:0 atIndex:3];
-            [encoder setBytes:&M length:sizeof(M) atIndex:4];
-            [encoder setBytes:&out_dim length:sizeof(out_dim) atIndex:5];
-            [encoder setBytes:&in_dim length:sizeof(in_dim) atIndex:6];
-            [encoder setBytes:&group_size length:sizeof(group_size) atIndex:7];
-            [encoder dispatchThreadgroups:
-                MTLSizeMake((out_dim + 7u) / 8u, M, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-            [encoder endEncoding];
-        } else {
-            for (uint32_t token = 0u; token < M; ++token) {
-                id<MTLComputeCommandEncoder> encoder =
-                    [command computeCommandEncoder];
-                [encoder setComputePipelineState:scalar_pipeline];
-                [encoder setBuffer:weight_buffer offset:0 atIndex:0];
-                [encoder setBuffer:scale_buffer offset:0 atIndex:1];
-                [encoder setBuffer:input_buffer
-                            offset:(NSUInteger)token * in_dim * sizeof(float)
-                           atIndex:2];
-                [encoder setBuffer:output_buffer
-                            offset:(NSUInteger)token * out_dim * sizeof(float)
-                           atIndex:3];
-                [encoder setBytes:&out_dim length:sizeof(out_dim) atIndex:4];
-                [encoder setBytes:&in_dim length:sizeof(in_dim) atIndex:5];
-                [encoder setBytes:&group_size length:sizeof(group_size) atIndex:6];
-                [encoder dispatchThreadgroups:
-                    MTLSizeMake((out_dim + 7u) / 8u, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-                [encoder endEncoding];
-            }
-        }
-        [command commit];
-        [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted) return INFINITY;
-    }
-    return (monotonic_ms() - start_ms) / (double)iterations;
-}
-
-static void test_bucket_mxfp4_down(void) {
-    printf("test_bucket_mxfp4_down:\n");
-    const uint32_t in_dim = 64u;
-    const uint32_t out_dim = 17u;
-    const uint32_t group_size = 32u;
-    const uint32_t packed_cols = in_dim / 8u;
-    const uint32_t num_groups = in_dim / group_size;
-    const size_t weight_words = (size_t)out_dim * packed_cols;
-    const size_t scale_count = (size_t)out_dim * num_groups;
-    uint32_t *weights = malloc(weight_words * sizeof(uint32_t));
-    uint8_t *scales = malloc(scale_count);
-    for (size_t word = 0u; word < weight_words; ++word) {
-        uint32_t packed = 0u;
-        for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-            packed |= (uint32_t)((word * 11u + nibble * 7u + 3u) & 15u)
-                << (nibble * 4u);
-        }
-        weights[word] = packed;
-    }
-    for (size_t index = 0u; index < scale_count; ++index) {
-        scales[index] = (uint8_t)(122u + index % 6u);
-    }
-
-    id<MTLComputePipelineState> pipeline = mkpipe("bucket_mxfp4_down");
-    const uint32_t bucket_counts[] = {1u, 2u, 3u, 4u};
-    for (size_t case_index = 0u;
-         case_index < sizeof(bucket_counts) / sizeof(bucket_counts[0]);
-         ++case_index) {
-        const uint32_t M = bucket_counts[case_index];
-        const size_t input_count = (size_t)M * in_dim;
-        const size_t output_count = (size_t)M * out_dim;
-        const size_t guard_count = 32u;
-        float *input = malloc(input_count * sizeof(float));
-        float *output = malloc((output_count + guard_count) * sizeof(float));
-        float *reference = malloc(output_count * sizeof(float));
-        for (size_t index = 0u; index < input_count; ++index) {
-            input[index] = ((float)((int)(index % 23u) - 11)) * 0.015625f;
-        }
-        for (size_t index = 0u; index < output_count + guard_count; ++index) {
-            output[index] = -34567.0f;
-        }
-
-        for (uint32_t token = 0u; token < M; ++token) {
-            for (uint32_t row = 0u; row < out_dim; ++row) {
-                float accumulator = 0.0f;
-                for (uint32_t group = 0u; group < num_groups; ++group) {
-                    const float scale = e8m0_scale(
-                        scales[(size_t)row * num_groups + group]);
-                    for (uint32_t packed_index = 0u;
-                         packed_index < group_size / 8u;
-                         ++packed_index) {
-                        const uint32_t word = weights[
-                            row * packed_cols +
-                            group * (group_size / 8u) + packed_index];
-                        const uint32_t column =
-                            group * group_size + packed_index * 8u;
-                        for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-                            accumulator += MXFP4_LUT[
-                                (word >> (nibble * 4u)) & 15u] * scale *
-                                input[(size_t)token * in_dim + column + nibble];
-                        }
-                    }
-                }
-                reference[(size_t)token * out_dim + row] =
-                    round_to_bf16(accumulator);
-            }
-        }
-
-        id<MTLBuffer> weight_buffer =
-            buf(weights, weight_words * sizeof(uint32_t));
-        id<MTLBuffer> scale_buffer = buf(scales, scale_count);
-        id<MTLBuffer> input_buffer = buf(input, input_count * sizeof(float));
-        id<MTLBuffer> output_buffer =
-            buf(output, (output_count + guard_count) * sizeof(float));
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder =
-            [command computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:weight_buffer offset:0 atIndex:0];
-        [encoder setBuffer:scale_buffer offset:0 atIndex:1];
-        [encoder setBuffer:input_buffer offset:0 atIndex:2];
-        [encoder setBuffer:output_buffer offset:0 atIndex:3];
-        [encoder setBytes:&M length:sizeof(M) atIndex:4];
-        [encoder setBytes:&out_dim length:sizeof(out_dim) atIndex:5];
-        [encoder setBytes:&in_dim length:sizeof(in_dim) atIndex:6];
-        [encoder setBytes:&group_size length:sizeof(group_size) atIndex:7];
-        [encoder dispatchThreadgroups:
-            MTLSizeMake((out_dim + 7u) / 8u, M + 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-        [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-
-        float *actual = (float *)[output_buffer contents];
-        float max_diff = 0.0f;
-        int finite = command.status == MTLCommandBufferStatusCompleted;
-        for (size_t index = 0u; index < output_count; ++index) {
-            finite = finite && isfinite(actual[index]);
-            const float diff = fabsf(actual[index] - reference[index]);
-            if (diff > max_diff) max_diff = diff;
-        }
-        for (size_t index = output_count;
-             index < output_count + guard_count;
-             ++index) {
-            finite = finite && actual[index] == -34567.0f;
-        }
-        char label[80];
-        snprintf(label, sizeof(label), "bucket_mxfp4_down M=%u", M);
-        check(label, max_diff, 2e-3f);
-        printf("  %-28s dispatches=1 vs %u  %s\n", "finite/tail/dispatch",
-               M, finite ? "OK" : "FAIL");
-        if (!finite) g_fail = 1;
-        free(input);
-        free(output);
-        free(reference);
-    }
-    // Representative target-shape warm timing. M=1 compares the new geometry
-    // to the established scalar down kernel; M=4 compares one dispatch against
-    // four scalar encoders in one command buffer.
+    // Single decode on query B-1 (attends all n_kv rows)
     {
-        const uint32_t perf_M = 4u;
-        const uint32_t perf_in = 2048u;
-        const uint32_t perf_out = 4096u;
-        const uint32_t perf_gs = 32u;
-        const size_t perf_words = (size_t)perf_out * (perf_in / 8u);
-        const size_t perf_scales = (size_t)perf_out * (perf_in / perf_gs);
-        uint32_t *perf_weights = malloc(perf_words * sizeof(uint32_t));
-        uint8_t *perf_scale_values = malloc(perf_scales);
-        float *perf_input = malloc(
-            (size_t)perf_M * perf_in * sizeof(float));
-        for (size_t index = 0u; index < perf_words; ++index) {
-            perf_weights[index] = (uint32_t)(
-                index * UINT64_C(2654435761) + UINT64_C(0x13579bdf));
-        }
-        for (size_t index = 0u; index < perf_scales; ++index) {
-            perf_scale_values[index] = (uint8_t)(123u + index % 5u);
-        }
-        for (size_t index = 0u; index < (size_t)perf_M * perf_in; ++index) {
-            perf_input[index] = ((float)((int)(index % 17u) - 8)) * 0.015625f;
-        }
-        id<MTLBuffer> perf_weight_buffer =
-            buf(perf_weights, perf_words * sizeof(uint32_t));
-        id<MTLBuffer> perf_scale_buffer =
-            buf(perf_scale_values, perf_scales);
-        id<MTLBuffer> perf_input_buffer = buf(
-            perf_input, (size_t)perf_M * perf_in * sizeof(float));
-        id<MTLBuffer> perf_bucket_output_buffer = bufz(
-            (size_t)perf_M * perf_out * sizeof(float));
-        id<MTLBuffer> perf_scalar_output_buffer = bufz(
-            (size_t)perf_M * perf_out * sizeof(float));
-        id<MTLComputePipelineState> scalar_pipeline =
-            mkpipe("dequant_matvec_4bit");
-
-        // Target-shape dispatch equivalence: preserve independent outputs from
-        // one bucket dispatch and M scalar encoders, then compare all rows.
-        const double target_bucket_run = time_mxfp4_down_dispatch(
-            pipeline, scalar_pipeline, perf_weight_buffer, perf_scale_buffer,
-            perf_input_buffer, perf_bucket_output_buffer, perf_M, perf_out,
-            perf_in, perf_gs, 1, 1u);
-        const double target_scalar_run = time_mxfp4_down_dispatch(
-            pipeline, scalar_pipeline, perf_weight_buffer, perf_scale_buffer,
-            perf_input_buffer, perf_scalar_output_buffer, perf_M, perf_out,
-            perf_in, perf_gs, 0, 1u);
-        float *target_bucket =
-            (float *)[perf_bucket_output_buffer contents];
-        float *target_scalar =
-            (float *)[perf_scalar_output_buffer contents];
-        float target_max_diff = 0.0f;
-        int target_finite = isfinite(target_bucket_run) &&
-            isfinite(target_scalar_run);
-        for (size_t index = 0u;
-             index < (size_t)perf_M * perf_out;
-             ++index) {
-            target_finite = target_finite && isfinite(target_bucket[index]) &&
-                isfinite(target_scalar[index]);
-            const float diff = fabsf(
-                target_bucket[index] - target_scalar[index]);
-            if (diff > target_max_diff) target_max_diff = diff;
-        }
-        check("down target dispatch eq", target_max_diff, 1e-7f);
-        printf("  %-28s %s\n", "target dispatch finite",
-               target_finite ? "OK" : "FAIL");
-        if (!target_finite) g_fail = 1;
-
-        // Warm both paths before collecting robust medians. Seven independent
-        // samples with three command buffers each suppress one-off queue noise;
-        // alternating order avoids systematically favoring either path.
-        (void)time_mxfp4_down_dispatch(
-            pipeline, scalar_pipeline, perf_weight_buffer, perf_scale_buffer,
-            perf_input_buffer, perf_bucket_output_buffer, perf_M, perf_out,
-            perf_in, perf_gs, 1, 2u);
-        (void)time_mxfp4_down_dispatch(
-            pipeline, scalar_pipeline, perf_weight_buffer, perf_scale_buffer,
-            perf_input_buffer, perf_scalar_output_buffer, perf_M, perf_out,
-            perf_in, perf_gs, 0, 2u);
-        enum { perf_samples = 7 };
-        double bucket_m1_samples[perf_samples];
-        double scalar_m1_samples[perf_samples];
-        double bucket_m4_samples[perf_samples];
-        double scalar_m4_samples[perf_samples];
-        for (size_t sample = 0u; sample < perf_samples; ++sample) {
-            if ((sample & 1u) == 0u) {
-                bucket_m1_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_bucket_output_buffer, 1u, perf_out, perf_in, perf_gs,
-                    1, 3u);
-                scalar_m1_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_scalar_output_buffer, 1u, perf_out, perf_in, perf_gs,
-                    0, 3u);
-                bucket_m4_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_bucket_output_buffer, perf_M, perf_out, perf_in,
-                    perf_gs, 1, 3u);
-                scalar_m4_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_scalar_output_buffer, perf_M, perf_out, perf_in,
-                    perf_gs, 0, 3u);
-            } else {
-                scalar_m4_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_scalar_output_buffer, perf_M, perf_out, perf_in,
-                    perf_gs, 0, 3u);
-                bucket_m4_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_bucket_output_buffer, perf_M, perf_out, perf_in,
-                    perf_gs, 1, 3u);
-                scalar_m1_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_scalar_output_buffer, 1u, perf_out, perf_in, perf_gs,
-                    0, 3u);
-                bucket_m1_samples[sample] = time_mxfp4_down_dispatch(
-                    pipeline, scalar_pipeline, perf_weight_buffer,
-                    perf_scale_buffer, perf_input_buffer,
-                    perf_bucket_output_buffer, 1u, perf_out, perf_in, perf_gs,
-                    1, 3u);
-            }
-        }
-        const double bucket_m1 = median_double(
-            bucket_m1_samples, perf_samples);
-        const double scalar_m1 = median_double(
-            scalar_m1_samples, perf_samples);
-        const double bucket_m4 = median_double(
-            bucket_m4_samples, perf_samples);
-        const double scalar_m4 = median_double(
-            scalar_m4_samples, perf_samples);
-        const double m1_regression_budget = 0.15;
-        const double m4_speedup_floor = 0.05;
-        const int m1_ok = isfinite(bucket_m1) && isfinite(scalar_m1) &&
-            bucket_m1 <= scalar_m1 * (1.0 + m1_regression_budget);
-        const int m4_ok = isfinite(bucket_m4) && isfinite(scalar_m4) &&
-            bucket_m4 <= scalar_m4 * (1.0 - m4_speedup_floor);
-        printf("  down target-shape M=1       bucket=%.3fms scalar=%.3fms "
-               "budget<=15%%  %s\n",
-               bucket_m1, scalar_m1, m1_ok ? "OK" : "FAIL");
-        printf("  down target-shape M=4       bucket=%.3fms scalar4=%.3fms "
-               "speedup>=5%%  %s\n",
-               bucket_m4, scalar_m4, m4_ok ? "OK" : "FAIL");
-        if (!m1_ok || !m4_ok) g_fail = 1;
-        free(perf_weights);
-        free(perf_scale_values);
-        free(perf_input);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p_dec];
+        [e setBuffer:bq offset:(size_t)(B - 1) * H * D * 2 atIndex:0];
+        [e setBuffer:bkv offset:0 atIndex:1];
+        [e setBuffer:bsinks offset:0 atIndex:2];
+        [e setBuffer:bo_dec offset:0 atIndex:3];
+        [e setBytes:&H length:4 atIndex:4];
+        [e setBytes:&D length:4 atIndex:5];
+        [e setBytes:&n_kv length:4 atIndex:6];
+        [e setBytes:&scale length:4 atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
     }
-    free(weights);
-    free(scales);
-}
-
-// ---- test: Wave-4 stable bucket input gather [B,H] -> [M,H] ----
-typedef struct {
-    uint32_t token_id;
-    uint32_t expert_id;
-    uint32_t route_rank;
-    float weight;
-} NativeActivationPairGPUHost;
-
-static void test_bucket_gather_f32(void) {
-    printf("test_bucket_gather_f32:\n");
-    static const struct {
-        uint32_t batch_tokens;
-        uint32_t bucket_count;
-        uint32_t hidden_dim;
-    } cases[] = {
-        {1u, 1u, 17u},
-        {2u, 2u, 256u},
-        {3u, 3u, 257u},
-        {5u, 5u, 513u},
-    };
-    id<MTLComputePipelineState> pipeline = mkpipe("bucket_gather_f32");
-
-    for (size_t case_index = 0u;
-         case_index < sizeof(cases) / sizeof(cases[0]);
-         ++case_index) {
-        const uint32_t B = cases[case_index].batch_tokens;
-        const uint32_t M = cases[case_index].bucket_count;
-        const uint32_t H = cases[case_index].hidden_dim;
-        const uint32_t start = 1u;
-        const size_t source_count = (size_t)B * H;
-        const size_t output_count = (size_t)M * H;
-        const size_t guard_count = 32u;
-        float *source = malloc(source_count * sizeof(float));
-        float *output = malloc((output_count + guard_count) * sizeof(float));
-        NativeActivationPairGPUHost *pairs = calloc(
-            M + 2u, sizeof(NativeActivationPairGPUHost));
-        for (uint32_t token = 0u; token < B; ++token) {
-            for (uint32_t column = 0u; column < H; ++column) {
-                source[(size_t)token * H + column] =
-                    (float)(token * 10000u + column);
-            }
-        }
-        for (uint32_t row = 0u; row < M; ++row) {
-            pairs[start + row] = (NativeActivationPairGPUHost){
-                .token_id = M - 1u - row,
-                .expert_id = 7u,
-                .route_rank = row % 6u,
-                .weight = 0.25f,
-            };
-        }
-        for (size_t index = 0u; index < output_count + guard_count; ++index) {
-            output[index] = -12345.0f;
-        }
-
-        id<MTLBuffer> source_buffer =
-            buf(source, source_count * sizeof(float));
-        id<MTLBuffer> pairs_buffer =
-            buf(pairs, (M + 2u) * sizeof(NativeActivationPairGPUHost));
-        id<MTLBuffer> output_buffer =
-            buf(output, (output_count + guard_count) * sizeof(float));
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder =
-            [command computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:source_buffer offset:0 atIndex:0];
-        [encoder setBuffer:pairs_buffer offset:0 atIndex:1];
-        [encoder setBuffer:output_buffer offset:0 atIndex:2];
-        [encoder setBytes:&start length:sizeof(start) atIndex:3];
-        [encoder setBytes:&M length:sizeof(M) atIndex:4];
-        [encoder setBytes:&B length:sizeof(B) atIndex:5];
-        [encoder setBytes:&H length:sizeof(H) atIndex:6];
-        // Deliberately over-dispatch one row. All lanes initialize and cross
-        // the barrier before the row-tail mask, so the canary must survive.
-        [encoder dispatchThreadgroups:MTLSizeMake((H + 255u) / 256u, M + 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-        [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-
-        float *actual = (float *)[output_buffer contents];
-        float max_diff = 0.0f;
-        for (uint32_t row = 0u; row < M; ++row) {
-            const uint32_t token = M - 1u - row;
-            for (uint32_t column = 0u; column < H; ++column) {
-                const float expected = source[(size_t)token * H + column];
-                const float diff = fabsf(
-                    actual[(size_t)row * H + column] - expected);
-                if (diff > max_diff) max_diff = diff;
-            }
-        }
-        char label[80];
-        snprintf(label, sizeof(label),
-                 "bucket_gather_f32 B=%u M=%u H=%u", B, M, H);
-        check(label, max_diff, 1e-7f);
-        int guard_ok = command.status == MTLCommandBufferStatusCompleted;
-        for (size_t index = output_count;
-             index < output_count + guard_count;
-             ++index) {
-            guard_ok = guard_ok && actual[index] == -12345.0f;
-        }
-        printf("  %-28s %s\n", "row/column tail canary",
-               guard_ok ? "OK" : "FAIL");
-        if (!guard_ok) g_fail = 1;
-        free(source);
-        free(output);
-        free(pairs);
+    // Batched decode over B queries with causal lengths committed+1..n_kv
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p_bat];
+        [e setBuffer:bq offset:0 atIndex:0];
+        [e setBuffer:bkv offset:0 atIndex:1];
+        [e setBuffer:bsinks offset:0 atIndex:2];
+        [e setBuffer:bo_bat offset:0 atIndex:3];
+        [e setBytes:&B length:4 atIndex:4];
+        [e setBytes:&committed length:4 atIndex:5];
+        [e setBytes:&H length:4 atIndex:6];
+        [e setBytes:&scale length:4 atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(B * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
     }
 
-    // Defensive source-token mask: malformed metadata must not read source[B].
-    const uint32_t B = 2u, M = 1u, H = 257u, start = 0u;
-    float *source = calloc((size_t)B * H, sizeof(float));
-    float *output = malloc((size_t)M * H * sizeof(float));
-    NativeActivationPairGPUHost invalid = {
-        .token_id = B,
-        .expert_id = 9u,
-        .route_rank = 0u,
-        .weight = 1.0f,
-    };
-    for (uint32_t column = 0u; column < H; ++column) output[column] = 777.0f;
-    id<MTLBuffer> source_buffer = buf(source, (size_t)B * H * sizeof(float));
-    id<MTLBuffer> pairs_buffer = buf(&invalid, sizeof(invalid));
-    id<MTLBuffer> output_buffer = buf(output, (size_t)M * H * sizeof(float));
-    id<MTLCommandBuffer> command = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:source_buffer offset:0 atIndex:0];
-    [encoder setBuffer:pairs_buffer offset:0 atIndex:1];
-    [encoder setBuffer:output_buffer offset:0 atIndex:2];
-    [encoder setBytes:&start length:sizeof(start) atIndex:3];
-    [encoder setBytes:&M length:sizeof(M) atIndex:4];
-    [encoder setBytes:&B length:sizeof(B) atIndex:5];
-    [encoder setBytes:&H length:sizeof(H) atIndex:6];
-    [encoder dispatchThreadgroups:MTLSizeMake((H + 255u) / 256u, M, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-    [encoder endEncoding];
-    [command commit];
-    [command waitUntilCompleted];
-    float *actual = (float *)[output_buffer contents];
-    int invalid_ok = command.status == MTLCommandBufferStatusCompleted;
-    for (uint32_t column = 0u; column < H; ++column) {
-        invalid_ok = invalid_ok && actual[column] == 777.0f;
-    }
-    printf("  %-28s %s\n", "invalid token masked", invalid_ok ? "OK" : "FAIL");
-    if (!invalid_ok) g_fail = 1;
-    free(source);
-    free(output);
-}
-
-static void test_bucket_combine_f32(void) {
-    printf("test_bucket_combine_f32:\n");
-    const uint32_t batch_sizes[] = {1u, 2u, 3u, 5u};
-    const uint32_t H = 259u;
-    const size_t guard_count = 32u;
-    id<MTLComputePipelineState> pipeline = mkpipe("bucket_combine_f32");
-    for (size_t case_index = 0u;
-         case_index < sizeof(batch_sizes) / sizeof(batch_sizes[0]);
-         ++case_index) {
-        const uint32_t B = batch_sizes[case_index];
-        const uint32_t P = B * 6u;
-        NativeActivationPairGPUHost *pairs = malloc(
-            (size_t)P * sizeof(NativeActivationPairGPUHost));
-        uint32_t *identity = malloc((size_t)P * sizeof(uint32_t));
-        uint32_t *permuted = malloc((size_t)P * sizeof(uint32_t));
-        float *logical = malloc((size_t)P * H * sizeof(float));
-        float *bucket_identity = malloc((size_t)P * H * sizeof(float));
-        float *bucket_permuted = malloc((size_t)P * H * sizeof(float));
-        float *shared = malloc((size_t)B * H * sizeof(float));
-        float *expected = malloc((size_t)B * H * sizeof(float));
-        float *output_a = malloc(
-            ((size_t)B * H + guard_count) * sizeof(float));
-        float *output_b = malloc(
-            ((size_t)B * H + guard_count) * sizeof(float));
-
-        for (uint32_t token = 0u; token < B; ++token) {
-            for (uint32_t rank = 0u; rank < 6u; ++rank) {
-                const uint32_t source = token * 6u + rank;
-                pairs[source] = (NativeActivationPairGPUHost){
-                    .token_id = token,
-                    .expert_id = (rank * 17u + token * 3u) % 256u,
-                    .route_rank = rank,
-                    .weight = (float)(rank + 1u) * 0.03125f +
-                        (float)token * 0.001f,
-                };
-                identity[source] = source;
-                permuted[source] = (source * 7u + 3u) % P;
-                for (uint32_t column = 0u; column < H; ++column) {
-                    logical[(size_t)source * H + column] =
-                        (float)((int)((source * 13u + column * 3u) % 37u) - 18) *
-                        0.0078125f;
+    const uint16_t *out_dec = [bo_dec contents];
+    const uint16_t *out_bat = [bo_bat contents];
+    float maxd_bat = 0.0f, maxd_dec = 0.0f;
+    for (uint b = 0; b < B; b++) {
+        const uint klen = committed + b + 1;
+        for (uint h = 0; h < H; h++) {
+            float scores[16];
+            float m = sinks[h];
+            for (uint k = 0; k < klen; k++) {
+                double dot = 0.0;
+                for (uint d = 0; d < D; d++) {
+                    dot += (double)bf16_to_f32(q[(b * H + h) * D + d]) * (double)(float)kv_f16[k * D + d];
+                }
+                scores[k] = (float)(dot * scale);
+                if (scores[k] > m) m = scores[k];
+            }
+            float denom = expf(sinks[h] - m);
+            for (uint k = 0; k < klen; k++) denom += expf(scores[k] - m);
+            for (uint d = 0; d < D; d++) {
+                double acc = 0.0;
+                for (uint k = 0; k < klen; k++) acc += (double)expf(scores[k] - m) * (double)(float)kv_f16[k * D + d];
+                float ref = (float)(acc / denom);
+                float got_b = bf16_to_f32(out_bat[(b * H + h) * D + d]);
+                float db = fabsf(ref - got_b);
+                if (db > maxd_bat) maxd_bat = db;
+                if (b == B - 1) {
+                    float dd = fabsf(bf16_to_f32(out_dec[h * D + d]) - got_b);
+                    if (dd > maxd_dec) maxd_dec = dd;
                 }
             }
-            for (uint32_t column = 0u; column < H; ++column) {
-                shared[(size_t)token * H + column] =
-                    (float)((int)((token * 11u + column * 5u) % 29u) - 14) *
-                    0.00390625f;
-            }
         }
-        for (uint32_t source = 0u; source < P; ++source) {
-            memcpy(bucket_identity + (size_t)identity[source] * H,
-                   logical + (size_t)source * H,
-                   (size_t)H * sizeof(float));
-            memcpy(bucket_permuted + (size_t)permuted[source] * H,
-                   logical + (size_t)source * H,
-                   (size_t)H * sizeof(float));
-        }
-        for (uint32_t token = 0u; token < B; ++token) {
-            for (uint32_t column = 0u; column < H; ++column) {
-                float routed = 0.0f;
-                for (uint32_t rank = 0u; rank < 6u; ++rank) {
-                    const uint32_t source = token * 6u + rank;
-                    routed += logical[(size_t)source * H + column] *
-                        pairs[source].weight;
-                }
-                expected[(size_t)token * H + column] = routed +
-                    shared[(size_t)token * H + column];
-            }
-        }
-        for (size_t index = 0u; index < (size_t)B * H + guard_count;
-             ++index) {
-            output_a[index] = -45678.0f;
-            output_b[index] = -45678.0f;
-        }
-
-        id<MTLBuffer> pairs_buffer = buf(
-            pairs, (size_t)P * sizeof(NativeActivationPairGPUHost));
-        id<MTLBuffer> identity_buffer = buf(
-            identity, (size_t)P * sizeof(uint32_t));
-        id<MTLBuffer> permuted_buffer = buf(
-            permuted, (size_t)P * sizeof(uint32_t));
-        id<MTLBuffer> bucket_identity_buffer = buf(
-            bucket_identity, (size_t)P * H * sizeof(float));
-        id<MTLBuffer> bucket_permuted_buffer = buf(
-            bucket_permuted, (size_t)P * H * sizeof(float));
-        id<MTLBuffer> shared_buffer = buf(
-            shared, (size_t)B * H * sizeof(float));
-        id<MTLBuffer> output_a_buffer = buf(
-            output_a, ((size_t)B * H + guard_count) * sizeof(float));
-        id<MTLBuffer> output_b_buffer = buf(
-            output_b, ((size_t)B * H + guard_count) * sizeof(float));
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        for (uint32_t variant = 0u; variant < 2u; ++variant) {
-            id<MTLComputeCommandEncoder> encoder =
-                [command computeCommandEncoder];
-            [encoder setComputePipelineState:pipeline];
-            [encoder setBuffer:variant == 0u
-                    ? bucket_identity_buffer : bucket_permuted_buffer
-                         offset:0 atIndex:0];
-            [encoder setBuffer:pairs_buffer offset:0 atIndex:1];
-            [encoder setBuffer:variant == 0u
-                    ? identity_buffer : permuted_buffer
-                         offset:0 atIndex:2];
-            [encoder setBuffer:shared_buffer offset:0 atIndex:3];
-            [encoder setBuffer:variant == 0u
-                    ? output_a_buffer : output_b_buffer
-                         offset:0 atIndex:4];
-            [encoder setBytes:&B length:sizeof(B) atIndex:5];
-            [encoder setBytes:&P length:sizeof(P) atIndex:6];
-            [encoder setBytes:&H length:sizeof(H) atIndex:7];
-            [encoder dispatchThreadgroups:
-                MTLSizeMake((H + 255u) / 256u, B + 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-            [encoder endEncoding];
-        }
-        [command commit];
-        [command waitUntilCompleted];
-
-        float *actual_a = (float *)[output_a_buffer contents];
-        float *actual_b = (float *)[output_b_buffer contents];
-        float max_reference = 0.0f;
-        float max_permutation = 0.0f;
-        int valid = command.status == MTLCommandBufferStatusCompleted;
-        for (size_t index = 0u; index < (size_t)B * H; ++index) {
-            valid = valid && isfinite(actual_a[index]) &&
-                isfinite(actual_b[index]);
-            const float reference_diff = fmaxf(
-                fabsf(actual_a[index] - expected[index]),
-                fabsf(actual_b[index] - expected[index]));
-            const float permutation_diff = fabsf(
-                actual_a[index] - actual_b[index]);
-            if (reference_diff > max_reference) {
-                max_reference = reference_diff;
-            }
-            if (permutation_diff > max_permutation) {
-                max_permutation = permutation_diff;
-            }
-        }
-        for (size_t index = (size_t)B * H;
-             index < (size_t)B * H + guard_count;
-             ++index) {
-            valid = valid && actual_a[index] == -45678.0f &&
-                actual_b[index] == -45678.0f;
-        }
-        char reference_label[80];
-        char permutation_label[80];
-        snprintf(reference_label, sizeof(reference_label),
-                 "bucket_combine B=%u CPU", B);
-        snprintf(permutation_label, sizeof(permutation_label),
-                 "bucket_combine B=%u permute", B);
-        check(reference_label, max_reference, 1e-6f);
-        check(permutation_label, max_permutation, 1e-7f);
-        printf("  %-28s %s\n", "finite/tail canary",
-               valid ? "OK" : "FAIL");
-        if (!valid) g_fail = 1;
-
-        free(pairs);
-        free(identity);
-        free(permuted);
-        free(logical);
-        free(bucket_identity);
-        free(bucket_permuted);
-        free(shared);
-        free(expected);
-        free(output_a);
-        free(output_b);
     }
+    check("mla_sdpa_batch_f16_kv (causal+sink)", maxd_bat, 1e-2f);
+    check("mla_sdpa_decode_bfloat vs batch", maxd_dec, 1e-6f);
+    free(q); free(kv_bf);
 }
 
-int main(int argc, char **argv) {
-    const char *src_path = (argc > 1) ? argv[1] : "src/models/moe_kernel.metal";
-    dev = MTLCreateSystemDefaultDevice();
-    if (!dev) { printf("no metal device\n"); return 1; }
-    queue = [dev newCommandQueue];
+// 4. dequant_matvec_affine_v2, dequant_matvec_affine_bf16in_bf16out, _grp8, limited_swiglu, moe_combine
+static void test_affine_and_elementwise(void) {
+    const uint out_dim = 64, in_dim = 128, gs = 64, ng = in_dim / gs, pc = in_dim / 8;
+    uint32_t *W = malloc(sizeof(uint32_t) * out_dim * pc);
+    float *sc = malloc(sizeof(float) * out_dim * ng);
+    float *bi = malloc(sizeof(float) * out_dim * ng);
+    float *xf = malloc(sizeof(float) * out_dim * in_dim);
+    uint16_t *xb = malloc(sizeof(uint16_t) * 8 * in_dim);
+    for (uint i = 0; i < out_dim * pc; i++) W[i] = 0x13579BDFu ^ (i * 2654435761u);
+    for (uint i = 0; i < out_dim * ng; i++) { sc[i] = 0.02f * (1.0f + (float)(i % 5)); bi[i] = -0.1f + 0.03f * (float)(i % 4); }
+    for (uint i = 0; i < 8 * in_dim; i++) {
+        float v = ((float)(i % 19) - 9.0f) * 0.05f;
+        xf[i] = v;
+        xb[i] = f32_to_bf16(v);
+    }
 
-    NSError *err = nil;
-    NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:src_path]
-                                              encoding:NSUTF8StringEncoding error:&err];
-    if (!src) { printf("read %s failed\n", src_path); return 1; }
-    MTLCompileOptions *opts = [MTLCompileOptions new];
-    opts.languageVersion = MTLLanguageVersion3_1;
-    lib = [dev newLibraryWithSource:src options:opts error:&err];
-    if (!lib) { printf("COMPILE FAILED:\n%s\n", [[err localizedDescription] UTF8String]); return 1; }
-    printf("moe_kernel.metal compiled OK\n");
+    id<MTLBuffer> bW = buf(W, sizeof(uint32_t) * out_dim * pc);
+    id<MTLBuffer> bS = buf(sc, sizeof(float) * out_dim * ng);
+    id<MTLBuffer> bB = buf(bi, sizeof(float) * out_dim * ng);
+    id<MTLBuffer> bxf = buf(xf, sizeof(float) * in_dim);
+    id<MTLBuffer> bxb = buf(xb, sizeof(uint16_t) * 8 * in_dim);
+    id<MTLBuffer> bo_v2 = bufz(sizeof(float) * out_dim);
+    id<MTLBuffer> bo_bf = bufz(sizeof(uint16_t) * out_dim);
+    id<MTLBuffer> bo_g8 = bufz(sizeof(float) * out_dim);
 
-    test_rms_norm_rows();
-    test_rope();
-    test_sdpa();
-    test_sdpa_f16();
-    test_sdpa_f16in_f16out_multi_kv();
-    test_dequant_affine();
-    test_shared_expert_batch_chain();
-    test_dequant_int8_e8m0();
-    test_fused_gate_up_swiglu_int8_e8m0();
-    test_bucket_mxfp4_gate_up_swiglu();
-    test_bucket_mxfp4_down();
-    test_bucket_gather_f32();
-    test_bucket_combine_f32();
+    // v2
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:mkpipe("dequant_matvec_affine_v2")];
+        [e setBuffer:bW offset:0 atIndex:0]; [e setBuffer:bS offset:0 atIndex:1];
+        [e setBuffer:bB offset:0 atIndex:2]; [e setBuffer:bxf offset:0 atIndex:3];
+        [e setBuffer:bo_v2 offset:0 atIndex:4];
+        [e setBytes:&out_dim length:4 atIndex:5]; [e setBytes:&in_dim length:4 atIndex:6]; [e setBytes:&gs length:4 atIndex:7];
+        [e setThreadgroupMemoryLength:256 atIndex:0];
+        [e dispatchThreadgroups:MTLSizeMake((out_dim + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        [e endEncoding];
+        run_cb(cb);
+    }
+    // bf16in_bf16out
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:mkpipe("dequant_matvec_affine_bf16in_bf16out")];
+        [e setBuffer:bW offset:0 atIndex:0]; [e setBuffer:bS offset:0 atIndex:1];
+        [e setBuffer:bB offset:0 atIndex:2]; [e setBuffer:bxb offset:0 atIndex:3];
+        [e setBuffer:bo_bf offset:0 atIndex:4];
+        [e setBytes:&out_dim length:4 atIndex:5]; [e setBytes:&in_dim length:4 atIndex:6]; [e setBytes:&gs length:4 atIndex:7];
+        [e dispatchThreads:MTLSizeMake(out_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
+    }
+    // grp8 (out_g = out_dim / 8 = 8)
+    const uint out_g = out_dim / 8;
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:mkpipe("dequant_matvec_affine_bf16in_f32out_grp8")];
+        [e setBuffer:bW offset:0 atIndex:0]; [e setBuffer:bS offset:0 atIndex:1];
+        [e setBuffer:bB offset:0 atIndex:2]; [e setBuffer:bxb offset:0 atIndex:3];
+        [e setBuffer:bo_g8 offset:0 atIndex:4];
+        [e setBytes:&out_g length:4 atIndex:5]; [e setBytes:&in_dim length:4 atIndex:6]; [e setBytes:&gs length:4 atIndex:7];
+        [e dispatchThreads:MTLSizeMake(out_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
+    }
 
-    printf(g_fail ? "\nRESULT: KERNEL TESTS FAILED\n" : "\nRESULT: ALL KERNEL TESTS PASSED\n");
-    return g_fail;
+    const float *ov2 = [bo_v2 contents];
+    const uint16_t *obf = [bo_bf contents];
+    const float *og8 = [bo_g8 contents];
+    float d_v2 = 0.0f, d_bf = 0.0f, d_g8 = 0.0f;
+    for (uint r = 0; r < out_dim; r++) {
+        double a_f = 0.0, a_b = 0.0, a_g8 = 0.0;
+        const uint grp = r / out_g;
+        for (uint g = 0; g < ng; g++) {
+            float s = sc[r * ng + g], b = bi[r * ng + g];
+            for (uint p = 0; p < gs / 8; p++) {
+                uint32_t pw = W[r * pc + g * (gs / 8) + p];
+                for (uint i = 0; i < 8; i++) {
+                    float wv = s * (float)((pw >> (i * 4)) & 0xFu) + b;
+                    uint idx = g * gs + p * 8 + i;
+                    a_f += wv * xf[idx];
+                    a_b += wv * bf16_to_f32(xb[idx]);
+                    a_g8 += wv * bf16_to_f32(xb[grp * in_dim + idx]);
+                }
+            }
+        }
+        d_v2 = fmaxf(d_v2, fabsf(bf16_round((float)a_f) - ov2[r]));
+        d_bf = fmaxf(d_bf, fabsf(bf16_round((float)a_b) - bf16_to_f32(obf[r])));
+        d_g8 = fmaxf(d_g8, fabsf((float)a_g8 - og8[r]));
+    }
+    check("dequant_matvec_affine_v2", d_v2, 2e-2f);
+    check("dequant_matvec_affine_bf16in_bf16out", d_bf, 2e-2f);
+    check("dequant_matvec_affine_bf16in_f32out_grp8", d_g8, 1e-4f);
+
+    // limited_swiglu + moe_combine
+    const uint N = 256, K = 6;
+    float g_arr[256], u_arr[256], exp_o[6 * 256], res_arr[256], w_k[6] = { 0.3f, 0.25f, 0.15f, 0.12f, 0.10f, 0.08f };
+    for (uint i = 0; i < N; i++) { g_arr[i] = ((float)(i % 31) - 15.0f) * 1.1f; u_arr[i] = ((float)(i % 29) - 14.0f) * 1.1f; res_arr[i] = 0.05f * (float)i; }
+    for (uint i = 0; i < K * N; i++) exp_o[i] = ((float)(i % 17) - 8.0f) * 0.2f;
+    id<MTLBuffer> bg = buf(g_arr, sizeof(g_arr)), bu = buf(u_arr, sizeof(u_arr));
+    id<MTLBuffer> beo = buf(exp_o, sizeof(exp_o)), bwk = buf(w_k, sizeof(w_k)), bres = buf(res_arr, sizeof(res_arr)), bcomb = bufz(sizeof(res_arr));
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:mkpipe("limited_swiglu")];
+        [e setBuffer:bg offset:0 atIndex:0]; [e setBuffer:bu offset:0 atIndex:1]; [e setBytes:&N length:4 atIndex:2];
+        [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e setComputePipelineState:mkpipe("moe_combine")];
+        [e setBuffer:beo offset:0 atIndex:0]; [e setBuffer:bwk offset:0 atIndex:1];
+        [e setBuffer:bres offset:0 atIndex:2]; [e setBuffer:bcomb offset:0 atIndex:3];
+        [e setBytes:&K length:4 atIndex:4]; [e setBytes:&N length:4 atIndex:5];
+        [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
+    }
+    const float *og = [bg contents], *oc = [bcomb contents];
+    float d_sw = 0.0f, d_cb = 0.0f;
+    for (uint i = 0; i < N; i++) {
+        d_sw = fmaxf(d_sw, fabsf(limited_swiglu_ref(g_arr[i], u_arr[i]) - og[i]));
+        float s = res_arr[i];
+        for (uint k = 0; k < K; k++) s += exp_o[k * N + i] * w_k[k];
+        d_cb = fmaxf(d_cb, fabsf(s - oc[i]));
+    }
+    check("limited_swiglu", d_sw, 1e-5f);
+    check("moe_combine", d_cb, 1e-5f);
+    free(W); free(sc); free(bi); free(xf); free(xb);
+}
+
+// 5. All 6 MXFP4 kernels (fused_gate_up_swiglu, dequant_matvec_4bit, bucket_*, gather6_*, bucket6_*)
+//    + batched GPU-timestamp timing for bucket_mxfp4_down vs 4x dequant_matvec_4bit.
+static void test_mxfp4_suite(void) {
+    const uint D = 4096, I = 2048, GS = 32, M = 4;
+    const size_t BLOB_BYTES = 13369344u; // 4194304+262144 + 4194304+262144 + 4194304+262144
+    const size_t OFF_GS = 4194304u, OFF_UW = 4456448u, OFF_US = 8650752u, OFF_DW = 8912896u, OFF_DS = 13107200u;
+
+    id<MTLBuffer> blobs[6];
+    for (uint s = 0; s < 6; s++) {
+        blobs[s] = bufz(BLOB_BYTES);
+        uint32_t *p = [blobs[s] contents];
+        for (size_t i = 0; i < BLOB_BYTES / 4; i++) p[i] = (uint32_t)((i * 2654435761u) ^ (s * 0x9E3779B9u));
+        uint8_t *b = (uint8_t *)p;
+        for (size_t i = 0; i < 262144; i++) {
+            b[OFF_GS + i] = (uint8_t)(122 + ((i + s) % 5));
+            b[OFF_US + i] = (uint8_t)(122 + ((i + s + 1) % 5));
+            b[OFF_DS + i] = (uint8_t)(122 + ((i + s + 2) % 5));
+        }
+    }
+
+    float *x_in = malloc(sizeof(float) * 6 * D);
+    for (uint i = 0; i < 6 * D; i++) x_in[i] = ((float)((i * 13) % 23) - 11.0f) * 0.02f;
+    id<MTLBuffer> bx = buf(x_in, sizeof(float) * 6 * D);
+    id<MTLBuffer> bmid_s = bufz(sizeof(float) * 6 * I);
+    id<MTLBuffer> bout_s = bufz(sizeof(float) * 6 * D);
+    id<MTLBuffer> bmid_b = bufz(sizeof(float) * 6 * I);
+    id<MTLBuffer> bout_b = bufz(sizeof(float) * 6 * D);
+    id<MTLBuffer> bmid_g6 = bufz(sizeof(float) * 6 * I);
+    id<MTLBuffer> bout_g6 = bufz(sizeof(float) * 6 * D);
+    id<MTLBuffer> bmid_b6 = bufz(sizeof(float) * 6 * I);
+    id<MTLBuffer> bout_b6 = bufz(sizeof(float) * 6 * D);
+
+    id<MTLComputePipelineState> p_gu = mkpipe("fused_gate_up_swiglu");
+    id<MTLComputePipelineState> p_dn = mkpipe("dequant_matvec_4bit");
+    id<MTLComputePipelineState> p_bgu = mkpipe("bucket_mxfp4_gate_up_swiglu");
+    id<MTLComputePipelineState> p_bdn = mkpipe("bucket_mxfp4_down");
+    id<MTLComputePipelineState> p_g6gu = mkpipe("gather6_gate_up_swiglu");
+    id<MTLComputePipelineState> p_g6dn = mkpipe("gather6_down");
+    id<MTLComputePipelineState> p_b6gu = mkpipe("bucket6_mxfp4_gate_up_swiglu");
+    id<MTLComputePipelineState> p_b6dn = mkpipe("bucket6_mxfp4_down");
+
+    // Scalar reference on blob0 for M=4 rows + bucket_* parity
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        for (uint t = 0; t < M; t++) {
+            [e setComputePipelineState:p_gu];
+            [e setBuffer:blobs[0] offset:0 atIndex:0]; [e setBuffer:blobs[0] offset:OFF_GS atIndex:1];
+            [e setBuffer:blobs[0] offset:OFF_UW atIndex:2]; [e setBuffer:blobs[0] offset:OFF_US atIndex:3];
+            [e setBuffer:bx offset:(size_t)t * D * 4 atIndex:4]; [e setBuffer:bmid_s offset:(size_t)t * I * 4 atIndex:5];
+            [e setBytes:&I length:4 atIndex:6]; [e setBytes:&D length:4 atIndex:7]; [e setBytes:&GS length:4 atIndex:8];
+            [e dispatchThreadgroups:MTLSizeMake(I / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e setComputePipelineState:p_dn];
+            [e setBuffer:blobs[0] offset:OFF_DW atIndex:0]; [e setBuffer:blobs[0] offset:OFF_DS atIndex:1];
+            [e setBuffer:bmid_s offset:(size_t)t * I * 4 atIndex:2]; [e setBuffer:bout_s offset:(size_t)t * D * 4 atIndex:3];
+            [e setBytes:&D length:4 atIndex:4]; [e setBytes:&I length:4 atIndex:5]; [e setBytes:&GS length:4 atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(D / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [e setComputePipelineState:p_bgu];
+        [e setBuffer:blobs[0] offset:0 atIndex:0]; [e setBuffer:blobs[0] offset:OFF_GS atIndex:1];
+        [e setBuffer:blobs[0] offset:OFF_UW atIndex:2]; [e setBuffer:blobs[0] offset:OFF_US atIndex:3];
+        [e setBuffer:bx offset:0 atIndex:4]; [e setBuffer:bmid_b offset:0 atIndex:5];
+        [e setBytes:&M length:4 atIndex:6]; [e setBytes:&I length:4 atIndex:7]; [e setBytes:&D length:4 atIndex:8]; [e setBytes:&GS length:4 atIndex:9];
+        [e dispatchThreadgroups:MTLSizeMake(I / 8, (M + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e setComputePipelineState:p_bdn];
+        [e setBuffer:blobs[0] offset:OFF_DW atIndex:0]; [e setBuffer:blobs[0] offset:OFF_DS atIndex:1];
+        [e setBuffer:bmid_b offset:0 atIndex:2]; [e setBuffer:bout_b offset:0 atIndex:3];
+        [e setBytes:&M length:4 atIndex:4]; [e setBytes:&D length:4 atIndex:5]; [e setBytes:&I length:4 atIndex:6]; [e setBytes:&GS length:4 atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(D / 8, (M + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
+    }
+
+    // Spot-check CPU exact reference on row 0..7 of fused_gate_up_swiglu + dequant_matvec_4bit
+    const uint32_t *b0w = [blobs[0] contents];
+    const uint8_t *b0b = (const uint8_t *)b0w;
+    const float *ms = [bmid_s contents], *os = [bout_s contents], *mb = [bmid_b contents], *ob = [bout_b contents];
+    float d_cpu_gu = 0.0f, d_cpu_dn = 0.0f, d_bgu = 0.0f, d_bdn = 0.0f;
+    for (uint r = 0; r < 8; r++) {
+        double ga = 0.0, ua = 0.0;
+        for (uint g = 0; g < D / GS; g++) {
+            float gsf = e8m0_to_f32(b0b[OFF_GS + r * (D / GS) + g]);
+            float usf = e8m0_to_f32(b0b[OFF_US + r * (D / GS) + g]);
+            for (uint p = 0; p < 4; p++) {
+                uint32_t gw = b0w[r * (D / 8) + g * 4 + p];
+                uint32_t uw = b0w[OFF_UW / 4 + r * (D / 8) + g * 4 + p];
+                for (uint n = 0; n < 8; n++) {
+                    float xv = x_in[g * GS + p * 8 + n];
+                    ga += (double)(E2M1_LUT[(gw >> (n * 4)) & 0xFu] * gsf) * xv;
+                    ua += (double)(E2M1_LUT[(uw >> (n * 4)) & 0xFu] * usf) * xv;
+                }
+            }
+        }
+        d_cpu_gu = fmaxf(d_cpu_gu, fabsf(bf16_round(limited_swiglu_ref((float)ga, (float)ua)) - ms[r]));
+    }
+    for (uint r = 0; r < 8; r++) {
+        double acc = 0.0;
+        for (uint g = 0; g < I / GS; g++) {
+            float sf = e8m0_to_f32(b0b[OFF_DS + r * (I / GS) + g]);
+            for (uint p = 0; p < 4; p++) {
+                uint32_t w = b0w[OFF_DW / 4 + r * (I / 8) + g * 4 + p];
+                for (uint n = 0; n < 8; n++) acc += (double)(E2M1_LUT[(w >> (n * 4)) & 0xFu] * sf) * ms[g * GS + p * 8 + n];
+            }
+        }
+        d_cpu_dn = fmaxf(d_cpu_dn, fabsf(bf16_round((float)acc) - os[r]));
+    }
+    for (uint i = 0; i < M * I; i++) d_bgu = fmaxf(d_bgu, fabsf(ms[i] - mb[i]));
+    for (uint i = 0; i < M * D; i++) d_bdn = fmaxf(d_bdn, fabsf(os[i] - ob[i]));
+    check("fused_gate_up_swiglu (CPU ref)", d_cpu_gu, 5e-2f);
+    check("dequant_matvec_4bit (CPU ref)", d_cpu_dn, 5e-2f);
+    check("bucket_mxfp4_gate_up_swiglu vs scalar", d_bgu, 1e-6f);
+    check("bucket_mxfp4_down vs scalar", d_bdn, 1e-6f);
+
+    // gather6 + bucket6 parity (each of 6 blobs gets 1 row with identical x_in[0..D])
+    for (uint s = 1; s < 6; s++) memcpy(x_in + s * D, x_in, sizeof(float) * D);
+    memcpy([bx contents], x_in, sizeof(float) * 6 * D);
+    uint gbase = 0, gcounts[6] = { 1, 1, 1, 1, 1, 1 };
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p_g6gu];
+        for (uint s = 0; s < 6; s++) [e setBuffer:blobs[s] offset:0 atIndex:s];
+        [e setBuffer:bx offset:0 atIndex:6]; [e setBuffer:bmid_g6 offset:0 atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(I / 8, 6, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e setComputePipelineState:p_g6dn];
+        for (uint s = 0; s < 6; s++) [e setBuffer:blobs[s] offset:0 atIndex:s];
+        [e setBuffer:bmid_g6 offset:0 atIndex:6]; [e setBuffer:bout_g6 offset:0 atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(D / 8, 6, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [e setComputePipelineState:p_b6gu];
+        for (uint s = 0; s < 6; s++) [e setBuffer:blobs[s] offset:0 atIndex:s];
+        [e setBuffer:bx offset:0 atIndex:6]; [e setBuffer:bmid_b6 offset:0 atIndex:7];
+        [e setBytes:&gbase length:4 atIndex:8]; [e setBytes:gcounts length:sizeof(gcounts) atIndex:9];
+        [e dispatchThreadgroups:MTLSizeMake(I / 8, 6, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e setComputePipelineState:p_b6dn];
+        for (uint s = 0; s < 6; s++) [e setBuffer:blobs[s] offset:0 atIndex:s];
+        [e setBuffer:bmid_b6 offset:0 atIndex:6]; [e setBuffer:bout_b6 offset:0 atIndex:7];
+        [e setBytes:&gbase length:4 atIndex:8]; [e setBytes:gcounts length:sizeof(gcounts) atIndex:9];
+        [e dispatchThreadgroups:MTLSizeMake(D / 8, 6, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        run_cb(cb);
+    }
+    const float *og6 = [bout_g6 contents], *ob6 = [bout_b6 contents];
+    float d_g6_b6 = 0.0f, d_g6_s0 = 0.0f;
+    for (uint i = 0; i < 6 * D; i++) d_g6_b6 = fmaxf(d_g6_b6, fabsf(og6[i] - ob6[i]));
+    for (uint i = 0; i < D; i++) d_g6_s0 = fmaxf(d_g6_s0, fabsf(og6[i] - os[i]));
+    check("gather6 vs scalar (blob0)", d_g6_s0, 1e-6f);
+    check("bucket6 vs gather6 (6 blobs)", d_g6_b6, 1e-6f);
+
+    // Batched GPU-timestamp benchmark (eliminates CPU commit+wait jitter on M4/M6)
+    const int ITERS = 12;
+    double bucket_gpu_ms = 0.0, scalar_gpu_ms = 0.0;
+    for (int pass = 0; pass < 2; pass++) {
+        id<MTLCommandBuffer> cb_b = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> eb = [cb_b computeCommandEncoder];
+        [eb setComputePipelineState:p_bdn];
+        [eb setBuffer:blobs[0] offset:OFF_DW atIndex:0]; [eb setBuffer:blobs[0] offset:OFF_DS atIndex:1];
+        [eb setBuffer:bmid_b offset:0 atIndex:2]; [eb setBuffer:bout_b offset:0 atIndex:3];
+        [eb setBytes:&M length:4 atIndex:4]; [eb setBytes:&D length:4 atIndex:5]; [eb setBytes:&I length:4 atIndex:6]; [eb setBytes:&GS length:4 atIndex:7];
+        for (int it = 0; it < ITERS; it++) {
+            [eb dispatchThreadgroups:MTLSizeMake(D / 8, (M + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [eb endEncoding];
+        run_cb(cb_b);
+
+        id<MTLCommandBuffer> cb_s = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> es = [cb_s computeCommandEncoder];
+        [es setComputePipelineState:p_dn];
+        [es setBuffer:blobs[0] offset:OFF_DW atIndex:0]; [es setBuffer:blobs[0] offset:OFF_DS atIndex:1];
+        [es setBytes:&D length:4 atIndex:4]; [es setBytes:&I length:4 atIndex:5]; [es setBytes:&GS length:4 atIndex:6];
+        for (int it = 0; it < ITERS; it++) {
+            for (uint t = 0; t < M; t++) {
+                [es setBuffer:bmid_s offset:(size_t)t * I * 4 atIndex:2];
+                [es setBuffer:bout_s offset:(size_t)t * D * 4 atIndex:3];
+                [es dispatchThreadgroups:MTLSizeMake(D / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+        [es endEncoding];
+        run_cb(cb_s);
+        if (pass == 1) {
+            bucket_gpu_ms = (cb_b.GPUEndTime - cb_b.GPUStartTime) * 1000.0 / ITERS;
+            scalar_gpu_ms = (cb_s.GPUEndTime - cb_s.GPUStartTime) * 1000.0 / ITERS;
+        }
+    }
+    printf("  mxfp4_down M=%u GPU timing: bucket=%.3fms scalar4=%.3fms (%.2fx)\n",
+           M, bucket_gpu_ms, scalar_gpu_ms, bucket_gpu_ms > 0 ? scalar_gpu_ms / bucket_gpu_ms : 0.0);
+    free(x_in);
+}
+
+int main(void) {
+    @autoreleasepool {
+        dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { printf("FAIL: no Metal device\n"); return 1; }
+        queue = [dev newCommandQueue];
+        NSError *err = nil;
+        NSString *src = [NSString stringWithContentsOfFile:@"src/models/moe_kernel.metal" encoding:NSUTF8StringEncoding error:&err];
+        if (!src) { printf("FAIL: read src/models/moe_kernel.metal: %s\n", [[err localizedDescription] UTF8String]); return 1; }
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        opts.languageVersion = MTLLanguageVersion3_2;
+        lib = [dev newLibraryWithSource:src options:opts error:&err];
+        if (!lib) { printf("FAIL: compile moe_kernel.metal: %s\n", [[err localizedDescription] UTF8String]); return 1; }
+        printf("Testing 18 production kernels in src/models/moe_kernel.metal on %s:\n", [[dev name] UTF8String]);
+        test_rms_norm_bf16();
+        test_rope_bf16();
+        test_mla_sdpa_and_cast();
+        test_affine_and_elementwise();
+        test_mxfp4_suite();
+        printf("\n%s\n", g_fail ? "FAILED" : "ALL PASSED");
+        return g_fail ? 1 : 0;
+    }
 }

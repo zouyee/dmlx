@@ -160,7 +160,8 @@ pub const ServerState = struct {
     /// Re-check memory pressure before rejecting a request with 503.
     /// When no active requests are in flight, reclaims idle PagedKvStore chunks and
     /// L1 host prefix caches first so post-long-context memory drops immediately.
-    pub fn reclaimAndCheckPressure(self: *ServerState) memory_mod.PressureLevel {
+    pub fn reclaimAndCheckPressure(self: *ServerState, warn_pct: f32) memory_mod.PressureLevel {
+        if (warn_pct <= 0.0) return .ok;
         const cached = self.systemPressureLevel();
         if (cached != .critical) return cached;
         if (self.active_requests.load(.acquire) == 0) {
@@ -173,7 +174,8 @@ pub const ServerState = struct {
                 }
             }
         }
-        const fresh = memory_mod.samplePressureLevel(0.92, 0.95);
+        const crit_pct = @min(warn_pct + 0.03, 0.99);
+        const fresh = memory_mod.samplePressureLevel(warn_pct, crit_pct);
         self.system_pressure.store(@intFromEnum(fresh), .release);
         if (fresh == .critical and self.active_requests.load(.acquire) == 0) {
             return .warn;

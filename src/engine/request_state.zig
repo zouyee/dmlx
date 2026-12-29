@@ -21,9 +21,6 @@ pub const CompletionSignal = completion_signal.CompletionSignal;
 pub const TokenEvent = completion_signal.TokenEvent;
 pub const SamplerConfig = sampling_mod.SamplerConfig;
 
-const ul_compare_and_wait: u32 = 0x00000001;
-const ul_wake_all: u32 = 0x00000101;
-
 pub const RequestConfig = struct {
     prompt_tokens: []const u32,
     max_tokens: usize,
@@ -140,15 +137,13 @@ pub const RequestState = struct {
 
     pub fn markEngineDone(self: *RequestState) void {
         self.engine_done.store(1, .release);
-        _ = std.c.__ulock_wake(@bitCast(ul_wake_all), @ptrCast(&self.engine_done), 0);
+        completion_signal.ulockWakeAll(&self.engine_done);
     }
 
     /// Block until the engine finishes post-generation bookkeeping and releases
     /// this request so freeing RequestState cannot race with the engine thread.
     pub fn waitEngineDone(self: *RequestState, io: std.Io) void {
         _ = io;
-        while (self.engine_done.load(.acquire) == 0) {
-            _ = std.c.__ulock_wait(@bitCast(ul_compare_and_wait), @ptrCast(&self.engine_done), 0, 100_000);
-        }
+        completion_signal.ulockWaitFlag(&self.engine_done);
     }
 };

@@ -367,19 +367,7 @@ const C2WEngineImpl = struct {
         shim.release(&self.final_snake);
         shim.release(&self.final_bf16);
         shim.release(&self.pcm);
-        shim.release(&self.p_embed);
-        shim.release(&self.p_rmsnorm);
-        shim.release(&self.p_rope);
-        shim.release(&self.p_attention);
-        shim.release(&self.p_q4);
-        shim.release(&self.p_conv);
-        shim.release(&self.p_depthwise);
-        shim.release(&self.p_transconv);
-        shim.release(&self.p_layernorm);
-        shim.release(&self.p_gelu);
-        shim.release(&self.p_snake);
-        shim.release(&self.p_swiglu);
-        shim.release(&self.p_clamp);
+        vc.releasePrefixedFields(self, "p_");
         shim.release(&self.lib);
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -503,24 +491,21 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
         .rms_norm_eps = desc.rms_norm_eps,
     };
 
-    eng.p_embed = shim.makePso(dev, lib, "c2w_embed_q4", "code2wav_native");
-    eng.p_rmsnorm = shim.makePso(dev, lib, "c2w_rmsnorm", "code2wav_native");
-    eng.p_rope = shim.makePso(dev, lib, "c2w_rope_write", "code2wav_native");
-    eng.p_attention = shim.makePso(dev, lib, "c2w_ring_attention", "code2wav_native");
-    eng.p_q4 = shim.makePso(dev, lib, "c2w_q4_linear", "code2wav_native");
-    eng.p_conv = shim.makePso(dev, lib, "c2w_conv1d", "code2wav_native");
-    eng.p_depthwise = shim.makePso(dev, lib, "c2w_depthwise_conv1d", "code2wav_native");
-    eng.p_transconv = shim.makePso(dev, lib, "c2w_transconv1d", "code2wav_native");
-    eng.p_layernorm = shim.makePso(dev, lib, "c2w_layernorm", "code2wav_native");
-    eng.p_gelu = shim.makePso(dev, lib, "c2w_gelu", "code2wav_native");
-    eng.p_snake = shim.makePso(dev, lib, "c2w_snake", "code2wav_native");
-    eng.p_swiglu = shim.makePso(dev, lib, "c2w_swiglu", "code2wav_native");
-    eng.p_clamp = shim.makePso(dev, lib, "c2w_clamp_pcm", "code2wav_native");
-    if (eng.p_embed == null or eng.p_rmsnorm == null or eng.p_rope == null or eng.p_attention == null or
-        eng.p_q4 == null or eng.p_conv == null or eng.p_depthwise == null or eng.p_transconv == null or
-        eng.p_layernorm == null or eng.p_gelu == null or eng.p_snake == null or eng.p_swiglu == null or
-        eng.p_clamp == null)
-    {
+    if (!vc.loadPsoTable(dev, lib, eng, &.{
+        .{ .field = "p_embed", .kernel = "c2w_embed_q4" },
+        .{ .field = "p_rmsnorm", .kernel = "c2w_rmsnorm" },
+        .{ .field = "p_rope", .kernel = "c2w_rope_write" },
+        .{ .field = "p_attention", .kernel = "c2w_ring_attention" },
+        .{ .field = "p_q4", .kernel = "c2w_q4_linear" },
+        .{ .field = "p_conv", .kernel = "c2w_conv1d" },
+        .{ .field = "p_depthwise", .kernel = "c2w_depthwise_conv1d" },
+        .{ .field = "p_transconv", .kernel = "c2w_transconv1d" },
+        .{ .field = "p_layernorm", .kernel = "c2w_layernorm" },
+        .{ .field = "p_gelu", .kernel = "c2w_gelu" },
+        .{ .field = "p_snake", .kernel = "c2w_snake" },
+        .{ .field = "p_swiglu", .kernel = "c2w_swiglu" },
+        .{ .field = "p_clamp", .kernel = "c2w_clamp_pcm" },
+    }, "code2wav_native")) {
         eng.deinit();
         std.heap.c_allocator.destroy(eng);
         return null;

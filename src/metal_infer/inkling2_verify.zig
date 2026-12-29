@@ -1671,7 +1671,7 @@ fn encodeInk2CommitVisitsBatch(
                         var d = shim.Dispatch{
                             .pso = if (gpu_driven) eng.p_commit_kv_affine8_g64_gpu else eng.p_commit_kv_affine8_g64,
                             .grid = .{ 2, @intCast(eng.nkv), 1 },
-                            .tg = .{ 64, 1, 1 },
+                            .tg = .{ 32, 1, 1 },
                         };
                         d.setBuf(0, ck.buf, ck.offset);
                         d.setBuf(1, ks_b.buf, ks_b.offset);
@@ -2337,7 +2337,7 @@ fn encodeVisitPf(
 
     if (kv_is_a8) {
         const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
-        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv_affine8_g64, .{ kv_ck, kv_ks, kv_kb, kv_cv, kv_vs, kv_vb, eng.pf_tk, eng.pf_tv, [4]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), @intCast(tail_len) } }, .{ 2, @intCast(eng.nkv), Su }, .{ 64, 1, 1 });
+        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv_affine8_g64, .{ kv_ck, kv_ks, kv_kb, kv_cv, kv_vs, kv_vb, eng.pf_tk, eng.pf_tv, [4]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), @intCast(tail_len) } }, .{ 2, @intCast(eng.nkv), Su }, .{ 32, 1, 1 });
     } else if (kv_ck.buf != null and kv_cv.buf != null) {
         const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
         const is_ring: u32 = if (local) 1 else 0;

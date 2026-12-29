@@ -192,21 +192,6 @@ fn encodeGemm(
     return 0;
 }
 
-pub export fn dmlx_mm_gemm(
-    ctx_opt: ?*DmlxMmCtx,
-    x_f32: ?*const DmlxBuf,
-    w: ?*const DmlxBuf,
-    bias_opt: ?*const DmlxBuf,
-    out_f32: ?*DmlxBuf,
-    M: i32,
-    N: i32,
-    K: i32,
-    w_is_bf16: i32,
-    add_residual: i32,
-) callconv(.c) c_int {
-    return encodeGemm(ctx_opt, x_f32, 0, w, bias_opt, out_f32, 0, M, N, K, w_is_bf16, add_residual);
-}
-
 pub export fn dmlx_mm_layernorm(
     ctx_opt: ?*DmlxMmCtx,
     x_f32: ?*const DmlxBuf,

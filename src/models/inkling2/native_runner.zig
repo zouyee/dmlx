@@ -877,6 +877,7 @@ pub const Inkling2NativeRunner = struct {
 
     fn deferPrefixSnapshot(self: *Inkling2NativeRunner, tokens: []const u32, first_token_id: u32, last_logits_f32: ?[*]const f32) void {
         self.clearPendingPrefixSave();
+        if (self.prefix_slots.isDisabled()) return;
         if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const lp_opt: ?[]const f32 = if (last_logits_f32) |lp| lp[0..vocab] else null;
@@ -992,6 +993,27 @@ pub const Inkling2NativeRunner = struct {
         }
     }
 
+    pub fn reclaimIdleMemory(self: *Inkling2NativeRunner) usize {
+        self.clearPendingPrefixSave();
+        ink2_nv.inkling2_native_sync(self.eng);
+        if (self.df2) |d| d.sync();
+        var freed: usize = self.prefix_slots.total_bytes;
+        self.prefix_slots.evictAll(self.allocator);
+        for (&self.extra_slots) |*slot_p| {
+            if (slot_p.*) |es| {
+                freed += es.conv_slab.total_bytes;
+                for (&es.visits) |*v| {
+                    freed += v.k_cache.nbytes() + v.v_cache.nbytes() +
+                        v.k_scales.nbytes() + v.k_biases.nbytes() +
+                        v.v_scales.nbytes() + v.v_biases.nbytes();
+                }
+                es.deinit(self.allocator, &self.rt);
+                slot_p.* = null;
+            }
+        }
+        return freed;
+    }
+
     pub fn configureKvQuant(self: *Inkling2NativeRunner, bits: u8) void {
         self.clearPendingPrefixSave();
         ink2_nv.inkling2_native_sync(self.eng);
@@ -1029,9 +1051,20 @@ pub const Inkling2NativeRunner = struct {
     }
 
     fn savePrefixSnapshotInner(self: *Inkling2NativeRunner, tokens: []const u32, first_token_id: ?u32, last_logits_bf16: ?[]const u16) !void {
+        if (self.prefix_slots.isDisabled()) return;
         if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
         if (self.visits[0].cache_offset != @as(i32, @intCast(tokens.len))) return;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
+        var est_bytes: usize = tokens.len * @sizeOf(u32) + self.conv_slab.total_bytes + (if (last_logits_bf16 != null) vocab * @sizeOf(u16) else 0);
+        for (&self.visits) |*v| {
+            const rows: usize = if (v.window > 0)
+                @intCast(@min(v.cache_offset, v.window))
+            else
+                @intCast(@max(v.cache_offset, 0));
+            const row_bytes: usize = if (v.is_affine8) 128 + 8 else 128 * 2;
+            est_bytes +|= 2 * 8 * rows * row_bytes;
+        }
+        if (est_bytes > self.prefix_slots.max_bytes) return;
         if (self.prefix_slots.findExact(tokens)) |idx| {
             const existing = &self.prefix_slots.slots[idx].?;
             if (existing.use_q8 == self.use_q8 and (self.df2 == null or existing.df2_ring != null)) {
@@ -1042,6 +1075,7 @@ pub const Inkling2NativeRunner = struct {
                 if (last_logits_bf16) |lp| {
                     if (existing.last_logits_bf16.len == 0 and lp.len >= vocab) {
                         existing.last_logits_bf16 = try self.allocator.dupe(u16, lp[0..vocab]);
+                        self.prefix_slots.addBytes(vocab * @sizeOf(u16));
                     }
                 }
                 self.prefix_slots.touch(idx);
@@ -1364,24 +1398,15 @@ pub const Inkling2NativeRunner = struct {
             return next_tok;
         }
 
-        const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt and total_vis_rows == 0 and !self.prefix_slots.isDisabled()) {
-                if (prefix_table.findChatSystemBoundary(tokens, .{
-                    .start_tok = 200002,
-                    .end_tok = 200010,
-                    .min_tokens = 48,
-                    .min_prefix = 32,
-                    .min_tail = 4,
-                    .min_turn_ends = 2,
-                    .start_tok_is_role = true,
-                })) |cp| {
-                    if (cp > pos_off and (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity)) {
-                        break :blk_sys cp;
-                    }
-                }
-            }
-            break :blk_sys 0;
-        };
+        const sys_checkpoint = prefix_table.planSystemCheckpoint(
+            tokens,
+            pos_off,
+            is_new_prompt and total_vis_rows == 0 and !self.prefix_slots.isDisabled(),
+            .{ .start_tok = 200002, .end_tok = 200010, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2, .start_tok_is_role = true },
+            if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
+            false,
+            0,
+        ).sys_checkpoint;
 
         var vis_off: usize = 0;
         var last_logits: ?[*]const f32 = null;
@@ -1546,9 +1571,9 @@ pub const Inkling2NativeRunner = struct {
             .token_ids = &verify_ids,
             .parents = &parents,
             .L = @intCast(L),
-            .compute_argmax = if (sample_params == null) 1 else 0,
+            .compute_argmax = if (!use_gpu_sample) 1 else 0,
             .visits = &vviews,
-            .gpu_commit_cap_out = if (sample_params == null or use_gpu_sample) @intCast(@min(out_tokens.len, L)) else 0,
+            .gpu_commit_cap_out = @intCast(@min(out_tokens.len, L)),
             .sample_temp = if (use_gpu_sample) sample_params.?.temperature else 0.0,
             .sample_top_k = if (use_gpu_sample) @intCast(if (sample_params.?.top_k > 0 and sample_params.?.top_k <= 32) sample_params.?.top_k else 32) else 0,
             .sample_top_p = if (use_gpu_sample) sample_params.?.top_p else 1.0,
@@ -1584,6 +1609,7 @@ pub const Inkling2NativeRunner = struct {
                 const pred: u32 = if (use_gpu_sample)
                     @intCast(@max(vout.argmax_ids[cur_row], 0))
                 else if (sample_params) |p| blk_s: {
+                    if (p.temperature <= 0.0) break :blk_s @intCast(vout.argmax_ids[cur_row]);
                     const lb = logits_base orelse return error.Inkling2NativeVerifyFailed;
                     const row = lb[cur_row * vocab .. (cur_row + 1) * vocab];
                     const pos_u64: u64 = @intCast(@max(cur_pos + depths[cur_row], 0));
@@ -1924,12 +1950,13 @@ pub const Inkling2NativeRunner = struct {
         var need_sync = false;
 
         for (0..B) |i| {
+            const rem_anchors = B - 1 - i;
             const sL = native_spec.buildVerifyTree(
                 anchors[i],
                 draft_toks[i][0..draft_lens[i]],
                 draft_pars[i][0..draft_lens[i]],
                 true,
-                @min(@as(usize, 8), 16 - total_L),
+                @min(@as(usize, 8), 16 - total_L - rem_anchors),
                 &vids[i],
                 &pars[i],
                 null,

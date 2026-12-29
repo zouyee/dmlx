@@ -12,6 +12,7 @@ const std = @import("std");
 const shim = @import("metal_shim.zig");
 const ane = @import("ane_shim.zig");
 const shaders = @import("shaders.zig");
+const vc = @import("verify_common.zig");
 const verify = @import("qwen38_verify.zig");
 
 const mtl = shim.c_api;
@@ -87,8 +88,6 @@ const AneCore = struct {
 
     event: [2]?*anyopaque = .{ null, null },
     value: [2]u64 = .{ 0, 0 },
-    order: ?*anyopaque = null,
-    order_value: u64 = 0,
     gate: ane.InflightGate = .{ .max = Q4_ANE_INFLIGHT },
     failed: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
 
@@ -102,11 +101,13 @@ const AneCore = struct {
         c.dev = mtl.dmlx_mtl_create_default_device() orelse return false;
         const lib = shim.compileLibrary(c.dev.?, shaders.dmlx_shader_qwen4_ane(), false, true, 0, 0, tag) orelse return false;
         defer mtl.dmlx_mtl_release(lib);
-        c.pso_scales = shim.makePso(c.dev.?, lib, "q4_ane_scales_gen", tag);
-        c.pso_stage = shim.makePso(c.dev.?, lib, "q4_ane_stage_gen", tag);
-        c.pso_pack = shim.makePso(c.dev.?, lib, "q4_ane_pack_gen", tag);
-        if (need_f16_pack) c.pso_pack_f16 = shim.makePso(c.dev.?, lib, "q4_ane_pack_gen_f16", tag);
-        if (c.pso_scales == null or c.pso_stage == null or c.pso_pack == null) return false;
+        const ok = vc.loadPsoTable(c.dev.?, lib, c, &.{
+            .{ .field = "pso_scales", .kernel = "q4_ane_scales_gen" },
+            .{ .field = "pso_stage", .kernel = "q4_ane_stage_gen" },
+            .{ .field = "pso_pack", .kernel = "q4_ane_pack_gen" },
+            .{ .field = "pso_pack_f16", .kernel = "q4_ane_pack_gen_f16", .required = false },
+        }, tag);
+        if (!ok) return false;
         if (need_f16_pack and c.pso_pack_f16 == null) return false;
         return true;
     }
@@ -135,7 +136,6 @@ const AneCore = struct {
             if (ane_c.dmlx_ane_shim_make_surface(c.dev, y_dim, Q4_ANE_MAX_ROWS, 0, &c.y[i]) != 0) return false;
             c.event[i] = mtl.dmlx_mtl_shared_event_create(c.dev) orelse return false;
         }
-        c.order = mtl.dmlx_mtl_shared_event_create(c.dev) orelse return false;
         return true;
     }
 
@@ -204,9 +204,6 @@ const AneCore = struct {
         }
         const half: usize = @intCast(half_in);
         const rows: u32 = @intCast(rows_in);
-        c.order_value += 1;
-        mtl.dmlx_mtl_cmdbuf_signal_event(cb, c.order, c.order_value);
-        mtl.dmlx_mtl_cmdbuf_wait_event(cb, c.order, c.order_value);
         const fn_rows = selectBucketRows(c.function_rows[0..c.n_funcs], rows);
         const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
         defer mtl.dmlx_mtl_release(enc);
@@ -286,11 +283,7 @@ const AneCore = struct {
         if (c.weights.len > 0) alloc.free(c.weights);
         if (c.offsets.len > 0) alloc.free(c.offsets);
         shim.release(&c.row_scales);
-        shim.release(&c.order);
-        shim.release(&c.pso_scales);
-        shim.release(&c.pso_stage);
-        shim.release(&c.pso_pack);
-        shim.release(&c.pso_pack_f16);
+        vc.releasePrefixedFields(c, "pso_");
         shim.release(&c.dev);
         c.gate.deinit();
     }
@@ -573,7 +566,7 @@ pub export fn qwen4_ane_sh_prepare(s_opt: ?*Qwen4AneSh, layer_in: c_int, set_in:
     }
     const layer: usize = @intCast(layer_in);
     const set: usize = @intCast(set_in);
-    const enc = mtl.dmlx_mtl_enc_compute(command_buffer, 0) orelse return -1;
+    const enc = mtl.dmlx_mtl_enc_compute(command_buffer, 1) orelse return -1;
     defer mtl.dmlx_mtl_release(enc);
     const base = layer * 6;
     const sc_off = layer * SH_SCALES_PER_LAYER * 2;

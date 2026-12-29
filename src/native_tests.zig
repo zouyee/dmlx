@@ -12,7 +12,11 @@ const std = @import("std");
 
 test {
     _ = @import("metal_infer/c_abi_leaves.zig");
-    _ = @import("metal_infer/shared_ops_exports.zig");
+    _ = @import("metal_infer/metal_shim.zig");
+    _ = @import("metal_infer/metal_kv_cache.zig");
+    _ = @import("metal_infer/metal_gqa_decode.zig");
+    _ = @import("metal_infer/vit_ane.zig");
+    _ = @import("metal_infer/qwen4_ane.zig");
     _ = @import("runtime_config.zig");
     _ = @import("cli_flags.zig");
     _ = @import("audio/vad.zig");

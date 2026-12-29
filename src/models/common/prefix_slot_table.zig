@@ -164,6 +164,10 @@ pub fn PrefixCache(comptime Slot: type, comptime max_slots: usize) type {
             }
         }
 
+        pub fn addBytes(self: *Self, delta: usize) void {
+            self.total_bytes +|= delta;
+        }
+
         /// Insert `entry` respecting `max_bytes` and `max_slots`.
         /// If `entry.byteSize() > max_bytes`, `entry` is deinited and rejected without
         /// evicting existing entries. Returns true if stored.
@@ -297,6 +301,38 @@ pub fn findChatSystemBoundary(tokens: []const u32, spec: ChatSystemBoundarySpec)
 
     if (cp >= spec.min_prefix and cp + spec.min_tail <= tokens.len) return cp;
     return null;
+}
+
+pub const SystemCheckpointPlan = struct {
+    sys_checkpoint: usize = 0,
+    sys_rel_cp: usize = 0,
+    defer_paged_for_sys: bool = false,
+};
+
+/// Unified planning of chat system-turn checkpointing and deferred PagedKvStore
+/// promotion across native runners (Qwen4, Qwen3.8, Qwen3-Omni, Inkling2, CAbi).
+pub fn planSystemCheckpoint(
+    tokens: []const u32,
+    matched_offset: usize,
+    enabled: bool,
+    spec: ChatSystemBoundarySpec,
+    max_tail_for_drafter: ?usize,
+    paged_active: bool,
+    paged_threshold: u32,
+) SystemCheckpointPlan {
+    if (!enabled) return .{};
+    const cp = findChatSystemBoundary(tokens, spec) orelse return .{};
+    if (cp <= matched_offset) return .{};
+    if (max_tail_for_drafter) |cap| {
+        if (tokens.len - cp >= cap) return .{};
+    }
+    const rel = cp - matched_offset;
+    const rem = tokens.len - matched_offset;
+    return .{
+        .sys_checkpoint = cp,
+        .sys_rel_cp = rel,
+        .defer_paged_for_sys = (rel > 0 and rem > 1 and !paged_active and cp <= paged_threshold),
+    };
 }
 
 /// Deferred post-prefill prefix snapshot payload shared across native runners

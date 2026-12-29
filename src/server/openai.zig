@@ -92,7 +92,7 @@ pub const ChatCompletionRequest = struct {
         role: []const u8,
         /// String content, or an array of content parts
         /// ({"type":"text","text":...} / {"type":"image_url","image_url":{"url":...}}).
-        content: std.json.Value,
+        content: std.json.Value = .null,
         /// Historical assistant tool calls (OpenAI shape), re-rendered into
         /// the model's native call format when building the prompt.
         tool_calls: ?std.json.Value = null,
@@ -797,8 +797,8 @@ const TokenPrefixEntry = struct {
     head_hash: u64,
     last_access: u64,
 };
-const token_prefix_cap = 4;
-var token_prefix_cache: [token_prefix_cap]?TokenPrefixEntry = .{ null, null, null, null };
+const token_prefix_cap = 16;
+var token_prefix_cache: [token_prefix_cap]?TokenPrefixEntry = .{null} ** token_prefix_cap;
 var token_prefix_access: u64 = 0;
 var token_prefix_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 

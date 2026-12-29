@@ -425,6 +425,14 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
         }
 
+        pub fn reclaimIdleMemory(self: *Self) usize {
+            self.clearPendingPrefixSave();
+            if (self.df2) |df2| df2.sync();
+            const freed: usize = self.prefix_slots.total_bytes;
+            self.prefix_slots.evictAll(self.allocator);
+            return freed;
+        }
+
         pub fn lastCachedPromptTokens(self: *const Self, slot: usize) usize {
             return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
         }
@@ -732,8 +740,23 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                             if (existing.last_logits_bf16.len == 0 and lp.len >= vocab) {
                                 if (self.allocator.dupe(u16, lp[0..vocab])) |lbuf| {
                                     existing.last_logits_bf16 = lbuf;
+                                    self.prefix_slots.addBytes(lbuf.len * @sizeOf(u16));
                                 } else |_| {}
                             }
+                        }
+                        if (want_l2) {
+                            const eff_ft: ?u32 = if (existing.has_first_token) existing.first_token_id else first_token_id;
+                            const eff_logits: ?[]const u16 = if (existing.last_logits_bf16.len > 0)
+                                existing.last_logits_bf16
+                            else
+                                last_logits_bf16;
+                            self.saveSnapshotToL2(
+                                tokens,
+                                existing.kv_snap,
+                                if (existing.df2_ring) |*r| r else null,
+                                eff_ft,
+                                eff_logits,
+                            );
                         }
                         self.prefix_slots.touch(idx);
                         return;
@@ -1075,19 +1098,17 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
             }
 
-            const sys_checkpoint: usize = blk_sys: {
-                if (is_new_prompt and (!self.prefix_slots.isDisabled() or self.prefix_l2 != null)) {
-                    if (prefix_table.findChatSystemBoundary(tokens, Traits.chat_boundary)) |cp| {
-                        // When DFlash2 is attached, observePrefillWindow skips chunks before
-                        // `tokens.len - ring_capacity`, so only snapshot the system boundary
-                        // while the ring still covers `[0..cp)` (or when DFlash2 is absent).
-                        if (cp > offset and (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity)) {
-                            break :blk_sys cp;
-                        }
-                    }
-                }
-                break :blk_sys 0;
-            };
+            // When DFlash2 is attached, observePrefillWindow skips chunks before
+            // `tokens.len - ring_capacity`, so cap system boundary tail to `ring_capacity`.
+            const sys_checkpoint = prefix_table.planSystemCheckpoint(
+                tokens,
+                offset,
+                is_new_prompt and (!self.prefix_slots.isDisabled() or self.prefix_l2 != null),
+                Traits.chat_boundary,
+                if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
+                false,
+                0,
+            ).sys_checkpoint;
 
             const next_tok = try self.runPrefillChunks(0, tokens, offset, sys_checkpoint, &self.pos, out_logits_f32);
             if (is_new_prompt) {
@@ -1107,6 +1128,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         }
 
         pub fn prefillSlot(self: *Self, slot: usize, tokens: []const u32) !u32 {
+            self.flushPendingPrefixSave();
             if (self.df2) |df2| df2.sync();
             if (slot > 1) return error.InvalidSlot;
             if (slot == 0) {

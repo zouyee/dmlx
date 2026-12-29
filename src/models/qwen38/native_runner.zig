@@ -693,8 +693,15 @@ pub const Qwen38NativeRunner = struct {
     pub fn reclaimIdleMemory(self: *Qwen38NativeRunner) usize {
         self.pending_prefix_save = false;
         q38_nv.qwen38_native_sync(self.eng);
+        if (self.df2) |d| d.sync();
         var freed: usize = self.prefix_slots.total_bytes;
         self.prefix_slots.evictAll(self.allocator);
+        if (self.extra_slot) |es| {
+            freed += es.gdn_slabs.conv.total_bytes + es.gdn_slabs.ssm.total_bytes;
+            for (&es.attn_states) |*s| freed += s.k_cache.nbytes() + s.v_cache.nbytes();
+            es.deinit(self.allocator, &self.rt);
+            self.extra_slot = null;
+        }
         if (self.pending_reset) {
             q38_nv.qwen38_native_paged_kv_reset(self.eng);
         }
@@ -925,29 +932,18 @@ pub const Qwen38NativeRunner = struct {
         }
 
         const matched_offset = tokens.len - run_tokens.len;
-        const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt and total_vis_rows == 0 and (!self.prefix_slots.isDisabled() or self.l2 != null)) {
-                if (prefix_table.findChatSystemBoundary(tokens, .{
-                    .start_tok = 248045,
-                    .end_tok = 248046,
-                    .min_tokens = 64,
-                    .min_prefix = 32,
-                    .min_tail = 8,
-                    .min_turn_ends = 2,
-                })) |cp| {
-                    if (cp > matched_offset and (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity)) {
-                        break :blk_sys cp;
-                    }
-                }
-            }
-            break :blk_sys 0;
-        };
-        const sys_rel_cp: usize = if (sys_checkpoint > matched_offset) sys_checkpoint - matched_offset else 0;
-        // Delay promoting to PagedKvStore past a <=threshold system checkpoint so the system
-        // prompt still caches into L1 RAM even when total prompt > 4K or L2 NVMe is disabled.
-        const defer_paged_for_sys = (sys_rel_cp > 0 and run_tokens.len > 1 and
-            !q38_nv.qwen38_native_paged_kv_active(self.eng) and
-            sys_checkpoint <= paged_kv_mod.pagedThresholdTokens());
+        const cp_plan = prefix_table.planSystemCheckpoint(
+            tokens,
+            matched_offset,
+            is_new_prompt and total_vis_rows == 0 and (!self.prefix_slots.isDisabled() or self.l2 != null),
+            .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 64, .min_prefix = 32, .min_tail = 8, .min_turn_ends = 2 },
+            if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
+            q38_nv.qwen38_native_paged_kv_active(self.eng),
+            paged_kv_mod.pagedThresholdTokens(),
+        );
+        const sys_checkpoint = cp_plan.sys_checkpoint;
+        const sys_rel_cp = cp_plan.sys_rel_cp;
+        const defer_paged_for_sys = cp_plan.defer_paged_for_sys;
         try self.ensureAttnCapsSynced(&self.attn_states, @intCast(if (defer_paged_for_sys) sys_rel_cp else run_tokens.len));
 
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
@@ -1475,10 +1471,10 @@ pub const Qwen38NativeRunner = struct {
                     dt_b[i] = bt_toks[1][i];
                     dp_b[i] = bt_pars[1][i];
                 }
-                const cap_a = len_a;
+                const cap_a = @min(max_per, total_budget - len_b);
                 self.spec.graftDraftTree(&dt_a, &dp_a, &len_a);
                 len_a = @min(len_a, cap_a);
-                const cap_b = len_b;
+                const cap_b = @min(max_per, total_budget - len_a);
                 es.spec.graftDraftTree(&dt_b, &dp_b, &len_b);
                 len_b = @min(len_b, cap_b);
             } else if (!byp_a) {

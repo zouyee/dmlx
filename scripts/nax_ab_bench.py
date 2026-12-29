@@ -53,11 +53,24 @@ def read_kv_prefix_stats(log_path: Path) -> tuple[int, int]:
 
 
 DEFAULT_MODELS = [
-    ("qwen38_27b", "~/.cache/dmlx/models/Qwen3.8-27B-4bit", 18921),
-    ("qwen4_35b_a3b", "~/.cache/dmlx/models/Qwen4-35B-A3B-4bit", 18922),
-    ("gemma4_31b", "~/models/Gemma-4-31b-4bit", 18923),
-    ("muse_30b", "~/models/Muse-Glimmer-1.5-30B-MLX-4bit", 18924),
+    ("qwen38_27b", ["Qwen3.8-27B-4bit"], 18921),
+    ("qwen4_35b_a3b", ["Qwen4-35B-A3B-4bit"], 18922),
+    ("gemma4_31b", ["Gemma-4-31b-4bit", "gemma-4-31b-it-4bit"], 18923),
+    ("muse_30b", ["Muse-Glimmer-1.5-30B-MLX-4bit", "Muse-Glimmer-1.5-30B-4bit"], 18924),
 ]
+
+
+def resolve_model_dir(candidates: list[str]) -> Path:
+    roots: list[Path] = []
+    if env_home := os.environ.get("DMLX_MODEL_HOME"):
+        roots.append(Path(env_home).expanduser())
+    roots.extend([Path("~/.cache/dmlx/models").expanduser(), Path("~/models").expanduser()])
+    for root in roots:
+        for name in candidates:
+            p = root / name
+            if p.exists():
+                return p
+    return roots[0] / candidates[0]
 
 
 def wait_ready(base_url: str, proc: subprocess.Popen, timeout_s: float = 240.0) -> float:
@@ -320,8 +333,8 @@ def run_ab_for_model(
 
                 key_lines = [
                     ln for ln in log_text.splitlines()
-                    if any(k in ln.lower() for k in ("prefill_gemm", "ane_i=", "hybrid ane", "prefix cache hit", "speculative"))
-                ][:25]
+                    if any(k in ln.lower() for k in ("prefill_gemm", "metal4_mpp", "ane_i=", "hybrid ane", "prefix cache hit", "speculative"))
+                ][:200]
                 comp_toks = p_usage.get("completion_tokens", 0)
                 results[mode_name] = {
                     "ready_s": round(ready_s, 2),
@@ -432,10 +445,11 @@ def main() -> int:
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "models": {},
     }
-    for label, raw_path, port in DEFAULT_MODELS:
+    any_failed = False
+    for label, candidates, port in DEFAULT_MODELS:
         if selected and label not in selected:
             continue
-        path = Path(raw_path).expanduser()
+        path = resolve_model_dir(candidates)
         print(f"=== Benchmarking {label} ({path}) ===", flush=True)
         try:
             res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets)
@@ -445,6 +459,8 @@ def main() -> int:
                 "model": str(path),
                 "error": f"{type(exc).__name__}: {exc}",
             }
+        if res.get("status") == "FAIL":
+            any_failed = True
         summary["models"][label] = res
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         iso = res.get("prefix_disable_check")
@@ -467,7 +483,7 @@ def main() -> int:
             print(f"  {mname:14s} (ready={mdata.get('ready_s', 0.0)}s): {row_s}{pc_s}", flush=True)
 
     print(f"DONE -> {out_dir / 'summary.json'}", flush=True)
-    return 0
+    return 1 if any_failed else 0
 
 
 if __name__ == "__main__":

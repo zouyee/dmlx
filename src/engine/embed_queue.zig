@@ -17,10 +17,8 @@
 /// drain via atomic swap + reversal for FIFO).
 const std = @import("std");
 const rq_mod = @import("request_queue.zig");
+const cs_mod = @import("completion_signal.zig");
 const RequestQueue = rq_mod.RequestQueue;
-
-const ul_compare_and_wait: u32 = 0x00000001;
-const ul_wake_all: u32 = 0x00000101;
 
 /// One pending embedding task: raw token ids in, L2-normalized embedding
 /// out. Owned by the pushing fiber; must stay valid until `done` is set.
@@ -37,13 +35,11 @@ pub const EmbedTask = struct {
 
     pub fn markDone(self: *EmbedTask) void {
         self.done.store(1, .release);
-        _ = std.c.__ulock_wake(@bitCast(ul_wake_all), @ptrCast(&self.done), 0);
+        cs_mod.ulockWakeAll(&self.done);
     }
 
     pub fn waitDone(self: *EmbedTask) void {
-        while (self.done.load(.acquire) == 0) {
-            _ = std.c.__ulock_wait(@bitCast(ul_compare_and_wait), @ptrCast(&self.done), 0, 100_000);
-        }
+        cs_mod.ulockWaitFlag(&self.done);
     }
 };
 

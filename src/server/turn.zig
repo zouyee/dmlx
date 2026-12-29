@@ -87,6 +87,10 @@ pub const EngineTurn = struct {
         return self.req_state.completion.waitForToken(self.io);
     }
 
+    pub fn waitTokenBatch(self: *EngineTurn, out_buf: []engine.TokenEvent) !usize {
+        return self.req_state.completion.waitForTokenBatch(self.io, out_buf);
+    }
+
     /// Cancel an in-flight turn and drain queued token events so the engine
     /// stops referencing `req_state` before `deinit()`.
     pub fn abort(self: *EngineTurn) void {

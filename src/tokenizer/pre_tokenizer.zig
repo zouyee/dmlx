@@ -720,6 +720,14 @@ pub const PreTokenizer = union(enum) {
     ) error{OutOfMemory}!void {
         switch (self) {
             .sequence => |s| {
+                if (s.pretokenizers.len == 0) {
+                    try out.append(arena_alloc, text);
+                    return;
+                }
+                if (s.pretokenizers.len == 1) {
+                    try s.pretokenizers[0].preTokenizeInto(arena_alloc, text, out, byte_buf);
+                    return;
+                }
                 var cur = std.ArrayList([]const u8).empty;
                 var next = std.ArrayList([]const u8).empty;
                 var owned_buf = std.ArrayList(u8).empty;
@@ -732,6 +740,7 @@ pub const PreTokenizer = union(enum) {
                         for (cur.items) |tok| total_in += tok.len + 1;
                         owned_buf = std.ArrayList(u8).empty;
                         try owned_buf.ensureTotalCapacity(arena_alloc, total_in * 2);
+                        try next.ensureTotalCapacity(arena_alloc, cur.items.len);
                         for (cur.items) |tok| try pt.preTokenizeInto(arena_alloc, tok, &next, &owned_buf);
                     } else {
                         for (cur.items) |tok| try pt.preTokenizeInto(arena_alloc, tok, &next, null);
@@ -1120,10 +1129,12 @@ pub const SequenceNormalizer = struct {
     normalizers: []Normalizer,
 
     pub fn normalize(self: SequenceNormalizer, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        var current: []const u8 = try allocator.dupe(u8, text);
+        if (self.normalizers.len == 0) return try allocator.dupe(u8, text);
+        if (self.normalizers.len == 1) return self.normalizers[0].normalize(allocator, text);
+        var current: []const u8 = try self.normalizers[0].normalize(allocator, text);
         errdefer allocator.free(current);
 
-        for (self.normalizers) |norm| {
+        for (self.normalizers[1..]) |norm| {
             const next = try norm.normalize(allocator, current);
             allocator.free(current);
             current = next;

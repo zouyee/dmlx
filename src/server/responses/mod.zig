@@ -201,20 +201,48 @@ fn errorBodyStatus(allocator: std.mem.Allocator, body: []const u8) u16 {
 // until response.created. Trivial to add later if a client needs it.
 // ------------------------------------------------------------------
 
-/// Accumulate one token's text and emit the output_text.delta SSE event.
-fn deliverResponsesDelta(
+/// Accumulate one token's text and emit output_item.added (once) + output_text.delta.
+const ResponsesMsgEmitter = struct {
     sse: *sse_mod.SSEWriter,
     allocator: std.mem.Allocator,
+    item_buf: *std.ArrayList(u8),
     delta_buf: *std.ArrayList(u8),
     all_text: *std.ArrayList(u8),
-    token_text: []const u8,
     resp_id: []const u8,
     msg_id: []const u8,
-) !void {
-    try all_text.appendSlice(allocator, token_text);
-    try format.formatTextDeltaInto(delta_buf, allocator, resp_id, msg_id, token_text);
-    try sse.sendNamedEvent("response.output_text.delta", delta_buf.items);
-}
+    item_started: bool = false,
+
+    fn ensureStarted(self: *ResponsesMsgEmitter) !void {
+        if (self.item_started) return;
+        self.item_buf.clearRetainingCapacity();
+        try format.appendMessageItem(self.item_buf, self.allocator, self.msg_id, "");
+        const added_payload = try format.itemAddedPayload(self.allocator, self.resp_id, self.item_buf.items, 0);
+        defer self.allocator.free(added_payload);
+        try self.sse.sendNamedEvent("response.output_item.added", added_payload);
+        self.item_started = true;
+    }
+
+    fn emitText(self: *ResponsesMsgEmitter, token_text: []const u8) !void {
+        if (token_text.len == 0) return;
+        try self.ensureStarted();
+        try self.all_text.appendSlice(self.allocator, token_text);
+        try format.formatTextDeltaInto(self.delta_buf, self.allocator, self.resp_id, self.msg_id, token_text);
+        try self.sse.sendNamedEvent("response.output_text.delta", self.delta_buf.items);
+    }
+
+    fn finishItem(self: *ResponsesMsgEmitter) !void {
+        try self.ensureStarted();
+        const text_done = try format.textDonePayload(self.allocator, self.resp_id, self.msg_id, self.all_text.items);
+        defer self.allocator.free(text_done);
+        try self.sse.sendNamedEvent("response.output_text.done", text_done);
+
+        self.item_buf.clearRetainingCapacity();
+        try format.appendMessageItem(self.item_buf, self.allocator, self.msg_id, self.all_text.items);
+        const item_done = try format.itemDonePayload(self.allocator, self.resp_id, self.item_buf.items, 0);
+        defer self.allocator.free(item_done);
+        try self.sse.sendNamedEvent("response.output_item.done", item_done);
+    }
+};
 
 fn handleResponsesStream(
     allocator: std.mem.Allocator,
@@ -263,18 +291,23 @@ fn handleResponsesStream(
     const max_tokens = if (req.max_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
     const temperature = req.temperature orelse server_config.temperature;
     const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
+    const guided_schema = try openai_mod.guidedSchemaText(allocator, mut_req);
+    defer if (guided_schema) |text| allocator.free(text);
 
     const request_config = engine.RequestConfig{
         .prompt_tokens = prompt_tokens,
         .max_tokens = max_tokens,
         .temperature = temperature,
-        .top_k = server_config.top_k,
+        .top_k = if (req.top_k) |k| @as(usize, k) else server_config.top_k,
         .top_p = req.top_p orelse server_config.top_p,
+        .repetition_penalty = req.repetition_penalty orelse 1.0,
         .seed = seed,
         .stop_strings = req.stop,
-        .stop_tokens = state.stop_tokens,
+        .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
         .streaming = true,
         .model_name = req.model,
+        .guided_json_schema = guided_schema,
+        .guided_frame = openai_mod.guidedFrame(state),
         .vision = prepared.vision,
     };
 
@@ -302,7 +335,20 @@ fn handleResponsesStream(
     defer all_text.deinit(allocator);
     var delta_buf = std.ArrayList(u8).empty;
     defer delta_buf.deinit(allocator);
+    var item_buf = std.ArrayList(u8).empty;
+    defer item_buf.deinit(allocator);
+    var msg_emitter = ResponsesMsgEmitter{
+        .sse = &sse,
+        .allocator = allocator,
+        .item_buf = &item_buf,
+        .delta_buf = &delta_buf,
+        .all_text = &all_text,
+        .resp_id = resp_id,
+        .msg_id = msg_id,
+    };
+
     var finish_reason: []const u8 = "stop";
+    var early_stopped = false;
     const family = openai_mod.toolFamily(state, mut_req.model);
     const thinking_off = openai_mod.isThinkingDisabled(state, mut_req);
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
@@ -310,6 +356,10 @@ fn handleResponsesStream(
         if (family == .muse_glimmer and thinking_off) sp.startInContent();
     }
     defer if (structured) |*sp| sp.deinit();
+
+    const tool_marker: ?[]const u8 = if (effective_has_tools and structured == null) structured_output.toolOpenMarker(family) else null;
+    var tool_filter = structured_output.ToolMarkerFilter.init(allocator, tool_marker);
+    defer tool_filter.deinit();
 
     var think_filter = structured_output.QwenThinkFilter.init(allocator, (family == .qwen) and !thinking_off);
     defer think_filter.deinit();
@@ -338,16 +388,20 @@ fn handleResponsesStream(
             }
             defer think_filter.consume(think_consume);
             if (delta.len > 0) {
-                if (effective_has_tools) {
-                    try all_text.appendSlice(allocator, delta);
+                if (effective_has_tools and structured == null) {
+                    tool_filter.feed(delta, &msg_emitter, ResponsesMsgEmitter.emitText) catch |err| {
+                        turn.abort();
+                        return err;
+                    };
                 } else {
-                    deliverResponsesDelta(&sse, allocator, &delta_buf, &all_text, delta, resp_id, msg_id) catch |err| {
+                    msg_emitter.emitText(delta) catch |err| {
                         turn.abort();
                         return err;
                     };
                 }
             }
             if (early_stop) {
+                early_stopped = true;
                 turn.abort();
                 finish_reason = "stop";
                 break;
@@ -363,7 +417,7 @@ fn handleResponsesStream(
     turn.waitDoneAndRecordMetrics();
     const req_state = turn.req_state;
 
-    if (req_state.completion.hasError(io)) {
+    if (!early_stopped and req_state.completion.hasError(io)) {
         const err_msg = req_state.completion.getError(io) orelse "Generation failed";
         var escaped_err = std.ArrayList(u8).empty;
         defer escaped_err.deinit(allocator);
@@ -382,97 +436,85 @@ fn handleResponsesStream(
         return;
     }
 
-    // Tool turns: parse the buffered output; on any detected call emit
-    // function_call items, otherwise fall through to the plain-text path
-    // (the deltas were withheld, so emit the full text in one delta first).
+    // Tool turns: parse captured tool markup; on any detected call emit
+    // function_call items (after closing any streamed leading message item).
     if (effective_has_tools) {
-        const tool_text = if (structured) |*sp| sp.tool() else all_text.items;
-        if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
-            defer parse_result.deinit();
-            if (parse_result.calls.len > 0) {
-                var output = std.ArrayList(u8).empty;
-                defer output.deinit(allocator);
-                try output.append(allocator, '[');
-                for (parse_result.calls, 0..) |call, i| {
-                    if (i > 0) try output.append(allocator, ',');
-                    // Item id mirrors the chat-side call id so the client's
-                    // function_call_output call_id reference lines up.
-                    try format.appendFunctionCallItem(&output, allocator, call.id, call.id, call.function.name, call.function.arguments);
-                }
-                try output.append(allocator, ']');
+        if (structured == null and !tool_filter.buffering) {
+            try tool_filter.flushHoldback(&msg_emitter, ResponsesMsgEmitter.emitText);
+        }
+        const tool_text = if (structured) |*sp| sp.tool() else tool_filter.buffered.items;
+        if (tool_text.len > 0) {
+            if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
+                defer parse_result.deinit();
+                if (parse_result.calls.len > 0) {
+                    var output = std.ArrayList(u8).empty;
+                    defer output.deinit(allocator);
+                    try output.append(allocator, '[');
+                    var next_idx: usize = 0;
+                    if (msg_emitter.item_started) {
+                        try msg_emitter.finishItem();
+                        try format.appendMessageItem(&output, allocator, msg_id, all_text.items);
+                        next_idx = 1;
+                    }
+                    for (parse_result.calls, 0..) |call, i| {
+                        if (next_idx + i > 0) try output.append(allocator, ',');
+                        // Item id mirrors the chat-side call id so the client's
+                        // function_call_output call_id reference lines up.
+                        try format.appendFunctionCallItem(&output, allocator, call.id, call.id, call.function.name, call.function.arguments);
+                    }
+                    try output.append(allocator, ']');
 
-                var item_buf = std.ArrayList(u8).empty;
-                defer item_buf.deinit(allocator);
-                for (parse_result.calls, 0..) |call, i| {
-                    item_buf.clearRetainingCapacity();
-                    try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, "");
-                    const added_payload = try format.itemAddedPayload(allocator, resp_id, item_buf.items, i);
-                    defer allocator.free(added_payload);
-                    try sse.sendNamedEvent("response.output_item.added", added_payload);
+                    for (parse_result.calls, 0..) |call, i| {
+                        const out_idx = next_idx + i;
+                        item_buf.clearRetainingCapacity();
+                        try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, "");
+                        const added_payload = try format.itemAddedPayload(allocator, resp_id, item_buf.items, out_idx);
+                        defer allocator.free(added_payload);
+                        try sse.sendNamedEvent("response.output_item.added", added_payload);
 
-                    const args_done_payload = try format.functionCallArgumentsDonePayload(
+                        const args_done_payload = try format.functionCallArgumentsDonePayload(
+                            allocator,
+                            resp_id,
+                            call.id,
+                            out_idx,
+                            call.function.name,
+                            call.function.arguments,
+                        );
+                        defer allocator.free(args_done_payload);
+                        try sse.sendNamedEvent("response.function_call_arguments.done", args_done_payload);
+
+                        item_buf.clearRetainingCapacity();
+                        try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, call.function.arguments);
+                        const payload = try format.itemDonePayload(allocator, resp_id, item_buf.items, out_idx);
+                        defer allocator.free(payload);
+                        try sse.sendNamedEvent("response.output_item.done", payload);
+                    }
+
+                    const final_response = try format.formatResponseJson(
                         allocator,
                         resp_id,
-                        call.id,
-                        i,
-                        call.function.name,
-                        call.function.arguments,
+                        created,
+                        req.model,
+                        output.items,
+                        "stop",
+                        prompt_tokens.len,
+                        req_state.cached_prompt_tokens,
+                        req_state.token_count,
                     );
-                    defer allocator.free(args_done_payload);
-                    try sse.sendNamedEvent("response.function_call_arguments.done", args_done_payload);
-
-                    item_buf.clearRetainingCapacity();
-                    try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, call.function.arguments);
-                    const payload = try format.itemDonePayload(allocator, resp_id, item_buf.items, i);
-                    defer allocator.free(payload);
-                    try sse.sendNamedEvent("response.output_item.done", payload);
+                    defer allocator.free(final_response);
+                    if (store) try state.response_store.put(resp_id, final_response);
+                    const completed_payload = try format.completedPayload(allocator, final_response);
+                    defer allocator.free(completed_payload);
+                    try sse.sendNamedEvent("response.completed", completed_payload);
+                    return;
                 }
-
-                const final_response = try format.formatResponseJson(
-                    allocator,
-                    resp_id,
-                    created,
-                    req.model,
-                    output.items,
-                    "stop",
-                    prompt_tokens.len,
-                    req_state.cached_prompt_tokens,
-                    req_state.token_count,
-                );
-                defer allocator.free(final_response);
-                if (store) try state.response_store.put(resp_id, final_response);
-                const completed_payload = try format.completedPayload(allocator, final_response);
-                defer allocator.free(completed_payload);
-                try sse.sendNamedEvent("response.completed", completed_payload);
-                return;
             }
-        }
-        if (structured) |*sp| try all_text.appendSlice(allocator, sp.tool());
-        // No tool call detected: deliver the withheld text, wrapped in a
-        // message item so clients that track items by id (Codex errors on
-        // "OutputTextDelta without active item") stay consistent.
-        if (all_text.items.len > 0) {
-            var item_buf = std.ArrayList(u8).empty;
-            defer item_buf.deinit(allocator);
-            try format.appendMessageItem(&item_buf, allocator, msg_id, "");
-            const added_payload = try format.itemAddedPayload(allocator, resp_id, item_buf.items, 0);
-            defer allocator.free(added_payload);
-            try sse.sendNamedEvent("response.output_item.added", added_payload);
-
-            try format.formatTextDeltaInto(&delta_buf, allocator, resp_id, msg_id, all_text.items);
-            try sse.sendNamedEvent("response.output_text.delta", delta_buf.items);
-
-            item_buf.clearRetainingCapacity();
-            try format.appendMessageItem(&item_buf, allocator, msg_id, all_text.items);
-            const done_payload = try format.itemDonePayload(allocator, resp_id, item_buf.items, 0);
-            defer allocator.free(done_payload);
-            try sse.sendNamedEvent("response.output_item.done", done_payload);
+            // Marker or tool channel did not yield valid calls: deliver verbatim as text.
+            try msg_emitter.emitText(tool_text);
         }
     }
 
-    const done_payload = try format.textDonePayload(allocator, resp_id, msg_id, all_text.items);
-    defer allocator.free(done_payload);
-    try sse.sendNamedEvent("response.output_text.done", done_payload);
+    try msg_emitter.finishItem();
 
     const output_json = try format.buildTextOutputJson(allocator, msg_id, all_text.items);
     defer allocator.free(output_json);
@@ -492,6 +534,11 @@ fn handleResponsesStream(
     const completed_payload = try format.completedPayload(allocator, final_response);
     defer allocator.free(completed_payload);
     try sse.sendNamedEvent("response.completed", completed_payload);
+}
+
+test {
+    _ = translate;
+    _ = format;
 }
 
 test "errorBodyStatus maps server_error to 500, others to 400" {

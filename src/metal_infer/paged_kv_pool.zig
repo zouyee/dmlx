@@ -191,7 +191,7 @@ pub const PagedKvPipelines = struct {
     }
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, head_dim: u16, tag: [*:0]const u8) !PagedKvPipelines {
-        const names = switch (head_dim) {
+        const names: [13][*:0]const u8 = switch (head_dim) {
             128 => .{
                 "dmlx_kv_wht_rows_128",
                 "dmlx_kv_seal_block_hq8_128",
@@ -201,6 +201,11 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_sdpa_merge_hq8_128",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128",
                 "dmlx_kv_paged_promote_tail_128",
+                "dmlx_kv_paged_tail_copy",
+                "dmlx_kv_paged_tail_gather",
+                "dmlx_kv_topk_blocks",
+                "dmlx_kv_expand_super_cands",
+                "dmlx_kv_remap_cand_blocks",
             },
             256 => .{
                 "dmlx_kv_wht_rows_256",
@@ -211,6 +216,11 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_sdpa_merge_hq8_256",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256",
                 "dmlx_kv_paged_promote_tail_256",
+                "dmlx_kv_paged_tail_copy",
+                "dmlx_kv_paged_tail_gather",
+                "dmlx_kv_topk_blocks",
+                "dmlx_kv_expand_super_cands",
+                "dmlx_kv_remap_cand_blocks",
             },
             512 => .{
                 "dmlx_kv_wht_rows_512",
@@ -221,51 +231,43 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_sdpa_merge_hq8_512",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512",
                 "dmlx_kv_paged_promote_tail_512",
+                "dmlx_kv_paged_tail_copy",
+                "dmlx_kv_paged_tail_gather",
+                "dmlx_kv_topk_blocks",
+                "dmlx_kv_expand_super_cands",
+                "dmlx_kv_remap_cand_blocks",
             },
             else => return error.UnsupportedHeadDim,
         };
+        var psos: [13]?*anyopaque = .{null} ** 13;
+        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 13, tag);
         var out = PagedKvPipelines{
             .head_dim = head_dim,
-            .p_wht_rows = shim.makePso(dev, lib, names[0], tag),
-            .p_seal_hq8 = shim.makePso(dev, lib, names[1], tag),
-            .p_build_super = shim.makePso(dev, lib, names[2], tag),
-            .p_dcbox_score = shim.makePso(dev, lib, names[3], tag),
-            .p_sdpa_split = shim.makePso(dev, lib, names[4], tag),
-            .p_sdpa_merge = shim.makePso(dev, lib, names[5], tag),
-            .p_sdpa_merge_gated_f16 = shim.makePso(dev, lib, names[6], tag),
-            .p_promote_tail = shim.makePso(dev, lib, names[7], tag),
-            .p_tail_copy = shim.makePso(dev, lib, "dmlx_kv_paged_tail_copy", tag),
-            .p_tail_gather = shim.makePso(dev, lib, "dmlx_kv_paged_tail_gather", tag),
-            .p_topk_blocks = shim.makePso(dev, lib, "dmlx_kv_topk_blocks", tag),
-            .p_expand_super = shim.makePso(dev, lib, "dmlx_kv_expand_super_cands", tag),
-            .p_remap_cand = shim.makePso(dev, lib, "dmlx_kv_remap_cand_blocks", tag),
+            .p_wht_rows = psos[0],
+            .p_seal_hq8 = psos[1],
+            .p_build_super = psos[2],
+            .p_dcbox_score = psos[3],
+            .p_sdpa_split = psos[4],
+            .p_sdpa_merge = psos[5],
+            .p_sdpa_merge_gated_f16 = psos[6],
+            .p_promote_tail = psos[7],
+            .p_tail_copy = psos[8],
+            .p_tail_gather = psos[9],
+            .p_topk_blocks = psos[10],
+            .p_expand_super = psos[11],
+            .p_remap_cand = psos[12],
         };
-        if (out.p_wht_rows == null or out.p_seal_hq8 == null or out.p_build_super == null or
-            out.p_dcbox_score == null or out.p_sdpa_split == null or out.p_sdpa_merge == null or
-            out.p_sdpa_merge_gated_f16 == null or out.p_promote_tail == null or
-            out.p_tail_copy == null or out.p_tail_gather == null or
-            out.p_topk_blocks == null or out.p_expand_super == null or out.p_remap_cand == null)
-        {
-            out.deinit();
-            return error.PagedKvPipelineFailed;
+        for (psos) |p| {
+            if (p == null) {
+                out.deinit();
+                return error.PagedKvPipelineFailed;
+            }
         }
         return out;
     }
 
     pub fn deinit(self: *PagedKvPipelines) void {
-        shim.release(&self.p_wht_rows);
-        shim.release(&self.p_seal_hq8);
-        shim.release(&self.p_build_super);
-        shim.release(&self.p_dcbox_score);
-        shim.release(&self.p_sdpa_split);
-        shim.release(&self.p_sdpa_merge);
-        shim.release(&self.p_sdpa_merge_gated_f16);
-        shim.release(&self.p_promote_tail);
-        shim.release(&self.p_tail_copy);
-        shim.release(&self.p_tail_gather);
-        shim.release(&self.p_topk_blocks);
-        shim.release(&self.p_expand_super);
-        shim.release(&self.p_remap_cand);
+        vc.releasePrefixedFields(self, "p_");
         shim.release(&self.owned_lib);
     }
 
@@ -296,58 +298,6 @@ const PageChunk = struct {
     nbytes: usize,
 };
 
-/// Adaptive per-layer Query-Drift gate to avoid fixed-interval blind refreshes
-/// and keep hot decode steps on a single zero-sync Metal CommandBuffer.
-pub const DriftTracker = struct {
-    anchor: []f32 = &.{},
-    has_anchor: bool = false,
-    steps_since_refresh: u32 = 0,
-    drift_threshold: f32 = 0.92,
-    max_refresh_interval: u32 = 16,
-
-    pub fn init(allocator: std.mem.Allocator, dim: usize) !DriftTracker {
-        const buf = try allocator.alloc(f32, dim);
-        @memset(buf, 0);
-        return .{ .anchor = buf };
-    }
-
-    pub fn deinit(self: *DriftTracker, allocator: std.mem.Allocator) void {
-        if (self.anchor.len > 0) allocator.free(self.anchor);
-        self.anchor = &.{};
-        self.has_anchor = false;
-    }
-
-    pub fn reset(self: *DriftTracker) void {
-        self.has_anchor = false;
-        self.steps_since_refresh = 0;
-    }
-
-    /// Returns true if the query has drifted past `drift_threshold` or hit `max_refresh_interval`.
-    pub fn checkAndUpdate(self: *DriftTracker, q_vec: []const f32) bool {
-        if (q_vec.len != self.anchor.len or self.anchor.len == 0) return true;
-        var norm_sq: f32 = 0.0;
-        for (q_vec) |v| norm_sq += v * v;
-        if (norm_sq <= 1e-12) return false;
-        const inv_norm = 1.0 / @sqrt(norm_sq);
-
-        if (!self.has_anchor or self.steps_since_refresh >= self.max_refresh_interval) {
-            for (q_vec, 0..) |v, i| self.anchor[i] = v * inv_norm;
-            self.has_anchor = true;
-            self.steps_since_refresh = 0;
-            return true;
-        }
-        var dot_v: f32 = 0.0;
-        for (q_vec, 0..) |v, i| dot_v += (v * inv_norm) * self.anchor[i];
-        if (dot_v < self.drift_threshold) {
-            for (q_vec, 0..) |v, i| self.anchor[i] = v * inv_norm;
-            self.steps_since_refresh = 0;
-            return true;
-        }
-        self.steps_since_refresh += 1;
-        return false;
-    }
-};
-
 /// Token threshold at which single-slot sessions promote from compact BF16 slab
 /// to single-copy `PagedKvStore`. Zero when explicit RAM budget (`DMLX_KV_RAM_BUDGET_MB`)
 /// is configured for Mode B testing/tiering, or overridden via `DMLX_KV_PAGED_THRESHOLD`.
@@ -374,6 +324,76 @@ pub fn defaultKvRamBudgetBytes(weights_bytes: usize) usize {
     const baseline = weights_bytes +| runtime_reserve;
     if (safe_wired <= baseline + 512 * 1024 * 1024) return 512 * 1024 * 1024;
     return safe_wired - baseline;
+}
+
+/// Shared lifecycle helpers for engines owning `paged_kv`, `paged_psos`, and optional `paged_scratch`.
+pub fn configurePagedKv(
+    store_slot: *?*PagedKvStore,
+    enabled: *bool,
+    engaged: *bool,
+    max_seq_slot: *u32,
+    scratch_opt: ?*PagedKvStore.PagedKvScratch,
+    bits: i32,
+    max_seq: i32,
+    pso_ready: bool,
+) c_int {
+    if (bits == 8) {
+        if (!pso_ready) return -1;
+        const max_cap: u32 = if (max_seq > 0) @intCast(max_seq) else 262_144;
+        if (store_slot.*) |pkv| {
+            if (pkv.geom.max_seq < max_cap) {
+                pkv.deinit();
+                store_slot.* = null;
+                engaged.* = false;
+            }
+        }
+        enabled.* = true;
+        max_seq_slot.* = max_cap;
+        return 0;
+    }
+    enabled.* = false;
+    engaged.* = false;
+    if (store_slot.*) |pkv| {
+        pkv.deinit();
+        store_slot.* = null;
+    }
+    if (scratch_opt) |sc| sc.deinit();
+    return 0;
+}
+
+pub fn ensurePagedKvStore(
+    store_slot: *?*PagedKvStore,
+    psos: *PagedKvPipelines,
+    dev: *anyopaque,
+    geom: KvGeometry,
+    model_weight_bytes: usize,
+    residency_set: ?*anyopaque,
+    tag: [*:0]const u8,
+) bool {
+    if (store_slot.* != null) return true;
+    if (psos.p_seal_hq8 == null) {
+        psos.* = PagedKvPipelines.initFromDevice(dev, geom.head_dim, tag) catch return false;
+    }
+    const budget = defaultKvRamBudgetBytes(model_weight_bytes);
+    store_slot.* = PagedKvStore.init(std.heap.c_allocator, dev, geom, budget, residency_set) catch return false;
+    return true;
+}
+
+pub fn storeHasColdBlocks(store_opt: ?*const PagedKvStore, engaged: bool) bool {
+    const pkv = store_opt orelse return false;
+    if (!engaged or pkv.mode != .tiered_nvme) return false;
+    for (pkv.layers) |*ly| {
+        if (ly.cold_block_count > 0) return true;
+    }
+    return false;
+}
+
+pub fn storeWillEvictOnAdd(store_opt: ?*const PagedKvStore, engaged: bool, old_kv_len: u32, add_tokens: u32) bool {
+    if (!engaged) return false;
+    const pkv = store_opt orelse return false;
+    const old_sealed = old_kv_len >> 4;
+    const new_blks = ((old_kv_len + add_tokens) >> 4) -| old_sealed;
+    return pkv.willEvictOnSeal(old_sealed, new_blks);
 }
 
 /// Per-layer paged KV container with incremental 16 KiB chunks, resident
@@ -407,8 +427,8 @@ pub const PagedKvLayer = struct {
 
     // Active hot working set for Tier-0 zero-sync Mode B steps.
     active_blocks: std.ArrayListUnmanaged(u32) = .empty,
-    drift: DriftTracker = .{},
     cold_block_count: u32 = 0,
+    drift_steps: u32 = 0,
     drift_pending_refresh: bool = true,
 
     pub const TAIL_ROT_ROW0: usize = 80;
@@ -439,7 +459,6 @@ pub const PagedKvLayer = struct {
 
         const init_blocks: u32 = @min(geom.maxBlocks(), 256);
         try self.ensureBlockMetaCap(allocator, dev, geom, init_blocks, residency_set);
-        self.drift = try DriftTracker.init(allocator, @as(usize, geom.head_dim));
         return self;
     }
 
@@ -482,7 +501,6 @@ pub const PagedKvLayer = struct {
         self.slot_to_block.deinit(allocator);
         self.free_slots.deinit(allocator);
         self.active_blocks.deinit(allocator);
-        self.drift.deinit(allocator);
         self.* = .{};
     }
 
@@ -650,8 +668,8 @@ pub const PagedKvLayer = struct {
             self.free_slots.appendAssumeCapacity(@intCast(s));
         }
         self.active_blocks.clearRetainingCapacity();
-        self.drift.reset();
         self.cold_block_count = 0;
+        self.drift_steps = 0;
         self.drift_pending_refresh = true;
     }
 
@@ -665,14 +683,24 @@ pub const PagedKvLayer = struct {
     ) usize {
         if (self.chunks.items.len <= keep_chunks) return 0;
         const addrs: [*]u64 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(self.b_chunk_addrs).?));
+        // Unregister and commit Metal residency BEFORE releasing MTLBuffers or freeing backing VM pages.
+        if (residency_set) |rset| {
+            var any_removed = false;
+            var rid = self.chunks.items.len;
+            while (rid > keep_chunks) {
+                rid -= 1;
+                if (self.chunks.items[rid].mtl_buf) |b| {
+                    mtl.dmlx_mtl_residency_remove(rset, b);
+                    any_removed = true;
+                }
+            }
+            if (any_removed) mtl.dmlx_mtl_residency_commit(rset);
+        }
         var freed_bytes: usize = 0;
         var cid = self.chunks.items.len;
         while (cid > keep_chunks) {
             cid -= 1;
             var ch = &self.chunks.items[cid];
-            if (residency_set) |rset| {
-                if (ch.mtl_buf) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            }
             shim.release(&ch.mtl_buf);
             free(@ptrCast(ch.host_ptr));
             addrs[cid] = 0;
@@ -923,7 +951,7 @@ pub const PagedKvStore = struct {
                     rec.on_disk.store(false, .release);
                 }
                 ly.active_blocks.clearRetainingCapacity();
-                ly.drift.reset();
+                ly.drift_steps = 0;
                 ly.drift_pending_refresh = true;
                 self.updatePinsForLayer(ly);
             }
@@ -1825,11 +1853,13 @@ pub const PagedKvStore = struct {
                 .attn_scale = attn_scale,
             };
             var ec = shim.EncoderCache{};
+            const gqa = n_heads / self.geom.n_kv_heads;
+            const grp_y: u32 = if (gqa >= 1 and gqa <= 16 and (n_heads % gqa) == 0) gqa else 1;
             vc.CmdEncoder.init(enc, &ec).runTg(
                 psos.p_sdpa_split,
                 .{ q_rot, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, scratch.b_top_blocks, tail_k_rot orelse dummy, tail_v_rot orelse dummy, row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
-                .{ n_heads, S, 8 },
-                .{ 32, 1, 1 },
+                .{ n_heads / grp_y, S, 8 },
+                .{ 32, grp_y, 1 },
             );
             mtl.dmlx_mtl_enc_end(enc);
         }
@@ -2111,11 +2141,13 @@ pub const PagedKvStore = struct {
             .is_tree = is_tree_mode,
             .attn_scale = attn_scale,
         };
+        const gqa = n_heads / self.geom.n_kv_heads;
+        const grp_y: u32 = if (gqa >= 1 and gqa <= 16 and (n_heads % gqa) == 0) gqa else 1;
         ce.runTgB(
             psos.p_sdpa_split,
             .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
-            .{ n_heads, sub_s, 8 },
-            .{ 32, 1, 1 },
+            .{ n_heads / grp_y, sub_s, 8 },
+            .{ 32, grp_y, 1 },
         );
         if (gated_out) |go| {
             const g_off = go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16);

@@ -438,5 +438,10 @@ test {
     _ = detokenize;
     _ = response_store;
     _ = state;
+    _ = websocket;
+    _ = realtime_protocol;
+    _ = realtime;
+    _ = @import("server/audio.zig");
+    _ = @import("server/turn.zig");
     _ = @import("server/inkling_output.zig");
 }

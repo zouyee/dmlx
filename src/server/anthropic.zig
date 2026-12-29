@@ -616,7 +616,7 @@ pub fn handleAnthropicMessages(
             };
             if (event) |e| {
                 defer if (e.token_text.len > 0) allocator.free(e.token_text);
-                if (e.token_text.len > 0) ka.stop();
+                if (e.token_text.len > 0 or e.is_final) ka.stop();
                 var early_stop = false;
                 if (structured) |*sp| {
                     if (e.token_text.len > 0 or e.is_final) {

@@ -131,6 +131,7 @@ const DmlxPrefillGemmImpl = struct {
     gpu_cores: u32 = 20,
     shared_rt: ?*rt_mod.c_api.DmlxMetalRuntime = null,
     refcount: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    scratch_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
 
     // Fixed-size 4-slot ring (2 MiB/slot covers 100% of base_tgs<=96 Split-K shapes).
     // Buffers are allocated at most once per slot and never reallocated/freed mid-CB
@@ -150,6 +151,8 @@ const DmlxPrefillGemmImpl = struct {
     fn ensureSplitKBuf(self: *DmlxPrefillGemmImpl, need_bytes: usize) ?*anyopaque {
         if (need_bytes > SPLITK_SLOT_BYTES) return null;
         const dev = self.dev orelse return null;
+        _ = std.c.pthread_mutex_lock(&self.scratch_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.scratch_mu);
         const slot = self.splitk_ring_idx;
         self.splitk_ring_idx = (slot + 1) & 3;
         if (self.splitk_bufs[slot]) |existing| return existing;
@@ -160,6 +163,8 @@ const DmlxPrefillGemmImpl = struct {
 
     fn ensureGatedScratch(self: *DmlxPrefillGemmImpl, need_bytes: usize) bool {
         if (need_bytes == 0) return false;
+        _ = std.c.pthread_mutex_lock(&self.scratch_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.scratch_mu);
         if (self.gated_scratch_g != null and self.gated_scratch_u != null and self.gated_scratch_bytes >= need_bytes) return true;
         const dev = self.dev orelse return false;
         const retire_count: usize = @as(usize, @intFromBool(self.gated_scratch_g != null)) +
@@ -182,6 +187,7 @@ const DmlxPrefillGemmImpl = struct {
     }
 
     fn deinit(self: *DmlxPrefillGemmImpl) void {
+        _ = std.c.pthread_mutex_destroy(&self.scratch_mu);
         for (&self.splitk_bufs) |*b| shim.release(b);
         shim.release(&self.gated_scratch_g);
         shim.release(&self.gated_scratch_u);
@@ -755,10 +761,11 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
                 dispatches[0].setBuf(4, part_buf, 0);
                 dispatches[0].setBytes(5, &sk_prm);
 
+                const n_vec4: u32 = (N + 3) / 4;
                 dispatches[1] = .{
                     .pso = g.pso_splitk_reduce,
-                    .grid = .{ N, M, 1 },
-                    .tg = .{ @min(@as(u32, 32), N), @min(@as(u32, 8), M), 1 },
+                    .grid = .{ n_vec4, M, 1 },
+                    .tg = .{ @min(@as(u32, 32), n_vec4), @min(@as(u32, 8), M), 1 },
                     .use_threads = 1,
                 };
                 dispatches[1].setBuf(0, part_buf, 0);

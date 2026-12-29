@@ -93,12 +93,7 @@ pub const dsv4_moe_tests = @import("models/deepseek_v4/moe_executor.zig");
 pub const dsv4_dspark_tests = @import("models/deepseek_v4/dspark.zig");
 pub const dsv4_runner_tests = @import("models/deepseek_v4/runner.zig");
 pub const c_abi_leaves_tests = @import("metal_infer/c_abi_leaves.zig");
-pub const shared_ops_exports = @import("metal_infer/shared_ops_exports.zig");
 pub const p0_invariants_tests = @import("tests/p0_invariants_tests.zig");
-
-comptime {
-    _ = shared_ops_exports;
-}
 
 test {
     _ = host_tensor_tests;
@@ -172,7 +167,22 @@ test {
     _ = structured_output_tests;
     _ = audio_vad_tests;
     _ = audio_aec_tests;
+    _ = @import("audio/backend.zig");
+    _ = @import("audio/mlx_audio_worker.zig");
+    _ = @import("catalog.zig");
+    _ = @import("connect.zig");
+    _ = @import("gpu_lock.zig");
+    _ = @import("engine/dual_sam.zig");
+    _ = @import("engine/mtp_depth_controller.zig");
+    _ = @import("engine/request_queue.zig");
+    _ = @import("models/common/draft_tree.zig");
+    _ = @import("models/inkling2/native_runner.zig");
+    _ = @import("models/muse_glimmer/native_runner.zig");
+    _ = @import("models/qwen38/adapter.zig");
+    _ = @import("tokenizer/bpe.zig");
     _ = metal_runtime_tests;
+    _ = nvme_kv_tier_tests;
+    _ = paged_kv_pool_tests;
     _ = metal_prefill_gemm_tests;
     _ = metal_prefill_attn_tests;
     _ = metal_lmhead_tests;
@@ -188,6 +198,9 @@ test {
     _ = dsv4_dspark_tests;
     _ = dsv4_runner_tests;
     _ = c_abi_leaves_tests;
-    _ = shared_ops_exports;
+    _ = @import("metal_infer/metal_shim.zig");
+    _ = @import("metal_infer/metal_kv_cache.zig");
+    _ = @import("metal_infer/metal_gqa_decode.zig");
+    _ = @import("metal_infer/qwen4_ane.zig");
     _ = p0_invariants_tests;
 }

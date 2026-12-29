@@ -302,7 +302,9 @@ pub const Qwen4NativeRunner = struct {
     fn configureTapsInPlace(self: *Qwen4NativeRunner, tap_ids: []const usize, capture_qsa_topk: bool) !void {
         var layers: [qwen4_nv.Q4_MAX_TAPS]i32 = .{-1} ** qwen4_nv.Q4_MAX_TAPS;
         const cnt = @min(tap_ids.len, qwen4_nv.Q4_MAX_TAPS);
-        for (0..cnt) |i| layers[i] = @intCast(tap_ids[i]);
+        // qwen4_verify captures tap_layers[i] at layer entry (post previous layer residual),
+        // matching fillModelDesc (`native_weights.zig`), so layer k output maps to k + 1.
+        for (0..cnt) |i| layers[i] = @intCast(tap_ids[i] + 1);
         if (qwen4_nv.qwen4_native_set_taps(self.eng, @intCast(cnt), &layers, if (capture_qsa_topk) 1 else 0) != 0) {
             return error.Qwen4NativeEngineCreateFailed;
         }
@@ -578,8 +580,17 @@ pub const Qwen4NativeRunner = struct {
     pub fn reclaimIdleMemory(self: *Qwen4NativeRunner) usize {
         self.pending_prefix_save = false;
         qwen4_nv.qwen4_native_sync(self.eng);
+        if (self.df2) |d| d.sync();
         var freed: usize = self.prefix_store.cache.total_bytes;
         self.prefix_store.cache.evictAll(self.allocator);
+        for (&self.extra_slots) |*es| {
+            if (es.*) |*s| {
+                freed += s.states.conv_slab.total_bytes + s.states.ssm_slab.total_bytes;
+                for (s.states.full) |*f| freed += f.k_cache.nbytes() + f.v_cache.nbytes();
+                s.deinit();
+                es.* = null;
+            }
+        }
         if (self.pending_reset) {
             qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
         }
@@ -856,7 +867,6 @@ pub const Qwen4NativeRunner = struct {
 
         // Wait for any pending async GPU clears from reset() before running compute.
         self.rt.waitPendingClears();
-        try self.ensureTailCapsSynced(&self.states, @intCast(run_tokens.len));
 
         const n_full = self.states.full.len;
         const btopk = self.qsaBtopk();
@@ -865,24 +875,19 @@ pub const Qwen4NativeRunner = struct {
         var last_res: PrefillChunkResult = .{};
 
         const matched_offset = tokens.len - run_tokens.len;
-        const sys_checkpoint: usize = blk_sys: {
-            if (is_new_prompt and !self.prefix_store.isDisabled()) {
-                if (prefix_table.findChatSystemBoundary(tokens, .{
-                    .start_tok = 248045,
-                    .end_tok = 248046,
-                    .min_tokens = 48,
-                    .min_prefix = 32,
-                    .min_tail = 4,
-                    .min_turn_ends = 2,
-                })) |cp| {
-                    if (cp > matched_offset and (self.df2 == null or (tokens.len - cp) < Qwen4NativeDFlash2.ring_capacity)) {
-                        break :blk_sys cp;
-                    }
-                }
-            }
-            break :blk_sys 0;
-        };
-        const sys_rel_cp: usize = if (sys_checkpoint > matched_offset) sys_checkpoint - matched_offset else 0;
+        const cp_plan = prefix_table.planSystemCheckpoint(
+            tokens,
+            matched_offset,
+            is_new_prompt and !self.prefix_store.isDisabled(),
+            .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
+            if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
+            qwen4_nv.qwen4_native_paged_kv_active(self.eng),
+            paged_kv_mod.pagedThresholdTokens(),
+        );
+        const sys_checkpoint = cp_plan.sys_checkpoint;
+        const sys_rel_cp = cp_plan.sys_rel_cp;
+        const defer_paged_for_sys = cp_plan.defer_paged_for_sys;
+        try self.ensureTailCapsSynced(&self.states, @intCast(if (defer_paged_for_sys) sys_rel_cp else run_tokens.len));
         const prefill_chunk = runtime_config.prefillChunkSizeForMoe(256).chunk_tokens;
         if (run_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < run_tokens.len) {
@@ -917,6 +922,9 @@ pub const Qwen4NativeRunner = struct {
                 ) catch |err| {
                     std.log.warn("[qwen4_native] system-boundary prefix save failed: {}", .{err});
                 };
+                if (defer_paged_for_sys and pos_off + chunk_len < run_tokens.len) {
+                    try self.ensureTailCapsSynced(&self.states, @intCast(run_tokens.len - (pos_off + chunk_len)));
+                }
             }
 
             if (is_last) last_res = res;
@@ -1294,6 +1302,7 @@ pub const Qwen4NativeRunner = struct {
     }
 
     pub fn prefillSlot(self: *Qwen4NativeRunner, slot: usize, tokens: []const u32) !u32 {
+        self.flushPendingPrefixSave();
         if (slot == 0) {
             try self.reset();
             return self.forwardTokens(tokens, null);

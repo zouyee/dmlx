@@ -136,12 +136,19 @@ pub fn handleStreamingCompletion(
 
     var stream_finished = false;
     var early_stopped = false;
-    while (true) {
-        const event = turn.waitToken() catch {
+    var ev_batch: [16]engine.TokenEvent = undefined;
+    outer: while (true) {
+        const n_ev = turn.waitTokenBatch(&ev_batch) catch {
             turn.abort();
-            break;
+            break :outer;
         };
-        if (event) |e| {
+        if (n_ev == 0) break :outer;
+        var consumed: usize = 0;
+        defer for (ev_batch[consumed..n_ev]) |rem| {
+            if (rem.token_text.len > 0) allocator.free(rem.token_text);
+        };
+        for (ev_batch[0..n_ev]) |e| {
+            consumed += 1;
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             var text: []const u8 = e.token_text;
             if (structured) |*sp| {
@@ -154,11 +161,11 @@ pub fn handleStreamingCompletion(
                     early_stopped = true;
                     stream_finished = true;
                     turn.abort();
-                    break;
+                    break :outer;
                 }
                 if (e.is_final) {
                     stream_finished = true;
-                    break;
+                    break :outer;
                 }
                 continue;
             }
@@ -232,7 +239,7 @@ pub fn handleStreamingCompletion(
                             return;
                         };
                         stream_finished = true;
-                        break;
+                        break :outer;
                     }
                 } else {
                     try tool_filter.buffered.appendSlice(allocator, text);
@@ -261,7 +268,7 @@ pub fn handleStreamingCompletion(
                     };
                 }
                 stream_finished = true;
-                break;
+                break :outer;
             }
             ka.stop();
             sse_mod.formatSSEChunkInto(&chunk_buf, allocator, completion_id, created, escaped_model.items, "content", text, finish_str) catch |err| {
@@ -275,10 +282,8 @@ pub fn handleStreamingCompletion(
 
             if (e.is_final) {
                 stream_finished = true;
-                break;
+                break :outer;
             }
-        } else {
-            break;
         }
     }
 

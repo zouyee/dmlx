@@ -565,8 +565,9 @@ pub const EngineLoop = struct {
                     i += 1;
                     continue;
                 }
-                if (i == self.pending_head) return self.popPendingSerial();
-                return self.pending_serial.orderedRemove(i);
+                const picked = if (i == self.pending_head) self.popPendingSerial().? else self.pending_serial.orderedRemove(i);
+                picked.start_time_ns = @intCast(std.c.mach_absolute_time());
+                return picked;
             }
             i += 1;
         }
@@ -708,6 +709,7 @@ pub const EngineLoop = struct {
                     if (!r.completion.isDone(st.loop.io)) r.completion.deliverError(st.loop.io, msg);
                 }
                 if (st.owned[s]) {
+                    if (err_msg == null) logRequestCompletion(st.loop.io, r);
                     r.markEngineDone();
                 } else if (!st.initial_released.*) {
                     st.initial_released.* = true;
@@ -861,6 +863,13 @@ pub const EngineLoop = struct {
         }
 
         while (true) {
+            if (!self.running.load(.acquire) or isShutdownRequested()) {
+                for (0..max_slots) |s| {
+                    if (st.reqs[s] != null) st.releaseSlot(s, "Server shutting down");
+                }
+                return;
+            }
+            if (self.model.embed == null) self.drainEmbedTasks();
             var has_decoding = false;
             for (0..max_slots) |s| {
                 if (st.phase[s] == .decoding) {

@@ -750,17 +750,6 @@ void dmlx_mtl_enc_execute_icb(
     [e executeCommandsInBuffer:(__bridge id<MTLIndirectCommandBuffer>)icb withRange:NSMakeRange(start, count)];
 }
 
-void dmlx_mtl_cmdbuf_keep_alive(void *cb, void *obj) {
-    if (!cb || !obj) return;
-    @autoreleasepool {
-        id kept = (__bridge id)obj;
-        [(__bridge id<MTLCommandBuffer>)cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            (void)done;
-            (void)kept;
-        }];
-    }
-}
-
 void *dmlx_mtl_event_create(void *dev) {
     if (!dev) return NULL;
     @autoreleasepool {
@@ -783,16 +772,6 @@ void *dmlx_mtl_shared_event_listener_create(const char *label) {
         MTLSharedEventListener *l = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
         return l ? (void *)CFBridgingRetain(l) : NULL;
     }
-}
-
-uint64_t dmlx_mtl_shared_event_signaled_value(void *event) {
-    if (!event) return 0;
-    return [(__bridge id<MTLSharedEvent>)event signaledValue];
-}
-
-void dmlx_mtl_shared_event_set_signaled_value(void *event, uint64_t value) {
-    if (!event) return;
-    [(__bridge id<MTLSharedEvent>)event setSignaledValue:value];
 }
 
 int dmlx_mtl_shared_event_wait_host(void *event, void *listener, uint64_t value, uint64_t timeout_ms) {
