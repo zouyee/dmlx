@@ -306,7 +306,7 @@ pub const StructuredSplitter = union(enum) {
 
     pub fn startInContent(self: *StructuredSplitter) void {
         switch (self.*) {
-            .inkling => {},
+            .inkling => |*sp| sp.startInContent(),
             .muse_glimmer => |*sp| sp.startInContent(),
             .gemma4 => |*sp| sp.startInContent(),
         }

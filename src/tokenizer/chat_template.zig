@@ -467,7 +467,6 @@ pub const ChatTemplate = struct {
     }
 
     fn applyInkling(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8, empty_think: bool, result: *std.ArrayList(u8)) !void {
-        _ = add_generation_prompt;
         const level = if (empty_think)
             "0"
         else if (reasoning_effort) |e|
@@ -550,6 +549,9 @@ pub const ChatTemplate = struct {
             }
         }
         if (!effort_emitted) try appendInklingEffort(self.allocator, result, level);
+        if (add_generation_prompt and (empty_think or std.mem.eql(u8, level, "0"))) {
+            try result.appendSlice(self.allocator, "<|message_model|><|content_text|>");
+        }
     }
 
     fn appendInklingEffort(allocator: std.mem.Allocator, result: *std.ArrayList(u8), level: []const u8) !void {
@@ -1128,7 +1130,8 @@ test "applyInkling: reasoning effort, tool declare and tool turn follow the jinj
     defer allocator.free(no_think);
     try std.testing.expectEqualStrings(
         "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>" ++
-            "<|message_user|><|content_text|>Weather?<|end_message|>",
+            "<|message_user|><|content_text|>Weather?<|end_message|>" ++
+            "<|message_model|><|content_text|>",
         no_think,
     );
 }

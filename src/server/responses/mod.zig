@@ -353,7 +353,7 @@ fn handleResponsesStream(
     const thinking_off = openai_mod.isThinkingDisabled(state, mut_req);
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     if (structured) |*sp| {
-        if (family == .muse_glimmer and thinking_off) sp.startInContent();
+        if (thinking_off) sp.startInContent();
     }
     defer if (structured) |*sp| sp.deinit();
 

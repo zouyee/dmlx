@@ -1013,10 +1013,10 @@ pub fn generateChatCompletionParsed(
     const guided_schema = try guidedSchemaText(allocator, req);
     defer if (guided_schema) |text| allocator.free(text);
     const live_family = toolFamily(state, req.model);
-    const muse_thinking_off = (live_family == .muse_glimmer) and isThinkingDisabled(state, req);
+    const thinking_off = isThinkingDisabled(state, req);
     var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), live_family) else null;
     if (live_structured) |*sp| {
-        if (muse_thinking_off) sp.startInContent();
+        if (thinking_off) sp.startInContent();
     }
     defer if (live_structured) |*sp| sp.deinit();
 
@@ -1108,7 +1108,7 @@ pub fn generateChatCompletionParsed(
     else
         null;
     if (post_structured) |*sp| {
-        if (family == .muse_glimmer and isThinkingDisabled(state, req)) sp.startInContent();
+        if (thinking_off) sp.startInContent();
     }
     defer if (post_structured) |*sp| sp.deinit();
     if (live_structured) |*sp| {

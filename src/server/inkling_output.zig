@@ -87,3 +87,14 @@ test "Splitter: truncated tool block is closed on finish" {
     try std.testing.expectEqualStrings("<|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{\"x\":1<|end_message|>", sp.tool.items);
     try std.testing.expectEqual(@as(usize, 0), sp.content.items.len);
 }
+
+test "Splitter: startInContent captures direct text when prompt pre-opens content_text" {
+    const allocator = std.testing.allocator;
+    var sp = Splitter.init(allocator);
+    defer sp.deinit();
+    sp.startInContent();
+    try sp.feed("COBALT-3141-START QUARTZ-2718-END<|end_message|><|content_model_end_sampling|>");
+    try sp.finish();
+    try std.testing.expectEqualStrings("COBALT-3141-START QUARTZ-2718-END", sp.content.items);
+    try std.testing.expectEqual(@as(usize, 0), sp.reasoning.items.len);
+}

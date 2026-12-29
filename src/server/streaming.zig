@@ -130,7 +130,7 @@ pub fn handleStreamingCompletion(
 
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), tool_family);
     if (structured) |*sp| {
-        if (tool_family == .muse_glimmer and openai_mod.isThinkingDisabled(state, req)) sp.startInContent();
+        if (openai_mod.isThinkingDisabled(state, req)) sp.startInContent();
     }
     defer if (structured) |*sp| sp.deinit();
 

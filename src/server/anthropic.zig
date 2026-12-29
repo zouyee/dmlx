@@ -570,7 +570,7 @@ pub fn handleAnthropicMessages(
 
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     if (structured) |*sp| {
-        if (family == .muse_glimmer and thinking_off) sp.startInContent();
+        if (thinking_off) sp.startInContent();
     }
     defer if (structured) |*sp| sp.deinit();
 
