@@ -103,8 +103,8 @@ def evaluate_summary(
     base_models = extract_models(base) if base else {}
 
     lines.append(f"# Benchmark Triage ({cur.get('host', '?')} @ {cur.get('timestamp', '?')})\n")
-    lines.append("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | Prefix 4K | Parity |")
-    lines.append("| --- | --- | ---: | ---: | ---: | --- | --- |")
+    lines.append("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | 8K tok/s | Prefix 4K | Parity |")
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
 
     evaluated_models = 0
     for label, mdata in models.items():
@@ -164,9 +164,11 @@ def evaluate_summary(
             t256 = bm.get(256, {}).get("prefill_tok_s", 0.0)
             t1k = bm.get(1024, {}).get("prefill_tok_s", 0.0)
             t4k = bm.get(4096, {}).get("prefill_tok_s", 0.0)
+            t8k = bm.get(8192, {}).get("prefill_tok_s", 0.0)
+            t8k_s = f"{t8k:.1f}" if t8k > 0 else "-"
             pc = md.get("prefix_4k")
             pc_s = f"{pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else "-"
-            lines.append(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {pc_s} | {parity_label} |")
+            lines.append(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {t8k_s} | {pc_s} | {parity_label} |")
 
             # Every cold prefill trial (not just best) must not silently consume cached tokens.
             for row in md.get("prefill", []):
@@ -231,13 +233,52 @@ def evaluate_summary(
                                 "LONG_CONTEXT_CLIFF",
                                 f"{mname} 4K ({t4k:.1f}) < {min_ratio:.2f} * 1K ({t1k:.1f})",
                             ))
+                # Cross-threshold (4K -> 8K) prefill decay check to catch PagedKV or chunk-bucket cliffs.
+                if t4k > 0 and t8k > 0:
+                    r84 = t8k / t4k
+                    base_r84 = None
+                    if b_entry and "modes" in b_entry and eff_auto in b_entry["modes"]:
+                        bb = best_by_target(b_entry["modes"][eff_auto])
+                        b4k = bb.get(4096, {}).get("prefill_tok_s", 0.0)
+                        b8k = bb.get(8192, {}).get("prefill_tok_s", 0.0)
+                        if b4k > 0 and b8k > 0:
+                            base_r84 = b8k / b4k
+                    if base_r84 is not None:
+                        if r84 < 0.85 * base_r84:
+                            anomalies.append((
+                                label,
+                                "LONG_CONTEXT_CLIFF",
+                                f"{mname} 8K/4K ratio {r84:.2f} < 0.85 * baseline {base_r84:.2f}",
+                            ))
+                    else:
+                        min_r84 = 0.65 if mdata.get("is_full_attn") else 0.78
+                        if r84 < min_r84:
+                            anomalies.append((
+                                label,
+                                "LONG_CONTEXT_CLIFF",
+                                f"{mname} 8K ({t8k:.1f}) < {min_r84:.2f} * 4K ({t4k:.1f})",
+                            ))
+                # Long-context decode scaling check (1K -> 8K) to catch bandwidth/KV-tier cliffs.
+                dc = md.get("decode_curve")
+                if isinstance(dc, dict):
+                    d1k = float((dc.get("1024") or {}).get("decode_tok_s") or 0.0)
+                    d8k = float((dc.get("8192") or {}).get("decode_tok_s") or 0.0)
+                    if d1k > 0 and d8k > 0:
+                        rd = d8k / d1k
+                        min_rd = 0.60 if mdata.get("is_full_attn") else 0.70
+                        if rd < min_rd:
+                            anomalies.append((
+                                label,
+                                "DECODE_CONTEXT_CLIFF",
+                                f"{mname} 8K decode ({d8k:.1f}) < {min_rd:.2f} * 1K decode ({d1k:.1f})",
+                            ))
 
         # Cross-mode checks
         if "gpu_mpp0" in modes and "gpu_mpp1_nax" in modes:
             b0 = best_by_target(modes["gpu_mpp0"])
             b1 = best_by_target(modes["gpu_mpp1_nax"])
             min_gain = 1.35 if is_moe_model(label, mdata) else 1.50
-            for tgt in (1024, 4096, 16384):
+            for tgt in (1024, 4096, 8192, 16384):
                 v0 = b0.get(tgt, {}).get("prefill_tok_s", 0.0)
                 v1 = b1.get(tgt, {}).get("prefill_tok_s", 0.0)
                 if v0 > 0 and v1 / v0 < min_gain:
@@ -250,7 +291,7 @@ def evaluate_summary(
         if "gpu_mpp1_nax" in modes and eff_auto and eff_auto in modes:
             bg = best_by_target(modes["gpu_mpp1_nax"])
             ba = best_by_target(modes[eff_auto])
-            for tgt in (256, 1024, 4096, 16384):
+            for tgt in (256, 1024, 4096, 8192, 16384):
                 vg = bg.get(tgt, {}).get("prefill_tok_s", 0.0)
                 va = ba.get(tgt, {}).get("prefill_tok_s", 0.0)
                 if vg > 0 and va < 0.96 * vg:
@@ -264,7 +305,7 @@ def evaluate_summary(
         if b_entry and "modes" in b_entry and eff_auto and eff_auto in modes:
             ba = best_by_target(modes[eff_auto])
             b_modes = b_entry["modes"]
-            for tgt in (256, 1024, 4096, 16384):
+            for tgt in (256, 1024, 4096, 8192, 16384):
                 b_best = max(
                     (best_by_target(b_modes[m]).get(tgt, {}).get("prefill_tok_s", 0.0) for m in b_modes),
                     default=0.0,

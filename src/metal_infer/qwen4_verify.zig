@@ -2189,6 +2189,35 @@ fn encodeQ4PagedHq8Sdpa(
     tail_len: u32,
     apc: u32,
 ) void {
+    if (e.paged_kv.?.usePrefillMma(S, n_phys_blocks, is_tree, 16) and !is_sparse) {
+        e.paged_kv.?.encodePagedPrefillMma(
+            enc,
+            ec,
+            &e.paged_psos,
+            ly,
+            e.b_full_q,
+            0,
+            tail_k_rot,
+            tail_k_off,
+            tail_v_rot,
+            tail_v_off,
+            null,
+            0,
+            e.b_full_gated,
+            0,
+            .{ .gate_buf = e.b_full_all, .gate_row_stride = apc, .gate_head_stride = 512, .gate_head_offset = 256, .out_is_f16 = false },
+            0,
+            S,
+            16,
+            n_phys_blocks,
+            n_phys_blocks,
+            false,
+            tail_len,
+            tail_len + S,
+            0.0625,
+        );
+        return;
+    }
     ly.bindChunkResources(enc, false);
     const ce = vc.CmdEncoder.init(enc, ec);
     const prm = [6]u32{ S, n_phys_blocks, block_topk, if (is_sparse) 1 else 0, if (is_tree) 1 else 0, tail_len };

@@ -110,6 +110,48 @@ def http_json(url: str, payload: dict, timeout_s: float = 300.0) -> tuple[dict, 
     return body, time.monotonic() - t0
 
 
+def http_stream_decode(url: str, payload: dict, timeout_s: float = 300.0) -> dict:
+    """Measure exact TTFT and pure decode throughput via SSE streaming."""
+    req_payload = dict(payload)
+    req_payload["stream"] = True
+    req_payload["stream_options"] = {"include_usage": True}
+    data = json.dumps(req_payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    t0 = time.monotonic()
+    first_tok_t: float | None = None
+    chunks = 0
+    usage: dict = {}
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            body_s = line[5:].strip()
+            if not body_s or body_s == "[DONE]":
+                continue
+            obj = json.loads(body_s)
+            if isinstance(obj.get("usage"), dict) and obj["usage"]:
+                usage = obj["usage"]
+            choices = obj.get("choices") or []
+            delta = choices[0].get("delta", {}) if choices else {}
+            if delta.get("content") or delta.get("reasoning_content"):
+                if first_tok_t is None:
+                    first_tok_t = time.monotonic()
+                chunks += 1
+    t_end = time.monotonic()
+    ttft_s = (first_tok_t - t0) if first_tok_t is not None else (t_end - t0)
+    gen_s = max(0.0, t_end - (first_tok_t or t_end))
+    comp_toks = int(usage.get("completion_tokens") or chunks)
+    decode_tok_s = round(max(comp_toks - 1, 1) / gen_s, 1) if gen_s > 0 and comp_toks > 1 else 0.0
+    return {
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": comp_toks,
+        "ttft_s": round(ttft_s, 4),
+        "gen_s": round(gen_s, 4),
+        "decode_tok_s": decode_tok_s,
+    }
+
+
 def read_model_metadata(model_path: Path) -> dict:
     cfg_path = model_path / "config.json"
     if not cfg_path.exists():
@@ -278,8 +320,27 @@ def run_ab_for_model(
                     best = max(trials, key=lambda x: x["prefill_tok_s"])
                     pf_rows.append({"target": tgt, "trials": trials, "best": best})
 
-                # On auto_default, verify `--prefix-cache-mb 0 --prefix-cache-entries 0` truly blocks repeat reuse.
+                # On auto_default, verify `--prefix-cache-mb 0 --prefix-cache-entries 0` truly blocks repeat reuse
+                # and sample 1K vs 8K decode scaling when 8192 is in prefill_targets.
+                decode_curve: dict[str, dict] = {}
                 if mode_name == "auto_default":
+                    if 8192 in prefill_targets:
+                        for d_tgt in (1024, 8192):
+                            d_salt = f"dec_{label}_{d_tgt}_{int(time.time())}"
+                            d_prompt = make_unique_prompt(d_tgt, d_salt)
+                            decode_curve[str(d_tgt)] = http_stream_decode(
+                                f"http://127.0.0.1:{port}/v1/chat/completions",
+                                {
+                                    "model": model_path.name,
+                                    "messages": [
+                                        {"role": "system", "content": f"Decode scaling {d_salt}."},
+                                        {"role": "user", "content": d_prompt + "\nList 40 prime numbers separated by spaces."},
+                                    ],
+                                    "max_tokens": 48,
+                                    "temperature": 0.0,
+                                    "chat_template_kwargs": {"enable_thinking": False},
+                                },
+                            )
                     rep_sys = make_unique_prompt(1536, f"disable_check_{label}_{int(time.time())}")
                     kv_before, l2_before = read_kv_prefix_stats(log_path)
                     b_r1, dt_r1 = http_json(
@@ -346,6 +407,8 @@ def run_ab_for_model(
                     "key_log_lines": key_lines,
                     "log": str(log_path),
                 }
+                if decode_curve:
+                    results[mode_name]["decode_curve"] = decode_curve
             finally:
                 stop_proc(proc)
 
@@ -432,13 +495,18 @@ def main() -> int:
     ap.add_argument("--bin", default="./zig-out/bin/dmlx", help="Path to dmlx binary")
     ap.add_argument("--out-dir", required=True, help="Output directory for logs and summary.json")
     ap.add_argument("--models", default="", help="Optional comma-separated subset of labels (e.g. qwen38_27b,qwen4_35b_a3b)")
+    ap.add_argument("--include-8k", action="store_true", help="Include 8192-token cold prefill and 1K vs 8K decode scaling points")
     ap.add_argument("--include-16k", action="store_true", help="Include 16384-token cold prefill point")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     selected = {s.strip() for s in args.models.split(",") if s.strip()}
-    prefill_targets = [256, 1024, 4096] + ([16384] if args.include_16k else [])
+    prefill_targets = [256, 1024, 4096]
+    if args.include_8k:
+        prefill_targets.append(8192)
+    if args.include_16k:
+        prefill_targets.append(16384)
 
     summary = {
         "host": os.uname().nodename,

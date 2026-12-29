@@ -253,6 +253,26 @@ class TriageBenchmarkTests(unittest.TestCase):
         _, a_auto = tb.evaluate_summary(doc, expect_nax=True)
         self.assertTrue(any(code == "AUTO_PARITY_MISMATCH" for _, code, _ in a_auto))
 
+    def test_8k_prefill_and_decode_cliffs_detected(self) -> None:
+        doc = _make_summary(label="qwen38_27b", nax_gain=2.5)
+        doc["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"].append(
+            {"target": 8192, "best": {"prefill_tok_s": 140.0, "cached_tokens": 0}}
+        )
+        doc["models"]["qwen38_27b"]["modes"]["auto_default"]["decode_curve"] = {
+            "1024": {"decode_tok_s": 18.0},
+            "8192": {"decode_tok_s": 10.0},
+        }
+        _, anomalies = tb.evaluate_summary(doc, expect_nax=True)
+        codes = {c for _, c, _ in anomalies}
+        self.assertIn("LONG_CONTEXT_CLIFF", codes)
+        self.assertIn("DECODE_CONTEXT_CLIFF", codes)
+
+        # Smooth physical decay passes cleanly.
+        doc["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][-1]["best"]["prefill_tok_s"] = 215.0
+        doc["models"]["qwen38_27b"]["modes"]["auto_default"]["decode_curve"]["8192"]["decode_tok_s"] = 16.5
+        _, ok_anoms = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertEqual(ok_anoms, [])
+
 
 if __name__ == "__main__":
     unittest.main()

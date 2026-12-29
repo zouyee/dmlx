@@ -163,6 +163,26 @@ pub const DmlxKvPagedSdpaParams = extern struct {
     attn_scale: f32,
 };
 
+pub const DmlxKvPagedPrefillMmaParams = extern struct {
+    S: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    gqa_ratio: u32,
+    n_blocks: u32,
+    n_iter_blocks: u32,
+    is_sparse: u32,
+    slot_bytes: u32,
+    v_byte_off: u32,
+    has_v: u32,
+    tail_len: u32,
+    tail_cap: u32,
+    gate_row_stride: u32,
+    gate_head_stride: u32,
+    gate_head_offset: u32,
+    q_blocks_per_tg: u32,
+    scale_log2: f32,
+};
+
 pub const PagedKvPipelines = struct {
     head_dim: u16 = 0,
     owned_lib: ?*anyopaque = null,
@@ -173,6 +193,9 @@ pub const PagedKvPipelines = struct {
     p_sdpa_split: ?*anyopaque = null,
     p_sdpa_merge: ?*anyopaque = null,
     p_sdpa_merge_gated_f16: ?*anyopaque = null,
+    p_prefill_mma_bf16: ?*anyopaque = null,
+    p_prefill_mma_bf16_gate: ?*anyopaque = null,
+    p_prefill_mma_f16_gate: ?*anyopaque = null,
     p_tail_copy: ?*anyopaque = null,
     p_tail_gather: ?*anyopaque = null,
     p_promote_tail: ?*anyopaque = null,
@@ -191,7 +214,7 @@ pub const PagedKvPipelines = struct {
     }
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, head_dim: u16, tag: [*:0]const u8) !PagedKvPipelines {
-        const names: [13][*:0]const u8 = switch (head_dim) {
+        const names: [16][*:0]const u8 = switch (head_dim) {
             128 => .{
                 "dmlx_kv_wht_rows_128",
                 "dmlx_kv_seal_block_hq8_128",
@@ -206,6 +229,9 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_topk_blocks",
                 "dmlx_kv_expand_super_cands",
                 "dmlx_kv_remap_cand_blocks",
+                "dmlx_kv_paged_prefill_mma_bf16_128",
+                "dmlx_kv_paged_prefill_mma_bf16_gate_128",
+                "dmlx_kv_paged_prefill_mma_f16_gate_128",
             },
             256 => .{
                 "dmlx_kv_wht_rows_256",
@@ -221,6 +247,9 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_topk_blocks",
                 "dmlx_kv_expand_super_cands",
                 "dmlx_kv_remap_cand_blocks",
+                "dmlx_kv_paged_prefill_mma_bf16_256",
+                "dmlx_kv_paged_prefill_mma_bf16_gate_256",
+                "dmlx_kv_paged_prefill_mma_f16_gate_256",
             },
             512 => .{
                 "dmlx_kv_wht_rows_512",
@@ -236,11 +265,14 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_topk_blocks",
                 "dmlx_kv_expand_super_cands",
                 "dmlx_kv_remap_cand_blocks",
+                "dmlx_kv_paged_prefill_mma_bf16_512",
+                "dmlx_kv_paged_prefill_mma_bf16_gate_512",
+                "dmlx_kv_paged_prefill_mma_f16_gate_512",
             },
             else => return error.UnsupportedHeadDim,
         };
-        var psos: [13]?*anyopaque = .{null} ** 13;
-        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 13, tag);
+        var psos: [16]?*anyopaque = .{null} ** 16;
+        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 16, tag);
         var out = PagedKvPipelines{
             .head_dim = head_dim,
             .p_wht_rows = psos[0],
@@ -256,6 +288,9 @@ pub const PagedKvPipelines = struct {
             .p_topk_blocks = psos[10],
             .p_expand_super = psos[11],
             .p_remap_cand = psos[12],
+            .p_prefill_mma_bf16 = psos[13],
+            .p_prefill_mma_bf16_gate = psos[14],
+            .p_prefill_mma_f16_gate = psos[15],
         };
         for (psos) |p| {
             if (p == null) {
@@ -1980,6 +2015,7 @@ pub const PagedKvStore = struct {
         gate_row_stride: u32,
         gate_head_stride: u32,
         gate_head_offset: u32,
+        out_is_f16: bool = true,
     };
 
     pub fn encodeTailCopy(
@@ -2102,6 +2138,116 @@ pub const PagedKvStore = struct {
         return true;
     }
 
+    /// Single-dispatch tiled Paged Hadamard-Q8 causal FlashAttention MMA with fused
+    /// in-register inverse FWHT and optional output gating (zero Split-K scratch traffic).
+    pub fn encodePagedPrefillMma(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        ly: *const PagedKvLayer,
+        q_rot: ?*anyopaque,
+        q_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        top_blocks: ?*anyopaque,
+        top_blocks_off: usize,
+        out_buf: ?*anyopaque,
+        o_off: usize,
+        gated_out: ?GatedOutDesc,
+        row_base_idx: u32,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        n_iter_blocks: u32,
+        is_sparse: bool,
+        tail_len: u32,
+        tail_cap: u32,
+        attn_scale: f32,
+    ) void {
+        const LOG2E: f32 = 1.4426950408889634;
+        const dummy = ly.b_slot_table;
+        ly.bindChunkResources(enc, false);
+        const gqa = n_heads / self.geom.n_kv_heads;
+        const is_split_d = (self.geom.head_dim == 512);
+        const s_blocks8: u32 = (S + 7) / 8;
+        const heads_per_tg_le256: u32 = @min(gqa, 8);
+        const q_blocks_per_tg: u32 = if (!is_split_d and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
+            @min(8 / heads_per_tg_le256, s_blocks8)
+        else
+            1;
+        const pso = if (gated_out) |go|
+            (if (go.out_is_f16) psos.p_prefill_mma_f16_gate else psos.p_prefill_mma_bf16_gate)
+        else
+            psos.p_prefill_mma_bf16;
+        const g_buf = if (gated_out) |go| go.gate_buf else q_rot;
+        const g_off = if (gated_out) |go|
+            go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16)
+        else
+            q_off;
+        const prm = DmlxKvPagedPrefillMmaParams{
+            .S = S,
+            .n_heads = n_heads,
+            .n_kv_heads = self.geom.n_kv_heads,
+            .gqa_ratio = gqa,
+            .n_blocks = n_blocks,
+            .n_iter_blocks = n_iter_blocks,
+            .is_sparse = if (is_sparse) 1 else 0,
+            .slot_bytes = @intCast(self.geom.blockDataBytes()),
+            .v_byte_off = @intCast(self.geom.vByteOffset()),
+            .has_v = if (self.geom.hasV()) 1 else 0,
+            .tail_len = tail_len,
+            .tail_cap = if (tail_k_rot != null) tail_cap else 0,
+            .gate_row_stride = if (gated_out) |go| go.gate_row_stride else 0,
+            .gate_head_stride = if (gated_out) |go| go.gate_head_stride else 0,
+            .gate_head_offset = if (gated_out) |go| go.gate_head_offset else 0,
+            .q_blocks_per_tg = q_blocks_per_tg,
+            .scale_log2 = attn_scale * LOG2E,
+        };
+        const grid: [3]u32 = if (is_split_d)
+            .{ self.geom.n_kv_heads * ((gqa + 3) / 4), s_blocks8, 1 }
+        else
+            .{ self.geom.n_kv_heads * ((gqa + 7) / 8), (s_blocks8 + q_blocks_per_tg - 1) / q_blocks_per_tg, 1 };
+        const split_heads_per_tg: u32 = @min(gqa, 4);
+        const tg: [3]u32 = if (is_split_d)
+            .{ split_heads_per_tg * 64, 1, 1 }
+        else
+            .{ heads_per_tg_le256 * q_blocks_per_tg * 32, 1, 1 };
+        vc.CmdEncoder.init(enc, ec).runTgB(
+            pso,
+            .{
+                vc.bo(q_rot, q_off),
+                ly.b_chunk_addrs,
+                ly.b_slot_table,
+                ly.b_block_scales,
+                if (is_sparse and top_blocks != null) vc.bo(top_blocks, top_blocks_off) else vc.bo(dummy, 0),
+                vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0),
+                vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0),
+                vc.bo(g_buf, g_off),
+                vc.bo(out_buf, o_off),
+                prm,
+            },
+            grid,
+            tg,
+        );
+    }
+
+    pub fn usePrefillMma(
+        self: *const PagedKvStore,
+        S: u32,
+        n_iter_blocks: u32,
+        is_tree: bool,
+        n_heads: u32,
+    ) bool {
+        if (is_tree) return false;
+        if (n_heads % self.geom.n_kv_heads != 0) return false;
+        const gqa = n_heads / self.geom.n_kv_heads;
+        if (gqa == 0 or gqa > 32) return false;
+        return S >= 16 or (S >= 8 and n_iter_blocks <= 32);
+    }
+
     fn encodeSdpaSubTile(
         self: *const PagedKvStore,
         enc: *anyopaque,
@@ -2131,6 +2277,36 @@ pub const PagedKvStore = struct {
         is_tree_mode: u32,
         attn_scale: f32,
     ) void {
+        const iter_blks = if (use_sparse) btopk else n_blocks;
+        if (self.usePrefillMma(sub_s, iter_blks, is_tree_mode != 0, n_heads)) {
+            self.encodePagedPrefillMma(
+                enc,
+                ec,
+                psos,
+                ly,
+                q_rot,
+                q_off,
+                tail_k_rot,
+                tail_k_off,
+                tail_v_rot,
+                tail_v_off,
+                if (use_sparse) scratch.b_dc_top_blocks else null,
+                top_blocks_off,
+                out_buf,
+                o_off,
+                gated_out,
+                row_base_idx,
+                sub_s,
+                n_heads,
+                n_blocks,
+                iter_blks,
+                use_sparse,
+                sub_tail_len,
+                tail_cap,
+                attn_scale,
+            );
+            return;
+        }
         const dummy = ly.b_slot_table;
         ly.bindChunkResources(enc, false);
         const ce = vc.CmdEncoder.init(enc, ec);
@@ -2233,6 +2409,35 @@ pub const PagedKvStore = struct {
         }
 
         const mode_b_sparse = (want_mode_b and ly.cold_block_count > 0 and self.geom.index_kind == .hadamard_dc_box);
+        if (!mode_b_sparse and self.usePrefillMma(S, n_blocks, is_tree, n_heads)) {
+            self.encodePagedPrefillMma(
+                enc_p.*.?,
+                ec,
+                psos,
+                ly,
+                q_rot,
+                q_rot_base_off,
+                tail_k_rot,
+                tail_k_off,
+                tail_v_rot,
+                tail_v_off,
+                null,
+                0,
+                out_buf,
+                out_base_off,
+                gated_out,
+                0,
+                S,
+                n_heads,
+                n_blocks,
+                n_blocks,
+                false,
+                tail_len,
+                tail_cap,
+                attn_scale,
+            );
+            return true;
+        }
         const local_start: u32 = if (n_blocks > self.local_blocks) n_blocks - self.local_blocks else 0;
 
         var s0: u32 = 0;
@@ -3091,7 +3296,7 @@ test "PagedKvStore promoteFromHeadMajorSlabs and gated/ungated tiled SDPA parity
 
     const geom = KvGeometry{
         .n_layers = 1,
-        .n_kv_heads = n_kv_heads,
+        .n_kv_heads = @intCast(n_kv_heads),
         .head_dim = hd,
         .layout = .gqa_kv,
         .index_kind = .hadamard_dc_box,
@@ -3291,7 +3496,7 @@ test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offse
     const hd: u16 = 128;
     const geom = KvGeometry{
         .n_layers = 1,
-        .n_kv_heads = n_kv_heads,
+        .n_kv_heads = @intCast(n_kv_heads),
         .head_dim = hd,
         .layout = .gqa_kv,
         .index_kind = .hadamard_dc_box,
@@ -3406,19 +3611,220 @@ test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offse
     try store.prepareBlocksForSeal(b_cur, 20);
     try std.testing.expectEqual(@as(usize, 24), store.evictableHotSlots(0)); // 64 - 4 sink - 16 local - 20 pinned
 
-    const S: u32 = 4;
-    const q_bytes = @as(usize, S) * n_heads * hd * 2;
-    const b_q = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
-    defer mtl.dmlx_mtl_release(b_q);
+    for ([_]u32{ 4, 16 }) |S| {
+        const q_bytes = @as(usize, S) * n_heads * hd * 2;
+        const b_q = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_q);
+        const b_out = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_out);
+        for (0..S * n_heads * hd) |i| vc.bufPtr(u16, b_q)[i] = toBf16((rand.float(f32) - 0.5) * 1.0);
+
+        var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.OutOfMemory;
+        defer shim.release(&cb);
+        var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.OutOfMemory;
+        var ec = shim.EncoderCache{};
+        const ok = store.encodePagedSdpaTiled(
+            &enc,
+            &cb,
+            queue,
+            &ec,
+            &psos,
+            &scratch,
+            0,
+            b_q,
+            0,
+            null,
+            0,
+            null,
+            0,
+            null,
+            b_out,
+            0,
+            null,
+            S,
+            n_heads,
+            store.sealed_blocks,
+            0,
+            0,
+            false,
+            1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+            0,
+        );
+        if (enc) |e| {
+            mtl.dmlx_mtl_enc_end(e);
+            mtl.dmlx_mtl_release(e);
+            enc = null;
+        }
+        try std.testing.expect(ok);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "modeb_sdpa_multirow"));
+        // Verify outputs are finite non-zero BF16 across all rows (both Split-K S=4 and MMA S=16).
+        const out_u16 = vc.bufConstPtr(u16, b_out);
+        for (0..S) |s| {
+            var row_energy: f32 = 0;
+            for (0..n_heads * hd) |j| {
+                const v: f32 = @bitCast(@as(u32, out_u16[s * n_heads * hd + j]) << 16);
+                try std.testing.expect(std.math.isFinite(v));
+                row_energy += @abs(v);
+            }
+            try std.testing.expect(row_energy > 0.01);
+        }
+    }
+}
+
+fn verifyPagedPrefillMmaParity(
+    dev: *anyopaque,
+    queue: *anyopaque,
+    hd: u16,
+    n_heads: u32,
+    n_kv_heads: u32,
+    S: u32,
+    n_sealed_blks: u32,
+    prior_tail: u32,
+    has_gate: bool,
+    out_is_f16: bool,
+    seed: u64,
+) !void {
+    const alloc = std.testing.allocator;
+    const geom = KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = @intCast(n_kv_heads),
+        .head_dim = hd,
+        .layout = .gqa_kv,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = 1024,
+    };
+    var psos = try PagedKvPipelines.initFromDevice(dev, hd, "test_paged_prefill_mma");
+    defer psos.deinit();
+    const store = try PagedKvStore.init(alloc, dev, geom, 16 * geom.chunkBytes(), null);
+    defer store.deinit();
+    var scratch: PagedKvStore.PagedKvScratch = .{};
+    defer scratch.deinit();
+    try std.testing.expect(scratch.ensureReady(dev, n_heads, n_kv_heads, hd, prior_tail + S + 16));
+
+    const sealed_toks: u32 = n_sealed_blks * 16;
+    const old_kv: u32 = sealed_toks + prior_tail;
+    const total_kv: u32 = old_kv + S;
+    const hd_u: usize = hd;
+    const toBf16 = struct {
+        fn f(x: f32) u16 {
+            return @truncate(@as(u32, @bitCast(x)) >> 16);
+        }
+    }.f;
+    const fromBf16 = struct {
+        fn f(bits: u16) f32 {
+            return @bitCast(@as(u32, bits) << 16);
+        }
+    }.f;
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    const k_ref = try alloc.alloc(f32, @as(usize, total_kv) * n_kv_heads * hd_u);
+    defer alloc.free(k_ref);
+    const v_ref = try alloc.alloc(f32, @as(usize, total_kv) * n_kv_heads * hd_u);
+    defer alloc.free(v_ref);
+    const q_ref = try alloc.alloc(f32, @as(usize, S) * n_heads * hd_u);
+    defer alloc.free(q_ref);
+    const g_ref = try alloc.alloc(f32, @as(usize, S) * n_heads * hd_u);
+    defer alloc.free(g_ref);
+
+    // 1. Seed head-major BF16 slabs for `old_kv` tokens and promote into PagedKvStore.
+    const slab_bytes = @as(usize, n_kv_heads) * old_kv * hd_u * 2;
+    const b_k_slab = shim.allocBuf(dev, slab_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k_slab);
+    const b_v_slab = shim.allocBuf(dev, slab_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v_slab);
+    const kp_s = vc.bufPtr(u16, b_k_slab);
+    const vp_s = vc.bufPtr(u16, b_v_slab);
+    for (0..old_kv) |t| {
+        for (0..n_kv_heads) |hk| {
+            for (0..hd_u) |d| {
+                const kb = toBf16((rand.float(f32) - 0.5) * 1.2);
+                const vb = toBf16((rand.float(f32) - 0.5) * 1.2);
+                kp_s[(hk * old_kv + t) * hd_u + d] = kb;
+                vp_s[(hk * old_kv + t) * hd_u + d] = vb;
+                k_ref[(t * n_kv_heads + hk) * hd_u + d] = fromBf16(kb);
+                v_ref[(t * n_kv_heads + hk) * hd_u + d] = fromBf16(vb);
+            }
+        }
+    }
+    const ks = [_]vc.BufSlice{.{ .buf = b_k_slab, .offset = 0 }};
+    const vs = [_]vc.BufSlice{.{ .buf = b_v_slab, .offset = 0 }};
+    const caps = [_]u32{old_kv};
+    try std.testing.expect(store.promoteFromHeadMajorSlabs(queue, &psos, &ks, &vs, &caps, old_kv, "test_mma_promote"));
+
+    // 2. Populate current chunk Q, K, V, and Gate in spatial domain; rotate Q and tail K/V with WHT.
+    const q_bytes = @as(usize, S) * n_heads * hd_u * 2;
+    const b_q_sp = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q_sp);
+    const b_q_rot = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q_rot);
+    const cur_kv_bytes = @as(usize, S) * n_kv_heads * hd_u * 2;
+    const b_ck_sp = shim.allocBuf(dev, cur_kv_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ck_sp);
+    const b_cv_sp = shim.allocBuf(dev, cur_kv_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_cv_sp);
+    const gate_stride: u32 = n_heads * @as(u32, hd) * 2;
+    const b_gate = shim.allocBuf(dev, @as(usize, S) * gate_stride * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_gate);
     const b_out = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
     defer mtl.dmlx_mtl_release(b_out);
-    for (0..S * n_heads * hd) |i| vc.bufPtr(u16, b_q)[i] = toBf16((rand.float(f32) - 0.5) * 1.0);
+
+    const qp = vc.bufPtr(u16, b_q_sp);
+    const gp = vc.bufPtr(u16, b_gate);
+    @memset(gp[0 .. @as(usize, S) * gate_stride], 0);
+    for (0..S) |s| {
+        for (0..n_heads) |h| {
+            for (0..hd_u) |d| {
+                const qb = toBf16((rand.float(f32) - 0.5) * 1.2);
+                const gb = toBf16((rand.float(f32) - 0.5) * 2.0);
+                qp[(s * n_heads + h) * hd_u + d] = qb;
+                gp[s * gate_stride + h * (2 * hd_u) + hd_u + d] = gb;
+                q_ref[(s * n_heads + h) * hd_u + d] = fromBf16(qb);
+                g_ref[(s * n_heads + h) * hd_u + d] = fromBf16(gb);
+            }
+        }
+    }
+    const ckp = vc.bufPtr(u16, b_ck_sp);
+    const cvp = vc.bufPtr(u16, b_cv_sp);
+    for (0..S) |s| {
+        for (0..n_kv_heads) |hk| {
+            for (0..hd_u) |d| {
+                const kb = toBf16((rand.float(f32) - 0.5) * 1.2);
+                const vb = toBf16((rand.float(f32) - 0.5) * 1.2);
+                ckp[(s * n_kv_heads + hk) * hd_u + d] = kb;
+                cvp[(s * n_kv_heads + hk) * hd_u + d] = vb;
+                k_ref[((old_kv + s) * n_kv_heads + hk) * hd_u + d] = fromBf16(kb);
+                v_ref[((old_kv + s) * n_kv_heads + hk) * hd_u + d] = fromBf16(vb);
+            }
+        }
+    }
 
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.OutOfMemory;
     defer shim.release(&cb);
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.OutOfMemory;
     var ec = shim.EncoderCache{};
-    const ok = store.encodePagedSdpaTiled(
+    const ce = vc.CmdEncoder.init(enc.?, &ec);
+    const ly = &store.layers[0];
+    const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+    if (prior_tail > 0) {
+        store.encodeTailCopy(enc.?, &ec, &psos, ly.b_tail_k, ly.b_tail_v, scratch.b_tk_rot, scratch.b_tv_rot, prior_tail, rot_row0, 0);
+    }
+    const tail_cur_off: usize = @as(usize, prior_tail) * n_kv_heads * hd_u * 2;
+    ce.runTg(psos.p_wht_rows, .{ b_q_sp, b_q_rot, n_heads, S, @as(u32, 1) }, .{ n_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
+    ce.runTg(psos.p_wht_rows, .{ b_ck_sp, vc.bo(scratch.b_tk_rot, tail_cur_off), n_kv_heads, S, @as(u32, 1) }, .{ n_kv_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
+    ce.runTg(psos.p_wht_rows, .{ b_cv_sp, vc.bo(scratch.b_tv_rot, tail_cur_off), n_kv_heads, S, @as(u32, 1) }, .{ n_kv_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const gated_desc: ?PagedKvStore.GatedOutDesc = if (has_gate) .{
+        .gate_buf = b_gate,
+        .gate_row_stride = gate_stride,
+        .gate_head_stride = 2 * @as(u32, hd),
+        .gate_head_offset = hd,
+        .out_is_f16 = out_is_f16,
+    } else null;
+    try std.testing.expect(store.usePrefillMma(S, store.sealed_blocks, false, n_heads));
+    try std.testing.expect(store.encodePagedSdpaTiled(
         &enc,
         &cb,
         queue,
@@ -3426,41 +3832,87 @@ test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offse
         &psos,
         &scratch,
         0,
-        b_q,
+        b_q_rot,
         0,
-        null,
+        scratch.b_tk_rot,
         0,
-        null,
+        scratch.b_tv_rot,
         0,
         null,
         b_out,
         0,
-        null,
+        gated_desc,
         S,
         n_heads,
         store.sealed_blocks,
-        0,
-        0,
+        prior_tail,
+        prior_tail + S,
         false,
-        1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+        scale,
         0,
-    );
-    if (enc) |e| {
-        mtl.dmlx_mtl_enc_end(e);
-        mtl.dmlx_mtl_release(e);
-        enc = null;
-    }
-    try std.testing.expect(ok);
-    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "modeb_sdpa_multirow"));
-    // Verify outputs are finite non-zero BF16 across all 4 rows.
-    const out_u16 = vc.bufConstPtr(u16, b_out);
+    ));
+    mtl.dmlx_mtl_enc_end(enc.?);
+    shim.release(&enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "test_paged_prefill_mma"));
+
+    const out_f16 = vc.bufConstPtr(f16, b_out);
+    const out_bf16 = vc.bufConstPtr(u16, b_out);
+    const gqa = n_heads / n_kv_heads;
+    const scores = try alloc.alloc(f32, total_kv);
+    defer alloc.free(scores);
+    var dot_ab: f64 = 0;
+    var norm_a: f64 = 0;
+    var norm_b: f64 = 0;
     for (0..S) |s| {
-        var row_energy: f32 = 0;
-        for (0..n_heads * hd) |j| {
-            const v: f32 = @bitCast(@as(u32, out_u16[s * n_heads * hd + j]) << 16);
-            try std.testing.expect(std.math.isFinite(v));
-            row_energy += @abs(v);
+        const kv_end = old_kv + s + 1;
+        for (0..n_heads) |h| {
+            const hk = h / gqa;
+            var max_sc: f32 = -std.math.inf(f32);
+            for (0..kv_end) |t| {
+                var dp: f32 = 0;
+                for (0..hd_u) |d| dp += q_ref[(s * n_heads + h) * hd_u + d] * k_ref[(t * n_kv_heads + hk) * hd_u + d];
+                scores[t] = dp * scale;
+                if (scores[t] > max_sc) max_sc = scores[t];
+            }
+            var lsum: f32 = 0;
+            for (0..kv_end) |t| {
+                scores[t] = @exp(scores[t] - max_sc);
+                lsum += scores[t];
+            }
+            for (0..hd_u) |d| {
+                var acc: f32 = 0;
+                for (0..kv_end) |t| acc += (scores[t] / lsum) * v_ref[(t * n_kv_heads + hk) * hd_u + d];
+                const expected: f64 = if (has_gate)
+                    @as(f64, acc) / (1.0 + @exp(-@as(f64, g_ref[(s * n_heads + h) * hd_u + d])))
+                else
+                    @as(f64, acc);
+                const idx = (s * n_heads + h) * hd_u + d;
+                const got: f64 = if (has_gate and out_is_f16)
+                    @floatCast(out_f16[idx])
+                else
+                    @floatCast(fromBf16(out_bf16[idx]));
+                dot_ab += expected * got;
+                norm_a += expected * expected;
+                norm_b += got * got;
+            }
         }
-        try std.testing.expect(row_energy > 0.01);
     }
+    const cos = dot_ab / (@sqrt(norm_a) * @sqrt(norm_b));
+    try std.testing.expect(cos > 0.999);
+}
+
+test "PagedKvStore tiled prefill MMA + in-register inverse FWHT matches CPU FP32 across HD=128/256/512" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(queue);
+
+    // Qwen3-Omni geometry (HD=128, ungated BF16, gqa=8, non-multiple-of-8 S=19)
+    try verifyPagedPrefillMmaParity(dev, queue, 128, 16, 2, 19, 3, 5, false, false, 0x128A);
+    // Qwen3.8 geometry (HD=256, gated FP16, gqa=6, non-multiple-of-8 S=19)
+    try verifyPagedPrefillMmaParity(dev, queue, 256, 24, 4, 19, 3, 5, true, true, 0x256B);
+    // Qwen4 geometry (HD=256, gated BF16, gqa=8, non-multiple-of-8 S=19)
+    try verifyPagedPrefillMmaParity(dev, queue, 256, 16, 2, 19, 3, 5, true, false, 0x256C);
+    // Split-D geometry (HD=512, ungated BF16, gqa=2, non-multiple-of-8 S=11)
+    try verifyPagedPrefillMmaParity(dev, queue, 512, 4, 2, 11, 2, 3, false, false, 0x512D);
 }
