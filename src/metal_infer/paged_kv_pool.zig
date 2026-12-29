@@ -3925,3 +3925,154 @@ test "PagedKvStore tiled prefill MMA + in-register inverse FWHT matches CPU FP32
     // Split-D geometry (HD=512, ungated BF16, gqa=2, non-multiple-of-8 S=11)
     try verifyPagedPrefillMmaParity(dev, queue, 512, 4, 2, 11, 2, 3, false, false, 0x512D);
 }
+
+test "AttnBench64K: PagedKvStore 8K/32K/64K GPU throughput (Qwen3.8 HD=256 + Qwen4 HD=256)" {
+    if (std.c.getenv("DMLX_ATTN_BENCH") == null) return error.SkipZigTest;
+    const mc = @import("mach_compat.zig");
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const BenchSpec = struct {
+        name: []const u8,
+        nh: u32,
+        nkv: u16,
+        hd: u16,
+        full_layers: u32,
+        out_is_f16: bool,
+    };
+    const specs = [_]BenchSpec{
+        .{ .name = "Qwen3.8-27B-HQ8", .nh = 24, .nkv = 4, .hd = 256, .full_layers = 16, .out_is_f16 = true },
+        .{ .name = "Qwen4-35B-HQ8", .nh = 16, .nkv = 2, .hd = 256, .full_layers = 10, .out_is_f16 = false },
+    };
+    const alloc = std.testing.allocator;
+    const S: u32 = 512;
+    const ctx_lens = [_]u32{ 8192, 32768, 65536 };
+    const max_blocks: u32 = 65536 / 16;
+
+    for (specs) |sp| {
+        const geom = KvGeometry{
+            .n_layers = 1,
+            .n_kv_heads = sp.nkv,
+            .head_dim = sp.hd,
+            .layout = .gqa_kv,
+        };
+        var psos = try PagedKvPipelines.initFromDevice(dev, sp.hd, "bench_paged_prefill_mma");
+        defer psos.deinit();
+        const ram_budget: usize = (@as(usize, max_blocks) + 64) * geom.blockDataBytes();
+        const store = try PagedKvStore.init(alloc, dev, geom, ram_budget, null);
+        defer store.deinit();
+        try store.prepareBlocksForSeal(0, max_blocks);
+
+        // Seed finite non-zero scales & Q8 page bytes in host-visible UMA buffers.
+        const ly = &store.layers[0];
+        const n_scales = @as(usize, ly.block_cap) * sp.nkv * 2;
+        @memset(vc.bufPtr(u16, ly.b_block_scales)[0..n_scales], 0x3b80); // ~0.004 bf16
+        for (ly.chunks.items) |ch| {
+            @memset(ch.host_ptr[0..ch.nbytes], 0x12);
+        }
+
+        const hd_u: usize = sp.hd;
+        const q_bytes = @as(usize, S) * sp.nh * hd_u * 2;
+        const tail_bytes = @as(usize, S) * sp.nkv * hd_u * 2;
+        const gate_stride: u32 = sp.nh * @as(u32, sp.hd) * 2;
+        const b_q = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_q);
+        const b_tk = shim.allocBuf(dev, tail_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_tk);
+        const b_tv = shim.allocBuf(dev, tail_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_tv);
+        const b_gate = shim.allocBuf(dev, @as(usize, S) * gate_stride * 2, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_gate);
+        const b_out = shim.allocBuf(dev, q_bytes, false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_out);
+        @memset(vc.bufPtr(u16, b_q)[0 .. q_bytes / 2], 0x3d4c);
+        @memset(vc.bufPtr(u16, b_tk)[0 .. tail_bytes / 2], 0x3d4c);
+        @memset(vc.bufPtr(u16, b_tv)[0 .. tail_bytes / 2], 0x3d4c);
+        @memset(vc.bufPtr(u16, b_gate)[0 .. @as(usize, S) * gate_stride], 0x3f80);
+
+        const gated_desc = PagedKvStore.GatedOutDesc{
+            .gate_buf = b_gate,
+            .gate_row_stride = gate_stride,
+            .gate_head_stride = 2 * @as(u32, sp.hd),
+            .gate_head_offset = sp.hd,
+            .out_is_f16 = sp.out_is_f16,
+        };
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(sp.hd)));
+
+        for (ctx_lens) |old_kv| {
+            const n_blks: u32 = old_kv / 16;
+            const runOnce = struct {
+                fn go(
+                    q: *anyopaque,
+                    st: *PagedKvStore,
+                    p: *const PagedKvPipelines,
+                    layer: *const PagedKvLayer,
+                    bq: *anyopaque,
+                    btk: *anyopaque,
+                    btv: *anyopaque,
+                    bo: *anyopaque,
+                    gd: PagedKvStore.GatedOutDesc,
+                    s_len: u32,
+                    nh: u32,
+                    nb: u32,
+                    sc: f32,
+                ) !void {
+                    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return error.OutOfMemory;
+                    defer shim.release(&cb);
+                    var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.OutOfMemory;
+                    var ec = shim.EncoderCache{};
+                    st.encodePagedPrefillMma(
+                        enc.?,
+                        &ec,
+                        p,
+                        layer,
+                        bq,
+                        0,
+                        btk,
+                        0,
+                        btv,
+                        0,
+                        null,
+                        0,
+                        bo,
+                        0,
+                        gd,
+                        0,
+                        s_len,
+                        nh,
+                        nb,
+                        nb,
+                        false,
+                        0,
+                        s_len,
+                        sc,
+                    );
+                    mtl.dmlx_mtl_enc_end(enc.?);
+                    shim.release(&enc);
+                    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "bench_paged_mma"));
+                }
+            }.go;
+
+            try runOnce(queue, store, &psos, ly, b_q, b_tk, b_tv, b_out, gated_desc, S, sp.nh, n_blks, scale);
+            var times_ms: [3]f64 = undefined;
+            for (&times_ms) |*tm| {
+                const t0 = mc.dmlx_awake_now_ns();
+                try runOnce(queue, store, &psos, ly, b_q, b_tk, b_tv, b_out, gated_desc, S, sp.nh, n_blks, scale);
+                const t1 = mc.dmlx_awake_now_ns();
+                tm.* = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+            }
+            std.mem.sort(f64, &times_ms, {}, std.sort.asc(f64));
+            const med_ms = times_ms[1];
+            const avg_kv = @as(f64, @floatFromInt(old_kv)) + @as(f64, @floatFromInt(S)) * 0.5;
+            const flops = 4.0 * @as(f64, @floatFromInt(S)) * avg_kv * @as(f64, @floatFromInt(sp.nh)) * @as(f64, @floatFromInt(sp.hd));
+            const tflops = flops / (med_ms * 1e9);
+            const attn_ms_per_tok = med_ms * @as(f64, @floatFromInt(sp.full_layers)) / @as(f64, @floatFromInt(S));
+            std.debug.print(
+                "[AttnBench64K] {s: <16} T={d: >5} S={d}: {d: >6.2} ms/layer | {d: >5.2} TFLOPS | {d: >5.2} ms/tok ({d}L)\n",
+                .{ sp.name, old_kv, S, med_ms, tflops, attn_ms_per_tok, sp.full_layers },
+            );
+        }
+    }
+}

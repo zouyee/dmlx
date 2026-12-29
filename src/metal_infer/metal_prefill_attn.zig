@@ -1018,3 +1018,108 @@ test "PrefillAttn low-GQA multi-q-block (Gemma4 HD=256 gqa=2) and HD=512 k_eq_v 
     }
     try std.testing.expect(max_diff < 1.5e-2);
 }
+
+test "AttnBench64K: PrefillAttn 8K/32K/64K GPU throughput (Gemma4 HD=512 + Muse HD=128)" {
+    if (std.c.getenv("DMLX_ATTN_BENCH") == null) return error.SkipZigTest;
+    const mc = @import("mach_compat.zig");
+    var rt = try rt_mod.MetalRuntime.init(0.5);
+    defer rt.deinit();
+    var attn = try PrefillAttn.init(&rt);
+    defer attn.deinit();
+
+    const BenchSpec = struct {
+        name: []const u8,
+        nh: u32,
+        nkv: u32,
+        hd: u32,
+        full_layers: u32,
+        kv_q8: bool,
+    };
+    const specs = [_]BenchSpec{
+        .{ .name = "Gemma4-31B-Q8", .nh = 32, .nkv = 4, .hd = 512, .full_layers = 10, .kv_q8 = true },
+        .{ .name = "Gemma4-31B-BF16", .nh = 32, .nkv = 4, .hd = 512, .full_layers = 10, .kv_q8 = false },
+        .{ .name = "Muse-30B-Q8", .nh = 32, .nkv = 2, .hd = 128, .full_layers = 13, .kv_q8 = true },
+        .{ .name = "Muse-30B-BF16", .nh = 32, .nkv = 2, .hd = 128, .full_layers = 13, .kv_q8 = false },
+    };
+    const S: u32 = 512;
+    const max_old_kv: u32 = 65536;
+    const max_total_kv: u32 = max_old_kv + S;
+    const ctx_lens = [_]u32{ 8192, 32768, 65536 };
+
+    for (specs) |sp| {
+        const q_bytes = @as(usize, S) * sp.nh * sp.hd * 2;
+        var bq = try rt.allocBuf(q_bytes, false);
+        defer rt.freeBuf(&bq);
+        var bo = try rt.allocBuf(q_bytes, false);
+        defer rt.freeBuf(&bo);
+        @memset(bq.asSlice(u16), f32ToBf16(0.05));
+
+        const elem_bytes: usize = if (sp.kv_q8) 1 else 2;
+        const kv_bytes = @as(usize, sp.nkv) * max_total_kv * sp.hd * elem_bytes;
+        var bk = try rt.allocBuf(kv_bytes, false);
+        defer rt.freeBuf(&bk);
+        var bv = try rt.allocBuf(kv_bytes, false);
+        defer rt.freeBuf(&bv);
+        if (sp.kv_q8) {
+            @memset(bk.asSlice(u8), 0x88);
+            @memset(bv.asSlice(u8), 0x84);
+        } else {
+            @memset(bk.asSlice(u16), f32ToBf16(0.05));
+            @memset(bv.asSlice(u16), f32ToBf16(0.05));
+        }
+
+        const n_groups: usize = sp.hd / 32;
+        const meta_bytes = if (sp.kv_q8) @as(usize, sp.nkv) * max_total_kv * n_groups * 4 else 64;
+        var bkm = try rt.allocBuf(meta_bytes, false);
+        defer rt.freeBuf(&bkm);
+        var bvm = try rt.allocBuf(meta_bytes, false);
+        defer rt.freeBuf(&bvm);
+        if (sp.kv_q8) {
+            const km_u32 = bkm.asSlice(u32);
+            const vm_u32 = bvm.asSlice(u32);
+            const sb_pack: u32 = @as(u32, f32ToBf16(0.01)) | (@as(u32, f32ToBf16(-1.28)) << 16);
+            @memset(km_u32, sb_pack);
+            @memset(vm_u32, sb_pack);
+        }
+
+        for (ctx_lens) |old_kv| {
+            var desc = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+            desc.q_buf = bq.raw.mtl_buf;
+            desc.k_slab = bk.raw.mtl_buf;
+            desc.v_slab = bv.raw.mtl_buf;
+            desc.out_buf = bo.raw.mtl_buf;
+            desc.S = S;
+            desc.old_kv_len = old_kv;
+            desc.kv_cap = max_total_kv;
+            desc.n_heads = sp.nh;
+            desc.n_kv_heads = sp.nkv;
+            desc.head_dim = sp.hd;
+            if (sp.kv_q8) {
+                desc.kv_is_q8 = 1;
+                desc.k_meta = bkm.raw.mtl_buf;
+                desc.v_meta = bvm.raw.mtl_buf;
+            }
+            // Warmup + 3 timed iterations (take median).
+            try attn.run(&desc);
+            var times_ms: [3]f64 = undefined;
+            for (&times_ms) |*tm| {
+                const t0 = mc.dmlx_awake_now_ns();
+                try attn.run(&desc);
+                const t1 = mc.dmlx_awake_now_ns();
+                tm.* = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+            }
+            std.mem.sort(f64, &times_ms, {}, std.sort.asc(f64));
+            const med_ms = times_ms[1];
+            const avg_kv = @as(f64, @floatFromInt(old_kv)) + @as(f64, @floatFromInt(S)) * 0.5;
+            const flops = 4.0 * @as(f64, @floatFromInt(S)) * avg_kv * @as(f64, @floatFromInt(sp.nh)) * @as(f64, @floatFromInt(sp.hd));
+            const tflops = flops / (med_ms * 1e9);
+            const attn_ms_per_tok = med_ms * @as(f64, @floatFromInt(sp.full_layers)) / @as(f64, @floatFromInt(S));
+            const out_sample = bf16ToF32(bo.asConstSlice(u16)[0]);
+            try std.testing.expect(std.math.isFinite(out_sample));
+            std.debug.print(
+                "[AttnBench64K] {s: <16} T={d: >5} S={d}: {d: >6.2} ms/layer | {d: >5.2} TFLOPS | {d: >5.2} ms/tok ({d}L)\n",
+                .{ sp.name, old_kv, S, med_ms, tflops, attn_ms_per_tok, sp.full_layers },
+            );
+        }
+    }
+}
