@@ -342,9 +342,11 @@ class TriageBenchmarkTests(unittest.TestCase):
     def test_fast_profile_and_32k_64k_targets(self) -> None:
         all_targets = [256, 1024, 4096, 8192, 32768, 65536]
         self.assertEqual(nab.mode_prefill_targets("gpu_mpp0", all_targets, "fast"), [1024])
+        self.assertEqual(nab.mode_prefill_targets("ane_mpp0", all_targets, "fast"), [256, 1024, 4096, 8192])
         self.assertEqual(nab.mode_prefill_targets("gpu_mpp1_nax", all_targets, "fast"), [256, 1024, 4096, 8192])
         self.assertEqual(nab.mode_prefill_targets("auto_default", all_targets, "fast"), all_targets)
         self.assertEqual(nab.mode_prefill_targets("gpu_mpp0", all_targets, "full"), [256, 1024, 4096, 8192])
+        self.assertEqual(nab.mode_prefill_targets("ane_mpp0", all_targets, "full"), [256, 1024, 4096, 8192])
         self.assertEqual(nab.mode_prefill_targets("auto_default", all_targets, "full"), all_targets)
 
         doc = _make_summary(label="gemma4_31b")
@@ -370,6 +372,63 @@ class TriageBenchmarkTests(unittest.TestCase):
         self.assertIn("32K tok/s", joined)
         self.assertIn("64K tok/s", joined)
         self.assertIn("64K:8.6", joined)
+
+    def test_select_ab_modes_mirrors_ane_policy(self) -> None:
+        dense_meta = {"num_experts": 1, "is_moe": False}
+        moe_meta = {"num_experts": 256, "is_moe": True}
+        self.assertEqual(
+            [m for m, _ in nab.select_ab_modes(non_nax=False, meta=dense_meta)],
+            ["gpu_mpp0", "ane_mpp0", "gpu_mpp1_nax", "auto_default"],
+        )
+        self.assertEqual(
+            [m for m, _ in nab.select_ab_modes(non_nax=False, meta=moe_meta)],
+            ["gpu_mpp0", "gpu_mpp1_nax", "auto_default"],
+        )
+        self.assertEqual(
+            [m for m, _ in nab.select_ab_modes(non_nax=True, meta=dense_meta)],
+            ["gpu_mpp0", "ane_mpp0", "auto_default"],
+        )
+        self.assertEqual(
+            [m for m, _ in nab.select_ab_modes(non_nax=True, meta=moe_meta)],
+            ["gpu_mpp0", "ane_mpp0", "auto_default"],
+        )
+
+    def test_ane_baseline_and_nax_overlay_gates(self) -> None:
+        doc = _make_summary(label="qwen38_27b", nax_gain=2.5)
+        entry = doc["models"]["qwen38_27b"]
+        entry["parity_ane_exact_match"] = True
+        entry["parity_ane_similarity"] = 1.0
+        entry["modes"]["ane_mpp0"] = {
+            "parity_completion_tokens": 96,
+            "prefill": [
+                {"target": 256, "best": {"prefill_tok_s": 80.0, "cached_tokens": 0}},
+                {"target": 1024, "best": {"prefill_tok_s": 320.0, "cached_tokens": 0}},
+                {"target": 4096, "best": {"prefill_tok_s": 310.0, "cached_tokens": 0}},
+            ],
+        }
+        entry["modes"]["auto_default"]["prefill"] = [
+            {"target": 256, "best": {"prefill_tok_s": 220.0, "cached_tokens": 0}},
+            {"target": 1024, "best": {"prefill_tok_s": 390.0, "cached_tokens": 0}},
+            {"target": 4096, "best": {"prefill_tok_s": 388.0, "cached_tokens": 0}},
+        ]
+        _, clean_anoms = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertEqual(clean_anoms, [])
+
+        # Overlaying NAX must not regress below 0.98 * ane_mpp0 even if still above gpu_mpp1_nax (250).
+        entry["modes"]["auto_default"]["prefill"][1]["best"]["prefill_tok_s"] = 305.0
+        _, nax_reg = tb.evaluate_summary(doc, expect_nax=True)
+        self.assertTrue(any(c == "NAX_REGRESSES_ANE" for _, c, _ in nax_reg))
+        self.assertFalse(any(c == "AUTO_SLOWER_THAN_GPU" for _, c, _ in nax_reg))
+
+        # Restore auto_default, then break ane_mpp0 below 0.96 * gpu_mpp0 (100) and ANE parity.
+        entry["modes"]["auto_default"]["prefill"][1]["best"]["prefill_tok_s"] = 390.0
+        entry["modes"]["ane_mpp0"]["prefill"][1]["best"]["prefill_tok_s"] = 90.0
+        entry["parity_ane_exact_match"] = False
+        entry["parity_ane_similarity"] = 0.72
+        _, ane_bad = tb.evaluate_summary(doc, expect_nax=True)
+        codes = {c for _, c, _ in ane_bad}
+        self.assertIn("ANE_BASELINE_SLOWER", codes)
+        self.assertIn("ANE_PARITY_MISMATCH", codes)
 
 
 if __name__ == "__main__":

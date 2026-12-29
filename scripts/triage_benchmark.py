@@ -166,6 +166,23 @@ def evaluate_summary(
                     f"auto_default vs gpu_mpp0 greedy mismatch (similarity={sim_s})",
                 ))
 
+        ane_exact = mdata.get("parity_ane_exact_match")
+        ane_sim = mdata.get("parity_ane_similarity")
+        ane_parity_label = parity_label
+        if ane_exact is True:
+            ane_parity_label = "EXACT"
+        elif ane_exact is False:
+            sim_s = f"{ane_sim:.3f}" if isinstance(ane_sim, (int, float)) else "missing"
+            if allow_tie_diff and isinstance(ane_sim, (int, float)) and ane_sim >= min_tie_similarity:
+                ane_parity_label = f"TIE_DIFF({sim_s})"
+            else:
+                ane_parity_label = f"DIFF({sim_s})"
+                anomalies.append((
+                    label,
+                    "ANE_PARITY_MISMATCH",
+                    f"ane_mpp0 vs gpu_mpp0 greedy mismatch (similarity={sim_s})",
+                ))
+
         eff_auto = "auto_default" if "auto_default" in modes else ("ane_mpp1_nax" if "ane_mpp1_nax" in modes else None)
         iso = mdata.get("prefix_disable_check")
         if eff_auto == "auto_default" and not isinstance(iso, dict):
@@ -221,7 +238,7 @@ def evaluate_summary(
                 row_cells.append(fmt_t(t32k))
             if has_64k:
                 row_cells.append(fmt_t(t64k))
-            row_cells.extend([dc_s, pc_s, parity_label])
+            row_cells.extend([dc_s, pc_s, ane_parity_label if mname == "ane_mpp0" else parity_label])
             lines.append("| " + " | ".join(row_cells) + " |")
 
             # Every cold prefill trial (not just best) must not silently consume cached tokens.
@@ -333,6 +350,32 @@ def evaluate_summary(
                             ))
 
         # Cross-mode checks
+        if "gpu_mpp0" in modes and "ane_mpp0" in modes:
+            b0 = best_by_target(modes["gpu_mpp0"])
+            bane = best_by_target(modes["ane_mpp0"])
+            for tgt in (256, 1024, 4096, 8192, 16384):
+                v0 = b0.get(tgt, {}).get("prefill_tok_s", 0.0)
+                vane = bane.get(tgt, {}).get("prefill_tok_s", 0.0)
+                if v0 > 0 and vane > 0 and vane < 0.96 * v0:
+                    anomalies.append((
+                        label,
+                        "ANE_BASELINE_SLOWER",
+                        f"tgt={tgt}: ane_mpp0 ({vane:.1f}) < 0.96 * gpu_mpp0 ({v0:.1f})",
+                    ))
+
+        if "ane_mpp0" in modes and eff_auto and eff_auto in modes:
+            bane = best_by_target(modes["ane_mpp0"])
+            ba = best_by_target(modes[eff_auto])
+            for tgt in (256, 1024, 4096, 8192, 16384, 32768, 65536):
+                vane = bane.get(tgt, {}).get("prefill_tok_s", 0.0)
+                va = ba.get(tgt, {}).get("prefill_tok_s", 0.0)
+                if vane > 0 and va > 0 and va < 0.98 * vane:
+                    anomalies.append((
+                        label,
+                        "NAX_REGRESSES_ANE",
+                        f"tgt={tgt}: {eff_auto} ({va:.1f}) < 0.98 * ane_mpp0 ({vane:.1f})",
+                    ))
+
         if expect_nax and "gpu_mpp0" in modes and "gpu_mpp1_nax" in modes:
             b0 = best_by_target(modes["gpu_mpp0"])
             b1 = best_by_target(modes["gpu_mpp1_nax"])

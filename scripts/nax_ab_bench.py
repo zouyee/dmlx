@@ -257,6 +257,25 @@ def clean_env(extra_env: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def ane_enabled_in_auto(non_nax: bool, meta: dict) -> bool:
+    """Mirror src/runtime_config.zig:aneEnabledForModel(num_experts, has_nax)."""
+    num_experts = int(meta.get("num_experts") or 1)
+    return non_nax or (num_experts < 64)
+
+
+def select_ab_modes(non_nax: bool, meta: dict) -> list[tuple[str, dict[str, str]]]:
+    """Order A/B modes so pure ANE (ane_mpp0) is isolated before MPP/NAX overlay."""
+    modes: list[tuple[str, dict[str, str]]] = [
+        ("gpu_mpp0", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "0"}),
+    ]
+    if ane_enabled_in_auto(non_nax, meta):
+        modes.append(("ane_mpp0", {"DMLX_ANE": "1", "DMLX_METAL_MPP": "0"}))
+    if not non_nax:
+        modes.append(("gpu_mpp1_nax", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "1"}))
+    modes.append(("auto_default", {}))
+    return modes
+
+
 def mode_prefill_targets(mode_name: str, prefill_targets: list[int], profile: str) -> list[int]:
     """Select which prefill targets run for a mode under `fast` vs `full` profile.
 
@@ -286,18 +305,7 @@ def run_ab_for_model(
         return {"status": "SKIP", "reason": f"missing {model_path}"}
 
     meta = read_model_metadata(model_path)
-    modes = (
-        [
-            ("gpu_mpp0", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "0"}),
-            ("auto_default", {}),
-        ]
-        if non_nax
-        else [
-            ("gpu_mpp0", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "0"}),
-            ("gpu_mpp1_nax", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "1"}),
-            ("auto_default", {}),
-        ]
-    )
+    modes = select_ab_modes(non_nax, meta)
     parity_prompt = (
         "Write a concise Python function `merge_intervals(intervals)` that merges overlapping "
         "closed integer intervals and explain its time complexity in two short sentences."
@@ -585,7 +593,7 @@ def run_ab_for_model(
         if exact_match
         else list(difflib.unified_diff(t0_txt.splitlines(), cmp_txt.splitlines(), fromfile="gpu_mpp0", tofile=cmp_name, lineterm=""))[:40]
     )
-    return {
+    out = {
         "status": "PASS",
         "model": str(model_path),
         **meta,
@@ -597,16 +605,21 @@ def run_ab_for_model(
         "prefix_disable_check": prefix_disable_check,
         "modes": results,
     }
+    if "ane_mpp0" in results:
+        tane_txt = (out_dir / f"parity_{label}_ane_mpp0.txt").read_text(encoding="utf-8")
+        out["parity_ane_exact_match"] = (t0_txt == tane_txt)
+        out["parity_ane_similarity"] = round(difflib.SequenceMatcher(None, t0_txt, tane_txt).ratio(), 4)
+    return out
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run reproducible 3-way NAX/ANE/PrefixCache A/B benchmark.")
+    ap = argparse.ArgumentParser(description="Run reproducible ANE-first / NAX-overlay / PrefixCache A/B benchmark.")
     ap.add_argument("--bin", default="./zig-out/bin/dmlx", help="Path to dmlx binary")
     ap.add_argument("--out-dir", required=True, help="Output directory for logs and summary.json")
     ap.add_argument("--models", default="", help="Optional comma-separated subset of labels (e.g. qwen38_27b,qwen4_35b_a3b)")
     hw_grp = ap.add_mutually_exclusive_group()
-    hw_grp.add_argument("--non-nax", action="store_true", help="Override auto-detection and run non-NAX 2-way comparison")
-    hw_grp.add_argument("--force-nax", action="store_true", help="Override auto-detection and run full 3-way NAX comparison")
+    hw_grp.add_argument("--non-nax", action="store_true", help="Override auto-detection and run non-NAX 3-way comparison (gpu_mpp0 / ane_mpp0 / auto_default)")
+    hw_grp.add_argument("--force-nax", action="store_true", help="Override auto-detection and run full 4-way NAX comparison (gpu_mpp0 / ane_mpp0 / gpu_mpp1_nax / auto_default)")
     ap.add_argument(
         "--profile",
         choices=("fast", "full"),
