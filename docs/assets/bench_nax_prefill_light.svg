@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="354" viewBox="0 0 880 354" role="img">
+  <rect width="880" height="354" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <text x="24" y="34" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Apple M6 NAX + ANE Prefill &amp; 32K Scaling</text>
+  <text x="24" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#59636e">Apple M6 (32 GB · 12-core NAX) · L1/L2 prefix cache disabled · 4-way ANE-first / NAX-overlay verified</text>
+  <rect x="492" y="22" width="11" height="11" rx="3" fill="#94a3b8"/>
+  <text x="508" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#59636e">Metal 3.2 GPU</text>
+  <rect x="606" y="22" width="11" height="11" rx="3" fill="#2563eb"/>
+  <text x="622" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#59636e">ANE Baseline</text>
+  <rect x="718" y="22" width="11" height="11" rx="3" fill="#f59e0b"/>
+  <text x="734" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328">ANE + NAX (Auto)</text>
+  <rect x="24" y="72" width="434" height="246" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="40" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2328">27B–31B Dense Models · 8K Cold Prefill (tok/s)</text>
+  <line x1="216" y1="110" x2="216" y2="304" stroke="#e6ebf1" stroke-width="1"/>
+  <line x1="270" y1="110" x2="270" y2="304" stroke="#e6ebf1" stroke-width="1"/>
+  <line x1="324" y1="110" x2="324" y2="304" stroke="#e6ebf1" stroke-width="1"/>
+  <line x1="378" y1="110" x2="378" y2="304" stroke="#e6ebf1" stroke-width="1"/>
+  <text x="40" y="138" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">Qwen3.8-27B</text>
+  <text x="40" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#047857">4.16x vs M3.2</text>
+  <rect x="162" y="120" width="191" height="14" rx="3" fill="#f59e0b"/>
+  <text x="359" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">372.7</text>
+  <rect x="162" y="138" width="126" height="11" rx="3" fill="#2563eb"/>
+  <text x="294" y="147" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">245.8</text>
+  <rect x="162" y="153" width="46" height="10" rx="3" fill="#94a3b8"/>
+  <text x="214" y="161" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">89.6</text>
+  <text x="40" y="200" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">Muse-Glimmer-30B</text>
+  <text x="40" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#047857">4.22x vs M3.2</text>
+  <rect x="162" y="182" width="187" height="14" rx="3" fill="#f59e0b"/>
+  <text x="355" y="194" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">364.3</text>
+  <rect x="162" y="200" width="131" height="11" rx="3" fill="#2563eb"/>
+  <text x="299" y="209" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">256.0</text>
+  <rect x="162" y="215" width="44" height="10" rx="3" fill="#94a3b8"/>
+  <text x="212" y="223" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">86.4</text>
+  <text x="40" y="262" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">Gemma-4-31B-IT</text>
+  <text x="40" y="278" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#047857">3.66x vs M3.2</text>
+  <rect x="162" y="244" width="130" height="14" rx="3" fill="#f59e0b"/>
+  <text x="298" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">254.5</text>
+  <rect x="162" y="262" width="83" height="11" rx="3" fill="#2563eb"/>
+  <text x="251" y="271" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">162.3</text>
+  <rect x="162" y="277" width="35" height="10" rx="3" fill="#94a3b8"/>
+  <text x="203" y="285" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">69.6</text>
+  <rect x="474" y="72" width="382" height="126" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="490" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2328">Qwen4-35B-A3B MoE · Cold Prefill (tok/s)</text>
+  <text x="490" y="121" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#1f2328">1K Auto (NAX)</text>
+  <rect x="588" y="110" width="180" height="13" rx="3" fill="#f59e0b" opacity="1.0"/>
+  <text x="774" y="121" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">1315.3</text>
+  <text x="490" y="141" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#1f2328">8K Auto (NAX)</text>
+  <rect x="588" y="130" width="171" height="13" rx="3" fill="#f59e0b" opacity="0.88"/>
+  <text x="765" y="141" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">1250.8</text>
+  <text x="490" y="161" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#1f2328">32K Auto (NAX)</text>
+  <rect x="588" y="150" width="143" height="13" rx="3" fill="#f59e0b" opacity="0.68"/>
+  <text x="737" y="161" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">1045.6</text>
+  <text x="490" y="181" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#59636e">8K Metal 3.2</text>
+  <rect x="588" y="170" width="82" height="13" rx="3" fill="#94a3b8" opacity="0.9"/>
+  <text x="676" y="181" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">600.7</text>
+  <rect x="474" y="210" width="382" height="108" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="490" y="232" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">32K Prefill · Decode Retention · 4K Prefix Cache</text>
+  <text x="490" y="252" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1f2328">Qwen4-35B-A3B</text>
+  <text x="710" y="252" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">1046 t/s</text>
+  <text x="774" y="252" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#047857">97% dec</text>
+  <text x="840" y="252" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#1f2328">30.0x PC</text>
+  <text x="490" y="269" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1f2328">Qwen3.8-27B</text>
+  <text x="710" y="269" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">272 t/s</text>
+  <text x="774" y="269" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#047857">94% dec</text>
+  <text x="840" y="269" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#1f2328">28.2x PC</text>
+  <text x="490" y="286" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1f2328">Muse-Glimmer-30B</text>
+  <text x="710" y="286" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">300 t/s</text>
+  <text x="774" y="286" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#047857">91% dec</text>
+  <text x="840" y="286" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#1f2328">41.5x PC</text>
+  <text x="490" y="303" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1f2328">Gemma-4-31B-IT</text>
+  <text x="710" y="303" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#59636e">180 t/s</text>
+  <text x="774" y="303" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#047857">86% dec</text>
+  <text x="840" y="303" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#1f2328">28.9x PC</text>
+  <text x="24" y="340" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#59636e">Source: benchmarks/results/m6_nax_ab_20261229.json · All 4 models EXACT greedy parity &amp; 0 triage anomalies</text>
+</svg>

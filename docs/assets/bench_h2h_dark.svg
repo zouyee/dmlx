@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="344" viewBox="0 0 880 344" role="img">
+  <rect width="880" height="344" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="24" y="34" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#e6edf3">Flagship Speculative Decode &amp; Concurrent Batching — dmlx vs Splash 1.9.1</text>
+  <text x="24" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Apple M4 Pro (48 GB · 273 GB/s) · Single 7.9 MB Zero-MLX binary · --speculative-mtp 7 · 24/24 scenes won</text>
+  <rect x="688" y="22" width="12" height="12" rx="3" fill="#f7a41d"/>
+  <text x="706" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">dmlx</text>
+  <rect x="756" y="22" width="12" height="12" rx="3" fill="#484f58"/>
+  <text x="774" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Splash 1.9.1</text>
+  <rect x="24" y="72" width="408" height="236" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="40" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#e6edf3">Sampled Decode (code T=1, tok/s)</text>
+  <line x1="205" y1="110" x2="205" y2="294" stroke="#21262d" stroke-width="1"/>
+  <line x1="247" y1="110" x2="247" y2="294" stroke="#21262d" stroke-width="1"/>
+  <line x1="288" y1="110" x2="288" y2="294" stroke="#21262d" stroke-width="1"/>
+  <line x1="330" y1="110" x2="330" y2="294" stroke="#21262d" stroke-width="1"/>
+  <text x="40" y="133" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B</text>
+  <rect x="164" y="118" width="144" height="14" rx="4" fill="#f7a41d"/>
+  <text x="314" y="129" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">182.9</text>
+  <rect x="374" y="118" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="397" y="130" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+4.7%</text>
+  <rect x="164" y="136" width="138" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="308" y="145" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">174.8</text>
+  <text x="40" y="178" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Inkling-2-Mini</text>
+  <rect x="164" y="163" width="63" height="14" rx="4" fill="#f7a41d"/>
+  <text x="233" y="174" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">80.8</text>
+  <rect x="374" y="163" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="397" y="175" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+7.1%</text>
+  <rect x="164" y="181" width="59" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="229" y="190" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">75.4</text>
+  <text x="40" y="223" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Qwen3.8-27B</text>
+  <rect x="164" y="208" width="49" height="14" rx="4" fill="#f7a41d"/>
+  <text x="219" y="219" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">62.1</text>
+  <rect x="374" y="208" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="397" y="220" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+9.6%</text>
+  <rect x="164" y="226" width="44" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="214" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">56.6</text>
+  <text x="40" y="268" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Muse-Glimmer-30B</text>
+  <rect x="164" y="253" width="39" height="14" rx="4" fill="#f7a41d"/>
+  <text x="209" y="264" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">50.0</text>
+  <rect x="374" y="253" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="397" y="265" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+4.7%</text>
+  <rect x="164" y="271" width="37" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="207" y="280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">47.8</text>
+  <rect x="448" y="72" width="408" height="236" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="464" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#e6edf3">Concurrent Batch-2 (agg tok/s)</text>
+  <line x1="629" y1="110" x2="629" y2="294" stroke="#21262d" stroke-width="1"/>
+  <line x1="671" y1="110" x2="671" y2="294" stroke="#21262d" stroke-width="1"/>
+  <line x1="712" y1="110" x2="712" y2="294" stroke="#21262d" stroke-width="1"/>
+  <line x1="754" y1="110" x2="754" y2="294" stroke="#21262d" stroke-width="1"/>
+  <text x="464" y="133" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B</text>
+  <rect x="588" y="118" width="143" height="14" rx="4" fill="#f7a41d"/>
+  <text x="737" y="129" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">215.6</text>
+  <rect x="798" y="118" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="821" y="130" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+8.2%</text>
+  <rect x="588" y="136" width="132" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="726" y="145" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">199.2</text>
+  <text x="464" y="178" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Inkling-2-Mini</text>
+  <rect x="588" y="163" width="72" height="14" rx="4" fill="#f7a41d"/>
+  <text x="666" y="174" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">109.7</text>
+  <rect x="798" y="163" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="821" y="175" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+5.1%</text>
+  <rect x="588" y="181" width="69" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="663" y="190" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">104.4</text>
+  <text x="464" y="223" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Qwen3.8-27B</text>
+  <rect x="588" y="208" width="50" height="14" rx="4" fill="#f7a41d"/>
+  <text x="644" y="219" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">76.1</text>
+  <rect x="798" y="208" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="821" y="220" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+14.7%</text>
+  <rect x="588" y="226" width="44" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="638" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">66.3</text>
+  <text x="464" y="268" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Muse-Glimmer-30B</text>
+  <rect x="588" y="253" width="44" height="14" rx="4" fill="#f7a41d"/>
+  <text x="638" y="264" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#e6edf3">67.7</text>
+  <rect x="798" y="253" width="46" height="16" rx="4" fill="#0d2818"/>
+  <text x="821" y="265" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#3fb950">+7.2%</text>
+  <rect x="588" y="271" width="41" height="11" rx="3" fill="#484f58" opacity="0.85"/>
+  <text x="635" y="280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8b949e">63.1</text>
+  <text x="24" y="330" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">Source: benchmarks/results/h2h_v0.0.16_vs_splash191.json · Higher is better (tok/s)</text>
+</svg>
