@@ -152,6 +152,31 @@ def http_stream_decode(url: str, payload: dict, timeout_s: float = 300.0) -> dic
     }
 
 
+def detect_hardware_profile(bin_path: str) -> dict:
+    """Auto-detect Apple Silicon chip and NAX capability via `<bin> doctor`."""
+    try:
+        proc = subprocess.run(
+            [bin_path, "doctor"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except Exception:
+        out = ""
+    chip = "unknown"
+    m_chip = re.search(r"chip:\s*(.+)", out)
+    if m_chip:
+        chip = m_chip.group(1).strip()
+    has_nax = "apple nax active" in out.lower()
+    return {
+        "chip": chip,
+        "has_nax": has_nax,
+        "hardware_class": "nax" if has_nax else "non_nax",
+    }
+
+
 def read_model_metadata(model_path: Path) -> dict:
     cfg_path = model_path / "config.json"
     if not cfg_path.exists():
@@ -219,16 +244,24 @@ def run_ab_for_model(
     out_dir: Path,
     port: int,
     prefill_targets: list[int],
+    non_nax: bool = False,
 ) -> dict:
     if not model_path.exists():
         return {"status": "SKIP", "reason": f"missing {model_path}"}
 
     meta = read_model_metadata(model_path)
-    modes = [
-        ("gpu_mpp0", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "0"}),
-        ("gpu_mpp1_nax", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "1"}),
-        ("auto_default", {}),
-    ]
+    modes = (
+        [
+            ("gpu_mpp0", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "0"}),
+            ("auto_default", {}),
+        ]
+        if non_nax
+        else [
+            ("gpu_mpp0", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "0"}),
+            ("gpu_mpp1_nax", {"DMLX_ANE": "0", "DMLX_METAL_MPP": "1"}),
+            ("auto_default", {}),
+        ]
+    )
     parity_prompt = (
         "Write a concise Python function `merge_intervals(intervals)` that merges overlapping "
         "closed integer intervals and explain its time complexity in two short sentences."
@@ -281,8 +314,9 @@ def run_ab_for_model(
 
                 pf_rows = []
                 for tgt in prefill_targets:
+                    n_trials = 1 if tgt >= 8192 else 2
                     trials = []
-                    for tr in range(2):
+                    for tr in range(n_trials):
                         salt = f"ab_{label}_{mode_name}_{tgt}_t{tr}_{int(time.time())}"
                         prompt = make_unique_prompt(tgt, salt)
                         kv_before, l2_before = read_kv_prefix_stats(log_path)
@@ -466,22 +500,27 @@ def run_ab_for_model(
             stop_proc(proc)
 
     t0_txt = (out_dir / f"parity_{label}_gpu_mpp0.txt").read_text(encoding="utf-8")
-    t1_txt = (out_dir / f"parity_{label}_gpu_mpp1_nax.txt").read_text(encoding="utf-8")
     ta_txt = (out_dir / f"parity_{label}_auto_default.txt").read_text(encoding="utf-8")
-    exact_match = (t0_txt == t1_txt)
-    sim_nax = round(difflib.SequenceMatcher(None, t0_txt, t1_txt).ratio(), 4)
+    if non_nax:
+        cmp_name = "auto_default"
+        cmp_txt = ta_txt
+    else:
+        cmp_name = "gpu_mpp1_nax"
+        cmp_txt = (out_dir / f"parity_{label}_gpu_mpp1_nax.txt").read_text(encoding="utf-8")
+    exact_match = (t0_txt == cmp_txt)
+    sim_cmp = round(difflib.SequenceMatcher(None, t0_txt, cmp_txt).ratio(), 4)
     sim_auto = round(difflib.SequenceMatcher(None, t0_txt, ta_txt).ratio(), 4)
     diff_lines = (
         []
         if exact_match
-        else list(difflib.unified_diff(t0_txt.splitlines(), t1_txt.splitlines(), fromfile="gpu_mpp0", tofile="gpu_mpp1_nax", lineterm=""))[:40]
+        else list(difflib.unified_diff(t0_txt.splitlines(), cmp_txt.splitlines(), fromfile="gpu_mpp0", tofile=cmp_name, lineterm=""))[:40]
     )
     return {
         "status": "PASS",
         "model": str(model_path),
         **meta,
         "parity_exact_match": exact_match,
-        "parity_similarity": sim_nax,
+        "parity_similarity": sim_cmp,
         "parity_auto_exact_match": (t0_txt == ta_txt),
         "parity_auto_similarity": sim_auto,
         "parity_diff_preview": diff_lines,
@@ -495,6 +534,9 @@ def main() -> int:
     ap.add_argument("--bin", default="./zig-out/bin/dmlx", help="Path to dmlx binary")
     ap.add_argument("--out-dir", required=True, help="Output directory for logs and summary.json")
     ap.add_argument("--models", default="", help="Optional comma-separated subset of labels (e.g. qwen38_27b,qwen4_35b_a3b)")
+    hw_grp = ap.add_mutually_exclusive_group()
+    hw_grp.add_argument("--non-nax", action="store_true", help="Override auto-detection and run non-NAX 2-way comparison")
+    hw_grp.add_argument("--force-nax", action="store_true", help="Override auto-detection and run full 3-way NAX comparison")
     ap.add_argument("--include-8k", action="store_true", help="Include 8192-token cold prefill and 1K vs 8K decode scaling points")
     ap.add_argument("--include-16k", action="store_true", help="Include 16384-token cold prefill point")
     args = ap.parse_args()
@@ -508,8 +550,15 @@ def main() -> int:
     if args.include_16k:
         prefill_targets.append(16384)
 
+    hw = detect_hardware_profile(args.bin)
+    non_nax = True if args.non_nax else (False if args.force_nax else (not hw["has_nax"]))
+    hw_class = "non_nax" if non_nax else "nax"
+    print(f"Hardware probe: chip={hw['chip']} hardware_class={hw_class} (auto_nax={hw['has_nax']})", flush=True)
+
     summary = {
         "host": os.uname().nodename,
+        "chip": hw["chip"],
+        "hardware_class": hw_class,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "models": {},
     }
@@ -520,7 +569,7 @@ def main() -> int:
         path = resolve_model_dir(candidates)
         print(f"=== Benchmarking {label} ({path}) ===", flush=True)
         try:
-            res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets)
+            res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets, non_nax=non_nax)
         except Exception as exc:
             res = {
                 "status": "FAIL",
@@ -548,7 +597,14 @@ def main() -> int:
             )
             pc = mdata.get("prefix_4k")
             pc_s = f" | prefix_4k: {pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x, api_c={pc.get('warm_cached_tokens', 0)})" if pc else ""
-            print(f"  {mname:14s} (ready={mdata.get('ready_s', 0.0)}s): {row_s}{pc_s}", flush=True)
+            dc = mdata.get("decode_curve")
+            dc_s = ""
+            if isinstance(dc, dict) and "1024" in dc and "8192" in dc:
+                d1 = dc["1024"].get("decode_tok_s", 0.0)
+                d8 = dc["8192"].get("decode_tok_s", 0.0)
+                ratio = (d8 / d1) if d1 else 0.0
+                dc_s = f" | decode 1K->8K: {d1}->{d8}tok/s ({ratio:.3f}x)"
+            print(f"  {mname:14s} (ready={mdata.get('ready_s', 0.0)}s): {row_s}{pc_s}{dc_s}", flush=True)
 
     print(f"DONE -> {out_dir / 'summary.json'}", flush=True)
     return 1 if any_failed else 0

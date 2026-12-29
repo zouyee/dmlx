@@ -93,7 +93,7 @@ def classify_parity(
 def evaluate_summary(
     cur: dict,
     base: dict | None = None,
-    expect_nax: bool = False,
+    expect_nax: bool | None = None,
     allow_tie_diff: bool = False,
     min_tie_similarity: float = 0.90,
 ) -> tuple[list[str], list[tuple[str, str, str]]]:
@@ -101,17 +101,25 @@ def evaluate_summary(
     anomalies: list[tuple[str, str, str]] = []
     models = extract_models(cur)
     base_models = extract_models(base) if base else {}
+    if expect_nax is None:
+        hw_cls = str(cur.get("hardware_class") or "").lower()
+        if hw_cls == "nax":
+            expect_nax = True
+        elif hw_cls == "non_nax":
+            expect_nax = False
+        else:
+            expect_nax = False
 
     lines.append(f"# Benchmark Triage ({cur.get('host', '?')} @ {cur.get('timestamp', '?')})\n")
-    lines.append("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | 8K tok/s | Prefix 4K | Parity |")
-    lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
+    lines.append("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | 8K tok/s | Decode 1K->8K | Prefix 4K | Parity |")
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |")
 
     evaluated_models = 0
     for label, mdata in models.items():
         status = mdata.get("status")
         if status == "SKIP":
             reason = mdata.get("reason") or "skipped"
-            lines.append(f"| {label} | SKIP | - | - | - | {reason} | - |")
+            lines.append(f"| {label} | SKIP | - | - | - | - | - | {reason} | - |")
             continue
         evaluated_models += 1
         if status != "PASS":
@@ -166,9 +174,16 @@ def evaluate_summary(
             t4k = bm.get(4096, {}).get("prefill_tok_s", 0.0)
             t8k = bm.get(8192, {}).get("prefill_tok_s", 0.0)
             t8k_s = f"{t8k:.1f}" if t8k > 0 else "-"
+            dc_row = md.get("decode_curve")
+            if isinstance(dc_row, dict) and dc_row.get("1024") and dc_row.get("8192"):
+                d1r = float(dc_row["1024"].get("decode_tok_s") or 0.0)
+                d8r = float(dc_row["8192"].get("decode_tok_s") or 0.0)
+                dc_s = f"{d1r:.1f}->{d8r:.1f} ({(d8r / d1r):.2f}x)" if d1r > 0 else "-"
+            else:
+                dc_s = "-"
             pc = md.get("prefix_4k")
             pc_s = f"{pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else "-"
-            lines.append(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {t8k_s} | {pc_s} | {parity_label} |")
+            lines.append(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {t8k_s} | {dc_s} | {pc_s} | {parity_label} |")
 
             # Every cold prefill trial (not just best) must not silently consume cached tokens.
             for row in md.get("prefill", []):
@@ -279,7 +294,7 @@ def evaluate_summary(
                             ))
 
         # Cross-mode checks
-        if "gpu_mpp0" in modes and "gpu_mpp1_nax" in modes:
+        if expect_nax and "gpu_mpp0" in modes and "gpu_mpp1_nax" in modes:
             b0 = best_by_target(modes["gpu_mpp0"])
             b1 = best_by_target(modes["gpu_mpp1_nax"])
             min_gain = 1.35 if is_moe_model(label, mdata) else 1.50
@@ -293,8 +308,9 @@ def evaluate_summary(
                         f"tgt={tgt}: gpu_mpp1_nax/gpu_mpp0 = {v1/v0:.2f}x (< {min_gain}x)",
                     ))
 
-        if "gpu_mpp1_nax" in modes and eff_auto and eff_auto in modes:
-            bg = best_by_target(modes["gpu_mpp1_nax"])
+        gpu_ref = "gpu_mpp1_nax" if "gpu_mpp1_nax" in modes else ("gpu_mpp0" if "gpu_mpp0" in modes else None)
+        if gpu_ref and eff_auto and eff_auto in modes:
+            bg = best_by_target(modes[gpu_ref])
             ba = best_by_target(modes[eff_auto])
             for tgt in (256, 1024, 4096, 8192, 16384):
                 vg = bg.get(tgt, {}).get("prefill_tok_s", 0.0)
@@ -303,7 +319,7 @@ def evaluate_summary(
                     anomalies.append((
                         label,
                         "AUTO_SLOWER_THAN_GPU",
-                        f"tgt={tgt}: {eff_auto} ({va:.1f}) < 0.96 * gpu_mpp1_nax ({vg:.1f})",
+                        f"tgt={tgt}: {eff_auto} ({va:.1f}) < 0.96 * {gpu_ref} ({vg:.1f})",
                     ))
 
         # Baseline regression check (prefill + decode)
@@ -311,12 +327,20 @@ def evaluate_summary(
             ba = best_by_target(modes[eff_auto])
             b_modes = b_entry["modes"]
             for tgt in (256, 1024, 4096, 8192, 16384):
-                b_best = max(
-                    (best_by_target(b_modes[m]).get(tgt, {}).get("prefill_tok_s", 0.0) for m in b_modes),
-                    default=0.0,
-                )
-                va = ba.get(tgt, {}).get("prefill_tok_s", 0.0)
-                if b_best > 0 and va < 0.95 * b_best:
+                b_best = 0.0
+                b_tok = 0
+                for m in b_modes:
+                    entry_m = best_by_target(b_modes[m]).get(tgt, {})
+                    v = float(entry_m.get("prefill_tok_s") or 0.0)
+                    if v > b_best:
+                        b_best = v
+                        b_tok = int(entry_m.get("delta_tokens") or entry_m.get("prompt_tokens") or 0)
+                cur_entry = ba.get(tgt, {})
+                va = float(cur_entry.get("prefill_tok_s") or 0.0)
+                cur_tok = int(cur_entry.get("delta_tokens") or cur_entry.get("prompt_tokens") or 0)
+                if cur_tok > 0 and b_tok > 0 and abs(cur_tok - b_tok) / b_tok > 0.10:
+                    continue
+                if b_best > 0 and va > 0 and va < 0.95 * b_best:
                     anomalies.append((
                         label,
                         "BASELINE_REGRESSION",
@@ -333,6 +357,18 @@ def evaluate_summary(
                     "DECODE_REGRESSION",
                     f"{eff_auto} decode {c_dec:.1f} tok/s < 0.90 * baseline {b_dec:.1f} tok/s",
                 ))
+            b_dc = (b_modes.get(eff_auto) or {}).get("decode_curve")
+            c_dc = modes[eff_auto].get("decode_curve")
+            if isinstance(b_dc, dict) and isinstance(c_dc, dict):
+                for ctx_k in ("1024", "8192"):
+                    bd = float((b_dc.get(ctx_k) or {}).get("decode_tok_s") or 0.0)
+                    cd = float((c_dc.get(ctx_k) or {}).get("decode_tok_s") or 0.0)
+                    if bd > 0 and cd > 0 and cd < 0.90 * bd:
+                        anomalies.append((
+                            label,
+                            "DECODE_REGRESSION",
+                            f"{eff_auto} {ctx_k}t decode {cd:.1f} tok/s < 0.90 * baseline {bd:.1f} tok/s",
+                        ))
 
     if evaluated_models == 0:
         anomalies.append(("*", "NO_MODELS_RUN", "0 models evaluated (empty summary or all SKIP)"))
@@ -351,7 +387,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("summary", help="Path to current summary.json")
     ap.add_argument("--baseline", help="Optional baseline summary.json for delta comparison")
-    ap.add_argument("--expect-nax", action="store_true", help="Require nax=true observability in logs")
+    ap.add_argument("--expect-nax", action="store_true", default=None, help="Require NAX checks (auto-detected from summary hardware_class when omitted)")
+    ap.add_argument("--no-expect-nax", dest="expect_nax", action="store_false", help="Explicitly disable NAX-specific checks")
     ap.add_argument(
         "--allow-tie-diff",
         action="store_true",

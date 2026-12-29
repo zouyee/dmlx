@@ -226,7 +226,7 @@ class TriageBenchmarkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
 
-            def fake_run(_bin, label, _path, _out, _port, _targets):
+            def fake_run(_bin, label, _path, _out, _port, _targets, non_nax=False):
                 if label == "qwen38_27b":
                     raise RuntimeError("boom on qwen38")
                 return {"status": "SKIP", "reason": "missing", "prefix_disable_check": None}
@@ -272,6 +272,72 @@ class TriageBenchmarkTests(unittest.TestCase):
         doc["models"]["qwen38_27b"]["modes"]["auto_default"]["decode_curve"]["8192"]["decode_tok_s"] = 16.5
         _, ok_anoms = tb.evaluate_summary(doc, expect_nax=True)
         self.assertEqual(ok_anoms, [])
+
+    def test_non_nax_mode_checks_auto_against_gpu_mpp0(self) -> None:
+        doc = _make_summary(label="qwen38_27b", nax_gain=1.0)
+        del doc["models"]["qwen38_27b"]["modes"]["gpu_mpp1_nax"]
+        doc["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"] = [
+            {"target": 256, "best": {"prefill_tok_s": 120.0, "cached_tokens": 0}},
+            {"target": 1024, "best": {"prefill_tok_s": 300.0, "cached_tokens": 0}},
+            {"target": 4096, "best": {"prefill_tok_s": 295.0, "cached_tokens": 0}},
+        ]
+        _, ok_anoms = tb.evaluate_summary(doc, expect_nax=False)
+        self.assertEqual(ok_anoms, [])
+
+        # If auto_default regresses below 0.96 * gpu_mpp0 on a non-NAX Mac, triage flags it.
+        doc["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][1]["best"]["prefill_tok_s"] = 80.0
+        _, bad_anoms = tb.evaluate_summary(doc, expect_nax=False)
+        self.assertTrue(any(c == "AUTO_SLOWER_THAN_GPU" for _, c, _ in bad_anoms))
+
+    def test_auto_hardware_class_detection_in_triage_and_bench(self) -> None:
+        fake_m4 = mock.Mock(stdout="  PASS  chip: Apple M4 Pro\n  PASS  Metal 4 MPP prefill GEMM: enabled (Metal 4 without NAX, 20 GPU cores)\n", stderr="")
+        fake_m6 = mock.Mock(stdout="  PASS  chip: Apple M6\n  PASS  Metal 4 MPP prefill GEMM: enabled (Apple NAX active, 12 GPU cores)\n", stderr="")
+        with mock.patch.object(nab.subprocess, "run", return_value=fake_m4):
+            hw4 = nab.detect_hardware_profile("./dmlx")
+        self.assertEqual(hw4["hardware_class"], "non_nax")
+        self.assertFalse(hw4["has_nax"])
+        self.assertEqual(hw4["chip"], "Apple M4 Pro")
+        with mock.patch.object(nab.subprocess, "run", return_value=fake_m6):
+            hw6 = nab.detect_hardware_profile("./dmlx")
+        self.assertEqual(hw6["hardware_class"], "nax")
+        self.assertTrue(hw6["has_nax"])
+
+        # triage auto-enables NAX checks when summary declares hardware_class == "nax".
+        doc = _make_summary(label="qwen38_27b", nax_gain=1.05)
+        doc["hardware_class"] = "nax"
+        _, nax_anoms = tb.evaluate_summary(doc)
+        self.assertTrue(any(c == "NAX_LOW_GAIN" for _, c, _ in nax_anoms))
+        doc["hardware_class"] = "non_nax"
+        _, non_nax_anoms = tb.evaluate_summary(doc)
+        self.assertFalse(any(c == "NAX_LOW_GAIN" for _, c, _ in non_nax_anoms))
+
+    def test_baseline_regression_skips_prompt_length_shift_and_checks_decode_curve(self) -> None:
+        base = _make_summary(label="qwen38_27b")
+        base["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][0]["best"]["delta_tokens"] = 320
+        base["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][0]["best"]["prefill_tok_s"] = 278.0
+        base["models"]["qwen38_27b"]["modes"]["auto_default"]["decode_curve"] = {
+            "1024": {"decode_tok_s": 10.0},
+            "8192": {"decode_tok_s": 9.5},
+        }
+        cur = _make_summary(label="qwen38_27b")
+        cur["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][0]["best"]["delta_tokens"] = 260
+        cur["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][0]["best"]["prefill_tok_s"] = 230.0
+        cur["models"]["qwen38_27b"]["modes"]["auto_default"]["decode_curve"] = {
+            "1024": {"decode_tok_s": 10.0},
+            "8192": {"decode_tok_s": 9.2},
+        }
+        # 260 vs 320 (-18.8% token count shift) should not trigger false BASELINE_REGRESSION.
+        _, anoms = tb.evaluate_summary(cur, base=base)
+        self.assertEqual(anoms, [])
+        # Matching token counts with real slowdown must still trigger BASELINE_REGRESSION.
+        cur["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][0]["best"]["delta_tokens"] = 320
+        _, anoms_reg = tb.evaluate_summary(cur, base=base)
+        self.assertTrue(any(c == "BASELINE_REGRESSION" for _, c, _ in anoms_reg))
+        # 8K decode regression (>10% drop) must trigger DECODE_REGRESSION.
+        cur["models"]["qwen38_27b"]["modes"]["auto_default"]["prefill"][0]["best"]["delta_tokens"] = 260
+        cur["models"]["qwen38_27b"]["modes"]["auto_default"]["decode_curve"]["8192"]["decode_tok_s"] = 8.0
+        _, anoms_dec = tb.evaluate_summary(cur, base=base)
+        self.assertTrue(any(c == "DECODE_REGRESSION" and "8192t" in d for _, c, d in anoms_dec))
 
 
 if __name__ == "__main__":
