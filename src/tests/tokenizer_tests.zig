@@ -523,21 +523,7 @@ test "StreamingDetokenizer flush emits a dangling partial codepoint" {
 
 test "StreamingDetokenizer parity with the real Qwen tokenizer (golden)" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    const env_tok = if (std.c.getenv("DMLX_QWEN_TOKENIZER_PATH")) |p| std.mem.span(p) else null;
-    const default_tok = if (env_tok == null) blk: {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return error.SkipZigTest);
-        break :blk try std.fs.path.join(allocator, &.{ home, "models", "Qwen3.8-27B-4bit", "tokenizer.json" });
-    } else null;
-    defer if (default_tok) |p| allocator.free(p);
-    const tok_path = env_tok orelse default_tok.?;
-
-    std.Io.Dir.cwd().access(io, tok_path, .{}) catch return error.SkipZigTest;
-
-    var backend = BpeTokenizer.init(allocator);
-    defer backend.deinit();
-    try backend.loadFromFile(io, tok_path);
-    const strategy = backend.asStrategy();
+    const strategy = try mlx.tokenizer.sharedRealQwenTestTokenizer(std.testing.io);
 
     const cases = [_][]const u8{
         "The user wants to see this.",

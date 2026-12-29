@@ -404,6 +404,7 @@ fn axisTap(index: usize, size: usize, side: usize) AxisTap {
 }
 
 test "Inkling2VitNative zero-MLX real Inkling-2-Mini checkpoint smoke test" {
+    if (!@import("../runtime_config.zig").realModelTestsEnabled()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const home = std.c.getenv("HOME") orelse return error.SkipZigTest;
     const model_dir = try std.fmt.allocPrint(alloc, "{s}/models/Inkling-2-Mini-4bit", .{std.mem.span(home)});

@@ -43,20 +43,10 @@ jobs:
       - name: Run core unit tests
         run: zig build test-core
 
-      - name: Run unit tests
+      - name: Run full unit & script tests
         run: |
-          # zig build test may report "failed command" due to --listen=- flag
-          # but tests actually pass. Check output for real status.
-          OUTPUT=$(zig build test 2>&1) || true
-          echo "$OUTPUT"
-          if echo "$OUTPUT" | grep -q "0 failed"; then
-            echo "Tests passed"
-          elif echo "$OUTPUT" | grep -q "passed"; then
-            echo "Tests passed"
-          else
-            echo "Tests failed"
-            exit 1
-          fi
+          zig build test --summary failures
+          zig build test-scripts
 
       - name: Native smoke — standalone Metal harnesses compile
         run: |

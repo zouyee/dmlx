@@ -226,7 +226,7 @@ class TriageBenchmarkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
 
-            def fake_run(_bin, label, _path, _out, _port, _targets, non_nax=False):
+            def fake_run(_bin, label, _path, _out, _port, _targets, non_nax=False, profile="full"):
                 if label == "qwen38_27b":
                     raise RuntimeError("boom on qwen38")
                 return {"status": "SKIP", "reason": "missing", "prefix_disable_check": None}
@@ -338,6 +338,38 @@ class TriageBenchmarkTests(unittest.TestCase):
         cur["models"]["qwen38_27b"]["modes"]["auto_default"]["decode_curve"]["8192"]["decode_tok_s"] = 8.0
         _, anoms_dec = tb.evaluate_summary(cur, base=base)
         self.assertTrue(any(c == "DECODE_REGRESSION" and "8192t" in d for _, c, d in anoms_dec))
+
+    def test_fast_profile_and_32k_64k_targets(self) -> None:
+        all_targets = [256, 1024, 4096, 8192, 32768, 65536]
+        self.assertEqual(nab.mode_prefill_targets("gpu_mpp0", all_targets, "fast"), [1024])
+        self.assertEqual(nab.mode_prefill_targets("gpu_mpp1_nax", all_targets, "fast"), [256, 1024, 4096, 8192])
+        self.assertEqual(nab.mode_prefill_targets("auto_default", all_targets, "fast"), all_targets)
+        self.assertEqual(nab.mode_prefill_targets("gpu_mpp0", all_targets, "full"), [256, 1024, 4096, 8192])
+        self.assertEqual(nab.mode_prefill_targets("auto_default", all_targets, "full"), all_targets)
+
+        doc = _make_summary(label="gemma4_31b")
+        doc["profile"] = "fast"
+        doc["models"]["gemma4_31b"]["modes"]["gpu_mpp0"]["prefill"] = [
+            {"target": 1024, "best": {"prefill_tok_s": 100.0, "cached_tokens": 0}},
+        ]
+        doc["models"]["gemma4_31b"]["modes"]["auto_default"]["prefill"].extend([
+            {"target": 8192, "best": {"prefill_tok_s": 220.0, "cached_tokens": 0}},
+            {"target": 32768, "best": {"prefill_tok_s": 140.0, "cached_tokens": 0}},
+            {"target": 65536, "best": {"prefill_tok_s": 95.0, "cached_tokens": 0}},
+        ])
+        doc["models"]["gemma4_31b"]["modes"]["auto_default"]["decode_curve"] = {
+            "1024": {"decode_tok_s": 10.0},
+            "8192": {"decode_tok_s": 9.8},
+            "32768": {"decode_tok_s": 9.2},
+            "65536": {"decode_tok_s": 8.6},
+        }
+        lines, anoms = tb.evaluate_summary(doc)
+        self.assertEqual(anoms, [])
+        joined = "\n".join(lines)
+        self.assertIn("profile=fast", joined)
+        self.assertIn("32K tok/s", joined)
+        self.assertIn("64K tok/s", joined)
+        self.assertIn("64K:8.6", joined)
 
 
 if __name__ == "__main__":

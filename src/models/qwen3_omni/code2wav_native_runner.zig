@@ -515,6 +515,7 @@ fn loadSnake(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.Ten
 }
 
 test "Code2WavNativeRunner zero-MLX real checkpoint smoke test" {
+    if (!@import("../../runtime_config.zig").realModelTestsEnabled()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const home = std.c.getenv("HOME") orelse return error.SkipZigTest;
     const model_dir = try std.fmt.allocPrint(alloc, "{s}/models/Qwen3-Omni-30B-A3B-Instruct-4bit", .{std.mem.span(home)});

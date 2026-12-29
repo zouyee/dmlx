@@ -592,6 +592,7 @@ pub fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool,
 }
 
 test "QwenVitNative zero-MLX real Qwen3-Omni VisionTower (+ 3x DeepStack) smoke test" {
+    if (!@import("../runtime_config.zig").realModelTestsEnabled()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const home = std.c.getenv("HOME") orelse return error.SkipZigTest;
     const model_dir = try std.fmt.allocPrint(alloc, "{s}/models/Qwen3-Omni-30B-A3B-Instruct-4bit", .{std.mem.span(home)});

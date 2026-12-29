@@ -3,8 +3,10 @@
 # Usage:
 #   make                  — Build the CLI binary
 #   make check-invariants — Run static invariants & Metal shader checks
-#   make test             — Run static checks, build, and full Zig unit tests
-#   make verify           — Run DeepSeek V4 verification suite
+#   make test             — Run static checks, Zig unit tests, and Python script tests
+#   make test-real-models — Run opt-in local checkpoint multimodal/audio smoke tests
+#   make install-hooks    — Configure git core.hooksPath to versioned .githooks/
+#   make verify           — Run DeepSeek V4 & Metal kernel verification suite
 #   make benchmark        — Run full benchmark (build + unit test + perf + e2e + report)
 #   make check            — Run everything (build + test + verify + benchmark)
 #
@@ -13,7 +15,7 @@
 #   MAX_TTFT_MS       — TTFT threshold for benchmark (default: 500)
 #   MAX_ITL_MS        — ITL threshold for benchmark (default: 150)
 
-.PHONY: all build check-invariants test clean bundle verify release-smoke e2e benchmark check
+.PHONY: all build check-invariants test test-real-models install-hooks clean bundle verify release-smoke e2e benchmark check
 
 # Default target
 all: build
@@ -43,13 +45,23 @@ check-invariants:
 	@echo "✅ Static checks passed"
 
 # ------------------------------------------------------------------
-# Test
+# Test (fast inner loop; decoupled from ReleaseFast binary build)
 # ------------------------------------------------------------------
-test: build check-invariants
+test: check-invariants
 	@echo ""
-	@echo "🧪 Running Zig unit tests..."
-	cd "$(PROJECT_DIR)" && zig build test
+	@echo "🧪 Running Zig unit tests & script self-tests..."
+	cd "$(PROJECT_DIR)" && zig build test && zig build test-scripts
 	@echo "✅ Unit tests passed"
+
+test-real-models:
+	@echo "🧪 Running opt-in local checkpoint smoke tests (DMLX_REAL_MODEL_TESTS=1)..."
+	cd "$(PROJECT_DIR)" && DMLX_REAL_MODEL_TESTS=1 zig build test-lib \
+		-Dtest-filter=TalkerNativeRunner,AudioTowerNative,Code2WavNativeRunner,QwenVitNative,Inkling2VitNative
+	@echo "✅ Real-model smoke tests passed"
+
+install-hooks:
+	cd "$(PROJECT_DIR)" && chmod +x .githooks/pre-commit .githooks/pre-push && git config core.hooksPath .githooks
+	@echo "✅ Git hooks configured (.githooks/)"
 
 # ------------------------------------------------------------------
 # Clean
@@ -110,7 +122,7 @@ setup-benchmark-branch:
 # ------------------------------------------------------------------
 # Full check — everything (local only)
 # ------------------------------------------------------------------
-check: test verify benchmark
+check: build test verify benchmark
 	@echo ""
 	@echo "═══════════════════════════════════════════════════════════════"
 	@echo "✅ ALL CHECKS PASSED"

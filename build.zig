@@ -52,6 +52,11 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version_string);
 
+    // Stable version constant for test targets so git commits / dirty-tree
+    // changes do not invalidate Zig's compilation cache for unit tests.
+    const test_build_options = b.addOptions();
+    test_build_options.addOption([]const u8, "version", "0.4.0-test");
+
     // Single shared Objective-C static library (compiled ONCE across CLI & test suites).
     const native_objc_lib = addNativeObjcLib(b, "dmlx-native-objc", target, optimize);
 
@@ -107,7 +112,17 @@ pub fn build(b: *std.Build) void {
     cli_args_test_step.dependOn(&run_cli_args_tests.step);
 
     // --- Main Library Unit Tests (`zig build test` / `zig build test-lib`) ---
-    const test_filter = b.option([]const u8, "test-filter", "Filter library unit tests by name substring");
+    const test_filter = b.option([]const u8, "test-filter", "Filter unit tests by comma-separated name substrings");
+    const test_filters: []const []const u8 = blk_f: {
+        const raw = test_filter orelse break :blk_f &.{};
+        var list: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |part| {
+            const trimmed = std.mem.trim(u8, part, " \t");
+            if (trimmed.len > 0) list.append(b.allocator, trimmed) catch @panic("OOM");
+        }
+        break :blk_f list.items;
+    };
     const lib_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
@@ -115,9 +130,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         }),
-        .filters = if (test_filter) |f| &.{f} else &.{},
+        .filters = test_filters,
     });
-    lib_tests.root_module.addImport("build_options", build_options.createModule());
+    lib_tests.root_module.addImport("build_options", test_build_options.createModule());
     lib_tests.root_module.linkLibrary(native_objc_lib);
     lib_tests.root_module.addCSourceFile(.{
         .file = b.path("src/audio/macos_tts.m"),
@@ -181,9 +196,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         }),
-        .filters = if (test_filter) |f| &.{f} else &.{},
+        .filters = test_filters,
     });
-    native_tests.root_module.addImport("build_options", build_options.createModule());
+    native_tests.root_module.addImport("build_options", test_build_options.createModule());
     native_tests.root_module.linkLibrary(native_objc_lib);
     native_tests.root_module.linkFramework("Metal", .{});
     native_tests.root_module.linkFramework("Foundation", .{});
@@ -197,6 +212,10 @@ pub fn build(b: *std.Build) void {
     test_core_step.dependOn(&run_native_tests.step);
     const native_test_step = b.step("test-native-only", "Alias for test-core");
     native_test_step.dependOn(&run_native_tests.step);
+
+    const test_scripts_cmd = b.addSystemCommand(&.{ "python3", "-m", "unittest", "scripts/test_triage_benchmark.py" });
+    const test_scripts_step = b.step("test-scripts", "Run Python benchmark and triage self-tests");
+    test_scripts_step.dependOn(&test_scripts_cmd.step);
 
     const check_invariants_cmd = b.addSystemCommand(&.{ "bash", "scripts/check_invariants.sh" });
     const check_invariants_step = b.step("check-invariants", "Enforce static architecture, concurrency, and I/O invariants");

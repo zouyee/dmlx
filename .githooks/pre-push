@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Diff-aware pre-push gate:
+#   - Docs / archived benchmark JSON only -> instant pass (<0.5s)
+#   - Python benchmark/triage scripts     -> Python unit tests (<1s)
+#   - Zig / ObjC / Metal / build.zig      -> invariants + parallel shaders + unit tests + ReleaseFast build
+#   - Vision / Qwen3-Omni native modules  -> also runs real-checkpoint smoke subset when local weights exist
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$PROJECT_DIR"
+
+UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo origin/main)"
+if git rev-parse --verify "$UPSTREAM" >/dev/null 2>&1; then
+    CHANGED="$(git diff --name-only "${UPSTREAM}..HEAD")"
+else
+    CHANGED="$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+fi
+
+HAS_CODE=0
+HAS_PY_BENCH=0
+HAS_MULTIMODAL_REAL=0
+if printf '%s\n' "$CHANGED" | grep -qE '\.(zig|c|m|mm|cpp|h|metal)$|^build\.zig$|^scripts/check_(invariants|shaders)\.sh$'; then
+    HAS_CODE=1
+fi
+if printf '%s\n' "$CHANGED" | grep -qE '^scripts/(nax_ab_bench|triage_benchmark|test_triage_benchmark)\.py$'; then
+    HAS_PY_BENCH=1
+fi
+if printf '%s\n' "$CHANGED" | grep -qE '^src/vision/|^src/models/qwen3_omni/|^src/metal_infer/(multimodal_native|code2wav_native)'; then
+    HAS_MULTIMODAL_REAL=1
+fi
+
+if [[ "$HAS_PY_BENCH" == "1" ]]; then
+    echo "[pre-push] Running Python benchmark/triage unit tests..."
+    python3 -m unittest scripts/test_triage_benchmark.py
+fi
+
+if [[ "$HAS_CODE" == "0" ]]; then
+    echo "[pre-push] No Zig/Metal/ObjC changes in push range — skipping native build & unit tests."
+    exit 0
+fi
+
+echo "[pre-push] Checking static invariants & Metal shaders..."
+zig build check-invariants
+zig build check-shaders
+
+echo "[pre-push] Running Zig unit tests..."
+zig build test --summary failures
+
+if [[ "$HAS_MULTIMODAL_REAL" == "1" ]]; then
+    if [[ -d "$HOME/models/Qwen3-Omni-30B-A3B-Instruct-4bit" || -d "$HOME/models/Inkling-2-Mini-4bit" ]]; then
+        echo "[pre-push] Vision/Omni files changed — running real-checkpoint smoke subset..."
+        DMLX_REAL_MODEL_TESTS=1 zig build test-lib \
+            -Dtest-filter=TalkerNativeRunner,AudioTowerNative,Code2WavNativeRunner,QwenVitNative,Inkling2VitNative \
+            --summary failures
+    fi
+fi
+
+echo "[pre-push] Building ReleaseFast binary..."
+zig build -Doptimize=ReleaseFast
+
+echo "[pre-push] ALL CHECKS PASSED"

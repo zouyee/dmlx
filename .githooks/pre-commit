@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Fast staged pre-commit gate (<3s): formatting, invariants, parallel shader syntax,
+# and Python benchmark self-tests. Heavy build/unit-test gates run in pre-push.
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$PROJECT_DIR"
+
+STAGED="$(git diff --cached --name-only --diff-filter=d)"
+if [[ -z "$STAGED" ]]; then
+    exit 0
+fi
+
+# 1. Zig formatting on staged .zig files.
+STAGED_ZIG="$(printf '%s\n' "$STAGED" | grep '\.zig$' || true)"
+if [[ -n "$STAGED_ZIG" ]]; then
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        if ! zig fmt --check "$f" 2>/dev/null; then
+            echo "[pre-commit] FAIL: $f needs formatting. Run: zig fmt $f" >&2
+            exit 1
+        fi
+    done <<< "$STAGED_ZIG"
+fi
+
+# autoresearch/* branches are gated by .auto/checks.sh on every KEEP.
+BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+case "$BRANCH" in
+    autoresearch/*)
+        exit 0
+        ;;
+esac
+
+# 2. Static invariants whenever source/build/check script changes.
+if printf '%s\n' "$STAGED" | grep -qE '^src/|^build\.zig$|^scripts/check_invariants\.sh$'; then
+    bash scripts/check_invariants.sh
+fi
+
+# 3. Parallel Metal shader syntax check whenever any .metal shader changes.
+if printf '%s\n' "$STAGED" | grep -qE '\.metal$|^scripts/check_shaders\.sh$'; then
+    bash scripts/check_shaders.sh
+fi
+
+# 4. Python benchmark/triage unit tests whenever those scripts change.
+if printf '%s\n' "$STAGED" | grep -qE '^scripts/(nax_ab_bench|triage_benchmark|test_triage_benchmark)\.py$'; then
+    python3 -m unittest scripts/test_triage_benchmark.py
+fi
+
+echo "[pre-commit] OK"

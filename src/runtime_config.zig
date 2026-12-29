@@ -66,6 +66,14 @@ pub fn envFlagSet(name: [*:0]const u8) bool {
     return std.c.getenv(name) != null;
 }
 
+/// Opt-in gate for multi-GB local checkpoint smoke tests (`DMLX_REAL_MODEL_TESTS=1`).
+/// Keeps default `zig build test` deterministic, <500 MiB RSS, and aligned with CI.
+pub fn realModelTestsEnabled() bool {
+    const s = envStr("DMLX_REAL_MODEL_TESTS") orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or
+        std.ascii.eqlIgnoreCase(s, "yes") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
 // ------------------------------------------------------------------
 // Memory & Guard policies
 // ------------------------------------------------------------------

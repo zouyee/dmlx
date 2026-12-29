@@ -110,16 +110,38 @@ def evaluate_summary(
         else:
             expect_nax = False
 
-    lines.append(f"# Benchmark Triage ({cur.get('host', '?')} @ {cur.get('timestamp', '?')})\n")
-    lines.append("| Model | Mode | 256t tok/s | 1K tok/s | 4K tok/s | 8K tok/s | Decode 1K->8K | Prefix 4K | Parity |")
-    lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |")
+    has_32k = any(
+        32768 in best_by_target(md)
+        for mdata in models.values()
+        for md in (mdata.get("modes") or {}).values()
+    )
+    has_64k = any(
+        65536 in best_by_target(md)
+        for mdata in models.values()
+        for md in (mdata.get("modes") or {}).values()
+    )
+    prof_tag = f", profile={cur['profile']}" if cur.get("profile") else ""
+    lines.append(f"# Benchmark Triage ({cur.get('host', '?')} @ {cur.get('timestamp', '?')}{prof_tag})\n")
+    hdr_cols = ["Model", "Mode", "256t tok/s", "1K tok/s", "4K tok/s", "8K tok/s"]
+    sep_cols = ["---", "---", "---:", "---:", "---:", "---:"]
+    if has_32k:
+        hdr_cols.append("32K tok/s")
+        sep_cols.append("---:")
+    if has_64k:
+        hdr_cols.append("64K tok/s")
+        sep_cols.append("---:")
+    hdr_cols.extend(["Decode", "Prefix 4K", "Parity"])
+    sep_cols.extend(["---", "---", "---"])
+    lines.append("| " + " | ".join(hdr_cols) + " |")
+    lines.append("| " + " | ".join(sep_cols) + " |")
 
     evaluated_models = 0
     for label, mdata in models.items():
         status = mdata.get("status")
         if status == "SKIP":
             reason = mdata.get("reason") or "skipped"
-            lines.append(f"| {label} | SKIP | - | - | - | - | - | {reason} | - |")
+            extra_dashes = ["-" for _ in ((["32k"] if has_32k else []) + (["64k"] if has_64k else []))]
+            lines.append("| " + " | ".join([label, "SKIP", "-", "-", "-", "-", *extra_dashes, "-", reason, "-"]) + " |")
             continue
         evaluated_models += 1
         if status != "PASS":
@@ -173,17 +195,34 @@ def evaluate_summary(
             t1k = bm.get(1024, {}).get("prefill_tok_s", 0.0)
             t4k = bm.get(4096, {}).get("prefill_tok_s", 0.0)
             t8k = bm.get(8192, {}).get("prefill_tok_s", 0.0)
-            t8k_s = f"{t8k:.1f}" if t8k > 0 else "-"
+            t32k = bm.get(32768, {}).get("prefill_tok_s", 0.0)
+            t64k = bm.get(65536, {}).get("prefill_tok_s", 0.0)
+            fmt_t = lambda v: f"{v:.1f}" if v > 0 else "-"
             dc_row = md.get("decode_curve")
-            if isinstance(dc_row, dict) and dc_row.get("1024") and dc_row.get("8192"):
+            dc_s = "-"
+            if isinstance(dc_row, dict) and dc_row.get("1024"):
                 d1r = float(dc_row["1024"].get("decode_tok_s") or 0.0)
-                d8r = float(dc_row["8192"].get("decode_tok_s") or 0.0)
-                dc_s = f"{d1r:.1f}->{d8r:.1f} ({(d8r / d1r):.2f}x)" if d1r > 0 else "-"
-            else:
-                dc_s = "-"
+                long_ks = sorted((int(k) for k in dc_row if k.isdigit() and int(k) >= 8192))
+                if d1r > 0 and long_ks:
+                    if len(long_ks) == 1:
+                        dl = float(dc_row[str(long_ks[0])].get("decode_tok_s") or 0.0)
+                        dc_s = f"{d1r:.1f}->{dl:.1f} ({(dl / d1r):.2f}x)" if dl > 0 else "-"
+                    else:
+                        parts = [
+                            f"{k//1024}K:{float(dc_row[str(k)].get('decode_tok_s') or 0.0):.1f}"
+                            for k in long_ks
+                            if float(dc_row[str(k)].get("decode_tok_s") or 0.0) > 0
+                        ]
+                        dc_s = f"1K:{d1r:.1f} -> " + ", ".join(parts) if parts else "-"
             pc = md.get("prefix_4k")
             pc_s = f"{pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x)" if pc else "-"
-            lines.append(f"| {label} | {mname} | {t256:.1f} | {t1k:.1f} | {t4k:.1f} | {t8k_s} | {dc_s} | {pc_s} | {parity_label} |")
+            row_cells = [label, mname, fmt_t(t256), fmt_t(t1k), fmt_t(t4k), fmt_t(t8k)]
+            if has_32k:
+                row_cells.append(fmt_t(t32k))
+            if has_64k:
+                row_cells.append(fmt_t(t64k))
+            row_cells.extend([dc_s, pc_s, parity_label])
+            lines.append("| " + " | ".join(row_cells) + " |")
 
             # Every cold prefill trial (not just best) must not silently consume cached tokens.
             for row in md.get("prefill", []):
@@ -326,7 +365,7 @@ def evaluate_summary(
         if b_entry and "modes" in b_entry and eff_auto and eff_auto in modes:
             ba = best_by_target(modes[eff_auto])
             b_modes = b_entry["modes"]
-            for tgt in (256, 1024, 4096, 8192, 16384):
+            for tgt in (256, 1024, 4096, 8192, 16384, 32768, 65536):
                 b_best = 0.0
                 b_tok = 0
                 for m in b_modes:
@@ -360,7 +399,7 @@ def evaluate_summary(
             b_dc = (b_modes.get(eff_auto) or {}).get("decode_curve")
             c_dc = modes[eff_auto].get("decode_curve")
             if isinstance(b_dc, dict) and isinstance(c_dc, dict):
-                for ctx_k in ("1024", "8192"):
+                for ctx_k in ("1024", "8192", "32768", "65536"):
                     bd = float((b_dc.get(ctx_k) or {}).get("decode_tok_s") or 0.0)
                     cd = float((c_dc.get(ctx_k) or {}).get("decode_tok_s") or 0.0)
                     if bd > 0 and cd > 0 and cd < 0.90 * bd:

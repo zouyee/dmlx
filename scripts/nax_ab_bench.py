@@ -21,6 +21,7 @@ import difflib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -89,16 +90,32 @@ def wait_ready(base_url: str, proc: subprocess.Popen, timeout_s: float = 240.0) 
     raise TimeoutError(f"server not ready within {timeout_s}s")
 
 
-def stop_proc(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
+def stop_proc(proc: subprocess.Popen, port: int | None = None) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    if port is None:
+        time.sleep(0.2)
         return
-    proc.terminate()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                time.sleep(0.05)
+        except OSError:
+            return
+
+
+def sample_rss_mb(pid: int) -> float:
     try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
-    time.sleep(2.0)
+        out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True, timeout=2.0).strip()
+        return round(int(out) / 1024.0, 1) if out else 0.0
+    except Exception:
+        return 0.0
 
 
 def http_json(url: str, payload: dict, timeout_s: float = 300.0) -> tuple[dict, float]:
@@ -237,6 +254,21 @@ def clean_env(extra_env: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def mode_prefill_targets(mode_name: str, prefill_targets: list[int], profile: str) -> list[int]:
+    """Select which prefill targets run for a mode under `fast` vs `full` profile.
+
+    Ultra-long points (>=32K) always run on `auto_default` only to avoid burning
+    15+ minutes per model on slow non-NAX/non-ANE fallback paths.
+    """
+    if mode_name == "auto_default":
+        return list(prefill_targets)
+    if profile == "fast":
+        if mode_name == "gpu_mpp0":
+            return [1024] if 1024 in prefill_targets else prefill_targets[:1]
+        return [t for t in prefill_targets if t <= 8192]
+    return [t for t in prefill_targets if t < 32768]
+
+
 def run_ab_for_model(
     bin_path: str,
     label: str,
@@ -245,6 +277,7 @@ def run_ab_for_model(
     port: int,
     prefill_targets: list[int],
     non_nax: bool = False,
+    profile: str = "full",
 ) -> dict:
     if not model_path.exists():
         return {"status": "SKIP", "reason": f"missing {model_path}"}
@@ -313,8 +346,11 @@ def run_ab_for_model(
                 (out_dir / f"parity_{label}_{mode_name}.txt").write_text(parity_text, encoding="utf-8")
 
                 pf_rows = []
-                for tgt in prefill_targets:
-                    n_trials = 1 if tgt >= 8192 else 2
+                peak_rss_mb = sample_rss_mb(proc.pid)
+                cur_targets = mode_prefill_targets(mode_name, prefill_targets, profile)
+                for tgt in cur_targets:
+                    n_trials = 1 if (profile == "fast" or tgt >= 8192) else 2
+                    req_timeout = max(300.0, float(tgt) / 15.0)
                     trials = []
                     for tr in range(n_trials):
                         salt = f"ab_{label}_{mode_name}_{tgt}_t{tr}_{int(time.time())}"
@@ -332,7 +368,9 @@ def run_ab_for_model(
                                 "temperature": 0.0,
                                 "chat_template_kwargs": {"enable_thinking": False},
                             },
+                            timeout_s=req_timeout,
                         )
+                        peak_rss_mb = max(peak_rss_mb, sample_rss_mb(proc.pid))
                         kv_after, l2_after = read_kv_prefix_stats(log_path)
                         kv_reused = max(0, kv_after - kv_before)
                         l2_delta = max(0, l2_after - l2_before)
@@ -355,11 +393,12 @@ def run_ab_for_model(
                     pf_rows.append({"target": tgt, "trials": trials, "best": best})
 
                 # On auto_default, verify `--prefix-cache-mb 0 --prefix-cache-entries 0` truly blocks repeat reuse
-                # and sample 1K vs 8K decode scaling when 8192 is in prefill_targets.
+                # and sample long-context decode scaling (1K vs requested >=8K targets).
                 decode_curve: dict[str, dict] = {}
                 if mode_name == "auto_default":
-                    if 8192 in prefill_targets:
-                        for d_tgt in (1024, 8192):
+                    long_dec_targets = [t for t in prefill_targets if t >= 8192]
+                    if long_dec_targets:
+                        for d_tgt in [1024, *long_dec_targets]:
                             d_salt = f"dec_{label}_{d_tgt}_{int(time.time())}"
                             d_prompt = make_unique_prompt(d_tgt, d_salt)
                             decode_curve[str(d_tgt)] = http_stream_decode(
@@ -374,7 +413,9 @@ def run_ab_for_model(
                                     "temperature": 0.0,
                                     "chat_template_kwargs": {"enable_thinking": False},
                                 },
+                                timeout_s=max(300.0, float(d_tgt) / 15.0 + 120.0),
                             )
+                            peak_rss_mb = max(peak_rss_mb, sample_rss_mb(proc.pid))
                     rep_sys = make_unique_prompt(1536, f"disable_check_{label}_{int(time.time())}")
                     kv_before, l2_before = read_kv_prefix_stats(log_path)
                     b_r1, dt_r1 = http_json(
@@ -433,6 +474,7 @@ def run_ab_for_model(
                 comp_toks = p_usage.get("completion_tokens", 0)
                 results[mode_name] = {
                     "ready_s": round(ready_s, 2),
+                    "peak_rss_mb": peak_rss_mb,
                     "parity_completion_tokens": comp_toks,
                     "parity_elapsed_s": round(p_dt, 3),
                     "parity_tok_s": round(comp_toks / p_dt, 1) if p_dt > 0 else 0.0,
@@ -444,7 +486,7 @@ def run_ab_for_model(
                 if decode_curve:
                     results[mode_name]["decode_curve"] = decode_curve
             finally:
-                stop_proc(proc)
+                stop_proc(proc, port=port)
 
     # Separate L1-enabled, L2-disabled session on auto_default to measure pure in-process 4K prefix reuse.
     pc_log_path = out_dir / f"ab_{label}_prefix4k.log"
@@ -497,7 +539,7 @@ def run_ab_for_model(
                 "speedup_x": round(dt1 / dt2, 2) if dt2 > 0 else 0.0,
             }
         finally:
-            stop_proc(proc)
+            stop_proc(proc, port=port)
 
     t0_txt = (out_dir / f"parity_{label}_gpu_mpp0.txt").read_text(encoding="utf-8")
     ta_txt = (out_dir / f"parity_{label}_auto_default.txt").read_text(encoding="utf-8")
@@ -537,8 +579,16 @@ def main() -> int:
     hw_grp = ap.add_mutually_exclusive_group()
     hw_grp.add_argument("--non-nax", action="store_true", help="Override auto-detection and run non-NAX 2-way comparison")
     hw_grp.add_argument("--force-nax", action="store_true", help="Override auto-detection and run full 3-way NAX comparison")
+    ap.add_argument(
+        "--profile",
+        choices=("fast", "full"),
+        default="full",
+        help="Benchmark profile: 'fast' trims slow gpu_mpp0 4K/8K trials and runs 1 trial/target (~3.5x faster); 'full' runs full archive matrix",
+    )
     ap.add_argument("--include-8k", action="store_true", help="Include 8192-token cold prefill and 1K vs 8K decode scaling points")
     ap.add_argument("--include-16k", action="store_true", help="Include 16384-token cold prefill point")
+    ap.add_argument("--include-32k", action="store_true", help="Include 32768-token cold prefill and decode scaling on auto_default")
+    ap.add_argument("--include-64k", action="store_true", help="Include 65536-token cold prefill and decode scaling on auto_default")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -549,16 +599,21 @@ def main() -> int:
         prefill_targets.append(8192)
     if args.include_16k:
         prefill_targets.append(16384)
+    if args.include_32k:
+        prefill_targets.append(32768)
+    if args.include_64k:
+        prefill_targets.append(65536)
 
     hw = detect_hardware_profile(args.bin)
     non_nax = True if args.non_nax else (False if args.force_nax else (not hw["has_nax"]))
     hw_class = "non_nax" if non_nax else "nax"
-    print(f"Hardware probe: chip={hw['chip']} hardware_class={hw_class} (auto_nax={hw['has_nax']})", flush=True)
+    print(f"Hardware probe: chip={hw['chip']} hardware_class={hw_class} profile={args.profile} (auto_nax={hw['has_nax']})", flush=True)
 
     summary = {
         "host": os.uname().nodename,
         "chip": hw["chip"],
         "hardware_class": hw_class,
+        "profile": args.profile,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "models": {},
     }
@@ -569,7 +624,7 @@ def main() -> int:
         path = resolve_model_dir(candidates)
         print(f"=== Benchmarking {label} ({path}) ===", flush=True)
         try:
-            res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets, non_nax=non_nax)
+            res = run_ab_for_model(args.bin, label, path, out_dir, port, prefill_targets, non_nax=non_nax, profile=args.profile)
         except Exception as exc:
             res = {
                 "status": "FAIL",
@@ -599,12 +654,15 @@ def main() -> int:
             pc_s = f" | prefix_4k: {pc['cold_s']}s->{pc['warm_s']}s ({pc['speedup_x']}x, api_c={pc.get('warm_cached_tokens', 0)})" if pc else ""
             dc = mdata.get("decode_curve")
             dc_s = ""
-            if isinstance(dc, dict) and "1024" in dc and "8192" in dc:
+            if isinstance(dc, dict) and "1024" in dc:
                 d1 = dc["1024"].get("decode_tok_s", 0.0)
-                d8 = dc["8192"].get("decode_tok_s", 0.0)
-                ratio = (d8 / d1) if d1 else 0.0
-                dc_s = f" | decode 1K->8K: {d1}->{d8}tok/s ({ratio:.3f}x)"
-            print(f"  {mname:14s} (ready={mdata.get('ready_s', 0.0)}s): {row_s}{pc_s}{dc_s}", flush=True)
+                long_ks = sorted((int(k) for k in dc if k.isdigit() and int(k) >= 8192))
+                if long_ks and d1:
+                    parts = [f"{k//1024}K:{dc[str(k)].get('decode_tok_s', 0.0)}({dc[str(k)].get('decode_tok_s', 0.0)/d1:.2f}x)" for k in long_ks]
+                    dc_s = f" | decode 1K={d1} -> {', '.join(parts)}"
+            rss = mdata.get("peak_rss_mb")
+            rss_s = f", rss={rss}MB" if rss else ""
+            print(f"  {mname:14s} (ready={mdata.get('ready_s', 0.0)}s{rss_s}): {row_s}{pc_s}{dc_s}", flush=True)
 
     print(f"DONE -> {out_dir / 'summary.json'}", flush=True)
     return 1 if any_failed else 0

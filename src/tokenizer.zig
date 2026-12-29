@@ -11,6 +11,8 @@ pub const bpe = @import("tokenizer/bpe.zig");
 pub const chat_template = @import("tokenizer/chat_template.zig");
 pub const streaming = @import("tokenizer/streaming.zig");
 
+const std = @import("std");
+
 pub const TokenizerStrategy = interface.TokenizerStrategy;
 pub const freeTokenPieces = interface.freeTokenPieces;
 pub const BpeTokenizer = bpe.BpeTokenizer;
@@ -19,3 +21,54 @@ pub const ChatMessage = chat_template.ChatMessage;
 pub const ChatTemplateType = chat_template.ChatTemplateType;
 pub const StreamingDetokenizer = streaming.StreamingDetokenizer;
 pub const Tokenizer = BpeTokenizer;
+
+const SharedRealQwenTestCache = struct {
+    var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var initialized: bool = false;
+    var available: bool = false;
+    var backend: BpeTokenizer = undefined;
+};
+
+/// Process-scoped cached real Qwen3.8 BPE tokenizer for golden parity unit tests.
+/// Avoids parsing the 11 MB / 248K-vocab tokenizer.json repeatedly across test files.
+pub fn sharedRealQwenTestTokenizer(io: std.Io) !TokenizerStrategy {
+    _ = std.c.pthread_mutex_lock(&SharedRealQwenTestCache.mu);
+    defer _ = std.c.pthread_mutex_unlock(&SharedRealQwenTestCache.mu);
+
+    if (!SharedRealQwenTestCache.initialized) {
+        SharedRealQwenTestCache.initialized = true;
+        const alloc = std.heap.c_allocator;
+        var candidate_buf: [512]u8 = undefined;
+        const tok_path: ?[]const u8 = blk: {
+            if (std.c.getenv("DMLX_QWEN_TOKENIZER_PATH")) |p| {
+                const s = std.mem.span(p);
+                if (s.len > 0) {
+                    if (std.Io.Dir.cwd().access(io, s, .{})) |_| break :blk s else |_| {}
+                }
+            }
+            if (std.c.getenv("HOME")) |h| {
+                const home = std.mem.span(h);
+                const rels = [_][]const u8{
+                    "models/Qwen3.8-27B-4bit/tokenizer.json",
+                    ".cache/dmlx/models/Qwen3.8-27B-4bit/tokenizer.json",
+                };
+                for (rels) |rel| {
+                    const p = std.fmt.bufPrint(&candidate_buf, "{s}/{s}", .{ home, rel }) catch continue;
+                    if (std.Io.Dir.cwd().access(io, p, .{})) |_| break :blk p else |_| {}
+                }
+            }
+            break :blk null;
+        };
+        if (tok_path) |p| {
+            var tok = BpeTokenizer.init(alloc);
+            tok.loadFromFile(io, p) catch |err| {
+                tok.deinit();
+                return err;
+            };
+            SharedRealQwenTestCache.backend = tok;
+            SharedRealQwenTestCache.available = true;
+        }
+    }
+    if (!SharedRealQwenTestCache.available) return error.SkipZigTest;
+    return SharedRealQwenTestCache.backend.asStrategy();
+}
