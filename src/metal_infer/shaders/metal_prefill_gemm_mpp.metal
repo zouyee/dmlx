@@ -455,13 +455,11 @@ static inline void dmlx_mpp_sg4_kloop(
     for (uint s = 0u; s < steps; ++s) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint sn = s + 1u;
-        uint4 w_nxt = uint4(0u);
-        half sc_nxt = 0.0h, bi_nxt = 0.0h;
-        if (sn < steps && n_ok) {
+        if (sn < steps) {
             const uint gn = g_start + sn;
-            w_nxt = *((device const uint4 *)(wr_base + gn * 8u));
-            sc_nxt = half(sc_base[gn]);
-            bi_nxt = half(bi_base[gn]);
+            threadgroup half4 *bd_nxt = (sn & 1u) ? bd1 : bd0;
+            if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)(wr_base + gn * 8u)), half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+            else dmlx_mpp_zero_half4_8(bd_nxt);
         }
         if constexpr (FULL_M) {
             auto sa = tA.template slice<BK, BM>(int((g_start + s) * 64u), 0);
@@ -471,11 +469,6 @@ static inline void dmlx_mpp_sg4_kloop(
             auto sa = tX.slice(int((g_start + s) * 64u), int(m0));
             if (s & 1u) { op.run(sa, tB1, acc); if constexpr (IS_GATED) op.run(sa, tBu1, acc_u); }
             else        { op.run(sa, tB0, acc); if constexpr (IS_GATED) op.run(sa, tBu0, acc_u); }
-        }
-        if (sn < steps) {
-            threadgroup half4 *bd_nxt = (sn & 1u) ? bd1 : bd0;
-            if (n_ok) dmlx_mpp_dequant_q4_32_half(w_nxt, sc_nxt, bi_nxt, bd_nxt);
-            else dmlx_mpp_zero_half4_8(bd_nxt);
         }
     }
 }
@@ -687,27 +680,25 @@ static inline void dmlx_gather_ind_q4_g64_mpp_core(
     const size_t exp_w_off = (size_t)expert_id * exp_rows * KW;
     const size_t exp_sb_off = (size_t)expert_id * exp_rows * G;
 
-    threadgroup half *as0 = As, *as1 = As + BM * BK;
     threadgroup half *bg0 = Bs;
     threadgroup half *bu0 = IS_GATED ? (Bs + BN * BK) : Bs;
     threadgroup half *bg1 = Bs + (IS_GATED ? 2 : 1) * (BN * BK);
     threadgroup half *bu1 = IS_GATED ? (Bs + 3 * (BN * BK)) : bg1;
     using Shape = dextents<int, 2>;
-    tensor<threadgroup half, Shape, tensor_inline> at0(as0, Shape(BK, BM), array<int, 2>{1, BK});
-    tensor<threadgroup half, Shape, tensor_inline> at1(as1, Shape(BK, BM), array<int, 2>{1, BK});
+    tensor<threadgroup half, Shape, tensor_inline> at(As, Shape(BK, BM), array<int, 2>{1, BK});
     tensor<threadgroup half, Shape, tensor_inline> tg0(bg0, Shape(BK, BN), array<int, 2>{1, BK});
     tensor<threadgroup half, Shape, tensor_inline> tu0(bu0, Shape(BK, BN), array<int, 2>{1, BK});
     tensor<threadgroup half, Shape, tensor_inline> tg1(bg1, Shape(BK, BN), array<int, 2>{1, BK});
     tensor<threadgroup half, Shape, tensor_inline> tu1(bu1, Shape(BK, BN), array<int, 2>{1, BK});
-    auto tA0 = at0.template slice<BK, BM>(0, 0), tA1 = at1.template slice<BK, BM>(0, 0);
+    auto tA = at.template slice<BK, BM>(0, 0);
     auto tBg0 = tg0.template slice<BK, BN>(0, 0), tBu0 = tu0.template slice<BK, BN>(0, 0);
     auto tBg1 = tg1.template slice<BK, BN>(0, 0), tBu1 = tu1.template slice<BK, BN>(0, 0);
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto acc_g = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA0)>, remove_addrspace_t<decltype(tBg0)>, float>();
-    auto acc_u = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA0)>, remove_addrspace_t<decltype(tBu0)>, float>();
+    auto acc_g = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tBg0)>, float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tA)>, remove_addrspace_t<decltype(tBu0)>, float>();
     #pragma unroll
     for (ushort i = 0; i < acc_g.get_capacity(); ++i) {
         acc_g[i] = 0.0f;
@@ -728,28 +719,27 @@ static inline void dmlx_gather_ind_q4_g64_mpp_core(
     threadgroup half4 *bd0 = (threadgroup half4 *)((is_up ? bu0 : bg0) + rb * BK + cb);
     threadgroup half4 *bd1 = (threadgroup half4 *)((is_up ? bu1 : bg1) + rb * BK + cb);
 
+    // Keep single-buffered As (24 KiB total TG instead of 32 KiB) so 12-core NAX retains 2-TG occupancy.
     const uint ra = tid >> 1u, ca = (tid & 1u) * 32u;
     const bool a_ok = ra < rcnt;
     const uint src_r = a_ok ? (dmlx_mpp_read_pair(pairs_raw, pair_off + ra, pair_is_u16) >> src_shift) : 0u;
-    threadgroup half4 *ad0 = (threadgroup half4 *)(as0 + ra * BK + ca);
-    threadgroup half4 *ad1 = (threadgroup half4 *)(as1 + ra * BK + ca);
+    threadgroup half4 *ad = (threadgroup half4 *)(As + ra * BK + ca);
 
-    dmlx_mpp_stage_bf16_32_to_half(X + (size_t)src_r * K + ca, a_ok, ad0);
     if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)wr_base), half(sc_base[0]), half(bi_base[0]), bd0);
     else dmlx_mpp_zero_half4_8(bd0);
 
     for (uint g = 0u; g < G; ++g) {
+        dmlx_mpp_stage_bf16_32_to_half(X + (size_t)src_r * K + g * 64u + ca, a_ok, ad);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint gn = g + 1u;
         if (gn < G) {
-            threadgroup half4 *ad_nxt = (gn & 1u) ? ad1 : ad0;
             threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
-            dmlx_mpp_stage_bf16_32_to_half(X + (size_t)src_r * K + gn * 64u + ca, a_ok, ad_nxt);
             if (n_ok) dmlx_mpp_dequant_q4_32_half(*((device const uint4 *)(wr_base + gn * 8u)), half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
             else dmlx_mpp_zero_half4_8(bd_nxt);
         }
-        if (g & 1u) { op.run(tA1, tBg1, acc_g); if constexpr (IS_GATED) op.run(tA1, tBu1, acc_u); }
-        else        { op.run(tA0, tBg0, acc_g); if constexpr (IS_GATED) op.run(tA0, tBu0, acc_u); }
+        if (g & 1u) { op.run(tA, tBg1, acc_g); if constexpr (IS_GATED) op.run(tA, tBu1, acc_u); }
+        else        { op.run(tA, tBg0, acc_g); if constexpr (IS_GATED) op.run(tA, tBu0, acc_u); }
+        if (gn < G) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma unroll
@@ -782,7 +772,7 @@ kernel void dmlx_prefill_gather_ind_q4_g64_mpp(
 ) {
     const uint u = tgid.y, rcnt = min(work_cnt[u], 64u), n0 = tgid.x * 64u;
     if (n0 >= p.N || rcnt == 0u) return;
-    threadgroup half As[2 * 64 * 64], Bs[2 * 64 * 64];
+    threadgroup half As[64 * 64], Bs[2 * 64 * 64];
     dmlx_gather_ind_q4_g64_mpp_core<false>(X, W_q, scales, biases, W_q, scales, biases, pairs_raw, work_off[u], p.pair_is_u16, p.src_shift, Y_raw, work_exp[u], rcnt, p.N, p.K, false, p.out_is_f32 != 0u, false, As, Bs, n0, tid);
 }
 
@@ -797,6 +787,6 @@ kernel void dmlx_prefill_gather_gated_ind_q4_g64_mpp(
 ) {
     const uint u = tgid.y, rcnt = min(work_cnt[u], 64u), n0 = tgid.x * 32u;
     if (n0 >= p.N || rcnt == 0u) return;
-    threadgroup half As[2 * 64 * 64], Bs[4 * 32 * 64];
+    threadgroup half As[64 * 64], Bs[4 * 32 * 64];
     dmlx_gather_ind_q4_g64_mpp_core<true>(X, GW_q, GS, GB, UW_q, US, UB, pairs_raw, work_off[u], p.pair_is_u16, p.src_shift, Y_raw, work_exp[u], rcnt, p.N, p.K, p.act_kind != 0u, p.out_is_f16 != 0u, p.is_stacked_gu != 0u, As, Bs, n0, tid);
 }

@@ -995,10 +995,10 @@ pub const Qwen38NativeRunner = struct {
         while (pos_off < run_tokens.len) {
             const stop_at = if (sys_rel_cp > 0 and pos_off < sys_rel_cp) sys_rel_cp else run_tokens.len;
             const remaining = stop_at - pos_off;
-            const pkv_max = if (q38_nv.qwen38_native_paged_kv_active(self.eng))
-                (if (q38_nv.qwen38_native_paged_kv_ptr(self.eng)) |pkv| pkv.maxSafePrefillTokens() else prefill_chunk)
-            else
-                prefill_chunk;
+            const pkv_max = paged_kv_mod.storeSafePrefillCap(
+                q38_nv.qwen38_native_paged_kv_ptr(self.eng),
+                q38_nv.qwen38_native_paged_kv_active(self.eng),
+            );
             const gpu_chunk = @min(prefill_chunk, pkv_max);
             const eff_ane_max = @min(ane_max_chunk, pkv_max);
             const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk and eff_ane_max >= ane_min_chunk and !q38_nv.qwen38_native_paged_kv_will_evict(self.eng, @intCast(@max(self.attn_states[0].offset, 0)), @intCast(@min(eff_ane_max, remaining)))) self.ensureAneSplit() else null;

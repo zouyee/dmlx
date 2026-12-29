@@ -20,16 +20,23 @@ constant half NIBBLE_TO_HALF[16] = {
     -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
 };
 
+static inline void mxfp4_decode_word(uint32_t pw, thread float4& w0, thread float4& w1) {
+    w0 = float4(
+        float(NIBBLE_TO_HALF[pw & 0xFu]),
+        float(NIBBLE_TO_HALF[(pw >> 4u) & 0xFu]),
+        float(NIBBLE_TO_HALF[(pw >> 8u) & 0xFu]),
+        float(NIBBLE_TO_HALF[(pw >> 12u) & 0xFu]));
+    w1 = float4(
+        float(NIBBLE_TO_HALF[(pw >> 16u) & 0xFu]),
+        float(NIBBLE_TO_HALF[(pw >> 20u) & 0xFu]),
+        float(NIBBLE_TO_HALF[(pw >> 24u) & 0xFu]),
+        float(NIBBLE_TO_HALF[(pw >> 28u) & 0xFu]));
+}
+
 static inline float mxfp4_word_dot_f4(uint32_t pw, float4 x0, float4 x1) {
-    float acc = float(NIBBLE_TO_HALF[pw & 0xFu]) * x0.x;
-    acc = fma(float(NIBBLE_TO_HALF[(pw >> 4u) & 0xFu]), x0.y, acc);
-    acc = fma(float(NIBBLE_TO_HALF[(pw >> 8u) & 0xFu]), x0.z, acc);
-    acc = fma(float(NIBBLE_TO_HALF[(pw >> 12u) & 0xFu]), x0.w, acc);
-    acc = fma(float(NIBBLE_TO_HALF[(pw >> 16u) & 0xFu]), x1.x, acc);
-    acc = fma(float(NIBBLE_TO_HALF[(pw >> 20u) & 0xFu]), x1.y, acc);
-    acc = fma(float(NIBBLE_TO_HALF[(pw >> 24u) & 0xFu]), x1.z, acc);
-    acc = fma(float(NIBBLE_TO_HALF[(pw >> 28u) & 0xFu]), x1.w, acc);
-    return acc;
+    float4 w0, w1;
+    mxfp4_decode_word(pw, w0, w1);
+    return dot(w0, x0) + dot(w1, x1);
 }
 
 static inline float limited_swiglu_f(float g, float u) {
@@ -184,7 +191,98 @@ kernel void dequant_matvec_4bit(
     if (simd_lane == 0u) out[row] = val;
 }
 
-// Multi-token (TM=4) weight-reusing MXFP4 gate+up+SwiGLU: reads each expert weight ONCE across up to 4 tokens.
+template <uint TM>
+static inline void mxfp4_gate_up_tm_eval(
+    device const uint4* g4, device const uint8_t* g_s,
+    device const uint4* u4, device const uint8_t* u_s,
+    device const float* input_rows, device float* output_rows,
+    uint tok0, uint row, uint out_dim, uint in_dim, uint ng, uint simd_lane
+) {
+    device const float4* x4[TM];
+    float ga[TM], ua[TM];
+    #pragma unroll
+    for (uint t = 0u; t < TM; ++t) {
+        x4[t] = (device const float4*)(input_rows + (size_t)(tok0 + t) * in_dim);
+        ga[t] = 0.0f;
+        ua[t] = 0.0f;
+    }
+    for (uint g = simd_lane; g < ng; g += 32u) {
+        const float gsf = fp8_e8m0_to_float(g_s[g]), usf = fp8_e8m0_to_float(u_s[g]);
+        const uint4 gw = g4[g], uw = u4[g];
+        const uint gws[4] = { gw.x, gw.y, gw.z, gw.w };
+        const uint uws[4] = { uw.x, uw.y, uw.z, uw.w };
+        const uint g8 = g * 8u;
+        float gl[TM], ul[TM];
+        #pragma unroll
+        for (uint t = 0u; t < TM; ++t) { gl[t] = 0.0f; ul[t] = 0.0f; }
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            float4 gw0, gw1, uw0, uw1;
+            mxfp4_decode_word(gws[wi], gw0, gw1);
+            mxfp4_decode_word(uws[wi], uw0, uw1);
+            #pragma unroll
+            for (uint t = 0u; t < TM; ++t) {
+                device const float4* xp = x4[t] + g8 + wi * 2u;
+                const float4 a = xp[0], b = xp[1];
+                gl[t] += dot(gw0, a) + dot(gw1, b);
+                ul[t] += dot(uw0, a) + dot(uw1, b);
+            }
+        }
+        #pragma unroll
+        for (uint t = 0u; t < TM; ++t) {
+            ga[t] = fma(gl[t], gsf, ga[t]);
+            ua[t] = fma(ul[t], usf, ua[t]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < TM; ++t) {
+        const float gv = simd_sum(ga[t]), uv = simd_sum(ua[t]);
+        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = (float)(bfloat)limited_swiglu_f(gv, uv);
+    }
+}
+
+template <uint TM>
+static inline void mxfp4_down_tm_eval(
+    device const uint4* w4, device const uint8_t* s_row,
+    device const float* input_rows, device float* output_rows,
+    uint tok0, uint row, uint out_dim, uint in_dim, uint ng, uint simd_lane
+) {
+    device const float4* x4[TM];
+    float acc[TM];
+    #pragma unroll
+    for (uint t = 0u; t < TM; ++t) {
+        x4[t] = (device const float4*)(input_rows + (size_t)(tok0 + t) * in_dim);
+        acc[t] = 0.0f;
+    }
+    for (uint g = simd_lane; g < ng; g += 32u) {
+        const float sf = fp8_e8m0_to_float(s_row[g]);
+        const uint4 w = w4[g];
+        const uint ws[4] = { w.x, w.y, w.z, w.w };
+        const uint g8 = g * 8u;
+        float loc[TM];
+        #pragma unroll
+        for (uint t = 0u; t < TM; ++t) loc[t] = 0.0f;
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            float4 w0, w1;
+            mxfp4_decode_word(ws[wi], w0, w1);
+            #pragma unroll
+            for (uint t = 0u; t < TM; ++t) {
+                device const float4* xp = x4[t] + g8 + wi * 2u;
+                loc[t] += dot(w0, xp[0]) + dot(w1, xp[1]);
+            }
+        }
+        #pragma unroll
+        for (uint t = 0u; t < TM; ++t) acc[t] = fma(loc[t], sf, acc[t]);
+    }
+    #pragma unroll
+    for (uint t = 0u; t < TM; ++t) {
+        const float v = simd_sum(acc[t]);
+        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = (float)(bfloat)v;
+    }
+}
+
+// Multi-token (TM=4) weight-reusing MXFP4 gate+up+SwiGLU: reads & decodes each expert weight ONCE across up to 4 tokens.
 kernel void bucket_mxfp4_gate_up_swiglu(
     device const uint32_t* gate_W [[buffer(0)]], device const uint8_t* gate_s [[buffer(1)]],
     device const uint32_t* up_W [[buffer(2)]], device const uint8_t* up_s [[buffer(3)]],
@@ -203,44 +301,22 @@ kernel void bucket_mxfp4_gate_up_swiglu(
     device const uint8_t* g_s = gate_s + (size_t)row * ng;
     device const uint32_t* u_row = up_W + (size_t)row * pc;
     device const uint8_t* u_s = up_s + (size_t)row * ng;
-    if (n_tok == 1u || ppg != 4u) {
-        for (uint t = 0u; t < n_tok; ++t) {
-            const float val = mxfp4_gate_up_row_eval<false>(
-                g_row, g_s, u_row, u_s, nullptr, 0u, 0u,
-                input_rows + (size_t)(tok0 + t) * in_dim, ng, group_size, simd_lane);
-            if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = val;
-        }
-        return;
-    }
-    device const uint4* g4 = (device const uint4*)g_row;
-    device const uint4* u4 = (device const uint4*)u_row;
-    device const float4* x4[4];
-    #pragma unroll
-    for (uint t = 0u; t < 4u; ++t) x4[t] = (device const float4*)(input_rows + (size_t)(tok0 + min(t, n_tok - 1u)) * in_dim);
-    float ga[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float ua[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (uint g = simd_lane; g < ng; g += 32u) {
-        const float gsf = fp8_e8m0_to_float(g_s[g]), usf = fp8_e8m0_to_float(u_s[g]);
-        const uint4 gw = g4[g], uw = u4[g];
-        const uint g8 = g * 8u;
-        for (uint t = 0u; t < n_tok; ++t) {
-            device const float4* xp = x4[t] + g8;
-            float gl = 0.0f, ul = 0.0f;
-            { const float4 a = xp[0], b = xp[1]; gl += mxfp4_word_dot_f4(gw.x, a, b); ul += mxfp4_word_dot_f4(uw.x, a, b); }
-            { const float4 a = xp[2], b = xp[3]; gl += mxfp4_word_dot_f4(gw.y, a, b); ul += mxfp4_word_dot_f4(uw.y, a, b); }
-            { const float4 a = xp[4], b = xp[5]; gl += mxfp4_word_dot_f4(gw.z, a, b); ul += mxfp4_word_dot_f4(uw.z, a, b); }
-            { const float4 a = xp[6], b = xp[7]; gl += mxfp4_word_dot_f4(gw.w, a, b); ul += mxfp4_word_dot_f4(uw.w, a, b); }
-            ga[t] = fma(gl, gsf, ga[t]);
-            ua[t] = fma(ul, usf, ua[t]);
-        }
+    if (ppg == 4u) {
+        device const uint4* g4 = (device const uint4*)g_row;
+        device const uint4* u4 = (device const uint4*)u_row;
+        if (n_tok == 4u) { mxfp4_gate_up_tm_eval<4u>(g4, g_s, u4, u_s, input_rows, output_rows, tok0, row, out_dim, in_dim, ng, simd_lane); return; }
+        if (n_tok == 3u) { mxfp4_gate_up_tm_eval<3u>(g4, g_s, u4, u_s, input_rows, output_rows, tok0, row, out_dim, in_dim, ng, simd_lane); return; }
+        if (n_tok == 2u) { mxfp4_gate_up_tm_eval<2u>(g4, g_s, u4, u_s, input_rows, output_rows, tok0, row, out_dim, in_dim, ng, simd_lane); return; }
     }
     for (uint t = 0u; t < n_tok; ++t) {
-        const float gv = simd_sum(ga[t]), uv = simd_sum(ua[t]);
-        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = (float)(bfloat)limited_swiglu_f(gv, uv);
+        const float val = mxfp4_gate_up_row_eval<false>(
+            g_row, g_s, u_row, u_s, nullptr, 0u, 0u,
+            input_rows + (size_t)(tok0 + t) * in_dim, ng, group_size, simd_lane);
+        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = val;
     }
 }
 
-// Multi-token (TM=4) weight-reusing MXFP4 down-projection: reads each weight word ONCE across up to 4 tokens.
+// Multi-token (TM=4) weight-reusing MXFP4 down-projection: reads & decodes each weight word ONCE across up to 4 tokens.
 kernel void bucket_mxfp4_down(
     device const uint32_t* weights [[buffer(0)]], device const uint8_t* scales [[buffer(1)]],
     device const float* input_rows [[buffer(2)]], device float* output_rows [[buffer(3)]],
@@ -256,36 +332,17 @@ kernel void bucket_mxfp4_down(
     const uint pc = in_dim / 8u, ng = in_dim / group_size, ppg = group_size / 8u;
     device const uint32_t* w_row = weights + (size_t)row * pc;
     device const uint8_t* s_row = scales + (size_t)row * ng;
-    if (n_tok == 1u || ppg != 4u) {
-        for (uint t = 0u; t < n_tok; ++t) {
-            const float val = mxfp4_down_row_eval<false>(
-                w_row, s_row, nullptr, 0u,
-                input_rows + (size_t)(tok0 + t) * in_dim, ng, group_size, simd_lane);
-            if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = val;
-        }
-        return;
-    }
-    device const uint4* w4 = (device const uint4*)w_row;
-    device const float4* x4[4];
-    #pragma unroll
-    for (uint t = 0u; t < 4u; ++t) x4[t] = (device const float4*)(input_rows + (size_t)(tok0 + min(t, n_tok - 1u)) * in_dim);
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (uint g = simd_lane; g < ng; g += 32u) {
-        const float sf = fp8_e8m0_to_float(s_row[g]);
-        const uint4 w = w4[g];
-        const uint g8 = g * 8u;
-        for (uint t = 0u; t < n_tok; ++t) {
-            device const float4* xp = x4[t] + g8;
-            float l = mxfp4_word_dot_f4(w.x, xp[0], xp[1]);
-            l += mxfp4_word_dot_f4(w.y, xp[2], xp[3]);
-            l += mxfp4_word_dot_f4(w.z, xp[4], xp[5]);
-            l += mxfp4_word_dot_f4(w.w, xp[6], xp[7]);
-            acc[t] = fma(l, sf, acc[t]);
-        }
+    if (ppg == 4u) {
+        device const uint4* w4 = (device const uint4*)w_row;
+        if (n_tok == 4u) { mxfp4_down_tm_eval<4u>(w4, s_row, input_rows, output_rows, tok0, row, out_dim, in_dim, ng, simd_lane); return; }
+        if (n_tok == 3u) { mxfp4_down_tm_eval<3u>(w4, s_row, input_rows, output_rows, tok0, row, out_dim, in_dim, ng, simd_lane); return; }
+        if (n_tok == 2u) { mxfp4_down_tm_eval<2u>(w4, s_row, input_rows, output_rows, tok0, row, out_dim, in_dim, ng, simd_lane); return; }
     }
     for (uint t = 0u; t < n_tok; ++t) {
-        const float v = simd_sum(acc[t]);
-        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = (float)(bfloat)v;
+        const float val = mxfp4_down_row_eval<false>(
+            w_row, s_row, nullptr, 0u,
+            input_rows + (size_t)(tok0 + t) * in_dim, ng, group_size, simd_lane);
+        if (simd_lane == 0u) output_rows[(size_t)(tok0 + t) * out_dim + row] = val;
     }
 }
 

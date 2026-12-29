@@ -631,10 +631,10 @@ pub const Qwen3OmniNativeRunner = struct {
         var off: usize = 0;
         while (off < run_tokens.len) {
             const stop_at = if (sys_rel_cp > 0 and off < sys_rel_cp) sys_rel_cp else run_tokens.len;
-            const pkv_max = if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng))
-                (if (omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng)) |pkv| pkv.maxSafePrefillTokens() else prefill_chunk)
-            else
-                prefill_chunk;
+            const pkv_max = paged_kv_mod.storeSafePrefillCap(
+                omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng),
+                omni_nv.qwen3_omni_native_paged_kv_active(self.eng),
+            );
             const chunk_len = @min(@min(prefill_chunk, pkv_max), stop_at - off);
             const is_last = (off + chunk_len == run_tokens.len);
             const is_sys_cp = (sys_rel_cp > 0 and off + chunk_len == sys_rel_cp);

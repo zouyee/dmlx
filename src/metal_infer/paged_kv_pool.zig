@@ -396,6 +396,14 @@ pub fn storeWillEvictOnAdd(store_opt: ?*const PagedKvStore, engaged: bool, old_k
     return pkv.willEvictOnSeal(old_sealed, new_blks);
 }
 
+/// Returns `maxSafePrefillTokens()` only while `PagedKvStore` is engaged; returns
+/// `maxInt(usize)` otherwise so inactive paged KV never clamps GPU or ANE chunk caps.
+pub fn storeSafePrefillCap(store_opt: ?*const PagedKvStore, engaged: bool) usize {
+    if (!engaged) return std.math.maxInt(usize);
+    const pkv = store_opt orelse return std.math.maxInt(usize);
+    return pkv.maxSafePrefillTokens();
+}
+
 /// Per-layer paged KV container with incremental 16 KiB chunks, resident
 /// metadata (scales + DC-Box + Super-Box), LRU physical slot table, and tail staging.
 pub const PagedKvLayer = struct {
@@ -3391,6 +3399,9 @@ test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offse
     // Reserve 20 more uncommitted blocks (simulating prefill chunk calling prepareBlocksForSeal
     // before encodePagedSdpaTiled): evictableHotSlots MUST reflect only remaining evictable hot slots.
     try std.testing.expectEqual(@as(usize, 352), store.maxSafePrefillTokens());
+    try std.testing.expectEqual(std.math.maxInt(usize), storeSafePrefillCap(store, false));
+    try std.testing.expectEqual(std.math.maxInt(usize), storeSafePrefillCap(null, true));
+    try std.testing.expectEqual(@as(usize, 352), storeSafePrefillCap(store, true));
     try std.testing.expect(store.willEvictOnSeal(b_cur, 20));
     try store.prepareBlocksForSeal(b_cur, 20);
     try std.testing.expectEqual(@as(usize, 24), store.evictableHotSlots(0)); // 64 - 4 sink - 16 local - 20 pinned
