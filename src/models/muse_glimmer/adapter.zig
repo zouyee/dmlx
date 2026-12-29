@@ -56,6 +56,7 @@ const MuseAdapter = native_adapter.NativeModelAdapter(
     MuseVisionExtra,
     .{
         .max_batch_slots = 2,
+        .paged_kv_offload = true,
         .stop_tokens = &muse_stop_tokens,
         .stop_protocol = muse_stop_protocol,
         .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.MuseGlimmerNativeRunner, .{
@@ -199,6 +200,10 @@ pub fn load(
         runner.rt.allocatedBytes() >> 20,
         runner.rt.budgetBytes() >> 20,
     });
+    var full_layers: usize = 0;
+    for (0..runner.cfg.text.num_hidden_layers) |li| {
+        if (!runner.cfg.text.isSliding(li)) full_layers += 1;
+    }
     return MuseAdapter.createVTable(
         allocator,
         runner,
@@ -212,6 +217,7 @@ pub fn load(
             .vocab_size = runner.cfg.text.vocab_size,
             .hidden_size = runner.cfg.text.hidden_size,
             .max_position_embeddings = runner.cfg.text.max_position_embeddings,
+            .full_attn_layers = full_layers,
         },
     );
 }

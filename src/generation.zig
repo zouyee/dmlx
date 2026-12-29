@@ -16,6 +16,11 @@ pub const ModelConfig = struct {
     hidden_size: usize,
     /// Native context window reported by model config (0 = infer from config.json / default).
     max_position_embeddings: usize = 0,
+    /// Optional global full-attention KV geometry for hybrid sliding/recurrent models
+    /// (0 = fall back to `num_layers` / `num_kv_heads` / `head_dim`).
+    full_attn_layers: usize = 0,
+    full_attn_kv_heads: usize = 0,
+    full_attn_head_dim: usize = 0,
     compress_ratios: []const usize = &.{},
 };
 
@@ -202,6 +207,8 @@ pub const StopProtocol = struct {
 pub const LifecycleOps = struct {
     /// True when the model owns its KV/recurrent state internally.
     internal_cache: bool = true,
+    /// True when long contexts are backed by `PagedKvStore` NVMe tiering (Mode B).
+    paged_kv_offload: bool = false,
     /// Optional speculative/native-Metal startup hook invoked by ServerState at startup.
     configureSpeculative: ?*const fn (ctx: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool = null,
     /// Optional KV cache quantization & effective max-sequence configuration hook invoked before `configureSpeculative`.

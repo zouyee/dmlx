@@ -657,8 +657,10 @@ test "EncoderCache tracks valid_mask across reset and setBytes" {
     defer c_api.dmlx_mtl_release(dev);
     const queue = c_api.dmlx_mtl_create_queue(dev) orelse return error.QueueFailed;
     defer c_api.dmlx_mtl_release(queue);
-    const buf = allocBuf(dev, 64, false) orelse return error.AllocFailed;
-    defer c_api.dmlx_mtl_release(buf);
+    const buf1 = allocBuf(dev, 64, false) orelse return error.AllocFailed;
+    defer c_api.dmlx_mtl_release(buf1);
+    const buf2 = allocBuf(dev, 64, false) orelse return error.AllocFailed;
+    defer c_api.dmlx_mtl_release(buf2);
     const cb = c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
     defer c_api.dmlx_mtl_release(cb);
     const enc = c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
@@ -669,11 +671,13 @@ test "EncoderCache tracks valid_mask across reset and setBytes" {
 
     var ec = EncoderCache{};
     try std.testing.expectEqual(@as(u32, 0), ec.valid_mask);
-    ec.setBuf(enc, null, 0, 2);
+    ec.setBuf(enc, buf1, 0, 2);
     try std.testing.expectEqual(@as(u32, 1 << 2), ec.valid_mask);
-    ec.setBuf(enc, buf, 0, 2);
+    try std.testing.expectEqual(buf1, ec.bufs[2]);
+    ec.setBuf(enc, buf2, 16, 2);
     try std.testing.expectEqual(@as(u32, 1 << 2), ec.valid_mask);
-    try std.testing.expectEqual(buf, ec.bufs[2]);
+    try std.testing.expectEqual(buf2, ec.bufs[2]);
+    try std.testing.expectEqual(@as(usize, 16), ec.offs[2]);
 
     const val: u32 = 7;
     ec.setBytes(enc, &val, @sizeOf(u32), 2);

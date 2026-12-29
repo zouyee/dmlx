@@ -251,7 +251,7 @@ fn systemMemoryGuardLoop(io: std.Io, server_state: *ServerState, warn_pct: f32) 
     var swap_idx: usize = 0;
     while (!engine.isShutdownRequested()) {
         io.sleep(.fromSeconds(2), .awake) catch break;
-        var sampled = memory_mod.samplePressureLevel(warn_pct, critical_pct);
+        var sampled = memory_mod.samplePressureLevelWithCredit(warn_pct, critical_pct, server_state.release_credit.activeBytes());
         const swap_now: i64 = @intCast(memory_mod.getSwapUsageBytes());
         if (swap_window[swap_idx] >= 0) {
             const elapsed_min: f64 = @as(f64, @floatFromInt(swap_window.len)) * 2.0 / 60.0;

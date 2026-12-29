@@ -18,6 +18,7 @@ const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const runtime_config = @import("../../runtime_config.zig");
+const memory_mod = @import("../../memory.zig");
 const q38_loader = @import("loader.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const nw = @import("../common/native_weights.zig");
@@ -1001,9 +1002,10 @@ pub const Qwen38NativeRunner = struct {
                 q38_nv.qwen38_native_paged_kv_ptr(self.eng),
                 q38_nv.qwen38_native_paged_kv_active(self.eng),
             );
-            const gpu_chunk = @min(prefill_chunk, pkv_max);
-            const eff_ane_max = @min(ane_max_chunk, pkv_max);
-            const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk and eff_ane_max >= ane_min_chunk and !q38_nv.qwen38_native_paged_kv_will_evict(self.eng, @intCast(@max(self.attn_states[0].offset, 0)), @intCast(@min(eff_ane_max, remaining)))) self.ensureAneSplit() else null;
+            const plevel: u8 = @intFromEnum(memory_mod.samplePressureLevel(0.92, 0.95));
+            const gpu_chunk = @min(runtime_config.pressureAdjustedPrefillChunk(prefill_chunk, plevel, false, has_nax), pkv_max);
+            const eff_ane_max = @min(runtime_config.pressureAdjustedPrefillChunk(ane_max_chunk, plevel, true, has_nax), pkv_max);
+            const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk and eff_ane_max >= ane_min_chunk) self.ensureAneSplit() else null;
             const chunk_len = if (ane_sp != null)
                 ane_split_mod.balancedChunkLen(remaining, eff_ane_max, ane_min_chunk)
             else

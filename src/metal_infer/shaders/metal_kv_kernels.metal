@@ -444,6 +444,10 @@ struct DmlxKvDcScoreParams {
     uint use_cand;
     uint block_cap;
     float attn_scale;
+    uint q_group_rows;
+    uint total_q_rows;
+    uint pin_sink_hi;
+    uint pin_local_lo;
 };
 
 struct DmlxKvPagedSdpaParams {
@@ -481,6 +485,7 @@ struct DmlxKvPagedPrefillMmaParams {
     uint gate_head_offset;
     uint q_blocks_per_tg;
     float scale_log2;
+    uint sparse_q_rows;
 };
 
 static inline void dmlx_kv_wht_dispatch(uint HD, threadgroup float *buf, uint tid) {
@@ -724,8 +729,8 @@ kernel void dmlx_kv_build_super_box_tpl(
         (size_t)s_idx * (size_t)p.n_kv_heads + (size_t)hk, super_data, super_meta, red, tid);
 }
 
-// Score blocks (or Super-Boxes) using exact DC-Box upper bound max_{qh}(q*c + |q|*r).
-// Grid: ((n_eval + 7) / 8, 1, 1), TG: (256, 1, 1) -> 8 SGs, 1 block/SG.
+// Score blocks (or Super-Boxes) using exact DC-Box upper bound max_{r in qgroup, qh}(q*c + |q|*r).
+// Grid: use_cand==0 -> ((n_eval + 7) / 8, 1, 1); use_cand!=0 -> ((n_eval + 7) / 8, S, 1). TG: (256, 1, 1).
 template <uint HD>
 kernel void dmlx_kv_dcbox_score_blocks_tpl(
     const device bfloat *q_rot           [[buffer(0)]],
@@ -735,23 +740,31 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
     device float *scores                 [[buffer(4)]],
     constant DmlxKvDcScoreParams &p      [[buffer(5)]],
     uint tid                             [[thread_index_in_threadgroup]],
-    uint tgid                            [[threadgroup_position_in_grid]])
+    uint2 tgid                           [[threadgroup_position_in_grid]])
 {
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
-    const uint ci = tgid * 8u + sg;
+    const uint ci = tgid.x * 8u + sg;
     if (ci >= p.n_eval) return;
 
     const uint gqa = p.n_heads / p.n_kv_heads;
     constexpr uint V4 = HD >> 7u;
     const uint d0 = lane * (V4 * 4u);
+    const uint qgr = max(p.q_group_rows, 1u);
+    const uint total_q = (qgr > 1u) ? p.total_q_rows : p.S;
 
     // Dense / Stage-1 Super-Box scan (use_cand == 0): hoist DC-Box (c, r) loads
-    // outside the S loop so multi-row verify reuses each block's box S times in registers.
+    // outside the S loop so multi-row verify/prefill reuses each box in registers.
     if (p.use_cand == 0u) {
         if (ci >= p.block_cap) {
             if (lane == 0u) {
                 for (uint s = 0u; s < p.S; ++s) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
+            }
+            return;
+        }
+        if (ci < p.pin_sink_hi || ci >= p.pin_local_lo) {
+            if (lane == 0u) {
+                for (uint s = 0u; s < p.S; ++s) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = 1e30f;
             }
             return;
         }
@@ -773,26 +786,29 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
                 const float4 c3 = (V4 == 4u) ? (float4(cp[3]) * cs) : float4(0.0f);
                 const float4 r3 = (V4 == 4u) ? (float4(rp[3]) * rs) : float4(0.0f);
                 for (uint si = 0u; si < s_cnt; ++si) {
-                    const uint s = s_base + si;
-                    for (uint gi = 0u; gi < gqa; ++gi) {
-                        const uint qh = hk * gqa + gi;
-                        const device bfloat4 *qp = (const device bfloat4 *)(q_rot + ((size_t)s * (size_t)p.n_heads + (size_t)qh) * (size_t)HD + d0);
-                        const float4 q0 = float4(qp[0]);
-                        float acc = dot(q0, c0) + dot(abs(q0), r0);
-                        float q2_sum = dot(q0, q0);
-                        if (V4 >= 2u) {
-                            const float4 q1 = float4(qp[1]);
-                            acc += dot(q1, c1) + dot(abs(q1), r1);
-                            q2_sum += dot(q1, q1);
+                    const uint r_beg = (s_base + si) * qgr;
+                    const uint r_end = min(total_q, r_beg + qgr);
+                    for (uint r = r_beg; r < r_end; ++r) {
+                        for (uint gi = 0u; gi < gqa; ++gi) {
+                            const uint qh = hk * gqa + gi;
+                            const device bfloat4 *qp = (const device bfloat4 *)(q_rot + ((size_t)r * (size_t)p.n_heads + (size_t)qh) * (size_t)HD + d0);
+                            const float4 q0 = float4(qp[0]);
+                            float acc = dot(q0, c0) + dot(abs(q0), r0);
+                            float q2_sum = dot(q0, q0);
+                            if (V4 >= 2u) {
+                                const float4 q1 = float4(qp[1]);
+                                acc += dot(q1, c1) + dot(abs(q1), r1);
+                                q2_sum += dot(q1, q1);
+                            }
+                            if (V4 == 4u) {
+                                const float4 q2 = float4(qp[2]);
+                                const float4 q3 = float4(qp[3]);
+                                acc += dot(q2, c2) + dot(abs(q2), r2) + dot(q3, c3) + dot(abs(q3), r3);
+                                q2_sum += dot(q2, q2) + dot(q3, q3);
+                            }
+                            const float inv_qn = rsqrt(max(simd_sum(q2_sum), float(HD)));
+                            best_s[si] = max(best_s[si], simd_sum(acc) * inv_qn);
                         }
-                        if (V4 == 4u) {
-                            const float4 q2 = float4(qp[2]);
-                            const float4 q3 = float4(qp[3]);
-                            acc += dot(q2, c2) + dot(abs(q2), r2) + dot(q3, c3) + dot(abs(q3), r3);
-                            q2_sum += dot(q2, q2) + dot(q3, q3);
-                        }
-                        const float inv_qn = rsqrt(max(simd_sum(q2_sum), float(HD)));
-                        best_s[si] = max(best_s[si], simd_sum(acc) * inv_qn);
                     }
                 }
             }
@@ -805,30 +821,38 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
         return;
     }
 
-    for (uint s = 0u; s < p.S; ++s) {
-        const uint blk = cand_blocks[(size_t)s * (size_t)p.n_eval + (size_t)ci];
-        if (blk == 0xFFFFFFFFu || blk >= p.block_cap) {
-            if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
-            continue;
-        }
-        float best_score = -1e38f;
-        for (uint hk = 0u; hk < p.n_kv_heads; ++hk) {
-            const size_t bid = (size_t)blk * (size_t)p.n_kv_heads + (size_t)hk;
-            const half2 sc = dc_meta[bid];
-            const float cs = float(sc.x), rs = float(sc.y);
-            const device char4 *cp = (const device char4 *)(dc_data + bid * (size_t)(2u * HD) + d0);
-            const device uchar4 *rp = (const device uchar4 *)(dc_data + bid * (size_t)(2u * HD) + HD + d0);
-            float4 c0 = float4(cp[0]) * cs, r0 = float4(rp[0]) * rs;
-            float4 c1 = (V4 >= 2u) ? (float4(cp[1]) * cs) : float4(0.0f);
-            float4 r1 = (V4 >= 2u) ? (float4(rp[1]) * rs) : float4(0.0f);
-            float4 c2 = (V4 == 4u) ? (float4(cp[2]) * cs) : float4(0.0f);
-            float4 r2 = (V4 == 4u) ? (float4(rp[2]) * rs) : float4(0.0f);
-            float4 c3 = (V4 == 4u) ? (float4(cp[3]) * cs) : float4(0.0f);
-            float4 r3 = (V4 == 4u) ? (float4(rp[3]) * rs) : float4(0.0f);
+    const uint s = tgid.y;
+    if (s >= p.S) return;
+    const uint blk = cand_blocks[(size_t)s * (size_t)p.n_eval + (size_t)ci];
+    if (blk == 0xFFFFFFFFu || blk >= p.block_cap) {
+        if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
+        return;
+    }
+    if (blk < p.pin_sink_hi || blk >= p.pin_local_lo) {
+        if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = 1e30f;
+        return;
+    }
+    const uint r_beg = s * qgr;
+    const uint r_end = min(total_q, r_beg + qgr);
+    float best_score = -1e38f;
+    for (uint hk = 0u; hk < p.n_kv_heads; ++hk) {
+        const size_t bid = (size_t)blk * (size_t)p.n_kv_heads + (size_t)hk;
+        const half2 sc = dc_meta[bid];
+        const float cs = float(sc.x), rs = float(sc.y);
+        const device char4 *cp = (const device char4 *)(dc_data + bid * (size_t)(2u * HD) + d0);
+        const device uchar4 *rp = (const device uchar4 *)(dc_data + bid * (size_t)(2u * HD) + HD + d0);
+        const float4 c0 = float4(cp[0]) * cs, r0 = float4(rp[0]) * rs;
+        const float4 c1 = (V4 >= 2u) ? (float4(cp[1]) * cs) : float4(0.0f);
+        const float4 r1 = (V4 >= 2u) ? (float4(rp[1]) * rs) : float4(0.0f);
+        const float4 c2 = (V4 == 4u) ? (float4(cp[2]) * cs) : float4(0.0f);
+        const float4 r2 = (V4 == 4u) ? (float4(rp[2]) * rs) : float4(0.0f);
+        const float4 c3 = (V4 == 4u) ? (float4(cp[3]) * cs) : float4(0.0f);
+        const float4 r3 = (V4 == 4u) ? (float4(rp[3]) * rs) : float4(0.0f);
 
+        for (uint r = r_beg; r < r_end; ++r) {
             for (uint gi = 0u; gi < gqa; ++gi) {
                 const uint qh = hk * gqa + gi;
-                const device bfloat4 *qp = (const device bfloat4 *)(q_rot + ((size_t)s * (size_t)p.n_heads + (size_t)qh) * (size_t)HD + d0);
+                const device bfloat4 *qp = (const device bfloat4 *)(q_rot + ((size_t)r * (size_t)p.n_heads + (size_t)qh) * (size_t)HD + d0);
                 const float4 q0 = float4(qp[0]);
                 float acc = dot(q0, c0) + dot(abs(q0), r0);
                 float q2_sum = dot(q0, q0);
@@ -843,16 +867,12 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
                     acc += dot(q2, c2) + dot(abs(q2), r2) + dot(q3, c3) + dot(abs(q3), r3);
                     q2_sum += dot(q2, q2) + dot(q3, q3);
                 }
-                // Cap per-head query norm at sqrt(HD) (exact attn_scale when ||q_h|| <= sqrt(HD),
-                // normalized when ||q_h|| > sqrt(HD)) so neither loud high-norm syntactic heads
-                // nor tiny-norm inactive heads drown out retrieval heads under tight Mode B budgets.
                 const float inv_qn = rsqrt(max(simd_sum(q2_sum), float(HD)));
-                const float ub = simd_sum(acc) * inv_qn;
-                best_score = max(best_score, ub);
+                best_score = max(best_score, simd_sum(acc) * inv_qn);
             }
         }
-        if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = best_score;
     }
+    if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = best_score;
 }
 
 // Dynamic Split-K (n_splits in [1..32]) Paged Hadamard-Q8 FlashDecoding SDPA reading
@@ -1421,7 +1441,10 @@ kernel void dmlx_kv_paged_prefill_mma_tpl(
         if (!is_tail) {
             uint blk = tile_idx;
             if (p.is_sparse != 0u) {
-                const int raw_blk = top_blocks[tile_idx];
+                const size_t tb_base = (p.sparse_q_rows > 0u)
+                    ? ((size_t)(row0_tg / p.sparse_q_rows) * (size_t)p.n_iter_blocks)
+                    : 0u;
+                const int raw_blk = top_blocks[tb_base + (size_t)tile_idx];
                 if (raw_blk < 0) continue;
                 blk = uint(raw_blk);
             }
@@ -1670,7 +1693,7 @@ kernel void dmlx_kv_paged_prefill_mma_tpl(
 template [[host_name("dmlx_kv_wht_rows_128")]] kernel void dmlx_kv_wht_rows_tpl<128u>(const device void*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_seal_block_hq8_128")]] kernel void dmlx_kv_seal_block_hq8_tpl<128u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, uint, uint2);
 template [[host_name("dmlx_kv_build_super_box_128")]] kernel void dmlx_kv_build_super_box_tpl<128u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, uint, uint2);
-template [[host_name("dmlx_kv_dcbox_score_blocks_128")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<128u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint);
+template [[host_name("dmlx_kv_dcbox_score_blocks_128")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<128u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_128")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<128u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<128u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl<128u>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
@@ -1684,7 +1707,7 @@ INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_f16_gate_128,  128u, half,   tr
 template [[host_name("dmlx_kv_wht_rows_256")]] kernel void dmlx_kv_wht_rows_tpl<256u>(const device void*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_seal_block_hq8_256")]] kernel void dmlx_kv_seal_block_hq8_tpl<256u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, uint, uint2);
 template [[host_name("dmlx_kv_build_super_box_256")]] kernel void dmlx_kv_build_super_box_tpl<256u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, uint, uint2);
-template [[host_name("dmlx_kv_dcbox_score_blocks_256")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<256u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint);
+template [[host_name("dmlx_kv_dcbox_score_blocks_256")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<256u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_256")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<256u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<256u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl<256u>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
@@ -1698,7 +1721,7 @@ INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_f16_gate_256,  256u, half,   tr
 template [[host_name("dmlx_kv_wht_rows_512")]] kernel void dmlx_kv_wht_rows_tpl<512u>(const device void*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_seal_block_hq8_512")]] kernel void dmlx_kv_seal_block_hq8_tpl<512u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, uint, uint2);
 template [[host_name("dmlx_kv_build_super_box_512")]] kernel void dmlx_kv_build_super_box_tpl<512u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, uint, uint2);
-template [[host_name("dmlx_kv_dcbox_score_blocks_512")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<512u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint);
+template [[host_name("dmlx_kv_dcbox_score_blocks_512")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<512u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_512")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<512u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<512u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl<512u>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);

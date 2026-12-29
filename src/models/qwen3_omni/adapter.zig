@@ -31,6 +31,7 @@ const Qwen3OmniAdapter = native_adapter.NativeModelAdapter(
     realtime_session_mod.MultimodalTowers,
     .{
         .max_batch_slots = 4,
+        .paged_kv_offload = true,
         .stop_tokens = &omni_stop_tokens,
         .stop_protocol = qwen3_omni_stop_protocol,
         .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.Qwen3OmniNativeRunner, .{

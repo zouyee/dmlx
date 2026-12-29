@@ -20,10 +20,14 @@ fn addNativeObjcLib(
         "src/metal_infer/ane_shim.m",
         "src/vision/imageio_decode.m",
     };
+    const objc_flags: []const []const u8 = if (optimize == .Debug)
+        &.{ "-fobjc-arc", "-DDMLX_METAL_SAFE_DEFAULTS=1" }
+    else
+        &.{"-fobjc-arc"};
     for (objc_files) |f| {
         lib.root_module.addCSourceFile(.{
             .file = b.path(f),
-            .flags = &.{"-fobjc-arc"},
+            .flags = objc_flags,
             .language = .objective_c,
         });
     }

@@ -35,6 +35,7 @@ test {
     _ = @import("models/gemma4/config.zig");
     _ = @import("models/gemma4/vision_native.zig");
     _ = @import("models/gemma4/native_runner.zig");
+    _ = @import("models/muse_glimmer/native_runner.zig");
     _ = @import("models/deepseek_v4/kv_transaction.zig");
     _ = @import("models/deepseek_v4/mla_attention.zig");
     _ = @import("models/deepseek_v4/moe_executor.zig");

@@ -146,6 +146,10 @@ pub const DmlxKvDcScoreParams = extern struct {
     use_cand: u32,
     block_cap: u32,
     attn_scale: f32,
+    q_group_rows: u32 = 1,
+    total_q_rows: u32 = 0,
+    pin_sink_hi: u32 = 0,
+    pin_local_lo: u32 = 0xFFFF_FFFF,
 };
 
 pub const DmlxKvPagedSdpaParams = extern struct {
@@ -183,6 +187,7 @@ pub const DmlxKvPagedPrefillMmaParams = extern struct {
     gate_head_offset: u32,
     q_blocks_per_tg: u32,
     scale_log2: f32,
+    sparse_q_rows: u32 = 0,
 };
 
 pub const PagedKvPipelines = struct {
@@ -376,6 +381,27 @@ const PageChunk = struct {
     gpu_addr: u64,
     nbytes: usize,
 };
+
+/// Minimum sealed block count before Mode A engages GPU 2D block-sparse prefill
+/// (default 2048 blocks = 32,768 tokens; `DMLX_SPARSE_PREFILL_THRESHOLD=0` disables).
+pub fn sparsePrefillThresholdBlocks() u32 {
+    if (std.c.getenv("DMLX_SPARSE_PREFILL_THRESHOLD")) |raw| {
+        const toks = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 32_768;
+        if (toks == 0) return std.math.maxInt(u32);
+        return toks >> 4;
+    }
+    return 2048;
+}
+
+/// Active block budget per NAX-aligned Q-group for Mode A block-sparse prefill
+/// (default 384 blocks = 6,144 tokens = sink + 2K local + top middle blocks).
+pub fn sparsePrefillTopkBlocks() u32 {
+    if (std.c.getenv("DMLX_SPARSE_PREFILL_TOPK")) |raw| {
+        const blks = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 384;
+        return @max(@as(u32, 64), @min(blks, @as(u32, 512)));
+    }
+    return 384;
+}
 
 /// Token threshold at which single-slot sessions promote from compact BF16 slab
 /// to single-copy `PagedKvStore`. Zero when explicit RAM budget (`DMLX_KV_RAM_BUDGET_MB`)
@@ -1590,7 +1616,7 @@ pub const PagedKvStore = struct {
             }
         }
         const dst_kvbin = try l2.kvbinPath(key_hash);
-        defer self.allocator.free(dst_kvbin);
+        defer l2.allocator.free(dst_kvbin);
         try nv.cloneBackingFile(dst_kvbin);
         errdefer _ = std.c.unlink(dst_kvbin.ptr);
 
@@ -1646,6 +1672,8 @@ pub const PagedKvStore = struct {
             .max_blocks_per_layer = nv.max_blocks_per_layer,
             .first_token_id = first_token_id orelse 0,
             .has_first_token = if (first_token_id != null) 1 else 0,
+            .layout_kind = @intFromEnum(self.geom.layout),
+            .kv_bits = 8,
             .extra_blob_bytes = extra_blob.len,
             .meta_blob_bytes = meta_blob.len,
             .tokens_hash = key_hash,
@@ -1663,9 +1691,9 @@ pub const PagedKvStore = struct {
         hydrate_all: bool,
     ) !?nvme_mod.L2PrefixStore.LoadedMeta {
         var loaded = (try l2.loadMeta(key_hash)) orelse return null;
-        errdefer loaded.deinit(self.allocator);
+        errdefer loaded.deinit(l2.allocator);
         if (!try self.restoreFromLoadedMeta(l2, key_hash, &loaded, hydrate_all)) {
-            loaded.deinit(self.allocator);
+            loaded.deinit(l2.allocator);
             return null;
         }
         return loaded;
@@ -1685,6 +1713,7 @@ pub const PagedKvStore = struct {
         if (hdr.n_layers != self.geom.n_layers or hdr.n_kv_heads != self.geom.n_kv_heads or
             hdr.head_dim != self.geom.head_dim or hdr.block_tokens != self.geom.block_tokens or
             hdr.slot_bytes != self.geom.blockDataBytes() or
+            hdr.layout_kind != @intFromEnum(self.geom.layout) or
             hdr.n_tokens > self.geom.max_seq or
             loaded.tokens.len != hdr.n_tokens or
             hdr.n_sealed_blocks != hdr.n_tokens / self.geom.block_tokens or
@@ -1712,7 +1741,7 @@ pub const PagedKvStore = struct {
         }
 
         const src_kvbin = try l2.kvbinPath(key_hash);
-        defer self.allocator.free(src_kvbin);
+        defer l2.allocator.free(src_kvbin);
         const cloned = try nvme_mod.NvmeKvTier.initFromClone(
             self.allocator,
             src_kvbin,
@@ -1914,7 +1943,7 @@ pub const PagedKvStore = struct {
                     .block_cap = nb,
                     .attn_scale = attn_scale,
                 };
-                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_dc_data, ly.b_dc_meta, scratch.b_cand_blocks, scratch.b_scores, sp2 }, .{ (n_cand + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_dc_data, ly.b_dc_meta, scratch.b_cand_blocks, scratch.b_scores, sp2 }, .{ (n_cand + 7) / 8, S, 1 }, .{ 256, 1, 1 });
                 try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_blocks, n_cand, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
                 try encodeSerialStage(cb, psos.p_remap_cand, .{ scratch.b_cand_blocks, scratch.b_top_blocks, [3]u32{ btopk, S, n_cand } }, .{ 1, S, 1 }, .{ 256, 1, 1 });
             }
@@ -2211,6 +2240,66 @@ pub const PagedKvStore = struct {
         tail_cap: u32,
         attn_scale: f32,
     ) void {
+        self.encodePagedPrefillMma2D(
+            enc,
+            ec,
+            psos,
+            ly,
+            q_rot,
+            q_off,
+            tail_k_rot,
+            tail_k_off,
+            tail_v_rot,
+            tail_v_off,
+            top_blocks,
+            top_blocks_off,
+            out_buf,
+            o_off,
+            gated_out,
+            row_base_idx,
+            S,
+            n_heads,
+            n_blocks,
+            n_iter_blocks,
+            is_sparse,
+            0,
+            tail_len,
+            tail_cap,
+            attn_scale,
+        );
+    }
+
+    /// 2D per-Q-group variant of `encodePagedPrefillMma`. When `sparse_q_rows > 0`,
+    /// each TG indexes `top_blocks[(row0_tg / sparse_q_rows) * n_iter_blocks + tile]`
+    /// with `q_blocks_per_tg` constrained so no TG straddles a Q-group boundary.
+    pub fn encodePagedPrefillMma2D(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        ly: *const PagedKvLayer,
+        q_rot: ?*anyopaque,
+        q_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        top_blocks: ?*anyopaque,
+        top_blocks_off: usize,
+        out_buf: ?*anyopaque,
+        o_off: usize,
+        gated_out: ?GatedOutDesc,
+        row_base_idx: u32,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        n_iter_blocks: u32,
+        is_sparse: bool,
+        sparse_q_rows: u32,
+        tail_len: u32,
+        tail_cap: u32,
+        attn_scale: f32,
+    ) void {
         const LOG2E: f32 = 1.4426950408889634;
         const dummy = ly.b_slot_table;
         ly.bindChunkResources(enc, false);
@@ -2228,12 +2317,20 @@ pub const PagedKvStore = struct {
         const mpp_q_cap: u32 = if (self.geom.head_dim == 128) 8 else 1;
         const mpp_head_groups: u32 = (gqa + mpp_q_cap - 1) / mpp_q_cap;
         const mpp_heads_per_tg: u32 = (gqa + mpp_head_groups - 1) / mpp_head_groups;
-        const q_blocks_per_tg: u32 = if (use_mpp)
+        var q_blocks_per_tg: u32 = if (use_mpp)
             (if (mpp_heads_per_tg < mpp_q_cap and mpp_s_blocks > 1) @min(mpp_q_cap / mpp_heads_per_tg, mpp_s_blocks) else 1)
         else if (!is_split_d and heads_per_tg_le256 <= 4 and s_blocks8 > 1)
             @min(8 / heads_per_tg_le256, s_blocks8)
         else
             1;
+        if (is_sparse and sparse_q_rows > 0) {
+            if (use_mpp) {
+                q_blocks_per_tg = 1;
+            } else {
+                const max_qb = @max(@as(u32, 1), sparse_q_rows / 8);
+                q_blocks_per_tg = std.math.floorPowerOfTwo(u32, @min(q_blocks_per_tg, max_qb));
+            }
+        }
         const pso = if (use_mpp)
             mpp_pso
         else if (gated_out) |go|
@@ -2263,6 +2360,7 @@ pub const PagedKvStore = struct {
             .gate_head_offset = if (gated_out) |go| go.gate_head_offset else 0,
             .q_blocks_per_tg = q_blocks_per_tg,
             .scale_log2 = attn_scale * LOG2E,
+            .sparse_q_rows = if (is_sparse) sparse_q_rows else 0,
         };
         const d_splits: u32 = if (self.geom.head_dim == 128) 1 else (@as(u32, self.geom.head_dim) / 64);
         const grid: [3]u32 = if (use_mpp)
@@ -2421,6 +2519,174 @@ pub const PagedKvStore = struct {
         }
     }
 
+    /// Pure-GPU Mode A 2D block-sparse prefill aligned to NAX MPP tiles (`BQ=16` for
+    /// HD=128, `BQ=32` for HD=256/512). Zero CPU sync and zero CB split: pins sink +
+    /// local window via `+1e30f` score override and selects top middle blocks via the
+    /// exact DC-Box / 2-level Super-Box upper bound per Q-group before dispatching
+    /// `encodePagedPrefillMma2D` (MPP on NAX, Metal 3.1 MMA otherwise).
+    pub fn encodeModeASparsePrefill(
+        self: *PagedKvStore,
+        enc_p: *?*anyopaque,
+        cb_p: ?*?*anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        scratch: *PagedKvScratch,
+        ly: *const PagedKvLayer,
+        q_rot: ?*anyopaque,
+        q_rot_base_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        out_buf: ?*anyopaque,
+        out_base_off: usize,
+        gated_out: ?GatedOutDesc,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        btopk_in: u32,
+        tail_len: u32,
+        tail_cap: u32,
+        attn_scale: f32,
+        enc_concurrent: c_int,
+    ) bool {
+        if (!scratch.ensureModeBScratch(self.dev)) return false;
+        const btopk = @min(@min(btopk_in, @as(u32, 512)), n_blocks);
+        const q_group_rows: u32 = if (self.geom.head_dim == 128) 16 else 32;
+        const max_tile_rows: u32 = PagedKvScratch.SDPA_TILE_S * q_group_rows;
+        const hd: usize = self.geom.head_dim;
+        const row_stride_bytes: usize = @as(usize, n_heads) * hd * @sizeOf(u16);
+        const pin_sink: u32 = @min(self.sink_blocks, n_blocks);
+        const local_keep: u32 = @min(@as(u32, 128), btopk / 2);
+        const pin_local: u32 = if (n_blocks > local_keep) n_blocks - local_keep else 0;
+
+        var s0: u32 = 0;
+        while (s0 < S) {
+            const sub_s: u32 = @min(max_tile_rows, S - s0);
+            const n_qg: u32 = (sub_s + q_group_rows - 1) / q_group_rows;
+            const q_off = q_rot_base_off + @as(usize, s0) * row_stride_bytes;
+            const o_off = out_base_off + @as(usize, s0) * row_stride_bytes;
+            const tile_tail_len = tail_len + s0;
+
+            const switched_serial = (cb_p != null and enc_concurrent != 0);
+            if (switched_serial) {
+                mtl.dmlx_mtl_enc_end(enc_p.*);
+                shim.release(enc_p);
+                enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.?.*, 0) orelse return false;
+                ec.reset();
+            }
+            const ce_sel = vc.CmdEncoder.init(enc_p.*.?, ec);
+            if (n_blocks <= 4096) {
+                const sp = DmlxKvDcScoreParams{
+                    .S = n_qg,
+                    .n_heads = n_heads,
+                    .n_kv_heads = self.geom.n_kv_heads,
+                    .n_eval = n_blocks,
+                    .use_cand = 0,
+                    .block_cap = n_blocks,
+                    .attn_scale = attn_scale,
+                    .q_group_rows = q_group_rows,
+                    .total_q_rows = sub_s,
+                    .pin_sink_hi = pin_sink,
+                    .pin_local_lo = pin_local,
+                };
+                if (switched_serial) {
+                    ce_sel.runTg(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTg(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_blocks, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                } else {
+                    ce_sel.runTgB(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTgB(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_blocks, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                }
+            } else {
+                const n_sup: u32 = (n_blocks + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
+                const m_sup: u32 = @min(n_sup, @as(u32, 128));
+                const n_cand: u32 = m_sup * SUPER_BOX_STRIDE;
+                const pin_sink_sup: u32 = (pin_sink + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
+                const pin_local_sup: u32 = pin_local / SUPER_BOX_STRIDE;
+                const sp1 = DmlxKvDcScoreParams{
+                    .S = n_qg,
+                    .n_heads = n_heads,
+                    .n_kv_heads = self.geom.n_kv_heads,
+                    .n_eval = n_sup,
+                    .use_cand = 0,
+                    .block_cap = n_sup,
+                    .attn_scale = attn_scale,
+                    .q_group_rows = q_group_rows,
+                    .total_q_rows = sub_s,
+                    .pin_sink_hi = pin_sink_sup,
+                    .pin_local_lo = pin_local_sup,
+                };
+                const sp2 = DmlxKvDcScoreParams{
+                    .S = n_qg,
+                    .n_heads = n_heads,
+                    .n_kv_heads = self.geom.n_kv_heads,
+                    .n_eval = n_cand,
+                    .use_cand = 1,
+                    .block_cap = n_blocks,
+                    .attn_scale = attn_scale,
+                    .q_group_rows = q_group_rows,
+                    .total_q_rows = sub_s,
+                    .pin_sink_hi = pin_sink,
+                    .pin_local_lo = pin_local,
+                };
+                if (switched_serial) {
+                    ce_sel.runTg(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTg(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTg(psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, n_qg } }, .{ (n_cand + 255) / 256, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTg(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTg(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTg(psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, n_qg, n_cand } }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                } else {
+                    ce_sel.runTgB(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTgB(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTgB(psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, n_qg } }, .{ (n_cand + 255) / 256, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTgB(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTgB(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                    ce_sel.runTgB(psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, n_qg, n_cand } }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
+                }
+            }
+            if (switched_serial) {
+                mtl.dmlx_mtl_enc_end(enc_p.*);
+                shim.release(enc_p);
+                enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.?.*, enc_concurrent) orelse return false;
+                ec.reset();
+            }
+
+            self.encodePagedPrefillMma2D(
+                enc_p.*.?,
+                ec,
+                psos,
+                ly,
+                q_rot,
+                q_off,
+                tail_k_rot,
+                tail_k_off,
+                tail_v_rot,
+                tail_v_off,
+                scratch.b_dc_top_blocks,
+                0,
+                out_buf,
+                o_off,
+                gated_out,
+                s0,
+                sub_s,
+                n_heads,
+                n_blocks,
+                btopk,
+                true,
+                q_group_rows,
+                tile_tail_len,
+                tail_cap,
+                attn_scale,
+            );
+            if (!switched_serial and s0 + sub_s < S) {
+                mtl.dmlx_mtl_enc_barrier(enc_p.*);
+            }
+            s0 += sub_s;
+        }
+        return true;
+    }
+
     /// Encodes Split-K Paged Hadamard-Q8 SDPA + inverse FWHT merge in `SDPA_TILE_S`-row tiles
     /// directly inside an active Metal compute encoder (zero CB split in Mode A; optional
     /// Mode B DC-Box Top-K + cold fetch when `ly.cold_block_count > 0` and `cb_p != null`).
@@ -2479,6 +2745,35 @@ pub const PagedKvStore = struct {
 
         const mode_b_sparse = (want_mode_b and ly.cold_block_count > 0 and self.geom.index_kind == .hadamard_dc_box);
         if (!mode_b_sparse and self.usePrefillMma(S, n_blocks, is_tree, n_heads)) {
+            const sparse_thresh = sparsePrefillThresholdBlocks();
+            const sparse_topk = sparsePrefillTopkBlocks();
+            if (!is_tree and self.geom.index_kind == .hadamard_dc_box and n_blocks > sparse_thresh and n_blocks > sparse_topk) {
+                return self.encodeModeASparsePrefill(
+                    enc_p,
+                    cb_p,
+                    ec,
+                    psos,
+                    scratch,
+                    ly,
+                    q_rot,
+                    q_rot_base_off,
+                    tail_k_rot,
+                    tail_k_off,
+                    tail_v_rot,
+                    tail_v_off,
+                    out_buf,
+                    out_base_off,
+                    gated_out,
+                    S,
+                    n_heads,
+                    n_blocks,
+                    sparse_topk,
+                    tail_len,
+                    tail_cap,
+                    attn_scale,
+                    enc_concurrent,
+                );
+            }
             self.encodePagedPrefillMma(
                 enc_p.*.?,
                 ec,
@@ -2561,7 +2856,7 @@ pub const PagedKvStore = struct {
                         encodeSerialStage(cb_ptr.*.?, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
                         encodeSerialStage(cb_ptr.*.?, psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, ts } }, .{ (n_cand + 255) / 256, ts, 1 }, .{ 256, 1, 1 }) catch return false;
                         const sp2 = DmlxKvDcScoreParams{ .S = ts, .n_heads = n_heads, .n_kv_heads = self.geom.n_kv_heads, .n_eval = n_cand, .use_cand = 1, .block_cap = n_blocks, .attn_scale = attn_scale };
-                        encodeSerialStage(cb_ptr.*.?, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, 1, 1 }, .{ 256, 1, 1 }) catch return false;
+                        encodeSerialStage(cb_ptr.*.?, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, ts, 1 }, .{ 256, 1, 1 }) catch return false;
                         encodeSerialStage(cb_ptr.*.?, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
                         encodeSerialStage(cb_ptr.*.?, psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, ts, n_cand } }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
                     }
@@ -4136,5 +4431,154 @@ test "AttnBench64K: PagedKvStore 8K/32K/64K GPU throughput (Qwen3.8 HD=256 + Qwe
                 .{ sp.name, old_kv, S, med_ms, tflops, attn_ms_per_tok, sp.full_layers },
             );
         }
+    }
+}
+
+test "PagedKvStore Mode A 2D block-sparse prefill recalls distinct needles per NAX-aligned Q-group" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    inline for ([_]struct { hd: u16, nh: u32, nkv: u16, qgr: u32 }{
+        .{ .hd = 128, .nh = 8, .nkv = 2, .qgr = 16 },
+        .{ .hd = 256, .nh = 16, .nkv = 2, .qgr = 32 },
+    }) |cfg| {
+        const n_blks: u32 = 256; // 4,096 tokens
+        const n_toks: u32 = n_blks * 16;
+        const S: u32 = cfg.qgr * 2; // 2 distinct Q-groups
+        const btopk: u32 = 32;
+        const hd_u: usize = cfg.hd;
+        const nkv_u: usize = cfg.nkv;
+        const nh_u: usize = cfg.nh;
+
+        const geom = KvGeometry{
+            .n_layers = 1,
+            .n_kv_heads = cfg.nkv,
+            .head_dim = cfg.hd,
+            .layout = .gqa_kv,
+            .index_kind = .hadamard_dc_box,
+            .max_seq = 8192,
+        };
+        var psos = try PagedKvPipelines.initFromDevice(dev, cfg.hd, "sparse_2d_test");
+        defer psos.deinit();
+        var store = try PagedKvStore.init(alloc, dev, geom, 256 * 1024 * 1024, null);
+        defer store.deinit();
+        var scratch = PagedKvStore.PagedKvScratch{};
+        defer scratch.deinit();
+        try std.testing.expect(scratch.ensureReady(dev, cfg.nh, cfg.nkv, cfg.hd, S + 16));
+
+        const kv_elems: usize = @as(usize, n_toks) * nkv_u * hd_u;
+        const b_k = shim.allocBuf(dev, kv_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_k);
+        const b_v = shim.allocBuf(dev, kv_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_v);
+        const q_elems: usize = @as(usize, S) * nh_u * hd_u;
+        const b_q_sp = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_q_sp);
+        const b_q_rot = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_q_rot);
+        const b_out_dense = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_out_dense);
+        const b_out_sparse = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_out_sparse);
+
+        const bf16Of = struct {
+            fn f(v: f32) u16 {
+                const u: u32 = @bitCast(v);
+                return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+            }
+        }.f;
+        const f32Of = struct {
+            fn f(b: u16) f32 {
+                return @bitCast(@as(u32, b) << 16);
+            }
+        }.f;
+
+        const kp: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_k).?));
+        const vp: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_v).?));
+        @memset(kp[0..kv_elems], 0);
+        @memset(vp[0..kv_elems], 0);
+
+        // Two orthogonal needle keys planted in separate blocks (40 and 160), with distinct values.
+        const blk_a: usize = 40;
+        const blk_b: usize = 160;
+        for (0..nkv_u) |hk| {
+            for (0..hd_u) |d| {
+                const ka: f32 = if ((d & 1) == 0) 3.0 else -3.0;
+                const kb: f32 = if ((d & 2) == 0) 3.0 else -3.0;
+                const va: f32 = if (d == 0) 2.5 else 0.0;
+                const vb: f32 = if (d == 1) -2.5 else 0.0;
+                kp[((blk_a * 16 + 5) * nkv_u + hk) * hd_u + d] = bf16Of(ka);
+                vp[((blk_a * 16 + 5) * nkv_u + hk) * hd_u + d] = bf16Of(va);
+                kp[((blk_b * 16 + 9) * nkv_u + hk) * hd_u + d] = bf16Of(kb);
+                vp[((blk_b * 16 + 9) * nkv_u + hk) * hd_u + d] = bf16Of(vb);
+            }
+        }
+        const qp: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_q_sp).?));
+        for (0..S) |s| {
+            const want_b = (s >= cfg.qgr);
+            for (0..nh_u) |h| {
+                for (0..hd_u) |d| {
+                    const v: f32 = if (!want_b) (if ((d & 1) == 0) 2.0 else -2.0) else (if ((d & 2) == 0) 2.0 else -2.0);
+                    qp[(s * nh_u + h) * hd_u + d] = bf16Of(v);
+                }
+            }
+        }
+
+        try store.prepareBlocksForSeal(0, n_blks);
+        {
+            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+            defer mtl.dmlx_mtl_release(cb);
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+            defer mtl.dmlx_mtl_release(enc);
+            var ec = shim.EncoderCache{};
+            store.encodeSealLayer(enc, &ec, &psos, 0, b_k, b_v, 0, n_blks, true, false, 0, 0);
+            vc.CmdEncoder.init(enc, &ec).runTgB(psos.p_wht_rows, .{ b_q_sp, b_q_rot, cfg.nh, S, @as(u32, 1) }, .{ cfg.nh, S, 1 }, .{ psos.tgWidth(), 1, 1 });
+            mtl.dmlx_mtl_enc_end(enc);
+            try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "sparse2d_seal"));
+        }
+        try store.notifyBlocksSealed(0, n_blks);
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.hd)));
+        {
+            var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+            defer shim.release(&cb);
+            var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return error.MetalAlloc;
+            defer if (enc) |en| {
+                mtl.dmlx_mtl_enc_end(en);
+                mtl.dmlx_mtl_release(en);
+            };
+            var ec = shim.EncoderCache{};
+            store.encodePagedPrefillMma(enc.?, &ec, &psos, &store.layers[0], b_q_rot, 0, null, 0, null, 0, null, 0, b_out_dense, 0, null, 0, S, cfg.nh, n_blks, n_blks, false, 0, 0, scale);
+            mtl.dmlx_mtl_enc_barrier(enc.?);
+            try std.testing.expect(store.encodeModeASparsePrefill(&enc, &cb, &ec, &psos, &scratch, &store.layers[0], b_q_rot, 0, null, 0, null, 0, b_out_sparse, 0, null, S, cfg.nh, n_blks, btopk, 0, 0, scale, 1));
+            mtl.dmlx_mtl_enc_end(enc.?);
+            shim.release(&enc);
+            try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "sparse2d_run"));
+        }
+
+        // Verify both Q-groups recalled their respective distinct blocks and match dense attention output closely.
+        const tb: [*]const i32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(scratch.b_dc_top_blocks).?));
+        var found_a = false;
+        var found_b = false;
+        for (0..btopk) |k| {
+            if (tb[k] == @as(i32, @intCast(blk_a))) found_a = true;
+            if (tb[btopk + k] == @as(i32, @intCast(blk_b))) found_b = true;
+        }
+        try std.testing.expect(found_a);
+        try std.testing.expect(found_b);
+
+        const od: [*]const u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_out_dense).?));
+        const os: [*]const u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_out_sparse).?));
+        var max_diff: f32 = 0.0;
+        for (0..q_elems) |i| {
+            max_diff = @max(max_diff, @abs(f32Of(od[i]) - f32Of(os[i])));
+        }
+        try std.testing.expect(max_diff < 0.08);
     }
 }

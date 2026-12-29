@@ -370,17 +370,80 @@ uint64_t dmlx_mtl_buf_gpu_address(void *buf) {
     return (uint64_t)[(__bridge id<MTLBuffer>)buf gpuAddress];
 }
 
+static _Thread_local void *t_dmlx_last_enc = NULL;
+static _Thread_local void *t_dmlx_last_cb = NULL;
+static _Thread_local void *t_dmlx_poison_enc = NULL;
+static _Thread_local void *t_dmlx_poison_cb = NULL;
+
+static inline int dmlx_force_retained_cb(void) {
+    static _Atomic int s_cached = -1;
+    int v = atomic_load_explicit(&s_cached, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *env = getenv("DMLX_METAL_RETAINED_CB");
+    if (env && env[0] != '\0') {
+        v = (env[0] != '0' && env[0] != 'f' && env[0] != 'F') ? 1 : 0;
+    } else {
+        const char *dbg = getenv("MTL_DEBUG_LAYER");
+        if (dbg && dbg[0] != '\0' && dbg[0] != '0') {
+            v = 1;
+        } else {
+            v = dmlx_metal_safe_defaults_enabled();
+        }
+    }
+    atomic_store_explicit(&s_cached, v, memory_order_relaxed);
+    return v;
+}
+
+static inline void dmlx_poison_encoder(void *enc) {
+    t_dmlx_poison_enc = enc;
+    if (enc && enc == t_dmlx_last_enc) {
+        t_dmlx_poison_cb = t_dmlx_last_cb;
+    }
+}
+
+static inline int dmlx_validate_bind_buf(void *enc, void *buf, size_t offset, uint32_t index) {
+    if (__builtin_expect(buf == NULL, 0)) {
+        fprintf(stderr, "[metal-guard] illegal NULL buffer binding (offset=%zu, index=%u)\n", offset, index);
+        if (dmlx_metal_safe_defaults_enabled()) {
+            fflush(stderr);
+            abort();
+        }
+        dmlx_poison_encoder(enc);
+        return 0;
+    }
+    if (dmlx_metal_safe_defaults_enabled()) {
+        const NSUInteger len = [(__bridge id<MTLBuffer>)buf length];
+        if (__builtin_expect(offset >= (size_t)len, 0)) {
+            fprintf(stderr, "[metal-guard] out-of-bounds buffer offset=%zu >= length=%zu (index=%u)\n",
+                    offset, (size_t)len, index);
+            fflush(stderr);
+            abort();
+        }
+    }
+    return 1;
+}
+
 void *dmlx_mtl_cmdbuf_create(void *queue, int32_t unretained) {
     if (!queue) return NULL;
     @autoreleasepool {
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
-        id<MTLCommandBuffer> cb = unretained ? [q commandBufferWithUnretainedReferences] : [q commandBuffer];
+        const int use_unretained = (unretained != 0) && !dmlx_force_retained_cb();
+        id<MTLCommandBuffer> cb = use_unretained ? [q commandBufferWithUnretainedReferences] : [q commandBuffer];
         return cb ? (void *)CFBridgingRetain(cb) : NULL;
     }
 }
 
 void dmlx_mtl_cmdbuf_commit(void *cb) {
     if (!cb) return;
+    if (__builtin_expect(t_dmlx_poison_cb == cb, 0)) {
+        fprintf(stderr, "[metal-guard] refusing async commit of poisoned command buffer\n");
+        t_dmlx_poison_cb = NULL;
+        return;
+    }
+    if (__builtin_expect(dmlx_gpu_fault_is_latched(), 0)) {
+        fprintf(stderr, "[metal-guard] refusing async commit: prior GPU fault latched\n");
+        return;
+    }
     [(__bridge id<MTLCommandBuffer>)cb commit];
 }
 
@@ -391,6 +454,11 @@ void dmlx_mtl_cmdbuf_wait(void *cb) {
 
 int dmlx_mtl_cmdbuf_commit_and_wait(void *cb, const char *tag) {
     if (!cb) return -1;
+    if (__builtin_expect(t_dmlx_poison_cb == cb, 0)) {
+        fprintf(stderr, "[metal-guard] %s skipped: poisoned command buffer\n", tag ? tag : "cb");
+        t_dmlx_poison_cb = NULL;
+        return -13;
+    }
     @autoreleasepool {
         return dmlx_commit_and_wait((__bridge id<MTLCommandBuffer>)cb, tag);
     }
@@ -445,12 +513,23 @@ void *dmlx_mtl_enc_compute(void *cb, int32_t concurrent) {
         id<MTLComputeCommandEncoder> enc = concurrent
             ? [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
             : [c computeCommandEncoder];
-        return enc ? (void *)CFBridgingRetain(enc) : NULL;
+        if (!enc) return NULL;
+        void *ret = (void *)CFBridgingRetain(enc);
+        t_dmlx_last_enc = ret;
+        t_dmlx_last_cb = cb;
+        return ret;
     }
 }
 
 void dmlx_mtl_enc_end(void *enc) {
     if (!enc) return;
+    if (__builtin_expect(t_dmlx_poison_enc == enc, 0)) {
+        t_dmlx_poison_enc = NULL;
+    }
+    if (t_dmlx_last_enc == enc) {
+        t_dmlx_last_enc = NULL;
+        t_dmlx_last_cb = NULL;
+    }
     [(__bridge id<MTLComputeCommandEncoder>)enc endEncoding];
 }
 
@@ -466,6 +545,7 @@ void dmlx_mtl_enc_set_pso(void *enc, void *pso) {
 
 void dmlx_mtl_enc_set_buf(void *enc, void *buf, size_t offset, uint32_t index) {
     if (!enc) return;
+    if (!dmlx_validate_bind_buf(enc, buf, offset, index)) return;
     [(__bridge id<MTLComputeCommandEncoder>)enc setBuffer:(__bridge id<MTLBuffer>)buf offset:(NSUInteger)offset atIndex:(NSUInteger)index];
 }
 
@@ -505,7 +585,7 @@ void dmlx_mtl_enc_dispatch_tg(
     uint32_t gx, uint32_t gy, uint32_t gz,
     uint32_t tx, uint32_t ty, uint32_t tz
 ) {
-    if (!enc) return;
+    if (!enc || __builtin_expect(t_dmlx_poison_enc == enc, 0)) return;
     [(__bridge id<MTLComputeCommandEncoder>)enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
                                                threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
 }
@@ -515,7 +595,7 @@ void dmlx_mtl_enc_dispatch_threads(
     uint32_t gx, uint32_t gy, uint32_t gz,
     uint32_t tx, uint32_t ty, uint32_t tz
 ) {
-    if (!enc) return;
+    if (!enc || __builtin_expect(t_dmlx_poison_enc == enc, 0)) return;
     [(__bridge id<MTLComputeCommandEncoder>)enc dispatchThreads:MTLSizeMake(gx, gy, gz)
                                           threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
 }
@@ -525,13 +605,14 @@ void dmlx_mtl_enc_dispatch_indirect(
     void *indirect_buf, size_t indirect_off,
     uint32_t tx, uint32_t ty, uint32_t tz
 ) {
-    if (!enc || !indirect_buf) return;
+    if (!enc || !indirect_buf || __builtin_expect(t_dmlx_poison_enc == enc, 0)) return;
     [(__bridge id<MTLComputeCommandEncoder>)enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)indirect_buf
                                                                   indirectBufferOffset:(NSUInteger)indirect_off
                                                                  threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
 }
 
-static inline void encode_one_dispatch(id<MTLComputeCommandEncoder> e, DmlxEncoderCache *ec, const DmlxMtlDispatch *d) {
+static inline void encode_one_dispatch(void *enc_raw, id<MTLComputeCommandEncoder> e, DmlxEncoderCache *ec, const DmlxMtlDispatch *d) {
+    if (__builtin_expect(t_dmlx_poison_enc == enc_raw, 0)) return;
     if (d->pso) {
         dmlx_enc_set_pso(e, ec, (__bridge id<MTLComputePipelineState>)d->pso);
     }
@@ -540,6 +621,7 @@ static inline void encode_one_dispatch(id<MTLComputeCommandEncoder> e, DmlxEncod
         const uint32_t idx = (uint32_t)__builtin_ctz(mask);
         mask &= (mask - 1u);
         if (idx < DMLX_MTL_MAX_BIND_BUFS) {
+            if (!dmlx_validate_bind_buf(enc_raw, d->bufs[idx], d->offs[idx], idx)) return;
             dmlx_enc_set_buf(e, ec, (__bridge id<MTLBuffer>)d->bufs[idx], (NSUInteger)d->offs[idx], idx);
         }
     }
@@ -563,7 +645,7 @@ static inline void encode_one_dispatch(id<MTLComputeCommandEncoder> e, DmlxEncod
 
 void dmlx_mtl_enc_dispatch(void *enc, const DmlxMtlDispatch *d) {
     if (!enc || !d) return;
-    encode_one_dispatch((__bridge id<MTLComputeCommandEncoder>)enc, NULL, d);
+    encode_one_dispatch(enc, (__bridge id<MTLComputeCommandEncoder>)enc, NULL, d);
 }
 
 void dmlx_mtl_enc_dispatch_batch(void *enc, const DmlxMtlDispatch *descs, uint32_t count) {
@@ -572,7 +654,7 @@ void dmlx_mtl_enc_dispatch_batch(void *enc, const DmlxMtlDispatch *descs, uint32
     DmlxEncoderCache ec;
     dmlx_enc_cache_reset(&ec);
     for (uint32_t i = 0; i < count; ++i) {
-        encode_one_dispatch(e, &ec, &descs[i]);
+        encode_one_dispatch(enc, e, &ec, &descs[i]);
     }
 }
 
@@ -709,7 +791,11 @@ int dmlx_mtl_icb_set_compute(void *icb, uint32_t cmd_index, const DmlxMtlDispatc
         while (mask) {
             const uint32_t idx = (uint32_t)__builtin_ctz(mask);
             mask &= (mask - 1u);
-            if (idx < DMLX_MTL_MAX_BIND_BUFS && d->bufs[idx]) {
+            if (idx < DMLX_MTL_MAX_BIND_BUFS) {
+                if (!d->bufs[idx]) {
+                    fprintf(stderr, "[metal-guard] illegal NULL ICB buffer binding (cmd=%u, index=%u)\n", cmd_index, idx);
+                    return -5;
+                }
                 [cmd setKernelBuffer:(__bridge id<MTLBuffer>)d->bufs[idx]
                               offset:(NSUInteger)d->offs[idx]
                              atIndex:(NSUInteger)idx];

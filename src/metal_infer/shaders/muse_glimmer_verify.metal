@@ -1442,3 +1442,43 @@ kernel void muse_kv_compact_q8_gs32_gpu(
     if (acc_meta[1] != 0u) return;
     muse_kv_compact_q8_impl(k_q8, k_sb, v_q8, v_sb, acc_path, p.start_pos, p.kv_cap, p.head_dim, min(int(acc_meta[0]), 16), int(tgid_x), tid);
 }
+
+// Convert token-major FP32 K/V [n_sub, nkv, hd] into spatial BF16 tail/stage rows starting at dst_row0.
+// Grid: (nkv, n_sub, 1), TG: (min(hd, 256), 1, 1).
+kernel void muse_f32_to_bf16_kv(
+    device const float *k_in [[buffer(0)]],
+    device const float *v_in [[buffer(1)]],
+    device bfloat *k_dst [[buffer(2)]],
+    device bfloat *v_dst [[buffer(3)]],
+    constant uint *params [[buffer(4)]], // [nkv, hd, dst_row0, n_sub]
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    const uint nkv = params[0], hd = params[1], dst_row0 = params[2], n_sub = params[3];
+    const uint hk = tgid.x, r = tgid.y;
+    if (hk >= nkv || r >= n_sub) return;
+    const size_t s_off = ((size_t)r * (size_t)nkv + (size_t)hk) * (size_t)hd;
+    const size_t d_off = ((size_t)(dst_row0 + r) * (size_t)nkv + (size_t)hk) * (size_t)hd;
+    for (uint d = tid; d < hd; d += 256u) {
+        k_dst[d_off + d] = bfloat(k_in[s_off + d]);
+        v_dst[d_off + d] = bfloat(v_in[s_off + d]);
+    }
+}
+
+// Apply FP32 sigmoid gate to ungated BF16 PagedKV attention output in-place (decode / tree verify).
+// Writes both attn_f32 (FP32) and attn_io (BF16 or FP16 when out_f16 != 0).
+kernel void muse_apply_gate_f32_to_attn(
+    device ushort *attn_io [[buffer(0)]],
+    device const float *gate_f32 [[buffer(1)]],
+    device float *attn_f32 [[buffer(2)]],
+    constant uint &total_elems [[buffer(3)]],
+    constant int &out_f16 [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= total_elems) return;
+    const float a = float(as_type<bfloat>(attn_io[gid]));
+    const float g = gate_f32[gid];
+    const float y = a * (1.0f / (1.0f + exp(-g)));
+    attn_f32[gid] = y;
+    attn_io[gid] = (out_f16 != 0) ? as_type<ushort>(half(y)) : as_type<ushort>(bfloat(y));
+}

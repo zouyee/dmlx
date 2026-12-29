@@ -675,3 +675,317 @@ test "MuseGlimmerNativeRunner mixed 3-bit MLP parity (T=1 GEMV and T=4 MMA)" {
     try std.testing.expect(argmax_id[0] >= 0 and argmax_id[0] < @as(i32, @intCast(V)));
     for (l_ref) |v| try std.testing.expect(std.math.isFinite(v));
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, decode seal, and L2 round-trip" {
+    const alloc = std.testing.allocator;
+    const tf = @import("../common/toy_model_fixture.zig");
+    const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
+
+    const dir_m = "/tmp/dmlx_test_muse_paged_kv";
+    const st_m = "/tmp/dmlx_test_muse_paged_kv/model.safetensors";
+    _ = std.c.mkdir(dir_m, 0o755);
+    defer {
+        _ = std.c.unlink(st_m);
+        _ = std.c.rmdir(dir_m);
+    }
+
+    const V: usize = 32;
+    const H: usize = 256;
+    const I: usize = 256;
+    const NH: usize = 4;
+    const NKV: usize = 2;
+    const HD: usize = 128;
+
+    var sb = tf.SafetensorsBuilder.init(alloc);
+    defer sb.deinit();
+    const tmp = try alloc.alloc(f32, @max(V * H, @max(NH * HD * H, I * H)));
+    defer alloc.free(tmp);
+
+    for (0..V * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.03;
+    try sb.addF32("language_model.model.embed_tokens.weight", &.{ V, H }, tmp[0 .. V * H]);
+    try sb.addF32("language_model.lm_head.weight", &.{ V, H }, tmp[0 .. V * H]);
+    @memset(tmp[0..H], 1.0);
+    try sb.addF32("language_model.model.norm.weight", &.{H}, tmp[0..H]);
+
+    for (0..2) |li| {
+        var kbuf: [128]u8 = undefined;
+        @memset(tmp[0..H], 0.0);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.input_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_attention_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.pre_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+
+        for (0..NH * HD * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i + li * 5) % 9)) - 4)) * 0.008;
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.gate_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ H, NH * HD }, tmp[0 .. H * NH * HD]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ H, I }, tmp[0 .. H * I]);
+    }
+    try sb.writeToFile(st_m);
+
+    const cfg_json =
+        \\{"text_config":{"vocab_size":32,"hidden_size":256,"intermediate_size":256,
+        \\"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,
+        \\"head_dim":128,"max_position_embeddings":8192,"sliding_window":64,
+        \\"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]}}
+    ;
+
+    const r_ref = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_ref.deinit();
+    r_ref.configureKvQuant(16, 4096);
+    r_ref.configurePrefixCache(0, 0);
+
+    _ = setenv("DMLX_KV_PAGED_THRESHOLD", "32", 1);
+    defer _ = unsetenv("DMLX_KV_PAGED_THRESHOLD");
+
+    const r_paged = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_paged.deinit();
+    r_paged.configureKvQuant(8, 8192);
+    r_paged.configurePrefixCache(0, 0);
+
+    var prompt: [40]u32 = undefined;
+    for (0..prompt.len) |i| prompt[i] = @intCast((i * 7 + 3) % V);
+
+    var l_ref: [V]f32 = undefined;
+    var l_pg: [V]f32 = undefined;
+    const t0_ref = try r_ref.forwardTokens(&prompt, &l_ref);
+    const t0_pg = try r_paged.forwardTokens(&prompt, &l_pg);
+    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
+    try std.testing.expectEqual(t0_ref, t0_pg);
+    for (l_ref, l_pg) |a, b| try std.testing.expect(@abs(a - b) < 0.08);
+
+    // Decode 10 tokens across a 16-token block seal boundary (40 -> 50).
+    var cur_tok = t0_ref;
+    for (0..10) |_| {
+        const next_ref = try r_ref.forwardTokens(&.{cur_tok}, &l_ref);
+        const next_pg = try r_paged.forwardTokens(&.{cur_tok}, &l_pg);
+        try std.testing.expectEqual(next_ref, next_pg);
+        for (l_ref, l_pg) |a, b| try std.testing.expect(@abs(a - b) < 0.10);
+        cur_tok = next_ref;
+    }
+
+    // Verify speculative chain tree (L=6) on PagedKvStore matches BF16 ref predictions.
+    const vu32: u32 = @intCast(V);
+    const tree_ids = [_]u32{ cur_tok, (cur_tok + 1) % vu32, (cur_tok + 2) % vu32, (cur_tok + 3) % vu32, (cur_tok + 4) % vu32, (cur_tok + 5) % vu32 };
+    const tree_pars = [_]i32{ -1, 0, 1, 2, 3, 4 };
+    var pred_ref: [6]i32 = undefined;
+    var pred_pg: [6]i32 = undefined;
+    var acc_len_ref: i32 = 0;
+    var acc_len_pg: i32 = 0;
+    var acc_path_ref: [6]i32 = undefined;
+    var acc_path_pg: [6]i32 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_tree_chained(
+        r_ref.eng,
+        &tree_ids,
+        &tree_pars,
+        6,
+        50,
+        &pred_ref,
+        0.0,
+        0,
+        1.0,
+        0,
+        null,
+        6,
+        &acc_len_ref,
+        &acc_path_ref,
+    ));
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_tree_chained(
+        r_paged.eng,
+        &tree_ids,
+        &tree_pars,
+        6,
+        50,
+        &pred_pg,
+        0.0,
+        0,
+        1.0,
+        0,
+        null,
+        6,
+        &acc_len_pg,
+        &acc_path_pg,
+    ));
+    try std.testing.expectEqualSlices(i32, &pred_ref, &pred_pg);
+    try std.testing.expectEqual(acc_len_ref, acc_len_pg);
+
+    // Verify L2 APFS/F_NOCACHE paged prefix save + restore round-trip matches live state.
+    const dir_l2 = "/tmp/dmlx_test_muse_paged_l2";
+    var l2 = try nvme_mod.L2PrefixStore.init(alloc, dir_l2);
+    defer {
+        l2.deinit();
+        _ = std.c.rmdir(dir_l2);
+    }
+    var full_toks: [50]u32 = undefined;
+    @memcpy(full_toks[0..40], &prompt);
+    for (40..50) |i| full_toks[i] = @intCast(i % V);
+    try r_paged.reset();
+    _ = try r_paged.forwardTokens(full_toks[0..44], &l_pg);
+    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
+    const kh = nvme_mod.hashTokensAndModel("muse_paged_test", 8, full_toks[0..44]);
+    defer l2.removeEntry(kh);
+    try std.testing.expect(muse_nv.muse_glimmer_native_save_paged_l2(r_paged.eng, alloc, &l2, kh, 0x55AA, full_toks[0..44], 7, "extra"));
+    const live_next = try r_paged.forwardTokens(full_toks[44..45], &l_ref);
+
+    try r_paged.reset();
+    try std.testing.expect(!muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
+    var loaded = (try l2.loadMeta(kh)) orelse return error.MissingL2Meta;
+    defer loaded.deinit(alloc);
+    var extra_out: []const u8 = &.{};
+    try std.testing.expect(muse_nv.muse_glimmer_native_restore_paged_l2(r_paged.eng, alloc, &l2, kh, &loaded, &extra_out));
+    try std.testing.expectEqualStrings("extra", extra_out);
+    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
+    r_paged.pos = 44;
+    const restored_next = try r_paged.forwardTokens(full_toks[44..45], &l_pg);
+    try std.testing.expectEqual(live_next, restored_next);
+    for (l_ref, l_pg) |a, b| try std.testing.expect(@abs(a - b) < 1e-3);
+}
+
+test "MuseGlimmer PagedKvStore Mode B verify_tree matches single-token decode" {
+    const alloc = std.testing.allocator;
+    const tf = @import("../common/toy_model_fixture.zig");
+    const dir_m = "/tmp/dmlx_test_muse_paged_modeb";
+    const st_m = "/tmp/dmlx_test_muse_paged_modeb/model.safetensors";
+    _ = std.c.mkdir(dir_m, 0o755);
+    defer {
+        _ = std.c.unlink(st_m);
+        _ = std.c.rmdir(dir_m);
+    }
+
+    const V: usize = 32;
+    const H: usize = 256;
+    const I: usize = 256;
+    const NH: usize = 4;
+    const NKV: usize = 2;
+    const HD: usize = 128;
+
+    var sb = tf.SafetensorsBuilder.init(alloc);
+    defer sb.deinit();
+    const tmp = try alloc.alloc(f32, @max(V * H, @max(NH * HD * H, I * H)));
+    defer alloc.free(tmp);
+
+    for (0..V * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.03;
+    try sb.addF32("language_model.model.embed_tokens.weight", &.{ V, H }, tmp[0 .. V * H]);
+    try sb.addF32("language_model.lm_head.weight", &.{ V, H }, tmp[0 .. V * H]);
+    @memset(tmp[0..H], 1.0);
+    try sb.addF32("language_model.model.norm.weight", &.{H}, tmp[0..H]);
+
+    for (0..3) |li| {
+        var kbuf: [128]u8 = undefined;
+        @memset(tmp[0..H], 0.0);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.input_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_attention_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.pre_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+
+        for (0..NH * HD * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i + li * 5) % 9)) - 4)) * 0.008;
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.gate_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ H, NH * HD }, tmp[0 .. H * NH * HD]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ H, I }, tmp[0 .. H * I]);
+    }
+    try sb.writeToFile(st_m);
+
+    const cfg_json =
+        \\{"text_config":{"vocab_size":32,"hidden_size":256,"intermediate_size":256,
+        \\"num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,
+        \\"head_dim":128,"max_position_embeddings":8192,"sliding_window":64,
+        \\"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention","full_attention"]}}
+    ;
+
+    // 2 global layers * 512 KiB/chunk = 1 MiB/chunk -> 1 MiB budget caps HotPool at 64 slots.
+    // Prefilling 1160 tokens (72 sealed blocks) guarantees 8 cold NVMe blocks in Mode B.
+    _ = setenv("DMLX_KV_PAGED_THRESHOLD", "32", 1);
+    _ = setenv("DMLX_KV_RAM_BUDGET_MB", "1", 1);
+    defer {
+        _ = unsetenv("DMLX_KV_PAGED_THRESHOLD");
+        _ = unsetenv("DMLX_KV_RAM_BUDGET_MB");
+    }
+
+    const r_single = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_single.deinit();
+    r_single.configureKvQuant(8, 8192);
+    r_single.configurePrefixCache(0, 0);
+
+    const r_tree = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_tree.deinit();
+    r_tree.configureKvQuant(8, 8192);
+    r_tree.configurePrefixCache(0, 0);
+
+    const prompt = try alloc.alloc(u32, 1160);
+    defer alloc.free(prompt);
+    for (0..prompt.len) |i| prompt[i] = @intCast((i * 11 + 5) % V);
+
+    var l_s: [V]f32 = undefined;
+    var l_t: [V]f32 = undefined;
+    const t0_s = try r_single.forwardTokens(prompt, &l_s);
+    const t0_t = try r_tree.forwardTokens(prompt, &l_t);
+    try std.testing.expectEqual(t0_s, t0_t);
+    for (l_s, l_t) |a, b| try std.testing.expect(@abs(a - b) < 1e-4);
+
+    // Generate 20 reference tokens via single-token Mode B decode (crossing a block seal boundary).
+    var chain_in: [20]u32 = undefined;
+    var seq_pred: [20]i32 = undefined;
+    var cur = t0_s;
+    for (0..20) |i| {
+        chain_in[i] = cur;
+        const nxt = try r_single.forwardTokens(&.{cur}, &l_s);
+        seq_pred[i] = @intCast(nxt);
+        cur = nxt;
+    }
+
+    // Verify full-accept and partial-accept (acc_len < L across a 16-token seal boundary)
+    // rounds of verify_tree_chained on Mode B match single-token decode bit-for-bit.
+    var pos: i32 = @intCast(prompt.len);
+    const pars = [_]i32{ -1, 0, 1, 2, 3 };
+    var idx: usize = 0;
+    while (idx < 20) {
+        var ids: [5]u32 = undefined;
+        const want_partial = (idx == 10); // pos=1170 -> pos=1173 with rejected drafts at 1173..1174
+        for (0..5) |k| {
+            if (want_partial and k == 2) {
+                ids[k] = (chain_in[idx + k] + 1) % @as(u32, @intCast(V));
+            } else if (idx + k < 20) {
+                ids[k] = chain_in[idx + k];
+            } else {
+                ids[k] = (cur + @as(u32, @intCast(k))) % @as(u32, @intCast(V));
+            }
+        }
+        const remain = @min(@as(usize, 5), 20 - idx);
+        var tree_pred: [5]i32 = undefined;
+        var acc_len: i32 = 0;
+        var acc_path: [5]i32 = undefined;
+        try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_tree_chained(
+            r_tree.eng,
+            &ids,
+            &pars,
+            5,
+            pos,
+            &tree_pred,
+            0.0,
+            0,
+            1.0,
+            0,
+            null,
+            @intCast(remain),
+            &acc_len,
+            &acc_path,
+        ));
+        const exp_acc: usize = if (want_partial) 2 else remain;
+        try std.testing.expectEqual(@as(i32, @intCast(exp_acc)), acc_len);
+        try std.testing.expectEqualSlices(i32, seq_pred[idx .. idx + exp_acc], tree_pred[0..exp_acc]);
+        pos += acc_len;
+        idx += exp_acc;
+    }
+}

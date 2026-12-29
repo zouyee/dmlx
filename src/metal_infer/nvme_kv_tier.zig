@@ -26,6 +26,7 @@ extern "c" fn ftruncate(fd: std.c.fd_t, length: i64) c_int;
 extern "c" fn getpid() std.c.pid_t;
 extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
 extern "c" fn time(tloc: ?*i64) i64;
+extern "c" fn usleep(usec: c_uint) c_int;
 
 /// Process-wide SSD wear-protection & free-space guard for `NvmeKvTier` and `L2PrefixStore`.
 /// Enforces a rolling 24h write quota (`DMLX_SSD_DAILY_WRITE_GB`, default 64 GiB, 0 = unlimited),
@@ -364,6 +365,7 @@ pub const NvmeKvTier = struct {
     rd_active_workers: usize = 0,
     rd_epoch: u64 = 0,
     rd_err: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    rd_in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     rd_stop: bool = false,
 
     blocks_written: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -587,6 +589,8 @@ pub const NvmeKvTier = struct {
         if (layer_idx >= self.n_layers or block_idx >= self.max_blocks_per_layer) return error.NvmeBlockOutOfRange;
         const span_blks: u64 = if (dst.len == 0) 0 else (@as(u64, dst.len) + @as(u64, self.slot_bytes) - 1) / @as(u64, self.slot_bytes);
         if (span_blks > @as(u64, self.max_blocks_per_layer) - @as(u64, block_idx)) return error.NvmeBlockOutOfRange;
+        _ = self.rd_in_flight.fetchAdd(1, .acq_rel);
+        defer _ = self.rd_in_flight.fetchSub(1, .acq_rel);
         const off = self.diskOffset(layer_idx, block_idx);
         preadFullFd(self.fd, dst, off) catch |err| {
             _ = self.read_errors.fetchAdd(1, .monotonic);
@@ -700,6 +704,13 @@ pub const NvmeKvTier = struct {
             self.wb_in_flight = true;
             self.wb_mu.unlock();
 
+            // Yield briefly (up to 6 ms) when latency-critical cold pread bursts are
+            // active so background Write-Behind does not contend with decode/prefill reads.
+            var yields: u32 = 0;
+            while (yields < 3 and self.rd_in_flight.load(.acquire) > 0) : (yields += 1) {
+                _ = usleep(2000);
+            }
+
             const ok = if (self.writeBlockSync(job.layer_idx, job.block_idx, job.src_ptr[0..job.nbytes]))
                 true
             else |_|
@@ -775,9 +786,11 @@ fn copyFileNoCache(src_z: [:0]const u8, dst_z: [:0]const u8) !void {
 /// Stores lightweight metadata (tokens, scales, DC-Box/Super-Box, model recurrent state)
 /// separately from the large quantized KV block payload so 256K prefixes restore in O(1)
 /// via CoW cloning + lazy or parallel `pread` hydration.
+pub const L2_HEADER_VERSION: u32 = 2;
+
 pub const L2PrefixHeader = extern struct {
     magic: [8]u8 = .{ 'D', 'M', 'L', 'X', 'L', '2', 'K', 'V' },
-    version: u32 = 1,
+    version: u32 = L2_HEADER_VERSION,
     n_layers: u32 = 0,
     n_kv_heads: u32 = 0,
     head_dim: u32 = 0,
@@ -788,26 +801,63 @@ pub const L2PrefixHeader = extern struct {
     max_blocks_per_layer: u32 = 0,
     first_token_id: u32 = 0,
     has_first_token: u32 = 0,
+    layout_kind: u8 = 0,
+    kv_bits: u8 = 8,
+    format_rev: u16 = 1,
+    payload_crc32c: u32 = 0,
+    rope_theta_bits: u64 = 0,
     extra_blob_bytes: u64 = 0,
     meta_blob_bytes: u64 = 0,
     tokens_hash: u64 = 0,
     model_hash: u64 = 0,
 };
 
-pub fn hashTokensAndModel(model_tag: []const u8, kv_bits: u8, tokens: []const u32) u64 {
+pub fn computePayloadCrc32c(tokens: []const u32, meta_blob: []const u8, extra_blob: []const u8) u32 {
+    var crc = std.hash.crc.Crc32Iscsi.init();
+    crc.update(std.mem.sliceAsBytes(tokens));
+    if (meta_blob.len > 0) crc.update(meta_blob);
+    if (extra_blob.len > 0) crc.update(extra_blob);
+    return crc.final();
+}
+
+pub fn hashCompatSignature(
+    model_tag: []const u8,
+    kv_bits: u8,
+    layout_kind: u8,
+    rope_theta: f64,
+    format_rev: u16,
+    tokens: []const u32,
+) u64 {
     var h: u64 = 14_695_981_039_346_656_037;
     for (model_tag) |b| {
         h ^= b;
         h *%= 1_099_511_628_211;
     }
-    h ^= kv_bits;
-    h *%= 1_099_511_628_211;
+    const meta = [_]u8{
+        kv_bits,
+        layout_kind,
+        @truncate(format_rev),
+        @truncate(format_rev >> 8),
+    };
+    for (meta) |b| {
+        h ^= b;
+        h *%= 1_099_511_628_211;
+    }
+    const theta_bits: u64 = @bitCast(rope_theta);
+    for (std.mem.asBytes(&theta_bits)) |b| {
+        h ^= b;
+        h *%= 1_099_511_628_211;
+    }
     const raw = std.mem.sliceAsBytes(tokens);
     for (raw) |b| {
         h ^= b;
         h *%= 1_099_511_628_211;
     }
     return h;
+}
+
+pub fn hashTokensAndModel(model_tag: []const u8, kv_bits: u8, tokens: []const u32) u64 {
+    return hashCompatSignature(model_tag, kv_bits, 0, 0.0, 1, tokens);
 }
 
 pub const L2PrefixStore = struct {
@@ -886,6 +936,9 @@ pub const L2PrefixStore = struct {
         defer self.allocator.free(tmp_z);
         errdefer _ = unlink(tmp_z.ptr);
 
+        var signed_hdr = hdr;
+        signed_hdr.version = L2_HEADER_VERSION;
+        signed_hdr.payload_crc32c = computePayloadCrc32c(tokens, meta_blob, extra_blob);
         {
             const fd = std.c.open(tmp_z.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
             if (fd < 0) return error.NvmeOpenFailed;
@@ -893,7 +946,7 @@ pub const L2PrefixStore = struct {
             enableNoCache(fd);
 
             var off: u64 = 0;
-            const hdr_bytes = std.mem.asBytes(&hdr);
+            const hdr_bytes = std.mem.asBytes(&signed_hdr);
             try pwriteFullFd(fd, hdr_bytes, off);
             off += hdr_bytes.len;
 
@@ -943,7 +996,7 @@ pub const L2PrefixStore = struct {
         var hdr: L2PrefixHeader = undefined;
         var off: u64 = 0;
         preadFullFd(fd, std.mem.asBytes(&hdr), off) catch return null;
-        if (!std.mem.eql(u8, &hdr.magic, "DMLXL2KV") or hdr.version != 1) return null;
+        if (!std.mem.eql(u8, &hdr.magic, "DMLXL2KV") or hdr.version != L2_HEADER_VERSION) return null;
         off += @sizeOf(L2PrefixHeader);
 
         const tok_bytes = std.math.mul(u64, hdr.n_tokens, @sizeOf(u32)) catch return null;
@@ -974,6 +1027,13 @@ pub const L2PrefixStore = struct {
         errdefer if (extra_blob.len > 0) self.allocator.free(extra_blob);
         if (extra_blob.len > 0) {
             try preadFullFd(fd, extra_blob, off);
+        }
+
+        if (computePayloadCrc32c(tokens, meta_blob, extra_blob) != hdr.payload_crc32c) {
+            if (tokens.len > 0) self.allocator.free(tokens);
+            if (meta_blob.len > 0) self.allocator.free(meta_blob);
+            if (extra_blob.len > 0) self.allocator.free(extra_blob);
+            return null;
         }
 
         return .{
@@ -1029,7 +1089,7 @@ pub const L2PrefixStore = struct {
 
             var hdr: L2PrefixHeader = undefined;
             preadFullFd(fd, std.mem.asBytes(&hdr), 0) catch continue;
-            if (!std.mem.eql(u8, &hdr.magic, "DMLXL2KV") or hdr.version != 1) continue;
+            if (!std.mem.eql(u8, &hdr.magic, "DMLXL2KV") or hdr.version != L2_HEADER_VERSION) continue;
             if (hdr.model_hash != model_hash) continue;
 
             const n: usize = hdr.n_tokens;
@@ -1090,6 +1150,14 @@ pub const L2PrefixStore = struct {
         self.pruneToBudget(max_entries, SsdWriteGuard.l2MaxTotalBytes());
     }
 
+    fn statDiskBytes(st: *const std.c.Stat) u64 {
+        const logical: u64 = if (st.size > 0) @intCast(st.size) else 0;
+        // Sparse `.kvbin` files span `n_layers * max_blocks * slot_bytes` logically (6-8+ GiB)
+        // while occupying only sealed extents on APFS; bound by real 512-byte disk blocks.
+        const phys: u64 = if (st.blocks > 0) @as(u64, @intCast(st.blocks)) *| 512 else std.math.maxInt(u64);
+        return @min(logical, phys);
+    }
+
     /// Prunes oldest `.meta`/`.kvbin` pairs until both entry count <= `max_entries`
     /// and total on-disk bytes <= `max_bytes` (`0` = unlimited for that bound).
     pub fn pruneToBudget(self: *const L2PrefixStore, max_entries: usize, max_bytes: u64) void {
@@ -1116,13 +1184,13 @@ pub const L2PrefixStore = struct {
             const ok = (std.c.fstat(fd, &st) == 0);
             _ = std.c.close(fd);
             if (!ok) continue;
-            var entry_bytes: u64 = if (st.size > 0) @intCast(st.size) else 0;
+            var entry_bytes: u64 = statDiskBytes(&st);
             if (self.kvbinPath(key_hash)) |kv_z| {
                 defer self.allocator.free(kv_z);
                 const kfd = std.c.open(kv_z.ptr, std.c.O{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
                 if (kfd >= 0) {
                     var kst: std.c.Stat = undefined;
-                    if (std.c.fstat(kfd, &kst) == 0 and kst.size > 0) entry_bytes +|= @intCast(kst.size);
+                    if (std.c.fstat(kfd, &kst) == 0) entry_bytes +|= statDiskBytes(&kst);
                     _ = std.c.close(kfd);
                 }
             } else |_| {}
@@ -1315,6 +1383,31 @@ test "SsdWriteGuard enforces daily quota, free-space floor, and L2 byte-budget p
     // Exactly one of the two 8 KiB entries survives under the 10,000-byte cap.
     const survivors: usize = @as(usize, if (m1 != null) 1 else 0) + @as(usize, if (m2 != null) 1 else 0);
     try std.testing.expectEqual(@as(usize, 1), survivors);
+
+    // Sparse `.kvbin` files with 64 MiB logical offset but 4 KiB allocated blocks must both survive a 1 MiB cap.
+    try l2.saveMeta(k1, .{ .n_tokens = toks1.len, .n_sealed_blocks = 1, .tokens_hash = k1, .model_hash = 77 }, &toks1, &.{}, &.{});
+    try l2.saveMeta(k2, .{ .n_tokens = toks2.len, .n_sealed_blocks = 1, .tokens_hash = k2, .model_hash = 77 }, &toks2, &.{}, &.{});
+    var page: [4096]u8 = @splat(0x5A);
+    for ([_]u64{ k1, k2 }) |kh| {
+        const kv_z = try l2.kvbinPath(kh);
+        defer alloc.free(kv_z);
+        const fd = std.c.open(kv_z.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        try pwriteFullFd(fd, &page, 64 * 1024 * 1024);
+    }
+    l2.pruneToBudget(16, 1 * 1024 * 1024);
+    const s1 = try l2.loadMeta(k1);
+    defer if (s1) |*x| {
+        var mut = x.*;
+        mut.deinit(alloc);
+    };
+    const s2 = try l2.loadMeta(k2);
+    defer if (s2) |*x| {
+        var mut = x.*;
+        mut.deinit(alloc);
+    };
+    try std.testing.expect(s1 != null and s2 != null);
 }
 
 test "cleanupOrphanKvBins removes dead-PID backing files while preserving live PID files" {
@@ -1344,4 +1437,39 @@ test "cleanupOrphanKvBins removes dead-PID backing files while preserving live P
     try std.testing.expectEqual(@as(usize, 1), removed);
     try std.testing.expect(std.c.access(dead_path.ptr, std.c.F_OK) != 0);
     try std.testing.expectEqual(@as(c_int, 0), std.c.access(live_path.ptr, std.c.F_OK));
+}
+
+test "L2PrefixStore CRC-32C detects payload corruption and compat signature differentiates layouts" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const toks = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };
+    const sig_a = hashCompatSignature("qwen4", 8, 0, 10_000_000.0, 1, &toks);
+    const sig_b = hashCompatSignature("qwen4", 8, 1, 10_000_000.0, 1, &toks);
+    const sig_c = hashCompatSignature("qwen4", 8, 0, 1_000_000.0, 1, &toks);
+    try std.testing.expect(sig_a != sig_b);
+    try std.testing.expect(sig_a != sig_c);
+
+    var l2 = try L2PrefixStore.init(alloc, "/tmp/dmlx_test_l2_crc");
+    defer l2.deinit();
+    defer l2.removeEntry(sig_a);
+
+    const extra = "valid_payload_1234";
+    try l2.saveMeta(sig_a, .{
+        .n_tokens = toks.len,
+        .extra_blob_bytes = extra.len,
+        .tokens_hash = sig_a,
+        .model_hash = 42,
+    }, &toks, &.{}, extra);
+
+    const mp = try l2.metaPath(sig_a);
+    defer alloc.free(mp);
+    const fd = std.c.open(mp.ptr, std.c.O{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    const corrupt_byte = [_]u8{'X'};
+    try pwriteFullFd(fd, &corrupt_byte, @sizeOf(L2PrefixHeader) + toks.len * @sizeOf(u32));
+
+    try std.testing.expect((try l2.loadMeta(sig_a)) == null);
 }

@@ -13,6 +13,7 @@ const generation = @import("../../generation.zig");
 
 pub const AdapterHooks = struct {
     max_batch_slots: usize = 2,
+    paged_kv_offload: bool = false,
     stop_tokens: []const u32 = &.{},
     stop_protocol: ?generation.StopProtocol = null,
     /// Optional model-specific `configureSpeculative(runner, allocator, speculative_mtp)` hook.
@@ -261,6 +262,7 @@ pub fn NativeModelAdapter(
 
         pub const lifecycle_ops = generation.LifecycleOps{
             .internal_cache = true,
+            .paged_kv_offload = hooks.paged_kv_offload,
             .configureKvQuant = if (hooks.configure_kv_quant != null or has_configure_kv_quant) &configureKvQuantFn else null,
             .configurePrefixCache = if (has_configure_prefix_cache) &configurePrefixCacheFn else null,
             .reclaimIdleMemory = if (has_reclaim_idle) &reclaimIdleMemoryFn else null,

@@ -39,6 +39,7 @@ const Qwen4Adapter = native_adapter.NativeModelAdapter(
     void,
     .{
         .max_batch_slots = 16,
+        .paged_kv_offload = true,
         .stop_tokens = &qwen4_stop_tokens,
         .stop_protocol = qwen4_stop_protocol,
         .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.Qwen4NativeRunner, .{

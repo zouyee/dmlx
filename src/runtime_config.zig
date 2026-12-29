@@ -525,6 +525,20 @@ pub fn denseAneMinChunk(base_min: usize, has_nax: bool) usize {
     return if (has_nax) @max(base_min, 512) else base_min;
 }
 
+/// Adjusts prefill chunk length under system memory pressure (`0=ok, 1=warn, 2=critical`).
+/// Under `.warn`, dense ANE models keep a 512-token floor so the 2-half ANE+NAX overlap
+/// remains active without multiplying FFN weight-staging reads; `.critical` drops to 256.
+pub fn pressureAdjustedPrefillChunk(base_chunk: usize, pressure_level: u8, is_dense_ane: bool, has_nax: bool) usize {
+    return switch (pressure_level) {
+        0 => base_chunk,
+        1 => blk: {
+            const floor = if (is_dense_ane) denseAneMinChunk(512, has_nax) else 256;
+            break :blk @min(base_chunk, @max(floor, base_chunk / 2));
+        },
+        else => @min(base_chunk, 256),
+    };
+}
+
 /// Pure channel-split helper for dense ANE+GPU hybrid FFN prefill (aligned to
 /// 2560-channel ANE MIL segments, capped at 20480 ANE channels).
 /// Empirical Apple M6 (12-core NAX, ~150 GB/s UMA) sweeps across Qwen3.8 and
@@ -713,4 +727,12 @@ test "metalAttnMppEnabled differentiates NAX vs non-NAX Metal 4 head dims" {
         try std.testing.expect(metalAttnMppEnabled(true, false, 256));
         try std.testing.expect(metalAttnMppEnabled(true, false, 512));
     }
+}
+
+test "pressureAdjustedPrefillChunk preserves ANE floor under warn and drops under critical" {
+    try std.testing.expectEqual(@as(usize, 1024), pressureAdjustedPrefillChunk(1024, 0, true, true));
+    try std.testing.expectEqual(@as(usize, 512), pressureAdjustedPrefillChunk(1024, 1, true, true));
+    try std.testing.expectEqual(@as(usize, 512), pressureAdjustedPrefillChunk(640, 1, true, true));
+    try std.testing.expectEqual(@as(usize, 256), pressureAdjustedPrefillChunk(1024, 2, true, true));
+    try std.testing.expectEqual(@as(usize, 256), pressureAdjustedPrefillChunk(512, 1, false, true));
 }

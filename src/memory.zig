@@ -129,9 +129,8 @@ pub const PressureLevel = enum(u8) {
     critical = 2,
 };
 
-/// Reclaimable system memory in bytes: free + inactive + purgeable +
-/// speculative pages, via host_statistics64(HOST_VM_INFO64).
-/// Returns 0 on failure.
+/// Reclaimable system memory in bytes: free + inactive pages, via
+/// host_statistics64(HOST_VM_INFO64). Returns 0 on failure.
 pub fn getSystemFreeMemoryBytes() usize {
     var info: vm_statistics64 = undefined;
     var count: c_uint = HOST_VM_INFO64_COUNT;
@@ -144,6 +143,66 @@ pub fn getSystemFreeMemoryBytes() usize {
     const pages: u64 = @as(u64, info.free_count) + info.inactive_count;
     return @intCast(pages * @as(u64, page_size));
 }
+
+/// System-wide wired physical memory in bytes via host_statistics64(HOST_VM_INFO64).
+pub fn getSystemWiredBytes() usize {
+    var info: vm_statistics64 = undefined;
+    var count: c_uint = HOST_VM_INFO64_COUNT;
+    const kr = host_statistics64(mach_host_self(), HOST_VM_INFO64, @ptrCast(&info), &count);
+    if (kr != KERN_SUCCESS) return 0;
+    var page_size: usize = 0;
+    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) return 0;
+    return @intCast(@as(u64, info.wire_count) * @as(u64, page_size));
+}
+
+/// Configured macOS GPU wired limit in bytes (`sysctl iogpu.wired_limit_mb`).
+/// Returns null when unset (`0`) or unavailable.
+pub fn getWiredLimitBytes() ?usize {
+    var limit_mb: u64 = 0;
+    var size: usize = @sizeOf(u64);
+    const name = "iogpu.wired_limit_mb";
+    if (darwin.sysctlbyname(name.ptr, &limit_mb, &size, null, 0) != 0) return null;
+    if (limit_mb == 0) return null;
+    return @intCast(limit_mb *| (1024 * 1024));
+}
+
+/// Short-lived credit ledger compensating for macOS `host_statistics64` lag
+/// immediately after idle KV/prefix reclamation (2-second linear decay window).
+pub const ReleaseCreditLedger = struct {
+    const WINDOW_NS: u64 = 2 * std.time.ns_per_s;
+
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    bytes: usize = 0,
+    recorded_ns: u64 = 0,
+
+    pub fn record(self: *ReleaseCreditLedger, freed_bytes: usize) void {
+        if (freed_bytes == 0) return;
+        const now = awakeNowNs();
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const carry = self.activeBytesLocked(now);
+        self.bytes = carry +| freed_bytes;
+        self.recorded_ns = now;
+    }
+
+    pub fn activeBytes(self: *ReleaseCreditLedger) usize {
+        return self.activeBytesAt(awakeNowNs());
+    }
+
+    pub fn activeBytesAt(self: *ReleaseCreditLedger, now_ns: u64) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.activeBytesLocked(now_ns);
+    }
+
+    fn activeBytesLocked(self: *const ReleaseCreditLedger, now_ns: u64) usize {
+        if (self.bytes == 0 or now_ns < self.recorded_ns) return 0;
+        const elapsed = now_ns - self.recorded_ns;
+        if (elapsed >= WINDOW_NS) return 0;
+        const remaining = WINDOW_NS - elapsed;
+        return @intCast((@as(u128, self.bytes) * @as(u128, remaining)) / @as(u128, WINDOW_NS));
+    }
+};
 
 /// Adaptive MLX buffer-pool clear threshold scaled by physical RAM.
 /// Delegates to `runtime_config.cacheClearThreshold()` (single source of truth).
@@ -197,11 +256,36 @@ pub fn classifyPressure(
     warn_pct: f64,
     critical_pct: f64,
 ) PressureLevel {
+    return classifyPressureWithWired(used_pct, swap_used_bytes, total_ram, 0, null, warn_pct, critical_pct);
+}
+
+/// Extends `classifyPressure` with optional macOS GPU `iogpu.wired_limit_mb`
+/// headroom detection (warn >= 90%, critical >= 95% of configured wired limit).
+pub fn classifyPressureWithWired(
+    used_pct: f64,
+    swap_used_bytes: usize,
+    total_ram: usize,
+    wired_bytes: usize,
+    wired_limit_bytes: ?usize,
+    warn_pct: f64,
+    critical_pct: f64,
+) PressureLevel {
     const ram_f: f64 = @floatFromInt(@max(total_ram, 1));
     const swap_f: f64 = @floatFromInt(swap_used_bytes);
-    if (used_pct >= critical_pct or swap_f >= 0.75 * ram_f) return .critical;
-    if (used_pct >= warn_pct) return .warn;
-    return .ok;
+    var level: PressureLevel = .ok;
+    if (used_pct >= critical_pct or swap_f >= 0.75 * ram_f) {
+        level = .critical;
+    } else if (used_pct >= warn_pct) {
+        level = .warn;
+    }
+    if (wired_limit_bytes) |wlim| {
+        if (wlim > 0) {
+            const w_pct = @as(f64, @floatFromInt(wired_bytes)) / @as(f64, @floatFromInt(wlim));
+            if (w_pct >= 0.95) return .critical;
+            if (w_pct >= 0.90 and level == .ok) level = .warn;
+        }
+    }
+    return level;
 }
 
 /// Escalation from swap *growth rate* (bytes per minute). Rapid swap growth
@@ -214,19 +298,28 @@ pub fn classifySwapGrowth(bytes_per_min: i64) PressureLevel {
     return .ok;
 }
 
-/// Sample the machine and classify the current pressure level.
-/// Falls back to `.ok` when system queries fail (fail-open: never gate
-/// requests on broken telemetry).
-pub fn samplePressureLevel(warn_pct: f64, critical_pct: f64) PressureLevel {
+/// Sample the machine and classify the current pressure level, adding optional
+/// `release_credit_bytes` to reclaimable memory so recently reclaimed buffers
+/// do not trigger spurious 503 rejections while XNU VM counters settle.
+pub fn samplePressureLevelWithCredit(warn_pct: f64, critical_pct: f64, release_credit_bytes: usize) PressureLevel {
     const total = getSystemMemoryBytes();
     if (total == 0) return .ok;
-    const free = getSystemFreeMemoryBytes();
+    const free = @min(total, getSystemFreeMemoryBytes() +| release_credit_bytes);
     const used_pct: f64 = if (free >= total) 0.0 else blk: {
         const used = total - free;
         break :blk @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(total));
     };
     const swap = getSwapUsageBytes();
-    return classifyPressure(used_pct, swap, total, warn_pct, critical_pct);
+    const wired_lim = getWiredLimitBytes();
+    const wired = if (wired_lim != null) getSystemWiredBytes() else 0;
+    return classifyPressureWithWired(used_pct, swap, total, wired, wired_lim, warn_pct, critical_pct);
+}
+
+/// Sample the machine and classify the current pressure level.
+/// Falls back to `.ok` when system queries fail (fail-open: never gate
+/// requests on broken telemetry).
+pub fn samplePressureLevel(warn_pct: f64, critical_pct: f64) PressureLevel {
+    return samplePressureLevelWithCredit(warn_pct, critical_pct, 0);
 }
 
 // ------------------------------------------------------------------
@@ -337,6 +430,37 @@ pub fn resolveMaxKvSize(
         .auto => autoMaxKvSize(model_bytes, num_layers, num_kv_heads, head_dim, kv_bits),
         .explicit => |n| n,
     };
+}
+
+/// Compute effective `--max-kv-size auto` ceiling for a loaded model.
+/// Models backed by `PagedKvStore` NVMe offload keep their full native context limit;
+/// RAM-only `KvLayer` models clamp to the UMA budget remaining after weights + 15% OS
+/// and activation headroom (floor 4096 tokens, aligned down to 4096).
+pub fn effectiveAutoMaxSeq(
+    model_max_pos: usize,
+    total_ram: usize,
+    process_bytes: usize,
+    num_full_layers: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    kv_bits: u8,
+    paged_kv_offload: bool,
+) usize {
+    if (paged_kv_offload or total_ram == 0 or num_full_layers == 0 or num_kv_heads == 0 or head_dim == 0) {
+        return model_max_pos;
+    }
+    const os_reserve: usize = @max(total_ram / 7, 2 * 1024 * 1024 * 1024);
+    const used_est = process_bytes +| os_reserve;
+    const floor_seq: usize = @min(model_max_pos, 4096);
+    if (total_ram <= used_est) return floor_seq;
+    // Allow up to 75% of remaining headroom for KV to preserve prefill scratch margin.
+    const kv_budget = ((total_ram - used_est) * 3) / 4;
+    const eff_bits: usize = @max(@as(usize, kv_bits), 4);
+    const bits_per_tok = 2 *| (num_kv_heads *| (head_dim *| (eff_bits *| num_full_layers)));
+    if (bits_per_tok == 0) return model_max_pos;
+    const raw_cap = (kv_budget *| 8) / bits_per_tok;
+    const aligned = (raw_cap / 4096) * 4096;
+    return @min(model_max_pos, @max(floor_seq, aligned));
 }
 
 // ------------------------------------------------------------------
@@ -564,4 +688,33 @@ test "getProcessFootprintBytes and awakeNowNs return valid positive telemetry" {
     const t1 = awakeNowNs();
     try std.testing.expect(t0 > 0);
     try std.testing.expect(t1 >= t0);
+}
+
+test "ReleaseCreditLedger decays linearly over 2 seconds" {
+    var ledger = ReleaseCreditLedger{};
+    ledger.bytes = 1000;
+    ledger.recorded_ns = 10 * std.time.ns_per_s;
+    try std.testing.expectEqual(@as(usize, 1000), ledger.activeBytesAt(10 * std.time.ns_per_s));
+    try std.testing.expectEqual(@as(usize, 500), ledger.activeBytesAt(11 * std.time.ns_per_s));
+    try std.testing.expectEqual(@as(usize, 0), ledger.activeBytesAt(12 * std.time.ns_per_s));
+}
+
+test "classifyPressureWithWired escalates on iogpu wired_limit exhaustion" {
+    const ram: usize = 32 * 1024 * 1024 * 1024;
+    const wlim: usize = 24 * 1024 * 1024 * 1024;
+    try std.testing.expectEqual(PressureLevel.ok, classifyPressureWithWired(0.60, 0, ram, 18 * 1024 * 1024 * 1024, wlim, 0.92, 0.95));
+    try std.testing.expectEqual(PressureLevel.warn, classifyPressureWithWired(0.60, 0, ram, 22 * 1024 * 1024 * 1024, wlim, 0.92, 0.95));
+    try std.testing.expectEqual(PressureLevel.critical, classifyPressureWithWired(0.60, 0, ram, 23 * 1024 * 1024 * 1024, wlim, 0.92, 0.95));
+}
+
+test "effectiveAutoMaxSeq preserves paged models and clamps RAM-only models safely" {
+    const ram32: usize = 32 * 1024 * 1024 * 1024;
+    const model20: usize = 20 * 1024 * 1024 * 1024;
+    try std.testing.expectEqual(@as(usize, 1_048_576), effectiveAutoMaxSeq(1_048_576, ram32, model20, 10, 2, 256, 8, true));
+    // Gemma-4 31B BF16 on 32 GB (~20 GB weights): 256K BF16 needs 10 GiB -> must clamp below 256K.
+    const cap_bf16 = effectiveAutoMaxSeq(262_144, ram32, model20, 10, 4, 512, 16, false);
+    try std.testing.expect(cap_bf16 >= 65_536 and cap_bf16 < 262_144);
+    // Gemma-4 31B Q4 on 32 GB: 256K Q4 only needs ~2.76 GiB -> fits full 256K.
+    const cap_q4 = effectiveAutoMaxSeq(262_144, ram32, model20, 10, 4, 512, 4, false);
+    try std.testing.expectEqual(@as(usize, 262_144), cap_q4);
 }

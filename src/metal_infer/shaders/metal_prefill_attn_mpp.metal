@@ -552,6 +552,7 @@ struct DmlxKvPagedPrefillMmaParams {
     uint gate_head_offset;
     uint q_blocks_per_tg;
     float scale_log2;
+    uint sparse_q_rows;
 };
 
 struct DmlxPagedHalfDesc {
@@ -568,6 +569,7 @@ static inline DmlxPagedHalfDesc dmlx_mpp_resolve_paged_half(
     uint planes,
     uint tail_end,
     bool is_v,
+    size_t tb_row_off,
     const device DmlxKvChunkPtr *chunks,
     const device uint *slot_table,
     const device half *block_scales,
@@ -583,7 +585,7 @@ static inline DmlxPagedHalfDesc dmlx_mpp_resolve_paged_half(
     if (half_tile < p.n_iter_blocks) {
         uint blk = half_tile;
         if (p.is_sparse != 0u) {
-            const int raw_blk = top_blocks[half_tile];
+            const int raw_blk = top_blocks[tb_row_off + (size_t)half_tile];
             if (raw_blk < 0) return out;
             blk = uint(raw_blk);
         }
@@ -787,10 +789,13 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
 
     constexpr uint ROWS_PER_DSG = BQ / D_SPLITS;
     const device bfloat *tail_v_src = (p.has_v != 0u) ? tail_v_rot : tail_k_rot;
+    const size_t tb_row_off = (p.is_sparse != 0u && p.sparse_q_rows > 0u)
+        ? ((size_t)(row0_tg / p.sparse_q_rows) * (size_t)p.n_iter_blocks)
+        : 0u;
     for (uint h_idx = 0u; h_idx < total_halves; h_idx += 2u) {
-        const DmlxPagedHalfDesc kh0 = dmlx_mpp_resolve_paged_half(h_idx, hk, planes, tail_end, false, chunks, slot_table, block_scales, top_blocks, p);
+        const DmlxPagedHalfDesc kh0 = dmlx_mpp_resolve_paged_half(h_idx, hk, planes, tail_end, false, tb_row_off, chunks, slot_table, block_scales, top_blocks, p);
         const DmlxPagedHalfDesc kh1 = (h_idx + 1u < total_halves)
-            ? dmlx_mpp_resolve_paged_half(h_idx + 1u, hk, planes, tail_end, false, chunks, slot_table, block_scales, top_blocks, p)
+            ? dmlx_mpp_resolve_paged_half(h_idx + 1u, hk, planes, tail_end, false, tb_row_off, chunks, slot_table, block_scales, top_blocks, p)
             : DmlxPagedHalfDesc{nullptr, nullptr, 0u, false, false};
         if (!kh0.valid && !kh1.valid) continue;
 
@@ -886,9 +891,9 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
 
             if (p.has_v != 0u) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                const DmlxPagedHalfDesc vh0 = dmlx_mpp_resolve_paged_half(h_idx, hk, planes, tail_end, true, chunks, slot_table, block_scales, top_blocks, p);
+                const DmlxPagedHalfDesc vh0 = dmlx_mpp_resolve_paged_half(h_idx, hk, planes, tail_end, true, tb_row_off, chunks, slot_table, block_scales, top_blocks, p);
                 const DmlxPagedHalfDesc vh1 = (h_idx + 1u < total_halves)
-                    ? dmlx_mpp_resolve_paged_half(h_idx + 1u, hk, planes, tail_end, true, chunks, slot_table, block_scales, top_blocks, p)
+                    ? dmlx_mpp_resolve_paged_half(h_idx + 1u, hk, planes, tail_end, true, tb_row_off, chunks, slot_table, block_scales, top_blocks, p)
                     : DmlxPagedHalfDesc{nullptr, nullptr, 0u, false, false};
                 dmlx_mpp_stage_paged_sub<HD, D_SUB, D_SPLITS>(sh.kv_tg, vh0, vh1, tail_v_src, hk, tail_end, 0u, tid, nt, p);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -982,9 +987,9 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
                 }
             }
 
-            const DmlxPagedHalfDesc vh0 = dmlx_mpp_resolve_paged_half(h_idx, hk, planes, tail_end, true, chunks, slot_table, block_scales, top_blocks, p);
+            const DmlxPagedHalfDesc vh0 = dmlx_mpp_resolve_paged_half(h_idx, hk, planes, tail_end, true, tb_row_off, chunks, slot_table, block_scales, top_blocks, p);
             const DmlxPagedHalfDesc vh1 = (h_idx + 1u < total_halves)
-                ? dmlx_mpp_resolve_paged_half(h_idx + 1u, hk, planes, tail_end, true, chunks, slot_table, block_scales, top_blocks, p)
+                ? dmlx_mpp_resolve_paged_half(h_idx + 1u, hk, planes, tail_end, true, tb_row_off, chunks, slot_table, block_scales, top_blocks, p)
                 : DmlxPagedHalfDesc{nullptr, nullptr, 0u, false, false};
             dmlx_mpp_stage_paged_sub<HD, D_SUB, D_SPLITS>(sh.kv_tg, vh0, vh1, tail_v_src, hk, tail_end, 0u, tid, nt, p);
             threadgroup_barrier(mem_flags::mem_threadgroup);

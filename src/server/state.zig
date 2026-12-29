@@ -151,6 +151,8 @@ pub const ServerState = struct {
     /// System-wide memory pressure, published by the monitor fiber
     /// (memory.PressureLevel ordinal). Read by the HTTP admission gate.
     system_pressure: std.atomic.Value(u8),
+    /// Short-lived credit ledger smoothing post-reclaim `host_statistics64` lag.
+    release_credit: memory_mod.ReleaseCreditLedger = .{},
 
     /// Current system-wide memory pressure level (set by the guard fiber).
     pub fn systemPressureLevel(self: *const ServerState) memory_mod.PressureLevel {
@@ -169,13 +171,14 @@ pub const ServerState = struct {
                 if (lc.reclaimIdleMemory) |reclaim| {
                     const freed = reclaim(self.vtable.ptr);
                     if (freed > 0) {
+                        self.release_credit.record(freed);
                         std.log.info("[memory_guard] reclaimed {d} MiB idle KV/prefix memory under critical pressure", .{freed >> 20});
                     }
                 }
             }
         }
         const crit_pct = @min(warn_pct + 0.03, 0.99);
-        const fresh = memory_mod.samplePressureLevel(warn_pct, crit_pct);
+        const fresh = memory_mod.samplePressureLevelWithCredit(warn_pct, crit_pct, self.release_credit.activeBytes());
         self.system_pressure.store(@intFromEnum(fresh), .release);
         if (fresh == .critical and self.active_requests.load(.acquire) == 0) {
             return .warn;
@@ -309,9 +312,22 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
 
     const mc = vtable.config;
     const model_max_pos: usize = if (mc.max_position_embeddings > 0) mc.max_position_embeddings else 131_072;
+    const paged_offload = if (vtable.lifecycle) |lc| lc.paged_kv_offload else false;
+    const full_layers = if (mc.full_attn_layers > 0) mc.full_attn_layers else mc.num_layers;
+    const full_nkv = if (mc.full_attn_kv_heads > 0) mc.full_attn_kv_heads else mc.num_kv_heads;
+    const full_hd = if (mc.full_attn_head_dim > 0) mc.full_attn_head_dim else mc.head_dim;
     const effective_max_seq: usize = switch (config.max_kv_size) {
         .explicit => |n| @min(n, model_max_pos),
-        .auto => model_max_pos,
+        .auto => memory_mod.effectiveAutoMaxSeq(
+            model_max_pos,
+            memory_mod.getSystemMemoryBytes(),
+            memory_mod.getProcessMemoryBytes(),
+            full_layers,
+            full_nkv,
+            full_hd,
+            config.kv_quant.bits(),
+            paged_offload,
+        ),
     };
 
     var lifecycle_speculative_active = false;

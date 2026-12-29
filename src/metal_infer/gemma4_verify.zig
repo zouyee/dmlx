@@ -2399,8 +2399,8 @@ pub export fn gemma4_native_prefill_ane(
         out_argmax_ids: ?[*]i32,
     };
     const Hooks = struct {
-        pub fn encodeHalfAttn(c: *const AneCtx, enc: *anyopaque, li: usize, _: c_int, rows: i32, row_off: i32, is_first: bool) c_int {
-            return encodeAneHalfAttn(c.e, enc, li, c.slot, rows, row_off, c.start_pos + row_off, is_first);
+        pub fn encodeHalfAttn(c: *const AneCtx, enc_p: *?*anyopaque, _: *?*anyopaque, _: *anyopaque, li: usize, _: c_int, rows: i32, row_off: i32, is_first: bool) c_int {
+            return encodeAneHalfAttn(c.e, enc_p.*.?, li, c.slot, rows, row_off, c.start_pos + row_off, is_first);
         }
         pub fn packAndTail(c: *const AneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, row_off: i32) c_int {
             return encodeAneHalfPackAndTail(c.e, c.ane, cb, li, half, rows, row_off, c.ane_inter, c.gpu_tail);

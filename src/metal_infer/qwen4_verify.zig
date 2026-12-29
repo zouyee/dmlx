@@ -559,7 +559,7 @@ const Qwen4EngineImpl = struct {
     b_qsa_part_o: ?*anyopaque = null,
     b_qsa_part_ml: ?*anyopaque = null,
     qsa_part_cap: u32 = Q4_MAX_L,
-    qsa_scores_cap: u32 = Q4_MAX_L,
+    qsa_scores_cols: u32 = 16384,
     b_router_logits: ?*anyopaque = null,
     b_top_w: ?*anyopaque = null,
     b_u_experts: ?*anyopaque = null,
@@ -1300,7 +1300,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     const vocab_u: usize = @intCast(e.vocab_size);
     const n_topk_u: usize = @intCast(e.n_topk_blocks);
     const pf_work_cap: usize = 256 + 256 + Q4_MAX_PREFILL;
-    e.qsa_scores_cap = Q4_MAX_L;
+    e.qsa_scores_cols = 16384;
     e.qsa_part_cap = Q4_MAX_L;
 
     if (!vc.allocBufs(dev, &.{
@@ -1324,7 +1324,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .slot = &e.b_qsa_q, .bytes = Q4_MAX_PREFILL * 4 * 128 * 4 },
         .{ .slot = &e.b_qsa_scores, .bytes = @as(usize, Q4_MAX_L) * 16384 * 4, .private = true },
         .{ .slot = &e.b_qsa_top_b, .bytes = Q4_MAX_PREFILL * 512 * 4 },
-        .{ .slot = &e.b_qsa_top_super, .bytes = Q4_MAX_PREFILL * 256 * 4, .private = true },
+        .{ .slot = &e.b_qsa_top_super, .bytes = Q4_MAX_L * 1024 * 4, .private = true },
         .{ .slot = &e.b_qsa_part_o, .bytes = @as(usize, Q4_MAX_L) * 16 * 8 * 256 * 4, .private = true },
         .{ .slot = &e.b_qsa_part_ml, .bytes = @as(usize, Q4_MAX_L) * 16 * 8 * 8, .private = true },
         .{ .slot = &e.b_router_logits, .bytes = Q4_MAX_PREFILL * 256 * 2, .private = true },
@@ -1465,10 +1465,18 @@ fn replaceQ4ResBuf(e: *Qwen4EngineImpl, slot: *?*anyopaque, new_buf: *anyopaque)
     if (old) |ob| mtl.dmlx_mtl_release(ob);
 }
 
-fn ensureQ4QsaScratch(e: *Qwen4EngineImpl, need_part: u32, need_scores: u32) bool {
+/// Target coarse Super-Box count for 2-level QSA selection: holds 25% coarse
+/// coverage from 64K through 1M (`m_sup = 256` <= 256K, `512` at 512K, `1024` at 1M).
+fn resolveQsaSuperCount(n_super: u32) u32 {
+    if (n_super <= 256) return n_super;
+    const quarter = (n_super + 3) / 4;
+    return @min(n_super, @max(@as(u32, 256), @min(quarter, @as(u32, 1024))));
+}
+
+fn ensureQ4QsaScratch(e: *Qwen4EngineImpl, need_part: u32, need_score_cols: u32) bool {
     const dev = e.dev orelse return false;
     const grow_part = need_part > e.qsa_part_cap;
-    const grow_scores = need_scores > e.qsa_scores_cap;
+    const grow_scores = need_score_cols > e.qsa_scores_cols;
     if (!grow_part and !grow_scores) return true;
     vc.drainQueue(e.queue);
     if (grow_part) {
@@ -1483,10 +1491,10 @@ fn ensureQ4QsaScratch(e: *Qwen4EngineImpl, need_part: u32, need_scores: u32) boo
         e.qsa_part_cap = cap;
     }
     if (grow_scores) {
-        const cap: u32 = @min(@max(need_scores, e.qsa_scores_cap * 2), @as(u32, Q4_MAX_PREFILL));
-        const new_s = shim.allocBuf(dev, @as(usize, cap) * 16384 * 4, true) orelse return false;
+        const cols: u32 = @min(@max(need_score_cols, e.qsa_scores_cols * 2), @as(u32, 65536));
+        const new_s = shim.allocBuf(dev, @as(usize, Q4_MAX_L) * @as(usize, cols) * 4, true) orelse return false;
         replaceQ4ResBuf(e, &e.b_qsa_scores, new_s);
-        e.qsa_scores_cap = cap;
+        e.qsa_scores_cols = cols;
     }
     return true;
 }
@@ -2259,26 +2267,41 @@ fn encodeQ4QsaSelectAndSdpa(
         e.b_qsa_top_b;
     if (e.capture_qsa_topk != 0 and fi >= 5 and fi < 10) used_qsa_btopk[fi] = @intCast(btopk);
 
+    const tile_max: u32 = Q4_MAX_L;
     if (ncomp <= 16384 or e.p_qsa_super_scores == null or e.p_qsa_block_scores_cand == null or e.p_qsa_remap_cand == null) {
-        ce0.runTgB(e.p_qsa_block_scores, .{ e.b_qsa_q, e.b_qsa_block_k[fi], e.b_qsa_scores, ncomp, S }, .{ (ncomp + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-        ce0.runTgB(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, top_b_buf, ncomp, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+        var s0: u32 = 0;
+        while (s0 < S) {
+            const ts: u32 = @min(tile_max, S - s0);
+            const q_off: usize = @as(usize, s0) * 512 * @sizeOf(f32);
+            const tb_off: usize = @as(usize, s0) * @as(usize, btopk) * @sizeOf(i32);
+            ce0.runTgB(e.p_qsa_block_scores, .{ vc.bo(e.b_qsa_q, q_off), e.b_qsa_block_k[fi], e.b_qsa_scores, ncomp, ts }, .{ (ncomp + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+            ce0.runTgB(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, vc.bo(top_b_buf, tb_off), ncomp, btopk }, .{ 1, ts, 1 }, .{ 256, 1, 1 });
+            s0 += ts;
+        }
     } else {
         // 2-level B=64 Super-Box coarse-to-fine QSA selection for 64K..1M contexts.
-        // Run dependent radix-topk & remap stages on a serial compute encoder to guarantee
-        // strict buffer hazard ordering on Metal 4 / Apple M6 drivers without splitting the CB.
+        // Tiled by `Q4_MAX_L` (64 rows) so `b_qsa_scores` stays <= 16 MiB even at 1M
+        // (`m_sup = 1024`, `n_cand = 65536`) instead of scaling linearly with prefill S.
         const n_super: u32 = (ncomp + 63) >> 6;
-        const m_sup: u32 = @min(n_super, 256);
+        const m_sup: u32 = @min(resolveQsaSuperCount(n_super), e.qsa_scores_cols >> 6);
         const n_cand: u32 = m_sup * 64;
         mtl.dmlx_mtl_enc_end(enc_p.*);
         shim.release(enc_p);
         enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 0) orelse return -1;
         ec.reset();
         const ce_sup = vc.CmdEncoder.init(enc_p.*.?, ec);
-        ce_sup.runTg(e.p_qsa_super_scores, .{ e.b_qsa_q, e.b_qsa_super_cr[fi], e.b_qsa_scores, n_super, S }, .{ (n_super + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-        ce_sup.runTg(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, e.b_qsa_top_super, n_super, m_sup }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-        ce_sup.runTg(e.p_qsa_block_scores_cand, .{ e.b_qsa_q, e.b_qsa_block_k[fi], e.b_qsa_top_super, e.b_qsa_scores, [4]u32{ ncomp, m_sup, S, n_super } }, .{ (n_cand + 7) / 8, S, 1 }, .{ 256, 1, 1 });
-        ce_sup.runTg(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, top_b_buf, n_cand, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-        ce_sup.runTg(e.p_qsa_remap_cand, .{ e.b_qsa_top_super, top_b_buf, [4]u32{ m_sup, btopk, S, n_super } }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+        var s0: u32 = 0;
+        while (s0 < S) {
+            const ts: u32 = @min(tile_max, S - s0);
+            const q_off: usize = @as(usize, s0) * 512 * @sizeOf(f32);
+            const tb_off: usize = @as(usize, s0) * @as(usize, btopk) * @sizeOf(i32);
+            ce_sup.runTg(e.p_qsa_super_scores, .{ vc.bo(e.b_qsa_q, q_off), e.b_qsa_super_cr[fi], e.b_qsa_scores, n_super, ts }, .{ (n_super + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+            ce_sup.runTg(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, e.b_qsa_top_super, n_super, m_sup }, .{ 1, ts, 1 }, .{ 256, 1, 1 });
+            ce_sup.runTg(e.p_qsa_block_scores_cand, .{ vc.bo(e.b_qsa_q, q_off), e.b_qsa_block_k[fi], e.b_qsa_top_super, e.b_qsa_scores, [4]u32{ ncomp, m_sup, ts, n_super } }, .{ (n_cand + 7) / 8, ts, 1 }, .{ 256, 1, 1 });
+            ce_sup.runTg(e.p_qsa_topk_blocks, .{ e.b_qsa_scores, vc.bo(top_b_buf, tb_off), n_cand, btopk }, .{ 1, ts, 1 }, .{ 256, 1, 1 });
+            ce_sup.runTg(e.p_qsa_remap_cand, .{ e.b_qsa_top_super, vc.bo(top_b_buf, tb_off), [4]u32{ m_sup, btopk, ts, n_super } }, .{ 1, ts, 1 }, .{ 256, 1, 1 });
+            s0 += ts;
+        }
         mtl.dmlx_mtl_enc_end(enc_p.*);
         shim.release(enc_p);
         enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return -1;
@@ -2862,6 +2885,17 @@ fn verifyTreeBatchImpl(
 
     if (use_paged_kv and e.pending_paged_seal_count > 0) {
         waitPendingCommit(e);
+    }
+    if (single_mode) {
+        var need_cols: u32 = 0;
+        for (0..nf) |i| {
+            const nc_i = inputs[0].full_states[i].qsa_n_complete;
+            if (nc_i > 16384) {
+                const n_sup: u32 = (@as(u32, @intCast(nc_i)) + 63) >> 6;
+                need_cols = @max(need_cols, resolveQsaSuperCount(n_sup) * 64);
+            }
+        }
+        if (need_cols > e.qsa_scores_cols and !ensureQ4QsaScratch(e, 0, need_cols)) return -1;
     }
 
     const t0 = vc.nowMs();
@@ -3836,8 +3870,9 @@ fn prefillBatchImpl(
             std.log.warn("[qwen4_native] Mode B async prefetch drain failed: {}", .{err});
         };
     };
-    if (single_mode and S > Q4_MAX_L) {
-        var need_scores: u32 = 0;
+    if (single_mode) {
+        var qsa_active_any = false;
+        var need_score_cols: u32 = 0;
         const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
         for (0..nf) |i| {
             const fs0 = &inputs[0].full_states[i];
@@ -3846,12 +3881,15 @@ fn prefillBatchImpl(
                 fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
                 fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
             {
-                need_scores = S;
-                break;
+                qsa_active_any = true;
+                if (fs0.qsa_n_complete > 16384) {
+                    const n_sup: u32 = (@as(u32, @intCast(fs0.qsa_n_complete)) + 63) >> 6;
+                    need_score_cols = @max(need_score_cols, resolveQsaSuperCount(n_sup) * 64);
+                }
             }
         }
-        const need_part: u32 = if (use_paged_kv or need_scores > 0 or e.prefill_attn == null) S else 0;
-        if (!ensureQ4QsaScratch(e, need_part, need_scores)) return -1;
+        const need_part: u32 = if (S > Q4_MAX_L and (qsa_active_any or (!use_paged_kv and e.prefill_attn == null))) S else 0;
+        if (!ensureQ4QsaScratch(e, need_part, need_score_cols)) return -1;
     }
     var paged_pf_seal_start: u32 = 0;
     var paged_pf_seal_count: u32 = 0;
@@ -4617,6 +4655,93 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
         }
     }
     try std.testing.expect(found_needle);
+}
+
+test "Qwen4 QSA 1M 2-level Super-Box scaling recalls needle across 262,144 blocks" {
+    try std.testing.expectEqual(@as(u32, 256), resolveQsaSuperCount(1024));
+    try std.testing.expectEqual(@as(u32, 512), resolveQsaSuperCount(2048));
+    try std.testing.expectEqual(@as(u32, 1024), resolveQsaSuperCount(4096));
+
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = compileQ4VerifyLib(dev, "q4_qsa_1m_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+    const p_super = shim.makePso(dev, lib, "q4_qsa_build_super_boxes", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_super);
+    const p_sscore = shim.makePso(dev, lib, "q4_qsa_super_scores", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_sscore);
+    const p_cscore = shim.makePso(dev, lib, "q4_qsa_block_scores_cand", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_cscore);
+    const p_topk = shim.makePso(dev, lib, "q4_qsa_topk_blocks", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_topk);
+    const p_remap = shim.makePso(dev, lib, "q4_qsa_remap_cand_blocks", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_remap);
+
+    const n_total_blks: u32 = 262_144; // 1,048,576 tokens
+    const n_supers: u32 = n_total_blks / 64; // 4,096 super-boxes
+    const m_sup: u32 = resolveQsaSuperCount(n_supers); // 1,024 (25% coverage)
+    const n_cand: u32 = m_sup * 64; // 65,536
+    const btopk: u32 = 64;
+    const S_one: u32 = 1;
+
+    const b_blks = shim.allocBuf(dev, @as(usize, n_total_blks) * 128 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_blks);
+    const b_sup = shim.allocBuf(dev, @as(usize, n_supers) * 2 * 128 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_sup);
+    const b_q = shim.allocBuf(dev, 4 * 128 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_scores = shim.allocBuf(dev, @as(usize, n_cand) * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_scores);
+    const b_top_sup = shim.allocBuf(dev, @as(usize, m_sup) * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_top_sup);
+    const b_top_blk = shim.allocBuf(dev, @as(usize, btopk) * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_top_blk);
+
+    const bf16Of = struct {
+        fn f(v: f32) u16 {
+            const u: u32 = @bitCast(v);
+            return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+        }
+    }.f;
+
+    // Zero haystack + needle planted at block 245,117 (~980K token position) with small background noise.
+    const blks_p: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_blks).?));
+    @memset(blks_p[0 .. @as(usize, n_total_blks) * 128], 0);
+    const needle_blk: u32 = 245_117;
+    const qp: [*]f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_q).?));
+    for (0..128) |d| {
+        const s: f32 = if ((d & 3) < 2) 1.0 else -1.0;
+        for (0..4) |h| qp[h * 128 + d] = s;
+        blks_p[@as(usize, needle_blk) * 128 + d] = bf16Of(s * 2.5);
+    }
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
+    ce.runTg(p_super, .{ b_blks, b_sup, [3]u32{ 0, n_supers, n_total_blks } }, .{ n_supers, 1, 1 }, .{ 128, 1, 1 });
+    ce.runTg(p_sscore, .{ b_q, b_sup, b_scores, n_supers, S_one }, .{ (n_supers + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_topk, .{ b_scores, b_top_sup, n_supers, m_sup }, .{ 1, S_one, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_cscore, .{ b_q, b_blks, b_top_sup, b_scores, [4]u32{ n_total_blks, m_sup, S_one, n_supers } }, .{ (n_cand + 7) / 8, S_one, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_topk, .{ b_scores, b_top_blk, n_cand, btopk }, .{ 1, S_one, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_remap, .{ b_top_sup, b_top_blk, [4]u32{ m_sup, btopk, S_one, n_supers } }, .{ 1, S_one, 1 }, .{ 256, 1, 1 });
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_qsa_1m_t"));
+
+    const tb_out: [*]const i32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_top_blk).?));
+    var found = false;
+    for (0..btopk) |k| {
+        if (tb_out[k] == @as(i32, @intCast(needle_blk))) {
+            found = true;
+            break;
+        }
+    }
+    try std.testing.expect(found);
 }
 
 test "Qwen4 GPU RoPE and QSA kernels match f64 host reference at 1M token positions" {

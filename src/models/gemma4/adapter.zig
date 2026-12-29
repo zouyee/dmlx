@@ -167,6 +167,10 @@ pub fn load(
         runner.rt.allocatedBytes() >> 20,
         runner.rt.budgetBytes() >> 20,
     });
+    var full_layers: usize = 0;
+    for (0..runner.cfg.text.num_hidden_layers) |li| {
+        if (!runner.cfg.text.isSliding(li)) full_layers += 1;
+    }
     return Gemma4Adapter.createVTable(
         allocator,
         runner,
@@ -180,6 +184,9 @@ pub fn load(
             .vocab_size = runner.cfg.text.vocab_size,
             .hidden_size = runner.cfg.text.hidden_size,
             .max_position_embeddings = runner.cfg.text.max_position_embeddings,
+            .full_attn_layers = full_layers,
+            .full_attn_kv_heads = if (runner.cfg.text.num_global_key_value_heads > 0) runner.cfg.text.num_global_key_value_heads else runner.cfg.text.num_key_value_heads,
+            .full_attn_head_dim = if (runner.cfg.text.global_head_dim > 0) runner.cfg.text.global_head_dim else runner.cfg.text.head_dim,
         },
     );
 }

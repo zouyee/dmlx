@@ -140,6 +140,7 @@ pub fn load(
             .vocab_size = runner.cfg.unpadded_vocab_size,
             .hidden_size = runner.cfg.hidden_size,
             .max_position_embeddings = @min(@as(usize, runner.cfg.model_max_length), 131_072),
+            .full_attn_layers = 8,
             .compress_ratios = &.{},
         },
     );

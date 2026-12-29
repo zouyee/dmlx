@@ -411,10 +411,59 @@ static inline uint64_t dmlx_metal_timeout_ms(void) {
     return (uint64_t)cached;
 }
 
+// Returns 1 when Metal safety checks (bounds validation, fault latch, retained CBs)
+// are enabled: default ON in Debug/test builds (`DMLX_METAL_SAFE_DEFAULTS`), OFF in
+// ReleaseFast. Overridable via `DMLX_METAL_VALIDATE=0|1`.
+static inline int dmlx_metal_safe_defaults_enabled(void) {
+    static _Atomic int s_cached = -1;
+    int v = atomic_load_explicit(&s_cached, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *env = getenv("DMLX_METAL_VALIDATE");
+    if (env && env[0] != '\0') {
+        v = (env[0] != '0' && env[0] != 'f' && env[0] != 'F') ? 1 : 0;
+    } else {
+#ifdef DMLX_METAL_SAFE_DEFAULTS
+        v = 1;
+#else
+        v = 0;
+#endif
+    }
+    atomic_store_explicit(&s_cached, v, memory_order_relaxed);
+    return v;
+}
+
+static inline int dmlx_metal_fault_latch_enabled(void) {
+    static _Atomic int s_cached = -1;
+    int v = atomic_load_explicit(&s_cached, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *env = getenv("DMLX_METAL_FAULT_LATCH");
+    if (env && env[0] != '\0') {
+        v = (env[0] != '0' && env[0] != 'f' && env[0] != 'F') ? 1 : 0;
+    } else {
+        v = dmlx_metal_safe_defaults_enabled();
+    }
+    atomic_store_explicit(&s_cached, v, memory_order_relaxed);
+    return v;
+}
+
+static inline _Atomic int *dmlx_gpu_fault_latch_ptr(void) {
+    static _Atomic int s_latched = 0;
+    return &s_latched;
+}
+
+static inline int dmlx_gpu_fault_is_latched(void) {
+    if (!dmlx_metal_fault_latch_enabled()) return 0;
+    return atomic_load_explicit(dmlx_gpu_fault_latch_ptr(), memory_order_acquire) != 0;
+}
+
 // Commits `cb` and waits with a bounded watchdog timeout so a hung Metal shader
 // never deadlocks the engine thread silently. Returns 0 on MTLCommandBufferStatusCompleted.
 static inline int dmlx_commit_and_wait(id<MTLCommandBuffer> cb, const char *tag) {
     if (!cb) return -1;
+    if (__builtin_expect(dmlx_gpu_fault_is_latched(), 0)) {
+        fprintf(stderr, "[metal-guard] %s skipped: prior GPU fault latched\n", tag ? tag : "cb");
+        return -12;
+    }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
         (void)completed;
@@ -427,12 +476,19 @@ static inline int dmlx_commit_and_wait(id<MTLCommandBuffer> cb, const char *tag)
     if (w != 0) {
         fprintf(stderr, "[metal-watchdog] %s timed out after %llu ms (status=%lu)\n",
                 tag ? tag : "cb", (unsigned long long)timeout_ms, (unsigned long)cb.status);
+        if (dmlx_metal_fault_latch_enabled()) {
+            atomic_store_explicit(dmlx_gpu_fault_latch_ptr(), 1, memory_order_release);
+        }
         return -10;
     }
     if (cb.status != MTLCommandBufferStatusCompleted) {
-        fprintf(stderr, "[metal-watchdog] %s failed after %.1f ms (status=%lu, err=%s)\n",
+        fprintf(stderr, "[metal-watchdog] %s failed after %.1f ms (status=%lu, code=%ld, err=%s)\n",
                 tag ? tag : "cb", dmlx_now_ms() - t0, (unsigned long)cb.status,
+                cb.error ? (long)cb.error.code : 0L,
                 cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+        if (dmlx_metal_fault_latch_enabled()) {
+            atomic_store_explicit(dmlx_gpu_fault_latch_ptr(), 1, memory_order_release);
+        }
         return -11;
     }
     return 0;

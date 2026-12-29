@@ -193,6 +193,12 @@ pub fn PrefixCache(comptime Slot: type, comptime max_slots: usize) type {
                 }
             }
 
+            // Two-generation tip pruning: when extending a linear conversation chain
+            // that already has >= 3 strict-prefix ancestors, retain the shortest root
+            // (e.g. shared system prompt anchor) and the longest previous tip, evicting
+            // superseded intermediate ancestors before consuming extra slots or RAM.
+            self.pruneSupersededAncestors(allocator, new_toks);
+
             // Evict least-recently-used entries until byte budget and entry cap have room.
             while (self.total_bytes > self.max_bytes - new_bytes or self.occupiedCount() >= self.max_entries) {
                 const victim = self.oldestOccupiedSlot() orelse break;
@@ -226,6 +232,41 @@ pub fn PrefixCache(comptime Slot: type, comptime max_slots: usize) type {
             self.slots[target_idx] = entry;
             self.total_bytes += new_bytes;
             return true;
+        }
+
+        fn pruneSupersededAncestors(self: *Self, allocator: std.mem.Allocator, new_toks: []const u32) void {
+            var anc_count: usize = 0;
+            var min_idx: usize = 0;
+            var min_len: usize = std.math.maxInt(usize);
+            var max_idx: usize = 0;
+            var max_len: usize = 0;
+            var is_anc: [max_slots]bool = @splat(false);
+
+            for (&self.slots, 0..) |*slot_opt, idx| {
+                const slot = &(slot_opt.* orelse continue);
+                const et = slot.tokensSlice();
+                if (et.len == 0 or et.len >= new_toks.len) continue;
+                if (!std.mem.eql(u32, new_toks[0..et.len], et)) continue;
+                is_anc[idx] = true;
+                anc_count += 1;
+                if (et.len < min_len) {
+                    min_len = et.len;
+                    min_idx = idx;
+                }
+                if (et.len > max_len) {
+                    max_len = et.len;
+                    max_idx = idx;
+                }
+            }
+            if (anc_count < 3) return;
+            for (&self.slots, 0..) |*slot_opt, idx| {
+                if (!is_anc[idx] or idx == min_idx or idx == max_idx) continue;
+                if (slot_opt.*) |*old| {
+                    self.total_bytes -|= old.byteSize();
+                    old.deinit(allocator);
+                    slot_opt.* = null;
+                }
+            }
         }
 
         fn oldestOccupiedSlot(self: *const Self) ?usize {
@@ -552,4 +593,55 @@ test "PrefixCache: byte budget LRU eviction, allow_exact guard, and oversized re
     try std.testing.expect(!cache.put(std.testing.allocator, .{ .toks = &a, .bytes = 10, .deinit_count = &deinits }));
     cache.configure(std.testing.allocator, 1, 0);
     try std.testing.expect(cache.isDisabled());
+}
+
+test "PrefixCache two-generation tip pruning retains root anchor and previous tip across linear turns" {
+    const DummyLinearSlot = struct {
+        toks: []const u32,
+        bytes: usize,
+        last_used: u64 = 0,
+        deinit_count: *usize,
+
+        pub fn tokensSlice(self: *const @This()) []const u32 {
+            return self.toks;
+        }
+        pub fn byteSize(self: *const @This()) usize {
+            return self.bytes;
+        }
+        pub fn deinit(self: *@This(), _: std.mem.Allocator) void {
+            self.deinit_count.* += 1;
+        }
+    };
+
+    var deinits: usize = 0;
+    var cache = PrefixCache(DummyLinearSlot, 8).initWithBudget(10_000);
+    defer cache.deinit(std.testing.allocator);
+
+    const t0 = [_]u32{ 1, 2, 3 };
+    const t1 = [_]u32{ 1, 2, 3, 4 };
+    const t2 = [_]u32{ 1, 2, 3, 4, 5 };
+    const t3 = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    const t4 = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
+
+    try std.testing.expect(cache.put(std.testing.allocator, .{ .toks = &t0, .bytes = 10, .deinit_count = &deinits }));
+    try std.testing.expect(cache.put(std.testing.allocator, .{ .toks = &t1, .bytes = 10, .deinit_count = &deinits }));
+    try std.testing.expect(cache.put(std.testing.allocator, .{ .toks = &t2, .bytes = 10, .deinit_count = &deinits }));
+    try std.testing.expectEqual(@as(usize, 3), cache.occupiedCount());
+
+    // Inserting t3 supersedes t1 while keeping root t0 and previous tip t2.
+    try std.testing.expect(cache.put(std.testing.allocator, .{ .toks = &t3, .bytes = 10, .deinit_count = &deinits }));
+    try std.testing.expectEqual(@as(usize, 3), cache.occupiedCount());
+    try std.testing.expect(cache.hasExact(&t0));
+    try std.testing.expect(!cache.hasExact(&t1));
+    try std.testing.expect(cache.hasExact(&t2));
+    try std.testing.expect(cache.hasExact(&t3));
+
+    // Inserting t4 supersedes t2 while keeping root t0 and previous tip t3.
+    try std.testing.expect(cache.put(std.testing.allocator, .{ .toks = &t4, .bytes = 10, .deinit_count = &deinits }));
+    try std.testing.expectEqual(@as(usize, 3), cache.occupiedCount());
+    try std.testing.expect(cache.hasExact(&t0));
+    try std.testing.expect(!cache.hasExact(&t2));
+    try std.testing.expect(cache.hasExact(&t3));
+    try std.testing.expect(cache.hasExact(&t4));
+    try std.testing.expectEqual(@as(usize, 2), deinits);
 }

@@ -16,6 +16,7 @@ const vc = @import("verify_common.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const shaders = @import("shaders.zig");
 const rt_mod = @import("metal_runtime.zig");
+const memory_mod = @import("../memory.zig");
 
 const mtl = shim.c_api;
 const ane_c = ane.c_api;
@@ -99,6 +100,68 @@ const PackParams = extern struct {
 
 const InflightGate = ane.InflightGate;
 
+const RESIDENT_MIN_SYSTEM_RAM: usize = 64 * 1024 * 1024 * 1024;
+const RESIDENT_MIN_FREE_RESERVE: usize = 16 * 1024 * 1024 * 1024;
+const RESIDENT_MAX_LAYERS: usize = 128;
+
+const WeightSurfSet = struct {
+    wg: [ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle = std.mem.zeroes([ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle),
+    wu: [ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle = std.mem.zeroes([ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle),
+    sg: ane_c.DmlxAneSurfaceHandle = .{},
+    su: ane_c.DmlxAneSurfaceHandle = .{},
+    wd: [ANE_FFN_MAX_I_SEGS]ane_c.DmlxAneSurfaceHandle = std.mem.zeroes([ANE_FFN_MAX_I_SEGS]ane_c.DmlxAneSurfaceHandle),
+    sd: ane_c.DmlxAneSurfaceHandle = .{},
+
+    fn freeAll(self: *WeightSurfSet) void {
+        for (0..ANE_FFN_MAX_H_SEGS) |k| {
+            ane_c.dmlx_ane_shim_free_surface(&self.wg[k]);
+            ane_c.dmlx_ane_shim_free_surface(&self.wu[k]);
+        }
+        ane_c.dmlx_ane_shim_free_surface(&self.sg);
+        ane_c.dmlx_ane_shim_free_surface(&self.su);
+        ane_c.dmlx_ane_shim_free_surface(&self.sd);
+        for (0..ANE_FFN_MAX_I_SEGS) |i| {
+            ane_c.dmlx_ane_shim_free_surface(&self.wd[i]);
+        }
+    }
+};
+
+/// Estimated IOSurface footprint for pre-packed resident INT8 FFN weights across all layers
+/// (including ~6.25% margin for 64-byte IOSurface row stride alignment).
+pub fn residentWeightEstimateBytes(layers: usize, hidden_dim: u32, inter_dim: u32) usize {
+    const h: usize = hidden_dim;
+    const i: usize = inter_dim;
+    const per_layer: usize = (3 *| h *| i) +| ((2 *| i +| h) *| 2);
+    const raw = layers *| per_layer;
+    return raw +| (raw >> 4);
+}
+
+/// Decides whether to allocate per-layer resident pre-packed ANE INT8 weight IOSurfaces
+/// (eliminating per-chunk GPU dequant+staging traffic on >=64 GiB Macs with >=16 GiB headroom).
+pub fn shouldUseResidentWeights(
+    layers: usize,
+    hidden_dim: u32,
+    inter_dim: u32,
+    total_ram: usize,
+    free_ram: usize,
+    env_override: ?bool,
+) bool {
+    if (layers == 0 or layers > RESIDENT_MAX_LAYERS) return false;
+    if (env_override) |v| return v;
+    if (total_ram < RESIDENT_MIN_SYSTEM_RAM) return false;
+    const need = residentWeightEstimateBytes(layers, hidden_dim, inter_dim);
+    return free_ram >= need +| RESIDENT_MIN_FREE_RESERVE;
+}
+
+fn parseResidentEnv() ?bool {
+    const raw = std.c.getenv("DMLX_ANE_RESIDENT_WEIGHTS") orelse return null;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return null;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
+    return null;
+}
+
 const AneSplitImpl = struct {
     dev: ?*anyopaque = null,
     requant_rows: ?*anyopaque = null,
@@ -133,12 +196,9 @@ const AneSplitImpl = struct {
     weights: []?*anyopaque = &.{},
     offsets: []usize = &.{},
 
-    wg: [2][ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle = std.mem.zeroes([2][ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle),
-    wu: [2][ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle = std.mem.zeroes([2][ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle),
-    sg: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
-    su: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
-    wd: [2][ANE_FFN_MAX_I_SEGS]ane_c.DmlxAneSurfaceHandle = std.mem.zeroes([2][ANE_FFN_MAX_I_SEGS]ane_c.DmlxAneSurfaceHandle),
-    sd: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
+    weight_sets: []WeightSurfSet = &.{},
+    bound_layer: [2]usize = .{ 0, 0 },
+    resident_weights: bool = false,
     x: [2][ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle = std.mem.zeroes([2][ANE_FFN_MAX_H_SEGS]ane_c.DmlxAneSurfaceHandle),
     tx: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
     y: [2]ane_c.DmlxAneSurfaceHandle = .{ .{}, .{} },
@@ -154,21 +214,22 @@ const AneSplitImpl = struct {
         s.gate.release();
     }
 
-    fn surfFor(s: *const AneSplitImpl, half: usize, set: usize, idx: u32) ane_c.DmlxAneSurfaceHandle {
+    fn surfFor(s: *const AneSplitImpl, half: usize, ws_idx: usize, idx: u32) ane_c.DmlxAneSurfaceHandle {
         const hs = s.h_segs;
         const ds = s.down_segs;
+        const ws = &s.weight_sets[ws_idx];
         if (idx < hs) return s.x[half][idx];
         if (idx == hs) return s.tx[half];
         var off = hs + 1;
-        if (idx < off + hs) return s.wg[set][idx - off];
+        if (idx < off + hs) return ws.wg[idx - off];
         off += hs;
-        if (idx < off + hs) return s.wu[set][idx - off];
+        if (idx < off + hs) return ws.wu[idx - off];
         off += hs;
-        if (idx == off) return s.sg[set];
-        if (idx == off + 1) return s.su[set];
+        if (idx == off) return ws.sg;
+        if (idx == off + 1) return ws.su;
         off += 2;
-        if (idx < off + ds) return s.wd[set][idx - off];
-        return s.sd[set];
+        if (idx < off + ds) return ws.wd[idx - off];
+        return ws.sd;
     }
 
     fn nameAt(s: *const AneSplitImpl, idx: u32, buf: *[8]u8) [*:0]const u8 {
@@ -277,10 +338,11 @@ const AneSplitImpl = struct {
         const I = s.inter;
         const hs = s.h_segs;
         const ds = s.down_segs;
+        const ws0 = &s.weight_sets[0];
         const tx_es: u64 = s.tx[0].stride / 2;
-        const sg_es: u64 = s.sg[0].stride / 2;
-        const su_es: u64 = s.su[0].stride / 2;
-        const sd_es: u64 = s.sd[0].stride / 2;
+        const sg_es: u64 = ws0.sg.stride / 2;
+        const su_es: u64 = ws0.su.stride / 2;
+        const sd_es: u64 = ws0.sd.stride / 2;
         const y_es: u64 = s.y[0].stride / 2;
         const y_plane: u64 = @as(u64, H + 1) * y_es;
 
@@ -303,9 +365,9 @@ const AneSplitImpl = struct {
                 .{ rows, tx_es, tx_es, tx_es },
             );
             for (0..hs) |i| {
-                const wgs: u64 = s.wg[0][i].stride;
+                const wgs: u64 = ws0.wg[i].stride;
                 const wgp: u64 = @as(u64, I) * wgs;
-                const wus: u64 = s.wu[0][i].stride;
+                const wus: u64 = ws0.wu[i].stride;
                 const wup: u64 = @as(u64, I) * wus;
                 try out.print(
                     alloc,
@@ -331,7 +393,7 @@ const AneSplitImpl = struct {
                 .{ I, sup, sup, su_es },
             );
             for (0..ds) |i| {
-                const wds: u64 = s.wd[0][i].stride;
+                const wds: u64 = ws0.wd[i].stride;
                 const wdp: u64 = @as(u64, H) * wds;
                 try out.print(
                     alloc,
@@ -563,6 +625,110 @@ const AneSplitImpl = struct {
         return 0;
     }
 
+    fn allocWeightSets(s: *AneSplitImpl, alloc: std.mem.Allocator, count: usize) ?[]WeightSurfSet {
+        const sets = alloc.alloc(WeightSurfSet, count) catch return null;
+        for (sets) |*ws| ws.* = .{};
+        for (sets, 0..) |*ws, idx| {
+            var ok = true;
+            for (0..s.h_segs) |k| {
+                if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, s.h_seg_w[k], 1, &ws.wg[k]) != 0 or
+                    ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, s.h_seg_w[k], 1, &ws.wu[k]) != 0)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok and (ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, 1, 0, &ws.sg) != 0 or
+                ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, 1, 0, &ws.su) != 0 or
+                ane_c.dmlx_ane_shim_make_surface(s.dev, s.hidden, 1, 0, &ws.sd) != 0))
+            {
+                ok = false;
+            }
+            if (ok) {
+                for (0..s.down_segs) |i| {
+                    if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.hidden, s.i_seg_w[i], 1, &ws.wd[i]) != 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok and idx > 0) {
+                const ref = &sets[0];
+                if (ws.sg.stride != ref.sg.stride or ws.su.stride != ref.su.stride or ws.sd.stride != ref.sd.stride) ok = false;
+                for (0..s.h_segs) |k| {
+                    if (ws.wg[k].stride != ref.wg[k].stride or ws.wu[k].stride != ref.wu[k].stride) ok = false;
+                }
+                for (0..s.down_segs) |i| {
+                    if (ws.wd[i].stride != ref.wd[i].stride) ok = false;
+                }
+            }
+            if (!ok) {
+                for (sets[0 .. idx + 1]) |*p| p.freeAll();
+                alloc.free(sets);
+                return null;
+            }
+        }
+        return sets;
+    }
+
+    fn encodeStageLayer(s: *const AneSplitImpl, layer: usize, ws_idx: usize, cb: *anyopaque) c_int {
+        const ws = &s.weight_sets[ws_idx];
+        // Gate, up, and down write disjoint IOSurfaces so concurrent dispatch overlaps all three.
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+
+        const base = layer * @as(usize, s.scales_per_layer) * 2;
+        var p = StageParams{
+            .wq_stride = s.hidden / 8,
+            .sb_stride = s.hidden / 64,
+            .out_stride0 = ws.wg[0].stride,
+            .out_stride_last = ws.wg[s.h_segs - 1].stride,
+            .scale_stride = ws.sg.stride / 2,
+            .rot = 0,
+            .n_segs = s.h_segs,
+        };
+        s.encodeStage(ce, layer * 9, p, base, ws.sg, ws.wg[0..s.h_segs], s.inter, s.hidden / 256);
+
+        p.out_stride0 = ws.wu[0].stride;
+        p.out_stride_last = ws.wu[s.h_segs - 1].stride;
+        p.scale_stride = ws.su.stride / 2;
+        s.encodeStage(ce, layer * 9 + 3, p, base + @as(usize, s.inter) * 2, ws.su, ws.wu[0..s.h_segs], s.inter, s.hidden / 256);
+
+        const d = StageParams{
+            .wq_stride = s.full_inter / 8,
+            .sb_stride = s.full_inter / 64,
+            .out_stride0 = ws.wd[0].stride,
+            .out_stride_last = ws.wd[s.down_segs - 1].stride,
+            .scale_stride = ws.sd.stride / 2,
+            .rot = 1,
+            .n_segs = s.down_segs,
+        };
+        s.encodeStage(ce, layer * 9 + 6, d, base + @as(usize, s.inter) * 4, ws.sd, ws.wd[0..s.down_segs], s.hidden, s.inter / ANE_FFN_ROT);
+
+        mtl.dmlx_mtl_enc_end(enc);
+        return 0;
+    }
+
+    fn stageAllResidentWeights(s: *AneSplitImpl) bool {
+        const q = mtl.dmlx_mtl_create_queue(s.dev) orelse return false;
+        defer mtl.dmlx_mtl_release(q);
+        // Batch 8 layers per CB to avoid Metal GPU watchdog on 64-layer models.
+        var l: usize = 0;
+        while (l < s.layers) {
+            const end = @min(l + 8, s.layers);
+            const cb = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return false;
+            defer mtl.dmlx_mtl_release(cb);
+            for (l..end) |li| {
+                if (s.encodeStageLayer(li, li, cb) != 0) return false;
+            }
+            if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ane_split_resident_stage") != 0) return false;
+            l = end;
+        }
+        return true;
+    }
+
     fn destroy(s: *AneSplitImpl) void {
         s.gate.drain();
         for (&s.procs) |*p| {
@@ -572,18 +738,9 @@ const AneSplitImpl = struct {
             }
         }
         if (s.model) |m| ane_c.dmlx_ane_shim_destroy(m, QOS_USER_INTERACTIVE);
-        for (0..2) |set| {
-            for (0..ANE_FFN_MAX_H_SEGS) |k| {
-                ane_c.dmlx_ane_shim_free_surface(&s.wg[set][k]);
-                ane_c.dmlx_ane_shim_free_surface(&s.wu[set][k]);
-            }
-            ane_c.dmlx_ane_shim_free_surface(&s.sg[set]);
-            ane_c.dmlx_ane_shim_free_surface(&s.su[set]);
-            ane_c.dmlx_ane_shim_free_surface(&s.sd[set]);
-            for (0..ANE_FFN_MAX_I_SEGS) |i| {
-                ane_c.dmlx_ane_shim_free_surface(&s.wd[set][i]);
-            }
-        }
+        const alloc = std.heap.c_allocator;
+        for (s.weight_sets) |*ws| ws.freeAll();
+        if (s.weight_sets.len > 0) alloc.free(s.weight_sets);
         for (0..2) |h| {
             for (0..ANE_FFN_MAX_H_SEGS) |k| {
                 ane_c.dmlx_ane_shim_free_surface(&s.x[h][k]);
@@ -594,7 +751,6 @@ const AneSplitImpl = struct {
             shim.release(&s.pack_inv[h]);
         }
         for (s.weights) |*wb| shim.release(wb);
-        const alloc = std.heap.c_allocator;
         if (s.weights.len > 0) alloc.free(s.weights);
         if (s.offsets.len > 0) alloc.free(s.offsets);
         shim.release(&s.requant_rows);
@@ -639,6 +795,40 @@ pub export fn ane_split_create_dims_strided_act(
     mil: ?[*]const u8,
     mil_len: usize,
 ) callconv(.c) ?*AneSplit {
+    return createWithResidentOverride(
+        gate_opt,
+        up_opt,
+        down_opt,
+        layers_in,
+        hidden_dim,
+        inter_dim,
+        full_inter_in,
+        min_r_in,
+        row_step_in,
+        num_funcs_in,
+        act_kind,
+        mil,
+        mil_len,
+        parseResidentEnv(),
+    );
+}
+
+fn createWithResidentOverride(
+    gate_opt: ?[*]const DmlxAneQ4View,
+    up_opt: ?[*]const DmlxAneQ4View,
+    down_opt: ?[*]const DmlxAneQ4View,
+    layers_in: c_int,
+    hidden_dim: u32,
+    inter_dim: u32,
+    full_inter_in: u32,
+    min_r_in: u32,
+    row_step_in: u32,
+    num_funcs_in: u32,
+    act_kind: i32,
+    mil: ?[*]const u8,
+    mil_len: usize,
+    resident_override: ?bool,
+) ?*AneSplit {
     const gate = gate_opt orelse return null;
     const up = up_opt orelse return null;
     const down = down_opt orelse return null;
@@ -728,17 +918,24 @@ pub export fn ane_split_create_dims_strided_act(
         }
     }
 
-    for (0..2) |set| {
-        for (0..s.h_segs) |k| {
-            if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, s.h_seg_w[k], 1, &s.wg[set][k]) != 0) return failDestroy(s);
-            if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, s.h_seg_w[k], 1, &s.wu[set][k]) != 0) return failDestroy(s);
+    const want_resident = shouldUseResidentWeights(
+        s.layers,
+        s.hidden,
+        s.inter,
+        memory_mod.getSystemMemoryBytes(),
+        memory_mod.getSystemFreeMemoryBytes(),
+        resident_override,
+    );
+    if (want_resident) {
+        if (s.allocWeightSets(alloc, s.layers)) |rsets| {
+            s.weight_sets = rsets;
+            s.resident_weights = true;
+        } else {
+            std.log.warn("[ane_split] resident weight IOSurface alloc failed for {d} layers; falling back to 2-set streaming", .{s.layers});
         }
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, 1, 0, &s.sg[set]) != 0) return failDestroy(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.inter, 1, 0, &s.su[set]) != 0) return failDestroy(s);
-        if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.hidden, 1, 0, &s.sd[set]) != 0) return failDestroy(s);
-        for (0..s.down_segs) |i| {
-            if (ane_c.dmlx_ane_shim_make_surface(s.dev, s.hidden, s.i_seg_w[i], 1, &s.wd[set][i]) != 0) return failDestroy(s);
-        }
+    }
+    if (!s.resident_weights) {
+        s.weight_sets = s.allocWeightSets(alloc, 2) orelse return failDestroy(s);
     }
     for (0..2) |h| {
         for (0..s.h_segs) |k| {
@@ -749,10 +946,24 @@ pub export fn ane_split_create_dims_strided_act(
         s.event[h] = mtl.dmlx_mtl_shared_event_create(s.dev) orelse return failDestroy(s);
     }
 
-    if (!s.computeRowScales() or !s.loadProgram(mil, mil_len)) {
+    if (!s.computeRowScales()) return failDestroy(s);
+    if (s.resident_weights) {
+        if (!s.stageAllResidentWeights()) return failDestroy(s);
+        shim.release(&s.row_scales);
+        std.log.info("[ane_split] resident pre-packed INT8 weights active ({d} layers, ~{d} MiB)", .{
+            s.layers,
+            residentWeightEstimateBytes(s.layers, s.hidden, s.inter) / (1024 * 1024),
+        });
+    }
+    if (!s.loadProgram(mil, mil_len)) {
         return failDestroy(s);
     }
     return @ptrCast(s);
+}
+
+pub export fn ane_split_is_resident(s_opt: ?*const AneSplit) callconv(.c) c_int {
+    const s = fromConstHandle(s_opt) orelse return 0;
+    return if (s.resident_weights) 1 else 0;
 }
 
 pub export fn ane_split_destroy(s_opt: ?*AneSplit) callconv(.c) void {
@@ -767,47 +978,13 @@ pub export fn ane_split_prepare(
     command_buffer: ?*anyopaque,
 ) callconv(.c) c_int {
     const s = fromHandle(s_opt) orelse return -1;
-    const cb = command_buffer orelse return -1;
     if (layer_in < 0 or @as(usize, @intCast(layer_in)) >= s.layers or set_in < 0 or set_in > 1) return -1;
     const layer: usize = @intCast(layer_in);
     const set: usize = @intCast(set_in);
-
-    // Gate, up, and down write disjoint IOSurfaces so concurrent dispatch overlaps all three.
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
-    defer mtl.dmlx_mtl_release(enc);
-    var ec = shim.EncoderCache{};
-    const ce = vc.CmdEncoder.init(enc, &ec);
-
-    const base = layer * @as(usize, s.scales_per_layer) * 2;
-    var p = StageParams{
-        .wq_stride = s.hidden / 8,
-        .sb_stride = s.hidden / 64,
-        .out_stride0 = s.wg[set][0].stride,
-        .out_stride_last = s.wg[set][s.h_segs - 1].stride,
-        .scale_stride = s.sg[set].stride / 2,
-        .rot = 0,
-        .n_segs = s.h_segs,
-    };
-    s.encodeStage(ce, layer * 9, p, base, s.sg[set], s.wg[set][0..s.h_segs], s.inter, s.hidden / 256);
-
-    p.out_stride0 = s.wu[set][0].stride;
-    p.out_stride_last = s.wu[set][s.h_segs - 1].stride;
-    p.scale_stride = s.su[set].stride / 2;
-    s.encodeStage(ce, layer * 9 + 3, p, base + @as(usize, s.inter) * 2, s.su[set], s.wu[set][0..s.h_segs], s.inter, s.hidden / 256);
-
-    const d = StageParams{
-        .wq_stride = s.full_inter / 8,
-        .sb_stride = s.full_inter / 64,
-        .out_stride0 = s.wd[set][0].stride,
-        .out_stride_last = s.wd[set][s.down_segs - 1].stride,
-        .scale_stride = s.sd[set].stride / 2,
-        .rot = 1,
-        .n_segs = s.down_segs,
-    };
-    s.encodeStage(ce, layer * 9 + 6, d, base + @as(usize, s.inter) * 4, s.sd[set], s.wd[set][0..s.down_segs], s.hidden, s.inter / ANE_FFN_ROT);
-
-    mtl.dmlx_mtl_enc_end(enc);
-    return 0;
+    s.bound_layer[set] = layer;
+    if (s.resident_weights) return 0;
+    const cb = command_buffer orelse return -1;
+    return s.encodeStageLayer(layer, set, cb);
 }
 
 pub export fn ane_split_pack_buf(
@@ -855,9 +1032,10 @@ pub export fn ane_split_queue(s_opt: ?*AneSplit, half_in: c_int, set_in: c_int, 
     if (f >= s.num_funcs) return -1;
     const proc = s.procs[f] orelse return -1;
 
+    const ws_idx: usize = if (s.resident_weights) s.bound_layer[set] else set;
     var inputs: [ANE_FFN_MAX_NAMES]ane_c.DmlxAneSurfaceHandle = undefined;
     for (0..s.names_count) |i| {
-        inputs[i] = s.surfFor(half, set, @intCast(i));
+        inputs[i] = s.surfFor(half, ws_idx, @intCast(i));
     }
 
     const base = s.value[half];
@@ -1080,10 +1258,12 @@ pub fn encodeGpuFfnTailQ4(
 
 /// Shared 1-half (`nb == 0`) or 2-half (`nb > 0`) ANE ping-pong prefill driver.
 /// `Hooks` must provide:
-///   - `encodeHalfAttn(ctx, enc, li, half, rows, row_off, is_first_layer) c_int`
+///   - `encodeHalfAttn(ctx, enc_p, cb_p, queue, li, half, rows, row_off, is_first_layer) c_int`
+///     (may split `cb_p.*` / replace `enc_p.*` for Mode B cold KV fetches)
 ///   - `packAndTail(ctx, cb, li, half, rows, row_off) c_int`
 ///   - `encodeJoin(ctx, enc, li, half, rows, row_off, has_next) void`
 ///   - `encodeFinal(ctx, enc) c_int`
+///   - optional `onAfterAneQueue(ctx, li, half) void` (overlaps CPU async `pread` with ANE FFN)
 pub fn runPrefillPipeline(
     ane_inst: *AneSplit,
     queue: *anyopaque,
@@ -1108,19 +1288,22 @@ pub fn runPrefillPipeline(
 
     // Layer 0 warmup: prepare weights once, then run attention + pack + queue per half.
     for (0..n_halves) |h| {
-        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -2;
-        defer mtl.dmlx_mtl_release(cb);
+        var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -2;
+        defer shim.release(&cb);
         if (h == 0 and ane_split_prepare(ane_inst, 0, 0, cb) != 0) return -1;
         {
-            const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
-            const rc = Hooks.encodeHalfAttn(ctx, enc, 0, @intCast(h), half_rows[h], half_offs[h], true);
-            mtl.dmlx_mtl_enc_end(enc);
-            mtl.dmlx_mtl_release(enc);
-            if (rc != 0) return -1;
+            var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
+            const rc = Hooks.encodeHalfAttn(ctx, &enc, &cb, queue, 0, @intCast(h), half_rows[h], half_offs[h], true);
+            if (enc) |e| {
+                mtl.dmlx_mtl_enc_end(e);
+                mtl.dmlx_mtl_release(e);
+            }
+            if (rc != 0 or cb == null) return -1;
         }
-        if (Hooks.packAndTail(ctx, cb, 0, @intCast(h), half_rows[h], half_offs[h]) != 0) return -1;
-        mtl.dmlx_mtl_cmdbuf_commit(cb);
+        if (Hooks.packAndTail(ctx, cb.?, 0, @intCast(h), half_rows[h], half_offs[h]) != 0) return -1;
+        mtl.dmlx_mtl_cmdbuf_commit(cb.?);
         if (ane_split_queue(ane_inst, @intCast(h), 0, half_rows[h]) != 0) return -1;
+        if (@hasDecl(Hooks, "onAfterAneQueue")) Hooks.onAfterAneQueue(ctx, 0, @intCast(h));
     }
 
     // Ping-pong across layers: join layer `li`, overlap layer `li + 1` attn & ANE.
@@ -1129,32 +1312,35 @@ pub fn runPrefillPipeline(
         const next_set: c_int = @intCast((li + 1) & 1);
         for (0..n_halves) |h| {
             const is_final_cb = (!has_next and h + 1 == n_halves);
-            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -2;
-            defer mtl.dmlx_mtl_release(cb);
+            var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -2;
+            defer shim.release(&cb);
             if (h == 0 and has_next) {
                 if (ane_split_prepare(ane_inst, @intCast(li + 1), next_set, cb) != 0) return -1;
             }
             if (ane_split_encode_wait(ane_inst, @intCast(h), cb) != 0) return -1;
-            const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
-            Hooks.encodeJoin(ctx, enc, li, @intCast(h), half_rows[h], half_offs[h], has_next);
+            var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
+            Hooks.encodeJoin(ctx, enc.?, li, @intCast(h), half_rows[h], half_offs[h], has_next);
             if (has_next) {
-                const rc = Hooks.encodeHalfAttn(ctx, enc, li + 1, @intCast(h), half_rows[h], half_offs[h], false);
-                mtl.dmlx_mtl_enc_end(enc);
-                mtl.dmlx_mtl_release(enc);
-                if (rc != 0) return -1;
-                if (Hooks.packAndTail(ctx, cb, li + 1, @intCast(h), half_rows[h], half_offs[h]) != 0) return -1;
-                mtl.dmlx_mtl_cmdbuf_commit(cb);
+                const rc = Hooks.encodeHalfAttn(ctx, &enc, &cb, queue, li + 1, @intCast(h), half_rows[h], half_offs[h], false);
+                if (enc) |e| {
+                    mtl.dmlx_mtl_enc_end(e);
+                    mtl.dmlx_mtl_release(e);
+                }
+                if (rc != 0 or cb == null) return -1;
+                if (Hooks.packAndTail(ctx, cb.?, li + 1, @intCast(h), half_rows[h], half_offs[h]) != 0) return -1;
+                mtl.dmlx_mtl_cmdbuf_commit(cb.?);
                 if (ane_split_queue(ane_inst, @intCast(h), next_set, half_rows[h]) != 0) return -1;
+                if (@hasDecl(Hooks, "onAfterAneQueue")) Hooks.onAfterAneQueue(ctx, li + 1, @intCast(h));
             } else if (is_final_cb) {
-                const rc = Hooks.encodeFinal(ctx, enc);
-                mtl.dmlx_mtl_enc_end(enc);
-                mtl.dmlx_mtl_release(enc);
+                const rc = Hooks.encodeFinal(ctx, enc.?);
+                mtl.dmlx_mtl_enc_end(enc.?);
+                mtl.dmlx_mtl_release(enc.?);
                 if (rc != 0) return -1;
-                if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, final_cb_tag) != 0) return -3;
+                if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb.?, final_cb_tag) != 0) return -3;
             } else {
-                mtl.dmlx_mtl_enc_end(enc);
-                mtl.dmlx_mtl_release(enc);
-                mtl.dmlx_mtl_cmdbuf_commit(cb);
+                mtl.dmlx_mtl_enc_end(enc.?);
+                mtl.dmlx_mtl_release(enc.?);
+                mtl.dmlx_mtl_cmdbuf_commit(cb.?);
             }
         }
     }
@@ -1327,17 +1513,19 @@ test "AneSplit generateMil multi-segment accumulation chains without self-refere
     };
     s.h_seg_w = .{ 2560, 2560, 256, 0 };
     s.i_seg_w = .{ 2560, 2560, 2560, 2560, 2560, 2560, 2560, 2560 };
+    var ws0 = [_]WeightSurfSet{.{}};
     for (0..3) |i| {
         s.x[0][i].stride = 128;
-        s.wg[0][i].stride = s.h_seg_w[i];
-        s.wu[0][i].stride = s.h_seg_w[i];
+        ws0[0].wg[i].stride = s.h_seg_w[i];
+        ws0[0].wu[i].stride = s.h_seg_w[i];
     }
-    for (0..8) |i| s.wd[0][i].stride = s.i_seg_w[i];
+    for (0..8) |i| ws0[0].wd[i].stride = s.i_seg_w[i];
     s.tx[0].stride = 256;
-    s.sg[0].stride = 64;
-    s.su[0].stride = 64;
-    s.sd[0].stride = 64;
+    ws0[0].sg.stride = 64;
+    ws0[0].su.stride = 64;
+    ws0[0].sd.stride = 64;
     s.y[0].stride = 256;
+    s.weight_sets = &ws0;
 
     const mil = try AneSplitImpl.generateMil(allocator, &s);
     defer allocator.free(mil);
@@ -1350,4 +1538,102 @@ test "AneSplit generateMil multi-segment accumulation chains without self-refere
     try std.testing.expect(std.mem.indexOf(u8, mil, "ds = mul(x = dm_sum7, y = sd_t);") != null);
     try std.testing.expect(std.mem.indexOf(u8, mil, "gm_sum2 = add(x = gm_sum2") == null);
     try std.testing.expect(std.mem.indexOf(u8, mil, "dm_sum2 = add(x = dm_sum2") == null);
+}
+
+test "shouldUseResidentWeights enforces 64 GiB RAM floor, 16 GiB reserve, and env override" {
+    const gib: usize = 1024 * 1024 * 1024;
+    // Qwen3.8 64 layers (H=5120, I=17408) needs ~17.8 GiB estimated.
+    try std.testing.expect(!shouldUseResidentWeights(64, 5120, 17408, 32 * gib, 20 * gib, null));
+    try std.testing.expect(!shouldUseResidentWeights(64, 5120, 17408, 48 * gib, 30 * gib, null));
+    try std.testing.expect(!shouldUseResidentWeights(64, 5120, 17408, 64 * gib, 30 * gib, null));
+    try std.testing.expect(shouldUseResidentWeights(64, 5120, 17408, 64 * gib, 40 * gib, null));
+    try std.testing.expect(shouldUseResidentWeights(64, 5120, 17408, 128 * gib, 90 * gib, null));
+    // Explicit override beats auto thresholds (within layer limit).
+    try std.testing.expect(shouldUseResidentWeights(2, 512, 512, 16 * gib, 4 * gib, true));
+    try std.testing.expect(!shouldUseResidentWeights(64, 5120, 17408, 128 * gib, 90 * gib, false));
+}
+
+test "DmlxAneFfn resident pre-packed weights match streaming 2-set output bit-for-bit across 2 layers" {
+    const h: u32 = 512;
+    const inter: u32 = 512;
+    const rows: u32 = 128;
+
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var prng = std.Random.DefaultPrng.init(9091);
+    const rand = prng.random();
+
+    const Q4Mat = struct { w: rt_mod.Buf, s: rt_mod.Buf, b: rt_mod.Buf };
+    const buildQ4 = struct {
+        fn run(r: *rt_mod.MetalRuntime, rng: std.Random, n_out: u32, n_in: u32) !Q4Mat {
+            var bw = try r.allocBuf(n_out * (n_in / 8) * 4, false);
+            errdefer r.freeBuf(&bw);
+            var bs = try r.allocBuf(n_out * (n_in / 64) * 2, false);
+            errdefer r.freeBuf(&bs);
+            var bb = try r.allocBuf(n_out * (n_in / 64) * 2, false);
+            errdefer r.freeBuf(&bb);
+            for (bw.asSlice(u32)) |*v| v.* = rng.int(u32);
+            for (bs.asSlice(u16)) |*v| v.* = f32ToBf16(0.015 + rng.float(f32) * 0.015);
+            for (bb.asSlice(u16)) |*v| v.* = f32ToBf16(-0.15 + (rng.float(f32) - 0.5) * 0.05);
+            return .{ .w = bw, .s = bs, .b = bb };
+        }
+        fn free(r: *rt_mod.MetalRuntime, m: *Q4Mat) void {
+            r.freeBuf(&m.w);
+            r.freeBuf(&m.s);
+            r.freeBuf(&m.b);
+        }
+        fn view(m: *const Q4Mat) DmlxAneQ4View {
+            return .{
+                .w_ptr = m.w.constPtr(),
+                .w_nbytes = m.w.nbytes(),
+                .scales_ptr = m.s.constPtr(),
+                .scales_nbytes = m.s.nbytes(),
+                .biases_ptr = m.b.constPtr(),
+                .biases_nbytes = m.b.nbytes(),
+            };
+        }
+    };
+
+    var gq = [2]Q4Mat{ try buildQ4.run(&rt, rand, inter, h), try buildQ4.run(&rt, rand, inter, h) };
+    defer for (&gq) |*m| buildQ4.free(&rt, m);
+    var uq = [2]Q4Mat{ try buildQ4.run(&rt, rand, inter, h), try buildQ4.run(&rt, rand, inter, h) };
+    defer for (&uq) |*m| buildQ4.free(&rt, m);
+    var dq = [2]Q4Mat{ try buildQ4.run(&rt, rand, h, inter), try buildQ4.run(&rt, rand, h, inter) };
+    defer for (&dq) |*m| buildQ4.free(&rt, m);
+
+    const gv = [2]DmlxAneQ4View{ buildQ4.view(&gq[0]), buildQ4.view(&gq[1]) };
+    const uv = [2]DmlxAneQ4View{ buildQ4.view(&uq[0]), buildQ4.view(&uq[1]) };
+    const dv = [2]DmlxAneQ4View{ buildQ4.view(&dq[0]), buildQ4.view(&dq[1]) };
+
+    const ane_stream = createWithResidentOverride(&gv, &uv, &dv, 2, h, inter, inter, rows, rows, 1, @intFromEnum(ActKind.silu), null, 0, false) orelse return error.SkipZigTest;
+    defer ane_split_destroy(ane_stream);
+    const ane_res = createWithResidentOverride(&gv, &uv, &dv, 2, h, inter, inter, rows, rows, 1, @intFromEnum(ActKind.silu), null, 0, true) orelse return error.SkipZigTest;
+    defer ane_split_destroy(ane_res);
+
+    try std.testing.expectEqual(@as(c_int, 0), ane_split_is_resident(ane_stream));
+    try std.testing.expectEqual(@as(c_int, 1), ane_split_is_resident(ane_res));
+    // Resident prepare binds layer without needing a Metal command buffer.
+    try std.testing.expectEqual(@as(c_int, 0), ane_split_prepare(ane_res, 1, 1, null));
+
+    var bx = try rt.allocBuf(rows * h * 2, false);
+    defer rt.freeBuf(&bx);
+    for (bx.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.4);
+
+    for (0..2) |li| {
+        try std.testing.expectEqual(@as(c_int, 0), aneSplitRunSync(ane_stream, @intCast(li), bx.raw.mtl_buf.?, 0, rows));
+        try std.testing.expectEqual(@as(c_int, 0), aneSplitRunSync(ane_res, @intCast(li), bx.raw.mtl_buf.?, 0, rows));
+
+        var s_bytes: usize = 0;
+        var r_bytes: usize = 0;
+        const s_out: [*]const u16 = @ptrCast(@alignCast(aneSplitOutput(ane_stream, 0, &s_bytes).?));
+        const r_out: [*]const u16 = @ptrCast(@alignCast(aneSplitOutput(ane_res, 0, &r_bytes).?));
+        try std.testing.expectEqual(s_bytes, r_bytes);
+        const y_stride: usize = ane_split_output_stride(ane_stream, 0);
+        try std.testing.expectEqual(y_stride, ane_split_output_stride(ane_res, 0));
+        for (0..(h + 1)) |r| {
+            for (0..rows) |c| {
+                try std.testing.expectEqual(s_out[r * y_stride + c], r_out[r * y_stride + c]);
+            }
+        }
+    }
 }

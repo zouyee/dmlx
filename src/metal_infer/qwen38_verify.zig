@@ -2915,7 +2915,6 @@ pub export fn qwen38_native_ane_prefill_chunk(
 
     const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
         (eng.num_attn > 0 and inp.attn_states[0].k_slab_ptr == null);
-    if (use_paged_kv and qwen38_native_paged_kv_has_cold(eng_ptr)) return -1;
     const dev = eng.dev orelse return -1;
     const queue = eng.queue orelse return -1;
 
@@ -3028,12 +3027,19 @@ pub export fn qwen38_native_ane_prefill_chunk(
         } else if (old_kv0 != pkv.committed_tokens) {
             return -1;
         }
-        // ANE prefill runs without CB splitting; refuse before prepareBlocksForSeal if
-        // reserving blocks for this chunk would evict blocks into Mode B.
-        if (pkv.willEvictOnSeal(paged_old_sealed, paged_new_blks)) return -1;
+        // In Mode B, keep chunk within `maxSafePrefillTokens()` so reserving seal slots
+        // leaves headroom for per-layer cold fetches via CB splitting inside `runPrefillPipeline`.
+        if ((pkv.hasColdBlocks() or pkv.willEvictOnSeal(paged_old_sealed, paged_new_blks)) and S_u32 > pkv.maxSafePrefillTokens()) {
+            return -1;
+        }
         if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, @as(u32, @intCast(max_half)) + 16)) return -1;
         if (paged_new_blks > 0) pkv.prepareBlocksForSeal(paged_old_sealed, paged_new_blks) catch return -1;
     }
+    defer if (use_paged_kv) {
+        eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
+            std.log.warn("[qwen38_verify] ANE cleanup finishAsyncPrefetch failed: {}", .{err});
+        };
+    };
 
     const ane_y_buf = [2]?*anyopaque{
         ane_split_mod.ane_split_output_buf(ane, 0) orelse return -1,
@@ -3096,17 +3102,22 @@ pub export fn qwen38_native_ane_prefill_chunk(
         attn_pv: []const vc.BufSlice,
     };
     const Hooks = struct {
-        pub fn encodeHalfAttn(c: *const Q38AneCtx, enc: *anyopaque, li: usize, half: c_int, rows: i32, row_off: i32, is_first: bool) c_int {
+        pub fn encodeHalfAttn(c: *const Q38AneCtx, enc_p: *?*anyopaque, cb_p: *?*anyopaque, q: *anyopaque, li: usize, half: c_int, rows: i32, row_off: i32, is_first: bool) c_int {
             const h: usize = @intCast(half);
             const ru: u32 = @intCast(rows);
             const rou: u32 = @intCast(row_off);
             const e = c.eng;
             if (is_first) {
                 var ec = shim.EncoderCache{};
-                vc.CmdEncoder.init(enc, &ec).runTgB(e.p_embed_rmsnorm, .{ e.ane_h[h], e.layers[0].ln1_f32, e.ane_normed[h], c.norm_params }, .{ ru, 1, 1 }, .{ 1024, 1, 1 });
+                vc.CmdEncoder.init(enc_p.*.?, &ec).runTgB(e.p_embed_rmsnorm, .{ e.ane_h[h], e.layers[0].ln1_f32, e.ane_normed[h], c.norm_params }, .{ ru, 1, 1 }, .{ 1024, 1, 1 });
             }
             const gi = c.gdn_map[li];
             const ai = c.attn_map[li];
+            if (c.use_paged_kv and ai != null) {
+                e.paged_kv.?.finishAsyncPrefetch() catch |err| {
+                    std.log.warn("[qwen38_verify] ANE finishAsyncPrefetch layer={d} failed: {}", .{ ai.?, err });
+                };
+            }
             const a_kv: u32 = if (ai) |a| @intCast(c.inp.attn_states[a].old_kv_len + row_off) else 0;
             const a_cap: u32 = if (ai) |a| @intCast(c.inp.attn_states[a].kv_cap) else 0;
             const a_pl: u32 = if (ai) |a| (if (c.inp.attn_states[a].prefix_len > 0) @intCast(c.inp.attn_states[a].prefix_len) else 0) else 0;
@@ -3136,9 +3147,22 @@ pub export fn qwen38_native_ane_prefill_chunk(
                 .attn_cos = e.ane_attn_cos,
                 .attn_sin = e.ane_attn_sin,
             };
-            var enc_mut: ?*anyopaque = enc;
-            if (!encodeQ38PrefillMixer(&enc_mut, null, null, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) c.cp_b else 0, c.attn_k, c.attn_v, c.attn_pk, c.attn_pv, c.use_paged_kv, c.eps_bits, true)) return -1;
+            if (!encodeQ38PrefillMixer(enc_p, cb_p, q, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) c.cp_b else 0, c.attn_k, c.attn_v, c.attn_pk, c.attn_pv, c.use_paged_kv, c.eps_bits, true)) return -1;
             return 0;
+        }
+        pub fn onAfterAneQueue(c: *const Q38AneCtx, li: usize, half: c_int) void {
+            if (half != 0 or !c.use_paged_kv) return;
+            const nl_u: usize = @intCast(c.eng.num_layers);
+            if (li + 1 >= nl_u) return;
+            const next_ai = c.attn_map[li + 1] orelse return;
+            const pkv = c.eng.paged_kv orelse return;
+            if (pkv.mode != .tiered_nvme) return;
+            const ly = &pkv.layers[next_ai];
+            if (ly.cold_block_count == 0 or ly.active_blocks.items.len == 0) return;
+            _ = pkv.beginAsyncPrefetch(next_ai, ly.active_blocks.items) catch |err| blk_ap: {
+                std.log.warn("[qwen38_verify] ANE beginAsyncPrefetch layer={d} failed: {}", .{ next_ai, err });
+                break :blk_ap 0;
+            };
         }
         pub fn packAndTail(c: *const Q38AneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, _: i32) c_int {
             const h: usize = @intCast(half);
