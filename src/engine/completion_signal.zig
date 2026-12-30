@@ -34,10 +34,13 @@ pub inline fn ulockWaitFlag(flag: *std.atomic.Value(u32)) void {
 }
 
 pub const TokenEvent = struct {
+    pub const INLINE_CAP: usize = 24;
+    const HEAP_TAG: u8 = 0xFF;
+
     token_id: u32,
-    /// Decoded text for this token; owned by the signal while queued and
-    /// transferred to the consumer upon dequeue (empty slice needs no free).
-    token_text: []const u8,
+    inline_buf: [INLINE_CAP]u8 = undefined,
+    inline_len: u8 = 0,
+    heap_text: []const u8 = "",
     is_final: bool,
     finish_reason: ?FinishReason,
 
@@ -46,6 +49,40 @@ pub const TokenEvent = struct {
         length,
         error_,
     };
+
+    pub fn initText(
+        allocator: std.mem.Allocator,
+        token_id: u32,
+        src: []const u8,
+        is_final: bool,
+        finish_reason: ?FinishReason,
+    ) TokenEvent {
+        var ev = TokenEvent{
+            .token_id = token_id,
+            .is_final = is_final,
+            .finish_reason = finish_reason,
+        };
+        if (src.len == 0) return ev;
+        if (src.len <= INLINE_CAP) {
+            @memcpy(ev.inline_buf[0..src.len], src);
+            ev.inline_len = @intCast(src.len);
+            return ev;
+        }
+        ev.heap_text = allocator.dupe(u8, src) catch "";
+        if (ev.heap_text.len > 0) ev.inline_len = HEAP_TAG;
+        return ev;
+    }
+
+    pub fn text(self: *const TokenEvent) []const u8 {
+        if (self.inline_len == HEAP_TAG) return self.heap_text;
+        return self.inline_buf[0..self.inline_len];
+    }
+
+    pub fn deinit(self: *const TokenEvent, allocator: std.mem.Allocator) void {
+        if (self.inline_len == HEAP_TAG and self.heap_text.len > 0) {
+            allocator.free(self.heap_text);
+        }
+    }
 };
 
 pub const CompletionSignal = struct {
@@ -70,8 +107,8 @@ pub const CompletionSignal = struct {
     }
 
     pub fn deinit(self: *CompletionSignal) void {
-        for (self.pending_tokens.items[self.head..]) |ev| {
-            if (ev.token_text.len > 0) self.allocator.free(ev.token_text);
+        for (self.pending_tokens.items[self.head..]) |*ev| {
+            ev.deinit(self.allocator);
         }
         self.pending_tokens.deinit(self.allocator);
         if (self.error_msg) |msg| self.allocator.free(msg);
@@ -121,19 +158,14 @@ pub const CompletionSignal = struct {
         finish_reason: ?TokenEvent.FinishReason,
     ) void {
         _ = io;
-        // Copy outside the spinlock so HTTP drains never stall on heap alloc.
-        const text_copy: []const u8 = if (text.len > 0) (self.allocator.dupe(u8, text) catch "") else "";
+        // Pack outside the spinlock so HTTP drains never stall on heap alloc.
+        const ev = TokenEvent.initText(self.allocator, token_id, text, is_final, finish_reason);
 
         self.acquire();
-        self.pending_tokens.append(self.allocator, .{
-            .token_id = token_id,
-            .token_text = text_copy,
-            .is_final = is_final,
-            .finish_reason = finish_reason,
-        }) catch {
+        self.pending_tokens.append(self.allocator, ev) catch {
             if (is_final) self.done.store(true, .release);
             self.release();
-            if (text_copy.len > 0) self.allocator.free(text_copy);
+            ev.deinit(self.allocator);
             if (is_final) self.wakeWaiter();
             return;
         };
@@ -143,7 +175,7 @@ pub const CompletionSignal = struct {
     }
 
     /// Deliver multiple tokens from a speculative round with a single lock and wakeup.
-    /// `events[i].token_text` ownership transfers to the signal (empty slices allowed).
+    /// `events[i]` heap payload ownership transfers to the signal.
     pub fn deliverOwnedBatch(self: *CompletionSignal, events: []const TokenEvent) void {
         if (events.len == 0) return;
         var any_final = false;
@@ -154,8 +186,8 @@ pub const CompletionSignal = struct {
         self.pending_tokens.appendSlice(self.allocator, events) catch {
             if (any_final) self.done.store(true, .release);
             self.release();
-            for (events) |ev| {
-                if (ev.token_text.len > 0) self.allocator.free(ev.token_text);
+            for (events) |*ev| {
+                ev.deinit(self.allocator);
             }
             if (any_final) self.wakeWaiter();
             return;
@@ -174,27 +206,6 @@ pub const CompletionSignal = struct {
         self.done.store(true, .release);
         self.release();
         self.wakeWaiter();
-    }
-
-    /// Block until a token is available or generation is done.
-    /// Caller owns non-empty `TokenEvent.token_text` and must free it with `self.allocator`.
-    pub fn waitForToken(self: *CompletionSignal, io: std.Io) std.Io.Cancelable!?TokenEvent {
-        _ = io;
-        while (true) {
-            const counter = self.wake_counter.load(.acquire);
-            self.acquire();
-            if (self.popLocked()) |ev| {
-                self.release();
-                return ev;
-            }
-            if (self.done.load(.acquire)) {
-                self.release();
-                return null;
-            }
-            self.release();
-            // 100ms safety timeout prevents indefinite hangs if a wake is missed.
-            self.waitForWake(counter, 100_000);
-        }
     }
 
     /// Block until at least one token is available or generation is done, draining up to

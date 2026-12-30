@@ -54,15 +54,6 @@ pub fn isShutdownRequested() bool {
     return g_shutdown_requested.load(.acquire);
 }
 
-fn joinDeltas(allocator: std.mem.Allocator, a: ?[]const u8, b: ?[]const u8) ![]const u8 {
-    const a_len = if (a) |s| s.len else 0;
-    const b_len = if (b) |s| s.len else 0;
-    const out = try allocator.alloc(u8, a_len + b_len);
-    if (a) |s| @memcpy(out[0..a_len], s);
-    if (b) |s| @memcpy(out[a_len..], s);
-    return out;
-}
-
 /// mach_absolute_time ticks to ns (timebase 125/3 on Apple Silicon).
 pub fn ticksToNs(ticks: u64) u64 {
     return ticks * 125 / 3;
@@ -112,6 +103,10 @@ pub const EngineLoop = struct {
     system_pressure: ?*const std.atomic.Value(u8),
     guided_vocab: ?*grammar.Vocab = null,
     guided_schemas: std.StringHashMapUnmanaged(*grammar.Compiled) = .empty,
+    /// Scratch buffer for combining a final token delta with streaming detokenizer flush tail.
+    detok_scratch: std.ArrayList(u8) = .empty,
+    cached_footprint_ns: u64 = 0,
+    cached_footprint_bytes: usize = 0,
 
     const guided_schema_cap = 8;
 
@@ -133,6 +128,7 @@ pub const EngineLoop = struct {
 
     pub fn deinit(self: *EngineLoop) void {
         self.pending_serial.deinit(self.allocator);
+        self.detok_scratch.deinit(self.allocator);
         var it = self.guided_schemas.iterator();
         while (it.next()) |e| {
             self.allocator.free(e.key_ptr.*);
@@ -195,7 +191,7 @@ pub const EngineLoop = struct {
         return runtime_config.specMaxBatchSlots(self.spec_max_batch, cap);
     }
 
-    pub fn canAdmitConcurrentSlotForTokens(self: *const EngineLoop, prompt_tokens: usize) bool {
+    pub fn canAdmitConcurrentSlotForTokens(self: *EngineLoop, prompt_tokens: usize) bool {
         if (self.system_pressure) |p| {
             if (p.load(.acquire) >= @intFromEnum(memory_mod.PressureLevel.warn)) {
                 return false;
@@ -203,7 +199,12 @@ pub const EngineLoop = struct {
         }
         const wired_cap = runtime_config.wiredLimit().bytes orelse return true;
         const est_add = runtime_config.estimateConcurrentSlotBytes(prompt_tokens);
-        return memory_mod.getProcessFootprintBytes() +| est_add < wired_cap;
+        const now_ns = memory_mod.awakeNowNs();
+        if (self.cached_footprint_ns == 0 or now_ns -| self.cached_footprint_ns >= 50 * std.time.ns_per_ms) {
+            self.cached_footprint_bytes = memory_mod.getProcessFootprintBytes();
+            self.cached_footprint_ns = now_ns;
+        }
+        return self.cached_footprint_bytes +| est_add < wired_cap;
     }
 
     pub fn stop(self: *EngineLoop) void {
@@ -345,12 +346,12 @@ pub const EngineLoop = struct {
         if (!already_released) logRequestCompletion(self.io, req);
     }
 
-    fn rowTokenText(self: *EngineLoop, req: *RequestState, token: u32, is_final: bool) struct { text: []const u8, stopped: bool } {
-        const raw = self.streamTokenText(req, token, is_final);
+    /// Borrowed slice valid until the next `rowTokenSlice` call (zero heap alloc on steady state).
+    fn rowTokenSlice(self: *EngineLoop, req: *RequestState, token: u32, is_final: bool) struct { text: []const u8, stopped: bool } {
+        const raw = self.streamTokenSlice(req, token, is_final);
         const m = if (req.stop_matcher) |*matcher| matcher else return .{ .text = raw, .stopped = false };
-        defer if (raw.len > 0) self.allocator.free(raw);
         const safe = m.push(self.allocator, raw, is_final) catch "";
-        return .{ .text = self.allocator.dupe(u8, safe) catch "", .stopped = m.stopped };
+        return .{ .text = safe, .stopped = m.stopped };
     }
 
     fn deliverBatchedText(self: *EngineLoop, req: *RequestState, reason: TokenFinishReason) void {
@@ -372,36 +373,20 @@ pub const EngineLoop = struct {
         req.sampler.repetition_penalty = req.repetition_penalty;
     }
 
-    fn streamTokenText(self: *EngineLoop, req: *RequestState, token: u32, is_final: bool) []const u8 {
+    fn streamTokenSlice(self: *EngineLoop, req: *RequestState, token: u32, is_final: bool) []const u8 {
         if (req.stream_detok == null) {
             req.stream_detok = streaming_mod.StreamingDetokenizer.init(self.allocator, self.tokenizer);
         }
         const detok = &req.stream_detok.?;
         const is_stop = generation_mod.isStopToken(token, req.stop_tokens);
-        const delta: ?[]u8 = if (is_stop) null else detok.addToken(token) catch null;
-        var tail: ?[]u8 = null;
-        if (is_final) tail = detok.flush() catch null;
-        if (tail == null) {
-            if (delta) |d| {
-                if (d.len == 0) {
-                    self.allocator.free(d);
-                    return "";
-                }
-                return d;
-            }
-            return "";
-        }
-        if (delta == null) {
-            const t = tail.?;
-            if (t.len == 0) {
-                self.allocator.free(t);
-                return "";
-            }
-            return t;
-        }
-        defer self.allocator.free(delta.?);
-        defer self.allocator.free(tail.?);
-        return joinDeltas(self.allocator, delta, tail) catch "";
+        const delta: []const u8 = if (is_stop) "" else detok.addTokenSlice(token) catch "";
+        if (!is_final) return delta;
+        if (delta.len == 0) return detok.flushSlice() catch "";
+        self.detok_scratch.clearRetainingCapacity();
+        self.detok_scratch.appendSlice(self.allocator, delta) catch return "";
+        const tail = detok.flushSlice() catch "";
+        if (tail.len > 0) self.detok_scratch.appendSlice(self.allocator, tail) catch return self.detok_scratch.items;
+        return self.detok_scratch.items;
     }
 
     fn processNativeDecodeRequest(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig, already_released: *bool) void {
@@ -577,9 +562,7 @@ pub const EngineLoop = struct {
     fn emitNativeBurst(self: *EngineLoop, req: *RequestState, tokens: []const u32, last_tok: *u32) !bool {
         var ev_buf: [generation_mod.MAX_NATIVE_SPEC_EMIT]TokenEvent = undefined;
         var n_ev: usize = 0;
-        errdefer for (ev_buf[0..n_ev]) |ev| {
-            if (ev.token_text.len > 0) req.completion.allocator.free(ev.token_text);
-        };
+        errdefer for (ev_buf[0..n_ev]) |*ev| ev.deinit(req.completion.allocator);
 
         var finished = false;
         for (tokens) |tok| {
@@ -592,29 +575,13 @@ pub const EngineLoop = struct {
 
             var stop_hit = false;
             if (req.streaming or req.stop_matcher != null) {
-                const row = self.rowTokenText(req, tok, is_done);
+                const row = self.rowTokenSlice(req, tok, is_done);
                 stop_hit = row.stopped;
                 if (stop_hit) is_done = true;
                 const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
                 if (req.streaming) {
-                    const owned_text: []const u8 = if (row.text.len > 0)
-                        (if (req.completion.allocator.ptr == self.allocator.ptr and req.completion.allocator.vtable == self.allocator.vtable)
-                            row.text
-                        else blk: {
-                            defer self.allocator.free(row.text);
-                            break :blk req.completion.allocator.dupe(u8, row.text) catch "";
-                        })
-                    else
-                        "";
-                    ev_buf[n_ev] = .{
-                        .token_id = tok,
-                        .token_text = owned_text,
-                        .is_final = is_done,
-                        .finish_reason = reason,
-                    };
+                    ev_buf[n_ev] = TokenEvent.initText(req.completion.allocator, tok, row.text, is_done, reason);
                     n_ev += 1;
-                } else if (row.text.len > 0) {
-                    self.allocator.free(row.text);
                 }
             }
             if (is_done) {
@@ -1098,8 +1065,7 @@ pub const EngineLoop = struct {
             try req.generated_tokens.append(self.allocator, token);
             var stop_hit = false;
             if (req.streaming or req.stop_matcher != null) {
-                const row = self.rowTokenText(req, token, is_done);
-                defer if (row.text.len > 0) self.allocator.free(row.text);
+                const row = self.rowTokenSlice(req, token, is_done);
                 stop_hit = row.stopped;
                 if (stop_hit) is_done = true;
                 const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;

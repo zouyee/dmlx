@@ -93,14 +93,14 @@ pub const StreamingDetokenizer = struct {
         }
     }
 
-    fn addTokenFull(self: *StreamingDetokenizer) !?[]u8 {
+    fn addTokenFullSlice(self: *StreamingDetokenizer) ![]const u8 {
         try self.tokenizer.decodeInto(self.tokens.items, &self.decode_buf, self.allocator);
         const full = self.decode_buf.items;
 
-        if (full.len < self.emitted_len) return null;
+        if (full.len < self.emitted_len) return "";
         const pending = full[self.emitted_len..];
         const safe_delta = safeEmitPrefixLen(pending);
-        const delta: ?[]u8 = if (safe_delta > 0) try self.allocator.dupe(u8, pending[0..safe_delta]) else null;
+        const delta = pending[0..safe_delta];
         self.emitted_len += safe_delta;
 
         if (self.window_mode == .warmup) {
@@ -149,12 +149,14 @@ pub const StreamingDetokenizer = struct {
         return delta;
     }
 
-    pub fn addToken(self: *StreamingDetokenizer, token: u32) !?[]u8 {
+    /// Zero-copy incremental decode: returned slice borrows `self.decode_buf`
+    /// until the next `addToken*` or `flush*` call.
+    pub fn addTokenSlice(self: *StreamingDetokenizer, token: u32) ![]const u8 {
         self.flushed = false;
         try self.tokens.append(self.allocator, token);
 
         if (self.window_mode != .active) {
-            return self.addTokenFull();
+            return self.addTokenFullSlice();
         }
 
         const win = try self.decodeWindowInto(self.tokens.items[self.tail_start..], &self.decode_buf);
@@ -162,19 +164,19 @@ pub const StreamingDetokenizer = struct {
         const anchor_len = self.anchor_decoded.len;
         if (win.len < anchor_len or !std.mem.eql(u8, win[0..anchor_len], self.anchor_decoded)) {
             self.disableWindow();
-            return self.addTokenFull();
+            return self.addTokenFullSlice();
         }
 
         const tail_bytes = win[anchor_len..];
         const emitted_in_tail = self.emitted_len - self.committed_bytes;
         if (tail_bytes.len < emitted_in_tail) {
             self.disableWindow();
-            return self.addTokenFull();
+            return self.addTokenFullSlice();
         }
 
         const pending = tail_bytes[emitted_in_tail..];
         const safe_delta = safeEmitPrefixLen(pending);
-        const delta: ?[]u8 = if (safe_delta > 0) try self.allocator.dupe(u8, pending[0..safe_delta]) else null;
+        const delta = pending[0..safe_delta];
         self.emitted_len += safe_delta;
 
         if (self.emitted_len == self.committed_bytes + tail_bytes.len and !hasPartialByteFallbackTail(win)) {
@@ -184,22 +186,28 @@ pub const StreamingDetokenizer = struct {
         return delta;
     }
 
-    pub fn flush(self: *StreamingDetokenizer) !?[]u8 {
-        if (self.flushed) return null;
+    pub fn addToken(self: *StreamingDetokenizer, token: u32) !?[]u8 {
+        const delta = try self.addTokenSlice(token);
+        if (delta.len == 0) return null;
+        return try self.allocator.dupe(u8, delta);
+    }
+
+    /// Zero-copy flush: returned slice borrows `self.decode_buf`.
+    pub fn flushSlice(self: *StreamingDetokenizer) ![]const u8 {
+        if (self.flushed) return "";
         self.flushed = true;
-        if (self.tokens.items.len == 0) return null;
+        if (self.tokens.items.len == 0) return "";
 
         if (self.window_mode == .active) {
-            if (self.tail_start == self.tokens.items.len) return null;
+            if (self.tail_start == self.tokens.items.len) return "";
             const win = try self.decodeWindowInto(self.tokens.items[self.tail_start..], &self.decode_buf);
             const anchor_len = self.anchor_decoded.len;
             if (win.len >= anchor_len and std.mem.eql(u8, win[0..anchor_len], self.anchor_decoded)) {
                 const tail_bytes = win[anchor_len..];
                 const emitted_in_tail = self.emitted_len - self.committed_bytes;
-                if (tail_bytes.len <= emitted_in_tail) return null;
-                const delta = try self.allocator.dupe(u8, tail_bytes[emitted_in_tail..]);
+                if (tail_bytes.len <= emitted_in_tail) return "";
                 self.emitted_len = self.committed_bytes + tail_bytes.len;
-                return delta;
+                return tail_bytes[emitted_in_tail..];
             }
             self.disableWindow();
         }
@@ -207,10 +215,16 @@ pub const StreamingDetokenizer = struct {
         try self.tokenizer.decodeInto(self.tokens.items, &self.decode_buf, self.allocator);
         const full = self.decode_buf.items;
 
-        if (full.len <= self.emitted_len) return null;
-        const delta = try self.allocator.dupe(u8, full[self.emitted_len..]);
+        if (full.len <= self.emitted_len) return "";
+        const out = full[self.emitted_len..];
         self.emitted_len = full.len;
-        return delta;
+        return out;
+    }
+
+    pub fn flush(self: *StreamingDetokenizer) !?[]u8 {
+        const tail = try self.flushSlice();
+        if (tail.len == 0) return null;
+        return try self.allocator.dupe(u8, tail);
     }
 };
 

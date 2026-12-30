@@ -106,9 +106,7 @@ pub fn pollFd(fd: std.posix.fd_t, events: i16, timeout_ms: i32) i32 {
         }
     }
     var rem_ms: i64 = timeout_ms;
-    var ts_start: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_start);
-    const start_ms: i64 = @as(i64, ts_start.sec) * 1000 + @divTrunc(@as(i64, ts_start.nsec), 1_000_000);
+    var start_ms: ?i64 = null;
     while (true) {
         pfd[0].revents = 0;
         const rc = std.c.poll(&pfd, 1, @intCast(rem_ms));
@@ -116,7 +114,11 @@ pub fn pollFd(fd: std.posix.fd_t, events: i16, timeout_ms: i32) i32 {
             var ts_now: std.c.timespec = undefined;
             _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_now);
             const now_ms: i64 = @as(i64, ts_now.sec) * 1000 + @divTrunc(@as(i64, ts_now.nsec), 1_000_000);
-            rem_ms = @as(i64, timeout_ms) - (now_ms - start_ms);
+            const t0 = start_ms orelse blk: {
+                start_ms = now_ms;
+                break :blk now_ms;
+            };
+            rem_ms = @as(i64, timeout_ms) - (now_ms - t0);
             if (rem_ms <= 0) return 0;
             continue;
         }

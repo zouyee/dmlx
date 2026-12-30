@@ -24,38 +24,11 @@ const turn_mod = @import("turn.zig");
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
 
-const AnthropicRequest = struct {
-    model: []const u8,
-    messages: []AnthropicMessage,
-    max_tokens: u32 = 1024,
-    temperature: ?f32 = null,
-    /// Per-request nucleus sampling override (must be in (0, 1]).
-    top_p: ?f32 = null,
-    /// Per-request top-k override (must be >= 1).
-    top_k: ?u32 = null,
-    stream: ?bool = false,
-    system: ?[]const u8 = null,
-    /// Anthropic tool_choice: {"type":"auto"|"any"|"none"|"tool"}. Mapped to
-    /// the OpenAI policy: auto→auto, none→none, any→required, tool→named.
-    /// "any"/"tool" would force a call; rejected.
-    tool_choice: ?AnthropicToolChoice = null,
-
-    pub const AnthropicMessage = struct {
-        role: []const u8,
-        content: []const u8,
-    };
-
-    pub const AnthropicToolChoice = struct {
-        type: []const u8,
-        name: ?[]const u8 = null,
-    };
-};
-
 /// Anthropic tool_choice support policy: "auto" enables tools, "none" strips
 /// them; "any"/"tool" would force a call and are rejected with the message
 /// returned here.
-pub fn unsupportedToolChoiceMsg(tc: AnthropicRequest.AnthropicToolChoice) ?[]const u8 {
-    if (std.mem.eql(u8, tc.type, "auto") or std.mem.eql(u8, tc.type, "none")) return null;
+pub fn unsupportedToolChoiceMsg(tc_type: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, tc_type, "auto") or std.mem.eql(u8, tc_type, "none")) return null;
     return "tool_choice 'any'/'tool' (forced calls) are not supported by this server (use 'auto' or 'none')";
 }
 
@@ -465,7 +438,7 @@ pub fn handleAnthropicMessages(
             if (tcv == .object) {
                 if (tcv.object.get("type")) |tv| {
                     if (tv == .string) {
-                        msg = unsupportedToolChoiceMsg(.{ .type = tv.string }) orelse msg;
+                        msg = unsupportedToolChoiceMsg(tv.string) orelse msg;
                     }
                 }
             }
@@ -533,14 +506,10 @@ pub fn handleAnthropicMessages(
                         .string => |s| s,
                         else => null,
                     } else null;
-                    const schema: ?[]const u8 = if (t.object.get("input_schema")) |sc|
-                        try std.json.Stringify.valueAlloc(arena, sc, .{})
-                    else
-                        null;
                     try tool_defs.append(arena, .{
-                        .name = try arena.dupe(u8, name_v.string),
-                        .description = if (desc) |d| try arena.dupe(u8, d) else null,
-                        .parameters = schema,
+                        .name = name_v.string,
+                        .description = desc,
+                        .parameters_value = t.object.get("input_schema"),
                     });
                 }
                 if (tool_defs.items.len > 0) {
@@ -561,10 +530,6 @@ pub fn handleAnthropicMessages(
     const prompt_tokens = try openai_mod.tokenizeWithPrefixReuse(allocator, state, prompt_text);
     defer allocator.free(prompt_tokens);
 
-    // Generate
-    const capped_max = @min(max_tokens, @as(u32, @intCast(server_config.max_tokens)));
-    const seed = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
-
     // Submit to engine queue.
     const thinking_off = openai_mod.isThinkingDisabledWith(state, empty_think_override, null);
 
@@ -574,17 +539,15 @@ pub fn handleAnthropicMessages(
     }
     defer if (structured) |*sp| sp.deinit();
 
-    const request_config = engine.RequestConfig{
+    const request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prompt_tokens,
-        .max_tokens = capped_max,
-        .temperature = temperature orelse server_config.temperature,
-        .top_k = if (top_k) |k| @as(usize, k) else server_config.top_k,
-        .top_p = top_p orelse server_config.top_p,
-        .seed = seed,
-        .stop_tokens = state.stop_tokens,
-        .streaming = want_stream or (has_tools and structured != null),
         .model_name = model,
-    };
+        .max_tokens = max_tokens,
+        .temperature = temperature,
+        .top_k = top_k,
+        .top_p = top_p,
+        .streaming = want_stream or (has_tools and structured != null),
+    });
 
     if (want_stream) {
         status_out.* = 200;
@@ -609,59 +572,60 @@ pub fn handleAnthropicMessages(
         var think_filter = structured_output.QwenThinkFilter.init(allocator, (family == .qwen) and !thinking_off);
         defer think_filter.deinit();
 
-        while (true) {
-            const event = turn.waitToken() catch {
-                turn.abort();
-                return;
-            };
-            if (event) |e| {
-                defer if (e.token_text.len > 0) allocator.free(e.token_text);
-                if (e.token_text.len > 0 or e.is_final) ka.stop();
+        const AnthStreamCtx = struct {
+            ka: *turn_mod.KeepAlive,
+            structured: *?structured_output.StructuredSplitter,
+            think_filter: *structured_output.QwenThinkFilter,
+            emitter: *AnthropicStreamEmitter,
+            has_tools: bool,
+            stop_reason: *[]const u8,
+            early_stopped: *bool,
+
+            fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+                const txt = e.text();
+                if (txt.len > 0 or e.is_final) c.ka.stop();
                 var early_stop = false;
-                if (structured) |*sp| {
-                    if (e.token_text.len > 0 or e.is_final) {
+                if (c.structured.*) |*sp| {
+                    if (txt.len > 0 or e.is_final) {
                         const r0 = sp.reasoning().len;
                         const c0 = sp.content().len;
-                        if (e.token_text.len > 0) try sp.feed(e.token_text);
-                        early_stop = has_tools and !e.is_final and sp.shouldStop();
+                        if (txt.len > 0) try sp.feed(txt);
+                        early_stop = c.has_tools and !e.is_final and sp.shouldStop();
                         if (e.is_final or early_stop) try sp.finish();
                         const r = sp.reasoning();
                         const cont = sp.content();
-                        if (r.len > r0) emitter.emitThinkingDelta(r[r0..]) catch {
-                            turn.abort();
-                            return;
-                        };
-                        if (cont.len > c0) emitter.feedContent(cont[c0..]) catch {
-                            turn.abort();
-                            return;
-                        };
+                        if (r.len > r0) try c.emitter.emitThinkingDelta(r[r0..]);
+                        if (cont.len > c0) try c.emitter.feedContent(cont[c0..]);
                     }
-                } else if (e.token_text.len > 0) {
-                    const step = try think_filter.feed(e.token_text);
-                    defer think_filter.consume(step.consume_len);
-                    if (step.reasoning.len > 0) emitter.emitThinkingDelta(step.reasoning) catch {
-                        turn.abort();
-                        return;
-                    };
-                    if (step.content.len > 0) emitter.feedContent(step.content) catch {
-                        turn.abort();
-                        return;
-                    };
+                } else if (txt.len > 0) {
+                    const step = try c.think_filter.feed(txt);
+                    defer c.think_filter.consume(step.consume_len);
+                    if (step.reasoning.len > 0) try c.emitter.emitThinkingDelta(step.reasoning);
+                    if (step.content.len > 0) try c.emitter.feedContent(step.content);
                 }
                 if (early_stop) {
-                    early_stopped = true;
-                    turn.abort();
-                    stop_reason = "end_turn";
-                    break;
+                    c.early_stopped.* = true;
+                    c.stop_reason.* = "end_turn";
+                    return true;
                 }
                 if (e.is_final) {
-                    stop_reason = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
-                    break;
+                    c.stop_reason.* = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
+                    return true;
                 }
-            } else {
-                break;
+                return false;
             }
-        }
+        };
+        var sctx = AnthStreamCtx{
+            .ka = &ka,
+            .structured = &structured,
+            .think_filter = &think_filter,
+            .emitter = &emitter,
+            .has_tools = has_tools,
+            .stop_reason = &stop_reason,
+            .early_stopped = &early_stopped,
+        };
+        turn.drainEvents(&sse, &sctx, AnthStreamCtx.onEvent) catch return;
+        if (early_stopped) turn.abort();
 
         ka.stop();
         turn.waitDoneAndRecordMetrics();
@@ -699,36 +663,46 @@ pub fn handleAnthropicMessages(
     defer all_text.deinit(allocator);
     var stop_reason: []const u8 = "end_turn";
     var early_stopped = false;
-    while (true) {
-        const event = turn.waitToken() catch {
-            turn.abort();
-            break;
-        };
-        if (event) |e| {
-            defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            if (e.token_text.len > 0) {
-                try all_text.appendSlice(allocator, e.token_text);
-                if (structured) |*sp| {
-                    try sp.feed(e.token_text);
-                    if (has_tools and !e.is_final and sp.shouldStop()) {
-                        try sp.finish();
-                        early_stopped = true;
-                        turn.abort();
-                        stop_reason = "end_turn";
-                        break;
+    const AnthCollectCtx = struct {
+        allocator: std.mem.Allocator,
+        all_text: *std.ArrayList(u8),
+        structured: *?structured_output.StructuredSplitter,
+        has_tools: bool,
+        stop_reason: *[]const u8,
+        early_stopped: *bool,
+        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+            const txt = e.text();
+            if (txt.len > 0) {
+                try c.all_text.appendSlice(c.allocator, txt);
+                if (c.structured.*) |*sp| {
+                    try sp.feed(txt);
+                    if (c.has_tools and !e.is_final and sp.shouldStop()) {
+                        c.early_stopped.* = true;
+                        c.stop_reason.* = "end_turn";
+                        return true;
                     }
                 }
             }
             if (e.is_final) {
-                if (structured) |*sp| try sp.finish();
-                stop_reason = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
-                break;
+                c.stop_reason.* = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
+                return true;
             }
-        } else {
-            if (structured) |*sp| try sp.finish();
-            break;
+            return false;
         }
-    }
+    };
+    var cctx = AnthCollectCtx{
+        .allocator = allocator,
+        .all_text = &all_text,
+        .structured = &structured,
+        .has_tools = has_tools,
+        .stop_reason = &stop_reason,
+        .early_stopped = &early_stopped,
+    };
+    turn.drainEvents(null, &cctx, AnthCollectCtx.onEvent) catch |err| {
+        if (err == error.OutOfMemory) return err;
+    };
+    if (early_stopped) turn.abort();
+    if (structured) |*sp| try sp.finish();
 
     turn.waitDoneAndRecordMetrics();
 
@@ -821,27 +795,11 @@ pub fn handleAnthropicMessages(
 // ------------------------------------------------------------------
 
 test "unsupportedToolChoiceMsg accepts auto/none, rejects any/tool" {
-    try std.testing.expect(unsupportedToolChoiceMsg(.{ .type = "auto" }) == null);
-    try std.testing.expect(unsupportedToolChoiceMsg(.{ .type = "none" }) == null);
-    try std.testing.expect(unsupportedToolChoiceMsg(.{ .type = "any" }) != null);
-    try std.testing.expect(unsupportedToolChoiceMsg(.{ .type = "tool", .name = "f" }) != null);
-    try std.testing.expect(unsupportedToolChoiceMsg(.{ .type = "bogus" }) != null);
-}
-
-test "AnthropicRequest parses top_p/top_k/tool_choice" {
-    const allocator = std.testing.allocator;
-    const body =
-        \\{"model":"m","max_tokens":8,"top_p":0.5,"top_k":5,"tool_choice":{"type":"tool","name":"f"},"messages":[{"role":"user","content":"hi"}]}
-    ;
-    const parsed = try std.json.parseFromSlice(AnthropicRequest, allocator, body, .{});
-    defer parsed.deinit();
-    const req = parsed.value;
-    try std.testing.expectEqual(@as(f32, 0.5), req.top_p.?);
-    try std.testing.expectEqual(@as(u32, 5), req.top_k.?);
-    const tc = req.tool_choice.?;
-    try std.testing.expectEqualStrings("tool", tc.type);
-    try std.testing.expectEqualStrings("f", tc.name.?);
-    try std.testing.expect(unsupportedToolChoiceMsg(tc) != null);
+    try std.testing.expect(unsupportedToolChoiceMsg("auto") == null);
+    try std.testing.expect(unsupportedToolChoiceMsg("none") == null);
+    try std.testing.expect(unsupportedToolChoiceMsg("any") != null);
+    try std.testing.expect(unsupportedToolChoiceMsg("tool") != null);
+    try std.testing.expect(unsupportedToolChoiceMsg("bogus") != null);
 }
 
 test "formatAnthropicResponse emits tool_use blocks with object input" {

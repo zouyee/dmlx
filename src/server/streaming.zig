@@ -65,28 +65,25 @@ pub fn handleStreamingCompletion(
     const prompt_tokens = prepared.tokens;
     @import("http.zig").maybeDumpPromptBody(io, raw_body, prompt_tokens.len);
 
-    const max_tokens = if (req.max_tokens orelse req.max_completion_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
     const include_usage = req.stream_options != null and (req.stream_options.?.include_usage orelse false);
-    const temperature = req.temperature orelse server_config.temperature;
-    const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
     const guided_schema = try openai_mod.guidedSchemaText(allocator, req);
     defer if (guided_schema) |text| allocator.free(text);
-    const request_config = engine.RequestConfig{
+    const request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prompt_tokens,
-        .max_tokens = max_tokens,
-        .temperature = temperature,
-        .top_k = if (req.top_k) |k| @as(usize, k) else server_config.top_k,
-        .top_p = req.top_p orelse server_config.top_p,
-        .repetition_penalty = req.repetition_penalty orelse 1.0,
-        .seed = seed,
-        .stop_strings = req.stop,
-        .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
-        .streaming = true,
         .model_name = req.model,
+        .max_tokens = req.max_tokens orelse req.max_completion_tokens,
+        .temperature = req.temperature,
+        .top_k = req.top_k,
+        .top_p = req.top_p,
+        .repetition_penalty = req.repetition_penalty,
+        .seed = req.seed,
+        .stop_strings = req.stop,
+        .ignore_eos = req.ignore_eos orelse false,
+        .streaming = true,
         .guided_json_schema = guided_schema,
         .guided_frame = openai_mod.guidedFrame(state),
         .vision = prepared.vision,
-    };
+    });
 
     var turn: turn_mod.EngineTurn = undefined;
     try turn.start(allocator, io, state, request_config, &prepared.vision, connection);
@@ -134,158 +131,154 @@ pub fn handleStreamingCompletion(
     }
     defer if (structured) |*sp| sp.deinit();
 
-    var stream_finished = false;
-    var early_stopped = false;
-    var ev_batch: [16]engine.TokenEvent = undefined;
-    outer: while (true) {
-        const n_ev = turn.waitTokenBatch(&ev_batch) catch {
-            turn.abort();
-            break :outer;
-        };
-        if (n_ev == 0) break :outer;
-        var consumed: usize = 0;
-        defer for (ev_batch[consumed..n_ev]) |rem| {
-            if (rem.token_text.len > 0) allocator.free(rem.token_text);
-        };
-        for (ev_batch[0..n_ev]) |e| {
-            consumed += 1;
-            defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            var text: []const u8 = e.token_text;
-            if (structured) |*sp| {
-                ka.stop();
-                const early_stop = streamStructuredEvent(allocator, &sse, &chunk_buf, sp, e, completion_id, created, escaped_model.items, tool_system != null) catch {
-                    turn.abort();
-                    return;
-                };
+    const StreamCtx = struct {
+        allocator: std.mem.Allocator,
+        sse: *sse_mod.SSEWriter,
+        ka: *turn_mod.KeepAlive,
+        chunk_buf: *std.ArrayList(u8),
+        completion_id: u64,
+        created: u64,
+        escaped_model: []const u8,
+        tool_family: tool_calling_mod.ModelFamily,
+        tool_marker: ?[]const u8,
+        buffer_for_tools: bool,
+        tool_filter: *structured_output.ToolMarkerFilter,
+        deciding_prefix: *bool,
+        emit_ctx: *EmitCtx,
+        think_filter: *structured_output.QwenThinkFilter,
+        structured: *?structured_output.StructuredSplitter,
+        stream_finished: *bool,
+        early_stopped: *bool,
+
+        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+            var text: []const u8 = e.text();
+            if (c.structured.*) |*sp| {
+                c.ka.stop();
+                const early_stop = try streamStructuredEvent(c.allocator, c.sse, c.chunk_buf, sp, e, c.completion_id, c.created, c.escaped_model, c.buffer_for_tools);
                 if (early_stop) {
-                    early_stopped = true;
-                    stream_finished = true;
-                    turn.abort();
-                    break :outer;
+                    c.early_stopped.* = true;
+                    c.stream_finished.* = true;
+                    return true;
                 }
                 if (e.is_final) {
-                    stream_finished = true;
-                    break :outer;
+                    c.stream_finished.* = true;
+                    return true;
                 }
-                continue;
+                return false;
             }
             var think_consume: usize = 0;
-            if (think_filter.isActive()) {
-                const step = try think_filter.feed(text);
+            if (c.think_filter.isActive()) {
+                const step = try c.think_filter.feed(text);
                 think_consume = step.consume_len;
                 if (step.reasoning.len > 0) {
-                    ka.stop();
-                    sendReasoningChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, step.reasoning) catch {
-                        turn.abort();
-                        return;
-                    };
+                    c.ka.stop();
+                    try sendReasoningChunk(c.sse, c.chunk_buf, c.allocator, c.completion_id, c.created, c.escaped_model, step.reasoning);
                 }
                 text = step.content;
-                if (think_filter.in_think) {
-                    think_filter.consume(think_consume);
+                if (c.think_filter.in_think) {
+                    c.think_filter.consume(think_consume);
                     think_consume = 0;
-                    if (!e.is_final) continue;
-                    const tail = think_filter.flushTail();
+                    if (!e.is_final) return false;
+                    const tail = c.think_filter.flushTail();
                     if (tail.len > 0) {
-                        ka.stop();
-                        sendReasoningChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, tail) catch {
-                            turn.abort();
-                            return;
-                        };
-                        think_filter.consume(tail.len);
+                        c.ka.stop();
+                        try sendReasoningChunk(c.sse, c.chunk_buf, c.allocator, c.completion_id, c.created, c.escaped_model, tail);
+                        c.think_filter.consume(tail.len);
                     }
                     text = "";
                 }
             }
-            defer think_filter.consume(think_consume);
+            defer c.think_filter.consume(think_consume);
 
             const finish_str: ?[]const u8 = if (e.is_final) turn_mod.mapFinishReason(e.finish_reason, .openai) else null;
 
-            if (buffer_for_tools) {
-                if (tool_marker) |marker| {
-                    if (deciding_prefix) {
-                        try tool_filter.buffered.appendSlice(allocator, text);
-                        const trimmed = std.mem.trimStart(u8, tool_filter.buffered.items, " \t\n\r");
+            if (c.buffer_for_tools) {
+                if (c.tool_marker) |marker| {
+                    if (c.deciding_prefix.*) {
+                        try c.tool_filter.buffered.appendSlice(c.allocator, text);
+                        const trimmed = std.mem.trimStart(u8, c.tool_filter.buffered.items, " \t\n\r");
                         const n = @min(trimmed.len, marker.len);
                         if (std.mem.eql(u8, trimmed[0..n], marker[0..n])) {
                             if (trimmed.len >= marker.len) {
-                                deciding_prefix = false;
-                                tool_filter.buffering = true;
+                                c.deciding_prefix.* = false;
+                                c.tool_filter.buffering = true;
                             }
                         } else {
-                            deciding_prefix = false;
-                            const init_bytes = try tool_filter.buffered.toOwnedSlice(allocator);
-                            defer allocator.free(init_bytes);
-                            tool_filter.feed(init_bytes, &emit_ctx, EmitCtx.emit) catch {
-                                turn.abort();
-                                return;
-                            };
+                            c.deciding_prefix.* = false;
+                            const init_bytes = try c.tool_filter.buffered.toOwnedSlice(c.allocator);
+                            defer c.allocator.free(init_bytes);
+                            try c.tool_filter.feed(init_bytes, c.emit_ctx, EmitCtx.emit);
                         }
                     } else {
-                        tool_filter.feed(text, &emit_ctx, EmitCtx.emit) catch {
-                            turn.abort();
-                            return;
-                        };
+                        try c.tool_filter.feed(text, c.emit_ctx, EmitCtx.emit);
                     }
-                    if (!e.is_final) continue;
-                    ka.stop();
-                    if (!deciding_prefix and !tool_filter.buffering) {
-                        tool_filter.flushHoldback(&emit_ctx, EmitCtx.emit) catch {
-                            turn.abort();
-                            return;
-                        };
-                        sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "", finish_str.?) catch {
-                            turn.abort();
-                            return;
-                        };
-                        stream_finished = true;
-                        break :outer;
+                    if (!e.is_final) return false;
+                    c.ka.stop();
+                    if (!c.deciding_prefix.* and !c.tool_filter.buffering) {
+                        try c.tool_filter.flushHoldback(c.emit_ctx, EmitCtx.emit);
+                        try sendContentChunk(c.sse, c.chunk_buf, c.allocator, c.completion_id, c.created, c.escaped_model, "", finish_str.?);
+                        c.stream_finished.* = true;
+                        return true;
                     }
                 } else {
-                    try tool_filter.buffered.appendSlice(allocator, text);
-                    if (!e.is_final) continue;
-                    ka.stop();
+                    try c.tool_filter.buffered.appendSlice(c.allocator, text);
+                    if (!e.is_final) return false;
+                    c.ka.stop();
                 }
                 const finish = finish_str.?;
                 var sent = false;
-                if (tool_calling_mod.parse(allocator, tool_filter.buffered.items, tool_family) catch null) |pr| {
+                if (tool_calling_mod.parse(c.allocator, c.tool_filter.buffered.items, c.tool_family) catch null) |pr| {
                     defer pr.deinit();
                     if (pr.calls.len > 0) {
-                        const calls_json = try openai_mod.formatToolCallsDeltaJson(allocator, pr.calls);
-                        defer allocator.free(calls_json);
-                        const chunk = try std.fmt.allocPrint(allocator,
+                        const calls_json = try openai_mod.formatToolCallsDeltaJson(c.allocator, pr.calls);
+                        defer c.allocator.free(calls_json);
+                        const chunk = try std.fmt.allocPrint(c.allocator,
                             \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"tool_calls":{s}}},"finish_reason":"tool_calls"}}]}}
-                        , .{ completion_id, created, escaped_model.items, calls_json });
-                        defer allocator.free(chunk);
-                        try sse.sendEvent(chunk);
+                        , .{ c.completion_id, c.created, c.escaped_model, calls_json });
+                        defer c.allocator.free(chunk);
+                        try c.sse.sendEvent(chunk);
                         sent = true;
                     }
                 }
                 if (!sent) {
-                    sendContentChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, tool_filter.buffered.items, finish) catch {
-                        turn.abort();
-                        return;
-                    };
+                    try sendContentChunk(c.sse, c.chunk_buf, c.allocator, c.completion_id, c.created, c.escaped_model, c.tool_filter.buffered.items, finish);
                 }
-                stream_finished = true;
-                break :outer;
+                c.stream_finished.* = true;
+                return true;
             }
-            ka.stop();
-            sse_mod.formatSSEChunkInto(&chunk_buf, allocator, completion_id, created, escaped_model.items, "content", text, finish_str) catch |err| {
-                turn.abort();
-                return err;
-            };
-            sse.sendEvent(chunk_buf.items) catch {
-                turn.abort();
-                return;
-            };
-
+            c.ka.stop();
+            try sendContentChunk(c.sse, c.chunk_buf, c.allocator, c.completion_id, c.created, c.escaped_model, text, finish_str);
             if (e.is_final) {
-                stream_finished = true;
-                break :outer;
+                c.stream_finished.* = true;
+                return true;
             }
+            return false;
         }
-    }
+    };
+
+    var stream_finished = false;
+    var early_stopped = false;
+    var sctx = StreamCtx{
+        .allocator = allocator,
+        .sse = &sse,
+        .ka = &ka,
+        .chunk_buf = &chunk_buf,
+        .completion_id = completion_id,
+        .created = created,
+        .escaped_model = escaped_model.items,
+        .tool_family = tool_family,
+        .tool_marker = tool_marker,
+        .buffer_for_tools = buffer_for_tools,
+        .tool_filter = &tool_filter,
+        .deciding_prefix = &deciding_prefix,
+        .emit_ctx = &emit_ctx,
+        .think_filter = &think_filter,
+        .structured = &structured,
+        .stream_finished = &stream_finished,
+        .early_stopped = &early_stopped,
+    };
+    turn.drainEvents(&sse, &sctx, StreamCtx.onEvent) catch return;
+    if (early_stopped) turn.abort();
 
     ka.stop();
     turn.waitDoneAndRecordMetrics();
@@ -327,7 +320,7 @@ fn streamStructuredEvent(
     sse: *sse_mod.SSEWriter,
     chunk_buf: *std.ArrayList(u8),
     sp: *structured_output.StructuredSplitter,
-    e: engine.TokenEvent,
+    e: *const engine.TokenEvent,
     completion_id: u64,
     created: u64,
     escaped_model: []const u8,
@@ -335,7 +328,7 @@ fn streamStructuredEvent(
 ) !bool {
     const r0 = sp.reasoning().len;
     const c0 = sp.content().len;
-    try sp.feed(e.token_text);
+    try sp.feed(e.text());
     const early_stop = tool_mode and !e.is_final and sp.shouldStop();
     const is_terminal = e.is_final or early_stop;
     if (is_terminal) try sp.finish();

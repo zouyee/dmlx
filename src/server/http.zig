@@ -333,7 +333,7 @@ fn handleRequest(
         const result = try tokenize_mod.handleTokenizeRequest(allocator, state.tokenizer_strategy, body);
         defer allocator.free(result.body);
         status_code = result.status;
-        try writeJsonResponseAlloc(connection, result.status, result.body);
+        try writeJsonResponse(connection, io, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "POST /v1/embeddings")) {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
         const body = req_body orelse return sendBadRequest(connection, io, &status_code);
@@ -354,7 +354,7 @@ fn handleRequest(
         };
         defer allocator.free(result.body);
         status_code = result.status;
-        try writeJsonResponseAlloc(connection, result.status, result.body);
+        try writeJsonResponse(connection, io, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "POST /v1/completions")) {
         if (!try admitMemoryOrReject(connection, io, state, server_config, &status_code)) return;
         const body = req_body orelse return sendBadRequest(connection, io, &status_code);
@@ -366,19 +366,19 @@ fn handleRequest(
         const result = try detokenize_mod.handleDetokenizeRequest(allocator, state.tokenizer_strategy, body);
         defer allocator.free(result.body);
         status_code = result.status;
-        try writeJsonResponseAlloc(connection, result.status, result.body);
+        try writeJsonResponse(connection, io, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "POST /v1/messages/count_tokens")) {
         const body = req_body orelse return sendBadRequest(connection, io, &status_code);
         const result = try detokenize_mod.handleCountTokensRequest(allocator, state, body);
         defer allocator.free(result.body);
         status_code = result.status;
-        try writeJsonResponseAlloc(connection, result.status, result.body);
+        try writeJsonResponse(connection, io, result.status, result.body);
     } else if (std.mem.startsWith(u8, request, "GET /v1/responses/")) {
         if (response_store_mod.extractResponseId(request, "GET /v1/responses/")) |resp_id| {
             if (try state.response_store.get(allocator, resp_id)) |obj| {
                 defer allocator.free(obj);
                 status_code = 200;
-                try writeJsonResponseAlloc(connection, 200, obj);
+                try writeJsonResponse(connection, io, 200, obj);
                 return;
             }
         }
@@ -533,16 +533,17 @@ pub fn writeJsonResponse(connection: std.Io.net.Stream, io: std.Io, status: u16,
     try writeResponseAlloc(connection, status, "application/json", body);
 }
 
-/// Heap-allocated variant of writeJsonResponse kept for API compatibility.
-pub fn writeJsonResponseAlloc(connection: std.Io.net.Stream, status: u16, body: []const u8) !void {
-    try writeResponseAlloc(connection, status, "application/json", body);
-}
-
-/// Write HTTP response header and body separately without copying the body.
+/// Write HTTP response header and body, coalescing small responses into a single
+/// syscall so TCP does not split headers from JSON payloads.
 pub fn writeResponseAlloc(connection: std.Io.net.Stream, status: u16, content_type: []const u8, body: []const u8) !void {
-    var hdr_buf: [320]u8 = undefined;
+    var stack_buf: [4096]u8 = undefined;
     const retry_hdr: []const u8 = if (status == 503 or status == 429) "Retry-After: 2\r\n" else "";
-    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n", .{ status, httpStatusText(status), content_type, body.len, retry_hdr });
+    const hdr = try std.fmt.bufPrint(&stack_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n", .{ status, httpStatusText(status), content_type, body.len, retry_hdr });
+    if (body.len > 0 and hdr.len + body.len <= stack_buf.len) {
+        @memcpy(stack_buf[hdr.len .. hdr.len + body.len], body);
+        try writeAllFd(connection.socket.handle, stack_buf[0 .. hdr.len + body.len]);
+        return;
+    }
     try writeAllFd(connection.socket.handle, hdr);
     if (body.len > 0) try writeAllFd(connection.socket.handle, body);
 }
@@ -627,21 +628,27 @@ fn setNoSigPipe(fd: std.posix.fd_t) void {
     }
 }
 
+fn monotonicMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
 pub fn writeAllFd(fd: c_int, data: []const u8) !void {
     var remaining = data;
-    var ts_start: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_start);
-    const start_ms: i64 = @as(i64, ts_start.sec) * 1000 + @divTrunc(@as(i64, ts_start.nsec), 1_000_000);
+    var start_ms: ?i64 = null;
     while (remaining.len > 0) {
         const n = unistd_c.write(fd, remaining.ptr, remaining.len);
         if (n < 0) {
             const err_no = std.c._errno().*;
             if (err_no == @intFromEnum(std.c.E.INTR)) continue;
             if (err_no == @intFromEnum(std.c.E.AGAIN)) {
-                var ts_now: std.c.timespec = undefined;
-                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts_now);
-                const now_ms: i64 = @as(i64, ts_now.sec) * 1000 + @divTrunc(@as(i64, ts_now.nsec), 1_000_000);
-                const rem_ms = 5000 - (now_ms - start_ms);
+                const now_ms = monotonicMs();
+                const t0 = start_ms orelse blk: {
+                    start_ms = now_ms;
+                    break :blk now_ms;
+                };
+                const rem_ms = 5000 - (now_ms - t0);
                 if (rem_ms <= 0) return error.WriteFailed;
                 if (utils_mod.pollFd(fd, std.c.POLL.OUT, @intCast(@min(rem_ms, 50))) < 0) return error.WriteFailed;
                 continue;

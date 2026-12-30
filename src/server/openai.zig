@@ -794,9 +794,15 @@ const TokenPrefixEntry = struct {
     last_access: u64,
 };
 const token_prefix_cap = 16;
+const token_prefix_max_bytes: usize = 8 * 1024 * 1024;
 var token_prefix_cache: [token_prefix_cap]?TokenPrefixEntry = .{null} ** token_prefix_cap;
+var token_prefix_bytes: usize = 0;
 var token_prefix_access: u64 = 0;
 var token_prefix_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+
+inline fn entryBytes(ent: TokenPrefixEntry) usize {
+    return ent.prompt.len + ent.tokens.len * @sizeOf(u32);
+}
 
 inline fn promptHeadHash(s: []const u8) u64 {
     return std.hash.Wyhash.hash(0, s[0..@min(s.len, 64)]);
@@ -855,25 +861,42 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     }
     errdefer allocator.free(tokens);
 
-    // Allocate cache copy outside the mutex; free evicted entry after unlocking.
+    // Allocate cache copy outside the mutex; skip caching single entries larger than budget.
     const cache_alloc = std.heap.c_allocator;
+    const new_bytes = prompt_text.len + tokens.len * @sizeOf(u32);
+    if (new_bytes > token_prefix_max_bytes) return tokens;
     const p_copy = cache_alloc.dupe(u8, prompt_text) catch return tokens;
     const t_copy = cache_alloc.dupe(u32, tokens) catch {
         cache_alloc.free(p_copy);
         return tokens;
     };
 
-    var evicted: ?TokenPrefixEntry = null;
+    var evicted: [token_prefix_cap]?TokenPrefixEntry = .{null} ** token_prefix_cap;
+    var n_evicted: usize = 0;
     tpLock();
     token_prefix_access += 1;
     var slot: usize = 0;
     var found = false;
+    // Prefer replacing exact match or the matched linear-conversation ancestor in-place
+    // so multi-turn agent histories don't fill all 16 slots with nested prefixes.
     for (&token_prefix_cache, 0..) |*e, i| {
         if (e.*) |ent| {
             if (ent.prompt.len == prompt_text.len and ent.head_hash == req_head_hash and std.mem.eql(u8, ent.prompt, prompt_text)) {
                 slot = i;
                 found = true;
                 break;
+            }
+        }
+    }
+    if (!found) {
+        if (hit) |hi| {
+            if (token_prefix_cache[hi]) |ent| {
+                if (ent.prompt.len == hit_len and ent.prompt.len < prompt_text.len and
+                    std.mem.eql(u8, ent.prompt, prompt_text[0..ent.prompt.len]))
+                {
+                    slot = hi;
+                    found = true;
+                }
             }
         }
     }
@@ -891,18 +914,44 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
             }
         }
     }
-    evicted = token_prefix_cache[slot];
+    if (token_prefix_cache[slot]) |old| {
+        token_prefix_bytes -|= entryBytes(old);
+        evicted[n_evicted] = old;
+        n_evicted += 1;
+        token_prefix_cache[slot] = null;
+    }
+    while (token_prefix_bytes + new_bytes > token_prefix_max_bytes) {
+        var oldest_i: ?usize = null;
+        var oldest_ts: u64 = std.math.maxInt(u64);
+        for (&token_prefix_cache, 0..) |*e, i| {
+            if (e.*) |ent| {
+                if (ent.last_access < oldest_ts) {
+                    oldest_ts = ent.last_access;
+                    oldest_i = i;
+                }
+            }
+        }
+        const oi = oldest_i orelse break;
+        const old = token_prefix_cache[oi].?;
+        token_prefix_bytes -|= entryBytes(old);
+        evicted[n_evicted] = old;
+        n_evicted += 1;
+        token_prefix_cache[oi] = null;
+    }
     token_prefix_cache[slot] = .{
         .prompt = p_copy,
         .tokens = t_copy,
         .head_hash = req_head_hash,
         .last_access = token_prefix_access,
     };
+    token_prefix_bytes += new_bytes;
     tpUnlock();
 
-    if (evicted) |ent| {
-        cache_alloc.free(ent.prompt);
-        cache_alloc.free(ent.tokens);
+    for (evicted[0..n_evicted]) |ev| {
+        if (ev) |ent| {
+            cache_alloc.free(ent.prompt);
+            cache_alloc.free(ent.tokens);
+        }
     }
     return tokens;
 }
@@ -921,29 +970,13 @@ pub fn buildToolSystem(allocator: std.mem.Allocator, state: *const ServerState, 
 fn buildToolSystemFor(allocator: std.mem.Allocator, req: ChatCompletionRequest, family: tool_calling_mod.ModelFamily) !?[]u8 {
     const tools = req.tools orelse return null;
     var tool_defs = std.ArrayList(tool_calling_mod.ToolDefinition).empty;
-    defer {
-        for (tool_defs.items) |*td| {
-            allocator.free(td.name);
-            if (td.description) |d| allocator.free(d);
-            if (td.parameters) |p| allocator.free(p);
-        }
-        tool_defs.deinit(allocator);
-    }
+    defer tool_defs.deinit(allocator);
     for (tools) |tool| {
         const fn_info = tool.function orelse continue;
-        const params_json = if (fn_info.parameters) |params|
-            try std.json.Stringify.valueAlloc(allocator, params, .{})
-        else
-            null;
-        errdefer if (params_json) |p| allocator.free(p);
-        const name_copy = try allocator.dupe(u8, fn_info.name);
-        errdefer allocator.free(name_copy);
-        const desc_copy = if (fn_info.description) |d| try allocator.dupe(u8, d) else null;
-        errdefer if (desc_copy) |d| allocator.free(d);
         try tool_defs.append(allocator, .{
-            .name = name_copy,
-            .description = desc_copy,
-            .parameters = params_json,
+            .name = fn_info.name,
+            .description = fn_info.description,
+            .parameters_value = fn_info.parameters,
         });
     }
     if (tool_defs.items.len == 0) return null;
@@ -1001,9 +1034,6 @@ pub fn generateChatCompletionParsed(
     @import("http.zig").maybeDumpPromptBody(io, request_json, prompt_tokens.len);
 
     // 6. Submit request to engine queue and wait for completion.
-    const max_tokens = if (req.max_tokens orelse req.max_completion_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
-    const temperature = req.temperature orelse server_config.temperature;
-    const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
     // Freed after the engine releases the request (declared before its defer).
     const guided_schema = try guidedSchemaText(allocator, req);
     defer if (guided_schema) |text| allocator.free(text);
@@ -1015,22 +1045,22 @@ pub fn generateChatCompletionParsed(
     }
     defer if (live_structured) |*sp| sp.deinit();
 
-    const request_config = engine.RequestConfig{
+    const request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prompt_tokens,
-        .max_tokens = max_tokens,
-        .temperature = temperature,
-        .top_k = if (req.top_k) |k| @as(usize, k) else server_config.top_k,
-        .top_p = req.top_p orelse server_config.top_p,
-        .repetition_penalty = req.repetition_penalty orelse 1.0,
-        .seed = seed,
-        .stop_strings = req.stop,
-        .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
-        .streaming = (live_structured != null),
         .model_name = req.model,
+        .max_tokens = req.max_tokens orelse req.max_completion_tokens,
+        .temperature = req.temperature,
+        .top_k = req.top_k,
+        .top_p = req.top_p,
+        .repetition_penalty = req.repetition_penalty,
+        .seed = req.seed,
+        .stop_strings = req.stop,
+        .ignore_eos = req.ignore_eos orelse false,
+        .streaming = (live_structured != null),
         .guided_json_schema = guided_schema,
         .guided_frame = guidedFrame(state),
         .vision = prepared.vision,
-    };
+    });
 
     var turn: turn_mod.EngineTurn = undefined;
     try turn.start(allocator, io, state, request_config, &prepared.vision, connection);
@@ -1045,36 +1075,49 @@ pub fn generateChatCompletionParsed(
     defer all_text.deinit(allocator);
 
     var finish_reason: []const u8 = "stop";
+    var early_stopped = false;
     const t_wait_start = std.c.mach_absolute_time();
-    var wait_call_count: usize = 0;
-    while (true) {
-        wait_call_count += 1;
-        const event = turn.waitToken() catch break;
-        if (event) |e| {
-            defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            if (e.token_text.len > 0) {
-                try all_text.appendSlice(allocator, e.token_text);
-                if (live_structured) |*sp| {
-                    try sp.feed(e.token_text);
+    const CollectCtx = struct {
+        allocator: std.mem.Allocator,
+        all_text: *std.ArrayList(u8),
+        live_structured: *?structured_output.StructuredSplitter,
+        finish_reason: *[]const u8,
+        early_stopped: *bool,
+        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+            const txt = e.text();
+            if (txt.len > 0) {
+                try c.all_text.appendSlice(c.allocator, txt);
+                if (c.live_structured.*) |*sp| {
+                    try sp.feed(txt);
                     if (!e.is_final and sp.shouldStop()) {
-                        turn.abort();
-                        finish_reason = "stop";
-                        break;
+                        c.early_stopped.* = true;
+                        c.finish_reason.* = "stop";
+                        return true;
                     }
                 }
             }
             if (e.is_final) {
-                finish_reason = turn_mod.mapFinishReason(e.finish_reason, .openai);
-                break;
+                c.finish_reason.* = turn_mod.mapFinishReason(e.finish_reason, .openai);
+                return true;
             }
-        } else {
-            break;
+            return false;
         }
-    }
+    };
+    var cctx = CollectCtx{
+        .allocator = allocator,
+        .all_text = &all_text,
+        .live_structured = &live_structured,
+        .finish_reason = &finish_reason,
+        .early_stopped = &early_stopped,
+    };
+    turn.drainEvents(null, &cctx, CollectCtx.onEvent) catch |err| {
+        if (err == error.OutOfMemory) return err;
+    };
+    if (early_stopped) turn.abort();
 
     const t_wait_end = std.c.mach_absolute_time();
     const wait_ms = @as(f64, @floatFromInt(t_wait_end - t_wait_start)) * 125.0 / 3_000_000.0;
-    std.log.info("[OpenAI] Token loop done, all_text.len={d}, wait={d:.1}ms calls={d}", .{ all_text.items.len, wait_ms, wait_call_count });
+    std.log.info("[OpenAI] Token loop done, all_text.len={d}, wait={d:.1}ms", .{ all_text.items.len, wait_ms });
 
     turn.waitDoneAndRecordMetrics();
     const req_state = turn.req_state;

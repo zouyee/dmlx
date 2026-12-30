@@ -373,7 +373,18 @@ pub const ToolDefinition = struct {
     name: []const u8,
     description: ?[]const u8 = null,
     parameters: ?[]const u8 = null, // JSON schema string
+    parameters_value: ?std.json.Value = null, // Already-parsed JSON schema (avoids stringify->reparse)
 };
+
+fn resolveParamsJson(allocator: std.mem.Allocator, tool: ToolDefinition, owned_out: *?[]u8) !?[]const u8 {
+    if (tool.parameters) |p| return p;
+    if (tool.parameters_value) |v| {
+        const s = try std.json.Stringify.valueAlloc(allocator, v, .{});
+        owned_out.* = s;
+        return s;
+    }
+    return null;
+}
 
 fn buildLlamaToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
     var buf = std.ArrayList(u8).empty;
@@ -395,7 +406,9 @@ fn buildLlamaToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinit
             try buf.appendSlice(allocator, desc);
         }
         try buf.appendSlice(allocator, "\n");
-        if (tool.parameters) |params| {
+        var owned_p: ?[]u8 = null;
+        defer if (owned_p) |s| allocator.free(s);
+        if (try resolveParamsJson(allocator, tool, &owned_p)) |params| {
             try buf.appendSlice(allocator, "  Parameters: ");
             try buf.appendSlice(allocator, params);
             try buf.appendSlice(allocator, "\n");
@@ -423,7 +436,9 @@ fn buildQwenToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefiniti
             try appendJsonString(&buf, allocator, desc);
         }
         try buf.appendSlice(allocator, ", \"parameters\": ");
-        try buf.appendSlice(allocator, if (tool.parameters) |p| p else "{}");
+        var owned_p: ?[]u8 = null;
+        defer if (owned_p) |s| allocator.free(s);
+        try buf.appendSlice(allocator, (try resolveParamsJson(allocator, tool, &owned_p)) orelse "{}");
         try buf.appendSlice(allocator, "}");
     }
     try buf.appendSlice(allocator,
@@ -490,7 +505,9 @@ fn buildAtemToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefiniti
         try buf.appendSlice(allocator, ", \"description\": ");
         try appendJsonString(&buf, allocator, tool.description orelse "");
         try buf.appendSlice(allocator, ", \"parameters\": ");
-        const raw_params = std.mem.trim(u8, tool.parameters orelse "", " \t\r\n");
+        var owned_p: ?[]u8 = null;
+        defer if (owned_p) |s| allocator.free(s);
+        const raw_params = std.mem.trim(u8, (try resolveParamsJson(allocator, tool, &owned_p)) orelse "", " \t\r\n");
         if (raw_params.len == 0 or std.mem.eql(u8, raw_params, "{}")) {
             try buf.appendSlice(allocator, "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}");
         } else if (raw_params[raw_params.len - 1] == '}' and std.mem.indexOf(u8, raw_params, "\"additionalProperties\"") == null) {
@@ -867,7 +884,9 @@ fn buildInklingToolDeclare(allocator: std.mem.Allocator, tools: []const ToolDefi
         var spec: std.json.ObjectMap = .empty;
         try spec.put(arena, "description", .{ .string = tool.description orelse "" });
         try spec.put(arena, "name", .{ .string = tool.name });
-        const params: std.json.Value = if (tool.parameters) |p|
+        const params: std.json.Value = if (tool.parameters_value) |pv|
+            pv
+        else if (tool.parameters) |p|
             try std.json.parseFromSliceLeaky(std.json.Value, arena, p, .{ .parse_numbers = false })
         else
             .{ .object = .empty };
@@ -1248,6 +1267,30 @@ fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator,
     }
 }
 
+fn appendGemma4ParamsObject(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: std.json.Value) !void {
+    if (val != .object or val.object.count() == 0) return;
+    try buf.appendSlice(allocator, ",parameters:{");
+    if (val.object.get("properties")) |pv| {
+        if (pv == .object and pv.object.count() > 0) {
+            try buf.appendSlice(allocator, "properties:{");
+            try appendGemma4Properties(buf, allocator, pv.object);
+            try buf.appendSlice(allocator, "},");
+        }
+    }
+    if (val.object.get("required")) |rv| {
+        if (rv == .array and rv.array.items.len > 0) {
+            try appendGemma4Required(buf, allocator, rv.array.items);
+            try buf.append(allocator, ',');
+        }
+    }
+    const ptype: []const u8 = if (val.object.get("type")) |tv| switch (tv) {
+        .string => |s| s,
+        else => "object",
+    } else "object";
+    try appendGemma4TypeField(buf, allocator, ptype);
+    try buf.append(allocator, '}');
+}
+
 fn buildGemma4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
@@ -1257,33 +1300,14 @@ fn buildGemma4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefini
         try buf.appendSlice(allocator, "{description:" ++ gemma4_str_delim);
         try buf.appendSlice(allocator, tool.description orelse "");
         try buf.appendSlice(allocator, gemma4_str_delim);
-        if (tool.parameters) |raw_params| {
+        if (tool.parameters_value) |pv| {
+            try appendGemma4ParamsObject(&buf, allocator, pv);
+        } else if (tool.parameters) |raw_params| {
             const trimmed = std.mem.trim(u8, raw_params, " \t\r\n");
             if (trimmed.len > 0) {
                 if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
                     defer parsed.deinit();
-                    if (parsed.value == .object and parsed.value.object.count() > 0) {
-                        try buf.appendSlice(allocator, ",parameters:{");
-                        if (parsed.value.object.get("properties")) |pv| {
-                            if (pv == .object and pv.object.count() > 0) {
-                                try buf.appendSlice(allocator, "properties:{");
-                                try appendGemma4Properties(&buf, allocator, pv.object);
-                                try buf.appendSlice(allocator, "},");
-                            }
-                        }
-                        if (parsed.value.object.get("required")) |rv| {
-                            if (rv == .array and rv.array.items.len > 0) {
-                                try appendGemma4Required(&buf, allocator, rv.array.items);
-                                try buf.append(allocator, ',');
-                            }
-                        }
-                        const ptype: []const u8 = if (parsed.value.object.get("type")) |tv| switch (tv) {
-                            .string => |s| s,
-                            else => "object",
-                        } else "object";
-                        try appendGemma4TypeField(&buf, allocator, ptype);
-                        try buf.append(allocator, '}');
-                    }
+                    try appendGemma4ParamsObject(&buf, allocator, parsed.value);
                 } else |_| {}
             }
         }

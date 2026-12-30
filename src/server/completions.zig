@@ -302,24 +302,17 @@ fn runPrompt(
     const prompt_tokens = try state.tokenizer_strategy.encode(prompt_text, false, allocator);
     defer allocator.free(prompt_tokens);
 
-    const max_tokens = if (req.max_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
-    const temperature = req.temperature orelse server_config.temperature;
-    const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
-
-    const request_config = engine.RequestConfig{
+    const request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prompt_tokens,
-        .max_tokens = max_tokens,
-        .temperature = temperature,
-        .top_k = if (req.top_k) |k| @as(usize, k) else server_config.top_k,
-        .top_p = req.top_p orelse server_config.top_p,
-        .seed = seed,
-        .stop_strings = req.stop,
-        .stop_tokens = state.stop_tokens,
-        .streaming = streaming,
         .model_name = req.model,
-        // vision = null: raw text prompts never splice tower features, and
-        // the text prefill rejects vision-range token ids outright.
-    };
+        .max_tokens = req.max_tokens,
+        .temperature = req.temperature,
+        .top_k = req.top_k,
+        .top_p = req.top_p,
+        .seed = req.seed,
+        .stop_strings = req.stop,
+        .streaming = streaming,
+    });
 
     var turn: turn_mod.EngineTurn = undefined;
     try turn.start(allocator, io, state, request_config, null, connection);
@@ -328,23 +321,35 @@ fn runPrompt(
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
     var finish_reason: []const u8 = "stop";
-    while (true) {
-        const event = turn.waitToken() catch break;
-        if (event) |e| {
-            defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            if (e.token_text.len > 0) {
-                try all_text.appendSlice(allocator, e.token_text);
-                if (on_token) |cb| cb(on_token_ctx, e.token_text) catch |err| {
-                    turn.abort();
-                    return err;
-                };
+    const CompCtx = struct {
+        allocator: std.mem.Allocator,
+        all_text: *std.ArrayList(u8),
+        on_token: ?*const fn (ctx: *anyopaque, token_text: []const u8) anyerror!void,
+        on_token_ctx: *anyopaque,
+        finish_reason: *[]const u8,
+        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+            const txt = e.text();
+            if (txt.len > 0) {
+                try c.all_text.appendSlice(c.allocator, txt);
+                if (c.on_token) |cb| try cb(c.on_token_ctx, txt);
             }
             if (e.is_final) {
-                finish_reason = turn_mod.mapFinishReason(e.finish_reason, .openai);
-                break;
+                c.finish_reason.* = turn_mod.mapFinishReason(e.finish_reason, .openai);
+                return true;
             }
-        } else break;
-    }
+            return false;
+        }
+    };
+    var cctx = CompCtx{
+        .allocator = allocator,
+        .all_text = &all_text,
+        .on_token = on_token,
+        .on_token_ctx = on_token_ctx,
+        .finish_reason = &finish_reason,
+    };
+    turn.drainEvents(null, &cctx, CompCtx.onEvent) catch |err| {
+        if (on_token != null or err == error.OutOfMemory) return err;
+    };
 
     turn.waitDoneAndRecordMetrics();
 

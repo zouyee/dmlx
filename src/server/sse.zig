@@ -15,8 +15,32 @@ pub const SSEWriter = struct {
     connection: std.Io.net.Stream,
     io: std.Io,
     buf: [4096]u8 = undefined,
+    batch_buf: ?*std.ArrayList(u8) = null,
+    batch_alloc: std.mem.Allocator = undefined,
+
+    /// Buffer subsequent SSE events into `out` until `flushBatch()` so
+    /// speculative token bursts flush in one socket write.
+    pub fn beginBatch(self: *SSEWriter, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
+        out.clearRetainingCapacity();
+        self.batch_buf = out;
+        self.batch_alloc = allocator;
+    }
+
+    pub fn flushBatch(self: *SSEWriter) !void {
+        const out = self.batch_buf orelse return;
+        self.batch_buf = null;
+        if (out.items.len == 0) return;
+        defer out.clearRetainingCapacity();
+        try http_mod.writeAllFd(self.connection.socket.handle, out.items);
+    }
 
     fn writeSlices(self: *SSEWriter, parts: []const []const u8) !void {
+        if (self.batch_buf) |out| {
+            for (parts) |p| {
+                if (p.len > 0) try out.appendSlice(self.batch_alloc, p);
+            }
+            return;
+        }
         const fd = self.connection.socket.handle;
         var total: usize = 0;
         for (parts) |p| total += p.len;

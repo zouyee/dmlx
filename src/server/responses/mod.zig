@@ -288,28 +288,25 @@ fn handleResponsesStream(
     defer prepared.deinit(allocator);
     const prompt_tokens = prepared.tokens;
 
-    const max_tokens = if (req.max_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
-    const temperature = req.temperature orelse server_config.temperature;
-    const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
     const guided_schema = try openai_mod.guidedSchemaText(allocator, mut_req);
     defer if (guided_schema) |text| allocator.free(text);
 
-    const request_config = engine.RequestConfig{
+    const request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prompt_tokens,
-        .max_tokens = max_tokens,
-        .temperature = temperature,
-        .top_k = if (req.top_k) |k| @as(usize, k) else server_config.top_k,
-        .top_p = req.top_p orelse server_config.top_p,
-        .repetition_penalty = req.repetition_penalty orelse 1.0,
-        .seed = seed,
-        .stop_strings = req.stop,
-        .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
-        .streaming = true,
         .model_name = req.model,
+        .max_tokens = req.max_tokens,
+        .temperature = req.temperature,
+        .top_k = req.top_k,
+        .top_p = req.top_p,
+        .repetition_penalty = req.repetition_penalty,
+        .seed = req.seed,
+        .stop_strings = req.stop,
+        .ignore_eos = req.ignore_eos orelse false,
+        .streaming = true,
         .guided_json_schema = guided_schema,
         .guided_frame = openai_mod.guidedFrame(state),
         .vision = prepared.vision,
-    };
+    });
 
     try sse_mod.writeSSEHeaders(connection, io);
     status_out.* = 200; // SSE headers committed as 200; failures are in-stream events
@@ -364,54 +361,64 @@ fn handleResponsesStream(
     var think_filter = structured_output.QwenThinkFilter.init(allocator, (family == .qwen) and !thinking_off);
     defer think_filter.deinit();
 
-    while (true) {
-        const event = turn.waitToken() catch {
-            turn.abort();
-            return error.Canceled;
-        };
-        if (event) |e| {
-            defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            ka.stop();
-            var delta: []const u8 = e.token_text;
+    const RespCtx = struct {
+        ka: *turn_mod.KeepAlive,
+        structured: *?structured_output.StructuredSplitter,
+        think_filter: *structured_output.QwenThinkFilter,
+        tool_filter: *structured_output.ToolMarkerFilter,
+        msg_emitter: *ResponsesMsgEmitter,
+        effective_has_tools: bool,
+        finish_reason: *[]const u8,
+        early_stopped: *bool,
+
+        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+            c.ka.stop();
+            var delta: []const u8 = e.text();
             var think_consume: usize = 0;
             var early_stop = false;
-            if (structured) |*sp| {
+            if (c.structured.*) |*sp| {
                 const c0 = sp.content().len;
-                try sp.feed(e.token_text);
-                early_stop = effective_has_tools and !e.is_final and sp.shouldStop();
+                try sp.feed(delta);
+                early_stop = c.effective_has_tools and !e.is_final and sp.shouldStop();
                 if (e.is_final or early_stop) try sp.finish();
                 delta = sp.content()[c0..];
-            } else if (think_filter.isActive()) {
-                const step = try think_filter.feed(delta);
+            } else if (c.think_filter.isActive()) {
+                const step = try c.think_filter.feed(delta);
                 think_consume = step.consume_len;
                 delta = step.content;
             }
-            defer think_filter.consume(think_consume);
+            defer c.think_filter.consume(think_consume);
             if (delta.len > 0) {
-                if (effective_has_tools and structured == null) {
-                    tool_filter.feed(delta, &msg_emitter, ResponsesMsgEmitter.emitText) catch |err| {
-                        turn.abort();
-                        return err;
-                    };
+                if (c.effective_has_tools and c.structured.* == null) {
+                    try c.tool_filter.feed(delta, c.msg_emitter, ResponsesMsgEmitter.emitText);
                 } else {
-                    msg_emitter.emitText(delta) catch |err| {
-                        turn.abort();
-                        return err;
-                    };
+                    try c.msg_emitter.emitText(delta);
                 }
             }
             if (early_stop) {
-                early_stopped = true;
-                turn.abort();
-                finish_reason = "stop";
-                break;
+                c.early_stopped.* = true;
+                c.finish_reason.* = "stop";
+                return true;
             }
             if (e.is_final) {
-                finish_reason = turn_mod.mapFinishReason(e.finish_reason, .openai);
-                break;
+                c.finish_reason.* = turn_mod.mapFinishReason(e.finish_reason, .openai);
+                return true;
             }
-        } else break;
-    }
+            return false;
+        }
+    };
+    var rctx = RespCtx{
+        .ka = &ka,
+        .structured = &structured,
+        .think_filter = &think_filter,
+        .tool_filter = &tool_filter,
+        .msg_emitter = &msg_emitter,
+        .effective_has_tools = effective_has_tools,
+        .finish_reason = &finish_reason,
+        .early_stopped = &early_stopped,
+    };
+    try turn.drainEvents(&sse, &rctx, RespCtx.onEvent);
+    if (early_stopped) turn.abort();
 
     ka.stop();
     turn.waitDoneAndRecordMetrics();

@@ -11,27 +11,17 @@ const root = @import("../root.zig");
 const memory = @import("../memory.zig");
 const cli_flags = @import("../cli_flags.zig");
 
-pub const ModelArchInfo = struct {
-    model_type: []const u8,
-    arch_name: []const u8,
-    default_eos: u32,
-};
-
-const model_arch_table = [_]ModelArchInfo{
-    .{ .model_type = "qwen3_5", .arch_name = "Qwen3_5ForConditionalGeneration", .default_eos = 248046 },
-    .{ .model_type = "qwen4_moe", .arch_name = "Qwen4MoeForConditionalGeneration", .default_eos = 248046 },
-    .{ .model_type = "qwen3_omni_moe", .arch_name = "Qwen3OmniMoeForConditionalGeneration", .default_eos = 151645 },
-    .{ .model_type = "muse_glimmer", .arch_name = "MuseGlimmerForConditionalGeneration", .default_eos = 200008 },
-    .{ .model_type = "gemma4", .arch_name = "Gemma4ForConditionalGeneration", .default_eos = 106 },
-    .{ .model_type = "inkling2_loop", .arch_name = "Inkling2LoopForConditionalGeneration", .default_eos = 200006 },
-    .{ .model_type = "deepseek_v4", .arch_name = "DeepseekV4ForCausalLM", .default_eos = 1 },
-};
-
-pub fn modelArchForType(model_type: []const u8) ?ModelArchInfo {
-    for (model_arch_table) |entry| {
-        if (std.mem.eql(u8, model_type, entry.model_type)) return entry;
-    }
-    return null;
+fn defaultEosForArch(arch_name: []const u8) u32 {
+    if (std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration") or
+        std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration")) return 248046;
+    if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) return 151645;
+    if (std.mem.eql(u8, arch_name, "MuseGlimmerForConditionalGeneration") or
+        std.mem.eql(u8, arch_name, "MuseGlimmerForCausalLM")) return 200008;
+    if (std.mem.eql(u8, arch_name, "Gemma4ForConditionalGeneration") or
+        std.mem.eql(u8, arch_name, "Gemma4ForCausalLM")) return 106;
+    if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration")) return 200006;
+    if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) return 1;
+    return 2;
 }
 
 pub const ChatCommand = struct {
@@ -184,8 +174,7 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
     }
 
     const arch_name = root.server.utils.detectArchitecture(config_content);
-    const fallback_eos: u32 = if (modelArchForType(detectModelType(config_content))) |info| info.default_eos else 2;
-    try runVTableChat(allocator, io, cmd, config_content, arch_name, fallback_eos);
+    try runVTableChat(allocator, io, cmd, config_content, arch_name, defaultEosForArch(arch_name));
 }
 
 fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, max_kv_size: memory.MaxKvSize, io: std.Io) void {
@@ -202,42 +191,6 @@ fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, max_kv_s
     if (lc.configureSpeculative) |cfg_spec| {
         _ = cfg_spec(vtable.ptr, 7, effective_max_seq, io);
     }
-}
-
-pub fn detectModelType(config_json: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, config_json, "\"Qwen3OmniMoeForConditionalGeneration\"") != null or
-        std.mem.indexOf(u8, config_json, "\"qwen3_omni_moe\"") != null)
-    {
-        return "qwen3_omni_moe";
-    }
-    if (std.mem.indexOf(u8, config_json, "\"MuseGlimmerForConditionalGeneration\"") != null or
-        std.mem.indexOf(u8, config_json, "\"MuseGlimmerForCausalLM\"") != null or
-        std.mem.indexOf(u8, config_json, "\"muse_glimmer\"") != null)
-    {
-        return "muse_glimmer";
-    }
-    if (std.mem.indexOf(u8, config_json, "\"Gemma4ForConditionalGeneration\"") != null or
-        std.mem.indexOf(u8, config_json, "\"Gemma4ForCausalLM\"") != null or
-        std.mem.indexOf(u8, config_json, "\"gemma4\"") != null or
-        std.mem.indexOf(u8, config_json, "\"gemma4_text\"") != null)
-    {
-        return "gemma4";
-    }
-    if (std.mem.indexOf(u8, config_json, "\"DeepseekV4ForCausalLM\"") != null or
-        std.mem.indexOf(u8, config_json, "\"deepseek_v4\"") != null)
-    {
-        return "deepseek_v4";
-    }
-    const model_type_key = "\"model_type\":";
-    if (std.mem.indexOf(u8, config_json, model_type_key)) |idx| {
-        const start = idx + model_type_key.len;
-        const rest = std.mem.trimStart(u8, config_json[start..], " \n");
-        if (rest.len > 0 and rest[0] == '"') {
-            const end = std.mem.indexOf(u8, rest[1..], "\"") orelse return "llama";
-            return rest[1 .. 1 + end];
-        }
-    }
-    return "llama";
 }
 
 fn runVTableChat(
@@ -303,14 +256,40 @@ fn runVTableChat(
         next_tok = root.sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
     }
 
-    while (generated.items.len < cmd.max_tokens) {
+    var spec_out: [root.generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+    outer: while (generated.items.len < cmd.max_tokens) {
         if (root.generation.isStopToken(next_tok, effective_stops)) break;
         try generated.append(allocator, next_tok);
         if (generated.items.len >= cmd.max_tokens) break;
-        const one = [_]u32{next_tok};
-        next_tok = try nd.forward(vtable.ptr, &one, logits_buf);
-        if (!greedy) {
-            next_tok = root.sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
+        if (greedy and nd.stepSpeculative != null) {
+            const n_emit = try nd.stepSpeculative.?(vtable.ptr, next_tok, &spec_out);
+            if (n_emit == 0) break;
+            for (spec_out[0 .. n_emit - 1]) |tok| {
+                if (root.generation.isStopToken(tok, effective_stops)) break :outer;
+                try generated.append(allocator, tok);
+                if (generated.items.len >= cmd.max_tokens) break :outer;
+            }
+            next_tok = spec_out[n_emit - 1];
+        } else if (!greedy and nd.stepSpeculativeSampled != null) {
+            const n_emit = try nd.stepSpeculativeSampled.?(vtable.ptr, next_tok, .{
+                .temperature = temp,
+                .top_k = cmd.top_k,
+                .top_p = cmd.top_p,
+                .rand = prng.random(),
+            }, &spec_out);
+            if (n_emit == 0) break;
+            for (spec_out[0 .. n_emit - 1]) |tok| {
+                if (root.generation.isStopToken(tok, effective_stops)) break :outer;
+                try generated.append(allocator, tok);
+                if (generated.items.len >= cmd.max_tokens) break :outer;
+            }
+            next_tok = spec_out[n_emit - 1];
+        } else {
+            const one = [_]u32{next_tok};
+            next_tok = try nd.forward(vtable.ptr, &one, logits_buf);
+            if (!greedy) {
+                next_tok = root.sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
+            }
         }
     }
     const elapsed_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0)) / 1e6;

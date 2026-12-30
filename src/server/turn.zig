@@ -11,11 +11,55 @@
 const std = @import("std");
 const engine = @import("../engine/root.zig");
 const generation_mod = @import("../generation.zig");
+const config_mod = @import("config.zig");
 const state_mod = @import("state.zig");
 const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
+const grammar_mod = @import("../grammar/mod.zig");
 
+const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
+
+pub const RequestBuildOpts = struct {
+    prompt_tokens: []const u32,
+    model_name: []const u8,
+    max_tokens: ?u32 = null,
+    temperature: ?f32 = null,
+    top_k: ?u32 = null,
+    top_p: ?f32 = null,
+    repetition_penalty: ?f32 = null,
+    seed: ?u64 = null,
+    stop_strings: ?[]const []const u8 = null,
+    ignore_eos: bool = false,
+    streaming: bool = false,
+    guided_json_schema: ?[]const u8 = null,
+    guided_frame: grammar_mod.Frame = .plain,
+    vision: ?generation_mod.VisionData = null,
+};
+
+pub fn buildRequestConfig(state: *const ServerState, server_config: ServerConfig, opts: RequestBuildOpts) engine.RequestConfig {
+    const max_tokens: usize = if (opts.max_tokens) |mt|
+        @min(mt, @as(u32, @intCast(server_config.max_tokens)))
+    else
+        server_config.max_tokens;
+    const seed = opts.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
+    return .{
+        .prompt_tokens = opts.prompt_tokens,
+        .max_tokens = max_tokens,
+        .temperature = opts.temperature orelse server_config.temperature,
+        .top_k = if (opts.top_k) |k| @as(usize, k) else server_config.top_k,
+        .top_p = opts.top_p orelse server_config.top_p,
+        .repetition_penalty = opts.repetition_penalty orelse 1.0,
+        .seed = seed,
+        .stop_strings = opts.stop_strings,
+        .stop_tokens = if (opts.ignore_eos) &.{} else state.stop_tokens,
+        .streaming = opts.streaming,
+        .model_name = opts.model_name,
+        .guided_json_schema = opts.guided_json_schema,
+        .guided_frame = opts.guided_frame,
+        .vision = opts.vision,
+    };
+}
 
 pub const FinishStyle = enum { openai, anthropic };
 
@@ -83,12 +127,56 @@ pub const EngineTurn = struct {
         self.submitted = true;
     }
 
-    pub fn waitToken(self: *EngineTurn) !?engine.TokenEvent {
-        return self.req_state.completion.waitForToken(self.io);
-    }
-
     pub fn waitTokenBatch(self: *EngineTurn, out_buf: []engine.TokenEvent) !usize {
         return self.req_state.completion.waitForTokenBatch(self.io, out_buf);
+    }
+
+    /// Drain token events in speculative bursts, coalescing SSE writes per burst
+    /// when `sse_opt` is provided. `onEvent` returns `true` to stop draining.
+    /// Automatically frees unread events and aborts the turn on any error.
+    pub fn drainEvents(
+        self: *EngineTurn,
+        sse_opt: ?*sse_mod.SSEWriter,
+        ctx: anytype,
+        comptime onEvent: fn (@TypeOf(ctx), *const engine.TokenEvent) anyerror!bool,
+    ) !void {
+        var batch_buf = std.ArrayList(u8).empty;
+        defer batch_buf.deinit(self.allocator);
+        var ev_batch: [16]engine.TokenEvent = undefined;
+        while (true) {
+            const n_ev = self.waitTokenBatch(&ev_batch) catch |err| {
+                self.abort();
+                return err;
+            };
+            if (n_ev == 0) return;
+            var consumed: usize = 0;
+            defer for (ev_batch[consumed..n_ev]) |*rem| rem.deinit(self.allocator);
+            if (sse_opt) |sse| {
+                if (n_ev > 1) sse.beginBatch(&batch_buf, self.allocator);
+            }
+            defer if (sse_opt) |sse| {
+                sse.batch_buf = null;
+            };
+            var stop_now = false;
+            for (ev_batch[0..n_ev]) |*e| {
+                consumed += 1;
+                defer e.deinit(self.allocator);
+                if (onEvent(ctx, e) catch |err| {
+                    self.abort();
+                    return err;
+                }) {
+                    stop_now = true;
+                    break;
+                }
+            }
+            if (sse_opt) |sse| {
+                sse.flushBatch() catch |err| {
+                    self.abort();
+                    return err;
+                };
+            }
+            if (stop_now) return;
+        }
     }
 
     /// Cancel an in-flight turn and drain queued token events so the engine
@@ -165,7 +253,7 @@ pub fn abortStream(io: std.Io, req_state: *engine.RequestState, allocator: std.m
     req_state.requestCancel();
     req_state.waitEngineDone(io);
     while (req_state.completion.tryGetToken(io)) |e| {
-        if (e.token_text.len > 0) allocator.free(e.token_text);
+        e.deinit(allocator);
     }
 }
 
