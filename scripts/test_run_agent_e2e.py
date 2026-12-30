@@ -108,6 +108,100 @@ class TestRunAgentE2E(unittest.TestCase):
         self.assertFalse(ok_req)
         self.assertTrue(any("codex: skipped" in e for e in errs_req))
 
+    def test_count_unsupported_tool_calls_scans_jsonl_transcripts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bugfix.codex.jsonl").write_text(
+                '{"type":"item.completed","item":{"type":"error","message":"unsupported call: exec"}}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.count_unsupported_tool_calls(root), 1)
+
+    def test_scan_server_log_errors_and_gate_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "server.log"
+            log_path.write_text(
+                "info: ready\n"
+                "[metal-watchdog] qwen4_sample_lm_head_batch failed (kIOGPUCommandBufferCallbackErrorInvalidResource)\n"
+                "error: EngineLoop: native decode failed: error.Qwen4NativeVerifyFailed\n"
+                "HTTP/1.1 503 Service Unavailable\n"
+                "[ane_shim] proc async evaluate failed (id=0): timeout\n",
+                encoding="utf-8",
+            )
+            hits = gate.scan_server_log_errors(log_path)
+            self.assertEqual(hits.get("InvalidResource"), 1)
+            self.assertEqual(hits.get("metal-watchdog"), 1)
+            self.assertEqual(hits.get("NativeVerifyFailed"), 1)
+            self.assertEqual(hits.get("HTTP 503"), 1)
+            self.assertEqual(hits.get("ane_shim failed"), 1)
+
+            outcomes = [gate.HarnessOutcome("pi", "PASS", passed=4, total=4)]
+            ok, errs = gate.evaluate_gate(
+                outcomes,
+                {},
+                speculative_enabled=False,
+                min_accept_rate=0.25,
+                server_log_errors=hits,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("InvalidResource" in e for e in errs))
+
+    def test_parse_dmlx_serve_pids(self) -> None:
+        ps_out = (
+            "  123 /usr/bin/python3 scripts/run_agent_e2e.py\n"
+            "  456 ./zig-out/bin/dmlx serve --model ~/models/Qwen4-35B-A3B-4bit --port 8080\n"
+            "  789 /usr/local/bin/dmlx doctor\n"
+            "  999 dmlx serve --model inkling\n"
+        )
+        self.assertEqual(gate.parse_dmlx_serve_pids(ps_out), [456, 999])
+        self.assertEqual(gate.parse_dmlx_serve_pids(ps_out, exclude_pid=456), [999])
+
+    def test_evaluate_gate_long_ctx_pass_and_failure_checks(self) -> None:
+        outcomes = [gate.HarnessOutcome("pi", "PASS", passed=1, total=1)]
+        good_lc = gate.LongCtxOutcome(
+            cold_wall_s=95.0,
+            cold_input_tokens=31403,
+            cold_in_progress=18,
+            cold_max_sse_gap_s=5.01,
+            cold_status="completed",
+            cold_pk_ok=True,
+            cold_sk_ok=True,
+            warm_wall_s=1.41,
+            warm_cached_tokens=31403,
+            warm_status="completed",
+            warm_pk_ok=True,
+            warm_sk_ok=True,
+            l2_hits_delta=1.0,
+            cancel_recovery_s=5.65,
+            cancel_followup_status="completed",
+            cancel_logged=True,
+        )
+        ok, errs = gate.evaluate_gate(outcomes, {}, speculative_enabled=False, min_accept_rate=0.25, long_ctx=good_lc)
+        self.assertTrue(ok)
+        self.assertEqual(errs, [])
+
+        bad_lc = gate.LongCtxOutcome(
+            cold_wall_s=45.0,
+            cold_in_progress=0,
+            cold_max_sse_gap_s=45.0,
+            cold_status="completed",
+            cold_pk_ok=True,
+            cold_sk_ok=False,
+            warm_wall_s=40.0,
+            warm_cached_tokens=0,
+            warm_status="completed",
+            warm_pk_ok=True,
+            warm_sk_ok=True,
+            cancel_recovery_s=35.0,
+            cancel_followup_status="completed",
+        )
+        ok2, errs2 = gate.evaluate_gate(outcomes, {}, speculative_enabled=False, min_accept_rate=0.25, long_ctx=bad_lc)
+        self.assertFalse(ok2)
+        self.assertTrue(any("long-ctx cold failed" in e for e in errs2))
+        self.assertTrue(any("keep-alive regression" in e for e in errs2))
+        self.assertTrue(any("0 cached_tokens" in e for e in errs2))
+        self.assertTrue(any("cancel recovery failed" in e for e in errs2))
+
 
 if __name__ == "__main__":
     unittest.main()

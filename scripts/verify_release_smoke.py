@@ -97,8 +97,11 @@ def run_single_model(bin_path: str, key: str, spec: dict, port: int, max_tokens:
 
     cmd = [bin_path, "serve", "--model", str(model_path), "--port", str(port), *spec["extra_args"]]
     t_start = time.monotonic()
+    l2_dir = tempfile.TemporaryDirectory(prefix=f"dmlx-smoke-{key}-l2-")
+    env = os.environ.copy()
+    env["DMLX_PREFIX_L2_DIR"] = l2_dir.name
     log_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
-    proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, env=env)
     base_url = f"http://127.0.0.1:{port}"
     try:
         wait_ready(base_url, proc=proc, timeout_s=150.0)
@@ -109,6 +112,7 @@ def run_single_model(bin_path: str, key: str, spec: dict, port: int, max_tokens:
                 "messages": [{"role": "user", "content": "Explain what a hash table is in one short sentence."}],
                 "max_tokens": max_tokens,
                 "temperature": 0.0,
+                "chat_template_kwargs": {"enable_thinking": False},
             }
         ).encode("utf-8")
         req = urllib.request.Request(
@@ -155,6 +159,7 @@ def run_single_model(bin_path: str, key: str, spec: dict, port: int, max_tokens:
             proc.kill()
             proc.wait()
         log_file.close()
+        l2_dir.cleanup()
 
 
 def main() -> int:

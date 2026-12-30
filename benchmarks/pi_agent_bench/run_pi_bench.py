@@ -21,15 +21,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -484,43 +487,81 @@ class TaskResult:
     tool_breakdown: dict[str, int] = field(default_factory=dict)
 
 
-class RssSampler:
-    """Background thread sampling peak RSS (in GB) of a target server PID."""
+def _darwin_phys_footprint_bytes(pid: int) -> int:
+    """Read macOS `ri_phys_footprint` (includes Metal/IOSurface wired RAM) via proc_pid_rusage."""
+    if sys.platform != "darwin" or pid <= 0:
+        return 0
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        buf = ctypes.create_string_buffer(256)
+        # RUSAGE_INFO_V2 == 2; offsetof(struct rusage_info_v2, ri_phys_footprint) == 72 on arm64/x86_64.
+        if lib.proc_pid_rusage(ctypes.c_int(pid), ctypes.c_int(2), ctypes.byref(buf)) == 0:
+            return int(struct.unpack_from("<Q", buf.raw, 72)[0])
+    except Exception:
+        pass
+    return 0
 
-    def __init__(self, pid: int | None, interval_s: float = 0.25) -> None:
+
+def _metrics_phys_footprint_bytes(metrics_url: str) -> int:
+    try:
+        with urllib.request.urlopen(metrics_url, timeout=1.5) as resp:
+            for raw in resp.read().decode("utf-8", errors="replace").splitlines():
+                if raw.startswith("dmlx_process_phys_footprint_bytes "):
+                    return int(float(raw.split()[1]))
+    except Exception:
+        pass
+    return 0
+
+
+def sample_pid_memory_bytes(pid: int | None, metrics_url: str | None = None) -> int:
+    if pid:
+        fp = _darwin_phys_footprint_bytes(pid)
+        if fp > 0:
+            return fp
+        try:
+            out = subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(pid)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if out:
+                return int(out) * 1024
+        except Exception:
+            pass
+    if metrics_url:
+        return _metrics_phys_footprint_bytes(metrics_url)
+    return 0
+
+
+class RssSampler:
+    """Background thread sampling peak physical footprint (in GB) of a target server."""
+
+    def __init__(self, pid: int | None, interval_s: float = 0.25, metrics_url: str | None = None) -> None:
         self.pid = pid
+        self.metrics_url = metrics_url
         self.interval_s = interval_s
-        self.peak_kb = 0
+        self.peak_bytes = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        if not self.pid:
+        if not self.pid and not self.metrics_url:
             return
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            try:
-                out = subprocess.check_output(
-                    ["ps", "-o", "rss=", "-p", str(self.pid)],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                ).strip()
-                if out:
-                    kb = int(out)
-                    if kb > self.peak_kb:
-                        self.peak_kb = kb
-            except Exception:
-                pass
+            val = sample_pid_memory_bytes(self.pid, self.metrics_url)
+            if val > self.peak_bytes:
+                self.peak_bytes = val
             self._stop.wait(self.interval_s)
 
     def stop(self) -> float:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
-        return round(self.peak_kb / (1024 * 1024), 2)
+        return round(self.peak_bytes / (1024 ** 3), 2)
 
 
 def detect_hardware() -> dict[str, str]:
@@ -625,7 +666,9 @@ def run_single_task(
     model_id: str,
     thinking: str,
     raw_dir: Path,
+    task_timeout_override: int = 0,
 ) -> TaskResult:
+    timeout_s = task_timeout_override if task_timeout_override > 0 else task.timeout_s
     workdir = Path(tempfile.mkdtemp(prefix=f"{harness}-bench-{task.id}-"))
     try:
         for rel_path, content in task.files.items():
@@ -694,7 +737,7 @@ def run_single_task(
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                timeout=task.timeout_s,
+                timeout=timeout_s,
             )
             pi_rc = proc.returncode
             stdout_text = proc.stdout
@@ -705,7 +748,7 @@ def run_single_task(
             raw_err = exc.stderr or b""
             stdout_text = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else raw_out
             stderr_text = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else raw_err
-            error = f"timeout after {task.timeout_s}s"
+            error = f"timeout after {timeout_s}s"
         wall_s = time.perf_counter() - t0
 
         (raw_dir / f"{task.id}.{harness}.jsonl").write_text(stdout_text, encoding="utf-8")
@@ -802,6 +845,7 @@ def main() -> int:
     ap.add_argument("--thinking", default="off", choices=["off", "minimal", "low", "medium", "high"])
     ap.add_argument("--server-pid", type=int, default=None, help="Optional server PID for Peak RSS sampling")
     ap.add_argument("--tasks", nargs="*", help="Subset of task IDs to run (default: all 4)")
+    ap.add_argument("--task-timeout", type=int, default=0, help="Per-task timeout in seconds (0 uses task default 180s)")
     ap.add_argument("--out-dir", default=None, help="Output directory for report.json and raw logs")
     ap.add_argument("--compare", nargs="+", type=Path, help="Render Markdown comparison table from report.json files")
     args = ap.parse_args()
@@ -848,13 +892,21 @@ def main() -> int:
         }
         (agent_dir / "models.json").write_text(json.dumps(models_cfg, indent=2), encoding="utf-8")
 
-        sampler = RssSampler(args.server_pid)
+        metrics_url = f"{args.base_url.rstrip('/')}/metrics" if args.base_url else None
+        sampler = RssSampler(args.server_pid, metrics_url=metrics_url)
         sampler.start()
         results: list[TaskResult] = []
         for task in selected:
             print(f"==> [{args.harness}] Running [{task.id}] {task.title} ...", flush=True)
             res = run_single_task(
-                task, args.harness, agent_dir, args.base_url, args.model, args.thinking, out_dir
+                task,
+                args.harness,
+                agent_dir,
+                args.base_url,
+                args.model,
+                args.thinking,
+                out_dir,
+                task_timeout_override=args.task_timeout,
             )
             status = "PASS" if res.passed else "FAIL"
             print(
