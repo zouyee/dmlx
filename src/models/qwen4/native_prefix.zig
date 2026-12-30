@@ -47,6 +47,7 @@ pub const NativePrefixSnap = struct {
     qsa_pending_len: [16]usize = .{0} ** 16,
     qsa_n_complete: [16]i32 = .{0} ** 16,
     qsa_block_k: [16][]u8 = .{&.{}} ** 16,
+    has_qsa: bool = true,
     df2_ring: ?Qwen4NativeDFlash2.RingSnapshot = null,
     ds2_state: ?*ds2_mod.DSpine2SlotState = null,
     first_token_id: u32 = 0,
@@ -404,7 +405,8 @@ pub const NativePrefixStore = struct {
     /// Finds the longest cached snapshot matching `prompt`.
     /// Supports exact-match reuse for both greedy (`!need_logits`, returning cached
     /// `first_token_id`) and sampled (`need_logits`, recomputing only `lm_head` from
-    /// cached `last_hidden_bf16`).
+    /// cached `last_hidden_bf16`). When `require_qsa` is true (slot 0), snapshots
+    /// captured from non-0 dense slots (which do not maintain QSA `block_k`) are skipped.
     pub fn findBestMatch(
         self: *NativePrefixStore,
         prompt: []const u32,
@@ -412,10 +414,12 @@ pub const NativePrefixStore = struct {
         want_ds2: bool,
         allow_exact: bool,
         need_logits: bool,
+        require_qsa: bool,
     ) ?*const NativePrefixSnap {
-        const Ctx = struct { want_df2: bool, want_ds2: bool, need_logits: bool };
+        const Ctx = struct { want_df2: bool, want_ds2: bool, need_logits: bool, require_qsa: bool };
         const pred = struct {
             fn ok(ctx: Ctx, slot: *const NativePrefixSnap, is_exact: bool) bool {
+                if (ctx.require_qsa and !slot.has_qsa) return false;
                 if (ctx.want_df2 and slot.df2_ring == null) return false;
                 if (ctx.want_ds2 and slot.ds2_state == null) return false;
                 if (is_exact) {
@@ -427,7 +431,7 @@ pub const NativePrefixStore = struct {
         const idx = self.cache.findBestMatchFiltered(
             prompt,
             allow_exact,
-            Ctx{ .want_df2 = want_df2, .want_ds2 = want_ds2, .need_logits = need_logits },
+            Ctx{ .want_df2 = want_df2, .want_ds2 = want_ds2, .need_logits = need_logits, .require_qsa = require_qsa },
             pred,
         ) orelse return null;
         self.cache.touch(idx);
@@ -447,36 +451,72 @@ pub const NativePrefixStore = struct {
         first_token_id: ?u32,
         last_hidden_bf16: ?[*]const u16,
     ) !void {
+        return self.saveSlot(
+            0,
+            tokens,
+            states,
+            eng,
+            qsa_pending,
+            qsa_pending_len,
+            qsa_n_complete,
+            df2,
+            ds2,
+            first_token_id,
+            last_hidden_bf16,
+        );
+    }
+
+    pub fn saveSlot(
+        self: *NativePrefixStore,
+        slot: usize,
+        tokens: []const u32,
+        states: *const Qwen4NativeStates,
+        eng: *qwen4_nv.Qwen4NativeEngine,
+        qsa_pending: ?*const [16][QSA_COMPRESS][QSA_DIM]f32,
+        qsa_pending_len: ?*const [16]usize,
+        qsa_n_complete: ?*const [16]i32,
+        df2: ?*Qwen4NativeDFlash2,
+        ds2: ?*Qwen4NativeDSpine2,
+        first_token_id: ?u32,
+        last_hidden_bf16: ?[*]const u16,
+    ) !void {
         if (self.isDisabled()) return;
         if (tokens.len < 8 or tokens.len > MAX_SNAP_TOKENS) return;
         if (states.full.len == 0) return;
         const offset = states.full[0].offset;
         if (offset != @as(i32, @intCast(tokens.len))) return;
 
-        var qsa_pend_sync = qsa_pending.*;
-        for (0..states.full.len) |fi| {
-            qwen4_nv.qwen4_native_qsa_save_pending_host(eng, fi, &qsa_pend_sync[fi]);
+        const save_has_qsa = (slot == 0 and qsa_pending != null and qsa_pending_len != null and qsa_n_complete != null);
+        var qsa_pend_sync: [16][QSA_COMPRESS][QSA_DIM]f32 = std.mem.zeroes([16][QSA_COMPRESS][QSA_DIM]f32);
+        if (save_has_qsa) {
+            qsa_pend_sync = qsa_pending.?.*;
+            for (0..states.full.len) |fi| {
+                qwen4_nv.qwen4_native_qsa_save_pending_host(eng, fi, &qsa_pend_sync[fi]);
+            }
+            if (qwen4_nv.qwen4_native_paged_kv_active(eng)) {
+                try self.savePagedToL2(
+                    tokens,
+                    states,
+                    eng,
+                    &qsa_pend_sync,
+                    qsa_pending_len.?,
+                    qsa_n_complete.?,
+                    df2,
+                    ds2,
+                    first_token_id,
+                    last_hidden_bf16,
+                );
+                return;
+            }
         }
-
-        if (qwen4_nv.qwen4_native_paged_kv_active(eng)) {
-            try self.savePagedToL2(
-                tokens,
-                states,
-                eng,
-                &qsa_pend_sync,
-                qsa_pending_len,
-                qsa_n_complete,
-                df2,
-                ds2,
-                first_token_id,
-                last_hidden_bf16,
-            );
-            return;
-        }
+        if (self.cache.isDisabled()) return;
 
         if (self.cache.findExact(tokens)) |idx| {
             const existing = &self.cache.slots[idx].?;
-            if ((df2 == null or existing.df2_ring != null) and (ds2 == null or existing.ds2_state != null)) {
+            if ((!save_has_qsa or existing.has_qsa) and
+                (df2 == null or existing.df2_ring != null) and
+                (ds2 == null or existing.ds2_state != null))
+            {
                 if (first_token_id) |ft| {
                     existing.first_token_id = ft;
                     existing.has_first_token = true;
@@ -505,9 +545,12 @@ pub const NativePrefixStore = struct {
         }
         snap.ple_history = states.ple.history;
         snap.full_offset = offset;
-        snap.qsa_pending = qsa_pend_sync;
-        snap.qsa_pending_len = qsa_pending_len.*;
-        snap.qsa_n_complete = qsa_n_complete.*;
+        snap.has_qsa = save_has_qsa;
+        if (save_has_qsa) {
+            snap.qsa_pending = qsa_pend_sync;
+            snap.qsa_pending_len = qsa_pending_len.?.*;
+            snap.qsa_n_complete = qsa_n_complete.?.*;
+        }
 
         snap.conv_slab = try states.conv_slab.copyToHost(self.allocator);
         snap.ssm_slab = try states.ssm_slab.copyToHostInt8(self.allocator, 128);
@@ -541,9 +584,9 @@ pub const NativePrefixStore = struct {
                 head_used_bytes,
             );
 
-            if (qsa_n_complete[fi] > 0) {
+            if (save_has_qsa and qsa_n_complete.?[fi] > 0) {
                 if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {
-                    const nb: usize = @as(usize, @intCast(qsa_n_complete[fi])) * QSA_DIM * 2;
+                    const nb: usize = @as(usize, @intCast(qsa_n_complete.?[fi])) * QSA_DIM * 2;
                     snap.qsa_block_k[fi] = try self.allocator.alloc(u8, nb);
                     @memcpy(snap.qsa_block_k[fi], @as([*]const u8, @ptrCast(blk_raw))[0..nb]);
                 }
@@ -551,11 +594,12 @@ pub const NativePrefixStore = struct {
         }
 
         if (df2) |d| {
-            snap.df2_ring = try d.captureRing(self.allocator, 0);
+            snap.df2_ring = try d.captureRing(self.allocator, slot);
         }
         if (ds2) |d| {
             const copy = try self.allocator.create(ds2_mod.DSpine2SlotState);
-            copy.* = d.slot0;
+            errdefer self.allocator.destroy(copy);
+            copy.* = (try d.slotState(slot)).*;
             snap.ds2_state = copy;
         }
 
@@ -638,3 +682,40 @@ pub const NativePrefixStore = struct {
         }
     }
 };
+
+test "NativePrefixStore findBestMatch filters non-QSA snapshots for slot 0" {
+    const allocator = std.testing.allocator;
+    var store = NativePrefixStore{
+        .allocator = allocator,
+        .cache = prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS).initWithBudget(64 * 1024 * 1024),
+        .l2 = .{},
+    };
+    defer store.deinit();
+
+    var snap_slot0 = NativePrefixSnap{
+        .tokens = try allocator.dupe(u32, &[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 }),
+        .has_qsa = true,
+        .first_token_id = 42,
+        .has_first_token = true,
+    };
+    try std.testing.expect(store.cache.put(allocator, snap_slot0));
+    snap_slot0 = .{};
+
+    var snap_slot1 = NativePrefixSnap{
+        .tokens = try allocator.dupe(u32, &[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }),
+        .has_qsa = false,
+        .first_token_id = 99,
+        .has_first_token = true,
+    };
+    try std.testing.expect(store.cache.put(allocator, snap_slot1));
+    snap_slot1 = .{};
+
+    const query = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    const hit_slot0 = store.findBestMatch(&query, false, false, true, false, true).?;
+    try std.testing.expectEqual(@as(usize, 8), hit_slot0.tokens.len);
+    try std.testing.expect(hit_slot0.has_qsa);
+
+    const hit_slot1 = store.findBestMatch(&query, false, false, true, false, false).?;
+    try std.testing.expectEqual(@as(usize, 10), hit_slot1.tokens.len);
+    try std.testing.expect(!hit_slot1.has_qsa);
+}

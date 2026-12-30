@@ -26,6 +26,7 @@ const l2_codec = @import("prefix_l2_codec.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const memory_mod = @import("../../memory.zig");
+const metrics_mod = @import("../../server/metrics.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -144,6 +145,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         tokens: []u32,
         kv_snap: Traits.KvSnapshot,
         df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
+        kv_fmt_tag: u8 = 0,
         first_token_id: u32 = 0,
         has_first_token: bool = false,
         last_logits_bf16: []u16 = &.{},
@@ -768,6 +770,30 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.prefix_l2.recordSaved(key_hash, tokens.len, want_ft, want_logits, 16);
         }
 
+        fn isPagedKvDisabledEnv() bool {
+            return !runtime_config.pagedKvEnabled();
+        }
+
+        /// Format tag matching `KvLayer.format` on `slot` so L1 snapshots are only
+        /// restored onto slots with an identical global-layer KV format (on paged-KV
+        /// models, slot 0 dense slabs use BF16 while slot 1 uses `full_attn_kv_bits`).
+        fn slotKvFormatTag(self: *const Self, slot: usize) u8 {
+            if (slot == 0 and Ops.has_paged_kv and self.full_attn_kv_bits == 8 and !isPagedKvDisabledEnv()) {
+                return 16;
+            }
+            return self.full_attn_kv_bits;
+        }
+
+        fn findExactSlotForFormat(self: *const Self, tokens: []const u32, fmt_tag: u8) ?usize {
+            for (&self.prefix_slots.slots, 0..) |*slot_opt, idx| {
+                const pslot = &(slot_opt.* orelse continue);
+                if (pslot.kv_fmt_tag == fmt_tag and pslot.tokens.len == tokens.len and std.mem.eql(u32, pslot.tokens, tokens)) {
+                    return idx;
+                }
+            }
+            return null;
+        }
+
         fn savePrefixSnapshotBf16(
             self: *Self,
             slot: usize,
@@ -782,13 +808,14 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
                 return;
             }
+            const cur_fmt = self.slotKvFormatTag(slot);
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null);
             const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
             const want_l2 = (slot == 0 and self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
             if (!fits_l1 and !want_l2) return;
             const vocab = self.cfg.text.vocab_size;
             if (fits_l1) {
-                if (self.prefix_slots.findExact(tokens)) |idx| {
+                if (self.findExactSlotForFormat(tokens, cur_fmt)) |idx| {
                     const existing = &self.prefix_slots.slots[idx].?;
                     if (self.df2 == null or existing.df2_ring != null) {
                         if (first_token_id) |ft| {
@@ -854,6 +881,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .tokens = toks_copy,
                 .kv_snap = kv_snap,
                 .df2_ring = df2_ring_opt,
+                .kv_fmt_tag = cur_fmt,
                 .first_token_id = first_token_id orelse 0,
                 .has_first_token = (first_token_id != null),
             };
@@ -1019,9 +1047,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             exact_first_tok: *?u32,
         ) usize {
             if (tokens.len < 32) return 0;
-            const Ctx = struct { want_df2: bool, need_logits: bool, vocab: usize };
+            const Ctx = struct { want_df2: bool, need_logits: bool, vocab: usize, want_fmt: u8 };
             const pred = struct {
                 fn ok(ctx: Ctx, pslot: *const PrefixSlot, is_exact: bool) bool {
+                    if (pslot.kv_fmt_tag != ctx.want_fmt) return false;
                     if (ctx.want_df2 and pslot.df2_ring == null) return false;
                     if (is_exact) {
                         if (!pslot.has_first_token) return false;
@@ -1034,7 +1063,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const hit_idx_opt = self.prefix_slots.findBestMatchFiltered(
                 tokens,
                 true,
-                Ctx{ .want_df2 = self.df2 != null, .need_logits = out_logits_f32 != null, .vocab = vocab },
+                Ctx{
+                    .want_df2 = self.df2 != null,
+                    .need_logits = out_logits_f32 != null,
+                    .vocab = vocab,
+                    .want_fmt = self.slotKvFormatTag(slot),
+                },
                 pred,
             );
             const l1_len: usize = if (hit_idx_opt) |idx| self.prefix_slots.slots[idx].?.tokens.len else 0;
@@ -1164,6 +1198,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
             }
             pos_ptr.* = @intCast(matched);
+            metrics_mod.global.recordPrefixL2Hit();
             std.log.info("[{s}] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                 Traits.log_tag,
                 matched,
@@ -1258,7 +1293,22 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 s1.recordPrompt(tokens, ft);
                 return ft;
             }
-            const next_tok = try self.runPrefillChunks(1, tokens, offset, 0, &self.slot1_pos, null);
+            const sys_checkpoint = prefix_table.planSystemCheckpoint(
+                tokens,
+                offset,
+                !self.prefix_slots.isDisabled(),
+                Traits.chat_boundary,
+                if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
+                false,
+                0,
+            ).sys_checkpoint;
+            const next_tok = try self.runPrefillChunks(1, tokens, offset, sys_checkpoint, &self.slot1_pos, null);
+            const keep_sys_only = (sys_checkpoint > 0 and
+                tokens.len - sys_checkpoint <= 64 and
+                self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
+            if (!keep_sys_only) {
+                self.savePrefixSnapshot(1, tokens, next_tok, null);
+            }
             s1.recordPrompt(tokens, next_tok);
             return next_tok;
         }

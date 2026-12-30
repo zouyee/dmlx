@@ -28,6 +28,7 @@ const spec_common = @import("../common/speculative_common.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const draft_tree = @import("../common/draft_tree.zig");
 const generation = @import("../../generation.zig");
+const metrics_mod = @import("../../server/metrics.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_mod = @import("native_prefix.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
@@ -809,7 +810,7 @@ pub const Qwen4NativeRunner = struct {
             self.pending_reset = false;
             is_new_prompt = true;
             self.last_cached_tokens[0] = 0;
-            const l1_snap = self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits);
+            const l1_snap = self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits, true);
             const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
             const l2_hit = self.prefix_store.tryRestoreFromL2(
                 tokens,
@@ -832,6 +833,7 @@ pub const Qwen4NativeRunner = struct {
                 self.active_tokens.clearRetainingCapacity();
                 try self.active_tokens.appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
                 run_tokens = tokens[hit.matched_tokens..];
+                metrics_mod.global.recordPrefixL2Hit();
                 std.log.info("[qwen4_native] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                     hit.matched_tokens,
                     tokens.len,
@@ -1331,7 +1333,7 @@ pub const Qwen4NativeRunner = struct {
         es.spec.reset();
         self.last_cached_tokens[slot] = 0;
         var run_tokens = tokens;
-        if (self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, false)) |snap| {
+        if (self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, false, false)) |snap| {
             try prefix_mod.NativePrefixStore.restore(
                 snap,
                 &es.states,
@@ -1363,21 +1365,73 @@ pub const Qwen4NativeRunner = struct {
         try es.states.ensureAllTailCaps(@intCast(run_tokens.len));
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
 
+        const matched_offset = tokens.len - run_tokens.len;
+        const cp_plan = prefix_table.planSystemCheckpoint(
+            tokens,
+            matched_offset,
+            !self.prefix_store.isDisabled(),
+            .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
+            if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
+            false,
+            std.math.maxInt(u32),
+        );
+        const sys_checkpoint = cp_plan.sys_checkpoint;
+        const sys_rel_cp = cp_plan.sys_rel_cp;
+
         var pos_off: usize = 0;
         var last_gpu_argmax: i32 = -1;
         while (pos_off < run_tokens.len) {
             try self.prefill_cancel.check();
             const max_chunk: usize = @min(moe_chunk, MAX_CHUNK_DENSE);
-            const chunk_len = @min(max_chunk, run_tokens.len - pos_off);
+            const stop_at = if (sys_rel_cp > 0 and pos_off < sys_rel_cp) sys_rel_cp else run_tokens.len;
+            const chunk_len = @min(max_chunk, stop_at - pos_off);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
-            const res = try self.runPrefillChunkOnSlot(slot, &es.states, chunk, pos_off, run_tokens.len, is_last, false, false);
+            const is_sys_cp = (sys_rel_cp > 0 and pos_off + chunk_len == sys_rel_cp);
+            const sys_ds2 = (sys_rel_cp > 0 and pos_off < sys_rel_cp and pos_off + chunk_len + 3 > sys_rel_cp);
+            const res = try self.runPrefillChunkOnSlot(slot, &es.states, chunk, pos_off, run_tokens.len, is_last, false, sys_ds2);
+            if (is_sys_cp) {
+                if (self.df2) |d| d.sync();
+                self.prefix_store.saveSlot(
+                    slot,
+                    tokens[0..sys_checkpoint],
+                    &es.states,
+                    self.eng,
+                    null,
+                    null,
+                    null,
+                    self.df2,
+                    self.ds2,
+                    null,
+                    null,
+                ) catch |err| {
+                    std.log.warn("[qwen4_native] slot {d} system-boundary prefix save failed: {}", .{ slot, err });
+                };
+            }
             if (is_last) last_gpu_argmax = res.gpu_argmax;
             pos_off += chunk_len;
         }
 
         if (last_gpu_argmax < 0) return error.MissingLogits;
         const out_id: u32 = @intCast(last_gpu_argmax);
+        if (tokens.len >= 32 and !self.prefix_store.isDisabled()) {
+            if (self.df2) |d| d.sync();
+            self.prefix_store.saveSlot(
+                slot,
+                tokens,
+                &es.states,
+                self.eng,
+                null,
+                null,
+                null,
+                self.df2,
+                self.ds2,
+                out_id,
+                null,
+            ) catch |err| {
+                std.log.warn("[qwen4_native] slot {d} prefix save failed: {}", .{ slot, err });
+            };
+        }
         es.spec.recordPrompt(tokens, out_id);
         return out_id;
     }
@@ -1414,7 +1468,45 @@ pub const Qwen4NativeRunner = struct {
                 self.qsa_pending_len = .{0} ** 16;
                 self.qsa_n_complete = .{0} ** 16;
             }
-            if (self.prefix_store.findBestMatch(full_prompt, self.df2 != null, self.ds2 != null, true, false)) |snap| {
+            const l1_snap = self.prefix_store.findBestMatch(full_prompt, self.df2 != null, self.ds2 != null, true, false, slot == 0);
+            const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
+            const l2_hit = if (slot == 0)
+                self.prefix_store.tryRestoreFromL2(
+                    full_prompt,
+                    &self.states,
+                    self.eng,
+                    &self.qsa_pending,
+                    &self.qsa_pending_len,
+                    &self.qsa_n_complete,
+                    self.df2,
+                    self.ds2,
+                    true,
+                    false,
+                    l1_len,
+                ) catch |err| blk_l2e: {
+                    std.log.warn("[qwen4_native] L2 prefix restore (chunked) failed: {}", .{err});
+                    break :blk_l2e null;
+                }
+            else
+                null;
+            if (l2_hit) |hit| {
+                cur_off = hit.matched_tokens;
+                self.last_cached_tokens[0] = cur_off;
+                try self.active_tokens.appendSlice(self.allocator, full_prompt[0..cur_off]);
+                metrics_mod.global.recordPrefixL2Hit();
+                std.log.info("[qwen4_native] L2 NVMe prefix cache hit (chunked): reused {d}/{d} tokens (delta={d})", .{
+                    cur_off,
+                    full_prompt.len,
+                    full_prompt.len - cur_off,
+                });
+                if (cur_off >= full_prompt.len) {
+                    const out_id = hit.first_token_id;
+                    sp.recordPrompt(full_prompt, out_id);
+                    out_consumed.* = full_prompt.len;
+                    out_first_token.* = out_id;
+                    return true;
+                }
+            } else if (l1_snap) |snap| {
                 try prefix_mod.NativePrefixStore.restore(
                     snap,
                     st,
@@ -1431,6 +1523,12 @@ pub const Qwen4NativeRunner = struct {
                 if (slot == 0) {
                     try self.active_tokens.appendSlice(self.allocator, snap.tokens);
                 }
+                std.log.info("[qwen4_native] slot {d} prefix cache hit (chunked): reused {d}/{d} tokens (delta={d})", .{
+                    slot,
+                    cur_off,
+                    full_prompt.len,
+                    full_prompt.len - cur_off,
+                });
                 if (cur_off >= full_prompt.len) {
                     const out_id = snap.first_token_id;
                     sp.recordPrompt(full_prompt, out_id);
@@ -1454,20 +1552,72 @@ pub const Qwen4NativeRunner = struct {
             slot == 0 and qwen4_nv.qwen4_native_paged_kv_active(self.eng),
         );
         const chunk_cap = @min(@max(max_chunk_tokens, 1), @min(@min(moe_chunk, pkv_max), MAX_CHUNK_DENSE));
-        const chunk_len = @min(chunk_cap, full_prompt.len - cur_off);
+        const sys_cp = if (!self.prefix_store.isDisabled())
+            prefix_table.planSystemCheckpoint(
+                full_prompt,
+                0,
+                true,
+                .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
+                if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
+                false,
+                std.math.maxInt(u32),
+            ).sys_checkpoint
+        else
+            0;
+        const stop_at = if (sys_cp > cur_off) sys_cp else full_prompt.len;
+        const chunk_len = @min(chunk_cap, stop_at - cur_off);
         const chunk = full_prompt[cur_off .. cur_off + chunk_len];
         const is_last = (cur_off + chunk_len == full_prompt.len);
+        const is_sys_cp = (sys_cp > cur_off and cur_off + chunk_len == sys_cp);
+        const sys_ds2 = (sys_cp > cur_off and cur_off + chunk_len + 3 > sys_cp);
 
         try self.ensureTailCapsSynced(st, @intCast(chunk_len));
-        const res = try self.runPrefillChunkOnSlot(slot, st, chunk, cur_off, full_prompt.len, is_last, false, false);
+        const res = try self.runPrefillChunkOnSlot(slot, st, chunk, cur_off, full_prompt.len, is_last, false, sys_ds2);
         if (slot == 0) {
             try self.active_tokens.appendSlice(self.allocator, chunk);
+        }
+
+        if (is_sys_cp) {
+            if (self.df2) |d| d.sync();
+            self.prefix_store.saveSlot(
+                slot,
+                full_prompt[0..sys_cp],
+                st,
+                self.eng,
+                if (slot == 0) &self.qsa_pending else null,
+                if (slot == 0) &self.qsa_pending_len else null,
+                if (slot == 0) &self.qsa_n_complete else null,
+                self.df2,
+                self.ds2,
+                null,
+                null,
+            ) catch |err| {
+                std.log.warn("[qwen4_native] slot {d} chunked system-boundary prefix save failed: {}", .{ slot, err });
+            };
         }
 
         out_consumed.* = cur_off + chunk_len;
         if (!is_last) return false;
         if (res.gpu_argmax < 0) return error.MissingLogits;
         const out_id: u32 = @intCast(res.gpu_argmax);
+        if (full_prompt.len >= 32 and !self.prefix_store.isDisabled()) {
+            if (self.df2) |d| d.sync();
+            self.prefix_store.saveSlot(
+                slot,
+                full_prompt,
+                st,
+                self.eng,
+                if (slot == 0) &self.qsa_pending else null,
+                if (slot == 0) &self.qsa_pending_len else null,
+                if (slot == 0) &self.qsa_n_complete else null,
+                self.df2,
+                self.ds2,
+                out_id,
+                null,
+            ) catch |err| {
+                std.log.warn("[qwen4_native] slot {d} chunked prefix save failed: {}", .{ slot, err });
+            };
+        }
         sp.recordPrompt(full_prompt, out_id);
         out_first_token.* = out_id;
         return true;
@@ -1502,8 +1652,8 @@ pub const Qwen4NativeRunner = struct {
         self.flushPendingPrefixSave();
         // Preserve prefix cache hits (exact prompt or system-turn checkpoint) instead of
         // resetting and re-prefilling all tokens from scratch in the batched path.
-        for (prompts) |p| {
-            if (self.prefix_store.findBestMatch(p, self.df2 != null, self.ds2 != null, true, false) != null) {
+        for (prompts, 0..) |p, idx| {
+            if (self.prefix_store.findBestMatch(p, self.df2 != null, self.ds2 != null, true, false, slots[idx] == 0) != null) {
                 for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
                 return;
             }

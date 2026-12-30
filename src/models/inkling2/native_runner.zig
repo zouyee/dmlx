@@ -1057,12 +1057,24 @@ pub const Inkling2NativeRunner = struct {
     }
 
     fn savePrefixSnapshotInner(self: *Inkling2NativeRunner, tokens: []const u32, first_token_id: ?u32, last_logits_bf16: ?[]const u16) !void {
+        return self.savePrefixSnapshotSlot(0, tokens, first_token_id, last_logits_bf16);
+    }
+
+    fn savePrefixSnapshotSlot(
+        self: *Inkling2NativeRunner,
+        slot: usize,
+        tokens: []const u32,
+        first_token_id: ?u32,
+        last_logits_bf16: ?[]const u16,
+    ) !void {
         if (self.prefix_slots.isDisabled()) return;
         if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
-        if (self.visits[0].cache_offset != @as(i32, @intCast(tokens.len))) return;
+        const visits = try self.slotVisits(slot);
+        const conv_slab = try self.slotConvSlab(slot);
+        if (visits[0].cache_offset != @as(i32, @intCast(tokens.len))) return;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        var est_bytes: usize = tokens.len * @sizeOf(u32) + self.conv_slab.total_bytes + (if (last_logits_bf16 != null) vocab * @sizeOf(u16) else 0);
-        for (&self.visits) |*v| {
+        var est_bytes: usize = tokens.len * @sizeOf(u32) + conv_slab.total_bytes + (if (last_logits_bf16 != null) vocab * @sizeOf(u16) else 0);
+        for (visits) |*v| {
             const rows: usize = if (v.window > 0)
                 @intCast(@min(v.cache_offset, v.window))
             else
@@ -1095,9 +1107,9 @@ pub const Inkling2NativeRunner = struct {
         errdefer entry.deinit(self.allocator);
 
         entry.tokens = try self.allocator.dupe(u32, tokens);
-        entry.conv_slab = try self.conv_slab.copyToHost(self.allocator);
+        entry.conv_slab = try conv_slab.copyToHost(self.allocator);
         for (0..MAX_VISITS) |vi| {
-            const v = &self.visits[vi];
+            const v = &visits[vi];
             const dst = &entry.visits[vi];
             const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
             const cap_u: usize = @intCast(@max(v.cache_cap, 0));
@@ -1152,7 +1164,7 @@ pub const Inkling2NativeRunner = struct {
             if (lp.len >= vocab) entry.last_logits_bf16 = try self.allocator.dupe(u16, lp[0..vocab]);
         }
         if (self.df2) |df2| {
-            entry.df2_ring = try df2.captureRing(self.allocator, 0);
+            entry.df2_ring = try df2.captureRing(self.allocator, slot);
         }
         _ = self.prefix_slots.put(self.allocator, entry);
     }
@@ -1773,6 +1785,9 @@ pub const Inkling2NativeRunner = struct {
         const lptr = last_logits orelse return error.MissingLogits;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
+        self.savePrefixSnapshotSlot(slot, tokens, best_id, null) catch |err| {
+            std.log.warn("[inkling2_native] slot {d} prefix snapshot save failed: {}", .{ slot, err });
+        };
         es.spec.recordPrompt(tokens, best_id);
         return best_id;
     }
@@ -1840,6 +1855,9 @@ pub const Inkling2NativeRunner = struct {
         const lptr = last_logits orelse return error.MissingLogits;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
+        self.savePrefixSnapshotSlot(slot, full_prompt, best_id, null) catch |err| {
+            std.log.warn("[inkling2_native] slot {d} chunked prefix snapshot save failed: {}", .{ slot, err });
+        };
         sp.recordPrompt(full_prompt, best_id);
         out_first_token.* = best_id;
         return true;

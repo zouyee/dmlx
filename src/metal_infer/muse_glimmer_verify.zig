@@ -21,6 +21,7 @@ const prefill_attn_mod = @import("metal_prefill_attn.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
 const ane_split_mod = @import("ane_split.zig");
 const shaders = @import("shaders.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 const mtl = shim.c_api;
 const outer = @This();
@@ -85,6 +86,7 @@ pub const c_api = struct {
         final_norm_f32: MuseTensorView,
         lm_head: MuseLinearView,
         layers: [*]const MuseLayerDesc,
+        model_weight_bytes: u64 = 0,
     };
 
     pub const OpaqueHandle = opaque {};
@@ -249,6 +251,7 @@ const MuseEngineImpl = struct {
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
     num_global: u16 = 0,
+    model_weight_bytes: usize = 0,
     b_paged_q_rot: ?*anyopaque = null,
 
     num_layers: i32 = 0,
@@ -722,6 +725,7 @@ fn ensureMuseGlobalSlot0Allocated(eng: *MuseEngineImpl, min_cap: i32) i32 {
 fn ensureMusePagedStore(eng: *MuseEngineImpl) bool {
     if (eng.paged_kv != null) return true;
     const dev = eng.dev orelse return false;
+    const weight_est: usize = if (eng.model_weight_bytes > 0) eng.model_weight_bytes else 18 * 1024 * 1024 * 1024;
     if (!paged_kv_mod.ensurePagedKvStore(&eng.paged_kv, &eng.paged_psos, dev, .{
         .n_layers = eng.num_global,
         .n_kv_heads = @intCast(eng.num_kv_heads),
@@ -729,7 +733,7 @@ fn ensureMusePagedStore(eng: *MuseEngineImpl) bool {
         .layout = .gqa_kv,
         .index_kind = .hadamard_dc_box,
         .max_seq = @intCast(@max(eng.max_kv_capacity, 4096)),
-    }, 18 * 1024 * 1024 * 1024, eng.residency_set, "muse_paged_kv")) return false;
+    }, weight_est, eng.residency_set, "muse_paged_kv")) return false;
     if (eng.b_paged_q_rot == null) {
         const bytes = @as(usize, @intCast(eng.max_ane_half_tokens)) *
             @as(usize, @intCast(eng.num_heads)) * @as(usize, @intCast(eng.head_dim)) * @sizeOf(u16);
@@ -2049,6 +2053,7 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.kv_capacity = desc.kv_capacity;
     eng.kv_capacity_slot = .{ desc.kv_capacity, 0 };
     eng.active_slot = 0;
+    eng.model_weight_bytes = @intCast(desc.model_weight_bytes);
     const req_max: i32 = if (desc.max_kv_capacity > 0) desc.max_kv_capacity else 1048576;
     eng.max_kv_capacity = @max(req_max, desc.kv_capacity);
     eng.full_attn_kv_bits = desc.full_attn_kv_bits;
@@ -2086,10 +2091,7 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         if (desc.layers[i].is_sliding == 0) n_global_count += 1;
     }
     eng.num_global = n_global_count;
-    const paged_disabled_env = if (std.c.getenv("DMLX_KV_PAGED")) |raw| blk_pe: {
-        const s = std.mem.span(raw);
-        break :blk_pe s.len > 0 and (s[0] == '0' or s[0] == 'f' or s[0] == 'F');
-    } else false;
+    const paged_disabled_env = !runtime_config.pagedKvEnabled();
     eng.paged_kv_enabled = (!paged_disabled_env and eng.full_attn_kv_bits == 8 and eng.num_global > 0 and
         (desc.head_dim == 128 or desc.head_dim == 256 or desc.head_dim == 512));
 

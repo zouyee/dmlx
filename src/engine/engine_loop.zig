@@ -108,6 +108,7 @@ pub const EngineLoop = struct {
     cached_footprint_ns: u64 = 0,
     cached_footprint_bytes: usize = 0,
     base_footprint_bytes: usize = 0,
+    last_slot_prefix_hash: [generation_mod.MAX_NATIVE_SPEC_BATCH]u64 = .{0} ** generation_mod.MAX_NATIVE_SPEC_BATCH,
 
     const guided_schema_cap = 8;
 
@@ -685,11 +686,57 @@ pub const EngineLoop = struct {
     }
 
     fn chunkPrefillTokenLimit() usize {
-        if (std.c.getenv("DMLX_CHUNK_PREFILL_TOKENS")) |raw| {
-            const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 256;
-            return if (v == 0) 0 else @max(@as(usize, 64), @min(v, 1024));
+        return runtime_config.chunkPrefillTokenLimit();
+    }
+
+    /// 64-bit FNV-1a fingerprint of the leading prompt prefix (up to 256 tokens)
+    /// used to route multi-turn concurrent agents back to their own KV/prefix slot.
+    fn promptPrefixFingerprint(tokens: []const u32) u64 {
+        const n = @min(tokens.len, 256);
+        var h: u64 = 14695981039346656037;
+        for (tokens[0..n]) |tok| {
+            h ^= @as(u64, tok);
+            h *%= 1099511628211;
         }
-        return 256;
+        return if (h == 0) 1 else h;
+    }
+
+    /// Select an empty batch slot for an incoming prompt:
+    ///   1. When `prefer_non_zero` is set (chunked interleaved sampled prefill),
+    ///      pick an empty non-zero slot first (matching affinity if possible).
+    ///   2. Otherwise, pick an empty slot whose previous prefix fingerprint matches
+    ///      `prompt_hash` so concurrent agents keep hitting their own slot's cache.
+    ///   3. Long prompts (>4096 tokens) prefer slot 0 (which owns PagedKvStore/L2).
+    ///   4. Fallback to the lowest-index empty slot.
+    fn selectBatchSlot(
+        empty_mask: []const bool,
+        slot_hashes: []const u64,
+        prompt_hash: u64,
+        prompt_len: usize,
+        prefer_non_zero: bool,
+    ) ?usize {
+        if (empty_mask.len == 0) return null;
+        if (prefer_non_zero) {
+            if (prompt_hash != 0) {
+                for (1..empty_mask.len) |s| {
+                    if (empty_mask[s] and slot_hashes[s] == prompt_hash) return s;
+                }
+            }
+            for (1..empty_mask.len) |s| {
+                if (empty_mask[s]) return s;
+            }
+            return if (empty_mask[0]) 0 else null;
+        }
+        if (prompt_hash != 0) {
+            for (0..empty_mask.len) |s| {
+                if (empty_mask[s] and slot_hashes[s] == prompt_hash) return s;
+            }
+        }
+        if (prompt_len > 4096 and empty_mask[0]) return 0;
+        for (0..empty_mask.len) |s| {
+            if (empty_mask[s]) return s;
+        }
+        return null;
     }
 
     fn runNativeBatchSession(
@@ -707,6 +754,7 @@ pub const EngineLoop = struct {
         const max_slots: usize = @min(spec_limit.max_slots, MAX_SPEC_BATCH);
         const allow_sampled = (batch.stepBatchSpeculativeSampled != null);
         const chunk_limit: usize = if (batch.prefillSlotChunk != null) chunkPrefillTokenLimit() else 0;
+        defer metrics_mod.global.setActiveBatchSlots(0);
 
         const SessionState = struct {
             loop: *EngineLoop,
@@ -866,7 +914,19 @@ pub const EngineLoop = struct {
             var admit_reqs: [MAX_SPEC_BATCH]*RequestState = undefined;
             var admit_prompts: [MAX_SPEC_BATCH][]const u32 = undefined;
             var admit_owned: [MAX_SPEC_BATCH]bool = undefined;
-            admit_slots[0] = 0;
+            var init_empty: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH;
+            for (0..max_slots) |s| init_empty[s] = true;
+            const init_hash = promptPrefixFingerprint(initial_req.prompt_tokens);
+            const init_slot = selectBatchSlot(
+                init_empty[0..max_slots],
+                self.last_slot_prefix_hash[0..max_slots],
+                init_hash,
+                initial_req.prompt_tokens.len,
+                false,
+            ) orelse 0;
+            init_empty[init_slot] = false;
+            self.last_slot_prefix_hash[init_slot] = init_hash;
+            admit_slots[0] = init_slot;
             admit_reqs[0] = initial_req;
             admit_prompts[0] = initial_req.prompt_tokens;
             admit_owned[0] = false;
@@ -876,7 +936,17 @@ pub const EngineLoop = struct {
                 while (n_admit < max_slots) {
                     const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
                     reserved_bytes +|= runtime_config.estimateConcurrentSlotBytes(cand.prompt_tokens.len);
-                    admit_slots[n_admit] = n_admit;
+                    const chash = promptPrefixFingerprint(cand.prompt_tokens);
+                    const cslot = selectBatchSlot(
+                        init_empty[0..max_slots],
+                        self.last_slot_prefix_hash[0..max_slots],
+                        chash,
+                        cand.prompt_tokens.len,
+                        false,
+                    ) orelse break;
+                    init_empty[cslot] = false;
+                    self.last_slot_prefix_hash[cslot] = chash;
+                    admit_slots[n_admit] = cslot;
                     admit_reqs[n_admit] = cand;
                     admit_prompts[n_admit] = cand.prompt_tokens;
                     admit_owned[n_admit] = true;
@@ -927,30 +997,38 @@ pub const EngineLoop = struct {
                     }
                 }
             }
+            var empty_mask: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH;
+            var empty_count: usize = 0;
             for (0..max_slots) |s| {
-                if (st.phase[s] != .empty) continue;
+                if (st.phase[s] == .empty) {
+                    empty_mask[s] = true;
+                    empty_count += 1;
+                }
+            }
+            while (empty_count > 0) {
                 const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
                 reserved_bytes +|= runtime_config.estimateConcurrentSlotBytes(cand.prompt_tokens.len);
                 // When active decode slots exist, interleave arriving long prompts in bounded chunks
                 // instead of stalling in-flight ITL behind a multi-second blocking prefill.
-                var target_slot = s;
-                if (has_decoding and chunk_limit > 0 and cand.prompt_tokens.len > chunk_limit) {
-                    if (target_slot == 0 and cand.temperature > 0.0) {
-                        for (1..max_slots) |alt| {
-                            if (st.phase[alt] == .empty) {
-                                target_slot = alt;
-                                break;
-                            }
-                        }
-                    }
-                    if (target_slot != 0 or cand.temperature <= 0.0) {
-                        st.reqs[target_slot] = cand;
-                        st.owned[target_slot] = true;
-                        st.phase[target_slot] = .prefilling;
-                        st.prefill_off[target_slot] = 0;
-                        st.prngs[target_slot] = std.Random.DefaultPrng.init(cand.seed);
-                        continue;
-                    }
+                const chash = promptPrefixFingerprint(cand.prompt_tokens);
+                const want_chunk = has_decoding and chunk_limit > 0 and cand.prompt_tokens.len > chunk_limit;
+                const target_slot = selectBatchSlot(
+                    empty_mask[0..max_slots],
+                    self.last_slot_prefix_hash[0..max_slots],
+                    chash,
+                    cand.prompt_tokens.len,
+                    want_chunk and cand.temperature > 0.0,
+                ) orelse break;
+                empty_mask[target_slot] = false;
+                empty_count -= 1;
+                self.last_slot_prefix_hash[target_slot] = chash;
+                if (want_chunk and (target_slot != 0 or cand.temperature <= 0.0)) {
+                    st.reqs[target_slot] = cand;
+                    st.owned[target_slot] = true;
+                    st.phase[target_slot] = .prefilling;
+                    st.prefill_off[target_slot] = 0;
+                    st.prngs[target_slot] = std.Random.DefaultPrng.init(cand.seed);
+                    continue;
                 }
                 admit_slots[n_admit] = target_slot;
                 admit_reqs[n_admit] = cand;
@@ -1027,10 +1105,10 @@ pub const EngineLoop = struct {
             var sample_params: [MAX_SPEC_BATCH]generation_mod.NativeSampleParams = undefined;
             var any_sampled = false;
             var n_act: usize = 0;
-            var any_prefilling = false;
+            var n_prefilling: usize = 0;
             for (0..max_slots) |s| {
                 if (st.phase[s] == .prefilling) {
-                    any_prefilling = true;
+                    n_prefilling += 1;
                     continue;
                 }
                 if (st.phase[s] == .decoding) {
@@ -1047,8 +1125,9 @@ pub const EngineLoop = struct {
                     n_act += 1;
                 }
             }
+            metrics_mod.global.setActiveBatchSlots(@intCast(n_act + n_prefilling));
             if (n_act == 0) {
-                if (any_prefilling) continue;
+                if (n_prefilling > 0) continue;
                 return;
             }
 
@@ -1529,4 +1608,28 @@ test "EngineLoop admission reserve prevents burst over-admission past wired_cap"
     // the first slot's unmaterialized `est_slot` reserve must be deferred.
     try std.testing.expect(loop.canAdmitConcurrentSlotWithReserve(4096, 0));
     try std.testing.expect(!loop.canAdmitConcurrentSlotWithReserve(4096, est_slot));
+}
+
+test "EngineLoop.selectBatchSlot preserves prefix affinity across concurrent agents" {
+    const h_codex = EngineLoop.promptPrefixFingerprint(&.{ 1, 2, 3, 4, 5 });
+    const h_pi = EngineLoop.promptPrefixFingerprint(&.{ 9, 8, 7, 6, 5 });
+    try std.testing.expect(h_codex != 0 and h_pi != 0 and h_codex != h_pi);
+
+    // Cold single-user: always picks slot 0 so slot 1 is never eagerly allocated.
+    const all_empty = [_]bool{ true, true };
+    const zero_hashes = [_]u64{ 0, 0 };
+    try std.testing.expectEqual(@as(?usize, 0), EngineLoop.selectBatchSlot(&all_empty, &zero_hashes, h_pi, 2000, false));
+
+    // After concurrent overlap placed codex on slot 0 and pi on slot 1,
+    // pi arriving while both slots are empty returns to slot 1 and leaves slot 0 for codex.
+    const active_hashes = [_]u64{ h_codex, h_pi };
+    try std.testing.expectEqual(@as(?usize, 1), EngineLoop.selectBatchSlot(&all_empty, &active_hashes, h_pi, 2400, false));
+    try std.testing.expectEqual(@as(?usize, 0), EngineLoop.selectBatchSlot(&all_empty, &active_hashes, h_codex, 10000, false));
+
+    // New long prompt (>4096) with no affinity prefers slot 0 (PagedKvStore / L2).
+    const h_new = EngineLoop.promptPrefixFingerprint(&.{ 42, 43, 44 });
+    try std.testing.expectEqual(@as(?usize, 0), EngineLoop.selectBatchSlot(&all_empty, &active_hashes, h_new, 8192, false));
+
+    // Chunked sampled prefill prefers non-zero slot when available.
+    try std.testing.expectEqual(@as(?usize, 1), EngineLoop.selectBatchSlot(&all_empty, &zero_hashes, h_new, 2048, true));
 }

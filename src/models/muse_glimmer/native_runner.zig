@@ -257,6 +257,7 @@ const MuseTraits = struct {
             .final_norm_f32 = .{ .ptr = final_norm.constPtr(), .nbytes = final_norm.nbytes() },
             .lm_head = (lm_head orelse embed_tokens).toCView(muse_nv.MuseLinearView),
             .layers = ldescs.ptr,
+            .model_weight_bytes = rt.allocatedBytes(),
         };
         return muse_nv.muse_glimmer_native_create(&desc) orelse return error.MuseNativeEngineCreateFailed;
     }
@@ -989,4 +990,90 @@ test "MuseGlimmer PagedKvStore Mode B verify_tree matches single-token decode" {
         pos += acc_len;
         idx += exp_acc;
     }
+}
+
+test "MuseGlimmer slot 1 saves and restores Q8 L1 prefix snapshots without colliding with BF16 slot 0" {
+    const alloc = std.testing.allocator;
+    const tf = @import("../common/toy_model_fixture.zig");
+    const dir_m = "/tmp/dmlx_test_muse_slot1_l1";
+    const st_m = "/tmp/dmlx_test_muse_slot1_l1/model.safetensors";
+    _ = std.c.mkdir(dir_m, 0o755);
+    defer {
+        _ = std.c.unlink(st_m);
+        _ = std.c.rmdir(dir_m);
+    }
+
+    const V: usize = 32;
+    const H: usize = 256;
+    const I: usize = 256;
+    const NH: usize = 4;
+    const NKV: usize = 2;
+    const HD: usize = 128;
+
+    var sb = tf.SafetensorsBuilder.init(alloc);
+    defer sb.deinit();
+    const tmp = try alloc.alloc(f32, @max(V * H, @max(NH * HD * H, I * H)));
+    defer alloc.free(tmp);
+
+    for (0..V * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.03;
+    try sb.addF32("language_model.model.embed_tokens.weight", &.{ V, H }, tmp[0 .. V * H]);
+    try sb.addF32("language_model.lm_head.weight", &.{ V, H }, tmp[0 .. V * H]);
+    @memset(tmp[0..H], 1.0);
+    try sb.addF32("language_model.model.norm.weight", &.{H}, tmp[0..H]);
+
+    for (0..3) |li| {
+        var kbuf: [128]u8 = undefined;
+        @memset(tmp[0..H], 0.0);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.input_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_attention_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.pre_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+
+        for (0..NH * HD * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i + li * 5) % 9)) - 4)) * 0.008;
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.gate_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ H, NH * HD }, tmp[0 .. H * NH * HD]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ H, I }, tmp[0 .. H * I]);
+    }
+    try sb.writeToFile(st_m);
+
+    const cfg_json =
+        \\{"text_config":{"vocab_size":32,"hidden_size":256,"intermediate_size":256,
+        \\"num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,
+        \\"head_dim":128,"max_position_embeddings":4096,"sliding_window":64,
+        \\"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention","full_attention"]}}
+    ;
+
+    const r = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r.deinit();
+    r.configureKvQuant(8, 4096);
+    r.configurePrefixCache(64, 8);
+
+    const r_ref = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_ref.deinit();
+    r_ref.configureKvQuant(8, 4096);
+    r_ref.configurePrefixCache(0, 0);
+
+    var p_full: [128]u32 = undefined;
+    for (0..p_full.len) |i| p_full[i] = @intCast((i * 7 + 3) % V);
+
+    // 1. Cold slot 1 prefill (96 tokens) populates slot-1 Q8 L1 cache.
+    _ = try r.prefillSlot(1, p_full[0..96]);
+    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[1]);
+
+    // 2. Follow-up slot 1 prefill (128 tokens) reuses all 96 cached Q8 tokens and matches cold ref.
+    const tok_cached = try r.prefillSlot(1, &p_full);
+    try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[1]);
+    const tok_ref = try r_ref.prefillSlot(1, &p_full);
+    try std.testing.expectEqual(tok_ref, tok_cached);
+
+    // 3. Slot 0 (BF16 global KV) does not collide with slot 1's Q8 entry and caches its own BF16 entry.
+    _ = try r.prefillSlot(0, p_full[0..96]);
+    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[0]);
+    _ = try r.prefillSlot(0, &p_full);
+    try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[0]);
 }
