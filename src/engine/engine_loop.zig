@@ -970,6 +970,14 @@ pub const EngineLoop = struct {
                 return;
             }
             if (self.model.embed == null) self.drainEmbedTasks();
+            // Reclaim cancelled slots before admission so disconnected requests
+            // immediately free slot 0 for incoming L2/paged-KV prompts instead
+            // of forcing them onto slot 1 for a blocking cold prefill.
+            for (0..max_slots) |s| {
+                if (st.reqs[s]) |r| {
+                    if (r.isCancelled()) st.releaseSlot(s, "Request cancelled");
+                }
+            }
             var has_decoding = false;
             for (0..max_slots) |s| {
                 if (st.phase[s] == .decoding) {
@@ -1113,6 +1121,10 @@ pub const EngineLoop = struct {
                 }
                 if (st.phase[s] == .decoding) {
                     const r = st.reqs[s].?;
+                    if (r.isCancelled()) {
+                        st.releaseSlot(s, "Request cancelled");
+                        continue;
+                    }
                     active_slots[n_act] = s;
                     anchors[n_act] = st.anchors[s];
                     if (r.temperature > 0.0) any_sampled = true;
@@ -1632,4 +1644,123 @@ test "EngineLoop.selectBatchSlot preserves prefix affinity across concurrent age
 
     // Chunked sampled prefill prefers non-zero slot when available.
     try std.testing.expectEqual(@as(?usize, 1), EngineLoop.selectBatchSlot(&all_empty, &zero_hashes, h_new, 2048, true));
+}
+
+test "EngineLoop reclaims cancelled slot 0 before admitting next queued prompt" {
+    const allocator = std.testing.allocator;
+    var io_threaded = std.Io.Threaded.init(allocator, .{});
+    defer io_threaded.deinit();
+    const io = io_threaded.io();
+
+    var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    defer tok_backend.deinit();
+    try tok_backend.loadFromJson(
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"<eos>":3},"merges":[]}}
+    );
+
+    const CancelSlotEngine = struct {
+        req0: *RequestState,
+        req1_node: *request_queue.Node,
+        queue: *RequestQueue,
+        enqueued_second: bool = false,
+        second_prefill_slot: ?usize = null,
+        second_calls: usize = 0,
+
+        fn reset(_: *anyopaque) anyerror!void {}
+        fn forward(_: *anyopaque, _: []const u32, _: ?[]f32) anyerror!u32 {
+            return 0;
+        }
+        fn deinitFn(_: *anyopaque, _: std.mem.Allocator) void {}
+        fn prefillSlot(raw: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (tokens.len > 10 and !self.enqueued_second) {
+                // First request lands on slot 0; simulate client disconnect right before
+                // a second long prompt arrives in the queue.
+                self.enqueued_second = true;
+                self.req0.requestCancel();
+                self.queue.push(self.req1_node);
+                return 0;
+            }
+            self.second_prefill_slot = slot;
+            self.second_calls += 1;
+            return 1;
+        }
+        fn stepBatchSpeculative(
+            _: *anyopaque,
+            active_slots: []const usize,
+            _: []const u32,
+            out_tokens: [][generation_mod.MAX_NATIVE_SPEC_EMIT]u32,
+            out_counts: []usize,
+        ) anyerror!void {
+            for (0..active_slots.len) |i| {
+                out_tokens[i][0] = 3; // <eos>
+                out_counts[i] = 1;
+            }
+        }
+        fn releaseSlot(_: *anyopaque, _: usize) void {}
+    };
+
+    var queue = RequestQueue.init();
+    var long_prompt_0: [16]u32 = .{0} ** 16;
+    var long_prompt_1: [10]u32 = .{1} ** 10;
+    const stop_ids = [_]u32{3};
+
+    const req0 = try RequestState.init(allocator, 1, .{
+        .prompt_tokens = &long_prompt_0,
+        .max_tokens = 8,
+        .temperature = 0.0,
+        .stop_tokens = &stop_ids,
+        .streaming = false,
+    });
+    defer req0.deinit();
+    const req1 = try RequestState.init(allocator, 2, .{
+        .prompt_tokens = &long_prompt_1,
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .stop_tokens = &stop_ids,
+        .streaming = false,
+    });
+    defer req1.deinit();
+    var node1 = request_queue.Node.init(req1);
+
+    var eng = CancelSlotEngine{
+        .req0 = req0,
+        .req1_node = &node1,
+        .queue = &queue,
+    };
+    const batch_ops = generation_mod.NativeBatchOps{
+        .max_slots = 2,
+        .prefillSlot = &CancelSlotEngine.prefillSlot,
+        .stepBatchSpeculative = &CancelSlotEngine.stepBatchSpeculative,
+        .releaseSlot = &CancelSlotEngine.releaseSlot,
+    };
+    const decode_ops = generation_mod.NativeDecodeOps{
+        .reset = &CancelSlotEngine.reset,
+        .forward = &CancelSlotEngine.forward,
+        .batch = &batch_ops,
+    };
+    const model = ModelVTable{
+        .ptr = &eng,
+        .deinit = &CancelSlotEngine.deinitFn,
+        .native_decode = &decode_ops,
+        .config = .{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 16, .vocab_size = 4, .hidden_size = 16 },
+    };
+
+    var loop = try EngineLoop.init(.{
+        .allocator = allocator,
+        .io = io,
+        .request_queue = &queue,
+        .model = model,
+        .tokenizer = tok_backend.asStrategy(),
+        .spec_max_batch = 2,
+    });
+    defer loop.deinit();
+    loop.running.store(true, .release);
+
+    var initial_released = false;
+    try loop.runNativeBatchSession(req0, &decode_ops, &batch_ops, &initial_released);
+    try std.testing.expect(initial_released);
+    try std.testing.expectEqual(@as(usize, 1), eng.second_calls);
+    // Cancelled slot 0 was reclaimed before admission, so req1 landed on slot 0 (not slot 1).
+    try std.testing.expectEqual(@as(?usize, 0), eng.second_prefill_slot);
 }
