@@ -96,39 +96,30 @@ const Qwen38Adapter = native_adapter.NativeModelAdapter(
 );
 
 fn ensureVitLocked(self: *Qwen38Adapter) !*qwen_vit_native.QwenVitNative {
-    if (self.extra.encoder) |v| return v;
-    var idx = try native_st.buildIndex(self.allocator, self.model_path);
-    defer idx.deinit();
-    var pool = native_st.FdPool.init(self.allocator);
-    defer pool.deinit();
-    const prefix: []const u8 = if (idx.get("model.visual.patch_embed.proj.weight") != null)
-        "model.visual"
-    else if (idx.get("model.vision_tower.patch_embed.proj.weight") != null)
-        "model.vision_tower"
-    else
-        "vision_tower";
-    const cv = self.runner.cfg.vision;
-    const vit = try qwen_vit_native.QwenVitNative.load(
-        self.allocator,
-        &self.runner.rt,
-        &idx,
-        &pool,
-        .{
-            .depth = cv.depth,
-            .hidden = cv.hidden,
-            .heads = cv.heads,
-            .intermediate = cv.intermediate,
-            .patch = cv.patch,
-            .temporal_patch = cv.temporal_patch,
-            .merge = cv.merge,
-            .out_hidden = cv.out_hidden,
-            .num_pos = cv.num_pos,
-            .in_ch = cv.in_ch,
-            .prefix = prefix,
-        },
-    );
-    self.extra.encoder = vit;
-    return vit;
+    return vis_mixin.ensureVisionWith(qwen_vit_native.QwenVitNative, self, struct {
+        fn load(a: *Qwen38Adapter, idx: *const native_st.TensorIndex, pool: *native_st.FdPool) !?*qwen_vit_native.QwenVitNative {
+            const prefix: []const u8 = if (idx.get("model.visual.patch_embed.proj.weight") != null)
+                "model.visual"
+            else if (idx.get("model.vision_tower.patch_embed.proj.weight") != null)
+                "model.vision_tower"
+            else
+                "vision_tower";
+            const cv = a.runner.cfg.vision;
+            return try qwen_vit_native.QwenVitNative.load(a.allocator, &a.runner.rt, idx, pool, .{
+                .depth = cv.depth,
+                .hidden = cv.hidden,
+                .heads = cv.heads,
+                .intermediate = cv.intermediate,
+                .patch = cv.patch,
+                .temporal_patch = cv.temporal_patch,
+                .merge = cv.merge,
+                .out_hidden = cv.out_hidden,
+                .num_pos = cv.num_pos,
+                .in_ch = cv.in_ch,
+                .prefix = prefix,
+            });
+        }
+    }.load);
 }
 
 fn visionInspectNative(raw: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {

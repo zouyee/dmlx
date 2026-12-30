@@ -9,8 +9,112 @@
 
 const std = @import("std");
 const df2_mod = @import("native_dflash2.zig");
+const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
+const runtime_config = @import("../../runtime_config.zig");
 
 pub const RingSnapshot = df2_mod.Qwen4NativeDFlash2.RingSnapshot;
+
+/// Shared lifecycle, model hashing, lookup validation, and dedup ring for
+/// runner-owned L2 NVMe prefix stores (Qwen4, Qwen3.8, Qwen3-Omni, CAbiRunner).
+pub const L2PrefixHandle = struct {
+    store: ?nvme_mod.L2PrefixStore = null,
+    model_tag: ?[]u8 = null,
+    fallback_tag: []const u8 = "model",
+    kv_bits: u8 = 8,
+    model_hash: u64 = 0,
+    saved: L2SavedRing = .{},
+
+    pub const LoadedMatch = struct {
+        key_hash: u64,
+        meta: nvme_mod.L2PrefixStore.LoadedMeta,
+
+        pub fn deinit(self: *LoadedMatch, allocator: std.mem.Allocator) void {
+            self.meta.deinit(allocator);
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator, model_path: []const u8, fallback_tag: []const u8, kv_bits: u8) L2PrefixHandle {
+        const tag: ?[]u8 = allocator.dupe(u8, model_path) catch null;
+        const mhash = nvme_mod.hashTokensAndModel(tag orelse fallback_tag, kv_bits, &.{});
+        const l2 = if (nvme_mod.L2PrefixStore.enabledByEnv())
+            nvme_mod.L2PrefixStore.init(allocator, null) catch null
+        else
+            null;
+        return .{
+            .store = l2,
+            .model_tag = tag,
+            .fallback_tag = fallback_tag,
+            .kv_bits = kv_bits,
+            .model_hash = mhash,
+        };
+    }
+
+    pub fn deinit(self: *L2PrefixHandle, allocator: std.mem.Allocator) void {
+        if (self.store) |*l2| {
+            l2.deinit();
+            self.store = null;
+        }
+        if (self.model_tag) |t| {
+            allocator.free(t);
+            self.model_tag = null;
+        }
+    }
+
+    pub fn disable(self: *L2PrefixHandle) void {
+        if (self.store) |*l2| {
+            l2.deinit();
+            self.store = null;
+        }
+    }
+
+    pub fn isEnabled(self: *const L2PrefixHandle) bool {
+        return self.store != null;
+    }
+
+    pub fn updateKvBits(self: *L2PrefixHandle, kv_bits: u8) void {
+        self.kv_bits = kv_bits;
+        self.model_hash = nvme_mod.hashTokensAndModel(self.model_tag orelse self.fallback_tag, kv_bits, &.{});
+    }
+
+    pub fn keyHash(self: *const L2PrefixHandle, tokens: []const u32) u64 {
+        return nvme_mod.hashTokensAndModel(self.model_tag orelse self.fallback_tag, self.kv_bits, tokens);
+    }
+
+    /// Returns `key_hash` if L2 is enabled, `tokens.len >= L2_PREFIX_MIN_TOKENS`,
+    /// and this exact `(key_hash, len, want_ft, want_extra)` has not been saved yet.
+    pub fn shouldSave(self: *const L2PrefixHandle, tokens: []const u32, want_ft: bool, want_extra: bool) ?u64 {
+        if (self.store == null or tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS) return null;
+        const kh = self.keyHash(tokens);
+        if (self.saved.contains(kh, tokens.len, want_ft, want_extra)) return null;
+        return kh;
+    }
+
+    pub fn recordSaved(self: *L2PrefixHandle, key_hash: u64, n_tokens: usize, has_ft: bool, has_extra: bool, max_entries: usize) void {
+        if (self.store) |*l2| l2.pruneOldest(max_entries);
+        self.saved.record(key_hash, n_tokens, has_ft, has_extra);
+    }
+
+    /// Find best L2 prefix longer than `min_tokens`, load its metadata, and
+    /// verify exact token-prefix equality before returning.
+    pub fn findAndLoad(
+        self: *const L2PrefixHandle,
+        allocator: std.mem.Allocator,
+        prompt: []const u32,
+        allow_exact: bool,
+        require_first_token: bool,
+        min_tokens: usize,
+    ) !?LoadedMatch {
+        const l2 = &(self.store orelse return null);
+        const m = l2.findBestMatch(self.model_hash, prompt, allow_exact, require_first_token) orelse return null;
+        if (m.matched_tokens <= min_tokens) return null;
+        var loaded = (try l2.loadMeta(m.key_hash)) orelse return null;
+        if (loaded.tokens.len != m.matched_tokens or !std.mem.eql(u32, prompt[0..loaded.tokens.len], loaded.tokens)) {
+            loaded.deinit(allocator);
+            return null;
+        }
+        return .{ .key_hash = m.key_hash, .meta = loaded };
+    }
+};
 
 pub const BlobWriter = struct {
     allocator: std.mem.Allocator,

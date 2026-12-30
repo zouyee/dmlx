@@ -316,6 +316,29 @@ pub fn samplePressureLevel(warn_pct: f64, critical_pct: f64) PressureLevel {
     return samplePressureLevelWithCredit(warn_pct, critical_pct, 0);
 }
 
+var g_pressure_cache_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_pressure_cache_ns: u64 = 0;
+var g_pressure_cache_val: PressureLevel = .ok;
+
+/// 500ms-cached pressure probe for high-frequency prefill chunk loops to avoid
+/// issuing 4-5 Mach/sysctl syscalls on every chunk.
+pub fn samplePressureLevelCached(warn_pct: f64, critical_pct: f64) PressureLevel {
+    const now_ns = awakeNowNs();
+    _ = std.c.pthread_mutex_lock(&g_pressure_cache_mu);
+    if (g_pressure_cache_ns != 0 and now_ns -| g_pressure_cache_ns < 500 * std.time.ns_per_ms) {
+        const v = g_pressure_cache_val;
+        _ = std.c.pthread_mutex_unlock(&g_pressure_cache_mu);
+        return v;
+    }
+    _ = std.c.pthread_mutex_unlock(&g_pressure_cache_mu);
+    const fresh = samplePressureLevel(warn_pct, critical_pct);
+    _ = std.c.pthread_mutex_lock(&g_pressure_cache_mu);
+    g_pressure_cache_val = fresh;
+    g_pressure_cache_ns = now_ns;
+    _ = std.c.pthread_mutex_unlock(&g_pressure_cache_mu);
+    return fresh;
+}
+
 // ------------------------------------------------------------------
 // Memory enforcement
 // ------------------------------------------------------------------

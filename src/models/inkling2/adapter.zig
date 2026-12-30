@@ -47,20 +47,11 @@ const Inkling2Adapter = native_adapter.NativeModelAdapter(
 );
 
 fn ensureVitLocked(self: *Inkling2Adapter) !*inkling2_vit_native.Inkling2VitNative {
-    if (self.extra.encoder) |v| return v;
-    var idx = try native_st.buildIndex(self.allocator, self.model_path);
-    defer idx.deinit();
-    var pool = native_st.FdPool.init(self.allocator);
-    defer pool.deinit();
-    const vit = try inkling2_vit_native.Inkling2VitNative.load(
-        self.allocator,
-        &self.runner.rt,
-        &idx,
-        &pool,
-        self.runner.cfg.vision,
-    );
-    self.extra.encoder = vit;
-    return vit;
+    return vis_mixin.ensureVisionWith(inkling2_vit_native.Inkling2VitNative, self, struct {
+        fn load(a: *Inkling2Adapter, idx: *const native_st.TensorIndex, pool: *native_st.FdPool) !?*inkling2_vit_native.Inkling2VitNative {
+            return try inkling2_vit_native.Inkling2VitNative.load(a.allocator, &a.runner.rt, idx, pool, a.runner.cfg.vision);
+        }
+    }.load);
 }
 
 fn visionInspectNative(raw: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {

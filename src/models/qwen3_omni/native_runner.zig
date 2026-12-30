@@ -236,10 +236,7 @@ pub const Qwen3OmniNativeRunner = struct {
     kv_quant_bits: u8 = 8,
     eng: *omni_nv.Qwen3OmniNativeEngine,
     prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
-    l2: ?nvme_mod.L2PrefixStore = null,
-    model_tag: ?[]u8 = null,
-    model_hash: u64 = 0,
-    l2_saved: l2_codec.L2SavedRing = .{},
+    l2: l2_codec.L2PrefixHandle = .{},
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
     pending_prefix_save: bool = false,
@@ -378,13 +375,6 @@ pub const Qwen3OmniNativeRunner = struct {
         };
         const eng = omni_nv.qwen3_omni_native_create(&desc) orelse return error.Qwen3OmniNativeEngineCreateFailed;
 
-        const tag: ?[]u8 = allocator.dupe(u8, model_path) catch null;
-        const mhash = nvme_mod.hashTokensAndModel(tag orelse "qwen3_omni", 8, &.{});
-        const l2_store = if (nvme_mod.L2PrefixStore.enabledByEnv())
-            nvme_mod.L2PrefixStore.init(allocator, null) catch null
-        else
-            null;
-
         self.* = .{
             .allocator = allocator,
             .rt = rt,
@@ -399,9 +389,7 @@ pub const Qwen3OmniNativeRunner = struct {
             .kv_quant_bits = if (kv_q8_flag != 0) 8 else 16,
             .eng = eng,
             .prefix_slots = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault(),
-            .l2 = l2_store,
-            .model_tag = tag,
-            .model_hash = mhash,
+            .l2 = l2_codec.L2PrefixHandle.init(allocator, model_path, "qwen3_omni", 8),
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
         };
         return self;
@@ -411,8 +399,7 @@ pub const Qwen3OmniNativeRunner = struct {
         self.spec.deinit();
         self.active_tokens.deinit(self.allocator);
         self.prefix_slots.deinit(self.allocator);
-        if (self.l2) |*l2| l2.deinit();
-        if (self.model_tag) |t| self.allocator.free(t);
+        self.l2.deinit(self.allocator);
         for (&self.batch_slots) |*sp| {
             if (sp.*) |st| {
                 st.deinit(&self.rt);
@@ -472,10 +459,7 @@ pub const Qwen3OmniNativeRunner = struct {
         self.prefix_slots.configure(self.allocator, max_mb, max_entries);
         if (self.prefix_slots.isDisabled()) {
             self.pending_prefix_save = false;
-            if (self.l2) |*l2| {
-                l2.deinit();
-                self.l2 = null;
-            }
+            self.l2.disable();
         }
     }
 
@@ -582,7 +566,7 @@ pub const Qwen3OmniNativeRunner = struct {
         const cp_plan = prefix_table.planSystemCheckpoint(
             tokens,
             matched_offset,
-            is_new_prompt and (!self.prefix_slots.isDisabled() or self.l2 != null),
+            is_new_prompt and (!self.prefix_slots.isDisabled() or self.l2.isEnabled()),
             .{ .start_tok = self.cfg.im_start_token_id, .end_tok = self.cfg.im_end_token_id, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
             null,
             omni_nv.qwen3_omni_native_paged_kv_active(self.eng),
@@ -1352,13 +1336,10 @@ pub const Qwen3OmniNativeRunner = struct {
     };
 
     fn savePagedToL2(self: *Qwen3OmniNativeRunner, toks: []const u32, next_tok: ?u32) !void {
-        const l2 = &(self.l2 orelse return);
-        if (toks.len < runtime_config.L2_PREFIX_MIN_TOKENS) return;
-        const pkv = omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng) orelse return;
-        const tag = self.model_tag orelse "qwen3_omni";
-        const key_hash = nvme_mod.hashTokensAndModel(tag, 8, toks);
         const want_nt = (next_tok != null);
-        if (self.l2_saved.contains(key_hash, toks.len, want_nt, false)) return;
+        const key_hash = self.l2.shouldSave(toks, want_nt, false) orelse return;
+        const l2 = &(self.l2.store orelse return);
+        const pkv = omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng) orelse return;
         omni_nv.qwen3_omni_native_sync(self.eng);
 
         var w = l2_codec.BlobWriter{ .allocator = self.allocator };
@@ -1372,9 +1353,8 @@ pub const Qwen3OmniNativeRunner = struct {
         defer if (tail_bytes.len > 0) self.allocator.free(tail_bytes);
         try w.writeLenSlice(tail_bytes);
 
-        try pkv.saveToL2Prefix(l2, key_hash, self.model_hash, toks, next_tok, w.buf.items);
-        l2.pruneOldest(L2_MAX_ENTRIES);
-        self.l2_saved.record(key_hash, toks.len, want_nt, false);
+        try pkv.saveToL2Prefix(l2, key_hash, self.l2.model_hash, toks, next_tok, w.buf.items);
+        self.l2.recordSaved(key_hash, toks.len, want_nt, false, L2_MAX_ENTRIES);
         std.log.info("[qwen3_omni_native] saved L2 NVMe prefix snapshot ({d} tokens, key={x:0>16})", .{
             toks.len,
             key_hash,
@@ -1382,30 +1362,26 @@ pub const Qwen3OmniNativeRunner = struct {
     }
 
     fn tryRestoreFromL2(self: *Qwen3OmniNativeRunner, prompt: []const u32, allow_exact: bool, min_tokens: usize) !?L2Hit {
-        const l2 = &(self.l2 orelse return null);
         if (!omni_nv.qwen3_omni_native_paged_kv_enabled(self.eng)) return null;
-        const m = l2.findBestMatch(self.model_hash, prompt, allow_exact, true) orelse return null;
-        if (m.matched_tokens <= min_tokens) return null;
+        var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, true, min_tokens)) orelse return null;
+        defer found.deinit(self.allocator);
+        const l2 = &(self.l2.store orelse return null);
+        const loaded = &found.meta;
 
-        var loaded = (try l2.loadMeta(m.key_hash)) orelse return null;
-        defer loaded.deinit(self.allocator);
-        if (loaded.tokens.len != m.matched_tokens or !std.mem.eql(u32, prompt[0..loaded.tokens.len], loaded.tokens)) {
-            return null;
-        }
         var r = l2_codec.BlobReader{ .data = loaded.extra_blob };
         const magic = r.readPod(u32) catch return null;
         const ver = r.readPod(u32) catch return null;
         if (magic != L2_EXTRA_MAGIC or ver != L2_EXTRA_VERSION) return null;
         const has_nt = (r.readPod(u8) catch return null) != 0;
         const nt = r.readPod(u32) catch return null;
-        if (m.matched_tokens == prompt.len and !has_nt) return null;
+        if (loaded.tokens.len == prompt.len and !has_nt) return null;
         const tail_bytes = r.readLenSlice() catch return null;
         if (r.pos != r.data.len) return null;
 
         omni_nv.qwen3_omni_native_sync(self.eng);
         if (omni_nv.qwen3_omni_native_engage_paged_kv(self.eng, 0, null) != 0) return null;
         const pkv = omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng) orelse return null;
-        if (!try pkv.restoreFromLoadedMeta(l2, m.key_hash, &loaded, true)) {
+        if (!try pkv.restoreFromLoadedMeta(l2, found.key_hash, loaded, true)) {
             omni_nv.qwen3_omni_native_paged_kv_reset(self.eng);
             return null;
         }

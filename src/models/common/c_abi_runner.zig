@@ -57,22 +57,6 @@ fn parseEnvUsize(name: [*:0]const u8) ?usize {
     return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch null;
 }
 
-fn buildRowSampleParams(
-    comptime RowParamsT: type,
-    p_opt: ?generation.NativeSampleParams,
-    seed: u64,
-) RowParamsT {
-    const eff = native_spec.effectiveSample(p_opt, 32);
-    return .{
-        .temperature = eff.temp,
-        .top_p = eff.top_p,
-        .top_k = eff.top_k,
-        .reject_active = 0,
-        .seed = seed,
-        .key_pos = 0,
-    };
-}
-
 fn CAbiOps(comptime Traits: type) type {
     const M = Traits.c_mod;
     const p = Traits.c_prefix ++ "_native_";
@@ -263,10 +247,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         spec: native_spec.NativeSpecPlanner,
         slot1_spec: ?native_spec.NativeSpecPlanner = null,
         prefix_slots: prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS),
-        prefix_l2: ?nvme_mod.L2PrefixStore = null,
-        prefix_l2_model_tag: ?[]u8 = null,
-        prefix_l2_model_hash: u64 = 0,
-        l2_saved: l2_codec.L2SavedRing = .{},
+        prefix_l2: l2_codec.L2PrefixHandle = .{},
         flags: RuntimeFlags,
         pending_prefix: prefix_table.DeferredPrefixSave = .{},
 
@@ -372,12 +353,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             );
             errdefer Ops.destroyEngine(eng);
 
-            const l2_tag: ?[]u8 = allocator.dupe(u8, model_path) catch null;
-            const l2_mhash = nvme_mod.hashTokensAndModel(l2_tag orelse Traits.log_tag, kv_bits, &.{});
-            const l2_store = if (nvme_mod.L2PrefixStore.enabledByEnv())
-                nvme_mod.L2PrefixStore.init(allocator, null) catch null
-            else
-                null;
             self.* = .{
                 .allocator = allocator,
                 .rt = rt,
@@ -392,9 +367,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .pos = 0,
                 .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
                 .prefix_slots = prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
-                .prefix_l2 = l2_store,
-                .prefix_l2_model_tag = l2_tag,
-                .prefix_l2_model_hash = l2_mhash,
+                .prefix_l2 = l2_codec.L2PrefixHandle.init(allocator, model_path, Traits.log_tag, kv_bits),
                 .flags = RuntimeFlags.load(),
             };
             _ = self.ensureAneFfn();
@@ -404,8 +377,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn deinit(self: *Self) void {
             self.clearPendingPrefixSave();
             self.prefix_slots.deinit(self.allocator);
-            if (self.prefix_l2) |*l2| l2.deinit();
-            if (self.prefix_l2_model_tag) |t| self.allocator.free(t);
+            self.prefix_l2.deinit(self.allocator);
             self.spec.deinit();
             if (self.slot1_spec) |*s1| s1.deinit();
             if (self.df2) |df2| df2.deinit();
@@ -463,11 +435,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (self.df2) |df2| _ = self.applyTapLayers(df2);
             self.full_attn_kv_bits = eff_bits;
             self.max_seq_len = eff_max;
-            self.prefix_l2_model_hash = nvme_mod.hashTokensAndModel(
-                self.prefix_l2_model_tag orelse Traits.log_tag,
-                eff_bits,
-                &.{},
-            );
+            self.prefix_l2.updateKvBits(eff_bits);
             self.pos = 0;
             self.slot1_pos = 0;
         }
@@ -476,10 +444,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.prefix_slots.configure(self.allocator, max_mb, max_entries);
             if (self.prefix_slots.isDisabled()) {
                 self.clearPendingPrefixSave();
-                if (self.prefix_l2) |*l2| {
-                    l2.deinit();
-                    self.prefix_l2 = null;
-                }
+                self.prefix_l2.disable();
             }
         }
 
@@ -709,15 +674,30 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             last_logits_f32: ?[]const f32,
         ) void {
             self.clearPendingPrefixSave();
-            if (self.prefix_slots.isDisabled() and self.prefix_l2 == null) return;
+            if (self.prefix_slots.isDisabled() and !self.prefix_l2.isEnabled()) return;
             if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
-            if (est > self.prefix_slots.max_bytes and (self.prefix_l2 == null or tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS)) return;
+            if (est > self.prefix_slots.max_bytes and (!self.prefix_l2.isEnabled() or tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS)) return;
             const lp_opt: ?[]const f32 = if (last_logits_f32) |lp|
                 (if (lp.len >= self.cfg.text.vocab_size) lp[0..self.cfg.text.vocab_size] else null)
             else
                 null;
             self.pending_prefix.armF32(self.allocator, tokens, first_token_id, lp_opt);
+        }
+
+        fn writeCabiExtraBlob(
+            w: *l2_codec.BlobWriter,
+            df2_ring: ?*const native_df2.Qwen4NativeDFlash2.RingSnapshot,
+            last_logits_bf16: ?[]const u16,
+        ) !void {
+            try w.writePod(u32, 0x4341_4249); // "CABI"
+            try w.writePod(u8, if (df2_ring != null) 1 else 0);
+            const l_len: u32 = if (last_logits_bf16) |lb| @intCast(lb.len) else 0;
+            try w.writePod(u32, l_len);
+            if (last_logits_bf16) |lb| {
+                if (lb.len > 0) try w.writeBytes(std.mem.sliceAsBytes(lb));
+            }
+            if (df2_ring) |ring| try w.writeRingSnapshot(ring);
         }
 
         fn saveSnapshotToL2(
@@ -728,12 +708,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             first_token_id: ?u32,
             last_logits_bf16: ?[]const u16,
         ) void {
-            const l2 = &(self.prefix_l2 orelse return);
-            const tag = self.prefix_l2_model_tag orelse Traits.log_tag;
-            const key_hash = nvme_mod.hashTokensAndModel(tag, self.full_attn_kv_bits, tokens);
             const want_ft = (first_token_id != null);
             const want_logits = (last_logits_bf16 != null and last_logits_bf16.?.len > 0);
-            if (self.l2_saved.contains(key_hash, tokens.len, want_ft, want_logits)) return;
+            const key_hash = self.prefix_l2.shouldSave(tokens, want_ft, want_logits) orelse return;
+            const l2 = &(self.prefix_l2.store orelse return);
 
             const raw_snap: *const kv_mod.KvSnapshot = @ptrCast(@alignCast(kv_snap));
             const snap_bytes = raw_snap.serialize(self.allocator) catch return;
@@ -741,16 +719,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
             var w = l2_codec.BlobWriter{ .allocator = self.allocator };
             defer w.deinit();
-            w.writePod(u32, 0x4341_4249) catch return; // "CABI"
-            w.writePod(u8, if (df2_ring != null) 1 else 0) catch return;
-            const l_len: u32 = if (last_logits_bf16) |lb| @intCast(lb.len) else 0;
-            w.writePod(u32, l_len) catch return;
-            if (last_logits_bf16) |lb| {
-                if (lb.len > 0) w.writeBytes(std.mem.sliceAsBytes(lb)) catch return;
-            }
-            if (df2_ring) |ring| {
-                w.writeRingSnapshot(ring) catch return;
-            }
+            writeCabiExtraBlob(&w, df2_ring, last_logits_bf16) catch return;
 
             l2.saveMeta(key_hash, .{
                 .n_layers = @intCast(self.layers.len),
@@ -761,7 +730,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .meta_blob_bytes = snap_bytes.len,
                 .extra_blob_bytes = w.buf.items.len,
                 .tokens_hash = key_hash,
-                .model_hash = self.prefix_l2_model_hash,
+                .model_hash = self.prefix_l2.model_hash,
             }, tokens, snap_bytes, w.buf.items) catch |err| {
                 std.log.warn("[{s}] L2 NVMe prefix save failed (tokens={d}, bytes={d}): {}", .{
                     Traits.log_tag,
@@ -771,8 +740,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 });
                 return;
             };
-            self.l2_saved.record(key_hash, tokens.len, want_ft, want_logits);
-            l2.pruneOldest(16);
+            self.prefix_l2.recordSaved(key_hash, tokens.len, want_ft, want_logits, 16);
         }
 
         fn savePagedPrefixToL2(
@@ -781,12 +749,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             first_token_id: ?u32,
             last_logits_bf16: ?[]const u16,
         ) void {
-            const l2 = &(self.prefix_l2 orelse return);
-            const tag = self.prefix_l2_model_tag orelse Traits.log_tag;
-            const key_hash = nvme_mod.hashTokensAndModel(tag, self.full_attn_kv_bits, tokens);
             const want_ft = (first_token_id != null);
             const want_logits = (last_logits_bf16 != null and last_logits_bf16.?.len > 0);
-            if (self.l2_saved.contains(key_hash, tokens.len, want_ft, want_logits)) return;
+            const key_hash = self.prefix_l2.shouldSave(tokens, want_ft, want_logits) orelse return;
+            const l2 = &(self.prefix_l2.store orelse return);
 
             var df2_ring_opt: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null;
             defer if (df2_ring_opt) |*r| r.deinit(self.allocator);
@@ -796,19 +762,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
             var w = l2_codec.BlobWriter{ .allocator = self.allocator };
             defer w.deinit();
-            w.writePod(u32, 0x4341_4249) catch return; // "CABI"
-            w.writePod(u8, if (df2_ring_opt != null) 1 else 0) catch return;
-            const l_len: u32 = if (last_logits_bf16) |lb| @intCast(lb.len) else 0;
-            w.writePod(u32, l_len) catch return;
-            if (last_logits_bf16) |lb| {
-                if (lb.len > 0) w.writeBytes(std.mem.sliceAsBytes(lb)) catch return;
-            }
-            if (df2_ring_opt) |*ring| {
-                w.writeRingSnapshot(ring) catch return;
-            }
-            if (!Ops.savePagedL2(self.eng, self.allocator, l2, key_hash, self.prefix_l2_model_hash, tokens, first_token_id, w.buf.items)) return;
-            self.l2_saved.record(key_hash, tokens.len, want_ft, want_logits);
-            l2.pruneOldest(16);
+            writeCabiExtraBlob(&w, if (df2_ring_opt) |*ring| ring else null, last_logits_bf16) catch return;
+            if (!Ops.savePagedL2(self.eng, self.allocator, l2, key_hash, self.prefix_l2.model_hash, tokens, first_token_id, w.buf.items)) return;
+            self.prefix_l2.recordSaved(key_hash, tokens.len, want_ft, want_logits, 16);
         }
 
         fn savePrefixSnapshotBf16(
@@ -820,14 +776,14 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) void {
             if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             if (slot == 0 and Ops.pagedKvActive(self.eng)) {
-                if (self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS) {
+                if (self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS) {
                     self.savePagedPrefixToL2(tokens, first_token_id, last_logits_bf16);
                 }
                 return;
             }
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null);
             const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
-            const want_l2 = (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
+            const want_l2 = (slot == 0 and self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
             if (!fits_l1 and !want_l2) return;
             const vocab = self.cfg.text.vocab_size;
             if (fits_l1) {
@@ -920,7 +876,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
             const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
-            const want_l2 = (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
+            const want_l2 = (slot == 0 and self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
             if (!fits_l1 and !want_l2) return;
             const lbuf = self.allocLogitsBf16(last_logits_f32);
             defer if (lbuf.len > 0) self.allocator.free(lbuf);
@@ -975,7 +931,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 const stop_at = if (offset < sys_checkpoint) sys_checkpoint else tokens.len;
                 const rem = stop_at - offset;
                 const pkv_cap = Ops.pagedKvSafePrefillCap(self.eng);
-                const plevel: u8 = @intFromEnum(memory_mod.samplePressureLevel(0.92, 0.95));
+                const plevel: u8 = @intFromEnum(memory_mod.samplePressureLevelCached(0.92, 0.95));
                 const eff_ane_chunk = @min(runtime_config.pressureAdjustedPrefillChunk(self.flags.ane_chunk, plevel, true, has_nax), pkv_cap);
                 const eff_gpu_chunk = @min(runtime_config.pressureAdjustedPrefillChunk(prefill_chunk, plevel, false, has_nax), pkv_cap);
                 if (ane_opt) |ane| {
@@ -1081,7 +1037,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             );
             const l1_len: usize = if (hit_idx_opt) |idx| self.prefix_slots.slots[idx].?.tokens.len else 0;
 
-            if (slot == 0 and self.prefix_l2 != null and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS) {
+            if (slot == 0 and self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS) {
                 if (self.tryRestoreL2Prefix(tokens, out_logits_f32, pos_ptr, exact_first_tok, l1_len)) |l2_reused| {
                     return l2_reused;
                 }
@@ -1126,19 +1082,16 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             exact_first_tok: *?u32,
             min_len: usize,
         ) ?usize {
-            const l2 = &(self.prefix_l2 orelse return null);
-            const m = l2.findBestMatch(self.prefix_l2_model_hash, tokens, true, true) orelse return null;
-            if (m.matched_tokens <= min_len) return null;
-            var loaded = (l2.loadMeta(m.key_hash) catch return null) orelse return null;
-            defer loaded.deinit(self.allocator);
-            if (loaded.tokens.len != m.matched_tokens or m.matched_tokens > tokens.len or !std.mem.eql(u32, tokens[0..m.matched_tokens], loaded.tokens)) {
-                return null;
-            }
+            var found = (self.prefix_l2.findAndLoad(self.allocator, tokens, true, true, min_len) catch return null) orelse return null;
+            defer found.deinit(self.allocator);
+            const l2 = &(self.prefix_l2.store orelse return null);
+            const loaded = &found.meta;
+            const matched = loaded.tokens.len;
 
             const is_paged_l2 = (loaded.header.n_sealed_blocks > 0);
             var runner_blob: []const u8 = loaded.extra_blob;
             if (is_paged_l2) {
-                if (!Ops.restorePagedL2(self.eng, self.allocator, l2, m.key_hash, &loaded, &runner_blob)) return null;
+                if (!Ops.restorePagedL2(self.eng, self.allocator, l2, found.key_hash, loaded, &runner_blob)) return null;
             }
 
             var r = l2_codec.BlobReader{ .data = runner_blob };
@@ -1167,7 +1120,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 if (is_paged_l2) Ops.resetKv(self.eng);
                 return null;
             }
-            if (m.matched_tokens == tokens.len and out_logits_f32 != null and l_len < vocab) {
+            if (matched == tokens.len and out_logits_f32 != null and l_len < vocab) {
                 if (is_paged_l2) Ops.resetKv(self.eng);
                 return null;
             }
@@ -1196,7 +1149,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (!is_paged_l2) {
                 const snap_raw = kv_mod.KvSnapshot.deserialize(loaded.meta_blob) orelse return null;
                 defer snap_raw.deinit();
-                if (snap_raw.valid_len != @as(i32, @intCast(m.matched_tokens))) return null;
+                if (snap_raw.valid_len != @as(i32, @intCast(matched))) return null;
                 const opaque_snap: Traits.KvSnapshot = @ptrCast(snap_raw);
                 if (Ops.restoreKv(self.eng, 0, opaque_snap) != 0) return null;
             }
@@ -1208,21 +1161,21 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     };
                 }
             }
-            pos_ptr.* = @intCast(m.matched_tokens);
+            pos_ptr.* = @intCast(matched);
             std.log.info("[{s}] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                 Traits.log_tag,
-                m.matched_tokens,
+                matched,
                 tokens.len,
-                tokens.len - m.matched_tokens,
+                tokens.len - matched,
             });
-            if (m.matched_tokens == tokens.len) {
+            if (matched == tokens.len) {
                 if (out_logits_f32) |dst| {
                     const l16 = std.mem.bytesAsSlice(u16, logits_raw);
                     for (0..vocab) |vi| dst[vi] = @bitCast(@as(u32, l16[vi]) << 16);
                 }
-                exact_first_tok.* = m.first_token_id;
+                exact_first_tok.* = loaded.header.first_token_id;
             }
-            return m.matched_tokens;
+            return matched;
         }
 
         pub fn forwardTokens(self: *Self, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
@@ -1250,7 +1203,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const sys_checkpoint = prefix_table.planSystemCheckpoint(
                 tokens,
                 offset,
-                is_new_prompt and (!self.prefix_slots.isDisabled() or self.prefix_l2 != null),
+                is_new_prompt and (!self.prefix_slots.isDisabled() or self.prefix_l2.isEnabled()),
                 Traits.chat_boundary,
                 if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
                 false,
@@ -1781,10 +1734,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             var row_rp: [16]Traits.RowSampleParams = undefined;
             const any_sampled = (p0_opt != null or p1_opt != null);
             if (any_sampled) {
-                const rp0 = buildRowSampleParams(Traits.RowSampleParams, p0_opt, seed0);
-                const rp1 = buildRowSampleParams(Traits.RowSampleParams, p1_opt, seed1);
-                for (0..l0) |i| row_rp[i] = rp0;
-                for (0..l1) |i| row_rp[l0 + i] = rp1;
+                const zero_pos: [8]i32 = @splat(0);
+                const e0 = native_spec.effectiveSample(p0_opt, 32);
+                const e1 = native_spec.effectiveSample(p1_opt, 32);
+                native_spec.fillRowSampleParams(Traits.RowSampleParams, row_rp[0..l0], zero_pos[0..l0], e0.temp, e0.top_k, e0.top_p, seed0, false);
+                native_spec.fillRowSampleParams(Traits.RowSampleParams, row_rp[l0 .. l0 + l1], zero_pos[0..l1], e1.temp, e1.top_k, e1.top_p, seed1, false);
             }
 
             const t_verify_start = std.c.mach_absolute_time();

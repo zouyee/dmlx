@@ -27,9 +27,12 @@ pub fn VisionExtra(comptime Encoder: type) type {
     };
 }
 
-/// Lazily loads an optional vision encoder exposing `loadIfPresent(alloc, rt, idx, pool, cfg)`
-/// while caller holds `adapter.mu`.
-pub fn ensureVisionIfPresent(comptime Encoder: type, adapter: anytype) !*Encoder {
+/// Lazily loads a vision encoder via `loadFn(adapter, &idx, &pool)` while caller holds `adapter.mu`.
+pub fn ensureVisionWith(
+    comptime Encoder: type,
+    adapter: anytype,
+    comptime loadFn: fn (@TypeOf(adapter), *const st_mod.TensorIndex, *st_mod.FdPool) anyerror!?*Encoder,
+) !*Encoder {
     if (adapter.extra.encoder) |v| return v;
     if (adapter.extra.checked) return error.VisionModelNotLoaded;
     adapter.extra.checked = true;
@@ -37,14 +40,18 @@ pub fn ensureVisionIfPresent(comptime Encoder: type, adapter: anytype) !*Encoder
     defer idx.deinit();
     var pool = st_mod.FdPool.init(adapter.allocator);
     defer pool.deinit();
-    adapter.extra.encoder = try Encoder.loadIfPresent(
-        adapter.allocator,
-        &adapter.runner.rt,
-        &idx,
-        &pool,
-        adapter.runner.cfg,
-    );
+    adapter.extra.encoder = try loadFn(adapter, &idx, &pool);
     return adapter.extra.encoder orelse error.VisionModelNotLoaded;
+}
+
+/// Lazily loads an optional vision encoder exposing `loadIfPresent(alloc, rt, idx, pool, cfg)`
+/// while caller holds `adapter.mu`.
+pub fn ensureVisionIfPresent(comptime Encoder: type, adapter: anytype) !*Encoder {
+    return ensureVisionWith(Encoder, adapter, struct {
+        fn load(a: @TypeOf(adapter), idx: *const st_mod.TensorIndex, pool: *st_mod.FdPool) !?*Encoder {
+            return Encoder.loadIfPresent(a.allocator, &a.runner.rt, idx, pool, a.runner.cfg);
+        }
+    }.load);
 }
 
 pub const ImageBytes = struct {
