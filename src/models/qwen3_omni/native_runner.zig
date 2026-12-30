@@ -22,6 +22,7 @@ const prefix_table = @import("../common/prefix_slot_table.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
+const metrics_mod = @import("../../server/metrics.zig");
 const config_mod = @import("config.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -544,6 +545,7 @@ pub const Qwen3OmniNativeRunner = struct {
             };
             if (l2_hit_opt) |l2_hit| {
                 self.last_cached_tokens[0] = l2_hit.matched_tokens;
+                metrics_mod.global.recordPrefixL2Hit();
                 std.log.info("[qwen3_omni_native] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                     l2_hit.matched_tokens,
                     tokens.len,

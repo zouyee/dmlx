@@ -303,12 +303,14 @@ fn handleRequest(
     } else if (std.mem.startsWith(u8, request, "GET /metrics") or
         std.mem.startsWith(u8, request, "GET /v1/metrics"))
     {
-        const body = try metrics_mod.global.render(
-            allocator,
-            state.active_requests.load(.acquire),
-            state.start_time_unix,
-            std.Io.Timestamp.now(io, .real).toSeconds(),
-        );
+        const body = try metrics_mod.global.renderWithRuntime(allocator, .{
+            .active_requests = state.active_requests.load(.acquire),
+            .queue_depth = state.request_queue.len(),
+            .memory_pressure_level = state.system_pressure.load(.acquire),
+            .phys_footprint_bytes = memory_mod.getProcessFootprintBytes(),
+            .start_time_unix = state.start_time_unix,
+            .now_unix = std.Io.Timestamp.now(io, .real).toSeconds(),
+        });
         defer allocator.free(body);
         status_code = 200;
         try writeResponseAlloc(connection, 200, "text/plain; version=0.0.4", body);

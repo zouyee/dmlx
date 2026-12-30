@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const runtime_config = @import("../runtime_config.zig");
 const c_statvfs = @cImport(@cInclude("sys/statvfs.h"));
 
 const F_NOCACHE: c_int = 48;
@@ -377,13 +378,7 @@ pub const NvmeKvTier = struct {
         slot_bytes: usize,
     ) !*NvmeKvTier {
         if (n_layers == 0 or max_blocks_per_layer == 0 or slot_bytes == 0) return error.InvalidNvmeTierConfig;
-        const base_dir = dir_opt orelse blk: {
-            if (std.c.getenv("DMLX_KV_CACHE_DIR")) |env| {
-                const s = std.mem.span(env);
-                if (s.len > 0) break :blk s;
-            }
-            break :blk "/tmp/dmlx_kv_tier";
-        };
+        const base_dir = dir_opt orelse runtime_config.kvCacheDir();
         try ensureDirRecursive(allocator, base_dir);
         _ = cleanupOrphanKvBins(allocator, base_dir);
 
@@ -434,13 +429,7 @@ pub const NvmeKvTier = struct {
         slot_bytes: usize,
     ) !*NvmeKvTier {
         if (n_layers == 0 or max_blocks_per_layer == 0 or slot_bytes == 0) return error.InvalidNvmeTierConfig;
-        const base_dir = dir_opt orelse blk: {
-            if (std.c.getenv("DMLX_KV_CACHE_DIR")) |env| {
-                const s = std.mem.span(env);
-                if (s.len > 0) break :blk s;
-            }
-            break :blk "/tmp/dmlx_kv_tier";
-        };
+        const base_dir = dir_opt orelse runtime_config.kvCacheDir();
         try ensureDirRecursive(allocator, base_dir);
         _ = cleanupOrphanKvBins(allocator, base_dir);
 
@@ -596,13 +585,7 @@ pub const NvmeKvTier = struct {
 
     fn ensureReadPool(self: *NvmeKvTier) void {
         if (self.rd_n_workers > 0) return;
-        const n_want: usize = blk: {
-            if (std.c.getenv("DMLX_KV_IO_THREADS")) |env| {
-                const v = std.fmt.parseInt(usize, std.mem.span(env), 10) catch 6;
-                break :blk @max(@as(usize, 1), @min(v, MAX_READ_WORKERS));
-            }
-            break :blk 6;
-        };
+        const n_want: usize = runtime_config.kvIoThreads(MAX_READ_WORKERS);
         for (0..n_want) |i| {
             self.rd_workers[i] = std.Thread.spawn(.{}, readWorker, .{self}) catch break;
             self.rd_n_workers += 1;
@@ -859,29 +842,14 @@ pub const L2PrefixStore = struct {
     dir: []u8,
 
     pub fn enabledByEnv() bool {
-        if (std.c.getenv("DMLX_PREFIX_L2")) |raw| {
-            const s = std.mem.span(raw);
-            if (s.len > 0 and (s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N')) return false;
-        }
-        if (std.c.getenv("DMLX_PREFIX_CACHE_MB")) |raw| {
-            const mb = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1024;
-            if (mb == 0) return false;
-        }
-        if (std.c.getenv("DMLX_PREFIX_CACHE_ENTRIES")) |raw| {
-            const entries = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 16;
-            if (entries == 0) return false;
-        }
-        return true;
+        return runtime_config.prefixL2Enabled();
     }
 
     pub fn init(allocator: std.mem.Allocator, dir_opt: ?[]const u8) !L2PrefixStore {
         var owned_default: ?[]u8 = null;
         defer if (owned_default) |d| allocator.free(d);
         const dir_slice: []const u8 = dir_opt orelse blk: {
-            if (std.c.getenv("DMLX_PREFIX_L2_DIR")) |env| {
-                const s = std.mem.span(env);
-                if (s.len > 0) break :blk s;
-            }
+            if (runtime_config.prefixL2Dir()) |s| break :blk s;
             if (std.c.getenv("HOME")) |home_raw| {
                 const home = std.mem.span(home_raw);
                 if (home.len > 0) {

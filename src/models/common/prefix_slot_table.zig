@@ -5,34 +5,12 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-
-extern "c" fn sysctlbyname(
-    name: [*:0]const u8,
-    oldp: ?*anyopaque,
-    oldlenp: *usize,
-    newp: ?*const anyopaque,
-    newlen: usize,
-) c_int;
+const runtime_config = @import("../../runtime_config.zig");
 
 /// System-RAM-adaptive byte budget for host-memory prefix KV snapshots.
 /// Honors `DMLX_PREFIX_CACHE_MB` when set (`0` disables prefix caching).
 pub fn defaultPrefixCacheByteBudget() usize {
-    if (std.c.getenv("DMLX_PREFIX_CACHE_MB")) |raw| {
-        const mb = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1024;
-        return mb *| (1024 * 1024);
-    }
-    var mem_bytes: u64 = 0;
-    var mem_len: usize = @sizeOf(u64);
-    if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0) != 0 or mem_bytes == 0) {
-        return 512 * 1024 * 1024;
-    }
-    const gib = mem_bytes / (1024 * 1024 * 1024);
-    if (gib <= 24) return 256 * 1024 * 1024;
-    if (gib < 44) return 1024 * 1024 * 1024;
-    if (gib <= 48) return 1536 * 1024 * 1024;
-    if (gib < 96) return 2048 * 1024 * 1024;
-    if (gib < 192) return 4096 * 1024 * 1024;
-    return 8192 * 1024 * 1024;
+    return runtime_config.prefixCacheByteBudget();
 }
 
 /// Unified byte-budgeted LRU prefix KV cache shared across native model runners.

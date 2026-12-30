@@ -92,6 +92,7 @@ fn nodeRequest(n: *Node) *RequestState {
 pub const RequestQueue = struct {
     list: MpscIntrusiveList(Node, *RequestState, nodeRequest) = .{},
     wake_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    pending: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     pub fn init() RequestQueue {
         return .{};
@@ -99,6 +100,7 @@ pub const RequestQueue = struct {
 
     /// Push a request node (called from HTTP fiber, wait-free).
     pub fn push(self: *RequestQueue, node: *Node) void {
+        _ = self.pending.fetchAdd(1, .monotonic);
         self.list.push(node);
         self.wake();
     }
@@ -119,7 +121,14 @@ pub const RequestQueue = struct {
 
     /// Drain all pending requests in FIFO order. Caller owns the returned slice.
     pub fn drainAll(self: *RequestQueue, allocator: std.mem.Allocator) ![]*RequestState {
-        return self.list.drainAll(allocator);
+        const drained = try self.list.drainAll(allocator);
+        if (drained.len > 0) _ = self.pending.fetchSub(@intCast(drained.len), .monotonic);
+        return drained;
+    }
+
+    /// Approximate number of requests currently waiting in the queue.
+    pub fn len(self: *const RequestQueue) u32 {
+        return self.pending.load(.monotonic);
     }
 
     /// Check if the queue has any pending requests (non-blocking).

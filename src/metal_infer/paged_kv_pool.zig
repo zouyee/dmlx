@@ -412,18 +412,11 @@ pub fn sparsePrefillTopkBlocks() u32 {
 /// to single-copy `PagedKvStore`. Zero when explicit RAM budget (`DMLX_KV_RAM_BUDGET_MB`)
 /// is configured for Mode B testing/tiering, or overridden via `DMLX_KV_PAGED_THRESHOLD`.
 pub fn pagedThresholdTokens() u32 {
-    if (std.c.getenv("DMLX_KV_PAGED_THRESHOLD")) |raw| {
-        return std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 4096;
-    }
-    if (std.c.getenv("DMLX_KV_RAM_BUDGET_MB") != null) return 0;
-    return 4096;
+    return runtime_config.kvPagedThresholdTokens();
 }
 
 pub fn defaultKvRamBudgetBytes(weights_bytes: usize) usize {
-    if (std.c.getenv("DMLX_KV_RAM_BUDGET_MB")) |raw| {
-        const mb = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
-        if (mb > 0) return mb *| (1024 * 1024);
-    }
+    if (runtime_config.kvRamBudgetBytes()) |explicit_bytes| return explicit_bytes;
     var mem_bytes: u64 = 0;
     var mem_len: usize = @sizeOf(u64);
     if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0) != 0 or mem_bytes == 0) {

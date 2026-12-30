@@ -284,19 +284,11 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
 
     // 4. Chat template
     var chat_template = root.tokenizer.ChatTemplate.fromModelConfig(allocator, arch_name, config_content);
-    // Honor DMLX_CHAT_EMPTY_THINK for thinking-capable ChatML models.
-    if (std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null) {
+    if (runtime_config.chatEmptyThinkEnabled()) {
         chat_template.empty_think = true;
     }
-    // Qwen ChatML / Qwen4 reasoning effort override (xhigh / high / medium / low / off / none).
-    if (std.c.getenv("DMLX_CHAT_REASONING_EFFORT")) |s| {
-        const v = std.mem.span(s);
-        if (std.mem.eql(u8, v, "xhigh") or std.mem.eql(u8, v, "high") or
-            std.mem.eql(u8, v, "medium") or std.mem.eql(u8, v, "low") or
-            std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "none"))
-        {
-            chat_template.reasoning_effort = v;
-        }
+    if (runtime_config.chatReasoningEffort()) |eff| {
+        chat_template.reasoning_effort = eff;
     }
 
     const loader = model_registry_mod.getLoader(arch_name) catch {

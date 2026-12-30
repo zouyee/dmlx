@@ -443,6 +443,126 @@ pub fn warmupMaxTokens() ?usize {
 }
 
 // ------------------------------------------------------------------
+// Chat template, Prefix Cache & Paged KV policies
+// ------------------------------------------------------------------
+
+fn envBoolDefaultTrue(name: [*:0]const u8) bool {
+    const s = envStr(name) orelse return true;
+    return !(s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N');
+}
+
+/// Honor `DMLX_CHAT_EMPTY_THINK` for thinking-capable chat models.
+pub fn chatEmptyThinkEnabled() bool {
+    return envFlagSet("DMLX_CHAT_EMPTY_THINK");
+}
+
+/// Validate a reasoning effort string (`xhigh`/`high`/`medium`/`low`/`off`/`none`).
+pub fn parseChatReasoningEffort(v: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, v, "xhigh") or std.mem.eql(u8, v, "high") or
+        std.mem.eql(u8, v, "medium") or std.mem.eql(u8, v, "low") or
+        std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "none"))
+    {
+        return v;
+    }
+    return null;
+}
+
+/// Optional chat reasoning effort override from `DMLX_CHAT_REASONING_EFFORT`.
+pub fn chatReasoningEffort() ?[]const u8 {
+    const v = envStr("DMLX_CHAT_REASONING_EFFORT") orelse return null;
+    return parseChatReasoningEffort(v);
+}
+
+/// RAM-scaled default byte budget for host-memory L1 prefix KV snapshots.
+pub fn prefixCacheByteBudgetForRam(total_ram_bytes: usize) usize {
+    if (total_ram_bytes == 0) return 512 * 1024 * 1024;
+    const gib = total_ram_bytes / (1024 * 1024 * 1024);
+    if (gib <= 24) return 256 * 1024 * 1024;
+    if (gib < 44) return 1024 * 1024 * 1024;
+    if (gib <= 48) return 1536 * 1024 * 1024;
+    if (gib < 96) return 2048 * 1024 * 1024;
+    if (gib < 192) return 4096 * 1024 * 1024;
+    return 8192 * 1024 * 1024;
+}
+
+/// Effective byte budget for host-memory L1 prefix KV snapshots.
+/// Honors `DMLX_PREFIX_CACHE_MB` (`0` disables prefix caching).
+pub fn prefixCacheByteBudget() usize {
+    if (envStr("DMLX_PREFIX_CACHE_MB")) |s| {
+        const mb = std.fmt.parseInt(usize, s, 10) catch 1024;
+        return mb *| (1024 * 1024);
+    }
+    return prefixCacheByteBudgetForRam(expert_residency.detectTotalRamBytes());
+}
+
+/// Whether L2 NVMe prefix snapshot persistence is enabled (`DMLX_PREFIX_L2`,
+/// disabled also when `DMLX_PREFIX_CACHE_MB=0` or `DMLX_PREFIX_CACHE_ENTRIES=0`).
+pub fn prefixL2Enabled() bool {
+    if (!envBoolDefaultTrue("DMLX_PREFIX_L2")) return false;
+    if (envStr("DMLX_PREFIX_CACHE_MB")) |s| {
+        const mb = std.fmt.parseInt(usize, s, 10) catch 1024;
+        if (mb == 0) return false;
+    }
+    if (envStr("DMLX_PREFIX_CACHE_ENTRIES")) |s| {
+        const entries = std.fmt.parseInt(usize, s, 10) catch 16;
+        if (entries == 0) return false;
+    }
+    return true;
+}
+
+/// Optional explicit directory for L2 NVMe prefix snapshots (`DMLX_PREFIX_L2_DIR`).
+pub fn prefixL2Dir() ?[]const u8 {
+    return envStr("DMLX_PREFIX_L2_DIR");
+}
+
+/// Whether single-copy `PagedKvStore` offload is enabled (`DMLX_KV_PAGED=0|false` disables).
+pub fn pagedKvEnabled() bool {
+    return envBoolDefaultTrue("DMLX_KV_PAGED");
+}
+
+/// Token threshold at which single-slot sessions promote from compact BF16 slab
+/// to `PagedKvStore`. Zero when explicit `DMLX_KV_RAM_BUDGET_MB` is set, or
+/// overridden via `DMLX_KV_PAGED_THRESHOLD`.
+pub fn kvPagedThresholdTokens() u32 {
+    if (envStr("DMLX_KV_PAGED_THRESHOLD")) |s| {
+        return std.fmt.parseInt(u32, s, 10) catch 4096;
+    }
+    if (envFlagSet("DMLX_KV_RAM_BUDGET_MB")) return 0;
+    return 4096;
+}
+
+/// Explicit hot-pool RAM budget from `DMLX_KV_RAM_BUDGET_MB` (`null` uses auto).
+pub fn kvRamBudgetBytes() ?usize {
+    const mb = envUsize("DMLX_KV_RAM_BUDGET_MB") orelse return null;
+    if (mb == 0) return null;
+    return mb *| (1024 * 1024);
+}
+
+/// Base directory for NVMe KV tier backing files (`DMLX_KV_CACHE_DIR`).
+pub fn kvCacheDir() []const u8 {
+    return envStr("DMLX_KV_CACHE_DIR") orelse "/tmp/dmlx_kv_tier";
+}
+
+/// Background reader worker count for NVMe KV tier (`DMLX_KV_IO_THREADS`).
+pub fn kvIoThreads(max_workers: usize) usize {
+    const raw = if (envStr("DMLX_KV_IO_THREADS")) |s|
+        std.fmt.parseInt(usize, s, 10) catch 6
+    else
+        6;
+    return @max(@as(usize, 1), @min(raw, max_workers));
+}
+
+/// Continuous-batching chunked prefill slice size (`DMLX_CHUNK_PREFILL_TOKENS`;
+/// `0` disables interleaving, else clamped to `[64, 1024]`, default `256`).
+pub fn chunkPrefillTokenLimit() usize {
+    if (envStr("DMLX_CHUNK_PREFILL_TOKENS")) |s| {
+        const v = std.fmt.parseInt(usize, s, 10) catch 256;
+        return if (v == 0) 0 else @max(@as(usize, 64), @min(v, 1024));
+    }
+    return 256;
+}
+
+// ------------------------------------------------------------------
 // Native Prefill policies (shared by Qwen4 / Inkling-2 / Qwen3.8)
 // ------------------------------------------------------------------
 
@@ -767,4 +887,20 @@ test "pressureAdjustedPrefillChunk preserves ANE floor under warn and drops unde
     try std.testing.expectEqual(@as(usize, 512), pressureAdjustedPrefillChunk(640, 1, true, true));
     try std.testing.expectEqual(@as(usize, 256), pressureAdjustedPrefillChunk(1024, 2, true, true));
     try std.testing.expectEqual(@as(usize, 256), pressureAdjustedPrefillChunk(512, 1, false, true));
+}
+
+test "prefixCacheByteBudgetForRam and parseChatReasoningEffort cover valid tiers" {
+    const gib: usize = 1024 * 1024 * 1024;
+    const mib: usize = 1024 * 1024;
+    try std.testing.expectEqual(@as(usize, 256 * mib), prefixCacheByteBudgetForRam(24 * gib));
+    try std.testing.expectEqual(@as(usize, 1024 * mib), prefixCacheByteBudgetForRam(32 * gib));
+    try std.testing.expectEqual(@as(usize, 1536 * mib), prefixCacheByteBudgetForRam(48 * gib));
+    try std.testing.expectEqual(@as(usize, 2048 * mib), prefixCacheByteBudgetForRam(64 * gib));
+    try std.testing.expectEqual(@as(usize, 4096 * mib), prefixCacheByteBudgetForRam(128 * gib));
+    try std.testing.expectEqual(@as(usize, 8192 * mib), prefixCacheByteBudgetForRam(256 * gib));
+
+    try std.testing.expectEqualStrings("low", parseChatReasoningEffort("low").?);
+    try std.testing.expectEqualStrings("xhigh", parseChatReasoningEffort("xhigh").?);
+    try std.testing.expectEqualStrings("none", parseChatReasoningEffort("none").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseChatReasoningEffort("invalid"));
 }

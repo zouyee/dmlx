@@ -188,6 +188,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
         report(.pass, "MLX buffer pool clear threshold: {d} GB (auto)", .{cache_clear.bytes / (1 << 30)});
     }
     report(.pass, "system memory guard: default warn at 92% RAM, shed at 95% (--system-mem-guard)", .{});
+    const prefix_mb = runtime_config.prefixCacheByteBudget() / (1024 * 1024);
+    const l2_on = runtime_config.prefixL2Enabled();
+    if (runtime_config.prefixL2Dir()) |l2_dir| {
+        report(.info, "prefix cache: L1 {d} MiB, L2 NVMe {s} (dir={s})", .{ prefix_mb, if (l2_on) "enabled" else "disabled", l2_dir });
+    } else {
+        report(.pass, "prefix cache: L1 {d} MiB, L2 NVMe {s} (override via DMLX_PREFIX_CACHE_MB / DMLX_PREFIX_L2 / DMLX_PREFIX_L2_DIR)", .{ prefix_mb, if (l2_on) "enabled" else "disabled" });
+    }
+    report(.pass, "paged KV offload: {s} (threshold={d} tok, chunked_prefill={d} tok; override via DMLX_KV_PAGED / DMLX_KV_PAGED_THRESHOLD / DMLX_CHUNK_PREFILL_TOKENS)", .{
+        if (runtime_config.pagedKvEnabled()) "enabled" else "disabled",
+        runtime_config.kvPagedThresholdTokens(),
+        runtime_config.chunkPrefillTokenLimit(),
+    });
+    if (runtime_config.chatEmptyThinkEnabled() or runtime_config.chatReasoningEffort() != null) {
+        report(.info, "chat template env overrides: empty_think={}, reasoning_effort={s}", .{
+            runtime_config.chatEmptyThinkEnabled(),
+            runtime_config.chatReasoningEffort() orelse "model-default",
+        });
+    }
     report(.pass, "Metal command watchdog: {d} ms timeout (override via DMLX_METAL_TIMEOUT_MS)", .{runtime_config.metalTimeoutMs()});
     const mpp_pol = runtime_config.metalMppPolicy();
     const metal4_hw = metal_shim.supportsMetal4();

@@ -58,6 +58,15 @@ const RouteCounters = struct {
     }
 };
 
+pub const RuntimeSnapshot = struct {
+    active_requests: u32 = 0,
+    queue_depth: u32 = 0,
+    memory_pressure_level: u8 = 0,
+    phys_footprint_bytes: u64 = 0,
+    start_time_unix: i64 = 0,
+    now_unix: i64 = 0,
+};
+
 /// Engine phases timed per request, in `Metrics.addPhases` order.
 pub const phase_names = [_][]const u8{ "queue", "prefill", "decode", "mtp_draft", "mtp_verify", "mtp_commit" };
 pub const Metrics = struct {
@@ -70,6 +79,8 @@ pub const Metrics = struct {
     mtp_accepted_drafts_total: std.atomic.Value(u64),
     mtp_rounds_total: std.atomic.Value(u64),
     mtp_verify_duration_us_total: std.atomic.Value(u64),
+    active_batch_slots: std.atomic.Value(u32),
+    prefix_l2_hits_total: std.atomic.Value(u64),
 
     pub fn init() Metrics {
         var routes: [route_names.len]RouteCounters = undefined;
@@ -88,6 +99,8 @@ pub const Metrics = struct {
             .mtp_accepted_drafts_total = std.atomic.Value(u64).init(0),
             .mtp_rounds_total = std.atomic.Value(u64).init(0),
             .mtp_verify_duration_us_total = std.atomic.Value(u64).init(0),
+            .active_batch_slots = std.atomic.Value(u32).init(0),
+            .prefix_l2_hits_total = std.atomic.Value(u64).init(0),
         };
     }
 
@@ -141,6 +154,14 @@ pub const Metrics = struct {
         }
     }
 
+    pub fn setActiveBatchSlots(self: *Metrics, slots: u32) void {
+        self.active_batch_slots.store(slots, .monotonic);
+    }
+
+    pub fn recordPrefixL2Hit(self: *Metrics) void {
+        _ = self.prefix_l2_hits_total.fetchAdd(1, .monotonic);
+    }
+
     /// Add one request's phase durations; null phases did not run.
     pub fn addPhases(self: *Metrics, phases: [phase_names.len]?u64) void {
         for (phases, 0..) |phase, i| {
@@ -157,6 +178,18 @@ pub const Metrics = struct {
         active_requests: u32,
         start_time_unix: i64,
         now_unix: i64,
+    ) ![]u8 {
+        return self.renderWithRuntime(allocator, .{
+            .active_requests = active_requests,
+            .start_time_unix = start_time_unix,
+            .now_unix = now_unix,
+        });
+    }
+
+    pub fn renderWithRuntime(
+        self: *Metrics,
+        allocator: std.mem.Allocator,
+        rt: RuntimeSnapshot,
     ) ![]u8 {
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
@@ -232,9 +265,29 @@ pub const Metrics = struct {
 
         try out.appendSlice(allocator, "# HELP dmlx_active_requests Requests currently being processed.\n");
         try out.appendSlice(allocator, "# TYPE dmlx_active_requests gauge\n");
-        try out.print(allocator, "dmlx_active_requests {d}\n", .{active_requests});
+        try out.print(allocator, "dmlx_active_requests {d}\n", .{rt.active_requests});
 
-        const uptime: i64 = if (start_time_unix > 0 and now_unix > start_time_unix) now_unix - start_time_unix else 0;
+        try out.appendSlice(allocator, "# HELP dmlx_active_batch_slots Native continuous-batching slots currently occupied.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_active_batch_slots gauge\n");
+        try out.print(allocator, "dmlx_active_batch_slots {d}\n", .{self.active_batch_slots.load(.monotonic)});
+
+        try out.appendSlice(allocator, "# HELP dmlx_queue_depth Requests currently queued waiting for the engine.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_queue_depth gauge\n");
+        try out.print(allocator, "dmlx_queue_depth {d}\n", .{rt.queue_depth});
+
+        try out.appendSlice(allocator, "# HELP dmlx_memory_pressure_level System memory guard level (0=ok, 1=warn, 2=critical).\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_memory_pressure_level gauge\n");
+        try out.print(allocator, "dmlx_memory_pressure_level {d}\n", .{rt.memory_pressure_level});
+
+        try out.appendSlice(allocator, "# HELP dmlx_process_phys_footprint_bytes Process physical memory footprint (including Metal/IOSurface).\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_process_phys_footprint_bytes gauge\n");
+        try out.print(allocator, "dmlx_process_phys_footprint_bytes {d}\n", .{rt.phys_footprint_bytes});
+
+        try out.appendSlice(allocator, "# HELP dmlx_prefix_l2_hits_total L2 NVMe prefix cache restore hits.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_prefix_l2_hits_total counter\n");
+        try out.print(allocator, "dmlx_prefix_l2_hits_total {d}\n", .{self.prefix_l2_hits_total.load(.monotonic)});
+
+        const uptime: i64 = if (rt.start_time_unix > 0 and rt.now_unix > rt.start_time_unix) rt.now_unix - rt.start_time_unix else 0;
         try out.appendSlice(allocator, "# HELP dmlx_uptime_seconds Seconds since the server started.\n");
         try out.appendSlice(allocator, "# TYPE dmlx_uptime_seconds gauge\n");
         try out.print(allocator, "dmlx_uptime_seconds {d}\n", .{uptime});
@@ -319,4 +372,28 @@ test "render reports zero uptime when start time is unset" {
     const body = try m.render(allocator, 0, 0, 5000);
     defer allocator.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_uptime_seconds 0\n") != null);
+}
+
+test "renderWithRuntime exposes footprint, pressure, queue depth, batch slots, and L2 hits" {
+    const allocator = std.testing.allocator;
+    var m = Metrics.init();
+    m.setActiveBatchSlots(3);
+    m.recordPrefixL2Hit();
+    m.recordPrefixL2Hit();
+    const body = try m.renderWithRuntime(allocator, .{
+        .active_requests = 4,
+        .queue_depth = 2,
+        .memory_pressure_level = 1,
+        .phys_footprint_bytes = 21_474_836_480,
+        .start_time_unix = 100,
+        .now_unix = 125,
+    });
+    defer allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_active_requests 4\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_active_batch_slots 3\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_queue_depth 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_memory_pressure_level 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_process_phys_footprint_bytes 21474836480\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_prefix_l2_hits_total 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_uptime_seconds 25\n") != null);
 }
