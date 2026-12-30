@@ -569,7 +569,8 @@ fn encodeQ4(
     K: u32,
     N: u32,
 ) void {
-    const params = [5]u32{ K, N, if (residual != null) 1 else 0, if (bias.buf != null) 1 else 0, scale_mode };
+    const effective_scale_mode: u32 = if (scale.buf != null) scale_mode else 0;
+    const params = [5]u32{ K, N, if (residual != null) 1 else 0, if (bias.buf != null) 1 else 0, effective_scale_mode };
     var d = shim.Dispatch{
         .pso = eng.p_q4,
         .grid = .{ N / 8, frames, 1 },
@@ -579,9 +580,11 @@ fn encodeQ4(
     d.setBuf(1, weight.w.buf, weight.w.offset);
     d.setBuf(2, weight.scales.buf, weight.scales.offset);
     d.setBuf(3, weight.biases.buf, weight.biases.offset);
-    d.setBuf(4, bias.buf, bias.offset);
-    d.setBuf(5, scale.buf, scale.offset);
-    d.setBuf(6, residual, 0);
+    // Optional buffers are gated by params flags in c2w_q4_linear; bind a valid
+    // resident read-only buffer when absent to satisfy the Metal NULL-bind guard.
+    d.setBuf(4, bias.buf orelse input, if (bias.buf != null) bias.offset else 0);
+    d.setBuf(5, scale.buf orelse input, if (scale.buf != null) scale.offset else 0);
+    d.setBuf(6, residual orelse input, 0);
     d.setBuf(7, output, 0);
     d.setBytes(8, &params);
     shim.dispatch(enc, &d);
@@ -627,11 +630,12 @@ fn encodeTrans(enc: *anyopaque, eng: *C2WEngineImpl, input: ?*anyopaque, trans: 
         .grid = .{ out_c / 8, output_frames, 1 },
         .tg = .{ 128, 1, 1 },
     };
+    const overlap_buf = trans.overlap orelse output;
     d.setBuf(0, input, 0);
-    d.setBuf(1, trans.overlap, 0);
+    d.setBuf(1, overlap_buf, 0);
     d.setBuf(2, trans.weight.buf, trans.weight.offset);
     d.setBuf(3, trans.bias.buf, trans.bias.offset);
-    d.setBuf(4, trans.overlap, 0);
+    d.setBuf(4, overlap_buf, 0);
     d.setBuf(5, output, 0);
     d.setBytes(6, &params);
     shim.dispatch(enc, &d);
@@ -651,10 +655,11 @@ fn encodeConv(enc: *anyopaque, eng: *C2WEngineImpl, input: ?*anyopaque, conv: *C
             .tg = .{ 128, 1, 1 },
         };
         d.setBuf(0, input, 0);
-        d.setBuf(1, conv.history, 0);
+        // kernel == 1 convs (conv2) have pad == 0 and no history buffer; bind input as fallback.
+        d.setBuf(1, conv.history orelse input, 0);
         d.setBuf(2, conv.weight.buf, conv.weight.offset);
         d.setBuf(3, conv.bias.buf, conv.bias.offset);
-        d.setBuf(4, residual, 0);
+        d.setBuf(4, residual orelse input, 0);
         d.setBuf(5, output, 0);
         d.setBytes(6, &params);
         shim.dispatch(enc, &d);
@@ -666,7 +671,7 @@ fn encodeConv(enc: *anyopaque, eng: *C2WEngineImpl, input: ?*anyopaque, conv: *C
             .tg = .{ 256, 1, 1 },
         };
         d.setBuf(0, input, 0);
-        d.setBuf(1, conv.history, 0);
+        d.setBuf(1, conv.history orelse input, 0);
         d.setBuf(2, conv.weight.buf, conv.weight.offset);
         d.setBuf(3, conv.bias.buf, conv.bias.offset);
         d.setBuf(4, output, 0);
