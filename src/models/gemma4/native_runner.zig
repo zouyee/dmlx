@@ -76,16 +76,9 @@ const Gemma4Traits = struct {
     pub const ane_min_tokens: usize = 128;
     pub const ane_min_hidden: u32 = 256;
     pub const ane_max_inter: u32 = 32768;
-    pub const ane_chunk_env: [*:0]const u8 = "DMLX_GEMMA4_ANE_CHUNK";
-    pub const ane_disable_env: ?[*:0]const u8 = "DMLX_GEMMA4_NO_ANE";
-    pub const reject_sample_opt_in_env: ?[*:0]const u8 = null;
-    pub const sam_min_env: ?[*:0]const u8 = null;
+    pub const default_reject_sample: bool = true;
     pub const sam_min_default: usize = 0;
-    pub const pair_budget_env: ?[*:0]const u8 = "DMLX_GEMMA4_PAIR_NODES";
-    pub const pair_explicit_env: ?[*:0]const u8 = null;
     pub const pair_joint_max_per_slot: usize = 7;
-    pub const spec_profile_env: [*:0]const u8 = "DMLX_GEMMA4_SPEC_PROFILE";
-    pub const prefill_profile_env: ?[*:0]const u8 = "DMLX_GEMMA4_PREFILL_PROFILE";
 
     // Require >= 2 completed turns before `<|turn>model` so single-turn prompts stay unsplit.
     pub const chat_boundary = prefix_table.ChatSystemBoundarySpec{
@@ -149,46 +142,24 @@ const Gemma4Traits = struct {
         drafter_dir: []const u8,
     ) !c_abi_runner.DFlash2InitResult {
         const draft_bits = nw.readDraftBitsEnv();
-        const df2_embed_scale: f32 = blk_es: {
-            if (std.c.getenv("DMLX_GEMMA4_DF2_EMBED_SCALE")) |raw| {
-                if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| break :blk_es v else |_| {}
-            }
-            break :blk_es 1.0;
-        };
-        const df2_softcap: f32 = blk_sc: {
-            if (std.c.getenv("DMLX_GEMMA4_DF2_SOFTCAP")) |raw| {
-                if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| break :blk_sc v else |_| {}
-            }
-            break :blk_sc 0.0;
-        };
         // Gemma 4 262K vocab layout: [0..131072) holds core words/code/control tokens and
         // [236736..262144) retains single-char ASCII/CJK/special tokens (-40.3% lm_head traffic).
-        const use_vocab_split: bool = blk_vs: {
-            if (cfg.text.vocab_size != 262_144) break :blk_vs false;
-            if (std.c.getenv("DMLX_GEMMA4_DF2_VOCAB_SPLIT")) |raw| {
-                const s = std.mem.span(raw);
-                if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) break :blk_vs false;
-            }
-            break :blk_vs true;
-        };
+        const use_vocab_split: bool = cfg.text.vocab_size == 262_144;
         const df2 = try native_df2.Qwen4NativeDFlash2.initWithTargetSpec(allocator, rt, drafter_dir, .{
             .vocab_size = @intCast(cfg.text.vocab_size),
             .vocab_split = if (use_vocab_split) 131_072 else 0,
             .vocab_trail = if (use_vocab_split) 236_736 else 0,
             .subset_split = if (use_vocab_split) 131_072 else 0,
             .softcap_after = 0,
-            .final_logit_softcap = df2_softcap,
+            .final_logit_softcap = 0.0,
             .output_multiplier = 1.0,
             .draft_bits = draft_bits,
-            .embed_scale = df2_embed_scale,
+            .embed_scale = 1.0,
             .embed_tied_q4 = true,
             .lm_head = lm_src.toQ4View(q38_nv.Qwen38Q4View),
         });
         // vLLM speculators aux_hidden_state_layer_ids index input to layers[id] (= output of layers[id - 1]).
-        var tap_shift: i32 = if (df2.cfg.is_speculators) -1 else 0;
-        if (std.c.getenv("DMLX_GEMMA4_DF2_TAP_SHIFT")) |raw| {
-            tap_shift = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch tap_shift;
-        }
+        const tap_shift: i32 = if (df2.cfg.is_speculators) -1 else 0;
         return .{ .df2 = df2, .tap_shift = tap_shift };
     }
 

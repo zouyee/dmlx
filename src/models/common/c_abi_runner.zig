@@ -53,9 +53,20 @@ pub fn effectivePrefillChunkForDevice(has_nax: bool) usize {
     return @min(target, MAX_GPU_PREFILL_CHUNK);
 }
 
-fn parseEnvUsize(name: [*:0]const u8) ?usize {
-    const raw = std.c.getenv(name) orelse return null;
-    return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch null;
+/// Whether a flat (non-PagedKvStore) slot-0 snapshot should be written to L2 NVMe.
+/// PagedKvStore models persist via zero-copy APFS clonefile(); flat multi-layer
+/// snapshots (e.g. Gemma 4 60-layer dense KV = 1.0-1.6 GiB) only persist on shared
+/// system-boundary checkpoints or when overflowing RAM L1, avoiding multi-second
+/// per-turn SSD writes for turns already resident in L1.
+pub fn shouldPersistFlatSnapshotToL2(
+    slot: usize,
+    l2_enabled: bool,
+    n_tokens: usize,
+    fits_l1: bool,
+    is_checkpoint: bool,
+) bool {
+    if (slot != 0 or !l2_enabled or n_tokens < runtime_config.L2_PREFIX_MIN_TOKENS) return false;
+    return is_checkpoint or !fits_l1;
 }
 
 fn CAbiOps(comptime Traits: type) type {
@@ -185,40 +196,15 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         prefill_profile: bool,
 
         fn load() @This() {
-            const ane_chunk = if (parseEnvUsize(Traits.ane_chunk_env)) |v|
-                @max(Traits.ane_min_tokens, @min(v, MAX_ANE_PREFILL_CHUNK))
-            else
-                MAX_ANE_PREFILL_CHUNK;
-            const df2_tree_nodes: ?usize = if (parseEnvUsize("DMLX_DF2_TREE_NODES")) |v|
-                @max(@as(usize, 1), @min(v, @as(usize, 15)))
-            else
-                null;
-            const disable_rej = std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") != null;
-            const allow_rej = if (Traits.reject_sample_opt_in_env) |opt_env|
-                (!disable_rej and std.c.getenv(opt_env) != null)
-            else
-                !disable_rej;
-            const sam_min = if (Traits.sam_min_env) |env_name|
-                @max(@as(usize, 1), parseEnvUsize(env_name) orelse Traits.sam_min_default)
-            else
-                Traits.sam_min_default;
-            const pair_budget = if (Traits.pair_budget_env) |env_name|
-                @max(@as(usize, 2), @min(parseEnvUsize(env_name) orelse 6, 14))
-            else
-                6;
-            const pair_explicit_nodes = if (Traits.pair_explicit_env) |env_name|
-                parseEnvUsize(env_name)
-            else
-                null;
             return .{
-                .ane_chunk = ane_chunk,
-                .df2_tree_nodes = df2_tree_nodes,
-                .allow_reject_sample = allow_rej,
-                .sam_min = sam_min,
-                .pair_budget = pair_budget,
-                .pair_explicit_nodes = pair_explicit_nodes,
-                .spec_profile = std.c.getenv(Traits.spec_profile_env) != null,
-                .prefill_profile = if (Traits.prefill_profile_env) |e| std.c.getenv(e) != null else false,
+                .ane_chunk = runtime_config.aneChunk(Traits.ane_min_tokens, MAX_ANE_PREFILL_CHUNK),
+                .df2_tree_nodes = runtime_config.specTreeNodes(15),
+                .allow_reject_sample = runtime_config.specRejectSample(Traits.default_reject_sample),
+                .sam_min = if (Traits.sam_min_default > 0) runtime_config.specSamMin(Traits.sam_min_default) else 0,
+                .pair_budget = runtime_config.specB2Budget(14) orelse 6,
+                .pair_explicit_nodes = runtime_config.specB2Nodes(7),
+                .spec_profile = runtime_config.specProfEnabled(),
+                .prefill_profile = runtime_config.prefillProfEnabled(),
             };
         }
     };
@@ -550,12 +536,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (self.ane_ffn) |ane| return ane;
             const has_nax = self.rt.hasNax();
             if (self.ane_ffn_tried or !runtime_config.aneEnabledForModel(1, has_nax)) return null;
-            if (Traits.ane_disable_env) |dis_env| {
-                if (std.c.getenv(dis_env) != null) {
-                    self.ane_ffn_tried = true;
-                    return null;
-                }
-            }
             self.ane_ffn_tried = true;
 
             const h: u32 = @intCast(self.cfg.text.hidden_size);
@@ -650,6 +630,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 taken.tokens,
                 taken.first_tok,
                 if (taken.logits_bf16.len > 0) taken.logits_bf16 else null,
+                false,
             );
         }
 
@@ -800,6 +781,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             tokens: []const u32,
             first_token_id: ?u32,
             last_logits_bf16: ?[]const u16,
+            is_checkpoint: bool,
         ) void {
             if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             if (slot == 0 and Ops.pagedKvActive(self.eng)) {
@@ -811,7 +793,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const cur_fmt = self.slotKvFormatTag(slot);
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null);
             const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
-            const want_l2 = (slot == 0 and self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
+            const want_l2 = shouldPersistFlatSnapshotToL2(slot, self.prefix_l2.isEnabled(), tokens.len, fits_l1, is_checkpoint);
             if (!fits_l1 and !want_l2) return;
             const vocab = self.cfg.text.vocab_size;
             if (fits_l1) {
@@ -901,15 +883,16 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             tokens: []const u32,
             first_token_id: ?u32,
             last_logits_f32: ?[]const f32,
+            is_checkpoint: bool,
         ) void {
             if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             const est = self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null);
             const fits_l1 = !self.prefix_slots.isDisabled() and (est <= self.prefix_slots.max_bytes);
-            const want_l2 = (slot == 0 and self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS);
+            const want_l2 = shouldPersistFlatSnapshotToL2(slot, self.prefix_l2.isEnabled(), tokens.len, fits_l1, is_checkpoint);
             if (!fits_l1 and !want_l2) return;
             const lbuf = self.allocLogitsBf16(last_logits_f32);
             defer if (lbuf.len > 0) self.allocator.free(lbuf);
-            self.savePrefixSnapshotBf16(slot, tokens, first_token_id, if (lbuf.len > 0) lbuf else null);
+            self.savePrefixSnapshotBf16(slot, tokens, first_token_id, if (lbuf.len > 0) lbuf else null, is_checkpoint);
         }
 
         pub fn observePrefillTaps(
@@ -996,7 +979,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                             }
                             pos_ptr.* += @intCast(ane_chunk);
                             offset += ane_chunk;
-                            if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null);
+                            if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null, true);
                             continue;
                         }
                     }
@@ -1033,7 +1016,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
                 pos_ptr.* += @intCast(chunk_len);
                 offset += chunk_len;
-                if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null);
+                if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null, true);
             }
             return @intCast(@max(argmax_id, 0));
         }
@@ -1307,7 +1290,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 tokens.len - sys_checkpoint <= 64 and
                 self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
             if (!keep_sys_only) {
-                self.savePrefixSnapshot(1, tokens, next_tok, null);
+                self.savePrefixSnapshot(1, tokens, next_tok, null, false);
             }
             s1.recordPrompt(tokens, next_tok);
             return next_tok;
@@ -1886,4 +1869,13 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             return Traits.forwardWithVisionEmbeds(self, tokens, image_token_id, vision_embeds_f32, out_logits_f32);
         }
     };
+}
+
+test "shouldPersistFlatSnapshotToL2 skips L1-resident regular turns and keeps checkpoints and overflows" {
+    try std.testing.expect(!shouldPersistFlatSnapshotToL2(0, true, 9600, true, false));
+    try std.testing.expect(shouldPersistFlatSnapshotToL2(0, true, 9313, true, true));
+    try std.testing.expect(shouldPersistFlatSnapshotToL2(0, true, 21000, false, false));
+    try std.testing.expect(!shouldPersistFlatSnapshotToL2(0, true, 512, false, true));
+    try std.testing.expect(!shouldPersistFlatSnapshotToL2(0, false, 21000, false, true));
+    try std.testing.expect(!shouldPersistFlatSnapshotToL2(1, true, 9313, false, true));
 }

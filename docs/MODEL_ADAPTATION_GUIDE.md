@@ -120,7 +120,7 @@ Compute the chip's decode bandwidth floor (`active_weight_bytes / real_dram_bw`)
    - Always convert `DmlxAneSurfaceHandle.stride` (bytes) to fp16 elements (`stride / 2`).
    - Never offload small-batch decode (`L = 1..8`) to ANE: decode is DRAM-bandwidth bound on the same unified bus and ANE int8 weights are 2x larger than 4-bit GPU weights.
 3. **Pluggable Native KV Quantization (`metal_kv_cache.zig`)**:
-   - Wire `LifecycleOps.configureKvQuant` and resolve defaults via `runtime_config.defaultKvQuantBits()` (`--kv-quant` > `DMLX_KV_QUANT` > `DMLX_KV_Q8` > `q8`).
+   - Wire `LifecycleOps.configureKvQuant` and resolve defaults via `runtime_config.defaultKvQuantBits()` (`--kv-quant` > `DMLX_KV_QUANT` > `q8`).
    - Start KV slabs at compact capacity (`2K-4K`) and grow on demand via `KvLayer.ensureCapacity`, updating `MTLResidencySet`.
    - For `Q8_GS32` full-attention prefill, pass `kv_is_q8 = 1` directly to `dmlx_prefill_attn_encode` (zero-staging online dequant).
 4. **Native Continuous Batching (`NativeBatchOps`)**:
@@ -128,6 +128,11 @@ Compute the chip's decode bandwidth floor (`active_weight_bytes / real_dram_bw`)
    - Share dense/LM-head/DFlash2 weights across concurrent slots (`B = 2..4`). For MoE models where active experts diverge across slots, gate pair batching with `NativeCalibration.shouldPairBatch` (online per-round EMA check) or bucket identical experts across slots.
 5. **Low-Memory (16-24 GB) SSD Streaming MoE**:
    - Enable `LrfuExpertCache` (`DMLX_MOE_CACHE_MB`), overlapping async `pread` for missing experts with Metal compute on resident experts, using `planPrefetch` for draft-guided next-layer prefetch, and trimming prefill pages via `madvise(MADV_DONTNEED)` on prefill-to-decode transition.
+6. **Unified Runtime & Profiling Controls (Mandatory on Bring-Up)**:
+   - Never add model-prefixed duplicate env vars (`DMLX_<MODEL>_PROF`, `DMLX_<MODEL>_B2_NODES`, `DMLX_<MODEL>_NO_ANE`, etc.). Wire all runners and Metal engines to the unified `runtime_config` API:
+     - Profiling: `DMLX_DECODE_PROF=1`, `DMLX_PREFILL_PROF=1`, `DMLX_SPEC_PROF=1` (using `verify_common.profFlushCb` to split `qkv`, `attn`, `o_proj`, `ffn`/`moe`, `lm_head` on both `B=1` and concurrent `B>=2` paths).
+     - Speculative / ANE / Compute: `DMLX_SPEC_TREE_NODES`, `DMLX_SPEC_B2_NODES`, `DMLX_SPEC_B2_BUDGET`, `DMLX_SPEC_PAIR_JOINT`, `DMLX_SPEC_REJECT_SAMPLE`, `DMLX_SPEC_SAM_MIN`, `DMLX_ANE`, `DMLX_ANE_CHUNK`, `DMLX_NO_GPU_COMMIT`.
+   - Capture an initial `DMLX_DECODE_PROF=1` operator baseline (target verify + drafter) during Stage 4 before tuning kernels so decode bottlenecks are separated from weight bandwidth and drafter overhead.
 
 ---
 

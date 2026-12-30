@@ -494,13 +494,7 @@ pub const Qwen4NativeDFlash2 = struct {
             },
             .subset_split = target.subset_split,
             .vocab_trail = target.vocab_trail,
-            .fused_obs_draft = blk_fod: {
-                if (is_dspine) break :blk_fod false;
-                if (std.c.getenv("DMLX_DF2_FUSED_OBS_DRAFT")) |raw| {
-                    break :blk_fod !std.mem.eql(u8, std.mem.span(raw), "0");
-                }
-                break :blk_fod true;
-            },
+            .fused_obs_draft = !is_dspine,
         };
         return self;
     }

@@ -884,7 +884,7 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .dev = dev_nn,
         .queue = queue_nn,
         .lib = lib,
-        .prof_flag = std.c.getenv("DMLX_Q38_PROF") != null,
+        .prof_flag = runtime_config.decodeProfEnabled(),
     };
 
     const q38_psos = [_]vc.PsoSpec{
@@ -1538,7 +1538,6 @@ fn qwen38VerifyTreeImpl(
         }
     }
 
-    const stop_layer = vc.envInt("DMLX_QWEN38_NATIVE_STOP_LAYER", -1);
     var gdn_idx: usize = 0;
     var attn_idx: usize = 0;
     var prefetch_layer: ?usize = null;
@@ -1550,7 +1549,6 @@ fn qwen38VerifyTreeImpl(
     };
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |layer| {
-        if (stop_layer >= 0 and @as(i32, @intCast(layer)) > stop_layer) break;
         const lb = &eng.layers[layer];
         // Overlap Mode B F_NOCACHE cold-block prefetch for upcoming FullAttn layer `attn_idx`
         // across the 3 preceding GDN layers.

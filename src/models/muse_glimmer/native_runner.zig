@@ -72,18 +72,11 @@ const MuseTraits = struct {
     pub const ane_min_tokens: usize = 256;
     pub const ane_min_hidden: u32 = 512;
     pub const ane_max_inter: u32 = 20480;
-    pub const ane_chunk_env: [*:0]const u8 = "DMLX_MUSE_ANE_CHUNK";
-    pub const ane_disable_env: ?[*:0]const u8 = null;
     // Muse's target applies output_multiplier + softcap 20 while its DFlash2 drafter was
     // trained without either; Coupled Keyed Gumbel-Max avoids q-scale rejection mismatch (+9% acc).
-    pub const reject_sample_opt_in_env: ?[*:0]const u8 = "DMLX_MUSE_ENABLE_REJECT_SAMPLE";
-    pub const sam_min_env: ?[*:0]const u8 = "DMLX_MUSE_SAM_MIN";
+    pub const default_reject_sample: bool = false;
     pub const sam_min_default: usize = 12;
-    pub const pair_budget_env: ?[*:0]const u8 = null;
-    pub const pair_explicit_env: ?[*:0]const u8 = "DMLX_MUSE_B2_NODES";
     pub const pair_joint_max_per_slot: usize = 5;
-    pub const spec_profile_env: [*:0]const u8 = "DMLX_MUSE_SPEC_PROFILE";
-    pub const prefill_profile_env: ?[*:0]const u8 = null;
 
     // Muse chat template prepends `[<|begin_of_text|>]<|start|>system<|message|>...<|eot|>`.
     pub const chat_boundary = prefix_table.ChatSystemBoundarySpec{
@@ -176,17 +169,11 @@ const MuseTraits = struct {
         else
             .{ .w = .{ .ptr = null, .nbytes = 0 }, .scales = .{ .ptr = null, .nbytes = 0 }, .biases = .{ .ptr = null, .nbytes = 0 }, .k = 0, .n = 0 };
         const draft_bits = nw.readDraftBitsEnv();
-        const muse_vsplit: i32 = blk_vs: {
-            if (std.c.getenv("DMLX_MUSE_DF2_VSPLIT")) |raw| {
-                if (std.fmt.parseInt(i32, std.mem.span(raw), 10)) |v| break :blk_vs v else |_| {}
-            }
-            break :blk_vs 0;
-        };
         const df2 = try native_df2.Qwen4NativeDFlash2.initWithTargetSpec(allocator, rt, drafter_dir, .{
             .vocab_size = @intCast(vocab),
-            .vocab_split = if (vocab == 202048 and muse_vsplit > 0) muse_vsplit else 0,
-            .vocab_trail = if (vocab == 202048 and muse_vsplit > 0) 200000 else 0,
-            .subset_split = if (vocab == 202048 and muse_vsplit > 0) muse_vsplit else 0,
+            .vocab_split = 0,
+            .vocab_trail = 0,
+            .subset_split = 0,
             .softcap_after = 0,
             .final_logit_softcap = 0.0,
             .output_multiplier = 1.0,

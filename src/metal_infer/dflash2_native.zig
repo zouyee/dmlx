@@ -15,6 +15,7 @@ const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const rt_mod = @import("metal_runtime.zig");
 const q38_nv = @import("qwen38_verify.zig");
 const shaders = @import("shaders.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 const mtl = shim.c_api;
 
@@ -469,16 +470,7 @@ fn refreshRingCacheB(e: *DFlash2Impl, rings: [*]const DFlash2RingLayerView) void
     resolveRing(e, rings, &e.cached_ring_k_b, &e.cached_ring_v_b);
 }
 
-var u4_min_h_cached: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
-
-fn df2U4MinH() i32 {
-    const v = u4_min_h_cached.load(.acquire);
-    if (v >= 0) return v;
-    const val = vc.envInt("DMLX_DF2_U4_MIN_H", 4096);
-    const out: i32 = if (val > 0) val else 4096;
-    u4_min_h_cached.store(out, .release);
-    return out;
-}
+const DF2_U4_MIN_H: i32 = 4096;
 
 fn copyEmbedRow(e: *const DFlash2Impl, dst_row: [*]u8, tid: u32) void {
     const hu: usize = @intCast(e.H);
@@ -583,7 +575,7 @@ fn encQmmM16CachedF(
     }
     const is_q4_weight = (q == &e.lm_head or e.draft_bits == 4);
     if (e.prefill_gemm != null and is_q4_weight and
-        (is_f32_out == 0 or input_is_f16 != 0) and M >= 1 and e.H >= df2U4MinH() and
+        (is_f32_out == 0 or input_is_f16 != 0) and M >= 1 and e.H >= DF2_U4_MIN_H and
         N_cur >= 256 and q.k > 0 and (q.k & 63) == 0)
     {
         encGenericQ4(e, enc, ec, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, input_is_f16, is_f32_out);
@@ -682,7 +674,7 @@ fn encLmHeadF(
     input_is_f16: i32,
 ) void {
     if (e.prefill_gemm != null and
-        ((e.is_generic_q4 and M >= 1) or (e.H >= df2U4MinH() and M >= 2 and M <= 16)) and
+        ((e.is_generic_q4 and M >= 1) or (e.H >= DF2_U4_MIN_H and M >= 2 and M <= 16)) and
         q.k > 0 and (q.k & 63) == 0)
     {
         encGenericQ4(e, enc, ec, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, input_is_f16, 0);
@@ -1568,7 +1560,7 @@ fn encodeObserveBody(
         encDf2GatherTap(e, ce, tap_gpu, accepted_path, k, tap_rows_total);
     }
 
-    const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= df2U4MinH());
+    const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= DF2_U4_MIN_H);
     encodeObserveProjections(e, enc, ec, e.buf_tap_gather, 0, k, use_u4_obs);
 
     const nl: usize = @intCast(e.num_layers);
@@ -1716,7 +1708,7 @@ pub export fn dflash2_native_observe_decode_batch(
         encDf2GatherTap(e, ce, tap_gpu, &flat_paths, k_tot, tap_rows_total);
     }
 
-    const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= df2U4MinH());
+    const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= DF2_U4_MIN_H);
     encodeObserveProjections(e, enc, &ec, e.buf_tap_gather, 0, k_tot, use_u4_obs);
 
     const kv_dim = e.nkv * e.hd;
@@ -1780,7 +1772,7 @@ pub export fn dflash2_native_observe_prefill(
         if (off > 0) mtl.dmlx_mtl_enc_barrier(enc);
 
         const in_base = tap_slice.offset + @as(usize, @intCast(start_row + off)) * row_bytes;
-        const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= df2U4MinH());
+        const use_u4_obs = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= DF2_U4_MIN_H);
         encodeObserveProjections(e, enc, &ec, tap_slice.buf, in_base, b_cur, use_u4_obs);
 
         const fed_cur: i64 = fed_start + @as(i64, off);
@@ -1799,21 +1791,12 @@ pub export fn dflash2_native_observe_prefill(
 }
 
 var prof_flag_cached: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
-var full_blk_flag_cached: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 
 fn df2ProfEnabled() bool {
     const v = prof_flag_cached.load(.acquire);
     if (v >= 0) return v != 0;
-    const enabled: i32 = if (std.c.getenv("DMLX_DF2_PROF") != null) 1 else 0;
+    const enabled: i32 = if (runtime_config.decodeProfEnabled()) 1 else 0;
     prof_flag_cached.store(enabled, .release);
-    return enabled != 0;
-}
-
-fn df2FullBlockEnabled() bool {
-    const v = full_blk_flag_cached.load(.acquire);
-    if (v >= 0) return v != 0;
-    const enabled: i32 = if (std.c.getenv("DMLX_DF2_FULL_BLOCK") != null) 1 else 0;
-    full_blk_flag_cached.store(enabled, .release);
     return enabled != 0;
 }
 
@@ -1965,7 +1948,7 @@ fn encodeDf2LayerStack(
     }
 
     const ce = vc.CmdEncoder.init(enc, ec);
-    const min_h_u4 = df2U4MinH();
+    const min_h_u4 = DF2_U4_MIN_H;
     for (0..nl) |l| {
         const wl = &e.layers[l];
         if (l == 0 or e.pso_conv_finish_add_rmsnorm == null) {
@@ -2123,7 +2106,7 @@ fn draftFrontImpl(
     var p_readback: f64 = 0;
     var prof_tp: f64 = t0;
 
-    const L: i32 = if (e.block_size == 16 and !df2FullBlockEnabled() and max_nodes > 0 and max_nodes <= 7) 8 else e.block_size;
+    const L: i32 = if (e.block_size == 16 and max_nodes > 0 and max_nodes <= 7) 8 else e.block_size;
     const P: i32 = L - 1;
     const lu: usize = @intCast(L);
 
@@ -2170,7 +2153,7 @@ fn draftFrontImpl(
     const total_kv: u32 = @intCast(ctx_len + L);
     const n_splits_arr = [1]u32{if (total_kv <= 512) 1 else if (total_kv <= 1024) 8 else if (total_kv <= 2064) 16 else 32};
     const P_eff_pre: i32 = if (max_nodes > 0 and max_nodes < P) max_nodes else P;
-    const min_h_u4 = df2U4MinH();
+    const min_h_u4 = DF2_U4_MIN_H;
     const use_f16_df2: i32 = if (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= min_h_u4 and
         L >= 2 and L <= 16 and P_eff_pre >= 2 and e.sel_rank >= 256 and
         (e.H & 127) == 0 and e.pso_conv_finish_add_rmsnorm != null) 1 else 0;
@@ -2418,7 +2401,7 @@ fn draftFrontChunk(
         mtl.dmlx_mtl_enc_barrier(enc);
     }
 
-    const use_batch_f16: i32 = if ((e.is_generic_q4 or (e.draft_bits == 4 and e.H >= df2U4MinH())) and
+    const use_batch_f16: i32 = if ((e.is_generic_q4 or (e.draft_bits == 4 and e.H >= DF2_U4_MIN_H)) and
         e.prefill_gemm != null and (e.H & 127) == 0 and e.pso_conv_finish_add_rmsnorm != null) 1 else 0;
     const stride_h: usize = 8 * @as(usize, @intCast(e.H)) * 2;
     const single_gemm = (use_batch_f16 != 0 or e.is_generic_q4);

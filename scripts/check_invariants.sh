@@ -119,8 +119,8 @@ for rel in sorted(zig_files):
             fail("no-bare-pread", f"{rel}:{lineno}: bare `std.c.pread(` (use safetensors.preadFullFd)")
         if rel not in allowed_pwrite and re_raw_pwrite.search(code):
             fail("no-bare-pwrite", f"{rel}:{lineno}: bare `std.c.pwrite(` (use nvme_kv_tier.pwriteFullFd)")
-        if rel != "src/runtime_config.zig" and re_kv_q8.search(code):
-            fail("single-kv-q8-config", f"{rel}:{lineno}: KV Q8 env/config must live exclusively in src/runtime_config.zig")
+        if re_kv_q8.search(code):
+            fail("no-legacy-kv-q8", f"{rel}:{lineno}: legacy DMLX_KV_Q8 / kvQ8EnvEnabled removed (use DMLX_KV_QUANT / runtime_config.kvQuantPolicy)")
 
 for rel in sorted(metal_objc_files):
     with open(rel, "r", encoding="utf-8") as fh:

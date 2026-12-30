@@ -495,7 +495,7 @@ var prefill_gemm64_cached: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1
 pub export fn dmlx_rt_prefill_gemm64_enabled() callconv(.c) i32 {
     const v = prefill_gemm64_cached.load(.acquire);
     if (v >= 0) return v;
-    const raw = std.c.getenv("DMLX_PREFILL_GEMM64") orelse std.c.getenv("DMLX_QWEN4_PREFILL_GEMM64");
+    const raw = std.c.getenv("DMLX_PREFILL_GEMM64");
     const enabled: i32 = if (raw) |p| (if (p[0] == '0') 0 else 1) else 1;
     prefill_gemm64_cached.store(enabled, .release);
     return enabled;

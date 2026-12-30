@@ -16,6 +16,7 @@ const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
 const q4_ane_mod = @import("qwen4_ane.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 const mtl = shim.c_api;
 pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
@@ -395,7 +396,6 @@ const Ink2EngineImpl = struct {
     p_moe_nvfp4_down: ?*anyopaque = null,
     p_moe_mxfp8_gate_up: ?*anyopaque = null,
     p_moe_mxfp8_down: ?*anyopaque = null,
-    p_moe_reduce_post_mlp_conv: ?*anyopaque = null,
     p_post_mlp_conv_res: ?*anyopaque = null,
     p_commit_conv_batch: ?*anyopaque = null,
     p_commit_kv: ?*anyopaque = null,
@@ -1223,18 +1223,10 @@ inline fn maybeBarrier(enc: *anyopaque, prof: *const Ink2Prof) void {
     if (!prof.enabled) mtl.dmlx_mtl_enc_barrier(enc);
 }
 
-var fuse_reduce_cached: i8 = -1;
-fn fuseReduceEnabled() bool {
-    if (fuse_reduce_cached < 0) {
-        fuse_reduce_cached = if (std.c.getenv("DMLX_INK2_FUSE_REDUCE") != null) 1 else 0;
-    }
-    return fuse_reduce_cached != 0;
-}
-
 var gpu_commit_cached: i8 = -1;
 fn gpuCommitEnabled() bool {
     if (gpu_commit_cached < 0) {
-        gpu_commit_cached = if (std.c.getenv("DMLX_INK2_NO_GPU_COMMIT") == null) 1 else 0;
+        gpu_commit_cached = if (runtime_config.gpuCommitEnabled()) 1 else 0;
     }
     return gpu_commit_cached != 0;
 }
@@ -1526,22 +1518,12 @@ fn encodeVisit(
         enc = enc_p.*.?;
     }
 
-    if (fuseReduceEnabled() and eng.p_moe_reduce_post_mlp_conv != null) {
-        const ce = vc.CmdEncoder.init(enc, ec);
-        for (0..n_slots) |slot| {
-            const row_off: usize = @intCast(slot_row_off[slot]);
-            const sL: u32 = @intCast(slot_L[slot]);
-            const cst3 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 3);
-            ce.runTg(eng.p_moe_reduce_post_mlp_conv, .{ vc.bo(eng.buf_moe_pair_out, row_off * @as(usize, @intCast(eng.top_k)) * @as(usize, H) * 2), vc.bo(eng.buf_rw, row_off * @as(usize, @intCast(eng.top_k)) * 4), vc.bo(cst3.buf orelse cin3.buf, if (cst3.buf != null) cst3.offset else 0), lb.post_mlp_conv_w_bf16, vc.bo(eng.buf_residual, row_off * @as(usize, H) * 4), eng.buf_conv_idx[slot], vc.bo(cin3.buf, cin3.off + row_off * @as(usize, H) * 2), vc.bo(eng.buf_h, row_off * @as(usize, H) * 2), [4]u32{ H, @intCast(eng.top_k), sL, if (cst3.buf != null) 1 else 0 } }, .{ (H + 31) / 32, 1, 1 }, .{ 32, 1, 1 });
-        }
-    } else {
-        const h4 = H >> 2;
-        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_moe_reduce_vec4, .{ eng.buf_moe_pair_out, eng.buf_rw, cin3, [2]u32{ h4, @intCast(eng.top_k) } }, .{ (h4 + 255) / 256, Lu, 1 }, .{ 256, 1, 1 });
-        maybeBarrier(enc, prof);
-        for (0..n_slots) |slot| {
-            const cst3 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 3);
-            encodeInk2PostMlpConvRes(enc, ec, eng, cin3, cst3, if (cst3.buf != null) 1 else 0, lb, eng.buf_residual, eng.buf_conv_idx[slot], eng.buf_h, @intCast(slot_row_off[slot]), @intCast(slot_L[slot]));
-        }
+    const h4 = H >> 2;
+    vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_moe_reduce_vec4, .{ eng.buf_moe_pair_out, eng.buf_rw, cin3, [2]u32{ h4, @intCast(eng.top_k) } }, .{ (h4 + 255) / 256, Lu, 1 }, .{ 256, 1, 1 });
+    maybeBarrier(enc, prof);
+    for (0..n_slots) |slot| {
+        const cst3 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 3);
+        encodeInk2PostMlpConvRes(enc, ec, eng, cin3, cst3, if (cst3.buf != null) 1 else 0, lb, eng.buf_residual, eng.buf_conv_idx[slot], eng.buf_h, @intCast(slot_row_off[slot]), @intCast(slot_L[slot]));
     }
     maybeBarrier(enc, prof);
     if (prof.enabled) {
@@ -1840,7 +1822,7 @@ fn verifyTreeBatchImpl(
     }
 
     const t0 = vc.nowMs();
-    var prof = Ink2Prof{ .enabled = std.c.getenv("DMLX_INK2_PROFILE") != null };
+    var prof = Ink2Prof{ .enabled = runtime_config.decodeProfEnabled() };
 
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -1;
     defer shim.release(&cb);
@@ -2609,7 +2591,6 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_moe_nvfp4_down", .kernel = "ink2_moe_nvfp4_down" },
         .{ .field = "p_moe_mxfp8_gate_up", .kernel = "ink2_moe_mxfp8_gate_up", .required = false },
         .{ .field = "p_moe_mxfp8_down", .kernel = "ink2_moe_mxfp8_down", .required = false },
-        .{ .field = "p_moe_reduce_post_mlp_conv", .kernel = "ink2_moe_reduce_post_mlp_conv", .required = false },
         .{ .field = "p_post_mlp_conv_res", .kernel = "ink2_post_mlp_conv_res", .required = false },
         .{ .field = "p_commit_conv_batch", .kernel = "dmlx_commit_conv_batch_bf16" },
         .{ .field = "p_commit_kv", .kernel = "ink2_commit_kv", .required = false },
@@ -2975,7 +2956,7 @@ pub export fn inkling2_native_prefill_chunk(
         tau_dst[r] = 1.0 + eng.log_scaling_alpha * @log(cl);
     }
 
-    var prof = Ink2Prof{ .enabled = std.c.getenv("DMLX_INK2_PF_PROFILE") != null };
+    var prof = Ink2Prof{ .enabled = runtime_config.prefillProfEnabled() };
     const enc_conc: i32 = if (prof.enabled) 0 else 1;
     const t0 = vc.nowMs();
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -1;

@@ -126,15 +126,15 @@ most one DeepSeek server instance.
 - Runtime toggles: `DMLX_ANE=0|1` overrides ANE prefill offload (on Apple NAX,
   sparse MoE >=64 experts defaults ANE off; dense keeps 2560-aligned ANE+NAX
   with `min_chunk=512`); `DMLX_METAL_MPP=0|1` controls Metal 4 MPP GEMM;
-  `DMLX_KV_Q8=1` or `--kv-quant q8|q4|bf16` selects KV quantization;
+  `DMLX_KV_QUANT=q8|q4|bf16` or `--kv-quant q8|q4|bf16` selects KV quantization;
   `DMLX_PREFIX_L2=0` disables NVMe L2 prefix snapshots; `--prefix-cache-mb 0` or
   `--prefix-cache-entries 0` disables both L1 RAM and L2 NVMe prefix caching
   (required for cold prefill measurement); `dmlx benchmark` disables prefix
   caching by default (`--keep-prefix-cache` opts into cache-hit timing);
   `DMLX_MODEL_HOME` overrides the model cache directory.
 - Prefix caching & zero-wait restarts: in-memory multi-slot LRU prefix cache
-  scales automatically with system RAM; disk-persisted snapshots live under
-  `~/.cache/dmlx/snaps` (`DMLX_QWEN38_SNAP_DIR`); startup warmup replays the
+  scales automatically with system RAM; disk-persisted L2 snapshots live under
+  `~/.cache/dmlx/prefix_l2` (`DMLX_PREFIX_L2_DIR`); startup warmup replays the
   largest chat request body at `~/.cache/dmlx/last_chat.json` (`DMLX_PROMPT_DUMP`)
   with `max_tokens=1` ~3s after startup.
 

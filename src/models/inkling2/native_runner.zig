@@ -500,37 +500,14 @@ pub const Inkling2NativeRunner = struct {
         b2_budget: usize = 6,
 
         fn load() RuntimeFlags {
-            const df2_nodes: usize = if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw|
-                @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 7, 7))
-            else
-                7;
-            const b2_nodes: ?usize = blk_n: {
-                if (std.c.getenv("DMLX_INK2_B2_NODES")) |raw| {
-                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                        break :blk_n @max(@as(usize, 1), @min(v, 7));
-                    } else |_| {}
-                }
-                break :blk_n null;
-            };
-            const pair_joint: bool = if (std.c.getenv("DMLX_INK2_PAIR_JOINT")) |raw|
-                !std.mem.eql(u8, std.mem.span(raw), "0")
-            else
-                (b2_nodes == null);
-            const b2_budget: usize = blk_b: {
-                if (std.c.getenv("DMLX_INK2_B2_BUDGET")) |raw| {
-                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                        break :blk_b @max(@as(usize, 2), @min(v, 14));
-                    } else |_| {}
-                }
-                break :blk_b 6;
-            };
+            const b2_nodes = runtime_config.specB2Nodes(7);
             return .{
-                .spec_profile = std.c.getenv("DMLX_INK2_SPEC_PROFILE") != null,
-                .allow_reject_sample = std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null,
-                .df2_tree_nodes = df2_nodes,
+                .spec_profile = runtime_config.specProfEnabled(),
+                .allow_reject_sample = runtime_config.specRejectSample(true),
+                .df2_tree_nodes = runtime_config.specTreeNodes(7) orelse 7,
                 .b2_nodes_override = b2_nodes,
-                .use_pair_joint = pair_joint,
-                .b2_budget = b2_budget,
+                .use_pair_joint = runtime_config.specPairJoint(b2_nodes == null),
+                .b2_budget = runtime_config.specB2Budget(14) orelse 6,
             };
         }
     };

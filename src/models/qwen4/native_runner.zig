@@ -159,32 +159,12 @@ pub const Qwen4NativeRunner = struct {
         b2_budget_override: ?usize = null,
 
         fn load() RuntimeFlags {
-            const b2_nodes: ?usize = blk_n: {
-                if (std.c.getenv("DMLX_Q4_B2_NODES")) |raw| {
-                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                        break :blk_n @max(@as(usize, 1), @min(v, 7));
-                    } else |_| {}
-                }
-                break :blk_n null;
-            };
-            const pair_joint: bool = if (std.c.getenv("DMLX_Q4_PAIR_JOINT")) |raw| blk_pj: {
-                const s = std.mem.span(raw);
-                break :blk_pj std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
-            } else false;
-            const b2_budget: ?usize = blk_b: {
-                if (std.c.getenv("DMLX_Q4_B2_BUDGET")) |raw| {
-                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                        break :blk_b @max(@as(usize, 2), @min(v, 10));
-                    } else |_| {}
-                }
-                break :blk_b null;
-            };
             return .{
-                .allow_reject_sample = std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null,
-                .dspine2_full_vocab = std.c.getenv("DMLX_DSPINE2_FULL_VOCAB") != null,
-                .b2_nodes_override = b2_nodes,
-                .use_pair_joint = pair_joint,
-                .b2_budget_override = b2_budget,
+                .allow_reject_sample = runtime_config.specRejectSample(true),
+                .dspine2_full_vocab = runtime_config.envFlagSet("DMLX_DSPINE2_FULL_VOCAB"),
+                .b2_nodes_override = runtime_config.specB2Nodes(7),
+                .use_pair_joint = runtime_config.specPairJoint(false),
+                .b2_budget_override = runtime_config.specB2Budget(10),
             };
         }
     };
@@ -1942,7 +1922,7 @@ pub const Qwen4NativeRunner = struct {
         } else if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             // Qwen4's 248K vocab makes draftPairJoint's max_per=4 (8 lm_head rows) slower than
             // symmetric draftBatch (3+3 = 6 lm_head rows) and starves T>0 slots in mixed batches.
-            // Keep pair-joint opt-in via DMLX_Q4_PAIR_JOINT=1 while using NativeCalibration for sizing.
+            // Keep pair-joint opt-in via DMLX_SPEC_PAIR_JOINT=1 while using NativeCalibration for sizing.
             const b2_budget: usize = self.flags.b2_budget_override orelse @max(@as(usize, 2), @min(cal_rec.total_draft_budget, 10));
             const pair_cfg = if (B == 2 and n_df2 == 2) native_spec.extractPairTempsTopP(sample_params, need_df2_idx[0], need_df2_idx[1]) else native_spec.PairSampleConfig{ .temps = .{ 0.0, 0.0 }, .top_ps = .{ 1.0, 1.0 } };
             try df2.draftForBatch(

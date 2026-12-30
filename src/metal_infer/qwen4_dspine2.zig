@@ -16,6 +16,7 @@ const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
 const draft_tree = @import("../models/common/draft_tree.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 const mtl = shim.c_api;
 
@@ -1486,7 +1487,7 @@ pub fn qwen4_dspine2_draft_step(
     }
 
     out.gpu_ms = vc.nowMs() - t0;
-    if (e.prof_flag < 0) e.prof_flag = if (std.c.getenv("DMLX_DSPINE2_PROF") != null) 1 else 0;
+    if (e.prof_flag < 0) e.prof_flag = if (runtime_config.decodeProfEnabled()) 1 else 0;
     if (e.prof_flag > 0) {
         e.prof_n += 1;
         e.prof_sum += out.gpu_ms;

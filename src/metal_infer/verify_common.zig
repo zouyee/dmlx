@@ -651,13 +651,6 @@ pub inline fn bf16ToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
 
-pub fn envInt(name: [*:0]const u8, default_val: i32) i32 {
-    const raw = std.c.getenv(name) orelse return default_val;
-    const s = std.mem.span(raw);
-    if (s.len == 0) return default_val;
-    return std.fmt.parseInt(i32, s, 10) catch default_val;
-}
-
 pub inline fn bufBytes(buf: ?*anyopaque) [*]u8 {
     return @ptrCast(mtl.dmlx_mtl_buf_contents(buf).?);
 }

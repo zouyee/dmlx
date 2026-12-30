@@ -1978,63 +1978,6 @@ kernel void ink2_pf_moe_reduce_vec4(
         bfloat16_t(tot.x), bfloat16_t(tot.y), bfloat16_t(tot.z), bfloat16_t(tot.w));
 }
 
-// Fused MoE weighted reduce + post-MLP static conv + residual add for one slot.
-// Eliminates 52 dispatches, 52 barriers, and 52 [L, H] intermediate round-trips per verify step.
-kernel void ink2_moe_reduce_post_mlp_conv(
-    const device bfloat16_t* pair_out [[buffer(0)]], // [sL * TOPK, H] bf16 (slice for this slot)
-    const device float* rw            [[buffer(1)]], // [sL * TOPK] f32
-    const device bfloat16_t* st       [[buffer(2)]], // [3, H] bf16
-    const device bfloat16_t* w        [[buffer(3)]], // [H, 4] bf16
-    const device float* res           [[buffer(4)]], // [sL, H] f32
-    const device int* idx             [[buffer(5)]], // [sL * 4] i32
-    device bfloat16_t* conv_tape_out  [[buffer(6)]], // [sL, H] bf16 (for commit_conv)
-    device bfloat16_t* out_h          [[buffer(7)]], // [sL, H] bf16
-    constant uint* params             [[buffer(8)]], // [H, topk, sL, has_state]
-    uint ch                           [[thread_position_in_grid]]
-) {
-    const uint H = params[0];
-    const uint TOPK = params[1];
-    const uint sL = params[2];
-    const uint has_state = params[3];
-    if (ch >= H) return;
-
-    bfloat16_t e_out[MAX_L];
-    for (uint l = 0u; l < sL; ++l) {
-        float tot = 0.0f;
-        for (uint k = 0u; k < TOPK; ++k) {
-            const uint p = l * TOPK + k;
-            tot += float(pair_out[ulong(p) * ulong(H) + ch]) * rw[p];
-        }
-        const bfloat16_t ev = bfloat16_t(tot);
-        e_out[l] = ev;
-        conv_tape_out[ulong(l) * ulong(H) + ch] = ev;
-    }
-
-    const float inv_denom = 1.0f / metal::sqrt(5.0f);
-    const float w0 = float(w[ulong(ch) * 4u + 0u]);
-    const float w1 = float(w[ulong(ch) * 4u + 1u]);
-    const float w2 = float(w[ulong(ch) * 4u + 2u]);
-    const float w3 = float(w[ulong(ch) * 4u + 3u]);
-    const bfloat16_t s0 = has_state ? st[0u * ulong(H) + ch] : bfloat16_t(0.0f);
-    const bfloat16_t s1 = has_state ? st[1u * ulong(H) + ch] : bfloat16_t(0.0f);
-    const bfloat16_t s2 = has_state ? st[2u * ulong(H) + ch] : bfloat16_t(0.0f);
-
-    for (uint l = 0u; l < sL; ++l) {
-        const uint wi0 = uint(idx[l * 4u + 0u]);
-        const uint wi1 = uint(idx[l * 4u + 1u]);
-        const uint wi2 = uint(idx[l * 4u + 2u]);
-        const uint wi3 = uint(idx[l * 4u + 3u]);
-        const bfloat16_t v0 = (wi0 == 0u) ? s0 : ((wi0 == 1u) ? s1 : ((wi0 == 2u) ? s2 : e_out[wi0 - 3u]));
-        const bfloat16_t v1 = (wi1 == 0u) ? s0 : ((wi1 == 1u) ? s1 : ((wi1 == 2u) ? s2 : e_out[wi1 - 3u]));
-        const bfloat16_t v2 = (wi2 == 0u) ? s0 : ((wi2 == 1u) ? s1 : ((wi2 == 2u) ? s2 : e_out[wi2 - 3u]));
-        const bfloat16_t v3 = (wi3 == 0u) ? s0 : ((wi3 == 1u) ? s1 : ((wi3 == 2u) ? s2 : e_out[wi3 - 3u]));
-        const float acc = float(v0) * w0 + float(v1) * w1 + float(v2) * w2 + float(v3) * w3;
-        const float conv = float(bfloat16_t(acc));
-        const float post = float(bfloat16_t((conv + float(e_out[l])) * inv_denom));
-        out_h[ulong(l) * ulong(H) + ch] = bfloat16_t(res[ulong(l) * ulong(H) + ch] + post);
-    }
-}
-
 kernel void ink2_post_mlp_conv_res(
     const device bfloat16_t* x     [[buffer(0)]],
     const device bfloat16_t* st    [[buffer(1)]],

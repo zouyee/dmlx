@@ -184,7 +184,7 @@ pub fn adaptiveSpecMaxBatchSlotsForHeadroom(total_ram_bytes: usize, base_footpri
 
 /// Resolve effective max concurrent slots for speculative batching.
 /// Priority: CLI `--spec-max-batch` > `DMLX_SPEC_MAX_BATCH` >
-/// legacy `DMLX_MTP_MAX_BATCH` > adaptive RAM + headroom tier. Clamped to [1, cap].
+/// adaptive RAM + headroom tier. Clamped to [1, cap].
 pub fn specMaxBatchSlots(explicit_cli: ?usize, cap: usize) SpecBatchLimit {
     return specMaxBatchSlotsWithFootprint(explicit_cli, cap, 0);
 }
@@ -196,9 +196,6 @@ pub fn specMaxBatchSlotsWithFootprint(explicit_cli: ?usize, cap: usize, base_foo
     }
     if (envUsize("DMLX_SPEC_MAX_BATCH")) |n| {
         return .{ .max_slots = @max(@as(usize, 1), @min(n, hi)), .explicit = true, .source = "DMLX_SPEC_MAX_BATCH" };
-    }
-    if (envUsize("DMLX_MTP_MAX_BATCH")) |n| {
-        return .{ .max_slots = @max(@as(usize, 1), @min(n, hi)), .explicit = true, .source = "DMLX_MTP_MAX_BATCH" };
     }
     const auto_n = adaptiveSpecMaxBatchSlotsForHeadroom(expert_residency.detectTotalRamBytes(), base_footprint_bytes);
     return .{ .max_slots = @max(@as(usize, 1), @min(auto_n, hi)), .explicit = false, .source = "auto" };
@@ -220,8 +217,8 @@ pub fn adaptiveSpecBatchNodes(active_count: usize, max_total_rows: usize) usize 
     return @max(@as(usize, 1), @min(target, max_from_budget));
 }
 
-/// Resolve per-slot draft node count. Explicit `DMLX_SPEC_BATCH_NODES` (or
-/// legacy `DMLX_DF2_BATCH_NODES`) overrides the adaptive curve.
+/// Resolve per-slot draft node count. Explicit `DMLX_SPEC_BATCH_NODES`
+/// overrides the adaptive curve.
 pub fn specBatchNodes(active_count: usize, max_total_rows: usize) BatchNodesConfig {
     const row_budget = if (active_count > 0) max_total_rows / active_count else max_total_rows;
     const max_from_budget = if (row_budget > 1) row_budget - 1 else 1;
@@ -230,13 +227,6 @@ pub fn specBatchNodes(active_count: usize, max_total_rows: usize) BatchNodesConf
             .nodes = @max(@as(usize, 1), @min(@min(n, 7), max_from_budget)),
             .explicit = true,
             .source = "DMLX_SPEC_BATCH_NODES",
-        };
-    }
-    if (envUsize("DMLX_DF2_BATCH_NODES")) |n| {
-        return .{
-            .nodes = @max(@as(usize, 1), @min(@min(n, 7), max_from_budget)),
-            .explicit = true,
-            .source = "DMLX_DF2_BATCH_NODES",
         };
     }
     return .{
@@ -274,7 +264,7 @@ pub const KvQuantConfig = struct {
 };
 
 /// Resolve effective KV cache quantization policy.
-/// Priority: explicit CLI `--kv-quant` > `DMLX_KV_QUANT` > legacy `DMLX_KV_Q8` > default (`q8`).
+/// Priority: explicit CLI `--kv-quant` > `DMLX_KV_QUANT` > default (`q8`).
 /// Both `dmlx serve` and standalone native runners query this function so there is
 /// no default split between server mode and direct native execution.
 pub fn kvQuantPolicy(explicit_cli_bits: ?u8, explicit_cli_gs: ?usize) KvQuantConfig {
@@ -292,15 +282,6 @@ pub fn kvQuantPolicy(explicit_cli_bits: ?u8, explicit_cli_gs: ?usize) KvQuantCon
         if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "8")) {
             return .{ .bits = 8, .group_size = 64, .explicit = true, .source = "DMLX_KV_QUANT" };
         }
-    }
-    if (envStr("DMLX_KV_Q8")) |s| {
-        const off = s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N';
-        return .{
-            .bits = if (off) 16 else 8,
-            .group_size = 64,
-            .explicit = true,
-            .source = "DMLX_KV_Q8",
-        };
     }
     return .{ .bits = 8, .group_size = 64, .explicit = false, .source = "default(q8)" };
 }
@@ -446,9 +427,19 @@ pub fn warmupMaxTokens() ?usize {
 // Chat template, Prefix Cache & Paged KV policies
 // ------------------------------------------------------------------
 
+fn envBoolWithDefault(name: [*:0]const u8, default_val: bool) bool {
+    const s = envStr(name) orelse return default_val;
+    if (s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N' or std.ascii.eqlIgnoreCase(s, "off")) {
+        return false;
+    }
+    if (s[0] == '1' or s[0] == 't' or s[0] == 'T' or s[0] == 'y' or s[0] == 'Y' or std.ascii.eqlIgnoreCase(s, "on")) {
+        return true;
+    }
+    return default_val;
+}
+
 fn envBoolDefaultTrue(name: [*:0]const u8) bool {
-    const s = envStr(name) orelse return true;
-    return !(s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N');
+    return envBoolWithDefault(name, true);
 }
 
 /// Honor `DMLX_CHAT_EMPTY_THINK` for thinking-capable chat models.
@@ -560,6 +551,66 @@ pub fn chunkPrefillTokenLimit() usize {
         return if (v == 0) 0 else @max(@as(usize, 64), @min(v, 1024));
     }
     return 256;
+}
+
+/// Unified operator-level decode/verify profiling gate (`DMLX_DECODE_PROF=1`).
+pub fn decodeProfEnabled() bool {
+    return envFlagSet("DMLX_DECODE_PROF");
+}
+
+/// Unified operator-level prefill profiling gate (`DMLX_PREFILL_PROF=1`).
+pub fn prefillProfEnabled() bool {
+    return envFlagSet("DMLX_PREFILL_PROF");
+}
+
+/// Unified speculative per-round summary profiling gate (`DMLX_SPEC_PROF=1`).
+pub fn specProfEnabled() bool {
+    return envFlagSet("DMLX_SPEC_PROF");
+}
+
+/// Unified speculative draft-tree node count override (`DMLX_SPEC_TREE_NODES`).
+pub fn specTreeNodes(max_cap: usize) ?usize {
+    const v = envUsize("DMLX_SPEC_TREE_NODES") orelse return null;
+    return @max(@as(usize, 1), @min(v, max_cap));
+}
+
+/// Unified B=2 per-slot draft node override (`DMLX_SPEC_B2_NODES`).
+pub fn specB2Nodes(max_cap: usize) ?usize {
+    const v = envUsize("DMLX_SPEC_B2_NODES") orelse return null;
+    return @max(@as(usize, 1), @min(v, max_cap));
+}
+
+/// Unified B=2 combined pair draft budget override (`DMLX_SPEC_B2_BUDGET`).
+pub fn specB2Budget(max_cap: usize) ?usize {
+    const v = envUsize("DMLX_SPEC_B2_BUDGET") orelse return null;
+    return @max(@as(usize, 2), @min(v, max_cap));
+}
+
+/// Unified B=2 pair-joint speculative mode (`DMLX_SPEC_PAIR_JOINT=0|1`).
+pub fn specPairJoint(default_val: bool) bool {
+    return envBoolWithDefault("DMLX_SPEC_PAIR_JOINT", default_val);
+}
+
+/// Unified speculative rejection-sampling policy (`DMLX_SPEC_REJECT_SAMPLE=0|1`).
+pub fn specRejectSample(default_val: bool) bool {
+    return envBoolWithDefault("DMLX_SPEC_REJECT_SAMPLE", default_val);
+}
+
+/// Unified suffix-automaton bypass minimum match length (`DMLX_SPEC_SAM_MIN`).
+pub fn specSamMin(default_val: usize) usize {
+    const v = envUsize("DMLX_SPEC_SAM_MIN") orelse return default_val;
+    return @max(@as(usize, 1), v);
+}
+
+/// Unified ANE prefill chunk size (`DMLX_ANE_CHUNK`), clamped to `[min_tokens, max_tokens]`.
+pub fn aneChunk(min_tokens: usize, max_tokens: usize) usize {
+    const v = envUsize("DMLX_ANE_CHUNK") orelse return max_tokens;
+    return @max(min_tokens, @min(v, max_tokens));
+}
+
+/// Unified GPU-chained speculative accept+commit switch (`DMLX_NO_GPU_COMMIT=1` disables).
+pub fn gpuCommitEnabled() bool {
+    return !envFlagSet("DMLX_NO_GPU_COMMIT");
 }
 
 // ------------------------------------------------------------------
@@ -700,15 +751,11 @@ pub fn parseDenseAneGpuInterOverride(raw: []const u8, inter: u32) ?u32 {
 }
 
 /// Single source of truth for dense ANE/GPU FFN intermediate-channel split.
-/// Priority: `DMLX_ANE_GPU_INTER` > `DMLX_ANE_HYBRID_SPLIT` > hardware auto policy.
+/// Priority: `DMLX_ANE_GPU_INTER` > hardware auto policy.
 pub fn resolveDenseAneInter(inter: u32, full_when_fits: bool) u32 {
-    const ane_cap: u32 = 20480;
     if (envStr("DMLX_ANE_GPU_INTER")) |raw| {
         if (parseDenseAneGpuInterOverride(raw, inter)) |ane_i| return ane_i;
         std.log.warn("invalid DMLX_ANE_GPU_INTER='{s}' for inter={d}; falling back to auto", .{ raw, inter });
-    }
-    if (envFlagSet("DMLX_ANE_HYBRID_SPLIT") and inter > 2048) {
-        return @min(inter - 2048, ane_cap);
     }
     return resolveDenseAneInterAuto(inter, full_when_fits);
 }
@@ -721,16 +768,11 @@ pub const MetalMppPolicy = struct {
 
 /// Single source of truth for Metal 4 MPP (`MetalPerformancePrimitives`)
 /// dense Prefill GEMM dispatch (macOS 26+).
-/// Priority: `DMLX_METAL_MPP=0|1` > `DMLX_DISABLE_MPP=1` > auto (enabled).
+/// Priority: `DMLX_METAL_MPP=0|1` > auto (enabled).
 pub fn metalMppPolicy() MetalMppPolicy {
     if (envStr("DMLX_METAL_MPP")) |v| {
         const enabled = !std.mem.eql(u8, v, "0") and !std.ascii.eqlIgnoreCase(v, "false") and !std.ascii.eqlIgnoreCase(v, "off");
         return .{ .enabled = enabled, .explicit = true, .source = "DMLX_METAL_MPP" };
-    }
-    if (envStr("DMLX_DISABLE_MPP")) |v| {
-        if (!std.mem.eql(u8, v, "0")) {
-            return .{ .enabled = false, .explicit = true, .source = "DMLX_DISABLE_MPP" };
-        }
     }
     return .{ .enabled = true, .explicit = false, .source = "auto" };
 }
@@ -741,7 +783,7 @@ pub fn metalMppEnabled() bool {
 
 /// Hardware-aware Metal 4 MPP FlashAttention policy:
 /// - Explicit `DMLX_METAL_ATTN_MPP=0|1` overrides auto (when Metal 4 is supported).
-/// - Global `DMLX_METAL_MPP=0` / `DMLX_DISABLE_MPP=1` disables MPP attention too.
+/// - Global `DMLX_METAL_MPP=0` disables MPP attention too.
 /// - Auto: enabled for all head_dims on Apple NAX GPUs (`has_nax == true`), and for
 ///   `head_dim >= 256` on non-NAX Metal 4 GPUs (eliminating HD=512 register spill for
 ///   ~2.0-2.2x speedup and accelerating HD=256 PagedKV, while keeping HD=128 on Metal 3.1
@@ -903,4 +945,24 @@ test "prefixCacheByteBudgetForRam and parseChatReasoningEffort cover valid tiers
     try std.testing.expectEqualStrings("xhigh", parseChatReasoningEffort("xhigh").?);
     try std.testing.expectEqualStrings("none", parseChatReasoningEffort("none").?);
     try std.testing.expectEqual(@as(?[]const u8, null), parseChatReasoningEffort("invalid"));
+
+    if (envStr("DMLX_DECODE_PROF") == null) {
+        try std.testing.expect(!decodeProfEnabled());
+    }
+    if (envStr("DMLX_PREFILL_PROF") == null) {
+        try std.testing.expect(!prefillProfEnabled());
+    }
+    if (envStr("DMLX_SPEC_PROF") == null) {
+        try std.testing.expect(!specProfEnabled());
+    }
+    if (envStr("DMLX_SPEC_REJECT_SAMPLE") == null) {
+        try std.testing.expect(specRejectSample(true));
+        try std.testing.expect(!specRejectSample(false));
+    }
+    if (envStr("DMLX_ANE_CHUNK") == null) {
+        try std.testing.expectEqual(@as(usize, 1024), aneChunk(256, 1024));
+    }
+    if (envStr("DMLX_NO_GPU_COMMIT") == null) {
+        try std.testing.expect(gpuCommitEnabled());
+    }
 }

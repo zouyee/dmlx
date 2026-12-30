@@ -10,6 +10,7 @@
 const std = @import("std");
 const root = @import("root.zig");
 const memory_mod = @import("memory.zig");
+const runtime_config = @import("runtime_config.zig");
 const engine = @import("engine/root.zig");
 const unistd_c = @cImport(@cInclude("unistd.h"));
 
@@ -315,16 +316,7 @@ fn engineLoopRun(loop: *engine.EngineLoop) void {
 /// "server hangs after restart" bug). DMLX_WARMUP_MAX_TOKENS overrides the
 /// cap; 0 disables the warmup replay entirely.
 fn warmupMaxTokens() usize {
-    const cached = struct {
-        var v: ?usize = null;
-    };
-    if (cached.v) |v| return v;
-    var v: usize = 8192;
-    if (std.c.getenv("DMLX_WARMUP_MAX_TOKENS")) |s| {
-        v = std.fmt.parseInt(usize, std.mem.span(s), 10) catch 8192;
-    }
-    cached.v = v;
-    return v;
+    return runtime_config.warmupMaxTokens() orelse 8192;
 }
 
 fn warmupFromPromptDump(allocator: std.mem.Allocator, io: std.Io, port: u16) void {

@@ -16,6 +16,7 @@ const vc = @import("verify_common.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
 const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
+const runtime_config = @import("../runtime_config.zig");
 const attn_mod = @import("metal_prefill_attn.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
 const q4_ane_mod = @import("qwen4_ane.zig");
@@ -1031,7 +1032,7 @@ fn profStage(e: *Qwen4EngineImpl, do_prof: bool, acc: *f64, cb_p: *?*anyopaque, 
 var q4_gpu_commit_cached: i8 = -1;
 fn q4GpuCommitEnabled() bool {
     if (q4_gpu_commit_cached < 0) {
-        q4_gpu_commit_cached = if (std.c.getenv("DMLX_Q4_DISABLE_GPU_COMMIT") != null) 0 else 1;
+        q4_gpu_commit_cached = if (runtime_config.gpuCommitEnabled()) 1 else 0;
     }
     return q4_gpu_commit_cached != 0;
 }
@@ -1039,7 +1040,7 @@ fn q4GpuCommitEnabled() bool {
 var q4_prof_cached: i8 = -1;
 fn q4ProfEnabled() bool {
     if (q4_prof_cached < 0) {
-        q4_prof_cached = if (std.c.getenv("DMLX_Q4_PROF") != null) 1 else 0;
+        q4_prof_cached = if (runtime_config.decodeProfEnabled()) 1 else 0;
     }
     return q4_prof_cached != 0;
 }
@@ -1047,7 +1048,7 @@ fn q4ProfEnabled() bool {
 var q4_pf_prof_cached: i8 = -1;
 fn q4PfProfEnabled() bool {
     if (q4_pf_prof_cached < 0) {
-        q4_pf_prof_cached = if (std.c.getenv("DMLX_Q4_PF_PROF") != null) 1 else 0;
+        q4_pf_prof_cached = if (runtime_config.prefillProfEnabled()) 1 else 0;
     }
     return q4_pf_prof_cached != 0;
 }

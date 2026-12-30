@@ -62,7 +62,7 @@ Coding agents prepend a large static system prompt + tool schema (`pi` ~1.5K, `c
   3. **Batched snapshot clone/eval**: Replace per-layer `.eval()` loops in `snapshotState`/`restoreState` with lazy cloning + a single batched `mlx_eval(vec)` (saves ~70ms/restore on 64-layer models).
   4. **Zero-copy live-state continuation (`live_tokens`)**: Track exact tokens materialized in live KV/GDN/DFlash2 state across `prefill` + `commitTree` so non-thinking / `reasoning_content`-preserving multi-turn clients continue directly on live GPU state without re-prefilling the model's own reply.
   5. **Startup drafter & kernel preload BEFORE `acceptLoop`**: In `src/server.zig`, call `ops_mtp.enable()` and `accept_gpu.precompileKernels()` **before** binding/accepting HTTP connections so `/health` only reports ready once the drafter is loaded (eliminates `~760ms` of Request 1 `queue_ms` stall across all models).
-- **Long-context KV sizing**: For hybrid GDN + Full-Attention models (Qwen4: 10 Full-Attn layers = 20 KB/tok bf16; Qwen3.8: 16 Full-Attn layers = 64 KB/tok bf16), 215K context fits comfortably in 48 GB RAM (`~5 GB` bf16 / `~2.7 GB` 8-bit KV on Qwen4). When running `>180K` multi-session workloads, raise `--prefix-cache-mb` or enable quantized KV (`DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`).
+- **Long-context KV sizing**: For hybrid GDN + Full-Attention models (Qwen4: 10 Full-Attn layers = 20 KB/tok bf16; Qwen3.8: 16 Full-Attn layers = 64 KB/tok bf16), 215K context fits comfortably in 48 GB RAM (`~5 GB` bf16 / `~2.7 GB` 8-bit KV on Qwen4). When running `>180K` multi-session workloads, raise `--prefix-cache-mb` or configure quantized KV (`--kv-quant q8|q4` or `DMLX_KV_QUANT=q8|q4`).
 
 ---
 

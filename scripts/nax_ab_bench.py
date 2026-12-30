@@ -245,7 +245,6 @@ def clean_env(extra_env: dict[str, str]) -> dict[str, str]:
         "DMLX_ANE",
         "DMLX_METAL_MPP",
         "DMLX_METAL_ATTN_MPP",
-        "DMLX_DISABLE_MPP",
         "DMLX_ANE_GPU_INTER",
         "DMLX_PREFILL_CHUNK",
         "DMLX_PREFIX_L2",
