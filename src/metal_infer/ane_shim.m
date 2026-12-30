@@ -365,8 +365,9 @@ int dmlx_ane_shim_eval_proc_async_events(
                                                     qos:qos
                                                   error:&err])
         {
-            fprintf(stderr, "[ane_shim] proc async evaluate failed (id=%@): %s\n",
-                    pbox->proc_id, err.description.UTF8String);
+            fprintf(stderr, "[ane_shim] proc async evaluate failed (id=%u): %s\n",
+                    pbox->proc_id ? pbox->proc_id.unsignedIntValue : 0u,
+                    err ? err.description.UTF8String : "unknown");
             finish(NO);
             return -4;
         }

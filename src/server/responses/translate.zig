@@ -337,9 +337,12 @@ fn translateRequestImpl(
             first = false;
         },
         .array => |items| {
+            var pending_asst = PendingAssistantTurn{ .allocator = allocator };
+            defer pending_asst.deinit();
             for (items.items) |item| {
-                if (try translateInputItem(allocator, &messages, item, &first)) |outcome| return outcome;
+                if (try translateInputItem(allocator, &messages, item, &first, &pending_asst)) |outcome| return outcome;
             }
+            try pending_asst.flush(&messages, &first);
         },
         else => return invalidRequest(allocator, "'input' must be a string or an array of message items"),
     }
@@ -494,6 +497,69 @@ fn translateTool(
     return null;
 }
 
+/// Buffers consecutive Responses items belonging to one assistant turn
+/// (`message(role="assistant")` followed by one or more `function_call` items,
+/// with optional `reasoning` items interspersed) so chat templates render a
+/// single assistant turn without inserting a premature turn-end token after
+/// pre-tool text or splitting parallel tool calls.
+const PendingAssistantTurn = struct {
+    allocator: std.mem.Allocator,
+    active: bool = false,
+    content_json: std.ArrayList(u8) = .empty,
+    tool_calls_json: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PendingAssistantTurn) void {
+        self.content_json.deinit(self.allocator);
+        self.tool_calls_json.deinit(self.allocator);
+    }
+
+    fn flush(self: *PendingAssistantTurn, messages: *std.ArrayList(u8), first: *bool) !void {
+        if (!self.active) return;
+        if (!first.*) try messages.append(self.allocator, ',');
+        first.* = false;
+        try messages.appendSlice(self.allocator, "{\"role\":\"assistant\",\"content\":");
+        if (self.content_json.items.len > 0) {
+            try messages.appendSlice(self.allocator, self.content_json.items);
+        } else {
+            try messages.appendSlice(self.allocator, "null");
+        }
+        if (self.tool_calls_json.items.len > 0) {
+            try messages.appendSlice(self.allocator, ",\"tool_calls\":[");
+            try messages.appendSlice(self.allocator, self.tool_calls_json.items);
+            try messages.append(self.allocator, ']');
+        }
+        try messages.append(self.allocator, '}');
+        self.active = false;
+        self.content_json.clearRetainingCapacity();
+        self.tool_calls_json.clearRetainingCapacity();
+    }
+};
+
+/// Serialize a message `content` field (string or array of content parts) into `out`.
+fn writeMessageContentJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    content: std.json.Value,
+) !?TranslateOutcome {
+    switch (content) {
+        .string => |s| {
+            try out.append(allocator, '"');
+            try jsonEscapeInto(out, allocator, s);
+            try out.append(allocator, '"');
+        },
+        .array => |parts| {
+            try out.append(allocator, '[');
+            for (parts.items, 0..) |part, i| {
+                if (i > 0) try out.append(allocator, ',');
+                if (try translateContentPart(allocator, out, part)) |outcome| return outcome;
+            }
+            try out.append(allocator, ']');
+        },
+        else => return try invalidRequest(allocator, "input message 'content' must be a string or an array of content parts"),
+    }
+    return null;
+}
+
 /// Append one Responses input item to the chat `messages` JSON array.
 /// Returns an error outcome to propagate, or null on success.
 fn translateInputItem(
@@ -501,6 +567,7 @@ fn translateInputItem(
     messages: *std.ArrayList(u8),
     item: std.json.Value,
     first: *bool,
+    pending_asst: *PendingAssistantTurn,
 ) !?TranslateOutcome {
     const obj = switch (item) {
         .object => |o| o,
@@ -512,24 +579,26 @@ fn translateInputItem(
             else => return try invalidRequest(allocator, "input item 'type' must be a string"),
         };
         if (std.mem.eql(u8, ts, "message")) {
-            return translateMessageItem(allocator, messages, obj, first);
+            return translateMessageItem(allocator, messages, obj, first, pending_asst);
         }
         if (std.mem.eql(u8, ts, "function_call")) {
-            return translateFunctionCallItem(allocator, messages, obj, first);
+            return translateFunctionCallItem(allocator, obj, pending_asst);
         }
         if (std.mem.eql(u8, ts, "function_call_output")) {
+            try pending_asst.flush(messages, first);
             return translateFunctionCallOutputItem(allocator, messages, obj, first);
         }
         if (std.mem.eql(u8, ts, "compaction")) {
+            try pending_asst.flush(messages, first);
             return translateCompactionItem(allocator, messages, obj, first);
         }
         // Reasoning items echo server-side thinking the local model never
-        // produced (or produced as plain text); dropping them keeps the
-        // conversation faithful without inventing content.
+        // produced (or produced as plain text); dropping them without
+        // flushing preserves same-turn coalescing across message + tool calls.
         if (std.mem.eql(u8, ts, "reasoning")) return null;
         return try invalidRequestFmt(allocator, "unsupported input item type '{s}' (supported: message, function_call, function_call_output, compaction)", .{ts});
     }
-    return translateMessageItem(allocator, messages, obj, first);
+    return translateMessageItem(allocator, messages, obj, first, pending_asst);
 }
 
 /// Append a `type: "compaction"` item back into the chat history as a compact
@@ -557,11 +626,14 @@ fn translateCompactionItem(
 }
 
 /// Append a message item (role + content) to the chat messages array.
+/// Assistant messages are buffered in `pending_asst` so immediately following
+/// `function_call` items merge into the same chat assistant turn.
 fn translateMessageItem(
     allocator: std.mem.Allocator,
     messages: *std.ArrayList(u8),
     obj: std.json.ObjectMap,
     first: *bool,
+    pending_asst: *PendingAssistantTurn,
 ) !?TranslateOutcome {
     const role = switch (obj.get("role") orelse
         return try invalidRequest(allocator, "input message item is missing 'role'")) {
@@ -576,40 +648,31 @@ fn translateMessageItem(
     const content = obj.get("content") orelse
         return try invalidRequest(allocator, "input message item is missing 'content'");
 
+    try pending_asst.flush(messages, first);
+    if (std.mem.eql(u8, role, "assistant")) {
+        if (try writeMessageContentJson(allocator, &pending_asst.content_json, content)) |outcome| return outcome;
+        pending_asst.active = true;
+        return null;
+    }
+
     if (!first.*) try messages.append(allocator, ',');
     first.* = false;
     try messages.appendSlice(allocator, "{\"role\":\"");
     try jsonEscapeInto(messages, allocator, role);
     try messages.appendSlice(allocator, "\",\"content\":");
-    switch (content) {
-        .string => |s| {
-            try messages.append(allocator, '"');
-            try jsonEscapeInto(messages, allocator, s);
-            try messages.append(allocator, '"');
-        },
-        .array => |parts| {
-            try messages.append(allocator, '[');
-            for (parts.items, 0..) |part, i| {
-                if (i > 0) try messages.append(allocator, ',');
-                if (try translateContentPart(allocator, messages, part)) |outcome| return outcome;
-            }
-            try messages.append(allocator, ']');
-        },
-        else => return try invalidRequest(allocator, "input message 'content' must be a string or an array of content parts"),
-    }
+    if (try writeMessageContentJson(allocator, messages, content)) |outcome| return outcome;
     try messages.append(allocator, '}');
     return null;
 }
 
-/// Append a function_call item as an assistant message carrying chat-style
-/// tool_calls. `arguments` arrives as a JSON string and is passed through
-/// verbatim (the chat path re-renders it into the model's native call
-/// format when building the prompt).
+/// Append a function_call item into `pending_asst`'s `tool_calls` array so
+/// pre-tool assistant text and parallel tool calls stay in a single turn.
+/// `arguments` arrives as a JSON string and is passed through verbatim (the
+/// chat path re-renders it into the model's native call format).
 fn translateFunctionCallItem(
     allocator: std.mem.Allocator,
-    messages: *std.ArrayList(u8),
     obj: std.json.ObjectMap,
-    first: *bool,
+    pending_asst: *PendingAssistantTurn,
 ) !?TranslateOutcome {
     const name = switch (obj.get("name") orelse
         return try invalidRequest(allocator, "function_call item is missing 'name'")) {
@@ -627,17 +690,17 @@ fn translateFunctionCallItem(
         else => return try invalidRequest(allocator, "function_call 'arguments' must be a string"),
     };
 
-    if (!first.*) try messages.append(allocator, ',');
-    first.* = false;
-    try messages.appendSlice(allocator,
-        \\{"role":"assistant","content":null,"tool_calls":[{"id":"
-    );
-    try jsonEscapeInto(messages, allocator, call_id);
-    try messages.appendSlice(allocator, "\",\"type\":\"function\",\"function\":{\"name\":\"");
-    try jsonEscapeInto(messages, allocator, name);
-    try messages.appendSlice(allocator, "\",\"arguments\":\"");
-    try jsonEscapeInto(messages, allocator, arguments);
-    try messages.appendSlice(allocator, "\"}}]}");
+    pending_asst.active = true;
+    if (pending_asst.tool_calls_json.items.len > 0) {
+        try pending_asst.tool_calls_json.append(allocator, ',');
+    }
+    try pending_asst.tool_calls_json.appendSlice(allocator, "{\"id\":\"");
+    try jsonEscapeInto(&pending_asst.tool_calls_json, allocator, call_id);
+    try pending_asst.tool_calls_json.appendSlice(allocator, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+    try jsonEscapeInto(&pending_asst.tool_calls_json, allocator, name);
+    try pending_asst.tool_calls_json.appendSlice(allocator, "\",\"arguments\":\"");
+    try jsonEscapeInto(&pending_asst.tool_calls_json, allocator, arguments);
+    try pending_asst.tool_calls_json.appendSlice(allocator, "\"}}");
     return null;
 }
 
@@ -945,6 +1008,60 @@ test "translateRequest translates function_call and function_call_output items" 
     try std.testing.expectEqualStrings("tool", tool.get("role").?.string);
     try std.testing.expectEqualStrings("call_1", tool.get("tool_call_id").?.string);
     try std.testing.expectEqualStrings("a.txt b.txt", tool.get("content").?.string);
+}
+
+test "translateRequest coalesces assistant message and parallel function_calls into one turn" {
+    const allocator = std.testing.allocator;
+    var parsed = try expectTranslateOk(allocator,
+        \\{"input":[
+        \\  {"type":"message","role":"user","content":[{"type":"input_text","text":"inspect files"}]},
+        \\  {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking workspace."}]},
+        \\  {"type":"reasoning","id":"rs_1","summary":[]},
+        \\  {"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"},
+        \\  {"type":"function_call","call_id":"call_2","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"},
+        \\  {"type":"function_call_output","call_id":"call_1","output":"a.py"},
+        \\  {"type":"function_call_output","call_id":"call_2","output":"/tmp"},
+        \\  {"type":"function_call","call_id":"call_3","name":"exec_command","arguments":"{\"cmd\":\"true\"}"},
+        \\  {"type":"function_call","call_id":"call_4","name":"exec_command","arguments":"{\"cmd\":\"date\"}"}
+        \\]}
+    );
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array;
+    // user, assistant(text + 2 calls), tool1, tool2, assistant(null + 2 calls) = 5 messages.
+    try std.testing.expectEqual(@as(usize, 5), messages.items.len);
+
+    const asst1 = messages.items[1].object;
+    try std.testing.expectEqualStrings("assistant", asst1.get("role").?.string);
+    const parts = asst1.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 1), parts.items.len);
+    try std.testing.expectEqualStrings("Checking workspace.", parts.items[0].object.get("text").?.string);
+    const tcs1 = asst1.get("tool_calls").?.array;
+    try std.testing.expectEqual(@as(usize, 2), tcs1.items.len);
+    try std.testing.expectEqualStrings("call_1", tcs1.items[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("call_2", tcs1.items[1].object.get("id").?.string);
+
+    const asst2 = messages.items[4].object;
+    try std.testing.expectEqualStrings("assistant", asst2.get("role").?.string);
+    try std.testing.expect(std.meta.activeTag(asst2.get("content").?) == .null);
+    const tcs2 = asst2.get("tool_calls").?.array;
+    try std.testing.expectEqual(@as(usize, 2), tcs2.items.len);
+    try std.testing.expectEqualStrings("call_3", tcs2.items[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("call_4", tcs2.items[1].object.get("id").?.string);
+}
+
+test "translateRequest keeps separate consecutive assistant messages unmerged" {
+    const allocator = std.testing.allocator;
+    var parsed = try expectTranslateOk(allocator,
+        \\{"input":[
+        \\  {"type":"message","role":"assistant","content":"part 1"},
+        \\  {"type":"message","role":"assistant","content":"part 2"}
+        \\]}
+    );
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array;
+    try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    try std.testing.expectEqualStrings("part 1", messages.items[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("part 2", messages.items[1].object.get("content").?.string);
 }
 
 test "translateRequest: function_call_output accepts content-part arrays" {

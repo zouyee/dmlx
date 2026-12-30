@@ -21,9 +21,9 @@ fn addNativeObjcLib(
         "src/vision/imageio_decode.m",
     };
     const objc_flags: []const []const u8 = if (optimize == .Debug)
-        &.{ "-fobjc-arc", "-DDMLX_METAL_SAFE_DEFAULTS=1" }
+        &.{ "-fobjc-arc", "-Werror=format", "-DDMLX_METAL_SAFE_DEFAULTS=1" }
     else
-        &.{"-fobjc-arc"};
+        &.{ "-fobjc-arc", "-Werror=format" };
     for (objc_files) |f| {
         lib.root_module.addCSourceFile(.{
             .file = b.path(f),
@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.linkLibrary(native_objc_lib);
     lib_tests.root_module.addCSourceFile(.{
         .file = b.path("src/audio/macos_tts.m"),
-        .flags = &.{ "-fobjc-arc", "-Wno-deprecated-declarations" },
+        .flags = &.{ "-fobjc-arc", "-Werror=format", "-Wno-deprecated-declarations" },
         .language = .objective_c,
     });
     lib_tests.root_module.linkFramework("IOSurface", .{});
@@ -178,7 +178,7 @@ pub fn build(b: *std.Build) void {
     cli.root_module.linkLibrary(native_objc_lib);
     cli.root_module.addCSourceFile(.{
         .file = b.path("src/audio/macos_tts.m"),
-        .flags = &.{ "-fobjc-arc", "-Wno-deprecated-declarations" },
+        .flags = &.{ "-fobjc-arc", "-Werror=format", "-Wno-deprecated-declarations" },
         .language = .objective_c,
     });
     cli.root_module.linkFramework("IOSurface", .{});

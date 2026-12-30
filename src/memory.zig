@@ -292,17 +292,31 @@ pub fn classifySwapGrowth(bytes_per_min: i64) PressureLevel {
     return .ok;
 }
 
+/// Gate swap-growth escalation on elevated RAM usage so transient macOS
+/// page-out bursts never reject requests while ample RAM remains free.
+pub fn classifySwapGrowthWithUsedPct(bytes_per_min: i64, used_pct: f64, warn_pct: f64) PressureLevel {
+    if (used_pct < @max(0.0, warn_pct - 0.05)) return .ok;
+    return classifySwapGrowth(bytes_per_min);
+}
+
+/// Fraction of total RAM not immediately reclaimable (`0.0–1.0`), crediting
+/// recently released buffers while XNU VM counters settle.
+pub fn sampleUsedPctWithCredit(release_credit_bytes: usize) f64 {
+    const total = getSystemMemoryBytes();
+    if (total == 0) return 0.0;
+    const free = @min(total, getSystemFreeMemoryBytes() +| release_credit_bytes);
+    if (free >= total) return 0.0;
+    const used = total - free;
+    return @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(total));
+}
+
 /// Sample the machine and classify the current pressure level, adding optional
 /// `release_credit_bytes` to reclaimable memory so recently reclaimed buffers
 /// do not trigger spurious 503 rejections while XNU VM counters settle.
 pub fn samplePressureLevelWithCredit(warn_pct: f64, critical_pct: f64, release_credit_bytes: usize) PressureLevel {
     const total = getSystemMemoryBytes();
     if (total == 0) return .ok;
-    const free = @min(total, getSystemFreeMemoryBytes() +| release_credit_bytes);
-    const used_pct: f64 = if (free >= total) 0.0 else blk: {
-        const used = total - free;
-        break :blk @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(total));
-    };
+    const used_pct = sampleUsedPctWithCredit(release_credit_bytes);
     const swap = getSwapUsageBytes();
     const wired_lim = getWiredLimitBytes();
     const wired = if (wired_lim != null) getSystemWiredBytes() else 0;
@@ -513,6 +527,16 @@ test "classifySwapGrowth: rapid growth escalates, static swap does not" {
     try std.testing.expectEqual(PressureLevel.warn, classifySwapGrowth(gb));
     try std.testing.expectEqual(PressureLevel.critical, classifySwapGrowth(2 * gb));
     try std.testing.expectEqual(PressureLevel.ok, classifySwapGrowth(-5 * gb)); // reclaiming
+}
+
+test "classifySwapGrowthWithUsedPct: ignores swap bursts when ample RAM is free" {
+    const gb: i64 = 1024 * 1024 * 1024;
+    // 48 GB host with ~6.8 GB free (86% used) or ~24 GB free (50% used): stay ok.
+    try std.testing.expectEqual(PressureLevel.ok, classifySwapGrowthWithUsedPct(3 * gb, 0.50, 0.92));
+    try std.testing.expectEqual(PressureLevel.ok, classifySwapGrowthWithUsedPct(3 * gb, 0.86, 0.92));
+    // Near warn threshold (>= 87% used when warn=92%): rapid swap growth escalates.
+    try std.testing.expectEqual(PressureLevel.warn, classifySwapGrowthWithUsedPct(gb, 0.88, 0.92));
+    try std.testing.expectEqual(PressureLevel.critical, classifySwapGrowthWithUsedPct(2 * gb, 0.88, 0.92));
 }
 
 test "classifyPressure: degenerate zero RAM does not crash and stays ok" {
