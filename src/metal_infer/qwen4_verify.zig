@@ -3321,10 +3321,8 @@ fn sampleLmHeadImpl(
     const do_sample_commit = (allow_gpu_commit and cb != null and enc != null and e.pending_sample_commit != 0 and S <= 32);
     e.pending_cb = null;
     e.pending_enc = null;
-    if (allow_gpu_commit) {
-        e.pending_sample_commit = 0;
-        e.last_gpu_committed = 0;
-    }
+    e.pending_sample_commit = 0;
+    e.last_gpu_committed = 0;
     if (cb == null or enc == null) {
         shim.release(&enc);
         shim.release(&cb);

@@ -1141,7 +1141,13 @@ pub const L2PrefixStore = struct {
     /// Prunes oldest `.meta`/`.kvbin` pairs when directory exceeds `max_entries` or
     /// `SsdWriteGuard.l2MaxTotalBytes()`.
     pub fn pruneOldest(self: *const L2PrefixStore, max_entries: usize) void {
-        self.pruneToBudget(max_entries, SsdWriteGuard.l2MaxTotalBytes());
+        self.pruneToBudgetForModel(null, max_entries, SsdWriteGuard.l2MaxTotalBytes());
+    }
+
+    /// Prunes oldest entries belonging to `model_hash` past `max_entries`, then enforces
+    /// the global `SsdWriteGuard.l2MaxTotalBytes()` cap across all models.
+    pub fn pruneOldestForModel(self: *const L2PrefixStore, model_hash: u64, max_entries: usize) void {
+        self.pruneToBudgetForModel(model_hash, max_entries, SsdWriteGuard.l2MaxTotalBytes());
     }
 
     fn statDiskBytes(st: *const std.c.Stat) u64 {
@@ -1155,16 +1161,26 @@ pub const L2PrefixStore = struct {
     /// Prunes oldest `.meta`/`.kvbin` pairs until both entry count <= `max_entries`
     /// and total on-disk bytes <= `max_bytes` (`0` = unlimited for that bound).
     pub fn pruneToBudget(self: *const L2PrefixStore, max_entries: usize, max_bytes: u64) void {
+        self.pruneToBudgetForModel(null, max_entries, max_bytes);
+    }
+
+    pub fn pruneToBudgetForModel(
+        self: *const L2PrefixStore,
+        model_hash_opt: ?u64,
+        max_entries: usize,
+        max_bytes: u64,
+    ) void {
         if (max_entries == 0 and max_bytes == 0) return;
         const dir_z = self.allocator.dupeZ(u8, self.dir) catch return;
         defer self.allocator.free(dir_z);
         const dp = std.c.opendir(dir_z.ptr) orelse return;
         defer _ = std.c.closedir(dp);
 
-        const Item = struct { key_hash: u64, mtime_sec: i64, total_bytes: u64 };
+        const Item = struct { key_hash: u64, model_hash: u64, mtime_sec: i64, total_bytes: u64, removed: bool = false };
         var items: std.ArrayListUnmanaged(Item) = .empty;
         defer items.deinit(self.allocator);
         var dir_total_bytes: u64 = 0;
+        var scoped_count: usize = 0;
 
         while (std.c.readdir(dp)) |ent| {
             const name = ent.name[0..ent.namlen];
@@ -1176,6 +1192,13 @@ pub const L2PrefixStore = struct {
             if (fd < 0) continue;
             var st: std.c.Stat = undefined;
             const ok = (std.c.fstat(fd, &st) == 0);
+            var item_model_hash: u64 = 0;
+            if (ok and model_hash_opt != null and st.size >= @as(i64, @intCast(@sizeOf(L2PrefixHeader)))) {
+                var hdr: L2PrefixHeader = undefined;
+                if (preadFullFd(fd, std.mem.asBytes(&hdr), 0)) {
+                    item_model_hash = hdr.model_hash;
+                } else |_| {}
+            }
             _ = std.c.close(fd);
             if (!ok) continue;
             var entry_bytes: u64 = statDiskBytes(&st);
@@ -1189,28 +1212,46 @@ pub const L2PrefixStore = struct {
                 }
             } else |_| {}
             dir_total_bytes +|= entry_bytes;
+            if (model_hash_opt == null or item_model_hash == model_hash_opt.?) scoped_count += 1;
             items.append(self.allocator, .{
                 .key_hash = key_hash,
+                .model_hash = item_model_hash,
                 .mtime_sec = st.mtime().sec,
                 .total_bytes = entry_bytes,
             }) catch break;
         }
-        if ((max_entries == 0 or items.items.len <= max_entries) and
+        if ((max_entries == 0 or scoped_count <= max_entries) and
             (max_bytes == 0 or dir_total_bytes <= max_bytes)) return;
         std.mem.sort(Item, items.items, {}, struct {
             fn lt(_: void, a: Item, b: Item) bool {
                 return a.mtime_sec < b.mtime_sec;
             }
         }.lt);
-        var rem_count = items.items.len;
+        var rem_total = items.items.len;
+        var rem_scoped = scoped_count;
         var rem_bytes = dir_total_bytes;
-        for (items.items) |it| {
-            const over_entries = (max_entries > 0 and rem_count > max_entries);
-            const over_bytes = (max_bytes > 0 and rem_bytes > max_bytes and rem_count > 1);
-            if (!over_entries and !over_bytes) break;
-            self.removeEntry(it.key_hash);
-            rem_count -= 1;
-            rem_bytes -|= it.total_bytes;
+        if (max_entries > 0 and rem_scoped > max_entries) {
+            for (items.items) |*it| {
+                if (rem_scoped <= max_entries) break;
+                if (model_hash_opt) |mh| {
+                    if (it.model_hash != mh) continue;
+                }
+                self.removeEntry(it.key_hash);
+                it.removed = true;
+                rem_scoped -= 1;
+                rem_total -= 1;
+                rem_bytes -|= it.total_bytes;
+            }
+        }
+        if (max_bytes > 0 and rem_bytes > max_bytes) {
+            for (items.items) |*it| {
+                if (rem_bytes <= max_bytes or rem_total <= 1) break;
+                if (it.removed) continue;
+                self.removeEntry(it.key_hash);
+                it.removed = true;
+                rem_total -= 1;
+                rem_bytes -|= it.total_bytes;
+            }
         }
     }
 };
@@ -1466,4 +1507,48 @@ test "L2PrefixStore CRC-32C detects payload corruption and compat signature diff
     try pwriteFullFd(fd, &corrupt_byte, @sizeOf(L2PrefixHeader) + toks.len * @sizeOf(u32));
 
     try std.testing.expect((try l2.loadMeta(sig_a)) == null);
+}
+
+test "L2PrefixStore pruneToBudgetForModel preserves other models while capping per-model entries" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    var l2 = try L2PrefixStore.init(alloc, "/tmp/dmlx_test_l2_per_model_prune");
+    defer l2.deinit();
+
+    const toks_a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const toks_b1 = [_]u32{ 11, 12, 13, 14, 15, 16, 17, 18 };
+    const toks_b2 = [_]u32{ 21, 22, 23, 24, 25, 26, 27, 28 };
+    const toks_b3 = [_]u32{ 31, 32, 33, 34, 35, 36, 37, 38 };
+    const mh_a: u64 = 0x1111;
+    const mh_b: u64 = 0x2222;
+    const ka = hashTokensAndModel("model_a", 8, &toks_a);
+    const kb1 = hashTokensAndModel("model_b", 8, &toks_b1);
+    const kb2 = hashTokensAndModel("model_b", 8, &toks_b2);
+    const kb3 = hashTokensAndModel("model_b", 8, &toks_b3);
+    defer l2.removeEntry(ka);
+    defer l2.removeEntry(kb1);
+    defer l2.removeEntry(kb2);
+    defer l2.removeEntry(kb3);
+
+    try l2.saveMeta(ka, .{ .n_tokens = toks_a.len, .tokens_hash = ka, .model_hash = mh_a }, &toks_a, &.{}, &.{});
+    try l2.saveMeta(kb1, .{ .n_tokens = toks_b1.len, .tokens_hash = kb1, .model_hash = mh_b }, &toks_b1, &.{}, &.{});
+    try l2.saveMeta(kb2, .{ .n_tokens = toks_b2.len, .tokens_hash = kb2, .model_hash = mh_b }, &toks_b2, &.{}, &.{});
+    try l2.saveMeta(kb3, .{ .n_tokens = toks_b3.len, .tokens_hash = kb3, .model_hash = mh_b }, &toks_b3, &.{}, &.{});
+
+    l2.pruneToBudgetForModel(mh_b, 2, 0);
+
+    // Model A entry must survive model B's per-model pruning; model B drops from 3 -> 2.
+    var loaded_a = (try l2.loadMeta(ka)).?;
+    defer loaded_a.deinit(alloc);
+    var b_alive: usize = 0;
+    for ([_]u64{ kb1, kb2, kb3 }) |kb| {
+        if (try l2.loadMeta(kb)) |m| {
+            var mut = m;
+            mut.deinit(alloc);
+            b_alive += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), b_alive);
 }

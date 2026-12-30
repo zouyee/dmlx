@@ -678,6 +678,8 @@ def run_single_task(
                 "-c",
                 'model_providers.bench.wire_api="responses"',
                 "-c",
+                "model_providers.bench.stream_idle_timeout_ms=900000",
+                "-c",
                 "model_context_window=131072",
                 task.prompt,
             ]

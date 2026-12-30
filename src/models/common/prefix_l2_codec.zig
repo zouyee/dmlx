@@ -90,7 +90,7 @@ pub const L2PrefixHandle = struct {
     }
 
     pub fn recordSaved(self: *L2PrefixHandle, key_hash: u64, n_tokens: usize, has_ft: bool, has_extra: bool, max_entries: usize) void {
-        if (self.store) |*l2| l2.pruneOldest(max_entries);
+        if (self.store) |*l2| l2.pruneOldestForModel(self.model_hash, max_entries);
         self.saved.record(key_hash, n_tokens, has_ft, has_extra);
     }
 
