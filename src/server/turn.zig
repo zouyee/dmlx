@@ -213,12 +213,21 @@ pub const EngineTurn = struct {
     }
 };
 
-/// Background SSE keep-alive fiber that emits either SSE comments (OpenAI) or
-/// `event: ping` frames (Anthropic) every 5s until stopped on first token.
+/// Background SSE keep-alive fiber that emits comments (OpenAI Chat),
+/// `event: ping` frames (Anthropic), or named protocol events (Responses API)
+/// every 5s until stopped on first token.
 pub const KeepAlive = struct {
-    pub const Mode = enum { comment, anthropic_ping };
+    pub const Mode = union(enum) {
+        comment,
+        anthropic_ping,
+        named_event: struct {
+            name: []const u8,
+            data: []const u8,
+        },
+    };
 
     io: std.Io,
+    interval_ms: i64 = 5000,
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     future: std.Io.Future(void) = undefined,
     running: bool = false,
@@ -226,7 +235,7 @@ pub const KeepAlive = struct {
     pub fn start(self: *KeepAlive, io: std.Io, sse: *sse_mod.SSEWriter, mode: Mode) !void {
         self.io = io;
         self.stop_flag = std.atomic.Value(bool).init(false);
-        self.future = try io.concurrent(keepAliveWorker, .{ io, sse, &self.stop_flag, mode });
+        self.future = try io.concurrent(keepAliveWorker, .{ io, sse, &self.stop_flag, mode, self.interval_ms });
         self.running = true;
     }
 
@@ -238,13 +247,20 @@ pub const KeepAlive = struct {
     }
 };
 
-fn keepAliveWorker(io_arg: std.Io, sse_arg: *sse_mod.SSEWriter, stop_flag: *std.atomic.Value(bool), mode: KeepAlive.Mode) void {
+fn keepAliveWorker(
+    io_arg: std.Io,
+    sse_arg: *sse_mod.SSEWriter,
+    stop_flag: *std.atomic.Value(bool),
+    mode: KeepAlive.Mode,
+    interval_ms: i64,
+) void {
     while (!stop_flag.load(.acquire)) {
-        io_arg.sleep(.fromMilliseconds(5000), .awake) catch break;
+        io_arg.sleep(.fromMilliseconds(interval_ms), .awake) catch break;
         if (stop_flag.load(.acquire)) break;
         switch (mode) {
-            .comment => sse_arg.sendKeepAlive() catch break,
-            .anthropic_ping => sse_arg.sendNamedEvent("ping", "{\"type\":\"ping\"}") catch break,
+            .comment => sse_arg.sendKeepAliveParts(&.{": keep-alive\n\n"}) catch break,
+            .anthropic_ping => sse_arg.sendKeepAliveParts(&.{"event: ping\ndata: {\"type\":\"ping\"}\n\n"}) catch break,
+            .named_event => |ev| sse_arg.sendKeepAliveParts(&.{ "event: ", ev.name, "\ndata: ", ev.data, "\n\n" }) catch break,
         }
     }
 }
@@ -287,4 +303,44 @@ test "peerClosed reports a closed peer and not an open one" {
     try std.testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
     _ = std.c.close(fds[1]);
     try std.testing.expect(peerClosed(fds[0]));
+}
+
+test "KeepAlive named_event emits SSE data frames safely while batching is active" {
+    var gpa = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }){};
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+
+    var io_threaded = std.Io.Threaded.init(alloc, .{});
+    defer io_threaded.deinit();
+    const io = io_threaded.io();
+
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } } } };
+    var sse = sse_mod.SSEWriter{ .connection = stream, .io = io };
+    var batch_buf = std.ArrayList(u8).empty;
+    defer batch_buf.deinit(alloc);
+    sse.beginBatch(&batch_buf, alloc);
+
+    var ka = KeepAlive{ .io = io, .interval_ms = 15 };
+    try ka.start(io, &sse, .{ .named_event = .{
+        .name = "response.in_progress",
+        .data = "{\"type\":\"response.in_progress\"}",
+    } });
+    defer ka.stop();
+
+    var pfd = [_]std.c.pollfd{.{ .fd = fds[1], .events = std.c.POLL.IN, .revents = 0 }};
+    try std.testing.expect(std.c.poll(&pfd, 1, 2000) > 0);
+
+    var buf: [256]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    ka.stop();
+    try std.testing.expectEqual(@as(usize, 0), batch_buf.items.len);
+    try std.testing.expect(n > 0);
+    const frame = buf[0..@intCast(n)];
+    try std.testing.expect(std.mem.indexOf(u8, frame, "event: response.in_progress\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "data: {\"type\":\"response.in_progress\"}\n\n") != null);
 }

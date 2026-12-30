@@ -287,6 +287,12 @@ pub fn createdPayload(allocator: std.mem.Allocator, resp_id: []const u8, created
     , .{ resp_id, created_at, escaped_model });
 }
 
+pub fn inProgressPayload(allocator: std.mem.Allocator, resp_id: []const u8, created_at: u64, escaped_model: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\{{"type":"response.in_progress","response":{{"id":"{s}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"error":null,"incomplete_details":null}}}}
+    , .{ resp_id, created_at, escaped_model });
+}
+
 pub fn formatTextDeltaInto(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -484,6 +490,13 @@ test "SSE payload builders escape content" {
     const done = try itemDonePayload(allocator, "resp_1", "{\"type\":\"function_call\"}", 2);
     defer allocator.free(done);
     try std.testing.expect(std.mem.indexOf(u8, done, "\"output_index\":2") != null);
+
+    const prog = try inProgressPayload(allocator, "resp_1", 1764967971, "qwen3.8");
+    defer allocator.free(prog);
+    const parsed_prog = try std.json.parseFromSlice(std.json.Value, allocator, prog, .{});
+    defer parsed_prog.deinit();
+    try std.testing.expectEqualStrings("response.in_progress", parsed_prog.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("in_progress", parsed_prog.value.object.get("response").?.object.get("status").?.string);
 }
 
 test "buildCompactionObject emits response.compaction schema with decodable encrypted_content" {

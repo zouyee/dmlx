@@ -14,6 +14,7 @@ const jsonEscapeInto = utils_mod.jsonEscapeInto;
 pub const SSEWriter = struct {
     connection: std.Io.net.Stream,
     io: std.Io,
+    write_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     buf: [4096]u8 = undefined,
     batch_buf: ?*std.ArrayList(u8) = null,
     batch_alloc: std.mem.Allocator = undefined,
@@ -31,7 +32,28 @@ pub const SSEWriter = struct {
         self.batch_buf = null;
         if (out.items.len == 0) return;
         defer out.clearRetainingCapacity();
+        _ = std.c.pthread_mutex_lock(&self.write_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.write_mu);
         try http_mod.writeAllFd(self.connection.socket.handle, out.items);
+    }
+
+    fn writeSlicesLocked(self: *SSEWriter, parts: []const []const u8, scratch: []u8) !void {
+        _ = std.c.pthread_mutex_lock(&self.write_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.write_mu);
+        const fd = self.connection.socket.handle;
+        var total: usize = 0;
+        for (parts) |p| total += p.len;
+        if (total <= scratch.len) {
+            var pos: usize = 0;
+            for (parts) |p| {
+                @memcpy(scratch[pos .. pos + p.len], p);
+                pos += p.len;
+            }
+            return http_mod.writeAllFd(fd, scratch[0..pos]);
+        }
+        for (parts) |p| {
+            if (p.len > 0) try http_mod.writeAllFd(fd, p);
+        }
     }
 
     fn writeSlices(self: *SSEWriter, parts: []const []const u8) !void {
@@ -41,20 +63,14 @@ pub const SSEWriter = struct {
             }
             return;
         }
-        const fd = self.connection.socket.handle;
-        var total: usize = 0;
-        for (parts) |p| total += p.len;
-        if (total <= self.buf.len) {
-            var pos: usize = 0;
-            for (parts) |p| {
-                @memcpy(self.buf[pos .. pos + p.len], p);
-                pos += p.len;
-            }
-            return http_mod.writeAllFd(fd, self.buf[0..pos]);
-        }
-        for (parts) |p| {
-            if (p.len > 0) try http_mod.writeAllFd(fd, p);
-        }
+        return self.writeSlicesLocked(parts, &self.buf);
+    }
+
+    /// Thread-safe direct socket write for background keep-alive frames:
+    /// bypasses main-thread `batch_buf` / `buf` and serializes fd writes via `write_mu`.
+    pub fn sendKeepAliveParts(self: *SSEWriter, parts: []const []const u8) !void {
+        var stack_buf: [512]u8 = undefined;
+        return self.writeSlicesLocked(parts, &stack_buf);
     }
 
     pub fn sendEvent(self: *SSEWriter, data: []const u8) !void {

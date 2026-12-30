@@ -192,18 +192,17 @@ fn errorBodyStatus(allocator: std.mem.Allocator, body: []const u8) u16 {
     return if (std.mem.eql(u8, ty, "server_error")) 500 else 400;
 }
 
-// ------------------------------------------------------------------
-// Streaming: response.created → output_text.delta* → output_item.done
-//            → response.completed
+// Streaming: response.created → response.in_progress* → output_text.delta*
+//            → output_item.done → response.completed
 //
-// NOTE: unlike the chat streaming path (streaming.zig), this handler does
-// not emit SSE keep-alive comments during prefill; clients see silence
-// until response.created. Trivial to add later if a client needs it.
-// ------------------------------------------------------------------
+// Emits periodic `response.in_progress` SSE data events during long prefill
+// so strict Responses API SSE consumers (e.g. codex / eventsource-stream,
+// which ignore `: comment` lines) refresh their stream idle timeout.
 
 /// Accumulate one token's text and emit output_item.added (once) + output_text.delta.
 const ResponsesMsgEmitter = struct {
     sse: *sse_mod.SSEWriter,
+    ka: *turn_mod.KeepAlive,
     allocator: std.mem.Allocator,
     item_buf: *std.ArrayList(u8),
     delta_buf: *std.ArrayList(u8),
@@ -214,6 +213,7 @@ const ResponsesMsgEmitter = struct {
 
     fn ensureStarted(self: *ResponsesMsgEmitter) !void {
         if (self.item_started) return;
+        self.ka.stop();
         self.item_buf.clearRetainingCapacity();
         try format.appendMessageItem(self.item_buf, self.allocator, self.msg_id, "");
         const added_payload = try format.itemAddedPayload(self.allocator, self.resp_id, self.item_buf.items, 0);
@@ -324,8 +324,11 @@ fn handleResponsesStream(
     try turn.start(allocator, io, state, request_config, &prepared.vision, connection);
     defer turn.deinit();
 
+    const in_progress_payload = try format.inProgressPayload(allocator, resp_id, created, escaped_model.items);
+    defer allocator.free(in_progress_payload);
+
     var ka = turn_mod.KeepAlive{ .io = io };
-    try ka.start(io, &sse, .comment);
+    try ka.start(io, &sse, .{ .named_event = .{ .name = "response.in_progress", .data = in_progress_payload } });
     defer ka.stop();
 
     var all_text = std.ArrayList(u8).empty;
@@ -336,6 +339,7 @@ fn handleResponsesStream(
     defer item_buf.deinit(allocator);
     var msg_emitter = ResponsesMsgEmitter{
         .sse = &sse,
+        .ka = &ka,
         .allocator = allocator,
         .item_buf = &item_buf,
         .delta_buf = &delta_buf,
@@ -362,7 +366,6 @@ fn handleResponsesStream(
     defer think_filter.deinit();
 
     const RespCtx = struct {
-        ka: *turn_mod.KeepAlive,
         structured: *?structured_output.StructuredSplitter,
         think_filter: *structured_output.QwenThinkFilter,
         tool_filter: *structured_output.ToolMarkerFilter,
@@ -372,7 +375,6 @@ fn handleResponsesStream(
         early_stopped: *bool,
 
         fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-            c.ka.stop();
             var delta: []const u8 = e.text();
             var think_consume: usize = 0;
             var early_stop = false;
@@ -408,7 +410,6 @@ fn handleResponsesStream(
         }
     };
     var rctx = RespCtx{
-        .ka = &ka,
         .structured = &structured,
         .think_filter = &think_filter,
         .tool_filter = &tool_filter,
@@ -439,7 +440,9 @@ fn handleResponsesStream(
         if (store) try state.response_store.put(resp_id, failed_response);
         const failed_payload = try format.failedPayload(allocator, failed_response);
         defer allocator.free(failed_payload);
-        try sse.sendNamedEvent("response.failed", failed_payload);
+        sse.sendNamedEvent("response.failed", failed_payload) catch |err| {
+            std.log.debug("[responses] response.failed write failed after stream error: {}", .{err});
+        };
         return;
     }
 
