@@ -205,14 +205,70 @@ pub export fn dmlx_rt_queue(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c)
     return rt.queue;
 }
 
-pub fn sharedPrefillGemmSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?struct { mu: *std.c.pthread_mutex_t, slot: *?*anyopaque } {
+pub const SharedSlot = struct {
+    mu: *std.c.pthread_mutex_t,
+    slot: *?*anyopaque,
+};
+
+pub fn sharedPrefillGemmSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?SharedSlot {
     const rt = fromHandle(rt_opt) orelse return null;
     return .{ .mu = &rt.mu, .slot = &rt.shared_prefill_gemm };
 }
 
-pub fn sharedPrefillAttnSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?struct { mu: *std.c.pthread_mutex_t, slot: *?*anyopaque } {
+pub fn sharedPrefillAttnSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?SharedSlot {
     const rt = fromHandle(rt_opt) orelse return null;
     return .{ .mu = &rt.mu, .slot = &rt.shared_prefill_attn };
+}
+
+/// Refcounted per-`DmlxMetalRuntime` singleton wrapper shared by `metal_prefill_gemm`
+/// and `metal_prefill_attn` so concurrent engines reuse one compiled Metal pipeline set.
+pub fn SharedSingleton(
+    comptime Impl: type,
+    comptime Handle: type,
+    comptime slotFn: fn (?*c_api.DmlxMetalRuntime) ?SharedSlot,
+    comptime createFn: fn (?*c_api.DmlxMetalRuntime, ?*anyopaque, ?*anyopaque) ?*Impl,
+) type {
+    return struct {
+        pub fn create(rt_opt: ?*c_api.DmlxMetalRuntime) ?*Handle {
+            const r = rt_opt orelse return null;
+            if (slotFn(r)) |shared| {
+                _ = std.c.pthread_mutex_lock(shared.mu);
+                defer _ = std.c.pthread_mutex_unlock(shared.mu);
+                if (shared.slot.*) |existing| {
+                    const inst: *Impl = @ptrCast(@alignCast(existing));
+                    _ = inst.refcount.fetchAdd(1, .acq_rel);
+                    return @ptrCast(inst);
+                }
+                const inst = createFn(r, c_api.dmlx_rt_device(r), c_api.dmlx_rt_queue(r)) orelse return null;
+                inst.shared_rt = r;
+                shared.slot.* = @ptrCast(inst);
+                return @ptrCast(inst);
+            }
+            const inst = createFn(r, c_api.dmlx_rt_device(r), c_api.dmlx_rt_queue(r)) orelse return null;
+            return @ptrCast(inst);
+        }
+
+        pub fn destroy(handle_opt: ?*Handle) void {
+            const raw = handle_opt orelse return;
+            const inst: *Impl = @ptrCast(@alignCast(raw));
+            if (inst.shared_rt) |r| {
+                if (slotFn(r)) |shared| {
+                    _ = std.c.pthread_mutex_lock(shared.mu);
+                    const prev = inst.refcount.fetchSub(1, .acq_rel);
+                    if (prev > 1) {
+                        _ = std.c.pthread_mutex_unlock(shared.mu);
+                        return;
+                    }
+                    if (shared.slot.* == @as(?*anyopaque, @ptrCast(inst))) shared.slot.* = null;
+                    _ = std.c.pthread_mutex_unlock(shared.mu);
+                }
+            } else if (inst.refcount.fetchSub(1, .acq_rel) > 1) {
+                return;
+            }
+            inst.deinit();
+            std.heap.c_allocator.destroy(inst);
+        }
+    };
 }
 
 pub export fn dmlx_rt_alloc_buf(

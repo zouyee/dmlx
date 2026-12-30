@@ -186,7 +186,7 @@ const DmlxPrefillGemmImpl = struct {
         return true;
     }
 
-    fn deinit(self: *DmlxPrefillGemmImpl) void {
+    pub fn deinit(self: *DmlxPrefillGemmImpl) void {
         _ = std.c.pthread_mutex_destroy(&self.scratch_mu);
         for (&self.splitk_bufs) |*b| shim.release(b);
         shim.release(&self.gated_scratch_g);
@@ -348,23 +348,15 @@ fn createGemmImpl(
     return g;
 }
 
+const PrefillGemmSingleton = rt_mod.SharedSingleton(
+    DmlxPrefillGemmImpl,
+    c_api.DmlxPrefillGemm,
+    rt_mod.sharedPrefillGemmSlot,
+    createGemmImpl,
+);
+
 pub export fn dmlx_prefill_gemm_create(rt: ?*rt_mod.c_api.DmlxMetalRuntime) callconv(.c) ?*c_api.DmlxPrefillGemm {
-    const r = rt orelse return null;
-    if (rt_mod.sharedPrefillGemmSlot(r)) |shared| {
-        _ = std.c.pthread_mutex_lock(shared.mu);
-        defer _ = std.c.pthread_mutex_unlock(shared.mu);
-        if (shared.slot.*) |existing| {
-            const g: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(existing));
-            _ = g.refcount.fetchAdd(1, .acq_rel);
-            return @ptrCast(g);
-        }
-        const g = createGemmImpl(r, rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r)) orelse return null;
-        g.shared_rt = r;
-        shared.slot.* = @ptrCast(g);
-        return @ptrCast(g);
-    }
-    const g = createGemmImpl(r, rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r)) orelse return null;
-    return @ptrCast(g);
+    return PrefillGemmSingleton.create(rt);
 }
 
 pub export fn dmlx_prefill_gemm_create_with_device(mtl_dev: ?*anyopaque, mtl_queue: ?*anyopaque) callconv(.c) ?*c_api.DmlxPrefillGemm {
@@ -373,24 +365,7 @@ pub export fn dmlx_prefill_gemm_create_with_device(mtl_dev: ?*anyopaque, mtl_que
 }
 
 pub export fn dmlx_prefill_gemm_destroy(g_opt: ?*c_api.DmlxPrefillGemm) callconv(.c) void {
-    const raw = g_opt orelse return;
-    const g: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
-    if (g.shared_rt) |r| {
-        if (rt_mod.sharedPrefillGemmSlot(r)) |shared| {
-            _ = std.c.pthread_mutex_lock(shared.mu);
-            const prev = g.refcount.fetchSub(1, .acq_rel);
-            if (prev > 1) {
-                _ = std.c.pthread_mutex_unlock(shared.mu);
-                return;
-            }
-            if (shared.slot.* == @as(?*anyopaque, @ptrCast(g))) shared.slot.* = null;
-            _ = std.c.pthread_mutex_unlock(shared.mu);
-        }
-    } else if (g.refcount.fetchSub(1, .acq_rel) > 1) {
-        return;
-    }
-    g.deinit();
-    std.heap.c_allocator.destroy(g);
+    PrefillGemmSingleton.destroy(g_opt);
 }
 
 fn encodeQ4G64PsoStrided(

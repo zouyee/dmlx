@@ -10,6 +10,7 @@
 const std = @import("std");
 const metal_shim = @import("metal_shim.zig");
 const ane = @import("ane_shim.zig");
+const vc = @import("verify_common.zig");
 
 pub const DMLX_VIT_ANE_MODE0_M1_M2: c_int = 0;
 pub const DMLX_VIT_ANE_ACT_GELU_TANH: c_int = 0;
@@ -21,9 +22,7 @@ const QOS_CLASS_USER_INITIATED: u32 = 0x19;
 pub const DmlxVitAne = opaque {};
 pub const DmlxVitAneMlp = opaque {};
 
-inline fn bf16ToF32(bits: u16) f32 {
-    return @bitCast(@as(u32, bits) << 16);
-}
+const bf16ToF32 = vc.bf16ToF32;
 
 inline fn f32ToF16(v: f32) u16 {
     const h: f16 = @floatCast(v);

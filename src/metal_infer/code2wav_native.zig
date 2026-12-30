@@ -101,19 +101,7 @@ pub const ModelView = extern struct {
 
 pub const NativeEngine = opaque {};
 
-const Q4Metal = struct {
-    w: shim.WrappedSlice = .{},
-    scales: shim.WrappedSlice = .{},
-    biases: shim.WrappedSlice = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-
-    fn deinit(self: *Q4Metal) void {
-        self.w.deinit();
-        self.scales.deinit();
-        self.biases.deinit();
-    }
-};
+const Q4Metal = vc.Q4Buf;
 
 const LinearMetal = struct {
     projection: Q4Metal = .{},
@@ -250,6 +238,7 @@ const Stage = struct {
 const C2WEngineImpl = struct {
     dev: ?*anyopaque = null,
     queue: ?*anyopaque = null,
+    shared_queue: bool = false,
     lib: ?*anyopaque = null,
     p_embed: ?*anyopaque = null,
     p_rmsnorm: ?*anyopaque = null,
@@ -334,10 +323,7 @@ const C2WEngineImpl = struct {
     }
 
     fn deinit(self: *C2WEngineImpl) void {
-        if (self.rset) |rs| {
-            shim.c_api.dmlx_mtl_residency_destroy(self.queue, rs);
-            self.rset = null;
-        }
+        vc.destroyResidency(self.queue, &self.rset);
         self.code_embedding.deinit();
         for (&self.layers) |*l| l.deinit();
         for (&self.kv_k) |*b| shim.release(b);
@@ -369,76 +355,45 @@ const C2WEngineImpl = struct {
         shim.release(&self.pcm);
         vc.releasePrefixedFields(self, "p_");
         shim.release(&self.lib);
-        shim.release(&self.queue);
-        shim.release(&self.dev);
+        vc.deinitDeviceQueue(&self.dev, &self.queue, self.shared_queue);
     }
 };
 
-fn addRes(list: *std.ArrayList(?*anyopaque), b: ?*anyopaque) void {
-    if (b != null) {
-        list.append(std.heap.c_allocator, b) catch |err| {
-            std.log.warn("[code2wav_native] residency list append skipped: {}", .{err});
-        };
-    }
-}
-
-fn wrapView(dev: *anyopaque, v: TensorView, res: *std.ArrayList(?*anyopaque)) shim.WrappedSlice {
-    const s = shim.wrapNoCopy(dev, v.ptr, v.nbytes);
-    addRes(res, s.buf);
-    return s;
-}
-
-fn wrapQ4(dev: *anyopaque, v: Q4View, res: *std.ArrayList(?*anyopaque)) Q4Metal {
+fn wrapLinear(dev: *anyopaque, v: LinearView, res: *vc.ResidencyList) LinearMetal {
     return .{
-        .w = wrapView(dev, v.w, res),
-        .scales = wrapView(dev, v.scales, res),
-        .biases = wrapView(dev, v.biases, res),
-        .k = v.k,
-        .n = v.n,
+        .projection = vc.wrapQ4View(dev, v.projection, res),
+        .bias = vc.wrapView(dev, v.bias, res),
     };
 }
 
-fn wrapLinear(dev: *anyopaque, v: LinearView, res: *std.ArrayList(?*anyopaque)) LinearMetal {
+fn wrapSnake(dev: *anyopaque, v: SnakeView, res: *vc.ResidencyList) SnakeMetal {
     return .{
-        .projection = wrapQ4(dev, v.projection, res),
-        .bias = wrapView(dev, v.bias, res),
+        .exp_alpha = vc.wrapView(dev, v.exp_alpha, res),
+        .inv_exp_beta = vc.wrapView(dev, v.inv_exp_beta, res),
     };
 }
 
-fn wrapSnake(dev: *anyopaque, v: SnakeView, res: *std.ArrayList(?*anyopaque)) SnakeMetal {
-    return .{
-        .exp_alpha = wrapView(dev, v.exp_alpha, res),
-        .inv_exp_beta = wrapView(dev, v.inv_exp_beta, res),
-    };
-}
-
-fn wrapConv(dev: *anyopaque, v: ConvView, res: *std.ArrayList(?*anyopaque)) ConvMetal {
+fn wrapConv(dev: *anyopaque, v: ConvView, res: *vc.ResidencyList) ConvMetal {
     return .{
         .view = v,
-        .weight = wrapView(dev, v.weight, res),
-        .bias = wrapView(dev, v.bias, res),
+        .weight = vc.wrapView(dev, v.weight, res),
+        .bias = vc.wrapView(dev, v.bias, res),
     };
 }
 
-fn wrapTrans(dev: *anyopaque, v: TransConvView, res: *std.ArrayList(?*anyopaque)) TransMetal {
+fn wrapTrans(dev: *anyopaque, v: TransConvView, res: *vc.ResidencyList) TransMetal {
     return .{
         .view = v,
-        .weight = wrapView(dev, v.weight, res),
-        .bias = wrapView(dev, v.bias, res),
+        .weight = vc.wrapView(dev, v.weight, res),
+        .bias = vc.wrapView(dev, v.bias, res),
     };
 }
 
-fn allocShared(dev: *anyopaque, nbytes: usize, res: *std.ArrayList(?*anyopaque)) ?*anyopaque {
-    const b = shim.allocBuf(dev, nbytes, false);
-    addRes(res, b);
-    return b;
-}
-
-fn makeStage(dev: *anyopaque, frames: i32, channels: i32, intermediate: i32, res: *std.ArrayList(?*anyopaque)) Stage {
+fn makeStage(dev: *anyopaque, frames: i32, channels: i32, intermediate: i32, res: *vc.ResidencyList) Stage {
     var st = Stage{ .frames = frames, .channels = channels };
     for (0..4) |i| {
         const width: usize = @intCast(if (i == 3 and intermediate > channels) intermediate else channels);
-        st.b[i] = allocShared(dev, @as(usize, @intCast(frames)) * width * 2, res);
+        st.b[i] = vc.allocShared(dev, @as(usize, @intCast(frames)) * width * 2, res);
     }
     return st;
 }
@@ -465,26 +420,26 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
             !validQ4(layer.down_proj)) return null;
     }
 
-    const dev = (if (desc.shared_dev) |sd| shim.retain(sd) else shim.c_api.dmlx_mtl_create_default_device()) orelse return null;
-    const queue = (if (desc.shared_queue) |sq| shim.retain(sq) else shim.c_api.dmlx_mtl_create_queue(dev)) orelse {
-        shim.c_api.dmlx_mtl_release(dev);
-        return null;
-    };
+    var dev_opt: ?*anyopaque = null;
+    var queue_opt: ?*anyopaque = null;
+    var shared_queue = false;
+    if (!vc.initDeviceQueue(desc.shared_dev, desc.shared_queue, &dev_opt, &queue_opt, &shared_queue)) return null;
+    const dev = dev_opt.?;
+    const queue = queue_opt.?;
     const lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_code2wav_native(), true, 0, 0, "code2wav_native") orelse {
-        shim.c_api.dmlx_mtl_release(queue);
-        shim.c_api.dmlx_mtl_release(dev);
+        vc.deinitDeviceQueue(&dev_opt, &queue_opt, shared_queue);
         return null;
     };
 
     const eng = std.heap.c_allocator.create(C2WEngineImpl) catch {
         shim.c_api.dmlx_mtl_release(lib);
-        shim.c_api.dmlx_mtl_release(queue);
-        shim.c_api.dmlx_mtl_release(dev);
+        vc.deinitDeviceQueue(&dev_opt, &queue_opt, shared_queue);
         return null;
     };
     eng.* = .{
         .dev = dev,
         .queue = queue,
+        .shared_queue = shared_queue,
         .lib = lib,
         .sliding_window = desc.sliding_window,
         .rope_theta = desc.rope_theta,
@@ -511,39 +466,39 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
         return null;
     }
 
-    var res: std.ArrayList(?*anyopaque) = .empty;
-    defer res.deinit(std.heap.c_allocator);
+    var res = vc.ResidencyList{};
+    defer res.deinit();
 
-    eng.code_embedding = wrapQ4(dev, desc.code_embedding, &res);
+    eng.code_embedding = vc.wrapQ4View(dev, desc.code_embedding, &res);
     for (0..8) |i| {
         const src = &desc.layers[i];
         const dst = &eng.layers[i];
-        dst.input_ln = wrapView(dev, src.input_ln, &res);
-        dst.post_ln = wrapView(dev, src.post_ln, &res);
-        dst.q_proj = wrapQ4(dev, src.q_proj, &res);
-        dst.k_proj = wrapQ4(dev, src.k_proj, &res);
-        dst.v_proj = wrapQ4(dev, src.v_proj, &res);
-        dst.o_proj = wrapQ4(dev, src.o_proj, &res);
-        dst.attn_scale = wrapView(dev, src.attn_scale, &res);
-        dst.gate_proj = wrapQ4(dev, src.gate_proj, &res);
-        dst.up_proj = wrapQ4(dev, src.up_proj, &res);
-        dst.down_proj = wrapQ4(dev, src.down_proj, &res);
-        dst.mlp_scale = wrapView(dev, src.mlp_scale, &res);
+        dst.input_ln = vc.wrapView(dev, src.input_ln, &res);
+        dst.post_ln = vc.wrapView(dev, src.post_ln, &res);
+        dst.q_proj = vc.wrapQ4View(dev, src.q_proj, &res);
+        dst.k_proj = vc.wrapQ4View(dev, src.k_proj, &res);
+        dst.v_proj = vc.wrapQ4View(dev, src.v_proj, &res);
+        dst.o_proj = vc.wrapQ4View(dev, src.o_proj, &res);
+        dst.attn_scale = vc.wrapView(dev, src.attn_scale, &res);
+        dst.gate_proj = vc.wrapQ4View(dev, src.gate_proj, &res);
+        dst.up_proj = vc.wrapQ4View(dev, src.up_proj, &res);
+        dst.down_proj = vc.wrapQ4View(dev, src.down_proj, &res);
+        dst.mlp_scale = vc.wrapView(dev, src.mlp_scale, &res);
         const kv_bytes: usize = 16 * @as(usize, @intCast(desc.sliding_window)) * 64 * 2;
-        eng.kv_k[i] = allocShared(dev, kv_bytes, &res);
-        eng.kv_v[i] = allocShared(dev, kv_bytes, &res);
+        eng.kv_k[i] = vc.allocShared(dev, kv_bytes, &res);
+        eng.kv_v[i] = vc.allocShared(dev, kv_bytes, &res);
     }
-    eng.pre_norm = wrapView(dev, desc.pre_norm, &res);
+    eng.pre_norm = vc.wrapView(dev, desc.pre_norm, &res);
     for (0..2) |i| {
         const src = &desc.upsample[i];
         const dst = &eng.upsample[i];
         dst.transconv = wrapTrans(dev, src.transconv, &res);
         dst.dwconv = wrapConv(dev, src.dwconv, &res);
-        dst.norm_w = wrapView(dev, src.norm_w, &res);
-        dst.norm_b = wrapView(dev, src.norm_b, &res);
+        dst.norm_w = vc.wrapView(dev, src.norm_w, &res);
+        dst.norm_b = vc.wrapView(dev, src.norm_b, &res);
         dst.pwconv1 = wrapLinear(dev, src.pwconv1, &res);
         dst.pwconv2 = wrapLinear(dev, src.pwconv2, &res);
-        dst.gamma = wrapView(dev, src.gamma, &res);
+        dst.gamma = vc.wrapView(dev, src.gamma, &res);
     }
     eng.dec_in = wrapConv(dev, desc.dec_in, &res);
     for (0..4) |i| {
@@ -559,21 +514,21 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
     eng.dec_snake = wrapSnake(dev, desc.dec_snake, &res);
     eng.dec_out = wrapConv(dev, desc.dec_out, &res);
 
-    eng.codes = allocShared(dev, 16 * @sizeOf(u32), &res);
-    eng.h[0] = allocShared(dev, 1024 * 2, &res);
-    eng.h[1] = allocShared(dev, 1024 * 2, &res);
-    eng.normed = allocShared(dev, 1024 * 2, &res);
-    eng.q = allocShared(dev, 1024 * 2, &res);
-    eng.k = allocShared(dev, 1024 * 2, &res);
-    eng.v = allocShared(dev, 1024 * 2, &res);
-    eng.q_rope = allocShared(dev, 1024 * 2, &res);
-    eng.attention = allocShared(dev, 1024 * 2, &res);
-    eng.gate = allocShared(dev, 3072 * 2, &res);
-    eng.up = allocShared(dev, 3072 * 2, &res);
-    eng.mid = allocShared(dev, 3072 * 2, &res);
-    eng.final_snake = allocShared(dev, 1920 * 96 * 2, &res);
-    eng.final_bf16 = allocShared(dev, 1920 * 2, &res);
-    eng.pcm = allocShared(dev, 1920 * @sizeOf(f32), &res);
+    eng.codes = vc.allocShared(dev, 16 * @sizeOf(u32), &res);
+    eng.h[0] = vc.allocShared(dev, 1024 * 2, &res);
+    eng.h[1] = vc.allocShared(dev, 1024 * 2, &res);
+    eng.normed = vc.allocShared(dev, 1024 * 2, &res);
+    eng.q = vc.allocShared(dev, 1024 * 2, &res);
+    eng.k = vc.allocShared(dev, 1024 * 2, &res);
+    eng.v = vc.allocShared(dev, 1024 * 2, &res);
+    eng.q_rope = vc.allocShared(dev, 1024 * 2, &res);
+    eng.attention = vc.allocShared(dev, 1024 * 2, &res);
+    eng.gate = vc.allocShared(dev, 3072 * 2, &res);
+    eng.up = vc.allocShared(dev, 3072 * 2, &res);
+    eng.mid = vc.allocShared(dev, 3072 * 2, &res);
+    eng.final_snake = vc.allocShared(dev, 1920 * 96 * 2, &res);
+    eng.final_bf16 = vc.allocShared(dev, 1920 * 2, &res);
+    eng.pcm = vc.allocShared(dev, 1920 * @sizeOf(f32), &res);
     eng.up0 = makeStage(dev, 2, 1024, 4096, &res);
     eng.up1 = makeStage(dev, 4, 1024, 4096, &res);
     eng.input = makeStage(dev, 4, 1536, 0, &res);
@@ -587,16 +542,14 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
         const out_c: usize = conv.view.bias.nbytes / 2;
         const in_c: usize = (conv.view.weight.nbytes / 2) / (@as(usize, @intCast(conv.view.kernel)) * out_c);
         const bytes = if (conv.view.groups > 1) pad * conv.view.bias.nbytes else pad * in_c * 2;
-        conv.history = allocShared(dev, bytes, &res);
+        conv.history = vc.allocShared(dev, bytes, &res);
     }
     for (eng.allTrans()) |tr| {
         const overlap: usize = @intCast(tr.view.kernel - tr.view.stride);
-        tr.overlap = allocShared(dev, overlap * (tr.view.bias.nbytes / 2) * 2, &res);
+        tr.overlap = vc.allocShared(dev, overlap * (tr.view.bias.nbytes / 2) * 2, &res);
     }
 
-    if (res.items.len > 0) {
-        eng.rset = shim.c_api.dmlx_mtl_residency_create(dev, queue, res.items.ptr, @intCast(res.items.len), "code2wav_native");
-    }
+    eng.rset = res.createSet(dev, queue, "code2wav_native");
     const handle: *NativeEngine = @ptrCast(eng);
     c2w_native_reset(handle);
     return handle;

@@ -640,7 +640,7 @@ pub fn qwen3_omni_native_paged_kv_commit_chain(
     const old_sealed = pkv.sealed_blocks;
     pkv.prepareBlocksForSeal(old_sealed, n_seal) catch return -4;
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     var enc_ended = false;
@@ -651,12 +651,7 @@ pub fn qwen3_omni_native_paged_kv_commit_chain(
     var ec = shim.EncoderCache{};
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |i| {
-        const ly = &pkv.layers[i];
-        pkv.encodeSealLayer(enc, &ec, &eng.paged_psos, i, ly.b_tail_k, ly.b_tail_v, old_sealed, n_seal, true, false, total_rows, 0);
-        if (rem > 0) {
-            pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, n_seal * 16, 0);
-            pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + n_seal * 16), @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0));
-        }
+        pkv.encodeSealAndShiftTailInPlace(enc, &ec, &eng.paged_psos, i, old_sealed, n_seal, rem, total_rows, false);
     }
     mtl.dmlx_mtl_enc_end(enc);
     enc_ended = true;
@@ -723,7 +718,7 @@ fn omniDecodeStepImpl(
         }
     }
 
-    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer shim.release(&cb);
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     var enc_ended = false;
@@ -944,7 +939,7 @@ pub export fn qwen3_omni_native_decode_batch(
     vc.copyToBuf(eng.b_batch_kv_start, 0, std.mem.sliceAsBytes(kv_starts[0..bu]));
     vc.copyToBuf(eng.b_batch_rope, 0, std.mem.sliceAsBytes(rope_positions[0..bu]));
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     var enc_ended = false;
@@ -1243,10 +1238,8 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                 )) return -4;
                 ce = vc.CmdEncoder.init(enc.?, &ec);
             } else {
-                if (pkv_tail_len > 0) {
-                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, pkv_tail_len, 0, 0);
-                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, pkv_tail_len, @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0), 0);
-                }
+                const stage = eng.paged_scratch.stageBufs();
+                pkv.encodeCopyTailToStage(enc.?, &ec, &eng.paged_psos, stage, i, pkv_tail_len);
                 const tail_prm = [5]u32{
                     pkv_tail_len,
                     pkv_tail_len,
@@ -1255,13 +1248,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                     @bitCast(eps),
                 };
                 ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
-                if (pkv_n_seal > 0) {
-                    pkv.encodeSealLayer(enc.?, &ec, &eng.paged_psos, i, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, pkv_old_sealed, pkv_n_seal, true, false, pkv_total_rows, 0);
-                }
-                if (pkv_rem > 0) {
-                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, ly.b_tail_k, ly.b_tail_v, pkv_rem, pkv_n_seal * 16, 0);
-                    pkv.encodeTailCopy(enc.?, &ec, &eng.paged_psos, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, ly.b_tail_k, ly.b_tail_v, pkv_rem, pkv_n_seal * 16, @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0));
-                }
+                pkv.encodeSealAndSaveTailFromStage(enc.?, &ec, &eng.paged_psos, stage, i, pkv_old_sealed, pkv_n_seal, pkv_rem, pkv_total_rows, false);
                 if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
                 if (!pkv.encodePagedSdpaTiled(
                     &enc,
@@ -1854,7 +1841,7 @@ fn talkerForwardImpl(
 
     vc.copyToBuf(bh, 0, in_embeds_bytes);
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -3;
     defer mtl.dmlx_mtl_release(enc);
@@ -2019,7 +2006,7 @@ pub export fn qwen3_omni_talker_native_project(
 
         vc.copyToBuf(eng.mlp_in, 0, std.mem.sliceAsBytes(in_bf16[off * 2048 .. (off + chunk_u) * 2048]));
 
-        const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+        const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
         defer mtl.dmlx_mtl_release(cb);
         const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
         defer mtl.dmlx_mtl_release(enc);

@@ -1242,58 +1242,74 @@ pub const PagedKvStore = struct {
 
     /// Resolves any cold misses in `requested_blocks` for `layer_idx` into UMA HotPool
     /// using parallel `F_NOCACHE` `pread` (zero-miss fast path does zero disk I/O).
+    const PartitionResult = struct {
+        n_hot: usize,
+        n_miss: usize,
+    };
+
+    /// Deduplicates `requested_blocks` in O(n) using a fixed open-addressed stack table,
+    /// touching LRU timestamps and partitioning into currently-hot vs currently-cold sets.
+    fn partitionRequestedBlocks(
+        self: *PagedKvStore,
+        ly: *PagedKvLayer,
+        requested_blocks: []const u32,
+        out_hot: []u32,
+        out_miss: []u32,
+    ) !PartitionResult {
+        self.lru_clock += 1;
+        const tick = self.lru_clock;
+        const EMPTY: u32 = 0xFFFF_FFFF;
+        var seen: [2048]u32 = .{EMPTY} ** 2048;
+        const mask: usize = seen.len - 1;
+        var n_hot: usize = 0;
+        var n_miss: usize = 0;
+
+        for (requested_blocks) |b| {
+            if (b >= self.sealed_blocks) continue;
+            var slot: usize = @intCast((b *% 2654435761) >> 21);
+            var dup = false;
+            while (true) {
+                const cur = seen[slot];
+                if (cur == EMPTY) {
+                    seen[slot] = b;
+                    break;
+                }
+                if (cur == b) {
+                    dup = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (dup) continue;
+            const rec = &ly.records[b];
+            rec.last_used_tick = tick;
+            if (rec.slot == COLD_SENTINEL and rec.state == .cold) {
+                if (n_miss >= out_miss.len) return error.TooManyColdBlocks;
+                out_miss[n_miss] = b;
+                n_miss += 1;
+            } else if (rec.slot != COLD_SENTINEL) {
+                if (n_hot >= out_hot.len) return error.TooManyHotPins;
+                out_hot[n_hot] = b;
+                n_hot += 1;
+            }
+        }
+        return .{ .n_hot = n_hot, .n_miss = n_miss };
+    }
+
     /// Any already-hot block present in `requested_blocks` is pinned (`refcount += 1`)
     /// for the duration of the batch so LRU eviction cannot evict a block needed by
     /// the same attention step.
     pub fn resolveColdBlocks(self: *PagedKvStore, layer_idx: usize, requested_blocks: []const u32) !usize {
         const ly = &self.layers[layer_idx];
-        self.lru_clock += 1;
-        const tick = self.lru_clock;
-
         var hot_hits: [512]u32 = undefined;
-        var n_hot: usize = 0;
         var miss_blocks: [512]u32 = undefined;
         var jobs: [512]nvme_mod.ReadJob = undefined;
-        var n_miss: usize = 0;
+        const part = try self.partitionRequestedBlocks(ly, requested_blocks, &hot_hits, &miss_blocks);
+        if (part.n_miss == 0) return 0;
 
-        // First touch and pin all hot hits so LRU cannot evict blocks needed in this exact step.
-        for (requested_blocks) |b| {
-            if (b >= self.sealed_blocks) continue;
-            const rec = &ly.records[b];
-            rec.last_used_tick = tick;
-            if (rec.slot == COLD_SENTINEL and rec.state == .cold) {
-                var dup = false;
-                for (miss_blocks[0..n_miss]) |m| {
-                    if (m == b) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    if (n_miss >= miss_blocks.len) return error.TooManyColdBlocks;
-                    miss_blocks[n_miss] = b;
-                    n_miss += 1;
-                }
-            } else if (rec.slot != COLD_SENTINEL) {
-                var dup = false;
-                for (hot_hits[0..n_hot]) |h| {
-                    if (h == b) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    if (n_hot >= hot_hits.len) return error.TooManyHotPins;
-                    hot_hits[n_hot] = b;
-                    n_hot += 1;
-                }
-            }
-        }
-        if (n_miss == 0) return 0;
-
-        for (hot_hits[0..n_hot]) |b| ly.records[b].refcount += 1;
+        for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount += 1;
         defer {
-            for (hot_hits[0..n_hot]) |b| ly.records[b].refcount -|= 1;
+            for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount -|= 1;
             self.updatePinsForLayer(ly);
         }
 
@@ -1303,7 +1319,7 @@ pub const PagedKvStore = struct {
         var n_alloc: usize = 0;
         var committed = false;
         errdefer if (!committed) rollbackAllocatedColdBlocks(ly, miss_blocks[0..n_alloc], alloc_slots[0..n_alloc]);
-        for (0..n_miss) |i| {
+        for (0..part.n_miss) |i| {
             const b = miss_blocks[i];
             // Hold refcount > 0 until readBatchSync completes so evictOneHotSlot's
             // updatePinsForLayer() cannot downgrade or self-evict earlier batch slots.
@@ -1318,16 +1334,16 @@ pub const PagedKvStore = struct {
                 .nbytes = blk_bytes,
             };
         }
-        try nv.readBatchSync(jobs[0..n_miss]);
+        try nv.readBatchSync(jobs[0..part.n_miss]);
         committed = true;
-        for (0..n_miss) |i| {
+        for (0..part.n_miss) |i| {
             const b = miss_blocks[i];
             ly.records[b].refcount -|= 1;
             ly.records[b].state = .hot;
         }
-        ly.cold_block_count -|= @intCast(n_miss);
-        self.cold_fetches += n_miss;
-        return n_miss;
+        ly.cold_block_count -|= @intCast(part.n_miss);
+        self.cold_fetches += part.n_miss;
+        return part.n_miss;
     }
 
     /// Launches async `pread` prefetch for `layer_idx` (to overlap with GDN/DeltaNet GPU layers).
@@ -1340,56 +1356,20 @@ pub const PagedKvStore = struct {
         try self.finishAsyncPrefetch();
         const ly = &self.layers[layer_idx];
         const nv = self.nvme orelse return 0;
-        self.lru_clock += 1;
-        const tick = self.lru_clock;
-
         var hot_hits: [512]u32 = undefined;
-        var n_hot: usize = 0;
-        var n_miss: usize = 0;
-        for (requested_blocks) |b| {
-            if (b >= self.sealed_blocks) continue;
-            const rec = &ly.records[b];
-            rec.last_used_tick = tick;
-            if (rec.slot == COLD_SENTINEL and rec.state == .cold) {
-                var dup = false;
-                for (self.prefetch_blocks[0..n_miss]) |m| {
-                    if (m == b) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    if (n_miss >= self.prefetch_blocks.len) return error.TooManyColdBlocks;
-                    self.prefetch_blocks[n_miss] = b;
-                    n_miss += 1;
-                }
-            } else if (rec.slot != COLD_SENTINEL) {
-                var dup = false;
-                for (hot_hits[0..n_hot]) |h| {
-                    if (h == b) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    if (n_hot >= hot_hits.len) return error.TooManyHotPins;
-                    hot_hits[n_hot] = b;
-                    n_hot += 1;
-                }
-            }
-        }
-        if (n_miss == 0) return 0;
+        const part = try self.partitionRequestedBlocks(ly, requested_blocks, &hot_hits, &self.prefetch_blocks);
+        if (part.n_miss == 0) return 0;
 
-        for (hot_hits[0..n_hot]) |b| ly.records[b].refcount += 1;
+        for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount += 1;
         defer {
-            for (hot_hits[0..n_hot]) |b| ly.records[b].refcount -|= 1;
+            for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount -|= 1;
             self.updatePinsForLayer(ly);
         }
 
         const blk_bytes = self.geom.blockDataBytes();
         var n_alloc: usize = 0;
         errdefer rollbackAllocatedColdBlocks(ly, self.prefetch_blocks[0..n_alloc], self.prefetch_slots[0..n_alloc]);
-        for (0..n_miss) |i| {
+        for (0..part.n_miss) |i| {
             const b = self.prefetch_blocks[i];
             const slot = try self.allocSlotForBlock(ly, b);
             ly.records[b].refcount += 1;
@@ -1403,9 +1383,32 @@ pub const PagedKvStore = struct {
             };
         }
         self.prefetch_layer = layer_idx;
-        self.prefetch_count = n_miss;
-        nv.submitPrefetch(self.prefetch_jobs[0..n_miss]);
-        return n_miss;
+        self.prefetch_count = part.n_miss;
+        nv.submitPrefetch(self.prefetch_jobs[0..part.n_miss]);
+        return part.n_miss;
+    }
+
+    /// Best-effort Mode B cross-layer async pread of cold blocks recorded in `active_blocks`.
+    /// Returns `true` if a background prefetch was submitted for `layer_idx`.
+    pub fn tryPrefetchLayerActiveBlocks(self: *PagedKvStore, layer_idx: usize, comptime tag: []const u8) bool {
+        if (self.mode != .tiered_nvme or layer_idx >= self.layers.len) return false;
+        const ly = &self.layers[layer_idx];
+        if (ly.cold_block_count == 0 or ly.active_blocks.items.len == 0) return false;
+        var blks: [256]u32 = undefined;
+        var np: usize = 0;
+        for (ly.active_blocks.items) |blk| {
+            if (blk < self.sealed_blocks and ly.records[blk].slot == COLD_SENTINEL) {
+                blks[np] = blk;
+                np += 1;
+                if (np == blks.len) break;
+            }
+        }
+        if (np == 0) return false;
+        const launched = self.beginAsyncPrefetch(layer_idx, blks[0..np]) catch |err| {
+            std.log.warn("[{s}] Mode B beginAsyncPrefetch layer={d} failed: {}", .{ tag, layer_idx, err });
+            return false;
+        };
+        return launched > 0;
     }
 
     pub fn finishAsyncPrefetch(self: *PagedKvStore) !void {
@@ -1664,24 +1667,6 @@ pub const PagedKvStore = struct {
         }, tokens, meta_blob, extra_blob);
     }
 
-    /// Restores an L2 prefix via O(1) APFS `clonefile()` + resident metadata load.
-    /// If `hydrate_all` is true and RAM permits, loads all blocks in parallel via `F_NOCACHE`;
-    /// otherwise hydrates only Sink + Local blocks and leaves older blocks cold on NVMe.
-    pub fn restoreFromL2Prefix(
-        self: *PagedKvStore,
-        l2: *const nvme_mod.L2PrefixStore,
-        key_hash: u64,
-        hydrate_all: bool,
-    ) !?nvme_mod.L2PrefixStore.LoadedMeta {
-        var loaded = (try l2.loadMeta(key_hash)) orelse return null;
-        errdefer loaded.deinit(l2.allocator);
-        if (!try self.restoreFromLoadedMeta(l2, key_hash, &loaded, hydrate_all)) {
-            loaded.deinit(l2.allocator);
-            return null;
-        }
-        return loaded;
-    }
-
     /// Restores an L2 prefix from a caller-provided `LoadedMeta`, avoiding a duplicate
     /// ~80 MB `F_NOCACHE` metadata read when the caller already loaded `LoadedMeta` to
     /// inspect tokens or extra state.
@@ -1815,154 +1800,90 @@ pub const PagedKvStore = struct {
         return true;
     }
 
-    /// Reusable GPU scratch for generic 1-level / 2-level Hadamard DC-Box sparse SDPA.
-    pub const SparseSdpaScratch = struct {
-        b_scores: ?*anyopaque = null, // [max_S * 8192] f32
-        b_top_super: ?*anyopaque = null, // [max_S * 128] i32
-        b_cand_blocks: ?*anyopaque = null, // [8192] u32
-        b_top_blocks: ?*anyopaque = null, // [max_S * 512] i32
-        b_part_o: ?*anyopaque = null, // [max_S * max_heads * 8 * head_dim] f32
-        b_part_ml: ?*anyopaque = null, // [max_S * max_heads * 8] float2
-        max_s: u32 = 0,
-        max_heads: u32 = 0,
-        head_dim: u16 = 0,
-
-        pub fn init(dev: *anyopaque, max_s: u32, max_heads: u32, head_dim: u16) !SparseSdpaScratch {
-            var out = SparseSdpaScratch{ .max_s = max_s, .max_heads = max_heads, .head_dim = head_dim };
-            errdefer out.deinit();
-            out.b_scores = shim.allocBuf(dev, @as(usize, max_s) * 8192 * @sizeOf(f32), false) orelse return error.OutOfMemory;
-            out.b_top_super = shim.allocBuf(dev, @as(usize, max_s) * 128 * @sizeOf(i32), false) orelse return error.OutOfMemory;
-            out.b_cand_blocks = shim.allocBuf(dev, @as(usize, max_s) * 8192 * @sizeOf(u32), false) orelse return error.OutOfMemory;
-            out.b_top_blocks = shim.allocBuf(dev, @as(usize, max_s) * 512 * @sizeOf(i32), false) orelse return error.OutOfMemory;
-            out.b_part_o = shim.allocBuf(dev, @as(usize, max_s) * @as(usize, max_heads) * 8 * @as(usize, head_dim) * @sizeOf(f32), true) orelse return error.OutOfMemory;
-            out.b_part_ml = shim.allocBuf(dev, @as(usize, max_s) * @as(usize, max_heads) * 8 * 8, true) orelse return error.OutOfMemory;
-            return out;
-        }
-
-        pub fn deinit(self: *SparseSdpaScratch) void {
-            shim.release(&self.b_scores);
-            shim.release(&self.b_top_super);
-            shim.release(&self.b_cand_blocks);
-            shim.release(&self.b_top_blocks);
-            shim.release(&self.b_part_o);
-            shim.release(&self.b_part_ml);
-            self.* = .{};
-        }
-    };
-
-    /// Encodes unified dense / 1-level Hadamard DC-Box / 2-level Super-Box (>64K)
-    /// Split-K Paged Hadamard-Q8 SDPA + single inverse FWHT merge onto `cb`.
-    /// Each dependent stage uses its own serial compute encoder on `cb` so inter-stage
-    /// buffer writes are strictly ordered on every Apple Silicon GPU (M1-M6 / macOS 15-27).
-    fn encodeSerialStage(cb: *anyopaque, pso: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) !void {
-        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-        defer mtl.dmlx_mtl_release(enc);
-        var ec = shim.EncoderCache{};
-        vc.CmdEncoder.init(enc, &ec).runTg(pso, args, grid, tg);
-        mtl.dmlx_mtl_enc_end(enc);
-    }
-
-    pub fn encodeDcBoxSparseSdpa(
+    /// Encodes 1-level (<=4096 blocks) or 2-level Super-Box (>4096 blocks) DC-Box
+    /// scoring + Top-K block selection into `scratch.b_dc_top_blocks`.
+    pub fn encodeDcBoxTopkSelect(
         self: *const PagedKvStore,
-        cb: *anyopaque,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
-        scratch: *const SparseSdpaScratch,
-        layer_idx: usize,
+        scratch: *const PagedKvScratch,
+        ly: *const PagedKvLayer,
         q_rot: ?*anyopaque,
-        tail_k_rot: ?*anyopaque,
-        tail_v_rot: ?*anyopaque,
-        row_parent: ?*anyopaque,
-        out_bf16: ?*anyopaque,
-        S: u32,
+        q_off: usize,
+        n_q_groups: u32,
         n_heads: u32,
-        tail_len: u32,
-        tail_cap: u32,
-        block_topk_in: u32,
-        is_tree: bool,
+        n_blocks: u32,
+        btopk: u32,
         attn_scale: f32,
-    ) !void {
-        const ly = &self.layers[layer_idx];
-        const nb = self.sealed_blocks;
-        const btopk = @min(block_topk_in, @as(u32, 512));
-        const use_sparse = (self.geom.index_kind == .hadamard_dc_box and nb > btopk and btopk > 0);
-        const dummy = ly.b_slot_table;
-
-        if (use_sparse) {
-            if (nb <= 4096) {
-                const sp = DmlxKvDcScoreParams{
-                    .S = S,
-                    .n_heads = n_heads,
-                    .n_kv_heads = self.geom.n_kv_heads,
-                    .n_eval = nb,
-                    .use_cand = 0,
-                    .block_cap = nb,
-                    .attn_scale = attn_scale,
-                };
-                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_dc_data, ly.b_dc_meta, scratch.b_cand_blocks, scratch.b_scores, sp }, .{ (nb + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-                try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_blocks, nb, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-            } else {
-                // 2-level B=64 Super-Box coarse-to-fine selection (>64K..1M tokens).
-                const n_sup: u32 = (nb + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
-                const m_sup: u32 = @min(n_sup, @as(u32, 128));
-                const n_cand: u32 = m_sup * SUPER_BOX_STRIDE;
-                const sp1 = DmlxKvDcScoreParams{
-                    .S = S,
-                    .n_heads = n_heads,
-                    .n_kv_heads = self.geom.n_kv_heads,
-                    .n_eval = n_sup,
-                    .use_cand = 0,
-                    .block_cap = n_sup,
-                    .attn_scale = attn_scale,
-                };
-                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_super_data, ly.b_super_meta, scratch.b_cand_blocks, scratch.b_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-                try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_super, n_sup, m_sup }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-                try encodeSerialStage(cb, psos.p_expand_super, .{ scratch.b_top_super, scratch.b_cand_blocks, [4]u32{ m_sup, nb, n_sup, S } }, .{ (n_cand + 255) / 256, S, 1 }, .{ 256, 1, 1 });
-                const sp2 = DmlxKvDcScoreParams{
-                    .S = S,
-                    .n_heads = n_heads,
-                    .n_kv_heads = self.geom.n_kv_heads,
-                    .n_eval = n_cand,
-                    .use_cand = 1,
-                    .block_cap = nb,
-                    .attn_scale = attn_scale,
-                };
-                try encodeSerialStage(cb, psos.p_dcbox_score, .{ q_rot, ly.b_dc_data, ly.b_dc_meta, scratch.b_cand_blocks, scratch.b_scores, sp2 }, .{ (n_cand + 7) / 8, S, 1 }, .{ 256, 1, 1 });
-                try encodeSerialStage(cb, psos.p_topk_blocks, .{ scratch.b_scores, scratch.b_top_blocks, n_cand, btopk }, .{ 1, S, 1 }, .{ 256, 1, 1 });
-                try encodeSerialStage(cb, psos.p_remap_cand, .{ scratch.b_cand_blocks, scratch.b_top_blocks, [3]u32{ btopk, S, n_cand } }, .{ 1, S, 1 }, .{ 256, 1, 1 });
+        q_group_rows: u32,
+        total_q_rows: u32,
+        pin_sink_hi: u32,
+        pin_local_lo: u32,
+        need_barrier: bool,
+    ) void {
+        const ce = vc.CmdEncoder.init(enc, ec);
+        const run = struct {
+            inline fn step(c: vc.CmdEncoder, barrier: bool, pso: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) void {
+                if (barrier) c.runTgB(pso, args, grid, tg) else c.runTg(pso, args, grid, tg);
             }
-        }
+        }.step;
 
-        {
-            const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncFailed;
-            defer mtl.dmlx_mtl_release(enc);
-            ly.bindChunkResources(enc, false);
-            const sdp = DmlxKvPagedSdpaParams{
-                .S = S,
+        if (n_blocks <= 4096) {
+            const sp = DmlxKvDcScoreParams{
+                .S = n_q_groups,
                 .n_heads = n_heads,
                 .n_kv_heads = self.geom.n_kv_heads,
-                .n_blocks = nb,
-                .block_topk = if (use_sparse) btopk else 0,
-                .slot_bytes = @intCast(self.geom.blockDataBytes()),
-                .v_byte_off = @intCast(self.geom.vByteOffset()),
-                .has_v = if (self.geom.hasV()) 1 else 0,
-                .tail_len = tail_len,
-                .tail_cap = if (tail_k_rot != null) tail_cap else 0,
-                .is_sparse = if (use_sparse) 1 else 0,
-                .is_tree = if (is_tree) 1 else 0,
+                .n_eval = n_blocks,
+                .use_cand = 0,
+                .block_cap = n_blocks,
                 .attn_scale = attn_scale,
+                .q_group_rows = q_group_rows,
+                .total_q_rows = total_q_rows,
+                .pin_sink_hi = pin_sink_hi,
+                .pin_local_lo = pin_local_lo,
             };
-            var ec = shim.EncoderCache{};
-            const gqa = n_heads / self.geom.n_kv_heads;
-            const grp_y: u32 = if (gqa >= 1 and gqa <= 16 and (n_heads % gqa) == 0) gqa else 1;
-            vc.CmdEncoder.init(enc, &ec).runTg(
-                psos.p_sdpa_split,
-                .{ q_rot, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, scratch.b_top_blocks, tail_k_rot orelse dummy, tail_v_rot orelse dummy, row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
-                .{ n_heads / grp_y, S, 8 },
-                .{ 32, grp_y, 1 },
-            );
-            mtl.dmlx_mtl_enc_end(enc);
+            run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+            run(ce, need_barrier, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_blocks, btopk }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
+            return;
         }
-        try encodeSerialStage(cb, psos.p_sdpa_merge, .{ scratch.b_part_o, scratch.b_part_ml, out_bf16, n_heads, S, @as(u32, 8) }, .{ n_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
+        const n_sup: u32 = (n_blocks + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
+        const m_sup: u32 = @min(n_sup, @as(u32, 128));
+        const n_cand: u32 = m_sup * SUPER_BOX_STRIDE;
+        const pin_sink_sup: u32 = if (pin_sink_hi > 0) (pin_sink_hi + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE else 0;
+        const pin_local_sup: u32 = if (pin_local_lo == 0xFFFF_FFFF) 0xFFFF_FFFF else (pin_local_lo / SUPER_BOX_STRIDE);
+        const sp1 = DmlxKvDcScoreParams{
+            .S = n_q_groups,
+            .n_heads = n_heads,
+            .n_kv_heads = self.geom.n_kv_heads,
+            .n_eval = n_sup,
+            .use_cand = 0,
+            .block_cap = n_sup,
+            .attn_scale = attn_scale,
+            .q_group_rows = q_group_rows,
+            .total_q_rows = total_q_rows,
+            .pin_sink_hi = pin_sink_sup,
+            .pin_local_lo = pin_local_sup,
+        };
+        const sp2 = DmlxKvDcScoreParams{
+            .S = n_q_groups,
+            .n_heads = n_heads,
+            .n_kv_heads = self.geom.n_kv_heads,
+            .n_eval = n_cand,
+            .use_cand = 1,
+            .block_cap = n_blocks,
+            .attn_scale = attn_scale,
+            .q_group_rows = q_group_rows,
+            .total_q_rows = total_q_rows,
+            .pin_sink_hi = pin_sink_hi,
+            .pin_local_lo = pin_local_lo,
+        };
+        run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+        run(ce, need_barrier, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
+        run(ce, need_barrier, psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, n_q_groups } }, .{ (n_cand + 255) / 256, n_q_groups, 1 }, .{ 256, 1, 1 });
+        run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, n_q_groups, 1 }, .{ 256, 1, 1 });
+        run(ce, need_barrier, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
+        run(ce, need_barrier, psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, n_q_groups, n_cand } }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
     }
 
     /// Reusable per-engine staging + tiled Split-K SDPA scratch for single-copy `PagedKvStore`.
@@ -1984,6 +1905,15 @@ pub const PagedKvStore = struct {
         b_dc_top_super: ?*anyopaque = null,
         b_dc_cand_blocks: ?*anyopaque = null,
         b_dc_top_blocks: ?*anyopaque = null,
+
+        pub fn stageBufs(self: *const PagedKvScratch) StageBufs {
+            return .{
+                .k_stage = self.b_k_stage,
+                .v_stage = self.b_v_stage,
+                .tk_rot = self.b_tk_rot,
+                .tv_rot = self.b_tv_rot,
+            };
+        }
 
         pub fn ensureReady(
             self: *PagedKvScratch,
@@ -2065,6 +1995,13 @@ pub const PagedKvStore = struct {
         }
     };
 
+    pub const StageBufs = struct {
+        k_stage: ?*anyopaque,
+        v_stage: ?*anyopaque,
+        tk_rot: ?*anyopaque,
+        tv_rot: ?*anyopaque,
+    };
+
     pub const GatedOutDesc = struct {
         gate_buf: ?*anyopaque,
         gate_base_off: usize = 0,
@@ -2119,6 +2056,113 @@ pub const PagedKvStore = struct {
             .{ self.geom.n_kv_heads, acc_len, 1 },
             .{ psos.tgWidth(), 1, 1 },
         );
+    }
+
+    /// Copies both spatial (`0..tail_len`) and WHT-rotated (`TAIL_ROT_ROW0..+tail_len`)
+    /// uncommitted tail rows from `layers[layer_idx]` into `stage`.
+    pub fn encodeCopyTailToStage(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        tail_len: u32,
+    ) void {
+        if (tail_len == 0) return;
+        const ly = &self.layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.k_stage, stage.v_stage, tail_len, 0, 0);
+        self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.tk_rot, stage.tv_rot, tail_len, rot_row0, 0);
+    }
+
+    /// Seals `n_new_blks` from `stage` and saves the remaining `new_tail` spatial +
+    /// rotated rows back into `layers[layer_idx].b_tail_{k,v}`.
+    pub fn encodeSealAndSaveTailFromStage(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        old_sealed: u32,
+        n_new_blks: u32,
+        new_tail: u32,
+        src_cap: u32,
+        need_barrier: bool,
+    ) void {
+        const ly = &self.layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        if (n_new_blks > 0) {
+            self.encodeSealLayer(enc, ec, psos, layer_idx, stage.k_stage, stage.v_stage, old_sealed, n_new_blks, true, false, src_cap, 0);
+            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        }
+        if (new_tail > 0) {
+            self.encodeTailCopy(enc, ec, psos, stage.k_stage, stage.v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, 0);
+            self.encodeTailCopy(enc, ec, psos, stage.tk_rot, stage.tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, rot_row0);
+            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        }
+    }
+
+    /// Seals `n_new_blks` in-place from `layers[layer_idx].b_tail_{k,v}` and shifts
+    /// any remaining `new_tail` spatial + rotated rows down to row 0.
+    pub fn encodeSealAndShiftTailInPlace(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        layer_idx: usize,
+        old_sealed: u32,
+        n_new_blks: u32,
+        new_tail: u32,
+        src_cap: u32,
+        need_barrier: bool,
+    ) void {
+        if (n_new_blks == 0) return;
+        const ly = &self.layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        self.encodeSealLayer(enc, ec, psos, layer_idx, ly.b_tail_k, ly.b_tail_v, old_sealed, n_new_blks, true, false, src_cap, 0);
+        if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        if (new_tail > 0) {
+            self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, 0);
+            self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, new_tail, rot_row0 + n_new_blks * 16, rot_row0);
+            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        }
+    }
+
+    /// Commits a verified speculative path of length `acc_len` from `layers[layer_idx].b_tail_{k,v}`:
+    /// when `need_compact` is false (sequential prefix), skips staging and only seals in-place
+    /// if a 16-token boundary was crossed; otherwise stages prior tail + gathers accepted rows,
+    /// seals complete blocks, and writes back the remainder.
+    pub fn encodeCommitTreeTail(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        path_buf: ?*anyopaque,
+        tail_before: u32,
+        acc_len: u32,
+        old_sealed: u32,
+        src_cap: u32,
+        need_compact: bool,
+        need_barrier: bool,
+    ) void {
+        const total_tail = tail_before + acc_len;
+        const n_new_blks = total_tail >> 4;
+        const new_tail = total_tail & 15;
+        if (!need_compact) {
+            self.encodeSealAndShiftTailInPlace(enc, ec, psos, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
+            return;
+        }
+        const ly = &self.layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        self.encodeCopyTailToStage(enc, ec, psos, stage, layer_idx, tail_before);
+        self.encodeTailGather(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.k_stage, stage.v_stage, path_buf, acc_len, tail_before, tail_before);
+        self.encodeTailGather(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.tk_rot, stage.tv_rot, path_buf, acc_len, rot_row0 + tail_before, tail_before);
+        if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        self.encodeSealAndSaveTailFromStage(enc, ec, psos, stage, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
     }
 
     pub fn encodePromoteTail(
@@ -2558,76 +2602,25 @@ pub const PagedKvStore = struct {
                 enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.?.*, 0) orelse return false;
                 ec.reset();
             }
-            const ce_sel = vc.CmdEncoder.init(enc_p.*.?, ec);
-            if (n_blocks <= 4096) {
-                const sp = DmlxKvDcScoreParams{
-                    .S = n_qg,
-                    .n_heads = n_heads,
-                    .n_kv_heads = self.geom.n_kv_heads,
-                    .n_eval = n_blocks,
-                    .use_cand = 0,
-                    .block_cap = n_blocks,
-                    .attn_scale = attn_scale,
-                    .q_group_rows = q_group_rows,
-                    .total_q_rows = sub_s,
-                    .pin_sink_hi = pin_sink,
-                    .pin_local_lo = pin_local,
-                };
-                if (switched_serial) {
-                    ce_sel.runTg(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTg(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_blocks, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                } else {
-                    ce_sel.runTgB(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTgB(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_blocks, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                }
-            } else {
-                const n_sup: u32 = (n_blocks + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
-                const m_sup: u32 = @min(n_sup, @as(u32, 128));
-                const n_cand: u32 = m_sup * SUPER_BOX_STRIDE;
-                const pin_sink_sup: u32 = (pin_sink + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
-                const pin_local_sup: u32 = pin_local / SUPER_BOX_STRIDE;
-                const sp1 = DmlxKvDcScoreParams{
-                    .S = n_qg,
-                    .n_heads = n_heads,
-                    .n_kv_heads = self.geom.n_kv_heads,
-                    .n_eval = n_sup,
-                    .use_cand = 0,
-                    .block_cap = n_sup,
-                    .attn_scale = attn_scale,
-                    .q_group_rows = q_group_rows,
-                    .total_q_rows = sub_s,
-                    .pin_sink_hi = pin_sink_sup,
-                    .pin_local_lo = pin_local_sup,
-                };
-                const sp2 = DmlxKvDcScoreParams{
-                    .S = n_qg,
-                    .n_heads = n_heads,
-                    .n_kv_heads = self.geom.n_kv_heads,
-                    .n_eval = n_cand,
-                    .use_cand = 1,
-                    .block_cap = n_blocks,
-                    .attn_scale = attn_scale,
-                    .q_group_rows = q_group_rows,
-                    .total_q_rows = sub_s,
-                    .pin_sink_hi = pin_sink,
-                    .pin_local_lo = pin_local,
-                };
-                if (switched_serial) {
-                    ce_sel.runTg(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTg(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTg(psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, n_qg } }, .{ (n_cand + 255) / 256, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTg(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTg(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTg(psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, n_qg, n_cand } }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                } else {
-                    ce_sel.runTgB(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTgB(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTgB(psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, n_qg } }, .{ (n_cand + 255) / 256, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTgB(psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTgB(psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                    ce_sel.runTgB(psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, n_qg, n_cand } }, .{ 1, n_qg, 1 }, .{ 256, 1, 1 });
-                }
-            }
+            self.encodeDcBoxTopkSelect(
+                enc_p.*.?,
+                ec,
+                psos,
+                scratch,
+                ly,
+                q_rot,
+                q_off,
+                n_qg,
+                n_heads,
+                n_blocks,
+                btopk,
+                attn_scale,
+                q_group_rows,
+                sub_s,
+                pin_sink,
+                pin_local,
+                !switched_serial,
+            );
             if (switched_serial) {
                 mtl.dmlx_mtl_enc_end(enc_p.*);
                 shim.release(enc_p);
@@ -2818,30 +2811,12 @@ pub const PagedKvStore = struct {
                     const cb_ptr = cb_p.?;
                     mtl.dmlx_mtl_enc_end(enc_p.*);
                     shim.release(enc_p);
-                    if (n_blocks <= 4096) {
-                        const sp = DmlxKvDcScoreParams{
-                            .S = ts,
-                            .n_heads = n_heads,
-                            .n_kv_heads = self.geom.n_kv_heads,
-                            .n_eval = n_blocks,
-                            .use_cand = 0,
-                            .block_cap = n_blocks,
-                            .attn_scale = attn_scale,
-                        };
-                        encodeSerialStage(cb_ptr.*.?, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 }) catch return false;
-                        encodeSerialStage(cb_ptr.*.?, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_blocks, btopk }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
-                    } else {
-                        const n_sup: u32 = (n_blocks + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
-                        const m_sup: u32 = @min(n_sup, @as(u32, 128));
-                        const n_cand: u32 = m_sup * SUPER_BOX_STRIDE;
-                        const sp1 = DmlxKvDcScoreParams{ .S = ts, .n_heads = n_heads, .n_kv_heads = self.geom.n_kv_heads, .n_eval = n_sup, .use_cand = 0, .block_cap = n_sup, .attn_scale = attn_scale };
-                        encodeSerialStage(cb_ptr.*.?, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 }) catch return false;
-                        encodeSerialStage(cb_ptr.*.?, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
-                        encodeSerialStage(cb_ptr.*.?, psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, ts } }, .{ (n_cand + 255) / 256, ts, 1 }, .{ 256, 1, 1 }) catch return false;
-                        const sp2 = DmlxKvDcScoreParams{ .S = ts, .n_heads = n_heads, .n_kv_heads = self.geom.n_kv_heads, .n_eval = n_cand, .use_cand = 1, .block_cap = n_blocks, .attn_scale = attn_scale };
-                        encodeSerialStage(cb_ptr.*.?, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, ts, 1 }, .{ 256, 1, 1 }) catch return false;
-                        encodeSerialStage(cb_ptr.*.?, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
-                        encodeSerialStage(cb_ptr.*.?, psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, ts, n_cand } }, .{ 1, ts, 1 }, .{ 256, 1, 1 }) catch return false;
+                    {
+                        const ser_enc = mtl.dmlx_mtl_enc_compute(cb_ptr.*, 0) orelse return false;
+                        defer mtl.dmlx_mtl_release(ser_enc);
+                        var ser_ec = shim.EncoderCache{};
+                        self.encodeDcBoxTopkSelect(ser_enc, &ser_ec, psos, scratch, ly, q_rot, q_off, ts, n_heads, n_blocks, btopk, attn_scale, 1, ts, 0, 0xFFFF_FFFF, false);
+                        mtl.dmlx_mtl_enc_end(ser_enc);
                     }
                     mtl.dmlx_mtl_cmdbuf_commit(cb_ptr.*);
                     mtl.dmlx_mtl_cmdbuf_wait(cb_ptr.*);
@@ -3350,8 +3325,9 @@ test "PagedKvStore GPU seal, Hadamard DC-Box exact upper bound, Super-Box, paged
 
     const store2 = try PagedKvStore.init(alloc, dev, geom, geom.chunkBytes(), null);
     defer store2.deinit();
-    var restored = (try store2.restoreFromL2Prefix(&l2, kh, false)) orelse return error.RestoreFailed;
+    var restored = (try l2.loadMeta(kh)) orelse return error.RestoreFailed;
     defer restored.deinit(alloc);
+    try std.testing.expect(try store2.restoreFromLoadedMeta(&l2, kh, &restored, false));
     try std.testing.expectEqual(@as(u32, N_BLOCKS), store2.sealed_blocks);
     try std.testing.expectEqualStrings("extra_state_ok", restored.extra_blob);
     // Needle block 10 starts cold after lazy L2 restore and resolves cleanly on demand!
@@ -3388,8 +3364,10 @@ test "PagedKvStore 2-level Super-Box Hadamard DC-Box >64K sparse SDPA needle rec
     defer store.deinit();
     try store.prepareBlocksForSeal(0, N_BLOCKS);
 
-    var scratch = try PagedKvStore.SparseSdpaScratch.init(dev, 1, 8, 128);
+    var scratch = PagedKvStore.PagedKvScratch{};
     defer scratch.deinit();
+    try std.testing.expect(scratch.ensureReady(dev, 8, 2, 128, 80));
+    try std.testing.expect(scratch.ensureModeBScratch(dev));
 
     // Seal 5,000 blocks in chunks of 250 blocks (4,000 tokens/chunk) with a planted needle at block 4,721.
     const CHUNK_B: u32 = 250;
@@ -3470,28 +3448,18 @@ test "PagedKvStore 2-level Super-Box Hadamard DC-Box >64K sparse SDPA needle rec
     }
 
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
-    try store.encodeDcBoxSparseSdpa(
-        cb2,
-        &psos,
-        &scratch,
-        0,
-        q_rot,
-        null,
-        null,
-        null,
-        out_bf16,
-        1,
-        8,
-        0,
-        128,
-        64,
-        false,
-        attn_scale,
-    );
+    {
+        const enc_sel = mtl.dmlx_mtl_enc_compute(cb2, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(enc_sel);
+        var ec_sel = shim.EncoderCache{};
+        store.encodeDcBoxTopkSelect(enc_sel, &ec_sel, &psos, &scratch, &store.layers[0], q_rot, 0, 1, 8, N_BLOCKS, 64, attn_scale, 1, 1, 0, 0xFFFF_FFFF, false);
+        store.encodeSdpaSubTile(enc_sel, &ec_sel, &psos, &scratch, &store.layers[0], q_rot, 0, null, 0, null, 0, null, out_bf16, 0, null, 0, 1, 8, N_BLOCKS, true, 64, 0, 0, 0, 0, attn_scale);
+        mtl.dmlx_mtl_enc_end(enc_sel);
+    }
     try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb2, "super_dcbox_sdpa"));
 
     // Confirm needle block 4,721 was selected in Top-64 and head 0 output matches needle_v!
-    const top_b: [*]const i32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(scratch.b_top_blocks.?).?));
+    const top_b: [*]const i32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(scratch.b_dc_top_blocks.?).?));
     var found = false;
     for (0..64) |k| {
         if (top_b[k] == @as(i32, @intCast(NEEDLE_BLK))) {

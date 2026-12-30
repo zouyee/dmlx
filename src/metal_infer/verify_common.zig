@@ -179,26 +179,65 @@ pub fn fillRopeCosSinRowPacked(dst: [*]f32, inv_freq: []const f64, pos: i32) voi
     }
 }
 
+/// Precomputed f64 RoPE inverse-frequency cache eliminating per-step `std.math.pow` calls.
+pub const RopeInvFreqCache = struct {
+    inv_freq: [256]f64 = .{0} ** 256,
+    half: usize = 0,
+    rot_dim: usize = 0,
+    theta: f32 = 0.0,
+
+    pub fn init(rot_dim: usize, theta: f32) RopeInvFreqCache {
+        const half = rot_dim / 2;
+        std.debug.assert(half <= 256);
+        var c = RopeInvFreqCache{ .half = half, .rot_dim = rot_dim, .theta = theta };
+        if (half > 0 and theta > 0.0) fillRopeInvFreq(c.inv_freq[0..half], rot_dim, theta);
+        return c;
+    }
+
+    pub fn fillRowPacked(self: *const RopeInvFreqCache, dst: [*]f32, pos: i32) void {
+        fillRopeCosSinRowPacked(dst, self.inv_freq[0..self.half], pos);
+    }
+
+    pub fn fillPacked(self: *const RopeInvFreqCache, dst: [*]f32, positions: []const i32) void {
+        for (positions, 0..) |p, s| {
+            fillRopeCosSinRowPacked(dst + s * self.rot_dim, self.inv_freq[0..self.half], p);
+        }
+    }
+
+    pub fn fillPackedSeq(self: *const RopeInvFreqCache, dst: [*]f32, start_pos: i32, count: usize) void {
+        for (0..count) |s| {
+            fillRopeCosSinRowPacked(dst + s * self.rot_dim, self.inv_freq[0..self.half], start_pos + @as(i32, @intCast(s)));
+        }
+    }
+
+    /// Fill one split `[cos[0..half, half..rd], sin[0..half, half..rd]]` row pair
+    /// (both rotary halves populated for kernels indexing `tid in [0..rot_dim)`).
+    pub fn fillRowSplitDuplicated(self: *const RopeInvFreqCache, cos_dst: [*]f32, sin_dst: [*]f32, pos: i32) void {
+        const pos_f: f64 = @floatFromInt(pos);
+        const two_pi: f64 = 2.0 * std.math.pi;
+        const half = self.half;
+        for (0..half) |i| {
+            const ang = @rem(pos_f * self.inv_freq[i], two_pi);
+            const cv: f32 = @floatCast(@cos(ang));
+            const sv: f32 = @floatCast(@sin(ang));
+            cos_dst[i] = cv;
+            sin_dst[i] = sv;
+            cos_dst[half + i] = cv;
+            sin_dst[half + i] = sv;
+        }
+    }
+};
+
 /// Fill packed RoPE rows (`[positions.len, rot_dim]`, each `[cos[0..half], sin[0..half]]`).
 pub fn fillRopeCosSinPacked(dst: [*]f32, positions: []const i32, rot_dim: usize, theta: f32) void {
-    const half = rot_dim / 2;
-    std.debug.assert(half <= 256);
-    var inv_freq: [256]f64 = undefined;
-    fillRopeInvFreq(inv_freq[0..half], rot_dim, theta);
-    for (positions, 0..) |p, s| {
-        fillRopeCosSinRowPacked(dst + s * rot_dim, inv_freq[0..half], p);
-    }
+    const cache = RopeInvFreqCache.init(rot_dim, theta);
+    cache.fillPacked(dst, positions);
 }
 
 /// Fill `count` packed RoPE rows for sequential positions `[start_pos .. start_pos + count)`.
 pub fn fillRopeCosSinPackedSeq(dst: [*]f32, start_pos: i32, count: usize, rot_dim: usize, theta: f32) void {
-    const half = rot_dim / 2;
-    std.debug.assert(half <= 256);
-    var inv_freq: [256]f64 = undefined;
-    fillRopeInvFreq(inv_freq[0..half], rot_dim, theta);
-    for (0..count) |s| {
-        fillRopeCosSinRowPacked(dst + s * rot_dim, inv_freq[0..half], start_pos + @as(i32, @intCast(s)));
-    }
+    const cache = RopeInvFreqCache.init(rot_dim, theta);
+    cache.fillPackedSeq(dst, start_pos, count);
 }
 
 pub const ResidencyList = struct {
@@ -1001,5 +1040,10 @@ test "fillRopeCosSinPacked preserves phase accuracy at 1M token positions" {
         }
         fillRopeCosSinPackedSeq(&seq_buf, 1_048_574, 2, cfg.rd, cfg.theta);
         try std.testing.expectEqualSlices(f32, buf[3 * cfg.rd .. 4 * cfg.rd], seq_buf[cfg.rd .. 2 * cfg.rd]);
+
+        const cache = RopeInvFreqCache.init(cfg.rd, cfg.theta);
+        var cached_buf: [4 * 128]f32 = undefined;
+        cache.fillPacked(&cached_buf, &positions);
+        try std.testing.expectEqualSlices(f32, buf[0 .. 4 * cfg.rd], cached_buf[0 .. 4 * cfg.rd]);
     }
 }

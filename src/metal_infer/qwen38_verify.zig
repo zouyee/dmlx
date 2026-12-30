@@ -233,19 +233,14 @@ const GdnTapeSlot = struct {
 fn fillQ38RopeCosSin(
     cos_p: [*]f32,
     sin_p: [*]f32,
-    rd: usize,
+    cache: *const vc.RopeInvFreqCache,
     row_stride: usize,
-    theta: f32,
     count: usize,
     start_pos: ?i32,
     pos_a: ?[*]const i32,
     len_a: usize,
     pos_b: ?[*]const i32,
 ) void {
-    const half_rd = rd / 2;
-    var inv_freq: [128]f64 = .{0} ** 128;
-    vc.fillRopeInvFreq(inv_freq[0..half_rd], rd, theta);
-    const two_pi: f64 = 2.0 * std.math.pi;
     for (0..count) |s| {
         const p_i32: i32 = if (start_pos) |sp|
             sp + @as(i32, @intCast(s))
@@ -253,19 +248,8 @@ fn fillQ38RopeCosSin(
             pos_a.?[s]
         else
             pos_b.?[s - len_a];
-        const pos: f64 = @floatFromInt(p_i32);
         const base = s * row_stride;
-        for (0..half_rd) |i| {
-            const ang = @rem(pos * inv_freq[i], two_pi);
-            const cv: f32 = @floatCast(@cos(ang));
-            const sv: f32 = @floatCast(@sin(ang));
-            cos_p[base + i] = cv;
-            sin_p[base + i] = sv;
-            // q38_norm_partial_rope_hd256 indexes cos_row[tid]/sin_row[tid] for all
-            // tid in [0..rd), so both rotary halves must always be populated.
-            cos_p[base + half_rd + i] = cv;
-            sin_p[base + half_rd + i] = sv;
-        }
+        cache.fillRowSplitDuplicated(cos_p + base, sin_p + base, p_i32);
     }
 }
 
@@ -411,6 +395,7 @@ const Qwen38EngineImpl = struct {
     attn_head_dim: i32 = 0,
     attn_rotary_dims: i32 = 0,
     rope_theta: f32 = 0,
+    rope_cache: vc.RopeInvFreqCache = .{},
     rms_norm_eps: f32 = 0,
     tap_layers: [5]i32 = .{ 0, 0, 0, 0, 0 },
 
@@ -976,6 +961,7 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
     eng.attn_head_dim = desc.attn_head_dim;
     eng.attn_rotary_dims = desc.attn_rotary_dims;
     eng.rope_theta = desc.rope_theta;
+    eng.rope_cache = vc.RopeInvFreqCache.init(@intCast(desc.attn_rotary_dims), desc.rope_theta);
     eng.rms_norm_eps = desc.rms_norm_eps;
     eng.tap_layers = desc.tap_layers;
 
@@ -1465,14 +1451,12 @@ fn qwen38VerifyTreeImpl(
         );
     }
 
-    // Hoisted inv_freq avoids Lu * half_rd pow() calls per step.
     const rd: usize = @intCast(eng.attn_rotary_dims);
     fillQ38RopeCosSin(
         vc.bufPtr(f32, eng.buf_attn_cos),
         vc.bufPtr(f32, eng.buf_attn_sin),
+        &eng.rope_cache,
         rd,
-        rd,
-        eng.rope_theta,
         Lu,
         null,
         in.positions,
@@ -2081,26 +2065,9 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
     if (slot0_paged) {
         const pkv = eng.paged_kv.?;
         const acc_u: u32 = @intCast(path_lens[0]);
-        const new_tail = paged_tail_len + acc_u;
-        const rem = new_tail & 15;
-        const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
-        const scr_p = &eng.paged_scratch;
+        const stage = eng.paged_scratch.stageBufs();
         for (0..attn_cnt) |a| {
-            const ly = &pkv.layers[a];
-            if (need_compact[0]) {
-                pkv.encodeTailGather(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_k_stage, scr_p.b_v_stage, path_bufs[0], acc_u, paged_tail_len, 0);
-                pkv.encodeTailGather(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_tk_rot, scr_p.b_tv_rot, path_bufs[0], acc_u, rot_row0 + paged_tail_len, 0);
-                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_k_stage, scr_p.b_v_stage, ly.b_tail_k, ly.b_tail_v, acc_u, 0, paged_tail_len);
-                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_tk_rot, scr_p.b_tv_rot, ly.b_tail_k, ly.b_tail_v, acc_u, 0, rot_row0 + paged_tail_len);
-            }
-            if (paged_n_seal > 0) {
-                pkv.encodeSealLayer(enc, &ec, &eng.paged_psos, a, ly.b_tail_k, ly.b_tail_v, paged_seal_start, paged_n_seal, true, false, 0, 0);
-                if (rem > 0) {
-                    // rem = new_tail & 15 <= 15 and paged_n_seal * 16 >= 16 > rem, so src and dst ranges are disjoint.
-                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, paged_n_seal * 16, 0);
-                    pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, rem, rot_row0 + paged_n_seal * 16, rot_row0);
-                }
-            }
+            pkv.encodeCommitTreeTail(enc, &ec, &eng.paged_psos, stage, a, path_bufs[0], paged_tail_len, acc_u, paged_seal_start, 0, need_compact[0], false);
         }
     } else {
         for (0..2) |s| {
@@ -2344,7 +2311,7 @@ pub export fn qwen38_native_prefill_chunk(
         @memcpy(cos_p[0..cs_elems], inp.mrope_cos.?[0..cs_elems]);
         @memcpy(sin_p[0..cs_elems], inp.mrope_sin.?[0..cs_elems]);
     } else {
-        fillQ38RopeCosSin(cos_p, sin_p, rd, rd, eng.rope_theta, Su, inp.start_pos, null, 0, null);
+        fillQ38RopeCosSin(cos_p, sin_p, &eng.rope_cache, rd, Su, inp.start_pos, null, 0, null);
     }
 
     var gdn_conv: [MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_GDN;
@@ -2713,20 +2680,16 @@ fn encodeQ38PrefillMixer(
         const cos_off: usize = @as(usize, row_off) * 64 * 4;
         if (use_paged_kv) {
             const pkv = eng.paged_kv.?;
-            const ly = &pkv.layers[ai];
             const scr_p = &eng.paged_scratch;
             const n_sealed: u32 = kv_len >> 4;
             const tail_len: u32 = kv_len & 15;
             const total_stage: u32 = tail_len + rows;
             const n_new_blks: u32 = total_stage >> 4;
             const new_tail: u32 = total_stage & 15;
-            const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.attn_head_dim)));
+            const stage = scr_p.stageBufs();
 
-            if (tail_len > 0) {
-                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_k_stage, scr_p.b_v_stage, tail_len, 0, 0);
-                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, ly.b_tail_k, ly.b_tail_v, scr_p.b_tk_rot, scr_p.b_tv_rot, tail_len, rot_row0, 0);
-            }
+            pkv.encodeCopyTailToStage(enc, &ec, &eng.paged_psos, stage, ai, tail_len);
             ce.runTg(eng.p_attn_pf_q_rope_wht, .{ s.attn_q_lin, lb.attn_q_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), s.attn_q, [2]u32{ rows, eps_bits } }, .{ 24, rows, 1 }, .{ 256, 1, 1 });
             ce.runTgB(eng.p_attn_kv_rope_tail_hq8, .{ s.attn_k_lin, s.attn_v_lin, lb.attn_k_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), scr_p.b_k_stage, scr_p.b_v_stage, scr_p.b_tk_rot, scr_p.b_tv_rot, [3]u32{ tail_len, tail_len, eps_bits } }, .{ 4, rows, 1 }, .{ 256, 1, 1 });
 
@@ -2760,15 +2723,7 @@ fn encodeQ38PrefillMixer(
             enc = enc_p.*.?;
             ce = vc.CmdEncoder.init(enc, &ec);
 
-            if (n_new_blks > 0) {
-                pkv.encodeSealLayer(enc, &ec, &eng.paged_psos, ai, scr_p.b_k_stage, scr_p.b_v_stage, n_sealed, n_new_blks, true, false, 0, 0);
-                ce.barrier();
-            }
-            if (new_tail > 0) {
-                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_k_stage, scr_p.b_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, 0);
-                pkv.encodeTailCopy(enc, &ec, &eng.paged_psos, scr_p.b_tk_rot, scr_p.b_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, rot_row0);
-                ce.barrier();
-            }
+            pkv.encodeSealAndSaveTailFromStage(enc, &ec, &eng.paged_psos, stage, ai, n_sealed, n_new_blks, new_tail, 0, true);
             ce.reset();
             encodeQmmPrefill(enc, eng, s.attn_gated, &lb.attn_o, s.branch, rows);
         } else {
@@ -2938,9 +2893,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
     fillQ38RopeCosSin(
         vc.bufPtr(f32, eng.ane_attn_cos),
         vc.bufPtr(f32, eng.ane_attn_sin),
-        @intCast(eng.attn_rotary_dims),
+        &eng.rope_cache,
         64,
-        eng.rope_theta,
         Su,
         inp.start_pos,
         null,
@@ -3145,14 +3099,9 @@ pub export fn qwen38_native_ane_prefill_chunk(
             const nl_u: usize = @intCast(c.eng.num_layers);
             if (li + 1 >= nl_u) return;
             const next_ai = c.attn_map[li + 1] orelse return;
-            const pkv = c.eng.paged_kv orelse return;
-            if (pkv.mode != .tiered_nvme) return;
-            const ly = &pkv.layers[next_ai];
-            if (ly.cold_block_count == 0 or ly.active_blocks.items.len == 0) return;
-            _ = pkv.beginAsyncPrefetch(next_ai, ly.active_blocks.items) catch |err| blk_ap: {
-                std.log.warn("[qwen38_verify] ANE beginAsyncPrefetch layer={d} failed: {}", .{ next_ai, err });
-                break :blk_ap 0;
-            };
+            if (c.eng.paged_kv) |pkv| {
+                _ = pkv.tryPrefetchLayerActiveBlocks(next_ai, "qwen38_verify");
+            }
         }
         pub fn packAndTail(c: *const Q38AneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, _: i32) c_int {
             const h: usize = @intCast(half);
@@ -3229,7 +3178,8 @@ test "fillQ38RopeCosSin populates both rotary halves identically for ANE and GPU
     const count: usize = 4;
     var cos_buf = [_]f32{0.0} ** (count * rd);
     var sin_buf = [_]f32{0.0} ** (count * rd);
-    fillQ38RopeCosSin(&cos_buf, &sin_buf, rd, rd, 10_000_000.0, count, 17, null, 0, null);
+    const cache = vc.RopeInvFreqCache.init(rd, 10_000_000.0);
+    fillQ38RopeCosSin(&cos_buf, &sin_buf, &cache, rd, count, 17, null, 0, null);
     for (0..count) |s| {
         const base = s * rd;
         for (0..32) |i| {

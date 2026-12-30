@@ -513,6 +513,7 @@ const Qwen4EngineImpl = struct {
     vocab_size: i32 = 0,
     n_topk_blocks: i32 = 0,
     rope_theta: f32 = 0,
+    rope_cache: vc.RopeInvFreqCache = .{},
     rms_eps: f32 = 1e-6,
     qsa_block_cap: u32 = 0,
     tap_layers: [Q4_MAX_TAPS]i32 = .{0} ** Q4_MAX_TAPS,
@@ -1115,6 +1116,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
     e.vocab_size = desc.vocab_size;
     e.n_topk_blocks = @divTrunc(desc.vocab_size + 4095, 4096);
     e.rope_theta = desc.rope_theta;
+    e.rope_cache = vc.RopeInvFreqCache.init(64, desc.rope_theta);
     e.rms_eps = if (desc.rms_norm_eps > 0.0) desc.rms_norm_eps else 1e-6;
     e.tap_count = @min(desc.tap_count, @as(i32, Q4_MAX_TAPS));
     for (0..Q4_MAX_TAPS) |i| e.tap_layers[i] = desc.tap_layers[i];
@@ -1500,10 +1502,7 @@ fn ensureQ4QsaScratch(e: *Qwen4EngineImpl, need_part: u32, need_score_cols: u32)
 }
 
 fn waitPendingCommit(e: *Qwen4EngineImpl) void {
-    if (e.pending_commit_cb) |pcb| {
-        mtl.dmlx_mtl_cmdbuf_wait(pcb);
-        shim.release(&e.pending_commit_cb);
-    }
+    vc.waitReleaseCb(&e.pending_commit_cb);
     if (e.pending_paged_seal_count > 0) {
         const st = e.pending_paged_seal_start;
         const cnt = e.pending_paged_seal_count;
@@ -2142,35 +2141,13 @@ fn encodeQ4DenseSdpaSplit(
     );
 }
 
-fn encodeQ4PagedTailCopy(
-    e: *const Qwen4EngineImpl,
-    enc: *anyopaque,
-    ec: *shim.EncoderCache,
-    src_k: ?*anyopaque,
-    src_v: ?*anyopaque,
-    dst_k: ?*anyopaque,
-    dst_v: ?*anyopaque,
-    count: u32,
-    src_row0: u32,
-    dst_row0: u32,
-) void {
-    e.paged_kv.?.encodeTailCopy(enc, ec, &e.paged_psos, src_k, src_v, dst_k, dst_v, count, src_row0, dst_row0);
-}
-
-fn encodeQ4PagedTailGather(
-    e: *const Qwen4EngineImpl,
-    enc: *anyopaque,
-    ec: *shim.EncoderCache,
-    src_k: ?*anyopaque,
-    src_v: ?*anyopaque,
-    dst_k: ?*anyopaque,
-    dst_v: ?*anyopaque,
-    acc_path: ?*anyopaque,
-    acc_len: u32,
-    src_base: u32,
-    dst_row0: u32,
-) void {
-    e.paged_kv.?.encodeTailGather(enc, ec, &e.paged_psos, src_k, src_v, dst_k, dst_v, acc_path, acc_len, src_base, dst_row0);
+fn q4StageBufs(e: *const Qwen4EngineImpl) paged_kv_mod.PagedKvStore.StageBufs {
+    return .{
+        .k_stage = e.b_paged_k_stage,
+        .v_stage = e.b_paged_v_stage,
+        .tk_rot = e.b_paged_tk_rot,
+        .tv_rot = e.b_paged_tv_rot,
+    };
 }
 
 fn encodeQ4PagedHq8Sdpa(
@@ -2799,7 +2776,7 @@ fn verifyTreeBatchImpl(
         }
         @memcpy(ca_dst[off * 4 ..][0 .. sb * 4], inp.conv_anc[0 .. sb * 4]);
         @memcpy(dt_dst[b * 64 ..][0..@intCast(inp.dfs_len)], inp.dfs_tape[0..@intCast(inp.dfs_len)]);
-        vc.fillRopeCosSinPacked(rope_dst + off * 64, inp.positions[0..sb], 64, e.rope_theta);
+        e.rope_cache.fillPacked(rope_dst + off * 64, inp.positions[0..sb]);
         @memcpy(rp_dst[off..][0..sb], inp.row_parent[0..sb]);
 
         var chain = (inp.dfs_len == @as(i32, @intCast(sb)));
@@ -3662,29 +3639,8 @@ fn commitTreeBatchImpl(
                         ec.reset();
                     }
                     const pkv = e.paged_kv.?;
-                    const ly = &pkv.layers[fi];
                     const old_kv: u32 = @intCast(fs.old_kv_len);
-                    const tail_before: u32 = old_kv & 15;
-                    const acc_n: u32 = acc_lens[0];
-                    const total_tail: u32 = tail_before + acc_n;
-                    const seal_n: u32 = total_tail >> 4;
-                    const new_tail: u32 = total_tail & 15;
-
-                    // Stage spatial [0..total_tail) into b_paged_k_stage and rotated into b_paged_tk_rot.
-                    const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
-                    encodeQ4PagedTailCopy(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, tail_before, 0, 0);
-                    encodeQ4PagedTailCopy(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, rot_row0, 0);
-                    encodeQ4PagedTailGather(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, e.b_acc_path, acc_n, tail_before, tail_before);
-                    encodeQ4PagedTailGather(e, enc, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, e.b_acc_path, acc_n, rot_row0 + tail_before, tail_before);
-                    mtl.dmlx_mtl_enc_barrier(enc);
-
-                    if (seal_n > 0) {
-                        pkv.encodeSealLayer(enc, &ec, &e.paged_psos, fi, e.b_paged_k_stage, e.b_paged_v_stage, old_kv >> 4, seal_n, true, false, Q4_MAX_PREFILL + 16, 0);
-                        mtl.dmlx_mtl_enc_barrier(enc);
-                    }
-                    encodeQ4PagedTailCopy(e, enc, &ec, e.b_paged_k_stage, e.b_paged_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 0);
-                    encodeQ4PagedTailCopy(e, enc, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, rot_row0);
-                    mtl.dmlx_mtl_enc_barrier(enc);
+                    pkv.encodeCommitTreeTail(enc, &ec, &e.paged_psos, q4StageBufs(e), fi, e.b_acc_path, old_kv & 15, acc_lens[0], old_kv >> 4, Q4_MAX_PREFILL + 16, !is_seq[0], true);
                     continue;
                 }
                 if (!is_seq[b]) {
@@ -3927,7 +3883,7 @@ fn prefillBatchImpl(
             @memcpy(pa_dst[off * 4 ..][0 .. sb * 4], inp.ple_anc.?[0 .. sb * 4]);
         }
         if (!use_mrope) {
-            vc.fillRopeCosSinPackedSeq(rope_dst + off * 64, inp.start_pos, sb, 64, e.rope_theta);
+            e.rope_cache.fillPackedSeq(rope_dst + off * 64, inp.start_pos, sb);
         }
         for (0..sb) |r| {
             const ri: i32 = @intCast(r);
@@ -4156,10 +4112,9 @@ fn prefillBatchImpl(
                 const new_tail: u32 = total_tail & 15;
 
                 // Seed prior uncommitted tail [0..tail_before) into chunk staging buffers.
-                const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+                const stage = q4StageBufs(e);
                 if (tail_before > 0) {
-                    encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_k_stage, e.b_paged_v_stage, tail_before, 0, 0);
-                    encodeQ4PagedTailCopy(e, enc.?, &ec, ly.b_tail_k, ly.b_tail_v, e.b_paged_tk_rot, e.b_paged_tv_rot, tail_before, rot_row0, 0);
+                    pkv.encodeCopyTailToStage(enc.?, &ec, &e.paged_psos, stage, fi, tail_before);
                     mtl.dmlx_mtl_enc_barrier(enc);
                 }
                 vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_rope_cs, e.b_full_q, e.b_paged_tk_rot, e.b_paged_tv_rot, e.full_raw_k[fi], e.b_paged_k_stage, e.b_paged_v_stage, [5]u32{ S, tail_before, all_cols, raw_k_off, 1 } }, .{ 18, S, 1 }, .{ 256, 1, 1 });
@@ -4179,9 +4134,7 @@ fn prefillBatchImpl(
                     ec.reset();
                 }
                 if (new_tail > 0) {
-                    encodeQ4PagedTailCopy(e, enc.?, &ec, e.b_paged_k_stage, e.b_paged_v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, 0);
-                    encodeQ4PagedTailCopy(e, enc.?, &ec, e.b_paged_tk_rot, e.b_paged_tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, seal_n * 16, rot_row0);
-                    mtl.dmlx_mtl_enc_barrier(enc);
+                    pkv.encodeSealAndSaveTailFromStage(enc.?, &ec, &e.paged_psos, stage, fi, old_kv >> 4, 0, new_tail, Q4_MAX_PREFILL + 16, true);
                 }
 
                 if (li + 1 == e.num_layers and !capture_taps and inputs[0].compute_logits == 0) {

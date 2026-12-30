@@ -242,13 +242,11 @@ pub const KvLayer = struct {
         valid_len: i32,
         max_cap: i32,
         residency_set: ?*anyopaque,
-        commit_residency: bool,
     ) bool {
         var old = KvLayer{};
         if (!self.ensureCapacityDeferred(dev, n_kv_heads, head_dim, needed_cap, valid_len, max_cap, residency_set, &old)) {
             return false;
         }
-        _ = commit_residency;
         if (old.k_data != null) {
             // Commit removal BEFORE old.deinit() releases the old MTLBuffers so
             // MTLResidencySet never holds dangling non-owning allocations.
@@ -355,21 +353,6 @@ pub const KvPipelines = struct {
         }
     }
 
-    pub fn encodeWrite(
-        self: *const KvPipelines,
-        enc: *anyopaque,
-        ec: *shim.EncoderCache,
-        layer: *const KvLayer,
-        k_f32: ?*anyopaque,
-        v_f32: ?*anyopaque,
-        n_kv_heads: i32,
-        head_dim: i32,
-        start_pos: i32,
-        n_tokens: i32,
-    ) void {
-        self.encodeWriteOff(enc, ec, layer, k_f32, 0, v_f32, 0, n_kv_heads, head_dim, start_pos, n_tokens);
-    }
-
     pub fn encodeFlashSplitOff(
         self: *const KvPipelines,
         enc: *anyopaque,
@@ -406,42 +389,6 @@ pub const KvPipelines = struct {
                 .{ 32, 1, 1 },
             ),
         }
-    }
-
-    pub fn encodeFlashSplit(
-        self: *const KvPipelines,
-        enc: *anyopaque,
-        ec: *shim.EncoderCache,
-        layer: *const KvLayer,
-        q_f32: ?*anyopaque,
-        part_o: ?*anyopaque,
-        part_ml: ?*anyopaque,
-        n_heads: i32,
-        n_kv_heads: i32,
-        head_dim: i32,
-        start_pos: i32,
-        sliding_window: i32,
-        attn_scale: f32,
-        n_tokens: i32,
-    ) void {
-        self.encodeFlashSplitOff(
-            enc,
-            ec,
-            layer,
-            q_f32,
-            0,
-            part_o,
-            0,
-            part_ml,
-            0,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            start_pos,
-            sliding_window,
-            attn_scale,
-            n_tokens,
-        );
     }
 };
 
@@ -1012,14 +959,17 @@ test "metal_kv_cache BF16/Q8/Q4 write, flash split, dynamic growth, and snapshot
             const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
             defer mtl.dmlx_mtl_release(enc);
             var ec = shim.EncoderCache{};
-            psos.encodeWrite(enc, &ec, &layer, k_buf, v_buf, n_kv_heads, head_dim, 0, n_tokens);
-            psos.encodeFlashSplit(
+            psos.encodeWriteOff(enc, &ec, &layer, k_buf, 0, v_buf, 0, n_kv_heads, head_dim, 0, n_tokens);
+            psos.encodeFlashSplitOff(
                 enc,
                 &ec,
                 &layer,
                 q_buf,
+                0,
                 part_o,
+                0,
                 part_ml,
+                0,
                 n_heads,
                 n_kv_heads,
                 head_dim,
@@ -1037,7 +987,7 @@ test "metal_kv_cache BF16/Q8/Q4 write, flash split, dynamic growth, and snapshot
         const snap = KvSnapshot.capture(&snap_ptrs, n_kv_heads, head_dim, n_tokens) orelse return error.SnapFailed;
         defer snap.deinit();
 
-        try std.testing.expect(layer.ensureCapacity(dev, n_kv_heads, head_dim, 24, n_tokens, 64, null, false));
+        try std.testing.expect(layer.ensureCapacity(dev, n_kv_heads, head_dim, 24, n_tokens, 64, null));
         try std.testing.expectEqual(@as(i32, 32), layer.kv_cap);
         try std.testing.expectEqual(@as(u64, 2), layer.kv_epoch);
 

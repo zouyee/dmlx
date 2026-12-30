@@ -10,6 +10,7 @@ const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
 const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
+const vc = @import("verify_common.zig");
 const runtime_config = @import("../runtime_config.zig");
 
 const LOG2E: f32 = 1.4426950408889634;
@@ -51,7 +52,7 @@ pub const DmlxPrefillAttnImpl = struct {
         "#define DMLX_PREFILL_ATTN_HD 512",
     };
 
-    fn deinit(self: *DmlxPrefillAttnImpl) void {
+    pub fn deinit(self: *DmlxPrefillAttnImpl) void {
         for (0..2) |qi| {
             for (0..3) |hi| {
                 for (0..2) |oi| {
@@ -165,7 +166,7 @@ const k_prefill_attn_names = [2][3][2][2][*:0]const u8{
     },
 };
 
-fn createPrefillAttnImpl(borrowed_dev: ?*anyopaque, borrowed_queue: ?*anyopaque) ?*DmlxPrefillAttnImpl {
+fn createPrefillAttnImpl(_: ?*rt_mod.c_api.DmlxMetalRuntime, borrowed_dev: ?*anyopaque, borrowed_queue: ?*anyopaque) ?*DmlxPrefillAttnImpl {
     const raw_dev = borrowed_dev orelse return null;
     const raw_queue = borrowed_queue orelse return null;
     const has_m4 = shim.supportsMetal4Dev(raw_dev);
@@ -183,49 +184,24 @@ fn createPrefillAttnImpl(borrowed_dev: ?*anyopaque, borrowed_queue: ?*anyopaque)
     return a;
 }
 
+const PrefillAttnSingleton = rt_mod.SharedSingleton(
+    DmlxPrefillAttnImpl,
+    c_api.DmlxPrefillAttn,
+    rt_mod.sharedPrefillAttnSlot,
+    createPrefillAttnImpl,
+);
+
 pub export fn dmlx_prefill_attn_create(rt: ?*rt_mod.c_api.DmlxMetalRuntime) callconv(.c) ?*c_api.DmlxPrefillAttn {
-    const r = rt orelse return null;
-    if (rt_mod.sharedPrefillAttnSlot(r)) |shared| {
-        _ = std.c.pthread_mutex_lock(shared.mu);
-        defer _ = std.c.pthread_mutex_unlock(shared.mu);
-        if (shared.slot.*) |existing| {
-            const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(existing));
-            _ = a.refcount.fetchAdd(1, .acq_rel);
-            return @ptrCast(a);
-        }
-        const a = createPrefillAttnImpl(rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r)) orelse return null;
-        a.shared_rt = r;
-        shared.slot.* = @ptrCast(a);
-        return @ptrCast(a);
-    }
-    const a = createPrefillAttnImpl(rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r)) orelse return null;
-    return @ptrCast(a);
+    return PrefillAttnSingleton.create(rt);
 }
 
 pub export fn dmlx_prefill_attn_create_with_device(mtl_dev: ?*anyopaque, mtl_queue: ?*anyopaque) callconv(.c) ?*c_api.DmlxPrefillAttn {
-    const a = createPrefillAttnImpl(mtl_dev, mtl_queue) orelse return null;
+    const a = createPrefillAttnImpl(null, mtl_dev, mtl_queue) orelse return null;
     return @ptrCast(a);
 }
 
 pub export fn dmlx_prefill_attn_destroy(a_opt: ?*c_api.DmlxPrefillAttn) callconv(.c) void {
-    const raw = a_opt orelse return;
-    const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(raw));
-    if (a.shared_rt) |r| {
-        if (rt_mod.sharedPrefillAttnSlot(r)) |shared| {
-            _ = std.c.pthread_mutex_lock(shared.mu);
-            const prev = a.refcount.fetchSub(1, .acq_rel);
-            if (prev > 1) {
-                _ = std.c.pthread_mutex_unlock(shared.mu);
-                return;
-            }
-            if (shared.slot.* == @as(?*anyopaque, @ptrCast(a))) shared.slot.* = null;
-            _ = std.c.pthread_mutex_unlock(shared.mu);
-        }
-    } else if (a.refcount.fetchSub(1, .acq_rel) > 1) {
-        return;
-    }
-    a.deinit();
-    std.heap.c_allocator.destroy(a);
+    PrefillAttnSingleton.destroy(a_opt);
 }
 
 pub export fn dmlx_prefill_attn_encode(
@@ -463,15 +439,8 @@ pub const PrefillAttn = struct {
     }
 };
 
-fn f32ToBf16(v: f32) u16 {
-    const u: u32 = @bitCast(v);
-    const round: u32 = 0x7FFF + ((u >> 16) & 1);
-    return @truncate((u + round) >> 16);
-}
-
-fn bf16ToF32(h: u16) f32 {
-    return @bitCast(@as(u32, h) << 16);
-}
+const f32ToBf16 = vc.f32ToBf16;
+const bf16ToF32 = vc.bf16ToF32;
 
 fn runCaseAndCheck(
     allocator: std.mem.Allocator,
