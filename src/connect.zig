@@ -372,6 +372,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
         },
         .codex => {
             const ctx_win = contextWindowForModel(model_id);
+            const eff = defaultReasoningEffortForModel(model_id);
             std.debug.print(
                 \\
                 \\== codex ==
@@ -380,19 +381,25 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\  name = "dmlx (local)"
                 \\  base_url = "http://127.0.0.1:{d}/v1"
                 \\  wire_api = "responses"
+                \\  stream_idle_timeout_ms = 900000
                 \\
                 \\Codex profile (~/.codex/dmlx.config.toml, Profile V2):
                 \\  model = "{s}"
                 \\  model_provider = "dmlx"
                 \\  model_context_window = {d}
                 \\
+            , .{ port, model_id, ctx_win });
+            if (eff) |effort| {
+                std.debug.print("  model_reasoning_effort = \"{s}\"\n", .{effort});
+            }
+            std.debug.print(
+                \\
                 \\Then run: codex --profile dmlx
-                \\Note: /v1/responses supports function tools; reasoning /
-                \\encrypted-content fields are accepted but ignored.
+                \\Note: /v1/responses supports function tools and reasoning.effort.
                 \\For agent work use model "{s}" (super-adapter); plain chat
                 \\can use "qwen3.8-27b-4bit".
                 \\
-            , .{ port, model_id, ctx_win, agentModelAlias });
+            , .{agentModelAlias});
             if (apply) {
                 const path = try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home});
                 defer allocator.free(path);
@@ -652,10 +659,28 @@ fn applyOpenCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8,
     if (verbose) std.debug.print("  wrote: {s}\n", .{path});
 }
 
+fn hasPrefixIgnoreCase(s: []const u8, prefix: []const u8) bool {
+    return s.len >= prefix.len and std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
+}
+
 fn contextWindowForModel(model_id: []const u8) i64 {
-    if (std.ascii.eqlIgnoreCase(model_id, "qwen4-35b-a3b-4bit")) return 131072;
-    if (std.ascii.eqlIgnoreCase(model_id, "inkling-2-mini-4bit")) return 32768;
+    if (hasPrefixIgnoreCase(model_id, "qwen4")) return 131072;
+    if (hasPrefixIgnoreCase(model_id, "muse-glimmer")) return 131072;
+    if (hasPrefixIgnoreCase(model_id, "gemma-4")) return 65536;
+    if (hasPrefixIgnoreCase(model_id, "inkling-2")) return 32768;
     return 40960;
+}
+
+fn defaultReasoningEffortForModel(model_id: []const u8) ?[]const u8 {
+    if (hasPrefixIgnoreCase(model_id, "qwen4") or
+        hasPrefixIgnoreCase(model_id, "qwen3.8") or
+        hasPrefixIgnoreCase(model_id, "muse-glimmer") or
+        hasPrefixIgnoreCase(model_id, "inkling-2") or
+        std.ascii.eqlIgnoreCase(model_id, agentModelAlias))
+    {
+        return "low";
+    }
+    return null;
 }
 
 fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !bool {
@@ -669,6 +694,7 @@ fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, po
         \\name = "dmlx (local)"
         \\base_url = "http://127.0.0.1:{d}/v1"
         \\wire_api = "responses"
+        \\stream_idle_timeout_ms = 900000
         \\
     , .{port});
     defer allocator.free(block);
@@ -693,12 +719,21 @@ fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, po
     }
 
     const ctx_win = contextWindowForModel(model_id);
-    const profile_content = try std.fmt.allocPrint(allocator,
-        \\model = "{s}"
-        \\model_provider = "dmlx"
-        \\model_context_window = {d}
-        \\
-    , .{ model_id, ctx_win });
+    const profile_content = if (defaultReasoningEffortForModel(model_id)) |effort|
+        try std.fmt.allocPrint(allocator,
+            \\model = "{s}"
+            \\model_provider = "dmlx"
+            \\model_context_window = {d}
+            \\model_reasoning_effort = "{s}"
+            \\
+        , .{ model_id, ctx_win, effort })
+    else
+        try std.fmt.allocPrint(allocator,
+            \\model = "{s}"
+            \\model_provider = "dmlx"
+            \\model_context_window = {d}
+            \\
+        , .{ model_id, ctx_win });
     defer allocator.free(profile_content);
 
     var profile_matches = false;
@@ -762,6 +797,8 @@ fn applyPiImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port:
         .{ .id = "qwen4-35b-a3b-4bit", .name = "Qwen4-35B-A3B 4bit (local)", .ctx = 131072, .max_out = 16384 },
         .{ .id = "qwen3.8-27b-4bit", .name = "Qwen3.8-27B 4bit (local)", .ctx = 40960, .max_out = 16384 },
         .{ .id = agentModelAlias, .name = "Qwen3.8-27B 4bit super-adapter (local)", .ctx = 40960, .max_out = 16384 },
+        .{ .id = "muse-glimmer-1.5-30b-4bit", .name = "Muse-Glimmer-1.5-30B 4bit (local)", .ctx = 131072, .max_out = 16384 },
+        .{ .id = "gemma-4-31b-it-4bit", .name = "Gemma-4-31B-IT 4bit (local)", .ctx = 65536, .max_out = 16384 },
         .{ .id = "inkling-2-mini-4bit", .name = "Inkling-2-Mini 4bit (local)", .ctx = 32768, .max_out = 16384 },
     };
     var models = std.json.Array.init(json_alloc);
@@ -895,20 +932,27 @@ test "applyCodex writes Profile V2 dmlx.config.toml with context window and is i
     defer allocator.free(cfg);
     try std.testing.expect(std.mem.indexOf(u8, cfg, "[model_providers.dmlx]") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg, "http://127.0.0.1:8080/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, "stream_idle_timeout_ms = 900000") != null);
 
     const prof = try std.Io.Dir.cwd().readFileAlloc(io, prof_path, allocator, .limited(1 << 16));
     defer allocator.free(prof);
     try std.testing.expect(std.mem.indexOf(u8, prof, "model = \"qwen4-35b-a3b-4bit\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "model_provider = \"dmlx\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "model_context_window = 131072") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "model_reasoning_effort = \"low\"") != null);
 
     // Changing model updates profile and writes backup without touching config.toml.
-    try std.testing.expect(try applyCodexImpl(allocator, io, cfg_path, 8080, "qwen3.8-27b-4bit", false));
+    try std.testing.expect(try applyCodexImpl(allocator, io, cfg_path, 8080, "gemma-4-31b-it-4bit", false));
     const prof2 = try std.Io.Dir.cwd().readFileAlloc(io, prof_path, allocator, .limited(1 << 16));
     defer allocator.free(prof2);
-    try std.testing.expect(std.mem.indexOf(u8, prof2, "model = \"qwen3.8-27b-4bit\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof2, "model_context_window = 40960") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof2, "model = \"gemma-4-31b-it-4bit\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof2, "model_context_window = 65536") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof2, "model_reasoning_effort") == null);
     const prof_bak = try std.Io.Dir.cwd().readFileAlloc(io, prof_path ++ ".bak-dmlx", allocator, .limited(1 << 16));
     defer allocator.free(prof_bak);
     try std.testing.expect(std.mem.indexOf(u8, prof_bak, "qwen4-35b-a3b-4bit") != null);
+
+    try std.testing.expectEqual(@as(i64, 131072), contextWindowForModel("muse-glimmer-1.5-30b-mlx-4bit"));
+    try std.testing.expectEqualStrings("low", defaultReasoningEffortForModel("muse-glimmer-1.5-30b-mlx-4bit").?);
+    try std.testing.expectEqualStrings("low", defaultReasoningEffortForModel("inkling-2-mini-4bit").?);
 }
