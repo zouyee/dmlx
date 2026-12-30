@@ -2081,6 +2081,28 @@ pub const PagedKvStore = struct {
         self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.tk_rot, stage.tv_rot, tail_len, rot_row0, 0);
     }
 
+    /// Saves `new_tail` spatial + rotated rows starting at `src_row0` in `stage`
+    /// back into `layers[layer_idx].b_tail_{k,v}`. Callers that seal separately on a
+    /// serial encoder use this directly with `src_row0 = seal_n * 16`.
+    pub fn encodeSaveTailFromStage(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        src_row0: u32,
+        new_tail: u32,
+        need_barrier: bool,
+    ) void {
+        if (new_tail == 0) return;
+        const ly = &self.layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        self.encodeTailCopy(enc, ec, psos, stage.k_stage, stage.v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, src_row0, 0);
+        self.encodeTailCopy(enc, ec, psos, stage.tk_rot, stage.tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, src_row0, rot_row0);
+        if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+    }
+
     /// Seals `n_new_blks` from `stage` and saves the remaining `new_tail` spatial +
     /// rotated rows back into `layers[layer_idx].b_tail_{k,v}`.
     pub fn encodeSealAndSaveTailFromStage(
@@ -2096,17 +2118,11 @@ pub const PagedKvStore = struct {
         src_cap: u32,
         need_barrier: bool,
     ) void {
-        const ly = &self.layers[layer_idx];
-        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
         if (n_new_blks > 0) {
             self.encodeSealLayer(enc, ec, psos, layer_idx, stage.k_stage, stage.v_stage, old_sealed, n_new_blks, true, false, src_cap, 0);
             if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
         }
-        if (new_tail > 0) {
-            self.encodeTailCopy(enc, ec, psos, stage.k_stage, stage.v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, 0);
-            self.encodeTailCopy(enc, ec, psos, stage.tk_rot, stage.tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, rot_row0);
-            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
-        }
+        self.encodeSaveTailFromStage(enc, ec, psos, stage, layer_idx, n_new_blks * 16, new_tail, need_barrier);
     }
 
     /// Seals `n_new_blks` in-place from `layers[layer_idx].b_tail_{k,v}` and shifts
@@ -4626,5 +4642,93 @@ test "PagedKvStore Mode A 2D block-sparse prefill recalls distinct needles per N
             max_diff = @max(max_diff, @abs(f32Of(od[i]) - f32Of(os[i])));
         }
         try std.testing.expect(max_diff < 0.08);
+    }
+}
+
+test "PagedKvStore encodeSaveTailFromStage preserves post-seal tail rows (seal_n > 0, new_tail > 0)" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const n_kv: u16 = 2;
+    const hd: u16 = 256;
+    const seal_n: u32 = 3;
+    const new_tail: u32 = 5;
+    const total_rows: u32 = seal_n * 16 + new_tail; // 53 rows -> seal 48, save [48..53)
+
+    var psos = try PagedKvPipelines.initFromDevice(dev, hd, "test_save_tail_psos");
+    defer psos.deinit();
+
+    var store = try PagedKvStore.init(std.testing.allocator, dev, .{
+        .n_layers = 1,
+        .n_kv_heads = n_kv,
+        .head_dim = hd,
+        .layout = .gqa_kv,
+        .format = .hadamard_q8,
+        .index_kind = .qsa_native,
+        .max_seq = 256,
+    }, 64 * 1024 * 1024, null);
+    defer store.deinit();
+
+    const row_elems: usize = @as(usize, n_kv) * hd;
+    const stage_bytes: usize = @as(usize, total_rows) * row_elems * @sizeOf(u16);
+    const b_ks = shim.allocBuf(dev, stage_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ks);
+    const b_vs = shim.allocBuf(dev, stage_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_vs);
+    const b_tkr = shim.allocBuf(dev, stage_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tkr);
+    const b_tvr = shim.allocBuf(dev, stage_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tvr);
+
+    const ks_p = vc.bufPtr(u16, b_ks);
+    const vs_p = vc.bufPtr(u16, b_vs);
+    const tkr_p = vc.bufPtr(u16, b_tkr);
+    const tvr_p = vc.bufPtr(u16, b_tvr);
+    for (0..total_rows) |r| {
+        for (0..row_elems) |e_i| {
+            const idx = r * row_elems + e_i;
+            ks_p[idx] = @intCast((r + 1) * 100 + (e_i & 63));
+            vs_p[idx] = @intCast((r + 1) * 200 + (e_i & 63));
+            tkr_p[idx] = @intCast((r + 1) * 300 + (e_i & 63));
+            tvr_p[idx] = @intCast((r + 1) * 400 + (e_i & 63));
+        }
+    }
+
+    try store.prepareBlocksForSeal(0, seal_n);
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    var ec = shim.EncoderCache{};
+    // Seal on serial encoder, then save leftover tail on concurrent encoder (mirrors Qwen4 prefill).
+    store.encodeSealLayer(enc.?, &ec, &psos, 0, b_ks, b_vs, 0, seal_n, true, false, total_rows, 0);
+    mtl.dmlx_mtl_enc_end(enc);
+    shim.release(&enc);
+    enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return error.MetalAlloc;
+    ec.reset();
+    const stage = PagedKvStore.StageBufs{
+        .k_stage = b_ks,
+        .v_stage = b_vs,
+        .tk_rot = b_tkr,
+        .tv_rot = b_tvr,
+    };
+    store.encodeSaveTailFromStage(enc.?, &ec, &psos, stage, 0, seal_n * 16, new_tail, true);
+    mtl.dmlx_mtl_enc_end(enc);
+    shim.release(&enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "test_save_tail_run"));
+
+    const ly = &store.layers[0];
+    const tail_k = vc.bufConstPtr(u16, ly.b_tail_k);
+    const tail_v = vc.bufConstPtr(u16, ly.b_tail_v);
+    for (0..new_tail) |i| {
+        const src_r: usize = seal_n * 16 + i;
+        const rot_r: usize = PagedKvLayer.TAIL_ROT_ROW0 + i;
+        for (0..row_elems) |e_i| {
+            try std.testing.expectEqual(ks_p[src_r * row_elems + e_i], tail_k[i * row_elems + e_i]);
+            try std.testing.expectEqual(vs_p[src_r * row_elems + e_i], tail_v[i * row_elems + e_i]);
+            try std.testing.expectEqual(tkr_p[src_r * row_elems + e_i], tail_k[rot_r * row_elems + e_i]);
+            try std.testing.expectEqual(tvr_p[src_r * row_elems + e_i], tail_v[rot_r * row_elems + e_i]);
+        }
     }
 }

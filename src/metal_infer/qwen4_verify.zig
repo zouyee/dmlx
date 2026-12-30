@@ -1326,7 +1326,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .slot = &e.b_qsa_top_super, .bytes = Q4_MAX_L * 1024 * 4, .private = true },
         .{ .slot = &e.b_qsa_part_o, .bytes = @as(usize, Q4_MAX_L) * 16 * 8 * 256 * 4, .private = true },
         .{ .slot = &e.b_qsa_part_ml, .bytes = @as(usize, Q4_MAX_L) * 16 * 8 * 8, .private = true },
-        .{ .slot = &e.b_router_logits, .bytes = Q4_MAX_PREFILL * 256 * 2, .private = true },
+        .{ .slot = &e.b_router_logits, .bytes = Q4_MAX_PREFILL * 256 * @sizeOf(f32), .private = true },
         .{ .slot = &e.b_top_w, .bytes = Q4_MAX_PREFILL * 8 * 4, .private = true },
         .{ .slot = &e.b_u_experts, .bytes = 128 * 4, .private = true },
         .{ .slot = &e.b_u_masks, .bytes = 128 * 4, .private = true },
@@ -1726,10 +1726,47 @@ pub export fn qwen4_native_qsa_ensure_cap(eng: ?*Qwen4NativeEngine, need_blocks:
     return if (ensureQsaCapacity(e, @intCast(need_blocks))) 0 else -1;
 }
 
+/// Reduces 4 pending QSA raw_k rows -> BF16 mean -> RMSNorm * knorm -> 64-dim
+/// split-half RoPE at `pos = blk_idx * 4`, matching Qwen4 `QSAIndexer.block_rope`
+/// and `q4_qsa_build_blocks`.
+pub fn buildQsaBlockCpu(
+    pend: [*]const f32,
+    knorm: [*]const f32,
+    rms_eps: f32,
+    rope_cache: *const vc.RopeInvFreqCache,
+    blk_idx: u32,
+    dst: []u16,
+) void {
+    var mean_v: [128]f32 = undefined;
+    var sum_sq: f32 = 0.0;
+    for (0..128) |d| {
+        const m_raw = (pend[0 * 128 + d] + pend[1 * 128 + d] + pend[2 * 128 + d] + pend[3 * 128 + d]) * 0.25;
+        const m = vc.bf16ToF32(vc.f32ToBf16(m_raw));
+        mean_v[d] = m;
+        sum_sq += m * m;
+    }
+    const inv_rms = 1.0 / @sqrt(sum_sq / 128.0 + rms_eps);
+    var nv: [128]f32 = undefined;
+    for (0..128) |d| nv[d] = vc.bf16ToF32(vc.f32ToBf16(mean_v[d] * inv_rms * knorm[d]));
+
+    var cs: [64]f32 = undefined;
+    rope_cache.fillRowPacked(&cs, @intCast(blk_idx * 4));
+    for (0..32) |pair| {
+        const c = cs[pair];
+        const s = cs[32 + pair];
+        const x0 = nv[pair];
+        const x1 = nv[pair + 32];
+        dst[pair] = vc.f32ToBf16(x0 * c - x1 * s);
+        dst[pair + 32] = vc.f32ToBf16(x1 * c + x0 * s);
+    }
+    for (64..128) |d| dst[d] = vc.f32ToBf16(nv[d]);
+}
+
 /// GPU-side QSA block & Super-Box update across all full layers (replaces CPU appendQsaRawK).
 pub fn qwen4_native_qsa_append_all(
     eng: ?*Qwen4NativeEngine,
     n_rows: u32,
+    row_offset: usize,
     row_indices_opt: ?[]const i32,
     pending_lens: *[16]usize,
     n_completes: *[16]i32,
@@ -1762,29 +1799,10 @@ pub fn qwen4_native_qsa_append_all(
         if (!ensureQsaCapacity(e, max_need)) return false;
     }
 
-    // Compact non-contiguous accepted verify tree rows in-place if provided.
-    if (row_indices_opt) |path| {
-        for (0..nf) |fi| {
-            const rk: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.full_raw_k[fi]).?));
-            for (path, 0..) |src_idx, dst_i| {
-                const sr: usize = @intCast(src_idx);
-                if (sr != dst_i) {
-                    @memcpy(rk[dst_i * 128 .. (dst_i + 1) * 128], rk[sr * 128 .. (sr + 1) * 128]);
-                }
-            }
-        }
-    }
-
     // Small decode updates (<16 rows) execute directly on shared UMA buffers in ~5 us
     // without paying a GPU command-buffer roundtrip while keeping b_qsa_pending &
     // b_qsa_super_cr coherent with the GPU prefill path.
     if (n_rows < 16) {
-        const bf16FromF32 = struct {
-            inline fn cvt(v: f32) u16 {
-                const u: u32 = @bitCast(v);
-                return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-            }
-        }.cvt;
         for (0..nf) |fi| {
             const rk: [*]const u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.full_raw_k[fi]).?));
             const pend: [*]f32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.b_qsa_pending[fi]).?));
@@ -1795,22 +1813,15 @@ pub fn qwen4_native_qsa_append_all(
             var p_len = pending_lens[fi];
             var cur_n = prev_n;
             for (0..n_rows) |r| {
+                const sr: usize = if (row_indices_opt) |path| @intCast(path[r]) else row_offset + r;
                 for (0..128) |d| {
-                    pend[p_len * 128 + d] = @bitCast(@as(u32, rk[r * 128 + d]) << 16);
+                    pend[p_len * 128 + d] = @bitCast(@as(u32, rk[sr * 128 + d]) << 16);
                 }
                 p_len += 1;
                 if (p_len == 4) {
                     p_len = 0;
-                    var mean_v: [128]f32 = undefined;
-                    var sum_sq: f32 = 0.0;
-                    for (0..128) |d| {
-                        const m = (pend[0 * 128 + d] + pend[1 * 128 + d] + pend[2 * 128 + d] + pend[3 * 128 + d]) * 0.25;
-                        mean_v[d] = m;
-                        sum_sq += m * m;
-                    }
-                    const inv_rms = 1.0 / @sqrt(sum_sq / 128.0 + e.rms_eps);
                     const dst = blk_k[@as(usize, cur_n) * 128 ..][0..128];
-                    for (0..128) |d| dst[d] = bf16FromF32(mean_v[d] * inv_rms * knorm[d]);
+                    buildQsaBlockCpu(pend, knorm, e.rms_eps, &e.rope_cache, cur_n, dst);
                     cur_n += 1;
                 }
             }
@@ -1829,8 +1840,8 @@ pub fn qwen4_native_qsa_append_all(
                             if (v < mn) mn = v;
                             if (v > mx) mx = v;
                         }
-                        sup_cr[(@as(usize, si) * 2 + 0) * 128 + d] = bf16FromF32(0.5 * (mx + mn));
-                        sup_cr[(@as(usize, si) * 2 + 1) * 128 + d] = bf16FromF32(0.5 * (mx - mn) + 1e-4);
+                        sup_cr[(@as(usize, si) * 2 + 0) * 128 + d] = vc.f32ToBf16(0.5 * (mx + mn));
+                        sup_cr[(@as(usize, si) * 2 + 1) * 128 + d] = vc.f32ToBf16(0.5 * (mx - mn) + 1e-4);
                     }
                 }
                 n_completes[fi] = @intCast(cur_n);
@@ -1838,6 +1849,46 @@ pub fn qwen4_native_qsa_append_all(
             pending_lens[fi] = p_len;
         }
         return true;
+    }
+
+    flushPendingVerify(e);
+    waitPendingCommit(e);
+
+    // Compact non-contiguous rows when GPU path receives explicit row indices.
+    var raw_k_byte_off: usize = row_offset * 128 * @sizeOf(u16);
+    if (row_indices_opt) |path| {
+        for (0..nf) |fi| {
+            const rk: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(e.full_raw_k[fi]).?));
+            for (path, 0..) |src_idx, dst_i| {
+                const sr: usize = @intCast(src_idx);
+                if (sr != dst_i) {
+                    @memcpy(rk[dst_i * 128 .. (dst_i + 1) * 128], rk[sr * 128 .. (sr + 1) * 128]);
+                }
+            }
+        }
+        raw_k_byte_off = 0;
+    }
+
+    // Precompute f64 2*pi-reduced RoPE cos/sin for all new QSA block start positions
+    // (`pos = dst_blk * 4`) in reusable `e.b_rope_cs` (capacity Q4_MAX_PREFILL rows).
+    var min_prev: u32 = std.math.maxInt(u32);
+    var max_end: u32 = 0;
+    for (0..nf) |fi| {
+        const prev_p: u32 = @intCast(pending_lens[fi]);
+        const prev_n: u32 = @intCast(n_completes[fi]);
+        const n_new: u32 = (prev_p + n_rows) >> 2;
+        if (n_new > 0) {
+            min_prev = @min(min_prev, prev_n);
+            max_end = @max(max_end, prev_n + n_new);
+        }
+    }
+    if (max_end > min_prev) {
+        const span: usize = @intCast(max_end - min_prev);
+        if (span > Q4_MAX_PREFILL) return false;
+        const rope_dst = vc.bufPtr(f32, e.b_rope_cs);
+        for (0..span) |bi| {
+            e.rope_cache.fillRowPacked(rope_dst + bi * 64, @intCast((min_prev + @as(u32, @intCast(bi))) * 4));
+        }
     }
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return false;
@@ -1854,7 +1905,8 @@ pub fn qwen4_native_qsa_append_all(
         const n_new: u32 = (prev_p + n_rows) >> 2;
         if (n_new > 0) {
             any_new = true;
-            ce.runTg(e.p_qsa_build_blocks, .{ e.full_raw_k[fi], e.b_qsa_pending[fi], knorm_bufs[fi], e.b_qsa_block_k[fi], [4]u32{ n_new, prev_p, prev_n, e.qsa_block_cap }, e.rms_eps }, .{ n_new, 1, 1 }, .{ 128, 1, 1 });
+            const rope_off: usize = @as(usize, prev_n - min_prev) * 64 * @sizeOf(f32);
+            ce.runTg(e.p_qsa_build_blocks, .{ vc.bo(e.full_raw_k[fi], raw_k_byte_off), e.b_qsa_pending[fi], knorm_bufs[fi], e.b_qsa_block_k[fi], [4]u32{ n_new, prev_p, prev_n, e.qsa_block_cap }, e.rms_eps, vc.bo(e.b_rope_cs, rope_off) }, .{ n_new, 1, 1 }, .{ 128, 1, 1 });
         }
     }
     if (any_new) ce.barrier();
@@ -1864,7 +1916,7 @@ pub fn qwen4_native_qsa_append_all(
         const prev_n: u32 = @intCast(n_completes[fi]);
         const total: u32 = prev_p + n_rows;
         const n_new: u32 = total >> 2;
-        ce.runTg(e.p_qsa_save_pending, .{ e.full_raw_k[fi], e.b_qsa_pending[fi], [2]u32{ n_rows, prev_p } }, .{ 1, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(e.p_qsa_save_pending, .{ vc.bo(e.full_raw_k[fi], raw_k_byte_off), e.b_qsa_pending[fi], [2]u32{ n_rows, prev_p } }, .{ 1, 1, 1 }, .{ 128, 1, 1 });
         if (n_new > 0) {
             const new_n: u32 = prev_n + n_new;
             const start_sup: u32 = prev_n >> 6;
@@ -2486,11 +2538,10 @@ fn encodeQ4MoeSublayer(
         ec.reset();
     }
 
-    const router_gemm_min: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 32 else 256;
-    if (is_prefill and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and S_mlp >= router_gemm_min and e.prefill_gemm != null) {
-        _ = gemm_mod.dmlx_prefill_gemm_encode_bf16(e.prefill_gemm, enc_p.*, e.b_mixed, 0, lb.router_w_t.buf, lb.router_w_t.offset, e.b_router_logits, 0, S_mlp, 256, 2048, 0);
-        ec.reset();
-    } else if (is_prefill and S_mlp > 16 and e.p_router_gemm_m32 != null) {
+    // Qwen4 has 256 tightly-spaced experts whose top-8/top-9 router logit gap is
+    // frequently 0.005..0.02 (smaller than 1 BF16 ULP = 0.03125 at |x|~4), so
+    // router logits must stay in FP32 (matching mlx-lm's `gate(x.astype(float32))`).
+    if (is_prefill and S_mlp > 16 and e.p_router_gemm_m32 != null) {
         vc.CmdEncoder.init(enc_p.*.?, ec).runTg(e.p_router_gemm_m32, .{ e.b_mixed, lb.router_w_t, e.b_router_logits, S_mlp }, .{ 32, (S_mlp + 31) >> 5, 1 }, .{ 256, 1, 1 });
     } else if (S_mlp > 8 and e.p_router_gemm_m16 != null) {
         vc.CmdEncoder.init(enc_p.*.?, ec).runTg(e.p_router_gemm_m16, .{ e.b_mixed, lb.router_w_t, e.b_router_logits, S_mlp }, .{ 16, (S_mlp + 15) >> 4, 1 }, .{ 128, 1, 1 });
@@ -4179,7 +4230,7 @@ fn prefillBatchImpl(
                     ec.reset();
                 }
                 if (new_tail > 0) {
-                    pkv.encodeSealAndSaveTailFromStage(enc.?, &ec, &e.paged_psos, stage, fi, old_kv >> 4, 0, new_tail, Q4_MAX_PREFILL + 16, true);
+                    pkv.encodeSaveTailFromStage(enc.?, &ec, &e.paged_psos, stage, fi, seal_n * 16, new_tail, true);
                 }
 
                 if (li + 1 == e.num_layers and !capture_taps and inputs[0].compute_logits == 0) {
@@ -4505,6 +4556,9 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     }
 
     const chunks = [_]u32{ 3, 5, 72 };
+    const b_qsa_rope = shim.allocBuf(dev, 32 * 64 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qsa_rope);
+    const rope_cache = vc.RopeInvFreqCache.init(64, 10_000_000.0);
     var off_r: usize = 0;
     var pend_len: u32 = 0;
     var n_comp: u32 = 0;
@@ -4514,6 +4568,12 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
         for (0..cr) |i| @memcpy(raw_p[i * 128 ..][0..128], &all_raw[off_r + i]);
         const tot = pend_len + cr;
         const n_new = tot >> 2;
+        if (n_new > 0) {
+            const rope_p = vc.bufPtr(f32, b_qsa_rope);
+            for (0..n_new) |bi| {
+                rope_cache.fillRowPacked(rope_p + bi * 64, @intCast((n_comp + @as(u32, @intCast(bi))) * 4));
+            }
+        }
         const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
         defer mtl.dmlx_mtl_release(cb);
         const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return error.MetalAlloc;
@@ -4528,6 +4588,7 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
             ec.setBuf(enc, b_blks, 0, 3);
             ec.setBytes(enc, &bp, @sizeOf(@TypeOf(bp)), 4);
             ec.setBytes(enc, &eps, @sizeOf(f32), 5);
+            ec.setBuf(enc, b_qsa_rope, 0, 6);
             mtl.dmlx_mtl_enc_dispatch_tg(enc, n_new, 1, 1, 128, 1, 1);
             mtl.dmlx_mtl_enc_barrier(enc);
         }
@@ -4548,17 +4609,14 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
 
     const blks_p: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_blks).?));
     for (0..20) |bi| {
-        var mean_v: [128]f32 = undefined;
-        var sq: f32 = 0.0;
-        for (0..128) |d| {
-            const m = (f32Of(all_raw[bi * 4 + 0][d]) + f32Of(all_raw[bi * 4 + 1][d]) +
-                f32Of(all_raw[bi * 4 + 2][d]) + f32Of(all_raw[bi * 4 + 3][d])) * 0.25;
-            mean_v[d] = m;
-            sq += m * m;
+        var pend_ref: [4 * 128]f32 = undefined;
+        for (0..4) |j| {
+            for (0..128) |d| pend_ref[j * 128 + d] = f32Of(all_raw[bi * 4 + j][d]);
         }
-        const inv = 1.0 / @sqrt(sq / 128.0 + eps);
+        var ref_blk: [128]u16 = undefined;
+        buildQsaBlockCpu(&pend_ref, kn_ptr, eps, &rope_cache, @intCast(bi), &ref_blk);
         for (0..128) |d| {
-            const ref = f32Of(bf16Of(mean_v[d] * inv * kn_ptr[d]));
+            const ref = f32Of(ref_blk[d]);
             const got = f32Of(blks_p[bi * 128 + d]);
             try std.testing.expect(@abs(ref - got) <= 0.02);
         }
@@ -4965,4 +5023,170 @@ test "Qwen4 usePagedKvForSlot restricts PagedKvStore strictly to paged slot 0" {
     try std.testing.expect(!usePagedKvForSlot(true, false, true, 10, null));
     try std.testing.expect(!usePagedKvForSlot(true, true, false, 10, null));
     try std.testing.expect(!usePagedKvForSlot(true, true, true, 0, null));
+}
+
+test "Qwen4 QSA block_k RoPE phase invariance matches q4_qsa_norm_rope at 2K..1M" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = compileQ4VerifyLib(dev, "q4_qsa_rope_inv_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+    const p_build = shim.makePso(dev, lib, "q4_qsa_build_blocks", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_build);
+    const p_qsa = shim.makePso(dev, lib, "q4_qsa_norm_rope", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_qsa);
+    const p_scores = shim.makePso(dev, lib, "q4_qsa_block_scores", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_scores);
+
+    const rope_cache = vc.RopeInvFreqCache.init(64, 10_000_000.0);
+    const eps: f32 = 1e-6;
+    const apc: u32 = 512;
+
+    const b_raw = shim.allocBuf(dev, 4 * 128 * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_raw);
+    const b_pend = shim.allocBuf(dev, 4 * 128 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_pend);
+    const b_kn = shim.allocBuf(dev, 128 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_kn);
+    const b_qn = shim.allocBuf(dev, 128 * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qn);
+    const b_all = shim.allocBuf(dev, apc * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_all);
+    const b_rope = shim.allocBuf(dev, 64 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_rope);
+    const b_q = shim.allocBuf(dev, 4 * 128 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_blk = shim.allocBuf(dev, 128 * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_blk);
+    const b_scores = shim.allocBuf(dev, @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_scores);
+
+    // Pure rotary-dimension vector (dims 0..63 non-zero, dims 64..127 zero) so any missing
+    // RoPE on block_k destroys the dot product with RoPE(q, 4*b).
+    const raw_p = vc.bufPtr(u16, b_raw);
+    const all_p = vc.bufPtr(u16, b_all);
+    const kn_p = vc.bufPtr(f32, b_kn);
+    const qn_p = vc.bufPtr(u16, b_qn);
+    for (0..128) |d| {
+        kn_p[d] = 1.0;
+        qn_p[d] = vc.f32ToBf16(1.0);
+        const v: u16 = if (d < 64) vc.f32ToBf16(if ((d & 1) == 0) 1.0 else -1.0) else vc.f32ToBf16(0.0);
+        for (0..4) |r| raw_p[r * 128 + d] = v;
+        for (0..4) |h| all_p[h * 128 + d] = v;
+    }
+
+    // With unit RMSNorm over 128 dims where 64 entries are +/-1: ||x||^2 = 128,
+    // so 4 heads * (dot = 128) / sqrt(128) = 4 * sqrt(128) ~= 45.2548 at EVERY block pos.
+    const expected_score: f32 = 4.0 * @sqrt(128.0);
+    for ([_]u32{ 0, 500, 2000, 250_000 }) |blk_id| {
+        rope_cache.fillRowPacked(vc.bufPtr(f32, b_rope), @intCast(blk_id * 4));
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+        // Write into dst_blk = 0 while passing rope_cs for position blk_id * 4.
+        ce.runTg(p_build, .{ b_raw, b_pend, b_kn, b_blk, [4]u32{ 1, 0, 0, 1 }, eps, b_rope }, .{ 1, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(p_qsa, .{ b_all, b_qn, b_rope, b_q, @as(u32, 1), apc, @as(u32, 0) }, .{ 4, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(p_scores, .{ b_q, b_blk, b_scores, @as(u32, 1), @as(u32, 1) }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_qsa_rope_inv"));
+
+        const got = vc.bufConstPtr(f32, b_scores)[0];
+        try std.testing.expectApproxEqAbs(expected_score, got, 0.5);
+    }
+}
+
+test "Qwen4 FP32 router logits separate sub-BF16-ULP top8/top9 expert gap" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = compileQ4VerifyLib(dev, "q4_fp32_router_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+    const p_r32 = shim.makePso(dev, lib, "q4_router_gemm_m32", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_r32);
+    const p_r8 = shim.makePso(dev, lib, "q4_router_gemm", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_r8);
+    const p_topk = shim.makePso(dev, lib, "q4_router_topk8_pack_prefill", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_topk);
+
+    const b_x = shim.allocBuf(dev, 2048 * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_x);
+    const b_w = shim.allocBuf(dev, 256 * 2048 * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_w);
+    const b_logits = shim.allocBuf(dev, 256 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_logits);
+    const b_topw = shim.allocBuf(dev, 8 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_topw);
+    const b_wexp = shim.allocBuf(dev, 512 * @sizeOf(u32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_wexp);
+    const b_woff = shim.allocBuf(dev, 512 * @sizeOf(u32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_woff);
+    const b_wcnt = shim.allocBuf(dev, 512 * @sizeOf(u32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_wcnt);
+    const b_pairs = shim.allocBuf(dev, 16 * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_pairs);
+    const b_ind = shim.allocBuf(dev, 16 * @sizeOf(u32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ind);
+
+    const x_p = vc.bufPtr(u16, b_x);
+    const w_p = vc.bufPtr(u16, b_w);
+    @memset(x_p[0..2048], 0);
+    @memset(w_p[0 .. 256 * 2048], 0);
+    x_p[0] = vc.f32ToBf16(1.0);
+    x_p[1] = vc.f32ToBf16(1.0);
+
+    // Experts 0..6 hold rank 1..7 (-4.0). Expert 20 holds rank 8 (-4.5000000) while
+    // lower-indexed expert 10 holds rank 9 (-4.5078125); the 0.0078125 gap is 4x
+    // smaller than 1 BF16 ULP (0.03125 at -4.5), so BF16 truncation collapses the
+    // tie and mis-routes to expert 10 instead of expert 20.
+    for (0..256) |exp_i| {
+        const base_off = exp_i * 2048;
+        if (exp_i < 7) {
+            w_p[base_off] = vc.f32ToBf16(-4.0);
+        } else if (exp_i == 20) {
+            w_p[base_off] = vc.f32ToBf16(-4.5);
+        } else if (exp_i == 10) {
+            w_p[base_off] = vc.f32ToBf16(-4.5);
+            w_p[base_off + 1] = vc.f32ToBf16(-0.0078125);
+        } else {
+            w_p[base_off] = vc.f32ToBf16(-10.0);
+        }
+    }
+
+    for ([_]*anyopaque{ p_r32, p_r8 }) |p_router| {
+        const is_m32 = (p_router == p_r32);
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+        const gx: u32 = if (is_m32) 32 else 16;
+        const tx: u32 = if (is_m32) 256 else 128;
+        ce.runTg(p_router, .{ b_x, b_w, b_logits, @as(u32, 1) }, .{ gx, 1, 1 }, .{ tx, 1, 1 });
+        ce.runTg(p_topk, .{ b_logits, b_topw, b_wexp, b_woff, b_wcnt, b_pairs, @as(u32, 1), b_ind, @as(u32, 16) }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_fp32_router"));
+
+        const lp = vc.bufConstPtr(f32, b_logits);
+        try std.testing.expectApproxEqAbs(@as(f32, -4.5), lp[20], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, -4.5078125), lp[10], 1e-6);
+        try std.testing.expect(lp[20] > lp[10]);
+
+        const wexp = vc.bufConstPtr(u32, b_wexp);
+        var saw_20 = false;
+        var saw_10 = false;
+        for (0..8) |k| {
+            if (wexp[k] == 20) saw_20 = true;
+            if (wexp[k] == 10) saw_10 = true;
+        }
+        try std.testing.expect(saw_20);
+        try std.testing.expect(!saw_10);
+    }
 }

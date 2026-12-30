@@ -107,10 +107,12 @@ pub const EngineLoop = struct {
     detok_scratch: std.ArrayList(u8) = .empty,
     cached_footprint_ns: u64 = 0,
     cached_footprint_bytes: usize = 0,
+    base_footprint_bytes: usize = 0,
 
     const guided_schema_cap = 8;
 
     pub fn init(config: EngineConfig) !EngineLoop {
+        const base_fp = memory_mod.getProcessFootprintBytes();
         return .{
             .allocator = config.allocator,
             .io = config.io,
@@ -123,6 +125,7 @@ pub const EngineLoop = struct {
             .spec_max_batch = config.spec_max_batch,
             .embed_queue = config.embed_queue,
             .system_pressure = config.system_pressure,
+            .base_footprint_bytes = base_fp,
         };
     }
 
@@ -188,10 +191,14 @@ pub const EngineLoop = struct {
     }
 
     pub fn effectiveSpecMaxBatch(self: *const EngineLoop, cap: usize) runtime_config.SpecBatchLimit {
-        return runtime_config.specMaxBatchSlots(self.spec_max_batch, cap);
+        return runtime_config.specMaxBatchSlotsWithFootprint(self.spec_max_batch, cap, self.base_footprint_bytes);
     }
 
     pub fn canAdmitConcurrentSlotForTokens(self: *EngineLoop, prompt_tokens: usize) bool {
+        return self.canAdmitConcurrentSlotWithReserve(prompt_tokens, 0);
+    }
+
+    pub fn canAdmitConcurrentSlotWithReserve(self: *EngineLoop, prompt_tokens: usize, reserved_bytes: usize) bool {
         if (self.system_pressure) |p| {
             if (p.load(.acquire) >= @intFromEnum(memory_mod.PressureLevel.warn)) {
                 return false;
@@ -204,7 +211,7 @@ pub const EngineLoop = struct {
             self.cached_footprint_bytes = memory_mod.getProcessFootprintBytes();
             self.cached_footprint_ns = now_ns;
         }
-        return self.cached_footprint_bytes +| est_add < wired_cap;
+        return self.cached_footprint_bytes +| reserved_bytes +| est_add < wired_cap;
     }
 
     pub fn stop(self: *EngineLoop) void {
@@ -228,7 +235,20 @@ pub const EngineLoop = struct {
     }
 
     pub fn run(self: *EngineLoop) void {
-        std.log.info("[Engine] Engine loop started", .{});
+        if (self.model.native_decode) |nd| {
+            if (nd.batch) |nb| {
+                const lim = self.effectiveSpecMaxBatch(nb.max_slots);
+                std.log.info("[Engine] Engine loop started (spec_max_batch={d}, source={s}, base_footprint={d}MB)", .{
+                    lim.max_slots,
+                    lim.source,
+                    self.base_footprint_bytes / (1024 * 1024),
+                });
+            } else {
+                std.log.info("[Engine] Engine loop started", .{});
+            }
+        } else {
+            std.log.info("[Engine] Engine loop started", .{});
+        }
         defer std.log.info("[Engine] Engine loop exiting", .{});
 
         while (self.running.load(.acquire) and !g_shutdown_requested.load(.acquire)) {
@@ -548,7 +568,7 @@ pub const EngineLoop = struct {
         }
     }
 
-    fn tryPopNativeBatchCandidate(self: *EngineLoop, allow_sampled: bool) ?*RequestState {
+    fn tryPopNativeBatchCandidate(self: *EngineLoop, allow_sampled: bool, reserved_bytes: usize) ?*RequestState {
         if (!self.request_queue.isEmpty()) {
             const drained = self.request_queue.drainAll(self.allocator) catch null;
             if (drained) |reqs| {
@@ -576,7 +596,7 @@ pub const EngineLoop = struct {
                 continue;
             }
             if ((cand.temperature <= 0.0 or allow_sampled) and cand.repetition_penalty == 1.0 and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
-                if (!self.canAdmitConcurrentSlotForTokens(cand.prompt_tokens.len)) {
+                if (!self.canAdmitConcurrentSlotWithReserve(cand.prompt_tokens.len, reserved_bytes)) {
                     i += 1;
                     continue;
                 }
@@ -852,8 +872,10 @@ pub const EngineLoop = struct {
             admit_owned[0] = false;
             var n_admit: usize = 1;
             if (batch.prefillBatch != null and initial_req.prompt_tokens.len > 0 and initial_req.prompt_tokens.len <= 64) {
+                var reserved_bytes = runtime_config.estimateConcurrentSlotBytes(initial_req.prompt_tokens.len);
                 while (n_admit < max_slots) {
-                    const cand = self.tryPopNativeBatchCandidate(allow_sampled) orelse break;
+                    const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
+                    reserved_bytes +|= runtime_config.estimateConcurrentSlotBytes(cand.prompt_tokens.len);
                     admit_slots[n_admit] = n_admit;
                     admit_reqs[n_admit] = cand;
                     admit_prompts[n_admit] = cand.prompt_tokens;
@@ -891,9 +913,24 @@ pub const EngineLoop = struct {
             var admit_prompts: [MAX_SPEC_BATCH][]const u32 = undefined;
             const admit_owned: [MAX_SPEC_BATCH]bool = .{true} ** MAX_SPEC_BATCH;
             var n_admit: usize = 0;
+            // Account for unmaterialized KV/state budgets of slots still in `.prefilling`
+            // plus newly popped requests in this sweep before their buffers allocate.
+            var reserved_bytes: usize = 0;
+            for (0..max_slots) |s| {
+                if (st.phase[s] == .prefilling) {
+                    if (st.reqs[s]) |r| {
+                        const rem = r.prompt_tokens.len -| st.prefill_off[s];
+                        reserved_bytes +|= if (st.prefill_off[s] == 0)
+                            runtime_config.estimateConcurrentSlotBytes(r.prompt_tokens.len)
+                        else
+                            rem *| (32 * 1024);
+                    }
+                }
+            }
             for (0..max_slots) |s| {
                 if (st.phase[s] != .empty) continue;
-                const cand = self.tryPopNativeBatchCandidate(allow_sampled) orelse break;
+                const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
+                reserved_bytes +|= runtime_config.estimateConcurrentSlotBytes(cand.prompt_tokens.len);
                 // When active decode slots exist, interleave arriving long prompts in bounded chunks
                 // instead of stalling in-flight ITL behind a multi-second blocking prefill.
                 var target_slot = s;
@@ -1447,4 +1484,49 @@ test "EngineLoop binds CancelProbe during prefill and aborts promptly on Request
     loop.processNativeDecodeRequest(req2, .{ .max_tokens = 4, .temperature = 0.0, .stop_tokens = &.{2} }, &released2);
     try std.testing.expect(!req2.completion.hasError(io));
     try std.testing.expectEqual(@as(usize, prompt.len), synth.chunks_run);
+}
+
+test "EngineLoop admission reserve prevents burst over-admission past wired_cap" {
+    const allocator = std.testing.allocator;
+    var io_threaded = std.Io.Threaded.init(allocator, .{});
+    defer io_threaded.deinit();
+    const io = io_threaded.io();
+
+    var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    defer tok_backend.deinit();
+    try tok_backend.loadFromJson(
+        \\{"model":{"type":"BPE","vocab":{"a":0,"<eos>":1},"merges":[]}}
+    );
+
+    const DummyModel = struct {
+        fn deinitFn(_: *anyopaque, _: std.mem.Allocator) void {}
+    };
+    var dummy: u8 = 0;
+    const model = ModelVTable{
+        .ptr = &dummy,
+        .deinit = &DummyModel.deinitFn,
+        .config = .{ .num_layers = 1, .num_kv_heads = 1, .head_dim = 16, .vocab_size = 2, .hidden_size = 16 },
+    };
+
+    var queue = RequestQueue.init();
+    var loop = try EngineLoop.init(.{
+        .allocator = allocator,
+        .io = io,
+        .request_queue = &queue,
+        .model = model,
+        .tokenizer = tok_backend.asStrategy(),
+    });
+    defer loop.deinit();
+
+    const wired_cap = runtime_config.wiredLimit().bytes orelse return;
+    // Pin cached footprint so the test does not depend on ambient heap size.
+    loop.cached_footprint_ns = memory_mod.awakeNowNs();
+    const est_slot = runtime_config.estimateConcurrentSlotBytes(4096);
+    if (wired_cap <= est_slot * 2) return;
+    loop.cached_footprint_bytes = wired_cap - est_slot - (16 * 1024 * 1024);
+
+    // First slot fits within wired_cap; second simultaneous burst slot accounting for
+    // the first slot's unmaterialized `est_slot` reserve must be deferred.
+    try std.testing.expect(loop.canAdmitConcurrentSlotWithReserve(4096, 0));
+    try std.testing.expect(!loop.canAdmitConcurrentSlotWithReserve(4096, est_slot));
 }

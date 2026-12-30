@@ -32,7 +32,7 @@ const MAX_SNAP_TOKENS: usize = 1_048_576;
 const QSA_COMPRESS: usize = 4;
 const QSA_DIM: usize = 128;
 const L2_EXTRA_MAGIC: u32 = 0x5134_4C32; // "Q4L2"
-const L2_EXTRA_VERSION: u32 = 2;
+const L2_EXTRA_VERSION: u32 = 3; // v3: RoPE-rotated QSA block_k (pos = blk * 4)
 const L2_MAX_ENTRIES: usize = 16;
 
 pub const NativePrefixSnap = struct {

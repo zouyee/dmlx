@@ -167,10 +167,29 @@ pub fn adaptiveSpecMaxBatchSlots(total_ram_bytes: usize) usize {
     return 2;
 }
 
+/// Adaptive default max concurrent slots scaled by unified RAM and remaining
+/// headroom above the resident model footprint (`total_ram - base_footprint`).
+/// Prevents 32 GB hosts running ~18-20 GB models from oversubscribing Metal
+/// wired memory and swap under default auto concurrency while keeping small
+/// models and >=48 GB hosts at their full RAM tier.
+pub fn adaptiveSpecMaxBatchSlotsForHeadroom(total_ram_bytes: usize, base_footprint_bytes: usize) usize {
+    const base = adaptiveSpecMaxBatchSlots(total_ram_bytes);
+    if (total_ram_bytes == 0 or base_footprint_bytes == 0) return base;
+    const gib: usize = 1024 * 1024 * 1024;
+    const headroom = total_ram_bytes -| base_footprint_bytes;
+    if (headroom < 16 * gib) return @min(base, 2);
+    if (headroom < 24 * gib) return @min(base, 4);
+    return base;
+}
+
 /// Resolve effective max concurrent slots for speculative batching.
 /// Priority: CLI `--spec-max-batch` > `DMLX_SPEC_MAX_BATCH` >
-/// legacy `DMLX_MTP_MAX_BATCH` > adaptive RAM tier. Clamped to [1, cap].
+/// legacy `DMLX_MTP_MAX_BATCH` > adaptive RAM + headroom tier. Clamped to [1, cap].
 pub fn specMaxBatchSlots(explicit_cli: ?usize, cap: usize) SpecBatchLimit {
+    return specMaxBatchSlotsWithFootprint(explicit_cli, cap, 0);
+}
+
+pub fn specMaxBatchSlotsWithFootprint(explicit_cli: ?usize, cap: usize, base_footprint_bytes: usize) SpecBatchLimit {
     const hi = @max(@as(usize, 1), cap);
     if (explicit_cli) |n| {
         return .{ .max_slots = @max(@as(usize, 1), @min(n, hi)), .explicit = true, .source = "--spec-max-batch" };
@@ -181,7 +200,7 @@ pub fn specMaxBatchSlots(explicit_cli: ?usize, cap: usize) SpecBatchLimit {
     if (envUsize("DMLX_MTP_MAX_BATCH")) |n| {
         return .{ .max_slots = @max(@as(usize, 1), @min(n, hi)), .explicit = true, .source = "DMLX_MTP_MAX_BATCH" };
     }
-    const auto_n = adaptiveSpecMaxBatchSlots(expert_residency.detectTotalRamBytes());
+    const auto_n = adaptiveSpecMaxBatchSlotsForHeadroom(expert_residency.detectTotalRamBytes(), base_footprint_bytes);
     return .{ .max_slots = @max(@as(usize, 1), @min(auto_n, hi)), .explicit = false, .source = "auto" };
 }
 
@@ -668,6 +687,26 @@ test "adaptiveSpecMaxBatchSlots scales with Mac unified RAM" {
     try std.testing.expectEqual(@as(usize, 8), adaptiveSpecMaxBatchSlots(48 * gib));
     try std.testing.expectEqual(@as(usize, 16), adaptiveSpecMaxBatchSlots(64 * gib));
     try std.testing.expectEqual(@as(usize, 32), adaptiveSpecMaxBatchSlots(128 * gib));
+}
+
+test "adaptiveSpecMaxBatchSlotsForHeadroom caps tight-headroom hosts without penalizing small models" {
+    const gib: usize = 1024 * 1024 * 1024;
+    // 32 GB Mac: 20 GB Qwen4 (12 GB headroom) & 17.5 GB Qwen3.8 (14.5 GB) cap at 2;
+    // 5 GB / 9 GB models keep full 4-slot RAM tier.
+    try std.testing.expectEqual(@as(usize, 2), adaptiveSpecMaxBatchSlotsForHeadroom(32 * gib, 20 * gib));
+    try std.testing.expectEqual(@as(usize, 2), adaptiveSpecMaxBatchSlotsForHeadroom(32 * gib, 18 * gib));
+    try std.testing.expectEqual(@as(usize, 4), adaptiveSpecMaxBatchSlotsForHeadroom(32 * gib, 9 * gib));
+    try std.testing.expectEqual(@as(usize, 4), adaptiveSpecMaxBatchSlotsForHeadroom(32 * gib, 5 * gib));
+    // 48 GB Mac: 20 GB Qwen4 (28 GB headroom) keeps 8; 30 GB model (18 GB) caps at 4.
+    try std.testing.expectEqual(@as(usize, 8), adaptiveSpecMaxBatchSlotsForHeadroom(48 * gib, 20 * gib));
+    try std.testing.expectEqual(@as(usize, 4), adaptiveSpecMaxBatchSlotsForHeadroom(48 * gib, 30 * gib));
+    // 64 GB / 128 GB Macs retain 16 / 32 when headroom >= 24 GB.
+    try std.testing.expectEqual(@as(usize, 16), adaptiveSpecMaxBatchSlotsForHeadroom(64 * gib, 20 * gib));
+    try std.testing.expectEqual(@as(usize, 32), adaptiveSpecMaxBatchSlotsForHeadroom(128 * gib, 70 * gib));
+    // Explicit CLI still overrides headroom cap.
+    const explicit = specMaxBatchSlotsWithFootprint(4, 32, 20 * gib);
+    try std.testing.expectEqual(@as(usize, 4), explicit.max_slots);
+    try std.testing.expect(explicit.explicit);
 }
 
 test "classifyBandwidthTier maps Apple Silicon tiers accurately" {

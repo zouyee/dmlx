@@ -803,7 +803,8 @@ kernel void q4_full_qkv_norm_rope_tail_hq8(
     }
 }
 
-// GPU QSA Block Builder (replaces CPU appendQsaRawK): reduces 4 raw_k rows -> RMSNorm * knorm -> block_k.
+// GPU QSA Block Builder (replaces CPU appendQsaRawK): reduces 4 raw_k rows ->
+// BF16 mean -> RMSNorm * knorm -> 64-dim split-half RoPE at pos = dst_blk * 4.
 // Grid: (n_new_blocks, 1, 1), TG: (128, 1, 1).
 kernel void q4_qsa_build_blocks(
     const device bfloat* raw_k [[buffer(0)]],
@@ -812,6 +813,7 @@ kernel void q4_qsa_build_blocks(
     device bfloat* block_k [[buffer(3)]],
     constant uint* params [[buffer(4)]],
     constant float& rms_eps [[buffer(5)]],
+    const device float* rope_cs [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]])
 {
@@ -829,14 +831,25 @@ kernel void q4_qsa_build_blocks(
             : float(raw_k[(g - prev_pend) * 128u + tid]);
         sum += v;
     }
-    const float m = sum * 0.25f;
-    threadgroup float red[4];
+    const float m = float(bfloat(sum * 0.25f));
+    threadgroup float red[4], rbuf[64];
     const float sq = simd_sum(m * m);
     if ((tid & 31u) == 0u) red[tid >> 5u] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float tot_sq = red[0] + red[1] + red[2] + red[3];
     const float inv_rms = rsqrt(tot_sq * 0.0078125f + rms_eps);
-    block_k[(size_t)dst_blk * 128u + tid] = bfloat(m * inv_rms * knorm_f32[tid]);
+    float nv = float(bfloat(m * inv_rms * knorm_f32[tid]));
+    if (tid < 64u) rbuf[tid] = nv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        const uint pair = tid & 31u;
+        const device float* rope_row = rope_cs + (size_t)bi * 64u;
+        const float cs = rope_row[pair];
+        const float sn = rope_row[32u + pair];
+        const float x0 = rbuf[pair], x1 = rbuf[pair + 32u];
+        nv = (tid < 32u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    }
+    block_k[(size_t)dst_blk * 128u + tid] = bfloat(nv);
 }
 
 // Persist trailing 0..3 raw_k rows into pending_k[0..3, 128] after q4_qsa_build_blocks.
@@ -1894,12 +1907,12 @@ kernel void q4_kv_compact_gpu(
 }
 
 // ---------------------------------------------------------------------------
-// 6. MoE: Router BF16 GEMM (M8/M16/M32) + TopK8+Pack + QMV + SG8 + Prefill
+// 6. MoE: Router FP32-output GEMM (M8/M16/M32) + TopK8+Pack + QMV + SG8 + Prefill
 // ---------------------------------------------------------------------------
 template <uint MT, uint NT, uint NSG>
 kernel void q4_router_gemm_tpl(
     const device bfloat* x [[buffer(0)]], const device bfloat* w_t [[buffer(1)]],
-    device bfloat* logits [[buffer(2)]], constant uint& S [[buffer(3)]],
+    device float* logits [[buffer(2)]], constant uint& S [[buffer(3)]],
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     constexpr uint K_PER_SG = 2048u / NSG;
@@ -1944,28 +1957,28 @@ kernel void q4_router_gemm_tpl(
                 float sum = 0.0f;
                 #pragma unroll
                 for (uint s_i = 0u; s_i < NSG; ++s_i) sum += tg_part[(s_i * NT + tile) * 64u + lt];
-                logits[(size_t)row * 256u + col0 + tile * 8u + r] = bfloat(sum);
+                logits[(size_t)row * 256u + col0 + tile * 8u + r] = sum;
             }
         }
     }
 }
 
 template [[host_name("q4_router_gemm")]] kernel void q4_router_gemm_tpl<1u, 2u, 4u>(
-    const device bfloat*, const device bfloat*, device bfloat*, constant uint&, uint3, uint3);
+    const device bfloat*, const device bfloat*, device float*, constant uint&, uint3, uint3);
 template [[host_name("q4_router_gemm_m16")]] kernel void q4_router_gemm_tpl<2u, 2u, 4u>(
-    const device bfloat*, const device bfloat*, device bfloat*, constant uint&, uint3, uint3);
+    const device bfloat*, const device bfloat*, device float*, constant uint&, uint3, uint3);
 template [[host_name("q4_router_gemm_m32")]] kernel void q4_router_gemm_tpl<4u, 1u, 8u>(
-    const device bfloat*, const device bfloat*, device bfloat*, constant uint&, uint3, uint3);
+    const device bfloat*, const device bfloat*, device float*, constant uint&, uint3, uint3);
 
 template <typename IdxT>
 static inline void q4_router_row_topk8(
-    const device bfloat* logits, device float* top_w, threadgroup IdxT* tg_out, uint row, uint lane
+    const device float* logits, device float* top_w, threadgroup IdxT* tg_out, uint row, uint lane
 ) {
     float vals[8];
     uint idxs[8];
     for (uint i = 0u; i < 8u; ++i) {
         const uint idx = lane + i * 32u;
-        vals[i] = float(logits[row * 256u + idx]);
+        vals[i] = logits[(size_t)row * 256u + idx];
         idxs[i] = idx;
     }
     float top_v[8];
@@ -2010,7 +2023,7 @@ static inline uint q4_sg8_scan_u32(
 }
 
 kernel void q4_router_topk8_pack(
-    const device bfloat* logits [[buffer(0)]],
+    const device float* logits [[buffer(0)]],
     device float* top_w [[buffer(1)]],
     device uint* u_experts [[buffer(2)]],
     device uint* u_masks [[buffer(3)]],
@@ -2365,7 +2378,7 @@ template [[host_name("q4_moe_down_prefill")]] kernel void dmlx_moe_down_prefill_
     device bfloat*, uint3, uint3);
 
 kernel void q4_router_topk8_pack_prefill(
-    const device bfloat* logits [[buffer(0)]],
+    const device float* logits [[buffer(0)]],
     device float* top_w [[buffer(1)]],
     device uint* u_work_exp [[buffer(2)]],
     device uint* u_work_off [[buffer(3)]],

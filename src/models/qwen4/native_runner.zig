@@ -14,6 +14,7 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
+const vc = @import("../../metal_infer/verify_common.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const qwen4_ane_mod = @import("../../metal_infer/qwen4_ane.zig");
 const qwen38_nv = @import("../../metal_infer/qwen38_verify.zig");
@@ -131,6 +132,7 @@ pub const Qwen4NativeRunner = struct {
     qsa_pending: [16][QSA_COMPRESS][QSA_DIM]f32,
     qsa_pending_len: [16]usize,
     qsa_n_complete: [16]i32,
+    qsa_rope_cache: vc.RopeInvFreqCache,
 
     // Zero-MLX prefix snapshot cache for multi-turn agent workloads
     prefix_store: prefix_mod.NativePrefixStore,
@@ -335,6 +337,7 @@ pub const Qwen4NativeRunner = struct {
         self.qsa_pending = .{.{.{0.0} ** QSA_DIM} ** QSA_COMPRESS} ** 16;
         self.qsa_pending_len = .{0} ** 16;
         self.qsa_n_complete = .{0} ** 16;
+        self.qsa_rope_cache = vc.RopeInvFreqCache.init(64, self.weights.cfg.rope_theta);
         self.df2 = null;
         self.ds2 = null;
         self.max_draft_nodes = 7;
@@ -746,7 +749,7 @@ pub const Qwen4NativeRunner = struct {
 
         for (0..n_full) |fi| st.full[fi].offset += @intCast(chunk.len);
         if (slot == 0) {
-            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk.len), null, &self.qsa_pending_len, &self.qsa_n_complete)) {
+            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk.len), 0, null, &self.qsa_pending_len, &self.qsa_n_complete)) {
                 for (0..n_full) |fi| {
                     if (pout.full_raw_k[fi]) |raw_ptr| {
                         self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk.len);
@@ -1241,7 +1244,7 @@ pub const Qwen4NativeRunner = struct {
 
         // Advance FullAttn KV offsets and QSA block_k + Super-Box for accepted rows.
         for (0..n_full) |fi| self.states.full[fi].offset += @intCast(acc_len);
-        if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(acc_len), accepted_path[0..acc_len], &self.qsa_pending_len, &self.qsa_n_complete)) {
+        if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(acc_len), 0, accepted_path[0..acc_len], &self.qsa_pending_len, &self.qsa_n_complete)) {
             for (0..n_full) |fi| {
                 if (vout.full_raw_k[fi]) |raw_ptr| {
                     const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
@@ -1593,12 +1596,14 @@ pub const Qwen4NativeRunner = struct {
                     try df2.observePrefillSlot(slot, tap_ptr, @intCast(total_S), row_off[i], toks.len);
                 }
             }
-            for (0..n_full) |fi| {
-                st.full[fi].offset += @intCast(toks.len);
-                if (slot == 0) {
-                    if (pout.full_raw_k[fi]) |raw_ptr| {
-                        const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
-                        self.appendQsaRawK(fi, base_u16 + row_off[i] * QSA_DIM, toks.len);
+            for (0..n_full) |fi| st.full[fi].offset += @intCast(toks.len);
+            if (slot == 0 and toks.len > 0) {
+                if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(toks.len), row_off[i], null, &self.qsa_pending_len, &self.qsa_n_complete)) {
+                    for (0..n_full) |fi| {
+                        if (pout.full_raw_k[fi]) |raw_ptr| {
+                            const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
+                            self.appendQsaRawK(fi, base_u16 + row_off[i] * QSA_DIM, toks.len);
+                        }
                     }
                 }
             }
@@ -1989,14 +1994,16 @@ pub const Qwen4NativeRunner = struct {
             const st = try self.slotStates(slot);
             const al = acc_lens[i];
             st.ple.history.advance(acc_in_toks[i][0..al]);
-            for (0..n_full) |fi| {
-                st.full[fi].offset += @intCast(al);
-                if (slot == 0) {
-                    if (vout.full_raw_k[fi]) |raw_ptr| {
-                        const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
-                        for (0..al) |k| {
-                            const row_idx: usize = @intCast(global_paths[i][k]);
-                            self.appendQsaRawK(fi, base_u16 + row_idx * QSA_DIM, 1);
+            for (0..n_full) |fi| st.full[fi].offset += @intCast(al);
+            if (slot == 0 and al > 0) {
+                if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(al), 0, global_paths[i][0..al], &self.qsa_pending_len, &self.qsa_n_complete)) {
+                    for (0..n_full) |fi| {
+                        if (vout.full_raw_k[fi]) |raw_ptr| {
+                            const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
+                            for (0..al) |k| {
+                                const row_idx: usize = @intCast(global_paths[i][k]);
+                                self.appendQsaRawK(fi, base_u16 + row_idx * QSA_DIM, 1);
+                            }
                         }
                     }
                 }
@@ -2043,17 +2050,15 @@ pub const Qwen4NativeRunner = struct {
                 if (qwen4_nv.qwen4_native_qsa_ensure_cap(self.eng, @intCast(blk_idx + 1)) == 0) {
                     const blk_ptr_raw = qwen4_nv.qwen4_native_qsa_block_k_ptr(self.eng, @intCast(fi)) orelse return;
                     const blk_bf16: [*]u16 = @ptrCast(@alignCast(blk_ptr_raw));
-                    var mean_v: [QSA_DIM]f32 = undefined;
-                    var sum_sq: f32 = 0.0;
-                    for (0..QSA_DIM) |d| {
-                        const m = (self.qsa_pending[fi][0][d] + self.qsa_pending[fi][1][d] +
-                            self.qsa_pending[fi][2][d] + self.qsa_pending[fi][3][d]) * 0.25;
-                        mean_v[d] = m;
-                        sum_sq += m * m;
-                    }
-                    const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, QSA_DIM) + eps);
                     const dst = blk_bf16[blk_idx * QSA_DIM .. (blk_idx + 1) * QSA_DIM];
-                    for (0..QSA_DIM) |d| dst[d] = st_mod.f32ToBf16(mean_v[d] * inv_rms * knorm[d]);
+                    qwen4_nv.buildQsaBlockCpu(
+                        @ptrCast(&self.qsa_pending[fi][0][0]),
+                        knorm,
+                        eps,
+                        &self.qsa_rope_cache,
+                        @intCast(blk_idx),
+                        dst,
+                    );
                     self.qsa_n_complete[fi] += 1;
                 }
             }
