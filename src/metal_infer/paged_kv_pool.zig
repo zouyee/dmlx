@@ -2534,7 +2534,14 @@ pub const PagedKvStore = struct {
             .n_splits = n_splits,
         };
         const gqa = n_heads / self.geom.n_kv_heads;
-        const grp_y: u32 = if (gqa >= 1 and gqa <= 16 and (n_heads % gqa) == 0) gqa else 1;
+        // Cap TG height at 8 simdgroups (256 threads) so gqa=16 models preserve core residency
+        // and still fill the 256-uint4 HD=128 block staging table in a single cooperative pass.
+        const grp_y: u32 = if (gqa >= 1 and gqa <= 8 and (n_heads % gqa) == 0)
+            gqa
+        else if (gqa == 16 and (n_heads % 8) == 0)
+            8
+        else
+            1;
         ce.runTgB(
             psos.p_sdpa_split,
             .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },

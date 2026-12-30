@@ -326,9 +326,9 @@ const MuseEngineImpl = struct {
     b_taps_bf16: ?*anyopaque = null,
     residency_set: ?*anyopaque = null,
 
-    legacy_qmm: bool = false,
     prof_flag: bool = false,
     prof_calls: i32 = 0,
+    prof_pair_calls: i32 = 0,
 
     fn deinit(self: *MuseEngineImpl) void {
         drainQueue(self);
@@ -545,7 +545,7 @@ fn encodeLinearOff(
     const ce = vc.CmdEncoder.init(enc, ec);
     const x_bf = vc.bo(x_bf16, x_bf16_off);
     if (lin.weight_kind == MUSE_WEIGHT_Q4) {
-        if ((plan.use_prefill_gemm or (n_tokens >= 2 and !eng.legacy_qmm)) and
+        if ((plan.use_prefill_gemm or n_tokens >= 2) and
             eng.prefill_gemm != null and (K & 63) == 0 and lin.group_size == 64)
         {
             const encodeFn = if (x_is_f16 != 0) &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16 else &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64;
@@ -1033,13 +1033,13 @@ fn encodeMuseAttnSlice(
         if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad) != 0) return -1;
         ce.reset();
     } else if (kv.format == .bf16 and hd == 128 and (nh & 3) == 0 and (@divTrunc(nh, nkv) & 3) == 0 and
-        (lb.is_sliding != 0 or (start_pos + n_sub) <= 1024))
+        (if (lb.is_sliding != 0) @min(start_pos + n_sub, eng.sliding_window) else (start_pos + n_sub)) <= 512)
     {
         ce.runTg(eng.pso_sdpa_single_gate_bf16_hd128, .{ vc.bo(eng.b_q, q_f32_off), kv.k_data, kv.v_data, vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), vc.bo(eng.b_attn_bf16, q_bf16_off), nh, nkv, kv.kv_cap, start_pos, lb.is_sliding, eng.sliding_window, attn_scale, use_f16_prefill, tree_meta.* }, .{ @intCast(@divTrunc(nh, 4)), @intCast(n_sub), 1 }, .{ 128, 1, 1 });
-    } else if (kv.format == .bf16 and lb.is_sliding == 0 and hd == 128 and (nh & 3) == 0 and
+    } else if (kv.format == .bf16 and hd == 128 and (nh & 3) == 0 and
         (@divTrunc(nh, nkv) & 3) == 0 and eng.pso_sdpa_split_tree_bf16_hd128 != null)
     {
-        ce.runTgB(eng.pso_sdpa_split_tree_bf16_hd128, .{ vc.bo(eng.b_q, q_f32_off), kv.k_data, kv.v_data, vc.bo(eng.b_fd_o, fd_o_off), vc.bo(eng.b_fd_ml, fd_ml_off), nh, nkv, kv.kv_cap, start_pos, attn_scale, tree_meta.* }, .{ @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT }, .{ 128, 1, 1 });
+        ce.runTgB(eng.pso_sdpa_split_tree_bf16_hd128, .{ vc.bo(eng.b_q, q_f32_off), kv.k_data, kv.v_data, vc.bo(eng.b_fd_o, fd_o_off), vc.bo(eng.b_fd_ml, fd_ml_off), nh, nkv, kv.kv_cap, start_pos, lb.is_sliding, eng.sliding_window, attn_scale, tree_meta.* }, .{ @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT }, .{ 128, 1, 1 });
         encodeMuseFlashMergeGate(enc, ec, eng, fd_o_off, fd_ml_off, gate_off, q_f32_off, q_bf16_off, use_f16_prefill, n_sub);
     } else if (kv.format == .q8_gs32 and lb.is_sliding == 0 and hd == 128 and (nh & 3) == 0 and
         (@divTrunc(nh, nkv) & 3) == 0 and (start_pos + n_sub) <= 1024)
@@ -1445,12 +1445,17 @@ fn runForwardImpl(
 
     var ec = shim.EncoderCache{};
     const do_prof = blk: {
-        if (!eng.prof_flag or n_tokens < 8 or n_tokens > 16) break :blk false;
+        if (!eng.prof_flag or n_tokens < 2 or n_tokens > 16) break :blk false;
+        if (pair_n_b > 0) {
+            eng.prof_pair_calls += 1;
+            break :blk eng.prof_pair_calls == 5;
+        }
         eng.prof_calls += 1;
         break :blk eng.prof_calls == 5;
     };
     var p_qkvg: f64 = 0;
-    var p_attn: f64 = 0;
+    var p_attn_s: f64 = 0;
+    var p_attn_g: f64 = 0;
     var p_o: f64 = 0;
     var p_n1: f64 = 0;
     var p_sw: f64 = 0;
@@ -1587,7 +1592,8 @@ fn runForwardImpl(
             if (encodeMuseKvAndAttnSlice(enc.?, &ec, eng, lb, eng.active_slot, 0, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_a) != 0) return -1;
         }
 
-        if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_attn)) return -1;
+        const p_attn_dst = if (lb.is_sliding != 0) &p_attn_s else &p_attn_g;
+        if (!profMark(do_prof, queue, &cb, &enc, &ec, p_attn_dst)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
         encodeLinear(enc.?, &ec, eng, eng.b_attn_f32, eng.b_attn_bf16, &lb.o_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_o)) return -1;
@@ -1799,9 +1805,11 @@ fn runForwardImpl(
     }
     if (do_prof) {
         p_lm += mtl.dmlx_mtl_cmdbuf_gpu_duration_ms(cb.?);
+        const p_attn = p_attn_s + p_attn_g;
+        const mode: []const u8 = if (pair_n_b > 0) "pair" else "single";
         std.debug.print(
-            "[muse_verify PROF] qkvg={d:.2} attn={d:.2} o={d:.2} n1={d:.2} sw={d:.2} dn={d:.2} n2={d:.2} lm={d:.2} sum={d:.2} ms\n",
-            .{ p_qkvg, p_attn, p_o, p_n1, p_sw, p_dn, p_n2, p_lm, p_qkvg + p_attn + p_o + p_n1 + p_sw + p_dn + p_n2 + p_lm },
+            "[muse_verify PROF] mode={s} L={d} T={d} qkvg={d:.2} attn={d:.2} (slide={d:.2} glob={d:.2}) o={d:.2} n1={d:.2} sw={d:.2} dn={d:.2} n2={d:.2} lm={d:.2} sum={d:.2} ms\n",
+            .{ mode, n_tokens, start_pos, p_qkvg, p_attn, p_attn_s, p_attn_g, p_o, p_n1, p_sw, p_dn, p_n2, p_lm, p_qkvg + p_attn + p_o + p_n1 + p_sw + p_dn + p_n2 + p_lm },
         );
     }
 
@@ -1975,8 +1983,7 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.* = .{
         .dev = dev_nn,
         .queue = queue_nn,
-        .legacy_qmm = std.c.getenv("DMLX_MUSE_LEGACY_QMM") != null,
-        .prof_flag = std.c.getenv("DMLX_MUSE_PROF") != null,
+        .prof_flag = runtime_config.decodeProfEnabled(),
     };
 
     const tag: [*:0]const u8 = "muse_glimmer_native";

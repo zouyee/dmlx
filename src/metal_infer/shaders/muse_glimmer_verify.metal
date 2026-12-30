@@ -1126,13 +1126,15 @@ inline void muse_sdpa_hd128_impl(
     const int q_pos = start_pos + (use_tree ? int(tree.depth[t_idx]) : t_idx);
     const int kv_end = use_tree ? (start_pos + int(tree.n_sub)) : (start_pos + t_idx + 1);
     const uint row_mask = use_tree ? tree.mask[t_idx] : 0u;
+    const int win_begin = (!IS_Q8 && is_sliding != 0) ? max(0, q_pos - sliding_window + 1) : 0;
     int s_begin, s_end;
     if (IS_SPLIT) {
-        const int chunk = (kv_end + 7) >> 3;
-        s_begin = sp * chunk;
+        const int span = max(0, kv_end - win_begin);
+        const int chunk = (span + 7) >> 3;
+        s_begin = win_begin + sp * chunk;
         s_end = min(kv_end, s_begin + chunk);
     } else {
-        s_begin = (!IS_Q8 && is_sliding != 0) ? max(0, q_pos - sliding_window + 1) : 0;
+        s_begin = win_begin;
         s_end = kv_end;
     }
 
@@ -1156,7 +1158,13 @@ inline void muse_sdpa_hd128_impl(
     float m2 = -1e38f, l2 = 0.0f; float4 o2 = float4(0.0f);
     float m3 = -1e38f, l3 = 0.0f; float4 o3 = float4(0.0f);
 
+    int ring_slot = (!IS_Q8 && is_sliding != 0) ? ((s_begin + int(sg)) % kv_cap) : 0;
     for (int kp = s_begin + int(sg); kp < s_end; kp += 4) {
+        const int cur_slot = ring_slot;
+        if (!IS_Q8 && is_sliding != 0) {
+            ring_slot += 4;
+            while (ring_slot >= kv_cap) ring_slot -= kv_cap;
+        }
         if (use_tree && kp >= start_pos) {
             if (((row_mask >> uint(kp - start_pos)) & 1u) == 0u) continue;
         }
@@ -1168,7 +1176,7 @@ inline void muse_sdpa_hd128_impl(
             kv = float4(((device const uchar4 *)(k_q8 + q8_off))[lane]) * float(ksb.x) + float(ksb.y);
             vv = float4(((device const uchar4 *)(v_q8 + q8_off))[lane]) * float(vsb.x) + float(vsb.y);
         } else {
-            const int slot = (!IS_SPLIT && is_sliding != 0) ? (kp % kv_cap) : kp;
+            const int slot = (is_sliding != 0) ? cur_slot : kp;
             const size_t kv_off = kv_head_base + (size_t)slot * 128u;
             kv = float4(((device const bfloat4 *)(k_bf16 + kv_off))[lane]);
             vv = float4(((device const bfloat4 *)(v_bf16 + kv_off))[lane]);
@@ -1266,12 +1274,13 @@ kernel void muse_sdpa_split_tree_bf16_hd128(
     device const float *q_buf [[buffer(0)]], device const bfloat *k_cache [[buffer(1)]], device const bfloat *v_cache [[buffer(2)]],
     device float *part_o [[buffer(3)]], device float2 *part_ml [[buffer(4)]],
     constant int &n_heads [[buffer(5)]], constant int &n_kv_heads [[buffer(6)]], constant int &kv_cap [[buffer(7)]],
-    constant int &start_pos [[buffer(8)]], constant float &attn_scale [[buffer(9)]], constant MuseTreeMeta &tree [[buffer(10)]],
+    constant int &start_pos [[buffer(8)]], constant int &is_sliding [[buffer(9)]], constant int &sliding_window [[buffer(10)]],
+    constant float &attn_scale [[buffer(11)]], constant MuseTreeMeta &tree [[buffer(12)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
 {
     threadgroup MuseSdpaTg tg;
     muse_sdpa_hd128_impl<false, true>(q_buf, k_cache, nullptr, v_cache, nullptr, nullptr, nullptr, nullptr,
-        part_o, part_ml, tg, n_heads, n_kv_heads, kv_cap, start_pos, 0, 0, attn_scale, 0, tree, tgid, tid);
+        part_o, part_ml, tg, n_heads, n_kv_heads, kv_cap, start_pos, is_sliding, sliding_window, attn_scale, 0, tree, tgid, tid);
 }
 
 // ---------------------------------------------------------------------------
