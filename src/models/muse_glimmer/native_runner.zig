@@ -322,6 +322,7 @@ const MuseTraits = struct {
         var vis_cursor: usize = 0;
         var offset: usize = 0;
         while (offset < tokens.len) {
+            try runner.prefill_cancel.check();
             const chunk_len = @min(prefill_chunk, tokens.len - offset);
             const is_last = (offset + chunk_len == tokens.len);
             for (0..chunk_len) |i| {

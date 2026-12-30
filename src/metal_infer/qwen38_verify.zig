@@ -457,6 +457,7 @@ const Qwen38EngineImpl = struct {
 
     gdn_conv_slab_wrap: [2]vc.CachedBufSlice = .{ vc.CachedBufSlice{}, vc.CachedBufSlice{} },
     gdn_ssm_slab_wrap: [2]vc.CachedBufSlice = .{ vc.CachedBufSlice{}, vc.CachedBufSlice{} },
+    deferred_gdn_ssm_wrap: [2]vc.CachedBufSlice = .{ vc.CachedBufSlice{}, vc.CachedBufSlice{} },
     attn_k_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_v_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_pk_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
@@ -517,6 +518,7 @@ const Qwen38EngineImpl = struct {
         for (&self.gdn_tape) |*t| t.deinit();
         for (&self.gdn_conv_slab_wrap) |*c| c.deinit();
         for (&self.gdn_ssm_slab_wrap) |*c| c.deinit();
+        for (&self.deferred_gdn_ssm_wrap) |*c| c.deinit();
         for (&self.attn_k_wrap) |*c| c.deinit();
         for (&self.attn_v_wrap) |*c| c.deinit();
         for (&self.attn_pk_wrap) |*c| c.deinit();
@@ -779,6 +781,7 @@ fn flushDeferredGdnSsm(eng: *Qwen38EngineImpl, skip_mask: ?*const [2]bool, wait_
         }
     }
     if (!any) return;
+    vc.waitReleaseCb(&eng.pending_commit_cb);
     const dev = eng.dev orelse return;
     const queue = eng.queue orelse return;
     const db = eng.deferred_gdn_bank;
@@ -786,7 +789,7 @@ fn flushDeferredGdnSsm(eng: *Qwen38EngineImpl, skip_mask: ?*const [2]bool, wait_
     var ssm_slabs: [2]vc.BufSlice = .{ .{}, .{} };
     for (0..2) |s| {
         if (!eng.deferred_gdn[s].valid or (skip_mask != null and skip_mask.?[s])) continue;
-        ssm_slabs[s] = eng.gdn_ssm_slab_wrap[s].wrap(dev, eng.deferred_gdn[s].ssm_base_ptr, eng.deferred_gdn[s].ssm_total_nbytes);
+        ssm_slabs[s] = eng.deferred_gdn_ssm_wrap[s].wrap(dev, eng.deferred_gdn[s].ssm_base_ptr, eng.deferred_gdn[s].ssm_total_nbytes);
     }
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return;
@@ -2520,6 +2523,41 @@ pub export fn qwen38_native_prefill_chunk(
     else
         null;
     out.tap_bf16 = if (inp.capture_taps != 0) mtl.dmlx_mtl_buf_contents(eng.pf_tap) else null;
+    return 0;
+}
+
+pub export fn qwen38_native_lm_head_hidden(
+    eng_ptr: ?*Qwen38NativeEngine,
+    hidden_bf16_opt: ?*const anyopaque,
+    out_logits_bf16_opt: ?*?*const anyopaque,
+) callconv(.c) c_int {
+    const eng = fromHandle(eng_ptr) orelse return -1;
+    const hidden_bf16 = hidden_bf16_opt orelse return -1;
+    const out_logits = out_logits_bf16_opt orelse return -1;
+    const queue = eng.queue orelse return -1;
+
+    if (eng.pending_commit_cb) |pcb| {
+        mtl.dmlx_mtl_cmdbuf_wait(pcb);
+        shim.release(&eng.pending_commit_cb);
+    }
+    flushDeferredGdnSsm(eng, null, true);
+    if (!ensurePrefillScratch(eng)) return -1;
+
+    const H: usize = @intCast(eng.H);
+    vc.copyToBuf(eng.pf_h, 0, @as([*]const u8, @ptrCast(hidden_bf16))[0 .. H * 2]);
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
+    defer mtl.dmlx_mtl_release(enc);
+
+    const norm_params = [2]u32{ @intCast(eng.H), vc.f32Bits(eng.rms_norm_eps) };
+    var ec = shim.EncoderCache{};
+    vc.CmdEncoder.init(enc, &ec).runTgB(eng.p_embed_rmsnorm, .{ eng.pf_h, eng.final_norm_f32, eng.pf_normed, norm_params }, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+    encodeQmm(enc, null, eng, eng.pf_normed, 0, &eng.lm_head, eng.pf_logits, 0, 1, true);
+    mtl.dmlx_mtl_enc_end(enc);
+    if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen38_lm_head_hidden") != 0) return -1;
+    out_logits.* = mtl.dmlx_mtl_buf_contents(eng.pf_logits);
     return 0;
 }
 

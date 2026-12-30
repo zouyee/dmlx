@@ -157,6 +157,27 @@ pub const NativeSampleParams = struct {
     rand: std.Random,
 };
 
+/// Lock-free cooperative cancellation probe bound to an in-flight request's
+/// `cancel_requested` atomic during chunked prefill.
+pub const CancelProbe = struct {
+    raw_ptr: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+    pub fn set(self: *CancelProbe, flag: ?*const std.atomic.Value(bool)) void {
+        self.raw_ptr.store(if (flag) |f| @intFromPtr(f) else 0, .release);
+    }
+
+    pub fn isCancelled(self: *const CancelProbe) bool {
+        const addr = self.raw_ptr.load(.acquire);
+        if (addr == 0) return false;
+        const flag: *const std.atomic.Value(bool) = @ptrFromInt(addr);
+        return flag.load(.acquire);
+    }
+
+    pub fn check(self: *const CancelProbe) error{RequestCancelled}!void {
+        if (self.isCancelled()) return error.RequestCancelled;
+    }
+};
+
 pub const NativeDecodeOps = struct {
     reset: *const fn (ctx: *anyopaque) anyerror!void,
     /// Runs prefill or decode for `tokens`. When `out_logits_f32` is non-null,
@@ -176,6 +197,8 @@ pub const NativeDecodeOps = struct {
     /// Optional hook returning prompt tokens served from L1/L2 prefix cache on
     /// the most recent prefill for `slot` (0 on cache miss).
     lastCachedTokens: ?*const fn (ctx: *anyopaque, slot: usize) usize = null,
+    /// Optional hook binding/clearing the active request's cancel atomic during prefill.
+    setCancelFlag: ?*const fn (ctx: *anyopaque, flag: ?*const std.atomic.Value(bool)) void = null,
 };
 
 /// Declarative tool-call framing protocol for response/stream splitters.

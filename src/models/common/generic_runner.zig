@@ -81,6 +81,10 @@ pub const GenericNativeRunner = struct {
         self.spec.disable();
     }
 
+    pub fn setCancelFlag(self: *GenericNativeRunner, flag: ?*const std.atomic.Value(bool)) void {
+        self.engine.prefill_cancel.set(flag);
+    }
+
     pub fn configureKvQuant(self: *GenericNativeRunner, bits: u8, max_seq_len: usize) void {
         if (max_seq_len > 0 and max_seq_len < self.engine.plan.max_kv_cap) {
             self.engine.plan.max_kv_cap = @max(max_seq_len, 64);

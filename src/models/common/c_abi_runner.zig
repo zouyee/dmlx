@@ -250,6 +250,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         prefix_l2: l2_codec.L2PrefixHandle = .{},
         flags: RuntimeFlags,
         pending_prefix: prefix_table.DeferredPrefixSave = .{},
+        prefill_cancel: generation.CancelProbe = .{},
 
         pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*Self {
             const self = try allocator.create(Self);
@@ -928,6 +929,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const prof = self.flags.prefill_profile;
 
             while (offset < tokens.len) {
+                try self.prefill_cancel.check();
                 const stop_at = if (offset < sys_checkpoint) sys_checkpoint else tokens.len;
                 const rem = stop_at - offset;
                 const pkv_cap = Ops.pagedKvSafePrefillCap(self.eng);
@@ -1176,6 +1178,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 exact_first_tok.* = loaded.header.first_token_id;
             }
             return matched;
+        }
+
+        pub fn setCancelFlag(self: *Self, flag: ?*const std.atomic.Value(bool)) void {
+            self.prefill_cancel.set(flag);
         }
 
         pub fn forwardTokens(self: *Self, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {

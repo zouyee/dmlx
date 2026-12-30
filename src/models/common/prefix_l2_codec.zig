@@ -231,3 +231,62 @@ pub const L2SavedRing = struct {
         self.next = (self.next + 1) % self.entries.len;
     }
 };
+
+test "L2PrefixHandle upgrades has_extra and falls back from exact match to strict prefix" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const dir = "/tmp/dmlx_test_l2_upgrade_fallback";
+    const store = try nvme_mod.L2PrefixStore.init(alloc, dir);
+    var handle = L2PrefixHandle{
+        .store = store,
+        .fallback_tag = "qwen38_test",
+        .kv_bits = 8,
+        .model_hash = nvme_mod.hashTokensAndModel("qwen38_test", 8, &.{}),
+    };
+    defer handle.deinit(alloc);
+
+    var prompt: [1088]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(100 + i);
+    const short_toks = prompt[0..1024];
+    const k_short = handle.keyHash(short_toks);
+    const k_exact = handle.keyHash(&prompt);
+    defer handle.store.?.removeEntry(k_short);
+    defer handle.store.?.removeEntry(k_exact);
+
+    // 1. SavedRing upgrade: greedy entry (has_ft=true, has_extra=false) must allow T>0 upgrade (want_extra=true).
+    try std.testing.expectEqual(@as(?u64, k_exact), handle.shouldSave(&prompt, true, false));
+    handle.recordSaved(k_exact, prompt.len, true, false, 16);
+    try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&prompt, true, false));
+    try std.testing.expectEqual(@as(?u64, k_exact), handle.shouldSave(&prompt, true, true));
+    handle.recordSaved(k_exact, prompt.len, true, true, 16);
+    try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&prompt, true, true));
+
+    // 2. Strict-prefix fallback: disk has both 1024-tok prefix and 1088-tok exact entry.
+    // allow_exact=true returns 1088; if caller rejects it (e.g. missing last_hidden), allow_exact=false falls back to 1024.
+    const short_extra = "short_v2";
+    const exact_extra = "exact_v1";
+    try handle.store.?.saveMeta(k_short, .{
+        .n_tokens = short_toks.len,
+        .extra_blob_bytes = short_extra.len,
+        .tokens_hash = k_short,
+        .model_hash = handle.model_hash,
+    }, short_toks, &.{}, short_extra);
+    try handle.store.?.saveMeta(k_exact, .{
+        .n_tokens = prompt.len,
+        .extra_blob_bytes = exact_extra.len,
+        .tokens_hash = k_exact,
+        .model_hash = handle.model_hash,
+    }, &prompt, &.{}, exact_extra);
+
+    var m_exact = (try handle.findAndLoad(alloc, &prompt, true, false, 0)).?;
+    defer m_exact.deinit(alloc);
+    try std.testing.expectEqual(prompt.len, m_exact.meta.tokens.len);
+    try std.testing.expectEqualStrings(exact_extra, m_exact.meta.extra_blob);
+
+    var m_strict = (try handle.findAndLoad(alloc, &prompt, false, false, 0)).?;
+    defer m_strict.deinit(alloc);
+    try std.testing.expectEqual(short_toks.len, m_strict.meta.tokens.len);
+    try std.testing.expectEqualStrings(short_extra, m_strict.meta.extra_blob);
+}

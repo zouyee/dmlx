@@ -70,15 +70,19 @@ def chat_completion(prompt, max_tokens=64, temperature=0.0, top_p=1.0, top_k=40,
     return text, comp_toks, dt
 
 
-def stream_and_maybe_cancel(prompt, cancel_after_chunks=None, max_tokens=64):
+def stream_and_maybe_cancel(prompt, cancel_after_chunks=None, max_tokens=64, temperature=0.0, top_k=64, seed=42):
     body = {
         "model": "qwen4",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
-        "temperature": 0.0,
+        "temperature": temperature,
         "stream": True,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if temperature > 0.0:
+        body["top_p"] = 0.9
+        body["top_k"] = top_k
+        body["seed"] = seed
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"{BASE_URL}/v1/chat/completions",
@@ -86,6 +90,7 @@ def stream_and_maybe_cancel(prompt, cancel_after_chunks=None, max_tokens=64):
         headers={"Content-Type": "application/json"},
     )
     chunks = []
+    saw_done = False
     with urllib.request.urlopen(req, timeout=180) as r:
         for raw_line in r:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -93,6 +98,7 @@ def stream_and_maybe_cancel(prompt, cancel_after_chunks=None, max_tokens=64):
                 continue
             payload = line[6:]
             if payload == "[DONE]":
+                saw_done = True
                 break
             obj = json.loads(payload)
             delta = obj["choices"][0].get("delta", {}).get("content", "")
@@ -100,8 +106,8 @@ def stream_and_maybe_cancel(prompt, cancel_after_chunks=None, max_tokens=64):
                 chunks.append(delta)
             if cancel_after_chunks is not None and len(chunks) >= cancel_after_chunks:
                 r.close()
-                return "".join(chunks), True
-    return "".join(chunks), False
+                return "".join(chunks), True, False
+    return "".join(chunks), False, saw_done
 
 
 def run_concurrent_batch(indices, max_tokens=64, temperature=0.0):
@@ -194,14 +200,35 @@ def main():
             f1 = ex.submit(stream_and_maybe_cancel, PROMPTS[1], 4, max_toks)
             f2 = ex.submit(stream_and_maybe_cancel, PROMPTS[2], None, max_toks)
             f3 = ex.submit(stream_and_maybe_cancel, PROMPTS[3], 4, max_toks)
-            t0_txt, c0 = f0.result()
-            _, c1 = f1.result()
-            t2_txt, c2 = f2.result()
-            _, c3 = f3.result()
+            t0_txt, c0, d0 = f0.result()
+            _, c1, _ = f1.result()
+            t2_txt, c2, d2 = f2.result()
+            _, c3, _ = f3.result()
         assert not c0 and not c2 and c1 and c3, f"Unexpected cancel states: {c0},{c1},{c2},{c3}"
+        assert d0 and d2, f"Survivor stream ended without [DONE]: d0={d0}, d2={d2}"
         assert t0_txt[:40] == baseline_texts[0][:40] and len(t0_txt) >= 100, f"Survivor 0 corrupted: {t0_txt[:80]!r}"
         assert t2_txt[:40] == baseline_texts[2][:40] and len(t2_txt) >= 100, f"Survivor 2 corrupted: {t2_txt[:80]!r}"
         print("Mid-batch cancel: 2 cancelled cleanly, 2 survivors completed with intact outputs!")
+
+        # 4b. Sampled mid-batch cancellation & staggered slot exits (exercises qwen4_sample_lm_head_batch + deferred GDN flush)
+        print("\n=== Phase 4b: Sampled mid-batch cancellation (temp=0.7, top_k=64, staggered exits) ===")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            sf0 = ex.submit(stream_and_maybe_cancel, PROMPTS[0], None, max_toks, 0.7, 64, 201)
+            sf1 = ex.submit(stream_and_maybe_cancel, PROMPTS[1], 3, max_toks, 0.7, 64, 202)
+            sf2 = ex.submit(stream_and_maybe_cancel, PROMPTS[2], None, max_toks, 0.7, 64, 203)
+            sf3 = ex.submit(stream_and_maybe_cancel, PROMPTS[3], 5, max_toks, 0.7, 64, 204)
+            st0_txt, sc0, sd0 = sf0.result()
+            _, sc1, _ = sf1.result()
+            st2_txt, sc2, sd2 = sf2.result()
+            _, sc3, _ = sf3.result()
+        assert not sc0 and not sc2 and sc1 and sc3, f"Unexpected sampled cancel states: {sc0},{sc1},{sc2},{sc3}"
+        assert sd0 and sd2, f"Sampled survivor ended without [DONE]: sd0={sd0}, sd2={sd2}"
+        assert len(st0_txt.strip()) > 0 and len(st2_txt.strip()) > 0, "Sampled survivor output empty"
+        with open(log_path, "r", errors="replace") as lf:
+            srv_log = lf.read()
+        for bad in ("InvalidResource", "Qwen4NativeVerifyFailed", "native decode failed"):
+            assert bad not in srv_log, f"Server log contains {bad!r} after Phase 4b"
+        print("Sampled mid-batch cancel: 2 cancelled cleanly, 2 survivors completed with zero InvalidResource!")
 
         # 5. Concurrent B=4 sharing a ~600-token system prefix (exercises P0-1 pinSharedPrefix)
         print("\n=== Phase 5: Concurrent B=4 shared long prefix (pinSharedPrefix) ===")
@@ -227,6 +254,38 @@ def main():
         for idx, (txt, toks, _) in enumerate(sp_results):
             assert len(txt.strip()) > 0 and toks > 0, f"Empty shared-prefix response {idx}"
         print(f"B=4 shared-prefix: total_toks={sp_toks}, wall={sp_wall:.2f}s, agg={sp_toks / sp_wall:.1f} tok/s")
+
+        # 6. Long-context (>4096) PagedKvStore slot 0 + concurrent dense slots 1/2 isolation
+        print("\n=== Phase 6: Long-context (>4096) PagedKvStore slot 0 + concurrent dense slots isolation ===")
+        def build_secret_prompt(tag, secret, n_lines):
+            body = "".join(
+                f"[{tag}] telemetry line {i:04d} status=nominal chk={(i * 2654435761) & 0xFFFF:04x}\n"
+                for i in range(n_lines)
+            )
+            return (
+                f"Read the archive below and reply with ONLY the exact SECRET_CODE value.\n"
+                f"SECRET_CODE={secret}\n{body}\nOutput ONLY the SECRET_CODE value:"
+            )
+
+        p_long = build_secret_prompt("SLOT0", "SLOT0-ALPHA-9142", 260)   # >4500 tokens -> engages PagedKvStore on slot 0
+        p_s1 = build_secret_prompt("SLOT1", "SLOT1-BRAVO-6385", 50)      # ~900 tokens -> dense slab on slot 1
+        p_s2 = build_secret_prompt("SLOT2", "SLOT2-GAMMA-2719", 50)      # ~900 tokens -> dense slab on slot 2
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            f_long = ex.submit(chat_completion, p_long, 32, 0.0, 1.0, 40, 301)
+            time.sleep(0.8)  # let slot 0 claim PagedKvStore before admitting concurrent dense slots
+            f_s1 = ex.submit(chat_completion, p_s1, 32, 0.0, 1.0, 40, 302)
+            f_s2 = ex.submit(chat_completion, p_s2, 32, 0.0, 1.0, 40, 303)
+            txt0, _, dt0 = f_long.result()
+            txt1, _, dt1 = f_s1.result()
+            txt2, _, dt2 = f_s2.result()
+        assert "SLOT0-ALPHA-9142" in txt0 and "SLOT1-BRAVO-6385" not in txt0 and "SLOT2-GAMMA-2719" not in txt0, f"Slot 0 corrupted: {txt0!r}"
+        assert "SLOT1-BRAVO-6385" in txt1 and "SLOT0-ALPHA-9142" not in txt1 and "SLOT2-GAMMA-2719" not in txt1, f"Slot 1 corrupted: {txt1!r}"
+        assert "SLOT2-GAMMA-2719" in txt2 and "SLOT0-ALPHA-9142" not in txt2 and "SLOT1-BRAVO-6385" not in txt2, f"Slot 2 corrupted: {txt2!r}"
+        with open(log_path, "r", errors="replace") as lf:
+            srv_log_final = lf.read()
+        for bad in ("InvalidResource", "Qwen4NativeVerifyFailed", "native decode failed", "Native batch decode failed"):
+            assert bad not in srv_log_final, f"Server log contains {bad!r} after Phase 6"
+        print(f"Long/short isolation PASS: slot0={dt0:.2f}s, slot1={dt1:.2f}s, slot2={dt2:.2f}s, zero cross-slot leak!")
 
         print("\n=== SUMMARY ===")
         for label, toks, wall, tps, sp, ex_str in summary:

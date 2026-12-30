@@ -489,6 +489,7 @@ pub const Inkling2NativeRunner = struct {
     flags: RuntimeFlags = .{},
     has_vision_tower: bool = false,
     pending_prefix: prefix_table.DeferredPrefixSave = .{},
+    prefill_cancel: generation.CancelProbe = .{},
 
     const RuntimeFlags = struct {
         spec_profile: bool = false,
@@ -1051,6 +1052,10 @@ pub const Inkling2NativeRunner = struct {
         return self.forwardTokensWithVision(tokens, 0, &.{}, out_logits_f32);
     }
 
+    pub fn setCancelFlag(self: *Inkling2NativeRunner, flag: ?*const std.atomic.Value(bool)) void {
+        self.prefill_cancel.set(flag);
+    }
+
     fn savePrefixSnapshotInner(self: *Inkling2NativeRunner, tokens: []const u32, first_token_id: ?u32, last_logits_bf16: ?[]const u16) !void {
         if (self.prefix_slots.isDisabled()) return;
         if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
@@ -1414,6 +1419,7 @@ pub const Inkling2NativeRunner = struct {
         const prefill_chunk = self.effectivePrefillChunk();
         if (rem_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < tokens.len) {
+            try self.prefill_cancel.check();
             const stop_at = if (sys_checkpoint > 0 and pos_off < sys_checkpoint) sys_checkpoint else tokens.len;
             const chunk_len = @min(prefill_chunk, stop_at - pos_off);
             const chunk = tokens[pos_off .. pos_off + chunk_len];
@@ -1755,6 +1761,7 @@ pub const Inkling2NativeRunner = struct {
         const prefill_chunk = self.effectivePrefillChunk();
         if (tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < tokens.len) {
+            try self.prefill_cancel.check();
             const chunk_len = @min(prefill_chunk, tokens.len - pos_off);
             const is_last = (pos_off + chunk_len == tokens.len);
             if (try self.runPrefillChunkOnSlot(slot, &es.visits, tokens[pos_off .. pos_off + chunk_len], pos_off, tokens.len, is_last, null, 0, 0)) |lp| {

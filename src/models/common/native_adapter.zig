@@ -52,6 +52,7 @@ pub fn NativeModelAdapter(
     const has_configure_prefix_cache = @hasDecl(Runner, "configurePrefixCache");
     const has_reclaim_idle = @hasDecl(Runner, "reclaimIdleMemory");
     const has_last_cached_tokens = @hasDecl(Runner, "lastCachedPromptTokens");
+    const has_set_cancel_flag = @hasDecl(Runner, "setCancelFlag");
     const has_extra_deinit = switch (@typeInfo(ExtraState)) {
         .@"struct", .@"union", .@"enum" => @hasDecl(ExtraState, "deinit"),
         else => false,
@@ -186,6 +187,11 @@ pub fn NativeModelAdapter(
             return self.runner.lastCachedPromptTokens(slot);
         }
 
+        fn setCancelFlag(ptr: *anyopaque, flag: ?*const std.atomic.Value(bool)) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.runner.setCancelFlag(flag);
+        }
+
         fn configureSpeculativeFn(ptr: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool {
             _ = max_seq_len;
             _ = io;
@@ -258,6 +264,7 @@ pub fn NativeModelAdapter(
             .stepSpeculativeSampled = if (has_step_spec_sampled) &stepSpeculativeSampled else null,
             .batch = if (has_prefill_slot and has_step_batch and has_release_slot) &batch_ops else null,
             .lastCachedTokens = if (has_last_cached_tokens) &lastCachedTokens else null,
+            .setCancelFlag = if (has_set_cancel_flag) &setCancelFlag else null,
         };
 
         pub const lifecycle_ops = generation.LifecycleOps{

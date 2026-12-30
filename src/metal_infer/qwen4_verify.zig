@@ -628,6 +628,7 @@ const Qwen4EngineImpl = struct {
 
     cache_conv_slab_slot: [Q4_MAX_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_SLOTS,
     cache_ssm_slab_slot: [Q4_MAX_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_SLOTS,
+    cache_deferred_ssm_slot: [Q4_MAX_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** Q4_MAX_SLOTS,
     cache_full_k_slot: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
     cache_full_v_slot: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
     cache_full_pk_slot: [Q4_MAX_SLOTS][Q4_MAX_FULL]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** Q4_MAX_FULL} ** Q4_MAX_SLOTS,
@@ -958,7 +959,7 @@ fn flushDeferredGdnSsmMask(
             const last = e.deferred_gdn[b].ssm_ptrs[ng - 1] orelse continue;
             if (@intFromPtr(last) < @intFromPtr(base)) continue;
             const total = (@intFromPtr(last) - @intFromPtr(base)) + e.deferred_gdn[b].ssm_nbytes[ng - 1];
-            ssm_slabs[b] = e.cache_ssm_slab_slot[b].wrap(dev, base, total);
+            ssm_slabs[b] = e.cache_deferred_ssm_slot[b].wrap(dev, base, total);
         }
     }
     var dispatches: [64]shim.Dispatch = undefined;
@@ -1461,6 +1462,14 @@ fn replaceQ4ResBuf(e: *Qwen4EngineImpl, slot: *?*anyopaque, new_buf: *anyopaque)
         mtl.dmlx_mtl_residency_commit(rset);
     }
     if (old) |ob| mtl.dmlx_mtl_release(ob);
+}
+
+fn ensureQ4ResLazyBuf(e: *Qwen4EngineImpl, slot: *?*anyopaque, nbytes: usize, private: bool) ?*anyopaque {
+    if (slot.*) |b| return b;
+    const dev = e.dev orelse return null;
+    const b = shim.allocBuf(dev, nbytes, private) orelse return null;
+    replaceQ4ResBuf(e, slot, b);
+    return b;
 }
 
 /// Target coarse Super-Box count for 2-level QSA selection: holds 25% coarse
@@ -2745,6 +2754,16 @@ fn submitQ4PleJobs(
     return true;
 }
 
+inline fn usePagedKvForSlot(
+    single_mode: bool,
+    engaged: bool,
+    pkv_present: bool,
+    nf: usize,
+    k_slab_ptr: ?*const anyopaque,
+) bool {
+    return single_mode and engaged and pkv_present and nf > 0 and k_slab_ptr == null;
+}
+
 fn verifyTreeBatchImpl(
     e: *Qwen4EngineImpl,
     inputs: [*]const Qwen4VerifyInputs,
@@ -2809,7 +2828,7 @@ fn verifyTreeBatchImpl(
         is_chain[b] = chain;
     }
 
-    const use_paged_kv = single_mode and e.paged_kv_engaged and (e.paged_kv != null);
+    const use_paged_kv = usePagedKvForSlot(single_mode, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
     defer if (use_paged_kv) {
         e.paged_kv.?.finishAsyncPrefetch() catch |err| {
             std.log.warn("[qwen4_native] Mode B async prefetch drain failed: {}", .{err});
@@ -2828,18 +2847,6 @@ fn verifyTreeBatchImpl(
         e.last_gpu_committed = 0;
     }
 
-    var sw: Q4SlotWrapBufs = .{};
-    var full_is_paged = [_]bool{use_paged_kv} ** Q4_MAX_FULL;
-    var used_qsa_btopk = [_]i32{0} ** Q4_MAX_FULL;
-    if (!wrapQ4SlotStates(e, dev, inputs, bs, ng, nf, use_paged_kv, &sw)) return -1;
-    const ple_conv = &sw.ple_conv;
-    const gdn_conv = &sw.gdn_conv;
-    const gdn_ssm = &sw.gdn_ssm;
-    const full_k = &sw.full_k;
-    const full_v = &sw.full_v;
-    const full_pk = &sw.full_pk;
-    const full_pv = &sw.full_pv;
-
     var matched_def = [_]?usize{null} ** Q4_MAX_SLOTS;
     var def_consumed = [_]bool{false} ** Q4_MAX_SLOTS;
     var any_matched = false;
@@ -2856,9 +2863,23 @@ fn verifyTreeBatchImpl(
             }
         }
     }
+    // Flush unmatched deferred GDN writes BEFORE wrapping current batch slots so
+    // an evicted slot's buffer wrap cannot alias or release active batch buffers.
     flushDeferredGdnSsm(e, &def_consumed, false);
     const def_bank = e.deferred_gdn_bank;
     const cur_bank: usize = if (any_matched) (1 - def_bank) else e.gdn_replay_bank;
+
+    var sw: Q4SlotWrapBufs = .{};
+    var full_is_paged = [_]bool{use_paged_kv} ** Q4_MAX_FULL;
+    var used_qsa_btopk = [_]i32{0} ** Q4_MAX_FULL;
+    if (!wrapQ4SlotStates(e, dev, inputs, bs, ng, nf, use_paged_kv, &sw)) return -1;
+    const ple_conv = &sw.ple_conv;
+    const gdn_conv = &sw.gdn_conv;
+    const gdn_ssm = &sw.gdn_ssm;
+    const full_k = &sw.full_k;
+    const full_v = &sw.full_v;
+    const full_pk = &sw.full_pk;
+    const full_pv = &sw.full_pv;
 
     if (single_mode) q4_dbg_cnt += 1;
     const do_prof = single_mode and q4ProfEnabled() and q4_dbg_cnt == 5;
@@ -3353,7 +3374,7 @@ fn sampleLmHeadImpl(
     if (use_fused_lm_sample) {
         ce.reset();
     } else {
-        const logits_buf = vc.ensureLazyBuf(e.dev.?, &e.b_logits, Q4_MAX_L * @as(usize, V) * 2, true, e.residency_set) orelse return -1;
+        const logits_buf = ensureQ4ResLazyBuf(e, &e.b_logits, Q4_MAX_L * @as(usize, V) * 2, true) orelse return -1;
         const use_m16 = (S > 8 and e.p_lm_logits_m16 != null);
         const m_tiles: u32 = if (use_m16) ((S + 15) >> 4) else ((S + 7) >> 3);
         const n_tiles: u32 = if (use_m16) ((V + 31) / 32) else nb;
@@ -3546,7 +3567,13 @@ fn commitTreeBatchImpl(
     const dev = e.dev.?;
     const ng: usize = @intCast(e.num_gdn);
     const nf: usize = @intCast(e.num_full);
-    const paged_commit = use_single_cache and e.paged_kv_engaged and (e.paged_kv != null) and do_slot[0];
+    const paged_commit = do_slot[0] and usePagedKvForSlot(
+        use_single_cache,
+        e.paged_kv_engaged,
+        e.paged_kv != null,
+        nf,
+        if (nf > 0 and slots[0].full_states != null) slots[0].full_states.?[0].k_slab_ptr else @as(?*const anyopaque, @ptrFromInt(1)),
+    );
 
     for (0..bs) |b| {
         if (!do_slot[b]) continue;
@@ -3838,7 +3865,7 @@ fn prefillBatchImpl(
     const ng: usize = @intCast(e.num_gdn);
     const nf: usize = @intCast(e.num_full);
 
-    const use_paged_kv = single_mode and e.paged_kv_engaged and (e.paged_kv != null);
+    const use_paged_kv = usePagedKvForSlot(single_mode, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
     defer if (use_paged_kv) {
         e.paged_kv.?.finishAsyncPrefetch() catch |err| {
             std.log.warn("[qwen4_native] Mode B async prefetch drain failed: {}", .{err});
@@ -4839,4 +4866,105 @@ test "Qwen4 GPU RoPE and QSA kernels match f64 host reference at 1M token positi
         const got = qsa_out_p[4 * 128 + d];
         try std.testing.expectApproxEqAbs(exp, got, 2e-2);
     }
+}
+
+test "Qwen4 flushDeferredGdnSsm keeps active batch cache_ssm_slab_slot live across slot shifts" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = compileQ4VerifyLib(dev, "q4_def_ssm_uaf_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+    const p_commit = shim.makePso(dev, lib, "q4_gdn_commit_ssm_bg", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_commit);
+
+    const ssm_bytes: usize = 32 * 128 * 128 * @sizeOf(f32);
+    const slab_a = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(16384), ssm_bytes);
+    defer std.heap.page_allocator.free(slab_a);
+    const slab_b = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(16384), ssm_bytes);
+    defer std.heap.page_allocator.free(slab_b);
+    @memset(slab_a, 0);
+    @memset(slab_b, 0);
+
+    var e: Qwen4EngineImpl = .{};
+    e.dev = dev;
+    e.queue = queue;
+    e.num_gdn = 1;
+    e.p_gdn_commit_ssm_bg = p_commit;
+    e.gdn_replay[0].k[0] = shim.allocBuf(dev, Q4_MAX_L * 2048 * 4, false) orelse return error.OutOfMemory;
+    e.gdn_replay[0].v[0] = shim.allocBuf(dev, Q4_MAX_L * 4096 * 4, false) orelse return error.OutOfMemory;
+    e.gdn_replay[0].bg[0] = shim.allocBuf(dev, Q4_MAX_L * 32 * 8, false) orelse return error.OutOfMemory;
+    e.b_deferred_acc_path = shim.allocBuf(dev, Q4_MAX_SLOTS * Q4_MAX_L * @sizeOf(i32), false) orelse return error.OutOfMemory;
+    defer {
+        e.cache_ssm_slab_slot[0].deinit();
+        e.cache_deferred_ssm_slot[0].deinit();
+        e.gdn_replay[0].deinit();
+        shim.release(&e.b_deferred_acc_path);
+        vc.waitReleaseCb(&e.pending_commit_cb);
+    }
+
+    @memset(vc.bufBytes(e.gdn_replay[0].k[0])[0 .. Q4_MAX_L * 2048 * 4], 0);
+    @memset(vc.bufBytes(e.gdn_replay[0].v[0])[0 .. Q4_MAX_L * 4096 * 4], 0);
+    @memset(vc.bufBytes(e.gdn_replay[0].bg[0])[0 .. Q4_MAX_L * 32 * 8], 0);
+    vc.bufPtr(i32, e.b_deferred_acc_path)[0] = 0;
+
+    // Active batch slot 0 wraps slab_b (slot 1 shifted to batch index 0), while
+    // deferred_gdn[0] still points to slab_a from the prior batch.
+    const active_slice = e.cache_ssm_slab_slot[0].wrap(dev, slab_b.ptr, ssm_bytes);
+    try std.testing.expect(active_slice.buf != null);
+
+    e.deferred_gdn_bank = 0;
+    e.deferred_gdn[0] = .{
+        .valid = true,
+        .acc_len = 1,
+        .row_off = 0,
+        .flushed_mask = 0,
+    };
+    e.deferred_gdn[0].ssm_ptrs[0] = slab_a.ptr;
+    e.deferred_gdn[0].ssm_nbytes[0] = ssm_bytes;
+
+    const skip_none = [_]bool{false} ** Q4_MAX_SLOTS;
+    flushDeferredGdnSsm(&e, &skip_none, true);
+
+    // Flushing slab_a must leave cache_ssm_slab_slot[0] (slab_b) untouched and usable
+    // in an unretained command buffer without InvalidResource.
+    try std.testing.expectEqual(active_slice.buf, e.cache_ssm_slab_slot[0].slice.buf);
+    try std.testing.expectEqual(@as(?*const anyopaque, slab_b.ptr), e.cache_ssm_slab_slot[0].ptr);
+    try std.testing.expect(!e.deferred_gdn[0].valid);
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var d = shim.Dispatch{
+        .pso = p_commit,
+        .grid = .{ 1, 32, 32 },
+        .tg = .{ 32, 4, 1 },
+    };
+    d.setBuf(0, e.gdn_replay[0].k[0], 0);
+    d.setBuf(1, e.gdn_replay[0].v[0], 0);
+    d.setBuf(2, e.gdn_replay[0].bg[0], 0);
+    d.setBuf(3, active_slice.buf, active_slice.offset);
+    d.setBuf(4, e.b_deferred_acc_path, 0);
+    const acc_one: u32 = 1;
+    d.setBytes(5, &acc_one);
+    shim.dispatch(enc, &d);
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_def_ssm_uaf_unretained"));
+}
+
+test "Qwen4 usePagedKvForSlot restricts PagedKvStore strictly to paged slot 0" {
+    var dummy_slab: u8 = 0;
+    const dense_ptr: ?*const anyopaque = @ptrCast(&dummy_slab);
+    // Slot 0 with freed dense slabs (k_slab_ptr == null) in single_mode uses PagedKvStore.
+    try std.testing.expect(usePagedKvForSlot(true, true, true, 10, null));
+    // Non-zero slots retain dense slabs (k_slab_ptr != null) and must NEVER touch slot 0 PagedKvStore.
+    try std.testing.expect(!usePagedKvForSlot(true, true, true, 10, dense_ptr));
+    // Multi-slot batches (single_mode == false) must never enter single-slot PagedKvStore path.
+    try std.testing.expect(!usePagedKvForSlot(false, true, true, 10, null));
+    // Disabled / unengaged / zero-full-layer cases stay off.
+    try std.testing.expect(!usePagedKvForSlot(true, false, true, 10, null));
+    try std.testing.expect(!usePagedKvForSlot(true, true, false, 10, null));
+    try std.testing.expect(!usePagedKvForSlot(true, true, true, 0, null));
 }

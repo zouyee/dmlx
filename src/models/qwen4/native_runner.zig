@@ -146,6 +146,7 @@ pub const Qwen4NativeRunner = struct {
     last_cached_tokens: [16]usize = .{0} ** 16,
     extra_slots: [15]?ExtraSlot = .{null} ** 15,
     flags: RuntimeFlags = .{},
+    prefill_cancel: generation.CancelProbe = .{},
 
     const RuntimeFlags = struct {
         allow_reject_sample: bool = true,
@@ -358,6 +359,10 @@ pub const Qwen4NativeRunner = struct {
 
     pub fn lastCachedPromptTokens(self: *const Qwen4NativeRunner, slot: usize) usize {
         return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
+    }
+
+    pub fn setCancelFlag(self: *Qwen4NativeRunner, flag: ?*const std.atomic.Value(bool)) void {
+        self.prefill_cancel.set(flag);
     }
 
     pub fn disableSpeculative(self: *Qwen4NativeRunner) void {
@@ -893,6 +898,11 @@ pub const Qwen4NativeRunner = struct {
         const prefill_chunk = runtime_config.prefillChunkSizeForMoe(256).chunk_tokens;
         if (run_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < run_tokens.len) {
+            if (self.prefill_cancel.isCancelled()) {
+                self.pending_reset = true;
+                self.pending_prefix_save = false;
+                return error.RequestCancelled;
+            }
             const use_qsa_chunk = (n_full > 0 and self.qsa_n_complete[0] > btopk);
             const pkv_max = paged_kv_mod.storeSafePrefillCap(
                 qwen4_nv.qwen4_native_paged_kv_ptr(self.eng),
@@ -1353,6 +1363,7 @@ pub const Qwen4NativeRunner = struct {
         var pos_off: usize = 0;
         var last_gpu_argmax: i32 = -1;
         while (pos_off < run_tokens.len) {
+            try self.prefill_cancel.check();
             const max_chunk: usize = @min(moe_chunk, MAX_CHUNK_DENSE);
             const chunk_len = @min(max_chunk, run_tokens.len - pos_off);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
@@ -1645,9 +1656,16 @@ pub const Qwen4NativeRunner = struct {
             out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
             return;
         }
-        // When slot 0 is running on single-copy PagedKvStore, step it on its dedicated
-        // paged path and batch the remaining non-paged slots cleanly.
-        if (B > 1 and qwen4_nv.qwen4_native_paged_kv_active(self.eng)) {
+        // When slot 0 is running on (or about to cross into) single-copy PagedKvStore,
+        // step it on its dedicated paged path and batch the remaining non-paged slots cleanly.
+        const slot0_will_engage_paged = slot0WillEngagePagedKv(
+            qwen4_nv.qwen4_native_paged_kv_enabled(self.eng),
+            self.states.full.len > 0,
+            if (self.states.full.len > 0) self.states.full[0].offset else 0,
+            8,
+            paged_kv_mod.pagedThresholdTokens(),
+        );
+        if (B > 1 and (qwen4_nv.qwen4_native_paged_kv_active(self.eng) or slot0_will_engage_paged)) {
             var slot0_idx: ?usize = null;
             for (active_slots, 0..) |sl, idx| {
                 if (sl == 0) {
@@ -2042,3 +2060,22 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 };
+
+fn slot0WillEngagePagedKv(
+    paged_enabled: bool,
+    has_full: bool,
+    slot0_offset: i32,
+    add_tokens: u32,
+    threshold: u32,
+) bool {
+    if (!paged_enabled or !has_full) return false;
+    return @as(u32, @intCast(@max(slot0_offset, 0))) + add_tokens > threshold;
+}
+
+test "Qwen4 slot0WillEngagePagedKv detects B>1 threshold crossing" {
+    try std.testing.expect(!slot0WillEngagePagedKv(true, true, 4088, 8, 4096));
+    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4089, 8, 4096));
+    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4095, 8, 4096));
+    try std.testing.expect(!slot0WillEngagePagedKv(false, true, 4095, 8, 4096));
+    try std.testing.expect(!slot0WillEngagePagedKv(true, false, 4095, 8, 4096));
+}

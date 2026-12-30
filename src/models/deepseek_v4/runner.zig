@@ -60,6 +60,7 @@ pub const Dsv4NativeRunner = struct {
     // Path strings owned by the runner for StreamingMoeExecutor
     layer_paths: [][]u8 = &.{},
     pos: usize = 0,
+    prefill_cancel: generation.CancelProbe = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -380,6 +381,10 @@ pub const Dsv4NativeRunner = struct {
         return true;
     }
 
+    pub fn setCancelFlag(self: *Dsv4NativeRunner, flag: ?*const std.atomic.Value(bool)) void {
+        self.prefill_cancel.set(flag);
+    }
+
     /// Standard `NativeDecodeOps.forward`: runs chunked prefill or single-token
     /// decode under atomic KV transactions and returns greedy argmax token ID.
     pub fn forwardTokens(self: *Dsv4NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
@@ -389,6 +394,7 @@ pub const Dsv4NativeRunner = struct {
 
         var offset: usize = 0;
         while (offset < tokens.len) {
+            try self.prefill_cancel.check();
             const chunk = @min(MAX_CHUNK, tokens.len - offset);
             const slice = tokens[offset .. offset + chunk];
             const need_logits = (offset + chunk == tokens.len);

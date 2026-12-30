@@ -336,6 +336,7 @@ const Gemma4Traits = struct {
         var next_group_id: i32 = 0;
         var offset: usize = 0;
         while (offset < tokens.len) {
+            try runner.prefill_cancel.check();
             var chunk_len = @min(prefill_chunk, tokens.len - offset);
             // Keep contiguous image_token_id runs intact inside one chunk for bidirectional sliding attention.
             if (offset + chunk_len < tokens.len and tokens[offset + chunk_len] == image_token_id and tokens[offset + chunk_len - 1] == image_token_id) {

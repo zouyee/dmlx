@@ -28,6 +28,7 @@ const gguf = @import("../../native_loader/gguf.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
 const residency_mod = @import("expert_residency.zig");
 const parallel_load = @import("parallel_load.zig");
+const generation = @import("../../generation.zig");
 
 pub const MetalRuntime = rt_mod.MetalRuntime;
 pub const DmlxBuf = rt_mod.Buf;
@@ -393,6 +394,7 @@ pub const DmlxGraphEngine = struct {
     kv_len: usize = 0,
     kv_cap: usize = 0,
     kv_bits: u8 = 16,
+    prefill_cancel: generation.CancelProbe = .{},
 
     pub fn initFromStore(
         allocator: std.mem.Allocator,
@@ -868,13 +870,16 @@ pub const DmlxGraphEngine = struct {
         out_last_logits_f32: ?[]f32,
     ) !u32 {
         if (tokens.len == 0) return error.EmptyTokenSlice;
-        const max_chunk = self.plan.max_sliding_chunk;
+        try self.prefill_cancel.check();
+        const cancel_chunk: usize = if (out_argmax_all == null) 512 else tokens.len;
+        const max_chunk = @min(self.plan.max_sliding_chunk, cancel_chunk);
         if (tokens.len <= max_chunk) {
             return self.forwardStepSingleChunk(tokens, out_argmax_all, out_last_logits_f32);
         }
         var off: usize = 0;
         var last_tok: u32 = 0;
         while (off < tokens.len) {
+            try self.prefill_cancel.check();
             const len = @min(max_chunk, tokens.len - off);
             const is_last = (off + len == tokens.len);
             const arg_slice: ?[]i32 = if (out_argmax_all) |dst| dst[off .. off + len] else null;

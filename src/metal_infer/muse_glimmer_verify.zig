@@ -483,6 +483,41 @@ fn ensureMuseLogits(eng: *MuseEngineImpl) ?*anyopaque {
     return vc.ensureLazyBuf(eng.dev.?, &eng.b_logits, @as(usize, MUSE_MAX_LOGITS_TOKENS) * @as(usize, @intCast(eng.vocab_size)) * @sizeOf(f32), false, eng.residency_set);
 }
 
+fn needsMuseMlpFallback(eng: *const MuseEngineImpl, n_tokens: i32, use_f16_prefill: i32) bool {
+    if (n_tokens == 1) {
+        for (eng.layers) |*lb| {
+            const q4_ok = lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 and
+                lb.mlp_gate_proj.group_size == lb.mlp_up_proj.group_size;
+            const bf16_ok = lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_BF16 and lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_BF16;
+            if (!q4_ok and !bf16_ok) return true;
+        }
+        return false;
+    }
+    if (use_f16_prefill == 0 or eng.prefill_gemm == null or (eng.hidden_size & 63) != 0) return true;
+    for (eng.layers) |*lb| {
+        if (lb.mlp_gate_proj.weight_kind != MUSE_WEIGHT_Q4 or lb.mlp_up_proj.weight_kind != MUSE_WEIGHT_Q4 or
+            lb.mlp_gate_proj.group_size != 64 or lb.mlp_up_proj.group_size != 64)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn ensureMuseFallbackMlpBufs(eng: *MuseEngineImpl) bool {
+    const dev = eng.dev orelse return false;
+    const fallback_bytes = @as(usize, @intCast(MUSE_MAX_PREFILL_TOKENS)) * @as(usize, @intCast(eng.intermediate_size)) * @sizeOf(f32);
+    if (vc.ensureLazyBuf(dev, &eng.b_mlp_gate, fallback_bytes, true, eng.residency_set) == null) return false;
+    if (vc.ensureLazyBuf(dev, &eng.b_mlp_up, fallback_bytes, true, eng.residency_set) == null) return false;
+    if (eng.b_mlp_act_f32 == null or mtl.dmlx_mtl_buf_length(eng.b_mlp_act_f32) < fallback_bytes) {
+        drainPendingCommit(eng);
+        vc.drainQueue(eng.queue);
+        const grown = shim.allocBuf(dev, fallback_bytes, true) orelse return false;
+        vc.replaceResidencyBuf(eng.residency_set, &eng.b_mlp_act_f32, grown);
+    }
+    return true;
+}
+
 fn drainQueue(eng: *MuseEngineImpl) void {
     drainPendingCommit(eng);
     vc.drainQueue(eng.queue);
@@ -1378,6 +1413,12 @@ fn runForwardImpl(
         if (fd_rc != 0) return fd_rc;
     }
 
+    // Pre-allocate fallback MLP buffers BEFORE creating an unretained CB so
+    // `b_mlp_act_f32` replacement never frees an already-encoded buffer mid-CB.
+    if (needsMuseMlpFallback(eng, n_tokens, plan.use_f16_act) and !ensureMuseFallbackMlpBufs(eng)) {
+        return -1;
+    }
+
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -1;
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
         mtl.dmlx_mtl_release(cb);
@@ -1570,14 +1611,14 @@ fn runForwardImpl(
         {
             ec.reset();
         } else {
-            const dev = eng.dev.?;
             const fallback_bytes = @as(usize, @intCast(MUSE_MAX_PREFILL_TOKENS)) * @as(usize, @intCast(I)) * @sizeOf(f32);
-            const mg = vc.ensureLazyBuf(dev, &eng.b_mlp_gate, fallback_bytes, true, eng.residency_set) orelse return -1;
-            const mu = vc.ensureLazyBuf(dev, &eng.b_mlp_up, fallback_bytes, true, eng.residency_set) orelse return -1;
-            if (eng.b_mlp_act_f32 == null or mtl.dmlx_mtl_buf_length(eng.b_mlp_act_f32) < fallback_bytes) {
-                const grown = shim.allocBuf(dev, fallback_bytes, true) orelse return -1;
-                vc.replaceResidencyBuf(eng.residency_set, &eng.b_mlp_act_f32, grown);
+            if (eng.b_mlp_gate == null or eng.b_mlp_up == null or eng.b_mlp_act_f32 == null or
+                mtl.dmlx_mtl_buf_length(eng.b_mlp_act_f32) < fallback_bytes)
+            {
+                if (!ensureMuseFallbackMlpBufs(eng)) return -1;
             }
+            const mg = eng.b_mlp_gate.?;
+            const mu = eng.b_mlp_up.?;
             const ma = eng.b_mlp_act_f32.?;
             encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_gate_proj, mg, n_tokens, use_f16_prefill);
             encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_up_proj, mu, n_tokens, use_f16_prefill);
@@ -2436,6 +2477,7 @@ pub export fn muse_glimmer_native_commit_tree_slot(
     }
     if (!needs_compact) return 0;
 
+    drainPendingCommit(eng);
     const queue = eng.queue orelse return -1;
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
@@ -2490,7 +2532,6 @@ pub export fn muse_glimmer_native_commit_tree_slot(
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
     mtl.dmlx_mtl_cmdbuf_commit(cb);
-    shim.release(&eng.pending_commit_cb);
     eng.pending_commit_cb = cb;
     return 0;
 }
