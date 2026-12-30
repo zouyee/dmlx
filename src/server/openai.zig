@@ -617,7 +617,7 @@ fn tokenizeMessages(
     }
     var tool_id_names = std.StringHashMapUnmanaged([]const u8).empty;
     defer tool_id_names.deinit(allocator);
-    if (family == .inkling or family == .gemma4) {
+    if (family == .inkling or family == .gemma4 or family == .muse_glimmer) {
         for (req_messages) |m| {
             const tc = m.tool_calls orelse continue;
             if (tc != .array) continue;
@@ -649,7 +649,7 @@ fn tokenizeMessages(
         }
         var name: []const u8 = "";
         var call_blocks: []const u8 = "";
-        if (family == .inkling or family == .gemma4) {
+        if (family == .inkling or family == .gemma4 or family == .muse_glimmer) {
             if (std.mem.eql(u8, role, "tool")) {
                 name = req_messages[i].name orelse
                     (if (req_messages[i].tool_call_id) |tid| tool_id_names.get(tid) else null) orelse "";
@@ -657,7 +657,8 @@ fn tokenizeMessages(
                 if (req_messages[i].tool_calls) |tc| {
                     var buf = std.ArrayList(u8).empty;
                     errdefer buf.deinit(allocator);
-                    if (tc == .array) for (tc.array.items) |call| {
+                    const next_is_assistant = (i + 1 < req_messages.len and std.mem.eql(u8, req_messages[i + 1].role, "assistant"));
+                    if (tc == .array) for (tc.array.items, 0..) |call, ci| {
                         const fn_v = if (call == .object) call.object.get("function") orelse continue else continue;
                         if (fn_v != .object) continue;
                         const name_v = fn_v.object.get("name") orelse continue;
@@ -665,6 +666,9 @@ fn tokenizeMessages(
                         const args_val = try parseToolCallArgs(allocator, fn_v.object, &parsed_args, false);
                         if (family == .gemma4) {
                             try tool_calling_mod.appendGemma4NativeCall(&buf, allocator, name_v.string, args_val);
+                        } else if (family == .muse_glimmer) {
+                            const is_last = (ci + 1 == tc.array.items.len) and !next_is_assistant;
+                            try tool_calling_mod.appendAtemNativeCall(&buf, allocator, name_v.string, args_val, is_last);
                         } else {
                             try tool_calling_mod.appendInklingNativeCall(&buf, allocator, name_v.string, args_val);
                         }
@@ -700,7 +704,9 @@ fn tokenizeMessages(
                             const name_v = fn_v.object.get("name") orelse continue;
                             if (name_v != .string) continue;
                             const args_val = try parseToolCallArgs(allocator, fn_v.object, &parsed_args, true);
-                            try buf.appendSlice(allocator, "\n");
+                            if (state.chat_template.template_type != .qwen4) {
+                                try buf.appendSlice(allocator, "\n");
+                            }
                             try tool_calling_mod.appendQwenNativeCall(&buf, allocator, name_v.string, args_val);
                         }
                         const owned_content = try buf.toOwnedSlice(allocator);
@@ -965,9 +971,13 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
 pub fn buildToolSystem(allocator: std.mem.Allocator, state: *const ServerState, req: ChatCompletionRequest) !?[]u8 {
     // The served model decides the tool format; a request alias may not name it.
     const served = toolFamily(state, state.model_name);
-    return buildToolSystemFor(allocator, req, if (served != .unknown) served else toolFamily(state, req.model));
+    const family = if (served != .unknown) served else toolFamily(state, req.model);
+    return buildToolSystemWithFormat(allocator, req, family, state.chat_template.template_type == .qwen4);
 }
 fn buildToolSystemFor(allocator: std.mem.Allocator, req: ChatCompletionRequest, family: tool_calling_mod.ModelFamily) !?[]u8 {
+    return buildToolSystemWithFormat(allocator, req, family, false);
+}
+fn buildToolSystemWithFormat(allocator: std.mem.Allocator, req: ChatCompletionRequest, family: tool_calling_mod.ModelFamily, use_qwen4_schema: bool) !?[]u8 {
     const tools = req.tools orelse return null;
     var tool_defs = std.ArrayList(tool_calling_mod.ToolDefinition).empty;
     defer tool_defs.deinit(allocator);
@@ -980,6 +990,7 @@ fn buildToolSystemFor(allocator: std.mem.Allocator, req: ChatCompletionRequest, 
         });
     }
     if (tool_defs.items.len == 0) return null;
+    if (use_qwen4_schema) return try tool_calling_mod.buildQwen4ToolPrompt(allocator, tool_defs.items);
     return try tool_calling_mod.buildToolSystemPrompt(allocator, tool_defs.items, family);
 }
 

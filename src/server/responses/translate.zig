@@ -114,7 +114,6 @@ const rejected_fields = [_]RejectedField{
 /// `store` is NOT in this list — it gates retention in the response store.
 const ignored_fields = [_][]const u8{
     "metadata",
-    "reasoning",
     "include",
     "text",
     "parallel_tool_calls",
@@ -176,6 +175,7 @@ fn translateRequestImpl(
             std.mem.eql(u8, name, "max_output_tokens") or
             std.mem.eql(u8, name, "store") or
             std.mem.eql(u8, name, "tools") or
+            std.mem.eql(u8, name, "reasoning") or
             (!is_compact and (std.mem.eql(u8, name, "temperature") or
                 std.mem.eql(u8, name, "top_p") or
                 std.mem.eql(u8, name, "tool_choice") or
@@ -236,6 +236,7 @@ fn translateRequestImpl(
 
     var temperature: ?f64 = if (is_compact) 0.2 else null;
     var top_p: ?f64 = null;
+    var reasoning_effort: ?[]const u8 = null;
     var stream = false;
     var store = !is_compact;
     var tools_json: ?[]u8 = null;
@@ -304,6 +305,23 @@ fn translateRequestImpl(
                 else => return invalidRequest(allocator, "'tools' must be an array"),
             }
         }
+        if (obj.get("reasoning")) |v| {
+            switch (v) {
+                .null => {},
+                .object => |robj| {
+                    if (robj.get("effort")) |ev| {
+                        switch (ev) {
+                            .null => {},
+                            .string => |s| {
+                                if (s.len > 0) reasoning_effort = s;
+                            },
+                            else => return invalidRequest(allocator, "'reasoning.effort' must be a string"),
+                        }
+                    }
+                },
+                else => return invalidRequest(allocator, "'reasoning' must be an object"),
+            }
+        }
         if (obj.get("tool_choice")) |v| {
             switch (v) {
                 .null => {},
@@ -363,6 +381,11 @@ fn translateRequestImpl(
     if (max_output_tokens) |mt| try out.print(allocator, ",\"max_tokens\":{d}", .{mt});
     if (temperature) |t| try out.print(allocator, ",\"temperature\":{d}", .{t});
     if (top_p) |p| try out.print(allocator, ",\"top_p\":{d}", .{p});
+    if (reasoning_effort) |eff| {
+        try out.appendSlice(allocator, ",\"reasoning_effort\":\"");
+        try jsonEscapeInto(&out, allocator, eff);
+        try out.append(allocator, '"');
+    }
     if (is_compact) {
         try out.appendSlice(allocator, ",\"stream\":false");
     } else if (stream) {
@@ -909,13 +932,23 @@ test "translateRequest parses the store flag (default true)" {
     try expectTranslateErr(allocator, "{\"input\":\"hi\",\"store\":\"no\"}", "store");
 }
 
-test "translateRequest tolerates Codex provider fields" {
+test "translateRequest tolerates Codex provider fields and forwards reasoning.effort" {
     const allocator = std.testing.allocator;
     var parsed = try expectTranslateOk(allocator,
-        \\{"input":"hi","reasoning":{"effort":"high"},"include":["reasoning.encrypted_content"],"text":{"verbosity":"low"},"parallel_tool_calls":true,"prompt_cache_key":"abc","client_metadata":{"k":"v"},"service_tier":"default","stream_options":{"x":1}}
+        \\{"input":"hi","reasoning":{"effort":"high","summary":"auto"},"include":["reasoning.encrypted_content"],"text":{"verbosity":"low"},"parallel_tool_calls":true,"prompt_cache_key":"abc","client_metadata":{"k":"v"},"service_tier":"default","stream_options":{"x":1}}
     );
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("reasoning") == null);
+    try std.testing.expectEqualStrings("high", parsed.value.object.get("reasoning_effort").?.string);
+
+    var no_eff = try expectTranslateOk(allocator,
+        \\{"input":"hi","reasoning":{"summary":"concise"}}
+    );
+    defer no_eff.deinit();
+    try std.testing.expect(no_eff.value.object.get("reasoning_effort") == null);
+
+    try expectTranslateErr(allocator, "{\"input\":\"hi\",\"reasoning\":\"low\"}", "reasoning");
+    try expectTranslateErr(allocator, "{\"input\":\"hi\",\"reasoning\":{\"effort\":42}}", "reasoning.effort");
 }
 
 test "translateRequest accepts function tools and tool_choice" {

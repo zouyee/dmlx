@@ -123,6 +123,7 @@ const TranslateError = error{ InvalidRequest, OutOfMemory };
 ///   <tool_call>\n<function=name>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>
 fn appendHistoricalCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, family: tool_calling_mod.ModelFamily, name: []const u8, input: ?std.json.Value) !void {
     if (family == .gemma4) return tool_calling_mod.appendGemma4NativeCall(out, allocator, name, input);
+    if (family == .muse_glimmer) return tool_calling_mod.appendAtemCallBody(out, allocator, name, input);
     if (family == .qwen) return tool_calling_mod.appendQwenNativeCall(out, allocator, name, input);
     try out.appendSlice(allocator, "<|python_tag|>{\"name\": \"");
     try out.appendSlice(allocator, name);
@@ -513,7 +514,10 @@ pub fn handleAnthropicMessages(
                     });
                 }
                 if (tool_defs.items.len > 0) {
-                    const sys_prompt = try tool_calling_mod.buildToolSystemPrompt(arena, tool_defs.items, family);
+                    const sys_prompt = if (state.chat_template.template_type == .qwen4)
+                        try tool_calling_mod.buildQwen4ToolPrompt(arena, tool_defs.items)
+                    else
+                        try tool_calling_mod.buildToolSystemPrompt(arena, tool_defs.items, family);
                     try messages.insert(allocator, 0, .{ .role = if (family == .inkling) "tool_declare" else "system", .content = sys_prompt });
                     has_tools = true;
                 }

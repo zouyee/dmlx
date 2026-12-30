@@ -472,6 +472,134 @@ fn buildQwenToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefiniti
     return try buf.toOwnedSlice(allocator);
 }
 
+/// Official Qwen4 `chat_template.jinja` `render_tools` format: nested
+/// `{"type": "function", "function": {...}}` schema entries inside `<tools>`
+/// and concise `<tool_call>` instructions (omitting the Qwen3.5/3.8 `<IMPORTANT>`
+/// block). Matching the training-time schema eliminates `exec` vs `exec_command`
+/// tool-name drift on Codex agent prompts.
+pub fn buildQwen4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.appendSlice(
+        allocator,
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for (tools) |tool| {
+        try buf.appendSlice(allocator, "{\"type\": \"function\", \"function\": {\"name\": ");
+        try appendJsonString(&buf, allocator, tool.name);
+        if (tool.description) |desc| {
+            try buf.appendSlice(allocator, ", \"description\": ");
+            try appendJsonString(&buf, allocator, desc);
+        }
+        try buf.appendSlice(allocator, ", \"parameters\": ");
+        var owned_p: ?[]u8 = null;
+        defer if (owned_p) |s| allocator.free(s);
+        try buf.appendSlice(allocator, (try resolveParamsJson(allocator, tool, &owned_p)) orelse "{}");
+        try buf.appendSlice(allocator, "}}\n");
+    }
+    try buf.appendSlice(
+        allocator,
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n" ++
+            "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+    );
+
+    return try buf.toOwnedSlice(allocator);
+}
+
+fn appendMuseEscapedText(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    mode: enum { plain, header, attr },
+) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.mem.startsWith(u8, text[i..], "<|")) {
+            try out.appendSlice(allocator, if (mode == .attr) "&lt; |" else "< |");
+            i += 2;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[i..], "<image>")) {
+            try out.appendSlice(allocator, if (mode == .attr) "&lt; image&gt;" else "< image>");
+            i += "<image>".len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[i..], "<video>")) {
+            try out.appendSlice(allocator, if (mode == .attr) "&lt; video&gt;" else "< video>");
+            i += "<video>".len;
+            continue;
+        }
+        const ch = text[i];
+        if ((mode == .header or mode == .attr) and (ch == '\r' or ch == '\n')) {
+            try out.append(allocator, ' ');
+        } else if (mode == .attr) {
+            switch (ch) {
+                '&' => try out.appendSlice(allocator, "&amp;"),
+                '"' => try out.appendSlice(allocator, "&quot;"),
+                '\'' => try out.appendSlice(allocator, "&#39;"),
+                '<' => try out.appendSlice(allocator, "&lt;"),
+                '>' => try out.appendSlice(allocator, "&gt;"),
+                else => try out.append(allocator, ch),
+            }
+        } else {
+            try out.append(allocator, ch);
+        }
+        i += 1;
+    }
+}
+
+/// Render the ATEM `<atem:function_calls>...</atem:function_calls>` body matching
+/// `Muse-Glimmer-1.5/chat_template.jinja` (`render_atem`).
+pub fn appendAtemCallBody(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    arguments: ?std.json.Value,
+) !void {
+    try out.appendSlice(allocator, "<atem:function_calls>\n<atem:invoke name=\"");
+    try appendMuseEscapedText(out, allocator, name, .attr);
+    try out.appendSlice(allocator, "\">\n");
+    if (arguments) |args| {
+        if (args == .object) {
+            var it = args.object.iterator();
+            while (it.next()) |kv| {
+                try out.appendSlice(allocator, "<atem:parameter name=\"");
+                try appendMuseEscapedText(out, allocator, kv.key_ptr.*, .attr);
+                try out.appendSlice(allocator, "\">");
+                switch (kv.value_ptr.*) {
+                    .string => |s| try appendMuseEscapedText(out, allocator, s, .plain),
+                    .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+                    .null => try out.appendSlice(allocator, "null"),
+                    else => |other| {
+                        const j = try std.json.Stringify.valueAlloc(allocator, other, .{});
+                        defer allocator.free(j);
+                        try appendMuseEscapedText(out, allocator, j, .plain);
+                    },
+                }
+                try out.appendSlice(allocator, "</atem:parameter>\n");
+            }
+        }
+    }
+    try out.appendSlice(allocator, "</atem:invoke>\n</atem:function_calls>");
+}
+
+/// Render a historical Muse Glimmer assistant tool-call message block,
+/// matching `Muse-Glimmer-1.5/chat_template.jinja` (`to=<name>` + `render_atem`).
+pub fn appendAtemNativeCall(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    arguments: ?std.json.Value,
+    is_last: bool,
+) !void {
+    try out.appendSlice(allocator, "<|start|>assistant to=");
+    try appendMuseEscapedText(out, allocator, name, .header);
+    try out.appendSlice(allocator, "<|message|>");
+    try appendAtemCallBody(out, allocator, name, arguments);
+    try out.appendSlice(allocator, if (is_last) "<|eot|>" else "<|eom|>");
+}
+
 /// Append a JSON-quoted string literal (with escapes) to `buf`.
 pub fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try buf.append(allocator, '"');
@@ -926,6 +1054,35 @@ pub fn appendInklingNativeCall(out: *std.ArrayList(u8), allocator: std.mem.Alloc
     try out.appendSlice(allocator, "}}" ++ inkling_end);
 }
 
+test "appendAtemNativeCall matches Muse Glimmer render_atem format" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        "{\"cmd\":\"echo <|hi|>\",\"flag\":true,\"count\":2,\"items\":[1,2]}",
+        .{},
+    );
+    defer parsed.deinit();
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    try appendAtemNativeCall(&out, allocator, "exec_command", parsed.value, false);
+    try appendAtemNativeCall(&out, allocator, "read", null, true);
+
+    const expected =
+        "<|start|>assistant to=exec_command<|message|><atem:function_calls>\n" ++
+        "<atem:invoke name=\"exec_command\">\n" ++
+        "<atem:parameter name=\"cmd\">echo < |hi|></atem:parameter>\n" ++
+        "<atem:parameter name=\"flag\">true</atem:parameter>\n" ++
+        "<atem:parameter name=\"count\">2</atem:parameter>\n" ++
+        "<atem:parameter name=\"items\">[1,2]</atem:parameter>\n" ++
+        "</atem:invoke>\n</atem:function_calls><|eom|>" ++
+        "<|start|>assistant to=read<|message|><atem:function_calls>\n" ++
+        "<atem:invoke name=\"read\">\n" ++
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    try std.testing.expectEqualStrings(expected, out.items);
+}
+
 test "inkling: native tool call parses into JSON arguments with unique ids" {
     const allocator = std.testing.allocator;
     const text = "<|message_model|><|content_thinking|>call it<|end_message|>" ++
@@ -1073,6 +1230,13 @@ test "buildToolSystemPrompt" {
 
     try std.testing.expect(std.mem.indexOf(u8, prompt, "file_read") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "Read a file") != null);
+
+    const q4_prompt = try buildQwen4ToolPrompt(allocator, tools);
+    defer allocator.free(q4_prompt);
+    try std.testing.expect(std.mem.startsWith(u8, q4_prompt, "# Tools\n\nYou may call one or more functions"));
+    try std.testing.expect(std.mem.indexOf(u8, q4_prompt, "{\"type\": \"function\", \"function\": {\"name\": \"file_read\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q4_prompt, "<IMPORTANT>") == null);
+    try std.testing.expect(std.mem.endsWith(u8, q4_prompt, "</function>\n</tool_call>"));
 }
 
 test "detectFamily" {
