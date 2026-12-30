@@ -98,8 +98,6 @@ pub const TargetSpec = struct {
     shared_verify_eng: ?*q38_nv.Qwen38NativeEngine = null,
 };
 
-pub const NativeDFlash2 = Qwen4NativeDFlash2;
-
 pub const Qwen4NativeDFlash2 = struct {
     pub const ring_capacity: usize = RING_CAPACITY;
     allocator: std.mem.Allocator,

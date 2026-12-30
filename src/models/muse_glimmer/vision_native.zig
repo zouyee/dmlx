@@ -33,7 +33,6 @@ pub const GridTHW = struct {
 
 const NativeLinear = vw.VisionLinear;
 const NativeLN = vw.VisionNorm;
-const loadRaw = nw.loadRawBuf;
 
 const NativeMuseVisBlock = struct {
     norm1: NativeLN = .{},

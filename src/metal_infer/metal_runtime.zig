@@ -33,14 +33,9 @@ extern "c" fn pthread_cond_timedwait(
 const RuntimeImpl = struct {
     dev: ?*anyopaque = null,
     queue: ?*anyopaque = null,
-    gpu_event: ?*anyopaque = null,
-    shared_event: ?*anyopaque = null,
-    event_listener: ?*anyopaque = null,
-    event_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     allocated_bytes: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     budget_bytes: usize = 0,
-    gpu_gen: i32 = 0,
     residency_warned: bool = false,
 
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -137,10 +132,6 @@ pub export fn dmlx_rt_create(ram_budget_fraction: f64) callconv(.c) ?*c_api.Dmlx
     rt.* = .{
         .dev = dev,
         .queue = queue,
-        .gpu_event = mtl.dmlx_mtl_event_create(dev),
-        .shared_event = mtl.dmlx_mtl_shared_event_create(dev),
-        .event_listener = mtl.dmlx_mtl_shared_event_listener_create("dmlx.metal.event_listener"),
-        .gpu_gen = mtl.dmlx_mtl_device_gpu_gen(dev),
     };
 
     const frac: f64 = if (ram_budget_fraction > 0.05 and ram_budget_fraction <= 0.95) ram_budget_fraction else 0.70;
@@ -199,9 +190,6 @@ pub export fn dmlx_rt_destroy(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) voi
     rt.pending_clears.deinit(std.heap.c_allocator);
     _ = std.c.pthread_cond_destroy(&rt.hb_cv);
     _ = std.c.pthread_mutex_destroy(&rt.mu);
-    shim.release(&rt.event_listener);
-    shim.release(&rt.shared_event);
-    shim.release(&rt.gpu_event);
     shim.release(&rt.queue);
     shim.release(&rt.dev);
     std.heap.c_allocator.destroy(rt);
@@ -225,11 +213,6 @@ pub fn sharedPrefillGemmSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?struct { mu: *st
 pub fn sharedPrefillAttnSlot(rt_opt: ?*c_api.DmlxMetalRuntime) ?struct { mu: *std.c.pthread_mutex_t, slot: *?*anyopaque } {
     const rt = fromHandle(rt_opt) orelse return null;
     return .{ .mu = &rt.mu, .slot = &rt.shared_prefill_attn };
-}
-
-pub export fn dmlx_rt_shared_event(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) ?*anyopaque {
-    const rt = fromConstHandle(rt_opt) orelse return null;
-    return rt.shared_event;
 }
 
 pub export fn dmlx_rt_alloc_buf(
@@ -370,17 +353,6 @@ pub export fn dmlx_rt_residency_commit(rt_opt: ?*c_api.DmlxMetalRuntime) callcon
     }
 }
 
-pub export fn dmlx_rt_residency_pause(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) void {
-    const rt = fromHandle(rt_opt) orelse return;
-    const rset = rt.residency_set orelse return;
-    _ = std.c.pthread_mutex_lock(&rt.mu);
-    defer _ = std.c.pthread_mutex_unlock(&rt.mu);
-    if (rt.residency_active) {
-        mtl.dmlx_mtl_residency_end(rset);
-        rt.residency_active = false;
-    }
-}
-
 pub export fn dmlx_rt_clear_async(
     rt_opt: ?*c_api.DmlxMetalRuntime,
     bufs_opt: ?[*]const c_api.DmlxBuf,
@@ -443,38 +415,6 @@ pub export fn dmlx_rt_wait_pending_clears(rt_opt: ?*c_api.DmlxMetalRuntime) call
     }
 }
 
-pub export fn dmlx_rt_signal_events(rt_opt: ?*c_api.DmlxMetalRuntime, mtl_cmd_buf: ?*anyopaque) callconv(.c) u64 {
-    const rt = fromHandle(rt_opt) orelse return 0;
-    const cb = mtl_cmd_buf orelse return 0;
-    const val = rt.event_counter.fetchAdd(1, .monotonic) + 1;
-    if (rt.gpu_event) |ev| mtl.dmlx_mtl_cmdbuf_signal_event(cb, ev, val);
-    if (rt.shared_event) |sev| mtl.dmlx_mtl_cmdbuf_signal_event(cb, sev, val);
-    return val;
-}
-
-pub export fn dmlx_rt_wait_gpu_event(
-    rt_opt: ?*c_api.DmlxMetalRuntime,
-    mtl_cmd_buf: ?*anyopaque,
-    value: u64,
-) callconv(.c) void {
-    const rt = fromHandle(rt_opt) orelse return;
-    const cb = mtl_cmd_buf orelse return;
-    if (value == 0) return;
-    const ev = rt.gpu_event orelse return;
-    mtl.dmlx_mtl_cmdbuf_wait_event(cb, ev, value);
-}
-
-pub export fn dmlx_rt_wait_host_event(
-    rt_opt: ?*c_api.DmlxMetalRuntime,
-    value: u64,
-    timeout_ms: u64,
-) callconv(.c) c_int {
-    const rt = fromHandle(rt_opt) orelse return 0;
-    if (value == 0) return 0;
-    const sev = rt.shared_event orelse return 0;
-    return mtl.dmlx_mtl_shared_event_wait_host(sev, rt.event_listener, value, timeout_ms);
-}
-
 pub export fn dmlx_rt_sync_queue(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) void {
     const rt = fromHandle(rt_opt) orelse return;
     dmlx_rt_wait_pending_clears(rt_opt);
@@ -492,11 +432,6 @@ pub export fn dmlx_rt_allocated_bytes(rt_opt: ?*const c_api.DmlxMetalRuntime) ca
 pub export fn dmlx_rt_budget_bytes(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) usize {
     const rt = fromConstHandle(rt_opt) orelse return 0;
     return rt.budget_bytes;
-}
-
-pub export fn dmlx_rt_gpu_generation(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) i32 {
-    const rt = fromConstHandle(rt_opt) orelse return 0;
-    return rt.gpu_gen;
 }
 
 var prefill_gemm64_cached: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
@@ -534,17 +469,11 @@ pub const c_api = struct {
     pub const dmlx_rt_register_external_buf = outer.dmlx_rt_register_external_buf;
     pub const dmlx_rt_unregister_external_buf = outer.dmlx_rt_unregister_external_buf;
     pub const dmlx_rt_residency_commit = outer.dmlx_rt_residency_commit;
-    pub const dmlx_rt_residency_pause = outer.dmlx_rt_residency_pause;
     pub const dmlx_rt_clear_async = outer.dmlx_rt_clear_async;
     pub const dmlx_rt_wait_pending_clears = outer.dmlx_rt_wait_pending_clears;
-    pub const dmlx_rt_signal_events = outer.dmlx_rt_signal_events;
-    pub const dmlx_rt_wait_gpu_event = outer.dmlx_rt_wait_gpu_event;
-    pub const dmlx_rt_wait_host_event = outer.dmlx_rt_wait_host_event;
-    pub const dmlx_rt_shared_event = outer.dmlx_rt_shared_event;
     pub const dmlx_rt_sync_queue = outer.dmlx_rt_sync_queue;
     pub const dmlx_rt_allocated_bytes = outer.dmlx_rt_allocated_bytes;
     pub const dmlx_rt_budget_bytes = outer.dmlx_rt_budget_bytes;
-    pub const dmlx_rt_gpu_generation = outer.dmlx_rt_gpu_generation;
     pub const dmlx_rt_prefill_gemm64_enabled = outer.dmlx_rt_prefill_gemm64_enabled;
 };
 
@@ -646,10 +575,6 @@ pub const MetalRuntime = struct {
         dmlx_rt_residency_commit(self.handle);
     }
 
-    pub fn residencyPause(self: *MetalRuntime) void {
-        dmlx_rt_residency_pause(self.handle);
-    }
-
     pub fn clearAsync(self: *MetalRuntime, bufs: []const c_api.DmlxBuf) !void {
         if (bufs.len == 0) return;
         const rc = dmlx_rt_clear_async(self.handle, bufs.ptr, @intCast(bufs.len));
@@ -670,10 +595,6 @@ pub const MetalRuntime = struct {
 
     pub fn budgetBytes(self: *const MetalRuntime) usize {
         return dmlx_rt_budget_bytes(self.handle);
-    }
-
-    pub fn gpuGeneration(self: *const MetalRuntime) i32 {
-        return dmlx_rt_gpu_generation(self.handle);
     }
 
     pub fn hasNax(self: *const MetalRuntime) bool {
@@ -712,7 +633,6 @@ test "MetalRuntime alloc, residency heartbeat, async clear, and accounting" {
     for (b1.bytes()) |v| try std.testing.expectEqual(@as(u8, 0), v);
     for (b2.bytes()) |v| try std.testing.expectEqual(@as(u8, 0), v);
 
-    rt.residencyPause();
     rt.syncQueue();
 
     // Freeing a resident buffer must commit its removal before release so

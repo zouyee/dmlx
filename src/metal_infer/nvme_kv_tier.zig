@@ -174,12 +174,6 @@ pub const SsdWriteGuard = struct {
         statvfs_bytes_since +|= nbytes;
     }
 
-    pub fn windowBytesWritten() u64 {
-        mu.lock();
-        defer mu.unlock();
-        return window_bytes_written;
-    }
-
     pub fn setTestOverrides(daily_limit: ?u64, min_free: ?u64) void {
         mu.lock();
         defer mu.unlock();

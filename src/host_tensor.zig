@@ -84,10 +84,6 @@ pub const HostTensor = struct {
         }
     }
 
-    pub fn dataPtr(self: HostTensor, comptime T: type) ![*]const T {
-        return (try self.dataSlice(T)).ptr;
-    }
-
     pub fn dataSlice(self: HostTensor, comptime T: type) ![]const T {
         comptime std.debug.assert(@alignOf(T) <= 8);
         const hb = self.host_buf orelse return error.EmptyTensor;

@@ -21,7 +21,6 @@ pub const ModelConfig = struct {
     full_attn_layers: usize = 0,
     full_attn_kv_heads: usize = 0,
     full_attn_head_dim: usize = 0,
-    compress_ratios: []const usize = &.{},
 };
 
 pub const ModelVTable = struct {
@@ -229,17 +228,6 @@ pub const LifecycleOps = struct {
     }
 };
 
-pub const internal_cache_lifecycle = LifecycleOps{ .internal_cache = true };
-
-/// Polled by long prefills between chunks; true stops the prefill with error.Cancelled.
-pub const CancelProbe = struct {
-    ctx: *anyopaque,
-    cancelled: *const fn (ctx: *anyopaque) bool,
-    pub fn check(self: CancelProbe) bool {
-        return self.cancelled(self.ctx);
-    }
-};
-
 pub const VisionImage = union(enum) {
     path: []const u8,
     bytes: []const u8,
@@ -279,11 +267,6 @@ pub const VisionOps = struct {
     prefill: *const fn (ctx: *anyopaque, ids: []const u32, vision: VisionData) anyerror!HostTensor,
 };
 
-pub fn effectiveMtpDepth(requested: usize, model_cap: usize) usize {
-    const cap = if (model_cap == 0) requested else model_cap;
-    return @max(@min(requested, cap), 1);
-}
-
 pub const GenerateConfig = struct {
     max_tokens: usize = 256,
     temperature: f32 = 0.8,
@@ -295,34 +278,9 @@ pub const GenerateConfig = struct {
     cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
-pub fn cancelRequested(config: GenerateConfig) bool {
-    const flag = config.cancel_flag orelse return false;
-    return flag.load(.acquire);
-}
-
 pub fn isStopToken(token: u32, stop_tokens: []const u32) bool {
     for (stop_tokens) |st| {
         if (token == st) return true;
     }
     return false;
-}
-
-test "effectiveMtpDepth clamps the request to the model cap" {
-    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(1, 7));
-    try std.testing.expectEqual(@as(usize, 4), effectiveMtpDepth(4, 7));
-    try std.testing.expectEqual(@as(usize, 7), effectiveMtpDepth(7, 7));
-    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(2, 1));
-    try std.testing.expectEqual(@as(usize, 5), effectiveMtpDepth(5, 0));
-    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(0, 0));
-    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(0, 3));
-}
-
-test "cancelRequested: null flag is false, set flag is true" {
-    var config = GenerateConfig{};
-    try std.testing.expect(!cancelRequested(config));
-    var flag = std.atomic.Value(bool).init(true);
-    config.cancel_flag = &flag;
-    try std.testing.expect(cancelRequested(config));
-    flag.store(false, .release);
-    try std.testing.expect(!cancelRequested(config));
 }

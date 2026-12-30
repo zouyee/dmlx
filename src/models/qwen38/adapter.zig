@@ -217,7 +217,6 @@ pub fn load(
             .vocab_size = runner.cfg.vocab_size,
             .hidden_size = runner.cfg.hidden_size,
             .max_position_embeddings = runner.cfg.max_position_embeddings,
-            .compress_ratios = &.{},
         },
     );
 }

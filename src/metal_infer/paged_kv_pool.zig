@@ -484,23 +484,6 @@ pub fn ensurePagedKvStore(
     return true;
 }
 
-pub fn storeHasColdBlocks(store_opt: ?*const PagedKvStore, engaged: bool) bool {
-    const pkv = store_opt orelse return false;
-    if (!engaged or pkv.mode != .tiered_nvme) return false;
-    for (pkv.layers) |*ly| {
-        if (ly.cold_block_count > 0) return true;
-    }
-    return false;
-}
-
-pub fn storeWillEvictOnAdd(store_opt: ?*const PagedKvStore, engaged: bool, old_kv_len: u32, add_tokens: u32) bool {
-    if (!engaged) return false;
-    const pkv = store_opt orelse return false;
-    const old_sealed = old_kv_len >> 4;
-    const new_blks = ((old_kv_len + add_tokens) >> 4) -| old_sealed;
-    return pkv.willEvictOnSeal(old_sealed, new_blks);
-}
-
 /// Returns `maxSafePrefillTokens()` only while `PagedKvStore` is engaged; returns
 /// `maxInt(usize)` otherwise so inactive paged KV never clamps GPU or ANE chunk caps.
 pub fn storeSafePrefillCap(store_opt: ?*const PagedKvStore, engaged: bool) usize {

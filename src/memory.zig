@@ -204,12 +204,6 @@ pub const ReleaseCreditLedger = struct {
     }
 };
 
-/// Adaptive MLX buffer-pool clear threshold scaled by physical RAM.
-/// Delegates to `runtime_config.cacheClearThreshold()` (single source of truth).
-pub fn adaptiveCacheClearThresholdBytes() usize {
-    return @import("runtime_config.zig").cacheClearThreshold().bytes;
-}
-
 /// Swap usage in bytes (used = total - free) via sysctl vm.swapusage.
 /// Returns 0 on failure.
 pub fn getSwapUsageBytes() usize {
@@ -363,73 +357,6 @@ pub fn parseMaxKvSize(value: []const u8) !MaxKvSize {
     const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidMaxKvSize;
     if (n == 0) return error.InvalidMaxKvSize;
     return .{ .explicit = n };
-}
-
-/// Compute the maximum KV cache token capacity based on available device memory.
-///
-/// Formula: (total_RAM - model_bytes - safety_margin) / (2 * num_kv_heads * head_dim * (kv_bits / 8) * num_layers)
-///
-/// Uses the system's actual total RAM via `getSystemMemoryBytes()`.
-/// Returns 0 if the system query fails or available memory is insufficient.
-///
-/// Requirements: R24.1, R24.2
-pub fn autoMaxKvSize(
-    model_bytes: usize,
-    num_layers: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    kv_bits: u8,
-) usize {
-    const total_ram = getSystemMemoryBytes();
-    return autoMaxKvSizeWithTotalRam(total_ram, model_bytes, num_layers, num_kv_heads, head_dim, kv_bits);
-}
-
-/// Testable variant that accepts total_ram as a parameter instead of querying the OS.
-pub fn autoMaxKvSizeWithTotalRam(
-    total_ram: usize,
-    model_bytes: usize,
-    num_layers: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    kv_bits: u8,
-) usize {
-    const safety_margin = (MemoryConfig{}).safety_margin_bytes; // 512 MB default
-
-    // Guard against underflow: if model + safety exceeds total RAM, return 0.
-    const overhead = model_bytes +| safety_margin; // saturating add
-    if (total_ram <= overhead) return 0;
-    const available = total_ram - overhead;
-
-    // For sub-byte quantization (4-bit), we compute bits_per_token and divide
-    // at the end to avoid integer division truncating to 0.
-    //
-    // bits_per_token = 2 * num_kv_heads * head_dim * kv_bits * num_layers
-    // bytes_per_token = bits_per_token / 8
-    // max_tokens = available / bytes_per_token = (available * 8) / bits_per_token
-    const bits_per_token = 2 *| (num_kv_heads *| (head_dim *| (@as(usize, kv_bits) *| num_layers)));
-    if (bits_per_token == 0) return 0;
-
-    // Use (available * 8) / bits_per_token to preserve precision for sub-byte kv_bits.
-    // Saturating multiply to avoid overflow on very large RAM values.
-    const available_bits = available *| 8;
-    return available_bits / bits_per_token;
-}
-
-/// Resolve a `MaxKvSize` to a concrete token count.
-/// For `.auto`, computes based on device memory and model parameters.
-/// For `.explicit`, returns the user-specified value directly (R24.3).
-pub fn resolveMaxKvSize(
-    setting: MaxKvSize,
-    model_bytes: usize,
-    num_layers: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    kv_bits: u8,
-) usize {
-    return switch (setting) {
-        .auto => autoMaxKvSize(model_bytes, num_layers, num_kv_heads, head_dim, kv_bits),
-        .explicit => |n| n,
-    };
 }
 
 /// Compute effective `--max-kv-size auto` ceiling for a loaded model.
@@ -589,66 +516,6 @@ test "enforceMemoryLimit: returns error when limit is impossibly low" {
     try std.testing.expectError(MemoryError.MemoryLimitExceeded, result);
 }
 
-// ------------------------------------------------------------------
-// autoMaxKvSize tests (R24.1, R24.2, R24.3, R24.4)
-// ------------------------------------------------------------------
-
-test "autoMaxKvSizeWithTotalRam: basic formula correctness" {
-    // 32 GB total RAM, 4 GB model, 512 MB safety margin
-    // 32 layers, 8 kv_heads, 128 head_dim, 16-bit
-    // available = 32GB - 4GB - 512MB = 27.5 GB = 29_528_211_456
-    // bits_per_token = 2 * 8 * 128 * 16 * 32 = 1_048_576
-    // max_tokens = (29_528_211_456 * 8) / 1_048_576 = 225_280
-    const total_ram: usize = 32 * 1024 * 1024 * 1024; // 32 GB
-    const model_bytes: usize = 4 * 1024 * 1024 * 1024; // 4 GB
-    const result = autoMaxKvSizeWithTotalRam(total_ram, model_bytes, 32, 8, 128, 16);
-    try std.testing.expectEqual(@as(usize, 225_280), result);
-}
-
-test "autoMaxKvSizeWithTotalRam: 8-bit KV halves bytes_per_token" {
-    const total_ram: usize = 32 * 1024 * 1024 * 1024;
-    const model_bytes: usize = 4 * 1024 * 1024 * 1024;
-    const result_16 = autoMaxKvSizeWithTotalRam(total_ram, model_bytes, 32, 8, 128, 16);
-    const result_8 = autoMaxKvSizeWithTotalRam(total_ram, model_bytes, 32, 8, 128, 8);
-    // 8-bit should yield ~2x the tokens of 16-bit (same available memory, half bytes_per_token)
-    try std.testing.expectEqual(result_16 * 2, result_8);
-}
-
-test "autoMaxKvSizeWithTotalRam: returns 0 when model exceeds RAM" {
-    const total_ram: usize = 4 * 1024 * 1024 * 1024;
-    const model_bytes: usize = 8 * 1024 * 1024 * 1024; // model larger than RAM
-    const result = autoMaxKvSizeWithTotalRam(total_ram, model_bytes, 32, 8, 128, 16);
-    try std.testing.expectEqual(@as(usize, 0), result);
-}
-
-test "autoMaxKvSizeWithTotalRam: 4-bit KV yields 4x tokens vs 16-bit" {
-    const total_ram: usize = 32 * 1024 * 1024 * 1024;
-    const model_bytes: usize = 4 * 1024 * 1024 * 1024;
-    const result_16 = autoMaxKvSizeWithTotalRam(total_ram, model_bytes, 32, 8, 128, 16);
-    const result_4 = autoMaxKvSizeWithTotalRam(total_ram, model_bytes, 32, 8, 128, 4);
-    // 4-bit should yield 4x the tokens of 16-bit (same available memory, 1/4 bits_per_token)
-    try std.testing.expectEqual(result_16 * 4, result_4);
-}
-
-test "autoMaxKvSizeWithTotalRam: returns 0 when num_layers is 0" {
-    const total_ram: usize = 32 * 1024 * 1024 * 1024;
-    const result = autoMaxKvSizeWithTotalRam(total_ram, 0, 0, 8, 128, 16);
-    try std.testing.expectEqual(@as(usize, 0), result);
-}
-
-test "autoMaxKvSize: returns non-zero for reasonable config on real hardware" {
-    // Use actual system RAM — any Apple Silicon Mac should yield a positive result
-    // for a small model config.
-    const result = autoMaxKvSize(
-        1 * 1024 * 1024 * 1024, // 1 GB model
-        32, // layers
-        8, // kv_heads
-        128, // head_dim
-        16, // kv_bits
-    );
-    try std.testing.expect(result > 0);
-}
-
 test "parseMaxKvSize: parses 'auto'" {
     const result = try parseMaxKvSize("auto");
     try std.testing.expect(result == .auto);
@@ -667,18 +534,6 @@ test "parseMaxKvSize: rejects zero" {
 test "parseMaxKvSize: rejects non-numeric" {
     const result = parseMaxKvSize("foo");
     try std.testing.expectError(error.InvalidMaxKvSize, result);
-}
-
-test "resolveMaxKvSize: explicit returns value directly" {
-    const result = resolveMaxKvSize(.{ .explicit = 2048 }, 0, 32, 8, 128, 16);
-    try std.testing.expectEqual(@as(usize, 2048), result);
-}
-
-test "resolveMaxKvSize: auto delegates to autoMaxKvSize" {
-    const result = resolveMaxKvSize(.auto, 1 * 1024 * 1024 * 1024, 32, 8, 128, 16);
-    // Should match autoMaxKvSize with same params
-    const expected = autoMaxKvSize(1 * 1024 * 1024 * 1024, 32, 8, 128, 16);
-    try std.testing.expectEqual(expected, result);
 }
 
 test "getProcessFootprintBytes and awakeNowNs return valid positive telemetry" {

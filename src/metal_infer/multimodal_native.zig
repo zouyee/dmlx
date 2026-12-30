@@ -34,7 +34,6 @@ const DmlxMmCtxImpl = struct {
     pso_layernorm: ?*anyopaque = null,
     pso_rmsnorm: ?*anyopaque = null,
     pso_act: ?*anyopaque = null,
-    pso_swiglu: ?*anyopaque = null,
     pso_geglu: ?*anyopaque = null,
     pso_add: ?*anyopaque = null,
     pso_mul_add_vec: ?*anyopaque = null,
@@ -88,7 +87,6 @@ pub export fn dmlx_mm_ctx_create(rt_opt: ?*anyopaque) callconv(.c) ?*DmlxMmCtx {
         .{ .field = "pso_layernorm", .kernel = "mm_layernorm" },
         .{ .field = "pso_rmsnorm", .kernel = "mm_rmsnorm" },
         .{ .field = "pso_act", .kernel = "mm_act" },
-        .{ .field = "pso_swiglu", .kernel = "mm_swiglu" },
         .{ .field = "pso_geglu", .kernel = "mm_geglu" },
         .{ .field = "pso_add", .kernel = "mm_add" },
         .{ .field = "pso_mul_add_vec", .kernel = "mm_mul_add_vec" },
@@ -286,14 +284,13 @@ pub export fn dmlx_mm_act(ctx_opt: ?*DmlxMmCtx, x_f32: ?*const DmlxBuf, out_f32:
     return 0;
 }
 
-fn mmElem3(ctx_opt: ?*DmlxMmCtx, pso_fn: enum { swiglu, geglu, add }, a: ?*const DmlxBuf, b: ?*const DmlxBuf, out: ?*DmlxBuf, count: i32) c_int {
+fn mmElem3(ctx_opt: ?*DmlxMmCtx, pso_fn: enum { geglu, add }, a: ?*const DmlxBuf, b: ?*const DmlxBuf, out: ?*DmlxBuf, count: i32) c_int {
     const raw = ctx_opt orelse return -1;
     const ctx: *DmlxMmCtxImpl = @ptrCast(@alignCast(raw));
     const enc = ctx.enc orelse return -1;
     if (a == null or b == null or out == null or count <= 0) return -1;
     var d = shim.Dispatch{
         .pso = switch (pso_fn) {
-            .swiglu => ctx.pso_swiglu,
             .geglu => ctx.pso_geglu,
             .add => ctx.pso_add,
         },
@@ -307,10 +304,6 @@ fn mmElem3(ctx_opt: ?*DmlxMmCtx, pso_fn: enum { swiglu, geglu, add }, a: ?*const
     d.setBytes(3, &count);
     shim.dispatch(enc, &d);
     return 0;
-}
-
-pub export fn dmlx_mm_swiglu(ctx_opt: ?*DmlxMmCtx, gate_f32: ?*const DmlxBuf, up_f32: ?*const DmlxBuf, out_f32: ?*DmlxBuf, count: i32) callconv(.c) c_int {
-    return mmElem3(ctx_opt, .swiglu, gate_f32, up_f32, out_f32, count);
 }
 
 pub export fn dmlx_mm_geglu(ctx_opt: ?*DmlxMmCtx, gate_f32: ?*const DmlxBuf, up_f32: ?*const DmlxBuf, out_f32: ?*DmlxBuf, count: i32) callconv(.c) c_int {
@@ -629,10 +622,6 @@ pub const MmContext = struct {
 
     pub fn act(self: *MmContext, x_f32: *const Buf, out_f32: *Buf, count: i32, kind: ActKind) !void {
         if (dmlx_mm_act(self.handle, &x_f32.raw, &out_f32.raw, count, @intFromEnum(kind)) != 0) return error.MmActFailed;
-    }
-
-    pub fn swiglu(self: *MmContext, gate_f32: *const Buf, up_f32: *const Buf, out_f32: *Buf, count: i32) !void {
-        if (dmlx_mm_swiglu(self.handle, &gate_f32.raw, &up_f32.raw, &out_f32.raw, count) != 0) return error.MmSwigluFailed;
     }
 
     pub fn geglu(self: *MmContext, gate_f32: *const Buf, up_f32: *const Buf, out_f32: *Buf, count: i32) !void {

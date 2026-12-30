@@ -1209,19 +1209,9 @@ pub fn qwen38_native_paged_kv_active(eng_ptr: ?*Qwen38NativeEngine) bool {
     return eng.paged_kv_engaged and eng.paged_kv != null;
 }
 
-pub fn qwen38_native_paged_kv_has_cold(eng_ptr: ?*Qwen38NativeEngine) bool {
-    const eng = fromHandle(eng_ptr) orelse return false;
-    return paged_kv_mod.storeHasColdBlocks(eng.paged_kv, eng.paged_kv_engaged);
-}
-
 pub fn qwen38_native_paged_kv_ptr(eng_ptr: ?*Qwen38NativeEngine) ?*paged_kv_mod.PagedKvStore {
     const eng = fromHandle(eng_ptr) orelse return null;
     return eng.paged_kv;
-}
-
-pub fn qwen38_native_paged_kv_will_evict(eng_ptr: ?*Qwen38NativeEngine, old_kv_len: u32, add_tokens: u32) bool {
-    const eng = fromHandle(eng_ptr) orelse return false;
-    return paged_kv_mod.storeWillEvictOnAdd(eng.paged_kv, eng.paged_kv_engaged, old_kv_len, add_tokens);
 }
 
 pub fn qwen38_native_paged_kv_reset(eng_ptr: ?*Qwen38NativeEngine) void {

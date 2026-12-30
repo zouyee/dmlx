@@ -745,11 +745,6 @@ pub fn emptyThinkOverride(req: ChatCompletionRequest) ?bool {
     return null;
 }
 
-/// Effective empty-think for this request (override, else server default).
-pub fn emptyThinkFor(state: *const ServerState, req: ChatCompletionRequest) bool {
-    return emptyThinkOverride(req) orelse state.chat_template.empty_think;
-}
-
 /// True when the rendered prompt ends with an already-closed think block
 /// (`<think></think>`), so the model output starts directly in `content`
 /// rather than inside `reasoning_content`.

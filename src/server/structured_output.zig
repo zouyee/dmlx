@@ -117,11 +117,6 @@ pub const QwenThinkFilter = struct {
     strip_nl_remaining: u8 = 0,
     buf: std.ArrayList(u8) = .empty,
 
-    pub const Step = struct {
-        reasoning: []const u8 = "",
-        content: []const u8 = "",
-    };
-
     pub fn init(allocator: std.mem.Allocator, enabled: bool) QwenThinkFilter {
         return .{ .allocator = allocator, .in_think = enabled };
     }

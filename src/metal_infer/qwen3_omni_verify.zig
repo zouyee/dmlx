@@ -699,13 +699,11 @@ fn omniDecodeStepImpl(
     token_id: u32,
     pos: i32,
     rope_pos: i32,
-    sync_prefill_kv: i32,
     bypass_q8: bool,
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: ?*anyopaque,
     out_token_id: ?*u32,
 ) c_int {
-    _ = sync_prefill_kv;
     if ((out_logits_bf16 == null and out_token_id == null) or pos < 0) return -1;
 
     const use_paged_kv = (!bypass_q8 and eng.paged_kv_engaged and eng.paged_kv != null and kv_views[0].k_slab_ptr == null);
@@ -862,10 +860,11 @@ pub export fn qwen3_omni_native_decode_step(
     kv_views_opt: ?[*]const Qwen3OmniKvView,
     out_logits_bf16_opt: ?*anyopaque,
 ) callconv(.c) c_int {
+    _ = sync_prefill_kv;
     const impl = asThinker(eng) orelse return -1;
     const kv_views = kv_views_opt orelse return -1;
     const out_logits_bf16 = out_logits_bf16_opt orelse return -1;
-    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, sync_prefill_kv, false, kv_views, out_logits_bf16, null);
+    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, false, kv_views, out_logits_bf16, null);
 }
 
 pub export fn qwen3_omni_native_decode_step_argmax(
@@ -877,10 +876,11 @@ pub export fn qwen3_omni_native_decode_step_argmax(
     kv_views_opt: ?[*]const Qwen3OmniKvView,
     out_token_id_opt: ?*u32,
 ) callconv(.c) c_int {
+    _ = sync_prefill_kv;
     const impl = asThinker(eng) orelse return -1;
     const kv_views = kv_views_opt orelse return -1;
     const out_token_id = out_token_id_opt orelse return -1;
-    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, sync_prefill_kv, false, kv_views, null, out_token_id);
+    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, false, kv_views, null, out_token_id);
 }
 
 /// BF16-KV single-token decode for isolated sessions (e.g. `/v1/realtime`).
@@ -896,7 +896,7 @@ pub export fn qwen3_omni_native_decode_step_bf16(
 ) callconv(.c) c_int {
     const impl = asThinker(eng) orelse return -1;
     const kv_views = kv_views_opt orelse return -1;
-    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, 0, true, kv_views, out_logits_bf16, out_token_id);
+    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, true, kv_views, out_logits_bf16, out_token_id);
 }
 
 pub export fn qwen3_omni_native_decode_batch(
@@ -973,13 +973,7 @@ pub export fn qwen3_omni_native_decode_batch(
         const kv_cap: u32 = @intCast(kv.kv_cap);
 
         ce.runTg(eng.p_rmsnorm_batch, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
-
-        if (B >= 16 and eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0) {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(eng.prefill_gemm, enc, eng.b_normed, 0, ml.qkv_proj.w.buf, ml.qkv_proj.w.offset, ml.qkv_proj.scales.buf, ml.qkv_proj.scales.offset, ml.qkv_proj.biases.buf, ml.qkv_proj.biases.offset, eng.b_qkv, 0, B, 5120, 2048, 0);
-            ce.reset();
-        } else {
-            ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, qkv_prm }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
-        }
+        ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, qkv_prm }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
 
         ce.runTg(eng.p_qk_norm_rope_kvwrite_batch, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.b_batch_pos, eng.b_batch_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
         ce.runTg(eng.p_gqa_decode_attn_batch, .{ eng.b_q_rope, k_sl, v_sl, eng.b_attn_out, eng.b_batch_pos, eng.b_batch_kv_start, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
@@ -2374,24 +2368,20 @@ fn encodeCodePredLayers(
     }
 }
 
-fn codepredFrameImpl(
-    eng: *CodePredImpl,
-    past_hidden_bf16: *const anyopaque,
-    c0_embed_bf16: ?*const anyopaque,
+pub export fn qwen3_omni_codepred_native_frame_c0(
+    eng_raw: ?*Qwen3OmniCodePredNativeEngine,
+    past_hidden_bf16_opt: ?*const anyopaque,
     c0: u32,
-    use_c0_q4: bool,
-    out_codes: [*]u32,
-    out_sum_embed_bf16: *anyopaque,
-) c_int {
-    if (!use_c0_q4 and c0_embed_bf16 == null) return -1;
-    if (use_c0_q4 and !eng.has_talker_codec_emb) return -1;
+    out_codes_opt: ?[*]u32,
+    out_sum_embed_bf16_opt: ?*anyopaque,
+) callconv(.c) c_int {
+    const eng = asCodePred(eng_raw) orelse return -1;
+    const past_hidden_bf16 = past_hidden_bf16_opt orelse return -1;
+    const out_codes = out_codes_opt orelse return -1;
+    const out_sum_embed_bf16 = out_sum_embed_bf16_opt orelse return -1;
+    if (!eng.has_talker_codec_emb) return -1;
 
     vc.copyToBuf(eng.b_past, 0, @as([*]const u8, @ptrCast(past_hidden_bf16))[0 .. 1024 * 2]);
-    if (!use_c0_q4) {
-        const c0_bytes = @as([*]const u8, @ptrCast(c0_embed_bf16.?))[0 .. 1024 * 2];
-        vc.copyToBuf(eng.b_h, 0, c0_bytes);
-        vc.copyToBuf(eng.b_sum_embed, 0, c0_bytes);
-    }
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
@@ -2400,11 +2390,7 @@ fn codepredFrameImpl(
 
     var ec = shim.EncoderCache{};
     const ce = vc.CmdEncoder.init(enc, &ec);
-
-    if (use_c0_q4) {
-        ce.runTg(eng.p_embed_c0_q4, .{ &eng.talker_codec_emb, eng.b_h, eng.b_sum_embed, c0 }, .{ 1, 1, 1 }, .{ 128, 1, 1 });
-    }
-
+    ce.runTg(eng.p_embed_c0_q4, .{ &eng.talker_codec_emb, eng.b_h, eng.b_sum_embed, c0 }, .{ 1, 1, 1 }, .{ 128, 1, 1 });
     encodeCodePredLayers(enc, &ec, eng, eng.b_past, 0);
 
     const eps: f32 = eng.rms_norm_eps;
@@ -2424,18 +2410,4 @@ fn codepredFrameImpl(
     @memcpy(out_codes[0..15], src_codes[0..15]);
     vc.copyFromBuf(@as([*]u8, @ptrCast(out_sum_embed_bf16))[0 .. 1024 * 2], eng.b_sum_embed, 0);
     return 0;
-}
-
-pub export fn qwen3_omni_codepred_native_frame_c0(
-    eng_raw: ?*Qwen3OmniCodePredNativeEngine,
-    past_hidden_bf16_opt: ?*const anyopaque,
-    c0: u32,
-    out_codes_opt: ?[*]u32,
-    out_sum_embed_bf16_opt: ?*anyopaque,
-) callconv(.c) c_int {
-    const eng = asCodePred(eng_raw) orelse return -1;
-    const past_hidden_bf16 = past_hidden_bf16_opt orelse return -1;
-    const out_codes = out_codes_opt orelse return -1;
-    const out_sum_embed_bf16 = out_sum_embed_bf16_opt orelse return -1;
-    return codepredFrameImpl(eng, past_hidden_bf16, null, c0, true, out_codes, out_sum_embed_bf16);
 }

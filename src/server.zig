@@ -96,7 +96,6 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     _ = io.async(warmupFromPromptDump, .{ allocator, io, server_config.port });
 
     std.log.info("Native Metal mode: starting engine loop", .{});
-    _ = memory_mod.autoMaxKvSize;
 
     const engine_config = engine.EngineConfig{
         .allocator = allocator,

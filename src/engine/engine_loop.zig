@@ -432,12 +432,10 @@ pub const EngineLoop = struct {
     ) !u32 {
         if (rep_ctx) |ctx| {
             req.sampler.context_tokens = ctx;
-            var res = if (@typeInfo(@TypeOf(logits)).pointer.is_const)
+            return if (@typeInfo(@TypeOf(logits)).pointer.is_const)
                 try req.sampler.sampleSlice(logits, self.allocator)
             else
                 try req.sampler.sampleSliceInPlace(logits, self.allocator);
-            defer res.deinit(self.allocator);
-            return res.token;
         }
         if (gen_config.temperature <= 0.0) return sampling_mod.argmaxSlice(logits);
         return sampling_mod.sampleFastF32(logits, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
@@ -1090,9 +1088,7 @@ pub const EngineLoop = struct {
         self.recordCachedPromptTokens(nd, req, 0);
         while (true) {
             try self.prepareGuided(req);
-            var res = try req.sampler.sampleSliceInPlace(logits_buf, self.allocator);
-            defer res.deinit(self.allocator);
-            const token = res.token;
+            const token = try req.sampler.sampleSliceInPlace(logits_buf, self.allocator);
 
             if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
             req.token_count += 1;

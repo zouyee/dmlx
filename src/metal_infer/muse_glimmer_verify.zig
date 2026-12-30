@@ -321,8 +321,6 @@ const MuseEngineImpl = struct {
     b_taps: ?*anyopaque = null,
     b_taps_bf16: ?*anyopaque = null,
     residency_set: ?*anyopaque = null,
-    last_logits_rows: i32 = 0,
-    last_logits_softcapped: i32 = 0,
 
     legacy_qmm: bool = false,
     prof_flag: bool = false,
@@ -1772,7 +1770,6 @@ fn runForwardImpl(
     mtl.dmlx_mtl_release(enc.?);
     enc = null;
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb.?, "muse_glimmer_forward") != 0) {
-        eng.last_logits_rows = 0;
         return -3;
     }
     if (use_paged_kv and !is_spec_a) {
@@ -1789,9 +1786,6 @@ fn runForwardImpl(
             .{ p_qkvg, p_attn, p_o, p_n1, p_sw, p_dn, p_n2, p_lm, p_qkvg + p_attn + p_o + p_n1 + p_sw + p_dn + p_n2 + p_lm },
         );
     }
-
-    eng.last_logits_rows = if (use_fused_lm_argmax or use_fused_lm_sample) 0 else lm_rows;
-    eng.last_logits_softcapped = if (applied_softcap) 1 else 0;
 
     if (commit_spec) |cs| {
         if (cs.out_acc_len_a) |p| p.* = 0;
@@ -2266,7 +2260,8 @@ pub export fn muse_glimmer_native_reset_kv(eng_opt: ?*c_api.OpaqueHandle) callco
 }
 
 pub export fn muse_glimmer_native_rollback_kv(eng_opt: ?*c_api.OpaqueHandle, new_pos: i32) callconv(.c) void {
-    muse_glimmer_native_rollback_kv_slot(eng_opt, 0, new_pos);
+    const eng = fromHandle(eng_opt) orelse return;
+    muse_glimmer_native_rollback_kv_slot(eng_opt, eng.active_slot, new_pos);
 }
 
 pub export fn muse_glimmer_native_rollback_kv_slot(eng_opt: ?*c_api.OpaqueHandle, slot: i32, new_pos: i32) callconv(.c) void {
@@ -2274,18 +2269,6 @@ pub export fn muse_glimmer_native_rollback_kv_slot(eng_opt: ?*c_api.OpaqueHandle
     if (slot == 0 and eng.paged_kv_engaged and new_pos >= 0) {
         if (eng.paged_kv) |pkv| pkv.rollbackTo(@intCast(new_pos));
     }
-}
-
-pub export fn muse_glimmer_native_forward(
-    eng_opt: ?*c_api.OpaqueHandle,
-    inputs_f32: ?[*]const f32,
-    n_tokens: i32,
-    start_pos: i32,
-    out_logits_f32: ?[*]f32,
-    out_taps_f32: ?[*]f32,
-) callconv(.c) i32 {
-    const eng = fromHandle(eng_opt) orelse return -1;
-    return runForwardImpl(eng, null, inputs_f32, n_tokens, start_pos, 0, out_logits_f32, null, null, out_taps_f32, 0, 0, null, null, null, null);
 }
 
 pub export fn muse_glimmer_native_forward_embeds(
@@ -2768,7 +2751,6 @@ pub export fn muse_glimmer_native_prefill_ane(
     };
     const rc = ane_split_mod.runPrefillPipeline(ane, queue, eng.layers.len, na, nb, &ctx, Hooks, "muse_glimmer_prefill_ane");
     if (rc != 0) {
-        if (rc == -3) eng.last_logits_rows = 0;
         drainQueue(eng);
         return if (rc == -3) -3 else -1;
     }
@@ -2778,8 +2760,6 @@ pub export fn muse_glimmer_native_prefill_ane(
         pkv.committed_tokens = @intCast(start_pos + n_tokens);
     }
     if (compute_logits != 0) {
-        eng.last_logits_rows = 1;
-        eng.last_logits_softcapped = if (ctx.applied_softcap) 1 else 0;
         if (out_logits_f32) |dst| {
             const vu: usize = @intCast(V);
             @memcpy(dst[0..vu], vc.bufConstPtr(f32, eng.b_logits)[0..vu]);

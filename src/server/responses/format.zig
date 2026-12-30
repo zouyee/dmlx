@@ -304,13 +304,6 @@ pub fn formatTextDeltaInto(
     try out.appendSlice(allocator, "\"}");
 }
 
-pub fn textDeltaPayload(allocator: std.mem.Allocator, resp_id: []const u8, msg_id: []const u8, delta: []const u8) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try formatTextDeltaInto(&out, allocator, resp_id, msg_id, delta);
-    return out.toOwnedSlice(allocator);
-}
-
 pub fn textDonePayload(allocator: std.mem.Allocator, resp_id: []const u8, msg_id: []const u8, text: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -483,9 +476,10 @@ test "buildResponseObject maps length finish to incomplete" {
 
 test "SSE payload builders escape content" {
     const allocator = std.testing.allocator;
-    const delta = try textDeltaPayload(allocator, "resp_1", "msg_1", "a\"b\nc");
-    defer allocator.free(delta);
-    try std.testing.expect(std.mem.indexOf(u8, delta, "a\\\"b\\nc") != null);
+    var delta = std.ArrayList(u8).empty;
+    defer delta.deinit(allocator);
+    try formatTextDeltaInto(&delta, allocator, "resp_1", "msg_1", "a\"b\nc");
+    try std.testing.expect(std.mem.indexOf(u8, delta.items, "a\\\"b\\nc") != null);
 
     const done = try itemDonePayload(allocator, "resp_1", "{\"type\":\"function_call\"}", 2);
     defer allocator.free(done);

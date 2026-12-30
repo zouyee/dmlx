@@ -51,10 +51,6 @@ pub const Preflight = struct {
         if (self.macos_version) |v| allocator.free(v);
         if (self.chip) |c| allocator.free(c);
     }
-
-    pub fn isSupported(self: Preflight) bool {
-        return self.macos_ok and self.arm64_ok and self.metal_ok;
-    }
 };
 
 /// Collect hardware, OS, memory, and Metal readiness once so both `dmlx doctor`

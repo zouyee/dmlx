@@ -462,10 +462,6 @@ pub fn adaptivePrefillChunkSizeForMoeSingleHalf(total_ram_bytes: usize, num_expe
     return adaptivePrefillChunkSizeForMoe(total_ram_bytes, num_experts);
 }
 
-pub fn adaptivePrefillChunkSize(total_ram_bytes: usize) usize {
-    return adaptivePrefillChunkSizeForMoe(total_ram_bytes, 1);
-}
-
 /// Resolve effective native prefill chunk size for a model with `num_experts`
 /// and optional Apple NAX hardware. Priority: `DMLX_PREFILL_CHUNK` > auto tier.
 pub fn prefillChunkSizeForDevice(num_experts: usize, has_nax: bool) PrefillChunkConfig {
@@ -628,11 +624,8 @@ export fn dmlx_runtime_metal_mpp_enabled() c_int {
 // Tests
 // ------------------------------------------------------------------
 
-test "adaptivePrefillChunkSize scales with Mac unified RAM" {
+test "adaptivePrefillChunkSizeForDevice scales with Mac unified RAM" {
     const gib: usize = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(usize, 128), adaptivePrefillChunkSize(16 * gib));
-    try std.testing.expectEqual(@as(usize, 256), adaptivePrefillChunkSize(24 * gib));
-    try std.testing.expectEqual(@as(usize, 256), adaptivePrefillChunkSize(48 * gib));
     try std.testing.expectEqual(@as(usize, 128), adaptivePrefillChunkSizeForDevice(16 * gib, 1, true));
     try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkSizeForDevice(32 * gib, 1, true));
     try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkSizeForMoe(16 * gib, 128));

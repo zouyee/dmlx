@@ -20,7 +20,6 @@ pub const server_metrics_tests = @import("server/metrics.zig");
 pub const embed_queue_tests = @import("engine/embed_queue.zig");
 pub const grammar_tests = @import("grammar/mod.zig");
 pub const memory_tests = @import("memory.zig");
-pub const memory_property_tests = @import("tests/memory_property_tests.zig");
 pub const benchmark_tests = @import("benchmark.zig");
 
 pub const tool_calling_tests = @import("tool_calling.zig");
@@ -111,7 +110,6 @@ test {
     _ = embed_queue_tests;
     _ = grammar_tests;
     _ = memory_tests;
-    _ = memory_property_tests;
     _ = benchmark_tests;
 
     _ = tool_calling_tests;

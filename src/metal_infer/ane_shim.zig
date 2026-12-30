@@ -83,31 +83,6 @@ pub fn available() bool {
     return c_api.dmlx_ane_shim_available() != 0;
 }
 
-pub const Surface = struct {
-    raw: c_api.DmlxAneSurfaceHandle = .{},
-
-    pub fn init(mtl_dev: *anyopaque, rows: u32, width: u32, is_int8: bool) !Surface {
-        var s: c_api.DmlxAneSurfaceHandle = .{};
-        if (c_api.dmlx_ane_shim_make_surface(mtl_dev, rows, width, if (is_int8) 1 else 0, &s) != 0) {
-            return error.AneSurfaceCreateFailed;
-        }
-        return .{ .raw = s };
-    }
-
-    pub fn deinit(self: *Surface) void {
-        c_api.dmlx_ane_shim_free_surface(&self.raw);
-    }
-};
-
-pub const Model = struct {
-    handle: *c_api.DmlxAneModelHandle,
-    qos: u32 = 21,
-
-    pub fn deinit(self: *Model) void {
-        c_api.dmlx_ane_shim_destroy(self.handle, self.qos);
-    }
-};
-
 pub const InflightGate = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,

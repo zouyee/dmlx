@@ -295,17 +295,6 @@ kernel void mm_act(
     else Y[gid] = mm_silu(x);
 }
 
-kernel void mm_swiglu(
-    device const float* G [[buffer(0)]],
-    device const float* U [[buffer(1)]],
-    device float*       Y [[buffer(2)]],
-    constant int32_t& count [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (int32_t(gid) >= count) return;
-    Y[gid] = mm_silu(G[gid]) * U[gid];
-}
-
 kernel void mm_geglu(
     device const float* G [[buffer(0)]],
     device const float* U [[buffer(1)]],
