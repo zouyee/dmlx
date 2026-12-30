@@ -1272,38 +1272,6 @@ inline void q4_split_store(
     oa[0] = acc0a; oa[1] = acc0b; ob[0] = acc1a; ob[1] = acc1b;
 }
 
-inline void q4_paged_hq8_4tok_step(
-    float4 q0a, float4 q0b, float4 q1a, float4 q1b,
-    const device char* k_blk, const device char* v_blk,
-    const device half* block_scales, size_t sc_base, uint t0, uint hk, uint d0,
-    thread float& m0, thread float& l0, thread float& m1, thread float& l1,
-    thread float4& acc0a, thread float4& acc0b, thread float4& acc1a, thread float4& acc1b
-) {
-    float sc0[4], sc1[4];
-    #pragma unroll
-    for (uint j = 0u; j < 4u; ++j) {
-        const uint t = t0 + j;
-        const float ksc = float(block_scales[sc_base + (size_t)t * 2u + hk]);
-        const device char4* kp = (const device char4*)(k_blk + (size_t)(t * 2u + hk) * 256u + d0);
-        const float4 ka = float4(kp[0]), kb = float4(kp[1]);
-        sc0[j] = simd_sum(dot(q0a, ka) + dot(q0b, kb)) * ksc;
-        sc1[j] = simd_sum(dot(q1a, ka) + dot(q1b, kb)) * ksc;
-    }
-    float alpha0, alpha1; float4 p0, p1;
-    q4_split_4tok_softmax(sc0, sc1, m0, l0, m1, l1, alpha0, p0, alpha1, p1);
-    acc0a *= alpha0; acc0b *= alpha0; acc1a *= alpha1; acc1b *= alpha1;
-    const float p0a[4] = { p0.x, p0.y, p0.z, p0.w }, p1a[4] = { p1.x, p1.y, p1.z, p1.w };
-    #pragma unroll
-    for (uint j = 0u; j < 4u; ++j) {
-        const uint t = t0 + j;
-        const float vsc = float(block_scales[sc_base + (16u + (size_t)t) * 2u + hk]);
-        const device char4* vp = (const device char4*)(v_blk + (size_t)(t * 2u + hk) * 256u + d0);
-        const float4 va = float4(vp[0]), vb = float4(vp[1]);
-        acc0a = fma(p0a[j] * vsc, va, acc0a); acc0b = fma(p0a[j] * vsc, vb, acc0b);
-        acc1a = fma(p1a[j] * vsc, va, acc1a); acc1b = fma(p1a[j] * vsc, vb, acc1b);
-    }
-}
-
 inline void q4_split_4tok_bf16_step(
     float4 q0a, float4 q0b, float4 q1a, float4 q1b,
     const device bfloat* pk_base, const device bfloat* k_base,
@@ -1418,93 +1386,6 @@ kernel void q4_full_dense_tree_sdpa_split(
     uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     q4_full_tree_sdpa_split_impl<false>(q_in, k_slab, v_slab, row_parent, nullptr, part_o, part_ml, S, old_kv_len, kv_cap, 0u, 0u, prefix_k_slab, prefix_v_slab, prefix_len, prefix_cap, tid3, tgid);
-}
-
-// Unified Split-K (NSPLIT=8) Paged Hadamard-Q8 SDPA for Qwen4 (dense or QSA sparse,
-// causal prefill or tree verify) directly reading PagedKvStore 16 KiB-aligned chunks.
-// Grid: (2 kv_heads, S, 8 splits), TG: (128, 1, 1).
-kernel void q4_full_sdpa_split_paged_hq8(
-    const device bfloat* q_rot [[buffer(0)]],
-    const device DmlxKvChunkPtr* chunks [[buffer(1)]],
-    const device uint* slot_table [[buffer(2)]],
-    const device half* block_scales [[buffer(3)]],
-    const device bfloat* tail_k_rot [[buffer(4)]],
-    const device bfloat* tail_v_rot [[buffer(5)]],
-    const device int* row_parent [[buffer(6)]],
-    const device int* top_blocks [[buffer(7)]],
-    device float* part_o [[buffer(8)]],
-    device float2* part_ml [[buffer(9)]],
-    constant uint* params [[buffer(10)]],
-    uint3 tid3 [[thread_position_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]])
-{
-    const uint sg = tid3.x >> 5u, lane = tid3.x & 31u, d0 = lane * 8u;
-    const uint hk = tgid.x, s = tgid.y, sp = tgid.z;
-    const uint S = params[0], n_phys_blocks = params[1], block_topk = params[2];
-    const uint is_sparse = params[3], is_tree = params[4], tail_len = params[5];
-    if (s >= S || hk >= 2u || sp >= 8u) return;
-
-    const uint h_a = hk * 8u + sg * 2u, h_b = h_a + 1u;
-    const device bfloat4* qa_ptr = (const device bfloat4*)(q_rot + (s * 16u + h_a) * 256u + d0);
-    const device bfloat4* qb_ptr = (const device bfloat4*)(q_rot + (s * 16u + h_b) * 256u + d0);
-    const float4 q0a = float4(qa_ptr[0]) * 0.0625f, q0b = float4(qa_ptr[1]) * 0.0625f;
-    const float4 q1a = float4(qb_ptr[0]) * 0.0625f, q1b = float4(qb_ptr[1]) * 0.0625f;
-    float4 acc0a = float4(0.0f), acc0b = float4(0.0f), acc1a = float4(0.0f), acc1b = float4(0.0f);
-    float m0 = -1e38f, l0 = 0.0f, m1 = -1e38f, l1 = 0.0f;
-
-    if (is_sparse != 0u) {
-        const device int* tb = top_blocks + (size_t)s * (size_t)block_topk;
-        const uint b_start = (sp * block_topk) >> 3u, b_end = ((sp + 1u) * block_topk) >> 3u;
-        for (uint bi = b_start; bi < b_end; ++bi) {
-            const int raw_qb = tb[bi];
-            if (raw_qb < 0) continue;
-            const uint qsa_blk = uint(raw_qb);
-            const uint pblk = qsa_blk >> 2u;
-            if (pblk >= n_phys_blocks) continue;
-            const uint phys_slot = slot_table[pblk];
-            if (phys_slot == 0xFFFFFFFFu) continue;
-            const uint cid = phys_slot >> 6u;
-            if (cid >= 4096u || chunks[cid].data == nullptr) continue;
-            const device uchar* slot_base = chunks[cid].data + (size_t)(phys_slot & 63u) * 16384u;
-            q4_paged_hq8_4tok_step(q0a, q0b, q1a, q1b,
-                (const device char*)slot_base, (const device char*)(slot_base + 8192u),
-                block_scales, (size_t)pblk * 64u, (qsa_blk & 3u) * 4u, hk, d0,
-                m0, l0, m1, l1, acc0a, acc0b, acc1a, acc1b);
-        }
-    } else {
-        const uint b_start = (sp * n_phys_blocks) >> 3u, b_end = ((sp + 1u) * n_phys_blocks) >> 3u;
-        for (uint pblk = b_start; pblk < b_end; ++pblk) {
-            const uint phys_slot = slot_table[pblk];
-            if (phys_slot == 0xFFFFFFFFu) continue;
-            const uint cid = phys_slot >> 6u;
-            if (cid >= 4096u || chunks[cid].data == nullptr) continue;
-            const device uchar* slot_base = chunks[cid].data + (size_t)(phys_slot & 63u) * 16384u;
-            const device char* k_blk = (const device char*)slot_base;
-            const device char* v_blk = (const device char*)(slot_base + 8192u);
-            const size_t sc_base = (size_t)pblk * 64u;
-            for (uint sub = 0u; sub < 4u; ++sub) {
-                q4_paged_hq8_4tok_step(q0a, q0b, q1a, q1b, k_blk, v_blk, block_scales, sc_base, sub * 4u, hk, d0,
-                    m0, l0, m1, l1, acc0a, acc0b, acc1a, acc1b);
-            }
-        }
-    }
-    if (sp == 7u) {
-        const ulong anc_mask = (is_tree != 0u) ? q4_build_anc_mask(row_parent, s, S) : 0ul;
-        const uint total_tail = tail_len + S;
-        for (uint ti = 0u; ti < total_tail; ++ti) {
-            if (ti >= tail_len) {
-                const uint r = ti - tail_len;
-                if (is_tree != 0u) {
-                    if (r >= 64u || (anc_mask & (1ul << r)) == 0ul) continue;
-                } else if (r > s) {
-                    continue;
-                }
-            }
-            const size_t t_off = ((size_t)ti * 2u + (size_t)hk) * 256u;
-            q4_split_1tok_update(q0a, q0b, q1a, q1b, tail_k_rot + t_off, tail_v_rot + t_off, d0, m0, l0, m1, l1, acc0a, acc0b, acc1a, acc1b);
-        }
-    }
-    q4_split_store(part_o, part_ml, s, h_a, h_b, sp, d0, lane, m0, l0, m1, l1, acc0a, acc0b, acc1a, acc1b);
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,7 +1855,7 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
 
 
 
-template <uint NSPLIT, bool INV_WHT>
+template <uint NSPLIT>
 kernel void q4_merge_gate_tpl(
     const device float* part_o [[buffer(0)]], const device float2* part_ml [[buffer(1)]],
     const device bfloat* all_proj [[buffer(2)]], device bfloat* out [[buffer(3)]],
@@ -1984,24 +1865,15 @@ kernel void q4_merge_gate_tpl(
     const uint d = tid3.x, h = tgid.x, s = tgid.y;
     if (s >= S || h >= 16u) return;
     const size_t base_slot = ((size_t)s * 16u + (size_t)h) * NSPLIT;
-    float a_f = dmlx_splitk_merge_elem<NSPLIT, false>(part_o, part_ml, base_slot, 256u, d);
-    if (INV_WHT) {
-        threadgroup float wbuf[256];
-        wbuf[d] = a_f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        dmlx_wht256_tg(wbuf, d);
-        a_f = wbuf[d];
-    }
-    bfloat a_val = bfloat(a_f);
-    bfloat gs = bfloat(1.0f / (1.0f + exp(-float(all_proj[s * all_proj_cols + h * 512u + 256u + d]))));
+    const float a_f = dmlx_splitk_merge_elem<NSPLIT, false>(part_o, part_ml, base_slot, 256u, d);
+    const bfloat a_val = bfloat(a_f);
+    const bfloat gs = bfloat(1.0f / (1.0f + exp(-float(all_proj[s * all_proj_cols + h * 512u + 256u + d]))));
     out[(s * 16u + h) * 256u + d] = bfloat(float(a_val) * float(gs));
 }
 
-template [[host_name("q4_full_qsa_tree_sdpa_merge_gate")]] kernel void q4_merge_gate_tpl<8u, false>(
+template [[host_name("q4_full_qsa_tree_sdpa_merge_gate")]] kernel void q4_merge_gate_tpl<8u>(
     const device float*, const device float2*, const device bfloat*, device bfloat*, constant uint&, constant uint&, uint3, uint3);
-template [[host_name("q4_full_qsa_tree_sdpa_merge_gate_16")]] kernel void q4_merge_gate_tpl<16u, false>(
-    const device float*, const device float2*, const device bfloat*, device bfloat*, constant uint&, constant uint&, uint3, uint3);
-template [[host_name("q4_full_qsa_tree_sdpa_merge_gate_hq8")]] kernel void q4_merge_gate_tpl<8u, true>(
+template [[host_name("q4_full_qsa_tree_sdpa_merge_gate_16")]] kernel void q4_merge_gate_tpl<16u>(
     const device float*, const device float2*, const device bfloat*, device bfloat*, constant uint&, constant uint&, uint3, uint3);
 
 kernel void q4_kv_compact(

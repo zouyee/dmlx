@@ -30,6 +30,7 @@ pub const DmlxGqaDecode = struct {
     rt: ?*rt_mod.c_api.DmlxMetalRuntime = null,
     dev: ?*anyopaque = null,
     queue: ?*anyopaque = null,
+    lib: ?*anyopaque = null,
 
     pso_bf16_split_128: ?*anyopaque = null,
     pso_bf16_combine_128: ?*anyopaque = null,
@@ -48,8 +49,22 @@ pub const DmlxGqaDecode = struct {
         shim.release(&self.pso_bf16_split_256);
         shim.release(&self.pso_bf16_combine_128);
         shim.release(&self.pso_bf16_split_128);
+        shim.release(&self.lib);
         shim.release(&self.queue);
         shim.release(&self.dev);
+    }
+
+    fn ensureHd256(self: *DmlxGqaDecode) bool {
+        if (self.pso_bf16_split_256 != null and self.pso_bf16_combine_256 != null) return true;
+        const dev = self.dev orelse return false;
+        const lib = self.lib orelse return false;
+        if (self.pso_bf16_split_256 == null) {
+            self.pso_bf16_split_256 = shim.makePso(dev, lib, "dmlx_gqa_decode_bf16_split_hd256", "metal_gqa_decode") orelse return false;
+        }
+        if (self.pso_bf16_combine_256 == null) {
+            self.pso_bf16_combine_256 = shim.makePso(dev, lib, "dmlx_gqa_decode_bf16_combine_hd256", "metal_gqa_decode") orelse return false;
+        }
+        return true;
     }
 
     fn ensureSplitScratch(self: *DmlxGqaDecode, num_q_heads: u32, head_dim: u32) bool {
@@ -86,13 +101,16 @@ fn createImpl(
     const raw_queue = borrowed_queue orelse return null;
 
     const lib = shim.compileLibraryHelpersOnly(raw_dev, shaders.dmlx_shader_metal_gqa_decode(), true, 3, 2, "metal_gqa_decode") orelse return null;
-    defer shim.c_api.dmlx_mtl_release(lib);
 
-    const g = std.heap.c_allocator.create(DmlxGqaDecode) catch return null;
+    const g = std.heap.c_allocator.create(DmlxGqaDecode) catch {
+        shim.c_api.dmlx_mtl_release(lib);
+        return null;
+    };
     g.* = .{
         .rt = rt,
         .dev = shim.retain(raw_dev),
         .queue = shim.retain(raw_queue),
+        .lib = lib,
     };
     errdefer {
         g.deinit();
@@ -111,18 +129,6 @@ fn createImpl(
         return null;
     };
     g.pso_bf16_combine_128 = p1;
-    const p4 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_bf16_split_hd256", "metal_gqa_decode") orelse {
-        g.deinit();
-        std.heap.c_allocator.destroy(g);
-        return null;
-    };
-    g.pso_bf16_split_256 = p4;
-    const p5 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_bf16_combine_hd256", "metal_gqa_decode") orelse {
-        g.deinit();
-        std.heap.c_allocator.destroy(g);
-        return null;
-    };
-    g.pso_bf16_combine_256 = p5;
     return g;
 }
 
@@ -166,6 +172,7 @@ pub export fn dmlx_gqa_decode_encode_bf16(
     const group = num_q_heads / num_kv_heads;
     if (group < 1 or group > 8) return -1;
     if (head_dim != 128 and head_dim != 256) return -1;
+    if (head_dim == 256 and !g.ensureHd256()) return -1;
     if (kv_len == 0) return -1;
     if (!g.ensureSplitScratch(num_q_heads, head_dim)) return -1;
 

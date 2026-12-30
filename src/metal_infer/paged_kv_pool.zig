@@ -201,6 +201,7 @@ pub const PagedKvPipelines = struct {
     p_sdpa_split: ?*anyopaque = null,
     p_sdpa_merge: ?*anyopaque = null,
     p_sdpa_merge_gated_f16: ?*anyopaque = null,
+    p_sdpa_merge_gated_bf16: ?*anyopaque = null,
     p_prefill_mma_bf16: ?*anyopaque = null,
     p_prefill_mma_bf16_gate: ?*anyopaque = null,
     p_prefill_mma_f16_gate: ?*anyopaque = null,
@@ -225,7 +226,7 @@ pub const PagedKvPipelines = struct {
     }
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, head_dim: u16, tag: [*:0]const u8) !PagedKvPipelines {
-        const names: [16][*:0]const u8 = switch (head_dim) {
+        const names: [17][*:0]const u8 = switch (head_dim) {
             128 => .{
                 "dmlx_kv_wht_rows_128",
                 "dmlx_kv_seal_block_hq8_128",
@@ -234,6 +235,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_sdpa_split_hq8_128",
                 "dmlx_kv_paged_sdpa_merge_hq8_128",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128",
+                "dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_128",
                 "dmlx_kv_paged_promote_tail_128",
                 "dmlx_kv_paged_tail_copy",
                 "dmlx_kv_paged_tail_gather",
@@ -252,6 +254,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_sdpa_split_hq8_256",
                 "dmlx_kv_paged_sdpa_merge_hq8_256",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256",
+                "dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_256",
                 "dmlx_kv_paged_promote_tail_256",
                 "dmlx_kv_paged_tail_copy",
                 "dmlx_kv_paged_tail_gather",
@@ -270,6 +273,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_sdpa_split_hq8_512",
                 "dmlx_kv_paged_sdpa_merge_hq8_512",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512",
+                "dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_512",
                 "dmlx_kv_paged_promote_tail_512",
                 "dmlx_kv_paged_tail_copy",
                 "dmlx_kv_paged_tail_gather",
@@ -282,8 +286,8 @@ pub const PagedKvPipelines = struct {
             },
             else => return error.UnsupportedHeadDim,
         };
-        var psos: [16]?*anyopaque = .{null} ** 16;
-        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 16, tag);
+        var psos: [17]?*anyopaque = .{null} ** 17;
+        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 17, tag);
         var out = PagedKvPipelines{
             .head_dim = head_dim,
             .p_wht_rows = psos[0],
@@ -293,15 +297,16 @@ pub const PagedKvPipelines = struct {
             .p_sdpa_split = psos[4],
             .p_sdpa_merge = psos[5],
             .p_sdpa_merge_gated_f16 = psos[6],
-            .p_promote_tail = psos[7],
-            .p_tail_copy = psos[8],
-            .p_tail_gather = psos[9],
-            .p_topk_blocks = psos[10],
-            .p_expand_super = psos[11],
-            .p_remap_cand = psos[12],
-            .p_prefill_mma_bf16 = psos[13],
-            .p_prefill_mma_bf16_gate = psos[14],
-            .p_prefill_mma_f16_gate = psos[15],
+            .p_sdpa_merge_gated_bf16 = psos[7],
+            .p_promote_tail = psos[8],
+            .p_tail_copy = psos[9],
+            .p_tail_gather = psos[10],
+            .p_topk_blocks = psos[11],
+            .p_expand_super = psos[12],
+            .p_remap_cand = psos[13],
+            .p_prefill_mma_bf16 = psos[14],
+            .p_prefill_mma_bf16_gate = psos[15],
+            .p_prefill_mma_f16_gate = psos[16],
         };
         for (psos) |p| {
             if (p == null) {
@@ -2531,7 +2536,7 @@ pub const PagedKvStore = struct {
             const g_off = go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16);
             const mprm = [6]u32{ n_heads, sub_s, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset, n_splits };
             ce.runTgB(
-                psos.p_sdpa_merge_gated_f16,
+                if (go.out_is_f16) psos.p_sdpa_merge_gated_f16 else psos.p_sdpa_merge_gated_bf16,
                 .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), vc.bo(go.gate_buf, g_off), mprm },
                 .{ n_heads, sub_s, 1 },
                 .{ psos.tgWidth(), 1, 1 },
@@ -3799,6 +3804,96 @@ test "PagedKvStore promoteFromHeadMajorSlabs and gated/ungated tiled SDPA parity
     const packed_tail2 = try store.packTailBytes(alloc);
     defer alloc.free(packed_tail2);
     try std.testing.expectEqualSlices(u8, packed_tail, packed_tail2);
+
+    // Verify `is_sparse == 2` (4-token QSA sub-blocks) + gated BF16 merge parity.
+    const qsa_topk: u32 = 4;
+    const sel_qsa = [_]i32{ 0, 3, 5, 6 }; // tokens [0..3], [12..15], [20..23], [24..27]
+    const b_qsa_tb = shim.allocBuf(dev, @as(usize, S) * qsa_topk * @sizeOf(i32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qsa_tb);
+    const tb_host = vc.bufPtr(i32, b_qsa_tb);
+    for (0..S) |s| {
+        for (0..qsa_topk) |bi| tb_host[s * qsa_topk + bi] = sel_qsa[bi];
+    }
+    var cb2: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.OutOfMemory;
+    defer shim.release(&cb2);
+    var enc2: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb2, 0) orelse return error.OutOfMemory;
+    var ec2 = shim.EncoderCache{};
+    ly.bindChunkResources(enc2.?, false);
+    const ce2 = vc.CmdEncoder.init(enc2.?, &ec2);
+    const sdp2 = DmlxKvPagedSdpaParams{
+        .S = S,
+        .n_heads = n_heads,
+        .n_kv_heads = n_kv_heads,
+        .n_blocks = store.sealed_blocks,
+        .block_topk = qsa_topk,
+        .slot_bytes = @intCast(store.geom.blockDataBytes()),
+        .v_byte_off = @intCast(store.geom.vByteOffset()),
+        .has_v = 1,
+        .tail_len = store.tailLen(),
+        .tail_cap = store.tailLen(),
+        .is_sparse = 2,
+        .is_tree = 1,
+        .attn_scale = scale,
+        .n_splits = 4,
+    };
+    ce2.runTgB(
+        psos.p_sdpa_split,
+        .{ b_q_rot, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, b_qsa_tb, vc.bo(ly.b_tail_k, tail_rot_off), vc.bo(ly.b_tail_v, tail_rot_off), b_par, scratch.b_part_o, scratch.b_part_ml, sdp2 },
+        .{ n_kv_heads, S, 4 },
+        .{ 32, gqa, 1 },
+    );
+    const mprm2 = [6]u32{ n_heads, S, gate_stride, 2 * hd, hd, 4 };
+    ce2.runTgB(psos.p_sdpa_merge_gated_bf16, .{ scratch.b_part_o, scratch.b_part_ml, b_out, b_gate, mprm2 }, .{ n_heads, S, 1 }, .{ psos.tgWidth(), 1, 1 });
+    mtl.dmlx_mtl_enc_end(enc2);
+    shim.release(&enc2);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb2, "test_paged_qsa_subblk"));
+
+    const out_bf16 = vc.bufConstPtr(u16, b_out);
+    var dot2: f64 = 0;
+    var na2: f64 = 0;
+    var nb2: f64 = 0;
+    var sel_toks: [qsa_topk * 4 + 5]usize = undefined;
+    var n_sel: usize = 0;
+    for (sel_qsa) |qb| {
+        for (0..4) |j| {
+            sel_toks[n_sel] = @as(usize, @intCast(qb)) * 4 + j;
+            n_sel += 1;
+        }
+    }
+    for (32..old_kv) |t| {
+        sel_toks[n_sel] = t;
+        n_sel += 1;
+    }
+    for (0..S) |s| {
+        for (0..n_heads) |h| {
+            const hk = h / gqa;
+            var scs: [qsa_topk * 4 + 5]f32 = undefined;
+            var msc: f32 = -std.math.inf(f32);
+            for (0..n_sel) |ti| {
+                const t = sel_toks[ti];
+                var dp: f32 = 0;
+                for (0..hd) |d| dp += q_ref[(s * n_heads + h) * hd + d] * k_ref[(hk * old_kv + t) * hd + d];
+                scs[ti] = dp * scale;
+                if (scs[ti] > msc) msc = scs[ti];
+            }
+            var lsum2: f32 = 0;
+            for (0..n_sel) |ti| {
+                scs[ti] = @exp(scs[ti] - msc);
+                lsum2 += scs[ti];
+            }
+            for (0..hd) |d| {
+                var acc: f32 = 0;
+                for (0..n_sel) |ti| acc += (scs[ti] / lsum2) * v_ref[(hk * old_kv + sel_toks[ti]) * hd + d];
+                const gv = g_ref[(s * n_heads + h) * hd + d];
+                const exp_v: f64 = @as(f64, acc) / (1.0 + @exp(-@as(f64, gv)));
+                const got_v: f64 = fromBf16(out_bf16[(s * n_heads + h) * hd + d]);
+                dot2 += exp_v * got_v;
+                na2 += exp_v * exp_v;
+                nb2 += got_v * got_v;
+            }
+        }
+    }
+    try std.testing.expect(dot2 / (@sqrt(na2) * @sqrt(nb2)) > 0.999);
 }
 
 test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offset promote, and chunk reclaim" {

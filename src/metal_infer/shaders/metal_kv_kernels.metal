@@ -875,6 +875,84 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
     if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = best_score;
 }
 
+// Cooperative TG burst load + block-level online softmax for N_TOKS (4 for QSA sub-block, 16 for full block).
+template <uint HD, uint N_TOKS, uint V4, uint STRIDE16>
+static inline void dmlx_kv_paged_sdpa_hq8_tg_step(
+    const device char *k_blk,
+    const device char *v_blk,
+    const device half *block_scales,
+    size_t sc_blk_base,
+    uint sub_t0,
+    uint hk,
+    uint n_kv_heads,
+    uint has_v,
+    uint tid,
+    uint nt,
+    uint u4_col,
+    uint u4_sub,
+    float4 q0,
+    float4 q1,
+    threadgroup uint4 (*ks_tg)[STRIDE16],
+    threadgroup uint4 (*vs_tg)[STRIDE16],
+    threadgroup half *ksc_tg,
+    threadgroup half *vsc_tg,
+    thread float &m_i,
+    thread float &l_i,
+    thread float4 &o0,
+    thread float4 &o1
+) {
+    constexpr uint PLANE_U4 = N_TOKS * STRIDE16;
+    const uint total_u4 = (has_v != 0u) ? (2u * PLANE_U4) : PLANE_U4;
+    for (uint idx = tid; idx < total_u4; idx += nt) {
+        const bool is_v = (idx >= PLANE_U4);
+        const uint loc = is_v ? (idx - PLANE_U4) : idx;
+        const uint j = loc / STRIDE16;
+        const uint c16 = loc % STRIDE16;
+        const size_t tok_off = ((size_t)(sub_t0 + j) * (size_t)n_kv_heads + (size_t)hk) * (size_t)HD + (c16 << 4u);
+        if (!is_v) {
+            ks_tg[j][c16] = *((const device uint4 *)(k_blk + tok_off));
+        } else {
+            vs_tg[j][c16] = *((const device uint4 *)(v_blk + tok_off));
+        }
+    }
+    if (tid < N_TOKS) {
+        const uint t = sub_t0 + tid;
+        const half ks_h = block_scales[sc_blk_base + (size_t)t * (size_t)n_kv_heads + (size_t)hk];
+        ksc_tg[tid] = ks_h;
+        vsc_tg[tid] = (has_v != 0u)
+            ? block_scales[sc_blk_base + (16u + (size_t)t) * (size_t)n_kv_heads + (size_t)hk]
+            : ks_h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sc_arr[N_TOKS];
+    float bmax = -1e38f;
+    #pragma unroll
+    for (uint j = 0u; j < N_TOKS; ++j) {
+        const uint4 kw = ks_tg[j][u4_col];
+        float dot_p = dot(q0, float4(as_type<char4>(kw[u4_sub])));
+        if (V4 >= 2u) dot_p += dot(q1, float4(as_type<char4>(kw[u4_sub + 1u])));
+        const float sc = simd_sum(dot_p) * float(ksc_tg[j]);
+        sc_arr[j] = sc;
+        bmax = max(bmax, sc);
+    }
+    const float m_new = max(m_i, bmax);
+    const float alpha = fast::exp2(m_i - m_new);
+    o0 *= alpha;
+    if (V4 >= 2u) o1 *= alpha;
+    l_i *= alpha;
+    m_i = m_new;
+    #pragma unroll
+    for (uint j = 0u; j < N_TOKS; ++j) {
+        const float pv = fast::exp2(sc_arr[j] - m_new);
+        l_i += pv;
+        const float pvs = pv * float(vsc_tg[j]);
+        const uint4 vw = (has_v != 0u) ? vs_tg[j][u4_col] : ks_tg[j][u4_col];
+        o0 = fma(float4(pvs), float4(as_type<char4>(vw[u4_sub])), o0);
+        if (V4 >= 2u) o1 = fma(float4(pvs), float4(as_type<char4>(vw[u4_sub + 1u])), o1);
+    }
+}
+
 // Dynamic Split-K (n_splits in [1..32]) Paged Hadamard-Q8 FlashDecoding SDPA reading
 // 16 KiB-aligned chunks with cooperative 8-token burst staging (2-4 KiB TG for HD <= 256).
 // Output partial accumulators remain in Hadamard domain until merged once per head.
@@ -942,10 +1020,17 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
 
     for (uint bi = b_start; bi < b_end; ++bi) {
         uint blk = bi;
+        uint sub_t0 = 0u;
         if (p.is_sparse != 0u) {
             const int raw_blk = top_blocks[(size_t)s * (size_t)p.block_topk + (size_t)bi];
             if (raw_blk < 0) continue;
-            blk = uint(raw_blk);
+            const uint raw_u = uint(raw_blk);
+            if (p.is_sparse == 2u) {
+                blk = raw_u >> 2u;
+                sub_t0 = (raw_u & 3u) << 2u;
+            } else {
+                blk = raw_u;
+            }
         }
         if (blk >= p.n_blocks) continue;
         const uint phys_slot = slot_table[blk];
@@ -958,60 +1043,20 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
         const size_t sc_blk_base = (size_t)blk * (size_t)planes * 16u * (size_t)p.n_kv_heads;
 
         if (use_tg) {
-            // 128-bit vectorized full 16-token block burst load (4 KiB TG at HD=128, 8 KiB at HD=256).
-            constexpr uint PLANE_U4 = 16u * STRIDE16;
-            const uint total_u4 = (p.has_v != 0u) ? (2u * PLANE_U4) : PLANE_U4;
-            for (uint idx = tid; idx < total_u4; idx += nt) {
-                const bool is_v = (idx >= PLANE_U4);
-                const uint loc = is_v ? (idx - PLANE_U4) : idx;
-                const uint t = loc / STRIDE16;
-                const uint c16 = loc % STRIDE16;
-                const size_t tok_off = ((size_t)t * (size_t)p.n_kv_heads + (size_t)hk) * (size_t)HD + (c16 << 4u);
-                if (!is_v) {
-                    ks_tg[t][c16] = *((const device uint4 *)(k_blk + tok_off));
-                } else {
-                    vs_tg[t][c16] = *((const device uint4 *)(v_blk + tok_off));
-                }
-            }
-            if (tid < 16u) {
-                const half ks_h = block_scales[sc_blk_base + (size_t)tid * (size_t)p.n_kv_heads + (size_t)hk];
-                ksc_tg[tid] = ks_h;
-                vsc_tg[tid] = (p.has_v != 0u)
-                    ? block_scales[sc_blk_base + (16u + (size_t)tid) * (size_t)p.n_kv_heads + (size_t)hk]
-                    : ks_h;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Block-level online softmax across all 16 tokens: single exp2/rescale per block.
-            float sc16[16];
-            float bmax = -1e38f;
-            #pragma unroll
-            for (uint j = 0u; j < 16u; ++j) {
-                const uint4 kw = ks_tg[j][u4_col];
-                float dot_p = dot(q0, float4(as_type<char4>(kw[u4_sub])));
-                if (V4 >= 2u) dot_p += dot(q1, float4(as_type<char4>(kw[u4_sub + 1u])));
-                const float sc = simd_sum(dot_p) * float(ksc_tg[j]);
-                sc16[j] = sc;
-                bmax = max(bmax, sc);
-            }
-            const float m_new = max(m_i, bmax);
-            const float alpha = fast::exp2(m_i - m_new);
-            o0 *= alpha;
-            if (V4 >= 2u) o1 *= alpha;
-            l_i *= alpha;
-            m_i = m_new;
-            #pragma unroll
-            for (uint j = 0u; j < 16u; ++j) {
-                const float pv = fast::exp2(sc16[j] - m_new);
-                l_i += pv;
-                const float pvs = pv * float(vsc_tg[j]);
-                const uint4 vw = (p.has_v != 0u) ? vs_tg[j][u4_col] : ks_tg[j][u4_col];
-                o0 = fma(float4(pvs), float4(as_type<char4>(vw[u4_sub])), o0);
-                if (V4 >= 2u) o1 = fma(float4(pvs), float4(as_type<char4>(vw[u4_sub + 1u])), o1);
+            if (p.is_sparse == 2u) {
+                dmlx_kv_paged_sdpa_hq8_tg_step<HD, 4u, V4, CAN_TG_STAGE ? STRIDE16 : 1u>(
+                    k_blk, v_blk, block_scales, sc_blk_base, sub_t0, hk, p.n_kv_heads, p.has_v,
+                    tid, nt, u4_col, u4_sub, q0, q1, ks_tg, vs_tg, ksc_tg, vsc_tg, m_i, l_i, o0, o1);
+            } else {
+                dmlx_kv_paged_sdpa_hq8_tg_step<HD, 16u, V4, CAN_TG_STAGE ? STRIDE16 : 1u>(
+                    k_blk, v_blk, block_scales, sc_blk_base, 0u, hk, p.n_kv_heads, p.has_v,
+                    tid, nt, u4_col, u4_sub, q0, q1, ks_tg, vs_tg, ksc_tg, vsc_tg, m_i, l_i, o0, o1);
             }
             if (bi + 1u < b_end) threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            for (uint t = 0u; t < 16u; ++t) {
+            const uint n_toks = (p.is_sparse == 2u) ? 4u : 16u;
+            for (uint j = 0u; j < n_toks; ++j) {
+                const uint t = sub_t0 + j;
                 const size_t tok_off = ((size_t)t * (size_t)p.n_kv_heads + (size_t)hk) * (size_t)HD + d0;
                 const float ksc = float(block_scales[sc_blk_base + (size_t)t * (size_t)p.n_kv_heads + (size_t)hk]);
                 const device char4 *kp = (const device char4 *)(k_blk + tok_off);
@@ -1165,13 +1210,13 @@ kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl(
     if (HD == 512u) out_bf16[out_off + tid + 256u] = bfloat(wbuf[tid + 256u]);
 }
 
-// Gated FP16 variant: applies sigmoid(gate_buf[s * row_stride + h * head_stride + head_off + d]) -> half.
+// Gated output variant (half or bfloat): applies BF16-rounded sigmoid(gate_buf[...]) * bfloat(wbuf).
 // Grid: (n_heads, S, 1), TG: (HD == 512 ? 256 : HD, 1, 1).
-template <uint HD>
-kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl(
+template <uint HD, typename OutT>
+kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl(
     const device float *part_o            [[buffer(0)]],
     const device float2 *part_ml          [[buffer(1)]],
-    device half *out_f16                  [[buffer(2)]],
+    device OutT *out                      [[buffer(2)]],
     const device bfloat *gate_buf         [[buffer(3)]],
     constant uint *params                 [[buffer(4)]], // [n_heads, S, gate_row_stride, gate_head_stride, gate_head_off, n_splits]
     uint tid                              [[thread_index_in_threadgroup]],
@@ -1187,12 +1232,12 @@ kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl(
     const size_t out_off = ((size_t)s * (size_t)n_heads + (size_t)h) * (size_t)HD;
     const size_t g_off = (size_t)s * (size_t)params[2] + (size_t)h * (size_t)params[3] + (size_t)params[4];
     const float av0 = float(bfloat(wbuf[tid]));
-    const float gv0 = float(gate_buf[g_off + tid]);
-    out_f16[out_off + tid] = half(bfloat(av0 * (1.0f / (1.0f + exp(-gv0)))));
+    const float gs0 = float(bfloat(1.0f / (1.0f + exp(-float(gate_buf[g_off + tid])))));
+    out[out_off + tid] = OutT(bfloat(av0 * gs0));
     if (HD == 512u) {
         const float av1 = float(bfloat(wbuf[tid + 256u]));
-        const float gv1 = float(gate_buf[g_off + tid + 256u]);
-        out_f16[out_off + tid + 256u] = half(bfloat(av1 * (1.0f / (1.0f + exp(-gv1)))));
+        const float gs1 = float(bfloat(1.0f / (1.0f + exp(-float(gate_buf[g_off + tid + 256u])))));
+        out[out_off + tid + 256u] = OutT(bfloat(av1 * gs1));
     }
 }
 
@@ -1696,7 +1741,8 @@ template [[host_name("dmlx_kv_build_super_box_128")]] kernel void dmlx_kv_build_
 template [[host_name("dmlx_kv_dcbox_score_blocks_128")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<128u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_128")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<128u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<128u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
-template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl<128u>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<128u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<128u, bfloat>(const device float*, const device float2*, device bfloat*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_promote_tail_128")]] kernel void dmlx_kv_paged_promote_tail_tpl<128u>(const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, constant uint*, uint, uint2);
 INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_bf16_128,      128u, bfloat, false);
 INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_bf16_gate_128, 128u, bfloat, true);
@@ -1710,7 +1756,8 @@ template [[host_name("dmlx_kv_build_super_box_256")]] kernel void dmlx_kv_build_
 template [[host_name("dmlx_kv_dcbox_score_blocks_256")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<256u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_256")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<256u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<256u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
-template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl<256u>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<256u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<256u, bfloat>(const device float*, const device float2*, device bfloat*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_promote_tail_256")]] kernel void dmlx_kv_paged_promote_tail_tpl<256u>(const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, constant uint*, uint, uint2);
 INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_bf16_256,      256u, bfloat, false);
 INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_bf16_gate_256, 256u, bfloat, true);
@@ -1724,7 +1771,8 @@ template [[host_name("dmlx_kv_build_super_box_512")]] kernel void dmlx_kv_build_
 template [[host_name("dmlx_kv_dcbox_score_blocks_512")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<512u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_512")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<512u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<512u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
-template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_gated_f16_hq8_tpl<512u>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<512u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<512u, bfloat>(const device float*, const device float2*, device bfloat*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_promote_tail_512")]] kernel void dmlx_kv_paged_promote_tail_tpl<512u>(const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, constant uint*, uint, uint2);
 INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_bf16_512,      512u, bfloat, false);
 INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_bf16_gate_512, 512u, bfloat, true);

@@ -8,6 +8,147 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
+// Shared Metal 4 MPP FlashAttention tile helpers (used by both dense and paged kernels).
+// Cooperative tensors are always declared in kernel scope and passed by `thread T&`
+// (never returned by value) to satisfy AGX cooperative-tensor lowering constraints.
+template <typename CoopT>
+static inline void dmlx_mpp_rescale_o_tile(
+    thread CoopT &o_ct,
+    const threadgroup float *row_f_grp
+) {
+    #pragma unroll
+    for (ushort i = 0; i < o_ct.get_capacity(); ++i) {
+        if (!o_ct.is_valid_element(i)) continue;
+        auto idx = o_ct.get_multidimensional_index(i);
+        o_ct[i] *= row_f_grp[uint(idx[1])];
+    }
+}
+
+template <uint BQ, typename TqDynT, typename SkT, typename OpQkT, typename SctT, typename PbfT, typename OctT>
+static inline void dmlx_mpp_d1_softmax_and_rescale(
+    thread OpQkT &op_qk,
+    thread SctT &s_ct,
+    thread PbfT &p_bf16,
+    thread OctT &o_ct0,
+    thread float &row_m_lane,
+    thread float &row_l_lane,
+    threadgroup float *row_m_grp,
+    threadgroup float *row_f_grp,
+    threadgroup float *row_inv_grp,
+    uint lane
+) {
+    auto rmax = op_qk.template get_row_reduction_destination_cooperative_tensor<TqDynT, SkT, float>();
+    mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::max, -INFINITY);
+    #pragma unroll
+    for (ushort i = 0; i < rmax.get_capacity(); ++i) {
+        if (rmax.is_valid_element(i)) {
+            auto idx = rmax.get_multidimensional_index(i);
+            row_f_grp[uint(idx[0])] = rmax[i];
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane < BQ) {
+        const float tmax = row_f_grp[lane];
+        const float nm = max(row_m_lane, tmax);
+        const bool valid_m = (nm > -1e30f);
+        const float f = valid_m ? fast::exp2(row_m_lane - nm) : 0.0f;
+        row_m_lane = nm;
+        row_m_grp[lane] = nm;
+        row_f_grp[lane] = f;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
+        if (!s_ct.is_valid_element(i)) continue;
+        auto idx = s_ct.get_multidimensional_index(i);
+        const float nm = row_m_grp[uint(idx[1])];
+        const float pv = (nm > -1e30f) ? fast::exp2(s_ct[i] - nm) : 0.0f;
+        const bfloat pb = bfloat(pv);
+        s_ct[i] = float(pb);
+        p_bf16[i] = pb;
+    }
+    mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::sum, 0.0f);
+    #pragma unroll
+    for (ushort i = 0; i < rmax.get_capacity(); ++i) {
+        if (rmax.is_valid_element(i)) {
+            auto idx = rmax.get_multidimensional_index(i);
+            row_inv_grp[uint(idx[0])] = rmax[i];
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < BQ) row_l_lane = row_l_lane * row_f_grp[lane] + row_inv_grp[lane];
+
+    dmlx_mpp_rescale_o_tile(o_ct0, row_f_grp);
+}
+
+template <uint BQ, uint BK, uint D_SPLITS, uint S_SLOTS, typename SctT>
+static inline void dmlx_mpp_scatter_s_tg(
+    thread SctT &s_ct,
+    threadgroup float *s_tg,
+    uint q_grp,
+    uint d_sg
+) {
+    if constexpr (D_SPLITS == 8u) {
+        if (d_sg < 4u) {
+            threadgroup float *s_dst = s_tg + d_sg * (BQ * BK);
+            #pragma unroll
+            for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
+                if (!s_ct.is_valid_element(i)) continue;
+                auto idx = s_ct.get_multidimensional_index(i);
+                s_dst[uint(idx[1]) * BK + uint(idx[0])] = s_ct[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d_sg >= 4u) {
+            threadgroup float *s_dst = s_tg + (d_sg - 4u) * (BQ * BK);
+            #pragma unroll
+            for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
+                if (!s_ct.is_valid_element(i)) continue;
+                auto idx = s_ct.get_multidimensional_index(i);
+                s_dst[uint(idx[1]) * BK + uint(idx[0])] += s_ct[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        threadgroup float *s_dst = s_tg + (q_grp * S_SLOTS + d_sg) * (BQ * BK);
+        #pragma unroll
+        for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
+            if (!s_ct.is_valid_element(i)) continue;
+            auto idx = s_ct.get_multidimensional_index(i);
+            s_dst[uint(idx[1]) * BK + uint(idx[0])] = s_ct[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <uint BK>
+static inline void dmlx_mpp_online_softmax_lane(
+    float val,
+    uint r_loc,
+    uint lane,
+    threadgroup float *row_m_grp,
+    threadgroup float *row_f_grp,
+    threadgroup float *row_inv_grp,
+    threadgroup bfloat *p_dst
+) {
+    const float tmax = simd_max(val);
+    const float prev_m = row_m_grp[r_loc];
+    const float nm = max(prev_m, tmax);
+    const bool valid_m = (nm > -1e30f);
+    const float f = valid_m ? fast::exp2(prev_m - nm) : 0.0f;
+    const float pv = valid_m ? fast::exp2(val - nm) : 0.0f;
+    const bfloat pb = bfloat(pv);
+    const float psum = simd_sum(float(pb));
+    p_dst[r_loc * BK + lane] = pb;
+    if (lane == 0u) {
+        row_m_grp[r_loc] = nm;
+        row_f_grp[r_loc] = f;
+        row_inv_grp[r_loc] = row_inv_grp[r_loc] * f + psum;
+    }
+}
+
 #ifndef DMLX_PAGED_ATTN_MPP
 
 struct DmlxPrefillAttnParams {
@@ -308,56 +449,10 @@ kernel void dmlx_prefill_attn_mpp_tpl(
                 s_ct[i] = (r_ok && (int(c_loc) < k_rem) && m_ok && w_ok) ? (s_ct[i] * p.scale_log2) : -INFINITY;
             }
 
-            auto rmax = op_qk.template get_row_reduction_destination_cooperative_tensor<TqDynType, SkType, float>();
-            mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::max, -INFINITY);
-            #pragma unroll
-            for (ushort i = 0; i < rmax.get_capacity(); ++i) {
-                if (rmax.is_valid_element(i)) {
-                    auto idx = rmax.get_multidimensional_index(i);
-                    row_f[q_grp][uint(idx[0])] = rmax[i];
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (lane < BQ) {
-                const float tmax = row_f[q_grp][lane];
-                const float nm = max(row_m_lane, tmax);
-                const bool valid_m = (nm > -1e30f);
-                const float f = valid_m ? fast::exp2(row_m_lane - nm) : 0.0f;
-                row_m_lane = nm;
-                row_m_tg[q_grp][lane] = nm;
-                row_f[q_grp][lane] = f;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
             auto p_bf16 = op_qk.template get_destination_cooperative_tensor<TqDynType, SkType, bfloat>();
-            #pragma unroll
-            for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                if (!s_ct.is_valid_element(i)) continue;
-                auto idx = s_ct.get_multidimensional_index(i);
-                const float nm = row_m_tg[q_grp][uint(idx[1])];
-                const float pv = (nm > -1e30f) ? fast::exp2(s_ct[i] - nm) : 0.0f;
-                const bfloat pb = bfloat(pv);
-                s_ct[i] = float(pb);
-                p_bf16[i] = pb;
-            }
-            mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::sum, 0.0f);
-            #pragma unroll
-            for (ushort i = 0; i < rmax.get_capacity(); ++i) {
-                if (rmax.is_valid_element(i)) {
-                    auto idx = rmax.get_multidimensional_index(i);
-                    row_inv[q_grp][uint(idx[0])] = rmax[i];
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane < BQ) row_l_lane = row_l_lane * row_f[q_grp][lane] + row_inv[q_grp][lane];
-
-            #pragma unroll
-            for (ushort i = 0; i < o_ct0.get_capacity(); ++i) {
-                if (!o_ct0.is_valid_element(i)) continue;
-                auto idx = o_ct0.get_multidimensional_index(i);
-                o_ct0[i] *= row_f[q_grp][uint(idx[1])];
-            }
+            dmlx_mpp_d1_softmax_and_rescale<BQ, TqDynType, SkType>(
+                op_qk, s_ct, p_bf16, o_ct0, row_m_lane, row_l_lane,
+                row_m_tg[q_grp], row_f[q_grp], row_inv[q_grp], lane);
 
             if (p.k_eq_v == 0u) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -370,38 +465,7 @@ kernel void dmlx_prefill_attn_mpp_tpl(
         } else {
             // Barrier before overlaying sh.s_tg onto sh.kv_tg.
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if constexpr (D_SPLITS == 8u) {
-                if (d_sg < 4u) {
-                    threadgroup float *s_dst = sh.s_tg + d_sg * (BQ * BK);
-                    #pragma unroll
-                    for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                        if (!s_ct.is_valid_element(i)) continue;
-                        auto idx = s_ct.get_multidimensional_index(i);
-                        s_dst[uint(idx[1]) * BK + uint(idx[0])] = s_ct[i];
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (d_sg >= 4u) {
-                    threadgroup float *s_dst = sh.s_tg + (d_sg - 4u) * (BQ * BK);
-                    #pragma unroll
-                    for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                        if (!s_ct.is_valid_element(i)) continue;
-                        auto idx = s_ct.get_multidimensional_index(i);
-                        s_dst[uint(idx[1]) * BK + uint(idx[0])] += s_ct[i];
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            } else {
-                threadgroup float *s_dst = sh.s_tg + (q_grp * S_SLOTS + d_sg) * (BQ * BK);
-                #pragma unroll
-                for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                    if (!s_ct.is_valid_element(i)) continue;
-                    auto idx = s_ct.get_multidimensional_index(i);
-                    s_dst[uint(idx[1]) * BK + uint(idx[0])] = s_ct[i];
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+            dmlx_mpp_scatter_s_tg<BQ, BK, D_SPLITS, S_SLOTS>(s_ct, sh.s_tg, q_grp, d_sg);
 
             // Cooperative online softmax across D_SPLITS simdgroups.
             for (uint rr = 0u; rr < ROWS_PER_DSG; ++rr) {
@@ -428,37 +492,12 @@ kernel void dmlx_prefill_attn_mpp_tpl(
                         val = acc_s * p.scale_log2;
                     }
                 }
-                const float tmax = simd_max(val);
-                const float prev_m = row_m_tg[q_grp][r_loc];
-                const float nm = max(prev_m, tmax);
-                const bool valid_m = (nm > -1e30f);
-                const float f = valid_m ? fast::exp2(prev_m - nm) : 0.0f;
-                const float pv = valid_m ? fast::exp2(val - nm) : 0.0f;
-                const bfloat pb = bfloat(pv);
-                const float psum = simd_sum(float(pb));
-                p_dst[r_loc * BK + lane] = pb;
-                if (lane == 0u) {
-                    row_m_tg[q_grp][r_loc] = nm;
-                    row_f[q_grp][r_loc] = f;
-                    row_inv[q_grp][r_loc] = row_inv[q_grp][r_loc] * f + psum;
-                }
+                dmlx_mpp_online_softmax_lane<BK>(val, r_loc, lane, row_m_tg[q_grp], row_f[q_grp], row_inv[q_grp], p_dst);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            #pragma unroll
-            for (ushort i = 0; i < o_ct0.get_capacity(); ++i) {
-                if (!o_ct0.is_valid_element(i)) continue;
-                auto idx = o_ct0.get_multidimensional_index(i);
-                o_ct0[i] *= row_f[q_grp][uint(idx[1])];
-            }
-            if constexpr (N_SUB == 2u) {
-                #pragma unroll
-                for (ushort i = 0; i < o_ct1.get_capacity(); ++i) {
-                    if (!o_ct1.is_valid_element(i)) continue;
-                    auto idx = o_ct1.get_multidimensional_index(i);
-                    o_ct1[i] *= row_f[q_grp][uint(idx[1])];
-                }
-            }
+            dmlx_mpp_rescale_o_tile(o_ct0, row_f[q_grp]);
+            if constexpr (N_SUB == 2u) dmlx_mpp_rescale_o_tile(o_ct1, row_f[q_grp]);
 
             dmlx_mpp_stage_kv_sub<HD, BK, D_SUB, D_SPLITS, KV_IS_Q8>(sh.kv_tg, v_slab, pv_slab, v_meta, pv_meta, hk, j0, jend, 0u, is_ring, tid, nt, p);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -838,56 +877,10 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
                 s_ct[i] = ok ? (s_ct[i] * p.scale_log2) : -INFINITY;
             }
 
-            auto rmax = op_qk.template get_row_reduction_destination_cooperative_tensor<TqDynType, SkType, float>();
-            mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::max, -INFINITY);
-            #pragma unroll
-            for (ushort i = 0; i < rmax.get_capacity(); ++i) {
-                if (rmax.is_valid_element(i)) {
-                    auto idx = rmax.get_multidimensional_index(i);
-                    row_f[q_grp][uint(idx[0])] = rmax[i];
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (lane < BQ) {
-                const float tmax = row_f[q_grp][lane];
-                const float nm = max(row_m_lane, tmax);
-                const bool valid_m = (nm > -1e30f);
-                const float f = valid_m ? fast::exp2(row_m_lane - nm) : 0.0f;
-                row_m_lane = nm;
-                row_m_tg[q_grp][lane] = nm;
-                row_f[q_grp][lane] = f;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
             auto p_bf16 = op_qk.template get_destination_cooperative_tensor<TqDynType, SkType, bfloat>();
-            #pragma unroll
-            for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                if (!s_ct.is_valid_element(i)) continue;
-                auto idx = s_ct.get_multidimensional_index(i);
-                const float nm = row_m_tg[q_grp][uint(idx[1])];
-                const float pv = (nm > -1e30f) ? fast::exp2(s_ct[i] - nm) : 0.0f;
-                const bfloat pb = bfloat(pv);
-                s_ct[i] = float(pb);
-                p_bf16[i] = pb;
-            }
-            mpp::tensor_ops::reduce_rows(s_ct, rmax, mpp::tensor_ops::reduction_operation::sum, 0.0f);
-            #pragma unroll
-            for (ushort i = 0; i < rmax.get_capacity(); ++i) {
-                if (rmax.is_valid_element(i)) {
-                    auto idx = rmax.get_multidimensional_index(i);
-                    row_inv[q_grp][uint(idx[0])] = rmax[i];
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane < BQ) row_l_lane = row_l_lane * row_f[q_grp][lane] + row_inv[q_grp][lane];
-
-            #pragma unroll
-            for (ushort i = 0; i < o_ct0.get_capacity(); ++i) {
-                if (!o_ct0.is_valid_element(i)) continue;
-                auto idx = o_ct0.get_multidimensional_index(i);
-                o_ct0[i] *= row_f[q_grp][uint(idx[1])];
-            }
+            dmlx_mpp_d1_softmax_and_rescale<BQ, TqDynType, SkType>(
+                op_qk, s_ct, p_bf16, o_ct0, row_m_lane, row_l_lane,
+                row_m_tg[q_grp], row_f[q_grp], row_inv[q_grp], lane);
 
             if (p.has_v != 0u) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -903,38 +896,7 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
             if (h_idx + 2u < total_halves) threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if constexpr (D_SPLITS == 8u) {
-                if (d_sg < 4u) {
-                    threadgroup float *s_dst = sh.s_tg + d_sg * (BQ * BK);
-                    #pragma unroll
-                    for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                        if (!s_ct.is_valid_element(i)) continue;
-                        auto idx = s_ct.get_multidimensional_index(i);
-                        s_dst[uint(idx[1]) * BK + uint(idx[0])] = s_ct[i];
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (d_sg >= 4u) {
-                    threadgroup float *s_dst = sh.s_tg + (d_sg - 4u) * (BQ * BK);
-                    #pragma unroll
-                    for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                        if (!s_ct.is_valid_element(i)) continue;
-                        auto idx = s_ct.get_multidimensional_index(i);
-                        s_dst[uint(idx[1]) * BK + uint(idx[0])] += s_ct[i];
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            } else {
-                threadgroup float *s_dst = sh.s_tg + (q_grp * S_SLOTS + d_sg) * (BQ * BK);
-                #pragma unroll
-                for (ushort i = 0; i < s_ct.get_capacity(); ++i) {
-                    if (!s_ct.is_valid_element(i)) continue;
-                    auto idx = s_ct.get_multidimensional_index(i);
-                    s_dst[uint(idx[1]) * BK + uint(idx[0])] = s_ct[i];
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+            dmlx_mpp_scatter_s_tg<BQ, BK, D_SPLITS, S_SLOTS>(s_ct, sh.s_tg, q_grp, d_sg);
 
             const DmlxPagedHalfDesc lane_hd = (lane < 16u) ? kh0 : kh1;
             const uint lane_tr = lane & 15u;
@@ -955,37 +917,12 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
                     }
                     val = acc_s * p.scale_log2;
                 }
-                const float tmax = simd_max(val);
-                const float prev_m = row_m_tg[q_grp][r_loc];
-                const float nm = max(prev_m, tmax);
-                const bool valid_m = (nm > -1e30f);
-                const float f = valid_m ? fast::exp2(prev_m - nm) : 0.0f;
-                const float pv = valid_m ? fast::exp2(val - nm) : 0.0f;
-                const bfloat pb = bfloat(pv);
-                const float psum = simd_sum(float(pb));
-                p_dst[r_loc * BK + lane] = pb;
-                if (lane == 0u) {
-                    row_m_tg[q_grp][r_loc] = nm;
-                    row_f[q_grp][r_loc] = f;
-                    row_inv[q_grp][r_loc] = row_inv[q_grp][r_loc] * f + psum;
-                }
+                dmlx_mpp_online_softmax_lane<BK>(val, r_loc, lane, row_m_tg[q_grp], row_f[q_grp], row_inv[q_grp], p_dst);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            #pragma unroll
-            for (ushort i = 0; i < o_ct0.get_capacity(); ++i) {
-                if (!o_ct0.is_valid_element(i)) continue;
-                auto idx = o_ct0.get_multidimensional_index(i);
-                o_ct0[i] *= row_f[q_grp][uint(idx[1])];
-            }
-            if constexpr (N_SUB == 2u) {
-                #pragma unroll
-                for (ushort i = 0; i < o_ct1.get_capacity(); ++i) {
-                    if (!o_ct1.is_valid_element(i)) continue;
-                    auto idx = o_ct1.get_multidimensional_index(i);
-                    o_ct1[i] *= row_f[q_grp][uint(idx[1])];
-                }
-            }
+            dmlx_mpp_rescale_o_tile(o_ct0, row_f[q_grp]);
+            if constexpr (N_SUB == 2u) dmlx_mpp_rescale_o_tile(o_ct1, row_f[q_grp]);
 
             const DmlxPagedHalfDesc vh0 = dmlx_mpp_resolve_paged_half(h_idx, hk, planes, tail_end, true, tb_row_off, chunks, slot_table, block_scales, top_blocks, p);
             const DmlxPagedHalfDesc vh1 = (h_idx + 1u < total_halves)

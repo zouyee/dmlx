@@ -27,19 +27,9 @@ kernel void df2_rmsnorm(
         vals[k++] = v;
         local += v * v;
     }
-    local = simd_sum(local);
-    threadgroup float red[32];
-    const uint lane = t % 32;
-    const uint wid = t / 32;
-    if (lane == 0) red[wid] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (wid == 0) {
-        float s2 = red[lane];
-        s2 = simd_sum(s2);
-        if (lane == 0) red[0] = s2;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(red[0] / float(H) + eps);
+    threadgroup float red[33];
+    const float total = dmlx_tg_sum(local, red, t & 31u, t >> 5u, 32u);
+    const float inv = rsqrt(total / float(H) + eps);
     k = 0;
     if (out_is_f16 != 0u) {
         device half* ndh = ((device half*)normed) + ulong(row) * ulong(H);

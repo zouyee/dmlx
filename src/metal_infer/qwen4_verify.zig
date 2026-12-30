@@ -465,9 +465,7 @@ const Qwen4EngineImpl = struct {
     p_full_qsa_sdpa_split: ?*anyopaque = null,
     p_full_qsa_sdpa_merge: ?*anyopaque = null,
     p_full_qsa_sdpa_merge_16: ?*anyopaque = null,
-    p_full_qsa_sdpa_merge_hq8: ?*anyopaque = null,
     p_full_qkv_rope_tail_hq8: ?*anyopaque = null,
-    p_full_sdpa_split_paged_hq8: ?*anyopaque = null,
     paged_kv: ?*paged_kv_mod.PagedKvStore = null,
     paged_psos: paged_kv_mod.PagedKvPipelines = .{},
     paged_kv_enabled: bool = false,
@@ -1162,9 +1160,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_full_qsa_sdpa_split", .kernel = "q4_full_qsa_tree_sdpa_split" },
         .{ .field = "p_full_qsa_sdpa_merge", .kernel = "q4_full_qsa_tree_sdpa_merge_gate" },
         .{ .field = "p_full_qsa_sdpa_merge_16", .kernel = "q4_full_qsa_tree_sdpa_merge_gate_16", .required = false },
-        .{ .field = "p_full_qsa_sdpa_merge_hq8", .kernel = "q4_full_qsa_tree_sdpa_merge_gate_hq8", .required = false },
         .{ .field = "p_full_qkv_rope_tail_hq8", .kernel = "q4_full_qkv_norm_rope_tail_hq8", .required = false },
-        .{ .field = "p_full_sdpa_split_paged_hq8", .kernel = "q4_full_sdpa_split_paged_hq8", .required = false },
         .{ .field = "p_kv_compact", .kernel = "q4_kv_compact" },
         .{ .field = "p_router_gemm", .kernel = "q4_router_gemm" },
         .{ .field = "p_router_gemm_m16", .kernel = "q4_router_gemm_m16", .required = false },
@@ -1517,7 +1513,7 @@ fn waitPendingCommit(e: *Qwen4EngineImpl) void {
 
 fn ensurePagedKvCreated(e: *Qwen4EngineImpl) bool {
     if (e.paged_kv != null) return true;
-    if (e.p_full_qkv_rope_tail_hq8 == null or e.p_full_sdpa_split_paged_hq8 == null or e.p_full_qsa_sdpa_merge_hq8 == null) {
+    if (e.p_full_qkv_rope_tail_hq8 == null) {
         return false;
     }
     const stage_bytes = (Q4_MAX_PREFILL + 16) * 2 * 256 * @sizeOf(u16);
@@ -1552,7 +1548,7 @@ pub export fn qwen4_native_configure_kv_quant(eng: ?*Qwen4NativeEngine, bits: i3
         null,
         bits,
         max_seq,
-        e.p_full_qkv_rope_tail_hq8 != null and e.p_full_sdpa_split_paged_hq8 != null and e.p_full_qsa_sdpa_merge_hq8 != null,
+        e.p_full_qkv_rope_tail_hq8 != null,
     );
 }
 
@@ -2197,11 +2193,33 @@ fn encodeQ4PagedHq8Sdpa(
         );
         return;
     }
+    const pkv = e.paged_kv.?;
     ly.bindChunkResources(enc, false);
     const ce = vc.CmdEncoder.init(enc, ec);
-    const prm = [6]u32{ S, n_phys_blocks, block_topk, if (is_sparse) 1 else 0, if (is_tree) 1 else 0, tail_len };
-    ce.runTgB(e.p_full_sdpa_split_paged_hq8, .{ e.b_full_q, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, vc.bo(tail_k_rot, tail_k_off), vc.bo(tail_v_rot, tail_v_off), e.b_row_parent, top_b_buf orelse e.b_qsa_top_b, e.b_qsa_part_o, e.b_qsa_part_ml, prm }, .{ 2, S, 8 }, .{ 128, 1, 1 });
-    ce.runTgB(e.p_full_qsa_sdpa_merge_hq8, .{ e.b_qsa_part_o, e.b_qsa_part_ml, e.b_full_all, e.b_full_gated, S, apc }, .{ 16, S, 1 }, .{ 256, 1, 1 });
+    const sdp = paged_kv_mod.DmlxKvPagedSdpaParams{
+        .S = S,
+        .n_heads = 16,
+        .n_kv_heads = 2,
+        .n_blocks = n_phys_blocks,
+        .block_topk = if (is_sparse) block_topk else 0,
+        .slot_bytes = @intCast(pkv.geom.blockDataBytes()),
+        .v_byte_off = @intCast(pkv.geom.vByteOffset()),
+        .has_v = 1,
+        .tail_len = tail_len,
+        .tail_cap = tail_len + S,
+        .is_sparse = if (is_sparse) 2 else 0,
+        .is_tree = if (is_tree) 1 else 0,
+        .attn_scale = 0.0625,
+        .n_splits = 8,
+    };
+    ce.runTgB(
+        e.paged_psos.p_sdpa_split,
+        .{ e.b_full_q, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, top_b_buf orelse e.b_qsa_top_b, vc.bo(tail_k_rot, tail_k_off), vc.bo(tail_v_rot, tail_v_off), e.b_row_parent, e.b_qsa_part_o, e.b_qsa_part_ml, sdp },
+        .{ 2, S, 8 },
+        .{ 32, 8, 1 },
+    );
+    const mprm = [6]u32{ 16, S, apc, 512, 256, 8 };
+    ce.runTgB(e.paged_psos.p_sdpa_merge_gated_bf16, .{ e.b_qsa_part_o, e.b_qsa_part_ml, e.b_full_gated, e.b_full_all, mprm }, .{ 16, S, 1 }, .{ 256, 1, 1 });
 }
 
 fn encodeQ4QsaSelectAndSdpa(
@@ -3844,7 +3862,9 @@ fn prefillBatchImpl(
                 }
             }
         }
-        const need_part: u32 = if (S > Q4_MAX_L and (qsa_active_any or (!use_paged_kv and e.prefill_attn == null))) S else 0;
+        const paged_needs_split = use_paged_kv and nf > 0 and
+            !e.paged_kv.?.usePrefillMma(S, @intCast(@as(u32, @intCast(inputs[0].full_states[0].old_kv_len)) >> 4), false, 16);
+        const need_part: u32 = if (S > Q4_MAX_L and (qsa_active_any or paged_needs_split or (!use_paged_kv and e.prefill_attn == null))) S else 0;
         if (!ensureQ4QsaScratch(e, need_part, need_score_cols)) return -1;
     }
     var paged_pf_seal_start: u32 = 0;

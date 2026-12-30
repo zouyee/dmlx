@@ -35,17 +35,9 @@ kernel void c2w_rmsnorm(
     const device bfloat4* w4 = (const device bfloat4*)w;
     device bfloat4* o4 = (device bfloat4*)(out + row * 1024u);
     const float4 value = float4(x4[tid]);
-    float sum_sq = simd_sum(dot(value, value));
     threadgroup float shared[8];
-    if ((tid & 31u) == 0u) shared[tid >> 5u] = sum_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        float v = (tid < 8u) ? shared[tid] : 0.0f;
-        v = simd_sum(v);
-        if (tid == 0u) shared[0] = rsqrt(v / 1024.0f + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    o4[tid] = bfloat4(float4(bfloat4(value * shared[0])) * float4(w4[tid]));
+    const float inv = dmlx_tg_rmsnorm_inv256(dot(value, value), 1.0f / 1024.0f, eps, shared, tid);
+    o4[tid] = bfloat4(float4(bfloat4(value * inv)) * float4(w4[tid]));
 }
 
 kernel void c2w_rope_write(
