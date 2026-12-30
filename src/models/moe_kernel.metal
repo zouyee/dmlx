@@ -515,18 +515,30 @@ static inline float affine_q4_row_dot(
     device const InT* x_row, uint tid, uint in_dim, uint group_size
 ) {
     const uint ng = in_dim / group_size, ppg = group_size / 8u, pc = in_dim / 8u;
-    device const uint32_t* wr = W_packed + tid * pc;
-    device const float* sc = scales + tid * ng;
-    device const float* bi = biases + tid * ng;
+    device const uint32_t* wr = W_packed + (size_t)tid * pc;
+    device const float* sc = scales + (size_t)tid * ng;
+    device const float* bi = biases + (size_t)tid * ng;
+    device const vec<InT, 4>* x4 = (device const vec<InT, 4>*)x_row;
     float acc = 0.0f;
     for (uint g = 0u; g < ng; ++g) {
         const float s = sc[g], b = bi[g];
-        const uint bp = g * ppg, bx = g * group_size;
+        const uint bp = g * ppg, bx4 = (g * group_size) >> 2u;
+        float qd = 0.0f, xsum = 0.0f;
         for (uint p = 0u; p < ppg; ++p) {
             const uint32_t pw = wr[bp + p];
-            const uint xb = bx + p * 8u;
-            for (uint i = 0u; i < 8u; ++i) acc += (s * float((pw >> (i * 4u)) & 0xFu) + b) * float(x_row[xb + i]);
+            const float4 xa = float4(x4[bx4 + p * 2u]);
+            const float4 xb = float4(x4[bx4 + p * 2u + 1u]);
+            xsum += (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
+            const half2 h0 = as_type<half2>((pw & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 h1 = as_type<half2>(((pw >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 h2 = as_type<half2>(((pw >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 h3 = as_type<half2>(((pw >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const float2 d2 = fma(float2(h0), float2(xa.x, xb.x),
+                              fma(float2(h1), float2(xa.y, xb.y),
+                              fma(float2(h2), float2(xa.z, xb.z), float2(h3) * float2(xa.w, xb.w))));
+            qd += d2.x + d2.y;
         }
+        acc = fma(qd, s, fma(xsum, b, acc));
     }
     return acc;
 }

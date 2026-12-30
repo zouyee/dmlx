@@ -10,8 +10,8 @@ struct DmlxGqaDecodeParams {
 };
 
 // Unified BF16 FlashDecoding Split-K core (HD in {128, 256}).
-// Each simdgroup owns one Q head and cooperatively stages 1 raw bfloat4 KV row
-// per barrier (4 KiB/TG at HD=128, 8 KiB/TG at HD=256 without FP16 range loss).
+// Direct device L1 coalesced reads across lockstep GQA simdgroups (0 B TG, 0 barriers)
+// with 4-token block online softmax to avoid Dynamic Caching TG occupancy loss on M3+.
 template <uint HD>
 kernel void dmlx_gqa_decode_bf16_split_tpl(
     const device bfloat* q_in [[buffer(0)]],
@@ -26,7 +26,6 @@ kernel void dmlx_gqa_decode_bf16_split_tpl(
 {
     constexpr uint V4 = HD >> 7u;       // 1 for hd=128, 2 for hd=256
     constexpr uint STRIDE4 = HD >> 2u;  // 32 for hd=128, 64 for hd=256
-    threadgroup bfloat4 ks[8][STRIDE4], vs[8][STRIDE4];
     const uint tid = tid3.x;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
@@ -56,34 +55,47 @@ kernel void dmlx_gqa_decode_bf16_split_tpl(
     float m = -1e38f;
     float l = 0.0f;
 
-    for (uint t0 = t_start; t0 < t_end; t0 += G) {
-        const uint t = t0 + sg;
-        if (t < t_end) {
-            const size_t off = (size_t)t * STRIDE4 + lane;
-            #pragma unroll
-            for (uint v = 0u; v < V4; ++v) {
-                const uint idx = lane + v * 32u;
-                ks[sg][idx] = kb_head[off + v * 32u];
-                vs[sg][idx] = vb_head[off + v * 32u];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint n_valid = min(G, t_end - t0);
-        for (uint j = 0u; j < n_valid; ++j) {
+    uint t = t_start;
+    for (; t + 4u <= t_end; t += 4u) {
+        float sc[4];
+        float bmax = -1e38f;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const size_t off = (size_t)(t + j) * STRIDE4 + lane;
             float dp = 0.0f;
             #pragma unroll
-            for (uint v = 0u; v < V4; ++v) dp += dot(qv[v], float4(ks[j][lane + v * 32u]));
-            const float score = simd_sum(dp);
-            const float m_new = max(m, score);
-            const float alpha = metal::fast::exp2(m - m_new);
-            const float p = metal::fast::exp2(score - m_new);
-            l = l * alpha + p;
-            #pragma unroll
-            for (uint v = 0u; v < V4; ++v) acc[v] = fma(float4(p), float4(vs[j][lane + v * 32u]), acc[v] * alpha);
-            m = m_new;
+            for (uint v = 0u; v < V4; ++v) dp += dot(qv[v], float4(kb_head[off + v * 32u]));
+            sc[j] = simd_sum(dp);
+            bmax = max(bmax, sc[j]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float m_new = max(m, bmax);
+        const float alpha = metal::fast::exp2(m - m_new);
+        l *= alpha;
+        #pragma unroll
+        for (uint v = 0u; v < V4; ++v) acc[v] *= alpha;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float p = metal::fast::exp2(sc[j] - m_new);
+            l += p;
+            const size_t off = (size_t)(t + j) * STRIDE4 + lane;
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) acc[v] = fma(float4(p), float4(vb_head[off + v * 32u]), acc[v]);
+        }
+        m = m_new;
+    }
+    for (; t < t_end; ++t) {
+        const size_t off = (size_t)t * STRIDE4 + lane;
+        float dp = 0.0f;
+        #pragma unroll
+        for (uint v = 0u; v < V4; ++v) dp += dot(qv[v], float4(kb_head[off + v * 32u]));
+        const float score = simd_sum(dp);
+        const float m_new = max(m, score);
+        const float alpha = metal::fast::exp2(m - m_new);
+        const float p = metal::fast::exp2(score - m_new);
+        l = l * alpha + p;
+        #pragma unroll
+        for (uint v = 0u; v < V4; ++v) acc[v] = fma(float4(p), float4(vb_head[off + v * 32u]), acc[v] * alpha);
+        m = m_new;
     }
 
     if (n_splits == 1u) {

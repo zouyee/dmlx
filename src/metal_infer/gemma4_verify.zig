@@ -237,6 +237,7 @@ const Gemma4EngineImpl = struct {
     p_tree_flash_split: ?*anyopaque = null,
     p_tree_flash_shared_hd256: ?*anyopaque = null,
     p_tree_flash_shared_hd512: ?*anyopaque = null,
+    p_tree_flash_shared_hd512_keqv: ?*anyopaque = null,
     p_tree_sdpa_mma_hd256: ?*anyopaque = null,
     p_tree_sdpa_mma_hd512: ?*anyopaque = null,
     p_commit_tree_kv: ?*anyopaque = null,
@@ -719,7 +720,13 @@ fn encodeSharedDecodeSplit(
         const total_q: i32 = gqa * n_tokens;
         const q_per_tg: i32 = if (hd == 256) 16 else 8;
         const q_groups: u32 = @intCast(@divTrunc(total_q + q_per_tg - 1, q_per_tg));
-        const pso = if (hd == 256) e.p_tree_flash_shared_hd256 else e.p_tree_flash_shared_hd512;
+        const same_kv = (kv.k_data == kv.v_data) and (kv.format == .bf16 or kv.k_meta == kv.v_meta);
+        const pso = if (hd == 256)
+            e.p_tree_flash_shared_hd256
+        else if (same_kv and e.p_tree_flash_shared_hd512_keqv != null)
+            e.p_tree_flash_shared_hd512_keqv
+        else
+            e.p_tree_flash_shared_hd512;
         encodeTreeSdpaDispatch(e, enc, kv, pso, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, is_tree, &tp, .{ @intCast(nkv), q_groups, @intCast(n_splits) }, .{ 256, 1, 1 });
     }
     return .{ .part_o_off = part_o_off, .part_ml_off = part_ml_off, .q_bf16_off = q_bf16_off, .n_splits = n_splits };
@@ -1586,6 +1593,7 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
         .{ .field = "p_tree_flash_split", .kernel = "g4_tree_flash_split" },
         .{ .field = "p_tree_flash_shared_hd256", .kernel = "g4_tree_flash_split_shared_hd256", .required = false },
         .{ .field = "p_tree_flash_shared_hd512", .kernel = "g4_tree_flash_split_shared_hd512", .required = false },
+        .{ .field = "p_tree_flash_shared_hd512_keqv", .kernel = "g4_tree_flash_split_shared_hd512_keqv", .required = false },
         .{ .field = "p_tree_sdpa_mma_hd256", .kernel = "g4_tree_sdpa_split_mma_hd256", .required = false },
         .{ .field = "p_tree_sdpa_mma_hd512", .kernel = "g4_tree_sdpa_split_mma_hd512", .required = false },
         .{ .field = "p_commit_tree_kv", .kernel = "g4_commit_tree_kv" },
