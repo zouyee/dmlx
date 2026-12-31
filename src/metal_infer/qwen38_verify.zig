@@ -101,6 +101,10 @@ pub const Qwen38AttnStateView = extern struct {
     prefix_cap: i32 = 0,
     state_epoch: u64 = 0,
     kv_backing: u8 = @intFromEnum(kv_mod.KvBacking.dense),
+    k_meta_ptr: ?*anyopaque = null,
+    v_meta_ptr: ?*anyopaque = null,
+    meta_nbytes: usize = 0,
+    kv_is_q8: u8 = 0,
 };
 
 pub const Qwen38VerifyInputs = extern struct {
@@ -298,13 +302,18 @@ const Qwen38EngineImpl = struct {
     p_gdn_commit_ssm: ?*anyopaque = null,
     p_attn_q_rope: ?*anyopaque = null,
     p_attn_kv_rope_write: ?*anyopaque = null,
+    p_attn_kv_rope_write_q8: ?*anyopaque = null,
     p_sdpa_single: ?*anyopaque = null,
     p_sdpa_partial: ?*anyopaque = null,
+    p_sdpa_q8_single: ?*anyopaque = null,
+    p_sdpa_q8_partial: ?*anyopaque = null,
     p_sdpa_combine: ?*anyopaque = null,
     p_attn_kv_compact: ?*anyopaque = null,
+    p_attn_kv_compact_q8: ?*anyopaque = null,
     p_tree_accept_gpu: ?*anyopaque = null,
     p_commit_conv_batch_gpu: ?*anyopaque = null,
     p_attn_kv_compact_gpu: ?*anyopaque = null,
+    p_attn_kv_compact_q8_gpu: ?*anyopaque = null,
     p_attn_pf_q_rope_wht: ?*anyopaque = null,
     p_attn_kv_rope_tail_hq8: ?*anyopaque = null,
     paged_kv: ?*paged_kv_mod.PagedKvStore = null,
@@ -459,10 +468,14 @@ const Qwen38EngineImpl = struct {
     deferred_gdn_ssm_wrap: [2]vc.CachedBufSlice = .{ vc.CachedBufSlice{}, vc.CachedBufSlice{} },
     attn_k_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_v_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
+    attn_km_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
+    attn_vm_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_pk_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_pv_wrap: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_k_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_v_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
+    attn_km_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
+    attn_vm_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_pk_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
     attn_pv_wrap_b: [MAX_ATTN]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_ATTN,
 
@@ -520,10 +533,14 @@ const Qwen38EngineImpl = struct {
         for (&self.deferred_gdn_ssm_wrap) |*c| c.deinit();
         for (&self.attn_k_wrap) |*c| c.deinit();
         for (&self.attn_v_wrap) |*c| c.deinit();
+        for (&self.attn_km_wrap) |*c| c.deinit();
+        for (&self.attn_vm_wrap) |*c| c.deinit();
         for (&self.attn_pk_wrap) |*c| c.deinit();
         for (&self.attn_pv_wrap) |*c| c.deinit();
         for (&self.attn_k_wrap_b) |*c| c.deinit();
         for (&self.attn_v_wrap_b) |*c| c.deinit();
+        for (&self.attn_km_wrap_b) |*c| c.deinit();
+        for (&self.attn_vm_wrap_b) |*c| c.deinit();
         for (&self.attn_pk_wrap_b) |*c| c.deinit();
         for (&self.attn_pv_wrap_b) |*c| c.deinit();
 
@@ -900,13 +917,18 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .{ .field = "p_gdn_commit_ssm", .kernel = "q38_gdn_commit_ssm" },
         .{ .field = "p_attn_q_rope", .kernel = "q38_attn_q_norm_rope" },
         .{ .field = "p_attn_kv_rope_write", .kernel = "q38_attn_kv_norm_rope_write" },
+        .{ .field = "p_attn_kv_rope_write_q8", .kernel = "q38_attn_kv_norm_rope_write_q8" },
         .{ .field = "p_sdpa_single", .kernel = "q38_sdpa_verify_single" },
         .{ .field = "p_sdpa_partial", .kernel = "q38_sdpa_verify_partial" },
+        .{ .field = "p_sdpa_q8_single", .kernel = "q38_sdpa_verify_q8_single" },
+        .{ .field = "p_sdpa_q8_partial", .kernel = "q38_sdpa_verify_q8_partial" },
         .{ .field = "p_sdpa_combine", .kernel = "q38_sdpa_verify_combine" },
         .{ .field = "p_attn_kv_compact", .kernel = "q38_attn_kv_compact" },
+        .{ .field = "p_attn_kv_compact_q8", .kernel = "q38_attn_kv_compact_q8" },
         .{ .field = "p_tree_accept_gpu", .kernel = "q38_tree_accept_gpu", .required = false },
         .{ .field = "p_commit_conv_batch_gpu", .kernel = "dmlx_commit_conv_batch_f32_bf16_gpu", .required = false },
         .{ .field = "p_attn_kv_compact_gpu", .kernel = "q38_attn_kv_compact_gpu", .required = false },
+        .{ .field = "p_attn_kv_compact_q8_gpu", .kernel = "q38_attn_kv_compact_q8_gpu", .required = false },
         .{ .field = "p_attn_pf_q_rope_wht", .kernel = "q38_prefill_q_norm_rope_wht", .required = false },
         .{ .field = "p_attn_kv_rope_tail_hq8", .kernel = "q38_attn_kv_norm_rope_write_tail_hq8", .required = false },
         .{ .field = "p_qmm_tile32_half", .kernel = "q38_qmm_tile32_half" },
@@ -1347,7 +1369,8 @@ fn qwen38VerifyTreeImpl(
 
     const want_gpu_ids = in.compute_argmax != 0 or has_row_sample;
     const fuse_gpu_commit = in_b_opt == null and !use_paged_kv and want_gpu_ids and in.gpu_commit_cap_out > 0 and
-        eng.p_tree_accept_gpu != null and eng.p_commit_conv_batch_gpu != null and eng.p_attn_kv_compact_gpu != null;
+        eng.p_tree_accept_gpu != null and eng.p_commit_conv_batch_gpu != null and eng.p_attn_kv_compact_gpu != null and
+        (eng.num_attn == 0 or in.attn_states[0].kv_is_q8 == 0 or eng.p_attn_kv_compact_q8_gpu != null);
     if (fuse_gpu_commit) {
         @memcpy(vc.bufPtr(u32, eng.buf_ids)[0..Lau], in.token_ids[0..Lau]);
         @memcpy(vc.bufPtr(i32, eng.buf_parents)[0..Lau], in.parents[0..Lau]);
@@ -1603,6 +1626,8 @@ fn qwen38VerifyTreeImpl(
                 const q8_stride: usize = 24 * 8 * 256 * 2;
                 var ks_arr: [2]vc.BufSlice = .{ .{}, .{} };
                 var vs_arr: [2]vc.BufSlice = .{ .{}, .{} };
+                var km_arr: [2]vc.BufSlice = .{ .{}, .{} };
+                var vm_arr: [2]vc.BufSlice = .{ .{}, .{} };
                 var pks_arr: [2]vc.BufSlice = .{ .{}, .{} };
                 var pvs_arr: [2]vc.BufSlice = .{ .{}, .{} };
                 var Ls_arr: [2]i32 = .{ 0, 0 };
@@ -1626,6 +1651,20 @@ fn qwen38VerifyTreeImpl(
                     else
                         eng.attn_v_wrap_b[attn_idx].wrapEpoch(dev, as_s.v_slab_ptr, as_s.slab_nbytes, as_s.state_epoch);
                     if (ks.buf == null or vs.buf == null) return -1;
+                    var km = vc.BufSlice{};
+                    var vm = vc.BufSlice{};
+                    if (as_s.kv_is_q8 != 0) {
+                        if (as_s.prefix_len != 0) return -1;
+                        km = if (slot == 0)
+                            eng.attn_km_wrap[attn_idx].wrapEpoch(dev, as_s.k_meta_ptr, as_s.meta_nbytes, as_s.state_epoch)
+                        else
+                            eng.attn_km_wrap_b[attn_idx].wrapEpoch(dev, as_s.k_meta_ptr, as_s.meta_nbytes, as_s.state_epoch);
+                        vm = if (slot == 0)
+                            eng.attn_vm_wrap[attn_idx].wrapEpoch(dev, as_s.v_meta_ptr, as_s.meta_nbytes, as_s.state_epoch)
+                        else
+                            eng.attn_vm_wrap_b[attn_idx].wrapEpoch(dev, as_s.v_meta_ptr, as_s.meta_nbytes, as_s.state_epoch);
+                        if (km.buf == null or vm.buf == null) return -1;
+                    }
                     var pks = ks;
                     var pvs = vs;
                     if (as_s.prefix_len > 0 and as_s.prefix_k_ptr != null and as_s.prefix_v_ptr != null) {
@@ -1636,6 +1675,8 @@ fn qwen38VerifyTreeImpl(
                     }
                     ks_arr[slot] = ks;
                     vs_arr[slot] = vs;
+                    km_arr[slot] = km;
+                    vm_arr[slot] = vm;
                     pks_arr[slot] = pks;
                     pvs_arr[slot] = pvs;
                     Ls_arr[slot] = L_s;
@@ -1662,7 +1703,11 @@ fn qwen38VerifyTreeImpl(
                     ce_a.runTg(q_pso, .{ vc.bo(eng.buf_attn_q_lin, row_off * 12288 * 2), lb.attn_q_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), vc.bo(eng.buf_attn_q8, if (L_s > 8) 0 else slot * q8_stride), q_params }, .{ 24, if (L_s > 8) @intCast(L_s) else 8, 1 }, .{ 256, 1, 1 });
 
                     const kv_params = [3]u32{ @intCast(as_s.old_kv_len - as_s.prefix_len), @intCast(as_s.kv_cap), eps_bits };
-                    ce_a.runTg(eng.p_attn_kv_rope_write, .{ vc.bo(eng.buf_attn_k_lin, row_off * 1024 * 2), vc.bo(eng.buf_attn_v_lin, row_off * 1024 * 2), lb.attn_k_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), ks, vs, kv_params }, .{ 4, @intCast(L_s), 1 }, .{ 256, 1, 1 });
+                    if (as_s.kv_is_q8 != 0) {
+                        ce_a.runTg(eng.p_attn_kv_rope_write_q8, .{ vc.bo(eng.buf_attn_k_lin, row_off * 1024 * 2), vc.bo(eng.buf_attn_v_lin, row_off * 1024 * 2), lb.attn_k_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), ks, km, vs, vm, kv_params }, .{ 4, @intCast(L_s), 1 }, .{ 256, 1, 1 });
+                    } else {
+                        ce_a.runTg(eng.p_attn_kv_rope_write, .{ vc.bo(eng.buf_attn_k_lin, row_off * 1024 * 2), vc.bo(eng.buf_attn_v_lin, row_off * 1024 * 2), lb.attn_k_norm, vc.bo(eng.buf_attn_cos, row_off * 64 * 4), vc.bo(eng.buf_attn_sin, row_off * 64 * 4), ks, vs, kv_params }, .{ 4, @intCast(L_s), 1 }, .{ 256, 1, 1 });
+                    }
                 }
                 ce_a.barrier();
 
@@ -1683,6 +1728,13 @@ fn qwen38VerifyTreeImpl(
                         ad.k_off = ks_arr[slot].offset;
                         ad.v_slab = vs_arr[slot].buf;
                         ad.v_off = vs_arr[slot].offset;
+                        if (as_s.kv_is_q8 != 0) {
+                            ad.kv_is_q8 = 1;
+                            ad.k_meta = km_arr[slot].buf;
+                            ad.k_meta_off = km_arr[slot].offset;
+                            ad.v_meta = vm_arr[slot].buf;
+                            ad.v_meta_off = vm_arr[slot].offset;
+                        }
                         ad.out_buf = eng.buf_attn_gated;
                         ad.prefix_k_slab = pks_arr[slot].buf;
                         ad.prefix_k_off = pks_arr[slot].offset;
@@ -1708,7 +1760,15 @@ fn qwen38VerifyTreeImpl(
                     const p_len_s: u32 = if (as_s.prefix_len > 0) @intCast(as_s.prefix_len) else 0;
                     const p_cap_s: u32 = if (as_s.prefix_len > 0) @intCast(as_s.prefix_cap) else @intCast(as_s.kv_cap);
                     const sdpa_params = [10]u32{ @intCast(kv_len_arr[slot]), @intCast(L_s), @intCast(chunk_arr[slot]), @intCast(n_splits_arr[slot]), scale_bits, 1, @intCast(as_s.old_kv_len), @intCast(as_s.kv_cap), p_len_s, p_cap_s };
-                    if (n_splits_arr[slot] == 1) {
+                    if (as_s.kv_is_q8 != 0) {
+                        if (n_splits_arr[slot] == 1) {
+                            ce_a.runTg(eng.p_sdpa_q8_single, .{ vc.bo(eng.buf_attn_q8, slot * q8_stride), ks_arr[slot], km_arr[slot], vs_arr[slot], vm_arr[slot], sdpa_params, mask_arr[slot], vc.bo(eng.buf_attn_gated, row_off * 6144 * 2), vc.bo(eng.buf_attn_q_lin, row_off * 12288 * 2) }, .{ 4, @intCast(L_s), 1 }, .{ 192, 1, 1 });
+                        } else {
+                            ce_a.runTgB(eng.p_sdpa_q8_partial, .{ vc.bo(eng.buf_attn_q8, slot * q8_stride), ks_arr[slot], km_arr[slot], vs_arr[slot], vm_arr[slot], sdpa_params, mask_arr[slot], eng.buf_sdpa_opart, eng.buf_sdpa_mlpart }, .{ 4, @intCast(L_s), @intCast(n_splits_arr[slot]) }, .{ 192, 1, 1 });
+                            ce_a.runTg(eng.p_sdpa_combine, .{ eng.buf_sdpa_opart, eng.buf_sdpa_mlpart, sdpa_params, vc.bo(eng.buf_attn_gated, row_off * 6144 * 2), vc.bo(eng.buf_attn_q_lin, row_off * 12288 * 2) }, .{ @intCast(L_s), 24, 1 }, .{ 256, 1, 1 });
+                            if (!all_single and slot + 1 < n_slots) ce_a.barrier();
+                        }
+                    } else if (n_splits_arr[slot] == 1) {
                         ce_a.runTg(eng.p_sdpa_single, .{ vc.bo(eng.buf_attn_q8, slot * q8_stride), ks_arr[slot], vs_arr[slot], sdpa_params, mask_arr[slot], vc.bo(eng.buf_attn_gated, row_off * 6144 * 2), vc.bo(eng.buf_attn_q_lin, row_off * 12288 * 2), pks_arr[slot], pvs_arr[slot] }, .{ 24, 1, 1 }, .{ 128, 1, 1 });
                     } else {
                         ce_a.runTgB(eng.p_sdpa_partial, .{ vc.bo(eng.buf_attn_q8, slot * q8_stride), ks_arr[slot], vs_arr[slot], sdpa_params, mask_arr[slot], eng.buf_sdpa_opart, eng.buf_sdpa_mlpart, pks_arr[slot], pvs_arr[slot] }, .{ 4, @intCast(n_splits_arr[slot]), 1 }, .{ 768, 1, 1 });
@@ -1794,7 +1854,13 @@ fn qwen38VerifyTreeImpl(
             const as = &in.attn_states[a];
             const k_slab = eng.attn_k_wrap[a].wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
             const v_slab = eng.attn_v_wrap[a].wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
-            ce_c.runThreads(eng.p_attn_kv_compact_gpu, .{ k_slab, v_slab, eng.buf_path, [2]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap) }, eng.buf_acc_meta }, .{ 256, 4, 1 }, .{ 64, 1, 1 });
+            if (as.kv_is_q8 != 0) {
+                const km_slab = eng.attn_km_wrap[a].wrapEpoch(dev, as.k_meta_ptr, as.meta_nbytes, as.state_epoch);
+                const vm_slab = eng.attn_vm_wrap[a].wrapEpoch(dev, as.v_meta_ptr, as.meta_nbytes, as.state_epoch);
+                ce_c.runTg(eng.p_attn_kv_compact_q8_gpu, .{ k_slab, km_slab, v_slab, vm_slab, eng.buf_path, [2]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap) }, eng.buf_acc_meta }, .{ 4, 1, 1 }, .{ 256, 1, 1 });
+            } else {
+                ce_c.runThreads(eng.p_attn_kv_compact_gpu, .{ k_slab, v_slab, eng.buf_path, [2]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap) }, eng.buf_acc_meta }, .{ 256, 4, 1 }, .{ 64, 1, 1 });
+            }
         }
     }
 
@@ -1999,7 +2065,15 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
             const v_wrap = if (s == 0) &eng.attn_v_wrap[a] else &eng.attn_v_wrap_b[a];
             const k_slab = k_wrap.wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
             const v_slab = v_wrap.wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
-            vc.CmdEncoder.init(enc, &ec).runThreads(eng.p_attn_kv_compact, .{ k_slab, v_slab, path_bufs[s], [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_lens[s]) } }, .{ 256, 4, 1 }, .{ 64, 1, 1 });
+            if (as.kv_is_q8 != 0) {
+                const km_wrap = if (s == 0) &eng.attn_km_wrap[a] else &eng.attn_km_wrap_b[a];
+                const vm_wrap = if (s == 0) &eng.attn_vm_wrap[a] else &eng.attn_vm_wrap_b[a];
+                const km_slab = km_wrap.wrapEpoch(dev, as.k_meta_ptr, as.meta_nbytes, as.state_epoch);
+                const vm_slab = vm_wrap.wrapEpoch(dev, as.v_meta_ptr, as.meta_nbytes, as.state_epoch);
+                vc.CmdEncoder.init(enc, &ec).runTg(eng.p_attn_kv_compact_q8, .{ k_slab, km_slab, v_slab, vm_slab, path_bufs[s], [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_lens[s]) } }, .{ 4, 1, 1 }, .{ 256, 1, 1 });
+            } else {
+                vc.CmdEncoder.init(enc, &ec).runThreads(eng.p_attn_kv_compact, .{ k_slab, v_slab, path_bufs[s], [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_lens[s]) } }, .{ 256, 4, 1 }, .{ 64, 1, 1 });
+            }
         }
     }
 
@@ -2237,6 +2311,8 @@ pub export fn qwen38_native_prefill_chunk(
     var gdn_ssm: [MAX_GDN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_GDN;
     var attn_k: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var attn_v: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
+    var attn_km: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
+    var attn_vm: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var attn_pk: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var attn_pv: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var gdn_cnt: usize = 0;
@@ -2244,6 +2320,7 @@ pub export fn qwen38_native_prefill_chunk(
 
     const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
         (eng.num_attn > 0 and inp.attn_states[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and inp.attn_states[0].k_slab_ptr == null);
+    const kv_is_q8 = !use_paged_kv and eng.num_attn > 0 and inp.attn_states[0].kv_is_q8 != 0;
     const old_kv0: u32 = if (eng.num_attn > 0) @intCast(inp.attn_states[0].old_kv_len) else 0;
     const S_u32: u32 = @intCast(S);
     const paged_old_sealed: u32 = old_kv0 >> 4;
@@ -2275,6 +2352,12 @@ pub export fn qwen38_native_prefill_chunk(
                 attn_k[attn_cnt] = eng.attn_k_wrap[attn_cnt].wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
                 attn_v[attn_cnt] = eng.attn_v_wrap[attn_cnt].wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
                 if (attn_k[attn_cnt].buf == null or attn_v[attn_cnt].buf == null) return -1;
+                if (kv_is_q8) {
+                    if (as.prefix_len != 0) return -1;
+                    attn_km[attn_cnt] = eng.attn_km_wrap[attn_cnt].wrapEpoch(dev, as.k_meta_ptr, as.meta_nbytes, as.state_epoch);
+                    attn_vm[attn_cnt] = eng.attn_vm_wrap[attn_cnt].wrapEpoch(dev, as.v_meta_ptr, as.meta_nbytes, as.state_epoch);
+                    if (attn_km[attn_cnt].buf == null or attn_vm[attn_cnt].buf == null) return -1;
+                }
                 if (as.prefix_len > 0 and as.prefix_k_ptr != null and as.prefix_v_ptr != null) {
                     attn_pk[attn_cnt] = eng.attn_pk_wrap[attn_cnt].wrap(dev, as.prefix_k_ptr, as.prefix_nbytes);
                     attn_pv[attn_cnt] = eng.attn_pv_wrap[attn_cnt].wrap(dev, as.prefix_v_ptr, as.prefix_nbytes);
@@ -2333,13 +2416,13 @@ pub export fn qwen38_native_prefill_chunk(
     for (0..nl) |layer| {
         const lb = &eng.layers[layer];
         if (lb.is_attn == 0) {
-            if (!encodeQ38PrefillMixer(&enc, &cb, queue, eng, &pf_scr, layer, S_u32, 0, gi, null, 0, 0, 0, 0, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_pk, &attn_pv, false, eps_bits, false)) return -1;
+            if (!encodeQ38PrefillMixer(&enc, &cb, queue, eng, &pf_scr, layer, S_u32, 0, gi, null, 0, 0, 0, 0, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_km, &attn_vm, &attn_pk, &attn_pv, false, false, eps_bits, false)) return -1;
             gi += 1;
         } else {
             const as = &inp.attn_states[ai];
             const p_len_u: u32 = if (as.prefix_len > 0) @intCast(as.prefix_len) else 0;
             const p_cap_u: u32 = if (as.prefix_len > 0) @intCast(as.prefix_cap) else @intCast(as.kv_cap);
-            if (!encodeQ38PrefillMixer(&enc, &cb, queue, eng, &pf_scr, layer, S_u32, 0, null, ai, @intCast(as.old_kv_len), @intCast(as.kv_cap), p_len_u, p_cap_u, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_pk, &attn_pv, use_paged_kv, eps_bits, false)) return -1;
+            if (!encodeQ38PrefillMixer(&enc, &cb, queue, eng, &pf_scr, layer, S_u32, 0, null, ai, @intCast(as.old_kv_len), @intCast(as.kv_cap), p_len_u, p_cap_u, &gdn_conv, &gdn_ssm, null, null, 0, &attn_k, &attn_v, &attn_km, &attn_vm, &attn_pk, &attn_pv, use_paged_kv, kv_is_q8, eps_bits, false)) return -1;
             ai += 1;
         }
         pf_ec.reset();
@@ -2557,9 +2640,12 @@ fn encodeQ38PrefillMixer(
     cp_row: u32,
     attn_k: []const vc.BufSlice,
     attn_v: []const vc.BufSlice,
+    attn_km: []const vc.BufSlice,
+    attn_vm: []const vc.BufSlice,
     attn_pk: []const vc.BufSlice,
     attn_pv: []const vc.BufSlice,
     use_paged_kv: bool,
+    kv_is_q8: bool,
     eps_bits: u32,
     ln2_bf16: bool,
 ) bool {
@@ -2654,7 +2740,11 @@ fn encodeQ38PrefillMixer(
             encodeQmmPrefill(enc, eng, s.attn_gated, &lb.attn_o, s.branch, rows);
         } else {
             ce.runTg(eng.p_attn_pf_q_rope, .{ s.attn_q_lin, lb.attn_q_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), s.attn_q, [2]u32{ rows, eps_bits } }, .{ 24, rows, 1 }, .{ 256, 1, 1 });
-            ce.runTgB(eng.p_attn_kv_rope_write, .{ s.attn_k_lin, s.attn_v_lin, lb.attn_k_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), attn_k[ai], attn_v[ai], [3]u32{ kv_len - prefix_len, kv_cap, eps_bits } }, .{ 4, rows, 1 }, .{ 256, 1, 1 });
+            if (kv_is_q8) {
+                ce.runTgB(eng.p_attn_kv_rope_write_q8, .{ s.attn_k_lin, s.attn_v_lin, lb.attn_k_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), attn_k[ai], attn_km[ai], attn_v[ai], attn_vm[ai], [3]u32{ kv_len - prefix_len, kv_cap, eps_bits } }, .{ 4, rows, 1 }, .{ 256, 1, 1 });
+            } else {
+                ce.runTgB(eng.p_attn_kv_rope_write, .{ s.attn_k_lin, s.attn_v_lin, lb.attn_k_norm, vc.bo(s.attn_cos, cos_off), vc.bo(s.attn_sin, cos_off), attn_k[ai], attn_v[ai], [3]u32{ kv_len - prefix_len, kv_cap, eps_bits } }, .{ 4, rows, 1 }, .{ 256, 1, 1 });
+            }
 
             var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
             ad.q_buf = s.attn_q;
@@ -2662,6 +2752,13 @@ fn encodeQ38PrefillMixer(
             ad.k_off = attn_k[ai].offset;
             ad.v_slab = attn_v[ai].buf;
             ad.v_off = attn_v[ai].offset;
+            if (kv_is_q8) {
+                ad.kv_is_q8 = 1;
+                ad.k_meta = attn_km[ai].buf;
+                ad.k_meta_off = attn_km[ai].offset;
+                ad.v_meta = attn_vm[ai].buf;
+                ad.v_meta_off = attn_vm[ai].offset;
+            }
             ad.out_buf = s.attn_gated;
             ad.prefix_k_slab = attn_pk[ai].buf;
             ad.prefix_k_off = attn_pk[ai].offset;
@@ -2843,9 +2940,12 @@ pub export fn qwen38_native_ane_prefill_chunk(
 
     var attn_k: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var attn_v: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
+    var attn_km: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
+    var attn_vm: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var attn_pk: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var attn_pv: [MAX_ATTN]vc.BufSlice = .{vc.BufSlice{}} ** MAX_ATTN;
     var gdn_map: [MAX_LAYERS]?usize = .{null} ** MAX_LAYERS;
+    const kv_is_q8 = !use_paged_kv and eng.num_attn > 0 and inp.attn_states[0].kv_is_q8 != 0;
     var attn_map: [MAX_LAYERS]?usize = .{null} ** MAX_LAYERS;
     var g_cnt: usize = 0;
     var a_cnt: usize = 0;
@@ -2873,6 +2973,12 @@ pub export fn qwen38_native_ane_prefill_chunk(
                 attn_k[a_cnt] = eng.attn_k_wrap[a_cnt].wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
                 attn_v[a_cnt] = eng.attn_v_wrap[a_cnt].wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
                 if (attn_k[a_cnt].buf == null or attn_v[a_cnt].buf == null) return -1;
+                if (kv_is_q8) {
+                    if (as.prefix_len != 0) return -1;
+                    attn_km[a_cnt] = eng.attn_km_wrap[a_cnt].wrapEpoch(dev, as.k_meta_ptr, as.meta_nbytes, as.state_epoch);
+                    attn_vm[a_cnt] = eng.attn_vm_wrap[a_cnt].wrapEpoch(dev, as.v_meta_ptr, as.meta_nbytes, as.state_epoch);
+                    if (attn_km[a_cnt].buf == null or attn_vm[a_cnt].buf == null) return -1;
+                }
                 if (as.prefix_len > 0 and as.prefix_k_ptr != null and as.prefix_v_ptr != null) {
                     attn_pk[a_cnt] = eng.attn_pk_wrap[a_cnt].wrap(dev, as.prefix_k_ptr, as.prefix_nbytes);
                     attn_pv[a_cnt] = eng.attn_pv_wrap[a_cnt].wrap(dev, as.prefix_v_ptr, as.prefix_nbytes);
@@ -2957,6 +3063,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         has_gpu_ffn: u32,
         cp_b: u32,
         use_paged_kv: bool,
+        kv_is_q8: bool,
         ane_y_buf: [2]?*anyopaque,
         ane_tx_buf: [2]?*anyopaque,
         y_stride: [2]u32,
@@ -2968,6 +3075,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
         cp_gdn_ssm: []const vc.BufSlice,
         attn_k: []const vc.BufSlice,
         attn_v: []const vc.BufSlice,
+        attn_km: []const vc.BufSlice,
+        attn_vm: []const vc.BufSlice,
         attn_pk: []const vc.BufSlice,
         attn_pv: []const vc.BufSlice,
     };
@@ -3017,7 +3126,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
                 .attn_cos = e.ane_attn_cos,
                 .attn_sin = e.ane_attn_sin,
             };
-            if (!encodeQ38PrefillMixer(enc_p, cb_p, q, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) c.cp_b else 0, c.attn_k, c.attn_v, c.attn_pk, c.attn_pv, c.use_paged_kv, c.eps_bits, true)) return -1;
+            if (!encodeQ38PrefillMixer(enc_p, cb_p, q, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) c.cp_b else 0, c.attn_k, c.attn_v, c.attn_km, c.attn_vm, c.attn_pk, c.attn_pv, c.use_paged_kv, c.kv_is_q8, c.eps_bits, true)) return -1;
             return 0;
         }
         pub fn onAfterAneQueue(c: *const Q38AneCtx, li: usize, half: c_int) void {
@@ -3065,6 +3174,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         .has_gpu_ffn = has_gpu_ffn,
         .cp_b = cp_b,
         .use_paged_kv = use_paged_kv,
+        .kv_is_q8 = kv_is_q8,
         .ane_y_buf = ane_y_buf,
         .ane_tx_buf = ane_tx_buf,
         .y_stride = y_stride,
@@ -3076,6 +3186,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
         .cp_gdn_ssm = &cp_gdn_ssm,
         .attn_k = &attn_k,
         .attn_v = &attn_v,
+        .attn_km = &attn_km,
+        .attn_vm = &attn_vm,
         .attn_pk = &attn_pk,
         .attn_pv = &attn_pv,
     };
@@ -3114,5 +3226,191 @@ test "fillQ38RopeCosSin populates both rotary halves identically for ANE and GPU
         }
         // Position >= 17 must have non-zero sin in the upper rotary half [32..63].
         try std.testing.expect(@abs(sin_buf[base + 32]) > 1e-4);
+    }
+}
+
+test "Qwen3.8 Q8_GS32 GPU write, single/split tree SDPA parity vs BF16, and compaction" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = shim.compileLibrary(dev, shaders.qwen38_verify.ptr, true, true, 3, 2, "q38_q8_test") orelse
+        shim.compileLibrary(dev, shaders.qwen38_verify.ptr, true, true, 3, 1, "q38_q8_test") orelse
+        return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_q_rope = shim.makePso(dev, lib, "q38_attn_q_norm_rope", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_q_rope);
+    const p_kv_bf16 = shim.makePso(dev, lib, "q38_attn_kv_norm_rope_write", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_kv_bf16);
+    const p_kv_q8 = shim.makePso(dev, lib, "q38_attn_kv_norm_rope_write_q8", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_kv_q8);
+    const p_sdpa_bf16 = shim.makePso(dev, lib, "q38_sdpa_verify_single", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_sdpa_bf16);
+    const p_sdpa_q8_s = shim.makePso(dev, lib, "q38_sdpa_verify_q8_single", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_sdpa_q8_s);
+    const p_sdpa_q8_p = shim.makePso(dev, lib, "q38_sdpa_verify_q8_partial", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_sdpa_q8_p);
+    const p_combine = shim.makePso(dev, lib, "q38_sdpa_verify_combine", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_combine);
+    const p_compact_q8 = shim.makePso(dev, lib, "q38_attn_kv_compact_q8", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_compact_q8);
+
+    const old_len: u32 = 40;
+    const L: u32 = 6;
+    const total_T: u32 = old_len + L;
+    const cap: u32 = 64;
+    const eps_bits = vc.f32Bits(1e-6);
+    const scale_bits = vc.f32Bits(1.0 / @sqrt(@as(f32, 256.0)));
+
+    const b_q_lin = shim.allocBuf(dev, L * 12288 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q_lin);
+    const b_k_lin = shim.allocBuf(dev, total_T * 1024 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k_lin);
+    const b_v_lin = shim.allocBuf(dev, total_T * 1024 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v_lin);
+    const b_qn = shim.allocBuf(dev, 256 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qn);
+    const b_kn = shim.allocBuf(dev, 256 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_kn);
+    const b_cos = shim.allocBuf(dev, total_T * 64 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_cos);
+    const b_sin = shim.allocBuf(dev, total_T * 64 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_sin);
+    const b_q8 = shim.allocBuf(dev, 24 * 8 * 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q8);
+    const b_k_bf16 = shim.allocBuf(dev, 4 * cap * 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k_bf16);
+    const b_v_bf16 = shim.allocBuf(dev, 4 * cap * 256 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v_bf16);
+    const b_k_q8 = shim.allocBuf(dev, 4 * cap * 256, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k_q8);
+    const b_v_q8 = shim.allocBuf(dev, 4 * cap * 256, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v_q8);
+    const b_k_meta = shim.allocBuf(dev, 4 * cap * 8 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k_meta);
+    const b_v_meta = shim.allocBuf(dev, 4 * cap * 8 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v_meta);
+    const b_mask = shim.allocBuf(dev, L * L, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_mask);
+    const b_out_bf16 = shim.allocBuf(dev, L * 6144 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_bf16);
+    const b_out_q8_s = shim.allocBuf(dev, L * 6144 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_q8_s);
+    const b_out_q8_p = shim.allocBuf(dev, L * 6144 * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_q8_p);
+    const b_opart = shim.allocBuf(dev, 4 * 24 * 8 * 256 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_opart);
+    const b_mlpart = shim.allocBuf(dev, 4 * 24 * 8 * 2 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_mlpart);
+    const b_path = shim.allocBuf(dev, 16 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_path);
+
+    var prng = std.Random.DefaultPrng.init(0x38_08);
+    const rnd = prng.random();
+    for (vc.bufPtr(u16, b_q_lin)[0 .. L * 12288]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_k_lin)[0 .. total_T * 1024]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_v_lin)[0 .. total_T * 1024]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(f32, b_qn)[0..256]) |*v| v.* = 0.8 + 0.4 * rnd.float(f32);
+    for (vc.bufPtr(f32, b_kn)[0..256]) |*v| v.* = 0.8 + 0.4 * rnd.float(f32);
+
+    const cache = vc.RopeInvFreqCache.init(64, 10_000_000.0);
+    fillQ38RopeCosSin(vc.bufPtr(f32, b_cos), vc.bufPtr(f32, b_sin), &cache, 64, total_T, 0, null, 0, null);
+
+    // Branching tree parents: [-1, 0, 1, 0, 3, 2]
+    const parents = [_]i32{ -1, 0, 1, 0, 3, 2 };
+    const mask_p = vc.bufBytes(b_mask);
+    @memset(mask_p[0 .. L * L], 0);
+    for (0..L) |r| {
+        var cur: i32 = @intCast(r);
+        while (cur >= 0) {
+            mask_p[r * L + @as(usize, @intCast(cur))] = 1;
+            cur = parents[@intCast(cur)];
+        }
+    }
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
+
+    ce.runTg(p_q_rope, .{ b_q_lin, b_qn, vc.bo(b_cos, old_len * 64 * 4), vc.bo(b_sin, old_len * 64 * 4), b_q8, [2]u32{ L, eps_bits } }, .{ 24, 8, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_kv_bf16, .{ b_k_lin, b_v_lin, b_kn, b_cos, b_sin, b_k_bf16, b_v_bf16, [3]u32{ 0, cap, eps_bits } }, .{ 4, total_T, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_kv_q8, .{ b_k_lin, b_v_lin, b_kn, b_cos, b_sin, b_k_q8, b_k_meta, b_v_q8, b_v_meta, [3]u32{ 0, cap, eps_bits } }, .{ 4, total_T, 1 }, .{ 256, 1, 1 });
+
+    const sp_single = [10]u32{ total_T, L, 64, 1, scale_bits, 1, old_len, cap, 0, cap };
+    ce.runTg(p_sdpa_bf16, .{ b_q8, b_k_bf16, b_v_bf16, sp_single, b_mask, b_out_bf16, b_q_lin, b_k_bf16, b_v_bf16 }, .{ 24, 1, 1 }, .{ 128, 1, 1 });
+    ce.runTg(p_sdpa_q8_s, .{ b_q8, b_k_q8, b_k_meta, b_v_q8, b_v_meta, sp_single, b_mask, b_out_q8_s, b_q_lin }, .{ 4, L, 1 }, .{ 192, 1, 1 });
+
+    const sp_split = [10]u32{ total_T, L, 16, 3, scale_bits, 1, old_len, cap, 0, cap };
+    ce.runTg(p_sdpa_q8_p, .{ b_q8, b_k_q8, b_k_meta, b_v_q8, b_v_meta, sp_split, b_mask, b_opart, b_mlpart }, .{ 4, L, 3 }, .{ 192, 1, 1 });
+    ce.runTg(p_combine, .{ b_opart, b_mlpart, sp_split, b_out_q8_p, b_q_lin }, .{ L, 24, 1 }, .{ 256, 1, 1 });
+
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q38_q8_parity"));
+
+    const ref_f16 = vc.bufConstPtr(f16, b_out_bf16);
+    const q8s_f16 = vc.bufConstPtr(f16, b_out_q8_s);
+    const q8p_f16 = vc.bufConstPtr(f16, b_out_q8_p);
+    var dot_s: f64 = 0;
+    var dot_p: f64 = 0;
+    var na: f64 = 0;
+    var nbs: f64 = 0;
+    var nbp: f64 = 0;
+    for (0..L * 6144) |i| {
+        const a: f64 = @floatCast(ref_f16[i]);
+        const bs: f64 = @floatCast(q8s_f16[i]);
+        const bp: f64 = @floatCast(q8p_f16[i]);
+        dot_s += a * bs;
+        dot_p += a * bp;
+        na += a * a;
+        nbs += bs * bs;
+        nbp += bp * bp;
+    }
+    try std.testing.expect(dot_s / @sqrt(na * nbs) > 0.999);
+    try std.testing.expect(dot_p / @sqrt(na * nbp) > 0.999);
+
+    // Verify Q8 tree compaction moves path [0, 2, 5] into [old_len + 0..3).
+    const path_vals = [_]i32{ 0, 2, 5 };
+    @memcpy(vc.bufPtr(i32, b_path)[0..3], &path_vals);
+    var exp_k: [4][3][256]u8 = undefined;
+    var exp_km: [4][3][8]u32 = undefined;
+    var exp_v: [4][3][256]u8 = undefined;
+    var exp_vm: [4][3][8]u32 = undefined;
+    const kd_pre = vc.bufConstBytes(b_k_q8);
+    const km_pre = vc.bufConstPtr(u32, b_k_meta);
+    const vd_pre = vc.bufConstBytes(b_v_q8);
+    const vm_pre = vc.bufConstPtr(u32, b_v_meta);
+    for (0..4) |h| {
+        for (0..3) |i| {
+            const sp: usize = @intCast(old_len + @as(u32, @intCast(path_vals[i])));
+            const sidx = h * cap + sp;
+            @memcpy(&exp_k[h][i], kd_pre[sidx * 256 ..][0..256]);
+            @memcpy(&exp_km[h][i], km_pre[sidx * 8 ..][0..8]);
+            @memcpy(&exp_v[h][i], vd_pre[sidx * 256 ..][0..256]);
+            @memcpy(&exp_vm[h][i], vm_pre[sidx * 8 ..][0..8]);
+        }
+    }
+
+    const cb2 = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb2);
+    const enc2 = mtl.dmlx_mtl_enc_compute(cb2, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc2);
+    var ec2 = shim.EncoderCache{};
+    vc.CmdEncoder.init(enc2, &ec2).runTg(p_compact_q8, .{ b_k_q8, b_k_meta, b_v_q8, b_v_meta, b_path, [3]u32{ old_len, cap, 3 } }, .{ 4, 1, 1 }, .{ 256, 1, 1 });
+    mtl.dmlx_mtl_enc_end(enc2);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb2, "q38_q8_compact"));
+
+    for (0..4) |h| {
+        for (0..3) |i| {
+            const didx = h * cap + @as(usize, old_len) + i;
+            try std.testing.expectEqualSlices(u8, &exp_k[h][i], kd_pre[didx * 256 ..][0..256]);
+            try std.testing.expectEqualSlices(u32, &exp_km[h][i], km_pre[didx * 8 ..][0..8]);
+            try std.testing.expectEqualSlices(u8, &exp_v[h][i], vd_pre[didx * 256 ..][0..256]);
+            try std.testing.expectEqualSlices(u32, &exp_vm[h][i], vm_pre[didx * 8 ..][0..8]);
+        }
     }
 }

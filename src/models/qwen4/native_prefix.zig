@@ -572,17 +572,40 @@ pub const NativePrefixStore = struct {
 
             snap.full_k[fi] = try self.allocator.alloc(u8, n_kv * head_used_bytes);
             snap.full_v[fi] = try self.allocator.alloc(u8, n_kv * head_used_bytes);
-            kv_slab.copyStridedKvPair(
-                snap.full_k[fi].ptr,
-                snap.full_v[fi].ptr,
-                head_used_bytes,
-                @ptrCast(fs.k_cache.constPtr().?),
-                @ptrCast(fs.v_cache.constPtr().?),
-                head_cap_bytes,
-                n_kv,
-                0,
-                head_used_bytes,
-            );
+            if (fs.is_q8) {
+                kv_slab.dequantizeQ8Gs32HeadsToBf16(
+                    snap.full_k[fi].ptr,
+                    off_u * hd,
+                    @ptrCast(fs.k_cache.constPtr().?),
+                    @ptrCast(@alignCast(fs.k_meta.constPtr().?)),
+                    cap_u,
+                    n_kv,
+                    off_u,
+                    hd,
+                );
+                kv_slab.dequantizeQ8Gs32HeadsToBf16(
+                    snap.full_v[fi].ptr,
+                    off_u * hd,
+                    @ptrCast(fs.v_cache.constPtr().?),
+                    @ptrCast(@alignCast(fs.v_meta.constPtr().?)),
+                    cap_u,
+                    n_kv,
+                    off_u,
+                    hd,
+                );
+            } else {
+                kv_slab.copyStridedKvPair(
+                    snap.full_k[fi].ptr,
+                    snap.full_v[fi].ptr,
+                    head_used_bytes,
+                    @ptrCast(fs.k_cache.constPtr().?),
+                    @ptrCast(fs.v_cache.constPtr().?),
+                    head_cap_bytes,
+                    n_kv,
+                    0,
+                    head_used_bytes,
+                );
+            }
 
             if (save_has_qsa and qsa_n_complete.?[fi] > 0) {
                 if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {
@@ -635,17 +658,40 @@ pub const NativePrefixStore = struct {
             const head_used_bytes = off_u * row_bytes;
             const head_cap_bytes = cap_u * row_bytes;
 
-            kv_slab.copyStridedKvPair(
-                @ptrCast(fs.k_cache.ptr().?),
-                @ptrCast(fs.v_cache.ptr().?),
-                head_cap_bytes,
-                snap.full_k[fi].ptr,
-                snap.full_v[fi].ptr,
-                head_used_bytes,
-                n_kv,
-                0,
-                head_used_bytes,
-            );
+            if (fs.is_q8) {
+                kv_slab.quantizeBf16HeadsToQ8Gs32(
+                    snap.full_k[fi].ptr,
+                    off_u * hd,
+                    @ptrCast(fs.k_cache.ptr().?),
+                    @ptrCast(@alignCast(fs.k_meta.ptr().?)),
+                    cap_u,
+                    n_kv,
+                    off_u,
+                    hd,
+                );
+                kv_slab.quantizeBf16HeadsToQ8Gs32(
+                    snap.full_v[fi].ptr,
+                    off_u * hd,
+                    @ptrCast(fs.v_cache.ptr().?),
+                    @ptrCast(@alignCast(fs.v_meta.ptr().?)),
+                    cap_u,
+                    n_kv,
+                    off_u,
+                    hd,
+                );
+            } else {
+                kv_slab.copyStridedKvPair(
+                    @ptrCast(fs.k_cache.ptr().?),
+                    @ptrCast(fs.v_cache.ptr().?),
+                    head_cap_bytes,
+                    snap.full_k[fi].ptr,
+                    snap.full_v[fi].ptr,
+                    head_used_bytes,
+                    n_kv,
+                    0,
+                    head_used_bytes,
+                );
+            }
             fs.offset = snap.full_offset;
             fs.state_epoch +%= 1;
 

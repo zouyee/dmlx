@@ -242,8 +242,8 @@ pub const Qwen4NativeRunner = struct {
         states: Qwen4NativeStates,
         spec: native_spec.NativeSpecPlanner,
 
-        fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const @import("loader.zig").Qwen4Config, max_draft: usize) !ExtraSlot {
-            const states = try Qwen4NativeStates.init(allocator, rt, cfg);
+        fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const @import("loader.zig").Qwen4Config, max_draft: usize, use_q8_kv: bool) !ExtraSlot {
+            const states = try Qwen4NativeStates.initWithFormat(allocator, rt, cfg, use_q8_kv);
             return .{
                 .states = states,
                 .spec = native_spec.NativeSpecPlanner.init(allocator, max_draft),
@@ -546,6 +546,15 @@ pub const Qwen4NativeRunner = struct {
             std.log.warn("[qwen4_native] Hadamard Q4 KV is not enabled on Qwen4; keeping Hadamard Q8 KV instead of falling back to BF16", .{});
             break :blk 8;
         } else bits;
+        if (self.kv_quant_bits != eff_bits) {
+            qwen4_nv.qwen4_native_sync(self.eng);
+            for (&self.extra_slots) |*es| {
+                if (es.*) |*s| {
+                    s.deinit();
+                    es.* = null;
+                }
+            }
+        }
         self.kv_quant_bits = eff_bits;
         const model_max: usize = @max(@as(usize, self.weights.cfg.max_position_embeddings), 4096);
         const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
@@ -571,7 +580,7 @@ pub const Qwen4NativeRunner = struct {
         for (&self.extra_slots) |*es| {
             if (es.*) |*s| {
                 freed += s.states.conv_slab.total_bytes + s.states.ssm_slab.total_bytes;
-                for (s.states.full) |*f| freed += f.k_cache.nbytes() + f.v_cache.nbytes();
+                for (s.states.full) |*f| freed += f.slabBytes();
                 s.deinit();
                 es.* = null;
             }
@@ -1284,7 +1293,7 @@ pub const Qwen4NativeRunner = struct {
         if (slot == 0 or slot > self.extra_slots.len) return error.InvalidBatchSlot;
         const idx = slot - 1;
         if (self.extra_slots[idx] == null) {
-            self.extra_slots[idx] = try ExtraSlot.init(self.allocator, &self.rt, &self.weights.cfg, self.max_draft_nodes);
+            self.extra_slots[idx] = try ExtraSlot.init(self.allocator, &self.rt, &self.weights.cfg, self.max_draft_nodes, self.kv_quant_bits == 8);
         }
         return &self.extra_slots[idx].?;
     }
@@ -1318,6 +1327,7 @@ pub const Qwen4NativeRunner = struct {
             es.states.resetAsync() catch |err| {
                 std.log.warn("[qwen4_native] releaseSlot({d}) states reset failed: {}", .{ slot, err });
             };
+            es.states.shrinkOversizedFullSlabs(1024);
         }
     }
 

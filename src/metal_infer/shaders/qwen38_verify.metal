@@ -647,6 +647,47 @@ kernel void q38_kv_norm_rope_write_bf16_tpl(
 template [[host_name("q38_attn_kv_norm_rope_write")]] kernel void q38_kv_norm_rope_write_bf16_tpl<0u>(
     const device bfloat16_t*, const device bfloat16_t*, const device float*, const device float*, const device float*, device bfloat16_t*, device bfloat16_t*, constant uint*, uint, uint2);
 
+// Online Q8_GS32 K-norm + partial RoPE + K/V slab write (`metal_kv_cache` binary layout).
+// Grid: (4, L, 1), TG: (256, 1, 1) - 8 simdgroups = exact 8 groups of 32 for HD=256.
+kernel void q38_attn_kv_norm_rope_write_q8(
+    const device bfloat16_t* k_lin [[buffer(0)]],
+    const device bfloat16_t* v_lin [[buffer(1)]],
+    const device float* k_norm_w   [[buffer(2)]],
+    const device float* cos_in     [[buffer(3)]],
+    const device float* sin_in     [[buffer(4)]],
+    device uchar* k_data           [[buffer(5)]],
+    device bfloat2* k_meta         [[buffer(6)]],
+    device uchar* v_data           [[buffer(7)]],
+    device bfloat2* v_meta         [[buffer(8)]],
+    constant uint* params          [[buffer(9)]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint2 tgid                     [[threadgroup_position_in_grid]]
+) {
+    constexpr uint HKV = 4, D = 256, RD = 64;
+    const uint old_len = params[0], cap = params[1];
+    const float eps = as_type<float>(params[2]);
+    const uint h = tgid.x, l = tgid.y;
+    const uint in_off = (l * HKV + h) * D;
+    const size_t sidx = (size_t)h * (size_t)cap + (size_t)(old_len + l);
+    const uint sg = tid >> 5u, lane = tid & 31u;
+
+    threadgroup float red[8];
+    threadgroup bfloat16_t sh[RD];
+    const float kv = float(q38_norm_partial_rope_hd256(float(k_lin[in_off + tid]), k_norm_w, cos_in + l * RD, sin_in + l * RD, eps, tid, red, sh));
+    const float klo = simd_min(kv), khi = simd_max(kv);
+    const float ksc = (khi > klo) ? ((khi - klo) / 255.0f) : 0.0f;
+    const float kinv = (ksc > 0.0f) ? (1.0f / ksc) : 0.0f;
+    k_data[sidx * D + tid] = uchar(clamp(int(rint((kv - klo) * kinv)), 0, 255));
+    if (lane == 0u) k_meta[sidx * 8u + sg] = bfloat2(bfloat(ksc), bfloat(klo));
+
+    const float vv = float(v_lin[in_off + tid]);
+    const float vlo = simd_min(vv), vhi = simd_max(vv);
+    const float vsc = (vhi > vlo) ? ((vhi - vlo) / 255.0f) : 0.0f;
+    const float vinv = (vsc > 0.0f) ? (1.0f / vsc) : 0.0f;
+    v_data[sidx * D + tid] = uchar(clamp(int(rint((vv - vlo) * vinv)), 0, 255));
+    if (lane == 0u) v_meta[sidx * 8u + sg] = bfloat2(bfloat(vsc), bfloat(vlo));
+}
+
 // Token-major spatial + Hadamard-rotated K/V tail write for single-copy PagedKvStore.
 // Grid: (4, L, 1), TG: (256, 1, 1).
 kernel void q38_attn_kv_norm_rope_write_tail_hq8(
@@ -918,6 +959,130 @@ kernel void q38_sdpa_verify_partial(
     q38_sdpa_verify_dense_impl<true>(q, k, v, params, mask_in, nullptr, nullptr, o_part, ml_part, pk, pv, tg, tid, tgid);
 }
 
+template <bool IS_SPLIT>
+inline void q38_sdpa_verify_q8_impl(
+    const device bfloat16_t* q,
+    const device uchar* k_data, const device bfloat2* k_meta,
+    const device uchar* v_data, const device bfloat2* v_meta,
+    constant uint* params, const device uchar* mask_in,
+    device half* out, const device bfloat16_t* q_pack,
+    device float* o_part, device float* ml_part,
+    uint tid, uint3 tgid
+) {
+    constexpr uint D = 256u;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint h = tgid.x, r = tgid.y, split = IS_SPLIT ? tgid.z : 0u;
+    const uint qh = h * 6u + sg;
+    const uint T = params[0], L = params[1], chunk = params[2];
+    const float scale = as_type<float>(params[4]);
+    const bool use_mask = params[5] != 0u;
+    const uint mask_prefix_len = params[6], cap = params[7];
+    if (sg >= 6u || r >= L) return;
+
+    const uint t_begin = IS_SPLIT ? (split * chunk) : 0u;
+    const uint t_end = IS_SPLIT ? min(t_begin + chunk, T) : T;
+    const uint d0 = lane * 8u;
+    const uint grp = lane >> 2u;
+    const size_t part_slot = ((size_t)split * 24u + (size_t)qh) * 8u + (size_t)r;
+    if (IS_SPLIT && t_begin >= t_end) {
+        if (lane == 0u) {
+            ml_part[part_slot * 2u] = -INFINITY;
+            ml_part[part_slot * 2u + 1u] = 0.0f;
+        }
+        device float4* op4 = (device float4*)(o_part + part_slot * D + d0);
+        op4[0] = float4(0.0f); op4[1] = float4(0.0f);
+        return;
+    }
+
+    const device bfloat4* qp4 = (const device bfloat4*)(q + (qh * 8u + r) * D + d0);
+    const float4 q0 = float4(qp4[0]) * scale;
+    const float4 q1 = float4(qp4[1]) * scale;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m_i = -1e38f, l_i = 0.0f;
+
+    const size_t head_base = (size_t)h * (size_t)cap;
+    const uint dense_limit = min(t_end, use_mask ? mask_prefix_len : (T - L));
+    for (uint t = t_begin; t < t_end; ++t) {
+        if (t >= dense_limit) {
+            bool ok = use_mask ? (mask_in[r * L + (t - mask_prefix_len)] != 0u) : (t <= T - L + r);
+            if (!ok) continue;
+        }
+        const size_t sidx = head_base + (size_t)t;
+        const bfloat2 km = k_meta[sidx * 8u + grp];
+        const float ksc = float(km.x), klo = float(km.y);
+        const device uchar4* kp4 = (const device uchar4*)(k_data + sidx * D + d0);
+        const float4 k0 = fma(float4(kp4[0]), ksc, klo);
+        const float4 k1 = fma(float4(kp4[1]), ksc, klo);
+        const float sc = simd_sum(dot(q0, k0) + dot(q1, k1));
+
+        const float m_new = max(m_i, sc);
+        const float alpha = exp(m_i - m_new);
+        const float p = exp(sc - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+
+        const bfloat2 vm = v_meta[sidx * 8u + grp];
+        const float vsc = float(vm.x), vlo = float(vm.y);
+        const device uchar4* vp4 = (const device uchar4*)(v_data + sidx * D + d0);
+        const float4 v0 = fma(float4(vp4[0]), vsc, vlo);
+        const float4 v1 = fma(float4(vp4[1]), vsc, vlo);
+        o0 = fma(p, v0, o0 * alpha);
+        o1 = fma(p, v1, o1 * alpha);
+    }
+
+    if (IS_SPLIT) {
+        if (lane == 0u) {
+            ml_part[part_slot * 2u] = (l_i > 0.0f) ? m_i : -INFINITY;
+            ml_part[part_slot * 2u + 1u] = l_i;
+        }
+        device float4* op4 = (device float4*)(o_part + part_slot * D + d0);
+        op4[0] = o0; op4[1] = o1;
+    } else {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        const device bfloat4* gp4 = (const device bfloat4*)(q_pack + (r * 24u + qh) * 512u + 256u + d0);
+        const float4 g0 = float4(gp4[0]), g1 = float4(gp4[1]);
+        const float4 a0 = float4(bfloat4(o0 * inv_l)), a1 = float4(bfloat4(o1 * inv_l));
+        const float4 s0 = 1.0f / (1.0f + exp(-g0)), s1 = 1.0f / (1.0f + exp(-g1));
+        device half4* ob4 = (device half4*)(out + (r * 24u + qh) * D + d0);
+        ob4[0] = half4(bfloat4(a0 * s0));
+        ob4[1] = half4(bfloat4(a1 * s1));
+    }
+}
+
+// Grid: (4, L, 1), TG: (192, 1, 1).
+kernel void q38_sdpa_verify_q8_single(
+    const device bfloat16_t* q      [[buffer(0)]],
+    const device uchar* k_data      [[buffer(1)]],
+    const device bfloat2* k_meta    [[buffer(2)]],
+    const device uchar* v_data      [[buffer(3)]],
+    const device bfloat2* v_meta    [[buffer(4)]],
+    constant uint* params           [[buffer(5)]],
+    const device uchar* mask_in     [[buffer(6)]],
+    device half* out                [[buffer(7)]],
+    const device bfloat16_t* q_pack [[buffer(8)]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint3 tgid                      [[threadgroup_position_in_grid]]
+) {
+    q38_sdpa_verify_q8_impl<false>(q, k_data, k_meta, v_data, v_meta, params, mask_in, out, q_pack, nullptr, nullptr, tid, tgid);
+}
+
+// Grid: (4, L, n_splits), TG: (192, 1, 1). Outputs match `q38_sdpa_verify_combine`.
+kernel void q38_sdpa_verify_q8_partial(
+    const device bfloat16_t* q      [[buffer(0)]],
+    const device uchar* k_data      [[buffer(1)]],
+    const device bfloat2* k_meta    [[buffer(2)]],
+    const device uchar* v_data      [[buffer(3)]],
+    const device bfloat2* v_meta    [[buffer(4)]],
+    constant uint* params           [[buffer(5)]],
+    const device uchar* mask_in     [[buffer(6)]],
+    device float* o_part            [[buffer(7)]],
+    device float* ml_part           [[buffer(8)]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint3 tgid                      [[threadgroup_position_in_grid]]
+) {
+    q38_sdpa_verify_q8_impl<true>(q, k_data, k_meta, v_data, v_meta, params, mask_in, nullptr, nullptr, o_part, ml_part, tid, tgid);
+}
+
 kernel void q38_sdpa_verify_combine(
     const device float* o_part      [[buffer(0)]],
     const device float* ml_part     [[buffer(1)]],
@@ -1051,6 +1216,70 @@ kernel void q38_attn_kv_compact_gpu(
 ) {
     if (acc_meta[1] != 0u) return;
     dmlx_kv_compact_bf16_impl<256u, false>(k_slab, v_slab, path, params[0], params[1], acc_meta[0], gid.y, gid.x);
+}
+
+static inline void q38_kv_compact_q8_body(
+    device uchar* k_data, device uint* k_meta,
+    device uchar* v_data, device uint* v_meta,
+    const device int* path, uint old_len, uint cap, uint acc_len,
+    uint h, uint d,
+    threadgroup uchar* tg_d, threadgroup uint* tg_m
+) {
+    const uint n = min(acc_len, 16u);
+    if (cap == 0u || n == 0u) return;
+    const size_t hbase = (size_t)h * (size_t)cap;
+    const bool do_m = ((d & 31u) == 0u);
+    const uint g = d >> 5u;
+    for (uint plane = 0u; plane < 2u; ++plane) {
+        device uchar* db = (plane == 0u) ? k_data : v_data;
+        device uint* mb = (plane == 0u) ? k_meta : v_meta;
+        for (uint i = 0u; i < n; ++i) {
+            const uint sp = old_len + uint(path[i]);
+            tg_d[i * 256u + d] = (sp < cap) ? db[(hbase + (size_t)sp) * 256u + d] : 0;
+            if (do_m) tg_m[i * 8u + g] = (sp < cap) ? mb[(hbase + (size_t)sp) * 8u + g] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        for (uint i = 0u; i < n; ++i) {
+            const uint dp = old_len + i;
+            if (dp >= cap) continue;
+            db[(hbase + (size_t)dp) * 256u + d] = tg_d[i * 256u + d];
+            if (do_m) mb[(hbase + (size_t)dp) * 8u + g] = tg_m[i * 8u + g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Grid: (4, 1, 1), TG: (256, 1, 1).
+kernel void q38_attn_kv_compact_q8(
+    device uchar* k_data   [[buffer(0)]],
+    device uint* k_meta    [[buffer(1)]],
+    device uchar* v_data   [[buffer(2)]],
+    device uint* v_meta    [[buffer(3)]],
+    const device int* path [[buffer(4)]],
+    constant uint* params  [[buffer(5)]],
+    uint h                 [[threadgroup_position_in_grid]],
+    uint d                 [[thread_index_in_threadgroup]]
+) {
+    threadgroup uchar tg_d[16u * 256u];
+    threadgroup uint tg_m[16u * 8u];
+    q38_kv_compact_q8_body(k_data, k_meta, v_data, v_meta, path, params[0], params[1], params[2], h, d, tg_d, tg_m);
+}
+
+kernel void q38_attn_kv_compact_q8_gpu(
+    device uchar* k_data        [[buffer(0)]],
+    device uint* k_meta         [[buffer(1)]],
+    device uchar* v_data        [[buffer(2)]],
+    device uint* v_meta         [[buffer(3)]],
+    const device int* path      [[buffer(4)]],
+    constant uint* params       [[buffer(5)]],
+    const device uint* acc_meta [[buffer(6)]],
+    uint h                      [[threadgroup_position_in_grid]],
+    uint d                      [[thread_index_in_threadgroup]]
+) {
+    threadgroup uchar tg_d[16u * 256u];
+    threadgroup uint tg_m[16u * 8u];
+    if (acc_meta[1] != 0u) return;
+    q38_kv_compact_q8_body(k_data, k_meta, v_data, v_meta, path, params[0], params[1], acc_meta[0], h, d, tg_d, tg_m);
 }
 
 kernel void q38_tree_accept_gpu(

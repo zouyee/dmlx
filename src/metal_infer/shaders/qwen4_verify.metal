@@ -757,6 +757,49 @@ kernel void q4_full_qkv_norm_rope_kvwrite(
     }
 }
 
+// Online Q8_GS32 QKV norm + RoPE + K/V slab write for non-0 concurrent slots.
+// Grid: (18, S, 1), TG: (256, 1, 1).
+kernel void q4_full_qkv_norm_rope_kvwrite_q8(
+    const device bfloat* all_proj [[buffer(0)]], const device bfloat* q_norm_w [[buffer(1)]],
+    const device bfloat* k_norm_w [[buffer(2)]], const device float* rope_cs [[buffer(3)]],
+    device bfloat* q_out [[buffer(4)]], device uchar* k_data [[buffer(5)]],
+    device bfloat2* k_meta [[buffer(6)]], device uchar* v_data [[buffer(7)]],
+    device bfloat2* v_meta [[buffer(8)]], device bfloat* raw_k_out [[buffer(9)]],
+    constant uint* params [[buffer(10)]], // [S, old_kv_len, kv_cap, all_proj_cols, raw_k_off]
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint d = tid3.x, blk = tgid.x, s = tgid.y, S = params[0];
+    if (s >= S) return;
+    const uint old_kv_len = params[1], kv_cap = params[2], all_proj_cols = params[3], raw_k_off = params[4];
+    threadgroup float shared[8], rbuf[64];
+    const uint row_base = s * all_proj_cols;
+    const bool is_q = (blk < 16u);
+    const uint h = is_q ? blk : (blk - 16u);
+    const uint src_off = is_q ? (row_base + h * 512u + d) : (row_base + 8192u + h * 256u + d);
+    const float nv = q4_norm_rope_head_impl<256u>(
+        float(all_proj[src_off]), is_q ? float(q_norm_w[d]) : float(k_norm_w[d]),
+        d, rope_cs + s * 64u, shared, rbuf);
+    if (is_q) {
+        q_out[(s * 16u + h) * 256u + d] = bfloat(nv);
+    } else {
+        const size_t sidx = (size_t)h * (size_t)kv_cap + (size_t)(old_kv_len + s);
+        const uint sg = d >> 5u, lane = d & 31u;
+        const float klo = simd_min(nv), khi = simd_max(nv);
+        const float ksc = (khi > klo) ? ((khi - klo) / 255.0f) : 0.0f;
+        const float kinv = (ksc > 0.0f) ? (1.0f / ksc) : 0.0f;
+        k_data[sidx * 256u + d] = uchar(clamp(int(rint((nv - klo) * kinv)), 0, 255));
+        if (lane == 0u) k_meta[sidx * 8u + sg] = bfloat2(bfloat(ksc), bfloat(klo));
+
+        const float vv = float(all_proj[row_base + 8704u + h * 256u + d]);
+        const float vlo = simd_min(vv), vhi = simd_max(vv);
+        const float vsc = (vhi > vlo) ? ((vhi - vlo) / 255.0f) : 0.0f;
+        const float vinv = (vsc > 0.0f) ? (1.0f / vsc) : 0.0f;
+        v_data[sidx * 256u + d] = uchar(clamp(int(rint((vv - vlo) * vinv)), 0, 255));
+        if (lane == 0u) v_meta[sidx * 8u + sg] = bfloat2(bfloat(vsc), bfloat(vlo));
+        if (h == 0u && d < 128u) raw_k_out[s * 128u + d] = all_proj[row_base + raw_k_off + d];
+    }
+}
+
 // Paged Hadamard-Q8 QKV norm+RoPE+WHT write: outputs Hadamard-rotated Q, writes
 // Hadamard-rotated K/V into tail_k_rot/tail_v_rot (at `prefix_tail + s`), spatial
 // BF16 K/V into staging `k_stage/v_stage` for 16-tok sealing, and `raw_k_out`.
@@ -1401,6 +1444,77 @@ kernel void q4_full_dense_tree_sdpa_split(
     q4_full_tree_sdpa_split_impl<false>(q_in, k_slab, v_slab, row_parent, nullptr, part_o, part_ml, S, old_kv_len, kv_cap, 0u, 0u, prefix_k_slab, prefix_v_slab, prefix_len, prefix_cap, tid3, tgid);
 }
 
+// Q8_GS32 Split-K dense tree/causal SDPA (2 Q-heads/SG, 8 splits, reuses `q4_full_qsa_tree_sdpa_merge_gate`).
+// Grid: (2, S, 8), TG: (128, 1, 1).
+kernel void q4_full_dense_tree_sdpa_split_q8(
+    const device bfloat* q_in [[buffer(0)]],
+    const device uchar* k_data [[buffer(1)]], const device bfloat2* k_meta [[buffer(2)]],
+    const device uchar* v_data [[buffer(3)]], const device bfloat2* v_meta [[buffer(4)]],
+    const device int* row_parent [[buffer(5)]],
+    device float* part_o [[buffer(6)]], device float2* part_ml [[buffer(7)]],
+    constant uint* params [[buffer(8)]], // [S, old_kv_len, kv_cap, is_tree]
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint S = params[0], old_kv_len = params[1], kv_cap = params[2], is_tree = params[3];
+    const uint sg = tid3.x >> 5u, lane = tid3.x & 31u, d0 = lane * 8u, grp = lane >> 2u;
+    const uint hk = tgid.x, s = tgid.y, sp = tgid.z;
+    if (s >= S || hk >= 2u || sp >= 8u) return;
+    const uint h_a = hk * 8u + sg * 2u, h_b = h_a + 1u;
+    const device bfloat4* qa_ptr = (const device bfloat4*)(q_in + (s * 16u + h_a) * 256u + d0);
+    const device bfloat4* qb_ptr = (const device bfloat4*)(q_in + (s * 16u + h_b) * 256u + d0);
+    const float4 q0a = float4(qa_ptr[0]) * 0.0625f, q0b = float4(qa_ptr[1]) * 0.0625f;
+    const float4 q1a = float4(qb_ptr[0]) * 0.0625f, q1b = float4(qb_ptr[1]) * 0.0625f;
+    float4 acc0a = float4(0.0f), acc0b = float4(0.0f), acc1a = float4(0.0f), acc1b = float4(0.0f);
+    float m0 = -1e38f, l0 = 0.0f, m1 = -1e38f, l1 = 0.0f;
+    const size_t hbase = (size_t)hk * (size_t)kv_cap;
+
+    const uint p_start = (sp * old_kv_len) >> 3u, p_end = ((sp + 1u) * old_kv_len) >> 3u;
+    for (uint pos = p_start; pos < p_end; ++pos) {
+        const size_t sidx = hbase + (size_t)pos;
+        const bfloat2 km = k_meta[sidx * 8u + grp];
+        const float ksc = float(km.x), klo = float(km.y);
+        const device uchar4* kp = (const device uchar4*)(k_data + sidx * 256u + d0);
+        const float4 ka = fma(float4(kp[0]), ksc, klo), kb = fma(float4(kp[1]), ksc, klo);
+        const float s0 = simd_sum(dot(q0a, ka) + dot(q0b, kb));
+        const float s1 = simd_sum(dot(q1a, ka) + dot(q1b, kb));
+        const float mn0 = max(m0, s0), alpha0 = exp(m0 - mn0), p0 = exp(s0 - mn0);
+        l0 = l0 * alpha0 + p0; m0 = mn0;
+        const float mn1 = max(m1, s1), alpha1 = exp(m1 - mn1), p1 = exp(s1 - mn1);
+        l1 = l1 * alpha1 + p1; m1 = mn1;
+        const bfloat2 vm = v_meta[sidx * 8u + grp];
+        const float vsc = float(vm.x), vlo = float(vm.y);
+        const device uchar4* vp = (const device uchar4*)(v_data + sidx * 256u + d0);
+        const float4 va = fma(float4(vp[0]), vsc, vlo), vb = fma(float4(vp[1]), vsc, vlo);
+        acc0a = fma(p0, va, acc0a * alpha0); acc0b = fma(p0, vb, acc0b * alpha0);
+        acc1a = fma(p1, va, acc1a * alpha1); acc1b = fma(p1, vb, acc1b * alpha1);
+    }
+    if (sp == 7u) {
+        const ulong anc_mask = (is_tree != 0u) ? q4_build_anc_mask(row_parent, s) : 0ul;
+        const uint tail_end = (is_tree != 0u) ? (old_kv_len + S) : (old_kv_len + s + 1u);
+        for (uint pos = old_kv_len; pos < tail_end; ++pos) {
+            if (is_tree != 0u && ((anc_mask & (1ul << (pos - old_kv_len))) == 0ul)) continue;
+            const size_t sidx = hbase + (size_t)pos;
+            const bfloat2 km = k_meta[sidx * 8u + grp];
+            const float ksc = float(km.x), klo = float(km.y);
+            const device uchar4* kp = (const device uchar4*)(k_data + sidx * 256u + d0);
+            const float4 ka = fma(float4(kp[0]), ksc, klo), kb = fma(float4(kp[1]), ksc, klo);
+            const float s0 = simd_sum(dot(q0a, ka) + dot(q0b, kb));
+            const float s1 = simd_sum(dot(q1a, ka) + dot(q1b, kb));
+            const float mn0 = max(m0, s0), alpha0 = exp(m0 - mn0), p0 = exp(s0 - mn0);
+            l0 = l0 * alpha0 + p0; m0 = mn0;
+            const float mn1 = max(m1, s1), alpha1 = exp(m1 - mn1), p1 = exp(s1 - mn1);
+            l1 = l1 * alpha1 + p1; m1 = mn1;
+            const bfloat2 vm = v_meta[sidx * 8u + grp];
+            const float vsc = float(vm.x), vlo = float(vm.y);
+            const device uchar4* vp = (const device uchar4*)(v_data + sidx * 256u + d0);
+            const float4 va = fma(float4(vp[0]), vsc, vlo), vb = fma(float4(vp[1]), vsc, vlo);
+            acc0a = fma(p0, va, acc0a * alpha0); acc0b = fma(p0, vb, acc0b * alpha0);
+            acc1a = fma(p1, va, acc1a * alpha1); acc1b = fma(p1, vb, acc1b * alpha1);
+        }
+    }
+    q4_split_store(part_o, part_ml, s, h_a, h_b, sp, d0, lane, m0, l0, m1, l1, acc0a, acc0b, acc1a, acc1b);
+}
+
 // ---------------------------------------------------------------------------
 // Two-stage Top-K (K <= 64) + Top-P + Keyed Gumbel-Max sampler (Qwen4-only)
 // ---------------------------------------------------------------------------
@@ -1859,6 +1973,62 @@ kernel void q4_kv_compact_gpu(
 {
     if (acc_meta[1] != 0u) return;
     dmlx_kv_compact_bf16_impl<256u, true>(k_slab, v_slab, acc_path, old_kv_len, kv_cap, acc_meta[0], tgid.x, tid3.x);
+}
+
+static inline void q4_kv_compact_q8_body(
+    device uchar* k_data, device uint* k_meta,
+    device uchar* v_data, device uint* v_meta,
+    const device int* acc_path, uint old_kv_len, uint kv_cap, uint acc_len,
+    uint h, uint d,
+    threadgroup uchar* tg_d, threadgroup uint* tg_m
+) {
+    const uint n = min(acc_len, 32u);
+    if (kv_cap == 0u || n == 0u) return;
+    const size_t hbase = (size_t)h * (size_t)kv_cap;
+    const bool do_m = ((d & 31u) == 0u);
+    const uint g = d >> 5u;
+    for (uint plane = 0u; plane < 2u; ++plane) {
+        device uchar* db = (plane == 0u) ? k_data : v_data;
+        device uint* mb = (plane == 0u) ? k_meta : v_meta;
+        for (uint i = 0u; i < n; ++i) {
+            const uint sp = old_kv_len + uint(acc_path[i]);
+            tg_d[i * 256u + d] = (sp < kv_cap) ? db[(hbase + (size_t)sp) * 256u + d] : 0;
+            if (do_m) tg_m[i * 8u + g] = (sp < kv_cap) ? mb[(hbase + (size_t)sp) * 8u + g] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        for (uint i = 0u; i < n; ++i) {
+            const uint dp = old_kv_len + i;
+            if (dp >= kv_cap) continue;
+            db[(hbase + (size_t)dp) * 256u + d] = tg_d[i * 256u + d];
+            if (do_m) mb[(hbase + (size_t)dp) * 8u + g] = tg_m[i * 8u + g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Grid: (2, 1, 1), TG: (256, 1, 1).
+kernel void q4_kv_compact_q8(
+    device uchar* k_data [[buffer(0)]], device uint* k_meta [[buffer(1)]],
+    device uchar* v_data [[buffer(2)]], device uint* v_meta [[buffer(3)]],
+    const device int* acc_path [[buffer(4)]], constant uint* params [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    threadgroup uchar tg_d[32u * 256u];
+    threadgroup uint tg_m[32u * 8u];
+    q4_kv_compact_q8_body(k_data, k_meta, v_data, v_meta, acc_path, params[0], params[1], params[2], tgid.x, tid3.x, tg_d, tg_m);
+}
+
+kernel void q4_kv_compact_q8_gpu(
+    device uchar* k_data [[buffer(0)]], device uint* k_meta [[buffer(1)]],
+    device uchar* v_data [[buffer(2)]], device uint* v_meta [[buffer(3)]],
+    const device int* acc_path [[buffer(4)]], constant uint* params [[buffer(5)]],
+    const device uint* acc_meta [[buffer(6)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    threadgroup uchar tg_d[32u * 256u];
+    threadgroup uint tg_m[32u * 8u];
+    if (acc_meta[1] != 0u) return;
+    q4_kv_compact_q8_body(k_data, k_meta, v_data, v_meta, acc_path, params[0], params[1], acc_meta[0], tgid.x, tid3.x, tg_d, tg_m);
 }
 
 // ---------------------------------------------------------------------------

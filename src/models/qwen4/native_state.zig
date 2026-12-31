@@ -60,25 +60,34 @@ pub const NativeGdnState = struct {
 };
 
 pub const NativeFullAttnState = struct {
-    k_cache: Buf = .{}, // [1, n_kv_heads, tail_cap, head_dim] bf16
+    k_cache: Buf = .{}, // [1, n_kv_heads, tail_cap, head_dim] bf16 or u8 (when is_q8)
     v_cache: Buf = .{},
+    k_meta: Buf = .{}, // [1, n_kv_heads, tail_cap, head_dim/32] bfloat2(scale, min) when is_q8
+    v_meta: Buf = .{},
     offset: i32 = 0, // total logical KV length
     tail_cap: i32 = 0,
     state_epoch: u64 = 1,
     kv_backing: kv_mod.KvBacking = .dense,
+    is_q8: bool = false,
     n_kv_heads: usize = 2,
     head_dim: usize = 256,
 
     pub fn deinit(self: *NativeFullAttnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
+        rt.freeBuf(&self.k_meta);
+        rt.freeBuf(&self.v_meta);
         self.offset = 0;
         self.tail_cap = 0;
         self.kv_backing = .dense;
     }
 
+    pub fn slabBytes(self: *const NativeFullAttnState) usize {
+        return self.k_cache.nbytes() + self.v_cache.nbytes() + self.k_meta.nbytes() + self.v_meta.nbytes();
+    }
+
     pub fn needsTailGrow(self: *const NativeFullAttnState, extra_rows: i32) bool {
-        return (self.offset + extra_rows > self.tail_cap) or self.k_cache.isEmpty();
+        return (self.offset + extra_rows > self.tail_cap) or self.k_cache.isEmpty() or (self.is_q8 and self.k_meta.isEmpty());
     }
 
     /// Ensures the mutable tail KV slab can hold `offset + extra_rows` tokens.
@@ -91,22 +100,51 @@ pub const NativeFullAttnState = struct {
     pub fn ensureTailCapDeferred(self: *NativeFullAttnState, rt: *MetalRuntime, extra_rows: i32) !bool {
         const need: usize = @intCast(@max(self.offset + extra_rows, 0));
         const old_cap: usize = @intCast(@max(self.tail_cap, 0));
-        if (need <= old_cap and !self.k_cache.isEmpty()) return false;
+        if (need <= old_cap and !self.k_cache.isEmpty() and (!self.is_q8 or !self.k_meta.isEmpty())) return false;
 
-        const new_cap = try kv_slab.growStridedKvPair(
-            rt,
-            &self.k_cache,
-            &self.v_cache,
-            old_cap,
-            @intCast(@max(self.offset, 0)),
-            need,
-            self.n_kv_heads,
-            self.head_dim * 2,
-            1024,
-            64,
-            true,
-        );
+        const new_cap = if (self.is_q8)
+            try kv_slab.growStridedQ8Gs32KvPair(
+                rt,
+                &self.k_cache,
+                &self.v_cache,
+                &self.k_meta,
+                &self.v_meta,
+                old_cap,
+                @intCast(@max(self.offset, 0)),
+                need,
+                self.n_kv_heads,
+                self.head_dim,
+                1024,
+                64,
+                true,
+            )
+        else
+            try kv_slab.growStridedKvPair(
+                rt,
+                &self.k_cache,
+                &self.v_cache,
+                old_cap,
+                @intCast(@max(self.offset, 0)),
+                need,
+                self.n_kv_heads,
+                self.head_dim * 2,
+                1024,
+                64,
+                true,
+            );
         self.tail_cap = @intCast(new_cap);
+        self.kv_backing = .dense;
+        self.state_epoch +%= 1;
+        return true;
+    }
+
+    pub fn shrinkIfOversized(self: *NativeFullAttnState, rt: *MetalRuntime, max_keep_cap: i32) bool {
+        if (self.tail_cap <= max_keep_cap) return false;
+        rt.freeBuf(&self.k_cache);
+        rt.freeBuf(&self.v_cache);
+        rt.freeBuf(&self.k_meta);
+        rt.freeBuf(&self.v_meta);
+        self.tail_cap = 0;
         self.kv_backing = .dense;
         self.state_epoch +%= 1;
         return true;
@@ -128,6 +166,10 @@ pub const NativeFullAttnState = struct {
             .prefix_cap = 0,
             .state_epoch = self.state_epoch,
             .kv_backing = @intFromEnum(self.kv_backing),
+            .k_meta_ptr = if (self.is_q8) self.k_meta.ptr() else null,
+            .v_meta_ptr = if (self.is_q8) self.v_meta.ptr() else null,
+            .meta_nbytes = if (self.is_q8) self.k_meta.nbytes() else 0,
+            .kv_is_q8 = if (self.is_q8) 1 else 0,
         };
     }
 };
@@ -148,6 +190,10 @@ pub const Qwen4NativeStates = struct {
     eos_token_id: u32,
 
     pub fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const Qwen4Config) !Qwen4NativeStates {
+        return initWithFormat(allocator, rt, cfg, false);
+    }
+
+    pub fn initWithFormat(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const Qwen4Config, use_q8_kv: bool) !Qwen4NativeStates {
         const n_layers: usize = @intCast(cfg.num_hidden_layers);
         var n_gdn: usize = 0;
         var n_full: usize = 0;
@@ -191,6 +237,7 @@ pub const Qwen4NativeStates = struct {
         }
         for (full) |*f| {
             f.* = .{
+                .is_q8 = use_q8_kv,
                 .n_kv_heads = @intCast(cfg.num_key_value_heads),
                 .head_dim = @intCast(cfg.head_dim),
             };
@@ -255,17 +302,28 @@ pub const Qwen4NativeStates = struct {
         if (grew) self.rt.residencyCommit();
     }
 
-    /// Releases BF16 KV slabs while preserving logical `offset` after promoting
+    /// Releases KV slabs while preserving logical `offset` after promoting
     /// a session into single-copy `PagedKvStore`.
     pub fn freeFullSlabs(self: *Qwen4NativeStates) void {
         for (self.full) |*f| {
             self.rt.freeBuf(&f.k_cache);
             self.rt.freeBuf(&f.v_cache);
+            self.rt.freeBuf(&f.k_meta);
+            self.rt.freeBuf(&f.v_meta);
             f.tail_cap = 0;
             f.kv_backing = .paged;
             f.state_epoch +%= 1;
         }
         self.rt.residencyCommit();
+    }
+
+    /// Releases overgrown dense KV slabs back to the OS on idle slot release.
+    pub fn shrinkOversizedFullSlabs(self: *Qwen4NativeStates, max_keep_cap: i32) void {
+        var shrunk = false;
+        for (self.full) |*f| {
+            if (f.shrinkIfOversized(self.rt, max_keep_cap)) shrunk = true;
+        }
+        if (shrunk) self.rt.residencyCommit();
     }
 };
 

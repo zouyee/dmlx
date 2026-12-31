@@ -121,16 +121,21 @@ const GdnSlabPair = struct {
 };
 
 const NativeAttnState = struct {
-    k_cache: Buf = .{}, // [1, 4, cap, 256] bf16
+    k_cache: Buf = .{}, // [1, 4, cap, 256] bf16 or u8 (when is_q8)
     v_cache: Buf = .{},
+    k_meta: Buf = .{}, // [1, 4, cap, 8] bfloat2(scale, min) when is_q8
+    v_meta: Buf = .{},
     offset: i32 = 0,
     cap: i32 = 0,
     state_epoch: u64 = 1,
     kv_backing: kv_mod.KvBacking = .dense,
+    is_q8: bool = false,
 
     fn deinit(self: *NativeAttnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
+        rt.freeBuf(&self.k_meta);
+        rt.freeBuf(&self.v_meta);
         self.offset = 0;
         self.cap = 0;
         self.kv_backing = .dense;
@@ -139,25 +144,60 @@ const NativeAttnState = struct {
     fn freeSlabs(self: *NativeAttnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
+        rt.freeBuf(&self.k_meta);
+        rt.freeBuf(&self.v_meta);
         self.cap = 0;
         self.kv_backing = .paged;
         self.state_epoch +%= 1;
     }
 
+    fn shrinkIfOversized(self: *NativeAttnState, rt: *MetalRuntime, max_keep_cap: i32) void {
+        if (self.cap <= max_keep_cap) return;
+        rt.freeBuf(&self.k_cache);
+        rt.freeBuf(&self.v_cache);
+        rt.freeBuf(&self.k_meta);
+        rt.freeBuf(&self.v_meta);
+        self.cap = 0;
+        self.kv_backing = .dense;
+        self.state_epoch +%= 1;
+    }
+
+    fn slabBytes(self: *const NativeAttnState) usize {
+        return self.k_cache.nbytes() + self.v_cache.nbytes() + self.k_meta.nbytes() + self.v_meta.nbytes();
+    }
+
     fn ensureCap(self: *NativeAttnState, rt: *MetalRuntime, add_tokens: i32) !void {
-        const new_cap = try kv_slab.growStridedKvPair(
-            rt,
-            &self.k_cache,
-            &self.v_cache,
-            @intCast(self.cap),
-            @intCast(self.offset),
-            @intCast(self.offset + add_tokens),
-            4,
-            256 * 2,
-            INITIAL_KV_CAP,
-            1,
-            false,
-        );
+        const new_cap = if (self.is_q8)
+            try kv_slab.growStridedQ8Gs32KvPair(
+                rt,
+                &self.k_cache,
+                &self.v_cache,
+                &self.k_meta,
+                &self.v_meta,
+                @intCast(self.cap),
+                @intCast(self.offset),
+                @intCast(self.offset + add_tokens),
+                4,
+                256,
+                INITIAL_KV_CAP,
+                1,
+                false,
+            )
+        else
+            try kv_slab.growStridedKvPair(
+                rt,
+                &self.k_cache,
+                &self.v_cache,
+                @intCast(self.cap),
+                @intCast(self.offset),
+                @intCast(self.offset + add_tokens),
+                4,
+                256 * 2,
+                INITIAL_KV_CAP,
+                1,
+                false,
+            );
+        if (@as(i32, @intCast(new_cap)) != self.cap) self.state_epoch +%= 1;
         self.cap = @intCast(new_cap);
         self.kv_backing = .dense;
     }
@@ -171,6 +211,10 @@ const NativeAttnState = struct {
             .kv_cap = self.cap,
             .state_epoch = self.state_epoch,
             .kv_backing = @intFromEnum(self.kv_backing),
+            .k_meta_ptr = if (self.is_q8) self.k_meta.ptr() else null,
+            .v_meta_ptr = if (self.is_q8) self.v_meta.ptr() else null,
+            .meta_nbytes = if (self.is_q8) self.k_meta.nbytes() else 0,
+            .kv_is_q8 = if (self.is_q8) 1 else 0,
         };
     }
 };
@@ -280,6 +324,7 @@ pub const Qwen38NativeRunner = struct {
     last_cached_tokens: [2]usize = .{ 0, 0 },
     slot_sys_checkpoint: [2]usize = .{ 0, 0 },
     slot0_defer_paged_for_sys: bool = false,
+    kv_quant_bits: u8 = 8,
     extra_slot: ?*ExtraSlot = null,
     prefill_cancel: generation.CancelProbe = .{},
 
@@ -288,11 +333,12 @@ pub const Qwen38NativeRunner = struct {
         attn_states: [MAX_ATTN]NativeAttnState = .{NativeAttnState{}} ** MAX_ATTN,
         spec: native_spec.NativeSpecPlanner,
 
-        fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, max_draft: usize) !*ExtraSlot {
+        fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, max_draft: usize, use_q8_kv: bool) !*ExtraSlot {
             const es = try allocator.create(ExtraSlot);
             es.* = .{
                 .spec = native_spec.NativeSpecPlanner.init(allocator, max_draft),
             };
+            for (&es.attn_states) |*s| s.is_q8 = use_q8_kv;
             errdefer es.deinit(allocator, rt);
             es.gdn_slabs = try GdnSlabPair.init(rt);
             return es;
@@ -312,6 +358,11 @@ pub const Qwen38NativeRunner = struct {
                 s.state_epoch +%= 1;
             }
             self.spec.reset();
+        }
+
+        fn clearAndShrink(self: *ExtraSlot, rt: *MetalRuntime, max_keep_cap: i32) void {
+            self.clear();
+            for (&self.attn_states) |*s| s.shrinkIfOversized(rt, max_keep_cap);
         }
     };
 
@@ -643,11 +694,20 @@ pub const Qwen38NativeRunner = struct {
     }
 
     pub fn configureKvQuant(self: *Qwen38NativeRunner, bits: u8, max_seq_len: usize) void {
+        const eff_bits: u8 = if (bits == 4) 8 else bits;
+        if (self.kv_quant_bits != eff_bits) {
+            self.kv_quant_bits = eff_bits;
+            if (self.extra_slot) |es| {
+                q38_nv.qwen38_native_sync(self.eng);
+                es.deinit(self.allocator, &self.rt);
+                self.extra_slot = null;
+            }
+        }
         const model_max: usize = @max(@as(usize, self.cfg.max_position_embeddings), 4096);
         const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
-        const rc = q38_nv.qwen38_native_configure_kv_quant(self.eng, @intCast(bits), @intCast(eff_max));
+        const rc = q38_nv.qwen38_native_configure_kv_quant(self.eng, @intCast(eff_bits), @intCast(eff_max));
         if (rc != 0) {
-            std.log.warn("[qwen38_native] configureKvQuant(bits={d}, max_seq={d}) failed (rc={d})", .{ bits, eff_max, rc });
+            std.log.warn("[qwen38_native] configureKvQuant(bits={d}, max_seq={d}) failed (rc={d})", .{ eff_bits, eff_max, rc });
         }
     }
 
@@ -685,7 +745,7 @@ pub const Qwen38NativeRunner = struct {
         self.prefix_slots.evictAll(self.allocator);
         if (self.extra_slot) |es| {
             freed += es.gdn_slabs.conv.total_bytes + es.gdn_slabs.ssm.total_bytes;
-            for (&es.attn_states) |*s| freed += s.k_cache.nbytes() + s.v_cache.nbytes();
+            for (&es.attn_states) |*s| freed += s.slabBytes();
             es.deinit(self.allocator, &self.rt);
             self.extra_slot = null;
         }
@@ -1301,7 +1361,7 @@ pub const Qwen38NativeRunner = struct {
 
     fn ensureExtraSlot(self: *Qwen38NativeRunner) !*ExtraSlot {
         if (self.extra_slot == null) {
-            self.extra_slot = try ExtraSlot.init(self.allocator, &self.rt, self.spec.max_nodes);
+            self.extra_slot = try ExtraSlot.init(self.allocator, &self.rt, self.spec.max_nodes, self.kv_quant_bits == 8);
         }
         return self.extra_slot.?;
     }
@@ -1314,7 +1374,7 @@ pub const Qwen38NativeRunner = struct {
                 std.log.warn("[qwen38_native] releaseSlot(0) reset failed: {}", .{err});
             };
         } else if (self.extra_slot) |es| {
-            es.clear();
+            es.clearAndShrink(&self.rt, INITIAL_KV_CAP);
         }
     }
 
@@ -2068,25 +2128,68 @@ pub const Qwen38NativeRunner = struct {
         snap.gdn_ssm_slab = try gdn_slabs.ssm.copyToHostInt8(self.allocator, 128);
         const off_u: usize = @intCast(off);
         const head_used = off_u * 256 * 2;
+        const tmp_bf16: ?[]u16 = if (attn_states[0].is_q8) try self.allocator.alloc(u16, 4 * off_u * 256) else null;
+        defer if (tmp_bf16) |tb| self.allocator.free(tb);
         for (0..MAX_ATTN) |ai| {
             const cap_u: usize = @intCast(attn_states[ai].cap);
-            const stride_bytes = cap_u * 256 * 2;
-            snap.attn_k[ai] = try state_slab.quantizeStridedBf16HeadsToInt8(
-                self.allocator,
-                @ptrCast(attn_states[ai].k_cache.constPtr().?),
-                stride_bytes,
-                4,
-                head_used,
-                64,
-            );
-            snap.attn_v[ai] = try state_slab.quantizeStridedBf16HeadsToInt8(
-                self.allocator,
-                @ptrCast(attn_states[ai].v_cache.constPtr().?),
-                stride_bytes,
-                4,
-                head_used,
-                64,
-            );
+            if (attn_states[ai].is_q8) {
+                const tb = tmp_bf16.?;
+                const tb_bytes = std.mem.sliceAsBytes(tb);
+                kv_slab.dequantizeQ8Gs32HeadsToBf16(
+                    tb_bytes.ptr,
+                    off_u * 256,
+                    @ptrCast(attn_states[ai].k_cache.constPtr().?),
+                    @ptrCast(@alignCast(attn_states[ai].k_meta.constPtr().?)),
+                    cap_u,
+                    4,
+                    off_u,
+                    256,
+                );
+                snap.attn_k[ai] = try state_slab.quantizeStridedBf16HeadsToInt8(
+                    self.allocator,
+                    tb_bytes.ptr,
+                    head_used,
+                    4,
+                    head_used,
+                    64,
+                );
+                kv_slab.dequantizeQ8Gs32HeadsToBf16(
+                    tb_bytes.ptr,
+                    off_u * 256,
+                    @ptrCast(attn_states[ai].v_cache.constPtr().?),
+                    @ptrCast(@alignCast(attn_states[ai].v_meta.constPtr().?)),
+                    cap_u,
+                    4,
+                    off_u,
+                    256,
+                );
+                snap.attn_v[ai] = try state_slab.quantizeStridedBf16HeadsToInt8(
+                    self.allocator,
+                    tb_bytes.ptr,
+                    head_used,
+                    4,
+                    head_used,
+                    64,
+                );
+            } else {
+                const stride_bytes = cap_u * 256 * 2;
+                snap.attn_k[ai] = try state_slab.quantizeStridedBf16HeadsToInt8(
+                    self.allocator,
+                    @ptrCast(attn_states[ai].k_cache.constPtr().?),
+                    stride_bytes,
+                    4,
+                    head_used,
+                    64,
+                );
+                snap.attn_v[ai] = try state_slab.quantizeStridedBf16HeadsToInt8(
+                    self.allocator,
+                    @ptrCast(attn_states[ai].v_cache.constPtr().?),
+                    stride_bytes,
+                    4,
+                    head_used,
+                    64,
+                );
+            }
         }
         if (self.df2) |d| {
             snap.df2_ring = try d.captureRing(self.allocator, slot);
@@ -2108,36 +2211,52 @@ pub const Qwen38NativeRunner = struct {
         try gdn_slabs.ssm.restoreFromHostAuto(snap.gdn_ssm_slab);
         const off_u: usize = @intCast(snap.offset);
         const head_used = off_u * 256 * 2;
+        const tmp_bf16: ?[]u16 = if (attn_states[0].is_q8) try self.allocator.alloc(u16, 4 * off_u * 256) else null;
+        defer if (tmp_bf16) |tb| self.allocator.free(tb);
         for (0..MAX_ATTN) |ai| {
             const cap_u: usize = @intCast(attn_states[ai].cap);
-            const stride_bytes = cap_u * 256 * 2;
-            if (state_slab.isSq8Encoded(snap.attn_k[ai])) {
-                try state_slab.dequantizeInt8ToStridedBf16Heads(
-                    snap.attn_k[ai],
-                    @ptrCast(attn_states[ai].k_cache.ptr().?),
-                    stride_bytes,
-                    4,
-                    head_used,
-                );
-                try state_slab.dequantizeInt8ToStridedBf16Heads(
-                    snap.attn_v[ai],
-                    @ptrCast(attn_states[ai].v_cache.ptr().?),
-                    stride_bytes,
-                    4,
-                    head_used,
-                );
+            if (attn_states[ai].is_q8) {
+                const tb = tmp_bf16.?;
+                const tb_bytes = std.mem.sliceAsBytes(tb);
+                if (state_slab.isSq8Encoded(snap.attn_k[ai])) {
+                    try state_slab.dequantizeInt8ToStridedBf16Heads(snap.attn_k[ai], tb_bytes.ptr, head_used, 4, head_used);
+                    kv_slab.quantizeBf16HeadsToQ8Gs32(tb_bytes.ptr, off_u * 256, @ptrCast(attn_states[ai].k_cache.ptr().?), @ptrCast(@alignCast(attn_states[ai].k_meta.ptr().?)), cap_u, 4, off_u, 256);
+                    try state_slab.dequantizeInt8ToStridedBf16Heads(snap.attn_v[ai], tb_bytes.ptr, head_used, 4, head_used);
+                    kv_slab.quantizeBf16HeadsToQ8Gs32(tb_bytes.ptr, off_u * 256, @ptrCast(attn_states[ai].v_cache.ptr().?), @ptrCast(@alignCast(attn_states[ai].v_meta.ptr().?)), cap_u, 4, off_u, 256);
+                } else {
+                    kv_slab.quantizeBf16HeadsToQ8Gs32(snap.attn_k[ai].ptr, off_u * 256, @ptrCast(attn_states[ai].k_cache.ptr().?), @ptrCast(@alignCast(attn_states[ai].k_meta.ptr().?)), cap_u, 4, off_u, 256);
+                    kv_slab.quantizeBf16HeadsToQ8Gs32(snap.attn_v[ai].ptr, off_u * 256, @ptrCast(attn_states[ai].v_cache.ptr().?), @ptrCast(@alignCast(attn_states[ai].v_meta.ptr().?)), cap_u, 4, off_u, 256);
+                }
             } else {
-                kv_slab.copyStridedKvPair(
-                    @ptrCast(attn_states[ai].k_cache.ptr().?),
-                    @ptrCast(attn_states[ai].v_cache.ptr().?),
-                    stride_bytes,
-                    snap.attn_k[ai].ptr,
-                    snap.attn_v[ai].ptr,
-                    head_used,
-                    4,
-                    0,
-                    head_used,
-                );
+                const stride_bytes = cap_u * 256 * 2;
+                if (state_slab.isSq8Encoded(snap.attn_k[ai])) {
+                    try state_slab.dequantizeInt8ToStridedBf16Heads(
+                        snap.attn_k[ai],
+                        @ptrCast(attn_states[ai].k_cache.ptr().?),
+                        stride_bytes,
+                        4,
+                        head_used,
+                    );
+                    try state_slab.dequantizeInt8ToStridedBf16Heads(
+                        snap.attn_v[ai],
+                        @ptrCast(attn_states[ai].v_cache.ptr().?),
+                        stride_bytes,
+                        4,
+                        head_used,
+                    );
+                } else {
+                    kv_slab.copyStridedKvPair(
+                        @ptrCast(attn_states[ai].k_cache.ptr().?),
+                        @ptrCast(attn_states[ai].v_cache.ptr().?),
+                        stride_bytes,
+                        snap.attn_k[ai].ptr,
+                        snap.attn_v[ai].ptr,
+                        head_used,
+                        4,
+                        0,
+                        head_used,
+                    );
+                }
             }
             attn_states[ai].offset = snap.offset;
             attn_states[ai].state_epoch +%= 1;
