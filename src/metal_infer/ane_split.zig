@@ -1200,60 +1200,23 @@ pub fn encodeGpuFfnTailQ4(
         mtl.dmlx_mtl_enc_end(enc);
         mtl.dmlx_mtl_release(enc);
     }
-    if (prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
-        prefill_gemm,
-        enc,
-        x_buf,
-        x_off,
-        gate.w.buf,
-        gate.w.offset,
-        gate.scales.buf,
-        gate.scales.offset,
-        gate.biases.buf,
-        gate.biases.offset,
-        up.w.buf,
-        up.w.offset,
-        up.scales.buf,
-        up.scales.offset,
-        up.biases.buf,
-        up.biases.offset,
-        act_buf,
-        0,
-        rows,
-        gpu_inter,
-        H,
-        ane_inter,
-        if (is_geglu) 1 else 0,
-        in_is_f16,
-        1,
-    ) != 0) return -1;
+    if (prefill_gemm_mod.encodeGatedFfnQ4(prefill_gemm, enc, vc.bo(x_buf, x_off), gate, up, vc.bo(act_buf, 0), rows, gpu_inter, H, .{
+        .w_row_off = ane_inter,
+        .act_kind = if (is_geglu) 1 else 0,
+        .in_f16 = in_is_f16,
+        .out_f16 = 1,
+    }) != 0) return -1;
     mtl.dmlx_mtl_enc_barrier(enc);
-    const down_w_off = down.w.offset + @as(usize, ane_inter >> 3) * @sizeOf(u32);
-    const down_s_off = down.scales.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
-    const down_b_off = down.biases.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16);
-    return prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_kstrided(
-        prefill_gemm,
-        enc,
-        act_buf,
-        0,
-        down.w.buf,
-        down_w_off,
-        down.scales.buf,
-        down_s_off,
-        down.biases.buf,
-        down_b_off,
-        out_buf,
-        out_off,
-        rows,
-        H,
-        gpu_inter,
-        full_inter,
-        H,
-        0,
-        0,
-        1,
-        out_is_f32,
-    );
+    const down_shifted = vc.Q4Buf{
+        .w = .{ .buf = down.w.buf, .offset = down.w.offset + @as(usize, ane_inter >> 3) * @sizeOf(u32) },
+        .scales = .{ .buf = down.scales.buf, .offset = down.scales.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16) },
+        .biases = .{ .buf = down.biases.buf, .offset = down.biases.offset + @as(usize, ane_inter >> 6) * @sizeOf(u16) },
+    };
+    return prefill_gemm_mod.encodeQ4(prefill_gemm, enc, vc.bo(act_buf, 0), &down_shifted, vc.bo(out_buf, out_off), rows, H, gpu_inter, .{
+        .w_k_stride = full_inter,
+        .in_f16 = 1,
+        .out_f32 = out_is_f32,
+    });
 }
 
 /// Shared 1-half (`nb == 0`) or 2-half (`nb > 0`) ANE ping-pong prefill driver.

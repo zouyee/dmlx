@@ -525,28 +525,13 @@ fn encGenericQ4(
     input_is_f16: i32,
     out_is_f32: i32,
 ) void {
-    _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(
-        e.prefill_gemm,
-        enc,
-        x,
-        x_off,
-        q.w.buf,
-        q.w.offset,
-        q.scales.buf,
-        q.scales.offset,
-        q.biases.buf,
-        q.biases.offset,
-        y,
-        y_off,
-        @intCast(M),
-        @intCast(N_cur),
-        @intCast(q.k),
-        @intCast(out_stride),
-        @intCast(n_off),
-        @intCast(out_off),
-        input_is_f16,
-        out_is_f32,
-    );
+    _ = prefill_gemm_mod.encodeQ4(e.prefill_gemm, enc, vc.bo(x, x_off), q, vc.bo(y, y_off), @intCast(M), @intCast(N_cur), @intCast(q.k), .{
+        .y_stride = @intCast(out_stride),
+        .w_row_off = @intCast(n_off),
+        .y_col_off = @intCast(out_off),
+        .in_f16 = input_is_f16,
+        .out_f32 = out_is_f32,
+    });
     ec.reset();
 }
 
@@ -796,31 +781,7 @@ fn encDf2Swiglu(
     try_prefill_gemm: bool,
 ) void {
     if (try_prefill_gemm and e.prefill_gemm != null and
-        prefill_gemm_mod.dmlx_prefill_gemm_encode_swiglu_q4_g64(
-            e.prefill_gemm,
-            ce.enc,
-            x_buf,
-            x_off,
-            wl.gate_proj.w.buf,
-            wl.gate_proj.w.offset,
-            wl.gate_proj.scales.buf,
-            wl.gate_proj.scales.offset,
-            wl.gate_proj.biases.buf,
-            wl.gate_proj.biases.offset,
-            wl.up_proj.w.buf,
-            wl.up_proj.w.offset,
-            wl.up_proj.scales.buf,
-            wl.up_proj.scales.offset,
-            wl.up_proj.biases.buf,
-            wl.up_proj.biases.offset,
-            e.buf_mlp_mid,
-            y_off,
-            @intCast(M),
-            @intCast(e.I),
-            @intCast(e.H),
-            use_f16,
-            use_f16,
-        ) == 0)
+        prefill_gemm_mod.encodeGatedFfnQ4(e.prefill_gemm, ce.enc, vc.bo(x_buf, x_off), &wl.gate_proj, &wl.up_proj, vc.bo(e.buf_mlp_mid, y_off), @intCast(M), @intCast(e.I), @intCast(e.H), .{ .in_f16 = use_f16, .out_f16 = use_f16 }) == 0)
     {
         ce.reset();
         return;
@@ -1808,22 +1769,8 @@ fn flushProfStage(
     acc: *f64,
     prof_tp: *f64,
 ) c_int {
-    mtl.dmlx_mtl_enc_end(enc_ptr.*);
-    shim.release(enc_ptr);
-    const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_ptr.*, "dflash2_prof");
-    shim.release(cb_ptr);
-    if (rc != 0) return -3;
-    const now = vc.nowMs();
-    acc.* += now - prof_tp.*;
-    prof_tp.* = now;
-    const next_cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -2;
-    const next_enc = mtl.dmlx_mtl_enc_compute(next_cb, 1) orelse {
-        mtl.dmlx_mtl_release(next_cb);
-        return -3;
-    };
-    cb_ptr.* = next_cb;
-    enc_ptr.* = next_enc;
-    ec.reset();
+    if (!vc.profFlushCb(true, queue, cb_ptr, enc_ptr, ec, acc, true)) return -3;
+    prof_tp.* = vc.nowMs();
     return 0;
 }
 

@@ -2252,6 +2252,48 @@ pub const PagedKvStore = struct {
         return true;
     }
 
+    /// Promotes head-major BF16 slabs described by a slice of model state views
+    /// (having `k_slab_ptr`, `v_slab_ptr`, `slab_nbytes`, `state_epoch`, `kv_cap`)
+    /// into this store, then releases the caller's no-copy Metal wrapper caches.
+    pub fn engageFromHeadMajorSlabs(
+        self: *PagedKvStore,
+        dev: *anyopaque,
+        queue: *anyopaque,
+        psos: *const PagedKvPipelines,
+        old_kv_len: u32,
+        states_opt: anytype,
+        k_caches: []vc.CachedBufSlice,
+        v_caches: []vc.CachedBufSlice,
+        tag: [*:0]const u8,
+    ) bool {
+        const nl = self.layers.len;
+        if (nl > 128 or k_caches.len < nl or v_caches.len < nl) return false;
+        if (old_kv_len == 0) {
+            self.reset();
+        } else {
+            const states = states_opt orelse return false;
+            var k_slabs: [128]vc.BufSlice = undefined;
+            var v_slabs: [128]vc.BufSlice = undefined;
+            var caps: [128]u32 = undefined;
+            for (0..nl) |li| {
+                const st = &states[li];
+                if (st.kv_cap < @as(i32, @intCast(old_kv_len))) return false;
+                k_slabs[li] = k_caches[li].wrapEpoch(dev, st.k_slab_ptr, st.slab_nbytes, st.state_epoch);
+                v_slabs[li] = v_caches[li].wrapEpoch(dev, st.v_slab_ptr, st.slab_nbytes, st.state_epoch);
+                if (k_slabs[li].buf == null or v_slabs[li].buf == null) return false;
+                caps[li] = @intCast(st.kv_cap);
+            }
+            if (!self.promoteFromHeadMajorSlabs(queue, psos, k_slabs[0..nl], v_slabs[0..nl], caps[0..nl], old_kv_len, tag)) {
+                return false;
+            }
+        }
+        for (0..nl) |li| {
+            k_caches[li].deinit();
+            v_caches[li].deinit();
+        }
+        return true;
+    }
+
     /// Single-dispatch tiled Paged Hadamard-Q8 causal FlashAttention MMA with fused
     /// in-register inverse FWHT and optional output gating (zero Split-K scratch traffic).
     pub fn encodePagedPrefillMma(

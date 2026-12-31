@@ -492,24 +492,144 @@ pub export fn dmlx_lmhead_encode_sample_q4_g64(
         const use_reject = any_reject and reject_rows != null;
         if (!use_reject) {
             for (0..lu) |r| safe_rp[r].reject_active = 0;
-        }
-        shim.c_api.dmlx_mtl_enc_set_pso(enc, h.p_sample_reduce_batch);
-        shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pv, 0, 0);
-        shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pi, 0, 1);
-        shim.c_api.dmlx_mtl_enc_set_bytes(enc, &safe_rp, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
-        if (use_reject) {
+            var d1 = shim.Dispatch{
+                .pso = h.p_sample_reduce_batch,
+                .grid = .{ lu, 1, 1 },
+                .tg = .{ 256, 1, 1 },
+            };
+            d1.setBuf(0, h.buf_pv, 0);
+            d1.setBuf(1, h.buf_pi, 0);
+            d1.setBytesSlice(2, &safe_rp, @as(usize, lu) * @sizeOf(DmlxRowSampleParams));
+            d1.setBuf(3, h.buf_dummy_rej, 0);
+            d1.setBuf(4, out_tokens_buf, cur_out_off);
+            d1.setBytes(5, &meta);
+            var dispatches = [2]shim.Dispatch{ d0, d1 };
+            shim.dispatchBatch(enc, &dispatches);
+        } else {
+            shim.dispatch(enc, &d0);
+            shim.c_api.dmlx_mtl_enc_set_pso(enc, h.p_sample_reduce_batch);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pv, 0, 0);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pi, 0, 1);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &safe_rp, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
             const rej_base: [*]const draft_tree.DmlxRejectRow = @ptrCast(@alignCast(reject_rows.?));
             shim.c_api.dmlx_mtl_enc_set_bytes(enc, @ptrCast(rej_base + row_base), @as(usize, lu) * @sizeOf(draft_tree.DmlxRejectRow), 3);
-        } else {
-            shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_dummy_rej, 0, 3);
+            shim.c_api.dmlx_mtl_enc_set_buf(enc, out_tokens_buf, cur_out_off, 4);
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, &meta, @sizeOf(@TypeOf(meta)), 5);
+            shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, lu, 1, 1, 256, 1, 1);
         }
-        shim.c_api.dmlx_mtl_enc_set_buf(enc, out_tokens_buf, cur_out_off, 4);
-        shim.c_api.dmlx_mtl_enc_set_bytes(enc, &meta, @sizeOf(@TypeOf(meta)), 5);
-        shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, lu, 1, 1, 256, 1, 1);
         row_base += lu;
     }
     return 0;
 }
+
+/// Shared fallback logits argmax + top-k/top-p/rejection sampler for engines
+/// that materialize full FP32/BF16 logits when fused Q4 LM-head cannot run.
+pub const FallbackLogitsSampler = struct {
+    p_argmax_part: ?*anyopaque = null,
+    p_argmax_reduce: ?*anyopaque = null,
+    p_sample_part: ?*anyopaque = null,
+    p_sample_reduce_batch: ?*anyopaque = null,
+    b_argmax_pv: ?*anyopaque = null,
+    b_argmax_pi: ?*anyopaque = null,
+    b_sample_pv: ?*anyopaque = null,
+    b_sample_pi: ?*anyopaque = null,
+    b_dummy_rej: ?*anyopaque = null,
+
+    pub fn init(
+        dev: *anyopaque,
+        lib: *anyopaque,
+        max_rows: usize,
+        argmax_part_kernel: [*:0]const u8,
+        argmax_required: bool,
+        with_sample: bool,
+        rl: *vc.ResidencyList,
+        tag: [*:0]const u8,
+    ) ?FallbackLogitsSampler {
+        var self = FallbackLogitsSampler{};
+        self.p_argmax_part = shim.makePso(dev, lib, argmax_part_kernel, tag);
+        self.p_argmax_reduce = shim.makePso(dev, lib, "dmlx_argmax_reduce", tag);
+        if (argmax_required and (self.p_argmax_part == null or self.p_argmax_reduce == null)) {
+            self.deinit();
+            return null;
+        }
+        self.b_argmax_pv = vc.allocPrivate(dev, max_rows * 16 * @sizeOf(f32), rl);
+        self.b_argmax_pi = vc.allocPrivate(dev, max_rows * 16 * @sizeOf(i32), rl);
+        if (self.b_argmax_pv == null or self.b_argmax_pi == null) {
+            self.deinit();
+            return null;
+        }
+        if (with_sample) {
+            self.p_sample_part = shim.makePso(dev, lib, "dmlx_sample_topk_part_f32", tag);
+            self.p_sample_reduce_batch = shim.makePso(dev, lib, "dmlx_sample_topk_reduce_batch", tag);
+            self.b_sample_pv = vc.allocPrivate(dev, max_rows * 32 * 32 * @sizeOf(f32), rl);
+            self.b_sample_pi = vc.allocPrivate(dev, max_rows * 32 * 32 * @sizeOf(i32), rl);
+            const rej_bytes = max_rows * @sizeOf(draft_tree.DmlxRejectRow);
+            self.b_dummy_rej = vc.allocShared(dev, rej_bytes, rl);
+            if (self.p_sample_part == null or self.p_sample_reduce_batch == null or
+                self.b_sample_pv == null or self.b_sample_pi == null or self.b_dummy_rej == null)
+            {
+                self.deinit();
+                return null;
+            }
+            @memset(vc.bufBytes(self.b_dummy_rej.?)[0..rej_bytes], 0);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *FallbackLogitsSampler) void {
+        vc.releasePrefixedFields(self, "p_");
+        vc.releasePrefixedFields(self, "b_");
+    }
+
+    pub fn encodeArgmax(
+        self: *const FallbackLogitsSampler,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        logits_buf: ?*anyopaque,
+        out_ids_buf: ?*anyopaque,
+        n_rows: u32,
+        vocab: u32,
+        use_barrier: bool,
+    ) void {
+        const ce = vc.CmdEncoder.init(enc, ec);
+        if (use_barrier) {
+            ce.runTgB(self.p_argmax_part, .{ logits_buf, self.b_argmax_pv, self.b_argmax_pi, vocab }, .{ 16, n_rows, 1 }, .{ 256, 1, 1 });
+        } else {
+            ce.runTg(self.p_argmax_part, .{ logits_buf, self.b_argmax_pv, self.b_argmax_pi, vocab }, .{ 16, n_rows, 1 }, .{ 256, 1, 1 });
+        }
+        ce.runTg(self.p_argmax_reduce, .{ self.b_argmax_pv, self.b_argmax_pi, out_ids_buf }, .{ n_rows, 1, 1 }, .{ 32, 1, 1 });
+    }
+
+    pub fn encodeSample(
+        self: *const FallbackLogitsSampler,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        logits_buf: ?*anyopaque,
+        out_ids_buf: ?*anyopaque,
+        row_params: []const DmlxRowSampleParams,
+        reject_rows: ?*const anyopaque,
+        vocab: u32,
+        use_barrier: bool,
+    ) void {
+        const n_rows: u32 = @intCast(row_params.len);
+        const eff_k = maxRowTopK(row_params);
+        const ce = vc.CmdEncoder.init(enc, ec);
+        if (use_barrier) {
+            ce.runTgB(self.p_sample_part, .{ logits_buf, self.b_sample_pv, self.b_sample_pi, [2]u32{ vocab, eff_k } }, .{ 32, n_rows, 1 }, .{ 256, 1, 1 });
+        } else {
+            ce.runTg(self.p_sample_part, .{ logits_buf, self.b_sample_pv, self.b_sample_pi, [2]u32{ vocab, eff_k } }, .{ 32, n_rows, 1 }, .{ 256, 1, 1 });
+        }
+        ce.pso(self.p_sample_reduce_batch);
+        ce.bind(.{ self.b_sample_pv, self.b_sample_pi, vc.rb(row_params.ptr, row_params.len * @sizeOf(DmlxRowSampleParams)) });
+        if (reject_rows) |rr| {
+            ce.bytes(rr, row_params.len * @sizeOf(draft_tree.DmlxRejectRow), 3);
+        } else {
+            ce.buf(self.b_dummy_rej, 0, 3);
+        }
+        ce.bindFrom(4, .{ out_ids_buf, [3]u32{ 32, eff_k, 32 } });
+        shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, n_rows, 1, 1, 256, 1, 1);
+    }
+};
 
 fn runQ4G64SyncImpl(
     lmh_opt: ?*DmlxLmHead,

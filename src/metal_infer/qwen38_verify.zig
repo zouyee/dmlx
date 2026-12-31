@@ -312,8 +312,7 @@ const Qwen38EngineImpl = struct {
     paged_kv_engaged: bool = false,
     paged_kv_max_seq: u32 = 262_144,
     num_attn: usize = 0,
-    p_argmax_part: ?*anyopaque = null,
-    p_argmax_reduce: ?*anyopaque = null,
+    fallback_sampler: lmhead_mod.FallbackLogitsSampler = .{},
 
     prefill_gemm: ?*prefill_gemm_mod.c_api.DmlxPrefillGemm = null,
     lmhead: ?*lmhead_mod.DmlxLmHead = null,
@@ -414,8 +413,6 @@ const Qwen38EngineImpl = struct {
     buf_tap: ?*anyopaque = null,
     buf_logits: ?*anyopaque = null,
     buf_argmax: ?*anyopaque = null,
-    buf_argmax_pv: ?*anyopaque = null,
-    buf_argmax_pi: ?*anyopaque = null,
 
     buf_gdn_z: ?*anyopaque = null,
     buf_gdn_a: ?*anyopaque = null,
@@ -530,6 +527,7 @@ const Qwen38EngineImpl = struct {
 
         shim.release(&self.pending_commit_cb);
         vc.releasePrefixedFields(self, "buf_");
+        self.fallback_sampler.deinit();
         vc.releasePrefixedFields(self, "p_");
 
         shim.release(&self.lib);
@@ -573,24 +571,7 @@ fn encodeQmm(
 ) void {
     if (M >= 9 and M <= 16 and !is_lmhead and eng.prefill_gemm != null and
         hasNaxMpp(eng) and (qw.k & 63) == 0 and
-        prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(
-            eng.prefill_gemm,
-            enc,
-            x_buf,
-            x_off,
-            qw.w.buf,
-            qw.w.offset,
-            qw.scales.buf,
-            qw.scales.offset,
-            qw.biases.buf,
-            qw.biases.offset,
-            y_buf,
-            y_off,
-            @intCast(M),
-            @intCast(qw.n),
-            @intCast(qw.k),
-            0,
-        ) == 0)
+        prefill_gemm_mod.encodeQ4(eng.prefill_gemm, enc, vc.bo(x_buf, x_off), qw, vc.bo(y_buf, y_off), @intCast(M), @intCast(qw.n), @intCast(qw.k), .{ .in_f16 = 1 }) == 0)
     {
         if (ec_opt) |ec| ec.reset();
         return;
@@ -926,8 +907,6 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .{ .field = "p_attn_kv_compact_gpu", .kernel = "q38_attn_kv_compact_gpu", .required = false },
         .{ .field = "p_attn_pf_q_rope_wht", .kernel = "q38_prefill_q_norm_rope_wht", .required = false },
         .{ .field = "p_attn_kv_rope_tail_hq8", .kernel = "q38_attn_kv_norm_rope_write_tail_hq8", .required = false },
-        .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_bf16" },
-        .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
         .{ .field = "p_qmm_tile32_half", .kernel = "q38_qmm_tile32_half" },
         .{ .field = "p_silu_mul_to_half", .kernel = "q38_silu_mul_to_half" },
         .{ .field = "p_gdn_pf_conv_post", .kernel = "q38_gdn_prefill_conv_post" },
@@ -1022,8 +1001,11 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
     eng.buf_tap = vc.allocShared(dev_nn, MAX_L * 5 * hu * 2, &res_list);
     // buf_logits allocates lazily via vc.ensureLazyBuf only when raw logits are requested (~10-15 MiB saved).
     eng.buf_argmax = vc.allocShared(dev_nn, MAX_L * @sizeOf(i32), &res_list);
-    eng.buf_argmax_pv = vc.allocPrivate(dev_nn, MAX_L * 16 * @sizeOf(f32), &res_list);
-    eng.buf_argmax_pi = vc.allocPrivate(dev_nn, MAX_L * 16 * @sizeOf(i32), &res_list);
+    eng.fallback_sampler = lmhead_mod.FallbackLogitsSampler.init(dev_nn, lib, MAX_L, "dmlx_argmax_part_bf16", true, false, &res_list, "qwen38_native") orelse {
+        eng.deinit();
+        std.heap.c_allocator.destroy(eng);
+        return null;
+    };
 
     eng.buf_gdn_z = vc.allocPrivate(dev_nn, MAX_L * 6144 * 2, &res_list);
     eng.buf_gdn_a = vc.allocPrivate(dev_nn, MAX_L * 48 * 2, &res_list);
@@ -1223,37 +1205,11 @@ pub fn qwen38_native_engage_paged_kv(
     qwen38_native_sync(eng_ptr);
     if (!ensurePagedKvCreated(eng)) return false;
     const pkv = eng.paged_kv.?;
-    if (old_kv_len == 0) {
-        pkv.reset();
-        for (0..eng.num_attn) |ai| {
-            eng.attn_k_wrap[ai].deinit();
-            eng.attn_v_wrap[ai].deinit();
-        }
-        eng.paged_kv_engaged = true;
-        return true;
-    }
-    const attn_states = attn_states_opt orelse return false;
     const dev = eng.dev orelse return false;
     const queue = eng.queue orelse return false;
     const na = eng.num_attn;
-    var k_slabs: [MAX_ATTN]vc.BufSlice = undefined;
-    var v_slabs: [MAX_ATTN]vc.BufSlice = undefined;
-    var caps: [MAX_ATTN]u32 = undefined;
-    for (0..na) |ai| {
-        const as = &attn_states[ai];
-        if (as.kv_cap < @as(i32, @intCast(old_kv_len))) return false;
-        k_slabs[ai] = eng.attn_k_wrap[ai].wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
-        v_slabs[ai] = eng.attn_v_wrap[ai].wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
-        if (k_slabs[ai].buf == null or v_slabs[ai].buf == null) return false;
-        caps[ai] = @intCast(as.kv_cap);
-    }
-    if (!pkv.promoteFromHeadMajorSlabs(queue, &eng.paged_psos, k_slabs[0..na], v_slabs[0..na], caps[0..na], old_kv_len, "q38_promote_paged")) {
+    if (!pkv.engageFromHeadMajorSlabs(dev, queue, &eng.paged_psos, old_kv_len, attn_states_opt, eng.attn_k_wrap[0..na], eng.attn_v_wrap[0..na], "q38_promote_paged")) {
         return false;
-    }
-    // Drop cached no-copy Metal wrappers immediately so freed BF16 slab VM pages return to OS.
-    for (0..na) |ai| {
-        eng.attn_k_wrap[ai].deinit();
-        eng.attn_v_wrap[ai].deinit();
     }
     eng.paged_kv_engaged = true;
     return true;
@@ -1296,33 +1252,9 @@ fn profFlush(
     cb_slot: *?*anyopaque,
     enc_slot: *?*anyopaque,
     ec: *shim.EncoderCache,
-    tp: *f64,
     acc: *f64,
 ) bool {
-    if (!do_prof) return true;
-    if (enc_slot.*) |e| {
-        mtl.dmlx_mtl_enc_end(e);
-        mtl.dmlx_mtl_release(e);
-        enc_slot.* = null;
-    }
-    if (cb_slot.*) |c| {
-        mtl.dmlx_mtl_cmdbuf_commit(c);
-        mtl.dmlx_mtl_cmdbuf_wait(c);
-        mtl.dmlx_mtl_release(c);
-        cb_slot.* = null;
-    }
-    const now = vc.nowMs();
-    acc.* += now - tp.*;
-    const next_cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return false;
-    const next_enc = mtl.dmlx_mtl_enc_compute(next_cb, 0) orelse {
-        mtl.dmlx_mtl_release(next_cb);
-        return false;
-    };
-    cb_slot.* = next_cb;
-    enc_slot.* = next_enc;
-    ec.reset();
-    tp.* = vc.nowMs();
-    return true;
+    return vc.profFlushCb(do_prof, queue, cb_slot, enc_slot, ec, acc, false);
 }
 
 fn qwen38VerifyTreeImpl(
@@ -1504,8 +1436,7 @@ fn qwen38VerifyTreeImpl(
     var p_lmhead: f64 = 0;
 
     const t0 = vc.nowMs();
-    var tp = t0;
-    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return -1;
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, if (do_prof) 0 else 1) orelse return -1;
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
         mtl.dmlx_mtl_release(cb);
         return -1;
@@ -1523,7 +1454,7 @@ fn qwen38VerifyTreeImpl(
     const norm_params = [2]u32{ @intCast(eng.H), eps_bits };
 
     vc.CmdEncoder.init(enc.?, &ec).runTgB(eng.p_embed_rmsnorm, .{ eng.buf_h, eng.layers[0].ln1_f32, eng.buf_normed, norm_params }, .{ @intCast(L), 1, 1 }, .{ 1024, 1, 1 });
-    if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_embed)) return -1;
+    if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_embed)) return -1;
 
     var conv_slab = [2]vc.BufSlice{ .{}, .{} };
     var ssm_slab = [2]vc.BufSlice{ .{}, .{} };
@@ -1541,7 +1472,6 @@ fn qwen38VerifyTreeImpl(
     var gdn_idx: usize = 0;
     var attn_idx: usize = 0;
     var prefetch_layer: ?usize = null;
-    var prefetch_blks: [512]u32 = undefined;
     defer if (use_paged_kv) {
         if (eng.paged_kv) |pkv| pkv.finishAsyncPrefetch() catch |err| {
             std.log.warn("[qwen38_verify] finishAsyncPrefetch cleanup failed: {}", .{err});
@@ -1553,29 +1483,8 @@ fn qwen38VerifyTreeImpl(
         // Overlap Mode B F_NOCACHE cold-block prefetch for upcoming FullAttn layer `attn_idx`
         // across the 3 preceding GDN layers.
         if (use_paged_kv and lb.is_attn == 0 and attn_idx < eng.num_attn and prefetch_layer != attn_idx) {
-            const pkv = eng.paged_kv.?;
-            if (pkv.mode == .tiered_nvme) {
-                const ly = &pkv.layers[attn_idx];
-                if (ly.cold_block_count > 0 and ly.active_blocks.items.len > 0) {
-                    const local_start: u32 = if (pkv.sealed_blocks > pkv.local_blocks) pkv.sealed_blocks - pkv.local_blocks else 0;
-                    const max_pf = @min(prefetch_blks.len, pkv.evictableHotSlots(attn_idx));
-                    var np: usize = 0;
-                    var any_pf_cold = false;
-                    for (ly.active_blocks.items) |pb| {
-                        if (np >= max_pf) break;
-                        if (pb >= pkv.sealed_blocks) continue;
-                        if ((pb < pkv.sink_blocks or pb >= local_start) and ly.records[pb].slot != paged_kv_mod.COLD_SENTINEL) continue;
-                        if (ly.records[pb].slot == paged_kv_mod.COLD_SENTINEL) any_pf_cold = true;
-                        prefetch_blks[np] = pb;
-                        np += 1;
-                    }
-                    if (any_pf_cold and np > 0) {
-                        _ = pkv.beginAsyncPrefetch(attn_idx, prefetch_blks[0..np]) catch |err| {
-                            std.log.warn("[qwen38_verify] async prefetch layer={d} failed: {}", .{ attn_idx, err });
-                        };
-                        prefetch_layer = attn_idx;
-                    }
-                }
+            if (eng.paged_kv.?.tryPrefetchLayerActiveBlocks(attn_idx, "qwen38_verify")) {
+                prefetch_layer = attn_idx;
             }
         }
         if (lb.is_attn == 0) {
@@ -1587,7 +1496,7 @@ fn qwen38VerifyTreeImpl(
             encodeQmm(enc.?, &ec, eng, eng.buf_normed, 0, &lb.gdn_a, eng.buf_gdn_a, 0, L, false);
             encodeQmm(enc.?, &ec, eng, eng.buf_normed, 0, &lb.gdn_b, eng.buf_gdn_b, 0, L, false);
             mtl.dmlx_mtl_enc_barrier(enc.?);
-            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_gdn_qmm)) return -1;
+            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_gdn_qmm)) return -1;
 
             const ce_g = vc.CmdEncoder.init(enc.?, &ec);
             const n_slots_g: usize = if (in_b_opt != null) 2 else 1;
@@ -1617,11 +1526,11 @@ fn qwen38VerifyTreeImpl(
             ce_g.barrier();
 
             ce_g.runTgB(eng.p_gdn_tail, .{ eng.buf_gdn_y, eng.buf_gdn_z, lb.gdn_norm_w, eng.buf_gdn_gated, eng.rms_norm_eps }, .{ 1, @intCast(@divTrunc(L * 48, 4)), 1 }, .{ 128, 1, 1 });
-            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_gdn_core)) return -1;
+            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_gdn_core)) return -1;
 
             encodeQmm(enc.?, &ec, eng, eng.buf_gdn_gated, 0, &lb.gdn_out, eng.buf_branch, 0, L, false);
             mtl.dmlx_mtl_enc_barrier(enc.?);
-            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_gdn_qmm)) return -1;
+            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_gdn_qmm)) return -1;
             gdn_idx += 1;
         } else {
             const as = &in.attn_states[attn_idx];
@@ -1630,7 +1539,7 @@ fn qwen38VerifyTreeImpl(
             encodeQmm(enc.?, &ec, eng, eng.buf_normed, 0, &lb.attn_k, eng.buf_attn_k_lin, 0, L, false);
             encodeQmm(enc.?, &ec, eng, eng.buf_normed, 0, &lb.attn_v, eng.buf_attn_v_lin, 0, L, false);
             mtl.dmlx_mtl_enc_barrier(enc.?);
-            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_attn_qmm)) return -1;
+            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_attn_qmm)) return -1;
 
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.attn_head_dim)));
             const scale_bits = vc.f32Bits(scale);
@@ -1681,7 +1590,7 @@ fn qwen38VerifyTreeImpl(
                     if (def_consumed[1]) eng.deferred_gdn[1].valid = false;
                     return -1;
                 }
-                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_attn_core)) return -1;
+                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_attn_core)) return -1;
             } else {
                 const ce_a = vc.CmdEncoder.init(enc.?, &ec);
                 const k_slab = eng.attn_k_wrap[attn_idx].wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
@@ -1797,28 +1706,28 @@ fn qwen38VerifyTreeImpl(
                     }
                 }
                 ce_a.barrier();
-                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_attn_core)) return -1;
+                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_attn_core)) return -1;
             }
 
             encodeQmm(enc.?, &ec, eng, eng.buf_attn_gated, 0, &lb.attn_o, eng.buf_branch, 0, L, false);
             mtl.dmlx_mtl_enc_barrier(enc.?);
-            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_attn_qmm)) return -1;
+            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_attn_qmm)) return -1;
             attn_idx += 1;
         }
 
         vc.CmdEncoder.init(enc.?, &ec).runTgB(eng.p_add_rmsnorm, .{ eng.buf_h, eng.buf_branch, lb.ln2_f32, eng.buf_normed, norm_params }, .{ @intCast(L), 1, 1 }, .{ 256, 1, 1 });
-        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_norm)) return -1;
+        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_norm)) return -1;
 
         vc.CmdEncoder.init(enc.?, &ec).runTgB(if (L > 8 and eng.p_qmm_sg16_swiglu != null) eng.p_qmm_sg16_swiglu else eng.p_qmm_swiglu, .{ eng.buf_normed, &lb.mlp_gate, &lb.mlp_up, eng.buf_mlp_mid, [3]i32{ L, lb.mlp_gate.k, lb.mlp_gate.n } }, .{ @intCast(@divTrunc(lb.mlp_gate.n, 16)), 1, 1 }, .{ 256, 1, 1 });
-        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_mlp_sw)) return -1;
+        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_mlp_sw)) return -1;
 
         encodeQmm(enc.?, &ec, eng, eng.buf_mlp_mid, 0, &lb.mlp_down, eng.buf_branch, 0, L, false);
         mtl.dmlx_mtl_enc_barrier(enc.?);
-        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_mlp_dn)) return -1;
+        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_mlp_dn)) return -1;
 
         const next_w = if (layer + 1 < nl) eng.layers[layer + 1].ln1_f32 else eng.final_norm_f32;
         vc.CmdEncoder.init(enc.?, &ec).runTgB(eng.p_add_rmsnorm, .{ eng.buf_h, eng.buf_branch, next_w, eng.buf_normed, norm_params }, .{ @intCast(L), 1, 1 }, .{ 256, 1, 1 });
-        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &tp, &p_norm)) return -1;
+        if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_norm)) return -1;
 
         for (0..5) |tslot| {
             if (@as(i32, @intCast(layer)) == eng.tap_layers[tslot]) {
@@ -1841,9 +1750,7 @@ fn qwen38VerifyTreeImpl(
         mtl.dmlx_mtl_enc_barrier(enc.?);
 
         if (in.compute_argmax != 0) {
-            const ce_lm = vc.CmdEncoder.init(enc.?, &ec);
-            ce_lm.runTgB(eng.p_argmax_part, .{ logits_buf, eng.buf_argmax_pv, eng.buf_argmax_pi, V_u }, .{ 16, @intCast(L), 1 }, .{ 256, 1, 1 });
-            ce_lm.runTg(eng.p_argmax_reduce, .{ eng.buf_argmax_pv, eng.buf_argmax_pi, eng.buf_argmax }, .{ @intCast(L), 1, 1 }, .{ 32, 1, 1 });
+            eng.fallback_sampler.encodeArgmax(enc.?, &ec, logits_buf, eng.buf_argmax, @intCast(L), V_u, true);
         }
     }
 
@@ -1886,7 +1793,7 @@ fn qwen38VerifyTreeImpl(
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb.?, "qwen38_verify_tree") != 0) return -1;
     const t1 = vc.nowMs();
     if (do_prof) {
-        p_lmhead += t1 - tp;
+        p_lmhead += mtl.dmlx_mtl_cmdbuf_gpu_duration_ms(cb.?);
         std.debug.print(
             "[Q38_PROF] embed={d:.2} gdn_qmm={d:.2} gdn_core={d:.2} attn_qmm={d:.2} attn_core={d:.2} mlp_sw={d:.2} mlp_dn={d:.2} norm={d:.2} lmhead={d:.2} SUM={d:.2} ms\n",
             .{
@@ -2255,7 +2162,7 @@ fn encodeQmmPrefill(
         }
     }
     if (prefer_gemm64 and
-        prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(eng.prefill_gemm, enc, x, 0, qw.w.buf, qw.w.offset, qw.scales.buf, qw.scales.offset, qw.biases.buf, qw.biases.offset, y, 0, S, @intCast(qw.n), @intCast(qw.k), 0) == 0)
+        prefill_gemm_mod.encodeQ4(eng.prefill_gemm, enc, vc.bo(x, 0), qw, vc.bo(y, 0), S, @intCast(qw.n), @intCast(qw.k), .{ .in_f16 = 1 }) == 0)
     {
         return;
     }
@@ -2443,33 +2350,7 @@ pub export fn qwen38_native_prefill_chunk(
             ce_pf.reset();
             ce_pf.runTgB(sw_pso, .{ eng.pf_normed, &lb.mlp_gate, &lb.mlp_up, eng.pf_mlp_mid, [3]i32{ S, lb.mlp_gate.k, lb.mlp_gate.n } }, .{ @intCast(if (S <= 16) @divTrunc(lb.mlp_gate.n, 16) else @divTrunc(lb.mlp_gate.n, 8)), 1, 1 }, .{ if (S <= 16) 256 else 128, 1, 1 });
         } else if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and eng.prefill_gemm != null and (lb.mlp_gate.k & 63) == 0) {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
-                eng.prefill_gemm,
-                enc.?,
-                eng.pf_normed,
-                0,
-                lb.mlp_gate.w.buf,
-                lb.mlp_gate.w.offset,
-                lb.mlp_gate.scales.buf,
-                lb.mlp_gate.scales.offset,
-                lb.mlp_gate.biases.buf,
-                lb.mlp_gate.biases.offset,
-                lb.mlp_up.w.buf,
-                lb.mlp_up.w.offset,
-                lb.mlp_up.scales.buf,
-                lb.mlp_up.scales.offset,
-                lb.mlp_up.biases.buf,
-                lb.mlp_up.biases.offset,
-                eng.pf_mlp_mid,
-                0,
-                S_u32,
-                @intCast(lb.mlp_gate.n),
-                @intCast(lb.mlp_gate.k),
-                0,
-                0,
-                1,
-                1,
-            );
+            _ = prefill_gemm_mod.encodeGatedFfnQ4(eng.prefill_gemm, enc.?, vc.bo(eng.pf_normed, 0), &lb.mlp_gate, &lb.mlp_up, vc.bo(eng.pf_mlp_mid, 0), S_u32, @intCast(lb.mlp_gate.n), @intCast(lb.mlp_gate.k), .{ .in_f16 = 1, .out_f16 = 1 });
             ce_pf.barrier();
             ce_pf.reset();
         } else {

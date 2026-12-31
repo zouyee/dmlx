@@ -753,24 +753,7 @@ fn encQmmPrefillOff(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache
         return;
     }
     if (M >= 9 and M <= 16 and e.prefill_gemm != null and (K & 127) == 0) {
-        if (gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
-            e.prefill_gemm,
-            enc,
-            x_buf,
-            x_off,
-            q4.w.buf,
-            q4.w.offset,
-            q4.scales.buf,
-            q4.scales.offset,
-            q4.biases.buf,
-            q4.biases.offset,
-            out_buf,
-            out_off,
-            M,
-            N,
-            K,
-            0,
-        ) == 0) {
+        if (gemm_mod.encodeQ4(e.prefill_gemm, enc, vc.bo(x_buf, x_off), q4, vc.bo(out_buf, out_off), M, N, K, .{}) == 0) {
             ec.reset();
             return;
         }
@@ -781,24 +764,7 @@ fn encQmmPrefillOff(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache
     }
     const prefill_min_m: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 17 else 65;
     if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and M >= prefill_min_m and e.prefill_gemm != null and (K & 63) == 0) {
-        _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
-            e.prefill_gemm,
-            enc,
-            x_buf,
-            x_off,
-            q4.w.buf,
-            q4.w.offset,
-            q4.scales.buf,
-            q4.scales.offset,
-            q4.biases.buf,
-            q4.biases.offset,
-            out_buf,
-            out_off,
-            M,
-            N,
-            K,
-            0,
-        );
+        _ = gemm_mod.encodeQ4(e.prefill_gemm, enc, vc.bo(x_buf, x_off), q4, vc.bo(out_buf, out_off), M, N, K, .{});
         ec.reset();
         return;
     }
@@ -817,24 +783,7 @@ fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache,
     const hc_gemm_min: u32 = if (gemm_mod.dmlx_prefill_gemm_has_nax(e.prefill_gemm) != 0) 32 else 256;
     if (rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0 and S >= hc_gemm_min and e.prefill_gemm != null and e.p_hc_down_act_post != null) {
         const lim: u32 = if (has_inj != 0) 260 else 256;
-        _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
-            e.prefill_gemm,
-            enc,
-            e.b_normed,
-            0,
-            hc.down.w.buf,
-            hc.down.w.offset,
-            hc.down.scales.buf,
-            hc.down.scales.offset,
-            hc.down.biases.buf,
-            hc.down.biases.offset,
-            e.b_ple_key_raw,
-            0,
-            S,
-            lim,
-            8192,
-            0,
-        );
+        _ = gemm_mod.encodeQ4(e.prefill_gemm, enc, vc.bo(e.b_normed, 0), &hc.down, vc.bo(e.b_ple_key_raw, 0), S, lim, 8192, .{});
         ec.reset();
         mtl.dmlx_mtl_enc_barrier(enc);
 
@@ -864,24 +813,7 @@ fn encHcFromNormed(e: *Qwen4EngineImpl, enc: *anyopaque, ec: *shim.EncoderCache,
             mtl.dmlx_mtl_enc_barrier(enc);
             return;
         }
-        _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
-            e.prefill_gemm,
-            enc,
-            e.b_act_low,
-            0,
-            hc.up.w.buf,
-            hc.up.w.offset,
-            hc.up.scales.buf,
-            hc.up.scales.offset,
-            hc.up.biases.buf,
-            hc.up.biases.offset,
-            e.b_ple_key_raw,
-            0,
-            S,
-            8192,
-            256,
-            0,
-        );
+        _ = gemm_mod.encodeQ4(e.prefill_gemm, enc, vc.bo(e.b_act_low, 0), &hc.up, vc.bo(e.b_ple_key_raw, 0), S, 8192, 256, .{});
         ec.reset();
         mtl.dmlx_mtl_enc_barrier(enc);
 
@@ -1599,34 +1531,9 @@ pub fn qwen4_native_engage_paged_kv(
     q4DrainQueue(e);
     if (!ensurePagedKvCreated(e)) return false;
     const pkv = e.paged_kv.?;
-    pkv.reset();
-    if (old_kv_len == 0) {
-        for (0..@as(usize, @intCast(e.num_full))) |fi| {
-            e.cache_full_k_slot[0][fi].deinit();
-            e.cache_full_v_slot[0][fi].deinit();
-        }
-        e.paged_kv_engaged = true;
-        return true;
-    }
-    const full_states = full_states_opt orelse return false;
     const nf: usize = @intCast(e.num_full);
-    const dev = e.dev.?;
-    var k_slabs: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL;
-    var v_slabs: [Q4_MAX_FULL]vc.BufSlice = .{vc.BufSlice{}} ** Q4_MAX_FULL;
-    var kv_caps: [Q4_MAX_FULL]u32 = .{0} ** Q4_MAX_FULL;
-    for (0..nf) |fi| {
-        const fs = &full_states[fi];
-        k_slabs[fi] = e.cache_full_k_slot[0][fi].wrapEpoch(dev, fs.k_slab_ptr, fs.slab_nbytes, fs.state_epoch);
-        v_slabs[fi] = e.cache_full_v_slot[0][fi].wrapEpoch(dev, fs.v_slab_ptr, fs.slab_nbytes, fs.state_epoch);
-        if (k_slabs[fi].buf == null or v_slabs[fi].buf == null) return false;
-        kv_caps[fi] = @intCast(fs.kv_cap);
-    }
-    if (!pkv.promoteFromHeadMajorSlabs(e.queue.?, &e.paged_psos, k_slabs[0..nf], v_slabs[0..nf], kv_caps[0..nf], old_kv_len, "q4_promote_paged")) {
+    if (!pkv.engageFromHeadMajorSlabs(e.dev.?, e.queue.?, &e.paged_psos, old_kv_len, full_states_opt, e.cache_full_k_slot[0][0..nf], e.cache_full_v_slot[0][0..nf], "q4_promote_paged")) {
         return false;
-    }
-    for (0..nf) |fi| {
-        e.cache_full_k_slot[0][fi].deinit();
-        e.cache_full_v_slot[0][fi].deinit();
     }
     e.paged_kv_engaged = true;
     return true;
@@ -2585,46 +2492,17 @@ fn encodeQ4MoeSublayer(
         mtl.dmlx_mtl_enc_dispatch_indirect(enc_p.*, e.b_moe_indirect, 12, 128, 1, 1);
     } else {
         const mma_work_off: usize = 256 * @sizeOf(u32);
+        const work = gemm_mod.GatherWork{
+            .exp = vc.bo(e.b_pf_work_exp, mma_work_off),
+            .off = vc.bo(e.b_pf_work_off, mma_work_off),
+            .cnt = vc.bo(e.b_pf_work_cnt, mma_work_off),
+            .pairs = vc.bo(e.b_pf_pairs, 0),
+            .ind = vc.bo(e.b_moe_indirect, 0),
+        };
         const ce1 = vc.CmdEncoder.init(enc_p.*.?, ec);
         ce1.runIndirect(e.p_moe_gu_qmv_prefill, .{ e.b_mixed, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, &lb.sw_gate_up, e.b_moe_mid }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
         if (use_mpp_moe) {
-            _ = gemm_mod.dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(
-                e.prefill_gemm,
-                enc_p.*,
-                e.b_mixed,
-                0,
-                lb.sw_gate_up.w.buf,
-                lb.sw_gate_up.w.offset,
-                lb.sw_gate_up.scales.buf,
-                lb.sw_gate_up.scales.offset,
-                lb.sw_gate_up.biases.buf,
-                lb.sw_gate_up.biases.offset,
-                null,
-                0,
-                null,
-                0,
-                null,
-                0,
-                e.b_pf_work_exp,
-                mma_work_off,
-                e.b_pf_work_off,
-                mma_work_off,
-                e.b_pf_work_cnt,
-                mma_work_off,
-                e.b_pf_pairs,
-                0,
-                e.b_moe_mid,
-                0,
-                e.b_moe_indirect,
-                0,
-                512,
-                2048,
-                0,
-                0,
-                1,
-                3,
-                1,
-            );
+            _ = gemm_mod.encodeGatherGatedQ4(e.prefill_gemm, enc_p.*, vc.bo(e.b_mixed, 0), &lb.sw_gate_up, work, vc.bo(e.b_moe_mid, 0), 512, 2048, 0, 0, 1, 3, 1);
             ec.reset();
         } else if (!is_prefill or S_mlp > 1) {
             ce1.pso(e.p_moe_gu_prefill);
@@ -2637,35 +2515,9 @@ fn encodeQ4MoeSublayer(
         const ce2 = vc.CmdEncoder.init(enc_p.*.?, ec);
         ce2.runIndirect(e.p_moe_down_qmv_prefill, .{ e.b_moe_mid, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, &lb.sw_down, e.b_moe_d_out }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
         if (use_mpp_moe) {
-            _ = gemm_mod.dmlx_prefill_gemm_encode_gather_indirect_q4_g64(
-                e.prefill_gemm,
-                enc_p.*,
-                e.b_moe_mid,
-                0,
-                lb.sw_down.w.buf,
-                lb.sw_down.w.offset,
-                lb.sw_down.scales.buf,
-                lb.sw_down.scales.offset,
-                lb.sw_down.biases.buf,
-                lb.sw_down.biases.offset,
-                e.b_pf_work_exp,
-                mma_work_off,
-                e.b_pf_work_off,
-                mma_work_off,
-                e.b_pf_work_cnt,
-                mma_work_off,
-                e.b_pf_pairs,
-                0,
-                e.b_moe_d_out,
-                0,
-                e.b_moe_indirect,
-                12,
-                2048,
-                512,
-                0,
-                1,
-                0,
-            );
+            var down_work = work;
+            down_work.ind = vc.bo(e.b_moe_indirect, 12);
+            _ = gemm_mod.encodeGatherQ4(e.prefill_gemm, enc_p.*, vc.bo(e.b_moe_mid, 0), &lb.sw_down, down_work, vc.bo(e.b_moe_d_out, 0), 2048, 512, 0, 1, 0);
             ec.reset();
         } else if (!is_prefill or S_mlp > 1) {
             ce2.pso(e.p_moe_down_prefill);

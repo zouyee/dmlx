@@ -685,28 +685,7 @@ fn encLinEx(
             const qp = Ds2Q8GemmParams{ .M = 1, .N = N, .K = K, .y_stride = ys, .y_col_off = y_col_off };
             ce.runTg(e.p_q4_gemv_m1, .{ vc.BufSlice{ .buf = x, .offset = x_off }, w.w, w.scales, w.biases, vc.BufSlice{ .buf = y, .offset = y_off }, qp }, .{ (N + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
         } else {
-            _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(
-                e.gemm,
-                enc,
-                x,
-                x_off,
-                w.w.buf,
-                w.w.offset,
-                w.scales.buf,
-                w.scales.offset,
-                w.biases.buf,
-                w.biases.offset,
-                y,
-                y_off,
-                M,
-                N,
-                K,
-                ys,
-                0,
-                y_col_off,
-                0,
-                0,
-            );
+            _ = gemm_mod.encodeQ4(e.gemm, enc, vc.bo(x, x_off), w, vc.bo(y, y_off), M, N, K, .{ .y_stride = ys, .y_col_off = y_col_off });
             ec.reset();
         }
     } else if (w.is_q4 == 2) {
@@ -767,31 +746,7 @@ inline fn encSwigluLin(
         return;
     }
     if (wg.is_q4 == 1 and wu.is_q4 == 1 and (K % 128) == 0 and M <= 16) {
-        const rc = gemm_mod.dmlx_prefill_gemm_encode_swiglu_q4_g64(
-            e.gemm,
-            enc,
-            x,
-            x_off,
-            wg.w.buf,
-            wg.w.offset,
-            wg.scales.buf,
-            wg.scales.offset,
-            wg.biases.buf,
-            wg.biases.offset,
-            wu.w.buf,
-            wu.w.offset,
-            wu.scales.buf,
-            wu.scales.offset,
-            wu.biases.buf,
-            wu.biases.offset,
-            out_mid,
-            0,
-            M,
-            N,
-            K,
-            0,
-            0,
-        );
+        const rc = gemm_mod.encodeGatedFfnQ4(e.gemm, enc, vc.bo(x, x_off), wg, wu, vc.bo(out_mid, 0), M, N, K, .{});
         ec.reset();
         if (rc == 0) return;
     }
@@ -1386,50 +1341,8 @@ pub fn qwen4_dspine2_draft_step(
         v_cur = v_split + tail_n;
         v_gap = v_trail - v_split;
         const lm_k: u32 = @intCast(e.lm_head_q4.k);
-        _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(
-            e.gemm,
-            enc,
-            e.b_hn,
-            0,
-            e.lm_head_q4.w.buf,
-            e.lm_head_q4.w.offset,
-            e.lm_head_q4.scales.buf,
-            e.lm_head_q4.scales.offset,
-            e.lm_head_q4.biases.buf,
-            e.lm_head_q4.biases.offset,
-            e.b_p1_logits,
-            0,
-            7,
-            v_split,
-            lm_k,
-            v_cur,
-            0,
-            0,
-            0,
-            0,
-        );
-        _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(
-            e.gemm,
-            enc,
-            e.b_hn,
-            0,
-            e.lm_head_q4.w.buf,
-            e.lm_head_q4.w.offset,
-            e.lm_head_q4.scales.buf,
-            e.lm_head_q4.scales.offset,
-            e.lm_head_q4.biases.buf,
-            e.lm_head_q4.biases.offset,
-            e.b_p1_logits,
-            0,
-            7,
-            tail_n,
-            lm_k,
-            v_cur,
-            v_trail,
-            v_split,
-            0,
-            0,
-        );
+        _ = gemm_mod.encodeQ4(e.gemm, enc, vc.bo(e.b_hn, 0), &e.lm_head_q4, vc.bo(e.b_p1_logits, 0), 7, v_split, lm_k, .{ .y_stride = v_cur });
+        _ = gemm_mod.encodeQ4(e.gemm, enc, vc.bo(e.b_hn, 0), &e.lm_head_q4, vc.bo(e.b_p1_logits, 0), 7, tail_n, lm_k, .{ .y_stride = v_cur, .w_row_off = v_trail, .y_col_off = v_split });
         ec.reset();
     } else {
         encLinEx(e, enc, &ec, e.b_hn, 0, &e.lm_head_q4, e.b_p1_logits, 0, 7, vocab_u, 0);

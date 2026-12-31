@@ -403,10 +403,7 @@ const Ink2EngineImpl = struct {
     p_commit_conv_batch_gpu: ?*anyopaque = null,
     p_commit_kv_gpu: ?*anyopaque = null,
     p_commit_kv_affine8_g64_gpu: ?*anyopaque = null,
-    p_argmax_part: ?*anyopaque = null,
-    p_argmax_reduce: ?*anyopaque = null,
-    p_sample_part: ?*anyopaque = null,
-    p_sample_reduce_batch: ?*anyopaque = null,
+    fallback_sampler: lmhead_mod.FallbackLogitsSampler = .{},
 
     // Prefill pipelines
     p_pf_weighted_rmsnorm_f32_qkv: ?*anyopaque = null,
@@ -531,11 +528,6 @@ const Ink2EngineImpl = struct {
     buf_tap: ?*anyopaque = null,
     buf_logits_f32: ?*anyopaque = null,
     buf_argmax: ?*anyopaque = null,
-    buf_argmax_pv: ?*anyopaque = null,
-    buf_argmax_pi: ?*anyopaque = null,
-    buf_sample_pv: ?*anyopaque = null,
-    buf_sample_pi: ?*anyopaque = null,
-    buf_dummy_rej: ?*anyopaque = null,
     buf_tape_conv_in: ?*anyopaque = null,
     buf_conv_commit_descs: ?*anyopaque = null,
 
@@ -697,6 +689,7 @@ const Ink2EngineImpl = struct {
 
         self.releasePfScratch();
         vc.releasePrefixedFields(self, "buf_");
+        self.fallback_sampler.deinit();
 
         for (&self.layers) |*l| l.deinit();
         self.embed_norm_bf16.deinit();
@@ -817,7 +810,12 @@ fn encodePfQ4G64(
 ) void {
     const w_row_bytes = @as(usize, K / 2);
     const sb_row_bytes = @as(usize, K / 64) * 2;
-    _ = gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16(eng.prefill_gemm, enc, x_buf, x_off, q4.w.buf, q4.w.offset + w_row_off * w_row_bytes, q4.scales.buf, q4.scales.offset + w_row_off * sb_row_bytes, q4.biases.buf, q4.biases.offset + w_row_off * sb_row_bytes, y_buf, 0, S, N, K, 0);
+    const sliced = vc.Q4Buf{
+        .w = .{ .buf = q4.w.buf, .offset = q4.w.offset + w_row_off * w_row_bytes },
+        .scales = .{ .buf = q4.scales.buf, .offset = q4.scales.offset + w_row_off * sb_row_bytes },
+        .biases = .{ .buf = q4.biases.buf, .offset = q4.biases.offset + w_row_off * sb_row_bytes },
+    };
+    _ = gemm_mod.encodeQ4(eng.prefill_gemm, enc, vc.bo(x_buf, x_off), &sliced, vc.bo(y_buf, 0), S, N, K, .{ .in_f16 = 1 });
     ec.reset();
 }
 
@@ -836,7 +834,7 @@ fn encodeQmmK3072(
 ) void {
     if (eng.prefill_gemm) |pg| {
         if (M >= 1 and M <= 16) {
-            if (gemm_mod.dmlx_prefill_gemm_encode_q4_g64_ex(pg, enc, x_buf, x_off, w.w.buf, w.w.offset, w.scales.buf, w.scales.offset, w.biases.buf, w.biases.offset, y_buf, y_off, @intCast(M), @intCast(N), 3072, @intCast(y_stride), 0, 0, 1, 0) == 0) {
+            if (gemm_mod.encodeQ4(pg, enc, vc.bo(x_buf, x_off), w, vc.bo(y_buf, y_off), @intCast(M), @intCast(N), 3072, .{ .y_stride = @intCast(y_stride), .in_f16 = 1 }) == 0) {
                 ec.reset();
                 return;
             }
@@ -907,7 +905,7 @@ fn encodeInk2MsgGate(
         const dw_stride = @as(usize, R) * @as(usize, 2 * H) * 2;
         const pf_stride = PF_MAX_L * @as(usize, R) * 4;
         for (0..n_streams) |g| {
-            _ = gemm_mod.dmlx_prefill_gemm_encode_bf16(eng.prefill_gemm, enc, s.gate_jn, g * jn_stride, gate.down_proj.buf, gate.down_proj.offset + g * dw_stride, s.gate_pf, g * pf_stride, rows, R, 2 * H, 1);
+            _ = gemm_mod.encodeBf16(eng.prefill_gemm, enc, vc.bo(s.gate_jn, g * jn_stride), .{ .buf = gate.down_proj.buf, .offset = gate.down_proj.offset + g * dw_stride }, vc.bo(s.gate_pf, g * pf_stride), rows, R, 2 * H, 1);
         }
         ce.reset();
     } else {
@@ -1198,21 +1196,9 @@ fn encodeInk2CorePassBankSave(
     return bank_n_blocks;
 }
 
-fn profSyncMs(queue: ?*anyopaque, cb_p: *?*anyopaque, enc_p: *?*anyopaque, ec_opt: ?*shim.EncoderCache) f64 {
-    if (enc_p.*) |e| {
-        mtl.dmlx_mtl_enc_end(e);
-        shim.release(enc_p);
-    }
-    const t0 = vc.nowMs();
-    if (cb_p.*) |cb| {
-        mtl.dmlx_mtl_cmdbuf_commit(cb);
-        mtl.dmlx_mtl_cmdbuf_wait(cb);
-        shim.release(cb_p);
-    }
-    const dt = vc.nowMs() - t0;
-    cb_p.* = mtl.dmlx_mtl_cmdbuf_create(queue, 1);
-    enc_p.* = if (cb_p.*) |cb| mtl.dmlx_mtl_enc_compute(cb, 0) else null;
-    if (ec_opt) |ec| ec.reset();
+fn profSyncMs(queue: ?*anyopaque, cb_p: *?*anyopaque, enc_p: *?*anyopaque, ec: *shim.EncoderCache) f64 {
+    var dt: f64 = 0;
+    _ = vc.profFlushCb(true, queue.?, cb_p, enc_p, ec, &dt, false);
     return dt;
 }
 
@@ -1913,20 +1899,10 @@ fn verifyTreeBatchImpl(
 
         if (use_gpu_sample) {
             maybeBarrier(enc.?, &prof);
-            const eff_k = lmhead_mod.maxRowTopK(all_rp[0..Lu]);
-            ce_lm.runTg(eng.p_sample_part, .{ logits_buf, eng.buf_sample_pv, eng.buf_sample_pi, [2]u32{ @intCast(eng.V_unpadded), eff_k } }, .{ 32, @intCast(L), 1 }, .{ 256, 1, 1 });
-            maybeBarrier(enc.?, &prof);
-
-            ce_lm.pso(eng.p_sample_reduce_batch);
-            ce_lm.bind(.{ eng.buf_sample_pv, eng.buf_sample_pi, vc.rb(&all_rp, Lu * @sizeOf(DmlxRowSampleParams)) });
-            if (n_slots == 1 and reject_rows != null) ce_lm.bytes(reject_rows.?, Lu * @sizeOf(vc.DmlxRejectRow), 3) else ce_lm.buf(eng.buf_dummy_rej, 0, 3);
-            ce_lm.bindFrom(4, .{ eng.buf_argmax, [3]u32{ 32, eff_k, 32 } });
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(L), 1, 1, 256, 1, 1);
+            eng.fallback_sampler.encodeSample(enc.?, &ec, logits_buf, eng.buf_argmax, all_rp[0..Lu], if (n_slots == 1) reject_rows else null, @intCast(eng.V_unpadded), !prof.enabled);
         } else if (compute_argmax != 0) {
             maybeBarrier(enc.?, &prof);
-            ce_lm.runTg(eng.p_argmax_part, .{ logits_buf, eng.buf_argmax_pv, eng.buf_argmax_pi, @as(u32, @intCast(eng.V_unpadded)) }, .{ 16, @intCast(L), 1 }, .{ 256, 1, 1 });
-            maybeBarrier(enc.?, &prof);
-            ce_lm.runTg(eng.p_argmax_reduce, .{ eng.buf_argmax_pv, eng.buf_argmax_pi, eng.buf_argmax }, .{ @intCast(L), 1, 1 }, .{ 32, 1, 1 });
+            eng.fallback_sampler.encodeArgmax(enc.?, &ec, logits_buf, eng.buf_argmax, @intCast(L), @intCast(eng.V_unpadded), !prof.enabled);
         }
     }
 
@@ -2595,10 +2571,6 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_commit_conv_batch_gpu", .kernel = "dmlx_commit_conv_batch_bf16_gpu", .required = false },
         .{ .field = "p_commit_kv_gpu", .kernel = "ink2_commit_kv_gpu", .required = false },
         .{ .field = "p_commit_kv_affine8_g64_gpu", .kernel = "ink2_commit_kv_affine8_g64_gpu", .required = false },
-        .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_f32", .required = false },
-        .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce", .required = false },
-        .{ .field = "p_sample_part", .kernel = "dmlx_sample_topk_part_f32" },
-        .{ .field = "p_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
         .{ .field = "p_pf_weighted_rmsnorm_f32_qkv", .kernel = "ink2_pf_weighted_rmsnorm_f32_qkv", .required = false },
         .{ .field = "p_pf_depth_attention", .kernel = "ink2_pf_depth_attention", .required = false },
         .{ .field = "p_pf_gate_join", .kernel = "ink2_pf_gate_join", .required = false },
@@ -2743,22 +2715,21 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .slot = &eng.buf_final_bf16, .bytes = MAX_L * H * 2 },
         .{ .slot = &eng.buf_tap, .bytes = MAX_L * MAX_TAPS * H * 2 },
         .{ .slot = &eng.buf_argmax, .bytes = MAX_L * 4 },
-        .{ .slot = &eng.buf_argmax_pv, .bytes = MAX_L * 16 * 4, .private = true },
-        .{ .slot = &eng.buf_argmax_pi, .bytes = MAX_L * 16 * 4, .private = true },
-        .{ .slot = &eng.buf_sample_pv, .bytes = MAX_L * 32 * 32 * 4, .private = true },
-        .{ .slot = &eng.buf_sample_pi, .bytes = MAX_L * 32 * 32 * 4, .private = true },
-        .{ .slot = &eng.buf_dummy_rej, .bytes = MAX_L * @sizeOf(vc.DmlxRejectRow) },
     }, &rl)) {
         eng.deinit();
         alloc.destroy(eng);
         return null;
     }
+    eng.fallback_sampler = lmhead_mod.FallbackLogitsSampler.init(dev, lib, MAX_L, "dmlx_argmax_part_f32", false, true, &rl, "inkling2_verify") orelse {
+        eng.deinit();
+        alloc.destroy(eng);
+        return null;
+    };
     for (0..MAX_BATCH_SLOTS) |s| {
         eng.buf_conv_idx[s] = vc.allocShared(dev, MAX_L * 4 * 4, &rl);
         eng.buf_tree_prm[s] = vc.allocShared(dev, 2 * MAX_L * 4, &rl);
         eng.buf_path[s] = vc.allocShared(dev, MAX_L * 4, &rl);
     }
-    @memset(vc.bufBytes(eng.buf_dummy_rej)[0 .. MAX_L * @sizeOf(vc.DmlxRejectRow)], 0);
 
     const nv: usize = @intCast(eng.num_visits);
     eng.buf_tape_conv_in = vc.allocPrivate(dev, nv * MAX_L * (2048 + 2 * H) * 2, &rl);

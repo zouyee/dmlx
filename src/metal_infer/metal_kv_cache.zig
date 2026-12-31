@@ -411,6 +411,24 @@ pub fn removeLayerResidency(rset: ?*anyopaque, kv: *const KvLayer) void {
     if (kv.v_meta) |b| mtl.dmlx_mtl_residency_remove(r, b);
 }
 
+/// Removes a contiguous slice of KV layers from `rset` with a single residency
+/// commit, releases their Metal buffers, and returns total reclaimed bytes.
+pub fn reclaimLayersResidencyAndFree(rset: ?*anyopaque, layers: []KvLayer) usize {
+    var freed: usize = 0;
+    for (layers) |*kv| {
+        freed += kv.allocatedBytes();
+        removeLayerResidency(rset, kv);
+    }
+    if (freed > 0) {
+        if (rset) |r| mtl.dmlx_mtl_residency_commit(r);
+    }
+    for (layers) |*kv| {
+        kv.deinit();
+        kv.* = .{};
+    }
+    return freed;
+}
+
 /// Grow all non-sliding KV layers in `layers` to at least `needed_cap`, batching
 /// Metal residency updates into a single commit before releasing old buffers.
 /// Calls `before_first_grow(ctx)` once lazily if any layer actually grows.
@@ -642,6 +660,22 @@ pub const KvSnapshot = struct {
         return captureImpl(layers, n_kv_heads, head_dim, null, null, valid_len);
     }
 
+    pub fn captureFromStride(
+        comptime T: type,
+        items: []const T,
+        comptime getKv: fn (*const T, usize) *const KvLayer,
+        slot: usize,
+        n_kv_heads: i32,
+        head_dim: i32,
+        valid_len: i32,
+    ) ?*KvSnapshot {
+        const STACK_MAX = 128;
+        if (items.len == 0 or items.len > STACK_MAX) return null;
+        var ptrs: [STACK_MAX]*const KvLayer = undefined;
+        for (items, 0..) |*it, i| ptrs[i] = getKv(it, slot);
+        return captureImpl(ptrs[0..items.len], n_kv_heads, head_dim, null, null, valid_len);
+    }
+
     pub fn captureHetero(
         layers: []const *const KvLayer,
         n_kv_heads: []const i32,
@@ -713,6 +747,22 @@ pub const KvSnapshot = struct {
         head_dim: i32,
     ) bool {
         return self.restoreImpl(layers, n_kv_heads, head_dim, null, null);
+    }
+
+    pub fn restoreFromStride(
+        self: *const KvSnapshot,
+        comptime T: type,
+        items: []T,
+        comptime getKv: fn (*T, usize) *KvLayer,
+        slot: usize,
+        n_kv_heads: i32,
+        head_dim: i32,
+    ) bool {
+        const STACK_MAX = 128;
+        if (items.len == 0 or items.len > STACK_MAX) return false;
+        var ptrs: [STACK_MAX]*KvLayer = undefined;
+        for (items, 0..) |*it, i| ptrs[i] = getKv(it, slot);
+        return self.restoreImpl(ptrs[0..items.len], n_kv_heads, head_dim, null, null);
     }
 
     pub fn restoreHetero(

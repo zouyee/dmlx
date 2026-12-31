@@ -30,7 +30,6 @@ const MUSE_MAX_PREFILL_TOKENS: i32 = 512;
 const MUSE_MAX_ANE_HALF_TOKENS: i32 = 1280;
 const MUSE_MAX_LOGITS_TOKENS: i32 = 16;
 const MUSE_FLASH_NSPLIT: u32 = 8;
-const MUSE_ARGMAX_SHARDS: u32 = 16;
 
 pub const c_api = struct {
     pub const MuseTensorView = vc.TensorView;
@@ -225,10 +224,7 @@ const MuseEngineImpl = struct {
     pso_logit_tail: ?*anyopaque = null,
     pso_copy_tap: ?*anyopaque = null,
     pso_copy_tap_bf16: ?*anyopaque = null,
-    pso_argmax_part: ?*anyopaque = null,
-    pso_argmax_reduce: ?*anyopaque = null,
-    pso_sample_part: ?*anyopaque = null,
-    pso_sample_reduce_batch: ?*anyopaque = null,
+    fallback_sampler: lmhead_mod.FallbackLogitsSampler = .{},
     pso_tree_accept_batch: ?*anyopaque = null,
     pso_kv_compact_bf16: ?*anyopaque = null,
     pso_kv_compact_q8: ?*anyopaque = null,
@@ -304,13 +300,8 @@ const MuseEngineImpl = struct {
     b_mlp_act_f32: ?*anyopaque = null,
     b_mlp_act_bf16: ?*anyopaque = null,
     b_logits: ?*anyopaque = null,
-    b_argmax_val: ?*anyopaque = null,
-    b_argmax_idx: ?*anyopaque = null,
     b_argmax_out: ?*anyopaque = null,
-    b_sample_pv: ?*anyopaque = null,
-    b_sample_pi: ?*anyopaque = null,
     b_sample_key_pos: ?*anyopaque = null,
-    b_dummy_rej: ?*anyopaque = null,
     b_verify_parents: ?*anyopaque = null,
     b_acc_path: ?*anyopaque = null,
     b_acc_meta: ?*anyopaque = null,
@@ -354,6 +345,7 @@ const MuseEngineImpl = struct {
         self.lm_head.deinit();
 
         vc.releasePrefixedFields(self, "b_");
+        self.fallback_sampler.deinit();
         self.kv_psos.deinit();
         vc.releasePrefixedFields(self, "pso_");
 
@@ -540,8 +532,7 @@ fn encodeLinearOff(
         if ((plan.use_prefill_gemm or n_tokens >= 2) and
             eng.prefill_gemm != null and (K & 63) == 0 and lin.group_size == 64)
         {
-            const encodeFn = if (x_is_f16 != 0) &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16 else &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64;
-            _ = encodeFn(eng.prefill_gemm, enc, x_bf16, x_bf16_off, lin.w.buf, lin.w.offset, lin.scales.buf, lin.scales.offset, lin.biases.buf, lin.biases.offset, out, 0, @intCast(n_tokens), @intCast(N), @intCast(K), 1);
+            _ = prefill_gemm_mod.encodeQ4(eng.prefill_gemm, enc, x_bf, lin, vc.bo(out, 0), @intCast(n_tokens), @intCast(N), @intCast(K), .{ .in_f16 = x_is_f16, .out_f32 = 1 });
             ce.reset();
         } else {
             ce.runTg(eng.pso_q4_gemv_bf16, .{ x_bf, lin, out, K, N, lin.group_size, museGroupShift(lin.group_size) }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
@@ -554,7 +545,7 @@ fn encodeLinearOff(
         }
     } else if (lin.weight_kind == MUSE_WEIGHT_BF16) {
         if (plan.is_prefill_batch and eng.prefill_gemm != null) {
-            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_bf16(eng.prefill_gemm, enc, x_bf16, x_bf16_off, lin.w.buf, lin.w.offset, out, 0, @intCast(n_tokens), @intCast(N), @intCast(K), 1);
+            _ = prefill_gemm_mod.encodeBf16(eng.prefill_gemm, enc, x_bf, lin.w, vc.bo(out, 0), @intCast(n_tokens), @intCast(N), @intCast(K), 1);
             ce.reset();
         } else if (n_tokens >= 2 and (K & 31) == 0) {
             ce.runTg(eng.pso_bf16_mma_sg4, .{ x_bf, lin.w, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 128, 1, 1 });
@@ -577,8 +568,7 @@ fn encodeMuseGateProj(
     use_f16_prefill: i32,
 ) void {
     if (use_prefill_attn_mma) {
-        const encFn = if (use_f16_prefill != 0) &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16 else &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64;
-        _ = encFn(eng.prefill_gemm, enc, eng.b_norm_bf16, 0, lb.gate_proj.w.buf, lb.gate_proj.w.offset, lb.gate_proj.scales.buf, lb.gate_proj.scales.offset, lb.gate_proj.biases.buf, lb.gate_proj.biases.offset, eng.b_gate, 0, @intCast(n_tokens), @intCast(lb.gate_proj.n), @intCast(lb.gate_proj.k), 0);
+        _ = prefill_gemm_mod.encodeQ4(eng.prefill_gemm, enc, vc.bo(eng.b_norm_bf16, 0), &lb.gate_proj, vc.bo(eng.b_gate, 0), @intCast(n_tokens), @intCast(lb.gate_proj.n), @intCast(lb.gate_proj.k), .{ .in_f16 = use_f16_prefill });
         ec.reset();
     } else {
         encodeLinear(enc, ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.gate_proj, eng.b_gate, n_tokens, use_f16_prefill);
@@ -1600,7 +1590,7 @@ fn runForwardImpl(
             use_f16_prefill != 0 and eng.prefill_gemm != null and
             lb.mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 and lb.mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 and
             lb.mlp_gate_proj.group_size == 64 and lb.mlp_up_proj.group_size == 64 and (H & 63) == 0 and
-            prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(eng.prefill_gemm, enc.?, eng.b_norm_bf16, 0, lb.mlp_gate_proj.w.buf, lb.mlp_gate_proj.w.offset, lb.mlp_gate_proj.scales.buf, lb.mlp_gate_proj.scales.offset, lb.mlp_gate_proj.biases.buf, lb.mlp_gate_proj.biases.offset, lb.mlp_up_proj.w.buf, lb.mlp_up_proj.w.offset, lb.mlp_up_proj.scales.buf, lb.mlp_up_proj.scales.offset, lb.mlp_up_proj.biases.buf, lb.mlp_up_proj.biases.offset, eng.b_mlp_act_bf16, 0, @intCast(n_tokens), @intCast(I), @intCast(H), 0, 0, 1, 1) == 0)
+            prefill_gemm_mod.encodeGatedFfnQ4(eng.prefill_gemm, enc.?, vc.bo(eng.b_norm_bf16, 0), &lb.mlp_gate_proj, &lb.mlp_up_proj, vc.bo(eng.b_mlp_act_bf16, 0), @intCast(n_tokens), @intCast(I), @intCast(H), .{ .in_f16 = 1, .out_f16 = 1 }) == 0)
         {
             ec.reset();
         } else {
@@ -1723,21 +1713,10 @@ fn runForwardImpl(
 
         if (want_gpu_sample) {
             const lmu: usize = @intCast(lm_rows);
-            const eff_k = lmhead_mod.maxRowTopK(local_rp[0..lmu]);
-            ce_lm.runTgB(eng.pso_sample_part, .{ logits_buf, eng.b_sample_pv, eng.b_sample_pi, [2]u32{ @intCast(V), eff_k } }, .{ 32, @intCast(lm_rows), 1 }, .{ 256, 1, 1 });
-            const meta = [3]u32{ 32, eff_k, 32 };
-            ce_lm.pso(eng.pso_sample_reduce_batch);
-            ce_lm.bind(.{ eng.b_sample_pv, eng.b_sample_pi, vc.rb(&local_rp, lmu * @sizeOf(c_api.DmlxRowSampleParams)) });
-            if (sample_spec.?.reject_rows != null and pair_n_b == 0) {
-                ce_lm.bytes(sample_spec.?.reject_rows.?, lmu * @sizeOf(vc.DmlxRejectRow), 3);
-            } else {
-                ce_lm.buf(eng.b_dummy_rej, 0, 3);
-            }
-            ce_lm.bindFrom(4, .{ eng.b_argmax_out, meta });
-            mtl.dmlx_mtl_enc_dispatch_tg(enc.?, @intCast(lm_rows), 1, 1, 256, 1, 1);
+            const rej = if (pair_n_b == 0) sample_spec.?.reject_rows else null;
+            eng.fallback_sampler.encodeSample(enc.?, &ec, logits_buf, eng.b_argmax_out, local_rp[0..lmu], rej, @intCast(V), true);
         } else if (out_argmax_ids != null) {
-            ce_lm.runTgB(eng.pso_argmax_part, .{ logits_buf, eng.b_argmax_val, eng.b_argmax_idx, @as(u32, @intCast(V)) }, .{ MUSE_ARGMAX_SHARDS, @intCast(lm_rows), 1 }, .{ 256, 1, 1 });
-            ce_lm.runTg(eng.pso_argmax_reduce, .{ eng.b_argmax_val, eng.b_argmax_idx, eng.b_argmax_out }, .{ @intCast(lm_rows), 1, 1 }, .{ 32, 1, 1 });
+            eng.fallback_sampler.encodeArgmax(enc.?, &ec, logits_buf, eng.b_argmax_out, @intCast(lm_rows), @intCast(V), true);
         }
     }
 
@@ -2005,10 +1984,6 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         .{ .field = "pso_logit_tail", .kernel = "muse_logit_tail" },
         .{ .field = "pso_copy_tap", .kernel = "muse_copy_tap" },
         .{ .field = "pso_copy_tap_bf16", .kernel = "muse_copy_tap_bf16" },
-        .{ .field = "pso_argmax_part", .kernel = "dmlx_argmax_part_f32" },
-        .{ .field = "pso_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
-        .{ .field = "pso_sample_part", .kernel = "dmlx_sample_topk_part_f32" },
-        .{ .field = "pso_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
         .{ .field = "pso_tree_accept_batch", .kernel = "dmlx_tree_accept_batch_gpu" },
         .{ .field = "pso_kv_compact_bf16", .kernel = "muse_kv_compact_bf16" },
         .{ .field = "pso_kv_compact_q8", .kernel = "muse_kv_compact_q8_gs32" },
@@ -2194,15 +2169,13 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.b_mlp_act_bf16 = vc.allocPrivate(dev_nn, (T + 64) * I * @sizeOf(u16), &res_list);
     // b_logits allocates lazily via ensureMuseLogits only on raw-logits or non-Q4 fallback (~16.4 MiB saved).
     eng.all_layers_f16_ok = allLayersSupportF16Act(eng);
-    const max_argmax_parts: usize = MUSE_ARGMAX_SHARDS;
-    eng.b_argmax_val = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(f32), &res_list);
-    eng.b_argmax_idx = vc.allocPrivate(dev_nn, TL * max_argmax_parts * @sizeOf(i32), &res_list);
     eng.b_argmax_out = vc.allocShared(dev_nn, TL * @sizeOf(i32), &res_list);
-    eng.b_sample_pv = vc.allocPrivate(dev_nn, TL * 32 * 32 * @sizeOf(f32), &res_list);
-    eng.b_sample_pi = vc.allocPrivate(dev_nn, TL * 32 * 32 * @sizeOf(i32), &res_list);
     eng.b_sample_key_pos = vc.allocShared(dev_nn, TL * @sizeOf(u64), &res_list);
-    eng.b_dummy_rej = vc.allocShared(dev_nn, TL * @sizeOf(vc.DmlxRejectRow), &res_list);
-    if (eng.b_dummy_rej) |b| @memset(vc.bufBytes(b)[0 .. TL * @sizeOf(vc.DmlxRejectRow)], 0);
+    eng.fallback_sampler = lmhead_mod.FallbackLogitsSampler.init(dev_nn, lib, TL, "dmlx_argmax_part_f32", true, true, &res_list, tag) orelse {
+        eng.deinit();
+        std.heap.c_allocator.destroy(eng);
+        return null;
+    };
     eng.b_verify_parents = vc.allocShared(dev_nn, TL * @sizeOf(i32), &res_list);
     eng.b_acc_path = vc.allocShared(dev_nn, 32 * @sizeOf(i32), &res_list);
     eng.b_acc_meta = vc.allocShared(dev_nn, 4 * @sizeOf(u32), &res_list);
@@ -2714,8 +2687,7 @@ pub export fn muse_glimmer_native_prefill_ane(
                     c.applied_softcap = true;
                 }
                 if (c.out_argmax_ids != null) {
-                    ce.runTgB(e.pso_argmax_part, .{ logits_buf, e.b_argmax_val, e.b_argmax_idx, @as(u32, @intCast(VV)) }, .{ MUSE_ARGMAX_SHARDS, 1, 1 }, .{ 256, 1, 1 });
-                    ce.runTg(e.pso_argmax_reduce, .{ e.b_argmax_val, e.b_argmax_idx, e.b_argmax_out }, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+                    e.fallback_sampler.encodeArgmax(enc, &ec, logits_buf, e.b_argmax_out, 1, @intCast(VV), true);
                 }
             }
             return 0;
@@ -2833,12 +2805,12 @@ pub export fn muse_glimmer_native_snapshot_kv(
     const su: usize = @intCast(slot);
     if (eng.layers[0].kv_slot[su].k_data == null) return null;
 
-    const alloc = std.heap.c_allocator;
-    const ptrs = alloc.alloc(*const kv_mod.KvLayer, eng.layers.len) catch return null;
-    defer alloc.free(ptrs);
-    for (eng.layers, 0..) |*lb, li| ptrs[li] = &lb.kv_slot[su];
-
-    const snap = kv_mod.KvSnapshot.capture(ptrs, eng.num_kv_heads, eng.head_dim, valid_len) orelse return null;
+    const getKvConst = struct {
+        fn f(lb: *const MuseLayerBuf, s: usize) *const kv_mod.KvLayer {
+            return &lb.kv_slot[s];
+        }
+    }.f;
+    const snap = kv_mod.KvSnapshot.captureFromStride(MuseLayerBuf, eng.layers, getKvConst, su, eng.num_kv_heads, eng.head_dim, valid_len) orelse return null;
     return @ptrCast(snap);
 }
 
@@ -2860,13 +2832,12 @@ pub export fn muse_glimmer_native_restore_kv(
     const rc = ensureKvCapSlot(eng, slot, 0, snap.valid_len);
     if (rc != 0) return rc;
 
-    const alloc = std.heap.c_allocator;
-    const ptrs = alloc.alloc(*kv_mod.KvLayer, eng.layers.len) catch return -1;
-    defer alloc.free(ptrs);
-    const su: usize = @intCast(slot);
-    for (eng.layers, 0..) |*lb, li| ptrs[li] = &lb.kv_slot[su];
-
-    return if (snap.restore(ptrs, eng.num_kv_heads, eng.head_dim)) 0 else -1;
+    const getKvMut = struct {
+        fn f(lb: *MuseLayerBuf, s: usize) *kv_mod.KvLayer {
+            return &lb.kv_slot[s];
+        }
+    }.f;
+    return if (snap.restoreFromStride(MuseLayerBuf, eng.layers, getKvMut, @intCast(slot), eng.num_kv_heads, eng.head_dim)) 0 else -1;
 }
 
 pub fn muse_glimmer_native_paged_kv_active(eng_opt: ?*c_api.OpaqueHandle) bool {

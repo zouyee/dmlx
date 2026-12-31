@@ -1242,6 +1242,50 @@ pub export fn dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(
     return 0;
 }
 
+pub const Q4Opts = struct {
+    w_k_stride: u32 = 0,
+    y_stride: u32 = 0,
+    w_row_off: u32 = 0,
+    y_col_off: u32 = 0,
+    in_f16: i32 = 0,
+    out_f32: i32 = 0,
+};
+
+pub inline fn encodeQ4(g: ?*c_api.DmlxPrefillGemm, enc: ?*anyopaque, x: vc.BufOff, q4: anytype, y: vc.BufOff, m: u32, n: u32, k: u32, o: Q4Opts) c_int {
+    return dmlx_prefill_gemm_encode_q4_g64_kstrided(g, enc, x.buf, x.off, q4.w.buf, q4.w.offset, q4.scales.buf, q4.scales.offset, q4.biases.buf, q4.biases.offset, y.buf, y.off, m, n, k, o.w_k_stride, if (o.y_stride != 0) o.y_stride else n, o.w_row_off, o.y_col_off, o.in_f16, o.out_f32);
+}
+
+pub const GatedFfnOpts = struct {
+    w_row_off: u32 = 0,
+    act_kind: i32 = 0,
+    in_f16: i32 = 0,
+    out_f16: i32 = 0,
+};
+
+pub inline fn encodeGatedFfnQ4(g: ?*c_api.DmlxPrefillGemm, enc: ?*anyopaque, x: vc.BufOff, gate: anytype, up: anytype, y: vc.BufOff, m: u32, n: u32, k: u32, o: GatedFfnOpts) c_int {
+    return dmlx_prefill_gemm_encode_gated_ffn_q4_g64(g, enc, x.buf, x.off, gate.w.buf, gate.w.offset, gate.scales.buf, gate.scales.offset, gate.biases.buf, gate.biases.offset, up.w.buf, up.w.offset, up.scales.buf, up.scales.offset, up.biases.buf, up.biases.offset, y.buf, y.off, m, n, k, o.w_row_off, o.act_kind, o.in_f16, o.out_f16);
+}
+
+pub inline fn encodeBf16(g: ?*c_api.DmlxPrefillGemm, enc: ?*anyopaque, x: vc.BufOff, w: vc.BufSlice, y: vc.BufOff, m: u32, n: u32, k: u32, out_f32: i32) c_int {
+    return dmlx_prefill_gemm_encode_bf16(g, enc, x.buf, x.off, w.buf, w.offset, y.buf, y.off, m, n, k, out_f32);
+}
+
+pub const GatherWork = struct {
+    exp: vc.BufOff,
+    off: vc.BufOff,
+    cnt: vc.BufOff,
+    pairs: vc.BufOff,
+    ind: vc.BufOff,
+};
+
+pub inline fn encodeGatherQ4(g: ?*c_api.DmlxPrefillGemm, enc: ?*anyopaque, x: vc.BufOff, q4: anytype, w: GatherWork, y: vc.BufOff, n: u32, k: u32, src_shift: u32, pair_u16: i32, out_f32: i32) c_int {
+    return dmlx_prefill_gemm_encode_gather_indirect_q4_g64(g, enc, x.buf, x.off, q4.w.buf, q4.w.offset, q4.scales.buf, q4.scales.offset, q4.biases.buf, q4.biases.offset, w.exp.buf, w.exp.off, w.off.buf, w.off.off, w.cnt.buf, w.cnt.off, w.pairs.buf, w.pairs.off, y.buf, y.off, w.ind.buf, w.ind.off, n, k, src_shift, pair_u16, out_f32);
+}
+
+pub inline fn encodeGatherGatedQ4(g: ?*c_api.DmlxPrefillGemm, enc: ?*anyopaque, x: vc.BufOff, gate: anytype, w: GatherWork, y: vc.BufOff, n: u32, k: u32, act_kind: u32, out_f16: i32, stacked_gu: i32, src_shift: u32, pair_u16: i32) c_int {
+    return dmlx_prefill_gemm_encode_gather_gated_indirect_q4_g64(g, enc, x.buf, x.off, gate.w.buf, gate.w.offset, gate.scales.buf, gate.scales.offset, gate.biases.buf, gate.biases.offset, null, 0, null, 0, null, 0, w.exp.buf, w.exp.off, w.off.buf, w.off.off, w.cnt.buf, w.cnt.off, w.pairs.buf, w.pairs.off, y.buf, y.off, w.ind.buf, w.ind.off, n, k, act_kind, out_f16, stacked_gu, src_shift, pair_u16);
+}
+
 pub const c_api = struct {
     pub const DmlxPrefillGemm = opaque {};
     pub const dmlx_prefill_gemm_create = self_mod.dmlx_prefill_gemm_create;

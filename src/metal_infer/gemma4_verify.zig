@@ -246,10 +246,7 @@ const Gemma4EngineImpl = struct {
     p_tree_accept_batch: ?*anyopaque = null,
     p_softcap: ?*anyopaque = null,
     p_f32_linear: ?*anyopaque = null,
-    p_argmax_part: ?*anyopaque = null,
-    p_argmax_reduce: ?*anyopaque = null,
-    p_sample_part: ?*anyopaque = null,
-    p_sample_reduce_batch: ?*anyopaque = null,
+    fallback_sampler: lmhead_mod.FallbackLogitsSampler = .{},
 
     num_layers: i32 = 0,
     H: i32 = 0,
@@ -311,13 +308,8 @@ const Gemma4EngineImpl = struct {
     b_mlp_up: ?*anyopaque = null,
     b_mlp_act: ?*anyopaque = null,
     b_logits: ?*anyopaque = null,
-    b_argmax_pv: ?*anyopaque = null,
-    b_argmax_pi: ?*anyopaque = null,
     b_argmax_out: ?*anyopaque = null,
-    b_sample_pv: ?*anyopaque = null,
-    b_sample_pi: ?*anyopaque = null,
     b_sample_kpos: ?*anyopaque = null,
-    b_reject_rows: ?*anyopaque = null,
     b_taps_bf16: ?*anyopaque = null,
     b_taps_f32: ?*anyopaque = null,
 
@@ -345,6 +337,7 @@ const Gemma4EngineImpl = struct {
         self.lm_head.deinit();
 
         vc.releasePrefixedFields(self, "b_");
+        self.fallback_sampler.deinit();
 
         self.kv_psos.deinit();
         if (self.lmhead) |h| {
@@ -536,47 +529,17 @@ fn encodeLinear(
     out_is_f32: i32,
 ) c_int {
     if (lin.weight_kind == @intFromEnum(WeightKind.q4) and e.prefill_gemm != null) {
-        const rc = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_kstrided(
-            e.prefill_gemm,
-            enc,
-            x_buf,
-            x_off,
-            lin.w.buf,
-            lin.w.offset,
-            lin.scales.buf,
-            lin.scales.offset,
-            lin.biases.buf,
-            lin.biases.offset,
-            y_buf,
-            y_off,
-            @intCast(M),
-            @intCast(N),
-            @intCast(K),
-            w_k_stride,
-            @intCast(N),
-            w_row_off,
-            0,
-            x_is_f16,
-            out_is_f32,
-        );
+        const rc = prefill_gemm_mod.encodeQ4(e.prefill_gemm, enc, vc.bo(x_buf, x_off), lin, vc.bo(y_buf, y_off), @intCast(M), @intCast(N), @intCast(K), .{
+            .w_k_stride = w_k_stride,
+            .w_row_off = w_row_off,
+            .in_f16 = x_is_f16,
+            .out_f32 = out_is_f32,
+        });
         ec.reset();
         return rc;
     }
     if (lin.weight_kind == @intFromEnum(WeightKind.bf16) and e.prefill_gemm != null and x_is_f16 == 0 and w_k_stride == 0 and w_row_off == 0) {
-        const rc = prefill_gemm_mod.dmlx_prefill_gemm_encode_bf16(
-            e.prefill_gemm,
-            enc,
-            x_buf,
-            x_off,
-            lin.w.buf,
-            lin.w.offset,
-            y_buf,
-            y_off,
-            @intCast(M),
-            @intCast(N),
-            @intCast(K),
-            out_is_f32,
-        );
+        const rc = prefill_gemm_mod.encodeBf16(e.prefill_gemm, enc, vc.bo(x_buf, x_off), lin.w, vc.bo(y_buf, y_off), @intCast(M), @intCast(N), @intCast(K), out_is_f32);
         ec.reset();
         return rc;
     }
@@ -963,18 +926,11 @@ fn encodeLmHeadAndSampleEx(
     if (!want_argmax and !any_sampled) return 0;
 
     if (!any_sampled) {
-        ce.runTgB(e.p_argmax_part, .{ logits_buf, e.b_argmax_pv, e.b_argmax_pi, @as(u32, @intCast(V)) }, .{ 16, @intCast(n_rows), 1 }, .{ 256, 1, 1 });
-        ce.runTg(e.p_argmax_reduce, .{ e.b_argmax_pv, e.b_argmax_pi, e.b_argmax_out }, .{ @intCast(n_rows), 1, 1 }, .{ 32, 1, 1 });
+        e.fallback_sampler.encodeArgmax(enc, ec, logits_buf, e.b_argmax_out, @intCast(n_rows), @intCast(V), true);
         return 0;
     }
 
-    const eff_k = lmhead_mod.maxRowTopK(rp_slice);
-    ce.runTgB(e.p_sample_part, .{ logits_buf, e.b_sample_pv, e.b_sample_pi, [2]u32{ @intCast(V), eff_k } }, .{ 32, @intCast(n_rows), 1 }, .{ 256, 1, 1 });
-    ce.pso(e.p_sample_reduce_batch);
-    ce.bind(.{ e.b_sample_pv, e.b_sample_pi, vc.rb(rp_slice.ptr, nru * @sizeOf(DmlxRowSampleParams)) });
-    if (reject_rows) |rr| ce.bytes(rr, nru * @sizeOf(vc.DmlxRejectRow), 3) else ce.buf(e.b_reject_rows, 0, 3);
-    ce.bindFrom(4, .{ e.b_argmax_out, [3]u32{ 32, eff_k, 32 } });
-    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(n_rows), 1, 1, 256, 1, 1);
+    e.fallback_sampler.encodeSample(enc, ec, logits_buf, e.b_argmax_out, rp_slice, reject_rows, @intCast(V), true);
     return 0;
 }
 
@@ -1317,33 +1273,11 @@ fn encodeTransformerLayers(
         if (!prof.mark(ec, &prof.n1)) return -1;
 
         if (use_fused_geglu and lb.mlp_gate.weight_kind == @intFromEnum(WeightKind.q4) and lb.mlp_up.weight_kind == @intFromEnum(WeightKind.q4)) {
-            if (prefill_gemm_mod.dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
-                e.prefill_gemm,
-                prof.enc.*.?,
-                e.b_norm,
-                0,
-                lb.mlp_gate.w.buf,
-                lb.mlp_gate.w.offset,
-                lb.mlp_gate.scales.buf,
-                lb.mlp_gate.scales.offset,
-                lb.mlp_gate.biases.buf,
-                lb.mlp_gate.biases.offset,
-                lb.mlp_up.w.buf,
-                lb.mlp_up.w.offset,
-                lb.mlp_up.scales.buf,
-                lb.mlp_up.scales.offset,
-                lb.mlp_up.biases.buf,
-                lb.mlp_up.biases.offset,
-                e.b_mlp_act,
-                0,
-                @intCast(n_tokens),
-                @intCast(I),
-                @intCast(H),
-                0,
-                1,
-                use_f16,
-                use_f16,
-            ) != 0) return -1;
+            if (prefill_gemm_mod.encodeGatedFfnQ4(e.prefill_gemm, prof.enc.*.?, vc.bo(e.b_norm, 0), &lb.mlp_gate, &lb.mlp_up, vc.bo(e.b_mlp_act, 0), @intCast(n_tokens), @intCast(I), @intCast(H), .{
+                .act_kind = 1,
+                .in_f16 = use_f16,
+                .out_f16 = use_f16,
+            }) != 0) return -1;
             ec.reset();
             mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
         } else {
@@ -1657,10 +1591,6 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
         .{ .field = "p_tree_accept_batch", .kernel = "dmlx_tree_accept_batch_gpu" },
         .{ .field = "p_softcap", .kernel = "g4_logit_softcap_f32" },
         .{ .field = "p_f32_linear", .kernel = "g4_f32_linear" },
-        .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_f32" },
-        .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
-        .{ .field = "p_sample_part", .kernel = "dmlx_sample_topk_part_f32" },
-        .{ .field = "p_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
     };
     if (!vc.loadPsoTable(dev.?, lib, e, &gemma4_psos, "gemma4_verify")) {
         gemma4_native_destroy(@ptrCast(e));
@@ -1785,17 +1715,16 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     e.b_part_ml = vc.allocPrivate(dev.?, 16 * nhu * 16 * 2 * @sizeOf(f32), &rl);
     e.b_mlp_act = vc.allocPrivate(dev.?, pad_half * iu * @sizeOf(u16), &rl);
     // b_logits allocates lazily via vc.ensureLazyBuf only on non-Q4 or raw-logits calls (~16.8 MiB saved).
-    e.b_argmax_pv = vc.allocPrivate(dev.?, G4_MAX_LOGIT_ROWS * 16 * @sizeOf(f32), &rl);
-    e.b_argmax_pi = vc.allocPrivate(dev.?, G4_MAX_LOGIT_ROWS * 16 * @sizeOf(i32), &rl);
     e.b_argmax_out = vc.allocShared(dev.?, G4_MAX_LOGIT_ROWS * @sizeOf(i32), &rl);
-    e.b_sample_pv = vc.allocPrivate(dev.?, G4_MAX_LOGIT_ROWS * 32 * 32 * @sizeOf(f32), &rl);
-    e.b_sample_pi = vc.allocPrivate(dev.?, G4_MAX_LOGIT_ROWS * 32 * 32 * @sizeOf(i32), &rl);
     e.b_sample_kpos = vc.allocShared(dev.?, G4_MAX_LOGIT_ROWS * @sizeOf(u64), &rl);
-    e.b_reject_rows = vc.allocShared(dev.?, G4_MAX_LOGIT_ROWS * @sizeOf(vc.DmlxRejectRow), &rl);
+    e.fallback_sampler = lmhead_mod.FallbackLogitsSampler.init(dev.?, lib, G4_MAX_LOGIT_ROWS, "dmlx_argmax_part_f32", true, true, &rl, "gemma4_verify") orelse {
+        gemma4_native_destroy(@ptrCast(e));
+        return null;
+    };
 
     if (e.b_dummy == null or e.b_h == null or e.b_norm == null or e.b_q_raw == null or
         e.b_q_f32 == null or e.b_q_bf16 == null or e.b_attn_out == null or
-        e.b_mlp_act == null or e.b_reject_rows == null)
+        e.b_mlp_act == null or e.b_argmax_out == null or e.b_sample_kpos == null)
     {
         gemma4_native_destroy(@ptrCast(e));
         return null;
@@ -1860,30 +1789,17 @@ pub export fn gemma4_native_reclaim_idle(e_opt: ?*Gemma4NativeEngine) callconv(.
     waitPendingCommit(e);
     vc.drainQueue(e.queue);
     var freed: usize = 0;
-    var removed_any = false;
+    const alloc = std.heap.c_allocator;
     for (1..G4_MAX_SLOTS) |s| {
         if (e.kv_slots[s]) |arr| {
-            for (arr) |*kv| {
-                freed += kv.allocatedBytes();
-                kv_cache.removeLayerResidency(e.residency_set, kv);
-            }
-            removed_any = true;
+            freed += kv_cache.reclaimLayersResidencyAndFree(e.residency_set, arr);
+            alloc.free(arr);
+            e.kv_slots[s] = null;
+            e.slot_kv_cap[s] = 0;
+            e.slot_valid_len[s] = 0;
         }
     }
-    if (removed_any) {
-        if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-        const alloc = std.heap.c_allocator;
-        for (1..G4_MAX_SLOTS) |s| {
-            if (e.kv_slots[s]) |arr| {
-                for (arr) |*kv| kv.deinit();
-                alloc.free(arr);
-                e.kv_slots[s] = null;
-                e.slot_kv_cap[s] = 0;
-                e.slot_valid_len[s] = 0;
-            }
-        }
-        if (e.active_slot != 0) e.active_slot = 0;
-    }
+    if (freed > 0 and e.active_slot != 0) e.active_slot = 0;
     return freed;
 }
 
