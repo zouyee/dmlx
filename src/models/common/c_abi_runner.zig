@@ -1771,19 +1771,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const idx1: usize = 1 - idx0;
             if (active_slots[idx0] != 0 or active_slots[idx1] != 1) return error.InvalidSlot;
 
-            // Single-slot PagedKvStore owns slot 0 global layers; fall back to serial
-            // per-slot verify whenever slot 0 is in paged mode or would cross the threshold.
-            const slot0_will_engage_paged = native_spec.slot0WillEngagePagedKv(
-                Ops.has_paged_kv and self.full_attn_kv_bits == 8,
-                true,
-                self.pos,
-                16,
-                @import("../../metal_infer/paged_kv_pool.zig").pagedThresholdTokens(),
-            );
-            if (Ops.pagedKvActive(self.eng) or slot0_will_engage_paged) {
-                if (try native_spec.stepBatchSplitSlot0(2, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
-            }
-
             const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
                 (if (ps[idx0].temperature > 0.0) ps[idx0] else null)
             else

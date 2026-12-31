@@ -1292,8 +1292,11 @@ fn qwen38VerifyTreeImpl(
     const Lbu: usize = @intCast(L_b);
     const Lu: usize = @intCast(L);
 
-    const use_paged_kv = (in_b_opt == null) and eng.paged_kv_engaged and eng.paged_kv != null and
+    const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
         (eng.num_attn > 0 and in.attn_states[0].k_slab_ptr == null);
+    if (in_b_opt) |in_b| {
+        if (eng.num_attn > 0 and in_b.attn_states[0].k_slab_ptr == null) return -1;
+    }
     if (use_paged_kv and !eng.paged_scratch.ensureReady(dev, 24, 4, 256, 80)) return -1;
 
     var matched_a: ?usize = null;
@@ -1590,13 +1593,11 @@ fn qwen38VerifyTreeImpl(
                     if (def_consumed[1]) eng.deferred_gdn[1].valid = false;
                     return -1;
                 }
-                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_attn_core)) return -1;
-            } else {
+            }
+            const dense_start: usize = if (use_paged_kv) 1 else 0;
+            const n_slots: usize = if (in_b_opt != null) 2 else 1;
+            if (dense_start < n_slots) {
                 const ce_a = vc.CmdEncoder.init(enc.?, &ec);
-                const k_slab = eng.attn_k_wrap[attn_idx].wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
-                const v_slab = eng.attn_v_wrap[attn_idx].wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
-
-                const n_slots: usize = if (in_b_opt != null) 2 else 1;
                 const q8_stride: usize = 24 * 8 * 256 * 2;
                 var ks_arr: [2]vc.BufSlice = .{ .{}, .{} };
                 var vs_arr: [2]vc.BufSlice = .{ .{}, .{} };
@@ -1610,12 +1611,18 @@ fn qwen38VerifyTreeImpl(
                 var mask_arr: [2]?*anyopaque = .{ null, null };
                 var as_arr: [2]*const Qwen38AttnStateView = .{ as, as };
 
-                for (0..n_slots) |slot| {
+                for (dense_start..n_slots) |slot| {
                     const L_s = if (slot == 0) L_a else L_b;
                     const row_off: usize = if (slot == 0) 0 else Lau;
                     const as_s = if (slot == 0) as else &in_b_opt.?.attn_states[attn_idx];
-                    const ks = if (slot == 0) k_slab else eng.attn_k_wrap_b[attn_idx].wrapEpoch(dev, as_s.k_slab_ptr, as_s.slab_nbytes, as_s.state_epoch);
-                    const vs = if (slot == 0) v_slab else eng.attn_v_wrap_b[attn_idx].wrapEpoch(dev, as_s.v_slab_ptr, as_s.slab_nbytes, as_s.state_epoch);
+                    const ks = if (slot == 0)
+                        eng.attn_k_wrap[attn_idx].wrapEpoch(dev, as_s.k_slab_ptr, as_s.slab_nbytes, as_s.state_epoch)
+                    else
+                        eng.attn_k_wrap_b[attn_idx].wrapEpoch(dev, as_s.k_slab_ptr, as_s.slab_nbytes, as_s.state_epoch);
+                    const vs = if (slot == 0)
+                        eng.attn_v_wrap[attn_idx].wrapEpoch(dev, as_s.v_slab_ptr, as_s.slab_nbytes, as_s.state_epoch)
+                    else
+                        eng.attn_v_wrap_b[attn_idx].wrapEpoch(dev, as_s.v_slab_ptr, as_s.slab_nbytes, as_s.state_epoch);
                     if (ks.buf == null or vs.buf == null) return -1;
                     var pks = ks;
                     var pvs = vs;
@@ -1657,9 +1664,11 @@ fn qwen38VerifyTreeImpl(
                 }
                 ce_a.barrier();
 
-                const all_single = (n_slots == 1 and n_splits_arr[0] == 1) or
-                    (n_slots == 2 and n_splits_arr[0] == 1 and n_splits_arr[1] == 1);
-                for (0..n_slots) |slot| {
+                var all_single = true;
+                for (dense_start..n_slots) |slot| {
+                    if (n_splits_arr[slot] != 1) all_single = false;
+                }
+                for (dense_start..n_slots) |slot| {
                     const L_s = Ls_arr[slot];
                     const row_off = row_off_arr[slot];
                     const as_s = as_arr[slot];
@@ -1706,8 +1715,8 @@ fn qwen38VerifyTreeImpl(
                     }
                 }
                 ce_a.barrier();
-                if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_attn_core)) return -1;
             }
+            if (!profFlush(do_prof, queue, &cb, &enc, &ec, &p_attn_core)) return -1;
 
             encodeQmm(enc.?, &ec, eng, eng.buf_attn_gated, 0, &lb.attn_o, eng.buf_branch, 0, L, false);
             mtl.dmlx_mtl_enc_barrier(enc.?);
@@ -1901,8 +1910,9 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
 
     const path_bufs = [2]?*anyopaque{ eng.buf_path, eng.buf_path_b };
     const path_lens = [2]i32{ slots[0].path_len, slots[1].path_len };
-    const slot0_paged = (path_lens[0] > 0) and (path_lens[1] == 0) and eng.paged_kv_engaged and
+    const slot0_paged = (path_lens[0] > 0) and eng.paged_kv_engaged and
         eng.paged_kv != null and (eng.num_attn > 0 and slots[0].attn_states.?[0].k_slab_ptr == null);
+    if (path_lens[1] > 0 and eng.num_attn > 0 and slots[1].attn_states.?[0].k_slab_ptr == null) return -1;
     var paged_n_seal: u32 = 0;
     var paged_tail_len: u32 = 0;
     var paged_seal_start: u32 = 0;
@@ -1977,18 +1987,17 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
         for (0..attn_cnt) |a| {
             pkv.encodeCommitTreeTail(enc, &ec, &eng.paged_psos, stage, a, path_bufs[0], paged_tail_len, acc_u, paged_seal_start, 0, need_compact[0], false);
         }
-    } else {
-        for (0..2) |s| {
-            if (path_lens[s] <= 0 or !need_compact[s]) continue;
-            const attn_states = slots[s].attn_states.?;
-            for (0..attn_cnt) |a| {
-                const as = &attn_states[a];
-                const k_wrap = if (s == 0) &eng.attn_k_wrap[a] else &eng.attn_k_wrap_b[a];
-                const v_wrap = if (s == 0) &eng.attn_v_wrap[a] else &eng.attn_v_wrap_b[a];
-                const k_slab = k_wrap.wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
-                const v_slab = v_wrap.wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
-                vc.CmdEncoder.init(enc, &ec).runThreads(eng.p_attn_kv_compact, .{ k_slab, v_slab, path_bufs[s], [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_lens[s]) } }, .{ 256, 4, 1 }, .{ 64, 1, 1 });
-            }
+    }
+    for (0..2) |s| {
+        if ((s == 0 and slot0_paged) or path_lens[s] <= 0 or !need_compact[s]) continue;
+        const attn_states = slots[s].attn_states.?;
+        for (0..attn_cnt) |a| {
+            const as = &attn_states[a];
+            const k_wrap = if (s == 0) &eng.attn_k_wrap[a] else &eng.attn_k_wrap_b[a];
+            const v_wrap = if (s == 0) &eng.attn_v_wrap[a] else &eng.attn_v_wrap_b[a];
+            const k_slab = k_wrap.wrapEpoch(dev, as.k_slab_ptr, as.slab_nbytes, as.state_epoch);
+            const v_slab = v_wrap.wrapEpoch(dev, as.v_slab_ptr, as.slab_nbytes, as.state_epoch);
+            vc.CmdEncoder.init(enc, &ec).runThreads(eng.p_attn_kv_compact, .{ k_slab, v_slab, path_bufs[s], [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_lens[s]) } }, .{ 256, 4, 1 }, .{ 64, 1, 1 });
         }
     }
 

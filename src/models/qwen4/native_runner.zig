@@ -1700,18 +1700,6 @@ pub const Qwen4NativeRunner = struct {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
     }
 
-    pub fn stepSlot0ForBatch(
-        self: *Qwen4NativeRunner,
-        anchor: u32,
-        sample_params: ?generation.NativeSampleParams,
-        out_tokens: []u32,
-    ) !usize {
-        return if (sample_params) |p|
-            self.stepSpeculativeSampled(anchor, p, out_tokens)
-        else
-            self.stepSpeculative(anchor, out_tokens);
-    }
-
     pub fn stepBatchSpeculativeImpl(
         self: *Qwen4NativeRunner,
         active_slots: []const usize,
@@ -1733,21 +1721,29 @@ pub const Qwen4NativeRunner = struct {
             out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
             return;
         }
-        // When slot 0 is running on (or about to cross into) single-copy PagedKvStore,
-        // step it on its dedicated paged path and batch the remaining non-paged slots cleanly.
-        const slot0_will_engage_paged = native_spec.slot0WillEngagePagedKv(
-            qwen4_nv.qwen4_native_paged_kv_enabled(self.eng),
-            self.states.full.len > 0,
-            if (self.states.full.len > 0) self.states.full[0].offset else 0,
-            8,
-            paged_kv_mod.pagedThresholdTokens(),
-        );
-        if (B > 1 and (qwen4_nv.qwen4_native_paged_kv_active(self.eng) or slot0_will_engage_paged)) {
-            if (try native_spec.stepBatchSplitSlot0(16, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
+        // Place slot 0 at batch index 0 whenever present so mixed PagedKvStore(slot 0) +
+        // dense(slots 1..N) shares one QKV/O/MoE/LM weight pass with slot 0 at row offset 0.
+        var orig_idx: [16]usize = undefined;
+        var ord_slots: [16]usize = undefined;
+        var ord_anchors: [16]u32 = undefined;
+        var ord_params_buf: [16]generation.NativeSampleParams = undefined;
+        for (0..B) |i| orig_idx[i] = i;
+        for (1..B) |i| {
+            if (active_slots[i] == 0) {
+                orig_idx[0] = i;
+                orig_idx[i] = 0;
+                break;
+            }
         }
+        for (0..B) |i| {
+            ord_slots[i] = active_slots[orig_idx[i]];
+            ord_anchors[i] = anchors[orig_idx[i]];
+            if (sample_params) |ps| ord_params_buf[i] = ps[orig_idx[i]];
+        }
+        const eff_sample_params: ?[]const generation.NativeSampleParams = if (sample_params != null) ord_params_buf[0..B] else null;
 
         var slot_seeds: [16]u64 = undefined;
-        native_spec.initBatchSeeds(sample_params, slot_seeds[0..B]);
+        native_spec.initBatchSeeds(eff_sample_params, slot_seeds[0..B]);
 
         const cal_rec = if (self.spec.calibrationPtr()) |cal|
             cal.recommendBatchDraftBudget(B, 1, 7, 64)
@@ -1778,14 +1774,14 @@ pub const Qwen4NativeRunner = struct {
         var n_df2: usize = 0;
 
         for (0..B) |i| {
-            const sp = try self.slotSpec(active_slots[i]);
+            const sp = try self.slotSpec(ord_slots[i]);
             const nb = sp.queryBypass(&draft_toks[i], &draft_pars[i]);
             if (nb > 0) {
                 draft_lens[i] = @min(nb, round_nodes);
                 used_bypass[i] = true;
             } else {
-                need_df2_slots[n_df2] = active_slots[i];
-                need_df2_anchors[n_df2] = anchors[i];
+                need_df2_slots[n_df2] = ord_slots[i];
+                need_df2_anchors[n_df2] = ord_anchors[i];
                 need_df2_idx[n_df2] = i;
                 n_df2 += 1;
             }
@@ -1798,9 +1794,9 @@ pub const Qwen4NativeRunner = struct {
                     const bi = need_df2_idx[k];
                     const slot = need_df2_slots[k];
                     const st = try self.slotStates(slot);
-                    const t_k: f32 = if (sample_params) |ps| ps[bi].temperature else 0.0;
-                    const tp_k: f32 = if (sample_params) |ps| (if (ps[bi].top_p > 0.0 and ps[bi].top_p <= 1.0) ps[bi].top_p else 1.0) else 1.0;
-                    const tk_k: u32 = if (sample_params) |ps| (if (ps[bi].top_k > 0 and ps[bi].top_k <= 64) @intCast(ps[bi].top_k) else 64) else 0;
+                    const t_k: f32 = if (eff_sample_params) |ps| ps[bi].temperature else 0.0;
+                    const tp_k: f32 = if (eff_sample_params) |ps| (if (ps[bi].top_p > 0.0 and ps[bi].top_p <= 1.0) ps[bi].top_p else 1.0) else 1.0;
+                    const tk_k: u32 = if (eff_sample_params) |ps| (if (ps[bi].top_k > 0 and ps[bi].top_k <= 64) @intCast(ps[bi].top_k) else 64) else 0;
                     var ds2_toks: [7]u32 = undefined;
                     var dummy_rej = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
                     const vs_b = spec_common.selectVocabSplit(need_df2_anchors[k], &.{});
@@ -1820,7 +1816,7 @@ pub const Qwen4NativeRunner = struct {
             // symmetric draftBatch (3+3 = 6 lm_head rows) and starves T>0 slots in mixed batches.
             // Keep pair-joint opt-in via DMLX_SPEC_PAIR_JOINT=1 while using NativeCalibration for sizing.
             const b2_budget: usize = self.flags.b2_budget_override orelse @max(@as(usize, 2), @min(cal_rec.total_draft_budget, 10));
-            const pair_cfg = if (B == 2 and n_df2 == 2) native_spec.extractPairTempsTopP(sample_params, need_df2_idx[0], need_df2_idx[1]) else native_spec.PairSampleConfig{ .temps = .{ 0.0, 0.0 }, .top_ps = .{ 1.0, 1.0 } };
+            const pair_cfg = if (B == 2 and n_df2 == 2) native_spec.extractPairTempsTopP(eff_sample_params, need_df2_idx[0], need_df2_idx[1]) else native_spec.PairSampleConfig{ .temps = .{ 0.0, 0.0 }, .top_ps = .{ 1.0, 1.0 } };
             try df2.draftForBatch(
                 B,
                 need_df2_slots[0..n_df2],
@@ -1860,13 +1856,13 @@ pub const Qwen4NativeRunner = struct {
 
         var total_S: usize = 0;
         for (0..B) |i| {
-            const slot = active_slots[i];
+            const slot = ord_slots[i];
             const st = try self.slotStates(slot);
             // Reserve at least 1 anchor row for each remaining slot so total_S stays <= Q4_MAX_L (64).
             const max_slot_l = @min(@as(usize, 8), (64 - total_S) -| (B - 1 - i));
             const start_pos: i32 = if (n_full > 0) st.full[0].offset else 0;
             const L = native_spec.buildVerifyTree(
-                anchors[i],
+                ord_anchors[i],
                 draft_toks[i][0..draft_lens[i]],
                 draft_pars[i][0..draft_lens[i]],
                 true,
@@ -1929,7 +1925,7 @@ pub const Qwen4NativeRunner = struct {
         }
 
         var pred_ids: [64]i32 = undefined;
-        if (sample_params) |ps| {
+        if (eff_sample_params) |ps| {
             var l_per_slot: [16]i32 = undefined;
             var temps: [16]f32 = undefined;
             var top_ps: [16]f32 = undefined;
@@ -1979,12 +1975,13 @@ pub const Qwen4NativeRunner = struct {
         for (0..B) |i| {
             const L = L_arr[i];
             const ro = row_off[i];
+            const oi = orig_idx[i];
             const al = native_spec.NativeSpecPlanner.walkGreedyTree(
                 verify_ids[i][0..L],
                 row_parent[i][0..L],
                 pred_ids[ro .. ro + L],
                 &local_paths[i],
-                &out_tokens[i],
+                &out_tokens[oi],
             );
             for (0..al) |k| {
                 const c: usize = @intCast(local_paths[i][k]);
@@ -1992,8 +1989,8 @@ pub const Qwen4NativeRunner = struct {
                 acc_in_toks[i][k] = verify_ids[i][c];
             }
             acc_lens[i] = al;
-            out_counts[i] = al;
-            const st = try self.slotStates(active_slots[i]);
+            out_counts[oi] = al;
+            const st = try self.slotStates(ord_slots[i]);
             commit_slots[i] = .{
                 .accepted_path = &local_paths[i],
                 .acc_len = @intCast(al),
@@ -2007,7 +2004,7 @@ pub const Qwen4NativeRunner = struct {
 
         if (self.df2) |df2| {
             if (vout.tap_bf16) |tap_ptr| {
-                try df2.observeTapBatch(tap_ptr, @intCast(total_S), active_slots, global_paths[0..B], acc_lens[0..B]);
+                try df2.observeTapBatch(tap_ptr, @intCast(total_S), ord_slots[0..B], global_paths[0..B], acc_lens[0..B]);
             }
         }
 
@@ -2016,7 +2013,8 @@ pub const Qwen4NativeRunner = struct {
         }
 
         for (0..B) |i| {
-            const slot = active_slots[i];
+            const slot = ord_slots[i];
+            const oi = orig_idx[i];
             const st = try self.slotStates(slot);
             const al = acc_lens[i];
             st.ple.history.advance(acc_in_toks[i][0..al]);
@@ -2054,7 +2052,7 @@ pub const Qwen4NativeRunner = struct {
             }
             const sp = try self.slotSpec(slot);
             sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], L_arr[i] -| 1, al -| 1, vout.gpu_ms);
-            sp.recordTokens(out_tokens[i][0..al]);
+            sp.recordTokens(out_tokens[oi][0..al]);
         }
     }
 

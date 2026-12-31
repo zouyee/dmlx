@@ -2606,7 +2606,7 @@ fn wrapQ4SlotStates(
                 if (out.gdn_conv[b][i].buf == null or out.gdn_ssm[b][i].buf == null) return false;
             }
         }
-        if (use_paged_kv) continue;
+        if (use_paged_kv and b == 0) continue;
         for (0..nf) |i| {
             const fs = &inp.full_states[i];
             out.full_k[b][i] = e.cache_full_k_slot[b][i].wrapEpoch(dev, fs.k_slab_ptr, fs.slab_nbytes, fs.state_epoch);
@@ -2659,13 +2659,13 @@ fn submitQ4PleJobs(
 }
 
 inline fn usePagedKvForSlot(
-    single_mode: bool,
+    is_slot0: bool,
     engaged: bool,
     pkv_present: bool,
     nf: usize,
     k_slab_ptr: ?*const anyopaque,
 ) bool {
-    return single_mode and engaged and pkv_present and nf > 0 and k_slab_ptr == null;
+    return is_slot0 and engaged and pkv_present and nf > 0 and k_slab_ptr == null;
 }
 
 fn verifyTreeBatchImpl(
@@ -2732,7 +2732,12 @@ fn verifyTreeBatchImpl(
         is_chain[b] = chain;
     }
 
-    const use_paged_kv = usePagedKvForSlot(single_mode, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
+    const use_paged_kv = usePagedKvForSlot(true, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
+    if (nf > 0) {
+        for (1..bs) |b| {
+            if (inputs[b].full_states[0].k_slab_ptr == null) return -1;
+        }
+    }
     defer if (use_paged_kv) {
         e.paged_kv.?.finishAsyncPrefetch() catch |err| {
             std.log.warn("[qwen4_native] Mode B async prefetch drain failed: {}", .{err});
@@ -2806,7 +2811,7 @@ fn verifyTreeBatchImpl(
     if (use_paged_kv and e.pending_paged_seal_count > 0) {
         waitPendingCommit(e);
     }
-    if (single_mode) {
+    if (single_mode or use_paged_kv) {
         var need_cols: u32 = 0;
         for (0..nf) |i| {
             const nc_i = inputs[0].full_states[i].qsa_n_complete;
@@ -2979,29 +2984,32 @@ fn verifyTreeBatchImpl(
                 const pkv = e.paged_kv.?;
                 const ly = &pkv.layers[fi];
                 const fs = &inputs[0].full_states[fi];
+                const s0_rows: u32 = S_slot[0];
                 const old_kv: u32 = @intCast(fs.old_kv_len);
                 const prefix_tail: u32 = old_kv & 15;
                 const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 2 * 256 * @sizeOf(u16);
-                vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_rope_cs, e.b_full_q, vc.bo(ly.b_tail_k, rot_byte_off), vc.bo(ly.b_tail_v, rot_byte_off), e.full_raw_k[fi], ly.b_tail_k, ly.b_tail_v, [5]u32{ S, prefix_tail, apc, rko, 1 } }, .{ 18, S, 1 }, .{ 256, 1, 1 });
+                vc.CmdEncoder.init(enc.?, &ec).runTgB(e.p_full_qkv_rope_tail_hq8, .{ e.b_full_all, lb.full_q_norm, lb.full_k_norm, e.b_rope_cs, e.b_full_q, vc.bo(ly.b_tail_k, rot_byte_off), vc.bo(ly.b_tail_v, rot_byte_off), e.full_raw_k[fi], ly.b_tail_k, ly.b_tail_v, [5]u32{ s0_rows, prefix_tail, apc, rko, 1 } }, .{ 18, s0_rows, 1 }, .{ 256, 1, 1 });
 
                 const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
                 if (fs.qsa_n_complete > fs.qsa_block_topk and fs.qsa_n_complete <= qsa_cap_i and fs.qsa_block_topk > 0 and fs.qsa_block_topk <= 512) {
-                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs, .{}, .{}, .{}, .{}, true, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, true, S, &used_qsa_btopk, &ple_pending) != 0) return -1;
+                    if (encodeQ4QsaSelectAndSdpa(e, &cb, &enc, &ec, lb, fi, fs, .{}, .{}, .{}, .{}, true, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, true, s0_rows, &used_qsa_btopk, &ple_pending) != 0) return -1;
                 } else {
                     if (pkv.mode == .tiered_nvme) pkv.finishAsyncPrefetch() catch return -1;
                     const n_phys_blocks: u32 = old_kv >> 4;
-                    encodeQ4PagedHq8Sdpa(e, enc.?, &ec, ly, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, null, S, n_phys_blocks, 0, false, true, prefix_tail, apc);
+                    encodeQ4PagedHq8Sdpa(e, enc.?, &ec, ly, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, null, s0_rows, n_phys_blocks, 0, false, true, prefix_tail, apc);
                 }
-            } else {
+            }
+            const dense_start: usize = if (use_paged_kv) 1 else 0;
+            if (dense_start < bs) {
                 const fs0 = &inputs[0].full_states[fi];
                 const qsa_cap_i: i32 = @intCast(e.qsa_block_cap);
-                const qsa_active = single_mode and S <= Q4_MAX_L and
+                const qsa_active = !use_paged_kv and single_mode and S <= Q4_MAX_L and
                     fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
                     fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512;
 
                 {
                     const ce_f = vc.CmdEncoder.init(enc.?, &ec);
-                    for (0..bs) |b| {
+                    for (dense_start..bs) |b| {
                         const off: usize = row_off[b];
                         const sb = S_slot[b];
                         const fs = &inputs[b].full_states[fi];
@@ -3013,7 +3021,7 @@ fn verifyTreeBatchImpl(
                     } else {
                         ce_f.barrier();
                         var any_short = false;
-                        for (0..bs) |b| {
+                        for (dense_start..bs) |b| {
                             const off: usize = row_off[b];
                             const sb = S_slot[b];
                             const fs = &inputs[b].full_states[fi];
@@ -3126,7 +3134,7 @@ fn verifyTreeBatchImpl(
     out.final_normed_bf16 = mtl.dmlx_mtl_buf_contents(e.b_mixed);
     for (0..nf) |i| {
         out.full_raw_k[i] = mtl.dmlx_mtl_buf_contents(e.full_raw_k[i]);
-        if (single_mode) {
+        if (single_mode or use_paged_kv) {
             out.qsa_btopk[i] = used_qsa_btopk[i];
             out.qsa_top_b[i] = if (used_qsa_btopk[i] > 0 and i >= 5 and i < 10 and e.b_qsa_top_b_save[i - 5] != null)
                 vc.bufConstPtr(i32, e.b_qsa_top_b_save[i - 5])
@@ -3469,13 +3477,19 @@ fn commitTreeBatchImpl(
     const dev = e.dev.?;
     const ng: usize = @intCast(e.num_gdn);
     const nf: usize = @intCast(e.num_full);
+    _ = use_single_cache;
     const paged_commit = do_slot[0] and usePagedKvForSlot(
-        use_single_cache,
+        true,
         e.paged_kv_engaged,
         e.paged_kv != null,
         nf,
         if (nf > 0 and slots[0].full_states != null) slots[0].full_states.?[0].k_slab_ptr else @as(?*const anyopaque, @ptrFromInt(1)),
     );
+    if (nf > 0) {
+        for (1..bs) |b| {
+            if (do_slot[b] and (slots[b].full_states == null or slots[b].full_states.?[0].k_slab_ptr == null)) return -1;
+        }
+    }
 
     for (0..bs) |b| {
         if (!do_slot[b]) continue;
@@ -3767,7 +3781,12 @@ fn prefillBatchImpl(
     const ng: usize = @intCast(e.num_gdn);
     const nf: usize = @intCast(e.num_full);
 
-    const use_paged_kv = usePagedKvForSlot(single_mode, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
+    const use_paged_kv = usePagedKvForSlot(true, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
+    if (nf > 0) {
+        for (1..bs) |b| {
+            if (inputs[b].full_states[0].k_slab_ptr == null) return -1;
+        }
+    }
     defer if (use_paged_kv) {
         e.paged_kv.?.finishAsyncPrefetch() catch |err| {
             std.log.warn("[qwen4_native] Mode B async prefetch drain failed: {}", .{err});

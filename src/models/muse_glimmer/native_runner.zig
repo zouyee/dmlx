@@ -793,6 +793,124 @@ test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, deco
     try std.testing.expectEqualSlices(i32, &pred_ref, &pred_pg);
     try std.testing.expectEqual(acc_len_ref, acc_len_pg);
 
+    // Verify mixed PagedKvStore(slot 0) + Dense(slot 1) pair verify matches BF16 ref
+    // across a 16-token block seal boundary (slot 0: 50 -> 50+acc0, slot 1: 18 -> 18+acc1).
+    var slot1_prompt: [18]u32 = undefined;
+    for (0..slot1_prompt.len) |i| slot1_prompt[i] = @intCast((i * 5 + 11) % V);
+    const s1_ref_t0 = try r_ref.prefillSlot(1, &slot1_prompt);
+    const s1_pg_t0 = try r_paged.prefillSlot(1, &slot1_prompt);
+    try std.testing.expectEqual(s1_ref_t0, s1_pg_t0);
+    const pos0_before = 50 + acc_len_ref;
+    const ids_a_pair = [_]u32{ @intCast(pred_ref[@intCast(acc_len_ref - 1)]), 2, 5, 8 };
+    const pars_a_pair = [_]i32{ -1, 0, 1, 2 };
+    const ids_b_pair = [_]u32{ s1_ref_t0, (s1_ref_t0 + 3) % vu32, (s1_ref_t0 + 6) % vu32, (s1_ref_t0 + 9) % vu32 };
+    const pars_b_pair = [_]i32{ -1, 0, 1, 2 };
+    var p0_ref: [4]i32 = undefined;
+    var p1_ref: [4]i32 = undefined;
+    var p0_pg: [4]i32 = undefined;
+    var p1_pg: [4]i32 = undefined;
+    var ga0_ref: i32 = 0;
+    var ga1_ref: i32 = 0;
+    var ga0_pg: i32 = 0;
+    var ga1_pg: i32 = 0;
+    var gp0_ref: [4]i32 = undefined;
+    var gp1_ref: [4]i32 = undefined;
+    var gp0_pg: [4]i32 = undefined;
+    var gp1_pg: [4]i32 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
+        r_ref.eng,
+        &ids_a_pair,
+        &pars_a_pair,
+        4,
+        pos0_before,
+        &ids_b_pair,
+        &pars_b_pair,
+        4,
+        18,
+        null,
+        &p0_ref,
+        &p1_ref,
+        4,
+        4,
+        &ga0_ref,
+        &gp0_ref,
+        &ga1_ref,
+        &gp1_ref,
+    ));
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
+        r_paged.eng,
+        &ids_a_pair,
+        &pars_a_pair,
+        4,
+        pos0_before,
+        &ids_b_pair,
+        &pars_b_pair,
+        4,
+        18,
+        null,
+        &p0_pg,
+        &p1_pg,
+        4,
+        4,
+        &ga0_pg,
+        &gp0_pg,
+        &ga1_pg,
+        &gp1_pg,
+    ));
+    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
+    try std.testing.expectEqualSlices(i32, &p0_ref, &p0_pg);
+    try std.testing.expectEqualSlices(i32, &p1_ref, &p1_pg);
+    try std.testing.expectEqual(ga0_ref, ga0_pg);
+    try std.testing.expectEqual(ga1_ref, ga1_pg);
+
+    // Follow-up pair step confirms both slot 0 paged KV and slot 1 dense KV committed cleanly.
+    const ids_a2 = [_]u32{ @intCast(p0_ref[@intCast(ga0_ref - 1)]), 1, 2 };
+    const pars_a2 = [_]i32{ -1, 0, 1 };
+    const ids_b2 = [_]u32{ @intCast(p1_ref[@intCast(ga1_ref - 1)]), 3, 4 };
+    const pars_b2 = [_]i32{ -1, 0, 1 };
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
+        r_ref.eng,
+        &ids_a2,
+        &pars_a2,
+        3,
+        pos0_before + ga0_ref,
+        &ids_b2,
+        &pars_b2,
+        3,
+        18 + ga1_ref,
+        null,
+        &p0_ref,
+        &p1_ref,
+        3,
+        3,
+        &ga0_ref,
+        &gp0_ref,
+        &ga1_ref,
+        &gp1_ref,
+    ));
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
+        r_paged.eng,
+        &ids_a2,
+        &pars_a2,
+        3,
+        pos0_before + ga0_pg,
+        &ids_b2,
+        &pars_b2,
+        3,
+        18 + ga1_pg,
+        null,
+        &p0_pg,
+        &p1_pg,
+        3,
+        3,
+        &ga0_pg,
+        &gp0_pg,
+        &ga1_pg,
+        &gp1_pg,
+    ));
+    try std.testing.expectEqualSlices(i32, p0_ref[0..3], p0_pg[0..3]);
+    try std.testing.expectEqualSlices(i32, p1_ref[0..3], p1_pg[0..3]);
+
     // Verify L2 APFS/F_NOCACHE paged prefix save + restore round-trip matches live state.
     const dir_l2 = "/tmp/dmlx_test_muse_paged_l2";
     var l2 = try nvme_mod.L2PrefixStore.init(alloc, dir_l2);

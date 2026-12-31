@@ -677,8 +677,8 @@ fn ensureMusePagedStore(eng: *MuseEngineImpl) bool {
     return true;
 }
 
-fn maybeEngageMusePagedKv(eng: *MuseEngineImpl, slot: i32, pair_n_b: i32, start_pos: i32, n_tokens: i32) bool {
-    if (slot != 0 or pair_n_b > 0 or !eng.paged_kv_enabled) return false;
+fn maybeEngageMusePagedKv(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tokens: i32) bool {
+    if (slot != 0 or !eng.paged_kv_enabled) return false;
     if (eng.paged_kv_engaged) return true;
     const total_u: u32 = @intCast(@max(start_pos + n_tokens, 0));
     if (total_u <= paged_kv_mod.pagedThresholdTokens()) return false;
@@ -1286,12 +1286,22 @@ fn runForwardImpl(
     if (pair_n_b > 0) {
         const n_a = n_tokens - pair_n_b;
         if (n_a <= 0) return -1;
+        use_paged_kv = maybeEngageMusePagedKv(eng, 0, start_pos, n_a);
+        if (use_paged_kv) {
+            const pkv = eng.paged_kv.?;
+            const dev = eng.dev orelse return -1;
+            if (start_pos == 0) {
+                drainPendingCommit(eng);
+                pkv.reset();
+            }
+            if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(n_a)) + 16)) return -2;
+        }
         const rc0 = ensureKvCapSlot(eng, 0, start_pos, n_a);
         if (rc0 != 0) return rc0;
         const rc1 = ensureKvCapSlot(eng, 1, pair_pos_b, pair_n_b);
         if (rc1 != 0) return rc1;
     } else {
-        use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, 0, start_pos, n_tokens);
+        use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, start_pos, n_tokens);
         if (use_paged_kv) {
             const pkv = eng.paged_kv.?;
             const dev = eng.dev orelse return -1;
@@ -1481,11 +1491,26 @@ fn runForwardImpl(
         mtl.dmlx_mtl_enc_barrier(enc.?);
         if (pair_n_b > 0) {
             const n_a = n_tokens - pair_n_b;
-            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 0, 0, 0, n_a, start_pos, false, tree_a);
-            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, n_a, pair_n_b, pair_pos_b, false, tree_b);
-            mtl.dmlx_mtl_enc_barrier(enc.?);
-            if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, use_f16_prefill, tree_a) != 0) return -1;
-            if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
+            if (use_paged_layer) {
+                const gi: usize = @intCast(lb.global_idx);
+                if (prefetch_global_idx == gi) {
+                    eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
+                        std.log.warn("[muse_verify] Mode B finishAsyncPrefetch layer={d} failed: {}", .{ gi, err });
+                    };
+                    prefetch_global_idx = null;
+                }
+                if (encodeMuseGlobalPagedAttn(&enc, &cb, queue, &ec, eng, lb, n_a, start_pos, 0, false, use_f16_prefill, false, tree_a) != 0) return -1;
+                next_global_idx = gi + 1;
+                encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, n_a, pair_n_b, pair_pos_b, false, tree_b);
+                mtl.dmlx_mtl_enc_barrier(enc.?);
+                if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
+            } else {
+                encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 0, 0, 0, n_a, start_pos, false, tree_a);
+                encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, n_a, pair_n_b, pair_pos_b, false, tree_b);
+                mtl.dmlx_mtl_enc_barrier(enc.?);
+                if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, use_f16_prefill, tree_a) != 0) return -1;
+                if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
+            }
         } else if (use_paged_layer) {
             const gi: usize = @intCast(lb.global_idx);
             if (prefetch_global_idx == gi) {
@@ -2400,7 +2425,7 @@ pub export fn muse_glimmer_native_prefill_ane(
     const last_half_rows = if (nb > 0) nb else na;
 
     const dev = eng.dev orelse return -1;
-    const use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, 0, start_pos, n_tokens);
+    const use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, start_pos, n_tokens);
     var paged_old_sealed: u32 = 0;
     var paged_new_blks: u32 = 0;
     if (use_paged_kv) {

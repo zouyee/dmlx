@@ -1582,15 +1582,6 @@ pub const Qwen38NativeRunner = struct {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
     }
 
-    pub fn stepSlot0ForBatch(
-        self: *Qwen38NativeRunner,
-        anchor: u32,
-        sample_params: ?generation.NativeSampleParams,
-        out_tokens: []u32,
-    ) !usize {
-        return self.stepSpeculativeSlot(0, anchor, sample_params, out_tokens);
-    }
-
     pub fn stepBatchSpeculativeImpl(
         self: *Qwen38NativeRunner,
         active_slots: []const usize,
@@ -1610,18 +1601,8 @@ pub const Qwen38NativeRunner = struct {
             out_counts[0] = try self.stepSpeculativeSlot(active_slots[0], anchors[0], p0, &out_tokens[0]);
             return;
         }
-        const slot0_will_engage_paged = native_spec.slot0WillEngagePagedKv(
-            q38_nv.qwen38_native_paged_kv_enabled(self.eng),
-            true,
-            self.attn_states[0].offset,
-            8,
-            paged_kv_mod.pagedThresholdTokens(),
-        );
-        if (q38_nv.qwen38_native_paged_kv_active(self.eng) or slot0_will_engage_paged) {
-            if (try native_spec.stepBatchSplitSlot0(2, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
-        }
-
-        // B == 2: weight-shared dynamic-budget pair verify (L_a + L_b <= 8 -> single sg8 pass)
+        // B == 2: weight-shared dynamic-budget pair verify (L_a + L_b <= 8 -> single sg8 pass;
+        // supports mixed slot 0 PagedKvStore + slot 1 dense KV without splitting weight reads).
         const idx0: usize = if (active_slots[0] == 0) 0 else 1;
         const idx1: usize = 1 - idx0;
         const anc_a = anchors[idx0];
@@ -1704,17 +1685,6 @@ pub const Qwen38NativeRunner = struct {
         const L_b = native_spec.buildVerifyTree(anc_b, dt_b[0..len_b], dp_b[0..len_b], true, 8 - L_a, &ids_b, &pars_b, &pos_b, es.attn_states[0].offset);
 
         try self.ensureAttnCapsSynced(&self.attn_states, @intCast(L_a));
-        if (q38_nv.qwen38_native_paged_kv_active(self.eng)) {
-            // Defensive guard: slot 0 just promoted off BF16 slabs; never pass nil slabs to pair verify.
-            for (0..B) |i| {
-                const pi: ?generation.NativeSampleParams = if (sample_params) |ps|
-                    (if (ps[i].temperature > 0.0) ps[i] else null)
-                else
-                    null;
-                out_counts[i] = try self.stepSpeculativeSlot(active_slots[i], anchors[i], pi, &out_tokens[i]);
-            }
-            return;
-        }
         try self.ensureAttnCapsSynced(&es.attn_states, @intCast(L_b));
         var gdn_a: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_a: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
