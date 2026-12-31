@@ -696,7 +696,10 @@ pub const ChatTemplate = struct {
         }
 
         if (add_generation_prompt) {
-            if (thinking_off) {
+            // Only pre-select `to=user` when no tool schemas are declared; locking
+            // the recipient to `user` on tool-enabled requests prevents Muse from
+            // routing `to=<tool_name>` and causes immediate `<|eot|>` empty replies.
+            if (thinking_off and !has_tool_defs) {
                 try result.appendSlice(self.allocator, "<|start|>assistant to=user<|message|>");
             } else {
                 try result.appendSlice(self.allocator, "<|start|>assistant");
@@ -1120,6 +1123,14 @@ test "Muse Glimmer chat template renders strength, escaping, recipients, and too
     defer allocator.free(no_think);
     try std.testing.expect(std.mem.indexOf(u8, no_think, "Reasoning strength: 8.") != null);
     try std.testing.expect(std.mem.endsWith(u8, no_think, "<|start|>assistant to=user<|message|>"));
+
+    // When tool definitions are present, thinking_off keeps strength 8 but leaves the
+    // recipient open (`<|start|>assistant`) so Muse can route `to=<tool_name>`.
+    const no_think_tools = try tpl.applyWithOptions(&tool_vision_msgs, true, "none", true);
+    defer allocator.free(no_think_tools);
+    try std.testing.expect(std.mem.indexOf(u8, no_think_tools, "Reasoning strength: 8.") != null);
+    try std.testing.expect(std.mem.endsWith(u8, no_think_tools, "<|start|>assistant"));
+    try std.testing.expect(!std.mem.endsWith(u8, no_think_tools, "to=user<|message|>"));
 }
 
 test "applyGemma4: matches HF chat_template.jinja for thinking on/off and tool turns" {
