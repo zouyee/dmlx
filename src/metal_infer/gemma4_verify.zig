@@ -3156,6 +3156,12 @@ pub fn gemma4_native_paged_kv_slot_active(e_raw: ?*Gemma4NativeEngine, slot: i32
     return e.isSlotPaged(@intCast(slot));
 }
 
+pub fn gemma4_native_slot_allocated(e_raw: ?*const Gemma4NativeEngine, slot: i32) bool {
+    const e: *const Gemma4EngineImpl = @ptrCast(@alignCast(e_raw orelse return false));
+    if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return false;
+    return e.kv_slots[@intCast(slot)] != null;
+}
+
 pub fn gemma4_native_paged_kv_ptr(e_raw: ?*Gemma4NativeEngine) ?*paged_kv_mod.PagedKvStore {
     const e = asEngine(e_raw) orelse return null;
     return e.paged_kv;

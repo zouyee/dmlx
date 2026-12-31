@@ -647,7 +647,11 @@ test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incr
 
     // 4. Release slot 1 persists decode-end boundary -> slot 2 reuses full trace zero-copy.
     const expected_s1_len = s1_trace.items.len;
+    const est_while_busy = r.estimateConcurrentSlotBytes(&p_s1);
     r.releaseSlot(1);
+    // Once slot 1 is idle and already allocated in RSS, admission must not double-count sliding slabs.
+    const est_with_idle_slot = r.estimateConcurrentSlotBytes(&p_s1);
+    try std.testing.expect(est_with_idle_slot <= est_while_busy);
     var p_s2 = std.ArrayListUnmanaged(u32).empty;
     defer p_s2.deinit(alloc);
     try p_s2.appendSlice(alloc, s1_trace.items);

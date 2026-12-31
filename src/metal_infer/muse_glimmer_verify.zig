@@ -2981,6 +2981,12 @@ pub fn muse_glimmer_native_paged_kv_slot_active(eng_opt: ?*c_api.OpaqueHandle, s
     return eng.isSlotPaged(@intCast(slot));
 }
 
+pub fn muse_glimmer_native_slot_allocated(eng_opt: ?*const c_api.OpaqueHandle, slot: i32) bool {
+    const eng: *const MuseEngineImpl = @ptrCast(@alignCast(eng_opt orelse return false));
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return false;
+    return eng.kv_capacity_slot[@intCast(slot)] > 0;
+}
+
 pub fn muse_glimmer_native_paged_kv_ptr(eng_opt: ?*c_api.OpaqueHandle) ?*paged_kv_mod.PagedKvStore {
     const eng = fromHandle(eng_opt) orelse return null;
     return eng.paged_kv;

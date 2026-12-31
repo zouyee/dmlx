@@ -155,6 +155,13 @@ fn CAbiOps(comptime Traits: type) type {
             }
         }
 
+        pub fn isSlotAllocated(eng: Traits.Engine, slot: i32) bool {
+            if (comptime @hasDecl(M, p ++ "slot_allocated")) {
+                return @field(M, p ++ "slot_allocated")(eng, slot);
+            }
+            return false;
+        }
+
         pub fn pagedKvSafePrefillCap(eng: Traits.Engine) usize {
             if (comptime !@hasDecl(M, p ++ "paged_kv_safe_prefill_cap")) return std.math.maxInt(usize);
             return @field(M, p ++ "paged_kv_safe_prefill_cap")(eng);
@@ -480,7 +487,19 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, bits);
             }
             const geom = Traits.estimateMultiSlotGeometry(&self.cfg);
-            const extra_state = geom.sliding_bytes +| (if (self.df2) |d| d.ringTotalBytes() else 0);
+            // Idle slots whose sliding/drafter rings are already allocated live in RSS;
+            // only charge fixed per-slot state when admitting requires a brand-new slot.
+            var has_idle_allocated = false;
+            for (1..MAX_BATCH_SLOTS) |s| {
+                if (self.extra_pos[s - 1] == 0 and Ops.isSlotAllocated(self.eng, @intCast(s))) {
+                    has_idle_allocated = true;
+                    break;
+                }
+            }
+            const extra_state: usize = if (has_idle_allocated)
+                0
+            else
+                geom.sliding_bytes +| (if (self.df2) |d| d.ringTotalBytes() else 0);
             return self.ms_prefix.estimateDeltaSlotBytes(
                 Ops.pagedKvPtr(self.eng),
                 prompt,
