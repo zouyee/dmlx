@@ -11,6 +11,7 @@
 const std = @import("std");
 const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
+const kv_mod = @import("metal_kv_cache.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const prefill_attn_mod = @import("metal_prefill_attn.zig");
@@ -102,6 +103,7 @@ pub const Qwen3OmniKvView = extern struct {
     slab_nbytes: usize,
     kv_cap: i32,
     state_epoch: u64 = 0,
+    kv_backing: u8 = @intFromEnum(kv_mod.KvBacking.dense),
 };
 
 pub const Qwen3OmniNativeEngine = opaque {};
@@ -686,7 +688,7 @@ fn omniDecodeStepImpl(
 ) c_int {
     if ((out_logits_bf16 == null and out_token_id == null) or pos < 0) return -1;
 
-    const use_paged_kv = (!bypass_q8 and eng.paged_kv_engaged and eng.paged_kv != null and kv_views[0].k_slab_ptr == null);
+    const use_paged_kv = (!bypass_q8 and eng.paged_kv_engaged and eng.paged_kv != null and kv_views[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and kv_views[0].k_slab_ptr == null);
     var pkv_tail_len: u32 = 0;
     var pkv_old_sealed: u32 = 0;
     var pkv_will_seal = false;
@@ -1065,7 +1067,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     const S = opts.S;
     const is_embeds = opts.in_embeds_bf16 != null;
     if (opts.start_pos < 0 or S < 1 or S > @as(i32, OMNI_MAX_PREFILL)) return -1;
-    const use_paged_kv = (!is_embeds and eng.paged_kv_engaged and eng.paged_kv != null and opts.kv_views[0].k_slab_ptr == null);
+    const use_paged_kv = (!is_embeds and eng.paged_kv_engaged and eng.paged_kv != null and opts.kv_views[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and opts.kv_views[0].k_slab_ptr == null);
     if (!use_paged_kv and eng.num_layers > 0 and (opts.kv_views[0].kv_cap <= 0 or opts.start_pos + S > opts.kv_views[0].kv_cap)) return -1;
     if (!is_embeds and opts.compute_last_logits == 2 and S > @as(i32, OMNI_MAX_BATCH)) return -1;
     if (opts.tap_layer >= eng.num_layers) return -1;

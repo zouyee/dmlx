@@ -13,6 +13,7 @@ const std = @import("std");
 const shim = @import("metal_shim.zig");
 const shaders = @import("shaders.zig");
 const vc = @import("verify_common.zig");
+const kv_mod = @import("metal_kv_cache.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
 const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
@@ -125,6 +126,7 @@ pub const Qwen4FullStateView = extern struct {
     prefix_len: i32 = 0,
     prefix_cap: i32 = 0,
     state_epoch: u64 = 0,
+    kv_backing: u8 = @intFromEnum(kv_mod.KvBacking.dense),
 };
 
 pub const Qwen4PlePrepFn = ?*const fn (?*anyopaque, ?*anyopaque, ?[*]i32) callconv(.c) c_int;
@@ -2663,9 +2665,11 @@ inline fn usePagedKvForSlot(
     engaged: bool,
     pkv_present: bool,
     nf: usize,
+    kv_backing: u8,
     k_slab_ptr: ?*const anyopaque,
 ) bool {
-    return is_slot0 and engaged and pkv_present and nf > 0 and k_slab_ptr == null;
+    return is_slot0 and engaged and pkv_present and nf > 0 and
+        kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and k_slab_ptr == null;
 }
 
 fn verifyTreeBatchImpl(
@@ -2732,10 +2736,17 @@ fn verifyTreeBatchImpl(
         is_chain[b] = chain;
     }
 
-    const use_paged_kv = usePagedKvForSlot(true, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
+    const use_paged_kv = usePagedKvForSlot(
+        true,
+        e.paged_kv_engaged,
+        e.paged_kv != null,
+        nf,
+        if (nf > 0) inputs[0].full_states[0].kv_backing else @intFromEnum(kv_mod.KvBacking.dense),
+        if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null,
+    );
     if (nf > 0) {
         for (1..bs) |b| {
-            if (inputs[b].full_states[0].k_slab_ptr == null) return -1;
+            if (inputs[b].full_states[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) or inputs[b].full_states[0].k_slab_ptr == null) return -1;
         }
     }
     defer if (use_paged_kv) {
@@ -3483,11 +3494,12 @@ fn commitTreeBatchImpl(
         e.paged_kv_engaged,
         e.paged_kv != null,
         nf,
+        if (nf > 0 and slots[0].full_states != null) slots[0].full_states.?[0].kv_backing else @intFromEnum(kv_mod.KvBacking.dense),
         if (nf > 0 and slots[0].full_states != null) slots[0].full_states.?[0].k_slab_ptr else @as(?*const anyopaque, @ptrFromInt(1)),
     );
     if (nf > 0) {
         for (1..bs) |b| {
-            if (do_slot[b] and (slots[b].full_states == null or slots[b].full_states.?[0].k_slab_ptr == null)) return -1;
+            if (do_slot[b] and (slots[b].full_states == null or slots[b].full_states.?[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) or slots[b].full_states.?[0].k_slab_ptr == null)) return -1;
         }
     }
 
@@ -3781,10 +3793,17 @@ fn prefillBatchImpl(
     const ng: usize = @intCast(e.num_gdn);
     const nf: usize = @intCast(e.num_full);
 
-    const use_paged_kv = usePagedKvForSlot(true, e.paged_kv_engaged, e.paged_kv != null, nf, if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null);
+    const use_paged_kv = usePagedKvForSlot(
+        true,
+        e.paged_kv_engaged,
+        e.paged_kv != null,
+        nf,
+        if (nf > 0) inputs[0].full_states[0].kv_backing else @intFromEnum(kv_mod.KvBacking.dense),
+        if (nf > 0) inputs[0].full_states[0].k_slab_ptr else null,
+    );
     if (nf > 0) {
         for (1..bs) |b| {
-            if (inputs[b].full_states[0].k_slab_ptr == null) return -1;
+            if (inputs[b].full_states[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) or inputs[b].full_states[0].k_slab_ptr == null) return -1;
         }
     }
     defer if (use_paged_kv) {
@@ -4862,16 +4881,18 @@ test "Qwen4 flushDeferredGdnSsm keeps active batch cache_ssm_slab_slot live acro
 test "Qwen4 usePagedKvForSlot restricts PagedKvStore strictly to paged slot 0" {
     var dummy_slab: u8 = 0;
     const dense_ptr: ?*const anyopaque = @ptrCast(&dummy_slab);
-    // Slot 0 with freed dense slabs (k_slab_ptr == null) in single_mode uses PagedKvStore.
-    try std.testing.expect(usePagedKvForSlot(true, true, true, 10, null));
-    // Non-zero slots retain dense slabs (k_slab_ptr != null) and must NEVER touch slot 0 PagedKvStore.
-    try std.testing.expect(!usePagedKvForSlot(true, true, true, 10, dense_ptr));
-    // Multi-slot batches (single_mode == false) must never enter single-slot PagedKvStore path.
-    try std.testing.expect(!usePagedKvForSlot(false, true, true, 10, null));
-    // Disabled / unengaged / zero-full-layer cases stay off.
-    try std.testing.expect(!usePagedKvForSlot(true, false, true, 10, null));
-    try std.testing.expect(!usePagedKvForSlot(true, true, false, 10, null));
-    try std.testing.expect(!usePagedKvForSlot(true, true, true, 0, null));
+    const paged_tag = @intFromEnum(kv_mod.KvBacking.paged);
+    const dense_tag = @intFromEnum(kv_mod.KvBacking.dense);
+    // Slot 0 with explicit `.paged` backing and freed dense slabs uses PagedKvStore.
+    try std.testing.expect(usePagedKvForSlot(true, true, true, 10, paged_tag, null));
+    // Explicit `.dense` backing must never engage PagedKvStore even if slab ptr is null.
+    try std.testing.expect(!usePagedKvForSlot(true, true, true, 10, dense_tag, null));
+    // Non-zero slots retain dense slabs and must never touch slot 0 PagedKvStore.
+    try std.testing.expect(!usePagedKvForSlot(true, true, true, 10, paged_tag, dense_ptr));
+    try std.testing.expect(!usePagedKvForSlot(false, true, true, 10, paged_tag, null));
+    try std.testing.expect(!usePagedKvForSlot(true, false, true, 10, paged_tag, null));
+    try std.testing.expect(!usePagedKvForSlot(true, true, false, 10, paged_tag, null));
+    try std.testing.expect(!usePagedKvForSlot(true, true, true, 0, paged_tag, null));
 }
 
 test "Qwen4 QSA block_k RoPE phase invariance matches q4_qsa_norm_rope at 2K..1M" {

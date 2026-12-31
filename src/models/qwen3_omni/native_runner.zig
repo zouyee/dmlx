@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
+const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const omni_nv = @import("../../metal_infer/qwen3_omni_verify.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
@@ -138,17 +139,20 @@ pub const NativeKvLayer = struct {
     v_cache: Buf = .{},
     cap: i32 = 0,
     state_epoch: u64 = 1,
+    kv_backing: kv_mod.KvBacking = .dense,
 
     pub fn deinit(self: *NativeKvLayer, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
         self.cap = 0;
+        self.kv_backing = .dense;
     }
 
     pub fn freeSlabs(self: *NativeKvLayer, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
         self.cap = 0;
+        self.kv_backing = .paged;
         self.state_epoch +%= 1;
     }
 
@@ -167,6 +171,7 @@ pub const NativeKvLayer = struct {
             false,
         );
         self.cap = @intCast(new_cap);
+        self.kv_backing = .dense;
     }
 
     fn toView(self: *NativeKvLayer) omni_nv.Qwen3OmniKvView {
@@ -176,6 +181,7 @@ pub const NativeKvLayer = struct {
             .slab_nbytes = self.k_cache.nbytes(),
             .kv_cap = self.cap,
             .state_epoch = self.state_epoch,
+            .kv_backing = @intFromEnum(self.kv_backing),
         };
     }
 };

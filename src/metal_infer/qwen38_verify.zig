@@ -13,6 +13,7 @@
 const std = @import("std");
 const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
+const kv_mod = @import("metal_kv_cache.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
 const rt_mod = @import("metal_runtime.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
@@ -99,6 +100,7 @@ pub const Qwen38AttnStateView = extern struct {
     prefix_len: i32 = 0,
     prefix_cap: i32 = 0,
     state_epoch: u64 = 0,
+    kv_backing: u8 = @intFromEnum(kv_mod.KvBacking.dense),
 };
 
 pub const Qwen38VerifyInputs = extern struct {
@@ -1293,9 +1295,9 @@ fn qwen38VerifyTreeImpl(
     const Lu: usize = @intCast(L);
 
     const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
-        (eng.num_attn > 0 and in.attn_states[0].k_slab_ptr == null);
+        (eng.num_attn > 0 and in.attn_states[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and in.attn_states[0].k_slab_ptr == null);
     if (in_b_opt) |in_b| {
-        if (eng.num_attn > 0 and in_b.attn_states[0].k_slab_ptr == null) return -1;
+        if (eng.num_attn > 0 and (in_b.attn_states[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) or in_b.attn_states[0].k_slab_ptr == null)) return -1;
     }
     if (use_paged_kv and !eng.paged_scratch.ensureReady(dev, 24, 4, 256, 80)) return -1;
 
@@ -1911,8 +1913,8 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
     const path_bufs = [2]?*anyopaque{ eng.buf_path, eng.buf_path_b };
     const path_lens = [2]i32{ slots[0].path_len, slots[1].path_len };
     const slot0_paged = (path_lens[0] > 0) and eng.paged_kv_engaged and
-        eng.paged_kv != null and (eng.num_attn > 0 and slots[0].attn_states.?[0].k_slab_ptr == null);
-    if (path_lens[1] > 0 and eng.num_attn > 0 and slots[1].attn_states.?[0].k_slab_ptr == null) return -1;
+        eng.paged_kv != null and (eng.num_attn > 0 and slots[0].attn_states.?[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and slots[0].attn_states.?[0].k_slab_ptr == null);
+    if (path_lens[1] > 0 and eng.num_attn > 0 and (slots[1].attn_states.?[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) or slots[1].attn_states.?[0].k_slab_ptr == null)) return -1;
     var paged_n_seal: u32 = 0;
     var paged_tail_len: u32 = 0;
     var paged_seal_start: u32 = 0;
@@ -2241,7 +2243,7 @@ pub export fn qwen38_native_prefill_chunk(
     var attn_cnt: usize = 0;
 
     const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
-        (eng.num_attn > 0 and inp.attn_states[0].k_slab_ptr == null);
+        (eng.num_attn > 0 and inp.attn_states[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and inp.attn_states[0].k_slab_ptr == null);
     const old_kv0: u32 = if (eng.num_attn > 0) @intCast(inp.attn_states[0].old_kv_len) else 0;
     const S_u32: u32 = @intCast(S);
     const paged_old_sealed: u32 = old_kv0 >> 4;
@@ -2783,7 +2785,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
     const max_half = @max(na, nb);
 
     const use_paged_kv = eng.paged_kv_engaged and eng.paged_kv != null and
-        (eng.num_attn > 0 and inp.attn_states[0].k_slab_ptr == null);
+        (eng.num_attn > 0 and inp.attn_states[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and inp.attn_states[0].k_slab_ptr == null);
     const dev = eng.dev orelse return -1;
     const queue = eng.queue orelse return -1;
 

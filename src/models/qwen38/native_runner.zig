@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
+const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
@@ -125,18 +126,21 @@ const NativeAttnState = struct {
     offset: i32 = 0,
     cap: i32 = 0,
     state_epoch: u64 = 1,
+    kv_backing: kv_mod.KvBacking = .dense,
 
     fn deinit(self: *NativeAttnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
         self.offset = 0;
         self.cap = 0;
+        self.kv_backing = .dense;
     }
 
     fn freeSlabs(self: *NativeAttnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
         self.cap = 0;
+        self.kv_backing = .paged;
         self.state_epoch +%= 1;
     }
 
@@ -155,6 +159,7 @@ const NativeAttnState = struct {
             false,
         );
         self.cap = @intCast(new_cap);
+        self.kv_backing = .dense;
     }
 
     fn toView(self: *NativeAttnState) q38_nv.Qwen38AttnStateView {
@@ -165,6 +170,7 @@ const NativeAttnState = struct {
             .old_kv_len = self.offset,
             .kv_cap = self.cap,
             .state_epoch = self.state_epoch,
+            .kv_backing = @intFromEnum(self.kv_backing),
         };
     }
 };

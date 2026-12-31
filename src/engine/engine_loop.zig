@@ -79,6 +79,7 @@ pub const EngineConfig = struct {
     tokenizer: tokenizer_mod.TokenizerStrategy,
     speculative_mtp: ?usize = null,
     spec_max_batch: ?usize = null,
+    kv_bits: u8 = 8,
     system_pressure: ?*const std.atomic.Value(u8) = null,
     embed_queue: ?*EmbedQueue = null,
 };
@@ -93,6 +94,7 @@ pub const EngineLoop = struct {
     pending_head: usize = 0,
     speculative_mtp: ?usize,
     spec_max_batch: ?usize,
+    kv_bits: u8,
     embed_queue: ?*EmbedQueue,
     system_pressure: ?*const std.atomic.Value(u8),
     guided_vocab: ?*grammar.Vocab = null,
@@ -116,6 +118,7 @@ pub const EngineLoop = struct {
             .running = std.atomic.Value(bool).init(true),
             .speculative_mtp = config.speculative_mtp,
             .spec_max_batch = config.spec_max_batch,
+            .kv_bits = config.kv_bits,
             .embed_queue = config.embed_queue,
             .system_pressure = config.system_pressure,
             .base_footprint_bytes = base_fp,
@@ -194,7 +197,7 @@ pub const EngineLoop = struct {
             }
         }
         const wired_cap = runtime_config.wiredLimit().bytes orelse return true;
-        const est_add = runtime_config.estimateConcurrentSlotBytes(prompt_tokens);
+        const est_add = runtime_config.estimateConcurrentSlotBytesForBits(prompt_tokens, self.kv_bits);
         const now_ns = memory_mod.awakeNowNs();
         if (self.cached_footprint_ns == 0 or now_ns -| self.cached_footprint_ns >= 50 * std.time.ns_per_ms) {
             self.cached_footprint_bytes = memory_mod.getProcessFootprintBytes();
@@ -245,19 +248,23 @@ pub const EngineLoop = struct {
     }
 
     pub fn run(self: *EngineLoop) void {
+        var kv_buf: [128]u8 = undefined;
+        const paged_offload = if (self.model.lifecycle) |lc| lc.paged_kv_offload else false;
+        const kv_policy_str = runtime_config.formatKvPolicy(&kv_buf, self.kv_bits, paged_offload);
         if (self.model.native_decode) |nd| {
             if (nd.batch) |nb| {
                 const lim = self.effectiveSpecMaxBatch(nb.max_slots);
-                std.log.info("[Engine] Engine loop started (spec_max_batch={d}, source={s}, base_footprint={d}MB)", .{
+                std.log.info("[Engine] Engine loop started (spec_max_batch={d}, source={s}, base_footprint={d}MB, kv_policy={s})", .{
                     lim.max_slots,
                     lim.source,
                     self.base_footprint_bytes / (1024 * 1024),
+                    kv_policy_str,
                 });
             } else {
-                std.log.info("[Engine] Engine loop started", .{});
+                std.log.info("[Engine] Engine loop started (kv_policy={s})", .{kv_policy_str});
             }
         } else {
-            std.log.info("[Engine] Engine loop started", .{});
+            std.log.info("[Engine] Engine loop started (kv_policy={s})", .{kv_policy_str});
         }
         defer std.log.info("[Engine] Engine loop exiting", .{});
 
@@ -868,10 +875,10 @@ pub const EngineLoop = struct {
             admit_owned[0] = false;
             var n_admit: usize = 1;
             if (batch.prefillBatch != null and initial_req.prompt_tokens.len > 0 and initial_req.prompt_tokens.len <= 64) {
-                var reserved_bytes = runtime_config.estimateConcurrentSlotBytes(initial_req.prompt_tokens.len);
+                var reserved_bytes = runtime_config.estimateConcurrentSlotBytesForBits(initial_req.prompt_tokens.len, self.kv_bits);
                 while (n_admit < max_slots) {
                     const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
-                    reserved_bytes +|= runtime_config.estimateConcurrentSlotBytes(cand.prompt_tokens.len);
+                    reserved_bytes +|= runtime_config.estimateConcurrentSlotBytesForBits(cand.prompt_tokens.len, self.kv_bits);
                     const chash = promptPrefixFingerprint(cand.prompt_tokens);
                     const cslot = selectBatchSlot(
                         init_empty[0..max_slots],
@@ -935,10 +942,15 @@ pub const EngineLoop = struct {
                 if (sl.phase == .prefilling) {
                     if (sl.req) |r| {
                         const rem = r.prompt_tokens.len -| sl.prefill_off;
+                        const per_tok: usize = switch (self.kv_bits) {
+                            4 => 10 * 1024,
+                            8 => 16 * 1024,
+                            else => 32 * 1024,
+                        };
                         reserved_bytes +|= if (sl.prefill_off == 0)
-                            runtime_config.estimateConcurrentSlotBytes(r.prompt_tokens.len)
+                            runtime_config.estimateConcurrentSlotBytesForBits(r.prompt_tokens.len, self.kv_bits)
                         else
-                            rem *| (32 * 1024);
+                            rem *| per_tok;
                     }
                 }
             }
@@ -952,7 +964,7 @@ pub const EngineLoop = struct {
             }
             while (empty_count > 0) {
                 const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
-                reserved_bytes +|= runtime_config.estimateConcurrentSlotBytes(cand.prompt_tokens.len);
+                reserved_bytes +|= runtime_config.estimateConcurrentSlotBytesForBits(cand.prompt_tokens.len, self.kv_bits);
                 // When active decode slots exist, interleave arriving long prompts in bounded chunks
                 // instead of stalling in-flight ITL behind a multi-second blocking prefill.
                 const chash = promptPrefixFingerprint(cand.prompt_tokens);
@@ -1491,7 +1503,7 @@ test "EngineLoop admission reserve prevents burst over-admission past wired_cap"
     const wired_cap = runtime_config.wiredLimit().bytes orelse return;
     // Pin cached footprint so the test does not depend on ambient heap size.
     loop.cached_footprint_ns = memory_mod.awakeNowNs();
-    const est_slot = runtime_config.estimateConcurrentSlotBytes(4096);
+    const est_slot = runtime_config.estimateConcurrentSlotBytesForBits(4096, loop.kv_bits);
     if (wired_cap <= est_slot * 2) return;
     loop.cached_footprint_bytes = wired_cap - est_slot - (16 * 1024 * 1024);
 

@@ -75,7 +75,8 @@ pub const KvGeometry = struct {
     }
 
     pub fn kPayloadBytes(self: KvGeometry) usize {
-        return @as(usize, self.block_tokens) * @as(usize, self.n_kv_heads) * @as(usize, self.head_dim);
+        const rb = kv_mod.rowBytes(self.format, @intCast(self.head_dim));
+        return @as(usize, self.block_tokens) * @as(usize, self.n_kv_heads) * rb.data;
     }
 
     pub fn vByteOffset(self: KvGeometry) usize {
@@ -96,9 +97,11 @@ pub const KvGeometry = struct {
         return std.mem.alignForward(usize, @as(usize, CHUNK_SLOTS) * self.blockDataBytes(), VM_PAGE_ALIGN);
     }
 
-    /// Resident FP16 scales per sealed block (`[planes, 16, n_kv_heads]`).
+    /// Resident per-block scale/norm metadata bytes dispatched by codec `format`.
     pub fn blockScaleBytes(self: KvGeometry) usize {
-        return self.planes() * @as(usize, self.block_tokens) * @as(usize, self.n_kv_heads) * @sizeOf(u16);
+        const rb = kv_mod.rowBytes(self.format, @intCast(self.head_dim));
+        const meta_per_vec = if (rb.meta > 0) rb.meta else @sizeOf(u16);
+        return self.planes() * @as(usize, self.block_tokens) * @as(usize, self.n_kv_heads) * meta_per_vec;
     }
 
     pub fn dcDataBlockBytes(self: KvGeometry) usize {
@@ -464,6 +467,16 @@ pub fn configurePagedKv(
     return 0;
 }
 
+/// Returns true when `PagedKvStore` has compiled Metal seal/attention kernels
+/// for `fmt`. Future codecs (such as `.turbo_q4`) register their pipelines here
+/// and in `PagedKvPipelines.initForFormat` without changing runners or L2/NVMe.
+pub fn supportsFormat(fmt: kv_mod.KvFormat) bool {
+    return switch (fmt) {
+        .hadamard_q8 => true,
+        .bf16, .q4_gs32, .q8_gs32, .turbo_q4 => false,
+    };
+}
+
 pub fn ensurePagedKvStore(
     store_slot: *?*PagedKvStore,
     psos: *PagedKvPipelines,
@@ -473,6 +486,7 @@ pub fn ensurePagedKvStore(
     residency_set: ?*anyopaque,
     tag: [*:0]const u8,
 ) bool {
+    if (!supportsFormat(geom.format)) return false;
     if (store_slot.* != null) return true;
     if (psos.p_seal_hq8 == null) {
         psos.* = PagedKvPipelines.initFromDevice(dev, geom.head_dim, tag) catch return false;
@@ -868,6 +882,7 @@ pub const PagedKvStore = struct {
         residency_set: ?*anyopaque,
     ) !*PagedKvStore {
         if (geom.n_layers == 0 or geom.n_kv_heads == 0) return error.InvalidKvGeometry;
+        if (!supportsFormat(geom.format)) return error.UnsupportedPagedKvFormat;
         const self = try allocator.create(PagedKvStore);
         errdefer allocator.destroy(self);
 
@@ -3112,6 +3127,12 @@ test "PagedKvStore geometries satisfy exact 4 KiB / 16 KiB Apple Silicon sector 
 
     const gemma4 = KvGeometry{ .n_layers = 10, .n_kv_heads = 4, .head_dim = 512, .layout = .gqa_k_eq_v };
     try std.testing.expectEqual(@as(usize, 32768), gemma4.blockDataBytes());
+
+    const turbo_q4 = KvGeometry{ .n_layers = 10, .n_kv_heads = 2, .head_dim = 256, .layout = .gqa_kv, .format = .turbo_q4 };
+    try std.testing.expectEqual(@as(usize, 0), turbo_q4.blockDataBytes() % 4096);
+    try std.testing.expect(turbo_q4.blockDataBytes() < qwen4.blockDataBytes());
+    try std.testing.expect(supportsFormat(.hadamard_q8));
+    try std.testing.expect(!supportsFormat(.turbo_q4));
 
     const muse = KvGeometry{ .n_layers = 13, .n_kv_heads = 2, .head_dim = 128, .layout = .gqa_kv };
     try std.testing.expectEqual(@as(usize, 8192), muse.blockDataBytes());

@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
+const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const kv_slab = @import("../common/kv_slab.zig");
 const state_slab = @import("../common/state_slab.zig");
@@ -64,6 +65,7 @@ pub const NativeFullAttnState = struct {
     offset: i32 = 0, // total logical KV length
     tail_cap: i32 = 0,
     state_epoch: u64 = 1,
+    kv_backing: kv_mod.KvBacking = .dense,
     n_kv_heads: usize = 2,
     head_dim: usize = 256,
 
@@ -72,6 +74,7 @@ pub const NativeFullAttnState = struct {
         rt.freeBuf(&self.v_cache);
         self.offset = 0;
         self.tail_cap = 0;
+        self.kv_backing = .dense;
     }
 
     pub fn needsTailGrow(self: *const NativeFullAttnState, extra_rows: i32) bool {
@@ -104,6 +107,7 @@ pub const NativeFullAttnState = struct {
             true,
         );
         self.tail_cap = @intCast(new_cap);
+        self.kv_backing = .dense;
         self.state_epoch +%= 1;
         return true;
     }
@@ -123,6 +127,7 @@ pub const NativeFullAttnState = struct {
             .prefix_len = 0,
             .prefix_cap = 0,
             .state_epoch = self.state_epoch,
+            .kv_backing = @intFromEnum(self.kv_backing),
         };
     }
 };
@@ -257,6 +262,7 @@ pub const Qwen4NativeStates = struct {
             self.rt.freeBuf(&f.k_cache);
             self.rt.freeBuf(&f.v_cache);
             f.tail_cap = 0;
+            f.kv_backing = .paged;
             f.state_epoch +%= 1;
         }
         self.rt.residencyCommit();

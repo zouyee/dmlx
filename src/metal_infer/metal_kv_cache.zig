@@ -18,11 +18,41 @@ const mtl = shim.c_api;
 
 pub const FLASH_NSPLIT: u32 = 8;
 
+pub const KvBacking = enum(u8) {
+    dense = 0,
+    paged = 1,
+};
+
+pub const KvFormatSpec = struct {
+    cli_name: []const u8,
+    bits_per_elem: u8,
+    is_paged_block: bool,
+    needs_rotation: bool,
+    implemented: bool,
+};
+
 pub const KvFormat = enum(i32) {
     bf16 = 0,
     q4_gs32 = 1,
     q8_gs32 = 2,
     hadamard_q8 = 3,
+    /// Reserved extensible codec slot for TurboQuant (4-bit Lloyd-Max + 1-bit QJL
+    /// residual sign) over `PagedKvStore` 16-token blocks without altering runners or L2.
+    turbo_q4 = 4,
+
+    pub fn spec(self: KvFormat) KvFormatSpec {
+        return switch (self) {
+            .bf16 => .{ .cli_name = "off", .bits_per_elem = 16, .is_paged_block = false, .needs_rotation = false, .implemented = true },
+            .q4_gs32 => .{ .cli_name = "q4_gs32", .bits_per_elem = 4, .is_paged_block = false, .needs_rotation = false, .implemented = true },
+            .q8_gs32 => .{ .cli_name = "q8", .bits_per_elem = 8, .is_paged_block = false, .needs_rotation = false, .implemented = true },
+            .hadamard_q8 => .{ .cli_name = "hadamard_q8", .bits_per_elem = 8, .is_paged_block = true, .needs_rotation = true, .implemented = true },
+            .turbo_q4 => .{ .cli_name = "turbo_q4", .bits_per_elem = 4, .is_paged_block = true, .needs_rotation = true, .implemented = false },
+        };
+    }
+
+    pub fn isPagedBlock(self: KvFormat) bool {
+        return self.spec().is_paged_block;
+    }
 
     pub fn fromBits(bits: i32, head_dim: i32) KvFormat {
         if ((head_dim & 31) != 0) return .bf16;
@@ -59,6 +89,12 @@ pub fn rowBytes(format: KvFormat, head_dim: i32) RowBytes {
         .hadamard_q8 => .{
             .data = hd,
             .meta = @sizeOf(u16),
+        },
+        .turbo_q4 => .{
+            // 4-bit Lloyd-Max indices (hd/2) + 1-bit QJL residual signs (hd/8);
+            // metadata stores FP16 (vector_norm, residual_norm).
+            .data = (hd >> 1) + (hd >> 3),
+            .meta = 2 * @sizeOf(u16),
         },
         .bf16 => .{
             .data = hd * @sizeOf(u16),
@@ -367,7 +403,7 @@ pub const KvPipelines = struct {
                 grid,
                 tg,
             ),
-            .bf16, .hadamard_q8 => ce.runThreads(
+            .bf16, .hadamard_q8, .turbo_q4 => ce.runThreads(
                 self.pso_write_bf16,
                 .{ vc.bo(k_f32, k_off), vc.bo(v_f32, v_off), layer.k_data, layer.v_data, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding },
                 grid,
@@ -405,7 +441,7 @@ pub const KvPipelines = struct {
                 grid,
                 .{ 32, 1, 1 },
             ),
-            .bf16, .hadamard_q8 => ce.runTg(
+            .bf16, .hadamard_q8, .turbo_q4 => ce.runTg(
                 self.pso_flash_bf16,
                 .{ vc.bo(q_f32, q_off), layer.k_data, layer.v_data, vc.bo(part_o, o_off), vc.bo(part_ml, ml_off), n_heads, n_kv_heads, head_dim, layer.kv_cap, start_pos, layer.is_sliding, sliding_window, attn_scale },
                 grid,
@@ -440,7 +476,7 @@ pub const KvPipelines = struct {
             for (0..chunk) |bi| {
                 const spec = getLayer(ctx, li + bi);
                 const kv = spec.kv;
-                if (kv.k_data == null or kv.format == .hadamard_q8) continue;
+                if (kv.k_data == null or kv.format.isPagedBlock()) continue;
                 params_arr[n_disp] = .{
                     .n_kv_heads = spec.n_kv_heads,
                     .head_dim = spec.head_dim,

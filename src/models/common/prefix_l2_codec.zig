@@ -82,9 +82,8 @@ pub const L2PrefixHandle = struct {
 
     /// Returns `key_hash` if L2 is enabled, `tokens.len >= L2_PREFIX_MIN_TOKENS`,
     /// this exact `(key_hash, len, want_ft, want_extra)` has not been saved yet, and
-    /// rolling end-of-prefill saves (`want_ft == true`) add at least `L2_PREFIX_MIN_DELTA_TOKENS`
-    /// beyond any existing persisted prefix (system-boundary checkpoints `want_ft == false`
-    /// and exact-length metadata upgrades always save).
+    /// any strict-prefix extension adds at least `L2_PREFIX_MIN_DELTA_TOKENS` beyond
+    /// an already-persisted prefix (exact-length metadata upgrades always save).
     pub fn shouldSave(self: *const L2PrefixHandle, tokens: []const u32, want_ft: bool, want_extra: bool) ?u64 {
         const l2 = &(self.store orelse return null);
         if (tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS) return null;
@@ -93,7 +92,7 @@ pub const L2PrefixHandle = struct {
         if (l2.findBestMatch(self.model_hash, tokens, true, false)) |m| {
             if (m.matched_tokens == tokens.len) {
                 if (!want_extra and (!want_ft or m.has_first_token)) return null;
-            } else if (want_ft and tokens.len - m.matched_tokens < runtime_config.L2_PREFIX_MIN_DELTA_TOKENS) {
+            } else if (tokens.len - m.matched_tokens < runtime_config.L2_PREFIX_MIN_DELTA_TOKENS) {
                 return null;
             }
         }
@@ -355,14 +354,16 @@ test "L2PrefixHandle upgrades has_extra and falls back from exact match to stric
     try std.testing.expectEqual(short_toks.len, m_strict.meta.tokens.len);
     try std.testing.expectEqualStrings(short_extra, m_strict.meta.extra_blob);
 
-    // 3. Delta throttle: rolling turn save (+120 tok < 384) skips write amplification,
-    // while system-boundary checkpoint (want_ft=false) and large delta (+400 tok >= 384) save.
+    // 3. Delta throttle: small strict-prefix extensions (+120 tok < 384) skip
+    // write amplification for both rolling prefill (`want_ft=true`) and end-of-decode
+    // `reset()` (`want_ft=false`), while extensions >= 384 tok save cleanly.
     var ext_small: [1208]u32 = undefined;
     for (&ext_small, 0..) |*t, i| t.* = @intCast(100 + i);
     try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&ext_small, true, false));
-    try std.testing.expectEqual(@as(?u64, handle.keyHash(&ext_small)), handle.shouldSave(&ext_small, false, false));
+    try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&ext_small, false, false));
 
     var ext_large: [1488]u32 = undefined;
     for (&ext_large, 0..) |*t, i| t.* = @intCast(100 + i);
     try std.testing.expectEqual(@as(?u64, handle.keyHash(&ext_large)), handle.shouldSave(&ext_large, true, false));
+    try std.testing.expectEqual(@as(?u64, handle.keyHash(&ext_large)), handle.shouldSave(&ext_large, false, false));
 }

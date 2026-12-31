@@ -98,6 +98,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
 
     std.log.info("Native Metal mode: starting engine loop", .{});
 
+    const kv_bits_cfg = server_config.kv_quant.bits();
     const engine_config = engine.EngineConfig{
         .allocator = allocator,
         .request_queue = &server_state.request_queue,
@@ -105,6 +106,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
         .tokenizer = server_state.tokenizer_strategy,
         .speculative_mtp = server_state.speculative_mtp,
         .spec_max_batch = server_state.spec_max_batch,
+        .kv_bits = if (kv_bits_cfg == 0) 16 else kv_bits_cfg,
         .system_pressure = &server_state.system_pressure,
         .embed_queue = &server_state.embed_queue,
     };

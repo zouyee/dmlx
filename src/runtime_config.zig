@@ -244,12 +244,21 @@ pub fn specBatchNodes(active_count: usize, max_total_rows: usize) BatchNodesConf
 }
 
 /// Estimate additional unified memory needed to admit one concurrent
-/// speculative slot (GDN/PLE/DFlash2 base state + KV slab for `prompt_tokens`).
-/// Used to price cached prefix restoration and burst admission before allocation.
-pub fn estimateConcurrentSlotBytes(prompt_tokens: usize) usize {
+/// speculative slot (GDN/PLE/DFlash2 base state + KV slab for `prompt_tokens`)
+/// parameterized by active dense KV bit-width (`8` = Q8, `4` = Q4, `16`/`0` = BF16).
+pub fn estimateConcurrentSlotBytesForBits(prompt_tokens: usize, kv_bits: u8) usize {
     const base_state_bytes: usize = 96 * 1024 * 1024; // ~96 MiB GDN + DFlash2 ring + PLE
-    const kv_bytes_per_tok: usize = 32 * 1024; // conservative 32 KiB/tok BF16 KV budget
+    const kv_bytes_per_tok: usize = switch (kv_bits) {
+        4 => 10 * 1024,
+        8 => 16 * 1024,
+        else => 32 * 1024,
+    };
     return base_state_bytes +| (prompt_tokens *| kv_bytes_per_tok);
+}
+
+/// Conservative BF16 default wrapper for callers without explicit `kv_bits`.
+pub fn estimateConcurrentSlotBytes(prompt_tokens: usize) usize {
+    return estimateConcurrentSlotBytesForBits(prompt_tokens, 16);
 }
 
 /// Metal command buffer watchdog timeout in milliseconds (`DMLX_METAL_TIMEOUT_MS`,
@@ -263,38 +272,71 @@ pub fn metalTimeoutMs() u32 {
 // KV Cache Quantization policy (single source of truth for serve & native)
 // ------------------------------------------------------------------
 
+pub const KvScheme = enum {
+    bf16,
+    q8,
+    q4,
+    hadamard_q8,
+    turbo_q4,
+};
+
 pub const KvQuantConfig = struct {
     bits: u8, // 16 = off (BF16), 8 = Q8, 4 = Q4
     group_size: usize,
+    scheme: KvScheme = .q8,
     explicit: bool,
     source: []const u8,
 };
 
 /// Resolve effective KV cache quantization policy.
 /// Priority: explicit CLI `--kv-quant` > `DMLX_KV_QUANT` > default (`q8`).
-/// Both `dmlx serve` and standalone native runners query this function so there is
-/// no default split between server mode and direct native execution.
+/// Default in-house policy uses `q8_gs32` on dense/short/non-0 slots and
+/// `hadamard_q8` on Slot-0 `PagedKvStore` (>4096 tokens + NVMe Mode B).
 pub fn kvQuantPolicy(explicit_cli_bits: ?u8, explicit_cli_gs: ?usize) KvQuantConfig {
     if (explicit_cli_bits) |bits| {
         const gs = explicit_cli_gs orelse @as(usize, if (bits == 4) 32 else 64);
-        return .{ .bits = bits, .group_size = gs, .explicit = true, .source = "--kv-quant" };
+        const scheme: KvScheme = switch (bits) {
+            4 => .q4,
+            8 => .q8,
+            else => .bf16,
+        };
+        return .{ .bits = bits, .group_size = gs, .scheme = scheme, .explicit = true, .source = "--kv-quant" };
     }
     if (envStr("DMLX_KV_QUANT")) |s| {
         if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "16") or std.mem.eql(u8, s, "0")) {
-            return .{ .bits = 16, .group_size = 64, .explicit = true, .source = "DMLX_KV_QUANT" };
+            return .{ .bits = 16, .group_size = 64, .scheme = .bf16, .explicit = true, .source = "DMLX_KV_QUANT" };
         }
         if (std.mem.eql(u8, s, "q4") or std.mem.eql(u8, s, "q4_gs32") or std.mem.eql(u8, s, "4")) {
-            return .{ .bits = 4, .group_size = 32, .explicit = true, .source = "DMLX_KV_QUANT" };
+            return .{ .bits = 4, .group_size = 32, .scheme = .q4, .explicit = true, .source = "DMLX_KV_QUANT" };
         }
-        if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "8")) {
-            return .{ .bits = 8, .group_size = 64, .explicit = true, .source = "DMLX_KV_QUANT" };
+        if (std.mem.eql(u8, s, "hadamard_q8") or std.mem.eql(u8, s, "hq8")) {
+            return .{ .bits = 8, .group_size = 32, .scheme = .hadamard_q8, .explicit = true, .source = "DMLX_KV_QUANT" };
+        }
+        if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "q8_gs32") or std.mem.eql(u8, s, "8")) {
+            return .{ .bits = 8, .group_size = 32, .scheme = .q8, .explicit = true, .source = "DMLX_KV_QUANT" };
         }
     }
-    return .{ .bits = 8, .group_size = 64, .explicit = false, .source = "default(q8)" };
+    return .{ .bits = 8, .group_size = 32, .scheme = .q8, .explicit = false, .source = "default(q8)" };
 }
 
 pub fn defaultKvQuantBits() u8 {
     return kvQuantPolicy(null, null).bits;
+}
+
+/// Format active two-layer KV policy for startup diagnostics.
+pub fn formatKvPolicy(buf: []u8, kv_bits: u8, paged_offload: bool) []const u8 {
+    const dense_tag: []const u8 = switch (kv_bits) {
+        4 => "q4_gs32",
+        8 => "q8_gs32",
+        else => "bf16",
+    };
+    if (kv_bits == 8 and paged_offload and pagedKvEnabled()) {
+        return std.fmt.bufPrint(buf, "dense={s}, paged=hadamard_q8(thr={d},nvme)", .{
+            dense_tag,
+            kvPagedThresholdTokens(),
+        }) catch dense_tag;
+    }
+    return std.fmt.bufPrint(buf, "dense={s}, paged=off", .{dense_tag}) catch dense_tag;
 }
 
 /// Process-wide CLI override for ViT ANE offload (`--vit-ane` / `--no-vit-ane`).
@@ -895,6 +937,12 @@ test "kvQuantPolicy: explicit CLI wins and default is unified q8" {
 
     const def = kvQuantPolicy(null, null);
     try std.testing.expect(def.bits == 8 or def.explicit);
+
+    try std.testing.expect(estimateConcurrentSlotBytesForBits(8192, 8) < estimateConcurrentSlotBytesForBits(8192, 16));
+    try std.testing.expect(estimateConcurrentSlotBytesForBits(8192, 4) < estimateConcurrentSlotBytesForBits(8192, 8));
+    var pbuf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("dense=bf16, paged=off", formatKvPolicy(&pbuf, 16, true));
+    try std.testing.expectEqualStrings("dense=q8_gs32, paged=off", formatKvPolicy(&pbuf, 8, false));
 }
 
 test "metalAttnMppEnabled differentiates NAX vs non-NAX Metal 4 head dims" {

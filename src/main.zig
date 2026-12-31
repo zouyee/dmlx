@@ -265,7 +265,7 @@ fn printUsage() void {
         \\    --top-k <k> / --top-p <p>   Sampling filters (default: 50 / 1.0)
         \\    --max-kv-size <v>           KV cache size: "auto" (default) or integer
         \\    --kv-bits <n>               KV cache quantization: 4, 8, or 16 (default: 8)
-        \\    --kv-quant <q>              off|q8|q4|q4_gs32 (default: q8); Inkling: 8|off
+        \\    --kv-quant <q>              off|q8|q8_gs32|hadamard_q8|q4|q4_gs32 (default: q8)
         \\    --qsa-topk <n>              QSA sparse attention budget: 512|1024|2048 (default: 2048)
         \\    --system-mem-guard <f>      Shed load when RAM used >= fraction (default: 0.92, 0 disables)
         \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables L1+L2 (default: auto)
@@ -346,7 +346,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             if (std.mem.eql(u8, value, "simple") or std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "none")) {
                 cmd.kv_quant = .simple;
                 cmd.kv_bits = 16;
-            } else if (std.mem.eql(u8, value, "8") or std.mem.eql(u8, value, "q8")) {
+            } else if (std.mem.eql(u8, value, "8") or std.mem.eql(u8, value, "q8") or std.mem.eql(u8, value, "q8_gs32") or std.mem.eql(u8, value, "hadamard_q8") or std.mem.eql(u8, value, "hq8")) {
                 cmd.kv_quant = .q8;
                 cmd.kv_bits = 8;
             } else if (std.mem.eql(u8, value, "4") or std.mem.eql(u8, value, "q4")) {
@@ -355,8 +355,8 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             } else if (std.mem.eql(u8, value, "q4_gs32") or std.mem.eql(u8, value, "q4_gs32_zpf16")) {
                 cmd.kv_quant = .q4_gs32;
                 cmd.kv_bits = 4;
-            } else if (std.mem.eql(u8, value, "turbo")) {
-                std.log.err("--kv-quant turbo is not supported (no bit-packed fused attention kernel); use --kv-quant q4_gs32 or --kv-quant q8 instead", .{});
+            } else if (std.mem.eql(u8, value, "turbo") or std.mem.eql(u8, value, "turbo4") or std.mem.eql(u8, value, "turbo_q4")) {
+                std.log.err("--kv-quant {s} is reserved for the extensible TurboQuant paged-block codec (not yet enabled); use --kv-quant q8 (default q8_gs32 + hadamard_q8 paged) or --kv-quant q4_gs32", .{value});
                 return error.InvalidArgument;
             } else {
                 return error.InvalidArgument;
