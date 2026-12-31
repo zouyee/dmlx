@@ -78,29 +78,7 @@ const NativeLayerWeights = struct {
     attn_k_norm: Buf = .{},
 
     fn deinit(self: *NativeLayerWeights, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.ln1_f32);
-        rt.freeBuf(&self.ln2_f32);
-        self.mlp_gate.deinit(rt);
-        self.mlp_up.deinit(rt);
-        self.mlp_down.deinit(rt);
-        if (!self.is_attn) {
-            self.gdn_qkv.deinit(rt);
-            self.gdn_z.deinit(rt);
-            self.gdn_a.deinit(rt);
-            self.gdn_b.deinit(rt);
-            self.gdn_out.deinit(rt);
-            rt.freeBuf(&self.gdn_conv_w_f32);
-            rt.freeBuf(&self.gdn_dt_bias);
-            rt.freeBuf(&self.gdn_e_a_log);
-            rt.freeBuf(&self.gdn_norm_w);
-        } else {
-            self.attn_q.deinit(rt);
-            self.attn_k.deinit(rt);
-            self.attn_v.deinit(rt);
-            self.attn_o.deinit(rt);
-            rt.freeBuf(&self.attn_q_norm);
-            rt.freeBuf(&self.attn_k_norm);
-        }
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -1172,7 +1150,7 @@ pub const Qwen38NativeRunner = struct {
     /// Zero-MLX speculative step for Qwen3.8 using Dual-SAM + native DSpine +
     /// `qwen38_native_verify_tree` (L=1..8) + `qwen38_native_commit_tree`.
     pub fn stepSpeculative(self: *Qwen38NativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
-        return self.stepSpeculativeImpl(anchor_tok, null, out_tokens);
+        return self.stepSpeculativeSlot(0, anchor_tok, null, out_tokens);
     }
 
     /// Lossless sampled speculative decode (`temperature > 0`) using GPU-side
@@ -1183,16 +1161,7 @@ pub const Qwen38NativeRunner = struct {
         params: generation.NativeSampleParams,
         out_tokens: []u32,
     ) !usize {
-        return self.stepSpeculativeImpl(anchor_tok, params, out_tokens);
-    }
-
-    fn stepSpeculativeImpl(
-        self: *Qwen38NativeRunner,
-        anchor_tok: u32,
-        sample_params: ?generation.NativeSampleParams,
-        out_tokens: []u32,
-    ) !usize {
-        return self.stepSpeculativeSlot(0, anchor_tok, sample_params, out_tokens);
+        return self.stepSpeculativeSlot(0, anchor_tok, params, out_tokens);
     }
 
     fn stepSpeculativeSlot(
@@ -1997,25 +1966,14 @@ pub const Qwen38NativeRunner = struct {
 };
 
 const loadF32Buf = nw.loadF32Buf;
+const loadTransposedF32Buf = nw.loadTransposedF32Buf;
 
 fn loadQ4Buf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, k: i32, n: i32) !NativeQ4 {
     return nw.loadRawQ4(NativeQ4, rt, idx, pool, stem, k, n);
 }
 
 fn loadExpF32Buf(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    var buf = try loadF32Buf(alloc, rt, idx, pool, name);
-    const nelem = buf.nbytes() / 4;
-    const dst: [*]f32 = @ptrCast(@alignCast(buf.ptr().?));
-    for (0..nelem) |i| dst[i] = @exp(dst[i]);
-    return buf;
-}
-
-fn loadTransposedF32Buf(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8, rows: usize, cols: usize) !Buf {
-    var buf = try rt.allocBuf(rows * cols * 4, false);
-    errdefer rt.freeBuf(&buf);
-    const dst: [*]f32 = @ptrCast(@alignCast(buf.ptr().?));
-    try idx.loadTransposedToF32Into(pool, name, rows, cols, dst[0 .. rows * cols], alloc);
-    return buf;
+    return nw.loadExpF32Buf(alloc, rt, idx, pool, name, false);
 }
 
 fn loadEmbedBf16(

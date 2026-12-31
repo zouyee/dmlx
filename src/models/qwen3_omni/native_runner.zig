@@ -128,15 +128,7 @@ const NativeLayerWeights = struct {
     sw_down: NativeQ4 = .{},
 
     fn deinit(self: *NativeLayerWeights, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.input_ln);
-        rt.freeBuf(&self.post_ln);
-        rt.freeBuf(&self.q_norm);
-        rt.freeBuf(&self.k_norm);
-        self.qkv_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        self.router.deinit(rt);
-        self.sw_gate_up.deinit(rt);
-        self.sw_down.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -346,13 +338,7 @@ pub const Qwen3OmniNativeRunner = struct {
             routed_bytes += lw.sw_down.w.nbytes() + lw.sw_down.scales.nbytes() + lw.sw_down.biases.nbytes();
         }
         const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
-        if (!res_plan.pin_routed_experts) {
-            std.log.info("[qwen3_omni_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): Thinker routed experts unpinned from MTLResidencySet", .{
-                res_plan.model_bytes / (1024 * 1024),
-                res_plan.routed_expert_bytes / (1024 * 1024),
-                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
-            });
-        }
+        res_plan.logIfUnpinned("qwen3_omni_native");
 
         const kv_q8_flag: i32 = if (runtime_config.defaultKvQuantBits() == 8) 1 else 0;
         const max_kv_seq: i32 = @intCast(@max(cfg.thinker.max_position_embeddings, 4096));

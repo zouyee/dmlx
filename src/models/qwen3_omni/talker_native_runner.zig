@@ -38,10 +38,7 @@ const NativeResizeMlp = struct {
     fc2_bias: Buf = .{},
 
     fn deinit(self: *NativeResizeMlp, rt: *MetalRuntime) void {
-        self.fc1.deinit(rt);
-        rt.freeBuf(&self.fc1_bias);
-        self.fc2.deinit(rt);
-        rt.freeBuf(&self.fc2_bias);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8) !NativeResizeMlp {
@@ -84,18 +81,7 @@ const NativeTalkerLayer = struct {
     sh_expert_gate: NativeQ4 = .{},
 
     fn deinit(self: *NativeTalkerLayer, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.input_ln);
-        rt.freeBuf(&self.post_ln);
-        rt.freeBuf(&self.q_norm);
-        rt.freeBuf(&self.k_norm);
-        self.qkv_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        self.router.deinit(rt);
-        self.sw_gate_up.deinit(rt);
-        self.sw_down.deinit(rt);
-        self.sh_gate_up.deinit(rt);
-        self.sh_down.deinit(rt);
-        self.sh_expert_gate.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -113,17 +99,7 @@ const NativeCodePredLayer = struct {
     down_proj: Buf = .{},
 
     fn deinit(self: *NativeCodePredLayer, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.input_ln);
-        rt.freeBuf(&self.post_ln);
-        rt.freeBuf(&self.q_norm);
-        rt.freeBuf(&self.k_norm);
-        rt.freeBuf(&self.q_proj);
-        rt.freeBuf(&self.k_proj);
-        rt.freeBuf(&self.v_proj);
-        rt.freeBuf(&self.o_proj);
-        rt.freeBuf(&self.gate_proj);
-        rt.freeBuf(&self.up_proj);
-        rt.freeBuf(&self.down_proj);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -203,18 +179,10 @@ pub const TalkerNativeRunner = struct {
         const self = try allocator.create(TalkerNativeRunner);
         errdefer allocator.destroy(self);
 
-        var owns_rt = false;
-        const rt = if (shared_rt) |r| r else blk: {
-            const owned = try allocator.create(MetalRuntime);
-            errdefer allocator.destroy(owned);
-            owned.* = try MetalRuntime.init(0.75);
-            owns_rt = true;
-            break :blk owned;
-        };
-        errdefer if (owns_rt) {
-            rt.deinit();
-            allocator.destroy(rt);
-        };
+        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        errdefer rt_handle.deinit(allocator);
+        const rt = rt_handle.rt;
+        const owns_rt = rt_handle.owns_rt;
 
         var talker_codec_emb = try loadQ4(rt, idx, pool, "talker.model.codec_embedding", 1024, @intCast(cfg.vocab_size));
         errdefer talker_codec_emb.deinit(rt);
@@ -304,13 +272,7 @@ pub const TalkerNativeRunner = struct {
             routed_bytes += l.sw_down.w.nbytes() + l.sw_down.scales.nbytes() + l.sw_down.biases.nbytes();
         }
         const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
-        if (!res_plan.pin_routed_experts) {
-            std.log.info("[qwen3_omni_talker] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): Talker routed experts unpinned from MTLResidencySet", .{
-                res_plan.model_bytes / (1024 * 1024),
-                res_plan.routed_expert_bytes / (1024 * 1024),
-                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
-            });
-        }
+        res_plan.logIfUnpinned("qwen3_omni_talker");
         const t_desc: omni_nv.Qwen3OmniTalkerDesc = .{
             .num_layers = TALKER_LAYERS,
             .hidden_size = 1024,
@@ -392,21 +354,8 @@ pub const TalkerNativeRunner = struct {
     pub fn deinit(self: *TalkerNativeRunner) void {
         omni_nv.qwen3_omni_codepred_native_destroy(self.cp_eng);
         omni_nv.qwen3_omni_talker_native_destroy(self.talker_eng);
-        for (&self.kv) |*k| k.deinit(self.rt);
-        for (&self.cp_lm_heads) |*b| self.rt.freeBuf(b);
-        for (&self.cp_codec_embeds) |*b| self.rt.freeBuf(b);
-        self.rt.freeBuf(&self.cp_final_norm);
-        for (&self.cp_layers) |*l| l.deinit(self.rt);
-        for (&self.talker_layers) |*l| l.deinit(self.rt);
-        self.hidden_projection.deinit(self.rt);
-        self.text_projection.deinit(self.rt);
-        self.talker_codec_head.deinit(self.rt);
-        self.rt.freeBuf(&self.talker_final_norm);
-        self.talker_codec_emb.deinit(self.rt);
-        if (self.owns_rt) {
-            self.rt.deinit();
-            self.allocator.destroy(self.rt);
-        }
+        nw.releaseOwnedMetalFields(self, self.rt);
+        (nw.RuntimeHandle{ .rt = self.rt, .owns_rt = self.owns_rt }).deinit(self.allocator);
         self.allocator.destroy(self);
     }
 

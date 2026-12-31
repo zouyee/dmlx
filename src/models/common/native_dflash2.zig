@@ -107,7 +107,6 @@ pub const Qwen4NativeDFlash2 = struct {
     eng: *df2_nv.DFlash2NativeEngine,
 
     // Weight storage (zero MLX)
-    embed_bf16_owned: ?[]align(16384) u16 = null,
     fc: NativeQ4,
     hidden_norm_f32: Buf,
     norm_f32: Buf,
@@ -473,7 +472,6 @@ pub const Qwen4NativeDFlash2 = struct {
             .cfg = cfg,
             .is_dspine = is_dspine,
             .eng = eng,
-            .embed_bf16_owned = null,
             .fc = fc,
             .hidden_norm_f32 = hidden_norm_f32,
             .norm_f32 = norm_f32,
@@ -520,7 +518,6 @@ pub const Qwen4NativeDFlash2 = struct {
         self.rt.freeBuf(&self.norm_f32);
         self.rt.freeBuf(&self.hidden_norm_f32);
         self.fc.deinit(self.rt);
-        if (self.embed_bf16_owned) |e| self.allocator.free(e);
         self.allocator.destroy(self);
     }
 
@@ -1012,18 +1009,6 @@ pub const Qwen4NativeDFlash2 = struct {
         r.ring_write = @intCast(@mod(@as(i64, r.ring_write) + @as(i64, k), RING_CAPACITY));
     }
 
-    pub fn draftBatch(
-        self: *Qwen4NativeDFlash2,
-        active_slots: []const usize,
-        anchors: []const u32,
-        max_nodes: usize,
-        out_toks: [][7]u32,
-        out_pars: [][7]i32,
-        out_lens: []usize,
-    ) !void {
-        return self.draftBatchWithBranching(active_slots, anchors, max_nodes, 0, out_toks, out_pars, out_lens);
-    }
-
     fn copyTreeToSlotOut(tree: *const draft_tree.DraftTree, dst_toks: *[7]u32, dst_pars: *[7]i32) usize {
         const toks = tree.tokens();
         const pars = tree.parents();
@@ -1273,7 +1258,7 @@ pub const Qwen4NativeDFlash2 = struct {
 
     /// Unified batch drafting dispatcher shared across multi-slot runners:
     /// routes 2-slot joint batches to `draftPairJoint`, general non-empty batches to
-    /// `draftBatch`, and syncs when all slots hit bypass.
+    /// `draftBatchWithBranching`, and syncs when all slots hit bypass.
     pub fn draftForBatch(
         self: *Qwen4NativeDFlash2,
         batch_size: usize,
@@ -1317,7 +1302,7 @@ pub const Qwen4NativeDFlash2 = struct {
             var b_toks: [16][7]u32 = undefined;
             var b_pars: [16][7]i32 = undefined;
             var b_lens: [16]usize = .{0} ** 16;
-            try self.draftBatch(need_slots, need_anchors, per_slot_nodes, b_toks[0..n_df2], b_pars[0..n_df2], b_lens[0..n_df2]);
+            try self.draftBatchWithBranching(need_slots, need_anchors, per_slot_nodes, 0, b_toks[0..n_df2], b_pars[0..n_df2], b_lens[0..n_df2]);
             for (0..n_df2) |k| {
                 const bi = need_idx[k];
                 out_toks[bi] = b_toks[k];

@@ -274,13 +274,7 @@ pub const Qwen4NativeRunner = struct {
         }
         const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
         model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
-        if (log_residency and !res_plan.pin_routed_experts) {
-            std.log.info("[qwen4_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): routed experts unpinned from MTLResidencySet", .{
-                res_plan.model_bytes / (1024 * 1024),
-                res_plan.routed_expert_bytes / (1024 * 1024),
-                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
-            });
-        }
+        if (log_residency) res_plan.logIfUnpinned("qwen4_native");
         return qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
     }
 

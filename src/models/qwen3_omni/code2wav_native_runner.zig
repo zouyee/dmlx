@@ -30,8 +30,7 @@ const NativeBiasLinear = struct {
     bias: Buf = .{},
 
     fn deinit(self: *NativeBiasLinear, rt: *MetalRuntime) void {
-        self.proj.deinit(rt);
-        rt.freeBuf(&self.bias);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeBiasLinear) c2w.LinearView {
@@ -47,8 +46,7 @@ const NativeSnake = struct {
     inv_exp_beta: Buf = .{},
 
     fn deinit(self: *NativeSnake, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.exp_alpha);
-        rt.freeBuf(&self.inv_exp_beta);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeSnake) c2w.SnakeView {
@@ -68,8 +66,7 @@ const NativeConv = struct {
     groups: i32 = 1,
 
     fn deinit(self: *NativeConv, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.weight);
-        rt.freeBuf(&self.bias);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeConv) c2w.ConvView {
@@ -91,8 +88,7 @@ const NativeTransConv = struct {
     stride: i32 = 1,
 
     fn deinit(self: *NativeTransConv, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.weight);
-        rt.freeBuf(&self.bias);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeTransConv) c2w.TransConvView {
@@ -119,17 +115,7 @@ const NativePreLayer = struct {
     mlp_scale: Buf = .{},
 
     fn deinit(self: *NativePreLayer, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.input_ln);
-        rt.freeBuf(&self.post_ln);
-        self.q_proj.deinit(rt);
-        self.k_proj.deinit(rt);
-        self.v_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        rt.freeBuf(&self.attn_scale);
-        self.gate_proj.deinit(rt);
-        self.up_proj.deinit(rt);
-        self.down_proj.deinit(rt);
-        rt.freeBuf(&self.mlp_scale);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativePreLayer) c2w.TransformerLayerView {
@@ -159,13 +145,7 @@ const NativeUpsample = struct {
     gamma: Buf = .{},
 
     fn deinit(self: *NativeUpsample, rt: *MetalRuntime) void {
-        self.transconv.deinit(rt);
-        self.dwconv.deinit(rt);
-        rt.freeBuf(&self.norm_w);
-        rt.freeBuf(&self.norm_b);
-        self.pwconv1.deinit(rt);
-        self.pwconv2.deinit(rt);
-        rt.freeBuf(&self.gamma);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeUpsample) c2w.UpsampleView {
@@ -188,10 +168,7 @@ const NativeResUnit = struct {
     conv2: NativeConv = .{},
 
     fn deinit(self: *NativeResUnit, rt: *MetalRuntime) void {
-        self.act1.deinit(rt);
-        self.conv1.deinit(rt);
-        self.act2.deinit(rt);
-        self.conv2.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeResUnit) c2w.ResidualView {
@@ -210,9 +187,7 @@ const NativeDecBlock = struct {
     residual: [3]NativeResUnit = @splat(.{}),
 
     fn deinit(self: *NativeDecBlock, rt: *MetalRuntime) void {
-        self.snake.deinit(rt);
-        self.transconv.deinit(rt);
-        for (&self.residual) |*r| r.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeDecBlock) c2w.DecoderBlockView {

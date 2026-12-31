@@ -42,18 +42,7 @@ const NativeLayerWeights = struct {
     mlp_down_proj: nw.RawLinear = .{},
 
     pub fn deinit(self: *NativeLayerWeights, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.input_ln);
-        rt.freeBuf(&self.post_attn_ln);
-        rt.freeBuf(&self.pre_ffn_ln);
-        rt.freeBuf(&self.post_ffn_ln);
-        self.q_proj.deinit(rt);
-        self.k_proj.deinit(rt);
-        self.v_proj.deinit(rt);
-        self.gate_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        self.mlp_gate_proj.deinit(rt);
-        self.mlp_up_proj.deinit(rt);
-        self.mlp_down_proj.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 

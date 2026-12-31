@@ -46,14 +46,7 @@ const NativeMuseVisBlock = struct {
     is_full_attention: bool = false,
 
     fn deinit(self: *NativeMuseVisBlock, rt: *MetalRuntime) void {
-        self.norm1.deinit(rt);
-        self.norm2.deinit(rt);
-        self.q_proj.deinit(rt);
-        self.k_proj.deinit(rt);
-        self.v_proj.deinit(rt);
-        self.proj.deinit(rt);
-        self.fc1.deinit(rt);
-        self.fc2.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 

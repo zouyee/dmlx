@@ -117,10 +117,7 @@ pub const Qwen3OmniConfig = struct {
         cfg.im_start_token_id = jh.getInt(u32, root, "im_start_token_id", cfg.im_start_token_id);
         cfg.im_end_token_id = jh.getInt(u32, root, "im_end_token_id", cfg.im_end_token_id);
 
-        if (jh.getObject(root, "quantization") orelse jh.getObject(root, "quantization_config")) |q| {
-            cfg.quant_bits = jh.getInt(u8, q, "bits", cfg.quant_bits);
-            cfg.quant_group_size = jh.getInt(i32, q, "group_size", cfg.quant_group_size);
-        } else {
+        if (!jh.parseQuantConfig(root, &cfg.quant_bits, &cfg.quant_group_size)) {
             cfg.quant_bits = 0;
         }
 

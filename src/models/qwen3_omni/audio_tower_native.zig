@@ -22,6 +22,7 @@ const MmContext = mm_mod.MmContext;
 const FdPool = st_mod.FdPool;
 const AudioEncoderConfig = config_mod.AudioEncoderConfig;
 const NativeLinear = vw.VisionLinear;
+const NativeNorm = vw.VisionNorm;
 const loadRaw = nw.loadRawBuf;
 
 pub fn featExtractOutputLen(input_len: usize) usize {
@@ -42,8 +43,7 @@ const NativeConv2d = struct {
     cout: i32 = 0,
 
     fn deinit(self: *NativeConv2d, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.b);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn load(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8, expected_in_c: usize) !NativeConv2d {
@@ -135,29 +135,17 @@ const NativeConv2d = struct {
 };
 
 const NativeAudioLayer = struct {
-    ln1_w: Buf = .{},
-    ln1_b: Buf = .{},
+    ln1: NativeNorm = .{},
     q_proj: NativeLinear = .{},
     k_proj: NativeLinear = .{},
     v_proj: NativeLinear = .{},
     out_proj: NativeLinear = .{},
-    ln2_w: Buf = .{},
-    ln2_b: Buf = .{},
+    ln2: NativeNorm = .{},
     fc1: NativeLinear = .{},
     fc2: NativeLinear = .{},
-    ln_is_bf16: bool = true,
 
     fn deinit(self: *NativeAudioLayer, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.ln1_w);
-        rt.freeBuf(&self.ln1_b);
-        self.q_proj.deinit(rt);
-        self.k_proj.deinit(rt);
-        self.v_proj.deinit(rt);
-        self.out_proj.deinit(rt);
-        rt.freeBuf(&self.ln2_w);
-        rt.freeBuf(&self.ln2_b);
-        self.fc1.deinit(rt);
-        self.fc2.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -172,9 +160,7 @@ pub const AudioTowerNative = struct {
     conv2d3: NativeConv2d,
     conv_out: NativeLinear,
     layers: []NativeAudioLayer,
-    ln_post_w: Buf,
-    ln_post_b: Buf,
-    ln_post_bf16: bool,
+    ln_post: NativeNorm,
     proj1: NativeLinear,
     proj2: NativeLinear,
 
@@ -206,11 +192,8 @@ pub const AudioTowerNative = struct {
         var conv_out = try NativeLinear.load(rt, idx, pool, "", "thinker.audio_tower.conv_out", false);
         errdefer conv_out.deinit(rt);
 
-        const lnp_info = idx.get("thinker.audio_tower.ln_post.weight") orelse return error.MissingTensor;
-        var ln_post_w = try loadRaw(rt, idx, pool, "thinker.audio_tower.ln_post.weight");
-        errdefer rt.freeBuf(&ln_post_w);
-        var ln_post_b = try loadRaw(rt, idx, pool, "thinker.audio_tower.ln_post.bias");
-        errdefer rt.freeBuf(&ln_post_b);
+        var ln_post = try NativeNorm.loadWithBias(rt, idx, pool, "", "thinker.audio_tower.ln_post");
+        errdefer ln_post.deinit(rt);
         var proj1 = try NativeLinear.load(rt, idx, pool, "", "thinker.audio_tower.proj1", true);
         errdefer proj1.deinit(rt);
         var proj2 = try NativeLinear.load(rt, idx, pool, "", "thinker.audio_tower.proj2", true);
@@ -225,20 +208,14 @@ pub const AudioTowerNative = struct {
 
         var b: [256]u8 = undefined;
         for (0..cfg.encoder_layers) |li| {
-            const ln1_name = try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm.weight", .{li});
-            const ln1_info = idx.get(ln1_name) orelse return error.MissingTensor;
-            var blk = NativeAudioLayer{
-                .ln_is_bf16 = (ln1_info.dtype == .BF16),
-            };
+            var blk = NativeAudioLayer{};
             errdefer blk.deinit(rt);
-            blk.ln1_w = try loadRaw(rt, idx, pool, ln1_name);
-            blk.ln1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm.bias", .{li}));
+            blk.ln1 = try NativeNorm.loadWithBias(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm", .{li}));
             blk.q_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.q_proj", .{li}), true);
             blk.k_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.k_proj", .{li}), true);
             blk.v_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.v_proj", .{li}), true);
             blk.out_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.out_proj", .{li}), true);
-            blk.ln2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.weight", .{li}));
-            blk.ln2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.bias", .{li}));
+            blk.ln2 = try NativeNorm.loadWithBias(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm", .{li}));
             blk.fc1 = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc1", .{li}), true);
             blk.fc2 = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc2", .{li}), true);
             layers[li] = blk;
@@ -255,9 +232,7 @@ pub const AudioTowerNative = struct {
             .conv2d3 = conv2d3,
             .conv_out = conv_out,
             .layers = layers,
-            .ln_post_w = ln_post_w,
-            .ln_post_b = ln_post_b,
-            .ln_post_bf16 = (lnp_info.dtype == .BF16),
+            .ln_post = ln_post,
             .proj1 = proj1,
             .proj2 = proj2,
         };
@@ -267,8 +242,7 @@ pub const AudioTowerNative = struct {
     pub fn deinit(self: *AudioTowerNative) void {
         self.proj2.deinit(self.rt);
         self.proj1.deinit(self.rt);
-        self.rt.freeBuf(&self.ln_post_b);
-        self.rt.freeBuf(&self.ln_post_w);
+        self.ln_post.deinit(self.rt);
         for (self.layers) |*l| l.deinit(self.rt);
         self.allocator.free(self.layers);
         self.conv_out.deinit(self.rt);
@@ -426,20 +400,20 @@ pub const AudioTowerNative = struct {
             try self.mm.add(&b_h, &b_pos, &b_h, n_i32 * d_i32);
 
             for (self.layers) |*layer| {
-                try self.mm.layerNorm(&b_h, &layer.ln1_w, &layer.ln1_b, &b_norm, n_i32, d_i32, 1e-5, layer.ln_is_bf16);
+                try self.mm.layerNorm(&b_h, &layer.ln1.w, &layer.ln1.b, &b_norm, n_i32, d_i32, 1e-5, layer.ln1.is_bf16);
                 try layer.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
                 try layer.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
                 try layer.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
                 try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh, nh, hd, scale, window_aftercnn, null, 0);
                 try layer.out_proj.apply(&self.mm, &b_attn, &b_h, n_i32, true);
 
-                try self.mm.layerNorm(&b_h, &layer.ln2_w, &layer.ln2_b, &b_norm, n_i32, d_i32, 1e-5, layer.ln_is_bf16);
+                try self.mm.layerNorm(&b_h, &layer.ln2.w, &layer.ln2.b, &b_norm, n_i32, d_i32, 1e-5, layer.ln2.is_bf16);
                 try layer.fc1.apply(&self.mm, &b_norm, &b_ffn, n_i32, false);
                 try self.mm.act(&b_ffn, &b_ffn, n_i32 * @as(i32, @intCast(ffn_dim)), .gelu_exact);
                 try layer.fc2.apply(&self.mm, &b_ffn, &b_h, n_i32, true);
             }
 
-            try self.mm.layerNorm(&b_h, &self.ln_post_w, &self.ln_post_b, &b_norm, n_i32, d_i32, 1e-5, self.ln_post_bf16);
+            try self.mm.layerNorm(&b_h, &self.ln_post.w, &self.ln_post.b, &b_norm, n_i32, d_i32, 1e-5, self.ln_post.is_bf16);
             try self.proj1.apply(&self.mm, &b_norm, &b_p1, n_i32, false);
             try self.mm.act(&b_p1, &b_p1, n_i32 * d_i32, .gelu_exact);
             try self.proj2.apply(&self.mm, &b_p1, &b_out, n_i32, false);

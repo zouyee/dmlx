@@ -19,15 +19,7 @@
 //!   so subsequent runs skip cold-start exploration.
 
 const std = @import("std");
-const builtin = @import("builtin");
-
-extern "c" fn sysctlbyname(
-    name: [*:0]const u8,
-    oldp: ?*anyopaque,
-    oldlenp: *usize,
-    newp: ?*const anyopaque,
-    newlen: usize,
-) c_int;
+const expert_residency = @import("expert_residency.zig");
 
 pub const MAX_BATCH: usize = 16;
 pub const MAX_DRAFT: usize = 7;
@@ -588,14 +580,12 @@ fn parseRamGbFromSig(sig: []const u8) usize {
 
 fn detectHardwareSignature(out: *[96]u8) usize {
     var brand: [64]u8 = .{0} ** 64;
-    var brand_len: usize = brand.len - 1;
-    var mem_bytes: u64 = 0;
-    var mem_len: usize = @sizeOf(u64);
-    if (builtin.os.tag == .macos) {
-        _ = sysctlbyname("machdep.cpu.brand_string", &brand, &brand_len, null, 0);
-        _ = sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0);
-    }
-    const raw_brand = std.mem.sliceTo(&brand, 0);
+    var brand_len: usize = 0;
+    const raw_brand = if (expert_residency.readSysctlString("machdep.cpu.brand_string", brand[0 .. brand.len - 1], &brand_len))
+        brand[0..brand_len]
+    else
+        "";
+    const mem_bytes = expert_residency.detectTotalRamBytes();
     const gib: u64 = if (mem_bytes > 0) (mem_bytes + (1 << 29)) >> 30 else 0;
 
     var len: usize = 0;

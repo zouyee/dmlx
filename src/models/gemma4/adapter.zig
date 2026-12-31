@@ -14,6 +14,7 @@ pub const vision_native_mod = @import("vision_native.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
 const vis_mixin = @import("../common/vision_adapter_mixin.zig");
+const runtime_config = @import("../../runtime_config.zig");
 
 const ModelVTable = generation.ModelVTable;
 const ModelConfig = generation.ModelConfig;
@@ -34,14 +35,7 @@ pub const gemma4_stop_protocol = generation.StopProtocol{
 };
 
 fn effectiveMaxSoftTokens(vcfg: config_mod.Gemma4VisionConfig) usize {
-    if (std.c.getenv("DMLX_GEMMA4_MAX_SOFT_TOKENS")) |ptr| {
-        const raw = std.mem.span(ptr);
-        if (std.fmt.parseInt(usize, raw, 10)) |v| {
-            return std.math.clamp(v, 70, 1120);
-        } else |err| {
-            std.log.warn("[gemma4] ignoring invalid DMLX_GEMMA4_MAX_SOFT_TOKENS='{s}': {}", .{ raw, err });
-        }
-    }
+    if (runtime_config.envUsize("DMLX_GEMMA4_MAX_SOFT_TOKENS")) |v| return std.math.clamp(v, 70, 1120);
     return vcfg.default_output_length;
 }
 

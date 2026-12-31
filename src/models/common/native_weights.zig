@@ -961,7 +961,8 @@ pub fn loadRawQ4(
 }
 
 /// Concatenate `{pfx}{base}.{weight,scales,biases}` tensors along axis 0, optionally
-/// zero-padding rows up to `pad_rows` (used by Qwen4 HC/shared_expert alignments).
+/// zero-padding rows up to `pad_rows` (used by Qwen4 HC/shared_expert alignments)
+/// and recording each part's row count into `out_rows` when non-null.
 pub fn loadConcatQ4Padded(
     comptime Q4Type: type,
     rt: *MetalRuntime,
@@ -970,16 +971,19 @@ pub fn loadConcatQ4Padded(
     pfx: []const u8,
     bases: []const []const u8,
     pad_rows: usize,
+    out_rows: ?[]i32,
 ) !Q4Type {
-    var names_buf: [4][256]u8 = undefined;
-    var names: [4][]const u8 = undefined;
+    var names_buf: [8][320]u8 = undefined;
+    var names: [8][]const u8 = undefined;
     var total_n: usize = 0;
     var k: i32 = 0;
     for (bases, 0..) |base, i| {
         const wn = try std.fmt.bufPrint(&names_buf[i], "{s}{s}.weight", .{ pfx, base });
-        const wi = idx.get(wn) orelse return error.TensorNotFound;
+        const wi = idx.get(wn) orelse return error.MissingTensor;
         if (i == 0) k = @intCast(wi.shape[1] * 8);
-        total_n += @intCast(wi.shape[0]);
+        const rows: usize = @intCast(wi.shape[0]);
+        if (out_rows) |r| r[i] = @intCast(rows);
+        total_n += rows;
     }
     const final_n = @max(pad_rows, total_n);
     var q: Q4Type = .{ .k = k, .n = @intCast(final_n) };
@@ -993,7 +997,7 @@ pub fn loadConcatQ4Padded(
         var row_bytes: usize = 0;
         for (bases, 0..) |base, i| {
             names[i] = try std.fmt.bufPrint(&names_buf[i], "{s}{s}.{s}", .{ pfx, base, field });
-            const info = idx.get(names[i]) orelse return error.TensorNotFound;
+            const info = idx.get(names[i]) orelse return error.MissingTensor;
             if (i == 0) row_bytes = @intCast(info.data_len / info.shape[0]);
             used_bytes += @intCast(info.data_len);
         }
@@ -1019,36 +1023,45 @@ pub fn loadConcatQ4(
     idx: *const sf.TensorIndex,
     pool: *sf.FdPool,
     base: []const u8,
-    comptime parts: []const []const u8,
+    parts: []const []const u8,
     k: i32,
     n: i32,
 ) !Q4Type {
-    var names_buf: [parts.len][320]u8 = undefined;
-    var names: [parts.len][]const u8 = undefined;
-    var q: Q4Type = .{ .k = k, .n = n };
-    errdefer {
-        rt.freeBuf(&q.w);
-        rt.freeBuf(&q.scales);
-        rt.freeBuf(&q.biases);
-    }
-    inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
-        var total: usize = 0;
-        inline for (parts, 0..) |part, i| {
-            names[i] = try std.fmt.bufPrint(&names_buf[i], "{s}.{s}.{s}", .{ base, part, field });
-            const info = idx.get(names[i]) orelse return error.MissingTensor;
-            total += @intCast(info.data_len);
-        }
-        var buf = try rt.allocBuf(total, false);
-        errdefer rt.freeBuf(&buf);
-        try idx.loadConcatAxis0Into(pool, &names, @as([*]u8, @ptrCast(buf.ptr().?))[0..total]);
-        switch (fi) {
-            0 => q.w = buf,
-            1 => q.scales = buf,
-            2 => q.biases = buf,
-            else => unreachable,
-        }
-    }
+    var pfx_buf: [256]u8 = undefined;
+    const pfx = try std.fmt.bufPrint(&pfx_buf, "{s}.", .{base});
+    var q = try loadConcatQ4Padded(Q4Type, rt, idx, pool, pfx, parts, 0, null);
+    q.k = k;
+    q.n = n;
     return q;
+}
+
+pub fn loadExpF32Buf(
+    alloc: std.mem.Allocator,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    name: []const u8,
+    negate: bool,
+) !DmlxBuf {
+    var buf = try loadF32Buf(alloc, rt, idx, pool, name);
+    const dst = buf.asSlice(f32);
+    for (dst) |*v| v.* = if (negate) -@exp(v.*) else @exp(v.*);
+    return buf;
+}
+
+pub fn loadTransposedF32Buf(
+    alloc: std.mem.Allocator,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    name: []const u8,
+    rows: usize,
+    cols: usize,
+) !DmlxBuf {
+    var buf = try rt.allocBuf(rows * cols * @sizeOf(f32), false);
+    errdefer rt.freeBuf(&buf);
+    try idx.loadTransposedToF32Into(pool, name, rows, cols, buf.asSlice(f32), alloc);
+    return buf;
 }
 
 /// Interleaves per-expert `{switch_prefix}.gate_proj` `[E, I, ...]` and `up_proj` `[E, I, ...]`

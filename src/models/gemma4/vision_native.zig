@@ -244,19 +244,7 @@ const Gemma4VisBlock = struct {
     down_proj: NativeLinear = .{},
 
     fn deinit(self: *Gemma4VisBlock, rt: *MetalRuntime) void {
-        self.input_ln.deinit(rt);
-        self.post_attn_ln.deinit(rt);
-        self.pre_ffn_ln.deinit(rt);
-        self.post_ffn_ln.deinit(rt);
-        self.q_norm.deinit(rt);
-        self.k_norm.deinit(rt);
-        self.q_proj.deinit(rt);
-        self.k_proj.deinit(rt);
-        self.v_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        self.gate_proj.deinit(rt);
-        self.up_proj.deinit(rt);
-        self.down_proj.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 

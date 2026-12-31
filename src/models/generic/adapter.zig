@@ -18,6 +18,7 @@ const ts_mod = @import("../../native_loader/tensor_store.zig");
 const graph_mod = @import("../common/graph_engine.zig");
 const runner_mod = @import("../common/generic_runner.zig");
 const jh = @import("../common/json_helpers.zig");
+const runtime_config = @import("../../runtime_config.zig");
 
 const ModelVTable = generation.ModelVTable;
 
@@ -42,18 +43,7 @@ fn appendUniqueStop(allocator: std.mem.Allocator, list: *std.ArrayList(u32), tok
 }
 
 fn collectJsonEos(allocator: std.mem.Allocator, obj: std.json.ObjectMap, out: *std.ArrayList(u32)) !void {
-    const val = obj.get("eos_token_id") orelse return;
-    switch (val) {
-        .integer => |i| if (i >= 0) try appendUniqueStop(allocator, out, @intCast(i)),
-        .array => |arr| {
-            for (arr.items) |item| {
-                if (item == .integer and item.integer >= 0) {
-                    try appendUniqueStop(allocator, out, @intCast(item.integer));
-                }
-            }
-        },
-        else => {},
-    }
+    if (obj.get("eos_token_id")) |val| try jh.appendEosList(allocator, out, val);
 }
 
 fn inferToolProtocol(arch_or_type: []const u8) generation.ToolCallProtocol {
@@ -62,15 +52,7 @@ fn inferToolProtocol(arch_or_type: []const u8) generation.ToolCallProtocol {
 }
 
 fn defaultMaxSeq(raw_max: usize) usize {
-    var cap: usize = 8192;
-    if (std.c.getenv("DMLX_GENERIC_MAX_SEQ")) |ptr| {
-        const s = std.mem.span(ptr);
-        if (std.fmt.parseInt(usize, s, 10)) |v| {
-            cap = std.math.clamp(v, 64, 131_072);
-        } else |err| {
-            std.log.warn("[generic] ignoring invalid DMLX_GENERIC_MAX_SEQ='{s}': {}", .{ s, err });
-        }
-    }
+    const cap: usize = if (runtime_config.envUsize("DMLX_GENERIC_MAX_SEQ")) |v| std.math.clamp(v, 64, 131_072) else 8192;
     if (raw_max == 0) return cap;
     return @min(raw_max, cap);
 }
@@ -145,9 +127,7 @@ pub fn parseRecipeFromConfigJson(
 
     var quant_bits: u32 = 0;
     var quant_group_size: u32 = 0;
-    if (jh.getObject(root_obj, "quantization") orelse jh.getObject(root_obj, "quantization_config")) |q| {
-        quant_bits = jh.getInt(u32, q, "bits", 0);
-        quant_group_size = jh.getInt(u32, q, "group_size", 0);
+    if (jh.parseQuantConfig(root_obj, &quant_bits, &quant_group_size)) {
         if (quant_bits != 0 and quant_bits != 4 and quant_bits != 8) return error.UnsupportedQuantization;
         if (quant_group_size != 0 and quant_group_size != 16 and quant_group_size != 32 and quant_group_size != 64 and quant_group_size != 128) return error.UnsupportedQuantization;
     }

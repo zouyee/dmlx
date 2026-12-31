@@ -138,9 +138,7 @@ const NativeExperts = struct {
     is_mxfp8: i32 = 0,
 
     fn deinit(self: *NativeExperts, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.global_scale);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeExperts) ink2_nv.Ink2Nvfp4ExpertsView {
@@ -163,8 +161,7 @@ const NativeMsgGates = struct {
     rank: i32 = 0,
 
     fn deinit(self: *NativeMsgGates, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.down_proj);
-        rt.freeBuf(&self.gate_proj);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn toView(self: *const NativeMsgGates) ink2_nv.Ink2MsgGateView {
@@ -215,29 +212,7 @@ const NativeLayerWeights = struct {
     mlp_msg_gate: NativeMsgGates = .{},
 
     fn deinit(self: *NativeLayerWeights, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.attn_input_query_f32);
-        rt.freeBuf(&self.mlp_input_query_f32);
-        rt.freeBuf(&self.q_ln_f32);
-        if (!self.is_local) {
-            rt.freeBuf(&self.k_ln_f32);
-            rt.freeBuf(&self.v_ln_f32);
-        }
-        rt.freeBuf(&self.post_attn_ln_f32);
-        self.in_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        rt.freeBuf(&self.rel_logits_proj_bf16);
-        rt.freeBuf(&self.q_l2_clip_scale_bf16);
-        rt.freeBuf(&self.rel_l2_clip_scale_bf16);
-        rt.freeBuf(&self.k_sconv_w);
-        rt.freeBuf(&self.v_sconv_w);
-        rt.freeBuf(&self.post_attn_conv_w_bf16);
-        rt.freeBuf(&self.post_mlp_conv_w_bf16);
-        rt.freeBuf(&self.router_w_f32);
-        rt.freeBuf(&self.router_bias_f32);
-        self.gate_up_experts.deinit(rt);
-        self.down_experts.deinit(rt);
-        self.qkv_msg_gates.deinit(rt);
-        self.mlp_msg_gate.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -747,13 +722,7 @@ pub const Inkling2NativeRunner = struct {
             routed_bytes += ld.down_experts.w.nbytes + ld.down_experts.scales.nbytes + ld.down_experts.global_scale.nbytes;
         }
         const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
-        if (!res_plan.pin_routed_experts) {
-            std.log.info("[inkling2_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): routed experts unpinned from MTLResidencySet", .{
-                res_plan.model_bytes / (1024 * 1024),
-                res_plan.routed_expert_bytes / (1024 * 1024),
-                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
-            });
-        }
+        res_plan.logIfUnpinned("inkling2_native");
 
         const desc: ink2_nv.Ink2ModelDesc = .{
             .num_physical_layers = @intCast(cfg.num_hidden_layers),
@@ -2323,38 +2292,11 @@ fn loadFusedInProj(
     const global_parts = [_][]const u8{ "q_proj", "r_proj", "gate_proj", "sink_proj", "k_proj", "k_sconv.weight_proj", "v_proj", "v_sconv.weight_proj" };
     const parts: []const []const u8 = if (local) &local_parts else &global_parts;
 
-    var names_storage: [8][256]u8 = undefined;
-    var name_slices: [8][]const u8 = undefined;
+    var pfx_buf: [256]u8 = undefined;
+    const pfx = try std.fmt.bufPrint(&pfx_buf, "{s}.", .{sa});
     var rows: [8]i32 = .{0} ** 8;
-    var total_n: i32 = 0;
-
-    for (parts, 0..) |part, i| {
-        name_slices[i] = try std.fmt.bufPrint(&names_storage[i], "{s}.{s}.weight", .{ sa, part });
-        const info = idx.get(name_slices[i]) orelse return error.MissingTensor;
-        rows[i] = @intCast(info.shape[0]);
-        total_n += rows[i];
-    }
-
-    var q: NativeQ4 = .{ .k = hidden, .n = total_n };
-    errdefer q.deinit(rt);
-
-    inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
-        var total_bytes: usize = 0;
-        for (parts, 0..) |part, i| {
-            name_slices[i] = try std.fmt.bufPrint(&names_storage[i], "{s}.{s}.{s}", .{ sa, part, field });
-            const info = idx.get(name_slices[i]) orelse return error.MissingTensor;
-            total_bytes += @intCast(info.data_len);
-        }
-        var buf = try rt.allocBuf(total_bytes, false);
-        errdefer rt.freeBuf(&buf);
-        try idx.loadConcatAxis0Into(pool, name_slices[0..parts.len], @as([*]u8, @ptrCast(buf.ptr().?))[0..total_bytes]);
-        switch (fi) {
-            0 => q.w = buf,
-            1 => q.scales = buf,
-            2 => q.biases = buf,
-            else => unreachable,
-        }
-    }
+    var q = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, parts, 0, rows[0..parts.len]);
+    q.k = hidden;
 
     lw.in_proj = q;
     lw.in_q = rows[0];

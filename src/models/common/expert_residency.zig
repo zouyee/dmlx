@@ -43,6 +43,16 @@ pub const ExpertResidencyPlan = struct {
     lrfu_cache_mb: usize,
     /// Whether routed expert buffers should be pinned in `MTLResidencySet`.
     pin_routed_experts: bool,
+
+    pub fn logIfUnpinned(self: *const ExpertResidencyPlan, tag: []const u8) void {
+        if (self.pin_routed_experts) return;
+        std.log.info("[{s}] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): routed experts unpinned from MTLResidencySet", .{
+            tag,
+            self.model_bytes / (1024 * 1024),
+            self.routed_expert_bytes / (1024 * 1024),
+            self.total_ram_bytes / (1024 * 1024 * 1024),
+        });
+    }
 };
 
 pub fn readSysctlString(name: [*:0]const u8, buf: []u8, out_len: *usize) bool {

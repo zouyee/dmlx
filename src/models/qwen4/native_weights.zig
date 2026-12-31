@@ -34,9 +34,7 @@ pub const NativeHc = struct {
     has_inject: bool = false,
 
     pub fn deinit(self: *NativeHc, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.hc_norm);
-        self.down.deinit(rt);
-        self.up.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     pub fn toView(self: *const NativeHc) qwen4_nv.Qwen4HcView {
@@ -93,12 +91,7 @@ pub const NativeGdn = struct {
     norm_w: Buf = .{},
 
     pub fn deinit(self: *NativeGdn, rt: *MetalRuntime) void {
-        self.in_proj_all.deinit(rt);
-        self.out_proj.deinit(rt);
-        rt.freeBuf(&self.conv_w_f32);
-        rt.freeBuf(&self.neg_exp_a_log);
-        rt.freeBuf(&self.dt_bias);
-        rt.freeBuf(&self.norm_w);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -113,11 +106,7 @@ pub const NativeFullAttn = struct {
     raw_k_off: i32 = 0,
 
     pub fn deinit(self: *NativeFullAttn, rt: *MetalRuntime) void {
-        self.qkv_idx_proj.deinit(rt);
-        self.o_proj.deinit(rt);
-        rt.freeBuf(&self.q_norm);
-        rt.freeBuf(&self.k_norm);
-        rt.freeBuf(&self.idx_q_norm);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -141,11 +130,7 @@ pub const NativeMoE = struct {
     sh_down: NativeQ4 = .{}, // [2048, 512] Q4
 
     pub fn deinit(self: *NativeMoE, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.router_w_bf16);
-        self.sw_gate_up.deinit(rt);
-        self.sw_down.deinit(rt);
-        self.sh_gate_up.deinit(rt);
-        self.sh_down.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -493,7 +478,7 @@ fn loadHc(
 
     const down_base = try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base});
     const pad_rows: usize = if (has_inject) 288 else 0;
-    var down = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &.{down_base}, pad_rows);
+    var down = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &.{down_base}, pad_rows, null);
     errdefer down.deinit(rt);
 
     var ub: [256]u8 = undefined;
@@ -588,7 +573,7 @@ fn loadGdn(
         try std.fmt.bufPrint(&b2, "model.layers.{d}.linear_attn.in_proj_a", .{layer_idx}),
         try std.fmt.bufPrint(&b3, "model.layers.{d}.linear_attn.in_proj_b", .{layer_idx}),
     };
-    var in_proj_all = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &bases, 0);
+    var in_proj_all = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &bases, 0, null);
     errdefer in_proj_all.deinit(rt);
 
     var nb: [256]u8 = undefined;
@@ -596,41 +581,18 @@ fn loadGdn(
     errdefer out_proj.deinit(rt);
 
     const qkv_dim: usize = @intCast(cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim);
-    const hv: usize = @intCast(cfg.linear_num_value_heads);
 
-    // conv1d.weight [qkv_dim, 4, 1] bf16 -> [4, qkv_dim] f32
-    var conv_w_f32 = try rt.allocBuf(4 * qkv_dim * @sizeOf(f32), false);
+    // conv1d.weight [qkv_dim, 4, 1] -> [4, qkv_dim] f32
+    var conv_w_f32 = try nw.loadTransposedF32Buf(allocator, rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.conv1d.weight", .{ pfx, layer_idx }), qkv_dim, 4);
     errdefer rt.freeBuf(&conv_w_f32);
-    {
-        const cname = try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.conv1d.weight", .{ pfx, layer_idx });
-        const raw = try allocator.alloc(u16, qkv_dim * 4);
-        defer allocator.free(raw);
-        try idx.preadInto(pool, cname, std.mem.sliceAsBytes(raw));
-        const dst = conv_w_f32.asSlice(f32);
-        for (0..4) |j| {
-            for (0..qkv_dim) |ch| {
-                dst[j * qkv_dim + ch] = @bitCast(@as(u32, raw[ch * 4 + j]) << 16);
-            }
-        }
-    }
 
     // neg_exp_a_log = -exp(f32(A_log))
-    var neg_exp_a_log = try rt.allocBuf(hv * @sizeOf(f32), false);
+    var neg_exp_a_log = try nw.loadExpF32Buf(allocator, rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.A_log", .{ pfx, layer_idx }), true);
     errdefer rt.freeBuf(&neg_exp_a_log);
-    {
-        const aname = try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.A_log", .{ pfx, layer_idx });
-        const dst = neg_exp_a_log.asSlice(f32);
-        try idx.loadAsF32Into(pool, aname, dst, allocator);
-        for (dst) |*v| v.* = -@exp(v.*);
-    }
 
     // dt_bias as f32
-    var dt_bias = try rt.allocBuf(hv * @sizeOf(f32), false);
+    var dt_bias = try nw.loadF32Buf(allocator, rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.dt_bias", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&dt_bias);
-    {
-        const dname = try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.dt_bias", .{ pfx, layer_idx });
-        try idx.loadAsF32Into(pool, dname, dt_bias.asSlice(f32), allocator);
-    }
 
     var norm_w = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.linear_attn.norm.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&norm_w);
@@ -665,7 +627,7 @@ fn loadFullAttn(
         try std.fmt.bufPrint(&b2, "model.layers.{d}.self_attn.v_proj", .{layer_idx}),
         try std.fmt.bufPrint(&b3, "model.layers.{d}.self_attn.indexer.index_qk_proj", .{layer_idx}),
     };
-    var qkv_idx_proj = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &bases, 0);
+    var qkv_idx_proj = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &bases, 0, null);
     errdefer qkv_idx_proj.deinit(rt);
 
     var nb: [256]u8 = undefined;
@@ -726,7 +688,7 @@ fn loadMoE(
         try std.fmt.bufPrint(&b1, "model.layers.{d}.mlp.shared_expert.up_proj", .{layer_idx}),
         try std.fmt.bufPrint(&b2, "model.layers.{d}.mlp.shared_expert_gate", .{layer_idx}),
     };
-    var sh_gu = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &sh_bases, 1056);
+    var sh_gu = try nw.loadConcatQ4Padded(NativeQ4, rt, idx, pool, pfx, &sh_bases, 1056, null);
     errdefer sh_gu.deinit(rt);
 
     var sh_d = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.shared_expert.down_proj", .{layer_idx}));

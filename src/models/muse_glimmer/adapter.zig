@@ -14,6 +14,7 @@ pub const vision_native_mod = @import("vision_native.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_adapter = @import("../common/native_adapter.zig");
 const vis_mixin = @import("../common/vision_adapter_mixin.zig");
+const runtime_config = @import("../../runtime_config.zig");
 
 const ModelVTable = generation.ModelVTable;
 const ModelConfig = generation.ModelConfig;
@@ -36,15 +37,10 @@ pub const muse_stop_protocol = generation.StopProtocol{
 const default_max_vision_patches: i64 = 4096;
 
 fn maxVisionPixels(vcfg: config_mod.MuseGlimmerVisionConfig) i64 {
-    var max_patches: i64 = default_max_vision_patches;
-    if (std.c.getenv("DMLX_MUSE_MAX_VISION_PATCHES")) |ptr| {
-        const raw = std.mem.span(ptr);
-        if (std.fmt.parseInt(i64, raw, 10)) |v| {
-            max_patches = std.math.clamp(v, 256, 16_384);
-        } else |err| {
-            std.log.warn("[MuseGlimmer] ignoring invalid DMLX_MUSE_MAX_VISION_PATCHES='{s}': {}", .{ raw, err });
-        }
-    }
+    const max_patches: i64 = if (runtime_config.envUsize("DMLX_MUSE_MAX_VISION_PATCHES")) |v|
+        @intCast(std.math.clamp(v, 256, 16_384))
+    else
+        default_max_vision_patches;
     const p: i64 = @intCast(vcfg.patch_size);
     return max_patches * p * p;
 }
