@@ -1582,7 +1582,7 @@ fn qwen38VerifyTreeImpl(
                     pkv.sealed_blocks,
                     tail_len,
                     tail_len + @as(u32, @intCast(L_a)),
-                    L_a <= 8,
+                    if (L_a <= 8) .verify_tree else .verify_chain,
                     scale,
                     1,
                 )) {
@@ -2631,7 +2631,7 @@ fn encodeQ38PrefillMixer(
                 n_sealed,
                 tail_len,
                 total_stage,
-                false,
+                .prefill,
                 scale,
                 1,
             )) return false;

@@ -2726,6 +2726,27 @@ pub const PagedKvStore = struct {
         return true;
     }
 
+    pub const SdpaMode = enum {
+        prefill,
+        verify_chain,
+        verify_tree,
+    };
+
+    pub fn shouldUseModeASparsePrefill(
+        self: *const PagedKvStore,
+        mode: SdpaMode,
+        S: u32,
+        n_blocks: u32,
+        n_heads: u32,
+    ) bool {
+        if (mode != .prefill) return false;
+        if (!self.usePrefillMma(S, n_blocks, false, n_heads)) return false;
+        if (self.geom.index_kind != .hadamard_dc_box) return false;
+        const sparse_thresh = sparsePrefillThresholdBlocks();
+        const sparse_topk = sparsePrefillTopkBlocks();
+        return n_blocks > sparse_thresh and n_blocks > sparse_topk;
+    }
+
     /// Encodes Split-K Paged Hadamard-Q8 SDPA + inverse FWHT merge in `SDPA_TILE_S`-row tiles
     /// directly inside an active Metal compute encoder (zero CB split in Mode A; optional
     /// Mode B DC-Box Top-K + cold fetch when `ly.cold_block_count > 0` and `cb_p != null`).
@@ -2753,11 +2774,12 @@ pub const PagedKvStore = struct {
         n_blocks: u32,
         tail_len: u32,
         tail_cap: u32,
-        is_tree: bool,
+        mode: SdpaMode,
         attn_scale: f32,
         enc_concurrent: c_int,
     ) bool {
         if (S == 0) return true;
+        const is_tree = (mode == .verify_tree);
         const ly = &self.layers[layer_idx];
         const hd: usize = self.geom.head_dim;
         const row_stride_bytes: usize = @as(usize, n_heads) * hd * @sizeOf(u16);
@@ -2784,9 +2806,7 @@ pub const PagedKvStore = struct {
 
         const mode_b_sparse = (want_mode_b and ly.cold_block_count > 0 and self.geom.index_kind == .hadamard_dc_box);
         if (!mode_b_sparse and self.usePrefillMma(S, n_blocks, is_tree, n_heads)) {
-            const sparse_thresh = sparsePrefillThresholdBlocks();
-            const sparse_topk = sparsePrefillTopkBlocks();
-            if (!is_tree and self.geom.index_kind == .hadamard_dc_box and n_blocks > sparse_thresh and n_blocks > sparse_topk) {
+            if (self.shouldUseModeASparsePrefill(mode, S, n_blocks, n_heads)) {
                 return self.encodeModeASparsePrefill(
                     enc_p,
                     cb_p,
@@ -2806,7 +2826,7 @@ pub const PagedKvStore = struct {
                     S,
                     n_heads,
                     n_blocks,
-                    sparse_topk,
+                    sparsePrefillTopkBlocks(),
                     tail_len,
                     tail_cap,
                     attn_scale,
@@ -3800,7 +3820,7 @@ test "PagedKvStore promoteFromHeadMajorSlabs and gated/ungated tiled SDPA parity
         store.sealed_blocks,
         store.tailLen(),
         store.tailLen(), // attend only promoted [0..37) tokens
-        true,
+        .verify_tree,
         scale,
         0,
     ));
@@ -4104,7 +4124,7 @@ test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offse
             store.sealed_blocks,
             0,
             0,
-            false,
+            .prefill,
             1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
             0,
         );
@@ -4297,7 +4317,7 @@ fn verifyPagedPrefillMmaParity(
         store.sealed_blocks,
         prior_tail,
         prior_tail + S,
-        false,
+        .prefill,
         scale,
         0,
     ));
@@ -4744,4 +4764,27 @@ test "PagedKvStore encodeSaveTailFromStage preserves post-seal tail rows (seal_n
             try std.testing.expectEqual(tvr_p[src_r * row_elems + e_i], tail_v[rot_r * row_elems + e_i]);
         }
     }
+}
+
+test "PagedKvStore.shouldUseModeASparsePrefill blocks verify_chain and verify_tree above 32K" {
+    var store: PagedKvStore = undefined;
+    store.geom = .{
+        .n_layers = 1,
+        .n_kv_heads = 4,
+        .head_dim = 256,
+        .index_kind = .hadamard_dc_box,
+    };
+    const blocks_48k: u32 = 3049;
+    const blocks_18k: u32 = 1145;
+    const n_heads: u32 = 24;
+
+    // Prefill above the 2048-block (32K) threshold enables Mode A sparse prefill; below stays dense.
+    try std.testing.expect(store.shouldUseModeASparsePrefill(.prefill, 512, blocks_48k, n_heads));
+    try std.testing.expect(!store.shouldUseModeASparsePrefill(.prefill, 512, blocks_18k, n_heads));
+
+    // Speculative decode verification (including Dual-SAM wide copy S=16) must never
+    // enter lossy Mode A sparse prefill, even though dense prefill MMA is eligible.
+    try std.testing.expect(store.usePrefillMma(16, blocks_48k, false, n_heads));
+    try std.testing.expect(!store.shouldUseModeASparsePrefill(.verify_chain, 16, blocks_48k, n_heads));
+    try std.testing.expect(!store.shouldUseModeASparsePrefill(.verify_tree, 8, blocks_48k, n_heads));
 }

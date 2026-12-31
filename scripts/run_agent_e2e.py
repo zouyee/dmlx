@@ -200,11 +200,13 @@ class LongCtxOutcome:
     cold_status: str = ""
     cold_pk_ok: bool = False
     cold_sk_ok: bool = False
+    cold_text: str = ""
     warm_wall_s: float = 0.0
     warm_cached_tokens: int = 0
     warm_status: str = ""
     warm_pk_ok: bool = False
     warm_sk_ok: bool = False
+    warm_text: str = ""
     l2_hits_delta: float = 0.0
     cancel_recovery_s: float = 0.0
     cancel_followup_status: str = ""
@@ -355,11 +357,13 @@ def run_long_ctx_suite(
         cold_status=cold["status"],
         cold_pk_ok=(pk in cold["text"]),
         cold_sk_ok=(sk in cold["text"]),
+        cold_text=cold["text"][:512],
         warm_wall_s=warm["wall_s"],
         warm_cached_tokens=warm_cached,
         warm_status=warm["status"],
         warm_pk_ok=(pk in warm["text"]),
         warm_sk_ok=(sk in warm["text"]),
+        warm_text=warm["text"][:512],
         l2_hits_delta=l2_delta,
         cancel_recovery_s=rec_s,
         cancel_followup_status=followup["status"],

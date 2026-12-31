@@ -767,7 +767,7 @@ fn omniDecodeStepImpl(
                 pkv_old_sealed,
                 pkv_tail_len,
                 @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0),
-                false,
+                .verify_chain,
                 0.08838834764831845,
                 0,
             )) return -4;
@@ -1217,7 +1217,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                     pkv_old_sealed,
                     pkv_tail_len,
                     @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0),
-                    false,
+                    .verify_chain,
                     0.08838834764831845,
                     0,
                 )) return -4;
@@ -1258,7 +1258,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                     pkv_old_sealed,
                     pkv_tail_len,
                     pkv_total_rows,
-                    false,
+                    .prefill,
                     0.08838834764831845,
                     0,
                 )) return -4;

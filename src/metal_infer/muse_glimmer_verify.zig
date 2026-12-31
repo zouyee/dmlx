@@ -1058,7 +1058,7 @@ fn encodeMuseGlobalPagedAttn(
         ce.runTg(eng.paged_psos.p_wht_rows, .{ eng.b_k, vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
         ce.runTgB(eng.paged_psos.p_wht_rows, .{ eng.b_v, vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
 
-        if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, eng.b_attn_bf16, 0, gated_desc, rows, nh, n_sealed, tail_len, total_stage, false, scale, 1)) return -1;
+        if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, eng.b_attn_bf16, 0, gated_desc, rows, nh, n_sealed, tail_len, total_stage, .prefill, scale, 1)) return -1;
         enc = enc_p.*.?;
         ce = vc.CmdEncoder.init(enc, ec);
         if (gated_desc == null) {
@@ -1074,7 +1074,7 @@ fn encodeMuseGlobalPagedAttn(
     ce.runTg(eng.paged_psos.p_wht_rows, .{ eng.b_k, vc.bo(ly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
     ce.runTgB(eng.paged_psos.p_wht_rows, .{ eng.b_v, vc.bo(ly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
 
-    if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, 0, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, eng.b_verify_parents, eng.b_attn_bf16, 0, gated_desc, rows, nh, n_sealed, tail_len, tail_len + rows, is_spec_verify, scale, 1)) return -1;
+    if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, 0, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, eng.b_verify_parents, eng.b_attn_bf16, 0, gated_desc, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, scale, 1)) return -1;
     enc = enc_p.*.?;
     ce = vc.CmdEncoder.init(enc, ec);
     if (gated_desc == null) {
