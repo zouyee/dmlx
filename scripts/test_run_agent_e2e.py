@@ -149,6 +149,8 @@ class TestRunAgentE2E(unittest.TestCase):
     def test_parse_dmlx_serve_pids(self) -> None:
         ps_out = (
             "  123 /usr/bin/python3 scripts/run_agent_e2e.py\n"
+            "  234 /bin/zsh -lc 'zig-out/bin/dmlx serve --port 8080 & python3 scripts/run_agent_e2e.py'\n"
+            "  345 sh -c 'pgrep -fl \"dmlx serve\"'\n"
             "  456 ./zig-out/bin/dmlx serve --model ~/models/Qwen4-35B-A3B-4bit --port 8080\n"
             "  789 /usr/local/bin/dmlx doctor\n"
             "  999 dmlx serve --model inkling\n"

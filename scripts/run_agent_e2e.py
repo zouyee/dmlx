@@ -139,8 +139,8 @@ def parse_dmlx_serve_pids(ps_output: str, exclude_pid: int | None = None) -> lis
             continue
         if exclude_pid is not None and pid == exclude_pid:
             continue
-        cmd = parts[1]
-        if re.search(r"(?:^|/|\s)dmlx\s+serve(?:\s|$)", cmd):
+        cmd = parts[1].strip()
+        if re.match(r"^(?:\S*/)?dmlx\s+serve(?:\s|$)", cmd):
             pids.append(pid)
     return pids
 
@@ -215,7 +215,7 @@ def _stream_responses_once(
     base_url: str,
     model_id: str,
     text: str,
-    max_output_tokens: int = 128,
+    max_output_tokens: int = 256,
     timeout_s: float = 420.0,
 ) -> dict[str, Any]:
     body = json.dumps(
