@@ -15,10 +15,47 @@ const config_mod = @import("config.zig");
 const state_mod = @import("state.zig");
 const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
+const structured_output = @import("structured_output.zig");
 const grammar_mod = @import("../grammar/mod.zig");
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
+
+pub const SamplingValidationError = error{
+    InvalidMaxTokens,
+    InvalidTemperature,
+    InvalidTopP,
+    InvalidTopK,
+    InvalidRepetitionPenalty,
+};
+
+pub const SamplingParams = struct {
+    max_tokens: ?u32 = null,
+    max_completion_tokens: ?u32 = null,
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    repetition_penalty: ?f32 = null,
+};
+
+pub fn validateSamplingParams(p: SamplingParams) SamplingValidationError!void {
+    if (p.max_tokens) |mt| if (mt == 0) return error.InvalidMaxTokens;
+    if (p.max_completion_tokens) |mt| if (mt == 0) return error.InvalidMaxTokens;
+    if (p.temperature) |t| if (!std.math.isFinite(t) or t < 0.0) return error.InvalidTemperature;
+    if (p.top_p) |tp| if (!std.math.isFinite(tp) or !(tp > 0.0 and tp <= 1.0)) return error.InvalidTopP;
+    if (p.top_k) |k| if (k == 0) return error.InvalidTopK;
+    if (p.repetition_penalty) |rp| if (!std.math.isFinite(rp) or rp <= 0.0) return error.InvalidRepetitionPenalty;
+}
+
+pub fn samplingErrorMessage(err: SamplingValidationError) []const u8 {
+    return switch (err) {
+        error.InvalidMaxTokens => "max_tokens must be >= 1",
+        error.InvalidTemperature => "temperature must be a finite number >= 0",
+        error.InvalidTopP => "top_p must be in the range (0, 1]",
+        error.InvalidTopK => "top_k must be >= 1",
+        error.InvalidRepetitionPenalty => "repetition_penalty must be a finite number > 0",
+    };
+}
 
 pub const RequestBuildOpts = struct {
     prompt_tokens: []const u32,
@@ -180,6 +217,79 @@ pub const EngineTurn = struct {
     /// stops referencing `req_state` before `deinit()`.
     pub fn abort(self: *EngineTurn) void {
         abortStream(self.req_state, self.allocator);
+    }
+
+    pub const CollectResult = struct {
+        text: []u8,
+        finish_reason: []const u8,
+        early_stopped: bool,
+    };
+
+    /// Drain a non-streaming turn into an owned buffer, optionally feeding a
+    /// `StructuredSplitter` (with early-stop on tool EOM) or forwarding chunks
+    /// to `on_chunk`. Completes abort + `waitDoneAndRecordMetrics` before return.
+    pub fn collectTurn(
+        self: *EngineTurn,
+        comptime style: FinishStyle,
+        structured: ?*structured_output.StructuredSplitter,
+        allow_early_stop: bool,
+        on_chunk: ?*const fn (*anyopaque, []const u8) anyerror!void,
+        on_chunk_ctx: *anyopaque,
+    ) !CollectResult {
+        var all_text = std.ArrayList(u8).empty;
+        errdefer all_text.deinit(self.allocator);
+        var finish_reason: []const u8 = if (style == .anthropic) "end_turn" else "stop";
+        var early_stopped = false;
+        const Ctx = struct {
+            allocator: std.mem.Allocator,
+            all_text: *std.ArrayList(u8),
+            structured: ?*structured_output.StructuredSplitter,
+            allow_early_stop: bool,
+            on_chunk: ?*const fn (*anyopaque, []const u8) anyerror!void,
+            on_chunk_ctx: *anyopaque,
+            finish_reason: *[]const u8,
+            early_stopped: *bool,
+            fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+                const txt = e.text();
+                if (txt.len > 0) {
+                    try c.all_text.appendSlice(c.allocator, txt);
+                    if (c.on_chunk) |cb| try cb(c.on_chunk_ctx, txt);
+                    if (c.structured) |sp| {
+                        try sp.feed(txt);
+                        if (c.allow_early_stop and !e.is_final and sp.shouldStop()) {
+                            c.early_stopped.* = true;
+                            c.finish_reason.* = if (style == .anthropic) "end_turn" else "stop";
+                            return true;
+                        }
+                    }
+                }
+                if (e.is_final) {
+                    c.finish_reason.* = mapFinishReason(e.finish_reason, style);
+                    return true;
+                }
+                return false;
+            }
+        };
+        var cctx = Ctx{
+            .allocator = self.allocator,
+            .all_text = &all_text,
+            .structured = structured,
+            .allow_early_stop = allow_early_stop,
+            .on_chunk = on_chunk,
+            .on_chunk_ctx = on_chunk_ctx,
+            .finish_reason = &finish_reason,
+            .early_stopped = &early_stopped,
+        };
+        self.drainEvents(null, &cctx, Ctx.onEvent) catch |err| {
+            if (on_chunk != null or err == error.OutOfMemory) return err;
+        };
+        if (early_stopped) self.abort();
+        self.waitDoneAndRecordMetrics();
+        return .{
+            .text = try all_text.toOwnedSlice(self.allocator),
+            .finish_reason = finish_reason,
+            .early_stopped = early_stopped,
+        };
     }
 
     /// Wait for the engine thread to finish post-generation bookkeeping and

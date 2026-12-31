@@ -91,38 +91,33 @@ pub fn handleResponses(
     defer allocator.free(msg_id);
 
     if (translated.stream) {
-        const parsed = try std.json.parseFromSlice(openai_mod.ChatCompletionRequest, allocator, translated.body, .{});
-        defer parsed.deinit();
-        try handleResponsesStream(allocator, io, state, connection, server_config, parsed.value, resp_id, msg_id, translated.store, translated.has_tools, status_out);
+        try handleResponsesStream(allocator, io, state, connection, server_config, translated.req, resp_id, msg_id, translated.store, status_out);
         return;
     }
 
-    const chat_response = try openai_mod.generateChatCompletion(allocator, io, state, connection, translated.body, server_config);
-    defer allocator.free(chat_response);
-
-    // generateChatCompletion reports validation/generation failures as an
-    // error body; pass those through, mapping the error type onto the HTTP
-    // status (server_error → 500, everything else → 400). Failed responses
-    // are retained in the store like completed ones (store=false opts out),
-    // matching the streaming path's response.failed retention.
-    if (std.mem.startsWith(u8, std.mem.trimStart(u8, chat_response, " \t\r\n"), "{\"error\":")) {
-        const status = errorBodyStatus(allocator, chat_response);
-        status_out.* = status;
-        if (translated.store) {
-            const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
-            const failed = try format.buildFailedResponseObject(allocator, chat_response, resp_id, created, translated.model);
-            defer allocator.free(failed);
-            try state.response_store.put(resp_id, failed);
-        }
-        try http_mod.writeJsonResponse(connection, io, status, chat_response);
-        return;
+    var chat_outcome = try openai_mod.executeChatCompletion(allocator, io, state, connection, translated.req, "", server_config);
+    defer chat_outcome.deinit(allocator);
+    switch (chat_outcome) {
+        .err => |err_info| {
+            status_out.* = err_info.status;
+            if (translated.store) {
+                const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
+                const failed = try format.buildFailedResponseObject(allocator, err_info.err_type, err_info.message, resp_id, created, translated.req.model);
+                defer allocator.free(failed);
+                try state.response_store.put(resp_id, failed);
+            }
+            const err_body = try err_info.toJsonAlloc(allocator);
+            defer allocator.free(err_body);
+            try http_mod.writeJsonResponse(connection, io, err_info.status, err_body);
+        },
+        .ok => |*res| {
+            const response_json = try format.buildResponseObject(allocator, res, resp_id, msg_id);
+            defer allocator.free(response_json);
+            if (translated.store) try state.response_store.put(resp_id, response_json);
+            status_out.* = 200;
+            try http_mod.writeJsonResponse(connection, io, 200, response_json);
+        },
     }
-
-    const response_json = try format.buildResponseObject(allocator, chat_response, resp_id, msg_id);
-    defer allocator.free(response_json);
-    if (translated.store) try state.response_store.put(resp_id, response_json);
-    status_out.* = 200;
-    try http_mod.writeJsonResponse(connection, io, 200, response_json);
 }
 
 /// Handle `POST /v1/responses/compact` — stateless context compaction for
@@ -155,41 +150,22 @@ pub fn handleResponsesCompact(
     const cmp_id = try randomHexId(allocator, io, "cmp_");
     defer allocator.free(cmp_id);
 
-    const chat_response = try openai_mod.generateChatCompletion(allocator, io, state, connection, translated.body, server_config);
-    defer allocator.free(chat_response);
-
-    if (std.mem.startsWith(u8, std.mem.trimStart(u8, chat_response, " \t\r\n"), "{\"error\":")) {
-        const status = errorBodyStatus(allocator, chat_response);
-        status_out.* = status;
-        try http_mod.writeJsonResponse(connection, io, status, chat_response);
-        return;
+    var chat_outcome = try openai_mod.executeChatCompletion(allocator, io, state, connection, translated.req, "", server_config);
+    defer chat_outcome.deinit(allocator);
+    switch (chat_outcome) {
+        .err => |err_info| {
+            status_out.* = err_info.status;
+            const err_body = try err_info.toJsonAlloc(allocator);
+            defer allocator.free(err_body);
+            try http_mod.writeJsonResponse(connection, io, err_info.status, err_body);
+        },
+        .ok => |*res| {
+            const compact_json = try format.buildCompactionObject(allocator, res, resp_id, cmp_id);
+            defer allocator.free(compact_json);
+            status_out.* = 200;
+            try http_mod.writeJsonResponse(connection, io, 200, compact_json);
+        },
     }
-
-    const compact_json = try format.buildCompactionObject(allocator, chat_response, resp_id, cmp_id);
-    defer allocator.free(compact_json);
-    status_out.* = 200;
-    try http_mod.writeJsonResponse(connection, io, 200, compact_json);
-}
-
-/// HTTP status for a chat-path error body: 500 for server_error, else 400.
-/// Bodies are machine-generated by openai.zig, so on any parse surprise we
-/// conservatively fall back to 400.
-fn errorBodyStatus(allocator: std.mem.Allocator, body: []const u8) u16 {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return 400;
-    defer parsed.deinit();
-    const obj = switch (parsed.value) {
-        .object => |o| o,
-        else => return 400,
-    };
-    const err = switch (obj.get("error") orelse return 400) {
-        .object => |o| o,
-        else => return 400,
-    };
-    const ty = switch (err.get("type") orelse return 400) {
-        .string => |s| s,
-        else => return 400,
-    };
-    return if (std.mem.eql(u8, ty, "server_error")) 500 else 400;
 }
 
 // Streaming: response.created → response.in_progress* → output_text.delta*
@@ -254,59 +230,25 @@ fn handleResponsesStream(
     resp_id: []const u8,
     msg_id: []const u8,
     store: bool,
-    has_tools: bool,
     status_out: *u16,
 ) !void {
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
 
-    var mut_req = req;
-    openai_mod.resolveToolChoice(&mut_req) catch {
-        const err_body = try openai_mod.invalidRequestJson(allocator, "unsupported_tool_choice", "unsupported tool_choice (supported: \"auto\", \"none\")");
-        defer allocator.free(err_body);
-        status_out.* = 400;
-        try http_mod.writeJsonResponse(connection, io, 400, err_body);
-        return;
-    };
-
-    // Tool definitions inject a leading system prompt (same as the chat
-    // non-streaming path) so the model knows the native call format.
-    var tool_system: ?[]u8 = null;
-    defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try openai_mod.buildToolSystem(allocator, state, mut_req);
-    const effective_has_tools = has_tools and (tool_system != null);
-
     // Build the prompt BEFORE committing SSE headers so preparation
     // failures still surface as a clean HTTP 400.
-    var prepared = openai_mod.preparePrompt(allocator, state, mut_req, tool_system) catch |err| {
-        const msg = openai_mod.promptPreparationErrorMessage(err) orelse "prompt preparation failed";
-        const err_body = try openai_mod.invalidRequestJson(allocator, @errorName(err), msg);
-        defer allocator.free(err_body);
-        status_out.* = 400;
-        try http_mod.writeJsonResponse(connection, io, 400, err_body);
-        return;
+    var prep = switch (try openai_mod.prepareChatTurn(allocator, io, state, server_config, req, "", true)) {
+        .ok => |p| p,
+        .err => |e| {
+            defer e.deinit(allocator);
+            const err_body = try e.toJsonAlloc(allocator);
+            defer allocator.free(err_body);
+            status_out.* = e.status;
+            try http_mod.writeJsonResponse(connection, io, e.status, err_body);
+            return;
+        },
     };
-    defer prepared.deinit(allocator);
-    const prompt_tokens = prepared.tokens;
-
-    const guided_schema = try openai_mod.guidedSchemaText(allocator, mut_req);
-    defer if (guided_schema) |text| allocator.free(text);
-
-    const request_config = turn_mod.buildRequestConfig(state, server_config, .{
-        .prompt_tokens = prompt_tokens,
-        .model_name = req.model,
-        .max_tokens = req.max_tokens,
-        .temperature = req.temperature,
-        .top_k = req.top_k,
-        .top_p = req.top_p,
-        .repetition_penalty = req.repetition_penalty,
-        .seed = req.seed,
-        .stop_strings = req.stop,
-        .ignore_eos = req.ignore_eos orelse false,
-        .streaming = true,
-        .guided_json_schema = guided_schema,
-        .guided_frame = openai_mod.guidedFrame(state),
-        .vision = prepared.vision,
-    });
+    defer prep.deinit(allocator);
+    const prompt_tokens = prep.prepared.tokens;
 
     try sse_mod.writeSSEHeaders(connection, io);
     status_out.* = 200; // SSE headers committed as 200; failures are in-stream events
@@ -321,7 +263,7 @@ fn handleResponsesStream(
     try sse.sendNamedEvent("response.created", created_payload);
 
     var turn: turn_mod.EngineTurn = undefined;
-    try turn.start(allocator, io, state, request_config, &prepared.vision, connection);
+    try turn.start(allocator, io, state, prep.request_config, &prep.prepared.vision, connection);
     defer turn.deinit();
 
     const in_progress_payload = try format.inProgressPayload(allocator, resp_id, created, escaped_model.items);
@@ -348,95 +290,47 @@ fn handleResponsesStream(
         .msg_id = msg_id,
     };
 
-    var finish_reason: []const u8 = "stop";
-    var early_stopped = false;
-    const family = openai_mod.toolFamily(state, mut_req.model);
-    const thinking_off = openai_mod.isThinkingDisabled(state, mut_req);
-    var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
-    if (structured) |*sp| {
-        if (thinking_off) sp.startInContent();
-    }
-    defer if (structured) |*sp| sp.deinit();
+    var router = structured_output.OutputStreamRouter.init(allocator, .{
+        .protocol = state.stopProtocol(),
+        .family = prep.family,
+        .thinking_off = prep.thinking_off,
+        .has_tools = prep.has_tools,
+    });
+    defer router.deinit();
 
-    const tool_marker: ?[]const u8 = if (effective_has_tools and structured == null) structured_output.toolOpenMarker(family) else null;
-    var tool_filter = structured_output.ToolMarkerFilter.init(allocator, tool_marker);
-    defer tool_filter.deinit();
-
-    var think_filter = structured_output.QwenThinkFilter.init(allocator, (family == .qwen) and !thinking_off);
-    defer think_filter.deinit();
-
-    const RespCtx = struct {
-        structured: *?structured_output.StructuredSplitter,
-        think_filter: *structured_output.QwenThinkFilter,
-        tool_filter: *structured_output.ToolMarkerFilter,
+    const Sink = struct {
         msg_emitter: *ResponsesMsgEmitter,
-        effective_has_tools: bool,
-        finish_reason: *[]const u8,
-        early_stopped: *bool,
-
-        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-            var delta: []const u8 = e.text();
-            var think_consume: usize = 0;
-            var early_stop = false;
-            if (c.structured.*) |*sp| {
-                const c0 = sp.content().len;
-                try sp.feed(delta);
-                early_stop = c.effective_has_tools and !e.is_final and sp.shouldStop();
-                if (e.is_final or early_stop) try sp.finish();
-                delta = sp.content()[c0..];
-            } else if (c.think_filter.isActive()) {
-                const step = try c.think_filter.feed(delta);
-                think_consume = step.consume_len;
-                delta = step.content;
-            }
-            defer c.think_filter.consume(think_consume);
-            if (delta.len > 0) {
-                if (c.effective_has_tools and c.structured.* == null) {
-                    try c.tool_filter.feed(delta, c.msg_emitter, ResponsesMsgEmitter.emitText);
-                } else {
-                    try c.msg_emitter.emitText(delta);
-                }
-            }
-            if (early_stop) {
-                c.early_stopped.* = true;
-                c.finish_reason.* = "stop";
-                return true;
-            }
-            if (e.is_final) {
-                c.finish_reason.* = turn_mod.mapFinishReason(e.finish_reason, .openai);
-                return true;
-            }
-            return false;
+        pub fn onReasoning(_: *@This(), _: []const u8) !void {}
+        pub fn onContent(s: *@This(), text: []const u8) !void {
+            try s.msg_emitter.emitText(text);
         }
     };
-    var rctx = RespCtx{
-        .structured = &structured,
-        .think_filter = &think_filter,
-        .tool_filter = &tool_filter,
-        .msg_emitter = &msg_emitter,
-        .effective_has_tools = effective_has_tools,
-        .finish_reason = &finish_reason,
-        .early_stopped = &early_stopped,
+    var sink = Sink{ .msg_emitter = &msg_emitter };
+    var finish_reason: []const u8 = "stop";
+    const RespCtx = struct {
+        router: *structured_output.OutputStreamRouter,
+        sink: *Sink,
+        finish_reason: *[]const u8,
+        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+            const terminal = try c.router.feedEvent(e, c.sink);
+            if (terminal) {
+                c.finish_reason.* = if (c.router.early_stopped) "stop" else turn_mod.mapFinishReason(e.finish_reason, .openai);
+            }
+            return terminal;
+        }
     };
+    var rctx = RespCtx{ .router = &router, .sink = &sink, .finish_reason = &finish_reason };
     try turn.drainEvents(&sse, &rctx, RespCtx.onEvent);
-    if (early_stopped) turn.abort();
+    if (router.early_stopped) turn.abort();
 
     ka.stop();
     turn.waitDoneAndRecordMetrics();
     const req_state = turn.req_state;
 
-    if (!early_stopped and req_state.completion.hasError()) {
+    if (!router.early_stopped and req_state.completion.hasError()) {
         const err_msg = req_state.completion.getError() orelse "Generation failed";
-        var escaped_err = std.ArrayList(u8).empty;
-        defer escaped_err.deinit(allocator);
-        try jsonEscapeInto(&escaped_err, allocator, err_msg);
-        const failed_response = try std.fmt.allocPrint(allocator,
-            \\{{"id":"{s}","object":"response","created_at":{d},"status":"failed","model":"{s}","output":[],"error":{{"message":"{s}","type":"server_error"}},"incomplete_details":null}}
-        , .{ resp_id, created, escaped_model.items, escaped_err.items });
+        const failed_response = try format.buildFailedResponseObject(allocator, "server_error", err_msg, resp_id, created, req.model);
         defer allocator.free(failed_response);
-        // Failed responses are retained too (store=false opts out) — clients
-        // polling GET /v1/responses/{id} after a background-less stream can
-        // see the terminal state.
         if (store) try state.response_store.put(resp_id, failed_response);
         const failed_payload = try format.failedPayload(allocator, failed_response);
         defer allocator.free(failed_payload);
@@ -446,15 +340,13 @@ fn handleResponsesStream(
         return;
     }
 
+    try router.flushPending(&sink);
     // Tool turns: parse captured tool markup; on any detected call emit
     // function_call items (after closing any streamed leading message item).
-    if (effective_has_tools) {
-        if (structured == null and !tool_filter.buffering) {
-            try tool_filter.flushHoldback(&msg_emitter, ResponsesMsgEmitter.emitText);
-        }
-        const tool_text = if (structured) |*sp| sp.tool() else tool_filter.buffered.items;
+    if (prep.has_tools) {
+        const tool_text = router.toolText();
         if (tool_text.len > 0) {
-            if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
+            if (try tool_calling_mod.parse(allocator, tool_text, router.toolFamily())) |parse_result| {
                 defer parse_result.deinit();
                 if (parse_result.calls.len > 0) {
                     var output = std.ArrayList(u8).empty;
@@ -549,18 +441,4 @@ fn handleResponsesStream(
 test {
     _ = translate;
     _ = format;
-}
-
-test "errorBodyStatus maps server_error to 500, others to 400" {
-    const allocator = std.testing.allocator;
-    try std.testing.expectEqual(@as(u16, 500), errorBodyStatus(allocator,
-        \\{"error":{"message":"boom","type":"server_error","code":"generation_failed"}}
-    ));
-    try std.testing.expectEqual(@as(u16, 400), errorBodyStatus(allocator,
-        \\{"error":{"message":"bad","type":"invalid_request_error","code":"InvalidContent"}}
-    ));
-    try std.testing.expectEqual(@as(u16, 400), errorBodyStatus(allocator, "not json"));
-    try std.testing.expectEqual(@as(u16, 400), errorBodyStatus(allocator,
-        \\{"error":"string form"}
-    ));
 }

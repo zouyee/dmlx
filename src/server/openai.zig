@@ -126,25 +126,15 @@ pub const max_decoded_image_bytes: usize = 20 * 1024 * 1024;
 
 /// Validate per-request sampling overrides. top_p must be in (0, 1],
 /// top_k must be >= 1 (0 would be meaningless / trip the sampler).
-pub fn validateSampling(req: ChatCompletionRequest) !void {
-    if (req.max_tokens) |mt| {
-        if (mt == 0) return error.InvalidMaxTokens;
-    }
-    if (req.max_completion_tokens) |mt| {
-        if (mt == 0) return error.InvalidMaxTokens;
-    }
-    if (req.temperature) |t| {
-        if (!std.math.isFinite(t) or t < 0.0) return error.InvalidTemperature;
-    }
-    if (req.top_p) |p| {
-        if (!std.math.isFinite(p) or !(p > 0.0 and p <= 1.0)) return error.InvalidTopP;
-    }
-    if (req.top_k) |k| {
-        if (k == 0) return error.InvalidTopK;
-    }
-    if (req.repetition_penalty) |rp| {
-        if (!std.math.isFinite(rp) or rp <= 0.0) return error.InvalidRepetitionPenalty;
-    }
+pub fn validateSampling(req: ChatCompletionRequest) turn_mod.SamplingValidationError!void {
+    return turn_mod.validateSamplingParams(.{
+        .max_tokens = req.max_tokens,
+        .max_completion_tokens = req.max_completion_tokens,
+        .temperature = req.temperature,
+        .top_p = req.top_p,
+        .top_k = req.top_k,
+        .repetition_penalty = req.repetition_penalty,
+    });
 }
 
 /// Apply the request's tool_choice under the v1 support policy:
@@ -183,14 +173,7 @@ pub fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, messag
 /// (400) and the non-streaming handler (defensive re-check).
 pub fn validateChatRequest(allocator: std.mem.Allocator, req: ChatCompletionRequest) !?[]u8 {
     validateSampling(req) catch |err| {
-        const msg: []const u8 = switch (err) {
-            error.InvalidMaxTokens => "max_tokens must be >= 1",
-            error.InvalidTemperature => "temperature must be a finite number >= 0",
-            error.InvalidTopP => "top_p must be in the range (0, 1]",
-            error.InvalidTopK => "top_k must be >= 1",
-            error.InvalidRepetitionPenalty => "repetition_penalty must be a finite number > 0",
-        };
-        return try invalidRequestJson(allocator, @errorName(err), msg);
+        return try invalidRequestJson(allocator, @errorName(err), turn_mod.samplingErrorMessage(err));
     };
     var mut = req;
     resolveToolChoice(&mut) catch |err| {
@@ -966,18 +949,26 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
 // Tool-calling prompt injection (shared by streaming + non-streaming)
 // ------------------------------------------------------------------
 
+/// Build the tool-calling system prompt for normalized `tool_defs` using the
+/// served model's tool format (preferring `state.model_name` over request alias).
+pub fn buildToolSystemFromDefs(
+    allocator: std.mem.Allocator,
+    state: *const ServerState,
+    model_alias: []const u8,
+    tool_defs: []const tool_calling_mod.ToolDefinition,
+) !?[]u8 {
+    if (tool_defs.len == 0) return null;
+    if (state.chat_template.template_type == .qwen4) {
+        return try tool_calling_mod.buildQwen4ToolPrompt(allocator, tool_defs);
+    }
+    const served = toolFamily(state, state.model_name);
+    const family = if (served != .unknown) served else toolFamily(state, model_alias);
+    return try tool_calling_mod.buildToolSystemPrompt(allocator, tool_defs, family);
+}
+
 /// Build the tool-calling system prompt for a request, or null when the
 /// request carries no usable tool definitions. Caller owns the string.
 pub fn buildToolSystem(allocator: std.mem.Allocator, state: *const ServerState, req: ChatCompletionRequest) !?[]u8 {
-    // The served model decides the tool format; a request alias may not name it.
-    const served = toolFamily(state, state.model_name);
-    const family = if (served != .unknown) served else toolFamily(state, req.model);
-    return buildToolSystemWithFormat(allocator, req, family, state.chat_template.template_type == .qwen4);
-}
-fn buildToolSystemFor(allocator: std.mem.Allocator, req: ChatCompletionRequest, family: tool_calling_mod.ModelFamily) !?[]u8 {
-    return buildToolSystemWithFormat(allocator, req, family, false);
-}
-fn buildToolSystemWithFormat(allocator: std.mem.Allocator, req: ChatCompletionRequest, family: tool_calling_mod.ModelFamily, use_qwen4_schema: bool) !?[]u8 {
     const tools = req.tools orelse return null;
     var tool_defs = std.ArrayList(tool_calling_mod.ToolDefinition).empty;
     defer tool_defs.deinit(allocator);
@@ -989,75 +980,121 @@ fn buildToolSystemWithFormat(allocator: std.mem.Allocator, req: ChatCompletionRe
             .parameters_value = fn_info.parameters,
         });
     }
-    if (tool_defs.items.len == 0) return null;
-    if (use_qwen4_schema) return try tool_calling_mod.buildQwen4ToolPrompt(allocator, tool_defs.items);
-    return try tool_calling_mod.buildToolSystemPrompt(allocator, tool_defs.items, family);
+    return buildToolSystemFromDefs(allocator, state, req.model, tool_defs.items);
 }
 
-/// `connection`, when given, is watched for a client disconnect.
-pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *ServerState, connection: ?std.Io.net.Stream, request_json: []const u8, server_config: ServerConfig) ![]u8 {
-    const parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator, request_json, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    return generateChatCompletionParsed(allocator, io, state, connection, parsed.value, request_json, server_config);
-}
+pub const ChatError = struct {
+    status: u16,
+    err_type: []const u8,
+    code: []const u8,
+    message: []u8,
 
-/// Non-streaming chat completion entry point using an already-parsed request
-/// (avoids parsing the JSON payload twice on the HTTP hot path).
-pub fn generateChatCompletionParsed(
+    pub fn deinit(self: ChatError, allocator: std.mem.Allocator) void {
+        allocator.free(self.message);
+    }
+
+    pub fn toJsonAlloc(self: ChatError, allocator: std.mem.Allocator) ![]u8 {
+        return utils_mod.errorJsonAlloc(allocator, self.err_type, self.code, self.message);
+    }
+};
+
+pub const ChatResult = struct {
+    created: u64,
+    model: []u8,
+    content: ?[]u8,
+    reasoning: ?[]u8,
+    tool_calls: ?tool_calling_mod.ParseResult,
+    finish_reason: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+
+    pub fn deinit(self: *ChatResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.model);
+        if (self.content) |c| allocator.free(c);
+        if (self.reasoning) |r| allocator.free(r);
+        if (self.tool_calls) |pr| pr.deinit();
+    }
+};
+
+pub const ChatOutcome = union(enum) {
+    ok: ChatResult,
+    err: ChatError,
+
+    pub fn deinit(self: *ChatOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |*r| r.deinit(allocator),
+            .err => |*e| e.deinit(allocator),
+        }
+    }
+};
+
+pub const PreparedChatTurn = struct {
+    prepared: PreparedPrompt,
+    guided_schema: ?[]u8,
+    request_config: engine.RequestConfig,
+    has_tools: bool,
+    family: tool_calling_mod.ModelFamily,
+    thinking_off: bool,
+
+    pub fn deinit(self: *PreparedChatTurn, allocator: std.mem.Allocator) void {
+        if (self.guided_schema) |s| allocator.free(s);
+        self.prepared.deinit(allocator);
+    }
+};
+
+pub const PrepareTurnOutcome = union(enum) {
+    ok: PreparedChatTurn,
+    err: ChatError,
+};
+
+/// Shared request preparation pipeline for OpenAI non-streaming, OpenAI
+/// streaming, and Responses streaming routes.
+pub fn prepareChatTurn(
     allocator: std.mem.Allocator,
     io: std.Io,
     state: *ServerState,
-    connection: ?std.Io.net.Stream,
-    req_param: ChatCompletionRequest,
-    request_json: []const u8,
     server_config: ServerConfig,
-) ![]u8 {
-    const t_entry = std.c.mach_absolute_time();
+    req_param: ChatCompletionRequest,
+    raw_body: []const u8,
+    streaming: bool,
+) !PrepareTurnOutcome {
     var req = req_param;
-
-    // 2. Streaming is handled by handleStreamingCompletion; reject here as safety net
-    if (req.stream orelse false) {
-        return try allocator.dupe(u8, "{\"error\":\"streaming_not_supported\"}");
-    }
-
-    // 2b. Sampling params and tool_choice support are validated at HTTP
-    // dispatch (http.zig, before the streaming/non-streaming split), so by
-    // the time this handler runs the request is guaranteed valid — a
-    // failure here would mean the dispatch check was bypassed. assert in
-    // Debug; resolveToolChoice is still applied unconditionally for its
-    // side effect of stripping tools when tool_choice is "none".
-    std.debug.assert((validateChatRequest(allocator, req) catch null) == null);
-    resolveToolChoice(&req) catch unreachable;
-
-    // 3-5. Build the prompt: extract text/images from the messages, run any
-    // images through the vision tower inline, apply the chat template and
-    // tokenize. Tool definitions inject a leading system prompt.
-    var tool_system: ?[]u8 = null;
+    resolveToolChoice(&req) catch |err| {
+        const msg = if (err == error.UnsupportedToolChoice)
+            "unsupported tool_choice (supported: \"auto\", \"none\")"
+        else
+            "invalid tool_choice";
+        return .{ .err = .{
+            .status = 400,
+            .err_type = "invalid_request_error",
+            .code = @errorName(err),
+            .message = try allocator.dupe(u8, msg),
+        } };
+    };
+    const tool_system = try buildToolSystem(allocator, state, req);
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try buildToolSystem(allocator, state, req);
+    const has_tools = tool_system != null;
 
     var prepared = preparePrompt(allocator, state, req, tool_system) catch |err| {
         const msg = promptPreparationErrorMessage(err) orelse return err;
-        return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", @errorName(err), msg);
+        return .{ .err = .{
+            .status = 400,
+            .err_type = "invalid_request_error",
+            .code = @errorName(err),
+            .message = try allocator.dupe(u8, msg),
+        } };
     };
-    defer prepared.deinit(allocator);
-    const prompt_tokens = prepared.tokens;
-    @import("http.zig").maybeDumpPromptBody(io, request_json, prompt_tokens.len);
+    errdefer prepared.deinit(allocator);
+    if (raw_body.len > 0) @import("http.zig").maybeDumpPromptBody(io, raw_body, prepared.tokens.len);
 
-    // 6. Submit request to engine queue and wait for completion.
-    // Freed after the engine releases the request (declared before its defer).
     const guided_schema = try guidedSchemaText(allocator, req);
-    defer if (guided_schema) |text| allocator.free(text);
-    const live_family = toolFamily(state, req.model);
-    const thinking_off = isThinkingDisabled(state, req);
-    var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), live_family) else null;
-    if (live_structured) |*sp| {
-        if (thinking_off) sp.startInContent();
-    }
-    defer if (live_structured) |*sp| sp.deinit();
+    errdefer if (guided_schema) |s| allocator.free(s);
 
+    const family = toolFamily(state, req.model);
+    const thinking_off = isThinkingDisabled(state, req);
     const request_config = turn_mod.buildRequestConfig(state, server_config, .{
-        .prompt_tokens = prompt_tokens,
+        .prompt_tokens = prepared.tokens,
         .model_name = req.model,
         .max_tokens = req.max_tokens orelse req.max_completion_tokens,
         .temperature = req.temperature,
@@ -1067,205 +1104,182 @@ pub fn generateChatCompletionParsed(
         .seed = req.seed,
         .stop_strings = req.stop,
         .ignore_eos = req.ignore_eos orelse false,
-        .streaming = (live_structured != null),
+        .streaming = streaming,
         .guided_json_schema = guided_schema,
         .guided_frame = guidedFrame(state),
         .vision = prepared.vision,
     });
+    return .{ .ok = .{
+        .prepared = prepared,
+        .guided_schema = guided_schema,
+        .request_config = request_config,
+        .has_tools = has_tools,
+        .family = family,
+        .thinking_off = thinking_off,
+    } };
+}
+
+/// Typed non-streaming chat completion entry point shared by
+/// `/v1/chat/completions`, `/v1/responses`, and `/v1/responses/compact`
+/// (zero intermediate JSON serialization or reparsing).
+pub fn executeChatCompletion(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    state: *ServerState,
+    connection: ?std.Io.net.Stream,
+    req_param: ChatCompletionRequest,
+    raw_body: []const u8,
+    server_config: ServerConfig,
+) !ChatOutcome {
+    const t_entry = std.c.mach_absolute_time();
+
+    if (req_param.stream orelse false) {
+        return .{ .err = .{
+            .status = 400,
+            .err_type = "invalid_request_error",
+            .code = "streaming_not_supported",
+            .message = try allocator.dupe(u8, "streaming_not_supported"),
+        } };
+    }
+    std.debug.assert((validateChatRequest(allocator, req_param) catch null) == null);
+
+    var prep = switch (try prepareChatTurn(allocator, io, state, server_config, req_param, raw_body, false)) {
+        .ok => |p| p,
+        .err => |e| return .{ .err = e },
+    };
+    defer prep.deinit(allocator);
+
+    var structured: ?structured_output.StructuredSplitter = if (prep.has_tools)
+        structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), prep.family)
+    else
+        null;
+    if (structured) |*sp| {
+        if (prep.thinking_off) sp.startInContent();
+        prep.request_config.streaming = true;
+    }
+    defer if (structured) |*sp| sp.deinit();
 
     var turn: turn_mod.EngineTurn = undefined;
-    try turn.start(allocator, io, state, request_config, &prepared.vision, connection);
+    try turn.start(allocator, io, state, prep.request_config, &prep.prepared.vision, connection);
     defer turn.deinit();
 
     const t_queued = std.c.mach_absolute_time();
     const prep_ms = @as(f64, @floatFromInt(t_queued - t_entry)) * 125.0 / 3_000_000.0;
     std.log.info("[HTTP] Request {d} submitted to queue (prepare={d:.1}ms)", .{ turn.req_state.id, prep_ms });
 
-    // Wait for the engine to deliver the complete response.
-    var all_text = std.ArrayList(u8).empty;
-    defer all_text.deinit(allocator);
-
-    var finish_reason: []const u8 = "stop";
-    var early_stopped = false;
     const t_wait_start = std.c.mach_absolute_time();
-    const CollectCtx = struct {
-        allocator: std.mem.Allocator,
-        all_text: *std.ArrayList(u8),
-        live_structured: *?structured_output.StructuredSplitter,
-        finish_reason: *[]const u8,
-        early_stopped: *bool,
-        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-            const txt = e.text();
-            if (txt.len > 0) {
-                try c.all_text.appendSlice(c.allocator, txt);
-                if (c.live_structured.*) |*sp| {
-                    try sp.feed(txt);
-                    if (!e.is_final and sp.shouldStop()) {
-                        c.early_stopped.* = true;
-                        c.finish_reason.* = "stop";
-                        return true;
-                    }
-                }
-            }
-            if (e.is_final) {
-                c.finish_reason.* = turn_mod.mapFinishReason(e.finish_reason, .openai);
-                return true;
-            }
-            return false;
-        }
-    };
-    var cctx = CollectCtx{
-        .allocator = allocator,
-        .all_text = &all_text,
-        .live_structured = &live_structured,
-        .finish_reason = &finish_reason,
-        .early_stopped = &early_stopped,
-    };
-    turn.drainEvents(null, &cctx, CollectCtx.onEvent) catch |err| {
-        if (err == error.OutOfMemory) return err;
-    };
-    if (early_stopped) turn.abort();
+    var dummy_ctx: u8 = 0;
+    const collected = try turn.collectTurn(
+        .openai,
+        if (structured != null) &structured.? else null,
+        prep.has_tools,
+        null,
+        &dummy_ctx,
+    );
+    defer allocator.free(collected.text);
 
     const t_wait_end = std.c.mach_absolute_time();
     const wait_ms = @as(f64, @floatFromInt(t_wait_end - t_wait_start)) * 125.0 / 3_000_000.0;
-    std.log.info("[OpenAI] Token loop done, all_text.len={d}, wait={d:.1}ms", .{ all_text.items.len, wait_ms });
+    std.log.info("[OpenAI] Token loop done, all_text.len={d}, wait={d:.1}ms", .{ collected.text.len, wait_ms });
 
-    turn.waitDoneAndRecordMetrics();
     const req_state = turn.req_state;
-
-    // Check if the engine signaled an error.
-    if (req_state.completion.hasError()) {
+    if (!collected.early_stopped and req_state.completion.hasError()) {
         const err_msg = req_state.completion.getError() orelse "Generation failed";
-        return utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg);
+        return .{ .err = .{
+            .status = 500,
+            .err_type = "server_error",
+            .code = "generation_failed",
+            .message = try allocator.dupe(u8, err_msg),
+        } };
     }
 
-    const final_text = all_text.items;
-    const new_tokens_len = req_state.token_count;
-
-    // Thinking split (qwen ChatML with thinking enabled): text before the
-    // first "</think>" is reasoning — return it as message.reasoning_content
-    // (DeepSeek/OpenRouter convention) so clients render collapsible
-    // thinking instead of mixing it into the answer. Tool detection runs on
-    // the post-think content only.
-    const family = toolFamily(state, req.model);
-    var content_text: []const u8 = final_text;
-    var reasoning: []const u8 = "";
-    var tool_text: []const u8 = final_text;
-    // Reuse `live_structured` if already fed during the token loop; otherwise initialize once.
-    var post_structured: ?structured_output.StructuredSplitter = if (live_structured == null)
-        structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family)
-    else
-        null;
-    if (post_structured) |*sp| {
-        if (thinking_off) sp.startInContent();
-    }
-    defer if (post_structured) |*sp| sp.deinit();
-    if (live_structured) |*sp| {
-        try sp.finish();
-        content_text = sp.content();
-        reasoning = sp.reasoning();
-        tool_text = sp.tool();
-    } else if (post_structured) |*sp| {
-        try sp.feed(final_text);
-        try sp.finish();
-        content_text = sp.content();
-        reasoning = sp.reasoning();
-        tool_text = sp.tool();
-    } else if (!isThinkingDisabled(state, req) and family == .qwen) {
-        if (std.mem.indexOf(u8, final_text, "</think>")) |p| {
-            reasoning = final_text[0..p];
-            const rest = structured_output.stripLeadingNewlines(final_text[p + "</think>".len ..]);
-            content_text = rest;
-            tool_text = rest;
-        } else {
-            // Truncated inside `<think>` (e.g., max_tokens reached before `</think>`):
-            // keep unfinished reasoning in `reasoning_content` (matching streaming).
-            reasoning = final_text;
-            content_text = "";
-            tool_text = "";
-        }
-    }
-    var reasoning_json: ?[]u8 = null;
-    defer if (reasoning_json) |r| allocator.free(r);
-    if (reasoning.len > 0) {
-        var esc_r = std.ArrayList(u8).empty;
-        defer esc_r.deinit(allocator);
-        try jsonEscapeInto(&esc_r, allocator, reasoning);
-        reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":\"{s}\"", .{esc_r.items});
-    }
-
-    // 8. Tool calling loop (single round). `tools: []` builds no tool
-    // prompt and must not enable tool parsing.
-    if (tool_system != null) {
-        if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
-            defer parse_result.deinit();
-
-            if (parse_result.calls.len > 0) {
-                // Return OpenAI-compatible tool_calls directly to the caller
-                // (never execute tools server-side on untrusted model output).
-                const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
-                const tool_calls_json = try formatToolCallsJson(allocator, parse_result.calls);
-                defer allocator.free(tool_calls_json);
-
-                var esc_model = std.ArrayList(u8).empty;
-                defer esc_model.deinit(allocator);
-                try jsonEscapeInto(&esc_model, allocator, req.model);
-
-                var content_json = std.ArrayList(u8).empty;
-                defer content_json.deinit(allocator);
-                const call_content = if (family == .inkling) content_text else "";
-                if (call_content.len > 0) {
-                    try content_json.append(allocator, '"');
-                    try jsonEscapeInto(&content_json, allocator, call_content);
-                    try content_json.append(allocator, '"');
-                } else try content_json.appendSlice(allocator, "null");
-                return try std.fmt.allocPrint(allocator,
-                    \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":{s}{s},"tool_calls":{s}}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d},"prompt_tokens_details":{{"cached_tokens":{d}}}}}}}
-                , .{
-                    created,
-                    created,
-                    esc_model.items,
-                    content_json.items,
-                    reasoning_json orelse "",
-                    tool_calls_json,
-                    prompt_tokens.len,
-                    new_tokens_len,
-                    prompt_tokens.len + new_tokens_len,
-                    req_state.cached_prompt_tokens,
-                });
-            }
-        }
-    }
-
-    // 9. Build standard OpenAI-compatible response
+    const split = try structured_output.splitCompletedOutput(
+        allocator,
+        &structured,
+        collected.text,
+        state.stopProtocol(),
+        prep.family,
+        prep.thinking_off,
+    );
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
+    const model_owned = try allocator.dupe(u8, req_param.model);
+    errdefer allocator.free(model_owned);
+    const reasoning_owned: ?[]u8 = if (split.reasoning.len > 0) try allocator.dupe(u8, split.reasoning) else null;
+    errdefer if (reasoning_owned) |r| allocator.free(r);
 
-    // JSON-escape the output text (preserve unparsed/disabled structured tool text).
-    var escaped = std.ArrayList(u8).empty;
-    defer escaped.deinit(allocator);
-    try jsonEscapeInto(&escaped, allocator, content_text);
-    if ((live_structured != null or post_structured != null) and tool_text.len > 0) {
-        try jsonEscapeInto(&escaped, allocator, tool_text);
+    if (prep.has_tools) {
+        if (try tool_calling_mod.parse(allocator, split.tool, prep.family)) |parse_result| {
+            if (parse_result.calls.len > 0) {
+                errdefer parse_result.deinit();
+                const call_content = if (prep.family == .inkling and split.content.len > 0)
+                    try allocator.dupe(u8, split.content)
+                else
+                    null;
+                return .{ .ok = .{
+                    .created = created,
+                    .model = model_owned,
+                    .content = call_content,
+                    .reasoning = reasoning_owned,
+                    .tool_calls = parse_result,
+                    .finish_reason = "tool_calls",
+                    .prompt_tokens = prep.prepared.tokens.len,
+                    .completion_tokens = req_state.token_count,
+                    .cached_prompt_tokens = req_state.cached_prompt_tokens,
+                } };
+            }
+            parse_result.deinit();
+        }
     }
 
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, req.model);
+    // Preserve unparsed/disabled structured tool text inside content.
+    const content_owned = if (split.is_structured and split.tool.len > 0)
+        try std.mem.concat(allocator, u8, &.{ split.content, split.tool })
+    else
+        try allocator.dupe(u8, split.content);
+    return .{ .ok = .{
+        .created = created,
+        .model = model_owned,
+        .content = content_owned,
+        .reasoning = reasoning_owned,
+        .tool_calls = null,
+        .finish_reason = collected.finish_reason,
+        .prompt_tokens = prep.prepared.tokens.len,
+        .completion_tokens = req_state.token_count,
+        .cached_prompt_tokens = req_state.cached_prompt_tokens,
+    } };
+}
 
-    return try std.fmt.allocPrint(allocator,
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"{s}}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d},"prompt_tokens_details":{{"cached_tokens":{d}}}}}}}
-    , .{
-        created,
-        created,
-        escaped_model.items,
-        escaped.items,
-        reasoning_json orelse "",
-        finish_reason,
-        prompt_tokens.len,
-        new_tokens_len,
-        prompt_tokens.len + new_tokens_len,
-        req_state.cached_prompt_tokens,
-    });
+/// Format a typed `ChatResult` as an OpenAI `chat.completion` JSON body.
+pub fn formatChatCompletionJson(allocator: std.mem.Allocator, res: *const ChatResult) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"", .{ res.created, res.created });
+    try jsonEscapeInto(&out, allocator, res.model);
+    try out.appendSlice(allocator, "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    if (res.content) |c| {
+        try out.append(allocator, '"');
+        try jsonEscapeInto(&out, allocator, c);
+        try out.append(allocator, '"');
+    } else {
+        try out.appendSlice(allocator, "null");
+    }
+    if (res.reasoning) |r| {
+        try out.appendSlice(allocator, ",\"reasoning_content\":\"");
+        try jsonEscapeInto(&out, allocator, r);
+        try out.append(allocator, '"');
+    }
+    if (res.tool_calls) |pr| {
+        const calls_json = try formatToolCallsJson(allocator, pr.calls);
+        defer allocator.free(calls_json);
+        try out.appendSlice(allocator, ",\"tool_calls\":");
+        try out.appendSlice(allocator, calls_json);
+    }
+    try out.print(
+        allocator,
+        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}",
+        .{ res.finish_reason, res.prompt_tokens, res.completion_tokens, res.prompt_tokens + res.completion_tokens, res.cached_prompt_tokens },
+    );
+    return out.toOwnedSlice(allocator);
 }
 
 // ------------------------------------------------------------------
@@ -1358,9 +1372,13 @@ test "buildToolSystem prefers served Qwen family over request alias" {
     , .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
-    const prompt_opt = try buildToolSystemFor(allocator, parsed.value, tool_calling_mod.detectFamily("Qwen3_5ForConditionalGeneration"));
-    try std.testing.expect(prompt_opt != null);
-    const prompt = prompt_opt.?;
+    const fn_info = parsed.value.tools.?[0].function.?;
+    const defs = [_]tool_calling_mod.ToolDefinition{.{
+        .name = fn_info.name,
+        .description = fn_info.description,
+        .parameters_value = fn_info.parameters,
+    }};
+    const prompt = try tool_calling_mod.buildToolSystemPrompt(allocator, &defs, tool_calling_mod.detectFamily("Qwen3_5ForConditionalGeneration"));
     defer allocator.free(prompt);
 
     try std.testing.expect(std.mem.indexOf(u8, prompt, "# Tools") != null);

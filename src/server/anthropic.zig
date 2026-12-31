@@ -210,15 +210,13 @@ const AnthropicStreamEmitter = struct {
     block_index: usize = 0,
     open_block: OpenBlock = .none,
     emitted_any_block: bool = false,
-    tool_filter: structured_output.ToolMarkerFilter,
     ev_buf: std.ArrayList(u8) = .empty,
 
-    fn init(allocator: std.mem.Allocator, sse: *sse_mod.SSEWriter, tool_marker: ?[]const u8) AnthropicStreamEmitter {
-        return .{ .allocator = allocator, .sse = sse, .tool_filter = structured_output.ToolMarkerFilter.init(allocator, tool_marker) };
+    fn init(allocator: std.mem.Allocator, sse: *sse_mod.SSEWriter) AnthropicStreamEmitter {
+        return .{ .allocator = allocator, .sse = sse };
     }
 
     fn deinit(self: *AnthropicStreamEmitter) void {
-        self.tool_filter.deinit();
         self.ev_buf.deinit(self.allocator);
     }
 
@@ -268,10 +266,6 @@ const AnthropicStreamEmitter = struct {
         return self.emitBlockDelta(.text, text);
     }
 
-    fn feedContent(self: *AnthropicStreamEmitter, text: []const u8) !void {
-        try self.tool_filter.feed(text, self, emitTextDeltaRaw);
-    }
-
     fn emitToolUse(self: *AnthropicStreamEmitter, id: []const u8, name: []const u8, input_json: []const u8) !void {
         try self.closeOpenBlock();
         self.ev_buf.clearRetainingCapacity();
@@ -296,19 +290,17 @@ const AnthropicStreamEmitter = struct {
     fn finish(
         self: *AnthropicStreamEmitter,
         family: tool_calling_mod.ModelFamily,
-        extra_tool_text: ?[]const u8,
+        tool_text: []const u8,
         parse_tools: bool,
         initial_stop_reason: []const u8,
         input_tokens: usize,
         cached_input_tokens: usize,
         output_tokens: usize,
     ) !void {
-        try self.tool_filter.flushHoldback(self, emitTextDeltaRaw);
         var stop_reason = initial_stop_reason;
-        const parse_src: []const u8 = if (extra_tool_text) |et| et else self.tool_filter.buffered.items;
         var emitted_tools = false;
-        if (parse_tools and parse_src.len > 0) {
-            if (try tool_calling_mod.parse(self.allocator, parse_src, family)) |pr| {
+        if (parse_tools and tool_text.len > 0) {
+            if (try tool_calling_mod.parse(self.allocator, tool_text, family)) |pr| {
                 defer pr.deinit();
                 if (pr.calls.len > 0) {
                     for (pr.calls) |call| try self.emitToolUse(call.id, call.function.name, call.function.arguments);
@@ -317,7 +309,7 @@ const AnthropicStreamEmitter = struct {
                 }
             }
         }
-        if (!emitted_tools and parse_src.len > 0) try self.emitTextDeltaRaw(parse_src);
+        if (!emitted_tools and tool_text.len > 0) try self.emitTextDeltaRaw(tool_text);
         if (!self.emitted_any_block) {
             try self.sendFmt("content_block_start", "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}", .{self.block_index});
             self.open_block = .text;
@@ -425,16 +417,14 @@ pub fn handleAnthropicMessages(
     // Validate sampling overrides and tool_choice support before doing work.
     {
         var msg: ?[]const u8 = null;
-        if (max_tokens == 0) msg = "max_tokens must be >= 1";
-        if (temperature) |t| {
-            if (!std.math.isFinite(t) or t < 0.0) msg = "temperature must be a finite number >= 0";
-        }
-        if (top_p) |p| {
-            if (!std.math.isFinite(p) or !(p > 0.0 and p <= 1.0)) msg = "top_p must be in the range (0, 1]";
-        }
-        if (top_k) |k| {
-            if (k == 0) msg = "top_k must be >= 1";
-        }
+        turn_mod.validateSamplingParams(.{
+            .max_tokens = max_tokens,
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+        }) catch |err| {
+            msg = turn_mod.samplingErrorMessage(err);
+        };
         if (root_obj.get("tool_choice")) |tcv| {
             if (tcv == .object) {
                 if (tcv.object.get("type")) |tv| {
@@ -460,7 +450,8 @@ pub fn handleAnthropicMessages(
         break :blk false;
     };
 
-    const family = openai_mod.toolFamily(state, model);
+    const served_family = openai_mod.toolFamily(state, state.model_name);
+    const family = if (served_family != .unknown) served_family else openai_mod.toolFamily(state, model);
 
     // Map Anthropic messages to internal format. Content may be a string or
     // an array of text/tool_use/tool_result blocks.
@@ -513,11 +504,7 @@ pub fn handleAnthropicMessages(
                         .parameters_value = t.object.get("input_schema"),
                     });
                 }
-                if (tool_defs.items.len > 0) {
-                    const sys_prompt = if (state.chat_template.template_type == .qwen4)
-                        try tool_calling_mod.buildQwen4ToolPrompt(arena, tool_defs.items)
-                    else
-                        try tool_calling_mod.buildToolSystemPrompt(arena, tool_defs.items, family);
+                if (try openai_mod.buildToolSystemFromDefs(arena, state, model, tool_defs.items)) |sys_prompt| {
                     try messages.insert(allocator, 0, .{ .role = if (family == .inkling) "tool_declare" else "system", .content = sys_prompt });
                     has_tools = true;
                 }
@@ -557,8 +544,7 @@ pub fn handleAnthropicMessages(
         status_out.* = 200;
         try sse_mod.writeSSEHeaders(connection, io);
         var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
-        const tool_marker: ?[]const u8 = if (has_tools and structured == null) structured_output.toolOpenMarker(family) else null;
-        var emitter = AnthropicStreamEmitter.init(allocator, &sse, tool_marker);
+        var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
         var turn: turn_mod.EngineTurn = undefined;
@@ -571,69 +557,47 @@ pub fn handleAnthropicMessages(
         try ka.start(io, &sse, .anthropic_ping);
         defer ka.stop();
 
-        var stop_reason: []const u8 = "end_turn";
-        var early_stopped = false;
-        var think_filter = structured_output.QwenThinkFilter.init(allocator, (family == .qwen) and !thinking_off);
-        defer think_filter.deinit();
+        var router = structured_output.OutputStreamRouter.init(allocator, .{
+            .protocol = state.stopProtocol(),
+            .family = family,
+            .thinking_off = thinking_off,
+            .has_tools = has_tools,
+        });
+        defer router.deinit();
 
-        const AnthStreamCtx = struct {
+        const Sink = struct {
             ka: *turn_mod.KeepAlive,
-            structured: *?structured_output.StructuredSplitter,
-            think_filter: *structured_output.QwenThinkFilter,
             emitter: *AnthropicStreamEmitter,
-            has_tools: bool,
-            stop_reason: *[]const u8,
-            early_stopped: *bool,
-
-            fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-                const txt = e.text();
-                if (txt.len > 0 or e.is_final) c.ka.stop();
-                var early_stop = false;
-                if (c.structured.*) |*sp| {
-                    if (txt.len > 0 or e.is_final) {
-                        const r0 = sp.reasoning().len;
-                        const c0 = sp.content().len;
-                        if (txt.len > 0) try sp.feed(txt);
-                        early_stop = c.has_tools and !e.is_final and sp.shouldStop();
-                        if (e.is_final or early_stop) try sp.finish();
-                        const r = sp.reasoning();
-                        const cont = sp.content();
-                        if (r.len > r0) try c.emitter.emitThinkingDelta(r[r0..]);
-                        if (cont.len > c0) try c.emitter.feedContent(cont[c0..]);
-                    }
-                } else if (txt.len > 0) {
-                    const step = try c.think_filter.feed(txt);
-                    defer c.think_filter.consume(step.consume_len);
-                    if (step.reasoning.len > 0) try c.emitter.emitThinkingDelta(step.reasoning);
-                    if (step.content.len > 0) try c.emitter.feedContent(step.content);
-                }
-                if (early_stop) {
-                    c.early_stopped.* = true;
-                    c.stop_reason.* = "end_turn";
-                    return true;
-                }
-                if (e.is_final) {
-                    c.stop_reason.* = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
-                    return true;
-                }
-                return false;
+            pub fn onReasoning(s: *@This(), text: []const u8) !void {
+                s.ka.stop();
+                try s.emitter.emitThinkingDelta(text);
+            }
+            pub fn onContent(s: *@This(), text: []const u8) !void {
+                s.ka.stop();
+                try s.emitter.emitTextDeltaRaw(text);
             }
         };
-        var sctx = AnthStreamCtx{
-            .ka = &ka,
-            .structured = &structured,
-            .think_filter = &think_filter,
-            .emitter = &emitter,
-            .has_tools = has_tools,
-            .stop_reason = &stop_reason,
-            .early_stopped = &early_stopped,
+        var sink = Sink{ .ka = &ka, .emitter = &emitter };
+        var stop_reason: []const u8 = "end_turn";
+        const AnthStreamCtx = struct {
+            router: *structured_output.OutputStreamRouter,
+            sink: *Sink,
+            stop_reason: *[]const u8,
+            fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+                const terminal = try c.router.feedEvent(e, c.sink);
+                if (terminal) {
+                    c.stop_reason.* = if (c.router.early_stopped) "end_turn" else turn_mod.mapFinishReason(e.finish_reason, .anthropic);
+                }
+                return terminal;
+            }
         };
+        var sctx = AnthStreamCtx{ .router = &router, .sink = &sink, .stop_reason = &stop_reason };
         turn.drainEvents(&sse, &sctx, AnthStreamCtx.onEvent) catch return;
-        if (early_stopped) turn.abort();
+        if (router.early_stopped) turn.abort();
 
         ka.stop();
         turn.waitDoneAndRecordMetrics();
-        if (!early_stopped and turn.req_state.completion.hasError()) {
+        if (!router.early_stopped and turn.req_state.completion.hasError()) {
             const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
             var ev_err = std.ArrayList(u8).empty;
             defer ev_err.deinit(allocator);
@@ -643,13 +607,12 @@ pub fn handleAnthropicMessages(
             sse.sendNamedEvent("error", ev_err.items) catch return;
             return;
         }
-        if (turn.req_state.isCancelled() and !early_stopped) return;
+        if (turn.req_state.isCancelled() and !router.early_stopped) return;
 
-        const think_tail = think_filter.flushTail();
-        if (think_tail.len > 0) emitter.emitThinkingDelta(think_tail) catch return;
+        router.flushPending(&sink) catch return;
         emitter.finish(
-            family,
-            if (structured != null) structured.?.tool() else null,
+            router.toolFamily(),
+            router.toolText(),
             has_tools,
             stop_reason,
             prompt_tokens.len,
@@ -663,54 +626,18 @@ pub fn handleAnthropicMessages(
     try turn.start(allocator, io, state, request_config, null, connection);
     defer turn.deinit();
 
-    var all_text = std.ArrayList(u8).empty;
-    defer all_text.deinit(allocator);
-    var stop_reason: []const u8 = "end_turn";
-    var early_stopped = false;
-    const AnthCollectCtx = struct {
-        allocator: std.mem.Allocator,
-        all_text: *std.ArrayList(u8),
-        structured: *?structured_output.StructuredSplitter,
-        has_tools: bool,
-        stop_reason: *[]const u8,
-        early_stopped: *bool,
-        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-            const txt = e.text();
-            if (txt.len > 0) {
-                try c.all_text.appendSlice(c.allocator, txt);
-                if (c.structured.*) |*sp| {
-                    try sp.feed(txt);
-                    if (c.has_tools and !e.is_final and sp.shouldStop()) {
-                        c.early_stopped.* = true;
-                        c.stop_reason.* = "end_turn";
-                        return true;
-                    }
-                }
-            }
-            if (e.is_final) {
-                c.stop_reason.* = turn_mod.mapFinishReason(e.finish_reason, .anthropic);
-                return true;
-            }
-            return false;
-        }
-    };
-    var cctx = AnthCollectCtx{
-        .allocator = allocator,
-        .all_text = &all_text,
-        .structured = &structured,
-        .has_tools = has_tools,
-        .stop_reason = &stop_reason,
-        .early_stopped = &early_stopped,
-    };
-    turn.drainEvents(null, &cctx, AnthCollectCtx.onEvent) catch |err| {
-        if (err == error.OutOfMemory) return err;
-    };
-    if (early_stopped) turn.abort();
-    if (structured) |*sp| try sp.finish();
+    var dummy_ctx: u8 = 0;
+    const collected = try turn.collectTurn(
+        .anthropic,
+        if (structured != null) &structured.? else null,
+        has_tools,
+        null,
+        &dummy_ctx,
+    );
+    defer allocator.free(collected.text);
+    var stop_reason = collected.finish_reason;
 
-    turn.waitDoneAndRecordMetrics();
-
-    if (!early_stopped and turn.req_state.completion.hasError()) {
+    if (!collected.early_stopped and turn.req_state.completion.hasError()) {
         const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
         var err_buf = std.ArrayList(u8).empty;
         defer err_buf.deinit(allocator);
@@ -724,27 +651,18 @@ pub fn handleAnthropicMessages(
 
     var blocks = std.ArrayList(ResponseBlock).empty;
     defer blocks.deinit(allocator);
-    var thinking_out: []const u8 = "";
-    var text_out: []const u8 = all_text.items;
-    var tool_text: []const u8 = all_text.items;
-    if (structured) |*sp| {
-        thinking_out = sp.reasoning();
-        text_out = sp.content();
-        tool_text = sp.tool();
-    } else if (family == .qwen and !thinking_off) {
-        if (std.mem.indexOf(u8, all_text.items, "</think>")) |p| {
-            thinking_out = all_text.items[0..p];
-            const rest = structured_output.stripLeadingNewlines(all_text.items[p + "</think>".len ..]);
-            text_out = rest;
-            tool_text = rest;
-        } else {
-            thinking_out = all_text.items;
-            text_out = "";
-            tool_text = "";
-        }
-    }
-    if (thinking_out.len > 0) {
-        try blocks.append(allocator, .{ .thinking = thinking_out });
+    const split = try structured_output.splitCompletedOutput(
+        allocator,
+        &structured,
+        collected.text,
+        state.stopProtocol(),
+        family,
+        thinking_off,
+    );
+    const text_out = split.content;
+    const tool_text = split.tool;
+    if (split.reasoning.len > 0) {
+        try blocks.append(allocator, .{ .thinking = split.reasoning });
     }
     var emitted_tool = false;
     if (has_tools) {
@@ -870,15 +788,15 @@ test "AnthropicStreamEmitter streams thinking then text with incrementing indice
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
         var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
-        var emitter = AnthropicStreamEmitter.init(allocator, &sse, null);
+        var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
         try emitter.sendMessageStart(42, "qwen", 10);
         try emitter.emitThinkingDelta("step 1 ");
         try emitter.emitThinkingDelta("step 2");
-        try emitter.feedContent("Hello ");
-        try emitter.feedContent("world");
-        try emitter.finish(.qwen, null, true, "end_turn", 10, 6, 5);
+        try emitter.emitTextDeltaRaw("Hello ");
+        try emitter.emitTextDeltaRaw("world");
+        try emitter.finish(.qwen, "", true, "end_turn", 10, 6, 5);
     }
 
     const wire = try readAllFd(allocator, fds[0]);
@@ -905,6 +823,38 @@ test "AnthropicStreamEmitter streams thinking then text with incrementing indice
     try std.testing.expect(p_msg_delta < p_msg_stop);
 }
 
+fn feedAnthropicRouterTest(
+    allocator: std.mem.Allocator,
+    emitter: *AnthropicStreamEmitter,
+    chunks: []const []const u8,
+) ![]const u8 {
+    var router = structured_output.OutputStreamRouter.init(allocator, .{
+        .protocol = .{},
+        .family = .qwen,
+        .thinking_off = true,
+        .has_tools = true,
+    });
+    defer router.deinit();
+    const TestSink = struct {
+        em: *AnthropicStreamEmitter,
+        pub fn onReasoning(s: *@This(), text: []const u8) !void {
+            try s.em.emitThinkingDelta(text);
+        }
+        pub fn onContent(s: *@This(), text: []const u8) !void {
+            try s.em.emitTextDeltaRaw(text);
+        }
+    };
+    var sink = TestSink{ .em = emitter };
+    for (chunks, 0..) |ch, idx| {
+        const is_last = (idx + 1 == chunks.len);
+        var ev = engine.TokenEvent.initText(allocator, 0, ch, is_last, if (is_last) .stop else null);
+        defer ev.deinit(allocator);
+        _ = try router.feedEvent(&ev, &sink);
+    }
+    try router.flushPending(&sink);
+    return try allocator.dupe(u8, router.toolText());
+}
+
 test "AnthropicStreamEmitter holds back split tool_call marker and emits tool_use" {
     const allocator = std.testing.allocator;
     var fds: [2]std.c.fd_t = undefined;
@@ -915,13 +865,16 @@ test "AnthropicStreamEmitter holds back split tool_call marker and emits tool_us
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
         var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
-        var emitter = AnthropicStreamEmitter.init(allocator, &sse, "<tool_call>");
+        var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
         try emitter.sendMessageStart(7, "qwen", 12);
-        try emitter.feedContent("Let me check <tool_");
-        try emitter.feedContent("call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>");
-        try emitter.finish(.qwen, null, true, "end_turn", 12, 0, 9);
+        const tool_text = try feedAnthropicRouterTest(allocator, &emitter, &.{
+            "Let me check <tool_",
+            "call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>",
+        });
+        defer allocator.free(tool_text);
+        try emitter.finish(.qwen, tool_text, true, "end_turn", 12, 0, 9);
     }
 
     const wire = try readAllFd(allocator, fds[0]);
@@ -948,11 +901,12 @@ test "AnthropicStreamEmitter flushes false-alarm tool marker as text" {
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
         var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
-        var emitter = AnthropicStreamEmitter.init(allocator, &sse, "<tool_call>");
+        var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
-        try emitter.feedContent("Use <tool_call> in docs.");
-        try emitter.finish(.qwen, null, true, "end_turn", 8, 0, 4);
+        const tool_text = try feedAnthropicRouterTest(allocator, &emitter, &.{"Use <tool_call> in docs."});
+        defer allocator.free(tool_text);
+        try emitter.finish(.qwen, tool_text, true, "end_turn", 8, 0, 4);
     }
 
     const wire = try readAllFd(allocator, fds[0]);
@@ -972,10 +926,10 @@ test "AnthropicStreamEmitter guarantees one text block on empty reply" {
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
         var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
-        var emitter = AnthropicStreamEmitter.init(allocator, &sse, null);
+        var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
-        try emitter.finish(.qwen, null, true, "end_turn", 0, 0, 0);
+        try emitter.finish(.qwen, "", true, "end_turn", 0, 0, 0);
     }
 
     const wire = try readAllFd(allocator, fds[0]);

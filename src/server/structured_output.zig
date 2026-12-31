@@ -12,6 +12,7 @@
 //! `inkling_output` / `muse_output` branches.
 
 const std = @import("std");
+const engine = @import("../engine/root.zig");
 const generation = @import("../generation.zig");
 const gemma4_output = @import("gemma4_output.zig");
 const inkling_output = @import("inkling_output.zig");
@@ -301,33 +302,25 @@ pub const StructuredSplitter = union(enum) {
 
     pub fn startInContent(self: *StructuredSplitter) void {
         switch (self.*) {
-            .inkling => |*sp| sp.startInContent(),
-            .muse_glimmer => |*sp| sp.startInContent(),
-            .gemma4 => |*sp| sp.startInContent(),
+            inline else => |*sp| sp.startInContent(),
         }
     }
 
     pub fn deinit(self: *StructuredSplitter) void {
         switch (self.*) {
-            .inkling => |*sp| sp.deinit(),
-            .muse_glimmer => |*sp| sp.deinit(),
-            .gemma4 => |*sp| sp.deinit(),
+            inline else => |*sp| sp.deinit(),
         }
     }
 
     pub fn feed(self: *StructuredSplitter, text: []const u8) !void {
         switch (self.*) {
-            .inkling => |*sp| try sp.feed(text),
-            .muse_glimmer => |*sp| try sp.feed(text),
-            .gemma4 => |*sp| try sp.feed(text),
+            inline else => |*sp| try sp.feed(text),
         }
     }
 
     pub fn finish(self: *StructuredSplitter) !void {
         switch (self.*) {
-            .inkling => |*sp| try sp.finish(),
-            .muse_glimmer => |*sp| try sp.finish(),
-            .gemma4 => |*sp| try sp.finish(),
+            inline else => |*sp| try sp.finish(),
         }
     }
 
@@ -341,25 +334,19 @@ pub const StructuredSplitter = union(enum) {
 
     pub fn reasoning(self: *const StructuredSplitter) []const u8 {
         return switch (self.*) {
-            .inkling => |*sp| sp.reasoning.items,
-            .muse_glimmer => |*sp| sp.reasoning.items,
-            .gemma4 => |*sp| sp.reasoning.items,
+            inline else => |*sp| sp.reasoning.items,
         };
     }
 
     pub fn content(self: *const StructuredSplitter) []const u8 {
         return switch (self.*) {
-            .inkling => |*sp| sp.content.items,
-            .muse_glimmer => |*sp| sp.content.items,
-            .gemma4 => |*sp| sp.content.items,
+            inline else => |*sp| sp.content.items,
         };
     }
 
     pub fn tool(self: *const StructuredSplitter) []const u8 {
         return switch (self.*) {
-            .inkling => |*sp| sp.tool.items,
-            .muse_glimmer => |*sp| sp.tool.items,
-            .gemma4 => |*sp| sp.tool.items,
+            inline else => |*sp| sp.tool.items,
         };
     }
 
@@ -372,6 +359,200 @@ pub const StructuredSplitter = union(enum) {
             .muse_glimmer => |*sp| sp.tool_eom_stop,
             .gemma4 => |*sp| sp.tool_response_stop,
         };
+    }
+};
+
+pub const SplitOutput = struct {
+    reasoning: []const u8,
+    content: []const u8,
+    tool: []const u8,
+    is_structured: bool,
+};
+
+/// Unified non-streaming post-processing for `/v1/chat/completions` and `/v1/messages`:
+/// finishes an already-fed `StructuredSplitter` (or initializes/feeds one when the model
+/// uses structured channels), otherwise splits Qwen `</think>` reasoning from answer text.
+pub fn splitCompletedOutput(
+    allocator: std.mem.Allocator,
+    sp_slot: *?StructuredSplitter,
+    final_text: []const u8,
+    protocol: generation.StopProtocol,
+    family: tool_calling_mod.ModelFamily,
+    thinking_off: bool,
+) !SplitOutput {
+    if (sp_slot.*) |*sp| {
+        try sp.finish();
+        return .{ .reasoning = sp.reasoning(), .content = sp.content(), .tool = sp.tool(), .is_structured = true };
+    }
+    if (StructuredSplitter.initForProtocol(allocator, protocol, family)) |sp_init| {
+        sp_slot.* = sp_init;
+        const sp = &sp_slot.*.?;
+        if (thinking_off) sp.startInContent();
+        try sp.feed(final_text);
+        try sp.finish();
+        return .{ .reasoning = sp.reasoning(), .content = sp.content(), .tool = sp.tool(), .is_structured = true };
+    }
+    if (family == .qwen and !thinking_off) {
+        if (std.mem.indexOf(u8, final_text, "</think>")) |p| {
+            const rest = stripLeadingNewlines(final_text[p + "</think>".len ..]);
+            return .{ .reasoning = final_text[0..p], .content = rest, .tool = rest, .is_structured = false };
+        }
+        return .{ .reasoning = final_text, .content = "", .tool = "", .is_structured = false };
+    }
+    return .{ .reasoning = "", .content = final_text, .tool = final_text, .is_structured = false };
+}
+
+/// Unified streaming event router shared by OpenAI Chat, Anthropic Messages, and
+/// OpenAI Responses SSE handlers. Dispatches `StructuredSplitter`, `QwenThinkFilter`,
+/// and `ToolMarkerFilter` into protocol-supplied `sink.onReasoning` / `sink.onContent`.
+pub const OutputStreamRouter = struct {
+    pub const Options = struct {
+        protocol: generation.StopProtocol,
+        family: tool_calling_mod.ModelFamily,
+        thinking_off: bool,
+        has_tools: bool,
+        /// OpenAI Chat buffers leading whitespace before a tool marker so pure
+        /// tool-call turns do not leak an empty whitespace content chunk.
+        suppress_leading_ws_before_tool: bool = false,
+        /// OpenAI Chat buffers all text when tools are active on a family without
+        /// a known opening marker (e.g. generic JSON).
+        buffer_all_without_marker: bool = false,
+    };
+
+    allocator: std.mem.Allocator,
+    family: tool_calling_mod.ModelFamily,
+    has_tools: bool,
+    suppress_leading_ws: bool,
+    buffer_all_without_marker: bool,
+    deciding_prefix: bool,
+    structured: ?StructuredSplitter,
+    think_filter: QwenThinkFilter,
+    tool_filter: ToolMarkerFilter,
+    early_stopped: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, opts: Options) OutputStreamRouter {
+        var sp = StructuredSplitter.initForProtocol(allocator, opts.protocol, opts.family);
+        if (sp) |*s| {
+            if (opts.thinking_off) s.startInContent();
+        }
+        const marker: ?[]const u8 = if (opts.has_tools and sp == null) toolOpenMarker(opts.family) else null;
+        return .{
+            .allocator = allocator,
+            .family = opts.family,
+            .has_tools = opts.has_tools,
+            .suppress_leading_ws = opts.suppress_leading_ws_before_tool,
+            .buffer_all_without_marker = opts.buffer_all_without_marker,
+            .deciding_prefix = opts.suppress_leading_ws_before_tool and marker != null,
+            .structured = sp,
+            .think_filter = QwenThinkFilter.init(allocator, sp == null and opts.family == .qwen and !opts.thinking_off),
+            .tool_filter = ToolMarkerFilter.init(allocator, marker),
+        };
+    }
+
+    pub fn deinit(self: *OutputStreamRouter) void {
+        if (self.structured) |*sp| sp.deinit();
+        self.think_filter.deinit();
+        self.tool_filter.deinit();
+    }
+
+    /// Feed one engine `TokenEvent` through active splitters/filters.
+    /// Returns `true` when the turn is terminal (final event or tool-EOM early stop).
+    pub fn feedEvent(self: *OutputStreamRouter, e: *const engine.TokenEvent, sink: anytype) !bool {
+        const raw = e.text();
+        if (self.structured) |*sp| {
+            const r0 = sp.reasoning().len;
+            const c0 = sp.content().len;
+            if (raw.len > 0) try sp.feed(raw);
+            const early_stop = self.has_tools and !e.is_final and sp.shouldStop();
+            const terminal = e.is_final or early_stop;
+            if (terminal) try sp.finish();
+            const r = sp.reasoning();
+            const cont = sp.content();
+            if (r.len > r0) try sink.onReasoning(r[r0..]);
+            if (cont.len > c0) try sink.onContent(cont[c0..]);
+            if (early_stop) self.early_stopped = true;
+            return terminal;
+        }
+
+        var content_delta: []const u8 = raw;
+        var think_consume: usize = 0;
+        if (self.think_filter.isActive()) {
+            const step = try self.think_filter.feed(raw);
+            think_consume = step.consume_len;
+            if (step.reasoning.len > 0) try sink.onReasoning(step.reasoning);
+            content_delta = step.content;
+            if (self.think_filter.in_think) {
+                self.think_filter.consume(think_consume);
+                think_consume = 0;
+                if (!e.is_final) return false;
+                const tail = self.think_filter.flushTail();
+                if (tail.len > 0) {
+                    try sink.onReasoning(tail);
+                    self.think_filter.consume(tail.len);
+                }
+                return true;
+            }
+        }
+        defer self.think_filter.consume(think_consume);
+
+        if (content_delta.len > 0) {
+            try self.routeContent(content_delta, sink);
+        }
+        return e.is_final;
+    }
+
+    fn routeContent(self: *OutputStreamRouter, text: []const u8, sink: anytype) !void {
+        if (!self.has_tools) {
+            try sink.onContent(text);
+            return;
+        }
+        if (self.tool_filter.marker) |marker| {
+            if (self.deciding_prefix) {
+                try self.tool_filter.buffered.appendSlice(self.allocator, text);
+                const trimmed = std.mem.trimStart(u8, self.tool_filter.buffered.items, " \t\n\r");
+                const n = @min(trimmed.len, marker.len);
+                if (std.mem.eql(u8, trimmed[0..n], marker[0..n])) {
+                    if (trimmed.len >= marker.len) {
+                        self.deciding_prefix = false;
+                        self.tool_filter.buffering = true;
+                    }
+                    return;
+                }
+                self.deciding_prefix = false;
+                const init_bytes = try self.tool_filter.buffered.toOwnedSlice(self.allocator);
+                defer self.allocator.free(init_bytes);
+                try self.tool_filter.feed(init_bytes, sink, @TypeOf(sink.*).onContent);
+                return;
+            }
+            try self.tool_filter.feed(text, sink, @TypeOf(sink.*).onContent);
+        } else if (self.buffer_all_without_marker) {
+            try self.tool_filter.buffered.appendSlice(self.allocator, text);
+        } else {
+            try sink.onContent(text);
+        }
+    }
+
+    /// Flush any held-back plain text or unfinished think tail at stream end.
+    pub fn flushPending(self: *OutputStreamRouter, sink: anytype) !void {
+        if (self.structured != null) return;
+        const think_tail = self.think_filter.flushTail();
+        if (think_tail.len > 0) {
+            try sink.onReasoning(think_tail);
+            self.think_filter.consume(think_tail.len);
+        }
+        if (!self.deciding_prefix and !self.tool_filter.buffering) {
+            try self.tool_filter.flushHoldback(sink, @TypeOf(sink.*).onContent);
+        }
+    }
+
+    pub fn toolFamily(self: *const OutputStreamRouter) tool_calling_mod.ModelFamily {
+        if (self.structured) |*sp| return sp.family();
+        return self.family;
+    }
+
+    pub fn toolText(self: *const OutputStreamRouter) []const u8 {
+        if (self.structured) |*sp| return sp.tool();
+        return self.tool_filter.buffered.items;
     }
 };
 

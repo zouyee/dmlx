@@ -156,10 +156,6 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
             .null => {},
             else => return invalidRequest(allocator, "invalid_temperature", "'temperature' must be a number"),
         }
-        if (temperature) |t| {
-            if (!std.math.isFinite(t) or t < 0.0)
-                return invalidRequest(allocator, "invalid_temperature", "'temperature' must be a finite number >= 0");
-        }
     }
 
     var top_p: ?f32 = null;
@@ -169,10 +165,6 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
             .integer => |n| top_p = @floatFromInt(n),
             .null => {},
             else => return invalidRequest(allocator, "invalid_top_p", "'top_p' must be a number"),
-        }
-        if (top_p) |p| {
-            if (!(p > 0.0 and p <= 1.0))
-                return invalidRequest(allocator, "InvalidTopP", "top_p must be in the range (0, 1]");
         }
     }
 
@@ -188,6 +180,15 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
             else => return invalidRequest(allocator, "InvalidTopK", "top_k must be >= 1"),
         }
     }
+
+    turn_mod.validateSamplingParams(.{
+        .max_tokens = max_tokens,
+        .temperature = temperature,
+        .top_p = top_p,
+        .top_k = top_k,
+    }) catch |err| {
+        return invalidRequest(allocator, @errorName(err), turn_mod.samplingErrorMessage(err));
+    };
 
     var seed: ?u64 = null;
     if (obj.get("seed")) |v| {
@@ -318,46 +319,14 @@ fn runPrompt(
     try turn.start(allocator, io, state, request_config, null, connection);
     defer turn.deinit();
 
-    var all_text = std.ArrayList(u8).empty;
-    defer all_text.deinit(allocator);
-    var finish_reason: []const u8 = "stop";
-    const CompCtx = struct {
-        allocator: std.mem.Allocator,
-        all_text: *std.ArrayList(u8),
-        on_token: ?*const fn (ctx: *anyopaque, token_text: []const u8) anyerror!void,
-        on_token_ctx: *anyopaque,
-        finish_reason: *[]const u8,
-        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-            const txt = e.text();
-            if (txt.len > 0) {
-                try c.all_text.appendSlice(c.allocator, txt);
-                if (c.on_token) |cb| try cb(c.on_token_ctx, txt);
-            }
-            if (e.is_final) {
-                c.finish_reason.* = turn_mod.mapFinishReason(e.finish_reason, .openai);
-                return true;
-            }
-            return false;
-        }
-    };
-    var cctx = CompCtx{
-        .allocator = allocator,
-        .all_text = &all_text,
-        .on_token = on_token,
-        .on_token_ctx = on_token_ctx,
-        .finish_reason = &finish_reason,
-    };
-    turn.drainEvents(null, &cctx, CompCtx.onEvent) catch |err| {
-        if (on_token != null or err == error.OutOfMemory) return err;
-    };
-
-    turn.waitDoneAndRecordMetrics();
+    const collected = try turn.collectTurn(.openai, null, false, on_token, on_token_ctx);
 
     if (turn.req_state.completion.hasError()) {
+        allocator.free(collected.text);
         const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
         return .{
             .text = try allocator.dupe(u8, ""),
-            .finish_reason = finish_reason,
+            .finish_reason = collected.finish_reason,
             .completion_tokens = turn.req_state.token_count,
             .prompt_tokens = prompt_tokens.len,
             .err = try allocator.dupe(u8, err_msg),
@@ -365,8 +334,8 @@ fn runPrompt(
     }
 
     return .{
-        .text = try all_text.toOwnedSlice(allocator),
-        .finish_reason = finish_reason,
+        .text = collected.text,
+        .finish_reason = collected.finish_reason,
         .completion_tokens = turn.req_state.token_count,
         .prompt_tokens = prompt_tokens.len,
         .err = null,

@@ -27,7 +27,6 @@ const realtime_mod = @import("realtime.zig");
 const audio_mod = @import("audio.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
 const handleStreamingCompletion = streaming_mod.handleStreamingCompletion;
-const generateChatCompletionParsed = openai_mod.generateChatCompletionParsed;
 const handleAnthropicMessages = anthropic_mod.handleAnthropicMessages;
 const DynamicBuffer = dynamic_buffer_mod.DynamicBuffer;
 
@@ -241,19 +240,25 @@ fn handleRequest(
                 try handleStreamingCompletion(allocator, io, state, connection, server_config, parsed.value, body);
             } else {
                 const t0 = std.c.mach_absolute_time();
-                const response = try generateChatCompletionParsed(allocator, io, state, connection, parsed.value, body, server_config);
+                var outcome = try openai_mod.executeChatCompletion(allocator, io, state, connection, parsed.value, body, server_config);
+                defer outcome.deinit(allocator);
+                const response = switch (outcome) {
+                    .ok => |*res| blk: {
+                        status_code = 200;
+                        break :blk try openai_mod.formatChatCompletionJson(allocator, res);
+                    },
+                    .err => |err_info| blk: {
+                        status_code = err_info.status;
+                        break :blk try err_info.toJsonAlloc(allocator);
+                    },
+                };
                 defer allocator.free(response);
                 const t1 = std.c.mach_absolute_time();
-                const trimmed = std.mem.trimStart(u8, response, " \t\r\n");
-                status_code = if (std.mem.startsWith(u8, trimmed, "{\"error\":"))
-                    (if (std.mem.indexOf(u8, trimmed, "\"type\":\"server_error\"") != null) @as(u16, 500) else @as(u16, 400))
-                else
-                    200;
                 try writeJsonResponse(connection, io, status_code, response);
                 const t2 = std.c.mach_absolute_time();
                 const gen_ms = @as(f64, @floatFromInt(t1 - t0)) * 125.0 / 3_000_000.0;
                 const write_ms = @as(f64, @floatFromInt(t2 - t1)) * 125.0 / 3_000_000.0;
-                std.log.info("[TIMING] generateChatCompletion={d:.1}ms writeResponse={d:.1}ms", .{ gen_ms, write_ms });
+                std.log.info("[TIMING] executeChatCompletion={d:.1}ms writeResponse={d:.1}ms", .{ gen_ms, write_ms });
             }
         } else {
             status_code = 400;

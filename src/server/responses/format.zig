@@ -13,6 +13,8 @@
 ///   - function_call items carry tool calls parsed from model output
 ///     (`arguments` stays a JSON string, per the Responses convention).
 const std = @import("std");
+const openai_mod = @import("../openai.zig");
+const tool_calling_mod = @import("../../tool_calling.zig");
 const utils_mod = @import("../utils.zig");
 const translate = @import("translate.zig");
 
@@ -118,153 +120,75 @@ pub fn buildTextOutputJson(allocator: std.mem.Allocator, msg_id: []const u8, tex
     return out.toOwnedSlice(allocator);
 }
 
-const ChatSummary = struct {
-    created: u64,
-    model: []const u8,
-    finish: []const u8,
-    message: std.json.ObjectMap,
-    content: ?[]const u8,
-    input_tokens: usize,
-    output_tokens: usize,
-    cached_input_tokens: usize,
-};
-
-fn extractChatSummary(obj: std.json.ObjectMap) ChatSummary {
-    const choice = obj.get("choices").?.array.items[0].object;
-    const message = choice.get("message").?.object;
-    const usage = obj.get("usage").?.object;
-    const cached: usize = blk: {
-        const details = usage.get("prompt_tokens_details") orelse break :blk 0;
-        if (details != .object) break :blk 0;
-        const ct = details.object.get("cached_tokens") orelse break :blk 0;
-        if (ct != .integer or ct.integer < 0) break :blk 0;
-        break :blk @intCast(ct.integer);
-    };
-    return .{
-        .created = @intCast(obj.get("created").?.integer),
-        .model = obj.get("model").?.string,
-        .finish = switch (choice.get("finish_reason") orelse .null) {
-            .string => |s| s,
-            else => "stop",
-        },
-        .message = message,
-        .content = switch (message.get("content") orelse .null) {
-            .string => |s| s,
-            else => null,
-        },
-        .input_tokens = @intCast(usage.get("prompt_tokens").?.integer),
-        .output_tokens = @intCast(usage.get("completion_tokens").?.integer),
-        .cached_input_tokens = cached,
-    };
-}
-
-/// Wrap a successful chat-completion response body in a Responses object.
-/// Tool calls in the chat body become function_call output items; text
-/// content (when present) becomes a leading message item.
-/// Caller owns the returned slice.
+/// Wrap a typed chat-completion result in a Responses object.
+/// Tool calls become function_call output items; text content (when present)
+/// becomes a leading message item. Caller owns the returned slice.
 pub fn buildResponseObject(
     allocator: std.mem.Allocator,
-    chat_body: []const u8,
+    res: *const openai_mod.ChatResult,
     resp_id: []const u8,
     msg_id: []const u8,
 ) ![]u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, chat_body, .{});
-    defer parsed.deinit();
-    const s = extractChatSummary(parsed.value.object);
-
     var output = std.ArrayList(u8).empty;
     defer output.deinit(allocator);
     try output.append(allocator, '[');
     var n_items: usize = 0;
-    if (s.content) |t| {
+    if (res.content) |t| {
         if (t.len > 0) {
             try appendMessageItem(&output, allocator, msg_id, t);
             n_items += 1;
         }
     }
-    if (s.message.get("tool_calls")) |tcs| {
-        if (tcs == .array) {
-            for (tcs.array.items) |tc| {
-                if (tc != .object) continue;
-                const f = switch (tc.object.get("function") orelse continue) {
-                    .object => |o| o,
-                    else => continue,
-                };
-                const call_id = switch (tc.object.get("id") orelse continue) {
-                    .string => |v| v,
-                    else => continue,
-                };
-                const name = switch (f.get("name") orelse continue) {
-                    .string => |v| v,
-                    else => continue,
-                };
-                const arguments: []const u8 = switch (f.get("arguments") orelse .null) {
-                    .string => |v| v,
-                    else => "{}",
-                };
-                if (n_items > 0) try output.append(allocator, ',');
-                try appendFunctionCallItem(&output, allocator, call_id, call_id, name, arguments);
-                n_items += 1;
-            }
+    if (res.tool_calls) |pr| {
+        for (pr.calls) |call| {
+            if (n_items > 0) try output.append(allocator, ',');
+            try appendFunctionCallItem(&output, allocator, call.id, call.id, call.function.name, call.function.arguments);
+            n_items += 1;
         }
     }
     try output.append(allocator, ']');
 
-    return formatResponseJson(allocator, resp_id, s.created, s.model, output.items, s.finish, s.input_tokens, s.cached_input_tokens, s.output_tokens);
+    return formatResponseJson(
+        allocator,
+        resp_id,
+        res.created,
+        res.model,
+        output.items,
+        res.finish_reason,
+        res.prompt_tokens,
+        res.cached_prompt_tokens,
+        res.completion_tokens,
+    );
 }
 
-/// Wrap a successful chat-completion summarization body into an OpenAI
+/// Wrap a typed chat-completion summarization result into an OpenAI
 /// `response.compaction` object returned by `POST /v1/responses/compact`.
-/// Caller owns the returned slice.
 pub fn buildCompactionObject(
     allocator: std.mem.Allocator,
-    chat_body: []const u8,
+    res: *const openai_mod.ChatResult,
     resp_id: []const u8,
     cmp_id: []const u8,
 ) ![]u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, chat_body, .{});
-    defer parsed.deinit();
-    const s = extractChatSummary(parsed.value.object);
-
-    const encrypted = try translate.encodeCompactionContent(allocator, s.content orelse "");
+    const encrypted = try translate.encodeCompactionContent(allocator, res.content orelse "");
     defer allocator.free(encrypted);
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    try out.print(allocator, "{{\"id\":\"{s}\",\"object\":\"response.compaction\",\"created_at\":{d},\"output\":[{{\"id\":\"{s}\",\"type\":\"compaction\",\"encrypted_content\":\"", .{ resp_id, s.created, cmp_id });
+    try out.print(allocator, "{{\"id\":\"{s}\",\"object\":\"response.compaction\",\"created_at\":{d},\"output\":[{{\"id\":\"{s}\",\"type\":\"compaction\",\"encrypted_content\":\"", .{ resp_id, res.created, cmp_id });
     try jsonEscapeInto(&out, allocator, encrypted);
-    try out.print(allocator, "\"}}],\"usage\":{{\"input_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}},\"output_tokens\":{d},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{d}}}}}", .{ s.input_tokens, s.cached_input_tokens, s.output_tokens, s.input_tokens + s.output_tokens });
+    try out.print(allocator, "\"}}],\"usage\":{{\"input_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}},\"output_tokens\":{d},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{d}}}}}", .{ res.prompt_tokens, res.cached_prompt_tokens, res.completion_tokens, res.prompt_tokens + res.completion_tokens });
     return out.toOwnedSlice(allocator);
 }
 
-/// Wrap a FAILED chat-path error body in a failed Responses object (status
-/// "failed", empty output, error carried over). Falls back to a generic
-/// server_error when the body doesn't parse. Caller owns the result.
+/// Wrap a failed turn error in a Responses object (status "failed", empty output).
 pub fn buildFailedResponseObject(
     allocator: std.mem.Allocator,
-    chat_error_body: []const u8,
+    err_type: []const u8,
+    message: []const u8,
     resp_id: []const u8,
     created_at: u64,
     model: []const u8,
 ) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, chat_error_body, .{}) catch null;
-    defer if (parsed) |*p| p.deinit();
-    var message: []const u8 = "generation failed";
-    var err_type: []const u8 = "server_error";
-    if (parsed) |p| {
-        if (p.value == .object) {
-            if (p.value.object.get("error")) |e| {
-                if (e == .object) {
-                    if (e.object.get("message")) |m| if (m == .string) {
-                        message = m.string;
-                    };
-                    if (e.object.get("type")) |t| if (t == .string) {
-                        err_type = t.string;
-                    };
-                }
-            }
-        }
-    }
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "{{\"id\":\"{s}\",\"object\":\"response\",\"created_at\":{d},\"status\":\"failed\",\"model\":\"", .{ resp_id, created_at });
@@ -281,16 +205,18 @@ pub fn buildFailedResponseObject(
 // SSE event payloads
 // ------------------------------------------------------------------
 
-pub fn createdPayload(allocator: std.mem.Allocator, resp_id: []const u8, created_at: u64, escaped_model: []const u8) ![]u8 {
+fn responseLifecyclePayload(allocator: std.mem.Allocator, event_type: []const u8, resp_id: []const u8, created_at: u64, escaped_model: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.created","response":{{"id":"{s}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"error":null,"incomplete_details":null}}}}
-    , .{ resp_id, created_at, escaped_model });
+        \\{{"type":"{s}","response":{{"id":"{s}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"error":null,"incomplete_details":null}}}}
+    , .{ event_type, resp_id, created_at, escaped_model });
+}
+
+pub fn createdPayload(allocator: std.mem.Allocator, resp_id: []const u8, created_at: u64, escaped_model: []const u8) ![]u8 {
+    return responseLifecyclePayload(allocator, "response.created", resp_id, created_at, escaped_model);
 }
 
 pub fn inProgressPayload(allocator: std.mem.Allocator, resp_id: []const u8, created_at: u64, escaped_model: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.in_progress","response":{{"id":"{s}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"error":null,"incomplete_details":null}}}}
-    , .{ resp_id, created_at, escaped_model });
+    return responseLifecyclePayload(allocator, "response.in_progress", resp_id, created_at, escaped_model);
 }
 
 pub fn formatTextDeltaInto(
@@ -339,32 +265,32 @@ pub fn functionCallArgumentsDonePayload(
     return out.toOwnedSlice(allocator);
 }
 
-/// `response.output_item.done` carrying a complete output item JSON object
-/// (built by appendMessageItem / appendFunctionCallItem).
-pub fn itemDonePayload(allocator: std.mem.Allocator, resp_id: []const u8, item_json: []const u8, output_index: usize) ![]u8 {
+fn itemEventPayload(allocator: std.mem.Allocator, event_type: []const u8, resp_id: []const u8, item_json: []const u8, output_index: usize) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.output_item.done","response_id":"{s}","output_index":{d},"item":{s}}}
-    , .{ resp_id, output_index, item_json });
+        \\{{"type":"{s}","response_id":"{s}","output_index":{d},"item":{s}}}
+    , .{ event_type, resp_id, output_index, item_json });
 }
 
-/// `response.output_item.added` announcing an output item whose payload
-/// follows in later events (the done event carries the complete item).
+pub fn itemDonePayload(allocator: std.mem.Allocator, resp_id: []const u8, item_json: []const u8, output_index: usize) ![]u8 {
+    return itemEventPayload(allocator, "response.output_item.done", resp_id, item_json, output_index);
+}
+
 pub fn itemAddedPayload(allocator: std.mem.Allocator, resp_id: []const u8, item_json: []const u8, output_index: usize) ![]u8 {
+    return itemEventPayload(allocator, "response.output_item.added", resp_id, item_json, output_index);
+}
+
+fn terminalEventPayload(allocator: std.mem.Allocator, event_type: []const u8, response_json: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.output_item.added","response_id":"{s}","output_index":{d},"item":{s}}}
-    , .{ resp_id, output_index, item_json });
+        \\{{"type":"{s}","response":{s}}}
+    , .{ event_type, response_json });
 }
 
 pub fn completedPayload(allocator: std.mem.Allocator, response_json: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.completed","response":{s}}}
-    , .{response_json});
+    return terminalEventPayload(allocator, "response.completed", response_json);
 }
 
 pub fn failedPayload(allocator: std.mem.Allocator, response_json: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
-        \\{{"type":"response.failed","response":{s}}}
-    , .{response_json});
+    return terminalEventPayload(allocator, "response.failed", response_json);
 }
 
 // ------------------------------------------------------------------
@@ -373,9 +299,14 @@ pub fn failedPayload(allocator: std.mem.Allocator, response_json: []const u8) ![
 
 test "buildFailedResponseObject carries the chat error into a failed response" {
     const allocator = std.testing.allocator;
-    const body = try buildFailedResponseObject(allocator,
-        \\{"error":{"message":"vision input \"bad\" is not supported","type":"invalid_request_error","code":"VisionNotSupported"}}
-    , "resp_fail", 1794458459, "Qwen3");
+    const body = try buildFailedResponseObject(
+        allocator,
+        "invalid_request_error",
+        "vision input \"bad\" is not supported",
+        "resp_fail",
+        1794458459,
+        "Qwen3",
+    );
     defer allocator.free(body);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
@@ -392,17 +323,6 @@ test "buildFailedResponseObject carries the chat error into a failed response" {
     try std.testing.expect(std.meta.activeTag(obj.get("incomplete_details").?) == .null);
 }
 
-test "buildFailedResponseObject falls back on unparseable bodies" {
-    const allocator = std.testing.allocator;
-    const body = try buildFailedResponseObject(allocator, "not json", "resp_x", 1, "m");
-    defer allocator.free(body);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-    defer parsed.deinit();
-    const err = parsed.value.object.get("error").?.object;
-    try std.testing.expectEqualStrings("generation failed", err.get("message").?.string);
-    try std.testing.expectEqualStrings("server_error", err.get("type").?.string);
-}
-
 test "statusForFinishReason maps length to incomplete/max_output_tokens" {
     const st = statusForFinishReason("length");
     try std.testing.expectEqualStrings("incomplete", st.status);
@@ -414,10 +334,18 @@ test "statusForFinishReason maps length to incomplete/max_output_tokens" {
 
 test "buildResponseObject produces the Responses shape" {
     const allocator = std.testing.allocator;
-    const chat =
-        \\{"id":"chatcmpl-1","object":"chat.completion","created":1794458459,"model":"Qwen3","choices":[{"index":0,"message":{"role":"assistant","content":"hi \"there\"\n"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
-    ;
-    const body = try buildResponseObject(allocator, chat, "resp_ab12", "msg_cd34");
+    const res = openai_mod.ChatResult{
+        .created = 1794458459,
+        .model = @constCast("Qwen3"),
+        .content = @constCast("hi \"there\"\n"),
+        .reasoning = null,
+        .tool_calls = null,
+        .finish_reason = "stop",
+        .prompt_tokens = 11,
+        .completion_tokens = 7,
+        .cached_prompt_tokens = 0,
+    };
+    const body = try buildResponseObject(allocator, &res, "resp_ab12", "msg_cd34");
     defer allocator.free(body);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
@@ -447,10 +375,23 @@ test "buildResponseObject produces the Responses shape" {
 
 test "buildResponseObject maps tool_calls to function_call items" {
     const allocator = std.testing.allocator;
-    const chat =
-        \\{"id":"chatcmpl-1","object":"chat.completion","created":5,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"ls -l\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}
-    ;
-    const body = try buildResponseObject(allocator, chat, "resp_t", "msg_t");
+    var calls = [_]tool_calling_mod.ToolCall{.{
+        .id = @constCast("call_1"),
+        .type = "function",
+        .function = .{ .name = @constCast("shell"), .arguments = @constCast("{\"cmd\":\"ls -l\"}") },
+    }};
+    const res = openai_mod.ChatResult{
+        .created = 5,
+        .model = @constCast("m"),
+        .content = null,
+        .reasoning = null,
+        .tool_calls = .{ .calls = &calls, .allocator = allocator },
+        .finish_reason = "tool_calls",
+        .prompt_tokens = 3,
+        .completion_tokens = 4,
+        .cached_prompt_tokens = 0,
+    };
+    const body = try buildResponseObject(allocator, &res, "resp_t", "msg_t");
     defer allocator.free(body);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
@@ -465,10 +406,18 @@ test "buildResponseObject maps tool_calls to function_call items" {
 
 test "buildResponseObject maps length finish to incomplete" {
     const allocator = std.testing.allocator;
-    const chat =
-        \\{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"partial"},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":9,"total_tokens":12}}
-    ;
-    const body = try buildResponseObject(allocator, chat, "resp_x", "msg_y");
+    const res = openai_mod.ChatResult{
+        .created = 1,
+        .model = @constCast("m"),
+        .content = @constCast("partial"),
+        .reasoning = null,
+        .tool_calls = null,
+        .finish_reason = "length",
+        .prompt_tokens = 3,
+        .completion_tokens = 9,
+        .cached_prompt_tokens = 0,
+    };
+    const body = try buildResponseObject(allocator, &res, "resp_x", "msg_y");
     defer allocator.free(body);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
@@ -501,10 +450,18 @@ test "SSE payload builders escape content" {
 
 test "buildCompactionObject emits response.compaction schema with decodable encrypted_content" {
     const allocator = std.testing.allocator;
-    const chat =
-        \\{"id":"chatcmpl-c1","object":"chat.completion","created":1764967971,"model":"qwen4","choices":[{"index":0,"message":{"role":"assistant","content":"Summary: fixed bug in http.zig"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"prompt_tokens_details":{"cached_tokens":400},"completion_tokens":42,"total_tokens":542}}
-    ;
-    const body = try buildCompactionObject(allocator, chat, "resp_c1", "cmp_c1");
+    const res = openai_mod.ChatResult{
+        .created = 1764967971,
+        .model = @constCast("qwen4"),
+        .content = @constCast("Summary: fixed bug in http.zig"),
+        .reasoning = null,
+        .tool_calls = null,
+        .finish_reason = "stop",
+        .prompt_tokens = 500,
+        .completion_tokens = 42,
+        .cached_prompt_tokens = 400,
+    };
+    const body = try buildCompactionObject(allocator, &res, "resp_c1", "cmp_c1");
     defer allocator.free(body);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
