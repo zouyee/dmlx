@@ -686,7 +686,7 @@ pub const EngineLoop = struct {
         const spec_limit = self.effectiveSpecMaxBatch(batch.max_slots);
         const max_slots: usize = @min(spec_limit.max_slots, MAX_SPEC_BATCH);
         const allow_sampled = (batch.stepBatchSpeculativeSampled != null);
-        const chunk_limit: usize = if (batch.prefillSlotChunk != null) runtime_config.chunkPrefillTokenLimit() else 0;
+        const chunk_limit: usize = if (batch.prefillSlotChunk != null) runtime_config.chunkPrefillTokenLimitWithDefault(batch.preferred_chunk_tokens) else 0;
         defer metrics_mod.global.setActiveBatchSlots(0);
 
         const SlotState = struct {

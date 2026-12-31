@@ -13,6 +13,7 @@ const generation = @import("../../generation.zig");
 
 pub const AdapterHooks = struct {
     max_batch_slots: usize = 2,
+    preferred_chunk_tokens: usize = 0,
     paged_kv_offload: bool = false,
     stop_tokens: []const u32 = &.{},
     stop_protocol: ?generation.StopProtocol = null,
@@ -249,6 +250,7 @@ pub fn NativeModelAdapter(
 
         const batch_ops = generation.NativeBatchOps{
             .max_slots = hooks.max_batch_slots,
+            .preferred_chunk_tokens = hooks.preferred_chunk_tokens,
             .prefillSlot = if (has_prefill_slot) &prefillSlot else unreachable,
             .prefillSlotChunk = if (has_prefill_slot_chunk) &prefillSlotChunk else null,
             .prefillBatch = if (has_prefill_batch) &prefillBatch else null,

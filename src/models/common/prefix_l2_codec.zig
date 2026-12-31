@@ -81,11 +81,22 @@ pub const L2PrefixHandle = struct {
     }
 
     /// Returns `key_hash` if L2 is enabled, `tokens.len >= L2_PREFIX_MIN_TOKENS`,
-    /// and this exact `(key_hash, len, want_ft, want_extra)` has not been saved yet.
+    /// this exact `(key_hash, len, want_ft, want_extra)` has not been saved yet, and
+    /// rolling end-of-prefill saves (`want_ft == true`) add at least `L2_PREFIX_MIN_DELTA_TOKENS`
+    /// beyond any existing persisted prefix (system-boundary checkpoints `want_ft == false`
+    /// and exact-length metadata upgrades always save).
     pub fn shouldSave(self: *const L2PrefixHandle, tokens: []const u32, want_ft: bool, want_extra: bool) ?u64 {
-        if (self.store == null or tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS) return null;
+        const l2 = &(self.store orelse return null);
+        if (tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS) return null;
         const kh = self.keyHash(tokens);
         if (self.saved.contains(kh, tokens.len, want_ft, want_extra)) return null;
+        if (l2.findBestMatch(self.model_hash, tokens, true, false)) |m| {
+            if (m.matched_tokens == tokens.len) {
+                if (!want_extra and (!want_ft or m.has_first_token)) return null;
+            } else if (want_ft and tokens.len - m.matched_tokens < runtime_config.L2_PREFIX_MIN_DELTA_TOKENS) {
+                return null;
+            }
+        }
         return kh;
     }
 
@@ -343,4 +354,15 @@ test "L2PrefixHandle upgrades has_extra and falls back from exact match to stric
     defer m_strict.deinit(alloc);
     try std.testing.expectEqual(short_toks.len, m_strict.meta.tokens.len);
     try std.testing.expectEqualStrings(short_extra, m_strict.meta.extra_blob);
+
+    // 3. Delta throttle: rolling turn save (+120 tok < 384) skips write amplification,
+    // while system-boundary checkpoint (want_ft=false) and large delta (+400 tok >= 384) save.
+    var ext_small: [1208]u32 = undefined;
+    for (&ext_small, 0..) |*t, i| t.* = @intCast(100 + i);
+    try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&ext_small, true, false));
+    try std.testing.expectEqual(@as(?u64, handle.keyHash(&ext_small)), handle.shouldSave(&ext_small, false, false));
+
+    var ext_large: [1488]u32 = undefined;
+    for (&ext_large, 0..) |*t, i| t.* = @intCast(100 + i);
+    try std.testing.expectEqual(@as(?u64, handle.keyHash(&ext_large)), handle.shouldSave(&ext_large, true, false));
 }

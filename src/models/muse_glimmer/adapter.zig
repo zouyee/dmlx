@@ -52,6 +52,7 @@ const MuseAdapter = native_adapter.NativeModelAdapter(
     MuseVisionExtra,
     .{
         .max_batch_slots = 2,
+        .preferred_chunk_tokens = 1024,
         .paged_kv_offload = true,
         .stop_tokens = &muse_stop_tokens,
         .stop_protocol = muse_stop_protocol,

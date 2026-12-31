@@ -113,6 +113,10 @@ pub const MAX_NATIVE_SPEC_EMIT: usize = 32;
 /// Multi-slot continuous batching interface for native Metal engines.
 pub const NativeBatchOps = struct {
     max_slots: usize,
+    /// Optional model-preferred chunked prefill token limit when `DMLX_CHUNK_PREFILL_TOKENS`
+    /// is unset (`0` uses the global default 256; dense ANE models set 1024 to stay above
+    /// the NAX 2-half ANE split floor during concurrent prefill).
+    preferred_chunk_tokens: usize = 0,
     prefillSlot: *const fn (ctx: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32,
     /// Optional incremental chunked prefill hook for interleaving long prompts with active decode slots.
     /// Returns `true` when `full_prompt` is finished (`out_first_token` valid) and `false` when more

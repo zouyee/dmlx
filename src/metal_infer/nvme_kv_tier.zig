@@ -28,6 +28,7 @@ extern "c" fn getpid() std.c.pid_t;
 extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
 extern "c" fn time(tloc: ?*i64) i64;
 extern "c" fn usleep(usec: c_uint) c_int;
+extern "c" fn utimes(path: [*:0]const u8, times: ?*const anyopaque) c_int;
 
 /// Process-wide SSD wear-protection & free-space guard for `NvmeKvTier` and `L2PrefixStore`.
 /// Enforces a rolling 24h write quota (`DMLX_SSD_DAILY_WRITE_GB`, default 64 GiB, 0 = unlimited),
@@ -998,6 +999,10 @@ pub const L2PrefixStore = struct {
             return null;
         }
 
+        // Refresh mtime on restore hits so `pruneToBudgetForModel` evicts in LRU order
+        // rather than FIFO, keeping reused shared system/session prefixes resident.
+        _ = utimes(path_z.ptr, null);
+
         return .{
             .header = hdr,
             .tokens = tokens,
@@ -1138,7 +1143,7 @@ pub const L2PrefixStore = struct {
         const dp = std.c.opendir(dir_z.ptr) orelse return;
         defer _ = std.c.closedir(dp);
 
-        const Item = struct { key_hash: u64, model_hash: u64, mtime_sec: i64, total_bytes: u64, removed: bool = false };
+        const Item = struct { key_hash: u64, model_hash: u64, mtime_sec: i64, mtime_nsec: i64, total_bytes: u64, removed: bool = false };
         var items: std.ArrayListUnmanaged(Item) = .empty;
         defer items.deinit(self.allocator);
         var dir_total_bytes: u64 = 0;
@@ -1179,6 +1184,7 @@ pub const L2PrefixStore = struct {
                 .key_hash = key_hash,
                 .model_hash = item_model_hash,
                 .mtime_sec = st.mtime().sec,
+                .mtime_nsec = st.mtime().nsec,
                 .total_bytes = entry_bytes,
             }) catch break;
         }
@@ -1186,7 +1192,8 @@ pub const L2PrefixStore = struct {
             (max_bytes == 0 or dir_total_bytes <= max_bytes)) return;
         std.mem.sort(Item, items.items, {}, struct {
             fn lt(_: void, a: Item, b: Item) bool {
-                return a.mtime_sec < b.mtime_sec;
+                if (a.mtime_sec != b.mtime_sec) return a.mtime_sec < b.mtime_sec;
+                return a.mtime_nsec < b.mtime_nsec;
             }
         }.lt);
         var rem_total = items.items.len;
@@ -1511,11 +1518,21 @@ test "L2PrefixStore pruneToBudgetForModel preserves other models while capping p
     try l2.saveMeta(kb2, .{ .n_tokens = toks_b2.len, .tokens_hash = kb2, .model_hash = mh_b }, &toks_b2, &.{}, &.{});
     try l2.saveMeta(kb3, .{ .n_tokens = toks_b3.len, .tokens_hash = kb3, .model_hash = mh_b }, &toks_b3, &.{}, &.{});
 
+    // Touch kb1 via loadMeta so LRU eviction retains the recently hit kb1 instead of FIFO-evicting it.
+    _ = usleep(15_000);
+    if (try l2.loadMeta(kb1)) |m| {
+        var mut = m;
+        mut.deinit(alloc);
+    }
+
     l2.pruneToBudgetForModel(mh_b, 2, 0);
 
-    // Model A entry must survive model B's per-model pruning; model B drops from 3 -> 2.
+    // Model A entry must survive model B's per-model pruning; model B drops from 3 -> 2
+    // and retains the recently hit kb1.
     var loaded_a = (try l2.loadMeta(ka)).?;
     defer loaded_a.deinit(alloc);
+    var loaded_b1 = (try l2.loadMeta(kb1)) orelse return error.TestUnexpectedResult;
+    loaded_b1.deinit(alloc);
     var b_alive: usize = 0;
     for ([_]u64{ kb1, kb2, kb3 }) |kb| {
         if (try l2.loadMeta(kb)) |m| {

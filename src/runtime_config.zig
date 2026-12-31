@@ -566,9 +566,14 @@ pub fn kvIoThreads(max_workers: usize) usize {
 
 /// Continuous-batching chunked prefill slice size (`DMLX_CHUNK_PREFILL_TOKENS`;
 /// `0` disables interleaving, else clamped to `[64, 1024]`, default `256`).
-pub fn chunkPrefillTokenLimit() usize {
-    const v = envUsize("DMLX_CHUNK_PREFILL_TOKENS") orelse 256;
+pub fn chunkPrefillTokenLimitWithDefault(default_tokens: usize) usize {
+    const fallback = if (default_tokens > 0) default_tokens else 256;
+    const v = envUsize("DMLX_CHUNK_PREFILL_TOKENS") orelse fallback;
     return if (v == 0) 0 else @max(@as(usize, 64), @min(v, 1024));
+}
+
+pub fn chunkPrefillTokenLimit() usize {
+    return chunkPrefillTokenLimitWithDefault(256);
 }
 
 /// Unified operator-level decode/verify profiling gate (`DMLX_DECODE_PROF=1`).
@@ -679,6 +684,9 @@ pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
 /// Avoids serializing ~30+ MiB of GDN/KV recurrent state for tiny prompts whose
 /// prefill takes only a few milliseconds.
 pub const L2_PREFIX_MIN_TOKENS: usize = 1024;
+/// Minimum net token growth past an existing L2 prefix before persisting another rolling
+/// turn snapshot, preventing ~80 MiB SSD write amplification and LRU churn on small deltas.
+pub const L2_PREFIX_MIN_DELTA_TOKENS: usize = 384;
 
 /// Model- and hardware-aware ANE prefill policy. Explicit `DMLX_ANE=0|1` always
 /// wins. When auto-selected on Apple NAX hardware, sparse MoE models

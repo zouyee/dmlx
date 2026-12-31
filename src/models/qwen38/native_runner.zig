@@ -1486,16 +1486,25 @@ pub const Qwen38NativeRunner = struct {
 
         const has_nax = self.rt.hasNax();
         const base_chunk = runtime_config.prefillChunkSizeForDevice(1, has_nax).chunk_tokens;
+        const ane_min_chunk: usize = runtime_config.denseAneMinChunk(@intCast(2 * ane_split_mod.min_rows), has_nax);
+        const ane_max_chunk: usize = @intCast(2 * ane_split_mod.max_rows);
         const plevel: u8 = @intFromEnum(memory_mod.samplePressureLevelCached(0.92, 0.95));
         const pkv_max = paged_kv_mod.storeSafePrefillCap(
             q38_nv.qwen38_native_paged_kv_ptr(self.eng),
             slot == 0 and q38_nv.qwen38_native_paged_kv_active(self.eng),
         );
         const gpu_chunk = @min(runtime_config.pressureAdjustedPrefillChunk(base_chunk, plevel, false, has_nax), pkv_max);
-        const chunk_cap = @min(@max(max_chunk_tokens, 1), gpu_chunk);
+        const eff_ane_max = @min(runtime_config.pressureAdjustedPrefillChunk(ane_max_chunk, plevel, true, has_nax), pkv_max);
         const sys_cp = self.slot_sys_checkpoint[slot];
         const stop_at = if (sys_cp > cur_off) sys_cp else full_prompt.len;
-        const chunk_len = @min(chunk_cap, stop_at - cur_off);
+        const remaining = stop_at - cur_off;
+        const max_req = @max(max_chunk_tokens, 1);
+        const ane_cap = @min(max_req, eff_ane_max);
+        const ane_sp = if (remaining >= ane_min_chunk and ane_cap >= ane_min_chunk) self.ensureAneSplit() else null;
+        const chunk_len = if (ane_sp != null)
+            @min(ane_cap, ane_split_mod.balancedChunkLen(remaining, ane_cap, ane_min_chunk))
+        else
+            @min(@min(max_req, gpu_chunk), remaining);
         const chunk = full_prompt[cur_off .. cur_off + chunk_len];
         const is_last = (cur_off + chunk_len == full_prompt.len);
         const is_sys_cp = (sys_cp > cur_off and cur_off + chunk_len == sys_cp);
@@ -1505,16 +1514,63 @@ pub const Qwen38NativeRunner = struct {
         const gdn_slabs = if (slot == 0) &self.gdn_slabs else &(try self.ensureExtraSlot()).gdn_slabs;
         const attn_states = if (slot == 0) &self.attn_states else &(try self.ensureExtraSlot()).attn_states;
         try self.ensureAttnCapsSynced(attn_states, @intCast(chunk_len));
-        const sub_out = try self.runGpuPrefillSubchunk(
-            slot,
-            gdn_slabs,
-            attn_states,
-            chunk,
-            cur_off,
-            full_prompt.len,
-            is_last,
-            want_taps,
-        );
+
+        var sub_out: SubchunkOut = .{};
+        var ane_ok = false;
+        if (ane_sp) |sp| {
+            var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
+            var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
+            gdn_slabs.fillViews(&gdn_views);
+            for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toView();
+            const pinp: q38_nv.Qwen38PrefillInputs = .{
+                .token_ids = chunk.ptr,
+                .S = @intCast(chunk_len),
+                .start_pos = attn_states[0].offset,
+                .compute_logits = if (is_last) 1 else 0,
+                .capture_taps = if (want_taps) 1 else 0,
+                .gdn_states = &gdn_views,
+                .attn_states = &attn_views,
+            };
+            var pout: q38_nv.Qwen38PrefillOutputs = std.mem.zeroes(q38_nv.Qwen38PrefillOutputs);
+            if (q38_nv.qwen38_native_ane_prefill_chunk(self.eng, sp, &pinp, &pout) == 0) {
+                if (self.df2) |d| {
+                    try d.observePrefillWindow(slot, if (want_taps) pout.tap_bf16 else null, cur_off, chunk_len, full_prompt.len, is_last);
+                }
+                for (attn_states) |*s| s.offset += @intCast(chunk_len);
+                sub_out = .{
+                    .logits_bf16 = if (is_last and pout.logits_bf16 != null) @ptrCast(@alignCast(pout.logits_bf16.?)) else null,
+                    .last_hidden_bf16 = if (is_last and pout.last_hidden_bf16 != null) @ptrCast(@alignCast(pout.last_hidden_bf16.?)) else null,
+                };
+                ane_ok = true;
+            }
+        }
+        if (!ane_ok) {
+            var sub_off: usize = 0;
+            while (sub_off < chunk_len) {
+                if (self.prefill_cancel.isCancelled()) {
+                    if (slot == 0) {
+                        self.pending_reset = true;
+                        self.pending_prefix_save = false;
+                    }
+                    return error.RequestCancelled;
+                }
+                const sub_len = @min(gpu_chunk, chunk_len - sub_off);
+                const sub_last = is_last and (sub_off + sub_len == chunk_len);
+                const sub_taps = (self.df2 != null) and (cur_off + sub_off + sub_len > tail_window_start);
+                const out_i = try self.runGpuPrefillSubchunk(
+                    slot,
+                    gdn_slabs,
+                    attn_states,
+                    chunk[sub_off .. sub_off + sub_len],
+                    cur_off + sub_off,
+                    full_prompt.len,
+                    sub_last,
+                    sub_taps,
+                );
+                if (sub_last) sub_out = out_i;
+                sub_off += sub_len;
+            }
+        }
         if (slot == 0) {
             try self.active_tokens.appendSlice(self.allocator, chunk);
         }
