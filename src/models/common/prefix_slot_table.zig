@@ -385,6 +385,22 @@ pub const DeferredPrefixSave = struct {
         }
     }
 
+    pub fn armBf16(
+        self: *DeferredPrefixSave,
+        allocator: std.mem.Allocator,
+        tokens: []const u32,
+        first_tok: u32,
+        logits_bf16: ?[]const u16,
+    ) void {
+        self.clear(allocator);
+        self.tokens = allocator.dupe(u32, tokens) catch return;
+        self.first_tok = first_tok;
+        if (logits_bf16) |lp| {
+            self.logits_bf16 = allocator.dupe(u16, lp) catch &.{};
+        }
+        self.active = true;
+    }
+
     pub fn armF32(
         self: *DeferredPrefixSave,
         allocator: std.mem.Allocator,

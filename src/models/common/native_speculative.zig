@@ -797,7 +797,7 @@ pub fn resolveAcceptedPath(
 pub fn fillRowSampleParams(
     comptime RowParamsT: type,
     out: []RowParamsT,
-    positions: []const i32,
+    positions: ?[]const i32,
     temperature: f32,
     top_k: usize,
     top_p: f32,
@@ -808,15 +808,66 @@ pub fn fillRowSampleParams(
     const eff_top_p: f32 = if (top_p > 0.0 and top_p <= 1.0) top_p else 1.0;
     const rej_flag: u32 = if (reject_active) 1 else 0;
     for (0..out.len) |r| {
+        const kp: u32 = if (positions) |pos| @intCast(@max(pos[r], 0)) else 0;
         out[r] = .{
             .temperature = temperature,
             .top_p = eff_top_p,
             .top_k = eff_top_k,
             .reject_active = rej_flag,
             .seed = seed,
-            .key_pos = @intCast(@max(positions[r], 0)),
+            .key_pos = kp,
         };
     }
+}
+
+/// Split slot 0 out of a multi-slot batch when slot 0 owns single-copy `PagedKvStore`,
+/// stepping slot 0 via `runner.stepSlot0ForBatch` and dispatching the remaining slots
+/// back into `runner.stepBatchSpeculativeImpl`. Returns true when slot 0 was split out.
+pub fn stepBatchSplitSlot0(
+    comptime max_batch: usize,
+    runner: anytype,
+    active_slots: []const usize,
+    anchors: []const u32,
+    sample_params: ?[]const generation.NativeSampleParams,
+    out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
+    out_counts: []usize,
+) anyerror!bool {
+    const s0 = std.mem.indexOfScalar(usize, active_slots, 0) orelse return false;
+    const p0: ?generation.NativeSampleParams = if (sample_params) |ps|
+        (if (ps[s0].temperature > 0.0) ps[s0] else null)
+    else
+        null;
+    out_counts[s0] = try runner.stepSlot0ForBatch(anchors[s0], p0, &out_tokens[s0]);
+
+    var rem_slots: [max_batch]usize = undefined;
+    var rem_anchors: [max_batch]u32 = undefined;
+    var rem_params: [max_batch]generation.NativeSampleParams = undefined;
+    var rem_out: [max_batch][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+    var rem_cnts: [max_batch]usize = undefined;
+    var rem_map: [max_batch]usize = undefined;
+    var nr: usize = 0;
+    for (0..active_slots.len) |i| {
+        if (i == s0) continue;
+        rem_slots[nr] = active_slots[i];
+        rem_anchors[nr] = anchors[i];
+        if (sample_params) |ps| rem_params[nr] = ps[i];
+        rem_map[nr] = i;
+        nr += 1;
+    }
+    if (nr > 0) {
+        try runner.stepBatchSpeculativeImpl(
+            rem_slots[0..nr],
+            rem_anchors[0..nr],
+            if (sample_params != null) rem_params[0..nr] else null,
+            rem_out[0..nr],
+            rem_cnts[0..nr],
+        );
+        for (0..nr) |k| {
+            out_tokens[rem_map[k]] = rem_out[k];
+            out_counts[rem_map[k]] = rem_cnts[k];
+        }
+    }
+    return true;
 }
 
 /// Single-token non-speculative fallback shared across native runners when no

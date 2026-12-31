@@ -1713,7 +1713,19 @@ pub const Qwen4NativeRunner = struct {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
     }
 
-    fn stepBatchSpeculativeImpl(
+    pub fn stepSlot0ForBatch(
+        self: *Qwen4NativeRunner,
+        anchor: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        return if (sample_params) |p|
+            self.stepSpeculativeSampled(anchor, p, out_tokens)
+        else
+            self.stepSpeculative(anchor, out_tokens);
+    }
+
+    pub fn stepBatchSpeculativeImpl(
         self: *Qwen4NativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
@@ -1744,53 +1756,7 @@ pub const Qwen4NativeRunner = struct {
             paged_kv_mod.pagedThresholdTokens(),
         );
         if (B > 1 and (qwen4_nv.qwen4_native_paged_kv_active(self.eng) or slot0_will_engage_paged)) {
-            var slot0_idx: ?usize = null;
-            for (active_slots, 0..) |sl, idx| {
-                if (sl == 0) {
-                    slot0_idx = idx;
-                    break;
-                }
-            }
-            if (slot0_idx) |s0| {
-                if (sample_params) |ps| {
-                    if (ps[s0].temperature > 0.0) {
-                        out_counts[s0] = try self.stepSpeculativeSampled(anchors[s0], ps[s0], &out_tokens[s0]);
-                    } else {
-                        out_counts[s0] = try self.stepSpeculative(anchors[s0], &out_tokens[s0]);
-                    }
-                } else {
-                    out_counts[s0] = try self.stepSpeculative(anchors[s0], &out_tokens[s0]);
-                }
-                var rem_slots: [16]usize = undefined;
-                var rem_anchors: [16]u32 = undefined;
-                var rem_params: [16]generation.NativeSampleParams = undefined;
-                var rem_out: [16][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
-                var rem_cnts: [16]usize = undefined;
-                var rem_map: [16]usize = undefined;
-                var nr: usize = 0;
-                for (0..B) |i| {
-                    if (i == s0) continue;
-                    rem_slots[nr] = active_slots[i];
-                    rem_anchors[nr] = anchors[i];
-                    if (sample_params) |ps| rem_params[nr] = ps[i];
-                    rem_map[nr] = i;
-                    nr += 1;
-                }
-                if (nr > 0) {
-                    try self.stepBatchSpeculativeImpl(
-                        rem_slots[0..nr],
-                        rem_anchors[0..nr],
-                        if (sample_params != null) rem_params[0..nr] else null,
-                        rem_out[0..nr],
-                        rem_cnts[0..nr],
-                    );
-                    for (0..nr) |k| {
-                        out_tokens[rem_map[k]] = rem_out[k];
-                        out_counts[rem_map[k]] = rem_cnts[k];
-                    }
-                }
-                return;
-            }
+            if (try native_spec.stepBatchSplitSlot0(16, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
         }
 
         var slot_seeds: [16]u64 = undefined;

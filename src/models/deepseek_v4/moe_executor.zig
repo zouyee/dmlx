@@ -26,10 +26,10 @@ const mla_mod = @import("mla_attention.zig");
 const c_mtl = metal_shim.c_api;
 const MetalQuantBufs = mla_mod.MetalQuantBufs;
 
-const CBLAS_ROW_MAJOR: c_int = 101;
-const CBLAS_NO_TRANS: c_int = 111;
+pub const CBLAS_ROW_MAJOR: c_int = 101;
+pub const CBLAS_NO_TRANS: c_int = 111;
 
-extern "c" fn cblas_sgemv(
+pub extern "c" fn cblas_sgemv(
     order: c_int,
     trans: c_int,
     m: c_int,

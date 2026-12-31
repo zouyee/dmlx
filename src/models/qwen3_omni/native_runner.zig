@@ -234,10 +234,7 @@ pub const Qwen3OmniNativeRunner = struct {
     l2: l2_codec.L2PrefixHandle = .{},
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
-    pending_prefix_save: bool = false,
-    pending_prefix_first_tok: u32 = 0,
-    pending_prefix_has_logits: bool = false,
-    pending_prefix_logits_bf16: ?[]u16 = null,
+    deferred_prefix: prefix_table.DeferredPrefixSave = .{},
     spec: native_spec.NativeSpecPlanner,
     batch_kv: [MAX_LAYERS]NativeBatchKvLayer = @splat(.{}),
     batch_slots: [MAX_BATCH_SLOTS]?*OmniSlotState = .{ null, null, null, null },
@@ -408,18 +405,18 @@ pub const Qwen3OmniNativeRunner = struct {
         for (&self.layers) |*l| l.deinit(&self.rt);
         self.lm_head.deinit(&self.rt);
         self.rt.freeBuf(&self.final_norm);
-        if (self.pending_prefix_logits_bf16) |pl| self.allocator.free(pl);
+        self.deferred_prefix.clear(self.allocator);
         self.embed_tokens.deinit(&self.rt);
         self.rt.deinit();
         self.allocator.destroy(self);
     }
 
     fn flushPendingPrefixSave(self: *Qwen3OmniNativeRunner) void {
-        if (!self.pending_prefix_save) return;
-        self.pending_prefix_save = false;
-        if (self.active_tokens.items.len >= 16) {
-            const logits_opt: ?[]const u16 = if (self.pending_prefix_has_logits) self.pending_prefix_logits_bf16 else null;
-            self.savePrefixSnapshot(self.pending_prefix_first_tok, logits_opt) catch |err| {
+        const taken = self.deferred_prefix.take() orelse return;
+        defer taken.deinit(self.allocator);
+        if (taken.tokens.len >= 16) {
+            const logits_opt: ?[]const u16 = if (taken.logits_bf16.len > 0) taken.logits_bf16 else null;
+            self.savePrefixSnapshotTokens(taken.tokens, taken.first_tok, logits_opt) catch |err| {
                 std.log.warn("[qwen3_omni_native] deferred prompt prefix save failed: {}", .{err});
             };
         }
@@ -427,7 +424,7 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn reset(self: *Qwen3OmniNativeRunner) !void {
         if (self.pending_reset) return;
-        const had_pending = self.pending_prefix_save;
+        const had_pending = self.deferred_prefix.active;
         self.flushPendingPrefixSave();
         self.spec.reset();
         self.batch_dirty = true;
@@ -453,13 +450,13 @@ pub const Qwen3OmniNativeRunner = struct {
     pub fn configurePrefixCache(self: *Qwen3OmniNativeRunner, max_mb: ?usize, max_entries: ?usize) void {
         self.prefix_slots.configure(self.allocator, max_mb, max_entries);
         if (self.prefix_slots.isDisabled()) {
-            self.pending_prefix_save = false;
+            self.deferred_prefix.clear(self.allocator);
             self.l2.disable();
         }
     }
 
     pub fn reclaimIdleMemory(self: *Qwen3OmniNativeRunner) usize {
-        self.pending_prefix_save = false;
+        self.deferred_prefix.clear(self.allocator);
         omni_nv.qwen3_omni_native_sync(self.eng);
         var freed: usize = self.prefix_slots.total_bytes;
         self.prefix_slots.evictAll(self.allocator);
@@ -623,7 +620,7 @@ pub const Qwen3OmniNativeRunner = struct {
         while (off < run_tokens.len) {
             if (self.prefill_cancel.isCancelled()) {
                 self.pending_reset = true;
-                self.pending_prefix_save = false;
+                self.deferred_prefix.clear(self.allocator);
                 return error.RequestCancelled;
             }
             const stop_at = if (sys_rel_cp > 0 and off < sys_rel_cp) sys_rel_cp else run_tokens.len;
@@ -668,23 +665,8 @@ pub const Qwen3OmniNativeRunner = struct {
         }
         try self.active_tokens.appendSlice(self.allocator, run_tokens);
         if (is_new_prompt and self.active_tokens.items.len >= 16) {
-            self.pending_prefix_first_tok = last_id;
-            if (out_logits_f32 != null) {
-                const dst_l = self.pending_prefix_logits_bf16 orelse blk_pl: {
-                    const buf = self.allocator.alloc(u16, vocab) catch null;
-                    self.pending_prefix_logits_bf16 = buf;
-                    break :blk_pl buf;
-                };
-                if (dst_l) |buf| {
-                    @memcpy(buf[0..vocab], self.logits_bf16_scratch[0..vocab]);
-                    self.pending_prefix_has_logits = true;
-                } else {
-                    self.pending_prefix_has_logits = false;
-                }
-            } else {
-                self.pending_prefix_has_logits = false;
-            }
-            self.pending_prefix_save = true;
+            const logits_opt: ?[]const u16 = if (out_logits_f32 != null) self.logits_bf16_scratch[0..vocab] else null;
+            self.deferred_prefix.armBf16(self.allocator, self.active_tokens.items, last_id, logits_opt);
         }
         if (is_new_prompt) self.spec.recordPrompt(tokens, last_id) else self.spec.recordTokens(&.{last_id});
         return last_id;
@@ -1094,7 +1076,21 @@ pub const Qwen3OmniNativeRunner = struct {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
     }
 
-    fn stepBatchSpeculativeImpl(
+    pub fn stepSlot0ForBatch(
+        self: *Qwen3OmniNativeRunner,
+        anchor: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        var one_out: [1][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var one_cnt: [1]usize = .{0};
+        const one_param: ?[]const generation.NativeSampleParams = if (sample_params) |*p| p[0..1] else null;
+        try self.stepBatchSpeculativeImpl(&.{0}, &.{anchor}, one_param, &one_out, &one_cnt);
+        @memcpy(out_tokens[0..one_cnt[0]], one_out[0][0..one_cnt[0]]);
+        return one_cnt[0];
+    }
+
+    pub fn stepBatchSpeculativeImpl(
         self: *Qwen3OmniNativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
@@ -1171,50 +1167,7 @@ pub const Qwen3OmniNativeRunner = struct {
         const slot0_will_engage_paged = omni_nv.qwen3_omni_native_paged_kv_enabled(self.eng) and
             (@as(u32, @intCast(@max(self.pos, 0))) + 1 > paged_kv_mod.pagedThresholdTokens());
         if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng) or slot0_will_engage_paged) {
-            var s0_idx: ?usize = null;
-            for (active_slots, 0..) |sl, bi| {
-                if (sl == 0) {
-                    s0_idx = bi;
-                    break;
-                }
-            }
-            if (s0_idx) |idx0| {
-                const one_slot = [_]usize{0};
-                const one_anchor = [_]u32{anchors[idx0]};
-                const one_param: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[idx0 .. idx0 + 1] else null;
-                try self.stepBatchSpeculativeImpl(&one_slot, &one_anchor, one_param, out_tokens[idx0 .. idx0 + 1], out_counts[idx0 .. idx0 + 1]);
-
-                var rem_slots: [MAX_BATCH_SLOTS]usize = undefined;
-                var rem_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
-                var rem_params: [MAX_BATCH_SLOTS]generation.NativeSampleParams = undefined;
-                var rem_out: [MAX_BATCH_SLOTS][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
-                var rem_counts: [MAX_BATCH_SLOTS]usize = undefined;
-                var rem_orig: [MAX_BATCH_SLOTS]usize = undefined;
-                var n_rem: usize = 0;
-                for (0..B) |bi| {
-                    if (bi == idx0) continue;
-                    rem_slots[n_rem] = active_slots[bi];
-                    rem_anchors[n_rem] = anchors[bi];
-                    if (sample_params) |ps| rem_params[n_rem] = ps[bi];
-                    rem_orig[n_rem] = bi;
-                    n_rem += 1;
-                }
-                if (n_rem > 0) {
-                    try self.stepBatchSpeculativeImpl(
-                        rem_slots[0..n_rem],
-                        rem_anchors[0..n_rem],
-                        if (sample_params != null) rem_params[0..n_rem] else null,
-                        rem_out[0..n_rem],
-                        rem_counts[0..n_rem],
-                    );
-                    for (0..n_rem) |ri| {
-                        const oi = rem_orig[ri];
-                        out_tokens[oi] = rem_out[ri];
-                        out_counts[oi] = rem_counts[ri];
-                    }
-                }
-                return;
-            }
+            if (try native_spec.stepBatchSplitSlot0(MAX_BATCH_SLOTS, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
         }
 
         const vocab: usize = @intCast(self.cfg.thinker.vocab_size);

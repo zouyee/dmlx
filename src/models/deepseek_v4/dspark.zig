@@ -37,23 +37,9 @@ const ROPE_DIM: usize = 64;
 const NOPE_DIM: usize = 448;
 pub const TARGET_LAYER_IDS = [DSPARK_N_LAYERS]usize{ 40, 41, 42 };
 
-const CBLAS_ROW_MAJOR: c_int = 101;
-const CBLAS_NO_TRANS: c_int = 111;
-
-extern "c" fn cblas_sgemv(
-    order: c_int,
-    trans: c_int,
-    m: c_int,
-    n: c_int,
-    alpha: f32,
-    a: [*]const f32,
-    lda: c_int,
-    x: [*]const f32,
-    incx: c_int,
-    beta: f32,
-    y: [*]f32,
-    incy: c_int,
-) void;
+const CBLAS_ROW_MAJOR = moe_mod.CBLAS_ROW_MAJOR;
+const CBLAS_NO_TRANS = moe_mod.CBLAS_NO_TRANS;
+const cblas_sgemv = moe_mod.cblas_sgemv;
 
 extern "c" fn cblas_sdot(n: c_int, x: [*]const f32, incx: c_int, y: [*]const f32, incy: c_int) f32;
 extern "c" fn cblas_saxpy(n: c_int, alpha: f32, x: [*]const f32, incx: c_int, y: [*]f32, incy: c_int) void;

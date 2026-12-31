@@ -2190,19 +2190,16 @@ pub const Inkling2NativeRunner = struct {
                 const p = ps[i];
                 if (p.temperature > 0.0) {
                     any_sampled = true;
-                    const seed = slot_seeds[i];
-                    const eff_k: u32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
-                    const eff_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
-                    for (0..slot_L[i]) |r| {
-                        row_rp[row_offs[i] + r] = .{
-                            .temperature = p.temperature,
-                            .top_p = eff_p,
-                            .top_k = eff_k,
-                            .reject_active = 0,
-                            .seed = seed,
-                            .key_pos = 0, // filled from slot cache_offset + tree depth in Metal verify
-                        };
-                    }
+                    native_spec.fillRowSampleParams(
+                        ink2_nv.DmlxRowSampleParams,
+                        row_rp[row_offs[i] .. row_offs[i] + slot_L[i]],
+                        null,
+                        p.temperature,
+                        p.top_k,
+                        p.top_p,
+                        slot_seeds[i],
+                        false,
+                    );
                 }
             }
         }
