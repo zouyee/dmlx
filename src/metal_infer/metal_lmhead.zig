@@ -713,44 +713,6 @@ fn runQ4G64SyncImpl(
     return 0;
 }
 
-pub export fn dmlx_lmhead_run_argmax_q4_g64_sync(
-    lmh_opt: ?*DmlxLmHead,
-    mtl_queue: ?*anyopaque,
-    x_ptr: ?*const anyopaque,
-    input_is_bf16: i32,
-    round_bf16_cmp: i32,
-    w_ptr: ?*const anyopaque,
-    s_ptr: ?*const anyopaque,
-    b_ptr: ?*const anyopaque,
-    out_argmax_opt: ?[*]i32,
-    L: i32,
-    K: i32,
-    V: i32,
-) callconv(.c) c_int {
-    return runQ4G64SyncImpl(lmh_opt, mtl_queue, x_ptr, input_is_bf16, round_bf16_cmp, 0.0, w_ptr, s_ptr, b_ptr, null, null, out_argmax_opt, L, K, V);
-}
-
-pub export fn dmlx_lmhead_run_sample_q4_g64_sync(
-    lmh_opt: ?*DmlxLmHead,
-    mtl_queue: ?*anyopaque,
-    x_ptr: ?*const anyopaque,
-    input_is_bf16: i32,
-    round_bf16_cmp: i32,
-    final_logit_softcap: f32,
-    w_ptr: ?*const anyopaque,
-    s_ptr: ?*const anyopaque,
-    b_ptr: ?*const anyopaque,
-    row_params_opt: ?[*]const DmlxRowSampleParams,
-    reject_rows: ?*const anyopaque,
-    out_tokens_opt: ?[*]i32,
-    L: i32,
-    K: i32,
-    V: i32,
-) callconv(.c) c_int {
-    if (row_params_opt == null) return -1;
-    return runQ4G64SyncImpl(lmh_opt, mtl_queue, x_ptr, input_is_bf16, round_bf16_cmp, final_logit_softcap, w_ptr, s_ptr, b_ptr, row_params_opt, reject_rows, out_tokens_opt, L, K, V);
-}
-
 const f32ToBf16 = vc.f32ToBf16;
 const bf16ToF32 = vc.bf16ToF32;
 
@@ -846,15 +808,18 @@ fn verifyLmHeadParity(
 
     const got = try allocator.alloc(i32, L);
     defer allocator.free(got);
-    const rc = dmlx_lmhead_run_argmax_q4_g64_sync(
+    const rc = runQ4G64SyncImpl(
         lmh,
         queue,
         x_u16.ptr,
         if (input_is_bf16) 1 else 0,
         1,
+        0.0,
         w_q.ptr,
         scales.ptr,
         biases.ptr,
+        null,
+        null,
         got.ptr,
         @intCast(L),
         @intCast(K),
@@ -1075,7 +1040,7 @@ fn verifyLmHeadSampleParity(
     }
 
     var got: [32]i32 = undefined;
-    const rc = dmlx_lmhead_run_sample_q4_g64_sync(
+    const rc = runQ4G64SyncImpl(
         lmh,
         queue,
         x_u16.ptr,

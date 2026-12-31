@@ -346,10 +346,10 @@ pub export fn dmlx_prefill_attn_encode(
     return 0;
 }
 
-pub export fn dmlx_prefill_attn_run(
+fn runPrefillAttnSync(
     a_opt: ?*c_api.DmlxPrefillAttn,
     desc: ?*const c_api.DmlxPrefillAttnDesc,
-) callconv(.c) c_int {
+) c_int {
     const raw = a_opt orelse return -1;
     const d = desc orelse return -1;
     const a: *DmlxPrefillAttnImpl = @ptrCast(@alignCast(raw));
@@ -418,23 +418,22 @@ pub const c_api = struct {
 
     pub const dmlx_prefill_attn_create = self_mod.dmlx_prefill_attn_create;
     pub const dmlx_prefill_attn_destroy = self_mod.dmlx_prefill_attn_destroy;
-    pub const dmlx_prefill_attn_run = self_mod.dmlx_prefill_attn_run;
 };
 
-pub const PrefillAttn = struct {
+const PrefillAttn = struct {
     handle: *c_api.DmlxPrefillAttn,
 
-    pub fn init(rt: *rt_mod.MetalRuntime) !PrefillAttn {
+    fn init(rt: *rt_mod.MetalRuntime) !PrefillAttn {
         const h = c_api.dmlx_prefill_attn_create(rt.handle) orelse return error.PrefillAttnInitFailed;
         return .{ .handle = h };
     }
 
-    pub fn deinit(self: *PrefillAttn) void {
+    fn deinit(self: *PrefillAttn) void {
         c_api.dmlx_prefill_attn_destroy(self.handle);
     }
 
-    pub fn run(self: *PrefillAttn, desc: *const c_api.DmlxPrefillAttnDesc) !void {
-        const rc = c_api.dmlx_prefill_attn_run(self.handle, desc);
+    fn run(self: *PrefillAttn, desc: *const c_api.DmlxPrefillAttnDesc) !void {
+        const rc = runPrefillAttnSync(self.handle, desc);
         if (rc != 0) return error.PrefillAttnFailed;
     }
 };

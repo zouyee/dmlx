@@ -67,9 +67,7 @@ const DmlxSplitKParams = extern struct {
 };
 
 const DmlxPrefillGemmImpl = struct {
-    rt: ?*rt_mod.c_api.DmlxMetalRuntime = null,
     dev: ?*anyopaque = null,
-    queue: ?*anyopaque = null,
 
     pso_q4_g64: ?*anyopaque = null,
     pso_q4_g64_f16: ?*anyopaque = null,
@@ -194,7 +192,6 @@ const DmlxPrefillGemmImpl = struct {
         for (self.retired_bufs.items) |*b| shim.release(b);
         self.retired_bufs.deinit(std.heap.c_allocator);
         vc.releasePrefixedFields(self, "pso_");
-        shim.release(&self.queue);
         shim.release(&self.dev);
     }
 };
@@ -229,21 +226,18 @@ fn forcePrefillBm() i32 {
 }
 
 fn createGemmImpl(
-    rt: ?*rt_mod.c_api.DmlxMetalRuntime,
+    _: ?*rt_mod.c_api.DmlxMetalRuntime,
     borrowed_dev: ?*anyopaque,
-    borrowed_queue: ?*anyopaque,
+    _: ?*anyopaque,
 ) ?*DmlxPrefillGemmImpl {
     const raw_dev = borrowed_dev orelse return null;
-    const raw_queue = borrowed_queue orelse return null;
 
     const lib = shim.compileLibraryHelpersOnly(raw_dev, shaders.metal_prefill_gemm.ptr, true, 3, 2, "metal_prefill_gemm") orelse return null;
     defer shim.c_api.dmlx_mtl_release(lib);
 
     const g = std.heap.c_allocator.create(DmlxPrefillGemmImpl) catch return null;
     g.* = .{
-        .rt = rt,
         .dev = shim.retain(raw_dev),
-        .queue = shim.retain(raw_queue),
     };
 
     const base_psos = [_]vc.PsoSpec{
@@ -604,34 +598,6 @@ pub export fn dmlx_prefill_gemm_encode_gated_ffn_q4_g64(
     return encodeGatedMlpQ4G64(g, mtl_compute_enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, y_buf, y_off, M, N, K, w_row_off, input_is_f16, out_is_f16, is_geglu != 0);
 }
 
-pub export fn dmlx_prefill_gemm_encode_swiglu_q4_g64(
-    g: ?*c_api.DmlxPrefillGemm,
-    mtl_compute_enc: ?*anyopaque,
-    x_buf: ?*anyopaque,
-    x_off: usize,
-    gw_buf: ?*anyopaque,
-    gw_off: usize,
-    gs_buf: ?*anyopaque,
-    gs_off: usize,
-    gb_buf: ?*anyopaque,
-    gb_off: usize,
-    uw_buf: ?*anyopaque,
-    uw_off: usize,
-    us_buf: ?*anyopaque,
-    us_off: usize,
-    ub_buf: ?*anyopaque,
-    ub_off: usize,
-    y_buf: ?*anyopaque,
-    y_off: usize,
-    M: u32,
-    N: u32,
-    K: u32,
-    input_is_f16: i32,
-    out_is_f16: i32,
-) callconv(.c) c_int {
-    return encodeGatedMlpQ4G64(g, mtl_compute_enc, x_buf, x_off, gw_buf, gw_off, gs_buf, gs_off, gb_buf, gb_off, uw_buf, uw_off, us_buf, us_off, ub_buf, ub_off, y_buf, y_off, M, N, K, 0, input_is_f16, out_is_f16, false);
-}
-
 pub export fn dmlx_prefill_gemm_has_nax(g_opt: ?*const c_api.DmlxPrefillGemm) callconv(.c) c_int {
     const raw = g_opt orelse return 0;
     const g: *const DmlxPrefillGemmImpl = @ptrCast(@alignCast(raw));
@@ -988,27 +954,6 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64(
     out_is_f32: i32,
 ) callconv(.c) c_int {
     return dmlx_prefill_gemm_encode_q4_g64_ex(g, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off, M, N, K, N, 0, 0, 0, out_is_f32);
-}
-
-pub export fn dmlx_prefill_gemm_encode_q4_g64_f16(
-    g: ?*c_api.DmlxPrefillGemm,
-    mtl_compute_enc: ?*anyopaque,
-    x_buf: ?*anyopaque,
-    x_off: usize,
-    w_buf: ?*anyopaque,
-    w_off: usize,
-    s_buf: ?*anyopaque,
-    s_off: usize,
-    b_buf: ?*anyopaque,
-    b_off: usize,
-    y_buf: ?*anyopaque,
-    y_off: usize,
-    M: u32,
-    N: u32,
-    K: u32,
-    out_is_f32: i32,
-) callconv(.c) c_int {
-    return dmlx_prefill_gemm_encode_q4_g64_ex(g, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off, M, N, K, N, 0, 0, 1, out_is_f32);
 }
 
 pub export fn dmlx_prefill_gemm_encode_hc_up_mix_q4_g64(
@@ -1593,10 +1538,7 @@ test "PrefillGemm unified gated FFN (SwiGLU/GeGLU MPP, row slice, and unfused fa
 
         try testRunSync(&rt, .{ gemm.handle, bx.raw.mtl_buf, &gm, &um, by_sw.raw.mtl_buf, by_ge.raw.mtl_buf, tc }, struct {
             fn f(c: anytype, enc: *anyopaque) c_int {
-                const rc1 = if (c[6].row_off == 0)
-                    dmlx_prefill_gemm_encode_swiglu_q4_g64(c[0], enc, c[1], 0, c[2].w.raw.mtl_buf, 0, c[2].s.raw.mtl_buf, 0, c[2].b.raw.mtl_buf, 0, c[3].w.raw.mtl_buf, 0, c[3].s.raw.mtl_buf, 0, c[3].b.raw.mtl_buf, 0, c[4], 0, c[6].m, c[6].n, c[6].k, c[6].in_f16, c[6].out_f16)
-                else
-                    dmlx_prefill_gemm_encode_gated_ffn_q4_g64(c[0], enc, c[1], 0, c[2].w.raw.mtl_buf, 0, c[2].s.raw.mtl_buf, 0, c[2].b.raw.mtl_buf, 0, c[3].w.raw.mtl_buf, 0, c[3].s.raw.mtl_buf, 0, c[3].b.raw.mtl_buf, 0, c[4], 0, c[6].m, c[6].n, c[6].k, c[6].row_off, 0, c[6].in_f16, c[6].out_f16);
+                const rc1 = dmlx_prefill_gemm_encode_gated_ffn_q4_g64(c[0], enc, c[1], 0, c[2].w.raw.mtl_buf, 0, c[2].s.raw.mtl_buf, 0, c[2].b.raw.mtl_buf, 0, c[3].w.raw.mtl_buf, 0, c[3].s.raw.mtl_buf, 0, c[3].b.raw.mtl_buf, 0, c[4], 0, c[6].m, c[6].n, c[6].k, c[6].row_off, 0, c[6].in_f16, c[6].out_f16);
                 if (rc1 != 0) return rc1;
                 shim.c_api.dmlx_mtl_enc_barrier(enc);
                 return dmlx_prefill_gemm_encode_gated_ffn_q4_g64(c[0], enc, c[1], 0, c[2].w.raw.mtl_buf, 0, c[2].s.raw.mtl_buf, 0, c[2].b.raw.mtl_buf, 0, c[3].w.raw.mtl_buf, 0, c[3].s.raw.mtl_buf, 0, c[3].b.raw.mtl_buf, 0, c[5], 0, c[6].m, c[6].n, c[6].k, c[6].row_off, 1, c[6].in_f16, c[6].out_f16);

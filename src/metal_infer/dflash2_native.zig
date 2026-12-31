@@ -293,9 +293,7 @@ const DFlash2Impl = struct {
     embed_nbytes: usize = 0,
     embed_buf: vc.BufSlice = .{},
     embed_norm: vc.BufSlice = .{},
-    tap_wrap_ptr: ?*const anyopaque = null,
-    tap_wrap_nbytes: usize = 0,
-    tap_wrap_slice: vc.BufSlice = .{},
+    tap_wrap: vc.CachedBufSlice = .{},
 
     fc: vc.Q4Buf = .{},
     hidden_norm: vc.BufSlice = .{},
@@ -382,7 +380,7 @@ const DFlash2Impl = struct {
         self.embed_buf.deinit();
         self.embed_norm.deinit();
         self.embed_q4_buf.deinit();
-        self.tap_wrap_slice.deinit();
+        self.tap_wrap.deinit();
         self.fc.deinit();
         self.hidden_norm.deinit();
         self.final_norm.deinit();
@@ -1424,21 +1422,6 @@ pub export fn dflash2_native_destroy(eng_opt: ?*DFlash2NativeEngine) callconv(.c
     std.heap.c_allocator.destroy(e);
 }
 
-fn wrapTapNoCopy(e: *DFlash2Impl, tap_bf16: ?*const anyopaque, total_bytes: usize) vc.BufSlice {
-    const ptr = tap_bf16 orelse return .{};
-    if (total_bytes == 0 or (@intFromPtr(ptr) & 16383) != 0) return .{};
-    const padded = (total_bytes + 16383) & ~@as(usize, 16383);
-    if (e.tap_wrap_ptr == ptr and e.tap_wrap_nbytes >= padded and e.tap_wrap_slice.buf != null) {
-        return e.tap_wrap_slice;
-    }
-    const b = mtl.dmlx_mtl_wrap_nocopy_exact(e.device, @constCast(ptr), padded) orelse return .{};
-    e.tap_wrap_slice.deinit();
-    e.tap_wrap_ptr = ptr;
-    e.tap_wrap_nbytes = padded;
-    e.tap_wrap_slice = .{ .buf = b, .offset = 0 };
-    return e.tap_wrap_slice;
-}
-
 fn encodeObserveProjections(
     e: *DFlash2Impl,
     enc: *anyopaque,
@@ -1565,7 +1548,7 @@ fn prepareTapGather(
     }
     const row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
     const tap_gpu = if (e.pso_gather_tap_rows != null)
-        wrapTapNoCopy(e, tap_bf16, @as(usize, @intCast(tap_rows_total)) * row_bytes)
+        e.tap_wrap.wrap(e.device.?, tap_bf16, @as(usize, @intCast(tap_rows_total)) * row_bytes)
     else
         vc.BufSlice{};
     if (tap_gpu.buf == null) {
@@ -1710,14 +1693,8 @@ pub export fn dflash2_native_observe_prefill(
 
     const row_bytes: usize = @as(usize, @intCast(e.fc.k)) * 2;
     const total_bytes: usize = @as(usize, @intCast(tap_rows_total)) * row_bytes;
-    var tap_slice = wrapTapNoCopy(e, tap_bf16, total_bytes);
-    var owns_tap_slice = false;
-    if (tap_slice.buf == null) {
-        tap_slice = vc.wrapPtr(e.device.?, tap_bf16, total_bytes, null);
-        if (tap_slice.buf == null) return -2;
-        owns_tap_slice = true;
-    }
-    defer if (owns_tap_slice) tap_slice.deinit();
+    const tap_slice = e.tap_wrap.wrap(e.device.?, tap_bf16, total_bytes);
+    if (tap_slice.buf == null) return -2;
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -2;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {

@@ -1749,11 +1749,7 @@ pub export fn gemma4_native_destroy(e_opt: ?*Gemma4NativeEngine) callconv(.c) vo
 pub export fn gemma4_native_reset_kv(e_opt: ?*Gemma4NativeEngine) callconv(.c) void {
     const e = asEngine(e_opt) orelse return;
     waitPendingCommit(e);
-    const su: usize = @intCast(e.active_slot);
-    if (e.kv_slots[su]) |arr| {
-        for (arr) |*kv| kv.reset();
-    }
-    e.slot_valid_len[su] = 0;
+    e.slot_valid_len[@intCast(e.active_slot)] = 0;
 }
 
 pub export fn gemma4_native_rollback_kv(e_opt: ?*Gemma4NativeEngine, new_pos: i32) callconv(.c) void {

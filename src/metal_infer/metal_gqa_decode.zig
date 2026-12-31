@@ -27,9 +27,7 @@ const DmlxGqaDecodeParams = extern struct {
 };
 
 pub const DmlxGqaDecode = struct {
-    rt: ?*rt_mod.c_api.DmlxMetalRuntime = null,
     dev: ?*anyopaque = null,
-    queue: ?*anyopaque = null,
     lib: ?*anyopaque = null,
 
     pso_bf16_split_128: ?*anyopaque = null,
@@ -50,7 +48,6 @@ pub const DmlxGqaDecode = struct {
         shim.release(&self.pso_bf16_combine_128);
         shim.release(&self.pso_bf16_split_128);
         shim.release(&self.lib);
-        shim.release(&self.queue);
         shim.release(&self.dev);
     }
 
@@ -92,13 +89,8 @@ fn chooseNSplits(kv_len: u32) u32 {
     return @max(@as(u32, 1), @min(n, MAX_SPLITS));
 }
 
-fn createImpl(
-    rt: ?*rt_mod.c_api.DmlxMetalRuntime,
-    borrowed_dev: ?*anyopaque,
-    borrowed_queue: ?*anyopaque,
-) ?*DmlxGqaDecode {
-    const raw_dev = borrowed_dev orelse return null;
-    const raw_queue = borrowed_queue orelse return null;
+pub export fn dmlx_gqa_decode_create_with_device(mtl_dev: ?*anyopaque, _: ?*anyopaque) callconv(.c) ?*DmlxGqaDecode {
+    const raw_dev = mtl_dev orelse return null;
 
     const lib = shim.compileLibraryHelpersOnly(raw_dev, shaders.metal_gqa_decode.ptr, true, 3, 2, "metal_gqa_decode") orelse return null;
 
@@ -107,38 +99,21 @@ fn createImpl(
         return null;
     };
     g.* = .{
-        .rt = rt,
         .dev = shim.retain(raw_dev),
-        .queue = shim.retain(raw_queue),
         .lib = lib,
     };
-    errdefer {
-        g.deinit();
-        std.heap.c_allocator.destroy(g);
-    }
 
-    const p0 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_bf16_split_hd128", "metal_gqa_decode") orelse {
+    g.pso_bf16_split_128 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_bf16_split_hd128", "metal_gqa_decode") orelse {
         g.deinit();
         std.heap.c_allocator.destroy(g);
         return null;
     };
-    g.pso_bf16_split_128 = p0;
-    const p1 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_bf16_combine_hd128", "metal_gqa_decode") orelse {
+    g.pso_bf16_combine_128 = shim.makePso(raw_dev, lib, "dmlx_gqa_decode_bf16_combine_hd128", "metal_gqa_decode") orelse {
         g.deinit();
         std.heap.c_allocator.destroy(g);
         return null;
     };
-    g.pso_bf16_combine_128 = p1;
     return g;
-}
-
-pub export fn dmlx_gqa_decode_create(rt: ?*rt_mod.c_api.DmlxMetalRuntime) callconv(.c) ?*DmlxGqaDecode {
-    const r = rt orelse return null;
-    return createImpl(r, rt_mod.c_api.dmlx_rt_device(r), rt_mod.c_api.dmlx_rt_queue(r));
-}
-
-pub export fn dmlx_gqa_decode_create_with_device(mtl_dev: ?*anyopaque, mtl_queue: ?*anyopaque) callconv(.c) ?*DmlxGqaDecode {
-    return createImpl(null, mtl_dev, mtl_queue);
 }
 
 pub export fn dmlx_gqa_decode_destroy(g_opt: ?*DmlxGqaDecode) callconv(.c) void {
@@ -221,7 +196,7 @@ pub export fn dmlx_gqa_decode_encode_bf16(
 test "metal_gqa_decode BF16 split-K lifecycle and encode parity" {
     var rt = try rt_mod.MetalRuntime.init(0.70);
     defer rt.deinit();
-    const g = dmlx_gqa_decode_create(rt.handle) orelse return error.GqaDecodeInitFailed;
+    const g = dmlx_gqa_decode_create_with_device(rt.device(), rt.queue()) orelse return error.GqaDecodeInitFailed;
     defer dmlx_gqa_decode_destroy(g);
 
     const n_q: u32 = 4;

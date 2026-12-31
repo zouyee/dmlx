@@ -96,21 +96,6 @@ static inline void dmlx_ane_free_surf(DmlxAneSurf *s) {
     s->ref = NULL;
 }
 
-static inline id<MTLBuffer> dmlx_ane_wrap_ptr(
-    id<MTLDevice> dev,
-    const void *ptr,
-    size_t nbytes,
-    NSUInteger *offset
-) {
-    const uintptr_t page = (uintptr_t)getpagesize();
-    const uintptr_t addr = (uintptr_t)ptr;
-    const uintptr_t aligned = addr & ~(page - 1);
-    *offset = (NSUInteger)(addr - aligned);
-    const NSUInteger len = (*offset + nbytes + page - 1) & ~(page - 1);
-    return [dev newBufferWithBytesNoCopy:(void *)aligned length:len
-                                 options:MTLResourceStorageModeShared deallocator:nil];
-}
-
 static inline BOOL dmlx_ane_check_sel(Class cls, BOOL class_method, SEL sel, const char *want) {
     Method m = class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
     if (!m) return NO;

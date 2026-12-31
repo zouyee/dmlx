@@ -1594,15 +1594,9 @@ fn runForwardImpl(
         {
             ec.reset();
         } else {
-            const fallback_bytes = @as(usize, @intCast(MUSE_MAX_PREFILL_TOKENS)) * @as(usize, @intCast(I)) * @sizeOf(f32);
-            if (eng.b_mlp_gate == null or eng.b_mlp_up == null or eng.b_mlp_act_f32 == null or
-                mtl.dmlx_mtl_buf_length(eng.b_mlp_act_f32) < fallback_bytes)
-            {
-                if (!ensureMuseFallbackMlpBufs(eng)) return -1;
-            }
-            const mg = eng.b_mlp_gate.?;
-            const mu = eng.b_mlp_up.?;
-            const ma = eng.b_mlp_act_f32.?;
+            const mg = eng.b_mlp_gate orelse return -1;
+            const mu = eng.b_mlp_up orelse return -1;
+            const ma = eng.b_mlp_act_f32 orelse return -1;
             encodeLinear(enc.?, &ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_gate_proj, mg, n_tokens, use_f16_prefill);
             encodeLinear(enc.?, &ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_up_proj, mu, n_tokens, use_f16_prefill);
             mtl.dmlx_mtl_enc_barrier(enc.?);
@@ -2223,12 +2217,10 @@ pub export fn muse_glimmer_native_select_slot(eng_opt: ?*c_api.OpaqueHandle, slo
 pub export fn muse_glimmer_native_reset_kv(eng_opt: ?*c_api.OpaqueHandle) callconv(.c) void {
     const eng = fromHandle(eng_opt) orelse return;
     drainPendingCommit(eng);
-    const slot: usize = @intCast(eng.active_slot);
-    if (slot == 0) {
+    if (eng.active_slot == 0) {
         if (eng.paged_kv) |pkv| pkv.reset();
         eng.paged_kv_engaged = false;
     }
-    for (eng.layers) |*lb| lb.kv_slot[slot].reset();
 }
 
 pub export fn muse_glimmer_native_rollback_kv(eng_opt: ?*c_api.OpaqueHandle, new_pos: i32) callconv(.c) void {

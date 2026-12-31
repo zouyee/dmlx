@@ -116,7 +116,7 @@ fn toHandle(rt: *RuntimeImpl) *c_api.DmlxMetalRuntime {
     return @ptrCast(rt);
 }
 
-pub export fn dmlx_rt_create(ram_budget_fraction: f64) callconv(.c) ?*c_api.DmlxMetalRuntime {
+fn createRuntime(ram_budget_fraction: f64) ?*c_api.DmlxMetalRuntime {
     const dev = mtl.dmlx_mtl_create_default_device() orelse return null;
     const queue = mtl.dmlx_mtl_create_queue(dev) orelse {
         mtl.dmlx_mtl_release(dev);
@@ -168,9 +168,9 @@ pub export fn dmlx_rt_create(ram_budget_fraction: f64) callconv(.c) ?*c_api.Dmlx
     return toHandle(rt);
 }
 
-pub export fn dmlx_rt_destroy(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) void {
+fn destroyRuntime(rt_opt: ?*c_api.DmlxMetalRuntime) void {
     const rt = fromHandle(rt_opt) orelse return;
-    dmlx_rt_sync_queue(rt_opt);
+    syncQueueImpl(rt);
     if (rt.hb_thread) |th| {
         _ = std.c.pthread_mutex_lock(&rt.mu);
         rt.hb_stop = true;
@@ -195,12 +195,12 @@ pub export fn dmlx_rt_destroy(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) voi
     std.heap.c_allocator.destroy(rt);
 }
 
-pub export fn dmlx_rt_device(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) ?*anyopaque {
+pub fn dmlx_rt_device(rt_opt: ?*const c_api.DmlxMetalRuntime) ?*anyopaque {
     const rt = fromConstHandle(rt_opt) orelse return null;
     return rt.dev;
 }
 
-pub export fn dmlx_rt_queue(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) ?*anyopaque {
+pub fn dmlx_rt_queue(rt_opt: ?*const c_api.DmlxMetalRuntime) ?*anyopaque {
     const rt = fromConstHandle(rt_opt) orelse return null;
     return rt.queue;
 }
@@ -271,102 +271,11 @@ pub fn SharedSingleton(
     };
 }
 
-pub export fn dmlx_rt_alloc_buf(
-    rt_opt: ?*c_api.DmlxMetalRuntime,
-    nbytes: usize,
-    register_residency: i32,
-    out_opt: ?*c_api.DmlxBuf,
-) callconv(.c) c_int {
-    const rt = fromHandle(rt_opt) orelse return -1;
-    const out = out_opt orelse return -1;
-    out.* = .{};
-
-    const alloc_bytes = align16k(nbytes);
-    if (alloc_bytes > mtl.dmlx_mtl_device_max_buffer_length(rt.dev)) return -2;
-
-    const buf = mtl.dmlx_mtl_alloc_buf(rt.dev, alloc_bytes, 0) orelse return -3;
-    _ = rt.allocated_bytes.fetchAdd(alloc_bytes, .monotonic);
-
-    var resident: i32 = 0;
-    if (register_residency != 0) {
-        _ = std.c.pthread_mutex_lock(&rt.mu);
-        resident = rt.tryAddResidencyLocked(buf);
-        _ = std.c.pthread_mutex_unlock(&rt.mu);
-    }
-
-    out.* = .{
-        .mtl_buf = buf,
-        .host_ptr = mtl.dmlx_mtl_buf_contents(buf),
-        .nbytes = nbytes,
-        .alloc_bytes = alloc_bytes,
-        .gpu_addr = mtl.dmlx_mtl_buf_gpu_address(buf),
-        .resident = resident,
-    };
-    return 0;
-}
-
-pub export fn dmlx_rt_wrap_nocopy(
-    rt_opt: ?*c_api.DmlxMetalRuntime,
-    aligned_ptr: ?*anyopaque,
-    aligned_nbytes: usize,
-    register_residency: i32,
-    out_opt: ?*c_api.DmlxBuf,
-) callconv(.c) c_int {
-    const rt = fromHandle(rt_opt) orelse return -1;
-    const ptr = aligned_ptr orelse return -1;
-    const out = out_opt orelse return -1;
-    if (aligned_nbytes == 0) return -1;
-    if ((@intFromPtr(ptr) & (PAGE_SIZE - 1)) != 0) return -2;
-    if ((aligned_nbytes & (PAGE_SIZE - 1)) != 0) return -2;
-    out.* = .{};
-
-    const buf = mtl.dmlx_mtl_wrap_nocopy_exact(rt.dev, ptr, aligned_nbytes) orelse return -3;
-    _ = rt.allocated_bytes.fetchAdd(aligned_nbytes, .monotonic);
-
-    var resident: i32 = 0;
-    if (register_residency != 0) {
-        _ = std.c.pthread_mutex_lock(&rt.mu);
-        resident = rt.tryAddResidencyLocked(buf);
-        _ = std.c.pthread_mutex_unlock(&rt.mu);
-    }
-
-    out.* = .{
-        .mtl_buf = buf,
-        .host_ptr = ptr,
-        .nbytes = aligned_nbytes,
-        .alloc_bytes = aligned_nbytes,
-        .gpu_addr = mtl.dmlx_mtl_buf_gpu_address(buf),
-        .resident = resident,
-    };
-    return 0;
-}
-
-pub export fn dmlx_rt_free_buf(rt_opt: ?*c_api.DmlxMetalRuntime, buf_opt: ?*c_api.DmlxBuf) callconv(.c) void {
-    const buf = buf_opt orelse return;
-    const mtl_buf = buf.mtl_buf orelse return;
-    if (fromHandle(rt_opt)) |rt| {
-        if (buf.resident != 0) {
-            if (rt.residency_set) |rset| {
-                _ = std.c.pthread_mutex_lock(&rt.mu);
-                mtl.dmlx_mtl_residency_remove(rset, mtl_buf);
-                mtl.dmlx_mtl_residency_commit(rset);
-                rt.residency_dirty = false;
-                _ = std.c.pthread_mutex_unlock(&rt.mu);
-            }
-        }
-        const cur = rt.allocated_bytes.load(.monotonic);
-        const sub = if (buf.alloc_bytes <= cur) buf.alloc_bytes else cur;
-        _ = rt.allocated_bytes.fetchSub(sub, .monotonic);
-    }
-    mtl.dmlx_mtl_release(mtl_buf);
-    buf.* = .{};
-}
-
-pub export fn dmlx_rt_register_external_buf(
+pub fn dmlx_rt_register_external_buf(
     rt_opt: ?*c_api.DmlxMetalRuntime,
     mtl_buf: ?*anyopaque,
     nbytes: usize,
-) callconv(.c) c_int {
+) c_int {
     const rt = fromHandle(rt_opt) orelse return -1;
     const buf = mtl_buf orelse return -1;
     _ = rt.allocated_bytes.fetchAdd(nbytes, .monotonic);
@@ -376,11 +285,11 @@ pub export fn dmlx_rt_register_external_buf(
     return if (ok != 0) 0 else 1;
 }
 
-pub export fn dmlx_rt_unregister_external_buf(
+pub fn dmlx_rt_unregister_external_buf(
     rt_opt: ?*c_api.DmlxMetalRuntime,
     mtl_buf: ?*anyopaque,
     nbytes: usize,
-) callconv(.c) void {
+) void {
     const rt = fromHandle(rt_opt) orelse return;
     const buf = mtl_buf orelse return;
     if (rt.residency_set) |rset| {
@@ -394,7 +303,7 @@ pub export fn dmlx_rt_unregister_external_buf(
     _ = rt.allocated_bytes.fetchSub(sub, .monotonic);
 }
 
-pub export fn dmlx_rt_residency_commit(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) void {
+pub fn dmlx_rt_residency_commit(rt_opt: ?*c_api.DmlxMetalRuntime) void {
     const rt = fromHandle(rt_opt) orelse return;
     const rset = rt.residency_set orelse return;
     _ = std.c.pthread_mutex_lock(&rt.mu);
@@ -409,52 +318,7 @@ pub export fn dmlx_rt_residency_commit(rt_opt: ?*c_api.DmlxMetalRuntime) callcon
     }
 }
 
-pub export fn dmlx_rt_clear_async(
-    rt_opt: ?*c_api.DmlxMetalRuntime,
-    bufs_opt: ?[*]const c_api.DmlxBuf,
-    count: i32,
-) callconv(.c) c_int {
-    const rt = fromHandle(rt_opt) orelse return 0;
-    const bufs = bufs_opt orelse return 0;
-    if (count <= 0) return 0;
-
-    // Use a retained CB for low-frequency async clears so freeing a cleared buffer
-    // before `dmlx_rt_wait_pending_clears` cannot trigger an unretained GPU UAF.
-    const cb = mtl.dmlx_mtl_cmdbuf_create(rt.queue, 0) orelse return -1;
-    const blit = mtl.dmlx_mtl_blit_begin(cb) orelse {
-        mtl.dmlx_mtl_release(cb);
-        return -2;
-    };
-    var encoded: usize = 0;
-    const n: usize = @intCast(count);
-    for (0..n) |i| {
-        if (bufs[i].mtl_buf == null or bufs[i].nbytes == 0) continue;
-        mtl.dmlx_mtl_blit_fill(blit, bufs[i].mtl_buf, 0, bufs[i].nbytes, 0);
-        encoded += 1;
-    }
-    mtl.dmlx_mtl_blit_end(blit);
-    mtl.dmlx_mtl_release(blit);
-
-    if (encoded == 0) {
-        mtl.dmlx_mtl_release(cb);
-        return 0;
-    }
-    mtl.dmlx_mtl_cmdbuf_commit(cb);
-    _ = std.c.pthread_mutex_lock(&rt.mu);
-    const appended = blk: {
-        rt.pending_clears.append(std.heap.c_allocator, cb) catch break :blk false;
-        break :blk true;
-    };
-    _ = std.c.pthread_mutex_unlock(&rt.mu);
-    if (!appended) {
-        mtl.dmlx_mtl_cmdbuf_wait(cb);
-        mtl.dmlx_mtl_release(cb);
-    }
-    return 0;
-}
-
-pub export fn dmlx_rt_wait_pending_clears(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) void {
-    const rt = fromHandle(rt_opt) orelse return;
+fn waitPendingClearsImpl(rt: *RuntimeImpl) void {
     var to_wait: std.ArrayListUnmanaged(?*anyopaque) = .empty;
     defer to_wait.deinit(std.heap.c_allocator);
 
@@ -471,28 +335,17 @@ pub export fn dmlx_rt_wait_pending_clears(rt_opt: ?*c_api.DmlxMetalRuntime) call
     }
 }
 
-pub export fn dmlx_rt_sync_queue(rt_opt: ?*c_api.DmlxMetalRuntime) callconv(.c) void {
-    const rt = fromHandle(rt_opt) orelse return;
-    dmlx_rt_wait_pending_clears(rt_opt);
+fn syncQueueImpl(rt: *RuntimeImpl) void {
+    waitPendingClearsImpl(rt);
     const cb = mtl.dmlx_mtl_cmdbuf_create(rt.queue, 1) orelse return;
     defer mtl.dmlx_mtl_release(cb);
     mtl.dmlx_mtl_cmdbuf_commit(cb);
     mtl.dmlx_mtl_cmdbuf_wait(cb);
 }
 
-pub export fn dmlx_rt_allocated_bytes(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) usize {
-    const rt = fromConstHandle(rt_opt) orelse return 0;
-    return rt.allocated_bytes.load(.monotonic);
-}
-
-pub export fn dmlx_rt_budget_bytes(rt_opt: ?*const c_api.DmlxMetalRuntime) callconv(.c) usize {
-    const rt = fromConstHandle(rt_opt) orelse return 0;
-    return rt.budget_bytes;
-}
-
 var prefill_gemm64_cached: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 
-pub export fn dmlx_rt_prefill_gemm64_enabled() callconv(.c) i32 {
+pub fn dmlx_rt_prefill_gemm64_enabled() i32 {
     const v = prefill_gemm64_cached.load(.acquire);
     if (v >= 0) return v;
     const raw = std.c.getenv("DMLX_PREFILL_GEMM64");
@@ -515,22 +368,8 @@ pub const c_api = struct {
         resident: i32 = 0,
     };
 
-    pub const dmlx_rt_create = outer.dmlx_rt_create;
-    pub const dmlx_rt_destroy = outer.dmlx_rt_destroy;
     pub const dmlx_rt_device = outer.dmlx_rt_device;
     pub const dmlx_rt_queue = outer.dmlx_rt_queue;
-    pub const dmlx_rt_alloc_buf = outer.dmlx_rt_alloc_buf;
-    pub const dmlx_rt_wrap_nocopy = outer.dmlx_rt_wrap_nocopy;
-    pub const dmlx_rt_free_buf = outer.dmlx_rt_free_buf;
-    pub const dmlx_rt_register_external_buf = outer.dmlx_rt_register_external_buf;
-    pub const dmlx_rt_unregister_external_buf = outer.dmlx_rt_unregister_external_buf;
-    pub const dmlx_rt_residency_commit = outer.dmlx_rt_residency_commit;
-    pub const dmlx_rt_clear_async = outer.dmlx_rt_clear_async;
-    pub const dmlx_rt_wait_pending_clears = outer.dmlx_rt_wait_pending_clears;
-    pub const dmlx_rt_sync_queue = outer.dmlx_rt_sync_queue;
-    pub const dmlx_rt_allocated_bytes = outer.dmlx_rt_allocated_bytes;
-    pub const dmlx_rt_budget_bytes = outer.dmlx_rt_budget_bytes;
-    pub const dmlx_rt_prefill_gemm64_enabled = outer.dmlx_rt_prefill_gemm64_enabled;
 };
 
 pub const Buf = struct {
@@ -573,12 +412,12 @@ pub const MetalRuntime = struct {
     handle: *c_api.DmlxMetalRuntime,
 
     pub fn init(ram_budget_fraction: f64) !MetalRuntime {
-        const h = dmlx_rt_create(ram_budget_fraction) orelse return error.MetalRuntimeInitFailed;
+        const h = createRuntime(ram_budget_fraction) orelse return error.MetalRuntimeInitFailed;
         return .{ .handle = h };
     }
 
     pub fn deinit(self: *MetalRuntime) void {
-        dmlx_rt_destroy(self.handle);
+        destroyRuntime(self.handle);
     }
 
     pub fn device(self: *const MetalRuntime) ?*anyopaque {
@@ -590,32 +429,67 @@ pub const MetalRuntime = struct {
     }
 
     pub fn allocBuf(self: *MetalRuntime, nbytes: usize, register_residency: bool) !Buf {
-        var out: c_api.DmlxBuf = .{};
-        const rc = dmlx_rt_alloc_buf(
-            self.handle,
-            nbytes,
-            if (register_residency) 1 else 0,
-            &out,
-        );
-        if (rc != 0) return error.MetalBufferAllocFailed;
-        return .{ .raw = out };
+        const rt = fromHandle(self.handle).?;
+        const alloc_bytes = align16k(nbytes);
+        if (alloc_bytes > mtl.dmlx_mtl_device_max_buffer_length(rt.dev)) return error.MetalBufferAllocFailed;
+        const buf = mtl.dmlx_mtl_alloc_buf(rt.dev, alloc_bytes, 0) orelse return error.MetalBufferAllocFailed;
+        _ = rt.allocated_bytes.fetchAdd(alloc_bytes, .monotonic);
+        var resident: i32 = 0;
+        if (register_residency) {
+            _ = std.c.pthread_mutex_lock(&rt.mu);
+            resident = rt.tryAddResidencyLocked(buf);
+            _ = std.c.pthread_mutex_unlock(&rt.mu);
+        }
+        return .{ .raw = .{
+            .mtl_buf = buf,
+            .host_ptr = mtl.dmlx_mtl_buf_contents(buf),
+            .nbytes = nbytes,
+            .alloc_bytes = alloc_bytes,
+            .gpu_addr = mtl.dmlx_mtl_buf_gpu_address(buf),
+            .resident = resident,
+        } };
     }
 
     pub fn wrapNoCopy(self: *MetalRuntime, aligned_ptr: *anyopaque, aligned_nbytes: usize, register_residency: bool) !Buf {
-        var out: c_api.DmlxBuf = .{};
-        const rc = dmlx_rt_wrap_nocopy(
-            self.handle,
-            aligned_ptr,
-            aligned_nbytes,
-            if (register_residency) 1 else 0,
-            &out,
-        );
-        if (rc != 0) return error.MetalNoCopyWrapFailed;
-        return .{ .raw = out };
+        const rt = fromHandle(self.handle).?;
+        if (aligned_nbytes == 0 or (@intFromPtr(aligned_ptr) & (PAGE_SIZE - 1)) != 0 or (aligned_nbytes & (PAGE_SIZE - 1)) != 0) {
+            return error.MetalNoCopyWrapFailed;
+        }
+        const buf = mtl.dmlx_mtl_wrap_nocopy_exact(rt.dev, aligned_ptr, aligned_nbytes) orelse return error.MetalNoCopyWrapFailed;
+        _ = rt.allocated_bytes.fetchAdd(aligned_nbytes, .monotonic);
+        var resident: i32 = 0;
+        if (register_residency) {
+            _ = std.c.pthread_mutex_lock(&rt.mu);
+            resident = rt.tryAddResidencyLocked(buf);
+            _ = std.c.pthread_mutex_unlock(&rt.mu);
+        }
+        return .{ .raw = .{
+            .mtl_buf = buf,
+            .host_ptr = aligned_ptr,
+            .nbytes = aligned_nbytes,
+            .alloc_bytes = aligned_nbytes,
+            .gpu_addr = mtl.dmlx_mtl_buf_gpu_address(buf),
+            .resident = resident,
+        } };
     }
 
     pub fn freeBuf(self: *MetalRuntime, buf: *Buf) void {
-        dmlx_rt_free_buf(self.handle, &buf.raw);
+        const mtl_buf = buf.raw.mtl_buf orelse return;
+        const rt = fromHandle(self.handle).?;
+        if (buf.raw.resident != 0) {
+            if (rt.residency_set) |rset| {
+                _ = std.c.pthread_mutex_lock(&rt.mu);
+                mtl.dmlx_mtl_residency_remove(rset, mtl_buf);
+                mtl.dmlx_mtl_residency_commit(rset);
+                rt.residency_dirty = false;
+                _ = std.c.pthread_mutex_unlock(&rt.mu);
+            }
+        }
+        const cur = rt.allocated_bytes.load(.monotonic);
+        const sub = if (buf.raw.alloc_bytes <= cur) buf.raw.alloc_bytes else cur;
+        _ = rt.allocated_bytes.fetchSub(sub, .monotonic);
+        mtl.dmlx_mtl_release(mtl_buf);
+        buf.raw = .{};
     }
 
     pub fn ensureBuf(self: *MetalRuntime, buf: *Buf, nbytes: usize, register_residency: bool) !void {
@@ -633,24 +507,53 @@ pub const MetalRuntime = struct {
 
     pub fn clearAsync(self: *MetalRuntime, bufs: []const c_api.DmlxBuf) !void {
         if (bufs.len == 0) return;
-        const rc = dmlx_rt_clear_async(self.handle, bufs.ptr, @intCast(bufs.len));
-        if (rc != 0) return error.MetalClearAsyncFailed;
+        const rt = fromHandle(self.handle).?;
+        // Use a retained CB for low-frequency async clears so freeing a cleared buffer
+        // before `waitPendingClears` cannot trigger an unretained GPU UAF.
+        const cb = mtl.dmlx_mtl_cmdbuf_create(rt.queue, 0) orelse return error.MetalClearAsyncFailed;
+        const blit = mtl.dmlx_mtl_blit_begin(cb) orelse {
+            mtl.dmlx_mtl_release(cb);
+            return error.MetalClearAsyncFailed;
+        };
+        var encoded: usize = 0;
+        for (bufs) |b| {
+            if (b.mtl_buf == null or b.nbytes == 0) continue;
+            mtl.dmlx_mtl_blit_fill(blit, b.mtl_buf, 0, b.nbytes, 0);
+            encoded += 1;
+        }
+        mtl.dmlx_mtl_blit_end(blit);
+        mtl.dmlx_mtl_release(blit);
+        if (encoded == 0) {
+            mtl.dmlx_mtl_release(cb);
+            return;
+        }
+        mtl.dmlx_mtl_cmdbuf_commit(cb);
+        _ = std.c.pthread_mutex_lock(&rt.mu);
+        const appended = blk: {
+            rt.pending_clears.append(std.heap.c_allocator, cb) catch break :blk false;
+            break :blk true;
+        };
+        _ = std.c.pthread_mutex_unlock(&rt.mu);
+        if (!appended) {
+            mtl.dmlx_mtl_cmdbuf_wait(cb);
+            mtl.dmlx_mtl_release(cb);
+        }
     }
 
     pub fn waitPendingClears(self: *MetalRuntime) void {
-        dmlx_rt_wait_pending_clears(self.handle);
+        waitPendingClearsImpl(fromHandle(self.handle).?);
     }
 
     pub fn syncQueue(self: *MetalRuntime) void {
-        dmlx_rt_sync_queue(self.handle);
+        syncQueueImpl(fromHandle(self.handle).?);
     }
 
     pub fn allocatedBytes(self: *const MetalRuntime) usize {
-        return dmlx_rt_allocated_bytes(self.handle);
+        return fromConstHandle(self.handle).?.allocated_bytes.load(.monotonic);
     }
 
     pub fn budgetBytes(self: *const MetalRuntime) usize {
-        return dmlx_rt_budget_bytes(self.handle);
+        return fromConstHandle(self.handle).?.budget_bytes;
     }
 
     pub fn hasNax(self: *const MetalRuntime) bool {

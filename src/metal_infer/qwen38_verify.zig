@@ -2418,7 +2418,6 @@ pub export fn qwen38_native_lm_head_hidden(
         mtl.dmlx_mtl_cmdbuf_wait(pcb);
         shim.release(&eng.pending_commit_cb);
     }
-    flushDeferredGdnSsm(eng, null, true);
     if (!ensurePrefillScratch(eng)) return -1;
 
     const H: usize = @intCast(eng.H);
@@ -2431,7 +2430,7 @@ pub export fn qwen38_native_lm_head_hidden(
 
     const norm_params = [2]u32{ @intCast(eng.H), vc.f32Bits(eng.rms_norm_eps) };
     var ec = shim.EncoderCache{};
-    vc.CmdEncoder.init(enc, &ec).runTgB(eng.p_embed_rmsnorm, .{ eng.pf_h, eng.final_norm_f32, eng.pf_normed, norm_params }, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+    vc.CmdEncoder.init(enc, &ec).runTg(eng.p_embed_rmsnorm, .{ eng.pf_h, eng.final_norm_f32, eng.pf_normed, norm_params }, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
     encodeQmm(enc, null, eng, eng.pf_normed, 0, &eng.lm_head, eng.pf_logits, 0, 1, true);
     mtl.dmlx_mtl_enc_end(enc);
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen38_lm_head_hidden") != 0) return -1;

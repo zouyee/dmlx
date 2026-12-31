@@ -266,12 +266,6 @@ pub fn fillRopeCosSinPacked(dst: [*]f32, positions: []const i32, rot_dim: usize,
     cache.fillPacked(dst, positions);
 }
 
-/// Fill `count` packed RoPE rows for sequential positions `[start_pos .. start_pos + count)`.
-pub fn fillRopeCosSinPackedSeq(dst: [*]f32, start_pos: i32, count: usize, rot_dim: usize, theta: f32) void {
-    const cache = RopeInvFreqCache.init(rot_dim, theta);
-    cache.fillPackedSeq(dst, start_pos, count);
-}
-
 pub const ResidencyList = struct {
     items: std.ArrayListUnmanaged(?*anyopaque) = .empty,
 
@@ -1051,10 +1045,10 @@ test "fillRopeCosSinPacked preserves phase accuracy at 1M token positions" {
                 try std.testing.expectApproxEqAbs(@as(f64, 1.0), norm_sq, 1e-6);
             }
         }
-        fillRopeCosSinPackedSeq(&seq_buf, 1_048_574, 2, cfg.rd, cfg.theta);
+        const cache = RopeInvFreqCache.init(cfg.rd, cfg.theta);
+        cache.fillPackedSeq(&seq_buf, 1_048_574, 2);
         try std.testing.expectEqualSlices(f32, buf[3 * cfg.rd .. 4 * cfg.rd], seq_buf[cfg.rd .. 2 * cfg.rd]);
 
-        const cache = RopeInvFreqCache.init(cfg.rd, cfg.theta);
         var cached_buf: [4 * 128]f32 = undefined;
         cache.fillPacked(&cached_buf, &positions);
         try std.testing.expectEqualSlices(f32, buf[0 .. 4 * cfg.rd], cached_buf[0 .. 4 * cfg.rd]);

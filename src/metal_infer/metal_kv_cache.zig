@@ -155,7 +155,7 @@ pub const KvLayer = struct {
         return out;
     }
 
-    pub fn reset(self: *KvLayer) void {
+    pub fn zeroForTest(self: *KvLayer) void {
         zeroBuf(self.k_data);
         zeroBuf(self.v_data);
         zeroBuf(self.k_meta);
@@ -1059,7 +1059,7 @@ test "metal_kv_cache BF16/Q8/Q4 write, flash split, dynamic growth, and snapshot
         const kd_ptr: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(layer.k_data.?).?);
         @memcpy(before_copy, kd_ptr[0..before_len]);
 
-        layer.reset();
+        layer.zeroForTest();
         const restore_ptrs = [_]*KvLayer{&layer};
         try std.testing.expect(snap.restore(&restore_ptrs, n_kv_heads, head_dim));
         try std.testing.expectEqualSlices(u8, before_copy, kd_ptr[0..before_len]);
@@ -1115,7 +1115,7 @@ test "KvSnapshot sliding-window ring wrap captures only active window and round-
     with_extra[wire.len] = 0;
     try std.testing.expect(KvSnapshot.deserialize(with_extra) == null);
 
-    layer.reset();
+    layer.zeroForTest();
     const restore_ptrs = [_]*KvLayer{&layer};
     try std.testing.expect(decoded.restore(&restore_ptrs, n_kv_heads, head_dim));
 

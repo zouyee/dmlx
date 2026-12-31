@@ -961,7 +961,7 @@ fn createWithResidentOverride(
     return @ptrCast(s);
 }
 
-pub export fn ane_split_is_resident(s_opt: ?*const AneSplit) callconv(.c) c_int {
+fn ane_split_is_resident(s_opt: ?*const AneSplit) c_int {
     const s = fromConstHandle(s_opt) orelse return 0;
     return if (s.resident_weights) 1 else 0;
 }
@@ -971,12 +971,12 @@ pub export fn ane_split_destroy(s_opt: ?*AneSplit) callconv(.c) void {
     s.destroy();
 }
 
-pub export fn ane_split_prepare(
+fn ane_split_prepare(
     s_opt: ?*AneSplit,
     layer_in: c_int,
     set_in: c_int,
     command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
+) c_int {
     const s = fromHandle(s_opt) orelse return -1;
     if (layer_in < 0 or @as(usize, @intCast(layer_in)) >= s.layers or set_in < 0 or set_in > 1) return -1;
     const layer: usize = @intCast(layer_in);
@@ -1017,7 +1017,7 @@ pub export fn ane_split_pack_buf_f16(
     return s.packMtlBuf(@intCast(half_in), xb, x_off, @intCast(rows_in), cb, 1);
 }
 
-pub export fn ane_split_queue(s_opt: ?*AneSplit, half_in: c_int, set_in: c_int, rows_in: c_int) callconv(.c) c_int {
+fn ane_split_queue(s_opt: ?*AneSplit, half_in: c_int, set_in: c_int, rows_in: c_int) c_int {
     const s = fromHandle(s_opt) orelse return -1;
     if (half_in < 0 or half_in > 1 or set_in < 0 or set_in > 1 or rows_in <= 0 or
         @as(u32, @intCast(rows_in)) > s.max_rows or s.failed.load(.acquire) != 0)
@@ -1057,11 +1057,11 @@ pub export fn ane_split_queue(s_opt: ?*AneSplit, half_in: c_int, set_in: c_int, 
     return if (rc == 0) 0 else -1;
 }
 
-pub export fn ane_split_encode_wait(
+fn ane_split_encode_wait(
     s_opt: ?*AneSplit,
     half_in: c_int,
     command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
+) c_int {
     const s = fromHandle(s_opt) orelse return -1;
     const cb = command_buffer orelse return -1;
     if (half_in < 0 or half_in > 1) return -1;
