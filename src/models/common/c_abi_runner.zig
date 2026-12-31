@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
+const vc = @import("../../metal_infer/verify_common.zig");
 const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
@@ -35,6 +36,7 @@ const FdPool = st_mod.FdPool;
 const MAX_GPU_PREFILL_CHUNK: usize = 512;
 const MAX_ANE_PREFILL_CHUNK: usize = 2560;
 const MAX_PREFIX_SLOTS: usize = 8;
+pub const MAX_BATCH_SLOTS: usize = 8;
 
 pub const SamDecision = struct {
     bypass_n: usize,
@@ -88,6 +90,7 @@ fn CAbiOps(comptime Traits: type) type {
         pub const prefillAne = @field(M, p ++ "prefill_ane");
         pub const verifyTreeChained = @field(M, p ++ "verify_tree_chained");
         pub const verifyPairTreesEx = @field(M, p ++ "verify_pair_trees_ex");
+        pub const verifyBatchTreesEx = @field(M, p ++ "verify_batch_trees_ex");
         pub const commitTreeSlot = @field(M, p ++ "commit_tree_slot");
         pub const has_paged_kv = @hasDecl(M, p ++ "paged_kv_active");
 
@@ -229,11 +232,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         full_attn_kv_bits: u8,
         max_seq_len: usize,
         pos: i32,
-        slot1_pos: i32 = 0,
-        last_cached_tokens: [2]usize = .{ 0, 0 },
-        slot_sys_checkpoint: [2]usize = .{ 0, 0 },
+        extra_pos: [MAX_BATCH_SLOTS - 1]i32 = @splat(0),
+        last_cached_tokens: [MAX_BATCH_SLOTS]usize = @splat(0),
+        slot_sys_checkpoint: [MAX_BATCH_SLOTS]usize = @splat(0),
         spec: native_spec.NativeSpecPlanner,
-        slot1_spec: ?native_spec.NativeSpecPlanner = null,
+        extra_specs: [MAX_BATCH_SLOTS - 1]?native_spec.NativeSpecPlanner = @splat(null),
         prefix_slots: prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS),
         prefix_l2: l2_codec.L2PrefixHandle = .{},
         flags: RuntimeFlags,
@@ -368,7 +371,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.prefix_slots.deinit(self.allocator);
             self.prefix_l2.deinit(self.allocator);
             self.spec.deinit();
-            if (self.slot1_spec) |*s1| s1.deinit();
+            for (&self.extra_specs) |*sp_opt| {
+                if (sp_opt.*) |*sp| sp.deinit();
+            }
             if (self.df2) |df2| df2.deinit();
             if (self.embed_bf16_host) |emb| self.allocator.free(emb);
             if (self.ane_ffn) |ane| ane_split_mod.ane_split_destroy(ane);
@@ -426,7 +431,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.max_seq_len = eff_max;
             self.prefix_l2.updateKvBits(eff_bits);
             self.pos = 0;
-            self.slot1_pos = 0;
+            self.extra_pos = @splat(0);
         }
 
         pub fn configurePrefixCache(self: *Self, max_mb: ?usize, max_entries: ?usize) void {
@@ -453,14 +458,18 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn disableSpeculative(self: *Self) void {
             self.max_draft_nodes = 0;
             self.spec.disable();
-            if (self.slot1_spec) |*s1| s1.disable();
+            for (&self.extra_specs) |*sp_opt| {
+                if (sp_opt.*) |*sp| sp.disable();
+            }
         }
 
         pub fn enableDFlash2(self: *Self, drafter_dir: []const u8, max_draft_nodes: usize) !void {
             if (self.df2 != null) {
                 self.max_draft_nodes = @max(@as(usize, 1), @min(max_draft_nodes, 15));
                 self.spec.setMaxNodes(@min(self.max_draft_nodes, 7));
-                if (self.slot1_spec) |*s1| s1.setMaxNodes(@min(self.max_draft_nodes, 7));
+                for (&self.extra_specs) |*sp_opt| {
+                    if (sp_opt.*) |*sp| sp.setMaxNodes(@min(self.max_draft_nodes, 7));
+                }
                 return;
             }
             const lm_src = if (self.lm_head) |*lh| lh else &self.embed_tokens;
@@ -503,11 +512,17 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.pos = 0;
         }
 
-        fn ensureSlot1Spec(self: *Self) *native_spec.NativeSpecPlanner {
-            if (self.slot1_spec == null) {
-                self.slot1_spec = native_spec.NativeSpecPlanner.init(self.allocator, @min(self.max_draft_nodes, 7));
+        fn slotPosPtr(self: *Self, slot: usize) *i32 {
+            return if (slot == 0) &self.pos else &self.extra_pos[slot - 1];
+        }
+
+        fn ensureSlotSpec(self: *Self, slot: usize) *native_spec.NativeSpecPlanner {
+            if (slot == 0) return &self.spec;
+            const slot_ref = &self.extra_specs[slot - 1];
+            if (slot_ref.* == null) {
+                slot_ref.* = native_spec.NativeSpecPlanner.init(self.allocator, @min(self.max_draft_nodes, 7));
             }
-            return &self.slot1_spec.?;
+            return &slot_ref.*.?;
         }
 
         pub fn releaseSlot(self: *Self, slot: usize) void {
@@ -518,16 +533,16 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 Ops.resetKv(self.eng);
                 self.spec.reset();
                 self.pos = 0;
-            } else if (slot == 1) {
-                if (Ops.selectSlot(self.eng, 1) == 0) {
+            } else if (slot < MAX_BATCH_SLOTS) {
+                if (Ops.selectSlot(self.eng, @intCast(slot)) == 0) {
                     Ops.resetKv(self.eng);
                     _ = Ops.selectSlot(self.eng, 0);
                 }
-                if (self.df2) |df2| df2.resetSlot(1) catch |err| {
-                    std.log.warn("[{s}] df2.resetSlot(1) failed: {}", .{ Traits.log_tag, err });
+                if (self.df2) |df2| df2.resetSlot(slot) catch |err| {
+                    std.log.warn("[{s}] df2.resetSlot({d}) failed: {}", .{ Traits.log_tag, slot, err });
                 };
-                if (self.slot1_spec) |*s1| s1.reset();
-                self.slot1_pos = 0;
+                if (self.extra_specs[slot - 1]) |*sp| sp.reset();
+                self.extra_pos[slot - 1] = 0;
             }
         }
 
@@ -1276,26 +1291,27 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         pub fn prefillSlot(self: *Self, slot: usize, tokens: []const u32) !u32 {
             self.flushPendingPrefixSave();
             if (self.df2) |df2| df2.sync();
-            if (slot > 1) return error.InvalidSlot;
+            if (slot >= MAX_BATCH_SLOTS) return error.InvalidSlot;
             if (slot == 0) {
                 try self.reset();
                 return self.forwardTokens(tokens, null);
             }
             if (tokens.len == 0) return error.EmptyTokens;
-            if (Ops.selectSlot(self.eng, 1) != 0) return error.NativeForwardFailed;
+            if (Ops.selectSlot(self.eng, @intCast(slot)) != 0) return error.NativeForwardFailed;
             defer _ = Ops.selectSlot(self.eng, 0);
 
             Ops.resetKv(self.eng);
-            if (self.df2) |df2| try df2.resetSlot(1);
-            const s1 = self.ensureSlot1Spec();
-            s1.reset();
-            self.slot1_pos = 0;
+            if (self.df2) |df2| try df2.resetSlot(slot);
+            const sp = self.ensureSlotSpec(slot);
+            sp.reset();
+            const pos_ptr = self.slotPosPtr(slot);
+            pos_ptr.* = 0;
 
             var exact_tok: ?u32 = null;
-            const offset = self.tryRestorePrefix(1, tokens, null, &self.slot1_pos, &exact_tok);
-            self.last_cached_tokens[1] = offset;
+            const offset = self.tryRestorePrefix(slot, tokens, null, pos_ptr, &exact_tok);
+            self.last_cached_tokens[slot] = offset;
             if (exact_tok) |ft| {
-                s1.recordPrompt(tokens, ft);
+                sp.recordPrompt(tokens, ft);
                 return ft;
             }
             const sys_checkpoint = prefix_table.planSystemCheckpoint(
@@ -1307,14 +1323,14 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 false,
                 0,
             ).sys_checkpoint;
-            const next_tok = try self.runPrefillChunks(1, tokens, offset, sys_checkpoint, &self.slot1_pos, null);
+            const next_tok = try self.runPrefillChunks(slot, tokens, offset, sys_checkpoint, pos_ptr, null);
             const keep_sys_only = (sys_checkpoint > 0 and
                 tokens.len - sys_checkpoint <= 64 and
                 self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
             if (!keep_sys_only) {
-                self.savePrefixSnapshot(1, tokens, next_tok, null, false);
+                self.savePrefixSnapshot(slot, tokens, next_tok, null, false);
             }
-            s1.recordPrompt(tokens, next_tok);
+            sp.recordPrompt(tokens, next_tok);
             return next_tok;
         }
 
@@ -1328,19 +1344,19 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             out_first_token: *u32,
         ) !bool {
             if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
-            if (slot > 1) return error.InvalidSlot;
+            if (slot >= MAX_BATCH_SLOTS) return error.InvalidSlot;
             self.flushPendingPrefixSave();
             if (self.df2) |df2| df2.sync();
 
-            if (slot == 1) {
-                if (Ops.selectSlot(self.eng, 1) != 0) return error.NativeForwardFailed;
+            if (slot > 0) {
+                if (Ops.selectSlot(self.eng, @intCast(slot)) != 0) return error.NativeForwardFailed;
             }
-            defer if (slot == 1) {
+            defer if (slot > 0) {
                 _ = Ops.selectSlot(self.eng, 0);
             };
 
-            const pos_ptr: *i32 = if (slot == 0) &self.pos else &self.slot1_pos;
-            const sp = if (slot == 0) &self.spec else self.ensureSlot1Spec();
+            const pos_ptr = self.slotPosPtr(slot);
+            const sp = self.ensureSlotSpec(slot);
 
             var cur_off = offset;
             if (offset == 0) {
@@ -1565,8 +1581,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const t0 = if (prof) std.c.mach_absolute_time() else 0;
             const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
             const can_tree: bool = (self.full_attn_kv_bits != 4);
-            const pos_ptr: *i32 = if (slot == 0) &self.pos else &self.slot1_pos;
-            const spec_ptr = if (slot == 0) &self.spec else self.ensureSlot1Spec();
+            const pos_ptr = self.slotPosPtr(slot);
+            const spec_ptr = self.ensureSlotSpec(slot);
 
             var draft_toks: [15]u32 = undefined;
             var draft_pars: [15]i32 = undefined;
@@ -1749,11 +1765,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             out_counts: []usize,
         ) !void {
             const B = active_slots.len;
-            if (B == 0 or B > 2) return error.InvalidBatchSize;
+            if (B == 0 or B > MAX_BATCH_SLOTS) return error.InvalidBatchSize;
             self.flushPendingPrefixSave();
 
             if (B == 1) {
                 const slot = active_slots[0];
+                if (slot >= MAX_BATCH_SLOTS) return error.InvalidSlot;
                 const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
                     (if (ps[0].temperature > 0.0) ps[0] else null)
                 else
@@ -1762,178 +1779,221 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     out_counts[0] = try self.stepSlot0ForBatch(anchors[0], p0_opt, &out_tokens[0]);
                     return;
                 }
-                if (slot != 1) return error.InvalidSlot;
-                out_counts[0] = try self.stepSpeculativeCore(1, anchors[0], p0_opt, &out_tokens[0]);
+                out_counts[0] = try self.stepSpeculativeCore(slot, anchors[0], p0_opt, &out_tokens[0]);
                 return;
             }
 
-            const idx0: usize = if (active_slots[0] == 0) 0 else 1;
-            const idx1: usize = 1 - idx0;
-            if (active_slots[idx0] != 0 or active_slots[idx1] != 1) return error.InvalidSlot;
+            // Place slot 0 first whenever present so PagedKvStore operates on rows [0..L0).
+            var order: [MAX_BATCH_SLOTS]usize = undefined;
+            var ord_len: usize = 0;
+            var seen_mask: u16 = 0;
+            for (active_slots, 0..) |s, i| {
+                if (s >= MAX_BATCH_SLOTS) return error.InvalidSlot;
+                const bit: u16 = @as(u16, 1) << @intCast(s);
+                if ((seen_mask & bit) != 0) return error.InvalidSlot;
+                seen_mask |= bit;
+                if (s == 0) {
+                    order[0] = i;
+                    ord_len = 1;
+                }
+            }
+            for (active_slots, 0..) |s, i| {
+                if (s == 0) continue;
+                order[ord_len] = i;
+                ord_len += 1;
+            }
 
-            const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
-                (if (ps[idx0].temperature > 0.0) ps[idx0] else null)
-            else
-                null;
-            const p1_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
-                (if (ps[idx1].temperature > 0.0) ps[idx1] else null)
-            else
-                null;
-
-            const can_tree: bool = (self.full_attn_kv_bits != 4);
-            const pair_max_ch: usize = if (can_tree) 4 else 1;
-            const seed0: u64 = if (p0_opt) |p| p.rand.int(u64) else 0;
-            const seed1: u64 = if (p1_opt) |p| p.rand.int(u64) else 0;
-            const s1 = self.ensureSlot1Spec();
-
-            var dt0: [7]u32 = undefined;
-            var dp0: [7]i32 = undefined;
-            var dt1: [7]u32 = undefined;
-            var dp1: [7]i32 = undefined;
-            var n0: usize = 0;
-            var n1: usize = 0;
-
-            const explicit_cap: ?usize = if (self.max_draft_nodes == 0)
-                0
-            else if (self.flags.pair_explicit_nodes) |v|
-                @max(@as(usize, 1), @min(v, @min(self.max_draft_nodes, 7)))
-            else
-                null;
-            const joint_per_slot_cap: usize = @min(self.max_draft_nodes, Traits.pair_joint_max_per_slot);
-
-            var used_bypass0 = false;
-            var used_bypass1 = false;
-            const t_draft_start = if (self.flags.spec_profile) std.c.mach_absolute_time() else 0;
-            if (self.max_draft_nodes > 0) {
-                if (self.df2) |df2| {
-                    var bt_toks: [2][7]u32 = undefined;
-                    var bt_pars: [2][7]i32 = undefined;
-                    var bt_lens: [2]usize = .{ 0, 0 };
-                    const per_cap = explicit_cap orelse joint_per_slot_cap;
-                    if (explicit_cap) |ec| {
-                        const pair_s = [_]usize{ 0, 1 };
-                        const pair_a = [_]u32{ anchors[idx0], anchors[idx1] };
-                        try df2.draftBatchWithBranching(&pair_s, &pair_a, ec, pair_max_ch, &bt_toks, &bt_pars, &bt_lens);
-                    } else {
-                        const pair_cfg = native_spec.extractPairTempsTopP(sample_params, idx0, idx1);
-                        try df2.draftPairJoint(
-                            .{ 0, 1 },
-                            .{ anchors[idx0], anchors[idx1] },
-                            self.flags.pair_budget,
-                            pair_max_ch,
-                            pair_cfg.temps,
-                            pair_cfg.top_ps,
-                            .{ seed0, seed1 },
-                            &bt_toks,
-                            &bt_pars,
-                            &bt_lens,
-                        );
+            var ord_slots: [MAX_BATCH_SLOTS]usize = undefined;
+            var ord_ancs: [MAX_BATCH_SLOTS]u32 = undefined;
+            var ord_params: [MAX_BATCH_SLOTS]?generation.NativeSampleParams = @splat(null);
+            var ord_seeds: [MAX_BATCH_SLOTS]u64 = @splat(0);
+            var ord_specs: [MAX_BATCH_SLOTS]*native_spec.NativeSpecPlanner = undefined;
+            var any_sampled = false;
+            for (0..B) |p| {
+                const oi = order[p];
+                ord_slots[p] = active_slots[oi];
+                ord_ancs[p] = anchors[oi];
+                ord_specs[p] = self.ensureSlotSpec(ord_slots[p]);
+                if (sample_params) |ps| {
+                    if (ps[oi].temperature > 0.0) {
+                        ord_params[p] = ps[oi];
+                        ord_seeds[p] = ps[oi].rand.int(u64);
+                        any_sampled = true;
                     }
-                    n0 = @min(bt_lens[0], per_cap);
-                    for (0..n0) |i| {
-                        dt0[i] = bt_toks[0][i];
-                        dp0[i] = bt_pars[0][i];
-                    }
-                    n1 = @min(bt_lens[1], per_cap);
-                    for (0..n1) |i| {
-                        dt1[i] = bt_toks[1][i];
-                        dp1[i] = bt_pars[1][i];
-                    }
-                } else {
-                    const per_slot_cap = explicit_cap orelse @max(@as(usize, 1), @min(self.flags.pair_budget / 2, joint_per_slot_cap));
-                    n0 = @min(self.spec.queryBypass(&dt0, &dp0), per_slot_cap);
-                    n1 = @min(s1.queryBypass(&dt1, &dp1), per_slot_cap);
-                    used_bypass0 = (n0 > 0);
-                    used_bypass1 = (n1 > 0);
                 }
             }
 
-            var ids0: [8]u32 = undefined;
-            var ids1: [8]u32 = undefined;
-            var pars0: [8]i32 = undefined;
-            var pars1: [8]i32 = undefined;
-            const l0 = native_spec.buildVerifyTree(anchors[idx0], dt0[0..n0], dp0[0..n0], can_tree, 8, &ids0, &pars0, null, 0);
-            const l1 = native_spec.buildVerifyTree(anchors[idx1], dt1[0..n1], dp1[0..n1], can_tree, 8, &ids1, &pars1, null, 0);
+            const can_tree: bool = (self.full_attn_kv_bits != 4);
+            const batch_max_ch: usize = if (can_tree) 4 else 1;
+            var dt: [MAX_BATCH_SLOTS][7]u32 = undefined;
+            var dp: [MAX_BATCH_SLOTS][7]i32 = undefined;
+            var dn: [MAX_BATCH_SLOTS]usize = @splat(0);
+            var used_bypass: [MAX_BATCH_SLOTS]bool = @splat(false);
 
-            var pred0: [8]i32 = undefined;
-            var pred1: [8]i32 = undefined;
-            var local_path0: [8]i32 = @splat(0);
-            var local_path1: [8]i32 = @splat(0);
-            var gpu_acc0: i32 = 0;
-            var gpu_acc1: i32 = 0;
-            const base_pos0 = self.pos;
-            const base_pos1 = self.slot1_pos;
+            const explicit_cap: ?usize = if (self.max_draft_nodes == 0)
+                0
+            else if (B == 2 and self.flags.pair_explicit_nodes != null)
+                @max(@as(usize, 1), @min(self.flags.pair_explicit_nodes.?, @min(self.max_draft_nodes, 7)))
+            else
+                null;
+            const joint_per_slot_cap: usize = @min(self.max_draft_nodes, Traits.pair_joint_max_per_slot);
+            const general_per_slot_cap: usize = if (self.max_draft_nodes == 0)
+                0
+            else
+                @min(self.max_draft_nodes, @max(@as(usize, 1), (16 - B) / B));
 
+            const t_draft_start = if (self.flags.spec_profile) std.c.mach_absolute_time() else 0;
+            if (self.max_draft_nodes > 0) {
+                if (self.df2) |df2| {
+                    var bt_toks: [MAX_BATCH_SLOTS][7]u32 = undefined;
+                    var bt_pars: [MAX_BATCH_SLOTS][7]i32 = undefined;
+                    var bt_lens: [MAX_BATCH_SLOTS]usize = @splat(0);
+                    if (B == 2 and explicit_cap == null) {
+                        const pair_cfg = native_spec.extractPairTempsTopP(sample_params, order[0], order[1]);
+                        try df2.draftPairJoint(
+                            .{ ord_slots[0], ord_slots[1] },
+                            .{ ord_ancs[0], ord_ancs[1] },
+                            self.flags.pair_budget,
+                            batch_max_ch,
+                            pair_cfg.temps,
+                            pair_cfg.top_ps,
+                            .{ ord_seeds[0], ord_seeds[1] },
+                            bt_toks[0..2],
+                            bt_pars[0..2],
+                            bt_lens[0..2],
+                        );
+                        for (0..2) |p| {
+                            dn[p] = @min(bt_lens[p], joint_per_slot_cap);
+                            for (0..dn[p]) |i| {
+                                dt[p][i] = bt_toks[p][i];
+                                dp[p][i] = bt_pars[p][i];
+                            }
+                        }
+                    } else {
+                        const per_cap = explicit_cap orelse general_per_slot_cap;
+                        try df2.draftBatchWithBranching(
+                            ord_slots[0..B],
+                            ord_ancs[0..B],
+                            per_cap,
+                            batch_max_ch,
+                            bt_toks[0..B],
+                            bt_pars[0..B],
+                            bt_lens[0..B],
+                        );
+                        for (0..B) |p| {
+                            dn[p] = @min(bt_lens[p], per_cap);
+                            for (0..dn[p]) |i| {
+                                dt[p][i] = bt_toks[p][i];
+                                dp[p][i] = bt_pars[p][i];
+                            }
+                        }
+                    }
+                } else {
+                    const per_slot_cap = if (B == 2)
+                        (explicit_cap orelse @max(@as(usize, 1), @min(self.flags.pair_budget / 2, joint_per_slot_cap)))
+                    else
+                        general_per_slot_cap;
+                    for (0..B) |p| {
+                        dn[p] = @min(ord_specs[p].queryBypass(&dt[p], &dp[p]), per_slot_cap);
+                        used_bypass[p] = (dn[p] > 0);
+                    }
+                }
+            }
+
+            var ids: [MAX_BATCH_SLOTS][8]u32 = undefined;
+            var pars: [MAX_BATCH_SLOTS][8]i32 = undefined;
+            var lens: [MAX_BATCH_SLOTS]usize = @splat(0);
+            var row_offs: [MAX_BATCH_SLOTS]usize = @splat(0);
+            var total_rows: usize = 0;
+            for (0..B) |p| {
+                const rem_slots = B - 1 - p;
+                const row_cap = @min(@as(usize, 8), 16 - total_rows - rem_slots);
+                row_offs[p] = total_rows;
+                lens[p] = native_spec.buildVerifyTree(ord_ancs[p], dt[p][0..dn[p]], dp[p][0..dn[p]], can_tree, row_cap, &ids[p], &pars[p], null, 0);
+                total_rows += lens[p];
+            }
+
+            var preds: [MAX_BATCH_SLOTS][8]i32 = undefined;
+            var local_paths: [MAX_BATCH_SLOTS][8]i32 = @splat(@splat(0));
+            var gpu_acc: [MAX_BATCH_SLOTS]i32 = @splat(0);
+            var base_pos: [MAX_BATCH_SLOTS]i32 = @splat(0);
+            var descs: [MAX_BATCH_SLOTS]vc.DenseBatchSlotDesc = undefined;
             var row_rp: [16]Traits.RowSampleParams = undefined;
-            const any_sampled = (p0_opt != null or p1_opt != null);
-            if (any_sampled) {
-                const zero_pos: [8]i32 = @splat(0);
-                const e0 = native_spec.effectiveSample(p0_opt, 32);
-                const e1 = native_spec.effectiveSample(p1_opt, 32);
-                native_spec.fillRowSampleParams(Traits.RowSampleParams, row_rp[0..l0], zero_pos[0..l0], e0.temp, e0.top_k, e0.top_p, seed0, false);
-                native_spec.fillRowSampleParams(Traits.RowSampleParams, row_rp[l0 .. l0 + l1], zero_pos[0..l1], e1.temp, e1.top_k, e1.top_p, seed1, false);
+            const zero_pos: [8]i32 = @splat(0);
+
+            for (0..B) |p| {
+                base_pos[p] = self.slotPosPtr(ord_slots[p]).*;
+                descs[p] = .{
+                    .slot = @intCast(ord_slots[p]),
+                    .ids = &ids[p],
+                    .parents = &pars[p],
+                    .n = @intCast(lens[p]),
+                    .pos = base_pos[p],
+                    .out_argmax = &preds[p],
+                    .cap_out = if (can_tree) @intCast(lens[p]) else 0,
+                    .out_acc_len = &gpu_acc[p],
+                    .out_acc_path = &local_paths[p],
+                };
+                if (any_sampled) {
+                    const eff = native_spec.effectiveSample(ord_params[p], 32);
+                    const ro = row_offs[p];
+                    native_spec.fillRowSampleParams(Traits.RowSampleParams, row_rp[ro .. ro + lens[p]], zero_pos[0..lens[p]], eff.temp, eff.top_k, eff.top_p, ord_seeds[p], false);
+                }
             }
 
             const t_verify_start = std.c.mach_absolute_time();
-            if (Ops.verifyPairTreesEx(
+            if (Ops.verifyBatchTreesEx(
                 self.eng,
-                &ids0,
-                &pars0,
-                @intCast(l0),
-                base_pos0,
-                &ids1,
-                &pars1,
-                @intCast(l1),
-                base_pos1,
+                &descs,
+                @intCast(B),
                 if (any_sampled) &row_rp else null,
-                &pred0,
-                &pred1,
-                if (can_tree) @intCast(l0) else 0,
-                if (can_tree) @intCast(l1) else 0,
-                &gpu_acc0,
-                &local_path0,
-                &gpu_acc1,
-                &local_path1,
             ) != 0) return error.NativeForwardFailed;
             const t_verify_done = std.c.mach_absolute_time();
             const verify_ms: f64 = @as(f64, @floatFromInt(t_verify_done - t_verify_start)) / 24000.0;
 
-            const acc0 = native_spec.resolveAcceptedPath(gpu_acc0, null, ids0[0..l0], pars0[0..l0], pred0[0..l0], local_path0[0..l0], out_tokens[idx0][0..l0]);
-            const acc1 = native_spec.resolveAcceptedPath(gpu_acc1, null, ids1[0..l1], pars1[0..l1], pred1[0..l1], local_path1[0..l1], out_tokens[idx1][0..l1]);
+            var accs: [MAX_BATCH_SLOTS]usize = @splat(0);
+            for (0..B) |p| {
+                const oi = order[p];
+                accs[p] = native_spec.resolveAcceptedPath(
+                    gpu_acc[p],
+                    null,
+                    ids[p][0..lens[p]],
+                    pars[p][0..lens[p]],
+                    preds[p][0..lens[p]],
+                    local_paths[p][0..lens[p]],
+                    out_tokens[oi][0..lens[p]],
+                );
+            }
 
             if (self.df2) |df2| {
                 if (Ops.tapsBf16(self.eng)) |tap_ptr| {
-                    var global_paths: [2][8]i32 = .{ @splat(0), @splat(0) };
-                    for (0..acc0) |i| global_paths[0][i] = local_path0[i];
-                    for (0..acc1) |i| global_paths[1][i] = @as(i32, @intCast(l0)) + local_path1[i];
-                    const pair_slots = [_]usize{ 0, 1 };
-                    const pair_lens = [_]usize{ acc0, acc1 };
-                    try df2.observeTapBatch(tap_ptr, @intCast(l0 + l1), &pair_slots, &global_paths, &pair_lens);
+                    var global_paths: [MAX_BATCH_SLOTS][8]i32 = @splat(@splat(0));
+                    for (0..B) |p| {
+                        const ro_i: i32 = @intCast(row_offs[p]);
+                        for (0..accs[p]) |i| global_paths[p][i] = ro_i + local_paths[p][i];
+                    }
+                    try df2.observeTapBatch(tap_ptr, @intCast(total_rows), ord_slots[0..B], global_paths[0..B], accs[0..B]);
                 }
             }
             const t_obs_done = if (self.flags.spec_profile) std.c.mach_absolute_time() else 0;
-            if (gpu_acc0 == 0) {
-                if (can_tree) {
-                    if (Ops.commitTreeSlot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.NativeForwardFailed;
+            for (0..B) |p| {
+                if (gpu_acc[p] == 0) {
+                    if (can_tree) {
+                        if (Ops.commitTreeSlot(self.eng, @intCast(ord_slots[p]), base_pos[p], &local_paths[p], @intCast(accs[p])) != 0) {
+                            return error.NativeForwardFailed;
+                        }
+                    }
+                    if (accs[p] < lens[p]) {
+                        Ops.rollbackKvSlot(self.eng, @intCast(ord_slots[p]), base_pos[p] + @as(i32, @intCast(accs[p])));
+                    }
                 }
-                if (acc0 < l0) Ops.rollbackKvSlot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
-            }
-            if (gpu_acc1 == 0) {
-                if (can_tree) {
-                    if (Ops.commitTreeSlot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.NativeForwardFailed;
-                }
-                if (acc1 < l1) Ops.rollbackKvSlot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
             }
             if (self.flags.spec_profile) {
                 const t_commit_done = std.c.mach_absolute_time();
-                std.log.info("[{s}_b2] pos=({d},{d}) L=({d},{d}) acc=({d},{d}) draft_ms={d:.1} verify_ms={d:.1} obs_ms={d:.1} commit_ms={d:.1}", .{
+                std.log.info("[{s}_b{d}] total_L={d} draft_ms={d:.1} verify_ms={d:.1} obs_ms={d:.1} commit_ms={d:.1}", .{
                     Traits.log_tag,
-                    base_pos0,
-                    base_pos1,
-                    l0,
-                    l1,
-                    acc0,
-                    acc1,
+                    B,
+                    total_rows,
                     @as(f64, @floatFromInt(t_verify_start - t_draft_start)) / 24000.0,
                     verify_ms,
                     @as(f64, @floatFromInt(t_obs_done - t_verify_done)) / 24000.0,
@@ -1941,15 +2001,20 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 });
             }
 
-            self.pos = base_pos0 + @as(i32, @intCast(acc0));
-            self.slot1_pos = base_pos1 + @as(i32, @intCast(acc1));
-            const avg_acc_b2: usize = ((acc0 -| 1) + (acc1 -| 1)) / 2;
-            self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 2, used_bypass0, l0 -| 1, avg_acc_b2, verify_ms);
-            s1.observeRoundWithCal(null, 2, used_bypass1, l1 -| 1, acc1 -| 1, verify_ms);
-            self.spec.recordTokens(out_tokens[idx0][0..acc0]);
-            s1.recordTokens(out_tokens[idx1][0..acc1]);
-            out_counts[idx0] = acc0;
-            out_counts[idx1] = acc1;
+            var sum_draft_acc: usize = 0;
+            for (0..B) |p| sum_draft_acc += accs[p] -| 1;
+            const avg_draft_acc: usize = sum_draft_acc / B;
+            for (0..B) |p| {
+                const oi = order[p];
+                self.slotPosPtr(ord_slots[p]).* = base_pos[p] + @as(i32, @intCast(accs[p]));
+                if (ord_slots[p] == 0) {
+                    self.spec.observeRoundWithCal(self.spec.calibrationPtr(), B, used_bypass[p], lens[p] -| 1, avg_draft_acc, verify_ms);
+                } else {
+                    ord_specs[p].observeRoundWithCal(null, B, used_bypass[p], lens[p] -| 1, accs[p] -| 1, verify_ms);
+                }
+                ord_specs[p].recordTokens(out_tokens[oi][0..accs[p]]);
+                out_counts[oi] = accs[p];
+            }
         }
 
         pub fn forwardWithVisionEmbeds(

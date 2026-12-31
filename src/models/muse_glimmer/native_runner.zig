@@ -911,6 +911,29 @@ test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, deco
     try std.testing.expectEqualSlices(i32, p0_ref[0..3], p0_pg[0..3]);
     try std.testing.expectEqualSlices(i32, p1_ref[0..3], p1_pg[0..3]);
 
+    // Verify 3-slot N-slot batch verify (`slot 0 PagedKV + slot 1 Dense Q8 + slot 2 Dense Q8`)
+    // via `CAbiDFlashRunner.stepBatchSpeculative` matches independent single-slot decode.
+    const s2_prompt = [_]u32{ 19, 4, 27, 8, 12, 3, 21, 9, 15, 6 };
+    const t0_s2 = try r_paged.prefillSlot(2, &s2_prompt);
+    const t0_s3 = try r_paged.prefillSlot(3, &s2_prompt);
+    try std.testing.expectEqual(t0_s2, t0_s3);
+    const generation = @import("../../generation.zig");
+    var ref_s3_toks: [1][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+    var ref_s3_cnt = [1]usize{0};
+    try r_paged.stepBatchSpeculative(&.{3}, &.{t0_s3}, &ref_s3_toks, &ref_s3_cnt);
+    try std.testing.expect(ref_s3_cnt[0] >= 1);
+
+    // Sync runner positions for slots 0 and 1 after direct C-ABI pair verify calls above.
+    r_paged.pos = pos0_before + ga0_pg;
+    r_paged.extra_pos[0] = 18 + ga1_pg;
+    var b3_out: [3][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+    var b3_cnt = [3]usize{ 0, 0, 0 };
+    // Pass slot 0 at index 1 to verify runner auto-orders slot 0 first for PagedKvStore.
+    try r_paged.stepBatchSpeculative(&.{ 2, 0, 1 }, &.{ t0_s2, @intCast(p0_pg[0]), @intCast(p1_pg[0]) }, &b3_out, &b3_cnt);
+    try std.testing.expect(b3_cnt[0] >= 1 and b3_cnt[1] >= 1 and b3_cnt[2] >= 1);
+    try std.testing.expectEqual(ref_s3_toks[0][0], b3_out[0][0]);
+    try std.testing.expect(muse_nv.muse_glimmer_native_reclaim_idle(r_paged.eng) > 0);
+
     // Verify L2 APFS/F_NOCACHE paged prefix save + restore round-trip matches live state.
     const dir_l2 = "/tmp/dmlx_test_muse_paged_l2";
     var l2 = try nvme_mod.L2PrefixStore.init(alloc, dir_l2);

@@ -51,7 +51,7 @@ const MuseAdapter = native_adapter.NativeModelAdapter(
     native_runner_mod.MuseGlimmerNativeRunner,
     MuseVisionExtra,
     .{
-        .max_batch_slots = 2,
+        .max_batch_slots = 8,
         .preferred_chunk_tokens = 1024,
         .paged_kv_offload = true,
         .stop_tokens = &muse_stop_tokens,

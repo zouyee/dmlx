@@ -26,6 +26,7 @@ const runtime_config = @import("../runtime_config.zig");
 const mtl = shim.c_api;
 const outer = @This();
 
+const MUSE_MAX_SLOTS: usize = 8;
 const MUSE_MAX_PREFILL_TOKENS: i32 = 512;
 const MUSE_MAX_ANE_HALF_TOKENS: i32 = 1280;
 const MUSE_MAX_LOGITS_TOKENS: i32 = 16;
@@ -91,6 +92,7 @@ pub const c_api = struct {
     pub const OpaqueHandle = opaque {};
     pub const OpaqueSnapshot = opaque {};
     pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
+    pub const MuseBatchSlotDesc = vc.DenseBatchSlotDesc;
 
     pub const muse_glimmer_native_create = outer.muse_glimmer_native_create;
     pub const muse_glimmer_native_destroy = outer.muse_glimmer_native_destroy;
@@ -105,6 +107,7 @@ pub const c_api = struct {
     pub const muse_glimmer_native_snapshot_bytes = outer.muse_glimmer_native_snapshot_bytes;
     pub const muse_glimmer_native_verify_tree_chained = outer.muse_glimmer_native_verify_tree_chained;
     pub const muse_glimmer_native_verify_pair_trees_ex = outer.muse_glimmer_native_verify_pair_trees_ex;
+    pub const muse_glimmer_native_verify_batch_trees_ex = outer.muse_glimmer_native_verify_batch_trees_ex;
     pub const muse_glimmer_native_commit_tree_slot = outer.muse_glimmer_native_commit_tree_slot;
     pub const muse_glimmer_native_forward = outer.muse_glimmer_native_forward;
     pub const muse_glimmer_native_forward_embeds = outer.muse_glimmer_native_forward_embeds;
@@ -150,7 +153,7 @@ const MuseLayerBuf = struct {
     mlp_gate_proj: MuseLinearBuf = .{},
     mlp_up_proj: MuseLinearBuf = .{},
     mlp_down_proj: MuseLinearBuf = .{},
-    kv_slot: [2]kv_mod.KvLayer = .{ .{}, .{} },
+    kv_slot: [MUSE_MAX_SLOTS]kv_mod.KvLayer = @splat(.{}),
 
     fn deinit(self: *MuseLayerBuf) void {
         shim.release(&self.input_ln);
@@ -165,8 +168,7 @@ const MuseLayerBuf = struct {
         self.mlp_gate_proj.deinit();
         self.mlp_up_proj.deinit();
         self.mlp_down_proj.deinit();
-        self.kv_slot[0].deinit();
-        self.kv_slot[1].deinit();
+        for (&self.kv_slot) |*kv| kv.deinit();
     }
 };
 
@@ -231,7 +233,7 @@ const MuseEngineImpl = struct {
     vocab_size: i32 = 0,
     sliding_window: i32 = 0,
     kv_capacity: i32 = 0,
-    kv_capacity_slot: [2]i32 = .{ 0, 0 },
+    kv_capacity_slot: [MUSE_MAX_SLOTS]i32 = @splat(0),
     active_slot: i32 = 0,
     max_kv_capacity: i32 = 0,
     full_attn_kv_bits: i32 = 0,
@@ -552,21 +554,23 @@ inline fn encodeLinear(
 }
 
 fn ensureSlotAllocated(eng: *MuseEngineImpl, slot: i32) i32 {
-    if (slot < 0 or slot > 1) return -1;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return -1;
     if (slot == 0) return 0;
     if (eng.layers.len == 0) return -1;
-    if (eng.layers[0].kv_slot[1].k_data != null) return 0;
+    const su: usize = @intCast(slot);
+    if (eng.layers[0].kv_slot[su].k_data != null) return 0;
 
     const dev = eng.dev orelse return -1;
     var res_list = vc.ResidencyList{};
     defer res_list.deinit();
 
-    const init_full_cap: i32 = @min(eng.kv_capacity_slot[0], 4096);
+    const base_cap: i32 = if (eng.kv_capacity_slot[0] > 0) eng.kv_capacity_slot[0] else eng.max_kv_capacity;
+    const init_full_cap: i32 = @min(@max(base_cap, 1024), 4096);
     const full_fmt = kv_mod.KvFormat.fromBits(eng.full_attn_kv_bits, eng.head_dim);
     for (eng.layers, 0..) |*lb, li| {
         const kv_fmt: kv_mod.KvFormat = if (lb.is_sliding != 0) .bf16 else full_fmt;
         const kv_cap = if (lb.is_sliding != 0) lb.kv_slot[0].kv_cap else init_full_cap;
-        lb.kv_slot[1] = kv_mod.KvLayer.alloc(
+        lb.kv_slot[su] = kv_mod.KvLayer.alloc(
             dev,
             kv_fmt,
             eng.num_kv_heads,
@@ -576,10 +580,10 @@ fn ensureSlotAllocated(eng: *MuseEngineImpl, slot: i32) i32 {
             &res_list.items,
             std.heap.c_allocator,
         ) catch {
-            for (0..li) |j| eng.layers[j].kv_slot[1].deinit();
+            for (0..li) |j| eng.layers[j].kv_slot[su].deinit();
             return -2;
         };
-        lb.kv_slot[1].sliding_window = if (lb.is_sliding != 0) eng.sliding_window else 0;
+        lb.kv_slot[su].sliding_window = if (lb.is_sliding != 0) eng.sliding_window else 0;
     }
     if (eng.residency_set) |rset| {
         for (res_list.items.items) |buf_opt| {
@@ -587,7 +591,7 @@ fn ensureSlotAllocated(eng: *MuseEngineImpl, slot: i32) i32 {
         }
         mtl.dmlx_mtl_residency_commit(rset);
     }
-    eng.kv_capacity_slot[1] = init_full_cap;
+    eng.kv_capacity_slot[su] = init_full_cap;
     return 0;
 }
 
@@ -782,8 +786,8 @@ fn ensureMuseFlashScratch(eng: *MuseEngineImpl, need_rows: i32) i32 {
     return 0;
 }
 
-fn needsMuseFlashFallback(eng: *const MuseEngineImpl, slot: usize, n_tokens: i32, pair_n_b: i32, can_prefill_attn: bool, use_paged_kv: bool) bool {
-    if (pair_n_b > 0 or !can_prefill_attn) return true;
+fn needsMuseFlashFallback(eng: *const MuseEngineImpl, slot: usize, n_tokens: i32, is_batch: bool, can_prefill_attn: bool, use_paged_kv: bool) bool {
+    if (is_batch or !can_prefill_attn) return true;
     const H = eng.hidden_size;
     if ((H & 63) != 0) return true;
     for (eng.layers) |*lb| {
@@ -834,14 +838,24 @@ fn fillMuseRopeSlice(
     }
 }
 
+const MuseBatchItem = struct {
+    slot: i32,
+    row_off: i32,
+    n: i32,
+    pos: i32,
+    tree: MuseTreeMetaHost,
+    parents: ?[*]const i32 = null,
+    cap_out: i32 = 0,
+    out_acc_len: ?*i32 = null,
+    out_acc_path: ?[*]i32 = null,
+};
+
 fn fillMuseRopeTables(
     eng: *MuseEngineImpl,
     start_pos: i32,
     n_tokens: i32,
-    pair_n_b: i32,
-    pair_pos_b: i32,
     tree_a: ?*const MuseTreeMetaHost,
-    tree_b: ?*const MuseTreeMetaHost,
+    batch_items: ?[]const MuseBatchItem,
 ) void {
     if (eng.rope_theta_count == 0 or eng.b_rope_cs == null) return;
     const hd: usize = @intCast(eng.head_dim);
@@ -850,10 +864,10 @@ fn fillMuseRopeTables(
     for (0..eng.rope_theta_count) |ti| {
         const dst = base_ptr + ti * stride_elems;
         const cache = &eng.rope_caches[ti];
-        if (pair_n_b > 0) {
-            const n_a: usize = @intCast(n_tokens - pair_n_b);
-            fillMuseRopeSlice(dst, cache, 0, n_a, start_pos, tree_a);
-            fillMuseRopeSlice(dst, cache, n_a, @intCast(pair_n_b), pair_pos_b, tree_b);
+        if (batch_items) |items| {
+            for (items) |*it| {
+                fillMuseRopeSlice(dst, cache, @intCast(it.row_off), @intCast(it.n), it.pos, &it.tree);
+            }
         } else {
             fillMuseRopeSlice(dst, cache, 0, @intCast(n_tokens), start_pos, tree_a);
         }
@@ -1179,13 +1193,9 @@ const MuseGpuSampleSpec = struct {
 
 const MuseGpuCommitSpec = struct {
     parents_a: ?[*]const i32 = null,
-    parents_b: ?[*]const i32 = null,
     cap_a: i32 = 0,
-    cap_b: i32 = 0,
     out_acc_len_a: ?*i32 = null,
     out_acc_path_a: ?[*]i32 = null,
-    out_acc_len_b: ?*i32 = null,
-    out_acc_path_b: ?[*]i32 = null,
 };
 
 fn encodeMuseCompactSlot(
@@ -1258,48 +1268,54 @@ fn runForwardImpl(
     out_argmax_ids: ?[*]i32,
     out_hidden_f32: ?[*]f32,
     out_taps_f32: ?[*]f32,
-    pair_n_b: i32,
-    pair_pos_b: i32,
+    batch_items: ?[]const MuseBatchItem,
     tree_a: ?*const MuseTreeMetaHost,
-    tree_b: ?*const MuseTreeMetaHost,
     sample_spec: ?*const MuseGpuSampleSpec,
     commit_spec: ?*const MuseGpuCommitSpec,
 ) i32 {
     if ((token_ids == null and inputs_f32 == null) or n_tokens <= 0 or n_tokens > MUSE_MAX_PREFILL_TOKENS) {
         return -1;
     }
-    if (start_pos < 0 or (pair_n_b > 0 and pair_pos_b < 0)) {
-        return -1;
-    }
+    if (start_pos < 0) return -1;
     if (token_ids != null and eng.embed_tokens.w.buf == null) {
         return -4;
     }
     if (logits_last_only == 0 and n_tokens > MUSE_MAX_LOGITS_TOKENS) {
         return -1;
     }
+    const is_batch = (batch_items != null);
     var use_paged_kv = false;
     var paged_seal_start: u32 = 0;
     var paged_seal_count: u32 = 0;
     // Linear-chain speculative verify sets `tree_a.enabled = 0` for causal sliding SDPA,
-    // so use `tree_a != null` to guard PagedKvStore deferred commit and Mode B budgeting.
-    const is_spec_a = (tree_a != null);
-    if (pair_n_b > 0) {
-        const n_a = n_tokens - pair_n_b;
-        if (n_a <= 0) return -1;
-        use_paged_kv = maybeEngageMusePagedKv(eng, 0, start_pos, n_a);
-        if (use_paged_kv) {
-            const pkv = eng.paged_kv.?;
-            const dev = eng.dev orelse return -1;
-            if (start_pos == 0) {
-                drainPendingCommit(eng);
-                pkv.reset();
-            }
-            if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(n_a)) + 16)) return -2;
+    // so use `tree_a != null` (or batch verify) to guard PagedKvStore deferred commit.
+    const is_spec_a = is_batch or (tree_a != null);
+    if (batch_items) |items| {
+        if (items.len == 0 or items.len > MUSE_MAX_SLOTS or n_tokens > MUSE_MAX_LOGITS_TOKENS) return -1;
+        var seen_mask: u16 = 0;
+        for (items, 0..) |*it, bi| {
+            if (it.slot < 0 or it.slot >= @as(i32, MUSE_MAX_SLOTS) or it.n <= 0 or it.pos < 0) return -1;
+            if (bi > 0 and it.slot == 0) return -1;
+            const bit: u16 = @as(u16, 1) << @intCast(it.slot);
+            if ((seen_mask & bit) != 0) return -1;
+            seen_mask |= bit;
         }
-        const rc0 = ensureKvCapSlot(eng, 0, start_pos, n_a);
-        if (rc0 != 0) return rc0;
-        const rc1 = ensureKvCapSlot(eng, 1, pair_pos_b, pair_n_b);
-        if (rc1 != 0) return rc1;
+        if (items[0].slot == 0) {
+            use_paged_kv = maybeEngageMusePagedKv(eng, 0, items[0].pos, items[0].n);
+            if (use_paged_kv) {
+                const pkv = eng.paged_kv.?;
+                const dev = eng.dev orelse return -1;
+                if (items[0].pos == 0) {
+                    drainPendingCommit(eng);
+                    pkv.reset();
+                }
+                if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(items[0].n)) + 16)) return -2;
+            }
+        }
+        for (items) |*it| {
+            const rc = ensureKvCapSlot(eng, it.slot, it.pos, it.n);
+            if (rc != 0) return rc;
+        }
     } else {
         use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, start_pos, n_tokens);
         if (use_paged_kv) {
@@ -1329,8 +1345,8 @@ fn runForwardImpl(
     const V = eng.vocab_size;
 
     const plan = resolveDispatchPlan(eng, n_tokens);
-    const ref_slot: usize = if (pair_n_b > 0) 0 else @intCast(eng.active_slot);
-    if (n_tokens > eng.fd_cap and needsMuseFlashFallback(eng, ref_slot, n_tokens, pair_n_b, plan.can_prefill_attn, use_paged_kv)) {
+    const ref_slot: usize = if (batch_items) |items| @intCast(items[0].slot) else @intCast(eng.active_slot);
+    if (n_tokens > eng.fd_cap and needsMuseFlashFallback(eng, ref_slot, n_tokens, is_batch, plan.can_prefill_attn, use_paged_kv)) {
         const fd_rc = ensureMuseFlashScratch(eng, n_tokens);
         if (fd_rc != 0) return fd_rc;
     }
@@ -1364,7 +1380,7 @@ fn runForwardImpl(
     var ec = shim.EncoderCache{};
     const do_prof = blk: {
         if (!eng.prof_flag or n_tokens < 2 or n_tokens > 16) break :blk false;
-        if (pair_n_b > 0) {
+        if (is_batch) {
             eng.prof_pair_calls += 1;
             break :blk eng.prof_pair_calls == 5;
         }
@@ -1384,13 +1400,24 @@ fn runForwardImpl(
     var norm_tg: u32 = 256;
     while (norm_tg > @as(u32, @intCast(H)) and norm_tg > 32) norm_tg >>= 1;
 
-    fillMuseRopeTables(eng, start_pos, n_tokens, pair_n_b, pair_pos_b, tree_a, tree_b);
+    fillMuseRopeTables(eng, start_pos, n_tokens, tree_a, batch_items);
 
     // Populate `eng.b_verify_parents` BEFORE the layer loop so PagedKvStore tree SDPA
-    // reads the exact current step's ancestor parent links on every global layer.
-    if (is_spec_a) {
+    // and GPU-chained batch tree acceptance read the exact ancestor links.
+    if (batch_items) |items| {
         const vp = vc.bufPtr(i32, eng.b_verify_parents);
-        const n_a_u: usize = @intCast(if (pair_n_b > 0) n_tokens - pair_n_b else n_tokens);
+        for (items) |*it| {
+            const ro_u: usize = @intCast(it.row_off);
+            const nu: usize = @intCast(it.n);
+            if (it.parents) |ps| {
+                @memcpy(vp[ro_u .. ro_u + nu], ps[0..nu]);
+            } else {
+                for (0..nu) |r| vp[ro_u + r] = @as(i32, @intCast(r)) - 1;
+            }
+        }
+    } else if (is_spec_a) {
+        const vp = vc.bufPtr(i32, eng.b_verify_parents);
+        const n_a_u: usize = @intCast(n_tokens);
         if (commit_spec != null and commit_spec.?.parents_a != null) {
             @memcpy(vp[0..n_a_u], commit_spec.?.parents_a.?[0..n_a_u]);
         } else if (tree_a.?.enabled != 0) {
@@ -1444,7 +1471,7 @@ fn runForwardImpl(
         }
         const kv_ref = &lb.kv_slot[ref_slot];
         const is_q8_online = kv_ref.format == .q8_gs32 and lb.is_sliding == 0;
-        const use_prefill_attn_mma = pair_n_b == 0 and plan.can_prefill_attn and
+        const use_prefill_attn_mma = !is_batch and plan.can_prefill_attn and
             (use_paged_layer or kv_ref.format == .bf16 or is_q8_online) and
             lb.gate_proj.weight_kind == MUSE_WEIGHT_Q4 and
             (H & 63) == 0 and lb.gate_proj.group_size == 64;
@@ -1489,9 +1516,8 @@ fn runForwardImpl(
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_qkvg)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
-        if (pair_n_b > 0) {
-            const n_a = n_tokens - pair_n_b;
-            if (use_paged_layer) {
+        if (batch_items) |items| {
+            const dense_start: usize = if (use_paged_layer) blk_pg: {
                 const gi: usize = @intCast(lb.global_idx);
                 if (prefetch_global_idx == gi) {
                     eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
@@ -1499,17 +1525,18 @@ fn runForwardImpl(
                     };
                     prefetch_global_idx = null;
                 }
-                if (encodeMuseGlobalPagedAttn(&enc, &cb, queue, &ec, eng, lb, n_a, start_pos, 0, false, use_f16_prefill, false, tree_a) != 0) return -1;
+                if (encodeMuseGlobalPagedAttn(&enc, &cb, queue, &ec, eng, lb, items[0].n, items[0].pos, 0, false, use_f16_prefill, false, &items[0].tree) != 0) return -1;
                 next_global_idx = gi + 1;
-                encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, n_a, pair_n_b, pair_pos_b, false, tree_b);
+                break :blk_pg 1;
+            } else 0;
+            if (dense_start < items.len) {
+                for (items[dense_start..]) |*it| {
+                    encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, it.slot, it.row_off, it.row_off, it.n, it.pos, false, &it.tree);
+                }
                 mtl.dmlx_mtl_enc_barrier(enc.?);
-                if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
-            } else {
-                encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 0, 0, 0, n_a, start_pos, false, tree_a);
-                encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, n_a, pair_n_b, pair_pos_b, false, tree_b);
-                mtl.dmlx_mtl_enc_barrier(enc.?);
-                if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, use_f16_prefill, tree_a) != 0) return -1;
-                if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
+                for (items[dense_start..]) |*it| {
+                    if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, it.slot, it.row_off, it.n, it.pos, false, use_f16_prefill, &it.tree) != 0) return -1;
+                }
             }
         } else if (use_paged_layer) {
             const gi: usize = @intCast(lb.global_idx);
@@ -1626,27 +1653,32 @@ fn runForwardImpl(
     var local_rp: [16]c_api.DmlxRowSampleParams = .{c_api.DmlxRowSampleParams{}} ** 16;
     if (want_gpu_sample) {
         const ss = sample_spec.?;
-        const n_a: usize = @intCast(if (pair_n_b > 0) lm_rows - pair_n_b else lm_rows);
-        const nb_u: usize = @intCast(@max(pair_n_b, 0));
         const kpos = vc.bufPtr(u64, eng.b_sample_key_pos);
-        for (0..n_a) |r| {
-            const d: u32 = if (tree_a != null and tree_a.?.enabled != 0) tree_a.?.depth[r] else @intCast(r);
-            kpos[r] = @intCast(start_pos + @as(i32, @intCast(d)));
-        }
-        for (0..nb_u) |r| {
-            const d: u32 = if (tree_b != null and tree_b.?.enabled != 0) tree_b.?.depth[r] else @intCast(r);
-            kpos[n_a + r] = @intCast(pair_pos_b + @as(i32, @intCast(d)));
+        if (batch_items) |items| {
+            for (items) |*it| {
+                const ro_u: usize = @intCast(it.row_off);
+                for (0..@as(usize, @intCast(it.n))) |r| {
+                    const d: u32 = if (it.tree.enabled != 0) it.tree.depth[r] else @intCast(r);
+                    kpos[ro_u + r] = @intCast(it.pos + @as(i32, @intCast(d)));
+                }
+            }
+        } else {
+            const n_a: usize = @intCast(lm_rows);
+            for (0..n_a) |r| {
+                const d: u32 = if (tree_a != null and tree_a.?.enabled != 0) tree_a.?.depth[r] else @intCast(r);
+                kpos[r] = @intCast(start_pos + @as(i32, @intCast(d)));
+            }
         }
         const lmu: usize = @intCast(lm_rows);
         if (ss.row_params) |rp| {
             @memcpy(local_rp[0..lmu], rp[0..lmu]);
-            const allow_rej = ss.reject_rows != null and pair_n_b == 0;
+            const allow_rej = ss.reject_rows != null and !is_batch;
             for (0..lmu) |r| {
                 local_rp[r].key_pos = kpos[r];
                 if (!allow_rej) local_rp[r].reject_active = 0;
             }
         } else {
-            lmhead_mod.buildRowSampleParams(local_rp[0..lmu], ss.temp, ss.top_p, ss.top_k, ss.seed_a, ss.seed_b, if (pair_n_b > 0) @intCast(ss.split_row) else 0, kpos, ss.reject_rows != null and pair_n_b == 0);
+            lmhead_mod.buildRowSampleParams(local_rp[0..lmu], ss.temp, ss.top_p, ss.top_k, ss.seed_a, ss.seed_b, if (is_batch) @intCast(ss.split_row) else 0, kpos, ss.reject_rows != null and !is_batch);
         }
     }
 
@@ -1667,42 +1699,50 @@ fn runForwardImpl(
 
         if (want_gpu_sample) {
             const lmu: usize = @intCast(lm_rows);
-            const rej = if (pair_n_b == 0) sample_spec.?.reject_rows else null;
+            const rej = if (!is_batch) sample_spec.?.reject_rows else null;
             eng.fallback_sampler.encodeSample(enc.?, &ec, logits_buf, eng.b_argmax_out, local_rp[0..lmu], rej, @intCast(V), true);
         } else if (out_argmax_ids != null) {
             eng.fallback_sampler.encodeArgmax(enc.?, &ec, logits_buf, eng.b_argmax_out, @intCast(lm_rows), @intCast(V), true);
         }
     }
 
-    const n_a_rows: i32 = if (pair_n_b > 0) n_tokens - pair_n_b else n_tokens;
-    const fuse_gpu_commit = commit_spec != null and token_ids != null and out_argmax_ids != null and
+    const base_commit_ok = token_ids != null and out_argmax_ids != null and
         out_logits_f32 == null and logits_last_only == 0 and n_tokens <= MUSE_MAX_LOGITS_TOKENS and
-        eng.full_attn_kv_bits != 4 and commit_spec.?.parents_a != null and commit_spec.?.cap_a > 0 and
-        (pair_n_b == 0 or (commit_spec.?.parents_b != null and commit_spec.?.cap_b > 0));
+        eng.full_attn_kv_bits != 4;
+    const fuse_gpu_commit = blk_fc: {
+        if (!base_commit_ok) break :blk_fc false;
+        if (batch_items) |items| {
+            for (items) |*it| {
+                if (it.parents == null or it.cap_out <= 0) break :blk_fc false;
+            }
+            break :blk_fc true;
+        }
+        break :blk_fc commit_spec != null and commit_spec.?.parents_a != null and commit_spec.?.cap_a > 0;
+    };
     if (fuse_gpu_commit) {
-        const cs = commit_spec.?;
-        const vp = vc.bufPtr(i32, eng.b_verify_parents);
-        const nau: usize = @intCast(n_a_rows);
-        if (!is_spec_a) {
-            @memcpy(vp[0..nau], cs.parents_a.?[0..nau]);
+        var aslots: [MUSE_MAX_SLOTS]vc.DmlxTreeAcceptSlot = undefined;
+        var n_acc_slots: u32 = 1;
+        if (batch_items) |items| {
+            n_acc_slots = @intCast(items.len);
+            for (items, 0..) |*it, bi| {
+                aslots[bi] = .{ .row_off = @intCast(it.row_off), .L = @intCast(it.n), .cap_out = @intCast(it.cap_out), ._pad = 0 };
+            }
+        } else {
+            const cs = commit_spec.?;
+            const nau: usize = @intCast(n_tokens);
+            if (!is_spec_a) @memcpy(vc.bufPtr(i32, eng.b_verify_parents)[0..nau], cs.parents_a.?[0..nau]);
+            aslots[0] = .{ .row_off = 0, .L = @intCast(n_tokens), .cap_out = @intCast(cs.cap_a), ._pad = 0 };
         }
-        if (pair_n_b > 0) {
-            const nbu: usize = @intCast(pair_n_b);
-            @memcpy(vp[nau .. nau + nbu], cs.parents_b.?[0..nbu]);
-        }
-        const aslots = [2]vc.DmlxTreeAcceptSlot{
-            .{ .row_off = 0, .L = @intCast(n_a_rows), .cap_out = @intCast(cs.cap_a), ._pad = 0 },
-            .{ .row_off = @intCast(n_a_rows), .L = @intCast(@max(pair_n_b, 0)), .cap_out = @intCast(@max(cs.cap_b, 0)), ._pad = 0 },
-        };
-        const n_acc_slots: u32 = if (pair_n_b > 0) 2 else 1;
         const ce_c = vc.CmdEncoder.init(enc.?, &ec);
         ce_c.barrier();
         ce_c.runTgB(eng.pso_tree_accept_batch, .{ eng.b_argmax_out, eng.b_token_ids, eng.b_verify_parents, eng.b_acc_path, eng.b_acc_meta, vc.rb(&aslots, @as(usize, n_acc_slots) * @sizeOf(vc.DmlxTreeAcceptSlot)) }, .{ n_acc_slots, 1, 1 }, .{ 1, 1, 1 });
 
-        const slot_a: i32 = if (pair_n_b > 0) 0 else eng.active_slot;
-        encodeMuseCompactSlot(enc.?, eng, slot_a, start_pos, 0, 0, 0);
-        if (pair_n_b > 0) {
-            encodeMuseCompactSlot(enc.?, eng, 1, pair_pos_b, 0, 16 * @sizeOf(i32), 2 * @sizeOf(u32));
+        if (batch_items) |items| {
+            for (items, 0..) |*it, bi| {
+                encodeMuseCompactSlot(enc.?, eng, it.slot, it.pos, 0, bi * 16 * @sizeOf(i32), bi * 2 * @sizeOf(u32));
+            }
+        } else {
+            encodeMuseCompactSlot(enc.?, eng, eng.active_slot, start_pos, 0, 0, 0);
         }
     }
 
@@ -1722,29 +1762,42 @@ fn runForwardImpl(
     if (do_prof) {
         p_lm += mtl.dmlx_mtl_cmdbuf_gpu_duration_ms(cb.?);
         const p_attn = p_attn_s + p_attn_g;
-        const mode: []const u8 = if (pair_n_b > 0) "pair" else "single";
+        const mode: []const u8 = if (is_batch) "batch" else "single";
         std.debug.print(
             "[muse_verify PROF] mode={s} L={d} T={d} qkvg={d:.2} attn={d:.2} (slide={d:.2} glob={d:.2}) o={d:.2} n1={d:.2} sw={d:.2} dn={d:.2} n2={d:.2} lm={d:.2} sum={d:.2} ms\n",
             .{ mode, n_tokens, start_pos, p_qkvg, p_attn, p_attn_s, p_attn_g, p_o, p_n1, p_sw, p_dn, p_n2, p_lm, p_qkvg + p_attn + p_o + p_n1 + p_sw + p_dn + p_n2 + p_lm },
         );
     }
 
-    if (commit_spec) |cs| {
-        if (cs.out_acc_len_a) |p| p.* = 0;
-        if (cs.out_acc_len_b) |p| p.* = 0;
+    if (batch_items) |items| {
+        for (items) |*it| {
+            if (it.out_acc_len) |p| p.* = 0;
+        }
         if (fuse_gpu_commit) {
             const meta = vc.bufConstPtr(u32, eng.b_acc_meta);
             const paths = vc.bufConstPtr(i32, eng.b_acc_path);
-            const al_a: i32 = if (meta[0] >= 1 and meta[0] <= @as(u32, @intCast(n_a_rows))) @intCast(meta[0]) else 1;
+            for (items, 0..) |*it, bi| {
+                const raw_al = meta[bi * 2];
+                const al: i32 = if (raw_al >= 1 and raw_al <= @as(u32, @intCast(it.n))) @intCast(raw_al) else 1;
+                const alu: usize = @intCast(al);
+                const p_off: usize = bi * 16;
+                if (it.out_acc_len) |p| p.* = al;
+                if (it.out_acc_path) |dst| @memcpy(dst[0..alu], paths[p_off .. p_off + alu]);
+                if (bi == 0 and use_paged_kv) {
+                    if (commitMusePagedTree(eng, it.pos, paths[0..alu]) != 0) return -1;
+                }
+            }
+        }
+    } else if (commit_spec) |cs| {
+        if (cs.out_acc_len_a) |p| p.* = 0;
+        if (fuse_gpu_commit) {
+            const meta = vc.bufConstPtr(u32, eng.b_acc_meta);
+            const paths = vc.bufConstPtr(i32, eng.b_acc_path);
+            const al_a: i32 = if (meta[0] >= 1 and meta[0] <= @as(u32, @intCast(n_tokens))) @intCast(meta[0]) else 1;
             if (cs.out_acc_len_a) |p| p.* = al_a;
             if (cs.out_acc_path_a) |dst| @memcpy(dst[0..@intCast(al_a)], paths[0..@intCast(al_a)]);
             if (use_paged_kv and is_spec_a) {
                 if (commitMusePagedTree(eng, start_pos, paths[0..@intCast(al_a)]) != 0) return -1;
-            }
-            if (pair_n_b > 0) {
-                const al_b: i32 = if (meta[2] >= 1 and meta[2] <= @as(u32, @intCast(pair_n_b))) @intCast(meta[2]) else 1;
-                if (cs.out_acc_len_b) |p| p.* = al_b;
-                if (cs.out_acc_path_b) |dst| @memcpy(dst[0..@intCast(al_b)], paths[16 .. 16 + @as(usize, @intCast(al_b))]);
             }
         }
     }
@@ -1958,7 +2011,8 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     eng.vocab_size = desc.vocab_size;
     eng.sliding_window = desc.sliding_window;
     eng.kv_capacity = desc.kv_capacity;
-    eng.kv_capacity_slot = .{ desc.kv_capacity, 0 };
+    eng.kv_capacity_slot = @splat(0);
+    eng.kv_capacity_slot[0] = desc.kv_capacity;
     eng.active_slot = 0;
     eng.model_weight_bytes = @intCast(desc.model_weight_bytes);
     const req_max: i32 = if (desc.max_kv_capacity > 0) desc.max_kv_capacity else 1048576;
@@ -2127,8 +2181,8 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         return null;
     };
     eng.b_verify_parents = vc.allocShared(dev_nn, TL * @sizeOf(i32), &res_list);
-    eng.b_acc_path = vc.allocShared(dev_nn, 32 * @sizeOf(i32), &res_list);
-    eng.b_acc_meta = vc.allocShared(dev_nn, 4 * @sizeOf(u32), &res_list);
+    eng.b_acc_path = vc.allocShared(dev_nn, MUSE_MAX_SLOTS * 16 * @sizeOf(i32), &res_list);
+    eng.b_acc_meta = vc.allocShared(dev_nn, MUSE_MAX_SLOTS * 2 * @sizeOf(u32), &res_list);
     if (eng.tap_count > 0) {
         eng.b_taps = vc.allocShared(dev_nn, T * @as(usize, @intCast(eng.tap_count)) * H * @sizeOf(f32), &res_list);
     }
@@ -2162,7 +2216,7 @@ pub export fn muse_glimmer_native_set_max_kv_capacity(eng_opt: ?*c_api.OpaqueHan
 
 pub export fn muse_glimmer_native_select_slot(eng_opt: ?*c_api.OpaqueHandle, slot: i32) callconv(.c) i32 {
     const eng = fromHandle(eng_opt) orelse return -1;
-    if (slot < 0 or slot > 1) return -1;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return -1;
     const rc = ensureSlotAllocated(eng, slot);
     if (rc != 0) return rc;
     eng.active_slot = slot;
@@ -2203,7 +2257,7 @@ pub export fn muse_glimmer_native_forward_embeds(
     out_taps_f32: ?[*]f32,
 ) callconv(.c) i32 {
     const eng = fromHandle(eng_opt) orelse return -1;
-    return runForwardImpl(eng, null, inputs_f32, n_tokens, start_pos, logits_last_only, out_logits_f32, out_argmax_ids, null, out_taps_f32, 0, 0, null, null, null, null);
+    return runForwardImpl(eng, null, inputs_f32, n_tokens, start_pos, logits_last_only, out_logits_f32, out_argmax_ids, null, out_taps_f32, null, null, null, null);
 }
 
 pub export fn muse_glimmer_native_forward_ids_ex(
@@ -2218,7 +2272,7 @@ pub export fn muse_glimmer_native_forward_ids_ex(
     out_taps_f32: ?[*]f32,
 ) callconv(.c) i32 {
     const eng = fromHandle(eng_opt) orelse return -1;
-    return runForwardImpl(eng, token_ids, null, n_tokens, start_pos, logits_last_only, out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, 0, 0, null, null, null, null);
+    return runForwardImpl(eng, token_ids, null, n_tokens, start_pos, logits_last_only, out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, null, null, null, null);
 }
 
 pub export fn muse_glimmer_native_verify_tree_chained(
@@ -2252,13 +2306,9 @@ pub export fn muse_glimmer_native_verify_tree_chained(
     };
     const cs = MuseGpuCommitSpec{
         .parents_a = parents,
-        .parents_b = null,
         .cap_a = gpu_commit_cap_out,
-        .cap_b = 0,
         .out_acc_len_a = out_acc_len,
         .out_acc_path_a = out_acc_path,
-        .out_acc_len_b = null,
-        .out_acc_path_b = null,
     };
     return runForwardImpl(
         eng,
@@ -2271,13 +2321,80 @@ pub export fn muse_glimmer_native_verify_tree_chained(
         out_tokens,
         null,
         null,
-        0,
-        0,
-        &tm,
         null,
+        &tm,
         if (sample_temp > 0.0) &ss else null,
         if (gpu_commit_cap_out > 0 and parents != null) &cs else null,
     );
+}
+
+pub export fn muse_glimmer_native_verify_batch_trees_ex(
+    eng_opt: ?*c_api.OpaqueHandle,
+    slots_opt: ?[*]const c_api.MuseBatchSlotDesc,
+    n_slots: i32,
+    row_sample_params: ?[*]const c_api.DmlxRowSampleParams,
+) callconv(.c) i32 {
+    const eng = fromHandle(eng_opt) orelse return -1;
+    const slots = slots_opt orelse return -1;
+    if (n_slots <= 0 or n_slots > @as(i32, MUSE_MAX_SLOTS)) return -1;
+    const b_u: usize = @intCast(n_slots);
+
+    var ids: [MUSE_MAX_LOGITS_TOKENS]u32 = undefined;
+    var out_all: [MUSE_MAX_LOGITS_TOKENS]i32 = undefined;
+    var items: [MUSE_MAX_SLOTS]MuseBatchItem = undefined;
+    var total_n: i32 = 0;
+    for (0..b_u) |bi| {
+        const s = slots[bi];
+        if (s.n <= 0 or total_n + s.n > MUSE_MAX_LOGITS_TOKENS) return -1;
+        const ro_u: usize = @intCast(total_n);
+        const nu: usize = @intCast(s.n);
+        @memcpy(ids[ro_u .. ro_u + nu], s.ids[0..nu]);
+        items[bi] = .{
+            .slot = s.slot,
+            .row_off = total_n,
+            .n = s.n,
+            .pos = s.pos,
+            .tree = buildTreeMeta(s.parents, s.n),
+            .parents = s.parents,
+            .cap_out = s.cap_out,
+            .out_acc_len = s.out_acc_len,
+            .out_acc_path = s.out_acc_path,
+        };
+        total_n += s.n;
+    }
+    const ss = MuseGpuSampleSpec{
+        .temp = 0.0,
+        .top_k = 32,
+        .top_p = 1.0,
+        .seed_a = 0,
+        .seed_b = 0,
+        .split_row = @intCast(items[0].n),
+        .reject_rows = null,
+        .row_params = row_sample_params,
+    };
+    const rc = runForwardImpl(
+        eng,
+        &ids,
+        null,
+        total_n,
+        items[0].pos,
+        0,
+        null,
+        &out_all,
+        null,
+        null,
+        items[0..b_u],
+        null,
+        if (row_sample_params != null) &ss else null,
+        null,
+    );
+    if (rc != 0) return rc;
+    for (0..b_u) |bi| {
+        const ro_u: usize = @intCast(items[bi].row_off);
+        const nu: usize = @intCast(items[bi].n);
+        @memcpy(slots[bi].out_argmax[0..nu], out_all[ro_u .. ro_u + nu]);
+    }
+    return 0;
 }
 
 pub export fn muse_glimmer_native_verify_pair_trees_ex(
@@ -2300,62 +2417,15 @@ pub export fn muse_glimmer_native_verify_pair_trees_ex(
     out_acc_len_b: ?*i32,
     out_acc_path_b: ?[*]i32,
 ) callconv(.c) i32 {
-    const eng = fromHandle(eng_opt) orelse return -1;
     const ids_a = ids_a_opt orelse return -1;
     const ids_b = ids_b_opt orelse return -1;
     const out_a = out_a_opt orelse return -1;
     const out_b = out_b_opt orelse return -1;
-    if (n_a <= 0 or n_b <= 0 or (n_a + n_b) > MUSE_MAX_LOGITS_TOKENS) return -1;
-    var ids: [MUSE_MAX_LOGITS_TOKENS]u32 = undefined;
-    var out_all: [MUSE_MAX_LOGITS_TOKENS]i32 = undefined;
-    const nau: usize = @intCast(n_a);
-    const nbu: usize = @intCast(n_b);
-    @memcpy(ids[0..nau], ids_a[0..nau]);
-    @memcpy(ids[nau .. nau + nbu], ids_b[0..nbu]);
-    const tm_a = buildTreeMeta(parents_a, n_a);
-    const tm_b = buildTreeMeta(parents_b, n_b);
-    const ss = MuseGpuSampleSpec{
-        .temp = 0.0,
-        .top_k = 32,
-        .top_p = 1.0,
-        .seed_a = 0,
-        .seed_b = 0,
-        .split_row = @intCast(n_a),
-        .reject_rows = null,
-        .row_params = row_sample_params,
+    const pair = [2]c_api.MuseBatchSlotDesc{
+        .{ .slot = 0, .ids = ids_a, .parents = parents_a, .n = n_a, .pos = pos_a, .out_argmax = out_a, .cap_out = cap_a, .out_acc_len = out_acc_len_a, .out_acc_path = out_acc_path_a },
+        .{ .slot = 1, .ids = ids_b, .parents = parents_b, .n = n_b, .pos = pos_b, .out_argmax = out_b, .cap_out = cap_b, .out_acc_len = out_acc_len_b, .out_acc_path = out_acc_path_b },
     };
-    const cs = MuseGpuCommitSpec{
-        .parents_a = parents_a,
-        .parents_b = parents_b,
-        .cap_a = cap_a,
-        .cap_b = cap_b,
-        .out_acc_len_a = out_acc_len_a,
-        .out_acc_path_a = out_acc_path_a,
-        .out_acc_len_b = out_acc_len_b,
-        .out_acc_path_b = out_acc_path_b,
-    };
-    const rc = runForwardImpl(
-        eng,
-        &ids,
-        null,
-        n_a + n_b,
-        pos_a,
-        0,
-        null,
-        &out_all,
-        null,
-        null,
-        n_b,
-        pos_b,
-        &tm_a,
-        &tm_b,
-        if (row_sample_params != null) &ss else null,
-        if (cap_a > 0 and cap_b > 0 and parents_a != null and parents_b != null) &cs else null,
-    );
-    if (rc != 0) return rc;
-    @memcpy(out_a[0..nau], out_all[0..nau]);
-    @memcpy(out_b[0..nbu], out_all[nau .. nau + nbu]);
-    return 0;
+    return muse_glimmer_native_verify_batch_trees_ex(eng_opt, &pair, 2, row_sample_params);
 }
 
 pub export fn muse_glimmer_native_commit_tree_slot(
@@ -2367,7 +2437,7 @@ pub export fn muse_glimmer_native_commit_tree_slot(
 ) callconv(.c) i32 {
     const eng = fromHandle(eng_opt) orelse return -1;
     const accepted_path = accepted_path_opt orelse return -1;
-    if (slot < 0 or slot > 1 or acc_len <= 0 or acc_len > 16) return -1;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS) or acc_len <= 0 or acc_len > 16) return -1;
     const alu: usize = @intCast(acc_len);
     const paged_active = (slot == 0 and eng.paged_kv_engaged);
     var needs_compact = false;
@@ -2452,7 +2522,7 @@ pub export fn muse_glimmer_native_prefill_ane(
     const kv_rc = ensureKvCap(eng, start_pos, n_tokens);
     if (kv_rc != 0) return kv_rc;
     const ane_plan = resolveDispatchPlan(eng, peak_half);
-    if (peak_half > eng.fd_cap and needsMuseFlashFallback(eng, @intCast(eng.active_slot), peak_half, 0, ane_plan.can_prefill_attn, use_paged_kv)) {
+    if (peak_half > eng.fd_cap and needsMuseFlashFallback(eng, @intCast(eng.active_slot), peak_half, false, ane_plan.can_prefill_attn, use_paged_kv)) {
         const fd_rc = ensureMuseFlashScratch(eng, peak_half);
         if (fd_rc != 0) return fd_rc;
     }
@@ -2498,7 +2568,7 @@ pub export fn muse_glimmer_native_prefill_ane(
 
     const nt_u: usize = @intCast(n_tokens);
     @memcpy(vc.bufPtr(u32, eng.b_token_ids)[0..nt_u], token_ids[0..nt_u]);
-    fillMuseRopeTables(eng, start_pos, n_tokens, 0, 0, null, null);
+    fillMuseRopeTables(eng, start_pos, n_tokens, null, null);
 
     const ane_y = [2]?*anyopaque{
         ane_split_mod.ane_split_output_buf(ane, 0),
@@ -2683,7 +2753,7 @@ pub export fn muse_glimmer_native_snapshot_kv(
     valid_len: i32,
 ) callconv(.c) ?*c_api.OpaqueSnapshot {
     const eng = fromHandle(eng_opt) orelse return null;
-    if (eng.layers.len == 0 or slot < 0 or slot > 1 or valid_len <= 0) return null;
+    if (eng.layers.len == 0 or slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS) or valid_len <= 0) return null;
     if (slot == 0 and eng.paged_kv_engaged) return null;
     drainPendingCommit(eng);
     const su: usize = @intCast(slot);
@@ -2705,7 +2775,7 @@ pub export fn muse_glimmer_native_restore_kv(
 ) callconv(.c) i32 {
     const eng = fromHandle(eng_opt) orelse return -1;
     const raw = snap_opt orelse return -1;
-    if (slot < 0 or slot > 1) return -1;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return -1;
     drainPendingCommit(eng);
     if (slot == 0 and eng.paged_kv_engaged) {
         if (eng.paged_kv) |pkv| pkv.reset();
@@ -2738,20 +2808,30 @@ pub fn muse_glimmer_native_reclaim_idle(eng_opt: ?*c_api.OpaqueHandle) usize {
     const eng = fromHandle(eng_opt) orelse return 0;
     drainQueue(eng);
     var freed: usize = 0;
-    if (eng.layers.len > 0 and eng.layers[0].kv_slot[1].k_data != null) {
-        for (eng.layers) |*lb| {
-            freed += lb.kv_slot[1].allocatedBytes();
-            kv_mod.removeLayerResidency(eng.residency_set, &lb.kv_slot[1]);
+    if (eng.layers.len > 0) {
+        var any_removed = false;
+        for (1..MUSE_MAX_SLOTS) |s| {
+            if (eng.layers[0].kv_slot[s].k_data == null) continue;
+            for (eng.layers) |*lb| {
+                freed += lb.kv_slot[s].allocatedBytes();
+                kv_mod.removeLayerResidency(eng.residency_set, &lb.kv_slot[s]);
+            }
+            any_removed = true;
         }
-        if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-        for (eng.layers) |*lb| {
-            lb.kv_slot[1].deinit();
-            lb.kv_slot[1] = .{};
-        }
-        eng.kv_capacity_slot[1] = 0;
-        if (eng.active_slot != 0) {
-            eng.active_slot = 0;
-            eng.kv_capacity = eng.kv_capacity_slot[0];
+        if (any_removed) {
+            if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+            for (1..MUSE_MAX_SLOTS) |s| {
+                if (eng.layers[0].kv_slot[s].k_data == null) continue;
+                for (eng.layers) |*lb| {
+                    lb.kv_slot[s].deinit();
+                    lb.kv_slot[s] = .{};
+                }
+                eng.kv_capacity_slot[s] = 0;
+            }
+            if (eng.active_slot != 0) {
+                eng.active_slot = 0;
+                eng.kv_capacity = eng.kv_capacity_slot[0];
+            }
         }
     }
     if (eng.paged_kv) |pkv| {

@@ -85,6 +85,18 @@ pub const DmlxTreeAcceptSlot = extern struct {
     _pad: u32 = 0,
 };
 
+pub const DenseBatchSlotDesc = extern struct {
+    slot: i32,
+    ids: [*]const u32,
+    parents: ?[*]const i32,
+    n: i32,
+    pos: i32,
+    out_argmax: [*]i32,
+    cap_out: i32 = 0,
+    out_acc_len: ?*i32 = null,
+    out_acc_path: ?[*]i32 = null,
+};
+
 pub const CachedBufSlice = struct {
     ptr: ?*const anyopaque = null,
     nbytes: usize = 0,

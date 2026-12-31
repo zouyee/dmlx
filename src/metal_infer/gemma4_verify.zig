@@ -25,8 +25,9 @@ const runtime_config = @import("../runtime_config.zig");
 const mtl = shim.c_api;
 
 pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
+pub const Gemma4BatchSlotDesc = vc.DenseBatchSlotDesc;
 
-const G4_MAX_SLOTS: usize = 2;
+const G4_MAX_SLOTS: usize = 8;
 const G4_MAX_BATCH: usize = 2560;
 const G4_MAX_HALF: usize = 1280;
 const G4_MAX_LOGIT_ROWS: usize = 16;
@@ -255,9 +256,9 @@ const Gemma4EngineImpl = struct {
     lm_head: G4LinearBuf = .{},
     layers: []G4LayerBuf = &.{},
 
-    kv_slots: [G4_MAX_SLOTS]?[]kv_cache.KvLayer = .{ null, null },
-    slot_kv_cap: [G4_MAX_SLOTS]i32 = .{ 0, 0 },
-    slot_valid_len: [G4_MAX_SLOTS]i32 = .{ 0, 0 },
+    kv_slots: [G4_MAX_SLOTS]?[]kv_cache.KvLayer = @splat(null),
+    slot_kv_cap: [G4_MAX_SLOTS]i32 = @splat(0),
+    slot_valid_len: [G4_MAX_SLOTS]i32 = @splat(0),
     paged_kv: ?*paged_kv_mod.PagedKvStore = null,
     paged_psos: paged_kv_mod.PagedKvPipelines = .{},
     paged_scratch: paged_kv_mod.PagedKvStore.PagedKvScratch = .{},
@@ -1391,9 +1392,17 @@ fn commitGemma4PagedTree(e: *Gemma4EngineImpl, start_pos: i32, accepted_path: []
     return 0;
 }
 
+const G4BatchItem = struct {
+    slot: usize,
+    row_off: i32,
+    n: i32,
+    pos: i32,
+    is_tree: bool,
+};
+
 const G4LayerAttnMode = union(enum) {
     single: struct { slot: usize, start_pos: i32, is_tree: bool, is_spec: bool, has_bidir: bool, use_paged: bool },
-    pair: struct { n_a: i32, pos_a: i32, is_tree_a: bool, n_b: i32, pos_b: i32, is_tree_b: bool, use_paged_a: bool },
+    batch: struct { items: []const G4BatchItem, use_paged_0: bool },
 };
 
 const G4DecodeProf = struct {
@@ -1443,7 +1452,7 @@ fn encodeTransformerLayers(
     const tcu: usize = @intCast(@max(e.tap_count, 0));
     const use_paged_any = switch (attn_mode) {
         .single => |s| s.use_paged,
-        .pair => |p| p.use_paged_a,
+        .batch => |b| b.use_paged_0,
     };
     var prefetch_global_idx: ?usize = null;
     var next_global_idx: usize = 0;
@@ -1481,7 +1490,7 @@ fn encodeTransformerLayers(
                     (hd == 128 or hd == 256 or hd == 512) and
                     (s.has_bidir or n_tokens > 16);
             },
-            .pair => false,
+            .batch => false,
         };
         const wq_f32: i32 = if (will_prefill_attn) 0 else 1;
         const wq_bf16: i32 = if (will_prefill_attn) 1 else 0;
@@ -1505,44 +1514,60 @@ fn encodeTransformerLayers(
                     }
                 }
             },
-            .pair => |p| {
-                if (use_paged_layer) {
+            .batch => |b| {
+                const dense_start: usize = if (use_paged_layer) blk_pg: {
                     e.paged_kv.?.finishAsyncPrefetch() catch |err| {
-                        std.log.warn("[gemma4_verify] pair finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
+                        std.log.warn("[gemma4_verify] batch finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
                     };
-                    if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, p.n_a, p.pos_a, 0, proj_f32, true, false, 1) != 0) return -1;
+                    if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, b.items[0].n, b.items[0].pos, 0, proj_f32, true, false, 1) != 0) return -1;
                     next_global_idx += 1;
-                    const kv_b = &e.kv_slots[1].?[li];
-                    const fused_b = encodeQkNormRopeKv(e, prof.enc.*.?, lb, kv_b, @intCast(p.n_a), @as(usize, @intCast(p.n_a)) * @sizeOf(i32), p.pos_b, proj_f32, 1, 0, p.n_b, 1);
-                    ec.reset();
-                    if (!fused_b) {
-                        if (encodeLayerAttn(e, prof.enc.*.?, ec, li, 1, p.n_b, p.pos_b, p.n_a, p.is_tree_b, false, 0) != 0) return -1;
-                    } else {
-                        if (encodeLayerAttnBody(e, prof.enc.*.?, ec, li, 1, p.n_b, p.pos_b, p.n_a, p.is_tree_b, false, 0) != 0) return -1;
+                    break :blk_pg 1;
+                } else 0;
+                const dense_items = b.items[dense_start..];
+                if (dense_items.len > 0) {
+                    var fused: [G4_MAX_SLOTS]bool = @splat(false);
+                    var any_unfused = false;
+                    for (dense_items, 0..) |*it, di| {
+                        const kv = &e.kv_slots[it.slot].?[li];
+                        const pos_off: usize = @as(usize, @intCast(it.row_off)) * @sizeOf(i32);
+                        const is_last_d: u8 = if (di + 1 == dense_items.len) 1 else 0;
+                        fused[di] = encodeQkNormRopeKv(e, prof.enc.*.?, lb, kv, @intCast(it.row_off), pos_off, it.pos, proj_f32, 1, 0, it.n, is_last_d);
+                        if (!fused[di]) any_unfused = true;
                     }
-                } else {
-                    const kv_a = &e.kv_slots[0].?[li];
-                    const kv_b = &e.kv_slots[1].?[li];
-                    const fused_a = encodeQkNormRopeKv(e, prof.enc.*.?, lb, kv_a, 0, 0, p.pos_a, proj_f32, 1, 0, p.n_a, 0);
-                    const fused_b = encodeQkNormRopeKv(e, prof.enc.*.?, lb, kv_b, @intCast(p.n_a), @as(usize, @intCast(p.n_a)) * @sizeOf(i32), p.pos_b, proj_f32, 1, 0, p.n_b, 1);
                     ec.reset();
-                    if (!fused_a or !fused_b) {
-                        if (!fused_a) encodeLayerKvWrite(e, prof.enc.*.?, ec, li, 0, p.n_a, p.pos_a, 0);
-                        if (!fused_b) encodeLayerKvWrite(e, prof.enc.*.?, ec, li, 1, p.n_b, p.pos_b, p.n_a);
+                    if (any_unfused) {
+                        for (dense_items, 0..) |*it, di| {
+                            if (!fused[di]) encodeLayerKvWrite(e, prof.enc.*.?, ec, li, it.slot, it.n, it.pos, it.row_off);
+                        }
                         mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
                     }
-                    if (canUseSharedDecode(e, li, 0, p.n_a) and canUseSharedDecode(e, li, 1, p.n_b)) {
-                        const sp_a = encodeSharedDecodeSplit(e, prof.enc.*.?, li, 0, p.n_a, p.pos_a, 0, p.is_tree_a, attn_use_f16);
-                        const sp_b = encodeSharedDecodeSplit(e, prof.enc.*.?, li, 1, p.n_b, p.pos_b, p.n_a, p.is_tree_b, attn_use_f16);
+                    var all_shared = true;
+                    for (dense_items) |*it| {
+                        if (!canUseSharedDecode(e, li, it.slot, it.n)) {
+                            all_shared = false;
+                            break;
+                        }
+                    }
+                    if (all_shared) {
+                        var sp_arr: [G4_MAX_SLOTS]SharedSplitInfo = undefined;
+                        var any_split = false;
+                        for (dense_items, 0..) |*it, di| {
+                            sp_arr[di] = encodeSharedDecodeSplit(e, prof.enc.*.?, li, it.slot, it.n, it.pos, it.row_off, it.is_tree, attn_use_f16);
+                            if (sp_arr[di].n_splits > 1) any_split = true;
+                        }
                         ec.reset();
-                        if (sp_a.n_splits > 1 or sp_b.n_splits > 1) {
+                        if (any_split) {
                             mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
-                            if (sp_a.n_splits > 1) encodeFlashMerge(e, prof.enc.*.?, ec, sp_a.part_o_off, sp_a.part_ml_off, sp_a.q_bf16_off, hd, attn_use_f16, sp_a.n_splits, p.n_a);
-                            if (sp_b.n_splits > 1) encodeFlashMerge(e, prof.enc.*.?, ec, sp_b.part_o_off, sp_b.part_ml_off, sp_b.q_bf16_off, hd, attn_use_f16, sp_b.n_splits, p.n_b);
+                            for (dense_items, 0..) |*it, di| {
+                                if (sp_arr[di].n_splits > 1) {
+                                    encodeFlashMerge(e, prof.enc.*.?, ec, sp_arr[di].part_o_off, sp_arr[di].part_ml_off, sp_arr[di].q_bf16_off, hd, attn_use_f16, sp_arr[di].n_splits, it.n);
+                                }
+                            }
                         }
                     } else {
-                        if (encodeLayerAttnBody(e, prof.enc.*.?, ec, li, 0, p.n_a, p.pos_a, 0, p.is_tree_a, false, attn_use_f16) != 0) return -1;
-                        if (encodeLayerAttnBody(e, prof.enc.*.?, ec, li, 1, p.n_b, p.pos_b, p.n_a, p.is_tree_b, false, attn_use_f16) != 0) return -1;
+                        for (dense_items) |*it| {
+                            if (encodeLayerAttnBody(e, prof.enc.*.?, ec, li, it.slot, it.n, it.pos, it.row_off, it.is_tree, false, attn_use_f16) != 0) return -1;
+                        }
                     }
                 }
             },
@@ -2059,8 +2084,8 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     e.b_tree_masks = vc.allocShared(dev.?, 16 * @sizeOf(u32), &rl);
     e.b_depths = vc.allocShared(dev.?, 16 * @sizeOf(i32), &rl);
     e.b_verify_parents = vc.allocShared(dev.?, 16 * @sizeOf(i32), &rl);
-    e.b_acc_path = vc.allocShared(dev.?, 32 * @sizeOf(i32), &rl);
-    e.b_acc_meta = vc.allocShared(dev.?, 4 * @sizeOf(u32), &rl);
+    e.b_acc_path = vc.allocShared(dev.?, G4_MAX_SLOTS * 16 * @sizeOf(i32), &rl);
+    e.b_acc_meta = vc.allocShared(dev.?, G4_MAX_SLOTS * 2 * @sizeOf(u32), &rl);
     e.b_h = vc.allocShared(dev.?, G4_MAX_BATCH * hu * @sizeOf(f32), &rl);
     e.b_norm = vc.allocPrivate(dev.?, pad_batch * hu * @sizeOf(u16), &rl);
     e.b_branch = vc.allocPrivate(dev.?, G4_MAX_BATCH * hu * raw_elem, &rl);
@@ -2319,65 +2344,69 @@ pub export fn gemma4_native_verify_tree_chained(
     );
 }
 
-pub export fn gemma4_native_verify_pair_trees_ex(
+pub export fn gemma4_native_verify_batch_trees_ex(
     e_raw: ?*Gemma4NativeEngine,
-    ids_a_opt: ?[*]const u32,
-    parents_a_opt: ?[*]const i32,
-    n_a: i32,
-    pos_a: i32,
-    ids_b_opt: ?[*]const u32,
-    parents_b_opt: ?[*]const i32,
-    n_b: i32,
-    pos_b: i32,
+    slots_opt: ?[*]const Gemma4BatchSlotDesc,
+    n_slots: i32,
     row_sample_params: ?[*]const DmlxRowSampleParams,
-    out_a_opt: ?[*]i32,
-    out_b_opt: ?[*]i32,
-    cap_a: i32,
-    cap_b: i32,
-    out_acc_len_a: ?*i32,
-    out_acc_path_a: ?[*]i32,
-    out_acc_len_b: ?*i32,
-    out_acc_path_b: ?[*]i32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
-    const ids_a = ids_a_opt orelse return -1;
-    const parents_a = parents_a_opt orelse return -1;
-    const ids_b = ids_b_opt orelse return -1;
-    const parents_b = parents_b_opt orelse return -1;
-    const out_a = out_a_opt orelse return -1;
-    const out_b = out_b_opt orelse return -1;
-    if (n_a <= 0 or n_b <= 0 or n_a + n_b > 16) return -1;
+    const slots = slots_opt orelse return -1;
+    if (n_slots <= 0 or n_slots > @as(i32, G4_MAX_SLOTS)) return -1;
+    const b_u: usize = @intCast(n_slots);
+
+    var items: [G4_MAX_SLOTS]G4BatchItem = undefined;
+    var seen_mask: u16 = 0;
+    var M: i32 = 0;
+    for (0..b_u) |bi| {
+        const s = slots[bi];
+        if (s.slot < 0 or s.slot >= @as(i32, G4_MAX_SLOTS) or s.n <= 0 or s.pos < 0 or M + s.n > 16) return -1;
+        if (bi > 0 and s.slot == 0) return -1;
+        const bit: u16 = @as(u16, 1) << @intCast(s.slot);
+        if ((seen_mask & bit) != 0) return -1;
+        seen_mask |= bit;
+        items[bi] = .{ .slot = @intCast(s.slot), .row_off = M, .n = s.n, .pos = s.pos, .is_tree = false };
+        M += s.n;
+    }
+
     waitPendingCommit(e);
-    const use_paged_a = maybeEngageGemma4PagedKv(e, 0, pos_a, n_a);
-    if (use_paged_a) {
+    const use_paged_0 = if (items[0].slot == 0) maybeEngageGemma4PagedKv(e, 0, items[0].pos, items[0].n) else false;
+    if (use_paged_0) {
         const pkv = e.paged_kv.?;
         const dev = e.dev orelse return -1;
-        if (pos_a == 0) pkv.reset();
-        if (!e.paged_scratch.ensureReady(dev, @intCast(e.nh), e.global_nkv, e.global_hd, @as(u32, @intCast(n_a)) + 16)) return -2;
+        if (items[0].pos == 0) pkv.reset();
+        if (!e.paged_scratch.ensureReady(dev, @intCast(e.nh), e.global_nkv, e.global_hd, @as(u32, @intCast(items[0].n)) + 16)) return -2;
     }
-    if (e.kv_slots[1] == null and !allocKvSlot(e, 1, null)) return -2;
-    if (!ensureKvSlotCap(e, 0, pos_a + n_a) or !ensureKvSlotCap(e, 1, pos_b + n_b)) return -2;
+    for (items[0..b_u]) |*it| {
+        if (e.kv_slots[it.slot] == null and !allocKvSlot(e, @intCast(it.slot), null)) return -2;
+        if (!ensureKvSlotCap(e, @intCast(it.slot), it.pos + it.n)) return -2;
+    }
     const use_fused_geglu = (e.prefill_gemm != null and (e.H & 63) == 0 and e.layers[0].mlp_gate.weight_kind == @intFromEnum(WeightKind.q4));
     if (!ensureG4Scratch(e, 0, e.full_attn_kv_bits == 4, !use_fused_geglu)) return -2;
 
-    const M = n_a + n_b;
-    const nau: usize = @intCast(n_a);
-    const nbu: usize = @intCast(n_b);
     const mu: usize = @intCast(M);
-
     const toks = vc.bufPtr(u32, e.b_tok_ids);
-    @memcpy(toks[0..nau], ids_a[0..nau]);
-    @memcpy(toks[nau .. nau + nbu], ids_b[0..nbu]);
-
     const vp = vc.bufPtr(i32, e.b_verify_parents);
-    @memcpy(vp[0..nau], parents_a[0..nau]);
-    @memcpy(vp[nau .. nau + nbu], parents_b[0..nbu]);
-
     const pos_ptr = vc.bufPtr(i32, e.b_pos);
     const dep_ptr = vc.bufPtr(i32, e.b_depths);
     const msk_ptr = vc.bufPtr(u32, e.b_tree_masks);
-    const is_tree_a = vc.buildTreeMeta(parents_a, n_a, pos_a, pos_ptr, dep_ptr, msk_ptr);
-    const is_tree_b = vc.buildTreeMeta(parents_b, n_b, pos_b, pos_ptr + nau, dep_ptr + nau, msk_ptr + nau);
+
+    var all_can_commit = (e.full_attn_kv_bits != 4 and e.p_tree_accept_batch != null and e.kv_psos.pso_compact_dense_gpu != null);
+    for (0..b_u) |bi| {
+        const s = slots[bi];
+        const ro_u: usize = @intCast(items[bi].row_off);
+        const nu: usize = @intCast(s.n);
+        @memcpy(toks[ro_u .. ro_u + nu], s.ids[0..nu]);
+        if (s.parents) |ps| {
+            @memcpy(vp[ro_u .. ro_u + nu], ps[0..nu]);
+            items[bi].is_tree = vc.buildTreeMeta(ps, s.n, s.pos, pos_ptr + ro_u, dep_ptr + ro_u, msk_ptr + ro_u);
+        } else {
+            for (0..nu) |r| vp[ro_u + r] = @as(i32, @intCast(r)) - 1;
+            items[bi].is_tree = vc.buildTreeMeta(vp + ro_u, s.n, s.pos, pos_ptr + ro_u, dep_ptr + ro_u, msk_ptr + ro_u);
+            all_can_commit = false;
+        }
+        if (s.cap_out <= 0) all_can_commit = false;
+    }
 
     var local_rp: [16]DmlxRowSampleParams = undefined;
     var rp_use: ?[*]const DmlxRowSampleParams = null;
@@ -2386,9 +2415,6 @@ pub export fn gemma4_native_verify_pair_trees_ex(
         for (0..mu) |i| local_rp[i].key_pos = @intCast(pos_ptr[i]);
         rp_use = &local_rp;
     }
-
-    const fuse_gpu_commit = (cap_a > 0 and cap_b > 0 and e.full_attn_kv_bits != 4 and
-        e.p_tree_accept_batch != null and e.kv_psos.pso_compact_dense_gpu != null);
 
     const use_f16_act: i32 = if (e.layers[0].q_proj.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
     const lm_is_f16: i32 = if (e.lm_head.weight_kind == @intFromEnum(WeightKind.q4)) 1 else 0;
@@ -2400,10 +2426,10 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     };
     var cb_opt: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, if (do_prof) 0 else 1) orelse return -2;
     defer {
-        if (use_paged_a) {
+        if (use_paged_0) {
             if (e.paged_kv) |pkv| {
                 pkv.finishAsyncPrefetch() catch |err| {
-                    std.log.warn("[gemma4_verify] pair Mode B async prefetch drain failed: {}", .{err});
+                    std.log.warn("[gemma4_verify] batch Mode B async prefetch drain failed: {}", .{err});
                 };
             }
         }
@@ -2435,20 +2461,24 @@ pub export fn gemma4_native_verify_pair_trees_ex(
         lm_is_f16,
         use_fused_geglu,
         false,
-        .{ .pair = .{ .n_a = n_a, .pos_a = pos_a, .is_tree_a = is_tree_a, .n_b = n_b, .pos_b = pos_b, .is_tree_b = is_tree_b, .use_paged_a = use_paged_a } },
+        .{ .batch = .{ .items = items[0..b_u], .use_paged_0 = use_paged_0 } },
     ) != 0) return -1;
 
     if (encodeLmHeadAndSampleEx(e, enc_opt.?, &ec, M, 0, lm_is_f16, false, true, 0.0, 0, 1.0, 0, 0, 0, null, rp_use) != 0) return -1;
     if (!prof.mark(&ec, &prof.lm)) return -3;
-    if (fuse_gpu_commit) {
+    if (all_can_commit) {
         mtl.dmlx_mtl_enc_barrier(enc_opt.?);
-        const aslots = [2]vc.DmlxTreeAcceptSlot{
-            .{ .row_off = 0, .L = @intCast(n_a), .cap_out = @intCast(cap_a) },
-            .{ .row_off = @intCast(n_a), .L = @intCast(n_b), .cap_out = @intCast(cap_b) },
-        };
+        var aslots: [G4_MAX_SLOTS]vc.DmlxTreeAcceptSlot = undefined;
+        for (0..b_u) |bi| {
+            aslots[bi] = .{
+                .row_off = @intCast(items[bi].row_off),
+                .L = @intCast(items[bi].n),
+                .cap_out = @intCast(slots[bi].cap_out),
+            };
+        }
         var ad = shim.Dispatch{
             .pso = e.p_tree_accept_batch,
-            .grid = .{ 2, 1, 1 },
+            .grid = .{ @intCast(b_u), 1, 1 },
             .tg = .{ 1, 1, 1 },
             .barrier_after = 1,
         };
@@ -2457,43 +2487,82 @@ pub export fn gemma4_native_verify_pair_trees_ex(
         ad.setBuf(2, e.b_verify_parents, 0);
         ad.setBuf(3, e.b_acc_path, 0);
         ad.setBuf(4, e.b_acc_meta, 0);
-        ad.setBytes(5, &aslots);
+        ad.setBytesSlice(5, &aslots, b_u * @sizeOf(vc.DmlxTreeAcceptSlot));
         shim.dispatch(enc_opt.?, &ad);
-        encodeCommitSlotBatch(e, enc_opt.?, 0, pos_a, 0, 0, 0);
-        encodeCommitSlotBatch(e, enc_opt.?, 1, pos_b, 0, 16 * @sizeOf(i32), 2 * @sizeOf(u32));
+        for (0..b_u) |bi| {
+            encodeCommitSlotBatch(e, enc_opt.?, items[bi].slot, items[bi].pos, 0, bi * 16 * @sizeOf(i32), bi * 2 * @sizeOf(u32));
+        }
     }
 
     mtl.dmlx_mtl_enc_end(enc_opt.?);
     mtl.dmlx_mtl_release(enc_opt.?);
     enc_opt = null;
-    if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_opt.?, "gemma4_verify_pair") != 0) return -3;
-    prof.finishAndPrint("pair", M);
+    if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_opt.?, "gemma4_verify_batch") != 0) return -3;
+    prof.finishAndPrint("batch", M);
 
-    if (out_acc_len_a) |p| p.* = 0;
-    if (out_acc_len_b) |p| p.* = 0;
-    if (fuse_gpu_commit) {
+    for (0..b_u) |bi| {
+        if (slots[bi].out_acc_len) |p| p.* = 0;
+    }
+    if (all_can_commit) {
         const meta = vc.bufConstPtr(u32, e.b_acc_meta);
         const paths = vc.bufConstPtr(i32, e.b_acc_path);
-        const al_a: i32 = if (meta[0] >= 1 and meta[0] <= @as(u32, @intCast(n_a))) @intCast(meta[0]) else 1;
-        const al_b: i32 = if (meta[2] >= 1 and meta[2] <= @as(u32, @intCast(n_b))) @intCast(meta[2]) else 1;
-        if (use_paged_a) {
-            if (commitGemma4PagedTree(e, pos_a, paths[0..@intCast(al_a)]) != 0) return -1;
+        for (0..b_u) |bi| {
+            const raw_al = meta[bi * 2];
+            const al: i32 = if (raw_al >= 1 and raw_al <= @as(u32, @intCast(items[bi].n))) @intCast(raw_al) else 1;
+            const alu: usize = @intCast(al);
+            const p_off: usize = bi * 16;
+            if (bi == 0 and use_paged_0) {
+                if (commitGemma4PagedTree(e, items[0].pos, paths[0..alu]) != 0) return -1;
+            }
+            e.slot_valid_len[items[bi].slot] = items[bi].pos + al;
+            if (slots[bi].out_acc_len) |p| p.* = al;
+            if (slots[bi].out_acc_path) |p| @memcpy(p[0..alu], paths[p_off .. p_off + alu]);
         }
-        e.slot_valid_len[0] = pos_a + al_a;
-        e.slot_valid_len[1] = pos_b + al_b;
-        if (out_acc_len_a) |p| p.* = al_a;
-        if (out_acc_path_a) |p| @memcpy(p[0..@intCast(al_a)], paths[0..@intCast(al_a)]);
-        if (out_acc_len_b) |p| p.* = al_b;
-        if (out_acc_path_b) |p| @memcpy(p[0..@intCast(al_b)], paths[16 .. 16 + @as(usize, @intCast(al_b))]);
     } else {
-        if (pos_a + n_a > e.slot_valid_len[0]) e.slot_valid_len[0] = pos_a + n_a;
-        if (pos_b + n_b > e.slot_valid_len[1]) e.slot_valid_len[1] = pos_b + n_b;
+        for (0..b_u) |bi| {
+            const it = &items[bi];
+            if (it.pos + it.n > e.slot_valid_len[it.slot]) e.slot_valid_len[it.slot] = it.pos + it.n;
+        }
     }
 
     const res_ptr = vc.bufConstPtr(i32, e.b_argmax_out);
-    @memcpy(out_a[0..nau], res_ptr[0..nau]);
-    @memcpy(out_b[0..nbu], res_ptr[nau .. nau + nbu]);
+    for (0..b_u) |bi| {
+        const ro_u: usize = @intCast(items[bi].row_off);
+        const nu: usize = @intCast(items[bi].n);
+        @memcpy(slots[bi].out_argmax[0..nu], res_ptr[ro_u .. ro_u + nu]);
+    }
     return 0;
+}
+
+pub export fn gemma4_native_verify_pair_trees_ex(
+    e_raw: ?*Gemma4NativeEngine,
+    ids_a_opt: ?[*]const u32,
+    parents_a_opt: ?[*]const i32,
+    n_a: i32,
+    pos_a: i32,
+    ids_b_opt: ?[*]const u32,
+    parents_b_opt: ?[*]const i32,
+    n_b: i32,
+    pos_b: i32,
+    row_sample_params: ?[*]const DmlxRowSampleParams,
+    out_a_opt: ?[*]i32,
+    out_b_opt: ?[*]i32,
+    cap_a: i32,
+    cap_b: i32,
+    out_acc_len_a: ?*i32,
+    out_acc_path_a: ?[*]i32,
+    out_acc_len_b: ?*i32,
+    out_acc_path_b: ?[*]i32,
+) callconv(.c) c_int {
+    const ids_a = ids_a_opt orelse return -1;
+    const ids_b = ids_b_opt orelse return -1;
+    const out_a = out_a_opt orelse return -1;
+    const out_b = out_b_opt orelse return -1;
+    const pair = [2]Gemma4BatchSlotDesc{
+        .{ .slot = 0, .ids = ids_a, .parents = parents_a_opt, .n = n_a, .pos = pos_a, .out_argmax = out_a, .cap_out = cap_a, .out_acc_len = out_acc_len_a, .out_acc_path = out_acc_path_a },
+        .{ .slot = 1, .ids = ids_b, .parents = parents_b_opt, .n = n_b, .pos = pos_b, .out_argmax = out_b, .cap_out = cap_b, .out_acc_len = out_acc_len_b, .out_acc_path = out_acc_path_b },
+    };
+    return gemma4_native_verify_batch_trees_ex(e_raw, &pair, 2, row_sample_params);
 }
 
 fn encodeAneHalfAttn(
@@ -3734,5 +3803,41 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         ));
         try std.testing.expect(p_al_a >= 1 and p_al_b >= 1);
         try std.testing.expectEqual(@as(u32, @intCast(26 + p_al_a)), pg_impl.paged_kv.?.committed_tokens);
+
+        // 3-slot N-slot batch verify: Slot 0 (PagedKV) + Slot 1 (Dense Q8) + Slot 2 (Dense Q8).
+        const s2_prompt = [_]u32{ 11, 3, 9, 2, 14 };
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_pg, 2));
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &s2_prompt, 5, 0, 1, null, null, null));
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_pg, 3));
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &s2_prompt, 5, 0, 1, null, null, null));
+        var s3_ref_out: [3]i32 = undefined;
+        const b_ids_2 = [_]u32{ 7, 8, 9 };
+        const b_pars_2 = [_]i32{ -1, 0, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree_chained(eng_pg, &b_ids_2, &b_pars_2, 3, 5, &s3_ref_out, 0.0, 0, 1.0, 0, null, 0, null, null));
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_pg, 0));
+
+        const pos0_b3: i32 = 26 + p_al_a;
+        const pos1_b3: i32 = 6 + p_al_b;
+        var b3_out0: [3]i32 = undefined;
+        var b3_out1: [3]i32 = undefined;
+        var b3_out2: [3]i32 = undefined;
+        var b3_al0: i32 = 0;
+        var b3_al1: i32 = 0;
+        var b3_al2: i32 = 0;
+        var b3_path0: [3]i32 = undefined;
+        var b3_path1: [3]i32 = undefined;
+        var b3_path2: [3]i32 = undefined;
+        const b3_descs = [3]Gemma4BatchSlotDesc{
+            .{ .slot = 0, .ids = p_ids_a[0..3].ptr, .parents = b_pars_2[0..3].ptr, .n = 3, .pos = pos0_b3, .out_argmax = &b3_out0, .cap_out = 3, .out_acc_len = &b3_al0, .out_acc_path = &b3_path0 },
+            .{ .slot = 1, .ids = p_ids_b[0..3].ptr, .parents = b_pars_2[0..3].ptr, .n = 3, .pos = pos1_b3, .out_argmax = &b3_out1, .cap_out = 3, .out_acc_len = &b3_al1, .out_acc_path = &b3_path1 },
+            .{ .slot = 2, .ids = &b_ids_2, .parents = &b_pars_2, .n = 3, .pos = 5, .out_argmax = &b3_out2, .cap_out = 3, .out_acc_len = &b3_al2, .out_acc_path = &b3_path2 },
+        };
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_batch_trees_ex(eng_pg, &b3_descs, 3, null));
+        try std.testing.expect(b3_al0 >= 1 and b3_al1 >= 1 and b3_al2 >= 1);
+        try std.testing.expectEqualSlices(i32, &s3_ref_out, &b3_out2);
+        try std.testing.expectEqual(@as(u32, @intCast(pos0_b3 + b3_al0)), pg_impl.paged_kv.?.committed_tokens);
+        // Reclaim frees all non-0 slots (1, 2, 3) cleanly.
+        try std.testing.expect(gemma4_native_reclaim_idle(eng_pg) > 0);
+        try std.testing.expect(pg_impl.kv_slots[1] == null and pg_impl.kv_slots[2] == null and pg_impl.kv_slots[3] == null);
     }
 }

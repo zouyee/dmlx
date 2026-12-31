@@ -87,7 +87,7 @@ const Qwen38Adapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Qwen38NativeRunner,
     Qwen38VisionExtra,
     .{
-        .max_batch_slots = 2,
+        .max_batch_slots = 8,
         .preferred_chunk_tokens = 1024,
         .paged_kv_offload = true,
         .stop_tokens = &qwen38_stop_tokens,
