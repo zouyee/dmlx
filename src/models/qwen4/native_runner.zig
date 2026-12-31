@@ -642,6 +642,23 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
+    pub fn estimateConcurrentSlotBytes(self: *const Qwen4NativeRunner, prompt: []const u32) usize {
+        if (!self.prefix_store.multi_slot_enabled or !qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) {
+            return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, self.kv_quant_bits);
+        }
+        const need_extra_state: usize = if (self.extra_slots[0] == null) 48 * 1024 * 1024 else 0;
+        const cached_toks = self.prefix_store.estimateResidentPrefixTokens(prompt);
+        const delta_toks = prompt.len -| cached_toks;
+        const n_full = self.states.full.len;
+        const n_kvh: usize = @intCast(self.weights.cfg.num_key_value_heads);
+        const hd: usize = @intCast(self.weights.cfg.head_dim);
+        const per_tok_bytes: usize = (n_full * n_kvh * hd * 2 * 9 + 7) / 8;
+        const raw_kv_add = delta_toks *| per_tok_bytes;
+        const free_pool = if (qwen4_nv.qwen4_native_paged_kv_ptr(self.eng)) |pkv| pkv.freeSlotBytes() else 0;
+        const net_kv_add = raw_kv_add -| free_pool;
+        return @max(@as(usize, 16 * 1024 * 1024), need_extra_state +| net_kv_add);
+    }
+
     pub fn reclaimIdleMemory(self: *Qwen4NativeRunner) usize {
         self.pending_prefix_save = false;
         qwen4_nv.qwen4_native_sync(self.eng);

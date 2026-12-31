@@ -49,6 +49,7 @@ pub fn NativeModelAdapter(
     const has_step_batch = @hasDecl(Runner, "stepBatchSpeculative");
     const has_step_batch_sampled = @hasDecl(Runner, "stepBatchSpeculativeSampled");
     const has_release_slot = @hasDecl(Runner, "releaseSlot");
+    const has_estimate_concurrent_slot_bytes = @hasDecl(Runner, "estimateConcurrentSlotBytes");
     const has_configure_kv_quant = @hasDecl(Runner, "configureKvQuant");
     const has_configure_prefix_cache = @hasDecl(Runner, "configurePrefixCache");
     const has_reclaim_idle = @hasDecl(Runner, "reclaimIdleMemory");
@@ -181,6 +182,13 @@ pub fn NativeModelAdapter(
             self.runner.releaseSlot(slot);
         }
 
+        fn estimateConcurrentSlotBytesFn(ptr: *anyopaque, prompt: []const u32) usize {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.lock();
+            defer self.unlock();
+            return self.runner.estimateConcurrentSlotBytes(prompt);
+        }
+
         fn lastCachedTokens(ptr: *anyopaque, slot: usize) usize {
             const self: *Self = @ptrCast(@alignCast(ptr));
             self.lock();
@@ -257,6 +265,7 @@ pub fn NativeModelAdapter(
             .stepBatchSpeculative = if (has_step_batch) &stepBatchSpeculative else unreachable,
             .stepBatchSpeculativeSampled = if (has_step_batch_sampled) &stepBatchSpeculativeSampled else null,
             .releaseSlot = if (has_release_slot) &releaseSlot else unreachable,
+            .estimateConcurrentSlotBytes = if (has_estimate_concurrent_slot_bytes) &estimateConcurrentSlotBytesFn else null,
         };
 
         pub const decode_ops = generation.NativeDecodeOps{

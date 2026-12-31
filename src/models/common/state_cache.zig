@@ -209,6 +209,24 @@ pub const StateCache = struct {
         self.ram_used_bytes = 0;
     }
 
+    pub fn setRamBudget(self: *StateCache, bytes: usize) void {
+        self.ram_budget_bytes = bytes;
+        if (bytes == 0) {
+            self.clearRam();
+        } else {
+            self.evictRamToFit(null);
+        }
+    }
+
+    pub fn setMaxRamEntries(self: *StateCache, max_entries: usize) void {
+        self.max_ram_entries = max_entries;
+        if (max_entries == 0) {
+            self.clearRam();
+        } else {
+            self.evictRamToFit(null);
+        }
+    }
+
     fn statePathZ(self: *const StateCache, key_hash: u64) ![:0]u8 {
         const dir = self.l2_dir orelse return error.StateL2Disabled;
         return std.fmt.allocPrintSentinel(self.allocator, "{s}/{x:0>16}.state", .{ dir, key_hash }, 0);

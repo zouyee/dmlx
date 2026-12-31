@@ -190,20 +190,40 @@ pub const EngineLoop = struct {
         return runtime_config.specMaxBatchSlotsWithFootprint(self.spec_max_batch, cap, self.base_footprint_bytes);
     }
 
-    pub fn canAdmitConcurrentSlotWithReserve(self: *EngineLoop, prompt_tokens: usize, reserved_bytes: usize) bool {
+    fn estimateConcurrentSlotBytes(self: *const EngineLoop, prompt: []const u32) usize {
+        if (self.model.native_decode) |nd| {
+            if (nd.batch) |batch| {
+                if (batch.estimateConcurrentSlotBytes) |cb| {
+                    return cb(self.model.ptr, prompt);
+                }
+            }
+        }
+        return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, self.kv_bits);
+    }
+
+    fn canAdmitConcurrentBytesWithReserve(self: *EngineLoop, est_add: usize, reserved_bytes: usize) bool {
         if (self.system_pressure) |p| {
             if (p.load(.acquire) >= @intFromEnum(memory_mod.PressureLevel.warn)) {
                 return false;
             }
         }
         const wired_cap = runtime_config.wiredLimit().bytes orelse return true;
-        const est_add = runtime_config.estimateConcurrentSlotBytesForBits(prompt_tokens, self.kv_bits);
         const now_ns = memory_mod.awakeNowNs();
         if (self.cached_footprint_ns == 0 or now_ns -| self.cached_footprint_ns >= 50 * std.time.ns_per_ms) {
             self.cached_footprint_bytes = memory_mod.getProcessFootprintBytes();
             self.cached_footprint_ns = now_ns;
         }
         return self.cached_footprint_bytes +| reserved_bytes +| est_add < wired_cap;
+    }
+
+    pub fn canAdmitConcurrentSlotWithReserve(self: *EngineLoop, prompt_tokens: usize, reserved_bytes: usize) bool {
+        const est_add = runtime_config.estimateConcurrentSlotBytesForBits(prompt_tokens, self.kv_bits);
+        return self.canAdmitConcurrentBytesWithReserve(est_add, reserved_bytes);
+    }
+
+    pub fn canAdmitConcurrentPromptWithReserve(self: *EngineLoop, prompt: []const u32, reserved_bytes: usize) bool {
+        const est_add = self.estimateConcurrentSlotBytes(prompt);
+        return self.canAdmitConcurrentBytesWithReserve(est_add, reserved_bytes);
     }
 
     pub fn stop(self: *EngineLoop) void {
@@ -540,7 +560,7 @@ pub const EngineLoop = struct {
                 continue;
             }
             if ((cand.sampler.temperature <= 0.0 or allow_sampled) and !cand.usesRepetitionPenalty() and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
-                if (!self.canAdmitConcurrentSlotWithReserve(cand.prompt_tokens.len, reserved_bytes)) {
+                if (!self.canAdmitConcurrentPromptWithReserve(cand.prompt_tokens, reserved_bytes)) {
                     i += 1;
                     continue;
                 }
@@ -876,10 +896,10 @@ pub const EngineLoop = struct {
             admit_owned[0] = false;
             var n_admit: usize = 1;
             if (batch.prefillBatch != null and initial_req.prompt_tokens.len > 0 and initial_req.prompt_tokens.len <= 64) {
-                var reserved_bytes = runtime_config.estimateConcurrentSlotBytesForBits(initial_req.prompt_tokens.len, self.kv_bits);
+                var reserved_bytes = self.estimateConcurrentSlotBytes(initial_req.prompt_tokens);
                 while (n_admit < max_slots) {
                     const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
-                    reserved_bytes +|= runtime_config.estimateConcurrentSlotBytesForBits(cand.prompt_tokens.len, self.kv_bits);
+                    reserved_bytes +|= self.estimateConcurrentSlotBytes(cand.prompt_tokens);
                     const chash = promptPrefixFingerprint(cand.prompt_tokens);
                     const cslot = selectBatchSlot(
                         init_empty[0..max_slots],
@@ -949,9 +969,9 @@ pub const EngineLoop = struct {
                             else => 32 * 1024,
                         };
                         reserved_bytes +|= if (sl.prefill_off == 0)
-                            runtime_config.estimateConcurrentSlotBytesForBits(r.prompt_tokens.len, self.kv_bits)
+                            self.estimateConcurrentSlotBytes(r.prompt_tokens)
                         else
-                            rem *| per_tok;
+                            @min(self.estimateConcurrentSlotBytes(r.prompt_tokens), rem *| per_tok);
                     }
                 }
             }
@@ -965,7 +985,7 @@ pub const EngineLoop = struct {
             }
             while (empty_count > 0) {
                 const cand = self.tryPopNativeBatchCandidate(allow_sampled, reserved_bytes) orelse break;
-                reserved_bytes +|= runtime_config.estimateConcurrentSlotBytesForBits(cand.prompt_tokens.len, self.kv_bits);
+                reserved_bytes +|= self.estimateConcurrentSlotBytes(cand.prompt_tokens);
                 // When active decode slots exist, interleave arriving long prompts in bounded chunks
                 // instead of stalling in-flight ITL behind a multi-second blocking prefill.
                 const chash = promptPrefixFingerprint(cand.prompt_tokens);
@@ -1512,6 +1532,72 @@ test "EngineLoop admission reserve prevents burst over-admission past wired_cap"
     // the first slot's unmaterialized `est_slot` reserve must be deferred.
     try std.testing.expect(loop.canAdmitConcurrentSlotWithReserve(4096, 0));
     try std.testing.expect(!loop.canAdmitConcurrentSlotWithReserve(4096, est_slot));
+}
+
+test "EngineLoop uses model-provided estimateConcurrentSlotBytes for shared PagedKV admission" {
+    const allocator = std.testing.allocator;
+    var tok_backend = tokenizer_mod.BpeTokenizer.init(allocator);
+    defer tok_backend.deinit();
+    try tok_backend.loadFromJson(
+        \\{"model":{"type":"BPE","vocab":{"a":0,"<eos>":1},"merges":[]}}
+    );
+
+    const SharedPagedMock = struct {
+        fn reset(_: *anyopaque) anyerror!void {}
+        fn forward(_: *anyopaque, _: []const u32, _: ?[]f32) anyerror!u32 {
+            return 1;
+        }
+        fn prefillSlot(_: *anyopaque, _: usize, _: []const u32) anyerror!u32 {
+            return 1;
+        }
+        fn stepBatch(_: *anyopaque, _: []const usize, _: []const u32, _: [][generation_mod.MAX_NATIVE_SPEC_EMIT]u32, _: []usize) anyerror!void {}
+        fn releaseSlot(_: *anyopaque, _: usize) void {}
+        fn deinitFn(_: *anyopaque, _: std.mem.Allocator) void {}
+        fn estimateBytes(_: *anyopaque, prompt: []const u32) usize {
+            // Simulate warm prefix hit (token[0] == 1 -> 16 MiB delta) vs cold prompt (512 MiB).
+            return if (prompt.len > 0 and prompt[0] == 1) 16 * 1024 * 1024 else 512 * 1024 * 1024;
+        }
+    };
+    const batch_ops = generation_mod.NativeBatchOps{
+        .max_slots = 2,
+        .prefillSlot = &SharedPagedMock.prefillSlot,
+        .stepBatchSpeculative = &SharedPagedMock.stepBatch,
+        .releaseSlot = &SharedPagedMock.releaseSlot,
+        .estimateConcurrentSlotBytes = &SharedPagedMock.estimateBytes,
+    };
+    const decode_ops = generation_mod.NativeDecodeOps{
+        .reset = &SharedPagedMock.reset,
+        .forward = &SharedPagedMock.forward,
+        .batch = &batch_ops,
+    };
+    var dummy: u8 = 0;
+    const model = ModelVTable{
+        .ptr = &dummy,
+        .deinit = &SharedPagedMock.deinitFn,
+        .native_decode = &decode_ops,
+        .config = .{ .num_layers = 40, .num_kv_heads = 2, .head_dim = 256, .vocab_size = 2, .hidden_size = 16 },
+    };
+
+    var queue = RequestQueue.init();
+    var loop = try EngineLoop.init(.{
+        .allocator = allocator,
+        .request_queue = &queue,
+        .model = model,
+        .tokenizer = tok_backend.asStrategy(),
+    });
+    defer loop.deinit();
+
+    const wired_cap = runtime_config.wiredLimit().bytes orelse return;
+    if (wired_cap <= 600 * 1024 * 1024) return;
+    loop.cached_footprint_ns = memory_mod.awakeNowNs();
+    // 128 MiB below wired_cap: legacy 16K estimate (~352 MiB) would reject, but a
+    // warm shared-paged prompt (16 MiB delta) is admitted while a cold 512 MiB prompt is rejected.
+    loop.cached_footprint_bytes = wired_cap - (128 * 1024 * 1024);
+
+    const warm_prompt = [_]u32{1} ** 16;
+    const cold_prompt = [_]u32{2} ** 16;
+    try std.testing.expect(loop.canAdmitConcurrentPromptWithReserve(&warm_prompt, 0));
+    try std.testing.expect(!loop.canAdmitConcurrentPromptWithReserve(&cold_prompt, 0));
 }
 
 test "EngineLoop.selectBatchSlot preserves prefix affinity across concurrent agents" {

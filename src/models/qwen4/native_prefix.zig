@@ -127,17 +127,25 @@ pub const NativePrefixStore = struct {
         return initWithModel(allocator, "qwen4");
     }
 
+    fn splitRamBudget(total_bytes: usize) struct { state_bytes: usize, kv_bytes: usize } {
+        const state_bytes = total_bytes / 2;
+        return .{
+            .state_bytes = state_bytes,
+            .kv_bytes = total_bytes -| state_bytes,
+        };
+    }
+
     pub fn initWithModel(allocator: std.mem.Allocator, model_path: []const u8) NativePrefixStore {
         const cache = prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS).initDefault();
-        const budget = runtime_config.prefixCacheByteBudget();
+        const split = splitRamBudget(runtime_config.prefixCacheByteBudget());
         return .{
             .allocator = allocator,
             .cache = cache,
             .l2 = l2_codec.L2PrefixHandle.init(allocator, model_path, "qwen4", 8),
             .multi_slot_enabled = runtime_config.pagedMultiSlotEnabled(),
-            .state_ram_budget_bytes = budget,
+            .state_ram_budget_bytes = split.state_bytes,
             .state_max_entries = if (cache.max_entries == 0) 0 else @max(cache.max_entries, 16),
-            .prefix_kv_max_bytes = budget,
+            .prefix_kv_max_bytes = split.kv_bytes,
         };
     }
 
@@ -191,14 +199,14 @@ pub const NativePrefixStore = struct {
     pub fn configure(self: *NativePrefixStore, max_mb: ?usize, max_entries: ?usize) void {
         self.cache.configure(self.allocator, max_mb, max_entries);
         if (max_mb) |mb| {
-            const bytes = mb *| (1024 * 1024);
-            self.state_ram_budget_bytes = bytes;
-            self.prefix_kv_max_bytes = bytes;
-            if (self.state_cache) |*sc| sc.ram_budget_bytes = bytes;
+            const split = splitRamBudget(mb *| (1024 * 1024));
+            self.state_ram_budget_bytes = split.state_bytes;
+            self.prefix_kv_max_bytes = split.kv_bytes;
+            if (self.state_cache) |*sc| sc.setRamBudget(split.state_bytes);
         }
         if (max_entries) |me| {
             self.state_max_entries = me;
-            if (self.state_cache) |*sc| sc.max_ram_entries = me;
+            if (self.state_cache) |*sc| sc.setMaxRamEntries(me);
         }
         if (self.cache.isDisabled()) {
             self.l2.disable();
@@ -208,6 +216,13 @@ pub const NativePrefixStore = struct {
             }
             if (self.state_cache) |*sc| sc.clearRam();
         }
+    }
+
+    /// Returns the number of leading prompt tokens already resident in RAM inside
+    /// `PrefixBlockTree` (zero-copy mountable without allocating new `PageChunk`s).
+    pub fn estimateResidentPrefixTokens(self: *const NativePrefixStore, prompt: []const u32) usize {
+        const tree = &(self.block_tree orelse return 0);
+        return tree.countLongestPrefix(prompt) * pbt_mod.BLOCK_TOKENS;
     }
 
     fn ensureMultiSlotStores(self: *NativePrefixStore, pkv: *paged_kv_mod.PagedKvStore) !void {
@@ -382,7 +397,9 @@ pub const NativePrefixStore = struct {
             .flags = flags,
             .first_token_id = first_token_id orelse 0,
             .persist_l2 = persist_l2,
-            .supersede_prefix_within = if (is_system_boundary) 0 else 512,
+            // Retain both prompt-end and decode-end checkpoints under pure RAM LRU so
+            // harnesses that normalize assistant/tool text still hit prompt-end in RAM.
+            .supersede_prefix_within = 0,
         };
         if (self.state_cache) |*sc| {
             const put_res = sc.put(tokens, w.buf.items, put_opts) catch |err| blk_ram: {

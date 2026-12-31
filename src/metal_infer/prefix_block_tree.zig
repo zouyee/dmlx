@@ -143,6 +143,25 @@ pub const PrefixBlockTree = struct {
         }
     }
 
+    /// Returns the longest cached 16-token block prefix count matching `tokens`
+    /// without mutating LRU timestamps or writing an output slice.
+    pub fn countLongestPrefix(self: *const PrefixBlockTree, tokens: []const u32) usize {
+        const max_blks = tokens.len / BLOCK_TOKENS;
+        var cur_parent: u32 = ROOT_NODE;
+        var cur_hash: u64 = self.model_hash;
+        var matched: usize = 0;
+
+        for (0..max_blks) |bi| {
+            const blk: *const [BLOCK_TOKENS]u32 = tokens[bi * BLOCK_TOKENS ..][0..BLOCK_TOKENS];
+            cur_hash = ChainHash.step(cur_hash, blk);
+            const node_idx = self.findNode(cur_parent, cur_hash, blk) orelse break;
+            if (self.nodes.items[node_idx].global_block_id == paged_kv_mod.COLD_SENTINEL) break;
+            cur_parent = node_idx;
+            matched = bi + 1;
+        }
+        return matched;
+    }
+
     /// Walks the longest cached 16-token prefix of `tokens`, writing global
     /// `block_id`s into `out_block_ids` (and optional chained hashes into `out_hashes`).
     pub fn lookupLongestPrefix(

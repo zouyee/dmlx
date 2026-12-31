@@ -1538,6 +1538,18 @@ pub const PagedKvStore = struct {
         return self.willSessionEvictOnSeal(0, start_block, n_blocks);
     }
 
+    /// Bytes of free physical KV slots already resident in allocated `PageChunk`s
+    /// across all layers (reusable for new blocks without increasing `phys_footprint`).
+    pub fn freeSlotBytes(self: *const PagedKvStore) usize {
+        if (self.layers.len == 0) return 0;
+        var min_free: usize = std.math.maxInt(usize);
+        for (self.layers) |*ly| {
+            min_free = @min(min_free, ly.free_slots.items.len);
+        }
+        if (min_free == std.math.maxInt(usize)) return 0;
+        return min_free *| self.layers.len *| self.geom.blockDataBytes();
+    }
+
     /// Default warm floor kept per layer across `reset()` (4 chunks = 4,096 tokens/layer).
     pub const WARM_CHUNKS_ON_RESET: usize = 4;
 

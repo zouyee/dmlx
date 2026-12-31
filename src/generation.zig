@@ -152,6 +152,10 @@ pub const NativeBatchOps = struct {
         out_counts: []usize,
     ) anyerror!void = null,
     releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,
+    /// Optional hook estimating incremental unified memory (in bytes) required to
+    /// admit `prompt` on a concurrent slot, excluding already-allocated slot state
+    /// and zero-copy resident prefix KV blocks.
+    estimateConcurrentSlotBytes: ?*const fn (ctx: *anyopaque, prompt: []const u32) usize = null,
 };
 
 pub const NativeSampleParams = struct {
