@@ -501,26 +501,20 @@ pub fn handleAnthropicMessages(
     // Submit to engine queue.
     const thinking_off = openai_mod.isThinkingDisabledWith(state, empty_think_override, null);
 
-    var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
-    if (structured) |*sp| {
-        if (thinking_off) sp.startInContent();
-    }
-    defer if (structured) |*sp| sp.deinit();
-
-    const request_config = turn_mod.buildRequestConfig(state, server_config, .{
+    var request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prompt_tokens,
         .model_name = model,
         .max_tokens = max_tokens,
         .temperature = temperature,
         .top_k = top_k,
         .top_p = top_p,
-        .streaming = want_stream or (has_tools and structured != null),
+        .streaming = want_stream,
     });
 
     if (want_stream) {
         status_out.* = 200;
-        try sse_mod.writeSSEHeaders(connection, io);
-        var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
+        try sse_mod.writeSSEHeaders(connection);
+        var sse = sse_mod.SSEWriter{ .connection = connection };
         var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
@@ -555,25 +549,7 @@ pub fn handleAnthropicMessages(
             }
         };
         var sink = Sink{ .ka = &ka, .emitter = &emitter };
-        var stop_reason: []const u8 = "end_turn";
-        const AnthStreamCtx = struct {
-            router: *structured_output.OutputStreamRouter,
-            sink: *Sink,
-            stop_reason: *[]const u8,
-            fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-                const terminal = try c.router.feedEvent(e, c.sink);
-                if (terminal) {
-                    c.stop_reason.* = if (c.router.early_stopped) "end_turn" else turn_mod.mapFinishReason(e.finish_reason, .anthropic);
-                }
-                return terminal;
-            }
-        };
-        var sctx = AnthStreamCtx{ .router = &router, .sink = &sink, .stop_reason = &stop_reason };
-        turn.drainEvents(&sse, &sctx, AnthStreamCtx.onEvent) catch return;
-        if (router.early_stopped) turn.abort();
-
-        ka.stop();
-        turn.waitDoneAndRecordMetrics();
+        const drain = turn.drainRouted(&sse, &ka, &router, &sink, .anthropic) catch return;
         if (!router.early_stopped and turn.req_state.completion.hasError()) {
             const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
             const ev_err = utils_mod.anthropicErrorJsonAlloc(allocator, "api_error", err_msg) catch return;
@@ -588,7 +564,7 @@ pub fn handleAnthropicMessages(
             router.toolFamily(),
             router.toolText(),
             has_tools,
-            stop_reason,
+            drain.finish_reason,
             prompt_tokens.len,
             turn.req_state.cached_prompt_tokens,
             turn.req_state.token_count,
@@ -596,17 +572,21 @@ pub fn handleAnthropicMessages(
         return;
     }
 
+    var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
+    if (structured) |*sp| {
+        if (thinking_off) sp.startInContent();
+        if (has_tools) request_config.streaming = true;
+    }
+    defer if (structured) |*sp| sp.deinit();
+
     var turn: turn_mod.EngineTurn = undefined;
     try turn.start(allocator, io, state, request_config, null, connection);
     defer turn.deinit();
 
-    var dummy_ctx: u8 = 0;
     const collected = try turn.collectTurn(
         .anthropic,
         if (structured != null) &structured.? else null,
         has_tools,
-        null,
-        &dummy_ctx,
     );
     defer allocator.free(collected.text);
     var stop_reason = collected.finish_reason;
@@ -758,7 +738,7 @@ test "AnthropicStreamEmitter streams thinking then text with incrementing indice
     {
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
-        var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
+        var sse = sse_mod.SSEWriter{ .connection = stream };
         var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
@@ -835,7 +815,7 @@ test "AnthropicStreamEmitter holds back split tool_call marker and emits tool_us
     {
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
-        var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
+        var sse = sse_mod.SSEWriter{ .connection = stream };
         var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
@@ -871,7 +851,7 @@ test "AnthropicStreamEmitter flushes false-alarm tool marker as text" {
     {
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
-        var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
+        var sse = sse_mod.SSEWriter{ .connection = stream };
         var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 
@@ -896,7 +876,7 @@ test "AnthropicStreamEmitter guarantees one text block on empty reply" {
     {
         defer _ = std.c.close(fds[1]);
         const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
-        var sse = sse_mod.SSEWriter{ .connection = stream, .io = std.testing.io };
+        var sse = sse_mod.SSEWriter{ .connection = stream };
         var emitter = AnthropicStreamEmitter.init(allocator, &sse);
         defer emitter.deinit();
 

@@ -12,16 +12,13 @@ const HostTensor = @import("host_tensor.zig").HostTensor;
 const gpu_lock = @import("gpu_lock.zig");
 const generation = @import("generation.zig");
 
-/// Tower output for a whole request plus the literal prompt block text.
+/// Tower output for a whole request.
 pub const ProcessedImages = struct {
     data: generation.VisionData, // owned
-    /// Model-native image blocks, in prompt order.
-    blocks_text: []u8, // owned
     n_pads: usize,
 
     pub fn deinit(self: *ProcessedImages, allocator: std.mem.Allocator) void {
         self.data.deinit(allocator);
-        allocator.free(self.blocks_text);
     }
 };
 
@@ -112,13 +109,10 @@ pub fn processImages(
     errdefer allocator.free(blocks);
     for (outs, 0..) |*o, i| blocks[i] = o.block;
 
-    var blocks_text = std.ArrayList(u8).empty;
-    errdefer blocks_text.deinit(allocator);
     var n_pads: usize = 0;
     var identity = std.hash.Wyhash.init(0);
     var identified = true;
     for (outs) |*o| {
-        try appendImageBlock(&blocks_text, allocator, vops.block_format, o.n_pads);
         n_pads += o.n_pads;
         identity.update(std.mem.asBytes(&o.identity));
         identified = identified and o.identity != 0;
@@ -126,7 +120,6 @@ pub fn processImages(
 
     return .{
         .data = .{ .features = features, .blocks = blocks, .identity = if (identified) identity.final() | 1 else 0 },
-        .blocks_text = try blocks_text.toOwnedSlice(allocator),
         .n_pads = n_pads,
     };
 }

@@ -20,7 +20,6 @@ pub const Splitter = struct {
     tool: std.ArrayList(u8) = .empty,
     pending: std.ArrayList(u8) = .empty,
     state: State = .content,
-    thought_header_seen: bool = false,
     tool_response_stop: bool = false,
 
     const State = enum { content, channel_header, reasoning, tool, stopped };
@@ -62,7 +61,6 @@ pub const Splitter = struct {
                     // Header name is e.g. "thought"; route body to reasoning.
                     const hdr = std.mem.trim(u8, buf[pos..nl], " \t\r");
                     self.state = if (std.mem.eql(u8, hdr, "thought")) .reasoning else .content;
-                    self.thought_header_seen = true;
                     pos = nl + 1;
                     continue;
                 }
@@ -144,7 +142,6 @@ pub const Splitter = struct {
                 try self.reasoning.appendSlice(self.allocator, "\n\n");
             }
             self.state = .channel_header;
-            self.thought_header_seen = false;
         } else if (std.mem.eql(u8, m, "<channel|>")) {
             self.state = .content;
         } else if (std.mem.eql(u8, m, "<|tool_call>")) {

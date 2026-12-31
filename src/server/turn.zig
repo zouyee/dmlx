@@ -213,6 +213,55 @@ pub const EngineTurn = struct {
         }
     }
 
+    pub const RoutedDrainResult = struct {
+        finish_reason: []const u8,
+        finished: bool,
+    };
+
+    /// Drain a streaming turn through `router` into `sink` with speculative SSE
+    /// coalescing, early-stop abort, keep-alive stop, and metrics recording.
+    pub fn drainRouted(
+        self: *EngineTurn,
+        sse: *sse_mod.SSEWriter,
+        ka: *KeepAlive,
+        router: *structured_output.OutputStreamRouter,
+        sink: anytype,
+        comptime style: FinishStyle,
+    ) !RoutedDrainResult {
+        const default_reason: []const u8 = if (style == .anthropic) "end_turn" else "stop";
+        var finish_reason = default_reason;
+        var finished = false;
+        const Ctx = struct {
+            router: *structured_output.OutputStreamRouter,
+            sink: @TypeOf(sink),
+            finish_reason: *[]const u8,
+            finished: *bool,
+            fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+                const terminal = try c.router.feedEvent(e, c.sink);
+                if (terminal) {
+                    c.finish_reason.* = if (c.router.early_stopped) default_reason else mapFinishReason(e.finish_reason, style);
+                    c.finished.* = true;
+                }
+                return terminal;
+            }
+        };
+        var ctx = Ctx{
+            .router = router,
+            .sink = sink,
+            .finish_reason = &finish_reason,
+            .finished = &finished,
+        };
+        errdefer {
+            ka.stop();
+            self.waitDoneAndRecordMetrics();
+        }
+        try self.drainEvents(sse, &ctx, Ctx.onEvent);
+        if (router.early_stopped) self.abort();
+        ka.stop();
+        self.waitDoneAndRecordMetrics();
+        return .{ .finish_reason = finish_reason, .finished = finished };
+    }
+
     /// Cancel an in-flight turn and drain queued token events so the engine
     /// stops referencing `req_state` before `deinit()`.
     pub fn abort(self: *EngineTurn) void {
@@ -226,15 +275,13 @@ pub const EngineTurn = struct {
     };
 
     /// Drain a non-streaming turn into an owned buffer, optionally feeding a
-    /// `StructuredSplitter` (with early-stop on tool EOM) or forwarding chunks
-    /// to `on_chunk`. Completes abort + `waitDoneAndRecordMetrics` before return.
+    /// `StructuredSplitter` (with early-stop on tool EOM). Completes abort +
+    /// `waitDoneAndRecordMetrics` before return.
     pub fn collectTurn(
         self: *EngineTurn,
         comptime style: FinishStyle,
         structured: ?*structured_output.StructuredSplitter,
         allow_early_stop: bool,
-        on_chunk: ?*const fn (*anyopaque, []const u8) anyerror!void,
-        on_chunk_ctx: *anyopaque,
     ) !CollectResult {
         var all_text = std.ArrayList(u8).empty;
         errdefer all_text.deinit(self.allocator);
@@ -245,15 +292,12 @@ pub const EngineTurn = struct {
             all_text: *std.ArrayList(u8),
             structured: ?*structured_output.StructuredSplitter,
             allow_early_stop: bool,
-            on_chunk: ?*const fn (*anyopaque, []const u8) anyerror!void,
-            on_chunk_ctx: *anyopaque,
             finish_reason: *[]const u8,
             early_stopped: *bool,
             fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
                 const txt = e.text();
                 if (txt.len > 0) {
                     try c.all_text.appendSlice(c.allocator, txt);
-                    if (c.on_chunk) |cb| try cb(c.on_chunk_ctx, txt);
                     if (c.structured) |sp| {
                         try sp.feed(txt);
                         if (c.allow_early_stop and !e.is_final and sp.shouldStop()) {
@@ -275,13 +319,11 @@ pub const EngineTurn = struct {
             .all_text = &all_text,
             .structured = structured,
             .allow_early_stop = allow_early_stop,
-            .on_chunk = on_chunk,
-            .on_chunk_ctx = on_chunk_ctx,
             .finish_reason = &finish_reason,
             .early_stopped = &early_stopped,
         };
         self.drainEvents(null, &cctx, Ctx.onEvent) catch |err| {
-            if (on_chunk != null or err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory) return err;
         };
         if (early_stopped) self.abort();
         self.waitDoneAndRecordMetrics();
@@ -427,7 +469,7 @@ test "KeepAlive named_event emits SSE data frames safely while batching is activ
     defer _ = std.c.close(fds[1]);
 
     const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } } } };
-    var sse = sse_mod.SSEWriter{ .connection = stream, .io = io };
+    var sse = sse_mod.SSEWriter{ .connection = stream };
     var batch_buf = std.ArrayList(u8).empty;
     defer batch_buf.deinit(alloc);
     sse.beginBatch(&batch_buf, alloc);

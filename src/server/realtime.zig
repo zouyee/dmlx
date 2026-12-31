@@ -32,6 +32,7 @@ const controls_mod = @import("realtime_controls.zig");
 const audio_backend = @import("../audio/backend.zig");
 const gpu_lock = @import("../gpu_lock.zig");
 const generation = @import("../generation.zig");
+const memory_mod = @import("../memory.zig");
 const runtime_config = @import("../runtime_config.zig");
 const tool_calling = @import("../tool_calling.zig");
 const HostTensor = @import("../host_tensor.zig").HostTensor;
@@ -39,11 +40,10 @@ const HostTensor = @import("../host_tensor.zig").HostTensor;
 const ServerState = state_mod.ServerState;
 const RealtimeSession = session_mod.RealtimeSession;
 const OmniGpuWorker = coord_mod.OmniGpuWorker;
-pub const TurnJob = coord_mod.TurnJob;
-pub const PrefetchJob = coord_mod.PrefetchJob;
-pub const TruncateJob = coord_mod.TruncateJob;
-pub const WorkItem = coord_mod.WorkItem;
-pub const TurnCoordinator = coord_mod.TurnCoordinator;
+const TurnJob = coord_mod.TurnJob;
+const PrefetchJob = coord_mod.PrefetchJob;
+const TruncateJob = coord_mod.TruncateJob;
+const TurnCoordinator = coord_mod.TurnCoordinator;
 
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
 const idle_ping_interval_ns: u64 = 30 * std.time.ns_per_s;
@@ -54,7 +54,7 @@ const max_concurrent_realtime_sessions: usize = 4;
 var active_realtime_sessions = std.atomic.Value(usize).init(0);
 
 fn monotonicNs() u64 {
-    return std.c.mach_absolute_time() * 125 / 3;
+    return memory_mod.awakeNowNs();
 }
 
 fn isTransportError(err: anyerror) bool {
@@ -761,7 +761,6 @@ const DuplexWorkerContext = struct {
 
         const CbCtx = struct {
             allocator: std.mem.Allocator,
-            io: std.Io,
             sink: proto.OutSink,
             session: *RealtimeSession,
             coordinator: *TurnCoordinator,
@@ -907,7 +906,6 @@ const DuplexWorkerContext = struct {
 
         var cb_ctx = CbCtx{
             .allocator = allocator,
-            .io = self.io,
             .sink = sink,
             .session = session,
             .coordinator = self.coordinator,
@@ -1075,7 +1073,6 @@ fn trimLookbackBuffer(buf: *std.ArrayList(u8), keep_bytes: usize) void {
 fn clearBargePause(sink: proto.OutSink, session: *RealtimeSession, coordinator: *TurnCoordinator, unfreeze_actions: bool) void {
     session.barge_in_paused = false;
     session.barge_pause_deadline_ns = 0;
-    coordinator.barge_paused.store(false, .release);
     if (unfreeze_actions) coordinator.actions_frozen.store(false, .release);
     sink.setAudioPaused(false, 0);
 }
@@ -1136,7 +1133,6 @@ fn handleIngressAudioChunk(
                     session.barge_speech_bytes = pcm.len;
                     session.barge_in_paused = true;
                     session.barge_pause_deadline_ns = monotonicNs() + max_barge_pause_ns;
-                    coordinator.barge_paused.store(true, .release);
                     coordinator.actions_frozen.store(true, .release);
                     sink.setAudioPaused(true, max_barge_pause_ns / std.time.ns_per_ms);
                 },

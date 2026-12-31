@@ -6,7 +6,6 @@
 
 /// Streaming completion handler.
 const std = @import("std");
-const engine = @import("../engine/root.zig");
 const config_mod = @import("config.zig");
 const json_util = @import("../json_util.zig");
 const utils_mod = @import("utils.zig");
@@ -33,9 +32,9 @@ pub fn handleStreamingCompletion(
     raw_body: []const u8,
 ) !void {
     const req = req_param;
-    try writeSSEHeaders(connection, io);
+    try writeSSEHeaders(connection);
 
-    var sse = SSEWriter{ .connection = connection, .io = io };
+    var sse = SSEWriter{ .connection = connection };
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
     const completion_id = created;
 
@@ -110,33 +109,7 @@ pub fn handleStreamingCompletion(
         .escaped_model = escaped_model.items,
     };
 
-    var finish_reason: []const u8 = "stop";
-    var stream_finished = false;
-    const StreamCtx = struct {
-        router: *structured_output.OutputStreamRouter,
-        sink: *Sink,
-        finish_reason: *[]const u8,
-        stream_finished: *bool,
-        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-            const terminal = try c.router.feedEvent(e, c.sink);
-            if (terminal) {
-                c.finish_reason.* = if (c.router.early_stopped) "stop" else turn_mod.mapFinishReason(e.finish_reason, .openai);
-                c.stream_finished.* = true;
-            }
-            return terminal;
-        }
-    };
-    var sctx = StreamCtx{
-        .router = &router,
-        .sink = &sink,
-        .finish_reason = &finish_reason,
-        .stream_finished = &stream_finished,
-    };
-    turn.drainEvents(&sse, &sctx, StreamCtx.onEvent) catch return;
-    if (router.early_stopped) turn.abort();
-
-    ka.stop();
-    turn.waitDoneAndRecordMetrics();
+    const drain = turn.drainRouted(&sse, &ka, &router, &sink, .openai) catch return;
 
     if (!router.early_stopped and turn.req_state.completion.hasError()) {
         const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
@@ -148,7 +121,7 @@ pub fn handleStreamingCompletion(
         return;
     }
 
-    if (stream_finished) {
+    if (drain.finished) {
         router.flushPending(&sink) catch return;
         var sent_calls = false;
         const tool_text = router.toolText();
@@ -169,7 +142,7 @@ pub fn handleStreamingCompletion(
         }
         if (!sent_calls) {
             if (tool_text.len > 0) sendChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "content", tool_text, null) catch return;
-            sendChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "content", "", finish_reason) catch return;
+            sendChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "content", "", drain.finish_reason) catch return;
         }
         if (include_usage) {
             sendUsageChunk(&sse, allocator, completion_id, created, escaped_model.items, prompt_tokens.len, turn.req_state.token_count, turn.req_state.cached_prompt_tokens) catch return;

@@ -79,10 +79,9 @@ fn handleRequest(
     connection: std.Io.net.Stream,
     server_config: ServerConfig,
 ) !void {
-    const t_handler_enter = std.c.mach_absolute_time();
+    const t_handler_enter = memory_mod.awakeNowNs();
     defer {
-        const t_handler_exit = std.c.mach_absolute_time();
-        const handler_ms = @as(f64, @floatFromInt(t_handler_exit - t_handler_enter)) * 125.0 / 3_000_000.0;
+        const handler_ms = @as(f64, @floatFromInt(memory_mod.awakeNowNs() -| t_handler_enter)) / 1_000_000.0;
         std.log.info("[HTTP] Handler lifetime: {d:.1}ms", .{handler_ms});
     }
     // Use a growable DynamicBuffer instead of a fixed 64KB stack buffer.
@@ -99,7 +98,7 @@ fn handleRequest(
     var header_end_cached: ?usize = null;
     var timed_out = false;
     const max_request_bytes: usize = 16 * 1024 * 1024;
-    const t_http_enter = std.c.mach_absolute_time();
+    const t_http_enter = memory_mod.awakeNowNs();
     var read_start: ?std.Io.Timestamp = null;
     const read_timeout_ns: i96 = 5_000_000_000;
     while (true) {
@@ -185,8 +184,7 @@ fn handleRequest(
             return;
         }
     }
-    const t_read_done = std.c.mach_absolute_time();
-    const read_ms = @as(f64, @floatFromInt(t_read_done - t_http_enter)) * 125.0 / 3_000_000.0;
+    const read_ms = @as(f64, @floatFromInt(memory_mod.awakeNowNs() -| t_http_enter)) / 1_000_000.0;
     const request = dyn_buf.items();
     std.log.info("[HTTP] Request received: {d} bytes (read={d:.1}ms)", .{ dyn_buf.len(), read_ms });
 
@@ -198,8 +196,7 @@ fn handleRequest(
     const route_idx = metrics_mod.Metrics.routeIndex(request);
     var status_code: u16 = 500;
     defer {
-        const t_end = std.c.mach_absolute_time();
-        const dur_ns = @as(u64, @intCast(t_end - t_http_enter)) * 125 / 3;
+        const dur_ns = memory_mod.awakeNowNs() -| t_http_enter;
         metrics_mod.global.recordRequest(route_idx, status_code, dur_ns);
     }
 
@@ -241,7 +238,7 @@ fn handleRequest(
                 status_code = 200;
                 try handleStreamingCompletion(allocator, io, state, connection, server_config, parsed.value, body);
             } else {
-                const t0 = std.c.mach_absolute_time();
+                const t0 = memory_mod.awakeNowNs();
                 var outcome = try openai_mod.executeChatCompletion(allocator, io, state, connection, parsed.value, body, server_config);
                 defer outcome.deinit(allocator);
                 const response = switch (outcome) {
@@ -255,11 +252,11 @@ fn handleRequest(
                     },
                 };
                 defer allocator.free(response);
-                const t1 = std.c.mach_absolute_time();
+                const t1 = memory_mod.awakeNowNs();
                 try writeJsonResponse(connection, io, status_code, response);
-                const t2 = std.c.mach_absolute_time();
-                const gen_ms = @as(f64, @floatFromInt(t1 - t0)) * 125.0 / 3_000_000.0;
-                const write_ms = @as(f64, @floatFromInt(t2 - t1)) * 125.0 / 3_000_000.0;
+                const t2 = memory_mod.awakeNowNs();
+                const gen_ms = @as(f64, @floatFromInt(t1 -| t0)) / 1_000_000.0;
+                const write_ms = @as(f64, @floatFromInt(t2 -| t1)) / 1_000_000.0;
                 std.log.info("[TIMING] executeChatCompletion={d:.1}ms writeResponse={d:.1}ms", .{ gen_ms, write_ms });
             }
         } else {
@@ -615,13 +612,6 @@ pub fn writeAllFd(fd: c_int, data: []const u8) !void {
     utils_mod.writeAllFd(fd, data, 5000) catch return error.WriteFailed;
 }
 
-pub fn streamWriteAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
-    _ = io;
-    // Connections are O_NONBLOCK; route through writeAllFd + pollFd(POLL.OUT)
-    // so EAGAIN never triggers Zig 0.16 std.Io.Threaded errnoBug(.AGAIN).
-    try writeAllFd(stream.socket.handle, data);
-}
-
 /// Concurrent connection handler — runs in its own async fiber.
 /// Owns the connection lifetime (closes on exit).
 pub fn handleConnection(
@@ -631,15 +621,14 @@ pub fn handleConnection(
     connection: std.Io.net.Stream,
     config: ServerConfig,
 ) void {
-    const t_conn_enter = std.c.mach_absolute_time();
+    const t_conn_enter = memory_mod.awakeNowNs();
     // macOS raises SIGPIPE (default disposition: process termination) when a
     // write hits a socket whose peer went away — e.g. an SSE stream aborted
     // mid-flight by the client. SO_NOSIGPIPE turns that into an EPIPE error
     // from write/send instead, which the write paths already propagate.
     setNoSigPipe(connection.socket.handle);
     defer {
-        const t_conn_exit = std.c.mach_absolute_time();
-        const conn_ms = @as(f64, @floatFromInt(t_conn_exit - t_conn_enter)) * 125.0 / 3_000_000.0;
+        const conn_ms = @as(f64, @floatFromInt(memory_mod.awakeNowNs() -| t_conn_enter)) / 1_000_000.0;
         std.log.info("[HTTP] Connection lifetime: {d:.1}ms", .{conn_ms});
     }
     defer connection.close(io);

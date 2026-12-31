@@ -19,7 +19,6 @@
 /// tools, text deltas are buffered and tool-call markup is parsed at end of
 /// stream, so function_call items — never raw markup — reach the client.
 const std = @import("std");
-const engine = @import("../../engine/root.zig");
 const tool_calling_mod = @import("../../tool_calling.zig");
 const config_mod = @import("../config.zig");
 const state_mod = @import("../state.zig");
@@ -32,16 +31,6 @@ const turn_mod = @import("../turn.zig");
 
 pub const translate = @import("translate.zig");
 pub const format = @import("format.zig");
-
-pub const TranslateOutcome = translate.TranslateOutcome;
-pub const translateRequest = translate.translateRequest;
-pub const translateCompactRequest = translate.translateCompactRequest;
-pub const ResponseStatus = format.ResponseStatus;
-pub const statusForFinishReason = format.statusForFinishReason;
-pub const formatResponseJson = format.formatResponseJson;
-pub const buildResponseObject = format.buildResponseObject;
-pub const buildCompactionObject = format.buildCompactionObject;
-pub const buildFailedResponseObject = format.buildFailedResponseObject;
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
@@ -206,6 +195,38 @@ const ResponsesMsgEmitter = struct {
     }
 };
 
+fn sendCompletedResponse(
+    allocator: std.mem.Allocator,
+    state: *ServerState,
+    sse: *sse_mod.SSEWriter,
+    store: bool,
+    resp_id: []const u8,
+    created: u64,
+    model: []const u8,
+    output_json: []const u8,
+    finish_reason: []const u8,
+    prompt_tokens: usize,
+    cached_prompt_tokens: usize,
+    completion_tokens: usize,
+) !void {
+    const final_response = try format.formatResponseJson(
+        allocator,
+        resp_id,
+        created,
+        model,
+        output_json,
+        finish_reason,
+        prompt_tokens,
+        cached_prompt_tokens,
+        completion_tokens,
+    );
+    defer allocator.free(final_response);
+    if (store) try state.response_store.put(resp_id, final_response);
+    const completed_payload = try format.completedPayload(allocator, final_response);
+    defer allocator.free(completed_payload);
+    try sse.sendNamedEvent("response.completed", completed_payload);
+}
+
 fn handleResponsesStream(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -236,9 +257,9 @@ fn handleResponsesStream(
     defer prep.deinit(allocator);
     const prompt_tokens = prep.prepared.tokens;
 
-    try sse_mod.writeSSEHeaders(connection, io);
+    try sse_mod.writeSSEHeaders(connection);
     status_out.* = 200; // SSE headers committed as 200; failures are in-stream events
-    var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
+    var sse = sse_mod.SSEWriter{ .connection = connection };
 
     const escaped_model = try json_util.jsonEscapeAlloc(allocator, req.model);
     defer allocator.free(escaped_model);
@@ -291,25 +312,7 @@ fn handleResponsesStream(
         }
     };
     var sink = Sink{ .msg_emitter = &msg_emitter };
-    var finish_reason: []const u8 = "stop";
-    const RespCtx = struct {
-        router: *structured_output.OutputStreamRouter,
-        sink: *Sink,
-        finish_reason: *[]const u8,
-        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
-            const terminal = try c.router.feedEvent(e, c.sink);
-            if (terminal) {
-                c.finish_reason.* = if (c.router.early_stopped) "stop" else turn_mod.mapFinishReason(e.finish_reason, .openai);
-            }
-            return terminal;
-        }
-    };
-    var rctx = RespCtx{ .router = &router, .sink = &sink, .finish_reason = &finish_reason };
-    try turn.drainEvents(&sse, &rctx, RespCtx.onEvent);
-    if (router.early_stopped) turn.abort();
-
-    ka.stop();
-    turn.waitDoneAndRecordMetrics();
+    const drain = try turn.drainRouted(&sse, &ka, &router, &sink, .openai);
     const req_state = turn.req_state;
 
     if (!router.early_stopped and req_state.completion.hasError()) {
@@ -377,8 +380,11 @@ fn handleResponsesStream(
                         try sse.sendNamedEvent("response.output_item.done", payload);
                     }
 
-                    const final_response = try format.formatResponseJson(
+                    try sendCompletedResponse(
                         allocator,
+                        state,
+                        &sse,
+                        store,
                         resp_id,
                         created,
                         req.model,
@@ -388,11 +394,6 @@ fn handleResponsesStream(
                         req_state.cached_prompt_tokens,
                         req_state.token_count,
                     );
-                    defer allocator.free(final_response);
-                    if (store) try state.response_store.put(resp_id, final_response);
-                    const completed_payload = try format.completedPayload(allocator, final_response);
-                    defer allocator.free(completed_payload);
-                    try sse.sendNamedEvent("response.completed", completed_payload);
                     return;
                 }
             }
@@ -405,22 +406,20 @@ fn handleResponsesStream(
 
     const output_json = try format.buildTextOutputJson(allocator, msg_id, all_text.items);
     defer allocator.free(output_json);
-    const final_response = try format.formatResponseJson(
+    try sendCompletedResponse(
         allocator,
+        state,
+        &sse,
+        store,
         resp_id,
         created,
         req.model,
         output_json,
-        finish_reason,
+        drain.finish_reason,
         prompt_tokens.len,
         req_state.cached_prompt_tokens,
         req_state.token_count,
     );
-    defer allocator.free(final_response);
-    if (store) try state.response_store.put(resp_id, final_response);
-    const completed_payload = try format.completedPayload(allocator, final_response);
-    defer allocator.free(completed_payload);
-    try sse.sendNamedEvent("response.completed", completed_payload);
 }
 
 test {

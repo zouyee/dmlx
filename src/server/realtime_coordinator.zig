@@ -190,7 +190,6 @@ pub const TurnCoordinator = struct {
 
     active_resp_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     active_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    barge_paused: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     actions_frozen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     peer_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     latest_prefetch_gen: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -279,7 +278,6 @@ pub const TurnCoordinator = struct {
 
     fn cancelActiveLocked(self: *TurnCoordinator) void {
         self.active_cancelled.store(true, .release);
-        self.barge_paused.store(false, .release);
         if (self.active_rt_sess) |sess| {
             if (self.active_rt_ops) |ops| ops.requestCancel(sess);
         }
@@ -419,7 +417,6 @@ pub const TurnCoordinator = struct {
             self.pending_turn = null;
             self.active_resp_id.store(turn.resp_id, .release);
             self.active_cancelled.store(false, .release);
-            self.barge_paused.store(false, .release);
             // Unfreeze actions for every new turn unless the turn itself is an emergency stop,
             // so manual commit or text turns after a stop phrase never stay permanently frozen.
             self.actions_frozen.store(turn.freeze_actions, .release);
@@ -440,7 +437,6 @@ pub const TurnCoordinator = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         self.active_resp_id.store(0, .release);
         self.active_cancelled.store(false, .release);
-        self.barge_paused.store(false, .release);
         _ = pthread.pthread_cond_broadcast(&self.cond);
     }
 };

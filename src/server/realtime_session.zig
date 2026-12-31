@@ -82,7 +82,6 @@ pub const LastTurnKvRecord = struct {
 pub const RealtimeSession = struct {
     allocator: std.mem.Allocator,
     instructions: []u8,
-    reasoning_effort: []u8,
     voice: []u8,
     tools_prompt: ?[]u8 = null,
     tools_revision: u64 = 0,
@@ -100,7 +99,6 @@ pub const RealtimeSession = struct {
     aec_enabled: bool = true,
     aec_scratch_buf: std.ArrayList(u8) = .empty,
     vad_enabled: bool = false,
-    vad_silence_ms: u32 = 300,
     vad_create_response: bool = true,
     vad_interrupt_response: bool = true,
     vad_in_speech: bool = false,
@@ -152,15 +150,12 @@ pub const RealtimeSession = struct {
     pub fn init(allocator: std.mem.Allocator) !RealtimeSession {
         const instructions = try allocator.dupe(u8, "You are a real-time macOS desktop assistant. Respond concisely with structured JSON actions.");
         errdefer allocator.free(instructions);
-        const reasoning_effort = try allocator.dupe(u8, "none");
-        errdefer allocator.free(reasoning_effort);
         const voice = try allocator.dupe(u8, "alloy");
         errdefer allocator.free(voice);
         const aec = try aec_mod.DuplexEchoCanceller.init(allocator, 24000);
         return .{
             .allocator = allocator,
             .instructions = instructions,
-            .reasoning_effort = reasoning_effort,
             .voice = voice,
             .aec = aec,
         };
@@ -176,7 +171,6 @@ pub const RealtimeSession = struct {
     pub fn deinit(self: *RealtimeSession) void {
         self.joinStt();
         self.allocator.free(self.instructions);
-        self.allocator.free(self.reasoning_effort);
         self.allocator.free(self.voice);
         if (self.tools_prompt) |tp| self.allocator.free(tp);
         if (self.cached_user_open_toks) |t| self.allocator.free(t);
@@ -285,11 +279,6 @@ pub const RealtimeSession = struct {
             self.instructions = s;
             upd.instructions = null;
         }
-        if (upd.reasoning_effort) |s| {
-            self.allocator.free(self.reasoning_effort);
-            self.reasoning_effort = s;
-            upd.reasoning_effort = null;
-        }
         if (upd.voice) |s| {
             self.allocator.free(self.voice);
             self.voice = s;
@@ -315,9 +304,7 @@ pub const RealtimeSession = struct {
             }
         }
         if (upd.vad_silence_ms) |ms| {
-            const clamped = @max(@as(u32, 100), @min(ms, 5000));
-            self.vad_silence_ms = clamped;
-            self.vad.setMinSilenceMs(clamped);
+            self.vad.setMinSilenceMs(@max(@as(u32, 100), @min(ms, 5000)));
         }
         if (upd.vad_create_response) |cr| self.vad_create_response = cr;
         if (upd.vad_interrupt_response) |ir| self.vad_interrupt_response = ir;

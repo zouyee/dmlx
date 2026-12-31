@@ -14,6 +14,7 @@ const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
 const state_mod = @import("state.zig");
 const vision_prompt = @import("../vision_prompt.zig");
+const memory_mod = @import("../memory.zig");
 const metrics_mod = @import("../metrics.zig");
 const runtime_config = @import("../runtime_config.zig");
 const json_util = @import("../json_util.zig");
@@ -427,7 +428,6 @@ pub fn preparePrompt(
 
     const vops = state.vtable.vision orelse return error.VisionNotSupported;
     var proc = try vision_prompt.processImages(allocator, vops, state.vtable.ptr, ex.images.items);
-    defer allocator.free(proc.blocks_text);
     errdefer proc.data.deinit(allocator);
 
     // Keep each image in its OWN user message so earlier turns remain an exact token prefix.
@@ -1122,7 +1122,7 @@ pub fn executeChatCompletion(
     raw_body: []const u8,
     server_config: ServerConfig,
 ) !ChatOutcome {
-    const t_entry = std.c.mach_absolute_time();
+    const t_entry = memory_mod.awakeNowNs();
 
     if (req_param.stream orelse false) {
         return .{ .err = .{
@@ -1154,23 +1154,19 @@ pub fn executeChatCompletion(
     try turn.start(allocator, io, state, prep.request_config, &prep.prepared.vision, connection);
     defer turn.deinit();
 
-    const t_queued = std.c.mach_absolute_time();
-    const prep_ms = @as(f64, @floatFromInt(t_queued - t_entry)) * 125.0 / 3_000_000.0;
+    const t_queued = memory_mod.awakeNowNs();
+    const prep_ms = @as(f64, @floatFromInt(t_queued -| t_entry)) / 1_000_000.0;
     std.log.info("[HTTP] Request {d} submitted to queue (prepare={d:.1}ms)", .{ turn.req_state.id, prep_ms });
 
-    const t_wait_start = std.c.mach_absolute_time();
-    var dummy_ctx: u8 = 0;
+    const t_wait_start = memory_mod.awakeNowNs();
     const collected = try turn.collectTurn(
         .openai,
         if (structured != null) &structured.? else null,
         prep.has_tools,
-        null,
-        &dummy_ctx,
     );
     defer allocator.free(collected.text);
 
-    const t_wait_end = std.c.mach_absolute_time();
-    const wait_ms = @as(f64, @floatFromInt(t_wait_end - t_wait_start)) * 125.0 / 3_000_000.0;
+    const wait_ms = @as(f64, @floatFromInt(memory_mod.awakeNowNs() -| t_wait_start)) / 1_000_000.0;
     std.log.info("[OpenAI] Token loop done, all_text.len={d}, wait={d:.1}ms", .{ collected.text.len, wait_ms });
 
     const req_state = turn.req_state;

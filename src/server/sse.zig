@@ -8,12 +8,10 @@
 const std = @import("std");
 const http_mod = @import("http.zig");
 const json_util = @import("../json_util.zig");
-const streamWriteAll = http_mod.streamWriteAll;
 const jsonEscapeInto = json_util.jsonEscapeInto;
 
 pub const SSEWriter = struct {
     connection: std.Io.net.Stream,
-    io: std.Io,
     write_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     buf: [4096]u8 = undefined,
     batch_buf: ?*std.ArrayList(u8) = null,
@@ -82,10 +80,9 @@ pub const SSEWriter = struct {
     }
 };
 
-pub fn writeSSEHeaders(connection: std.Io.net.Stream, io: std.Io) !void {
-    try streamWriteAll(
-        connection,
-        io,
+pub fn writeSSEHeaders(connection: std.Io.net.Stream) !void {
+    try http_mod.writeAllFd(
+        connection.socket.handle,
         "HTTP/1.1 200 OK\r\n" ++
             "Content-Type: text/event-stream\r\n" ++
             "Cache-Control: no-cache\r\n" ++

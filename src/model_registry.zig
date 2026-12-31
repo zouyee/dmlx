@@ -15,7 +15,6 @@
 const std = @import("std");
 const generation = @import("generation.zig");
 
-const qwen38_loader = @import("models/qwen38/loader.zig");
 const spec_common = @import("models/common/speculative_common.zig");
 const inkling2_adapter = @import("models/inkling2/adapter.zig");
 const qwen4_adapter = @import("models/qwen4/adapter.zig");
@@ -97,11 +96,6 @@ pub fn detectArchitecture(config_json: []const u8) []const u8 {
         }
     }
     return "LlamaForCausalLM";
-}
-
-/// Convenience re-export for the CLI chat path.
-pub fn Qwen38ConfigFromJson(allocator: std.mem.Allocator, config_json: []const u8) !qwen38_loader.Qwen38Config {
-    return qwen38_loader.parseQwen38Config(allocator, config_json);
 }
 
 pub const RegistryError = error{

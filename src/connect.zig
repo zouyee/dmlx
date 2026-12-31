@@ -13,6 +13,7 @@
 /// pi, dsh), backing up any file it modifies.
 const std = @import("std");
 const catalog = @import("catalog.zig");
+const runtime_config = @import("runtime_config.zig");
 
 const Harness = enum {
     claude_code,
@@ -240,23 +241,8 @@ pub fn liveServerModel(allocator: std.mem.Allocator, io: std.Io, port: u16) ?[]u
 }
 
 fn which(exe: []const u8) bool {
-    const path_c = std.c.getenv("PATH") orelse return false;
-    var it = std.mem.splitScalar(u8, std.mem.span(path_c), ':');
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        const full = std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ dir, exe }) catch continue;
-        if (std.c.access(full.ptr, std.c.X_OK) == 0) return true;
-    }
-    return false;
-}
-
-fn homeDir(buf: []u8) ![]const u8 {
-    const home_c = std.c.getenv("HOME") orelse return error.NoHome;
-    const home = std.mem.span(home_c);
-    if (home.len >= buf.len) return error.NoHome;
-    @memcpy(buf[0..home.len], home);
-    return buf[0..home.len];
+    return runtime_config.findExecutableInPath(exe, &buf) != null;
 }
 
 fn writeFileAll(allocator: std.mem.Allocator, io: std.Io, path: []const u8, data: []const u8) !void {
@@ -299,8 +285,7 @@ fn harnessConfigPath(allocator: std.mem.Allocator, home: []const u8, h: Harness)
 /// Concise 1-line-per-harness output used by `--all` so wiring 5 agents does
 /// not spam 80+ lines of repetitive manual snippets.
 fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, model_id: []const u8, apply: bool) !void {
-    var home_buf: [4096]u8 = undefined;
-    const home = try homeDir(&home_buf);
+    const home = runtime_config.homeDir() orelse return error.NoHome;
     if (h == .dsh) {
         if (apply) {
             try applyDshImpl(allocator, io, home, port, model_id, false);
@@ -331,8 +316,7 @@ fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u1
 }
 
 fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, model_id: []const u8, apply: bool) !u8 {
-    var home_buf: [4096]u8 = undefined;
-    const home = try homeDir(&home_buf);
+    const home = runtime_config.homeDir() orelse return error.NoHome;
 
     switch (h) {
         .claude_code => {

@@ -7,6 +7,7 @@
 /// Shared server utilities (error JSON envelopes and non-blocking socket I/O).
 const std = @import("std");
 const json_util = @import("../json_util.zig");
+const memory_mod = @import("../memory.zig");
 
 /// Build an OpenAI-style `{"error":{"message":...,"type":...,"code":...}}` JSON body.
 pub fn errorJsonAlloc(
@@ -48,9 +49,7 @@ pub fn anthropicErrorJsonAlloc(allocator: std.mem.Allocator, err_type: []const u
 }
 
 pub fn monotonicMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    return @intCast(memory_mod.awakeNowNs() / std.time.ns_per_ms);
 }
 
 /// Write all bytes to a non-blocking fd with `poll(POLL.OUT)` backoff up to `timeout_ms`.

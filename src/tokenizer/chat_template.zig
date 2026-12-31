@@ -614,14 +614,13 @@ pub const ChatTemplate = struct {
         var first_tool_name: ?[]const u8 = null;
         if (messages.len > 0 and (std.mem.eql(u8, messages[0].role, "system") or std.mem.eql(u8, messages[0].role, "developer"))) {
             if (messages[0].content.len > 0) {
-                var norm_sys = std.ArrayList(u8).empty;
-                defer norm_sys.deinit(self.allocator);
-                try tool_calling.appendMuseEscaped(&norm_sys, self.allocator, messages[0].content, .system, true);
-                has_custom_strength = std.ascii.indexOfIgnoreCase(norm_sys.items, "reasoning strength:") != null;
-                has_tool_defs = std.mem.indexOf(u8, norm_sys.items, "// Function schemas") != null;
-                first_tool_name = extractFirstMuseToolName(messages[0].content);
                 try result.appendSlice(self.allocator, "\n\n");
-                try result.appendSlice(self.allocator, norm_sys.items);
+                const sys_start = result.items.len;
+                try tool_calling.appendMuseEscaped(result, self.allocator, messages[0].content, .system, true);
+                const norm_sys = result.items[sys_start..];
+                has_custom_strength = std.ascii.indexOfIgnoreCase(norm_sys, "reasoning strength:") != null;
+                has_tool_defs = std.mem.indexOf(u8, norm_sys, "// Function schemas") != null;
+                first_tool_name = extractFirstMuseToolName(messages[0].content);
             }
             start_idx = 1;
         }

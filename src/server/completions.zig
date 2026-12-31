@@ -284,8 +284,6 @@ const GenResult = struct {
     }
 };
 
-/// `on_token` (streaming path) is called with each non-empty token text as
-/// it arrives; null = accumulate only.
 fn runPrompt(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -294,9 +292,6 @@ fn runPrompt(
     server_config: ServerConfig,
     req: ParsedRequest,
     prompt_text: []const u8,
-    streaming: bool,
-    on_token: ?*const fn (ctx: *anyopaque, token_text: []const u8) anyerror!void,
-    on_token_ctx: *anyopaque,
 ) !GenResult {
     // Raw tokenization — no chat template, no special tokens.
     const prompt_tokens = try state.tokenizer_strategy.encode(prompt_text, false, allocator);
@@ -311,14 +306,14 @@ fn runPrompt(
         .top_p = req.top_p,
         .seed = req.seed,
         .stop_strings = req.stop,
-        .streaming = streaming,
+        .streaming = false,
     });
 
     var turn: turn_mod.EngineTurn = undefined;
     try turn.start(allocator, io, state, request_config, null, connection);
     defer turn.deinit();
 
-    const collected = try turn.collectTurn(.openai, null, false, on_token, on_token_ctx);
+    const collected = try turn.collectTurn(.openai, null, false);
 
     if (turn.req_state.completion.hasError()) {
         allocator.free(collected.text);
@@ -342,11 +337,9 @@ fn runPrompt(
 }
 
 fn appendChoiceJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, index: usize, text: []const u8, finish_reason: []const u8) !void {
-    const escaped = try json_util.jsonEscapeAlloc(allocator, text);
-    defer allocator.free(escaped);
-    try out.print(allocator,
-        \\{{"text":"{s}","index":{d},"finish_reason":"{s}","logprobs":null}}
-    , .{ escaped, index, finish_reason });
+    try out.appendSlice(allocator, "{\"text\":\"");
+    try jsonEscapeInto(out, allocator, text);
+    try out.print(allocator, "\",\"index\":{d},\"finish_reason\":\"{s}\",\"logprobs\":null}}", .{ index, finish_reason });
 }
 
 pub fn handleCompletions(
@@ -385,7 +378,7 @@ pub fn handleCompletions(
     var total_prompt: usize = 0;
     var total_completion: usize = 0;
     for (req.prompts, 0..) |prompt_text, i| {
-        var result = try runPrompt(allocator, io, state, connection, server_config, req, prompt_text, false, null, undefined);
+        var result = try runPrompt(allocator, io, state, connection, server_config, req, prompt_text);
         defer result.deinit(allocator);
         if (result.err) |err_msg| {
             const err_body = try utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg);
@@ -414,29 +407,6 @@ pub fn handleCompletions(
 // Streaming: one SSE chunk per token with the text_completion shape,
 // then [DONE]. Batch prompts stream sequentially, index per prompt.
 // ------------------------------------------------------------------
-
-const StreamCtx = struct {
-    sse: *sse_mod.SSEWriter,
-    allocator: std.mem.Allocator,
-    completion_id: []const u8,
-    created: u64,
-    model_escaped: []const u8,
-    index: usize,
-    chunk_buf: std.ArrayList(u8) = .empty,
-    failed: bool = false,
-};
-
-fn streamTokenCb(ctx_ptr: *anyopaque, token_text: []const u8) anyerror!void {
-    const ctx: *StreamCtx = @ptrCast(@alignCast(ctx_ptr));
-    formatStreamChunkInto(&ctx.chunk_buf, ctx.allocator, ctx.completion_id, ctx.created, ctx.model_escaped, ctx.index, token_text, null) catch {
-        ctx.failed = true;
-        return error.StreamChunkFailed;
-    };
-    ctx.sse.sendEvent(ctx.chunk_buf.items) catch {
-        ctx.failed = true;
-        return error.StreamSendFailed;
-    };
-}
 
 /// Format one streaming chunk into reusable `out` (zero steady-state allocations).
 fn formatStreamChunkInto(
@@ -476,9 +446,9 @@ fn handleCompletionsStream(
     created: u64,
     status_out: *u16,
 ) !void {
-    try sse_mod.writeSSEHeaders(connection, io);
+    try sse_mod.writeSSEHeaders(connection);
     status_out.* = 200; // SSE headers committed; failures are in-stream events
-    var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
+    var sse = sse_mod.SSEWriter{ .connection = connection };
 
     const escaped_model = try json_util.jsonEscapeAlloc(allocator, req.model);
     defer allocator.free(escaped_model);
@@ -486,7 +456,50 @@ fn handleCompletionsStream(
     var chunk_buf = std.ArrayList(u8).empty;
     defer chunk_buf.deinit(allocator);
 
+    const StreamCtx = struct {
+        sse: *sse_mod.SSEWriter,
+        allocator: std.mem.Allocator,
+        completion_id: []const u8,
+        created: u64,
+        model_escaped: []const u8,
+        index: usize,
+        chunk_buf: *std.ArrayList(u8),
+        finish_reason: []const u8 = "stop",
+
+        fn onEvent(c: *@This(), e: *const engine.TokenEvent) !bool {
+            const txt = e.text();
+            if (txt.len > 0) {
+                try formatStreamChunkInto(c.chunk_buf, c.allocator, c.completion_id, c.created, c.model_escaped, c.index, txt, null);
+                try c.sse.sendEvent(c.chunk_buf.items);
+            }
+            if (e.is_final) {
+                c.finish_reason = turn_mod.mapFinishReason(e.finish_reason, .openai);
+                return true;
+            }
+            return false;
+        }
+    };
+
     for (req.prompts, 0..) |prompt_text, i| {
+        const prompt_tokens = try state.tokenizer_strategy.encode(prompt_text, false, allocator);
+        defer allocator.free(prompt_tokens);
+
+        const request_config = turn_mod.buildRequestConfig(state, server_config, .{
+            .prompt_tokens = prompt_tokens,
+            .model_name = req.model,
+            .max_tokens = req.max_tokens,
+            .temperature = req.temperature,
+            .top_k = req.top_k,
+            .top_p = req.top_p,
+            .seed = req.seed,
+            .stop_strings = req.stop,
+            .streaming = true,
+        });
+
+        var turn: turn_mod.EngineTurn = undefined;
+        try turn.start(allocator, io, state, request_config, null, connection);
+        defer turn.deinit();
+
         var ctx = StreamCtx{
             .sse = &sse,
             .allocator = allocator,
@@ -494,16 +507,13 @@ fn handleCompletionsStream(
             .created = created,
             .model_escaped = escaped_model,
             .index = i,
-            .chunk_buf = chunk_buf,
+            .chunk_buf = &chunk_buf,
         };
-        defer chunk_buf = ctx.chunk_buf;
-        var result = runPrompt(allocator, io, state, connection, server_config, req, prompt_text, true, &streamTokenCb, &ctx) catch |err| {
-            if (ctx.failed) return err; // connection is gone; give up
-            return err;
-        };
-        defer result.deinit(allocator);
+        try turn.drainEvents(&sse, &ctx, StreamCtx.onEvent);
+        turn.waitDoneAndRecordMetrics();
 
-        if (result.err) |err_msg| {
+        if (turn.req_state.completion.hasError()) {
+            const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
             const err_chunk = try utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg);
             defer allocator.free(err_chunk);
             try sse.sendEvent(err_chunk);
@@ -511,8 +521,8 @@ fn handleCompletionsStream(
             return;
         }
 
-        try formatStreamChunkInto(&ctx.chunk_buf, allocator, completion_id, created, escaped_model, i, "", result.finish_reason);
-        try sse.sendEvent(ctx.chunk_buf.items);
+        try formatStreamChunkInto(&chunk_buf, allocator, completion_id, created, escaped_model, i, "", ctx.finish_reason);
+        try sse.sendEvent(chunk_buf.items);
     }
     try sse.sendEvent("[DONE]");
 }

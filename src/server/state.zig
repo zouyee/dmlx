@@ -191,18 +191,18 @@ pub const ServerState = struct {
     pub fn warmupNativeDecode(self: *const ServerState) void {
         const nd = self.vtable.native_decode orelse return;
         if (!runtime_config.startupWarmupEnabled()) return;
-        const t0 = std.c.mach_absolute_time();
+        const t0 = memory_mod.awakeNowNs();
         const dummy_toks = [_]u32{ 1, 1 };
         _ = nd.forward(self.vtable.ptr, &dummy_toks, null) catch |err| {
             std.log.warn("[startup] warmup forward skipped: {}", .{err});
         };
-        const t1 = std.c.mach_absolute_time();
+        const t1 = memory_mod.awakeNowNs();
         nd.reset(self.vtable.ptr) catch |err| {
             std.log.warn("[startup] warmup reset failed: {}", .{err});
         };
-        const t2 = std.c.mach_absolute_time();
-        const fwd_ms: f64 = @as(f64, @floatFromInt(t1 - t0)) / 24000.0;
-        const rst_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
+        const t2 = memory_mod.awakeNowNs();
+        const fwd_ms: f64 = @as(f64, @floatFromInt(t1 -| t0)) / 1_000_000.0;
+        const rst_ms: f64 = @as(f64, @floatFromInt(t2 -| t1)) / 1_000_000.0;
         std.log.info("[startup] warmed up native Metal pipelines in {d:.1} ms (forward={d:.1} ms, reset={d:.1} ms)", .{ fwd_ms + rst_ms, fwd_ms, rst_ms });
     }
 
@@ -344,12 +344,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     if (stop_tokens.len == 0) {
         if (gguf_eos_id) |eos| {
             stop_tokens = try allocator.dupe(u32, &.{eos});
-        } else if (std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration")) {
-            var qwen_cfg = try model_registry_mod.Qwen38ConfigFromJson(allocator, config_content);
-            defer qwen_cfg.deinit();
-            if (qwen_cfg.eos_token_ids.len > 0) {
-                stop_tokens = try allocator.dupe(u32, qwen_cfg.eos_token_ids);
-            }
         } else {
             stop_tokens = try parseEosTokenIds(allocator, config_content);
         }
