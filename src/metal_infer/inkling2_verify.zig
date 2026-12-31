@@ -154,12 +154,10 @@ pub const Ink2VisitStateView = extern struct {
     prefix_nbytes: usize = 0,
     prefix_len: i32 = 0,
     prefix_cap: i32 = 0,
-    is_affine8: i32 = 0,
-    k_scales_ptr: ?*anyopaque = null,
-    k_biases_ptr: ?*anyopaque = null,
-    v_scales_ptr: ?*anyopaque = null,
-    v_biases_ptr: ?*anyopaque = null,
-    sb_nbytes: usize = 0,
+    kv_is_q8: u8 = 0,
+    k_meta_ptr: ?*anyopaque = null,
+    v_meta_ptr: ?*anyopaque = null,
+    meta_nbytes: usize = 0,
     state_epoch: u64 = 0,
 };
 
@@ -398,11 +396,11 @@ const Ink2EngineImpl = struct {
     p_post_mlp_conv_res: ?*anyopaque = null,
     p_commit_conv_batch: ?*anyopaque = null,
     p_commit_kv: ?*anyopaque = null,
-    p_commit_kv_affine8_g64: ?*anyopaque = null,
+    p_commit_kv_q8_gs32: ?*anyopaque = null,
     p_tree_accept_gpu: ?*anyopaque = null,
     p_commit_conv_batch_gpu: ?*anyopaque = null,
     p_commit_kv_gpu: ?*anyopaque = null,
-    p_commit_kv_affine8_g64_gpu: ?*anyopaque = null,
+    p_commit_kv_q8_gs32_gpu: ?*anyopaque = null,
     fallback_sampler: lmhead_mod.FallbackLogitsSampler = .{},
 
     // Prefill pipelines
@@ -426,10 +424,10 @@ const Ink2EngineImpl = struct {
     p_pf_moe_reduce_vec4: ?*anyopaque = null,
     p_pf_commit_conv: ?*anyopaque = null,
     p_pf_commit_kv: ?*anyopaque = null,
-    p_pf_rel_block_sdpa_affine8_g64: ?*anyopaque = null,
-    p_pf_commit_kv_affine8_g64: ?*anyopaque = null,
-    p_rel_tree_sdpa_affine8_g64: ?*anyopaque = null,
-    p_rel_tree_sdpa_affine8_g64_coop_split: ?*anyopaque = null,
+    p_pf_rel_block_sdpa_q8_gs32: ?*anyopaque = null,
+    p_pf_commit_kv_q8_gs32: ?*anyopaque = null,
+    p_rel_tree_sdpa_q8_gs32: ?*anyopaque = null,
+    p_rel_tree_sdpa_q8_gs32_coop_split: ?*anyopaque = null,
 
     // Dims & hyperparams
     num_physical_layers: i32 = 0,
@@ -536,10 +534,8 @@ const Ink2EngineImpl = struct {
     v_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
     pk_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
     pv_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
-    ks_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
-    kb_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
-    vs_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
-    vb_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
+    km_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
+    vm_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
     conv_slab_wrap: [MAX_BATCH_SLOTS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** MAX_BATCH_SLOTS,
 
     // Lazy prefill scratch
@@ -670,10 +666,8 @@ const Ink2EngineImpl = struct {
         for (&self.v_wrap) |*row| for (row) |*c| c.deinit();
         for (&self.pk_wrap) |*row| for (row) |*c| c.deinit();
         for (&self.pv_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.ks_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.kb_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.vs_wrap) |*row| for (row) |*c| c.deinit();
-        for (&self.vb_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.km_wrap) |*row| for (row) |*c| c.deinit();
+        for (&self.vm_wrap) |*row| for (row) |*c| c.deinit();
         for (&self.conv_slab_wrap) |*c| c.deinit();
         for (&self.tape) |*t| t.deinit();
 
@@ -1325,8 +1319,8 @@ fn encodeVisit(
         const part_ml_off = slot * sdpa_ml_stride;
         const part_o_off = slot * sdpa_o_stride;
 
-        const ck = eng.k_wrap[slot][log_u].wrap(dev, vs.k_slab_ptr, vs.slab_nbytes);
-        const cv = eng.v_wrap[slot][log_u].wrap(dev, vs.v_slab_ptr, vs.slab_nbytes);
+        const ck = eng.k_wrap[slot][log_u].wrapEpoch(dev, vs.k_slab_ptr, vs.slab_nbytes, vs.state_epoch);
+        const cv = eng.v_wrap[slot][log_u].wrapEpoch(dev, vs.v_slab_ptr, vs.slab_nbytes, vs.state_epoch);
         var pk = ck;
         var pv = cv;
         const prefix_len: u32 = if (vs.prefix_len > 0 and vs.prefix_k_ptr != null and vs.prefix_v_ptr != null)
@@ -1341,22 +1335,19 @@ fn encodeVisit(
         const window: u32 = if (local) @intCast(eng.sliding_window) else 0;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.hd)));
 
-        if (vs.is_affine8 != 0 and vs.k_scales_ptr != null and vs.k_biases_ptr != null and
-            vs.v_scales_ptr != null and vs.v_biases_ptr != null and
-            ck.buf != null and cv.buf != null and eng.p_rel_tree_sdpa_affine8_g64 != null)
+        if (vs.kv_is_q8 != 0 and vs.k_meta_ptr != null and vs.v_meta_ptr != null and
+            ck.buf != null and cv.buf != null and eng.p_rel_tree_sdpa_q8_gs32 != null)
         {
-            const ks_b = eng.ks_wrap[slot][log_u].wrap(dev, vs.k_scales_ptr, vs.sb_nbytes);
-            const kb_b = eng.kb_wrap[slot][log_u].wrap(dev, vs.k_biases_ptr, vs.sb_nbytes);
-            const vs_b = eng.vs_wrap[slot][log_u].wrap(dev, vs.v_scales_ptr, vs.sb_nbytes);
-            const vb_b = eng.vb_wrap[slot][log_u].wrap(dev, vs.v_biases_ptr, vs.sb_nbytes);
-            if (ks_b.buf != null and kb_b.buf != null and vs_b.buf != null and vb_b.buf != null) {
-                const use_a8_coop = (sL >= 1 and sL <= 8 and vs.cache_offset >= 512 and
-                    eng.nh == eng.nkv * 3 and eng.p_rel_tree_sdpa_affine8_g64_coop_split != null);
+            const km_b = eng.km_wrap[slot][log_u].wrapEpoch(dev, vs.k_meta_ptr, vs.meta_nbytes, vs.state_epoch);
+            const vm_b = eng.vm_wrap[slot][log_u].wrapEpoch(dev, vs.v_meta_ptr, vs.meta_nbytes, vs.state_epoch);
+            if (km_b.buf != null and vm_b.buf != null) {
+                const use_q8_coop = (sL >= 1 and sL <= 8 and vs.cache_offset >= 512 and
+                    eng.nh == eng.nkv * 3 and eng.p_rel_tree_sdpa_q8_gs32_coop_split != null);
                 const ce = vc.CmdEncoder.init(enc, ec);
-                if (use_a8_coop) {
+                if (use_q8_coop) {
                     const n_splits: u32 = if (vs.cache_offset >= 3072) 16 else 8;
-                    const a8_sprm = [16]u32{ @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), @intCast(eng.d_rel), @intCast(eng.rel_extent), sLu, @intCast(vs.cache_cap), @intCast(vs.cache_start), @intCast(vs.cache_offset), window, @intCast(qrg_rows), @intCast(lb.in_q + lb.in_r), @intCast(lb.in_q + lb.in_r + lb.in_gate), vc.f32Bits(scale), if (local) 1 else 0, n_splits };
-                    ce.runTg(eng.p_rel_tree_sdpa_affine8_g64_coop_split, .{ vc.bo(eng.buf_qt, qt_off), vc.bo(eng.buf_rel, rel_off), ck, ks_b, kb_b, cv, vs_b, vb_b, vc.bo(tp.tk, tk_off), vc.bo(tp.tv, tk_off), lb.rel_logits_proj_bf16, vc.bo(eng.buf_qrg, qrg_off), tprm_buf, vc.bo(eng.buf_sdpa_part_m, part_ml_off), vc.bo(eng.buf_sdpa_part_l, part_ml_off), vc.bo(eng.buf_sdpa_part_o, part_o_off), a8_sprm }, .{ 1, @intCast(eng.nkv), n_splits }, .{ sLu * 32, 1, 1 });
+                    const q8_sprm = [16]u32{ @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), @intCast(eng.d_rel), @intCast(eng.rel_extent), sLu, @intCast(vs.cache_cap), @intCast(vs.cache_start), @intCast(vs.cache_offset), window, @intCast(qrg_rows), @intCast(lb.in_q + lb.in_r), @intCast(lb.in_q + lb.in_r + lb.in_gate), vc.f32Bits(scale), if (local) 1 else 0, n_splits };
+                    ce.runTg(eng.p_rel_tree_sdpa_q8_gs32_coop_split, .{ vc.bo(eng.buf_qt, qt_off), vc.bo(eng.buf_rel, rel_off), ck, km_b, cv, vm_b, vc.bo(tp.tk, tk_off), vc.bo(tp.tv, tk_off), lb.rel_logits_proj_bf16, vc.bo(eng.buf_qrg, qrg_off), tprm_buf, vc.bo(eng.buf_sdpa_part_m, part_ml_off), vc.bo(eng.buf_sdpa_part_l, part_ml_off), vc.bo(eng.buf_sdpa_part_o, part_o_off), q8_sprm }, .{ 1, @intCast(eng.nkv), n_splits }, .{ sLu * 32, 1, 1 });
                     split_n[slot] = n_splits;
                     split_sL[slot] = sL;
                     split_qrg_off[slot] = qrg_off;
@@ -1364,8 +1355,8 @@ fn encodeVisit(
                     any_split = true;
                     continue;
                 }
-                const a8_prm = [15]u32{ @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), @intCast(eng.d_rel), @intCast(eng.rel_extent), sLu, @intCast(vs.cache_cap), @intCast(vs.cache_start), @intCast(vs.cache_offset), window, @intCast(qrg_rows), @intCast(lb.in_q + lb.in_r), @intCast(lb.in_q + lb.in_r + lb.in_gate), vc.f32Bits(scale), if (local) 1 else 0 };
-                ce.runTg(eng.p_rel_tree_sdpa_affine8_g64, .{ vc.bo(eng.buf_qt, qt_off), vc.bo(eng.buf_rel, rel_off), ck, ks_b, kb_b, cv, vs_b, vb_b, vc.bo(tp.tk, tk_off), vc.bo(tp.tv, tk_off), lb.rel_logits_proj_bf16, vc.bo(eng.buf_qrg, qrg_off), tprm_buf, vc.bo(eng.buf_attn_gated_h, gated_off), a8_prm }, .{ @intCast(eng.nh), sLu, 1 }, .{ 128, 1, 1 });
+                const q8_prm = [15]u32{ @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), @intCast(eng.d_rel), @intCast(eng.rel_extent), sLu, @intCast(vs.cache_cap), @intCast(vs.cache_start), @intCast(vs.cache_offset), window, @intCast(qrg_rows), @intCast(lb.in_q + lb.in_r), @intCast(lb.in_q + lb.in_r + lb.in_gate), vc.f32Bits(scale), if (local) 1 else 0 };
+                ce.runTg(eng.p_rel_tree_sdpa_q8_gs32, .{ vc.bo(eng.buf_qt, qt_off), vc.bo(eng.buf_rel, rel_off), ck, km_b, cv, vm_b, vc.bo(tp.tk, tk_off), vc.bo(tp.tv, tk_off), lb.rel_logits_proj_bf16, vc.bo(eng.buf_qrg, qrg_off), tprm_buf, vc.bo(eng.buf_attn_gated_h, gated_off), q8_prm }, .{ @intCast(eng.nh), sLu, 1 }, .{ 128, 1, 1 });
                 continue;
             }
         }
@@ -1599,41 +1590,36 @@ fn encodeInk2CommitVisitsBatch(
             const row_off: usize = @intCast(slot_row_off[slot]);
             const plen: u32 = if (gpu_driven) 0 else slot_path_len.?[slot];
 
-            const ck = eng.k_wrap[slot][v].wrap(dev, vs.k_slab_ptr, vs.slab_nbytes);
-            const cv = eng.v_wrap[slot][v].wrap(dev, vs.v_slab_ptr, vs.slab_nbytes);
+            const ck = eng.k_wrap[slot][v].wrapEpoch(dev, vs.k_slab_ptr, vs.slab_nbytes, vs.state_epoch);
+            const cv = eng.v_wrap[slot][v].wrapEpoch(dev, vs.v_slab_ptr, vs.slab_nbytes, vs.state_epoch);
             if (ck.buf != null and cv.buf != null) {
                 const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
                 const tk_off = row_off * @as(usize, @intCast(eng.nkv)) * @as(usize, @intCast(eng.hd)) * 2;
-                const use_affine8 = vs.is_affine8 != 0 and vs.k_scales_ptr != null and vs.k_biases_ptr != null and
-                    vs.v_scales_ptr != null and vs.v_biases_ptr != null and
-                    (if (gpu_driven) eng.p_commit_kv_affine8_g64_gpu != null else eng.p_commit_kv_affine8_g64 != null);
-                if (use_affine8) {
-                    const ks_b = eng.ks_wrap[slot][v].wrap(dev, vs.k_scales_ptr, vs.sb_nbytes);
-                    const kb_b = eng.kb_wrap[slot][v].wrap(dev, vs.k_biases_ptr, vs.sb_nbytes);
-                    const vs_b = eng.vs_wrap[slot][v].wrap(dev, vs.v_scales_ptr, vs.sb_nbytes);
-                    const vb_b = eng.vb_wrap[slot][v].wrap(dev, vs.v_biases_ptr, vs.sb_nbytes);
-                    if (ks_b.buf != null and kb_b.buf != null and vs_b.buf != null and vb_b.buf != null) {
+                const use_q8 = vs.kv_is_q8 != 0 and vs.k_meta_ptr != null and vs.v_meta_ptr != null and
+                    (if (gpu_driven) eng.p_commit_kv_q8_gs32_gpu != null else eng.p_commit_kv_q8_gs32 != null);
+                if (use_q8) {
+                    const km_b = eng.km_wrap[slot][v].wrapEpoch(dev, vs.k_meta_ptr, vs.meta_nbytes, vs.state_epoch);
+                    const vm_b = eng.vm_wrap[slot][v].wrapEpoch(dev, vs.v_meta_ptr, vs.meta_nbytes, vs.state_epoch);
+                    if (km_b.buf != null and vm_b.buf != null) {
                         if (n_disp == dispatches.len) {
                             shim.dispatchBatch(enc, dispatches[0..n_disp]);
                             n_disp = 0;
                         }
                         prm_buf[n_disp] = .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), @intCast(tail_len), plen, 0 };
                         var d = shim.Dispatch{
-                            .pso = if (gpu_driven) eng.p_commit_kv_affine8_g64_gpu else eng.p_commit_kv_affine8_g64,
-                            .grid = .{ 2, @intCast(eng.nkv), 1 },
+                            .pso = if (gpu_driven) eng.p_commit_kv_q8_gs32_gpu else eng.p_commit_kv_q8_gs32,
+                            .grid = .{ 4, @intCast(eng.nkv), 1 },
                             .tg = .{ 32, 1, 1 },
                         };
                         d.setBuf(0, ck.buf, ck.offset);
-                        d.setBuf(1, ks_b.buf, ks_b.offset);
-                        d.setBuf(2, kb_b.buf, kb_b.offset);
-                        d.setBuf(3, cv.buf, cv.offset);
-                        d.setBuf(4, vs_b.buf, vs_b.offset);
-                        d.setBuf(5, vb_b.buf, vb_b.offset);
-                        d.setBuf(6, tp.tk, tk_off);
-                        d.setBuf(7, tp.tv, tk_off);
-                        d.setBuf(8, pbuf, 0);
-                        d.setBytesSlice(9, &prm_buf[n_disp], (if (gpu_driven) @as(usize, 4) else 5) * @sizeOf(u32));
-                        if (gpu_driven) d.setBuf(10, eng.buf_acc_meta, 0);
+                        d.setBuf(1, km_b.buf, km_b.offset);
+                        d.setBuf(2, cv.buf, cv.offset);
+                        d.setBuf(3, vm_b.buf, vm_b.offset);
+                        d.setBuf(4, tp.tk, tk_off);
+                        d.setBuf(5, tp.tv, tk_off);
+                        d.setBuf(6, pbuf, 0);
+                        d.setBytesSlice(7, &prm_buf[n_disp], (if (gpu_driven) @as(usize, 4) else 5) * @sizeOf(u32));
+                        if (gpu_driven) d.setBuf(8, eng.buf_acc_meta, 0);
                         dispatches[n_disp] = d;
                         n_disp += 1;
                     }
@@ -1729,7 +1715,7 @@ fn verifyTreeBatchImpl(
         eng.p_tree_accept_gpu != null and
         eng.p_commit_conv_batch_gpu != null and
         eng.p_commit_kv_gpu != null and
-        eng.p_commit_kv_affine8_g64_gpu != null;
+        eng.p_commit_kv_q8_gs32_gpu != null;
 
     if (fuse_gpu_commit) {
         const s0_len: usize = @intCast(slot_L[0]);
@@ -2169,8 +2155,8 @@ fn encodeVisitPf(
     maybeBarrier(enc, prof);
 
     // 6. Causal SDPA + sigmoid gate
-    const kv_ck = eng.k_wrap[0][log_u].wrap(dev, vs.k_slab_ptr, vs.slab_nbytes);
-    const kv_cv = eng.v_wrap[0][log_u].wrap(dev, vs.v_slab_ptr, vs.slab_nbytes);
+    const kv_ck = eng.k_wrap[0][log_u].wrapEpoch(dev, vs.k_slab_ptr, vs.slab_nbytes, vs.state_epoch);
+    const kv_cv = eng.v_wrap[0][log_u].wrapEpoch(dev, vs.v_slab_ptr, vs.slab_nbytes, vs.state_epoch);
     var kv_pk = kv_ck;
     var kv_pv = kv_cv;
     const kv_prefix_len: u32 = if (vs.prefix_len > 0 and vs.prefix_k_ptr != null and vs.prefix_v_ptr != null)
@@ -2182,11 +2168,9 @@ fn encodeVisitPf(
         kv_pk = eng.pk_wrap[0][log_u].wrap(dev, vs.prefix_k_ptr, vs.prefix_nbytes);
         kv_pv = eng.pv_wrap[0][log_u].wrap(dev, vs.prefix_v_ptr, vs.prefix_nbytes);
     }
-    var kv_ks: vc.BufSlice = .{};
-    var kv_kb: vc.BufSlice = .{};
-    var kv_vs: vc.BufSlice = .{};
-    var kv_vb: vc.BufSlice = .{};
-    var kv_is_a8 = false;
+    var kv_km: vc.BufSlice = .{};
+    var kv_vm: vc.BufSlice = .{};
+    var kv_is_q8 = false;
     {
         const window: u32 = if (local) @intCast(eng.sliding_window) else 0;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.hd)));
@@ -2209,22 +2193,19 @@ fn encodeVisitPf(
             kv_prefix_len,
             kv_prefix_cap,
         };
-        const use_a8 = vs.is_affine8 != 0 and vs.k_scales_ptr != null and vs.k_biases_ptr != null and
-            vs.v_scales_ptr != null and vs.v_biases_ptr != null and
+        const use_q8 = vs.kv_is_q8 != 0 and vs.k_meta_ptr != null and vs.v_meta_ptr != null and
             kv_ck.buf != null and kv_cv.buf != null and
-            eng.p_pf_rel_block_sdpa_affine8_g64 != null and eng.p_pf_commit_kv_affine8_g64 != null;
-        if (use_a8) {
-            kv_ks = eng.ks_wrap[0][log_u].wrap(dev, vs.k_scales_ptr, vs.sb_nbytes);
-            kv_kb = eng.kb_wrap[0][log_u].wrap(dev, vs.k_biases_ptr, vs.sb_nbytes);
-            kv_vs = eng.vs_wrap[0][log_u].wrap(dev, vs.v_scales_ptr, vs.sb_nbytes);
-            kv_vb = eng.vb_wrap[0][log_u].wrap(dev, vs.v_biases_ptr, vs.sb_nbytes);
+            eng.p_pf_rel_block_sdpa_q8_gs32 != null and eng.p_pf_commit_kv_q8_gs32 != null;
+        if (use_q8) {
+            kv_km = eng.km_wrap[0][log_u].wrapEpoch(dev, vs.k_meta_ptr, vs.meta_nbytes, vs.state_epoch);
+            kv_vm = eng.vm_wrap[0][log_u].wrapEpoch(dev, vs.v_meta_ptr, vs.meta_nbytes, vs.state_epoch);
         }
-        kv_is_a8 = use_a8 and kv_ks.buf != null and kv_kb.buf != null and kv_vs.buf != null and kv_vb.buf != null;
+        kv_is_q8 = use_q8 and kv_km.buf != null and kv_vm.buf != null;
         const ce = vc.CmdEncoder.init(enc, ec);
         const k_arg = vc.bo(kv_ck.buf orelse eng.pf_tk, if (kv_ck.buf != null) kv_ck.offset else 0);
         const v_arg = vc.bo(kv_cv.buf orelse eng.pf_tv, if (kv_cv.buf != null) kv_cv.offset else 0);
-        if (kv_is_a8) {
-            ce.runTg(eng.p_pf_rel_block_sdpa_affine8_g64, .{ eng.pf_qt, eng.pf_rel, k_arg, v_arg, eng.pf_tk, eng.pf_tv, lb.rel_logits_proj_bf16, eng.pf_qrg, eng.pf_attn_gated_h, prm, kv_ks, kv_kb, kv_vs, kv_vb }, .{ (Su + 15) / 16, @intCast(eng.nkv), 1 }, .{ 192, 1, 1 });
+        if (kv_is_q8) {
+            ce.runTg(eng.p_pf_rel_block_sdpa_q8_gs32, .{ eng.pf_qt, eng.pf_rel, k_arg, v_arg, eng.pf_tk, eng.pf_tv, lb.rel_logits_proj_bf16, eng.pf_qrg, eng.pf_attn_gated_h, prm, kv_km, kv_vm }, .{ (Su + 15) / 16, @intCast(eng.nkv), 1 }, .{ 192, 1, 1 });
         } else {
             const pk_arg = vc.bo(kv_pk.buf orelse eng.pf_tk, if (kv_pk.buf != null) kv_pk.offset else 0);
             const pv_arg = vc.bo(kv_pv.buf orelse eng.pf_tv, if (kv_pv.buf != null) kv_pv.offset else 0);
@@ -2265,9 +2246,9 @@ fn encodeVisitPf(
         ec.reset();
     }
 
-    if (kv_is_a8) {
+    if (kv_is_q8) {
         const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
-        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv_affine8_g64, .{ kv_ck, kv_ks, kv_kb, kv_cv, kv_vs, kv_vb, eng.pf_tk, eng.pf_tv, [4]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), @intCast(tail_len) } }, .{ 2, @intCast(eng.nkv), Su }, .{ 32, 1, 1 });
+        vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv_q8_gs32, .{ kv_ck, kv_km, kv_cv, kv_vm, eng.pf_tk, eng.pf_tv, [4]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), @intCast(tail_len) } }, .{ 4, @intCast(eng.nkv), Su }, .{ 32, 1, 1 });
     } else if (kv_ck.buf != null and kv_cv.buf != null) {
         const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
         const is_ring: u32 = if (local) 1 else 0;
@@ -2530,8 +2511,8 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_rel_tree_sdpa_gqa3_coop_split", .kernel = "ink2_rel_tree_sdpa_gqa3_coop_split", .required = false },
         .{ .field = "p_rel_tree_sdpa_gqa3_coop_split_mma", .kernel = "ink2_rel_tree_sdpa_gqa3_coop_split_mma", .required = false },
         .{ .field = "p_rel_tree_sdpa_combine", .kernel = "ink2_rel_tree_sdpa_combine" },
-        .{ .field = "p_rel_tree_sdpa_affine8_g64", .kernel = "ink2_rel_tree_sdpa_affine8_g64", .required = false },
-        .{ .field = "p_rel_tree_sdpa_affine8_g64_coop_split", .kernel = "ink2_rel_tree_sdpa_affine8_g64_coop_split", .required = false },
+        .{ .field = "p_rel_tree_sdpa_q8_gs32", .kernel = "ink2_rel_tree_sdpa_q8_gs32", .required = false },
+        .{ .field = "p_rel_tree_sdpa_q8_gs32_coop_split", .kernel = "ink2_rel_tree_sdpa_q8_gs32_coop_split", .required = false },
         .{ .field = "p_moe_router_gemm", .kernel = "ink2_moe_router_gemm", .required = false },
         .{ .field = "p_moe_router_topk_plan", .kernel = "ink2_moe_router_topk_plan", .required = false },
         .{ .field = "p_moe_nvfp4_gate_up", .kernel = "ink2_moe_nvfp4_gate_up" },
@@ -2541,18 +2522,18 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_post_mlp_conv_res", .kernel = "ink2_post_mlp_conv_res", .required = false },
         .{ .field = "p_commit_conv_batch", .kernel = "dmlx_commit_conv_batch_bf16" },
         .{ .field = "p_commit_kv", .kernel = "ink2_commit_kv", .required = false },
-        .{ .field = "p_commit_kv_affine8_g64", .kernel = "ink2_commit_kv_affine8_g64", .required = false },
+        .{ .field = "p_commit_kv_q8_gs32", .kernel = "ink2_commit_kv_q8_gs32", .required = false },
         .{ .field = "p_tree_accept_gpu", .kernel = "ink2_tree_accept_gpu", .required = false },
         .{ .field = "p_commit_conv_batch_gpu", .kernel = "dmlx_commit_conv_batch_bf16_gpu", .required = false },
         .{ .field = "p_commit_kv_gpu", .kernel = "ink2_commit_kv_gpu", .required = false },
-        .{ .field = "p_commit_kv_affine8_g64_gpu", .kernel = "ink2_commit_kv_affine8_g64_gpu", .required = false },
+        .{ .field = "p_commit_kv_q8_gs32_gpu", .kernel = "ink2_commit_kv_q8_gs32_gpu", .required = false },
         .{ .field = "p_pf_weighted_rmsnorm_f32_qkv", .kernel = "ink2_pf_weighted_rmsnorm_f32_qkv", .required = false },
         .{ .field = "p_pf_depth_attention", .kernel = "ink2_pf_depth_attention", .required = false },
         .{ .field = "p_pf_gate_join", .kernel = "ink2_pf_gate_join", .required = false },
         .{ .field = "p_pf_gate_down", .kernel = "ink2_pf_gate_down", .required = false },
         .{ .field = "p_pf_gate_mix_norm", .kernel = "ink2_pf_gate_mix_norm", .required = false },
         .{ .field = "p_pf_rel_block_sdpa", .kernel = "ink2_pf_rel_block_sdpa" },
-        .{ .field = "p_pf_rel_block_sdpa_affine8_g64", .kernel = "ink2_pf_rel_block_sdpa_affine8_g64", .required = false },
+        .{ .field = "p_pf_rel_block_sdpa_q8_gs32", .kernel = "ink2_pf_rel_block_sdpa_q8_gs32", .required = false },
         .{ .field = "p_pf_moe_router_gemm", .kernel = "ink2_pf_moe_router_gemm", .required = false },
         .{ .field = "p_pf_moe_router_topk_plan", .kernel = "ink2_pf_moe_router_topk_plan", .required = false },
         .{ .field = "p_pf_moe_gather", .kernel = "ink2_pf_moe_gather", .required = false },
@@ -2568,7 +2549,7 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_ane_unpack_bf16", .kernel = "ink2_ane_unpack_bf16", .required = false },
         .{ .field = "p_pf_commit_conv", .kernel = "ink2_pf_commit_conv", .required = false },
         .{ .field = "p_pf_commit_kv", .kernel = "ink2_pf_commit_kv", .required = false },
-        .{ .field = "p_pf_commit_kv_affine8_g64", .kernel = "ink2_pf_commit_kv_affine8_g64", .required = false },
+        .{ .field = "p_pf_commit_kv_q8_gs32", .kernel = "ink2_pf_commit_kv_q8_gs32", .required = false },
     };
     eng.prefill_gemm = gemm_mod.dmlx_prefill_gemm_create_with_device(dev, queue);
     eng.lmhead = lmhead_mod.dmlx_lmhead_create_with_device(dev);
@@ -2865,7 +2846,7 @@ pub export fn inkling2_native_prefill_chunk(
 
     const nv: usize = @intCast(eng.num_visits);
     for (0..nv) |v| {
-        if (in.visits[v].is_affine8 != 0 and in.visits[v].prefix_len > 0) return -1;
+        if (in.visits[v].kv_is_q8 != 0 and in.visits[v].prefix_len > 0) return -1;
     }
     if (!ensurePfScratch(eng)) return -1;
 
@@ -3076,4 +3057,161 @@ pub export fn inkling2_native_prefill_chunk(
     out.tap_bf16 = if (in.capture_taps != 0) mtl.dmlx_mtl_buf_contents(eng.pf_tap) else null;
     out.gpu_ms = ms;
     return 0;
+}
+
+test "Inkling-2 standard Q8_GS32 commit, verify SDPA, coop split SDPA, and prefill SDPA parity vs BF16" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = shim.compileLibrary(dev, shaders.inkling2_verify.ptr, true, true, 3, 2, "ink2_q8_test") orelse
+        shim.compileLibrary(dev, shaders.inkling2_verify.ptr, true, true, 3, 1, "ink2_q8_test") orelse
+        return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_pf_bf16 = shim.makePso(dev, lib, "ink2_pf_commit_kv", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_pf_bf16);
+    const p_pf_q8 = shim.makePso(dev, lib, "ink2_pf_commit_kv_q8_gs32", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_pf_q8);
+    const p_tree_bf16 = shim.makePso(dev, lib, "ink2_rel_tree_sdpa", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_tree_bf16);
+    const p_tree_q8 = shim.makePso(dev, lib, "ink2_rel_tree_sdpa_q8_gs32", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_tree_q8);
+    const p_coop_q8 = shim.makePso(dev, lib, "ink2_rel_tree_sdpa_q8_gs32_coop_split", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_coop_q8);
+    const p_combine = shim.makePso(dev, lib, "ink2_rel_tree_sdpa_combine", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_combine);
+    const p_pf_sdpa_bf16 = shim.makePso(dev, lib, "ink2_pf_rel_block_sdpa", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_pf_sdpa_bf16);
+    const p_pf_sdpa_q8 = shim.makePso(dev, lib, "ink2_pf_rel_block_sdpa_q8_gs32", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_pf_sdpa_q8);
+
+    const NH: u32 = 24;
+    const NKV: u32 = 8;
+    const HD: u32 = 128;
+    const DREL: u32 = 16;
+    const R: u32 = 32;
+    const hist: u32 = 48;
+    const L: u32 = 4;
+    const cap: u32 = 64;
+    const qrg_stride: u32 = NH * HD + NH; // gate at 0, sink at NH*HD
+    const gate_off: u32 = 0;
+    const sink_off: u32 = NH * HD;
+    const scale_bits = vc.f32Bits(1.0 / @sqrt(@as(f32, 128.0)));
+
+    const b_q = shim.allocBuf(dev, NH * L * HD * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_rel = shim.allocBuf(dev, L * NH * DREL * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_rel);
+    const b_hist_k = shim.allocBuf(dev, NKV * hist * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_hist_k);
+    const b_hist_v = shim.allocBuf(dev, NKV * hist * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_hist_v);
+    const b_tk = shim.allocBuf(dev, NKV * L * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tk);
+    const b_tv = shim.allocBuf(dev, NKV * L * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tv);
+    const b_rj = shim.allocBuf(dev, DREL * R * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_rj);
+    const b_qrg = shim.allocBuf(dev, L * qrg_stride * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qrg);
+    const b_tprm = shim.allocBuf(dev, 2 * MAX_L * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tprm);
+    const b_ck_bf16 = shim.allocBuf(dev, NKV * cap * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ck_bf16);
+    const b_cv_bf16 = shim.allocBuf(dev, NKV * cap * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_cv_bf16);
+    const b_ck_q8 = shim.allocBuf(dev, NKV * cap * HD, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ck_q8);
+    const b_cv_q8 = shim.allocBuf(dev, NKV * cap * HD, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_cv_q8);
+    const b_km = shim.allocBuf(dev, NKV * cap * 4 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_km);
+    const b_vm = shim.allocBuf(dev, NKV * cap * 4 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_vm);
+    const b_pm = shim.allocBuf(dev, L * NH * 4 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_pm);
+    const b_pl = shim.allocBuf(dev, L * NH * 4 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_pl);
+    const b_po = shim.allocBuf(dev, L * NH * 4 * HD * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_po);
+    const b_out_bf16 = shim.allocBuf(dev, L * NH * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_bf16);
+    const b_out_q8 = shim.allocBuf(dev, L * NH * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_q8);
+    const b_out_coop = shim.allocBuf(dev, L * NH * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_coop);
+    const b_out_pf_bf16 = shim.allocBuf(dev, L * NH * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_pf_bf16);
+    const b_out_pf_q8 = shim.allocBuf(dev, L * NH * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_pf_q8);
+
+    var prng = std.Random.DefaultPrng.init(0x20_32);
+    const rnd = prng.random();
+    for (vc.bufPtr(f32, b_q)[0 .. NH * L * HD]) |*v| v.* = (rnd.float(f32) - 0.5) * 1.5;
+    for (vc.bufPtr(f32, b_rel)[0 .. L * NH * DREL]) |*v| v.* = (rnd.float(f32) - 0.5) * 0.5;
+    for (vc.bufPtr(u16, b_hist_k)[0 .. NKV * hist * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_hist_v)[0 .. NKV * hist * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_tk)[0 .. NKV * L * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_tv)[0 .. NKV * L * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_rj)[0 .. DREL * R]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 0.5);
+    for (vc.bufPtr(u16, b_qrg)[0 .. L * qrg_stride]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.0);
+
+    // Chain tree: depth [0,1,2,3], anc_mask [1,3,7,15]
+    const tprm = vc.bufPtr(u32, b_tprm);
+    @memset(tprm[0 .. 2 * MAX_L], 0);
+    for (0..L) |r| {
+        tprm[r] = @intCast(r);
+        tprm[MAX_L + r] = (@as(u32, 1) << @intCast(r + 1)) - 1;
+    }
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
+
+    // 1. Commit history into both BF16 and Q8_GS32 slabs
+    ce.runTg(p_pf_bf16, .{ b_ck_bf16, b_cv_bf16, b_hist_k, b_hist_v, [7]u32{ HD, hist, cap, 0, 0, 0, hist } }, .{ 1, NKV, hist }, .{ 128, 1, 1 });
+    ce.runTg(p_pf_q8, .{ b_ck_q8, b_km, b_cv_q8, b_vm, b_hist_k, b_hist_v, [4]u32{ HD, hist, cap, 0 } }, .{ 4, NKV, hist }, .{ 32, 1, 1 });
+
+    // 2. Verify tree SDPA (BF16 vs Q8_GS32 vs Q8_GS32 coop split)
+    const prm17 = [17]u32{ NH, NKV, HD, DREL, R, L, cap, 0, hist, 0, qrg_stride, gate_off, sink_off, scale_bits, 0, 0, cap };
+    ce.runTg(p_tree_bf16, .{ b_q, b_rel, b_ck_bf16, b_cv_bf16, b_tk, b_tv, b_rj, b_qrg, b_tprm, b_out_bf16, prm17, b_ck_bf16, b_cv_bf16 }, .{ NH, L, 1 }, .{ 256, 1, 1 });
+    ce.runTg(p_tree_q8, .{ b_q, b_rel, b_ck_q8, b_km, b_cv_q8, b_vm, b_tk, b_tv, b_rj, b_qrg, b_tprm, b_out_q8, prm17[0..15].* }, .{ NH, L, 1 }, .{ 128, 1, 1 });
+    var sprm16: [16]u32 = undefined;
+    @memcpy(sprm16[0..15], prm17[0..15]);
+    sprm16[15] = 4;
+    ce.runTg(p_coop_q8, .{ b_q, b_rel, b_ck_q8, b_km, b_cv_q8, b_vm, b_tk, b_tv, b_rj, b_qrg, b_tprm, b_pm, b_pl, b_po, sprm16 }, .{ 1, NKV, 4 }, .{ L * 32, 1, 1 });
+    ce.runTg(p_combine, .{ b_pm, b_pl, b_po, b_qrg, b_out_coop, [6]u32{ NH, HD, qrg_stride, gate_off, 0, 4 } }, .{ NH, L, 1 }, .{ 32, 1, 1 });
+
+    // 3. Prefill block SDPA (BF16 vs Q8_GS32)
+    ce.runTg(p_pf_sdpa_bf16, .{ b_q, b_rel, b_ck_bf16, b_cv_bf16, b_tk, b_tv, b_rj, b_qrg, b_out_pf_bf16, prm17, b_ck_bf16, b_cv_bf16 }, .{ 1, NKV, 1 }, .{ 192, 1, 1 });
+    ce.runTg(p_pf_sdpa_q8, .{ b_q, b_rel, b_ck_q8, b_cv_q8, b_tk, b_tv, b_rj, b_qrg, b_out_pf_q8, prm17, b_km, b_vm }, .{ 1, NKV, 1 }, .{ 192, 1, 1 });
+
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ink2_q8_gs32_parity"));
+
+    const cosSim = struct {
+        fn calc(a: [*]const f16, b: [*]const f16, n: usize) f64 {
+            var dot: f64 = 0;
+            var na: f64 = 0;
+            var nb: f64 = 0;
+            for (0..n) |i| {
+                const va: f64 = @floatCast(a[i]);
+                const vb: f64 = @floatCast(b[i]);
+                dot += va * vb;
+                na += va * va;
+                nb += vb * vb;
+            }
+            return dot / @sqrt(na * nb);
+        }
+    }.calc;
+
+    const total = L * NH * HD;
+    try std.testing.expect(cosSim(vc.bufConstPtr(f16, b_out_bf16), vc.bufConstPtr(f16, b_out_q8), total) > 0.999);
+    try std.testing.expect(cosSim(vc.bufConstPtr(f16, b_out_bf16), vc.bufConstPtr(f16, b_out_coop), total) > 0.999);
+    try std.testing.expect(cosSim(vc.bufConstPtr(f16, b_out_pf_bf16), vc.bufConstPtr(f16, b_out_pf_q8), total) > 0.999);
 }

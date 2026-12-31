@@ -39,7 +39,7 @@ const INITIAL_KV_CAP: i32 = 1024;
 const LOCAL_RING_SLACK: i32 = 512;
 const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_PREFIX_TOKENS: usize = 262_144;
-const INK2_L2_MAGIC: u32 = 0x494E_4B32;
+const INK2_L2_MAGIC: u32 = 0x494B_3251; // "IK2Q" (standard q8_gs32 bfloat2 metadata)
 const INKLING2_CHAT_BOUNDARY = prefix_table.ChatSystemBoundarySpec{
     .optional_bos = 200028,
     .start_tok = 200002,
@@ -66,27 +66,22 @@ fn initInk2ConvSlab(rt: *MetalRuntime, hidden_size: usize) !ConvSlab {
 const Ink2VisitSnap = struct {
     k_cache: []u8 = &.{},
     v_cache: []u8 = &.{},
-    k_scales: []u8 = &.{},
-    k_biases: []u8 = &.{},
-    v_scales: []u8 = &.{},
-    v_biases: []u8 = &.{},
+    k_meta: []u8 = &.{},
+    v_meta: []u8 = &.{},
     cache_start: i32 = 0,
     cache_len: i32 = 0,
     cache_offset: i32 = 0,
-    is_affine8: bool = false,
+    is_q8: bool = false,
 
     fn byteSize(self: *const Ink2VisitSnap) usize {
-        return self.k_cache.len + self.v_cache.len +
-            self.k_scales.len + self.k_biases.len + self.v_scales.len + self.v_biases.len;
+        return self.k_cache.len + self.v_cache.len + self.k_meta.len + self.v_meta.len;
     }
 
     fn deinit(self: *Ink2VisitSnap, allocator: std.mem.Allocator) void {
         if (self.k_cache.len > 0) allocator.free(self.k_cache);
         if (self.v_cache.len > 0) allocator.free(self.v_cache);
-        if (self.k_scales.len > 0) allocator.free(self.k_scales);
-        if (self.k_biases.len > 0) allocator.free(self.k_biases);
-        if (self.v_scales.len > 0) allocator.free(self.v_scales);
-        if (self.v_biases.len > 0) allocator.free(self.v_biases);
+        if (self.k_meta.len > 0) allocator.free(self.k_meta);
+        if (self.v_meta.len > 0) allocator.free(self.v_meta);
         self.* = .{};
     }
 };
@@ -281,22 +276,20 @@ fn copyLinearToRing8Heads(
 }
 
 const NativeVisitState = struct {
-    k_cache: Buf = .{}, // [1, 8, cap, 128] bf16 (or u8 when is_affine8)
+    k_cache: Buf = .{}, // [1, 8, cap, 128] bf16 (or u8 when is_q8)
     v_cache: Buf = .{},
-    k_scales: Buf = .{}, // [1, 8, cap, 2] bf16 when is_affine8
-    k_biases: Buf = .{},
-    v_scales: Buf = .{},
-    v_biases: Buf = .{},
+    k_meta: Buf = .{}, // [1, 8, cap, 4] bfloat2(scale, min) when is_q8 (standard q8_gs32)
+    v_meta: Buf = .{},
     cache_start: i32 = 0,
     cache_len: i32 = 0,
     cache_offset: i32 = 0,
     cache_cap: i32 = 0,
     window: i32 = 0,
-    is_affine8: bool = false,
+    is_q8: bool = false,
     state_epoch: u64 = 1,
 
     fn init(rt: *MetalRuntime, window: i32, use_q8: bool) !NativeVisitState {
-        var s: NativeVisitState = .{ .window = window, .is_affine8 = (window == 0 and use_q8) };
+        var s: NativeVisitState = .{ .window = window, .is_q8 = (window == 0 and use_q8) };
         errdefer s.deinit(rt);
         try s.ensureCap(rt, INITIAL_KV_CAP);
         return s;
@@ -305,10 +298,8 @@ const NativeVisitState = struct {
     fn deinit(self: *NativeVisitState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
-        rt.freeBuf(&self.k_scales);
-        rt.freeBuf(&self.k_biases);
-        rt.freeBuf(&self.v_scales);
-        rt.freeBuf(&self.v_biases);
+        rt.freeBuf(&self.k_meta);
+        rt.freeBuf(&self.v_meta);
         self.cache_start = 0;
         self.cache_len = 0;
         self.cache_offset = 0;
@@ -322,20 +313,18 @@ const NativeVisitState = struct {
         self.state_epoch +%= 1;
     }
 
-    fn setAffine8(self: *NativeVisitState, rt: *MetalRuntime, use_q8: bool) !void {
+    fn setQ8(self: *NativeVisitState, rt: *MetalRuntime, use_q8: bool) !void {
         const want = (self.window == 0 and use_q8);
-        if (want == self.is_affine8) return;
+        if (want == self.is_q8) return;
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
-        rt.freeBuf(&self.k_scales);
-        rt.freeBuf(&self.k_biases);
-        rt.freeBuf(&self.v_scales);
-        rt.freeBuf(&self.v_biases);
+        rt.freeBuf(&self.k_meta);
+        rt.freeBuf(&self.v_meta);
         self.cache_start = 0;
         self.cache_len = 0;
         self.cache_offset = 0;
         self.cache_cap = 0;
-        self.is_affine8 = want;
+        self.is_q8 = want;
         self.state_epoch +%= 1;
         try self.ensureCap(rt, INITIAL_KV_CAP);
     }
@@ -348,10 +337,9 @@ const NativeVisitState = struct {
 
     fn ensureCap(self: *NativeVisitState, rt: *MetalRuntime, add_tokens: i32) !void {
         if (!self.needsGrow(add_tokens)) return;
-        const row_bytes: usize = if (self.is_affine8) 128 else 128 * 2;
         if (self.window > 0) {
             const new_cap = self.window + LOCAL_RING_SLACK;
-            const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * row_bytes;
+            const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * 128 * 2;
             var new_k = try rt.allocBuf(8 * new_head_bytes, false);
             errdefer rt.freeBuf(&new_k);
             var new_v = try rt.allocBuf(8 * new_head_bytes, false);
@@ -362,61 +350,43 @@ const NativeVisitState = struct {
             self.v_cache = new_v;
             self.cache_cap = new_cap;
             self.cache_start = 0;
+            self.state_epoch +%= 1;
             return;
         }
-        const keep = self.cache_len;
-        var new_cap: i32 = if (self.cache_cap == 0) INITIAL_KV_CAP else self.cache_cap;
-        while (new_cap < keep + add_tokens + 1) new_cap *= 2;
-
-        const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * row_bytes;
-        var new_k = try rt.allocBuf(8 * new_head_bytes, false);
-        errdefer rt.freeBuf(&new_k);
-        var new_v = try rt.allocBuf(8 * new_head_bytes, false);
-        errdefer rt.freeBuf(&new_v);
-
-        var new_ks: Buf = .{};
-        errdefer rt.freeBuf(&new_ks);
-        var new_kb: Buf = .{};
-        errdefer rt.freeBuf(&new_kb);
-        var new_vs: Buf = .{};
-        errdefer rt.freeBuf(&new_vs);
-        var new_vb: Buf = .{};
-        errdefer rt.freeBuf(&new_vb);
-        const sb_row_bytes: usize = 2 * 2; // 2 groups (hd=128, gs=64) * bf16
-        const new_sb_head: usize = @as(usize, @intCast(new_cap)) * sb_row_bytes;
-        if (self.is_affine8) {
-            new_ks = try rt.allocBuf(8 * new_sb_head, false);
-            new_kb = try rt.allocBuf(8 * new_sb_head, false);
-            new_vs = try rt.allocBuf(8 * new_sb_head, false);
-            new_vb = try rt.allocBuf(8 * new_sb_head, false);
-        }
-
-        if (keep > 0 and self.cache_cap > 0) {
-            const old_head_bytes: usize = @as(usize, @intCast(self.cache_cap)) * row_bytes;
-            const copy_bytes: usize = @as(usize, @intCast(keep)) * row_bytes;
-            copyStrided8Pair(@ptrCast(new_k.ptr().?), @ptrCast(new_v.ptr().?), new_head_bytes, @ptrCast(self.k_cache.constPtr().?), @ptrCast(self.v_cache.constPtr().?), old_head_bytes, copy_bytes);
-            if (self.is_affine8) {
-                const old_sb_head: usize = @as(usize, @intCast(self.cache_cap)) * sb_row_bytes;
-                const sb_copy: usize = @as(usize, @intCast(keep)) * sb_row_bytes;
-                copyStrided8Pair(@ptrCast(new_ks.ptr().?), @ptrCast(new_kb.ptr().?), new_sb_head, @ptrCast(self.k_scales.constPtr().?), @ptrCast(self.k_biases.constPtr().?), old_sb_head, sb_copy);
-                copyStrided8Pair(@ptrCast(new_vs.ptr().?), @ptrCast(new_vb.ptr().?), new_sb_head, @ptrCast(self.v_scales.constPtr().?), @ptrCast(self.v_biases.constPtr().?), old_sb_head, sb_copy);
-            }
-        }
-        rt.freeBuf(&self.k_cache);
-        rt.freeBuf(&self.v_cache);
-        rt.freeBuf(&self.k_scales);
-        rt.freeBuf(&self.k_biases);
-        rt.freeBuf(&self.v_scales);
-        rt.freeBuf(&self.v_biases);
-        self.k_cache = new_k;
-        self.v_cache = new_v;
-        self.k_scales = new_ks;
-        self.k_biases = new_kb;
-        self.v_scales = new_vs;
-        self.v_biases = new_vb;
-        self.cache_cap = new_cap;
+        const need: usize = @intCast(@max(self.cache_len + add_tokens + 1, 1));
+        const new_cap = if (self.is_q8)
+            try kv_slab.growStridedQ8Gs32KvPair(
+                rt,
+                &self.k_cache,
+                &self.v_cache,
+                &self.k_meta,
+                &self.v_meta,
+                @intCast(@max(self.cache_cap, 0)),
+                @intCast(@max(self.cache_len, 0)),
+                need,
+                8,
+                128,
+                INITIAL_KV_CAP,
+                1,
+                false,
+            )
+        else
+            try kv_slab.growStridedKvPair(
+                rt,
+                &self.k_cache,
+                &self.v_cache,
+                @intCast(@max(self.cache_cap, 0)),
+                @intCast(@max(self.cache_len, 0)),
+                need,
+                8,
+                128 * 2,
+                INITIAL_KV_CAP,
+                1,
+                false,
+            );
+        self.cache_cap = @intCast(new_cap);
         self.cache_start = 0;
-        self.cache_len = keep;
+        self.state_epoch +%= 1;
     }
 
     fn toView(self: *NativeVisitState, conv_slab: *const ConvSlab, vi: usize) ink2_nv.Ink2VisitStateView {
@@ -441,13 +411,11 @@ const NativeVisitState = struct {
                 conv_slab.nbytesAt(base + 2),
                 conv_slab.nbytesAt(base + 3),
             },
-            .is_affine8 = if (self.is_affine8) 1 else 0,
-            .k_scales_ptr = self.k_scales.ptr(),
+            .kv_is_q8 = if (self.is_q8) 1 else 0,
+            .k_meta_ptr = if (self.is_q8) self.k_meta.ptr() else null,
+            .v_meta_ptr = if (self.is_q8) self.v_meta.ptr() else null,
+            .meta_nbytes = if (self.is_q8) self.k_meta.nbytes() else 0,
             .state_epoch = self.state_epoch,
-            .k_biases_ptr = self.k_biases.ptr(),
-            .v_scales_ptr = self.v_scales.ptr(),
-            .v_biases_ptr = self.v_biases.ptr(),
-            .sb_nbytes = self.k_scales.nbytes(),
         };
     }
 };
@@ -969,9 +937,7 @@ pub const Inkling2NativeRunner = struct {
             if (slot_p.*) |es| {
                 freed += es.conv_slab.total_bytes;
                 for (&es.visits) |*v| {
-                    freed += v.k_cache.nbytes() + v.v_cache.nbytes() +
-                        v.k_scales.nbytes() + v.k_biases.nbytes() +
-                        v.v_scales.nbytes() + v.v_biases.nbytes();
+                    freed += v.k_cache.nbytes() + v.v_cache.nbytes() + v.k_meta.nbytes() + v.v_meta.nbytes();
                 }
                 es.deinit(self.allocator, &self.rt);
                 slot_p.* = null;
@@ -994,15 +960,15 @@ pub const Inkling2NativeRunner = struct {
         self.use_q8 = want_q8;
         self.prefix_l2.updateKvBits(if (want_q8) 8 else 16);
         for (&self.visits, 0..) |*v, vi| {
-            v.setAffine8(&self.rt, want_q8) catch |err| {
-                std.log.warn("inkling2_native: setAffine8(visit={d}, q8={}) failed: {}", .{ vi, want_q8, err });
+            v.setQ8(&self.rt, want_q8) catch |err| {
+                std.log.warn("inkling2_native: setQ8(visit={d}, q8={}) failed: {}", .{ vi, want_q8, err });
             };
         }
         for (self.extra_slots, 0..) |es_opt, si| {
             if (es_opt) |es| {
                 for (&es.visits, 0..) |*v, vi| {
-                    v.setAffine8(&self.rt, want_q8) catch |err| {
-                        std.log.warn("inkling2_native: setAffine8(slot{d} visit={d}, q8={}) failed: {}", .{ si + 1, vi, want_q8, err });
+                    v.setQ8(&self.rt, want_q8) catch |err| {
+                        std.log.warn("inkling2_native: setQ8(slot{d} visit={d}, q8={}) failed: {}", .{ si + 1, vi, want_q8, err });
                     };
                 }
             }
@@ -1035,14 +1001,12 @@ pub const Inkling2NativeRunner = struct {
             try out_meta.writePod(i32, v.cache_start);
             try out_meta.writePod(i32, v.cache_len);
             try out_meta.writePod(i32, v.cache_offset);
-            try out_meta.writePod(u8, if (v.is_affine8) 1 else 0);
+            try out_meta.writePod(u8, if (v.is_q8) 1 else 0);
             try out_meta.writeLenSlice(v.k_cache);
             try out_meta.writeLenSlice(v.v_cache);
-            if (v.is_affine8) {
-                try out_meta.writeLenSlice(v.k_scales);
-                try out_meta.writeLenSlice(v.k_biases);
-                try out_meta.writeLenSlice(v.v_scales);
-                try out_meta.writeLenSlice(v.v_biases);
+            if (v.is_q8) {
+                try out_meta.writeLenSlice(v.k_meta);
+                try out_meta.writeLenSlice(v.v_meta);
             }
         }
         try l2_codec.writeRunnerExtraBlob(out_extra, INK2_L2_MAGIC, if (entry.df2_ring) |*ring| ring else null, if (entry.last_logits_bf16.len > 0) entry.last_logits_bf16 else null);
@@ -1068,20 +1032,16 @@ pub const Inkling2NativeRunner = struct {
             v.cache_start = try r.readPod(i32);
             v.cache_len = try r.readPod(i32);
             v.cache_offset = try r.readPod(i32);
-            v.is_affine8 = (try r.readPod(u8)) != 0;
+            v.is_q8 = (try r.readPod(u8)) != 0;
             const kc = try r.readLenSlice();
             if (kc.len > 0) v.k_cache = try allocator.dupe(u8, kc);
             const vc = try r.readLenSlice();
             if (vc.len > 0) v.v_cache = try allocator.dupe(u8, vc);
-            if (v.is_affine8) {
-                const ks = try r.readLenSlice();
-                if (ks.len > 0) v.k_scales = try allocator.dupe(u8, ks);
-                const kb = try r.readLenSlice();
-                if (kb.len > 0) v.k_biases = try allocator.dupe(u8, kb);
-                const vs = try r.readLenSlice();
-                if (vs.len > 0) v.v_scales = try allocator.dupe(u8, vs);
-                const vb = try r.readLenSlice();
-                if (vb.len > 0) v.v_biases = try allocator.dupe(u8, vb);
+            if (v.is_q8) {
+                const km = try r.readLenSlice();
+                if (km.len > 0) v.k_meta = try allocator.dupe(u8, km);
+                const vm = try r.readLenSlice();
+                if (vm.len > 0) v.v_meta = try allocator.dupe(u8, vm);
             }
         }
         if (r.pos != r.data.len) return error.CorruptL2Prefix;
@@ -1145,7 +1105,7 @@ pub const Inkling2NativeRunner = struct {
                 @intCast(@min(v.cache_offset, v.window))
             else
                 @intCast(@max(v.cache_offset, 0));
-            const row_bytes: usize = if (v.is_affine8) 128 + 8 else 128 * 2;
+            const row_bytes: usize = if (v.is_q8) 128 + 16 else 128 * 2;
             est_bytes +|= 2 * 8 * rows * row_bytes;
         }
         const fits_l1 = (!self.prefix_slots.isDisabled() and est_bytes <= self.prefix_slots.max_bytes);
@@ -1180,7 +1140,7 @@ pub const Inkling2NativeRunner = struct {
         for (0..MAX_VISITS) |vi| {
             const v = &visits[vi];
             const dst = &entry.visits[vi];
-            const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
+            const row_bytes: usize = if (v.is_q8) 128 else 128 * 2;
             const cap_u: usize = @intCast(@max(v.cache_cap, 0));
             if (v.window > 0) {
                 const keep_len: i32 = @min(v.cache_offset, v.window);
@@ -1188,7 +1148,7 @@ pub const Inkling2NativeRunner = struct {
                 dst.cache_start = keep_from;
                 dst.cache_len = keep_len;
                 dst.cache_offset = v.cache_offset;
-                dst.is_affine8 = false;
+                dst.is_q8 = false;
                 const len_u: usize = @intCast(@max(keep_len, 0));
                 if (len_u > 0 and cap_u > 0) {
                     const head_used = len_u * row_bytes;
@@ -1201,17 +1161,16 @@ pub const Inkling2NativeRunner = struct {
                 dst.cache_start = 0;
                 dst.cache_len = v.cache_len;
                 dst.cache_offset = v.cache_offset;
-                dst.is_affine8 = v.is_affine8;
+                dst.is_q8 = v.is_q8;
                 const len_u: usize = @intCast(@max(v.cache_len, 0));
                 if (len_u > 0 and len_u <= cap_u) {
                     const head_used = len_u * row_bytes;
                     const head_cap = cap_u * row_bytes;
                     try captureStrided8Pair(self.allocator, &dst.k_cache, &dst.v_cache, @ptrCast(v.k_cache.constPtr().?), @ptrCast(v.v_cache.constPtr().?), head_used, head_cap);
-                    if (v.is_affine8) {
-                        const sb_head_used = len_u * 4;
-                        const sb_head_cap = cap_u * 4;
-                        try captureStrided8Pair(self.allocator, &dst.k_scales, &dst.k_biases, @ptrCast(v.k_scales.constPtr().?), @ptrCast(v.k_biases.constPtr().?), sb_head_used, sb_head_cap);
-                        try captureStrided8Pair(self.allocator, &dst.v_scales, &dst.v_biases, @ptrCast(v.v_scales.constPtr().?), @ptrCast(v.v_biases.constPtr().?), sb_head_used, sb_head_cap);
+                    if (v.is_q8) {
+                        const meta_head_used = len_u * 16;
+                        const meta_head_cap = cap_u * 16;
+                        try captureStrided8Pair(self.allocator, &dst.k_meta, &dst.v_meta, @ptrCast(v.k_meta.constPtr().?), @ptrCast(v.v_meta.constPtr().?), meta_head_used, meta_head_cap);
                     }
                 }
             }
@@ -1252,14 +1211,14 @@ pub const Inkling2NativeRunner = struct {
         for (0..MAX_VISITS) |vi| {
             const v = &visits[vi];
             const src = &snap.visits[vi];
-            if (v.is_affine8 != src.is_affine8) return error.KvFormatMismatch;
+            if (v.is_q8 != src.is_q8) return error.KvFormatMismatch;
             v.cache_start = 0;
             v.cache_len = 0;
             v.cache_offset = 0;
             try v.ensureCap(&self.rt, src.cache_len);
             const len_u: usize = @intCast(@max(src.cache_len, 0));
             const cap_u: usize = @intCast(@max(v.cache_cap, 0));
-            const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
+            const row_bytes: usize = if (v.is_q8) 128 else 128 * 2;
             if (v.window > 0) {
                 if (len_u > 0) {
                     copyLinearToRing8Heads(@ptrCast(v.k_cache.ptr().?), cap_u, src.k_cache.ptr, @intCast(@max(src.cache_start, 0)), len_u, row_bytes);
@@ -1273,11 +1232,10 @@ pub const Inkling2NativeRunner = struct {
                     const head_used = len_u * row_bytes;
                     const head_cap = cap_u * row_bytes;
                     copyStrided8Pair(@ptrCast(v.k_cache.ptr().?), @ptrCast(v.v_cache.ptr().?), head_cap, src.k_cache.ptr, src.v_cache.ptr, head_used, head_used);
-                    if (v.is_affine8) {
-                        const sb_head_used = len_u * 4;
-                        const sb_head_cap = cap_u * 4;
-                        copyStrided8Pair(@ptrCast(v.k_scales.ptr().?), @ptrCast(v.k_biases.ptr().?), sb_head_cap, src.k_scales.ptr, src.k_biases.ptr, sb_head_used, sb_head_used);
-                        copyStrided8Pair(@ptrCast(v.v_scales.ptr().?), @ptrCast(v.v_biases.ptr().?), sb_head_cap, src.v_scales.ptr, src.v_biases.ptr, sb_head_used, sb_head_used);
+                    if (v.is_q8) {
+                        const meta_head_used = len_u * 16;
+                        const meta_head_cap = cap_u * 16;
+                        copyStrided8Pair(@ptrCast(v.k_meta.ptr().?), @ptrCast(v.v_meta.ptr().?), meta_head_cap, src.k_meta.ptr, src.v_meta.ptr, meta_head_used, meta_head_used);
                     }
                 }
                 v.cache_start = src.cache_start;
@@ -2386,7 +2344,7 @@ test "Inkling2 L2 prefix blob round-trip and chat boundary with optional BOS" {
         .cache_start = 4,
         .cache_len = 8,
         .cache_offset = 12,
-        .is_affine8 = false,
+        .is_q8 = false,
         .k_cache = try alloc.dupe(u8, &[_]u8{ 10, 11, 12, 13 }),
         .v_cache = try alloc.dupe(u8, &[_]u8{ 20, 21, 22, 23 }),
     };
@@ -2394,13 +2352,11 @@ test "Inkling2 L2 prefix blob round-trip and chat boundary with optional BOS" {
         .cache_start = 0,
         .cache_len = 12,
         .cache_offset = 12,
-        .is_affine8 = true,
+        .is_q8 = true,
         .k_cache = try alloc.dupe(u8, &[_]u8{ 30, 31 }),
         .v_cache = try alloc.dupe(u8, &[_]u8{ 40, 41 }),
-        .k_scales = try alloc.dupe(u8, &[_]u8{ 1, 2 }),
-        .k_biases = try alloc.dupe(u8, &[_]u8{ 3, 4 }),
-        .v_scales = try alloc.dupe(u8, &[_]u8{ 5, 6 }),
-        .v_biases = try alloc.dupe(u8, &[_]u8{ 7, 8 }),
+        .k_meta = try alloc.dupe(u8, &[_]u8{ 1, 2, 3, 4 }),
+        .v_meta = try alloc.dupe(u8, &[_]u8{ 5, 6, 7, 8 }),
     };
     src.last_logits_bf16 = try alloc.dupe(u16, &[_]u16{ 0x3f80, 0x4000 });
 
@@ -2415,7 +2371,7 @@ test "Inkling2 L2 prefix blob round-trip and chat boundary with optional BOS" {
     try std.testing.expectEqualSlices(u8, src.conv_slab, dst.conv_slab);
     try std.testing.expectEqual(@as(i32, 12), dst.visits[0].cache_offset);
     try std.testing.expectEqualSlices(u8, src.visits[0].k_cache, dst.visits[0].k_cache);
-    try std.testing.expect(dst.visits[1].is_affine8);
-    try std.testing.expectEqualSlices(u8, src.visits[1].v_biases, dst.visits[1].v_biases);
+    try std.testing.expect(dst.visits[1].is_q8);
+    try std.testing.expectEqualSlices(u8, src.visits[1].v_meta, dst.visits[1].v_meta);
     try std.testing.expectError(error.KvFormatMismatch, Inkling2NativeRunner.deserializeInk2L2Meta(alloc, meta_w.buf.items, false));
 }
