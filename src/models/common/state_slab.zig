@@ -62,10 +62,25 @@ pub fn quantizeBf16RowsToInt8(allocator: std.mem.Allocator, bf16_bytes: []const 
     const q_dst = out[@sizeOf(Sq8Header) + scales_bytes ..];
     const src_u16: [*]const u16 = @ptrCast(@alignCast(bf16_bytes.ptr));
 
+    const U16x8 = @Vector(8, u16);
+    const U32x8 = @Vector(8, u32);
+    const F32x8 = @Vector(8, f32);
+    const I8x8 = @Vector(8, i8);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const lo_v: F32x8 = @splat(-127.0);
+    const hi_v: F32x8 = @splat(127.0);
+
     for (0..n_rows) |r| {
         const row_src = src_u16 + r * row_elems;
-        var max_abs: f32 = 0.0;
-        for (0..row_elems) |c| {
+        var vmax: F32x8 = @splat(0.0);
+        var c: usize = 0;
+        while (c + 8 <= row_elems) : (c += 8) {
+            const h: U16x8 = row_src[c..][0..8].*;
+            const vf: F32x8 = @bitCast(@as(U32x8, h) << shift16);
+            vmax = @max(vmax, @abs(vf));
+        }
+        var max_abs: f32 = @reduce(.Max, vmax);
+        while (c < row_elems) : (c += 1) {
             const v = @abs(bf16ToF32(row_src[c]));
             if (v > max_abs) max_abs = v;
         }
@@ -73,7 +88,16 @@ pub fn quantizeBf16RowsToInt8(allocator: std.mem.Allocator, bf16_bytes: []const 
         const inv_scale: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
         @memcpy(scales_dst[r * 4 .. (r + 1) * 4], std.mem.asBytes(&scale));
         const q_row = q_dst[r * row_elems .. (r + 1) * row_elems];
-        for (0..row_elems) |c| {
+        const inv_v: F32x8 = @splat(inv_scale);
+        c = 0;
+        while (c + 8 <= row_elems) : (c += 8) {
+            const h: U16x8 = row_src[c..][0..8].*;
+            const vf: F32x8 = @bitCast(@as(U32x8, h) << shift16);
+            const qf = @min(@max(@round(vf * inv_v), lo_v), hi_v);
+            const qi: I8x8 = @intFromFloat(qf);
+            q_row[c..][0..8].* = @bitCast(qi);
+        }
+        while (c < row_elems) : (c += 1) {
             const qf = std.math.clamp(@round(bf16ToF32(row_src[c]) * inv_scale), -127.0, 127.0);
             const qi: i8 = @intFromFloat(qf);
             q_row[c] = @bitCast(qi);
@@ -100,12 +124,34 @@ pub fn dequantizeInt8ToBf16(encoded: []const u8, dst_bf16_bytes: []u8) !void {
     const q_src = encoded[@sizeOf(Sq8Header) + scales_bytes ..];
     const dst_u16: [*]u16 = @ptrCast(@alignCast(dst_bf16_bytes.ptr));
 
+    const U32x8 = @Vector(8, u32);
+    const F32x8 = @Vector(8, f32);
+    const I8x8 = @Vector(8, i8);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const abs_mask: U32x8 = @splat(0x7FFF_FFFF);
+    const inf_mask: U32x8 = @splat(0x7F80_0000);
+    const qnan_bit: U32x8 = @splat(0x0040);
+    const bias_rne: U32x8 = @splat(0x7FFF);
+    const ones: U32x8 = @splat(1);
+
     for (0..n_rows) |r| {
         var scale: f32 = 0.0;
         @memcpy(std.mem.asBytes(&scale), scales_src[r * 4 .. (r + 1) * 4]);
         const q_row = q_src[r * row_elems .. (r + 1) * row_elems];
         const dst_row = dst_u16 + r * row_elems;
-        for (0..row_elems) |c| {
+        const sc_v: F32x8 = @splat(scale);
+        var c: usize = 0;
+        while (c + 8 <= row_elems) : (c += 8) {
+            const qi: I8x8 = @bitCast(q_row[c..][0..8].*);
+            const vf: F32x8 = @as(F32x8, @floatFromInt(qi)) * sc_v;
+            const bits: U32x8 = @bitCast(vf);
+            const rounded = (bits +% (bias_rne +% ((bits >> shift16) & ones))) >> shift16;
+            const nan_res = (bits >> shift16) | qnan_bit;
+            const out_u32 = @select(u32, (bits & abs_mask) > inf_mask, nan_res, rounded);
+            const out_u16: @Vector(8, u16) = @truncate(out_u32);
+            dst_row[c..][0..8].* = out_u16;
+        }
+        while (c < row_elems) : (c += 1) {
             const qi: i8 = @bitCast(q_row[c]);
             dst_row[c] = f32ToBf16Rne(@as(f32, @floatFromInt(qi)) * scale);
         }
@@ -155,23 +201,9 @@ pub fn FixedStateSlab(comptime MAX_N: usize) type {
             self.total_bytes = 0;
         }
 
-        pub fn basePtr(self: *const Self) ?*anyopaque {
-            return self.buf.ptr();
-        }
-
-        pub fn constBasePtr(self: *const Self) ?*const anyopaque {
-            return self.buf.constPtr();
-        }
-
         pub fn ptrAt(self: *const Self, idx: usize) ?*anyopaque {
             if (idx >= self.count) return null;
             const base: [*]u8 = @ptrCast(self.buf.ptr() orelse return null);
-            return @ptrCast(base + self.offsets[idx]);
-        }
-
-        pub fn constPtrAt(self: *const Self, idx: usize) ?*const anyopaque {
-            if (idx >= self.count) return null;
-            const base: [*]const u8 = @ptrCast(self.buf.constPtr() orelse return null);
             return @ptrCast(base + self.offsets[idx]);
         }
 

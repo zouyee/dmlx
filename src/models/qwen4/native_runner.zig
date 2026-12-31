@@ -147,6 +147,7 @@ pub const Qwen4NativeRunner = struct {
     spec: native_spec.NativeSpecPlanner,
     kv_quant_bits: u8 = 8,
     last_cached_tokens: [16]usize = .{0} ** 16,
+    slot_sys_checkpoint: [16]usize = .{0} ** 16,
     extra_slots: [15]?ExtraSlot = .{null} ** 15,
     flags: RuntimeFlags = .{},
     prefill_cancel: generation.CancelProbe = .{},
@@ -770,6 +771,107 @@ pub const Qwen4NativeRunner = struct {
     /// so native QSA sparse attention engages seamlessly above 2048 tokens).
     /// Writes last-token FP32 logits to `out_logits_f32` when non-null and returns
     /// the greedy argmax token ID.
+    const PrefixRestoreOutcome = struct {
+        reused: usize = 0,
+        exact_first_tok: ?u32 = null,
+    };
+
+    fn tryRestoreSlotPrefix(
+        self: *Qwen4NativeRunner,
+        slot: usize,
+        tokens: []const u32,
+        st: *Qwen4NativeStates,
+        out_logits_f32: ?[]f32,
+        want_full_logits: bool,
+        log_suffix: []const u8,
+    ) !PrefixRestoreOutcome {
+        const is_s0 = (slot == 0);
+        self.last_cached_tokens[slot] = 0;
+        if (is_s0) {
+            self.active_tokens.clearRetainingCapacity();
+            self.qsa_pending_len = .{0} ** 16;
+            self.qsa_n_complete = .{0} ** 16;
+        }
+        const l1_snap = self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits, is_s0);
+        const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
+        const l2_hit = if (is_s0)
+            self.prefix_store.tryRestoreFromL2(
+                tokens,
+                &self.states,
+                self.eng,
+                &self.qsa_pending,
+                &self.qsa_pending_len,
+                &self.qsa_n_complete,
+                self.df2,
+                self.ds2,
+                true,
+                want_full_logits,
+                l1_len,
+            ) catch |err| blk_l2e: {
+                std.log.warn("[qwen4_native] L2 prefix restore{s} failed: {}", .{ log_suffix, err });
+                break :blk_l2e null;
+            }
+        else
+            null;
+
+        if (l2_hit) |hit| {
+            self.last_cached_tokens[0] = hit.matched_tokens;
+            try self.active_tokens.appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
+            metrics_mod.global.recordPrefixL2Hit();
+            std.log.info("[qwen4_native] L2 NVMe prefix cache hit{s}: reused {d}/{d} tokens (delta={d})", .{
+                log_suffix,
+                hit.matched_tokens,
+                tokens.len,
+                tokens.len - hit.matched_tokens,
+            });
+            if (hit.matched_tokens >= tokens.len) {
+                const tok = if (want_full_logits)
+                    try self.decodeExactHitLogits(tokens, hit.first_token_id, &hit.last_hidden_bf16, out_logits_f32)
+                else
+                    hit.first_token_id;
+                return .{ .reused = tokens.len, .exact_first_tok = tok };
+            }
+            return .{ .reused = hit.matched_tokens };
+        }
+        if (l1_snap) |snap| {
+            try prefix_mod.NativePrefixStore.restore(
+                snap,
+                st,
+                self.eng,
+                if (is_s0) &self.qsa_pending else null,
+                if (is_s0) &self.qsa_pending_len else null,
+                if (is_s0) &self.qsa_n_complete else null,
+                self.df2,
+                self.ds2,
+                slot,
+            );
+            self.last_cached_tokens[slot] = snap.tokens.len;
+            if (is_s0) try self.active_tokens.appendSlice(self.allocator, snap.tokens);
+            std.log.info("[qwen4_native] slot {d} prefix cache hit{s}: reused {d}/{d} tokens (delta={d})", .{
+                slot,
+                log_suffix,
+                snap.tokens.len,
+                tokens.len,
+                tokens.len - snap.tokens.len,
+            });
+            if (snap.tokens.len >= tokens.len) {
+                const tok = if (want_full_logits)
+                    try self.decodeExactHitLogits(tokens, snap.first_token_id, &snap.last_hidden_bf16, out_logits_f32)
+                else
+                    snap.first_token_id;
+                return .{ .reused = tokens.len, .exact_first_tok = tok };
+            }
+            return .{ .reused = snap.tokens.len };
+        }
+        if (is_s0) qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
+        try st.resetAsync();
+        if (is_s0) {
+            if (self.df2) |d| d.reset();
+            if (self.ds2) |d| d.resetSlot(0);
+        }
+        return .{};
+    }
+
     pub fn forwardTokens(
         self: *Qwen4NativeRunner,
         tokens: []const u32,
@@ -789,72 +891,12 @@ pub const Qwen4NativeRunner = struct {
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
-            self.last_cached_tokens[0] = 0;
-            const l1_snap = self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits, true);
-            const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
-            const l2_hit = self.prefix_store.tryRestoreFromL2(
-                tokens,
-                &self.states,
-                self.eng,
-                &self.qsa_pending,
-                &self.qsa_pending_len,
-                &self.qsa_n_complete,
-                self.df2,
-                self.ds2,
-                true,
-                want_full_logits,
-                l1_len,
-            ) catch |err| blk_l2e: {
-                std.log.warn("[qwen4_native] L2 prefix restore failed: {}", .{err});
-                break :blk_l2e null;
-            };
-            if (l2_hit) |hit| {
-                self.last_cached_tokens[0] = hit.matched_tokens;
-                self.active_tokens.clearRetainingCapacity();
-                try self.active_tokens.appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
-                run_tokens = tokens[hit.matched_tokens..];
-                metrics_mod.global.recordPrefixL2Hit();
-                std.log.info("[qwen4_native] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                    hit.matched_tokens,
-                    tokens.len,
-                    run_tokens.len,
-                });
-                if (run_tokens.len == 0) {
-                    return self.decodeExactHitLogits(tokens, hit.first_token_id, &hit.last_hidden_bf16, out_logits_f32);
-                }
-            } else if (l1_snap) |snap| {
-                try prefix_mod.NativePrefixStore.restore(
-                    snap,
-                    &self.states,
-                    self.eng,
-                    &self.qsa_pending,
-                    &self.qsa_pending_len,
-                    &self.qsa_n_complete,
-                    self.df2,
-                    self.ds2,
-                    0,
-                );
-                self.last_cached_tokens[0] = snap.tokens.len;
-                self.active_tokens.clearRetainingCapacity();
-                try self.active_tokens.appendSlice(self.allocator, snap.tokens);
-                run_tokens = tokens[snap.tokens.len..];
-                std.log.info("[qwen4_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                    snap.tokens.len,
-                    tokens.len,
-                    run_tokens.len,
-                });
-                if (run_tokens.len == 0) {
-                    return self.decodeExactHitLogits(tokens, snap.first_token_id, &snap.last_hidden_bf16, out_logits_f32);
-                }
-            } else {
-                qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
-                try self.states.resetAsync();
-                if (self.df2) |d| d.reset();
-                if (self.ds2) |d| d.resetSlot(0);
-                self.qsa_pending_len = .{0} ** 16;
-                self.qsa_n_complete = .{0} ** 16;
-                self.active_tokens.clearRetainingCapacity();
+            const restored = try self.tryRestoreSlotPrefix(0, tokens, &self.states, out_logits_f32, want_full_logits, "");
+            if (restored.exact_first_tok) |tok| {
+                if (!want_full_logits) self.spec.recordPrompt(tokens, tok);
+                return tok;
             }
+            run_tokens = tokens[restored.reused..];
         }
 
         // Wait for any pending async GPU clears from reset() before running compute.
@@ -1311,37 +1353,13 @@ pub const Qwen4NativeRunner = struct {
 
         const es = try self.ensureExtraSlot(slot);
         es.spec.reset();
-        self.last_cached_tokens[slot] = 0;
-        var run_tokens = tokens;
-        if (self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, false, false)) |snap| {
-            try prefix_mod.NativePrefixStore.restore(
-                snap,
-                &es.states,
-                self.eng,
-                null,
-                null,
-                null,
-                self.df2,
-                self.ds2,
-                slot,
-            );
-            self.last_cached_tokens[slot] = snap.tokens.len;
-            run_tokens = tokens[snap.tokens.len..];
-            std.log.info("[qwen4_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                slot,
-                snap.tokens.len,
-                tokens.len,
-                run_tokens.len,
-            });
-            if (run_tokens.len == 0) {
-                const out_id = snap.first_token_id;
-                es.spec.recordPrompt(tokens, out_id);
-                return out_id;
-            }
-        } else {
-            try es.states.resetAsync();
-            self.rt.waitPendingClears();
+        const restored = try self.tryRestoreSlotPrefix(slot, tokens, &es.states, null, false, "");
+        if (restored.exact_first_tok) |out_id| {
+            es.spec.recordPrompt(tokens, out_id);
+            return out_id;
         }
+        if (restored.reused == 0) self.rt.waitPendingClears();
+        const run_tokens = tokens[restored.reused..];
         try es.states.ensureAllTailCaps(@intCast(run_tokens.len));
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
 
@@ -1441,87 +1459,29 @@ pub const Qwen4NativeRunner = struct {
             if (self.df2) |d| try d.resetSlot(slot);
             if (self.ds2) |d| d.resetSlot(slot);
             sp.reset();
-            self.last_cached_tokens[slot] = 0;
-            if (slot == 0) {
-                self.pending_reset = false;
-                self.active_tokens.clearRetainingCapacity();
-                self.qsa_pending_len = .{0} ** 16;
-                self.qsa_n_complete = .{0} ** 16;
+            if (slot == 0) self.pending_reset = false;
+            const restored = try self.tryRestoreSlotPrefix(slot, full_prompt, st, null, false, " (chunked)");
+            if (restored.exact_first_tok) |out_id| {
+                sp.recordPrompt(full_prompt, out_id);
+                out_consumed.* = full_prompt.len;
+                out_first_token.* = out_id;
+                return true;
             }
-            const l1_snap = self.prefix_store.findBestMatch(full_prompt, self.df2 != null, self.ds2 != null, true, false, slot == 0);
-            const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
-            const l2_hit = if (slot == 0)
-                self.prefix_store.tryRestoreFromL2(
-                    full_prompt,
-                    &self.states,
-                    self.eng,
-                    &self.qsa_pending,
-                    &self.qsa_pending_len,
-                    &self.qsa_n_complete,
-                    self.df2,
-                    self.ds2,
-                    true,
-                    false,
-                    l1_len,
-                ) catch |err| blk_l2e: {
-                    std.log.warn("[qwen4_native] L2 prefix restore (chunked) failed: {}", .{err});
-                    break :blk_l2e null;
-                }
-            else
-                null;
-            if (l2_hit) |hit| {
-                cur_off = hit.matched_tokens;
-                self.last_cached_tokens[0] = cur_off;
-                try self.active_tokens.appendSlice(self.allocator, full_prompt[0..cur_off]);
-                metrics_mod.global.recordPrefixL2Hit();
-                std.log.info("[qwen4_native] L2 NVMe prefix cache hit (chunked): reused {d}/{d} tokens (delta={d})", .{
-                    cur_off,
-                    full_prompt.len,
-                    full_prompt.len - cur_off,
-                });
-                if (cur_off >= full_prompt.len) {
-                    const out_id = hit.first_token_id;
-                    sp.recordPrompt(full_prompt, out_id);
-                    out_consumed.* = full_prompt.len;
-                    out_first_token.* = out_id;
-                    return true;
-                }
-            } else if (l1_snap) |snap| {
-                try prefix_mod.NativePrefixStore.restore(
-                    snap,
-                    st,
-                    self.eng,
-                    if (slot == 0) &self.qsa_pending else null,
-                    if (slot == 0) &self.qsa_pending_len else null,
-                    if (slot == 0) &self.qsa_n_complete else null,
-                    self.df2,
-                    self.ds2,
-                    slot,
-                );
-                cur_off = snap.tokens.len;
-                self.last_cached_tokens[slot] = cur_off;
-                if (slot == 0) {
-                    try self.active_tokens.appendSlice(self.allocator, snap.tokens);
-                }
-                std.log.info("[qwen4_native] slot {d} prefix cache hit (chunked): reused {d}/{d} tokens (delta={d})", .{
-                    slot,
-                    cur_off,
-                    full_prompt.len,
-                    full_prompt.len - cur_off,
-                });
-                if (cur_off >= full_prompt.len) {
-                    const out_id = snap.first_token_id;
-                    sp.recordPrompt(full_prompt, out_id);
-                    out_consumed.* = full_prompt.len;
-                    out_first_token.* = out_id;
-                    return true;
-                }
-            } else {
-                if (slot == 0) qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
-                try st.resetAsync();
-                self.rt.waitPendingClears();
-            }
+            cur_off = restored.reused;
+            if (cur_off == 0) self.rt.waitPendingClears();
             try self.ensureTailCapsSynced(st, @intCast(full_prompt.len - cur_off));
+            self.slot_sys_checkpoint[slot] = if (!self.prefix_store.isDisabled())
+                prefix_table.planSystemCheckpoint(
+                    full_prompt,
+                    0,
+                    true,
+                    .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
+                    if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
+                    false,
+                    std.math.maxInt(u32),
+                ).sys_checkpoint
+            else
+                0;
         } else {
             self.rt.waitPendingClears();
         }
@@ -1532,18 +1492,7 @@ pub const Qwen4NativeRunner = struct {
             slot == 0 and qwen4_nv.qwen4_native_paged_kv_active(self.eng),
         );
         const chunk_cap = @min(@max(max_chunk_tokens, 1), @min(@min(moe_chunk, pkv_max), MAX_CHUNK_DENSE));
-        const sys_cp = if (!self.prefix_store.isDisabled())
-            prefix_table.planSystemCheckpoint(
-                full_prompt,
-                0,
-                true,
-                .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
-                if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
-                false,
-                std.math.maxInt(u32),
-            ).sys_checkpoint
-        else
-            0;
+        const sys_cp = self.slot_sys_checkpoint[slot];
         const stop_at = if (sys_cp > cur_off) sys_cp else full_prompt.len;
         const chunk_len = @min(chunk_cap, stop_at - cur_off);
         const chunk = full_prompt[cur_off .. cur_off + chunk_len];

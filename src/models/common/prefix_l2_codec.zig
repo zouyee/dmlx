@@ -188,6 +188,60 @@ pub const BlobReader = struct {
     }
 };
 
+/// Shared L2 extra-blob payload used by C-ABI runners (Gemma 4, Muse Glimmer)
+/// and Inkling-2: `[magic: u32, has_df2: u8, logits_len: u32, logits_bf16, ring?]`.
+pub const RunnerExtraBlob = struct {
+    logits_raw: []const u8 = &.{},
+    ring: ?RingSnapshot = null,
+
+    pub fn deinit(self: *RunnerExtraBlob, allocator: std.mem.Allocator) void {
+        if (self.ring) |*r| {
+            r.deinit(allocator);
+            self.ring = null;
+        }
+    }
+};
+
+pub fn writeRunnerExtraBlob(
+    w: *BlobWriter,
+    magic: u32,
+    df2_ring: ?*const RingSnapshot,
+    last_logits_bf16: ?[]const u16,
+) !void {
+    try w.writePod(u32, magic);
+    try w.writePod(u8, if (df2_ring != null) 1 else 0);
+    const l_len: u32 = if (last_logits_bf16) |lb| @intCast(lb.len) else 0;
+    try w.writePod(u32, l_len);
+    if (last_logits_bf16) |lb| {
+        if (lb.len > 0) try w.writeBytes(std.mem.sliceAsBytes(lb));
+    }
+    if (df2_ring) |ring| try w.writeRingSnapshot(ring);
+}
+
+pub fn readRunnerExtraBlob(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    expected_magic: u32,
+    require_df2: bool,
+    vocab: usize,
+    require_logits: bool,
+) !RunnerExtraBlob {
+    var r = BlobReader{ .data = data };
+    if (try r.readPod(u32) != expected_magic) return error.CorruptL2Prefix;
+    const has_df2 = (try r.readPod(u8)) != 0;
+    if (require_df2 and !has_df2) return error.CorruptL2Prefix;
+    const l_len: usize = try r.readPod(u32);
+    if (l_len != 0 and l_len != vocab) return error.CorruptL2Prefix;
+    if (require_logits and l_len < vocab) return error.CorruptL2Prefix;
+    const logits_bytes = std.math.mul(usize, l_len, @sizeOf(u16)) catch return error.CorruptL2Prefix;
+    const logits_raw = try r.readBytes(logits_bytes);
+    var out = RunnerExtraBlob{ .logits_raw = logits_raw };
+    errdefer out.deinit(allocator);
+    if (has_df2) out.ring = try r.readRingSnapshot(allocator);
+    if (r.pos != r.data.len) return error.CorruptL2Prefix;
+    return out;
+}
+
 pub const L2SavedRing = struct {
     const Entry = struct {
         key_hash: u64 = 0,

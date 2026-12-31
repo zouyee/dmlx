@@ -121,16 +121,38 @@ pub const VisionLinear = struct {
             fn run(ctx: *const @This(), worker_idx: usize) !void {
                 const r0 = @min(worker_idx * ctx.stride, ctx.n_out);
                 const r1 = @min(r0 + ctx.stride, ctx.n_out);
+                const U8 = @Vector(8, u32);
+                const F8 = @Vector(8, f32);
+                const shifts: @Vector(8, u5) = .{ 0, 4, 8, 12, 16, 20, 24, 28 };
+                const mask: U8 = @splat(0xF);
+                const shift16: @Vector(8, u5) = @splat(16);
+                const ones: U8 = @splat(1);
+                const bias_rne: U8 = @splat(0x7FFF);
+                const fast_g64 = (ctx.group_size == 64 and (ctx.k_in & 63) == 0);
                 for (r0..r1) |r| {
                     const w_row = ctx.w[r * ctx.words_per_row .. (r + 1) * ctx.words_per_row];
                     const s_row = ctx.s[r * ctx.groups_per_row .. (r + 1) * ctx.groups_per_row];
                     const b_row = ctx.b[r * ctx.groups_per_row .. (r + 1) * ctx.groups_per_row];
                     const dst_row = ctx.dst[r * ctx.k_in .. (r + 1) * ctx.k_in];
-                    for (0..ctx.k_in) |c| {
-                        const g = c / ctx.group_size;
-                        const shift: u5 = @intCast((c % 8) * 4);
-                        const q: f32 = @floatFromInt((w_row[c / 8] >> shift) & 0xF);
-                        dst_row[c] = st_mod.f32ToBf16(q * s_row[g] + b_row[g]);
+                    if (fast_g64) {
+                        for (0..ctx.groups_per_row) |g| {
+                            const sc_v: F8 = @splat(s_row[g]);
+                            const bi_v: F8 = @splat(b_row[g]);
+                            for (0..8) |w_i| {
+                                const word_v: U8 = @splat(w_row[g * 8 + w_i]);
+                                const qf: F8 = @floatFromInt((word_v >> shifts) & mask);
+                                const bits: U8 = @bitCast(qf * sc_v + bi_v);
+                                const bf16_v: @Vector(8, u16) = @truncate((bits +% bias_rne +% ((bits >> shift16) & ones)) >> shift16);
+                                dst_row[g * 64 + w_i * 8 ..][0..8].* = bf16_v;
+                            }
+                        }
+                    } else {
+                        for (0..ctx.k_in) |c| {
+                            const g = c / ctx.group_size;
+                            const shift: u5 = @intCast((c % 8) * 4);
+                            const q: f32 = @floatFromInt((w_row[c / 8] >> shift) & 0xF);
+                            dst_row[c] = st_mod.f32ToBf16(q * s_row[g] + b_row[g]);
+                        }
                     }
                 }
             }

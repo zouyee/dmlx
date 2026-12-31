@@ -422,24 +422,7 @@ pub const TalkerNativeRunner = struct {
         const w_ptr: [*]const u32 = @ptrCast(@alignCast(self.talker_codec_emb.w.constPtr().?));
         const s_ptr: [*]const u16 = @ptrCast(@alignCast(self.talker_codec_emb.scales.constPtr().?));
         const b_ptr: [*]const u16 = @ptrCast(@alignCast(self.talker_codec_emb.biases.constPtr().?));
-        const w_row = w_ptr + cid * 128;
-        const s_row = s_ptr + cid * 16;
-        const b_row = b_ptr + cid * 16;
-        for (0..16) |g| {
-            const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
-            const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
-            for (0..8) |wi| {
-                const word = w_row[g * 8 + wi];
-                const base = g * 64 + wi * 8;
-                inline for (0..8) |ni| {
-                    const q: f32 = @floatFromInt((word >> @intCast(ni * 4)) & 0xF);
-                    const v = q * sc + bi;
-                    const bits: u32 = @bitCast(v);
-                    const lsb = (bits >> 16) & 1;
-                    dst[base + ni] = @truncate((bits +% (0x7FFF +% lsb)) >> 16);
-                }
-            }
-        }
+        nw.dequantQ4G64RowBf16(w_ptr[cid * 128 ..][0..128], s_ptr[cid * 16 ..][0..16], b_ptr[cid * 16 ..][0..16], dst, true);
     }
 
     /// Projects `[S, 2048]` BF16 Thinker token embeddings through `talker.text_projection` -> `[S, 1024]` BF16.

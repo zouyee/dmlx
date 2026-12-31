@@ -499,6 +499,7 @@ pub const Inkling2NativeRunner = struct {
     prefix_l2: l2_codec.L2PrefixHandle = .{},
     use_q8: bool = true,
     last_cached_tokens: [4]usize = .{0} ** 4,
+    slot_sys_checkpoint: [4]usize = .{0} ** 4,
     extra_slots: [3]?*ExtraSlot = .{ null, null, null },
     flags: RuntimeFlags = .{},
     has_vision_tower: bool = false,
@@ -1074,15 +1075,7 @@ pub const Inkling2NativeRunner = struct {
                 try out_meta.writeLenSlice(v.v_biases);
             }
         }
-        try out_extra.writePod(u32, INK2_L2_MAGIC);
-        try out_extra.writePod(u8, if (entry.df2_ring != null) 1 else 0);
-        try out_extra.writePod(u32, @intCast(entry.last_logits_bf16.len));
-        if (entry.last_logits_bf16.len > 0) {
-            try out_extra.writeBytes(std.mem.sliceAsBytes(entry.last_logits_bf16));
-        }
-        if (entry.df2_ring) |*ring| {
-            try out_extra.writeRingSnapshot(ring);
-        }
+        try l2_codec.writeRunnerExtraBlob(out_extra, INK2_L2_MAGIC, if (entry.df2_ring) |*ring| ring else null, if (entry.last_logits_bf16.len > 0) entry.last_logits_bf16 else null);
     }
 
     fn deserializeInk2L2Meta(
@@ -1387,28 +1380,21 @@ pub const Inkling2NativeRunner = struct {
         const loaded = &found.meta;
         const matched = loaded.tokens.len;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        var er = l2_codec.BlobReader{ .data = loaded.extra_blob };
-        if ((er.readPod(u32) catch return null) != INK2_L2_MAGIC) return null;
-        const has_df2 = (er.readPod(u8) catch return null) != 0;
-        if (self.df2 != null and !has_df2) return null;
-        const l_len: usize = er.readPod(u32) catch return null;
-        if (l_len != 0 and l_len != vocab) return null;
-        if (matched == tokens.len and out_logits_f32 != null and l_len < vocab) return null;
-        const logits_bytes = std.math.mul(usize, l_len, @sizeOf(u16)) catch return null;
-        const logits_raw = er.readBytes(logits_bytes) catch return null;
-
-        var ring_opt: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null;
-        defer if (ring_opt) |*ring| ring.deinit(self.allocator);
-        if (has_df2) {
-            ring_opt = er.readRingSnapshot(self.allocator) catch return null;
-        }
-        if (er.pos != er.data.len) return null;
+        var extra = l2_codec.readRunnerExtraBlob(
+            self.allocator,
+            loaded.extra_blob,
+            INK2_L2_MAGIC,
+            self.df2 != null,
+            vocab,
+            matched == tokens.len and out_logits_f32 != null,
+        ) catch return null;
+        defer extra.deinit(self.allocator);
 
         var entry = deserializeInk2L2Meta(self.allocator, loaded.meta_blob, self.use_q8) catch return null;
         defer entry.deinit(self.allocator);
         if (entry.visits[0].cache_offset != @as(i32, @intCast(matched))) return null;
-        entry.df2_ring = ring_opt;
-        ring_opt = null;
+        entry.df2_ring = extra.ring;
+        extra.ring = null;
 
         self.restorePrefixSnapshotSlot(&entry, visits, conv_slab, slot) catch |err| {
             std.log.warn("[inkling2_native] L2 prefix restore (slot {d}) failed: {}", .{ slot, err });
@@ -1428,8 +1414,7 @@ pub const Inkling2NativeRunner = struct {
         });
         if (matched == tokens.len) {
             if (out_logits_f32) |dst| {
-                const l16 = std.mem.bytesAsSlice(u16, logits_raw);
-                for (0..vocab) |vi| dst[vi] = @bitCast(@as(u32, l16[vi]) << 16);
+                st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra.logits_raw)[0..vocab], dst[0..vocab]);
             }
             exact_first_tok.* = loaded.header.first_token_id;
         }
@@ -2035,19 +2020,20 @@ pub const Inkling2NativeRunner = struct {
                 return true;
             }
             for (visits) |*v| try v.ensureCap(&self.rt, @intCast(full_prompt.len - cur_off));
+            self.slot_sys_checkpoint[slot] = prefix_table.planSystemCheckpoint(
+                full_prompt,
+                0,
+                !self.prefix_slots.isDisabled() or self.prefix_l2.isEnabled(),
+                INKLING2_CHAT_BOUNDARY,
+                if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
+                false,
+                0,
+            ).sys_checkpoint;
         }
 
         const prefill_chunk = self.effectivePrefillChunk();
         const chunk_cap = @min(@max(max_chunk_tokens, 1), prefill_chunk);
-        const sys_cp = prefix_table.planSystemCheckpoint(
-            full_prompt,
-            0,
-            !self.prefix_slots.isDisabled() or self.prefix_l2.isEnabled(),
-            INKLING2_CHAT_BOUNDARY,
-            if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
-            false,
-            0,
-        ).sys_checkpoint;
+        const sys_cp = self.slot_sys_checkpoint[slot];
         const stop_at = if (sys_cp > cur_off) sys_cp else full_prompt.len;
         const chunk_len = @min(chunk_cap, stop_at - cur_off);
         const is_last = (cur_off + chunk_len == full_prompt.len);

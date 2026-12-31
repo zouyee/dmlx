@@ -568,12 +568,21 @@ pub fn preadFullFd(fd: std.c.fd_t, buf: []u8, offset: u64) !void {
     }
 }
 
-/// BF16 (brain float, upper 16 bits of f32) -> f32 conversion.
-pub fn bf16SliceToF32(src: []const u16, dst: []f32) void {
+/// BF16 (brain float, upper 16 bits of f32) -> f32 conversion (8-wide SIMD).
+pub fn bf16SliceToF32(src: []align(1) const u16, dst: []f32) void {
     std.debug.assert(src.len == dst.len);
-    for (src, dst) |h, *d| {
-        const u: u32 = @as(u32, h) << 16;
-        d.* = @bitCast(u);
+    const U16x8 = @Vector(8, u16);
+    const U32x8 = @Vector(8, u32);
+    const F32x8 = @Vector(8, f32);
+    const shift16: @Vector(8, u5) = @splat(16);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const h: U16x8 = src[i..][0..8].*;
+        const u: U32x8 = @as(U32x8, h) << shift16;
+        dst[i..][0..8].* = @as(F32x8, @bitCast(u));
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = @bitCast(@as(u32, src[i]) << 16);
     }
 }
 

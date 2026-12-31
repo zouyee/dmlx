@@ -720,21 +720,7 @@ pub const Qwen3OmniNativeRunner = struct {
         const w_ptr: [*]const u32 = @ptrCast(@alignCast(self.embed_tokens.w.constPtr().?));
         const s_ptr: [*]const u16 = @ptrCast(@alignCast(self.embed_tokens.scales.constPtr().?));
         const b_ptr: [*]const u16 = @ptrCast(@alignCast(self.embed_tokens.biases.constPtr().?));
-        const w_row = w_ptr + tid * 256;
-        const s_row = s_ptr + tid * 32;
-        const b_row = b_ptr + tid * 32;
-        for (0..32) |g| {
-            const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
-            const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
-            for (0..8) |wi| {
-                const word = w_row[g * 8 + wi];
-                const base = g * 64 + wi * 8;
-                inline for (0..8) |ni| {
-                    const q: f32 = @floatFromInt((word >> @intCast(ni * 4)) & 0xF);
-                    dst[base + ni] = st_mod.f32ToBf16(q * sc + bi);
-                }
-            }
-        }
+        nw.dequantQ4G64RowBf16(w_ptr[tid * 256 ..][0..256], s_ptr[tid * 32 ..][0..32], b_ptr[tid * 32 ..][0..32], dst, true);
     }
 
     /// Isolated BF16-KV multimodal prefill for `/v1/realtime` sessions.
@@ -1171,9 +1157,7 @@ pub const Qwen3OmniNativeRunner = struct {
                     &kv_views,
                     self.logits_bf16_scratch.ptr,
                 ) != 0) return error.Qwen3OmniNativeDecodeFailed;
-                for (0..vocab) |v| {
-                    row_f32[v] = @bitCast(@as(u32, self.logits_bf16_scratch[v]) << 16);
-                }
+                st_mod.bf16SliceToF32(self.logits_bf16_scratch[0..vocab], row_f32[0..vocab]);
                 out_tokens[0][0] = native_spec.verifySampledToken(row_f32, null, p.temperature, p.top_k, p.top_p, p.rand).token;
             } else {
                 var out_id: u32 = 0;
@@ -1347,7 +1331,7 @@ pub const Qwen3OmniNativeRunner = struct {
                 null;
             if (p_opt) |p| {
                 const dst = self.logits_f32_scratch.?;
-                for (0..vocab) |v| dst[v] = @bitCast(@as(u32, row[v]) << 16);
+                st_mod.bf16SliceToF32(row[0..vocab], dst[0..vocab]);
                 out_tokens[bi][0] = native_spec.verifySampledToken(dst, null, p.temperature, p.top_k, p.top_p, p.rand).token;
             } else {
                 out_tokens[bi][0] = argmaxBf16(row[0..vocab], null);
