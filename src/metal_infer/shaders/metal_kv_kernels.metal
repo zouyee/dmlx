@@ -548,6 +548,7 @@ struct DmlxKvSealParams {
     uint src_cap;
     uint src_token_off;
     uint rope_dim;
+    uint use_block_id_table;
 };
 
 struct DmlxKvSuperBoxParams {
@@ -556,6 +557,7 @@ struct DmlxKvSuperBoxParams {
     uint n_blocks;
     uint n_kv_heads;
     uint stride;
+    uint use_block_id_table;
 };
 
 struct DmlxKvDcScoreParams {
@@ -570,6 +572,7 @@ struct DmlxKvDcScoreParams {
     uint total_q_rows;
     uint pin_sink_hi;
     uint pin_local_lo;
+    uint use_block_id_table;
 };
 
 struct DmlxKvPagedSdpaParams {
@@ -693,6 +696,7 @@ kernel void dmlx_kv_seal_block_hq8_tpl(
     device uchar *dc_data                 [[buffer(5)]],
     device half2 *dc_meta                 [[buffer(6)]],
     constant DmlxKvSealParams &p          [[buffer(7)]],
+    const device uint *block_id_table     [[buffer(8)]],
     uint tid                              [[thread_index_in_threadgroup]],
     uint2 tgid                            [[threadgroup_position_in_grid]])
 {
@@ -713,7 +717,7 @@ kernel void dmlx_kv_seal_block_hq8_tpl(
     device char *v_dst_base = (device char *)(slot_base + (size_t)p.v_byte_off);
 
     const uint planes = (p.has_v != 0u) ? 2u : 1u;
-    const size_t sc_blk_base = (size_t)blk * (size_t)planes * 16u * (size_t)p.n_kv_heads;
+    const size_t sc_blk_base = (size_t)phys_slot * (size_t)planes * 16u * (size_t)p.n_kv_heads;
 
     threadgroup float wbuf[HD];
     threadgroup float red[8];
@@ -798,8 +802,11 @@ kernel void dmlx_kv_seal_block_hq8_tpl(
     }
 
     if (p.write_dc_box != 0u) {
-        dmlx_kv_emit_dcbox<HD>(kmin0, kmax0, kmin1, kmax1,
-            (size_t)blk * (size_t)p.n_kv_heads + (size_t)hk, dc_data, dc_meta, red, tid);
+        const uint dc_blk = (p.use_block_id_table != 0u) ? block_id_table[blk] : blk;
+        if (dc_blk != 0xFFFFFFFFu) {
+            dmlx_kv_emit_dcbox<HD>(kmin0, kmax0, kmin1, kmax1,
+                (size_t)dc_blk * (size_t)p.n_kv_heads + (size_t)hk, dc_data, dc_meta, red, tid);
+        }
     }
 }
 
@@ -812,6 +819,7 @@ kernel void dmlx_kv_build_super_box_tpl(
     device uchar *super_data             [[buffer(2)]],
     device half2 *super_meta             [[buffer(3)]],
     constant DmlxKvSuperBoxParams &p     [[buffer(4)]],
+    const device uint *block_id_table    [[buffer(5)]],
     uint tid                             [[thread_index_in_threadgroup]],
     uint2 tgid                           [[threadgroup_position_in_grid]])
 {
@@ -829,7 +837,9 @@ kernel void dmlx_kv_build_super_box_tpl(
     float mn1 = 1e38f, mx1 = -1e38f;
 
     for (uint b = b_begin; b < b_end; ++b) {
-        const size_t bid = (size_t)b * (size_t)p.n_kv_heads + (size_t)hk;
+        const uint dc_b = (p.use_block_id_table != 0u) ? block_id_table[b] : b;
+        if (dc_b == 0xFFFFFFFFu) continue;
+        const size_t bid = (size_t)dc_b * (size_t)p.n_kv_heads + (size_t)hk;
         const half2 sc = dc_meta[bid];
         const float cs = float(sc.x);
         const float rs = float(sc.y);
@@ -861,6 +871,7 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
     const device uint *cand_blocks       [[buffer(3)]],
     device float *scores                 [[buffer(4)]],
     constant DmlxKvDcScoreParams &p      [[buffer(5)]],
+    const device uint *block_id_table    [[buffer(6)]],
     uint tid                             [[thread_index_in_threadgroup]],
     uint2 tgid                           [[threadgroup_position_in_grid]])
 {
@@ -890,12 +901,19 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
             }
             return;
         }
+        const uint dc_blk = (p.use_block_id_table != 0u) ? block_id_table[ci] : ci;
+        if (dc_blk == 0xFFFFFFFFu) {
+            if (lane == 0u) {
+                for (uint s = 0u; s < p.S; ++s) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
+            }
+            return;
+        }
         for (uint s_base = 0u; s_base < p.S; s_base += 16u) {
             const uint s_cnt = min(16u, p.S - s_base);
             float best_s[16];
             for (uint si = 0u; si < s_cnt; ++si) best_s[si] = -1e38f;
             for (uint hk = 0u; hk < p.n_kv_heads; ++hk) {
-                const size_t bid = (size_t)ci * (size_t)p.n_kv_heads + (size_t)hk;
+                const size_t bid = (size_t)dc_blk * (size_t)p.n_kv_heads + (size_t)hk;
                 const half2 sc = dc_meta[bid];
                 const float cs = float(sc.x), rs = float(sc.y);
                 const device char4 *cp = (const device char4 *)(dc_data + bid * (size_t)(2u * HD) + d0);
@@ -954,11 +972,16 @@ kernel void dmlx_kv_dcbox_score_blocks_tpl(
         if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = 1e30f;
         return;
     }
+    const uint dc_blk = (p.use_block_id_table != 0u) ? block_id_table[blk] : blk;
+    if (dc_blk == 0xFFFFFFFFu) {
+        if (lane == 0u) scores[(size_t)s * (size_t)p.n_eval + (size_t)ci] = -INFINITY;
+        return;
+    }
     const uint r_beg = s * qgr;
     const uint r_end = min(total_q, r_beg + qgr);
     float best_score = -1e38f;
     for (uint hk = 0u; hk < p.n_kv_heads; ++hk) {
-        const size_t bid = (size_t)blk * (size_t)p.n_kv_heads + (size_t)hk;
+        const size_t bid = (size_t)dc_blk * (size_t)p.n_kv_heads + (size_t)hk;
         const half2 sc = dc_meta[bid];
         const float cs = float(sc.x), rs = float(sc.y);
         const device char4 *cp = (const device char4 *)(dc_data + bid * (size_t)(2u * HD) + d0);
@@ -1162,7 +1185,7 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
         const device uchar *slot_base = chunks[chunk_id].data + (size_t)(phys_slot & 63u) * (size_t)p.slot_bytes;
         const device char *k_blk = (const device char *)slot_base;
         const device char *v_blk = (p.has_v != 0u) ? (const device char *)(slot_base + (size_t)p.v_byte_off) : k_blk;
-        const size_t sc_blk_base = (size_t)blk * (size_t)planes * 16u * (size_t)p.n_kv_heads;
+        const size_t sc_blk_base = (size_t)phys_slot * (size_t)planes * 16u * (size_t)p.n_kv_heads;
 
         if (use_tg) {
             if (p.is_sparse == 2u) {
@@ -1622,7 +1645,7 @@ kernel void dmlx_kv_paged_prefill_mma_tpl(
             const device uchar *slot_base = chunks[chunk_id].data + (size_t)(phys_slot & 63u) * (size_t)p.slot_bytes;
             const device char *k_blk = (const device char *)slot_base;
             v_blk_ptr = (p.has_v != 0u) ? (const device char *)(slot_base + (size_t)p.v_byte_off) : k_blk;
-            sc_blk_base = (size_t)blk * (size_t)planes * 16u * (size_t)p.n_kv_heads;
+            sc_blk_base = (size_t)phys_slot * (size_t)planes * 16u * (size_t)p.n_kv_heads;
 
             for (uint i = tid; i < TOTAL_V4; i += nt) {
                 const uint r = i / V4_PER_ROW;
@@ -1812,9 +1835,9 @@ kernel void dmlx_kv_paged_prefill_mma_tpl(
 
 #if !defined(DMLX_KV_PAGED_HD) || DMLX_KV_PAGED_HD == 128
 template [[host_name("dmlx_kv_wht_rows_128")]] kernel void dmlx_kv_wht_rows_tpl<128u>(const device void*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
-template [[host_name("dmlx_kv_seal_block_hq8_128")]] kernel void dmlx_kv_seal_block_hq8_tpl<128u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, uint, uint2);
-template [[host_name("dmlx_kv_build_super_box_128")]] kernel void dmlx_kv_build_super_box_tpl<128u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, uint, uint2);
-template [[host_name("dmlx_kv_dcbox_score_blocks_128")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<128u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
+template [[host_name("dmlx_kv_seal_block_hq8_128")]] kernel void dmlx_kv_seal_block_hq8_tpl<128u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, const device uint*, uint, uint2);
+template [[host_name("dmlx_kv_build_super_box_128")]] kernel void dmlx_kv_build_super_box_tpl<128u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, const device uint*, uint, uint2);
+template [[host_name("dmlx_kv_dcbox_score_blocks_128")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<128u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, const device uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_128")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<128u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<128u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<128u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
@@ -1827,9 +1850,9 @@ INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_f16_gate_128,  128u, half,   tr
 
 #if !defined(DMLX_KV_PAGED_HD) || DMLX_KV_PAGED_HD == 256
 template [[host_name("dmlx_kv_wht_rows_256")]] kernel void dmlx_kv_wht_rows_tpl<256u>(const device void*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
-template [[host_name("dmlx_kv_seal_block_hq8_256")]] kernel void dmlx_kv_seal_block_hq8_tpl<256u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, uint, uint2);
-template [[host_name("dmlx_kv_build_super_box_256")]] kernel void dmlx_kv_build_super_box_tpl<256u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, uint, uint2);
-template [[host_name("dmlx_kv_dcbox_score_blocks_256")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<256u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
+template [[host_name("dmlx_kv_seal_block_hq8_256")]] kernel void dmlx_kv_seal_block_hq8_tpl<256u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, const device uint*, uint, uint2);
+template [[host_name("dmlx_kv_build_super_box_256")]] kernel void dmlx_kv_build_super_box_tpl<256u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, const device uint*, uint, uint2);
+template [[host_name("dmlx_kv_dcbox_score_blocks_256")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<256u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, const device uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_256")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<256u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<256u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<256u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
@@ -1842,9 +1865,9 @@ INST_PAGED_PREFILL_MMA(dmlx_kv_paged_prefill_mma_f16_gate_256,  256u, half,   tr
 
 #if !defined(DMLX_KV_PAGED_HD) || DMLX_KV_PAGED_HD == 512
 template [[host_name("dmlx_kv_wht_rows_512")]] kernel void dmlx_kv_wht_rows_tpl<512u>(const device void*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
-template [[host_name("dmlx_kv_seal_block_hq8_512")]] kernel void dmlx_kv_seal_block_hq8_tpl<512u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, uint, uint2);
-template [[host_name("dmlx_kv_build_super_box_512")]] kernel void dmlx_kv_build_super_box_tpl<512u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, uint, uint2);
-template [[host_name("dmlx_kv_dcbox_score_blocks_512")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<512u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, uint, uint2);
+template [[host_name("dmlx_kv_seal_block_hq8_512")]] kernel void dmlx_kv_seal_block_hq8_tpl<512u>(const device void*, const device void*, const device DmlxKvChunkPtr*, const device uint*, device half*, device uchar*, device half2*, constant DmlxKvSealParams&, const device uint*, uint, uint2);
+template [[host_name("dmlx_kv_build_super_box_512")]] kernel void dmlx_kv_build_super_box_tpl<512u>(const device uchar*, const device half2*, device uchar*, device half2*, constant DmlxKvSuperBoxParams&, const device uint*, uint, uint2);
+template [[host_name("dmlx_kv_dcbox_score_blocks_512")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<512u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, const device uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_512")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<512u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<512u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<512u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);

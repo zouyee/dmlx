@@ -636,7 +636,7 @@ static inline DmlxPagedHalfDesc dmlx_mpp_resolve_paged_half(
         const device uchar *slot_base = chunks[chunk_id].data + (size_t)(phys_slot & 63u) * (size_t)p.slot_bytes;
         const bool use_v = is_v && (p.has_v != 0u);
         out.blk_ptr = (const device char *)(use_v ? (slot_base + (size_t)p.v_byte_off) : slot_base);
-        const size_t sc_blk_base = (size_t)blk * (size_t)planes * 16u * (size_t)p.n_kv_heads;
+        const size_t sc_blk_base = (size_t)phys_slot * (size_t)planes * 16u * (size_t)p.n_kv_heads;
         out.sc_ptr = block_scales + sc_blk_base + (use_v ? (16u * (size_t)p.n_kv_heads) : 0u) + (size_t)hk;
         out.valid = true;
         return out;

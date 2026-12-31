@@ -35,6 +35,7 @@ pub const BLOCK_TOKENS: u32 = 16;
 pub const CHUNK_SLOTS: u32 = 64; // 64 * 16 = 1024 tokens per incremental 16 KiB-aligned chunk
 pub const SUPER_BOX_STRIDE: u32 = 64; // 64 blocks = 1024 tokens per Super-Box
 pub const MAX_CHUNKS: usize = 1024; // up to 65,536 slots = 1,048,576 tokens
+pub const MAX_SESSIONS: usize = 8; // concurrent KV sessions sharing one physical PageChunk pool
 pub const COLD_SENTINEL: u32 = 0xFFFF_FFFF;
 pub const VM_PAGE_ALIGN: usize = 16384; // Apple Silicon 16 KiB VM page size
 
@@ -131,6 +132,7 @@ pub const DmlxKvSealParams = extern struct {
     src_cap: u32,
     src_token_off: u32,
     rope_dim: u32,
+    use_block_id_table: u32 = 0,
 };
 
 pub const DmlxKvSuperBoxParams = extern struct {
@@ -139,6 +141,7 @@ pub const DmlxKvSuperBoxParams = extern struct {
     n_blocks: u32,
     n_kv_heads: u32,
     stride: u32,
+    use_block_id_table: u32 = 0,
 };
 
 pub const DmlxKvDcScoreParams = extern struct {
@@ -153,6 +156,7 @@ pub const DmlxKvDcScoreParams = extern struct {
     total_q_rows: u32 = 0,
     pin_sink_hi: u32 = 0,
     pin_local_lo: u32 = 0xFFFF_FFFF,
+    use_block_id_table: u32 = 0,
 };
 
 pub const DmlxKvPagedSdpaParams = extern struct {
@@ -378,9 +382,252 @@ pub const BlockState = enum(u8) {
 pub const BlockRecord = struct {
     slot: u32 = COLD_SENTINEL,
     state: BlockState = .free,
+    /// Temporary Mode B eviction pin count held during in-flight cold fetch or seal.
     refcount: u16 = 0,
     last_used_tick: u64 = 0,
     on_disk: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+/// Cross-layer ownership record for a content-addressed 16-token global block ID.
+/// In RoPE attention, shared prefix blocks always mount at the same `logical_blk`.
+pub const GlobalBlockMeta = struct {
+    logical_blk: u32 = COLD_SENTINEL,
+    owner_refs: u32 = 0,
+    session_mask: u8 = 0,
+};
+
+fn growSharedBuf(
+    dev: *anyopaque,
+    buf_ptr: *?*anyopaque,
+    old_bytes: usize,
+    new_bytes: usize,
+    fill_byte: u8,
+    residency_set: ?*anyopaque,
+) !void {
+    const nb = shim.allocBuf(dev, new_bytes, false) orelse return error.OutOfMemory;
+    const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(nb).?);
+    if (old_bytes > 0 and buf_ptr.* != null) {
+        const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(buf_ptr.*.?).?);
+        @memcpy(dst[0..old_bytes], src[0..old_bytes]);
+    }
+    if (new_bytes > old_bytes) @memset(dst[old_bytes..new_bytes], fill_byte);
+    if (residency_set) |rset| {
+        if (buf_ptr.*) |old_b| mtl.dmlx_mtl_residency_remove(rset, old_b);
+        mtl.dmlx_mtl_residency_add(rset, nb);
+        mtl.dmlx_mtl_residency_commit(rset);
+    }
+    shim.release(buf_ptr);
+    buf_ptr.* = nb;
+}
+
+/// Per-session, per-layer logical block mapping, Super-Box buffers, and `<16`-token tail staging.
+pub const PagedKvSessionLayer = struct {
+    block_cap: u32 = 0,
+    super_cap: u32 = 0,
+    b_slot_table: ?*anyopaque = null, // [block_cap]u32 -> phys_slot
+    b_super_data: ?*anyopaque = null, // [super_cap * dcDataBlockBytes]
+    b_super_meta: ?*anyopaque = null, // [super_cap * dcMetaBlockBytes]
+    b_tail_k: ?*anyopaque = null,
+    b_tail_v: ?*anyopaque = null,
+    tail_cap: u32 = PagedKvLayer.TAIL_ROT_ROW0 * 2,
+    active_blocks: std.ArrayListUnmanaged(u32) = .empty,
+    drift_steps: u32 = 0,
+    drift_pending_refresh: bool = true,
+
+    pub fn init(
+        dev: *anyopaque,
+        geom: KvGeometry,
+        residency_set: ?*anyopaque,
+    ) !PagedKvSessionLayer {
+        var self = PagedKvSessionLayer{};
+        errdefer {
+            if (residency_set) |rset| {
+                self.unregisterResidency(rset);
+                mtl.dmlx_mtl_residency_commit(rset);
+            }
+            shim.release(&self.b_slot_table);
+            shim.release(&self.b_super_data);
+            shim.release(&self.b_super_meta);
+            shim.release(&self.b_tail_k);
+            shim.release(&self.b_tail_v);
+        }
+
+        const tail_bytes = @as(usize, self.tail_cap) * @as(usize, geom.n_kv_heads) * @as(usize, geom.head_dim) * @sizeOf(u16);
+        self.b_tail_k = shim.allocBuf(dev, tail_bytes, false) orelse return error.OutOfMemory;
+        if (geom.hasV()) {
+            self.b_tail_v = shim.allocBuf(dev, tail_bytes, false) orelse return error.OutOfMemory;
+        }
+        if (residency_set) |rset| {
+            mtl.dmlx_mtl_residency_add(rset, self.b_tail_k);
+            if (self.b_tail_v) |bv| mtl.dmlx_mtl_residency_add(rset, bv);
+        }
+        const init_blocks: u32 = @min(geom.maxBlocks(), 256);
+        try self.ensureBlockCap(dev, geom, init_blocks, residency_set);
+        return self;
+    }
+
+    pub fn unregisterResidency(self: *PagedKvSessionLayer, rset: *anyopaque) void {
+        if (self.b_slot_table) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_super_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_super_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_tail_k) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+        if (self.b_tail_v) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+    }
+
+    pub fn deinit(self: *PagedKvSessionLayer, allocator: std.mem.Allocator, residency_set: ?*anyopaque) void {
+        if (residency_set) |rset| {
+            self.unregisterResidency(rset);
+            mtl.dmlx_mtl_residency_commit(rset);
+        }
+        shim.release(&self.b_slot_table);
+        shim.release(&self.b_super_data);
+        shim.release(&self.b_super_meta);
+        shim.release(&self.b_tail_k);
+        shim.release(&self.b_tail_v);
+        self.active_blocks.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn ensureBlockCap(
+        self: *PagedKvSessionLayer,
+        dev: *anyopaque,
+        geom: KvGeometry,
+        needed_blocks: u32,
+        residency_set: ?*anyopaque,
+    ) !void {
+        if (needed_blocks <= self.block_cap) return;
+        const max_b = geom.maxBlocks();
+        if (needed_blocks > max_b) return error.KvContextLimitExceeded;
+        var next_cap: u32 = if (self.block_cap > 0) self.block_cap else 256;
+        while (next_cap < needed_blocks) next_cap = @min(max_b, next_cap * 2);
+
+        const old_cap = self.block_cap;
+        try growSharedBuf(dev, &self.b_slot_table, old_cap * @sizeOf(u32), next_cap * @sizeOf(u32), 0xFF, residency_set);
+        if (geom.index_kind == .hadamard_dc_box) {
+            const need_sup: u32 = @max(@as(u32, 4), (next_cap + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE);
+            if (need_sup > self.super_cap) {
+                try growSharedBuf(dev, &self.b_super_data, self.super_cap * geom.dcDataBlockBytes(), need_sup * geom.dcDataBlockBytes(), 0, residency_set);
+                try growSharedBuf(dev, &self.b_super_meta, self.super_cap * geom.dcMetaBlockBytes(), need_sup * geom.dcMetaBlockBytes(), 0, residency_set);
+                self.super_cap = need_sup;
+            }
+        }
+        self.block_cap = next_cap;
+    }
+
+    pub fn slotTableSlice(self: *const PagedKvSessionLayer) []u32 {
+        const ptr: [*]u32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(self.b_slot_table).?));
+        return ptr[0..self.block_cap];
+    }
+
+    pub fn resetState(self: *PagedKvSessionLayer) void {
+        if (self.b_slot_table != null and self.block_cap > 0) {
+            @memset(self.slotTableSlice(), COLD_SENTINEL);
+        }
+        self.active_blocks.clearRetainingCapacity();
+        self.drift_steps = 0;
+        self.drift_pending_refresh = true;
+    }
+};
+
+/// Lightweight per-slot KV session sharing the store's global physical chunks and BlockMetaPool.
+pub const PagedKvSession = struct {
+    session_id: u8 = 0,
+    active: bool = false,
+    committed_tokens: u32 = 0,
+    sealed_blocks: u32 = 0,
+    block_ids: std.ArrayListUnmanaged(u32) = .empty,
+    block_id_cap: u32 = 0,
+    b_block_id_table: ?*anyopaque = null, // [block_id_cap]u32 -> global block_id
+    layers: []PagedKvSessionLayer = &.{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        dev: *anyopaque,
+        geom: KvGeometry,
+        session_id: u8,
+        residency_set: ?*anyopaque,
+    ) !PagedKvSession {
+        var self = PagedKvSession{
+            .session_id = session_id,
+            .active = true,
+        };
+        const layers = try allocator.alloc(PagedKvSessionLayer, geom.n_layers);
+        var built: usize = 0;
+        errdefer {
+            if (residency_set) |rset| {
+                for (layers[0..built]) |*sly| sly.unregisterResidency(rset);
+                if (self.b_block_id_table) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+                mtl.dmlx_mtl_residency_commit(rset);
+            }
+            for (layers[0..built]) |*sly| sly.deinit(allocator, null);
+            allocator.free(layers);
+            shim.release(&self.b_block_id_table);
+            self.block_ids.deinit(allocator);
+        }
+        for (0..geom.n_layers) |li| {
+            layers[li] = try PagedKvSessionLayer.init(dev, geom, residency_set);
+            built += 1;
+        }
+        self.layers = layers;
+        const init_blocks: u32 = @min(geom.maxBlocks(), 256);
+        try self.ensureBlockCap(allocator, dev, geom, init_blocks, residency_set);
+        if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        return self;
+    }
+
+    pub fn unregisterResidency(self: *PagedKvSession, rset: *anyopaque) void {
+        if (!self.active) return;
+        for (self.layers) |*sly| sly.unregisterResidency(rset);
+        if (self.b_block_id_table) |b| mtl.dmlx_mtl_residency_remove(rset, b);
+    }
+
+    pub fn deinit(self: *PagedKvSession, allocator: std.mem.Allocator, residency_set: ?*anyopaque) void {
+        if (!self.active) return;
+        if (residency_set) |rset| {
+            self.unregisterResidency(rset);
+            mtl.dmlx_mtl_residency_commit(rset);
+        }
+        for (self.layers) |*sly| sly.deinit(allocator, null);
+        if (self.layers.len > 0) allocator.free(self.layers);
+        shim.release(&self.b_block_id_table);
+        self.block_ids.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn ensureBlockCap(
+        self: *PagedKvSession,
+        allocator: std.mem.Allocator,
+        dev: *anyopaque,
+        geom: KvGeometry,
+        needed_blocks: u32,
+        residency_set: ?*anyopaque,
+    ) !void {
+        if (needed_blocks > self.block_id_cap) {
+            const max_b = geom.maxBlocks();
+            if (needed_blocks > max_b) return error.KvContextLimitExceeded;
+            var next_cap: u32 = if (self.block_id_cap > 0) self.block_id_cap else 256;
+            while (next_cap < needed_blocks) next_cap = @min(max_b, next_cap * 2);
+            try growSharedBuf(dev, &self.b_block_id_table, self.block_id_cap * @sizeOf(u32), next_cap * @sizeOf(u32), 0xFF, residency_set);
+            self.block_id_cap = next_cap;
+        }
+        if (self.block_ids.items.len < needed_blocks) {
+            const old_len = self.block_ids.items.len;
+            try self.block_ids.resize(allocator, needed_blocks);
+            @memset(self.block_ids.items[old_len..needed_blocks], COLD_SENTINEL);
+        }
+        for (self.layers) |*sly| {
+            try sly.ensureBlockCap(dev, geom, needed_blocks, residency_set);
+        }
+    }
+
+    pub fn blockIdTableSlice(self: *const PagedKvSession) []u32 {
+        const ptr: [*]u32 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(self.b_block_id_table).?));
+        return ptr[0..self.block_id_cap];
+    }
+
+    pub fn tailLen(self: *const PagedKvSession, block_tokens: u16) u32 {
+        return self.committed_tokens % block_tokens;
+    }
 };
 
 const PageChunk = struct {
@@ -504,38 +751,42 @@ pub fn storeSafePrefillCap(store_opt: ?*const PagedKvStore, engaged: bool) usize
     return pkv.maxSafePrefillTokens();
 }
 
-/// Per-layer paged KV container with incremental 16 KiB chunks, resident
-/// metadata (scales + DC-Box + Super-Box), LRU physical slot table, and tail staging.
+/// Per-layer shared physical KV chunk pool + `block_id`-indexed BlockMetaPool.
+/// `b_block_scales` is indexed by `phys_slot` (1:1 with hot PageChunk slots);
+/// `records`, `host_scales`, `b_dc_data`, and `b_dc_meta` are indexed by global `block_id`.
 pub const PagedKvLayer = struct {
     layer_idx: u32 = 0,
     chunks: std.ArrayListUnmanaged(PageChunk) = .empty,
     chunk_mtl_ptrs: std.ArrayListUnmanaged(?*anyopaque) = .empty,
     b_chunk_addrs: ?*anyopaque = null, // [MAX_CHUNKS]u64
 
-    // Logical block table & metadata (resized incrementally without copying chunks).
-    block_cap: u32 = 0,
-    super_cap: u32 = 0,
-    records: []BlockRecord = &.{},
-    b_slot_table: ?*anyopaque = null, // [block_cap]u32
-    b_block_scales: ?*anyopaque = null, // [block_cap * blockScaleBytes]
-    b_dc_data: ?*anyopaque = null, // [block_cap * dcDataBlockBytes]
-    b_dc_meta: ?*anyopaque = null, // [block_cap * dcMetaBlockBytes]
-    b_super_data: ?*anyopaque = null, // [super_cap * dcDataBlockBytes]
-    b_super_meta: ?*anyopaque = null, // [super_cap * dcMetaBlockBytes]
-
-    // Physical slot reverse mapping & free list.
-    slot_to_block: std.ArrayListUnmanaged(u32) = .empty,
+    // Physical-slot-indexed scales & reverse mapping / free list.
+    phys_scale_cap: u32 = 0,
+    b_block_scales: ?*anyopaque = null, // [phys_scale_cap * blockScaleBytes]
+    slot_to_block: std.ArrayListUnmanaged(u32) = .empty, // phys_slot -> global block_id
     free_slots: std.ArrayListUnmanaged(u32) = .empty,
 
-    // Uncommitted tail (< 16 tokens) + speculative verify staging (<= 64 rows):
-    // spatial [0..80) + Hadamard-rotated [80..160) so 15 + 64 = 79 never overlaps rotated rows.
+    // Global block_id-indexed metadata (survives Mode B eviction to NVMe).
+    meta_cap: u32 = 0,
+    records: []BlockRecord = &.{}, // [meta_cap]
+    host_scales: []u8 = &.{}, // lazy [meta_cap * blockScaleBytes] for Mode B / L2
+    b_dc_data: ?*anyopaque = null, // [meta_cap * dcDataBlockBytes]
+    b_dc_meta: ?*anyopaque = null, // [meta_cap * dcMetaBlockBytes]
+    cold_block_count: u32 = 0,
+
+    // Non-owning Session-0 compatibility aliases (owned by `sessions[0].layers[li]`,
+    // kept in Phase 1 so existing single-slot engines work untouched until Phase 3).
+    block_cap: u32 = 0,
+    super_cap: u32 = 0,
+    b_slot_table: ?*anyopaque = null,
+    b_super_data: ?*anyopaque = null,
+    b_super_meta: ?*anyopaque = null,
     b_tail_k: ?*anyopaque = null,
     b_tail_v: ?*anyopaque = null,
     tail_cap: u32 = TAIL_ROT_ROW0 * 2,
 
-    // Active hot working set for Tier-0 zero-sync Mode B steps.
+    // Session-0 active hot working set for Tier-0 zero-sync Mode B steps.
     active_blocks: std.ArrayListUnmanaged(u32) = .empty,
-    cold_block_count: u32 = 0,
     drift_steps: u32 = 0,
     drift_pending_refresh: bool = true,
 
@@ -553,20 +804,13 @@ pub const PagedKvLayer = struct {
 
         self.b_chunk_addrs = shim.allocBuf(dev, MAX_CHUNKS * @sizeOf(u64), false) orelse return error.OutOfMemory;
         @memset(@as([*]u64, @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(self.b_chunk_addrs).?)))[0..MAX_CHUNKS], 0);
-
-        const tail_bytes = @as(usize, self.tail_cap) * @as(usize, geom.n_kv_heads) * @as(usize, geom.head_dim) * @sizeOf(u16);
-        self.b_tail_k = shim.allocBuf(dev, tail_bytes, false) orelse return error.OutOfMemory;
-        if (geom.hasV()) {
-            self.b_tail_v = shim.allocBuf(dev, tail_bytes, false) orelse return error.OutOfMemory;
-        }
         if (residency_set) |rset| {
             mtl.dmlx_mtl_residency_add(rset, self.b_chunk_addrs);
-            mtl.dmlx_mtl_residency_add(rset, self.b_tail_k);
-            if (self.b_tail_v) |bv| mtl.dmlx_mtl_residency_add(rset, bv);
         }
 
-        const init_blocks: u32 = @min(geom.maxBlocks(), 256);
-        try self.ensureBlockMetaCap(allocator, dev, geom, init_blocks, residency_set);
+        try self.ensurePhysScaleCap(dev, geom, CHUNK_SLOTS, residency_set);
+        const init_meta: u32 = @min(geom.maxBlocks(), 256);
+        try self.ensureMetaCap(allocator, dev, geom, init_meta, residency_set);
         return self;
     }
 
@@ -575,14 +819,9 @@ pub const PagedKvLayer = struct {
             if (ch.mtl_buf) |b| mtl.dmlx_mtl_residency_remove(rset, b);
         }
         if (self.b_chunk_addrs) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-        if (self.b_slot_table) |b| mtl.dmlx_mtl_residency_remove(rset, b);
         if (self.b_block_scales) |b| mtl.dmlx_mtl_residency_remove(rset, b);
         if (self.b_dc_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
         if (self.b_dc_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-        if (self.b_super_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-        if (self.b_super_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-        if (self.b_tail_k) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-        if (self.b_tail_v) |b| mtl.dmlx_mtl_residency_remove(rset, b);
     }
 
     pub fn deinit(self: *PagedKvLayer, allocator: std.mem.Allocator, residency_set: ?*anyopaque) void {
@@ -597,15 +836,11 @@ pub const PagedKvLayer = struct {
         self.chunks.deinit(allocator);
         self.chunk_mtl_ptrs.deinit(allocator);
         shim.release(&self.b_chunk_addrs);
-        shim.release(&self.b_slot_table);
         shim.release(&self.b_block_scales);
         shim.release(&self.b_dc_data);
         shim.release(&self.b_dc_meta);
-        shim.release(&self.b_super_data);
-        shim.release(&self.b_super_meta);
-        shim.release(&self.b_tail_k);
-        shim.release(&self.b_tail_v);
         if (self.records.len > 0) allocator.free(self.records);
+        if (self.host_scales.len > 0) allocator.free(self.host_scales);
         self.slot_to_block.deinit(allocator);
         self.free_slots.deinit(allocator);
         self.active_blocks.deinit(allocator);
@@ -630,31 +865,69 @@ pub const PagedKvLayer = struct {
         mtl.dmlx_mtl_enc_use_resources(enc, self.chunk_mtl_ptrs.items.ptr, @intCast(self.chunk_mtl_ptrs.items.len), usage);
     }
 
-    fn growSharedBuf(
+    pub fn ensurePhysScaleCap(
+        self: *PagedKvLayer,
         dev: *anyopaque,
-        buf_ptr: *?*anyopaque,
-        old_bytes: usize,
-        new_bytes: usize,
-        fill_byte: u8,
+        geom: KvGeometry,
+        needed_slots: u32,
         residency_set: ?*anyopaque,
     ) !void {
-        const nb = shim.allocBuf(dev, new_bytes, false) orelse return error.OutOfMemory;
-        const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(nb).?);
-        if (old_bytes > 0 and buf_ptr.* != null) {
-            const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(buf_ptr.*.?).?);
-            @memcpy(dst[0..old_bytes], src[0..old_bytes]);
-        }
-        if (new_bytes > old_bytes) @memset(dst[old_bytes..new_bytes], fill_byte);
-        if (residency_set) |rset| {
-            if (buf_ptr.*) |old_b| mtl.dmlx_mtl_residency_remove(rset, old_b);
-            mtl.dmlx_mtl_residency_add(rset, nb);
-            mtl.dmlx_mtl_residency_commit(rset);
-        }
-        shim.release(buf_ptr);
-        buf_ptr.* = nb;
+        if (needed_slots <= self.phys_scale_cap) return;
+        const max_slots: u32 = @intCast(MAX_CHUNKS * CHUNK_SLOTS);
+        if (needed_slots > max_slots) return error.KvChunkLimitExceeded;
+        var next_cap: u32 = if (self.phys_scale_cap > 0) self.phys_scale_cap else CHUNK_SLOTS;
+        while (next_cap < needed_slots) next_cap = @min(max_slots, next_cap * 2);
+        const sc_b = geom.blockScaleBytes();
+        try growSharedBuf(dev, &self.b_block_scales, self.phys_scale_cap * sc_b, next_cap * sc_b, 0, residency_set);
+        self.phys_scale_cap = next_cap;
     }
 
-    pub fn ensureBlockMetaCap(
+    pub fn ensureHostScales(
+        self: *PagedKvLayer,
+        allocator: std.mem.Allocator,
+        geom: KvGeometry,
+    ) !void {
+        const need_bytes = @as(usize, self.meta_cap) * geom.blockScaleBytes();
+        if (self.host_scales.len >= need_bytes) return;
+        const next = try allocator.alloc(u8, need_bytes);
+        if (self.host_scales.len > 0) {
+            @memcpy(next[0..self.host_scales.len], self.host_scales);
+            allocator.free(self.host_scales);
+        }
+        if (need_bytes > self.host_scales.len) @memset(next[self.host_scales.len..need_bytes], 0);
+        self.host_scales = next;
+    }
+
+    pub fn saveScaleToHost(
+        self: *PagedKvLayer,
+        allocator: std.mem.Allocator,
+        geom: KvGeometry,
+        phys_slot: u32,
+        block_id: u32,
+    ) !void {
+        try self.ensureHostScales(allocator, geom);
+        const sc_b = geom.blockScaleBytes();
+        const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(self.b_block_scales).?);
+        const s_off = @as(usize, phys_slot) * sc_b;
+        const d_off = @as(usize, block_id) * sc_b;
+        @memcpy(self.host_scales[d_off .. d_off + sc_b], src[s_off .. s_off + sc_b]);
+    }
+
+    pub fn restoreScaleFromHost(
+        self: *PagedKvLayer,
+        geom: KvGeometry,
+        block_id: u32,
+        phys_slot: u32,
+    ) void {
+        const sc_b = geom.blockScaleBytes();
+        const s_off = @as(usize, block_id) * sc_b;
+        if (s_off + sc_b > self.host_scales.len) return;
+        const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(self.b_block_scales).?);
+        const d_off = @as(usize, phys_slot) * sc_b;
+        @memcpy(dst[d_off .. d_off + sc_b], self.host_scales[s_off .. s_off + sc_b]);
+    }
+
+    pub fn ensureMetaCap(
         self: *PagedKvLayer,
         allocator: std.mem.Allocator,
         dev: *anyopaque,
@@ -662,13 +935,13 @@ pub const PagedKvLayer = struct {
         needed_blocks: u32,
         residency_set: ?*anyopaque,
     ) !void {
-        if (needed_blocks <= self.block_cap) return;
-        const max_b = geom.maxBlocks();
+        if (needed_blocks <= self.meta_cap) return;
+        const max_b: u32 = @intCast(@max(@as(usize, geom.maxBlocks()), MAX_CHUNKS * CHUNK_SLOTS));
         if (needed_blocks > max_b) return error.KvContextLimitExceeded;
-        var next_cap: u32 = if (self.block_cap > 0) self.block_cap else 256;
+        var next_cap: u32 = if (self.meta_cap > 0) self.meta_cap else 256;
         while (next_cap < needed_blocks) next_cap = @min(max_b, next_cap * 2);
 
-        const old_cap = self.block_cap;
+        const old_cap = self.meta_cap;
         const new_recs = try allocator.alloc(BlockRecord, next_cap);
         for (0..old_cap) |i| {
             new_recs[i] = .{
@@ -683,20 +956,19 @@ pub const PagedKvLayer = struct {
         if (self.records.len > 0) allocator.free(self.records);
         self.records = new_recs;
 
-        try growSharedBuf(dev, &self.b_slot_table, old_cap * @sizeOf(u32), next_cap * @sizeOf(u32), 0xFF, residency_set);
-        try growSharedBuf(dev, &self.b_block_scales, old_cap * geom.blockScaleBytes(), next_cap * geom.blockScaleBytes(), 0, residency_set);
+        if (self.host_scales.len > 0) {
+            const sc_b = geom.blockScaleBytes();
+            const new_hs = try allocator.alloc(u8, @as(usize, next_cap) * sc_b);
+            @memcpy(new_hs[0..self.host_scales.len], self.host_scales);
+            @memset(new_hs[self.host_scales.len..], 0);
+            allocator.free(self.host_scales);
+            self.host_scales = new_hs;
+        }
         if (geom.index_kind == .hadamard_dc_box) {
             try growSharedBuf(dev, &self.b_dc_data, old_cap * geom.dcDataBlockBytes(), next_cap * geom.dcDataBlockBytes(), 0, residency_set);
             try growSharedBuf(dev, &self.b_dc_meta, old_cap * geom.dcMetaBlockBytes(), next_cap * geom.dcMetaBlockBytes(), 0, residency_set);
-
-            const need_sup: u32 = @max(@as(u32, 4), (next_cap + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE);
-            if (need_sup > self.super_cap) {
-                try growSharedBuf(dev, &self.b_super_data, self.super_cap * geom.dcDataBlockBytes(), need_sup * geom.dcDataBlockBytes(), 0, residency_set);
-                try growSharedBuf(dev, &self.b_super_meta, self.super_cap * geom.dcMetaBlockBytes(), need_sup * geom.dcMetaBlockBytes(), 0, residency_set);
-                self.super_cap = need_sup;
-            }
         }
-        self.block_cap = next_cap;
+        self.meta_cap = next_cap;
     }
 
     /// Appends one new 16 KiB-aligned UMA chunk (`CHUNK_SLOTS = 64` slots = 1,024 tokens)
@@ -709,6 +981,11 @@ pub const PagedKvLayer = struct {
         residency_set: ?*anyopaque,
     ) !void {
         if (self.chunks.items.len >= MAX_CHUNKS) return error.KvChunkLimitExceeded;
+        const cid = self.chunks.items.len;
+        const base_slot: u32 = @intCast(cid * CHUNK_SLOTS);
+        const total_slots = self.slot_to_block.items.len + CHUNK_SLOTS;
+        try self.ensurePhysScaleCap(dev, geom, @intCast(total_slots), residency_set);
+
         const cbytes = geom.chunkBytes();
         var raw_ptr: ?*anyopaque = null;
         if (posix_memalign(&raw_ptr, VM_PAGE_ALIGN, cbytes) != 0 or raw_ptr == null) return error.OutOfMemory;
@@ -720,9 +997,6 @@ pub const PagedKvLayer = struct {
         errdefer mtl.dmlx_mtl_release(mtl_buf);
         const gpu_addr = mtl.dmlx_mtl_buf_gpu_address(mtl_buf);
 
-        const cid = self.chunks.items.len;
-        const base_slot: u32 = @intCast(cid * CHUNK_SLOTS);
-        const total_slots = self.slot_to_block.items.len + CHUNK_SLOTS;
         // Reserve all backing slices before transferring raw_ptr/mtl_buf ownership into self.chunks
         // so OOM cannot double-free via errdefer.
         try self.chunks.ensureUnusedCapacity(allocator, 1);
@@ -757,9 +1031,7 @@ pub const PagedKvLayer = struct {
         return ptr[0..self.block_cap];
     }
 
-    pub fn resetState(self: *PagedKvLayer) void {
-        const st = self.slotTableSlice();
-        @memset(st, COLD_SENTINEL);
+    pub fn resetPoolState(self: *PagedKvLayer) void {
         for (self.records) |*r| {
             r.slot = COLD_SENTINEL;
             r.state = .free;
@@ -843,14 +1115,21 @@ pub const PagedKvStats = struct {
     drift_refreshes: u64,
 };
 
-/// Unified multi-layer block-paged KV manager covering both Mode A (pure UMA)
-/// and Mode B (watermark-triggered `F_NOCACHE` NVMe tiering).
+/// Unified multi-layer, multi-session block-paged KV manager covering Mode A
+/// (pure UMA), Mode B (watermark-triggered `F_NOCACHE` NVMe tiering), and
+/// zero-copy cross-session prefix block sharing via refcounted global block IDs.
 pub const PagedKvStore = struct {
     allocator: std.mem.Allocator,
     dev: *anyopaque,
     residency_set: ?*anyopaque = null,
     geom: KvGeometry,
     layers: []PagedKvLayer,
+
+    // Per-slot sessions sharing `layers` (session 0 eagerly initialized; 1..7 lazy).
+    sessions: [MAX_SESSIONS]PagedKvSession = .{PagedKvSession{}} ** MAX_SESSIONS,
+    global_blocks: std.ArrayListUnmanaged(GlobalBlockMeta) = .empty,
+    free_block_ids: std.ArrayListUnmanaged(u32) = .empty,
+    live_global_blocks: u32 = 0,
 
     ram_budget_bytes: usize,
     spill_watermark_bytes: usize,
@@ -860,6 +1139,7 @@ pub const PagedKvStore = struct {
 
     sink_blocks: u32 = 4, // 64 tokens pinned at sequence start
     local_blocks: u32 = 16, // 256 tokens pinned at sequence tail
+    // Session-0 compatibility mirrors (synced with `sessions[0]`).
     committed_tokens: u32 = 0,
     sealed_blocks: u32 = 0,
     lru_clock: u64 = 1,
@@ -869,7 +1149,7 @@ pub const PagedKvStore = struct {
     drift_skips: u64 = 0,
     prefetch_layer: ?usize = null,
     prefetch_count: usize = 0,
-    prefetch_blocks: [512]u32 = undefined,
+    prefetch_blocks: [512]u32 = undefined, // global block_ids
     prefetch_slots: [512]u32 = undefined,
     prefetch_jobs: [512]nvme_mod.ReadJob = undefined,
     drift_refreshes: u64 = 0,
@@ -900,7 +1180,6 @@ pub const PagedKvStore = struct {
             layers[li] = try PagedKvLayer.init(allocator, dev, geom, @intCast(li), residency_set);
             built += 1;
         }
-        if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
 
         const min_budget = @as(usize, geom.n_layers) * geom.chunkBytes();
         const eff_budget = @max(ram_budget_bytes, min_budget);
@@ -913,6 +1192,14 @@ pub const PagedKvStore = struct {
             .ram_budget_bytes = eff_budget,
             .spill_watermark_bytes = (eff_budget * 85) / 100,
         };
+        errdefer {
+            for (&self.sessions) |*sess| sess.deinit(allocator, residency_set);
+            self.global_blocks.deinit(allocator);
+            self.free_block_ids.deinit(allocator);
+        }
+        self.sessions[0] = try PagedKvSession.init(allocator, dev, geom, 0, residency_set);
+        self.syncSession0Aliases();
+        if (residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
         return self;
     }
 
@@ -922,12 +1209,255 @@ pub const PagedKvStore = struct {
             self.nvme = null;
         }
         if (self.residency_set) |rset| {
+            for (&self.sessions) |*sess| sess.unregisterResidency(rset);
             for (self.layers) |*ly| ly.unregisterResidency(rset);
             mtl.dmlx_mtl_residency_commit(rset);
         }
+        for (&self.sessions) |*sess| sess.deinit(self.allocator, null);
         for (self.layers) |*ly| ly.deinit(self.allocator, null);
         self.allocator.free(self.layers);
+        self.global_blocks.deinit(self.allocator);
+        self.free_block_ids.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn syncSession0Aliases(self: *PagedKvStore) void {
+        const s0 = &self.sessions[0];
+        if (!s0.active) return;
+        for (self.layers, 0..) |*ly, li| {
+            const sly = &s0.layers[li];
+            ly.block_cap = sly.block_cap;
+            ly.super_cap = sly.super_cap;
+            ly.b_slot_table = sly.b_slot_table;
+            ly.b_super_data = sly.b_super_data;
+            ly.b_super_meta = sly.b_super_meta;
+            ly.b_tail_k = sly.b_tail_k;
+            ly.b_tail_v = sly.b_tail_v;
+            ly.tail_cap = sly.tail_cap;
+        }
+    }
+
+    fn syncSession0CountersIn(self: *PagedKvStore) void {
+        if (self.sessions[0].active) {
+            self.sessions[0].committed_tokens = self.committed_tokens;
+        }
+    }
+
+    fn syncSession0CountersOut(self: *PagedKvStore) void {
+        if (self.sessions[0].active) {
+            self.committed_tokens = self.sessions[0].committed_tokens;
+            self.sealed_blocks = self.sessions[0].sealed_blocks;
+        }
+    }
+
+    fn hasOtherActiveSession(self: *const PagedKvStore, skip_slot: usize) bool {
+        for (0..MAX_SESSIONS) |s| {
+            if (s == skip_slot) continue;
+            if (self.sessions[s].active and (self.sessions[s].committed_tokens > 0 or self.sessions[s].sealed_blocks > 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Lazily initializes and returns the session handle for `slot` (`0..MAX_SESSIONS-1`).
+    pub fn acquireSession(self: *PagedKvStore, slot: usize) !*PagedKvSession {
+        if (slot >= MAX_SESSIONS) return error.InvalidSessionSlot;
+        if (!self.sessions[slot].active) {
+            self.sessions[slot] = try PagedKvSession.init(self.allocator, self.dev, self.geom, @intCast(slot), self.residency_set);
+            if (slot == 0) self.syncSession0Aliases();
+        }
+        return &self.sessions[slot];
+    }
+
+    pub fn sessionLayer(self: *PagedKvStore, slot: usize, layer_idx: usize) *PagedKvSessionLayer {
+        return &self.sessions[slot].layers[layer_idx];
+    }
+
+    pub fn sessionLayerConst(self: *const PagedKvStore, slot: usize, layer_idx: usize) *const PagedKvSessionLayer {
+        return &self.sessions[slot].layers[layer_idx];
+    }
+
+    pub fn sessionCommittedTokens(self: *const PagedKvStore, slot: usize) u32 {
+        if (slot == 0) return self.committed_tokens;
+        return self.sessions[slot].committed_tokens;
+    }
+
+    pub fn setSessionCommittedTokens(self: *PagedKvStore, slot: usize, n: u32) void {
+        self.sessions[slot].committed_tokens = n;
+        if (slot == 0) self.committed_tokens = n;
+    }
+
+    pub fn sessionSealedBlocks(self: *const PagedKvStore, slot: usize) u32 {
+        return self.sessions[slot].sealed_blocks;
+    }
+
+    pub fn sessionTailLen(self: *const PagedKvStore, slot: usize) u32 {
+        return self.sessionCommittedTokens(slot) % self.geom.block_tokens;
+    }
+
+    pub fn sessionBlockIds(self: *const PagedKvStore, slot: usize) []const u32 {
+        const s = &self.sessions[slot];
+        const nb = @min(@as(usize, s.sealed_blocks), s.block_ids.items.len);
+        return s.block_ids.items[0..nb];
+    }
+
+    fn sessionActiveBlocks(self: *PagedKvStore, slot: usize, layer_idx: usize) *std.ArrayListUnmanaged(u32) {
+        return if (slot == 0) &self.layers[layer_idx].active_blocks else &self.sessions[slot].layers[layer_idx].active_blocks;
+    }
+
+    fn broadcastSlotUpdate(self: *PagedKvStore, layer_idx: usize, bid: u32, phys_slot: u32) void {
+        if (bid >= self.global_blocks.items.len) return;
+        const gb = self.global_blocks.items[bid];
+        var mask = gb.session_mask;
+        while (mask != 0) {
+            const s: usize = @ctz(mask);
+            mask &= mask - 1;
+            const sess = &self.sessions[s];
+            if (!sess.active) continue;
+            if (gb.logical_blk < sess.block_ids.items.len and
+                gb.logical_blk < sess.layers[layer_idx].block_cap and
+                sess.block_ids.items[gb.logical_blk] == bid)
+            {
+                sess.layers[layer_idx].slotTableSlice()[gb.logical_blk] = phys_slot;
+            }
+        }
+    }
+
+    fn ensureSessionCap(self: *PagedKvStore, slot: usize, needed_blocks: u32) !void {
+        const sess = try self.acquireSession(slot);
+        try sess.ensureBlockCap(self.allocator, self.dev, self.geom, needed_blocks, self.residency_set);
+        if (slot == 0) self.syncSession0Aliases();
+    }
+
+    fn allocGlobalBlockId(self: *PagedKvStore, slot: usize, logical_blk: u32) !u32 {
+        const bid: u32 = if (self.free_block_ids.items.len > 0)
+            self.free_block_ids.pop().?
+        else blk_new: {
+            const id: u32 = @intCast(self.global_blocks.items.len);
+            if (self.nvme) |nv| {
+                if (id >= nv.max_blocks_per_layer) return error.KvCapacityExceeded;
+            }
+            // Keep `free_block_ids.capacity >= global_blocks.items.len` so reclaimGlobalBlock is infallible.
+            try self.free_block_ids.ensureTotalCapacity(self.allocator, self.global_blocks.items.len + 1);
+            try self.global_blocks.append(self.allocator, .{});
+            break :blk_new id;
+        };
+        const needed: u32 = bid + 1;
+        // Drain any in-flight Write-Behind jobs before ensureMetaCap can reallocate
+        // `ly.records`, which owns the `on_disk` atomic flags updated by the worker thread.
+        if (self.nvme) |nv| {
+            var will_grow = false;
+            for (self.layers) |*ly| {
+                if (needed > ly.meta_cap) {
+                    will_grow = true;
+                    break;
+                }
+            }
+            if (will_grow) nv.drainWrites();
+        }
+        for (self.layers) |*ly| {
+            try ly.ensureMetaCap(self.allocator, self.dev, self.geom, needed, self.residency_set);
+            ly.records[bid] = .{};
+        }
+        self.global_blocks.items[bid] = .{
+            .logical_blk = logical_blk,
+            .owner_refs = 1,
+            .session_mask = @as(u8, 1) << @intCast(slot),
+        };
+        self.live_global_blocks += 1;
+        return bid;
+    }
+
+    /// Increments the ownership reference count of `bid` (used by `PrefixBlockTree`
+    /// to retain sealed prefix blocks across session resets).
+    pub fn retainGlobalBlock(self: *PagedKvStore, bid: u32) void {
+        if (bid >= self.global_blocks.items.len) return;
+        std.debug.assert(self.global_blocks.items[bid].owner_refs > 0);
+        self.global_blocks.items[bid].owner_refs += 1;
+    }
+
+    /// Decrements the ownership reference count of `bid`, reclaiming its physical
+    /// slots across all layers once no session or prefix tree references it.
+    pub fn releaseGlobalBlock(self: *PagedKvStore, bid: u32) void {
+        if (bid >= self.global_blocks.items.len) return;
+        const gb = &self.global_blocks.items[bid];
+        if (gb.owner_refs == 0) return;
+        gb.owner_refs -= 1;
+        if (gb.owner_refs > 0) return;
+        self.reclaimGlobalBlock(bid);
+    }
+
+    fn reclaimGlobalBlock(self: *PagedKvStore, bid: u32) void {
+        if (self.nvme) |nv| {
+            var need_drain = false;
+            for (self.layers) |*ly| {
+                const rec = &ly.records[bid];
+                if (rec.slot != COLD_SENTINEL and !rec.on_disk.load(.acquire)) {
+                    need_drain = true;
+                    break;
+                }
+            }
+            if (need_drain) nv.drainWrites();
+        }
+        for (self.layers) |*ly| {
+            const rec = &ly.records[bid];
+            if (rec.slot != COLD_SENTINEL) {
+                const sl = rec.slot;
+                ly.slot_to_block.items[sl] = COLD_SENTINEL;
+                ly.free_slots.appendAssumeCapacity(sl);
+            } else if (rec.state == .cold) {
+                ly.cold_block_count -|= 1;
+            }
+            rec.* = .{};
+        }
+        self.global_blocks.items[bid] = .{};
+        self.free_block_ids.appendAssumeCapacity(bid);
+        self.live_global_blocks -|= 1;
+    }
+
+    fn detachSessionBlock(self: *PagedKvStore, slot: usize, bi: usize) void {
+        const sess = &self.sessions[slot];
+        if (bi >= sess.block_ids.items.len) return;
+        const bid = sess.block_ids.items[bi];
+        if (bid == COLD_SENTINEL) return;
+        sess.block_ids.items[bi] = COLD_SENTINEL;
+        if (bi < sess.block_id_cap) sess.blockIdTableSlice()[bi] = COLD_SENTINEL;
+        for (sess.layers) |*sly| {
+            if (bi < sly.block_cap) sly.slotTableSlice()[bi] = COLD_SENTINEL;
+        }
+        const bit: u8 = @as(u8, 1) << @intCast(slot);
+        self.global_blocks.items[bid].session_mask &= ~bit;
+        self.releaseGlobalBlock(bid);
+    }
+
+    /// Zero-copy prefix mount: attaches immutable global `src_block_ids[0..M]` into
+    /// `dst_slot`, incrementing refcounts and populating `dst_slot`'s GPU slot/block tables.
+    pub fn attachSessionPrefix(self: *PagedKvStore, dst_slot: usize, src_block_ids: []const u32) !void {
+        if (dst_slot >= MAX_SESSIONS) return error.InvalidSessionSlot;
+        if (self.sessions[dst_slot].active) self.resetSession(dst_slot);
+        const sess = try self.acquireSession(dst_slot);
+        if (src_block_ids.len == 0) return;
+        try self.ensureSessionCap(dst_slot, @intCast(src_block_ids.len));
+
+        const bit: u8 = @as(u8, 1) << @intCast(dst_slot);
+        const bid_tbl = sess.blockIdTableSlice();
+        for (src_block_ids, 0..) |bid, bi| {
+            if (bid >= self.global_blocks.items.len) return error.InvalidBlockId;
+            const gb = &self.global_blocks.items[bid];
+            if (gb.owner_refs == 0 or gb.logical_blk != @as(u32, @intCast(bi))) return error.InvalidBlockId;
+            gb.owner_refs += 1;
+            gb.session_mask |= bit;
+            sess.block_ids.items[bi] = bid;
+            bid_tbl[bi] = bid;
+            for (self.layers, 0..) |*ly, li| {
+                sess.layers[li].slotTableSlice()[bi] = ly.records[bid].slot;
+            }
+        }
+        sess.sealed_blocks = @intCast(src_block_ids.len);
+        sess.committed_tokens = sess.sealed_blocks * self.geom.block_tokens;
+        if (dst_slot == 0) self.syncSession0CountersOut();
+        for (self.layers) |*ly| self.updatePinsForLayer(ly);
     }
 
     pub fn totalHotBytes(self: *const PagedKvStore) usize {
@@ -940,15 +1470,15 @@ pub const PagedKvStore = struct {
         return self.committed_tokens % self.geom.block_tokens;
     }
 
-    /// Exact number of distinct non-sink, non-local blocks on `layer_idx` that can be
-    /// simultaneously hot during the current step (accounting for sink/local pins,
-    /// refcounted blocks, and uncommitted `.pinned` slots reserved by `prepareBlocksForSeal`).
+    /// Exact number of distinct unpinned hot blocks + free slots on `layer_idx` that
+    /// can be simultaneously materialized during the current step.
     pub fn evictableHotSlots(self: *PagedKvStore, layer_idx: usize) usize {
         const ly = &self.layers[layer_idx];
         self.updatePinsForLayer(ly);
         var hot_evictable: usize = 0;
-        for (0..self.sealed_blocks) |bi| {
-            const rec = &ly.records[bi];
+        for (ly.slot_to_block.items) |bid| {
+            if (bid == COLD_SENTINEL) continue;
+            const rec = &ly.records[bid];
             if (rec.state == .hot and rec.slot != COLD_SENTINEL) hot_evictable += 1;
         }
         return hot_evictable + ly.free_slots.items.len;
@@ -963,8 +1493,6 @@ pub const PagedKvStore = struct {
 
     /// Maximum tokens per prefill chunk guaranteed not to exhaust HotPool slots
     /// across `prepareBlocksForSeal` + Mode B `encodePagedSdpaTiled`.
-    /// On roomy Mode A budgets this exceeds normal chunk caps; under tight Mode B
-    /// `ram_budget_bytes` it reserves at least half of non-pinned slots for cold fetches.
     pub fn maxSafePrefillTokens(self: *const PagedKvStore) usize {
         const layer_chunk_bytes = @as(usize, self.geom.n_layers) * self.geom.chunkBytes();
         const max_chunks = @min(MAX_CHUNKS, @max(@as(usize, 1), self.ram_budget_bytes / layer_chunk_bytes));
@@ -975,18 +1503,23 @@ pub const PagedKvStore = struct {
         return safe_seal_blocks * @as(usize, self.geom.block_tokens);
     }
 
-    /// Returns true if any layer already has cold blocks or reserving `[start_block..start_block+n_blocks)`
-    /// will exceed `ram_budget_bytes` and trigger Mode B eviction.
-    pub fn willEvictOnSeal(self: *const PagedKvStore, start_block: u32, n_blocks: u32) bool {
+    pub fn willSessionEvictOnSeal(self: *const PagedKvStore, slot: usize, start_block: u32, n_blocks: u32) bool {
         if (self.hasColdBlocks()) return true;
         if (n_blocks == 0) return false;
         const cbytes = self.geom.chunkBytes();
+        const sess = if (slot < MAX_SESSIONS and self.sessions[slot].active) &self.sessions[slot] else null;
         var extra_chunks: usize = 0;
         for (self.layers) |*ly| {
             var need_slots: usize = 0;
             const end_b = start_block + n_blocks;
             for (start_block..end_b) |bi| {
-                if (bi >= ly.block_cap or ly.records[bi].slot == COLD_SENTINEL) need_slots += 1;
+                const bid: u32 = if (sess != null and bi < sess.?.block_ids.items.len) sess.?.block_ids.items[bi] else COLD_SENTINEL;
+                const needs_new = (bid == COLD_SENTINEL) or
+                    (bid >= self.global_blocks.items.len) or
+                    (self.global_blocks.items[bid].owner_refs > 1) or
+                    (bid >= ly.meta_cap) or
+                    (ly.records[bid].slot == COLD_SENTINEL);
+                if (needs_new) need_slots += 1;
             }
             if (need_slots > ly.free_slots.items.len) {
                 const deficit = need_slots - ly.free_slots.items.len;
@@ -999,13 +1532,25 @@ pub const PagedKvStore = struct {
         return self.totalHotBytes() +| (extra_chunks *| cbytes) > self.ram_budget_bytes;
     }
 
+    /// Returns true if any layer already has cold blocks or reserving `[start_block..start_block+n_blocks)`
+    /// for slot 0 will exceed `ram_budget_bytes` and trigger Mode B eviction.
+    pub fn willEvictOnSeal(self: *const PagedKvStore, start_block: u32, n_blocks: u32) bool {
+        return self.willSessionEvictOnSeal(0, start_block, n_blocks);
+    }
+
     /// Default warm floor kept per layer across `reset()` (4 chunks = 4,096 tokens/layer).
     pub const WARM_CHUNKS_ON_RESET: usize = 4;
 
     /// Releases trailing physical 16 KiB-aligned chunks past `keep_chunks_per_layer`
-    /// back to macOS when the store is idle (`committed_tokens == 0 and sealed_blocks == 0`).
+    /// back to macOS when the entire pool is idle (`live_global_blocks == 0` and all sessions empty).
     pub fn reclaimEmptyChunks(self: *PagedKvStore, keep_chunks_per_layer: usize) usize {
-        if (self.committed_tokens != 0 or self.sealed_blocks != 0) return 0;
+        self.syncSession0CountersIn();
+        if (self.live_global_blocks != 0) return 0;
+        for (0..MAX_SESSIONS) |s| {
+            if (self.sessions[s].active and (self.sessions[s].committed_tokens != 0 or self.sessions[s].sealed_blocks != 0)) {
+                return 0;
+            }
+        }
         var freed_total: usize = 0;
         for (self.layers) |*ly| {
             freed_total += ly.reclaimTrailingChunks(keep_chunks_per_layer, self.residency_set);
@@ -1016,73 +1561,101 @@ pub const PagedKvStore = struct {
         return freed_total;
     }
 
-    /// Truncates KV state to `new_committed_tokens`, cleanly reclaiming any sealed
-    /// blocks past `new_committed_tokens / block_tokens` back to each layer's free list.
-    fn rollbackAllocatedColdBlocks(ly: *PagedKvLayer, blocks: []const u32, slots: []const u32) void {
-        const st = ly.slotTableSlice();
-        for (blocks, slots) |b, sl| {
-            st[b] = COLD_SENTINEL;
+    fn rollbackAllocatedColdBlocks(self: *PagedKvStore, layer_idx: usize, block_ids: []const u32, slots: []const u32) void {
+        const ly = &self.layers[layer_idx];
+        for (block_ids, slots) |bid, sl| {
+            self.broadcastSlotUpdate(layer_idx, bid, COLD_SENTINEL);
             ly.slot_to_block.items[sl] = COLD_SENTINEL;
             ly.free_slots.appendAssumeCapacity(sl);
-            ly.records[b].slot = COLD_SENTINEL;
-            ly.records[b].state = .cold;
-            ly.records[b].refcount -|= 1;
+            ly.records[bid].slot = COLD_SENTINEL;
+            ly.records[bid].state = .cold;
+            ly.records[bid].refcount -|= 1;
         }
     }
 
-    pub fn rollbackTo(self: *PagedKvStore, new_committed_tokens: u32) void {
-        if (new_committed_tokens >= self.committed_tokens) return;
+    /// Truncates `slot`'s KV state to `new_committed_tokens`, detaching trailing
+    /// logical blocks and reclaiming physical slots only when their global refcount hits 0.
+    pub fn rollbackSessionTo(self: *PagedKvStore, slot: usize, new_committed_tokens: u32) void {
+        if (slot >= MAX_SESSIONS or !self.sessions[slot].active) return;
+        if (slot == 0) self.syncSession0CountersIn();
+        const sess = &self.sessions[slot];
+        if (new_committed_tokens >= sess.committed_tokens) return;
         const new_sealed = new_committed_tokens / self.geom.block_tokens;
-        if (new_sealed < self.sealed_blocks) {
+        if (new_sealed < sess.sealed_blocks) {
             if (self.nvme) |nv| {
                 self.finishAsyncPrefetch() catch |err| {
-                    std.log.warn("[paged_kv] rollbackTo finishAsyncPrefetch failed: {}", .{err});
+                    std.log.warn("[paged_kv] rollbackSessionTo finishAsyncPrefetch failed: {}", .{err});
                 };
                 nv.drainWrites();
             }
-            const old_sealed = self.sealed_blocks;
-            self.sealed_blocks = new_sealed;
-            for (self.layers) |*ly| {
-                const st = ly.slotTableSlice();
-                for (new_sealed..old_sealed) |bi| {
-                    const rec = &ly.records[bi];
-                    if (rec.slot != COLD_SENTINEL) {
-                        const sl = rec.slot;
-                        ly.slot_to_block.items[sl] = COLD_SENTINEL;
-                        ly.free_slots.appendAssumeCapacity(sl);
-                        st[bi] = COLD_SENTINEL;
-                    } else if (rec.state == .cold) {
-                        ly.cold_block_count -|= 1;
-                    }
-                    rec.slot = COLD_SENTINEL;
-                    rec.state = .free;
-                    rec.refcount = 0;
-                    rec.on_disk.store(false, .release);
+            const old_sealed = sess.sealed_blocks;
+            sess.sealed_blocks = new_sealed;
+            for (new_sealed..old_sealed) |bi| {
+                self.detachSessionBlock(slot, bi);
+            }
+            for (self.layers, 0..) |*ly, li| {
+                self.sessionActiveBlocks(slot, li).clearRetainingCapacity();
+                if (slot == 0) {
+                    ly.drift_steps = 0;
+                    ly.drift_pending_refresh = true;
+                } else {
+                    sess.layers[li].drift_steps = 0;
+                    sess.layers[li].drift_pending_refresh = true;
                 }
-                ly.active_blocks.clearRetainingCapacity();
-                ly.drift_steps = 0;
-                ly.drift_pending_refresh = true;
                 self.updatePinsForLayer(ly);
             }
         }
-        self.committed_tokens = new_committed_tokens;
+        sess.committed_tokens = new_committed_tokens;
+        if (slot == 0) self.syncSession0CountersOut();
+    }
+
+    pub fn rollbackTo(self: *PagedKvStore, new_committed_tokens: u32) void {
+        self.rollbackSessionTo(0, new_committed_tokens);
+    }
+
+    /// Resets `slot` by detaching all of its logical blocks. When no other sessions
+    /// or retained prefix blocks remain live, also resets the NVMe backing file and
+    /// reclaims trailing physical chunks down to `WARM_CHUNKS_ON_RESET`.
+    pub fn resetSession(self: *PagedKvStore, slot: usize) void {
+        if (slot >= MAX_SESSIONS or !self.sessions[slot].active) return;
+        if (self.nvme) |nv| {
+            self.finishAsyncPrefetch() catch |err| {
+                std.log.warn("[paged_kv] resetSession finishAsyncPrefetch failed: {}", .{err});
+            };
+            nv.drainWrites();
+        }
+        const sess = &self.sessions[slot];
+        for (0..sess.block_ids.items.len) |bi| {
+            self.detachSessionBlock(slot, bi);
+        }
+        sess.committed_tokens = 0;
+        sess.sealed_blocks = 0;
+        for (sess.layers, 0..) |*sly, li| {
+            sly.resetState();
+            if (slot == 0) {
+                self.layers[li].active_blocks.clearRetainingCapacity();
+                self.layers[li].drift_steps = 0;
+                self.layers[li].drift_pending_refresh = true;
+            }
+        }
+        if (slot == 0) self.syncSession0CountersOut();
+
+        if (self.live_global_blocks == 0 and !self.hasOtherActiveSession(slot)) {
+            if (self.nvme) |nv| nv.resetFile();
+            self.prefetch_layer = null;
+            self.prefetch_count = 0;
+            self.global_blocks.clearRetainingCapacity();
+            self.free_block_ids.clearRetainingCapacity();
+            for (self.layers) |*ly| ly.resetPoolState();
+            self.lru_clock = 1;
+            _ = self.reclaimEmptyChunks(WARM_CHUNKS_ON_RESET);
+        } else {
+            for (self.layers) |*ly| self.updatePinsForLayer(ly);
+        }
     }
 
     pub fn reset(self: *PagedKvStore) void {
-        if (self.nvme) |nv| {
-            self.finishAsyncPrefetch() catch |err| {
-                std.log.warn("[paged_kv] reset finishAsyncPrefetch failed: {}", .{err});
-            };
-            nv.drainWrites();
-            nv.resetFile();
-        }
-        self.prefetch_layer = null;
-        self.prefetch_count = 0;
-        for (self.layers) |*ly| ly.resetState();
-        self.committed_tokens = 0;
-        self.sealed_blocks = 0;
-        self.lru_clock = 1;
-        _ = self.reclaimEmptyChunks(WARM_CHUNKS_ON_RESET);
+        self.resetSession(0);
     }
 
     /// Ensures the NVMe cold tier is initialized. Only switches `self.mode` to
@@ -1105,14 +1678,29 @@ pub const PagedKvStore = struct {
         return nv;
     }
 
+    fn isBlockWindowPinned(self: *const PagedKvStore, bid: u32) bool {
+        if (bid >= self.global_blocks.items.len) return false;
+        const gb = self.global_blocks.items[bid];
+        var mask = gb.session_mask;
+        while (mask != 0) {
+            const s: usize = @ctz(mask);
+            mask &= mask - 1;
+            const sess = &self.sessions[s];
+            if (!sess.active) continue;
+            const nb = sess.sealed_blocks;
+            if (gb.logical_blk >= nb) return true; // reserved by prepareSessionBlocksForSeal
+            const local_start: u32 = if (nb > self.local_blocks) nb - self.local_blocks else 0;
+            if (gb.logical_blk < self.sink_blocks or gb.logical_blk >= local_start) return true;
+        }
+        return false;
+    }
+
     fn updatePinsForLayer(self: *PagedKvStore, ly: *PagedKvLayer) void {
-        const nb = self.sealed_blocks;
-        const local_start: u32 = if (nb > self.local_blocks) nb - self.local_blocks else 0;
-        for (0..nb) |bi| {
-            const b: u32 = @intCast(bi);
-            const rec = &ly.records[b];
+        for (ly.slot_to_block.items) |bid| {
+            if (bid == COLD_SENTINEL or bid >= ly.meta_cap) continue;
+            const rec = &ly.records[bid];
             if (rec.state == .cold or rec.state == .free) continue;
-            const should_pin = (b < self.sink_blocks) or (b >= local_start) or (rec.refcount > 0);
+            const should_pin = (rec.refcount > 0) or self.isBlockWindowPinned(bid);
             rec.state = if (should_pin) .pinned else .hot;
         }
     }
@@ -1125,8 +1713,9 @@ pub const PagedKvStore = struct {
         var victim_opt: ?u32 = null;
         var best_tick: u64 = std.math.maxInt(u64);
         var victim_on_disk = false;
-        for (0..self.sealed_blocks) |bi| {
-            const rec = &ly.records[bi];
+        for (ly.slot_to_block.items) |bid| {
+            if (bid == COLD_SENTINEL or bid >= ly.meta_cap) continue;
+            const rec = &ly.records[bid];
             if (rec.state != .hot or rec.slot == COLD_SENTINEL) continue;
             const ready = rec.on_disk.load(.acquire);
             // Prefer already-flushed blocks so eviction takes 0 disk-write time.
@@ -1139,7 +1728,7 @@ pub const PagedKvStore = struct {
             else
                 false;
             if (better) {
-                victim_opt = @intCast(bi);
+                victim_opt = bid;
                 best_tick = rec.last_used_tick;
                 victim_on_disk = ready;
             }
@@ -1147,6 +1736,9 @@ pub const PagedKvStore = struct {
         const victim = victim_opt orelse return error.NoEvictableHotBlock;
         const rec = &ly.records[victim];
         const freed_slot = rec.slot;
+
+        // Preserve phys_slot-indexed scales in host shadow before recycling `freed_slot`.
+        try ly.saveScaleToHost(self.allocator, self.geom, freed_slot, victim);
 
         if (!rec.on_disk.load(.acquire)) {
             nv.drainWrites();
@@ -1157,7 +1749,7 @@ pub const PagedKvStore = struct {
             }
         }
 
-        ly.slotTableSlice()[victim] = COLD_SENTINEL;
+        self.broadcastSlotUpdate(ly.layer_idx, victim, COLD_SENTINEL);
         ly.slot_to_block.items[freed_slot] = COLD_SENTINEL;
         rec.slot = COLD_SENTINEL;
         rec.state = .cold;
@@ -1166,7 +1758,7 @@ pub const PagedKvStore = struct {
         return freed_slot;
     }
 
-    fn allocSlotForBlock(self: *PagedKvStore, ly: *PagedKvLayer, blk: u32) !u32 {
+    fn allocSlotForBlockId(self: *PagedKvStore, ly: *PagedKvLayer, bid: u32) !u32 {
         if (ly.free_slots.items.len == 0) {
             const next_bytes = self.totalHotBytes() + self.geom.chunkBytes();
             if (next_bytes <= self.ram_budget_bytes and ly.chunks.items.len < MAX_CHUNKS) {
@@ -1180,54 +1772,66 @@ pub const PagedKvStore = struct {
                 try ly.free_slots.append(self.allocator, recycled);
             }
         }
-        const slot = ly.free_slots.pop().?;
+        const phys_slot = ly.free_slots.pop().?;
         self.lru_clock += 1;
-        ly.records[blk].slot = slot;
-        ly.records[blk].state = .pinned;
-        ly.records[blk].last_used_tick = self.lru_clock;
-        ly.slot_to_block.items[slot] = blk;
-        ly.slotTableSlice()[blk] = slot;
-        return slot;
+        ly.records[bid].slot = phys_slot;
+        ly.records[bid].state = .pinned;
+        ly.records[bid].last_used_tick = self.lru_clock;
+        ly.slot_to_block.items[phys_slot] = bid;
+        self.broadcastSlotUpdate(ly.layer_idx, bid, phys_slot);
+        return phys_slot;
     }
 
-    /// Reserves slots for `[start_block .. start_block + n_blocks)` across all layers
-    /// prior to dispatching `dmlx_kv_seal_block_hq8_*`.
-    pub fn prepareBlocksForSeal(self: *PagedKvStore, start_block: u32, n_blocks: u32) !void {
+    /// Reserves private global blocks and physical slots for `slot`'s
+    /// `[start_block .. start_block + n_blocks)` across all layers prior to sealing.
+    pub fn prepareSessionBlocksForSeal(self: *PagedKvStore, slot: usize, start_block: u32, n_blocks: u32) !void {
         if (n_blocks == 0) return;
         const end_block = std.math.add(u32, start_block, n_blocks) catch return error.KvCapacityExceeded;
         if (end_block > self.geom.maxBlocks()) return error.KvCapacityExceeded;
-        // Drain any in-flight Write-Behind jobs before ensureBlockMetaCap can reallocate
-        // `ly.records`, which owns the `on_disk` atomic flags updated by the worker thread.
-        if (self.nvme) |nv| {
-            var will_grow = false;
-            for (self.layers) |*ly| {
-                if (end_block > ly.block_cap) {
-                    will_grow = true;
-                    break;
-                }
+        try self.ensureSessionCap(slot, end_block);
+        const sess = &self.sessions[slot];
+        const bid_tbl = sess.blockIdTableSlice();
+
+        for (start_block..end_block) |bi| {
+            const existing = sess.block_ids.items[bi];
+            if (existing != COLD_SENTINEL and self.global_blocks.items[existing].owner_refs > 1) {
+                // CoW protection: never overwrite a physical block shared with another session.
+                self.detachSessionBlock(slot, bi);
             }
-            if (will_grow) nv.drainWrites();
+            if (sess.block_ids.items[bi] == COLD_SENTINEL) {
+                const bid = try self.allocGlobalBlockId(slot, @intCast(bi));
+                sess.block_ids.items[bi] = bid;
+                bid_tbl[bi] = bid;
+            }
         }
-        for (self.layers) |*ly| {
-            try ly.ensureBlockMetaCap(self.allocator, self.dev, self.geom, end_block, self.residency_set);
+        for (self.layers, 0..) |*ly, li| {
+            const st = sess.layers[li].slotTableSlice();
             for (start_block..end_block) |bi| {
-                const b: u32 = @intCast(bi);
-                if (ly.records[b].slot == COLD_SENTINEL) {
-                    _ = try self.allocSlotForBlock(ly, b);
+                const bid = sess.block_ids.items[bi];
+                if (ly.records[bid].slot == COLD_SENTINEL) {
+                    _ = try self.allocSlotForBlockId(ly, bid);
+                } else {
+                    st[bi] = ly.records[bid].slot;
                 }
             }
         }
         if (self.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
     }
 
-    /// Marks `[start_block .. start_block + n_blocks)` as sealed after GPU completion,
-    /// updates pin windows, and enqueues async Write-Behind in Mode B.
-    pub fn notifyBlocksSealed(self: *PagedKvStore, start_block: u32, n_blocks: u32) !void {
+    pub fn prepareBlocksForSeal(self: *PagedKvStore, start_block: u32, n_blocks: u32) !void {
+        return self.prepareSessionBlocksForSeal(0, start_block, n_blocks);
+    }
+
+    /// Marks `slot`'s `[start_block .. start_block + n_blocks)` as sealed after GPU
+    /// completion, updates pin windows, and enqueues async Write-Behind in Mode B.
+    pub fn notifySessionBlocksSealed(self: *PagedKvStore, slot: usize, start_block: u32, n_blocks: u32) !void {
         if (n_blocks == 0) return;
+        const sess = &self.sessions[slot];
         const end_block = start_block + n_blocks;
-        if (end_block > self.sealed_blocks) self.sealed_blocks = end_block;
-        const min_toks = self.sealed_blocks * self.geom.block_tokens;
-        if (self.committed_tokens < min_toks) self.committed_tokens = min_toks;
+        if (end_block > sess.sealed_blocks) sess.sealed_blocks = end_block;
+        const min_toks = sess.sealed_blocks * self.geom.block_tokens;
+        if (sess.committed_tokens < min_toks) sess.committed_tokens = min_toks;
+        if (slot == 0) self.syncSession0CountersOut();
 
         for (self.layers) |*ly| {
             self.updatePinsForLayer(ly);
@@ -1237,12 +1841,13 @@ pub const PagedKvStore = struct {
             const blk_bytes = self.geom.blockDataBytes();
             for (self.layers) |*ly| {
                 for (start_block..end_block) |bi| {
-                    const b: u32 = @intCast(bi);
-                    const rec = &ly.records[b];
+                    const bid = sess.block_ids.items[bi];
+                    if (bid == COLD_SENTINEL) continue;
+                    const rec = &ly.records[bid];
                     if (rec.slot != COLD_SENTINEL and !rec.on_disk.load(.acquire)) {
                         try nv.enqueueWriteBehind(.{
                             .layer_idx = ly.layer_idx,
-                            .block_idx = b,
+                            .block_idx = bid,
                             .src_ptr = ly.slotHostPtr(self.geom, rec.slot),
                             .nbytes = blk_bytes,
                             .on_disk_flag = &rec.on_disk,
@@ -1253,22 +1858,27 @@ pub const PagedKvStore = struct {
         }
     }
 
-    /// Resolves any cold misses in `requested_blocks` for `layer_idx` into UMA HotPool
-    /// using parallel `F_NOCACHE` `pread` (zero-miss fast path does zero disk I/O).
+    pub fn notifyBlocksSealed(self: *PagedKvStore, start_block: u32, n_blocks: u32) !void {
+        return self.notifySessionBlocksSealed(0, start_block, n_blocks);
+    }
+
     const PartitionResult = struct {
         n_hot: usize,
         n_miss: usize,
     };
 
-    /// Deduplicates `requested_blocks` in O(n) using a fixed open-addressed stack table,
-    /// touching LRU timestamps and partitioning into currently-hot vs currently-cold sets.
-    fn partitionRequestedBlocks(
+    /// Maps `slot`'s logical `requested_blocks` to global `block_id`s, deduplicates
+    /// in O(n) using a fixed open-addressed stack table, touches LRU timestamps, and
+    /// partitions into currently-hot vs currently-cold global `block_id` sets.
+    fn partitionSessionRequestedBlocks(
         self: *PagedKvStore,
+        slot: usize,
         ly: *PagedKvLayer,
         requested_blocks: []const u32,
-        out_hot: []u32,
-        out_miss: []u32,
+        out_hot_bids: []u32,
+        out_miss_bids: []u32,
     ) !PartitionResult {
+        const sess = &self.sessions[slot];
         self.lru_clock += 1;
         const tick = self.lru_clock;
         const EMPTY: u32 = 0xFFFF_FFFF;
@@ -1278,51 +1888,53 @@ pub const PagedKvStore = struct {
         var n_miss: usize = 0;
 
         for (requested_blocks) |b| {
-            if (b >= self.sealed_blocks) continue;
-            var slot: usize = @intCast((b *% 2654435761) >> 21);
+            if (b >= sess.sealed_blocks or b >= sess.block_ids.items.len) continue;
+            const bid = sess.block_ids.items[b];
+            if (bid == COLD_SENTINEL or bid >= ly.meta_cap) continue;
+            var hslot: usize = @intCast((bid *% 2654435761) >> 21);
             var dup = false;
             while (true) {
-                const cur = seen[slot];
+                const cur = seen[hslot];
                 if (cur == EMPTY) {
-                    seen[slot] = b;
+                    seen[hslot] = bid;
                     break;
                 }
-                if (cur == b) {
+                if (cur == bid) {
                     dup = true;
                     break;
                 }
-                slot = (slot + 1) & mask;
+                hslot = (hslot + 1) & mask;
             }
             if (dup) continue;
-            const rec = &ly.records[b];
+            const rec = &ly.records[bid];
             rec.last_used_tick = tick;
             if (rec.slot == COLD_SENTINEL and rec.state == .cold) {
-                if (n_miss >= out_miss.len) return error.TooManyColdBlocks;
-                out_miss[n_miss] = b;
+                if (n_miss >= out_miss_bids.len) return error.TooManyColdBlocks;
+                out_miss_bids[n_miss] = bid;
                 n_miss += 1;
             } else if (rec.slot != COLD_SENTINEL) {
-                if (n_hot >= out_hot.len) return error.TooManyHotPins;
-                out_hot[n_hot] = b;
+                if (n_hot >= out_hot_bids.len) return error.TooManyHotPins;
+                out_hot_bids[n_hot] = bid;
                 n_hot += 1;
             }
         }
         return .{ .n_hot = n_hot, .n_miss = n_miss };
     }
 
-    /// Any already-hot block present in `requested_blocks` is pinned (`refcount += 1`)
-    /// for the duration of the batch so LRU eviction cannot evict a block needed by
-    /// the same attention step.
-    pub fn resolveColdBlocks(self: *PagedKvStore, layer_idx: usize, requested_blocks: []const u32) !usize {
+    /// Resolves any cold misses in `slot`'s `requested_blocks` for `layer_idx` into
+    /// UMA HotPool using parallel `F_NOCACHE` `pread`, restoring `phys_slot` scales
+    /// and broadcasting new slot assignments to all sharing sessions.
+    pub fn resolveSessionColdBlocks(self: *PagedKvStore, slot: usize, layer_idx: usize, requested_blocks: []const u32) !usize {
         const ly = &self.layers[layer_idx];
-        var hot_hits: [512]u32 = undefined;
-        var miss_blocks: [512]u32 = undefined;
+        var hot_bids: [512]u32 = undefined;
+        var miss_bids: [512]u32 = undefined;
         var jobs: [512]nvme_mod.ReadJob = undefined;
-        const part = try self.partitionRequestedBlocks(ly, requested_blocks, &hot_hits, &miss_blocks);
+        const part = try self.partitionSessionRequestedBlocks(slot, ly, requested_blocks, &hot_bids, &miss_bids);
         if (part.n_miss == 0) return 0;
 
-        for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount += 1;
+        for (hot_bids[0..part.n_hot]) |bid| ly.records[bid].refcount += 1;
         defer {
-            for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount -|= 1;
+            for (hot_bids[0..part.n_hot]) |bid| ly.records[bid].refcount -|= 1;
             self.updatePinsForLayer(ly);
         }
 
@@ -1331,67 +1943,70 @@ pub const PagedKvStore = struct {
         var alloc_slots: [512]u32 = undefined;
         var n_alloc: usize = 0;
         var committed = false;
-        errdefer if (!committed) rollbackAllocatedColdBlocks(ly, miss_blocks[0..n_alloc], alloc_slots[0..n_alloc]);
+        errdefer if (!committed) self.rollbackAllocatedColdBlocks(layer_idx, miss_bids[0..n_alloc], alloc_slots[0..n_alloc]);
         for (0..part.n_miss) |i| {
-            const b = miss_blocks[i];
-            // Hold refcount > 0 until readBatchSync completes so evictOneHotSlot's
-            // updatePinsForLayer() cannot downgrade or self-evict earlier batch slots.
-            const slot = try self.allocSlotForBlock(ly, b);
-            ly.records[b].refcount += 1;
-            alloc_slots[n_alloc] = slot;
+            const bid = miss_bids[i];
+            const phys_slot = try self.allocSlotForBlockId(ly, bid);
+            ly.restoreScaleFromHost(self.geom, bid, phys_slot);
+            ly.records[bid].refcount += 1;
+            alloc_slots[n_alloc] = phys_slot;
             n_alloc += 1;
             jobs[i] = .{
                 .layer_idx = ly.layer_idx,
-                .block_idx = b,
-                .dst_ptr = ly.slotHostPtr(self.geom, slot),
+                .block_idx = bid,
+                .dst_ptr = ly.slotHostPtr(self.geom, phys_slot),
                 .nbytes = blk_bytes,
             };
         }
         try nv.readBatchSync(jobs[0..part.n_miss]);
         committed = true;
         for (0..part.n_miss) |i| {
-            const b = miss_blocks[i];
-            ly.records[b].refcount -|= 1;
-            ly.records[b].state = .hot;
+            const bid = miss_bids[i];
+            ly.records[bid].refcount -|= 1;
+            ly.records[bid].state = .hot;
         }
         ly.cold_block_count -|= @intCast(part.n_miss);
         self.cold_fetches += part.n_miss;
         return part.n_miss;
     }
 
-    /// Launches async `pread` prefetch for `layer_idx` (to overlap with GDN/DeltaNet GPU layers).
-    /// Jobs are copied into internal `self.prefetch_jobs` so no caller stack slice can dangle.
-    pub fn beginAsyncPrefetch(
+    pub fn resolveColdBlocks(self: *PagedKvStore, layer_idx: usize, requested_blocks: []const u32) !usize {
+        return self.resolveSessionColdBlocks(0, layer_idx, requested_blocks);
+    }
+
+    pub fn beginSessionAsyncPrefetch(
         self: *PagedKvStore,
+        slot: usize,
         layer_idx: usize,
         requested_blocks: []const u32,
     ) !usize {
         try self.finishAsyncPrefetch();
         const ly = &self.layers[layer_idx];
         const nv = self.nvme orelse return 0;
-        var hot_hits: [512]u32 = undefined;
-        const part = try self.partitionRequestedBlocks(ly, requested_blocks, &hot_hits, &self.prefetch_blocks);
+        var hot_bids: [512]u32 = undefined;
+        const part = try self.partitionSessionRequestedBlocks(slot, ly, requested_blocks, &hot_bids, &self.prefetch_blocks);
         if (part.n_miss == 0) return 0;
 
-        for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount += 1;
+        for (hot_bids[0..part.n_hot]) |bid| ly.records[bid].refcount += 1;
         defer {
-            for (hot_hits[0..part.n_hot]) |b| ly.records[b].refcount -|= 1;
+            for (hot_bids[0..part.n_hot]) |bid| ly.records[bid].refcount -|= 1;
             self.updatePinsForLayer(ly);
         }
 
         const blk_bytes = self.geom.blockDataBytes();
         var n_alloc: usize = 0;
-        errdefer rollbackAllocatedColdBlocks(ly, self.prefetch_blocks[0..n_alloc], self.prefetch_slots[0..n_alloc]);
+        errdefer self.rollbackAllocatedColdBlocks(layer_idx, self.prefetch_blocks[0..n_alloc], self.prefetch_slots[0..n_alloc]);
         for (0..part.n_miss) |i| {
-            const b = self.prefetch_blocks[i];
-            const slot = try self.allocSlotForBlock(ly, b);
-            ly.records[b].refcount += 1;
-            self.prefetch_slots[n_alloc] = slot;
+            const bid = self.prefetch_blocks[i];
+            const phys_slot = try self.allocSlotForBlockId(ly, bid);
+            ly.restoreScaleFromHost(self.geom, bid, phys_slot);
+            ly.records[bid].refcount += 1;
+            self.prefetch_slots[n_alloc] = phys_slot;
             n_alloc += 1;
             self.prefetch_jobs[i] = .{
                 .layer_idx = ly.layer_idx,
-                .block_idx = b,
-                .dst_ptr = ly.slotHostPtr(self.geom, slot),
+                .block_idx = bid,
+                .dst_ptr = ly.slotHostPtr(self.geom, phys_slot),
                 .nbytes = blk_bytes,
             };
         }
@@ -1401,19 +2016,29 @@ pub const PagedKvStore = struct {
         return part.n_miss;
     }
 
-    /// Best-effort Mode B cross-layer async pread of cold blocks recorded in `active_blocks`.
-    /// Returns `true` if a background prefetch was submitted for `layer_idx`.
+    pub fn beginAsyncPrefetch(
+        self: *PagedKvStore,
+        layer_idx: usize,
+        requested_blocks: []const u32,
+    ) !usize {
+        return self.beginSessionAsyncPrefetch(0, layer_idx, requested_blocks);
+    }
+
     pub fn tryPrefetchLayerActiveBlocks(self: *PagedKvStore, layer_idx: usize, comptime tag: []const u8) bool {
         if (self.mode != .tiered_nvme or layer_idx >= self.layers.len) return false;
         const ly = &self.layers[layer_idx];
+        const sess0 = &self.sessions[0];
         if (ly.cold_block_count == 0 or ly.active_blocks.items.len == 0) return false;
         var blks: [256]u32 = undefined;
         var np: usize = 0;
         for (ly.active_blocks.items) |blk| {
-            if (blk < self.sealed_blocks and ly.records[blk].slot == COLD_SENTINEL) {
-                blks[np] = blk;
-                np += 1;
-                if (np == blks.len) break;
+            if (blk < sess0.sealed_blocks and blk < sess0.block_ids.items.len) {
+                const bid = sess0.block_ids.items[blk];
+                if (bid != COLD_SENTINEL and ly.records[bid].slot == COLD_SENTINEL) {
+                    blks[np] = blk;
+                    np += 1;
+                    if (np == blks.len) break;
+                }
             }
         }
         if (np == 0) return false;
@@ -1434,25 +2059,65 @@ pub const PagedKvStore = struct {
             const ly = &self.layers[li];
             if (wait_res) |_| {
                 for (0..n) |i| {
-                    const b = self.prefetch_blocks[i];
-                    ly.records[b].refcount -|= 1;
-                    ly.records[b].state = .hot;
+                    const bid = self.prefetch_blocks[i];
+                    ly.records[bid].refcount -|= 1;
+                    ly.records[bid].state = .hot;
                 }
                 self.updatePinsForLayer(ly);
                 ly.cold_block_count -|= @intCast(n);
                 self.cold_fetches += n;
             } else |err| {
-                rollbackAllocatedColdBlocks(ly, self.prefetch_blocks[0..n], self.prefetch_slots[0..n]);
+                self.rollbackAllocatedColdBlocks(li, self.prefetch_blocks[0..n], self.prefetch_slots[0..n]);
                 return err;
             }
         }
         try wait_res;
     }
 
-    /// Encodes GPU block seal (Hadamard-Q8 + DC-Box) and Super-Box updates for one layer.
-    /// Accepts either `?*anyopaque` or `vc.BufSlice` for `k_src`/`v_src` so non-zero offsets are preserved.
-    pub fn encodeSealLayer(
+    /// Rebuilds Super-Boxes covering `[start_block .. start_block + n_blocks)` for `slot`
+    /// from the global `block_id`-indexed DC-Boxes (used after `seal` or `attachSessionPrefix`).
+    pub fn encodeBuildSessionSuperBoxes(
         self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        layer_idx: usize,
+        start_block: u32,
+        n_blocks: u32,
+        total_blocks: u32,
+    ) void {
+        if (n_blocks == 0 or self.geom.index_kind != .hadamard_dc_box) return;
+        const ly = &self.layers[layer_idx];
+        const sess = &self.sessions[slot];
+        const sly = &sess.layers[layer_idx];
+        if (sly.b_super_data == null or ly.b_dc_data == null) return;
+        const start_sup = start_block / SUPER_BOX_STRIDE;
+        const end_blk = @max(total_blocks, start_block + n_blocks);
+        const end_sup = (start_block + n_blocks + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
+        if (end_sup <= start_sup) return;
+        const n_sup = end_sup - start_sup;
+        const sbp = DmlxKvSuperBoxParams{
+            .start_super = start_sup,
+            .n_supers = n_sup,
+            .n_blocks = end_blk,
+            .n_kv_heads = self.geom.n_kv_heads,
+            .stride = SUPER_BOX_STRIDE,
+            .use_block_id_table = 1,
+        };
+        vc.CmdEncoder.init(enc, ec).runTg(
+            psos.p_build_super,
+            .{ ly.b_dc_data, ly.b_dc_meta, sly.b_super_data, sly.b_super_meta, sbp, sess.b_block_id_table },
+            .{ self.geom.n_kv_heads, n_sup, 1 },
+            .{ psos.tgWidth(), 1, 1 },
+        );
+    }
+
+    /// Encodes GPU block seal (Hadamard-Q8 into `phys_slot` + DC-Box into `block_id`)
+    /// and Super-Box updates for `slot` on one layer.
+    pub fn encodeSealSessionLayer(
+        self: *const PagedKvStore,
+        slot: usize,
         enc: *anyopaque,
         ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
@@ -1468,12 +2133,14 @@ pub const PagedKvStore = struct {
     ) void {
         if (n_blocks == 0) return;
         const ly = &self.layers[layer_idx];
+        const sess = &self.sessions[slot];
+        const sly = &sess.layers[layer_idx];
         ly.bindChunkResources(enc, true);
 
         const sp = DmlxKvSealParams{
             .start_block = start_block,
             .n_blocks = n_blocks,
-            .block_cap = ly.block_cap,
+            .block_cap = sly.block_cap,
             .n_kv_heads = self.geom.n_kv_heads,
             .slot_bytes = @intCast(self.geom.blockDataBytes()),
             .v_byte_off = @intCast(self.geom.vByteOffset()),
@@ -1484,8 +2151,9 @@ pub const PagedKvStore = struct {
             .src_cap = src_cap,
             .src_token_off = src_token_off,
             .rope_dim = self.geom.rope_dim,
+            .use_block_id_table = 1,
         };
-        const dummy = ly.b_slot_table;
+        const dummy = sly.b_slot_table;
         const v_arg = if (@TypeOf(v_src) == vc.BufSlice)
             (if (v_src.buf != null) v_src else k_src)
         else if (@typeInfo(@TypeOf(v_src)) == .optional)
@@ -1493,28 +2161,41 @@ pub const PagedKvStore = struct {
         else
             v_src;
         const ce = vc.CmdEncoder.init(enc, ec);
-        ce.runTg(psos.p_seal_hq8, .{ k_src, v_arg, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, ly.b_dc_data orelse dummy, ly.b_dc_meta orelse dummy, sp }, .{ self.geom.n_kv_heads, n_blocks, 1 }, .{ psos.tgWidth(), 1, 1 });
+        ce.runTg(
+            psos.p_seal_hq8,
+            .{ k_src, v_arg, ly.b_chunk_addrs, sly.b_slot_table, ly.b_block_scales, ly.b_dc_data orelse dummy, ly.b_dc_meta orelse dummy, sp, sess.b_block_id_table },
+            .{ self.geom.n_kv_heads, n_blocks, 1 },
+            .{ psos.tgWidth(), 1, 1 },
+        );
 
-        if (self.geom.index_kind == .hadamard_dc_box and ly.b_super_data != null) {
+        if (self.geom.index_kind == .hadamard_dc_box and sly.b_super_data != null) {
             ce.barrier();
-            const start_sup = start_block / SUPER_BOX_STRIDE;
-            const end_blk = start_block + n_blocks;
-            const n_sup = (end_blk + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE - start_sup;
-            const sbp = DmlxKvSuperBoxParams{
-                .start_super = start_sup,
-                .n_supers = n_sup,
-                .n_blocks = end_blk,
-                .n_kv_heads = self.geom.n_kv_heads,
-                .stride = SUPER_BOX_STRIDE,
-            };
-            ce.runTg(psos.p_build_super, .{ ly.b_dc_data, ly.b_dc_meta, ly.b_super_data, ly.b_super_meta, sbp }, .{ self.geom.n_kv_heads, n_sup, 1 }, .{ psos.tgWidth(), 1, 1 });
+            self.encodeBuildSessionSuperBoxes(slot, enc, ec, psos, layer_idx, start_block, n_blocks, start_block + n_blocks);
         }
     }
 
+    pub fn encodeSealLayer(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        layer_idx: usize,
+        k_src: anytype,
+        v_src: anytype,
+        start_block: u32,
+        n_blocks: u32,
+        src_is_bf16: bool,
+        src_layout_head_major: bool,
+        src_cap: u32,
+        src_token_off: u32,
+    ) void {
+        self.encodeSealSessionLayer(0, enc, ec, psos, layer_idx, k_src, v_src, start_block, n_blocks, src_is_bf16, src_layout_head_major, src_cap, src_token_off);
+    }
+
     /// Serializes uncommitted tail rows (`committed_tokens % 16`, both spatial and WHT-rotated)
-    /// across all layers for L2 prefix persistence. Caller must sync GPU first.
-    pub fn packTailBytes(self: *const PagedKvStore, allocator: std.mem.Allocator) ![]u8 {
-        const tail_len: usize = self.tailLen();
+    /// across all layers for `slot`. Caller must sync GPU first.
+    pub fn packSessionTailBytes(self: *const PagedKvStore, slot: usize, allocator: std.mem.Allocator) ![]u8 {
+        const tail_len: usize = self.sessionTailLen(slot);
         if (tail_len == 0) return &.{};
         const row_bytes: usize = @as(usize, self.geom.n_kv_heads) * @as(usize, self.geom.head_dim) * @sizeOf(u16);
         const tbytes: usize = tail_len * row_bytes;
@@ -1522,19 +2203,19 @@ pub const PagedKvStore = struct {
         const planes = self.geom.planes();
         const out = try allocator.alloc(u8, self.layers.len * 2 * planes * tbytes);
         var pos: usize = 0;
-        for (self.layers) |*ly| {
-            const tk: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_k.?).?);
+        for (self.sessions[slot].layers) |*sly| {
+            const tk: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_tail_k.?).?);
             @memcpy(out[pos .. pos + tbytes], tk[0..tbytes]);
             pos += tbytes;
             if (self.geom.hasV()) {
-                const tv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                const tv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_tail_v.?).?);
                 @memcpy(out[pos .. pos + tbytes], tv[0..tbytes]);
                 pos += tbytes;
             }
             @memcpy(out[pos .. pos + tbytes], tk[rot_off .. rot_off + tbytes]);
             pos += tbytes;
             if (self.geom.hasV()) {
-                const tv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                const tv: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_tail_v.?).?);
                 @memcpy(out[pos .. pos + tbytes], tv[rot_off .. rot_off + tbytes]);
                 pos += tbytes;
             }
@@ -1542,9 +2223,12 @@ pub const PagedKvStore = struct {
         return out;
     }
 
-    /// Restores uncommitted tail rows packed by `packTailBytes()` across all layers.
-    pub fn unpackTailBytes(self: *PagedKvStore, data: []const u8) !void {
-        const tail_len: usize = self.tailLen();
+    pub fn packTailBytes(self: *const PagedKvStore, allocator: std.mem.Allocator) ![]u8 {
+        return self.packSessionTailBytes(0, allocator);
+    }
+
+    pub fn unpackSessionTailBytes(self: *PagedKvStore, slot: usize, data: []const u8) !void {
+        const tail_len: usize = self.sessionTailLen(slot);
         if (tail_len == 0) {
             if (data.len != 0) return error.CorruptL2Prefix;
             return;
@@ -1555,27 +2239,31 @@ pub const PagedKvStore = struct {
         const planes = self.geom.planes();
         if (data.len != self.layers.len * 2 * planes * tbytes) return error.CorruptL2Prefix;
         var pos: usize = 0;
-        for (self.layers) |*ly| {
-            const tk: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_k.?).?);
+        for (self.sessions[slot].layers) |*sly| {
+            const tk: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_tail_k.?).?);
             @memcpy(tk[0..tbytes], data[pos .. pos + tbytes]);
             pos += tbytes;
             if (self.geom.hasV()) {
-                const tv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                const tv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_tail_v.?).?);
                 @memcpy(tv[0..tbytes], data[pos .. pos + tbytes]);
                 pos += tbytes;
             }
             @memcpy(tk[rot_off .. rot_off + tbytes], data[pos .. pos + tbytes]);
             pos += tbytes;
             if (self.geom.hasV()) {
-                const tv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_tail_v.?).?);
+                const tv: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_tail_v.?).?);
                 @memcpy(tv[rot_off .. rot_off + tbytes], data[pos .. pos + tbytes]);
                 pos += tbytes;
             }
         }
     }
 
-    /// Saves the complete KV store (all sealed blocks + metadata + model extra state)
-    /// into `l2` using `F_NOCACHE` + APFS `clonefile()`.
+    pub fn unpackTailBytes(self: *PagedKvStore, data: []const u8) !void {
+        return self.unpackSessionTailBytes(0, data);
+    }
+
+    /// Saves Slot-0's complete KV session (sealed blocks + logical-order scales/DC-Box/Super-Box
+    /// + model extra state) into `l2` using `F_NOCACHE` + APFS `clonefile()`.
     pub fn saveToL2Prefix(
         self: *PagedKvStore,
         l2: *const nvme_mod.L2PrefixStore,
@@ -1585,76 +2273,141 @@ pub const PagedKvStore = struct {
         first_token_id: ?u32,
         extra_blob: []const u8,
     ) !void {
+        self.syncSession0CountersIn();
         try self.finishAsyncPrefetch();
         const nv = try self.ensureNvmeTier(false);
+        const sess0 = &self.sessions[0];
+        const nb: usize = sess0.sealed_blocks;
         const blk_bytes = self.geom.blockDataBytes();
-        // Flush any hot blocks not yet written to the session .kvbin before APFS clonefile().
-        // Coalesce contiguous runs (up to 64 blocks = 1 MiB) into single sequential F_NOCACHE
-        // pwrites instead of 60k+ 16 KiB single-block syscalls (~8-10x faster 96K-256K snapshots).
-        nv.drainWrites();
-        for (self.layers) |*ly| {
-            var bi: usize = 0;
-            while (bi < self.sealed_blocks) {
-                const rec0 = &ly.records[bi];
-                if (rec0.slot == COLD_SENTINEL or rec0.on_disk.load(.acquire)) {
-                    bi += 1;
-                    continue;
-                }
-                const run_start: u32 = @intCast(bi);
-                const base_ptr = ly.slotHostPtr(self.geom, rec0.slot);
-                var run_len: usize = 1;
-                while (bi + run_len < self.sealed_blocks and run_len < CHUNK_SLOTS) {
-                    const r = &ly.records[bi + run_len];
-                    if (r.slot == COLD_SENTINEL or r.on_disk.load(.acquire)) break;
-                    if (ly.slotHostPtr(self.geom, r.slot) != base_ptr + run_len * blk_bytes) break;
-                    run_len += 1;
-                }
-                try nv.writeBlockSync(ly.layer_idx, run_start, base_ptr[0 .. run_len * blk_bytes]);
-                for (bi..bi + run_len) |j| ly.records[j].on_disk.store(true, .release);
-                bi += run_len;
+
+        var is_identity = true;
+        for (0..nb) |bi| {
+            if (bi >= sess0.block_ids.items.len or sess0.block_ids.items[bi] != @as(u32, @intCast(bi))) {
+                is_identity = false;
+                break;
             }
         }
+
+        nv.drainWrites();
         const dst_kvbin = try l2.kvbinPath(key_hash);
         defer l2.allocator.free(dst_kvbin);
-        try nv.cloneBackingFile(dst_kvbin);
+
+        if (is_identity) {
+            for (self.layers) |*ly| {
+                var bi: usize = 0;
+                while (bi < nb) {
+                    const rec0 = &ly.records[bi];
+                    if (rec0.slot == COLD_SENTINEL or rec0.on_disk.load(.acquire)) {
+                        bi += 1;
+                        continue;
+                    }
+                    const run_start: u32 = @intCast(bi);
+                    const base_ptr = ly.slotHostPtr(self.geom, rec0.slot);
+                    var run_len: usize = 1;
+                    while (bi + run_len < nb and run_len < CHUNK_SLOTS) {
+                        const r = &ly.records[bi + run_len];
+                        if (r.slot == COLD_SENTINEL or r.on_disk.load(.acquire)) break;
+                        if (ly.slotHostPtr(self.geom, r.slot) != base_ptr + run_len * blk_bytes) break;
+                        run_len += 1;
+                    }
+                    try nv.writeBlockSync(ly.layer_idx, run_start, base_ptr[0 .. run_len * blk_bytes]);
+                    for (bi..bi + run_len) |j| ly.records[j].on_disk.store(true, .release);
+                    bi += run_len;
+                }
+            }
+            try nv.cloneBackingFile(dst_kvbin);
+        } else {
+            // Non-identity global block_ids (after multi-session activity): emit logical-order `.kvbin`.
+            const tmp_nv = try nvme_mod.NvmeKvTier.init(
+                self.allocator,
+                self.nvme_dir,
+                self.geom.n_layers,
+                nv.max_blocks_per_layer,
+                blk_bytes,
+            );
+            defer tmp_nv.deinit();
+            const cold_tmp = try self.allocator.alloc(u8, blk_bytes);
+            defer self.allocator.free(cold_tmp);
+            for (self.layers) |*ly| {
+                for (0..nb) |bi| {
+                    const bid = sess0.block_ids.items[bi];
+                    const rec = &ly.records[bid];
+                    if (rec.slot != COLD_SENTINEL) {
+                        const src = ly.slotHostPtr(self.geom, rec.slot);
+                        try tmp_nv.writeBlockSync(ly.layer_idx, @intCast(bi), src[0..blk_bytes]);
+                    } else {
+                        var job = [_]nvme_mod.ReadJob{.{
+                            .layer_idx = ly.layer_idx,
+                            .block_idx = bid,
+                            .dst_ptr = cold_tmp.ptr,
+                            .nbytes = blk_bytes,
+                        }};
+                        try nv.readBatchSync(&job);
+                        try tmp_nv.writeBlockSync(ly.layer_idx, @intCast(bi), cold_tmp);
+                    }
+                }
+            }
+            try tmp_nv.cloneBackingFile(dst_kvbin);
+        }
         errdefer _ = std.c.unlink(dst_kvbin.ptr);
 
-        // Pack resident metadata (scales + DC-Box + Super-Box) across all layers.
-        const nb: usize = self.sealed_blocks;
+        // Pack resident metadata in logical block order `0..nb` (scales from phys_slot or host_scales).
         const ns: usize = (nb + SUPER_BOX_STRIDE - 1) / SUPER_BOX_STRIDE;
-        const sc_b = nb * self.geom.blockScaleBytes();
-        const dc_d_b = if (self.geom.index_kind == .hadamard_dc_box) nb * self.geom.dcDataBlockBytes() else 0;
-        const dc_m_b = if (self.geom.index_kind == .hadamard_dc_box) nb * self.geom.dcMetaBlockBytes() else 0;
-        const sp_d_b = if (self.geom.index_kind == .hadamard_dc_box) ns * self.geom.dcDataBlockBytes() else 0;
-        const sp_m_b = if (self.geom.index_kind == .hadamard_dc_box) ns * self.geom.dcMetaBlockBytes() else 0;
+        const sc_one = self.geom.blockScaleBytes();
+        const dc_d_one = self.geom.dcDataBlockBytes();
+        const dc_m_one = self.geom.dcMetaBlockBytes();
+        const sc_b = nb * sc_one;
+        const dc_d_b = if (self.geom.index_kind == .hadamard_dc_box) nb * dc_d_one else 0;
+        const dc_m_b = if (self.geom.index_kind == .hadamard_dc_box) nb * dc_m_one else 0;
+        const sp_d_b = if (self.geom.index_kind == .hadamard_dc_box) ns * dc_d_one else 0;
+        const sp_m_b = if (self.geom.index_kind == .hadamard_dc_box) ns * dc_m_one else 0;
         const per_layer_meta = sc_b + dc_d_b + dc_m_b + sp_d_b + sp_m_b;
 
         const meta_blob = try self.allocator.alloc(u8, per_layer_meta * self.layers.len);
         defer self.allocator.free(meta_blob);
         var pos: usize = 0;
-        for (self.layers) |*ly| {
+        for (self.layers, 0..) |*ly, li| {
+            const sly = &sess0.layers[li];
             if (sc_b > 0) {
-                const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_block_scales).?);
-                @memcpy(meta_blob[pos .. pos + sc_b], src[0..sc_b]);
-                pos += sc_b;
+                const gpu_sc: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_block_scales).?);
+                for (0..nb) |bi| {
+                    const bid = sess0.block_ids.items[bi];
+                    const rec = &ly.records[bid];
+                    if (rec.slot != COLD_SENTINEL) {
+                        const s_off = @as(usize, rec.slot) * sc_one;
+                        @memcpy(meta_blob[pos .. pos + sc_one], gpu_sc[s_off .. s_off + sc_one]);
+                    } else {
+                        const h_off = @as(usize, bid) * sc_one;
+                        @memcpy(meta_blob[pos .. pos + sc_one], ly.host_scales[h_off .. h_off + sc_one]);
+                    }
+                    pos += sc_one;
+                }
             }
             if (dc_d_b > 0) {
                 const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_dc_data).?);
-                @memcpy(meta_blob[pos .. pos + dc_d_b], src[0..dc_d_b]);
-                pos += dc_d_b;
+                for (0..nb) |bi| {
+                    const bid = sess0.block_ids.items[bi];
+                    const off = @as(usize, bid) * dc_d_one;
+                    @memcpy(meta_blob[pos .. pos + dc_d_one], src[off .. off + dc_d_one]);
+                    pos += dc_d_one;
+                }
             }
             if (dc_m_b > 0) {
                 const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_dc_meta).?);
-                @memcpy(meta_blob[pos .. pos + dc_m_b], src[0..dc_m_b]);
-                pos += dc_m_b;
+                for (0..nb) |bi| {
+                    const bid = sess0.block_ids.items[bi];
+                    const off = @as(usize, bid) * dc_m_one;
+                    @memcpy(meta_blob[pos .. pos + dc_m_one], src[off .. off + dc_m_one]);
+                    pos += dc_m_one;
+                }
             }
             if (sp_d_b > 0) {
-                const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_super_data).?);
+                const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_super_data).?);
                 @memcpy(meta_blob[pos .. pos + sp_d_b], src[0..sp_d_b]);
                 pos += sp_d_b;
             }
             if (sp_m_b > 0) {
-                const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_super_meta).?);
+                const src: [*]const u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_super_meta).?);
                 @memcpy(meta_blob[pos .. pos + sp_m_b], src[0..sp_m_b]);
                 pos += sp_m_b;
             }
@@ -1667,7 +2420,7 @@ pub const PagedKvStore = struct {
             .block_tokens = self.geom.block_tokens,
             .slot_bytes = @intCast(blk_bytes),
             .n_tokens = @intCast(tokens.len),
-            .n_sealed_blocks = self.sealed_blocks,
+            .n_sealed_blocks = sess0.sealed_blocks,
             .max_blocks_per_layer = nv.max_blocks_per_layer,
             .first_token_id = first_token_id orelse 0,
             .has_first_token = if (first_token_id != null) 1 else 0,
@@ -1680,9 +2433,7 @@ pub const PagedKvStore = struct {
         }, tokens, meta_blob, extra_blob);
     }
 
-    /// Restores an L2 prefix from a caller-provided `LoadedMeta`, avoiding a duplicate
-    /// ~80 MB `F_NOCACHE` metadata read when the caller already loaded `LoadedMeta` to
-    /// inspect tokens or extra state.
+    /// Restores an L2 prefix from a caller-provided `LoadedMeta` into Slot 0.
     pub fn restoreFromLoadedMeta(
         self: *PagedKvStore,
         l2: *const nvme_mod.L2PrefixStore,
@@ -1690,6 +2441,7 @@ pub const PagedKvStore = struct {
         loaded: *const nvme_mod.L2PrefixStore.LoadedMeta,
         hydrate_all: bool,
     ) !bool {
+        if (self.hasOtherActiveSession(0)) return false;
         const hdr = loaded.header;
         if (hdr.n_layers != self.geom.n_layers or hdr.n_kv_heads != self.geom.n_kv_heads or
             hdr.head_dim != self.geom.head_dim or hdr.block_tokens != self.geom.block_tokens or
@@ -1721,6 +2473,7 @@ pub const PagedKvStore = struct {
             return false;
         }
 
+        self.resetSession(0);
         const src_kvbin = try l2.kvbinPath(key_hash);
         defer l2.allocator.free(src_kvbin);
         const cloned = try nvme_mod.NvmeKvTier.initFromClone(
@@ -1736,13 +2489,36 @@ pub const PagedKvStore = struct {
         self.mode = .tiered_nvme;
         errdefer self.reset();
 
+        const cap_need: u32 = @max(hdr.n_sealed_blocks, 1);
+        try self.ensureSessionCap(0, cap_need);
+        const sess0 = &self.sessions[0];
+        const bid_tbl = sess0.blockIdTableSlice();
+
+        self.global_blocks.clearRetainingCapacity();
+        self.free_block_ids.clearRetainingCapacity();
+        try self.free_block_ids.ensureTotalCapacity(self.allocator, nb);
+        try self.global_blocks.resize(self.allocator, nb);
+        for (0..nb) |bi| {
+            const b32: u32 = @intCast(bi);
+            self.global_blocks.items[bi] = .{
+                .logical_blk = b32,
+                .owner_refs = 1,
+                .session_mask = 1,
+            };
+            sess0.block_ids.items[bi] = b32;
+            bid_tbl[bi] = b32;
+        }
+        self.live_global_blocks = @intCast(nb);
+
         var pos: usize = 0;
-        for (self.layers) |*ly| {
-            ly.resetState();
-            try ly.ensureBlockMetaCap(self.allocator, self.dev, self.geom, @max(hdr.n_sealed_blocks, 1), self.residency_set);
+        for (self.layers, 0..) |*ly, li| {
+            const sly = &sess0.layers[li];
+            ly.resetPoolState();
+            sly.resetState();
+            try ly.ensureMetaCap(self.allocator, self.dev, self.geom, cap_need, self.residency_set);
             if (sc_b > 0) {
-                const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_block_scales).?);
-                @memcpy(dst[0..sc_b], loaded.meta_blob[pos .. pos + sc_b]);
+                try ly.ensureHostScales(self.allocator, self.geom);
+                @memcpy(ly.host_scales[0..sc_b], loaded.meta_blob[pos .. pos + sc_b]);
                 pos += sc_b;
             }
             if (dc_d_b > 0) {
@@ -1756,12 +2532,12 @@ pub const PagedKvStore = struct {
                 pos += dc_m_b;
             }
             if (sp_d_b > 0) {
-                const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_super_data).?);
+                const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_super_data).?);
                 @memcpy(dst[0..sp_d_b], loaded.meta_blob[pos .. pos + sp_d_b]);
                 pos += sp_d_b;
             }
             if (sp_m_b > 0) {
-                const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(ly.b_super_meta).?);
+                const dst: [*]u8 = @ptrCast(mtl.dmlx_mtl_buf_contents(sly.b_super_meta).?);
                 @memcpy(dst[0..sp_m_b], loaded.meta_blob[pos .. pos + sp_m_b]);
                 pos += sp_m_b;
             }
@@ -1774,8 +2550,9 @@ pub const PagedKvStore = struct {
             ly.drift_pending_refresh = true;
         }
         if (self.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-        self.sealed_blocks = hdr.n_sealed_blocks;
-        self.committed_tokens = hdr.n_tokens;
+        sess0.sealed_blocks = hdr.n_sealed_blocks;
+        sess0.committed_tokens = hdr.n_tokens;
+        self.syncSession0CountersOut();
 
         // Hydrate either all blocks (when chunk-aligned RAM fits) or Sink + Local window.
         const chunks_per_layer = (nb + CHUNK_SLOTS - 1) / CHUNK_SLOTS;
@@ -1795,7 +2572,7 @@ pub const PagedKvStore = struct {
             var off: usize = 0;
             while (off < n_req) {
                 const batch = @min(@as(usize, 512), n_req - off);
-                _ = try self.resolveColdBlocks(li, req_buf[off .. off + batch]);
+                _ = try self.resolveSessionColdBlocks(0, li, req_buf[off .. off + batch]);
                 off += batch;
             }
             self.updatePinsForLayer(&self.layers[li]);
@@ -1814,14 +2591,15 @@ pub const PagedKvStore = struct {
     }
 
     /// Encodes 1-level (<=4096 blocks) or 2-level Super-Box (>4096 blocks) DC-Box
-    /// scoring + Top-K block selection into `scratch.b_dc_top_blocks`.
-    pub fn encodeDcBoxTopkSelect(
+    /// scoring + Top-K block selection into `scratch.b_dc_top_blocks` for `slot`.
+    pub fn encodeSessionDcBoxTopkSelect(
         self: *const PagedKvStore,
+        slot: usize,
         enc: *anyopaque,
         ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
         scratch: *const PagedKvScratch,
-        ly: *const PagedKvLayer,
+        layer_idx: usize,
         q_rot: ?*anyopaque,
         q_off: usize,
         n_q_groups: u32,
@@ -1835,6 +2613,9 @@ pub const PagedKvStore = struct {
         pin_local_lo: u32,
         need_barrier: bool,
     ) void {
+        const ly = &self.layers[layer_idx];
+        const sess = &self.sessions[slot];
+        const sly = &sess.layers[layer_idx];
         const ce = vc.CmdEncoder.init(enc, ec);
         const run = struct {
             inline fn step(c: vc.CmdEncoder, barrier: bool, pso: ?*anyopaque, args: anytype, grid: [3]u32, tg: [3]u32) void {
@@ -1855,8 +2636,9 @@ pub const PagedKvStore = struct {
                 .total_q_rows = total_q_rows,
                 .pin_sink_hi = pin_sink_hi,
                 .pin_local_lo = pin_local_lo,
+                .use_block_id_table = 1,
             };
-            run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+            run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp, sess.b_block_id_table }, .{ (n_blocks + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
             run(ce, need_barrier, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_blocks, btopk }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
             return;
         }
@@ -1877,6 +2659,7 @@ pub const PagedKvStore = struct {
             .total_q_rows = total_q_rows,
             .pin_sink_hi = pin_sink_sup,
             .pin_local_lo = pin_local_sup,
+            .use_block_id_table = 0,
         };
         const sp2 = DmlxKvDcScoreParams{
             .S = n_q_groups,
@@ -1890,13 +2673,37 @@ pub const PagedKvStore = struct {
             .total_q_rows = total_q_rows,
             .pin_sink_hi = pin_sink_hi,
             .pin_local_lo = pin_local_lo,
+            .use_block_id_table = 1,
         };
-        run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_super_data, ly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1 }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
+        run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), sly.b_super_data, sly.b_super_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp1, sess.b_block_id_table }, .{ (n_sup + 7) / 8, 1, 1 }, .{ 256, 1, 1 });
         run(ce, need_barrier, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_super, n_sup, m_sup }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
         run(ce, need_barrier, psos.p_expand_super, .{ scratch.b_dc_top_super, scratch.b_dc_cand_blocks, [4]u32{ m_sup, n_blocks, n_sup, n_q_groups } }, .{ (n_cand + 255) / 256, n_q_groups, 1 }, .{ 256, 1, 1 });
-        run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2 }, .{ (n_cand + 7) / 8, n_q_groups, 1 }, .{ 256, 1, 1 });
+        run(ce, need_barrier, psos.p_dcbox_score, .{ vc.bo(q_rot, q_off), ly.b_dc_data, ly.b_dc_meta, scratch.b_dc_cand_blocks, scratch.b_dc_scores, sp2, sess.b_block_id_table }, .{ (n_cand + 7) / 8, n_q_groups, 1 }, .{ 256, 1, 1 });
         run(ce, need_barrier, psos.p_topk_blocks, .{ scratch.b_dc_scores, scratch.b_dc_top_blocks, n_cand, btopk }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
         run(ce, need_barrier, psos.p_remap_cand, .{ scratch.b_dc_cand_blocks, scratch.b_dc_top_blocks, [3]u32{ btopk, n_q_groups, n_cand } }, .{ 1, n_q_groups, 1 }, .{ 256, 1, 1 });
+    }
+
+    pub fn encodeDcBoxTopkSelect(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        scratch: *const PagedKvScratch,
+        ly: *const PagedKvLayer,
+        q_rot: ?*anyopaque,
+        q_off: usize,
+        n_q_groups: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        btopk: u32,
+        attn_scale: f32,
+        q_group_rows: u32,
+        total_q_rows: u32,
+        pin_sink_hi: u32,
+        pin_local_lo: u32,
+        need_barrier: bool,
+    ) void {
+        self.encodeSessionDcBoxTopkSelect(0, enc, ec, psos, scratch, ly.layer_idx, q_rot, q_off, n_q_groups, n_heads, n_blocks, btopk, attn_scale, q_group_rows, total_q_rows, pin_sink_hi, pin_local_lo, need_barrier);
     }
 
     /// Reusable per-engine staging + tiled Split-K SDPA scratch for single-copy `PagedKvStore`.
@@ -2072,7 +2879,24 @@ pub const PagedKvStore = struct {
     }
 
     /// Copies both spatial (`0..tail_len`) and WHT-rotated (`TAIL_ROT_ROW0..+tail_len`)
-    /// uncommitted tail rows from `layers[layer_idx]` into `stage`.
+    /// uncommitted tail rows from `sessions[slot].layers[layer_idx]` into `stage`.
+    pub fn encodeSessionCopyTailToStage(
+        self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        tail_len: u32,
+    ) void {
+        if (tail_len == 0) return;
+        const sly = &self.sessions[slot].layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        self.encodeTailCopy(enc, ec, psos, sly.b_tail_k, sly.b_tail_v, stage.k_stage, stage.v_stage, tail_len, 0, 0);
+        self.encodeTailCopy(enc, ec, psos, sly.b_tail_k, sly.b_tail_v, stage.tk_rot, stage.tv_rot, tail_len, rot_row0, 0);
+    }
+
     pub fn encodeCopyTailToStage(
         self: *const PagedKvStore,
         enc: *anyopaque,
@@ -2082,16 +2906,29 @@ pub const PagedKvStore = struct {
         layer_idx: usize,
         tail_len: u32,
     ) void {
-        if (tail_len == 0) return;
-        const ly = &self.layers[layer_idx];
-        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
-        self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.k_stage, stage.v_stage, tail_len, 0, 0);
-        self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.tk_rot, stage.tv_rot, tail_len, rot_row0, 0);
+        self.encodeSessionCopyTailToStage(0, enc, ec, psos, stage, layer_idx, tail_len);
     }
 
-    /// Saves `new_tail` spatial + rotated rows starting at `src_row0` in `stage`
-    /// back into `layers[layer_idx].b_tail_{k,v}`. Callers that seal separately on a
-    /// serial encoder use this directly with `src_row0 = seal_n * 16`.
+    pub fn encodeSessionSaveTailFromStage(
+        self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        src_row0: u32,
+        new_tail: u32,
+        need_barrier: bool,
+    ) void {
+        if (new_tail == 0) return;
+        const sly = &self.sessions[slot].layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        self.encodeTailCopy(enc, ec, psos, stage.k_stage, stage.v_stage, sly.b_tail_k, sly.b_tail_v, new_tail, src_row0, 0);
+        self.encodeTailCopy(enc, ec, psos, stage.tk_rot, stage.tv_rot, sly.b_tail_k, sly.b_tail_v, new_tail, src_row0, rot_row0);
+        if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+    }
+
     pub fn encodeSaveTailFromStage(
         self: *const PagedKvStore,
         enc: *anyopaque,
@@ -2103,16 +2940,30 @@ pub const PagedKvStore = struct {
         new_tail: u32,
         need_barrier: bool,
     ) void {
-        if (new_tail == 0) return;
-        const ly = &self.layers[layer_idx];
-        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
-        self.encodeTailCopy(enc, ec, psos, stage.k_stage, stage.v_stage, ly.b_tail_k, ly.b_tail_v, new_tail, src_row0, 0);
-        self.encodeTailCopy(enc, ec, psos, stage.tk_rot, stage.tv_rot, ly.b_tail_k, ly.b_tail_v, new_tail, src_row0, rot_row0);
-        if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        self.encodeSessionSaveTailFromStage(0, enc, ec, psos, stage, layer_idx, src_row0, new_tail, need_barrier);
     }
 
-    /// Seals `n_new_blks` from `stage` and saves the remaining `new_tail` spatial +
-    /// rotated rows back into `layers[layer_idx].b_tail_{k,v}`.
+    pub fn encodeSessionSealAndSaveTailFromStage(
+        self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        old_sealed: u32,
+        n_new_blks: u32,
+        new_tail: u32,
+        src_cap: u32,
+        need_barrier: bool,
+    ) void {
+        if (n_new_blks > 0) {
+            self.encodeSealSessionLayer(slot, enc, ec, psos, layer_idx, stage.k_stage, stage.v_stage, old_sealed, n_new_blks, true, false, src_cap, 0);
+            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        }
+        self.encodeSessionSaveTailFromStage(slot, enc, ec, psos, stage, layer_idx, n_new_blks * 16, new_tail, need_barrier);
+    }
+
     pub fn encodeSealAndSaveTailFromStage(
         self: *const PagedKvStore,
         enc: *anyopaque,
@@ -2126,15 +2977,34 @@ pub const PagedKvStore = struct {
         src_cap: u32,
         need_barrier: bool,
     ) void {
-        if (n_new_blks > 0) {
-            self.encodeSealLayer(enc, ec, psos, layer_idx, stage.k_stage, stage.v_stage, old_sealed, n_new_blks, true, false, src_cap, 0);
-            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
-        }
-        self.encodeSaveTailFromStage(enc, ec, psos, stage, layer_idx, n_new_blks * 16, new_tail, need_barrier);
+        self.encodeSessionSealAndSaveTailFromStage(0, enc, ec, psos, stage, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
     }
 
-    /// Seals `n_new_blks` in-place from `layers[layer_idx].b_tail_{k,v}` and shifts
-    /// any remaining `new_tail` spatial + rotated rows down to row 0.
+    pub fn encodeSessionSealAndShiftTailInPlace(
+        self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        layer_idx: usize,
+        old_sealed: u32,
+        n_new_blks: u32,
+        new_tail: u32,
+        src_cap: u32,
+        need_barrier: bool,
+    ) void {
+        if (n_new_blks == 0) return;
+        const sly = &self.sessions[slot].layers[layer_idx];
+        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
+        self.encodeSealSessionLayer(slot, enc, ec, psos, layer_idx, sly.b_tail_k, sly.b_tail_v, old_sealed, n_new_blks, true, false, src_cap, 0);
+        if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        if (new_tail > 0) {
+            self.encodeTailCopy(enc, ec, psos, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, new_tail, n_new_blks * 16, 0);
+            self.encodeTailCopy(enc, ec, psos, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, new_tail, rot_row0 + n_new_blks * 16, rot_row0);
+            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
+        }
+    }
+
     pub fn encodeSealAndShiftTailInPlace(
         self: *const PagedKvStore,
         enc: *anyopaque,
@@ -2147,24 +3017,12 @@ pub const PagedKvStore = struct {
         src_cap: u32,
         need_barrier: bool,
     ) void {
-        if (n_new_blks == 0) return;
-        const ly = &self.layers[layer_idx];
-        const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
-        self.encodeSealLayer(enc, ec, psos, layer_idx, ly.b_tail_k, ly.b_tail_v, old_sealed, n_new_blks, true, false, src_cap, 0);
-        if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
-        if (new_tail > 0) {
-            self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, new_tail, n_new_blks * 16, 0);
-            self.encodeTailCopy(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, new_tail, rot_row0 + n_new_blks * 16, rot_row0);
-            if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
-        }
+        self.encodeSessionSealAndShiftTailInPlace(0, enc, ec, psos, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
     }
 
-    /// Commits a verified speculative path of length `acc_len` from `layers[layer_idx].b_tail_{k,v}`:
-    /// when `need_compact` is false (sequential prefix), skips staging and only seals in-place
-    /// if a 16-token boundary was crossed; otherwise stages prior tail + gathers accepted rows,
-    /// seals complete blocks, and writes back the remainder.
-    pub fn encodeCommitTreeTail(
+    pub fn encodeSessionCommitTreeTail(
         self: *const PagedKvStore,
+        slot: usize,
         enc: *anyopaque,
         ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
@@ -2182,16 +3040,57 @@ pub const PagedKvStore = struct {
         const n_new_blks = total_tail >> 4;
         const new_tail = total_tail & 15;
         if (!need_compact) {
-            self.encodeSealAndShiftTailInPlace(enc, ec, psos, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
+            self.encodeSessionSealAndShiftTailInPlace(slot, enc, ec, psos, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
             return;
         }
-        const ly = &self.layers[layer_idx];
+        const sly = &self.sessions[slot].layers[layer_idx];
         const rot_row0: u32 = @intCast(PagedKvLayer.TAIL_ROT_ROW0);
-        self.encodeCopyTailToStage(enc, ec, psos, stage, layer_idx, tail_before);
-        self.encodeTailGather(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.k_stage, stage.v_stage, path_buf, acc_len, tail_before, tail_before);
-        self.encodeTailGather(enc, ec, psos, ly.b_tail_k, ly.b_tail_v, stage.tk_rot, stage.tv_rot, path_buf, acc_len, rot_row0 + tail_before, tail_before);
+        self.encodeSessionCopyTailToStage(slot, enc, ec, psos, stage, layer_idx, tail_before);
+        self.encodeTailGather(enc, ec, psos, sly.b_tail_k, sly.b_tail_v, stage.k_stage, stage.v_stage, path_buf, acc_len, tail_before, tail_before);
+        self.encodeTailGather(enc, ec, psos, sly.b_tail_k, sly.b_tail_v, stage.tk_rot, stage.tv_rot, path_buf, acc_len, rot_row0 + tail_before, tail_before);
         if (need_barrier) mtl.dmlx_mtl_enc_barrier(enc);
-        self.encodeSealAndSaveTailFromStage(enc, ec, psos, stage, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
+        self.encodeSessionSealAndSaveTailFromStage(slot, enc, ec, psos, stage, layer_idx, old_sealed, n_new_blks, new_tail, src_cap, need_barrier);
+    }
+
+    pub fn encodeCommitTreeTail(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        stage: StageBufs,
+        layer_idx: usize,
+        path_buf: ?*anyopaque,
+        tail_before: u32,
+        acc_len: u32,
+        old_sealed: u32,
+        src_cap: u32,
+        need_compact: bool,
+        need_barrier: bool,
+    ) void {
+        self.encodeSessionCommitTreeTail(0, enc, ec, psos, stage, layer_idx, path_buf, tail_before, acc_len, old_sealed, src_cap, need_compact, need_barrier);
+    }
+
+    pub fn encodeSessionPromoteTail(
+        self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        layer_idx: usize,
+        k_slab: vc.BufSlice,
+        v_slab: vc.BufSlice,
+        start_tok: u32,
+        tail_len: u32,
+        kv_cap: u32,
+    ) void {
+        if (tail_len == 0) return;
+        const sly = &self.sessions[slot].layers[layer_idx];
+        vc.CmdEncoder.init(enc, ec).runTg(
+            psos.p_promote_tail,
+            .{ k_slab, v_slab, sly.b_tail_k, sly.b_tail_v, [5]u32{ start_tok, tail_len, kv_cap, @intCast(PagedKvLayer.TAIL_ROT_ROW0), self.geom.n_kv_heads } },
+            .{ self.geom.n_kv_heads, tail_len, 1 },
+            .{ psos.tgWidth(), 1, 1 },
+        );
     }
 
     pub fn encodePromoteTail(
@@ -2206,14 +3105,7 @@ pub const PagedKvStore = struct {
         tail_len: u32,
         kv_cap: u32,
     ) void {
-        if (tail_len == 0) return;
-        const ly = &self.layers[layer_idx];
-        vc.CmdEncoder.init(enc, ec).runTg(
-            psos.p_promote_tail,
-            .{ k_slab, v_slab, ly.b_tail_k, ly.b_tail_v, [5]u32{ start_tok, tail_len, kv_cap, @intCast(PagedKvLayer.TAIL_ROT_ROW0), self.geom.n_kv_heads } },
-            .{ self.geom.n_kv_heads, tail_len, 1 },
-            .{ psos.tgWidth(), 1, 1 },
-        );
+        self.encodeSessionPromoteTail(0, enc, ec, psos, layer_idx, k_slab, v_slab, start_tok, tail_len, kv_cap);
     }
 
     /// Promotes `old_kv_len` tokens from head-major BF16 slabs across all layers
@@ -2263,7 +3155,7 @@ pub const PagedKvStore = struct {
         if (n_blocks > 0) {
             self.notifyBlocksSealed(0, n_blocks) catch return false;
         }
-        self.committed_tokens = old_kv_len;
+        self.setSessionCommittedTokens(0, old_kv_len);
         return true;
     }
 
@@ -2367,15 +3259,13 @@ pub const PagedKvStore = struct {
         );
     }
 
-    /// 2D per-Q-group variant of `encodePagedPrefillMma`. When `sparse_q_rows > 0`,
-    /// each TG indexes `top_blocks[(row0_tg / sparse_q_rows) * n_iter_blocks + tile]`
-    /// with `q_blocks_per_tg` constrained so no TG straddles a Q-group boundary.
-    pub fn encodePagedPrefillMma2D(
+    pub fn encodeSessionPrefillMma2D(
         self: *const PagedKvStore,
+        slot: usize,
         enc: *anyopaque,
         ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
-        ly: *const PagedKvLayer,
+        layer_idx: usize,
         q_rot: ?*anyopaque,
         q_off: usize,
         tail_k_rot: ?*anyopaque,
@@ -2399,7 +3289,9 @@ pub const PagedKvStore = struct {
         attn_scale: f32,
     ) void {
         const LOG2E: f32 = 1.4426950408889634;
-        const dummy = ly.b_slot_table;
+        const ly = &self.layers[layer_idx];
+        const sly = &self.sessions[slot].layers[layer_idx];
+        const dummy = sly.b_slot_table;
         ly.bindChunkResources(enc, false);
         const gqa = n_heads / self.geom.n_kv_heads;
         const mpp_pso = if (gated_out) |go|
@@ -2479,7 +3371,7 @@ pub const PagedKvStore = struct {
             .{
                 vc.bo(q_rot, q_off),
                 ly.b_chunk_addrs,
-                ly.b_slot_table,
+                sly.b_slot_table,
                 ly.b_block_scales,
                 if (is_sparse and top_blocks != null) vc.bo(top_blocks, top_blocks_off) else vc.bo(dummy, 0),
                 vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0),
@@ -2491,6 +3383,37 @@ pub const PagedKvStore = struct {
             grid,
             tg,
         );
+    }
+
+    pub fn encodePagedPrefillMma2D(
+        self: *const PagedKvStore,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        ly: *const PagedKvLayer,
+        q_rot: ?*anyopaque,
+        q_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        top_blocks: ?*anyopaque,
+        top_blocks_off: usize,
+        out_buf: ?*anyopaque,
+        o_off: usize,
+        gated_out: ?GatedOutDesc,
+        row_base_idx: u32,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        n_iter_blocks: u32,
+        is_sparse: bool,
+        sparse_q_rows: u32,
+        tail_len: u32,
+        tail_cap: u32,
+        attn_scale: f32,
+    ) void {
+        self.encodeSessionPrefillMma2D(0, enc, ec, psos, ly.layer_idx, q_rot, q_off, tail_k_rot, tail_k_off, tail_v_rot, tail_v_off, top_blocks, top_blocks_off, out_buf, o_off, gated_out, row_base_idx, S, n_heads, n_blocks, n_iter_blocks, is_sparse, sparse_q_rows, tail_len, tail_cap, attn_scale);
     }
 
     pub fn usePrefillMma(
@@ -2507,13 +3430,14 @@ pub const PagedKvStore = struct {
         return S >= 16 or (S >= 8 and n_iter_blocks <= 32);
     }
 
-    fn encodeSdpaSubTile(
+    fn encodeSessionSdpaSubTile(
         self: *const PagedKvStore,
+        slot: usize,
         enc: *anyopaque,
         ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
         scratch: *const PagedKvScratch,
-        ly: *const PagedKvLayer,
+        layer_idx: usize,
         q_rot: ?*anyopaque,
         q_off: usize,
         tail_k_rot: ?*anyopaque,
@@ -2538,11 +3462,12 @@ pub const PagedKvStore = struct {
     ) void {
         const iter_blks = if (use_sparse) btopk else n_blocks;
         if (self.usePrefillMma(sub_s, iter_blks, is_tree_mode != 0, n_heads)) {
-            self.encodePagedPrefillMma(
+            self.encodeSessionPrefillMma2D(
+                slot,
                 enc,
                 ec,
                 psos,
-                ly,
+                layer_idx,
                 q_rot,
                 q_off,
                 tail_k_rot,
@@ -2560,13 +3485,16 @@ pub const PagedKvStore = struct {
                 n_blocks,
                 iter_blks,
                 use_sparse,
+                0,
                 sub_tail_len,
                 tail_cap,
                 attn_scale,
             );
             return;
         }
-        const dummy = ly.b_slot_table;
+        const ly = &self.layers[layer_idx];
+        const sly = &self.sessions[slot].layers[layer_idx];
+        const dummy = sly.b_slot_table;
         ly.bindChunkResources(enc, false);
         const ce = vc.CmdEncoder.init(enc, ec);
         const max_splits_cap: u32 = @min(@as(u32, 32), (PagedKvScratch.SDPA_TILE_S * 8) / @max(sub_s, 1));
@@ -2601,7 +3529,7 @@ pub const PagedKvStore = struct {
             1;
         ce.runTgB(
             psos.p_sdpa_split,
-            .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
+            .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, sly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
             .{ n_heads / grp_y, sub_s, n_splits },
             .{ 32, grp_y, 1 },
         );
@@ -2624,19 +3552,15 @@ pub const PagedKvStore = struct {
         }
     }
 
-    /// Pure-GPU Mode A 2D block-sparse prefill aligned to NAX MPP tiles (`BQ=16` for
-    /// HD=128, `BQ=32` for HD=256/512). Zero CPU sync and zero CB split: pins sink +
-    /// local window via `+1e30f` score override and selects top middle blocks via the
-    /// exact DC-Box / 2-level Super-Box upper bound per Q-group before dispatching
-    /// `encodePagedPrefillMma2D` (MPP on NAX, Metal 3.1 MMA otherwise).
-    pub fn encodeModeASparsePrefill(
+    pub fn encodeSessionModeASparsePrefill(
         self: *PagedKvStore,
+        slot: usize,
         enc_p: *?*anyopaque,
         cb_p: ?*?*anyopaque,
         ec: *shim.EncoderCache,
         psos: *const PagedKvPipelines,
         scratch: *PagedKvScratch,
-        ly: *const PagedKvLayer,
+        layer_idx: usize,
         q_rot: ?*anyopaque,
         q_rot_base_off: usize,
         tail_k_rot: ?*anyopaque,
@@ -2680,12 +3604,13 @@ pub const PagedKvStore = struct {
                 enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.?.*, 0) orelse return false;
                 ec.reset();
             }
-            self.encodeDcBoxTopkSelect(
+            self.encodeSessionDcBoxTopkSelect(
+                slot,
                 enc_p.*.?,
                 ec,
                 psos,
                 scratch,
-                ly,
+                layer_idx,
                 q_rot,
                 q_off,
                 n_qg,
@@ -2706,11 +3631,12 @@ pub const PagedKvStore = struct {
                 ec.reset();
             }
 
-            self.encodePagedPrefillMma2D(
+            self.encodeSessionPrefillMma2D(
+                slot,
                 enc_p.*.?,
                 ec,
                 psos,
-                ly,
+                layer_idx,
                 q_rot,
                 q_off,
                 tail_k_rot,
@@ -2741,6 +3667,35 @@ pub const PagedKvStore = struct {
         return true;
     }
 
+    pub fn encodeModeASparsePrefill(
+        self: *PagedKvStore,
+        enc_p: *?*anyopaque,
+        cb_p: ?*?*anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        scratch: *PagedKvScratch,
+        ly: *const PagedKvLayer,
+        q_rot: ?*anyopaque,
+        q_rot_base_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        out_buf: ?*anyopaque,
+        out_base_off: usize,
+        gated_out: ?GatedOutDesc,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        btopk_in: u32,
+        tail_len: u32,
+        tail_cap: u32,
+        attn_scale: f32,
+        enc_concurrent: c_int,
+    ) bool {
+        return self.encodeSessionModeASparsePrefill(0, enc_p, cb_p, ec, psos, scratch, ly.layer_idx, q_rot, q_rot_base_off, tail_k_rot, tail_k_off, tail_v_rot, tail_v_off, out_buf, out_base_off, gated_out, S, n_heads, n_blocks, btopk_in, tail_len, tail_cap, attn_scale, enc_concurrent);
+    }
+
     pub const SdpaMode = enum {
         prefill,
         verify_chain,
@@ -2762,11 +3717,11 @@ pub const PagedKvStore = struct {
         return n_blocks > sparse_thresh and n_blocks > sparse_topk;
     }
 
-    /// Encodes Split-K Paged Hadamard-Q8 SDPA + inverse FWHT merge in `SDPA_TILE_S`-row tiles
-    /// directly inside an active Metal compute encoder (zero CB split in Mode A; optional
-    /// Mode B DC-Box Top-K + cold fetch when `ly.cold_block_count > 0` and `cb_p != null`).
-    pub fn encodePagedSdpaTiled(
+    /// Encodes Split-K Paged Hadamard-Q8 SDPA + inverse FWHT merge for `slot` in
+    /// `SDPA_TILE_S`-row tiles directly inside an active Metal compute encoder.
+    pub fn encodeSessionSdpaTiled(
         self: *PagedKvStore,
+        slot: usize,
         enc_p: *?*anyopaque,
         cb_p: ?*?*anyopaque,
         queue: ?*anyopaque,
@@ -2796,39 +3751,55 @@ pub const PagedKvStore = struct {
         if (S == 0) return true;
         const is_tree = (mode == .verify_tree);
         const ly = &self.layers[layer_idx];
+        const sess = &self.sessions[slot];
         const hd: usize = self.geom.head_dim;
         const row_stride_bytes: usize = @as(usize, n_heads) * hd * @sizeOf(u16);
-        const want_mode_b = (self.mode == .tiered_nvme and ly.cold_block_count > 0 and n_blocks > 0 and cb_p != null and queue != null);
+
+        var sess_cold_count: usize = 0;
+        if (self.mode == .tiered_nvme and ly.cold_block_count > 0 and n_blocks > 0) {
+            const lim = @min(@as(usize, n_blocks), sess.block_ids.items.len);
+            for (0..lim) |bi| {
+                const bid = sess.block_ids.items[bi];
+                if (bid != COLD_SENTINEL and ly.records[bid].slot == COLD_SENTINEL and ly.records[bid].state == .cold) {
+                    sess_cold_count += 1;
+                }
+            }
+        }
+        const want_mode_b = (sess_cold_count > 0 and cb_p != null and queue != null);
         if (want_mode_b and !scratch.ensureModeBScratch(self.dev)) return false;
 
-        // If every cold block fits directly in free slots (e.g. post-L2 partial hydrate),
-        // materialize them once with zero evictions so dense SDPA drops zero blocks.
-        if (want_mode_b and ly.cold_block_count > 0 and ly.cold_block_count <= ly.free_slots.items.len) {
+        // If every cold block of this session fits directly in free slots, materialize
+        // them once with zero evictions so dense SDPA drops zero blocks.
+        if (want_mode_b and sess_cold_count <= ly.free_slots.items.len) {
             var cold_buf: [512]u32 = undefined;
             var nc: usize = 0;
-            for (0..n_blocks) |bi| {
-                if (ly.records[bi].slot == COLD_SENTINEL and ly.records[bi].state == .cold) {
+            const lim = @min(@as(usize, n_blocks), sess.block_ids.items.len);
+            for (0..lim) |bi| {
+                const bid = sess.block_ids.items[bi];
+                if (bid != COLD_SENTINEL and ly.records[bid].slot == COLD_SENTINEL and ly.records[bid].state == .cold) {
                     cold_buf[nc] = @intCast(bi);
                     nc += 1;
                     if (nc == cold_buf.len) {
-                        _ = self.resolveColdBlocks(layer_idx, cold_buf[0..nc]) catch return false;
+                        _ = self.resolveSessionColdBlocks(slot, layer_idx, cold_buf[0..nc]) catch return false;
                         nc = 0;
                     }
                 }
             }
-            if (nc > 0) _ = self.resolveColdBlocks(layer_idx, cold_buf[0..nc]) catch return false;
+            if (nc > 0) _ = self.resolveSessionColdBlocks(slot, layer_idx, cold_buf[0..nc]) catch return false;
+            sess_cold_count = 0;
         }
 
-        const mode_b_sparse = (want_mode_b and ly.cold_block_count > 0 and self.geom.index_kind == .hadamard_dc_box);
+        const mode_b_sparse = (want_mode_b and sess_cold_count > 0 and self.geom.index_kind == .hadamard_dc_box);
         if (!mode_b_sparse and self.usePrefillMma(S, n_blocks, is_tree, n_heads)) {
             if (self.shouldUseModeASparsePrefill(mode, S, n_blocks, n_heads)) {
-                return self.encodeModeASparsePrefill(
+                return self.encodeSessionModeASparsePrefill(
+                    slot,
                     enc_p,
                     cb_p,
                     ec,
                     psos,
                     scratch,
-                    ly,
+                    layer_idx,
                     q_rot,
                     q_rot_base_off,
                     tail_k_rot,
@@ -2848,11 +3819,12 @@ pub const PagedKvStore = struct {
                     enc_concurrent,
                 );
             }
-            self.encodePagedPrefillMma(
+            self.encodeSessionPrefillMma2D(
+                slot,
                 enc_p.*.?,
                 ec,
                 psos,
-                ly,
+                layer_idx,
                 q_rot,
                 q_rot_base_off,
                 tail_k_rot,
@@ -2870,6 +3842,7 @@ pub const PagedKvStore = struct {
                 n_blocks,
                 n_blocks,
                 false,
+                0,
                 tail_len,
                 tail_cap,
                 attn_scale,
@@ -2889,12 +3862,12 @@ pub const PagedKvStore = struct {
                 const evictable = self.evictableHotSlots(layer_idx);
                 const max_fetch = @min(@as(usize, 512), evictable);
                 if (max_fetch > 0) {
-                    // Collect already-hot sink + local blocks (cost 0 evictions) so they are
-                    // ALWAYS attended to unconditionally alongside up to `max_middle` middle blocks.
                     var pinned_list: [64]u32 = undefined;
                     var n_pinned: usize = 0;
-                    for (0..n_blocks) |bi| {
-                        if ((bi < self.sink_blocks or bi >= local_start) and ly.records[bi].slot != COLD_SENTINEL) {
+                    const lim = @min(@as(usize, n_blocks), sess.block_ids.items.len);
+                    for (0..lim) |bi| {
+                        const bid = sess.block_ids.items[bi];
+                        if ((bi < self.sink_blocks or bi >= local_start) and bid != COLD_SENTINEL and ly.records[bid].slot != COLD_SENTINEL) {
                             if (n_pinned < pinned_list.len) {
                                 pinned_list[n_pinned] = @intCast(bi);
                                 n_pinned += 1;
@@ -2902,8 +3875,6 @@ pub const PagedKvStore = struct {
                         }
                     }
                     const max_middle = @min(max_fetch, @as(usize, 256) -| n_pinned);
-                    // During multi-row prefill, pick half the middle budget per row so adjacent
-                    // query rows pack multiple rows per sub-batch (avoiding 1-row CB sync thrash).
                     const pick_middle = if (!is_tree and ts > 1) @min(max_middle, @max(@as(usize, 8), max_middle / 2)) else max_middle;
                     const btopk: u32 = @intCast(@min(@as(usize, 256), @min(pick_middle + n_pinned, @as(usize, n_blocks))));
                     const cb_ptr = cb_p.?;
@@ -2913,18 +3884,13 @@ pub const PagedKvStore = struct {
                         const ser_enc = mtl.dmlx_mtl_enc_compute(cb_ptr.*, 0) orelse return false;
                         defer mtl.dmlx_mtl_release(ser_enc);
                         var ser_ec = shim.EncoderCache{};
-                        self.encodeDcBoxTopkSelect(ser_enc, &ser_ec, psos, scratch, ly, q_rot, q_off, ts, n_heads, n_blocks, btopk, attn_scale, 1, ts, 0, 0xFFFF_FFFF, false);
+                        self.encodeSessionDcBoxTopkSelect(slot, ser_enc, &ser_ec, psos, scratch, layer_idx, q_rot, q_off, ts, n_heads, n_blocks, btopk, attn_scale, 1, ts, 0, 0xFFFF_FFFF, false);
                         mtl.dmlx_mtl_enc_end(ser_enc);
                     }
                     mtl.dmlx_mtl_cmdbuf_commit(cb_ptr.*);
                     mtl.dmlx_mtl_cmdbuf_wait(cb_ptr.*);
                     shim.release(cb_ptr);
 
-                    // Pack rows [r0..r1) whose deduplicated non-pinned blocks fit in `max_middle`
-                    // so every attended block (all pinned sink/local + top middle blocks) is 100%
-                    // resident in HotPool before SDPA runs. Works identically for both causal prefill
-                    // and speculative verify trees (`is_tree_mode = 1 + r0`), preventing draft rows
-                    // from displacing anchor blocks under tight 1-chunk Mode B budgets.
                     const ScoredBlk = struct {
                         blk: u32,
                         score: f32,
@@ -2933,9 +3899,6 @@ pub const PagedKvStore = struct {
                         }
                     };
                     const tb_ptr = vc.bufConstPtr(i32, scratch.b_dc_top_blocks);
-                    // Second half of `b_dc_top_blocks` (`SDPA_TILE_S * 512` ints total) holds the
-                    // rewritten guaranteed-resident `[pinned..., middle...]` indices without aliasing
-                    // the raw GPU topk output in the first half (`<= SDPA_TILE_S * 256`).
                     const out_tb_base: usize = @as(usize, PagedKvScratch.SDPA_TILE_S) * 256;
                     const out_tb_ptr = vc.bufPtr(i32, scratch.b_dc_top_blocks) + out_tb_base;
                     const has_direct_scores = (n_blocks <= 4096);
@@ -2955,8 +3918,10 @@ pub const PagedKvStore = struct {
                                 const bv = tb_ptr[base + bi];
                                 if (bv < 0) continue;
                                 const pblk: u32 = @intCast(bv);
-                                if (pblk >= n_blocks) continue;
-                                if ((pblk < self.sink_blocks or pblk >= local_start) and ly.records[pblk].slot != COLD_SENTINEL) continue;
+                                if (pblk >= n_blocks or pblk >= sess.block_ids.items.len) continue;
+                                const pbid = sess.block_ids.items[pblk];
+                                if (pbid == COLD_SENTINEL) continue;
+                                if ((pblk < self.sink_blocks or pblk >= local_start) and ly.records[pbid].slot != COLD_SENTINEL) continue;
                                 var dup = false;
                                 for (req[0..n_req]) |prev| {
                                     if (prev == pblk) {
@@ -2989,18 +3954,20 @@ pub const PagedKvStore = struct {
                             const take = @min(n_new, cap_left);
                             for (0..take) |ci| {
                                 const pb = row_new[ci].blk;
+                                const pbid = sess.block_ids.items[pb];
                                 req[n_req + ci] = pb;
-                                if (ly.records[pb].slot == COLD_SENTINEL) any_cold = true;
+                                if (ly.records[pbid].slot == COLD_SENTINEL) any_cold = true;
                             }
                             n_req += take;
                             r1 += 1;
                         }
                         if (any_cold and n_req > 0) {
-                            _ = self.resolveColdBlocks(layer_idx, req[0..n_req]) catch return false;
+                            _ = self.resolveSessionColdBlocks(slot, layer_idx, req[0..n_req]) catch return false;
                         }
                         if (n_req > 0 and r0 == 0) {
-                            ly.active_blocks.clearRetainingCapacity();
-                            ly.active_blocks.appendSlice(self.allocator, req[0..n_req]) catch |err| {
+                            const act = self.sessionActiveBlocks(slot, layer_idx);
+                            act.clearRetainingCapacity();
+                            act.appendSlice(self.allocator, req[0..n_req]) catch |err| {
                                 std.log.warn("[paged_kv] record active_blocks failed: {}", .{err});
                             };
                         }
@@ -3014,12 +3981,13 @@ pub const PagedKvStore = struct {
                         cb_ptr.* = mtl.dmlx_mtl_cmdbuf_create(queue.?, 0) orelse return false;
                         enc_p.* = mtl.dmlx_mtl_enc_compute(cb_ptr.*, enc_concurrent) orelse return false;
                         ec.reset();
-                        self.encodeSdpaSubTile(
+                        self.encodeSessionSdpaSubTile(
+                            slot,
                             enc_p.*.?,
                             ec,
                             psos,
                             scratch,
-                            ly,
+                            layer_idx,
                             q_rot,
                             q_off + @as(usize, r0) * row_stride_bytes,
                             tail_k_rot,
@@ -3056,12 +4024,13 @@ pub const PagedKvStore = struct {
                 }
             }
 
-            self.encodeSdpaSubTile(
+            self.encodeSessionSdpaSubTile(
+                slot,
                 enc_p.*.?,
                 ec,
                 psos,
                 scratch,
-                ly,
+                layer_idx,
                 q_rot,
                 q_off,
                 tail_k_rot,
@@ -3089,12 +4058,45 @@ pub const PagedKvStore = struct {
         return true;
     }
 
+    pub fn encodePagedSdpaTiled(
+        self: *PagedKvStore,
+        enc_p: *?*anyopaque,
+        cb_p: ?*?*anyopaque,
+        queue: ?*anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        scratch: *PagedKvScratch,
+        layer_idx: usize,
+        q_rot: ?*anyopaque,
+        q_rot_base_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        row_parent: ?*anyopaque,
+        out_buf: ?*anyopaque,
+        out_base_off: usize,
+        gated_out: ?GatedOutDesc,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        tail_len: u32,
+        tail_cap: u32,
+        mode: SdpaMode,
+        attn_scale: f32,
+        enc_concurrent: c_int,
+    ) bool {
+        return self.encodeSessionSdpaTiled(0, enc_p, cb_p, queue, ec, psos, scratch, layer_idx, q_rot, q_rot_base_off, tail_k_rot, tail_k_off, tail_v_rot, tail_v_off, row_parent, out_buf, out_base_off, gated_out, S, n_heads, n_blocks, tail_len, tail_cap, mode, attn_scale, enc_concurrent);
+    }
+
     pub fn stats(self: *const PagedKvStore) PagedKvStats {
         var hot0: u32 = 0;
         var cold0: u32 = 0;
         if (self.layers.len > 0) {
-            for (0..self.sealed_blocks) |bi| {
-                switch (self.layers[0].records[bi].state) {
+            const ly0 = &self.layers[0];
+            for (self.global_blocks.items, 0..) |gb, bid| {
+                if (gb.owner_refs == 0 or bid >= ly0.meta_cap) continue;
+                switch (ly0.records[bid].state) {
                     .hot, .pinned => hot0 += 1,
                     .cold => cold0 += 1,
                     .free => {},
@@ -3277,6 +4279,7 @@ test "PagedKvStore GPU seal, Hadamard DC-Box exact upper bound, Super-Box, paged
         ec.setBuf(enc, store.layers[0].b_slot_table, 0, 3);
         ec.setBuf(enc, scores_buf, 0, 4);
         ec.setBytes(enc, &dcp, @sizeOf(DmlxKvDcScoreParams), 5);
+        ec.setBuf(enc, store.sessions[0].b_block_id_table, 0, 6);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, (N_BLOCKS + 7) / 8, 1, 1, 256, 1, 1);
 
         const spp = DmlxKvDcScoreParams{
@@ -3292,6 +4295,7 @@ test "PagedKvStore GPU seal, Hadamard DC-Box exact upper bound, Super-Box, paged
         ec.setBuf(enc, store.layers[0].b_super_meta, 0, 2);
         ec.setBuf(enc, sup_scores_buf, 0, 4);
         ec.setBytes(enc, &spp, @sizeOf(DmlxKvDcScoreParams), 5);
+        ec.setBuf(enc, store.sessions[0].b_block_id_table, 0, 6);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
 
         mtl.dmlx_mtl_enc_end(enc);
@@ -3557,7 +4561,7 @@ test "PagedKvStore 2-level Super-Box Hadamard DC-Box >64K sparse SDPA needle rec
         defer mtl.dmlx_mtl_release(enc_sel);
         var ec_sel = shim.EncoderCache{};
         store.encodeDcBoxTopkSelect(enc_sel, &ec_sel, &psos, &scratch, &store.layers[0], q_rot, 0, 1, 8, N_BLOCKS, 64, attn_scale, 1, 1, 0, 0xFFFF_FFFF, false);
-        store.encodeSdpaSubTile(enc_sel, &ec_sel, &psos, &scratch, &store.layers[0], q_rot, 0, null, 0, null, 0, null, out_bf16, 0, null, 0, 1, 8, N_BLOCKS, true, 64, 0, 0, 0, 0, attn_scale);
+        store.encodeSessionSdpaSubTile(0, enc_sel, &ec_sel, &psos, &scratch, 0, q_rot, 0, null, 0, null, 0, null, out_bf16, 0, null, 0, 1, 8, N_BLOCKS, true, 64, 0, 0, 0, 0, attn_scale);
         mtl.dmlx_mtl_enc_end(enc_sel);
     }
     try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb2, "super_dcbox_sdpa"));
@@ -4808,4 +5812,469 @@ test "PagedKvStore.shouldUseModeASparsePrefill blocks verify_chain and verify_tr
     try std.testing.expect(store.usePrefillMma(16, blocks_48k, false, n_heads));
     try std.testing.expect(!store.shouldUseModeASparsePrefill(.verify_chain, 16, blocks_48k, n_heads));
     try std.testing.expect(!store.shouldUseModeASparsePrefill(.verify_tree, 8, blocks_48k, n_heads));
+}
+
+fn cpuRefAttnSingleQuery(
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    n_toks: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    hd: usize,
+    scale: f32,
+    out: []f32,
+) void {
+    const gqa = n_heads / n_kv_heads;
+    for (0..n_heads) |h| {
+        const hk = h / gqa;
+        const qh = q[h * hd .. (h + 1) * hd];
+        var m: f32 = -std.math.inf(f32);
+        var l: f32 = 0.0;
+        const oh = out[h * hd .. (h + 1) * hd];
+        @memset(oh, 0.0);
+        for (0..n_toks) |t| {
+            const kbase = (t * n_kv_heads + hk) * hd;
+            var dot_v: f32 = 0.0;
+            for (0..hd) |d| dot_v += qh[d] * k[kbase + d];
+            const sc = dot_v * scale;
+            const m_new = @max(m, sc);
+            const alpha = if (m == -std.math.inf(f32)) 0.0 else @exp(m - m_new);
+            const pv = @exp(sc - m_new);
+            for (0..hd) |d| oh[d] = oh[d] * alpha + pv * v[kbase + d];
+            l = l * alpha + pv;
+            m = m_new;
+        }
+        const inv = if (l > 0.0) 1.0 / l else 0.0;
+        for (0..hd) |d| oh[d] *= inv;
+    }
+}
+
+test "PagedKvStore multi-session shared physical pool, zero-copy prefix attach, CoW divergence, and rollback parity" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalQueueFailed;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const HD: u16 = 256;
+    const N_LAYERS: u16 = 2;
+    const N_HEADS: u32 = 8;
+    const N_KVH: u16 = 2;
+    const SHARED_BLKS: u32 = 4; // 64 tokens shared trunk P
+    const PRIV_BLKS: u32 = 2; // 32 tokens divergent branch A vs B
+    const TOTAL_BLKS: u32 = SHARED_BLKS + PRIV_BLKS; // 96 tokens per session
+    const TOTAL_TOKS: u32 = TOTAL_BLKS * BLOCK_TOKENS;
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, HD));
+
+    var psos = try PagedKvPipelines.initFromDevice(dev, HD, "multi_sess_mode_a");
+    defer psos.deinit();
+
+    const geom = KvGeometry{
+        .n_layers = N_LAYERS,
+        .n_kv_heads = N_KVH,
+        .head_dim = HD,
+        .layout = .gqa_kv,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = 2048,
+    };
+    const store = try PagedKvStore.init(alloc, dev, geom, 64 * 1024 * 1024, null);
+    defer store.deinit();
+    var scratch = PagedKvStore.PagedKvScratch{};
+    defer scratch.deinit();
+    try std.testing.expect(scratch.ensureReady(dev, N_HEADS, N_KVH, HD, 80));
+
+    const kv_elems = @as(usize, TOTAL_TOKS) * N_KVH * HD;
+    const q_elems = @as(usize, N_HEADS) * HD;
+    const b_ka = shim.allocBuf(dev, kv_elems * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ka);
+    const b_va = shim.allocBuf(dev, kv_elems * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_va);
+    const b_kb = shim.allocBuf(dev, kv_elems * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_kb);
+    const b_vb = shim.allocBuf(dev, kv_elems * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_vb);
+    const b_q = shim.allocBuf(dev, q_elems * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_q_rot = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q_rot);
+    const b_out0 = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out0);
+    const b_out1 = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out1);
+
+    const ka = vc.bufPtr(f32, b_ka)[0..kv_elems];
+    const va = vc.bufPtr(f32, b_va)[0..kv_elems];
+    const kb = vc.bufPtr(f32, b_kb)[0..kv_elems];
+    const vb = vc.bufPtr(f32, b_vb)[0..kv_elems];
+    const qp = vc.bufPtr(f32, b_q)[0..q_elems];
+
+    for (0..q_elems) |i| {
+        qp[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 7) % 19)) - 9)) * 0.14;
+    }
+    const shared_elems = @as(usize, SHARED_BLKS * BLOCK_TOKENS) * N_KVH * HD;
+    for (0..kv_elems) |i| {
+        if (i < shared_elems) {
+            const k0 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 3) % 23)) - 11)) * 0.08;
+            const v0 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 1) % 17)) - 8)) * 0.09;
+            ka[i] = k0;
+            va[i] = v0;
+            kb[i] = k0;
+            vb[i] = v0;
+        } else {
+            // Distinct divergent suffixes A (+positive V) vs B (-negative V) with strong keys.
+            const d = i % HD;
+            ka[i] = if ((d & 1) == 0) 0.45 else -0.45;
+            va[i] = if ((d & 3) == 0) 1.8 else 0.4;
+            kb[i] = if ((d & 1) == 0) 0.45 else -0.45;
+            vb[i] = if ((d & 3) == 0) -1.8 else -0.4;
+        }
+    }
+
+    // 1. Session 0 seals shared trunk P (0..4) + private branch A (4..6).
+    try store.prepareSessionBlocksForSeal(0, 0, TOTAL_BLKS);
+    {
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        for (0..N_LAYERS) |li| {
+            store.encodeSealSessionLayer(0, enc, &ec, &psos, li, b_ka, b_va, 0, TOTAL_BLKS, false, false, TOTAL_TOKS, 0);
+        }
+        vc.CmdEncoder.init(enc, &ec).runTg(psos.p_wht_rows, .{ b_q, b_q_rot, N_HEADS, @as(u32, 1), @as(u32, 0) }, .{ N_HEADS, 1, 1 }, .{ psos.tgWidth(), 1, 1 });
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ms_seal_s0"));
+    }
+    try store.notifySessionBlocksSealed(0, 0, TOTAL_BLKS);
+    try std.testing.expectEqual(@as(u32, TOTAL_BLKS), store.live_global_blocks);
+
+    // 2. Session 1 attaches P (0..4) zero-copy: same block_ids and physical slots, zero new global blocks.
+    try store.attachSessionPrefix(1, store.sessionBlockIds(0)[0..SHARED_BLKS]);
+    try std.testing.expectEqual(@as(u32, TOTAL_BLKS), store.live_global_blocks);
+    for (0..SHARED_BLKS) |bi| {
+        const bid = store.sessions[0].block_ids.items[bi];
+        try std.testing.expectEqual(bid, store.sessions[1].block_ids.items[bi]);
+        try std.testing.expectEqual(@as(u32, 2), store.global_blocks.items[bid].owner_refs);
+        try std.testing.expectEqual(@as(u8, 0b11), store.global_blocks.items[bid].session_mask);
+        for (0..N_LAYERS) |li| {
+            try std.testing.expectEqual(
+                store.sessions[0].layers[li].slotTableSlice()[bi],
+                store.sessions[1].layers[li].slotTableSlice()[bi],
+            );
+        }
+    }
+
+    // 3. Session 1 diverges with private branch B (blocks 4..6).
+    try store.prepareSessionBlocksForSeal(1, SHARED_BLKS, PRIV_BLKS);
+    {
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        for (0..N_LAYERS) |li| {
+            store.encodeSealSessionLayer(1, enc, &ec, &psos, li, b_kb, b_vb, SHARED_BLKS, PRIV_BLKS, false, false, TOTAL_TOKS, SHARED_BLKS * BLOCK_TOKENS);
+        }
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ms_seal_s1"));
+    }
+    try store.notifySessionBlocksSealed(1, SHARED_BLKS, PRIV_BLKS);
+    try std.testing.expectEqual(@as(u32, SHARED_BLKS + 2 * PRIV_BLKS), store.live_global_blocks);
+
+    // 4. Session 2 attaches P and tests CoW protection when overwriting shared block 3.
+    try store.attachSessionPrefix(2, store.sessionBlockIds(0)[0..SHARED_BLKS]);
+    const orig_blk3 = store.sessions[0].block_ids.items[3];
+    try std.testing.expectEqual(@as(u32, 3), store.global_blocks.items[orig_blk3].owner_refs);
+    try store.prepareSessionBlocksForSeal(2, 3, 1);
+    try std.testing.expect(store.sessions[2].block_ids.items[3] != orig_blk3);
+    try std.testing.expectEqual(orig_blk3, store.sessions[0].block_ids.items[3]);
+    try std.testing.expectEqual(orig_blk3, store.sessions[1].block_ids.items[3]);
+    try std.testing.expectEqual(@as(u32, 2), store.global_blocks.items[orig_blk3].owner_refs);
+
+    // 5. Run GPU Paged SDPA on Session 0 (P + A) and Session 1 (P + B) and check exact FP32 reference parity.
+    const ref0 = try alloc.alloc(f32, q_elems);
+    defer alloc.free(ref0);
+    const ref1 = try alloc.alloc(f32, q_elems);
+    defer alloc.free(ref1);
+    cpuRefAttnSingleQuery(qp, ka, va, TOTAL_TOKS, N_HEADS, N_KVH, HD, attn_scale, ref0);
+    cpuRefAttnSingleQuery(qp, kb, vb, TOTAL_TOKS, N_HEADS, N_KVH, HD, attn_scale, ref1);
+
+    for (0..N_LAYERS) |li| {
+        var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer shim.release(&cb);
+        var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        var ec = shim.EncoderCache{};
+        try std.testing.expect(store.encodeSessionSdpaTiled(0, &enc, &cb, queue, &ec, &psos, &scratch, li, b_q_rot, 0, null, 0, null, 0, null, b_out0, 0, null, 1, N_HEADS, TOTAL_BLKS, 0, 0, .verify_chain, attn_scale, 0));
+        try std.testing.expect(store.encodeSessionSdpaTiled(1, &enc, &cb, queue, &ec, &psos, &scratch, li, b_q_rot, 0, null, 0, null, 0, null, b_out1, 0, null, 1, N_HEADS, TOTAL_BLKS, 0, 0, .verify_chain, attn_scale, 0));
+        mtl.dmlx_mtl_enc_end(enc);
+        shim.release(&enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ms_sdpa"));
+
+        const o0 = vc.bufConstPtr(u16, b_out0);
+        const o1 = vc.bufConstPtr(u16, b_out1);
+        var err0: f32 = 0.0;
+        var err1: f32 = 0.0;
+        var cross_diff: f32 = 0.0;
+        for (0..q_elems) |i| {
+            const v0 = vc.bf16ToF32(o0[i]);
+            const v1 = vc.bf16ToF32(o1[i]);
+            err0 = @max(err0, @abs(v0 - ref0[i]));
+            err1 = @max(err1, @abs(v1 - ref1[i]));
+            cross_diff = @max(cross_diff, @abs(v0 - v1));
+        }
+        try std.testing.expect(err0 < 0.05);
+        try std.testing.expect(err1 < 0.05);
+        try std.testing.expect(cross_diff > 0.5);
+    }
+
+    // 6. Rollback & reset Session 0 must never corrupt Session 1's shared prefix P or branch B.
+    store.rollbackSessionTo(0, SHARED_BLKS * BLOCK_TOKENS);
+    try std.testing.expectEqual(@as(u32, SHARED_BLKS), store.sessionSealedBlocks(0));
+    store.resetSession(0);
+    try std.testing.expectEqual(@as(u32, 0), store.sessionSealedBlocks(0));
+    try std.testing.expectEqual(@as(u32, TOTAL_BLKS), store.sessionSealedBlocks(1));
+    try std.testing.expectEqual(@as(u32, 1), store.global_blocks.items[orig_blk3].owner_refs);
+
+    {
+        var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer shim.release(&cb);
+        var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        var ec = shim.EncoderCache{};
+        try std.testing.expect(store.encodeSessionSdpaTiled(1, &enc, &cb, queue, &ec, &psos, &scratch, 0, b_q_rot, 0, null, 0, null, 0, null, b_out1, 0, null, 1, N_HEADS, TOTAL_BLKS, 0, 0, .verify_chain, attn_scale, 0));
+        mtl.dmlx_mtl_enc_end(enc);
+        shim.release(&enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ms_sdpa_post_reset0"));
+
+        const o1 = vc.bufConstPtr(u16, b_out1);
+        var err1: f32 = 0.0;
+        for (0..q_elems) |i| err1 = @max(err1, @abs(vc.bf16ToF32(o1[i]) - ref1[i]));
+        try std.testing.expect(err1 < 0.05);
+    }
+
+    // 7. Reset remaining sessions and verify full pool reclamation down to 0 chunks.
+    store.resetSession(1);
+    store.resetSession(2);
+    try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
+    _ = store.reclaimEmptyChunks(0);
+    try std.testing.expectEqual(@as(usize, 0), store.totalHotBytes());
+}
+
+test "PagedKvStore multi-session Mode B shared-budget NVMe eviction, phys_slot scale shadow, and broadcast" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalQueueFailed;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const HD: u16 = 128;
+    const N_HEADS: u32 = 8;
+    const N_KVH: u16 = 2;
+    const S0_BLKS: u32 = 40; // 640 tokens
+    const SHARED_BLKS: u32 = 16; // includes needle_a at block 10
+    const S1_PRIV_BLKS: u32 = 40; // total unique = 40 + 40 = 80 > 64 (1 chunk) -> evicts 16 oldest blocks (2..17)
+    const S1_BLKS: u32 = SHARED_BLKS + S1_PRIV_BLKS; // 56 blocks
+    const NEEDLE_A_BLK: u32 = 10; // shared between S0 and S1, outside sink/local -> evicted!
+    const NEEDLE_B_BLK: u32 = 24; // private to S1 (non-identity block_id!)
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, HD));
+
+    var psos = try PagedKvPipelines.initFromDevice(dev, HD, "multi_sess_mode_b");
+    defer psos.deinit();
+
+    const geom = KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = N_KVH,
+        .head_dim = HD,
+        .layout = .gqa_kv,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = 4096,
+    };
+    // Tight 1-chunk (64-slot) shared budget forces Mode B NVMe spill across S0 + S1.
+    const store = try PagedKvStore.init(alloc, dev, geom, geom.chunkBytes(), null);
+    defer store.deinit();
+    store.sink_blocks = 2;
+    store.local_blocks = 4;
+
+    var scratch = PagedKvStore.PagedKvScratch{};
+    defer scratch.deinit();
+    try std.testing.expect(scratch.ensureReady(dev, N_HEADS, N_KVH, HD, 80));
+
+    const s0_toks = @as(usize, S0_BLKS) * BLOCK_TOKENS;
+    const s1_priv_toks = @as(usize, S1_PRIV_BLKS) * BLOCK_TOKENS;
+    const q_elems = @as(usize, N_HEADS) * HD;
+
+    const b_k0 = shim.allocBuf(dev, s0_toks * N_KVH * HD * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k0);
+    const b_v0 = shim.allocBuf(dev, s0_toks * N_KVH * HD * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v0);
+    const b_k1 = shim.allocBuf(dev, s1_priv_toks * N_KVH * HD * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k1);
+    const b_v1 = shim.allocBuf(dev, s1_priv_toks * N_KVH * HD * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v1);
+    const b_qa = shim.allocBuf(dev, q_elems * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qa);
+    const b_qb = shim.allocBuf(dev, q_elems * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qb);
+    const b_qa_rot = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qa_rot);
+    const b_qb_rot = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qb_rot);
+    const b_out = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out);
+
+    const k0 = vc.bufPtr(f32, b_k0)[0 .. s0_toks * N_KVH * HD];
+    const v0 = vc.bufPtr(f32, b_v0)[0 .. s0_toks * N_KVH * HD];
+    const k1 = vc.bufPtr(f32, b_k1)[0 .. s1_priv_toks * N_KVH * HD];
+    const v1 = vc.bufPtr(f32, b_v1)[0 .. s1_priv_toks * N_KVH * HD];
+    const qa = vc.bufPtr(f32, b_qa)[0..q_elems];
+    const qb = vc.bufPtr(f32, b_qb)[0..q_elems];
+
+    @memset(k0, 0.01);
+    @memset(v0, 0.0);
+    @memset(k1, -0.01);
+    @memset(v1, 0.0);
+
+    for (0..N_HEADS) |h| {
+        for (0..HD) |d| {
+            qa[h * HD + d] = if ((d & 1) == 0) 1.5 else -1.5;
+            qb[h * HD + d] = if ((d & 2) == 0) 1.5 else -1.5;
+        }
+    }
+    // Plant needle A inside shared block 10 (token 10*16 + 3) with distinct V (+3.0 on dim 0).
+    for (0..N_KVH) |hk| {
+        const base = ((@as(usize, NEEDLE_A_BLK) * BLOCK_TOKENS + 3) * N_KVH + hk) * HD;
+        for (0..HD) |d| {
+            k0[base + d] = if ((d & 1) == 0) 2.5 else -2.5;
+            v0[base + d] = if (d == 0) 3.0 else if (d == 1) -2.0 else 0.0;
+        }
+    }
+    // Plant needle B inside S1's private block 24 (relative block 8 in b_k1) with distinct V (-3.5 on dim 2).
+    for (0..N_KVH) |hk| {
+        const rel_tok = @as(usize, NEEDLE_B_BLK - SHARED_BLKS) * BLOCK_TOKENS + 7;
+        const base = (rel_tok * N_KVH + hk) * HD;
+        for (0..HD) |d| {
+            k1[base + d] = if ((d & 2) == 0) 2.5 else -2.5;
+            v1[base + d] = if (d == 2) -3.5 else if (d == 3) 2.25 else 0.0;
+        }
+    }
+
+    // 1. Seal S0 (40 blocks in batches of 8) and rotate QA/QB.
+    var b: u32 = 0;
+    while (b < S0_BLKS) : (b += 8) {
+        try store.prepareSessionBlocksForSeal(0, b, 8);
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        store.encodeSealSessionLayer(0, enc, &ec, &psos, 0, b_k0, b_v0, b, 8, false, false, @intCast(s0_toks), b * BLOCK_TOKENS);
+        if (b == 0) {
+            vc.CmdEncoder.init(enc, &ec).runTg(psos.p_wht_rows, .{ b_qa, b_qa_rot, N_HEADS, @as(u32, 1), @as(u32, 0) }, .{ N_HEADS, 1, 1 }, .{ psos.tgWidth(), 1, 1 });
+            vc.CmdEncoder.init(enc, &ec).runTg(psos.p_wht_rows, .{ b_qb, b_qb_rot, N_HEADS, @as(u32, 1), @as(u32, 0) }, .{ N_HEADS, 1, 1 }, .{ psos.tgWidth(), 1, 1 });
+        }
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "mb_s0_seal"));
+        try store.notifySessionBlocksSealed(0, b, 8);
+    }
+
+    // 2. Attach S1 to S0's prefix [0..16), then seal S1's 32 private blocks (forcing Mode B eviction!).
+    try store.attachSessionPrefix(1, store.sessionBlockIds(0)[0..SHARED_BLKS]);
+    var p: u32 = 0;
+    while (p < S1_PRIV_BLKS) : (p += 8) {
+        const dst_blk = SHARED_BLKS + p;
+        try store.prepareSessionBlocksForSeal(1, dst_blk, 8);
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        store.encodeSealSessionLayer(1, enc, &ec, &psos, 0, b_k1, b_v1, dst_blk, 8, false, false, @intCast(s1_priv_toks), p * BLOCK_TOKENS);
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "mb_s1_seal"));
+        try store.notifySessionBlocksSealed(1, dst_blk, 8);
+    }
+
+    try std.testing.expectEqual(TierMode.tiered_nvme, store.mode);
+    try std.testing.expect(store.evictions >= 8);
+    const needle_a_bid = store.sessions[1].block_ids.items[NEEDLE_A_BLK];
+    const needle_b_bid = store.sessions[1].block_ids.items[NEEDLE_B_BLK];
+    try std.testing.expectEqual(store.sessions[0].block_ids.items[NEEDLE_A_BLK], needle_a_bid);
+    // Needle B in S1 must have a non-identity global block_id (`>= S0_BLKS = 40`).
+    try std.testing.expect(needle_b_bid >= S0_BLKS);
+
+    // Verify shared cold block eviction updated BOTH S0 and S1 slot tables identically.
+    for (0..SHARED_BLKS) |bi| {
+        try std.testing.expectEqual(
+            store.sessions[0].layers[0].slotTableSlice()[bi],
+            store.sessions[1].layers[0].slotTableSlice()[bi],
+        );
+    }
+    try std.testing.expectEqual(BlockState.cold, store.layers[0].records[needle_a_bid].state);
+    try std.testing.expectEqual(COLD_SENTINEL, store.sessions[0].layers[0].slotTableSlice()[NEEDLE_A_BLK]);
+    try std.testing.expectEqual(COLD_SENTINEL, store.sessions[1].layers[0].slotTableSlice()[NEEDLE_A_BLK]);
+
+    // 3. Query needle A via Session 1 Mode B: DC-Box scores via block_id_table, fetches cold block 10
+    //    into a new phys_slot, restores host_scales -> b_block_scales[phys_slot], and broadcasts to S0+S1!
+    {
+        var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer shim.release(&cb);
+        var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        var ec = shim.EncoderCache{};
+        try std.testing.expect(store.encodeSessionSdpaTiled(1, &enc, &cb, queue, &ec, &psos, &scratch, 0, b_qa_rot, 0, null, 0, null, 0, null, b_out, 0, null, 1, N_HEADS, S1_BLKS, 0, 0, .verify_chain, attn_scale, 0));
+        mtl.dmlx_mtl_enc_end(enc);
+        shim.release(&enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "mb_s1_query_a"));
+
+        // Shared block 10 must now be hot in BOTH S0 and S1 slot tables at the exact same phys_slot.
+        const s0_slot = store.sessions[0].layers[0].slotTableSlice()[NEEDLE_A_BLK];
+        const s1_slot = store.sessions[1].layers[0].slotTableSlice()[NEEDLE_A_BLK];
+        try std.testing.expect(s0_slot != COLD_SENTINEL);
+        try std.testing.expectEqual(s0_slot, s1_slot);
+
+        const out_p = vc.bufConstPtr(u16, b_out);
+        try std.testing.expect(@abs(vc.bf16ToF32(out_p[0]) - 3.0) < 0.15);
+        try std.testing.expect(@abs(vc.bf16ToF32(out_p[1]) - (-2.0)) < 0.15);
+    }
+
+    // 4. Query needle B (non-identity block_id) via Session 1 Mode B.
+    {
+        var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer shim.release(&cb);
+        var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        var ec = shim.EncoderCache{};
+        try std.testing.expect(store.encodeSessionSdpaTiled(1, &enc, &cb, queue, &ec, &psos, &scratch, 0, b_qb_rot, 0, null, 0, null, 0, null, b_out, 0, null, 1, N_HEADS, S1_BLKS, 0, 0, .verify_chain, attn_scale, 0));
+        mtl.dmlx_mtl_enc_end(enc);
+        shim.release(&enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "mb_s1_query_b"));
+
+        const out_p = vc.bufConstPtr(u16, b_out);
+        try std.testing.expect(@abs(vc.bf16ToF32(out_p[2]) - (-3.5)) < 0.15);
+        try std.testing.expect(@abs(vc.bf16ToF32(out_p[3]) - 2.25) < 0.15);
+    }
+
+    // 5. Query needle A via Session 0 Mode B and verify identical accuracy after cross-session fetch.
+    {
+        var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+        defer shim.release(&cb);
+        var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+        var ec = shim.EncoderCache{};
+        try std.testing.expect(store.encodeSessionSdpaTiled(0, &enc, &cb, queue, &ec, &psos, &scratch, 0, b_qa_rot, 0, null, 0, null, 0, null, b_out, 0, null, 1, N_HEADS, S0_BLKS, 0, 0, .verify_chain, attn_scale, 0));
+        mtl.dmlx_mtl_enc_end(enc);
+        shim.release(&enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "mb_s0_query_a"));
+
+        const out_p = vc.bufConstPtr(u16, b_out);
+        try std.testing.expect(@abs(vc.bf16ToF32(out_p[0]) - 3.0) < 0.15);
+        try std.testing.expect(@abs(vc.bf16ToF32(out_p[1]) - (-2.0)) < 0.15);
+    }
+
+    store.resetSession(0);
+    store.resetSession(1);
+    try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
 }
