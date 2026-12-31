@@ -112,6 +112,27 @@ const MuseTraits = struct {
         return total;
     }
 
+    pub fn estimateMultiSlotGeometry(cfg: *const MuseGlimmerConfig) c_abi_runner.MultiSlotGeometry {
+        const text = &cfg.text;
+        const hd = text.head_dim;
+        const nkv = text.num_key_value_heads;
+        const slide_cap = text.sliding_window + 1280;
+        var sliding_bytes: usize = 0;
+        var global_kv_bytes_per_tok: usize = 0;
+        for (0..text.num_hidden_layers) |li| {
+            if (text.isSliding(li)) {
+                sliding_bytes +|= 2 * nkv * slide_cap * hd * @sizeOf(u16);
+            } else {
+                // Hadamard-Q8 paged global KV: 1B/elem + per-block scales/DC overhead.
+                global_kv_bytes_per_tok +|= 2 * nkv * (hd + 4);
+            }
+        }
+        return .{
+            .sliding_bytes = sliding_bytes,
+            .global_kv_bytes_per_tok = global_kv_bytes_per_tok,
+        };
+    }
+
     pub fn initDFlash2(
         allocator: std.mem.Allocator,
         rt: *MetalRuntime,
@@ -1219,4 +1240,184 @@ test "MuseGlimmer slot 1 saves and restores Q8 L1 prefix snapshots without colli
     try std.testing.expectEqual(@as(usize, 4), chunks);
     try std.testing.expectEqual(@as(usize, p_full.len), off);
     try std.testing.expectEqual(tok_ref, chunk_tok);
+}
+
+test "MuseGlimmer multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incremental L2 restart" {
+    const runtime_config = @import("../../runtime_config.zig");
+    if (!runtime_config.pagedMultiSlotEnabled()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const tf = @import("../common/toy_model_fixture.zig");
+    const generation = @import("../../generation.zig");
+    const dir_m = "/tmp/dmlx_test_muse_ms_paged";
+    const st_m = "/tmp/dmlx_test_muse_ms_paged/model.safetensors";
+    const dir_l2 = "/tmp/dmlx_test_muse_ms_l2";
+    const rmDirTree = struct {
+        fn run(path: [:0]const u8) void {
+            if (std.c.opendir(path.ptr)) |d| {
+                defer _ = std.c.closedir(d);
+                while (std.c.readdir(d)) |ent| {
+                    const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
+                    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                    var pbuf: [512]u8 = undefined;
+                    const fp = std.fmt.bufPrintZ(&pbuf, "{s}/{s}", .{ path, name }) catch continue;
+                    if (std.c.unlink(fp.ptr) != 0) run(fp);
+                }
+            }
+            _ = std.c.rmdir(path.ptr);
+        }
+    }.run;
+    rmDirTree(dir_l2);
+    _ = std.c.mkdir(dir_m, 0o755);
+    _ = std.c.mkdir(dir_l2, 0o755);
+    defer {
+        _ = std.c.unlink(st_m);
+        _ = std.c.rmdir(dir_m);
+        rmDirTree(dir_l2);
+    }
+
+    const V: usize = 32;
+    const H: usize = 256;
+    const I: usize = 256;
+    const NH: usize = 4;
+    const NKV: usize = 2;
+    const HD: usize = 128;
+
+    var sb = tf.SafetensorsBuilder.init(alloc);
+    defer sb.deinit();
+    const tmp = try alloc.alloc(f32, @max(V * H, @max(NH * HD * H, I * H)));
+    defer alloc.free(tmp);
+
+    for (0..V * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.03;
+    try sb.addF32("language_model.model.embed_tokens.weight", &.{ V, H }, tmp[0 .. V * H]);
+    try sb.addF32("language_model.lm_head.weight", &.{ V, H }, tmp[0 .. V * H]);
+    @memset(tmp[0..H], 1.0);
+    try sb.addF32("language_model.model.norm.weight", &.{H}, tmp[0..H]);
+
+    for (0..3) |li| {
+        var kbuf: [128]u8 = undefined;
+        @memset(tmp[0..H], 0.0);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.input_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_attention_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.pre_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.post_feedforward_layernorm.weight", .{li}), &.{H}, tmp[0..H]);
+
+        for (0..NH * HD * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i + li * 5) % 9)) - 4)) * 0.008;
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ NKV * HD, H }, tmp[0 .. NKV * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.gate_proj.weight", .{li}), &.{ NH * HD, H }, tmp[0 .. NH * HD * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ H, NH * HD }, tmp[0 .. H * NH * HD]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ I, H }, tmp[0 .. I * H]);
+        try sb.addF32(try std.fmt.bufPrint(&kbuf, "language_model.model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ H, I }, tmp[0 .. H * I]);
+    }
+    try sb.writeToFile(st_m);
+
+    const cfg_json =
+        \\{"text_config":{"vocab_size":32,"hidden_size":256,"intermediate_size":256,
+        \\"num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,
+        \\"head_dim":128,"max_position_embeddings":4096,"sliding_window":64,
+        \\"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention","full_attention"]}}
+    ;
+
+    const r = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r.deinit();
+    r.configureKvQuant(8, 4096);
+    r.configurePrefixCache(64, 16);
+    r.ms_prefix.l2_enabled = true;
+    r.ms_prefix.l2_dir_override = dir_l2;
+
+    const r_ref = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_ref.deinit();
+    r_ref.configureKvQuant(8, 4096);
+    r_ref.configurePrefixCache(0, 0);
+
+    var p_base: [272]u32 = undefined;
+    for (0..p_base.len) |i| p_base[i] = @intCast((i * 7 + 3) % V);
+    var p_s0: [292]u32 = undefined;
+    @memcpy(p_s0[0..272], &p_base);
+    for (272..292) |i| p_s0[i] = @intCast((i * 3 + 1) % V);
+    var p_s1: [292]u32 = undefined;
+    @memcpy(p_s1[0..272], &p_base);
+    for (272..292) |i| p_s1[i] = @intCast((i * 5 + 9) % V);
+
+    // 1. Cold slot 0 prefill populates PrefixBlockTree + incremental BlockL2Store + StateCache.
+    const t0_base = try r.prefillSlot(0, &p_base);
+    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_slot_active(r.eng, 0));
+    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[0]);
+
+    // 2. Concurrent slot 1 shares the 272-token prefix zero-copy from slot 0 via PrefixBlockTree.
+    const t0_s1 = try r.prefillSlot(1, &p_s1);
+    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_slot_active(r.eng, 1));
+    try std.testing.expectEqual(@as(usize, 272), r.last_cached_tokens[1]);
+    const ref_s1_t0 = try r_ref.prefillSlot(1, &p_s1);
+    try std.testing.expectEqual(ref_s1_t0, t0_s1);
+
+    // Delta admission estimator charges less for a prefix-cached prompt than a cold prompt of the same length.
+    var p_cold: [292]u32 = undefined;
+    for (0..p_cold.len) |i| p_cold[i] = @intCast((i * 11 + 19) % V);
+    try std.testing.expect(r.estimateConcurrentSlotBytes(&p_s1) <= r.estimateConcurrentSlotBytes(&p_cold));
+
+    // 3. Re-prefill slot 0 with a divergent continuation (still hits 272 tokens) and run B=2
+    // concurrent batch decode across a 16-token block seal boundary on both paged slots.
+    const t0_s0 = try r.prefillSlot(0, &p_s0);
+    try std.testing.expectEqual(@as(usize, 272), r.last_cached_tokens[0]);
+    const ref_s0_t0 = try r_ref.prefillSlot(0, &p_s0);
+    try std.testing.expectEqual(ref_s0_t0, t0_s0);
+
+    var anc0 = t0_s0;
+    var anc1 = t0_s1;
+    var ref_anc0 = ref_s0_t0;
+    var ref_anc1 = ref_s1_t0;
+    var s1_trace = std.ArrayListUnmanaged(u32).empty;
+    defer s1_trace.deinit(alloc);
+    try s1_trace.appendSlice(alloc, &p_s1);
+
+    for (0..6) |_| {
+        var b_out: [2][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var b_cnt = [2]usize{ 0, 0 };
+        try r.stepBatchSpeculative(&.{ 0, 1 }, &.{ anc0, anc1 }, &b_out, &b_cnt);
+        try std.testing.expect(b_cnt[0] >= 1 and b_cnt[1] >= 1);
+
+        // Advance ref slot 0 and slot 1 independently by the exact same step counts.
+        var r0_out: [1][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var r0_cnt = [1]usize{0};
+        try r_ref.stepBatchSpeculative(&.{0}, &.{ref_anc0}, &r0_out, &r0_cnt);
+        try std.testing.expectEqual(r0_out[0][0], b_out[0][0]);
+        ref_anc0 = r0_out[0][r0_cnt[0] - 1];
+
+        var r1_out: [1][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var r1_cnt = [1]usize{0};
+        try r_ref.stepBatchSpeculative(&.{1}, &.{ref_anc1}, &r1_out, &r1_cnt);
+        try std.testing.expectEqual(r1_out[0][0], b_out[1][0]);
+        ref_anc1 = r1_out[0][r1_cnt[0] - 1];
+
+        try s1_trace.append(alloc, anc1);
+        for (0..b_cnt[1] - 1) |k| try s1_trace.append(alloc, b_out[1][k]);
+        anc0 = b_out[0][b_cnt[0] - 1];
+        anc1 = b_out[1][b_cnt[1] - 1];
+    }
+
+    // 4. Releasing slot 1 persists its decode-end boundary so slot 2 reuses the full trace.
+    const expected_s1_len = s1_trace.items.len;
+    r.releaseSlot(1);
+    var p_s2 = std.ArrayListUnmanaged(u32).empty;
+    defer p_s2.deinit(alloc);
+    try p_s2.appendSlice(alloc, s1_trace.items);
+    try p_s2.appendSlice(alloc, &.{ anc1, 1, 2, 3 });
+    _ = try r.prefillSlot(2, p_s2.items);
+    try std.testing.expectEqual(expected_s1_len, r.last_cached_tokens[2]);
+
+    // 5. Cold restart restores directly from incremental BlockL2Store + StateCache on slot 1.
+    const r_restart = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_restart.deinit();
+    r_restart.configureKvQuant(8, 4096);
+    r_restart.configurePrefixCache(64, 16);
+    r_restart.ms_prefix.l2_enabled = true;
+    r_restart.ms_prefix.l2_dir_override = dir_l2;
+
+    const t_restart = try r_restart.prefillSlot(1, &p_s1);
+    try std.testing.expectEqual(@as(usize, p_s1.len), r_restart.last_cached_tokens[1]);
+    try std.testing.expectEqual(ref_s1_t0, t_restart);
+    _ = t0_base;
 }

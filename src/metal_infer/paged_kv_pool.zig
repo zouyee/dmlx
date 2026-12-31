@@ -2048,16 +2048,17 @@ pub const PagedKvStore = struct {
         return self.beginSessionAsyncPrefetch(0, layer_idx, requested_blocks);
     }
 
-    pub fn tryPrefetchLayerActiveBlocks(self: *PagedKvStore, layer_idx: usize, comptime tag: []const u8) bool {
-        if (self.mode != .tiered_nvme or layer_idx >= self.layers.len) return false;
+    pub fn tryPrefetchSessionLayerActiveBlocks(self: *PagedKvStore, slot: usize, layer_idx: usize, comptime tag: []const u8) bool {
+        if (self.mode != .tiered_nvme or slot >= MAX_SESSIONS or !self.sessions[slot].active or layer_idx >= self.layers.len) return false;
         const ly = &self.layers[layer_idx];
-        const sess0 = &self.sessions[0];
-        if (ly.cold_block_count == 0 or ly.active_blocks.items.len == 0) return false;
+        const sess = &self.sessions[slot];
+        const act = self.sessionActiveBlocks(slot, layer_idx);
+        if (ly.cold_block_count == 0 or act.items.len == 0) return false;
         var blks: [256]u32 = undefined;
         var np: usize = 0;
-        for (ly.active_blocks.items) |blk| {
-            if (blk < sess0.sealed_blocks and blk < sess0.block_ids.items.len) {
-                const bid = sess0.block_ids.items[blk];
+        for (act.items) |blk| {
+            if (blk < sess.sealed_blocks and blk < sess.block_ids.items.len) {
+                const bid = sess.block_ids.items[blk];
                 if (bid != COLD_SENTINEL and ly.records[bid].slot == COLD_SENTINEL) {
                     blks[np] = blk;
                     np += 1;
@@ -2066,11 +2067,15 @@ pub const PagedKvStore = struct {
             }
         }
         if (np == 0) return false;
-        const launched = self.beginAsyncPrefetch(layer_idx, blks[0..np]) catch |err| {
-            std.log.warn("[{s}] Mode B beginAsyncPrefetch layer={d} failed: {}", .{ tag, layer_idx, err });
+        const launched = self.beginSessionAsyncPrefetch(slot, layer_idx, blks[0..np]) catch |err| {
+            std.log.warn("[{s}] Mode B beginSessionAsyncPrefetch slot={d} layer={d} failed: {}", .{ tag, slot, layer_idx, err });
             return false;
         };
         return launched > 0;
+    }
+
+    pub fn tryPrefetchLayerActiveBlocks(self: *PagedKvStore, layer_idx: usize, comptime tag: []const u8) bool {
+        return self.tryPrefetchSessionLayerActiveBlocks(0, layer_idx, tag);
     }
 
     pub fn finishAsyncPrefetch(self: *PagedKvStore) !void {
@@ -3468,7 +3473,7 @@ pub const PagedKvStore = struct {
         tail_k_off: usize,
         tail_v_rot: ?*anyopaque,
         tail_v_off: usize,
-        row_parent: ?*anyopaque,
+        row_parent: anytype,
         out_buf: ?*anyopaque,
         o_off: usize,
         gated_out: ?GatedOutDesc,
@@ -3551,9 +3556,19 @@ pub const PagedKvStore = struct {
             8
         else
             1;
+        const rp_arg = if (@TypeOf(row_parent) == @TypeOf(null))
+            vc.bo(dummy, 0)
+        else if (@TypeOf(row_parent) == vc.BufOff)
+            (if (row_parent.buf != null) row_parent else vc.bo(dummy, 0))
+        else if (@TypeOf(row_parent) == vc.BufSlice)
+            (if (row_parent.buf != null) row_parent else vc.bo(dummy, 0))
+        else if (@typeInfo(@TypeOf(row_parent)) == .optional)
+            vc.bo(row_parent orelse dummy, 0)
+        else
+            vc.bo(row_parent, 0);
         ce.runTgB(
             psos.p_sdpa_split,
-            .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, sly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), row_parent orelse dummy, scratch.b_part_o, scratch.b_part_ml, sdp },
+            .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, sly.b_slot_table, ly.b_block_scales, if (use_sparse) vc.bo(scratch.b_dc_top_blocks, top_blocks_off) else vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0), rp_arg, scratch.b_part_o, scratch.b_part_ml, sdp },
             .{ n_heads / grp_y, sub_s, n_splits },
             .{ 32, grp_y, 1 },
         );
@@ -3759,7 +3774,7 @@ pub const PagedKvStore = struct {
         tail_k_off: usize,
         tail_v_rot: ?*anyopaque,
         tail_v_off: usize,
-        row_parent: ?*anyopaque,
+        row_parent: anytype,
         out_buf: ?*anyopaque,
         out_base_off: usize,
         gated_out: ?GatedOutDesc,
@@ -4097,7 +4112,7 @@ pub const PagedKvStore = struct {
         tail_k_off: usize,
         tail_v_rot: ?*anyopaque,
         tail_v_off: usize,
-        row_parent: ?*anyopaque,
+        row_parent: anytype,
         out_buf: ?*anyopaque,
         out_base_off: usize,
         gated_out: ?GatedOutDesc,

@@ -121,6 +121,27 @@ const Gemma4Traits = struct {
         return total;
     }
 
+    pub fn estimateMultiSlotGeometry(cfg: *const Gemma4Config) c_abi_runner.MultiSlotGeometry {
+        const text = &cfg.text;
+        const slide_cap = text.sliding_window + 1280;
+        var sliding_bytes: usize = 0;
+        var global_kv_bytes_per_tok: usize = 0;
+        for (0..text.num_hidden_layers) |li| {
+            const hd = text.headDimForLayer(li);
+            const nkv = text.numKvHeadsForLayer(li);
+            if (text.isSliding(li)) {
+                sliding_bytes +|= 2 * nkv * slide_cap * hd * @sizeOf(u16);
+            } else {
+                const planes: usize = if (text.isKEqVForLayer(li)) 1 else 2;
+                global_kv_bytes_per_tok +|= planes * nkv * (hd + 4);
+            }
+        }
+        return .{
+            .sliding_bytes = sliding_bytes,
+            .global_kv_bytes_per_tok = global_kv_bytes_per_tok,
+        };
+    }
+
     pub fn initDFlash2(
         allocator: std.mem.Allocator,
         rt: *MetalRuntime,

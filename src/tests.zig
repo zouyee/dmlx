@@ -49,6 +49,7 @@ pub const streaming_moe_tests = @import("models/common/streaming_moe.zig");
 pub const prefix_slot_table_tests = @import("models/common/prefix_slot_table.zig");
 pub const state_slab_tests = @import("models/common/state_slab.zig");
 pub const state_cache_tests = @import("models/common/state_cache.zig");
+pub const multi_slot_prefix_tests = @import("models/common/multi_slot_prefix.zig");
 pub const verify_common_tests = @import("metal_infer/verify_common.zig");
 pub const native_weights_common_tests = @import("models/common/native_weights.zig");
 pub const native_adapter_tests = @import("models/common/native_adapter.zig");
@@ -145,6 +146,7 @@ test {
     _ = prefix_slot_table_tests;
     _ = state_slab_tests;
     _ = state_cache_tests;
+    _ = multi_slot_prefix_tests;
     _ = verify_common_tests;
     _ = native_weights_common_tests;
     _ = native_adapter_tests;

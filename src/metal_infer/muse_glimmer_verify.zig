@@ -116,7 +116,16 @@ pub const c_api = struct {
     pub const muse_glimmer_native_set_tap_layers = outer.muse_glimmer_native_set_tap_layers;
     pub const muse_glimmer_native_taps_bf16 = outer.muse_glimmer_native_taps_bf16;
     pub const muse_glimmer_native_paged_kv_active = outer.muse_glimmer_native_paged_kv_active;
+    pub const muse_glimmer_native_paged_kv_enabled = outer.muse_glimmer_native_paged_kv_enabled;
+    pub const muse_glimmer_native_paged_kv_slot_active = outer.muse_glimmer_native_paged_kv_slot_active;
+    pub const muse_glimmer_native_paged_kv_ptr = outer.muse_glimmer_native_paged_kv_ptr;
+    pub const muse_glimmer_native_paged_kv_reset_slot = outer.muse_glimmer_native_paged_kv_reset_slot;
+    pub const muse_glimmer_native_engage_paged_kv_slot = outer.muse_glimmer_native_engage_paged_kv_slot;
     pub const muse_glimmer_native_paged_kv_safe_prefill_cap = outer.muse_glimmer_native_paged_kv_safe_prefill_cap;
+    pub const muse_glimmer_native_paged_kv_safe_prefill_cap_slot = outer.muse_glimmer_native_paged_kv_safe_prefill_cap_slot;
+    pub const muse_glimmer_native_capture_sliding_state = outer.muse_glimmer_native_capture_sliding_state;
+    pub const muse_glimmer_native_restore_sliding_state = outer.muse_glimmer_native_restore_sliding_state;
+    pub const muse_glimmer_native_sync = outer.muse_glimmer_native_sync;
     pub const muse_glimmer_native_reclaim_idle = outer.muse_glimmer_native_reclaim_idle;
     pub const muse_glimmer_native_save_paged_l2 = outer.muse_glimmer_native_save_paged_l2;
     pub const muse_glimmer_native_restore_paged_l2 = outer.muse_glimmer_native_restore_paged_l2;
@@ -220,6 +229,7 @@ const MuseEngineImpl = struct {
     paged_scratch: paged_kv_mod.PagedKvStore.PagedKvScratch = .{},
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
+    paged_kv_engaged_mask: u8 = 0,
     num_global: u16 = 0,
     model_weight_bytes: usize = 0,
     b_paged_q_rot: ?*anyopaque = null,
@@ -294,6 +304,25 @@ const MuseEngineImpl = struct {
     prof_flag: bool = false,
     prof_calls: i32 = 0,
     prof_pair_calls: i32 = 0,
+
+    inline fn isSlotPaged(self: *const MuseEngineImpl, slot: usize) bool {
+        return slot < MUSE_MAX_SLOTS and self.paged_kv != null and ((self.paged_kv_engaged_mask >> @intCast(slot)) & 1) != 0;
+    }
+
+    inline fn setSlotPaged(self: *MuseEngineImpl, slot: usize, engaged: bool) void {
+        if (slot >= MUSE_MAX_SLOTS) return;
+        const bit: u8 = @as(u8, 1) << @intCast(slot);
+        if (engaged) {
+            self.paged_kv_engaged_mask |= bit;
+        } else {
+            self.paged_kv_engaged_mask &= ~bit;
+        }
+        self.paged_kv_engaged = (self.paged_kv_engaged_mask & 1) != 0;
+    }
+
+    inline fn useMultiSlotPaged(self: *const MuseEngineImpl) bool {
+        return self.paged_kv_enabled and runtime_config.pagedMultiSlotEnabled();
+    }
 
     fn deinit(self: *MuseEngineImpl) void {
         drainQueue(self);
@@ -558,18 +587,27 @@ fn ensureSlotAllocated(eng: *MuseEngineImpl, slot: i32) i32 {
     if (slot == 0) return 0;
     if (eng.layers.len == 0) return -1;
     const su: usize = @intCast(slot);
-    if (eng.layers[0].kv_slot[su].k_data != null) return 0;
+    if (eng.kv_capacity_slot[su] > 0) return 0;
 
     const dev = eng.dev orelse return -1;
     var res_list = vc.ResidencyList{};
     defer res_list.deinit();
 
+    const skip_global = eng.useMultiSlotPaged();
     const base_cap: i32 = if (eng.kv_capacity_slot[0] > 0) eng.kv_capacity_slot[0] else eng.max_kv_capacity;
     const init_full_cap: i32 = @min(@max(base_cap, 1024), 4096);
+    const min_sliding_cap: i32 = eng.sliding_window + @max(MUSE_MAX_PREFILL_TOKENS, MUSE_MAX_ANE_HALF_TOKENS);
     const full_fmt = kv_mod.KvFormat.fromBits(eng.full_attn_kv_bits, eng.head_dim);
     for (eng.layers, 0..) |*lb, li| {
+        if (skip_global and lb.is_sliding == 0) {
+            lb.kv_slot[su] = .{};
+            continue;
+        }
         const kv_fmt: kv_mod.KvFormat = if (lb.is_sliding != 0) .bf16 else full_fmt;
-        const kv_cap = if (lb.is_sliding != 0) lb.kv_slot[0].kv_cap else init_full_cap;
+        const kv_cap = if (lb.is_sliding != 0)
+            (if (lb.kv_slot[0].kv_cap > 0) lb.kv_slot[0].kv_cap else min_sliding_cap)
+        else
+            init_full_cap;
         lb.kv_slot[su] = kv_mod.KvLayer.alloc(
             dev,
             kv_fmt,
@@ -618,11 +656,13 @@ fn freeMuseGlobalSlot0(eng: *MuseEngineImpl) void {
     }
 }
 
-fn ensureMuseGlobalSlot0Allocated(eng: *MuseEngineImpl, min_cap: i32) i32 {
+fn ensureMuseGlobalSlotAllocated(eng: *MuseEngineImpl, slot: i32, min_cap: i32) i32 {
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return -1;
+    const su: usize = @intCast(slot);
     const dev = eng.dev orelse return -1;
     var need_alloc = false;
     for (eng.layers) |*lb| {
-        if (lb.is_sliding == 0 and lb.kv_slot[0].k_data == null) {
+        if (lb.is_sliding == 0 and lb.kv_slot[su].k_data == null) {
             need_alloc = true;
             break;
         }
@@ -632,13 +672,13 @@ fn ensureMuseGlobalSlot0Allocated(eng: *MuseEngineImpl, min_cap: i32) i32 {
     var res_list = vc.ResidencyList{};
     defer res_list.deinit();
     const target_cap: i32 = @min(@max(min_cap, 4096), eng.max_kv_capacity);
-    const kv_fmt: kv_mod.KvFormat = if (eng.paged_kv_enabled)
+    const kv_fmt: kv_mod.KvFormat = if (slot == 0 and eng.paged_kv_enabled)
         .bf16
     else
         kv_mod.KvFormat.fromBits(eng.full_attn_kv_bits, eng.head_dim);
     for (eng.layers) |*lb| {
-        if (lb.is_sliding != 0 or lb.kv_slot[0].k_data != null) continue;
-        lb.kv_slot[0] = kv_mod.KvLayer.alloc(
+        if (lb.is_sliding != 0 or lb.kv_slot[su].k_data != null) continue;
+        lb.kv_slot[su] = kv_mod.KvLayer.alloc(
             dev,
             kv_fmt,
             eng.num_kv_heads,
@@ -655,8 +695,8 @@ fn ensureMuseGlobalSlot0Allocated(eng: *MuseEngineImpl, min_cap: i32) i32 {
         }
         mtl.dmlx_mtl_residency_commit(rset);
     }
-    eng.kv_capacity_slot[0] = target_cap;
-    if (eng.active_slot == 0) eng.kv_capacity = target_cap;
+    eng.kv_capacity_slot[su] = target_cap;
+    if (eng.active_slot == slot) eng.kv_capacity = target_cap;
     return 0;
 }
 
@@ -682,10 +722,28 @@ fn ensureMusePagedStore(eng: *MuseEngineImpl) bool {
 }
 
 fn maybeEngageMusePagedKv(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tokens: i32) bool {
-    if (slot != 0 or !eng.paged_kv_enabled) return false;
-    if (eng.paged_kv_engaged) return true;
+    if (!eng.paged_kv_enabled or slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return false;
+    const su: usize = @intCast(slot);
+    if (eng.isSlotPaged(su)) return true;
+
+    if (eng.useMultiSlotPaged()) {
+        if (start_pos == 0) {
+            if (!ensureMusePagedStore(eng)) return false;
+            const pkv = eng.paged_kv.?;
+            drainPendingCommit(eng);
+            _ = pkv.acquireSession(su) catch return false;
+            pkv.resetSession(su);
+            if (su == 0) freeMuseGlobalSlot0(eng);
+            eng.setSlotPaged(su, true);
+            return true;
+        }
+        if (su != 0) return false;
+    } else if (su != 0) {
+        return false;
+    }
+
     const total_u: u32 = @intCast(@max(start_pos + n_tokens, 0));
-    if (total_u <= paged_kv_mod.pagedThresholdTokens()) return false;
+    if (!eng.useMultiSlotPaged() and total_u <= paged_kv_mod.pagedThresholdTokens()) return false;
     if (!ensureMusePagedStore(eng)) return false;
     const pkv = eng.paged_kv.?;
     const queue = eng.queue orelse return false;
@@ -713,22 +771,20 @@ fn maybeEngageMusePagedKv(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tok
             return false;
         }
     } else {
-        pkv.reset();
+        pkv.resetSession(0);
     }
     freeMuseGlobalSlot0(eng);
-    eng.paged_kv_engaged = true;
+    eng.setSlotPaged(0, true);
     return true;
 }
 
 fn ensureKvCapSlot(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tokens: i32) i32 {
     const rc = ensureSlotAllocated(eng, slot);
     if (rc != 0) return rc;
-    if (slot == 0 and eng.paged_kv_engaged) return 0;
-    if (slot == 0) {
-        const alloc_rc = ensureMuseGlobalSlot0Allocated(eng, start_pos + n_tokens);
-        if (alloc_rc != 0) return alloc_rc;
-    }
     const su: usize = @intCast(slot);
+    if (eng.isSlotPaged(su)) return 0;
+    const alloc_rc = ensureMuseGlobalSlotAllocated(eng, slot, start_pos + n_tokens);
+    if (alloc_rc != 0) return alloc_rc;
     const needed_cap = start_pos + n_tokens;
     if (needed_cap > eng.kv_capacity_slot[su]) {
         if (needed_cap > eng.max_kv_capacity) return -2;
@@ -1013,6 +1069,8 @@ fn encodeMuseGlobalPagedAttn(
     ec: *shim.EncoderCache,
     eng: *MuseEngineImpl,
     lb: *MuseLayerBuf,
+    slot: usize,
+    row_off: i32,
     n_sub: i32,
     start_pos: i32,
     rope_row_off: i32,
@@ -1024,11 +1082,13 @@ fn encodeMuseGlobalPagedAttn(
     const pkv = eng.paged_kv orelse return -1;
     const gi: usize = @intCast(lb.global_idx);
     const ly = &pkv.layers[gi];
+    const sly = pkv.sessionLayer(slot, gi);
     const scr = &eng.paged_scratch;
     const nh: u32 = @intCast(eng.num_heads);
     const nkv: u32 = @intCast(eng.num_kv_heads);
     const hd: u32 = @intCast(eng.head_dim);
     const rows: u32 = @intCast(n_sub);
+    const ro: usize = @intCast(row_off);
     const kv_len: u32 = @intCast(start_pos);
     const n_sealed: u32 = kv_len >> 4;
     const tail_len: u32 = kv_len & 15;
@@ -1039,6 +1099,11 @@ fn encodeMuseGlobalPagedAttn(
     const is_prefill_stage = (!is_spec_verify and (rows > 16 or is_ane));
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const row_kv_bytes: usize = @as(usize, nkv) * @as(usize, hd) * @sizeOf(u16);
+    const q_f32_off: usize = ro * @as(usize, nh) * @as(usize, hd) * @sizeOf(f32);
+    const q_bf16_off: usize = ro * @as(usize, nh) * @as(usize, hd) * @sizeOf(u16);
+    const kv_f32_off: usize = ro * @as(usize, nkv) * @as(usize, hd) * @sizeOf(f32);
+    const gate_off: usize = if (use_bf16_gate) q_bf16_off else q_f32_off;
+    const par_off: usize = ro * @sizeOf(i32);
     const use_rope: i32 = if (lb.rope_table_idx >= 0) 1 else 0;
     const rope_tbl: usize = if (lb.rope_table_idx >= 0) @intCast(lb.rope_table_idx) else 0;
     const rope_off = (rope_tbl * eng.rope_table_stride_rows + @as(usize, @intCast(rope_row_off))) * @as(usize, hd) * @sizeOf(f32);
@@ -1050,12 +1115,13 @@ fn encodeMuseGlobalPagedAttn(
 
     var enc = enc_p.*.?;
     var ce = vc.CmdEncoder.init(enc, ec);
-    ce.runTgB(eng.pso_qk_rope_only, .{ eng.b_q, eng.b_k, eng.num_heads, eng.num_kv_heads, eng.head_dim, start_pos, use_rope, eng.rms_norm_eps, eng.qk_scale_factor, eng.b_q_bf16, rope_meta, vc.bo(eng.b_rope_cs, rope_off) }, .{ nh + nkv, rows, 1 }, .{ 32, 1, 1 });
-    ce.runTg(eng.paged_psos.p_wht_rows, .{ eng.b_q_bf16, eng.b_paged_q_rot, nh, rows, @as(u32, 1) }, .{ nh, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
+    ce.runTgB(eng.pso_qk_rope_only, .{ vc.bo(eng.b_q, q_f32_off), vc.bo(eng.b_k, kv_f32_off), eng.num_heads, eng.num_kv_heads, eng.head_dim, start_pos, use_rope, eng.rms_norm_eps, eng.qk_scale_factor, vc.bo(eng.b_q_bf16, q_bf16_off), rope_meta, vc.bo(eng.b_rope_cs, rope_off) }, .{ nh + nkv, rows, 1 }, .{ 32, 1, 1 });
+    ce.runTg(eng.paged_psos.p_wht_rows, .{ vc.bo(eng.b_q_bf16, q_bf16_off), vc.bo(eng.b_paged_q_rot, q_bf16_off), nh, rows, @as(u32, 1) }, .{ nh, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
 
     const can_fused_gate = use_bf16_gate and (use_f16_prefill != 0 or pkv.mode != .tiered_nvme or ly.cold_block_count == 0);
     const gated_desc: ?paged_kv_mod.PagedKvStore.GatedOutDesc = if (can_fused_gate) .{
         .gate_buf = eng.b_gate,
+        .gate_base_off = gate_off,
         .gate_row_stride = nh * hd,
         .gate_head_stride = hd,
         .gate_head_offset = 0,
@@ -1067,74 +1133,80 @@ fn encodeMuseGlobalPagedAttn(
         const n_new_blks: u32 = total_stage >> 4;
         const new_tail: u32 = total_stage & 15;
         const stage = scr.stageBufs();
-        pkv.encodeCopyTailToStage(enc, ec, &eng.paged_psos, stage, gi, tail_len);
-        ce.runTg(eng.pso_f32_to_bf16_kv, .{ eng.b_k, eng.b_v, scr.b_k_stage, scr.b_v_stage, [4]u32{ nkv, hd, tail_len, rows } }, .{ nkv, rows, 1 }, .{ @min(hd, 256), 1, 1 });
-        ce.runTg(eng.paged_psos.p_wht_rows, .{ eng.b_k, vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
-        ce.runTgB(eng.paged_psos.p_wht_rows, .{ eng.b_v, vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
+        pkv.encodeSessionCopyTailToStage(slot, enc, ec, &eng.paged_psos, stage, gi, tail_len);
+        ce.runTg(eng.pso_f32_to_bf16_kv, .{ vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), scr.b_k_stage, scr.b_v_stage, [4]u32{ nkv, hd, tail_len, rows } }, .{ nkv, rows, 1 }, .{ @min(hd, 256), 1, 1 });
+        ce.runTg(eng.paged_psos.p_wht_rows, .{ vc.bo(eng.b_k, kv_f32_off), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
+        ce.runTgB(eng.paged_psos.p_wht_rows, .{ vc.bo(eng.b_v, kv_f32_off), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
 
-        if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, eng.b_attn_bf16, 0, gated_desc, rows, nh, n_sealed, tail_len, total_stage, .prefill, scale, 1)) return -1;
+        if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, q_bf16_off, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, eng.b_attn_bf16, q_bf16_off, gated_desc, rows, nh, n_sealed, tail_len, total_stage, .prefill, scale, 1)) return -1;
         enc = enc_p.*.?;
         ce = vc.CmdEncoder.init(enc, ec);
         if (gated_desc == null) {
             const total_elems = rows * nh * hd;
-            ce.runThreadsB(eng.pso_apply_gate_f32_to_attn, .{ eng.b_attn_bf16, eng.b_gate, eng.b_attn_f32, total_elems, use_f16_prefill }, .{ total_elems, 1, 1 }, .{ @min(total_elems, 256), 1, 1 });
+            ce.runThreadsB(eng.pso_apply_gate_f32_to_attn, .{ vc.bo(eng.b_attn_bf16, q_bf16_off), vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), total_elems, use_f16_prefill }, .{ total_elems, 1, 1 }, .{ @min(total_elems, 256), 1, 1 });
         }
-        pkv.encodeSealAndSaveTailFromStage(enc, ec, &eng.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+        pkv.encodeSessionSealAndSaveTailFromStage(slot, enc, ec, &eng.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
         return 0;
     }
 
     const rot_byte_off: usize = @as(usize, rot_row0) * row_kv_bytes;
-    ce.runTg(eng.pso_f32_to_bf16_kv, .{ eng.b_k, eng.b_v, ly.b_tail_k, ly.b_tail_v, [4]u32{ nkv, hd, tail_len, rows } }, .{ nkv, rows, 1 }, .{ @min(hd, 256), 1, 1 });
-    ce.runTg(eng.paged_psos.p_wht_rows, .{ eng.b_k, vc.bo(ly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
-    ce.runTgB(eng.paged_psos.p_wht_rows, .{ eng.b_v, vc.bo(ly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
+    ce.runTg(eng.pso_f32_to_bf16_kv, .{ vc.bo(eng.b_k, kv_f32_off), vc.bo(eng.b_v, kv_f32_off), sly.b_tail_k, sly.b_tail_v, [4]u32{ nkv, hd, tail_len, rows } }, .{ nkv, rows, 1 }, .{ @min(hd, 256), 1, 1 });
+    ce.runTg(eng.paged_psos.p_wht_rows, .{ vc.bo(eng.b_k, kv_f32_off), vc.bo(sly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
+    ce.runTgB(eng.paged_psos.p_wht_rows, .{ vc.bo(eng.b_v, kv_f32_off), vc.bo(sly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 0) }, .{ nkv, rows, 1 }, .{ eng.paged_psos.tgWidth(), 1, 1 });
 
-    if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, 0, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, eng.b_verify_parents, eng.b_attn_bf16, 0, gated_desc, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, scale, 1)) return -1;
+    if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &eng.paged_psos, scr, gi, eng.b_paged_q_rot, q_bf16_off, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, vc.bo(eng.b_verify_parents, par_off), eng.b_attn_bf16, q_bf16_off, gated_desc, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, scale, 1)) return -1;
     enc = enc_p.*.?;
     ce = vc.CmdEncoder.init(enc, ec);
     if (gated_desc == null) {
         const total_elems = rows * nh * hd;
-        ce.runThreadsB(eng.pso_apply_gate_f32_to_attn, .{ eng.b_attn_bf16, eng.b_gate, eng.b_attn_f32, total_elems, use_f16_prefill }, .{ total_elems, 1, 1 }, .{ @min(total_elems, 256), 1, 1 });
+        ce.runThreadsB(eng.pso_apply_gate_f32_to_attn, .{ vc.bo(eng.b_attn_bf16, q_bf16_off), vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), total_elems, use_f16_prefill }, .{ total_elems, 1, 1 }, .{ @min(total_elems, 256), 1, 1 });
     }
     if (!is_spec_verify) {
         const total_tail: u32 = tail_len + rows;
-        pkv.encodeSealAndShiftTailInPlace(enc, ec, &eng.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+        pkv.encodeSessionSealAndShiftTailInPlace(slot, enc, ec, &eng.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
     }
     return 0;
 }
 
-fn commitMusePagedTree(eng: *MuseEngineImpl, start_pos: i32, accepted_path: []const i32) i32 {
-    const pkv = eng.paged_kv orelse return 0;
-    if (!eng.paged_kv_engaged or accepted_path.len == 0) return 0;
-    drainPendingCommit(eng);
-    const queue = eng.queue orelse return -1;
-    const kv_len: u32 = @intCast(start_pos);
-    const old_sealed: u32 = kv_len >> 4;
-    const tail_len: u32 = kv_len & 15;
-    const acc_len: u32 = @intCast(accepted_path.len);
-    const total_tail: u32 = tail_len + acc_len;
-    const n_new_blks: u32 = total_tail >> 4;
+const PagedCommitItem = struct {
+    slot: usize,
+    start_pos: i32,
+    acc_len: u32,
+    path_byte_off: usize,
+    need_compact: bool,
+};
 
-    var need_compact = false;
-    for (accepted_path, 0..) |p, idx| {
-        if (p != @as(i32, @intCast(idx))) {
-            need_compact = true;
-            break;
-        }
+fn commitMusePagedTreeItems(eng: *MuseEngineImpl, items: []const PagedCommitItem) i32 {
+    const pkv = eng.paged_kv orelse return 0;
+    if (items.len == 0) return 0;
+
+    var any_gpu_work = false;
+    var any_new_blks = false;
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const tail_len: u32 = kv_len & 15;
+        const n_new_blks: u32 = (tail_len + it.acc_len) >> 4;
+        if (it.need_compact or n_new_blks > 0) any_gpu_work = true;
+        if (n_new_blks > 0) any_new_blks = true;
     }
-    if (!need_compact and n_new_blks == 0) {
-        pkv.committed_tokens = kv_len + acc_len;
+    if (!any_gpu_work) {
+        for (items) |it| {
+            pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
+        }
         return 0;
     }
 
-    if (n_new_blks > 0) {
-        pkv.prepareBlocksForSeal(old_sealed, n_new_blks) catch return -1;
-    }
-    if (need_compact) {
-        const acc_dst = vc.bufPtr(i32, eng.b_acc_path);
-        if (@intFromPtr(acc_dst) != @intFromPtr(accepted_path.ptr)) {
-            @memcpy(acc_dst[0..accepted_path.len], accepted_path);
+    drainPendingCommit(eng);
+    const queue = eng.queue orelse return -1;
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const old_sealed: u32 = kv_len >> 4;
+        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
+        if (n_new_blks > 0) {
+            pkv.prepareSessionBlocksForSeal(it.slot, old_sealed, n_new_blks) catch return -1;
         }
     }
+
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse {
         mtl.dmlx_mtl_release(cb);
@@ -1143,22 +1215,64 @@ fn commitMusePagedTree(eng: *MuseEngineImpl, start_pos: i32, accepted_path: []co
     var ec = shim.EncoderCache{};
     const stage = eng.paged_scratch.stageBufs();
 
-    for (0..pkv.layers.len) |gi| {
-        pkv.encodeCommitTreeTail(enc, &ec, &eng.paged_psos, stage, gi, eng.b_acc_path, tail_len, acc_len, old_sealed, 0, need_compact, false);
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const old_sealed: u32 = kv_len >> 4;
+        const tail_len: u32 = kv_len & 15;
+        const n_new_blks: u32 = (tail_len + it.acc_len) >> 4;
+        if (!it.need_compact and n_new_blks == 0) continue;
+        for (0..pkv.layers.len) |gi| {
+            pkv.encodeSessionCommitTreeTail(it.slot, enc, &ec, &eng.paged_psos, stage, gi, vc.bo(eng.b_acc_path, it.path_byte_off), tail_len, it.acc_len, old_sealed, 0, it.need_compact, false);
+        }
     }
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
-    if (n_new_blks > 0) {
+    if (any_new_blks) {
         const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "muse_paged_commit");
         mtl.dmlx_mtl_release(cb);
         if (rc != 0) return -1;
-        pkv.notifyBlocksSealed(old_sealed, n_new_blks) catch return -1;
+        for (items) |it| {
+            const kv_len: u32 = @intCast(it.start_pos);
+            const old_sealed: u32 = kv_len >> 4;
+            const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
+            if (n_new_blks > 0) {
+                pkv.notifySessionBlocksSealed(it.slot, old_sealed, n_new_blks) catch return -1;
+            }
+        }
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         eng.pending_commit_cb = cb;
     }
-    pkv.committed_tokens = kv_len + acc_len;
+    for (items) |it| {
+        pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
+    }
     return 0;
+}
+
+fn commitMusePagedTree(eng: *MuseEngineImpl, slot: usize, start_pos: i32, accepted_path: []const i32) i32 {
+    if (!eng.isSlotPaged(slot) or accepted_path.len == 0) return 0;
+    var need_compact = false;
+    for (accepted_path, 0..) |p, idx| {
+        if (p != @as(i32, @intCast(idx))) {
+            need_compact = true;
+            break;
+        }
+    }
+    if (need_compact) {
+        drainPendingCommit(eng);
+        const acc_dst = vc.bufPtr(i32, eng.b_acc_path);
+        if (@intFromPtr(acc_dst) != @intFromPtr(accepted_path.ptr)) {
+            @memcpy(acc_dst[0..accepted_path.len], accepted_path);
+        }
+    }
+    const one = [1]PagedCommitItem{.{
+        .slot = slot,
+        .start_pos = start_pos,
+        .acc_len = @intCast(accepted_path.len),
+        .path_byte_off = 0,
+        .need_compact = need_compact,
+    }};
+    return commitMusePagedTreeItems(eng, &one);
 }
 
 fn encodeMuseKvAndAttnSlice(
@@ -1207,16 +1321,20 @@ fn encodeMuseCompactSlot(
     path_off: usize,
     meta_off: ?usize,
 ) void {
-    const Ctx = struct { layers: []const MuseLayerBuf, slot: usize, n_kv_heads: i32, head_dim: i32 };
+    const empty_kv = kv_mod.KvLayer{};
+    const Ctx = struct { layers: []const MuseLayerBuf, slot: usize, skip_global: bool, empty: *const kv_mod.KvLayer, n_kv_heads: i32, head_dim: i32 };
     const getLayer = struct {
         fn f(c: Ctx, li: usize) kv_mod.CompactLayerSpec {
-            return .{ .kv = &c.layers[li].kv_slot[c.slot], .n_kv_heads = c.n_kv_heads, .head_dim = c.head_dim };
+            const lb = &c.layers[li];
+            const kv = if (c.skip_global and lb.is_sliding == 0) c.empty else &lb.kv_slot[c.slot];
+            return .{ .kv = kv, .n_kv_heads = c.n_kv_heads, .head_dim = c.head_dim };
         }
     }.f;
+    const su: usize = @intCast(slot);
     eng.kv_psos.encodeCompactDenseBatch(
         enc,
         eng.layers.len,
-        Ctx{ .layers = eng.layers, .slot = @intCast(slot), .n_kv_heads = eng.num_kv_heads, .head_dim = eng.head_dim },
+        Ctx{ .layers = eng.layers, .slot = su, .skip_global = eng.isSlotPaged(su), .empty = &empty_kv, .n_kv_heads = eng.num_kv_heads, .head_dim = eng.head_dim },
         getLayer,
         start_pos,
         acc_len,
@@ -1285,6 +1403,8 @@ fn runForwardImpl(
     }
     const is_batch = (batch_items != null);
     var use_paged_kv = false;
+    var item_paged: [MUSE_MAX_SLOTS]bool = @splat(false);
+    var prefetch_slot: usize = @intCast(eng.active_slot);
     var paged_seal_start: u32 = 0;
     var paged_seal_count: u32 = 0;
     // Linear-chain speculative verify sets `tree_a.enabled = 0` for causal sliding SDPA,
@@ -1293,37 +1413,42 @@ fn runForwardImpl(
     if (batch_items) |items| {
         if (items.len == 0 or items.len > MUSE_MAX_SLOTS or n_tokens > MUSE_MAX_LOGITS_TOKENS) return -1;
         var seen_mask: u16 = 0;
+        var max_paged_n: u32 = 0;
         for (items, 0..) |*it, bi| {
             if (it.slot < 0 or it.slot >= @as(i32, MUSE_MAX_SLOTS) or it.n <= 0 or it.pos < 0) return -1;
-            if (bi > 0 and it.slot == 0) return -1;
             const bit: u16 = @as(u16, 1) << @intCast(it.slot);
             if ((seen_mask & bit) != 0) return -1;
             seen_mask |= bit;
-        }
-        if (items[0].slot == 0) {
-            use_paged_kv = maybeEngageMusePagedKv(eng, 0, items[0].pos, items[0].n);
-            if (use_paged_kv) {
+            item_paged[bi] = maybeEngageMusePagedKv(eng, it.slot, it.pos, it.n);
+            if (item_paged[bi]) {
+                if (!use_paged_kv) prefetch_slot = @intCast(it.slot);
+                use_paged_kv = true;
                 const pkv = eng.paged_kv.?;
-                const dev = eng.dev orelse return -1;
-                if (items[0].pos == 0) {
+                if (it.pos == 0) {
                     drainPendingCommit(eng);
-                    pkv.reset();
+                    pkv.resetSession(@intCast(it.slot));
                 }
-                if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(items[0].n)) + 16)) return -2;
+                max_paged_n = @max(max_paged_n, @as(u32, @intCast(it.n)));
             }
+        }
+        if (use_paged_kv) {
+            const dev = eng.dev orelse return -1;
+            if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), max_paged_n + 16)) return -2;
         }
         for (items) |*it| {
             const rc = ensureKvCapSlot(eng, it.slot, it.pos, it.n);
             if (rc != 0) return rc;
         }
     } else {
+        const su: usize = @intCast(eng.active_slot);
+        prefetch_slot = su;
         use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, start_pos, n_tokens);
         if (use_paged_kv) {
             const pkv = eng.paged_kv.?;
             const dev = eng.dev orelse return -1;
             if (start_pos == 0) {
                 drainPendingCommit(eng);
-                pkv.reset();
+                pkv.resetSession(su);
             }
             if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(n_tokens)) + 16)) return -2;
             if (!is_spec_a) {
@@ -1331,7 +1456,7 @@ fn runForwardImpl(
                 paged_seal_start = kv_u >> 4;
                 paged_seal_count = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_seal_start;
                 if (paged_seal_count > 0) {
-                    pkv.prepareBlocksForSeal(paged_seal_start, paged_seal_count) catch return -2;
+                    pkv.prepareSessionBlocksForSeal(su, paged_seal_start, paged_seal_count) catch return -2;
                 }
             }
         }
@@ -1465,7 +1590,7 @@ fn runForwardImpl(
         const use_paged_layer = use_paged_kv and lb.is_sliding == 0;
         // Overlap next global layer's Mode B cold pread while running the 3 preceding sliding layers.
         if (use_paged_kv and lb.is_sliding != 0 and next_global_idx < eng.num_global and prefetch_global_idx != next_global_idx) {
-            if (eng.paged_kv.?.tryPrefetchLayerActiveBlocks(next_global_idx, "muse_verify")) {
+            if (eng.paged_kv.?.tryPrefetchSessionLayerActiveBlocks(prefetch_slot, next_global_idx, "muse_verify")) {
                 prefetch_global_idx = next_global_idx;
             }
         }
@@ -1517,7 +1642,7 @@ fn runForwardImpl(
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_qkvg)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
         if (batch_items) |items| {
-            const dense_start: usize = if (use_paged_layer) blk_pg: {
+            if (use_paged_layer) {
                 const gi: usize = @intCast(lb.global_idx);
                 if (prefetch_global_idx == gi) {
                     eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
@@ -1525,16 +1650,26 @@ fn runForwardImpl(
                     };
                     prefetch_global_idx = null;
                 }
-                if (encodeMuseGlobalPagedAttn(&enc, &cb, queue, &ec, eng, lb, items[0].n, items[0].pos, 0, false, use_f16_prefill, false, &items[0].tree) != 0) return -1;
-                next_global_idx = gi + 1;
-                break :blk_pg 1;
-            } else 0;
-            if (dense_start < items.len) {
-                for (items[dense_start..]) |*it| {
-                    encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, it.slot, it.row_off, it.row_off, it.n, it.pos, false, &it.tree);
+                var n_paged_done: usize = 0;
+                for (items, 0..) |*it, bi| {
+                    if (!item_paged[bi]) continue;
+                    // Separate concurrent-encoder dispatches sharing `paged_scratch` across paged slots.
+                    if (n_paged_done > 0) mtl.dmlx_mtl_enc_barrier(enc.?);
+                    if (encodeMuseGlobalPagedAttn(&enc, &cb, queue, &ec, eng, lb, @intCast(it.slot), it.row_off, it.n, it.pos, it.row_off, false, use_f16_prefill, false, &it.tree) != 0) return -1;
+                    n_paged_done += 1;
                 }
+                next_global_idx = gi + 1;
+            }
+            var any_dense = false;
+            for (items, 0..) |*it, bi| {
+                if (use_paged_layer and item_paged[bi]) continue;
+                encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, it.slot, it.row_off, it.row_off, it.n, it.pos, false, &it.tree);
+                any_dense = true;
+            }
+            if (any_dense) {
                 mtl.dmlx_mtl_enc_barrier(enc.?);
-                for (items[dense_start..]) |*it| {
+                for (items, 0..) |*it, bi| {
+                    if (use_paged_layer and item_paged[bi]) continue;
                     if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, it.slot, it.row_off, it.n, it.pos, false, use_f16_prefill, &it.tree) != 0) return -1;
                 }
             }
@@ -1546,7 +1681,7 @@ fn runForwardImpl(
                 };
                 prefetch_global_idx = null;
             }
-            if (encodeMuseGlobalPagedAttn(&enc, &cb, queue, &ec, eng, lb, n_tokens, start_pos, 0, use_prefill_attn_mma, use_f16_prefill, false, tree_a) != 0) return -1;
+            if (encodeMuseGlobalPagedAttn(&enc, &cb, queue, &ec, eng, lb, @intCast(eng.active_slot), 0, n_tokens, start_pos, 0, use_prefill_attn_mma, use_f16_prefill, false, tree_a) != 0) return -1;
             next_global_idx = gi + 1;
         } else {
             if (encodeMuseKvAndAttnSlice(enc.?, &ec, eng, lb, eng.active_slot, 0, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_a) != 0) return -1;
@@ -1754,10 +1889,11 @@ fn runForwardImpl(
     }
     if (use_paged_kv and !is_spec_a) {
         const pkv = eng.paged_kv.?;
+        const su: usize = @intCast(eng.active_slot);
         if (paged_seal_count > 0) {
-            pkv.notifyBlocksSealed(paged_seal_start, paged_seal_count) catch return -1;
+            pkv.notifySessionBlocksSealed(su, paged_seal_start, paged_seal_count) catch return -1;
         }
-        pkv.committed_tokens = @intCast(start_pos + n_tokens);
+        pkv.setSessionCommittedTokens(su, @intCast(start_pos + n_tokens));
     }
     if (do_prof) {
         p_lm += mtl.dmlx_mtl_cmdbuf_gpu_duration_ms(cb.?);
@@ -1776,6 +1912,8 @@ fn runForwardImpl(
         if (fuse_gpu_commit) {
             const meta = vc.bufConstPtr(u32, eng.b_acc_meta);
             const paths = vc.bufConstPtr(i32, eng.b_acc_path);
+            var paged_commits: [MUSE_MAX_SLOTS]PagedCommitItem = undefined;
+            var n_paged_commits: usize = 0;
             for (items, 0..) |*it, bi| {
                 const raw_al = meta[bi * 2];
                 const al: i32 = if (raw_al >= 1 and raw_al <= @as(u32, @intCast(it.n))) @intCast(raw_al) else 1;
@@ -1783,9 +1921,26 @@ fn runForwardImpl(
                 const p_off: usize = bi * 16;
                 if (it.out_acc_len) |p| p.* = al;
                 if (it.out_acc_path) |dst| @memcpy(dst[0..alu], paths[p_off .. p_off + alu]);
-                if (bi == 0 and use_paged_kv) {
-                    if (commitMusePagedTree(eng, it.pos, paths[0..alu]) != 0) return -1;
+                if (item_paged[bi]) {
+                    var need_compact = false;
+                    for (paths[p_off .. p_off + alu], 0..) |pv, idx| {
+                        if (pv != @as(i32, @intCast(idx))) {
+                            need_compact = true;
+                            break;
+                        }
+                    }
+                    paged_commits[n_paged_commits] = .{
+                        .slot = @intCast(it.slot),
+                        .start_pos = it.pos,
+                        .acc_len = @intCast(alu),
+                        .path_byte_off = p_off * @sizeOf(i32),
+                        .need_compact = need_compact,
+                    };
+                    n_paged_commits += 1;
                 }
+            }
+            if (n_paged_commits > 0) {
+                if (commitMusePagedTreeItems(eng, paged_commits[0..n_paged_commits]) != 0) return -1;
             }
         }
     } else if (commit_spec) |cs| {
@@ -1797,7 +1952,7 @@ fn runForwardImpl(
             if (cs.out_acc_len_a) |p| p.* = al_a;
             if (cs.out_acc_path_a) |dst| @memcpy(dst[0..@intCast(al_a)], paths[0..@intCast(al_a)]);
             if (use_paged_kv and is_spec_a) {
-                if (commitMusePagedTree(eng, start_pos, paths[0..@intCast(al_a)]) != 0) return -1;
+                if (commitMusePagedTree(eng, @intCast(eng.active_slot), start_pos, paths[0..@intCast(al_a)]) != 0) return -1;
             }
         }
     }
@@ -1860,7 +2015,7 @@ fn encodeMuseAneAttnSublayer(
         eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
             std.log.warn("[muse_verify] ANE finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
         };
-        if (encodeMuseGlobalPagedAttn(enc_p, cb_p, queue, ec, eng, lb, n_tokens, start_pos, rope_row_off, use_prefill_attn_mma, use_f16_prefill, true, null) != 0) {
+        if (encodeMuseGlobalPagedAttn(enc_p, cb_p, queue, ec, eng, lb, @intCast(eng.active_slot), 0, n_tokens, start_pos, rope_row_off, use_prefill_attn_mma, use_f16_prefill, true, null) != 0) {
             return -1;
         }
         enc = enc_p.*.?;
@@ -2104,27 +2259,31 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         lb.mlp_up_proj = wrapLinear(dev_nn, ld.mlp_up_proj, &res_list);
         lb.mlp_down_proj = wrapLinear(dev_nn, ld.mlp_down_proj, &res_list);
 
-        const min_sliding_cap = desc.sliding_window + @max(MUSE_MAX_PREFILL_TOKENS, MUSE_MAX_ANE_HALF_TOKENS);
-        const kv_cap = if (ld.is_sliding != 0) min_sliding_cap else desc.kv_capacity;
-        const kv_fmt: kv_mod.KvFormat = if (ld.is_sliding != 0 or eng.paged_kv_enabled)
-            .bf16
-        else
-            kv_mod.KvFormat.fromBits(eng.full_attn_kv_bits, desc.head_dim);
-        lb.kv_slot[0] = kv_mod.KvLayer.alloc(
-            dev_nn,
-            kv_fmt,
-            desc.num_kv_heads,
-            kv_cap,
-            desc.head_dim,
-            ld.is_sliding,
-            &res_list.items,
-            std.heap.c_allocator,
-        ) catch {
-            eng.deinit();
-            std.heap.c_allocator.destroy(eng);
-            return null;
-        };
-        lb.kv_slot[0].sliding_window = if (ld.is_sliding != 0) desc.sliding_window else 0;
+        if (eng.useMultiSlotPaged() and ld.is_sliding == 0) {
+            lb.kv_slot[0] = .{};
+        } else {
+            const min_sliding_cap = desc.sliding_window + @max(MUSE_MAX_PREFILL_TOKENS, MUSE_MAX_ANE_HALF_TOKENS);
+            const kv_cap = if (ld.is_sliding != 0) min_sliding_cap else desc.kv_capacity;
+            const kv_fmt: kv_mod.KvFormat = if (ld.is_sliding != 0 or eng.paged_kv_enabled)
+                .bf16
+            else
+                kv_mod.KvFormat.fromBits(eng.full_attn_kv_bits, desc.head_dim);
+            lb.kv_slot[0] = kv_mod.KvLayer.alloc(
+                dev_nn,
+                kv_fmt,
+                desc.num_kv_heads,
+                kv_cap,
+                desc.head_dim,
+                ld.is_sliding,
+                &res_list.items,
+                std.heap.c_allocator,
+            ) catch {
+                eng.deinit();
+                std.heap.c_allocator.destroy(eng);
+                return null;
+            };
+            lb.kv_slot[0].sliding_window = if (ld.is_sliding != 0) desc.sliding_window else 0;
+        }
     }
 
     const T: usize = @intCast(MUSE_MAX_PREFILL_TOKENS);
@@ -2209,6 +2368,7 @@ pub export fn muse_glimmer_native_set_max_kv_capacity(eng_opt: ?*c_api.OpaqueHan
         if (pkv.geom.max_seq != mc_u) {
             pkv.deinit();
             eng.paged_kv = null;
+            eng.paged_kv_engaged_mask = 0;
             eng.paged_kv_engaged = false;
         }
     }
@@ -2227,9 +2387,12 @@ pub export fn muse_glimmer_native_select_slot(eng_opt: ?*c_api.OpaqueHandle, slo
 pub export fn muse_glimmer_native_reset_kv(eng_opt: ?*c_api.OpaqueHandle) callconv(.c) void {
     const eng = fromHandle(eng_opt) orelse return;
     drainPendingCommit(eng);
-    if (eng.active_slot == 0) {
-        if (eng.paged_kv) |pkv| pkv.reset();
-        eng.paged_kv_engaged = false;
+    if (eng.active_slot >= 0 and eng.active_slot < @as(i32, MUSE_MAX_SLOTS)) {
+        const su: usize = @intCast(eng.active_slot);
+        if (eng.isSlotPaged(su)) {
+            if (eng.paged_kv) |pkv| pkv.resetSession(su);
+            eng.setSlotPaged(su, false);
+        }
     }
 }
 
@@ -2240,9 +2403,12 @@ pub export fn muse_glimmer_native_rollback_kv(eng_opt: ?*c_api.OpaqueHandle, new
 
 pub export fn muse_glimmer_native_rollback_kv_slot(eng_opt: ?*c_api.OpaqueHandle, slot: i32, new_pos: i32) callconv(.c) void {
     const eng = fromHandle(eng_opt) orelse return;
-    if (slot == 0 and eng.paged_kv_engaged and new_pos >= 0) {
-        drainPendingCommit(eng);
-        if (eng.paged_kv) |pkv| pkv.rollbackTo(@intCast(new_pos));
+    if (slot >= 0 and slot < @as(i32, MUSE_MAX_SLOTS) and new_pos >= 0) {
+        const su: usize = @intCast(slot);
+        if (eng.isSlotPaged(su)) {
+            drainPendingCommit(eng);
+            if (eng.paged_kv) |pkv| pkv.rollbackSessionTo(su, @intCast(new_pos));
+        }
     }
 }
 
@@ -2439,7 +2605,8 @@ pub export fn muse_glimmer_native_commit_tree_slot(
     const accepted_path = accepted_path_opt orelse return -1;
     if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS) or acc_len <= 0 or acc_len > 16) return -1;
     const alu: usize = @intCast(acc_len);
-    const paged_active = (slot == 0 and eng.paged_kv_engaged);
+    const su: usize = @intCast(slot);
+    const paged_active = eng.isSlotPaged(su);
     var needs_compact = false;
     for (0..alu) |i| {
         if (accepted_path[i] != @as(i32, @intCast(i))) {
@@ -2448,7 +2615,7 @@ pub export fn muse_glimmer_native_commit_tree_slot(
         }
     }
     if (paged_active) {
-        if (commitMusePagedTree(eng, start_pos, accepted_path[0..alu]) != 0) return -1;
+        if (commitMusePagedTree(eng, su, start_pos, accepted_path[0..alu]) != 0) return -1;
     }
     if (!needs_compact) return 0;
 
@@ -2495,6 +2662,7 @@ pub export fn muse_glimmer_native_prefill_ane(
     const last_half_rows = if (nb > 0) nb else na;
 
     const dev = eng.dev orelse return -1;
+    const su: usize = @intCast(eng.active_slot);
     const use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, start_pos, n_tokens);
     var paged_old_sealed: u32 = 0;
     var paged_new_blks: u32 = 0;
@@ -2503,15 +2671,15 @@ pub export fn muse_glimmer_native_prefill_ane(
         const kv_u: u32 = @intCast(start_pos);
         if (kv_u == 0) {
             drainPendingCommit(eng);
-            pkv.reset();
+            pkv.resetSession(su);
         }
         paged_old_sealed = kv_u >> 4;
         paged_new_blks = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_old_sealed;
-        if ((pkv.hasColdBlocks() or pkv.willEvictOnSeal(paged_old_sealed, paged_new_blks)) and @as(usize, @intCast(n_tokens)) > pkv.maxSafePrefillTokens()) {
+        if ((pkv.hasColdBlocks() or pkv.willSessionEvictOnSeal(su, paged_old_sealed, paged_new_blks)) and @as(usize, @intCast(n_tokens)) > pkv.maxSafePrefillTokens()) {
             return -1;
         }
         if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(peak_half)) + 16)) return -2;
-        if (paged_new_blks > 0) pkv.prepareBlocksForSeal(paged_old_sealed, paged_new_blks) catch return -2;
+        if (paged_new_blks > 0) pkv.prepareSessionBlocksForSeal(su, paged_old_sealed, paged_new_blks) catch return -2;
     }
     defer if (use_paged_kv) {
         eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
@@ -2591,6 +2759,7 @@ pub export fn muse_glimmer_native_prefill_ane(
         norm_tg: u32,
         use_f16_prefill: i32,
         use_paged_kv: bool,
+        paged_slot: usize,
         ane_inter: u32,
         gpu_inter: u32,
         has_gpu_ffn: i32,
@@ -2616,7 +2785,7 @@ pub export fn muse_glimmer_native_prefill_ane(
             const next_lb = &c.eng.layers[li + 1];
             if (next_lb.is_sliding != 0) return;
             if (c.eng.paged_kv) |pkv| {
-                _ = pkv.tryPrefetchLayerActiveBlocks(@intCast(next_lb.global_idx), "muse_verify");
+                _ = pkv.tryPrefetchSessionLayerActiveBlocks(c.paged_slot, @intCast(next_lb.global_idx), "muse_verify");
             }
         }
         pub fn packAndTail(c: *MuseAneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, _: i32) c_int {
@@ -2677,6 +2846,7 @@ pub export fn muse_glimmer_native_prefill_ane(
         .norm_tg = norm_tg,
         .use_f16_prefill = use_f16_prefill,
         .use_paged_kv = use_paged_kv,
+        .paged_slot = su,
         .ane_inter = ane_inter,
         .gpu_inter = gpu_inter,
         .has_gpu_ffn = has_gpu_ffn,
@@ -2694,8 +2864,8 @@ pub export fn muse_glimmer_native_prefill_ane(
     }
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
-        if (paged_new_blks > 0) pkv.notifyBlocksSealed(paged_old_sealed, paged_new_blks) catch return -1;
-        pkv.committed_tokens = @intCast(start_pos + n_tokens);
+        if (paged_new_blks > 0) pkv.notifySessionBlocksSealed(su, paged_old_sealed, paged_new_blks) catch return -1;
+        pkv.setSessionCommittedTokens(su, @intCast(start_pos + n_tokens));
     }
     if (compute_logits != 0) {
         if (out_logits_f32) |dst| {
@@ -2754,9 +2924,9 @@ pub export fn muse_glimmer_native_snapshot_kv(
 ) callconv(.c) ?*c_api.OpaqueSnapshot {
     const eng = fromHandle(eng_opt) orelse return null;
     if (eng.layers.len == 0 or slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS) or valid_len <= 0) return null;
-    if (slot == 0 and eng.paged_kv_engaged) return null;
-    drainPendingCommit(eng);
     const su: usize = @intCast(slot);
+    if (eng.isSlotPaged(su)) return null;
+    drainPendingCommit(eng);
     if (eng.layers[0].kv_slot[su].k_data == null) return null;
 
     const getKvConst = struct {
@@ -2777,9 +2947,10 @@ pub export fn muse_glimmer_native_restore_kv(
     const raw = snap_opt orelse return -1;
     if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return -1;
     drainPendingCommit(eng);
-    if (slot == 0 and eng.paged_kv_engaged) {
-        if (eng.paged_kv) |pkv| pkv.reset();
-        eng.paged_kv_engaged = false;
+    const su: usize = @intCast(slot);
+    if (eng.isSlotPaged(su)) {
+        if (eng.paged_kv) |pkv| pkv.resetSession(su);
+        eng.setSlotPaged(su, false);
     }
     const snap: *const kv_mod.KvSnapshot = @ptrCast(@alignCast(raw));
 
@@ -2791,17 +2962,126 @@ pub export fn muse_glimmer_native_restore_kv(
             return &lb.kv_slot[s];
         }
     }.f;
-    return if (snap.restoreFromStride(MuseLayerBuf, eng.layers, getKvMut, @intCast(slot), eng.num_kv_heads, eng.head_dim)) 0 else -1;
+    return if (snap.restoreFromStride(MuseLayerBuf, eng.layers, getKvMut, su, eng.num_kv_heads, eng.head_dim)) 0 else -1;
 }
 
 pub fn muse_glimmer_native_paged_kv_active(eng_opt: ?*c_api.OpaqueHandle) bool {
     const eng = fromHandle(eng_opt) orelse return false;
-    return eng.paged_kv_engaged and eng.paged_kv != null;
+    return eng.isSlotPaged(0);
+}
+
+pub fn muse_glimmer_native_paged_kv_enabled(eng_opt: ?*c_api.OpaqueHandle) bool {
+    const eng = fromHandle(eng_opt) orelse return false;
+    return eng.paged_kv_enabled;
+}
+
+pub fn muse_glimmer_native_paged_kv_slot_active(eng_opt: ?*c_api.OpaqueHandle, slot: i32) bool {
+    const eng = fromHandle(eng_opt) orelse return false;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return false;
+    return eng.isSlotPaged(@intCast(slot));
+}
+
+pub fn muse_glimmer_native_paged_kv_ptr(eng_opt: ?*c_api.OpaqueHandle) ?*paged_kv_mod.PagedKvStore {
+    const eng = fromHandle(eng_opt) orelse return null;
+    return eng.paged_kv;
+}
+
+pub fn muse_glimmer_native_paged_kv_reset_slot(eng_opt: ?*c_api.OpaqueHandle, slot: i32) void {
+    const eng = fromHandle(eng_opt) orelse return;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return;
+    const su: usize = @intCast(slot);
+    drainPendingCommit(eng);
+    if (eng.paged_kv) |pkv| pkv.resetSession(su);
+    eng.setSlotPaged(su, false);
+}
+
+pub fn muse_glimmer_native_engage_paged_kv_slot(eng_opt: ?*c_api.OpaqueHandle, slot: i32) bool {
+    const eng = fromHandle(eng_opt) orelse return false;
+    if (!eng.paged_kv_enabled or slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return false;
+    if (ensureSlotAllocated(eng, slot) != 0) return false;
+    if (!ensureMusePagedStore(eng)) return false;
+    const pkv = eng.paged_kv.?;
+    const su: usize = @intCast(slot);
+    drainPendingCommit(eng);
+    _ = pkv.acquireSession(su) catch return false;
+    if (su == 0 and !eng.isSlotPaged(0)) freeMuseGlobalSlot0(eng);
+    eng.setSlotPaged(su, true);
+    return true;
 }
 
 pub fn muse_glimmer_native_paged_kv_safe_prefill_cap(eng_opt: ?*c_api.OpaqueHandle) usize {
     const eng = fromHandle(eng_opt) orelse return std.math.maxInt(usize);
-    return paged_kv_mod.storeSafePrefillCap(eng.paged_kv, eng.paged_kv_engaged);
+    return paged_kv_mod.storeSafePrefillCap(eng.paged_kv, eng.isSlotPaged(0));
+}
+
+pub fn muse_glimmer_native_paged_kv_safe_prefill_cap_slot(eng_opt: ?*c_api.OpaqueHandle, slot: i32) usize {
+    const eng = fromHandle(eng_opt) orelse return std.math.maxInt(usize);
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return std.math.maxInt(usize);
+    return paged_kv_mod.storeSafePrefillCap(eng.paged_kv, eng.isSlotPaged(@intCast(slot)));
+}
+
+pub fn muse_glimmer_native_sync(eng_opt: ?*c_api.OpaqueHandle) void {
+    const eng = fromHandle(eng_opt) orelse return;
+    drainQueue(eng);
+}
+
+pub fn muse_glimmer_native_capture_sliding_state(
+    eng_opt: ?*c_api.OpaqueHandle,
+    slot: i32,
+    valid_len: i32,
+    allocator: std.mem.Allocator,
+) ?[]u8 {
+    const eng = fromHandle(eng_opt) orelse return null;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS) or valid_len < 0) return null;
+    drainQueue(eng);
+    const su: usize = @intCast(slot);
+    var n_slide: usize = 0;
+    for (eng.layers) |*lb| {
+        if (lb.is_sliding != 0) n_slide += 1;
+    }
+    if (n_slide == 0) return allocator.alloc(u8, 0) catch null;
+    const ptrs = allocator.alloc(*const kv_mod.KvLayer, n_slide) catch return null;
+    defer allocator.free(ptrs);
+    var si: usize = 0;
+    for (eng.layers) |*lb| {
+        if (lb.is_sliding != 0) {
+            ptrs[si] = &lb.kv_slot[su];
+            si += 1;
+        }
+    }
+    const ssnap = kv_mod.KvSnapshot.capture(ptrs, eng.num_kv_heads, eng.head_dim, valid_len) orelse return null;
+    defer ssnap.deinit();
+    return ssnap.serialize(allocator) catch null;
+}
+
+pub fn muse_glimmer_native_restore_sliding_state(
+    eng_opt: ?*c_api.OpaqueHandle,
+    slot: i32,
+    data: []const u8,
+    allocator: std.mem.Allocator,
+) bool {
+    const eng = fromHandle(eng_opt) orelse return false;
+    if (slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return false;
+    if (ensureSlotAllocated(eng, slot) != 0) return false;
+    drainQueue(eng);
+    const su: usize = @intCast(slot);
+    var n_slide: usize = 0;
+    for (eng.layers) |*lb| {
+        if (lb.is_sliding != 0) n_slide += 1;
+    }
+    if (n_slide == 0) return data.len == 0;
+    const ssnap = kv_mod.KvSnapshot.deserialize(data) orelse return false;
+    defer ssnap.deinit();
+    const ptrs = allocator.alloc(*kv_mod.KvLayer, n_slide) catch return false;
+    defer allocator.free(ptrs);
+    var si: usize = 0;
+    for (eng.layers) |*lb| {
+        if (lb.is_sliding != 0) {
+            ptrs[si] = &lb.kv_slot[su];
+            si += 1;
+        }
+    }
+    return ssnap.restore(ptrs, eng.num_kv_heads, eng.head_dim);
 }
 
 pub fn muse_glimmer_native_reclaim_idle(eng_opt: ?*c_api.OpaqueHandle) usize {
@@ -2811,7 +3091,7 @@ pub fn muse_glimmer_native_reclaim_idle(eng_opt: ?*c_api.OpaqueHandle) usize {
     if (eng.layers.len > 0) {
         var any_removed = false;
         for (1..MUSE_MAX_SLOTS) |s| {
-            if (eng.layers[0].kv_slot[s].k_data == null) continue;
+            if (eng.kv_capacity_slot[s] == 0 and !eng.isSlotPaged(s)) continue;
             for (eng.layers) |*lb| {
                 freed += lb.kv_slot[s].allocatedBytes();
                 kv_mod.removeLayerResidency(eng.residency_set, &lb.kv_slot[s]);
@@ -2821,10 +3101,14 @@ pub fn muse_glimmer_native_reclaim_idle(eng_opt: ?*c_api.OpaqueHandle) usize {
         if (any_removed) {
             if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
             for (1..MUSE_MAX_SLOTS) |s| {
-                if (eng.layers[0].kv_slot[s].k_data == null) continue;
+                if (eng.kv_capacity_slot[s] == 0 and !eng.isSlotPaged(s)) continue;
                 for (eng.layers) |*lb| {
                     lb.kv_slot[s].deinit();
                     lb.kv_slot[s] = .{};
+                }
+                if (eng.isSlotPaged(s)) {
+                    if (eng.paged_kv) |pkv| pkv.resetSession(s);
+                    eng.setSlotPaged(s, false);
                 }
                 eng.kv_capacity_slot[s] = 0;
             }
@@ -2959,7 +3243,7 @@ pub fn muse_glimmer_native_restore_paged_l2(
     }
 
     freeMuseGlobalSlot0(eng);
-    eng.paged_kv_engaged = true;
+    eng.setSlotPaged(0, true);
     out_runner_extra.* = runner_raw;
     return true;
 }

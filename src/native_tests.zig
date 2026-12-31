@@ -50,6 +50,7 @@ test {
     _ = @import("models/common/prefix_slot_table.zig");
     _ = @import("models/common/state_slab.zig");
     _ = @import("models/common/state_cache.zig");
+    _ = @import("models/common/multi_slot_prefix.zig");
     _ = @import("metal_infer/verify_common.zig");
     _ = @import("models/common/native_weights.zig");
     _ = @import("models/common/native_adapter.zig");
