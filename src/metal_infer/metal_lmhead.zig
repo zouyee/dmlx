@@ -214,7 +214,7 @@ pub export fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) callconv(.
         raw_dev,
         "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_COMMON_NEED_SAMPLE_REDUCE 1",
         true,
-        shaders.dmlx_shader_metal_lmhead(),
+        shaders.metal_lmhead.ptr,
         true,
         0,
         0,

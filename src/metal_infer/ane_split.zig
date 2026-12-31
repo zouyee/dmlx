@@ -873,7 +873,7 @@ fn createWithResidentOverride(
     s.names_count = 3 * s.h_segs + s.down_segs + 4;
 
     s.dev = mtl.dmlx_mtl_create_default_device() orelse return failDestroy(s);
-    const lib = shim.compileLibrary(s.dev.?, shaders.dmlx_shader_ane_split(), false, true, 0, 0, "ane_split") orelse
+    const lib = shim.compileLibrary(s.dev.?, shaders.ane_split.ptr, false, true, 0, 0, "ane_split") orelse
         return failDestroy(s);
     defer mtl.dmlx_mtl_release(lib);
 

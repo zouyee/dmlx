@@ -100,7 +100,7 @@ fn createImpl(
     const raw_dev = borrowed_dev orelse return null;
     const raw_queue = borrowed_queue orelse return null;
 
-    const lib = shim.compileLibraryHelpersOnly(raw_dev, shaders.dmlx_shader_metal_gqa_decode(), true, 3, 2, "metal_gqa_decode") orelse return null;
+    const lib = shim.compileLibraryHelpersOnly(raw_dev, shaders.metal_gqa_decode.ptr, true, 3, 2, "metal_gqa_decode") orelse return null;
 
     const g = std.heap.c_allocator.create(DmlxGqaDecode) catch {
         shim.c_api.dmlx_mtl_release(lib);

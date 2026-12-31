@@ -236,7 +236,7 @@ fn createGemmImpl(
     const raw_dev = borrowed_dev orelse return null;
     const raw_queue = borrowed_queue orelse return null;
 
-    const lib = shim.compileLibraryHelpersOnly(raw_dev, shaders.dmlx_shader_metal_prefill_gemm(), true, 3, 2, "metal_prefill_gemm") orelse return null;
+    const lib = shim.compileLibraryHelpersOnly(raw_dev, shaders.metal_prefill_gemm.ptr, true, 3, 2, "metal_prefill_gemm") orelse return null;
     defer shim.c_api.dmlx_mtl_release(lib);
 
     const g = std.heap.c_allocator.create(DmlxPrefillGemmImpl) catch return null;
@@ -290,7 +290,7 @@ fn createGemmImpl(
     const detected_cores = shim.gpuCoreCount(raw_dev);
     g.gpu_cores = if (detected_cores > 0) detected_cores else 20;
     if (runtime_config.metalMppEnabled() and shim.supportsMetal4Dev(raw_dev)) {
-        if (shim.compileLibrary(raw_dev, shaders.dmlx_shader_metal_prefill_gemm_mpp(), false, true, 4, 0, "metal_prefill_gemm_mpp")) |mpp_lib| {
+        if (shim.compileLibrary(raw_dev, shaders.metal_prefill_gemm_mpp.ptr, false, true, 4, 0, "metal_prefill_gemm_mpp")) |mpp_lib| {
             defer shim.c_api.dmlx_mtl_release(mpp_lib);
             const mtag = "metal_prefill_gemm_mpp";
             const p_f32 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_bf16_mpp_f32", mtag);

@@ -83,7 +83,6 @@ void dmlx_mtl_make_psos_batch(
     uint32_t count,
     const char *tag
 );
-void *dmlx_mtl_make_pso_icb(void *dev, void *lib, const char *fn_name, const char *tag);
 void *dmlx_mtl_make_pso_bool_const(
     void *dev,
     void *lib,
@@ -116,11 +115,8 @@ void dmlx_mtl_blit_fill(void *blit, void *buf, size_t offset, size_t len, uint8_
 void dmlx_mtl_blit_copy(void *blit, void *src, size_t src_off, void *dst, size_t dst_off, size_t len);
 void dmlx_mtl_blit_end(void *blit);
 
-// Events & Shared Events (GPU <-> GPU and GPU <-> ANE/Host ordering).
-void *dmlx_mtl_event_create(void *dev);
+// Shared Events (GPU <-> GPU and GPU <-> ANE ordering).
 void *dmlx_mtl_shared_event_create(void *dev);
-void *dmlx_mtl_shared_event_listener_create(const char *label);
-int dmlx_mtl_shared_event_wait_host(void *event, void *listener, uint64_t value, uint64_t timeout_ms);
 void dmlx_mtl_cmdbuf_signal_event(void *cb, void *event, uint64_t value);
 void dmlx_mtl_cmdbuf_wait_event(void *cb, void *event, uint64_t value);
 
@@ -161,20 +157,6 @@ void dmlx_mtl_residency_request(void *rset);
 void dmlx_mtl_residency_end(void *rset);
 void dmlx_mtl_residency_detach(void *queue, void *rset);
 void dmlx_mtl_residency_destroy(void *queue, void *rset);
-
-// Static-shape Indirect Command Buffer (ICB) for steady-state compute replay.
-// Note: ICB commands bind all inputs and uniform structs via buffers (no setBytes).
-void *dmlx_mtl_icb_create(void *dev, uint32_t max_commands, uint32_t max_buf_binds);
-void dmlx_mtl_icb_reset(void *icb, uint32_t start, uint32_t count);
-int dmlx_mtl_icb_set_compute(void *icb, uint32_t cmd_index, const DmlxMtlDispatch *d);
-void dmlx_mtl_enc_execute_icb(
-    void *enc,
-    void *icb,
-    uint32_t start,
-    uint32_t count,
-    void *const *read_bufs, uint32_t read_count,
-    void *const *rw_bufs, uint32_t rw_count
-);
 
 #ifdef __cplusplus
 }

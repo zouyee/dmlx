@@ -411,7 +411,7 @@ pub const DmlxGraphEngine = struct {
         recipe.layers = owned_lr;
 
         const dev = rt.device() orelse return error.MetalDeviceUnavailable;
-        const lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_graph_ops(), true, 3, 2, "graph_ops") orelse
+        const lib = shim.compileLibraryHelpersOnly(dev, shaders.graph_ops.ptr, true, 3, 2, "graph_ops") orelse
             return error.ShaderCompileFailed;
         defer shim.c_api.dmlx_mtl_release(lib);
 

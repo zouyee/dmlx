@@ -77,8 +77,8 @@ pub fn compileLibrary(
 ) ?*anyopaque {
     const srcs = [_][*:0]const u8{
         "#define DMLX_KV_DENSE_ONLY 1",
-        shaders.dmlx_shader_metal_common(),
-        shaders.dmlx_shader_metal_kv_kernels(),
+        shaders.metal_common.ptr,
+        shaders.metal_kv_kernels.ptr,
         model_msl,
     };
     return shim.compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
@@ -100,8 +100,8 @@ pub fn compilePagedLibrary(
     };
     const srcs = [_][*:0]const u8{
         defines,
-        shaders.dmlx_shader_metal_common(),
-        shaders.dmlx_shader_metal_kv_kernels(),
+        shaders.metal_common.ptr,
+        shaders.metal_kv_kernels.ptr,
     };
     return shim.compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
 }

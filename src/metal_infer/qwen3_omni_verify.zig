@@ -398,7 +398,7 @@ fn asThinker(eng: ?*Qwen3OmniNativeEngine) ?*ThinkerImpl {
 }
 
 fn acquireOmniLibrary(dev: *anyopaque, tag: [*:0]const u8) ?*anyopaque {
-    return shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_qwen3_omni_verify(), true, 0, 0, tag);
+    return shim.compileLibraryHelpersOnly(dev, shaders.qwen3_omni_verify.ptr, true, 0, 0, tag);
 }
 
 pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) callconv(.c) ?*Qwen3OmniNativeEngine {
@@ -2370,7 +2370,8 @@ pub export fn qwen3_omni_codepred_native_frame_c0(
 
     vc.copyToBuf(eng.b_past, 0, @as([*]const u8, @ptrCast(past_hidden_bf16))[0 .. 1024 * 2]);
 
-    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    // All CodePred buffers are registered in eng.rset and synchronously awaited.
+    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     defer mtl.dmlx_mtl_release(enc);

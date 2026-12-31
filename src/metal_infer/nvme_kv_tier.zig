@@ -1109,12 +1109,6 @@ pub const L2PrefixStore = struct {
         }
     }
 
-    /// Prunes oldest `.meta`/`.kvbin` pairs when directory exceeds `max_entries` or
-    /// `SsdWriteGuard.l2MaxTotalBytes()`.
-    pub fn pruneOldest(self: *const L2PrefixStore, max_entries: usize) void {
-        self.pruneToBudgetForModel(null, max_entries, SsdWriteGuard.l2MaxTotalBytes());
-    }
-
     /// Prunes oldest entries belonging to `model_hash` past `max_entries`, then enforces
     /// the global `SsdWriteGuard.l2MaxTotalBytes()` cap across all models.
     pub fn pruneOldestForModel(self: *const L2PrefixStore, model_hash: u64, max_entries: usize) void {

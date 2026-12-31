@@ -950,7 +950,7 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
         return null;
     }
 
-    const lib = shim.compileLibraryHelpersOnly(dev.?, shaders.dmlx_shader_dflash2_native(), true, 3, 2, "dflash2_native") orelse {
+    const lib = shim.compileLibraryHelpersOnly(dev.?, shaders.dflash2_native.ptr, true, 3, 2, "dflash2_native") orelse {
         shared_lm.deinit();
         shim.release(&q);
         shim.release(&dev);

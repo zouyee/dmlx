@@ -77,7 +77,7 @@ pub const DmlxPrefillAttnImpl = struct {
         if (self.pso[qi][hi][oi][gi]) |p| return p;
         const dev = self.dev orelse return null;
         const lib = self.libs[hi] orelse blk: {
-            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], false, shaders.dmlx_shader_metal_prefill_attn(), true, 3, 1, "metal_prefill_attn") orelse return null;
+            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], false, shaders.metal_prefill_attn.ptr, true, 3, 1, "metal_prefill_attn") orelse return null;
             self.libs[hi] = compiled;
             break :blk compiled;
         };
@@ -94,7 +94,7 @@ pub const DmlxPrefillAttnImpl = struct {
         if (self.mpp_pso[qi][hi][oi][gi]) |p| return p;
         const dev = self.dev orelse return null;
         const lib = self.mpp_libs[hi] orelse blk: {
-            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], false, shaders.dmlx_shader_metal_prefill_attn_mpp(), true, 4, 0, "metal_prefill_attn_mpp") orelse return null;
+            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], false, shaders.metal_prefill_attn_mpp.ptr, true, 4, 0, "metal_prefill_attn_mpp") orelse return null;
             self.mpp_libs[hi] = compiled;
             break :blk compiled;
         };

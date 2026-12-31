@@ -1344,6 +1344,7 @@ fn encodeTransformerLayers(
                 use_f16,
                 use_f16,
             ) != 0) return -1;
+            ec.reset();
             mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
         } else {
             if (encodeLinear(e, prof.enc.*.?, ec, e.b_norm, 0, &lb.mlp_gate, e.b_mlp_gate, 0, n_tokens, I, H, 0, 0, use_f16, proj_f32) != 0) return -1;
@@ -1608,7 +1609,7 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     var queue: ?*anyopaque = null;
     var shared_queue = false;
     if (!vc.initDeviceQueue(desc.shared_dev, desc.shared_queue, &dev, &queue, &shared_queue)) return null;
-    const lib = kv_cache.compileLibrary(dev.?, shaders.dmlx_shader_gemma4_verify(), true, 3, 2, "gemma4_verify") orelse {
+    const lib = kv_cache.compileLibrary(dev.?, shaders.gemma4_verify.ptr, true, 3, 2, "gemma4_verify") orelse {
         vc.deinitDeviceQueue(&dev, &queue, shared_queue);
         return null;
     };
@@ -2042,47 +2043,6 @@ pub export fn gemma4_native_forward_ids_ex(
     );
 }
 
-pub export fn gemma4_native_verify_tree_reject(
-    e_raw: ?*Gemma4NativeEngine,
-    token_ids_opt: ?[*]const u32,
-    parents_opt: ?[*]const i32,
-    L: i32,
-    start_pos: i32,
-    out_tokens_opt: ?[*]i32,
-    sample_temp: f32,
-    sample_top_k: i32,
-    sample_top_p: f32,
-    sample_seed: u64,
-    reject_rows: ?*const anyopaque,
-) callconv(.c) c_int {
-    const e = asEngine(e_raw) orelse return -1;
-    const token_ids = token_ids_opt orelse return -1;
-    const parents = parents_opt orelse return -1;
-    const out_tokens = out_tokens_opt orelse return -1;
-    if (L <= 0 or L > 16) return -1;
-    return forwardCore(
-        e,
-        token_ids,
-        null,
-        null,
-        parents,
-        L,
-        start_pos,
-        0,
-        null,
-        out_tokens,
-        null,
-        sample_temp,
-        sample_top_k,
-        sample_top_p,
-        sample_seed,
-        reject_rows,
-        0,
-        null,
-        null,
-    );
-}
-
 pub export fn gemma4_native_verify_tree_chained(
     e_raw: ?*Gemma4NativeEngine,
     token_ids_opt: ?[*]const u32,
@@ -2124,33 +2084,6 @@ pub export fn gemma4_native_verify_tree_chained(
         gpu_commit_cap_out,
         out_acc_len,
         out_acc_path,
-    );
-}
-
-pub export fn gemma4_native_verify_tree(
-    e_raw: ?*Gemma4NativeEngine,
-    token_ids: ?[*]const u32,
-    parents: ?[*]const i32,
-    L: i32,
-    start_pos: i32,
-    out_tokens: ?[*]i32,
-    sample_temp: f32,
-    sample_top_k: i32,
-    sample_top_p: f32,
-    sample_seed: u64,
-) callconv(.c) c_int {
-    return gemma4_native_verify_tree_reject(
-        e_raw,
-        token_ids,
-        parents,
-        L,
-        start_pos,
-        out_tokens,
-        sample_temp,
-        sample_top_k,
-        sample_top_p,
-        sample_seed,
-        null,
     );
 }
 
@@ -2648,14 +2581,19 @@ pub export fn gemma4_native_snapshot_kv(
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or valid_len < 0) return null;
     waitPendingCommit(e);
     const kv_arr = e.kv_slots[@intCast(slot)] orelse return null;
-    const alloc = std.heap.c_allocator;
     const nl = e.layers.len;
-    const ptrs = alloc.alloc(*const kv_cache.KvLayer, nl) catch return null;
-    defer alloc.free(ptrs);
-    const heads = alloc.alloc(i32, nl) catch return null;
-    defer alloc.free(heads);
-    const hds = alloc.alloc(i32, nl) catch return null;
-    defer alloc.free(hds);
+    const STACK_MAX = 128;
+    var stack_ptrs: [STACK_MAX]*const kv_cache.KvLayer = undefined;
+    var stack_heads: [STACK_MAX]i32 = undefined;
+    var stack_hds: [STACK_MAX]i32 = undefined;
+    const alloc = std.heap.c_allocator;
+    const use_heap = nl > STACK_MAX;
+    const ptrs = if (use_heap) (alloc.alloc(*const kv_cache.KvLayer, nl) catch return null) else stack_ptrs[0..nl];
+    defer if (use_heap) alloc.free(ptrs);
+    const heads = if (use_heap) (alloc.alloc(i32, nl) catch return null) else stack_heads[0..nl];
+    defer if (use_heap) alloc.free(heads);
+    const hds = if (use_heap) (alloc.alloc(i32, nl) catch return null) else stack_hds[0..nl];
+    defer if (use_heap) alloc.free(hds);
     for (0..nl) |li| {
         ptrs[li] = &kv_arr[li];
         heads[li] = e.layers[li].num_kv_heads;
@@ -2678,14 +2616,19 @@ pub export fn gemma4_native_restore_kv(
     if (snap.valid_len > 0 and !ensureKvSlotCap(e, slot, snap.valid_len)) return -2;
 
     const kv_arr = e.kv_slots[su].?;
-    const alloc = std.heap.c_allocator;
     const nl = e.layers.len;
-    const ptrs = alloc.alloc(*kv_cache.KvLayer, nl) catch return -2;
-    defer alloc.free(ptrs);
-    const heads = alloc.alloc(i32, nl) catch return -2;
-    defer alloc.free(heads);
-    const hds = alloc.alloc(i32, nl) catch return -2;
-    defer alloc.free(hds);
+    const STACK_MAX = 128;
+    var stack_ptrs: [STACK_MAX]*kv_cache.KvLayer = undefined;
+    var stack_heads: [STACK_MAX]i32 = undefined;
+    var stack_hds: [STACK_MAX]i32 = undefined;
+    const alloc = std.heap.c_allocator;
+    const use_heap = nl > STACK_MAX;
+    const ptrs = if (use_heap) (alloc.alloc(*kv_cache.KvLayer, nl) catch return -2) else stack_ptrs[0..nl];
+    defer if (use_heap) alloc.free(ptrs);
+    const heads = if (use_heap) (alloc.alloc(i32, nl) catch return -2) else stack_heads[0..nl];
+    defer if (use_heap) alloc.free(heads);
+    const hds = if (use_heap) (alloc.alloc(i32, nl) catch return -2) else stack_hds[0..nl];
+    defer if (use_heap) alloc.free(hds);
     for (0..nl) |li| {
         ptrs[li] = &kv_arr[li];
         heads[li] = e.layers[li].num_kv_heads;
@@ -3076,7 +3019,7 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
     const tree_ids = [_]u32{ 5, 9, 13, 17 };
     const tree_pars = [_]i32{ -1, 0, 0, 1 };
     var tree_out: [4]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree(
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree_chained(
         eng,
         &tree_ids,
         &tree_pars,
@@ -3087,6 +3030,10 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         0,
         1.0,
         42,
+        null,
+        0,
+        null,
+        null,
     ));
     const acc_path = [_]i32{ 0, 1, 3 };
     try std.testing.expectEqual(@as(c_int, 0), gemma4_native_commit_tree_slot(eng, 0, @intCast(T), &acc_path, 3));
@@ -3096,7 +3043,7 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
     const chained_ids = [_]u32{ 5, 99, @intCast(tree_out[0]), @intCast(tree_out[2]) };
     const chained_pars = [_]i32{ -1, 0, 0, 2 };
     var ref_out: [4]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree(
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree_chained(
         eng,
         &chained_ids,
         &chained_pars,
@@ -3107,6 +3054,10 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         0,
         1.0,
         0,
+        null,
+        0,
+        null,
+        null,
     ));
     var ref_path: [4]i32 = undefined;
     var ref_al: usize = 1;
@@ -3189,7 +3140,7 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
     gemma4_native_reset_kv(eng_q8);
     try std.testing.expectEqual(@as(c_int, 0), gemma4_native_restore_kv(eng_q8, 0, snap_q8));
     var q8_tree_out: [4]i32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree(eng_q8, &chained_ids, &chained_pars, 4, @intCast(T), &q8_tree_out, 0.0, 0, 1.0, 0));
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree_chained(eng_q8, &chained_ids, &chained_pars, 4, @intCast(T), &q8_tree_out, 0.0, 0, 1.0, 0, null, 0, null, null));
     try std.testing.expectEqual(@as(c_int, 0), gemma4_native_commit_tree_slot(eng_q8, 0, @intCast(T), &ref_path, @intCast(ref_al)));
     const q8_next_logits = try allocator.alloc(f32, V);
     defer allocator.free(q8_next_logits);
@@ -3219,7 +3170,7 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         const b8_ids = [_]u32{ 5, 6, 7, 8, 9, 10, 11, 12 };
         const b8_pars = [_]i32{ -1, 0, 1, 2, 3, 4, 2, 6 };
         var b8_out: [8]i32 = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree(eng_q8, &b8_ids, &b8_pars, 8, @intCast(T), &b8_out, 0.0, 0, 1.0, 0));
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree_chained(eng_q8, &b8_ids, &b8_pars, 8, @intCast(T), &b8_out, 0.0, 0, 1.0, 0, null, 0, null, null));
         const b8_path = [_]i32{ 0, 1, 2, 6, 7 };
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_commit_tree_slot(eng_q8, 0, @intCast(T), &b8_path, 5));
         const b8_sep_logits = try allocator.alloc(f32, V);

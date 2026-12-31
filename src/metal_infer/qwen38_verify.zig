@@ -867,8 +867,8 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         return null;
     };
 
-    const lib = shim.compileLibrary(dev_nn, shaders.dmlx_shader_qwen38_verify(), true, true, 3, 2, "qwen38_native") orelse
-        shim.compileLibrary(dev_nn, shaders.dmlx_shader_qwen38_verify(), true, true, 3, 1, "qwen38_native") orelse {
+    const lib = shim.compileLibrary(dev_nn, shaders.qwen38_verify.ptr, true, true, 3, 2, "qwen38_native") orelse
+        shim.compileLibrary(dev_nn, shaders.qwen38_verify.ptr, true, true, 3, 1, "qwen38_native") orelse {
         mtl.dmlx_mtl_release(queue_nn);
         mtl.dmlx_mtl_release(dev_nn);
         return null;
@@ -2500,7 +2500,6 @@ pub export fn qwen38_native_prefill_chunk(
     if (inp.compute_logits != 0) {
         const last_off: usize = @as(usize, @intCast(S - 1)) * H * 2;
         encodeQmm(enc.?, null, eng, eng.pf_normed, last_off, &eng.lm_head, eng.pf_logits, 0, 1, true);
-        mtl.dmlx_mtl_enc_barrier(enc.?);
     }
 
     mtl.dmlx_mtl_enc_end(enc.?);

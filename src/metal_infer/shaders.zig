@@ -33,65 +33,9 @@ pub const graph_ops: [:0]const u8 = @embedFile("shaders/graph_ops.metal");
 pub const qwen4_ane: [:0]const u8 = @embedFile("shaders/qwen4_ane.metal");
 pub const ane_split: [:0]const u8 = @embedFile("shaders/ane_split.metal");
 
+// Exported to Objective-C (`metal_common.h`) for the common shader preamble.
 pub export fn dmlx_shader_metal_common() callconv(.c) [*:0]const u8 {
     return metal_common.ptr;
-}
-pub export fn dmlx_shader_metal_kv_kernels() callconv(.c) [*:0]const u8 {
-    return metal_kv_kernels.ptr;
-}
-pub export fn dmlx_shader_metal_prefill_gemm() callconv(.c) [*:0]const u8 {
-    return metal_prefill_gemm.ptr;
-}
-pub export fn dmlx_shader_metal_prefill_gemm_mpp() callconv(.c) [*:0]const u8 {
-    return metal_prefill_gemm_mpp.ptr;
-}
-pub export fn dmlx_shader_metal_prefill_attn() callconv(.c) [*:0]const u8 {
-    return metal_prefill_attn.ptr;
-}
-pub export fn dmlx_shader_metal_prefill_attn_mpp() callconv(.c) [*:0]const u8 {
-    return metal_prefill_attn_mpp.ptr;
-}
-pub export fn dmlx_shader_metal_gqa_decode() callconv(.c) [*:0]const u8 {
-    return metal_gqa_decode.ptr;
-}
-pub export fn dmlx_shader_metal_lmhead() callconv(.c) [*:0]const u8 {
-    return metal_lmhead.ptr;
-}
-pub export fn dmlx_shader_multimodal_native() callconv(.c) [*:0]const u8 {
-    return multimodal_native.ptr;
-}
-pub export fn dmlx_shader_code2wav_native() callconv(.c) [*:0]const u8 {
-    return code2wav_native.ptr;
-}
-pub export fn dmlx_shader_dflash2_native() callconv(.c) [*:0]const u8 {
-    return dflash2_native.ptr;
-}
-pub export fn dmlx_shader_qwen4_verify() callconv(.c) [*:0]const u8 {
-    return qwen4_verify.ptr;
-}
-pub export fn dmlx_shader_qwen38_verify() callconv(.c) [*:0]const u8 {
-    return qwen38_verify.ptr;
-}
-pub export fn dmlx_shader_inkling2_verify() callconv(.c) [*:0]const u8 {
-    return inkling2_verify.ptr;
-}
-pub export fn dmlx_shader_muse_glimmer_verify() callconv(.c) [*:0]const u8 {
-    return muse_glimmer_verify.ptr;
-}
-pub export fn dmlx_shader_gemma4_verify() callconv(.c) [*:0]const u8 {
-    return gemma4_verify.ptr;
-}
-pub export fn dmlx_shader_qwen3_omni_verify() callconv(.c) [*:0]const u8 {
-    return qwen3_omni_verify.ptr;
-}
-pub export fn dmlx_shader_graph_ops() callconv(.c) [*:0]const u8 {
-    return graph_ops.ptr;
-}
-pub export fn dmlx_shader_qwen4_ane() callconv(.c) [*:0]const u8 {
-    return qwen4_ane.ptr;
-}
-pub export fn dmlx_shader_ane_split() callconv(.c) [*:0]const u8 {
-    return ane_split.ptr;
 }
 
 pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{

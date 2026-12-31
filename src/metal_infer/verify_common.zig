@@ -330,18 +330,6 @@ pub fn wrapQ4View(dev: *anyopaque, v: Q4View, res: ?*ResidencyList) Q4Buf {
     return wrapQ4(dev, v.w.ptr, v.w.nbytes, v.scales.ptr, v.scales.nbytes, v.biases.ptr, v.biases.nbytes, v.k, v.n, res);
 }
 
-pub fn wrapLinearView(dev: *anyopaque, v: LinearView, res: ?*ResidencyList) LinearBuf {
-    return .{
-        .w = wrapView(dev, v.w, res),
-        .scales = wrapView(dev, v.scales, res),
-        .biases = wrapView(dev, v.biases, res),
-        .k = v.k,
-        .n = v.n,
-        .group_size = v.group_size,
-        .weight_kind = v.weight_kind,
-    };
-}
-
 pub const BufAlloc = struct {
     slot: *?*anyopaque,
     bytes: usize,

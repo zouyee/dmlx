@@ -99,7 +99,7 @@ const AneCore = struct {
 
     fn initMetal(c: *AneCore, tag: [*:0]const u8, need_f16_pack: bool) bool {
         c.dev = mtl.dmlx_mtl_create_default_device() orelse return false;
-        const lib = shim.compileLibrary(c.dev.?, shaders.dmlx_shader_qwen4_ane(), false, true, 0, 0, tag) orelse return false;
+        const lib = shim.compileLibrary(c.dev.?, shaders.qwen4_ane.ptr, false, true, 0, 0, tag) orelse return false;
         defer mtl.dmlx_mtl_release(lib);
         const ok = vc.loadPsoTable(c.dev.?, lib, c, &.{
             .{ .field = "pso_scales", .kernel = "q4_ane_scales_gen" },

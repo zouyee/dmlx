@@ -5,8 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 //! Idiomatic Zig wrapper over the thin ARC Metal C-ABI shim (`metal_shim.{h,m}`).
-//! Provides RAII handles, single-FFI compute dispatch batching, and static-shape
-//! Indirect Command Buffer (ICB) recording with KV-epoch invalidation.
+//! Provides RAII handles, shader compilation caching, and single-FFI compute dispatch batching.
 
 const std = @import("std");
 const shaders = @import("shaders.zig");
@@ -105,7 +104,6 @@ pub const c_api = struct {
         count: u32,
         tag: [*:0]const u8,
     ) void;
-    pub extern "c" fn dmlx_mtl_make_pso_icb(dev: ?*anyopaque, lib: ?*anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_make_pso_bool_const(
         dev: ?*anyopaque,
         lib: ?*anyopaque,
@@ -135,10 +133,7 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_blit_copy(blit: ?*anyopaque, src: ?*anyopaque, src_off: usize, dst: ?*anyopaque, dst_off: usize, len: usize) void;
     pub extern "c" fn dmlx_mtl_blit_end(blit: ?*anyopaque) void;
 
-    pub extern "c" fn dmlx_mtl_event_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
-    pub extern "c" fn dmlx_mtl_shared_event_listener_create(label: [*:0]const u8) ?*anyopaque;
-    pub extern "c" fn dmlx_mtl_shared_event_wait_host(event: ?*anyopaque, listener: ?*anyopaque, value: u64, timeout_ms: u64) c_int;
     pub extern "c" fn dmlx_mtl_cmdbuf_signal_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;
     pub extern "c" fn dmlx_mtl_cmdbuf_wait_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;
 
@@ -166,20 +161,6 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_residency_end(rset: ?*anyopaque) void;
     pub extern "c" fn dmlx_mtl_residency_detach(queue: ?*anyopaque, rset: ?*anyopaque) void;
     pub extern "c" fn dmlx_mtl_residency_destroy(queue: ?*anyopaque, rset: ?*anyopaque) void;
-
-    pub extern "c" fn dmlx_mtl_icb_create(dev: ?*anyopaque, max_commands: u32, max_buf_binds: u32) ?*anyopaque;
-    pub extern "c" fn dmlx_mtl_icb_reset(icb: ?*anyopaque, start: u32, count: u32) void;
-    pub extern "c" fn dmlx_mtl_icb_set_compute(icb: ?*anyopaque, cmd_index: u32, d: *const Dispatch) c_int;
-    pub extern "c" fn dmlx_mtl_enc_execute_icb(
-        enc: ?*anyopaque,
-        icb: ?*anyopaque,
-        start: u32,
-        count: u32,
-        read_bufs: ?[*]const ?*anyopaque,
-        read_count: u32,
-        rw_bufs: ?[*]const ?*anyopaque,
-        rw_count: u32,
-    ) void;
 };
 
 pub fn retain(obj: ?*anyopaque) ?*anyopaque {
@@ -302,7 +283,7 @@ pub fn compileLibraryWithDefines(
     tag: [*:0]const u8,
 ) ?*anyopaque {
     if (include_common) {
-        const srcs = [_][*:0]const u8{ defines, shaders.dmlx_shader_metal_common(), src };
+        const srcs = [_][*:0]const u8{ defines, shaders.metal_common.ptr, src };
         return compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
     }
     const srcs = [_][*:0]const u8{ defines, src };
@@ -331,10 +312,6 @@ pub fn compileLibraryHelpersOnly(
 
 pub fn makePso(dev: *anyopaque, lib: *anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque {
     return c_api.dmlx_mtl_make_pso(dev, lib, fn_name, tag);
-}
-
-pub fn makePsoIcb(dev: *anyopaque, lib: *anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque {
-    return c_api.dmlx_mtl_make_pso_icb(dev, lib, fn_name, tag);
 }
 
 pub fn makePsoBoolConst(
@@ -454,202 +431,6 @@ pub fn dispatch(enc: *anyopaque, d: *const Dispatch) void {
 pub fn dispatchBatch(enc: *anyopaque, descs: []const Dispatch) void {
     if (descs.len == 0) return;
     c_api.dmlx_mtl_enc_dispatch_batch(enc, descs.ptr, @intCast(descs.len));
-}
-
-/// Reusable static-shape Indirect Command Buffer cache for steady-state compute loops.
-/// Automatically invalidates and re-records whenever `shape_key` or `kv_epoch` changes
-/// (for example after `dmlx_kv_ensure_capacity` reallocates a KV buffer).
-pub const StaticIcbCache = struct {
-    icb: ?*anyopaque = null,
-    max_commands: u32 = 0,
-    recorded_count: u32 = 0,
-    shape_key: u64 = 0,
-    kv_epoch: u64 = 0,
-    valid: bool = false,
-    rerecord_count: u32 = 0,
-    replay_count: u32 = 0,
-
-    pub fn init(dev: *anyopaque, max_commands: u32, max_buf_binds: u32) !StaticIcbCache {
-        const h = c_api.dmlx_mtl_icb_create(dev, max_commands, max_buf_binds) orelse return error.IcbCreateFailed;
-        return .{
-            .icb = h,
-            .max_commands = max_commands,
-        };
-    }
-
-    pub fn deinit(self: *StaticIcbCache) void {
-        release(&self.icb);
-        self.valid = false;
-        self.recorded_count = 0;
-    }
-
-    pub fn invalidate(self: *StaticIcbCache) void {
-        self.valid = false;
-        self.recorded_count = 0;
-    }
-
-    pub fn matches(self: *const StaticIcbCache, shape_key: u64, kv_epoch: u64) bool {
-        return self.valid and self.icb != null and self.shape_key == shape_key and self.kv_epoch == kv_epoch;
-    }
-
-    /// Re-records `dispatches` into the ICB when `shape_key` or `kv_epoch` changed.
-    /// Every dispatch must use buffer-backed parameters (`bytes_ptr == null`).
-    pub fn ensureRecorded(
-        self: *StaticIcbCache,
-        shape_key: u64,
-        kv_epoch: u64,
-        dispatches: []const Dispatch,
-    ) !void {
-        if (self.matches(shape_key, kv_epoch)) return;
-        const icb = self.icb orelse return error.IcbNotInitialized;
-        if (dispatches.len == 0 or dispatches.len > self.max_commands) return error.IcbCommandOverflow;
-        c_api.dmlx_mtl_icb_reset(icb, 0, self.max_commands);
-        for (dispatches, 0..) |*d, idx| {
-            if (c_api.dmlx_mtl_icb_set_compute(icb, @intCast(idx), d) != 0) {
-                self.valid = false;
-                return error.IcbRecordFailed;
-            }
-        }
-        self.shape_key = shape_key;
-        self.kv_epoch = kv_epoch;
-        self.recorded_count = @intCast(dispatches.len);
-        self.valid = true;
-        self.rerecord_count += 1;
-    }
-
-    pub fn execute(
-        self: *StaticIcbCache,
-        enc: *anyopaque,
-        read_bufs: []const ?*anyopaque,
-        rw_bufs: []const ?*anyopaque,
-    ) !void {
-        const icb = self.icb orelse return error.IcbNotInitialized;
-        if (!self.valid or self.recorded_count == 0) return error.IcbNotRecorded;
-        c_api.dmlx_mtl_enc_execute_icb(
-            enc,
-            icb,
-            0,
-            self.recorded_count,
-            if (read_bufs.len > 0) read_bufs.ptr else null,
-            @intCast(read_bufs.len),
-            if (rw_bufs.len > 0) rw_bufs.ptr else null,
-            @intCast(rw_bufs.len),
-        );
-        self.replay_count += 1;
-    }
-};
-
-test "metal_shim StaticIcbCache records, replays with mutated uniforms, and re-records on kv_epoch change" {
-    const dev = c_api.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
-    defer c_api.dmlx_mtl_release(dev);
-    const queue = c_api.dmlx_mtl_create_queue(dev) orelse return error.MetalQueueFailed;
-    defer c_api.dmlx_mtl_release(queue);
-
-    const src: [*:0]const u8 =
-        \\#include <metal_stdlib>
-        \\using namespace metal;
-        \\struct ScaleParams { uint count; float scale; float bias; uint _pad; };
-        \\kernel void icb_scale_add(
-        \\    device const float *x [[buffer(0)]],
-        \\    device float *y [[buffer(1)]],
-        \\    constant ScaleParams &p [[buffer(2)]],
-        \\    uint gid [[thread_position_in_grid]]
-        \\) {
-        \\    if (gid < p.count) y[gid] = x[gid] * p.scale + p.bias;
-        \\}
-    ;
-    const lib = compileLibrary(dev, src, false, true, 3, 1, "icb_test") orelse return error.ShaderCompileFailed;
-    defer c_api.dmlx_mtl_release(lib);
-    const pso = makePsoIcb(dev, lib, "icb_scale_add", "icb_test") orelse return error.PsoBuildFailed;
-    defer c_api.dmlx_mtl_release(pso);
-
-    const n: usize = 256;
-    const ScaleParams = extern struct { count: u32, scale: f32, bias: f32, _pad: u32 = 0 };
-    const bx = allocBuf(dev, n * @sizeOf(f32), false) orelse return error.OutOfMemory;
-    defer c_api.dmlx_mtl_release(bx);
-    const by1 = allocBuf(dev, n * @sizeOf(f32), false) orelse return error.OutOfMemory;
-    defer c_api.dmlx_mtl_release(by1);
-    const by2 = allocBuf(dev, n * @sizeOf(f32), false) orelse return error.OutOfMemory;
-    defer c_api.dmlx_mtl_release(by2);
-    const bp = allocBuf(dev, @sizeOf(ScaleParams), false) orelse return error.OutOfMemory;
-    defer c_api.dmlx_mtl_release(bp);
-
-    const x_ptr: [*]f32 = @ptrCast(@alignCast(c_api.dmlx_mtl_buf_contents(bx).?));
-    for (0..n) |i| x_ptr[i] = @floatFromInt(i);
-    const p_ptr: *ScaleParams = @ptrCast(@alignCast(c_api.dmlx_mtl_buf_contents(bp).?));
-
-    var cache = try StaticIcbCache.init(dev, 4, 4);
-    defer cache.deinit();
-
-    // Pass 1 (kv_epoch=1): record ICB targeting by1 with scale=2, bias=1.
-    p_ptr.* = .{ .count = n, .scale = 2.0, .bias = 1.0 };
-    var d1 = Dispatch{ .pso = pso, .grid = .{ 4, 1, 1 }, .tg = .{ 64, 1, 1 } };
-    d1.setBuf(0, bx, 0);
-    d1.setBuf(1, by1, 0);
-    d1.setBuf(2, bp, 0);
-    try cache.ensureRecorded(0x100, 1, &.{d1});
-    try std.testing.expectEqual(@as(u32, 1), cache.rerecord_count);
-
-    {
-        const cb = c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
-        defer c_api.dmlx_mtl_release(cb);
-        const enc = c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
-        defer c_api.dmlx_mtl_release(enc);
-        try cache.execute(enc, &.{ bx, bp }, &.{by1});
-        c_api.dmlx_mtl_enc_end(enc);
-        try std.testing.expectEqual(@as(c_int, 0), c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "icb_pass1"));
-    }
-    const y1_ptr: [*]const f32 = @ptrCast(@alignCast(c_api.dmlx_mtl_buf_contents(by1).?));
-    for (0..n) |i| {
-        const expected: f32 = @as(f32, @floatFromInt(i)) * 2.0 + 1.0;
-        try std.testing.expectApproxEqAbs(expected, y1_ptr[i], 1e-4);
-    }
-
-    // Pass 2 (same kv_epoch=1): mutate uniform buffer in-place, zero re-record.
-    p_ptr.* = .{ .count = n, .scale = -0.5, .bias = 7.0 };
-    try cache.ensureRecorded(0x100, 1, &.{d1});
-    try std.testing.expectEqual(@as(u32, 1), cache.rerecord_count);
-    {
-        const cb = c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
-        defer c_api.dmlx_mtl_release(cb);
-        const enc = c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
-        defer c_api.dmlx_mtl_release(enc);
-        try cache.execute(enc, &.{ bx, bp }, &.{by1});
-        c_api.dmlx_mtl_enc_end(enc);
-        try std.testing.expectEqual(@as(c_int, 0), c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "icb_pass2"));
-    }
-    for (0..n) |i| {
-        const expected: f32 = @as(f32, @floatFromInt(i)) * -0.5 + 7.0;
-        try std.testing.expectApproxEqAbs(expected, y1_ptr[i], 1e-4);
-    }
-
-    // Pass 3 (kv_epoch=2): simulate KV reallocation to by2 -> cache re-records cleanly (< 2 ms).
-    p_ptr.* = .{ .count = n, .scale = 3.0, .bias = -2.0 };
-    var d2 = Dispatch{ .pso = pso, .grid = .{ 4, 1, 1 }, .tg = .{ 64, 1, 1 } };
-    d2.setBuf(0, bx, 0);
-    d2.setBuf(1, by2, 0);
-    d2.setBuf(2, bp, 0);
-    const t_rec0 = std.c.mach_absolute_time();
-    try cache.ensureRecorded(0x100, 2, &.{d2});
-    const t_rec1 = std.c.mach_absolute_time();
-    const rerecord_ns: u64 = (t_rec1 - t_rec0) * 125 / 3;
-    try std.testing.expect(rerecord_ns < 5_000_000); // < 5 ms (typically < 0.05 ms on Apple Silicon)
-    try std.testing.expectEqual(@as(u32, 2), cache.rerecord_count);
-    {
-        const cb = c_api.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
-        defer c_api.dmlx_mtl_release(cb);
-        const enc = c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
-        defer c_api.dmlx_mtl_release(enc);
-        try cache.execute(enc, &.{ bx, bp }, &.{by2});
-        c_api.dmlx_mtl_enc_end(enc);
-        try std.testing.expectEqual(@as(c_int, 0), c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "icb_pass3"));
-    }
-    const y2_ptr: [*]const f32 = @ptrCast(@alignCast(c_api.dmlx_mtl_buf_contents(by2).?));
-    for (0..n) |i| {
-        const expected: f32 = @as(f32, @floatFromInt(i)) * 3.0 - 2.0;
-        try std.testing.expectApproxEqAbs(expected, y2_ptr[i], 1e-4);
-    }
-    try std.testing.expectEqual(@as(u32, 3), cache.replay_count);
 }
 
 test "EncoderCache tracks valid_mask across reset and setBytes" {

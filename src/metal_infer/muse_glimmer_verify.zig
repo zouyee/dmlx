@@ -212,14 +212,6 @@ const MuseEngineImpl = struct {
     pso_q4_qkvg_gemv: ?*anyopaque = null,
     pso_q4_g64_u4_m8_qkvg_f16: ?*anyopaque = null,
     pso_q4_gate_up_swiglu: ?*anyopaque = null,
-    pso_q4_mma_sg4: ?*anyopaque = null,
-    pso_q4_mma_bn32_sg8: ?*anyopaque = null,
-    pso_q4_mma_bn32_sg8_k6656: ?*anyopaque = null,
-    pso_q4_mma_bn32_sg8_k19968: ?*anyopaque = null,
-    pso_q4_mma_bn32_sg8_k4096: ?*anyopaque = null,
-    pso_q4_mma_bn32_m16_k6656: ?*anyopaque = null,
-    pso_q4_mma_bn32_m16_k19968: ?*anyopaque = null,
-    pso_q4_mma_bn32_m16_k4096: ?*anyopaque = null,
     pso_qk_rope_kv_bf16: ?*anyopaque = null,
     pso_qk_rope_kv_q4: ?*anyopaque = null,
     pso_qk_rope_only: ?*anyopaque = null,
@@ -530,6 +522,7 @@ fn encodeLinearOff(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
     eng: *MuseEngineImpl,
+    plan: MuseDispatchPlan,
     x_f32: ?*anyopaque,
     x_f32_off: usize,
     x_bf16: ?*anyopaque,
@@ -541,7 +534,6 @@ fn encodeLinearOff(
 ) void {
     const K = lin.k;
     const N = lin.n;
-    const plan = resolveDispatchPlan(eng, n_tokens);
     const ce = vc.CmdEncoder.init(enc, ec);
     const x_bf = vc.bo(x_bf16, x_bf16_off);
     if (lin.weight_kind == MUSE_WEIGHT_Q4) {
@@ -551,17 +543,6 @@ fn encodeLinearOff(
             const encodeFn = if (x_is_f16 != 0) &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64_f16 else &prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64;
             _ = encodeFn(eng.prefill_gemm, enc, x_bf16, x_bf16_off, lin.w.buf, lin.w.offset, lin.scales.buf, lin.scales.offset, lin.biases.buf, lin.biases.offset, out, 0, @intCast(n_tokens), @intCast(N), @intCast(K), 1);
             ce.reset();
-        } else if (n_tokens > 8 and n_tokens <= 16 and x_is_f16 != 0 and
-            (K == 6656 or K == 19968 or K == 4096) and (N & 31) == 0 and lin.group_size == 64 and
-            eng.pso_q4_mma_bn32_m16_k6656 != null)
-        {
-            const mma_pso = if (K == 19968) eng.pso_q4_mma_bn32_m16_k19968 else if (K == 4096) eng.pso_q4_mma_bn32_m16_k4096 else eng.pso_q4_mma_bn32_m16_k6656;
-            ce.runTg(mma_pso, .{ x_bf, lin, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N, 16)), 1, 1 }, .{ 256, 1, 1 });
-        } else if (n_tokens >= 2 and x_is_f16 != 0 and (K & 127) == 0 and (N & 31) == 0 and lin.group_size == 64) {
-            const mma_pso = if (K == 6656) eng.pso_q4_mma_bn32_sg8_k6656 else if (K == 19968) eng.pso_q4_mma_bn32_sg8_k19968 else if (K == 4096) eng.pso_q4_mma_bn32_sg8_k4096 else eng.pso_q4_mma_bn32_sg8;
-            ce.runTg(mma_pso, .{ x_bf, lin, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N, 32)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 256, 1, 1 });
-        } else if (n_tokens >= 2 and (K & 63) == 0 and lin.group_size == 64) {
-            ce.runTg(eng.pso_q4_mma_sg4, .{ x_bf, lin, out, K, N, n_tokens }, .{ @intCast(@divTrunc(N + 7, 8)), @intCast(@divTrunc(n_tokens + 7, 8)), 1 }, .{ 128, 1, 1 });
         } else {
             ce.runTg(eng.pso_q4_gemv_bf16, .{ x_bf, lin, out, K, N, lin.group_size, museGroupShift(lin.group_size) }, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(n_tokens), 1 }, .{ 128, 1, 1 });
         }
@@ -589,6 +570,7 @@ fn encodeMuseGateProj(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
     eng: *MuseEngineImpl,
+    plan: MuseDispatchPlan,
     lb: *const MuseLayerBuf,
     n_tokens: i32,
     use_prefill_attn_mma: bool,
@@ -599,7 +581,7 @@ fn encodeMuseGateProj(
         _ = encFn(eng.prefill_gemm, enc, eng.b_norm_bf16, 0, lb.gate_proj.w.buf, lb.gate_proj.w.offset, lb.gate_proj.scales.buf, lb.gate_proj.scales.offset, lb.gate_proj.biases.buf, lb.gate_proj.biases.offset, eng.b_gate, 0, @intCast(n_tokens), @intCast(lb.gate_proj.n), @intCast(lb.gate_proj.k), 0);
         ec.reset();
     } else {
-        encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.gate_proj, eng.b_gate, n_tokens, use_f16_prefill);
+        encodeLinear(enc, ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.gate_proj, eng.b_gate, n_tokens, use_f16_prefill);
     }
 }
 
@@ -607,6 +589,7 @@ inline fn encodeLinear(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
     eng: *MuseEngineImpl,
+    plan: MuseDispatchPlan,
     x_f32: ?*anyopaque,
     x_bf16: ?*anyopaque,
     lin: *const MuseLinearBuf,
@@ -614,7 +597,7 @@ inline fn encodeLinear(
     n_tokens: i32,
     x_is_f16: i32,
 ) void {
-    encodeLinearOff(enc, ec, eng, x_f32, 0, x_bf16, 0, lin, out, n_tokens, x_is_f16);
+    encodeLinearOff(enc, ec, eng, plan, x_f32, 0, x_bf16, 0, lin, out, n_tokens, x_is_f16);
 }
 
 fn ensureSlotAllocated(eng: *MuseEngineImpl, slot: i32) i32 {
@@ -1563,10 +1546,10 @@ fn runForwardImpl(
             const Nk = lb.k_proj.n;
             vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_q4_g64_u4_m8_qkvg_f16, .{ eng.b_norm_bf16, &lb.q_proj, &lb.k_proj, &lb.v_proj, &lb.gate_proj, eng.b_q, eng.b_k, eng.b_v, eng.b_gate, H, Nq, Nk, n_tokens }, .{ @intCast(@divTrunc(2 * Nq + 2 * Nk, 16)), 1, 1 }, .{ 256, 1, 1 });
         } else {
-            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.q_proj, eng.b_q, n_tokens, use_f16_prefill);
-            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.k_proj, eng.b_k, n_tokens, use_f16_prefill);
-            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.v_proj, eng.b_v, n_tokens, use_f16_prefill);
-            encodeMuseGateProj(enc.?, &ec, eng, lb, n_tokens, use_prefill_attn_mma, use_f16_prefill);
+            encodeLinear(enc.?, &ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.q_proj, eng.b_q, n_tokens, use_f16_prefill);
+            encodeLinear(enc.?, &ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.k_proj, eng.b_k, n_tokens, use_f16_prefill);
+            encodeLinear(enc.?, &ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.v_proj, eng.b_v, n_tokens, use_f16_prefill);
+            encodeMuseGateProj(enc.?, &ec, eng, plan, lb, n_tokens, use_prefill_attn_mma, use_f16_prefill);
         }
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_qkvg)) return -1;
@@ -1595,7 +1578,7 @@ fn runForwardImpl(
         const p_attn_dst = if (lb.is_sliding != 0) &p_attn_s else &p_attn_g;
         if (!profMark(do_prof, queue, &cb, &enc, &ec, p_attn_dst)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
-        encodeLinear(enc.?, &ec, eng, eng.b_attn_f32, eng.b_attn_bf16, &lb.o_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
+        encodeLinear(enc.?, &ec, eng, plan, eng.b_attn_f32, eng.b_attn_bf16, &lb.o_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_o)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
         vc.CmdEncoder.init(enc.?, &ec).runTg(eng.pso_post_add_next_norm, .{ h_cur, eng.b_proj_out, lb.post_attn_ln, lb.pre_ffn_ln, h_alt, eng.b_norm_f32, eng.b_norm_bf16, H, eng.post_norm_eps, eng.rms_norm_eps, @as(i32, 1), use_f16_prefill }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
@@ -1630,8 +1613,8 @@ fn runForwardImpl(
             const mg = eng.b_mlp_gate.?;
             const mu = eng.b_mlp_up.?;
             const ma = eng.b_mlp_act_f32.?;
-            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_gate_proj, mg, n_tokens, use_f16_prefill);
-            encodeLinear(enc.?, &ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_up_proj, mu, n_tokens, use_f16_prefill);
+            encodeLinear(enc.?, &ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_gate_proj, mg, n_tokens, use_f16_prefill);
+            encodeLinear(enc.?, &ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.mlp_up_proj, mu, n_tokens, use_f16_prefill);
             mtl.dmlx_mtl_enc_barrier(enc.?);
             const mlp_total = n_tokens * I;
             vc.CmdEncoder.init(enc.?, &ec).runThreads(eng.pso_swiglu, .{ mg, mu, ma, eng.b_mlp_act_bf16, mlp_total, use_f16_prefill }, .{ @intCast(mlp_total), 1, 1 }, .{ @intCast(@min(mlp_total, 256)), 1, 1 });
@@ -1639,7 +1622,7 @@ fn runForwardImpl(
 
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_sw)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
-        encodeLinear(enc.?, &ec, eng, eng.b_mlp_act_f32, eng.b_mlp_act_bf16, &lb.mlp_down_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
+        encodeLinear(enc.?, &ec, eng, plan, eng.b_mlp_act_f32, eng.b_mlp_act_bf16, &lb.mlp_down_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
         if (!profMark(do_prof, queue, &cb, &enc, &ec, &p_dn)) return -1;
         mtl.dmlx_mtl_enc_barrier(enc.?);
 
@@ -1729,7 +1712,7 @@ fn runForwardImpl(
         ec.reset();
     } else {
         const logits_buf = ensureMuseLogits(eng) orelse return -1;
-        encodeLinearOff(enc.?, &ec, eng, eng.b_norm_f32, lm_x_f32_off, eng.b_norm_bf16, lm_x_bf16_off, &eng.lm_head, logits_buf, lm_rows, lm_f16);
+        encodeLinearOff(enc.?, &ec, eng, lm_plan, eng.b_norm_f32, lm_x_f32_off, eng.b_norm_bf16, lm_x_bf16_off, &eng.lm_head, logits_buf, lm_rows, lm_f16);
         const ce_lm = vc.CmdEncoder.init(enc.?, &ec);
         ce_lm.barrier();
 
@@ -1881,10 +1864,10 @@ fn encodeMuseAneAttnSublayer(
         (H & 63) == 0 and lb.gate_proj.group_size == 64;
 
     var enc = enc_p.*.?;
-    encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.q_proj, eng.b_q, n_tokens, use_f16_prefill);
-    encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.k_proj, eng.b_k, n_tokens, use_f16_prefill);
-    encodeLinear(enc, ec, eng, eng.b_norm_f32, eng.b_norm_bf16, &lb.v_proj, eng.b_v, n_tokens, use_f16_prefill);
-    encodeMuseGateProj(enc, ec, eng, lb, n_tokens, use_prefill_attn_mma, use_f16_prefill);
+    encodeLinear(enc, ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.q_proj, eng.b_q, n_tokens, use_f16_prefill);
+    encodeLinear(enc, ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.k_proj, eng.b_k, n_tokens, use_f16_prefill);
+    encodeLinear(enc, ec, eng, plan, eng.b_norm_f32, eng.b_norm_bf16, &lb.v_proj, eng.b_v, n_tokens, use_f16_prefill);
+    encodeMuseGateProj(enc, ec, eng, plan, lb, n_tokens, use_prefill_attn_mma, use_f16_prefill);
     mtl.dmlx_mtl_enc_barrier(enc);
 
     if (use_paged_layer) {
@@ -1900,7 +1883,7 @@ fn encodeMuseAneAttnSublayer(
     }
 
     mtl.dmlx_mtl_enc_barrier(enc);
-    encodeLinear(enc, ec, eng, eng.b_attn_f32, eng.b_attn_bf16, &lb.o_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
+    encodeLinear(enc, ec, eng, plan, eng.b_attn_f32, eng.b_attn_bf16, &lb.o_proj, eng.b_proj_out, n_tokens, use_f16_prefill);
     mtl.dmlx_mtl_enc_barrier(enc);
     vc.CmdEncoder.init(enc, ec).runTg(eng.pso_post_add_next_norm, .{ h_buf, eng.b_proj_out, lb.post_attn_ln, lb.pre_ffn_ln, h_buf, eng.b_norm_f32, eng.b_norm_bf16, H, eng.post_norm_eps, eng.rms_norm_eps, @as(i32, 1), use_f16_prefill }, .{ @intCast(n_tokens), 1, 1 }, .{ norm_tg, 1, 1 });
     return 0;
@@ -1968,7 +1951,7 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         return null;
     };
 
-    const lib = kv_mod.compileLibrary(dev_nn, shaders.dmlx_shader_muse_glimmer_verify(), true, 3, 2, "muse_glimmer_native") orelse {
+    const lib = kv_mod.compileLibrary(dev_nn, shaders.muse_glimmer_verify.ptr, true, 3, 2, "muse_glimmer_native") orelse {
         mtl.dmlx_mtl_release(queue_nn);
         mtl.dmlx_mtl_release(dev_nn);
         return null;
@@ -2010,14 +1993,6 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         .{ .field = "pso_q4_qkvg_gemv", .kernel = "muse_q4_qkvg_gemv" },
         .{ .field = "pso_q4_g64_u4_m8_qkvg_f16", .kernel = "muse_q4_g64_u4_m8_qkvg_f16" },
         .{ .field = "pso_q4_gate_up_swiglu", .kernel = "muse_q4_gate_up_swiglu_gemv" },
-        .{ .field = "pso_q4_mma_sg4", .kernel = "muse_q4_mma_sg4" },
-        .{ .field = "pso_q4_mma_bn32_sg8", .kernel = "muse_q4_mma_bn32_sg8" },
-        .{ .field = "pso_q4_mma_bn32_sg8_k6656", .kernel = "muse_q4_mma_bn32_sg8_k6656" },
-        .{ .field = "pso_q4_mma_bn32_sg8_k19968", .kernel = "muse_q4_mma_bn32_sg8_k19968" },
-        .{ .field = "pso_q4_mma_bn32_sg8_k4096", .kernel = "muse_q4_mma_bn32_sg8_k4096" },
-        .{ .field = "pso_q4_mma_bn32_m16_k6656", .kernel = "muse_q4_mma_bn32_m16_k6656", .required = false },
-        .{ .field = "pso_q4_mma_bn32_m16_k19968", .kernel = "muse_q4_mma_bn32_m16_k19968", .required = false },
-        .{ .field = "pso_q4_mma_bn32_m16_k4096", .kernel = "muse_q4_mma_bn32_m16_k4096", .required = false },
         .{ .field = "pso_qk_rope_kv_bf16", .kernel = "muse_qk_norm_rope_kv_bf16" },
         .{ .field = "pso_qk_rope_kv_q4", .kernel = "muse_qk_norm_rope_kv_q4_gs32" },
         .{ .field = "pso_qk_rope_only", .kernel = "muse_qk_norm_rope_only" },
@@ -2731,7 +2706,7 @@ pub export fn muse_glimmer_native_prefill_ane(
             if (!use_fast_argmax) {
                 const logits_buf = ensureMuseLogits(e) orelse return -1;
                 var ec = shim.EncoderCache{};
-                encodeLinearOff(enc, &ec, e, e.b_norm_f32, last_row * hu * @sizeOf(f32), e.b_norm_bf16, last_row * hu * @sizeOf(u16), &e.lm_head, logits_buf, 1, 0);
+                encodeLinearOff(enc, &ec, e, resolveDispatchPlan(e, 1), e.b_norm_f32, last_row * hu * @sizeOf(f32), e.b_norm_bf16, last_row * hu * @sizeOf(u16), &e.lm_head, logits_buf, 1, 0);
                 const ce = vc.CmdEncoder.init(enc, &ec);
                 ce.barrier();
                 if (e.final_logit_softcap > 0.0 and c.out_logits_f32 != null) {

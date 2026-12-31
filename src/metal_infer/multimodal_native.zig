@@ -72,7 +72,7 @@ pub export fn dmlx_mm_ctx_create(rt_opt: ?*anyopaque) callconv(.c) ?*DmlxMmCtx {
     const raw_dev = rt_mod.c_api.dmlx_rt_device(rt) orelse return null;
     const raw_queue = rt_mod.c_api.dmlx_rt_queue(rt) orelse return null;
 
-    const lib = shim.compileLibrary(raw_dev, shaders.dmlx_shader_multimodal_native(), false, true, 0, 0, "multimodal_native") orelse return null;
+    const lib = shim.compileLibrary(raw_dev, shaders.multimodal_native.ptr, false, true, 0, 0, "multimodal_native") orelse return null;
     defer shim.c_api.dmlx_mtl_release(lib);
 
     const ctx = std.heap.c_allocator.create(DmlxMmCtxImpl) catch return null;

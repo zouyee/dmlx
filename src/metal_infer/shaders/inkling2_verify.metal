@@ -497,23 +497,6 @@ kernel void ink2_qmm_in_proj_k2304_m16(
     }
 }
 
-kernel void ink2_qmm_bn16_k3072_m16(
-    const device half* x             [[buffer(0)]],
-    const device uint* w_q           [[buffer(1)]],
-    const device bfloat16_t* scales  [[buffer(2)]],
-    const device bfloat16_t* biases  [[buffer(3)]],
-    device bfloat16_t* y             [[buffer(4)]],
-    constant int* params             [[buffer(5)]],
-    uint sgid                        [[simdgroup_index_in_threadgroup]],
-    uint lane                        [[thread_index_in_simdgroup]],
-    uint tgx                         [[threadgroup_position_in_grid]]
-) {
-    threadgroup float2 part[(8 - 1) * 4 * 32];
-    dmlx_q4_mma_bn16_m16_impl<half, bfloat16_t, 3072, 8, true>(
-        x, (const device uchar*)w_q, scales, biases, y, part,
-        params[0], params[1], params[2], params[3], params[4], sgid, lane, tgx);
-}
-
 // Fused lm_head QMM (K=2304, WK=6) + softcap tanh(x / cap) * cap -> f32 [M, V_unpadded]
 template <bool IS_M16>
 kernel void ink2_qmm_lmhead_softcap_tpl(

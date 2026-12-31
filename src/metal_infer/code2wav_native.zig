@@ -426,7 +426,7 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
     if (!vc.initDeviceQueue(desc.shared_dev, desc.shared_queue, &dev_opt, &queue_opt, &shared_queue)) return null;
     const dev = dev_opt.?;
     const queue = queue_opt.?;
-    const lib = shim.compileLibraryHelpersOnly(dev, shaders.dmlx_shader_code2wav_native(), true, 0, 0, "code2wav_native") orelse {
+    const lib = shim.compileLibraryHelpersOnly(dev, shaders.code2wav_native.ptr, true, 0, 0, "code2wav_native") orelse {
         vc.deinitDeviceQueue(&dev_opt, &queue_opt, shared_queue);
         return null;
     };
@@ -751,7 +751,8 @@ fn encodeFrame(eng: *C2WEngineImpl, codes: [*]const u32, out_pcm: [*]f32) c_int 
     const codes_dst: [*]u32 = @ptrCast(@alignCast(shim.c_api.dmlx_mtl_buf_contents(eng.codes) orelse return -2));
     @memcpy(codes_dst[0..16], codes[0..16]);
 
-    const cb = shim.c_api.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    // All buffers are registered in eng.rset and this CB is synchronously awaited.
+    const cb = shim.c_api.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer shim.c_api.dmlx_mtl_release(cb);
     const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     defer shim.c_api.dmlx_mtl_release(enc);

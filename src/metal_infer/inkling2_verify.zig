@@ -377,7 +377,6 @@ const Ink2EngineImpl = struct {
     p_qmm_in_proj_k2304: ?*anyopaque = null,
     p_qmm_in_proj_k2304_m16: ?*anyopaque = null,
     p_qmm_k3072: ?*anyopaque = null,
-    p_qmm_k3072_m16: ?*anyopaque = null,
     p_qmm_lmhead_softcap: ?*anyopaque = null,
     p_qmm_lmhead_softcap_m16: ?*anyopaque = null,
     p_tree_sconv_static: ?*anyopaque = null,
@@ -843,9 +842,7 @@ fn encodeQmmK3072(
             }
         }
     }
-    const use_m16 = (M > 8 and eng.p_qmm_k3072_m16 != null);
-    const bn: i32 = if (use_m16) 16 else 32;
-    vc.CmdEncoder.init(enc, ec).runTg(if (use_m16) eng.p_qmm_k3072_m16 else eng.p_qmm_k3072, .{ vc.bo(x_buf, x_off), w, vc.bo(y_buf, y_off), [5]i32{ M, N, 0, 0, y_stride } }, .{ @intCast(@divTrunc(N + bn - 1, bn)), if (use_m16) 1 else @intCast(@divTrunc(M + 7, 8)), 1 }, .{ 256, 1, 1 });
+    vc.CmdEncoder.init(enc, ec).runTg(eng.p_qmm_k3072, .{ vc.bo(x_buf, x_off), w, vc.bo(y_buf, y_off), [5]i32{ M, N, 0, 0, y_stride } }, .{ @intCast(@divTrunc(N + 31, 32)), @intCast(@divTrunc(M + 7, 8)), 1 }, .{ 256, 1, 1 });
 }
 
 fn encodeDepthAttention(
@@ -2514,7 +2511,7 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         return null;
     };
 
-    eng.lib = shim.compileLibrary(dev, shaders.dmlx_shader_inkling2_verify(), true, true, 0, 0, "inkling2_verify");
+    eng.lib = shim.compileLibrary(dev, shaders.inkling2_verify.ptr, true, true, 0, 0, "inkling2_verify");
     const lib = eng.lib orelse {
         eng.deinit();
         alloc.destroy(eng);
@@ -2570,7 +2567,6 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_qmm_in_proj_k2304", .kernel = "ink2_qmm_in_proj_k2304", .required = false },
         .{ .field = "p_qmm_in_proj_k2304_m16", .kernel = "ink2_qmm_in_proj_k2304_m16", .required = false },
         .{ .field = "p_qmm_k3072", .kernel = "ink2_qmm_bn32_k3072" },
-        .{ .field = "p_qmm_k3072_m16", .kernel = "ink2_qmm_bn16_k3072_m16", .required = false },
         .{ .field = "p_qmm_lmhead_softcap", .kernel = "ink2_qmm_lmhead_softcap" },
         .{ .field = "p_qmm_lmhead_softcap_m16", .kernel = "ink2_qmm_lmhead_softcap_m16", .required = false },
         .{ .field = "p_tree_sconv_static", .kernel = "ink2_tree_sconv_static", .required = false },

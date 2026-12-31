@@ -320,7 +320,7 @@ pub const PagedKvPipelines = struct {
                 256 => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 256",
                 else => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 512",
             };
-            if (shim.compileLibraryWithDefines(dev, mpp_def, false, shaders.dmlx_shader_metal_prefill_attn_mpp(), true, 4, 0, tag)) |mpp_lib| {
+            if (shim.compileLibraryWithDefines(dev, mpp_def, false, shaders.metal_prefill_attn_mpp.ptr, true, 4, 0, tag)) |mpp_lib| {
                 const mpp_names: [3][*:0]const u8 = switch (head_dim) {
                     128 => .{
                         "dmlx_kv_paged_prefill_mpp_bf16_128",
@@ -3660,16 +3660,8 @@ test "PagedKvStore promoteFromHeadMajorSlabs and gated/ungated tiled SDPA parity
 
     var prng = std.Random.DefaultPrng.init(0x51a7_3825);
     const rand = prng.random();
-    const toBf16 = struct {
-        fn f(x: f32) u16 {
-            return @truncate(@as(u32, @bitCast(x)) >> 16);
-        }
-    }.f;
-    const fromBf16 = struct {
-        fn f(x: u16) f32 {
-            return @bitCast(@as(u32, x) << 16);
-        }
-    }.f;
+    const toBf16 = vc.f32ToBf16;
+    const fromBf16 = vc.bf16ToF32;
 
     var k_ref = try alloc.alloc(f32, @as(usize, n_kv_heads) * old_kv * hd);
     defer alloc.free(k_ref);
@@ -3995,11 +3987,7 @@ test "PagedKvStore Mode B multi-row tiled SDPA with pending seal, non-zero offse
     const vp = vc.bufPtr(u16, b_v_src);
     var prng = std.Random.DefaultPrng.init(0xB00B_1234);
     const rand = prng.random();
-    const toBf16 = struct {
-        fn f(x: f32) u16 {
-            return @truncate(@as(u32, @bitCast(x)) >> 16);
-        }
-    }.f;
+    const toBf16 = vc.f32ToBf16;
     for (0..chunk_toks * n_kv_heads * hd) |i| {
         kp[i] = toBf16((rand.float(f32) - 0.5) * 1.0);
         vp[i] = toBf16((rand.float(f32) - 0.5) * 1.0);
@@ -4133,16 +4121,8 @@ fn verifyPagedPrefillMmaParity(
     const old_kv: u32 = sealed_toks + prior_tail;
     const total_kv: u32 = old_kv + S;
     const hd_u: usize = hd;
-    const toBf16 = struct {
-        fn f(x: f32) u16 {
-            return @truncate(@as(u32, @bitCast(x)) >> 16);
-        }
-    }.f;
-    const fromBf16 = struct {
-        fn f(bits: u16) f32 {
-            return @bitCast(@as(u32, bits) << 16);
-        }
-    }.f;
+    const toBf16 = vc.f32ToBf16;
+    const fromBf16 = vc.bf16ToF32;
 
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
@@ -4549,17 +4529,8 @@ test "PagedKvStore Mode A 2D block-sparse prefill recalls distinct needles per N
         const b_out_sparse = shim.allocBuf(dev, q_elems * @sizeOf(u16), false) orelse return error.OutOfMemory;
         defer mtl.dmlx_mtl_release(b_out_sparse);
 
-        const bf16Of = struct {
-            fn f(v: f32) u16 {
-                const u: u32 = @bitCast(v);
-                return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-            }
-        }.f;
-        const f32Of = struct {
-            fn f(b: u16) f32 {
-                return @bitCast(@as(u32, b) << 16);
-            }
-        }.f;
+        const bf16Of = vc.f32ToBf16;
+        const f32Of = vc.bf16ToF32;
 
         const kp: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_k).?));
         const vp: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_v).?));

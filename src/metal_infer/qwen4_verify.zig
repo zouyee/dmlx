@@ -1066,7 +1066,7 @@ fn compileQ4VerifyLib(dev: *anyopaque, tag: [*:0]const u8) ?*anyopaque {
         dev,
         "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_COMMON_NEED_CONV_COMMIT 1",
         true,
-        shaders.dmlx_shader_qwen4_verify(),
+        shaders.qwen4_verify.ptr,
         false,
         3,
         2,
@@ -4519,17 +4519,8 @@ test "Qwen4 GPU QSA >64K 2-level Super-Box needle recall and Paged HQ8 SDPA pari
     const p_remap = shim.makePso(dev, lib, "q4_qsa_remap_cand_blocks", "t") orelse return error.PsoFailed;
     defer mtl.dmlx_mtl_release(p_remap);
 
-    const bf16Of = struct {
-        fn f(v: f32) u16 {
-            const u: u32 = @bitCast(v);
-            return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-        }
-    }.f;
-    const f32Of = struct {
-        fn f(b: u16) f32 {
-            return @bitCast(@as(u32, b) << 16);
-        }
-    }.f;
+    const bf16Of = vc.f32ToBf16;
+    const f32Of = vc.bf16ToF32;
 
     // 1. Verify q4_qsa_build_blocks + q4_qsa_save_pending across odd chunk lengths (3 + 5 + 72 = 80 rows -> 20 blocks).
     const total_rows: usize = 80;
@@ -4757,12 +4748,7 @@ test "Qwen4 QSA 1M 2-level Super-Box scaling recalls needle across 262,144 block
     const b_top_blk = shim.allocBuf(dev, @as(usize, btopk) * 4, false) orelse return error.OutOfMemory;
     defer mtl.dmlx_mtl_release(b_top_blk);
 
-    const bf16Of = struct {
-        fn f(v: f32) u16 {
-            const u: u32 = @bitCast(v);
-            return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-        }
-    }.f;
+    const bf16Of = vc.f32ToBf16;
 
     // Zero haystack + needle planted at block 245,117 (~980K token position) with small background noise.
     const blks_p: [*]u16 = @ptrCast(@alignCast(mtl.dmlx_mtl_buf_contents(b_blks).?));
@@ -4815,17 +4801,8 @@ test "Qwen4 GPU RoPE and QSA kernels match f64 host reference at 1M token positi
     const p_qsa = shim.makePso(dev, lib, "q4_qsa_norm_rope", "t") orelse return error.PsoFailed;
     defer mtl.dmlx_mtl_release(p_qsa);
 
-    const bf16Of = struct {
-        fn f(v: f32) u16 {
-            const u: u32 = @bitCast(v);
-            return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-        }
-    }.f;
-    const f32Of = struct {
-        fn f(b: u16) f32 {
-            return @bitCast(@as(u32, b) << 16);
-        }
-    }.f;
+    const bf16Of = vc.f32ToBf16;
+    const f32Of = vc.bf16ToF32;
 
     const S: u32 = 2;
     const apc: u32 = 9856; // 8192 (16*512 Q+gate) + 512 (2*256 K) + 512 (2*256 V) + 512 (4*128 idx_q) + 128 (raw_k)

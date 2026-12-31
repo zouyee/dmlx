@@ -262,27 +262,6 @@ void dmlx_mtl_make_psos_batch(
     });
 }
 
-void *dmlx_mtl_make_pso_icb(void *dev, void *lib, const char *fn_name, const char *tag) {
-    if (!dev || !lib || !fn_name) return NULL;
-    @autoreleasepool {
-        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        id<MTLLibrary> l = (__bridge id<MTLLibrary>)lib;
-        const char *safe_tag = (tag && tag[0]) ? tag : "dmlx_mtl";
-        NSString *name = [NSString stringWithUTF8String:fn_name];
-        if (!name) return NULL;
-        id<MTLFunction> fn = [l newFunctionWithName:name];
-        if (!fn) {
-            fprintf(stderr, "[%s] missing Metal ICB function: %s\n", safe_tag, fn_name);
-            return NULL;
-        }
-        MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
-        desc.computeFunction = fn;
-        desc.supportIndirectCommandBuffers = YES;
-        id<MTLComputePipelineState> pso = dmlx_make_pso_desc(d, l, desc, fn_name, safe_tag);
-        return pso ? (void *)CFBridgingRetain(pso) : NULL;
-    }
-}
-
 void *dmlx_mtl_make_pso_bool_const(
     void *dev,
     void *lib,
@@ -754,129 +733,11 @@ void dmlx_mtl_residency_detach(void *queue, void *rset) {
     }
 }
 
-void *dmlx_mtl_icb_create(void *dev, uint32_t max_commands, uint32_t max_buf_binds) {
-    if (!dev || max_commands == 0) return NULL;
-    @autoreleasepool {
-        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        MTLIndirectCommandBufferDescriptor *desc = [[MTLIndirectCommandBufferDescriptor alloc] init];
-        desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
-        desc.inheritBuffers = NO;
-        desc.inheritPipelineState = NO;
-        desc.maxKernelBufferBindCount = (NSUInteger)(max_buf_binds > 0 ? max_buf_binds : DMLX_MTL_MAX_BIND_BUFS);
-        id<MTLIndirectCommandBuffer> icb = [d newIndirectCommandBufferWithDescriptor:desc
-                                                                     maxCommandCount:(NSUInteger)max_commands
-                                                                             options:MTLResourceStorageModeShared];
-        return icb ? (void *)CFBridgingRetain(icb) : NULL;
-    }
-}
-
-void dmlx_mtl_icb_reset(void *icb, uint32_t start, uint32_t count) {
-    if (!icb || count == 0) return;
-    [(__bridge id<MTLIndirectCommandBuffer>)icb resetWithRange:NSMakeRange(start, count)];
-}
-
-int dmlx_mtl_icb_set_compute(void *icb, uint32_t cmd_index, const DmlxMtlDispatch *d) {
-    if (!icb || !d || !d->pso) return -1;
-    // ICB compute commands bind parameters via kernel buffers rather than setBytes,
-    // and only support uniform threadgroup dispatches.
-    if ((d->bytes_ptr && d->bytes_len > 0) || (d->bytes2_ptr && d->bytes2_len > 0)) return -2;
-    if (d->use_threads) return -4;
-    @autoreleasepool {
-        id<MTLIndirectCommandBuffer> buf = (__bridge id<MTLIndirectCommandBuffer>)icb;
-        if ((NSUInteger)cmd_index >= buf.size) return -3;
-        id<MTLIndirectComputeCommand> cmd = [buf indirectComputeCommandAtIndex:(NSUInteger)cmd_index];
-        if (!cmd) return -3;
-        [cmd setComputePipelineState:(__bridge id<MTLComputePipelineState>)d->pso];
-        uint32_t mask = d->buf_mask;
-        while (mask) {
-            const uint32_t idx = (uint32_t)__builtin_ctz(mask);
-            mask &= (mask - 1u);
-            if (idx < DMLX_MTL_MAX_BIND_BUFS) {
-                if (!d->bufs[idx]) {
-                    fprintf(stderr, "[metal-guard] illegal NULL ICB buffer binding (cmd=%u, index=%u)\n", cmd_index, idx);
-                    return -5;
-                }
-                [cmd setKernelBuffer:(__bridge id<MTLBuffer>)d->bufs[idx]
-                              offset:(NSUInteger)d->offs[idx]
-                             atIndex:(NSUInteger)idx];
-            }
-        }
-        [cmd concurrentDispatchThreadgroups:MTLSizeMake(d->grid[0], d->grid[1], d->grid[2])
-                      threadsPerThreadgroup:MTLSizeMake(d->tg[0], d->tg[1], d->tg[2])];
-        // MTLIndirectComputeCommand.setBarrier inserts a barrier BEFORE this command;
-        // barrier_after therefore places the barrier on the following command slot.
-        if (d->barrier_after && (NSUInteger)cmd_index + 1u < buf.size) {
-            id<MTLIndirectComputeCommand> next_cmd = [buf indirectComputeCommandAtIndex:(NSUInteger)(cmd_index + 1u)];
-            if (next_cmd) [next_cmd setBarrier];
-        }
-        return 0;
-    }
-}
-
-void dmlx_mtl_enc_execute_icb(
-    void *enc,
-    void *icb,
-    uint32_t start,
-    uint32_t count,
-    void *const *read_bufs, uint32_t read_count,
-    void *const *rw_bufs, uint32_t rw_count
-) {
-    if (!enc || !icb || count == 0) return;
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    for (uint32_t i = 0; i < read_count; ++i) {
-        if (read_bufs[i]) {
-            [e useResource:(__bridge id<MTLResource>)read_bufs[i] usage:MTLResourceUsageRead];
-        }
-    }
-    for (uint32_t i = 0; i < rw_count; ++i) {
-        if (rw_bufs[i]) {
-            [e useResource:(__bridge id<MTLResource>)rw_bufs[i] usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
-        }
-    }
-    [e executeCommandsInBuffer:(__bridge id<MTLIndirectCommandBuffer>)icb withRange:NSMakeRange(start, count)];
-}
-
-void *dmlx_mtl_event_create(void *dev) {
-    if (!dev) return NULL;
-    @autoreleasepool {
-        id<MTLEvent> ev = [(__bridge id<MTLDevice>)dev newEvent];
-        return ev ? (void *)CFBridgingRetain(ev) : NULL;
-    }
-}
-
 void *dmlx_mtl_shared_event_create(void *dev) {
     if (!dev) return NULL;
     @autoreleasepool {
         id<MTLSharedEvent> ev = [(__bridge id<MTLDevice>)dev newSharedEvent];
         return ev ? (void *)CFBridgingRetain(ev) : NULL;
-    }
-}
-
-void *dmlx_mtl_shared_event_listener_create(const char *label) {
-    @autoreleasepool {
-        dispatch_queue_t q = dispatch_queue_create((label && label[0]) ? label : "dmlx.metal.event", DISPATCH_QUEUE_SERIAL);
-        MTLSharedEventListener *l = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
-        return l ? (void *)CFBridgingRetain(l) : NULL;
-    }
-}
-
-int dmlx_mtl_shared_event_wait_host(void *event, void *listener, uint64_t value, uint64_t timeout_ms) {
-    if (!event || !listener || value == 0) return 0;
-    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)event;
-    if (ev.signaledValue >= value) return 0;
-    @autoreleasepool {
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [ev notifyListener:(__bridge MTLSharedEventListener *)listener
-                   atValue:value
-                     block:^(id<MTLSharedEvent> e, uint64_t v) {
-            (void)e;
-            (void)v;
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_time_t dl = (timeout_ms == 0)
-            ? DISPATCH_TIME_FOREVER
-            : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC);
-        return dispatch_semaphore_wait(sem, dl) == 0 ? 0 : -1;
     }
 }
 
