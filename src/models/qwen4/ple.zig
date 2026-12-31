@@ -7,7 +7,6 @@
 //! Pure-Zig Zero-MLX Engram / Per-Layer Embedding (PLE) hashing and disk pread table store.
 
 const std = @import("std");
-const loader = @import("loader.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
 const nw = @import("../common/native_weights.zig");
 const parallel_load = @import("../common/parallel_load.zig");
@@ -17,8 +16,6 @@ const unistd = @cImport({
     @cInclude("pthread.h");
     @cInclude("sys/stat.h");
 });
-
-const Qwen4Config = loader.Qwen4Config;
 
 pub const SPLITMIX64_GAMMA: u64 = 0x9E3779B97F4A7C15;
 pub const PLE_LAYER_SEED_STRIDE: u64 = 10007;
@@ -797,7 +794,7 @@ pub const PleTableStore = struct {
         return true;
     }
 
-    /// Zero-allocation fast path for verify (`S <= 8, 16 heads`): reads into
+    /// Zero-allocation fast path for verify (`S <= 32, 16 heads`): reads into
     /// stack buffers via `PlePool` and dequantizes straight into `out_bf16`.
     pub fn preadAndDequantizeHostBf16(
         self: *const PleTableStore,
@@ -809,10 +806,10 @@ pub const PleTableStore = struct {
         const total_rows = seq_len * num_heads;
         const w_row_b: usize = @intCast(self.packed_cols * 4);
         const s_row_b: usize = @intCast(self.scale_cols * 2);
-        if (total_rows <= 128 and w_row_b <= 64 and s_row_b <= 4) {
-            var w_stack: [128 * 64]u8 align(4) = undefined;
-            var s_stack: [128 * 4]u8 align(2) = undefined;
-            var b_stack: [128 * 4]u8 align(2) = undefined;
+        if (total_rows <= 512 and w_row_b <= 64 and s_row_b <= 4) {
+            var w_stack: [512 * 64]u8 align(4) = undefined;
+            var s_stack: [512 * 4]u8 align(2) = undefined;
+            var b_stack: [512 * 4]u8 align(2) = undefined;
             const w_sl = w_stack[0 .. total_rows * w_row_b];
             const s_sl = s_stack[0 .. total_rows * s_row_b];
             const b_sl = b_stack[0 .. total_rows * s_row_b];

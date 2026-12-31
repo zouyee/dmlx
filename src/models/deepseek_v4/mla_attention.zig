@@ -204,7 +204,6 @@ pub const Dsv4Mla = struct {
     allocator: std.mem.Allocator,
     dev: *anyopaque,
     queue: *anyopaque,
-    owns_lib: bool,
     lib: ?*anyopaque = null,
     cfg: MlaConfig,
 
@@ -249,7 +248,6 @@ pub const Dsv4Mla = struct {
             .allocator = allocator,
             .dev = dev,
             .queue = queue,
-            .owns_lib = shared_lib == null,
             .lib = if (shared_lib) |l| metal_shim.retain(l) else metal_shim.compileLibrary(
                 dev,
                 moe_kernel_msl.ptr,

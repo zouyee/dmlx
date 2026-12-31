@@ -74,10 +74,6 @@ pub const NativeFullAttnState = struct {
         self.tail_cap = 0;
     }
 
-    pub fn tailLen(self: *const NativeFullAttnState) i32 {
-        return self.offset;
-    }
-
     pub fn needsTailGrow(self: *const NativeFullAttnState, extra_rows: i32) bool {
         return (self.offset + extra_rows > self.tail_cap) or self.k_cache.isEmpty();
     }

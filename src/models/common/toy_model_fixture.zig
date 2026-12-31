@@ -96,7 +96,7 @@ pub const SafetensorsBuilder = struct {
     pub fn addBf16(self: *SafetensorsBuilder, name: []const u8, shape: []const usize, vals: []const f32) !void {
         const tmp = try self.alloc.alloc(u16, vals.len);
         defer self.alloc.free(tmp);
-        for (vals, tmp) |v, *d| d.* = sf.f32ToBf16(v);
+        sf.f32SliceToBf16(vals, tmp);
         try self.addRaw(name, "BF16", shape, std.mem.sliceAsBytes(tmp));
     }
 

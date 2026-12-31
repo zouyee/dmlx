@@ -832,9 +832,7 @@ pub const Qwen38NativeRunner = struct {
         const total_vis_rows: usize = if (vision_f32.len > 0 and hidden > 0) vision_f32.len / hidden else 0;
         if (total_vis_rows > 0) {
             vis_bf16 = try self.allocator.alloc(u16, total_vis_rows * hidden);
-            for (vision_f32[0 .. total_vis_rows * hidden], 0..) |v, idx| {
-                vis_bf16[idx] = st_mod.f32ToBf16(v);
-            }
+            st_mod.f32SliceToBf16(vision_f32[0 .. total_vis_rows * hidden], vis_bf16);
         }
 
         const rd: usize = self.cfg.rotaryDims();

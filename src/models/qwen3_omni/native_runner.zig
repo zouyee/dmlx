@@ -21,6 +21,7 @@ const expert_residency = @import("../common/expert_residency.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const generation = @import("../../generation.zig");
+const sampling_mod = @import("../../sampling.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const metrics_mod = @import("../../metrics.zig");
 const config_mod = @import("config.zig");
@@ -1140,7 +1141,7 @@ pub const Qwen3OmniNativeRunner = struct {
                     self.logits_bf16_scratch.ptr,
                 ) != 0) return error.Qwen3OmniNativeDecodeFailed;
                 st_mod.bf16SliceToF32(self.logits_bf16_scratch[0..vocab], row_f32[0..vocab]);
-                out_tokens[0][0] = native_spec.verifySampledToken(row_f32, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+                out_tokens[0][0] = sampling_mod.sampleFastF32(row_f32, p.temperature, p.top_k, p.top_p, p.rand);
             } else {
                 var out_id: u32 = 0;
                 if (omni_nv.qwen3_omni_native_decode_step_argmax(
@@ -1271,7 +1272,7 @@ pub const Qwen3OmniNativeRunner = struct {
             if (p_opt) |p| {
                 const dst = self.logits_f32_scratch.?;
                 st_mod.bf16SliceToF32(row[0..vocab], dst[0..vocab]);
-                out_tokens[bi][0] = native_spec.verifySampledToken(dst, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+                out_tokens[bi][0] = sampling_mod.sampleFastF32(dst, p.temperature, p.top_k, p.top_p, p.rand);
             } else {
                 out_tokens[bi][0] = argmaxBf16(row[0..vocab], null);
             }

@@ -597,6 +597,28 @@ pub inline fn f32ToBf16(val: f32) u16 {
     return @truncate(rounded >> 16);
 }
 
+/// f32 -> BF16 (round-to-nearest-even) conversion (8-wide SIMD).
+pub fn f32SliceToBf16(src: []const f32, dst: []u16) void {
+    std.debug.assert(src.len == dst.len);
+    const F32x8 = @Vector(8, f32);
+    const U32x8 = @Vector(8, u32);
+    const U16x8 = @Vector(8, u16);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const ones: U32x8 = @splat(1);
+    const bias: U32x8 = @splat(0x7fff);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const f: F32x8 = src[i..][0..8].*;
+        const bits: U32x8 = @bitCast(f);
+        const lsb = (bits >> shift16) & ones;
+        const rounded = bits +% bias +% lsb;
+        dst[i..][0..8].* = @as(U16x8, @truncate(rounded >> shift16));
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = f32ToBf16(src[i]);
+    }
+}
+
 pub inline fn f16ToF32(bits: u16) f32 {
     const h: f16 = @bitCast(bits);
     return @floatCast(h);

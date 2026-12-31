@@ -407,7 +407,6 @@ pub const Qwen4NativeRunner = struct {
             .use_cal = false,
             .online_greedy = false,
             .greedy_prune = false,
-            .reject_prune = false,
         });
         self.df2 = df2;
         self.max_draft_nodes = @min(@max(max_draft, 1), 7);

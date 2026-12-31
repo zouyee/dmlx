@@ -226,7 +226,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         df2_tap_shift: i32 = 0,
         embed_bf16_host: ?[]u16 = null,
         max_draft_nodes: usize = 7,
-        last_acc_len: usize = 0,
         full_attn_kv_bits: u8,
         max_seq_len: usize,
         pos: i32,
@@ -501,7 +500,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (self.df2) |df2| df2.reset();
             Ops.resetKv(self.eng);
             self.spec.reset();
-            self.last_acc_len = 0;
             self.pos = 0;
         }
 
@@ -648,7 +646,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const vocab = self.cfg.text.vocab_size;
             if (lp.len < vocab) return &.{};
             const b = self.allocator.alloc(u16, vocab) catch return &.{};
-            for (0..vocab) |vi| b[vi] = st_mod.f32ToBf16(lp[vi]);
+            st_mod.f32SliceToBf16(lp[0..vocab], b);
             return b;
         }
 
@@ -1144,63 +1142,82 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             exact_first_tok: *?u32,
             min_len: usize,
         ) ?usize {
-            var found = (self.prefix_l2.findAndLoad(self.allocator, tokens, true, true, min_len) catch return null) orelse return null;
-            defer found.deinit(self.allocator);
             const l2 = &(self.prefix_l2.store orelse return null);
-            const loaded = &found.meta;
-            const matched = loaded.tokens.len;
-
-            const is_paged_l2 = (loaded.header.n_sealed_blocks > 0);
-            if (is_paged_l2 and slot != 0) return null;
-            var runner_blob: []const u8 = loaded.extra_blob;
-            var need_kv_reset = false;
-            defer if (need_kv_reset) Ops.resetKv(self.eng);
-            if (is_paged_l2) {
-                if (!Ops.restorePagedL2(self.eng, self.allocator, l2, found.key_hash, loaded, &runner_blob)) return null;
-                need_kv_reset = true;
-            }
-
             const vocab = self.cfg.text.vocab_size;
-            var extra = l2_codec.readRunnerExtraBlob(
-                self.allocator,
-                runner_blob,
-                CABI_L2_MAGIC,
-                self.df2 != null,
-                vocab,
-                matched == tokens.len and out_logits_f32 != null,
-            ) catch return null;
-            defer extra.deinit(self.allocator);
+            for ([2]bool{ true, false }) |allow_exact| {
+                var found = (self.prefix_l2.findAndLoad(self.allocator, tokens, allow_exact, true, min_len) catch return null) orelse return null;
+                defer found.deinit(self.allocator);
+                const loaded = &found.meta;
+                const matched = loaded.tokens.len;
+                const is_exact = (matched == tokens.len);
 
-            if (!is_paged_l2) {
-                const snap_raw = kv_mod.KvSnapshot.deserialize(loaded.meta_blob) orelse return null;
-                defer snap_raw.deinit();
-                if (snap_raw.valid_len != @as(i32, @intCast(matched))) return null;
-                const opaque_snap: Traits.KvSnapshot = @ptrCast(snap_raw);
-                if (Ops.restoreKv(self.eng, @intCast(slot), opaque_snap) != 0) return null;
-                need_kv_reset = true;
-            }
-            if (self.df2) |df2| {
-                if (extra.ring) |*ring| {
-                    df2.restoreRing(slot, ring) catch return null;
+                const is_paged_l2 = (loaded.header.n_sealed_blocks > 0);
+                if (is_paged_l2 and slot != 0) {
+                    if (allow_exact and is_exact) continue;
+                    return null;
                 }
-            }
-            need_kv_reset = false;
-            pos_ptr.* = @intCast(matched);
-            metrics_mod.global.recordPrefixL2Hit();
-            std.log.info("[{s}] L2 NVMe prefix cache hit (slot {d}): reused {d}/{d} tokens (delta={d})", .{
-                Traits.log_tag,
-                slot,
-                matched,
-                tokens.len,
-                tokens.len - matched,
-            });
-            if (matched == tokens.len) {
-                if (out_logits_f32) |dst| {
-                    st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra.logits_raw)[0..vocab], dst[0..vocab]);
+                var runner_blob: []const u8 = loaded.extra_blob;
+                var need_kv_reset = false;
+                defer if (need_kv_reset) Ops.resetKv(self.eng);
+                if (is_paged_l2) {
+                    if (!Ops.restorePagedL2(self.eng, self.allocator, l2, found.key_hash, loaded, &runner_blob)) {
+                        if (allow_exact and is_exact) continue;
+                        return null;
+                    }
+                    need_kv_reset = true;
                 }
-                exact_first_tok.* = loaded.header.first_token_id;
+
+                var extra = l2_codec.readRunnerExtraBlob(
+                    self.allocator,
+                    runner_blob,
+                    CABI_L2_MAGIC,
+                    self.df2 != null,
+                    vocab,
+                    is_exact and out_logits_f32 != null,
+                ) catch {
+                    if (allow_exact and is_exact) continue;
+                    return null;
+                };
+                defer extra.deinit(self.allocator);
+
+                if (!is_paged_l2) {
+                    const snap_raw = kv_mod.KvSnapshot.deserialize(loaded.meta_blob) orelse {
+                        if (allow_exact and is_exact) continue;
+                        return null;
+                    };
+                    defer snap_raw.deinit();
+                    if (snap_raw.valid_len != @as(i32, @intCast(matched))) {
+                        if (allow_exact and is_exact) continue;
+                        return null;
+                    }
+                    const opaque_snap: Traits.KvSnapshot = @ptrCast(snap_raw);
+                    if (Ops.restoreKv(self.eng, @intCast(slot), opaque_snap) != 0) return null;
+                    need_kv_reset = true;
+                }
+                if (self.df2) |df2| {
+                    if (extra.ring) |*ring| {
+                        df2.restoreRing(slot, ring) catch return null;
+                    }
+                }
+                need_kv_reset = false;
+                pos_ptr.* = @intCast(matched);
+                metrics_mod.global.recordPrefixL2Hit();
+                std.log.info("[{s}] L2 NVMe prefix cache hit (slot {d}): reused {d}/{d} tokens (delta={d})", .{
+                    Traits.log_tag,
+                    slot,
+                    matched,
+                    tokens.len,
+                    tokens.len - matched,
+                });
+                if (is_exact) {
+                    if (out_logits_f32) |dst| {
+                        st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra.logits_raw)[0..vocab], dst[0..vocab]);
+                    }
+                    exact_first_tok.* = loaded.header.first_token_id;
+                }
+                return matched;
             }
-            return matched;
+            return null;
         }
 
         pub fn setCancelFlag(self: *Self, flag: ?*const std.atomic.Value(bool)) void {
@@ -1668,7 +1685,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             pos_ptr.* = base_pos + @as(i32, @intCast(acc_len));
             const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
             if (slot == 0) {
-                self.last_acc_len = acc_len;
                 if (prof) {
                     std.log.info("[{s}_spec] pos={d} L={d} acc={d} sam={d} draft_ms={d:.1} verify_ms={d:.1} obs_ms={d:.1} commit_ms={d:.1}", .{
                         Traits.log_tag,

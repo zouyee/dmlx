@@ -43,7 +43,6 @@ const NativeMuseVisBlock = struct {
     proj: NativeLinear = .{},
     fc1: NativeLinear = .{},
     fc2: NativeLinear = .{},
-    is_full_attention: bool = false,
 
     fn deinit(self: *NativeMuseVisBlock, rt: *MetalRuntime) void {
         nw.releaseOwnedMetalFields(self, rt);
@@ -114,9 +113,7 @@ pub const MuseGlimmerVisionNative = struct {
         var sbuf: [192]u8 = undefined;
         for (0..cfg.vision.num_hidden_layers) |li| {
             const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.layers.{d}", .{li});
-            var blk = NativeMuseVisBlock{
-                .is_full_attention = cfg.vision.isFullAttention(li),
-            };
+            var blk = NativeMuseVisBlock{};
             errdefer blk.deinit(rt);
             blk.norm1 = try NativeLN.loadWithBias(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm1", .{lp}));
             blk.norm2 = try NativeLN.loadWithBias(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm2", .{lp}));

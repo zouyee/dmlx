@@ -106,10 +106,23 @@ pub fn NativeQ4For(comptime ViewT: type) type {
 pub fn argmaxF32(logits: []const f32) u32 {
     var best_id: u32 = 0;
     var best_val: f32 = -std.math.inf(f32);
-    for (logits, 0..) |val, idx| {
-        if (val > best_val) {
-            best_val = val;
-            best_id = @intCast(idx);
+    const F32x8 = @Vector(8, f32);
+    var i: usize = 0;
+    while (i + 8 <= logits.len) : (i += 8) {
+        const v: F32x8 = logits[i..][0..8].*;
+        if (@reduce(.Max, v) > best_val) {
+            inline for (0..8) |lane| {
+                if (v[lane] > best_val) {
+                    best_val = v[lane];
+                    best_id = @intCast(i + lane);
+                }
+            }
+        }
+    }
+    while (i < logits.len) : (i += 1) {
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best_id = @intCast(i);
         }
     }
     return best_id;
@@ -118,12 +131,30 @@ pub fn argmaxF32(logits: []const f32) u32 {
 pub fn argmaxBf16(row: []const u16, dst_f32: ?[]f32) u32 {
     var best_id: u32 = 0;
     var best_val: f32 = -std.math.inf(f32);
-    for (row, 0..) |raw, v| {
-        const f: f32 = @bitCast(@as(u32, raw) << 16);
-        if (dst_f32) |dst| dst[v] = f;
+    const U16x8 = @Vector(8, u16);
+    const U32x8 = @Vector(8, u32);
+    const F32x8 = @Vector(8, f32);
+    const shift16: @Vector(8, u5) = @splat(16);
+    var i: usize = 0;
+    while (i + 8 <= row.len) : (i += 8) {
+        const h: U16x8 = row[i..][0..8].*;
+        const v: F32x8 = @bitCast(@as(U32x8, h) << shift16);
+        if (dst_f32) |dst| dst[i..][0..8].* = v;
+        if (@reduce(.Max, v) > best_val) {
+            inline for (0..8) |lane| {
+                if (v[lane] > best_val) {
+                    best_val = v[lane];
+                    best_id = @intCast(i + lane);
+                }
+            }
+        }
+    }
+    while (i < row.len) : (i += 1) {
+        const f: f32 = @bitCast(@as(u32, row[i]) << 16);
+        if (dst_f32) |dst| dst[i] = f;
         if (f > best_val) {
             best_val = f;
-            best_id = @intCast(v);
+            best_id = @intCast(i);
         }
     }
     return best_id;
@@ -245,7 +276,7 @@ pub fn loadLinearFromSpec(
     const tmp = try scratch_alloc.alloc(f32, spec.rows * spec.cols);
     defer scratch_alloc.free(tmp);
     try DequantPolicy.dequantRowsF32(store, pool, spec, 0, spec.rows, tmp, scratch_alloc);
-    for (tmp, dst_bf16) |v, *d| d.* = sf.f32ToBf16(v);
+    sf.f32SliceToBf16(tmp, dst_bf16);
     return out;
 }
 
@@ -447,7 +478,7 @@ fn loadPerExpertStackedLinear(
             try store.safetensors.preadInto(pool, sp.weightName(), std.mem.sliceAsBytes(slice));
         } else {
             try DequantPolicy.dequantRowsF32(store, pool, &sp, 0, rows_per_exp, tmp, scratch_alloc);
-            for (tmp, slice) |v, *d| d.* = sf.f32ToBf16(v);
+            sf.f32SliceToBf16(tmp, slice);
         }
     }
     return out;

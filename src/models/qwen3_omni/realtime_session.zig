@@ -553,9 +553,7 @@ pub const Qwen3OmniRealtimeSession = struct {
                 const a_f32 = try a_emb.dataSlice(f32);
                 const n_audio_rows: usize = a_f32.len / h_dim;
                 const use_n = @min(span.len, n_audio_rows);
-                for (0..use_n * h_dim) |idx| {
-                    cur_embeds[span.start * h_dim + idx] = f32ToBf16(a_f32[idx]);
-                }
+                st_conv.f32SliceToBf16(a_f32[0 .. use_n * h_dim], cur_embeds[span.start * h_dim ..][0 .. use_n * h_dim]);
             }
         }
 
@@ -1009,12 +1007,12 @@ fn addBf16Vec1024(a: *const [1024]u16, b: *const [1024]u16, dst: *[1024]u16) voi
 }
 
 fn bf16SliceToF32(src: []const u16, dst: []f32) void {
-    for (src, dst) |s, *d| d.* = bf16ToF32(s);
+    st_conv.bf16SliceToF32(src, dst);
 }
 
 fn f32SliceToBf16(allocator: std.mem.Allocator, src: []const f32) ![]u16 {
     const out = try allocator.alloc(u16, src.len);
-    for (src, out) |s, *d| d.* = f32ToBf16(s);
+    st_conv.f32SliceToBf16(src, out);
     return out;
 }
 

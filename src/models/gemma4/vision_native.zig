@@ -226,7 +226,6 @@ pub fn patchifyGemma4(
 
 const NativeLinear = vw.VisionLinear;
 const NativeNorm = vw.VisionNorm;
-const loadRaw = nw.loadRawBuf;
 
 const Gemma4VisBlock = struct {
     input_ln: NativeNorm = .{},

@@ -143,8 +143,7 @@ const MuseTraits = struct {
                     const end = @min(start + chunk_rows, ctx.vocab);
                     for (start..end) |tid| {
                         ctx.emb.dequantRowF32(@intCast(tid), ctx.vocab, ctx.h, 1.0, row);
-                        const dst_row = ctx.dst[tid * ctx.h .. (tid + 1) * ctx.h];
-                        for (row, 0..) |v, c| dst_row[c] = st_mod.f32ToBf16(v);
+                        st_mod.f32SliceToBf16(row, ctx.dst[tid * ctx.h .. (tid + 1) * ctx.h]);
                     }
                 }
             };

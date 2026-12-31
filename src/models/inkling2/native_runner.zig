@@ -941,9 +941,7 @@ pub const Inkling2NativeRunner = struct {
         self.embed_norm_f32 = norm_f32;
         // Measured M4 Pro Inkling2 verify cost curve (draft ~3.8ms + c0 ~16.4ms + c1 ~3.60ms/row
         // across 52 loop visits): expands to L=6..8 on confident code and shrinks to L=3..4 on prose.
-        // Under calibrated prior est_p on lossless rejection (uninflated q), reject_per_row_ms=2.50
-        // avoids double-penalizing depth 3..6 and lifts T>0 code throughput past 80 tok/s.
-        df2.setVerifyCostModel(.{ .base_ms = 22.0, .per_row_ms = 4.30, .reject_per_row_ms = 2.50 });
+        df2.setVerifyCostModel(.{ .base_ms = 22.0, .per_row_ms = 4.30 });
         self.df2 = df2;
         self.max_draft_nodes = @max(1, @min(max_draft_nodes, 7));
         self.spec.setMaxNodes(self.max_draft_nodes);
@@ -1498,9 +1496,7 @@ pub const Inkling2NativeRunner = struct {
         const total_vis_rows: usize = if (vision_f32.len > 0 and hidden > 0) vision_f32.len / hidden else 0;
         if (total_vis_rows > 0) {
             vis_bf16 = try self.allocator.alloc(u16, total_vis_rows * hidden);
-            for (vision_f32[0 .. total_vis_rows * hidden], 0..) |v, idx| {
-                vis_bf16[idx] = st_mod.f32ToBf16(v);
-            }
+            st_mod.f32SliceToBf16(vision_f32[0 .. total_vis_rows * hidden], vis_bf16);
         }
 
         const is_new_prompt = (self.visits[0].cache_offset == 0);
@@ -1709,7 +1705,6 @@ pub const Inkling2NativeRunner = struct {
 
         var verify_ids: [16]u32 = undefined;
         var parents: [16]i32 = undefined;
-        var depths: [16]i32 = undefined;
         const L = native_spec.buildVerifyTree(
             anchor_tok,
             draft_toks[0..n_draft],
@@ -1718,7 +1713,7 @@ pub const Inkling2NativeRunner = struct {
             @min(@as(usize, 16), out_tokens.len),
             &verify_ids,
             &parents,
-            &depths,
+            null,
             0,
         );
 
@@ -1750,47 +1745,17 @@ pub const Inkling2NativeRunner = struct {
             return error.Inkling2NativeVerifyFailed;
         }
 
-        // Lossless acceptance walk along the verified tree (greedy or exact sampled).
-        const vocab = self.cfg.unpadded_vocab_size;
-        const logits_base: ?[*]const f32 = if (vout.logits_f32) |ptr| @ptrCast(@alignCast(ptr)) else null;
+        // Lossless acceptance walk along the verified tree (greedy or exact GPU-sampled).
         var accepted_path: [16]i32 = undefined;
-        var acc_len: usize = 0;
-        if (vout.gpu_committed != 0 and vout.acc_len >= 1) {
-            acc_len = native_spec.resolveAcceptedPath(
-                vout.acc_len,
-                &vout.accepted_path,
-                verify_ids[0..L],
-                parents[0..L],
-                vout.argmax_ids[0..L],
-                accepted_path[0..L],
-                out_tokens[0..L],
-            );
-        } else {
-            const cap_out = @min(out_tokens.len, L);
-            var cur_row: usize = 0;
-            while (acc_len < cap_out) {
-                accepted_path[acc_len] = @intCast(cur_row);
-                const pred: u32 = if (use_gpu_sample)
-                    @intCast(@max(vout.argmax_ids[cur_row], 0))
-                else if (sample_params) |p| blk_s: {
-                    if (p.temperature <= 0.0) break :blk_s @intCast(vout.argmax_ids[cur_row]);
-                    const lb = logits_base orelse return error.Inkling2NativeVerifyFailed;
-                    const row = lb[cur_row * vocab .. (cur_row + 1) * vocab];
-                    const pos_u64: u64 = @intCast(@max(cur_pos + depths[cur_row], 0));
-                    break :blk_s native_spec.verifySampledTokenKeyed(row, p.temperature, p.top_k, p.top_p, round_seed, pos_u64);
-                } else @intCast(vout.argmax_ids[cur_row]);
-                out_tokens[acc_len] = pred;
-                acc_len += 1;
-                var next_row: ?usize = null;
-                for (cur_row + 1..L) |r| {
-                    if (parents[r] == @as(i32, @intCast(cur_row)) and verify_ids[r] == pred) {
-                        next_row = r;
-                        break;
-                    }
-                }
-                cur_row = next_row orelse break;
-            }
-        }
+        const acc_len = native_spec.resolveAcceptedPath(
+            if (vout.gpu_committed != 0) vout.acc_len else 0,
+            &vout.accepted_path,
+            verify_ids[0..L],
+            parents[0..L],
+            vout.argmax_ids[0..L],
+            accepted_path[0..L],
+            out_tokens[0..L],
+        );
 
         // Kick DFlash2 tap observation before commit_tree so the draft ring update
         // overlaps with target KV/conv commit on the shared Metal queue.

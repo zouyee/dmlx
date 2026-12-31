@@ -629,13 +629,11 @@ pub const OnlineDraftCalibrator = struct {
 pub const VerifyCostModel = struct {
     base_ms: f32 = 0.0,
     per_row_ms: f32 = 0.0,
-    reject_per_row_ms: f32 = 0.0,
     over8_bump_ms: f32 = 0.0,
     greedy_tau: f32 = 0.0,
     use_cal: bool = true,
     online_greedy: bool = true,
     greedy_prune: bool = true,
-    reject_prune: bool = true,
     cal_override: ?*const DraftCalibration = null,
 
     pub fn enabled(self: VerifyCostModel) bool {

@@ -115,18 +115,6 @@ pub fn computePositionIds(
 
 /// Interleaved frequency selector: slot j takes channel (j mod 3) within its
 /// section run. Mirrors `_interleaved_position_selector` in rope_utils.py.
-pub fn interleavedPositionSelector(mrope_section: [3]u32, comptime freq_dim: usize) [freq_dim]u2 {
-    var selector: [freq_dim]u2 = @splat(0);
-    inline for (1..3) |dim| {
-        const limit = @min(@as(usize, mrope_section[dim]) * 3, freq_dim);
-        var idx: usize = dim;
-        while (idx < limit) : (idx += 3) selector[idx] = dim;
-    }
-    return selector;
-}
-
-/// Runtime-freq_dim variant of interleavedPositionSelector (rotary dims come
-/// from the parsed config, not a comptime constant). Writes `out.len` slots.
 pub fn interleavedPositionSelectorRuntime(mrope_section: [3]u32, out: []u2) void {
     @memset(out, 0);
     for (1..3) |dim| {
@@ -205,20 +193,11 @@ test "computePositionIds: text-only" {
     try testing.expectEqual(@as(i32, 0), res.rope_delta);
 }
 
-test "interleavedPositionSelector: [11,11,10] over 32 slots" {
-    const sel = interleavedPositionSelector(.{ 11, 11, 10 }, 32);
+test "interleavedPositionSelectorRuntime: [11,11,10] and truncated sections" {
+    var sel32: [32]u2 = undefined;
+    interleavedPositionSelectorRuntime(.{ 11, 11, 10 }, &sel32);
     const expected = [32]u2{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1 };
-    try testing.expectEqual(expected, sel);
-}
-
-test "interleavedPositionSelectorRuntime agrees with the comptime variant" {
-    const section = [3]u32{ 11, 11, 10 };
-    inline for (.{ 1, 4, 32, 48 }) |freq_dim| {
-        var buf: [freq_dim]u2 = undefined;
-        interleavedPositionSelectorRuntime(section, &buf);
-        try testing.expectEqual(interleavedPositionSelector(section, freq_dim), buf);
-    }
-    // Non-default sections, incl. truncation when section*3 exceeds freq_dim.
+    try testing.expectEqual(expected, sel32);
     var buf4: [4]u2 = undefined;
     interleavedPositionSelectorRuntime(.{ 8, 8, 16 }, &buf4);
     try testing.expectEqual([4]u2{ 0, 1, 2, 0 }, buf4);

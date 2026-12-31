@@ -19,7 +19,7 @@ const dual_sam_mod = @import("../../engine/dual_sam.zig");
 const mtp_ctrl = @import("../../engine/mtp_depth_controller.zig");
 const metrics_mod = @import("../../metrics.zig");
 const runtime_config = @import("../../runtime_config.zig");
-const draft_tree_mod = @import("draft_tree.zig");
+const sampling_mod = @import("../../sampling.zig");
 pub const native_cal = @import("native_calibration.zig");
 
 pub const DualSam = dual_sam_mod.DualSam;
@@ -525,11 +525,6 @@ pub const NativeSpecPlanner = struct {
     }
 };
 
-pub const SampledTokenResult = struct {
-    token: u32,
-    accepted: bool,
-};
-
 pub fn initBatchSeeds(sample_params: ?[]const generation.NativeSampleParams, seeds: []u64) void {
     @memset(seeds, 0);
     if (sample_params) |ps| {
@@ -555,170 +550,6 @@ pub fn extractPairTempsTopP(sample_params: ?[]const generation.NativeSampleParam
             if (p1.top_p > 0.0 and p1.top_p <= 1.0) p1.top_p else 1.0,
         },
     };
-}
-
-const TopKTopPState = struct {
-    top_vals: [256]f32,
-    top_ids: [256]u32,
-    probs: [256]f32,
-    eff_len: usize,
-    eff_sum: f32,
-    inv_t: f32,
-    max_v: f32,
-    valid: bool,
-};
-
-fn prepareTopKTopP(logits: []const f32, temperature: f32, top_k_raw: usize, top_p: f32) TopKTopPState {
-    const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
-    const k_lim: usize = @min(logits.len, if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64);
-
-    var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
-    var top_ids: [256]u32 = .{0} ** 256;
-    var min_val: f32 = -std.math.inf(f32);
-    var min_idx: usize = 0;
-
-    for (logits, 0..) |v, idx| {
-        if (v > min_val) {
-            top_vals[min_idx] = v;
-            top_ids[min_idx] = @intCast(idx);
-            min_val = top_vals[0];
-            min_idx = 0;
-            for (1..k_lim) |j| {
-                if (top_vals[j] < min_val) {
-                    min_val = top_vals[j];
-                    min_idx = j;
-                }
-            }
-        }
-    }
-
-    for (1..k_lim) |i| {
-        const key_v = top_vals[i];
-        const key_id = top_ids[i];
-        var j = i;
-        while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
-            top_vals[j] = top_vals[j - 1];
-            top_ids[j] = top_ids[j - 1];
-        }
-        top_vals[j] = key_v;
-        top_ids[j] = key_id;
-    }
-
-    const max_v = top_vals[0];
-    var probs: [256]f32 = undefined;
-    var sum: f32 = 0.0;
-    for (0..k_lim) |i| {
-        const p = @exp((top_vals[i] - max_v) * inv_t);
-        probs[i] = p;
-        sum += p;
-    }
-    if (sum <= 0.0 or !std.math.isFinite(sum)) {
-        return .{ .top_vals = top_vals, .top_ids = top_ids, .probs = probs, .eff_len = 1, .eff_sum = 0.0, .inv_t = inv_t, .max_v = max_v, .valid = false };
-    }
-
-    var eff_len: usize = k_lim;
-    if (top_p > 0.0 and top_p < 1.0) {
-        var cum: f32 = 0.0;
-        for (0..k_lim) |i| {
-            cum += probs[i] / sum;
-            if (cum >= top_p) {
-                eff_len = i + 1;
-                break;
-            }
-        }
-    }
-
-    var eff_sum: f32 = 0.0;
-    for (0..eff_len) |i| eff_sum += probs[i];
-    const valid = eff_sum > 0.0 and std.math.isFinite(eff_sum);
-    return .{
-        .top_vals = top_vals,
-        .top_ids = top_ids,
-        .probs = probs,
-        .eff_len = eff_len,
-        .eff_sum = eff_sum,
-        .inv_t = inv_t,
-        .max_v = max_v,
-        .valid = valid,
-    };
-}
-
-/// Exact target-distribution sampler using keyed Gumbel-Max (`draft_tree.keyedGumbel`)
-/// so host-side verification couples bit-for-bit with `selectTreeBestFirstHostDirectCostWithChain`.
-pub fn verifySampledTokenKeyed(
-    logits: []const f32,
-    temperature: f32,
-    top_k_raw: usize,
-    top_p: f32,
-    seed: u64,
-    pos: u64,
-) u32 {
-    if (logits.len == 0) return 0;
-    const st = prepareTopKTopP(logits, temperature, top_k_raw, top_p);
-    if (!st.valid) return st.top_ids[0];
-    const log_eff_sum = @log(st.eff_sum);
-
-    var best_s: f32 = -std.math.inf(f32);
-    var best_tok: u32 = st.top_ids[0];
-    for (0..st.eff_len) |i| {
-        const lp = (st.top_vals[i] - st.max_v) * st.inv_t - log_eff_sum;
-        const g = lp + draft_tree_mod.keyedGumbel(seed, pos, st.top_ids[i]);
-        if (g > best_s) {
-            best_s = g;
-            best_tok = st.top_ids[i];
-        }
-    }
-    return best_tok;
-}
-
-/// Lossless 1-hot speculative rejection sampling over a single target logit row.
-pub fn verifySampledToken(
-    logits: []const f32,
-    draft_tok: ?u32,
-    temperature: f32,
-    top_k_raw: usize,
-    top_p: f32,
-    rand: std.Random,
-) SampledTokenResult {
-    if (logits.len == 0) return .{ .token = draft_tok orelse 0, .accepted = false };
-    var st = prepareTopKTopP(logits, temperature, top_k_raw, top_p);
-    if (!st.valid) {
-        const tok = st.top_ids[0];
-        return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
-    }
-    const inv_eff = 1.0 / st.eff_sum;
-    for (0..st.eff_len) |i| st.probs[i] *= inv_eff;
-
-    var exclude_idx: ?usize = null;
-    if (draft_tok) |d| {
-        for (0..st.eff_len) |i| {
-            if (st.top_ids[i] == d) {
-                if (rand.float(f32) < st.probs[i]) return .{ .token = d, .accepted = true };
-                exclude_idx = i;
-                break;
-            }
-        }
-    }
-
-    var rem_sum: f32 = 0.0;
-    for (0..st.eff_len) |i| {
-        if (exclude_idx != null and i == exclude_idx.?) continue;
-        rem_sum += st.probs[i];
-    }
-    if (rem_sum <= 0.0) {
-        const tok = if (exclude_idx) |ei| st.top_ids[ei] else st.top_ids[0];
-        return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
-    }
-
-    var r = rand.float(f32) * rem_sum;
-    var last_valid: u32 = st.top_ids[0];
-    for (0..st.eff_len) |i| {
-        if (exclude_idx != null and i == exclude_idx.?) continue;
-        last_valid = st.top_ids[i];
-        r -= st.probs[i];
-        if (r <= 0.0) return .{ .token = last_valid, .accepted = false };
-    }
-    return .{ .token = last_valid, .accepted = false };
 }
 
 pub const EffectiveSample = struct {
@@ -883,7 +714,7 @@ pub fn plainStepFallback(
     if (sample_params) |p| {
         const logits = try runner.spec.ensureLogitsScratch(vocab_size);
         _ = try runner.forwardTokens(&one, logits);
-        out_tokens[0] = verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+        out_tokens[0] = sampling_mod.sampleFastF32(logits, p.temperature, p.top_k, p.top_p, p.rand);
     } else {
         out_tokens[0] = try runner.forwardTokens(&one, null);
     }
@@ -992,50 +823,6 @@ test "NativeSpecPlanner queryWideBypass promotes >=12 and clamps 8..11 to 7" {
         NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
     );
     try std.testing.expectEqual(@as(usize, 7), small_buf);
-}
-
-test "verifySampledToken preserves exact target distribution for any 1-hot draft proposal" {
-    const logits = [_]f32{ 2.0, 1.2, 0.5, -0.3, -2.0, -5.0 };
-    const temp: f32 = 0.8;
-    const top_k: usize = 4;
-    const top_p: f32 = 0.95;
-
-    // Reference exact top-k=4, top-p=0.95 distribution.
-    var expected: [6]f64 = .{0} ** 6;
-    var sum: f64 = 0.0;
-    for (0..4) |i| {
-        expected[i] = @exp((@as(f64, logits[i]) - @as(f64, logits[0])) / @as(f64, temp));
-        sum += expected[i];
-    }
-    var cum: f64 = 0.0;
-    var eff_len: usize = 4;
-    for (0..4) |i| {
-        cum += expected[i] / sum;
-        if (cum >= top_p) {
-            eff_len = i + 1;
-            break;
-        }
-    }
-    var eff_sum: f64 = 0.0;
-    for (0..eff_len) |i| eff_sum += expected[i];
-    for (0..6) |i| expected[i] = if (i < eff_len) expected[i] / eff_sum else 0.0;
-
-    // Verify marginal distribution matches exact target for high-prob draft (0),
-    // medium-prob draft (1), low-prob draft (2), and out-of-support draft (5).
-    const drafts = [_]?u32{ 0, 1, 2, 5, null };
-    const trials: usize = 60_000;
-    for (drafts) |d| {
-        var prng = std.Random.DefaultPrng.init(0x5eed1234);
-        var counts: [6]usize = .{0} ** 6;
-        for (0..trials) |_| {
-            const res = verifySampledToken(&logits, d, temp, top_k, top_p, prng.random());
-            counts[res.token] += 1;
-        }
-        for (0..6) |i| {
-            const emp = @as(f64, @floatFromInt(counts[i])) / @as(f64, @floatFromInt(trials));
-            try std.testing.expect(@abs(emp - expected[i]) < 0.008);
-        }
-    }
 }
 
 test "observeRoundWithCal handles full 7-of-7 acceptance without integer overflow" {

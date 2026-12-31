@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const runtime_config = @import("../../runtime_config.zig");
+const sf = @import("../../native_loader/safetensors.zig");
 
 /// System-RAM-adaptive byte budget for host-memory prefix KV snapshots.
 /// Honors `DMLX_PREFIX_CACHE_MB` when set (`0` disables prefix caching).
@@ -414,10 +415,7 @@ pub const DeferredPrefixSave = struct {
         self.first_tok = first_tok;
         if (logits_f32) |lp| {
             if (allocator.alloc(u16, lp.len)) |lbuf| {
-                for (lp, 0..) |v, i| {
-                    const bits: u32 = @bitCast(v);
-                    lbuf[i] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
-                }
+                sf.f32SliceToBf16(lp, lbuf);
                 self.logits_bf16 = lbuf;
             } else |_| {}
         }

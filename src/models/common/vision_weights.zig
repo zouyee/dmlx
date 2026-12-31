@@ -229,6 +229,11 @@ pub fn fillRope2d(
     const rot_dim = head_dim / 2;
     const n_freq = rot_dim / 2;
     const rot_f64: f64 = @floatFromInt(rot_dim);
+    var inv_freqs: [128]f64 = undefined;
+    std.debug.assert(n_freq <= inv_freqs.len);
+    for (0..n_freq) |j| {
+        inv_freqs[j] = 1.0 / std.math.pow(f64, @as(f64, theta), (2.0 * @as(f64, @floatFromInt(j))) / rot_f64);
+    }
     var cursor: usize = 0;
     for (0..t) |_| {
         for (0..h) |gy| {
@@ -237,7 +242,7 @@ pub fn fillRope2d(
                 const a0_pos: f64 = @floatFromInt(if (x_first) gx else gy);
                 const a1_pos: f64 = @floatFromInt(if (x_first) gy else gx);
                 for (0..n_freq) |j| {
-                    const inv_freq = 1.0 / std.math.pow(f64, @as(f64, theta), (2.0 * @as(f64, @floatFromInt(j))) / rot_f64);
+                    const inv_freq = inv_freqs[j];
                     const a0: f32 = @floatCast(a0_pos * inv_freq);
                     const a1: f32 = @floatCast(a1_pos * inv_freq);
                     cos_dst[off + j] = @cos(a0);
