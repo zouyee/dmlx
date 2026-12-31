@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
+const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
 const sf = @import("../../native_loader/safetensors.zig");
 
 const Buf = rt_mod.Buf;
@@ -183,26 +184,16 @@ pub fn dequantizeQ8Gs32HeadsToBf16(
     used_rows: usize,
     head_dim: usize,
 ) void {
-    const n_groups = head_dim >> 5;
-    for (0..n_kv_heads) |h| {
-        const dst_h = dst_bf16_bytes + h * dst_head_stride_elems * 2;
-        const src_dh = src_data + h * src_cap * head_dim;
-        const src_mh = src_meta_u16 + h * src_cap * n_groups * 2;
-        for (0..used_rows) |r| {
-            const dst_r = dst_h + r * head_dim * 2;
-            const d_r = src_dh + r * head_dim;
-            const m_r = src_mh + r * n_groups * 2;
-            for (0..n_groups) |g| {
-                const sc = sf.bf16ToF32(m_r[g * 2]);
-                const lo = sf.bf16ToF32(m_r[g * 2 + 1]);
-                const base = g * 32;
-                for (0..32) |i| {
-                    const bf = sf.f32ToBf16(@as(f32, @floatFromInt(d_r[base + i])) * sc + lo);
-                    std.mem.writeInt(u16, (dst_r + (base + i) * 2)[0..2], bf, .little);
-                }
-            }
-        }
-    }
+    kv_mod.dequantizeQ8Gs32HeadsToBf16Bytes(
+        dst_bf16_bytes,
+        dst_head_stride_elems,
+        src_data,
+        @ptrCast(src_meta_u16),
+        src_cap,
+        n_kv_heads,
+        used_rows,
+        head_dim,
+    );
 }
 
 /// Quantize strided `[n_kv_heads, used_rows, head_dim]` BF16 bytes into
@@ -217,38 +208,16 @@ pub fn quantizeBf16HeadsToQ8Gs32(
     used_rows: usize,
     head_dim: usize,
 ) void {
-    const n_groups = head_dim >> 5;
-    for (0..n_kv_heads) |h| {
-        const src_h = src_bf16_bytes + h * src_head_stride_elems * 2;
-        const dst_dh = dst_data + h * dst_cap * head_dim;
-        const dst_mh = dst_meta_u16 + h * dst_cap * n_groups * 2;
-        for (0..used_rows) |r| {
-            const s_r = src_h + r * head_dim * 2;
-            const d_r = dst_dh + r * head_dim;
-            const m_r = dst_mh + r * n_groups * 2;
-            for (0..n_groups) |g| {
-                const base = g * 32;
-                var vals: [32]f32 = undefined;
-                var lo: f32 = std.math.inf(f32);
-                var hi: f32 = -std.math.inf(f32);
-                for (0..32) |i| {
-                    const bf = std.mem.readInt(u16, (s_r + (base + i) * 2)[0..2], .little);
-                    const v = sf.bf16ToF32(bf);
-                    vals[i] = v;
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
-                }
-                const sc: f32 = if (hi > lo) (hi - lo) / 255.0 else 0.0;
-                const inv: f32 = if (sc > 0.0) 1.0 / sc else 0.0;
-                m_r[g * 2] = sf.f32ToBf16(sc);
-                m_r[g * 2 + 1] = sf.f32ToBf16(lo);
-                for (0..32) |i| {
-                    const q = @as(i32, @intFromFloat(@round((vals[i] - lo) * inv)));
-                    d_r[base + i] = @intCast(std.math.clamp(q, 0, 255));
-                }
-            }
-        }
-    }
+    kv_mod.quantizeBf16HeadsToQ8Gs32Bytes(
+        src_bf16_bytes,
+        src_head_stride_elems,
+        dst_data,
+        @ptrCast(dst_meta_u16),
+        dst_cap,
+        n_kv_heads,
+        used_rows,
+        head_dim,
+    );
 }
 
 test "kv_slab Q8_GS32 quantize/dequantize round-trip preserves BF16 values" {

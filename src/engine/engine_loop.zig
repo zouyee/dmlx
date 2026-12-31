@@ -642,11 +642,12 @@ pub const EngineLoop = struct {
     /// Select an empty batch slot for an incoming prompt:
     ///   1. When `prefer_non_zero` is set (chunked interleaved sampled prefill),
     ///      pick an empty non-zero slot first (matching affinity if possible).
-    ///   2. Long prompts (>4096 tokens) prefer slot 0 (which owns PagedKvStore/L2)
-    ///      whenever slot 0 is free, preventing long agents from staying pinned on
-    ///      non-zero dense slots after an initial overlap.
-    ///   3. Otherwise, pick an empty slot whose previous prefix fingerprint matches
-    ///      `prompt_hash` so concurrent agents keep hitting their own slot's cache.
+    ///   2. Otherwise, pick an empty slot whose previous prefix fingerprint matches
+    ///      `prompt_hash` so concurrent agents keep hitting their own warm slot
+    ///      cache (e.g. non-0 dense/non-QSA snapshots) instead of being forcibly
+    ///      migrated mid-conversation.
+    ///   3. New long prompts (>4096 tokens) without an existing slot affinity prefer
+    ///      slot 0 (which owns PagedKvStore/L2) whenever slot 0 is free.
     ///   4. Fallback to the lowest-index empty slot.
     fn selectBatchSlot(
         empty_mask: []const bool,
@@ -667,12 +668,12 @@ pub const EngineLoop = struct {
             }
             return if (empty_mask[0]) 0 else null;
         }
-        if (prompt_len > 4096 and empty_mask[0]) return 0;
         if (prompt_hash != 0) {
             for (0..empty_mask.len) |s| {
                 if (empty_mask[s] and slot_hashes[s] == prompt_hash) return s;
             }
         }
+        if (prompt_len > 4096 and empty_mask[0]) return 0;
         for (0..empty_mask.len) |s| {
             if (empty_mask[s]) return s;
         }
@@ -1533,11 +1534,15 @@ test "EngineLoop.selectBatchSlot preserves prefix affinity across concurrent age
     const h_new = EngineLoop.promptPrefixFingerprint(&.{ 42, 43, 44 });
     try std.testing.expectEqual(@as(?usize, 0), EngineLoop.selectBatchSlot(&all_empty, &active_hashes, h_new, 8192, false));
 
-    // A long prompt previously placed on slot 1 migrates back to slot 0 once slot 0
-    // is free so it engages PagedKvStore / L2 instead of staying trapped on slot 1.
+    // A long prompt whose previous turns already ran on slot 1 keeps its slot-1
+    // affinity when both slots are empty so it reuses slot-1 warm cache instead
+    // of causing a cross-slot cold prefill on slot 0 (and evicting pi off slot 0).
     const swapped_hashes = [_]u64{ h_pi, h_codex };
-    try std.testing.expectEqual(@as(?usize, 0), EngineLoop.selectBatchSlot(&all_empty, &swapped_hashes, h_codex, 8192, false));
+    try std.testing.expectEqual(@as(?usize, 1), EngineLoop.selectBatchSlot(&all_empty, &swapped_hashes, h_codex, 8192, false));
     try std.testing.expectEqual(@as(?usize, 1), EngineLoop.selectBatchSlot(&all_empty, &swapped_hashes, h_codex, 2400, false));
+    try std.testing.expectEqual(@as(?usize, 0), EngineLoop.selectBatchSlot(&all_empty, &swapped_hashes, h_pi, 2400, false));
+    // A brand-new long prompt with no matching affinity still prefers slot 0.
+    try std.testing.expectEqual(@as(?usize, 0), EngineLoop.selectBatchSlot(&all_empty, &swapped_hashes, h_new, 8192, false));
 
     // Chunked sampled prefill prefers non-zero slot when available.
     try std.testing.expectEqual(@as(?usize, 1), EngineLoop.selectBatchSlot(&all_empty, &zero_hashes, h_new, 2048, true));

@@ -3187,7 +3187,8 @@ fn verifyTreeBatchImpl(
         if (e.ple_worker.wait() != 0) return -1;
     }
 
-    if (skip_argmax and !do_prof) {
+    const deferred_cb = (skip_argmax and !do_prof);
+    if (deferred_cb) {
         e.pending_cb = cb;
         e.pending_enc = enc;
         cb = null;
@@ -3227,7 +3228,9 @@ fn verifyTreeBatchImpl(
         }
     }
 
-    out.gpu_ms = vc.nowMs() - t0;
+    // When `deferred_cb` holds the unsubmitted CB for `sampleLmHeadImpl`, avoid
+    // recording CPU-only encoding time (~1-2 ms) as GPU latency.
+    out.gpu_ms = if (deferred_cb) 0.0 else (vc.nowMs() - t0);
     for (0..Q4_MAX_SLOTS) |d| {
         if (def_consumed[d]) {
             e.deferred_gdn[d].valid = false;

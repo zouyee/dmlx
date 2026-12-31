@@ -1179,6 +1179,7 @@ pub const Qwen4NativeRunner = struct {
             .verify_ids = &verify_ids,
             .cap_out = @intCast(@min(out_tokens.len, L)),
         };
+        const verify_t0 = if (sample_params != null) vc.nowMs() else 0.0;
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree(self.eng, &vinp, &vout) != 0) {
             return error.Qwen4NativeVerifyFailed;
@@ -1205,6 +1206,7 @@ pub const Qwen4NativeRunner = struct {
                 if (has_reject_rows) @ptrCast(&reject_rows) else null,
                 &pred_ids,
             ) != 0) return error.Qwen4NativeVerifyFailed;
+            vout.gpu_ms = vc.nowMs() - verify_t0;
             if (qwen4_nv.qwen4_native_last_gpu_commit(self.eng, &vout.acc_len, &vout.accepted_path) != 0) {
                 vout.gpu_committed = 1;
             }
@@ -1929,6 +1931,7 @@ pub const Qwen4NativeRunner = struct {
             total_S += L;
         }
 
+        const verify_t0 = if (eff_sample_params != null) vc.nowMs() else 0.0;
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree_batch(self.eng, &vinps, @intCast(B), &vout) != 0) {
             return error.Qwen4NativeVerifyFailed;
@@ -1972,6 +1975,7 @@ pub const Qwen4NativeRunner = struct {
                 &pos_all,
                 &pred_ids,
             ) != 0) return error.Qwen4NativeVerifyFailed;
+            vout.gpu_ms = vc.nowMs() - verify_t0;
         } else {
             for (0..total_S) |r| pred_ids[r] = vout.argmax_ids[r];
         }

@@ -19,11 +19,15 @@
 //!   so subsequent runs skip cold-start exploration.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const memory_mod = @import("../../memory.zig");
 const runtime_config = @import("../../runtime_config.zig");
 
 pub const MAX_BATCH: usize = 16;
 pub const MAX_DRAFT: usize = 7;
+/// Bumped to v2 to invalidate v1 caches that recorded Qwen4 deferred-CB encode times
+/// and unconditionally diluted `prior_p`.
+const CALIB_VERSION: u32 = 2;
 
 pub const BatchDraftRecommendation = struct {
     per_slot_nodes: usize,
@@ -77,7 +81,7 @@ pub const NativeCalibration = struct {
         var self = NativeCalibration{
             .allocator = allocator,
             .enabled = std.c.getenv("DMLX_NO_ADAPTIVE_DRAFT") == null,
-            .persist_enabled = std.c.getenv("DMLX_NO_CALIBRATION") == null,
+            .persist_enabled = !builtin.is_test and std.c.getenv("DMLX_NO_CALIBRATION") == null,
             .pair_gate_enabled = readPairGateEnabled(),
         };
         self.hw_sig_len = detectHardwareSignature(&self.hw_sig);
@@ -154,13 +158,18 @@ pub const NativeCalibration = struct {
         self.cost_samples[bi][draft_nodes] = @min(cnt + 1, 10_000);
 
         if (draft_nodes > 0 and std.math.isFinite(accepted_drafts_avg) and accepted_drafts_avg >= 0.0) {
-            const p_est = std.math.clamp(accepted_drafts_avg / @as(f32, @floatFromInt(draft_nodes)), 0.05, 0.98);
             const p_alpha: f32 = if (self.prior_samples < 8) 0.25 else 0.08;
+            const k = std.math.clamp(accepted_drafts_avg, 0.0, @as(f32, @floatFromInt(draft_nodes)));
+            const full_acc: usize = @intFromFloat(@floor(k));
+            const frac: f32 = k - @as(f32, @floatFromInt(full_acc));
+            // Update only positions actually reached (1..min(full_acc+1, draft_nodes))
+            // so `prior_p[i]` remains an unbiased conditional acceptance probability
+            // `P(accept_i | reached_i)` rather than being diluted by `1 / draft_nodes`.
+            const reached: usize = @min(full_acc + 1, draft_nodes);
             var i: usize = 1;
-            while (i <= draft_nodes) : (i += 1) {
-                const pos_scale: f32 = 1.0 - 0.04 * @as(f32, @floatFromInt(i - 1));
-                const target = std.math.clamp(p_est * pos_scale, 0.05, 0.98);
-                self.prior_p[i] = p_alpha * target + (1.0 - p_alpha) * self.prior_p[i];
+            while (i <= reached) : (i += 1) {
+                const target: f32 = if (i <= full_acc) 1.0 else frac;
+                self.prior_p[i] = std.math.clamp(p_alpha * target + (1.0 - p_alpha) * self.prior_p[i], 0.05, 0.98);
             }
             self.prior_samples = @min(self.prior_samples + 1, 10_000);
         }
@@ -489,8 +498,8 @@ pub const NativeCalibration = struct {
     fn formatJson(self: *const NativeCalibration, buf: []u8) ?[]const u8 {
         var pos: usize = 0;
         const fit = self.fitLinearCost();
-        const hdr = std.fmt.bufPrint(buf[pos..], "{{\"version\":1,\"hw\":\"{s}\",\"c0_ms\":{d:.3},\"c1_ms\":{d:.3},\"prior_samples\":{d},\"prior_p\":[", .{
-            self.hwSignature(), fit.c0_ms, fit.c1_ms, self.prior_samples,
+        const hdr = std.fmt.bufPrint(buf[pos..], "{{\"version\":{d},\"hw\":\"{s}\",\"c0_ms\":{d:.3},\"c1_ms\":{d:.3},\"prior_samples\":{d},\"prior_p\":[", .{
+            CALIB_VERSION, self.hwSignature(), fit.c0_ms, fit.c1_ms, self.prior_samples,
         }) catch return null;
         pos += hdr.len;
         for (0..MAX_DRAFT + 1) |i| {
@@ -543,7 +552,7 @@ pub const NativeCalibration = struct {
             .ignore_unknown_fields = true,
         }) catch return;
         defer res.deinit();
-        if (res.value.version != 1) return;
+        if (res.value.version != CALIB_VERSION) return;
         self.prior_samples = @min(res.value.prior_samples, 10_000);
         const p_len = @min(res.value.prior_p.len, MAX_DRAFT + 1);
         for (0..p_len) |i| {
@@ -702,7 +711,7 @@ test "NativeCalibration parseJson rejects non-positive or out-of-range cached va
     defer cal.deinit();
 
     const poisoned =
-        \\{"version":1,"prior_samples":999999,"prior_p":[1.0,2.5,-1.0,0.6,0.5,0.4,0.3,0.2],
+        \\{"version":2,"prior_samples":999999,"prior_p":[1.0,2.5,-1.0,0.6,0.5,0.4,0.3,0.2],
         \\"cost_ms":[[-5.0,0.0,1e9,30.0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]],
         \\"cost_samples":[[5,5,5,5,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]]}
     ;
@@ -715,6 +724,30 @@ test "NativeCalibration parseJson rejects non-positive or out-of-range cached va
     try std.testing.expectApproxEqAbs(@as(f64, 30.0), cal.cost_ms[0][3], 1e-6);
     try std.testing.expect(cal.prior_p[1] >= 0.05 and cal.prior_p[1] <= 0.99);
     try std.testing.expect(cal.prior_p[2] >= 0.05 and cal.prior_p[2] <= 0.99);
+
+    // Stale v1 calibration caches must be ignored completely.
+    var cal_v1 = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
+    defer cal_v1.deinit();
+    const stale_v1 =
+        \\{"version":1,"prior_samples":10000,"prior_p":[1.0,0.21,0.20,0.19,0.18,0.17,0.16,0.15],
+        \\"cost_ms":[[0,0,0,0,0,0,0,1.226],[0,2.506,34.294,37.640,0,0,0,0]],
+        \\"cost_samples":[[0,0,0,0,0,0,0,10000],[0,5929,16,1803,0,0,0,0]]}
+    ;
+    cal_v1.parseJson(stale_v1);
+    try std.testing.expectEqual(@as(u32, 0), cal_v1.cost_samples[0][7]);
+    try std.testing.expectEqual(@as(u32, 0), cal_v1.cost_samples[1][1]);
+    try std.testing.expectEqual(@as(u32, 0), cal_v1.prior_samples);
+
+    // Conditional prior_p update must not dilute acceptance rate by `1 / draft_nodes`.
+    var cal_cond = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
+    defer cal_cond.deinit();
+    // Simulate a 70% geometric chain with draft_nodes=7 (pattern of 0, 1, 2, 3, 4 accepted).
+    const draws = [_]f32{ 0, 0, 0, 1, 1, 2, 2, 3, 4, 7 };
+    for (0..40) |_| {
+        for (draws) |k| cal_cond.observe(1, 7, 30.0, k);
+    }
+    try std.testing.expect(cal_cond.prior_p[1] > 0.60 and cal_cond.prior_p[1] < 0.82);
+    try std.testing.expect(cal_cond.prior_p[2] > 0.55 and cal_cond.prior_p[2] < 0.85);
 
     // Collinear observations (same L = b * (n + 1) = 4 for (B=1,n=3) and (B=2,n=1))
     // must not produce a degenerate 0.0 ms linear fit.

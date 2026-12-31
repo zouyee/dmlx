@@ -1187,11 +1187,16 @@ test "MuseGlimmer slot 1 saves and restores Q8 L1 prefix snapshots without colli
     const tok_ref = try r_ref.prefillSlot(1, &p_full);
     try std.testing.expectEqual(tok_ref, tok_cached);
 
-    // 3. Slot 0 (BF16 global KV) does not collide with slot 1's Q8 entry and caches its own BF16 entry.
+    // 3. Slot 0 (BF16 global KV) transparently reuses slot 1's Q8 L1 snapshot via
+    // cross-format restore (both exact hit and delta continuation match cold slot 0).
     _ = try r.prefillSlot(0, p_full[0..96]);
-    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[0]);
-    _ = try r.prefillSlot(0, &p_full);
     try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[0]);
+    var p_ext = p_full;
+    p_ext[100] = @intCast((p_ext[100] + 1) % V);
+    const tok_s0_cross = try r.prefillSlot(0, &p_ext);
+    try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[0]);
+    const tok_s0_ref = try r_ref.prefillSlot(0, &p_ext);
+    try std.testing.expectEqual(tok_s0_ref, tok_s0_cross);
 
     // 4. Idle reclaim frees slot-1 KV slabs and L1 cache, then slot 1 lazily re-allocates with exact parity.
     const freed = r.reclaimIdleMemory();

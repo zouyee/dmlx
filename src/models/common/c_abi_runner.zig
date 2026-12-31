@@ -55,19 +55,19 @@ pub fn effectivePrefillChunkForDevice(has_nax: bool) usize {
     return @min(target, MAX_GPU_PREFILL_CHUNK);
 }
 
-/// Whether a flat (non-PagedKvStore) slot-0 snapshot should be written to L2 NVMe.
-/// PagedKvStore models persist via zero-copy APFS clonefile(); flat multi-layer
-/// snapshots (e.g. Gemma 4 60-layer dense KV = 1.0-1.6 GiB) only persist on shared
+/// Whether a flat (non-PagedKvStore) KV snapshot should be written to L2 NVMe.
+/// PagedKvStore models persist slot 0 via zero-copy APFS clonefile(); flat snapshots
+/// (from any dense slot, including non-0 concurrent slots) persist on shared
 /// system-boundary checkpoints or when overflowing RAM L1, avoiding multi-second
-/// per-turn SSD writes for turns already resident in L1.
+/// per-turn SSD writes for turns already resident in L1 while preventing concurrent
+/// agents pinned to non-0 slots from losing system checkpoints to L1 LRU eviction.
 pub fn shouldPersistFlatSnapshotToL2(
-    slot: usize,
     l2_enabled: bool,
     n_tokens: usize,
     fits_l1: bool,
     is_checkpoint: bool,
 ) bool {
-    if (slot != 0 or !l2_enabled or n_tokens < runtime_config.L2_PREFIX_MIN_TOKENS) return false;
+    if (!l2_enabled or n_tokens < runtime_config.L2_PREFIX_MIN_TOKENS) return false;
     return is_checkpoint or !fits_l1;
 }
 
@@ -159,7 +159,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         tokens: []u32,
         kv_snap: Traits.KvSnapshot,
         df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
-        kv_fmt_tag: u8 = 0,
         first_token_id: u32 = 0,
         has_first_token: bool = false,
         last_logits_bf16: []u16 = &.{},
@@ -752,30 +751,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.prefix_l2.recordSaved(key_hash, tokens.len, want_ft, want_logits, 16);
         }
 
-        fn isPagedKvDisabledEnv() bool {
-            return !runtime_config.pagedKvEnabled();
-        }
-
-        /// Format tag matching `KvLayer.format` on `slot` so L1 snapshots are only
-        /// restored onto slots with an identical global-layer KV format (on paged-KV
-        /// models, slot 0 dense slabs use BF16 while slot 1 uses `full_attn_kv_bits`).
-        fn slotKvFormatTag(self: *const Self, slot: usize) u8 {
-            if (slot == 0 and Ops.has_paged_kv and self.full_attn_kv_bits == 8 and !isPagedKvDisabledEnv()) {
-                return 16;
-            }
-            return self.full_attn_kv_bits;
-        }
-
-        fn findExactSlotForFormat(self: *const Self, tokens: []const u32, fmt_tag: u8) ?usize {
-            for (&self.prefix_slots.slots, 0..) |*slot_opt, idx| {
-                const pslot = &(slot_opt.* orelse continue);
-                if (pslot.kv_fmt_tag == fmt_tag and pslot.tokens.len == tokens.len and std.mem.eql(u32, pslot.tokens, tokens)) {
-                    return idx;
-                }
-            }
-            return null;
-        }
-
         fn savePrefixSnapshotBf16(
             self: *Self,
             slot: usize,
@@ -799,13 +774,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (tokens.len < 32 or tokens.len > self.max_seq_len) return;
             const has_logits = (borrowed_logits_bf16 != null or owned_logits_f32 != null);
             const paged_slot0 = (slot == 0 and Ops.pagedKvActive(self.eng));
-            const cur_fmt = self.slotKvFormatTag(slot);
             const fits_l1 = !paged_slot0 and !self.prefix_slots.isDisabled() and
                 (self.estimatePrefixSnapshotBytes(tokens.len, has_logits) <= self.prefix_slots.max_bytes);
             const want_l2 = if (paged_slot0)
                 (self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS)
             else
-                shouldPersistFlatSnapshotToL2(slot, self.prefix_l2.isEnabled(), tokens.len, fits_l1, is_checkpoint);
+                shouldPersistFlatSnapshotToL2(self.prefix_l2.isEnabled(), tokens.len, fits_l1, is_checkpoint);
             if (!fits_l1 and !want_l2) return;
 
             var owned_lbuf: []u16 = if (owned_logits_f32) |lf| self.allocLogitsBf16(lf) else &.{};
@@ -818,7 +792,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
             const vocab = self.cfg.text.vocab_size;
             if (fits_l1) {
-                if (self.findExactSlotForFormat(tokens, cur_fmt)) |idx| {
+                if (self.prefix_slots.findExact(tokens)) |idx| {
                     const existing = &self.prefix_slots.slots[idx].?;
                     if (self.df2 == null or existing.df2_ring != null) {
                         if (first_token_id) |ft| {
@@ -890,7 +864,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .tokens = toks_copy,
                 .kv_snap = kv_snap,
                 .df2_ring = df2_ring_opt,
-                .kv_fmt_tag = cur_fmt,
                 .first_token_id = first_token_id orelse 0,
                 .has_first_token = (first_token_id != null),
             };
@@ -1082,10 +1055,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             exact_first_tok: *?u32,
         ) usize {
             if (tokens.len < 32) return 0;
-            const Ctx = struct { want_df2: bool, need_logits: bool, vocab: usize, want_fmt: u8 };
+            const Ctx = struct { want_df2: bool, need_logits: bool, vocab: usize };
             const pred = struct {
                 fn ok(ctx: Ctx, pslot: *const PrefixSlot, is_exact: bool) bool {
-                    if (pslot.kv_fmt_tag != ctx.want_fmt) return false;
                     if (ctx.want_df2 and pslot.df2_ring == null) return false;
                     if (is_exact) {
                         if (!pslot.has_first_token) return false;
@@ -1102,15 +1074,15 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     .want_df2 = self.df2 != null,
                     .need_logits = out_logits_f32 != null,
                     .vocab = vocab,
-                    .want_fmt = self.slotKvFormatTag(slot),
                 },
                 pred,
             );
             const l1_len: usize = if (hit_idx_opt) |idx| self.prefix_slots.slots[idx].?.tokens.len else 0;
 
+            // `KvSnapshot.restoreImpl` converts BF16 <-> Q8_GS32 on global layers, so
+            // all slots share flat L2 checkpoints while PagedKV L2 entries remain slot-0 only.
             const can_restore_l2 = self.prefix_l2.isEnabled() and
-                tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS and
-                (slot == 0 or self.slotKvFormatTag(slot) == self.slotKvFormatTag(0));
+                tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS;
             if (can_restore_l2) {
                 if (self.tryRestoreL2Prefix(slot, tokens, out_logits_f32, pos_ptr, exact_first_tok, l1_len)) |l2_reused| {
                     return l2_reused;
@@ -2031,10 +2003,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 }
 
 test "shouldPersistFlatSnapshotToL2 skips L1-resident regular turns and keeps checkpoints and overflows" {
-    try std.testing.expect(!shouldPersistFlatSnapshotToL2(0, true, 9600, true, false));
-    try std.testing.expect(shouldPersistFlatSnapshotToL2(0, true, 9313, true, true));
-    try std.testing.expect(shouldPersistFlatSnapshotToL2(0, true, 21000, false, false));
-    try std.testing.expect(!shouldPersistFlatSnapshotToL2(0, true, 512, false, true));
-    try std.testing.expect(!shouldPersistFlatSnapshotToL2(0, false, 21000, false, true));
-    try std.testing.expect(!shouldPersistFlatSnapshotToL2(1, true, 9313, false, true));
+    try std.testing.expect(!shouldPersistFlatSnapshotToL2(true, 9600, true, false));
+    try std.testing.expect(shouldPersistFlatSnapshotToL2(true, 9313, true, true));
+    try std.testing.expect(shouldPersistFlatSnapshotToL2(true, 21000, false, false));
+    try std.testing.expect(!shouldPersistFlatSnapshotToL2(true, 512, false, true));
+    try std.testing.expect(!shouldPersistFlatSnapshotToL2(false, 21000, false, true));
+    try std.testing.expect(shouldPersistFlatSnapshotToL2(true, 7673, false, true));
 }
