@@ -41,7 +41,7 @@ const L2_MAX_ENTRIES: usize = 16;
 const STATE_BLOB_MAGIC: u32 = 0x5134_5331; // "Q4S1"
 const STATE_BLOB_VERSION: u32 = 1;
 const FLAG_HAS_DS2: u32 = 1 << 8;
-const STATE_MAX_DISK_ENTRIES: usize = 24;
+const STATE_MAX_DISK_ENTRIES: usize = 64;
 
 pub const NativePrefixSnap = struct {
     tokens: []u32 = &.{},

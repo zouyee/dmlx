@@ -300,11 +300,21 @@ pub const StateCache = struct {
             (self.max_ram_entries > 0 and self.ram_entries.items.len > self.max_ram_entries))
         {
             var victim_opt: ?usize = null;
+            var victim_is_sys = true;
             var best_tick: u64 = std.math.maxInt(u64);
             for (self.ram_entries.items, 0..) |*e, idx| {
                 if (cur_protect != null and idx == cur_protect.?) continue;
-                if (victim_opt == null or e.last_used_tick < best_tick) {
+                const is_sys = (e.flags & FLAG_SYSTEM_BOUNDARY) != 0;
+                // Evict disposable rolling turn checkpoints before reusable system boundaries.
+                const better = if (victim_opt == null)
+                    true
+                else if (is_sys != victim_is_sys)
+                    !is_sys
+                else
+                    e.last_used_tick < best_tick;
+                if (better) {
                     victim_opt = idx;
+                    victim_is_sys = is_sys;
                     best_tick = e.last_used_tick;
                 }
             }
@@ -328,8 +338,11 @@ pub const StateCache = struct {
             var victim_opt: ?usize = null;
             for (self.disk_index.items, 0..) |*d, idx| {
                 if (d.key_hash == protect_key) continue;
+                const d_sys = (d.flags & FLAG_SYSTEM_BOUNDARY) != 0;
                 const better = if (victim_opt) |vidx| blk: {
                     const v = &self.disk_index.items[vidx];
+                    const v_sys = (v.flags & FLAG_SYSTEM_BOUNDARY) != 0;
+                    if (d_sys != v_sys) break :blk !d_sys;
                     if (d.last_used_tick != v.last_used_tick) break :blk d.last_used_tick < v.last_used_tick;
                     if (d.mtime_sec != v.mtime_sec) break :blk d.mtime_sec < v.mtime_sec;
                     break :blk d.mtime_nsec < v.mtime_nsec;
@@ -974,4 +987,53 @@ test "Phase 2 E2E: PagedKvStore + PrefixBlockTree + BlockL2Store + StateCache hy
         try std.testing.expectEqual(@as(u32, TURN2_TOKS), pkv.sessionCommittedTokens(1));
         try std.testing.expectEqual(@as(usize, 6), tree.liveBlockCount());
     }
+}
+
+test "StateCache prioritizes FLAG_SYSTEM_BOUNDARY over rolling turns in RAM and disk LRU" {
+    const alloc = std.testing.allocator;
+    const MODEL_HASH: u64 = 0x5150_7777_8888_9999;
+    const base_dir = try std.fmt.allocPrint(alloc, "/tmp/dmlx_state_sys_prio_{d}_{d}", .{ getpid(), nvme_mod.nextTempSeq() });
+    defer alloc.free(base_dir);
+    const sub_dir = try std.fmt.allocPrint(alloc, "{s}/states_v1/{x:0>16}", .{ base_dir, MODEL_HASH });
+    defer alloc.free(sub_dir);
+    removeDirFiles(alloc, sub_dir);
+    defer removeDirFiles(alloc, sub_dir);
+
+    var sc = try StateCache.init(alloc, MODEL_HASH, 4096, 3, .{
+        .dir_opt = base_dir,
+        .max_entries = 3,
+        .max_bytes = 64 * 1024,
+    });
+    defer sc.deinit();
+
+    const sys_toks = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    _ = try sc.put(&sys_toks, "SYS_BOUNDARY", .{
+        .flags = FLAG_SYSTEM_BOUNDARY,
+        .persist_l2 = true,
+    });
+
+    // Churn 6 rolling non-system turn entries past both RAM (3) and disk (3) caps.
+    for (0..6) |turn| {
+        const turn_toks = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, @intCast(100 + turn), @intCast(200 + turn) };
+        _ = try sc.put(&turn_toks, "ROLLING_TURN", .{
+            .flags = FLAG_HAS_FIRST_TOKEN,
+            .persist_l2 = true,
+        });
+    }
+
+    // New task sharing only the system prefix must still hit the system boundary in RAM.
+    const new_task_prompt = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 999, 1000 };
+    var hit_ram = (try sc.findBestMatch(alloc, &new_task_prompt, new_task_prompt.len, true, 0)).?;
+    defer hit_ram.deinit(alloc);
+    try std.testing.expectEqual(Source.ram, hit_ram.source);
+    try std.testing.expectEqual(@as(usize, sys_toks.len), hit_ram.n_tokens);
+    try std.testing.expectEqualStrings("SYS_BOUNDARY", hit_ram.payload);
+
+    // Clearing RAM must still recover the system boundary from L2 disk.
+    sc.clearRam();
+    var hit_disk = (try sc.findBestMatch(alloc, &new_task_prompt, new_task_prompt.len, true, 0)).?;
+    defer hit_disk.deinit(alloc);
+    try std.testing.expectEqual(Source.l2_disk, hit_disk.source);
+    try std.testing.expectEqual(@as(usize, sys_toks.len), hit_disk.n_tokens);
+    try std.testing.expectEqualStrings("SYS_BOUNDARY", hit_disk.payload);
 }
