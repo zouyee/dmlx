@@ -1019,14 +1019,16 @@ pub const L2PrefixStore = struct {
     };
 
     /// Scans persisted `*.meta` files (surviving server restarts) to find the longest
-    /// saved prefix matching `prompt` for `model_hash`. Only reads token arrays for
-    /// entries whose header length beats the current best match.
+    /// saved prefix matching `prompt` for `model_hash`. When `allow_paged` is false
+    /// (non-0 dense slots), entries with `n_sealed_blocks > 0` are skipped so a longer
+    /// PagedKV snapshot never masks a shorter flat checkpoint on disk.
     pub fn findBestMatch(
         self: *const L2PrefixStore,
         model_hash: u64,
         prompt: []const u32,
         allow_exact: bool,
         need_first_token_on_exact: bool,
+        allow_paged: bool,
     ) ?MatchResult {
         if (prompt.len < 8) return null;
         const dir_z = self.allocator.dupeZ(u8, self.dir) catch return null;
@@ -1076,6 +1078,7 @@ pub const L2PrefixStore = struct {
             const need_total = std.math.add(u64, need2, hdr.extra_blob_bytes) catch continue;
             if (need_total > file_size) continue;
             if (hdr.n_sealed_blocks > 0) {
+                if (!allow_paged) continue;
                 const kv_z = self.kvbinPath(key_hash) catch continue;
                 defer self.allocator.free(kv_z);
                 const kfd = std.c.open(kv_z.ptr, std.c.O{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -1304,12 +1307,54 @@ test "NvmeKvTier F_NOCACHE async Write-Behind, parallel pread, and APFS clonefil
     var l2_reopened = try L2PrefixStore.init(alloc, "/tmp/dmlx_test_l2_prefix");
     defer l2_reopened.deinit();
     const ext_prompt = [_]u32{ 101, 202, 303, 404, 505, 606, 707, 808, 909, 1010 };
-    const m_pref = l2_reopened.findBestMatch(mhash, &ext_prompt, false, false) orelse return error.MissingL2Match;
+    const m_pref = l2_reopened.findBestMatch(mhash, &ext_prompt, false, false, true) orelse return error.MissingL2Match;
     try std.testing.expectEqual(kh, m_pref.key_hash);
     try std.testing.expectEqual(@as(usize, toks.len), m_pref.matched_tokens);
-    try std.testing.expect(l2_reopened.findBestMatch(mhash, &toks, false, false) == null);
-    const m_exact = l2_reopened.findBestMatch(mhash, &toks, true, true) orelse return error.MissingL2Exact;
+    try std.testing.expect(l2_reopened.findBestMatch(mhash, &toks, false, false, true) == null);
+    const m_exact = l2_reopened.findBestMatch(mhash, &toks, true, true, true) orelse return error.MissingL2Exact;
     try std.testing.expectEqual(@as(u32, 999), m_exact.first_token_id);
+
+    // Non-paged lookup (`allow_paged=false`) skips a longer PagedKV entry (`n_sealed_blocks > 0`)
+    // and still returns a shorter flat checkpoint (`n_sealed_blocks == 0`).
+    const flat_toks = [_]u32{ 101, 202, 303, 404, 505, 606, 707, 808 };
+    const flat_kh = hashTokensAndModel("test-model", 8, &flat_toks);
+    defer l2_reopened.removeEntry(flat_kh);
+    try l2_reopened.saveMeta(flat_kh, .{
+        .n_layers = n_layers,
+        .n_kv_heads = 2,
+        .head_dim = 256,
+        .slot_bytes = slot_bytes,
+        .n_sealed_blocks = 0,
+        .first_token_id = 777,
+        .has_first_token = 1,
+        .tokens_hash = flat_kh,
+        .model_hash = mhash,
+    }, &flat_toks, &.{}, &.{});
+    const paged_toks = [_]u32{ 101, 202, 303, 404, 505, 606, 707, 808, 909 };
+    const paged_kh = hashTokensAndModel("test-model", 8, &paged_toks);
+    defer l2_reopened.removeEntry(paged_kh);
+    const pkv_path = try l2_reopened.kvbinPath(paged_kh);
+    defer alloc.free(pkv_path);
+    {
+        const kfd = std.c.open(pkv_path.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(kfd >= 0);
+        _ = std.c.close(kfd);
+    }
+    try l2_reopened.saveMeta(paged_kh, .{
+        .n_layers = n_layers,
+        .n_kv_heads = 2,
+        .head_dim = 256,
+        .slot_bytes = slot_bytes,
+        .n_sealed_blocks = 1,
+        .first_token_id = 888,
+        .has_first_token = 1,
+        .tokens_hash = paged_kh,
+        .model_hash = mhash,
+    }, &paged_toks, &.{}, &.{});
+    const m_all = l2_reopened.findBestMatch(mhash, &ext_prompt, true, false, true) orelse return error.MissingL2Match;
+    try std.testing.expectEqual(paged_kh, m_all.key_hash);
+    const m_flat_only = l2_reopened.findBestMatch(mhash, &ext_prompt, true, false, false) orelse return error.MissingL2Match;
+    try std.testing.expectEqual(flat_kh, m_flat_only.key_hash);
 
     var loaded = (try l2.loadMeta(kh)) orelse return error.MissingL2Meta;
     defer loaded.deinit(alloc);

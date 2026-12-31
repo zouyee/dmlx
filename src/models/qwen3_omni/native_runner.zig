@@ -1359,7 +1359,7 @@ pub const Qwen3OmniNativeRunner = struct {
         if (!omni_nv.qwen3_omni_native_paged_kv_enabled(self.eng)) return null;
         const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
         for ([2]bool{ true, false }) |allow_exact| {
-            var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, false, min_tokens)) orelse return null;
+            var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, false, true, min_tokens)) orelse return null;
             defer found.deinit(self.allocator);
             const l2 = &(self.l2.store orelse return null);
             const loaded = &found.meta;

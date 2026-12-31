@@ -1132,7 +1132,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const l2 = &(self.prefix_l2.store orelse return null);
             const vocab = self.cfg.text.vocab_size;
             for ([2]bool{ true, false }) |allow_exact| {
-                var found = (self.prefix_l2.findAndLoad(self.allocator, tokens, allow_exact, true, min_len) catch return null) orelse return null;
+                var found = (self.prefix_l2.findAndLoad(self.allocator, tokens, allow_exact, true, slot == 0, min_len) catch return null) orelse return null;
                 defer found.deinit(self.allocator);
                 const loaded = &found.meta;
                 const matched = loaded.tokens.len;

@@ -240,7 +240,7 @@ pub const NativePrefixStore = struct {
         min_tokens: usize,
     ) !?RestoredPrefixHit {
         if (!qwen4_nv.qwen4_native_paged_kv_enabled(eng)) return null;
-        var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, !need_logits, min_tokens)) orelse return null;
+        var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, !need_logits, true, min_tokens)) orelse return null;
         defer found.deinit(self.allocator);
         const l2 = &(self.l2.store orelse return null);
         const loaded = &found.meta;

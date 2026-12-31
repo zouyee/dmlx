@@ -2096,7 +2096,7 @@ pub const Qwen38NativeRunner = struct {
         // this sampling mode (e.g. a v1/checkpoint snapshot), retry with `allow_exact = false`
         // so we still reuse the longest strict prefix.
         for ([2]bool{ true, false }) |allow_exact| {
-            var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, false, min_tokens)) orelse return null;
+            var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, false, true, min_tokens)) orelse return null;
             defer found.deinit(self.allocator);
             const l2 = &(self.l2.store orelse return null);
             const loaded = &found.meta;

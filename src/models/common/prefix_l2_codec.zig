@@ -90,7 +90,7 @@ pub const L2PrefixHandle = struct {
         if (tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS) return null;
         const kh = self.keyHash(tokens);
         if (self.saved.contains(kh, tokens.len, want_ft, want_extra)) return null;
-        if (l2.findBestMatch(self.model_hash, tokens, true, false)) |m| {
+        if (l2.findBestMatch(self.model_hash, tokens, true, false, true)) |m| {
             if (m.matched_tokens == tokens.len) {
                 if (!want_extra and (!want_ft or m.has_first_token)) return null;
             } else if (tokens.len - m.matched_tokens < runtime_config.L2_PREFIX_MIN_DELTA_TOKENS) {
@@ -113,10 +113,11 @@ pub const L2PrefixHandle = struct {
         prompt: []const u32,
         allow_exact: bool,
         require_first_token: bool,
+        allow_paged: bool,
         min_tokens: usize,
     ) !?LoadedMatch {
         const l2 = &(self.store orelse return null);
-        const m = l2.findBestMatch(self.model_hash, prompt, allow_exact, require_first_token) orelse return null;
+        const m = l2.findBestMatch(self.model_hash, prompt, allow_exact, require_first_token, allow_paged) orelse return null;
         if (m.matched_tokens <= min_tokens) return null;
         var loaded = (try l2.loadMeta(m.key_hash)) orelse return null;
         if (loaded.tokens.len != m.matched_tokens or !std.mem.eql(u32, prompt[0..loaded.tokens.len], loaded.tokens)) {
@@ -346,12 +347,12 @@ test "L2PrefixHandle upgrades has_extra and falls back from exact match to stric
         .model_hash = handle.model_hash,
     }, &prompt, &.{}, exact_extra);
 
-    var m_exact = (try handle.findAndLoad(alloc, &prompt, true, false, 0)).?;
+    var m_exact = (try handle.findAndLoad(alloc, &prompt, true, false, true, 0)).?;
     defer m_exact.deinit(alloc);
     try std.testing.expectEqual(prompt.len, m_exact.meta.tokens.len);
     try std.testing.expectEqualStrings(exact_extra, m_exact.meta.extra_blob);
 
-    var m_strict = (try handle.findAndLoad(alloc, &prompt, false, false, 0)).?;
+    var m_strict = (try handle.findAndLoad(alloc, &prompt, false, false, true, 0)).?;
     defer m_strict.deinit(alloc);
     try std.testing.expectEqual(short_toks.len, m_strict.meta.tokens.len);
     try std.testing.expectEqualStrings(short_extra, m_strict.meta.extra_blob);

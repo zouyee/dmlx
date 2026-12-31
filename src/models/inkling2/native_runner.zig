@@ -1287,7 +1287,7 @@ pub const Inkling2NativeRunner = struct {
         exact_first_tok: *?u32,
         min_len: usize,
     ) ?usize {
-        var found = (self.prefix_l2.findAndLoad(self.allocator, tokens, true, true, min_len) catch |err| {
+        var found = (self.prefix_l2.findAndLoad(self.allocator, tokens, true, true, false, min_len) catch |err| {
             std.log.warn("[inkling2_native] L2 prefix lookup failed: {}", .{err});
             return null;
         }) orelse return null;
