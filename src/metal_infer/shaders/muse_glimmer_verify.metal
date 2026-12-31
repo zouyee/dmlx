@@ -444,7 +444,7 @@ static inline float muse_q4_dot16(
     const float bi
 ) {
     const float4 x0 = float4(x4[0]), x1 = float4(x4[1]), x2 = float4(x4[2]), x3 = float4(x4[3]);
-    const float dp = dmlx_q4_dot8_half2(w2.x, x0, x1) + dmlx_q4_dot8_half2(w2.y, x2, x3);
+    const float dp = dmlx_q4_dot16_half2(w2, x0, x1, x2, x3);
     const float4 xs = x0 + x1 + x2 + x3;
     return dp * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
 }

@@ -816,20 +816,7 @@ kernel void g4_tree_sdpa_split_mma_tpl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_matrix<float, 8, 8> sf[KT];
-        sf[0] = simdgroup_matrix<float, 8, 8>(0.0f);
-        sf[1] = simdgroup_matrix<float, 8, 8>(0.0f);
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF_SLICE; ++d) {
-            simdgroup_matrix<bfloat, 8, 8> qb;
-            qb.thread_elements()[0] = q_reg[d][0];
-            qb.thread_elements()[1] = q_reg[d][1];
-            #pragma clang loop unroll(full)
-            for (uint t = 0u; t < KT; ++t) {
-                simdgroup_matrix<bfloat, 8, 8> kb;
-                simdgroup_load(kb, ks + (t * 8u) * LDK + d_off + d * 8u, LDK, ulong2(0), true);
-                simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
-            }
-        }
+        dmlx_mma_qk_8x8<KT, DF_SLICE, LDK>(q_reg, ks + d_off, sf);
         if (SPLIT_D) {
             s_red[local_h][sg_half][0][lane] = float2(sf[0].thread_elements()[0], sf[0].thread_elements()[1]);
             s_red[local_h][sg_half][1][lane] = float2(sf[1].thread_elements()[0], sf[1].thread_elements()[1]);
@@ -853,31 +840,8 @@ kernel void g4_tree_sdpa_split_mma_tpl(
                 tmax = max(tmax, s);
             }
         }
-        tmax = max(tmax, simd_shuffle_xor(tmax, 1));
-        tmax = max(tmax, simd_shuffle_xor(tmax, 8));
-        const float nm = max(m, tmax);
-        const bool valid_m = (nm > -1e30f);
-        const float f = valid_m ? fast::exp2(m - nm) : 0.0f;
-        float psum = 0.0f;
         simdgroup_matrix<bfloat, 8, 8> pb[KT];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            #pragma clang loop unroll(full)
-            for (uint e = 0u; e < 2u; ++e) {
-                const float pv = valid_m ? fast::exp2(sf[t].thread_elements()[e] - nm) : 0.0f;
-                pb[t].thread_elements()[e] = bfloat(pv);
-                psum += pv;
-            }
-        }
-        psum += simd_shuffle_xor(psum, 1);
-        psum += simd_shuffle_xor(psum, 8);
-        m = nm;
-        l = l * f + psum;
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF_SLICE; ++d) {
-            of[d].thread_elements()[0] *= f;
-            of[d].thread_elements()[1] *= f;
-        }
+        dmlx_mma_online_softmax_rescale_8x8<KT, DF_SLICE>(sf, tmax, m, l, pb, of);
         const bool k_eq_v = (k_data_raw == v_data_raw) && (p.kv_fmt == 0 || k_meta == v_meta);
         if (SPLIT_D && !k_eq_v) {
             for (uint i = tid; i < TOTAL_V4; i += nt) {
@@ -905,15 +869,7 @@ kernel void g4_tree_sdpa_split_mma_tpl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         const threadgroup bfloat *v_stage = SPLIT_D ? ks : vs;
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            #pragma clang loop unroll(full)
-            for (uint d = 0u; d < DF_SLICE; ++d) {
-                simdgroup_matrix<bfloat, 8, 8> vb;
-                simdgroup_load(vb, v_stage + (t * 8u) * LDK + d_off + d * 8u, LDK);
-                simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
-            }
-        }
+        dmlx_mma_pv_8x8<KT, DF_SLICE, LDK>(pb, v_stage + d_off, of);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 

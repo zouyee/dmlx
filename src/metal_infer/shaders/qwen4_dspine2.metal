@@ -1410,10 +1410,6 @@ struct Ds2VocabS1Params {
     uint _p1;
 };
 
-static inline uint ds2_bf16_to_ord(bfloat x) {
-    return uint(dmlx_bf16_to_sort_key(x));
-}
-
 // Exact Global Top-1024 Stage 1: 112-TG parallel 256-bin coarse histogram of upper 8 bits.
 // Grid: (16, 7, 1), TG: (256, 1, 1).
 kernel void ds2_vocab_top1024_s1(
@@ -1436,7 +1432,7 @@ kernel void ds2_vocab_top1024_s1(
     const uint start = tgid.x * p.chunk_sz;
     const uint end = min(start + p.chunk_sz, p.v_cur);
     for (uint idx = start + tid; idx < end; idx += 256u) {
-        const uint ord = ds2_bf16_to_ord(row[idx]);
+        const uint ord = uint(dmlx_bf16_to_sort_key(row[idx]));
         atomic_fetch_add_explicit(&h[ord >> 8u], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1483,7 +1479,7 @@ kernel void ds2_vocab_top1024_lo(
     const uint start = tgid.x * p.chunk_sz;
     const uint end = min(start + p.chunk_sz, p.v_cur);
     for (uint idx = start + tid; idx < end; idx += 256u) {
-        const uint ord = ds2_bf16_to_ord(row[idx]);
+        const uint ord = uint(dmlx_bf16_to_sort_key(row[idx]));
         if ((ord >> 8u) == hi_bin) {
             atomic_fetch_add_explicit(&h_lo[ord & 0xFFu], 1u, memory_order_relaxed);
         }
@@ -1532,7 +1528,7 @@ kernel void ds2_vocab_top1024_merge(
     const uint start = tgid.x * p.chunk_sz;
     const uint end = min(start + p.chunk_sz, p.v_cur);
     for (uint idx = start + tid; idx < end; idx += 256u) {
-        const uint ord = ds2_bf16_to_ord(row[idx]);
+        const uint ord = uint(dmlx_bf16_to_sort_key(row[idx]));
         if (ord > thr_key) {
             uint pos = atomic_fetch_add_explicit(&ctr[0], 1u, memory_order_relaxed);
             if (pos < 1024u) {

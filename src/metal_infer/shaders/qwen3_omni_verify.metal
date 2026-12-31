@@ -1,21 +1,6 @@
 // Preamble (metal_stdlib, dmlx_sigmoid, dmlx_silu, dmlx_tg_sum, dmlx_wht128_tg,
 // dmlx_tg_absmax128, dmlx_moe_*_prefill_tpl) is prepended by dmlx_compile_library().
 
-// Shared Q4 nibble dot-product helpers (16 elems in uint2, 32 elems in uint4).
-static inline float omni_q4_dot8(uint w, float4 a0, float4 a1) {
-    return dmlx_q4_dot8_half2(w, a0, a1);
-}
-
-static inline float omni_q4_dot16(uint2 wd, float4 a0, float4 a1, float4 a2, float4 a3) {
-    return omni_q4_dot8(wd.x, a0, a1) + omni_q4_dot8(wd.y, a2, a3);
-}
-
-static inline float omni_q4_dot32(uint4 wd, float4 a0, float4 a1, float4 a2, float4 a3,
-                                  float4 a4, float4 a5, float4 a6, float4 a7) {
-    return omni_q4_dot8(wd.x, a0, a1) + omni_q4_dot8(wd.y, a2, a3)
-         + omni_q4_dot8(wd.z, a4, a5) + omni_q4_dot8(wd.w, a6, a7);
-}
-
 static inline float omni_sum4(float4 v) { return (v.x + v.y) + (v.z + v.w); }
 
 // ---------------------------------------------------------------------------
@@ -115,8 +100,8 @@ inline void omni_q4_gemv_impl(
             const device bfloat4* xb = (const device bfloat4*)(x + (size_t)(b0 + b) * K + k0);
             const float4 a0 = float4(xb[0]), a1 = float4(xb[1]), a2 = float4(xb[2]), a3 = float4(xb[3]);
             const float xs = omni_sum4((a0 + a1) + (a2 + a3));
-            acc0[b] += omni_q4_dot16(wd0, a0, a1, a2, a3) * sc0 + xs * bi0;
-            acc1[b] += omni_q4_dot16(wd1, a0, a1, a2, a3) * sc1 + xs * bi1;
+            acc0[b] += dmlx_q4_dot16_half2(wd0, a0, a1, a2, a3) * sc0 + xs * bi0;
+            acc1[b] += dmlx_q4_dot16_half2(wd1, a0, a1, a2, a3) * sc1 + xs * bi1;
         }
     }
     for (uint b = 0u; b < b_cnt; ++b) {
@@ -535,7 +520,7 @@ inline void omni_router_impl(
         for (uint it = 0u; it < NIT; ++it) {
             const uint g = it * 8u + gl;
             const uint2 wd = *((const device uint2*)(sh_g_w + (size_t)g * 32u + (size_t)sub * 8u));
-            sh_acc += omni_q4_dot16(wd, xa0[it], xa1[it], xa2[it], xa3[it]) * float(sh_g_sc[g]) + xsum[it] * float(sh_g_bi[g]);
+            sh_acc += dmlx_q4_dot16_half2(wd, xa0[it], xa1[it], xa2[it], xa3[it]) * float(sh_g_sc[g]) + xsum[it] * float(sh_g_bi[g]);
         }
         const float sh_sum = simd_sum(sh_acc);
         if (lane == 0u) {
@@ -550,7 +535,7 @@ inline void omni_router_impl(
         for (uint it = 0u; it < NIT; ++it) {
             const uint g = it * 8u + gl;
             const uint2 wd = *((const device uint2*)(w + (size_t)r * RBYTES + (size_t)g * 32u + (size_t)sub * 8u));
-            acc += omni_q4_dot16(wd, xa0[it], xa1[it], xa2[it], xa3[it]) * float(scales[(size_t)r * NGRP + g])
+            acc += dmlx_q4_dot16_half2(wd, xa0[it], xa1[it], xa2[it], xa3[it]) * float(scales[(size_t)r * NGRP + g])
                  + xsum[it] * float(biases[(size_t)r * NGRP + g]);
         }
         const float val = simd_sum(acc);
@@ -659,8 +644,8 @@ inline void omni_moe_gu_impl(
             const size_t ru = rg + INTER;
             const uint2 wdg = *((const device uint2*)(w_gu + rg * RBYTES + woff));
             const uint2 wdu = *((const device uint2*)(w_gu + ru * RBYTES + woff));
-            ag[r] += omni_q4_dot16(wdg, a0, a1, a2, a3) * float(sc_gu[rg * NGRP + g]) + xs * float(bs_gu[rg * NGRP + g]);
-            au[r] += omni_q4_dot16(wdu, a0, a1, a2, a3) * float(sc_gu[ru * NGRP + g]) + xs * float(bs_gu[ru * NGRP + g]);
+            ag[r] += dmlx_q4_dot16_half2(wdg, a0, a1, a2, a3) * float(sc_gu[rg * NGRP + g]) + xs * float(bs_gu[rg * NGRP + g]);
+            au[r] += dmlx_q4_dot16_half2(wdu, a0, a1, a2, a3) * float(sc_gu[ru * NGRP + g]) + xs * float(bs_gu[ru * NGRP + g]);
         }
     }
     const size_t out_row = ROUTED ? ((size_t)b * TOPK + slot) : (size_t)b;
@@ -726,8 +711,8 @@ inline float2 omni_q4_down_pair32(
         const size_t woff = (size_t)g * 32u + (size_t)hi * 16u;
         const uint4 wd0 = *((const device uint4*)(w_d + row0 * RBYTES + woff));
         const uint4 wd1 = *((const device uint4*)(w_d + (row0 + 1u) * RBYTES + woff));
-        p0 = omni_q4_dot32(wd0, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_d[row0 * NGRP + g]) + xs * float(bs_d[row0 * NGRP + g]);
-        p1 = omni_q4_dot32(wd1, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_d[(row0 + 1u) * NGRP + g]) + xs * float(bs_d[(row0 + 1u) * NGRP + g]);
+        p0 = dmlx_q4_dot32_half2(wd0, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_d[row0 * NGRP + g]) + xs * float(bs_d[row0 * NGRP + g]);
+        p1 = dmlx_q4_dot32_half2(wd1, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_d[(row0 + 1u) * NGRP + g]) + xs * float(bs_d[(row0 + 1u) * NGRP + g]);
     }
     return float2(simd_sum(p0), simd_sum(p1));
 }
@@ -818,8 +803,8 @@ kernel void cp_q4_gemv(
         const size_t woff = (size_t)hg * 4u;
         const uint4 wd0 = *((const device uint4*)(w + (size_t)row0 * row_u32 + woff));
         const uint4 wd1 = *((const device uint4*)(w + (size_t)(row0 + 1u) * row_u32 + woff));
-        acc0 += omni_q4_dot32(wd0, a0, a1, a2, a3, a4, a5, a6, a7) * float(scales[(size_t)row0 * num_groups + g]) + xs * float(biases[(size_t)row0 * num_groups + g]);
-        acc1 += omni_q4_dot32(wd1, a0, a1, a2, a3, a4, a5, a6, a7) * float(scales[(size_t)(row0 + 1u) * num_groups + g]) + xs * float(biases[(size_t)(row0 + 1u) * num_groups + g]);
+        acc0 += dmlx_q4_dot32_half2(wd0, a0, a1, a2, a3, a4, a5, a6, a7) * float(scales[(size_t)row0 * num_groups + g]) + xs * float(biases[(size_t)row0 * num_groups + g]);
+        acc1 += dmlx_q4_dot32_half2(wd1, a0, a1, a2, a3, a4, a5, a6, a7) * float(scales[(size_t)(row0 + 1u) * num_groups + g]) + xs * float(biases[(size_t)(row0 + 1u) * num_groups + g]);
     }
     const float s0 = simd_sum(acc0), s1 = simd_sum(acc1);
     if (lane == 0u) {
@@ -849,8 +834,8 @@ kernel void cp_q4_qkv_gemv(
     const float xs = omni_sum4((a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7));
     const uint4 wd0 = *((const device uint4*)(w + (size_t)row0 * 128u + woff));
     const uint4 wd1 = *((const device uint4*)(w + (size_t)(row0 + 1u) * 128u + woff));
-    const float s0 = simd_sum(omni_q4_dot32(wd0, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_tbl[(size_t)row0 * 16u + g]) + xs * float(bs_tbl[(size_t)row0 * 16u + g]));
-    const float s1 = simd_sum(omni_q4_dot32(wd1, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_tbl[(size_t)(row0 + 1u) * 16u + g]) + xs * float(bs_tbl[(size_t)(row0 + 1u) * 16u + g]));
+    const float s0 = simd_sum(dmlx_q4_dot32_half2(wd0, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_tbl[(size_t)row0 * 16u + g]) + xs * float(bs_tbl[(size_t)row0 * 16u + g]));
+    const float s1 = simd_sum(dmlx_q4_dot32_half2(wd1, a0, a1, a2, a3, a4, a5, a6, a7) * float(sc_tbl[(size_t)(row0 + 1u) * 16u + g]) + xs * float(bs_tbl[(size_t)(row0 + 1u) * 16u + g]));
     if (lane == 0u) { out[row0] = bfloat(s0); out[row0 + 1u] = bfloat(s1); }
 }
 
@@ -875,8 +860,8 @@ kernel void cp_q4_gate_up_swiglu(
         const size_t row = (size_t)(row0 + r);
         const uint4 wg = *((const device uint4*)(w_gate + row * 128u + woff));
         const uint4 wu = *((const device uint4*)(w_up + row * 128u + woff));
-        ag[r] = omni_q4_dot32(wg, a0, a1, a2, a3, a4, a5, a6, a7) * float(s_gate[row * 16u + g]) + xs * float(b_gate[row * 16u + g]);
-        au[r] = omni_q4_dot32(wu, a0, a1, a2, a3, a4, a5, a6, a7) * float(s_up[row * 16u + g]) + xs * float(b_up[row * 16u + g]);
+        ag[r] = dmlx_q4_dot32_half2(wg, a0, a1, a2, a3, a4, a5, a6, a7) * float(s_gate[row * 16u + g]) + xs * float(b_gate[row * 16u + g]);
+        au[r] = dmlx_q4_dot32_half2(wu, a0, a1, a2, a3, a4, a5, a6, a7) * float(s_up[row * 16u + g]) + xs * float(b_up[row * 16u + g]);
     }
     const float sg0 = simd_sum(ag[0]), sg1 = simd_sum(ag[1]), su0 = simd_sum(au[0]), su1 = simd_sum(au[1]);
     if (lane == 0u) {

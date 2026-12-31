@@ -212,13 +212,20 @@ static inline float dmlx_q4_dot8_half2(uint w, float4 xa, float4 xb) {
     return s.x + s.y;
 }
 
+static inline float dmlx_q4_dot16_half2(
+    uint2 wd,
+    float4 a0, float4 a1, float4 a2, float4 a3
+) {
+    return dmlx_q4_dot8_half2(wd.x, a0, a1) + dmlx_q4_dot8_half2(wd.y, a2, a3);
+}
+
 static inline float dmlx_q4_dot32_half2(
     uint4 wd,
     float4 a0, float4 a1, float4 a2, float4 a3,
     float4 a4, float4 a5, float4 a6, float4 a7
 ) {
-    return dmlx_q4_dot8_half2(wd.x, a0, a1) + dmlx_q4_dot8_half2(wd.y, a2, a3)
-         + dmlx_q4_dot8_half2(wd.z, a4, a5) + dmlx_q4_dot8_half2(wd.w, a6, a7);
+    return dmlx_q4_dot16_half2(wd.xy, a0, a1, a2, a3)
+         + dmlx_q4_dot16_half2(wd.zw, a4, a5, a6, a7);
 }
 
 // 8-simdgroup parallel descending prefix-sum over 256 histogram bins to locate the cutoff bin.
@@ -273,6 +280,82 @@ static inline uint dmlx_mma_fn(uint lane) {
     const uint qid = lane >> 2u;
     return ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
 }
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
+template <uint KT, uint DF, uint LDK>
+static inline void dmlx_mma_qk_8x8(
+    const thread bfloat2 q_reg[DF],
+    const threadgroup bfloat* k_sm,
+    thread simdgroup_matrix<float, 8, 8> sf[KT]
+) {
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF; ++d) {
+        simdgroup_matrix<bfloat, 8, 8> qb;
+        qb.thread_elements()[0] = q_reg[d][0];
+        qb.thread_elements()[1] = q_reg[d][1];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            simdgroup_matrix<bfloat, 8, 8> kb;
+            simdgroup_load(kb, k_sm + (t * 8u) * LDK + d * 8u, LDK, ulong2(0), true);
+            simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
+        }
+    }
+}
+
+template <uint KT, uint DF>
+static inline void dmlx_mma_online_softmax_rescale_8x8(
+    const thread simdgroup_matrix<float, 8, 8> sf[KT],
+    float tmax,
+    thread float& m,
+    thread float& l,
+    thread simdgroup_matrix<bfloat, 8, 8> pb[KT],
+    thread simdgroup_matrix<float, 8, 8> of[DF]
+) {
+    tmax = max(tmax, simd_shuffle_xor(tmax, 1u));
+    tmax = max(tmax, simd_shuffle_xor(tmax, 8u));
+    const float nm = max(m, tmax);
+    const bool valid_m = (nm > -1e30f);
+    const float f = (valid_m && m > -1e30f) ? fast::exp2(m - nm) : 0.0f;
+    float psum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < KT; ++t) {
+        #pragma clang loop unroll(full)
+        for (uint e = 0u; e < 2u; ++e) {
+            const float pv = valid_m ? fast::exp2(sf[t].thread_elements()[e] - nm) : 0.0f;
+            pb[t].thread_elements()[e] = bfloat(pv);
+            psum += pv;
+        }
+    }
+    psum += simd_shuffle_xor(psum, 1u);
+    psum += simd_shuffle_xor(psum, 8u);
+    m = nm;
+    l = l * f + psum;
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF; ++d) {
+        of[d].thread_elements()[0] *= f;
+        of[d].thread_elements()[1] *= f;
+    }
+}
+
+template <uint KT, uint DF, uint LDK>
+static inline void dmlx_mma_pv_8x8(
+    const thread simdgroup_matrix<bfloat, 8, 8> pb[KT],
+    const threadgroup bfloat* v_sm,
+    thread simdgroup_matrix<float, 8, 8> of[DF]
+) {
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < KT; ++t) {
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            simdgroup_matrix<bfloat, 8, 8> vb;
+            simdgroup_load(vb, v_sm + (t * 8u) * LDK + d * 8u, LDK);
+            simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
+        }
+    }
+}
+#endif
 
 // Bit-exact coupled keyed Gumbel-Max PRNG matching src/engine/accept_gpu.zig.
 static inline ulong dmlx_mix64(ulong x) {

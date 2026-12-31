@@ -1099,40 +1099,9 @@ static inline void ink2_mma_sdpa_online_pv(
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < KT; ++t)
         tile_m = max(tile_m, max(sf[t].thread_elements()[0], sf[t].thread_elements()[1]));
-    tile_m = max(tile_m, simd_shuffle_xor(tile_m, 1u));
-    tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
-
-    const float nm = max(m, tile_m);
-    const float f = (nm > -1e30f && m > -1e30f) ? fast::exp2(m - nm) : 0.0f;
-    float tile_l = 0.0f;
     simdgroup_matrix<bfloat, 8, 8> pb[KT];
-    #pragma clang loop unroll(full)
-    for (uint t = 0u; t < KT; ++t) {
-        const float p0 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[0] - nm) : 0.0f;
-        const float p1 = (nm > -1e30f) ? fast::exp2(sf[t].thread_elements()[1] - nm) : 0.0f;
-        pb[t].thread_elements()[0] = bfloat(p0);
-        pb[t].thread_elements()[1] = bfloat(p1);
-        tile_l += p0 + p1;
-    }
-    tile_l += simd_shuffle_xor(tile_l, 1u);
-    tile_l += simd_shuffle_xor(tile_l, 8u);
-    m = nm;
-    l = l * f + tile_l;
-
-    #pragma clang loop unroll(full)
-    for (uint d = 0u; d < DF; ++d) {
-        of[d].thread_elements()[0] *= f;
-        of[d].thread_elements()[1] *= f;
-    }
-    #pragma clang loop unroll(full)
-    for (uint t = 0u; t < KT; ++t) {
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            simdgroup_matrix<bfloat, 8, 8> vb;
-            simdgroup_load(vb, V_sm + (t * 8u) * LDK + d * 8u, LDK);
-            simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
-        }
-    }
+    dmlx_mma_online_softmax_rescale_8x8<KT, DF>(sf, tile_m, m, l, pb, of);
+    dmlx_mma_pv_8x8<KT, DF, LDK>(pb, V_sm, of);
 }
 
 // Hardware FP32 MMA cooperative split-K tree SDPA for Inkling2 GQA=3, HD=128, L<=8.
@@ -1189,9 +1158,8 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
     const uint sp = tgid.z;
     const uint h = kvh * GQA + sg;
 
-    const uint qid = lane >> 2u;
-    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint fm = dmlx_mma_fm(lane);
+    const uint fn = dmlx_mma_fn(lane);
     const bool row_ok = (fm < L);
     const uint r_clamped = min(fm, L - 1u);
 
@@ -1297,21 +1265,7 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         }
 
         simdgroup_matrix<float, 8, 8> sf[KT];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
-
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            simdgroup_matrix<bfloat, 8, 8> qb;
-            qb.thread_elements()[0] = q_reg[d][0];
-            qb.thread_elements()[1] = q_reg[d][1];
-            #pragma clang loop unroll(full)
-            for (uint t = 0u; t < KT; ++t) {
-                simdgroup_matrix<bfloat, 8, 8> kb;
-                simdgroup_load(kb, K_sm + (t * 8u) * LDK + d * 8u, LDK, ulong2(0), true);
-                simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
-            }
-        }
+        dmlx_mma_qk_8x8<KT, DF, LDK>(q_reg, K_sm, sf);
 
         const bool tile_all_fast = (cnt == BK) && (min_key_from + t0 >= max_key_from) && (t0 + cnt <= n_far_all);
         if (!tile_all_fast) {
@@ -1352,15 +1306,8 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_matrix<float, 8, 8> sf[1] = { simdgroup_matrix<float, 8, 8>(0.0f) };
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            simdgroup_matrix<bfloat, 8, 8> qb, kb;
-            qb.thread_elements()[0] = q_reg[d][0];
-            qb.thread_elements()[1] = q_reg[d][1];
-            simdgroup_load(kb, K_sm + d * 8u, LDK, ulong2(0), true);
-            simdgroup_multiply_accumulate(sf[0], qb, kb, sf[0]);
-        }
+        simdgroup_matrix<float, 8, 8> sf[1];
+        dmlx_mma_qk_8x8<1u, DF, LDK>(q_reg, K_sm, sf);
 
         const device float* rel_p = REL + (ulong(r_clamped) * ulong(NH) + ulong(h)) * ulong(DREL);
         #pragma clang loop unroll(full)

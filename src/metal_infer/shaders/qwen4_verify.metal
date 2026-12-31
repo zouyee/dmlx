@@ -1785,20 +1785,7 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
         }
 
         simdgroup_matrix<float, 8, 8> sf[KT];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            simdgroup_matrix<bfloat, 8, 8> qb;
-            qb.thread_elements()[0] = q_reg[d][0];
-            qb.thread_elements()[1] = q_reg[d][1];
-            #pragma clang loop unroll(full)
-            for (uint t = 0u; t < KT; ++t) {
-                simdgroup_matrix<bfloat, 8, 8> kb;
-                simdgroup_load(kb, ks + (t * 8u) * LDK + d * 8u, LDK, ulong2(0), true);
-                simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
-            }
-        }
+        dmlx_mma_qk_8x8<KT, DF, LDK>(q_reg, ks, sf);
 
         const bool all_old = (j0 + BK <= old_kv_len) && (j0 + BK <= j_end);
         float tmax = -INFINITY;
@@ -1816,40 +1803,9 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
                 tmax = max(tmax, v);
             }
         }
-        tmax = max(tmax, simd_shuffle_xor(tmax, 1));
-        tmax = max(tmax, simd_shuffle_xor(tmax, 8));
-        const float nm = max(m, tmax);
-        const bool valid_m = (nm > -1e30f);
-        const float f = valid_m ? fast::exp2(m - nm) : 0.0f;
-        float psum = 0.0f;
         simdgroup_matrix<bfloat, 8, 8> pb[KT];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            #pragma clang loop unroll(full)
-            for (uint e = 0u; e < 2u; ++e) {
-                const float p = valid_m ? fast::exp2(sf[t].thread_elements()[e] - nm) : 0.0f;
-                pb[t].thread_elements()[e] = bfloat(p);
-                psum += p;
-            }
-        }
-        psum += simd_shuffle_xor(psum, 1);
-        psum += simd_shuffle_xor(psum, 8);
-        m = nm;
-        l = l * f + psum;
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            of[d].thread_elements()[0] *= f;
-            of[d].thread_elements()[1] *= f;
-        }
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            #pragma clang loop unroll(full)
-            for (uint d = 0u; d < DF; ++d) {
-                simdgroup_matrix<bfloat, 8, 8> vb;
-                simdgroup_load(vb, vs + (t * 8u) * LDK + d * 8u, LDK);
-                simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
-            }
-        }
+        dmlx_mma_online_softmax_rescale_8x8<KT, DF>(sf, tmax, m, l, pb, of);
+        dmlx_mma_pv_8x8<KT, DF, LDK>(pb, vs, of);
     }
 
     if (row_ok) {
@@ -2063,10 +2019,6 @@ kernel void q4_router_topk8_pack(
     }
 }
 
-static inline float q4_dot16_u2(uint2 wd, float4 a0, float4 a1, float4 a2, float4 a3) {
-    return dmlx_q4_dot8_half2(wd.x, a0, a1) + dmlx_q4_dot8_half2(wd.y, a2, a3);
-}
-
 inline void q4_moe_gu_qmv_impl(
     const device bfloat* x, uint e, uint t0, uint t1, bool has1, uint os0, uint os1,
     const device uchar* w_gu, const device bfloat* sc_gu, const device bfloat* bs_gu,
@@ -2105,11 +2057,11 @@ inline void q4_moe_gu_qmv_impl(
         }
         #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {
-            ag0[r] += q4_dot16_u2(wdg[r], a0, a1, a2, a3) * scg[r] + xs0 * big[r];
-            au0[r] += q4_dot16_u2(wdu[r], a0, a1, a2, a3) * scu[r] + xs0 * biu[r];
+            ag0[r] += dmlx_q4_dot16_half2(wdg[r], a0, a1, a2, a3) * scg[r] + xs0 * big[r];
+            au0[r] += dmlx_q4_dot16_half2(wdu[r], a0, a1, a2, a3) * scu[r] + xs0 * biu[r];
             if (has1) {
-                ag1[r] += q4_dot16_u2(wdg[r], b0, b1, b2, b3) * scg[r] + xs1 * big[r];
-                au1[r] += q4_dot16_u2(wdu[r], b0, b1, b2, b3) * scu[r] + xs1 * biu[r];
+                ag1[r] += dmlx_q4_dot16_half2(wdg[r], b0, b1, b2, b3) * scg[r] + xs1 * big[r];
+                au1[r] += dmlx_q4_dot16_half2(wdu[r], b0, b1, b2, b3) * scu[r] + xs1 * biu[r];
             }
         }
     }
@@ -2157,8 +2109,8 @@ inline void q4_moe_down_qmv_impl(
         float v0[4], v1[4];
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
-            v0[j] = q4_dot16_u2(wds[j], a0, a1, a2, a3) * scs[j] + xs0 * bis[j];
-            if (has1) v1[j] = q4_dot16_u2(wds[j], b0, b1, b2, b3) * scs[j] + xs1 * bis[j];
+            v0[j] = dmlx_q4_dot16_half2(wds[j], a0, a1, a2, a3) * scs[j] + xs0 * bis[j];
+            if (has1) v1[j] = dmlx_q4_dot16_half2(wds[j], b0, b1, b2, b3) * scs[j] + xs1 * bis[j];
         }
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
