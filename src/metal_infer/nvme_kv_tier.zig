@@ -900,6 +900,9 @@ pub const L2PrefixStore = struct {
 
         var signed_hdr = hdr;
         signed_hdr.version = L2_HEADER_VERSION;
+        signed_hdr.n_tokens = @intCast(tokens.len);
+        signed_hdr.meta_blob_bytes = meta_blob.len;
+        signed_hdr.extra_blob_bytes = extra_blob.len;
         signed_hdr.payload_crc32c = computePayloadCrc32c(tokens, meta_blob, extra_blob);
         {
             const fd = std.c.open(tmp_z.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
@@ -1323,12 +1326,24 @@ test "NvmeKvTier F_NOCACHE async Write-Behind, parallel pread, and APFS clonefil
         .n_kv_heads = 2,
         .head_dim = 256,
         .slot_bytes = slot_bytes,
-        .n_tokens = toks.len,
-        .meta_blob_bytes = 1024 * 1024 * 1024,
         .tokens_hash = bad_kh,
         .model_hash = mhash,
     }, &toks, &.{}, &.{});
-    try std.testing.expect((try l2.loadMeta(bad_kh)) == null);
+    {
+        // Tamper with the on-disk header directly (saveMeta always writes consistent lengths).
+        const bad_path_z = try l2.metaPath(bad_kh);
+        defer alloc.free(bad_path_z);
+        const bad_fd = std.c.open(bad_path_z.ptr, std.c.O{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+        try std.testing.expect(bad_fd >= 0);
+        defer _ = std.c.close(bad_fd);
+        const bogus_len: u64 = 1024 * 1024 * 1024;
+        try pwriteFullFd(bad_fd, std.mem.asBytes(&bogus_len), @offsetOf(L2PrefixHeader, "meta_blob_bytes"));
+    }
+    if (try l2.loadMeta(bad_kh)) |*unexpected| {
+        var mut = unexpected.*;
+        mut.deinit(alloc);
+        return error.TestUnexpectedResult;
+    }
 
     // Clone back into a fresh session tier and verify cold block reads match byte-for-byte.
     const tier2 = try NvmeKvTier.initFromClone(alloc, kv_path, "/tmp/dmlx_test_nvme_tier", n_layers, max_blocks, slot_bytes);
