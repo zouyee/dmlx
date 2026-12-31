@@ -41,12 +41,17 @@ pub const RestoreOptions = struct {
     required_flags: u32 = 0,
     exact_required_flag: u32 = 0,
     min_tokens: usize = 8,
+    /// Pure Full-Attention models without recurrent or sliding state can recover
+    /// any 16-token block-aligned prefix directly from `PrefixBlockTree` /
+    /// `BlockL2Store` when it exceeds the longest `StateCache` boundary.
+    allow_block_only_fallback: bool = false,
 };
 
 pub const RestoredBoundary = struct {
     state_hit: state_cache_mod.MatchedState,
     kv_ram_blocks: usize = 0,
     kv_disk_blocks: usize = 0,
+    block_only: bool = false,
 
     pub fn deinit(self: *RestoredBoundary, allocator: std.mem.Allocator) void {
         self.state_hit.deinit(allocator);
@@ -291,6 +296,31 @@ pub const MultiSlotPrefixManager = struct {
         return stats;
     }
 
+    fn hydrateBlocks(
+        self: *MultiSlotPrefixManager,
+        pkv: *paged_kv_mod.PagedKvStore,
+        slot: usize,
+        prompt: []const u32,
+        need_blks: usize,
+    ) !struct { ram_blocks: usize, disk_blocks: usize } {
+        if (self.block_l2) |*bl2| {
+            const hs = try bl2.hydratePrefixIntoSession(
+                pkv,
+                if (self.block_tree != null) &self.block_tree.? else null,
+                slot,
+                prompt,
+                need_blks,
+            );
+            return .{ .ram_blocks = hs.ram_blocks, .disk_blocks = hs.disk_blocks };
+        }
+        if (self.block_tree) |*tree| {
+            const h_ram = try tree.attachLongestToSession(pkv, slot, prompt, need_blks);
+            return .{ .ram_blocks = h_ram, .disk_blocks = 0 };
+        }
+        pkv.resetSession(slot);
+        return .{ .ram_blocks = 0, .disk_blocks = 0 };
+    }
+
     /// Finds the longest `StateCache` boundary intersecting recoverable 16-token KV
     /// blocks from `PrefixBlockTree` (RAM) and `BlockL2Store` (NVMe), validates it
     /// with `validate_fn` before mutating GPU state, and hydrates its KV blocks into `slot`.
@@ -323,6 +353,9 @@ pub const MultiSlotPrefixManager = struct {
         const disk_blks: usize = if (self.block_l2) |*bl2| bl2.findLongestPrefixOnDisk(prompt, prompt_blks) else 0;
         const max_kv_blks = @max(ram_blks, disk_blks);
         const sc = &(self.state_cache orelse return null);
+        // Block-only recovery never carries exact-hit logits/first_token, so keep at least 1 suffix token.
+        const max_strict_blks = (prompt.len -| 1) / pbt_mod.BLOCK_TOKENS;
+        const block_fallback_blks = @min(max_kv_blks, max_strict_blks);
 
         var max_tok_cap: usize = @min(prompt.len, max_kv_blks * pbt_mod.BLOCK_TOKENS + (pbt_mod.BLOCK_TOKENS - 1));
         var attempts: usize = 0;
@@ -336,43 +369,57 @@ pub const MultiSlotPrefixManager = struct {
                     st_hit_opt = try sc.findBestMatch(self.allocator, prompt, max_tok_cap, false, opts.required_flags);
                 }
             }
-            var st_hit = st_hit_opt orelse return null;
-            if (!validate_fn(validate_ctx, &st_hit)) {
-                st_hit.deinit(self.allocator);
-                return null;
+            if (st_hit_opt) |*h| {
+                if (!validate_fn(validate_ctx, h)) {
+                    h.deinit(self.allocator);
+                    st_hit_opt = null;
+                }
             }
+
+            const st_len: usize = if (st_hit_opt) |h| h.n_tokens else 0;
+            if (opts.allow_block_only_fallback and block_fallback_blks * pbt_mod.BLOCK_TOKENS > st_len and
+                block_fallback_blks * pbt_mod.BLOCK_TOKENS >= opts.min_tokens)
+            {
+                const hs = try self.hydrateBlocks(pkv, slot, prompt, block_fallback_blks);
+                const hydrated_toks = (hs.ram_blocks + hs.disk_blocks) * pbt_mod.BLOCK_TOKENS;
+                if (hydrated_toks >= opts.min_tokens and hydrated_toks > st_len) {
+                    if (st_hit_opt) |*h| h.deinit(self.allocator);
+                    pkv.setSessionCommittedTokens(slot, @intCast(hydrated_toks));
+                    return .{
+                        .state_hit = .{
+                            .key_hash = 0,
+                            .n_tokens = hydrated_toks,
+                            .flags = 0,
+                            .first_token_id = 0,
+                            .source = if (hs.disk_blocks > 0) .l2_disk else .ram,
+                            .payload = &.{},
+                        },
+                        .kv_ram_blocks = hs.ram_blocks,
+                        .kv_disk_blocks = hs.disk_blocks,
+                        .block_only = true,
+                    };
+                }
+                pkv.resetSession(slot);
+            }
+
+            var st_hit = st_hit_opt orelse return null;
             errdefer st_hit.deinit(self.allocator);
 
             const need_blks = st_hit.n_tokens / pbt_mod.BLOCK_TOKENS;
-            var h_ram: usize = 0;
-            var h_disk: usize = 0;
-            if (self.block_l2) |*bl2| {
-                const hs = try bl2.hydratePrefixIntoSession(
-                    pkv,
-                    if (self.block_tree != null) &self.block_tree.? else null,
-                    slot,
-                    prompt,
-                    need_blks,
-                );
-                h_ram = hs.ram_blocks;
-                h_disk = hs.disk_blocks;
-            } else if (self.block_tree) |*tree| {
-                h_ram = try tree.attachLongestToSession(pkv, slot, prompt, need_blks);
-            } else {
-                pkv.resetSession(slot);
-            }
-            if (h_ram + h_disk < need_blks) {
+            const hs = try self.hydrateBlocks(pkv, slot, prompt, need_blks);
+            if (hs.ram_blocks + hs.disk_blocks < need_blks) {
                 pkv.resetSession(slot);
                 st_hit.deinit(self.allocator);
-                max_tok_cap = (h_ram + h_disk) * pbt_mod.BLOCK_TOKENS + (pbt_mod.BLOCK_TOKENS - 1);
+                max_tok_cap = (hs.ram_blocks + hs.disk_blocks) * pbt_mod.BLOCK_TOKENS + (pbt_mod.BLOCK_TOKENS - 1);
                 continue;
             }
 
             pkv.setSessionCommittedTokens(slot, @intCast(st_hit.n_tokens));
             return .{
                 .state_hit = st_hit,
-                .kv_ram_blocks = h_ram,
-                .kv_disk_blocks = h_disk,
+                .kv_ram_blocks = hs.ram_blocks,
+                .kv_disk_blocks = hs.disk_blocks,
+                .block_only = false,
             };
         }
         return null;

@@ -23,6 +23,7 @@ test {
     _ = @import("audio/aec.zig");
     _ = @import("audio/mel.zig");
     _ = @import("models/qwen3_omni/realtime_session.zig");
+    _ = @import("metal_infer/qwen3_omni_verify.zig");
     _ = @import("metal_infer/metal_runtime.zig");
     _ = @import("metal_infer/nvme_kv_tier.zig");
     _ = @import("metal_infer/paged_kv_pool.zig");

@@ -265,6 +265,8 @@ const Gemma4EngineImpl = struct {
     b_paged_q_rot: ?*anyopaque = null,
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
+    paged_kv_engaged_mask: u8 = 0,
+    multi_slot_enabled: bool = false,
     paged_threshold: u32 = 4096,
     num_global: u16 = 0,
     global_nkv: u16 = 0,
@@ -275,7 +277,6 @@ const Gemma4EngineImpl = struct {
     q_f32_cap: i32 = 16,
     prof_flag: bool = false,
     prof_calls: i32 = 0,
-
     b_dummy: ?*anyopaque = null,
     b_tok_ids: ?*anyopaque = null,
     b_pos: ?*anyopaque = null,
@@ -306,6 +307,25 @@ const Gemma4EngineImpl = struct {
     b_sample_kpos: ?*anyopaque = null,
     b_taps_bf16: ?*anyopaque = null,
     b_taps_f32: ?*anyopaque = null,
+
+    inline fn isSlotPaged(self: *const Gemma4EngineImpl, slot: usize) bool {
+        return slot < G4_MAX_SLOTS and self.paged_kv != null and ((self.paged_kv_engaged_mask >> @intCast(slot)) & 1) != 0;
+    }
+
+    inline fn setSlotPaged(self: *Gemma4EngineImpl, slot: usize, engaged: bool) void {
+        if (slot >= G4_MAX_SLOTS) return;
+        const bit: u8 = @as(u8, 1) << @intCast(slot);
+        if (engaged) {
+            self.paged_kv_engaged_mask |= bit;
+        } else {
+            self.paged_kv_engaged_mask &= ~bit;
+        }
+        self.paged_kv_engaged = (self.paged_kv_engaged_mask & 1) != 0;
+    }
+
+    inline fn useMultiSlotPaged(self: *const Gemma4EngineImpl) bool {
+        return self.paged_kv_enabled and self.multi_slot_enabled;
+    }
 
     fn deinit(self: *Gemma4EngineImpl) void {
         const alloc = std.heap.c_allocator;
@@ -426,8 +446,13 @@ fn allocKvSlot(e: *Gemma4EngineImpl, slot: i32, rl: ?*vc.ResidencyList) bool {
     const arr = alloc.alloc(kv_cache.KvLayer, nl) catch return false;
     @memset(arr, .{});
     const dev = e.dev.?;
+    const skip_global = e.useMultiSlotPaged();
     for (0..nl) |li| {
         const lb = &e.layers[li];
+        if (skip_global and lb.is_sliding == 0) {
+            arr[li] = .{};
+            continue;
+        }
         const cap: i32 = if (lb.is_sliding != 0) (e.sliding_window + @as(i32, G4_MAX_HALF)) else e.kv_cap;
         // Slot 0 keeps compact BF16 up to `paged_threshold` for lossless single-step promotion
         // into Hadamard-Q8 `PagedKvStore`; non-0 slots allocate dense `q8_gs32` directly.
@@ -452,7 +477,7 @@ fn allocKvSlot(e: *Gemma4EngineImpl, slot: i32, rl: ?*vc.ResidencyList) bool {
         arr[li].sliding_window = if (lb.is_sliding != 0) e.sliding_window else 0;
     }
     e.kv_slots[su] = arr;
-    e.slot_kv_cap[su] = e.kv_cap;
+    e.slot_kv_cap[su] = if (skip_global) 0 else e.kv_cap;
     e.slot_valid_len[su] = 0;
     if (rl == null) {
         if (e.residency_set) |rset| {
@@ -484,8 +509,8 @@ fn freeGemma4GlobalSlot0(e: *Gemma4EngineImpl) void {
     e.slot_kv_cap[0] = 0;
 }
 
-fn ensureGemma4GlobalSlot0Allocated(e: *Gemma4EngineImpl, min_cap: i32) bool {
-    const arr = e.kv_slots[0] orelse return false;
+fn ensureGemma4GlobalSlotAllocated(e: *Gemma4EngineImpl, slot: usize, min_cap: i32) bool {
+    const arr = e.kv_slots[slot] orelse return false;
     var need_alloc = false;
     for (e.layers, 0..) |*lb, li| {
         if (lb.is_sliding == 0 and arr[li].k_data == null) {
@@ -496,7 +521,7 @@ fn ensureGemma4GlobalSlot0Allocated(e: *Gemma4EngineImpl, min_cap: i32) bool {
     if (!need_alloc) return true;
     const dev = e.dev orelse return false;
     const target_cap: i32 = @min(@max(min_cap, e.kv_cap), e.max_kv_cap);
-    const fmt: kv_cache.KvFormat = if (e.paged_kv_enabled)
+    const fmt: kv_cache.KvFormat = if (slot == 0 and e.paged_kv_enabled)
         .bf16
     else
         kv_cache.KvFormat.fromBits(e.full_attn_kv_bits, @intCast(e.global_hd));
@@ -506,7 +531,7 @@ fn ensureGemma4GlobalSlot0Allocated(e: *Gemma4EngineImpl, min_cap: i32) bool {
         if (e.residency_set) |rset| kv_cache.addLayerResidency(rset, &arr[li]);
     }
     if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
-    e.slot_kv_cap[0] = target_cap;
+    e.slot_kv_cap[slot] = target_cap;
     return true;
 }
 
@@ -532,10 +557,27 @@ fn ensureGemma4PagedStore(e: *Gemma4EngineImpl) bool {
 }
 
 fn maybeEngageGemma4PagedKv(e: *Gemma4EngineImpl, slot: usize, start_pos: i32, n_tokens: i32) bool {
-    if (slot != 0 or !e.paged_kv_enabled) return false;
-    if (e.paged_kv_engaged) return true;
+    if (!e.paged_kv_enabled or slot >= G4_MAX_SLOTS) return false;
+    if (e.isSlotPaged(slot)) return true;
+
+    if (e.useMultiSlotPaged()) {
+        if (start_pos == 0) {
+            if (!ensureGemma4PagedStore(e)) return false;
+            const pkv = e.paged_kv.?;
+            waitPendingCommit(e);
+            _ = pkv.acquireSession(slot) catch return false;
+            pkv.resetSession(slot);
+            if (slot == 0) freeGemma4GlobalSlot0(e);
+            e.setSlotPaged(slot, true);
+            return true;
+        }
+        if (slot != 0) return false;
+    } else if (slot != 0) {
+        return false;
+    }
+
     const total_u: u32 = @intCast(@max(start_pos + n_tokens, 0));
-    if (total_u <= e.paged_threshold) return false;
+    if (!e.useMultiSlotPaged() and total_u <= e.paged_threshold) return false;
     if (!ensureGemma4PagedStore(e)) return false;
     const pkv = e.paged_kv.?;
     const queue = e.queue orelse return false;
@@ -564,18 +606,18 @@ fn maybeEngageGemma4PagedKv(e: *Gemma4EngineImpl, slot: usize, start_pos: i32, n
             return false;
         }
     } else {
-        pkv.reset();
+        pkv.resetSession(0);
     }
     freeGemma4GlobalSlot0(e);
-    e.paged_kv_engaged = true;
+    e.setSlotPaged(0, true);
     return true;
 }
 
 fn ensureKvSlotCap(e: *Gemma4EngineImpl, slot: i32, needed_cap: i32) bool {
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return false;
     const su: usize = @intCast(slot);
-    if (su == 0 and e.paged_kv_engaged) return true;
-    if (su == 0 and !ensureGemma4GlobalSlot0Allocated(e, needed_cap)) return false;
+    if (e.isSlotPaged(su)) return true;
+    if (!ensureGemma4GlobalSlotAllocated(e, su, needed_cap)) return false;
     if (needed_cap <= e.slot_kv_cap[su]) return true;
     const arr = e.kv_slots[su] orelse return false;
     const nl = arr.len;
@@ -1042,16 +1084,19 @@ fn encodeCommitSlotBatch(
     path_off: usize,
     meta_off: ?usize,
 ) void {
-    const Ctx = struct { layers: []const G4LayerBuf, kv: []const kv_cache.KvLayer };
+    const empty_kv = kv_cache.KvLayer{};
+    const Ctx = struct { layers: []const G4LayerBuf, kv: []const kv_cache.KvLayer, skip_global: bool, empty: *const kv_cache.KvLayer };
     const getLayer = struct {
         fn f(c: Ctx, li: usize) kv_cache.CompactLayerSpec {
-            return .{ .kv = &c.kv[li], .n_kv_heads = c.layers[li].num_kv_heads, .head_dim = c.layers[li].head_dim };
+            const lb = &c.layers[li];
+            const kv = if (c.skip_global and lb.is_sliding == 0) c.empty else &c.kv[li];
+            return .{ .kv = kv, .n_kv_heads = lb.num_kv_heads, .head_dim = lb.head_dim };
         }
     }.f;
     e.kv_psos.encodeCompactDenseBatch(
         enc,
         e.layers.len,
-        Ctx{ .layers = e.layers, .kv = e.kv_slots[slot].? },
+        Ctx{ .layers = e.layers, .kv = e.kv_slots[slot].?, .skip_global = e.isSlotPaged(slot), .empty = &empty_kv },
         getLayer,
         start_pos,
         acc_len,
@@ -1218,6 +1263,7 @@ fn encodeQkNormRopeKvPaged(
     e: *Gemma4EngineImpl,
     enc: *anyopaque,
     lb: *const G4LayerBuf,
+    row_off: usize,
     pos_off: usize,
     tail_len: u32,
     raw_is_f32: i32,
@@ -1228,6 +1274,10 @@ fn encodeQkNormRopeKvPaged(
     const nh = e.nh;
     const nkv = lb.num_kv_heads;
     const hd = lb.head_dim;
+    const raw_elem: usize = if (raw_is_f32 != 0) @sizeOf(f32) else @sizeOf(u16);
+    const q_raw_off = row_off * @as(usize, @intCast(nh * hd)) * raw_elem;
+    const kv_raw_off = row_off * @as(usize, @intCast(nkv * hd)) * raw_elem;
+    const q_bf16_off = row_off * @as(usize, @intCast(nh * hd)) * @sizeOf(u16);
     const qp = G4QkNormRopeParamsHost{
         .nh = nh,
         .nkv = nkv,
@@ -1250,13 +1300,13 @@ fn encodeQkNormRopeKvPaged(
         .tg = .{ @intCast(hd), 1, 1 },
         .barrier_after = 1,
     };
-    d.setBuf(0, e.b_q_raw, 0);
-    d.setBuf(1, e.b_k_raw, 0);
-    d.setBuf(2, if (lb.is_k_eq_v != 0) e.b_k_raw else e.b_v_raw, 0);
+    d.setBuf(0, e.b_q_raw, q_raw_off);
+    d.setBuf(1, e.b_k_raw, kv_raw_off);
+    d.setBuf(2, if (lb.is_k_eq_v != 0) e.b_k_raw else e.b_v_raw, kv_raw_off);
     d.setBuf(3, lb.q_norm.buf, lb.q_norm.offset);
     d.setBuf(4, lb.k_norm.buf, lb.k_norm.offset);
     d.setBuf(5, e.b_q_f32, 0);
-    d.setBuf(6, e.b_q_bf16, 0);
+    d.setBuf(6, e.b_q_bf16, q_bf16_off);
     d.setBuf(7, e.b_dummy, 0);
     d.setBuf(8, e.b_dummy, 0);
     d.setBuf(9, e.b_pos, pos_off);
@@ -1275,6 +1325,8 @@ fn encodeGemma4GlobalPagedAttn(
     ec: *shim.EncoderCache,
     e: *Gemma4EngineImpl,
     lb: *const G4LayerBuf,
+    slot: usize,
+    row_off: usize,
     n_tokens: i32,
     start_pos: i32,
     pos_off: usize,
@@ -1285,7 +1337,7 @@ fn encodeGemma4GlobalPagedAttn(
 ) c_int {
     const pkv = e.paged_kv orelse return -1;
     const gi: usize = @intCast(lb.global_idx);
-    const ly = &pkv.layers[gi];
+    const sly = pkv.sessionLayer(slot, gi);
     const scr = &e.paged_scratch;
     const nh: u32 = @intCast(e.nh);
     const nkv: u32 = @intCast(lb.num_kv_heads);
@@ -1297,6 +1349,8 @@ fn encodeGemma4GlobalPagedAttn(
     const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
     const is_prefill_stage = (!is_spec_verify and (rows > 16 or is_ane));
     const row_kv_bytes: usize = @as(usize, nkv) * @as(usize, hd) * @sizeOf(u16);
+    const q_bf16_off: usize = row_off * @as(usize, nh) * @as(usize, hd) * @sizeOf(u16);
+    const par_off: usize = row_off * @sizeOf(i32);
 
     var enc = enc_p.*.?;
     if (is_prefill_stage) {
@@ -1304,67 +1358,72 @@ fn encodeGemma4GlobalPagedAttn(
         const n_new_blks: u32 = total_stage >> 4;
         const new_tail: u32 = total_stage & 15;
         const stage = scr.stageBufs();
-        pkv.encodeCopyTailToStage(enc, ec, &e.paged_psos, stage, gi, tail_len);
-        encodeQkNormRopeKvPaged(e, enc, lb, pos_off, tail_len, raw_is_f32, n_tokens, scr.b_k_stage, scr.b_v_stage);
+        pkv.encodeSessionCopyTailToStage(slot, enc, ec, &e.paged_psos, stage, gi, tail_len);
+        encodeQkNormRopeKvPaged(e, enc, lb, row_off, pos_off, tail_len, raw_is_f32, n_tokens, scr.b_k_stage, scr.b_v_stage);
         ec.reset();
         var ce = vc.CmdEncoder.init(enc, ec);
-        ce.runTg(e.paged_psos.p_wht_rows, .{ e.b_q_bf16, e.b_paged_q_rot, nh, rows, @as(u32, 1) }, .{ nh, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
+        ce.runTg(e.paged_psos.p_wht_rows, .{ vc.bo(e.b_q_bf16, q_bf16_off), vc.bo(e.b_paged_q_rot, q_bf16_off), nh, rows, @as(u32, 1) }, .{ nh, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
         ce.runTg(e.paged_psos.p_wht_rows, .{ vc.bo(scr.b_k_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
         ce.runTgB(e.paged_psos.p_wht_rows, .{ vc.bo(scr.b_v_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
 
-        if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, e.b_attn_out, 0, null, rows, nh, n_sealed, tail_len, total_stage, .prefill, 1.0, enc_concurrent)) return -1;
+        if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, e.b_attn_out, q_bf16_off, null, rows, nh, n_sealed, tail_len, total_stage, .prefill, 1.0, enc_concurrent)) return -1;
         enc = enc_p.*.?;
-        pkv.encodeSealAndSaveTailFromStage(enc, ec, &e.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+        pkv.encodeSessionSealAndSaveTailFromStage(slot, enc, ec, &e.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
         return 0;
     }
 
     const rot_byte_off: usize = @as(usize, rot_row0) * row_kv_bytes;
-    encodeQkNormRopeKvPaged(e, enc, lb, pos_off, tail_len, raw_is_f32, n_tokens, ly.b_tail_k, ly.b_tail_v);
+    encodeQkNormRopeKvPaged(e, enc, lb, row_off, pos_off, tail_len, raw_is_f32, n_tokens, sly.b_tail_k, sly.b_tail_v);
     ec.reset();
     var ce = vc.CmdEncoder.init(enc, ec);
-    ce.runTg(e.paged_psos.p_wht_rows, .{ e.b_q_bf16, e.b_paged_q_rot, nh, rows, @as(u32, 1) }, .{ nh, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
-    ce.runTg(e.paged_psos.p_wht_rows, .{ vc.bo(ly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(ly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
-    ce.runTgB(e.paged_psos.p_wht_rows, .{ vc.bo(ly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(ly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
+    ce.runTg(e.paged_psos.p_wht_rows, .{ vc.bo(e.b_q_bf16, q_bf16_off), vc.bo(e.b_paged_q_rot, q_bf16_off), nh, rows, @as(u32, 1) }, .{ nh, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
+    ce.runTg(e.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
+    ce.runTgB(e.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
 
-    if (!pkv.encodePagedSdpaTiled(enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, 0, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, e.b_verify_parents, e.b_attn_out, 0, null, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, 1.0, enc_concurrent)) return -1;
+    if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, vc.bo(e.b_verify_parents, par_off), e.b_attn_out, q_bf16_off, null, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, 1.0, enc_concurrent)) return -1;
     enc = enc_p.*.?;
     if (!is_spec_verify) {
         const total_tail: u32 = tail_len + rows;
-        pkv.encodeSealAndShiftTailInPlace(enc, ec, &e.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+        pkv.encodeSessionSealAndShiftTailInPlace(slot, enc, ec, &e.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
     }
     return 0;
 }
 
-fn commitGemma4PagedTree(e: *Gemma4EngineImpl, start_pos: i32, accepted_path: []const i32) c_int {
-    const pkv = e.paged_kv orelse return 0;
-    if (!e.paged_kv_engaged or accepted_path.len == 0) return 0;
-    waitPendingCommit(e);
-    const queue = e.queue orelse return -1;
-    const kv_len: u32 = @intCast(start_pos);
-    const old_sealed: u32 = kv_len >> 4;
-    const tail_len: u32 = kv_len & 15;
-    const acc_len: u32 = @intCast(accepted_path.len);
-    const total_tail: u32 = tail_len + acc_len;
-    const n_new_blks: u32 = total_tail >> 4;
+const G4PagedCommitItem = struct {
+    slot: usize,
+    start_pos: i32,
+    acc_len: u32,
+    path_byte_off: usize,
+    need_compact: bool,
+};
 
-    var need_compact = false;
-    for (accepted_path, 0..) |p, idx| {
-        if (p != @as(i32, @intCast(idx))) {
-            need_compact = true;
-            break;
-        }
+fn commitGemma4PagedTreeItems(e: *Gemma4EngineImpl, items: []const G4PagedCommitItem) c_int {
+    const pkv = e.paged_kv orelse return 0;
+    if (items.len == 0) return 0;
+
+    var any_gpu_work = false;
+    var any_new_blks = false;
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
+        if (it.need_compact or n_new_blks > 0) any_gpu_work = true;
+        if (n_new_blks > 0) any_new_blks = true;
     }
-    if (!need_compact and n_new_blks == 0) {
-        pkv.committed_tokens = kv_len + acc_len;
+    if (!any_gpu_work) {
+        for (items) |it| {
+            pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
+        }
         return 0;
     }
-    if (n_new_blks > 0) {
-        pkv.prepareBlocksForSeal(old_sealed, n_new_blks) catch return -1;
-    }
-    if (need_compact) {
-        const acc_dst = vc.bufPtr(i32, e.b_acc_path);
-        if (@intFromPtr(acc_dst) != @intFromPtr(accepted_path.ptr)) {
-            @memcpy(acc_dst[0..accepted_path.len], accepted_path);
+
+    waitPendingCommit(e);
+    const queue = e.queue orelse return -1;
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const old_sealed: u32 = kv_len >> 4;
+        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
+        if (n_new_blks > 0) {
+            pkv.prepareSessionBlocksForSeal(it.slot, old_sealed, n_new_blks) catch return -1;
         }
     }
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
@@ -1374,22 +1433,64 @@ fn commitGemma4PagedTree(e: *Gemma4EngineImpl, start_pos: i32, accepted_path: []
     };
     var ec = shim.EncoderCache{};
     const stage = e.paged_scratch.stageBufs();
-    for (0..pkv.layers.len) |gi| {
-        pkv.encodeCommitTreeTail(enc, &ec, &e.paged_psos, stage, gi, e.b_acc_path, tail_len, acc_len, old_sealed, 0, need_compact, false);
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const old_sealed: u32 = kv_len >> 4;
+        const tail_len: u32 = kv_len & 15;
+        const n_new_blks: u32 = (tail_len + it.acc_len) >> 4;
+        if (!it.need_compact and n_new_blks == 0) continue;
+        for (0..pkv.layers.len) |gi| {
+            pkv.encodeSessionCommitTreeTail(it.slot, enc, &ec, &e.paged_psos, stage, gi, vc.bo(e.b_acc_path, it.path_byte_off), tail_len, it.acc_len, old_sealed, 0, it.need_compact, false);
+        }
     }
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
-    if (n_new_blks > 0) {
+    if (any_new_blks) {
         const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "gemma4_paged_commit");
         mtl.dmlx_mtl_release(cb);
         if (rc != 0) return -1;
-        pkv.notifyBlocksSealed(old_sealed, n_new_blks) catch return -1;
+        for (items) |it| {
+            const kv_len: u32 = @intCast(it.start_pos);
+            const old_sealed: u32 = kv_len >> 4;
+            const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
+            if (n_new_blks > 0) {
+                pkv.notifySessionBlocksSealed(it.slot, old_sealed, n_new_blks) catch return -1;
+            }
+        }
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         e.pending_commit_cb = cb;
     }
-    pkv.committed_tokens = kv_len + acc_len;
+    for (items) |it| {
+        pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
+    }
     return 0;
+}
+
+fn commitGemma4PagedTree(e: *Gemma4EngineImpl, slot: usize, start_pos: i32, accepted_path: []const i32) c_int {
+    if (!e.isSlotPaged(slot) or accepted_path.len == 0) return 0;
+    var need_compact = false;
+    for (accepted_path, 0..) |p, idx| {
+        if (p != @as(i32, @intCast(idx))) {
+            need_compact = true;
+            break;
+        }
+    }
+    if (need_compact) {
+        waitPendingCommit(e);
+        const acc_dst = vc.bufPtr(i32, e.b_acc_path);
+        if (@intFromPtr(acc_dst) != @intFromPtr(accepted_path.ptr)) {
+            @memcpy(acc_dst[0..accepted_path.len], accepted_path);
+        }
+    }
+    const one = [1]G4PagedCommitItem{.{
+        .slot = slot,
+        .start_pos = start_pos,
+        .acc_len = @intCast(accepted_path.len),
+        .path_byte_off = 0,
+        .need_compact = need_compact,
+    }};
+    return commitGemma4PagedTreeItems(e, &one);
 }
 
 const G4BatchItem = struct {
@@ -1402,7 +1503,7 @@ const G4BatchItem = struct {
 
 const G4LayerAttnMode = union(enum) {
     single: struct { slot: usize, start_pos: i32, is_tree: bool, is_spec: bool, has_bidir: bool, use_paged: bool },
-    batch: struct { items: []const G4BatchItem, use_paged_0: bool },
+    batch: struct { items: []const G4BatchItem, item_paged: [G4_MAX_SLOTS]bool, any_paged: bool, prefetch_slot: usize },
 };
 
 const G4DecodeProf = struct {
@@ -1452,7 +1553,11 @@ fn encodeTransformerLayers(
     const tcu: usize = @intCast(@max(e.tap_count, 0));
     const use_paged_any = switch (attn_mode) {
         .single => |s| s.use_paged,
-        .batch => |b| b.use_paged_0,
+        .batch => |b| b.any_paged,
+    };
+    const prefetch_slot: usize = switch (attn_mode) {
+        .single => |s| s.slot,
+        .batch => |b| b.prefetch_slot,
     };
     var prefetch_global_idx: ?usize = null;
     var next_global_idx: usize = 0;
@@ -1462,7 +1567,7 @@ fn encodeTransformerLayers(
         const use_paged_layer = use_paged_any and lb.is_sliding == 0;
         // Overlap next global layer's Mode B cold pread across the 5 preceding sliding layers.
         if (use_paged_any and lb.is_sliding != 0 and next_global_idx < e.num_global and prefetch_global_idx != next_global_idx) {
-            if (e.paged_kv.?.tryPrefetchLayerActiveBlocks(next_global_idx, "gemma4_verify")) {
+            if (e.paged_kv.?.tryPrefetchSessionLayerActiveBlocks(prefetch_slot, next_global_idx, "gemma4_verify")) {
                 prefetch_global_idx = next_global_idx;
             }
         }
@@ -1501,7 +1606,7 @@ fn encodeTransformerLayers(
                     e.paged_kv.?.finishAsyncPrefetch() catch |err| {
                         std.log.warn("[gemma4_verify] finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
                     };
-                    if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, n_tokens, s.start_pos, 0, proj_f32, s.is_spec, false, 1) != 0) return -1;
+                    if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, s.slot, 0, n_tokens, s.start_pos, 0, proj_f32, s.is_spec, false, 1) != 0) return -1;
                     next_global_idx += 1;
                 } else {
                     const kv = &e.kv_slots[s.slot].?[li];
@@ -1515,34 +1620,50 @@ fn encodeTransformerLayers(
                 }
             },
             .batch => |b| {
-                const dense_start: usize = if (use_paged_layer) blk_pg: {
+                if (use_paged_layer) {
                     e.paged_kv.?.finishAsyncPrefetch() catch |err| {
                         std.log.warn("[gemma4_verify] batch finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
                     };
-                    if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, b.items[0].n, b.items[0].pos, 0, proj_f32, true, false, 1) != 0) return -1;
+                    var n_paged_done: usize = 0;
+                    for (b.items, 0..) |*it, bi| {
+                        if (!b.item_paged[bi]) continue;
+                        // Separate concurrent-encoder dispatches sharing `paged_scratch` across paged slots.
+                        if (n_paged_done > 0) mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
+                        const pos_off: usize = @as(usize, @intCast(it.row_off)) * @sizeOf(i32);
+                        if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, it.slot, @intCast(it.row_off), it.n, it.pos, pos_off, proj_f32, true, false, 1) != 0) return -1;
+                        n_paged_done += 1;
+                    }
                     next_global_idx += 1;
-                    break :blk_pg 1;
-                } else 0;
-                const dense_items = b.items[dense_start..];
-                if (dense_items.len > 0) {
+                }
+                var dense_idx: [G4_MAX_SLOTS]usize = undefined;
+                var n_dense: usize = 0;
+                for (0..b.items.len) |bi| {
+                    if (use_paged_layer and b.item_paged[bi]) continue;
+                    dense_idx[n_dense] = bi;
+                    n_dense += 1;
+                }
+                if (n_dense > 0) {
                     var fused: [G4_MAX_SLOTS]bool = @splat(false);
                     var any_unfused = false;
-                    for (dense_items, 0..) |*it, di| {
+                    for (0..n_dense) |di| {
+                        const it = &b.items[dense_idx[di]];
                         const kv = &e.kv_slots[it.slot].?[li];
                         const pos_off: usize = @as(usize, @intCast(it.row_off)) * @sizeOf(i32);
-                        const is_last_d: u8 = if (di + 1 == dense_items.len) 1 else 0;
+                        const is_last_d: u8 = if (di + 1 == n_dense) 1 else 0;
                         fused[di] = encodeQkNormRopeKv(e, prof.enc.*.?, lb, kv, @intCast(it.row_off), pos_off, it.pos, proj_f32, 1, 0, it.n, is_last_d);
                         if (!fused[di]) any_unfused = true;
                     }
                     ec.reset();
                     if (any_unfused) {
-                        for (dense_items, 0..) |*it, di| {
+                        for (0..n_dense) |di| {
+                            const it = &b.items[dense_idx[di]];
                             if (!fused[di]) encodeLayerKvWrite(e, prof.enc.*.?, ec, li, it.slot, it.n, it.pos, it.row_off);
                         }
                         mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
                     }
                     var all_shared = true;
-                    for (dense_items) |*it| {
+                    for (0..n_dense) |di| {
+                        const it = &b.items[dense_idx[di]];
                         if (!canUseSharedDecode(e, li, it.slot, it.n)) {
                             all_shared = false;
                             break;
@@ -1551,21 +1672,24 @@ fn encodeTransformerLayers(
                     if (all_shared) {
                         var sp_arr: [G4_MAX_SLOTS]SharedSplitInfo = undefined;
                         var any_split = false;
-                        for (dense_items, 0..) |*it, di| {
+                        for (0..n_dense) |di| {
+                            const it = &b.items[dense_idx[di]];
                             sp_arr[di] = encodeSharedDecodeSplit(e, prof.enc.*.?, li, it.slot, it.n, it.pos, it.row_off, it.is_tree, attn_use_f16);
                             if (sp_arr[di].n_splits > 1) any_split = true;
                         }
                         ec.reset();
                         if (any_split) {
                             mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
-                            for (dense_items, 0..) |*it, di| {
+                            for (0..n_dense) |di| {
+                                const it = &b.items[dense_idx[di]];
                                 if (sp_arr[di].n_splits > 1) {
                                     encodeFlashMerge(e, prof.enc.*.?, ec, sp_arr[di].part_o_off, sp_arr[di].part_ml_off, sp_arr[di].q_bf16_off, hd, attn_use_f16, sp_arr[di].n_splits, it.n);
                                 }
                             }
                         }
                     } else {
-                        for (dense_items) |*it| {
+                        for (0..n_dense) |di| {
+                            const it = &b.items[dense_idx[di]];
                             if (encodeLayerAttnBody(e, prof.enc.*.?, ec, li, it.slot, it.n, it.pos, it.row_off, it.is_tree, false, attn_use_f16) != 0) return -1;
                         }
                     }
@@ -1678,14 +1802,14 @@ fn forwardCore(
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
         const dev = e.dev orelse return -1;
-        if (start_pos == 0) pkv.reset();
+        if (start_pos == 0) pkv.resetSession(slot);
         if (!e.paged_scratch.ensureReady(dev, @intCast(e.nh), e.global_nkv, e.global_hd, @as(u32, @intCast(n_tokens)) + 16)) return -2;
         if (!is_spec) {
             const kv_u: u32 = @intCast(start_pos);
             paged_seal_start = kv_u >> 4;
             paged_seal_count = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_seal_start;
             if (paged_seal_count > 0) {
-                pkv.prepareBlocksForSeal(paged_seal_start, paged_seal_count) catch return -2;
+                pkv.prepareSessionBlocksForSeal(slot, paged_seal_start, paged_seal_count) catch return -2;
             }
         }
     }
@@ -1851,9 +1975,9 @@ fn forwardCore(
     if (use_paged_kv and !is_spec) {
         const pkv = e.paged_kv.?;
         if (paged_seal_count > 0) {
-            pkv.notifyBlocksSealed(paged_seal_start, paged_seal_count) catch return -1;
+            pkv.notifySessionBlocksSealed(slot, paged_seal_start, paged_seal_count) catch return -1;
         }
-        pkv.committed_tokens = @intCast(start_pos + n_tokens);
+        pkv.setSessionCommittedTokens(slot, @intCast(start_pos + n_tokens));
     }
     prof.finishAndPrint("single", n_tokens);
 
@@ -1863,7 +1987,7 @@ fn forwardCore(
         const clamped_al: i32 = if (al >= 1 and al <= @as(u32, @intCast(n_tokens))) @intCast(al) else 1;
         const paths = vc.bufConstPtr(i32, e.b_acc_path);
         if (use_paged_kv and is_spec) {
-            if (commitGemma4PagedTree(e, start_pos, paths[0..@intCast(clamped_al)]) != 0) return -1;
+            if (commitGemma4PagedTree(e, slot, start_pos, paths[0..@intCast(clamped_al)]) != 0) return -1;
         }
         e.slot_valid_len[slot] = start_pos + clamped_al;
         if (out_acc_len) |al_ptr| al_ptr.* = clamped_al;
@@ -2061,6 +2185,7 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     const max_can_promote = (@as(u32, @intCast(@max(e.max_kv_cap, 0))) > e.paged_threshold) or (runtime_config.kvRamBudgetBytes() != null);
     e.paged_kv_enabled = (e.full_attn_kv_bits == 8) and runtime_config.pagedKvEnabled() and
         uniform_global and num_global > 0 and hd_ok and max_can_promote;
+    e.multi_slot_enabled = runtime_config.pagedMultiSlotEnabled();
 
     if (!allocKvSlot(e, 0, &rl)) {
         gemma4_native_destroy(@ptrCast(e));
@@ -2136,11 +2261,12 @@ pub export fn gemma4_native_destroy(e_opt: ?*Gemma4NativeEngine) callconv(.c) vo
 pub export fn gemma4_native_reset_kv(e_opt: ?*Gemma4NativeEngine) callconv(.c) void {
     const e = asEngine(e_opt) orelse return;
     waitPendingCommit(e);
-    if (e.active_slot == 0) {
-        if (e.paged_kv) |pkv| pkv.reset();
-        e.paged_kv_engaged = false;
+    const su: usize = @intCast(e.active_slot);
+    if (e.isSlotPaged(su)) {
+        if (e.paged_kv) |pkv| pkv.resetSession(su);
+        e.setSlotPaged(su, false);
     }
-    e.slot_valid_len[@intCast(e.active_slot)] = 0;
+    e.slot_valid_len[su] = 0;
 }
 
 pub export fn gemma4_native_rollback_kv(e_opt: ?*Gemma4NativeEngine, new_pos: i32) callconv(.c) void {
@@ -2151,11 +2277,12 @@ pub export fn gemma4_native_rollback_kv(e_opt: ?*Gemma4NativeEngine, new_pos: i3
 pub export fn gemma4_native_rollback_kv_slot(e_opt: ?*Gemma4NativeEngine, slot: i32, new_pos: i32) callconv(.c) void {
     const e = asEngine(e_opt) orelse return;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return;
+    const su: usize = @intCast(slot);
     waitPendingCommit(e);
-    if (slot == 0 and e.paged_kv_engaged and new_pos >= 0) {
-        if (e.paged_kv) |pkv| pkv.rollbackTo(@intCast(new_pos));
+    if (e.isSlotPaged(su) and new_pos >= 0) {
+        if (e.paged_kv) |pkv| pkv.rollbackSessionTo(su, @intCast(new_pos));
     }
-    e.slot_valid_len[@intCast(slot)] = @max(new_pos, 0);
+    e.slot_valid_len[su] = @max(new_pos, 0);
 }
 
 pub export fn gemma4_native_set_max_kv_capacity(e_opt: ?*Gemma4NativeEngine, max_cap: i32) callconv(.c) void {
@@ -2167,6 +2294,7 @@ pub export fn gemma4_native_set_max_kv_capacity(e_opt: ?*Gemma4NativeEngine, max
         if (pkv.geom.max_seq != mc_u) {
             pkv.deinit();
             e.paged_kv = null;
+            e.paged_kv_engaged_mask = 0;
             e.paged_kv_engaged = false;
         }
     }
@@ -2189,6 +2317,10 @@ pub export fn gemma4_native_reclaim_idle(e_opt: ?*Gemma4NativeEngine) callconv(.
     var freed: usize = 0;
     const alloc = std.heap.c_allocator;
     for (1..G4_MAX_SLOTS) |s| {
+        if (e.isSlotPaged(s)) {
+            if (e.paged_kv) |pkv| pkv.resetSession(s);
+            e.setSlotPaged(s, false);
+        }
         if (e.kv_slots[s]) |arr| {
             freed += kv_cache.reclaimLayersResidencyAndFree(e.residency_set, arr);
             alloc.free(arr);
@@ -2356,12 +2488,15 @@ pub export fn gemma4_native_verify_batch_trees_ex(
     const b_u: usize = @intCast(n_slots);
 
     var items: [G4_MAX_SLOTS]G4BatchItem = undefined;
+    var item_paged: [G4_MAX_SLOTS]bool = @splat(false);
+    var any_paged = false;
+    var prefetch_slot: usize = 0;
+    var max_paged_n: u32 = 0;
     var seen_mask: u16 = 0;
     var M: i32 = 0;
     for (0..b_u) |bi| {
         const s = slots[bi];
         if (s.slot < 0 or s.slot >= @as(i32, G4_MAX_SLOTS) or s.n <= 0 or s.pos < 0 or M + s.n > 16) return -1;
-        if (bi > 0 and s.slot == 0) return -1;
         const bit: u16 = @as(u16, 1) << @intCast(s.slot);
         if ((seen_mask & bit) != 0) return -1;
         seen_mask |= bit;
@@ -2370,12 +2505,19 @@ pub export fn gemma4_native_verify_batch_trees_ex(
     }
 
     waitPendingCommit(e);
-    const use_paged_0 = if (items[0].slot == 0) maybeEngageGemma4PagedKv(e, 0, items[0].pos, items[0].n) else false;
-    if (use_paged_0) {
-        const pkv = e.paged_kv.?;
+    for (0..b_u) |bi| {
+        const it = &items[bi];
+        item_paged[bi] = maybeEngageGemma4PagedKv(e, it.slot, it.pos, it.n);
+        if (item_paged[bi]) {
+            if (!any_paged) prefetch_slot = it.slot;
+            any_paged = true;
+            if (it.pos == 0) e.paged_kv.?.resetSession(it.slot);
+            max_paged_n = @max(max_paged_n, @as(u32, @intCast(it.n)));
+        }
+    }
+    if (any_paged) {
         const dev = e.dev orelse return -1;
-        if (items[0].pos == 0) pkv.reset();
-        if (!e.paged_scratch.ensureReady(dev, @intCast(e.nh), e.global_nkv, e.global_hd, @as(u32, @intCast(items[0].n)) + 16)) return -2;
+        if (!e.paged_scratch.ensureReady(dev, @intCast(e.nh), e.global_nkv, e.global_hd, max_paged_n + 16)) return -2;
     }
     for (items[0..b_u]) |*it| {
         if (e.kv_slots[it.slot] == null and !allocKvSlot(e, @intCast(it.slot), null)) return -2;
@@ -2426,7 +2568,7 @@ pub export fn gemma4_native_verify_batch_trees_ex(
     };
     var cb_opt: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, if (do_prof) 0 else 1) orelse return -2;
     defer {
-        if (use_paged_0) {
+        if (any_paged) {
             if (e.paged_kv) |pkv| {
                 pkv.finishAsyncPrefetch() catch |err| {
                     std.log.warn("[gemma4_verify] batch Mode B async prefetch drain failed: {}", .{err});
@@ -2461,7 +2603,7 @@ pub export fn gemma4_native_verify_batch_trees_ex(
         lm_is_f16,
         use_fused_geglu,
         false,
-        .{ .batch = .{ .items = items[0..b_u], .use_paged_0 = use_paged_0 } },
+        .{ .batch = .{ .items = items[0..b_u], .item_paged = item_paged, .any_paged = any_paged, .prefetch_slot = prefetch_slot } },
     ) != 0) return -1;
 
     if (encodeLmHeadAndSampleEx(e, enc_opt.?, &ec, M, 0, lm_is_f16, false, true, 0.0, 0, 1.0, 0, 0, 0, null, rp_use) != 0) return -1;
@@ -2506,17 +2648,36 @@ pub export fn gemma4_native_verify_batch_trees_ex(
     if (all_can_commit) {
         const meta = vc.bufConstPtr(u32, e.b_acc_meta);
         const paths = vc.bufConstPtr(i32, e.b_acc_path);
+        var paged_commits: [G4_MAX_SLOTS]G4PagedCommitItem = undefined;
+        var n_paged_commits: usize = 0;
         for (0..b_u) |bi| {
             const raw_al = meta[bi * 2];
             const al: i32 = if (raw_al >= 1 and raw_al <= @as(u32, @intCast(items[bi].n))) @intCast(raw_al) else 1;
             const alu: usize = @intCast(al);
             const p_off: usize = bi * 16;
-            if (bi == 0 and use_paged_0) {
-                if (commitGemma4PagedTree(e, items[0].pos, paths[0..alu]) != 0) return -1;
+            if (item_paged[bi]) {
+                var need_compact = false;
+                for (paths[p_off .. p_off + alu], 0..) |pv, idx| {
+                    if (pv != @as(i32, @intCast(idx))) {
+                        need_compact = true;
+                        break;
+                    }
+                }
+                paged_commits[n_paged_commits] = .{
+                    .slot = items[bi].slot,
+                    .start_pos = items[bi].pos,
+                    .acc_len = @intCast(alu),
+                    .path_byte_off = p_off * @sizeOf(i32),
+                    .need_compact = need_compact,
+                };
+                n_paged_commits += 1;
             }
             e.slot_valid_len[items[bi].slot] = items[bi].pos + al;
             if (slots[bi].out_acc_len) |p| p.* = al;
             if (slots[bi].out_acc_path) |p| @memcpy(p[0..alu], paths[p_off .. p_off + alu]);
+        }
+        if (n_paged_commits > 0) {
+            if (commitGemma4PagedTreeItems(e, paged_commits[0..n_paged_commits]) != 0) return -1;
         }
     } else {
         for (0..b_u) |bi| {
@@ -2611,7 +2772,7 @@ fn encodeAneHalfAttn(
         e.paged_kv.?.finishAsyncPrefetch() catch |err| {
             std.log.warn("[gemma4_verify] ANE finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
         };
-        if (encodeGemma4GlobalPagedAttn(enc_p, cb_p, queue, &ec, e, lb, rows, start_pos_h, pos_off, 0, false, true, 1) != 0) return -1;
+        if (encodeGemma4GlobalPagedAttn(enc_p, cb_p, queue, &ec, e, lb, slot, 0, rows, start_pos_h, pos_off, 0, false, true, 1) != 0) return -1;
         enc = enc_p.*.?;
     } else {
         const kv = &e.kv_slots[slot].?[li];
@@ -2772,13 +2933,13 @@ pub export fn gemma4_native_prefill_ane(
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
         const dev = e.dev orelse return -1;
-        if (start_pos == 0) pkv.reset();
+        if (start_pos == 0) pkv.resetSession(slot);
         const max_h: u32 = @intCast(@max(split.na, split.nb));
         if (!e.paged_scratch.ensureReady(dev, @intCast(e.nh), e.global_nkv, e.global_hd, max_h + 16)) return -2;
         const kv_u: u32 = @intCast(start_pos);
         paged_old_sealed = kv_u >> 4;
         paged_new_blks = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_old_sealed;
-        if (paged_new_blks > 0) pkv.prepareBlocksForSeal(paged_old_sealed, paged_new_blks) catch return -2;
+        if (paged_new_blks > 0) pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks) catch return -2;
     }
     defer if (use_paged_kv) {
         if (e.paged_kv) |pkv| {
@@ -2820,7 +2981,7 @@ pub export fn gemma4_native_prefill_ane(
             const next_lb = &c.e.layers[li + 1];
             if (next_lb.is_sliding != 0) return;
             if (c.e.paged_kv) |pkv| {
-                _ = pkv.tryPrefetchLayerActiveBlocks(@intCast(next_lb.global_idx), "gemma4_verify");
+                _ = pkv.tryPrefetchSessionLayerActiveBlocks(c.slot, @intCast(next_lb.global_idx), "gemma4_verify");
             }
         }
         pub fn packAndTail(c: *const AneCtx, cb: *anyopaque, li: usize, half: c_int, rows: i32, row_off: i32) c_int {
@@ -2885,8 +3046,8 @@ pub export fn gemma4_native_prefill_ane(
     }
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
-        if (paged_new_blks > 0) pkv.notifyBlocksSealed(paged_old_sealed, paged_new_blks) catch return -1;
-        pkv.committed_tokens = @intCast(start_pos + n_tokens);
+        if (paged_new_blks > 0) pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks) catch return -1;
+        pkv.setSessionCommittedTokens(slot, @intCast(start_pos + n_tokens));
     }
     if (start_pos + n_tokens > e.slot_valid_len[slot]) e.slot_valid_len[slot] = start_pos + n_tokens;
     if (compute_logits != 0) {
@@ -2914,7 +3075,7 @@ pub export fn gemma4_native_commit_tree_slot(
     if (acc_len <= 0 or acc_len > 16) return -1;
     const alu: usize = @intCast(acc_len);
 
-    const paged_active = (slot == 0 and e.paged_kv_engaged);
+    const paged_active = e.isSlotPaged(su);
     var is_identity = true;
     for (0..alu) |i| {
         if (accepted_path[i] != @as(i32, @intCast(i))) {
@@ -2923,7 +3084,7 @@ pub export fn gemma4_native_commit_tree_slot(
         }
     }
     if (paged_active) {
-        if (commitGemma4PagedTree(e, start_pos, accepted_path[0..alu]) != 0) return -1;
+        if (commitGemma4PagedTree(e, su, start_pos, accepted_path[0..alu]) != 0) return -1;
     }
     e.slot_valid_len[su] = start_pos + acc_len;
     if (is_identity) return 0;
@@ -2951,9 +3112,10 @@ pub export fn gemma4_native_snapshot_kv(
 ) callconv(.c) ?*Gemma4KvSnapshot {
     const e = asEngine(e_raw) orelse return null;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or valid_len < 0) return null;
-    if (slot == 0 and e.paged_kv_engaged) return null;
+    const su: usize = @intCast(slot);
+    if (e.isSlotPaged(su)) return null;
     waitPendingCommit(e);
-    const kv_arr = e.kv_slots[@intCast(slot)] orelse return null;
+    const kv_arr = e.kv_slots[su] orelse return null;
     return @ptrCast(kv_cache.KvSnapshot.captureHeteroSlice(G4LayerBuf, kv_arr, e.layers, valid_len) orelse return null);
 }
 
@@ -2967,9 +3129,9 @@ pub export fn gemma4_native_restore_kv(
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or snap.num_layers != e.num_layers) return -1;
     const su: usize = @intCast(slot);
     waitPendingCommit(e);
-    if (slot == 0 and e.paged_kv_engaged) {
-        if (e.paged_kv) |pkv| pkv.reset();
-        e.paged_kv_engaged = false;
+    if (e.isSlotPaged(su)) {
+        if (e.paged_kv) |pkv| pkv.resetSession(su);
+        e.setSlotPaged(su, false);
     }
     if (e.kv_slots[su] == null and !allocKvSlot(e, slot, null)) return -2;
     if (snap.valid_len > 0 and !ensureKvSlotCap(e, slot, snap.valid_len)) return -2;
@@ -2980,12 +3142,148 @@ pub export fn gemma4_native_restore_kv(
 
 pub fn gemma4_native_paged_kv_active(e_raw: ?*Gemma4NativeEngine) bool {
     const e = asEngine(e_raw) orelse return false;
-    return e.paged_kv_engaged and e.paged_kv != null;
+    return e.isSlotPaged(0);
+}
+
+pub fn gemma4_native_paged_kv_enabled(e_raw: ?*Gemma4NativeEngine) bool {
+    const e = asEngine(e_raw) orelse return false;
+    return e.paged_kv_enabled;
+}
+
+pub fn gemma4_native_paged_kv_slot_active(e_raw: ?*Gemma4NativeEngine, slot: i32) bool {
+    const e = asEngine(e_raw) orelse return false;
+    if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return false;
+    return e.isSlotPaged(@intCast(slot));
+}
+
+pub fn gemma4_native_paged_kv_ptr(e_raw: ?*Gemma4NativeEngine) ?*paged_kv_mod.PagedKvStore {
+    const e = asEngine(e_raw) orelse return null;
+    return e.paged_kv;
+}
+
+pub fn gemma4_native_paged_kv_reset_slot(e_raw: ?*Gemma4NativeEngine, slot: i32) void {
+    const e = asEngine(e_raw) orelse return;
+    if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return;
+    const su: usize = @intCast(slot);
+    waitPendingCommit(e);
+    if (e.paged_kv) |pkv| pkv.resetSession(su);
+    e.setSlotPaged(su, false);
+    e.slot_valid_len[su] = 0;
+}
+
+pub fn gemma4_native_engage_paged_kv_slot(e_raw: ?*Gemma4NativeEngine, slot: i32) bool {
+    const e = asEngine(e_raw) orelse return false;
+    if (!e.paged_kv_enabled or slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return false;
+    const su: usize = @intCast(slot);
+    if (e.kv_slots[su] == null and !allocKvSlot(e, slot, null)) return false;
+    if (!ensureGemma4PagedStore(e)) return false;
+    const pkv = e.paged_kv.?;
+    waitPendingCommit(e);
+    _ = pkv.acquireSession(su) catch return false;
+    if (su == 0 and !e.isSlotPaged(0)) freeGemma4GlobalSlot0(e);
+    e.setSlotPaged(su, true);
+    return true;
 }
 
 pub fn gemma4_native_paged_kv_safe_prefill_cap(e_raw: ?*Gemma4NativeEngine) usize {
     const e = asEngine(e_raw) orelse return std.math.maxInt(usize);
-    return paged_kv_mod.storeSafePrefillCap(e.paged_kv, e.paged_kv_engaged);
+    return paged_kv_mod.storeSafePrefillCap(e.paged_kv, e.isSlotPaged(0));
+}
+
+pub fn gemma4_native_paged_kv_safe_prefill_cap_slot(e_raw: ?*Gemma4NativeEngine, slot: i32) usize {
+    const e = asEngine(e_raw) orelse return std.math.maxInt(usize);
+    if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return std.math.maxInt(usize);
+    return paged_kv_mod.storeSafePrefillCap(e.paged_kv, e.isSlotPaged(@intCast(slot)));
+}
+
+pub fn gemma4_native_sync(e_raw: ?*Gemma4NativeEngine) void {
+    const e = asEngine(e_raw) orelse return;
+    waitPendingCommit(e);
+    vc.drainQueue(e.queue);
+}
+
+pub fn gemma4_native_capture_sliding_state(
+    e_raw: ?*Gemma4NativeEngine,
+    slot: i32,
+    valid_len: i32,
+    allocator: std.mem.Allocator,
+) ?[]u8 {
+    const e = asEngine(e_raw) orelse return null;
+    if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or valid_len < 0) return null;
+    waitPendingCommit(e);
+    vc.drainQueue(e.queue);
+    const arr = e.kv_slots[@intCast(slot)] orelse return null;
+    var n_slide: usize = 0;
+    var slide_nkv: i32 = 0;
+    var slide_hd: i32 = 0;
+    for (e.layers) |*lb| {
+        if (lb.is_sliding != 0) {
+            if (n_slide == 0) {
+                slide_nkv = lb.num_kv_heads;
+                slide_hd = lb.head_dim;
+            } else if (lb.num_kv_heads != slide_nkv or lb.head_dim != slide_hd) {
+                return null;
+            }
+            n_slide += 1;
+        }
+    }
+    if (n_slide == 0) return allocator.alloc(u8, 0) catch null;
+    const ptrs = allocator.alloc(*const kv_cache.KvLayer, n_slide) catch return null;
+    defer allocator.free(ptrs);
+    var si: usize = 0;
+    for (e.layers, 0..) |*lb, li| {
+        if (lb.is_sliding != 0) {
+            ptrs[si] = &arr[li];
+            si += 1;
+        }
+    }
+    const ssnap = kv_cache.KvSnapshot.capture(ptrs, slide_nkv, slide_hd, valid_len) orelse return null;
+    defer ssnap.deinit();
+    return ssnap.serialize(allocator) catch null;
+}
+
+pub fn gemma4_native_restore_sliding_state(
+    e_raw: ?*Gemma4NativeEngine,
+    slot: i32,
+    data: []const u8,
+    allocator: std.mem.Allocator,
+) bool {
+    const e = asEngine(e_raw) orelse return false;
+    if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return false;
+    const su: usize = @intCast(slot);
+    if (e.kv_slots[su] == null and !allocKvSlot(e, slot, null)) return false;
+    waitPendingCommit(e);
+    vc.drainQueue(e.queue);
+    const arr = e.kv_slots[su] orelse return false;
+    var n_slide: usize = 0;
+    var slide_nkv: i32 = 0;
+    var slide_hd: i32 = 0;
+    for (e.layers) |*lb| {
+        if (lb.is_sliding != 0) {
+            if (n_slide == 0) {
+                slide_nkv = lb.num_kv_heads;
+                slide_hd = lb.head_dim;
+            } else if (lb.num_kv_heads != slide_nkv or lb.head_dim != slide_hd) {
+                return false;
+            }
+            n_slide += 1;
+        }
+    }
+    if (n_slide == 0) return data.len == 0;
+    const ssnap = kv_cache.KvSnapshot.deserialize(data) orelse return false;
+    defer ssnap.deinit();
+    const ptrs = allocator.alloc(*kv_cache.KvLayer, n_slide) catch return false;
+    defer allocator.free(ptrs);
+    var si: usize = 0;
+    for (e.layers, 0..) |*lb, li| {
+        if (lb.is_sliding != 0) {
+            ptrs[si] = &arr[li];
+            si += 1;
+        }
+    }
+    if (!ssnap.restore(ptrs, slide_nkv, slide_hd)) return false;
+    e.slot_valid_len[su] = ssnap.valid_len;
+    return true;
 }
 
 const G4_PAGED_L2_MAGIC: u32 = 0x4734_5047; // "G4PG"
@@ -3132,7 +3430,7 @@ pub fn gemma4_native_restore_paged_l2(
     }
 
     freeGemma4GlobalSlot0(e);
-    e.paged_kv_engaged = true;
+    e.setSlotPaged(0, true);
     e.slot_valid_len[0] = @intCast(pkv.committed_tokens);
     out_runner_extra.* = runner_raw;
     return true;
@@ -3709,6 +4007,7 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         defer gemma4_native_destroy(eng_pg);
         const pg_impl = asEngine(eng_pg).?;
         pg_impl.paged_kv_enabled = true;
+        pg_impl.multi_slot_enabled = false;
         pg_impl.paged_threshold = 16;
 
         var long_toks: [24]u32 = undefined;

@@ -102,6 +102,7 @@ pub const ModelRecipe = struct {
 
 pub const INITIAL_KV_CAP: usize = 256;
 pub const SLIDING_RING_SLACK: usize = 512;
+pub const GRAPH_MAX_SLOTS: usize = 4;
 
 fn effectiveSlidingWindow(window: usize, max_kv_cap: usize) usize {
     return if (window > 0 and window < max_kv_cap) window else 0;
@@ -393,6 +394,7 @@ pub const DmlxGraphEngine = struct {
     moe_dummy_f32: DmlxBuf = .{},
 
     kv_len: usize = 0,
+    slot_kv_lens: [GRAPH_MAX_SLOTS]usize = @splat(0),
     kv_cap: usize = 0,
     kv_bits: u8 = 16,
     paged_kv: ?*paged_kv_mod.PagedKvStore = null,
@@ -401,11 +403,45 @@ pub const DmlxGraphEngine = struct {
     b_paged_q_rot: DmlxBuf = .{},
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
+    paged_kv_engaged_mask: u8 = 0,
+    multi_slot_enabled: bool = false,
     paged_threshold: u32 = 4096,
     num_global: u16 = 0,
+    num_sliding: u16 = 0,
     global_nkv: u16 = 0,
     global_hd: u16 = 0,
     prefill_cancel: generation.CancelProbe = .{},
+
+    inline fn isSlotPaged(self: *const DmlxGraphEngine, slot: usize) bool {
+        return slot < GRAPH_MAX_SLOTS and self.paged_kv != null and ((self.paged_kv_engaged_mask >> @intCast(slot)) & 1) != 0;
+    }
+
+    inline fn setSlotPaged(self: *DmlxGraphEngine, slot: usize, engaged: bool) void {
+        if (slot >= GRAPH_MAX_SLOTS) return;
+        const bit: u8 = @as(u8, 1) << @intCast(slot);
+        if (engaged) {
+            self.paged_kv_engaged_mask |= bit;
+        } else {
+            self.paged_kv_engaged_mask &= ~bit;
+        }
+        self.paged_kv_engaged = (self.paged_kv_engaged_mask & 1) != 0;
+    }
+
+    pub inline fn useMultiSlotPaged(self: *const DmlxGraphEngine) bool {
+        return self.paged_kv_enabled and self.multi_slot_enabled;
+    }
+
+    pub fn hasSlidingLayers(self: *const DmlxGraphEngine) bool {
+        return self.num_sliding > 0;
+    }
+
+    pub fn pagedKvPtr(self: *DmlxGraphEngine) ?*paged_kv_mod.PagedKvStore {
+        return self.paged_kv;
+    }
+
+    pub fn pagedKvSlotActive(self: *const DmlxGraphEngine, slot: usize) bool {
+        return self.isSlotPaged(slot);
+    }
 
     pub fn initFromStore(
         allocator: std.mem.Allocator,
@@ -635,6 +671,7 @@ pub const DmlxGraphEngine = struct {
             @memset(self.moe_dummy_f32.asSlice(f32), 0.0);
         }
         self.kv_bits = runtime_config.defaultKvQuantBits();
+        self.multi_slot_enabled = runtime_config.pagedMultiSlotEnabled();
         self.paged_threshold = paged_kv_mod.pagedThresholdTokens();
         self.updatePagedPolicy();
         try self.initKvLayers();
@@ -645,6 +682,7 @@ pub const DmlxGraphEngine = struct {
 
     fn updatePagedPolicy(self: *DmlxGraphEngine) void {
         var ng: u16 = 0;
+        var ns: u16 = 0;
         var g_nkv: u16 = 0;
         var g_hd: u16 = 0;
         var uniform = true;
@@ -663,9 +701,11 @@ pub const DmlxGraphEngine = struct {
                 ng += 1;
             } else {
                 self.layers[li].global_idx = -1;
+                ns += 1;
             }
         }
         self.num_global = ng;
+        self.num_sliding = ns;
         self.global_nkv = g_nkv;
         self.global_hd = g_hd;
         const hd_ok = (g_hd == 128 or g_hd == 256 or g_hd == 512);
@@ -717,10 +757,40 @@ pub const DmlxGraphEngine = struct {
         self.kv_cap = @intCast(target_cap);
     }
 
-    fn maybeEngagePagedKv(self: *DmlxGraphEngine, add_tokens: usize) !bool {
-        if (!self.paged_kv_enabled) return false;
-        if (self.paged_kv_engaged) return true;
-        if (self.kv_len + add_tokens <= self.paged_threshold) return false;
+    pub fn engagePagedKvSlot(self: *DmlxGraphEngine, slot: usize) !bool {
+        if (slot >= GRAPH_MAX_SLOTS or !self.paged_kv_enabled) return false;
+        if (self.isSlotPaged(slot)) return true;
+        const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
+        if (self.paged_kv == null) {
+            if (!paged_kv_mod.ensurePagedKvStore(&self.paged_kv, &self.paged_psos, dev, .{
+                .n_layers = self.num_global,
+                .n_kv_heads = self.global_nkv,
+                .head_dim = self.global_hd,
+                .layout = .gqa_kv,
+                .index_kind = .hadamard_dc_box,
+                .max_seq = @intCast(@max(self.plan.max_kv_cap, 4096)),
+            }, 0, null, "graph_paged_kv")) return error.PagedKvInitFailed;
+        }
+        const pkv = self.paged_kv.?;
+        _ = try pkv.acquireSession(slot);
+        pkv.resetSession(slot);
+        if (slot == 0) self.freeGlobalDenseSlabs();
+        self.setSlotPaged(slot, true);
+        return true;
+    }
+
+    fn maybeEngagePagedKvSlot(self: *DmlxGraphEngine, slot: usize, add_tokens: usize) !bool {
+        if (slot >= GRAPH_MAX_SLOTS or !self.paged_kv_enabled) return false;
+        if (self.isSlotPaged(slot)) return true;
+        if (self.multi_slot_enabled) {
+            if (self.slot_kv_lens[slot] == 0) {
+                return self.engagePagedKvSlot(slot);
+            }
+            if (slot != 0) return error.PagedKvPromoteFailed;
+        } else {
+            if (slot != 0) return false;
+            if (self.kv_len + add_tokens <= self.paged_threshold) return false;
+        }
         const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
         if (self.paged_kv == null) {
             if (!paged_kv_mod.ensurePagedKvStore(&self.paged_kv, &self.paged_psos, dev, .{
@@ -754,15 +824,71 @@ pub const DmlxGraphEngine = struct {
                 return error.PagedKvPromoteFailed;
             }
         } else {
-            pkv.reset();
+            pkv.resetSession(0);
         }
         self.freeGlobalDenseSlabs();
-        self.paged_kv_engaged = true;
+        self.setSlotPaged(0, true);
         return true;
     }
 
     pub fn pagedKvActive(self: *const DmlxGraphEngine) bool {
-        return self.paged_kv_engaged and self.paged_kv != null;
+        return self.isSlotPaged(0);
+    }
+
+    pub fn setSlotKvLen(self: *DmlxGraphEngine, slot: usize, new_len: usize) void {
+        if (slot >= GRAPH_MAX_SLOTS) return;
+        self.slot_kv_lens[slot] = new_len;
+        if (slot == 0) self.kv_len = new_len;
+    }
+
+    /// Captures all sliding-window ring `KvLayer` buffers into a contiguous host slice.
+    pub fn captureSlidingState(self: *DmlxGraphEngine, allocator: std.mem.Allocator) ![]u8 {
+        if (self.num_sliding == 0) return &.{};
+        self.rt.syncQueue();
+        var total: usize = 0;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0) continue;
+            const kb = shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?);
+            const vb = shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
+            total += kb + vb;
+        }
+        const out = try allocator.alloc(u8, total);
+        var pos: usize = 0;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0) continue;
+            const kb = shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?);
+            const vb = shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
+            vc.copyFromBuf(out[pos .. pos + kb], lw.kv.k_data, 0);
+            pos += kb;
+            vc.copyFromBuf(out[pos .. pos + vb], lw.kv.v_data, 0);
+            pos += vb;
+        }
+        return out;
+    }
+
+    /// Restores sliding-window ring `KvLayer` buffers from a slice captured by `captureSlidingState`.
+    pub fn restoreSlidingState(self: *DmlxGraphEngine, data: []const u8) !void {
+        if (self.num_sliding == 0) {
+            if (data.len != 0) return error.InvalidSlidingStateSize;
+            return;
+        }
+        self.rt.syncQueue();
+        var expected: usize = 0;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0) continue;
+            expected += shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?) + shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
+        }
+        if (data.len != expected) return error.InvalidSlidingStateSize;
+        var pos: usize = 0;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0) continue;
+            const kb = shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?);
+            const vb = shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
+            vc.copyToBuf(lw.kv.k_data, 0, data[pos .. pos + kb]);
+            pos += kb;
+            vc.copyToBuf(lw.kv.v_data, 0, data[pos .. pos + vb]);
+            pos += vb;
+        }
     }
 
     pub fn reclaimIdle(self: *DmlxGraphEngine) usize {
@@ -782,6 +908,7 @@ pub const DmlxGraphEngine = struct {
         self.paged_psos.deinit();
         self.paged_scratch.deinit();
         self.paged_kv_engaged = false;
+        self.paged_kv_engaged_mask = 0;
         self.freeScratch();
         self.rt.freeBuf(&self.dummy_norm);
         self.rt.freeBuf(&self.moe_dummy_f32);
@@ -863,17 +990,29 @@ pub const DmlxGraphEngine = struct {
         self.scratch_cap_s = cap;
     }
 
+    pub fn resetSlot(self: *DmlxGraphEngine, slot: usize) void {
+        if (slot >= GRAPH_MAX_SLOTS) return;
+        self.slot_kv_lens[slot] = 0;
+        if (slot == 0) self.kv_len = 0;
+        if (self.paged_kv) |pkv| pkv.resetSession(slot);
+        self.setSlotPaged(slot, false);
+    }
+
     pub fn reset(self: *DmlxGraphEngine) void {
-        self.kv_len = 0;
-        if (self.paged_kv) |pkv| pkv.reset();
-        self.paged_kv_engaged = false;
+        self.resetSlot(0);
+    }
+
+    pub fn rollbackKvSlot(self: *DmlxGraphEngine, slot: usize, new_kv_len: usize) void {
+        if (slot >= GRAPH_MAX_SLOTS) return;
+        self.slot_kv_lens[slot] = @min(self.slot_kv_lens[slot], new_kv_len);
+        if (slot == 0) self.kv_len = self.slot_kv_lens[0];
+        if (self.isSlotPaged(slot)) {
+            if (self.paged_kv) |pkv| pkv.rollbackSessionTo(slot, @intCast(self.slot_kv_lens[slot]));
+        }
     }
 
     pub fn rollbackKv(self: *DmlxGraphEngine, new_kv_len: usize) void {
-        self.kv_len = @min(self.kv_len, new_kv_len);
-        if (self.paged_kv_engaged) {
-            if (self.paged_kv) |pkv| pkv.rollbackTo(@intCast(self.kv_len));
-        }
+        self.rollbackKvSlot(0, new_kv_len);
     }
 
     fn encodeLinear(
@@ -939,11 +1078,13 @@ pub const DmlxGraphEngine = struct {
             self.paged_kv = null;
         }
         self.paged_kv_engaged = false;
+        self.paged_kv_engaged_mask = 0;
         for (self.layers) |*lw| unregisterKvResidency(self.rt, &lw.kv);
         self.rt.residencyCommit();
         for (self.layers) |*lw| lw.kv.deinit();
         self.kv_bits = eff;
         self.kv_len = 0;
+        self.slot_kv_lens = @splat(0);
         self.kv_cap = 0;
         self.updatePagedPolicy();
         try self.initKvLayers();
@@ -955,10 +1096,15 @@ pub const DmlxGraphEngine = struct {
     fn initKvLayers(self: *DmlxGraphEngine) !void {
         const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
         const init_global_cap: i32 = @intCast(@min(self.plan.max_kv_cap, INITIAL_KV_CAP));
-        var has_global = false;
+        const skip_global_dense = self.useMultiSlotPaged();
+        var has_global_dense = false;
         for (self.recipe.layers, 0..) |lr, li| {
             const eff_sw = effectiveSlidingWindow(lr.sliding_window, self.plan.max_kv_cap);
             const is_sliding: i32 = if (eff_sw > 0) 1 else 0;
+            if (is_sliding == 0 and skip_global_dense) {
+                self.layers[li].kv = .{};
+                continue;
+            }
             const cap: i32 = if (is_sliding != 0)
                 @intCast(slidingRingCap(eff_sw, self.plan.max_kv_cap))
             else
@@ -967,7 +1113,7 @@ pub const DmlxGraphEngine = struct {
                 .bf16
             else
                 kv_cache.KvFormat.fromBits(@intCast(self.kv_bits), @intCast(lr.head_dim));
-            if (is_sliding == 0) has_global = true;
+            if (is_sliding == 0) has_global_dense = true;
             var kv = try kv_cache.KvLayer.alloc(
                 dev,
                 fmt,
@@ -982,7 +1128,7 @@ pub const DmlxGraphEngine = struct {
             registerKvResidency(self.rt, &kv);
             self.layers[li].kv = kv;
         }
-        self.kv_cap = if (has_global) @intCast(init_global_cap) else self.plan.max_kv_cap;
+        self.kv_cap = if (has_global_dense) @intCast(init_global_cap) else self.plan.max_kv_cap;
     }
 
     fn ensureKvCap(self: *DmlxGraphEngine, needed: usize) !void {
@@ -1041,13 +1187,24 @@ pub const DmlxGraphEngine = struct {
         out_argmax_all: ?[]i32,
         out_last_logits_f32: ?[]f32,
     ) !u32 {
+        return self.forwardStepSlot(0, tokens, out_argmax_all, out_last_logits_f32);
+    }
+
+    pub fn forwardStepSlot(
+        self: *DmlxGraphEngine,
+        slot: usize,
+        tokens: []const u32,
+        out_argmax_all: ?[]i32,
+        out_last_logits_f32: ?[]f32,
+    ) !u32 {
+        if (slot >= GRAPH_MAX_SLOTS) return error.InvalidBatchSlot;
         if (tokens.len == 0) return error.EmptyTokenSlice;
         try self.prefill_cancel.check();
         const cancel_chunk: usize = if (out_argmax_all == null) 512 else tokens.len;
-        const paged_cap = paged_kv_mod.storeSafePrefillCap(self.paged_kv, self.paged_kv_engaged);
+        const paged_cap = paged_kv_mod.storeSafePrefillCap(self.paged_kv, self.isSlotPaged(slot));
         const max_chunk = @min(@min(self.plan.max_sliding_chunk, cancel_chunk), paged_cap);
         if (tokens.len <= max_chunk) {
-            return self.forwardStepSingleChunk(tokens, out_argmax_all, out_last_logits_f32);
+            return self.forwardStepSingleChunkSlot(slot, tokens, out_argmax_all, out_last_logits_f32);
         }
         var off: usize = 0;
         var last_tok: u32 = 0;
@@ -1056,7 +1213,8 @@ pub const DmlxGraphEngine = struct {
             const len = @min(max_chunk, tokens.len - off);
             const is_last = (off + len == tokens.len);
             const arg_slice: ?[]i32 = if (out_argmax_all) |dst| dst[off .. off + len] else null;
-            last_tok = try self.forwardStepSingleChunk(
+            last_tok = try self.forwardStepSingleChunkSlot(
+                slot,
                 tokens[off .. off + len],
                 arg_slice,
                 if (is_last) out_last_logits_f32 else null,
@@ -1066,22 +1224,24 @@ pub const DmlxGraphEngine = struct {
         return last_tok;
     }
 
-    fn forwardStepSingleChunk(
+    fn forwardStepSingleChunkSlot(
         self: *DmlxGraphEngine,
+        slot: usize,
         tokens: []const u32,
         out_argmax_all: ?[]i32,
         out_last_logits_f32: ?[]f32,
     ) !u32 {
         const S = tokens.len;
         if (S == 0) return error.EmptyTokenSlice;
-        if (self.kv_len + S > self.plan.max_kv_cap) return error.ContextLengthExceeded;
-        const use_paged_kv = try self.maybeEngagePagedKv(S);
+        const cur_kv_len = self.slot_kv_lens[slot];
+        if (cur_kv_len + S > self.plan.max_kv_cap) return error.ContextLengthExceeded;
+        const use_paged_kv = try self.maybeEngagePagedKvSlot(slot, S);
         var paged_old_sealed: u32 = 0;
         var paged_new_blks: u32 = 0;
         if (use_paged_kv) {
             const pkv = self.paged_kv.?;
             const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
-            if (self.kv_len == 0) pkv.reset();
+            if (cur_kv_len == 0) pkv.resetSession(slot);
             var max_nh: u32 = 1;
             for (self.recipe.layers) |lr| {
                 if (lr.n_heads > max_nh) max_nh = @intCast(lr.n_heads);
@@ -1089,12 +1249,13 @@ pub const DmlxGraphEngine = struct {
             if (!self.paged_scratch.ensureReady(dev, max_nh, self.global_nkv, self.global_hd, @as(u32, @intCast(S)) + 16)) {
                 return error.OutOfMemory;
             }
-            const kv_u: u32 = @intCast(self.kv_len);
+            const kv_u: u32 = @intCast(cur_kv_len);
             paged_old_sealed = kv_u >> 4;
             paged_new_blks = ((kv_u + @as(u32, @intCast(S))) >> 4) - paged_old_sealed;
-            if (paged_new_blks > 0) try pkv.prepareBlocksForSeal(paged_old_sealed, paged_new_blks);
+            if (paged_new_blks > 0) try pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks);
         } else {
-            try self.ensureKvCap(self.kv_len + S);
+            if (slot != 0) return error.InvalidBatchSlot;
+            try self.ensureKvCap(cur_kv_len + S);
         }
         try self.ensureScratch(S);
         if (use_paged_kv and self.b_paged_q_rot.nbytes() < S * self.plan.max_q_dim * @sizeOf(u16)) {
@@ -1169,13 +1330,13 @@ pub const DmlxGraphEngine = struct {
             if (use_paged_layer) {
                 const pkv = self.paged_kv.?;
                 const gi: usize = @intCast(lw.global_idx);
-                const ly = &pkv.layers[gi];
+                const sly = pkv.sessionLayer(slot, gi);
                 const scr = &self.paged_scratch;
                 const nh_u: u32 = @intCast(lr.n_heads);
                 const nkv_u: u32 = @intCast(lr.n_kv_heads);
                 const hd_u: u32 = @intCast(lr.head_dim);
                 const rows: u32 = @intCast(S);
-                const kv_u: u32 = @intCast(self.kv_len);
+                const kv_u: u32 = @intCast(cur_kv_len);
                 const n_sealed: u32 = kv_u >> 4;
                 const tail_len: u32 = kv_u & 15;
                 const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
@@ -1187,7 +1348,7 @@ pub const DmlxGraphEngine = struct {
                     const n_new_blks: u32 = total_stage >> 4;
                     const new_tail: u32 = total_stage & 15;
                     const stage = scr.stageBufs();
-                    pkv.encodeCopyTailToStage(enc.?, &ec, &self.paged_psos, stage, gi, tail_len);
+                    pkv.encodeSessionCopyTailToStage(slot, enc.?, &ec, &self.paged_psos, stage, gi, tail_len);
                     ce.runTg(self.p_qk_rope_kv, .{
                         self.b_q.raw.mtl_buf,
                         self.b_k.raw.mtl_buf,
@@ -1221,11 +1382,11 @@ pub const DmlxGraphEngine = struct {
                     ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_k_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
                     ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_v_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
 
-                    if (!pkv.encodePagedSdpaTiled(&enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, total_stage, .prefill, eff_scale, 0)) {
+                    if (!pkv.encodeSessionSdpaTiled(slot, &enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, total_stage, .prefill, eff_scale, 0)) {
                         return error.MetalAttnFailed;
                     }
                     ce = vc.CmdEncoder.init(enc.?, &ec);
-                    pkv.encodeSealAndSaveTailFromStage(enc.?, &ec, &self.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+                    pkv.encodeSessionSealAndSaveTailFromStage(slot, enc.?, &ec, &self.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
                 } else {
                     const rot_byte_off: usize = @as(usize, rot_row0) * row_kv_bytes;
                     ce.runTg(self.p_qk_rope_kv, .{
@@ -1234,9 +1395,9 @@ pub const DmlxGraphEngine = struct {
                         if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
                         if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
                         if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                        ly.b_tail_k,
+                        sly.b_tail_k,
                         self.dummy_norm.raw.mtl_buf,
-                        ly.b_tail_v,
+                        sly.b_tail_v,
                         self.dummy_norm.raw.mtl_buf,
                         GraphRopeKvParams{
                             .S = rows,
@@ -1258,15 +1419,15 @@ pub const DmlxGraphEngine = struct {
                         },
                     }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
                     ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(ly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(ly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(ly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(ly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
 
-                    if (!pkv.encodePagedSdpaTiled(&enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, tail_len + rows, .verify_chain, eff_scale, 0)) {
+                    if (!pkv.encodeSessionSdpaTiled(slot, &enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, tail_len + rows, .verify_chain, eff_scale, 0)) {
                         return error.MetalAttnFailed;
                     }
                     ce = vc.CmdEncoder.init(enc.?, &ec);
                     const total_tail: u32 = tail_len + rows;
-                    pkv.encodeSealAndShiftTailInPlace(enc.?, &ec, &self.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+                    pkv.encodeSessionSealAndShiftTailInPlace(slot, enc.?, &ec, &self.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
                 }
             } else {
                 // Fused Q/K norm + RoPE + KvLayer write (BF16 / Q8_GS32 / Q4_GS32 + sliding ring)
@@ -1416,10 +1577,11 @@ pub const DmlxGraphEngine = struct {
         }
         if (use_paged_kv) {
             const pkv = self.paged_kv.?;
-            if (paged_new_blks > 0) try pkv.notifyBlocksSealed(paged_old_sealed, paged_new_blks);
-            pkv.committed_tokens = @intCast(self.kv_len + S);
+            if (paged_new_blks > 0) try pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks);
+            pkv.setSessionCommittedTokens(slot, @intCast(cur_kv_len + S));
         }
-        self.kv_len += S;
+        self.slot_kv_lens[slot] = cur_kv_len + S;
+        if (slot == 0) self.kv_len = self.slot_kv_lens[0];
 
         const argmax_src = self.b_argmax.asSlice(i32);
         if (out_argmax_all) |dst| {
@@ -2753,6 +2915,7 @@ test "DmlxGraphEngine KvLayer sliding-window ring wraparound and Q8/Q4 quantizat
     try std.testing.expect(cos4 > 0.99);
 
     // PagedKvStore promotion on global layer 1 (hd=128) past threshold + rollback + reset parity.
+    eng.multi_slot_enabled = false;
     eng.paged_threshold = 16;
     try eng.configureKvQuant(16);
     try eng.configureKvQuant(8);

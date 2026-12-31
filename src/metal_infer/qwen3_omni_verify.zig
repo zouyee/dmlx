@@ -18,6 +18,7 @@ const prefill_attn_mod = @import("metal_prefill_attn.zig");
 const gqa_decode_mod = @import("metal_gqa_decode.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
 const rt_mod = @import("metal_runtime.zig");
+const runtime_config = @import("../runtime_config.zig");
 const shaders = @import("shaders.zig");
 
 const mtl = shim.c_api;
@@ -104,6 +105,7 @@ pub const Qwen3OmniKvView = extern struct {
     kv_cap: i32,
     state_epoch: u64 = 0,
     kv_backing: u8 = @intFromEnum(kv_mod.KvBacking.dense),
+    paged_slot: u8 = 0,
 };
 
 pub const Qwen3OmniNativeEngine = opaque {};
@@ -310,13 +312,30 @@ const ThinkerImpl = struct {
     kv_k_cache: [OMNI_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** OMNI_MAX_LAYERS,
     kv_v_cache: [OMNI_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** OMNI_MAX_LAYERS,
 
-    // Single-copy block-paged Hadamard-Q8 KV store for slot 0 (>threshold contexts).
+    // Single-copy block-paged Hadamard-Q8 KV store (slot 0 in legacy mode, slots 0..7 in multi-slot mode).
     paged_kv: ?*paged_kv_mod.PagedKvStore = null,
     paged_psos: paged_kv_mod.PagedKvPipelines = .{},
     paged_scratch: paged_kv_mod.PagedKvStore.PagedKvScratch = .{},
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
+    paged_kv_engaged_mask: u8 = 0,
+    multi_slot_enabled: bool = false,
     paged_kv_max_seq: u32 = 262_144,
+
+    inline fn isSlotPaged(self: *const ThinkerImpl, slot: usize) bool {
+        return slot < OMNI_MAX_BATCH and self.paged_kv != null and ((self.paged_kv_engaged_mask >> @intCast(slot)) & 1) != 0;
+    }
+
+    inline fn setSlotPaged(self: *ThinkerImpl, slot: usize, engaged: bool) void {
+        if (slot >= OMNI_MAX_BATCH) return;
+        const bit: u8 = @as(u8, 1) << @intCast(slot);
+        if (engaged) {
+            self.paged_kv_engaged_mask |= bit;
+        } else {
+            self.paged_kv_engaged_mask &= ~bit;
+        }
+        self.paged_kv_engaged = (self.paged_kv_engaged_mask & 1) != 0;
+    }
 
     fn releasePrefillScratch(self: *ThinkerImpl) void {
         self.pf_cap = 0;
@@ -513,6 +532,7 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.b_argmax_tok = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(u32), &res);
 
     eng.paged_kv_enabled = (desc.kv_compress_q8 != 0);
+    eng.multi_slot_enabled = runtime_config.pagedMultiSlotEnabled();
     eng.paged_kv_max_seq = if (desc.kv_max_seq > 0) @intCast(desc.kv_max_seq) else 262_144;
 
     eng.prefill_gemm = prefill_gemm_mod.dmlx_prefill_gemm_create_with_device(dev, queue);
@@ -544,6 +564,7 @@ pub export fn qwen3_omni_native_configure_kv_quant(
 ) callconv(.c) c_int {
     const eng = asThinker(eng_opt) orelse return -1;
     vc.drainQueue(eng.queue);
+    eng.paged_kv_engaged_mask = 0;
     return paged_kv_mod.configurePagedKv(
         &eng.paged_kv,
         &eng.paged_kv_enabled,
@@ -561,9 +582,13 @@ pub fn qwen3_omni_native_paged_kv_enabled(eng_opt: ?*const Qwen3OmniNativeEngine
     return eng.paged_kv_enabled and eng.p_qk_norm_rope_tail_hq8 != null;
 }
 
-pub fn qwen3_omni_native_paged_kv_active(eng_opt: ?*const Qwen3OmniNativeEngine) bool {
+pub fn qwen3_omni_native_paged_kv_slot_active(eng_opt: ?*const Qwen3OmniNativeEngine, slot: usize) bool {
     const eng: *const ThinkerImpl = @ptrCast(@alignCast(eng_opt orelse return false));
-    return eng.paged_kv_engaged and eng.paged_kv != null;
+    return eng.isSlotPaged(slot);
+}
+
+pub fn qwen3_omni_native_paged_kv_active(eng_opt: ?*const Qwen3OmniNativeEngine) bool {
+    return qwen3_omni_native_paged_kv_slot_active(eng_opt, 0);
 }
 
 pub fn qwen3_omni_native_paged_kv_ptr(eng_opt: ?*Qwen3OmniNativeEngine) ?*paged_kv_mod.PagedKvStore {
@@ -576,56 +601,81 @@ pub fn qwen3_omni_native_sync(eng_opt: ?*Qwen3OmniNativeEngine) void {
     vc.drainQueue(eng.queue);
 }
 
+pub fn qwen3_omni_native_paged_kv_reset_slot(eng_opt: ?*Qwen3OmniNativeEngine, slot: usize) void {
+    const eng = asThinker(eng_opt) orelse return;
+    if (slot >= OMNI_MAX_BATCH) return;
+    vc.drainQueue(eng.queue);
+    eng.setSlotPaged(slot, false);
+    if (eng.paged_kv) |pkv| pkv.resetSession(slot);
+}
+
 pub fn qwen3_omni_native_paged_kv_reset(eng_opt: ?*Qwen3OmniNativeEngine) void {
     const eng = asThinker(eng_opt) orelse return;
     vc.drainQueue(eng.queue);
     eng.paged_kv_engaged = false;
+    eng.paged_kv_engaged_mask = 0;
     if (eng.paged_kv) |pkv| pkv.reset();
 }
 
 /// Lazily initializes `PagedKvStore`, promotes `old_kv_len` tokens from `kv_views`
-/// BF16 slabs in a single synchronous CB, and activates single-copy paged KV for slot 0.
+/// BF16 slabs in a single synchronous CB when `old_kv_len > 0` (slot 0), and
+/// activates single-copy paged KV for `slot`.
+pub fn qwen3_omni_native_engage_paged_kv_slot(
+    eng_opt: ?*Qwen3OmniNativeEngine,
+    slot: usize,
+    old_kv_len: i32,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+) c_int {
+    const eng = asThinker(eng_opt) orelse return -1;
+    if (slot >= OMNI_MAX_BATCH or !eng.paged_kv_enabled or old_kv_len < 0) return -1;
+    if (eng.isSlotPaged(slot)) return 0;
+    if (!ensureOmniPagedKvCreated(eng)) return -2;
+    const pkv = eng.paged_kv.?;
+    const nl: usize = @intCast(eng.num_layers);
+    if (old_kv_len > 0) {
+        if (slot != 0 or kv_views_opt == null) return -1;
+        if (!pkv.engageFromHeadMajorSlabs(eng.dev.?, eng.queue.?, &eng.paged_psos, @intCast(old_kv_len), kv_views_opt, eng.kv_k_cache[0..nl], eng.kv_v_cache[0..nl], "omni_promote_paged")) {
+            return -4;
+        }
+    } else {
+        _ = pkv.acquireSession(slot) catch return -4;
+        pkv.resetSession(slot);
+    }
+    eng.setSlotPaged(slot, true);
+    return 0;
+}
+
 pub fn qwen3_omni_native_engage_paged_kv(
     eng_opt: ?*Qwen3OmniNativeEngine,
     old_kv_len: i32,
     kv_views_opt: ?[*]const Qwen3OmniKvView,
 ) c_int {
-    const eng = asThinker(eng_opt) orelse return -1;
-    if (!eng.paged_kv_enabled or old_kv_len < 0) return -1;
-    if (eng.paged_kv_engaged and eng.paged_kv != null) return 0;
-    if (!ensureOmniPagedKvCreated(eng)) return -2;
-    const pkv = eng.paged_kv.?;
-    const nl: usize = @intCast(eng.num_layers);
-    if (old_kv_len > 0 and kv_views_opt == null) return -1;
-    if (!pkv.engageFromHeadMajorSlabs(eng.dev.?, eng.queue.?, &eng.paged_psos, @intCast(old_kv_len), kv_views_opt, eng.kv_k_cache[0..nl], eng.kv_v_cache[0..nl], "omni_promote_paged")) {
-        return -4;
-    }
-    eng.paged_kv_engaged = true;
-    return 0;
+    return qwen3_omni_native_engage_paged_kv_slot(eng_opt, 0, old_kv_len, kv_views_opt);
 }
 
 /// Commits `acc_len` (`1..8`) accepted tokens from the Dual-SAM verify chain
-/// staged in `ly.b_tail_{k,v}[tail_len..tail_len+chain_len)`, sealing a full
+/// staged in `sly.b_tail_{k,v}[tail_len..tail_len+chain_len)`, sealing a full
 /// 16-token block and compacting any remainder when `tail_len + acc_len >= 16`.
-pub fn qwen3_omni_native_paged_kv_commit_chain(
+pub fn qwen3_omni_native_paged_kv_commit_chain_slot(
     eng_opt: ?*Qwen3OmniNativeEngine,
+    slot: usize,
     acc_len: u32,
 ) c_int {
     const eng = asThinker(eng_opt) orelse return -1;
-    if (!eng.paged_kv_engaged or eng.paged_kv == null) return 0;
+    if (!eng.isSlotPaged(slot)) return 0;
     if (acc_len == 0) return 0;
     const pkv = eng.paged_kv.?;
-    const old_committed = pkv.committed_tokens;
+    const old_committed = pkv.sessionCommittedTokens(slot);
     const tail_len: u32 = old_committed & 15;
     const total_rows: u32 = tail_len + acc_len;
     const n_seal: u32 = total_rows >> 4;
     const rem: u32 = total_rows & 15;
     if (n_seal == 0) {
-        pkv.committed_tokens += acc_len;
+        pkv.setSessionCommittedTokens(slot, old_committed + acc_len);
         return 0;
     }
-    const old_sealed = pkv.sealed_blocks;
-    pkv.prepareBlocksForSeal(old_sealed, n_seal) catch return -4;
+    const old_sealed = pkv.sessionSealedBlocks(slot);
+    pkv.prepareSessionBlocksForSeal(slot, old_sealed, n_seal) catch return -4;
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
@@ -638,15 +688,22 @@ pub fn qwen3_omni_native_paged_kv_commit_chain(
     var ec = shim.EncoderCache{};
     const nl: usize = @intCast(eng.num_layers);
     for (0..nl) |i| {
-        pkv.encodeSealAndShiftTailInPlace(enc, &ec, &eng.paged_psos, i, old_sealed, n_seal, rem, total_rows, false);
+        pkv.encodeSessionSealAndShiftTailInPlace(slot, enc, &ec, &eng.paged_psos, i, old_sealed, n_seal, rem, total_rows, false);
     }
     mtl.dmlx_mtl_enc_end(enc);
     enc_ended = true;
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "omni_paged_commit_chain");
     if (rc != 0) return rc;
-    pkv.notifyBlocksSealed(old_sealed, n_seal) catch return -4;
-    pkv.committed_tokens = old_committed + acc_len;
+    pkv.notifySessionBlocksSealed(slot, old_sealed, n_seal) catch return -4;
+    pkv.setSessionCommittedTokens(slot, old_committed + acc_len);
     return 0;
+}
+
+pub fn qwen3_omni_native_paged_kv_commit_chain(
+    eng_opt: ?*Qwen3OmniNativeEngine,
+    acc_len: u32,
+) c_int {
+    return qwen3_omni_native_paged_kv_commit_chain_slot(eng_opt, 0, acc_len);
 }
 
 pub export fn qwen3_omni_native_destroy(eng_opt: ?*Qwen3OmniNativeEngine) callconv(.c) void {
@@ -688,25 +745,36 @@ fn omniDecodeStepImpl(
 ) c_int {
     if ((out_logits_bf16 == null and out_token_id == null) or pos < 0) return -1;
 
-    const use_paged_kv = (!bypass_q8 and eng.paged_kv_engaged and eng.paged_kv != null and kv_views[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and kv_views[0].k_slab_ptr == null);
+    const pslot: usize = kv_views[0].paged_slot;
+    const use_paged_kv = (!bypass_q8 and eng.isSlotPaged(pslot) and kv_views[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and kv_views[0].k_slab_ptr == null);
     var pkv_tail_len: u32 = 0;
     var pkv_old_sealed: u32 = 0;
     var pkv_will_seal = false;
     if (use_paged_kv) {
         if (eng.p_qk_norm_rope_tail_hq8 == null) return -2;
         const pkv = eng.paged_kv.?;
-        if (@as(u32, @intCast(pos)) != pkv.committed_tokens) return -4;
+        const committed = pkv.sessionCommittedTokens(pslot);
+        if (@as(u32, @intCast(pos)) != committed) return -4;
         if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, 80)) return -4;
-        pkv_tail_len = pkv.committed_tokens & 15;
-        pkv_old_sealed = pkv.sealed_blocks;
+        pkv_tail_len = committed & 15;
+        pkv_old_sealed = pkv.sessionSealedBlocks(pslot);
         pkv_will_seal = (pkv_tail_len + 1 == 16);
         if (pkv_will_seal) {
-            pkv.prepareBlocksForSeal(pkv_old_sealed, 1) catch return -4;
+            pkv.prepareSessionBlocksForSeal(pslot, pkv_old_sealed, 1) catch return -4;
         }
     }
 
-    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
-    defer shim.release(&cb);
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (use_paged_kv) 0 else 1) orelse return -2;
+    defer {
+        if (use_paged_kv) {
+            if (eng.paged_kv) |pkv| {
+                pkv.finishAsyncPrefetch() catch |err| {
+                    std.log.warn("[qwen3_omni] decode async prefetch drain failed: {}", .{err});
+                };
+            }
+        }
+        shim.release(&cb);
+    }
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     var enc_ended = false;
     defer {
@@ -735,7 +803,7 @@ fn omniDecodeStepImpl(
 
         if (use_paged_kv) {
             const pkv = eng.paged_kv.?;
-            const ly = &pkv.layers[i];
+            const sly = pkv.sessionLayer(pslot, i);
             const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 4 * 128 * 2;
             const tail_prm = [5]u32{
                 pkv_tail_len,
@@ -744,9 +812,10 @@ fn omniDecodeStepImpl(
                 @bitCast(rope_theta),
                 @bitCast(eps),
             };
-            ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, tail_prm }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
+            ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
-            if (!pkv.encodePagedSdpaTiled(
+            if (!pkv.encodeSessionSdpaTiled(
+                pslot,
                 &enc,
                 &cb,
                 eng.queue,
@@ -756,9 +825,9 @@ fn omniDecodeStepImpl(
                 i,
                 eng.b_q_rope,
                 0,
-                ly.b_tail_k,
+                sly.b_tail_k,
                 rot_byte_off,
-                ly.b_tail_v,
+                sly.b_tail_v,
                 rot_byte_off,
                 null,
                 eng.b_attn_out,
@@ -775,7 +844,7 @@ fn omniDecodeStepImpl(
             )) return -4;
             ce = vc.CmdEncoder.init(enc.?, &ec);
             if (pkv_will_seal) {
-                pkv.encodeSealLayer(enc.?, &ec, &eng.paged_psos, i, ly.b_tail_k, ly.b_tail_v, pkv_old_sealed, 1, true, false, 16, 0);
+                pkv.encodeSealSessionLayer(pslot, enc.?, &ec, &eng.paged_psos, i, sly.b_tail_k, sly.b_tail_v, pkv_old_sealed, 1, true, false, 16, 0);
             }
         } else {
             const kv = &kv_views[i];
@@ -819,8 +888,8 @@ fn omniDecodeStepImpl(
 
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
-        if (pkv_will_seal) pkv.notifyBlocksSealed(pkv_old_sealed, 1) catch return -4;
-        pkv.committed_tokens = @as(u32, @intCast(pos)) + 1;
+        if (pkv_will_seal) pkv.notifySessionBlocksSealed(pslot, pkv_old_sealed, 1) catch return -4;
+        pkv.setSessionCommittedTokens(pslot, @as(u32, @intCast(pos)) + 1);
     }
 
     if (out_logits_bf16) |dst| {
@@ -977,6 +1046,163 @@ pub export fn qwen3_omni_native_decode_batch(
     return 0;
 }
 
+/// Batched single-token decode across `1..OMNI_MAX_BATCH` paged sessions sharing
+/// `PagedKvStore`, amortizing all 48 layers of Q4 QKV/O/MoE weight loads in one CB.
+pub fn qwen3_omni_native_decode_batch_paged(
+    eng_raw: ?*Qwen3OmniNativeEngine,
+    batch_size: i32,
+    slot_ids: [*]const u8,
+    token_ids: [*]const u32,
+    write_positions: [*]const i32,
+    rope_positions: [*]const i32,
+    out_logits_bf16: ?*anyopaque,
+    out_argmax_ids: ?[*]u32,
+) c_int {
+    const eng = asThinker(eng_raw) orelse return -1;
+    if (batch_size < 1 or batch_size > @as(i32, OMNI_MAX_BATCH)) return -1;
+    if (out_logits_bf16 == null and out_argmax_ids == null) return -1;
+    if (eng.p_qk_norm_rope_tail_hq8 == null) return -2;
+    const pkv = eng.paged_kv orelse return -4;
+
+    const B: u32 = @intCast(batch_size);
+    const bu: usize = @intCast(batch_size);
+    var tail_lens: [OMNI_MAX_BATCH]u32 = @splat(0);
+    var old_sealed: [OMNI_MAX_BATCH]u32 = @splat(0);
+    var will_seal: [OMNI_MAX_BATCH]bool = @splat(false);
+
+    if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, 80)) return -4;
+    for (0..bu) |bi| {
+        const pslot: usize = slot_ids[bi];
+        if (!eng.isSlotPaged(pslot) or write_positions[bi] < 0) return -1;
+        const committed = pkv.sessionCommittedTokens(pslot);
+        if (@as(u32, @intCast(write_positions[bi])) != committed) return -4;
+        tail_lens[bi] = committed & 15;
+        old_sealed[bi] = pkv.sessionSealedBlocks(pslot);
+        will_seal[bi] = (tail_lens[bi] + 1 == 16);
+        if (will_seal[bi]) {
+            pkv.prepareSessionBlocksForSeal(pslot, old_sealed[bi], 1) catch return -4;
+        }
+    }
+
+    if (out_argmax_ids != null and eng.p_argmax_bf16 == null) return -2;
+    const logits_buf = ensureThinkerLogits(eng) orelse return -4;
+    vc.copyToBuf(eng.b_batch_toks, 0, std.mem.sliceAsBytes(token_ids[0..bu]));
+
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    defer {
+        pkv.finishAsyncPrefetch() catch |err| {
+            std.log.warn("[qwen3_omni] batch decode async prefetch drain failed: {}", .{err});
+        };
+        shim.release(&cb);
+    }
+    var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    var enc_ended = false;
+    defer {
+        if (enc) |e| {
+            if (!enc_ended) mtl.dmlx_mtl_enc_end(e);
+            mtl.dmlx_mtl_release(e);
+        }
+    }
+
+    var ec = shim.EncoderCache{};
+    var ce = vc.CmdEncoder.init(enc.?, &ec);
+
+    ce.runTg(eng.p_embed_q4_batch, .{ &eng.embed_tokens, eng.b_h, eng.b_batch_toks }, .{ 1, B, 1 }, .{ 256, 1, 1 });
+
+    const eps: f32 = eng.rms_norm_eps;
+    const rope_theta: f32 = eng.rope_theta;
+    const qkv_prm = [4]u32{ 2048, 5120, 0, B };
+    const o_prm = [4]u32{ 4096, 2048, 1, B };
+    const n_vocab: u32 = @intCast(eng.vocab_size);
+    const lm_prm = [4]u32{ 2048, n_vocab, 0, B };
+    const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 4 * 128 * 2;
+
+    const nl: usize = @intCast(eng.num_layers);
+    for (0..nl) |i| {
+        const ml = &eng.layers[i];
+        ce.runTg(eng.p_rmsnorm_batch, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, qkv_prm }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
+
+        for (0..bu) |bi| {
+            const pslot: usize = slot_ids[bi];
+            const sly = pkv.sessionLayer(pslot, i);
+            const tail_prm = [5]u32{
+                tail_lens[bi],
+                @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + tail_lens[bi]),
+                @bitCast(rope_positions[bi]),
+                @bitCast(rope_theta),
+                @bitCast(eps),
+            };
+            const qkv_off: usize = bi * 5120 * 2;
+            const q_off: usize = bi * 4096 * 2;
+            ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ vc.bo(eng.b_qkv, qkv_off), ml.q_norm, ml.k_norm, vc.bo(eng.b_q_rope, q_off), sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
+
+            if (!pkv.encodeSessionSdpaTiled(
+                pslot,
+                &enc,
+                &cb,
+                eng.queue,
+                &ec,
+                &eng.paged_psos,
+                &eng.paged_scratch,
+                i,
+                eng.b_q_rope,
+                q_off,
+                sly.b_tail_k,
+                rot_byte_off,
+                sly.b_tail_v,
+                rot_byte_off,
+                null,
+                eng.b_attn_out,
+                q_off,
+                null,
+                1,
+                32,
+                old_sealed[bi],
+                tail_lens[bi],
+                @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0),
+                .verify_chain,
+                0.08838834764831845,
+                0,
+            )) return -4;
+            ce = vc.CmdEncoder.init(enc.?, &ec);
+            if (will_seal[bi]) {
+                pkv.encodeSealSessionLayer(pslot, enc.?, &ec, &eng.paged_psos, i, sly.b_tail_k, sly.b_tail_v, old_sealed[bi], 1, true, false, 16, 0);
+            }
+        }
+
+        ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_attn_out, &ml.o_proj, eng.b_h, o_prm }, .{ 256, 1, 1 }, .{ 128, 1, 1 });
+        encodeThinkerBatchMoe(eng, ce, ml, eng.b_h, eng.b_normed, eng.b_top_idx, eng.b_top_w, eng.b_moe_mid, B, eps);
+    }
+
+    ce.runTg(eng.p_rmsnorm_batch, .{ eng.b_h, eng.final_norm, eng.b_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
+    ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &eng.lm_head, logits_buf, lm_prm }, .{ (n_vocab + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
+    if (out_argmax_ids != null and eng.p_argmax_bf16 != null) {
+        ce.runTg(eng.p_argmax_bf16, .{ logits_buf, eng.b_argmax_tok, n_vocab }, .{ 1, B, 1 }, .{ 256, 1, 1 });
+    }
+
+    mtl.dmlx_mtl_enc_end(enc.?);
+    enc_ended = true;
+    const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_decode_batch_paged");
+    if (rc != 0) return rc;
+
+    for (0..bu) |bi| {
+        const pslot: usize = slot_ids[bi];
+        if (will_seal[bi]) pkv.notifySessionBlocksSealed(pslot, old_sealed[bi], 1) catch return -4;
+        pkv.setSessionCommittedTokens(pslot, @as(u32, @intCast(write_positions[bi])) + 1);
+    }
+
+    if (out_logits_bf16) |dst| {
+        const total_bytes: usize = bu * @as(usize, @intCast(eng.vocab_size)) * 2;
+        vc.copyFromBuf(@as([*]u8, @ptrCast(dst))[0..total_bytes], eng.b_logits, 0);
+    }
+    if (out_argmax_ids) |dst_ids| {
+        const src = vc.bufConstPtr(u32, eng.b_argmax_tok);
+        @memcpy(dst_ids[0..bu], src[0..bu]);
+    }
+    return 0;
+}
+
 fn ensureOmniPrefillScratch(eng: *ThinkerImpl, needed_S: u32) c_int {
     if (eng.pf_cap >= needed_S and eng.pf_h != null) return 0;
     if (eng.pf_cap > 0) vc.drainQueue(eng.queue);
@@ -1067,7 +1293,8 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     const S = opts.S;
     const is_embeds = opts.in_embeds_bf16 != null;
     if (opts.start_pos < 0 or S < 1 or S > @as(i32, OMNI_MAX_PREFILL)) return -1;
-    const use_paged_kv = (!is_embeds and eng.paged_kv_engaged and eng.paged_kv != null and opts.kv_views[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and opts.kv_views[0].k_slab_ptr == null);
+    const pslot: usize = opts.kv_views[0].paged_slot;
+    const use_paged_kv = (!is_embeds and eng.isSlotPaged(pslot) and opts.kv_views[0].kv_backing == @intFromEnum(kv_mod.KvBacking.paged) and opts.kv_views[0].k_slab_ptr == null);
     if (!use_paged_kv and eng.num_layers > 0 and (opts.kv_views[0].kv_cap <= 0 or opts.start_pos + S > opts.kv_views[0].kv_cap)) return -1;
     if (!is_embeds and opts.compute_last_logits == 2 and S > @as(i32, OMNI_MAX_BATCH)) return -1;
     if (opts.tap_layer >= eng.num_layers) return -1;
@@ -1088,17 +1315,18 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     var pkv_old_sealed: u32 = 0;
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
-        if (@as(u32, @intCast(opts.start_pos)) != pkv.committed_tokens) return -4;
-        pkv_tail_len = pkv.committed_tokens & 15;
+        const committed = pkv.sessionCommittedTokens(pslot);
+        if (@as(u32, @intCast(opts.start_pos)) != committed) return -4;
+        pkv_tail_len = committed & 15;
         pkv_total_rows = pkv_tail_len + B;
-        pkv_old_sealed = pkv.sealed_blocks;
+        pkv_old_sealed = pkv.sessionSealedBlocks(pslot);
         if (is_verify_chain) {
             if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, 80)) return -4;
         } else {
             pkv_n_seal = pkv_total_rows >> 4;
             pkv_rem = pkv_total_rows & 15;
             if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, pkv_total_rows)) return -4;
-            if (pkv_n_seal > 0) pkv.prepareBlocksForSeal(pkv_old_sealed, pkv_n_seal) catch return -4;
+            if (pkv_n_seal > 0) pkv.prepareSessionBlocksForSeal(pslot, pkv_old_sealed, pkv_n_seal) catch return -4;
         }
     }
 
@@ -1140,7 +1368,16 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
         null;
 
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (is_embeds or use_paged_kv) 0 else 1) orelse return -2;
-    defer shim.release(&cb);
+    defer {
+        if (use_paged_kv) {
+            if (eng.paged_kv) |pkv| {
+                pkv.finishAsyncPrefetch() catch |err| {
+                    std.log.warn("[qwen3_omni] prefill async prefetch drain failed: {}", .{err});
+                };
+            }
+        }
+        shim.release(&cb);
+    }
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
     var enc_ended = false;
     defer {
@@ -1185,7 +1422,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
 
         if (use_paged_kv) {
             const pkv = eng.paged_kv.?;
-            const ly = &pkv.layers[i];
+            const sly = pkv.sessionLayer(pslot, i);
             const rot_byte_off: usize = paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 * 4 * 128 * 2;
             if (is_verify_chain) {
                 const tail_prm = [5]u32{
@@ -1195,8 +1432,9 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                     @bitCast(rope_theta),
                     @bitCast(eps),
                 };
-                ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, ly.b_tail_k, ly.b_tail_v, ly.b_tail_k, ly.b_tail_v, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
-                if (!pkv.encodePagedSdpaTiled(
+                ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+                if (!pkv.encodeSessionSdpaTiled(
+                    pslot,
                     &enc,
                     &cb,
                     eng.queue,
@@ -1206,9 +1444,9 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                     i,
                     eng.pf_q_rope,
                     0,
-                    ly.b_tail_k,
+                    sly.b_tail_k,
                     rot_byte_off,
-                    ly.b_tail_v,
+                    sly.b_tail_v,
                     rot_byte_off,
                     null,
                     eng.pf_attn_out,
@@ -1226,7 +1464,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                 ce = vc.CmdEncoder.init(enc.?, &ec);
             } else {
                 const stage = eng.paged_scratch.stageBufs();
-                pkv.encodeCopyTailToStage(enc.?, &ec, &eng.paged_psos, stage, i, pkv_tail_len);
+                pkv.encodeSessionCopyTailToStage(pslot, enc.?, &ec, &eng.paged_psos, stage, i, pkv_tail_len);
                 const tail_prm = [5]u32{
                     pkv_tail_len,
                     pkv_tail_len,
@@ -1235,9 +1473,10 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                     @bitCast(eps),
                 };
                 ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
-                pkv.encodeSealAndSaveTailFromStage(enc.?, &ec, &eng.paged_psos, stage, i, pkv_old_sealed, pkv_n_seal, pkv_rem, pkv_total_rows, false);
+                pkv.encodeSessionSealAndSaveTailFromStage(pslot, enc.?, &ec, &eng.paged_psos, stage, i, pkv_old_sealed, pkv_n_seal, pkv_rem, pkv_total_rows, false);
                 if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
-                if (!pkv.encodePagedSdpaTiled(
+                if (!pkv.encodeSessionSdpaTiled(
+                    pslot,
                     &enc,
                     &cb,
                     eng.queue,
@@ -1385,8 +1624,8 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
 
     if (use_paged_kv and !is_verify_chain) {
         const pkv = eng.paged_kv.?;
-        if (pkv_n_seal > 0) pkv.notifyBlocksSealed(pkv_old_sealed, pkv_n_seal) catch return -4;
-        pkv.committed_tokens = @as(u32, @intCast(opts.start_pos)) + B;
+        if (pkv_n_seal > 0) pkv.notifySessionBlocksSealed(pslot, pkv_old_sealed, pkv_n_seal) catch return -4;
+        pkv.setSessionCommittedTokens(pslot, @as(u32, @intCast(opts.start_pos)) + B);
     }
 
     if (opts.tap_layer >= 0) {
@@ -2327,4 +2566,276 @@ pub export fn qwen3_omni_codepred_native_frame_c0(
     @memcpy(out_codes[0..15], src_codes[0..15]);
     vc.copyFromBuf(@as([*]u8, @ptrCast(out_sum_embed_bf16))[0 .. 1024 * 2], eng.b_sum_embed, 0);
     return 0;
+}
+
+test "Qwen3-Omni Thinker multi-slot shared PagedKvStore cross-slot hit, pure-block fallback, and B=2 paged batch decode parity" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const alloc = std.testing.allocator;
+    const page_alloc = std.heap.page_allocator;
+    const multi_slot_prefix = @import("../models/common/multi_slot_prefix.zig");
+    const state_cache_mod = @import("../models/common/state_cache.zig");
+
+    const pageUp = struct {
+        fn f(n: usize) usize {
+            return (n + 16383) & ~@as(usize, 16383);
+        }
+    }.f;
+
+    const Q4Mem = struct {
+        w: []align(16384) u8,
+        s: []align(16384) u8,
+        b: []align(16384) u8,
+
+        fn allocZero(w_bytes: usize, s_bytes: usize, b_bytes: usize) !@This() {
+            const w = try page_alloc.alignedAlloc(u8, .fromByteUnits(16384), pageUp(w_bytes));
+            errdefer page_alloc.free(w);
+            const s = try page_alloc.alignedAlloc(u8, .fromByteUnits(16384), pageUp(s_bytes));
+            errdefer page_alloc.free(s);
+            const b = try page_alloc.alignedAlloc(u8, .fromByteUnits(16384), pageUp(b_bytes));
+            return .{ .w = w, .s = s, .b = b };
+        }
+
+        fn fillDeterministic(self: *@This(), seed: u64, active_w_bytes: usize, active_sb_bytes: usize, scale_bf16: u16) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            const w_lim = @min(active_w_bytes, self.w.len);
+            for (0..w_lim) |i| self.w[i] = rng.int(u8);
+            const sb_lim = @min(active_sb_bytes, self.s.len) / 2;
+            const su: [*]u16 = @ptrCast(@alignCast(self.s.ptr));
+            const bu: [*]u16 = @ptrCast(@alignCast(self.b.ptr));
+            for (0..sb_lim) |i| {
+                su[i] = scale_bf16;
+                bu[i] = 0;
+            }
+        }
+
+        fn view(self: *const @This()) Qwen3OmniQ4View {
+            return .{
+                .w = .{ .ptr = self.w.ptr, .nbytes = self.w.len },
+                .scales = .{ .ptr = self.s.ptr, .nbytes = self.s.len },
+                .biases = .{ .ptr = self.b.ptr, .nbytes = self.b.len },
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            page_alloc.free(self.w);
+            page_alloc.free(self.s);
+            page_alloc.free(self.b);
+        }
+    };
+
+    const allocBf16Ones = struct {
+        fn f(n: usize) ![]align(16384) u8 {
+            const buf = try page_alloc.alignedAlloc(u8, .fromByteUnits(16384), pageUp(n * 2));
+            const u16s: [*]u16 = @ptrCast(@alignCast(buf.ptr));
+            for (0..n) |i| u16s[i] = 0x3F80; // 1.0f in BF16
+            return buf;
+        }
+    }.f;
+
+    const V: usize = 64;
+    const H: usize = 2048;
+    const SCALE_SMALL: u16 = 0x3B00; // ~0.002 in BF16
+    const SCALE_EMB: u16 = 0x3C80; // ~0.0156 in BF16
+
+    var emb = try Q4Mem.allocZero(V * H / 2, V * (H / 64) * 2, V * (H / 64) * 2);
+    defer emb.deinit();
+    emb.fillDeterministic(0x1001, V * H / 2, V * (H / 64) * 2, SCALE_EMB);
+
+    var lm = try Q4Mem.allocZero(V * H / 2, V * (H / 64) * 2, V * (H / 64) * 2);
+    defer lm.deinit();
+    lm.fillDeterministic(0x1002, V * H / 2, V * (H / 64) * 2, SCALE_EMB);
+
+    const final_norm = try allocBf16Ones(H);
+    defer page_alloc.free(final_norm);
+    const input_ln = try allocBf16Ones(H);
+    defer page_alloc.free(input_ln);
+    const post_ln = try allocBf16Ones(H);
+    defer page_alloc.free(post_ln);
+    const q_norm = try allocBf16Ones(128);
+    defer page_alloc.free(q_norm);
+    const k_norm = try allocBf16Ones(128);
+    defer page_alloc.free(k_norm);
+
+    var qkv = try Q4Mem.allocZero(5120 * H / 2, 5120 * (H / 64) * 2, 5120 * (H / 64) * 2);
+    defer qkv.deinit();
+    qkv.fillDeterministic(0x2001, 5120 * H / 2, 5120 * (H / 64) * 2, SCALE_SMALL);
+
+    var o_proj = try Q4Mem.allocZero(H * 4096 / 2, H * (4096 / 64) * 2, H * (4096 / 64) * 2);
+    defer o_proj.deinit();
+    o_proj.fillDeterministic(0x2002, H * 4096 / 2, H * (4096 / 64) * 2, SCALE_SMALL);
+
+    // Zero router weights route deterministically to experts 0..7 so experts 8..127 stay demand-zero pages.
+    var router = try Q4Mem.allocZero(128 * H / 2, 128 * (H / 64) * 2, 128 * (H / 64) * 2);
+    defer router.deinit();
+
+    var sw_gu = try Q4Mem.allocZero(128 * 1536 * H / 2, 128 * 1536 * (H / 64) * 2, 128 * 1536 * (H / 64) * 2);
+    defer sw_gu.deinit();
+    sw_gu.fillDeterministic(0x2003, 8 * 1536 * H / 2, 8 * 1536 * (H / 64) * 2, SCALE_SMALL);
+
+    var sw_dn = try Q4Mem.allocZero(128 * H * 768 / 2, 128 * H * (768 / 64) * 2, 128 * H * (768 / 64) * 2);
+    defer sw_dn.deinit();
+    sw_dn.fillDeterministic(0x2004, 8 * H * 768 / 2, 8 * H * (768 / 64) * 2, SCALE_SMALL);
+
+    const layer_desc = [_]Qwen3OmniLayerDesc{.{
+        .input_ln = .{ .ptr = input_ln.ptr, .nbytes = input_ln.len },
+        .post_ln = .{ .ptr = post_ln.ptr, .nbytes = post_ln.len },
+        .q_norm = .{ .ptr = q_norm.ptr, .nbytes = q_norm.len },
+        .k_norm = .{ .ptr = k_norm.ptr, .nbytes = k_norm.len },
+        .qkv_proj = qkv.view(),
+        .o_proj = o_proj.view(),
+        .router = router.view(),
+        .sw_gate_up = sw_gu.view(),
+        .sw_down = sw_dn.view(),
+    }};
+    const model_desc = Qwen3OmniModelDesc{
+        .num_layers = 1,
+        .hidden_size = H,
+        .num_heads = 32,
+        .num_kv_heads = 4,
+        .head_dim = 128,
+        .num_experts = 128,
+        .top_k = 8,
+        .moe_inter = 768,
+        .vocab_size = V,
+        .rope_theta = 1_000_000.0,
+        .rms_norm_eps = 1e-6,
+        .kv_compress_q8 = 1,
+        .kv_max_seq = 512,
+        .embed_tokens = emb.view(),
+        .final_norm = .{ .ptr = final_norm.ptr, .nbytes = final_norm.len },
+        .lm_head = lm.view(),
+        .layers = &layer_desc,
+        .shared_dev = dev,
+        .shared_queue = queue,
+        .unpin_routed_experts = 1,
+    };
+
+    const eng = qwen3_omni_native_create(&model_desc) orelse return error.MetalAlloc;
+    defer qwen3_omni_native_destroy(eng);
+
+    try std.testing.expect(qwen3_omni_native_paged_kv_enabled(eng));
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_engage_paged_kv_slot(eng, 0, 0, null));
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_engage_paged_kv_slot(eng, 1, 0, null));
+    const pkv = qwen3_omni_native_paged_kv_ptr(eng) orelse return error.MetalAlloc;
+
+    var mgr = multi_slot_prefix.MultiSlotPrefixManager.init(alloc, 0x0AA1_BEEF, false, 32 * 1024 * 1024, 8);
+    defer mgr.deinit(pkv);
+
+    var p_base: [41]u32 = undefined; // 2 sealed blocks (32) + 9 tail
+    for (&p_base, 0..) |*t, i| t.* = @intCast((i * 5 + 3) % V);
+    var p_slot0: [49]u32 = undefined;
+    @memcpy(p_slot0[0..41], &p_base);
+    for (41..49) |i| p_slot0[i] = @intCast((i * 3 + 7) % V);
+    var p_slot1: [53]u32 = undefined;
+    @memcpy(p_slot1[0..41], &p_base);
+    for (41..53) |i| p_slot1[i] = @intCast((i * 11 + 1) % V);
+    var p_diverge: [45]u32 = undefined;
+    @memcpy(p_diverge[0..32], p_base[0..32]);
+    for (32..45) |i| p_diverge[i] = @intCast((i * 13 + 5) % V);
+
+    const view0 = [_]Qwen3OmniKvView{.{
+        .k_slab_ptr = null,
+        .v_slab_ptr = null,
+        .slab_nbytes = 0,
+        .kv_cap = 0,
+        .kv_backing = @intFromEnum(kv_mod.KvBacking.paged),
+        .paged_slot = 0,
+    }};
+    const view1 = [_]Qwen3OmniKvView{.{
+        .k_slab_ptr = null,
+        .v_slab_ptr = null,
+        .slab_nbytes = 0,
+        .kv_cap = 0,
+        .kv_backing = @intFromEnum(kv_mod.KvBacking.paged),
+        .paged_slot = 1,
+    }};
+
+    // 1. Prefill base prefix (41 tokens) on slot 0 and save boundary into MultiSlotPrefixManager.
+    var tok_base: u32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_prefill_chunk(eng, 41, &p_base, 0, 1, &view0, &tok_base, null));
+    const tail0 = try pkv.packSessionTailBytes(0, alloc);
+    defer alloc.free(tail0);
+    _ = try mgr.saveBoundary(pkv, 0, &p_base, tail0, .{ .flags = state_cache_mod.FLAG_HAS_FIRST_TOKEN, .first_token_id = tok_base, .persist_l2 = false }, "omni_ms_test");
+
+    // Continue slot 0 suffix (8 tokens -> pos=49).
+    var s0_tok0: u32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_prefill_chunk(eng, 8, p_slot0[41..].ptr, 41, 1, &view0, &s0_tok0, null));
+
+    // 2. Restore base prefix (41 tokens) onto slot 1 via zero-copy PrefixBlockTree + tail unpack.
+    const acceptAll = struct {
+        fn ok(_: void, _: *const state_cache_mod.MatchedState) bool {
+            return true;
+        }
+    }.ok;
+    var r1 = (try mgr.restoreBoundary(pkv, 1, &p_slot1, .{ .allow_exact = false, .min_tokens = 16, .allow_block_only_fallback = true }, "omni_ms_test", {}, acceptAll)) orelse return error.ExpectedHit;
+    defer r1.deinit(alloc);
+    try std.testing.expect(!r1.block_only);
+    try std.testing.expectEqual(@as(usize, 41), r1.state_hit.n_tokens);
+    try pkv.unpackSessionTailBytes(1, r1.state_hit.payload);
+
+    var s1_tok0: u32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_prefill_chunk(eng, 12, p_slot1[41..].ptr, 41, 1, &view1, &s1_tok0, null));
+
+    // 3. Run 4 steps of batched paged decode across slots 0 & 1 simultaneously (crossing a 16-tok seal boundary).
+    var batch_s0: [4]u32 = undefined;
+    var batch_s1: [4]u32 = undefined;
+    var cur0 = s0_tok0;
+    var cur1 = s1_tok0;
+    var pos0: i32 = 49;
+    var pos1: i32 = 53;
+    const sids = [_]u8{ 0, 1 };
+    for (0..4) |step| {
+        const toks = [_]u32{ cur0, cur1 };
+        const wpos = [_]i32{ pos0, pos1 };
+        var argmax_out: [2]u32 = .{ 0, 0 };
+        try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_decode_batch_paged(eng, 2, &sids, &toks, &wpos, &wpos, null, &argmax_out));
+        batch_s0[step] = argmax_out[0];
+        batch_s1[step] = argmax_out[1];
+        cur0 = argmax_out[0];
+        cur1 = argmax_out[1];
+        pos0 += 1;
+        pos1 += 1;
+    }
+
+    // 4. Verify pure-block fallback hits 32 tokens on diverging prompt (which has no StateCache entry at 32).
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_engage_paged_kv_slot(eng, 2, 0, null));
+    var r2 = (try mgr.restoreBoundary(pkv, 2, &p_diverge, .{ .allow_exact = false, .min_tokens = 16, .allow_block_only_fallback = true }, "omni_ms_test", {}, acceptAll)) orelse return error.ExpectedHit;
+    defer r2.deinit(alloc);
+    try std.testing.expect(r2.block_only);
+    try std.testing.expectEqual(@as(usize, 32), r2.state_hit.n_tokens);
+    try std.testing.expectEqual(@as(u32, 32), pkv.sessionCommittedTokens(2));
+
+    // 5. Compare slot 0 and slot 1 B=2 outputs against clean cold solo paged runs.
+    qwen3_omni_native_paged_kv_reset_slot(eng, 0);
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_engage_paged_kv_slot(eng, 0, 0, null));
+    var ref0_tok0: u32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_prefill_chunk(eng, 49, &p_slot0, 0, 1, &view0, &ref0_tok0, null));
+    try std.testing.expectEqual(s0_tok0, ref0_tok0);
+    var ref0_cur = ref0_tok0;
+    for (0..4) |step| {
+        var nxt: u32 = 0;
+        const p_i: i32 = @intCast(49 + step);
+        try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_decode_step_argmax(eng, ref0_cur, p_i, p_i, 0, &view0, &nxt));
+        try std.testing.expectEqual(batch_s0[step], nxt);
+        ref0_cur = nxt;
+    }
+
+    qwen3_omni_native_paged_kv_reset_slot(eng, 1);
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_engage_paged_kv_slot(eng, 1, 0, null));
+    var ref1_tok0: u32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_prefill_chunk(eng, 53, &p_slot1, 0, 1, &view1, &ref1_tok0, null));
+    try std.testing.expectEqual(s1_tok0, ref1_tok0);
+    var ref1_cur = ref1_tok0;
+    for (0..4) |step| {
+        var nxt: u32 = 0;
+        const p_i: i32 = @intCast(53 + step);
+        try std.testing.expectEqual(@as(c_int, 0), qwen3_omni_native_decode_step_argmax(eng, ref1_cur, p_i, p_i, 0, &view1, &nxt));
+        try std.testing.expectEqual(batch_s1[step], nxt);
+        ref1_cur = nxt;
+    }
 }

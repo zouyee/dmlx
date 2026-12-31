@@ -488,3 +488,182 @@ test "Gemma4NativeRunner synthetic 2-layer safetensors forward + reset + Dual-SA
         try std.testing.expectEqual(cur, spec_out[i]);
     }
 }
+
+test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incremental L2 restart" {
+    const runtime_config = @import("../../runtime_config.zig");
+    if (!runtime_config.pagedMultiSlotEnabled()) return error.SkipZigTest;
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const generation = @import("../../generation.zig");
+    const tf = @import("../common/toy_model_fixture.zig");
+    const dir_m = "/tmp/dmlx_gemma4_ms_paged_test";
+    const st_m = dir_m ++ "/model.safetensors";
+    const dir_l2 = "/tmp/dmlx_gemma4_ms_l2_test";
+    const rmDirTree = struct {
+        fn run(path: [:0]const u8) void {
+            if (std.c.opendir(path.ptr)) |d| {
+                defer _ = std.c.closedir(d);
+                while (std.c.readdir(d)) |ent| {
+                    const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
+                    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                    var pbuf: [512]u8 = undefined;
+                    const fp = std.fmt.bufPrintZ(&pbuf, "{s}/{s}", .{ path, name }) catch continue;
+                    if (std.c.unlink(fp.ptr) != 0) run(fp);
+                }
+            }
+            _ = std.c.rmdir(path.ptr);
+        }
+    }.run;
+    rmDirTree(dir_l2);
+    _ = std.c.mkdir(dir_m, 0o755);
+    _ = std.c.mkdir(dir_l2, 0o755);
+    defer {
+        _ = std.c.unlink(st_m);
+        _ = std.c.rmdir(dir_m);
+        rmDirTree(dir_l2);
+    }
+
+    const H: usize = 64;
+    const I: usize = 128;
+    const NH: usize = 2;
+    const S_HD: usize = 256;
+    const G_HD: usize = 512;
+    const V: usize = 32;
+
+    const specs = [_]tf.PatternSpec{
+        .{ .name = "language_model.model.embed_tokens.weight", .shape = &.{ V, H } },
+        .{ .name = "language_model.model.norm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.input_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.post_attention_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.pre_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.post_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.0.self_attn.q_norm.weight", .shape = &.{S_HD} },
+        .{ .name = "language_model.model.layers.0.self_attn.k_norm.weight", .shape = &.{S_HD} },
+        .{ .name = "language_model.model.layers.0.self_attn.q_proj.weight", .shape = &.{ NH * S_HD, H } },
+        .{ .name = "language_model.model.layers.0.self_attn.k_proj.weight", .shape = &.{ S_HD, H } },
+        .{ .name = "language_model.model.layers.0.self_attn.v_proj.weight", .shape = &.{ S_HD, H } },
+        .{ .name = "language_model.model.layers.0.self_attn.o_proj.weight", .shape = &.{ H, NH * S_HD } },
+        .{ .name = "language_model.model.layers.0.mlp.gate_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.0.mlp.up_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.0.mlp.down_proj.weight", .shape = &.{ H, I } },
+        .{ .name = "language_model.model.layers.0.layer_scalar", .shape = &.{1} },
+        .{ .name = "language_model.model.layers.1.input_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.post_attention_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.pre_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.post_feedforward_layernorm.weight", .shape = &.{H} },
+        .{ .name = "language_model.model.layers.1.self_attn.q_norm.weight", .shape = &.{G_HD} },
+        .{ .name = "language_model.model.layers.1.self_attn.k_norm.weight", .shape = &.{G_HD} },
+        .{ .name = "language_model.model.layers.1.self_attn.q_proj.weight", .shape = &.{ NH * G_HD, H } },
+        .{ .name = "language_model.model.layers.1.self_attn.k_proj.weight", .shape = &.{ G_HD, H } },
+        .{ .name = "language_model.model.layers.1.self_attn.o_proj.weight", .shape = &.{ H, NH * G_HD } },
+        .{ .name = "language_model.model.layers.1.mlp.gate_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.1.mlp.up_proj.weight", .shape = &.{ I, H } },
+        .{ .name = "language_model.model.layers.1.mlp.down_proj.weight", .shape = &.{ H, I } },
+        .{ .name = "language_model.model.layers.1.layer_scalar", .shape = &.{1} },
+    };
+    try tf.writePatternedSafetensors(alloc, st_m, &specs, 0.05, 17, 3, 19, 9, 0.01);
+
+    const cfg_json =
+        \\{"text_config":{"vocab_size":32,"hidden_size":64,"intermediate_size":128,
+        \\"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
+        \\"head_dim":256,"global_head_dim":512,"num_global_key_value_heads":1,
+        \\"attention_k_eq_v":true,"max_position_embeddings":8192,"sliding_window":64,
+        \\"tie_word_embeddings":true,"final_logit_softcapping":30.0,
+        \\"layer_types":["sliding_attention","full_attention"]}}
+    ;
+
+    const r = try Gemma4NativeRunner.init(alloc, cfg_json, dir_m);
+    defer r.deinit();
+    r.configureKvQuant(8, 8192);
+    r.configurePrefixCache(64, 16);
+    r.ms_prefix.l2_enabled = true;
+    r.ms_prefix.l2_dir_override = dir_l2;
+
+    const r_ref = try Gemma4NativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_ref.deinit();
+    r_ref.configureKvQuant(8, 8192);
+    r_ref.configurePrefixCache(0, 0);
+
+    var p_base: [261]u32 = undefined; // non-16-aligned (16*16 + 5 tail)
+    for (0..p_base.len) |i| p_base[i] = @intCast((i * 7 + 3) % V);
+    var p_s0: [280]u32 = undefined;
+    @memcpy(p_s0[0..261], &p_base);
+    for (261..280) |i| p_s0[i] = @intCast((i * 3 + 1) % V);
+    var p_s1: [280]u32 = undefined;
+    @memcpy(p_s1[0..261], &p_base);
+    for (261..280) |i| p_s1[i] = @intCast((i * 5 + 9) % V);
+
+    // 1. Cold slot 0 prefill populates PrefixBlockTree + incremental BlockL2Store + StateCache.
+    _ = try r.prefillSlot(0, &p_base);
+    try std.testing.expect(g4_nv.gemma4_native_paged_kv_slot_active(r.eng, 0));
+    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[0]);
+
+    // 2. Concurrent slot 1 shares the 261-token (non-16-aligned) prefix zero-copy from slot 0.
+    const t0_s1 = try r.prefillSlot(1, &p_s1);
+    try std.testing.expect(g4_nv.gemma4_native_paged_kv_slot_active(r.eng, 1));
+    try std.testing.expectEqual(@as(usize, 261), r.last_cached_tokens[1]);
+    const ref_s1_t0 = try r_ref.prefillSlot(1, &p_s1);
+    try std.testing.expectEqual(ref_s1_t0, t0_s1);
+
+    // 3. Re-prefill slot 0 and run B=2 concurrent decode across a 16-token seal boundary.
+    const t0_s0 = try r.prefillSlot(0, &p_s0);
+    try std.testing.expectEqual(@as(usize, 261), r.last_cached_tokens[0]);
+    const ref_s0_t0 = try r_ref.prefillSlot(0, &p_s0);
+    try std.testing.expectEqual(ref_s0_t0, t0_s0);
+
+    var anc0 = t0_s0;
+    var anc1 = t0_s1;
+    var ref_anc0 = ref_s0_t0;
+    var ref_anc1 = ref_s1_t0;
+    var s1_trace = std.ArrayListUnmanaged(u32).empty;
+    defer s1_trace.deinit(alloc);
+    try s1_trace.appendSlice(alloc, &p_s1);
+
+    for (0..6) |_| {
+        var b_out: [2][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var b_cnt = [2]usize{ 0, 0 };
+        try r.stepBatchSpeculative(&.{ 0, 1 }, &.{ anc0, anc1 }, &b_out, &b_cnt);
+        try std.testing.expect(b_cnt[0] >= 1 and b_cnt[1] >= 1);
+
+        var r0_out: [1][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var r0_cnt = [1]usize{0};
+        try r_ref.stepBatchSpeculative(&.{0}, &.{ref_anc0}, &r0_out, &r0_cnt);
+        try std.testing.expectEqual(r0_out[0][0], b_out[0][0]);
+        ref_anc0 = r0_out[0][r0_cnt[0] - 1];
+
+        var r1_out: [1][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var r1_cnt = [1]usize{0};
+        try r_ref.stepBatchSpeculative(&.{1}, &.{ref_anc1}, &r1_out, &r1_cnt);
+        try std.testing.expectEqual(r1_out[0][0], b_out[1][0]);
+        ref_anc1 = r1_out[0][r1_cnt[0] - 1];
+
+        try s1_trace.append(alloc, anc1);
+        for (0..b_cnt[1] - 1) |k| try s1_trace.append(alloc, b_out[1][k]);
+        anc0 = b_out[0][b_cnt[0] - 1];
+        anc1 = b_out[1][b_cnt[1] - 1];
+    }
+
+    // 4. Release slot 1 persists decode-end boundary -> slot 2 reuses full trace zero-copy.
+    const expected_s1_len = s1_trace.items.len;
+    r.releaseSlot(1);
+    var p_s2 = std.ArrayListUnmanaged(u32).empty;
+    defer p_s2.deinit(alloc);
+    try p_s2.appendSlice(alloc, s1_trace.items);
+    try p_s2.appendSlice(alloc, &.{ anc1, 1, 2, 3 });
+    _ = try r.prefillSlot(2, p_s2.items);
+    try std.testing.expectEqual(expected_s1_len, r.last_cached_tokens[2]);
+
+    // 5. Cold restart restores directly from incremental BlockL2Store + StateCache on slot 1.
+    const r_restart = try Gemma4NativeRunner.init(alloc, cfg_json, dir_m);
+    defer r_restart.deinit();
+    r_restart.configureKvQuant(8, 8192);
+    r_restart.configurePrefixCache(64, 16);
+    r_restart.ms_prefix.l2_enabled = true;
+    r_restart.ms_prefix.l2_dir_override = dir_l2;
+
+    const t_restart = try r_restart.prefillSlot(1, &p_s1);
+    try std.testing.expectEqual(@as(usize, p_s1.len), r_restart.last_cached_tokens[1]);
+    try std.testing.expectEqual(ref_s1_t0, t_restart);
+}

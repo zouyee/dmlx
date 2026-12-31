@@ -21,6 +21,8 @@ const kv_slab = @import("../common/kv_slab.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
+const state_cache_mod = @import("../common/state_cache.zig");
+const multi_slot_prefix = @import("../common/multi_slot_prefix.zig");
 const generation = @import("../../generation.zig");
 const sampling_mod = @import("../../sampling.zig");
 const runtime_config = @import("../../runtime_config.zig");
@@ -192,6 +194,8 @@ const MAX_PREFILL_CHUNK: usize = runtime_config.MOE_PREFILL_MAX_CHUNK;
 const L2_EXTRA_MAGIC: u32 = 0x514F_4D4C; // "QOML"
 const L2_EXTRA_VERSION: u32 = 2;
 const L2_MAX_ENTRIES: usize = 16;
+const MS_STATE_MAGIC: u32 = 0x514F_4D53; // "QOMS"
+const MS_STATE_VERSION: u32 = 1;
 
 const PrefixSnap = struct {
     tokens: []u32 = &.{},
@@ -239,6 +243,7 @@ pub const Qwen3OmniNativeRunner = struct {
     eng: *omni_nv.Qwen3OmniNativeEngine,
     prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
     l2: l2_codec.L2PrefixHandle = .{},
+    ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
     deferred_prefix: prefix_table.DeferredPrefixSave = .{},
@@ -250,6 +255,11 @@ pub const Qwen3OmniNativeRunner = struct {
     last_batch_len: usize = 0,
     batch_dirty: bool = true,
     last_cached_tokens: [MAX_BATCH_SLOTS]usize = .{0} ** MAX_BATCH_SLOTS,
+    extra_pos: [MAX_BATCH_SLOTS - 1]i32 = @splat(0),
+    extra_in_use: [MAX_BATCH_SLOTS - 1]bool = @splat(false),
+    slot_tokens: [MAX_BATCH_SLOTS]std.ArrayListUnmanaged(u32) = @splat(.empty),
+    slot_last_saved_len: [MAX_BATCH_SLOTS]usize = @splat(0),
+    slot_prefill_done: [MAX_BATCH_SLOTS]bool = @splat(false),
     prefill_cancel: generation.CancelProbe = .{},
 
     pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*Qwen3OmniNativeRunner {
@@ -316,9 +326,15 @@ pub const Qwen3OmniNativeRunner = struct {
             try parallel_load.parallelFor(MAX_LAYERS, 8, &wctx, WorkerCtx.loadOne);
         }
 
+        const kv_q8_flag: i32 = if (runtime_config.defaultKvQuantBits() == 8) 1 else 0;
+        const multi_slot_on = (kv_q8_flag != 0) and runtime_config.pagedMultiSlotEnabled();
         var kv: [MAX_LAYERS]NativeKvLayer = @splat(.{});
         errdefer for (&kv) |*k| k.deinit(&rt);
-        for (&kv) |*k| try k.ensureCap(&rt, INITIAL_KV_CAP, 0);
+        if (multi_slot_on) {
+            for (&kv) |*k| k.kv_backing = .paged;
+        } else {
+            for (&kv) |*k| try k.ensureCap(&rt, INITIAL_KV_CAP, 0);
+        }
 
         const logits_bf16_scratch = try allocator.alloc(u16, @intCast(cfg.thinker.vocab_size));
         errdefer allocator.free(logits_bf16_scratch);
@@ -344,7 +360,6 @@ pub const Qwen3OmniNativeRunner = struct {
         const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
         res_plan.logIfUnpinned("qwen3_omni_native");
 
-        const kv_q8_flag: i32 = if (runtime_config.defaultKvQuantBits() == 8) 1 else 0;
         const max_kv_seq: i32 = @intCast(@max(cfg.thinker.max_position_embeddings, 4096));
 
         const desc: omni_nv.Qwen3OmniModelDesc = .{
@@ -371,6 +386,8 @@ pub const Qwen3OmniNativeRunner = struct {
         };
         const eng = omni_nv.qwen3_omni_native_create(&desc) orelse return error.Qwen3OmniNativeEngineCreateFailed;
 
+        const prefix_slots = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault();
+        const l2 = l2_codec.L2PrefixHandle.init(allocator, model_path, "qwen3_omni", 8);
         self.* = .{
             .allocator = allocator,
             .rt = rt,
@@ -384,15 +401,41 @@ pub const Qwen3OmniNativeRunner = struct {
             .pos = 0,
             .kv_quant_bits = if (kv_q8_flag != 0) 8 else 16,
             .eng = eng,
-            .prefix_slots = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault(),
-            .l2 = l2_codec.L2PrefixHandle.init(allocator, model_path, "qwen3_omni", 8),
+            .prefix_slots = prefix_slots,
+            .l2 = l2,
+            .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
+                allocator,
+                l2.model_hash,
+                l2.isEnabled(),
+                prefix_slots.max_bytes,
+                MAX_PREFIX_SLOTS,
+            ),
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
         };
         return self;
     }
 
+    inline fn useMultiSlotPaged(self: *const Qwen3OmniNativeRunner) bool {
+        return self.ms_prefix.multi_slot_enabled and omni_nv.qwen3_omni_native_paged_kv_enabled(self.eng);
+    }
+
+    fn makePagedKvViews(slot: usize) [MAX_LAYERS]omni_nv.Qwen3OmniKvView {
+        const v: omni_nv.Qwen3OmniKvView = .{
+            .k_slab_ptr = null,
+            .v_slab_ptr = null,
+            .slab_nbytes = 0,
+            .kv_cap = 0,
+            .state_epoch = 0,
+            .kv_backing = @intFromEnum(kv_mod.KvBacking.paged),
+            .paged_slot = @intCast(slot),
+        };
+        return @splat(v);
+    }
+
     pub fn deinit(self: *Qwen3OmniNativeRunner) void {
         self.spec.deinit();
+        self.ms_prefix.deinit(omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng));
+        for (&self.slot_tokens) |*st| st.deinit(self.allocator);
         self.active_tokens.deinit(self.allocator);
         self.prefix_slots.deinit(self.allocator);
         self.l2.deinit(self.allocator);
@@ -431,6 +474,14 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn reset(self: *Qwen3OmniNativeRunner) !void {
         if (self.pending_reset) return;
+        if (self.useMultiSlotPaged()) {
+            self.saveMultiSlotDecodeEndIfNeeded(0);
+            self.slot_prefill_done[0] = false;
+            self.spec.reset();
+            self.batch_dirty = true;
+            self.pending_reset = true;
+            return;
+        }
         const had_pending = self.deferred_prefix.active;
         self.flushPendingPrefixSave();
         self.spec.reset();
@@ -444,6 +495,13 @@ pub const Qwen3OmniNativeRunner = struct {
     }
 
     pub fn configureKvQuant(self: *Qwen3OmniNativeRunner, bits: u8, max_seq_len: usize) void {
+        self.ms_prefix.resetTree(omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng));
+        for (&self.slot_tokens) |*st| st.clearRetainingCapacity();
+        self.slot_last_saved_len = @splat(0);
+        self.slot_prefill_done = @splat(false);
+        self.extra_pos = @splat(0);
+        self.extra_in_use = @splat(false);
+        self.pos = 0;
         const model_max: usize = @max(self.cfg.thinker.max_position_embeddings, 4096);
         const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
         const rc = omni_nv.qwen3_omni_native_configure_kv_quant(self.eng, @intCast(bits), @intCast(eff_max));
@@ -456,10 +514,23 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn configurePrefixCache(self: *Qwen3OmniNativeRunner, max_mb: ?usize, max_entries: ?usize) void {
         self.prefix_slots.configure(self.allocator, max_mb, max_entries);
+        self.ms_prefix.configure(max_mb, max_entries);
         if (self.prefix_slots.isDisabled()) {
             self.deferred_prefix.clear(self.allocator);
             self.l2.disable();
         }
+    }
+
+    pub fn estimateConcurrentSlotBytes(self: *const Qwen3OmniNativeRunner, prompt: []const u32) usize {
+        if (!self.useMultiSlotPaged()) {
+            return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, self.kv_quant_bits);
+        }
+        const pkv_opt = omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng);
+        const per_tok: usize = if (pkv_opt) |pkv|
+            (@as(usize, pkv.geom.n_layers) * pkv.geom.blockDataBytes() + 15) / 16
+        else
+            MAX_LAYERS * 2 * 4 * 128 + 4096;
+        return self.ms_prefix.estimateDeltaSlotBytes(pkv_opt, prompt, 8 * 1024 * 1024, per_tok);
     }
 
     pub fn reclaimIdleMemory(self: *Qwen3OmniNativeRunner) usize {
@@ -467,6 +538,7 @@ pub const Qwen3OmniNativeRunner = struct {
         omni_nv.qwen3_omni_native_sync(self.eng);
         var freed: usize = self.prefix_slots.total_bytes;
         self.prefix_slots.evictAll(self.allocator);
+        freed += self.ms_prefix.reclaimIdle(omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng));
         for (1..MAX_BATCH_SLOTS) |s| {
             if (self.batch_slots[s]) |st| {
                 for (&st.kv) |*k| freed += k.k_cache.nbytes() + k.v_cache.nbytes();
@@ -482,7 +554,11 @@ pub const Qwen3OmniNativeRunner = struct {
         self.last_batch_len = 0;
         self.batch_dirty = true;
         if (self.pending_reset) {
-            omni_nv.qwen3_omni_native_paged_kv_reset(self.eng);
+            if (self.useMultiSlotPaged()) {
+                omni_nv.qwen3_omni_native_paged_kv_reset_slot(self.eng, 0);
+            } else {
+                omni_nv.qwen3_omni_native_paged_kv_reset(self.eng);
+            }
         }
         if (omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng)) |pkv| {
             freed += pkv.reclaimEmptyChunks(0);
@@ -514,11 +590,20 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn forwardTokens(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
-        self.flushPendingPrefixSave();
         const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
         if (out_logits_f32) |dst| {
             if (dst.len < vocab) return error.OutputBufferTooSmall;
         }
+        if (self.useMultiSlotPaged()) {
+            if (self.pending_reset or self.pos == 0) {
+                self.pending_reset = false;
+                const first_tok = try self.prefillMultiSlot(0, tokens, out_logits_f32);
+                self.spec.recordPrompt(tokens, first_tok);
+                return first_tok;
+            }
+            return self.continueMultiSlot0(tokens, out_logits_f32);
+        }
+        self.flushPendingPrefixSave();
 
         var run_tokens = tokens;
         var is_new_prompt = false;
@@ -862,9 +947,16 @@ pub const Qwen3OmniNativeRunner = struct {
         }
 
         const base_pos = self.pos;
-        try self.ensureSlot0Kv(@intCast(chain_len));
         var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
-        for (0..MAX_LAYERS) |li| kv_views[li] = self.kv[li].toView();
+        if (self.useMultiSlotPaged()) {
+            if (omni_nv.qwen3_omni_native_engage_paged_kv_slot(self.eng, 0, 0, null) != 0) {
+                return error.Qwen3OmniNativeDecodeFailed;
+            }
+            kv_views = makePagedKvViews(0);
+        } else {
+            try self.ensureSlot0Kv(@intCast(chain_len));
+            for (0..MAX_LAYERS) |li| kv_views[li] = self.kv[li].toView();
+        }
 
         var argmax_ids: [8]u32 = undefined;
         const t0 = std.c.mach_absolute_time();
@@ -890,13 +982,17 @@ pub const Qwen3OmniNativeRunner = struct {
             if (acc_len >= chain_len or verify_ids[acc_len] != pred) break;
         }
 
-        if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng)) {
-            if (omni_nv.qwen3_omni_native_paged_kv_commit_chain(self.eng, @intCast(acc_len)) != 0) {
+        if (omni_nv.qwen3_omni_native_paged_kv_slot_active(self.eng, 0)) {
+            if (omni_nv.qwen3_omni_native_paged_kv_commit_chain_slot(self.eng, 0, @intCast(acc_len)) != 0) {
                 return error.Qwen3OmniNativeDecodeFailed;
             }
         }
         self.pos = base_pos + @as(i32, @intCast(acc_len));
-        try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
+        if (self.useMultiSlotPaged()) {
+            try self.slot_tokens[0].appendSlice(self.allocator, verify_ids[0..acc_len]);
+        } else {
+            try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
+        }
         self.spec.observeBypassRoundWithCal(self.spec.calibrationPtr(), 1, chain_len - 1, acc_len - 1, round_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
@@ -912,6 +1008,7 @@ pub const Qwen3OmniNativeRunner = struct {
     fn slotPosPtr(self: *Qwen3OmniNativeRunner, slot: usize) !*i32 {
         if (slot == 0) return &self.pos;
         if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
+        if (self.useMultiSlotPaged()) return &self.extra_pos[slot - 1];
         const st = self.batch_slots[slot] orelse return error.InvalidBatchSlot;
         return &st.pos;
     }
@@ -919,6 +1016,7 @@ pub const Qwen3OmniNativeRunner = struct {
     fn slotInUse(self: *const Qwen3OmniNativeRunner, slot: usize) bool {
         if (slot == 0) return self.pos > 0;
         if (slot >= MAX_BATCH_SLOTS) return false;
+        if (self.useMultiSlotPaged()) return self.extra_in_use[slot - 1];
         const st = self.batch_slots[slot] orelse return false;
         return st.in_use;
     }
@@ -972,6 +1070,23 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn releaseSlot(self: *Qwen3OmniNativeRunner, slot: usize) void {
         if (slot >= MAX_BATCH_SLOTS) return;
+        if (self.useMultiSlotPaged()) {
+            if (slot == 0) {
+                self.reset() catch |err| {
+                    std.log.warn("[qwen3_omni_native] releaseSlot(0) reset failed: {}", .{err});
+                };
+            } else {
+                self.saveMultiSlotDecodeEndIfNeeded(slot);
+                self.slot_prefill_done[slot] = false;
+                self.extra_in_use[slot - 1] = false;
+                self.extra_pos[slot - 1] = 0;
+                self.slot_tokens[slot].clearRetainingCapacity();
+                self.slot_last_saved_len[slot] = 0;
+                omni_nv.qwen3_omni_native_paged_kv_reset_slot(self.eng, slot);
+            }
+            self.batch_dirty = true;
+            return;
+        }
         self.flushBatchKvToSlots() catch |err| {
             std.log.warn("[qwen3_omni_native] releaseSlot({d}) flushBatchKvToSlots failed: {}", .{ slot, err });
             self.last_batch_len = 0;
@@ -990,6 +1105,18 @@ pub const Qwen3OmniNativeRunner = struct {
     pub fn prefillSlot(self: *Qwen3OmniNativeRunner, slot: usize, tokens: []const u32) !u32 {
         if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
         if (tokens.len == 0) return error.EmptyTokens;
+
+        if (self.useMultiSlotPaged()) {
+            if (slot == 0) {
+                try self.reset();
+                self.pending_reset = false;
+                const first_tok = try self.prefillMultiSlot(0, tokens, null);
+                self.spec.recordPrompt(tokens, first_tok);
+                return first_tok;
+            }
+            self.extra_in_use[slot - 1] = true;
+            return self.prefillMultiSlot(slot, tokens, null);
+        }
 
         try self.flushBatchKvToSlots();
         if (slot == 0) {
@@ -1108,6 +1235,10 @@ pub const Qwen3OmniNativeRunner = struct {
         const B = active_slots.len;
         if (B == 0) return;
         if (B > MAX_BATCH_SLOTS) return error.InvalidBatchSize;
+
+        if (self.useMultiSlotPaged()) {
+            return self.stepBatchMultiSlotPaged(active_slots, anchors, sample_params, out_tokens, out_counts);
+        }
         self.flushPendingPrefixSave();
 
         // Solo fast path: avoid batch_kv packing; run directly on slot KV.
@@ -1494,6 +1625,431 @@ pub const Qwen3OmniNativeRunner = struct {
         for (&self.kv) |*k| k.state_epoch +%= 1;
         self.active_tokens.clearRetainingCapacity();
         try self.active_tokens.appendSlice(self.allocator, snap.tokens);
+    }
+
+    const ParsedOmniMsState = struct {
+        has_nt: bool,
+        next_tok: u32,
+        logits_bytes: []const u8,
+        tail_bytes: []const u8,
+    };
+
+    fn parseOmniMsState(payload: []const u8, vocab: usize) ?ParsedOmniMsState {
+        var r = l2_codec.BlobReader{ .data = payload };
+        const magic = r.readPod(u32) catch return null;
+        const ver = r.readPod(u32) catch return null;
+        if (magic != MS_STATE_MAGIC or ver != MS_STATE_VERSION) return null;
+        const has_nt = (r.readPod(u8) catch return null) != 0;
+        const next_tok = r.readPod(u32) catch return null;
+        const logits_bytes = r.readLenSlice() catch return null;
+        if (logits_bytes.len != 0 and logits_bytes.len != vocab * @sizeOf(u16)) return null;
+        const tail_bytes = r.readLenSlice() catch return null;
+        if (r.pos != r.data.len) return null;
+        return .{
+            .has_nt = has_nt,
+            .next_tok = next_tok,
+            .logits_bytes = logits_bytes,
+            .tail_bytes = tail_bytes,
+        };
+    }
+
+    fn saveMultiSlotBoundary(
+        self: *Qwen3OmniNativeRunner,
+        slot: usize,
+        toks: []const u32,
+        next_tok: ?u32,
+        logits_bf16: ?[]const u16,
+        extra_flags: u32,
+    ) !void {
+        if (self.ms_prefix.isDisabled() or toks.len < 16 or toks.len > MAX_SNAP_TOKENS) return;
+        const pos_val = (try self.slotPosPtr(slot)).*;
+        if (pos_val != @as(i32, @intCast(toks.len))) return;
+        const pkv = omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng) orelse return;
+        omni_nv.qwen3_omni_native_sync(self.eng);
+
+        var w = l2_codec.BlobWriter{ .allocator = self.allocator };
+        defer w.deinit();
+        try w.writePod(u32, MS_STATE_MAGIC);
+        try w.writePod(u32, MS_STATE_VERSION);
+        try w.writePod(u8, if (next_tok != null) 1 else 0);
+        try w.writePod(u32, next_tok orelse 0);
+        const l_bytes: []const u8 = if (logits_bf16) |lb| std.mem.sliceAsBytes(lb) else &.{};
+        try w.writeLenSlice(l_bytes);
+        const tail_bytes = try pkv.packSessionTailBytes(slot, self.allocator);
+        defer if (tail_bytes.len > 0) self.allocator.free(tail_bytes);
+        try w.writeLenSlice(tail_bytes);
+
+        var flags = extra_flags;
+        if (next_tok != null) flags |= state_cache_mod.FLAG_HAS_FIRST_TOKEN;
+        if (logits_bf16 != null) flags |= state_cache_mod.FLAG_HAS_LOGITS;
+        _ = try self.ms_prefix.saveBoundary(pkv, slot, toks, w.buf.items, .{
+            .flags = flags,
+            .first_token_id = next_tok orelse 0,
+            .persist_l2 = true,
+        }, "qwen3_omni_native");
+        self.slot_last_saved_len[slot] = toks.len;
+    }
+
+    fn saveMultiSlotDecodeEndIfNeeded(self: *Qwen3OmniNativeRunner, slot: usize) void {
+        if (slot >= MAX_BATCH_SLOTS or !self.slot_prefill_done[slot]) return;
+        const toks = self.slot_tokens[slot].items;
+        if (toks.len < 16 or toks.len <= self.slot_last_saved_len[slot]) return;
+        self.saveMultiSlotBoundary(slot, toks, null, null, 0) catch |err| {
+            std.log.warn("[qwen3_omni_native] slot {d} decode-end boundary save failed: {}", .{ slot, err });
+        };
+    }
+
+    fn continueMultiSlot0(self: *Qwen3OmniNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
+        const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
+        if (omni_nv.qwen3_omni_native_engage_paged_kv_slot(self.eng, 0, 0, null) != 0) {
+            return error.Qwen3OmniNativeDecodeFailed;
+        }
+        var kv_views = makePagedKvViews(0);
+        var last_id: u32 = 0;
+        if (tokens.len == 1) {
+            if (out_logits_f32) |dst| {
+                if (omni_nv.qwen3_omni_native_decode_step(
+                    self.eng,
+                    tokens[0],
+                    self.pos,
+                    self.pos,
+                    0,
+                    &kv_views,
+                    self.logits_bf16_scratch.ptr,
+                ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+                last_id = argmaxBf16(self.logits_bf16_scratch[0..vocab], dst[0..vocab]);
+            } else {
+                var out_id: u32 = 0;
+                if (omni_nv.qwen3_omni_native_decode_step_argmax(
+                    self.eng,
+                    tokens[0],
+                    self.pos,
+                    self.pos,
+                    0,
+                    &kv_views,
+                    &out_id,
+                ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+                last_id = out_id;
+            }
+            self.pos += 1;
+            try self.slot_tokens[0].append(self.allocator, tokens[0]);
+            self.spec.recordTokens(&.{last_id});
+            return last_id;
+        }
+
+        const prefill_chunk = @min(MAX_PREFILL_CHUNK, runtime_config.prefillChunkSizeForMoe(128).chunk_tokens);
+        var off: usize = 0;
+        while (off < tokens.len) {
+            if (self.prefill_cancel.isCancelled()) {
+                self.pending_reset = true;
+                return error.RequestCancelled;
+            }
+            const pkv_max = paged_kv_mod.storeSafePrefillCap(omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng), true);
+            const chunk_len = @min(@min(prefill_chunk, pkv_max), tokens.len - off);
+            const is_last = (off + chunk_len == tokens.len);
+            var out_id: u32 = 0;
+            const out_tok_ptr: ?*u32 = if (is_last and out_logits_f32 == null) &out_id else null;
+            const out_logits_ptr: ?*anyopaque = if (is_last and out_logits_f32 != null) @ptrCast(self.logits_bf16_scratch.ptr) else null;
+            if (omni_nv.qwen3_omni_native_prefill_chunk(
+                self.eng,
+                @intCast(chunk_len),
+                tokens[off .. off + chunk_len].ptr,
+                self.pos,
+                if (is_last) 1 else 0,
+                &kv_views,
+                out_tok_ptr,
+                out_logits_ptr,
+            ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+            self.pos += @intCast(chunk_len);
+            off += chunk_len;
+            if (is_last) {
+                last_id = if (out_logits_f32) |dst|
+                    argmaxBf16(self.logits_bf16_scratch[0..vocab], dst[0..vocab])
+                else
+                    out_id;
+            }
+        }
+        try self.slot_tokens[0].appendSlice(self.allocator, tokens);
+        self.spec.recordTokens(tokens);
+        self.spec.recordTokens(&.{last_id});
+        return last_id;
+    }
+
+    fn prefillMultiSlot(self: *Qwen3OmniNativeRunner, slot: usize, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
+        const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
+        const pos_ptr = try self.slotPosPtr(slot);
+        self.slot_prefill_done[slot] = false;
+        self.last_cached_tokens[slot] = 0;
+        self.slot_tokens[slot].clearRetainingCapacity();
+        self.slot_last_saved_len[slot] = 0;
+
+        if (omni_nv.qwen3_omni_native_engage_paged_kv_slot(self.eng, slot, 0, null) != 0) {
+            return error.Qwen3OmniNativeDecodeFailed;
+        }
+        const pkv = omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng) orelse return error.Qwen3OmniNativeDecodeFailed;
+        omni_nv.qwen3_omni_native_sync(self.eng);
+
+        var run_tokens = tokens;
+        const ValidateCtx = struct { vocab: usize, need_logits: bool, prompt_len: usize };
+        const validateFn = struct {
+            fn ok(ctx: ValidateCtx, st: *const state_cache_mod.MatchedState) bool {
+                const parsed = parseOmniMsState(st.payload, ctx.vocab) orelse return false;
+                if (st.n_tokens == ctx.prompt_len) {
+                    return if (ctx.need_logits) parsed.logits_bytes.len == ctx.vocab * @sizeOf(u16) else parsed.has_nt;
+                }
+                return true;
+            }
+        }.ok;
+
+        const restored_opt = self.ms_prefix.restoreBoundary(
+            pkv,
+            slot,
+            tokens,
+            .{
+                .allow_exact = true,
+                .exact_required_flag = if (out_logits_f32 != null) state_cache_mod.FLAG_HAS_LOGITS else state_cache_mod.FLAG_HAS_FIRST_TOKEN,
+                .min_tokens = 16,
+                .allow_block_only_fallback = true,
+            },
+            "qwen3_omni_native",
+            ValidateCtx{ .vocab = vocab, .need_logits = out_logits_f32 != null, .prompt_len = tokens.len },
+            validateFn,
+        ) catch |err| blk_err: {
+            std.log.warn("[qwen3_omni_native] slot {d} shared-paged prefix restore failed: {}", .{ slot, err });
+            break :blk_err null;
+        };
+
+        if (restored_opt) |r_val| {
+            var restored = r_val;
+            defer restored.deinit(self.allocator);
+            const matched = restored.state_hit.n_tokens;
+            var exact_tok: u32 = 0;
+            var restored_ok = true;
+            if (!restored.block_only) {
+                const parsed = parseOmniMsState(restored.state_hit.payload, vocab) orelse unreachable;
+                pkv.unpackSessionTailBytes(slot, parsed.tail_bytes) catch |err| {
+                    std.log.warn("[qwen3_omni_native] slot {d} tail unpack failed: {}", .{ slot, err });
+                    pkv.resetSession(slot);
+                    restored_ok = false;
+                };
+                if (restored_ok and matched == tokens.len) {
+                    if (out_logits_f32) |dst| {
+                        @memcpy(std.mem.sliceAsBytes(self.logits_bf16_scratch[0..vocab]), parsed.logits_bytes);
+                        exact_tok = argmaxBf16(self.logits_bf16_scratch[0..vocab], dst[0..vocab]);
+                    } else {
+                        exact_tok = parsed.next_tok;
+                    }
+                }
+            }
+            if (restored_ok) {
+                pos_ptr.* = @intCast(matched);
+                try self.slot_tokens[slot].appendSlice(self.allocator, tokens[0..matched]);
+                self.slot_last_saved_len[slot] = matched;
+                self.last_cached_tokens[slot] = matched;
+                if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
+                std.log.info("[qwen3_omni_native] slot {d} shared-paged prefix hit ({s}): reused {d}/{d} tokens (delta={d}, ram_blks={d}, l2_blks={d})", .{
+                    slot,
+                    if (restored.block_only) "blocks" else if (restored.fromL2()) "l2" else "ram",
+                    matched,
+                    tokens.len,
+                    tokens.len - matched,
+                    restored.kv_ram_blocks,
+                    restored.kv_disk_blocks,
+                });
+                if (matched == tokens.len) {
+                    self.slot_prefill_done[slot] = true;
+                    return exact_tok;
+                }
+                run_tokens = tokens[matched..];
+            } else {
+                pos_ptr.* = 0;
+            }
+        } else {
+            pkv.resetSession(slot);
+            pos_ptr.* = 0;
+        }
+
+        const matched_offset = tokens.len - run_tokens.len;
+        const cp_plan = prefix_table.planSystemCheckpoint(
+            tokens,
+            matched_offset,
+            !self.ms_prefix.isDisabled(),
+            .{ .start_tok = self.cfg.im_start_token_id, .end_tok = self.cfg.im_end_token_id, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
+            null,
+            true,
+            paged_kv_mod.pagedThresholdTokens(),
+        );
+        const sys_checkpoint = cp_plan.sys_checkpoint;
+        const sys_rel_cp = cp_plan.sys_rel_cp;
+
+        var kv_views = makePagedKvViews(slot);
+        const prefill_chunk = @min(MAX_PREFILL_CHUNK, runtime_config.prefillChunkSizeForMoe(128).chunk_tokens);
+        var off: usize = 0;
+        var last_id: u32 = 0;
+        while (off < run_tokens.len) {
+            if (self.prefill_cancel.isCancelled()) {
+                if (slot == 0) self.pending_reset = true;
+                pkv.resetSession(slot);
+                pos_ptr.* = 0;
+                self.slot_tokens[slot].clearRetainingCapacity();
+                return error.RequestCancelled;
+            }
+            const stop_at = if (sys_rel_cp > 0 and off < sys_rel_cp) sys_rel_cp else run_tokens.len;
+            const pkv_max = paged_kv_mod.storeSafePrefillCap(pkv, true);
+            const chunk_len = @min(@min(prefill_chunk, pkv_max), stop_at - off);
+            const is_last = (off + chunk_len == run_tokens.len);
+            const is_sys_cp = (sys_rel_cp > 0 and off + chunk_len == sys_rel_cp);
+            const chunk = run_tokens[off .. off + chunk_len];
+            var out_id: u32 = 0;
+            const out_tok_ptr: ?*u32 = if (is_last and out_logits_f32 == null) &out_id else null;
+            const out_logits_ptr: ?*anyopaque = if (is_last and out_logits_f32 != null) @ptrCast(self.logits_bf16_scratch.ptr) else null;
+            if (omni_nv.qwen3_omni_native_prefill_chunk(
+                self.eng,
+                @intCast(chunk_len),
+                chunk.ptr,
+                pos_ptr.*,
+                if (is_last) 1 else 0,
+                &kv_views,
+                out_tok_ptr,
+                out_logits_ptr,
+            ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+            pos_ptr.* += @intCast(chunk_len);
+            off += chunk_len;
+            if (is_sys_cp) {
+                self.saveMultiSlotBoundary(slot, tokens[0..sys_checkpoint], null, null, state_cache_mod.FLAG_SYSTEM_BOUNDARY) catch |err| {
+                    std.log.warn("[qwen3_omni_native] slot {d} system-boundary save failed: {}", .{ slot, err });
+                };
+            }
+            if (is_last) {
+                last_id = if (out_logits_f32) |dst|
+                    argmaxBf16(self.logits_bf16_scratch[0..vocab], dst[0..vocab])
+                else
+                    out_id;
+            }
+        }
+        try self.slot_tokens[slot].appendSlice(self.allocator, run_tokens);
+        self.slot_prefill_done[slot] = true;
+        const logits_opt: ?[]const u16 = if (out_logits_f32 != null) self.logits_bf16_scratch[0..vocab] else null;
+        self.saveMultiSlotBoundary(slot, tokens, last_id, logits_opt, 0) catch |err| {
+            std.log.warn("[qwen3_omni_native] slot {d} prompt-end boundary save failed: {}", .{ slot, err });
+        };
+        return last_id;
+    }
+
+    fn stepBatchMultiSlotPaged(
+        self: *Qwen3OmniNativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        sample_params: ?[]const generation.NativeSampleParams,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
+        out_counts: []usize,
+    ) !void {
+        const B = active_slots.len;
+        const vocab: usize = @intCast(self.cfg.thinker.vocab_size);
+        if (B == 1) {
+            const slot = active_slots[0];
+            const pos_ptr = try self.slotPosPtr(slot);
+            if (omni_nv.qwen3_omni_native_engage_paged_kv_slot(self.eng, slot, 0, null) != 0) {
+                return error.Qwen3OmniNativeDecodeFailed;
+            }
+            var kv_views = makePagedKvViews(slot);
+            const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
+                (if (ps[0].temperature > 0.0) ps[0] else null)
+            else
+                null;
+            if (p0_opt) |p| {
+                if (self.logits_f32_scratch == null) {
+                    self.logits_f32_scratch = try self.allocator.alloc(f32, vocab);
+                }
+                const row_f32 = self.logits_f32_scratch.?;
+                if (omni_nv.qwen3_omni_native_decode_step(
+                    self.eng,
+                    anchors[0],
+                    pos_ptr.*,
+                    pos_ptr.*,
+                    0,
+                    &kv_views,
+                    self.logits_bf16_scratch.ptr,
+                ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+                st_mod.bf16SliceToF32(self.logits_bf16_scratch[0..vocab], row_f32[0..vocab]);
+                out_tokens[0][0] = sampling_mod.sampleFastF32(row_f32, p.temperature, p.top_k, p.top_p, p.rand);
+            } else {
+                var out_id: u32 = 0;
+                if (omni_nv.qwen3_omni_native_decode_step_argmax(
+                    self.eng,
+                    anchors[0],
+                    pos_ptr.*,
+                    pos_ptr.*,
+                    0,
+                    &kv_views,
+                    &out_id,
+                ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+                out_tokens[0][0] = out_id;
+            }
+            out_counts[0] = 1;
+            pos_ptr.* += 1;
+            try self.slot_tokens[slot].append(self.allocator, anchors[0]);
+            return;
+        }
+
+        var slot_ids: [MAX_BATCH_SLOTS]u8 = @splat(0);
+        var write_pos: [MAX_BATCH_SLOTS]i32 = @splat(0);
+        var any_sampled = false;
+        for (0..B) |bi| {
+            const slot = active_slots[bi];
+            slot_ids[bi] = @intCast(slot);
+            write_pos[bi] = (try self.slotPosPtr(slot)).*;
+            if (sample_params) |ps| {
+                if (ps[bi].temperature > 0.0) any_sampled = true;
+            }
+        }
+
+        var argmax_ids: [MAX_BATCH_SLOTS]u32 = @splat(0);
+        if (any_sampled) {
+            if (self.batch_logits_bf16 == null) {
+                self.batch_logits_bf16 = try self.allocator.alloc(u16, MAX_BATCH_SLOTS * vocab);
+            }
+            if (self.logits_f32_scratch == null) {
+                self.logits_f32_scratch = try self.allocator.alloc(f32, vocab);
+            }
+        }
+        const out_logits_ptr: ?*anyopaque = if (any_sampled) @ptrCast(self.batch_logits_bf16.?.ptr) else null;
+        const out_argmax_ptr: ?[*]u32 = if (any_sampled) null else &argmax_ids;
+
+        if (omni_nv.qwen3_omni_native_decode_batch_paged(
+            self.eng,
+            @intCast(B),
+            &slot_ids,
+            anchors.ptr,
+            &write_pos,
+            &write_pos,
+            out_logits_ptr,
+            out_argmax_ptr,
+        ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+
+        for (0..B) |bi| {
+            if (any_sampled) {
+                const row = self.batch_logits_bf16.?[bi * vocab .. (bi + 1) * vocab];
+                const p_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
+                    (if (ps[bi].temperature > 0.0) ps[bi] else null)
+                else
+                    null;
+                if (p_opt) |p| {
+                    const dst = self.logits_f32_scratch.?;
+                    st_mod.bf16SliceToF32(row[0..vocab], dst[0..vocab]);
+                    out_tokens[bi][0] = sampling_mod.sampleFastF32(dst, p.temperature, p.top_k, p.top_p, p.rand);
+                } else {
+                    out_tokens[bi][0] = argmaxBf16(row[0..vocab], null);
+                }
+            } else {
+                out_tokens[bi][0] = argmax_ids[bi];
+            }
+            out_counts[bi] = 1;
+            const slot = active_slots[bi];
+            const pos_ptr = try self.slotPosPtr(slot);
+            pos_ptr.* += 1;
+            try self.slot_tokens[slot].append(self.allocator, anchors[bi]);
+        }
     }
 };
 
