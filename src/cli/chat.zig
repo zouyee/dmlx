@@ -141,7 +141,7 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
         return error.VisionNotSupported;
     }
 
-    const arch_name = root.server.utils.detectArchitecture(config_content);
+    const arch_name = root.model_registry.detectArchitecture(config_content);
     try runVTableChat(allocator, io, cmd, config_content, arch_name, defaultEosForArch(arch_name));
 }
 

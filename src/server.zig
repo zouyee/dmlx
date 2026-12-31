@@ -350,12 +350,7 @@ fn warmupFromPromptDump(allocator: std.mem.Allocator, io: std.Io, port: u16) voi
     const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch return;
     const conn = addr.connect(io, .{ .mode = .stream }) catch return;
     defer conn.close(io);
-    var rest: []const u8 = request;
-    while (rest.len > 0) {
-        const n = unistd_c.write(conn.socket.handle, rest.ptr, rest.len);
-        if (n < 0) return;
-        rest = rest[@intCast(n)..];
-    }
+    utils.writeAllFd(conn.socket.handle, request, 5000) catch return;
     // Drain briefly; the response itself is irrelevant.
     var sink: [4096]u8 = undefined;
     while (true) {

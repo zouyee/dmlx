@@ -11,7 +11,7 @@
 //! stateful session controller in `realtime.zig`.
 
 const std = @import("std");
-const utils_mod = @import("utils.zig");
+const json_util = @import("../json_util.zig");
 const responses_format = @import("responses/format.zig");
 const ws = @import("websocket.zig");
 const sender_mod = @import("realtime_sender.zig");
@@ -693,7 +693,7 @@ pub fn writeError(sink: OutSink, allocator: std.mem.Allocator, code: []const u8,
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     out.print(alloc, "{{\"type\":\"error\",\"error\":{{\"code\":\"{s}\",\"message\":\"", .{code}) catch return;
-    utils_mod.jsonEscapeInto(&out, alloc, message) catch return;
+    json_util.jsonEscapeInto(&out, alloc, message) catch return;
     out.appendSlice(alloc, "\"}}") catch return;
     const payload = out.toOwnedSlice(alloc) catch return;
     sink.sendOwnedText(alloc, payload, false) catch |err| {
@@ -705,10 +705,10 @@ pub fn formatSessionEventAlloc(allocator: std.mem.Allocator, snap: SessionSnapsh
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "{{\"type\":\"{s}\",\"session\":{{\"model\":\"", .{event_type});
-    try utils_mod.jsonEscapeInto(&out, allocator, snap.model_name);
+    try json_util.jsonEscapeInto(&out, allocator, snap.model_name);
     const mods_json: []const u8 = if (snap.audio_output) "[\"text\",\"audio\"]" else "[\"text\"]";
     try out.print(allocator, "\",\"modalities\":{s},\"voice\":\"", .{mods_json});
-    try utils_mod.jsonEscapeInto(&out, allocator, snap.voice);
+    try json_util.jsonEscapeInto(&out, allocator, snap.voice);
     try out.print(
         allocator,
         "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"echo_cancellation\":{},\"vision\":{},\"incremental_session\":{},\"context_budget\":{d},\"max_response_output_tokens\":{d},\"temperature\":{d:.3}}}}}",
@@ -739,7 +739,7 @@ pub fn writeTextDelta(sink: OutSink, allocator: std.mem.Allocator, resp_id: u64,
     errdefer out.deinit(alloc);
     try out.ensureTotalCapacity(alloc, text.len + 96);
     try out.print(alloc, "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"item_id\":\"item_asst_{d}\",\"delta\":\"", .{ resp_id, resp_id });
-    try utils_mod.jsonEscapeInto(&out, alloc, text);
+    try json_util.jsonEscapeInto(&out, alloc, text);
     try out.appendSlice(alloc, "\"}");
     try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }
@@ -775,7 +775,7 @@ pub fn writeItemTruncated(
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"type\":\"conversation.item.truncated\",\"item_id\":\"");
-    try utils_mod.jsonEscapeInto(&out, alloc, item_id);
+    try json_util.jsonEscapeInto(&out, alloc, item_id);
     try out.print(alloc, "\",\"content_index\":{d},\"audio_end_ms\":{d},\"kv_len\":{d}}}", .{ content_index, audio_end_ms, kv_len });
     try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }
@@ -818,11 +818,11 @@ pub fn writeFunctionCallDone(
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     try out.print(alloc, "{{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"resp_{d}\",\"call_id\":\"", .{resp_id});
-    try utils_mod.jsonEscapeInto(&out, alloc, call_id);
+    try json_util.jsonEscapeInto(&out, alloc, call_id);
     try out.appendSlice(alloc, "\",\"name\":\"");
-    try utils_mod.jsonEscapeInto(&out, alloc, name);
+    try json_util.jsonEscapeInto(&out, alloc, name);
     try out.appendSlice(alloc, "\",\"arguments\":\"");
-    try utils_mod.jsonEscapeInto(&out, alloc, arguments_json);
+    try json_util.jsonEscapeInto(&out, alloc, arguments_json);
     try out.appendSlice(alloc, "\"}");
     try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 
@@ -842,7 +842,7 @@ pub fn writeInputAudioTranscriptCompleted(sink: OutSink, allocator: std.mem.Allo
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     try out.print(alloc, "{{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"audio_{d}\",\"content_index\":0,\"transcript\":\"", .{item_id});
-    try utils_mod.jsonEscapeInto(&out, alloc, transcript);
+    try json_util.jsonEscapeInto(&out, alloc, transcript);
     try out.appendSlice(alloc, "\"}");
     try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }
@@ -874,7 +874,7 @@ pub fn writeAudioTranscriptDone(sink: OutSink, allocator: std.mem.Allocator, res
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     try out.print(alloc, "{{\"type\":\"response.audio_transcript.done\",\"response_id\":\"resp_{d}\",\"transcript\":\"", .{resp_id});
-    try utils_mod.jsonEscapeInto(&out, alloc, transcript);
+    try json_util.jsonEscapeInto(&out, alloc, transcript);
     try out.appendSlice(alloc, "\"}");
     try sink.sendOwnedText(alloc, try out.toOwnedSlice(alloc), false);
 }

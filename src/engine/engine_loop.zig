@@ -14,7 +14,7 @@ const root = @import("../root.zig");
 const grammar = @import("../grammar/mod.zig");
 const memory_mod = @import("../memory.zig");
 const runtime_config = @import("../runtime_config.zig");
-const metrics_mod = @import("../server/metrics.zig");
+const metrics_mod = @import("../metrics.zig");
 
 const ModelVTable = generation_mod.ModelVTable;
 const RequestState = request_state.RequestState;

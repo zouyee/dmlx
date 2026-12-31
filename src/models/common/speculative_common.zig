@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const runtime_config = @import("../../runtime_config.zig");
 
 pub const vocab_split_fast: i32 = 49152;
 pub const vocab_split_64k: i32 = 65536;
@@ -64,8 +65,8 @@ pub fn resolveDrafterDir(
     }
     var candidates: [3]?[]u8 = .{ null, null, null };
     defer for (candidates) |c_opt| if (c_opt) |p| allocator.free(p);
-    if (std.c.getenv("DMLX_MODEL_HOME")) |mh| {
-        candidates[0] = try std.fs.path.join(allocator, &.{ std.mem.span(mh), slug });
+    if (runtime_config.modelHome()) |mh| {
+        candidates[0] = try std.fs.path.join(allocator, &.{ mh, slug });
     }
     if (std.c.getenv("HOME")) |home| {
         const h = std.mem.span(home);

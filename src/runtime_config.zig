@@ -16,7 +16,7 @@
 //! behavior.
 
 const std = @import("std");
-const expert_residency = @import("models/common/expert_residency.zig");
+const memory = @import("memory.zig");
 
 pub const SpecBatchLimit = struct {
     max_slots: usize,
@@ -82,7 +82,7 @@ pub fn wiredLimit() WiredLimit {
         if (mb == 0) return .{ .bytes = null, .explicit = true, .source = "DMLX_WIRED_LIMIT_MB=0" };
         return .{ .bytes = mb * 1024 * 1024, .explicit = true, .source = "DMLX_WIRED_LIMIT_MB" };
     }
-    const sys_mem = expert_residency.detectTotalRamBytes();
+    const sys_mem = memory.getSystemMemoryBytes();
     if (sys_mem == 0) return .{ .bytes = null, .explicit = false, .source = "unknown" };
     return .{ .bytes = (sys_mem / 4) * 3, .explicit = false, .source = "auto" };
 }
@@ -113,11 +113,11 @@ pub fn classifyBandwidthTier(brand: []const u8, total_ram_bytes: u64) BandwidthT
 pub fn detectBandwidthTier() BandwidthTier {
     var buf: [128]u8 = undefined;
     var len: usize = buf.len;
-    const brand: []const u8 = if (expert_residency.readSysctlString("machdep.cpu.brand_string", &buf, &len))
+    const brand: []const u8 = if (memory.readSysctlString("machdep.cpu.brand_string", &buf, &len))
         buf[0..len]
     else
         "";
-    return classifyBandwidthTier(brand, expert_residency.detectTotalRamBytes());
+    return classifyBandwidthTier(brand, memory.getSystemMemoryBytes());
 }
 
 /// Bandwidth-tiered default speculative draft window cap.
@@ -177,7 +177,7 @@ pub fn specMaxBatchSlotsWithFootprint(explicit_cli: ?usize, cap: usize, base_foo
     if (envUsize("DMLX_SPEC_MAX_BATCH")) |n| {
         return .{ .max_slots = @max(@as(usize, 1), @min(n, hi)), .explicit = true, .source = "DMLX_SPEC_MAX_BATCH" };
     }
-    const auto_n = adaptiveSpecMaxBatchSlotsForHeadroom(expert_residency.detectTotalRamBytes(), base_footprint_bytes);
+    const auto_n = adaptiveSpecMaxBatchSlotsForHeadroom(memory.getSystemMemoryBytes(), base_footprint_bytes);
     return .{ .max_slots = @max(@as(usize, 1), @min(auto_n, hi)), .explicit = false, .source = "auto" };
 }
 
@@ -402,6 +402,39 @@ pub fn warmupMaxTokens() ?usize {
     return envUsize("DMLX_WARMUP_MAX_TOKENS");
 }
 
+pub fn startupWarmupEnabled() bool {
+    return envBoolDefaultTrue("DMLX_STARTUP_WARMUP");
+}
+
+pub fn omniLazyLoadEnabled() bool {
+    return envFlagSet("DMLX_OMNI_LAZY_LOAD");
+}
+
+/// Opt-in prompt dump path for startup warmup replay (`DMLX_PROMPT_DUMP`).
+pub fn promptDumpPath() ?[]const u8 {
+    return envStr("DMLX_PROMPT_DUMP");
+}
+
+/// Opt-in gate allowing local filesystem image paths on HTTP endpoints.
+pub fn allowLocalImages() bool {
+    return envFlagSet("DMLX_ALLOW_LOCAL_IMAGES");
+}
+
+pub fn modelHome() ?[]const u8 {
+    return envStr("DMLX_MODEL_HOME");
+}
+
+pub fn moeLrfuAutoEnabled() bool {
+    return envBoolDefaultTrue("DMLX_MOE_LRFU_AUTO");
+}
+
+pub fn moeForceLowMem() ?bool {
+    const s = envStr("DMLX_MOE_LOW_MEM") orelse return null;
+    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
+    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+    return null;
+}
+
 // ------------------------------------------------------------------
 // Chat template, Prefix Cache & Paged KV policies
 // ------------------------------------------------------------------
@@ -459,7 +492,7 @@ pub fn prefixCacheByteBudgetForRam(total_ram_bytes: usize) usize {
 /// Honors `DMLX_PREFIX_CACHE_MB` (`0` disables prefix caching).
 pub fn prefixCacheByteBudget() usize {
     if (envUsize("DMLX_PREFIX_CACHE_MB")) |mb| return mb *| (1024 * 1024);
-    return prefixCacheByteBudgetForRam(expert_residency.detectTotalRamBytes());
+    return prefixCacheByteBudgetForRam(memory.getSystemMemoryBytes());
 }
 
 /// Whether L2 NVMe prefix snapshot persistence is enabled (`DMLX_PREFIX_L2`,
@@ -626,7 +659,7 @@ fn resolvePrefillChunk(num_experts: usize, auto_chunk: usize) PrefillChunkConfig
 /// Resolve effective native prefill chunk size for a model with `num_experts`
 /// and optional Apple NAX hardware. Priority: `DMLX_PREFILL_CHUNK` > auto tier.
 pub fn prefillChunkSizeForDevice(num_experts: usize, has_nax: bool) PrefillChunkConfig {
-    return resolvePrefillChunk(num_experts, adaptivePrefillChunkImpl(expert_residency.detectTotalRamBytes(), num_experts, has_nax, false));
+    return resolvePrefillChunk(num_experts, adaptivePrefillChunkImpl(memory.getSystemMemoryBytes(), num_experts, has_nax, false));
 }
 
 /// Resolve effective native prefill chunk size for a model with `num_experts`.
@@ -637,7 +670,7 @@ pub fn prefillChunkSizeForMoe(num_experts: usize) PrefillChunkConfig {
 
 /// Resolve effective native prefill chunk size for single-half ANE sparse MoE models.
 pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
-    return resolvePrefillChunk(num_experts, adaptivePrefillChunkImpl(expert_residency.detectTotalRamBytes(), num_experts, false, true));
+    return resolvePrefillChunk(num_experts, adaptivePrefillChunkImpl(memory.getSystemMemoryBytes(), num_experts, false, true));
 }
 
 /// Minimum prompt length before persisting a prefix KV snapshot to L2 NVMe.

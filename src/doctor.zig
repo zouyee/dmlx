@@ -13,7 +13,6 @@ const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
 const memory = @import("memory.zig");
 const runtime_config = @import("runtime_config.zig");
-const expert_residency = @import("models/common/expert_residency.zig");
 const metal_runtime = @import("metal_infer/metal_runtime.zig");
 const metal_shim = @import("metal_infer/metal_shim.zig");
 
@@ -68,7 +67,7 @@ pub fn preflight(allocator: std.mem.Allocator, io: std.Io) !Preflight {
     pf.macos_version = try capture(allocator, io, &.{ "sw_vers", "-productVersion" });
     var chip_buf: [128]u8 = undefined;
     var chip_len: usize = chip_buf.len;
-    if (expert_residency.readSysctlString("machdep.cpu.brand_string", &chip_buf, &chip_len)) {
+    if (memory.readSysctlString("machdep.cpu.brand_string", &chip_buf, &chip_len)) {
         pf.chip = try allocator.dupe(u8, chip_buf[0..chip_len]);
     }
     pf.total_ram_gb = memory.getSystemMemoryBytes() / (1 << 30);

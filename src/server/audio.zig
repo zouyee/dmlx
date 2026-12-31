@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const audio_backend = @import("../audio/backend.zig");
+const json_util = @import("../json_util.zig");
 const utils_mod = @import("utils.zig");
 
 pub const AudioHttpResult = struct {
@@ -219,10 +220,10 @@ pub fn formatTranscriptResponse(
         return .{ .status = 200, .content_type = "text/vtt; charset=utf-8", .body = body };
     }
 
-    const esc_text = try utils_mod.jsonEscapeAlloc(allocator, text);
+    const esc_text = try json_util.jsonEscapeAlloc(allocator, text);
     defer allocator.free(esc_text);
     if (std.ascii.eqlIgnoreCase(response_format, "verbose_json")) {
-        const esc_lang = try utils_mod.jsonEscapeAlloc(allocator, language);
+        const esc_lang = try json_util.jsonEscapeAlloc(allocator, language);
         defer allocator.free(esc_lang);
         const task_s: []const u8 = if (translate) "translate" else "transcribe";
         const body = try std.fmt.allocPrint(

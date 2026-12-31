@@ -23,6 +23,7 @@ const std = @import("std");
 const root = @import("../root.zig");
 const state_mod = @import("state.zig");
 const openai_mod = @import("openai.zig");
+const json_util = @import("../json_util.zig");
 const utils_mod = @import("utils.zig");
 
 const TokenizerStrategy = root.tokenizer.TokenizerStrategy;
@@ -95,7 +96,7 @@ pub fn handleDetokenizeRequest(
     const text = try strategy.decode(ids, allocator);
     defer allocator.free(@constCast(text));
 
-    const escaped = try utils_mod.jsonEscapeAlloc(allocator, text);
+    const escaped = try json_util.jsonEscapeAlloc(allocator, text);
     defer allocator.free(escaped);
     return .{
         .status = 200,

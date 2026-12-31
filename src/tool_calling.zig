@@ -14,7 +14,8 @@
 /// The parser is model-family-agnostic at the top level — it tries each format
 /// in order and returns the first successful parse.
 const std = @import("std");
-const server_utils = @import("server/utils.zig");
+const json_util = @import("json_util.zig");
+const appendJsonString = json_util.appendJsonString;
 
 // Public Types
 
@@ -651,13 +652,6 @@ pub fn appendNativeCall(
     }
 }
 
-/// Append a JSON-quoted string literal (with escapes) to `buf`.
-pub fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    try buf.append(allocator, '"');
-    try server_utils.jsonEscapeInto(buf, allocator, s);
-    try buf.append(allocator, '"');
-}
-
 fn buildAtemToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
@@ -898,7 +892,7 @@ pub fn appendQwenNativeCall(out: *std.ArrayList(u8), allocator: std.mem.Allocato
 
 /// Unique OpenAI-style call id: "call_" + 24 random hex digits.
 pub fn newCallId(allocator: std.mem.Allocator) ![]u8 {
-    return server_utils.randomHexId(allocator, "call_");
+    return json_util.randomHexId(allocator, "call_");
 }
 
 test "parseGenericJsonFormat handles braces inside string values" {

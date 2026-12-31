@@ -22,13 +22,14 @@ const engine = @import("../engine/root.zig");
 const config_mod = @import("config.zig");
 const state_mod = @import("state.zig");
 const utils_mod = @import("utils.zig");
+const json_util = @import("../json_util.zig");
 const http_mod = @import("http.zig");
 const sse_mod = @import("sse.zig");
 const turn_mod = @import("turn.zig");
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
-const jsonEscapeInto = utils_mod.jsonEscapeInto;
+const jsonEscapeInto = json_util.jsonEscapeInto;
 
 pub const ParseOutcome = union(enum) {
     ok: ParsedRequest,
@@ -341,7 +342,7 @@ fn runPrompt(
 }
 
 fn appendChoiceJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, index: usize, text: []const u8, finish_reason: []const u8) !void {
-    const escaped = try utils_mod.jsonEscapeAlloc(allocator, text);
+    const escaped = try json_util.jsonEscapeAlloc(allocator, text);
     defer allocator.free(escaped);
     try out.print(allocator,
         \\{{"text":"{s}","index":{d},"finish_reason":"{s}","logprobs":null}}
@@ -368,7 +369,7 @@ pub fn handleCompletions(
         .ok => |o| o,
     };
 
-    const completion_id = try utils_mod.randomHexId(allocator, "cmpl-");
+    const completion_id = try json_util.randomHexId(allocator, "cmpl-");
     defer allocator.free(completion_id);
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
 
@@ -479,7 +480,7 @@ fn handleCompletionsStream(
     status_out.* = 200; // SSE headers committed; failures are in-stream events
     var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
 
-    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, req.model);
+    const escaped_model = try json_util.jsonEscapeAlloc(allocator, req.model);
     defer allocator.free(escaped_model);
 
     var chunk_buf = std.ArrayList(u8).empty;

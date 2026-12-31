@@ -73,9 +73,31 @@ pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
 /// All architecture names known to the registry (single source of truth).
 pub const supported_architectures = model_registry.keys();
 
-// ============================================================
-// Public lookup helper
-// ============================================================
+/// Detect the architecture name from config.json's "architectures" field.
+pub fn detectArchitecture(config_json: []const u8) []const u8 {
+    const key = "\"architectures\"";
+    if (std.mem.indexOf(u8, config_json, key)) |idx| {
+        const rest = config_json[idx + key.len ..];
+        if (std.mem.indexOf(u8, rest, "\"")) |q1| {
+            const after_q1 = rest[q1 + 1 ..];
+            if (std.mem.indexOf(u8, after_q1, "\"")) |q2| {
+                return after_q1[0..q2];
+            }
+        }
+    }
+    const mt_key = "\"model_type\":";
+    if (std.mem.indexOf(u8, config_json, mt_key)) |idx| {
+        const mt_start = idx + mt_key.len;
+        const rest2 = std.mem.trimStart(u8, config_json[mt_start..], " \n\t");
+        if (rest2.len > 0 and rest2[0] == '"') {
+            if (std.mem.indexOf(u8, rest2[1..], "\"")) |end| {
+                const model_type = rest2[1 .. 1 + end];
+                if (std.mem.eql(u8, model_type, "deepseek_v4")) return "DeepseekV4ForCausalLM";
+            }
+        }
+    }
+    return "LlamaForCausalLM";
+}
 
 /// Convenience re-export for the CLI chat path.
 pub fn Qwen38ConfigFromJson(allocator: std.mem.Allocator, config_json: []const u8) !qwen38_loader.Qwen38Config {

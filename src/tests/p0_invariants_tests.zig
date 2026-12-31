@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const generation = @import("../generation.zig");
-const metrics_mod = @import("../server/metrics.zig");
+const metrics_mod = @import("../metrics.zig");
 const native_cal = @import("../models/common/native_calibration.zig");
 const lrfu_mod = @import("../models/common/lrfu_expert_cache.zig");
 const qwen4_adapter = @import("../models/qwen4/adapter.zig");

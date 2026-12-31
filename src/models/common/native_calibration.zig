@@ -19,7 +19,7 @@
 //!   so subsequent runs skip cold-start exploration.
 
 const std = @import("std");
-const expert_residency = @import("expert_residency.zig");
+const memory_mod = @import("../../memory.zig");
 
 pub const MAX_BATCH: usize = 16;
 pub const MAX_DRAFT: usize = 7;
@@ -581,11 +581,11 @@ fn parseRamGbFromSig(sig: []const u8) usize {
 fn detectHardwareSignature(out: *[96]u8) usize {
     var brand: [64]u8 = .{0} ** 64;
     var brand_len: usize = 0;
-    const raw_brand = if (expert_residency.readSysctlString("machdep.cpu.brand_string", brand[0 .. brand.len - 1], &brand_len))
+    const raw_brand = if (memory_mod.readSysctlString("machdep.cpu.brand_string", brand[0 .. brand.len - 1], &brand_len))
         brand[0..brand_len]
     else
         "";
-    const mem_bytes = expert_residency.detectTotalRamBytes();
+    const mem_bytes: u64 = @intCast(memory_mod.getSystemMemoryBytes());
     const gib: u64 = if (mem_bytes > 0) (mem_bytes + (1 << 29)) >> 30 else 0;
 
     var len: usize = 0;

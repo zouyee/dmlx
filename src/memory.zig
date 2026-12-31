@@ -6,6 +6,7 @@
 
 /// Process Memory Limiter — enforces memory budgets for the inference engine.
 const std = @import("std");
+const builtin = @import("builtin");
 
 // ------------------------------------------------------------------
 // macOS system calls via cImport
@@ -80,6 +81,16 @@ pub fn getSystemMemoryBytes() usize {
         0;
     g_total_ram_bytes.store(val, .release);
     return val;
+}
+
+/// Read a NUL-terminated macOS sysctl string (e.g. `machdep.cpu.brand_string`).
+pub fn readSysctlString(name: [*:0]const u8, buf: []u8, out_len: *usize) bool {
+    if (builtin.os.tag != .macos) return false;
+    var len: usize = buf.len;
+    if (darwin.sysctlbyname(name, buf.ptr, &len, null, 0) != 0) return false;
+    while (len > 0 and buf[len - 1] == 0) len -= 1;
+    out_len.* = len;
+    return true;
 }
 
 extern fn dmlx_get_phys_footprint_bytes() u64;

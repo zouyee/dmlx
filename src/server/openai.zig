@@ -14,11 +14,13 @@ const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
 const state_mod = @import("state.zig");
 const vision_prompt = @import("../vision_prompt.zig");
-const metrics_mod = @import("metrics.zig");
+const metrics_mod = @import("../metrics.zig");
+const runtime_config = @import("../runtime_config.zig");
+const json_util = @import("../json_util.zig");
 const structured_output = @import("structured_output.zig");
 const turn_mod = @import("turn.zig");
 const grammar = @import("../grammar/mod.zig");
-const jsonEscapeInto = utils_mod.jsonEscapeInto;
+const jsonEscapeInto = json_util.jsonEscapeInto;
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
@@ -296,7 +298,7 @@ fn loadImageRef(
     }
     if (std.mem.startsWith(u8, url, "/")) {
         // Reject arbitrary local file reads on HTTP endpoints unless explicitly opted in.
-        if (std.c.getenv("DMLX_ALLOW_LOCAL_IMAGES") == null) return error.BadImageUrl;
+        if (!runtime_config.allowLocalImages()) return error.BadImageUrl;
         try images.append(allocator, .{ .path = url });
         return;
     }

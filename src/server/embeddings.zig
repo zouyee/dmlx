@@ -23,7 +23,8 @@
 const std = @import("std");
 const root = @import("../root.zig");
 const utils_mod = @import("utils.zig");
-const metrics_mod = @import("metrics.zig");
+const json_util = @import("../json_util.zig");
+const metrics_mod = @import("../metrics.zig");
 
 const TokenizerStrategy = root.tokenizer.TokenizerStrategy;
 
@@ -189,7 +190,7 @@ pub fn handleEmbeddingsRequest(
         }
         try out.append(allocator, '}');
     }
-    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, model_id);
+    const escaped_model = try json_util.jsonEscapeAlloc(allocator, model_id);
     defer allocator.free(escaped_model);
     const tail = try std.fmt.allocPrint(
         allocator,

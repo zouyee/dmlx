@@ -8,6 +8,7 @@
 const std = @import("std");
 const engine = @import("../engine/root.zig");
 const config_mod = @import("config.zig");
+const json_util = @import("../json_util.zig");
 const utils_mod = @import("utils.zig");
 const state_mod = @import("state.zig");
 const openai_mod = @import("openai.zig");
@@ -40,7 +41,7 @@ pub fn handleStreamingCompletion(
 
     var escaped_model = std.ArrayList(u8).empty;
     defer escaped_model.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&escaped_model, allocator, req.model);
+    try json_util.jsonEscapeInto(&escaped_model, allocator, req.model);
 
     var chunk_buf = std.ArrayList(u8).empty;
     defer chunk_buf.deinit(allocator);

@@ -15,10 +15,10 @@
 const std = @import("std");
 const openai_mod = @import("../openai.zig");
 const tool_calling_mod = @import("../../tool_calling.zig");
-const utils_mod = @import("../utils.zig");
+const json_util = @import("../../json_util.zig");
 const translate = @import("translate.zig");
 
-const jsonEscapeInto = utils_mod.jsonEscapeInto;
+const jsonEscapeInto = json_util.jsonEscapeInto;
 
 pub const ResponseStatus = struct {
     status: []const u8, // "completed" or "incomplete"

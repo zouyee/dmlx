@@ -15,9 +15,8 @@ const dsv4_kv = @import("../models/deepseek_v4/kv_transaction.zig");
 const runtime_config = @import("../runtime_config.zig");
 const gguf_mod = @import("../native_loader/gguf.zig");
 const config_mod = @import("config.zig");
-const utils_mod = @import("utils.zig");
 const response_store_mod = @import("response_store.zig");
-const detectArchitecture = utils_mod.detectArchitecture;
+const detectArchitecture = model_registry_mod.detectArchitecture;
 
 const ModelVTable = generation_mod.ModelVTable;
 const ServerConfig = config_mod.ServerConfig;
@@ -191,10 +190,7 @@ pub const ServerState = struct {
 
     pub fn warmupNativeDecode(self: *const ServerState) void {
         const nd = self.vtable.native_decode orelse return;
-        if (std.c.getenv("DMLX_STARTUP_WARMUP")) |raw| {
-            const s = std.mem.span(raw);
-            if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return;
-        }
+        if (!runtime_config.startupWarmupEnabled()) return;
         const t0 = std.c.mach_absolute_time();
         const dummy_toks = [_]u32{ 1, 1 };
         _ = nd.forward(self.vtable.ptr, &dummy_toks, null) catch |err| {
@@ -387,7 +383,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     server_state.tokenizer_strategy = server_state.tokenizer_backend.asStrategy();
     if (server_state.vtable.realtime) |rt| {
         if (rt.preloadMultimodal) |preload| {
-            if (std.c.getenv("DMLX_OMNI_LAZY_LOAD") == null) {
+            if (!runtime_config.omniLazyLoadEnabled()) {
                 preload(server_state.vtable.ptr);
             }
         }

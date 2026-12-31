@@ -9,6 +9,11 @@
 
 const std = @import("std");
 const jh = @import("json_helpers.zig");
+const vc = @import("../../metal_infer/verify_common.zig");
+
+const mix64 = vc.mix64;
+pub const keyedGumbel = vc.keyedGumbel;
+pub const DmlxRejectRow = vc.DmlxRejectRow;
 
 const tree_edge_weight: f32 = 0.6;
 pub const MAX_TREE_NODES: usize = 32;
@@ -65,23 +70,6 @@ pub fn envConfig() *const DraftEnvConfig {
         while (env_cfg_state.load(.acquire) != 2) std.atomic.spinLoopHint();
     }
     return &env_cfg_cache;
-}
-
-fn mix64(x_in: u64) u64 {
-    var x = x_in;
-    x ^= x >> 30;
-    x *%= 0xBF58476D1CE4E5B9;
-    x ^= x >> 27;
-    x *%= 0x94D049BB133111EB;
-    return x ^ (x >> 31);
-}
-
-pub fn keyedGumbel(seed: u64, position: u64, id: u32) f32 {
-    var x = mix64(seed +% 0x9E3779B97F4A7C15);
-    x = mix64(x ^ (@as(u64, @as(u32, @truncate(position))) *% 0xD1B54A32D192ED03));
-    x = mix64(x ^ @as(u64, id));
-    const u = (@as(f32, @floatFromInt(@as(u32, @truncate(x >> 41)))) + 0.5) * (1.0 / 8388608.0);
-    return -@log(-@log(u));
 }
 
 inline fn bf16BitsToF32(bits: u16) f32 {
@@ -337,23 +325,6 @@ pub const DraftTree = struct {
 
     pub inline fn depth(self: *const DraftTree) []const u8 {
         return self.depth_buf[0..self.len];
-    }
-};
-
-/// ABI-compatible per-verify-row recursive rejection sampling metadata (176 B).
-/// Matches `DmlxRejectRow` in `metal_common.h` and `metal_kernels_common.h`.
-pub const DmlxRejectRow = extern struct {
-    cand_ids: [16]u32 = .{0xFFFFFFFF} ** 16,
-    cand_q: [16]f32 = .{0.0} ** 16,
-    child_idx: [4]u32 = .{0xFFFFFFFF} ** 4,
-    child_u: [4]f32 = .{0.5} ** 4,
-    fallback_u: f32 = 0.5,
-    num_cands: u32 = 0,
-    active: u32 = 0,
-    _pad: u32 = 0,
-
-    comptime {
-        if (@sizeOf(@This()) != 176) @compileError("DmlxRejectRow ABI size mismatch");
     }
 };
 

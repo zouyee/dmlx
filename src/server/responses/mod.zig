@@ -23,7 +23,7 @@ const engine = @import("../../engine/root.zig");
 const tool_calling_mod = @import("../../tool_calling.zig");
 const config_mod = @import("../config.zig");
 const state_mod = @import("../state.zig");
-const utils_mod = @import("../utils.zig");
+const json_util = @import("../../json_util.zig");
 const http_mod = @import("../http.zig");
 const sse_mod = @import("../sse.zig");
 const openai_mod = @import("../openai.zig");
@@ -71,9 +71,9 @@ pub fn handleResponses(
         .ok => |o| o,
     };
 
-    const resp_id = try utils_mod.randomHexId(allocator, "resp_");
+    const resp_id = try json_util.randomHexId(allocator, "resp_");
     defer allocator.free(resp_id);
-    const msg_id = try utils_mod.randomHexId(allocator, "msg_");
+    const msg_id = try json_util.randomHexId(allocator, "msg_");
     defer allocator.free(msg_id);
 
     if (translated.stream) {
@@ -131,9 +131,9 @@ pub fn handleResponsesCompact(
         .ok => |o| o,
     };
 
-    const resp_id = try utils_mod.randomHexId(allocator, "resp_");
+    const resp_id = try json_util.randomHexId(allocator, "resp_");
     defer allocator.free(resp_id);
-    const cmp_id = try utils_mod.randomHexId(allocator, "cmp_");
+    const cmp_id = try json_util.randomHexId(allocator, "cmp_");
     defer allocator.free(cmp_id);
 
     var chat_outcome = try openai_mod.executeChatCompletion(allocator, io, state, connection, translated.req, "", server_config);
@@ -240,7 +240,7 @@ fn handleResponsesStream(
     status_out.* = 200; // SSE headers committed as 200; failures are in-stream events
     var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
 
-    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, req.model);
+    const escaped_model = try json_util.jsonEscapeAlloc(allocator, req.model);
     defer allocator.free(escaped_model);
 
     const created_payload = try format.createdPayload(allocator, resp_id, created, escaped_model);

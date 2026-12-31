@@ -11,8 +11,9 @@ const generation_mod = @import("../generation.zig");
 const engine = @import("../engine/root.zig");
 const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
+const json_util = @import("../json_util.zig");
 const state_mod = @import("state.zig");
-const jsonEscapeInto = utils_mod.jsonEscapeInto;
+const jsonEscapeInto = json_util.jsonEscapeInto;
 const http_mod = @import("http.zig");
 const writeJsonResponse = http_mod.writeJsonResponse;
 const sse_mod = @import("sse.zig");
@@ -101,7 +102,7 @@ fn formatAnthropicResponse(
     }
     try content.appendSlice(allocator, "]");
 
-    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, model);
+    const escaped_model = try json_util.jsonEscapeAlloc(allocator, model);
     defer allocator.free(escaped_model);
 
     return try std.fmt.allocPrint(allocator,

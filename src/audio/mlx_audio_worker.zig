@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const runtime_config = @import("../runtime_config.zig");
-const tool_calling = @import("../tool_calling.zig");
+const json_util = @import("../json_util.zig");
 const pthread = std.c;
 const posix = std.c;
 
@@ -398,13 +398,13 @@ pub fn synthesizeToWav(
     var req: std.ArrayList(u8) = .empty;
     defer req.deinit(allocator);
     try req.appendSlice(allocator, "{\"text\":");
-    try tool_calling.appendJsonString(&req, allocator, text);
+    try json_util.appendJsonString(&req, allocator, text);
     try req.appendSlice(allocator, ",\"voice\":");
-    try tool_calling.appendJsonString(&req, allocator, voice);
+    try json_util.appendJsonString(&req, allocator, voice);
     var spd_buf: [32]u8 = undefined;
     const spd_s = try std.fmt.bufPrint(&spd_buf, ",\"speed\":{d:.2},\"out_wav\":", .{speed});
     try req.appendSlice(allocator, spd_s);
-    try tool_calling.appendJsonString(&req, allocator, out_wav_path);
+    try json_util.appendJsonString(&req, allocator, out_wav_path);
     try req.append(allocator, '}');
 
     const parsed = exchangeJsonWorker(&tts_mu, &tts_worker, allocator, py, tts_worker_script, model_id, req.items) orelse return false;
@@ -433,14 +433,14 @@ pub fn transcribeFromFile(
     var req: std.ArrayList(u8) = .empty;
     defer req.deinit(allocator);
     try req.appendSlice(allocator, "{\"audio\":");
-    try tool_calling.appendJsonString(&req, allocator, audio_path);
+    try json_util.appendJsonString(&req, allocator, audio_path);
     if (language) |l| {
         try req.appendSlice(allocator, ",\"language\":");
-        try tool_calling.appendJsonString(&req, allocator, l);
+        try json_util.appendJsonString(&req, allocator, l);
     }
     if (prompt) |p| {
         try req.appendSlice(allocator, ",\"prompt\":");
-        try tool_calling.appendJsonString(&req, allocator, p);
+        try json_util.appendJsonString(&req, allocator, p);
     }
     try req.append(allocator, '}');
 

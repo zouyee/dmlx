@@ -335,9 +335,9 @@ pub fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const 
         return 1;
     }
 
-    const escaped = try root.server.utils.jsonEscapeAlloc(allocator, prompt_buf.items);
+    const escaped = try root.json_util.jsonEscapeAlloc(allocator, prompt_buf.items);
     defer allocator.free(escaped);
-    const escaped_r = try root.server.utils.jsonEscapeAlloc(allocator, reasoning);
+    const escaped_r = try root.json_util.jsonEscapeAlloc(allocator, reasoning);
     defer allocator.free(escaped_r);
     const payload = try std.fmt.allocPrint(
         allocator,

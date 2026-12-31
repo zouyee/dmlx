@@ -8,6 +8,8 @@
 const std = @import("std");
 const root = @import("../root.zig");
 const memory_mod = @import("../memory.zig");
+const runtime_config = @import("../runtime_config.zig");
+const json_util = @import("../json_util.zig");
 const engine = @import("../engine/root.zig");
 const dynamic_buffer_mod = @import("../engine/dynamic_buffer.zig");
 const config_mod = @import("config.zig");
@@ -22,7 +24,7 @@ const detokenize_mod = @import("detokenize.zig");
 const response_store_mod = @import("response_store.zig");
 const tokenize_mod = @import("tokenize.zig");
 const embeddings_mod = @import("embeddings.zig");
-const metrics_mod = @import("metrics.zig");
+const metrics_mod = @import("../metrics.zig");
 const realtime_mod = @import("realtime.zig");
 const audio_mod = @import("audio.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
@@ -275,7 +277,7 @@ fn handleRequest(
         status_code = 200;
         try writeJsonResponse(connection, io, 200, models_json);
     } else if (std.mem.startsWith(u8, request, "GET / HTTP/")) {
-        const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, std.fs.path.basename(server_config.model_path));
+        const escaped_model = try json_util.jsonEscapeAlloc(allocator, std.fs.path.basename(server_config.model_path));
         defer allocator.free(escaped_model);
         const root_json = try std.fmt.allocPrint(
             allocator,
@@ -287,7 +289,7 @@ fn handleRequest(
         try writeJsonResponse(connection, io, 200, root_json);
     } else if (std.mem.startsWith(u8, request, "GET /health")) {
         const active = state.active_requests.load(.acquire);
-        const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, state.model_name);
+        const escaped_model = try json_util.jsonEscapeAlloc(allocator, state.model_name);
         defer allocator.free(escaped_model);
         const health_json = try std.fmt.allocPrint(
             allocator,
@@ -388,7 +390,7 @@ fn handleRequest(
             if (state.response_store.remove(resp_id)) {
                 var escaped_id = std.ArrayList(u8).empty;
                 defer escaped_id.deinit(allocator);
-                try utils_mod.jsonEscapeInto(&escaped_id, allocator, resp_id);
+                try json_util.jsonEscapeInto(&escaped_id, allocator, resp_id);
                 const body = try std.fmt.allocPrint(allocator,
                     \\{{"id":"{s}","object":"response.deleted","deleted":true}}
                 , .{escaped_id.items});
@@ -408,7 +410,7 @@ fn handleRequest(
             0;
         var escaped_model = std.ArrayList(u8).empty;
         defer escaped_model.deinit(allocator);
-        try utils_mod.jsonEscapeInto(&escaped_model, allocator, std.fs.path.basename(server_config.model_path));
+        try json_util.jsonEscapeInto(&escaped_model, allocator, std.fs.path.basename(server_config.model_path));
         const status_json = try std.fmt.allocPrint(allocator,
             \\{{"status":"ok","model":"{s}","uptime_seconds":{d},"active_requests":{d},"requests_total":{d}}}
         , .{
@@ -466,7 +468,7 @@ fn sendBadRequest(connection: std.Io.net.Stream, io: std.Io, status_code: *u16) 
 
 /// Build the GET /v1/models response body. The model id is JSON-escaped.
 pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, created_unix: i64, max_model_len: usize) ![]u8 {
-    const escaped_id = try utils_mod.jsonEscapeAlloc(allocator, model_id);
+    const escaped_id = try json_util.jsonEscapeAlloc(allocator, model_id);
     defer allocator.free(escaped_id);
     const len_part = if (max_model_len > 0)
         try std.fmt.allocPrint(allocator, ",\"max_model_len\":{d}", .{max_model_len})
@@ -551,11 +553,7 @@ pub fn writeResponseAlloc(connection: std.Io.net.Stream, status: u16, content_ty
 /// `DMLX_PROMPT_DUMP` is explicitly set (non-empty) so user prompts/secrets
 /// are never silently written to disk by default.
 pub fn promptDumpPath() ?[]const u8 {
-    if (std.c.getenv("DMLX_PROMPT_DUMP")) |s| {
-        const d = std.mem.span(s);
-        if (d.len > 0) return d;
-    }
-    return null;
+    return runtime_config.promptDumpPath();
 }
 
 var g_prompt_dump_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;

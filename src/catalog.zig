@@ -9,6 +9,7 @@
 /// `dmlx doctor` (health checks), and the `--model` alias resolution used by
 /// serve/chat/benchmark.
 const std = @import("std");
+const runtime_config = @import("runtime_config.zig");
 
 pub const Role = enum {
     /// Standalone chat/serve model.
@@ -326,8 +327,8 @@ pub fn writeConfigString(
 /// `~/.config/dmlx/config.json`, else `~/.cache/dmlx/models`.
 /// Caller owns the returned slice.
 pub fn modelsDir(allocator: std.mem.Allocator) ![]u8 {
-    if (std.c.getenv("DMLX_MODEL_HOME")) |p| {
-        const sp = stripTrailingSlash(std.mem.span(p));
+    if (runtime_config.modelHome()) |p| {
+        const sp = stripTrailingSlash(p);
         if (sp.len > 0) return allocator.dupe(u8, sp);
     }
     if (readConfigString(allocator, "model_dir", null)) |saved| {

@@ -19,16 +19,8 @@
 //!   experts unpinned so macOS unified memory can page them without residency OOM.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const memory_mod = @import("../../memory.zig");
-
-extern "c" fn sysctlbyname(
-    name: [*:0]const u8,
-    oldp: ?*anyopaque,
-    oldlenp: *usize,
-    newp: ?*const anyopaque,
-    newlen: usize,
-) c_int;
+const runtime_config = @import("../../runtime_config.zig");
 
 pub const ResidencyMode = enum {
     resident,
@@ -55,37 +47,6 @@ pub const ExpertResidencyPlan = struct {
         });
     }
 };
-
-pub fn readSysctlString(name: [*:0]const u8, buf: []u8, out_len: *usize) bool {
-    if (builtin.os.tag != .macos) return false;
-    var len: usize = buf.len;
-    if (sysctlbyname(name, buf.ptr, &len, null, 0) != 0) return false;
-    while (len > 0 and buf[len - 1] == 0) len -= 1;
-    out_len.* = len;
-    return true;
-}
-
-pub fn detectTotalRamBytes() u64 {
-    if (builtin.os.tag != .macos) return 0;
-    return @intCast(memory_mod.getSystemMemoryBytes());
-}
-
-pub fn envAutoEnabled() bool {
-    if (std.c.getenv("DMLX_MOE_LRFU_AUTO")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return true;
-}
-
-pub fn envForceLowMem() ?bool {
-    if (std.c.getenv("DMLX_MOE_LOW_MEM")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return null;
-}
 
 /// Resolve unified MoE residency mode and optional LRFU cache budget.
 pub fn resolve(
@@ -147,13 +108,13 @@ pub fn resolveForHost(
     explicit_cache_mb: usize,
 ) ExpertResidencyPlan {
     return resolve(
-        detectTotalRamBytes(),
+        @intCast(memory_mod.getSystemMemoryBytes()),
         model_bytes,
         routed_expert_bytes,
         expert_size_bytes,
         explicit_cache_mb,
-        envAutoEnabled(),
-        envForceLowMem(),
+        runtime_config.moeLrfuAutoEnabled(),
+        runtime_config.moeForceLowMem(),
     );
 }
 

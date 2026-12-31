@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
-const draft_tree = @import("../models/common/draft_tree.zig");
 const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
 const shaders = @import("shaders.zig");
@@ -26,7 +25,7 @@ comptime {
     if (@sizeOf(DmlxRowSampleParams) != 32) {
         @compileError("DmlxRowSampleParams ABI size must be 32 bytes");
     }
-    if (@sizeOf(draft_tree.DmlxRejectRow) != 176) {
+    if (@sizeOf(vc.DmlxRejectRow) != 176) {
         @compileError("DmlxRejectRow ABI size must be 176 bytes");
     }
 }
@@ -246,10 +245,10 @@ pub export fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) callconv(.
         .{ .field = "p_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
     };
     const psos_ok = vc.loadPsoTable(raw_dev, lib, h, &psos, "metal_lmhead");
-    h.buf_dummy_rej = shim.allocBuf(raw_dev, 16 * @sizeOf(draft_tree.DmlxRejectRow), false);
+    h.buf_dummy_rej = shim.allocBuf(raw_dev, 16 * @sizeOf(vc.DmlxRejectRow), false);
     if (h.buf_dummy_rej) |b| {
         if (shim.c_api.dmlx_mtl_buf_contents(b)) |p| {
-            @memset(@as([*]u8, @ptrCast(p))[0 .. 16 * @sizeOf(draft_tree.DmlxRejectRow)], 0);
+            @memset(@as([*]u8, @ptrCast(p))[0 .. 16 * @sizeOf(vc.DmlxRejectRow)], 0);
         }
     }
 
@@ -511,8 +510,8 @@ pub export fn dmlx_lmhead_encode_sample_q4_g64(
             shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pv, 0, 0);
             shim.c_api.dmlx_mtl_enc_set_buf(enc, h.buf_pi, 0, 1);
             shim.c_api.dmlx_mtl_enc_set_bytes(enc, &safe_rp, @as(usize, lu) * @sizeOf(DmlxRowSampleParams), 2);
-            const rej_base: [*]const draft_tree.DmlxRejectRow = @ptrCast(@alignCast(reject_rows.?));
-            shim.c_api.dmlx_mtl_enc_set_bytes(enc, @ptrCast(rej_base + row_base), @as(usize, lu) * @sizeOf(draft_tree.DmlxRejectRow), 3);
+            const rej_base: [*]const vc.DmlxRejectRow = @ptrCast(@alignCast(reject_rows.?));
+            shim.c_api.dmlx_mtl_enc_set_bytes(enc, @ptrCast(rej_base + row_base), @as(usize, lu) * @sizeOf(vc.DmlxRejectRow), 3);
             shim.c_api.dmlx_mtl_enc_set_buf(enc, out_tokens_buf, cur_out_off, 4);
             shim.c_api.dmlx_mtl_enc_set_bytes(enc, &meta, @sizeOf(@TypeOf(meta)), 5);
             shim.c_api.dmlx_mtl_enc_dispatch_tg(enc, lu, 1, 1, 256, 1, 1);
@@ -563,7 +562,7 @@ pub const FallbackLogitsSampler = struct {
             self.p_sample_reduce_batch = shim.makePso(dev, lib, "dmlx_sample_topk_reduce_batch", tag);
             self.b_sample_pv = vc.allocPrivate(dev, max_rows * 32 * 32 * @sizeOf(f32), rl);
             self.b_sample_pi = vc.allocPrivate(dev, max_rows * 32 * 32 * @sizeOf(i32), rl);
-            const rej_bytes = max_rows * @sizeOf(draft_tree.DmlxRejectRow);
+            const rej_bytes = max_rows * @sizeOf(vc.DmlxRejectRow);
             self.b_dummy_rej = vc.allocShared(dev, rej_bytes, rl);
             if (self.p_sample_part == null or self.p_sample_reduce_batch == null or
                 self.b_sample_pv == null or self.b_sample_pi == null or self.b_dummy_rej == null)
@@ -622,7 +621,7 @@ pub const FallbackLogitsSampler = struct {
         ce.pso(self.p_sample_reduce_batch);
         ce.bind(.{ self.b_sample_pv, self.b_sample_pi, vc.rb(row_params.ptr, row_params.len * @sizeOf(DmlxRowSampleParams)) });
         if (reject_rows) |rr| {
-            ce.bytes(rr, row_params.len * @sizeOf(draft_tree.DmlxRejectRow), 3);
+            ce.bytes(rr, row_params.len * @sizeOf(vc.DmlxRejectRow), 3);
         } else {
             ce.buf(self.b_dummy_rej, 0, 3);
         }
@@ -887,7 +886,7 @@ test "DmlxLmHead Q4_G64 fused argmax matches CPU reference across WK=6/8, f16/bf
 fn cpuSampleRowRef(
     logits: []const f32,
     rp: DmlxRowSampleParams,
-    rej_opt: ?draft_tree.DmlxRejectRow,
+    rej_opt: ?vc.DmlxRejectRow,
 ) i32 {
     const V = logits.len;
     const is_greedy = !(rp.temperature > 0.0);
@@ -962,7 +961,7 @@ fn cpuSampleRowRef(
         if (k > 0 and top_p < 1.0 and cum >= top_p) break;
         const p = @exp(scaled[k] - mx) * inv_sum;
         cum += p;
-        const g = scaled[k] + draft_tree.keyedGumbel(rp.seed, rp.key_pos, @intCast(top_i[k]));
+        const g = scaled[k] + vc.keyedGumbel(rp.seed, rp.key_pos, @intCast(top_i[k]));
         if (g > best_g or (g == best_g and top_i[k] < best_tok)) {
             best_g = g;
             best_tok = top_i[k];
@@ -1032,7 +1031,7 @@ fn verifyLmHeadSampleParity(
     }
 
     var row_params = [_]DmlxRowSampleParams{.{}} ** 32;
-    var rej_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 32;
+    var rej_rows = [_]vc.DmlxRejectRow{.{}} ** 32;
     const logits = try allocator.alloc(f32, V);
     defer allocator.free(logits);
     var expected: [32]i32 = undefined;
@@ -1062,7 +1061,7 @@ fn verifyLmHeadSampleParity(
             2 => row_params[r] = .{ .temperature = 1.1, .top_p = 0.95, .top_k = 32, .reject_active = 0, .seed = 0x9ABC_DEF0 + r, .key_pos = 200 + r },
             else => {
                 row_params[r] = .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20, .reject_active = 1, .seed = 0x5555_1111 + r, .key_pos = 300 + r };
-                var rr: draft_tree.DmlxRejectRow = .{};
+                var rr: vc.DmlxRejectRow = .{};
                 rr.cand_ids[0] = @intCast(winner);
                 rr.cand_q[0] = 0.5;
                 rr.child_idx[0] = 0;

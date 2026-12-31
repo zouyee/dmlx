@@ -26,7 +26,7 @@ const l2_codec = @import("prefix_l2_codec.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const memory_mod = @import("../../memory.zig");
-const metrics_mod = @import("../../server/metrics.zig");
+const metrics_mod = @import("../../metrics.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;

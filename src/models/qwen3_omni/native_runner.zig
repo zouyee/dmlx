@@ -22,7 +22,7 @@ const prefix_table = @import("../common/prefix_slot_table.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
-const metrics_mod = @import("../../server/metrics.zig");
+const metrics_mod = @import("../../metrics.zig");
 const config_mod = @import("config.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;

@@ -7,9 +7,9 @@
 /// SSE (Server-Sent Events) streaming helpers.
 const std = @import("std");
 const http_mod = @import("http.zig");
-const utils_mod = @import("utils.zig");
+const json_util = @import("../json_util.zig");
 const streamWriteAll = http_mod.streamWriteAll;
-const jsonEscapeInto = utils_mod.jsonEscapeInto;
+const jsonEscapeInto = json_util.jsonEscapeInto;
 
 pub const SSEWriter = struct {
     connection: std.Io.net.Stream,

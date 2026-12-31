@@ -22,7 +22,7 @@ const streaming_mod = @import("../common/streaming_moe.zig");
 const residency_mod = @import("../common/expert_residency.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const nw = @import("../common/native_weights.zig");
-const metrics_mod = @import("../../server/metrics.zig");
+const metrics_mod = @import("../../metrics.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const generation = @import("../../generation.zig");
 
@@ -115,17 +115,9 @@ pub const Dsv4NativeRunner = struct {
         }
 
         const gib: u64 = 1024 * 1024 * 1024;
-        const total_ram = residency_mod.detectTotalRamBytes();
         const explicit_cache_mb = runtime_config.envUsize("DMLX_DSV4_CACHE_MB") orelse 0;
-        const plan = residency_mod.resolve(
-            total_ram,
-            151 * gib,
-            140 * gib,
-            layout.total_bytes,
-            explicit_cache_mb,
-            residency_mod.envAutoEnabled(),
-            residency_mod.envForceLowMem(),
-        );
+        const plan = residency_mod.resolveForHost(151 * gib, 140 * gib, layout.total_bytes, explicit_cache_mb);
+        const total_ram = plan.total_ram_bytes;
         const default_budget_bytes: usize = if (total_ram > 0)
             @intCast(@min((total_ram * 35) / 100, 32 * gib))
         else

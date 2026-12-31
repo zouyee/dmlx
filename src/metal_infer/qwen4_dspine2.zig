@@ -15,13 +15,12 @@ const vc = @import("verify_common.zig");
 const rt_mod = @import("metal_runtime.zig");
 const gemm_mod = @import("metal_prefill_gemm.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
-const draft_tree = @import("../models/common/draft_tree.zig");
 const runtime_config = @import("../runtime_config.zig");
 
 const mtl = shim.c_api;
 
 comptime {
-    if (@sizeOf(draft_tree.DmlxRejectRow) != 176) {
+    if (@sizeOf(vc.DmlxRejectRow) != 176) {
         @compileError("DmlxRejectRow size mismatch with qwen4_dspine2.metal (expected 176 bytes)");
     }
 }
@@ -173,7 +172,7 @@ pub const Qwen4Ds2StepInputs = extern struct {
 pub const Qwen4Ds2StepOutputs = extern struct {
     draft_toks: [7]u32 = .{0} ** 7,
     _pad: u32 = 0,
-    reject_rows: [8]draft_tree.DmlxRejectRow = .{draft_tree.DmlxRejectRow{}} ** 8,
+    reject_rows: [8]vc.DmlxRejectRow = .{vc.DmlxRejectRow{}} ** 8,
     gpu_ms: f64 = 0.0,
 };
 

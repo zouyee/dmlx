@@ -15,6 +15,8 @@ pub const server = @import("server.zig");
 pub const engine = @import("engine/root.zig");
 pub const grammar = @import("grammar/mod.zig");
 pub const memory = @import("memory.zig");
+pub const metrics = @import("metrics.zig");
+pub const json_util = @import("json_util.zig");
 pub const runtime_config = @import("runtime_config.zig");
 pub const benchmark = @import("benchmark.zig");
 
