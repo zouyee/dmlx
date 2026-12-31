@@ -472,11 +472,12 @@ fn buildQwenToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefiniti
     return try buf.toOwnedSlice(allocator);
 }
 
-/// Official Qwen4 `chat_template.jinja` `render_tools` format: nested
-/// `{"type": "function", "function": {...}}` schema entries inside `<tools>`
-/// and concise `<tool_call>` instructions (omitting the Qwen3.5/3.8 `<IMPORTANT>`
-/// block). Matching the training-time schema eliminates `exec` vs `exec_command`
-/// tool-name drift on Codex agent prompts.
+/// Qwen4 native tool schema format: compact nested
+/// `{"type":"function","function":{"name":...}}` JSON lines inside `<tools>`
+/// with concise `<tool_call>` instructions (omitting the Qwen3.5/3.8 `<IMPORTANT>`
+/// block). Compact delimiters (no spaces after `:`/`,`) match Qwen4's training
+/// encoder and keep tool-name BPE boundaries aligned with `<function=...>`,
+/// eliminating `exec` vs `exec_command` drift under both `off` and `low` effort.
 pub fn buildQwen4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
@@ -486,13 +487,13 @@ pub fn buildQwen4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDef
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     );
     for (tools) |tool| {
-        try buf.appendSlice(allocator, "{\"type\": \"function\", \"function\": {\"name\": ");
+        try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
         try appendJsonString(&buf, allocator, tool.name);
         if (tool.description) |desc| {
-            try buf.appendSlice(allocator, ", \"description\": ");
+            try buf.appendSlice(allocator, ",\"description\":");
             try appendJsonString(&buf, allocator, desc);
         }
-        try buf.appendSlice(allocator, ", \"parameters\": ");
+        try buf.appendSlice(allocator, ",\"parameters\":");
         var owned_p: ?[]u8 = null;
         defer if (owned_p) |s| allocator.free(s);
         try buf.appendSlice(allocator, (try resolveParamsJson(allocator, tool, &owned_p)) orelse "{}");
@@ -1234,7 +1235,7 @@ test "buildToolSystemPrompt" {
     const q4_prompt = try buildQwen4ToolPrompt(allocator, tools);
     defer allocator.free(q4_prompt);
     try std.testing.expect(std.mem.startsWith(u8, q4_prompt, "# Tools\n\nYou may call one or more functions"));
-    try std.testing.expect(std.mem.indexOf(u8, q4_prompt, "{\"type\": \"function\", \"function\": {\"name\": \"file_read\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q4_prompt, "{\"type\":\"function\",\"function\":{\"name\":\"file_read\",\"description\":\"Read a file\",\"parameters\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, q4_prompt, "<IMPORTANT>") == null);
     try std.testing.expect(std.mem.endsWith(u8, q4_prompt, "</function>\n</tool_call>"));
 }
