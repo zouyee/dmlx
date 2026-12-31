@@ -700,10 +700,6 @@ pub const Qwen4NativeDFlash2 = struct {
         df2_nv.dflash2_native_sync(self.eng);
     }
 
-    pub fn advanceSkipped(self: *Qwen4NativeDFlash2, n: usize) void {
-        self.advanceSkippedSlot(0, n);
-    }
-
     /// Observe `accepted_path` rows from `tap_bf16` ([tap_rows_total, 5*H] bf16) into slot 0's KV ring.
     pub fn observeTap(
         self: *Qwen4NativeDFlash2,
@@ -738,13 +734,17 @@ pub const Qwen4NativeDFlash2 = struct {
     pub fn observePrefillWindow(
         self: *Qwen4NativeDFlash2,
         slot: usize,
-        tap_bf16: *const anyopaque,
+        tap_bf16: ?*const anyopaque,
         chunk_start: usize,
         chunk_len: usize,
         total_len: usize,
         is_last_chunk: bool,
     ) !void {
         if (chunk_len == 0) return;
+        const tap = tap_bf16 orelse {
+            self.advanceSkippedSlot(slot, chunk_len);
+            return;
+        };
         const win_start: usize = total_len -| ring_capacity;
         if (chunk_start + chunk_len <= win_start) {
             self.advanceSkippedSlot(slot, chunk_len);
@@ -754,7 +754,7 @@ pub const Qwen4NativeDFlash2 = struct {
         if (skip > 0) self.advanceSkippedSlot(slot, skip);
         const obs_cnt = chunk_len - skip;
         if (obs_cnt > 0) {
-            try self.observePrefillSlot(slot, tap_bf16, @intCast(chunk_len), skip, obs_cnt);
+            try self.observePrefillSlot(slot, tap, @intCast(chunk_len), skip, obs_cnt);
             if (!is_last_chunk) self.sync();
         }
     }

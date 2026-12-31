@@ -14,6 +14,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const omni_nv = @import("../../metal_infer/qwen3_omni_verify.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const config_mod = @import("config.zig");
 const c2w_runner = @import("code2wav_native_runner.zig");
@@ -197,43 +198,62 @@ pub const TalkerNativeRunner = struct {
 
         var talker_layers: [TALKER_LAYERS]NativeTalkerLayer = @splat(.{});
         errdefer for (&talker_layers) |*l| l.deinit(rt);
-
-        var buf: [320]u8 = undefined;
-        var pbuf: [160]u8 = undefined;
-        for (0..TALKER_LAYERS) |li| {
-            const base = try std.fmt.bufPrint(&pbuf, "talker.model.layers.{d}", .{li});
-            const l = &talker_layers[li];
-            l.input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base}));
-            l.post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base}));
-            l.q_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base}));
-            l.k_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base}));
-            l.qkv_proj = try loadConcatQ4(rt, idx, pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 1024, 2560);
-            l.o_proj = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj", .{base}), 2048, 1024);
-            l.router = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate", .{base}), 1024, 128);
-            l.sw_gate_up = try loadSwitchGateUp(allocator, rt, idx, pool, base, 128, 384, 1024);
-            l.sw_down = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.switch_mlp.down_proj", .{base}), 384, 1024);
-            l.sh_gate_up = try loadConcatQ4(rt, idx, pool, base, &.{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" }, 1024, 1536);
-            l.sh_down = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert.down_proj", .{base}), 768, 1024);
-            l.sh_expert_gate = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert_gate", .{base}), 1024, 1);
-        }
-
         var cp_layers: [CODEPRED_LAYERS]NativeCodePredLayer = @splat(.{});
         errdefer for (&cp_layers) |*l| l.deinit(rt);
-        for (0..CODEPRED_LAYERS) |li| {
-            const base = try std.fmt.bufPrint(&pbuf, "talker.code_predictor.model.layers.{d}", .{li});
-            const cl = &cp_layers[li];
-            cl.input_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base}));
-            cl.post_ln = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base}));
-            cl.q_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base}));
-            cl.k_norm = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base}));
-            cl.q_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_proj.weight", .{base}));
-            cl.k_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_proj.weight", .{base}));
-            cl.v_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.v_proj.weight", .{base}));
-            cl.o_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj.weight", .{base}));
-            cl.gate_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate_proj.weight", .{base}));
-            cl.up_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.up_proj.weight", .{base}));
-            cl.down_proj = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&buf, "{s}.mlp.down_proj.weight", .{base}));
+
+        {
+            const LoadCtx = struct {
+                alloc: std.mem.Allocator,
+                rt: *MetalRuntime,
+                idx: *const st_mod.TensorIndex,
+                pool: *FdPool,
+                talker_layers: *[TALKER_LAYERS]NativeTalkerLayer,
+                cp_layers: *[CODEPRED_LAYERS]NativeCodePredLayer,
+
+                fn run(ctx: *const @This(), task: usize) !void {
+                    var buf: [320]u8 = undefined;
+                    var pbuf: [160]u8 = undefined;
+                    if (task < TALKER_LAYERS) {
+                        const base = try std.fmt.bufPrint(&pbuf, "talker.model.layers.{d}", .{task});
+                        var l = NativeTalkerLayer{};
+                        errdefer l.deinit(ctx.rt);
+                        l.input_ln = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base}));
+                        l.post_ln = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base}));
+                        l.q_norm = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base}));
+                        l.k_norm = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base}));
+                        l.qkv_proj = try loadConcatQ4(ctx.rt, ctx.idx, ctx.pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 1024, 2560);
+                        l.o_proj = try loadQ4(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj", .{base}), 2048, 1024);
+                        l.router = try loadQ4(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate", .{base}), 1024, 128);
+                        l.sw_gate_up = try loadSwitchGateUp(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, base, 128, 384, 1024);
+                        l.sw_down = try loadQ4(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.mlp.switch_mlp.down_proj", .{base}), 384, 1024);
+                        l.sh_gate_up = try loadConcatQ4(ctx.rt, ctx.idx, ctx.pool, base, &.{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" }, 1024, 1536);
+                        l.sh_down = try loadQ4(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert.down_proj", .{base}), 768, 1024);
+                        l.sh_expert_gate = try loadQ4(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.mlp.shared_expert_gate", .{base}), 1024, 1);
+                        ctx.talker_layers[task] = l;
+                        return;
+                    }
+                    const li = task - TALKER_LAYERS;
+                    const base = try std.fmt.bufPrint(&pbuf, "talker.code_predictor.model.layers.{d}", .{li});
+                    var cl = NativeCodePredLayer{};
+                    errdefer cl.deinit(ctx.rt);
+                    cl.input_ln = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.input_layernorm.weight", .{base}));
+                    cl.post_ln = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.post_attention_layernorm.weight", .{base}));
+                    cl.q_norm = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_norm.weight", .{base}));
+                    cl.k_norm = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_norm.weight", .{base}));
+                    cl.q_proj = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.q_proj.weight", .{base}));
+                    cl.k_proj = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.k_proj.weight", .{base}));
+                    cl.v_proj = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.v_proj.weight", .{base}));
+                    cl.o_proj = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.self_attn.o_proj.weight", .{base}));
+                    cl.gate_proj = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.mlp.gate_proj.weight", .{base}));
+                    cl.up_proj = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.mlp.up_proj.weight", .{base}));
+                    cl.down_proj = try loadRaw(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&buf, "{s}.mlp.down_proj.weight", .{base}));
+                    ctx.cp_layers[li] = cl;
+                }
+            };
+            const lctx = LoadCtx{ .alloc = allocator, .rt = rt, .idx = idx, .pool = pool, .talker_layers = &talker_layers, .cp_layers = &cp_layers };
+            try parallel_load.parallelFor(TALKER_LAYERS + CODEPRED_LAYERS, 6, &lctx, LoadCtx.run);
         }
+        var buf: [320]u8 = undefined;
         var cp_final_norm = try loadRaw(rt, idx, pool, "talker.code_predictor.model.norm.weight");
         errdefer rt.freeBuf(&cp_final_norm);
 

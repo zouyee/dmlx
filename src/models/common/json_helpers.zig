@@ -99,6 +99,32 @@ pub fn nestedBoolDefault(sub: ?std.json.ObjectMap, top: std.json.ObjectMap, key:
     return getBool(top, key, default);
 }
 
+pub fn parseFields(dst: anytype, obj: std.json.ObjectMap, comptime fields: []const []const u8) void {
+    inline for (fields) |name| {
+        const ptr = &@field(dst.*, name);
+        const FT = @TypeOf(ptr.*);
+        switch (@typeInfo(FT)) {
+            .int => ptr.* = getInt(FT, obj, name, ptr.*),
+            .float => ptr.* = getFloat(FT, obj, name, ptr.*),
+            .bool => ptr.* = getBool(obj, name, ptr.*),
+            else => @compileError("parseFields: unsupported field type for " ++ name),
+        }
+    }
+}
+
+pub fn parseNestedFields(dst: anytype, sub: ?std.json.ObjectMap, top: std.json.ObjectMap, comptime fields: []const []const u8) void {
+    inline for (fields) |name| {
+        const ptr = &@field(dst.*, name);
+        const FT = @TypeOf(ptr.*);
+        switch (@typeInfo(FT)) {
+            .int => ptr.* = nestedIntDefault(FT, sub, top, name, ptr.*),
+            .float => ptr.* = nestedFloatDefault(FT, sub, top, name, ptr.*),
+            .bool => ptr.* = nestedBoolDefault(sub, top, name, ptr.*),
+            else => @compileError("parseNestedFields: unsupported field type for " ++ name),
+        }
+    }
+}
+
 pub const QwenVisionConfig = struct {
     depth: u32 = 27,
     hidden: u32 = 1152,

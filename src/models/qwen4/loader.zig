@@ -135,23 +135,20 @@ pub fn parseQwen4Config(allocator: std.mem.Allocator, json_text: []const u8) !Qw
     var cfg = Qwen4Config{ .allocator = allocator };
     errdefer cfg.deinit();
 
-    cfg.hidden_size = jh.nestedIntDefault(u32, text, obj, "hidden_size", cfg.hidden_size);
-    cfg.num_hidden_layers = jh.nestedIntDefault(u32, text, obj, "num_hidden_layers", cfg.num_hidden_layers);
-    cfg.vocab_size = jh.nestedIntDefault(u32, text, obj, "vocab_size", cfg.vocab_size);
-    cfg.max_position_embeddings = jh.nestedIntDefault(u32, text, obj, "max_position_embeddings", cfg.max_position_embeddings);
-    cfg.tie_word_embeddings = jh.nestedBoolDefault(text, obj, "tie_word_embeddings", cfg.tie_word_embeddings);
-    cfg.rms_norm_eps = jh.nestedFloatDefault(f32, text, obj, "rms_norm_eps", cfg.rms_norm_eps);
-
-    cfg.num_attention_heads = jh.nestedIntDefault(u32, text, obj, "num_attention_heads", cfg.num_attention_heads);
-    cfg.num_key_value_heads = jh.nestedIntDefault(u32, text, obj, "num_key_value_heads", cfg.num_key_value_heads);
-    cfg.head_dim = jh.nestedIntDefault(u32, text, obj, "head_dim", cfg.head_dim);
-    cfg.partial_rotary_factor = jh.nestedFloatDefault(f32, text, obj, "partial_rotary_factor", cfg.partial_rotary_factor);
-
-    cfg.linear_num_key_heads = jh.nestedIntDefault(u32, text, obj, "linear_num_key_heads", cfg.linear_num_key_heads);
-    cfg.linear_num_value_heads = jh.nestedIntDefault(u32, text, obj, "linear_num_value_heads", cfg.linear_num_value_heads);
-    cfg.linear_key_head_dim = jh.nestedIntDefault(u32, text, obj, "linear_key_head_dim", cfg.linear_key_head_dim);
-    cfg.linear_value_head_dim = jh.nestedIntDefault(u32, text, obj, "linear_value_head_dim", cfg.linear_value_head_dim);
-    cfg.linear_conv_kernel_dim = jh.nestedIntDefault(u32, text, obj, "linear_conv_kernel_dim", cfg.linear_conv_kernel_dim);
+    jh.parseNestedFields(&cfg, text, obj, &.{
+        "hidden_size",                     "num_hidden_layers",     "vocab_size",
+        "max_position_embeddings",         "tie_word_embeddings",   "rms_norm_eps",
+        "num_attention_heads",             "num_key_value_heads",   "head_dim",
+        "partial_rotary_factor",           "linear_num_key_heads",  "linear_num_value_heads",
+        "linear_key_head_dim",             "linear_value_head_dim", "linear_conv_kernel_dim",
+        "num_experts",                     "num_experts_per_tok",   "moe_intermediate_size",
+        "shared_expert_intermediate_size", "hc_count",              "hc_lowrank",
+        "indexer_n_heads",                 "indexer_kv_heads",      "indexer_head_dim",
+        "indexer_compress_ratio",          "indexer_budget",        "ple_embed_dim",
+        "ple_conv_kernel_size",            "ngram_size",            "heads_per_ngram",
+        "ngram_vocab_size_base",
+    });
+    cfg.ple_seed = jh.nestedIntDefault(u64, text, obj, "seed", cfg.ple_seed);
 
     if (text) |t| {
         if (jh.getOptStr(t, "output_gate_type")) |gt| {
@@ -164,27 +161,6 @@ pub fn parseQwen4Config(allocator: std.mem.Allocator, json_text: []const u8) !Qw
             }
         }
     }
-
-    cfg.num_experts = jh.nestedIntDefault(u32, text, obj, "num_experts", cfg.num_experts);
-    cfg.num_experts_per_tok = jh.nestedIntDefault(u32, text, obj, "num_experts_per_tok", cfg.num_experts_per_tok);
-    cfg.moe_intermediate_size = jh.nestedIntDefault(u32, text, obj, "moe_intermediate_size", cfg.moe_intermediate_size);
-    cfg.shared_expert_intermediate_size = jh.nestedIntDefault(u32, text, obj, "shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
-
-    cfg.hc_count = jh.nestedIntDefault(u32, text, obj, "hc_count", cfg.hc_count);
-    cfg.hc_lowrank = jh.nestedIntDefault(u32, text, obj, "hc_lowrank", cfg.hc_lowrank);
-
-    cfg.indexer_n_heads = jh.nestedIntDefault(u32, text, obj, "indexer_n_heads", cfg.indexer_n_heads);
-    cfg.indexer_kv_heads = jh.nestedIntDefault(u32, text, obj, "indexer_kv_heads", cfg.indexer_kv_heads);
-    cfg.indexer_head_dim = jh.nestedIntDefault(u32, text, obj, "indexer_head_dim", cfg.indexer_head_dim);
-    cfg.indexer_compress_ratio = jh.nestedIntDefault(u32, text, obj, "indexer_compress_ratio", cfg.indexer_compress_ratio);
-    cfg.indexer_budget = jh.nestedIntDefault(u32, text, obj, "indexer_budget", cfg.indexer_budget);
-
-    cfg.ple_embed_dim = jh.nestedIntDefault(u32, text, obj, "ple_embed_dim", cfg.ple_embed_dim);
-    cfg.ple_conv_kernel_size = jh.nestedIntDefault(u32, text, obj, "ple_conv_kernel_size", cfg.ple_conv_kernel_size);
-    cfg.ngram_size = jh.nestedIntDefault(u32, text, obj, "ngram_size", cfg.ngram_size);
-    cfg.heads_per_ngram = jh.nestedIntDefault(u32, text, obj, "heads_per_ngram", cfg.heads_per_ngram);
-    cfg.ngram_vocab_size_base = jh.nestedIntDefault(u64, text, obj, "ngram_vocab_size_base", cfg.ngram_vocab_size_base);
-    cfg.ple_seed = jh.nestedIntDefault(u64, text, obj, "seed", cfg.ple_seed);
 
     // PLE EOS token id comes strictly from `text_config.eos_token_id` (248044).
     if (text) |t| cfg.ple_eos_token_id = jh.getInt(u32, t, "eos_token_id", cfg.ple_eos_token_id);

@@ -16,6 +16,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../../metal_infer/multimodal_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 const vw = @import("../common/vision_weights.zig");
 const config_mod = @import("config.zig");
 
@@ -301,26 +302,40 @@ pub const Gemma4VisionNative = struct {
             allocator.free(layers);
         }
 
-        var lbuf: [128]u8 = undefined;
-        var sbuf: [256]u8 = undefined;
-        for (0..cfg.vision.num_hidden_layers) |li| {
-            const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.encoder.layers.{d}", .{li});
-            var blk = Gemma4VisBlock{};
-            errdefer blk.deinit(rt);
-            blk.input_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.input_layernorm.weight", .{ prefix, lp }));
-            blk.post_attn_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_attention_layernorm.weight", .{ prefix, lp }));
-            blk.pre_ffn_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.pre_feedforward_layernorm.weight", .{ prefix, lp }));
-            blk.post_ffn_ln = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_feedforward_layernorm.weight", .{ prefix, lp }));
-            blk.q_norm = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.q_norm.weight", .{ prefix, lp }));
-            blk.k_norm = try NativeNorm.loadWeightOnly(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.k_norm.weight", .{ prefix, lp }));
-            blk.q_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.q_proj", gs);
-            blk.k_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.k_proj", gs);
-            blk.v_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.v_proj", gs);
-            blk.o_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.o_proj", gs);
-            blk.gate_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.gate_proj", gs);
-            blk.up_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.up_proj", gs);
-            blk.down_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.down_proj", gs);
-            layers[li] = blk;
+        {
+            const LoadCtx = struct {
+                alloc: std.mem.Allocator,
+                rt: *MetalRuntime,
+                idx: *const st_mod.TensorIndex,
+                pool: *FdPool,
+                prefix: []const u8,
+                gs: usize,
+                layers: []Gemma4VisBlock,
+
+                fn run(ctx: *const @This(), li: usize) !void {
+                    var lbuf: [128]u8 = undefined;
+                    var sbuf: [256]u8 = undefined;
+                    const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.encoder.layers.{d}", .{li});
+                    var blk = Gemma4VisBlock{};
+                    errdefer blk.deinit(ctx.rt);
+                    blk.input_ln = try NativeNorm.loadWeightOnly(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.input_layernorm.weight", .{ ctx.prefix, lp }));
+                    blk.post_attn_ln = try NativeNorm.loadWeightOnly(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_attention_layernorm.weight", .{ ctx.prefix, lp }));
+                    blk.pre_ffn_ln = try NativeNorm.loadWeightOnly(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.pre_feedforward_layernorm.weight", .{ ctx.prefix, lp }));
+                    blk.post_ffn_ln = try NativeNorm.loadWeightOnly(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_feedforward_layernorm.weight", .{ ctx.prefix, lp }));
+                    blk.q_norm = try NativeNorm.loadWeightOnly(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.q_norm.weight", .{ ctx.prefix, lp }));
+                    blk.k_norm = try NativeNorm.loadWeightOnly(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.k_norm.weight", .{ ctx.prefix, lp }));
+                    blk.q_proj = try loadClipOrPlainLinear(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, ctx.prefix, lp, "self_attn.q_proj", ctx.gs);
+                    blk.k_proj = try loadClipOrPlainLinear(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, ctx.prefix, lp, "self_attn.k_proj", ctx.gs);
+                    blk.v_proj = try loadClipOrPlainLinear(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, ctx.prefix, lp, "self_attn.v_proj", ctx.gs);
+                    blk.o_proj = try loadClipOrPlainLinear(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, ctx.prefix, lp, "self_attn.o_proj", ctx.gs);
+                    blk.gate_proj = try loadClipOrPlainLinear(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, ctx.prefix, lp, "mlp.gate_proj", ctx.gs);
+                    blk.up_proj = try loadClipOrPlainLinear(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, ctx.prefix, lp, "mlp.up_proj", ctx.gs);
+                    blk.down_proj = try loadClipOrPlainLinear(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, ctx.prefix, lp, "mlp.down_proj", ctx.gs);
+                    ctx.layers[li] = blk;
+                }
+            };
+            const lctx = LoadCtx{ .alloc = allocator, .rt = rt, .idx = idx, .pool = pool, .prefix = prefix, .gs = gs, .layers = layers };
+            try parallel_load.parallelFor(cfg.vision.num_hidden_layers, 6, &lctx, LoadCtx.run);
         }
 
         var std_bias_f32: ?[]f32 = null;

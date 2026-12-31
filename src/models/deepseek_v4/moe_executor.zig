@@ -196,15 +196,7 @@ pub const Dsv4MoeExecutor = struct {
             .allocator = allocator,
             .dev = dev,
             .queue = queue,
-            .lib = if (shared_lib) |l| metal_shim.retain(l) else metal_shim.compileLibrary(
-                dev,
-                mla_mod.moe_kernel_msl.ptr,
-                false,
-                true,
-                3,
-                1,
-                "dsv4_moe_kernel",
-            ),
+            .lib = if (shared_lib) |l| metal_shim.retain(l) else mla_mod.compileMoeLibrary(dev),
             .cfg = cfg,
             .layout = layout,
         };

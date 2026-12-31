@@ -1458,15 +1458,7 @@ pub const Inkling2NativeRunner = struct {
         var pout: ink2_nv.Ink2PrefillOutputs = std.mem.zeroes(ink2_nv.Ink2PrefillOutputs);
         if (ink2_nv.inkling2_native_prefill_chunk(self.eng, &pinp, &pout) != 0) return error.Inkling2NativePrefillFailed;
         if (self.df2) |df2| {
-            if (want_taps) {
-                if (pout.tap_bf16) |tap_ptr| {
-                    try df2.observePrefillWindow(slot, tap_ptr, chunk_off, chunk.len, total_len, is_last);
-                }
-            } else if (slot == 0) {
-                df2.advanceSkipped(chunk.len);
-            } else {
-                df2.advanceSkippedSlot(slot, chunk.len);
-            }
+            try df2.observePrefillWindow(slot, if (want_taps) pout.tap_bf16 else null, chunk_off, chunk.len, total_len, is_last);
         }
         for (visits) |*v| {
             v.cache_len += @intCast(chunk.len);

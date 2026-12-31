@@ -1727,7 +1727,20 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
         }
 
-        fn stepBatchSpeculativeImpl(
+        pub fn stepSlot0ForBatch(
+            self: *Self,
+            anchor: u32,
+            sample_params: ?generation.NativeSampleParams,
+            out_tokens: []u32,
+        ) !usize {
+            _ = Ops.selectSlot(self.eng, 0);
+            return if (sample_params) |p|
+                self.stepSpeculativeSampled(anchor, p, out_tokens)
+            else
+                self.stepSpeculative(anchor, out_tokens);
+        }
+
+        pub fn stepBatchSpeculativeImpl(
             self: *Self,
             active_slots: []const usize,
             anchors: []const u32,
@@ -1746,11 +1759,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 else
                     null;
                 if (slot == 0) {
-                    _ = Ops.selectSlot(self.eng, 0);
-                    out_counts[0] = if (p0_opt) |p|
-                        try self.stepSpeculativeSampled(anchors[0], p, &out_tokens[0])
-                    else
-                        try self.stepSpeculative(anchors[0], &out_tokens[0]);
+                    out_counts[0] = try self.stepSlot0ForBatch(anchors[0], p0_opt, &out_tokens[0]);
                     return;
                 }
                 if (slot != 1) return error.InvalidSlot;
@@ -1764,26 +1773,15 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
             // Single-slot PagedKvStore owns slot 0 global layers; fall back to serial
             // per-slot verify whenever slot 0 is in paged mode or would cross the threshold.
-            if (Ops.pagedKvActive(self.eng) or (Ops.has_paged_kv and self.full_attn_kv_bits == 8 and
-                @as(u32, @intCast(@max(self.pos + 16, 0))) > @import("../../metal_infer/paged_kv_pool.zig").pagedThresholdTokens()))
-            {
-                for (0..B) |bi| {
-                    const s = active_slots[bi];
-                    const p_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
-                        (if (ps[bi].temperature > 0.0) ps[bi] else null)
-                    else
-                        null;
-                    if (s == 0) {
-                        _ = Ops.selectSlot(self.eng, 0);
-                        out_counts[bi] = if (p_opt) |p|
-                            try self.stepSpeculativeSampled(anchors[bi], p, &out_tokens[bi])
-                        else
-                            try self.stepSpeculative(anchors[bi], &out_tokens[bi]);
-                    } else {
-                        out_counts[bi] = try self.stepSpeculativeCore(s, anchors[bi], p_opt, &out_tokens[bi]);
-                    }
-                }
-                return;
+            const slot0_will_engage_paged = native_spec.slot0WillEngagePagedKv(
+                Ops.has_paged_kv and self.full_attn_kv_bits == 8,
+                true,
+                self.pos,
+                16,
+                @import("../../metal_infer/paged_kv_pool.zig").pagedThresholdTokens(),
+            );
+            if (Ops.pagedKvActive(self.eng) or slot0_will_engage_paged) {
+                if (try native_spec.stepBatchSplitSlot0(2, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
             }
 
             const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|

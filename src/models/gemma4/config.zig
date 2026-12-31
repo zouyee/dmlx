@@ -129,9 +129,7 @@ pub const Gemma4Config = struct {
         var cfg = Gemma4Config{};
         errdefer cfg.deinit(allocator);
 
-        cfg.boi_token_id = jh.getInt(u32, root, "boi_token_id", cfg.boi_token_id);
-        cfg.image_token_id = jh.getInt(u32, root, "image_token_id", cfg.image_token_id);
-        cfg.eoi_token_id = jh.getInt(u32, root, "eoi_token_id", cfg.eoi_token_id);
+        jh.parseFields(&cfg, root, &.{ "boi_token_id", "image_token_id", "eoi_token_id" });
         cfg.text.tie_word_embeddings = jh.getBool(root, "tie_word_embeddings", cfg.text.tie_word_embeddings);
 
         if (jh.parseQuantConfig(root, &cfg.quant_bits, &cfg.quant_group_size)) {
@@ -145,22 +143,14 @@ pub const Gemma4Config = struct {
 
         const tc = jh.getObject(root, "text_config") orelse root;
 
-        cfg.text.vocab_size = jh.getInt(usize, tc, "vocab_size", cfg.text.vocab_size);
-        cfg.text.hidden_size = jh.getInt(usize, tc, "hidden_size", cfg.text.hidden_size);
-        cfg.text.intermediate_size = jh.getInt(usize, tc, "intermediate_size", cfg.text.intermediate_size);
-        cfg.text.num_hidden_layers = jh.getInt(usize, tc, "num_hidden_layers", cfg.text.num_hidden_layers);
-        cfg.text.num_attention_heads = jh.getInt(usize, tc, "num_attention_heads", cfg.text.num_attention_heads);
-        cfg.text.num_key_value_heads = jh.getInt(usize, tc, "num_key_value_heads", cfg.text.num_key_value_heads);
-        cfg.text.head_dim = jh.getInt(usize, tc, "head_dim", cfg.text.head_dim);
-        cfg.text.global_head_dim = jh.getInt(usize, tc, "global_head_dim", cfg.text.global_head_dim);
-        cfg.text.num_global_key_value_heads = jh.getInt(usize, tc, "num_global_key_value_heads", cfg.text.num_global_key_value_heads);
-        cfg.text.attention_k_eq_v = jh.getBool(tc, "attention_k_eq_v", cfg.text.attention_k_eq_v);
-        cfg.text.max_position_embeddings = jh.getInt(usize, tc, "max_position_embeddings", cfg.text.max_position_embeddings);
-        cfg.text.sliding_window = jh.getInt(usize, tc, "sliding_window", cfg.text.sliding_window);
-        cfg.text.rms_norm_eps = jh.getFloat(f32, tc, "rms_norm_eps", cfg.text.rms_norm_eps);
-        cfg.text.final_logit_softcapping = jh.getFloat(f32, tc, "final_logit_softcapping", cfg.text.final_logit_softcapping);
-        cfg.text.tie_word_embeddings = jh.getBool(tc, "tie_word_embeddings", cfg.text.tie_word_embeddings);
-        cfg.text.bos_token_id = jh.getInt(u32, tc, "bos_token_id", cfg.text.bos_token_id);
+        jh.parseFields(&cfg.text, tc, &.{
+            "vocab_size",        "hidden_size",             "intermediate_size",
+            "num_hidden_layers", "num_attention_heads",     "num_key_value_heads",
+            "head_dim",          "global_head_dim",         "num_global_key_value_heads",
+            "attention_k_eq_v",  "max_position_embeddings", "sliding_window",
+            "rms_norm_eps",      "final_logit_softcapping", "tie_word_embeddings",
+            "bos_token_id",
+        });
         cfg.text.enable_moe_block = jh.getBool(tc, "enable_moe_block", jh.getBool(root, "enable_moe_block", false));
         cfg.text.num_experts = jh.getInt(usize, tc, "num_experts", jh.getInt(usize, tc, "num_routed_experts", 0));
         if (cfg.text.enable_moe_block or cfg.text.num_experts > 0) {
@@ -214,18 +204,12 @@ pub const Gemma4Config = struct {
 
         if (jh.getObject(root, "vision_config")) |vc| {
             cfg.has_vision = true;
-            cfg.vision.hidden_size = jh.getInt(usize, vc, "hidden_size", cfg.vision.hidden_size);
-            cfg.vision.intermediate_size = jh.getInt(usize, vc, "intermediate_size", cfg.vision.intermediate_size);
-            cfg.vision.num_hidden_layers = jh.getInt(usize, vc, "num_hidden_layers", cfg.vision.num_hidden_layers);
-            cfg.vision.num_attention_heads = jh.getInt(usize, vc, "num_attention_heads", cfg.vision.num_attention_heads);
-            cfg.vision.num_key_value_heads = jh.getInt(usize, vc, "num_key_value_heads", cfg.vision.num_key_value_heads);
-            cfg.vision.head_dim = jh.getInt(usize, vc, "head_dim", cfg.vision.head_dim);
-            cfg.vision.patch_size = jh.getInt(usize, vc, "patch_size", cfg.vision.patch_size);
-            cfg.vision.pooling_kernel_size = jh.getInt(usize, vc, "pooling_kernel_size", cfg.vision.pooling_kernel_size);
-            cfg.vision.default_output_length = jh.getInt(usize, vc, "default_output_length", cfg.vision.default_output_length);
-            cfg.vision.position_embedding_size = jh.getInt(usize, vc, "position_embedding_size", cfg.vision.position_embedding_size);
-            cfg.vision.rms_norm_eps = jh.getFloat(f32, vc, "rms_norm_eps", cfg.vision.rms_norm_eps);
-            cfg.vision.standardize = jh.getBool(vc, "standardize", cfg.vision.standardize);
+            jh.parseFields(&cfg.vision, vc, &.{
+                "hidden_size",             "intermediate_size",   "num_hidden_layers",
+                "num_attention_heads",     "num_key_value_heads", "head_dim",
+                "patch_size",              "pooling_kernel_size", "default_output_length",
+                "position_embedding_size", "rms_norm_eps",        "standardize",
+            });
             if (jh.getObject(vc, "rope_parameters")) |rp| {
                 cfg.vision.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.vision.rope_theta);
             }

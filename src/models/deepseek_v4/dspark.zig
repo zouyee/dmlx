@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const mhc = @import("../../metal_infer/mhc.zig");
+const st_mod = @import("../../native_loader/safetensors.zig");
 const mla_mod = @import("mla_attention.zig");
 const moe_mod = @import("moe_executor.zig");
 const streaming_mod = @import("../common/streaming_moe.zig");
@@ -75,22 +76,6 @@ pub const DSparkKVCache = struct {
     main_pos: usize = 0,
 };
 
-inline fn decodeE8m0(sb: u8) f32 {
-    return @bitCast(@as(u32, sb) << 23);
-}
-
-inline fn decodeFp8E4m3(byte: u8) f32 {
-    const sign = (byte >> 7) & 1;
-    const exp: u32 = (byte >> 3) & 0xF;
-    const man: u32 = byte & 0x7;
-    var val: f32 = if (exp == 0)
-        (if (man == 0) 0.0 else @as(f32, @floatFromInt(man)) / 8.0 * (1.0 / 64.0))
-    else
-        (1.0 + @as(f32, @floatFromInt(man)) / 8.0) * std.math.exp2(@as(f32, @floatFromInt(exp)) - 7.0);
-    if (sign != 0) val = -val;
-    return val;
-}
-
 fn rmsNormCpu(x: []const f32, weight: ?[]const f32, out: []f32) void {
     mla_mod.cpuRmsNorm(x, weight, out, 1e-6);
 }
@@ -155,7 +140,7 @@ fn loadFp8Dequant(
         const sr = r / bs;
         for (0..id) |col| {
             const sc = col / bs;
-            out[r * id + col] = decodeFp8E4m3(wbytes[r * id + col]) * decodeE8m0(sbytes[sr * scale_cols + sc]);
+            out[r * id + col] = st_mod.fp8E4m3ToF32(wbytes[r * id + col]) * st_mod.e8m0ToF32(sbytes[sr * scale_cols + sc]);
         }
     }
     return out;

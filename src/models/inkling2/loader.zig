@@ -102,19 +102,12 @@ fn parseVision(obj: ?std.json.Value) VisionConfig {
     var cfg = VisionConfig{};
     const value = obj orelse return cfg;
     if (value != .object) return cfg;
-    const o = value.object;
-    cfg.text_hidden_size = jh.getInt(u32, o, "text_hidden_size", cfg.text_hidden_size);
-    cfg.temporal_patch_size = jh.getInt(u32, o, "temporal_patch_size", cfg.temporal_patch_size);
-    cfg.native_patch_size = jh.getInt(u32, o, "native_patch_size", cfg.native_patch_size);
-    cfg.adapter_merge_size = jh.getInt(u32, o, "adapter_merge_size", cfg.adapter_merge_size);
-    cfg.projection_hidden_dim = jh.getInt(u32, o, "projection_hidden_dim", cfg.projection_hidden_dim);
-    cfg.projector_bias = jh.getBool(o, "projector_bias", cfg.projector_bias);
-    cfg.hidden_size = jh.getInt(u32, o, "hidden_size", cfg.hidden_size);
-    cfg.num_hidden_layers = jh.getInt(u32, o, "num_hidden_layers", cfg.num_hidden_layers);
-    cfg.num_attention_heads = jh.getInt(u32, o, "num_attention_heads", cfg.num_attention_heads);
-    cfg.mlp_ratio = jh.getFloat(f32, o, "mlp_ratio", cfg.mlp_ratio);
-    cfg.posemb_grid_size = jh.getInt(u32, o, "posemb_grid_size", cfg.posemb_grid_size);
-    cfg.layer_norm_eps = jh.getFloat(f32, o, "layer_norm_eps", cfg.layer_norm_eps);
+    jh.parseFields(&cfg, value.object, &.{
+        "text_hidden_size",   "temporal_patch_size",   "native_patch_size",
+        "adapter_merge_size", "projection_hidden_dim", "projector_bias",
+        "hidden_size",        "num_hidden_layers",     "num_attention_heads",
+        "mlp_ratio",          "posemb_grid_size",      "layer_norm_eps",
+    });
     return cfg;
 }
 
@@ -148,38 +141,19 @@ pub fn parseInkling2Config(allocator: std.mem.Allocator, json_text: []const u8) 
     var cfg = Inkling2Config{ .allocator = allocator };
     errdefer cfg.deinit();
     cfg.image_token_id = jh.getInt(u32, root, "image_token_id", cfg.image_token_id);
-    cfg.hidden_size = jh.getInt(u32, text, "hidden_size", cfg.hidden_size);
-    cfg.num_hidden_layers = jh.getInt(u32, text, "num_hidden_layers", cfg.num_hidden_layers);
-    cfg.vocab_size = jh.getInt(u32, text, "vocab_size", cfg.vocab_size);
-    cfg.unpadded_vocab_size = jh.getInt(u32, text, "unpadded_vocab_size", cfg.unpadded_vocab_size);
-    cfg.num_attention_heads = jh.getInt(u32, text, "num_attention_heads", cfg.num_attention_heads);
-    cfg.num_key_value_heads = jh.getInt(u32, text, "num_key_value_heads", cfg.num_key_value_heads);
-    cfg.head_dim = jh.getInt(u32, text, "head_dim", cfg.head_dim);
-    cfg.swa_num_attention_heads = jh.getInt(u32, text, "swa_num_attention_heads", cfg.swa_num_attention_heads);
-    cfg.swa_num_key_value_heads = jh.getInt(u32, text, "swa_num_key_value_heads", cfg.swa_num_key_value_heads);
-    cfg.swa_head_dim = jh.getInt(u32, text, "swa_head_dim", cfg.swa_head_dim);
-    cfg.d_rel = jh.getInt(u32, text, "d_rel", cfg.d_rel);
-    cfg.rel_extent = jh.getInt(u32, text, "rel_extent", cfg.rel_extent);
-    cfg.model_max_length = jh.getInt(u32, text, "model_max_length", cfg.model_max_length);
-    cfg.rms_norm_eps = jh.getFloat(f32, text, "rms_norm_eps", cfg.rms_norm_eps);
-    cfg.use_value_norm_no_gamma = jh.getBool(text, "use_value_norm_no_gamma", cfg.use_value_norm_no_gamma);
-    cfg.qk_l2_clip_threshold = jh.getFloat(f32, text, "qk_l2_clip_threshold", cfg.qk_l2_clip_threshold);
-    cfg.rel_l2_clip_threshold = jh.getFloat(f32, text, "rel_l2_clip_threshold", cfg.rel_l2_clip_threshold);
-    cfg.sconv_kernel_size = jh.getInt(u32, text, "sconv_kernel_size", cfg.sconv_kernel_size);
-    cfg.final_logit_softcapping = jh.getFloat(f32, text, "final_logit_softcapping", cfg.final_logit_softcapping);
-    cfg.sliding_window_size = jh.getInt(u32, text, "sliding_window_size", cfg.sliding_window_size);
-    cfg.n_layers_per_attn_res_block = jh.getInt(u32, text, "n_layers_per_attn_res_block", cfg.n_layers_per_attn_res_block);
-    cfg.attn_res_normalize_values = jh.getBool(text, "attn_res_normalize_values", cfg.attn_res_normalize_values);
-    cfg.n_routed_experts = jh.getInt(u32, text, "n_routed_experts", cfg.n_routed_experts);
-    cfg.num_experts_per_tok = jh.getInt(u32, text, "num_experts_per_tok", cfg.num_experts_per_tok);
-    cfg.n_shared_experts = jh.getInt(u32, text, "n_shared_experts", cfg.n_shared_experts);
-    cfg.intermediate_size = jh.getInt(u32, text, "intermediate_size", cfg.intermediate_size);
-    cfg.mlp_gate_softcap = jh.getFloat(f32, text, "mlp_gate_softcap", cfg.mlp_gate_softcap);
-    cfg.mlp_up_softcap = jh.getFloat(f32, text, "mlp_up_softcap", cfg.mlp_up_softcap);
-    cfg.route_scale = jh.getFloat(f32, text, "route_scale", cfg.route_scale);
-    cfg.use_gate_bias = jh.getBool(text, "use_gate_bias", cfg.use_gate_bias);
-    cfg.log_scaling_n_floor = jh.getFloat(f32, text, "log_scaling_n_floor", cfg.log_scaling_n_floor);
-    cfg.log_scaling_alpha = jh.getFloat(f32, text, "log_scaling_alpha", cfg.log_scaling_alpha);
+    jh.parseFields(&cfg, text, &.{
+        "hidden_size",               "num_hidden_layers",       "vocab_size",
+        "unpadded_vocab_size",       "num_attention_heads",     "num_key_value_heads",
+        "head_dim",                  "swa_num_attention_heads", "swa_num_key_value_heads",
+        "swa_head_dim",              "d_rel",                   "rel_extent",
+        "model_max_length",          "rms_norm_eps",            "use_value_norm_no_gamma",
+        "qk_l2_clip_threshold",      "rel_l2_clip_threshold",   "sconv_kernel_size",
+        "final_logit_softcapping",   "sliding_window_size",     "n_layers_per_attn_res_block",
+        "attn_res_normalize_values", "n_routed_experts",        "num_experts_per_tok",
+        "n_shared_experts",          "intermediate_size",       "mlp_gate_softcap",
+        "mlp_up_softcap",            "route_scale",             "use_gate_bias",
+        "log_scaling_n_floor",       "log_scaling_alpha",
+    });
 
     if (text.get("local_layer_ids")) |ids| cfg.local_layer_ids = try parseU16Array(allocator, ids);
     for (cfg.local_layer_ids) |id| {

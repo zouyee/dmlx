@@ -13,6 +13,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../../metal_infer/multimodal_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 const vw = @import("../common/vision_weights.zig");
 const config_mod = @import("config.zig");
 
@@ -206,19 +207,30 @@ pub const AudioTowerNative = struct {
             allocator.free(layers);
         }
 
-        var b: [256]u8 = undefined;
-        for (0..cfg.encoder_layers) |li| {
-            var blk = NativeAudioLayer{};
-            errdefer blk.deinit(rt);
-            blk.ln1 = try NativeNorm.loadWithBias(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm", .{li}));
-            blk.q_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.q_proj", .{li}), true);
-            blk.k_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.k_proj", .{li}), true);
-            blk.v_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.v_proj", .{li}), true);
-            blk.out_proj = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.out_proj", .{li}), true);
-            blk.ln2 = try NativeNorm.loadWithBias(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm", .{li}));
-            blk.fc1 = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc1", .{li}), true);
-            blk.fc2 = try NativeLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc2", .{li}), true);
-            layers[li] = blk;
+        {
+            const LoadCtx = struct {
+                rt: *MetalRuntime,
+                idx: *const st_mod.TensorIndex,
+                pool: *FdPool,
+                layers: []NativeAudioLayer,
+
+                fn run(ctx: *const @This(), li: usize) !void {
+                    var b: [256]u8 = undefined;
+                    var blk = NativeAudioLayer{};
+                    errdefer blk.deinit(ctx.rt);
+                    blk.ln1 = try NativeNorm.loadWithBias(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm", .{li}));
+                    blk.q_proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.q_proj", .{li}), true);
+                    blk.k_proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.k_proj", .{li}), true);
+                    blk.v_proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.v_proj", .{li}), true);
+                    blk.out_proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.out_proj", .{li}), true);
+                    blk.ln2 = try NativeNorm.loadWithBias(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm", .{li}));
+                    blk.fc1 = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc1", .{li}), true);
+                    blk.fc2 = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc2", .{li}), true);
+                    ctx.layers[li] = blk;
+                }
+            };
+            const lctx = LoadCtx{ .rt = rt, .idx = idx, .pool = pool, .layers = layers };
+            try parallel_load.parallelFor(cfg.encoder_layers, 6, &lctx, LoadCtx.run);
         }
 
         self.* = .{

@@ -12,6 +12,7 @@
 const std = @import("std");
 const metal_shim = @import("../../metal_infer/metal_shim.zig");
 const vc = @import("../../metal_infer/verify_common.zig");
+const st_mod = @import("../../native_loader/safetensors.zig");
 const weights_mod = @import("../../native_loader/weights.zig");
 const kv_mod = @import("kv_transaction.zig");
 
@@ -189,15 +190,8 @@ pub fn yarnCosSin(pos: usize, rope_dim: usize, cos_out: []f32, sin_out: []f32) v
     }
 }
 
-pub inline fn f32ToBf16Rne(v: f32) u16 {
-    var u: u32 = @bitCast(v);
-    const lsb: u32 = (u >> 16) & 1;
-    u +%= 0x7FFF + lsb;
-    return @truncate(u >> 16);
-}
-
-pub inline fn bf16ToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
+pub fn compileMoeLibrary(dev: *anyopaque) ?*anyopaque {
+    return metal_shim.compileLibrary(dev, moe_kernel_msl.ptr, false, true, 3, 1, "dsv4_moe_kernel");
 }
 
 pub const Dsv4Mla = struct {
@@ -248,15 +242,7 @@ pub const Dsv4Mla = struct {
             .allocator = allocator,
             .dev = dev,
             .queue = queue,
-            .lib = if (shared_lib) |l| metal_shim.retain(l) else metal_shim.compileLibrary(
-                dev,
-                moe_kernel_msl.ptr,
-                false,
-                true,
-                3,
-                1,
-                "dsv4_moe_kernel",
-            ),
+            .lib = if (shared_lib) |l| metal_shim.retain(l) else compileMoeLibrary(dev),
             .cfg = cfg,
         };
         errdefer self.deinit();
@@ -345,9 +331,8 @@ pub const Dsv4Mla = struct {
 
         // 1. Convert input [B, dim] f32 -> bf16 and populate YaRN cos/sin tables.
         const x_bf16_ptr: [*]u16 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_x_bf16).?));
-        for (0..batch_tokens * self.cfg.dim) |i| {
-            x_bf16_ptr[i] = f32ToBf16Rne(x_f32[i]);
-        }
+        const n_x = batch_tokens * self.cfg.dim;
+        st_mod.f32SliceToBf16(x_f32[0..n_x], x_bf16_ptr[0..n_x]);
         const half_rope = self.cfg.qk_rope_dim / 2;
         const cos_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_cos).?));
         const sin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_sin).?));

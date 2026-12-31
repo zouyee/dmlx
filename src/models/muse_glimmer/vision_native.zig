@@ -15,6 +15,7 @@ const mm_mod = @import("../../metal_infer/multimodal_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const vit_ane_mod = @import("../../vision/vit_ane.zig");
 const nw = @import("../common/native_weights.zig");
+const parallel_load = @import("../common/parallel_load.zig");
 const vw = @import("../common/vision_weights.zig");
 const config_mod = @import("config.zig");
 
@@ -109,21 +110,33 @@ pub const MuseGlimmerVisionNative = struct {
             allocator.free(layers);
         }
 
-        var lbuf: [128]u8 = undefined;
-        var sbuf: [192]u8 = undefined;
-        for (0..cfg.vision.num_hidden_layers) |li| {
-            const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.layers.{d}", .{li});
-            var blk = NativeMuseVisBlock{};
-            errdefer blk.deinit(rt);
-            blk.norm1 = try NativeLN.loadWithBias(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm1", .{lp}));
-            blk.norm2 = try NativeLN.loadWithBias(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm2", .{lp}));
-            blk.q_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.q_proj", .{lp}), true);
-            blk.k_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.k_proj", .{lp}), true);
-            blk.v_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.v_proj", .{lp}), true);
-            blk.proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.proj", .{lp}), true);
-            blk.fc1 = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc1", .{lp}), true);
-            blk.fc2 = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc2", .{lp}), true);
-            layers[li] = blk;
+        {
+            const LoadCtx = struct {
+                rt: *MetalRuntime,
+                idx: *const st_mod.TensorIndex,
+                pool: *FdPool,
+                prefix: []const u8,
+                layers: []NativeMuseVisBlock,
+
+                fn run(ctx: *const @This(), li: usize) !void {
+                    var lbuf: [128]u8 = undefined;
+                    var sbuf: [192]u8 = undefined;
+                    const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.layers.{d}", .{li});
+                    var blk = NativeMuseVisBlock{};
+                    errdefer blk.deinit(ctx.rt);
+                    blk.norm1 = try NativeLN.loadWithBias(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm1", .{lp}));
+                    blk.norm2 = try NativeLN.loadWithBias(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm2", .{lp}));
+                    blk.q_proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.q_proj", .{lp}), true);
+                    blk.k_proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.k_proj", .{lp}), true);
+                    blk.v_proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.v_proj", .{lp}), true);
+                    blk.proj = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.proj", .{lp}), true);
+                    blk.fc1 = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc1", .{lp}), true);
+                    blk.fc2 = try NativeLinear.load(ctx.rt, ctx.idx, ctx.pool, ctx.prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc2", .{lp}), true);
+                    ctx.layers[li] = blk;
+                }
+            };
+            const lctx = LoadCtx{ .rt = rt, .idx = idx, .pool = pool, .prefix = prefix, .layers = layers };
+            try parallel_load.parallelFor(cfg.vision.num_hidden_layers, 6, &lctx, LoadCtx.run);
         }
 
         var ln_post = try NativeLN.loadWithBias(rt, idx, pool, prefix, "vision_tower.ln_post");

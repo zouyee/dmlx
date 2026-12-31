@@ -1165,8 +1165,13 @@ pub const Qwen3OmniNativeRunner = struct {
 
         // Slot 0 uses single-copy PagedKvStore once engaged (or when about to cross);
         // step it solo so BF16 batch_kv stays dedicated to non-paged slots.
-        const slot0_will_engage_paged = omni_nv.qwen3_omni_native_paged_kv_enabled(self.eng) and
-            (@as(u32, @intCast(@max(self.pos, 0))) + 1 > paged_kv_mod.pagedThresholdTokens());
+        const slot0_will_engage_paged = native_spec.slot0WillEngagePagedKv(
+            omni_nv.qwen3_omni_native_paged_kv_enabled(self.eng),
+            true,
+            self.pos,
+            1,
+            paged_kv_mod.pagedThresholdTokens(),
+        );
         if (omni_nv.qwen3_omni_native_paged_kv_active(self.eng) or slot0_will_engage_paged) {
             if (try native_spec.stepBatchSplitSlot0(MAX_BATCH_SLOTS, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
         }

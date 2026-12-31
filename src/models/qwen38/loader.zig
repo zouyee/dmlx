@@ -87,22 +87,14 @@ pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Q
     var cfg = Qwen38Config{ .allocator = allocator };
     errdefer cfg.deinit();
 
-    cfg.hidden_size = jh.nestedIntDefault(u32, text, obj, "hidden_size", cfg.hidden_size);
-    cfg.num_hidden_layers = jh.nestedIntDefault(u32, text, obj, "num_hidden_layers", cfg.num_hidden_layers);
-    cfg.vocab_size = jh.nestedIntDefault(u32, text, obj, "vocab_size", cfg.vocab_size);
-    cfg.max_position_embeddings = jh.nestedIntDefault(u32, text, obj, "max_position_embeddings", cfg.max_position_embeddings);
-    cfg.intermediate_size = jh.nestedIntDefault(u32, text, obj, "intermediate_size", cfg.intermediate_size);
-    cfg.num_attention_heads = jh.nestedIntDefault(u32, text, obj, "num_attention_heads", cfg.num_attention_heads);
-    cfg.num_key_value_heads = jh.nestedIntDefault(u32, text, obj, "num_key_value_heads", cfg.num_key_value_heads);
-    cfg.head_dim = jh.nestedIntDefault(u32, text, obj, "head_dim", cfg.head_dim);
-    cfg.partial_rotary_factor = jh.nestedFloatDefault(f32, text, obj, "partial_rotary_factor", cfg.partial_rotary_factor);
-    cfg.rms_norm_eps = jh.nestedFloatDefault(f32, text, obj, "rms_norm_eps", cfg.rms_norm_eps);
+    jh.parseNestedFields(&cfg, text, obj, &.{
+        "hidden_size",             "num_hidden_layers",     "vocab_size",
+        "max_position_embeddings", "intermediate_size",     "num_attention_heads",
+        "num_key_value_heads",     "head_dim",              "partial_rotary_factor",
+        "rms_norm_eps",            "linear_num_key_heads",  "linear_num_value_heads",
+        "linear_key_head_dim",     "linear_value_head_dim", "linear_conv_kernel_dim",
+    });
     if (text) |t| cfg.attn_output_gate = jh.getBool(t, "attn_output_gate", cfg.attn_output_gate);
-    cfg.linear_num_key_heads = jh.nestedIntDefault(u32, text, obj, "linear_num_key_heads", cfg.linear_num_key_heads);
-    cfg.linear_num_value_heads = jh.nestedIntDefault(u32, text, obj, "linear_num_value_heads", cfg.linear_num_value_heads);
-    cfg.linear_key_head_dim = jh.nestedIntDefault(u32, text, obj, "linear_key_head_dim", cfg.linear_key_head_dim);
-    cfg.linear_value_head_dim = jh.nestedIntDefault(u32, text, obj, "linear_value_head_dim", cfg.linear_value_head_dim);
-    cfg.linear_conv_kernel_dim = jh.nestedIntDefault(u32, text, obj, "linear_conv_kernel_dim", cfg.linear_conv_kernel_dim);
 
     // rope_theta + MRoPE layout live under text_config.rope_parameters.
     if (text) |t| {
@@ -117,10 +109,9 @@ pub fn parseQwen38Config(allocator: std.mem.Allocator, json_text: []const u8) !Q
     cfg.vision.parseInto(obj);
 
     // Special token ids for image/video spans.
-    cfg.image_token_id = jh.getInt(u32, obj, "image_token_id", cfg.image_token_id);
-    cfg.video_token_id = jh.getInt(u32, obj, "video_token_id", cfg.video_token_id);
-    cfg.vision_start_token_id = jh.getInt(u32, obj, "vision_start_token_id", cfg.vision_start_token_id);
-    cfg.vision_end_token_id = jh.getInt(u32, obj, "vision_end_token_id", cfg.vision_end_token_id);
+    jh.parseFields(&cfg, obj, &.{
+        "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id",
+    });
 
     // eos_token_id: union of text_config and top-level values (each an integer
     // or array), deduplicated, text_config entries first.

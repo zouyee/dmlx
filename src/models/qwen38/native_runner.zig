@@ -793,15 +793,7 @@ pub const Qwen38NativeRunner = struct {
             return error.Qwen38NativePrefillFailed;
         }
         if (self.df2) |d| {
-            if (want_taps) {
-                if (pout.tap_bf16) |tap_ptr| {
-                    try d.observePrefillWindow(slot, tap_ptr, chunk_off, chunk.len, total_len, is_last);
-                }
-            } else if (slot == 0) {
-                d.advanceSkipped(chunk.len);
-            } else {
-                d.advanceSkippedSlot(slot, chunk.len);
-            }
+            try d.observePrefillWindow(slot, if (want_taps) pout.tap_bf16 else null, chunk_off, chunk.len, total_len, is_last);
         }
         for (attn_states) |*s| s.offset += @intCast(chunk.len);
         return .{
@@ -1097,13 +1089,7 @@ pub const Qwen38NativeRunner = struct {
             }
             if (!used_subchunks) {
                 if (self.df2) |d| {
-                    if (want_taps) {
-                        if (pout.tap_bf16) |tap_ptr| {
-                            try d.observePrefillWindow(0, tap_ptr, pos_off, chunk_len, run_tokens.len, is_last);
-                        }
-                    } else {
-                        d.advanceSkipped(chunk_len);
-                    }
+                    try d.observePrefillWindow(0, if (want_taps) pout.tap_bf16 else null, pos_off, chunk_len, run_tokens.len, is_last);
                 }
                 for (&self.attn_states) |*s| s.offset += @intCast(chunk_len);
                 if (is_last and pout.logits_bf16 != null) {
@@ -1448,7 +1434,16 @@ pub const Qwen38NativeRunner = struct {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
     }
 
-    fn stepBatchSpeculativeImpl(
+    pub fn stepSlot0ForBatch(
+        self: *Qwen38NativeRunner,
+        anchor: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        return self.stepSpeculativeSlot(0, anchor, sample_params, out_tokens);
+    }
+
+    pub fn stepBatchSpeculativeImpl(
         self: *Qwen38NativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
@@ -1467,17 +1462,15 @@ pub const Qwen38NativeRunner = struct {
             out_counts[0] = try self.stepSpeculativeSlot(active_slots[0], anchors[0], p0, &out_tokens[0]);
             return;
         }
-        const slot0_will_engage_paged = q38_nv.qwen38_native_paged_kv_enabled(self.eng) and
-            (@as(u32, @intCast(@max(self.attn_states[0].offset, 0))) + 8 > paged_kv_mod.pagedThresholdTokens());
+        const slot0_will_engage_paged = native_spec.slot0WillEngagePagedKv(
+            q38_nv.qwen38_native_paged_kv_enabled(self.eng),
+            true,
+            self.attn_states[0].offset,
+            8,
+            paged_kv_mod.pagedThresholdTokens(),
+        );
         if (q38_nv.qwen38_native_paged_kv_active(self.eng) or slot0_will_engage_paged) {
-            for (0..B) |i| {
-                const pi: ?generation.NativeSampleParams = if (sample_params) |ps|
-                    (if (ps[i].temperature > 0.0) ps[i] else null)
-                else
-                    null;
-                out_counts[i] = try self.stepSpeculativeSlot(active_slots[i], anchors[i], pi, &out_tokens[i]);
-            }
-            return;
+            if (try native_spec.stepBatchSplitSlot0(2, self, active_slots, anchors, sample_params, out_tokens, out_counts)) return;
         }
 
         // B == 2: weight-shared dynamic-budget pair verify (L_a + L_b <= 8 -> single sg8 pass)

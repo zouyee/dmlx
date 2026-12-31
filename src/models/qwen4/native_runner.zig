@@ -711,15 +711,7 @@ pub const Qwen4NativeRunner = struct {
         st.ple.history = ple_cb_ctx.next_hist;
 
         if (self.df2) |df2| {
-            if (want_taps) {
-                if (pout.tap_bf16) |tap_ptr| {
-                    try df2.observePrefillWindow(slot, tap_ptr, chunk_off, chunk.len, total_len, is_last);
-                }
-            } else if (slot == 0) {
-                df2.advanceSkipped(chunk.len);
-            } else {
-                df2.advanceSkippedSlot(slot, chunk.len);
-            }
+            try df2.observePrefillWindow(slot, if (want_taps) pout.tap_bf16 else null, chunk_off, chunk.len, total_len, is_last);
         }
 
         for (0..n_full) |fi| st.full[fi].offset += @intCast(chunk.len);
@@ -1743,7 +1735,7 @@ pub const Qwen4NativeRunner = struct {
         }
         // When slot 0 is running on (or about to cross into) single-copy PagedKvStore,
         // step it on its dedicated paged path and batch the remaining non-paged slots cleanly.
-        const slot0_will_engage_paged = slot0WillEngagePagedKv(
+        const slot0_will_engage_paged = native_spec.slot0WillEngagePagedKv(
             qwen4_nv.qwen4_native_paged_kv_enabled(self.eng),
             self.states.full.len > 0,
             if (self.states.full.len > 0) self.states.full[0].offset else 0,
@@ -2099,22 +2091,3 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 };
-
-fn slot0WillEngagePagedKv(
-    paged_enabled: bool,
-    has_full: bool,
-    slot0_offset: i32,
-    add_tokens: u32,
-    threshold: u32,
-) bool {
-    if (!paged_enabled or !has_full) return false;
-    return @as(u32, @intCast(@max(slot0_offset, 0))) + add_tokens > threshold;
-}
-
-test "Qwen4 slot0WillEngagePagedKv detects B>1 threshold crossing" {
-    try std.testing.expect(!slot0WillEngagePagedKv(true, true, 4088, 8, 4096));
-    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4089, 8, 4096));
-    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4095, 8, 4096));
-    try std.testing.expect(!slot0WillEngagePagedKv(false, true, 4095, 8, 4096));
-    try std.testing.expect(!slot0WillEngagePagedKv(true, false, 4095, 8, 4096));
-}

@@ -651,6 +651,17 @@ pub fn fillRowSampleParams(
     }
 }
 
+pub fn slot0WillEngagePagedKv(
+    paged_enabled: bool,
+    has_full: bool,
+    slot0_offset: i32,
+    add_tokens: u32,
+    threshold: u32,
+) bool {
+    if (!paged_enabled or !has_full) return false;
+    return @as(u32, @intCast(@max(slot0_offset, 0))) + add_tokens > threshold;
+}
+
 /// Split slot 0 out of a multi-slot batch when slot 0 owns single-copy `PagedKvStore`,
 /// stepping slot 0 via `runner.stepSlot0ForBatch` and dispatching the remaining slots
 /// back into `runner.stepBatchSpeculativeImpl`. Returns true when slot 0 was split out.
@@ -831,6 +842,14 @@ test "observeRoundWithCal handles full 7-of-7 acceptance without integer overflo
     planner.observeRoundWithCal(null, 1, false, 7, 7, 12.5);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_reached[7]);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_accepted[7]);
+}
+
+test "slot0WillEngagePagedKv detects B>1 threshold crossing" {
+    try std.testing.expect(!slot0WillEngagePagedKv(true, true, 4088, 8, 4096));
+    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4089, 8, 4096));
+    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4095, 8, 4096));
+    try std.testing.expect(!slot0WillEngagePagedKv(false, true, 4095, 8, 4096));
+    try std.testing.expect(!slot0WillEngagePagedKv(true, false, 4095, 8, 4096));
 }
 
 test "NativeSpecPlanner disable and init(0) suppress Dual-SAM bypass and MTP telemetry" {

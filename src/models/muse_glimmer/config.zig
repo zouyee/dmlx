@@ -125,10 +125,7 @@ pub const MuseGlimmerConfig = struct {
         var cfg = MuseGlimmerConfig{};
         errdefer cfg.deinit(allocator);
 
-        cfg.image_token_id = jh.getInt(u32, root, "image_token_id", cfg.image_token_id);
-        cfg.video_token_id = jh.getInt(u32, root, "video_token_id", cfg.video_token_id);
-        cfg.out_hidden_size = jh.getInt(usize, root, "out_hidden_size", cfg.out_hidden_size);
-        cfg.projector_hidden_size = jh.getInt(usize, root, "projector_hidden_size", cfg.projector_hidden_size);
+        jh.parseFields(&cfg, root, &.{ "image_token_id", "video_token_id", "out_hidden_size", "projector_hidden_size" });
 
         if (jh.parseQuantConfig(root, &cfg.quant_bits, &cfg.quant_group_size)) {
             if ((cfg.quant_bits != 3 and cfg.quant_bits != 4) or
@@ -141,27 +138,17 @@ pub const MuseGlimmerConfig = struct {
 
         const tc = jh.getObject(root, "text_config") orelse root;
 
-        cfg.text.vocab_size = jh.getInt(usize, tc, "vocab_size", cfg.text.vocab_size);
-        cfg.text.hidden_size = jh.getInt(usize, tc, "hidden_size", cfg.text.hidden_size);
-        cfg.text.intermediate_size = jh.getInt(usize, tc, "intermediate_size", cfg.text.intermediate_size);
-        cfg.text.num_hidden_layers = jh.getInt(usize, tc, "num_hidden_layers", cfg.text.num_hidden_layers);
-        cfg.text.num_attention_heads = jh.getInt(usize, tc, "num_attention_heads", cfg.text.num_attention_heads);
-        cfg.text.num_key_value_heads = jh.getInt(usize, tc, "num_key_value_heads", cfg.text.num_key_value_heads);
-        cfg.text.head_dim = jh.getInt(usize, tc, "head_dim", cfg.text.head_dim);
-        cfg.text.max_position_embeddings = jh.getInt(usize, tc, "max_position_embeddings", cfg.text.max_position_embeddings);
-        cfg.text.sliding_window = jh.getInt(usize, tc, "sliding_window", cfg.text.sliding_window);
-        cfg.text.rms_norm_eps = jh.getFloat(f32, tc, "rms_norm_eps", cfg.text.rms_norm_eps);
-        cfg.text.post_norm_eps = jh.getFloat(f32, tc, "post_norm_eps", cfg.text.post_norm_eps);
-        cfg.text.rope_theta = jh.getFloat(f32, tc, "rope_theta", cfg.text.rope_theta);
+        jh.parseFields(&cfg.text, tc, &.{
+            "vocab_size",          "hidden_size",             "intermediate_size",
+            "num_hidden_layers",   "num_attention_heads",     "num_key_value_heads",
+            "head_dim",            "max_position_embeddings", "sliding_window",
+            "rms_norm_eps",        "post_norm_eps",           "rope_theta",
+            "qk_scale_factor",     "output_multiplier",       "final_logit_softcapping",
+            "tie_word_embeddings", "attention_bias",          "bos_token_id",
+        });
         if (jh.getObject(tc, "rope_parameters")) |rp| {
             cfg.text.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.text.rope_theta);
         }
-        cfg.text.qk_scale_factor = jh.getFloat(f32, tc, "qk_scale_factor", cfg.text.qk_scale_factor);
-        cfg.text.output_multiplier = jh.getFloat(f32, tc, "output_multiplier", cfg.text.output_multiplier);
-        cfg.text.final_logit_softcapping = jh.getFloat(f32, tc, "final_logit_softcapping", cfg.text.final_logit_softcapping);
-        cfg.text.tie_word_embeddings = jh.getBool(tc, "tie_word_embeddings", cfg.text.tie_word_embeddings);
-        cfg.text.attention_bias = jh.getBool(tc, "attention_bias", cfg.text.attention_bias);
-        cfg.text.bos_token_id = jh.getInt(u32, tc, "bos_token_id", cfg.text.bos_token_id);
         if (tc.get("eos_token_id")) |eos| {
             switch (eos) {
                 .integer => |i| cfg.text.eos_token_id = @intCast(i),
@@ -200,16 +187,12 @@ pub const MuseGlimmerConfig = struct {
 
         if (jh.getObject(root, "vision_config")) |vc| {
             cfg.has_vision = true;
-            cfg.vision.hidden_size = jh.getInt(usize, vc, "hidden_size", cfg.vision.hidden_size);
-            cfg.vision.intermediate_size = jh.getInt(usize, vc, "intermediate_size", cfg.vision.intermediate_size);
-            cfg.vision.num_hidden_layers = jh.getInt(usize, vc, "num_hidden_layers", cfg.vision.num_hidden_layers);
-            cfg.vision.num_attention_heads = jh.getInt(usize, vc, "num_attention_heads", cfg.vision.num_attention_heads);
-            cfg.vision.patch_size = jh.getInt(usize, vc, "patch_size", cfg.vision.patch_size);
-            cfg.vision.patch_temporal = jh.getInt(usize, vc, "patch_temporal", cfg.vision.patch_temporal);
-            cfg.vision.merge_size = jh.getInt(usize, vc, "merge_size", cfg.vision.merge_size);
-            cfg.vision.pos_emb_height = jh.getInt(usize, vc, "pos_emb_height", cfg.vision.pos_emb_height);
-            cfg.vision.pos_emb_width = jh.getInt(usize, vc, "pos_emb_width", cfg.vision.pos_emb_width);
-            cfg.vision.layer_norm_eps = jh.getFloat(f32, vc, "layer_norm_eps", cfg.vision.layer_norm_eps);
+            jh.parseFields(&cfg.vision, vc, &.{
+                "hidden_size",         "intermediate_size", "num_hidden_layers",
+                "num_attention_heads", "patch_size",        "patch_temporal",
+                "merge_size",          "pos_emb_height",    "pos_emb_width",
+                "layer_norm_eps",
+            });
             if (jh.getObject(vc, "rope_parameters")) |rp| {
                 cfg.vision.rope_theta = jh.getFloat(f32, rp, "rope_theta", cfg.vision.rope_theta);
             }
