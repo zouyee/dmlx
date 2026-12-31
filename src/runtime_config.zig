@@ -30,12 +30,6 @@ pub const WiredLimit = struct {
     source: []const u8,
 };
 
-pub const CacheClearLimit = struct {
-    bytes: usize,
-    explicit: bool,
-    source: []const u8,
-};
-
 pub const BatchNodesConfig = struct {
     nodes: usize,
     explicit: bool,
@@ -69,9 +63,7 @@ pub fn envFlagSet(name: [*:0]const u8) bool {
 /// Opt-in gate for multi-GB local checkpoint smoke tests (`DMLX_REAL_MODEL_TESTS=1`).
 /// Keeps default `zig build test` deterministic, <500 MiB RSS, and aligned with CI.
 pub fn realModelTestsEnabled() bool {
-    const s = envStr("DMLX_REAL_MODEL_TESTS") orelse return false;
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or
-        std.ascii.eqlIgnoreCase(s, "yes") or std.ascii.eqlIgnoreCase(s, "on");
+    return envBoolWithDefault("DMLX_REAL_MODEL_TESTS", false);
 }
 
 // ------------------------------------------------------------------
@@ -93,18 +85,6 @@ pub fn wiredLimit() WiredLimit {
     const sys_mem = expert_residency.detectTotalRamBytes();
     if (sys_mem == 0) return .{ .bytes = null, .explicit = false, .source = "unknown" };
     return .{ .bytes = (sys_mem / 4) * 3, .explicit = false, .source = "auto" };
-}
-
-/// Adaptive MLX buffer-pool clear threshold scaled by physical RAM.
-pub fn cacheClearThreshold() CacheClearLimit {
-    const gib: usize = 1024 * 1024 * 1024;
-    if (envUsize("DMLX_ENGINE_CACHE_CLEAR_GB")) |gb| {
-        const val = if (gb == 0) std.math.maxInt(usize) else gb * gib;
-        return .{ .bytes = val, .explicit = true, .source = "DMLX_ENGINE_CACHE_CLEAR_GB" };
-    }
-    const total = expert_residency.detectTotalRamBytes();
-    const bytes: usize = if (total == 0 or total >= 60 * gib) 8 * gib else 2 * gib;
-    return .{ .bytes = bytes, .explicit = false, .source = "auto" };
 }
 
 // ------------------------------------------------------------------
@@ -324,50 +304,49 @@ pub fn setQsaTopkOverride(tokens: u32) void {
 pub fn qsaTopkTokens(model_default: usize) usize {
     const fallback: usize = if (model_default > 0) model_default else 2048;
     const cli = qsa_topk_cli_override.load(.acquire);
-    if (cli > 0) return std.math.clamp(@as(usize, cli), 256, 2048) & ~@as(usize, 3);
-    if (envStr("DMLX_QSA_TOPK")) |s| {
-        if (std.fmt.parseInt(usize, s, 10)) |v| {
-            if (v > 0) return std.math.clamp(v, 256, 2048) & ~@as(usize, 3);
-        } else |_| {}
-    }
-    return std.math.clamp(fallback, 256, 2048) & ~@as(usize, 3);
+    const chosen: usize = if (cli > 0) cli else if (envUsize("DMLX_QSA_TOPK")) |v| (if (v > 0) v else fallback) else fallback;
+    return std.math.clamp(chosen, 256, 2048) & ~@as(usize, 3);
 }
 
-var dsv4_packed_dir_buf: [1024]u8 = undefined;
-var dsv4_packed_dir_len = std.atomic.Value(usize).init(0);
-var dsv4_dspark_dir_buf: [1024]u8 = undefined;
-var dsv4_dspark_dir_len = std.atomic.Value(usize).init(0);
+const AtomicPathOverride = struct {
+    buf: [1024]u8 = undefined,
+    len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    env_name: [*:0]const u8,
+
+    fn set(self: *AtomicPathOverride, path: ?[]const u8) void {
+        const p = path orelse {
+            self.len.store(0, .release);
+            return;
+        };
+        const n = @min(p.len, self.buf.len);
+        @memcpy(self.buf[0..n], p[0..n]);
+        self.len.store(n, .release);
+    }
+
+    fn get(self: *const AtomicPathOverride) ?[]const u8 {
+        const n = self.len.load(.acquire);
+        if (n > 0) return self.buf[0..n];
+        return envStr(self.env_name);
+    }
+};
+
+var dsv4_packed_dir = AtomicPathOverride{ .env_name = "DMLX_EXPERT_PACKED_DIR" };
+var dsv4_dspark_dir = AtomicPathOverride{ .env_name = "DMLX_DSPARK_DIR" };
 
 pub fn setDsv4PackedDirOverride(path: ?[]const u8) void {
-    const p = path orelse {
-        dsv4_packed_dir_len.store(0, .release);
-        return;
-    };
-    const n = @min(p.len, dsv4_packed_dir_buf.len);
-    @memcpy(dsv4_packed_dir_buf[0..n], p[0..n]);
-    dsv4_packed_dir_len.store(n, .release);
+    dsv4_packed_dir.set(path);
 }
 
 pub fn dsv4PackedDir() ?[]const u8 {
-    const n = dsv4_packed_dir_len.load(.acquire);
-    if (n > 0) return dsv4_packed_dir_buf[0..n];
-    return envStr("DMLX_EXPERT_PACKED_DIR");
+    return dsv4_packed_dir.get();
 }
 
 pub fn setDsv4DsparkDirOverride(path: ?[]const u8) void {
-    const p = path orelse {
-        dsv4_dspark_dir_len.store(0, .release);
-        return;
-    };
-    const n = @min(p.len, dsv4_dspark_dir_buf.len);
-    @memcpy(dsv4_dspark_dir_buf[0..n], p[0..n]);
-    dsv4_dspark_dir_len.store(n, .release);
+    dsv4_dspark_dir.set(path);
 }
 
 pub fn dsv4DsparkDir() ?[]const u8 {
-    const n = dsv4_dspark_dir_len.load(.acquire);
-    if (n > 0) return dsv4_dspark_dir_buf[0..n];
-    return envStr("DMLX_DSPARK_DIR");
+    return dsv4_dspark_dir.get();
 }
 
 // ------------------------------------------------------------------
@@ -479,10 +458,7 @@ pub fn prefixCacheByteBudgetForRam(total_ram_bytes: usize) usize {
 /// Effective byte budget for host-memory L1 prefix KV snapshots.
 /// Honors `DMLX_PREFIX_CACHE_MB` (`0` disables prefix caching).
 pub fn prefixCacheByteBudget() usize {
-    if (envStr("DMLX_PREFIX_CACHE_MB")) |s| {
-        const mb = std.fmt.parseInt(usize, s, 10) catch 1024;
-        return mb *| (1024 * 1024);
-    }
+    if (envUsize("DMLX_PREFIX_CACHE_MB")) |mb| return mb *| (1024 * 1024);
     return prefixCacheByteBudgetForRam(expert_residency.detectTotalRamBytes());
 }
 
@@ -490,14 +466,8 @@ pub fn prefixCacheByteBudget() usize {
 /// disabled also when `DMLX_PREFIX_CACHE_MB=0` or `DMLX_PREFIX_CACHE_ENTRIES=0`).
 pub fn prefixL2Enabled() bool {
     if (!envBoolDefaultTrue("DMLX_PREFIX_L2")) return false;
-    if (envStr("DMLX_PREFIX_CACHE_MB")) |s| {
-        const mb = std.fmt.parseInt(usize, s, 10) catch 1024;
-        if (mb == 0) return false;
-    }
-    if (envStr("DMLX_PREFIX_CACHE_ENTRIES")) |s| {
-        const entries = std.fmt.parseInt(usize, s, 10) catch 16;
-        if (entries == 0) return false;
-    }
+    if ((envUsize("DMLX_PREFIX_CACHE_MB") orelse 1) == 0) return false;
+    if ((envUsize("DMLX_PREFIX_CACHE_ENTRIES") orelse 1) == 0) return false;
     return true;
 }
 
@@ -515,9 +485,7 @@ pub fn pagedKvEnabled() bool {
 /// to `PagedKvStore`. Zero when explicit `DMLX_KV_RAM_BUDGET_MB` is set, or
 /// overridden via `DMLX_KV_PAGED_THRESHOLD`.
 pub fn kvPagedThresholdTokens() u32 {
-    if (envStr("DMLX_KV_PAGED_THRESHOLD")) |s| {
-        return std.fmt.parseInt(u32, s, 10) catch 4096;
-    }
+    if (envUsize("DMLX_KV_PAGED_THRESHOLD")) |v| return @intCast(@min(v, std.math.maxInt(u32)));
     if (envFlagSet("DMLX_KV_RAM_BUDGET_MB")) return 0;
     return 4096;
 }
@@ -536,21 +504,15 @@ pub fn kvCacheDir() []const u8 {
 
 /// Background reader worker count for NVMe KV tier (`DMLX_KV_IO_THREADS`).
 pub fn kvIoThreads(max_workers: usize) usize {
-    const raw = if (envStr("DMLX_KV_IO_THREADS")) |s|
-        std.fmt.parseInt(usize, s, 10) catch 6
-    else
-        6;
+    const raw = envUsize("DMLX_KV_IO_THREADS") orelse 6;
     return @max(@as(usize, 1), @min(raw, max_workers));
 }
 
 /// Continuous-batching chunked prefill slice size (`DMLX_CHUNK_PREFILL_TOKENS`;
 /// `0` disables interleaving, else clamped to `[64, 1024]`, default `256`).
 pub fn chunkPrefillTokenLimit() usize {
-    if (envStr("DMLX_CHUNK_PREFILL_TOKENS")) |s| {
-        const v = std.fmt.parseInt(usize, s, 10) catch 256;
-        return if (v == 0) 0 else @max(@as(usize, 64), @min(v, 1024));
-    }
-    return 256;
+    const v = envUsize("DMLX_CHUNK_PREFILL_TOKENS") orelse 256;
+    return if (v == 0) 0 else @max(@as(usize, 64), @min(v, 1024));
 }
 
 /// Unified operator-level decode/verify profiling gate (`DMLX_DECODE_PROF=1`).
@@ -617,44 +579,39 @@ pub fn gpuCommitEnabled() bool {
 // Native Prefill policies (shared by Qwen4 / Inkling-2 / Qwen3.8)
 // ------------------------------------------------------------------
 
-/// Adaptive default prefill chunk size scaled by Mac unified memory, MoE
-/// sparsity, and Apple NAX hardware presence. Dense models use 512-token chunks
-/// on NAX Macs (>= 24 GiB) to halve weight re-reads per 4K prompt while keeping
-/// 256-token chunks on non-NAX Macs.
-pub fn adaptivePrefillChunkSizeForDevice(total_ram_bytes: usize, num_experts: usize, has_nax: bool) usize {
+fn adaptivePrefillChunkImpl(total_ram_bytes: usize, num_experts: usize, has_nax: bool, single_half_moe: bool) usize {
     const gib: usize = 1024 * 1024 * 1024;
     if (num_experts >= 64) {
-        // Align to ANE procedure buckets: 512, 1152, and 2304 (1152 + 1152 symmetric 2-half ANE, 1-chunk 2K, 4-chunk 8K).
         if (total_ram_bytes > 0 and total_ram_bytes <= 18 * gib) return 512;
         if (total_ram_bytes > 0 and total_ram_bytes < 44 * gib) return 1152;
-        return 2304;
+        return if (single_half_moe) MOE_PREFILL_MAX_CHUNK else 2304;
     }
     if (total_ram_bytes > 0 and total_ram_bytes <= 18 * gib) return 128;
     return if (has_nax) PREFILL_MAX_CHUNK else 256;
 }
 
+/// Adaptive default prefill chunk size scaled by Mac unified memory, MoE
+/// sparsity, and Apple NAX hardware presence. Dense models use 512-token chunks
+/// on NAX Macs (>= 24 GiB) to halve weight re-reads per 4K prompt while keeping
+/// 256-token chunks on non-NAX Macs.
+pub fn adaptivePrefillChunkSizeForDevice(total_ram_bytes: usize, num_experts: usize, has_nax: bool) usize {
+    return adaptivePrefillChunkImpl(total_ram_bytes, num_experts, has_nax, false);
+}
+
 /// Adaptive default prefill chunk size scaled by Mac unified memory and MoE
 /// sparsity (non-NAX baseline).
 pub fn adaptivePrefillChunkSizeForMoe(total_ram_bytes: usize, num_experts: usize) usize {
-    return adaptivePrefillChunkSizeForDevice(total_ram_bytes, num_experts, false);
+    return adaptivePrefillChunkImpl(total_ram_bytes, num_experts, false, false);
 }
 
 /// Adaptive default prefill chunk size for sparse MoE models whose ANE offload
 /// runs a single full-chunk call (not 2-half split), matching the largest ANE
 /// procedure bucket (`MOE_PREFILL_MAX_CHUNK = 2432`) with zero bucket padding.
 pub fn adaptivePrefillChunkSizeForMoeSingleHalf(total_ram_bytes: usize, num_experts: usize) usize {
-    const gib: usize = 1024 * 1024 * 1024;
-    if (num_experts >= 64) {
-        if (total_ram_bytes > 0 and total_ram_bytes <= 18 * gib) return 512;
-        if (total_ram_bytes > 0 and total_ram_bytes < 44 * gib) return 1152;
-        return MOE_PREFILL_MAX_CHUNK;
-    }
-    return adaptivePrefillChunkSizeForMoe(total_ram_bytes, num_experts);
+    return adaptivePrefillChunkImpl(total_ram_bytes, num_experts, false, true);
 }
 
-/// Resolve effective native prefill chunk size for a model with `num_experts`
-/// and optional Apple NAX hardware. Priority: `DMLX_PREFILL_CHUNK` > auto tier.
-pub fn prefillChunkSizeForDevice(num_experts: usize, has_nax: bool) PrefillChunkConfig {
+fn resolvePrefillChunk(num_experts: usize, auto_chunk: usize) PrefillChunkConfig {
     const cap: usize = if (num_experts >= 64) MOE_PREFILL_MAX_CHUNK else PREFILL_MAX_CHUNK;
     if (envUsize("DMLX_PREFILL_CHUNK")) |n| {
         return .{
@@ -663,8 +620,13 @@ pub fn prefillChunkSizeForDevice(num_experts: usize, has_nax: bool) PrefillChunk
             .source = "DMLX_PREFILL_CHUNK",
         };
     }
-    const auto = adaptivePrefillChunkSizeForDevice(expert_residency.detectTotalRamBytes(), num_experts, has_nax);
-    return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
+    return .{ .chunk_tokens = auto_chunk, .explicit = false, .source = "auto" };
+}
+
+/// Resolve effective native prefill chunk size for a model with `num_experts`
+/// and optional Apple NAX hardware. Priority: `DMLX_PREFILL_CHUNK` > auto tier.
+pub fn prefillChunkSizeForDevice(num_experts: usize, has_nax: bool) PrefillChunkConfig {
+    return resolvePrefillChunk(num_experts, adaptivePrefillChunkImpl(expert_residency.detectTotalRamBytes(), num_experts, has_nax, false));
 }
 
 /// Resolve effective native prefill chunk size for a model with `num_experts`.
@@ -675,16 +637,7 @@ pub fn prefillChunkSizeForMoe(num_experts: usize) PrefillChunkConfig {
 
 /// Resolve effective native prefill chunk size for single-half ANE sparse MoE models.
 pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
-    const cap: usize = if (num_experts >= 64) MOE_PREFILL_MAX_CHUNK else PREFILL_MAX_CHUNK;
-    if (envUsize("DMLX_PREFILL_CHUNK")) |n| {
-        return .{
-            .chunk_tokens = @max(@as(usize, 32), @min(n, cap)),
-            .explicit = true,
-            .source = "DMLX_PREFILL_CHUNK",
-        };
-    }
-    const auto = adaptivePrefillChunkSizeForMoeSingleHalf(expert_residency.detectTotalRamBytes(), num_experts);
-    return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
+    return resolvePrefillChunk(num_experts, adaptivePrefillChunkImpl(expert_residency.detectTotalRamBytes(), num_experts, false, true));
 }
 
 /// Minimum prompt length before persisting a prefix KV snapshot to L2 NVMe.
@@ -697,9 +650,7 @@ pub const L2_PREFIX_MIN_TOKENS: usize = 1024;
 /// (`num_experts >= 64`) keep projections on GPU to avoid ANE pack/sync overhead
 /// that slows NAX MoE prefill, while dense models retain hybrid ANE+NAX split.
 pub fn aneEnabledForModel(num_experts: usize, has_nax: bool) bool {
-    if (envStr("DMLX_ANE")) |v| {
-        return !std.mem.eql(u8, v, "0");
-    }
+    if (envStr("DMLX_ANE") != null) return envBoolDefaultTrue("DMLX_ANE");
     if (has_nax and num_experts >= 64) return false;
     return true;
 }
@@ -770,9 +721,8 @@ pub const MetalMppPolicy = struct {
 /// dense Prefill GEMM dispatch (macOS 26+).
 /// Priority: `DMLX_METAL_MPP=0|1` > auto (enabled).
 pub fn metalMppPolicy() MetalMppPolicy {
-    if (envStr("DMLX_METAL_MPP")) |v| {
-        const enabled = !std.mem.eql(u8, v, "0") and !std.ascii.eqlIgnoreCase(v, "false") and !std.ascii.eqlIgnoreCase(v, "off");
-        return .{ .enabled = enabled, .explicit = true, .source = "DMLX_METAL_MPP" };
+    if (envStr("DMLX_METAL_MPP") != null) {
+        return .{ .enabled = envBoolDefaultTrue("DMLX_METAL_MPP"), .explicit = true, .source = "DMLX_METAL_MPP" };
     }
     return .{ .enabled = true, .explicit = false, .source = "auto" };
 }
@@ -790,9 +740,7 @@ pub fn metalMppEnabled() bool {
 ///   dual-buffer MMA with zero regression).
 pub fn metalAttnMppEnabled(has_metal4: bool, has_nax: bool, head_dim: u32) bool {
     if (!has_metal4) return false;
-    if (envStr("DMLX_METAL_ATTN_MPP")) |raw| {
-        return !std.mem.eql(u8, raw, "0") and !std.ascii.eqlIgnoreCase(raw, "false") and !std.ascii.eqlIgnoreCase(raw, "off");
-    }
+    if (envStr("DMLX_METAL_ATTN_MPP") != null) return envBoolDefaultTrue("DMLX_METAL_ATTN_MPP");
     if (!metalMppEnabled()) return false;
     return has_nax or head_dim >= 256;
 }

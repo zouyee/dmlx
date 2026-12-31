@@ -91,38 +91,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         });
     }
 
-    var any_downloaded = false;
     const role_label: []const u8 = if (entry.role == .mtp_drafter) "drafter" else "model  ";
-    if (!pa.force) {
-        if (try catalog.installedPath(allocator, io, entry)) |existing| {
-            defer allocator.free(existing);
-            if (catalog.isCompleteInstall(io, existing, entry)) {
-                var disp_buf: [256]u8 = undefined;
-                const disp = formatDisplayPath(&disp_buf, existing, entry.hf_repo);
-                std.debug.print("  {s}✓{s} {s}  {s}{s:<28}{s}  {s}{s}{s}\n", .{
-                    tui.cGreen(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), disp, tui.cReset(),
-                });
-            } else {
-                std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}resuming...{s}\n", .{
-                    tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
-                });
-                try pullEntry(allocator, io, entry, false);
-                any_downloaded = true;
-            }
-        } else {
-            std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}downloading ~{d:.1} GB...{s}\n", .{
-                tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), entry.approx_size_gb, tui.cReset(),
-            });
-            try pullEntry(allocator, io, entry, false);
-            any_downloaded = true;
-        }
-    } else {
-        std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}re-downloading...{s}\n", .{
-            tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
-        });
-        try pullEntry(allocator, io, entry, true);
-        any_downloaded = true;
-    }
+    var any_downloaded = try ensureEntryPulled(allocator, io, entry, role_label, pa.force);
 
     // Pull the configured speculative drafter automatically for standalone chat
     // models (honoring `drafters.qwen3.8` in ~/.config/dmlx/config.json) so
@@ -131,27 +101,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         if (catalog.effectiveDrafterAlias(allocator, entry)) |comp| {
             if (catalog.find(comp)) |comp_entry| {
                 if (comp_entry.role == .mtp_drafter) {
-                    const existing = try catalog.installedPath(allocator, io, comp_entry);
-                    if (existing) |p| {
-                        defer allocator.free(p);
-                        if (!pa.force and catalog.isCompleteInstall(io, p, comp_entry)) {
-                            var disp_buf: [256]u8 = undefined;
-                            const disp = formatDisplayPath(&disp_buf, p, comp_entry.hf_repo);
-                            std.debug.print("  {s}✓{s} drafter  {s}{s:<28}{s}  {s}{s}{s}\n", .{
-                                tui.cGreen(), tui.cReset(), tui.cBold(), comp_entry.alias, tui.cReset(), tui.cDim(), disp, tui.cReset(),
-                            });
-                        } else {
-                            std.debug.print("  {s}↓{s} drafter  {s}{s:<28}{s}  {s}resuming...{s}\n", .{
-                                tui.cCyan(), tui.cReset(), tui.cBold(), comp_entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
-                            });
-                            try pullEntry(allocator, io, comp_entry, pa.force);
-                            any_downloaded = true;
-                        }
-                    } else {
-                        std.debug.print("  {s}↓{s} drafter  {s}{s:<28}{s}  {s}downloading ~{d:.1} GB...{s}\n", .{
-                            tui.cCyan(), tui.cReset(), tui.cBold(), comp_entry.alias, tui.cReset(), tui.cDim(), comp_entry.approx_size_gb, tui.cReset(),
-                        });
-                        try pullEntry(allocator, io, comp_entry, pa.force);
+                    if (try ensureEntryPulled(allocator, io, comp_entry, "drafter", pa.force)) {
                         any_downloaded = true;
                     }
                 }
@@ -168,6 +118,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             });
         }
     }
+}
+
+fn ensureEntryPulled(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    entry: *const catalog.Entry,
+    role_label: []const u8,
+    force: bool,
+) !bool {
+    if (force) {
+        std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}re-downloading...{s}\n", .{
+            tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
+        });
+        try pullEntry(allocator, io, entry, true);
+        return true;
+    }
+    if (try catalog.installedPath(allocator, io, entry)) |existing| {
+        defer allocator.free(existing);
+        if (catalog.isCompleteInstall(io, existing, entry)) {
+            var disp_buf: [256]u8 = undefined;
+            const disp = formatDisplayPath(&disp_buf, existing, entry.hf_repo);
+            std.debug.print("  {s}✓{s} {s}  {s}{s:<28}{s}  {s}{s}{s}\n", .{
+                tui.cGreen(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), disp, tui.cReset(),
+            });
+            return false;
+        }
+        std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}resuming...{s}\n", .{
+            tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
+        });
+        try pullEntry(allocator, io, entry, false);
+        return true;
+    }
+    std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}downloading ~{d:.1} GB...{s}\n", .{
+        tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), entry.approx_size_gb, tui.cReset(),
+    });
+    try pullEntry(allocator, io, entry, false);
+    return true;
 }
 
 /// Format an installed model path concisely for terminal display: collapse

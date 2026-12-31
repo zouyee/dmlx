@@ -11,10 +11,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
+const memory = @import("memory.zig");
 const runtime_config = @import("runtime_config.zig");
+const expert_residency = @import("models/common/expert_residency.zig");
 const metal_runtime = @import("metal_infer/metal_runtime.zig");
 const metal_shim = @import("metal_infer/metal_shim.zig");
-extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
 
 const Status = enum { pass, warn, fail, info };
 
@@ -65,13 +66,16 @@ pub fn preflight(allocator: std.mem.Allocator, io: std.Io) !Preflight {
     if (!pf.macos_ok or !pf.arm64_ok) return pf;
 
     pf.macos_version = try capture(allocator, io, &.{ "sw_vers", "-productVersion" });
-    pf.chip = try capture(allocator, io, &.{ "sysctl", "-n", "machdep.cpu.brand_string" });
-    if (try capture(allocator, io, &.{ "sysctl", "-n", "hw.memsize" })) |mem| {
-        defer allocator.free(mem);
-        const bytes = std.fmt.parseInt(u64, mem, 10) catch 0;
-        pf.total_ram_gb = bytes / (1 << 30);
+    var chip_buf: [128]u8 = undefined;
+    var chip_len: usize = chip_buf.len;
+    if (expert_residency.readSysctlString("machdep.cpu.brand_string", &chip_buf, &chip_len)) {
+        pf.chip = try allocator.dupe(u8, chip_buf[0..chip_len]);
     }
-    pf.free_ram_gb = try freeMemoryGB(allocator, io);
+    pf.total_ram_gb = memory.getSystemMemoryBytes() / (1 << 30);
+    const free_bytes = memory.getSystemFreeMemoryBytes();
+    if (free_bytes > 0) {
+        pf.free_ram_gb = @as(f64, @floatFromInt(free_bytes)) / @as(f64, 1 << 30);
+    }
     pf.metal_ok = if (metal_runtime.MetalRuntime.init(0.10)) |rt_val| blk_m: {
         var rt = rt_val;
         rt.deinit();
@@ -180,12 +184,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
         }
     } else if (wired_lim.explicit) {
         report(.warn, "MLX wired limit: disabled ({s})", .{wired_lim.source});
-    }
-    const cache_clear = runtime_config.cacheClearThreshold();
-    if (cache_clear.explicit) {
-        report(.info, "MLX buffer pool clear threshold: {d} GB (explicit via {s})", .{ cache_clear.bytes / (1 << 30), cache_clear.source });
-    } else {
-        report(.pass, "MLX buffer pool clear threshold: {d} GB (auto)", .{cache_clear.bytes / (1 << 30)});
     }
     report(.pass, "system memory guard: default warn at 92% RAM, shed at 95% (--system-mem-guard)", .{});
     const prefix_mb = runtime_config.prefixCacheByteBudget() / (1024 * 1024);
@@ -353,40 +351,4 @@ fn capture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
     const owned = try allocator.dupe(u8, trimmed);
     allocator.free(result.stdout);
     return owned;
-}
-
-/// Free memory estimate from vm_stat (free + speculative pages).
-fn freeMemoryGB(allocator: std.mem.Allocator, io: std.Io) !?f64 {
-    const out = (try capture(allocator, io, &.{"vm_stat"})) orelse return null;
-    defer allocator.free(out);
-    var page_size: u64 = 16384;
-    var pages: u64 = 0;
-    var it = std.mem.splitScalar(u8, out, '\n');
-    while (it.next()) |line| {
-        if (std.mem.indexOf(u8, line, "page size of ") != null) {
-            var num_buf: [16]u8 = undefined;
-            var n: usize = 0;
-            for (line) |ch| {
-                if (ch >= '0' and ch <= '9' and n < num_buf.len) {
-                    num_buf[n] = ch;
-                    n += 1;
-                }
-            }
-            if (n > 0) page_size = std.fmt.parseInt(u64, num_buf[0..n], 10) catch page_size;
-            continue;
-        }
-        const free = std.mem.startsWith(u8, line, "Pages free:");
-        const spec = std.mem.startsWith(u8, line, "Pages speculative:");
-        if (!free and !spec) continue;
-        var num_buf: [24]u8 = undefined;
-        var n: usize = 0;
-        for (line) |ch| {
-            if (ch >= '0' and ch <= '9' and n < num_buf.len) {
-                num_buf[n] = ch;
-                n += 1;
-            }
-        }
-        if (n > 0) pages += std.fmt.parseInt(u64, num_buf[0..n], 10) catch 0;
-    }
-    return @as(f64, @floatFromInt(pages * page_size)) / (1 << 30);
 }

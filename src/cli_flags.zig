@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const runtime_config = @import("runtime_config.zig");
 
 pub fn hasHelpFlag(args: []const [:0]const u8) bool {
     for (args) |arg| {
@@ -22,6 +23,45 @@ pub fn nextFlagValue(flag: []const u8, args: []const [:0]const u8, idx: *usize) 
     }
     idx.* += 1;
     return args[idx.*];
+}
+
+pub fn replaceOwnedSlice(allocator: std.mem.Allocator, slot: *[]const u8, value: []const u8) !void {
+    const duped = try allocator.dupe(u8, value);
+    if (slot.*.len > 0) allocator.free(slot.*);
+    slot.* = duped;
+}
+
+pub fn replaceOwnedOptSlice(allocator: std.mem.Allocator, slot: *?[]const u8, value: []const u8) !void {
+    const duped = try allocator.dupe(u8, value);
+    if (slot.*) |old| allocator.free(old);
+    slot.* = duped;
+}
+
+/// Apply runtime override flags shared by `dmlx serve` and `dmlx chat`.
+/// Returns true if `flag` was consumed.
+pub fn tryApplyRuntimeOverrideFlag(flag: []const u8, args: []const [:0]const u8, idx: *usize) !bool {
+    if (std.mem.eql(u8, flag, "--vit-ane")) {
+        runtime_config.setVitAneOverride(true);
+        return true;
+    }
+    if (std.mem.eql(u8, flag, "--no-vit-ane")) {
+        runtime_config.setVitAneOverride(false);
+        return true;
+    }
+    if (std.mem.eql(u8, flag, "--qsa-topk")) {
+        const value = try nextFlagValue(flag, args, idx);
+        const k = std.fmt.parseInt(u32, value, 10) catch {
+            std.log.err("invalid --qsa-topk value: {s} (expected 512, 1024, or 2048)", .{value});
+            return error.InvalidArgument;
+        };
+        if (k != 512 and k != 1024 and k != 2048) {
+            std.log.err("invalid --qsa-topk value: {d} (expected 512, 1024, or 2048)", .{k});
+            return error.InvalidArgument;
+        }
+        runtime_config.setQsaTopkOverride(k);
+        return true;
+    }
+    return false;
 }
 
 pub fn isLegacyIgnoredBoolFlag(flag: []const u8) bool {
@@ -46,20 +86,7 @@ pub fn isLegacyIgnoredValueFlag(flag: []const u8) bool {
         std.mem.eql(u8, flag, "--expert-parallel");
 }
 
-pub fn isBooleanFlag(flag: []const u8, include_raw: bool) bool {
-    return isLegacyIgnoredBoolFlag(flag) or
-        std.mem.eql(u8, flag, "--no-speculative") or
-        std.mem.eql(u8, flag, "--vit-ane") or
-        std.mem.eql(u8, flag, "--no-vit-ane") or
-        std.mem.eql(u8, flag, "--daemon") or
-        std.mem.eql(u8, flag, "-d") or
-        (include_raw and std.mem.eql(u8, flag, "--raw"));
-}
-
-test "cli_flags boolean and help detection" {
-    try std.testing.expect(isBooleanFlag("--no-speculative", false));
-    try std.testing.expect(isBooleanFlag("--raw", true));
-    try std.testing.expect(!isBooleanFlag("--raw", false));
+test "cli_flags help detection" {
     try std.testing.expect(hasHelpFlag(&.{ "--port", "8080", "--help" }));
     try std.testing.expect(hasHelpFlag(&.{"-h"}));
     try std.testing.expect(!hasHelpFlag(&.{ "--port", "8080", "--no-speculative" }));

@@ -385,24 +385,46 @@ fn dirExists(io: std.Io, abs_path: []const u8) bool {
     return true;
 }
 
+/// Three-tier lookup shared by `installedPath` and `installedPathNoIo`:
+/// pull cache -> ~/models/<dir_name> -> ~/.cache/huggingface/hub (refs/main).
+fn findInstalledPath(
+    allocator: std.mem.Allocator,
+    entry: *const Entry,
+    check_ctx: anytype,
+    comptime check_fn: fn (@TypeOf(check_ctx), []const u8) bool,
+) !?[]u8 {
+    const cache_path = try installPath(allocator, entry);
+    if (check_fn(check_ctx, cache_path)) return cache_path;
+    allocator.free(cache_path);
+
+    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const dev_path = try std.fs.path.join(allocator, &.{ home, "models", entry.dir_name });
+    if (check_fn(check_ctx, dev_path)) return dev_path;
+    allocator.free(dev_path);
+
+    const slash = std.mem.indexOfScalar(u8, entry.hf_repo, '/') orelse return null;
+    const hub_folder = try std.fmt.allocPrint(allocator, "models--{s}--{s}", .{
+        entry.hf_repo[0..slash], entry.hf_repo[slash + 1 ..],
+    });
+    defer allocator.free(hub_folder);
+    const ref_path = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "refs", "main" });
+    defer allocator.free(ref_path);
+    const rev_raw = readSmallFileC(allocator, ref_path) orelse return null;
+    defer allocator.free(rev_raw);
+    const rev = std.mem.trim(u8, rev_raw, " \r\n\t");
+    if (rev.len == 0) return null;
+    const snap = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "snapshots", rev });
+    if (check_fn(check_ctx, snap)) return snap;
+    allocator.free(snap);
+    return null;
+}
+
 /// Where an installed copy of `entry` actually is: the pull cache first, then
 /// ~/models/<dir_name> for developer setups, then ~/.cache/huggingface/hub
 /// (via refs/main) for checkpoints pulled with `huggingface-cli`.
 /// Returns null when not installed. Caller owns the returned slice.
 pub fn installedPath(allocator: std.mem.Allocator, io: std.Io, entry: *const Entry) !?[]u8 {
-    const cache_path = try installPath(allocator, entry);
-    if (dirExists(io, cache_path)) return cache_path;
-    allocator.free(cache_path);
-
-    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
-    const dev_path = try std.fs.path.join(allocator, &.{ home, "models", entry.dir_name });
-    if (dirExists(io, dev_path)) return dev_path;
-    allocator.free(dev_path);
-
-    if (try hfHubSnapshotPath(allocator, io, home, entry.hf_repo)) |hf_path| {
-        return hf_path;
-    }
-    return null;
+    return findInstalledPath(allocator, entry, io, dirExists);
 }
 
 /// Check if `<dir>/config.json` exists using POSIX `access` (no `std.Io` needed).
@@ -418,51 +440,7 @@ fn hasConfigJsonC(allocator: std.mem.Allocator, dir: []const u8) bool {
 /// without requiring a `std.Io` handle, for runtime model/drafter loaders.
 /// Verifies `config.json` exists inside the directory. Caller owns the slice.
 pub fn installedPathNoIo(allocator: std.mem.Allocator, entry: *const Entry) !?[]u8 {
-    const cache_path = try installPath(allocator, entry);
-    if (hasConfigJsonC(allocator, cache_path)) return cache_path;
-    allocator.free(cache_path);
-
-    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
-    const dev_path = try std.fs.path.join(allocator, &.{ home, "models", entry.dir_name });
-    if (hasConfigJsonC(allocator, dev_path)) return dev_path;
-    allocator.free(dev_path);
-
-    const slash = std.mem.indexOfScalar(u8, entry.hf_repo, '/') orelse return null;
-    const hub_folder = try std.fmt.allocPrint(allocator, "models--{s}--{s}", .{
-        entry.hf_repo[0..slash], entry.hf_repo[slash + 1 ..],
-    });
-    defer allocator.free(hub_folder);
-    const ref_path = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "refs", "main" });
-    defer allocator.free(ref_path);
-    const rev_raw = readSmallFileC(allocator, ref_path) orelse return null;
-    defer allocator.free(rev_raw);
-    const rev = std.mem.trim(u8, rev_raw, " \r\n\t");
-    if (rev.len == 0) return null;
-    const snap = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "snapshots", rev });
-    if (hasConfigJsonC(allocator, snap)) return snap;
-    allocator.free(snap);
-    return null;
-}
-
-/// Resolve `~/.cache/huggingface/hub/models--<org>--<name>/snapshots/<rev>`
-/// via `refs/main` so drafters/models downloaded with `huggingface-cli` are
-/// discovered automatically without re-downloading.
-fn hfHubSnapshotPath(allocator: std.mem.Allocator, io: std.Io, home: []const u8, hf_repo: []const u8) !?[]u8 {
-    const slash = std.mem.indexOfScalar(u8, hf_repo, '/') orelse return null;
-    const hub_folder = try std.fmt.allocPrint(allocator, "models--{s}--{s}", .{
-        hf_repo[0..slash], hf_repo[slash + 1 ..],
-    });
-    defer allocator.free(hub_folder);
-    const ref_path = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "refs", "main" });
-    defer allocator.free(ref_path);
-    const rev_raw = readSmallFileC(allocator, ref_path) orelse return null;
-    defer allocator.free(rev_raw);
-    const rev = std.mem.trim(u8, rev_raw, " \r\n\t");
-    if (rev.len == 0) return null;
-    const snap = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "snapshots", rev });
-    if (dirExists(io, snap)) return snap;
-    allocator.free(snap);
-    return null;
+    return findInstalledPath(allocator, entry, allocator, hasConfigJsonC);
 }
 
 /// True when every required file of the entry exists under `dir_path` and no

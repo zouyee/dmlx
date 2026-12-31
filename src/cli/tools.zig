@@ -37,9 +37,7 @@ pub fn parseBenchmarkArgs(allocator: std.mem.Allocator, args: []const [:0]const 
     while (i < args.len) : (i += 1) {
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--model")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
-            cmd.model_path = try allocator.dupe(u8, value);
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.model_path, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--input-tokens")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.input_tokens = try std.fmt.parseInt(usize, value, 10);
@@ -153,21 +151,13 @@ pub fn parseConvertArgs(allocator: std.mem.Allocator, args: []const [:0]const u8
     while (i < args.len) : (i += 1) {
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--input")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            if (cmd.input_path.len > 0) allocator.free(cmd.input_path);
-            cmd.input_path = try allocator.dupe(u8, value);
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.input_path, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--output")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            if (cmd.output_path.len > 0) allocator.free(cmd.output_path);
-            cmd.output_path = try allocator.dupe(u8, value);
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.output_path, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--from")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            if (cmd.from_format.len > 0) allocator.free(cmd.from_format);
-            cmd.from_format = try allocator.dupe(u8, value);
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.from_format, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--to")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            if (cmd.to_format.len > 0) allocator.free(cmd.to_format);
-            cmd.to_format = try allocator.dupe(u8, value);
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.to_format, try cli_flags.nextFlagValue(flag, args, &i));
         } else {
             std.log.err("unknown convert option: {s}", .{flag});
             return error.UnknownFlag;

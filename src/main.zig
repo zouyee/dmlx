@@ -17,12 +17,10 @@ const root = @import("root.zig");
 const memory = @import("memory.zig");
 const cli_flags = @import("cli_flags.zig");
 
-const benchmark_mod = @import("benchmark.zig");
 const catalog = @import("catalog.zig");
 const pull_mod = @import("pull.zig");
 const doctor_mod = @import("doctor.zig");
 const connect_mod = @import("connect.zig");
-const tui = @import("tui.zig");
 
 const cli_daemon = @import("cli/daemon.zig");
 const cli_chat = @import("cli/chat.zig");
@@ -306,9 +304,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
 
         if (std.mem.eql(u8, flag, "--model")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
-            cmd.model_path = duped;
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.model_path, value);
         } else if (std.mem.eql(u8, flag, "--host")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             const duped = try allocator.dupe(u8, value);
@@ -371,14 +367,8 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             } else {
                 return error.InvalidArgument;
             }
-        } else if (std.mem.eql(u8, flag, "--qsa-topk")) {
-            const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const k = try std.fmt.parseInt(u32, value, 10);
-            if (k != 512 and k != 1024 and k != 2048) {
-                std.log.err("--qsa-topk must be 512, 1024, or 2048 (got {d})", .{k});
-                return error.InvalidArgument;
-            }
-            root.runtime_config.setQsaTopkOverride(k);
+        } else if (try cli_flags.tryApplyRuntimeOverrideFlag(flag, args, &i)) {
+            // Applied process-wide override (--vit-ane / --no-vit-ane / --qsa-topk).
         } else if (std.mem.eql(u8, flag, "--speculative-ngram")) {
             _ = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.speculative_explicit_off = true;
@@ -400,22 +390,14 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--no-speculative")) {
             cmd.speculative_explicit_off = true;
             cmd.speculative_mtp = null;
-        } else if (std.mem.eql(u8, flag, "--vit-ane")) {
-            root.runtime_config.setVitAneOverride(true);
-        } else if (std.mem.eql(u8, flag, "--no-vit-ane")) {
-            root.runtime_config.setVitAneOverride(false);
         } else if (std.mem.eql(u8, flag, "--daemon") or std.mem.eql(u8, flag, "-d")) {
             cmd.daemon = true;
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.expert_packed_dir) |d| allocator.free(d);
-            cmd.expert_packed_dir = duped;
+            try cli_flags.replaceOwnedOptSlice(allocator, &cmd.expert_packed_dir, value);
         } else if (std.mem.eql(u8, flag, "--dspark")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.dspark_dir) |d| allocator.free(d);
-            cmd.dspark_dir = duped;
+            try cli_flags.replaceOwnedOptSlice(allocator, &cmd.dspark_dir, value);
         } else if (cli_flags.isLegacyIgnoredBoolFlag(flag)) {
             // Accepted as no-ops for backward compatibility with older benchmark scripts.
         } else if (cli_flags.isLegacyIgnoredValueFlag(flag)) {

@@ -67,85 +67,53 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
     errdefer for (images.items) |s| allocator.free(s);
 
     var i: usize = 0;
-    while (i < args.len) {
+    while (i < args.len) : (i += 1) {
         const flag = args[i];
         // Allow positional prompt (`dmlx chat "Explain unified memory"`)
         // when --prompt is omitted.
         if (!std.mem.startsWith(u8, flag, "-") and cmd.prompt.len == 0) {
             cmd.prompt = try allocator.dupe(u8, flag);
-            i += 1;
             continue;
         }
-        // Boolean flags don't consume a value.
-        const is_bool = cli_flags.isBooleanFlag(flag, true);
-        if (!is_bool and i + 1 >= args.len) {
-            std.log.err("missing value for option: {s}", .{flag});
-            return error.MissingFlagValue;
-        }
-        const value = if (!is_bool) args[i + 1] else "";
 
         if (std.mem.eql(u8, flag, "--model")) {
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
-            cmd.model_path = duped;
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.model_path, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--prompt")) {
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.prompt.len > 0) allocator.free(cmd.prompt);
-            cmd.prompt = duped;
+            try cli_flags.replaceOwnedSlice(allocator, &cmd.prompt, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--image")) {
-            try images.append(allocator, try allocator.dupe(u8, value));
+            try images.append(allocator, try allocator.dupe(u8, try cli_flags.nextFlagValue(flag, args, &i)));
         } else if (std.mem.eql(u8, flag, "--max-tokens")) {
-            cmd.max_tokens = try std.fmt.parseInt(usize, value, 10);
+            cmd.max_tokens = try std.fmt.parseInt(usize, try cli_flags.nextFlagValue(flag, args, &i), 10);
         } else if (std.mem.eql(u8, flag, "--temperature")) {
-            cmd.temperature = try std.fmt.parseFloat(f32, value);
+            cmd.temperature = try std.fmt.parseFloat(f32, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--top-k")) {
-            cmd.top_k = try std.fmt.parseInt(usize, value, 10);
+            cmd.top_k = try std.fmt.parseInt(usize, try cli_flags.nextFlagValue(flag, args, &i), 10);
         } else if (std.mem.eql(u8, flag, "--top-p")) {
-            cmd.top_p = try std.fmt.parseFloat(f32, value);
+            cmd.top_p = try std.fmt.parseFloat(f32, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--system")) {
-            const duped = try allocator.dupe(u8, value);
+            const duped = try allocator.dupe(u8, try cli_flags.nextFlagValue(flag, args, &i));
             if (cmd.system_prompt_owned) allocator.free(cmd.system_prompt);
             cmd.system_prompt = duped;
             cmd.system_prompt_owned = true;
         } else if (std.mem.eql(u8, flag, "--max-kv-size")) {
-            cmd.max_kv_size = memory.parseMaxKvSize(value) catch return error.InvalidArgument;
+            cmd.max_kv_size = memory.parseMaxKvSize(try cli_flags.nextFlagValue(flag, args, &i)) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.expert_packed_dir) |d| allocator.free(d);
-            cmd.expert_packed_dir = duped;
+            try cli_flags.replaceOwnedOptSlice(allocator, &cmd.expert_packed_dir, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--dspark")) {
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.dspark_dir) |d| allocator.free(d);
-            cmd.dspark_dir = duped;
+            try cli_flags.replaceOwnedOptSlice(allocator, &cmd.dspark_dir, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--seed")) {
-            cmd.seed = try std.fmt.parseInt(u64, value, 10);
+            cmd.seed = try std.fmt.parseInt(u64, try cli_flags.nextFlagValue(flag, args, &i), 10);
         } else if (std.mem.eql(u8, flag, "--raw")) {
             cmd.raw = true;
-        } else if (std.mem.eql(u8, flag, "--vit-ane")) {
-            root.runtime_config.setVitAneOverride(true);
-        } else if (std.mem.eql(u8, flag, "--no-vit-ane")) {
-            root.runtime_config.setVitAneOverride(false);
-        } else if (std.mem.eql(u8, flag, "--qsa-topk")) {
-            const k = std.fmt.parseInt(u32, value, 10) catch {
-                std.log.err("invalid --qsa-topk value: {s} (expected 512, 1024, or 2048)", .{value});
-                return error.InvalidArgument;
-            };
-            if (k != 512 and k != 1024 and k != 2048) {
-                std.log.err("invalid --qsa-topk value: {d} (expected 512, 1024, or 2048)", .{k});
-                return error.InvalidArgument;
-            }
-            root.runtime_config.setQsaTopkOverride(k);
-        } else if (cli_flags.isLegacyIgnoredBoolFlag(flag) or cli_flags.isLegacyIgnoredValueFlag(flag)) {
+        } else if (try cli_flags.tryApplyRuntimeOverrideFlag(flag, args, &i)) {
+            // Applied process-wide override (--vit-ane / --no-vit-ane / --qsa-topk).
+        } else if (cli_flags.isLegacyIgnoredBoolFlag(flag)) {
             // Accepted as no-ops for backward compatibility.
+        } else if (cli_flags.isLegacyIgnoredValueFlag(flag)) {
+            _ = try cli_flags.nextFlagValue(flag, args, &i);
         } else {
             std.log.err("unknown chat option: {s}", .{flag});
             return error.UnknownFlag;
-        }
-
-        if (is_bool) {
-            i += 1;
-        } else {
-            i += 2;
         }
     }
 
@@ -234,10 +202,10 @@ fn runVTableChat(
 
     const seed = cmd.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
     const fallback_stop = [_]u32{eos_token_id};
-    const effective_stops: []const u32 = if (vtable.lifecycle) |lc|
-        (if (lc.stop_tokens.len > 0) lc.stop_tokens else &fallback_stop)
-    else
-        &fallback_stop;
+    const effective_stops: []const u32 = if (vtable.lifecycle) |lc| blk: {
+        const s = lc.effectiveStopTokens();
+        break :blk if (s.len > 0) s else &fallback_stop;
+    } else &fallback_stop;
     const temp = cmd.temperature orelse 0.8;
     const greedy = temp <= 0.0;
 
@@ -261,22 +229,18 @@ fn runVTableChat(
         if (root.generation.isStopToken(next_tok, effective_stops)) break;
         try generated.append(allocator, next_tok);
         if (generated.items.len >= cmd.max_tokens) break;
-        if (greedy and nd.stepSpeculative != null) {
-            const n_emit = try nd.stepSpeculative.?(vtable.ptr, next_tok, &spec_out);
-            if (n_emit == 0) break;
-            for (spec_out[0 .. n_emit - 1]) |tok| {
-                if (root.generation.isStopToken(tok, effective_stops)) break :outer;
-                try generated.append(allocator, tok);
-                if (generated.items.len >= cmd.max_tokens) break :outer;
-            }
-            next_tok = spec_out[n_emit - 1];
-        } else if (!greedy and nd.stepSpeculativeSampled != null) {
-            const n_emit = try nd.stepSpeculativeSampled.?(vtable.ptr, next_tok, .{
+        const spec_emit: ?usize = if (greedy and nd.stepSpeculative != null)
+            try nd.stepSpeculative.?(vtable.ptr, next_tok, &spec_out)
+        else if (!greedy and nd.stepSpeculativeSampled != null)
+            try nd.stepSpeculativeSampled.?(vtable.ptr, next_tok, .{
                 .temperature = temp,
                 .top_k = cmd.top_k,
                 .top_p = cmd.top_p,
                 .rand = prng.random(),
-            }, &spec_out);
+            }, &spec_out)
+        else
+            null;
+        if (spec_emit) |n_emit| {
             if (n_emit == 0) break;
             for (spec_out[0 .. n_emit - 1]) |tok| {
                 if (root.generation.isStopToken(tok, effective_stops)) break :outer;
