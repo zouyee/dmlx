@@ -47,9 +47,9 @@ pub const DmlxPrefillAttnImpl = struct {
     refcount: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
 
     const hd_defines = [3][*:0]const u8{
-        "#define DMLX_PREFILL_ATTN_HD 128",
-        "#define DMLX_PREFILL_ATTN_HD 256",
-        "#define DMLX_PREFILL_ATTN_HD 512",
+        "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_PREFILL_ATTN_HD 128",
+        "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_PREFILL_ATTN_HD 256",
+        "#define DMLX_COMMON_HELPERS_ONLY 1\n#define DMLX_PREFILL_ATTN_HD 512",
     };
 
     pub fn deinit(self: *DmlxPrefillAttnImpl) void {
@@ -77,7 +77,7 @@ pub const DmlxPrefillAttnImpl = struct {
         if (self.pso[qi][hi][oi][gi]) |p| return p;
         const dev = self.dev orelse return null;
         const lib = self.libs[hi] orelse blk: {
-            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], false, shaders.metal_prefill_attn.ptr, true, 3, 1, "metal_prefill_attn") orelse return null;
+            const compiled = shim.compileLibraryWithDefines(dev, hd_defines[hi], true, shaders.metal_prefill_attn.ptr, true, 3, 1, "metal_prefill_attn") orelse return null;
             self.libs[hi] = compiled;
             break :blk compiled;
         };

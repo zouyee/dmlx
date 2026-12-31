@@ -1822,36 +1822,6 @@ inline void dmlx_tree_accept_gpu_impl(
     if (WRITE_DEFERRED) acc_meta[1] = is_seq;
 }
 
-// Generic register-buffered KV row-pair compaction (supports linear and sliding-ring caches).
-template <typename T, typename PathPtr>
-static inline void dmlx_kv_compact_rows_impl(
-    device T* k_buf, device T* v_buf, PathPtr path,
-    int start_pos, int kv_cap, int is_sliding, int stride, int acc_len, int kvh, uint tid
-) {
-    if (int(tid) >= stride || acc_len <= 0 || kv_cap <= 0) return;
-    const int n = min(acc_len, 16);
-    const size_t base = (size_t)kvh * (size_t)kv_cap * (size_t)stride + (size_t)tid;
-    T rk[16], rv[16];
-    for (int i = 0; i < n; ++i) {
-        const int src_pos = start_pos + path[i];
-        if (src_pos < 0 || (!is_sliding && src_pos >= kv_cap)) {
-            rk[i] = T(0);
-            rv[i] = T(0);
-            continue;
-        }
-        const int src_slot = is_sliding ? (src_pos % kv_cap) : src_pos;
-        rk[i] = k_buf[base + (size_t)src_slot * (size_t)stride];
-        rv[i] = v_buf[base + (size_t)src_slot * (size_t)stride];
-    }
-    for (int i = 0; i < n; ++i) {
-        const int dst_pos = start_pos + i;
-        if (dst_pos < 0 || (!is_sliding && dst_pos >= kv_cap)) continue;
-        const int dst_slot = is_sliding ? (dst_pos % kv_cap) : dst_pos;
-        k_buf[base + (size_t)dst_slot * (size_t)stride] = rk[i];
-        v_buf[base + (size_t)dst_slot * (size_t)stride] = rv[i];
-    }
-}
-
 // Shared BF16 KV slab tree-accept compaction (ascending order, no TG scratch needed).
 template <uint HD, bool BUFFER_IN_REGS>
 inline void dmlx_kv_compact_bf16_impl(

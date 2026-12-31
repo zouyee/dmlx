@@ -1772,20 +1772,10 @@ fn verifyTreeBatchImpl(
             }
         } else {
             const depths0 = vc.bufConstPtr(u32, eng.buf_tree_prm[0]);
-            const eff_k: u32 = if (sample_top_k > 0 and sample_top_k <= 32) @intCast(sample_top_k) else 32;
-            const eff_p: f32 = if (sample_top_p > 0.0 and sample_top_p <= 1.0) sample_top_p else 1.0;
             const s0Lu: usize = @intCast(slot_L[0]);
-            for (0..s0Lu) |r| {
-                const p = sample_base_pos + @as(i32, @intCast(depths0[r]));
-                all_rp[r] = .{
-                    .temperature = sample_temp,
-                    .top_p = eff_p,
-                    .top_k = eff_k,
-                    .reject_active = if (reject_rows != null) 1 else 0,
-                    .seed = sample_seed,
-                    .key_pos = @intCast(@max(p, 0)),
-                };
-            }
+            var key_pos: [MAX_L]u64 = undefined;
+            for (0..s0Lu) |r| key_pos[r] = @intCast(@max(sample_base_pos + @as(i32, @intCast(depths0[r])), 0));
+            lmhead_mod.buildRowSampleParams(all_rp[0..s0Lu], sample_temp, sample_top_p, sample_top_k, sample_seed, 0, 0, &key_pos, reject_rows != null);
         }
     }
 

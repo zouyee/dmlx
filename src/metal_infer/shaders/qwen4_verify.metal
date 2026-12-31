@@ -1711,9 +1711,8 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
     if (hk >= 2u || sp >= 16u) return;
 
     const uint h = hk * 8u + sg;
-    const uint qid = lane >> 2u;
-    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint fm = dmlx_mma_fm(lane);
+    const uint fn = dmlx_mma_fn(lane);
     const bool row_ok = (fm < S);
     const uint r_clamped = min(fm, S - 1u);
 

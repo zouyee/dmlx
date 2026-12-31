@@ -37,16 +37,7 @@ pub const WeightKind = enum(i32) {
 };
 
 pub const Gemma4TensorView = vc.TensorView;
-
-pub const Gemma4LinearView = extern struct {
-    w: Gemma4TensorView = .{},
-    scales: Gemma4TensorView = .{},
-    biases: Gemma4TensorView = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-    group_size: i32 = 64,
-    weight_kind: i32 = @intFromEnum(WeightKind.q4),
-};
+pub const Gemma4LinearView = vc.LinearView;
 
 pub const Gemma4LayerDesc = extern struct {
     is_sliding: i32 = 1,
@@ -164,16 +155,6 @@ const G4TreeSdpaParamsHost = extern struct {
     out_is_f16: i32,
 };
 
-const G4CommitKvParamsHost = extern struct {
-    n_kv_heads: i32,
-    head_dim: i32,
-    kv_cap: i32,
-    start_pos: i32,
-    is_sliding: i32,
-    acc_len: i32,
-    kv_fmt: i32,
-};
-
 const G4LinearBuf = vc.LinearBuf;
 
 const G4LayerBuf = struct {
@@ -241,8 +222,6 @@ const Gemma4EngineImpl = struct {
     p_tree_flash_shared_hd512_keqv: ?*anyopaque = null,
     p_tree_sdpa_mma_hd256: ?*anyopaque = null,
     p_tree_sdpa_mma_hd512: ?*anyopaque = null,
-    p_commit_tree_kv: ?*anyopaque = null,
-    p_commit_tree_kv_gpu: ?*anyopaque = null,
     p_tree_accept_batch: ?*anyopaque = null,
     p_softcap: ?*anyopaque = null,
     p_f32_linear: ?*anyopaque = null,
@@ -413,20 +392,7 @@ fn ensureG4Scratch(e: *Gemma4EngineImpl, need_q_f32_rows: i32, need_kv_f32: bool
 }
 
 fn wrapLinear(dev: *anyopaque, v: Gemma4LinearView, rl: *vc.ResidencyList, out: *G4LinearBuf) bool {
-    out.* = .{
-        .k = v.k,
-        .n = v.n,
-        .weight_kind = v.weight_kind,
-    };
-    if (v.w.ptr == null or v.w.nbytes == 0) return false;
-    out.w = vc.wrapPtr(dev, v.w.ptr, v.w.nbytes, rl);
-    if (out.w.buf == null) return false;
-    if (v.weight_kind == @intFromEnum(WeightKind.q4)) {
-        if (v.scales.ptr == null or v.biases.ptr == null) return false;
-        out.scales = vc.wrapPtr(dev, v.scales.ptr, v.scales.nbytes, rl);
-        out.biases = vc.wrapPtr(dev, v.biases.ptr, v.biases.nbytes, rl);
-        if (out.scales.buf == null or out.biases.buf == null) return false;
-    }
+    out.* = vc.wrapLinearView(dev, v, rl, .{}) orelse return false;
     return true;
 }
 
@@ -943,41 +909,24 @@ fn encodeCommitSlotBatch(
     path_off: usize,
     meta_off: ?usize,
 ) void {
-    const pso = if (meta_off != null) e.p_commit_tree_kv_gpu else e.p_commit_tree_kv;
-    const kv_arr = e.kv_slots[slot].?;
-    var li: usize = 0;
-    while (li < e.layers.len) {
-        const chunk = @min(e.layers.len - li, 64);
-        var params_arr: [64]G4CommitKvParamsHost = undefined;
-        var dispatches: [64]shim.Dispatch = undefined;
-        for (0..chunk) |bi| {
-            const lb = &e.layers[li + bi];
-            const kv = &kv_arr[li + bi];
-            params_arr[bi] = .{
-                .n_kv_heads = lb.num_kv_heads,
-                .head_dim = lb.head_dim,
-                .kv_cap = kv.kv_cap,
-                .start_pos = start_pos,
-                .is_sliding = lb.is_sliding,
-                .acc_len = acc_len,
-                .kv_fmt = @intFromEnum(kv.format),
-            };
-            dispatches[bi] = .{
-                .pso = pso,
-                .grid = .{ @intCast(lb.num_kv_heads), 1, 1 },
-                .tg = .{ @intCast(lb.head_dim), 1, 1 },
-            };
-            dispatches[bi].setBuf(0, kv.k_data, 0);
-            dispatches[bi].setBuf(1, kv.k_meta orelse e.b_dummy, 0);
-            dispatches[bi].setBuf(2, kv.v_data, 0);
-            dispatches[bi].setBuf(3, kv.v_meta orelse e.b_dummy, 0);
-            dispatches[bi].setBuf(4, e.b_acc_path, path_off);
-            dispatches[bi].setBytes(5, &params_arr[bi]);
-            if (meta_off) |mo| dispatches[bi].setBuf(6, e.b_acc_meta, mo);
+    const Ctx = struct { layers: []const G4LayerBuf, kv: []const kv_cache.KvLayer };
+    const getLayer = struct {
+        fn f(c: Ctx, li: usize) kv_cache.CompactLayerSpec {
+            return .{ .kv = &c.kv[li], .n_kv_heads = c.layers[li].num_kv_heads, .head_dim = c.layers[li].head_dim };
         }
-        shim.dispatchBatch(enc, dispatches[0..chunk]);
-        li += chunk;
-    }
+    }.f;
+    e.kv_psos.encodeCompactDenseBatch(
+        enc,
+        e.layers.len,
+        Ctx{ .layers = e.layers, .kv = e.kv_slots[slot].? },
+        getLayer,
+        start_pos,
+        acc_len,
+        e.b_acc_path,
+        path_off,
+        e.b_acc_meta,
+        meta_off,
+    );
 }
 
 fn encodeEmbedAndFirstNorm(
@@ -1447,7 +1396,7 @@ fn forwardCore(
     const logit_row_off: i32 = if (logits_last_only != 0) (n_tokens - 1) else 0;
     const fuse_gpu_commit = (token_ids != null and parents != null and !want_logits and want_argmax and
         gpu_commit_cap_out > 0 and n_tokens <= 16 and e.full_attn_kv_bits != 4 and
-        e.p_tree_accept_batch != null and e.p_commit_tree_kv_gpu != null);
+        e.p_tree_accept_batch != null and e.kv_psos.pso_compact_dense_gpu != null);
     if (fuse_gpu_commit) {
         vc.copyToBuf(e.b_verify_parents, 0, std.mem.sliceAsBytes(parents.?[0..ntu]));
     }
@@ -1586,8 +1535,6 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
         .{ .field = "p_tree_flash_shared_hd512_keqv", .kernel = "g4_tree_flash_split_shared_hd512_keqv", .required = false },
         .{ .field = "p_tree_sdpa_mma_hd256", .kernel = "g4_tree_sdpa_split_mma_hd256", .required = false },
         .{ .field = "p_tree_sdpa_mma_hd512", .kernel = "g4_tree_sdpa_split_mma_hd512", .required = false },
-        .{ .field = "p_commit_tree_kv", .kernel = "g4_commit_tree_kv" },
-        .{ .field = "p_commit_tree_kv_gpu", .kernel = "g4_commit_tree_kv_gpu" },
         .{ .field = "p_tree_accept_batch", .kernel = "dmlx_tree_accept_batch_gpu" },
         .{ .field = "p_softcap", .kernel = "g4_logit_softcap_f32" },
         .{ .field = "p_f32_linear", .kernel = "g4_f32_linear" },
@@ -1807,72 +1754,12 @@ pub export fn gemma4_native_set_tap_layers(
     const e = asEngine(e_opt) orelse return -1;
     if (tap_count < 0 or tap_count > @as(i32, G4_MAX_TAPS)) return -1;
     if (tap_count > 0 and tap_layers == null) return -1;
-    if (tap_count == 0) {
-        if (e.b_taps_bf16 != null or e.b_taps_f32 != null) {
-            vc.drainQueue(e.queue);
-            if (e.residency_set) |rset| {
-                var dirty = false;
-                if (e.b_taps_bf16) |b| {
-                    mtl.dmlx_mtl_residency_remove(rset, b);
-                    dirty = true;
-                }
-                if (e.b_taps_f32) |b| {
-                    mtl.dmlx_mtl_residency_remove(rset, b);
-                    dirty = true;
-                }
-                if (dirty) mtl.dmlx_mtl_residency_commit(rset);
-            }
-            shim.release(&e.b_taps_bf16);
-            shim.release(&e.b_taps_f32);
-        }
-        e.tap_count = 0;
-        return 0;
-    }
     const tcu: usize = @intCast(tap_count);
     const hu: usize = @intCast(e.H);
-    const bf16_need = G4_MAX_BATCH * tcu * hu * @sizeOf(u16);
-    const f32_need = G4_MAX_LOGIT_ROWS * tcu * hu * @sizeOf(f32);
-    const need_new_bf16 = e.b_taps_bf16 == null or mtl.dmlx_mtl_buf_length(e.b_taps_bf16) < bf16_need;
-    const need_new_f32 = e.b_taps_f32 == null or mtl.dmlx_mtl_buf_length(e.b_taps_f32) < f32_need;
-
-    var next_bf16: ?*anyopaque = null;
-    var next_f32: ?*anyopaque = null;
-    if (need_new_bf16) {
-        next_bf16 = vc.allocShared(e.dev.?, bf16_need, null) orelse return -2;
-    }
-    if (need_new_f32) {
-        next_f32 = vc.allocShared(e.dev.?, f32_need, null) orelse {
-            shim.release(&next_bf16);
-            return -2;
-        };
-    }
-
-    if ((next_bf16 != null and e.b_taps_bf16 != null) or (next_f32 != null and e.b_taps_f32 != null)) {
-        vc.drainQueue(e.queue);
-    }
-
-    const old_bf16 = if (next_bf16 != null) e.b_taps_bf16 else null;
-    const old_f32 = if (next_f32 != null) e.b_taps_f32 else null;
-    if (next_bf16) |nb| e.b_taps_bf16 = nb;
-    if (next_f32) |nf| e.b_taps_f32 = nf;
-
-    if (e.residency_set) |rset| {
-        var dirty = false;
-        if (next_bf16) |nb| {
-            if (old_bf16) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
-            mtl.dmlx_mtl_residency_add(rset, nb);
-            dirty = true;
-        }
-        if (next_f32) |nf| {
-            if (old_f32) |of| mtl.dmlx_mtl_residency_remove(rset, of);
-            mtl.dmlx_mtl_residency_add(rset, nf);
-            dirty = true;
-        }
-        if (dirty) mtl.dmlx_mtl_residency_commit(rset);
-    }
-    if (old_bf16) |ob| mtl.dmlx_mtl_release(ob);
-    if (old_f32) |of| mtl.dmlx_mtl_release(of);
-
+    const bf16_need = if (tcu > 0) G4_MAX_BATCH * tcu * hu * @sizeOf(u16) else 0;
+    const f32_need = if (tcu > 0) G4_MAX_LOGIT_ROWS * tcu * hu * @sizeOf(f32) else 0;
+    if (!vc.reconfigureResidencyBuf(e.dev.?, e.queue, e.residency_set, &e.b_taps_bf16, bf16_need, false)) return -2;
+    if (!vc.reconfigureResidencyBuf(e.dev.?, e.queue, e.residency_set, &e.b_taps_f32, f32_need, false)) return -2;
     e.tap_count = tap_count;
     for (0..tcu) |i| e.tap_layers[i] = tap_layers.?[i];
     return 0;
@@ -2057,7 +1944,7 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     }
 
     const fuse_gpu_commit = (cap_a > 0 and cap_b > 0 and e.full_attn_kv_bits != 4 and
-        e.p_tree_accept_batch != null and e.p_commit_tree_kv_gpu != null);
+        e.p_tree_accept_batch != null and e.kv_psos.pso_compact_dense_gpu != null);
     if (fuse_gpu_commit) {
         const vp = vc.bufPtr(i32, e.b_verify_parents);
         @memcpy(vp[0..nau], parents_a[0..nau]);
@@ -2493,25 +2380,7 @@ pub export fn gemma4_native_snapshot_kv(
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS) or valid_len < 0) return null;
     waitPendingCommit(e);
     const kv_arr = e.kv_slots[@intCast(slot)] orelse return null;
-    const nl = e.layers.len;
-    const STACK_MAX = 128;
-    var stack_ptrs: [STACK_MAX]*const kv_cache.KvLayer = undefined;
-    var stack_heads: [STACK_MAX]i32 = undefined;
-    var stack_hds: [STACK_MAX]i32 = undefined;
-    const alloc = std.heap.c_allocator;
-    const use_heap = nl > STACK_MAX;
-    const ptrs = if (use_heap) (alloc.alloc(*const kv_cache.KvLayer, nl) catch return null) else stack_ptrs[0..nl];
-    defer if (use_heap) alloc.free(ptrs);
-    const heads = if (use_heap) (alloc.alloc(i32, nl) catch return null) else stack_heads[0..nl];
-    defer if (use_heap) alloc.free(heads);
-    const hds = if (use_heap) (alloc.alloc(i32, nl) catch return null) else stack_hds[0..nl];
-    defer if (use_heap) alloc.free(hds);
-    for (0..nl) |li| {
-        ptrs[li] = &kv_arr[li];
-        heads[li] = e.layers[li].num_kv_heads;
-        hds[li] = e.layers[li].head_dim;
-    }
-    return @ptrCast(kv_cache.KvSnapshot.captureHetero(ptrs, heads, hds, valid_len) orelse return null);
+    return @ptrCast(kv_cache.KvSnapshot.captureHeteroSlice(G4LayerBuf, kv_arr, e.layers, valid_len) orelse return null);
 }
 
 pub export fn gemma4_native_restore_kv(
@@ -2526,27 +2395,7 @@ pub export fn gemma4_native_restore_kv(
     waitPendingCommit(e);
     if (e.kv_slots[su] == null and !allocKvSlot(e, slot, null)) return -2;
     if (snap.valid_len > 0 and !ensureKvSlotCap(e, slot, snap.valid_len)) return -2;
-
-    const kv_arr = e.kv_slots[su].?;
-    const nl = e.layers.len;
-    const STACK_MAX = 128;
-    var stack_ptrs: [STACK_MAX]*kv_cache.KvLayer = undefined;
-    var stack_heads: [STACK_MAX]i32 = undefined;
-    var stack_hds: [STACK_MAX]i32 = undefined;
-    const alloc = std.heap.c_allocator;
-    const use_heap = nl > STACK_MAX;
-    const ptrs = if (use_heap) (alloc.alloc(*kv_cache.KvLayer, nl) catch return -2) else stack_ptrs[0..nl];
-    defer if (use_heap) alloc.free(ptrs);
-    const heads = if (use_heap) (alloc.alloc(i32, nl) catch return -2) else stack_heads[0..nl];
-    defer if (use_heap) alloc.free(heads);
-    const hds = if (use_heap) (alloc.alloc(i32, nl) catch return -2) else stack_hds[0..nl];
-    defer if (use_heap) alloc.free(hds);
-    for (0..nl) |li| {
-        ptrs[li] = &kv_arr[li];
-        heads[li] = e.layers[li].num_kv_heads;
-        hds[li] = e.layers[li].head_dim;
-    }
-    if (!snap.restoreHetero(ptrs, heads, hds)) return -3;
+    if (!snap.restoreHeteroSlice(G4LayerBuf, e.kv_slots[su].?, e.layers)) return -3;
     e.slot_valid_len[su] = snap.valid_len;
     return 0;
 }

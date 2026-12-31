@@ -293,6 +293,22 @@ fn copyRows(
     }
 }
 
+pub const CompactDenseKvParams = extern struct {
+    n_kv_heads: i32,
+    head_dim: i32,
+    kv_cap: i32,
+    start_pos: i32,
+    is_sliding: i32,
+    acc_len: i32,
+    kv_fmt: i32,
+};
+
+pub const CompactLayerSpec = struct {
+    kv: *const KvLayer,
+    n_kv_heads: i32,
+    head_dim: i32,
+};
+
 pub const KvPipelines = struct {
     pso_write_bf16: ?*anyopaque = null,
     pso_write_q4_gs32: ?*anyopaque = null,
@@ -300,6 +316,8 @@ pub const KvPipelines = struct {
     pso_flash_bf16: ?*anyopaque = null,
     pso_flash_q4_gs32: ?*anyopaque = null,
     pso_flash_q8_gs32: ?*anyopaque = null,
+    pso_compact_dense: ?*anyopaque = null,
+    pso_compact_dense_gpu: ?*anyopaque = null,
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, tag: [*:0]const u8) !KvPipelines {
         var p = KvPipelines{};
@@ -310,6 +328,8 @@ pub const KvPipelines = struct {
             .{ .field = "pso_flash_bf16", .kernel = "dmlx_kv_flash_split_bf16" },
             .{ .field = "pso_flash_q4_gs32", .kernel = "dmlx_kv_flash_split_q4_gs32" },
             .{ .field = "pso_flash_q8_gs32", .kernel = "dmlx_kv_flash_split_q8_gs32" },
+            .{ .field = "pso_compact_dense", .kernel = "dmlx_kv_compact_dense" },
+            .{ .field = "pso_compact_dense_gpu", .kernel = "dmlx_kv_compact_dense_gpu" },
         }, tag)) {
             p.deinit();
             return error.KvPipelineBuildFailed;
@@ -391,6 +411,62 @@ pub const KvPipelines = struct {
                 grid,
                 .{ 32, 1, 1 },
             ),
+        }
+    }
+
+    /// Batched hazard-free TG-staged tree KV compaction across dense BF16/Q4_GS32/Q8_GS32
+    /// layers. When `meta_off != null`, dispatches `dmlx_kv_compact_dense_gpu` which
+    /// early-exits on sequential paths (`acc_meta[1] != 0`).
+    pub fn encodeCompactDenseBatch(
+        self: *const KvPipelines,
+        enc: *anyopaque,
+        num_layers: usize,
+        ctx: anytype,
+        comptime getLayer: fn (@TypeOf(ctx), usize) CompactLayerSpec,
+        start_pos: i32,
+        acc_len: i32,
+        acc_path_buf: ?*anyopaque,
+        path_off: usize,
+        acc_meta_buf: ?*anyopaque,
+        meta_off: ?usize,
+    ) void {
+        const pso = if (meta_off != null) self.pso_compact_dense_gpu else self.pso_compact_dense;
+        var li: usize = 0;
+        while (li < num_layers) {
+            const chunk = @min(num_layers - li, 64);
+            var params_arr: [64]CompactDenseKvParams = undefined;
+            var dispatches: [64]shim.Dispatch = undefined;
+            var n_disp: usize = 0;
+            for (0..chunk) |bi| {
+                const spec = getLayer(ctx, li + bi);
+                const kv = spec.kv;
+                if (kv.k_data == null or kv.format == .hadamard_q8) continue;
+                params_arr[n_disp] = .{
+                    .n_kv_heads = spec.n_kv_heads,
+                    .head_dim = spec.head_dim,
+                    .kv_cap = kv.kv_cap,
+                    .start_pos = start_pos,
+                    .is_sliding = kv.is_sliding,
+                    .acc_len = acc_len,
+                    .kv_fmt = @intFromEnum(kv.format),
+                };
+                var d = shim.Dispatch{
+                    .pso = pso,
+                    .grid = .{ @intCast(spec.n_kv_heads), 1, 1 },
+                    .tg = .{ @intCast(spec.head_dim), 1, 1 },
+                };
+                d.setBuf(0, kv.k_data, 0);
+                d.setBuf(1, kv.k_meta orelse kv.k_data, 0);
+                d.setBuf(2, kv.v_data, 0);
+                d.setBuf(3, kv.v_meta orelse kv.v_data, 0);
+                d.setBuf(4, acc_path_buf, path_off);
+                d.setBytes(5, &params_arr[n_disp]);
+                if (meta_off) |mo| d.setBuf(6, acc_meta_buf, mo);
+                dispatches[n_disp] = d;
+                n_disp += 1;
+            }
+            if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
+            li += chunk;
         }
     }
 };
@@ -676,13 +752,32 @@ pub const KvSnapshot = struct {
         return captureImpl(ptrs[0..items.len], n_kv_heads, head_dim, null, null, valid_len);
     }
 
-    pub fn captureHetero(
-        layers: []const *const KvLayer,
-        n_kv_heads: []const i32,
-        head_dims: []const i32,
+    pub fn captureHeteroSlice(
+        comptime MetaT: type,
+        kv_arr: []const KvLayer,
+        meta: []const MetaT,
         valid_len: i32,
     ) ?*KvSnapshot {
-        return captureImpl(layers, 0, 0, n_kv_heads, head_dims, valid_len);
+        const nl = kv_arr.len;
+        if (nl == 0 or nl != meta.len) return null;
+        const STACK_MAX = 128;
+        var stack_ptrs: [STACK_MAX]*const KvLayer = undefined;
+        var stack_heads: [STACK_MAX]i32 = undefined;
+        var stack_hds: [STACK_MAX]i32 = undefined;
+        const alloc = std.heap.c_allocator;
+        const use_heap = nl > STACK_MAX;
+        const ptrs = if (use_heap) (alloc.alloc(*const KvLayer, nl) catch return null) else stack_ptrs[0..nl];
+        defer if (use_heap) alloc.free(ptrs);
+        const heads = if (use_heap) (alloc.alloc(i32, nl) catch return null) else stack_heads[0..nl];
+        defer if (use_heap) alloc.free(heads);
+        const hds = if (use_heap) (alloc.alloc(i32, nl) catch return null) else stack_hds[0..nl];
+        defer if (use_heap) alloc.free(hds);
+        for (0..nl) |li| {
+            ptrs[li] = &kv_arr[li];
+            heads[li] = meta[li].num_kv_heads;
+            hds[li] = meta[li].head_dim;
+        }
+        return captureImpl(ptrs, 0, 0, heads, hds, valid_len);
     }
 
     fn restoreImpl(
@@ -765,13 +860,32 @@ pub const KvSnapshot = struct {
         return self.restoreImpl(ptrs[0..items.len], n_kv_heads, head_dim, null, null);
     }
 
-    pub fn restoreHetero(
+    pub fn restoreHeteroSlice(
         self: *const KvSnapshot,
-        layers: []const *KvLayer,
-        n_kv_heads: []const i32,
-        head_dims: []const i32,
+        comptime MetaT: type,
+        kv_arr: []KvLayer,
+        meta: []const MetaT,
     ) bool {
-        return self.restoreImpl(layers, 0, 0, n_kv_heads, head_dims);
+        const nl = kv_arr.len;
+        if (nl == 0 or nl != meta.len) return false;
+        const STACK_MAX = 128;
+        var stack_ptrs: [STACK_MAX]*KvLayer = undefined;
+        var stack_heads: [STACK_MAX]i32 = undefined;
+        var stack_hds: [STACK_MAX]i32 = undefined;
+        const alloc = std.heap.c_allocator;
+        const use_heap = nl > STACK_MAX;
+        const ptrs = if (use_heap) (alloc.alloc(*KvLayer, nl) catch return false) else stack_ptrs[0..nl];
+        defer if (use_heap) alloc.free(ptrs);
+        const heads = if (use_heap) (alloc.alloc(i32, nl) catch return false) else stack_heads[0..nl];
+        defer if (use_heap) alloc.free(heads);
+        const hds = if (use_heap) (alloc.alloc(i32, nl) catch return false) else stack_hds[0..nl];
+        defer if (use_heap) alloc.free(hds);
+        for (0..nl) |li| {
+            ptrs[li] = &kv_arr[li];
+            heads[li] = meta[li].num_kv_heads;
+            hds[li] = meta[li].head_dim;
+        }
+        return self.restoreImpl(ptrs, 0, 0, heads, hds);
     }
 
     const SERIAL_MAGIC: u32 = 0x4B56_534E; // "KVSN"

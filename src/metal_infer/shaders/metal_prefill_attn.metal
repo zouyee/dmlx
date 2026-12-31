@@ -1,6 +1,4 @@
-#include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-using namespace metal;
 
 struct DmlxPrefillAttnParams {
     uint S;
@@ -102,9 +100,8 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
     const bool head_ok = (h < (hk + 1u) * p.gqa_ratio) && (h < p.n_heads);
     const uint h_clamped = min(h, p.n_heads - 1u);
 
-    const uint qid = lane >> 2u;
-    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint fm = dmlx_mma_fm(lane);
+    const uint fn = dmlx_mma_fn(lane);
     const uint row = row0 + fm;
     const bool row_ok = (row < p.S) && head_ok;
     const uint r_clamped = min(row, p.S - 1u);
@@ -157,21 +154,7 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_matrix<float, 8, 8> sf[KT];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
-
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            simdgroup_matrix<bfloat, 8, 8> qb;
-            qb.thread_elements()[0] = q_reg[d][0];
-            qb.thread_elements()[1] = q_reg[d][1];
-            #pragma clang loop unroll(full)
-            for (uint t = 0u; t < KT; ++t) {
-                simdgroup_matrix<bfloat, 8, 8> kb;
-                simdgroup_load(kb, ks + (t * 8u) * LDK + d_off + d * 8u, LDK, ulong2(0), true);
-                simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
-            }
-        }
+        dmlx_mma_qk_8x8<KT, DF, LDK>(q_reg, ks + d_off, sf);
 
         if (SPLIT_D) {
             #pragma clang loop unroll(full)
@@ -202,31 +185,8 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
                 tmax = max(tmax, s);
             }
         }
-        tmax = max(tmax, simd_shuffle_xor(tmax, 1));
-        tmax = max(tmax, simd_shuffle_xor(tmax, 8));
-        const float nm = max(m, tmax);
-        const bool valid_m = (nm > -1e30f);
-        const float f = valid_m ? fast::exp2(m - nm) : 0.0f;
-        float psum = 0.0f;
         simdgroup_matrix<bfloat, 8, 8> pb[KT];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            #pragma clang loop unroll(full)
-            for (uint e = 0u; e < 2u; ++e) {
-                const float pv = valid_m ? fast::exp2(sf[t].thread_elements()[e] - nm) : 0.0f;
-                pb[t].thread_elements()[e] = bfloat(pv);
-                psum += pv;
-            }
-        }
-        psum += simd_shuffle_xor(psum, 1);
-        psum += simd_shuffle_xor(psum, 8);
-        m = nm;
-        l = l * f + psum;
-        #pragma clang loop unroll(full)
-        for (uint d = 0u; d < DF; ++d) {
-            of[d].thread_elements()[0] *= f;
-            of[d].thread_elements()[1] *= f;
-        }
+        dmlx_mma_online_softmax_rescale_8x8<KT, DF>(sf, tmax, m, l, pb, of);
 
         if (SPLIT_D && p.k_eq_v == 0u) {
             for (uint i = tid; i < TOTAL_V4; i += nt) {
@@ -242,15 +202,7 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
         }
 
         const threadgroup bfloat *v_stage = SPLIT_D ? ks : vs;
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < KT; ++t) {
-            #pragma clang loop unroll(full)
-            for (uint d = 0u; d < DF; ++d) {
-                simdgroup_matrix<bfloat, 8, 8> vb;
-                simdgroup_load(vb, v_stage + (t * 8u) * LDK + d_off + d * 8u, LDK);
-                simdgroup_multiply_accumulate(of[d], pb[t], vb, of[d]);
-            }
-        }
+        dmlx_mma_pv_8x8<KT, DF, LDK>(pb, v_stage + d_off, of);
         if (j0 + BK < jend) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 

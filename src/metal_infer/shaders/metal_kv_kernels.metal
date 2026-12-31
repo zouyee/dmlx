@@ -406,6 +406,128 @@ kernel void dmlx_kv_flash_split_q8_gs32(
     dmlx_kv_flash_split_core<2, false>(q_buf, k_q8, k_sb, v_q8, v_sb, part_o, part_ml,
         nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
 }
+
+struct DmlxCompactDenseKvParams {
+    int n_kv_heads;
+    int head_dim;
+    int kv_cap;
+    int start_pos;
+    int is_sliding;
+    int acc_len;
+    int kv_fmt; // 0=BF16, 1=Q4_GS32, 2=Q8_GS32
+};
+
+template <typename ElemT>
+static inline void dmlx_compact_plane_tpl(
+    device ElemT *buf,
+    device uint *meta_u32,
+    threadgroup ElemT *tg_buf,
+    threadgroup uint *tg_meta,
+    device const int *acc_path,
+    size_t head_slot_base,
+    int row_stride,
+    int n_groups,
+    int start_pos,
+    int kv_cap,
+    int is_sliding,
+    int acc_len,
+    uint d,
+    bool do_data,
+    bool do_meta,
+    uint meta_col)
+{
+    const int n = min(max(acc_len, 0), 16);
+    if (kv_cap <= 0 || n <= 0) return;
+    for (int i = 0; i < n; ++i) {
+        const int src_p = start_pos + acc_path[i];
+        const bool ok = (src_p >= 0) && (is_sliding != 0 || src_p < kv_cap);
+        const size_t s_idx = head_slot_base + (size_t)(ok ? (is_sliding ? (src_p % kv_cap) : src_p) : 0);
+        if (do_data) tg_buf[(size_t)i * (size_t)row_stride + (size_t)d] = ok ? buf[s_idx * (size_t)row_stride + (size_t)d] : ElemT(0);
+        if (do_meta) tg_meta[(size_t)i * (size_t)n_groups + (size_t)meta_col] = ok ? meta_u32[s_idx * (size_t)n_groups + (size_t)meta_col] : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    for (int i = 0; i < n; ++i) {
+        const int dst_p = start_pos + i;
+        if (dst_p < 0 || (!is_sliding && dst_p >= kv_cap)) continue;
+        const size_t d_idx = head_slot_base + (size_t)(is_sliding ? (dst_p % kv_cap) : dst_p);
+        if (do_data) buf[d_idx * (size_t)row_stride + (size_t)d] = tg_buf[(size_t)i * (size_t)row_stride + (size_t)d];
+        if (do_meta) meta_u32[d_idx * (size_t)n_groups + (size_t)meta_col] = tg_meta[(size_t)i * (size_t)n_groups + (size_t)meta_col];
+    }
+}
+
+// Stage one KV plane at a time through threadgroup memory (17 KB total for hd<=512)
+// so tree compaction uses zero thread-local arrays and avoids Metal AIR bfloat2
+// dynamic-array stack-spill miscompilations across barriers on Q8/Q4 metadata.
+inline void dmlx_kv_compact_dense_body(
+    device void *k_data_raw,
+    device bfloat2 *k_meta,
+    device void *v_data_raw,
+    device bfloat2 *v_meta,
+    device const int *acc_path,
+    constant DmlxCompactDenseKvParams &p,
+    int acc_len,
+    uint kvh,
+    uint d,
+    threadgroup uint *tg_u32,
+    threadgroup uint *tg_meta)
+{
+    if (int(kvh) >= p.n_kv_heads || acc_len <= 0 || p.head_dim > 512) return;
+    const size_t head_slot_base = (size_t)kvh * (size_t)p.kv_cap;
+    const int n_groups = p.head_dim >> 5;
+    const bool valid_d = (int(d) < p.head_dim);
+
+    for (int plane = 0; plane < 2; ++plane) {
+        device void *data_raw = (plane == 0) ? k_data_raw : v_data_raw;
+        device uint *meta_u32 = (device uint *)((plane == 0) ? k_meta : v_meta);
+        if (p.kv_fmt == 0) {
+            dmlx_compact_plane_tpl((device ushort *)data_raw, meta_u32, (threadgroup ushort *)tg_u32, tg_meta,
+                acc_path, head_slot_base, p.head_dim, n_groups, p.start_pos, p.kv_cap, p.is_sliding, acc_len, d, valid_d, false, 0u);
+        } else if (p.kv_fmt == 2) {
+            dmlx_compact_plane_tpl((device uchar *)data_raw, meta_u32, (threadgroup uchar *)tg_u32, tg_meta,
+                acc_path, head_slot_base, p.head_dim, n_groups, p.start_pos, p.kv_cap, p.is_sliding, acc_len, d, valid_d, valid_d && ((d & 31u) == 0u), d >> 5u);
+        } else {
+            const int n_words = p.head_dim >> 3;
+            dmlx_compact_plane_tpl((device uint *)data_raw, meta_u32, tg_u32, tg_meta,
+                acc_path, head_slot_base, n_words, n_groups, p.start_pos, p.kv_cap, p.is_sliding, acc_len, d, int(d) < n_words, int(d) < n_groups, d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Hazard-free tree KV compaction on GPU (BF16 / Q4_GS32 / Q8_GS32).
+// Grid: (n_kv_heads, 1, 1), TG: (head_dim, 1, 1).
+kernel void dmlx_kv_compact_dense(
+    device void *k_data_raw              [[buffer(0)]],
+    device bfloat2 *k_meta               [[buffer(1)]],
+    device void *v_data_raw              [[buffer(2)]],
+    device bfloat2 *v_meta               [[buffer(3)]],
+    device const int *acc_path           [[buffer(4)]],
+    constant DmlxCompactDenseKvParams &p [[buffer(5)]],
+    uint kvh                             [[threadgroup_position_in_grid]],
+    uint d                               [[thread_index_in_threadgroup]])
+{
+    threadgroup uint tg_u32[16 * 256];
+    threadgroup uint tg_meta[16 * 16];
+    dmlx_kv_compact_dense_body(k_data_raw, k_meta, v_data_raw, v_meta, acc_path, p, min(p.acc_len, 16), kvh, d, tg_u32, tg_meta);
+}
+
+// Single-CB GPU-chained tree KV compaction (early-exits when acc_meta[1] != 0 sequential).
+kernel void dmlx_kv_compact_dense_gpu(
+    device void *k_data_raw              [[buffer(0)]],
+    device bfloat2 *k_meta               [[buffer(1)]],
+    device void *v_data_raw              [[buffer(2)]],
+    device bfloat2 *v_meta               [[buffer(3)]],
+    device const int *acc_path           [[buffer(4)]],
+    constant DmlxCompactDenseKvParams &p [[buffer(5)]],
+    device const uint *acc_meta          [[buffer(6)]], // [0]=acc_len, [1]=is_seq
+    uint kvh                             [[threadgroup_position_in_grid]],
+    uint d                               [[thread_index_in_threadgroup]])
+{
+    if (acc_meta[1] != 0u) return;
+    threadgroup uint tg_u32[16 * 256];
+    threadgroup uint tg_meta[16 * 16];
+    dmlx_kv_compact_dense_body(k_data_raw, k_meta, v_data_raw, v_meta, acc_path, p, min(int(acc_meta[0]), 16), kvh, d, tg_u32, tg_meta);
+}
 #endif // !DMLX_KV_PAGED_ONLY
 
 #ifndef DMLX_KV_DENSE_ONLY
@@ -1451,9 +1573,8 @@ kernel void dmlx_kv_paged_prefill_mma_tpl(
     const bool head_ok = (h < (hk + 1u) * p.gqa_ratio) && (h < p.n_heads);
     const uint h_clamped = min(h, p.n_heads - 1u);
 
-    const uint qid = lane >> 2u;
-    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint fm = dmlx_mma_fm(lane);
+    const uint fn = dmlx_mma_fn(lane);
     const uint row = row0 + fm;
     const bool row_ok = (row < p.S) && head_ok;
     const uint r_clamped = min(row, p.S - 1u);

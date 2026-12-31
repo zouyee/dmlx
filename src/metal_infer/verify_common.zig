@@ -321,6 +321,77 @@ pub fn replaceResidencyBuf(rset: ?*anyopaque, slot: *?*anyopaque, new_buf: *anyo
     if (old) |ob| mtl.dmlx_mtl_release(ob);
 }
 
+/// Resizes or frees a residency-tracked Metal buffer in place. When `need_bytes == 0`,
+/// drains `queue`, detaches residency, and releases `slot`. When `need_bytes > current`,
+/// allocates a fresh buffer, drains `queue` if replacing an existing buffer, updates
+/// residency, and releases the old buffer.
+pub fn reconfigureResidencyBuf(
+    dev: *anyopaque,
+    queue: ?*anyopaque,
+    rset: ?*anyopaque,
+    slot: *?*anyopaque,
+    need_bytes: usize,
+    private: bool,
+) bool {
+    if (need_bytes == 0) {
+        if (slot.*) |old| {
+            drainQueue(queue);
+            if (rset) |r| {
+                mtl.dmlx_mtl_residency_remove(r, old);
+                mtl.dmlx_mtl_residency_commit(r);
+            }
+            shim.release(slot);
+        }
+        return true;
+    }
+    if (slot.* != null and mtl.dmlx_mtl_buf_length(slot.*) >= need_bytes) return true;
+    const next = shim.allocBuf(dev, need_bytes, private) orelse return false;
+    if (slot.* != null) drainQueue(queue);
+    replaceResidencyBuf(rset, slot, next);
+    return true;
+}
+
+pub const WrapLinearOptions = struct {
+    allow_zero_bias: bool = false,
+    copy_f32: bool = false,
+};
+
+pub fn wrapLinearView(dev: *anyopaque, lv: LinearView, res: ?*ResidencyList, opts: WrapLinearOptions) ?LinearBuf {
+    var lb = LinearBuf{
+        .k = lv.k,
+        .n = lv.n,
+        .group_size = if (lv.group_size > 0) lv.group_size else 64,
+        .weight_kind = lv.weight_kind,
+    };
+    if (lv.w.ptr == null or lv.w.nbytes == 0) return null;
+    if (lv.weight_kind == 1 or lv.weight_kind == 3) {
+        lb.w = wrapPtr(dev, lv.w.ptr, lv.w.nbytes, res);
+        if (lv.scales.ptr == null or lv.scales.nbytes == 0) {
+            lb.deinit();
+            return null;
+        }
+        lb.scales = wrapPtr(dev, lv.scales.ptr, lv.scales.nbytes, res);
+        if (lv.biases.ptr != null and lv.biases.nbytes > 0) {
+            lb.biases = wrapPtr(dev, lv.biases.ptr, lv.biases.nbytes, res);
+        } else if (opts.allow_zero_bias) {
+            lb.biases.buf = allocShared(dev, lv.scales.nbytes, res);
+            if (lb.biases.buf) |b| @memset(bufBytes(b)[0..lv.scales.nbytes], 0);
+        }
+        if (lb.w.buf == null or lb.scales.buf == null or lb.biases.buf == null) {
+            lb.deinit();
+            return null;
+        }
+        return lb;
+    }
+    if (lv.weight_kind == 0 and opts.copy_f32) {
+        lb.w = .{ .buf = allocCopy(dev, lv.w.ptr.?, lv.w.nbytes, res), .offset = 0 };
+    } else {
+        lb.w = wrapPtr(dev, lv.w.ptr, lv.w.nbytes, res);
+    }
+    if (lb.w.buf == null) return null;
+    return lb;
+}
+
 pub fn wrapPtr(dev: *anyopaque, ptr: ?*const anyopaque, nbytes: usize, res: ?*ResidencyList) BufSlice {
     const s = shim.wrapNoCopy(dev, ptr, nbytes);
     if (res) |rl| rl.add(s.buf);

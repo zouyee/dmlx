@@ -131,22 +131,6 @@ const MuseTreeMetaHost = extern struct {
     mask: [16]u32 = .{0} ** 16,
 };
 
-const MuseKvCompactParamsHost = extern struct {
-    start_pos: i32 = 0,
-    kv_cap: i32 = 0,
-    is_sliding: i32 = 0,
-    head_dim: i32 = 0,
-    acc_len: i32 = 0,
-    path: [16]i32 = .{0} ** 16,
-};
-
-const MuseKvCompactGpuParamsHost = extern struct {
-    start_pos: i32 = 0,
-    kv_cap: i32 = 0,
-    is_sliding: i32 = 0,
-    head_dim: i32 = 0,
-};
-
 const MuseLinearBuf = vc.LinearBuf;
 
 const MuseLayerBuf = struct {
@@ -226,10 +210,6 @@ const MuseEngineImpl = struct {
     pso_copy_tap_bf16: ?*anyopaque = null,
     fallback_sampler: lmhead_mod.FallbackLogitsSampler = .{},
     pso_tree_accept_batch: ?*anyopaque = null,
-    pso_kv_compact_bf16: ?*anyopaque = null,
-    pso_kv_compact_q8: ?*anyopaque = null,
-    pso_kv_compact_bf16_gpu: ?*anyopaque = null,
-    pso_kv_compact_q8_gpu: ?*anyopaque = null,
     pso_f32_to_bf16_kv: ?*anyopaque = null,
     pso_apply_gate_f32_to_attn: ?*anyopaque = null,
 
@@ -384,31 +364,12 @@ fn wrapTensorCopy(dev: *anyopaque, tv: c_api.MuseTensorView, res: ?*vc.Residency
 }
 
 fn wrapLinear(dev: *anyopaque, lv: c_api.MuseLinearView, res: ?*vc.ResidencyList) MuseLinearBuf {
-    var lb = MuseLinearBuf{
+    return vc.wrapLinearView(dev, lv, res, .{ .allow_zero_bias = true, .copy_f32 = true }) orelse .{
         .k = lv.k,
         .n = lv.n,
         .group_size = if (lv.group_size > 0) lv.group_size else 64,
         .weight_kind = lv.weight_kind,
     };
-    if (lv.weight_kind == MUSE_WEIGHT_Q4 or lv.weight_kind == MUSE_WEIGHT_Q3) {
-        lb.w = vc.wrapPtr(dev, lv.w.ptr, lv.w.nbytes, res);
-        lb.scales = vc.wrapPtr(dev, lv.scales.ptr, lv.scales.nbytes, res);
-        if (lv.biases.ptr != null and lv.biases.nbytes > 0) {
-            lb.biases = vc.wrapPtr(dev, lv.biases.ptr, lv.biases.nbytes, res);
-        } else if (lv.scales.nbytes > 0) {
-            lb.biases.buf = vc.allocShared(dev, lv.scales.nbytes, res);
-            lb.biases.offset = 0;
-            if (lb.biases.buf) |b| {
-                @memset(vc.bufBytes(b)[0..lv.scales.nbytes], 0);
-            }
-        }
-    } else if (lv.weight_kind == MUSE_WEIGHT_BF16) {
-        lb.w = vc.wrapPtr(dev, lv.w.ptr, lv.w.nbytes, res);
-    } else {
-        lb.w.buf = wrapTensorCopy(dev, lv.w, res);
-        lb.w.offset = 0;
-    }
-    return lb;
 }
 
 const MuseDispatchPlan = struct {
@@ -1227,59 +1188,33 @@ const MuseGpuCommitSpec = struct {
     out_acc_path_b: ?[*]i32 = null,
 };
 
-fn encodeGpuCommitSlot(
+fn encodeMuseCompactSlot(
     enc: *anyopaque,
     eng: *MuseEngineImpl,
     slot: i32,
     start_pos: i32,
+    acc_len: i32,
     path_off: usize,
-    meta_off: usize,
+    meta_off: ?usize,
 ) void {
-    const nkv: u32 = @intCast(eng.num_kv_heads);
-    const su: usize = @intCast(slot);
-    var li: usize = 0;
-    while (li < eng.layers.len) {
-        const chunk = @min(eng.layers.len - li, 64);
-        var params_arr: [64]MuseKvCompactGpuParamsHost = undefined;
-        var dispatches: [64]shim.Dispatch = undefined;
-        var n_disp: usize = 0;
-        for (0..chunk) |bi| {
-            const lb = &eng.layers[li + bi];
-            const kv = &lb.kv_slot[su];
-            if (kv.k_data == null or (kv.format != .bf16 and kv.format != .q8_gs32)) continue;
-            params_arr[n_disp] = .{
-                .start_pos = start_pos,
-                .kv_cap = kv.kv_cap,
-                .is_sliding = lb.is_sliding,
-                .head_dim = eng.head_dim,
-            };
-            var d = shim.Dispatch{
-                .grid = .{ nkv, 1, 1 },
-                .tg = .{ 128, 1, 1 },
-            };
-            if (kv.format == .bf16) {
-                d.pso = eng.pso_kv_compact_bf16_gpu;
-                d.setBuf(0, kv.k_data, 0);
-                d.setBuf(1, kv.v_data, 0);
-                d.setBuf(2, eng.b_acc_path, path_off);
-                d.setBuf(3, eng.b_acc_meta, meta_off);
-                d.setBytes(4, &params_arr[n_disp]);
-            } else {
-                d.pso = eng.pso_kv_compact_q8_gpu;
-                d.setBuf(0, kv.k_data, 0);
-                d.setBuf(1, kv.k_meta, 0);
-                d.setBuf(2, kv.v_data, 0);
-                d.setBuf(3, kv.v_meta, 0);
-                d.setBuf(4, eng.b_acc_path, path_off);
-                d.setBuf(5, eng.b_acc_meta, meta_off);
-                d.setBytes(6, &params_arr[n_disp]);
-            }
-            dispatches[n_disp] = d;
-            n_disp += 1;
+    const Ctx = struct { layers: []const MuseLayerBuf, slot: usize, n_kv_heads: i32, head_dim: i32 };
+    const getLayer = struct {
+        fn f(c: Ctx, li: usize) kv_mod.CompactLayerSpec {
+            return .{ .kv = &c.layers[li].kv_slot[c.slot], .n_kv_heads = c.n_kv_heads, .head_dim = c.head_dim };
         }
-        if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
-        li += chunk;
-    }
+    }.f;
+    eng.kv_psos.encodeCompactDenseBatch(
+        enc,
+        eng.layers.len,
+        Ctx{ .layers = eng.layers, .slot = @intCast(slot), .n_kv_heads = eng.num_kv_heads, .head_dim = eng.head_dim },
+        getLayer,
+        start_pos,
+        acc_len,
+        eng.b_acc_path,
+        path_off,
+        eng.b_acc_meta,
+        meta_off,
+    );
 }
 
 fn profMark(
@@ -1740,9 +1675,9 @@ fn runForwardImpl(
         ce_c.runTgB(eng.pso_tree_accept_batch, .{ eng.b_argmax_out, eng.b_token_ids, eng.b_verify_parents, eng.b_acc_path, eng.b_acc_meta, vc.rb(&aslots, @as(usize, n_acc_slots) * @sizeOf(vc.DmlxTreeAcceptSlot)) }, .{ n_acc_slots, 1, 1 }, .{ 1, 1, 1 });
 
         const slot_a: i32 = if (pair_n_b > 0) 0 else eng.active_slot;
-        encodeGpuCommitSlot(enc.?, eng, slot_a, start_pos, 0, 0);
+        encodeMuseCompactSlot(enc.?, eng, slot_a, start_pos, 0, 0, 0);
         if (pair_n_b > 0) {
-            encodeGpuCommitSlot(enc.?, eng, 1, pair_pos_b, 16 * @sizeOf(i32), 2 * @sizeOf(u32));
+            encodeMuseCompactSlot(enc.?, eng, 1, pair_pos_b, 0, 16 * @sizeOf(i32), 2 * @sizeOf(u32));
         }
     }
 
@@ -1979,10 +1914,6 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
         .{ .field = "pso_copy_tap", .kernel = "muse_copy_tap" },
         .{ .field = "pso_copy_tap_bf16", .kernel = "muse_copy_tap_bf16" },
         .{ .field = "pso_tree_accept_batch", .kernel = "dmlx_tree_accept_batch_gpu" },
-        .{ .field = "pso_kv_compact_bf16", .kernel = "muse_kv_compact_bf16" },
-        .{ .field = "pso_kv_compact_q8", .kernel = "muse_kv_compact_q8_gs32" },
-        .{ .field = "pso_kv_compact_bf16_gpu", .kernel = "muse_kv_compact_bf16_gpu" },
-        .{ .field = "pso_kv_compact_q8_gpu", .kernel = "muse_kv_compact_q8_gs32_gpu" },
         .{ .field = "pso_f32_to_bf16_kv", .kernel = "muse_f32_to_bf16_kv" },
         .{ .field = "pso_apply_gate_f32_to_attn", .kernel = "muse_apply_gate_f32_to_attn" },
     };
@@ -2427,57 +2358,14 @@ pub export fn muse_glimmer_native_commit_tree_slot(
     if (!needs_compact) return 0;
 
     drainPendingCommit(eng);
+    vc.copyToBuf(eng.b_acc_path, 0, std.mem.sliceAsBytes(accepted_path[0..alu]));
     const queue = eng.queue orelse return -1;
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
         mtl.dmlx_mtl_release(cb);
         return -1;
     };
-    var base_cp = MuseKvCompactParamsHost{
-        .start_pos = start_pos,
-        .head_dim = eng.head_dim,
-        .acc_len = acc_len,
-    };
-    for (0..alu) |i| base_cp.path[i] = accepted_path[i];
-    const nkv: u32 = @intCast(eng.num_kv_heads);
-    const su: usize = @intCast(slot);
-
-    var li: usize = 0;
-    while (li < eng.layers.len) {
-        const chunk = @min(eng.layers.len - li, 64);
-        var params_arr: [64]MuseKvCompactParamsHost = undefined;
-        var dispatches: [64]shim.Dispatch = undefined;
-        var n_disp: usize = 0;
-        for (0..chunk) |bi| {
-            const lb = &eng.layers[li + bi];
-            const kv = &lb.kv_slot[su];
-            if (kv.k_data == null or (kv.format != .bf16 and kv.format != .q8_gs32)) continue;
-            params_arr[n_disp] = base_cp;
-            params_arr[n_disp].kv_cap = kv.kv_cap;
-            params_arr[n_disp].is_sliding = lb.is_sliding;
-            var d = shim.Dispatch{
-                .grid = .{ nkv, 1, 1 },
-                .tg = .{ 128, 1, 1 },
-            };
-            if (kv.format == .bf16) {
-                d.pso = eng.pso_kv_compact_bf16;
-                d.setBuf(0, kv.k_data, 0);
-                d.setBuf(1, kv.v_data, 0);
-                d.setBytes(2, &params_arr[n_disp]);
-            } else {
-                d.pso = eng.pso_kv_compact_q8;
-                d.setBuf(0, kv.k_data, 0);
-                d.setBuf(1, kv.k_meta, 0);
-                d.setBuf(2, kv.v_data, 0);
-                d.setBuf(3, kv.v_meta, 0);
-                d.setBytes(4, &params_arr[n_disp]);
-            }
-            dispatches[n_disp] = d;
-            n_disp += 1;
-        }
-        if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
-        li += chunk;
-    }
+    encodeMuseCompactSlot(enc, eng, slot, start_pos, acc_len, 0, null);
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
     mtl.dmlx_mtl_cmdbuf_commit(cb);
@@ -2734,35 +2622,14 @@ pub export fn muse_glimmer_native_set_tap_layers(
     const eng = fromHandle(eng_opt) orelse return -1;
     if (tap_count < 0 or tap_count > 5) return -1;
     if (tap_count > 0 and tap_layers == null) return -1;
-    eng.tap_count = tap_count;
-    const tcu: usize = @intCast(tap_count);
-    for (0..tcu) |i| eng.tap_layers[i] = tap_layers.?[i];
-    if (tap_count == 0) {
-        if (eng.b_taps_bf16) |old_buf| {
-            drainQueue(eng);
-            if (eng.residency_set) |rset| {
-                mtl.dmlx_mtl_residency_remove(rset, old_buf);
-                mtl.dmlx_mtl_residency_commit(rset);
-            }
-            shim.release(&eng.b_taps_bf16);
-        }
-        return 0;
-    }
     const dev = eng.dev orelse return -1;
+    const tcu: usize = @intCast(tap_count);
     const max_rows: usize = @as(usize, @intCast(eng.max_ane_half_tokens)) * 2;
-    const need_bytes = max_rows * tcu * @as(usize, @intCast(eng.hidden_size)) * @sizeOf(u16);
-    if (eng.b_taps_bf16 == null or mtl.dmlx_mtl_buf_length(eng.b_taps_bf16) < need_bytes) {
-        const next_buf = shim.allocBuf(dev, need_bytes, false) orelse return -2;
-        const old_buf = eng.b_taps_bf16;
-        if (old_buf != null) drainQueue(eng);
-        eng.b_taps_bf16 = next_buf;
-        if (eng.residency_set) |rset| {
-            if (old_buf) |ob| mtl.dmlx_mtl_residency_remove(rset, ob);
-            mtl.dmlx_mtl_residency_add(rset, next_buf);
-            mtl.dmlx_mtl_residency_commit(rset);
-        }
-        if (old_buf) |ob| mtl.dmlx_mtl_release(ob);
-    }
+    const need_bytes = if (tcu > 0) max_rows * tcu * @as(usize, @intCast(eng.hidden_size)) * @sizeOf(u16) else 0;
+    drainPendingCommit(eng);
+    if (!vc.reconfigureResidencyBuf(dev, eng.queue, eng.residency_set, &eng.b_taps_bf16, need_bytes, false)) return -2;
+    eng.tap_count = tap_count;
+    for (0..tcu) |i| eng.tap_layers[i] = tap_layers.?[i];
     return 0;
 }
 

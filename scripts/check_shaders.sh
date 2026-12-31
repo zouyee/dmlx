@@ -64,7 +64,8 @@ spawn_unit() {
 
 # Standalone units (no preamble)
 spawn_unit "metal_common"           "metal3.2" metal_common.metal
-spawn_unit "metal_prefill_attn"     "metal3.1" metal_prefill_attn.metal
+printf '#define DMLX_COMMON_HELPERS_ONLY 1\n' > "$TMPDIR/helpers_only_def.metal"
+spawn_unit "metal_prefill_attn"     "metal3.1" "$TMPDIR/helpers_only_def.metal" metal_common.metal metal_prefill_attn.metal
 spawn_unit "multimodal_native"      "metal3.2" multimodal_native.metal
 spawn_unit "qwen4_ane"              "metal3.2" qwen4_ane.metal
 spawn_unit "ane_split"              "metal3.2" ane_split.metal
