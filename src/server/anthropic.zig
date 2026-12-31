@@ -499,7 +499,7 @@ pub fn handleAnthropicMessages(
     defer allocator.free(prompt_tokens);
 
     // Submit to engine queue.
-    const thinking_off = openai_mod.isThinkingDisabledWith(state, empty_think_override, null);
+    const thinking_off = openai_mod.isThinkingDisabledWith(state, empty_think_override, null, has_tools);
 
     var request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prompt_tokens,

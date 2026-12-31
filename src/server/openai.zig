@@ -726,8 +726,17 @@ pub fn emptyThinkOverride(req: ChatCompletionRequest) ?bool {
 /// True when the rendered prompt ends with an already-closed think block
 /// (`<think></think>`), so the model output starts directly in `content`
 /// rather than inside `reasoning_content`.
-pub fn isThinkingDisabledWith(state: *const ServerState, empty_think_override: ?bool, req_effort: ?[]const u8) bool {
+pub fn isThinkingDisabledWith(
+    state: *const ServerState,
+    empty_think_override: ?bool,
+    req_effort: ?[]const u8,
+    has_tools: bool,
+) bool {
     if (state.chat_template.plain_chatml) return true;
+    // Muse Glimmer leaves `<|start|>assistant` open when tools are declared so
+    // the model can emit `to=<tool_name>`; starting the splitter in `to=user`
+    // content mode would swallow the leading recipient header and tool call.
+    if (state.chat_template.template_type == .muse_glimmer and has_tools) return false;
     const empty_think = empty_think_override orelse state.chat_template.empty_think;
     if (empty_think) return true;
     const eff = req_effort orelse state.chat_template.reasoning_effort;
@@ -740,9 +749,9 @@ pub fn isThinkingDisabledWith(state: *const ServerState, empty_think_override: ?
     };
 }
 
-pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest) bool {
+pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest, has_tools: bool) bool {
     const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
-    return isThinkingDisabledWith(state, emptyThinkOverride(req), req_effort);
+    return isThinkingDisabledWith(state, emptyThinkOverride(req), req_effort, has_tools);
 }
 
 pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod.ModelFamily {
@@ -1083,7 +1092,7 @@ pub fn prepareChatTurn(
     errdefer if (guided_schema) |s| allocator.free(s);
 
     const family = toolFamily(state, req.model);
-    const thinking_off = isThinkingDisabled(state, req);
+    const thinking_off = isThinkingDisabled(state, req, has_tools);
     const request_config = turn_mod.buildRequestConfig(state, server_config, .{
         .prompt_tokens = prepared.tokens,
         .model_name = req.model,
@@ -1552,4 +1561,14 @@ test "resolveReasoningEffort normalizes OpenAI, OpenRouter, and template kwargs 
         defer parsed.deinit();
         try std.testing.expectError(error.ConflictingReasoningControls, resolveReasoningEffort(&parsed.value));
     }
+}
+
+test "isThinkingDisabledWith keeps Muse Glimmer splitter in recipient mode when tools are declared" {
+    var st: ServerState = undefined;
+    st.chat_template = tokenizer_mod.ChatTemplate.initMuseGlimmer(std.testing.allocator);
+    st.chat_template.empty_think = true;
+
+    try std.testing.expect(isThinkingDisabledWith(&st, null, null, false));
+    try std.testing.expect(!isThinkingDisabledWith(&st, null, null, true));
+    try std.testing.expect(!isThinkingDisabledWith(&st, true, "none", true));
 }
