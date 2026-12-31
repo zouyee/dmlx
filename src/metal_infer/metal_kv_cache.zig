@@ -162,6 +162,15 @@ pub const KvLayer = struct {
         zeroBuf(self.v_meta);
     }
 
+    pub fn allocatedBytes(self: *const KvLayer) usize {
+        var total: usize = 0;
+        if (self.k_data) |b| total += mtl.dmlx_mtl_buf_length(b);
+        if (self.v_data) |b| total += mtl.dmlx_mtl_buf_length(b);
+        if (self.k_meta) |b| total += mtl.dmlx_mtl_buf_length(b);
+        if (self.v_meta) |b| total += mtl.dmlx_mtl_buf_length(b);
+        return total;
+    }
+
     pub fn deinit(self: *KvLayer) void {
         shim.release(&self.k_data);
         shim.release(&self.v_data);
@@ -217,14 +226,8 @@ pub const KvLayer = struct {
         }
 
         if (residency_set) |rset| {
-            if (self.k_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.v_data) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.k_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (self.v_meta) |b| mtl.dmlx_mtl_residency_remove(rset, b);
-            if (grown.k_data) |b| mtl.dmlx_mtl_residency_add(rset, b);
-            if (grown.v_data) |b| mtl.dmlx_mtl_residency_add(rset, b);
-            if (grown.k_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
-            if (grown.v_meta) |b| mtl.dmlx_mtl_residency_add(rset, b);
+            removeLayerResidency(rset, self);
+            addLayerResidency(rset, &grown);
         }
 
         out_old.* = self.*;
@@ -398,6 +401,14 @@ pub fn addLayerResidency(rset: ?*anyopaque, kv: *const KvLayer) void {
     if (kv.v_data) |b| mtl.dmlx_mtl_residency_add(r, b);
     if (kv.k_meta) |b| mtl.dmlx_mtl_residency_add(r, b);
     if (kv.v_meta) |b| mtl.dmlx_mtl_residency_add(r, b);
+}
+
+pub fn removeLayerResidency(rset: ?*anyopaque, kv: *const KvLayer) void {
+    const r = rset orelse return;
+    if (kv.k_data) |b| mtl.dmlx_mtl_residency_remove(r, b);
+    if (kv.v_data) |b| mtl.dmlx_mtl_residency_remove(r, b);
+    if (kv.k_meta) |b| mtl.dmlx_mtl_residency_remove(r, b);
+    if (kv.v_meta) |b| mtl.dmlx_mtl_residency_remove(r, b);
 }
 
 /// Grow all non-sliding KV layers in `layers` to at least `needed_cap`, batching

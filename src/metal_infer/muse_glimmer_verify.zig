@@ -2906,8 +2906,28 @@ pub fn muse_glimmer_native_paged_kv_safe_prefill_cap(eng_opt: ?*c_api.OpaqueHand
 
 pub fn muse_glimmer_native_reclaim_idle(eng_opt: ?*c_api.OpaqueHandle) usize {
     const eng = fromHandle(eng_opt) orelse return 0;
-    const pkv = eng.paged_kv orelse return 0;
-    return pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
+    drainQueue(eng);
+    var freed: usize = 0;
+    if (eng.layers.len > 0 and eng.layers[0].kv_slot[1].k_data != null) {
+        for (eng.layers) |*lb| {
+            freed += lb.kv_slot[1].allocatedBytes();
+            kv_mod.removeLayerResidency(eng.residency_set, &lb.kv_slot[1]);
+        }
+        if (eng.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        for (eng.layers) |*lb| {
+            lb.kv_slot[1].deinit();
+            lb.kv_slot[1] = .{};
+        }
+        eng.kv_capacity_slot[1] = 0;
+        if (eng.active_slot != 0) {
+            eng.active_slot = 0;
+            eng.kv_capacity = eng.kv_capacity_slot[0];
+        }
+    }
+    if (eng.paged_kv) |pkv| {
+        freed += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
+    }
+    return freed;
 }
 
 const MUSE_PAGED_L2_MAGIC: u32 = 0x4D50_4744; // "MPGD"

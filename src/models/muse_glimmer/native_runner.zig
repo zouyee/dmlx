@@ -1063,4 +1063,11 @@ test "MuseGlimmer slot 1 saves and restores Q8 L1 prefix snapshots without colli
     try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[0]);
     _ = try r.prefillSlot(0, &p_full);
     try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[0]);
+
+    // 4. Idle reclaim frees slot-1 KV slabs and L1 cache, then slot 1 lazily re-allocates with exact parity.
+    const freed = r.reclaimIdleMemory();
+    try std.testing.expect(freed > 0);
+    try std.testing.expectEqual(@as(usize, 0), r.reclaimIdleMemory());
+    const tok_rebuilt = try r.prefillSlot(1, &p_full);
+    try std.testing.expectEqual(tok_ref, tok_rebuilt);
 }

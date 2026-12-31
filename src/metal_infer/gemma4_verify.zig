@@ -1854,6 +1854,38 @@ pub export fn gemma4_native_select_slot(e_opt: ?*Gemma4NativeEngine, slot: i32) 
     return 0;
 }
 
+pub export fn gemma4_native_reclaim_idle(e_opt: ?*Gemma4NativeEngine) callconv(.c) usize {
+    const e = asEngine(e_opt) orelse return 0;
+    waitPendingCommit(e);
+    vc.drainQueue(e.queue);
+    var freed: usize = 0;
+    var removed_any = false;
+    for (1..G4_MAX_SLOTS) |s| {
+        if (e.kv_slots[s]) |arr| {
+            for (arr) |*kv| {
+                freed += kv.allocatedBytes();
+                kv_cache.removeLayerResidency(e.residency_set, kv);
+            }
+            removed_any = true;
+        }
+    }
+    if (removed_any) {
+        if (e.residency_set) |rset| mtl.dmlx_mtl_residency_commit(rset);
+        const alloc = std.heap.c_allocator;
+        for (1..G4_MAX_SLOTS) |s| {
+            if (e.kv_slots[s]) |arr| {
+                for (arr) |*kv| kv.deinit();
+                alloc.free(arr);
+                e.kv_slots[s] = null;
+                e.slot_kv_cap[s] = 0;
+                e.slot_valid_len[s] = 0;
+            }
+        }
+        if (e.active_slot != 0) e.active_slot = 0;
+    }
+    return freed;
+}
+
 pub export fn gemma4_native_set_tap_layers(
     e_opt: ?*Gemma4NativeEngine,
     tap_layers: ?[*]const i32,
@@ -3209,4 +3241,10 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
             try std.testing.expectApproxEqAbs(b8_seq_logits[v], b8_sep_logits[v], 1e-3);
         }
     }
+
+    // Idle reclaim frees non-0 slot KV slabs safely and allows lazy re-allocation.
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_q8, 1));
+    try std.testing.expect(gemma4_native_reclaim_idle(eng_q8) > 0);
+    try std.testing.expectEqual(@as(usize, 0), gemma4_native_reclaim_idle(eng_q8));
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_q8, 1));
 }
