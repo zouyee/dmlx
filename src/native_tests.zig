@@ -26,6 +26,8 @@ test {
     _ = @import("metal_infer/metal_runtime.zig");
     _ = @import("metal_infer/nvme_kv_tier.zig");
     _ = @import("metal_infer/paged_kv_pool.zig");
+    _ = @import("metal_infer/prefix_block_tree.zig");
+    _ = @import("metal_infer/block_l2_store.zig");
     _ = @import("metal_infer/metal_prefill_gemm.zig");
     _ = @import("metal_infer/metal_prefill_attn.zig");
     _ = @import("metal_infer/metal_lmhead.zig");
@@ -46,6 +48,7 @@ test {
     _ = @import("models/common/streaming_moe.zig");
     _ = @import("models/common/prefix_slot_table.zig");
     _ = @import("models/common/state_slab.zig");
+    _ = @import("models/common/state_cache.zig");
     _ = @import("metal_infer/verify_common.zig");
     _ = @import("models/common/native_weights.zig");
     _ = @import("models/common/native_adapter.zig");

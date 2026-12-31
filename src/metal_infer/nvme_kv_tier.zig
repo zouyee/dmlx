@@ -240,7 +240,20 @@ pub const TierStats = struct {
 // Darwin pread/pwrite reject requests >= INT32_MAX with EINVAL; chunk transfers safely below 2 GiB.
 const MAX_POSIX_IO_CHUNK: usize = 128 * 1024 * 1024;
 
-fn pwriteFullFd(fd: std.c.fd_t, data: []const u8, offset: u64) !void {
+pub fn nextTempSeq() u64 {
+    return g_session_seq.fetchAdd(1, .monotonic);
+}
+
+pub fn resolvePrefixL2Dir(allocator: std.mem.Allocator, dir_opt: ?[]const u8) ![]u8 {
+    if (dir_opt) |d| return allocator.dupe(u8, d);
+    if (runtime_config.prefixL2Dir()) |s| return allocator.dupe(u8, s);
+    if (runtime_config.homeDir()) |home| {
+        return std.fmt.allocPrint(allocator, "{s}/.cache/dmlx/prefix_l2", .{home});
+    }
+    return allocator.dupe(u8, "/tmp/dmlx_prefix_l2");
+}
+
+pub fn pwriteFullFd(fd: std.c.fd_t, data: []const u8, offset: u64) !void {
     var done: usize = 0;
     while (done < data.len) {
         const chunk = @min(data.len - done, MAX_POSIX_IO_CHUNK);
@@ -260,7 +273,7 @@ fn pwriteFullFd(fd: std.c.fd_t, data: []const u8, offset: u64) !void {
     }
 }
 
-fn preadFullFd(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
+pub fn preadFullFd(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < dst.len) {
         const chunk = @min(dst.len - done, MAX_POSIX_IO_CHUNK);
@@ -276,13 +289,13 @@ fn preadFullFd(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     }
 }
 
-fn enableNoCache(fd: std.c.fd_t) void {
+pub fn enableNoCache(fd: std.c.fd_t) void {
     if (builtin.os.tag == .macos) {
         _ = std.c.fcntl(fd, F_NOCACHE, @as(c_int, 1));
     }
 }
 
-fn ensureDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8) !void {
+pub fn ensureDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8) !void {
     if (dir_path.len == 0) return;
     var i: usize = 1;
     while (i <= dir_path.len) : (i += 1) {
@@ -847,20 +860,12 @@ pub const L2PrefixStore = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, dir_opt: ?[]const u8) !L2PrefixStore {
-        var owned_default: ?[]u8 = null;
-        defer if (owned_default) |d| allocator.free(d);
-        const dir_slice: []const u8 = dir_opt orelse blk: {
-            if (runtime_config.prefixL2Dir()) |s| break :blk s;
-            if (runtime_config.homeDir()) |home| {
-                owned_default = try std.fmt.allocPrint(allocator, "{s}/.cache/dmlx/prefix_l2", .{home});
-                break :blk owned_default.?;
-            }
-            break :blk "/tmp/dmlx_prefix_l2";
-        };
-        try ensureDirRecursive(allocator, dir_slice);
+        const dir = try resolvePrefixL2Dir(allocator, dir_opt);
+        errdefer allocator.free(dir);
+        try ensureDirRecursive(allocator, dir);
         return .{
             .allocator = allocator,
-            .dir = try allocator.dupe(u8, dir_slice),
+            .dir = dir,
         };
     }
 

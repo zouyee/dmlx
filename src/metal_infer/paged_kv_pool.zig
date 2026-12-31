@@ -1822,6 +1822,18 @@ pub const PagedKvStore = struct {
         return self.prepareSessionBlocksForSeal(0, start_block, n_blocks);
     }
 
+    /// Releases prepared-but-unsealed blocks in `[start_block .. start_block + n_blocks)`
+    /// for `slot` when a caller aborts before `notifySessionBlocksSealed`.
+    pub fn releaseUnsealedSessionBlocks(self: *PagedKvStore, slot: usize, start_block: u32, n_blocks: u32) void {
+        if (slot >= MAX_SESSIONS or !self.sessions[slot].active or n_blocks == 0) return;
+        const sess = &self.sessions[slot];
+        const end_block = @min(start_block + n_blocks, @as(u32, @intCast(sess.block_ids.items.len)));
+        for (start_block..end_block) |bi| {
+            if (bi >= sess.sealed_blocks) self.detachSessionBlock(slot, bi);
+        }
+        for (self.layers) |*ly| self.updatePinsForLayer(ly);
+    }
+
     /// Marks `slot`'s `[start_block .. start_block + n_blocks)` as sealed after GPU
     /// completion, updates pin windows, and enqueues async Write-Behind in Mode B.
     pub fn notifySessionBlocksSealed(self: *PagedKvStore, slot: usize, start_block: u32, n_blocks: u32) !void {
