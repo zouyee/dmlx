@@ -151,6 +151,10 @@ pub const NativeFullAttnState = struct {
     }
 
     pub fn toView(self: *const NativeFullAttnState, qsa_n_complete: i32, qsa_block_topk: i32) qwen4_nv.Qwen4FullStateView {
+        return self.toViewSlot(0, qsa_n_complete, qsa_block_topk);
+    }
+
+    pub fn toViewSlot(self: *const NativeFullAttnState, paged_slot: usize, qsa_n_complete: i32, qsa_block_topk: i32) qwen4_nv.Qwen4FullStateView {
         return .{
             .k_slab_ptr = self.k_cache.ptr(),
             .v_slab_ptr = self.v_cache.ptr(),
@@ -170,6 +174,7 @@ pub const NativeFullAttnState = struct {
             .v_meta_ptr = if (self.is_q8) self.v_meta.ptr() else null,
             .meta_nbytes = if (self.is_q8) self.k_meta.nbytes() else 0,
             .kv_is_q8 = if (self.is_q8) 1 else 0,
+            .paged_slot = @intCast(paged_slot),
         };
     }
 };

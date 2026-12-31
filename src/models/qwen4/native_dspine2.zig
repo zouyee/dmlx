@@ -714,12 +714,16 @@ pub const Qwen4NativeDSpine2 = struct {
             const fi = 5 + li;
             if (fi < states.full.len) {
                 const fa = &states.full[fi];
-                const p_ly: ?*const paged_kv_mod.PagedKvLayer = if (slot == 0)
-                    (if (paged_kv) |pkv| (if (fi < pkv.layers.len) &pkv.layers[fi] else null) else null)
+                const p_ly: ?*const paged_kv_mod.PagedKvLayer = if (slot < paged_kv_mod.MAX_SESSIONS)
+                    (if (paged_kv) |pkv| (if (fi < pkv.layers.len and pkv.sessions[slot].active) &pkv.layers[fi] else null) else null)
                 else
                     null;
-                const p_sealed: i32 = if (p_ly != null) @intCast(paged_kv.?.sealed_blocks) else 0;
-                const p_committed: i32 = if (p_ly != null) @intCast(paged_kv.?.committed_tokens) else fa.offset;
+                const p_sly: ?*const paged_kv_mod.PagedKvSessionLayer = if (p_ly != null)
+                    paged_kv.?.sessionLayerConst(slot, fi)
+                else
+                    null;
+                const p_sealed: i32 = if (p_ly != null) @intCast(paged_kv.?.sessionSealedBlocks(slot)) else 0;
+                const p_committed: i32 = if (p_ly != null) @intCast(paged_kv.?.sessionCommittedTokens(slot)) else fa.offset;
                 inp.qsa[li] = .{
                     .tail_k_ptr = fa.k_cache.constPtr(),
                     .tail_v_ptr = fa.v_cache.constPtr(),
@@ -735,6 +739,7 @@ pub const Qwen4NativeDSpine2 = struct {
                     .sel_cnt = st.qsa_sel_cnt[li],
                     .state_epoch = fa.state_epoch,
                     .paged_layer = p_ly,
+                    .paged_session_layer = p_sly,
                 };
             }
         }

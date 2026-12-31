@@ -147,6 +147,7 @@ pub const Qwen4Ds2QsaView = extern struct {
     _pad: u32 = 0,
     state_epoch: u64 = 0,
     paged_layer: ?*const paged_kv_mod.PagedKvLayer = null,
+    paged_session_layer: ?*const paged_kv_mod.PagedKvSessionLayer = null,
 };
 
 pub const Qwen4Ds2StepInputs = extern struct {
@@ -1232,7 +1233,10 @@ pub fn qwen4_dspine2_draft_step(
             const ly = qv.paged_layer.?;
             ly.bindChunkResources(enc, false);
             const rot_byte_off: usize = @import("paged_kv_pool.zig").PagedKvLayer.TAIL_ROT_ROW0 * 2 * 256 * @sizeOf(u16);
-            ce.runTg(e.p_qsa_sdpa_split_paged_hq8, .{ e.b_q_grp, ly.b_chunk_addrs, ly.b_slot_table, ly.b_block_scales, vc.bo(ly.b_tail_k, rot_byte_off), vc.bo(ly.b_tail_v, rot_byte_off), e.b_qsa_sel[li], e.b_o_part, e.b_lse_part, sp }, .{ split_k, 2, 14 }, .{ 32, 4, 1 });
+            const slot_tbl = if (qv.paged_session_layer) |sly| sly.b_slot_table else ly.b_slot_table;
+            const tail_k = if (qv.paged_session_layer) |sly| sly.b_tail_k else ly.b_tail_k;
+            const tail_v = if (qv.paged_session_layer) |sly| sly.b_tail_v else ly.b_tail_v;
+            ce.runTg(e.p_qsa_sdpa_split_paged_hq8, .{ e.b_q_grp, ly.b_chunk_addrs, slot_tbl, ly.b_block_scales, vc.bo(tail_k, rot_byte_off), vc.bo(tail_v, rot_byte_off), e.b_qsa_sel[li], e.b_o_part, e.b_lse_part, sp }, .{ split_k, 2, 14 }, .{ 32, 4, 1 });
         } else {
             ce.runTg(e.p_qsa_sdpa_split, .{ e.b_q_grp, qsa_k[li], qsa_v[li], qsa_pk[li], qsa_pv[li], e.b_qsa_sel[li], e.b_o_part, e.b_lse_part, sp }, .{ split_k, 2, 14 }, .{ 32, 4, 1 });
         }

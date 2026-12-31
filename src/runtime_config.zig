@@ -596,6 +596,13 @@ pub fn pagedKvEnabled() bool {
     return envBoolDefaultTrue("DMLX_KV_PAGED");
 }
 
+/// Whether multi-slot shared `PagedKvStore` + `PrefixBlockTree` + incremental
+/// `BlockL2Store` + decoupled `StateCache` is enabled (`DMLX_PAGED_MULTI_SLOT=0|false`
+/// forces the legacy single-slot paged + dense non-0 slab path for A/B comparison).
+pub fn pagedMultiSlotEnabled() bool {
+    return pagedKvEnabled() and envBoolDefaultTrue("DMLX_PAGED_MULTI_SLOT");
+}
+
 /// Token threshold at which single-slot sessions promote from compact BF16 slab
 /// to `PagedKvStore`. Zero when explicit `DMLX_KV_RAM_BUDGET_MB` is set, or
 /// overridden via `DMLX_KV_PAGED_THRESHOLD`.

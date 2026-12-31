@@ -32,6 +32,7 @@ test {
     _ = @import("metal_infer/metal_prefill_attn.zig");
     _ = @import("metal_infer/metal_lmhead.zig");
     _ = @import("metal_infer/qwen4_verify.zig");
+    _ = @import("models/qwen4/native_prefix.zig");
     _ = @import("metal_infer/gemma4_verify.zig");
     _ = @import("metal_infer/ane_split.zig");
     _ = @import("models/gemma4/config.zig");

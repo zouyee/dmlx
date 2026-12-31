@@ -241,6 +241,10 @@ pub const Qwen4NativeRunner = struct {
     pub const ExtraSlot = struct {
         states: Qwen4NativeStates,
         spec: native_spec.NativeSpecPlanner,
+        qsa_pending: [16][QSA_COMPRESS][QSA_DIM]f32 = .{.{.{0.0} ** QSA_DIM} ** QSA_COMPRESS} ** 16,
+        qsa_pending_len: [16]usize = .{0} ** 16,
+        qsa_n_complete: [16]i32 = .{0} ** 16,
+        active_tokens: std.ArrayListUnmanaged(u32) = .empty,
 
         fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const @import("loader.zig").Qwen4Config, max_draft: usize, use_q8_kv: bool) !ExtraSlot {
             const states = try Qwen4NativeStates.initWithFormat(allocator, rt, cfg, use_q8_kv);
@@ -251,10 +255,91 @@ pub const Qwen4NativeRunner = struct {
         }
 
         fn deinit(self: *ExtraSlot) void {
+            self.active_tokens.deinit(self.states.allocator);
             self.spec.deinit();
             self.states.deinit();
         }
     };
+
+    fn useMultiSlotPagedForSlot(self: *const Qwen4NativeRunner, slot: usize) bool {
+        return self.prefix_store.multi_slot_enabled and
+            slot < qwen4_nv.Q4_MAX_PAGED_SLOTS and
+            qwen4_nv.qwen4_native_paged_kv_enabled(self.eng);
+    }
+
+    fn slotQsaPending(self: *Qwen4NativeRunner, slot: usize) *[16][QSA_COMPRESS][QSA_DIM]f32 {
+        if (slot == 0) return &self.qsa_pending;
+        return &self.extra_slots[slot - 1].?.qsa_pending;
+    }
+
+    fn slotQsaPendingLen(self: *Qwen4NativeRunner, slot: usize) *[16]usize {
+        if (slot == 0) return &self.qsa_pending_len;
+        return &self.extra_slots[slot - 1].?.qsa_pending_len;
+    }
+
+    fn slotQsaNComplete(self: *Qwen4NativeRunner, slot: usize) *[16]i32 {
+        if (slot == 0) return &self.qsa_n_complete;
+        return &self.extra_slots[slot - 1].?.qsa_n_complete;
+    }
+
+    fn slotActiveTokens(self: *Qwen4NativeRunner, slot: usize) *std.ArrayListUnmanaged(u32) {
+        if (slot == 0) return &self.active_tokens;
+        return &self.extra_slots[slot - 1].?.active_tokens;
+    }
+
+    fn clearSlotQsa(self: *Qwen4NativeRunner, slot: usize) void {
+        if (slot == 0) {
+            self.qsa_pending_len = .{0} ** 16;
+            self.qsa_n_complete = .{0} ** 16;
+            @memset(std.mem.asBytes(&self.qsa_pending), 0);
+            return;
+        }
+        if (self.extra_slots[slot - 1]) |*es| {
+            es.qsa_pending_len = .{0} ** 16;
+            es.qsa_n_complete = .{0} ** 16;
+            @memset(std.mem.asBytes(&es.qsa_pending), 0);
+        }
+    }
+
+    fn saveSlotPrefix(
+        self: *Qwen4NativeRunner,
+        slot: usize,
+        tokens: []const u32,
+        st: *const Qwen4NativeStates,
+        first_token_id: ?u32,
+        last_hidden_bf16: ?[*]const u16,
+        is_system_boundary: bool,
+    ) !void {
+        if (self.useMultiSlotPagedForSlot(slot) and qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) {
+            return self.prefix_store.saveMultiSlotBoundary(
+                slot,
+                tokens,
+                st,
+                self.eng,
+                self.slotQsaPending(slot),
+                self.slotQsaPendingLen(slot),
+                self.slotQsaNComplete(slot),
+                self.df2,
+                self.ds2,
+                first_token_id,
+                last_hidden_bf16,
+                is_system_boundary,
+            );
+        }
+        return self.prefix_store.saveSlot(
+            slot,
+            tokens,
+            st,
+            self.eng,
+            if (slot == 0) &self.qsa_pending else null,
+            if (slot == 0) &self.qsa_pending_len else null,
+            if (slot == 0) &self.qsa_n_complete else null,
+            self.df2,
+            self.ds2,
+            first_token_id,
+            last_hidden_bf16,
+        );
+    }
 
     fn createNativeEngine(
         weights: *const Qwen4NativeWeights,
@@ -427,7 +512,7 @@ pub const Qwen4NativeRunner = struct {
         }
         self.spec.deinit();
         self.active_tokens.deinit(self.allocator);
-        self.prefix_store.deinit();
+        self.prefix_store.deinitWithPagedKv(qwen4_nv.qwen4_native_paged_kv_ptr(self.eng));
         if (self.df2) |d| d.deinit();
         if (self.ds2) |d| d.deinit();
         qwen4_nv.qwen4_native_attach_ane(self.eng, null, null, null);
@@ -447,17 +532,13 @@ pub const Qwen4NativeRunner = struct {
         self.pending_prefix_save = false;
         if (self.active_tokens.items.len < 8) return;
         if (self.df2) |d| d.sync();
-        self.prefix_store.save(
+        self.saveSlotPrefix(
+            0,
             self.active_tokens.items,
             &self.states,
-            self.eng,
-            &self.qsa_pending,
-            &self.qsa_pending_len,
-            &self.qsa_n_complete,
-            self.df2,
-            self.ds2,
             self.pending_prefix_first_tok,
             if (self.pending_prefix_has_hidden) &self.pending_prefix_last_hidden else null,
+            false,
         ) catch |err| {
             std.log.warn("[qwen4_native] deferred prompt prefix save failed: {}", .{err});
         };
@@ -470,18 +551,7 @@ pub const Qwen4NativeRunner = struct {
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| d.sync();
         if (!had_pending and self.active_tokens.items.len >= 32) {
-            self.prefix_store.save(
-                self.active_tokens.items,
-                &self.states,
-                self.eng,
-                &self.qsa_pending,
-                &self.qsa_pending_len,
-                &self.qsa_n_complete,
-                self.df2,
-                self.ds2,
-                null,
-                null,
-            ) catch |err| {
+            self.saveSlotPrefix(0, self.active_tokens.items, &self.states, null, null, false) catch |err| {
                 std.log.warn("[qwen4_native] prefix snapshot save failed: {}", .{err});
             };
         }
@@ -556,6 +626,7 @@ pub const Qwen4NativeRunner = struct {
             }
         }
         self.kv_quant_bits = eff_bits;
+        self.prefix_store.resetMultiSlotTree(qwen4_nv.qwen4_native_paged_kv_ptr(self.eng));
         const model_max: usize = @max(@as(usize, self.weights.cfg.max_position_embeddings), 4096);
         const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
         const rc = qwen4_nv.qwen4_native_configure_kv_quant(self.eng, @intCast(eff_bits), @intCast(eff_max));
@@ -577,8 +648,12 @@ pub const Qwen4NativeRunner = struct {
         if (self.df2) |d| d.sync();
         var freed: usize = self.prefix_store.cache.total_bytes;
         self.prefix_store.cache.evictAll(self.allocator);
-        for (&self.extra_slots) |*es| {
+        for (&self.extra_slots, 0..) |*es, idx| {
             if (es.*) |*s| {
+                const slot = idx + 1;
+                if (slot < qwen4_nv.Q4_MAX_PAGED_SLOTS) {
+                    qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, slot);
+                }
                 freed += s.states.conv_slab.total_bytes + s.states.ssm_slab.total_bytes;
                 for (s.states.full) |*f| freed += f.slabBytes();
                 s.deinit();
@@ -586,16 +661,37 @@ pub const Qwen4NativeRunner = struct {
             }
         }
         if (self.pending_reset) {
-            qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
+            qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, 0);
         }
+        freed += self.prefix_store.reclaimMultiSlotIdle(qwen4_nv.qwen4_native_paged_kv_ptr(self.eng));
         if (qwen4_nv.qwen4_native_paged_kv_ptr(self.eng)) |pkv| {
             freed += pkv.reclaimEmptyChunks(0);
         }
         return freed;
     }
 
-    fn maybeEngagePagedKv(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) bool {
-        if (states != &self.states or !qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) return false;
+    fn maybeEngagePagedKvSlot(self: *Qwen4NativeRunner, slot: usize, states: *state_mod.Qwen4NativeStates, extra_rows: i32) bool {
+        if (!qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) return false;
+        if (self.useMultiSlotPagedForSlot(slot)) {
+            if (qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) return true;
+            const n_full = states.full.len;
+            if (n_full == 0) return false;
+            const old_kv: u32 = @intCast(@max(states.full[0].offset, 0));
+            if (old_kv == 0) {
+                if (!qwen4_nv.qwen4_native_engage_paged_kv_slot(self.eng, slot, 0, null)) return false;
+                states.freeFullSlabs();
+                return true;
+            }
+            if (slot == 0) {
+                var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+                for (0..n_full) |fi| full_views[fi] = states.full[fi].toViewSlot(0, self.qsa_n_complete[fi], 64);
+                if (!qwen4_nv.qwen4_native_engage_paged_kv_slot(self.eng, 0, old_kv, &full_views)) return false;
+                states.freeFullSlabs();
+                return true;
+            }
+            return false;
+        }
+        if (slot != 0 or states != &self.states) return false;
         if (qwen4_nv.qwen4_native_paged_kv_active(self.eng)) return true;
         const n_full = states.full.len;
         if (n_full == 0) return false;
@@ -614,12 +710,16 @@ pub const Qwen4NativeRunner = struct {
         return true;
     }
 
-    fn ensureTailCapsSynced(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) !void {
-        if (self.maybeEngagePagedKv(states, extra_rows)) return;
+    fn ensureTailCapsSyncedSlot(self: *Qwen4NativeRunner, slot: usize, states: *state_mod.Qwen4NativeStates, extra_rows: i32) !void {
+        if (self.maybeEngagePagedKvSlot(slot, states, extra_rows)) return;
         if (states.needsTailGrow(extra_rows)) {
             qwen4_nv.qwen4_native_sync_kv(self.eng);
         }
         try states.ensureAllTailCaps(extra_rows);
+    }
+
+    fn ensureTailCapsSynced(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) !void {
+        return self.ensureTailCapsSyncedSlot(0, states, extra_rows);
     }
 
     pub fn vocabSize(self: *const Qwen4NativeRunner) usize {
@@ -688,8 +788,12 @@ pub const Qwen4NativeRunner = struct {
         var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
         const start_pos: i32 = if (n_full > 0) st.full[0].offset else 0;
+        const track_qsa = (slot == 0) or self.useMultiSlotPagedForSlot(slot);
         for (0..n_gdn) |gi| gdn_views[gi] = st.gdn[gi].toView();
-        for (0..n_full) |fi| full_views[fi] = st.full[fi].toView(if (slot == 0) self.qsa_n_complete[fi] else 0, btopk);
+        for (0..n_full) |fi| {
+            const qsa_n: i32 = if (track_qsa) self.slotQsaNComplete(slot)[fi] else 0;
+            full_views[fi] = st.full[fi].toViewSlot(slot, qsa_n, btopk);
+        }
 
         const tail_window_start: usize = total_len -| Qwen4NativeDFlash2.ring_capacity;
         const want_ds2_taps = (self.ds2 != null) and (chunk_off + chunk.len + 3 > total_len or extra_ds2_taps);
@@ -724,11 +828,11 @@ pub const Qwen4NativeRunner = struct {
         }
 
         for (0..n_full) |fi| st.full[fi].offset += @intCast(chunk.len);
-        if (slot == 0) {
-            if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(chunk.len), 0, null, &self.qsa_pending_len, &self.qsa_n_complete)) {
+        if (track_qsa) {
+            if (!qwen4_nv.qwen4_native_qsa_append_all_slot(self.eng, slot, @intCast(chunk.len), 0, null, self.slotQsaPendingLen(slot), self.slotQsaNComplete(slot))) {
                 for (0..n_full) |fi| {
                     if (pout.full_raw_k[fi]) |raw_ptr| {
-                        self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk.len);
+                        self.appendQsaRawKSlot(slot, fi, @ptrCast(@alignCast(raw_ptr)), chunk.len);
                     }
                 }
             }
@@ -781,6 +885,49 @@ pub const Qwen4NativeRunner = struct {
     ) !PrefixRestoreOutcome {
         const is_s0 = (slot == 0);
         self.last_cached_tokens[slot] = 0;
+        if (self.useMultiSlotPagedForSlot(slot)) {
+            self.slotActiveTokens(slot).clearRetainingCapacity();
+            self.clearSlotQsa(slot);
+            const ms_hit = self.prefix_store.tryRestoreMultiSlot(
+                slot,
+                tokens,
+                st,
+                self.eng,
+                self.slotQsaPending(slot),
+                self.slotQsaPendingLen(slot),
+                self.slotQsaNComplete(slot),
+                self.df2,
+                self.ds2,
+                true,
+                want_full_logits,
+                log_suffix,
+            ) catch |err| blk_mse: {
+                std.log.warn("[qwen4_native] slot {d} shared-paged prefix restore{s} failed: {}", .{ slot, log_suffix, err });
+                break :blk_mse null;
+            };
+            if (ms_hit) |*hit| {
+                self.last_cached_tokens[slot] = hit.matched_tokens;
+                try self.slotActiveTokens(slot).appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
+                if (hit.from_l2) metrics_mod.global.recordPrefixL2Hit();
+                if (hit.matched_tokens >= tokens.len) {
+                    const tok = if (want_full_logits)
+                        try self.decodeExactHitLogits(tokens, hit.first_token_id, &hit.last_hidden_bf16, out_logits_f32)
+                    else
+                        hit.first_token_id;
+                    return .{ .reused = tokens.len, .exact_first_tok = tok };
+                }
+                return .{ .reused = hit.matched_tokens };
+            }
+            qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, slot);
+            if (qwen4_nv.qwen4_native_engage_paged_kv_slot(self.eng, slot, 0, null)) {
+                st.freeFullSlabs();
+            }
+            try st.resetAsync();
+            if (self.df2) |d| try d.resetSlot(slot);
+            if (self.ds2) |d| d.resetSlot(slot);
+            return .{};
+        }
+
         if (is_s0) {
             self.active_tokens.clearRetainingCapacity();
             self.qsa_pending_len = .{0} ** 16;
@@ -937,22 +1084,11 @@ pub const Qwen4NativeRunner = struct {
 
             if (is_sys_cp) {
                 if (self.df2) |d| d.sync();
-                self.prefix_store.save(
-                    tokens[0..sys_checkpoint],
-                    &self.states,
-                    self.eng,
-                    &self.qsa_pending,
-                    &self.qsa_pending_len,
-                    &self.qsa_n_complete,
-                    self.df2,
-                    self.ds2,
-                    null,
-                    null,
-                ) catch |err| {
+                self.saveSlotPrefix(0, tokens[0..sys_checkpoint], &self.states, null, null, true) catch |err| {
                     std.log.warn("[qwen4_native] system-boundary prefix save failed: {}", .{err});
                 };
                 if (defer_paged_for_sys and pos_off + chunk_len < run_tokens.len) {
-                    try self.ensureTailCapsSynced(&self.states, @intCast(run_tokens.len - (pos_off + chunk_len)));
+                    try self.ensureTailCapsSyncedSlot(0, &self.states, @intCast(run_tokens.len - (pos_off + chunk_len)));
                 }
             }
 
@@ -1318,19 +1454,30 @@ pub const Qwen4NativeRunner = struct {
             return;
         }
         qwen4_nv.qwen4_native_sync(self.eng);
-        if (self.df2) |d| {
-            d.resetSlot(slot) catch |err| {
-                std.log.warn("[qwen4_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
-            };
-        }
-        if (self.ds2) |d| d.resetSlot(slot);
+        if (self.df2) |d| d.sync();
         if (self.extra_slots[slot - 1]) |*es| {
+            if (self.useMultiSlotPagedForSlot(slot) and qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) {
+                if (es.active_tokens.items.len >= 32) {
+                    self.saveSlotPrefix(slot, es.active_tokens.items, &es.states, null, null, false) catch |err| {
+                        std.log.warn("[qwen4_native] releaseSlot({d}) boundary save failed: {}", .{ slot, err });
+                    };
+                }
+                qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, slot);
+            }
+            es.active_tokens.clearRetainingCapacity();
+            self.clearSlotQsa(slot);
             es.spec.reset();
             es.states.resetAsync() catch |err| {
                 std.log.warn("[qwen4_native] releaseSlot({d}) states reset failed: {}", .{ slot, err });
             };
             es.states.shrinkOversizedFullSlabs(1024);
         }
+        if (self.df2) |d| {
+            d.resetSlot(slot) catch |err| {
+                std.log.warn("[qwen4_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
+            };
+        }
+        if (self.ds2) |d| d.resetSlot(slot);
     }
 
     pub fn prefillSlot(self: *Qwen4NativeRunner, slot: usize, tokens: []const u32) !u32 {
@@ -1353,7 +1500,7 @@ pub const Qwen4NativeRunner = struct {
         }
         if (restored.reused == 0) self.rt.waitPendingClears();
         const run_tokens = tokens[restored.reused..];
-        try es.states.ensureAllTailCaps(@intCast(run_tokens.len));
+        try self.ensureTailCapsSyncedSlot(slot, &es.states, @intCast(run_tokens.len));
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
 
         const matched_offset = tokens.len - run_tokens.len;
@@ -1363,7 +1510,7 @@ pub const Qwen4NativeRunner = struct {
             !self.prefix_store.isDisabled(),
             .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
             if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
-            false,
+            qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot),
             std.math.maxInt(u32),
         );
         const sys_checkpoint = cp_plan.sys_checkpoint;
@@ -1373,7 +1520,11 @@ pub const Qwen4NativeRunner = struct {
         var last_gpu_argmax: i32 = -1;
         while (pos_off < run_tokens.len) {
             try self.prefill_cancel.check();
-            const max_chunk: usize = @min(moe_chunk, MAX_CHUNK_DENSE);
+            const pkv_max = paged_kv_mod.storeSafePrefillCap(
+                qwen4_nv.qwen4_native_paged_kv_ptr(self.eng),
+                qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot),
+            );
+            const max_chunk: usize = @min(@min(moe_chunk, pkv_max), MAX_CHUNK_DENSE);
             const stop_at = if (sys_rel_cp > 0 and pos_off < sys_rel_cp) sys_rel_cp else run_tokens.len;
             const chunk_len = @min(max_chunk, stop_at - pos_off);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
@@ -1381,21 +1532,10 @@ pub const Qwen4NativeRunner = struct {
             const is_sys_cp = (sys_rel_cp > 0 and pos_off + chunk_len == sys_rel_cp);
             const sys_ds2 = (sys_rel_cp > 0 and pos_off < sys_rel_cp and pos_off + chunk_len + 3 > sys_rel_cp);
             const res = try self.runPrefillChunkOnSlot(slot, &es.states, chunk, pos_off, run_tokens.len, is_last, false, sys_ds2);
+            try es.active_tokens.appendSlice(self.allocator, chunk);
             if (is_sys_cp) {
                 if (self.df2) |d| d.sync();
-                self.prefix_store.saveSlot(
-                    slot,
-                    tokens[0..sys_checkpoint],
-                    &es.states,
-                    self.eng,
-                    null,
-                    null,
-                    null,
-                    self.df2,
-                    self.ds2,
-                    null,
-                    null,
-                ) catch |err| {
+                self.saveSlotPrefix(slot, tokens[0..sys_checkpoint], &es.states, null, null, true) catch |err| {
                     std.log.warn("[qwen4_native] slot {d} system-boundary prefix save failed: {}", .{ slot, err });
                 };
             }
@@ -1407,19 +1547,7 @@ pub const Qwen4NativeRunner = struct {
         const out_id: u32 = @intCast(last_gpu_argmax);
         if (tokens.len >= 32 and !self.prefix_store.isDisabled()) {
             if (self.df2) |d| d.sync();
-            self.prefix_store.saveSlot(
-                slot,
-                tokens,
-                &es.states,
-                self.eng,
-                null,
-                null,
-                null,
-                self.df2,
-                self.ds2,
-                out_id,
-                null,
-            ) catch |err| {
+            self.saveSlotPrefix(slot, tokens, &es.states, out_id, null, false) catch |err| {
                 std.log.warn("[qwen4_native] slot {d} prefix save failed: {}", .{ slot, err });
             };
         }
@@ -1462,7 +1590,7 @@ pub const Qwen4NativeRunner = struct {
             }
             cur_off = restored.reused;
             if (cur_off == 0) self.rt.waitPendingClears();
-            try self.ensureTailCapsSynced(st, @intCast(full_prompt.len - cur_off));
+            try self.ensureTailCapsSyncedSlot(slot, st, @intCast(full_prompt.len - cur_off));
             self.slot_sys_checkpoint[slot] = if (!self.prefix_store.isDisabled())
                 prefix_table.planSystemCheckpoint(
                     full_prompt,
@@ -1470,7 +1598,7 @@ pub const Qwen4NativeRunner = struct {
                     true,
                     .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
                     if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
-                    false,
+                    qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot),
                     std.math.maxInt(u32),
                 ).sys_checkpoint
             else
@@ -1482,7 +1610,7 @@ pub const Qwen4NativeRunner = struct {
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
         const pkv_max = paged_kv_mod.storeSafePrefillCap(
             qwen4_nv.qwen4_native_paged_kv_ptr(self.eng),
-            slot == 0 and qwen4_nv.qwen4_native_paged_kv_active(self.eng),
+            qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot),
         );
         const chunk_cap = @min(@max(max_chunk_tokens, 1), @min(@min(moe_chunk, pkv_max), MAX_CHUNK_DENSE));
         const sys_cp = self.slot_sys_checkpoint[slot];
@@ -1493,27 +1621,13 @@ pub const Qwen4NativeRunner = struct {
         const is_sys_cp = (sys_cp > cur_off and cur_off + chunk_len == sys_cp);
         const sys_ds2 = (sys_cp > cur_off and cur_off + chunk_len + 3 > sys_cp);
 
-        try self.ensureTailCapsSynced(st, @intCast(chunk_len));
+        try self.ensureTailCapsSyncedSlot(slot, st, @intCast(chunk_len));
         const res = try self.runPrefillChunkOnSlot(slot, st, chunk, cur_off, full_prompt.len, is_last, false, sys_ds2);
-        if (slot == 0) {
-            try self.active_tokens.appendSlice(self.allocator, chunk);
-        }
+        try self.slotActiveTokens(slot).appendSlice(self.allocator, chunk);
 
         if (is_sys_cp) {
             if (self.df2) |d| d.sync();
-            self.prefix_store.saveSlot(
-                slot,
-                full_prompt[0..sys_cp],
-                st,
-                self.eng,
-                if (slot == 0) &self.qsa_pending else null,
-                if (slot == 0) &self.qsa_pending_len else null,
-                if (slot == 0) &self.qsa_n_complete else null,
-                self.df2,
-                self.ds2,
-                null,
-                null,
-            ) catch |err| {
+            self.saveSlotPrefix(slot, full_prompt[0..sys_cp], st, null, null, true) catch |err| {
                 std.log.warn("[qwen4_native] slot {d} chunked system-boundary prefix save failed: {}", .{ slot, err });
             };
         }
@@ -1524,19 +1638,7 @@ pub const Qwen4NativeRunner = struct {
         const out_id: u32 = @intCast(res.gpu_argmax);
         if (full_prompt.len >= 32 and !self.prefix_store.isDisabled()) {
             if (self.df2) |d| d.sync();
-            self.prefix_store.saveSlot(
-                slot,
-                full_prompt,
-                st,
-                self.eng,
-                if (slot == 0) &self.qsa_pending else null,
-                if (slot == 0) &self.qsa_pending_len else null,
-                if (slot == 0) &self.qsa_n_complete else null,
-                self.df2,
-                self.ds2,
-                out_id,
-                null,
-            ) catch |err| {
+            self.saveSlotPrefix(slot, full_prompt, st, out_id, null, false) catch |err| {
                 std.log.warn("[qwen4_native] slot {d} chunked prefix save failed: {}", .{ slot, err });
             };
         }
@@ -1575,7 +1677,11 @@ pub const Qwen4NativeRunner = struct {
         // Preserve prefix cache hits (exact prompt or system-turn checkpoint) instead of
         // resetting and re-prefilling all tokens from scratch in the batched path.
         for (prompts, 0..) |p, idx| {
-            if (self.prefix_store.findBestMatch(p, self.df2 != null, self.ds2 != null, true, false, slots[idx] == 0) != null) {
+            const has_hit = if (self.useMultiSlotPagedForSlot(slots[idx]))
+                self.prefix_store.hasMultiSlotPrefixMatch(p, self.df2 != null, self.ds2 != null)
+            else
+                (self.prefix_store.findBestMatch(p, self.df2 != null, self.ds2 != null, true, false, slots[idx] == 0) != null);
+            if (has_hit) {
                 for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
                 return;
             }
@@ -1591,15 +1697,17 @@ pub const Qwen4NativeRunner = struct {
             if (slot == 0) {
                 self.pending_reset = false;
                 self.pending_prefix_save = false;
-                qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
+                qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, 0);
                 try self.states.resetAsync();
                 self.spec.reset();
                 self.active_tokens.clearRetainingCapacity();
-                @memset(&self.qsa_n_complete, 0);
-                @memset(&self.qsa_pending_len, 0);
+                self.clearSlotQsa(0);
             } else {
                 const es = try self.ensureExtraSlot(slot);
+                if (slot < qwen4_nv.Q4_MAX_PAGED_SLOTS) qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, slot);
                 es.spec.reset();
+                es.active_tokens.clearRetainingCapacity();
+                self.clearSlotQsa(slot);
                 try es.states.resetAsync();
             }
         }
@@ -1621,7 +1729,7 @@ pub const Qwen4NativeRunner = struct {
             const slot = slots[i];
             const toks = prompts[i];
             const st = try self.slotStates(slot);
-            try st.ensureAllTailCaps(@intCast(toks.len));
+            try self.ensureTailCapsSyncedSlot(slot, st, @intCast(toks.len));
             try self.weights.dequantizeEmbedRows(toks, self.embed_scratch[cur_off * h .. (cur_off + toks.len) * h]);
 
             ple_ctxs[i] = .{
@@ -1630,7 +1738,7 @@ pub const Qwen4NativeRunner = struct {
                 .next_hist = st.ple.history,
             };
             for (0..n_gdn) |gi| gdn_views[i][gi] = st.gdn[gi].toView();
-            for (0..n_full) |fi| full_views[i][fi] = st.full[fi].toView(0, btopk);
+            for (0..n_full) |fi| full_views[i][fi] = st.full[fi].toViewSlot(slot, 0, btopk);
 
             pinps[i] = .{
                 .embed_bf16 = self.embed_scratch.ptr + cur_off * h,
@@ -1669,19 +1777,18 @@ pub const Qwen4NativeRunner = struct {
                 }
             }
             for (0..n_full) |fi| st.full[fi].offset += @intCast(toks.len);
-            if (slot == 0 and toks.len > 0) {
-                if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(toks.len), row_off[i], null, &self.qsa_pending_len, &self.qsa_n_complete)) {
+            const track_qsa = (slot == 0) or self.useMultiSlotPagedForSlot(slot);
+            if (track_qsa and toks.len > 0) {
+                if (!qwen4_nv.qwen4_native_qsa_append_all_slot(self.eng, slot, @intCast(toks.len), row_off[i], null, self.slotQsaPendingLen(slot), self.slotQsaNComplete(slot))) {
                     for (0..n_full) |fi| {
                         if (pout.full_raw_k[fi]) |raw_ptr| {
                             const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
-                            self.appendQsaRawK(fi, base_u16 + row_off[i] * QSA_DIM, toks.len);
+                            self.appendQsaRawKSlot(slot, fi, base_u16 + row_off[i] * QSA_DIM, toks.len);
                         }
                     }
                 }
             }
-            if (slot == 0) {
-                try self.active_tokens.appendSlice(self.allocator, toks);
-            }
+            try self.slotActiveTokens(slot).appendSlice(self.allocator, toks);
             if (pout.argmax_ids[i] < 0) return error.MissingLogits;
             const out_id: u32 = @intCast(pout.argmax_ids[i]);
             out_tokens[i] = out_id;
@@ -1813,7 +1920,7 @@ pub const Qwen4NativeRunner = struct {
                     var dummy_rej = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
                     const vs_b = spec_common.selectVocabSplit(need_df2_anchors[k], &.{});
                     const vocab_split_b: u32 = if (self.flags.dspine2_full_vocab) 0 else (if (vs_b > 0) @intCast(spec_common.vocab_split_slow) else 0);
-                    const pkv_b = if (slot == 0 and qwen4_nv.qwen4_native_paged_kv_active(self.eng)) qwen4_nv.qwen4_native_paged_kv_ptr(self.eng) else null;
+                    const pkv_b = if (qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) qwen4_nv.qwen4_native_paged_kv_ptr(self.eng) else null;
                     _ = try ds2.draftChain(slot, st, pkv_b, need_df2_anchors[k], t_k, tp_k, tk_k, vocab_split_b, slot_seeds[bi], &ds2_toks, &dummy_rej);
                     const take = @min(round_nodes, 7);
                     for (0..take) |j| {
@@ -1887,7 +1994,7 @@ pub const Qwen4NativeRunner = struct {
             L_arr[i] = L;
             row_off[i] = total_S;
 
-            try self.ensureTailCapsSynced(st, @intCast(L));
+            try self.ensureTailCapsSyncedSlot(slot, st, @intCast(L));
             try self.weights.dequantizeEmbedRows(verify_ids[i][0..L], self.embed_scratch[total_S * h .. (total_S + L) * h]);
 
             ple_ctxs[i] = .{
@@ -1904,10 +2011,11 @@ pub const Qwen4NativeRunner = struct {
                 }
             }
 
+            const track_qsa = (slot == 0) or self.useMultiSlotPagedForSlot(slot);
             for (0..n_gdn) |gi| gdn_views[i][gi] = st.gdn[gi].toView();
             for (0..n_full) |fi| {
-                const qsa_n: i32 = if (slot == 0) self.qsa_n_complete[fi] else 0;
-                full_views[i][fi] = st.full[fi].toView(qsa_n, btopk);
+                const qsa_n: i32 = if (track_qsa) self.slotQsaNComplete(slot)[fi] else 0;
+                full_views[i][fi] = st.full[fi].toViewSlot(slot, qsa_n, btopk);
             }
 
             vinps[i] = .{
@@ -2033,14 +2141,15 @@ pub const Qwen4NativeRunner = struct {
             const al = acc_lens[i];
             st.ple.history.advance(acc_in_toks[i][0..al]);
             for (0..n_full) |fi| st.full[fi].offset += @intCast(al);
-            if (slot == 0 and al > 0) {
-                if (!qwen4_nv.qwen4_native_qsa_append_all(self.eng, @intCast(al), 0, global_paths[i][0..al], &self.qsa_pending_len, &self.qsa_n_complete)) {
+            const track_qsa = (slot == 0) or self.useMultiSlotPagedForSlot(slot);
+            if (track_qsa and al > 0) {
+                if (!qwen4_nv.qwen4_native_qsa_append_all_slot(self.eng, slot, @intCast(al), 0, global_paths[i][0..al], self.slotQsaPendingLen(slot), self.slotQsaNComplete(slot))) {
                     for (0..n_full) |fi| {
                         if (vout.full_raw_k[fi]) |raw_ptr| {
                             const base_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
                             for (0..al) |k| {
                                 const row_idx: usize = @intCast(global_paths[i][k]);
-                                self.appendQsaRawK(fi, base_u16 + row_idx * QSA_DIM, 1);
+                                self.appendQsaRawKSlot(slot, fi, base_u16 + row_idx * QSA_DIM, 1);
                             }
                         }
                     }
@@ -2061,45 +2170,50 @@ pub const Qwen4NativeRunner = struct {
                     &empty_btopk,
                 );
             }
-            if (slot == 0) {
-                try self.active_tokens.appendSlice(self.allocator, acc_in_toks[i][0..al]);
-            }
+            try self.slotActiveTokens(slot).appendSlice(self.allocator, acc_in_toks[i][0..al]);
             const sp = try self.slotSpec(slot);
             sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], L_arr[i] -| 1, al -| 1, vout.gpu_ms);
             sp.recordTokens(out_tokens[oi][0..al]);
         }
     }
 
-    fn appendQsaRawK(self: *Qwen4NativeRunner, fi: usize, raw_bf16: [*]const u16, n_rows: usize) void {
+    fn appendQsaRawKSlot(self: *Qwen4NativeRunner, slot: usize, fi: usize, raw_bf16: [*]const u16, n_rows: usize) void {
         const knorm = &self.weights.qsa_knorm_f32[fi];
         const eps = self.weights.cfg.rms_norm_eps;
+        const pend = self.slotQsaPending(slot);
+        const plen = self.slotQsaPendingLen(slot);
+        const ncomp = self.slotQsaNComplete(slot);
 
         for (0..n_rows) |r| {
-            const p_idx = self.qsa_pending_len[fi];
+            const p_idx = plen[fi];
             const src = raw_bf16[r * QSA_DIM .. (r + 1) * QSA_DIM];
             for (0..QSA_DIM) |d| {
-                self.qsa_pending[fi][p_idx][d] = @bitCast(@as(u32, src[d]) << 16);
+                pend[fi][p_idx][d] = @bitCast(@as(u32, src[d]) << 16);
             }
-            self.qsa_pending_len[fi] = p_idx + 1;
+            plen[fi] = p_idx + 1;
 
-            if (self.qsa_pending_len[fi] == QSA_COMPRESS) {
-                self.qsa_pending_len[fi] = 0;
-                const blk_idx: usize = @intCast(self.qsa_n_complete[fi]);
-                if (qwen4_nv.qwen4_native_qsa_ensure_cap(self.eng, @intCast(blk_idx + 1)) == 0) {
-                    const blk_ptr_raw = qwen4_nv.qwen4_native_qsa_block_k_ptr(self.eng, @intCast(fi)) orelse return;
+            if (plen[fi] == QSA_COMPRESS) {
+                plen[fi] = 0;
+                const blk_idx: usize = @intCast(ncomp[fi]);
+                if (qwen4_nv.qwen4_native_qsa_ensure_cap_slot(self.eng, slot, @intCast(blk_idx + 1)) == 0) {
+                    const blk_ptr_raw = qwen4_nv.qwen4_native_qsa_block_k_ptr_slot(self.eng, slot, @intCast(fi)) orelse return;
                     const blk_bf16: [*]u16 = @ptrCast(@alignCast(blk_ptr_raw));
                     const dst = blk_bf16[blk_idx * QSA_DIM .. (blk_idx + 1) * QSA_DIM];
                     qwen4_nv.buildQsaBlockCpu(
-                        @ptrCast(&self.qsa_pending[fi][0][0]),
+                        @ptrCast(&pend[fi][0][0]),
                         knorm,
                         eps,
                         &self.qsa_rope_cache,
                         @intCast(blk_idx),
                         dst,
                     );
-                    self.qsa_n_complete[fi] += 1;
+                    ncomp[fi] += 1;
                 }
             }
         }
+    }
+
+    fn appendQsaRawK(self: *Qwen4NativeRunner, fi: usize, raw_bf16: [*]const u16, n_rows: usize) void {
+        self.appendQsaRawKSlot(0, fi, raw_bf16, n_rows);
     }
 };
