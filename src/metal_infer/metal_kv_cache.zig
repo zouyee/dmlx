@@ -1219,6 +1219,404 @@ pub const KvSnapshot = struct {
     }
 };
 
+const SERIAL_MAGIC_SLIDE_SQ8: u32 = 0x444B_5338; // "DKS8"
+const SERIAL_VER_SLIDE_SQ8: u32 = 1;
+
+const SlideSq8Header = extern struct {
+    magic: u32 = SERIAL_MAGIC_SLIDE_SQ8,
+    version: u32 = SERIAL_VER_SLIDE_SQ8,
+    num_layers: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    valid_len: i32,
+    rows: i32,
+    _pad: u32 = 0,
+};
+
+fn quantizeRingPlaneBf16ToSq8(
+    src_bytes: [*]const u8,
+    heads: usize,
+    cap: usize,
+    r0: usize,
+    rows: usize,
+    hd: usize,
+    dst_scales: []u8,
+    dst_q: []u8,
+) void {
+    const U32x8 = @Vector(8, u32);
+    const U16x8 = @Vector(8, u16);
+    const F32x8 = @Vector(8, f32);
+    const I8x8 = @Vector(8, i8);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const lo_v: F32x8 = @splat(-127.0);
+    const hi_v: F32x8 = @splat(127.0);
+
+    const n1 = @min(rows, cap - r0);
+    const head_stride = cap * hd;
+    const src_u16: [*]const u16 = @ptrCast(@alignCast(src_bytes));
+    var out_row: usize = 0;
+
+    for (0..heads) |h| {
+        const h_base = h * head_stride;
+        for (0..rows) |r| {
+            const ring_r = if (r < n1) (r0 + r) else (r - n1);
+            const row_src = src_u16 + h_base + ring_r * hd;
+            var max_vec: F32x8 = @splat(0.0);
+            var c: usize = 0;
+            while (c + 8 <= hd) : (c += 8) {
+                const hv: U16x8 = row_src[c..][0..8].*;
+                const vf: F32x8 = @bitCast(@as(U32x8, hv) << shift16);
+                max_vec = @max(max_vec, @abs(vf));
+            }
+            var max_abs: f32 = @reduce(.Max, max_vec);
+            while (c < hd) : (c += 1) {
+                const v = @abs(vc.bf16ToF32(row_src[c]));
+                if (v > max_abs) max_abs = v;
+            }
+            const scale: f32 = if (max_abs > 0.0) max_abs / 127.0 else 0.0;
+            const inv_scale: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
+            @memcpy(dst_scales[out_row * 4 .. (out_row + 1) * 4], std.mem.asBytes(&scale));
+            const q_row = dst_q[out_row * hd .. (out_row + 1) * hd];
+            const inv_v: F32x8 = @splat(inv_scale);
+            c = 0;
+            while (c + 8 <= hd) : (c += 8) {
+                const hv: U16x8 = row_src[c..][0..8].*;
+                const vf: F32x8 = @bitCast(@as(U32x8, hv) << shift16);
+                const qf = @min(@max(@round(vf * inv_v), lo_v), hi_v);
+                const qi: I8x8 = @intFromFloat(qf);
+                q_row[c..][0..8].* = @bitCast(qi);
+            }
+            while (c < hd) : (c += 1) {
+                const qf = std.math.clamp(@round(vc.bf16ToF32(row_src[c]) * inv_scale), -127.0, 127.0);
+                const qi: i8 = @intFromFloat(qf);
+                q_row[c] = @bitCast(qi);
+            }
+            out_row += 1;
+        }
+    }
+}
+
+fn dequantizeSq8ToRingPlaneBf16(
+    src_scales: []const u8,
+    src_q: []const u8,
+    heads: usize,
+    cap: usize,
+    r0: usize,
+    rows: usize,
+    hd: usize,
+    dst_bytes: [*]u8,
+) void {
+    const U32x8 = @Vector(8, u32);
+    const F32x8 = @Vector(8, f32);
+    const I8x8 = @Vector(8, i8);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const abs_mask: U32x8 = @splat(0x7FFF_FFFF);
+    const inf_mask: U32x8 = @splat(0x7F80_0000);
+    const qnan_bit: U32x8 = @splat(0x0040);
+    const bias_rne: U32x8 = @splat(0x7FFF);
+    const ones: U32x8 = @splat(1);
+
+    const n1 = @min(rows, cap - r0);
+    const head_stride = cap * hd;
+    const dst_u16: [*]u16 = @ptrCast(@alignCast(dst_bytes));
+    var in_row: usize = 0;
+
+    for (0..heads) |h| {
+        const h_base = h * head_stride;
+        for (0..rows) |r| {
+            const ring_r = if (r < n1) (r0 + r) else (r - n1);
+            const row_dst = dst_u16 + h_base + ring_r * hd;
+            var scale: f32 = 0.0;
+            @memcpy(std.mem.asBytes(&scale), src_scales[in_row * 4 .. (in_row + 1) * 4]);
+            const q_row = src_q[in_row * hd .. (in_row + 1) * hd];
+            const sc_v: F32x8 = @splat(scale);
+            var c: usize = 0;
+            while (c + 8 <= hd) : (c += 8) {
+                const qi: I8x8 = @bitCast(q_row[c..][0..8].*);
+                const vf: F32x8 = @as(F32x8, @floatFromInt(qi)) * sc_v;
+                const bits: U32x8 = @bitCast(vf);
+                const rounded = (bits +% (bias_rne +% ((bits >> shift16) & ones))) >> shift16;
+                const nan_res = (bits >> shift16) | qnan_bit;
+                const out_u32 = @select(u32, (bits & abs_mask) > inf_mask, nan_res, rounded);
+                const out_u16: @Vector(8, u16) = @truncate(out_u32);
+                row_dst[c..][0..8].* = out_u16;
+            }
+            while (c < hd) : (c += 1) {
+                const qi: i8 = @bitCast(q_row[c]);
+                row_dst[c] = vc.f32ToBf16(@as(f32, @floatFromInt(qi)) * scale);
+            }
+            in_row += 1;
+        }
+    }
+}
+
+/// Directly serializes uniform BF16 sliding-window ring layers into a single
+/// per-row SQ8 payload (~1.97x smaller than BF16, zero intermediate `KvSnapshot`
+/// allocation, parallelized across layers for large sliding states). Falls back
+/// to legacy `KvSnapshot` serialization when layers are non-uniform or non-BF16.
+pub fn serializeSlidingLayersSq8(
+    layers: []const *const KvLayer,
+    n_kv_heads: i32,
+    head_dim: i32,
+    valid_len: i32,
+    allocator: std.mem.Allocator,
+) ![]u8 {
+    if (layers.len == 0 or n_kv_heads <= 0 or head_dim <= 0 or valid_len < 0) {
+        return error.InvalidSlidingSnapshot;
+    }
+    var uniform_bf16 = true;
+    var common_rows: i32 = -1;
+    for (layers) |kv| {
+        if (kv.format != .bf16 or kv.is_sliding == 0 or kv.k_data == null or kv.v_data == null or kv.kv_cap <= 0) {
+            uniform_bf16 = false;
+            break;
+        }
+        const win: i32 = if (kv.sliding_window > 0) @min(kv.sliding_window, kv.kv_cap) else kv.kv_cap;
+        const cr: i32 = if (valid_len == 0) 0 else @min(valid_len, win);
+        if (cr < 0 or cr > kv.kv_cap) {
+            uniform_bf16 = false;
+            break;
+        }
+        if (common_rows < 0) {
+            common_rows = cr;
+        } else if (common_rows != cr) {
+            uniform_bf16 = false;
+            break;
+        }
+    }
+    if (!uniform_bf16) {
+        const ssnap = KvSnapshot.capture(layers, n_kv_heads, head_dim, valid_len) orelse return error.InvalidSlidingSnapshot;
+        defer ssnap.deinit();
+        return ssnap.serialize(allocator);
+    }
+
+    const heads: usize = @intCast(n_kv_heads);
+    const hd: usize = @intCast(head_dim);
+    const rows: usize = @intCast(common_rows);
+    const n_rows_plane = heads * rows;
+    const plane_scales = n_rows_plane * @sizeOf(f32);
+    const plane_q = n_rows_plane * hd;
+    const plane_bytes = plane_scales + plane_q;
+    const layer_bytes = 2 * plane_bytes;
+    const total_bytes = @sizeOf(SlideSq8Header) + layers.len * layer_bytes;
+
+    const out = try allocator.alloc(u8, total_bytes);
+    errdefer allocator.free(out);
+    const hdr = SlideSq8Header{
+        .num_layers = @intCast(layers.len),
+        .n_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+        .valid_len = valid_len,
+        .rows = common_rows,
+    };
+    @memcpy(out[0..@sizeOf(SlideSq8Header)], std.mem.asBytes(&hdr));
+    if (rows == 0) return out;
+
+    const WorkerCtx = struct {
+        layers: []const *const KvLayer,
+        out_body: []u8,
+        heads: usize,
+        hd: usize,
+        rows: usize,
+        valid_len: i32,
+        plane_scales: usize,
+        plane_bytes: usize,
+        layer_bytes: usize,
+
+        fn runRange(ctx: *const @This(), start: usize, end: usize) void {
+            for (start..end) |li| {
+                const kv = ctx.layers[li];
+                const cap: usize = @intCast(kv.kv_cap);
+                const start_pos: i32 = ctx.valid_len - @as(i32, @intCast(ctx.rows));
+                const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
+                const base = li * ctx.layer_bytes;
+                const k_dst = ctx.out_body[base .. base + ctx.plane_bytes];
+                const v_dst = ctx.out_body[base + ctx.plane_bytes .. base + ctx.layer_bytes];
+                quantizeRingPlaneBf16ToSq8(
+                    vc.bufConstBytes(kv.k_data.?),
+                    ctx.heads,
+                    cap,
+                    r0,
+                    ctx.rows,
+                    ctx.hd,
+                    k_dst[0..ctx.plane_scales],
+                    k_dst[ctx.plane_scales..],
+                );
+                quantizeRingPlaneBf16ToSq8(
+                    vc.bufConstBytes(kv.v_data.?),
+                    ctx.heads,
+                    cap,
+                    r0,
+                    ctx.rows,
+                    ctx.hd,
+                    v_dst[0..ctx.plane_scales],
+                    v_dst[ctx.plane_scales..],
+                );
+            }
+        }
+    };
+
+    const ctx = WorkerCtx{
+        .layers = layers,
+        .out_body = out[@sizeOf(SlideSq8Header)..],
+        .heads = heads,
+        .hd = hd,
+        .rows = rows,
+        .valid_len = valid_len,
+        .plane_scales = plane_scales,
+        .plane_bytes = plane_bytes,
+        .layer_bytes = layer_bytes,
+    };
+
+    const n_threads: usize = if (layers.len >= 8 and total_bytes >= 4 * 1024 * 1024)
+        @min(@as(usize, 8), layers.len)
+    else
+        1;
+    if (n_threads <= 1) {
+        ctx.runRange(0, layers.len);
+        return out;
+    }
+
+    var threads: [8]?std.Thread = @splat(null);
+    const chunk = (layers.len + n_threads - 1) / n_threads;
+    for (1..n_threads) |ti| {
+        const s = ti * chunk;
+        if (s >= layers.len) break;
+        const e = @min(s + chunk, layers.len);
+        threads[ti] = std.Thread.spawn(.{}, WorkerCtx.runRange, .{ &ctx, s, e }) catch null;
+        if (threads[ti] == null) ctx.runRange(s, e);
+    }
+    ctx.runRange(0, @min(chunk, layers.len));
+    for (1..n_threads) |ti| {
+        if (threads[ti]) |th| th.join();
+    }
+    return out;
+}
+
+/// Restores sliding-window layers from either `serializeSlidingLayersSq8` (`DKS8`)
+/// or legacy `KvSnapshot.serialize` (`DKVS`), returning the restored `valid_len`.
+pub fn restoreSlidingLayersAuto(
+    layers: []const *KvLayer,
+    n_kv_heads: i32,
+    head_dim: i32,
+    data: []const u8,
+) ?i32 {
+    if (data.len < @sizeOf(u32)) return null;
+    var magic: u32 = 0;
+    @memcpy(std.mem.asBytes(&magic), data[0..@sizeOf(u32)]);
+    if (magic != SERIAL_MAGIC_SLIDE_SQ8) {
+        const ssnap = KvSnapshot.deserialize(data) orelse return null;
+        defer ssnap.deinit();
+        if (!ssnap.restore(layers, n_kv_heads, head_dim)) return null;
+        return ssnap.valid_len;
+    }
+
+    if (data.len < @sizeOf(SlideSq8Header)) return null;
+    var hdr: SlideSq8Header = undefined;
+    @memcpy(std.mem.asBytes(&hdr), data[0..@sizeOf(SlideSq8Header)]);
+    if (hdr.version != SERIAL_VER_SLIDE_SQ8) return null;
+    if (hdr.num_layers != @as(i32, @intCast(layers.len))) return null;
+    if (hdr.n_kv_heads != n_kv_heads or hdr.head_dim != head_dim) return null;
+    if (hdr.valid_len < 0 or hdr.rows < 0 or hdr.valid_len < hdr.rows) return null;
+
+    const heads: usize = @intCast(n_kv_heads);
+    const hd: usize = @intCast(head_dim);
+    const rows: usize = @intCast(hdr.rows);
+    const n_rows_plane = std.math.mul(usize, heads, rows) catch return null;
+    const plane_scales = std.math.mul(usize, n_rows_plane, @sizeOf(f32)) catch return null;
+    const plane_q = std.math.mul(usize, n_rows_plane, hd) catch return null;
+    const plane_bytes = std.math.add(usize, plane_scales, plane_q) catch return null;
+    const layer_bytes = std.math.mul(usize, 2, plane_bytes) catch return null;
+    const body_bytes = std.math.mul(usize, layers.len, layer_bytes) catch return null;
+    if (data.len != @sizeOf(SlideSq8Header) + body_bytes) return null;
+
+    for (layers) |kv| {
+        if (kv.format != .bf16 or kv.is_sliding == 0) return null;
+        if (rows > 0 and (kv.k_data == null or kv.v_data == null or hdr.rows > kv.kv_cap)) return null;
+    }
+    if (rows == 0) return hdr.valid_len;
+
+    const WorkerCtx = struct {
+        layers: []const *KvLayer,
+        in_body: []const u8,
+        heads: usize,
+        hd: usize,
+        rows: usize,
+        valid_len: i32,
+        plane_scales: usize,
+        plane_bytes: usize,
+        layer_bytes: usize,
+
+        fn runRange(ctx: *const @This(), start: usize, end: usize) void {
+            for (start..end) |li| {
+                const kv = ctx.layers[li];
+                const cap: usize = @intCast(kv.kv_cap);
+                const start_pos: i32 = ctx.valid_len - @as(i32, @intCast(ctx.rows));
+                const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
+                const base = li * ctx.layer_bytes;
+                const k_src = ctx.in_body[base .. base + ctx.plane_bytes];
+                const v_src = ctx.in_body[base + ctx.plane_bytes .. base + ctx.layer_bytes];
+                dequantizeSq8ToRingPlaneBf16(
+                    k_src[0..ctx.plane_scales],
+                    k_src[ctx.plane_scales..],
+                    ctx.heads,
+                    cap,
+                    r0,
+                    ctx.rows,
+                    ctx.hd,
+                    vc.bufBytes(kv.k_data.?),
+                );
+                dequantizeSq8ToRingPlaneBf16(
+                    v_src[0..ctx.plane_scales],
+                    v_src[ctx.plane_scales..],
+                    ctx.heads,
+                    cap,
+                    r0,
+                    ctx.rows,
+                    ctx.hd,
+                    vc.bufBytes(kv.v_data.?),
+                );
+            }
+        }
+    };
+
+    const ctx = WorkerCtx{
+        .layers = layers,
+        .in_body = data[@sizeOf(SlideSq8Header)..],
+        .heads = heads,
+        .hd = hd,
+        .rows = rows,
+        .valid_len = hdr.valid_len,
+        .plane_scales = plane_scales,
+        .plane_bytes = plane_bytes,
+        .layer_bytes = layer_bytes,
+    };
+
+    const n_threads: usize = if (layers.len >= 8 and data.len >= 4 * 1024 * 1024)
+        @min(@as(usize, 8), layers.len)
+    else
+        1;
+    if (n_threads <= 1) {
+        ctx.runRange(0, layers.len);
+        return hdr.valid_len;
+    }
+
+    var threads: [8]?std.Thread = @splat(null);
+    const chunk = (layers.len + n_threads - 1) / n_threads;
+    for (1..n_threads) |ti| {
+        const s = ti * chunk;
+        if (s >= layers.len) break;
+        const e = @min(s + chunk, layers.len);
+        threads[ti] = std.Thread.spawn(.{}, WorkerCtx.runRange, .{ &ctx, s, e }) catch null;
+        if (threads[ti] == null) ctx.runRange(s, e);
+    }
+    ctx.runRange(0, @min(chunk, layers.len));
+    for (1..n_threads) |ti| {
+        if (threads[ti]) |th| th.join();
+    }
+    return hdr.valid_len;
+}
+
 test "metal_kv_cache BF16/Q8/Q4 write, flash split, dynamic growth, and snapshot parity" {
     const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
     defer mtl.dmlx_mtl_release(dev);
@@ -1455,4 +1853,92 @@ test "KvLayer.nextCapacity doubles below 32K and steps linearly by +32768 above 
     try std.testing.expectEqual(@as(i32, 98_304), KvLayer.nextCapacity(4_096, 70_000, 262_144));
     try std.testing.expectEqual(@as(i32, 262_144), KvLayer.nextCapacity(229_376, 240_000, 262_144));
     try std.testing.expectEqual(@as(i32, 120), KvLayer.nextCapacity(0, 100, 120));
+}
+
+test "serializeSlidingLayersSq8 parallel ring-wrapped roundtrip and DKVS compatibility" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+
+    const N_LAYERS: usize = 16;
+    const n_kv_heads: i32 = 4;
+    const head_dim: i32 = 256;
+    const slide_win: i32 = 256;
+    const kv_cap: i32 = 300;
+    const valid_len: i32 = 413; // Wraps past kv_cap so start_pos = 157, r0 = 157, split across ring boundary.
+
+    var src_layers: [N_LAYERS]KvLayer = undefined;
+    var dst_layers: [N_LAYERS]KvLayer = undefined;
+    var src_ptrs: [N_LAYERS]*const KvLayer = undefined;
+    var dst_ptrs: [N_LAYERS]*KvLayer = undefined;
+    var inited: usize = 0;
+    defer {
+        for (0..inited) |i| {
+            src_layers[i].deinit();
+            dst_layers[i].deinit();
+        }
+    }
+
+    const heads_u: usize = @intCast(n_kv_heads);
+    const cap_u: usize = @intCast(kv_cap);
+    const hd_u: usize = @intCast(head_dim);
+    const win_u: usize = @intCast(slide_win);
+    const r0: usize = @intCast(@mod(valid_len - slide_win, kv_cap));
+    const n1: usize = @min(win_u, cap_u - r0);
+
+    for (0..N_LAYERS) |li| {
+        src_layers[li] = try KvLayer.alloc(dev, .bf16, n_kv_heads, kv_cap, head_dim, 1, null, null);
+        src_layers[li].sliding_window = slide_win;
+        dst_layers[li] = try KvLayer.alloc(dev, .bf16, n_kv_heads, kv_cap, head_dim, 1, null, null);
+        dst_layers[li].sliding_window = slide_win;
+        inited = li + 1;
+        src_ptrs[li] = &src_layers[li];
+        dst_ptrs[li] = &dst_layers[li];
+
+        const kb = vc.bufPtr(u16, src_layers[li].k_data.?);
+        const vb = vc.bufPtr(u16, src_layers[li].v_data.?);
+        for (0..heads_u) |h| {
+            for (0..win_u) |r| {
+                const ring_r = if (r < n1) (r0 + r) else (r - n1);
+                for (0..hd_u) |d| {
+                    const idx = (h * cap_u + ring_r) * hd_u + d;
+                    const val = (@as(f32, @floatFromInt((li * 13 + h * 19 + r * 7 + d) % 41)) - 20.0) * 0.125;
+                    kb[idx] = vc.f32ToBf16(val);
+                    vb[idx] = vc.f32ToBf16(-val * 0.75 + 0.5);
+                }
+            }
+        }
+    }
+
+    const sq8_blob = try serializeSlidingLayersSq8(&src_ptrs, n_kv_heads, head_dim, valid_len, std.testing.allocator);
+    defer std.testing.allocator.free(sq8_blob);
+    const raw_bf16_bytes = N_LAYERS * 2 * heads_u * win_u * hd_u * @sizeOf(u16);
+    try std.testing.expect(sq8_blob.len * 19 / 10 < raw_bf16_bytes);
+
+    const restored_len = restoreSlidingLayersAuto(&dst_ptrs, n_kv_heads, head_dim, sq8_blob) orelse return error.RestoreFailed;
+    try std.testing.expectEqual(valid_len, restored_len);
+
+    for (0..N_LAYERS) |li| {
+        const sk = vc.bufConstPtr(u16, src_layers[li].k_data.?);
+        const sv = vc.bufConstPtr(u16, src_layers[li].v_data.?);
+        const dk = vc.bufConstPtr(u16, dst_layers[li].k_data.?);
+        const dv = vc.bufConstPtr(u16, dst_layers[li].v_data.?);
+        for (0..heads_u) |h| {
+            for (0..win_u) |r| {
+                const ring_r = if (r < n1) (r0 + r) else (r - n1);
+                for (0..hd_u) |d| {
+                    const idx = (h * cap_u + ring_r) * hd_u + d;
+                    try std.testing.expectApproxEqAbs(vc.bf16ToF32(sk[idx]), vc.bf16ToF32(dk[idx]), 0.05);
+                    try std.testing.expectApproxEqAbs(vc.bf16ToF32(sv[idx]), vc.bf16ToF32(dv[idx]), 0.05);
+                }
+            }
+        }
+    }
+
+    // Verify restoreSlidingLayersAuto remains backward-compatible with legacy DKVS blobs.
+    const legacy_snap = KvSnapshot.capture(&src_ptrs, n_kv_heads, head_dim, valid_len) orelse return error.SnapFailed;
+    defer legacy_snap.deinit();
+    const legacy_blob = try legacy_snap.serialize(std.testing.allocator);
+    defer std.testing.allocator.free(legacy_blob);
+    const legacy_len = restoreSlidingLayersAuto(&dst_ptrs, n_kv_heads, head_dim, legacy_blob) orelse return error.RestoreFailed;
+    try std.testing.expectEqual(valid_len, legacy_len);
 }

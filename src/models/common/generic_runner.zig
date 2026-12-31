@@ -227,7 +227,7 @@ pub const GenericNativeRunner = struct {
         };
     }
 
-    fn saveBoundary(self: *GenericNativeRunner, toks: []const u32, next_tok: ?u32, logits_f32: ?[]const f32) !void {
+    fn saveBoundary(self: *GenericNativeRunner, toks: []const u32, next_tok: ?u32, logits_f32: ?[]const f32, persist_l2: bool) !void {
         if (self.ms_prefix.isDisabled() or toks.len < 16 or self.engine.kv_len != toks.len) return;
         const pkv = self.engine.pagedKvPtr() orelse return;
         self.rt.syncQueue();
@@ -253,7 +253,7 @@ pub const GenericNativeRunner = struct {
         _ = try self.ms_prefix.saveBoundary(pkv, 0, toks, w.buf.items, .{
             .flags = flags,
             .first_token_id = next_tok orelse 0,
-            .persist_l2 = true,
+            .persist_l2 = persist_l2,
         }, "generic_native");
         self.last_saved_len = toks.len;
     }
@@ -262,7 +262,9 @@ pub const GenericNativeRunner = struct {
         if (!self.prefill_done) return;
         const toks = self.active_tokens.items;
         if (toks.len < 16 or toks.len <= self.last_saved_len) return;
-        self.saveBoundary(toks, null, null) catch |err| {
+        const pol = self.ms_prefix.decodeEndSavePolicy(toks.len -| self.last_saved_len, 0);
+        if (pol == .skip) return;
+        self.saveBoundary(toks, null, null, pol == .ram_and_l2) catch |err| {
             std.log.warn("[generic_native] decode-end boundary save failed: {}", .{err});
         };
     }
@@ -361,7 +363,7 @@ pub const GenericNativeRunner = struct {
             };
             try self.active_tokens.appendSlice(self.allocator, run_tokens);
             self.prefill_done = true;
-            self.saveBoundary(tokens, next_tok, out_logits_f32) catch |err| {
+            self.saveBoundary(tokens, next_tok, out_logits_f32, true) catch |err| {
                 std.log.warn("[generic_native] prompt-end boundary save failed: {}", .{err});
             };
             self.spec.recordPrompt(tokens, next_tok);

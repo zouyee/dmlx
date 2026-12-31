@@ -661,7 +661,19 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const toks = self.slot_tokens[slot].items;
             if (toks.len < 32 or toks.len <= self.slot_last_saved_len[slot]) return;
             if (self.slotPosPtr(slot).* != @as(i32, @intCast(toks.len))) return;
-            self.saveMultiSlotBoundary(slot, toks, null, null, false);
+            const delta = toks.len -| self.slot_last_saved_len[slot];
+            const geom = Traits.estimateMultiSlotGeometry(&self.cfg);
+            const sw: usize = self.cfg.text.sliding_window;
+            const slide_cap: usize = sw + 1280;
+            const active_rows: usize = @min(toks.len, sw);
+            const est_slide_sq8: usize = if (slide_cap > 0)
+                ((geom.sliding_bytes / 2) *| active_rows) / slide_cap
+            else
+                0;
+            const est_df2_sq8: usize = if (self.df2) |d| d.ringTotalBytes() / 2 else 0;
+            const pol = self.ms_prefix.decodeEndSavePolicy(delta, est_slide_sq8 +| est_df2_sq8);
+            if (pol == .skip) return;
+            self.saveMultiSlotBoundary(slot, toks, null, null, false, pol == .ram_and_l2);
         }
 
         pub fn reset(self: *Self) !void {
@@ -871,6 +883,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             first_token_id: ?u32,
             last_logits_bf16: ?[]const u16,
             is_checkpoint: bool,
+            persist_l2: bool,
         ) void {
             if (tokens.len < 32 or tokens.len > self.max_seq_len or self.ms_prefix.isDisabled()) return;
             if (!Ops.pagedKvSlotActive(self.eng, @intCast(slot))) return;
@@ -909,7 +922,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const stats = self.ms_prefix.saveBoundary(pkv, slot, tokens, w.buf.items, .{
                 .flags = flags,
                 .first_token_id = first_token_id orelse 0,
-                .persist_l2 = true,
+                .persist_l2 = persist_l2,
             }, Traits.log_tag) catch |err| {
                 std.log.warn("[{s}] slot {d} multi-slot boundary save failed: {}", .{ Traits.log_tag, slot, err });
                 return;
@@ -1021,7 +1034,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 const owned_lbuf: []u16 = if (owned_logits_f32) |lf| self.allocLogitsBf16(lf) else &.{};
                 defer if (owned_lbuf.len > 0) self.allocator.free(owned_lbuf);
                 const last_logits_bf16: ?[]const u16 = if (owned_lbuf.len > 0) owned_lbuf else borrowed_logits_bf16;
-                self.saveMultiSlotBoundary(slot, tokens, first_token_id, last_logits_bf16, is_checkpoint);
+                self.saveMultiSlotBoundary(slot, tokens, first_token_id, last_logits_bf16, is_checkpoint, true);
                 return;
             }
             const has_logits = (borrowed_logits_bf16 != null or owned_logits_f32 != null);

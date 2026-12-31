@@ -129,11 +129,39 @@ pub fn computeKeyHash(model_hash: u64, tokens: []const u32) u64 {
     return if (out == 0) 1 else out;
 }
 
-fn computeCrc32c(tokens: []const u32, payload: []const u8) u32 {
-    var crc = std.hash.crc.Crc32Iscsi.init();
-    crc.update(std.mem.sliceAsBytes(tokens));
-    if (payload.len > 0) crc.update(payload);
+const builtin = @import("builtin");
+
+fn crc32cUpdateHw(init_crc: u32, bytes: []const u8) u32 {
+    if (comptime builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc)) {
+        var c: u32 = ~init_crc;
+        var i: usize = 0;
+        while (i + 8 <= bytes.len) : (i += 8) {
+            const word = std.mem.readInt(u64, bytes[i..][0..8], .little);
+            c = asm ("crc32cx %[out:w], %[in:w], %[x]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [x] "r" (word),
+            );
+        }
+        while (i < bytes.len) : (i += 1) {
+            const b: u32 = bytes[i];
+            c = asm ("crc32cb %[out:w], %[in:w], %[x:w]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [x] "r" (b),
+            );
+        }
+        return ~c;
+    }
+    var crc = std.hash.crc.Crc32Iscsi{ .crc = ~init_crc };
+    crc.update(bytes);
     return crc.final();
+}
+
+fn computeCrc32c(tokens: []const u32, payload: []const u8) u32 {
+    var c = crc32cUpdateHw(0, std.mem.sliceAsBytes(tokens));
+    if (payload.len > 0) c = crc32cUpdateHw(c, payload);
+    return c;
 }
 
 pub const StateCache = struct {
@@ -1036,4 +1064,17 @@ test "StateCache prioritizes FLAG_SYSTEM_BOUNDARY over rolling turns in RAM and 
     try std.testing.expectEqual(Source.l2_disk, hit_disk.source);
     try std.testing.expectEqual(@as(usize, sys_toks.len), hit_disk.n_tokens);
     try std.testing.expectEqualStrings("SYS_BOUNDARY", hit_disk.payload);
+}
+
+test "crc32cUpdateHw matches std Crc32Iscsi across lengths and chained updates" {
+    const lens = [_]usize{ 0, 1, 7, 8, 15, 16, 63, 64, 1023, 4097 };
+    var buf: [4097]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate((i *% 131) ^ (i >> 3) ^ 0xA5);
+    for (lens) |n| {
+        const expected = std.hash.crc.Crc32Iscsi.hash(buf[0..n]);
+        try std.testing.expectEqual(expected, crc32cUpdateHw(0, buf[0..n]));
+    }
+    const split: usize = 137;
+    const chained_hw = crc32cUpdateHw(crc32cUpdateHw(0, buf[0..split]), buf[split..4097]);
+    try std.testing.expectEqual(std.hash.crc.Crc32Iscsi.hash(&buf), chained_hw);
 }

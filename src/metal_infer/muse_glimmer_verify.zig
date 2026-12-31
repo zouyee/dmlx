@@ -3055,9 +3055,7 @@ pub fn muse_glimmer_native_capture_sliding_state(
             si += 1;
         }
     }
-    const ssnap = kv_mod.KvSnapshot.capture(ptrs, eng.num_kv_heads, eng.head_dim, valid_len) orelse return null;
-    defer ssnap.deinit();
-    return ssnap.serialize(allocator) catch null;
+    return kv_mod.serializeSlidingLayersSq8(ptrs, eng.num_kv_heads, eng.head_dim, valid_len, allocator) catch null;
 }
 
 pub fn muse_glimmer_native_restore_sliding_state(
@@ -3076,8 +3074,6 @@ pub fn muse_glimmer_native_restore_sliding_state(
         if (lb.is_sliding != 0) n_slide += 1;
     }
     if (n_slide == 0) return data.len == 0;
-    const ssnap = kv_mod.KvSnapshot.deserialize(data) orelse return false;
-    defer ssnap.deinit();
     const ptrs = allocator.alloc(*kv_mod.KvLayer, n_slide) catch return false;
     defer allocator.free(ptrs);
     var si: usize = 0;
@@ -3087,7 +3083,7 @@ pub fn muse_glimmer_native_restore_sliding_state(
             si += 1;
         }
     }
-    return ssnap.restore(ptrs, eng.num_kv_heads, eng.head_dim);
+    return kv_mod.restoreSlidingLayersAuto(ptrs, eng.num_kv_heads, eng.head_dim, data) != null;
 }
 
 pub fn muse_glimmer_native_reclaim_idle(eng_opt: ?*c_api.OpaqueHandle) usize {

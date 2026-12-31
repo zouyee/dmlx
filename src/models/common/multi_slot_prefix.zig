@@ -63,6 +63,12 @@ pub const RestoredBoundary = struct {
     }
 };
 
+pub const DecodeEndPolicy = enum {
+    skip,
+    ram_only,
+    ram_and_l2,
+};
+
 pub const MultiSlotPrefixManager = struct {
     allocator: std.mem.Allocator,
     model_hash: u64,
@@ -154,6 +160,16 @@ pub const MultiSlotPrefixManager = struct {
 
     pub fn isDisabled(self: *const MultiSlotPrefixManager) bool {
         return self.disabled or (self.state_ram_budget_bytes == 0 and self.prefix_kv_max_bytes == 0 and !self.l2_enabled);
+    }
+
+    /// Decides whether a decode-end boundary checkpoint should be saved to RAM+L2,
+    /// RAM-only, or skipped when `< 16` new tokens were generated (zero newly sealed
+    /// KV blocks) and the state payload is too large to reside comfortably in RAM.
+    pub fn decodeEndSavePolicy(self: *const MultiSlotPrefixManager, new_tokens: usize, est_state_bytes: usize) DecodeEndPolicy {
+        if (self.isDisabled() or new_tokens == 0) return .skip;
+        if (new_tokens >= pbt_mod.BLOCK_TOKENS) return .ram_and_l2;
+        if (est_state_bytes > 0 and est_state_bytes *| 2 > self.state_ram_budget_bytes) return .skip;
+        return .ram_only;
     }
 
     pub fn reclaimIdle(self: *MultiSlotPrefixManager, pkv_opt: ?*paged_kv_mod.PagedKvStore) usize {
@@ -515,4 +531,17 @@ test "MultiSlotPrefixManager.restoreBoundary sets session committed tokens befor
     try std.testing.expectEqual(@as(u32, n_toks), pkv.sessionCommittedTokens(1));
     try std.testing.expectEqual(@as(u32, 5), pkv.sessionTailLen(1));
     try pkv.unpackSessionTailBytes(1, restored.state_hit.payload);
+}
+
+test "MultiSlotPrefixManager.decodeEndSavePolicy skips oversized short replies and persists >=16 tokens" {
+    // 588 MiB total -> 294 MiB state RAM budget (matches 32 GB M6 auto profile).
+    var mgr = MultiSlotPrefixManager.init(std.testing.allocator, 0xBEEF_1234, true, 588 * 1024 * 1024, 16);
+    try std.testing.expectEqual(DecodeEndPolicy.skip, mgr.decodeEndSavePolicy(0, 0));
+    // Short reply (<16 new tokens) with small state (60 MiB Qwen3.8): RAM-only, skip L2 write.
+    try std.testing.expectEqual(DecodeEndPolicy.ram_only, mgr.decodeEndSavePolicy(4, 60 * 1024 * 1024));
+    // Short reply (<16 new tokens) with oversized sliding state (330 MiB Gemma 4 31B): skip completely.
+    try std.testing.expectEqual(DecodeEndPolicy.skip, mgr.decodeEndSavePolicy(4, 330 * 1024 * 1024));
+    // >=16 new tokens (at least 1 newly sealed KV block): always persist RAM + L2.
+    try std.testing.expectEqual(DecodeEndPolicy.ram_and_l2, mgr.decodeEndSavePolicy(16, 330 * 1024 * 1024));
+    try std.testing.expectEqual(DecodeEndPolicy.ram_and_l2, mgr.decodeEndSavePolicy(64, 60 * 1024 * 1024));
 }

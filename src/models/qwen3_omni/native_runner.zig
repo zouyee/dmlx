@@ -1660,6 +1660,7 @@ pub const Qwen3OmniNativeRunner = struct {
         next_tok: ?u32,
         logits_bf16: ?[]const u16,
         extra_flags: u32,
+        persist_l2: bool,
     ) !void {
         if (self.ms_prefix.isDisabled() or toks.len < 16 or toks.len > MAX_SNAP_TOKENS) return;
         const pos_val = (try self.slotPosPtr(slot)).*;
@@ -1685,7 +1686,7 @@ pub const Qwen3OmniNativeRunner = struct {
         _ = try self.ms_prefix.saveBoundary(pkv, slot, toks, w.buf.items, .{
             .flags = flags,
             .first_token_id = next_tok orelse 0,
-            .persist_l2 = true,
+            .persist_l2 = persist_l2,
         }, "qwen3_omni_native");
         self.slot_last_saved_len[slot] = toks.len;
     }
@@ -1694,7 +1695,9 @@ pub const Qwen3OmniNativeRunner = struct {
         if (slot >= MAX_BATCH_SLOTS or !self.slot_prefill_done[slot]) return;
         const toks = self.slot_tokens[slot].items;
         if (toks.len < 16 or toks.len <= self.slot_last_saved_len[slot]) return;
-        self.saveMultiSlotBoundary(slot, toks, null, null, 0) catch |err| {
+        const pol = self.ms_prefix.decodeEndSavePolicy(toks.len -| self.slot_last_saved_len[slot], 0);
+        if (pol == .skip) return;
+        self.saveMultiSlotBoundary(slot, toks, null, null, 0, pol == .ram_and_l2) catch |err| {
             std.log.warn("[qwen3_omni_native] slot {d} decode-end boundary save failed: {}", .{ slot, err });
         };
     }
@@ -1916,7 +1919,7 @@ pub const Qwen3OmniNativeRunner = struct {
             pos_ptr.* += @intCast(chunk_len);
             off += chunk_len;
             if (is_sys_cp) {
-                self.saveMultiSlotBoundary(slot, tokens[0..sys_checkpoint], null, null, state_cache_mod.FLAG_SYSTEM_BOUNDARY) catch |err| {
+                self.saveMultiSlotBoundary(slot, tokens[0..sys_checkpoint], null, null, state_cache_mod.FLAG_SYSTEM_BOUNDARY, true) catch |err| {
                     std.log.warn("[qwen3_omni_native] slot {d} system-boundary save failed: {}", .{ slot, err });
                 };
             }
@@ -1930,7 +1933,7 @@ pub const Qwen3OmniNativeRunner = struct {
         try self.slot_tokens[slot].appendSlice(self.allocator, run_tokens);
         self.slot_prefill_done[slot] = true;
         const logits_opt: ?[]const u16 = if (out_logits_f32 != null) self.logits_bf16_scratch[0..vocab] else null;
-        self.saveMultiSlotBoundary(slot, tokens, last_id, logits_opt, 0) catch |err| {
+        self.saveMultiSlotBoundary(slot, tokens, last_id, logits_opt, 0, true) catch |err| {
             std.log.warn("[qwen3_omni_native] slot {d} prompt-end boundary save failed: {}", .{ slot, err });
         };
         return last_id;

@@ -3243,9 +3243,7 @@ pub fn gemma4_native_capture_sliding_state(
             si += 1;
         }
     }
-    const ssnap = kv_cache.KvSnapshot.capture(ptrs, slide_nkv, slide_hd, valid_len) orelse return null;
-    defer ssnap.deinit();
-    return ssnap.serialize(allocator) catch null;
+    return kv_cache.serializeSlidingLayersSq8(ptrs, slide_nkv, slide_hd, valid_len, allocator) catch null;
 }
 
 pub fn gemma4_native_restore_sliding_state(
@@ -3276,8 +3274,6 @@ pub fn gemma4_native_restore_sliding_state(
         }
     }
     if (n_slide == 0) return data.len == 0;
-    const ssnap = kv_cache.KvSnapshot.deserialize(data) orelse return false;
-    defer ssnap.deinit();
     const ptrs = allocator.alloc(*kv_cache.KvLayer, n_slide) catch return false;
     defer allocator.free(ptrs);
     var si: usize = 0;
@@ -3287,8 +3283,8 @@ pub fn gemma4_native_restore_sliding_state(
             si += 1;
         }
     }
-    if (!ssnap.restore(ptrs, slide_nkv, slide_hd)) return false;
-    e.slot_valid_len[su] = ssnap.valid_len;
+    const valid_len = kv_cache.restoreSlidingLayersAuto(ptrs, slide_nkv, slide_hd, data) orelse return false;
+    e.slot_valid_len[su] = valid_len;
     return true;
 }
 

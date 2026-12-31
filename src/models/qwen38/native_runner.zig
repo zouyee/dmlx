@@ -335,6 +335,7 @@ pub const Qwen38NativeRunner = struct {
     ane_split: ?*ane_split_mod.AneSplit = null,
     ane_split_tried: bool = false,
     last_cached_tokens: [MAX_BATCH_SLOTS]usize = @splat(0),
+    slot_last_saved_len: [MAX_BATCH_SLOTS]usize = @splat(0),
     slot_sys_checkpoint: [MAX_BATCH_SLOTS]usize = @splat(0),
     slot0_defer_paged_for_sys: bool = false,
     kv_quant_bits: u8 = 8,
@@ -640,6 +641,7 @@ pub const Qwen38NativeRunner = struct {
             s.state_epoch +%= 1;
         }
         self.active_tokens.clearRetainingCapacity();
+        self.slot_last_saved_len[0] = 0;
         self.rope_delta = 0;
         self.has_vision_prompt = false;
     }
@@ -665,9 +667,13 @@ pub const Qwen38NativeRunner = struct {
         if (self.df2) |d| d.sync();
         self.spec.reset();
         if (!had_pending and !self.has_vision_prompt and self.active_tokens.items.len >= 16) {
-            self.savePrefixSnapshot(null, null) catch |err| {
-                std.log.warn("[qwen38_native] prefix snapshot save failed: {}", .{err});
-            };
+            if (self.useMultiSlotPagedForSlot(0) and q38_nv.qwen38_native_paged_kv_slot_active(self.eng, 0)) {
+                self.saveDecodeEndMultiSlot(0, &self.gdn_slabs, &self.attn_states, self.active_tokens.items);
+            } else {
+                self.savePrefixSnapshot(null, null) catch |err| {
+                    std.log.warn("[qwen38_native] prefix snapshot save failed: {}", .{err});
+                };
+            }
         }
         self.pending_reset = true;
     }
@@ -1489,15 +1495,14 @@ pub const Qwen38NativeRunner = struct {
             };
         } else if (slot < MAX_BATCH_SLOTS) {
             if (self.extra_slots[slot - 1]) |es| {
-                if (self.useMultiSlotPagedForSlot(slot) and es.active_tokens.items.len >= 32) {
-                    self.savePrefixSnapshotSlot(slot, &es.gdn_slabs, &es.attn_states, es.active_tokens.items, null, null, false) catch |err| {
-                        std.log.warn("[qwen38_native] releaseSlot({d}) multi-slot prefix save failed: {}", .{ slot, err });
-                    };
+                if (self.useMultiSlotPagedForSlot(slot) and es.active_tokens.items.len >= 16) {
+                    self.saveDecodeEndMultiSlot(slot, &es.gdn_slabs, &es.attn_states, es.active_tokens.items);
                 }
                 if (slot < q38_nv.Q38_MAX_PAGED_SLOTS) {
                     q38_nv.qwen38_native_paged_kv_reset_slot(self.eng, slot);
                 }
                 es.clearAndShrink(&self.rt, INITIAL_KV_CAP);
+                self.slot_last_saved_len[slot] = 0;
             }
         }
     }
@@ -1664,6 +1669,7 @@ pub const Qwen38NativeRunner = struct {
                 const es = try self.ensureExtraSlot(slot);
                 es.clear();
                 self.last_cached_tokens[slot] = 0;
+                self.slot_last_saved_len[slot] = 0;
                 if (ms_slot) {
                     const ms_hit_opt = self.tryRestoreMultiSlot(slot, full_prompt, &es.gdn_slabs, &es.attn_states, true, false, " (chunked)") catch |err| blk: {
                         std.log.warn("[qwen38_native] slot {d} multi-slot prefix restore failed: {}", .{ slot, err });
@@ -2335,6 +2341,23 @@ pub const Qwen38NativeRunner = struct {
         return null;
     }
 
+    fn saveDecodeEndMultiSlot(
+        self: *Qwen38NativeRunner,
+        slot: usize,
+        gdn_slabs: *const GdnSlabPair,
+        attn_states: *const [MAX_ATTN]NativeAttnState,
+        toks: []const u32,
+    ) void {
+        if (slot >= MAX_BATCH_SLOTS or toks.len < 16 or toks.len <= self.slot_last_saved_len[slot]) return;
+        const delta = toks.len -| self.slot_last_saved_len[slot];
+        const est_state: usize = 42 * 1024 * 1024 + (if (self.df2) |d| d.ringTotalBytes() / 2 else 0);
+        const pol = self.ms_prefix.decodeEndSavePolicy(delta, est_state);
+        if (pol == .skip) return;
+        self.saveMultiSlotBoundary(slot, gdn_slabs, attn_states, toks, null, null, false, pol == .ram_and_l2) catch |err| {
+            std.log.warn("[qwen38_native] slot {d} decode-end multi-slot save failed: {}", .{ slot, err });
+        };
+    }
+
     fn saveMultiSlotBoundary(
         self: *Qwen38NativeRunner,
         slot: usize,
@@ -2344,6 +2367,7 @@ pub const Qwen38NativeRunner = struct {
         next_tok: ?u32,
         last_hidden: ?[*]const u16,
         is_system_boundary: bool,
+        persist_l2: bool,
     ) !void {
         if (self.ms_prefix.isDisabled() or toks.len < 8 or toks.len > MAX_SNAP_TOKENS) return;
         if (attn_states[0].offset != @as(i32, @intCast(toks.len))) return;
@@ -2391,8 +2415,9 @@ pub const Qwen38NativeRunner = struct {
         const st = try self.ms_prefix.saveBoundary(pkv, slot, toks, w.buf.items, .{
             .flags = flags,
             .first_token_id = next_tok orelse 0,
-            .persist_l2 = true,
+            .persist_l2 = persist_l2,
         }, "qwen38_native");
+        if (slot < MAX_BATCH_SLOTS) self.slot_last_saved_len[slot] = toks.len;
         if (st.blk_new > 0 or st.stored_l2) {
             std.log.info("[qwen38_native] slot {d} saved shared-paged boundary ({d} tok, blk_new={d}, blk_reuse={d}, state={d} MiB, l2_state={})", .{
                 slot,
@@ -2523,6 +2548,7 @@ pub const Qwen38NativeRunner = struct {
             es.active_tokens.clearRetainingCapacity();
             try es.active_tokens.appendSlice(self.allocator, prompt[0..restored.state_hit.n_tokens]);
         }
+        if (slot < MAX_BATCH_SLOTS) self.slot_last_saved_len[slot] = restored.state_hit.n_tokens;
         if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
         std.log.info("[qwen38_native] slot {d} shared-paged prefix hit{s}: reused {d}/{d} tokens (kv_ram={d} blk, kv_l2={d} blk, state={s})", .{
             slot,
@@ -2562,7 +2588,7 @@ pub const Qwen38NativeRunner = struct {
         const off = attn_states[0].offset;
         if (off != @as(i32, @intCast(toks.len))) return;
         if (self.useMultiSlotPagedForSlot(slot) and q38_nv.qwen38_native_paged_kv_slot_active(self.eng, slot)) {
-            try self.saveMultiSlotBoundary(slot, gdn_slabs, attn_states, toks, next_tok, last_hidden, is_system_boundary);
+            try self.saveMultiSlotBoundary(slot, gdn_slabs, attn_states, toks, next_tok, last_hidden, is_system_boundary, true);
             return;
         }
         if (toks.len < 32) return;

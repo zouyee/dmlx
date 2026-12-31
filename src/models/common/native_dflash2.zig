@@ -16,6 +16,7 @@ const st_mod = @import("../../native_loader/safetensors.zig");
 const draft_tree = @import("draft_tree.zig");
 const nw = @import("native_weights.zig");
 const parallel_load = @import("parallel_load.zig");
+const state_slab = @import("state_slab.zig");
 
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -548,42 +549,68 @@ pub const Qwen4NativeDFlash2 = struct {
         }
     };
 
-    /// Capture an isolated host-memory snapshot of `slot`'s DFlash2 KV ring.
-    /// Synchronizes any pending async observe/draft work before copying.
+    /// Capture an isolated host-memory snapshot of `slot`'s DFlash2/DSpine KV ring.
+    /// Compresses only the active prefix (`min(ring_fed, RING_CAPACITY)`) per head
+    /// using per-row symmetric INT8 (SQ8, ~2x smaller than full BF16, 0 B when empty).
     pub fn captureRing(self: *Qwen4NativeDFlash2, allocator: std.mem.Allocator, slot: usize) !RingSnapshot {
         self.sync();
         const r = try self.ensureSlot(slot);
         var snap = RingSnapshot{};
         errdefer snap.deinit(allocator);
-        for (0..5) |li| {
-            const kb = r.ring_k[li].nbytes();
-            const vb = r.ring_v[li].nbytes();
-            snap.ring_k[li] = try allocator.alloc(u8, kb);
-            snap.ring_v[li] = try allocator.alloc(u8, vb);
-            @memcpy(snap.ring_k[li], @as([*]const u8, @ptrCast(r.ring_k[li].constPtr().?))[0..kb]);
-            @memcpy(snap.ring_v[li], @as([*]const u8, @ptrCast(r.ring_v[li].constPtr().?))[0..vb]);
+        const active_rows: usize = @intCast(@min(@max(r.ring_fed, 0), @as(i64, RING_CAPACITY)));
+        const n_kv: usize = self.cfg.num_key_value_heads;
+        const hd: usize = self.cfg.head_dim;
+        const stride_bytes: usize = @as(usize, RING_CAPACITY) * hd * @sizeOf(u16);
+        const used_bytes: usize = active_rows * hd * @sizeOf(u16);
+        if (active_rows > 0) {
+            for (0..5) |li| {
+                snap.ring_k[li] = try state_slab.quantizeStridedBf16HeadsToInt8(
+                    allocator,
+                    @ptrCast(r.ring_k[li].constPtr().?),
+                    stride_bytes,
+                    n_kv,
+                    used_bytes,
+                    hd,
+                );
+                snap.ring_v[li] = try state_slab.quantizeStridedBf16HeadsToInt8(
+                    allocator,
+                    @ptrCast(r.ring_v[li].constPtr().?),
+                    stride_bytes,
+                    n_kv,
+                    used_bytes,
+                    hd,
+                );
+            }
         }
         snap.ring_fed = r.ring_fed;
         snap.ring_write = r.ring_write;
         return snap;
     }
 
-    /// Restore a previously captured `RingSnapshot` into `slot`.
+    /// Restore a previously captured `RingSnapshot` (active-region SQ8 or legacy raw BF16) into `slot`.
     pub fn restoreRing(self: *Qwen4NativeDFlash2, slot: usize, snap: *const RingSnapshot) !void {
         if (snap.ring_fed < 0 or snap.ring_fed > std.math.maxInt(i32)) return error.DFlash2SnapshotMismatch;
         if (snap.ring_write < 0 or snap.ring_write >= ring_capacity) return error.DFlash2SnapshotMismatch;
         self.sync();
         const r = try self.ensureSlot(slot);
-        for (0..5) |li| {
-            if (snap.ring_k[li].len != r.ring_k[li].nbytes() or snap.ring_v[li].len != r.ring_v[li].nbytes()) {
-                return error.DFlash2SnapshotMismatch;
-            }
-        }
+        const active_rows: usize = @intCast(@min(snap.ring_fed, @as(i64, RING_CAPACITY)));
+        const n_kv: usize = self.cfg.num_key_value_heads;
+        const hd: usize = self.cfg.head_dim;
+        const stride_bytes: usize = @as(usize, RING_CAPACITY) * hd * @sizeOf(u16);
+        const used_bytes: usize = active_rows * hd * @sizeOf(u16);
         for (0..5) |li| {
             const kb = snap.ring_k[li];
             const vb = snap.ring_v[li];
-            @memcpy(@as([*]u8, @ptrCast(r.ring_k[li].ptr().?))[0..kb.len], kb);
-            @memcpy(@as([*]u8, @ptrCast(r.ring_v[li].ptr().?))[0..vb.len], vb);
+            if (active_rows == 0 and kb.len == 0 and vb.len == 0) continue;
+            if (kb.len == r.ring_k[li].nbytes() and vb.len == r.ring_v[li].nbytes()) {
+                @memcpy(@as([*]u8, @ptrCast(r.ring_k[li].ptr().?))[0..kb.len], kb);
+                @memcpy(@as([*]u8, @ptrCast(r.ring_v[li].ptr().?))[0..vb.len], vb);
+            } else if (active_rows > 0 and state_slab.isSq8Encoded(kb) and state_slab.isSq8Encoded(vb)) {
+                state_slab.dequantizeInt8ToStridedBf16Heads(kb, @ptrCast(r.ring_k[li].ptr().?), stride_bytes, n_kv, used_bytes) catch return error.DFlash2SnapshotMismatch;
+                state_slab.dequantizeInt8ToStridedBf16Heads(vb, @ptrCast(r.ring_v[li].ptr().?), stride_bytes, n_kv, used_bytes) catch return error.DFlash2SnapshotMismatch;
+            } else {
+                return error.DFlash2SnapshotMismatch;
+            }
         }
         r.ring_fed = snap.ring_fed;
         r.ring_write = snap.ring_write;
