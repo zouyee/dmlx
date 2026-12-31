@@ -2499,8 +2499,8 @@ pub const Qwen38NativeRunner = struct {
                 };
             }
         }
-        try pkv.unpackSessionTailBytes(slot, tail_bytes);
         pkv.setSessionCommittedTokens(slot, @intCast(restored.state_hit.n_tokens));
+        try pkv.unpackSessionTailBytes(slot, tail_bytes);
         try gdn_slabs.conv.restoreFromHost(conv_bytes);
         try gdn_slabs.ssm.restoreFromHostAuto(ssm_bytes);
         for (attn_states) |*s| {

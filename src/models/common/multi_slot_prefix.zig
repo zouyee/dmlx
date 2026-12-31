@@ -368,6 +368,7 @@ pub const MultiSlotPrefixManager = struct {
                 continue;
             }
 
+            pkv.setSessionCommittedTokens(slot, @intCast(st_hit.n_tokens));
             return .{
                 .state_hit = st_hit,
                 .kv_ram_blocks = h_ram,
@@ -395,4 +396,76 @@ test "MultiSlotPrefixManager splits RAM budget and estimates delta admission byt
     mgr.configure(0, null);
     try std.testing.expect(mgr.isDisabled());
     _ = nvme_mod;
+}
+
+test "MultiSlotPrefixManager.restoreBoundary sets session committed tokens before tail unpack on non-16-aligned prefix" {
+    const shim = @import("../../metal_infer/metal_shim.zig");
+    const mtl = shim.c_api;
+    const kv_mod = @import("../../metal_infer/metal_kv_cache.zig");
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const alloc = std.testing.allocator;
+    const geom = paged_kv_mod.KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = 2,
+        .head_dim = 128,
+        .layout = .gqa_kv,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = 512,
+    };
+    const lib = kv_mod.compilePagedLibrary(dev, 128, true, 3, 2, "ms_prefix_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+    var psos = paged_kv_mod.PagedKvPipelines.init(dev, lib, 128, "ms_prefix_test") catch return error.MetalLibraryCompileFailed;
+    defer psos.deinit();
+
+    const pkv = try paged_kv_mod.PagedKvStore.init(alloc, dev, geom, 16 * 1024 * 1024, null);
+    defer pkv.deinit();
+
+    var mgr = MultiSlotPrefixManager.init(alloc, 0xCAFE_3737, false, 32 * 1024 * 1024, 8);
+    defer mgr.deinit(pkv);
+
+    // Populate session 0 with 37 tokens (2 sealed blocks + 5 tail tokens).
+    const n_toks: usize = 37;
+    const row_bytes: usize = 2 * 128 * @sizeOf(u16);
+    const b_k = shim.allocBuf(dev, 32 * row_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k);
+    const b_v = shim.allocBuf(dev, 32 * row_bytes, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_v);
+    try pkv.prepareSessionBlocksForSeal(0, 0, 2);
+    {
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        pkv.encodeSealSessionLayer(0, enc, &ec, &psos, 0, b_k, b_v, 0, 2, true, false, 0, 0);
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ms_prefix_seal"));
+    }
+    try pkv.notifySessionBlocksSealed(0, 0, 2);
+    pkv.setSessionCommittedTokens(0, n_toks);
+
+    const tail_packed = try pkv.packSessionTailBytes(0, alloc);
+    defer alloc.free(tail_packed);
+    try std.testing.expect(tail_packed.len > 0);
+
+    var prompt: [45]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(i + 10);
+    _ = try mgr.saveBoundary(pkv, 0, prompt[0..n_toks], tail_packed, .{}, "ms_prefix_test");
+
+    // Restore onto slot 1 and unpack tail directly without manually calling setSessionCommittedTokens first.
+    const acceptAll = struct {
+        fn ok(_: void, _: *const state_cache_mod.MatchedState) bool {
+            return true;
+        }
+    }.ok;
+    var restored = (try mgr.restoreBoundary(pkv, 1, &prompt, .{}, "ms_prefix_test", {}, acceptAll)) orelse return error.ExpectedHit;
+    defer restored.deinit(alloc);
+    try std.testing.expectEqual(n_toks, restored.state_hit.n_tokens);
+    try std.testing.expectEqual(@as(u32, n_toks), pkv.sessionCommittedTokens(1));
+    try std.testing.expectEqual(@as(u32, 5), pkv.sessionTailLen(1));
+    try pkv.unpackSessionTailBytes(1, restored.state_hit.payload);
 }
