@@ -734,20 +734,18 @@ pub const DuplexEchoCanceller = struct {
         // suppressed immediately on chunk 0 while uncorrelated double-talk passes.
         var corr_dot: f64 = 0.0;
         var ref_corr_dot: f64 = 0.0;
-        var exact_ref_sq: f64 = 0.0;
         for (0..n) |i| {
             corr_dot += @as(f64, err_f32[i]) * @as(f64, yhat_f32[i]);
             const r_pos = play_start + i;
             const r = if (r_pos >= self.exact_delay) snap.at(r_pos - self.exact_delay) else 0.0;
             ref_corr_dot += @as(f64, err_f32[i]) * @as(f64, r);
-            exact_ref_sq += @as(f64, r) * @as(f64, r);
         }
         const res_corr: f32 = if (err_sq > 1e-9 and yhat_sq > 1e-9)
             @floatCast(@abs(corr_dot) / @sqrt(err_sq * yhat_sq))
         else
             0.0;
-        const ref_corr: f32 = if (err_sq > 1e-9 and exact_ref_sq > 1e-9)
-            @floatCast(@abs(ref_corr_dot) / @sqrt(err_sq * exact_ref_sq))
+        const ref_corr: f32 = if (err_sq > 1e-9 and ref_sq > 1e-9)
+            @floatCast(@abs(ref_corr_dot) / @sqrt(err_sq * ref_sq))
         else
             0.0;
         const max_corr = @max(res_corr, ref_corr);

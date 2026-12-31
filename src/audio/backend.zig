@@ -332,6 +332,25 @@ fn runOk(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !bo
     };
 }
 
+fn runCaptureTrimmed(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, spawn_err: anytype) ![]u8 {
+    const res = std.process.run(allocator, io, .{
+        .argv = argv,
+        .stdout_limit = .limited(2 * 1024 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return spawn_err;
+    defer allocator.free(res.stderr);
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        allocator.free(res.stdout);
+        return error.SttBackendFailed;
+    }
+    defer allocator.free(res.stdout);
+    return allocator.dupe(u8, std.mem.trim(u8, res.stdout, " \t\r\n"));
+}
+
 fn convertWavFileToFormat(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -450,12 +469,10 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
         try writeFileAll(in_path, req.input);
         var spd_buf: [16]u8 = undefined;
         const spd_s = try std.fmt.bufPrint(&spd_buf, "{d:.2}", .{clamped_speed});
-        const sh_cmd = try std.fmt.allocPrint(allocator, "{s}", .{cmd});
-        defer allocator.free(sh_cmd);
         const ok = try runOk(allocator, io, &.{
             "/bin/sh",
             "-c",
-            sh_cmd,
+            cmd,
             "dmlx-tts",
             in_path,
             out_path,
@@ -482,7 +499,6 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
         }
         if (mlx_audio_worker.synthesizeToWav(
             allocator,
-            io,
             model_id,
             req.input,
             req.voice,
@@ -615,23 +631,13 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
     if (runtime_config.sttCmd()) |cmd| {
         const task_s: []const u8 = if (req.translate) "translate" else "transcribe";
         const prompt_s: []const u8 = req.prompt orelse "";
-        const res = std.process.run(allocator, io, .{
-            .argv = &.{ "/bin/sh", "-c", cmd, "dmlx-stt", in_path, lang_in, task_s, prompt_s },
-            .stdout_limit = .limited(2 * 1024 * 1024),
-            .stderr_limit = .limited(64 * 1024),
-        }) catch return error.SttBackendFailed;
-        defer allocator.free(res.stderr);
-        const ok = switch (res.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (!ok) {
-            allocator.free(res.stdout);
-            return error.SttBackendFailed;
-        }
-        const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-        const text = try allocator.dupe(u8, trimmed);
-        allocator.free(res.stdout);
+        const text = try runCaptureTrimmed(
+            allocator,
+            io,
+            &.{ "/bin/sh", "-c", cmd, "dmlx-stt", in_path, lang_in, task_s, prompt_s },
+            error.SttBackendFailed,
+        );
+        errdefer allocator.free(text);
         return .{
             .text = text,
             .language = try allocator.dupe(u8, lang_in),
@@ -644,7 +650,6 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
     if (runtime_config.sttModel()) |model_id| {
         if (mlx_audio_worker.transcribeFromFile(
             allocator,
-            io,
             model_id,
             in_path,
             req.language,
@@ -698,23 +703,8 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
         try argv.appendSlice(allocator, &.{ "whisper-cli", "-m", wm, "-f", in_path, "-nt" });
         if (req.language) |l| try argv.appendSlice(allocator, &.{ "-l", l });
         if (req.translate) try argv.append(allocator, "-tr");
-        const res = std.process.run(allocator, io, .{
-            .argv = argv.items,
-            .stdout_limit = .limited(2 * 1024 * 1024),
-            .stderr_limit = .limited(64 * 1024),
-        }) catch return error.SttBackendUnavailable;
-        defer allocator.free(res.stderr);
-        const ok = switch (res.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (!ok) {
-            allocator.free(res.stdout);
-            return error.SttBackendFailed;
-        }
-        const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-        const text = try allocator.dupe(u8, trimmed);
-        allocator.free(res.stdout);
+        const text = try runCaptureTrimmed(allocator, io, argv.items, error.SttBackendUnavailable);
+        errdefer allocator.free(text);
         return .{
             .text = text,
             .language = try allocator.dupe(u8, lang_in),

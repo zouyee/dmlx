@@ -159,10 +159,6 @@ pub const PersistentWorker = struct {
         const alloc = std.heap.c_allocator;
         const py_z = try alloc.dupeZ(u8, python_path);
         defer alloc.free(py_z);
-        const flag_u = try alloc.dupeZ(u8, "-u");
-        defer alloc.free(flag_u);
-        const flag_c = try alloc.dupeZ(u8, "-c");
-        defer alloc.free(flag_c);
         const script_z = try alloc.dupeZ(u8, script);
         defer alloc.free(script_z);
         const model_z = try alloc.dupeZ(u8, model_id);
@@ -192,8 +188,8 @@ pub const PersistentWorker = struct {
             }
             var argv = [_:null]?[*:0]const u8{
                 py_z.ptr,
-                flag_u.ptr,
-                flag_c.ptr,
+                "-u",
+                "-c",
                 script_z.ptr,
                 model_z.ptr,
                 null,
@@ -293,7 +289,7 @@ var py_cache_len: usize = 0;
 
 /// Resolve the Python executable for `mlx-audio` workers.
 /// Priority: `DMLX_MLX_AUDIO_PYTHON` > cached/shebang of `mlx_audio.{tts,stt}.generate` > `python3`.
-pub fn resolvePythonPath(allocator: std.mem.Allocator, io: std.Io, cli_name: []const u8) ![]u8 {
+pub fn resolvePythonPath(allocator: std.mem.Allocator, cli_name: []const u8) ![]u8 {
     if (runtime_config.mlxAudioPython()) |py| {
         return allocator.dupe(u8, py);
     }
@@ -306,24 +302,11 @@ pub fn resolvePythonPath(allocator: std.mem.Allocator, io: std.Io, cli_name: []c
             }
         }
     }
-    var resolved: ?[]u8 = null;
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ "which", cli_name },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch null;
-    if (res) |r| {
-        defer allocator.free(r.stdout);
-        defer allocator.free(r.stderr);
-        const ok = switch (r.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (ok) {
-            const bin_path = std.mem.trim(u8, r.stdout, " \t\r\n");
-            if (readShebangPython(allocator, bin_path)) |py| resolved = py;
-        }
-    }
+    var bin_buf: [512]u8 = undefined;
+    const resolved: ?[]u8 = if (runtime_config.findExecutableInPath(cli_name, &bin_buf)) |bin_path|
+        readShebangPython(allocator, bin_path)
+    else
+        null;
     const result = resolved orelse try allocator.dupe(u8, "python3");
     if (cli_name.len <= 64 and result.len <= 512) {
         _ = pthread.pthread_mutex_lock(&py_cache_mu);
@@ -385,14 +368,13 @@ fn exchangeJsonWorker(
 /// Returns `true` on success, `false` if the worker fails (caller may fall back to CLI).
 pub fn synthesizeToWav(
     allocator: std.mem.Allocator,
-    io: std.Io,
     model_id: []const u8,
     text: []const u8,
     voice: []const u8,
     speed: f32,
     out_wav_path: []const u8,
 ) !bool {
-    const py = try resolvePythonPath(allocator, io, "mlx_audio.tts.generate");
+    const py = try resolvePythonPath(allocator, "mlx_audio.tts.generate");
     defer allocator.free(py);
 
     var req: std.ArrayList(u8) = .empty;
@@ -421,13 +403,12 @@ pub fn synthesizeToWav(
 /// Returns owned text slice on success, or `null` if the worker fails.
 pub fn transcribeFromFile(
     allocator: std.mem.Allocator,
-    io: std.Io,
     model_id: []const u8,
     audio_path: []const u8,
     language: ?[]const u8,
     prompt: ?[]const u8,
 ) !?[]u8 {
-    const py = try resolvePythonPath(allocator, io, "mlx_audio.stt.generate");
+    const py = try resolvePythonPath(allocator, "mlx_audio.stt.generate");
     defer allocator.free(py);
 
     var req: std.ArrayList(u8) = .empty;

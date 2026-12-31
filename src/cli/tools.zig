@@ -9,6 +9,7 @@
 const std = @import("std");
 const root = @import("../root.zig");
 const benchmark_mod = @import("../benchmark.zig");
+const memory = @import("../memory.zig");
 const cli_flags = @import("../cli_flags.zig");
 
 pub const ConvertCommand = struct {
@@ -103,33 +104,30 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
         .keep_prefix_cache = cmd.keep_prefix_cache,
     };
 
-    const BenchState = struct {
-        var s_model: root.generation.ModelVTable = undefined;
-        var s_nd: *const root.generation.NativeDecodeOps = undefined;
+    const BenchCtx = struct {
+        model: *const root.generation.ModelVTable,
+        nd: *const root.generation.NativeDecodeOps,
 
-        fn generate(input_tokens: []const u32, output_tokens: usize) anyerror!benchmark_mod.RunMetrics {
-            try s_nd.reset(s_model.ptr);
-            const start = std.c.mach_absolute_time();
-            var next_tok = try s_nd.forward(s_model.ptr, input_tokens, null);
-            const ttft_ticks = std.c.mach_absolute_time() - start;
+        fn generate(ctx: @This(), input_tokens: []const u32, output_tokens: usize) anyerror!benchmark_mod.RunMetrics {
+            try ctx.nd.reset(ctx.model.ptr);
+            const start = memory.awakeNowNs();
+            var next_tok = try ctx.nd.forward(ctx.model.ptr, input_tokens, null);
+            const ttft_ns = memory.awakeNowNs() - start;
             var tokens_generated: usize = 1;
             while (tokens_generated < output_tokens) : (tokens_generated += 1) {
                 const one = [_]u32{next_tok};
-                next_tok = try s_nd.forward(s_model.ptr, &one, null);
+                next_tok = try ctx.nd.forward(ctx.model.ptr, &one, null);
             }
-            const total_ticks = std.c.mach_absolute_time() - start;
+            const total_ns = memory.awakeNowNs() - start;
             return .{
-                .ttft_ns = ttft_ticks * 125 / 3,
-                .total_gen_ns = total_ticks * 125 / 3,
+                .ttft_ns = ttft_ns,
+                .total_gen_ns = total_ns,
                 .tokens_generated = tokens_generated,
             };
         }
     };
 
-    BenchState.s_model = model_vtable;
-    BenchState.s_nd = nd;
-
-    const result = try benchmark_mod.runBenchmark(allocator, bench_config, &BenchState.generate);
+    const result = try benchmark_mod.runBenchmark(allocator, bench_config, BenchCtx{ .model = &model_vtable, .nd = nd }, BenchCtx.generate);
     benchmark_mod.printResults(result);
 }
 

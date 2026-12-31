@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const native_st = @import("../native_loader/safetensors.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 pub const VadEvent = enum {
     none,
@@ -601,13 +602,9 @@ pub const VoiceActivityDetector = struct {
     pub fn init(allocator: std.mem.Allocator, cfg: VadConfig, silero_dir: ?[]const u8) VoiceActivityDetector {
         var det = VoiceActivityDetector{ .energy = .{ .cfg = cfg } };
         var resolved_buf: [512]u8 = undefined;
-        const dir_opt: ?[]const u8 = silero_dir orelse blk: {
-            if (std.c.getenv("DMLX_VAD_WEIGHTS")) |env_z| {
-                const env_p = std.mem.span(env_z);
-                if (env_p.len > 0) break :blk env_p;
-            }
-            if (std.c.getenv("HOME")) |home_z| {
-                const home = std.mem.span(home_z);
+        const env_vad = runtime_config.vadWeightsPath();
+        const dir_opt: ?[]const u8 = silero_dir orelse env_vad orelse blk: {
+            if (runtime_config.homeDir()) |home| {
                 if (std.fmt.bufPrint(&resolved_buf, "{s}/.cache/dmlx/silero_vad_v6", .{home})) |p| {
                     break :blk p;
                 } else |err| {
@@ -621,7 +618,7 @@ pub const VoiceActivityDetector = struct {
                 det.silero = sv;
                 std.log.info("[VAD] Silero VAD v6 (pure CPU) active from {s}", .{dir});
             } else |_| {
-                if (silero_dir != null or std.c.getenv("DMLX_VAD_WEIGHTS") != null) {
+                if (silero_dir != null or env_vad != null) {
                     std.log.warn("[VAD] Silero VAD weights not found in {s}; using RMS energy VAD", .{dir});
                 }
             }

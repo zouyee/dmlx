@@ -44,11 +44,6 @@ pub const RequestState = struct {
     allocator: std.mem.Allocator,
     prompt_tokens: []const u32,
     max_tokens: usize,
-    temperature: f32,
-    top_k: usize,
-    top_p: f32,
-    repetition_penalty: f32,
-    seed: u64,
     streaming: bool,
     stop_strings: ?[]const []const u8,
     stop_tokens: []const u32,
@@ -90,11 +85,6 @@ pub const RequestState = struct {
             .allocator = allocator,
             .prompt_tokens = prompt_copy,
             .max_tokens = config.max_tokens,
-            .temperature = config.temperature,
-            .top_k = config.top_k,
-            .top_p = config.top_p,
-            .repetition_penalty = config.repetition_penalty,
-            .seed = config.seed,
             .streaming = config.streaming,
             .stop_strings = config.stop_strings,
             .stop_tokens = config.stop_tokens,
@@ -129,6 +119,19 @@ pub const RequestState = struct {
         if (self.guided) |*g| g.deinit();
         self.completion.deinit();
         allocator.destroy(self);
+    }
+
+    pub fn usesRepetitionPenalty(self: *const RequestState) bool {
+        return self.sampler.repetition_penalty > 0.0 and self.sampler.repetition_penalty != 1.0;
+    }
+
+    pub fn nativeSampleParams(self: *RequestState) generation_mod.NativeSampleParams {
+        return .{
+            .temperature = self.sampler.temperature,
+            .top_k = self.sampler.top_k,
+            .top_p = self.sampler.top_p,
+            .rand = self.sampler.prng.random(),
+        };
     }
 
     pub fn isCancelled(self: *const RequestState) bool {

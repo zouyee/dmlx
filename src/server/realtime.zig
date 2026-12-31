@@ -643,11 +643,11 @@ const DuplexWorkerContext = struct {
                 session.prefetched_audio_gen = 0;
                 audio_prefetch_hit = true;
                 session.stats.audio_prefetch_hits += 1;
-                n_audio_tokens = @intCast(audio_embeds.?.shape()[0]);
+                n_audio_tokens = @intCast(audio_embeds.?.dim(0));
             } else if (job.turn_audio) |pcm| {
                 if (pcm.len > 0) {
                     audio_embeds = try rt_ops.encodeAudioPcm16(rt_sess, pcm, job.input_sample_rate);
-                    n_audio_tokens = @intCast(audio_embeds.?.shape()[0]);
+                    n_audio_tokens = @intCast(audio_embeds.?.dim(0));
                 }
             }
         }

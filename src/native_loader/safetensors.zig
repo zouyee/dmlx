@@ -238,15 +238,6 @@ pub const TensorIndex = struct {
         return self.entries.get(name);
     }
 
-    /// Load raw bytes of tensor into caller-owned buffer.
-    pub fn loadRaw(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]u8 {
-        const info = self.entries.get(name) orelse return error.TensorNotFound;
-        const buf = try allocator.alloc(u8, @intCast(info.data_len));
-        errdefer allocator.free(buf);
-        try preadFull(info.shard_path, buf, info.data_offset);
-        return buf;
-    }
-
     /// Load tensor as F32 (converts BF16/F16/FP8 when needed).
     pub fn loadF32(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]f32 {
         return self.loadF32Pool(null, name, allocator);
@@ -423,23 +414,6 @@ pub const TensorIndex = struct {
             off += len;
         }
         if (off != dst.len) return error.UnexpectedTensorSize;
-    }
-
-    /// Read a tensor into the leading `src_len` bytes of `dst` and zero-fill the remainder
-    /// (used for 32-row aligned padding such as hc.down 260->288 and shared_gate_up 1025->1056).
-    pub fn loadPaddedRowsInto(
-        self: *const TensorIndex,
-        pool: ?*FdPool,
-        name: []const u8,
-        dst: []u8,
-    ) !void {
-        const info = self.entries.get(name) orelse return error.TensorNotFound;
-        const src_len: usize = @intCast(info.data_len);
-        if (src_len > dst.len) return error.UnexpectedTensorSize;
-        try self.preadInto(pool, name, dst[0..src_len]);
-        if (src_len < dst.len) {
-            @memset(dst[src_len..], 0);
-        }
     }
 
     /// Load F32 or BF16 tensor directly into caller-owned `dst_f32`.
@@ -696,10 +670,6 @@ pub const fp4_e2m1_lut = [16]f32{
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 };
 
-pub inline fn fp4E2m1ToF32(nibble: u4) f32 {
-    return fp4_e2m1_lut[nibble];
-}
-
 /// Dequantize one NVFP4 microblock (16 FP4 E2M1 elements packed into 8 bytes,
 /// scaled by one FP8 E4M3 block scale and optional global tensor scale).
 pub fn dequantNvfp4Block(packed8: *const [8]u8, block_scale_e4m3: u8, global_scale: f32, out16: *[16]f32) void {
@@ -850,13 +820,6 @@ test "FdPool preadInto, concat, pad, and transpose on real safetensors file" {
     try idx.loadConcatAxis0Into(&pool, &.{ "a", "b" }, std.mem.sliceAsBytes(&cat));
     try std.testing.expectEqual(@as(u16, 0x3F80), cat[0]);
     try std.testing.expectEqual(@as(u16, 0x40C0), cat[5]);
-
-    // Pad rows
-    var padded: [6]u16 = .{0xFFFF} ** 6;
-    try idx.loadPaddedRowsInto(&pool, "a", std.mem.sliceAsBytes(&padded));
-    try std.testing.expectEqual(@as(u16, 0x4080), padded[3]);
-    try std.testing.expectEqual(@as(u16, 0), padded[4]);
-    try std.testing.expectEqual(@as(u16, 0), padded[5]);
 
     // Transpose [2, 2] -> [2, 2] F32: [[1, 3], [2, 4]]
     var tr: [4]f32 = undefined;

@@ -11,24 +11,26 @@ const root = @import("../root.zig");
 const memory = @import("../memory.zig");
 const cli_flags = @import("../cli_flags.zig");
 
+const default_eos_by_arch = std.StaticStringMap(u32).initComptime(.{
+    .{ "Qwen3_5ForConditionalGeneration", 248046 },
+    .{ "Qwen4MoeForConditionalGeneration", 248046 },
+    .{ "Qwen3OmniMoeForConditionalGeneration", 151645 },
+    .{ "MuseGlimmerForConditionalGeneration", 200008 },
+    .{ "MuseGlimmerForCausalLM", 200008 },
+    .{ "Gemma4ForConditionalGeneration", 106 },
+    .{ "Gemma4ForCausalLM", 106 },
+    .{ "Inkling2LoopForConditionalGeneration", 200006 },
+    .{ "DeepseekV4ForCausalLM", 1 },
+});
+
 fn defaultEosForArch(arch_name: []const u8) u32 {
-    if (std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration") or
-        std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration")) return 248046;
-    if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) return 151645;
-    if (std.mem.eql(u8, arch_name, "MuseGlimmerForConditionalGeneration") or
-        std.mem.eql(u8, arch_name, "MuseGlimmerForCausalLM")) return 200008;
-    if (std.mem.eql(u8, arch_name, "Gemma4ForConditionalGeneration") or
-        std.mem.eql(u8, arch_name, "Gemma4ForCausalLM")) return 106;
-    if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration")) return 200006;
-    if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) return 1;
-    return 2;
+    return default_eos_by_arch.get(arch_name) orelse 2;
 }
 
 pub const ChatCommand = struct {
     model_path: []const u8,
     prompt: []const u8,
-    system_prompt: []const u8 = "",
-    system_prompt_owned: bool = false,
+    system_prompt: ?[]const u8 = null,
     max_tokens: usize = 256,
     /// null = flag not given: model-specific recommended profile applies
     /// (Qwen3.8 chat: 1.0/20/0.95); other paths fall back to 0.8. An explicit
@@ -46,7 +48,7 @@ pub const ChatCommand = struct {
     pub fn deinit(self: *const ChatCommand, allocator: std.mem.Allocator) void {
         if (self.model_path.len > 0) allocator.free(self.model_path);
         if (self.prompt.len > 0) allocator.free(self.prompt);
-        if (self.system_prompt_owned) allocator.free(self.system_prompt);
+        if (self.system_prompt) |sp| allocator.free(sp);
         if (self.expert_packed_dir) |d| allocator.free(d);
         if (self.dspark_dir) |d| allocator.free(d);
         for (self.images) |img| allocator.free(img);
@@ -91,10 +93,7 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
         } else if (std.mem.eql(u8, flag, "--top-p")) {
             cmd.top_p = try std.fmt.parseFloat(f32, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--system")) {
-            const duped = try allocator.dupe(u8, try cli_flags.nextFlagValue(flag, args, &i));
-            if (cmd.system_prompt_owned) allocator.free(cmd.system_prompt);
-            cmd.system_prompt = duped;
-            cmd.system_prompt_owned = true;
+            try cli_flags.replaceOwnedOptSlice(allocator, &cmd.system_prompt, try cli_flags.nextFlagValue(flag, args, &i));
         } else if (std.mem.eql(u8, flag, "--max-kv-size")) {
             cmd.max_kv_size = memory.parseMaxKvSize(try cli_flags.nextFlagValue(flag, args, &i)) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
@@ -190,8 +189,8 @@ fn runVTableChat(
     } else {
         var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
         defer messages.deinit(allocator);
-        if (cmd.system_prompt.len > 0) {
-            try messages.append(allocator, .{ .role = "system", .content = cmd.system_prompt });
+        if (cmd.system_prompt) |sp| {
+            if (sp.len > 0) try messages.append(allocator, .{ .role = "system", .content = sp });
         }
         try messages.append(allocator, .{ .role = "user", .content = cmd.prompt });
         const prompt_text = try chat_template.apply(messages.items, true);

@@ -17,6 +17,7 @@
 //! unavailable, or the input patch count falls outside the compiled ANE bucket.
 
 const std = @import("std");
+const memory = @import("../memory.zig");
 const runtime_config = @import("../runtime_config.zig");
 const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
@@ -64,14 +65,6 @@ extern fn dmlx_vit_ane_mlp_f32(
     out_f32: [*]f32,
     M: u32,
     add_residual: c_int,
-) c_int;
-
-extern "c" fn sysctlbyname(
-    name: [*:0]const u8,
-    oldp: ?*anyopaque,
-    oldlenp: *usize,
-    newp: ?*const anyopaque,
-    newlen: usize,
 ) c_int;
 
 /// Apple Silicon ANE execution mode by chip generation (Anemll Forge convention).
@@ -132,11 +125,10 @@ pub fn parseChipMode(brand: []const u8) AneChipMode {
 pub fn detectHostChipMode() AneChipMode {
     var buf: [128]u8 = undefined;
     var len: usize = buf.len;
-    if (sysctlbyname("machdep.cpu.brand_string", &buf, &len, null, 0) != 0 or len == 0) {
+    if (!memory.readSysctlString("machdep.cpu.brand_string", &buf, &len) or len == 0) {
         return .unsupported;
     }
-    const end = if (buf[len - 1] == 0) len - 1 else len;
-    return parseChipMode(buf[0..end]);
+    return parseChipMode(buf[0..len]);
 }
 
 pub fn isAneAvailable() bool {

@@ -423,7 +423,6 @@ pub const EngineLoop = struct {
         self: *EngineLoop,
         req: *RequestState,
         logits: anytype,
-        prng: *std.Random.DefaultPrng,
         rep_ctx: ?[]const u32,
     ) !u32 {
         if (rep_ctx) |ctx| {
@@ -433,15 +432,15 @@ pub const EngineLoop = struct {
             else
                 try req.sampler.sampleSliceInPlace(logits, self.allocator);
         }
-        if (req.temperature <= 0.0) return sampling_mod.argmaxSlice(logits);
-        return sampling_mod.sampleFastF32(logits, req.temperature, req.top_k, req.top_p, prng.random());
+        if (req.sampler.temperature <= 0.0) return sampling_mod.argmaxSlice(logits);
+        return sampling_mod.sampleFastF32(logits, req.sampler.temperature, req.sampler.top_k, req.sampler.top_p, req.sampler.prng.random());
     }
 
     fn runVisionDecode(self: *EngineLoop, req: *RequestState) !void {
         const vision_ops = self.model.vision orelse return error.VisionNotSupported;
         const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
         const vision = req.vision orelse return error.VisionNotSupported;
-        const use_rep_penalty = req.repetition_penalty > 0.0 and req.repetition_penalty != 1.0;
+        const use_rep_penalty = req.usesRepetitionPenalty();
 
         const cancel_scope = self.bindCancelFlag(nd, req);
         const logits_tensor = blk_v: {
@@ -451,15 +450,13 @@ pub const EngineLoop = struct {
         defer logits_tensor.deinit();
         const first_logits = try logits_tensor.dataSlice(f32);
 
-        var prng = std.Random.DefaultPrng.init(req.seed);
         const first_tok = try self.sampleWithOptionalRepPenalty(
             req,
             first_logits,
-            &prng,
             if (use_rep_penalty) req.prompt_tokens else null,
         );
 
-        try self.runSingleSlotDecodeLoop(req, nd, first_tok, &prng, null);
+        try self.runSingleSlotDecodeLoop(req, nd, first_tok, null);
     }
 
     fn runSingleSlotDecodeLoop(
@@ -467,11 +464,10 @@ pub const EngineLoop = struct {
         req: *RequestState,
         nd: *const generation_mod.NativeDecodeOps,
         first_tok: u32,
-        prng: *std.Random.DefaultPrng,
         existing_logits_buf: ?[]f32,
     ) !void {
-        const use_rep_penalty = req.repetition_penalty > 0.0 and req.repetition_penalty != 1.0;
-        const greedy = req.temperature <= 0.0;
+        const use_rep_penalty = req.usesRepetitionPenalty();
+        const greedy = req.sampler.temperature <= 0.0;
         const use_spec = !use_rep_penalty and greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
         const use_spec_sampled = !use_rep_penalty and !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
         const need_logits = use_rep_penalty or (!greedy and !use_spec_sampled);
@@ -503,12 +499,7 @@ pub const EngineLoop = struct {
                 emit_count = try nd.stepSpeculative.?(self.model.ptr, next_tok, &emit_buf);
                 if (emit_count == 0) return error.NativeSpeculativeEmpty;
             } else if (use_spec_sampled) {
-                emit_count = try nd.stepSpeculativeSampled.?(self.model.ptr, next_tok, .{
-                    .temperature = req.temperature,
-                    .top_k = req.top_k,
-                    .top_p = req.top_p,
-                    .rand = prng.random(),
-                }, &emit_buf);
+                emit_count = try nd.stepSpeculativeSampled.?(self.model.ptr, next_tok, req.nativeSampleParams(), &emit_buf);
                 if (emit_count == 0) return error.NativeSpeculativeEmpty;
             } else {
                 const one = [_]u32{next_tok};
@@ -517,7 +508,6 @@ pub const EngineLoop = struct {
                     tok = try self.sampleWithOptionalRepPenalty(
                         req,
                         logits_buf.?,
-                        prng,
                         if (use_rep_penalty) rep_ctx.items else null,
                     );
                 }
@@ -542,7 +532,7 @@ pub const EngineLoop = struct {
                 cand.markEngineDone();
                 continue;
             }
-            if ((cand.temperature <= 0.0 or allow_sampled) and cand.repetition_penalty == 1.0 and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
+            if ((cand.sampler.temperature <= 0.0 or allow_sampled) and !cand.usesRepetitionPenalty() and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
                 if (!self.canAdmitConcurrentSlotWithReserve(cand.prompt_tokens.len, reserved_bytes)) {
                     i += 1;
                     continue;
@@ -615,18 +605,17 @@ pub const EngineLoop = struct {
         batch: *const generation_mod.NativeBatchOps,
         slot: usize,
         req: *RequestState,
-        prng: *std.Random.DefaultPrng,
         logits_buf: *?[]f32,
     ) !u32 {
         const cancel_scope = self.bindCancelFlag(nd, req);
         defer cancel_scope.deinit();
-        if (slot == 0 and req.temperature > 0.0 and self.model.config.vocab_size > 0) {
+        if (slot == 0 and req.sampler.temperature > 0.0 and self.model.config.vocab_size > 0) {
             if (logits_buf.* == null) {
                 logits_buf.* = try self.allocator.alloc(f32, self.model.config.vocab_size);
             }
             try nd.reset(self.model.ptr);
             _ = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf.*);
-            return sampling_mod.sampleFastF32(logits_buf.*.?, req.temperature, req.top_k, req.top_p, prng.random());
+            return sampling_mod.sampleFastF32(logits_buf.*.?, req.sampler.temperature, req.sampler.top_k, req.sampler.top_p, req.sampler.prng.random());
         }
         return batch.prefillSlot(self.model.ptr, slot, req.prompt_tokens);
     }
@@ -704,7 +693,6 @@ pub const EngineLoop = struct {
             phase: SlotPhase = .empty,
             prefill_off: usize = 0,
             anchor: u32 = 0,
-            prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0),
         };
 
         const SessionState = struct {
@@ -780,7 +768,7 @@ pub const EngineLoop = struct {
                 if (can_batch) {
                     for (0..n_admit) |i| {
                         const p = admit_prompts[i];
-                        if (admit_reqs[i].temperature > 0.0 or p.len == 0 or p.len > 64) {
+                        if (admit_reqs[i].sampler.temperature > 0.0 or p.len == 0 or p.len > 64) {
                             can_batch = false;
                             break;
                         }
@@ -794,24 +782,20 @@ pub const EngineLoop = struct {
                         can_batch = false;
                     };
                     if (can_batch) {
-                        for (0..n_admit) |i| {
-                            st.slots[admit_slots[i]].prng = std.Random.DefaultPrng.init(admit_reqs[i].seed);
-                            ok_mask[i] = true;
-                        }
+                        for (0..n_admit) |i| ok_mask[i] = true;
                     }
                 }
                 if (!can_batch) {
                     for (0..n_admit) |i| {
                         const s = admit_slots[i];
                         const r = admit_reqs[i];
-                        st.slots[s].prng = std.Random.DefaultPrng.init(r.seed);
                         if (is_initial and i == 0) {
-                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.slots[s].prng, &st.logits_buf) catch |err| {
+                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.logits_buf) catch |err| {
                                 st.batch.releaseSlot(st.loop.model.ptr, s);
                                 return err;
                             };
                         } else {
-                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.slots[s].prng, &st.logits_buf) catch |err| {
+                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.logits_buf) catch |err| {
                                 st.batch.releaseSlot(st.loop.model.ptr, s);
                                 if (err == error.RequestCancelled) {
                                     std.log.info("EngineLoop: native batch slot {d} prefill cancelled", .{s});
@@ -976,18 +960,17 @@ pub const EngineLoop = struct {
                     self.last_slot_prefix_hash[0..max_slots],
                     chash,
                     cand.prompt_tokens.len,
-                    want_chunk and cand.temperature > 0.0,
+                    want_chunk and cand.sampler.temperature > 0.0,
                 ) orelse break;
                 empty_mask[target_slot] = false;
                 empty_count -= 1;
                 self.last_slot_prefix_hash[target_slot] = chash;
-                if (want_chunk and (target_slot != 0 or cand.temperature <= 0.0)) {
+                if (want_chunk and (target_slot != 0 or cand.sampler.temperature <= 0.0)) {
                     st.slots[target_slot] = .{
                         .req = cand,
                         .owned = true,
                         .phase = .prefilling,
                         .prefill_off = 0,
-                        .prng = std.Random.DefaultPrng.init(cand.seed),
                     };
                     continue;
                 }
@@ -1075,13 +1058,8 @@ pub const EngineLoop = struct {
                     }
                     active_slots[n_act] = s;
                     anchors[n_act] = sl.anchor;
-                    if (r.temperature > 0.0) any_sampled = true;
-                    sample_params[n_act] = .{
-                        .temperature = r.temperature,
-                        .top_k = r.top_k,
-                        .top_p = r.top_p,
-                        .rand = sl.prng.random(),
-                    };
+                    if (r.sampler.temperature > 0.0) any_sampled = true;
+                    sample_params[n_act] = r.nativeSampleParams();
                     n_act += 1;
                 }
             }
@@ -1126,8 +1104,8 @@ pub const EngineLoop = struct {
 
     fn runNativeDecode(self: *EngineLoop, req: *RequestState, already_released: *bool) !void {
         const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
-        const use_rep_penalty = req.repetition_penalty > 0.0 and req.repetition_penalty != 1.0;
-        const greedy = req.temperature <= 0.0;
+        const use_rep_penalty = req.usesRepetitionPenalty();
+        const greedy = req.sampler.temperature <= 0.0;
         if (!use_rep_penalty) {
             if (nd.batch) |batch| {
                 if (greedy or batch.stepBatchSpeculativeSampled != null) {
@@ -1138,7 +1116,6 @@ pub const EngineLoop = struct {
         try nd.reset(self.model.ptr);
         const logits_buf: ?[]f32 = if (use_rep_penalty or !greedy) try self.allocator.alloc(f32, self.model.config.vocab_size) else null;
         defer if (logits_buf) |lb| self.allocator.free(lb);
-        var prng = std.Random.DefaultPrng.init(req.seed);
 
         var first_tok = blk_pf: {
             const cancel_scope = self.bindCancelFlag(nd, req);
@@ -1150,11 +1127,10 @@ pub const EngineLoop = struct {
             first_tok = try self.sampleWithOptionalRepPenalty(
                 req,
                 logits_buf.?,
-                &prng,
                 if (use_rep_penalty) req.prompt_tokens else null,
             );
         }
-        try self.runSingleSlotDecodeLoop(req, nd, first_tok, &prng, logits_buf);
+        try self.runSingleSlotDecodeLoop(req, nd, first_tok, logits_buf);
     }
 
     fn runGuided(self: *EngineLoop, req: *RequestState) !void {

@@ -1333,8 +1333,10 @@ fn loadCheckedLinear(
     register_residency: bool,
     allocator: std.mem.Allocator,
 ) !nw.NativeLinear {
+    _ = quant_bits;
+    _ = quant_group_size;
     const spec = try store.describeLinearWithCols(name, expected_cols);
-    try TensorStore.validateLinearSpec(&spec, expected_rows, expected_cols, quant_bits, quant_group_size);
+    try TensorStore.validateLinearSpec(&spec, expected_rows, expected_cols);
     var lin = try nw.loadLinearFromSpec(rt, store, pool, &spec, prefer_q4, register_residency, allocator);
     errdefer lin.deinit(rt);
     if (lin.n != expected_rows or lin.k != expected_cols) return error.WeightShapeMismatch;

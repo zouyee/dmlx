@@ -144,11 +144,7 @@ pub const TensorStore = union(enum) {
         spec: *const LinearSpec,
         expected_rows: usize,
         expected_cols: usize,
-        expected_quant_bits: u32,
-        expected_group_size: u32,
     ) !void {
-        _ = expected_quant_bits;
-        _ = expected_group_size;
         if (spec.rows != expected_rows or spec.cols != expected_cols) return error.WeightShapeMismatch;
         switch (spec.scheme) {
             .mlx_q4_g32, .mlx_q4_g64, .mlx_q4_g128, .mlx_q8_g64 => {

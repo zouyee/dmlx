@@ -48,8 +48,7 @@ const runConvert = cli_tools.runConvert;
 
 const ServerCommand = struct {
     model_path: []const u8,
-    host: []const u8 = "127.0.0.1",
-    host_owned: bool = false,
+    host: ?[]const u8 = null,
     port: u16 = 8080,
     // Per-request generation ceiling (also the clamp for client max_tokens).
     // Agent harnesses request 16k; 256 silently truncated every long answer.
@@ -76,11 +75,23 @@ const ServerCommand = struct {
 
     fn deinit(self: *const ServerCommand, allocator: std.mem.Allocator) void {
         if (self.model_path.len > 0) allocator.free(self.model_path);
-        if (self.host_owned) allocator.free(self.host);
+        if (self.host) |h| allocator.free(h);
         if (self.expert_packed_dir) |d| allocator.free(d);
         if (self.dspark_dir) |d| allocator.free(d);
     }
 };
+
+fn resolveOrDefaultModel(allocator: std.mem.Allocator, io: std.Io, raw_arg: []const u8, missing_hint: []const u8) ![]u8 {
+    if (raw_arg.len > 0) return catalog.resolveModelArg(allocator, io, raw_arg);
+    if (try catalog.defaultInstalledChatModel(allocator, io)) |picked| {
+        std.log.info("No --model given; auto-selected installed model '{s}' ({s})", .{
+            picked.entry.alias, picked.path,
+        });
+        return picked.path;
+    }
+    std.log.err("{s}", .{missing_hint});
+    return error.ModelNotInstalled;
+}
 
 pub fn main(init: std.process.Init) !void {
     // Use c_allocator for large model loading (DebugAllocator has too much overhead)
@@ -111,15 +122,12 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "chat")) {
         var cmd = try parseChatArgs(allocator, args[2..]);
         defer cmd.deinit(allocator);
-        const resolved = if (cmd.model_path.len > 0)
-            try catalog.resolveModelArg(allocator, init.io, cmd.model_path)
-        else if (try catalog.defaultInstalledChatModel(allocator, init.io)) |picked| blk: {
-            std.log.info("No --model given; auto-selected installed model '{s}'", .{picked.entry.alias});
-            break :blk picked.path;
-        } else {
-            std.log.err("no model specified and no flagship model is installed yet. Run: dmlx setup", .{});
-            return error.ModelNotInstalled;
-        };
+        const resolved = try resolveOrDefaultModel(
+            allocator,
+            init.io,
+            cmd.model_path,
+            "no model specified and no flagship model is installed yet. Run: dmlx setup",
+        );
         if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
         cmd.model_path = resolved;
         try runChat(allocator, init.io, cmd);
@@ -138,17 +146,12 @@ pub fn main(init: std.process.Init) !void {
         if (cmd.daemon) {
             std.c._exit(try launchServeDaemon(allocator, init.io, args, cmd.port));
         }
-        const resolved_model_path = if (cmd.model_path.len > 0)
-            try catalog.resolveModelArg(allocator, init.io, cmd.model_path)
-        else if (try catalog.defaultInstalledChatModel(allocator, init.io)) |picked| blk: {
-            std.log.info("No --model given; auto-selected installed model '{s}' ({s})", .{
-                picked.entry.alias, picked.path,
-            });
-            break :blk picked.path;
-        } else {
-            std.log.err("no model specified and no flagship model is installed yet.\n  Get started with:\n    dmlx pull qwen4-35b-a3b-4bit\n    dmlx serve", .{});
-            return error.ModelNotInstalled;
-        };
+        const resolved_model_path = try resolveOrDefaultModel(
+            allocator,
+            init.io,
+            cmd.model_path,
+            "no model specified and no flagship model is installed yet.\n  Get started with:\n    dmlx pull qwen4-35b-a3b-4bit\n    dmlx serve",
+        );
         defer allocator.free(resolved_model_path);
 
         // Auto-enable speculative decoding (depth 7) by default when not
@@ -162,13 +165,9 @@ pub fn main(init: std.process.Init) !void {
         else
             7;
 
-        const kv_pol = if (cmd.kv_quant_explicit)
-            root.runtime_config.kvQuantPolicy(cmd.kv_bits, null)
-        else
-            root.runtime_config.kvQuantPolicy(null, null);
         const eff_kv_quant: root.server.KvQuant = if (cmd.kv_quant_explicit)
             cmd.kv_quant
-        else switch (kv_pol.bits) {
+        else switch (root.runtime_config.defaultKvQuantBits()) {
             16 => .simple,
             4 => .q4_gs32,
             else => .q8,
@@ -176,7 +175,7 @@ pub fn main(init: std.process.Init) !void {
 
         const server_config = root.server.ServerConfig{
             .model_path = resolved_model_path,
-            .host = cmd.host,
+            .host = cmd.host orelse "127.0.0.1",
             .port = cmd.port,
             .max_tokens = cmd.max_tokens,
             .temperature = cmd.temperature,
@@ -266,14 +265,12 @@ fn printUsage() void {
         \\    --top-k <k> / --top-p <p>   Sampling filters (default: 50 / 1.0)
         \\    --max-kv-size <v>           KV cache size: "auto" (default) or integer
         \\    --kv-bits <n>               KV cache quantization: 4, 8, or 16 (default: 8)
-        \\    --kv-strategy <s>           standard|paged|quantized|paged_quantized (default: paged_quantized)
         \\    --kv-quant <q>              off|q8|q4|q4_gs32 (default: q8); Inkling: 8|off
         \\    --qsa-topk <n>              QSA sparse attention budget: 512|1024|2048 (default: 2048)
         \\    --system-mem-guard <f>      Shed load when RAM used >= fraction (default: 0.92, 0 disables)
         \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables L1+L2 (default: auto)
         \\    --prefix-cache-mb <n>       Prefix snapshot budget in MiB, 0 disables L1+L2 (default: auto by RAM)
         \\    --vit-ane / --no-vit-ane    Offload native ViT MLP to CoreAI ANE (default: off)
-        \\    --distributed               Enable distributed tensor parallelism
         \\    Legacy no-ops (ignored):    --mlx, --native, --kv-tier, --smelt, --mlock-backbone
         \\
         \\Model tools:
@@ -307,10 +304,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             try cli_flags.replaceOwnedSlice(allocator, &cmd.model_path, value);
         } else if (std.mem.eql(u8, flag, "--host")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
-            const duped = try allocator.dupe(u8, value);
-            if (cmd.host_owned) allocator.free(cmd.host);
-            cmd.host = duped;
-            cmd.host_owned = true;
+            try cli_flags.replaceOwnedOptSlice(allocator, &cmd.host, value);
         } else if (std.mem.eql(u8, flag, "--port")) {
             const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.port = try std.fmt.parseInt(u16, value, 10);

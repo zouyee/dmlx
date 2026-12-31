@@ -196,7 +196,7 @@ pub fn runStop(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const
 }
 
 fn serverLogPath(allocator: std.mem.Allocator) ![]u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = root.runtime_config.homeDir() orelse return error.NoHome;
     return std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "server.log" });
 }
 
@@ -375,43 +375,38 @@ pub fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const 
         return 0;
     };
     defer parsed.deinit();
-    if (parsed.value == .object) {
-        if (parsed.value.object.get("choices")) |choices| {
-            if (choices == .array and choices.array.items.len > 0) {
-                const c0 = choices.array.items[0];
-                if (c0 == .object) {
-                    if (c0.object.get("message")) |msg| {
-                        if (msg == .object) {
-                            if (msg.object.get("content")) |content| {
-                                if (content == .string and content.string.len > 0) {
-                                    std.debug.print("{s}\n", .{content.string});
-                                    return 0;
-                                }
-                            }
-                            if (msg.object.get("reasoning_content")) |rc| {
-                                if (rc == .string and rc.string.len > 0) {
-                                    std.debug.print("{s}\n", .{rc.string});
-                                    return 0;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if (extractFirstChoiceText(parsed.value)) |text| {
+        std.debug.print("{s}\n", .{text});
+        return 0;
     }
     std.debug.print("{s}\n", .{res.stdout});
     return 0;
 }
 
+fn extractFirstChoiceText(val: std.json.Value) ?[]const u8 {
+    if (val != .object) return null;
+    const choices = val.object.get("choices") orelse return null;
+    if (choices != .array or choices.array.items.len == 0) return null;
+    const c0 = choices.array.items[0];
+    if (c0 != .object) return null;
+    const msg = c0.object.get("message") orelse return null;
+    if (msg != .object) return null;
+    for ([_][]const u8{ "content", "reasoning_content" }) |field| {
+        if (msg.object.get(field)) |v| {
+            if (v == .string and v.string.len > 0) return v.string;
+        }
+    }
+    return null;
+}
+
 fn expandTilde(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     const trimmed = if (raw.len > 1) std.mem.trimEnd(u8, raw, "/") else raw;
     if (std.mem.eql(u8, trimmed, "~")) {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+        const home = root.runtime_config.homeDir() orelse return error.NoHome;
         return allocator.dupe(u8, home);
     }
     if (std.mem.startsWith(u8, trimmed, "~/")) {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+        const home = root.runtime_config.homeDir() orelse return error.NoHome;
         return std.fs.path.join(allocator, &.{ home, trimmed[2..] });
     }
     return allocator.dupe(u8, trimmed);
@@ -455,7 +450,7 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
 
     // Reuse `doctor.preflight` so setup fails fast on unsupported OS/arch/Metal
     // and surfaces RAM limits before downloading tens of GBs.
-    var pf = try doctor_mod.preflight(allocator, io);
+    var pf = try doctor_mod.preflight(allocator);
     defer pf.deinit(allocator);
     if (!pf.macos_ok or !pf.arm64_ok) {
         std.debug.print("  {s}✗{s} dmlx requires macOS on Apple Silicon (arm64)\n", .{ tui.cRed(), tui.cReset() });
@@ -530,7 +525,7 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         } else |_| {
             const mdir = try catalog.modelsDir(allocator);
             defer allocator.free(mdir);
-            if (try doctor_mod.freeDiskGB(allocator, io, mdir)) |free_disk| {
+            if (doctor_mod.freeDiskGB(io, mdir)) |free_disk| {
                 if (catalog.find(arg)) |e| {
                     if (free_disk < e.approx_size_gb + 2.0) {
                         std.debug.print("  {s}!{s} low disk space ({d:.1} GB free, {s} needs ~{d:.1} GB)\n", .{
@@ -669,7 +664,7 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         } else {
             const mdir = try catalog.modelsDir(allocator);
             defer allocator.free(mdir);
-            if (try doctor_mod.freeDiskGB(allocator, io, mdir)) |free_disk| {
+            if (doctor_mod.freeDiskGB(io, mdir)) |free_disk| {
                 if (free_disk < 32.0) {
                     std.debug.print("  {s}!{s} low disk space ({d:.1} GB free, qwen4-35b-a3b-4bit needs ~31.2 GB)\n", .{
                         tui.cAmber(), tui.cReset(), free_disk,

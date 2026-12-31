@@ -95,28 +95,6 @@ pub const HostTensor = struct {
         return if (axis < self.ndim_val) self.dims[axis] else 0;
     }
 
-    pub fn ndim(self: HostTensor) usize {
-        return self.ndim_val;
-    }
-
-    pub fn shape(self: HostTensor) []const i32 {
-        return self.dims[0..self.ndim_val];
-    }
-
-    pub fn dtype(self: HostTensor) DType {
-        return self.dtype_val;
-    }
-
-    pub fn size(self: HostTensor) usize {
-        if (self.ndim_val == 0) return 0;
-        var n: usize = 1;
-        for (self.dims[0..self.ndim_val]) |d| {
-            if (d <= 0) return 0;
-            n *= @intCast(d);
-        }
-        return n;
-    }
-
     /// Concatenates 2D tensors `[rows_i, cols]` along axis 0 into a single owned `HostTensor`.
     pub fn concatAxis0(allocator: std.mem.Allocator, items: []const HostTensor) !HostTensor {
         if (items.len == 0) return error.EmptyTensor;

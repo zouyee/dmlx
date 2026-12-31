@@ -177,9 +177,9 @@ const LoopbackHarness = struct {
                 self.captured.append(self.allocator, .{
                     .prompt_text = decoded,
                     .prompt_token_count = req.prompt_tokens.len,
-                    .temperature = req.temperature,
-                    .top_p = req.top_p,
-                    .top_k = req.top_k,
+                    .temperature = req.sampler.temperature,
+                    .top_p = req.sampler.top_p,
+                    .top_k = req.sampler.top_k,
                 }) catch self.allocator.free(decoded);
 
                 if (idx >= self.replies.len) {

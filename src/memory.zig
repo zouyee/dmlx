@@ -146,11 +146,6 @@ pub fn getSystemFreeMemoryBytes() usize {
     return if (queryHostVmStats()) |s| s.free_bytes else 0;
 }
 
-/// System-wide wired physical memory in bytes via host_statistics64(HOST_VM_INFO64).
-pub fn getSystemWiredBytes() usize {
-    return if (queryHostVmStats()) |s| s.wired_bytes else 0;
-}
-
 /// Configured macOS GPU wired limit in bytes (`sysctl iogpu.wired_limit_mb`).
 /// Returns null when unset (`0`) or unavailable.
 pub fn getWiredLimitBytes() ?usize {

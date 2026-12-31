@@ -13,6 +13,7 @@
 /// verification after each download.
 const std = @import("std");
 const catalog = @import("catalog.zig");
+const runtime_config = @import("runtime_config.zig");
 const tui = @import("tui.zig");
 
 const HF_API = "https://huggingface.co/api/models";
@@ -163,9 +164,8 @@ fn formatDisplayPath(buf: []u8, path: []const u8, hf_repo: []const u8) []const u
     if (std.mem.indexOf(u8, path, "/.cache/huggingface/hub/") != null) {
         return std.fmt.bufPrint(buf, "HF cache ({s})", .{hf_repo}) catch path;
     }
-    if (std.c.getenv("HOME")) |home_c| {
-        const home = std.mem.span(home_c);
-        if (home.len > 0 and std.mem.startsWith(u8, path, home)) {
+    if (runtime_config.homeDir()) |home| {
+        if (std.mem.startsWith(u8, path, home)) {
             return std.fmt.bufPrint(buf, "~{s}", .{path[home.len..]}) catch path;
         }
     }

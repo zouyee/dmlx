@@ -60,6 +60,33 @@ pub fn envFlagSet(name: [*:0]const u8) bool {
     return std.c.getenv(name) != null;
 }
 
+pub fn homeDir() ?[]const u8 {
+    return envStr("HOME");
+}
+
+pub fn vadWeightsPath() ?[]const u8 {
+    return envStr("DMLX_VAD_WEIGHTS");
+}
+
+/// Search `PATH` for an executable named `name` using POSIX `access(X_OK)` (zero forks).
+pub fn findExecutableInPath(name: []const u8, buf: []u8) ?[]const u8 {
+    if (name.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        if (name.len >= buf.len) return null;
+        @memcpy(buf[0..name.len], name);
+        buf[name.len] = 0;
+        return if (std.c.access(@ptrCast(buf.ptr), std.c.X_OK) == 0) buf[0..name.len] else null;
+    }
+    const path_env = envStr("PATH") orelse return null;
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const cand = std.fmt.bufPrintZ(buf, "{s}/{s}", .{ dir, name }) catch continue;
+        if (std.c.access(cand.ptr, std.c.X_OK) == 0) return cand;
+    }
+    return null;
+}
+
 /// Opt-in gate for multi-GB local checkpoint smoke tests (`DMLX_REAL_MODEL_TESTS=1`).
 /// Keeps default `zig build test` deterministic, <500 MiB RSS, and aligned with CI.
 pub fn realModelTestsEnabled() bool {
@@ -282,11 +309,7 @@ pub fn vitAneEnabled() bool {
     return switch (vit_ane_cli_override.load(.acquire)) {
         2 => true,
         1 => false,
-        else => blk: {
-            const val = envStr("DMLX_VIT_ANE") orelse break :blk false;
-            if (std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "false")) break :blk false;
-            break :blk true;
-        },
+        else => envBoolWithDefault("DMLX_VIT_ANE", false),
     };
 }
 
@@ -429,10 +452,10 @@ pub fn moeLrfuAutoEnabled() bool {
 }
 
 pub fn moeForceLowMem() ?bool {
-    const s = envStr("DMLX_MOE_LOW_MEM") orelse return null;
-    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    return null;
+    if (envStr("DMLX_MOE_LOW_MEM") == null) return null;
+    const t = envBoolWithDefault("DMLX_MOE_LOW_MEM", true);
+    const f = envBoolWithDefault("DMLX_MOE_LOW_MEM", false);
+    return if (t == f) t else null;
 }
 
 // ------------------------------------------------------------------
@@ -623,27 +646,6 @@ fn adaptivePrefillChunkImpl(total_ram_bytes: usize, num_experts: usize, has_nax:
     return if (has_nax) PREFILL_MAX_CHUNK else 256;
 }
 
-/// Adaptive default prefill chunk size scaled by Mac unified memory, MoE
-/// sparsity, and Apple NAX hardware presence. Dense models use 512-token chunks
-/// on NAX Macs (>= 24 GiB) to halve weight re-reads per 4K prompt while keeping
-/// 256-token chunks on non-NAX Macs.
-pub fn adaptivePrefillChunkSizeForDevice(total_ram_bytes: usize, num_experts: usize, has_nax: bool) usize {
-    return adaptivePrefillChunkImpl(total_ram_bytes, num_experts, has_nax, false);
-}
-
-/// Adaptive default prefill chunk size scaled by Mac unified memory and MoE
-/// sparsity (non-NAX baseline).
-pub fn adaptivePrefillChunkSizeForMoe(total_ram_bytes: usize, num_experts: usize) usize {
-    return adaptivePrefillChunkImpl(total_ram_bytes, num_experts, false, false);
-}
-
-/// Adaptive default prefill chunk size for sparse MoE models whose ANE offload
-/// runs a single full-chunk call (not 2-half split), matching the largest ANE
-/// procedure bucket (`MOE_PREFILL_MAX_CHUNK = 2432`) with zero bucket padding.
-pub fn adaptivePrefillChunkSizeForMoeSingleHalf(total_ram_bytes: usize, num_experts: usize) usize {
-    return adaptivePrefillChunkImpl(total_ram_bytes, num_experts, false, true);
-}
-
 fn resolvePrefillChunk(num_experts: usize, auto_chunk: usize) PrefillChunkConfig {
     const cap: usize = if (num_experts >= 64) MOE_PREFILL_MAX_CHUNK else PREFILL_MAX_CHUNK;
     if (envUsize("DMLX_PREFILL_CHUNK")) |n| {
@@ -778,22 +780,18 @@ pub fn metalAttnMppEnabled(has_metal4: bool, has_nax: bool, head_dim: u32) bool 
     return has_nax or head_dim >= 256;
 }
 
-export fn dmlx_runtime_metal_mpp_enabled() c_int {
-    return if (metalMppEnabled()) 1 else 0;
-}
-
 // ------------------------------------------------------------------
 // Tests
 // ------------------------------------------------------------------
 
-test "adaptivePrefillChunkSizeForDevice scales with Mac unified RAM" {
+test "adaptivePrefillChunkImpl scales with Mac unified RAM" {
     const gib: usize = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(usize, 128), adaptivePrefillChunkSizeForDevice(16 * gib, 1, true));
-    try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkSizeForDevice(32 * gib, 1, true));
-    try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkSizeForMoe(16 * gib, 128));
-    try std.testing.expectEqual(@as(usize, 1152), adaptivePrefillChunkSizeForMoe(32 * gib, 128));
-    try std.testing.expectEqual(@as(usize, 2304), adaptivePrefillChunkSizeForMoe(48 * gib, 256));
-    try std.testing.expectEqual(@as(usize, 2432), adaptivePrefillChunkSizeForMoeSingleHalf(48 * gib, 128));
+    try std.testing.expectEqual(@as(usize, 128), adaptivePrefillChunkImpl(16 * gib, 1, true, false));
+    try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkImpl(32 * gib, 1, true, false));
+    try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkImpl(16 * gib, 128, false, false));
+    try std.testing.expectEqual(@as(usize, 1152), adaptivePrefillChunkImpl(32 * gib, 128, false, false));
+    try std.testing.expectEqual(@as(usize, 2304), adaptivePrefillChunkImpl(48 * gib, 256, false, false));
+    try std.testing.expectEqual(@as(usize, 2432), adaptivePrefillChunkImpl(48 * gib, 128, false, true));
 }
 
 test "Dense ANE split maximizes 2560-aligned channels and validates overrides" {

@@ -13,8 +13,11 @@ const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
 const memory = @import("memory.zig");
 const runtime_config = @import("runtime_config.zig");
-const metal_runtime = @import("metal_infer/metal_runtime.zig");
 const metal_shim = @import("metal_infer/metal_shim.zig");
+
+const c_statvfs = @cImport({
+    @cInclude("sys/statvfs.h");
+});
 
 const Status = enum { pass, warn, fail, info };
 
@@ -56,7 +59,7 @@ pub const Preflight = struct {
 /// Collect hardware, OS, memory, and Metal readiness once so both `dmlx doctor`
 /// and `dmlx setup` share the exact same preflight checks without duplicating
 /// platform probes.
-pub fn preflight(allocator: std.mem.Allocator, io: std.Io) !Preflight {
+pub fn preflight(allocator: std.mem.Allocator) !Preflight {
     var pf = Preflight{
         .macos_ok = builtin.os.tag == .macos,
         .arm64_ok = builtin.cpu.arch == .aarch64,
@@ -64,28 +67,30 @@ pub fn preflight(allocator: std.mem.Allocator, io: std.Io) !Preflight {
     errdefer pf.deinit(allocator);
     if (!pf.macos_ok or !pf.arm64_ok) return pf;
 
-    pf.macos_version = try capture(allocator, io, &.{ "sw_vers", "-productVersion" });
-    var chip_buf: [128]u8 = undefined;
-    var chip_len: usize = chip_buf.len;
-    if (memory.readSysctlString("machdep.cpu.brand_string", &chip_buf, &chip_len)) {
-        pf.chip = try allocator.dupe(u8, chip_buf[0..chip_len]);
+    var buf: [128]u8 = undefined;
+    var len: usize = buf.len;
+    if (memory.readSysctlString("kern.osproductversion", &buf, &len) and len > 0) {
+        pf.macos_version = try allocator.dupe(u8, buf[0..len]);
+    }
+    len = buf.len;
+    if (memory.readSysctlString("machdep.cpu.brand_string", &buf, &len) and len > 0) {
+        pf.chip = try allocator.dupe(u8, buf[0..len]);
     }
     pf.total_ram_gb = memory.getSystemMemoryBytes() / (1 << 30);
     const free_bytes = memory.getSystemFreeMemoryBytes();
     if (free_bytes > 0) {
         pf.free_ram_gb = @as(f64, @floatFromInt(free_bytes)) / @as(f64, 1 << 30);
     }
-    pf.metal_ok = if (metal_runtime.MetalRuntime.init(0.10)) |rt_val| blk_m: {
-        var rt = rt_val;
-        rt.deinit();
-        break :blk_m true;
-    } else |_| false;
+    if (metal_shim.c_api.dmlx_mtl_create_default_device()) |dev| {
+        metal_shim.c_api.dmlx_mtl_release(dev);
+        pf.metal_ok = true;
+    }
     return pf;
 }
 
 /// Available disk space (GB) on the filesystem containing `path` (or its
-/// nearest existing parent). Returns null if `df` cannot inspect it.
-pub fn freeDiskGB(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !?f64 {
+/// nearest existing parent) via POSIX `statvfs` (zero forks).
+pub fn freeDiskGB(io: std.Io, path: []const u8) ?f64 {
     var probe: []const u8 = path;
     while (probe.len > 1) {
         if (std.Io.Dir.accessAbsolute(io, probe, .{})) {
@@ -94,24 +99,20 @@ pub fn freeDiskGB(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !?
             probe = std.fs.path.dirname(probe) orelse "/";
         }
     }
-    const out = (try capture(allocator, io, &.{ "df", "-k", probe })) orelse return null;
-    defer allocator.free(out);
-    var lines = std.mem.splitScalar(u8, out, '\n');
-    _ = lines.next(); // header
-    const row = lines.next() orelse return null;
-    var cols = std.mem.tokenizeAny(u8, row, " \t");
-    _ = cols.next(); // Filesystem
-    _ = cols.next(); // 1024-blocks
-    _ = cols.next(); // Used
-    const avail_str = cols.next() orelse return null;
-    const avail_kb = std.fmt.parseInt(u64, avail_str, 10) catch return null;
-    return @as(f64, @floatFromInt(avail_kb)) / (1024.0 * 1024.0);
+    var zbuf: [1024]u8 = undefined;
+    if (probe.len >= zbuf.len) return null;
+    @memcpy(zbuf[0..probe.len], probe);
+    zbuf[probe.len] = 0;
+    var st: c_statvfs.struct_statvfs = undefined;
+    if (c_statvfs.statvfs(@ptrCast(&zbuf), &st) != 0) return null;
+    const avail_bytes: u128 = @as(u128, st.f_bavail) * @as(u128, st.f_frsize);
+    return @as(f64, @floatFromInt(avail_bytes)) / @as(f64, 1 << 30);
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     any_fail = false;
     any_warn = false;
-    var pf = try preflight(allocator, io);
+    var pf = try preflight(allocator);
     defer pf.deinit(allocator);
 
     std.debug.print("\n== platform ==\n", .{});
@@ -231,15 +232,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     }
 
     std.debug.print("\n== audio & realtime ==\n", .{});
-    const mlx_tts_bin = try capture(allocator, io, &.{ "which", "mlx_audio.tts.generate" });
-    defer if (mlx_tts_bin) |b| allocator.free(b);
-    const mlx_stt_bin = try capture(allocator, io, &.{ "which", "mlx_audio.stt.generate" });
-    defer if (mlx_stt_bin) |b| allocator.free(b);
+    var bin_buf: [512]u8 = undefined;
 
     if (runtime_config.ttsCmd()) |cmd| {
         report(.pass, "TTS backend: custom command via DMLX_TTS_CMD ({s})", .{cmd});
     } else if (runtime_config.ttsModel()) |model_id| {
-        if (mlx_tts_bin != null) {
+        if (runtime_config.findExecutableInPath("mlx_audio.tts.generate", &bin_buf) != null) {
             report(.pass, "TTS backend: mlx-audio neural TTS via DMLX_TTS_MODEL ({s})", .{model_id});
         } else {
             report(.warn, "TTS backend: DMLX_TTS_MODEL={s} set, but mlx_audio.tts.generate not found in PATH", .{model_id});
@@ -251,7 +249,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     if (runtime_config.sttCmd()) |cmd| {
         report(.pass, "STT backend: custom command via DMLX_STT_CMD ({s})", .{cmd});
     } else if (runtime_config.sttModel()) |model_id| {
-        if (mlx_stt_bin != null) {
+        if (runtime_config.findExecutableInPath("mlx_audio.stt.generate", &bin_buf) != null) {
             report(.pass, "STT backend: mlx-audio neural STT via DMLX_STT_MODEL ({s})", .{model_id});
         } else {
             report(.warn, "STT backend: DMLX_STT_MODEL={s} set, but mlx_audio.stt.generate not found in PATH", .{model_id});
@@ -326,28 +324,4 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
         std.debug.print("doctor: PASS\n", .{});
     }
     return 0;
-}
-
-/// Run a command and return trimmed stdout, or null on failure.
-fn capture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !?[]u8 {
-    const result = std.process.run(allocator, io, .{
-        .argv = argv,
-        .stdout_limit = .limited(1 << 16),
-    }) catch return null;
-    defer allocator.free(result.stderr);
-    switch (result.term) {
-        .exited => |code| if (code != 0) {
-            allocator.free(result.stdout);
-            return null;
-        },
-        else => {
-            allocator.free(result.stdout);
-            return null;
-        },
-    }
-    const trimmed = std.mem.trim(u8, result.stdout, " \n\r\t");
-    if (trimmed.len == result.stdout.len) return result.stdout;
-    const owned = try allocator.dupe(u8, trimmed);
-    allocator.free(result.stdout);
-    return owned;
 }

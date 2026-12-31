@@ -59,11 +59,12 @@ fn fillSeededPrompt(dst: []u32, vocab_size: usize, seed: u64) void {
     }
 }
 
-/// Run a benchmark using the provided generation function.
+/// Run a benchmark using the provided generation function and explicit context.
 pub fn runBenchmark(
     allocator: std.mem.Allocator,
     config: BenchmarkConfig,
-    gen_fn: *const fn (input_tokens: []const u32, output_tokens: usize) anyerror!RunMetrics,
+    ctx: anytype,
+    comptime gen_fn: fn (@TypeOf(ctx), input_tokens: []const u32, output_tokens: usize) anyerror!RunMetrics,
 ) !BenchmarkResult {
     if (config.input_tokens == 0 or config.num_runs == 0) return error.InvalidArgument;
 
@@ -75,7 +76,7 @@ pub fn runBenchmark(
         if (!config.keep_prefix_cache) {
             fillSeededPrompt(input_buf, config.vocab_size, config.seed +% (@as(u64, w) + 1) *% 0x1000_0003);
         }
-        _ = try gen_fn(input_buf, config.output_tokens);
+        _ = try gen_fn(ctx, input_buf, config.output_tokens);
     }
 
     var total_ttft_ns: u64 = 0;
@@ -87,7 +88,7 @@ pub fn runBenchmark(
         if (!config.keep_prefix_cache) {
             fillSeededPrompt(input_buf, config.vocab_size, config.seed +% (@as(u64, config.warmup_runs + r) + 17) *% 0x9E37_79B9);
         }
-        const metrics = try gen_fn(input_buf, config.output_tokens);
+        const metrics = try gen_fn(ctx, input_buf, config.output_tokens);
 
         total_ttft_ns += metrics.ttft_ns;
         total_gen_ns += metrics.total_gen_ns;
@@ -180,14 +181,13 @@ test "BenchmarkResult stores metrics correctly" {
 
 test "runBenchmark supports >4096 tokens and varies seeded cold prompts" {
     const Recorder = struct {
-        var call_count: usize = 0;
-        var seen_len: usize = 0;
-        var first_toks: [4]u32 = .{ 0, 0, 0, 0 };
+        call_count: usize = 0,
+        seen_len: usize = 0,
+        first_toks: [4]u32 = .{ 0, 0, 0, 0 },
 
-        fn generate(input_tokens: []const u32, _: usize) anyerror!RunMetrics {
-            seen_len = input_tokens.len;
-            if (call_count < first_toks.len) first_toks[call_count] = input_tokens[0];
-            // Must not be degenerate all-1s.
+        fn generate(self: *@This(), input_tokens: []const u32, _: usize) anyerror!RunMetrics {
+            self.seen_len = input_tokens.len;
+            if (self.call_count < self.first_toks.len) self.first_toks[self.call_count] = input_tokens[0];
             var all_same = true;
             for (input_tokens[1..]) |t| {
                 if (t != input_tokens[0]) {
@@ -196,7 +196,7 @@ test "runBenchmark supports >4096 tokens and varies seeded cold prompts" {
                 }
             }
             if (all_same) return error.TestUnexpectedResult;
-            call_count += 1;
+            self.call_count += 1;
             return RunMetrics{
                 .ttft_ns = 10_000_000,
                 .total_gen_ns = 100_000_000,
@@ -205,7 +205,7 @@ test "runBenchmark supports >4096 tokens and varies seeded cold prompts" {
         }
     };
 
-    Recorder.call_count = 0;
+    var rec = Recorder{};
     const config = BenchmarkConfig{
         .model_path = "/tmp/test",
         .input_tokens = 8192,
@@ -214,12 +214,11 @@ test "runBenchmark supports >4096 tokens and varies seeded cold prompts" {
         .num_runs = 3,
     };
 
-    const result = try runBenchmark(std.testing.allocator, config, &Recorder.generate);
-    try std.testing.expectEqual(@as(usize, 4), Recorder.call_count);
-    try std.testing.expectEqual(@as(usize, 8192), Recorder.seen_len);
-    // Warmup and timed runs receive distinct prompts when keep_prefix_cache == false.
-    try std.testing.expect(Recorder.first_toks[0] != Recorder.first_toks[1]);
-    try std.testing.expect(Recorder.first_toks[1] != Recorder.first_toks[2]);
+    const result = try runBenchmark(std.testing.allocator, config, &rec, Recorder.generate);
+    try std.testing.expectEqual(@as(usize, 4), rec.call_count);
+    try std.testing.expectEqual(@as(usize, 8192), rec.seen_len);
+    try std.testing.expect(rec.first_toks[0] != rec.first_toks[1]);
+    try std.testing.expect(rec.first_toks[1] != rec.first_toks[2]);
     try std.testing.expectApproxEqAbs(@as(f64, 10.0), result.ttft_ms, 0.01);
     try std.testing.expectApproxEqAbs(@as(f64, 819200.0), result.prefill_tps, 1.0);
     try std.testing.expectApproxEqAbs(@as(f64, 100.0), result.throughput_tps, 0.1);
@@ -228,12 +227,12 @@ test "runBenchmark supports >4096 tokens and varies seeded cold prompts" {
 
 test "runBenchmark with keep_prefix_cache reuses identical prompt" {
     const Recorder = struct {
-        var first_toks: [2]u32 = .{ 0, 0 };
-        var calls: usize = 0;
+        first_toks: [2]u32 = .{ 0, 0 },
+        calls: usize = 0,
 
-        fn generate(input_tokens: []const u32, _: usize) anyerror!RunMetrics {
-            if (calls < 2) first_toks[calls] = input_tokens[0];
-            calls += 1;
+        fn generate(self: *@This(), input_tokens: []const u32, _: usize) anyerror!RunMetrics {
+            if (self.calls < 2) self.first_toks[self.calls] = input_tokens[0];
+            self.calls += 1;
             return RunMetrics{
                 .ttft_ns = 5_000_000,
                 .total_gen_ns = 50_000_000,
@@ -242,7 +241,7 @@ test "runBenchmark with keep_prefix_cache reuses identical prompt" {
         }
     };
 
-    Recorder.calls = 0;
+    var rec = Recorder{};
     const result = try runBenchmark(std.testing.allocator, .{
         .model_path = "/tmp/test",
         .input_tokens = 16,
@@ -250,9 +249,9 @@ test "runBenchmark with keep_prefix_cache reuses identical prompt" {
         .warmup_runs = 0,
         .num_runs = 2,
         .keep_prefix_cache = true,
-    }, &Recorder.generate);
-    try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
-    try std.testing.expectEqual(Recorder.first_toks[0], Recorder.first_toks[1]);
+    }, &rec, Recorder.generate);
+    try std.testing.expectEqual(@as(usize, 2), rec.calls);
+    try std.testing.expectEqual(rec.first_toks[0], rec.first_toks[1]);
     try std.testing.expect(result.prefix_cache_kept);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), result.ttft_ms, 0.01);
 }

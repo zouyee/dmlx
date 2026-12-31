@@ -239,7 +239,7 @@ fn stripTrailingSlash(p: []const u8) []const u8 {
 /// Path to the unified user config file (`~/.config/dmlx/config.json`).
 /// Caller owns the returned slice.
 pub fn configPath(allocator: std.mem.Allocator) ![]u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = runtime_config.homeDir() orelse return error.NoHome;
     return std.fs.path.join(allocator, &.{ home, ".config", "dmlx", "config.json" });
 }
 
@@ -336,7 +336,7 @@ pub fn modelsDir(allocator: std.mem.Allocator) ![]u8 {
         const clean = stripTrailingSlash(saved);
         if (clean.len > 0) return allocator.dupe(u8, clean);
     }
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = runtime_config.homeDir() orelse return error.NoHome;
     return std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "models" });
 }
 
@@ -398,7 +398,7 @@ fn findInstalledPath(
     if (check_fn(check_ctx, cache_path)) return cache_path;
     allocator.free(cache_path);
 
-    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const home = runtime_config.homeDir() orelse return null;
     const dev_path = try std.fs.path.join(allocator, &.{ home, "models", entry.dir_name });
     if (check_fn(check_ctx, dev_path)) return dev_path;
     allocator.free(dev_path);
