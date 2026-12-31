@@ -47,6 +47,7 @@ const Gemma4Adapter = native_adapter.NativeModelAdapter(
     .{
         .max_batch_slots = 2,
         .preferred_chunk_tokens = 1024,
+        .paged_kv_offload = true,
         .stop_tokens = &gemma4_stop_tokens,
         .stop_protocol = gemma4_stop_protocol,
         .configure_speculative = spec_common.makeConfigureHook(native_runner_mod.Gemma4NativeRunner, .{

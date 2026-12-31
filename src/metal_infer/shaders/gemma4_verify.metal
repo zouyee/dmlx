@@ -238,6 +238,12 @@ static inline void g4_write_kv_lane(
         f32_scratch[el] = val;
         return;
     }
+    if (p.kv_write_fmt == 3) {
+        // Token-major BF16 staging into PagedKvStore tail/stage: [kv_start_pos + t, nkv, hd].
+        const size_t dst_el = ((size_t)(p.kv_start_pos + t) * (size_t)p.nkv + (size_t)h) * (size_t)p.hd + (size_t)d;
+        ((device bfloat *)kv_data)[dst_el] = bfloat(val);
+        return;
+    }
     const int pos = p.kv_start_pos + t;
     const int slot = (p.is_sliding != 0) ? (pos % p.kv_cap) : pos;
     const size_t sidx = (size_t)h * (size_t)p.kv_cap + (size_t)slot;

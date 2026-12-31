@@ -21,6 +21,7 @@ const pg = @import("../../metal_infer/metal_prefill_gemm.zig");
 const pa = @import("../../metal_infer/metal_prefill_attn.zig");
 const lmh_mod = @import("../../metal_infer/metal_lmhead.zig");
 const kv_cache = @import("../../metal_infer/metal_kv_cache.zig");
+const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const nw = @import("native_weights.zig");
 const sf = @import("../../native_loader/safetensors.zig");
@@ -202,6 +203,7 @@ const LayerWeights = struct {
     shared_down_proj: nw.NativeLinear = .{},
     shared_expert_gate: nw.NativeLinear = .{},
     kv: kv_cache.KvLayer = .{},
+    global_idx: i32 = -1,
     layer_scalar: f32 = 1.0,
 
     fn deinit(self: *LayerWeights, rt: *MetalRuntime) void {
@@ -261,7 +263,7 @@ const GraphRopeKvParams = extern struct {
     k_eq_v: u32,
     kv_format: u32,
     is_sliding: u32,
-    _pad0: u32 = 0,
+    stage_row_off: u32 = 0,
     eps: f32,
     rope_theta: f32,
 };
@@ -393,6 +395,16 @@ pub const DmlxGraphEngine = struct {
     kv_len: usize = 0,
     kv_cap: usize = 0,
     kv_bits: u8 = 16,
+    paged_kv: ?*paged_kv_mod.PagedKvStore = null,
+    paged_psos: paged_kv_mod.PagedKvPipelines = .{},
+    paged_scratch: paged_kv_mod.PagedKvStore.PagedKvScratch = .{},
+    b_paged_q_rot: DmlxBuf = .{},
+    paged_kv_enabled: bool = false,
+    paged_kv_engaged: bool = false,
+    paged_threshold: u32 = 4096,
+    num_global: u16 = 0,
+    global_nkv: u16 = 0,
+    global_hd: u16 = 0,
     prefill_cancel: generation.CancelProbe = .{},
 
     pub fn initFromStore(
@@ -623,14 +635,153 @@ pub const DmlxGraphEngine = struct {
             @memset(self.moe_dummy_f32.asSlice(f32), 0.0);
         }
         self.kv_bits = runtime_config.defaultKvQuantBits();
+        self.paged_threshold = paged_kv_mod.pagedThresholdTokens();
+        self.updatePagedPolicy();
         try self.initKvLayers();
         try self.ensureScratch(32);
         rt.residencyCommit();
         return self;
     }
 
+    fn updatePagedPolicy(self: *DmlxGraphEngine) void {
+        var ng: u16 = 0;
+        var g_nkv: u16 = 0;
+        var g_hd: u16 = 0;
+        var uniform = true;
+        for (self.recipe.layers, 0..) |lr, li| {
+            const eff_sw = effectiveSlidingWindow(lr.sliding_window, self.plan.max_kv_cap);
+            if (eff_sw == 0) {
+                self.layers[li].global_idx = @intCast(ng);
+                const nkv_u: u16 = @intCast(lr.n_kv_heads);
+                const hd_u: u16 = @intCast(lr.head_dim);
+                if (ng == 0) {
+                    g_nkv = nkv_u;
+                    g_hd = hd_u;
+                } else if (g_nkv != nkv_u or g_hd != hd_u) {
+                    uniform = false;
+                }
+                ng += 1;
+            } else {
+                self.layers[li].global_idx = -1;
+            }
+        }
+        self.num_global = ng;
+        self.global_nkv = g_nkv;
+        self.global_hd = g_hd;
+        const hd_ok = (g_hd == 128 or g_hd == 256 or g_hd == 512);
+        const can_promote = (self.plan.max_kv_cap > self.paged_threshold) or (runtime_config.kvRamBudgetBytes() != null);
+        self.paged_kv_enabled = (self.kv_bits == 8) and runtime_config.pagedKvEnabled() and
+            uniform and ng > 0 and hd_ok and can_promote;
+    }
+
+    fn freeGlobalDenseSlabs(self: *DmlxGraphEngine) void {
+        var any = false;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0 and lw.kv.k_data != null) {
+                unregisterKvResidency(self.rt, &lw.kv);
+                any = true;
+            }
+        }
+        if (any) self.rt.residencyCommit();
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0) {
+                lw.kv.deinit();
+                lw.kv.kv_cap = 0;
+            }
+        }
+        self.kv_cap = 0;
+    }
+
+    fn ensureGlobalDenseAllocated(self: *DmlxGraphEngine, needed: usize) !void {
+        var need_alloc = false;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0 and lw.kv.k_data == null) {
+                need_alloc = true;
+                break;
+            }
+        }
+        if (!need_alloc) return;
+        const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
+        const target_cap: i32 = @intCast(@min(@max(needed, INITIAL_KV_CAP), self.plan.max_kv_cap));
+        for (self.recipe.layers, 0..) |lr, li| {
+            const lw = &self.layers[li];
+            if (lw.global_idx < 0 or lw.kv.k_data != null) continue;
+            const fmt: kv_cache.KvFormat = if (self.paged_kv_enabled)
+                .bf16
+            else
+                kv_cache.KvFormat.fromBits(@intCast(self.kv_bits), @intCast(lr.head_dim));
+            lw.kv = try kv_cache.KvLayer.alloc(dev, fmt, @intCast(lr.n_kv_heads), target_cap, @intCast(lr.head_dim), 0, null, null);
+            registerKvResidency(self.rt, &lw.kv);
+        }
+        self.rt.residencyCommit();
+        self.kv_cap = @intCast(target_cap);
+    }
+
+    fn maybeEngagePagedKv(self: *DmlxGraphEngine, add_tokens: usize) !bool {
+        if (!self.paged_kv_enabled) return false;
+        if (self.paged_kv_engaged) return true;
+        if (self.kv_len + add_tokens <= self.paged_threshold) return false;
+        const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
+        if (self.paged_kv == null) {
+            if (!paged_kv_mod.ensurePagedKvStore(&self.paged_kv, &self.paged_psos, dev, .{
+                .n_layers = self.num_global,
+                .n_kv_heads = self.global_nkv,
+                .head_dim = self.global_hd,
+                .layout = .gqa_kv,
+                .index_kind = .hadamard_dc_box,
+                .max_seq = @intCast(@max(self.plan.max_kv_cap, 4096)),
+            }, 0, null, "graph_paged_kv")) return error.PagedKvInitFailed;
+        }
+        const pkv = self.paged_kv.?;
+        if (self.kv_len > 0) {
+            self.rt.syncQueue();
+            const ng: usize = self.num_global;
+            const ks = try self.allocator.alloc(vc.BufSlice, ng);
+            defer self.allocator.free(ks);
+            const vs = try self.allocator.alloc(vc.BufSlice, ng);
+            defer self.allocator.free(vs);
+            const caps = try self.allocator.alloc(u32, ng);
+            defer self.allocator.free(caps);
+            for (self.layers) |*lw| {
+                if (lw.global_idx < 0) continue;
+                const gi: usize = @intCast(lw.global_idx);
+                if (lw.kv.k_data == null or lw.kv.v_data == null or lw.kv.format != .bf16) return error.PagedKvPromoteFailed;
+                ks[gi] = .{ .buf = lw.kv.k_data, .offset = 0 };
+                vs[gi] = .{ .buf = lw.kv.v_data, .offset = 0 };
+                caps[gi] = @intCast(lw.kv.kv_cap);
+            }
+            if (!pkv.promoteFromHeadMajorSlabs(self.rt.queue().?, &self.paged_psos, ks, vs, caps, @intCast(self.kv_len), "graph_paged_promote")) {
+                return error.PagedKvPromoteFailed;
+            }
+        } else {
+            pkv.reset();
+        }
+        self.freeGlobalDenseSlabs();
+        self.paged_kv_engaged = true;
+        return true;
+    }
+
+    pub fn pagedKvActive(self: *const DmlxGraphEngine) bool {
+        return self.paged_kv_engaged and self.paged_kv != null;
+    }
+
+    pub fn reclaimIdle(self: *DmlxGraphEngine) usize {
+        self.rt.syncQueue();
+        if (self.paged_kv) |pkv| {
+            return pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
+        }
+        return 0;
+    }
+
     fn releaseInternalResources(self: *DmlxGraphEngine) void {
         self.rt.syncQueue();
+        if (self.paged_kv) |pkv| {
+            pkv.deinit();
+            self.paged_kv = null;
+        }
+        self.paged_psos.deinit();
+        self.paged_scratch.deinit();
+        self.paged_kv_engaged = false;
         self.freeScratch();
         self.rt.freeBuf(&self.dummy_norm);
         self.rt.freeBuf(&self.moe_dummy_f32);
@@ -714,10 +865,15 @@ pub const DmlxGraphEngine = struct {
 
     pub fn reset(self: *DmlxGraphEngine) void {
         self.kv_len = 0;
+        if (self.paged_kv) |pkv| pkv.reset();
+        self.paged_kv_engaged = false;
     }
 
     pub fn rollbackKv(self: *DmlxGraphEngine, new_kv_len: usize) void {
         self.kv_len = @min(self.kv_len, new_kv_len);
+        if (self.paged_kv_engaged) {
+            if (self.paged_kv) |pkv| pkv.rollbackTo(@intCast(self.kv_len));
+        }
     }
 
     fn encodeLinear(
@@ -776,14 +932,20 @@ pub const DmlxGraphEngine = struct {
 
     pub fn configureKvQuant(self: *DmlxGraphEngine, bits: u8) !void {
         const eff: u8 = if (bits == 4 or bits == 8) bits else 16;
-        if (eff == self.kv_bits and self.kv_cap > 0) return;
+        if (eff == self.kv_bits and (self.kv_cap > 0 or self.paged_kv_engaged)) return;
         self.rt.syncQueue();
+        if (self.paged_kv) |pkv| {
+            pkv.deinit();
+            self.paged_kv = null;
+        }
+        self.paged_kv_engaged = false;
         for (self.layers) |*lw| unregisterKvResidency(self.rt, &lw.kv);
         self.rt.residencyCommit();
         for (self.layers) |*lw| lw.kv.deinit();
         self.kv_bits = eff;
         self.kv_len = 0;
         self.kv_cap = 0;
+        self.updatePagedPolicy();
         try self.initKvLayers();
         self.rt.residencyCommit();
     }
@@ -801,7 +963,7 @@ pub const DmlxGraphEngine = struct {
                 @intCast(slidingRingCap(eff_sw, self.plan.max_kv_cap))
             else
                 init_global_cap;
-            const fmt: kv_cache.KvFormat = if (is_sliding != 0)
+            const fmt: kv_cache.KvFormat = if (is_sliding != 0 or self.paged_kv_enabled)
                 .bf16
             else
                 kv_cache.KvFormat.fromBits(@intCast(self.kv_bits), @intCast(lr.head_dim));
@@ -825,6 +987,8 @@ pub const DmlxGraphEngine = struct {
 
     fn ensureKvCap(self: *DmlxGraphEngine, needed: usize) !void {
         if (needed > self.plan.max_kv_cap) return error.ContextLengthExceeded;
+        if (self.paged_kv_engaged) return;
+        try self.ensureGlobalDenseAllocated(needed);
         if (needed <= self.kv_cap) return;
 
         const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
@@ -880,7 +1044,8 @@ pub const DmlxGraphEngine = struct {
         if (tokens.len == 0) return error.EmptyTokenSlice;
         try self.prefill_cancel.check();
         const cancel_chunk: usize = if (out_argmax_all == null) 512 else tokens.len;
-        const max_chunk = @min(self.plan.max_sliding_chunk, cancel_chunk);
+        const paged_cap = paged_kv_mod.storeSafePrefillCap(self.paged_kv, self.paged_kv_engaged);
+        const max_chunk = @min(@min(self.plan.max_sliding_chunk, cancel_chunk), paged_cap);
         if (tokens.len <= max_chunk) {
             return self.forwardStepSingleChunk(tokens, out_argmax_all, out_last_logits_f32);
         }
@@ -909,8 +1074,34 @@ pub const DmlxGraphEngine = struct {
     ) !u32 {
         const S = tokens.len;
         if (S == 0) return error.EmptyTokenSlice;
-        try self.ensureKvCap(self.kv_len + S);
+        if (self.kv_len + S > self.plan.max_kv_cap) return error.ContextLengthExceeded;
+        const use_paged_kv = try self.maybeEngagePagedKv(S);
+        var paged_old_sealed: u32 = 0;
+        var paged_new_blks: u32 = 0;
+        if (use_paged_kv) {
+            const pkv = self.paged_kv.?;
+            const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
+            if (self.kv_len == 0) pkv.reset();
+            var max_nh: u32 = 1;
+            for (self.recipe.layers) |lr| {
+                if (lr.n_heads > max_nh) max_nh = @intCast(lr.n_heads);
+            }
+            if (!self.paged_scratch.ensureReady(dev, max_nh, self.global_nkv, self.global_hd, @as(u32, @intCast(S)) + 16)) {
+                return error.OutOfMemory;
+            }
+            const kv_u: u32 = @intCast(self.kv_len);
+            paged_old_sealed = kv_u >> 4;
+            paged_new_blks = ((kv_u + @as(u32, @intCast(S))) >> 4) - paged_old_sealed;
+            if (paged_new_blks > 0) try pkv.prepareBlocksForSeal(paged_old_sealed, paged_new_blks);
+        } else {
+            try self.ensureKvCap(self.kv_len + S);
+        }
         try self.ensureScratch(S);
+        if (use_paged_kv and self.b_paged_q_rot.nbytes() < S * self.plan.max_q_dim * @sizeOf(u16)) {
+            self.rt.freeBuf(&self.b_paged_q_rot);
+            self.b_paged_q_rot = try self.rt.allocBuf(@max(S, self.scratch_cap_s) * self.plan.max_q_dim * @sizeOf(u16), false);
+            self.rt.residencyCommit();
+        }
 
         const H = self.recipe.hidden_size;
         const V = self.recipe.vocab_size;
@@ -924,7 +1115,16 @@ pub const DmlxGraphEngine = struct {
         @memcpy(tok_dst[0..S], tokens);
 
         var cb: ?*anyopaque = shim.c_api.dmlx_mtl_cmdbuf_create(self.rt.queue(), 0) orelse return error.CmdBufCreateFailed;
-        defer shim.release(&cb);
+        defer {
+            if (use_paged_kv) {
+                if (self.paged_kv) |pkv| {
+                    pkv.finishAsyncPrefetch() catch |err| {
+                        std.log.warn("[graph_engine] Mode B async prefetch drain failed: {}", .{err});
+                    };
+                }
+            }
+            shim.release(&cb);
+        }
         var enc: ?*anyopaque = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncoderCreateFailed;
         defer {
             if (enc) |en| {
@@ -934,7 +1134,7 @@ pub const DmlxGraphEngine = struct {
             }
         }
         var ec: shim.EncoderCache = .{};
-        const ce = vc.CmdEncoder.init(enc.?, &ec);
+        var ce = vc.CmdEncoder.init(enc.?, &ec);
 
         // 1. Token embedding gather
         {
@@ -953,6 +1153,7 @@ pub const DmlxGraphEngine = struct {
 
         for (self.recipe.layers, 0..) |lr, li| {
             const lw = &self.layers[li];
+            const use_paged_layer = use_paged_kv and lw.global_idx >= 0;
             const kv = &lw.kv;
             const kv_fmt_u: u32 = @intCast(@intFromEnum(kv.format));
             const is_sl_u: u32 = if (kv.is_sliding != 0) 1 else 0;
@@ -964,72 +1165,154 @@ pub const DmlxGraphEngine = struct {
             try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.k_proj, self.b_k.raw.mtl_buf, S);
             if (!lr.k_eq_v) try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.v_proj, self.b_v.raw.mtl_buf, S);
 
-            // Fused Q/K norm + RoPE + KvLayer write (BF16 / Q8_GS32 / Q4_GS32 + sliding ring)
-            ce.runTg(self.p_qk_rope_kv, .{
-                self.b_q.raw.mtl_buf,
-                self.b_k.raw.mtl_buf,
-                if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
-                if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                kv.k_data,
-                k_meta_buf,
-                kv.v_data,
-                v_meta_buf,
-                GraphRopeKvParams{
-                    .S = @intCast(S),
-                    .pos_start = @intCast(self.kv_len),
-                    .n_heads = @intCast(lr.n_heads),
-                    .n_kv_heads = @intCast(lr.n_kv_heads),
-                    .head_dim = @intCast(lr.head_dim),
-                    .rope_dim = @intCast(lr.rope_dim),
-                    .kv_cap = @intCast(kv.kv_cap),
-                    .has_q_norm = if (lr.has_q_norm) 1 else 0,
-                    .has_k_norm = if (lr.has_k_norm) 1 else 0,
-                    .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
-                    .k_eq_v = if (lr.k_eq_v) 1 else 0,
-                    .kv_format = kv_fmt_u,
-                    .is_sliding = is_sl_u,
-                    .eps = self.recipe.rms_norm_eps,
-                    .rope_theta = lr.rope_theta,
-                },
-            }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
-
-            // GQA causal attention: fast shared FlashAttention MMA for BF16 & Q8_GS32 on hd in {128, 256, 512}
             const eff_scale: f32 = if (lr.attn_scale > 0.0) lr.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(lr.head_dim))));
-            const gqa_ratio = lr.n_heads / lr.n_kv_heads;
-            const use_mma_attn = (kv.format == .bf16 or kv.format == .q8_gs32) and
-                (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) and
-                gqa_ratio <= 32;
-            if (use_mma_attn) {
-                const desc = pa.c_api.DmlxPrefillAttnDesc{
-                    .q_buf = self.b_q.raw.mtl_buf,
-                    .k_slab = kv.k_data,
-                    .v_slab = kv.v_data,
-                    .out_buf = self.b_attn_out.raw.mtl_buf,
-                    .k_meta = kv.k_meta,
-                    .v_meta = kv.v_meta,
-                    .kv_is_q8 = if (kv.format == .q8_gs32) 1 else 0,
-                    .S = @intCast(S),
-                    .old_kv_len = @intCast(self.kv_len),
-                    .kv_cap = @intCast(kv.kv_cap),
-                    .n_heads = @intCast(lr.n_heads),
-                    .n_kv_heads = @intCast(lr.n_kv_heads),
-                    .head_dim = @intCast(lr.head_dim),
-                    .sliding_window = @intCast(kv.sliding_window),
-                    .out_is_f16 = 0,
-                    .attn_scale = eff_scale,
-                };
-                if (pa.dmlx_prefill_attn_encode(self.attn, ce.enc, &desc) != 0) return error.MetalAttnFailed;
-                ce.reset();
+            if (use_paged_layer) {
+                const pkv = self.paged_kv.?;
+                const gi: usize = @intCast(lw.global_idx);
+                const ly = &pkv.layers[gi];
+                const scr = &self.paged_scratch;
+                const nh_u: u32 = @intCast(lr.n_heads);
+                const nkv_u: u32 = @intCast(lr.n_kv_heads);
+                const hd_u: u32 = @intCast(lr.head_dim);
+                const rows: u32 = @intCast(S);
+                const kv_u: u32 = @intCast(self.kv_len);
+                const n_sealed: u32 = kv_u >> 4;
+                const tail_len: u32 = kv_u & 15;
+                const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+                const row_kv_bytes: usize = @as(usize, nkv_u) * @as(usize, hd_u) * @sizeOf(u16);
+                const is_prefill_stage = (rows > 16);
+
+                if (is_prefill_stage) {
+                    const total_stage: u32 = tail_len + rows;
+                    const n_new_blks: u32 = total_stage >> 4;
+                    const new_tail: u32 = total_stage & 15;
+                    const stage = scr.stageBufs();
+                    pkv.encodeCopyTailToStage(enc.?, &ec, &self.paged_psos, stage, gi, tail_len);
+                    ce.runTg(self.p_qk_rope_kv, .{
+                        self.b_q.raw.mtl_buf,
+                        self.b_k.raw.mtl_buf,
+                        if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
+                        if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                        if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                        scr.b_k_stage,
+                        self.dummy_norm.raw.mtl_buf,
+                        scr.b_v_stage,
+                        self.dummy_norm.raw.mtl_buf,
+                        GraphRopeKvParams{
+                            .S = rows,
+                            .pos_start = kv_u,
+                            .n_heads = nh_u,
+                            .n_kv_heads = nkv_u,
+                            .head_dim = hd_u,
+                            .rope_dim = @intCast(lr.rope_dim),
+                            .kv_cap = 0,
+                            .has_q_norm = if (lr.has_q_norm) 1 else 0,
+                            .has_k_norm = if (lr.has_k_norm) 1 else 0,
+                            .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
+                            .k_eq_v = if (lr.k_eq_v) 1 else 0,
+                            .kv_format = 3,
+                            .is_sliding = 0,
+                            .stage_row_off = tail_len,
+                            .eps = self.recipe.rms_norm_eps,
+                            .rope_theta = lr.rope_theta,
+                        },
+                    }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_k_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_v_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+
+                    if (!pkv.encodePagedSdpaTiled(&enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, total_stage, .prefill, eff_scale, 0)) {
+                        return error.MetalAttnFailed;
+                    }
+                    ce = vc.CmdEncoder.init(enc.?, &ec);
+                    pkv.encodeSealAndSaveTailFromStage(enc.?, &ec, &self.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+                } else {
+                    const rot_byte_off: usize = @as(usize, rot_row0) * row_kv_bytes;
+                    ce.runTg(self.p_qk_rope_kv, .{
+                        self.b_q.raw.mtl_buf,
+                        self.b_k.raw.mtl_buf,
+                        if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
+                        if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                        if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                        ly.b_tail_k,
+                        self.dummy_norm.raw.mtl_buf,
+                        ly.b_tail_v,
+                        self.dummy_norm.raw.mtl_buf,
+                        GraphRopeKvParams{
+                            .S = rows,
+                            .pos_start = kv_u,
+                            .n_heads = nh_u,
+                            .n_kv_heads = nkv_u,
+                            .head_dim = hd_u,
+                            .rope_dim = @intCast(lr.rope_dim),
+                            .kv_cap = 0,
+                            .has_q_norm = if (lr.has_q_norm) 1 else 0,
+                            .has_k_norm = if (lr.has_k_norm) 1 else 0,
+                            .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
+                            .k_eq_v = if (lr.k_eq_v) 1 else 0,
+                            .kv_format = 3,
+                            .is_sliding = 0,
+                            .stage_row_off = tail_len,
+                            .eps = self.recipe.rms_norm_eps,
+                            .rope_theta = lr.rope_theta,
+                        },
+                    }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(ly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(ly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(ly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(ly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+
+                    if (!pkv.encodePagedSdpaTiled(&enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, ly.b_tail_k, rot_byte_off, ly.b_tail_v, rot_byte_off, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, tail_len + rows, .verify_chain, eff_scale, 0)) {
+                        return error.MetalAttnFailed;
+                    }
+                    ce = vc.CmdEncoder.init(enc.?, &ec);
+                    const total_tail: u32 = tail_len + rows;
+                    pkv.encodeSealAndShiftTailInPlace(enc.?, &ec, &self.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+                }
             } else {
-                ce.runTg(self.p_gqa_attn, .{
+                // Fused Q/K norm + RoPE + KvLayer write (BF16 / Q8_GS32 / Q4_GS32 + sliding ring)
+                ce.runTg(self.p_qk_rope_kv, .{
                     self.b_q.raw.mtl_buf,
+                    self.b_k.raw.mtl_buf,
+                    if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
+                    if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                    if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
                     kv.k_data,
                     k_meta_buf,
                     kv.v_data,
                     v_meta_buf,
-                    self.b_attn_out.raw.mtl_buf,
-                    GraphAttnParams{
+                    GraphRopeKvParams{
+                        .S = @intCast(S),
+                        .pos_start = @intCast(self.kv_len),
+                        .n_heads = @intCast(lr.n_heads),
+                        .n_kv_heads = @intCast(lr.n_kv_heads),
+                        .head_dim = @intCast(lr.head_dim),
+                        .rope_dim = @intCast(lr.rope_dim),
+                        .kv_cap = @intCast(kv.kv_cap),
+                        .has_q_norm = if (lr.has_q_norm) 1 else 0,
+                        .has_k_norm = if (lr.has_k_norm) 1 else 0,
+                        .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
+                        .k_eq_v = if (lr.k_eq_v) 1 else 0,
+                        .kv_format = kv_fmt_u,
+                        .is_sliding = is_sl_u,
+                        .eps = self.recipe.rms_norm_eps,
+                        .rope_theta = lr.rope_theta,
+                    },
+                }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
+
+                // GQA causal attention: fast shared FlashAttention MMA for BF16 & Q8_GS32 on hd in {128, 256, 512}
+                const gqa_ratio = lr.n_heads / lr.n_kv_heads;
+                const use_mma_attn = (kv.format == .bf16 or kv.format == .q8_gs32) and
+                    (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) and
+                    gqa_ratio <= 32;
+                if (use_mma_attn) {
+                    const desc = pa.c_api.DmlxPrefillAttnDesc{
+                        .q_buf = self.b_q.raw.mtl_buf,
+                        .k_slab = kv.k_data,
+                        .v_slab = kv.v_data,
+                        .out_buf = self.b_attn_out.raw.mtl_buf,
+                        .k_meta = kv.k_meta,
+                        .v_meta = kv.v_meta,
+                        .kv_is_q8 = if (kv.format == .q8_gs32) 1 else 0,
                         .S = @intCast(S),
                         .old_kv_len = @intCast(self.kv_len),
                         .kv_cap = @intCast(kv.kv_cap),
@@ -1037,11 +1320,33 @@ pub const DmlxGraphEngine = struct {
                         .n_kv_heads = @intCast(lr.n_kv_heads),
                         .head_dim = @intCast(lr.head_dim),
                         .sliding_window = @intCast(kv.sliding_window),
-                        .kv_format = kv_fmt_u,
-                        .is_sliding = is_sl_u,
-                        .scale = eff_scale,
-                    },
-                }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 32, 1, 1 });
+                        .out_is_f16 = 0,
+                        .attn_scale = eff_scale,
+                    };
+                    if (pa.dmlx_prefill_attn_encode(self.attn, ce.enc, &desc) != 0) return error.MetalAttnFailed;
+                    ce.reset();
+                } else {
+                    ce.runTg(self.p_gqa_attn, .{
+                        self.b_q.raw.mtl_buf,
+                        kv.k_data,
+                        k_meta_buf,
+                        kv.v_data,
+                        v_meta_buf,
+                        self.b_attn_out.raw.mtl_buf,
+                        GraphAttnParams{
+                            .S = @intCast(S),
+                            .old_kv_len = @intCast(self.kv_len),
+                            .kv_cap = @intCast(kv.kv_cap),
+                            .n_heads = @intCast(lr.n_heads),
+                            .n_kv_heads = @intCast(lr.n_kv_heads),
+                            .head_dim = @intCast(lr.head_dim),
+                            .sliding_window = @intCast(kv.sliding_window),
+                            .kv_format = kv_fmt_u,
+                            .is_sliding = is_sl_u,
+                            .scale = eff_scale,
+                        },
+                    }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 32, 1, 1 });
+                }
             }
 
             // O-projection + optional post-attention norm + residual add
@@ -1108,6 +1413,11 @@ pub const DmlxGraphEngine = struct {
         shim.release(&enc);
         if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "graph_engine") != 0) {
             return error.MetalCommandFailed;
+        }
+        if (use_paged_kv) {
+            const pkv = self.paged_kv.?;
+            if (paged_new_blks > 0) try pkv.notifyBlocksSealed(paged_old_sealed, paged_new_blks);
+            pkv.committed_tokens = @intCast(self.kv_len + S);
         }
         self.kv_len += S;
 
@@ -2441,4 +2751,33 @@ test "DmlxGraphEngine KvLayer sliding-window ring wraparound and Q8/Q4 quantizat
     const cos4 = dot4 / (@sqrt(nb) * @sqrt(n4));
     try std.testing.expect(cos8 > 0.999);
     try std.testing.expect(cos4 > 0.99);
+
+    // PagedKvStore promotion on global layer 1 (hd=128) past threshold + rollback + reset parity.
+    eng.paged_threshold = 16;
+    try eng.configureKvQuant(16);
+    try eng.configureKvQuant(8);
+    try std.testing.expect(eng.paged_kv_enabled);
+    _ = try eng.forwardStep(seq[0..12], null, null);
+    try std.testing.expect(!eng.pagedKvActive());
+    _ = try eng.forwardStep(seq[12..39], null, null);
+    try std.testing.expect(eng.pagedKvActive());
+    var l_paged: [V]f32 = undefined;
+    const t_paged = try eng.forwardStep(seq[39..40], null, &l_paged);
+    try std.testing.expectEqual(t_bf16, t_paged);
+    var dotp: f64 = 0;
+    var np: f64 = 0;
+    for (0..V) |v| {
+        dotp += @as(f64, l_bf16_chunked[v]) * @as(f64, l_paged[v]);
+        np += @as(f64, l_paged[v]) * @as(f64, l_paged[v]);
+    }
+    try std.testing.expect(dotp / (@sqrt(nb) * @sqrt(np)) > 0.998);
+
+    // Rollback + re-decode produces identical logits on PagedKvStore.
+    eng.rollbackKv(39);
+    var l_paged_rb: [V]f32 = undefined;
+    const t_paged_rb = try eng.forwardStep(seq[39..40], null, &l_paged_rb);
+    try std.testing.expectEqual(t_paged, t_paged_rb);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(l_paged[v], l_paged_rb[v], 1e-3);
+    eng.reset();
+    try std.testing.expect(!eng.pagedKvActive());
 }

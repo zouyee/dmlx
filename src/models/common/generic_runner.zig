@@ -81,6 +81,10 @@ pub const GenericNativeRunner = struct {
         self.spec.disable();
     }
 
+    pub fn reclaimIdle(self: *GenericNativeRunner) usize {
+        return self.engine.reclaimIdle();
+    }
+
     pub fn setCancelFlag(self: *GenericNativeRunner, flag: ?*const std.atomic.Value(bool)) void {
         self.engine.prefill_cancel.set(flag);
     }
@@ -200,6 +204,7 @@ pub const GenericNativeRunner = struct {
     ) !generation.ModelVTable {
         const Adapter = adapter_mod.NativeModelAdapter(GenericNativeRunner, void, .{
             .max_batch_slots = 1,
+            .paged_kv_offload = true,
             .configure_speculative = &configureSpeculativeHook,
         });
         const l0 = recipe.layers[0];

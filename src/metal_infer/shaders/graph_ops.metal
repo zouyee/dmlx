@@ -74,12 +74,12 @@ kernel void graph_rmsnorm_bf16(
 
 struct GraphRopeKvParams {
     uint S, pos_start, n_heads, n_kv_heads, head_dim, rope_dim, kv_cap;
-    uint has_q_norm, has_k_norm, unit_offset, k_eq_v, kv_format, is_sliding, _pad0;
+    uint has_q_norm, has_k_norm, unit_offset, k_eq_v, kv_format, is_sliding, stage_row_off;
     float eps, rope_theta;
 };
 
 // Writes one FP32 vector from `vec[0..hd]` into `metal_kv_cache.KvLayer` binary layout
-// (`kv_format`: 0=BF16, 1=Q4_GS32, 2=Q8_GS32). TG size must be 256 (8 simdgroups).
+// (`kv_format`: 0=BF16, 1=Q4_GS32, 2=Q8_GS32, 3=PagedKvStore token-major BF16 stage/tail).
 static inline void graph_write_kv_slot(
     const threadgroup float* vec,
     device uchar* data_raw,
@@ -91,6 +91,11 @@ static inline void graph_write_kv_slot(
     uint kv_format,
     uint tid
 ) {
+    if (kv_format == 3u) {
+        device bfloat16_t* dst = reinterpret_cast<device bfloat16_t*>(data_raw) + ((ulong)slot * (ulong)kv_cap + (ulong)h) * (ulong)hd;
+        for (uint d = tid; d < hd; d += 256u) dst[d] = bfloat16_t(vec[d]);
+        return;
+    }
     const ulong sidx = (ulong)h * (ulong)kv_cap + (ulong)slot;
     if (kv_format == 0u) {
         device bfloat16_t* dst = reinterpret_cast<device bfloat16_t*>(data_raw) + sidx * (ulong)hd;
@@ -148,7 +153,8 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     if (!is_q && h >= p.n_kv_heads) return;
 
     const uint hd = p.head_dim, pos = p.pos_start + s;
-    const uint slot = (p.is_sliding != 0u) ? (pos % p.kv_cap) : pos;
+    const uint slot = (p.kv_format == 3u) ? (p.stage_row_off + s) : ((p.is_sliding != 0u) ? (pos % p.kv_cap) : pos);
+    const uint kv_stride = (p.kv_format == 3u) ? p.n_kv_heads : p.kv_cap;
     const float w_bias = (p.unit_offset != 0u) ? 1.0f : 0.0f;
     threadgroup float tg_vec[512], tg_ss[8];
 
@@ -158,7 +164,7 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (!is_q && p.k_eq_v != 0u) {
-        graph_write_kv_slot(tg_vec, v_data, v_meta, h, slot, p.kv_cap, hd, p.kv_format, tid);
+        graph_write_kv_slot(tg_vec, v_data, v_meta, h, slot, kv_stride, hd, p.kv_format, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -188,13 +194,13 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     if (is_q) {
         for (uint d = tid; d < hd; d += 256u) vec_ptr[d] = bfloat16_t(tg_vec[d]);
     } else {
-        graph_write_kv_slot(tg_vec, k_data, k_meta, h, slot, p.kv_cap, hd, p.kv_format, tid);
+        graph_write_kv_slot(tg_vec, k_data, k_meta, h, slot, kv_stride, hd, p.kv_format, tid);
         if (p.k_eq_v == 0u) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const device bfloat16_t* vp = v_buf + base_off;
             for (uint d = tid; d < hd; d += 256u) tg_vec[d] = float(vp[d]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            graph_write_kv_slot(tg_vec, v_data, v_meta, h, slot, p.kv_cap, hd, p.kv_format, tid);
+            graph_write_kv_slot(tg_vec, v_data, v_meta, h, slot, kv_stride, hd, p.kv_format, tid);
         }
     }
 }
