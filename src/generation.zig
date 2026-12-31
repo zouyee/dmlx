@@ -227,8 +227,6 @@ pub const StopProtocol = struct {
 
 /// Cohesive model lifecycle & cache hooks exposed through `ModelVTable.lifecycle`.
 pub const LifecycleOps = struct {
-    /// True when the model owns its KV/recurrent state internally.
-    internal_cache: bool = true,
     /// True when long contexts are backed by `PagedKvStore` NVMe tiering (Mode B).
     paged_kv_offload: bool = false,
     /// Optional speculative/native-Metal startup hook invoked by ServerState at startup.
@@ -288,17 +286,6 @@ pub const VisionOps = struct {
     processImage: *const fn (ctx: *anyopaque, image: VisionImage) anyerror!VisionImageOut,
     /// Vision prefill: returns last-position f32 logits `[1, 1, vocab]` (owned).
     prefill: *const fn (ctx: *anyopaque, ids: []const u32, vision: VisionData) anyerror!HostTensor,
-};
-
-pub const GenerateConfig = struct {
-    max_tokens: usize = 256,
-    temperature: f32 = 0.8,
-    top_k: usize = 50,
-    top_p: f32 = 1.0,
-    stop_tokens: []const u32 = &.{},
-    seed: u64 = 0,
-    repetition_penalty: f32 = 1.0,
-    cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 pub fn isStopToken(token: u32, stop_tokens: []const u32) bool {

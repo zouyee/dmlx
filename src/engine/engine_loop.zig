@@ -17,7 +17,6 @@ const runtime_config = @import("../runtime_config.zig");
 const metrics_mod = @import("../server/metrics.zig");
 
 const ModelVTable = generation_mod.ModelVTable;
-const GenerateConfig = generation_mod.GenerateConfig;
 const RequestState = request_state.RequestState;
 const RequestQueue = request_queue.RequestQueue;
 const EmbedQueue = @import("embed_queue.zig").EmbedQueue;
@@ -60,27 +59,24 @@ pub fn ticksToNs(ticks: u64) u64 {
 }
 
 fn requestPhases(req: *const RequestState, end_ticks: u64) [metrics_mod.phase_names.len]?u64 {
-    const queued: u64 = @intCast(req.queued_time_ns);
-    const start: u64 = @intCast(req.start_time_ns);
+    const queued = req.queued_time_ns;
+    const start = req.start_time_ns;
     const first = req.first_token_ticks;
-    const speculative = req.mtp_phase_ns[0] + req.mtp_phase_ns[1] + req.mtp_phase_ns[2] > 0;
     return .{
         if (queued > 0 and start >= queued) ticksToNs(start - queued) else null,
         if (first >= start and start > 0) ticksToNs(first - start) else null,
         if (first > 0 and end_ticks >= first) ticksToNs(end_ticks - first) else null,
-        if (speculative) req.mtp_phase_ns[0] else null,
-        if (speculative) req.mtp_phase_ns[1] else null,
-        if (speculative) req.mtp_phase_ns[2] else null,
+        null,
+        null,
+        null,
     };
 }
 
 pub const EngineConfig = struct {
     allocator: std.mem.Allocator,
-    io: std.Io,
     request_queue: *RequestQueue,
     model: ModelVTable,
     tokenizer: root.tokenizer.TokenizerStrategy,
-    max_batch_size: usize = 8,
     speculative_mtp: ?usize = null,
     spec_max_batch: ?usize = null,
     system_pressure: ?*const std.atomic.Value(u8) = null,
@@ -89,12 +85,10 @@ pub const EngineConfig = struct {
 
 pub const EngineLoop = struct {
     allocator: std.mem.Allocator,
-    io: std.Io,
     request_queue: *RequestQueue,
     model: ModelVTable,
     tokenizer: root.tokenizer.TokenizerStrategy,
     running: std.atomic.Value(bool),
-    max_batch_size: usize,
     pending_serial: std.ArrayList(*RequestState) = .empty,
     pending_head: usize = 0,
     speculative_mtp: ?usize,
@@ -116,12 +110,10 @@ pub const EngineLoop = struct {
         const base_fp = memory_mod.getProcessFootprintBytes();
         return .{
             .allocator = config.allocator,
-            .io = config.io,
             .request_queue = config.request_queue,
             .model = config.model,
             .tokenizer = config.tokenizer,
             .running = std.atomic.Value(bool).init(true),
-            .max_batch_size = config.max_batch_size,
             .speculative_mtp = config.speculative_mtp,
             .spec_max_batch = config.spec_max_batch,
             .embed_queue = config.embed_queue,
@@ -195,10 +187,6 @@ pub const EngineLoop = struct {
         return runtime_config.specMaxBatchSlotsWithFootprint(self.spec_max_batch, cap, self.base_footprint_bytes);
     }
 
-    pub fn canAdmitConcurrentSlotForTokens(self: *EngineLoop, prompt_tokens: usize) bool {
-        return self.canAdmitConcurrentSlotWithReserve(prompt_tokens, 0);
-    }
-
     pub fn canAdmitConcurrentSlotWithReserve(self: *EngineLoop, prompt_tokens: usize, reserved_bytes: usize) bool {
         if (self.system_pressure) |p| {
             if (p.load(.acquire) >= @intFromEnum(memory_mod.PressureLevel.warn)) {
@@ -235,6 +223,27 @@ pub const EngineLoop = struct {
         return req;
     }
 
+    fn drainQueueToPending(self: *EngineLoop, inline_on_oom: bool) !usize {
+        const drained = try self.request_queue.drainAll(self.allocator);
+        defer self.allocator.free(drained);
+        for (drained) |req| {
+            if (req.isCancelled()) {
+                req.completion.deliverError("Request cancelled");
+                req.markEngineDone();
+                continue;
+            }
+            self.pending_serial.append(self.allocator, req) catch {
+                if (inline_on_oom) {
+                    self.processRequest(req);
+                } else {
+                    req.completion.deliverError("Engine queue OOM");
+                    req.markEngineDone();
+                }
+            };
+        }
+        return drained.len;
+    }
+
     pub fn run(self: *EngineLoop) void {
         if (self.model.native_decode) |nd| {
             if (nd.batch) |nb| {
@@ -254,35 +263,23 @@ pub const EngineLoop = struct {
 
         while (self.running.load(.acquire) and !g_shutdown_requested.load(.acquire)) {
             self.drainEmbedTasks();
-            const new_requests = self.request_queue.drainAll(self.allocator) catch {
+            const n_new = self.drainQueueToPending(true) catch {
                 threadSleepMs(1);
                 continue;
             };
-            defer self.allocator.free(new_requests);
-
-            for (new_requests) |req| {
-                if (req.isCancelled()) {
-                    req.completion.deliverError(self.io, "Request cancelled");
-                    req.markEngineDone();
-                    continue;
-                }
-                self.pending_serial.append(self.allocator, req) catch {
-                    self.processRequest(req);
-                };
-            }
             while (self.pending_head < self.pending_serial.items.len) {
                 if (!self.running.load(.acquire) or g_shutdown_requested.load(.acquire)) break;
                 self.drainEmbedTasks();
                 const req = self.popPendingSerial() orelse break;
                 if (req.isCancelled()) {
-                    req.completion.deliverError(self.io, "Request cancelled");
+                    req.completion.deliverError("Request cancelled");
                     req.markEngineDone();
                     continue;
                 }
                 self.processRequest(req);
             }
 
-            if (new_requests.len == 0) {
+            if (n_new == 0) {
                 const expected = self.request_queue.loadWakeCounter();
                 const embed_empty = if (self.embed_queue) |eq| eq.isEmpty() else true;
                 if (self.request_queue.isEmpty() and embed_empty) {
@@ -294,14 +291,14 @@ pub const EngineLoop = struct {
         if (self.request_queue.drainAll(self.allocator)) |queued| {
             defer self.allocator.free(queued);
             for (queued) |req| {
-                req.completion.deliverError(self.io, "Server shutting down");
+                req.completion.deliverError("Server shutting down");
                 req.markEngineDone();
             }
         } else |err| {
             std.log.warn("EngineLoop: shutdown request_queue drain failed: {}", .{err});
         }
         while (self.popPendingSerial()) |req| {
-            req.completion.deliverError(self.io, "Server shutting down");
+            req.completion.deliverError("Server shutting down");
             req.markEngineDone();
         }
         self.failEmbedTasks(error.ServerShuttingDown);
@@ -338,33 +335,33 @@ pub const EngineLoop = struct {
         var already_released = false;
         defer if (!already_released) req.markEngineDone();
         const engine_start = std.c.mach_absolute_time();
-        req.start_time_ns = @intCast(engine_start);
-        const queue_wait_ms = @as(f64, @floatFromInt(ticksToNs(engine_start -| @as(u64, @intCast(req.queued_time_ns))))) / 1e6;
+        req.start_time_ns = engine_start;
+        const queue_wait_ms = @as(f64, @floatFromInt(ticksToNs(engine_start -| req.queued_time_ns))) / 1e6;
         std.log.info("[Engine] Request {d} dequeued, queue_wait={d:.1}ms", .{ req.id, queue_wait_ms });
         if (req.guided_json_schema != null and req.vision != null) {
-            req.completion.deliverError(self.io, "response_format is not supported with image input");
+            req.completion.deliverError("response_format is not supported with image input");
             return;
         }
 
-        const gen_config = GenerateConfig{
-            .max_tokens = req.max_tokens,
-            .temperature = req.temperature,
-            .top_k = req.top_k,
-            .top_p = req.top_p,
-            .seed = req.seed,
-            .stop_tokens = req.stop_tokens,
-            .cancel_flag = &req.cancel_requested,
-        };
-
         if (req.guided_json_schema != null) {
-            self.processGuidedRequest(req);
+            self.runGuided(req) catch |err| handleDecodeError(req, err, false, "guided", "Guided generation failed");
         } else if (req.vision != null) {
-            self.processVisionRequest(req, gen_config);
+            self.runVisionDecode(req) catch |err| handleDecodeError(req, err, false, "vision", "Vision decode failed");
         } else {
-            self.processNativeDecodeRequest(req, gen_config, &already_released);
+            self.processNativeDecodeRequest(req, &already_released);
         }
 
-        if (!already_released) logRequestCompletion(self.io, req);
+        if (!already_released) logRequestCompletion(req);
+    }
+
+    fn handleDecodeError(req: *RequestState, err: anyerror, already_released: bool, comptime label: []const u8, client_msg: []const u8) void {
+        if (err == error.RequestCancelled) {
+            std.log.info("EngineLoop: " ++ label ++ " request {d} cancelled during prefill", .{req.id});
+            if (!already_released and !req.completion.isDone()) req.completion.deliverError("Request cancelled");
+            return;
+        }
+        std.log.err("EngineLoop: " ++ label ++ " decode failed: {}", .{err});
+        if (!already_released and !req.completion.isDone()) req.completion.deliverError(client_msg);
     }
 
     /// Borrowed slice valid until the next `rowTokenSlice` call (zero heap alloc on steady state).
@@ -383,15 +380,7 @@ pub const EngineLoop = struct {
         const full_text = self.tokenizer.decode(tokens, self.allocator) catch "";
         defer self.allocator.free(full_text);
         const cut = if (req.stop_strings) |strings| stop_matcher_mod.firstStopIndex(full_text, strings) else null;
-        req.completion.deliverToken(self.io, 0, full_text[0 .. cut orelse full_text.len], true, reason);
-    }
-
-    pub fn initSampler(req: *RequestState) void {
-        req.sampler = SamplerConfig.init(req.seed);
-        req.sampler.temperature = req.temperature;
-        req.sampler.top_k = req.top_k;
-        req.sampler.top_p = req.top_p;
-        req.sampler.repetition_penalty = req.repetition_penalty;
+        req.completion.deliverToken(0, full_text[0 .. cut orelse full_text.len], true, reason);
     }
 
     fn streamTokenSlice(self: *EngineLoop, req: *RequestState, token: u32, is_final: bool) []const u8 {
@@ -424,35 +413,9 @@ pub const EngineLoop = struct {
         return .{ .nd = nd, .ptr = self.model.ptr };
     }
 
-    fn processNativeDecodeRequest(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig, already_released: *bool) void {
-        self.runNativeDecode(req, gen_config, already_released) catch |err| {
-            if (err == error.RequestCancelled) {
-                std.log.info("EngineLoop: request {d} cancelled during prefill", .{req.id});
-                if (!already_released.* and !req.completion.isDone(self.io)) {
-                    req.completion.deliverError(self.io, "Request cancelled");
-                }
-                return;
-            }
-            std.log.err("EngineLoop: native decode failed: {}", .{err});
-            if (!already_released.* and !req.completion.isDone(self.io)) {
-                req.completion.deliverError(self.io, "Native decode failed");
-            }
-        };
-    }
-
-    fn processVisionRequest(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig) void {
-        self.runVisionDecode(req, gen_config) catch |err| {
-            if (err == error.RequestCancelled) {
-                std.log.info("EngineLoop: vision request {d} cancelled during prefill", .{req.id});
-                if (!req.completion.isDone(self.io)) {
-                    req.completion.deliverError(self.io, "Request cancelled");
-                }
-                return;
-            }
-            std.log.err("EngineLoop: vision decode failed: {}", .{err});
-            if (!req.completion.isDone(self.io)) {
-                req.completion.deliverError(self.io, "Vision decode failed");
-            }
+    fn processNativeDecodeRequest(self: *EngineLoop, req: *RequestState, already_released: *bool) void {
+        self.runNativeDecode(req, already_released) catch |err| {
+            handleDecodeError(req, err, already_released.*, "native", "Native decode failed");
         };
     }
 
@@ -460,7 +423,6 @@ pub const EngineLoop = struct {
         self: *EngineLoop,
         req: *RequestState,
         logits: anytype,
-        gen_config: GenerateConfig,
         prng: *std.Random.DefaultPrng,
         rep_ctx: ?[]const u32,
     ) !u32 {
@@ -471,11 +433,11 @@ pub const EngineLoop = struct {
             else
                 try req.sampler.sampleSliceInPlace(logits, self.allocator);
         }
-        if (gen_config.temperature <= 0.0) return sampling_mod.argmaxSlice(logits);
-        return sampling_mod.sampleFastF32(logits, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
+        if (req.temperature <= 0.0) return sampling_mod.argmaxSlice(logits);
+        return sampling_mod.sampleFastF32(logits, req.temperature, req.top_k, req.top_p, prng.random());
     }
 
-    fn runVisionDecode(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig) !void {
+    fn runVisionDecode(self: *EngineLoop, req: *RequestState) !void {
         const vision_ops = self.model.vision orelse return error.VisionNotSupported;
         const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
         const vision = req.vision orelse return error.VisionNotSupported;
@@ -489,30 +451,27 @@ pub const EngineLoop = struct {
         defer logits_tensor.deinit();
         const first_logits = try logits_tensor.dataSlice(f32);
 
-        var prng = std.Random.DefaultPrng.init(gen_config.seed);
-        if (use_rep_penalty) initSampler(req);
+        var prng = std.Random.DefaultPrng.init(req.seed);
         const first_tok = try self.sampleWithOptionalRepPenalty(
             req,
             first_logits,
-            gen_config,
             &prng,
             if (use_rep_penalty) req.prompt_tokens else null,
         );
 
-        try self.runSingleSlotDecodeLoop(req, gen_config, nd, first_tok, &prng, null);
+        try self.runSingleSlotDecodeLoop(req, nd, first_tok, &prng, null);
     }
 
     fn runSingleSlotDecodeLoop(
         self: *EngineLoop,
         req: *RequestState,
-        gen_config: GenerateConfig,
         nd: *const generation_mod.NativeDecodeOps,
         first_tok: u32,
         prng: *std.Random.DefaultPrng,
         existing_logits_buf: ?[]f32,
     ) !void {
         const use_rep_penalty = req.repetition_penalty > 0.0 and req.repetition_penalty != 1.0;
-        const greedy = gen_config.temperature <= 0.0;
+        const greedy = req.temperature <= 0.0;
         const use_spec = !use_rep_penalty and greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
         const use_spec_sampled = !use_rep_penalty and !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
         const need_logits = use_rep_penalty or (!greedy and !use_spec_sampled);
@@ -538,16 +497,16 @@ pub const EngineLoop = struct {
 
         while (true) {
             if (use_rep_penalty) try rep_ctx.appendSlice(self.allocator, emit_buf[0..emit_count]);
-            if (try self.emitNativeBurst(req, emit_buf[0..emit_count], &next_tok)) return;
+            if (try self.emitNativeBurst(req, emit_buf[0..emit_count], false, &next_tok)) return;
 
             if (use_spec) {
                 emit_count = try nd.stepSpeculative.?(self.model.ptr, next_tok, &emit_buf);
                 if (emit_count == 0) return error.NativeSpeculativeEmpty;
             } else if (use_spec_sampled) {
                 emit_count = try nd.stepSpeculativeSampled.?(self.model.ptr, next_tok, .{
-                    .temperature = gen_config.temperature,
-                    .top_k = gen_config.top_k,
-                    .top_p = gen_config.top_p,
+                    .temperature = req.temperature,
+                    .top_k = req.top_k,
+                    .top_p = req.top_p,
                     .rand = prng.random(),
                 }, &emit_buf);
                 if (emit_count == 0) return error.NativeSpeculativeEmpty;
@@ -558,7 +517,6 @@ pub const EngineLoop = struct {
                     tok = try self.sampleWithOptionalRepPenalty(
                         req,
                         logits_buf.?,
-                        gen_config,
                         prng,
                         if (use_rep_penalty) rep_ctx.items else null,
                     );
@@ -571,28 +529,16 @@ pub const EngineLoop = struct {
 
     fn tryPopNativeBatchCandidate(self: *EngineLoop, allow_sampled: bool, reserved_bytes: usize) ?*RequestState {
         if (!self.request_queue.isEmpty()) {
-            const drained = self.request_queue.drainAll(self.allocator) catch null;
-            if (drained) |reqs| {
-                defer self.allocator.free(reqs);
-                for (reqs) |r| {
-                    if (r.isCancelled()) {
-                        r.completion.deliverError(self.io, "Request cancelled");
-                        r.markEngineDone();
-                        continue;
-                    }
-                    self.pending_serial.append(self.allocator, r) catch {
-                        r.completion.deliverError(self.io, "Engine queue OOM");
-                        r.markEngineDone();
-                    };
-                }
-            }
+            _ = self.drainQueueToPending(false) catch |err| {
+                std.log.warn("EngineLoop: batch candidate queue drain failed: {}", .{err});
+            };
         }
         var i: usize = self.pending_head;
         while (i < self.pending_serial.items.len) {
             const cand = self.pending_serial.items[i];
             if (cand.isCancelled()) {
                 _ = self.pending_serial.orderedRemove(i);
-                cand.completion.deliverError(self.io, "Request cancelled");
+                cand.completion.deliverError("Request cancelled");
                 cand.markEngineDone();
                 continue;
             }
@@ -602,7 +548,7 @@ pub const EngineLoop = struct {
                     continue;
                 }
                 const picked = if (i == self.pending_head) self.popPendingSerial().? else self.pending_serial.orderedRemove(i);
-                picked.start_time_ns = @intCast(std.c.mach_absolute_time());
+                picked.start_time_ns = std.c.mach_absolute_time();
                 return picked;
             }
             i += 1;
@@ -612,7 +558,7 @@ pub const EngineLoop = struct {
 
     /// Emit a burst of 1..MAX_NATIVE_SPEC_EMIT tokens for `req`, batching
     /// streaming TokenEvents into a single spinlock + ulock wakeup.
-    fn emitNativeBurst(self: *EngineLoop, req: *RequestState, tokens: []const u32, last_tok: *u32) !bool {
+    fn emitNativeBurst(self: *EngineLoop, req: *RequestState, tokens: []const u32, extra_stop: bool, last_tok: *u32) !bool {
         var ev_buf: [generation_mod.MAX_NATIVE_SPEC_EMIT]TokenEvent = undefined;
         var n_ev: usize = 0;
         errdefer for (ev_buf[0..n_ev]) |*ev| ev.deinit(req.completion.allocator);
@@ -622,7 +568,7 @@ pub const EngineLoop = struct {
             if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
             req.token_count += 1;
 
-            const is_stop = generation_mod.isStopToken(tok, req.stop_tokens);
+            const is_stop = extra_stop or generation_mod.isStopToken(tok, req.stop_tokens);
             var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
             try req.generated_tokens.append(self.allocator, tok);
 
@@ -654,7 +600,7 @@ pub const EngineLoop = struct {
 
     fn emitNativeToken(self: *EngineLoop, req: *RequestState, tok: u32) !bool {
         var dummy = tok;
-        return self.emitNativeBurst(req, &.{tok}, &dummy);
+        return self.emitNativeBurst(req, &.{tok}, false, &dummy);
     }
 
     fn recordCachedPromptTokens(self: *EngineLoop, nd: *const generation_mod.NativeDecodeOps, req: *RequestState, slot: usize) void {
@@ -683,10 +629,6 @@ pub const EngineLoop = struct {
             return sampling_mod.sampleFastF32(logits_buf.*.?, req.temperature, req.top_k, req.top_p, prng.random());
         }
         return batch.prefillSlot(self.model.ptr, slot, req.prompt_tokens);
-    }
-
-    fn chunkPrefillTokenLimit() usize {
-        return runtime_config.chunkPrefillTokenLimit();
     }
 
     /// 64-bit FNV-1a fingerprint of the leading prompt prefix (up to 256 tokens)
@@ -753,39 +695,60 @@ pub const EngineLoop = struct {
         const spec_limit = self.effectiveSpecMaxBatch(batch.max_slots);
         const max_slots: usize = @min(spec_limit.max_slots, MAX_SPEC_BATCH);
         const allow_sampled = (batch.stepBatchSpeculativeSampled != null);
-        const chunk_limit: usize = if (batch.prefillSlotChunk != null) chunkPrefillTokenLimit() else 0;
+        const chunk_limit: usize = if (batch.prefillSlotChunk != null) runtime_config.chunkPrefillTokenLimit() else 0;
         defer metrics_mod.global.setActiveBatchSlots(0);
+
+        const SlotState = struct {
+            req: ?*RequestState = null,
+            owned: bool = false,
+            phase: SlotPhase = .empty,
+            prefill_off: usize = 0,
+            anchor: u32 = 0,
+            prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0),
+        };
 
         const SessionState = struct {
             loop: *EngineLoop,
             nd: *const generation_mod.NativeDecodeOps,
             batch: *const generation_mod.NativeBatchOps,
             initial_released: *bool,
-            reqs: [MAX_SPEC_BATCH]?*RequestState = .{null} ** MAX_SPEC_BATCH,
-            owned: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH,
-            phase: [MAX_SPEC_BATCH]SlotPhase = .{.empty} ** MAX_SPEC_BATCH,
-            prefill_off: [MAX_SPEC_BATCH]usize = .{0} ** MAX_SPEC_BATCH,
-            anchors: [MAX_SPEC_BATCH]u32 = .{0} ** MAX_SPEC_BATCH,
-            prngs: [MAX_SPEC_BATCH]std.Random.DefaultPrng = undefined,
+            slots: [MAX_SPEC_BATCH]SlotState = .{SlotState{}} ** MAX_SPEC_BATCH,
             logits_buf: ?[]f32 = null,
 
             fn releaseSlot(st: *@This(), s: usize, err_msg: ?[]const u8) void {
-                const r = st.reqs[s] orelse return;
+                const sl = &st.slots[s];
+                const r = sl.req orelse return;
                 st.batch.releaseSlot(st.loop.model.ptr, s);
                 if (err_msg) |msg| {
-                    if (!r.completion.isDone(st.loop.io)) r.completion.deliverError(st.loop.io, msg);
+                    if (!r.completion.isDone()) r.completion.deliverError(msg);
                 }
-                if (st.owned[s]) {
-                    if (err_msg == null) logRequestCompletion(st.loop.io, r);
+                if (sl.owned) {
+                    if (err_msg == null) logRequestCompletion(r);
                     r.markEngineDone();
                 } else if (!st.initial_released.*) {
                     st.initial_released.* = true;
-                    logRequestCompletion(st.loop.io, r);
+                    logRequestCompletion(r);
                     r.markEngineDone();
                 }
-                st.reqs[s] = null;
-                st.phase[s] = .empty;
-                st.prefill_off[s] = 0;
+                sl.req = null;
+                sl.phase = .empty;
+                sl.prefill_off = 0;
+            }
+
+            fn enterDecoding(st: *@This(), s: usize, r: *RequestState, owned: bool, first_tok: u32, propagate_err: bool) !void {
+                const sl = &st.slots[s];
+                sl.req = r;
+                sl.owned = owned;
+                sl.phase = .decoding;
+                sl.prefill_off = r.prompt_tokens.len;
+                sl.anchor = first_tok;
+                if (propagate_err) {
+                    if (try st.loop.emitNativeToken(r, first_tok)) st.releaseSlot(s, null);
+                } else if (st.loop.emitNativeToken(r, first_tok)) |done| {
+                    if (done) st.releaseSlot(s, null);
+                } else |_| {
+                    st.releaseSlot(s, "Failed to deliver token");
+                }
             }
 
             fn admitAndPrefill(
@@ -807,7 +770,7 @@ pub const EngineLoop = struct {
                         if (handed_off[j]) continue;
                         if (ok_mask[j]) st.batch.releaseSlot(st.loop.model.ptr, admit_slots[j]);
                         if (admit_owned[j]) {
-                            admit_reqs[j].completion.deliverError(st.loop.io, "Native batch prefill failed");
+                            admit_reqs[j].completion.deliverError("Native batch prefill failed");
                             admit_reqs[j].markEngineDone();
                         }
                     }
@@ -832,7 +795,7 @@ pub const EngineLoop = struct {
                     };
                     if (can_batch) {
                         for (0..n_admit) |i| {
-                            st.prngs[admit_slots[i]] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
+                            st.slots[admit_slots[i]].prng = std.Random.DefaultPrng.init(admit_reqs[i].seed);
                             ok_mask[i] = true;
                         }
                     }
@@ -841,21 +804,21 @@ pub const EngineLoop = struct {
                     for (0..n_admit) |i| {
                         const s = admit_slots[i];
                         const r = admit_reqs[i];
-                        st.prngs[s] = std.Random.DefaultPrng.init(r.seed);
+                        st.slots[s].prng = std.Random.DefaultPrng.init(r.seed);
                         if (is_initial and i == 0) {
-                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.prngs[s], &st.logits_buf) catch |err| {
+                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.slots[s].prng, &st.logits_buf) catch |err| {
                                 st.batch.releaseSlot(st.loop.model.ptr, s);
                                 return err;
                             };
                         } else {
-                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.prngs[s], &st.logits_buf) catch |err| {
+                            first_toks[i] = st.loop.prefillNativeSlotWithSampling(st.nd, st.batch, s, r, &st.slots[s].prng, &st.logits_buf) catch |err| {
                                 st.batch.releaseSlot(st.loop.model.ptr, s);
                                 if (err == error.RequestCancelled) {
                                     std.log.info("EngineLoop: native batch slot {d} prefill cancelled", .{s});
-                                    r.completion.deliverError(st.loop.io, "Request cancelled");
+                                    r.completion.deliverError("Request cancelled");
                                 } else {
                                     std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ s, err });
-                                    r.completion.deliverError(st.loop.io, "Native batch prefill failed");
+                                    r.completion.deliverError("Native batch prefill failed");
                                 }
                                 r.markEngineDone();
                                 handed_off[i] = true;
@@ -870,41 +833,28 @@ pub const EngineLoop = struct {
                     const s = admit_slots[i];
                     const r = admit_reqs[i];
                     st.loop.recordCachedPromptTokens(st.nd, r, s);
-                    st.reqs[s] = r;
-                    st.owned[s] = admit_owned[i];
-                    st.phase[s] = .decoding;
-                    st.prefill_off[s] = r.prompt_tokens.len;
-                    st.anchors[s] = first_toks[i];
                     handed_off[i] = true;
-                    if (is_initial and s == 0) {
-                        if (try st.loop.emitNativeToken(r, first_toks[i])) st.releaseSlot(s, null);
-                    } else if (st.loop.emitNativeToken(r, first_toks[i])) |done| {
-                        if (done) st.releaseSlot(s, null);
-                    } else |_| {
-                        st.releaseSlot(s, "Failed to deliver token");
-                    }
+                    try st.enterDecoding(s, r, admit_owned[i], first_toks[i], !admit_owned[i]);
                 }
             }
         };
 
         var st = SessionState{ .loop = self, .nd = nd, .batch = batch, .initial_released = initial_released };
-        for (&st.prngs) |*p| p.* = std.Random.DefaultPrng.init(0);
         var next_pf_cursor: usize = 0;
 
         defer {
             if (st.logits_buf) |lb| self.allocator.free(lb);
             for (0..max_slots) |s| {
-                if (st.reqs[s]) |r| {
+                const sl = &st.slots[s];
+                if (sl.req) |r| {
                     batch.releaseSlot(self.model.ptr, s);
-                    if (st.owned[s]) {
-                        if (!r.completion.isDone(self.io)) {
-                            r.completion.deliverError(self.io, "Native batch decode failed");
-                        }
+                    if (sl.owned) {
+                        if (!r.completion.isDone()) r.completion.deliverError("Native batch decode failed");
                         r.markEngineDone();
                     }
-                    st.reqs[s] = null;
-                    st.phase[s] = .empty;
-                    st.prefill_off[s] = 0;
+                    sl.req = null;
+                    sl.phase = .empty;
+                    sl.prefill_off = 0;
                 }
             }
         }
@@ -965,7 +915,7 @@ pub const EngineLoop = struct {
         while (true) {
             if (!self.running.load(.acquire) or isShutdownRequested()) {
                 for (0..max_slots) |s| {
-                    if (st.reqs[s] != null) st.releaseSlot(s, "Server shutting down");
+                    if (st.slots[s].req != null) st.releaseSlot(s, "Server shutting down");
                 }
                 return;
             }
@@ -974,13 +924,13 @@ pub const EngineLoop = struct {
             // immediately free slot 0 for incoming L2/paged-KV prompts instead
             // of forcing them onto slot 1 for a blocking cold prefill.
             for (0..max_slots) |s| {
-                if (st.reqs[s]) |r| {
+                if (st.slots[s].req) |r| {
                     if (r.isCancelled()) st.releaseSlot(s, "Request cancelled");
                 }
             }
             var has_decoding = false;
             for (0..max_slots) |s| {
-                if (st.phase[s] == .decoding) {
+                if (st.slots[s].phase == .decoding) {
                     has_decoding = true;
                     break;
                 }
@@ -995,10 +945,11 @@ pub const EngineLoop = struct {
             // plus newly popped requests in this sweep before their buffers allocate.
             var reserved_bytes: usize = 0;
             for (0..max_slots) |s| {
-                if (st.phase[s] == .prefilling) {
-                    if (st.reqs[s]) |r| {
-                        const rem = r.prompt_tokens.len -| st.prefill_off[s];
-                        reserved_bytes +|= if (st.prefill_off[s] == 0)
+                const sl = &st.slots[s];
+                if (sl.phase == .prefilling) {
+                    if (sl.req) |r| {
+                        const rem = r.prompt_tokens.len -| sl.prefill_off;
+                        reserved_bytes +|= if (sl.prefill_off == 0)
                             runtime_config.estimateConcurrentSlotBytes(r.prompt_tokens.len)
                         else
                             rem *| (32 * 1024);
@@ -1008,7 +959,7 @@ pub const EngineLoop = struct {
             var empty_mask: [MAX_SPEC_BATCH]bool = .{false} ** MAX_SPEC_BATCH;
             var empty_count: usize = 0;
             for (0..max_slots) |s| {
-                if (st.phase[s] == .empty) {
+                if (st.slots[s].phase == .empty) {
                     empty_mask[s] = true;
                     empty_count += 1;
                 }
@@ -1031,11 +982,13 @@ pub const EngineLoop = struct {
                 empty_count -= 1;
                 self.last_slot_prefix_hash[target_slot] = chash;
                 if (want_chunk and (target_slot != 0 or cand.temperature <= 0.0)) {
-                    st.reqs[target_slot] = cand;
-                    st.owned[target_slot] = true;
-                    st.phase[target_slot] = .prefilling;
-                    st.prefill_off[target_slot] = 0;
-                    st.prngs[target_slot] = std.Random.DefaultPrng.init(cand.seed);
+                    st.slots[target_slot] = .{
+                        .req = cand,
+                        .owned = true,
+                        .phase = .prefilling,
+                        .prefill_off = 0,
+                        .prng = std.Random.DefaultPrng.init(cand.seed),
+                    };
                     continue;
                 }
                 admit_slots[n_admit] = target_slot;
@@ -1059,18 +1012,19 @@ pub const EngineLoop = struct {
                 var pf_slot_opt: ?usize = null;
                 for (0..max_slots) |step| {
                     const s = (next_pf_cursor + step) % max_slots;
-                    if (st.phase[s] == .prefilling) {
+                    if (st.slots[s].phase == .prefilling) {
                         pf_slot_opt = s;
                         break;
                     }
                 }
                 if (pf_slot_opt) |pf_s| {
                     next_pf_cursor = (pf_s + 1) % max_slots;
-                    const r = st.reqs[pf_s].?;
+                    const sl = &st.slots[pf_s];
+                    const r = sl.req.?;
                     if (r.isCancelled()) {
                         st.releaseSlot(pf_s, "Request cancelled");
                     } else {
-                        const prev_off = st.prefill_off[pf_s];
+                        const prev_off = sl.prefill_off;
                         var next_off: usize = prev_off;
                         var first_tok: u32 = 0;
                         const finished_pf = pf_chunk_fn(
@@ -1089,16 +1043,9 @@ pub const EngineLoop = struct {
                         if (finished_pf) |pf_done| {
                             if (prev_off == 0) self.recordCachedPromptTokens(nd, r, pf_s);
                             if (pf_done) {
-                                st.phase[pf_s] = .decoding;
-                                st.prefill_off[pf_s] = r.prompt_tokens.len;
-                                st.anchors[pf_s] = first_tok;
-                                if (self.emitNativeToken(r, first_tok)) |done| {
-                                    if (done) st.releaseSlot(pf_s, null);
-                                } else |_| {
-                                    st.releaseSlot(pf_s, "Failed to deliver token");
-                                }
+                                try st.enterDecoding(pf_s, r, sl.owned, first_tok, false);
                             } else if (next_off > prev_off and next_off < r.prompt_tokens.len) {
-                                st.prefill_off[pf_s] = next_off;
+                                sl.prefill_off = next_off;
                             } else {
                                 std.log.warn("EngineLoop: native batch slot {d} chunked prefill stalled ({d} -> {d})", .{ pf_s, prev_off, next_off });
                                 st.releaseSlot(pf_s, "Native batch prefill stalled");
@@ -1115,24 +1062,25 @@ pub const EngineLoop = struct {
             var n_act: usize = 0;
             var n_prefilling: usize = 0;
             for (0..max_slots) |s| {
-                if (st.phase[s] == .prefilling) {
+                const sl = &st.slots[s];
+                if (sl.phase == .prefilling) {
                     n_prefilling += 1;
                     continue;
                 }
-                if (st.phase[s] == .decoding) {
-                    const r = st.reqs[s].?;
+                if (sl.phase == .decoding) {
+                    const r = sl.req.?;
                     if (r.isCancelled()) {
                         st.releaseSlot(s, "Request cancelled");
                         continue;
                     }
                     active_slots[n_act] = s;
-                    anchors[n_act] = st.anchors[s];
+                    anchors[n_act] = sl.anchor;
                     if (r.temperature > 0.0) any_sampled = true;
                     sample_params[n_act] = .{
                         .temperature = r.temperature,
                         .top_k = r.top_k,
                         .top_p = r.top_p,
-                        .rand = st.prngs[s].random(),
+                        .rand = sl.prng.random(),
                     };
                     n_act += 1;
                 }
@@ -1166,20 +1114,20 @@ pub const EngineLoop = struct {
 
             for (0..n_act) |i| {
                 const s = active_slots[i];
-                const r = st.reqs[s].?;
+                const r = st.slots[s].req.?;
                 const cnt = out_counts[i];
                 if (cnt == 0) return error.NativeSpeculativeEmpty;
-                if (try self.emitNativeBurst(r, out_tokens[i][0..cnt], &st.anchors[s])) {
+                if (try self.emitNativeBurst(r, out_tokens[i][0..cnt], false, &st.slots[s].anchor)) {
                     st.releaseSlot(s, null);
                 }
             }
         }
     }
 
-    fn runNativeDecode(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig, already_released: *bool) !void {
+    fn runNativeDecode(self: *EngineLoop, req: *RequestState, already_released: *bool) !void {
         const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
         const use_rep_penalty = req.repetition_penalty > 0.0 and req.repetition_penalty != 1.0;
-        const greedy = gen_config.temperature <= 0.0;
+        const greedy = req.temperature <= 0.0;
         if (!use_rep_penalty) {
             if (nd.batch) |batch| {
                 if (greedy or batch.stepBatchSpeculativeSampled != null) {
@@ -1190,8 +1138,7 @@ pub const EngineLoop = struct {
         try nd.reset(self.model.ptr);
         const logits_buf: ?[]f32 = if (use_rep_penalty or !greedy) try self.allocator.alloc(f32, self.model.config.vocab_size) else null;
         defer if (logits_buf) |lb| self.allocator.free(lb);
-        var prng = std.Random.DefaultPrng.init(gen_config.seed);
-        if (use_rep_penalty) initSampler(req);
+        var prng = std.Random.DefaultPrng.init(req.seed);
 
         var first_tok = blk_pf: {
             const cancel_scope = self.bindCancelFlag(nd, req);
@@ -1203,25 +1150,11 @@ pub const EngineLoop = struct {
             first_tok = try self.sampleWithOptionalRepPenalty(
                 req,
                 logits_buf.?,
-                gen_config,
                 &prng,
                 if (use_rep_penalty) req.prompt_tokens else null,
             );
         }
-        try self.runSingleSlotDecodeLoop(req, gen_config, nd, first_tok, &prng, logits_buf);
-    }
-
-    fn processGuidedRequest(self: *EngineLoop, req: *RequestState) void {
-        initSampler(req);
-        self.runGuided(req) catch |err| {
-            if (err == error.RequestCancelled) {
-                std.log.info("EngineLoop: guided request {d} cancelled during prefill", .{req.id});
-                if (!req.completion.isDone(self.io)) req.completion.deliverError(self.io, "Request cancelled");
-                return;
-            }
-            std.log.err("EngineLoop: guided generation failed: {}", .{err});
-            req.completion.deliverError(self.io, "Guided generation failed");
-        };
+        try self.runSingleSlotDecodeLoop(req, nd, first_tok, &prng, logits_buf);
     }
 
     fn runGuided(self: *EngineLoop, req: *RequestState) !void {
@@ -1240,35 +1173,18 @@ pub const EngineLoop = struct {
         while (true) {
             try self.prepareGuided(req);
             const token = try req.sampler.sampleSliceInPlace(logits_buf, self.allocator);
-
-            if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
-            req.token_count += 1;
             const guided_done = try advanceGuided(req, token);
-            const is_stop = guided_done or generation_mod.isStopToken(token, req.stop_tokens);
-            var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
-            try req.generated_tokens.append(self.allocator, token);
-            var stop_hit = false;
-            if (req.streaming or req.stop_matcher != null) {
-                const row = self.rowTokenSlice(req, token, is_done);
-                stop_hit = row.stopped;
-                if (stop_hit) is_done = true;
-                const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
-                if (req.streaming) req.completion.deliverToken(self.io, token, row.text, is_done, reason);
-            }
-            if (is_done) {
-                if (!req.streaming) self.deliverBatchedText(req, if (is_stop or stop_hit or req.isCancelled()) .stop else .length);
-                return;
-            }
+            var dummy = token;
+            if (try self.emitNativeBurst(req, &.{token}, guided_done, &dummy)) return;
             const one = [_]u32{token};
             _ = try nd.forward(self.model.ptr, &one, logits_buf);
         }
     }
 
-    pub fn logRequestCompletion(io: std.Io, req: *RequestState) void {
-        _ = io;
+    pub fn logRequestCompletion(req: *RequestState) void {
         const end_ticks = std.c.mach_absolute_time();
         const phases = requestPhases(req, end_ticks);
-        const duration_ns = ticksToNs(end_ticks - @as(u64, @intCast(req.start_time_ns)));
+        const duration_ns = ticksToNs(end_ticks - req.start_time_ns);
         const duration_ms = @as(f64, @floatFromInt(duration_ns)) / 1_000_000.0;
         const prompt_len = req.prompt_tokens.len;
         const gen_len = req.token_count;
@@ -1291,7 +1207,7 @@ pub const EngineLoop = struct {
     }
 };
 
-test "requestPhases splits queue, prefill and decode and reports MTP phases only when speculating" {
+test "requestPhases splits queue, prefill and decode" {
     const allocator = std.testing.allocator;
     const req = try RequestState.init(allocator, 1, .{
         .prompt_tokens = &.{},
@@ -1308,18 +1224,12 @@ test "requestPhases splits queue, prefill and decode and reports MTP phases only
     try std.testing.expectEqual(@as(?u64, ticksToNs(240)), plain[1]);
     try std.testing.expectEqual(@as(?u64, ticksToNs(300)), plain[2]);
     try std.testing.expectEqual(@as(?u64, null), plain[3]);
-    req.mtp_phase_ns = .{ 10, 20, 30 };
-    const spec = requestPhases(req, 700);
-    try std.testing.expectEqual(@as(?u64, 10), spec[3]);
-    try std.testing.expectEqual(@as(?u64, 20), spec[4]);
-    try std.testing.expectEqual(@as(?u64, 30), spec[5]);
+    try std.testing.expectEqual(@as(?u64, null), plain[4]);
+    try std.testing.expectEqual(@as(?u64, null), plain[5]);
 }
 
 test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefill with active decode" {
     const allocator = std.testing.allocator;
-    var io_threaded = std.Io.Threaded.init(allocator, .{});
-    defer io_threaded.deinit();
-    const io = io_threaded.io();
 
     var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
@@ -1419,7 +1329,6 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
     var queue = RequestQueue.init();
     var loop = try EngineLoop.init(.{
         .allocator = allocator,
-        .io = io,
         .request_queue = &queue,
         .model = model,
         .tokenizer = tok_backend.asStrategy(),
@@ -1482,9 +1391,6 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
 
 test "EngineLoop binds CancelProbe during prefill and aborts promptly on RequestCancelled" {
     const allocator = std.testing.allocator;
-    var io_threaded = std.Io.Threaded.init(allocator, .{});
-    defer io_threaded.deinit();
-    const io = io_threaded.io();
 
     var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
@@ -1534,7 +1440,6 @@ test "EngineLoop binds CancelProbe during prefill and aborts promptly on Request
     var queue = RequestQueue.init();
     var loop = try EngineLoop.init(.{
         .allocator = allocator,
-        .io = io,
         .request_queue = &queue,
         .model = model,
         .tokenizer = tok_backend.asStrategy(),
@@ -1553,11 +1458,11 @@ test "EngineLoop binds CancelProbe during prefill and aborts promptly on Request
     synth.target_req = req;
 
     var released = false;
-    loop.processNativeDecodeRequest(req, .{ .max_tokens = 4, .temperature = 0.0, .stop_tokens = &.{2} }, &released);
+    loop.processNativeDecodeRequest(req, &released);
     // Must abort immediately after chunk 1 instead of processing all 6 chunks.
     try std.testing.expectEqual(@as(usize, 1), synth.chunks_run);
-    try std.testing.expect(req.completion.hasError(io));
-    try std.testing.expectEqualStrings("Request cancelled", req.completion.getError(io).?);
+    try std.testing.expect(req.completion.hasError());
+    try std.testing.expectEqualStrings("Request cancelled", req.completion.getError().?);
     // CancelProbe must be cleared after forward exits so subsequent requests run cleanly.
     try std.testing.expect(!synth.probe.isCancelled());
 
@@ -1572,16 +1477,13 @@ test "EngineLoop binds CancelProbe during prefill and aborts promptly on Request
     });
     defer req2.deinit();
     var released2 = false;
-    loop.processNativeDecodeRequest(req2, .{ .max_tokens = 4, .temperature = 0.0, .stop_tokens = &.{2} }, &released2);
-    try std.testing.expect(!req2.completion.hasError(io));
+    loop.processNativeDecodeRequest(req2, &released2);
+    try std.testing.expect(!req2.completion.hasError());
     try std.testing.expectEqual(@as(usize, prompt.len), synth.chunks_run);
 }
 
 test "EngineLoop admission reserve prevents burst over-admission past wired_cap" {
     const allocator = std.testing.allocator;
-    var io_threaded = std.Io.Threaded.init(allocator, .{});
-    defer io_threaded.deinit();
-    const io = io_threaded.io();
 
     var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
@@ -1602,7 +1504,6 @@ test "EngineLoop admission reserve prevents burst over-admission past wired_cap"
     var queue = RequestQueue.init();
     var loop = try EngineLoop.init(.{
         .allocator = allocator,
-        .io = io,
         .request_queue = &queue,
         .model = model,
         .tokenizer = tok_backend.asStrategy(),
@@ -1648,9 +1549,6 @@ test "EngineLoop.selectBatchSlot preserves prefix affinity across concurrent age
 
 test "EngineLoop reclaims cancelled slot 0 before admitting next queued prompt" {
     const allocator = std.testing.allocator;
-    var io_threaded = std.Io.Threaded.init(allocator, .{});
-    defer io_threaded.deinit();
-    const io = io_threaded.io();
 
     var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
@@ -1748,7 +1646,6 @@ test "EngineLoop reclaims cancelled slot 0 before admitting next queued prompt" 
 
     var loop = try EngineLoop.init(.{
         .allocator = allocator,
-        .io = io,
         .request_queue = &queue,
         .model = model,
         .tokenizer = tok_backend.asStrategy(),
@@ -1763,4 +1660,23 @@ test "EngineLoop reclaims cancelled slot 0 before admitting next queued prompt" 
     try std.testing.expectEqual(@as(usize, 1), eng.second_calls);
     // Cancelled slot 0 was reclaimed before admission, so req1 landed on slot 0 (not slot 1).
     try std.testing.expectEqual(@as(?usize, 0), eng.second_prefill_slot);
+
+    // Regression: when initial_req lands on non-zero slot 1 via prefix affinity and finishes
+    // on its first token (max_tokens=1), initial_released must be set cleanly.
+    var aff_prompt: [8]u32 = .{2} ** 8;
+    loop.last_slot_prefix_hash[1] = EngineLoop.promptPrefixFingerprint(&aff_prompt);
+    const req_aff = try RequestState.init(allocator, 3, .{
+        .prompt_tokens = &aff_prompt,
+        .max_tokens = 1,
+        .temperature = 0.0,
+        .stop_tokens = &stop_ids,
+        .streaming = false,
+    });
+    defer req_aff.deinit();
+    eng.second_prefill_slot = null;
+    var aff_released = false;
+    try loop.runNativeBatchSession(req_aff, &decode_ops, &batch_ops, &aff_released);
+    try std.testing.expectEqual(@as(?usize, 1), eng.second_prefill_slot);
+    try std.testing.expect(aff_released);
+    try std.testing.expectEqual(@as(usize, 1), req_aff.token_count);
 }

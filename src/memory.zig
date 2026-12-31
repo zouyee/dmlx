@@ -61,46 +61,25 @@ comptime {
 }
 
 // ------------------------------------------------------------------
-// MemoryConfig
-// ------------------------------------------------------------------
-
-pub const MemoryConfig = struct {
-    /// Absolute memory limit in bytes. Takes precedence over max_percent if set.
-    max_bytes: ?usize = null,
-    /// Memory limit as a percentage of total system RAM (0.0–1.0).
-    max_percent: ?f32 = null,
-    /// Safety margin reserved for the OS and other processes.
-    safety_margin_bytes: usize = 512 * 1024 * 1024, // 512 MB
-
-    /// Resolve the effective memory limit in bytes.
-    /// Returns null if neither max_bytes nor max_percent is configured.
-    pub fn effectiveLimit(self: MemoryConfig) ?usize {
-        if (self.max_bytes) |abs| return abs;
-        if (self.max_percent) |pct| {
-            if (!std.math.isFinite(pct)) return null;
-            const total = getSystemMemoryBytes();
-            if (total == 0) return null;
-            const clamped: f64 = std.math.clamp(@as(f64, pct), 0.0, 1.0);
-            const limit_f: f64 = @as(f64, @floatFromInt(total)) * clamped;
-            return @intFromFloat(limit_f);
-        }
-        return null;
-    }
-};
-
-// ------------------------------------------------------------------
 // System memory queries (macOS / Apple Silicon)
 // ------------------------------------------------------------------
 
-/// Return total physical RAM in bytes via sysctl hw.memsize.
+var g_total_ram_bytes = std.atomic.Value(usize).init(std.math.maxInt(usize));
+
+/// Return total physical RAM in bytes via sysctl hw.memsize (cached after first read).
 /// Returns 0 on failure.
 pub fn getSystemMemoryBytes() usize {
+    const cached = g_total_ram_bytes.load(.acquire);
+    if (cached != std.math.maxInt(usize)) return cached;
     var mem_size: u64 = 0;
     var size: usize = @sizeOf(u64);
     var mib = [_]c_int{ darwin.CTL_HW, darwin.HW_MEMSIZE };
-    const rc = darwin.sysctl(&mib, mib.len, @ptrCast(&mem_size), &size, null, 0);
-    if (rc != 0) return 0;
-    return @intCast(mem_size);
+    const val: usize = if (darwin.sysctl(&mib, mib.len, @ptrCast(&mem_size), &size, null, 0) == 0)
+        @intCast(mem_size)
+    else
+        0;
+    g_total_ram_bytes.store(val, .release);
+    return val;
 }
 
 extern fn dmlx_get_phys_footprint_bytes() u64;
@@ -110,8 +89,8 @@ extern fn dmlx_get_phys_footprint_bytes() u64;
 /// eviction (unlike `ru_maxrss`, which is a monotonic lifetime peak).
 /// Falls back to `getrusage` on failure.
 pub fn getProcessMemoryBytes() usize {
-    const fp = dmlx_get_phys_footprint_bytes();
-    if (fp > 0) return @intCast(fp);
+    const fp = getProcessFootprintBytes();
+    if (fp > 0) return fp;
     var ru: darwin.rusage = undefined;
     if (darwin.getrusage(darwin.RUSAGE_SELF, &ru) != 0) return 0;
     return @intCast(ru.ru_maxrss);
@@ -129,30 +108,36 @@ pub const PressureLevel = enum(u8) {
     critical = 2,
 };
 
+pub const HostVmStats = struct {
+    free_bytes: usize,
+    wired_bytes: usize,
+};
+
+/// Single-call Mach VM snapshot returning reclaimable (`free + inactive`) and wired bytes.
+pub fn queryHostVmStats() ?HostVmStats {
+    var info: vm_statistics64 = undefined;
+    var count: c_uint = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, @ptrCast(&info), &count) != KERN_SUCCESS) return null;
+    var page_size: usize = 0;
+    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) return null;
+    // Exclude speculative_count and purgeable_count because XNU counts them
+    // inside free_count / inactive_count; summing all four double-counts free RAM.
+    const free_pages: u64 = @as(u64, info.free_count) + info.inactive_count;
+    return .{
+        .free_bytes = @intCast(free_pages * @as(u64, page_size)),
+        .wired_bytes = @intCast(@as(u64, info.wire_count) * @as(u64, page_size)),
+    };
+}
+
 /// Reclaimable system memory in bytes: free + inactive pages, via
 /// host_statistics64(HOST_VM_INFO64). Returns 0 on failure.
 pub fn getSystemFreeMemoryBytes() usize {
-    var info: vm_statistics64 = undefined;
-    var count: c_uint = HOST_VM_INFO64_COUNT;
-    const kr = host_statistics64(mach_host_self(), HOST_VM_INFO64, @ptrCast(&info), &count);
-    if (kr != KERN_SUCCESS) return 0;
-    var page_size: usize = 0;
-    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) return 0;
-    // Exclude speculative_count and purgeable_count because XNU counts them
-    // inside free_count / inactive_count; summing all four double-counts free RAM.
-    const pages: u64 = @as(u64, info.free_count) + info.inactive_count;
-    return @intCast(pages * @as(u64, page_size));
+    return if (queryHostVmStats()) |s| s.free_bytes else 0;
 }
 
 /// System-wide wired physical memory in bytes via host_statistics64(HOST_VM_INFO64).
 pub fn getSystemWiredBytes() usize {
-    var info: vm_statistics64 = undefined;
-    var count: c_uint = HOST_VM_INFO64_COUNT;
-    const kr = host_statistics64(mach_host_self(), HOST_VM_INFO64, @ptrCast(&info), &count);
-    if (kr != KERN_SUCCESS) return 0;
-    var page_size: usize = 0;
-    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) return 0;
-    return @intCast(@as(u64, info.wire_count) * @as(u64, page_size));
+    return if (queryHostVmStats()) |s| s.wired_bytes else 0;
 }
 
 /// Configured macOS GPU wired limit in bytes (`sysctl iogpu.wired_limit_mb`).
@@ -299,28 +284,43 @@ pub fn classifySwapGrowthWithUsedPct(bytes_per_min: i64, used_pct: f64, warn_pct
     return classifySwapGrowth(bytes_per_min);
 }
 
-/// Fraction of total RAM not immediately reclaimable (`0.0–1.0`), crediting
-/// recently released buffers while XNU VM counters settle.
-pub fn sampleUsedPctWithCredit(release_credit_bytes: usize) f64 {
+pub const PressureSnapshot = struct {
+    level: PressureLevel = .ok,
+    total_bytes: usize = 0,
+    free_bytes: usize = 0,
+    used_pct: f64 = 0.0,
+    swap_bytes: usize = 0,
+};
+
+/// Single-pass host memory snapshot (1 Mach `host_statistics64` + 1 `vm.swapusage`
+/// + 1 `iogpu.wired_limit_mb`), crediting `release_credit_bytes` to reclaimable
+/// memory while XNU VM counters settle.
+pub fn sampleSnapshot(warn_pct: f64, critical_pct: f64, release_credit_bytes: usize) PressureSnapshot {
     const total = getSystemMemoryBytes();
-    if (total == 0) return 0.0;
-    const free = @min(total, getSystemFreeMemoryBytes() +| release_credit_bytes);
-    if (free >= total) return 0.0;
-    const used = total - free;
-    return @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(total));
+    if (total == 0) return .{};
+    const vm = queryHostVmStats() orelse return .{ .total_bytes = total };
+    const free_credited = @min(total, vm.free_bytes +| release_credit_bytes);
+    const used_pct: f64 = if (free_credited >= total)
+        0.0
+    else
+        @as(f64, @floatFromInt(total - free_credited)) / @as(f64, @floatFromInt(total));
+    const swap = getSwapUsageBytes();
+    const wired_lim = getWiredLimitBytes();
+    const level = classifyPressureWithWired(used_pct, swap, total, vm.wired_bytes, wired_lim, warn_pct, critical_pct);
+    return .{
+        .level = level,
+        .total_bytes = total,
+        .free_bytes = vm.free_bytes,
+        .used_pct = used_pct,
+        .swap_bytes = swap,
+    };
 }
 
 /// Sample the machine and classify the current pressure level, adding optional
 /// `release_credit_bytes` to reclaimable memory so recently reclaimed buffers
 /// do not trigger spurious 503 rejections while XNU VM counters settle.
 pub fn samplePressureLevelWithCredit(warn_pct: f64, critical_pct: f64, release_credit_bytes: usize) PressureLevel {
-    const total = getSystemMemoryBytes();
-    if (total == 0) return .ok;
-    const used_pct = sampleUsedPctWithCredit(release_credit_bytes);
-    const swap = getSwapUsageBytes();
-    const wired_lim = getWiredLimitBytes();
-    const wired = if (wired_lim != null) getSystemWiredBytes() else 0;
-    return classifyPressureWithWired(used_pct, swap, total, wired, wired_lim, warn_pct, critical_pct);
+    return sampleSnapshot(warn_pct, critical_pct, release_credit_bytes).level;
 }
 
 /// Sample the machine and classify the current pressure level.
@@ -335,7 +335,7 @@ var g_pressure_cache_ns: u64 = 0;
 var g_pressure_cache_val: PressureLevel = .ok;
 
 /// 500ms-cached pressure probe for high-frequency prefill chunk loops to avoid
-/// issuing 4-5 Mach/sysctl syscalls on every chunk.
+/// issuing Mach/sysctl syscalls on every chunk.
 pub fn samplePressureLevelCached(warn_pct: f64, critical_pct: f64) PressureLevel {
     const now_ns = awakeNowNs();
     _ = std.c.pthread_mutex_lock(&g_pressure_cache_mu);
@@ -351,28 +351,6 @@ pub fn samplePressureLevelCached(warn_pct: f64, critical_pct: f64) PressureLevel
     g_pressure_cache_ns = now_ns;
     _ = std.c.pthread_mutex_unlock(&g_pressure_cache_mu);
     return fresh;
-}
-
-// ------------------------------------------------------------------
-// Memory enforcement
-// ------------------------------------------------------------------
-
-pub const MemoryError = error{
-    MemoryLimitExceeded,
-};
-
-/// Enforce the configured memory limit against current process footprint.
-/// Returns `error.MemoryLimitExceeded` when process memory exceeds the budget.
-pub fn enforceMemoryLimit(config: MemoryConfig) MemoryError!void {
-    const limit = config.effectiveLimit() orelse return;
-    const final_usage = getProcessMemoryBytes();
-    if (final_usage > limit) {
-        if (!@import("builtin").is_test) std.log.warn(
-            "memory limiter: process using {d} bytes, limit is {d} bytes — rejecting request",
-            .{ final_usage, limit },
-        );
-        return MemoryError.MemoryLimitExceeded;
-    }
 }
 
 // ------------------------------------------------------------------
@@ -430,38 +408,6 @@ pub fn effectiveAutoMaxSeq(
 // ------------------------------------------------------------------
 // Tests
 // ------------------------------------------------------------------
-
-test "MemoryConfig: default safety margin is 512MB" {
-    const cfg = MemoryConfig{};
-    try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), cfg.safety_margin_bytes);
-}
-
-test "MemoryConfig: effectiveLimit returns null when unconfigured" {
-    const cfg = MemoryConfig{};
-    try std.testing.expect(cfg.effectiveLimit() == null);
-}
-
-test "MemoryConfig: effectiveLimit returns max_bytes when set" {
-    const cfg = MemoryConfig{ .max_bytes = 4 * 1024 * 1024 * 1024 };
-    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024 * 1024), cfg.effectiveLimit().?);
-}
-
-test "MemoryConfig: effectiveLimit computes percentage of system RAM" {
-    const cfg = MemoryConfig{ .max_percent = 0.5 };
-    const limit = cfg.effectiveLimit();
-    // On any real system, 50% of RAM should be > 0.
-    if (limit) |l| {
-        try std.testing.expect(l > 0);
-    }
-}
-
-test "MemoryConfig: max_bytes takes precedence over max_percent" {
-    const cfg = MemoryConfig{
-        .max_bytes = 1024,
-        .max_percent = 0.9,
-    };
-    try std.testing.expectEqual(@as(usize, 1024), cfg.effectiveLimit().?);
-}
 
 test "getSystemMemoryBytes returns non-zero on macOS" {
     const mem = getSystemMemoryBytes();
@@ -544,23 +490,10 @@ test "classifyPressure: degenerate zero RAM does not crash and stays ok" {
 }
 
 test "samplePressureLevel returns a valid level on real hardware" {
-    const level = samplePressureLevel(0.92, 0.95);
-    try std.testing.expect(level == .ok or level == .warn or level == .critical);
-}
-
-test "enforceMemoryLimit: no-op when no limit configured" {
-    try enforceMemoryLimit(MemoryConfig{});
-}
-
-test "enforceMemoryLimit: no-op when limit is very high" {
-    const cfg = MemoryConfig{ .max_bytes = std.math.maxInt(usize) };
-    try enforceMemoryLimit(cfg);
-}
-
-test "enforceMemoryLimit: returns error when limit is impossibly low" {
-    const cfg = MemoryConfig{ .max_bytes = 1 };
-    const result = enforceMemoryLimit(cfg);
-    try std.testing.expectError(MemoryError.MemoryLimitExceeded, result);
+    const snap = sampleSnapshot(0.92, 0.95, 0);
+    try std.testing.expect(snap.level == .ok or snap.level == .warn or snap.level == .critical);
+    try std.testing.expect(snap.total_bytes >= 8 * 1024 * 1024 * 1024);
+    try std.testing.expect(snap.used_pct >= 0.0 and snap.used_pct <= 1.0);
 }
 
 test "parseMaxKvSize: parses 'auto'" {

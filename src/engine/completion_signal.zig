@@ -151,13 +151,11 @@ pub const CompletionSignal = struct {
 
     pub fn deliverToken(
         self: *CompletionSignal,
-        io: std.Io,
         token_id: u32,
         text: []const u8,
         is_final: bool,
         finish_reason: ?TokenEvent.FinishReason,
     ) void {
-        _ = io;
         // Pack outside the spinlock so HTTP drains never stall on heap alloc.
         const ev = TokenEvent.initText(self.allocator, token_id, text, is_final, finish_reason);
 
@@ -197,8 +195,7 @@ pub const CompletionSignal = struct {
         self.wakeWaiter();
     }
 
-    pub fn deliverError(self: *CompletionSignal, io: std.Io, msg: []const u8) void {
-        _ = io;
+    pub fn deliverError(self: *CompletionSignal, msg: []const u8) void {
         const msg_copy = self.allocator.dupe(u8, msg) catch null;
         self.acquire();
         if (self.error_msg) |old| self.allocator.free(old);
@@ -211,8 +208,7 @@ pub const CompletionSignal = struct {
     /// Block until at least one token is available or generation is done, draining up to
     /// `out_buf.len` queued events under a single spinlock acquisition.
     /// Returns 0 when generation is done and no events remain.
-    pub fn waitForTokenBatch(self: *CompletionSignal, io: std.Io, out_buf: []TokenEvent) std.Io.Cancelable!usize {
-        _ = io;
+    pub fn waitForTokenBatch(self: *CompletionSignal, out_buf: []TokenEvent) usize {
         if (out_buf.len == 0) return 0;
         while (true) {
             const counter = self.wake_counter.load(.acquire);
@@ -236,29 +232,25 @@ pub const CompletionSignal = struct {
         }
     }
 
-    pub fn tryGetToken(self: *CompletionSignal, io: std.Io) ?TokenEvent {
-        _ = io;
+    pub fn tryGetToken(self: *CompletionSignal) ?TokenEvent {
         self.acquire();
         defer self.release();
         return self.popLocked();
     }
 
-    pub fn hasError(self: *CompletionSignal, io: std.Io) bool {
-        _ = io;
+    pub fn hasError(self: *CompletionSignal) bool {
         self.acquire();
         defer self.release();
         return self.error_msg != null;
     }
 
-    pub fn getError(self: *CompletionSignal, io: std.Io) ?[]const u8 {
-        _ = io;
+    pub fn getError(self: *CompletionSignal) ?[]const u8 {
         self.acquire();
         defer self.release();
         return self.error_msg;
     }
 
-    pub fn isDone(self: *CompletionSignal, io: std.Io) bool {
-        _ = io;
+    pub fn isDone(self: *CompletionSignal) bool {
         return self.done.load(.acquire);
     }
 };

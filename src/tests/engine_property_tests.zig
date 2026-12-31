@@ -139,15 +139,14 @@ test "Property 2.5: Error Propagation — deliverError marks request done and st
         defer req.deinit();
 
         const err_msg = "test error message";
-        // CompletionSignal.deliverError ignores the io parameter (uses std.Thread.Mutex)
-        req.completion.deliverError(undefined, err_msg);
+        req.completion.deliverError(err_msg);
 
         // Property: request is marked done
-        try std.testing.expect(req.completion.isDone(undefined));
+        try std.testing.expect(req.completion.isDone());
 
         // Property: error message is accessible
-        try std.testing.expect(req.completion.hasError(undefined));
-        const stored_msg = req.completion.getError(undefined);
+        try std.testing.expect(req.completion.hasError());
+        const stored_msg = req.completion.getError();
         try std.testing.expect(stored_msg != null);
         try std.testing.expectEqualStrings(err_msg, stored_msg.?);
     }
@@ -175,16 +174,15 @@ test "Property 2.6: Postprocess State Advancement — delivered tokens are retri
 
         const n_tokens = rand.intRangeAtMost(usize, 1, 10);
 
-        // Deliver N tokens (CompletionSignal ignores io parameter)
         for (0..n_tokens) |t| {
             const is_final = (t == n_tokens - 1);
             const finish_reason: ?engine.TokenEvent.FinishReason = if (is_final) .stop else null;
-            req.completion.deliverToken(undefined, @intCast(t), "", is_final, finish_reason);
+            req.completion.deliverToken(@intCast(t), "", is_final, finish_reason);
         }
 
         // Property: all tokens are retrievable in order via tryGetToken (non-blocking)
         for (0..n_tokens) |t| {
-            const event = req.completion.tryGetToken(undefined);
+            const event = req.completion.tryGetToken();
             if (event) |e| {
                 try std.testing.expectEqual(@as(u32, @intCast(t)), e.token_id);
                 if (t == n_tokens - 1) {
@@ -196,7 +194,7 @@ test "Property 2.6: Postprocess State Advancement — delivered tokens are retri
         }
 
         // Property: after all tokens consumed, signal is done
-        try std.testing.expect(req.completion.isDone(undefined));
+        try std.testing.expect(req.completion.isDone());
     }
 }
 

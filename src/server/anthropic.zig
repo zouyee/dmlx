@@ -633,8 +633,8 @@ pub fn handleAnthropicMessages(
 
         ka.stop();
         turn.waitDoneAndRecordMetrics();
-        if (!early_stopped and turn.req_state.completion.hasError(io)) {
-            const err_msg = turn.req_state.completion.getError(io) orelse "Generation failed";
+        if (!early_stopped and turn.req_state.completion.hasError()) {
+            const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
             var ev_err = std.ArrayList(u8).empty;
             defer ev_err.deinit(allocator);
             ev_err.appendSlice(allocator, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"") catch return;
@@ -710,8 +710,8 @@ pub fn handleAnthropicMessages(
 
     turn.waitDoneAndRecordMetrics();
 
-    if (!early_stopped and turn.req_state.completion.hasError(io)) {
-        const err_msg = turn.req_state.completion.getError(io) orelse "Generation failed";
+    if (!early_stopped and turn.req_state.completion.hasError()) {
+        const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
         var err_buf = std.ArrayList(u8).empty;
         defer err_buf.deinit(allocator);
         try err_buf.appendSlice(allocator, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"");

@@ -353,8 +353,8 @@ fn runPrompt(
 
     turn.waitDoneAndRecordMetrics();
 
-    if (turn.req_state.completion.hasError(io)) {
-        const err_msg = turn.req_state.completion.getError(io) orelse "Generation failed";
+    if (turn.req_state.completion.hasError()) {
+        const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
         return .{
             .text = try allocator.dupe(u8, ""),
             .finish_reason = finish_reason,

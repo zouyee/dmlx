@@ -13,6 +13,7 @@ const memory_mod = @import("memory.zig");
 const runtime_config = @import("runtime_config.zig");
 const engine = @import("engine/root.zig");
 const unistd_c = @cImport(@cInclude("unistd.h"));
+const fcntl_c = @cImport(@cInclude("fcntl.h"));
 
 pub const config = @import("server/config.zig");
 pub const state = @import("server/state.zig");
@@ -100,7 +101,6 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
 
     const engine_config = engine.EngineConfig{
         .allocator = allocator,
-        .io = io,
         .request_queue = &server_state.request_queue,
         .model = server_state.vtable,
         .tokenizer = server_state.tokenizer_strategy,
@@ -111,14 +111,14 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     };
 
     var engine_loop = try engine.EngineLoop.init(engine_config);
-    server_state.engine_loop = engine_loop;
-    engineLoopRun(&engine_loop);
+    defer engine_loop.deinit();
+    engine_loop.run();
 
     // Engine stopped — reject new admissions before draining queues and waiting.
     server_state.engine_running.store(false, .release);
     std.log.info("Engine stopped, initiating graceful shutdown...", .{});
 
-    drainShutdownQueues(allocator, io, &server_state);
+    drainShutdownQueues(allocator, &server_state);
 
     // Wait for in-flight requests to complete (up to 30 seconds).
     waitForActiveRequests(allocator, io, &server_state);
@@ -129,14 +129,14 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     std.log.info("Shutdown complete.", .{});
 }
 
-fn drainShutdownQueues(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerState) void {
+fn drainShutdownQueues(allocator: std.mem.Allocator, server_state: *ServerState) void {
     const pending = server_state.request_queue.drainAll(allocator) catch blk: {
         const empty: []const *engine.RequestState = &[_]*engine.RequestState{};
         break :blk empty;
     };
     defer allocator.free(pending);
     for (pending) |req| {
-        req.completion.deliverError(io, "Server shutting down");
+        req.completion.deliverError("Server shutting down");
         req.markEngineDone();
     }
     const pending_embeds = server_state.embed_queue.drainAll(allocator) catch blk: {
@@ -148,6 +148,24 @@ fn drainShutdownQueues(allocator: std.mem.Allocator, io: std.Io, server_state: *
         er.err = error.ServerShuttingDown;
         er.markDone();
     }
+}
+
+fn dispatchAcceptedConnection(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    server_state: *ServerState,
+    connection: std.Io.net.Stream,
+    server_config: ServerConfig,
+    comptime label: []const u8,
+) void {
+    const flags = fcntl_c.fcntl(connection.socket.handle, fcntl_c.F_GETFL, @as(c_int, 0));
+    _ = fcntl_c.fcntl(connection.socket.handle, fcntl_c.F_SETFL, @as(c_int, flags | fcntl_c.O_NONBLOCK));
+    // A connection holds its thread for the whole request. `io.async`
+    // runs the handler inline once the pool is busy, which stalls accept.
+    _ = io.concurrent(http.handleConnection, .{ allocator, io, server_state, connection, server_config }) catch |err| {
+        std.log.err("Failed to start " ++ label ++ "connection handler: {}", .{err});
+        connection.close(io);
+    };
 }
 
 fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerState, server_config: ServerConfig) void {
@@ -173,17 +191,7 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerSta
         const t_accept_done = memory_mod.awakeNowNs();
         const accept_ms = @as(f64, @floatFromInt(t_accept_done -| t_accept_start)) / 1_000_000.0;
         std.log.info("[ACCEPT] Connection accepted (accept took {d:.1}ms)", .{accept_ms});
-        // Set socket to non-blocking mode for async fiber I/O.
-        const fc = @cImport(@cInclude("fcntl.h"));
-        const flags = fc.fcntl(connection.socket.handle, fc.F_GETFL, @as(c_int, 0));
-        _ = fc.fcntl(connection.socket.handle, fc.F_SETFL, @as(c_int, flags | fc.O_NONBLOCK));
-        // A connection holds its thread for the whole request. `io.async`
-        // runs the handler inline once the pool is busy, which stalls accept.
-        _ = io.concurrent(http.handleConnection, .{ allocator, io, server_state, connection, server_config }) catch |err| {
-            std.log.err("Failed to start connection handler: {}", .{err});
-            connection.close(io);
-            continue;
-        };
+        dispatchAcceptedConnection(allocator, io, server_state, connection, server_config, "");
     }
 
     std.log.info("Accept loop stopped, no longer accepting new connections.", .{});
@@ -226,20 +234,12 @@ fn acceptUnixLoop(
             std.log.err("Failed to accept UDS connection: {}", .{err});
             continue;
         };
-        const fc = @cImport(@cInclude("fcntl.h"));
-        const flags = fc.fcntl(connection.socket.handle, fc.F_GETFL, @as(c_int, 0));
-        _ = fc.fcntl(connection.socket.handle, fc.F_SETFL, @as(c_int, flags | fc.O_NONBLOCK));
-        _ = io.concurrent(http.handleConnection, .{ allocator, io, server_state, connection, server_config }) catch |err| {
-            std.log.err("Failed to start UDS connection handler: {}", .{err});
-            connection.close(io);
-            continue;
-        };
+        dispatchAcceptedConnection(allocator, io, server_state, connection, server_config, "UDS ");
     }
 }
 
 /// System-wide memory guard fiber. Polls machine memory every 2s and
-/// publishes the pressure level on `server_state.system_pressure`; on
-/// critical pressure it also tries to free memory (KV offload / pool evict).
+/// publishes the pressure level on `server_state.system_pressure`.
 /// Runs until shutdown is requested.
 fn systemMemoryGuardLoop(io: std.Io, server_state: *ServerState, warn_pct: f32) void {
     const critical_pct: f32 = @min(warn_pct + 0.03, 0.99);
@@ -252,13 +252,13 @@ fn systemMemoryGuardLoop(io: std.Io, server_state: *ServerState, warn_pct: f32) 
     while (!engine.isShutdownRequested()) {
         io.sleep(.fromSeconds(2), .awake) catch break;
         const credit = server_state.release_credit.activeBytes();
-        var sampled = memory_mod.samplePressureLevelWithCredit(warn_pct, critical_pct, credit);
-        const swap_now: i64 = @intCast(memory_mod.getSwapUsageBytes());
+        const snap = memory_mod.sampleSnapshot(warn_pct, critical_pct, credit);
+        var sampled = snap.level;
+        const swap_now: i64 = @intCast(snap.swap_bytes);
         if (swap_window[swap_idx] >= 0) {
             const elapsed_min: f64 = @as(f64, @floatFromInt(swap_window.len)) * 2.0 / 60.0;
             const rate: i64 = @intFromFloat(@as(f64, @floatFromInt(swap_now - swap_window[swap_idx])) / elapsed_min);
-            const used_pct = memory_mod.sampleUsedPctWithCredit(credit);
-            const growth_level = memory_mod.classifySwapGrowthWithUsedPct(rate, used_pct, warn_pct);
+            const growth_level = memory_mod.classifySwapGrowthWithUsedPct(rate, snap.used_pct, warn_pct);
             if (@intFromEnum(growth_level) > @intFromEnum(sampled)) sampled = growth_level;
         }
         swap_window[swap_idx] = swap_now;
@@ -285,8 +285,8 @@ fn systemMemoryGuardLoop(io: std.Io, server_state: *ServerState, warn_pct: f32) 
         }
         server_state.system_pressure.store(@intFromEnum(level), .release);
         if (level != last_level) {
-            const free_mb = memory_mod.getSystemFreeMemoryBytes() / (1024 * 1024);
-            const swap_mb = memory_mod.getSwapUsageBytes() / (1024 * 1024);
+            const free_mb = snap.free_bytes / (1024 * 1024);
+            const swap_mb = snap.swap_bytes / (1024 * 1024);
             switch (level) {
                 .ok => std.log.info("System memory pressure relieved (free={d}MB swap={d}MB)", .{ free_mb, swap_mb }),
                 .warn => std.log.warn("System memory pressure HIGH (free={d}MB swap={d}MB)", .{ free_mb, swap_mb }),
@@ -294,15 +294,7 @@ fn systemMemoryGuardLoop(io: std.Io, server_state: *ServerState, warn_pct: f32) 
             }
             last_level = level;
         }
-        // Gate-only design: shedding load at admission is the safe action.
-        // Actively evicting pool entries / KV from this fiber raced the live
-        // engine and stalled request processing, so the guard never calls
-        // enforceMemoryLimit itself.
     }
-}
-
-fn engineLoopRun(loop: *engine.EngineLoop) void {
-    loop.run();
 }
 
 /// Replay the largest stored chat request body (http.promptDumpPath()) as a
@@ -403,7 +395,7 @@ fn waitForActiveRequests(allocator: std.mem.Allocator, io: std.Io, server_state:
     const start_time = std.Io.Timestamp.now(io, .awake);
 
     while (server_state.active_requests.load(.acquire) > 0) {
-        drainShutdownQueues(allocator, io, server_state);
+        drainShutdownQueues(allocator, server_state);
         const now = std.Io.Timestamp.now(io, .awake);
         const elapsed_ns = start_time.durationTo(now).toNanoseconds();
         if (elapsed_ns >= max_wait_ns) {

@@ -46,11 +46,6 @@ fn admitMemoryOrReject(
         try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
         return false;
     }
-    memory_mod.enforceMemoryLimit(server_config.memory_config) catch {
-        status_code.* = 503;
-        try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
-        return false;
-    };
     return true;
 }
 

@@ -70,14 +70,19 @@ pub const RequestState = struct {
     /// 0 = engine may still touch RequestState; 1 = engine released it.
     /// Backed by Darwin __ulock_wait/__ulock_wake to avoid 1ms sleep polling.
     engine_done: std.atomic.Value(u32),
-    queued_time_ns: i128,
-    start_time_ns: i128,
+    queued_time_ns: u64,
+    start_time_ns: u64,
     first_token_ticks: u64,
-    mtp_phase_ns: [3]u64,
 
     pub fn init(allocator: std.mem.Allocator, id: u64, config: RequestConfig) !*RequestState {
         const prompt_copy = try allocator.dupe(u32, config.prompt_tokens);
         errdefer allocator.free(prompt_copy);
+
+        var sampler = SamplerConfig.init(config.seed);
+        sampler.temperature = config.temperature;
+        sampler.top_k = config.top_k;
+        sampler.top_p = config.top_p;
+        sampler.repetition_penalty = config.repetition_penalty;
 
         const self = try allocator.create(RequestState);
         self.* = .{
@@ -98,7 +103,7 @@ pub const RequestState = struct {
             .guided_frame = config.guided_frame,
             .guided = null,
             .vision = config.vision,
-            .sampler = SamplerConfig.init(config.seed),
+            .sampler = sampler,
             .generated_tokens = .empty,
             .stop_matcher = if (config.stop_strings) |strings| (if (strings.len > 0) StopMatcher.init(strings) else null) else null,
             .stream_detok = null,
@@ -107,10 +112,9 @@ pub const RequestState = struct {
             .completion = CompletionSignal.init(allocator),
             .cancel_requested = std.atomic.Value(bool).init(false),
             .engine_done = std.atomic.Value(u32).init(0),
-            .queued_time_ns = @intCast(std.c.mach_absolute_time()),
+            .queued_time_ns = std.c.mach_absolute_time(),
             .start_time_ns = 0,
             .first_token_ticks = 0,
-            .mtp_phase_ns = .{ 0, 0, 0 },
         };
         return self;
     }
@@ -142,8 +146,7 @@ pub const RequestState = struct {
 
     /// Block until the engine finishes post-generation bookkeeping and releases
     /// this request so freeing RequestState cannot race with the engine thread.
-    pub fn waitEngineDone(self: *RequestState, io: std.Io) void {
-        _ = io;
+    pub fn waitEngineDone(self: *RequestState) void {
         completion_signal.ulockWaitFlag(&self.engine_done);
     }
 };

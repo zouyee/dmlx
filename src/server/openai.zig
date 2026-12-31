@@ -1134,8 +1134,8 @@ pub fn generateChatCompletionParsed(
     const req_state = turn.req_state;
 
     // Check if the engine signaled an error.
-    if (req_state.completion.hasError(io)) {
-        const err_msg = req_state.completion.getError(io) orelse "Generation failed";
+    if (req_state.completion.hasError()) {
+        const err_msg = req_state.completion.getError() orelse "Generation failed";
         return utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg);
     }
 

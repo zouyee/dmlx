@@ -118,14 +118,12 @@ const LoopbackHarness = struct {
             .speculative_mtp = null,
             .speculative_active = false,
             .spec_max_batch = null,
-            .running = true,
             .stop_tokens = stop_tokens,
             .start_time_unix = 1_798_500_000,
             .max_model_len = 262_144,
             .response_store = server.response_store.ResponseStore.init(allocator),
             .request_queue = engine.RequestQueue.init(),
             .embed_queue = engine.EmbedQueue.init(),
-            .engine_loop = null,
             .engine_running = std.atomic.Value(bool).init(true),
             .active_requests = std.atomic.Value(u32).init(0),
             .next_request_id = std.atomic.Value(u64).init(1),
@@ -185,7 +183,7 @@ const LoopbackHarness = struct {
                 }) catch self.allocator.free(decoded);
 
                 if (idx >= self.replies.len) {
-                    req.completion.deliverError(self.io, "unexpected extra request");
+                    req.completion.deliverError("unexpected extra request");
                     req.markEngineDone();
                     continue;
                 }
@@ -195,7 +193,6 @@ const LoopbackHarness = struct {
                 for (reply.chunks, 0..) |chunk, ci| {
                     const is_last = (ci + 1 == reply.chunks.len);
                     req.completion.deliverToken(
-                        self.io,
                         @intCast(ci + 1),
                         chunk,
                         is_last,

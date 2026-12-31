@@ -168,7 +168,6 @@ pub fn main(init: std.process.Init) !void {
             root.runtime_config.kvQuantPolicy(cmd.kv_bits, null)
         else
             root.runtime_config.kvQuantPolicy(null, null);
-        const eff_kv_bits: u8 = if (cmd.kv_quant_explicit) cmd.kv_bits else kv_pol.bits;
         const eff_kv_quant: root.server.KvQuant = if (cmd.kv_quant_explicit)
             cmd.kv_quant
         else switch (kv_pol.bits) {
@@ -187,7 +186,6 @@ pub fn main(init: std.process.Init) !void {
             .top_p = cmd.top_p,
             .max_kv_size = cmd.max_kv_size,
             .system_mem_guard_pct = cmd.system_mem_guard_pct,
-            .kv_bits = eff_kv_bits,
             .kv_quant = eff_kv_quant,
             .speculative_mtp = effective_spec_mtp,
             .spec_max_batch = cmd.spec_max_batch,

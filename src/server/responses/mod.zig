@@ -425,8 +425,8 @@ fn handleResponsesStream(
     turn.waitDoneAndRecordMetrics();
     const req_state = turn.req_state;
 
-    if (!early_stopped and req_state.completion.hasError(io)) {
-        const err_msg = req_state.completion.getError(io) orelse "Generation failed";
+    if (!early_stopped and req_state.completion.hasError()) {
+        const err_msg = req_state.completion.getError() orelse "Generation failed";
         var escaped_err = std.ArrayList(u8).empty;
         defer escaped_err.deinit(allocator);
         try jsonEscapeInto(&escaped_err, allocator, err_msg);

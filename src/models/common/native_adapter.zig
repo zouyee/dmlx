@@ -268,7 +268,6 @@ pub fn NativeModelAdapter(
         };
 
         pub const lifecycle_ops = generation.LifecycleOps{
-            .internal_cache = true,
             .paged_kv_offload = hooks.paged_kv_offload,
             .configureKvQuant = if (hooks.configure_kv_quant != null or has_configure_kv_quant) &configureKvQuantFn else null,
             .configurePrefixCache = if (has_configure_prefix_cache) &configurePrefixCacheFn else null,

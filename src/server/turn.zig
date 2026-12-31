@@ -127,8 +127,8 @@ pub const EngineTurn = struct {
         self.submitted = true;
     }
 
-    pub fn waitTokenBatch(self: *EngineTurn, out_buf: []engine.TokenEvent) !usize {
-        return self.req_state.completion.waitForTokenBatch(self.io, out_buf);
+    pub fn waitTokenBatch(self: *EngineTurn, out_buf: []engine.TokenEvent) usize {
+        return self.req_state.completion.waitForTokenBatch(out_buf);
     }
 
     /// Drain token events in speculative bursts, coalescing SSE writes per burst
@@ -144,10 +144,7 @@ pub const EngineTurn = struct {
         defer batch_buf.deinit(self.allocator);
         var ev_batch: [16]engine.TokenEvent = undefined;
         while (true) {
-            const n_ev = self.waitTokenBatch(&ev_batch) catch |err| {
-                self.abort();
-                return err;
-            };
+            const n_ev = self.waitTokenBatch(&ev_batch);
             if (n_ev == 0) return;
             var consumed: usize = 0;
             defer for (ev_batch[consumed..n_ev]) |*rem| rem.deinit(self.allocator);
@@ -182,13 +179,13 @@ pub const EngineTurn = struct {
     /// Cancel an in-flight turn and drain queued token events so the engine
     /// stops referencing `req_state` before `deinit()`.
     pub fn abort(self: *EngineTurn) void {
-        abortStream(self.io, self.req_state, self.allocator);
+        abortStream(self.req_state, self.allocator);
     }
 
     /// Wait for the engine thread to finish post-generation bookkeeping and
     /// record prompt/completion token metrics once.
     pub fn waitDoneAndRecordMetrics(self: *EngineTurn) void {
-        if (self.submitted) self.req_state.waitEngineDone(self.io);
+        if (self.submitted) self.req_state.waitEngineDone();
         if (!self.metrics_recorded) {
             self.metrics_recorded = true;
             metrics_mod.global.addTokenCounts(@intCast(self.prompt_len), @intCast(self.req_state.token_count));
@@ -204,7 +201,7 @@ pub const EngineTurn = struct {
             if (!self.metrics_recorded) {
                 self.abort();
             } else {
-                self.req_state.waitEngineDone(self.io);
+                self.req_state.waitEngineDone();
             }
             _ = self.state.active_requests.fetchSub(1, .monotonic);
             self.submitted = false;
@@ -265,10 +262,10 @@ fn keepAliveWorker(
     }
 }
 
-pub fn abortStream(io: std.Io, req_state: *engine.RequestState, allocator: std.mem.Allocator) void {
+pub fn abortStream(req_state: *engine.RequestState, allocator: std.mem.Allocator) void {
     req_state.requestCancel();
-    req_state.waitEngineDone(io);
-    while (req_state.completion.tryGetToken(io)) |e| {
+    req_state.waitEngineDone();
+    while (req_state.completion.tryGetToken()) |e| {
         e.deinit(allocator);
     }
 }

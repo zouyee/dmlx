@@ -127,7 +127,6 @@ pub const ServerState = struct {
     speculative_mtp: ?usize,
     speculative_active: bool = false,
     spec_max_batch: ?usize,
-    running: bool,
     /// Model EOS stop tokens (e.g. Qwen3.5 multi-EOS list). Owned.
     stop_tokens: []const u32 = &.{},
     /// Server start time (unix seconds), reported as `created` by /v1/models.
@@ -144,7 +143,6 @@ pub const ServerState = struct {
     /// /v1/embeddings task queue — HTTP fibers push, the engine loop thread
     /// executes (GPU forwards are thread-affine; see engine/embed_queue.zig).
     embed_queue: engine.EmbedQueue,
-    engine_loop: ?engine.EngineLoop,
     engine_running: std.atomic.Value(bool),
     active_requests: std.atomic.Value(u32),
     next_request_id: std.atomic.Value(u64),
@@ -213,7 +211,6 @@ pub const ServerState = struct {
     }
 
     pub fn deinit(self: *ServerState) void {
-        self.running = false;
         self.engine_running.store(false, .release);
         self.response_store.deinit();
         self.vtable.deinit(self.vtable.ptr, self.allocator);
@@ -380,10 +377,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .spec_max_batch = config.spec_max_batch,
         .stop_tokens = stop_tokens,
         .response_store = response_store_mod.ResponseStore.init(allocator),
-        .running = true,
         .request_queue = undefined,
         .embed_queue = undefined,
-        .engine_loop = null,
         .engine_running = std.atomic.Value(bool).init(false),
         .active_requests = std.atomic.Value(u32).init(0),
         .next_request_id = std.atomic.Value(u64).init(0),

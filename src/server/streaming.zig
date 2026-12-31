@@ -283,8 +283,8 @@ pub fn handleStreamingCompletion(
     ka.stop();
     turn.waitDoneAndRecordMetrics();
 
-    if (!early_stopped and turn.req_state.completion.hasError(io)) {
-        const err_msg = turn.req_state.completion.getError(io) orelse "Generation failed";
+    if (!early_stopped and turn.req_state.completion.hasError()) {
+        const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
         if (utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg)) |err_chunk| {
             defer allocator.free(err_chunk);
             sse.sendEvent(err_chunk) catch return;
