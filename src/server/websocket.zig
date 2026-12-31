@@ -276,8 +276,20 @@ pub const Reader = struct {
         const out = try self.allocator.alloc(u8, payload_len);
         @memcpy(out, data[pos .. pos + payload_len]);
         if (masked) {
-            for (out, 0..) |*b, i| {
-                b.* ^= mask_key[i & 3];
+            const Vec16 = @Vector(16, u8);
+            const mask16: Vec16 = .{
+                mask_key[0], mask_key[1], mask_key[2], mask_key[3],
+                mask_key[0], mask_key[1], mask_key[2], mask_key[3],
+                mask_key[0], mask_key[1], mask_key[2], mask_key[3],
+                mask_key[0], mask_key[1], mask_key[2], mask_key[3],
+            };
+            var mi: usize = 0;
+            while (mi + 16 <= out.len) : (mi += 16) {
+                const v: Vec16 = out[mi..][0..16].*;
+                out[mi..][0..16].* = v ^ mask16;
+            }
+            while (mi < out.len) : (mi += 1) {
+                out[mi] ^= mask_key[mi & 3];
             }
         }
         self.consume(pos + payload_len);

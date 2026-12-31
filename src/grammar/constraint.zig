@@ -138,10 +138,10 @@ pub const Constraint = struct {
         const out = self.scratch;
         switch (self.phase) {
             .json => {
-                @memcpy(out, try self.compiled.tokenMask(self.vocab, self.state));
-                if (self.compiled.auto.isAccepting(self.state)) {
-                    if (self.frame == .inkling) self.allow(self.inkling.end_message) else self.allowStops();
-                }
+                const base = try self.compiled.tokenMask(self.vocab, self.state);
+                if (!self.compiled.auto.isAccepting(self.state)) return base;
+                @memcpy(out, base);
+                if (self.frame == .inkling) self.allow(self.inkling.end_message) else self.allowStops();
             },
             .thinking => {
                 @memcpy(out, self.vocab.plain_mask);

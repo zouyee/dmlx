@@ -833,9 +833,7 @@ fn isValidJsonScalarOrContainer(allocator: std.mem.Allocator, trimmed: []const u
         std.mem.eql(u8, trimmed, "false") or
         std.mem.eql(u8, trimmed, "null");
     if (!looks_typed) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
-    parsed.deinit();
-    return true;
+    return std.json.validate(allocator, trimmed) catch false;
 }
 
 test "parseAtemFormat: parses typed JSON and unquoted string parameters" {
@@ -973,14 +971,16 @@ fn parseLooseJsonObject(allocator: std.mem.Allocator, raw: []const u8) ?std.json
             else => {},
         }
     }
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    buf.appendSlice(allocator, text[0..end]) catch return null;
-    if (depth > 0) {
+    const slice: []const u8 = if (depth == 0) text[0..end] else blk_fix: {
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(allocator);
+        buf.appendSlice(allocator, text[0..end]) catch return null;
         if (in_string) buf.append(allocator, '"') catch return null;
         buf.appendNTimes(allocator, '}', depth) catch return null;
-    }
-    const p = std.json.parseFromSlice(std.json.Value, allocator, buf.items, .{ .parse_numbers = false, .allocate = .alloc_always }) catch return null;
+        break :blk_fix buf.toOwnedSlice(allocator) catch return null;
+    };
+    defer if (depth > 0) allocator.free(slice);
+    const p = std.json.parseFromSlice(std.json.Value, allocator, slice, .{ .parse_numbers = false, .allocate = .alloc_always }) catch return null;
     if (p.value == .object) return p;
     p.deinit();
     return null;

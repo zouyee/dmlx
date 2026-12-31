@@ -34,7 +34,7 @@ pub const VTable = struct {
     /// Release all resources held by this strategy.
     deinit: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
     /// Raw bytes of every token id (index = id), for structured output.
-    tokenPieces: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]TokenPiece = null,
+    tokenPieces: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator) anyerror!TokenPieces = null,
     /// Optional buffer-reusing decode path for zero-alloc streaming detokenization.
     decodeInto: ?*const fn (ptr: *anyopaque, ids: []const u32, out: *std.ArrayList(u8), allocator: std.mem.Allocator) anyerror!void = null,
 };
@@ -43,6 +43,17 @@ pub const VTable = struct {
 pub const TokenPiece = struct {
     bytes: []const u8,
     special: bool,
+};
+
+/// Contiguous 2-allocation backing store for all vocabulary token pieces.
+pub const TokenPieces = struct {
+    items: []TokenPiece,
+    bytes_pool: []u8,
+
+    pub fn deinit(self: TokenPieces, allocator: std.mem.Allocator) void {
+        allocator.free(self.items);
+        allocator.free(self.bytes_pool);
+    }
 };
 
 /// Runtime-polymorphic handle to a tokenizer strategy.
@@ -81,9 +92,9 @@ pub const TokenizerStrategy = struct {
         try out.appendSlice(allocator, s);
     }
 
-    /// Per-id byte strings (caller frees with `freeTokenPieces`), or
+    /// Per-id byte strings (caller frees with `pieces.deinit(allocator)`), or
     /// error.TokenPiecesUnsupported.
-    pub fn tokenPieces(self: TokenizerStrategy, allocator: std.mem.Allocator) ![]TokenPiece {
+    pub fn tokenPieces(self: TokenizerStrategy, allocator: std.mem.Allocator) !TokenPieces {
         const f = self.vtable.tokenPieces orelse return error.TokenPiecesUnsupported;
         return f(self.ptr, allocator);
     }
@@ -95,7 +106,3 @@ pub const TokenizerStrategy = struct {
         return self.vtable.deinit(self.ptr, allocator);
     }
 };
-pub fn freeTokenPieces(allocator: std.mem.Allocator, pieces: []TokenPiece) void {
-    for (pieces) |p| allocator.free(p.bytes);
-    allocator.free(pieces);
-}

@@ -893,13 +893,11 @@ pub const Decoder = union(enum) {
         out.clearRetainingCapacity();
         switch (self) {
             .byte_level => |bl| try bl.decodeInto(allocator, text, out),
+            .replace => |r| try r.decodeInto(allocator, text, out),
             .fuse => try out.appendSlice(allocator, text),
             .strip => |s| try out.appendSlice(allocator, s.sliceStripped(text)),
-            else => {
-                const decoded = try self.decode(allocator, text);
-                defer allocator.free(decoded);
-                try out.appendSlice(allocator, decoded);
-            },
+            .byte_fallback => |bf| try bf.decodeInto(allocator, text, out),
+            .sequence => |seq| try seq.decodeInto(allocator, text, out),
         }
     }
 
@@ -916,10 +914,8 @@ pub const Decoder = union(enum) {
 };
 
 pub const ByteFallbackDecoder = struct {
-    pub fn decode(_: ByteFallbackDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        var result = std.ArrayList(u8).empty;
-        errdefer result.deinit(allocator);
-
+    pub fn decodeInto(_: ByteFallbackDecoder, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        try out.ensureUnusedCapacity(allocator, text.len);
         var i: usize = 0;
         while (i < text.len) {
             if (i + 6 <= text.len and
@@ -930,15 +926,20 @@ pub const ByteFallbackDecoder = struct {
             {
                 const hex_str = text[i + 3 .. i + 5];
                 if (std.fmt.parseInt(u8, hex_str, 16)) |byte| {
-                    try result.append(allocator, byte);
+                    out.appendAssumeCapacity(byte);
                     i += 6;
                     continue;
                 } else |_| {}
             }
-            try result.append(allocator, text[i]);
+            out.appendAssumeCapacity(text[i]);
             i += 1;
         }
+    }
 
+    pub fn decode(self: ByteFallbackDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+        var result = std.ArrayList(u8).empty;
+        errdefer result.deinit(allocator);
+        try self.decodeInto(allocator, text, &result);
         return result.toOwnedSlice(allocator);
     }
 };
@@ -946,19 +947,30 @@ pub const ByteFallbackDecoder = struct {
 pub const SequenceDecoder = struct {
     decoders: []Decoder,
 
-    pub fn decode(self: SequenceDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        var current: ?[]const u8 = null;
-        errdefer if (current) |c| allocator.free(c);
-
+    pub fn decodeInto(self: SequenceDecoder, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        var tmp = std.ArrayList(u8).empty;
+        defer tmp.deinit(allocator);
+        var src: []const u8 = text;
+        var in_out = false;
         for (self.decoders) |dec| {
-            // FuseDecoder is a no-op once tokens are already concatenated.
             if (dec == .fuse) continue;
-            const next = try dec.decode(allocator, current orelse text);
-            if (current) |c| allocator.free(c);
-            current = next;
+            if (in_out) {
+                try dec.decodeInto(allocator, out.items, &tmp);
+                std.mem.swap(std.ArrayList(u8), out, &tmp);
+            } else {
+                try dec.decodeInto(allocator, src, out);
+                in_out = true;
+            }
+            src = out.items;
         }
+        if (!in_out) try out.appendSlice(allocator, text);
+    }
 
-        return current orelse try allocator.dupe(u8, text);
+    pub fn decode(self: SequenceDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        try self.decodeInto(allocator, text, &out);
+        return out.toOwnedSlice(allocator);
     }
 
     pub fn deinit(self: *SequenceDecoder, allocator: std.mem.Allocator) void {
@@ -1012,6 +1024,20 @@ pub const ByteLevelDecoder = struct {
 pub const ReplaceDecoder = struct {
     pattern: []const u8,
     content: []const u8,
+
+    pub fn decodeInto(self: ReplaceDecoder, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        if (self.pattern.len == 0) {
+            try out.appendSlice(allocator, text);
+            return;
+        }
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, text, pos, self.pattern)) |at| {
+            try out.appendSlice(allocator, text[pos..at]);
+            try out.appendSlice(allocator, self.content);
+            pos = at + self.pattern.len;
+        }
+        try out.appendSlice(allocator, text[pos..]);
+    }
 
     pub fn decode(self: ReplaceDecoder, allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
         return replaceAll(allocator, text, self.pattern, self.content);

@@ -835,11 +835,12 @@ const DuplexWorkerContext = struct {
 
             fn flushText(c: *@This()) void {
                 if (c.isAborted()) return;
-                if (c.detok.flush() catch null) |tail| {
-                    defer c.allocator.free(tail);
-                    c.emitPiece(tail) catch |err| {
-                        std.log.warn("[realtime] flushText detok failed: {}", .{err});
-                    };
+                if (c.detok.flushSlice() catch null) |tail| {
+                    if (tail.len > 0) {
+                        c.emitPiece(tail) catch |err| {
+                            std.log.warn("[realtime] flushText detok failed: {}", .{err});
+                        };
+                    }
                 }
                 if (c.has_tools and !c.isAborted()) {
                     const rem = c.tool_filter.takeTail();
@@ -858,8 +859,8 @@ const DuplexWorkerContext = struct {
                 const c: *@This() = @ptrCast(@alignCast(ptr));
                 if (c.isAborted()) return;
                 if (c.first_token_ns == 0) c.first_token_ns = monotonicNs();
-                const piece = (try c.detok.addToken(tok_id)) orelse return;
-                defer c.allocator.free(piece);
+                const piece = try c.detok.addTokenSlice(tok_id);
+                if (piece.len == 0) return;
                 try c.emitPiece(piece);
             }
 

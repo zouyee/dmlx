@@ -70,14 +70,9 @@ fn appendContentBlockJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator,
             try out.appendSlice(allocator, "\",\"name\":\"");
             try jsonEscapeInto(out, allocator, tu.name);
             try out.appendSlice(allocator, "\",\"input\":");
-            var valid_obj = false;
-            if (tu.input_json.len > 0) {
-                if (std.json.parseFromSlice(std.json.Value, allocator, tu.input_json, .{})) |parsed| {
-                    valid_obj = (parsed.value == .object);
-                    parsed.deinit();
-                } else |_| {}
-            }
-            try out.appendSlice(allocator, if (valid_obj) tu.input_json else "{}");
+            const trimmed_in = std.mem.trim(u8, tu.input_json, " \t\r\n");
+            const valid_obj = trimmed_in.len >= 2 and trimmed_in[0] == '{' and (std.json.validate(allocator, trimmed_in) catch false);
+            try out.appendSlice(allocator, if (valid_obj) trimmed_in else "{}");
             try out.appendSlice(allocator, "}");
         },
     }

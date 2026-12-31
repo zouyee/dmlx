@@ -766,6 +766,7 @@ pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod
 // tokenization of its text (decodes to the same string), it may just
 // split differently at the seam.
 const TokenPrefixEntry = struct {
+    id: u64,
     prompt: []u8,
     tokens: []u32,
     head_hash: u64,
@@ -776,6 +777,7 @@ const token_prefix_max_bytes: usize = 8 * 1024 * 1024;
 var token_prefix_cache: [token_prefix_cap]?TokenPrefixEntry = .{null} ** token_prefix_cap;
 var token_prefix_bytes: usize = 0;
 var token_prefix_access: u64 = 0;
+var token_prefix_next_id: u64 = 0;
 var token_prefix_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
 inline fn entryBytes(ent: TokenPrefixEntry) usize {
@@ -797,8 +799,8 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     // Lookup: longest cached prompt that is a prefix of this one.
     const req_head_hash = promptHeadHash(prompt_text);
     var hit: ?usize = null;
+    var hit_id: u64 = 0;
     var hit_len: usize = 0;
-    var cached_tok_len: usize = 0;
     var prefix_tokens: ?[]u32 = null;
     tpLock();
     for (&token_prefix_cache, 0..) |*e, i| {
@@ -808,8 +810,8 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
                 if (ent.prompt.len > 0 and ent.prompt[ent.prompt.len - 1] != prompt_text[ent.prompt.len - 1]) continue;
                 if (std.mem.eql(u8, ent.prompt, prompt_text[0..ent.prompt.len])) {
                     hit = i;
+                    hit_id = ent.id;
                     hit_len = ent.prompt.len;
-                    cached_tok_len = ent.tokens.len;
                 }
             }
         }
@@ -869,9 +871,7 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     if (!found) {
         if (hit) |hi| {
             if (token_prefix_cache[hi]) |ent| {
-                if (ent.prompt.len == hit_len and ent.prompt.len < prompt_text.len and
-                    std.mem.eql(u8, ent.prompt, prompt_text[0..ent.prompt.len]))
-                {
+                if (ent.id == hit_id and ent.prompt.len < prompt_text.len) {
                     slot = hi;
                     found = true;
                 }
@@ -916,7 +916,9 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
         n_evicted += 1;
         token_prefix_cache[oi] = null;
     }
+    token_prefix_next_id += 1;
     token_prefix_cache[slot] = .{
+        .id = token_prefix_next_id,
         .prompt = p_copy,
         .tokens = t_copy,
         .head_hash = req_head_hash,

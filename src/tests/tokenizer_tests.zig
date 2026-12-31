@@ -554,14 +554,14 @@ test "BpeTokenizer tokenPieces maps ByteLevel symbols to raw bytes and flags add
         \\ "decoder":{"type":"ByteLevel","add_prefix_space":true}}
     );
     const pieces = try tokenizer.asStrategy().tokenPieces(allocator);
-    defer mlx.tokenizer.freeTokenPieces(allocator, pieces);
-    try std.testing.expectEqual(@as(usize, 5), pieces.len);
-    try std.testing.expectEqualStrings("{", pieces[0].bytes);
-    try std.testing.expectEqualStrings(" \"", pieces[1].bytes);
-    try std.testing.expectEqualStrings("\n", pieces[2].bytes);
-    try std.testing.expectEqualStrings("\xc3\xa9", pieces[3].bytes);
-    try std.testing.expectEqualStrings("<|end|>", pieces[4].bytes);
-    try std.testing.expect(pieces[4].special and !pieces[0].special);
+    defer pieces.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 5), pieces.items.len);
+    try std.testing.expectEqualStrings("{", pieces.items[0].bytes);
+    try std.testing.expectEqualStrings(" \"", pieces.items[1].bytes);
+    try std.testing.expectEqualStrings("\n", pieces.items[2].bytes);
+    try std.testing.expectEqualStrings("\xc3\xa9", pieces.items[3].bytes);
+    try std.testing.expectEqualStrings("<|end|>", pieces.items[4].bytes);
+    try std.testing.expect(pieces.items[4].special and !pieces.items[0].special);
 }
 
 test "StreamingDetokenizer anchored window parity across ByteLevel, Strip(start=1), Strip(stop=1), and long streams" {

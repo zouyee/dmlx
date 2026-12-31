@@ -208,7 +208,13 @@ pub const Vocab = struct {
             while (c < end) : (c = self.node_end[c]) {
                 const next = try auto.step(it.state, self.node_byte[c]);
                 if (next != automaton.dead) {
-                    if (sp < stack_inline.len) {
+                    if (self.node_end[c] == c + 1) {
+                        const clen = self.node_tok_len[c];
+                        if (clen > 0) {
+                            const cstart = self.node_tok_start[c];
+                            for (self.tok_pool[cstart .. cstart + clen]) |id| maskSet(out, id);
+                        }
+                    } else if (sp < stack_inline.len) {
                         stack_inline[sp] = .{ .node = c, .state = next };
                         sp += 1;
                     } else {

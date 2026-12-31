@@ -603,9 +603,11 @@ pub const BpeTokenizer = struct {
     ) !void {
         const is_legacy = (self.normalizer == .none and self.pre_tokenizer == null and self.decoder == null);
 
-        // Normalize
+        // Normalize (zero-copy when normalizer is .none)
         const normalized = if (is_legacy)
             try legacyNormalize(arena_alloc, text)
+        else if (self.normalizer == .none)
+            text
         else
             try self.normalizer.normalize(arena_alloc, text);
 
@@ -933,66 +935,73 @@ pub const BpeTokenizer = struct {
     /// Output bytes of every token id, decoded token by token: ByteLevel
     /// symbols map back to raw bytes, otherwise "▁" is a space and
     /// "<0xNN>" a byte. Added tokens are special and keep their text.
-    pub fn tokenPieces(self: *BpeTokenizer, allocator: std.mem.Allocator) ![]interface.TokenPiece {
+    pub fn tokenPieces(self: *BpeTokenizer, allocator: std.mem.Allocator) !interface.TokenPieces {
         var max_id: u32 = if (self.id_to_piece.len > 0) @intCast(self.id_to_piece.len - 1) else 0;
         var it = self.ids_to_tokens.keyIterator();
         while (it.next()) |id| max_id = @max(max_id, id.*);
         if (max_id > 4_000_000) return error.VocabTooLarge;
-        const pieces = try allocator.alloc(interface.TokenPiece, @as(usize, max_id) + 1);
-        var filled: usize = 0;
-        errdefer {
-            for (pieces[0..filled]) |p| allocator.free(p.bytes);
-            allocator.free(pieces);
-        }
+        const n_pieces = @as(usize, max_id) + 1;
+        const pieces = try allocator.alloc(interface.TokenPiece, n_pieces);
+        errdefer allocator.free(pieces);
+        const spans = try allocator.alloc(struct { off: u32, len: u32 }, n_pieces);
+        defer allocator.free(spans);
+
+        var pool = std.ArrayList(u8).empty;
+        errdefer pool.deinit(allocator);
+        try pool.ensureTotalCapacity(allocator, n_pieces * 6);
+
         var special_ids = std.AutoHashMap(u32, void).init(allocator);
         defer special_ids.deinit();
         var at = self.added_tokens.valueIterator();
         while (at.next()) |id| try special_ids.put(id.*, {});
         const byte_level = if (self.decoder) |d| decoderIsByteLevel(d) else false;
-        for (pieces, 0..) |*p, i| {
+        for (pieces, spans, 0..) |*p, *sp, i| {
             const id: u32 = @intCast(i);
             const raw = self.lookupPiece(id);
             const special = special_ids.contains(id);
-            var out = std.ArrayList(u8).empty;
-            errdefer out.deinit(allocator);
+            const start = pool.items.len;
             if (special) {
-                try out.appendSlice(allocator, raw);
+                try pool.appendSlice(allocator, raw);
             } else if (byte_level) {
                 const view = std.unicode.Utf8View.init(raw) catch null;
                 if (view) |v| {
                     var cps = v.iterator();
                     while (cps.nextCodepoint()) |cp| {
-                        if (pt.decodeByteLevelCp(cp)) |b| try out.append(allocator, b) else {
+                        if (pt.decodeByteLevelCp(cp)) |b| try pool.append(allocator, b) else {
                             var enc: [4]u8 = undefined;
                             const n = std.unicode.utf8Encode(cp, &enc) catch 0;
-                            try out.appendSlice(allocator, enc[0..n]);
+                            try pool.appendSlice(allocator, enc[0..n]);
                         }
                     }
-                } else try out.appendSlice(allocator, raw);
+                } else try pool.appendSlice(allocator, raw);
             } else {
                 var j: usize = 0;
                 while (j < raw.len) {
                     if (std.mem.startsWith(u8, raw[j..], "\u{2581}")) {
-                        try out.append(allocator, ' ');
+                        try pool.append(allocator, ' ');
                         j += "\u{2581}".len;
                     } else if (raw.len - j == 6 and std.mem.startsWith(u8, raw[j..], "<0x") and raw[j + 5] == '>') {
                         const byte = std.fmt.parseInt(u8, raw[j + 3 .. j + 5], 16) catch {
-                            try out.append(allocator, raw[j]);
+                            try pool.append(allocator, raw[j]);
                             j += 1;
                             continue;
                         };
-                        try out.append(allocator, byte);
+                        try pool.append(allocator, byte);
                         j += 6;
                     } else {
-                        try out.append(allocator, raw[j]);
+                        try pool.append(allocator, raw[j]);
                         j += 1;
                     }
                 }
             }
-            p.* = .{ .bytes = try out.toOwnedSlice(allocator), .special = special };
-            filled += 1;
+            sp.* = .{ .off = @intCast(start), .len = @intCast(pool.items.len - start) };
+            p.special = special;
         }
-        return pieces;
+        const bytes_pool = try pool.toOwnedSlice(allocator);
+        for (pieces, spans) |*p, sp| {
+            p.bytes = bytes_pool[sp.off .. sp.off + sp.len];
+        }
+        return .{ .items = pieces, .bytes_pool = bytes_pool };
     }
     pub fn vocabSize(self: BpeTokenizer) usize {
         return self.vocab.count();
@@ -1017,7 +1026,7 @@ pub const BpeTokenizer = struct {
         .tokenPieces = tokenPiecesImpl,
         .decodeInto = decodeIntoImpl,
     };
-    fn tokenPiecesImpl(ptr: *anyopaque, allocator: std.mem.Allocator) ![]interface.TokenPiece {
+    fn tokenPiecesImpl(ptr: *anyopaque, allocator: std.mem.Allocator) !interface.TokenPieces {
         const self: *BpeTokenizer = @ptrCast(@alignCast(ptr));
         return self.tokenPieces(allocator);
     }

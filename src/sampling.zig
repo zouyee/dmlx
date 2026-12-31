@@ -8,24 +8,19 @@
 
 const std = @import("std");
 
-/// Argmax over a raw f32 logits slice (zero allocations).
+/// Argmax over a raw f32 logits slice (zero allocations, 8-wide SIMD).
 pub fn argmaxSlice(logits: []const f32) u32 {
-    if (logits.len == 0) return 0;
-    var max_idx: usize = 0;
-    var max_val: f32 = -std.math.inf(f32);
-    for (logits, 0..) |v, i| {
-        if (v > max_val) {
-            max_val = v;
-            max_idx = i;
-        }
-    }
-    return @intCast(max_idx);
+    return argmaxSliceWithFallback(logits, 0);
 }
 
 fn firstAllowedToken(mask: ?[]const u64, n: usize) u32 {
     const m = mask orelse return 0;
-    for (0..n) |i| {
-        if (i >> 6 < m.len and (m[i >> 6] >> @intCast(i & 63)) & 1 != 0) return @intCast(i);
+    const total_words = @min(m.len, (n + 63) >> 6);
+    for (0..total_words) |wi| {
+        var w = m[wi];
+        const rem = n - (wi << 6);
+        if (rem < 64) w &= (@as(u64, 1) << @intCast(rem)) - 1;
+        if (w != 0) return @intCast((wi << 6) + @ctz(w));
     }
     return 0;
 }
@@ -34,6 +29,20 @@ fn tokenAllowed(mask: ?[]const u64, tok: u32) bool {
     const m = mask orelse return true;
     const i: usize = tok;
     return i >> 6 < m.len and (m[i >> 6] >> @intCast(i & 63)) & 1 != 0;
+}
+
+fn minHeapSiftDown(vals: []f32, ids: []u32, len: usize) void {
+    var i: usize = 0;
+    while (true) {
+        const l = (i << 1) + 1;
+        if (l >= len) break;
+        const r = l + 1;
+        const smallest = if (r < len and vals[r] < vals[l]) r else l;
+        if (vals[i] <= vals[smallest]) break;
+        std.mem.swap(f32, &vals[i], &vals[smallest]);
+        std.mem.swap(u32, &ids[i], &ids[smallest]);
+        i = smallest;
+    }
 }
 
 /// Zero-allocation stack top-k/top-p sampler over raw f32 logits (`k <= 256`).
@@ -47,23 +56,32 @@ pub fn sampleFastF32(logits: []const f32, temperature: f32, top_k_raw: usize, to
     var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
     var top_ids: [256]u32 = .{0} ** 256;
     var min_val: f32 = -std.math.inf(f32);
-    var min_idx: usize = 0;
     var found: usize = 0;
 
-    for (logits, 0..) |v, idx| {
-        if (std.math.isNan(v)) continue;
-        if (v > min_val) {
-            top_vals[min_idx] = v;
-            top_ids[min_idx] = @intCast(idx);
-            found = @min(found + 1, k_lim);
-            min_val = top_vals[0];
-            min_idx = 0;
-            for (1..k_lim) |j| {
-                if (top_vals[j] < min_val) {
-                    min_val = top_vals[j];
-                    min_idx = j;
-                }
+    const Vec8 = @Vector(8, f32);
+    var idx: usize = 0;
+    while (idx + 8 <= logits.len) : (idx += 8) {
+        const chunk: Vec8 = logits[idx..][0..8].*;
+        if (!@reduce(.Or, chunk > @as(Vec8, @splat(min_val)))) continue;
+        inline for (0..8) |lane| {
+            const v = logits[idx + lane];
+            if (v > min_val) {
+                top_vals[0] = v;
+                top_ids[0] = @intCast(idx + lane);
+                found = @min(found + 1, k_lim);
+                minHeapSiftDown(top_vals[0..k_lim], top_ids[0..k_lim], k_lim);
+                min_val = top_vals[0];
             }
+        }
+    }
+    while (idx < logits.len) : (idx += 1) {
+        const v = logits[idx];
+        if (v > min_val) {
+            top_vals[0] = v;
+            top_ids[0] = @intCast(idx);
+            found = @min(found + 1, k_lim);
+            minHeapSiftDown(top_vals[0..k_lim], top_ids[0..k_lim], k_lim);
+            min_val = top_vals[0];
         }
     }
     if (found == 0) return 0;
@@ -135,8 +153,14 @@ fn sampleSorted(top: []const ScoredToken, p: f32, allocator: std.mem.Allocator, 
     const max_score: f32 = top[0].score;
     if (!std.math.isFinite(max_score)) return top[0].token;
 
-    const probs = try allocator.alloc(f32, k_actual);
-    defer allocator.free(probs);
+    var stack_probs: [256]f32 = undefined;
+    var heap_probs: ?[]f32 = null;
+    defer if (heap_probs) |hp| allocator.free(hp);
+    const probs: []f32 = if (k_actual <= stack_probs.len) stack_probs[0..k_actual] else blk_p: {
+        const hp = try allocator.alloc(f32, k_actual);
+        heap_probs = hp;
+        break :blk_p hp;
+    };
 
     var sum_exp: f32 = 0;
     for (0..k_actual) |i| {
@@ -198,9 +222,22 @@ pub const SamplerConfig = struct {
         if (data_mut.len == 0) return error.NoAllowedToken;
         if (self.token_mask) |mask| {
             var any = false;
-            for (data_mut, 0..) |*v, i| {
-                const allowed = i >> 6 < mask.len and (mask[i >> 6] >> @intCast(i & 63)) & 1 != 0;
-                if (!allowed) v.* = -std.math.inf(f32) else any = true;
+            const n = data_mut.len;
+            const n_words = (n + 63) >> 6;
+            const neg_inf = -std.math.inf(f32);
+            for (0..n_words) |wi| {
+                const base = wi << 6;
+                const end = @min(base + 64, n);
+                const w: u64 = if (wi < mask.len) mask[wi] else 0;
+                if (w == ~@as(u64, 0)) {
+                    any = true;
+                } else if (w == 0) {
+                    @memset(data_mut[base..end], neg_inf);
+                } else {
+                    for (base..end, 0..) |idx, bit| {
+                        if ((w >> @intCast(bit)) & 1 == 0) data_mut[idx] = neg_inf else any = true;
+                    }
+                }
             }
             if (!any) return error.NoAllowedToken;
         }
@@ -231,9 +268,22 @@ fn argmaxSliceWithFallback(logits: []const f32, fallback_tok: u32) u32 {
     if (logits.len == 0) return 0;
     var max_idx: usize = fallback_tok;
     var max_val: f32 = -std.math.inf(f32);
-    for (logits, 0..) |v, i| {
-        if (v > max_val) {
-            max_val = v;
+    const Vec8 = @Vector(8, f32);
+    var i: usize = 0;
+    while (i + 8 <= logits.len) : (i += 8) {
+        const chunk: Vec8 = logits[i..][0..8].*;
+        if (!@reduce(.Or, chunk > @as(Vec8, @splat(max_val)))) continue;
+        inline for (0..8) |lane| {
+            const v = logits[i + lane];
+            if (v > max_val) {
+                max_val = v;
+                max_idx = i + lane;
+            }
+        }
+    }
+    while (i < logits.len) : (i += 1) {
+        if (logits[i] > max_val) {
+            max_val = logits[i];
             max_idx = i;
         }
     }
@@ -301,20 +351,37 @@ fn topKTopPSampleSlice(
         return sampleSorted(all[0..take], p, allocator, rand);
     }
 
-    const top = try allocator.alloc(ScoredToken, k_actual);
-    defer allocator.free(top);
+    var top: [64]ScoredToken = undefined;
     var top_len: usize = 0;
-    for (data, 0..) |v, i| {
-        const s = v * inv_t;
-        if (std.math.isNan(s) or std.math.isNegativeInf(s)) continue;
-        if (top_len == k_actual and s < top[top_len - 1].score) continue;
-        var pos: usize = 0;
-        while (pos < top_len and top[pos].score >= s) : (pos += 1) {}
-        if (pos >= k_actual) continue;
-        if (top_len < k_actual) top_len += 1;
-        var j = top_len - 1;
-        while (j > pos) : (j -= 1) top[j] = top[j - 1];
-        top[pos] = .{ .token = @intCast(i), .score = s };
+    var min_raw: f32 = -std.math.inf(f32);
+    const Insert = struct {
+        fn push(top_buf: *[64]ScoredToken, len_ptr: *usize, min_ptr: *f32, k_lim: usize, inv_temp: f32, temp: f32, v: f32, idx_tok: usize) void {
+            if (!(v > -std.math.inf(f32))) return;
+            if (len_ptr.* == k_lim and v <= min_ptr.*) return;
+            const s = v * inv_temp;
+            var pos: usize = 0;
+            while (pos < len_ptr.* and top_buf[pos].score >= s) : (pos += 1) {}
+            if (pos >= k_lim) return;
+            if (len_ptr.* < k_lim) len_ptr.* += 1;
+            var j = len_ptr.* - 1;
+            while (j > pos) : (j -= 1) top_buf[j] = top_buf[j - 1];
+            top_buf[pos] = .{ .token = @intCast(idx_tok), .score = s };
+            if (len_ptr.* == k_lim) min_ptr.* = top_buf[len_ptr.* - 1].score * temp;
+        }
+    };
+    const Vec8 = @Vector(8, f32);
+    var i: usize = 0;
+    while (i + 8 <= data.len) : (i += 8) {
+        if (top_len == k_actual) {
+            const chunk: Vec8 = data[i..][0..8].*;
+            if (!@reduce(.Or, chunk > @as(Vec8, @splat(min_raw)))) continue;
+        }
+        inline for (0..8) |lane| {
+            Insert.push(&top, &top_len, &min_raw, k_actual, inv_t, temperature, data[i + lane], i + lane);
+        }
+    }
+    while (i < data.len) : (i += 1) {
+        Insert.push(&top, &top_len, &min_raw, k_actual, inv_t, temperature, data[i], i);
     }
     if (top_len == 0) return fallback_tok;
     return sampleSorted(top[0..top_len], p, allocator, rand);

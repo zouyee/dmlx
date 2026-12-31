@@ -140,10 +140,10 @@ pub const EngineLoop = struct {
     fn guidedVocab(self: *EngineLoop) !*grammar.Vocab {
         if (self.guided_vocab) |v| return v;
         const pieces = try self.tokenizer.tokenPieces(self.allocator);
-        defer root.tokenizer.freeTokenPieces(self.allocator, pieces);
+        defer pieces.deinit(self.allocator);
         const v = try self.allocator.create(grammar.Vocab);
         errdefer self.allocator.destroy(v);
-        v.* = try grammar.Vocab.init(self.allocator, pieces);
+        v.* = try grammar.Vocab.init(self.allocator, pieces.items);
         self.guided_vocab = v;
         return v;
     }
