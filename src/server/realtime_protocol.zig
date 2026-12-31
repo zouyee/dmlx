@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const utils_mod = @import("utils.zig");
+const responses_format = @import("responses/format.zig");
 const ws = @import("websocket.zig");
 const sender_mod = @import("realtime_sender.zig");
 
@@ -199,20 +200,20 @@ pub const SessionSnapshot = struct {
 
 pub const ResponseDoneMetrics = struct {
     resp_id: u64,
-    cancelled: bool,
-    incremental: bool,
-    compacted: bool,
-    vision_cached: bool,
+    cancelled: bool = false,
+    incremental: bool = false,
+    compacted: bool = false,
+    vision_cached: bool = false,
     audio_prefetch_hit: bool = false,
     kv_len: usize = 0,
-    input_tokens: usize,
-    output_tokens: usize,
-    session_tokens: usize,
-    vision_ms: f64,
-    ttft_ms: f64,
-    decode_ms: f64,
-    total_ms: f64,
-    tok_s: f64,
+    input_tokens: usize = 0,
+    output_tokens: usize = 0,
+    session_tokens: usize = 0,
+    vision_ms: f64 = 0.0,
+    ttft_ms: f64 = 0.0,
+    decode_ms: f64 = 0.0,
+    total_ms: f64 = 0.0,
+    tok_s: f64 = 0.0,
 };
 
 /// Decode a `data:image/...;base64,<payload>` URL or raw base64 string into bytes.
@@ -828,15 +829,11 @@ pub fn writeFunctionCallDone(
     // Also emit GA `response.output_item.done` so OpenAI Realtime GA clients dispatch the completed tool call.
     var ga = std.ArrayList(u8).empty;
     errdefer ga.deinit(alloc);
-    try ga.print(alloc, "{{\"type\":\"response.output_item.done\",\"response_id\":\"resp_{d}\",\"item\":{{\"id\":\"fc_", .{resp_id});
-    try utils_mod.jsonEscapeInto(&ga, alloc, call_id);
-    try ga.appendSlice(alloc, "\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"");
-    try utils_mod.jsonEscapeInto(&ga, alloc, call_id);
-    try ga.appendSlice(alloc, "\",\"name\":\"");
-    try utils_mod.jsonEscapeInto(&ga, alloc, name);
-    try ga.appendSlice(alloc, "\",\"arguments\":\"");
-    try utils_mod.jsonEscapeInto(&ga, alloc, arguments_json);
-    try ga.appendSlice(alloc, "\"}}}");
+    const fc_id = try std.fmt.allocPrint(alloc, "fc_{s}", .{call_id});
+    defer alloc.free(fc_id);
+    try ga.print(alloc, "{{\"type\":\"response.output_item.done\",\"response_id\":\"resp_{d}\",\"item\":", .{resp_id});
+    try responses_format.appendFunctionCallItem(&ga, alloc, fc_id, call_id, name, arguments_json);
+    try ga.append(alloc, '}');
     try sink.sendOwnedText(alloc, try ga.toOwnedSlice(alloc), false);
 }
 

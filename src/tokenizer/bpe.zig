@@ -415,28 +415,9 @@ pub const BpeTokenizer = struct {
     }
 
     fn rebuildFastTables(self: *BpeTokenizer) !void {
-        if (self.ids_to_tokens.count() > 0) {
-            if (self.id_to_piece.len > 0) {
-                self.allocator.free(self.id_to_piece);
-                self.id_to_piece = &.{};
-            }
-            var max_id: u32 = 0;
-            var has_any = false;
-            var id_it = self.ids_to_tokens.keyIterator();
-            while (id_it.next()) |id| {
-                if (!has_any or id.* > max_id) max_id = id.*;
-                has_any = true;
-            }
-            if (has_any and max_id <= 1_000_000) {
-                const table = try self.allocator.alloc([]const u8, @as(usize, max_id) + 1);
-                @memset(table, "");
-                var kv_it = self.ids_to_tokens.iterator();
-                while (kv_it.next()) |kv| {
-                    table[kv.key_ptr.*] = kv.value_ptr.*;
-                }
-                self.id_to_piece = table;
-                self.ids_to_tokens.clearAndFree();
-            }
+        if (self.ids_to_tokens.count() > 0 and self.id_to_piece.len > 0) {
+            self.allocator.free(self.id_to_piece);
+            self.id_to_piece = &.{};
         }
 
         if (self.added_entries.len > 0) {
@@ -681,14 +662,7 @@ pub const BpeTokenizer = struct {
                     var best_rank: usize = std.math.maxInt(usize);
                     var best_idx: usize = std.math.maxInt(usize);
                     for (0..n - 1) |i| {
-                        const a = segment[stack_bounds[i]..stack_bounds[i + 1]];
-                        const b = segment[stack_bounds[i + 1]..stack_bounds[i + 2]];
-                        var key_buf: [512]u8 = undefined;
-                        if (a.len + 1 + b.len > key_buf.len) continue;
-                        @memcpy(key_buf[0..a.len], a);
-                        key_buf[a.len] = 0;
-                        @memcpy(key_buf[a.len + 1 .. a.len + 1 + b.len], b);
-                        if (self.merges.str_map.get(key_buf[0 .. a.len + 1 + b.len])) |rank| {
+                        if (lookupStrRank(&self.merges.str_map, segment, stack_bounds[i], stack_bounds[i + 1], stack_bounds[i + 2])) |rank| {
                             if (rank < best_rank) {
                                 best_rank = rank;
                                 best_idx = i;

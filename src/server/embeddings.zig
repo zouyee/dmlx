@@ -42,25 +42,10 @@ pub const EmbedResult = struct {
     body: []u8,
 };
 
-fn errorJson(allocator: std.mem.Allocator, err_type: []const u8, code: []const u8, message: []const u8) ![]u8 {
-    var esc_msg = std.ArrayList(u8).empty;
-    defer esc_msg.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_msg, allocator, message);
-    var esc_type = std.ArrayList(u8).empty;
-    defer esc_type.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_type, allocator, err_type);
-    var esc_code = std.ArrayList(u8).empty;
-    defer esc_code.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_code, allocator, code);
-    return std.fmt.allocPrint(allocator,
-        \\{{"error":{{"message":"{s}","type":"{s}","code":"{s}"}}}}
-    , .{ esc_msg.items, esc_type.items, esc_code.items });
-}
-
 fn invalidRequest(allocator: std.mem.Allocator, code: []const u8, message: []const u8) !EmbedResult {
     return .{
         .status = 400,
-        .body = try errorJson(allocator, "invalid_request_error", code, message),
+        .body = try utils_mod.invalidRequestJson(allocator, code, message),
     };
 }
 
@@ -143,7 +128,7 @@ pub fn handleEmbeddingsRequest(
     const embed = runner orelse {
         return .{
             .status = 501,
-            .body = try errorJson(allocator, "server_error", "embedding_not_supported", "the loaded model does not expose hidden states for embeddings"),
+            .body = try utils_mod.errorJsonAlloc(allocator, "server_error", "embedding_not_supported", "the loaded model does not expose hidden states for embeddings"),
         };
     };
 
@@ -164,7 +149,7 @@ pub fn handleEmbeddingsRequest(
         const vec = embed.run(embed.ctx, allocator, ids) catch {
             return .{
                 .status = 500,
-                .body = try errorJson(allocator, "server_error", "embedding_failed", "embedding forward pass failed"),
+                .body = try utils_mod.errorJsonAlloc(allocator, "server_error", "embedding_failed", "embedding forward pass failed"),
             };
         };
         try embeddings.append(allocator, vec);
@@ -204,13 +189,12 @@ pub fn handleEmbeddingsRequest(
         }
         try out.append(allocator, '}');
     }
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&escaped_model, allocator, model_id);
+    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, model_id);
+    defer allocator.free(escaped_model);
     const tail = try std.fmt.allocPrint(
         allocator,
         "],\"model\":\"{s}\",\"usage\":{{\"prompt_tokens\":{d},\"total_tokens\":{d}}}}}",
-        .{ escaped_model.items, prompt_tokens, prompt_tokens },
+        .{ escaped_model, prompt_tokens, prompt_tokens },
     );
     defer allocator.free(tail);
     try out.appendSlice(allocator, tail);

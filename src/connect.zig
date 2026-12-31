@@ -172,9 +172,7 @@ pub const AutoHarness = struct {
 
 /// Detect all supported auto-configurable agent CLIs installed on this machine
 /// so `dmlx setup` can present an interactive checkbox picker.
-pub fn detectAutoHarnesses(allocator: std.mem.Allocator, io: std.Io, out: *[5]AutoHarness) !usize {
-    _ = allocator;
-    _ = io;
+pub fn detectAutoHarnesses(out: *[5]AutoHarness) usize {
     const candidates = [_]struct { h: Harness, hint: []const u8 }{
         .{ .h = .claude_code, .hint = "~/.claude/settings.json" },
         .{ .h = .codex, .hint = "~/.codex/config.toml" },
@@ -285,65 +283,55 @@ fn backupIfMissing(allocator: std.mem.Allocator, io: std.Io, path: []const u8, t
     if (!@import("builtin").is_test) std.debug.print("  backup: {s}\n", .{backup});
 }
 
+fn harnessConfigPath(allocator: std.mem.Allocator, home: []const u8, h: Harness) ![]u8 {
+    return switch (h) {
+        .claude_code => std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{home}),
+        .codex => std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home}),
+        .pi => if (std.c.getenv("PI_CODING_AGENT_DIR")) |dir_c|
+            std.fmt.allocPrint(allocator, "{s}/models.json", .{std.mem.span(dir_c)})
+        else
+            std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home}),
+        .opencode => std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{home}),
+        else => unreachable,
+    };
+}
+
 /// Concise 1-line-per-harness output used by `--all` so wiring 5 agents does
 /// not spam 80+ lines of repetitive manual snippets.
 fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, model_id: []const u8, apply: bool) !void {
     var home_buf: [4096]u8 = undefined;
     const home = try homeDir(&home_buf);
-    switch (h) {
-        .claude_code => {
-            const path = try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{home});
-            defer allocator.free(path);
-            if (apply) {
-                try applyClaudeCodeImpl(allocator, io, path, port, model_id, false);
-                std.debug.print("    ok  claude-code  -> {s}\n", .{path});
-            } else {
-                std.debug.print("    --  claude-code  ({s})\n", .{path});
-            }
-        },
-        .codex => {
-            const path = try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home});
-            defer allocator.free(path);
-            if (apply) {
-                const changed = try applyCodexImpl(allocator, io, path, port, model_id, false);
-                std.debug.print("    ok  codex        -> {s}{s}\n", .{ path, if (changed) "" else " (already configured)" });
-            } else {
-                std.debug.print("    --  codex        ({s})\n", .{path});
-            }
-        },
-        .pi => {
-            const path = if (std.c.getenv("PI_CODING_AGENT_DIR")) |dir_c|
-                try std.fmt.allocPrint(allocator, "{s}/models.json", .{std.mem.span(dir_c)})
-            else
-                try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home});
-            defer allocator.free(path);
-            if (apply) {
-                try applyPiImpl(allocator, io, path, port, model_id, false);
-                std.debug.print("  ok  pi           -> {s}\n", .{path});
-            } else {
-                std.debug.print("  --  pi           ({s})\n", .{path});
-            }
-        },
-        .opencode => {
-            const path = try std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{home});
-            defer allocator.free(path);
-            if (apply) {
-                try applyOpenCodeImpl(allocator, io, path, port, model_id, false);
-                std.debug.print("    ok  opencode     -> {s}\n", .{path});
-            } else {
-                std.debug.print("    --  opencode     ({s})\n", .{path});
-            }
-        },
-        .dsh => {
-            if (apply) {
-                try applyDshImpl(allocator, io, home, port, model_id, false);
-                std.debug.print("    ok  dsh          -> {s}/.dsh/profiles/{{web,headless,dsh-tui}}/cordis.patch.yml\n", .{home});
-            } else {
-                std.debug.print("    --  dsh          ({s}/.dsh/profiles/...)\n", .{home});
-            }
-        },
-        else => {},
+    if (h == .dsh) {
+        if (apply) {
+            try applyDshImpl(allocator, io, home, port, model_id, false);
+            std.debug.print("    ok  dsh          -> {s}/.dsh/profiles/{{web,headless,dsh-tui}}/cordis.patch.yml\n", .{home});
+        } else {
+            std.debug.print("    --  dsh          ({s}/.dsh/profiles/...)\n", .{home});
+        }
+        return;
     }
+    switch (h) {
+        .claude_code, .codex, .pi, .opencode => {},
+        else => return,
+    }
+    const path = try harnessConfigPath(allocator, home, h);
+    defer allocator.free(path);
+    const pad: []const u8 = if (h == .pi) "  " else "    ";
+    if (!apply) {
+        std.debug.print("{s}--  {s:<12} ({s})\n", .{ pad, h.name(), path });
+        return;
+    }
+    var suffix: []const u8 = "";
+    switch (h) {
+        .claude_code => try applyClaudeCodeImpl(allocator, io, path, port, model_id, false),
+        .codex => {
+            if (!try applyCodexImpl(allocator, io, path, port, model_id, false)) suffix = " (already configured)";
+        },
+        .pi => try applyPiImpl(allocator, io, path, port, model_id, false),
+        .opencode => try applyOpenCodeImpl(allocator, io, path, port, model_id, false),
+        else => unreachable,
+    }
+    std.debug.print("{s}ok  {s:<12} -> {s}{s}\n", .{ pad, h.name(), path, suffix });
 }
 
 fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, model_id: []const u8, apply: bool) !u8 {
@@ -363,7 +351,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{ port, model_id, model_id });
             if (apply) {
-                const path = try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{home});
+                const path = try harnessConfigPath(allocator, home, .claude_code);
                 defer allocator.free(path);
                 try applyClaudeCodeImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -401,7 +389,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{agentModelAlias});
             if (apply) {
-                const path = try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home});
+                const path = try harnessConfigPath(allocator, home, .codex);
                 defer allocator.free(path);
                 _ = try applyCodexImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -424,10 +412,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{ port, agentModelAlias });
             if (apply) {
-                const path = if (std.c.getenv("PI_CODING_AGENT_DIR")) |dir_c|
-                    try std.fmt.allocPrint(allocator, "{s}/models.json", .{std.mem.span(dir_c)})
-                else
-                    try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home});
+                const path = try harnessConfigPath(allocator, home, .pi);
                 defer allocator.free(path);
                 try applyPiImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -446,7 +431,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{ port, model_id });
             if (apply) {
-                const path = try std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{home});
+                const path = try harnessConfigPath(allocator, home, .opencode);
                 defer allocator.free(path);
                 try applyOpenCodeImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -564,7 +549,14 @@ fn applyDshImpl(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port
     if (verbose) std.debug.print("  done. Launch with: DMLX_LOCAL_KEY=local dsh web\n", .{});
 }
 
-fn applyClaudeCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
+fn editJsonConfigFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    verbose: bool,
+    ctx: anytype,
+    comptime mutate_fn: fn (std.mem.Allocator, *std.json.ObjectMap, @TypeOf(ctx)) anyerror!void,
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const json_alloc = arena.allocator();
@@ -583,99 +575,85 @@ fn applyClaudeCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u
     }
     if (root != .object) return error.InvalidSettings;
 
-    var gop = try root.object.getOrPut(json_alloc, "env");
+    try mutate_fn(json_alloc, &root.object, ctx);
+
+    const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
+    defer allocator.free(out);
+    try writeFileAll(allocator, io, path, out);
+    if (verbose) std.debug.print("  wrote: {s}\n", .{path});
+}
+
+fn ensureObjectMap(json_alloc: std.mem.Allocator, parent: *std.json.ObjectMap, key: []const u8) !*std.json.ObjectMap {
+    const gop = try parent.getOrPut(json_alloc, key);
     if (!gop.found_existing or gop.value_ptr.* != .object) {
         gop.value_ptr.* = .{ .object = std.json.ObjectMap.empty };
     }
-    const env = &gop.value_ptr.object;
-    const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}", .{port});
-    const model_copy = try json_alloc.dupe(u8, model_id);
-    try env.put(json_alloc, "ANTHROPIC_BASE_URL", .{ .string = base_url });
-    try env.put(json_alloc, "ANTHROPIC_AUTH_TOKEN", .{ .string = "dummy" });
-    try env.put(json_alloc, "ANTHROPIC_MODEL", .{ .string = model_copy });
-    try env.put(json_alloc, "ANTHROPIC_SMALL_FAST_MODEL", .{ .string = model_copy });
+    return &gop.value_ptr.object;
+}
 
-    const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
-    defer allocator.free(out);
-    try writeFileAll(allocator, io, path, out);
-    if (verbose) std.debug.print("  wrote: {s}\n", .{path});
+const JsonPatchCtx = struct { port: u16, model_id: []const u8 };
+
+fn applyClaudeCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
+    try editJsonConfigFile(allocator, io, path, verbose, JsonPatchCtx{ .port = port, .model_id = model_id }, struct {
+        fn mutate(json_alloc: std.mem.Allocator, obj: *std.json.ObjectMap, ctx: JsonPatchCtx) !void {
+            const env = try ensureObjectMap(json_alloc, obj, "env");
+            const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}", .{ctx.port});
+            const model_copy = try json_alloc.dupe(u8, ctx.model_id);
+            try env.put(json_alloc, "ANTHROPIC_BASE_URL", .{ .string = base_url });
+            try env.put(json_alloc, "ANTHROPIC_AUTH_TOKEN", .{ .string = "dummy" });
+            try env.put(json_alloc, "ANTHROPIC_MODEL", .{ .string = model_copy });
+            try env.put(json_alloc, "ANTHROPIC_SMALL_FAST_MODEL", .{ .string = model_copy });
+        }
+    }.mutate);
 }
 
 fn applyOpenCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const json_alloc = arena.allocator();
+    try editJsonConfigFile(allocator, io, path, verbose, JsonPatchCtx{ .port = port, .model_id = model_id }, struct {
+        fn mutate(json_alloc: std.mem.Allocator, obj: *std.json.ObjectMap, ctx: JsonPatchCtx) !void {
+            const providers = try ensureObjectMap(json_alloc, obj, "provider");
+            var opts = std.json.ObjectMap.empty;
+            const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}/v1", .{ctx.port});
+            try opts.put(json_alloc, "baseURL", .{ .string = base_url });
+            try opts.put(json_alloc, "apiKey", .{ .string = "dummy" });
 
-    var root: std.json.Value = undefined;
-    if (std.Io.Dir.cwd().readFileAlloc(io, path, json_alloc, .limited(1 << 20))) |text| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, json_alloc, text, .{});
-        root = parsed.value;
-        try backupIfMissing(allocator, io, path, text);
-    } else |err| switch (err) {
-        error.FileNotFound => {
-            if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
-            root = .{ .object = std.json.ObjectMap.empty };
-        },
-        else => return err,
-    }
-    if (root != .object) return error.InvalidSettings;
+            var models = std.json.ObjectMap.empty;
+            var q4 = std.json.ObjectMap.empty;
+            try q4.put(json_alloc, "name", .{ .string = "Qwen4-35B-A3B 4bit (local)" });
+            try models.put(json_alloc, "qwen4-35b-a3b-4bit", .{ .object = q4 });
 
-    var providers_gop = try root.object.getOrPut(json_alloc, "provider");
-    if (!providers_gop.found_existing or providers_gop.value_ptr.* != .object) {
-        providers_gop.value_ptr.* = .{ .object = std.json.ObjectMap.empty };
-    }
+            var q38 = std.json.ObjectMap.empty;
+            try q38.put(json_alloc, "name", .{ .string = "Qwen3.8-27B 4bit super-adapter (local)" });
+            try models.put(json_alloc, agentModelAlias, .{ .object = q38 });
 
-    var opts = std.json.ObjectMap.empty;
-    const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}/v1", .{port});
-    try opts.put(json_alloc, "baseURL", .{ .string = base_url });
-    try opts.put(json_alloc, "apiKey", .{ .string = "dummy" });
+            if (!std.mem.eql(u8, ctx.model_id, "qwen4-35b-a3b-4bit") and !std.mem.eql(u8, ctx.model_id, agentModelAlias)) {
+                var custom = std.json.ObjectMap.empty;
+                try custom.put(json_alloc, "name", .{ .string = try json_alloc.dupe(u8, ctx.model_id) });
+                try models.put(json_alloc, try json_alloc.dupe(u8, ctx.model_id), .{ .object = custom });
+            }
 
-    var models = std.json.ObjectMap.empty;
-    var q4 = std.json.ObjectMap.empty;
-    try q4.put(json_alloc, "name", .{ .string = "Qwen4-35B-A3B 4bit (local)" });
-    try models.put(json_alloc, "qwen4-35b-a3b-4bit", .{ .object = q4 });
-
-    var q38 = std.json.ObjectMap.empty;
-    try q38.put(json_alloc, "name", .{ .string = "Qwen3.8-27B 4bit super-adapter (local)" });
-    try models.put(json_alloc, agentModelAlias, .{ .object = q38 });
-
-    if (!std.mem.eql(u8, model_id, "qwen4-35b-a3b-4bit") and !std.mem.eql(u8, model_id, agentModelAlias)) {
-        var custom = std.json.ObjectMap.empty;
-        try custom.put(json_alloc, "name", .{ .string = try json_alloc.dupe(u8, model_id) });
-        try models.put(json_alloc, try json_alloc.dupe(u8, model_id), .{ .object = custom });
-    }
-
-    var provider = std.json.ObjectMap.empty;
-    try provider.put(json_alloc, "npm", .{ .string = "@ai-sdk/openai-compatible" });
-    try provider.put(json_alloc, "name", .{ .string = "dmlx (local)" });
-    try provider.put(json_alloc, "options", .{ .object = opts });
-    try provider.put(json_alloc, "models", .{ .object = models });
-
-    try providers_gop.value_ptr.object.put(json_alloc, "dmlx", .{ .object = provider });
-
-    const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
-    defer allocator.free(out);
-    try writeFileAll(allocator, io, path, out);
-    if (verbose) std.debug.print("  wrote: {s}\n", .{path});
-}
-
-fn hasPrefixIgnoreCase(s: []const u8, prefix: []const u8) bool {
-    return s.len >= prefix.len and std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
+            var provider = std.json.ObjectMap.empty;
+            try provider.put(json_alloc, "npm", .{ .string = "@ai-sdk/openai-compatible" });
+            try provider.put(json_alloc, "name", .{ .string = "dmlx (local)" });
+            try provider.put(json_alloc, "options", .{ .object = opts });
+            try provider.put(json_alloc, "models", .{ .object = models });
+            try providers.put(json_alloc, "dmlx", .{ .object = provider });
+        }
+    }.mutate);
 }
 
 fn contextWindowForModel(model_id: []const u8) i64 {
-    if (hasPrefixIgnoreCase(model_id, "qwen4")) return 131072;
-    if (hasPrefixIgnoreCase(model_id, "muse-glimmer")) return 131072;
-    if (hasPrefixIgnoreCase(model_id, "gemma-4")) return 65536;
-    if (hasPrefixIgnoreCase(model_id, "inkling-2")) return 32768;
+    if (std.ascii.startsWithIgnoreCase(model_id, "qwen4")) return 131072;
+    if (std.ascii.startsWithIgnoreCase(model_id, "muse-glimmer")) return 131072;
+    if (std.ascii.startsWithIgnoreCase(model_id, "gemma-4")) return 65536;
+    if (std.ascii.startsWithIgnoreCase(model_id, "inkling-2")) return 32768;
     return 40960;
 }
 
 fn defaultReasoningEffortForModel(model_id: []const u8) ?[]const u8 {
-    if (hasPrefixIgnoreCase(model_id, "qwen4") or
-        hasPrefixIgnoreCase(model_id, "qwen3.8") or
-        hasPrefixIgnoreCase(model_id, "muse-glimmer") or
-        hasPrefixIgnoreCase(model_id, "inkling-2") or
+    if (std.ascii.startsWithIgnoreCase(model_id, "qwen4") or
+        std.ascii.startsWithIgnoreCase(model_id, "qwen3.8") or
+        std.ascii.startsWithIgnoreCase(model_id, "muse-glimmer") or
+        std.ascii.startsWithIgnoreCase(model_id, "inkling-2") or
         std.ascii.eqlIgnoreCase(model_id, agentModelAlias))
     {
         return "low";
@@ -768,69 +746,43 @@ fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, po
 }
 
 fn applyPiImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const json_alloc = arena.allocator();
+    try editJsonConfigFile(allocator, io, path, verbose, JsonPatchCtx{ .port = port, .model_id = model_id }, struct {
+        fn mutate(json_alloc: std.mem.Allocator, obj: *std.json.ObjectMap, ctx: JsonPatchCtx) !void {
+            const providers = try ensureObjectMap(json_alloc, obj, "providers");
+            const pi_catalog = [_]struct { id: []const u8, name: []const u8, ctx: i64, max_out: i64 }{
+                .{ .id = "qwen4-35b-a3b-4bit", .name = "Qwen4-35B-A3B 4bit (local)", .ctx = 131072, .max_out = 16384 },
+                .{ .id = "qwen3.8-27b-4bit", .name = "Qwen3.8-27B 4bit (local)", .ctx = 40960, .max_out = 16384 },
+                .{ .id = agentModelAlias, .name = "Qwen3.8-27B 4bit super-adapter (local)", .ctx = 40960, .max_out = 16384 },
+                .{ .id = "muse-glimmer-1.5-30b-4bit", .name = "Muse-Glimmer-1.5-30B 4bit (local)", .ctx = 131072, .max_out = 16384 },
+                .{ .id = "gemma-4-31b-it-4bit", .name = "Gemma-4-31B-IT 4bit (local)", .ctx = 65536, .max_out = 16384 },
+                .{ .id = "inkling-2-mini-4bit", .name = "Inkling-2-Mini 4bit (local)", .ctx = 32768, .max_out = 16384 },
+            };
+            var models = std.json.Array.init(json_alloc);
+            var added_primary = false;
+            for (pi_catalog) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.id, ctx.model_id)) {
+                    try models.append(try makePiModel(json_alloc, entry.id, entry.name, entry.ctx, entry.max_out));
+                    added_primary = true;
+                    break;
+                }
+            }
+            if (!added_primary and ctx.model_id.len > 0) {
+                try models.append(try makePiModel(json_alloc, ctx.model_id, ctx.model_id, 40960, 16384));
+            }
+            for (pi_catalog) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.id, ctx.model_id)) continue;
+                try models.append(try makePiModel(json_alloc, entry.id, entry.name, entry.ctx, entry.max_out));
+            }
 
-    var root: std.json.Value = undefined;
-    if (std.Io.Dir.cwd().readFileAlloc(io, path, json_alloc, .limited(1 << 20))) |text| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, json_alloc, text, .{});
-        root = parsed.value;
-        try backupIfMissing(allocator, io, path, text);
-    } else |err| switch (err) {
-        error.FileNotFound => {
-            if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
-            root = .{ .object = std.json.ObjectMap.empty };
-        },
-        else => return err,
-    }
-    if (root != .object) return error.InvalidSettings;
-
-    var providers_gop = try root.object.getOrPut(json_alloc, "providers");
-    if (!providers_gop.found_existing or providers_gop.value_ptr.* != .object) {
-        providers_gop.value_ptr.* = .{ .object = std.json.ObjectMap.empty };
-    }
-
-    // Ensure the user's selected default model is listed first, followed by
-    // the remaining flagship local models without duplicates.
-    const pi_catalog = [_]struct { id: []const u8, name: []const u8, ctx: i64, max_out: i64 }{
-        .{ .id = "qwen4-35b-a3b-4bit", .name = "Qwen4-35B-A3B 4bit (local)", .ctx = 131072, .max_out = 16384 },
-        .{ .id = "qwen3.8-27b-4bit", .name = "Qwen3.8-27B 4bit (local)", .ctx = 40960, .max_out = 16384 },
-        .{ .id = agentModelAlias, .name = "Qwen3.8-27B 4bit super-adapter (local)", .ctx = 40960, .max_out = 16384 },
-        .{ .id = "muse-glimmer-1.5-30b-4bit", .name = "Muse-Glimmer-1.5-30B 4bit (local)", .ctx = 131072, .max_out = 16384 },
-        .{ .id = "gemma-4-31b-it-4bit", .name = "Gemma-4-31B-IT 4bit (local)", .ctx = 65536, .max_out = 16384 },
-        .{ .id = "inkling-2-mini-4bit", .name = "Inkling-2-Mini 4bit (local)", .ctx = 32768, .max_out = 16384 },
-    };
-    var models = std.json.Array.init(json_alloc);
-    var added_primary = false;
-    for (pi_catalog) |entry| {
-        if (std.ascii.eqlIgnoreCase(entry.id, model_id)) {
-            try models.append(try makePiModel(json_alloc, entry.id, entry.name, entry.ctx, entry.max_out));
-            added_primary = true;
-            break;
+            var provider = std.json.ObjectMap.empty;
+            const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}/v1", .{ctx.port});
+            try provider.put(json_alloc, "baseUrl", .{ .string = base_url });
+            try provider.put(json_alloc, "api", .{ .string = "openai-completions" });
+            try provider.put(json_alloc, "apiKey", .{ .string = "dummy" });
+            try provider.put(json_alloc, "models", .{ .array = models });
+            try providers.put(json_alloc, "dmlx", .{ .object = provider });
         }
-    }
-    if (!added_primary and model_id.len > 0) {
-        try models.append(try makePiModel(json_alloc, model_id, model_id, 40960, 16384));
-    }
-    for (pi_catalog) |entry| {
-        if (std.ascii.eqlIgnoreCase(entry.id, model_id)) continue;
-        try models.append(try makePiModel(json_alloc, entry.id, entry.name, entry.ctx, entry.max_out));
-    }
-
-    var provider = std.json.ObjectMap.empty;
-    const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}/v1", .{port});
-    try provider.put(json_alloc, "baseUrl", .{ .string = base_url });
-    try provider.put(json_alloc, "api", .{ .string = "openai-completions" });
-    try provider.put(json_alloc, "apiKey", .{ .string = "dummy" });
-    try provider.put(json_alloc, "models", .{ .array = models });
-
-    try providers_gop.value_ptr.object.put(json_alloc, "dmlx", .{ .object = provider });
-
-    const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
-    defer allocator.free(out);
-    try writeFileAll(allocator, io, path, out);
-    if (verbose) std.debug.print("  wrote: {s}\n", .{path});
+    }.mutate);
 }
 
 fn makePiModel(

@@ -248,22 +248,20 @@ fn parseQwenFunctionBlock(allocator: std.mem.Allocator, content: []const u8) !?T
         first = false;
         try appendJsonString(&args, allocator, key);
         try args.append(allocator, ':');
-        // Embed as raw JSON when the value is valid JSON, else quote it.
-        const trimmed = std.mem.trim(u8, value, " \t\n\r");
-        const is_json = blk: {
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch break :blk false;
-            parsed.deinit();
-            break :blk true;
-        };
-        if (is_json) {
-            try args.appendSlice(allocator, trimmed);
-        } else {
-            try appendJsonString(&args, allocator, value);
-        }
+        try appendJsonOrStringValue(&args, allocator, value);
         pos = val_close + "</parameter>".len;
     }
     try args.append(allocator, '}');
     return try makeToolCall(allocator, fn_name, try args.toOwnedSlice(allocator));
+}
+
+fn appendJsonOrStringValue(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: []const u8) !void {
+    const trimmed = std.mem.trim(u8, value, " \t\n\r");
+    if (trimmed.len > 0 and isValidJsonScalarOrContainer(allocator, trimmed)) {
+        try out.appendSlice(allocator, trimmed);
+    } else {
+        try appendJsonString(out, allocator, value);
+    }
 }
 
 // DeepSeek Format: <｜tool｜>{...}  (or similar)
@@ -288,28 +286,9 @@ fn parseDeepSeekFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseRe
 // Generic JSON Format: {"name": "...", "arguments": {...}}
 
 fn parseGenericJsonFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
-    // Look for JSON object with "name" and "arguments" keys
-    const name_key = "\"name\"";
-    if (std.mem.indexOf(u8, text, name_key) == null) return null;
-    const args_key = "\"arguments\"";
-    if (std.mem.indexOf(u8, text, args_key) == null) return null;
-
-    // Try to extract the outermost JSON object
+    if (std.mem.indexOf(u8, text, "\"name\"") == null or std.mem.indexOf(u8, text, "\"arguments\"") == null) return null;
     const brace_start = std.mem.indexOf(u8, text, "{") orelse return null;
-    var depth: i32 = 0;
-    var brace_end: ?usize = null;
-    for (text[brace_start..], 0..) |ch, i| {
-        if (ch == '{') depth += 1;
-        if (ch == '}') {
-            depth -= 1;
-            if (depth == 0) {
-                brace_end = brace_start + i + 1;
-                break;
-            }
-        }
-    }
-    const end = brace_end orelse return null;
-    return try parseSingleToolCallJson(allocator, text[brace_start..end]);
+    return try parseSingleToolCallJson(allocator, text[brace_start..]);
 }
 
 // JSON Object Parsing Helpers
@@ -508,45 +487,87 @@ pub fn buildQwen4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDef
     return try buf.toOwnedSlice(allocator);
 }
 
-fn appendMuseEscapedText(
+pub const MuseEscapeMode = enum { plain, header, attr, system };
+
+/// Trusted media-block special tokens inserted by `vision_prompt.appendImageBlock(.muse_glimmer)`.
+const muse_media_tokens = [_][]const u8{
+    "<|image_start|>",
+    "<|image_end|>",
+    "<|patch|>",
+    "<|vid_start|>",
+    "<|vid_end|>",
+    "<|video|>",
+};
+
+/// Single-pass Muse Glimmer escaping shared by `chat_template.zig` and ATEM call rendering.
+pub fn appendMuseEscaped(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     text: []const u8,
-    mode: enum { plain, header, attr },
+    comptime mode: MuseEscapeMode,
+    comptime preserve_media: bool,
 ) !void {
-    var i: usize = 0;
-    while (i < text.len) {
-        if (std.mem.startsWith(u8, text[i..], "<|")) {
-            try out.appendSlice(allocator, if (mode == .attr) "&lt; |" else "< |");
-            i += 2;
-            continue;
-        }
-        if (std.mem.startsWith(u8, text[i..], "<image>")) {
-            try out.appendSlice(allocator, if (mode == .attr) "&lt; image&gt;" else "< image>");
-            i += "<image>".len;
-            continue;
-        }
-        if (std.mem.startsWith(u8, text[i..], "<video>")) {
-            try out.appendSlice(allocator, if (mode == .attr) "&lt; video&gt;" else "< video>");
-            i += "<video>".len;
-            continue;
-        }
-        const ch = text[i];
-        if ((mode == .header or mode == .attr) and (ch == '\r' or ch == '\n')) {
-            try out.append(allocator, ' ');
-        } else if (mode == .attr) {
-            switch (ch) {
-                '&' => try out.appendSlice(allocator, "&amp;"),
-                '"' => try out.appendSlice(allocator, "&quot;"),
-                '\'' => try out.appendSlice(allocator, "&#39;"),
-                '<' => try out.appendSlice(allocator, "&lt;"),
-                '>' => try out.appendSlice(allocator, "&gt;"),
-                else => try out.append(allocator, ch),
+    const effort_replacements = [_][2][]const u8{
+        .{ "Reasoning effort", "Reasoning strength" },
+        .{ "Reasoning Effort", "Reasoning Strength" },
+        .{ "reasoning effort", "reasoning strength" },
+        .{ "REASONING EFFORT", "REASONING STRENGTH" },
+    };
+    const emitChunk = struct {
+        fn f(a: std.mem.Allocator, dst: *std.ArrayList(u8), chunk: []const u8) !void {
+            if (mode == .attr) {
+                for (chunk) |ch| {
+                    switch (ch) {
+                        '\r', '\n' => try dst.append(a, ' '),
+                        '&' => try dst.appendSlice(a, "&amp;"),
+                        '"' => try dst.appendSlice(a, "&quot;"),
+                        '\'' => try dst.appendSlice(a, "&#39;"),
+                        '<' => try dst.appendSlice(a, "&lt;"),
+                        '>' => try dst.appendSlice(a, "&gt;"),
+                        else => try dst.append(a, ch),
+                    }
+                }
+            } else if (mode == .header) {
+                for (chunk) |ch| try dst.append(a, if (ch == '\r' or ch == '\n') ' ' else ch);
+            } else {
+                try dst.appendSlice(a, chunk);
             }
-        } else {
-            try out.append(allocator, ch);
         }
-        i += 1;
+    }.f;
+
+    var i: usize = 0;
+    outer: while (i < text.len) {
+        if (mode == .system) {
+            for (effort_replacements) |pair| {
+                if (std.mem.startsWith(u8, text[i..], pair[0])) {
+                    try out.appendSlice(allocator, pair[1]);
+                    i += pair[0].len;
+                    continue :outer;
+                }
+            }
+        }
+        if (std.mem.startsWith(u8, text[i..], "<|")) {
+            if (preserve_media) {
+                for (muse_media_tokens) |tok| {
+                    if (std.mem.startsWith(u8, text[i..], tok)) {
+                        try emitChunk(allocator, out, tok);
+                        i += tok.len;
+                        continue :outer;
+                    }
+                }
+            }
+            try emitChunk(allocator, out, "< |");
+            i += 2;
+        } else if (std.mem.startsWith(u8, text[i..], "<image>")) {
+            try emitChunk(allocator, out, "< image>");
+            i += "<image>".len;
+        } else if (std.mem.startsWith(u8, text[i..], "<video>")) {
+            try emitChunk(allocator, out, "< video>");
+            i += "<video>".len;
+        } else {
+            try emitChunk(allocator, out, text[i .. i + 1]);
+            i += 1;
+        }
     }
 }
 
@@ -559,23 +580,23 @@ pub fn appendAtemCallBody(
     arguments: ?std.json.Value,
 ) !void {
     try out.appendSlice(allocator, "<atem:function_calls>\n<atem:invoke name=\"");
-    try appendMuseEscapedText(out, allocator, name, .attr);
+    try appendMuseEscaped(out, allocator, name, .attr, false);
     try out.appendSlice(allocator, "\">\n");
     if (arguments) |args| {
         if (args == .object) {
             var it = args.object.iterator();
             while (it.next()) |kv| {
                 try out.appendSlice(allocator, "<atem:parameter name=\"");
-                try appendMuseEscapedText(out, allocator, kv.key_ptr.*, .attr);
+                try appendMuseEscaped(out, allocator, kv.key_ptr.*, .attr, false);
                 try out.appendSlice(allocator, "\">");
                 switch (kv.value_ptr.*) {
-                    .string => |s| try appendMuseEscapedText(out, allocator, s, .plain),
+                    .string => |s| try appendMuseEscaped(out, allocator, s, .plain, false),
                     .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
                     .null => try out.appendSlice(allocator, "null"),
                     else => |other| {
                         const j = try std.json.Stringify.valueAlloc(allocator, other, .{});
                         defer allocator.free(j);
-                        try appendMuseEscapedText(out, allocator, j, .plain);
+                        try appendMuseEscaped(out, allocator, j, .plain, false);
                     },
                 }
                 try out.appendSlice(allocator, "</atem:parameter>\n");
@@ -595,10 +616,39 @@ pub fn appendAtemNativeCall(
     is_last: bool,
 ) !void {
     try out.appendSlice(allocator, "<|start|>assistant to=");
-    try appendMuseEscapedText(out, allocator, name, .header);
+    try appendMuseEscaped(out, allocator, name, .header, false);
     try out.appendSlice(allocator, "<|message|>");
     try appendAtemCallBody(out, allocator, name, arguments);
     try out.appendSlice(allocator, if (is_last) "<|eot|>" else "<|eom|>");
+}
+
+/// Render a historical assistant tool call in the family's native syntax.
+pub fn appendNativeCall(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    family: ModelFamily,
+    name: []const u8,
+    arguments: ?std.json.Value,
+) !void {
+    switch (family) {
+        .gemma4 => return appendGemma4NativeCall(out, allocator, name, arguments),
+        .muse_glimmer => return appendAtemCallBody(out, allocator, name, arguments),
+        .qwen => return appendQwenNativeCall(out, allocator, name, arguments),
+        .inkling => return appendInklingNativeCall(out, allocator, name, arguments),
+        .llama, .deepseek, .unknown => {
+            try out.appendSlice(allocator, "<|python_tag|>{\"name\": \"");
+            try out.appendSlice(allocator, name);
+            try out.appendSlice(allocator, "\", \"arguments\": ");
+            if (arguments) |inp| {
+                const j = try std.json.Stringify.valueAlloc(allocator, inp, .{});
+                defer allocator.free(j);
+                try out.appendSlice(allocator, if (j.len > 0) j else "{}");
+            } else {
+                try out.appendSlice(allocator, "{}");
+            }
+            try out.append(allocator, '}');
+        },
+    }
 }
 
 /// Append a JSON-quoted string literal (with escapes) to `buf`.
@@ -745,13 +795,7 @@ fn parseAtemFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
             if (param_count > 0) try args_json.append(allocator, ',');
             try appendJsonString(&args_json, allocator, key);
             try args_json.append(allocator, ':');
-
-            const trimmed = std.mem.trim(u8, val_raw, " \t\r\n");
-            if (trimmed.len > 0 and isValidJsonScalarOrContainer(allocator, trimmed)) {
-                try args_json.appendSlice(allocator, trimmed);
-            } else {
-                try appendJsonString(&args_json, allocator, val_raw);
-            }
+            try appendJsonOrStringValue(&args_json, allocator, val_raw);
             param_count += 1;
             p_pos = if (pv_end < body.len) pv_end + param_close.len else body.len;
         }
@@ -854,10 +898,19 @@ pub fn appendQwenNativeCall(out: *std.ArrayList(u8), allocator: std.mem.Allocato
 
 /// Unique OpenAI-style call id: "call_" + 24 random hex digits.
 pub fn newCallId(allocator: std.mem.Allocator) ![]u8 {
-    var bytes: [12]u8 = undefined;
-    std.c.arc4random_buf(&bytes, bytes.len);
-    const hex = std.fmt.bytesToHex(bytes, .lower);
-    return std.fmt.allocPrint(allocator, "call_{s}", .{&hex});
+    return server_utils.randomHexId(allocator, "call_");
+}
+
+test "parseGenericJsonFormat handles braces inside string values" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\Sure, writing the file: {"name":"write_file","arguments":{"content":"fn main() { return {}; }"}} trailing
+    ;
+    const res = (try parse(allocator, raw, .unknown)) orelse return error.TestExpectedEqual;
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+    try std.testing.expectEqualStrings("write_file", res.calls[0].function.name);
+    try std.testing.expect(std.mem.indexOf(u8, res.calls[0].function.arguments, "return {};") != null);
 }
 
 // Inkling 2 format

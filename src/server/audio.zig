@@ -24,15 +24,10 @@ pub const AudioHttpResult = struct {
 };
 
 fn errorResult(allocator: std.mem.Allocator, status: u16, err_type: []const u8, code: []const u8, msg: []const u8) !AudioHttpResult {
-    const body = try std.fmt.allocPrint(
-        allocator,
-        "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\",\"code\":\"{s}\"}}}}",
-        .{ msg, err_type, code },
-    );
     return .{
         .status = status,
         .content_type = "application/json",
-        .body = body,
+        .body = try utils_mod.errorJsonAlloc(allocator, err_type, code, msg),
     };
 }
 
@@ -224,24 +219,22 @@ pub fn formatTranscriptResponse(
         return .{ .status = 200, .content_type = "text/vtt; charset=utf-8", .body = body };
     }
 
-    var esc_text = std.ArrayList(u8).empty;
-    defer esc_text.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&esc_text, allocator, text);
+    const esc_text = try utils_mod.jsonEscapeAlloc(allocator, text);
+    defer allocator.free(esc_text);
     if (std.ascii.eqlIgnoreCase(response_format, "verbose_json")) {
-        var esc_lang = std.ArrayList(u8).empty;
-        defer esc_lang.deinit(allocator);
-        try utils_mod.jsonEscapeInto(&esc_lang, allocator, language);
+        const esc_lang = try utils_mod.jsonEscapeAlloc(allocator, language);
+        defer allocator.free(esc_lang);
         const task_s: []const u8 = if (translate) "translate" else "transcribe";
         const body = try std.fmt.allocPrint(
             allocator,
             "{{\"task\":\"{s}\",\"language\":\"{s}\",\"duration\":{d:.2},\"text\":\"{s}\",\"segments\":[]}}",
-            .{ task_s, esc_lang.items, duration_sec, esc_text.items },
+            .{ task_s, esc_lang, duration_sec, esc_text },
         );
         return .{ .status = 200, .content_type = "application/json", .body = body };
     }
 
     // Default: OpenAI `json` format
-    const body = try std.fmt.allocPrint(allocator, "{{\"text\":\"{s}\"}}", .{esc_text.items});
+    const body = try std.fmt.allocPrint(allocator, "{{\"text\":\"{s}\"}}", .{esc_text});
     return .{ .status = 200, .content_type = "application/json", .body = body };
 }
 

@@ -277,17 +277,21 @@ pub const TurnCoordinator = struct {
         self.active_rt_sess = null;
     }
 
+    fn cancelActiveLocked(self: *TurnCoordinator) void {
+        self.active_cancelled.store(true, .release);
+        self.barge_paused.store(false, .release);
+        if (self.active_rt_sess) |sess| {
+            if (self.active_rt_ops) |ops| ops.requestCancel(sess);
+        }
+    }
+
     /// Cancel only the currently executing turn (returns cancelled resp_id, or 0 if idle).
     pub fn cancelActiveTurn(self: *TurnCoordinator) u64 {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const rid = self.active_resp_id.load(.acquire);
         if (rid == 0) return 0;
-        self.active_cancelled.store(true, .release);
-        self.barge_paused.store(false, .release);
-        if (self.active_rt_sess) |sess| {
-            if (self.active_rt_ops) |ops| ops.requestCancel(sess);
-        }
+        self.cancelActiveLocked();
         _ = pthread.pthread_cond_broadcast(&self.cond);
         return rid;
     }
@@ -302,11 +306,7 @@ pub const TurnCoordinator = struct {
         const active_rid = self.active_resp_id.load(.acquire);
         if (active_rid != 0) {
             res.active_resp_id = active_rid;
-            self.active_cancelled.store(true, .release);
-            self.barge_paused.store(false, .release);
-            if (self.active_rt_sess) |sess| {
-                if (self.active_rt_ops) |ops| ops.requestCancel(sess);
-            }
+            self.cancelActiveLocked();
         }
         if (self.pending_turn) |*pt| {
             res.dropped_pending_resp_id = pt.resp_id;
@@ -323,13 +323,7 @@ pub const TurnCoordinator = struct {
     pub fn submitTurn(self: *TurnCoordinator, job: TurnJob) u64 {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        if (self.active_resp_id.load(.acquire) != 0) {
-            self.active_cancelled.store(true, .release);
-            self.barge_paused.store(false, .release);
-            if (self.active_rt_sess) |sess| {
-                if (self.active_rt_ops) |ops| ops.requestCancel(sess);
-            }
-        }
+        if (self.active_resp_id.load(.acquire) != 0) self.cancelActiveLocked();
         var replaced_id: u64 = 0;
         if (self.pending_turn) |*old| {
             replaced_id = old.resp_id;
@@ -364,13 +358,7 @@ pub const TurnCoordinator = struct {
     pub fn submitReset(self: *TurnCoordinator, ack_payload: ?[]u8) void {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        if (self.active_resp_id.load(.acquire) != 0) {
-            self.active_cancelled.store(true, .release);
-            self.barge_paused.store(false, .release);
-            if (self.active_rt_sess) |sess| {
-                if (self.active_rt_ops) |ops| ops.requestCancel(sess);
-            }
-        }
+        if (self.active_resp_id.load(.acquire) != 0) self.cancelActiveLocked();
         if (self.pending_turn) |*t| {
             t.deinit(self.allocator);
             self.pending_turn = null;
@@ -394,11 +382,7 @@ pub const TurnCoordinator = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         self.stop = true;
         self.peer_closed.store(true, .release);
-        self.active_cancelled.store(true, .release);
-        self.barge_paused.store(false, .release);
-        if (self.active_rt_sess) |sess| {
-            if (self.active_rt_ops) |ops| ops.requestCancel(sess);
-        }
+        self.cancelActiveLocked();
         _ = pthread.pthread_cond_broadcast(&self.cond);
     }
 

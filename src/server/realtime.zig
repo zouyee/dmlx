@@ -265,28 +265,40 @@ fn buildTurnJobSnapshot(
     };
 }
 
-fn emitCancelledUnstartedResponse(
+fn emitCancelledResponse(
     sink: proto.OutSink,
     allocator: std.mem.Allocator,
-    resp_id: u64,
+    m: proto.ResponseDoneMetrics,
 ) !void {
-    try proto.writeResponseCreated(sink, allocator, resp_id, true, false);
-    try proto.writeResponseDone(sink, allocator, .{
-        .resp_id = resp_id,
-        .cancelled = true,
-        .incremental = true,
-        .compacted = false,
-        .vision_cached = false,
-        .kv_len = 0,
-        .input_tokens = 0,
-        .output_tokens = 0,
-        .session_tokens = 0,
-        .vision_ms = 0.0,
-        .ttft_ms = 0.0,
-        .decode_ms = 0.0,
-        .total_ms = 0.0,
-        .tok_s = 0.0,
-    });
+    try proto.writeResponseCreated(sink, allocator, m.resp_id, m.incremental, m.compacted);
+    var cancelled = m;
+    cancelled.cancelled = true;
+    try proto.writeResponseDone(sink, allocator, cancelled);
+}
+
+fn emitCancelledUnstartedResponse(sink: proto.OutSink, allocator: std.mem.Allocator, resp_id: u64) !void {
+    try emitCancelledResponse(sink, allocator, .{ .resp_id = resp_id, .incremental = true });
+}
+
+fn encodeOmniSystemTokens(
+    allocator: std.mem.Allocator,
+    tokenizer: root.tokenizer.TokenizerStrategy,
+    instructions: []const u8,
+    tools_prompt: ?[]const u8,
+    trailing_nl_after_tools: bool,
+) ![]u32 {
+    var sys_buf = std.ArrayList(u8).empty;
+    defer sys_buf.deinit(allocator);
+    try sys_buf.appendSlice(allocator, "<|im_start|>system\n");
+    try sys_buf.appendSlice(allocator, instructions);
+    if (trailing_nl_after_tools) try sys_buf.append(allocator, '\n');
+    if (tools_prompt) |tp| {
+        if (!trailing_nl_after_tools) try sys_buf.append(allocator, '\n');
+        try sys_buf.appendSlice(allocator, tp);
+        if (trailing_nl_after_tools) try sys_buf.append(allocator, '\n');
+    }
+    try sys_buf.appendSlice(allocator, "<|im_end|>\n");
+    return tokenizer.encode(sys_buf.items, false, allocator);
 }
 
 const DuplexWorkerContext = struct {
@@ -558,22 +570,12 @@ const DuplexWorkerContext = struct {
 
         // If cancelled while queued before even touching encoders, emit cancelled immediately.
         if (self.coordinator.isCancelled()) {
-            try proto.writeResponseCreated(sink, allocator, job.resp_id, session.session_active, false);
-            try proto.writeResponseDone(sink, allocator, .{
+            try emitCancelledResponse(sink, allocator, .{
                 .resp_id = job.resp_id,
-                .cancelled = true,
                 .incremental = session.session_active,
-                .compacted = false,
-                .vision_cached = false,
                 .kv_len = if (session.rt_session) |rs| rt_ops.kvLen(rs) else 0,
-                .input_tokens = 0,
-                .output_tokens = 0,
                 .session_tokens = session.session_tokens,
-                .vision_ms = 0.0,
-                .ttft_ms = 0.0,
-                .decode_ms = 0.0,
                 .total_ms = @as(f64, @floatFromInt(monotonicNs() - turn_t0)) / 1e6,
-                .tok_s = 0.0,
             });
             session.stats.turns += 1;
             session.stats.cancelled += 1;
@@ -658,23 +660,15 @@ const DuplexWorkerContext = struct {
 
         // Check cancellation right after AudioTower/VisionTower before mutating Thinker KV!
         if (self.coordinator.isCancelled()) {
-            try proto.writeResponseCreated(sink, allocator, job.resp_id, session.session_active, false);
-            try proto.writeResponseDone(sink, allocator, .{
+            try emitCancelledResponse(sink, allocator, .{
                 .resp_id = job.resp_id,
-                .cancelled = true,
                 .incremental = session.session_active,
-                .compacted = false,
                 .vision_cached = vision_cached,
                 .audio_prefetch_hit = audio_prefetch_hit,
                 .kv_len = rt_ops.kvLen(rt_sess),
-                .input_tokens = 0,
-                .output_tokens = 0,
                 .session_tokens = session.session_tokens,
                 .vision_ms = vision_ms,
-                .ttft_ms = 0.0,
-                .decode_ms = 0.0,
                 .total_ms = @as(f64, @floatFromInt(monotonicNs() - turn_t0)) / 1e6,
-                .tok_s = 0.0,
             });
             session.stats.turns += 1;
             session.stats.cancelled += 1;
@@ -688,16 +682,7 @@ const DuplexWorkerContext = struct {
         const cur_kv_len = rt_ops.kvLen(rt_sess);
         var system_prompt_len: usize = 0;
         if (!session.omni_system_sent) {
-            var sys_buf = std.ArrayList(u8).empty;
-            defer sys_buf.deinit(allocator);
-            try sys_buf.appendSlice(allocator, "<|im_start|>system\n");
-            try sys_buf.appendSlice(allocator, job.instructions);
-            if (job.tools_prompt) |tp| {
-                try sys_buf.appendSlice(allocator, "\n");
-                try sys_buf.appendSlice(allocator, tp);
-            }
-            try sys_buf.appendSlice(allocator, "<|im_end|>\n");
-            const sys_toks = try tokenizer.encode(sys_buf.items, false, allocator);
+            const sys_toks = try encodeOmniSystemTokens(allocator, tokenizer, job.instructions, job.tools_prompt, false);
             defer allocator.free(sys_toks);
             try prompt_ids.appendSlice(allocator, sys_toks);
             system_prompt_len = prompt_ids.items.len;
@@ -761,17 +746,7 @@ const DuplexWorkerContext = struct {
             defer allocator.free(current_turn);
             const compacted_system = try session.buildCompactedSystem(allocator, job.instructions);
             defer allocator.free(compacted_system);
-            var system_text: std.ArrayList(u8) = .empty;
-            defer system_text.deinit(allocator);
-            try system_text.appendSlice(allocator, "<|im_start|>system\n");
-            try system_text.appendSlice(allocator, compacted_system);
-            try system_text.append(allocator, '\n');
-            if (job.tools_prompt) |tp| {
-                try system_text.appendSlice(allocator, tp);
-                try system_text.append(allocator, '\n');
-            }
-            try system_text.appendSlice(allocator, "<|im_end|>\n");
-            const system_tokens = try tokenizer.encode(system_text.items, false, allocator);
+            const system_tokens = try encodeOmniSystemTokens(allocator, tokenizer, compacted_system, job.tools_prompt, true);
             defer allocator.free(system_tokens);
             prompt_ids.clearRetainingCapacity();
             try prompt_ids.appendSlice(allocator, system_tokens);
@@ -1084,15 +1059,6 @@ const DuplexWorkerContext = struct {
     }
 };
 
-fn trimLookbackBuffer(buf: *std.ArrayList(u8), keep_bytes: usize) void {
-    const cap_bytes = keep_bytes + (keep_bytes / 2);
-    if (buf.items.len > cap_bytes) {
-        const start = buf.items.len - keep_bytes;
-        std.mem.copyForwards(u8, buf.items[0..keep_bytes], buf.items[start..]);
-        buf.items.len = keep_bytes;
-    }
-}
-
 fn clampBufferTail(buf: *std.ArrayList(u8), keep_bytes: usize) void {
     if (buf.items.len > keep_bytes) {
         const start = buf.items.len - keep_bytes;
@@ -1101,13 +1067,21 @@ fn clampBufferTail(buf: *std.ArrayList(u8), keep_bytes: usize) void {
     }
 }
 
+fn trimLookbackBuffer(buf: *std.ArrayList(u8), keep_bytes: usize) void {
+    if (buf.items.len > keep_bytes + (keep_bytes / 2)) clampBufferTail(buf, keep_bytes);
+}
+
+fn clearBargePause(sink: proto.OutSink, session: *RealtimeSession, coordinator: *TurnCoordinator, unfreeze_actions: bool) void {
+    session.barge_in_paused = false;
+    session.barge_pause_deadline_ns = 0;
+    coordinator.barge_paused.store(false, .release);
+    if (unfreeze_actions) coordinator.actions_frozen.store(false, .release);
+    sink.setAudioPaused(false, 0);
+}
+
 fn expireBargePauseIfNeeded(sink: proto.OutSink, session: *RealtimeSession, coordinator: *TurnCoordinator) void {
     if (session.barge_in_paused and session.barge_pause_deadline_ns != 0 and monotonicNs() >= session.barge_pause_deadline_ns) {
-        session.barge_in_paused = false;
-        session.barge_pause_deadline_ns = 0;
-        coordinator.barge_paused.store(false, .release);
-        coordinator.actions_frozen.store(false, .release);
-        sink.setAudioPaused(false, 0);
+        clearBargePause(sink, session, coordinator, true);
     }
 }
 
@@ -1166,12 +1140,8 @@ fn handleIngressAudioChunk(
                     sink.setAudioPaused(true, max_barge_pause_ns / std.time.ns_per_ms);
                 },
                 .resume_playback => {
-                    session.barge_in_paused = false;
-                    session.barge_pause_deadline_ns = 0;
                     session.barge_speech_bytes = 0;
-                    coordinator.barge_paused.store(false, .release);
-                    coordinator.actions_frozen.store(false, .release);
-                    sink.setAudioPaused(false, 0);
+                    clearBargePause(sink, session, coordinator, true);
                     session.barge_audio_buf.clearRetainingCapacity();
                 },
                 .confirm_cancel => {
@@ -1496,13 +1466,9 @@ pub fn handleRealtimeConnection(
                 session.input_audio_buf.clearRetainingCapacity();
                 session.barge_audio_buf.clearRetainingCapacity();
                 session.vad_in_speech = false;
-                session.barge_in_paused = false;
-                session.barge_pause_deadline_ns = 0;
                 session.barge_speech_bytes = 0;
                 session.ingress_prefetch_active = false;
-                coordinator.barge_paused.store(false, .release);
-                coordinator.actions_frozen.store(false, .release);
-                sink.setAudioPaused(false, 0);
+                clearBargePause(sink, &session, &coordinator, true);
                 session.vad.reset();
                 try proto.writeAudioBufferCleared(sink);
             },

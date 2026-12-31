@@ -846,19 +846,9 @@ pub const ByteLevel = struct {
         const add_sp = self.add_prefix_space and (text.len == 0 or text[0] != ' ');
         var out_len: usize = if (add_sp) bytes_to_utf8_table[' '].len else 0;
         for (text) |byte| out_len += bytes_to_utf8_table[byte].len;
-        const out = try allocator.alloc(u8, out_len);
-        var pos: usize = 0;
-        if (add_sp) {
-            const e = bytes_to_utf8_table[' '];
-            @memcpy(out[pos .. pos + e.len], e.bytes[0..e.len]);
-            pos += e.len;
-        }
-        for (text) |byte| {
-            const e = bytes_to_utf8_table[byte];
-            @memcpy(out[pos .. pos + e.len], e.bytes[0..e.len]);
-            pos += e.len;
-        }
-        return out;
+        var out = try std.ArrayList(u8).initCapacity(allocator, out_len);
+        self.appendEncodedAssumeCapacity(text, &out);
+        return out.toOwnedSlice(allocator);
     }
 
     fn appendEncodedAssumeCapacity(self: ByteLevel, text: []const u8, out: *std.ArrayList(u8)) void {

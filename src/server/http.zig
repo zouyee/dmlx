@@ -270,32 +270,29 @@ fn handleRequest(
             std.fs.path.basename(server_config.model_path),
             state.start_time_unix,
             state.max_model_len,
-            "",
         );
         defer allocator.free(models_json);
         status_code = 200;
         try writeJsonResponse(connection, io, 200, models_json);
     } else if (std.mem.startsWith(u8, request, "GET / HTTP/")) {
-        var escaped_model = std.ArrayList(u8).empty;
-        defer escaped_model.deinit(allocator);
-        try utils_mod.jsonEscapeInto(&escaped_model, allocator, std.fs.path.basename(server_config.model_path));
+        const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, std.fs.path.basename(server_config.model_path));
+        defer allocator.free(escaped_model);
         const root_json = try std.fmt.allocPrint(
             allocator,
             "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/responses/compact\",\"/v1/messages\",\"/v1/realtime\",\"/v1/audio/speech\",\"/v1/audio/transcriptions\",\"/v1/audio/translations\",\"/v1/models\",\"/health\"]}}",
-            .{escaped_model.items},
+            .{escaped_model},
         );
         defer allocator.free(root_json);
         status_code = 200;
         try writeJsonResponse(connection, io, 200, root_json);
     } else if (std.mem.startsWith(u8, request, "GET /health")) {
         const active = state.active_requests.load(.acquire);
-        var escaped_model = std.ArrayList(u8).empty;
-        defer escaped_model.deinit(allocator);
-        try utils_mod.jsonEscapeInto(&escaped_model, allocator, state.model_name);
+        const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, state.model_name);
+        defer allocator.free(escaped_model);
         const health_json = try std.fmt.allocPrint(
             allocator,
             "{{\"status\":\"ok\",\"model\":\"{s}\",\"active_requests\":{d}}}",
-            .{ escaped_model.items, active },
+            .{ escaped_model, active },
         );
         defer allocator.free(health_json);
         status_code = 200;
@@ -468,11 +465,9 @@ fn sendBadRequest(connection: std.Io.net.Stream, io: std.Io, status_code: *u16) 
 // ------------------------------------------------------------------
 
 /// Build the GET /v1/models response body. The model id is JSON-escaped.
-/// `extra` is appended to the model object: empty or `,"key":value...`.
-pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, created_unix: i64, max_model_len: usize, extra: []const u8) ![]u8 {
-    var escaped_id = std.ArrayList(u8).empty;
-    defer escaped_id.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&escaped_id, allocator, model_id);
+pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, created_unix: i64, max_model_len: usize) ![]u8 {
+    const escaped_id = try utils_mod.jsonEscapeAlloc(allocator, model_id);
+    defer allocator.free(escaped_id);
     const len_part = if (max_model_len > 0)
         try std.fmt.allocPrint(allocator, ",\"max_model_len\":{d}", .{max_model_len})
     else
@@ -480,14 +475,14 @@ pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, crea
     defer allocator.free(len_part);
     return std.fmt.allocPrint(
         allocator,
-        "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":{d},\"owned_by\":\"dmlx\"{s}{s}}}]}}",
-        .{ escaped_id.items, created_unix, len_part, extra },
+        "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":{d},\"owned_by\":\"dmlx\"{s}}}]}}",
+        .{ escaped_id, created_unix, len_part },
     );
 }
 
 test "formatModelsJson shape" {
     const allocator = std.testing.allocator;
-    const body = try formatModelsJson(allocator, "Qwen3.8-27B-4bit", 1794458459, 262144, "");
+    const body = try formatModelsJson(allocator, "Qwen3.8-27B-4bit", 1794458459, 262144);
     defer allocator.free(body);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
@@ -505,7 +500,7 @@ test "formatModelsJson shape" {
 
 test "formatModelsJson escapes quotes and backslashes in the id" {
     const allocator = std.testing.allocator;
-    const body = try formatModelsJson(allocator, "evil\"id\\name", 0, 0, "");
+    const body = try formatModelsJson(allocator, "evil\"id\\name", 0, 0);
     defer allocator.free(body);
 
     // Must still be valid JSON and round-trip to the raw id.
@@ -521,7 +516,9 @@ fn httpStatusText(status: u16) []const u8 {
         400 => "Bad Request",
         404 => "Not Found",
         408 => "Request Timeout",
+        411 => "Length Required",
         413 => "Payload Too Large",
+        426 => "Upgrade Required",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -550,8 +547,6 @@ pub fn writeResponseAlloc(connection: std.Io.net.Stream, status: u16, content_ty
     if (body.len > 0) try writeAllFd(connection.socket.handle, body);
 }
 
-const unistd_c = @cImport(@cInclude("unistd.h"));
-
 /// Opt-in prompt dump path for startup warmup replay. Only active when
 /// `DMLX_PROMPT_DUMP` is explicitly set (non-empty) so user prompts/secrets
 /// are never silently written to disk by default.
@@ -563,13 +558,24 @@ pub fn promptDumpPath() ?[]const u8 {
     return null;
 }
 
-/// Keep the chat request body with the most prompt tokens on disk; the
-/// startup warmup replays it to rebuild the KV prefix snapshot before the
-/// first real turn. Keyed on token count, not bytes: a small request with a
-/// base64 image is byte-huge but token-cheap and must not displace the big
-/// system prompt.
 var g_prompt_dump_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_prompt_dump_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+
+fn writeFileAtomic(io: std.Io, alloc: std.mem.Allocator, path_z: [:0]const u8, data: []const u8, seq: u64) bool {
+    const tmp = std.fmt.allocPrintSentinel(alloc, "{s}.tmp.{d}.{d}", .{ path_z, std.c.getpid(), seq }, 0) catch return false;
+    defer alloc.free(tmp);
+    const f = std.Io.Dir.cwd().createFile(io, tmp, .{}) catch return false;
+    const ok = blk: {
+        defer f.close(io);
+        f.writeStreamingAll(io, data) catch break :blk false;
+        break :blk true;
+    };
+    if (!ok or std.c.rename(tmp.ptr, path_z.ptr) != 0) {
+        _ = std.c.unlink(tmp.ptr);
+        return false;
+    }
+    return true;
+}
 
 pub fn maybeDumpPromptBody(io: std.Io, body: []const u8, n_tokens: usize) void {
     _ = std.c.pthread_mutex_lock(&g_prompt_dump_mu);
@@ -588,33 +594,10 @@ pub fn maybeDumpPromptBody(io: std.Io, body: []const u8, n_tokens: usize) void {
     const seq = g_prompt_dump_seq.fetchAdd(1, .monotonic);
     const path_z = alloc.dupeZ(u8, path) catch return;
     defer alloc.free(path_z);
-    const tmp_body = std.fmt.allocPrintSentinel(alloc, "{s}.tmp.{d}.{d}", .{ path, std.c.getpid(), seq }, 0) catch return;
-    defer alloc.free(tmp_body);
-    if (std.Io.Dir.cwd().createFile(io, tmp_body, .{}) catch null) |f| {
-        defer f.close(io);
-        f.writeStreamingAll(io, body) catch {
-            _ = std.c.unlink(tmp_body.ptr);
-            return;
-        };
-    } else return;
-    if (std.c.rename(tmp_body.ptr, path_z.ptr) != 0) {
-        _ = std.c.unlink(tmp_body.ptr);
-        return;
-    }
+    if (!writeFileAtomic(io, alloc, path_z, body, seq)) return;
     const count = std.fmt.allocPrint(alloc, "{d}", .{n_tokens}) catch return;
     defer alloc.free(count);
-    const tmp_sc = std.fmt.allocPrintSentinel(alloc, "{s}.tmp.{d}.{d}", .{ sidecar, std.c.getpid(), seq }, 0) catch return;
-    defer alloc.free(tmp_sc);
-    if (std.Io.Dir.cwd().createFile(io, tmp_sc, .{}) catch null) |f| {
-        defer f.close(io);
-        f.writeStreamingAll(io, count) catch {
-            _ = std.c.unlink(tmp_sc.ptr);
-            return;
-        };
-    } else return;
-    if (std.c.rename(tmp_sc.ptr, sidecar.ptr) != 0) {
-        _ = std.c.unlink(tmp_sc.ptr);
-    }
+    _ = writeFileAtomic(io, alloc, sidecar, count, seq);
 }
 
 /// Disables SIGPIPE on a connected socket. Darwin/BSD set SO_NOSIGPIPE;
@@ -630,36 +613,8 @@ fn setNoSigPipe(fd: std.posix.fd_t) void {
     }
 }
 
-fn monotonicMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
-}
-
 pub fn writeAllFd(fd: c_int, data: []const u8) !void {
-    var remaining = data;
-    var start_ms: ?i64 = null;
-    while (remaining.len > 0) {
-        const n = unistd_c.write(fd, remaining.ptr, remaining.len);
-        if (n < 0) {
-            const err_no = std.c._errno().*;
-            if (err_no == @intFromEnum(std.c.E.INTR)) continue;
-            if (err_no == @intFromEnum(std.c.E.AGAIN)) {
-                const now_ms = monotonicMs();
-                const t0 = start_ms orelse blk: {
-                    start_ms = now_ms;
-                    break :blk now_ms;
-                };
-                const rem_ms = 5000 - (now_ms - t0);
-                if (rem_ms <= 0) return error.WriteFailed;
-                if (utils_mod.pollFd(fd, std.c.POLL.OUT, @intCast(@min(rem_ms, 50))) < 0) return error.WriteFailed;
-                continue;
-            }
-            return error.WriteFailed;
-        }
-        if (n == 0) return error.WriteFailed;
-        remaining = remaining[@intCast(n)..];
-    }
+    utils_mod.writeAllFd(fd, data, 5000) catch return error.WriteFailed;
 }
 
 pub fn streamWriteAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {

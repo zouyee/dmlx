@@ -68,26 +68,10 @@ pub fn sendHandshake(fd: std.posix.fd_t, io: std.Io, client_key: []const u8) !vo
 }
 
 pub fn writeAllNonBlocking(fd: std.posix.fd_t, io: std.Io, data: []const u8) !void {
-    var written: usize = 0;
-    const start = std.Io.Timestamp.now(io, .awake);
-    const timeout_ns: i96 = 10_000_000_000;
-    while (written < data.len) {
-        const rc = std.c.write(fd, data[written..].ptr, data.len - written);
-        if (rc < 0) {
-            const err_no = std.c._errno().*;
-            if (err_no == @intFromEnum(std.c.E.INTR)) continue;
-            if (err_no == @intFromEnum(std.c.E.AGAIN)) {
-                const elapsed = std.Io.Timestamp.durationTo(start, std.Io.Timestamp.now(io, .awake)).toNanoseconds();
-                if (elapsed >= timeout_ns) return error.WriteTimeout;
-                const rem_ms: i32 = @intCast(@min(@as(i96, 50), @max(@as(i96, 1), @divTrunc(timeout_ns - elapsed, 1_000_000))));
-                if (utils_mod.pollFd(fd, std.c.POLL.OUT, rem_ms) < 0) return error.BrokenPipe;
-                continue;
-            }
-            return error.BrokenPipe;
-        }
-        if (rc == 0) return error.BrokenPipe;
-        written += @intCast(rc);
-    }
+    _ = io;
+    utils_mod.writeAllFd(fd, data, 10_000) catch |err| {
+        return if (err == error.WriteTimeout) error.WriteTimeout else error.BrokenPipe;
+    };
 }
 
 /// Send an unmasked server-to-client WebSocket frame, coalescing header + small

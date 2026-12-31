@@ -20,6 +20,7 @@
 const std = @import("std");
 const openai_mod = @import("../openai.zig");
 const turn_mod = @import("../turn.zig");
+const utils_mod = @import("../utils.zig");
 
 /// Prefix for base64-encoded compaction summaries stored in `encrypted_content`.
 /// Stateless/ZDR-compatible: survives server restarts and round-trips through
@@ -122,7 +123,7 @@ const ignored_fields = [_][]const u8{
 };
 
 fn invalidRequest(allocator: std.mem.Allocator, message: []const u8) !TranslateOutcome {
-    return .{ .err = try openai_mod.invalidRequestJson(allocator, "unsupported_parameter", message) };
+    return .{ .err = try utils_mod.invalidRequestJson(allocator, "unsupported_parameter", message) };
 }
 
 fn invalidRequestFmt(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !TranslateOutcome {

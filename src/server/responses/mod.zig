@@ -45,24 +45,10 @@ pub const buildFailedResponseObject = format.buildFailedResponseObject;
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
-const jsonEscapeInto = utils_mod.jsonEscapeInto;
 
 // ------------------------------------------------------------------
 // HTTP handler
 // ------------------------------------------------------------------
-
-pub fn randomHexId(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
-    var bytes: [12]u8 = undefined;
-    io.random(&bytes);
-    const hex = "0123456789abcdef";
-    var out = try allocator.alloc(u8, prefix.len + bytes.len * 2);
-    @memcpy(out[0..prefix.len], prefix);
-    for (bytes, 0..) |b, i| {
-        out[prefix.len + i * 2] = hex[b >> 4];
-        out[prefix.len + i * 2 + 1] = hex[b & 0xf];
-    }
-    return out;
-}
 
 pub fn handleResponses(
     allocator: std.mem.Allocator,
@@ -85,9 +71,9 @@ pub fn handleResponses(
         .ok => |o| o,
     };
 
-    const resp_id = try randomHexId(allocator, io, "resp_");
+    const resp_id = try utils_mod.randomHexId(allocator, "resp_");
     defer allocator.free(resp_id);
-    const msg_id = try randomHexId(allocator, io, "msg_");
+    const msg_id = try utils_mod.randomHexId(allocator, "msg_");
     defer allocator.free(msg_id);
 
     if (translated.stream) {
@@ -145,9 +131,9 @@ pub fn handleResponsesCompact(
         .ok => |o| o,
     };
 
-    const resp_id = try randomHexId(allocator, io, "resp_");
+    const resp_id = try utils_mod.randomHexId(allocator, "resp_");
     defer allocator.free(resp_id);
-    const cmp_id = try randomHexId(allocator, io, "cmp_");
+    const cmp_id = try utils_mod.randomHexId(allocator, "cmp_");
     defer allocator.free(cmp_id);
 
     var chat_outcome = try openai_mod.executeChatCompletion(allocator, io, state, connection, translated.req, "", server_config);
@@ -254,11 +240,10 @@ fn handleResponsesStream(
     status_out.* = 200; // SSE headers committed as 200; failures are in-stream events
     var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
 
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, req.model);
+    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, req.model);
+    defer allocator.free(escaped_model);
 
-    const created_payload = try format.createdPayload(allocator, resp_id, created, escaped_model.items);
+    const created_payload = try format.createdPayload(allocator, resp_id, created, escaped_model);
     defer allocator.free(created_payload);
     try sse.sendNamedEvent("response.created", created_payload);
 
@@ -266,7 +251,7 @@ fn handleResponsesStream(
     try turn.start(allocator, io, state, prep.request_config, &prep.prepared.vision, connection);
     defer turn.deinit();
 
-    const in_progress_payload = try format.inProgressPayload(allocator, resp_id, created, escaped_model.items);
+    const in_progress_payload = try format.inProgressPayload(allocator, resp_id, created, escaped_model);
     defer allocator.free(in_progress_payload);
 
     var ka = turn_mod.KeepAlive{ .io = io };

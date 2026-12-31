@@ -230,12 +230,14 @@ pub const Metrics = struct {
             try out.print(allocator, "dmlx_request_phase_seconds_sum{{phase=\"{s}\"}} {d:.6}\n", .{ name, sum_s });
             try out.print(allocator, "dmlx_request_phase_seconds_count{{phase=\"{s}\"}} {d}\n", .{ name, count });
         }
-        try out.appendSlice(allocator, "# HELP dmlx_generation_tokens_total Completion tokens emitted.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_generation_tokens_total counter\n");
-        try out.print(allocator, "dmlx_generation_tokens_total {d}\n", .{self.generation_tokens_total.load(.monotonic)});
-        try out.appendSlice(allocator, "# HELP dmlx_prompt_tokens_total Prompt tokens processed.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_prompt_tokens_total counter\n");
-        try out.print(allocator, "dmlx_prompt_tokens_total {d}\n", .{self.prompt_tokens_total.load(.monotonic)});
+        const appendMetric = struct {
+            fn f(buf: *std.ArrayList(u8), a: std.mem.Allocator, comptime name: []const u8, comptime kind: []const u8, comptime help: []const u8, comptime val_fmt: []const u8, val: anytype) !void {
+                try buf.print(a, "# HELP " ++ name ++ " " ++ help ++ "\n# TYPE " ++ name ++ " " ++ kind ++ "\n" ++ name ++ " " ++ val_fmt ++ "\n", .{val});
+            }
+        }.f;
+
+        try appendMetric(&out, allocator, "dmlx_generation_tokens_total", "counter", "Completion tokens emitted.", "{d}", self.generation_tokens_total.load(.monotonic));
+        try appendMetric(&out, allocator, "dmlx_prompt_tokens_total", "counter", "Prompt tokens processed.", "{d}", self.prompt_tokens_total.load(.monotonic));
 
         const mtp_drafts = self.mtp_drafts_total.load(.monotonic);
         const mtp_accepted = self.mtp_accepted_drafts_total.load(.monotonic);
@@ -244,53 +246,21 @@ pub const Metrics = struct {
         const mtp_avg_acc: f64 = if (mtp_rounds > 0) @as(f64, @floatFromInt(mtp_accepted)) / @as(f64, @floatFromInt(mtp_rounds)) else 0.0;
         const mtp_acc_rate: f64 = if (mtp_drafts > 0) @as(f64, @floatFromInt(mtp_accepted)) / @as(f64, @floatFromInt(mtp_drafts)) else 0.0;
 
-        try out.appendSlice(allocator, "# HELP dmlx_mtp_drafts_total MTP draft tokens proposed.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_mtp_drafts_total counter\n");
-        try out.print(allocator, "dmlx_mtp_drafts_total {d}\n", .{mtp_drafts});
-        try out.appendSlice(allocator, "# HELP dmlx_mtp_accepted_drafts_total MTP draft tokens accepted by the verifier.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_mtp_accepted_drafts_total counter\n");
-        try out.print(allocator, "dmlx_mtp_accepted_drafts_total {d}\n", .{mtp_accepted});
-        try out.appendSlice(allocator, "# HELP dmlx_mtp_rounds_total Speculative verify rounds executed.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_mtp_rounds_total counter\n");
-        try out.print(allocator, "dmlx_mtp_rounds_total {d}\n", .{mtp_rounds});
-        try out.appendSlice(allocator, "# HELP dmlx_mtp_verify_seconds_sum Cumulative speculative verify duration in seconds.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_mtp_verify_seconds_sum counter\n");
-        try out.print(allocator, "dmlx_mtp_verify_seconds_sum {d:.6}\n", .{mtp_verify_s});
-        try out.appendSlice(allocator, "# HELP dmlx_mtp_avg_accepted_drafts Mean accepted draft tokens per verify round.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_mtp_avg_accepted_drafts gauge\n");
-        try out.print(allocator, "dmlx_mtp_avg_accepted_drafts {d:.4}\n", .{mtp_avg_acc});
-        try out.appendSlice(allocator, "# HELP dmlx_mtp_acceptance_rate Ratio of accepted drafts to proposed drafts.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_mtp_acceptance_rate gauge\n");
-        try out.print(allocator, "dmlx_mtp_acceptance_rate {d:.4}\n", .{mtp_acc_rate});
-
-        try out.appendSlice(allocator, "# HELP dmlx_active_requests Requests currently being processed.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_active_requests gauge\n");
-        try out.print(allocator, "dmlx_active_requests {d}\n", .{rt.active_requests});
-
-        try out.appendSlice(allocator, "# HELP dmlx_active_batch_slots Native continuous-batching slots currently occupied.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_active_batch_slots gauge\n");
-        try out.print(allocator, "dmlx_active_batch_slots {d}\n", .{self.active_batch_slots.load(.monotonic)});
-
-        try out.appendSlice(allocator, "# HELP dmlx_queue_depth Requests currently queued waiting for the engine.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_queue_depth gauge\n");
-        try out.print(allocator, "dmlx_queue_depth {d}\n", .{rt.queue_depth});
-
-        try out.appendSlice(allocator, "# HELP dmlx_memory_pressure_level System memory guard level (0=ok, 1=warn, 2=critical).\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_memory_pressure_level gauge\n");
-        try out.print(allocator, "dmlx_memory_pressure_level {d}\n", .{rt.memory_pressure_level});
-
-        try out.appendSlice(allocator, "# HELP dmlx_process_phys_footprint_bytes Process physical memory footprint (including Metal/IOSurface).\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_process_phys_footprint_bytes gauge\n");
-        try out.print(allocator, "dmlx_process_phys_footprint_bytes {d}\n", .{rt.phys_footprint_bytes});
-
-        try out.appendSlice(allocator, "# HELP dmlx_prefix_l2_hits_total L2 NVMe prefix cache restore hits.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_prefix_l2_hits_total counter\n");
-        try out.print(allocator, "dmlx_prefix_l2_hits_total {d}\n", .{self.prefix_l2_hits_total.load(.monotonic)});
+        try appendMetric(&out, allocator, "dmlx_mtp_drafts_total", "counter", "MTP draft tokens proposed.", "{d}", mtp_drafts);
+        try appendMetric(&out, allocator, "dmlx_mtp_accepted_drafts_total", "counter", "MTP draft tokens accepted by the verifier.", "{d}", mtp_accepted);
+        try appendMetric(&out, allocator, "dmlx_mtp_rounds_total", "counter", "Speculative verify rounds executed.", "{d}", mtp_rounds);
+        try appendMetric(&out, allocator, "dmlx_mtp_verify_seconds_sum", "counter", "Cumulative speculative verify duration in seconds.", "{d:.6}", mtp_verify_s);
+        try appendMetric(&out, allocator, "dmlx_mtp_avg_accepted_drafts", "gauge", "Mean accepted draft tokens per verify round.", "{d:.4}", mtp_avg_acc);
+        try appendMetric(&out, allocator, "dmlx_mtp_acceptance_rate", "gauge", "Ratio of accepted drafts to proposed drafts.", "{d:.4}", mtp_acc_rate);
+        try appendMetric(&out, allocator, "dmlx_active_requests", "gauge", "Requests currently being processed.", "{d}", rt.active_requests);
+        try appendMetric(&out, allocator, "dmlx_active_batch_slots", "gauge", "Native continuous-batching slots currently occupied.", "{d}", self.active_batch_slots.load(.monotonic));
+        try appendMetric(&out, allocator, "dmlx_queue_depth", "gauge", "Requests currently queued waiting for the engine.", "{d}", rt.queue_depth);
+        try appendMetric(&out, allocator, "dmlx_memory_pressure_level", "gauge", "System memory guard level (0=ok, 1=warn, 2=critical).", "{d}", rt.memory_pressure_level);
+        try appendMetric(&out, allocator, "dmlx_process_phys_footprint_bytes", "gauge", "Process physical memory footprint (including Metal/IOSurface).", "{d}", rt.phys_footprint_bytes);
+        try appendMetric(&out, allocator, "dmlx_prefix_l2_hits_total", "counter", "L2 NVMe prefix cache restore hits.", "{d}", self.prefix_l2_hits_total.load(.monotonic));
 
         const uptime: i64 = if (rt.start_time_unix > 0 and rt.now_unix > rt.start_time_unix) rt.now_unix - rt.start_time_unix else 0;
-        try out.appendSlice(allocator, "# HELP dmlx_uptime_seconds Seconds since the server started.\n");
-        try out.appendSlice(allocator, "# TYPE dmlx_uptime_seconds gauge\n");
-        try out.print(allocator, "dmlx_uptime_seconds {d}\n", .{uptime});
+        try appendMetric(&out, allocator, "dmlx_uptime_seconds", "gauge", "Seconds since the server started.", "{d}", uptime);
 
         return out.toOwnedSlice(allocator);
     }

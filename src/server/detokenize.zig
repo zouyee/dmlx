@@ -36,9 +36,7 @@ pub const DetokenizeResult = struct {
     body: []u8,
 };
 
-fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, message: []const u8) ![]u8 {
-    return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", code, message);
-}
+const invalidRequestJson = utils_mod.invalidRequestJson;
 
 /// Parse {"tokens":[...]}, validating every element. Returns owned []u32.
 pub fn parseTokenIds(allocator: std.mem.Allocator, body: []const u8) !union(enum) {
@@ -97,12 +95,11 @@ pub fn handleDetokenizeRequest(
     const text = try strategy.decode(ids, allocator);
     defer allocator.free(@constCast(text));
 
-    var escaped = std.ArrayList(u8).empty;
-    defer escaped.deinit(allocator);
-    try utils_mod.jsonEscapeInto(&escaped, allocator, text);
+    const escaped = try utils_mod.jsonEscapeAlloc(allocator, text);
+    defer allocator.free(escaped);
     return .{
         .status = 200,
-        .body = try std.fmt.allocPrint(allocator, "{{\"text\":\"{s}\"}}", .{escaped.items}),
+        .body = try std.fmt.allocPrint(allocator, "{{\"text\":\"{s}\"}}", .{escaped}),
     };
 }
 

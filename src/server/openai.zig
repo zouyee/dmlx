@@ -163,17 +163,12 @@ pub fn resolveToolChoice(req: *ChatCompletionRequest) !void {
     }
 }
 
-/// Build an OpenAI-style error body for a rejected chat request.
-pub fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, message: []const u8) ![]u8 {
-    return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", code, message);
-}
-
 /// Validate sampling params and tool_choice support; on failure returns
 /// the error body to send back (caller frees). Shared by the HTTP dispatch
 /// (400) and the non-streaming handler (defensive re-check).
 pub fn validateChatRequest(allocator: std.mem.Allocator, req: ChatCompletionRequest) !?[]u8 {
     validateSampling(req) catch |err| {
-        return try invalidRequestJson(allocator, @errorName(err), turn_mod.samplingErrorMessage(err));
+        return try utils_mod.invalidRequestJson(allocator, @errorName(err), turn_mod.samplingErrorMessage(err));
     };
     var mut = req;
     resolveToolChoice(&mut) catch |err| {
@@ -181,7 +176,7 @@ pub fn validateChatRequest(allocator: std.mem.Allocator, req: ChatCompletionRequ
             error.UnsupportedToolChoice => "tool_choice 'required' and named-function selection are not supported by this server (use 'auto' or 'none')",
             error.InvalidToolChoice => "tool_choice must be 'auto', 'none', 'required', or an object selecting a function",
         };
-        return try invalidRequestJson(allocator, @errorName(err), msg);
+        return try utils_mod.invalidRequestJson(allocator, @errorName(err), msg);
     };
     const schema = guidedSchemaText(allocator, req) catch |err| {
         const msg: []const u8 = switch (err) {
@@ -189,18 +184,14 @@ pub fn validateChatRequest(allocator: std.mem.Allocator, req: ChatCompletionRequ
             error.MissingSchema => "response_format 'json_schema' needs a 'json_schema.schema' object",
             else => return err,
         };
-        return try invalidRequestJson(allocator, @errorName(err), msg);
+        return try utils_mod.invalidRequestJson(allocator, @errorName(err), msg);
     };
     defer if (schema) |text| allocator.free(text);
     if (schema) |text| {
         var diag: grammar.Diagnostic = .{};
         grammar.validate(allocator, text, &diag) catch |err| {
             if (err != error.UnsupportedSchema) return err;
-            const escaped = try std.json.Stringify.valueAlloc(allocator, diag.message(), .{});
-            defer allocator.free(escaped);
-            return try std.fmt.allocPrint(allocator,
-                \\{{"error":{{"message":{s},"type":"invalid_request_error","code":"unsupported_schema"}}}}
-            , .{escaped});
+            return try utils_mod.invalidRequestJson(allocator, "unsupported_schema", diag.message());
         };
     }
     return null;
@@ -452,17 +443,17 @@ fn gridPads(g: [3]i32) usize {
     return @as(usize, @intCast(g[0])) * @as(usize, @intCast(g[1])) * @as(usize, @intCast(g[2]));
 }
 
-fn buildVisionInserts(
+fn buildVisionInsertsFromPads(
     allocator: std.mem.Allocator,
     n_messages: usize,
     img_counts: []const usize,
-    grids: []const [3]i32,
+    pads: []const usize,
     format: generation_mod.VisionBlockFormat,
 ) ![]const []const u8 {
     const inserts = try allocator.alloc([]const u8, n_messages);
     var built: usize = 0;
     errdefer {
-        for (inserts[0..built]) |s| allocator.free(s);
+        for (inserts[0..built]) |s| if (s.len > 0) allocator.free(s);
         allocator.free(inserts);
     }
     var img_idx: usize = 0;
@@ -475,13 +466,26 @@ fn buildVisionInserts(
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(allocator);
         for (0..img_counts[i]) |_| {
-            try vision_prompt.appendImageBlock(&buf, allocator, format, gridPads(grids[img_idx]));
+            try vision_prompt.appendImageBlock(&buf, allocator, format, pads[img_idx]);
             img_idx += 1;
         }
         inserts[i] = try buf.toOwnedSlice(allocator);
         built += 1;
     }
     return inserts;
+}
+
+fn buildVisionInserts(
+    allocator: std.mem.Allocator,
+    n_messages: usize,
+    img_counts: []const usize,
+    grids: []const [3]i32,
+    format: generation_mod.VisionBlockFormat,
+) ![]const []const u8 {
+    const pads = try allocator.alloc(usize, grids.len);
+    defer allocator.free(pads);
+    for (grids, 0..) |g, i| pads[i] = gridPads(g);
+    return buildVisionInsertsFromPads(allocator, n_messages, img_counts, pads, format);
 }
 
 fn freeVisionInserts(allocator: std.mem.Allocator, inserts: []const []const u8) void {
@@ -509,34 +513,17 @@ pub fn countPromptTokens(
 
     const vops = state.vtable.vision orelse return error.VisionNotSupported;
     try vision_prompt.validateImageBudget(ex.images.items.len, 0);
+    const pads = try allocator.alloc(usize, ex.images.items.len);
+    defer allocator.free(pads);
     var total_image_tokens: usize = 0;
-    const inserts = try allocator.alloc([]const u8, req.messages.len);
-    var n_inserts: usize = 0;
-    defer {
-        for (inserts[0..n_inserts]) |s| {
-            if (s.len > 0) allocator.free(s);
-        }
-        allocator.free(inserts);
+    for (ex.images.items, 0..) |img, i| {
+        const info = try vops.inspectImage(state.vtable.ptr, img);
+        total_image_tokens = std.math.add(usize, total_image_tokens, info.n_pads) catch return error.ImageBudgetExceeded;
+        try vision_prompt.validateImageBudget(ex.images.items.len, total_image_tokens);
+        pads[i] = info.n_pads;
     }
-    var img_idx: usize = 0;
-    for (0..req.messages.len) |i| {
-        if (ex.img_counts[i] == 0) {
-            inserts[i] = "";
-            n_inserts += 1;
-            continue;
-        }
-        var buf = std.ArrayList(u8).empty;
-        errdefer buf.deinit(allocator);
-        for (0..ex.img_counts[i]) |_| {
-            const info = try vops.inspectImage(state.vtable.ptr, ex.images.items[img_idx]);
-            total_image_tokens = std.math.add(usize, total_image_tokens, info.n_pads) catch return error.ImageBudgetExceeded;
-            try vision_prompt.validateImageBudget(ex.images.items.len, total_image_tokens);
-            try vision_prompt.appendImageBlock(&buf, allocator, vops.block_format, info.n_pads);
-            img_idx += 1;
-        }
-        inserts[i] = try buf.toOwnedSlice(allocator);
-        n_inserts += 1;
-    }
+    const inserts = try buildVisionInsertsFromPads(allocator, req.messages.len, ex.img_counts, pads, vops.block_format);
+    defer freeVisionInserts(allocator, inserts);
 
     const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, inserts, ex.effort, emptyThinkOverride(req));
     defer allocator.free(tokens);

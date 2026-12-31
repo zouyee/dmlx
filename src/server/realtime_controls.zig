@@ -31,7 +31,7 @@ pub fn isCropFrameNote(note: ?[]const u8) bool {
         "局部裁剪",
     };
     for (markers) |m| {
-        if (containsIgnoreCase(s, m)) return true;
+        if (std.ascii.indexOfIgnoreCase(s, m) != null) return true;
     }
     return false;
 }
@@ -143,7 +143,7 @@ pub fn isEmergencyStopPhrase(text: []const u8) bool {
         "cancel ",
     };
     for (prefix_stops) |p| {
-        if (startsWithIgnoreCase(trimmed, p)) return true;
+        if (std.ascii.startsWithIgnoreCase(trimmed, p)) return true;
     }
     return false;
 }
@@ -258,11 +258,11 @@ pub const BoundedFrameQueue = struct {
         self.head = 0;
     }
 
-    fn removeAtOffset(self: *BoundedFrameQueue, offset: usize) void {
+    fn takeAtOffset(self: *BoundedFrameQueue, offset: usize) []u8 {
         const cap = self.buf.len;
         const rem_slot = (self.head + offset) % cap;
-        self.total_bytes -= self.buf[rem_slot].payload.len;
-        self.allocator.free(self.buf[rem_slot].payload);
+        const payload = self.buf[rem_slot].payload;
+        self.total_bytes -= payload.len;
         var i: usize = offset;
         while (i + 1 < self.count) : (i += 1) {
             const dst = (self.head + i) % cap;
@@ -271,6 +271,11 @@ pub const BoundedFrameQueue = struct {
         }
         self.count -= 1;
         if (self.count == 0) self.head = 0;
+        return payload;
+    }
+
+    fn removeAtOffset(self: *BoundedFrameQueue, offset: usize) void {
+        self.allocator.free(self.takeAtOffset(offset));
     }
 
     /// Take ownership of an already heap-allocated `payload` (from `self.allocator`),
@@ -342,19 +347,7 @@ pub const BoundedFrameQueue = struct {
         const cap = self.buf.len;
         for (0..self.count) |offset| {
             const slot = (self.head + offset) % cap;
-            if (!self.buf[slot].droppable) {
-                const payload = self.buf[slot].payload;
-                self.total_bytes -= payload.len;
-                var i: usize = offset;
-                while (i + 1 < self.count) : (i += 1) {
-                    const dst = (self.head + i) % cap;
-                    const src = (self.head + i + 1) % cap;
-                    self.buf[dst] = self.buf[src];
-                }
-                self.count -= 1;
-                if (self.count == 0) self.head = 0;
-                return payload;
-            }
+            if (!self.buf[slot].droppable) return self.takeAtOffset(offset);
         }
         return null;
     }
@@ -386,14 +379,6 @@ pub const BoundedFrameQueue = struct {
         return purged;
     }
 };
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    return needle.len > 0 and std.ascii.indexOfIgnoreCase(haystack, needle) != null;
-}
-
-fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(haystack, prefix);
-}
 
 // ------------------------------------------------------------------
 // #8 Interaction safety & race-condition regression tests (7 cases)

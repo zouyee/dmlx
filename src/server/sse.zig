@@ -80,10 +80,6 @@ pub const SSEWriter = struct {
     pub fn sendNamedEvent(self: *SSEWriter, event: []const u8, data: []const u8) !void {
         try self.writeSlices(&.{ "event: ", event, "\ndata: ", data, "\n\n" });
     }
-
-    pub fn sendKeepAlive(self: *SSEWriter) !void {
-        try self.writeSlices(&.{": keep-alive\n\n"});
-    }
 };
 
 pub fn writeSSEHeaders(connection: std.Io.net.Stream, io: std.Io) !void {

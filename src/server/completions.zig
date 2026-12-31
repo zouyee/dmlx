@@ -24,8 +24,6 @@ const state_mod = @import("state.zig");
 const utils_mod = @import("utils.zig");
 const http_mod = @import("http.zig");
 const sse_mod = @import("sse.zig");
-const openai_mod = @import("openai.zig");
-const responses_mod = @import("responses/mod.zig");
 const turn_mod = @import("turn.zig");
 
 const ServerConfig = config_mod.ServerConfig;
@@ -72,7 +70,7 @@ pub const ParsedRequest = struct {
 };
 
 fn invalidRequest(allocator: std.mem.Allocator, code: []const u8, message: []const u8) !ParseOutcome {
-    return .{ .err = try openai_mod.invalidRequestJson(allocator, code, message) };
+    return .{ .err = try utils_mod.invalidRequestJson(allocator, code, message) };
 }
 
 /// Parse + validate a /v1/completions body. Messages-style fields
@@ -343,16 +341,11 @@ fn runPrompt(
 }
 
 fn appendChoiceJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, index: usize, text: []const u8, finish_reason: []const u8) !void {
-    var escaped = std.ArrayList(u8).empty;
-    defer escaped.deinit(allocator);
-    try jsonEscapeInto(&escaped, allocator, text);
+    const escaped = try utils_mod.jsonEscapeAlloc(allocator, text);
+    defer allocator.free(escaped);
     try out.print(allocator,
         \\{{"text":"{s}","index":{d},"finish_reason":"{s}","logprobs":null}}
-    , .{ escaped.items, index, finish_reason });
-}
-
-fn serverErrorBody(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
-    return utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", message);
+    , .{ escaped, index, finish_reason });
 }
 
 pub fn handleCompletions(
@@ -375,7 +368,7 @@ pub fn handleCompletions(
         .ok => |o| o,
     };
 
-    const completion_id = try responses_mod.randomHexId(allocator, io, "cmpl-");
+    const completion_id = try utils_mod.randomHexId(allocator, "cmpl-");
     defer allocator.free(completion_id);
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
 
@@ -394,7 +387,7 @@ pub fn handleCompletions(
         var result = try runPrompt(allocator, io, state, connection, server_config, req, prompt_text, false, null, undefined);
         defer result.deinit(allocator);
         if (result.err) |err_msg| {
-            const err_body = try serverErrorBody(allocator, err_msg);
+            const err_body = try utils_mod.errorJsonAlloc(allocator, "server_error", "generation_failed", err_msg);
             defer allocator.free(err_body);
             status_out.* = 500;
             try http_mod.writeJsonResponse(connection, io, 500, err_body);
@@ -486,9 +479,8 @@ fn handleCompletionsStream(
     status_out.* = 200; // SSE headers committed; failures are in-stream events
     var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
 
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, req.model);
+    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, req.model);
+    defer allocator.free(escaped_model);
 
     var chunk_buf = std.ArrayList(u8).empty;
     defer chunk_buf.deinit(allocator);
@@ -499,7 +491,7 @@ fn handleCompletionsStream(
             .allocator = allocator,
             .completion_id = completion_id,
             .created = created,
-            .model_escaped = escaped_model.items,
+            .model_escaped = escaped_model,
             .index = i,
             .chunk_buf = chunk_buf,
         };
@@ -518,7 +510,7 @@ fn handleCompletionsStream(
             return;
         }
 
-        try formatStreamChunkInto(&ctx.chunk_buf, allocator, completion_id, created, escaped_model.items, i, "", result.finish_reason);
+        try formatStreamChunkInto(&ctx.chunk_buf, allocator, completion_id, created, escaped_model, i, "", result.finish_reason);
         try sse.sendEvent(ctx.chunk_buf.items);
     }
     try sse.sendEvent("[DONE]");

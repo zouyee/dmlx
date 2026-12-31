@@ -101,13 +101,12 @@ fn formatAnthropicResponse(
     }
     try content.appendSlice(allocator, "]");
 
-    var escaped_model = std.ArrayList(u8).empty;
-    defer escaped_model.deinit(allocator);
-    try jsonEscapeInto(&escaped_model, allocator, model);
+    const escaped_model = try utils_mod.jsonEscapeAlloc(allocator, model);
+    defer allocator.free(escaped_model);
 
     return try std.fmt.allocPrint(allocator,
         \\{{"id":"msg_1","type":"message","role":"assistant","content":{s},"model":"{s}","stop_reason":"{s}","usage":{{"input_tokens":{d},"cache_read_input_tokens":{d},"output_tokens":{d}}}}}
-    , .{ content.items, escaped_model.items, stop_reason, input_tokens, cached_input_tokens, output_tokens });
+    , .{ content.items, escaped_model, stop_reason, input_tokens, cached_input_tokens, output_tokens });
 }
 
 // ------------------------------------------------------------------
@@ -116,26 +115,8 @@ fn formatAnthropicResponse(
 
 const TranslateError = error{ InvalidRequest, OutOfMemory };
 
-/// Render a historical assistant tool call in the same textual format the
-/// injected tool system prompt asks the model to produce, so the prompt and
-/// the conversation history stay consistent per model family. For Qwen this
-/// is the native chat-template form:
-///   <tool_call>\n<function=name>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>
 fn appendHistoricalCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, family: tool_calling_mod.ModelFamily, name: []const u8, input: ?std.json.Value) !void {
-    if (family == .gemma4) return tool_calling_mod.appendGemma4NativeCall(out, allocator, name, input);
-    if (family == .muse_glimmer) return tool_calling_mod.appendAtemCallBody(out, allocator, name, input);
-    if (family == .qwen) return tool_calling_mod.appendQwenNativeCall(out, allocator, name, input);
-    try out.appendSlice(allocator, "<|python_tag|>{\"name\": \"");
-    try out.appendSlice(allocator, name);
-    try out.appendSlice(allocator, "\", \"arguments\": ");
-    if (input) |inp| {
-        const j = try std.json.Stringify.valueAlloc(allocator, inp, .{});
-        defer allocator.free(j);
-        try out.appendSlice(allocator, if (j.len > 0) j else "{}");
-    } else {
-        try out.appendSlice(allocator, "{}");
-    }
-    try out.append(allocator, '}');
+    return tool_calling_mod.appendNativeCall(out, allocator, family, name, input);
 }
 
 /// Flatten an Anthropic `content` value (string or block array) into plain
@@ -358,7 +339,7 @@ pub fn handleAnthropicMessages(
 
     const reject = struct {
         fn send(conn: std.Io.net.Stream, io2: std.Io, status: *u16, a: std.mem.Allocator, msg: []const u8) !void {
-            const err_body = try utils_mod.anthropicErrorJsonAlloc(a, msg);
+            const err_body = try utils_mod.anthropicErrorJsonAlloc(a, "invalid_request_error", msg);
             defer a.free(err_body);
             status.* = 400;
             try writeJsonResponse(conn, io2, 400, err_body);
@@ -599,12 +580,9 @@ pub fn handleAnthropicMessages(
         turn.waitDoneAndRecordMetrics();
         if (!router.early_stopped and turn.req_state.completion.hasError()) {
             const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
-            var ev_err = std.ArrayList(u8).empty;
-            defer ev_err.deinit(allocator);
-            ev_err.appendSlice(allocator, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"") catch return;
-            jsonEscapeInto(&ev_err, allocator, err_msg) catch return;
-            ev_err.appendSlice(allocator, "\"}}") catch return;
-            sse.sendNamedEvent("error", ev_err.items) catch return;
+            const ev_err = utils_mod.anthropicErrorJsonAlloc(allocator, "api_error", err_msg) catch return;
+            defer allocator.free(ev_err);
+            sse.sendNamedEvent("error", ev_err) catch return;
             return;
         }
         if (turn.req_state.isCancelled() and !router.early_stopped) return;
@@ -639,13 +617,10 @@ pub fn handleAnthropicMessages(
 
     if (!collected.early_stopped and turn.req_state.completion.hasError()) {
         const err_msg = turn.req_state.completion.getError() orelse "Generation failed";
-        var err_buf = std.ArrayList(u8).empty;
-        defer err_buf.deinit(allocator);
-        try err_buf.appendSlice(allocator, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"");
-        try jsonEscapeInto(&err_buf, allocator, err_msg);
-        try err_buf.appendSlice(allocator, "\"}}");
+        const err_buf = try utils_mod.anthropicErrorJsonAlloc(allocator, "api_error", err_msg);
+        defer allocator.free(err_buf);
         status_out.* = 500;
-        try writeJsonResponse(connection, io, 500, err_buf.items);
+        try writeJsonResponse(connection, io, 500, err_buf);
         return;
     }
 

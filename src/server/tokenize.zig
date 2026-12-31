@@ -38,9 +38,7 @@ pub const TokenizeResult = struct {
     body: []u8,
 };
 
-fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, message: []const u8) ![]u8 {
-    return utils_mod.errorJsonAlloc(allocator, "invalid_request_error", code, message);
-}
+const invalidRequestJson = utils_mod.invalidRequestJson;
 
 /// Build the success body: {"tokens":[...],"count":N}.
 pub fn tokenizeJson(

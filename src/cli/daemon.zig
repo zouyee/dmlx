@@ -305,7 +305,7 @@ pub fn runLogs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const
 pub fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
     var port: u16 = 8080;
     var max_tokens: usize = 512;
-    var reasoning: ?[]const u8 = "low";
+    var reasoning: []const u8 = "low";
     var prompt_buf = std.ArrayList(u8).empty;
     defer prompt_buf.deinit(allocator);
     var i: usize = 0;
@@ -335,23 +335,14 @@ pub fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const 
         return 1;
     }
 
-    var escaped = std.ArrayList(u8).empty;
-    defer escaped.deinit(allocator);
-    try root.server.utils.jsonEscapeInto(&escaped, allocator, prompt_buf.items);
-
-    const payload = if (reasoning) |r| blk: {
-        var escaped_r = std.ArrayList(u8).empty;
-        defer escaped_r.deinit(allocator);
-        try root.server.utils.jsonEscapeInto(&escaped_r, allocator, r);
-        break :blk try std.fmt.allocPrint(
-            allocator,
-            "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"reasoning_effort\":\"{s}\",\"stream\":false}}",
-            .{ escaped.items, max_tokens, escaped_r.items },
-        );
-    } else try std.fmt.allocPrint(
+    const escaped = try root.server.utils.jsonEscapeAlloc(allocator, prompt_buf.items);
+    defer allocator.free(escaped);
+    const escaped_r = try root.server.utils.jsonEscapeAlloc(allocator, reasoning);
+    defer allocator.free(escaped_r);
+    const payload = try std.fmt.allocPrint(
         allocator,
-        "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"stream\":false}}",
-        .{ escaped.items, max_tokens },
+        "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"reasoning_effort\":\"{s}\",\"stream\":false}}",
+        .{ escaped, max_tokens, escaped_r },
     );
     defer allocator.free(payload);
 
@@ -555,6 +546,16 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
     } else {
         // Collect all installed flagship models in recommended priority order
         // (with real drafter detection including HF hub cache for DSpine/DFlash2).
+        const isAliasInstalled = struct {
+            fn f(alloc: std.mem.Allocator, io2: std.Io, alias: []const u8) !bool {
+                const ce = catalog.find(alias) orelse return false;
+                if (try catalog.installedPath(alloc, io2, ce)) |cp| {
+                    alloc.free(cp);
+                    return true;
+                }
+                return false;
+            }
+        }.f;
         var found_entries: [16]*const catalog.Entry = undefined;
         var found_opts: [16]tui.Option = undefined;
         var found_count: usize = 0;
@@ -564,31 +565,21 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 defer allocator.free(p);
                 if (catalog.isCompleteInstall(io, p, e) and found_count < found_entries.len) {
                     const badge: []const u8 = blk: {
-                        const Probe = struct {
-                            fn isInstalled(alloc: std.mem.Allocator, io2: std.Io, alias: []const u8) !bool {
-                                const ce = catalog.find(alias) orelse return false;
-                                if (try catalog.installedPath(alloc, io2, ce)) |cp| {
-                                    alloc.free(cp);
-                                    return true;
-                                }
-                                return false;
-                            }
-                        };
                         const dual_specs = [_]struct { pfx: []const u8, a: []const u8, b: []const u8, both: []const u8, only_a: []const u8 }{
                             .{ .pfx = "qwen4-", .a = "qwen4-35b-a3b-dspine2-b8", .b = "qwen4-35b-a3b-dflash2", .both = "[DSpine2/DF2]", .only_a = "[DSpine2]" },
                             .{ .pfx = "qwen3.8-", .a = "qwen3.8-27b-dspine", .b = "qwen3.8-27b-dflash2", .both = "[DSpine/DF2]", .only_a = "[DSpine]" },
                         };
                         for (dual_specs) |sp| {
                             if (!std.mem.startsWith(u8, e.alias, sp.pfx)) continue;
-                            const has_a = try Probe.isInstalled(allocator, io, sp.a);
-                            const has_b = try Probe.isInstalled(allocator, io, sp.b);
+                            const has_a = try isAliasInstalled(allocator, io, sp.a);
+                            const has_b = try isAliasInstalled(allocator, io, sp.b);
                             if (has_a and has_b) break :blk sp.both;
                             if (has_a) break :blk sp.only_a;
                             if (has_b) break :blk "[DFlash2]";
                             break :blk "[plain]";
                         }
                         if (e.companion) |comp| {
-                            if (try Probe.isInstalled(allocator, io, comp)) {
+                            if (try isAliasInstalled(allocator, io, comp)) {
                                 break :blk if (std.mem.indexOf(u8, comp, "dflash2") != null) "[DFlash2]" else "[MTP]";
                             }
                         }
@@ -645,12 +636,7 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 var d_opts: [d_specs.len]tui.Option = undefined;
                 var d_installed: [d_specs.len]bool = .{ false, false };
                 for (d_specs, 0..) |sp, idx| {
-                    if (catalog.find(sp.alias)) |ce| {
-                        if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                            allocator.free(cp);
-                            d_installed[idx] = true;
-                        }
-                    }
+                    d_installed[idx] = try isAliasInstalled(allocator, io, sp.alias);
                     d_opts[idx] = .{
                         .label = sp.label,
                         .badge = if (d_installed[idx]) "[installed]" else sp.dl_badge,
@@ -674,23 +660,10 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             } else if (found_entries[pick_idx].companion) |comp| {
                 // Single-drafter DFlash2 models (Qwen4, Inkling): queue download
                 // at the end if neither the companion nor Qwen4's DSpine2 drafter is installed.
-                var has_alt_drafter = false;
-                if (std.mem.startsWith(u8, chosen_model, "qwen4-")) {
-                    if (catalog.find("qwen4-35b-a3b-dspine2-b8")) |ds2| {
-                        if (try catalog.installedPath(allocator, io, ds2)) |cp| {
-                            allocator.free(cp);
-                            has_alt_drafter = true;
-                        }
-                    }
-                }
-                if (!has_alt_drafter and std.mem.indexOf(u8, comp, "dflash2") != null) {
-                    if (catalog.find(comp)) |ce| {
-                        if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                            allocator.free(cp);
-                        } else {
-                            pending_drafter_pull = comp;
-                        }
-                    }
+                const has_alt_drafter = std.mem.startsWith(u8, chosen_model, "qwen4-") and
+                    try isAliasInstalled(allocator, io, "qwen4-35b-a3b-dspine2-b8");
+                if (!has_alt_drafter and std.mem.indexOf(u8, comp, "dflash2") != null and !try isAliasInstalled(allocator, io, comp)) {
+                    pending_drafter_pull = comp;
                 }
             }
         } else {
@@ -716,7 +689,7 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
     } else |_| {}
 
     var detected: [5]connect_mod.AutoHarness = undefined;
-    const det_count = try connect_mod.detectAutoHarnesses(allocator, io, &detected);
+    const det_count = connect_mod.detectAutoHarnesses(&detected);
     if (det_count > 0) {
         var agent_opts: [5]tui.Option = undefined;
         var checked = [_]bool{ false, false, false, false, false };

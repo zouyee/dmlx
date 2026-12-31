@@ -62,15 +62,6 @@ pub const ChatTemplate = struct {
     /// the reasoning system block entirely).
     reasoning_effort: []const u8 = "xhigh",
 
-    pub fn init(allocator: std.mem.Allocator, template_type: ChatTemplateType) ChatTemplate {
-        return .{
-            .allocator = allocator,
-            .template_type = template_type,
-            .bos_token = "",
-            .eos_token = "",
-        };
-    }
-
     pub fn initDeepSeek(allocator: std.mem.Allocator) ChatTemplate {
         return .{
             .allocator = allocator,
@@ -580,98 +571,6 @@ pub const ChatTemplate = struct {
         return false;
     }
 
-    /// Trusted media-block special tokens inserted by `vision_prompt.appendImageBlock(.muse_glimmer)`.
-    const muse_media_tokens = [_][]const u8{
-        "<|image_start|>",
-        "<|image_end|>",
-        "<|patch|>",
-        "<|vid_start|>",
-        "<|vid_end|>",
-        "<|video|>",
-    };
-
-    const MuseEscapeMode = enum { plain, header, attr, system };
-
-    /// Single-pass Muse Glimmer escaping (zero intermediate heap buffers).
-    fn appendMuseEscapedMode(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8, comptime mode: MuseEscapeMode) !void {
-        const effort_replacements = [_][2][]const u8{
-            .{ "Reasoning effort", "Reasoning strength" },
-            .{ "Reasoning Effort", "Reasoning Strength" },
-            .{ "reasoning effort", "reasoning strength" },
-            .{ "REASONING EFFORT", "REASONING STRENGTH" },
-        };
-        const emitChunk = struct {
-            fn f(a: std.mem.Allocator, out: *std.ArrayList(u8), chunk: []const u8) !void {
-                if (mode == .attr) {
-                    for (chunk) |ch| {
-                        switch (ch) {
-                            '\r', '\n' => try out.append(a, ' '),
-                            '&' => try out.appendSlice(a, "&amp;"),
-                            '"' => try out.appendSlice(a, "&quot;"),
-                            '\'' => try out.appendSlice(a, "&#39;"),
-                            '<' => try out.appendSlice(a, "&lt;"),
-                            '>' => try out.appendSlice(a, "&gt;"),
-                            else => try out.append(a, ch),
-                        }
-                    }
-                } else if (mode == .header) {
-                    for (chunk) |ch| try out.append(a, if (ch == '\r' or ch == '\n') ' ' else ch);
-                } else {
-                    try out.appendSlice(a, chunk);
-                }
-            }
-        }.f;
-
-        var i: usize = 0;
-        outer: while (i < text.len) {
-            if (mode == .system) {
-                for (effort_replacements) |pair| {
-                    if (std.mem.startsWith(u8, text[i..], pair[0])) {
-                        try result.appendSlice(allocator, pair[1]);
-                        i += pair[0].len;
-                        continue :outer;
-                    }
-                }
-            }
-            if (std.mem.startsWith(u8, text[i..], "<|")) {
-                for (muse_media_tokens) |tok| {
-                    if (std.mem.startsWith(u8, text[i..], tok)) {
-                        try emitChunk(allocator, result, tok);
-                        i += tok.len;
-                        continue :outer;
-                    }
-                }
-                try emitChunk(allocator, result, "< |");
-                i += 2;
-            } else if (std.mem.startsWith(u8, text[i..], "<image>")) {
-                try emitChunk(allocator, result, "< image>");
-                i += "<image>".len;
-            } else if (std.mem.startsWith(u8, text[i..], "<video>")) {
-                try emitChunk(allocator, result, "< video>");
-                i += "<video>".len;
-            } else {
-                try emitChunk(allocator, result, text[i .. i + 1]);
-                i += 1;
-            }
-        }
-    }
-
-    fn appendMuseEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
-        return appendMuseEscapedMode(allocator, result, text, .plain);
-    }
-
-    fn appendMuseHeaderEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
-        return appendMuseEscapedMode(allocator, result, text, .header);
-    }
-
-    fn appendMuseAttrEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
-        return appendMuseEscapedMode(allocator, result, text, .attr);
-    }
-
-    fn appendMuseSystemNormalized(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
-        return appendMuseEscapedMode(allocator, result, text, .system);
-    }
-
     /// Extract the first function name from `// Function schemas\n{"name": "<name>"...}`
     /// to render `[func_name] (e.g., <name>)` matching `glimmer_1_5/chat_template.jinja`.
     fn extractFirstMuseToolName(sys_text: []const u8) ?[]const u8 {
@@ -717,7 +616,7 @@ pub const ChatTemplate = struct {
             if (messages[0].content.len > 0) {
                 var norm_sys = std.ArrayList(u8).empty;
                 defer norm_sys.deinit(self.allocator);
-                try appendMuseSystemNormalized(self.allocator, &norm_sys, messages[0].content);
+                try tool_calling.appendMuseEscaped(&norm_sys, self.allocator, messages[0].content, .system, true);
                 has_custom_strength = std.ascii.indexOfIgnoreCase(norm_sys.items, "reasoning strength:") != null;
                 has_tool_defs = std.mem.indexOf(u8, norm_sys.items, "// Function schemas") != null;
                 first_tool_name = extractFirstMuseToolName(messages[0].content);
@@ -749,7 +648,7 @@ pub const ChatTemplate = struct {
             try result.appendSlice(self.allocator, ", \"[func_name]");
             if (first_tool_name) |fname| {
                 try result.appendSlice(self.allocator, " (e.g., ");
-                try appendMuseHeaderEscaped(self.allocator, result, fname);
+                try tool_calling.appendMuseEscaped(result, self.allocator, fname, .header, true);
                 try result.append(self.allocator, ')');
             }
             try result.append(self.allocator, '"');
@@ -761,37 +660,37 @@ pub const ChatTemplate = struct {
                 try result.appendSlice(self.allocator, "<|start|>");
                 try result.appendSlice(self.allocator, msg.role);
                 try result.appendSlice(self.allocator, "<|message|>");
-                try appendMuseEscaped(self.allocator, result, msg.content);
+                try tool_calling.appendMuseEscaped(result, self.allocator, msg.content, .plain, true);
                 try result.appendSlice(self.allocator, "<|eot|>");
             } else if (std.mem.eql(u8, msg.role, "user")) {
                 try result.appendSlice(self.allocator, "<|start|>user<|message|>");
-                try appendMuseEscaped(self.allocator, result, msg.content);
+                try tool_calling.appendMuseEscaped(result, self.allocator, msg.content, .plain, true);
                 try result.appendSlice(self.allocator, "<|eot|>");
             } else if (std.mem.eql(u8, msg.role, "tool")) {
                 const tname = if (msg.name.len > 0) msg.name else "tool";
                 try result.appendSlice(self.allocator, "<|start|>tool ");
-                try appendMuseHeaderEscaped(self.allocator, result, tname);
+                try tool_calling.appendMuseEscaped(result, self.allocator, tname, .header, true);
                 try result.appendSlice(self.allocator, "<|message|><tool_output name=\"");
-                try appendMuseAttrEscaped(self.allocator, result, tname);
+                try tool_calling.appendMuseEscaped(result, self.allocator, tname, .attr, true);
                 try result.appendSlice(self.allocator, "\">\n");
-                try appendMuseEscaped(self.allocator, result, msg.content);
+                try tool_calling.appendMuseEscaped(result, self.allocator, msg.content, .plain, true);
                 try result.appendSlice(self.allocator, "\n</tool_output><|eot|>");
             } else if (std.mem.eql(u8, msg.role, "assistant")) {
                 if (msg.reasoning_content.len > 0) {
                     try result.appendSlice(self.allocator, "<|start|>assistant to=self<|message|>");
-                    try appendMuseEscaped(self.allocator, result, msg.reasoning_content);
+                    try tool_calling.appendMuseEscaped(result, self.allocator, msg.reasoning_content, .plain, true);
                     try result.appendSlice(self.allocator, "<|eom|>");
                 }
                 if (msg.tool_calls.len > 0) {
                     if (msg.content.len > 0) {
                         try result.appendSlice(self.allocator, "<|start|>assistant to=commentary<|message|>");
-                        try appendMuseEscaped(self.allocator, result, msg.content);
+                        try tool_calling.appendMuseEscaped(result, self.allocator, msg.content, .plain, true);
                         try result.appendSlice(self.allocator, "<|eom|>");
                     }
                     try result.appendSlice(self.allocator, msg.tool_calls);
                 } else if (msg.content.len > 0 or msg.reasoning_content.len == 0) {
                     try result.appendSlice(self.allocator, "<|start|>assistant to=user<|message|>");
-                    try appendMuseEscaped(self.allocator, result, msg.content);
+                    try tool_calling.appendMuseEscaped(result, self.allocator, msg.content, .plain, true);
                     try result.appendSlice(self.allocator, "<|eot|>");
                 }
             }
