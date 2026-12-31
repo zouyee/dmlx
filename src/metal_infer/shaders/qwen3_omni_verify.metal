@@ -653,7 +653,7 @@ inline void omni_moe_gu_impl(
     for (uint r = 0u; r < 2u; ++r) {
         const float sg_v = simd_sum(ag[r]), su_v = simd_sum(au[r]);
         if (lane == 0u) {
-            const bfloat ga = bfloat(sg_v / (1.0f + exp(-sg_v)));
+            const bfloat ga = bfloat(dmlx_silu(sg_v));
             mid[out_row * INTER + (size_t)(col_base + r)] = bfloat(float(ga) * float(bfloat(su_v)));
         }
     }
@@ -865,8 +865,8 @@ kernel void cp_q4_gate_up_swiglu(
     }
     const float sg0 = simd_sum(ag[0]), sg1 = simd_sum(ag[1]), su0 = simd_sum(au[0]), su1 = simd_sum(au[1]);
     if (lane == 0u) {
-        out_mid[row0]      = bfloat(float(bfloat(sg0 / (1.0f + exp(-sg0)))) * float(bfloat(su0)));
-        out_mid[row0 + 1u] = bfloat(float(bfloat(sg1 / (1.0f + exp(-sg1)))) * float(bfloat(su1)));
+        out_mid[row0] = bfloat(float(bfloat(dmlx_silu(sg0))) * float(bfloat(su0)));
+        out_mid[row0 + 1u] = bfloat(float(bfloat(dmlx_silu(sg1))) * float(bfloat(su1)));
     }
 }
 
@@ -1021,6 +1021,6 @@ kernel void omni_bias_act_bf16(
     const size_t off = (size_t)gid.y * (size_t)N + (size_t)gid.x;
     float v = float(x[off]);
     if (params[2] != 0u) v = float(bfloat(v + float(bias[gid.x])));
-    if (params[3] != 0u) v = v / (1.0f + exp(-v));
+    if (params[3] != 0u) v = dmlx_silu(v);
     x[off] = bfloat(v);
 }

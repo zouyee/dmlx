@@ -21,17 +21,8 @@ kernel void q38_embed_rmsnorm(
         vals[k++] = v;
         local += v * v;
     }
-    local = simd_sum(local);
-    threadgroup float red[32];
-    const uint lane = t & 31u, wid = t >> 5u;
-    if (lane == 0u) red[wid] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (wid == 0u) {
-        float s2 = simd_sum(red[lane]);
-        if (lane == 0u) red[0] = s2;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(red[0] / float(H) + eps);
+    threadgroup float red[33];
+    const float inv = dmlx_tg_rmsnorm_inv(local, H, eps, red, t, 1024u);
     k = 0;
     for (uint idx = t; idx < H; idx += 1024u) {
         nd[idx] = half(bfloat16_t((vals[k++] * inv) * w[idx]));

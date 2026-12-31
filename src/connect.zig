@@ -283,16 +283,16 @@ fn backupIfMissing(allocator: std.mem.Allocator, io: std.Io, path: []const u8, t
     if (!@import("builtin").is_test) std.debug.print("  backup: {s}\n", .{backup});
 }
 
-fn harnessConfigPath(allocator: std.mem.Allocator, home: []const u8, h: Harness) ![]u8 {
+fn harnessConfigPath(allocator: std.mem.Allocator, home: []const u8, h: Harness) !?[]u8 {
     return switch (h) {
-        .claude_code => std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{home}),
-        .codex => std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home}),
+        .claude_code => try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{home}),
+        .codex => try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home}),
         .pi => if (std.c.getenv("PI_CODING_AGENT_DIR")) |dir_c|
-            std.fmt.allocPrint(allocator, "{s}/models.json", .{std.mem.span(dir_c)})
+            try std.fmt.allocPrint(allocator, "{s}/models.json", .{std.mem.span(dir_c)})
         else
-            std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home}),
-        .opencode => std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{home}),
-        else => unreachable,
+            try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home}),
+        .opencode => try std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{home}),
+        .aider, .cline, .dsh => null,
     };
 }
 
@@ -310,11 +310,7 @@ fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u1
         }
         return;
     }
-    switch (h) {
-        .claude_code, .codex, .pi, .opencode => {},
-        else => return,
-    }
-    const path = try harnessConfigPath(allocator, home, h);
+    const path = (try harnessConfigPath(allocator, home, h)) orelse return;
     defer allocator.free(path);
     const pad: []const u8 = if (h == .pi) "  " else "    ";
     if (!apply) {
@@ -329,7 +325,7 @@ fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u1
         },
         .pi => try applyPiImpl(allocator, io, path, port, model_id, false),
         .opencode => try applyOpenCodeImpl(allocator, io, path, port, model_id, false),
-        else => unreachable,
+        .aider, .cline, .dsh => return,
     }
     std.debug.print("{s}ok  {s:<12} -> {s}{s}\n", .{ pad, h.name(), path, suffix });
 }
@@ -351,7 +347,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{ port, model_id, model_id });
             if (apply) {
-                const path = try harnessConfigPath(allocator, home, .claude_code);
+                const path = (try harnessConfigPath(allocator, home, .claude_code)).?;
                 defer allocator.free(path);
                 try applyClaudeCodeImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -389,7 +385,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{agentModelAlias});
             if (apply) {
-                const path = try harnessConfigPath(allocator, home, .codex);
+                const path = (try harnessConfigPath(allocator, home, .codex)).?;
                 defer allocator.free(path);
                 _ = try applyCodexImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -412,7 +408,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{ port, agentModelAlias });
             if (apply) {
-                const path = try harnessConfigPath(allocator, home, .pi);
+                const path = (try harnessConfigPath(allocator, home, .pi)).?;
                 defer allocator.free(path);
                 try applyPiImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -431,7 +427,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 \\
             , .{ port, model_id });
             if (apply) {
-                const path = try harnessConfigPath(allocator, home, .opencode);
+                const path = (try harnessConfigPath(allocator, home, .opencode)).?;
                 defer allocator.free(path);
                 try applyOpenCodeImpl(allocator, io, path, port, model_id, true);
             } else {
@@ -907,4 +903,16 @@ test "applyCodex writes Profile V2 dmlx.config.toml with context window and is i
     try std.testing.expectEqual(@as(i64, 131072), contextWindowForModel("muse-glimmer-1.5-30b-mlx-4bit"));
     try std.testing.expectEqualStrings("low", defaultReasoningEffortForModel("muse-glimmer-1.5-30b-mlx-4bit").?);
     try std.testing.expectEqualStrings("low", defaultReasoningEffortForModel("inkling-2-mini-4bit").?);
+}
+
+test "harnessConfigPath handles all Harness variants exhaustively" {
+    const allocator = std.testing.allocator;
+    for ([_]Harness{ .claude_code, .codex, .pi, .opencode }) |h| {
+        const p = (try harnessConfigPath(allocator, "/tmp/h", h)).?;
+        defer allocator.free(p);
+        try std.testing.expect(p.len > 0);
+    }
+    for ([_]Harness{ .aider, .cline, .dsh }) |h| {
+        try std.testing.expectEqual(@as(?[]u8, null), try harnessConfigPath(allocator, "/tmp/h", h));
+    }
 }

@@ -808,7 +808,7 @@ pub const Qwen4NativeRunner = struct {
         else
             null;
 
-        if (l2_hit) |hit| {
+        const hit_meta: ?struct { reused: usize, first_tok: u32, hidden: *const [2048]u16 } = if (l2_hit) |*hit| blk_l2: {
             self.last_cached_tokens[0] = hit.matched_tokens;
             try self.active_tokens.appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
             metrics_mod.global.recordPrefixL2Hit();
@@ -818,16 +818,8 @@ pub const Qwen4NativeRunner = struct {
                 tokens.len,
                 tokens.len - hit.matched_tokens,
             });
-            if (hit.matched_tokens >= tokens.len) {
-                const tok = if (want_full_logits)
-                    try self.decodeExactHitLogits(tokens, hit.first_token_id, &hit.last_hidden_bf16, out_logits_f32)
-                else
-                    hit.first_token_id;
-                return .{ .reused = tokens.len, .exact_first_tok = tok };
-            }
-            return .{ .reused = hit.matched_tokens };
-        }
-        if (l1_snap) |snap| {
+            break :blk_l2 .{ .reused = hit.matched_tokens, .first_tok = hit.first_token_id, .hidden = &hit.last_hidden_bf16 };
+        } else if (l1_snap) |snap| blk_l1: {
             try prefix_mod.NativePrefixStore.restore(
                 snap,
                 st,
@@ -848,14 +840,18 @@ pub const Qwen4NativeRunner = struct {
                 tokens.len,
                 tokens.len - snap.tokens.len,
             });
-            if (snap.tokens.len >= tokens.len) {
+            break :blk_l1 .{ .reused = snap.tokens.len, .first_tok = snap.first_token_id, .hidden = &snap.last_hidden_bf16 };
+        } else null;
+
+        if (hit_meta) |hm| {
+            if (hm.reused >= tokens.len) {
                 const tok = if (want_full_logits)
-                    try self.decodeExactHitLogits(tokens, snap.first_token_id, &snap.last_hidden_bf16, out_logits_f32)
+                    try self.decodeExactHitLogits(tokens, hm.first_tok, hm.hidden, out_logits_f32)
                 else
-                    snap.first_token_id;
+                    hm.first_tok;
                 return .{ .reused = tokens.len, .exact_first_tok = tok };
             }
-            return .{ .reused = snap.tokens.len };
+            return .{ .reused = hm.reused };
         }
         if (is_s0) qwen4_nv.qwen4_native_paged_kv_reset(self.eng);
         try st.resetAsync();

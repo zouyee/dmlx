@@ -14,9 +14,6 @@ kernel void muse_embed_rms_tpl(
     uint t_idx                   [[threadgroup_position_in_grid]])
 {
     threadgroup float red[33];
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5u;
-    const uint nsg = tg_size >> 5u;
     const uint id = (V > 0) ? min(token_ids[t_idx], uint(V - 1)) : 0u;
     device const T *er = embed_w + (size_t)id * (size_t)H;
     device float *orow = out + (size_t)t_idx * (size_t)H;
@@ -26,8 +23,7 @@ kernel void muse_embed_rms_tpl(
         const float v = float(er[i]);
         sum_sq += v * v;
     }
-    const float total = dmlx_tg_sum(sum_sq, red, lane, sg, nsg);
-    const float inv_rms = rsqrt(total / float(H) + eps);
+    const float inv_rms = dmlx_tg_rmsnorm_inv(sum_sq, uint(H), eps, red, tid, tg_size);
     for (int i = int(tid); i < H; i += int(tg_size)) {
         orow[i] = float(er[i]) * inv_rms;
     }
@@ -53,9 +49,6 @@ kernel void muse_embed_rms_q4(
     uint t_idx                   [[threadgroup_position_in_grid]])
 {
     threadgroup float red[33];
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5u;
-    const uint nsg = tg_size >> 5u;
     const uint id = (V > 0) ? min(token_ids[t_idx], uint(V - 1)) : 0u;
     const int packed_h = H >> 3;
     const int groups_h = H / group_size;
@@ -73,8 +66,7 @@ kernel void muse_embed_rms_q4(
         orow[i] = v;
         sum_sq += v * v;
     }
-    float total = dmlx_tg_sum(sum_sq, red, lane, sg, nsg);
-    float inv_rms = rsqrt(total / float(H) + eps);
+    const float inv_rms = dmlx_tg_rmsnorm_inv(sum_sq, uint(H), eps, red, tid, tg_size);
     for (int i = int(tid); i < H; i += int(tg_size)) {
         orow[i] *= inv_rms;
     }
@@ -95,9 +87,6 @@ kernel void muse_centered_rms_norm(
     uint t_idx              [[threadgroup_position_in_grid]])
 {
     threadgroup float red[33];
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5u;
-    const uint nsg = tg_size >> 5u;
     device const float *xr = x + (size_t)t_idx * (size_t)H;
     device float *of = out_f32 + (size_t)t_idx * (size_t)H;
     device bfloat *ob = out_bf16 + (size_t)t_idx * (size_t)H;
@@ -108,8 +97,7 @@ kernel void muse_centered_rms_norm(
         float v = xr[i];
         sum_sq += v * v;
     }
-    float total = dmlx_tg_sum(sum_sq, red, lane, sg, nsg);
-    float inv_rms = rsqrt(total / float(H) + eps);
+    const float inv_rms = dmlx_tg_rmsnorm_inv(sum_sq, uint(H), eps, red, tid, tg_size);
     if (out_f16 != 0) {
         for (int i = int(tid); i < H; i += int(tg_size)) {
             float val = xr[i] * inv_rms * (1.0f + w[i]);
@@ -175,7 +163,6 @@ kernel void muse_post_norm_add_next_norm(
     uint t_idx [[threadgroup_position_in_grid]])
 {
     threadgroup float red[33];
-    const uint lane = tid & 31u, sg = tid >> 5u, nsg = tg_size >> 5u;
     const size_t row_off = (size_t)t_idx * (size_t)H;
     device const float *rr = res + row_off, *xr = x + row_off;
     device float *ho = h_out + row_off;
@@ -188,7 +175,7 @@ kernel void muse_post_norm_add_next_norm(
     } else {
         for (int i = int(tid); i < H; i += int(tg_size)) { const float v = xr[i]; sum_post += v * v; }
     }
-    const float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
+    const float inv_post = dmlx_tg_rmsnorm_inv(sum_post, uint(H), post_eps, red, tid, tg_size);
 
     float sum_next = 0.0f;
     if ((H & 3) == 0) {
@@ -209,7 +196,7 @@ kernel void muse_post_norm_add_next_norm(
             sum_next += hn * hn;
         }
     }
-    const float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
+    const float inv_next = dmlx_tg_rmsnorm_inv(sum_next, uint(H), next_eps, red, tid, tg_size);
     muse_write_next_norm_row(ho, w_next, norm_f32 + row_off, norm_bf16 + row_off, H, inv_next, next_cent, out_f16, tid, tg_size);
 }
 
@@ -227,7 +214,6 @@ kernel void muse_ane_join_post_ffn_add_next_norm(
     uint t_idx [[threadgroup_position_in_grid]])
 {
     threadgroup float red[33];
-    const uint lane = tid & 31u, sg = tid >> 5u, nsg = tg_size >> 5u;
     const size_t row_off = (size_t)t_idx * (size_t)H;
     device const float *rr = res + row_off, *gf = gpu_ffn + row_off;
     device float *ho = h_out + row_off;
@@ -238,7 +224,7 @@ kernel void muse_ane_join_post_ffn_add_next_norm(
         const float v = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale + (has_gpu_ffn ? gf[i] : 0.0f);
         sum_post += v * v;
     }
-    const float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
+    const float inv_post = dmlx_tg_rmsnorm_inv(sum_post, uint(H), post_eps, red, tid, tg_size);
 
     float sum_next = 0.0f;
     for (int i = int(tid); i < H; i += int(tg_size)) {
@@ -247,7 +233,7 @@ kernel void muse_ane_join_post_ffn_add_next_norm(
         ho[i] = hn;
         sum_next += hn * hn;
     }
-    const float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
+    const float inv_next = dmlx_tg_rmsnorm_inv(sum_next, uint(H), next_eps, red, tid, tg_size);
     muse_write_next_norm_row(ho, w_next, norm_f32 + row_off, norm_bf16 + row_off, H, inv_next, next_cent, out_f16, tid, tg_size);
 }
 

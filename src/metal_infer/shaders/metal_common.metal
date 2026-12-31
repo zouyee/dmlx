@@ -148,6 +148,17 @@ static inline float dmlx_tg_sum256(float acc, threadgroup float* sh8, uint tid) 
     return total;
 }
 
+static inline float dmlx_tg_rmsnorm_inv(
+    float sum_sq,
+    uint dim,
+    float eps,
+    threadgroup float* red,
+    uint tid,
+    uint tgs
+) {
+    return rsqrt(dmlx_tg_sum(sum_sq, red, tid & 31u, tid >> 5u, tgs >> 5u) / float(dim) + eps);
+}
+
 static inline float dmlx_tg_rmsnorm_inv256(float ssq, float inv_dim, float eps, threadgroup float* sh8, uint tid) {
     return rsqrt(dmlx_tg_sum256(ssq, sh8, tid) * inv_dim + eps);
 }

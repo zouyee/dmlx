@@ -216,8 +216,14 @@ const NativeLayerWeights = struct {
     }
 };
 
-fn copyStrided8Heads(dst: [*]u8, dst_stride: usize, src: [*]const u8, src_stride: usize, src_off: usize, copy_bytes: usize) void {
-    kv_slab.copyStridedHeads(dst, dst_stride, src, src_stride, 8, src_off, copy_bytes);
+fn copyStrided8Pair(dst_a: [*]u8, dst_b: [*]u8, dst_stride: usize, src_a: [*]const u8, src_b: [*]const u8, src_stride: usize, copy_bytes: usize) void {
+    kv_slab.copyStridedKvPair(dst_a, dst_b, dst_stride, src_a, src_b, src_stride, 8, 0, copy_bytes);
+}
+
+fn captureStrided8Pair(allocator: std.mem.Allocator, out_a: *[]u8, out_b: *[]u8, src_a: [*]const u8, src_b: [*]const u8, head_used: usize, head_cap: usize) !void {
+    out_a.* = try allocator.alloc(u8, 8 * head_used);
+    out_b.* = try allocator.alloc(u8, 8 * head_used);
+    copyStrided8Pair(out_a.*.ptr, out_b.*.ptr, head_used, src_a, src_b, head_cap, head_used);
 }
 
 fn copyRingToLinear8Heads(
@@ -388,15 +394,12 @@ const NativeVisitState = struct {
         if (keep > 0 and self.cache_cap > 0) {
             const old_head_bytes: usize = @as(usize, @intCast(self.cache_cap)) * row_bytes;
             const copy_bytes: usize = @as(usize, @intCast(keep)) * row_bytes;
-            copyStrided8Heads(@ptrCast(new_k.ptr().?), new_head_bytes, @ptrCast(self.k_cache.constPtr().?), old_head_bytes, 0, copy_bytes);
-            copyStrided8Heads(@ptrCast(new_v.ptr().?), new_head_bytes, @ptrCast(self.v_cache.constPtr().?), old_head_bytes, 0, copy_bytes);
+            copyStrided8Pair(@ptrCast(new_k.ptr().?), @ptrCast(new_v.ptr().?), new_head_bytes, @ptrCast(self.k_cache.constPtr().?), @ptrCast(self.v_cache.constPtr().?), old_head_bytes, copy_bytes);
             if (self.is_affine8) {
                 const old_sb_head: usize = @as(usize, @intCast(self.cache_cap)) * sb_row_bytes;
                 const sb_copy: usize = @as(usize, @intCast(keep)) * sb_row_bytes;
-                copyStrided8Heads(@ptrCast(new_ks.ptr().?), new_sb_head, @ptrCast(self.k_scales.constPtr().?), old_sb_head, 0, sb_copy);
-                copyStrided8Heads(@ptrCast(new_kb.ptr().?), new_sb_head, @ptrCast(self.k_biases.constPtr().?), old_sb_head, 0, sb_copy);
-                copyStrided8Heads(@ptrCast(new_vs.ptr().?), new_sb_head, @ptrCast(self.v_scales.constPtr().?), old_sb_head, 0, sb_copy);
-                copyStrided8Heads(@ptrCast(new_vb.ptr().?), new_sb_head, @ptrCast(self.v_biases.constPtr().?), old_sb_head, 0, sb_copy);
+                copyStrided8Pair(@ptrCast(new_ks.ptr().?), @ptrCast(new_kb.ptr().?), new_sb_head, @ptrCast(self.k_scales.constPtr().?), @ptrCast(self.k_biases.constPtr().?), old_sb_head, sb_copy);
+                copyStrided8Pair(@ptrCast(new_vs.ptr().?), @ptrCast(new_vb.ptr().?), new_sb_head, @ptrCast(self.v_scales.constPtr().?), @ptrCast(self.v_biases.constPtr().?), old_sb_head, sb_copy);
             }
         }
         rt.freeBuf(&self.k_cache);
@@ -1205,21 +1208,12 @@ pub const Inkling2NativeRunner = struct {
                 if (len_u > 0 and len_u <= cap_u) {
                     const head_used = len_u * row_bytes;
                     const head_cap = cap_u * row_bytes;
-                    dst.k_cache = try self.allocator.alloc(u8, 8 * head_used);
-                    dst.v_cache = try self.allocator.alloc(u8, 8 * head_used);
-                    copyStrided8Heads(dst.k_cache.ptr, head_used, @ptrCast(v.k_cache.constPtr().?), head_cap, 0, head_used);
-                    copyStrided8Heads(dst.v_cache.ptr, head_used, @ptrCast(v.v_cache.constPtr().?), head_cap, 0, head_used);
+                    try captureStrided8Pair(self.allocator, &dst.k_cache, &dst.v_cache, @ptrCast(v.k_cache.constPtr().?), @ptrCast(v.v_cache.constPtr().?), head_used, head_cap);
                     if (v.is_affine8) {
                         const sb_head_used = len_u * 4;
                         const sb_head_cap = cap_u * 4;
-                        dst.k_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
-                        dst.k_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
-                        dst.v_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
-                        dst.v_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
-                        copyStrided8Heads(dst.k_scales.ptr, sb_head_used, @ptrCast(v.k_scales.constPtr().?), sb_head_cap, 0, sb_head_used);
-                        copyStrided8Heads(dst.k_biases.ptr, sb_head_used, @ptrCast(v.k_biases.constPtr().?), sb_head_cap, 0, sb_head_used);
-                        copyStrided8Heads(dst.v_scales.ptr, sb_head_used, @ptrCast(v.v_scales.constPtr().?), sb_head_cap, 0, sb_head_used);
-                        copyStrided8Heads(dst.v_biases.ptr, sb_head_used, @ptrCast(v.v_biases.constPtr().?), sb_head_cap, 0, sb_head_used);
+                        try captureStrided8Pair(self.allocator, &dst.k_scales, &dst.k_biases, @ptrCast(v.k_scales.constPtr().?), @ptrCast(v.k_biases.constPtr().?), sb_head_used, sb_head_cap);
+                        try captureStrided8Pair(self.allocator, &dst.v_scales, &dst.v_biases, @ptrCast(v.v_scales.constPtr().?), @ptrCast(v.v_biases.constPtr().?), sb_head_used, sb_head_cap);
                     }
                 }
             }
@@ -1280,15 +1274,12 @@ pub const Inkling2NativeRunner = struct {
                 if (len_u > 0) {
                     const head_used = len_u * row_bytes;
                     const head_cap = cap_u * row_bytes;
-                    copyStrided8Heads(@ptrCast(v.k_cache.ptr().?), head_cap, src.k_cache.ptr, head_used, 0, head_used);
-                    copyStrided8Heads(@ptrCast(v.v_cache.ptr().?), head_cap, src.v_cache.ptr, head_used, 0, head_used);
+                    copyStrided8Pair(@ptrCast(v.k_cache.ptr().?), @ptrCast(v.v_cache.ptr().?), head_cap, src.k_cache.ptr, src.v_cache.ptr, head_used, head_used);
                     if (v.is_affine8) {
                         const sb_head_used = len_u * 4;
                         const sb_head_cap = cap_u * 4;
-                        copyStrided8Heads(@ptrCast(v.k_scales.ptr().?), sb_head_cap, src.k_scales.ptr, sb_head_used, 0, sb_head_used);
-                        copyStrided8Heads(@ptrCast(v.k_biases.ptr().?), sb_head_cap, src.k_biases.ptr, sb_head_used, 0, sb_head_used);
-                        copyStrided8Heads(@ptrCast(v.v_scales.ptr().?), sb_head_cap, src.v_scales.ptr, sb_head_used, 0, sb_head_used);
-                        copyStrided8Heads(@ptrCast(v.v_biases.ptr().?), sb_head_cap, src.v_biases.ptr, sb_head_used, 0, sb_head_used);
+                        copyStrided8Pair(@ptrCast(v.k_scales.ptr().?), @ptrCast(v.k_biases.ptr().?), sb_head_cap, src.k_scales.ptr, src.k_biases.ptr, sb_head_used, sb_head_used);
+                        copyStrided8Pair(@ptrCast(v.v_scales.ptr().?), @ptrCast(v.v_biases.ptr().?), sb_head_cap, src.v_scales.ptr, src.v_biases.ptr, sb_head_used, sb_head_used);
                     }
                 }
                 v.cache_start = src.cache_start;
@@ -1427,7 +1418,7 @@ pub const Inkling2NativeRunner = struct {
         });
         if (reused == tokens.len) {
             if (out_logits_f32) |dst| {
-                for (0..vocab) |vi| dst[vi] = @bitCast(@as(u32, snap.last_logits_bf16[vi]) << 16);
+                st_mod.bf16SliceToF32(snap.last_logits_bf16[0..vocab], dst[0..vocab]);
             }
             exact_first_tok.* = snap.first_token_id;
         }

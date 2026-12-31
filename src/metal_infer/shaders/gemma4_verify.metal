@@ -132,8 +132,7 @@ kernel void g4_rmsnorm_f32_to_16(
         ss += v * v;
     }
     threadgroup float red[33];
-    const float total_ss = dmlx_tg_sum(ss, red, tid & 31u, tid >> 5u, tgs >> 5u);
-    const float inv = rsqrt(total_ss / float(H) + eps);
+    const float inv = dmlx_tg_rmsnorm_inv(ss, uint(H), eps, red, tid, tgs);
     if (out_is_f16 != 0) {
         device half *yr = (device half *)out_raw + (size_t)row * (size_t)H;
         for (int i = int(tid); i < H; i += int(tgs)) yr[i] = half(xr[i] * inv * w_in[i]);
@@ -177,7 +176,7 @@ static inline void g4_post_norm_next_impl(
             : ((branch_is_f32 != 0) ? bf[i] : float(bb[i]));
         ss += v * v;
     }
-    const float inv_post = rsqrt(dmlx_tg_sum(ss, red, tid & 31u, tid >> 5u, tgs >> 5u) / float(H) + eps);
+    const float inv_post = dmlx_tg_rmsnorm_inv(ss, uint(H), eps, red, tid, tgs);
 
     const size_t tap_base = ((size_t)(int(row) + tap_row_off) * (size_t)max(tap_count, 1) + (size_t)max(tap_slot, 0)) * (size_t)H;
     float ss_next = 0.0f;
@@ -192,7 +191,7 @@ static inline void g4_post_norm_next_impl(
         ss_next += nv * nv;
     }
     if (write_next != 0) {
-        const float inv_next = rsqrt(dmlx_tg_sum(ss_next, red, tid & 31u, tid >> 5u, tgs >> 5u) / float(H) + eps);
+        const float inv_next = dmlx_tg_rmsnorm_inv(ss_next, uint(H), eps, red, tid, tgs);
         if (next_is_f16 != 0) {
             device half *nr = (device half *)next_out_raw + (size_t)row * (size_t)H;
             for (int i = int(tid); i < H; i += int(tgs)) nr[i] = half(hr[i] * inv_next * next_w[i]);
