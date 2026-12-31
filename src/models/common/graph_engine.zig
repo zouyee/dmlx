@@ -404,7 +404,6 @@ pub const DmlxGraphEngine = struct {
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
     paged_kv_engaged_mask: u8 = 0,
-    multi_slot_enabled: bool = false,
     paged_threshold: u32 = 4096,
     num_global: u16 = 0,
     num_sliding: u16 = 0,
@@ -428,7 +427,7 @@ pub const DmlxGraphEngine = struct {
     }
 
     pub inline fn useMultiSlotPaged(self: *const DmlxGraphEngine) bool {
-        return self.paged_kv_enabled and self.multi_slot_enabled;
+        return self.paged_kv_enabled;
     }
 
     pub fn hasSlidingLayers(self: *const DmlxGraphEngine) bool {
@@ -671,7 +670,6 @@ pub const DmlxGraphEngine = struct {
             @memset(self.moe_dummy_f32.asSlice(f32), 0.0);
         }
         self.kv_bits = runtime_config.defaultKvQuantBits();
-        self.multi_slot_enabled = runtime_config.pagedMultiSlotEnabled();
         self.paged_threshold = paged_kv_mod.pagedThresholdTokens();
         self.updatePagedPolicy();
         try self.initKvLayers();
@@ -780,17 +778,13 @@ pub const DmlxGraphEngine = struct {
     }
 
     fn maybeEngagePagedKvSlot(self: *DmlxGraphEngine, slot: usize, add_tokens: usize) !bool {
+        _ = add_tokens;
         if (slot >= GRAPH_MAX_SLOTS or !self.paged_kv_enabled) return false;
         if (self.isSlotPaged(slot)) return true;
-        if (self.multi_slot_enabled) {
-            if (self.slot_kv_lens[slot] == 0) {
-                return self.engagePagedKvSlot(slot);
-            }
-            if (slot != 0) return error.PagedKvPromoteFailed;
-        } else {
-            if (slot != 0) return false;
-            if (self.kv_len + add_tokens <= self.paged_threshold) return false;
+        if (self.slot_kv_lens[slot] == 0) {
+            return self.engagePagedKvSlot(slot);
         }
+        if (slot != 0) return error.PagedKvPromoteFailed;
         const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
         if (self.paged_kv == null) {
             if (!paged_kv_mod.ensurePagedKvStore(&self.paged_kv, &self.paged_psos, dev, .{
@@ -2914,14 +2908,13 @@ test "DmlxGraphEngine KvLayer sliding-window ring wraparound and Q8/Q4 quantizat
     try std.testing.expect(cos8 > 0.999);
     try std.testing.expect(cos4 > 0.99);
 
-    // PagedKvStore promotion on global layer 1 (hd=128) past threshold + rollback + reset parity.
-    eng.multi_slot_enabled = false;
+    // Shared PagedKvStore on global layer 1 (hd=128): parity vs BF16 + rollback + reset.
     eng.paged_threshold = 16;
     try eng.configureKvQuant(16);
     try eng.configureKvQuant(8);
     try std.testing.expect(eng.paged_kv_enabled);
     _ = try eng.forwardStep(seq[0..12], null, null);
-    try std.testing.expect(!eng.pagedKvActive());
+    try std.testing.expect(eng.pagedKvActive());
     _ = try eng.forwardStep(seq[12..39], null, null);
     try std.testing.expect(eng.pagedKvActive());
     var l_paged: [V]f32 = undefined;

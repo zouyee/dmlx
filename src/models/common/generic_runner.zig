@@ -119,7 +119,7 @@ pub const GenericNativeRunner = struct {
     }
 
     inline fn useMultiSlotPaged(self: *const GenericNativeRunner) bool {
-        return self.ms_prefix.multi_slot_enabled and self.engine.useMultiSlotPaged();
+        return self.engine.useMultiSlotPaged();
     }
 
     pub fn deinit(self: *GenericNativeRunner) void {
@@ -618,7 +618,7 @@ test "GenericNativeRunner executes Dual-SAM speculative step with exact greedy p
 }
 
 test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallback, and BlockL2Store cold restart parity" {
-    if (!runtime_config.pagedMultiSlotEnabled()) return;
+    if (!runtime_config.pagedKvEnabled()) return;
     const alloc = std.testing.allocator;
     const tmp_path = "/tmp/dmlx_test_generic_runner_ms_paged.safetensors";
     const l2_dir = "/tmp/dmlx_test_generic_runner_ms_l2";

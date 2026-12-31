@@ -35,9 +35,6 @@ const MAX_SLOTS: usize = 8;
 const MAX_SNAP_TOKENS: usize = 1_048_576;
 const QSA_COMPRESS: usize = 4;
 const QSA_DIM: usize = 128;
-const L2_EXTRA_MAGIC: u32 = 0x5134_4C32; // "Q4L2"
-const L2_EXTRA_VERSION: u32 = 3; // v3: RoPE-rotated QSA block_k (pos = blk * 4)
-const L2_MAX_ENTRIES: usize = 16;
 const STATE_BLOB_MAGIC: u32 = 0x5134_5331; // "Q4S1"
 const STATE_BLOB_VERSION: u32 = 1;
 const FLAG_HAS_DS2: u32 = 1 << 8;
@@ -114,8 +111,8 @@ pub const RestoredPrefixHit = struct {
 pub const NativePrefixStore = struct {
     allocator: std.mem.Allocator,
     cache: prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS),
-    l2: l2_codec.L2PrefixHandle = .{},
-    multi_slot_enabled: bool = false,
+    model_hash: u64 = 0,
+    l2_enabled: bool = false,
     block_tree: ?pbt_mod.PrefixBlockTree = null,
     block_l2: ?bl2_mod.BlockL2Store = null,
     state_cache: ?state_cache_mod.StateCache = null,
@@ -138,11 +135,12 @@ pub const NativePrefixStore = struct {
     pub fn initWithModel(allocator: std.mem.Allocator, model_path: []const u8) NativePrefixStore {
         const cache = prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS).initDefault();
         const split = splitRamBudget(runtime_config.prefixCacheByteBudget());
+        const tag = if (model_path.len > 0) model_path else "qwen4";
         return .{
             .allocator = allocator,
             .cache = cache,
-            .l2 = l2_codec.L2PrefixHandle.init(allocator, model_path, "qwen4", 8),
-            .multi_slot_enabled = runtime_config.pagedMultiSlotEnabled(),
+            .model_hash = nvme_mod.hashTokensAndModel(tag, 8, &.{}),
+            .l2_enabled = nvme_mod.L2PrefixStore.enabledByEnv(),
             .state_ram_budget_bytes = split.state_bytes,
             .state_max_entries = if (cache.max_entries == 0) 0 else @max(cache.max_entries, 16),
             .prefix_kv_max_bytes = split.kv_bytes,
@@ -163,7 +161,6 @@ pub const NativePrefixStore = struct {
             self.state_cache = null;
         }
         self.cache.deinit(self.allocator);
-        self.l2.deinit(self.allocator);
     }
 
     pub fn deinit(self: *NativePrefixStore) void {
@@ -193,7 +190,7 @@ pub const NativePrefixStore = struct {
     }
 
     pub fn isDisabled(self: *const NativePrefixStore) bool {
-        return self.cache.isDisabled() and !self.l2.isEnabled();
+        return self.cache.isDisabled() and !self.l2_enabled;
     }
 
     pub fn configure(self: *NativePrefixStore, max_mb: ?usize, max_entries: ?usize) void {
@@ -209,7 +206,7 @@ pub const NativePrefixStore = struct {
             if (self.state_cache) |*sc| sc.setMaxRamEntries(me);
         }
         if (self.cache.isDisabled()) {
-            self.l2.disable();
+            self.l2_enabled = false;
             if (self.block_l2) |*bl2| {
                 bl2.deinit();
                 self.block_l2 = null;
@@ -227,22 +224,22 @@ pub const NativePrefixStore = struct {
 
     fn ensureMultiSlotStores(self: *NativePrefixStore, pkv: *paged_kv_mod.PagedKvStore) !void {
         if (self.block_tree == null) {
-            self.block_tree = pbt_mod.PrefixBlockTree.init(self.allocator, self.l2.model_hash);
+            self.block_tree = pbt_mod.PrefixBlockTree.init(self.allocator, self.model_hash);
         }
-        if (self.block_l2 == null and self.l2.isEnabled()) {
-            self.block_l2 = bl2_mod.BlockL2Store.init(self.allocator, null, self.l2.model_hash, pkv.geom, null) catch |err| blk_err: {
+        if (self.block_l2 == null and self.l2_enabled) {
+            self.block_l2 = bl2_mod.BlockL2Store.init(self.allocator, null, self.model_hash, pkv.geom, null) catch |err| blk_err: {
                 std.log.warn("[qwen4_native] BlockL2Store init failed (continuing RAM-only): {}", .{err});
                 break :blk_err null;
             };
         }
         if (self.state_cache == null) {
-            const l2_cfg: ?state_cache_mod.L2Config = if (self.l2.isEnabled())
+            const l2_cfg: ?state_cache_mod.L2Config = if (self.l2_enabled)
                 .{ .dir_opt = null, .max_entries = STATE_MAX_DISK_ENTRIES, .max_bytes = 0 }
             else
                 null;
             self.state_cache = try state_cache_mod.StateCache.init(
                 self.allocator,
-                self.l2.model_hash,
+                self.model_hash,
                 self.state_ram_budget_bytes,
                 self.state_max_entries,
                 l2_cfg,
@@ -675,274 +672,6 @@ pub const NativePrefixStore = struct {
         return null;
     }
 
-    fn savePagedToL2(
-        self: *NativePrefixStore,
-        tokens: []const u32,
-        states: *const Qwen4NativeStates,
-        eng: *qwen4_nv.Qwen4NativeEngine,
-        qsa_pending: *const [16][QSA_COMPRESS][QSA_DIM]f32,
-        qsa_pending_len: *const [16]usize,
-        qsa_n_complete: *const [16]i32,
-        df2: ?*Qwen4NativeDFlash2,
-        ds2: ?*Qwen4NativeDSpine2,
-        first_token_id: ?u32,
-        last_hidden_bf16: ?[*]const u16,
-    ) !void {
-        const want_ft = (first_token_id != null);
-        const want_lh = (last_hidden_bf16 != null);
-        const key_hash = self.l2.shouldSave(tokens, want_ft, want_lh) orelse return;
-        const l2 = &(self.l2.store orelse return);
-        const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return;
-        qwen4_nv.qwen4_native_sync(eng);
-
-        var w = l2_codec.BlobWriter{ .allocator = self.allocator };
-        defer w.deinit();
-
-        try w.writePod(u32, L2_EXTRA_MAGIC);
-        try w.writePod(u32, L2_EXTRA_VERSION);
-        try w.writePod(u8, if (want_ft) 1 else 0);
-        try w.writePod(u8, if (want_lh) 1 else 0);
-        try w.writePod(u8, if (df2 != null) 1 else 0);
-        try w.writePod(u8, if (ds2 != null) 1 else 0);
-        try w.writePod(u32, first_token_id orelse 0);
-        if (last_hidden_bf16) |lh| {
-            try w.writeBytes(std.mem.sliceAsBytes(lh[0..2048]));
-        }
-
-        try w.writePod(ple_mod.PleHistory, states.ple.history);
-        const ple_bytes = states.ple.conv_state.nbytes();
-        try w.writeLenSlice(if (states.ple.conv_state.constPtr()) |p| @as([*]const u8, @ptrCast(p))[0..ple_bytes] else &.{});
-
-        try w.writePod(u32, @intCast(states.gdn.len));
-        for (states.gdn) |*g| {
-            const cb = g.conv_state.nbytes();
-            try w.writeLenSlice(if (g.conv_state.constPtr()) |p| @as([*]const u8, @ptrCast(p))[0..cb] else &.{});
-            const sb = g.ssm_state.nbytes();
-            if (g.ssm_state.constPtr()) |p| {
-                const sq8 = try state_slab.quantizeBf16RowsToInt8(self.allocator, @as([*]const u8, @ptrCast(p))[0..sb], 128);
-                defer self.allocator.free(sq8);
-                try w.writeLenSlice(sq8);
-            } else {
-                try w.writeLenSlice(&.{});
-            }
-        }
-
-        const n_full = states.full.len;
-        try w.writePod(u32, @intCast(n_full));
-        for (0..n_full) |fi| {
-            try w.writeBytes(std.mem.asBytes(&qsa_pending[fi]));
-            try w.writePod(u32, @intCast(qsa_pending_len[fi]));
-            try w.writePod(i32, qsa_n_complete[fi]);
-            if (qsa_n_complete[fi] > 0) {
-                if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {
-                    const nb: usize = @as(usize, @intCast(qsa_n_complete[fi])) * QSA_DIM * 2;
-                    try w.writeLenSlice(@as([*]const u8, @ptrCast(blk_raw))[0..nb]);
-                } else {
-                    try w.writeLenSlice(&.{});
-                }
-            } else {
-                try w.writeLenSlice(&.{});
-            }
-        }
-        const tail_bytes = try pkv.packTailBytes(self.allocator);
-        defer if (tail_bytes.len > 0) self.allocator.free(tail_bytes);
-        try w.writeLenSlice(tail_bytes);
-
-        if (df2) |d| {
-            var ring = try d.captureRing(self.allocator, 0);
-            defer ring.deinit(self.allocator);
-            try w.writeRingSnapshot(&ring);
-        }
-        if (ds2) |d| {
-            try w.writeBytes(std.mem.asBytes(&d.slot0));
-        }
-
-        try pkv.saveToL2Prefix(l2, key_hash, self.l2.model_hash, tokens, first_token_id, w.buf.items);
-        self.l2.recordSaved(key_hash, tokens.len, want_ft, want_lh, L2_MAX_ENTRIES);
-        std.log.info("[qwen4_native] saved L2 NVMe prefix snapshot ({d} tokens, key={x:0>16}, extra={d} MiB)", .{
-            tokens.len,
-            key_hash,
-            w.buf.items.len / (1024 * 1024),
-        });
-    }
-
-    pub fn tryRestoreFromL2(
-        self: *NativePrefixStore,
-        prompt: []const u32,
-        states: *Qwen4NativeStates,
-        eng: *qwen4_nv.Qwen4NativeEngine,
-        qsa_pending: *[16][QSA_COMPRESS][QSA_DIM]f32,
-        qsa_pending_len: *[16]usize,
-        qsa_n_complete: *[16]i32,
-        df2: ?*Qwen4NativeDFlash2,
-        ds2: ?*Qwen4NativeDSpine2,
-        allow_exact: bool,
-        need_logits: bool,
-        min_tokens: usize,
-    ) !?RestoredPrefixHit {
-        if (!qwen4_nv.qwen4_native_paged_kv_enabled(eng)) return null;
-        var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, !need_logits, true, min_tokens)) orelse return null;
-        defer found.deinit(self.allocator);
-        const l2 = &(self.l2.store orelse return null);
-        const loaded = &found.meta;
-
-        // Pre-validate compatibility flags in extra_blob before mutating live engine state.
-        if (loaded.extra_blob.len < 16) return null;
-        var pr = l2_codec.BlobReader{ .data = loaded.extra_blob };
-        const magic = pr.readPod(u32) catch return null;
-        const ver = pr.readPod(u32) catch return null;
-        if (magic != L2_EXTRA_MAGIC or ver != L2_EXTRA_VERSION) return null;
-        const has_ft = (pr.readPod(u8) catch return null) != 0;
-        const has_lh = (pr.readPod(u8) catch return null) != 0;
-        const has_df2 = (pr.readPod(u8) catch return null) != 0;
-        const has_ds2 = (pr.readPod(u8) catch return null) != 0;
-        if (df2 != null and !has_df2) return null;
-        if (ds2 != null and !has_ds2) return null;
-        if (loaded.tokens.len == prompt.len) {
-            if (need_logits and !has_lh) return null;
-            if (!need_logits and !has_ft) return null;
-        }
-
-        qwen4_nv.qwen4_native_sync(eng);
-        if (!qwen4_nv.qwen4_native_engage_paged_kv(eng, 0, null)) return null;
-        const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(eng) orelse return null;
-        if (!try pkv.restoreFromLoadedMeta(l2, found.key_hash, loaded, true)) {
-            qwen4_nv.qwen4_native_paged_kv_reset(eng);
-            return null;
-        }
-        errdefer {
-            qwen4_nv.qwen4_native_paged_kv_reset(eng);
-            states.resetAsync() catch |err| {
-                std.log.warn("[qwen4_native] L2 rollback state reset failed: {}", .{err});
-            };
-            states.rt.waitPendingClears();
-            for (0..states.full.len) |fi| {
-                qsa_pending_len[fi] = 0;
-                qsa_n_complete[fi] = 0;
-                @memset(std.mem.asBytes(&qsa_pending[fi]), 0);
-                qwen4_nv.qwen4_native_qsa_restore_state(eng, fi, &qsa_pending[fi], 0);
-            }
-        }
-        states.freeFullSlabs();
-
-        var r = l2_codec.BlobReader{ .data = loaded.extra_blob };
-        _ = try r.readPod(u32); // magic
-        _ = try r.readPod(u32); // ver
-        const r_has_ft = (try r.readPod(u8)) != 0;
-        const r_has_lh = (try r.readPod(u8)) != 0;
-        const r_has_df2 = (try r.readPod(u8)) != 0;
-        const r_has_ds2 = (try r.readPod(u8)) != 0;
-        const ft_id = try r.readPod(u32);
-        var hit = RestoredPrefixHit{
-            .matched_tokens = loaded.tokens.len,
-            .first_token_id = ft_id,
-            .has_first_token = r_has_ft,
-            .has_last_hidden = r_has_lh,
-            .from_l2 = true,
-        };
-        if (r_has_lh) {
-            const lh_bytes = try r.readBytes(2048 * @sizeOf(u16));
-            @memcpy(std.mem.sliceAsBytes(&hit.last_hidden_bf16), lh_bytes);
-        }
-
-        states.ple.history = try r.readPod(ple_mod.PleHistory);
-        const ple_conv = try r.readLenSlice();
-        if (states.ple.conv_state.ptr()) |p| {
-            if (ple_conv.len != states.ple.conv_state.nbytes()) return error.CorruptL2Prefix;
-            @memcpy(@as([*]u8, @ptrCast(p))[0..ple_conv.len], ple_conv);
-        } else if (ple_conv.len != 0) return error.CorruptL2Prefix;
-
-        const n_gdn = try r.readPod(u32);
-        if (n_gdn != states.gdn.len) return error.CorruptL2Prefix;
-        for (0..states.gdn.len) |gi| {
-            const gc = try r.readLenSlice();
-            if (states.gdn[gi].conv_state.ptr()) |p| {
-                if (gc.len != states.gdn[gi].conv_state.nbytes()) return error.CorruptL2Prefix;
-                @memcpy(@as([*]u8, @ptrCast(p))[0..gc.len], gc);
-            } else if (gc.len != 0) return error.CorruptL2Prefix;
-            const gs = try r.readLenSlice();
-            if (states.gdn[gi].ssm_state.ptr()) |p| {
-                const dst = @as([*]u8, @ptrCast(p))[0..states.gdn[gi].ssm_state.nbytes()];
-                if (state_slab.isSq8Encoded(gs)) {
-                    state_slab.dequantizeInt8ToBf16(gs, dst) catch return error.CorruptL2Prefix;
-                } else {
-                    if (gs.len != dst.len) return error.CorruptL2Prefix;
-                    @memcpy(dst, gs);
-                }
-            } else if (gs.len != 0) return error.CorruptL2Prefix;
-        }
-
-        const n_full = try r.readPod(u32);
-        if (n_full != states.full.len) return error.CorruptL2Prefix;
-        for (0..states.full.len) |fi| {
-            const pend_bytes = try r.readBytes(@sizeOf([QSA_COMPRESS][QSA_DIM]f32));
-            @memcpy(std.mem.asBytes(&qsa_pending[fi]), pend_bytes);
-            const plen = try r.readPod(u32);
-            const ncomp = try r.readPod(i32);
-            if (plen >= QSA_COMPRESS or ncomp < 0) return error.CorruptL2Prefix;
-            qsa_pending_len[fi] = plen;
-            qsa_n_complete[fi] = ncomp;
-            const blk_bytes = try r.readLenSlice();
-            const expected_blk_bytes = std.math.mul(usize, @intCast(ncomp), QSA_DIM * @sizeOf(u16)) catch return error.CorruptL2Prefix;
-            if (blk_bytes.len != expected_blk_bytes) return error.CorruptL2Prefix;
-            if (ncomp > 0) {
-                if (qwen4_nv.qwen4_native_qsa_ensure_cap(eng, ncomp) != 0) return error.OutOfMemory;
-                if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {
-                    @memcpy(@as([*]u8, @ptrCast(blk_raw))[0..blk_bytes.len], blk_bytes);
-                }
-            }
-            qwen4_nv.qwen4_native_qsa_restore_state(eng, fi, &qsa_pending[fi], ncomp);
-            states.full[fi].offset = @intCast(loaded.tokens.len);
-            states.full[fi].state_epoch +%= 1;
-        }
-        try pkv.unpackTailBytes(try r.readLenSlice());
-
-        var df2_ring_opt: ?Qwen4NativeDFlash2.RingSnapshot = null;
-        defer if (df2_ring_opt) |*ring| ring.deinit(self.allocator);
-        if (r_has_df2) {
-            df2_ring_opt = try r.readRingSnapshot(self.allocator);
-        }
-
-        var ds2_tmp_opt: ?ds2_mod.DSpine2SlotState = null;
-        if (r_has_ds2) {
-            const ds_bytes = try r.readBytes(@sizeOf(ds2_mod.DSpine2SlotState));
-            const vp_off = @offsetOf(ds2_mod.DSpine2SlotState, "valid_prev");
-            if (ds_bytes[vp_off] > 1) return error.CorruptL2Prefix;
-            var tmp: ds2_mod.DSpine2SlotState = undefined;
-            @memcpy(std.mem.asBytes(&tmp), ds_bytes);
-            const kv_lim: i32 = @intCast(loaded.tokens.len);
-            for (0..5) |si| {
-                const cnt = tmp.qsa_sel_cnt[si];
-                if (cnt < 0 or cnt > 2048) return error.CorruptL2Prefix;
-                for (0..@intCast(cnt)) |k| {
-                    const sl = tmp.qsa_sel_slots[si][k];
-                    if (sl < 0 or sl >= kv_lim) return error.CorruptL2Prefix;
-                }
-            }
-            ds2_tmp_opt = tmp;
-        }
-
-        if (r.pos != r.data.len) return error.CorruptL2Prefix;
-
-        if (df2) |d| {
-            if (df2_ring_opt) |*ring| {
-                try d.restoreRing(0, ring);
-            } else {
-                try d.resetSlot(0);
-            }
-        }
-        if (ds2) |d| {
-            if (ds2_tmp_opt) |tmp| {
-                const dst = try d.slotState(0);
-                dst.* = tmp;
-            } else {
-                d.resetSlot(0);
-            }
-        }
-
-        return hit;
-    }
-
     /// Finds the longest cached snapshot matching `prompt`.
     /// Supports exact-match reuse for both greedy (`!need_logits`, returning cached
     /// `first_token_id`) and sampled (`need_logits`, recomputing only `lm_head` from
@@ -1034,21 +763,7 @@ pub const NativePrefixStore = struct {
             for (0..states.full.len) |fi| {
                 qwen4_nv.qwen4_native_qsa_save_pending_host(eng, fi, &qsa_pend_sync[fi]);
             }
-            if (qwen4_nv.qwen4_native_paged_kv_active(eng)) {
-                try self.savePagedToL2(
-                    tokens,
-                    states,
-                    eng,
-                    &qsa_pend_sync,
-                    qsa_pending_len.?,
-                    qsa_n_complete.?,
-                    df2,
-                    ds2,
-                    first_token_id,
-                    last_hidden_bf16,
-                );
-                return;
-            }
+            if (qwen4_nv.qwen4_native_paged_kv_active(eng)) return;
         }
         if (self.cache.isDisabled()) return;
 
@@ -1275,7 +990,6 @@ test "NativePrefixStore findBestMatch filters non-QSA snapshots for slot 0" {
     var store = NativePrefixStore{
         .allocator = allocator,
         .cache = prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS).initWithBudget(64 * 1024 * 1024),
-        .l2 = .{},
     };
     defer store.deinit();
 

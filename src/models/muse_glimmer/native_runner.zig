@@ -677,10 +677,9 @@ test "MuseGlimmerNativeRunner mixed 3-bit MLP parity (T=1 GEMV and T=4 MMA)" {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, decode seal, and L2 round-trip" {
+test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, decode seal, and batch verify" {
     const alloc = std.testing.allocator;
     const tf = @import("../common/toy_model_fixture.zig");
-    const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 
     const dir_m = "/tmp/dmlx_test_muse_paged_kv";
     const st_m = "/tmp/dmlx_test_muse_paged_kv/model.safetensors";
@@ -954,37 +953,6 @@ test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, deco
     try std.testing.expect(b3_cnt[0] >= 1 and b3_cnt[1] >= 1 and b3_cnt[2] >= 1);
     try std.testing.expectEqual(ref_s3_toks[0][0], b3_out[0][0]);
     try std.testing.expect(muse_nv.muse_glimmer_native_reclaim_idle(r_paged.eng) > 0);
-
-    // Verify L2 APFS/F_NOCACHE paged prefix save + restore round-trip matches live state.
-    const dir_l2 = "/tmp/dmlx_test_muse_paged_l2";
-    var l2 = try nvme_mod.L2PrefixStore.init(alloc, dir_l2);
-    defer {
-        l2.deinit();
-        _ = std.c.rmdir(dir_l2);
-    }
-    var full_toks: [50]u32 = undefined;
-    @memcpy(full_toks[0..40], &prompt);
-    for (40..50) |i| full_toks[i] = @intCast(i % V);
-    try r_paged.reset();
-    _ = try r_paged.forwardTokens(full_toks[0..44], &l_pg);
-    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
-    const kh = nvme_mod.hashTokensAndModel("muse_paged_test", 8, full_toks[0..44]);
-    defer l2.removeEntry(kh);
-    try std.testing.expect(muse_nv.muse_glimmer_native_save_paged_l2(r_paged.eng, alloc, &l2, kh, 0x55AA, full_toks[0..44], 7, "extra"));
-    const live_next = try r_paged.forwardTokens(full_toks[44..45], &l_ref);
-
-    try r_paged.reset();
-    try std.testing.expect(!muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
-    var loaded = (try l2.loadMeta(kh)) orelse return error.MissingL2Meta;
-    defer loaded.deinit(alloc);
-    var extra_out: []const u8 = &.{};
-    try std.testing.expect(muse_nv.muse_glimmer_native_restore_paged_l2(r_paged.eng, alloc, &l2, kh, &loaded, &extra_out));
-    try std.testing.expectEqualStrings("extra", extra_out);
-    try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
-    r_paged.pos = 44;
-    const restored_next = try r_paged.forwardTokens(full_toks[44..45], &l_pg);
-    try std.testing.expectEqual(live_next, restored_next);
-    for (l_ref, l_pg) |a, b| try std.testing.expect(@abs(a - b) < 1e-3);
 }
 
 test "MuseGlimmer PagedKvStore Mode B verify_tree matches single-token decode" {
@@ -1244,7 +1212,7 @@ test "MuseGlimmer slot 1 saves and restores Q8 L1 prefix snapshots without colli
 
 test "MuseGlimmer multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incremental L2 restart" {
     const runtime_config = @import("../../runtime_config.zig");
-    if (!runtime_config.pagedMultiSlotEnabled()) return error.SkipZigTest;
+    if (!runtime_config.pagedKvEnabled()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const tf = @import("../common/toy_model_fixture.zig");
     const generation = @import("../../generation.zig");

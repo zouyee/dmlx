@@ -591,16 +591,9 @@ pub fn prefixL2Dir() ?[]const u8 {
     return envStr("DMLX_PREFIX_L2_DIR");
 }
 
-/// Whether single-copy `PagedKvStore` offload is enabled (`DMLX_KV_PAGED=0|false` disables).
+/// Whether `PagedKvStore` shared multi-slot paged KV is enabled (`DMLX_KV_PAGED=0|false` disables).
 pub fn pagedKvEnabled() bool {
     return envBoolDefaultTrue("DMLX_KV_PAGED");
-}
-
-/// Whether multi-slot shared `PagedKvStore` + `PrefixBlockTree` + incremental
-/// `BlockL2Store` + decoupled `StateCache` is enabled (`DMLX_PAGED_MULTI_SLOT=0|false`
-/// forces the legacy single-slot paged + dense non-0 slab path for A/B comparison).
-pub fn pagedMultiSlotEnabled() bool {
-    return pagedKvEnabled() and envBoolDefaultTrue("DMLX_PAGED_MULTI_SLOT");
 }
 
 /// Token threshold at which single-slot sessions promote from compact BF16 slab

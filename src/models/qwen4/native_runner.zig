@@ -262,8 +262,7 @@ pub const Qwen4NativeRunner = struct {
     };
 
     fn useMultiSlotPagedForSlot(self: *const Qwen4NativeRunner, slot: usize) bool {
-        return self.prefix_store.multi_slot_enabled and
-            slot < qwen4_nv.Q4_MAX_PAGED_SLOTS and
+        return slot < qwen4_nv.Q4_MAX_PAGED_SLOTS and
             qwen4_nv.qwen4_native_paged_kv_enabled(self.eng);
     }
 
@@ -643,7 +642,7 @@ pub const Qwen4NativeRunner = struct {
     }
 
     pub fn estimateConcurrentSlotBytes(self: *const Qwen4NativeRunner, prompt: []const u32) usize {
-        if (!self.prefix_store.multi_slot_enabled or !qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) {
+        if (!qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) {
             return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, self.kv_quant_bits);
         }
         const need_extra_state: usize = if (self.extra_slots[0] == null) 48 * 1024 * 1024 else 0;
@@ -688,43 +687,25 @@ pub const Qwen4NativeRunner = struct {
     }
 
     fn maybeEngagePagedKvSlot(self: *Qwen4NativeRunner, slot: usize, states: *state_mod.Qwen4NativeStates, extra_rows: i32) bool {
-        if (!qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) return false;
-        if (self.useMultiSlotPagedForSlot(slot)) {
-            if (qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) return true;
-            const n_full = states.full.len;
-            if (n_full == 0) return false;
-            const old_kv: u32 = @intCast(@max(states.full[0].offset, 0));
-            if (old_kv == 0) {
-                if (!qwen4_nv.qwen4_native_engage_paged_kv_slot(self.eng, slot, 0, null)) return false;
-                states.freeFullSlabs();
-                return true;
-            }
-            if (slot == 0) {
-                var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
-                for (0..n_full) |fi| full_views[fi] = states.full[fi].toViewSlot(0, self.qsa_n_complete[fi], 64);
-                if (!qwen4_nv.qwen4_native_engage_paged_kv_slot(self.eng, 0, old_kv, &full_views)) return false;
-                states.freeFullSlabs();
-                return true;
-            }
-            return false;
-        }
-        if (slot != 0 or states != &self.states) return false;
-        if (qwen4_nv.qwen4_native_paged_kv_active(self.eng)) return true;
+        _ = extra_rows;
+        if (!self.useMultiSlotPagedForSlot(slot)) return false;
+        if (qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) return true;
         const n_full = states.full.len;
         if (n_full == 0) return false;
         const old_kv: u32 = @intCast(@max(states.full[0].offset, 0));
-        const projected: u32 = old_kv + @as(u32, @intCast(@max(extra_rows, 0)));
-        if (projected <= paged_kv_mod.pagedThresholdTokens()) return false;
-
-        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
-        if (old_kv > 0) {
-            for (0..n_full) |fi| full_views[fi] = states.full[fi].toView(self.qsa_n_complete[fi], 64);
+        if (old_kv == 0) {
+            if (!qwen4_nv.qwen4_native_engage_paged_kv_slot(self.eng, slot, 0, null)) return false;
+            states.freeFullSlabs();
+            return true;
         }
-        if (!qwen4_nv.qwen4_native_engage_paged_kv(self.eng, old_kv, if (old_kv > 0) &full_views else null)) {
-            return false;
+        if (slot == 0) {
+            var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+            for (0..n_full) |fi| full_views[fi] = states.full[fi].toViewSlot(0, self.qsa_n_complete[fi], 64);
+            if (!qwen4_nv.qwen4_native_engage_paged_kv_slot(self.eng, 0, old_kv, &full_views)) return false;
+            states.freeFullSlabs();
+            return true;
         }
-        states.freeFullSlabs();
-        return true;
+        return false;
     }
 
     fn ensureTailCapsSyncedSlot(self: *Qwen4NativeRunner, slot: usize, states: *state_mod.Qwen4NativeStates, extra_rows: i32) !void {
@@ -951,39 +932,7 @@ pub const Qwen4NativeRunner = struct {
             self.qsa_n_complete = .{0} ** 16;
         }
         const l1_snap = self.prefix_store.findBestMatch(tokens, self.df2 != null, self.ds2 != null, true, want_full_logits, is_s0);
-        const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
-        const l2_hit = if (is_s0)
-            self.prefix_store.tryRestoreFromL2(
-                tokens,
-                &self.states,
-                self.eng,
-                &self.qsa_pending,
-                &self.qsa_pending_len,
-                &self.qsa_n_complete,
-                self.df2,
-                self.ds2,
-                true,
-                want_full_logits,
-                l1_len,
-            ) catch |err| blk_l2e: {
-                std.log.warn("[qwen4_native] L2 prefix restore{s} failed: {}", .{ log_suffix, err });
-                break :blk_l2e null;
-            }
-        else
-            null;
-
-        const hit_meta: ?struct { reused: usize, first_tok: u32, hidden: *const [2048]u16 } = if (l2_hit) |*hit| blk_l2: {
-            self.last_cached_tokens[0] = hit.matched_tokens;
-            try self.active_tokens.appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
-            metrics_mod.global.recordPrefixL2Hit();
-            std.log.info("[qwen4_native] L2 NVMe prefix cache hit{s}: reused {d}/{d} tokens (delta={d})", .{
-                log_suffix,
-                hit.matched_tokens,
-                tokens.len,
-                tokens.len - hit.matched_tokens,
-            });
-            break :blk_l2 .{ .reused = hit.matched_tokens, .first_tok = hit.first_token_id, .hidden = &hit.last_hidden_bf16 };
-        } else if (l1_snap) |snap| blk_l1: {
+        const hit_meta: ?struct { reused: usize, first_tok: u32, hidden: *const [2048]u16 } = if (l1_snap) |snap| blk_l1: {
             try prefix_mod.NativePrefixStore.restore(
                 snap,
                 st,

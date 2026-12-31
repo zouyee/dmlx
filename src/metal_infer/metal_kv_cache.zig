@@ -919,25 +919,21 @@ pub const KvSnapshot = struct {
             const nh = if (per_layer_heads) |ph| ph[li] else fixed_heads;
             const hd = if (per_layer_hd) |pd| pd[li] else fixed_hd;
             if (kv.is_sliding != src.is_sliding) return false;
-            const cross_bf16_q8 = (kv.is_sliding == 0 and (hd & 31) == 0 and
-                ((src.format == .bf16 and kv.format == .q8_gs32) or
-                    (src.format == .q8_gs32 and kv.format == .bf16)));
-            if (kv.format != src.format and !cross_bf16_q8) return false;
+            if (kv.format != src.format) return false;
             if (src.n_kv_heads != nh or src.head_dim != hd) return false;
             if (src.rows == 0) continue;
             if (kv.k_data == null or kv.v_data == null or src.k_data.len == 0 or src.v_data.len == 0) return false;
             if (src.rows < 0 or src.rows > kv.kv_cap) return false;
             if (kv.is_sliding != 0 and self.valid_len < src.rows) return false;
-            const src_rb = rowBytes(src.format, hd);
-            const dst_rb = rowBytes(kv.format, hd);
+            const rb = rowBytes(kv.format, hd);
             const heads_u: usize = @intCast(nh);
             const sr_u: usize = @intCast(src.rows);
             const head_rows = std.math.mul(usize, heads_u, sr_u) catch return false;
-            const exp_src_data = std.math.mul(usize, head_rows, src_rb.data) catch return false;
-            const exp_src_meta = std.math.mul(usize, head_rows, src_rb.meta) catch return false;
+            const exp_src_data = std.math.mul(usize, head_rows, rb.data) catch return false;
+            const exp_src_meta = std.math.mul(usize, head_rows, rb.meta) catch return false;
             if (src.k_data.len != exp_src_data or src.v_data.len != exp_src_data) return false;
             if (src.k_meta.len != exp_src_meta or src.v_meta.len != exp_src_meta) return false;
-            if (dst_rb.meta > 0 and (kv.k_meta == null or kv.v_meta == null)) {
+            if (rb.meta > 0 and (kv.k_meta == null or kv.v_meta == null)) {
                 return false;
             }
         }
@@ -947,21 +943,12 @@ pub const KvSnapshot = struct {
             const heads: usize = @intCast(src.n_kv_heads);
             const sr: usize = @intCast(src.rows);
             const cap: usize = @intCast(kv.kv_cap);
-            const hd: usize = @intCast(src.head_dim);
-            if (src.format == kv.format) {
-                const rb = rowBytes(kv.format, src.head_dim);
-                const start_pos: i32 = if (kv.is_sliding != 0) self.valid_len - src.rows else 0;
-                const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
-                copyRingHeads(vc.bufBytes(kv.k_data.?), vc.bufBytes(kv.v_data.?), src.k_data.ptr, src.v_data.ptr, heads, sr, cap, r0, rb.data, true);
-                if (rb.meta > 0) {
-                    copyRingHeads(vc.bufBytes(kv.k_meta.?), vc.bufBytes(kv.v_meta.?), src.k_meta.ptr, src.v_meta.ptr, heads, sr, cap, r0, rb.meta, true);
-                }
-            } else if (src.format == .q8_gs32 and kv.format == .bf16) {
-                dequantizeQ8Gs32HeadsToBf16Bytes(vc.bufBytes(kv.k_data.?), cap * hd, src.k_data.ptr, src.k_meta.ptr, sr, heads, sr, hd);
-                dequantizeQ8Gs32HeadsToBf16Bytes(vc.bufBytes(kv.v_data.?), cap * hd, src.v_data.ptr, src.v_meta.ptr, sr, heads, sr, hd);
-            } else {
-                quantizeBf16HeadsToQ8Gs32Bytes(src.k_data.ptr, sr * hd, vc.bufBytes(kv.k_data.?), vc.bufBytes(kv.k_meta.?), cap, heads, sr, hd);
-                quantizeBf16HeadsToQ8Gs32Bytes(src.v_data.ptr, sr * hd, vc.bufBytes(kv.v_data.?), vc.bufBytes(kv.v_meta.?), cap, heads, sr, hd);
+            const rb = rowBytes(kv.format, src.head_dim);
+            const start_pos: i32 = if (kv.is_sliding != 0) self.valid_len - src.rows else 0;
+            const r0: usize = @intCast(@mod(start_pos, kv.kv_cap));
+            copyRingHeads(vc.bufBytes(kv.k_data.?), vc.bufBytes(kv.v_data.?), src.k_data.ptr, src.v_data.ptr, heads, sr, cap, r0, rb.data, true);
+            if (rb.meta > 0) {
+                copyRingHeads(vc.bufBytes(kv.k_meta.?), vc.bufBytes(kv.v_meta.?), src.k_meta.ptr, src.v_meta.ptr, heads, sr, cap, r0, rb.meta, true);
             }
         }
         return true;
@@ -1771,74 +1758,6 @@ test "KvSnapshot sliding-window ring wrap captures only active window and round-
             const exp_v: u8 = @intCast(0x80 + hk * 16 + @as(usize, @intCast(pos)));
             try std.testing.expectEqual(exp_k, k_ptr[off]);
             try std.testing.expectEqual(exp_v, v_ptr[off]);
-        }
-    }
-}
-
-test "KvSnapshot restores across BF16 and Q8_GS32 global layers and rejects Q4 mismatch" {
-    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
-    defer mtl.dmlx_mtl_release(dev);
-
-    const n_kv_heads: i32 = 2;
-    const head_dim: i32 = 64;
-    const kv_cap: i32 = 8;
-    const valid_len: i32 = 5;
-
-    var bf16_layer = try KvLayer.alloc(dev, .bf16, n_kv_heads, kv_cap, head_dim, 0, null, null);
-    defer bf16_layer.deinit();
-    var q8_layer = try KvLayer.alloc(dev, .q8_gs32, n_kv_heads, kv_cap, head_dim, 0, null, null);
-    defer q8_layer.deinit();
-    var q4_layer = try KvLayer.alloc(dev, .q4_gs32, n_kv_heads, kv_cap, head_dim, 0, null, null);
-    defer q4_layer.deinit();
-
-    const k_bf = vc.bufPtr(u16, bf16_layer.k_data.?);
-    const v_bf = vc.bufPtr(u16, bf16_layer.v_data.?);
-    const heads_u: usize = @intCast(n_kv_heads);
-    const cap_u: usize = @intCast(kv_cap);
-    const hd_u: usize = @intCast(head_dim);
-    const rows_u: usize = @intCast(valid_len);
-    for (0..heads_u) |h| {
-        for (0..rows_u) |r| {
-            for (0..hd_u) |d| {
-                const idx = (h * cap_u + r) * hd_u + d;
-                const val = (@as(f32, @floatFromInt((h * 19 + r * 11 + d) % 37)) - 18.0) * 0.125;
-                k_bf[idx] = vc.f32ToBf16(val);
-                v_bf[idx] = vc.f32ToBf16(-val * 0.5 + 0.25);
-            }
-        }
-    }
-
-    // BF16 -> serialize -> deserialize -> restore into Q8_GS32.
-    const snap_bf16 = KvSnapshot.capture(&.{&bf16_layer}, n_kv_heads, head_dim, valid_len) orelse return error.SnapFailed;
-    defer snap_bf16.deinit();
-    const wire_bf16 = try snap_bf16.serialize(std.testing.allocator);
-    defer std.testing.allocator.free(wire_bf16);
-    const dec_bf16 = KvSnapshot.deserialize(wire_bf16) orelse return error.DeserializeFailed;
-    defer dec_bf16.deinit();
-    try std.testing.expect(dec_bf16.restore(&.{&q8_layer}, n_kv_heads, head_dim));
-    try std.testing.expect(!dec_bf16.restore(&.{&q4_layer}, n_kv_heads, head_dim));
-
-    // Q8_GS32 -> serialize -> deserialize -> restore into BF16.
-    const snap_q8 = KvSnapshot.capture(&.{&q8_layer}, n_kv_heads, head_dim, valid_len) orelse return error.SnapFailed;
-    defer snap_q8.deinit();
-    const wire_q8 = try snap_q8.serialize(std.testing.allocator);
-    defer std.testing.allocator.free(wire_q8);
-    const dec_q8 = KvSnapshot.deserialize(wire_q8) orelse return error.DeserializeFailed;
-    defer dec_q8.deinit();
-    var bf16_out = try KvLayer.alloc(dev, .bf16, n_kv_heads, kv_cap, head_dim, 0, null, null);
-    defer bf16_out.deinit();
-    try std.testing.expect(dec_q8.restore(&.{&bf16_out}, n_kv_heads, head_dim));
-    try std.testing.expect(!dec_q8.restore(&.{&q4_layer}, n_kv_heads, head_dim));
-
-    const k_out = vc.bufConstPtr(u16, bf16_out.k_data.?);
-    const v_out = vc.bufConstPtr(u16, bf16_out.v_data.?);
-    for (0..heads_u) |h| {
-        for (0..rows_u) |r| {
-            for (0..hd_u) |d| {
-                const idx = (h * cap_u + r) * hd_u + d;
-                try std.testing.expectApproxEqAbs(vc.bf16ToF32(k_bf[idx]), vc.bf16ToF32(k_out[idx]), 0.05);
-                try std.testing.expectApproxEqAbs(vc.bf16ToF32(v_bf[idx]), vc.bf16ToF32(v_out[idx]), 0.05);
-            }
         }
     }
 }

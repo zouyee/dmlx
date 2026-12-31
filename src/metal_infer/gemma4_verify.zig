@@ -14,7 +14,6 @@ const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
 const kv_cache = @import("metal_kv_cache.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
-const nvme_mod = @import("nvme_kv_tier.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const prefill_attn_mod = @import("metal_prefill_attn.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
@@ -266,7 +265,6 @@ const Gemma4EngineImpl = struct {
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
     paged_kv_engaged_mask: u8 = 0,
-    multi_slot_enabled: bool = false,
     paged_threshold: u32 = 4096,
     num_global: u16 = 0,
     global_nkv: u16 = 0,
@@ -324,7 +322,7 @@ const Gemma4EngineImpl = struct {
     }
 
     inline fn useMultiSlotPaged(self: *const Gemma4EngineImpl) bool {
-        return self.paged_kv_enabled and self.multi_slot_enabled;
+        return self.paged_kv_enabled;
     }
 
     fn deinit(self: *Gemma4EngineImpl) void {
@@ -559,25 +557,18 @@ fn ensureGemma4PagedStore(e: *Gemma4EngineImpl) bool {
 fn maybeEngageGemma4PagedKv(e: *Gemma4EngineImpl, slot: usize, start_pos: i32, n_tokens: i32) bool {
     if (!e.paged_kv_enabled or slot >= G4_MAX_SLOTS) return false;
     if (e.isSlotPaged(slot)) return true;
-
-    if (e.useMultiSlotPaged()) {
-        if (start_pos == 0) {
-            if (!ensureGemma4PagedStore(e)) return false;
-            const pkv = e.paged_kv.?;
-            waitPendingCommit(e);
-            _ = pkv.acquireSession(slot) catch return false;
-            pkv.resetSession(slot);
-            if (slot == 0) freeGemma4GlobalSlot0(e);
-            e.setSlotPaged(slot, true);
-            return true;
-        }
-        if (slot != 0) return false;
-    } else if (slot != 0) {
-        return false;
+    if (start_pos == 0) {
+        if (!ensureGemma4PagedStore(e)) return false;
+        const pkv = e.paged_kv.?;
+        waitPendingCommit(e);
+        _ = pkv.acquireSession(slot) catch return false;
+        pkv.resetSession(slot);
+        if (slot == 0) freeGemma4GlobalSlot0(e);
+        e.setSlotPaged(slot, true);
+        return true;
     }
-
-    const total_u: u32 = @intCast(@max(start_pos + n_tokens, 0));
-    if (!e.useMultiSlotPaged() and total_u <= e.paged_threshold) return false;
+    if (slot != 0) return false;
+    _ = n_tokens;
     if (!ensureGemma4PagedStore(e)) return false;
     const pkv = e.paged_kv.?;
     const queue = e.queue orelse return false;
@@ -2185,7 +2176,6 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     const max_can_promote = (@as(u32, @intCast(@max(e.max_kv_cap, 0))) > e.paged_threshold) or (runtime_config.kvRamBudgetBytes() != null);
     e.paged_kv_enabled = (e.full_attn_kv_bits == 8) and runtime_config.pagedKvEnabled() and
         uniform_global and num_global > 0 and hd_ok and max_can_promote;
-    e.multi_slot_enabled = runtime_config.pagedMultiSlotEnabled();
 
     if (!allocKvSlot(e, 0, &rl)) {
         gemma4_native_destroy(@ptrCast(e));
@@ -3288,156 +3278,6 @@ pub fn gemma4_native_restore_sliding_state(
     return true;
 }
 
-const G4_PAGED_L2_MAGIC: u32 = 0x4734_5047; // "G4PG"
-
-pub fn gemma4_native_save_paged_l2(
-    e_raw: ?*Gemma4NativeEngine,
-    allocator: std.mem.Allocator,
-    l2: *const nvme_mod.L2PrefixStore,
-    key_hash: u64,
-    model_hash: u64,
-    tokens: []const u32,
-    first_token_id: ?u32,
-    runner_extra: []const u8,
-) bool {
-    const e = asEngine(e_raw) orelse return false;
-    if (!e.paged_kv_engaged) return false;
-    const pkv = e.paged_kv orelse return false;
-    if (pkv.committed_tokens != tokens.len) return false;
-    waitPendingCommit(e);
-    vc.drainQueue(e.queue);
-
-    const arr = e.kv_slots[0] orelse return false;
-    var n_slide: usize = 0;
-    var slide_nkv: i32 = 0;
-    var slide_hd: i32 = 0;
-    for (e.layers) |*lb| {
-        if (lb.is_sliding != 0) {
-            if (n_slide == 0) {
-                slide_nkv = lb.num_kv_heads;
-                slide_hd = lb.head_dim;
-            } else if (lb.num_kv_heads != slide_nkv or lb.head_dim != slide_hd) {
-                return false;
-            }
-            n_slide += 1;
-        }
-    }
-    var slide_bytes: []u8 = &.{};
-    defer if (slide_bytes.len > 0) allocator.free(slide_bytes);
-    if (n_slide > 0) {
-        const ptrs = allocator.alloc(*const kv_cache.KvLayer, n_slide) catch return false;
-        defer allocator.free(ptrs);
-        var si: usize = 0;
-        for (e.layers, 0..) |*lb, li| {
-            if (lb.is_sliding != 0) {
-                ptrs[si] = &arr[li];
-                si += 1;
-            }
-        }
-        const ssnap = kv_cache.KvSnapshot.capture(ptrs, slide_nkv, slide_hd, @intCast(tokens.len)) orelse return false;
-        defer ssnap.deinit();
-        slide_bytes = ssnap.serialize(allocator) catch return false;
-    }
-
-    const tail_bytes = pkv.packTailBytes(allocator) catch return false;
-    defer if (tail_bytes.len > 0) allocator.free(tail_bytes);
-
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    const hdr = [4]u32{ G4_PAGED_L2_MAGIC, @intCast(slide_bytes.len), @intCast(tail_bytes.len), @intCast(runner_extra.len) };
-    buf.appendSlice(allocator, std.mem.asBytes(&hdr)) catch return false;
-    buf.appendSlice(allocator, slide_bytes) catch return false;
-    buf.appendSlice(allocator, tail_bytes) catch return false;
-    buf.appendSlice(allocator, runner_extra) catch return false;
-
-    pkv.saveToL2Prefix(l2, key_hash, model_hash, tokens, first_token_id, buf.items) catch |err| {
-        std.log.warn("[gemma4_verify] saveToL2Prefix failed: {}", .{err});
-        return false;
-    };
-    return true;
-}
-
-pub fn gemma4_native_restore_paged_l2(
-    e_raw: ?*Gemma4NativeEngine,
-    allocator: std.mem.Allocator,
-    l2: *const nvme_mod.L2PrefixStore,
-    key_hash: u64,
-    loaded: *const nvme_mod.L2PrefixStore.LoadedMeta,
-    out_runner_extra: *[]const u8,
-) bool {
-    const e = asEngine(e_raw) orelse return false;
-    if (!e.paged_kv_enabled) return false;
-    if (loaded.extra_blob.len < 16) return false;
-    var hdr: [4]u32 = undefined;
-    @memcpy(std.mem.asBytes(&hdr), loaded.extra_blob[0..16]);
-    if (hdr[0] != G4_PAGED_L2_MAGIC) return false;
-    const s_len: usize = hdr[1];
-    const t_len: usize = hdr[2];
-    const r_len: usize = hdr[3];
-    const total = 16 +| s_len +| t_len +| r_len;
-    if (total != loaded.extra_blob.len) return false;
-
-    const slide_raw = loaded.extra_blob[16 .. 16 + s_len];
-    const tail_raw = loaded.extra_blob[16 + s_len .. 16 + s_len + t_len];
-    const runner_raw = loaded.extra_blob[16 + s_len + t_len .. total];
-
-    waitPendingCommit(e);
-    vc.drainQueue(e.queue);
-    if (!ensureGemma4PagedStore(e)) return false;
-    const pkv = e.paged_kv.?;
-    if (!(pkv.restoreFromLoadedMeta(l2, key_hash, loaded, true) catch return false)) return false;
-    pkv.unpackTailBytes(tail_raw) catch {
-        pkv.reset();
-        return false;
-    };
-
-    const arr = e.kv_slots[0] orelse {
-        pkv.reset();
-        return false;
-    };
-    var n_slide: usize = 0;
-    var slide_nkv: i32 = 0;
-    var slide_hd: i32 = 0;
-    for (e.layers) |*lb| {
-        if (lb.is_sliding != 0) {
-            if (n_slide == 0) {
-                slide_nkv = lb.num_kv_heads;
-                slide_hd = lb.head_dim;
-            }
-            n_slide += 1;
-        }
-    }
-    if (n_slide > 0) {
-        const ssnap = kv_cache.KvSnapshot.deserialize(slide_raw) orelse {
-            pkv.reset();
-            return false;
-        };
-        defer ssnap.deinit();
-        const ptrs = allocator.alloc(*kv_cache.KvLayer, n_slide) catch {
-            pkv.reset();
-            return false;
-        };
-        defer allocator.free(ptrs);
-        var si: usize = 0;
-        for (e.layers, 0..) |*lb, li| {
-            if (lb.is_sliding != 0) {
-                ptrs[si] = &arr[li];
-                si += 1;
-            }
-        }
-        if (!ssnap.restore(ptrs, slide_nkv, slide_hd)) {
-            pkv.reset();
-            return false;
-        }
-    }
-
-    freeGemma4GlobalSlot0(e);
-    e.setSlotPaged(0, true);
-    e.slot_valid_len[0] = @intCast(pkv.committed_tokens);
-    out_runner_extra.* = runner_raw;
-    return true;
-}
-
 pub export fn gemma4_native_snapshot_destroy(snap_opt: ?*Gemma4KvSnapshot) callconv(.c) void {
     const snap: *kv_cache.KvSnapshot = @ptrCast(@alignCast(snap_opt orelse return));
     snap.deinit();
@@ -3998,8 +3838,8 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
     try std.testing.expectEqual(@as(usize, 0), gemma4_native_reclaim_idle(eng_q8));
     try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_q8, 1));
 
-    // PagedKvStore on Gemma 4 global hd=512 k_eq_v=1: promote, verify parity vs BF16,
-    // mixed Slot 0 PagedKV + Slot 1 Dense pair verify, and L2 NVMe save/restore round-trip.
+    // Shared multi-slot PagedKvStore on Gemma 4 global hd=512 k_eq_v=1: parity vs BF16,
+    // 2-slot pair verify, and 3-slot concurrent batch verify + reclaim.
     {
         var desc_pg = desc;
         desc_pg.full_attn_kv_bits = 8;
@@ -4009,22 +3849,20 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         defer gemma4_native_destroy(eng_pg);
         const pg_impl = asEngine(eng_pg).?;
         pg_impl.paged_kv_enabled = true;
-        pg_impl.multi_slot_enabled = false;
-        pg_impl.paged_threshold = 16;
 
         var long_toks: [24]u32 = undefined;
         for (0..24) |i| long_toks[i] = @intCast((i * 5 + 3) % V);
 
-        // Reference BF16 engine on identical 24-token prefix + next token.
+        // Reference BF16 engine on identical 24-token prefix.
         gemma4_native_reset_kv(eng);
         var ref_l24: [V]f32 = undefined;
         var ref_am24: [1]i32 = undefined;
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng, &long_toks, 24, 0, 1, &ref_l24, &ref_am24, null));
 
-        // Paged engine: 12 tokens dense -> 12 tokens crosses threshold 16 and promotes to PagedKvStore.
+        // Paged engine engages shared PagedKvStore immediately on slot 0 from token 0.
         var pg_am12: [1]i32 = undefined;
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &long_toks, 12, 0, 1, null, &pg_am12, null));
-        try std.testing.expect(!gemma4_native_paged_kv_active(eng_pg));
+        try std.testing.expect(gemma4_native_paged_kv_active(eng_pg));
         var pg_l24: [V]f32 = undefined;
         var pg_am24: [1]i32 = undefined;
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, long_toks[12..24].ptr, 12, 12, 1, &pg_l24, &pg_am24, null));
@@ -4040,36 +3878,13 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         }
         try std.testing.expect(dot / (@sqrt(na) * @sqrt(nb)) > 0.995);
 
-        // L2 NVMe save + reset + restore round-trip on PagedKvStore + sliding layers.
-        const l2_dir = "/tmp/dmlx_test_gemma4_paged_l2";
-        var l2 = try nvme_mod.L2PrefixStore.init(allocator, l2_dir);
-        defer l2.deinit();
-        const kh = nvme_mod.hashTokensAndModel("g4_pg_test", 8, &long_toks);
-        const mh = nvme_mod.hashTokensAndModel("g4_pg_test", 8, &.{});
-        defer l2.removeEntry(kh);
-        const extra_tag = "G4EXTRA";
-        try std.testing.expect(gemma4_native_save_paged_l2(eng_pg, allocator, &l2, kh, mh, &long_toks, @intCast(pg_am24[0]), extra_tag));
-
         const probe_tok = [_]u32{ 4, 9 };
-        var pre_restore_l: [V]f32 = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &probe_tok, 2, 24, 1, &pre_restore_l, null, null));
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &probe_tok, 2, 24, 1, null, null, null));
 
-        gemma4_native_reset_kv(eng_pg);
-        try std.testing.expect(!gemma4_native_paged_kv_active(eng_pg));
-        var loaded = (try l2.loadMeta(kh)).?;
-        defer loaded.deinit(allocator);
-        var restored_extra: []const u8 = &.{};
-        try std.testing.expect(gemma4_native_restore_paged_l2(eng_pg, allocator, &l2, kh, &loaded, &restored_extra));
-        try std.testing.expect(gemma4_native_paged_kv_active(eng_pg));
-        try std.testing.expectEqualStrings(extra_tag, restored_extra);
-
-        var post_restore_l: [V]f32 = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &probe_tok, 2, 24, 1, &post_restore_l, null, null));
-        for (0..V) |v| try std.testing.expectApproxEqAbs(pre_restore_l[v], post_restore_l[v], 2e-2);
-
-        // Mixed Slot 0 (PagedKV) + Slot 1 (Dense Q8_GS32) pair tree verify + GPU-chained commit.
+        // Shared multi-slot PagedKV pair tree verify + GPU-chained commit across slots 0 and 1.
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_pg, 1));
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, long_toks[0..6].ptr, 6, 0, 1, null, null, null));
+        try std.testing.expect(gemma4_native_paged_kv_slot_active(eng_pg, 1));
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_pg, 0));
 
         const p_ids_a = [_]u32{ 1, 2, 3, 4 };
@@ -4103,12 +3918,14 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
             &p_path_b,
         ));
         try std.testing.expect(p_al_a >= 1 and p_al_b >= 1);
-        try std.testing.expectEqual(@as(u32, @intCast(26 + p_al_a)), pg_impl.paged_kv.?.committed_tokens);
+        try std.testing.expectEqual(@as(u32, @intCast(26 + p_al_a)), pg_impl.paged_kv.?.sessionCommittedTokens(0));
+        try std.testing.expectEqual(@as(u32, @intCast(6 + p_al_b)), pg_impl.paged_kv.?.sessionCommittedTokens(1));
 
-        // 3-slot N-slot batch verify: Slot 0 (PagedKV) + Slot 1 (Dense Q8) + Slot 2 (Dense Q8).
+        // 3-slot N-slot batch verify: all 3 slots share PagedKvStore.
         const s2_prompt = [_]u32{ 11, 3, 9, 2, 14 };
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_pg, 2));
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &s2_prompt, 5, 0, 1, null, null, null));
+        try std.testing.expect(gemma4_native_paged_kv_slot_active(eng_pg, 2));
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_select_slot(eng_pg, 3));
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_pg, &s2_prompt, 5, 0, 1, null, null, null));
         var s3_ref_out: [3]i32 = undefined;
@@ -4136,7 +3953,7 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_batch_trees_ex(eng_pg, &b3_descs, 3, null));
         try std.testing.expect(b3_al0 >= 1 and b3_al1 >= 1 and b3_al2 >= 1);
         try std.testing.expectEqualSlices(i32, &s3_ref_out, &b3_out2);
-        try std.testing.expectEqual(@as(u32, @intCast(pos0_b3 + b3_al0)), pg_impl.paged_kv.?.committed_tokens);
+        try std.testing.expectEqual(@as(u32, @intCast(pos0_b3 + b3_al0)), pg_impl.paged_kv.?.sessionCommittedTokens(0));
         // Reclaim frees all non-0 slots (1, 2, 3) cleanly.
         try std.testing.expect(gemma4_native_reclaim_idle(eng_pg) > 0);
         try std.testing.expect(pg_impl.kv_slots[1] == null and pg_impl.kv_slots[2] == null and pg_impl.kv_slots[3] == null);

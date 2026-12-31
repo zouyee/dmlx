@@ -20,7 +20,6 @@ const pbt_mod = @import("../../metal_infer/prefix_block_tree.zig");
 const bl2_mod = @import("../../metal_infer/block_l2_store.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const state_cache_mod = @import("state_cache.zig");
-const runtime_config = @import("../../runtime_config.zig");
 
 pub const STATE_MAX_DISK_ENTRIES: usize = 64;
 
@@ -74,7 +73,6 @@ pub const MultiSlotPrefixManager = struct {
     model_hash: u64,
     l2_enabled: bool,
     l2_dir_override: ?[]const u8 = null,
-    multi_slot_enabled: bool,
     disabled: bool = false,
     block_tree: ?pbt_mod.PrefixBlockTree = null,
     block_l2: ?bl2_mod.BlockL2Store = null,
@@ -103,7 +101,6 @@ pub const MultiSlotPrefixManager = struct {
             .allocator = allocator,
             .model_hash = model_hash,
             .l2_enabled = l2_enabled,
-            .multi_slot_enabled = runtime_config.pagedMultiSlotEnabled(),
             .disabled = (total_ram_bytes == 0 or max_entries == 0) and !l2_enabled,
             .state_ram_budget_bytes = split.state_bytes,
             .state_max_entries = if (max_entries == 0) 0 else @max(max_entries, 16),

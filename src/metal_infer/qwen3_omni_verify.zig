@@ -319,7 +319,6 @@ const ThinkerImpl = struct {
     paged_kv_enabled: bool = false,
     paged_kv_engaged: bool = false,
     paged_kv_engaged_mask: u8 = 0,
-    multi_slot_enabled: bool = false,
     paged_kv_max_seq: u32 = 262_144,
 
     inline fn isSlotPaged(self: *const ThinkerImpl, slot: usize) bool {
@@ -531,8 +530,7 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.b_batch_rope = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(i32), &res);
     eng.b_argmax_tok = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(u32), &res);
 
-    eng.paged_kv_enabled = (desc.kv_compress_q8 != 0);
-    eng.multi_slot_enabled = runtime_config.pagedMultiSlotEnabled();
+    eng.paged_kv_enabled = (desc.kv_compress_q8 != 0) and runtime_config.pagedKvEnabled();
     eng.paged_kv_max_seq = if (desc.kv_max_seq > 0) @intCast(desc.kv_max_seq) else 262_144;
 
     eng.prefill_gemm = prefill_gemm_mod.dmlx_prefill_gemm_create_with_device(dev, queue);

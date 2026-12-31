@@ -491,7 +491,7 @@ test "Gemma4NativeRunner synthetic 2-layer safetensors forward + reset + Dual-SA
 
 test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incremental L2 restart" {
     const runtime_config = @import("../../runtime_config.zig");
-    if (!runtime_config.pagedMultiSlotEnabled()) return error.SkipZigTest;
+    if (!runtime_config.pagedKvEnabled()) return error.SkipZigTest;
     var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
     const alloc = dba.allocator();
     defer std.debug.assert(dba.deinit() == .ok);

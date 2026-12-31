@@ -651,67 +651,6 @@ pub fn fillRowSampleParams(
     }
 }
 
-pub fn slot0WillEngagePagedKv(
-    paged_enabled: bool,
-    has_full: bool,
-    slot0_offset: i32,
-    add_tokens: u32,
-    threshold: u32,
-) bool {
-    if (!paged_enabled or !has_full) return false;
-    return @as(u32, @intCast(@max(slot0_offset, 0))) + add_tokens > threshold;
-}
-
-/// Split slot 0 out of a multi-slot batch when slot 0 owns single-copy `PagedKvStore`,
-/// stepping slot 0 via `runner.stepSlot0ForBatch` and dispatching the remaining slots
-/// back into `runner.stepBatchSpeculativeImpl`. Returns true when slot 0 was split out.
-pub fn stepBatchSplitSlot0(
-    comptime max_batch: usize,
-    runner: anytype,
-    active_slots: []const usize,
-    anchors: []const u32,
-    sample_params: ?[]const generation.NativeSampleParams,
-    out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
-    out_counts: []usize,
-) anyerror!bool {
-    const s0 = std.mem.indexOfScalar(usize, active_slots, 0) orelse return false;
-    const p0: ?generation.NativeSampleParams = if (sample_params) |ps|
-        (if (ps[s0].temperature > 0.0) ps[s0] else null)
-    else
-        null;
-    out_counts[s0] = try runner.stepSlot0ForBatch(anchors[s0], p0, &out_tokens[s0]);
-
-    var rem_slots: [max_batch]usize = undefined;
-    var rem_anchors: [max_batch]u32 = undefined;
-    var rem_params: [max_batch]generation.NativeSampleParams = undefined;
-    var rem_out: [max_batch][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
-    var rem_cnts: [max_batch]usize = undefined;
-    var rem_map: [max_batch]usize = undefined;
-    var nr: usize = 0;
-    for (0..active_slots.len) |i| {
-        if (i == s0) continue;
-        rem_slots[nr] = active_slots[i];
-        rem_anchors[nr] = anchors[i];
-        if (sample_params) |ps| rem_params[nr] = ps[i];
-        rem_map[nr] = i;
-        nr += 1;
-    }
-    if (nr > 0) {
-        try runner.stepBatchSpeculativeImpl(
-            rem_slots[0..nr],
-            rem_anchors[0..nr],
-            if (sample_params != null) rem_params[0..nr] else null,
-            rem_out[0..nr],
-            rem_cnts[0..nr],
-        );
-        for (0..nr) |k| {
-            out_tokens[rem_map[k]] = rem_out[k];
-            out_counts[rem_map[k]] = rem_cnts[k];
-        }
-    }
-    return true;
-}
-
 /// Single-token non-speculative fallback shared across native runners when no
 /// drafter or bypass candidate is available (`n_draft == 0` or `df2 == null`).
 pub fn plainStepFallback(
@@ -842,14 +781,6 @@ test "observeRoundWithCal handles full 7-of-7 acceptance without integer overflo
     planner.observeRoundWithCal(null, 1, false, 7, 7, 12.5);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_reached[7]);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_accepted[7]);
-}
-
-test "slot0WillEngagePagedKv detects B>1 threshold crossing" {
-    try std.testing.expect(!slot0WillEngagePagedKv(true, true, 4088, 8, 4096));
-    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4089, 8, 4096));
-    try std.testing.expect(slot0WillEngagePagedKv(true, true, 4095, 8, 4096));
-    try std.testing.expect(!slot0WillEngagePagedKv(false, true, 4095, 8, 4096));
-    try std.testing.expect(!slot0WillEngagePagedKv(true, false, 4095, 8, 4096));
 }
 
 test "NativeSpecPlanner disable and init(0) suppress Dual-SAM bypass and MTP telemetry" {

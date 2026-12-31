@@ -14,7 +14,6 @@ const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
 const kv_mod = @import("metal_kv_cache.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
-const nvme_mod = @import("nvme_kv_tier.zig");
 const rt_mod = @import("metal_runtime.zig");
 const prefill_gemm_mod = @import("metal_prefill_gemm.zig");
 const prefill_attn_mod = @import("metal_prefill_attn.zig");
@@ -127,8 +126,6 @@ pub const c_api = struct {
     pub const muse_glimmer_native_restore_sliding_state = outer.muse_glimmer_native_restore_sliding_state;
     pub const muse_glimmer_native_sync = outer.muse_glimmer_native_sync;
     pub const muse_glimmer_native_reclaim_idle = outer.muse_glimmer_native_reclaim_idle;
-    pub const muse_glimmer_native_save_paged_l2 = outer.muse_glimmer_native_save_paged_l2;
-    pub const muse_glimmer_native_restore_paged_l2 = outer.muse_glimmer_native_restore_paged_l2;
 };
 
 const MUSE_WEIGHT_F32: i32 = @intFromEnum(c_api.MuseWeightKind.f32);
@@ -321,7 +318,7 @@ const MuseEngineImpl = struct {
     }
 
     inline fn useMultiSlotPaged(self: *const MuseEngineImpl) bool {
-        return self.paged_kv_enabled and runtime_config.pagedMultiSlotEnabled();
+        return self.paged_kv_enabled;
     }
 
     fn deinit(self: *MuseEngineImpl) void {
@@ -725,25 +722,18 @@ fn maybeEngageMusePagedKv(eng: *MuseEngineImpl, slot: i32, start_pos: i32, n_tok
     if (!eng.paged_kv_enabled or slot < 0 or slot >= @as(i32, MUSE_MAX_SLOTS)) return false;
     const su: usize = @intCast(slot);
     if (eng.isSlotPaged(su)) return true;
-
-    if (eng.useMultiSlotPaged()) {
-        if (start_pos == 0) {
-            if (!ensureMusePagedStore(eng)) return false;
-            const pkv = eng.paged_kv.?;
-            drainPendingCommit(eng);
-            _ = pkv.acquireSession(su) catch return false;
-            pkv.resetSession(su);
-            if (su == 0) freeMuseGlobalSlot0(eng);
-            eng.setSlotPaged(su, true);
-            return true;
-        }
-        if (su != 0) return false;
-    } else if (su != 0) {
-        return false;
+    if (start_pos == 0) {
+        if (!ensureMusePagedStore(eng)) return false;
+        const pkv = eng.paged_kv.?;
+        drainPendingCommit(eng);
+        _ = pkv.acquireSession(su) catch return false;
+        pkv.resetSession(su);
+        if (su == 0) freeMuseGlobalSlot0(eng);
+        eng.setSlotPaged(su, true);
+        return true;
     }
-
-    const total_u: u32 = @intCast(@max(start_pos + n_tokens, 0));
-    if (!eng.useMultiSlotPaged() and total_u <= paged_kv_mod.pagedThresholdTokens()) return false;
+    if (su != 0) return false;
+    _ = n_tokens;
     if (!ensureMusePagedStore(eng)) return false;
     const pkv = eng.paged_kv.?;
     const queue = eng.queue orelse return false;
@@ -3124,128 +3114,4 @@ pub fn muse_glimmer_native_reclaim_idle(eng_opt: ?*c_api.OpaqueHandle) usize {
         freed += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
     }
     return freed;
-}
-
-const MUSE_PAGED_L2_MAGIC: u32 = 0x4D50_4744; // "MPGD"
-
-pub fn muse_glimmer_native_save_paged_l2(
-    eng_opt: ?*c_api.OpaqueHandle,
-    allocator: std.mem.Allocator,
-    l2: *const nvme_mod.L2PrefixStore,
-    key_hash: u64,
-    model_hash: u64,
-    tokens: []const u32,
-    first_token_id: ?u32,
-    runner_extra: []const u8,
-) bool {
-    const eng = fromHandle(eng_opt) orelse return false;
-    if (!eng.paged_kv_engaged) return false;
-    const pkv = eng.paged_kv orelse return false;
-    if (pkv.committed_tokens != tokens.len) return false;
-    drainQueue(eng);
-
-    var n_slide: usize = 0;
-    for (eng.layers) |*lb| {
-        if (lb.is_sliding != 0) n_slide += 1;
-    }
-    var slide_bytes: []u8 = &.{};
-    defer if (slide_bytes.len > 0) allocator.free(slide_bytes);
-    if (n_slide > 0) {
-        const ptrs = allocator.alloc(*const kv_mod.KvLayer, n_slide) catch return false;
-        defer allocator.free(ptrs);
-        var si: usize = 0;
-        for (eng.layers) |*lb| {
-            if (lb.is_sliding != 0) {
-                ptrs[si] = &lb.kv_slot[0];
-                si += 1;
-            }
-        }
-        const ssnap = kv_mod.KvSnapshot.capture(ptrs, eng.num_kv_heads, eng.head_dim, @intCast(tokens.len)) orelse return false;
-        defer ssnap.deinit();
-        slide_bytes = ssnap.serialize(allocator) catch return false;
-    }
-
-    const tail_bytes = pkv.packTailBytes(allocator) catch return false;
-    defer if (tail_bytes.len > 0) allocator.free(tail_bytes);
-
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    const hdr = [4]u32{ MUSE_PAGED_L2_MAGIC, @intCast(slide_bytes.len), @intCast(tail_bytes.len), @intCast(runner_extra.len) };
-    buf.appendSlice(allocator, std.mem.asBytes(&hdr)) catch return false;
-    buf.appendSlice(allocator, slide_bytes) catch return false;
-    buf.appendSlice(allocator, tail_bytes) catch return false;
-    buf.appendSlice(allocator, runner_extra) catch return false;
-
-    pkv.saveToL2Prefix(l2, key_hash, model_hash, tokens, first_token_id, buf.items) catch |err| {
-        std.log.warn("[muse_verify] saveToL2Prefix failed: {}", .{err});
-        return false;
-    };
-    return true;
-}
-
-pub fn muse_glimmer_native_restore_paged_l2(
-    eng_opt: ?*c_api.OpaqueHandle,
-    allocator: std.mem.Allocator,
-    l2: *const nvme_mod.L2PrefixStore,
-    key_hash: u64,
-    loaded: *const nvme_mod.L2PrefixStore.LoadedMeta,
-    out_runner_extra: *[]const u8,
-) bool {
-    const eng = fromHandle(eng_opt) orelse return false;
-    if (!eng.paged_kv_enabled) return false;
-    if (loaded.extra_blob.len < 16) return false;
-    var hdr: [4]u32 = undefined;
-    @memcpy(std.mem.asBytes(&hdr), loaded.extra_blob[0..16]);
-    if (hdr[0] != MUSE_PAGED_L2_MAGIC) return false;
-    const s_len: usize = hdr[1];
-    const t_len: usize = hdr[2];
-    const r_len: usize = hdr[3];
-    const total = 16 +| s_len +| t_len +| r_len;
-    if (total != loaded.extra_blob.len) return false;
-
-    const slide_raw = loaded.extra_blob[16 .. 16 + s_len];
-    const tail_raw = loaded.extra_blob[16 + s_len .. 16 + s_len + t_len];
-    const runner_raw = loaded.extra_blob[16 + s_len + t_len .. total];
-
-    drainQueue(eng);
-    if (!ensureMusePagedStore(eng)) return false;
-    const pkv = eng.paged_kv.?;
-    if (!(pkv.restoreFromLoadedMeta(l2, key_hash, loaded, true) catch return false)) return false;
-    pkv.unpackTailBytes(tail_raw) catch {
-        pkv.reset();
-        return false;
-    };
-
-    var n_slide: usize = 0;
-    for (eng.layers) |*lb| {
-        if (lb.is_sliding != 0) n_slide += 1;
-    }
-    if (n_slide > 0) {
-        const ssnap = kv_mod.KvSnapshot.deserialize(slide_raw) orelse {
-            pkv.reset();
-            return false;
-        };
-        defer ssnap.deinit();
-        const ptrs = allocator.alloc(*kv_mod.KvLayer, n_slide) catch {
-            pkv.reset();
-            return false;
-        };
-        defer allocator.free(ptrs);
-        var si: usize = 0;
-        for (eng.layers) |*lb| {
-            if (lb.is_sliding != 0) {
-                ptrs[si] = &lb.kv_slot[0];
-                si += 1;
-            }
-        }
-        if (!ssnap.restore(ptrs, eng.num_kv_heads, eng.head_dim)) {
-            pkv.reset();
-            return false;
-        }
-    }
-
-    freeMuseGlobalSlot0(eng);
-    eng.setSlotPaged(0, true);
-    out_runner_extra.* = runner_raw;
-    return true;
 }

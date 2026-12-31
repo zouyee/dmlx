@@ -47,9 +47,6 @@ const MAX_ATTN: usize = 16;
 const INITIAL_KV_CAP: i32 = 1024;
 const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_SNAP_TOKENS: usize = 262_144;
-const L2_EXTRA_MAGIC: u32 = 0x5133_384C; // "Q38L"
-const L2_EXTRA_VERSION: u32 = 2;
-const L2_MAX_ENTRIES: usize = 16;
 const STATE_BLOB_MAGIC: u32 = 0x5133_3853; // "Q38S"
 const STATE_BLOB_VERSION: u32 = 1;
 
@@ -319,7 +316,6 @@ pub const Qwen38NativeRunner = struct {
     attn_states: [MAX_ATTN]NativeAttnState,
     eng: *q38_nv.Qwen38NativeEngine,
     prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
-    l2: l2_codec.L2PrefixHandle = .{},
     ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
@@ -337,7 +333,6 @@ pub const Qwen38NativeRunner = struct {
     last_cached_tokens: [MAX_BATCH_SLOTS]usize = @splat(0),
     slot_last_saved_len: [MAX_BATCH_SLOTS]usize = @splat(0),
     slot_sys_checkpoint: [MAX_BATCH_SLOTS]usize = @splat(0),
-    slot0_defer_paged_for_sys: bool = false,
     kv_quant_bits: u8 = 8,
     extra_slots: [MAX_BATCH_SLOTS - 1]?*ExtraSlot = @splat(null),
     prefill_cancel: generation.CancelProbe = .{},
@@ -567,11 +562,11 @@ pub const Qwen38NativeRunner = struct {
         const eng = q38_nv.qwen38_native_create(&desc) orelse return error.Qwen38NativeEngineCreateFailed;
 
         const prefix_cache = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault();
-        const l2_handle = l2_codec.L2PrefixHandle.init(allocator, model_path, "qwen38", 8);
+        const model_tag = if (model_path.len > 0) model_path else "qwen38";
         const ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
             allocator,
-            l2_handle.model_hash,
-            l2_handle.isEnabled(),
+            nvme_mod.hashTokensAndModel(model_tag, 8, &.{}),
+            nvme_mod.L2PrefixStore.enabledByEnv(),
             runtime_config.prefixCacheByteBudget(),
             prefix_cache.max_entries,
         );
@@ -590,7 +585,6 @@ pub const Qwen38NativeRunner = struct {
             .attn_states = attn_states,
             .eng = eng,
             .prefix_slots = prefix_cache,
-            .l2 = l2_handle,
             .ms_prefix = ms_prefix,
             .active_tokens = .empty,
             .pending_reset = false,
@@ -618,7 +612,6 @@ pub const Qwen38NativeRunner = struct {
         self.active_tokens.deinit(self.allocator);
         self.ms_prefix.deinit(q38_nv.qwen38_native_paged_kv_ptr(self.eng));
         self.prefix_slots.deinit(self.allocator);
-        self.l2.deinit(self.allocator);
         q38_nv.qwen38_native_destroy(self.eng);
         for (&self.attn_states) |*s| s.deinit(&self.rt);
         self.gdn_slabs.deinit(&self.rt);
@@ -735,8 +728,7 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn useMultiSlotPagedForSlot(self: *const Qwen38NativeRunner, slot: usize) bool {
-        return self.ms_prefix.multi_slot_enabled and
-            slot < q38_nv.Q38_MAX_PAGED_SLOTS and
+        return slot < q38_nv.Q38_MAX_PAGED_SLOTS and
             q38_nv.qwen38_native_paged_kv_enabled(self.eng);
     }
 
@@ -766,39 +758,23 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn maybeEngagePagedKvSlot(self: *Qwen38NativeRunner, slot: usize, attn_states: *[MAX_ATTN]NativeAttnState, add_tokens: i32) bool {
-        if (!q38_nv.qwen38_native_paged_kv_enabled(self.eng)) return false;
-        if (self.useMultiSlotPagedForSlot(slot)) {
-            if (q38_nv.qwen38_native_paged_kv_slot_active(self.eng, slot)) return true;
-            const old_kv: u32 = @intCast(@max(attn_states[0].offset, 0));
-            if (old_kv == 0) {
-                if (!q38_nv.qwen38_native_engage_paged_kv_slot(self.eng, slot, 0, null)) return false;
-                for (attn_states) |*s| s.freeSlabs(&self.rt);
-                return true;
-            }
-            if (slot == 0) {
-                var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-                for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toViewSlot(0);
-                if (!q38_nv.qwen38_native_engage_paged_kv_slot(self.eng, 0, old_kv, &attn_views)) return false;
-                for (attn_states) |*s| s.freeSlabs(&self.rt);
-                return true;
-            }
-            return false;
-        }
-        if (slot != 0 or attn_states != &self.attn_states) return false;
-        if (q38_nv.qwen38_native_paged_kv_active(self.eng)) return true;
+        _ = add_tokens;
+        if (!self.useMultiSlotPagedForSlot(slot)) return false;
+        if (q38_nv.qwen38_native_paged_kv_slot_active(self.eng, slot)) return true;
         const old_kv: u32 = @intCast(@max(attn_states[0].offset, 0));
-        const projected: u32 = old_kv + @as(u32, @intCast(@max(add_tokens, 0)));
-        if (projected <= paged_kv_mod.pagedThresholdTokens()) return false;
-
-        var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-        if (old_kv > 0) {
-            for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toView();
+        if (old_kv == 0) {
+            if (!q38_nv.qwen38_native_engage_paged_kv_slot(self.eng, slot, 0, null)) return false;
+            for (attn_states) |*s| s.freeSlabs(&self.rt);
+            return true;
         }
-        if (!q38_nv.qwen38_native_engage_paged_kv(self.eng, old_kv, if (old_kv > 0) &attn_views else null)) {
-            return false;
+        if (slot == 0) {
+            var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
+            for (0..MAX_ATTN) |ai| attn_views[ai] = attn_states[ai].toViewSlot(0);
+            if (!q38_nv.qwen38_native_engage_paged_kv_slot(self.eng, 0, old_kv, &attn_views)) return false;
+            for (attn_states) |*s| s.freeSlabs(&self.rt);
+            return true;
         }
-        for (attn_states) |*s| s.freeSlabs(&self.rt);
-        return true;
+        return false;
     }
 
     pub fn configurePrefixCache(self: *Qwen38NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
@@ -806,12 +782,11 @@ pub const Qwen38NativeRunner = struct {
         self.ms_prefix.configure(max_mb, max_entries);
         if (self.prefix_slots.isDisabled()) {
             self.pending_prefix_save = false;
-            self.l2.disable();
         }
     }
 
     pub fn estimateConcurrentSlotBytes(self: *const Qwen38NativeRunner, prompt: []const u32) usize {
-        if (!self.ms_prefix.multi_slot_enabled or !q38_nv.qwen38_native_paged_kv_enabled(self.eng)) {
+        if (!q38_nv.qwen38_native_paged_kv_enabled(self.eng)) {
             return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, self.kv_quant_bits);
         }
         // ExtraSlot GDN conv+SSM slabs (~78 MiB) only add footprint before first allocation.
@@ -1062,29 +1037,7 @@ pub const Qwen38NativeRunner = struct {
                         if (self.df2) |d| d.reset();
                     }
                 } else {
-                    const l1_snap = self.findBestPrefix(tokens, want_full_logits);
-                    const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
-                    const l2_hit_opt = self.tryRestoreFromL2(tokens, want_full_logits, l1_len) catch |err| blk: {
-                        std.log.warn("[qwen38_native] L2 prefix restore failed: {}", .{err});
-                        break :blk null;
-                    };
-                    if (l2_hit_opt) |l2_hit| {
-                        self.last_cached_tokens[0] = l2_hit.matched_tokens;
-                        metrics_mod.global.recordPrefixL2Hit();
-                        if (l2_hit.matched_tokens == tokens.len) {
-                            std.log.info("[qwen38_native] L2 NVMe prefix exact hit: reused {d}/{d} tokens", .{
-                                l2_hit.matched_tokens,
-                                tokens.len,
-                            });
-                            return self.decodeExactHitLogits(tokens, l2_hit.next_tok, &l2_hit.last_hidden_bf16, out_logits_f32);
-                        }
-                        run_tokens = tokens[l2_hit.matched_tokens..];
-                        std.log.info("[qwen38_native] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                            l2_hit.matched_tokens,
-                            tokens.len,
-                            run_tokens.len,
-                        });
-                    } else if (l1_snap) |snap| {
+                    if (self.findBestPrefix(tokens, want_full_logits)) |snap| {
                         try self.restorePrefixSnapshotSlot(0, &self.gdn_slabs, &self.attn_states, snap);
                         self.last_cached_tokens[0] = snap.tokens.len;
                         if (snap.tokens.len == tokens.len) {
@@ -1118,7 +1071,7 @@ pub const Qwen38NativeRunner = struct {
         const cp_plan = prefix_table.planSystemCheckpoint(
             tokens,
             matched_offset,
-            is_new_prompt and total_vis_rows == 0 and (if (ms0) !self.ms_prefix.isDisabled() else (!self.prefix_slots.isDisabled() or self.l2.isEnabled())),
+            is_new_prompt and total_vis_rows == 0 and (if (ms0) !self.ms_prefix.isDisabled() else !self.prefix_slots.isDisabled()),
             .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 64, .min_prefix = 32, .min_tail = 8, .min_turn_ends = 2 },
             if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
             ms0 or q38_nv.qwen38_native_paged_kv_active(self.eng),
@@ -1599,32 +1552,7 @@ pub const Qwen38NativeRunner = struct {
                         if (self.df2) |d| d.reset();
                     }
                 } else {
-                    const l1_snap = self.findBestPrefix(full_prompt, false);
-                    const l1_len: usize = if (l1_snap) |s| s.tokens.len else 0;
-                    const l2_hit_opt = self.tryRestoreFromL2(full_prompt, false, l1_len) catch |err| blk: {
-                        std.log.warn("[qwen38_native] L2 prefix restore failed: {}", .{err});
-                        break :blk null;
-                    };
-                    if (l2_hit_opt) |l2_hit| {
-                        self.last_cached_tokens[0] = l2_hit.matched_tokens;
-                        metrics_mod.global.recordPrefixL2Hit();
-                        if (l2_hit.matched_tokens == full_prompt.len) {
-                            std.log.info("[qwen38_native] L2 NVMe prefix exact hit (chunked): reused {d}/{d} tokens", .{
-                                l2_hit.matched_tokens,
-                                full_prompt.len,
-                            });
-                            self.spec.recordPrompt(full_prompt, l2_hit.next_tok);
-                            out_consumed.* = full_prompt.len;
-                            out_first_token.* = l2_hit.next_tok;
-                            return true;
-                        }
-                        cur_off = l2_hit.matched_tokens;
-                        std.log.info("[qwen38_native] L2 NVMe prefix cache hit (chunked): reused {d}/{d} tokens (delta={d})", .{
-                            l2_hit.matched_tokens,
-                            full_prompt.len,
-                            full_prompt.len - cur_off,
-                        });
-                    } else if (l1_snap) |snap| {
+                    if (self.findBestPrefix(full_prompt, false)) |snap| {
                         try self.restorePrefixSnapshotSlot(0, &self.gdn_slabs, &self.attn_states, snap);
                         self.last_cached_tokens[0] = snap.tokens.len;
                         if (snap.tokens.len == full_prompt.len and snap.has_next_tok) {
@@ -1651,18 +1579,17 @@ pub const Qwen38NativeRunner = struct {
                 const cp_plan = prefix_table.planSystemCheckpoint(
                     full_prompt,
                     cur_off,
-                    if (ms_slot) !self.ms_prefix.isDisabled() else (!self.prefix_slots.isDisabled() or self.l2.isEnabled()),
+                    if (ms_slot) !self.ms_prefix.isDisabled() else !self.prefix_slots.isDisabled(),
                     chat_boundary,
                     ring_cap,
                     ms_slot or q38_nv.qwen38_native_paged_kv_active(self.eng),
                     paged_kv_mod.pagedThresholdTokens(),
                 );
                 self.slot_sys_checkpoint[0] = cp_plan.sys_checkpoint;
-                self.slot0_defer_paged_for_sys = cp_plan.defer_paged_for_sys;
                 try self.ensureAttnCapsSyncedSlot(
                     0,
                     &self.attn_states,
-                    @intCast(if (cp_plan.defer_paged_for_sys) cp_plan.sys_rel_cp else full_prompt.len - cur_off),
+                    @intCast(full_prompt.len - cur_off),
                 );
             } else {
                 if (self.df2) |d| try d.resetSlot(slot);
@@ -1831,10 +1758,6 @@ pub const Qwen38NativeRunner = struct {
             self.savePrefixSnapshotSlot(slot, gdn_slabs, attn_states, full_prompt[0..sys_cp], null, null, true) catch |err| {
                 std.log.warn("[qwen38_native] slot {d} system-boundary prefix save failed: {}", .{ slot, err });
             };
-            if (slot == 0 and self.slot0_defer_paged_for_sys and cur_off + chunk_len < full_prompt.len) {
-                self.slot0_defer_paged_for_sys = false;
-                try self.ensureAttnCapsSyncedSlot(0, &self.attn_states, @intCast(full_prompt.len - (cur_off + chunk_len)));
-            }
         }
 
         out_consumed.* = cur_off + chunk_len;
@@ -2212,135 +2135,6 @@ pub const Qwen38NativeRunner = struct {
         last_hidden_bf16: [5120]u16 = .{0} ** 5120,
     };
 
-    fn savePagedToL2(self: *Qwen38NativeRunner, toks: []const u32, next_tok: ?u32, last_hidden: ?[*]const u16) !void {
-        const want_nt = (next_tok != null);
-        const want_lh = (last_hidden != null);
-        const key_hash = self.l2.shouldSave(toks, want_nt, want_lh) orelse return;
-        const l2 = &(self.l2.store orelse return);
-        const pkv = q38_nv.qwen38_native_paged_kv_ptr(self.eng) orelse return;
-        q38_nv.qwen38_native_sync(self.eng);
-        if (self.df2) |d| d.sync();
-
-        var w = l2_codec.BlobWriter{ .allocator = self.allocator };
-        defer w.deinit();
-        try w.writePod(u32, L2_EXTRA_MAGIC);
-        try w.writePod(u32, L2_EXTRA_VERSION);
-        try w.writePod(u8, if (want_nt) 1 else 0);
-        try w.writePod(u8, if (self.df2 != null) 1 else 0);
-        try w.writePod(u32, next_tok orelse 0);
-        try w.writePod(u8, if (want_lh) 1 else 0);
-        if (last_hidden) |lh| {
-            try w.writeBytes(std.mem.sliceAsBytes(lh[0..5120]));
-        }
-
-        try w.writeLenSlice(self.gdn_slabs.conv.constBytes());
-        const ssm_sq8 = try self.gdn_slabs.ssm.copyToHostInt8(self.allocator, 128);
-        defer self.allocator.free(ssm_sq8);
-        try w.writeLenSlice(ssm_sq8);
-
-        const tail_bytes = try pkv.packTailBytes(self.allocator);
-        defer if (tail_bytes.len > 0) self.allocator.free(tail_bytes);
-        try w.writeLenSlice(tail_bytes);
-
-        if (self.df2) |d| {
-            var ring = try d.captureRing(self.allocator, 0);
-            defer ring.deinit(self.allocator);
-            try w.writeRingSnapshot(&ring);
-        }
-
-        try pkv.saveToL2Prefix(l2, key_hash, self.l2.model_hash, toks, next_tok, w.buf.items);
-        self.l2.recordSaved(key_hash, toks.len, want_nt, want_lh, L2_MAX_ENTRIES);
-        std.log.info("[qwen38_native] saved L2 NVMe prefix snapshot ({d} tokens, key={x:0>16}, extra={d} MiB)", .{
-            toks.len,
-            key_hash,
-            w.buf.items.len / (1024 * 1024),
-        });
-    }
-
-    fn tryRestoreFromL2(self: *Qwen38NativeRunner, prompt: []const u32, need_logits: bool, min_tokens: usize) !?L2Hit {
-        if (!q38_nv.qwen38_native_paged_kv_enabled(self.eng)) return null;
-        // Try exact-length match first; if an exact entry lacks the field needed for
-        // this sampling mode (e.g. a v1/checkpoint snapshot), retry with `allow_exact = false`
-        // so we still reuse the longest strict prefix.
-        for ([2]bool{ true, false }) |allow_exact| {
-            var found = (try self.l2.findAndLoad(self.allocator, prompt, allow_exact, false, true, min_tokens)) orelse return null;
-            defer found.deinit(self.allocator);
-            const l2 = &(self.l2.store orelse return null);
-            const loaded = &found.meta;
-
-            var r = l2_codec.BlobReader{ .data = loaded.extra_blob };
-            const magic = r.readPod(u32) catch return null;
-            const ver = r.readPod(u32) catch return null;
-            if (magic != L2_EXTRA_MAGIC or (ver != 1 and ver != L2_EXTRA_VERSION)) return null;
-            const has_nt = (r.readPod(u8) catch return null) != 0;
-            const has_df2 = (r.readPod(u8) catch return null) != 0;
-            const nt = r.readPod(u32) catch return null;
-            var has_lh = false;
-            var lh_bytes: []const u8 = &.{};
-            if (ver >= 2) {
-                has_lh = (r.readPod(u8) catch return null) != 0;
-                if (has_lh) lh_bytes = r.readBytes(5120 * @sizeOf(u16)) catch return null;
-            }
-            const is_exact = (loaded.tokens.len == prompt.len);
-            if (self.df2 != null and !has_df2) {
-                if (is_exact) continue;
-                return null;
-            }
-            if (is_exact and ((need_logits and !has_lh) or (!need_logits and !has_nt))) {
-                continue;
-            }
-
-            const conv_bytes = r.readLenSlice() catch return null;
-            const ssm_bytes = r.readLenSlice() catch return null;
-            const tail_bytes = r.readLenSlice() catch return null;
-            var df2_ring_opt: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null;
-            defer if (df2_ring_opt) |*ring| ring.deinit(self.allocator);
-            if (has_df2) {
-                df2_ring_opt = r.readRingSnapshot(self.allocator) catch return null;
-            }
-            if (r.pos != r.data.len) return null;
-
-            q38_nv.qwen38_native_sync(self.eng);
-            if (!q38_nv.qwen38_native_engage_paged_kv(self.eng, 0, null)) return null;
-            const pkv = q38_nv.qwen38_native_paged_kv_ptr(self.eng) orelse return null;
-            if (!try pkv.restoreFromLoadedMeta(l2, found.key_hash, loaded, true)) {
-                q38_nv.qwen38_native_paged_kv_reset(self.eng);
-                return null;
-            }
-            errdefer {
-                self.clearStates() catch |err| {
-                    std.log.warn("[qwen38_native] L2 rollback clearStates failed: {}", .{err});
-                };
-                if (self.df2) |d| d.reset();
-            }
-            try pkv.unpackTailBytes(tail_bytes);
-            try self.gdn_slabs.conv.restoreFromHost(conv_bytes);
-            try self.gdn_slabs.ssm.restoreFromHostAuto(ssm_bytes);
-            for (&self.attn_states) |*s| {
-                s.freeSlabs(&self.rt);
-                s.offset = @intCast(loaded.tokens.len);
-            }
-            if (self.df2) |d| {
-                if (df2_ring_opt) |*ring| {
-                    try d.restoreRing(0, ring);
-                } else {
-                    d.reset();
-                }
-            }
-            self.active_tokens.clearRetainingCapacity();
-            try self.active_tokens.appendSlice(self.allocator, loaded.tokens);
-            var hit = L2Hit{
-                .matched_tokens = loaded.tokens.len,
-                .has_next_tok = has_nt,
-                .next_tok = nt,
-                .has_last_hidden = has_lh,
-            };
-            if (has_lh) @memcpy(std.mem.sliceAsBytes(&hit.last_hidden_bf16), lh_bytes);
-            return hit;
-        }
-        return null;
-    }
-
     fn saveDecodeEndMultiSlot(
         self: *Qwen38NativeRunner,
         slot: usize,
@@ -2592,10 +2386,7 @@ pub const Qwen38NativeRunner = struct {
             return;
         }
         if (toks.len < 32) return;
-        if (slot == 0 and q38_nv.qwen38_native_paged_kv_active(self.eng)) {
-            try self.savePagedToL2(toks, next_tok, last_hidden);
-            return;
-        }
+        if (slot == 0 and q38_nv.qwen38_native_paged_kv_active(self.eng)) return;
         if (self.prefix_slots.isDisabled()) return;
         if (attn_states[0].cap < off) return;
 
