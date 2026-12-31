@@ -921,6 +921,102 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             try df2.observePrefillWindow(slot, tap_ptr, offset, chunk_len, total_len, is_last);
         }
 
+        fn runSinglePrefillChunk(
+            self: *Self,
+            slot: usize,
+            tokens: []const u32,
+            offset: usize,
+            max_step: ?usize,
+            sys_checkpoint: usize,
+            pos_ptr: *i32,
+            ane_opt: ?*ane_split_mod.AneSplit,
+            out_logits_f32: ?[]f32,
+            out_argmax: *i32,
+        ) !usize {
+            const has_nax = self.rt.hasNax();
+            const prefill_chunk = effectivePrefillChunkForDevice(has_nax);
+            const ane_min_tokens = runtime_config.denseAneMinChunk(Traits.ane_min_tokens, has_nax);
+            const prof = self.flags.prefill_profile;
+
+            const stop_at = if (sys_checkpoint > offset) sys_checkpoint else tokens.len;
+            const rem = stop_at - offset;
+            const pkv_cap = Ops.pagedKvSafePrefillCap(self.eng);
+            const plevel: u8 = @intFromEnum(memory_mod.samplePressureLevelCached(0.92, 0.95));
+            const cap_limit: usize = max_step orelse std.math.maxInt(usize);
+            const eff_ane_chunk = @min(@min(runtime_config.pressureAdjustedPrefillChunk(self.flags.ane_chunk, plevel, true, has_nax), pkv_cap), cap_limit);
+            const eff_gpu_chunk = @min(@min(runtime_config.pressureAdjustedPrefillChunk(prefill_chunk, plevel, false, has_nax), pkv_cap), cap_limit);
+
+            if (ane_opt) |ane| {
+                if (rem >= ane_min_tokens and eff_ane_chunk >= ane_min_tokens and ane_split_mod.ane_split_failed(ane) == 0) {
+                    const ane_chunk = @min(eff_ane_chunk, rem);
+                    const is_last = (offset + ane_chunk == tokens.len);
+                    const is_sys_cp = (sys_checkpoint > offset and offset + ane_chunk == sys_checkpoint);
+                    const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
+                    const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(out_argmax) else null;
+                    const t0 = if (prof) std.c.mach_absolute_time() else 0;
+                    if (Ops.prefillAne(
+                        self.eng,
+                        ane,
+                        tokens[offset..].ptr,
+                        @intCast(ane_chunk),
+                        pos_ptr.*,
+                        if (is_last) 1 else 0,
+                        out_logits_ptr,
+                        out_argmax_ptr,
+                    ) == 0) {
+                        const t1 = if (prof) std.c.mach_absolute_time() else 0;
+                        try self.observePrefillTaps(slot, offset, ane_chunk, tokens.len, is_last, tokens.len == 1);
+                        if (prof) {
+                            const t2 = std.c.mach_absolute_time();
+                            std.log.info("[{s}_prefill] path=ane chunk={d} pos={d} fwd_ms={d:.1} obs_ms={d:.1}", .{
+                                Traits.log_tag,
+                                ane_chunk,
+                                pos_ptr.*,
+                                @as(f64, @floatFromInt(t1 - t0)) / 24000.0,
+                                @as(f64, @floatFromInt(t2 - t1)) / 24000.0,
+                            });
+                        }
+                        pos_ptr.* += @intCast(ane_chunk);
+                        if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null, true);
+                        return ane_chunk;
+                    }
+                }
+            }
+
+            const chunk_len = @min(@max(eff_gpu_chunk, 1), rem);
+            const is_last = (offset + chunk_len == tokens.len);
+            const is_sys_cp = (sys_checkpoint > offset and offset + chunk_len == sys_checkpoint);
+            const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
+            const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(out_argmax) else null;
+
+            const t0 = if (prof) std.c.mach_absolute_time() else 0;
+            if (Ops.forwardIdsEx(
+                self.eng,
+                tokens[offset..].ptr,
+                @intCast(chunk_len),
+                pos_ptr.*,
+                1,
+                out_logits_ptr,
+                out_argmax_ptr,
+            ) != 0) return error.NativeForwardFailed;
+            const t1 = if (prof) std.c.mach_absolute_time() else 0;
+
+            try self.observePrefillTaps(slot, offset, chunk_len, tokens.len, is_last, tokens.len == 1);
+            if (prof) {
+                const t2 = std.c.mach_absolute_time();
+                std.log.info("[{s}_prefill] path=gpu chunk={d} pos={d} fwd_ms={d:.1} obs_ms={d:.1}", .{
+                    Traits.log_tag,
+                    chunk_len,
+                    pos_ptr.*,
+                    @as(f64, @floatFromInt(t1 - t0)) / 24000.0,
+                    @as(f64, @floatFromInt(t2 - t1)) / 24000.0,
+                });
+            }
+            pos_ptr.* += @intCast(chunk_len);
+            if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null, true);
+            return chunk_len;
+        }
+
         fn runPrefillChunks(
             self: *Self,
             slot: usize,
@@ -932,91 +1028,24 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) !u32 {
             var argmax_id: i32 = 0;
             const has_nax = self.rt.hasNax();
-            const prefill_chunk = effectivePrefillChunkForDevice(has_nax);
             const ane_min_tokens = runtime_config.denseAneMinChunk(Traits.ane_min_tokens, has_nax);
             var offset = start_offset;
-            const rem_initial = tokens.len - offset;
-            const ane_opt = if (rem_initial >= ane_min_tokens) self.ensureAneFfn() else null;
-            const prof = self.flags.prefill_profile;
+            const ane_opt = if (tokens.len - offset >= ane_min_tokens) self.ensureAneFfn() else null;
 
             while (offset < tokens.len) {
                 try self.prefill_cancel.check();
-                const stop_at = if (offset < sys_checkpoint) sys_checkpoint else tokens.len;
-                const rem = stop_at - offset;
-                const pkv_cap = Ops.pagedKvSafePrefillCap(self.eng);
-                const plevel: u8 = @intFromEnum(memory_mod.samplePressureLevelCached(0.92, 0.95));
-                const eff_ane_chunk = @min(runtime_config.pressureAdjustedPrefillChunk(self.flags.ane_chunk, plevel, true, has_nax), pkv_cap);
-                const eff_gpu_chunk = @min(runtime_config.pressureAdjustedPrefillChunk(prefill_chunk, plevel, false, has_nax), pkv_cap);
-                if (ane_opt) |ane| {
-                    if (rem >= ane_min_tokens and eff_ane_chunk >= ane_min_tokens and ane_split_mod.ane_split_failed(ane) == 0) {
-                        const ane_chunk = @min(eff_ane_chunk, rem);
-                        const is_last = (offset + ane_chunk == tokens.len);
-                        const is_sys_cp = (sys_checkpoint > 0 and offset + ane_chunk == sys_checkpoint);
-                        const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
-                        const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
-                        const t0 = if (prof) std.c.mach_absolute_time() else 0;
-                        if (Ops.prefillAne(
-                            self.eng,
-                            ane,
-                            tokens[offset..].ptr,
-                            @intCast(ane_chunk),
-                            pos_ptr.*,
-                            if (is_last) 1 else 0,
-                            out_logits_ptr,
-                            out_argmax_ptr,
-                        ) == 0) {
-                            const t1 = if (prof) std.c.mach_absolute_time() else 0;
-                            try self.observePrefillTaps(slot, offset, ane_chunk, tokens.len, is_last, tokens.len == 1);
-                            if (prof) {
-                                const t2 = std.c.mach_absolute_time();
-                                std.log.info("[{s}_prefill] path=ane chunk={d} pos={d} fwd_ms={d:.1} obs_ms={d:.1}", .{
-                                    Traits.log_tag,
-                                    ane_chunk,
-                                    pos_ptr.*,
-                                    @as(f64, @floatFromInt(t1 - t0)) / 24000.0,
-                                    @as(f64, @floatFromInt(t2 - t1)) / 24000.0,
-                                });
-                            }
-                            pos_ptr.* += @intCast(ane_chunk);
-                            offset += ane_chunk;
-                            if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null, true);
-                            continue;
-                        }
-                    }
-                }
-
-                const chunk_len = @min(eff_gpu_chunk, rem);
-                const is_last = (offset + chunk_len == tokens.len);
-                const is_sys_cp = (sys_checkpoint > 0 and offset + chunk_len == sys_checkpoint);
-                const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
-                const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
-
-                const t0 = if (prof) std.c.mach_absolute_time() else 0;
-                if (Ops.forwardIdsEx(
-                    self.eng,
-                    tokens[offset..].ptr,
-                    @intCast(chunk_len),
-                    pos_ptr.*,
-                    1,
-                    out_logits_ptr,
-                    out_argmax_ptr,
-                ) != 0) return error.NativeForwardFailed;
-                const t1 = if (prof) std.c.mach_absolute_time() else 0;
-
-                try self.observePrefillTaps(slot, offset, chunk_len, tokens.len, is_last, tokens.len == 1);
-                if (prof) {
-                    const t2 = std.c.mach_absolute_time();
-                    std.log.info("[{s}_prefill] path=gpu chunk={d} pos={d} fwd_ms={d:.1} obs_ms={d:.1}", .{
-                        Traits.log_tag,
-                        chunk_len,
-                        pos_ptr.*,
-                        @as(f64, @floatFromInt(t1 - t0)) / 24000.0,
-                        @as(f64, @floatFromInt(t2 - t1)) / 24000.0,
-                    });
-                }
-                pos_ptr.* += @intCast(chunk_len);
-                offset += chunk_len;
-                if (is_sys_cp) self.savePrefixSnapshot(slot, tokens[0..sys_checkpoint], null, null, true);
+                const consumed = try self.runSinglePrefillChunk(
+                    slot,
+                    tokens,
+                    offset,
+                    null,
+                    sys_checkpoint,
+                    pos_ptr,
+                    ane_opt,
+                    out_logits_f32,
+                    &argmax_id,
+                );
+                offset += consumed;
             }
             return @intCast(@max(argmax_id, 0));
         }
@@ -1056,8 +1085,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             );
             const l1_len: usize = if (hit_idx_opt) |idx| self.prefix_slots.slots[idx].?.tokens.len else 0;
 
-            if (slot == 0 and self.prefix_l2.isEnabled() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS) {
-                if (self.tryRestoreL2Prefix(tokens, out_logits_f32, pos_ptr, exact_first_tok, l1_len)) |l2_reused| {
+            const can_restore_l2 = self.prefix_l2.isEnabled() and
+                tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS and
+                (slot == 0 or self.slotKvFormatTag(slot) == self.slotKvFormatTag(0));
+            if (can_restore_l2) {
+                if (self.tryRestoreL2Prefix(slot, tokens, out_logits_f32, pos_ptr, exact_first_tok, l1_len)) |l2_reused| {
                     return l2_reused;
                 }
             }
@@ -1095,6 +1127,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
         fn tryRestoreL2Prefix(
             self: *Self,
+            slot: usize,
             tokens: []const u32,
             out_logits_f32: ?[]f32,
             pos_ptr: *i32,
@@ -1108,6 +1141,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const matched = loaded.tokens.len;
 
             const is_paged_l2 = (loaded.header.n_sealed_blocks > 0);
+            if (is_paged_l2 and slot != 0) return null;
             var runner_blob: []const u8 = loaded.extra_blob;
             if (is_paged_l2) {
                 if (!Ops.restorePagedL2(self.eng, self.allocator, l2, found.key_hash, loaded, &runner_blob)) return null;
@@ -1170,11 +1204,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 defer snap_raw.deinit();
                 if (snap_raw.valid_len != @as(i32, @intCast(matched))) return null;
                 const opaque_snap: Traits.KvSnapshot = @ptrCast(snap_raw);
-                if (Ops.restoreKv(self.eng, 0, opaque_snap) != 0) return null;
+                if (Ops.restoreKv(self.eng, @intCast(slot), opaque_snap) != 0) return null;
             }
             if (self.df2) |df2| {
                 if (ring_opt) |*ring| {
-                    df2.restoreRing(0, ring) catch {
+                    df2.restoreRing(slot, ring) catch {
                         Ops.resetKv(self.eng);
                         return null;
                     };
@@ -1182,8 +1216,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
             pos_ptr.* = @intCast(matched);
             metrics_mod.global.recordPrefixL2Hit();
-            std.log.info("[{s}] L2 NVMe prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+            std.log.info("[{s}] L2 NVMe prefix cache hit (slot {d}): reused {d}/{d} tokens (delta={d})", .{
                 Traits.log_tag,
+                slot,
                 matched,
                 tokens.len,
                 tokens.len - matched,
@@ -1279,7 +1314,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const sys_checkpoint = prefix_table.planSystemCheckpoint(
                 tokens,
                 offset,
-                !self.prefix_slots.isDisabled(),
+                !self.prefix_slots.isDisabled() or self.prefix_l2.isEnabled(),
                 Traits.chat_boundary,
                 if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
                 false,
@@ -1294,6 +1329,94 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
             s1.recordPrompt(tokens, next_tok);
             return next_tok;
+        }
+
+        pub fn prefillSlotChunk(
+            self: *Self,
+            slot: usize,
+            full_prompt: []const u32,
+            offset: usize,
+            max_chunk_tokens: usize,
+            out_consumed: *usize,
+            out_first_token: *u32,
+        ) !bool {
+            if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
+            if (slot > 1) return error.InvalidSlot;
+            self.flushPendingPrefixSave();
+            if (self.df2) |df2| df2.sync();
+
+            if (slot == 1) {
+                if (Ops.selectSlot(self.eng, 1) != 0) return error.NativeForwardFailed;
+            }
+            defer if (slot == 1) {
+                _ = Ops.selectSlot(self.eng, 0);
+            };
+
+            const pos_ptr: *i32 = if (slot == 0) &self.pos else &self.slot1_pos;
+            const sp = if (slot == 0) &self.spec else self.ensureSlot1Spec();
+
+            var cur_off = offset;
+            if (offset == 0) {
+                Ops.resetKv(self.eng);
+                if (self.df2) |df2| {
+                    if (slot == 0) df2.reset() else try df2.resetSlot(slot);
+                }
+                sp.reset();
+                pos_ptr.* = 0;
+                var exact_tok: ?u32 = null;
+                cur_off = self.tryRestorePrefix(slot, full_prompt, null, pos_ptr, &exact_tok);
+                self.last_cached_tokens[slot] = cur_off;
+                if (exact_tok) |ft| {
+                    sp.recordPrompt(full_prompt, ft);
+                    out_consumed.* = full_prompt.len;
+                    out_first_token.* = ft;
+                    return true;
+                }
+            }
+
+            const sys_checkpoint = prefix_table.planSystemCheckpoint(
+                full_prompt,
+                0,
+                !self.prefix_slots.isDisabled() or self.prefix_l2.isEnabled(),
+                Traits.chat_boundary,
+                if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
+                false,
+                0,
+            ).sys_checkpoint;
+
+            const has_nax = self.rt.hasNax();
+            const ane_min_tokens = runtime_config.denseAneMinChunk(Traits.ane_min_tokens, has_nax);
+            const ane_opt = if (full_prompt.len - cur_off >= ane_min_tokens and max_chunk_tokens >= ane_min_tokens)
+                self.ensureAneFfn()
+            else
+                null;
+
+            var argmax_id: i32 = 0;
+            const consumed = try self.runSinglePrefillChunk(
+                slot,
+                full_prompt,
+                cur_off,
+                @max(max_chunk_tokens, 1),
+                sys_checkpoint,
+                pos_ptr,
+                ane_opt,
+                null,
+                &argmax_id,
+            );
+            const next_off = cur_off + consumed;
+            out_consumed.* = next_off;
+            if (next_off < full_prompt.len) return false;
+
+            const next_tok: u32 = @intCast(@max(argmax_id, 0));
+            const keep_sys_only = (sys_checkpoint > 0 and
+                full_prompt.len - sys_checkpoint <= 64 and
+                self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
+            if (!keep_sys_only) {
+                self.savePrefixSnapshot(slot, full_prompt, next_tok, null, false);
+            }
+            sp.recordPrompt(full_prompt, next_tok);
+            out_first_token.* = next_tok;
+            return true;
         }
 
         const DraftProposal = struct {

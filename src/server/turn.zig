@@ -284,7 +284,7 @@ pub fn peerClosed(fd: std.posix.fd_t) bool {
 
 pub fn watchDisconnect(io: std.Io, connection: std.Io.net.Stream, req_state: *engine.RequestState) void {
     while (true) {
-        io.sleep(.fromMilliseconds(200), .awake) catch return;
+        io.sleep(.fromMilliseconds(50), .awake) catch return;
         if (peerClosed(connection.socket.handle)) {
             req_state.requestCancel();
             return;

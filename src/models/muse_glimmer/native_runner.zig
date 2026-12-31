@@ -1070,4 +1070,19 @@ test "MuseGlimmer slot 1 saves and restores Q8 L1 prefix snapshots without colli
     try std.testing.expectEqual(@as(usize, 0), r.reclaimIdleMemory());
     const tok_rebuilt = try r.prefillSlot(1, &p_full);
     try std.testing.expectEqual(tok_ref, tok_rebuilt);
+
+    // 5. Chunked prefill (`prefillSlotChunk`) on slot 1 matches monolithic cold `prefillSlot` bit-for-bit.
+    var off: usize = 0;
+    var chunk_tok: u32 = 0;
+    var chunks: usize = 0;
+    while (true) {
+        var next_off: usize = off;
+        const done = try r_ref.prefillSlotChunk(1, &p_full, off, 32, &next_off, &chunk_tok);
+        chunks += 1;
+        off = next_off;
+        if (done) break;
+    }
+    try std.testing.expectEqual(@as(usize, 4), chunks);
+    try std.testing.expectEqual(@as(usize, p_full.len), off);
+    try std.testing.expectEqual(tok_ref, chunk_tok);
 }
