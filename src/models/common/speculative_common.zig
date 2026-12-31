@@ -68,8 +68,7 @@ pub fn resolveDrafterDir(
     if (runtime_config.modelHome()) |mh| {
         candidates[0] = try std.fs.path.join(allocator, &.{ mh, slug });
     }
-    if (std.c.getenv("HOME")) |home| {
-        const h = std.mem.span(home);
+    if (runtime_config.homeDir()) |h| {
         candidates[1] = try std.fs.path.join(allocator, &.{ h, ".cache", "dmlx", "models", slug });
         candidates[2] = try std.fs.path.join(allocator, &.{ h, "models", legacy_name });
     }

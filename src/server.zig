@@ -8,7 +8,6 @@
 ///
 /// Re-exports all server sub-modules. Use `server.start()` to launch.
 const std = @import("std");
-const root = @import("root.zig");
 const memory_mod = @import("memory.zig");
 const runtime_config = @import("runtime_config.zig");
 const engine = @import("engine/root.zig");

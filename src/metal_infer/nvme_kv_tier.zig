@@ -850,12 +850,9 @@ pub const L2PrefixStore = struct {
         defer if (owned_default) |d| allocator.free(d);
         const dir_slice: []const u8 = dir_opt orelse blk: {
             if (runtime_config.prefixL2Dir()) |s| break :blk s;
-            if (std.c.getenv("HOME")) |home_raw| {
-                const home = std.mem.span(home_raw);
-                if (home.len > 0) {
-                    owned_default = try std.fmt.allocPrint(allocator, "{s}/.cache/dmlx/prefix_l2", .{home});
-                    break :blk owned_default.?;
-                }
+            if (runtime_config.homeDir()) |home| {
+                owned_default = try std.fmt.allocPrint(allocator, "{s}/.cache/dmlx/prefix_l2", .{home});
+                break :blk owned_default.?;
             }
             break :blk "/tmp/dmlx_prefix_l2";
         };

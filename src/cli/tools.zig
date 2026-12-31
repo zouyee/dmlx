@@ -7,7 +7,8 @@
 //! CLI offline tools: benchmark and convert.
 
 const std = @import("std");
-const root = @import("../root.zig");
+const generation = @import("../generation.zig");
+const model_registry = @import("../model_registry.zig");
 const benchmark_mod = @import("../benchmark.zig");
 const memory = @import("../memory.zig");
 const cli_flags = @import("../cli_flags.zig");
@@ -77,8 +78,8 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
     const config_content = try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024));
     defer allocator.free(config_content);
 
-    const arch_name = root.model_registry.detectArchitecture(config_content);
-    const loader = try root.model_registry.getLoader(arch_name);
+    const arch_name = model_registry.detectArchitecture(config_content);
+    const loader = try model_registry.getLoader(arch_name);
     var model_vtable = try loader(allocator, config_content, cmd.model_path, io);
     defer model_vtable.deinit(model_vtable.ptr, allocator);
 
@@ -105,8 +106,8 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
     };
 
     const BenchCtx = struct {
-        model: *const root.generation.ModelVTable,
-        nd: *const root.generation.NativeDecodeOps,
+        model: *const generation.ModelVTable,
+        nd: *const generation.NativeDecodeOps,
 
         fn generate(ctx: @This(), input_tokens: []const u32, output_tokens: usize) anyerror!benchmark_mod.RunMetrics {
             try ctx.nd.reset(ctx.model.ptr);

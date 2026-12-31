@@ -561,6 +561,26 @@ pub const MetalRuntime = struct {
     }
 };
 
+pub const RuntimeHandle = struct {
+    rt: *MetalRuntime,
+    owns_rt: bool,
+
+    pub fn deinit(self: RuntimeHandle, allocator: std.mem.Allocator) void {
+        if (self.owns_rt) {
+            self.rt.deinit();
+            allocator.destroy(self.rt);
+        }
+    }
+};
+
+pub fn acquireRuntime(allocator: std.mem.Allocator, shared_rt: ?*MetalRuntime) !RuntimeHandle {
+    if (shared_rt) |r| return .{ .rt = r, .owns_rt = false };
+    const owned = try allocator.create(MetalRuntime);
+    errdefer allocator.destroy(owned);
+    owned.* = try MetalRuntime.init(0.75);
+    return .{ .rt = owned, .owns_rt = true };
+}
+
 test "MetalRuntime alloc, residency heartbeat, async clear, and accounting" {
     var rt = try MetalRuntime.init(0.70);
     defer rt.deinit();

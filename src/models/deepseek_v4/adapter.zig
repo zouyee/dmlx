@@ -10,9 +10,14 @@
 const std = @import("std");
 const generation = @import("../../generation.zig");
 const native_adapter = @import("../common/native_adapter.zig");
+const kv_transaction = @import("kv_transaction.zig");
 const runner_mod = @import("runner.zig");
 
 const Dsv4NativeRunner = runner_mod.Dsv4NativeRunner;
+
+pub fn validatePackedExpertDir(allocator: std.mem.Allocator, packed_dir: []const u8) !void {
+    try kv_transaction.validatePackedExpertDir(allocator, packed_dir);
+}
 
 /// DeepSeek-V4 EOS stop token (`<|end_of_sentence|>` = 1).
 pub const dsv4_stop_tokens = [_]u32{1};

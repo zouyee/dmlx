@@ -14,6 +14,7 @@
 /// callers only need to import this module.
 const std = @import("std");
 const generation = @import("generation.zig");
+const runtime_config = @import("runtime_config.zig");
 
 const spec_common = @import("models/common/speculative_common.zig");
 const inkling2_adapter = @import("models/inkling2/adapter.zig");
@@ -96,6 +97,23 @@ pub fn detectArchitecture(config_json: []const u8) []const u8 {
         }
     }
     return "LlamaForCausalLM";
+}
+
+/// Architecture-specific preflight checks before loading tokenizer/weights.
+pub fn validateBeforeLoad(
+    allocator: std.mem.Allocator,
+    arch_name: []const u8,
+    expert_packed_dir: ?[]const u8,
+    dspark_dir: ?[]const u8,
+) !void {
+    if (!std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) return;
+    runtime_config.setDsv4PackedDirOverride(expert_packed_dir);
+    runtime_config.setDsv4DsparkDirOverride(dspark_dir);
+    const packed_dir = expert_packed_dir orelse
+        runtime_config.dsv4PackedDir() orelse
+        return error.MissingExpertPackedDir;
+    try deepseek_v4_adapter.validatePackedExpertDir(allocator, packed_dir);
+    std.log.info("Native packed experts validated before tokenizer/model load: {s}", .{packed_dir});
 }
 
 pub const RegistryError = error{

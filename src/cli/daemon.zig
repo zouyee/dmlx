@@ -7,7 +7,8 @@
 //! CLI daemon management, config, status/stop/logs, ask, and setup wizard.
 
 const std = @import("std");
-const root = @import("../root.zig");
+const runtime_config = @import("../runtime_config.zig");
+const json_util = @import("../json_util.zig");
 const catalog = @import("../catalog.zig");
 const pull_mod = @import("../pull.zig");
 const doctor_mod = @import("../doctor.zig");
@@ -196,7 +197,7 @@ pub fn runStop(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const
 }
 
 fn serverLogPath(allocator: std.mem.Allocator) ![]u8 {
-    const home = root.runtime_config.homeDir() orelse return error.NoHome;
+    const home = runtime_config.homeDir() orelse return error.NoHome;
     return std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "server.log" });
 }
 
@@ -335,9 +336,9 @@ pub fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const 
         return 1;
     }
 
-    const escaped = try root.json_util.jsonEscapeAlloc(allocator, prompt_buf.items);
+    const escaped = try json_util.jsonEscapeAlloc(allocator, prompt_buf.items);
     defer allocator.free(escaped);
-    const escaped_r = try root.json_util.jsonEscapeAlloc(allocator, reasoning);
+    const escaped_r = try json_util.jsonEscapeAlloc(allocator, reasoning);
     defer allocator.free(escaped_r);
     const payload = try std.fmt.allocPrint(
         allocator,
@@ -402,11 +403,11 @@ fn extractFirstChoiceText(val: std.json.Value) ?[]const u8 {
 fn expandTilde(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     const trimmed = if (raw.len > 1) std.mem.trimEnd(u8, raw, "/") else raw;
     if (std.mem.eql(u8, trimmed, "~")) {
-        const home = root.runtime_config.homeDir() orelse return error.NoHome;
+        const home = runtime_config.homeDir() orelse return error.NoHome;
         return allocator.dupe(u8, home);
     }
     if (std.mem.startsWith(u8, trimmed, "~/")) {
-        const home = root.runtime_config.homeDir() orelse return error.NoHome;
+        const home = runtime_config.homeDir() orelse return error.NoHome;
         return std.fs.path.join(allocator, &.{ home, trimmed[2..] });
     }
     return allocator.dupe(u8, trimmed);

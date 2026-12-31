@@ -6,12 +6,11 @@
 
 /// Server state and model loading.
 const std = @import("std");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const memory_mod = @import("../memory.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const generation_mod = @import("../generation.zig");
 const engine = @import("../engine/root.zig");
-const dsv4_kv = @import("../models/deepseek_v4/kv_transaction.zig");
 const runtime_config = @import("../runtime_config.zig");
 const gguf_mod = @import("../native_loader/gguf.zig");
 const config_mod = @import("config.zig");
@@ -119,9 +118,9 @@ pub const ServerState = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     vtable: ModelVTable,
-    tokenizer_strategy: root.tokenizer.TokenizerStrategy,
-    tokenizer_backend: *root.tokenizer.BpeTokenizer,
-    chat_template: root.tokenizer.ChatTemplate,
+    tokenizer_strategy: tokenizer_mod.TokenizerStrategy,
+    tokenizer_backend: *tokenizer_mod.BpeTokenizer,
+    chat_template: tokenizer_mod.ChatTemplate,
     model_name: []const u8,
     speculative_mtp: ?usize,
     speculative_active: bool = false,
@@ -183,7 +182,7 @@ pub const ServerState = struct {
         return fresh;
     }
 
-    pub fn stopProtocol(self: *const ServerState) root.generation.StopProtocol {
+    pub fn stopProtocol(self: *const ServerState) generation_mod.StopProtocol {
         if (self.vtable.lifecycle) |lc| return lc.protocol;
         return .{};
     }
@@ -249,15 +248,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     // 2. Detect architecture
     const arch_name = if (is_direct_gguf) "GenericGguf" else detectArchitecture(config_content);
     std.log.info("Detected architecture: {s}", .{arch_name});
-    if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
-        runtime_config.setDsv4PackedDirOverride(config.expert_packed_dir);
-        runtime_config.setDsv4DsparkDirOverride(config.dspark_dir);
-        const packed_dir = config.expert_packed_dir orelse
-            runtime_config.dsv4PackedDir() orelse
-            return error.MissingExpertPackedDir;
-        try dsv4_kv.validatePackedExpertDir(allocator, packed_dir);
-        std.log.info("Native packed experts validated before tokenizer/model load: {s}", .{packed_dir});
-    }
+    try model_registry_mod.validateBeforeLoad(allocator, arch_name, config.expert_packed_dir, config.dspark_dir);
     const model_name = try allocator.dupe(u8, arch_name);
     errdefer allocator.free(model_name);
 
@@ -266,9 +257,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ tok_dir, "tokenizer.json" });
     defer allocator.free(tokenizer_path);
 
-    const tokenizer_backend = try allocator.create(root.tokenizer.BpeTokenizer);
+    const tokenizer_backend = try allocator.create(tokenizer_mod.BpeTokenizer);
     errdefer allocator.destroy(tokenizer_backend);
-    tokenizer_backend.* = root.tokenizer.BpeTokenizer.init(allocator);
+    tokenizer_backend.* = tokenizer_mod.BpeTokenizer.init(allocator);
     errdefer tokenizer_backend.deinit();
     tokenizer_backend.loadFromFile(io, tokenizer_path) catch |err| {
         std.log.err("Cannot load tokenizer {s}: {}", .{ tokenizer_path, err });
@@ -276,7 +267,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     };
 
     // 4. Chat template
-    var chat_template = root.tokenizer.ChatTemplate.fromModelConfig(allocator, arch_name, config_content);
+    var chat_template = tokenizer_mod.ChatTemplate.fromModelConfig(allocator, arch_name, config_content);
     if (runtime_config.chatEmptyThinkEnabled()) {
         chat_template.empty_think = true;
     }

@@ -19,7 +19,7 @@
 //!    purge on barge-in.
 
 const std = @import("std");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
 const state_mod = @import("state.zig");
 const engine = @import("../engine/root.zig");
@@ -282,7 +282,7 @@ fn emitCancelledUnstartedResponse(sink: proto.OutSink, allocator: std.mem.Alloca
 
 fn encodeOmniSystemTokens(
     allocator: std.mem.Allocator,
-    tokenizer: root.tokenizer.TokenizerStrategy,
+    tokenizer: tokenizer_mod.TokenizerStrategy,
     instructions: []const u8,
     tools_prompt: ?[]const u8,
     trailing_nl_after_tools: bool,
@@ -766,7 +766,7 @@ const DuplexWorkerContext = struct {
             coordinator: *TurnCoordinator,
             rt_ops: *const generation.RealtimeOps,
             rt_sess: generation.RealtimeSessionHandle,
-            detok: root.tokenizer.StreamingDetokenizer,
+            detok: tokenizer_mod.StreamingDetokenizer,
             resp_id: u64,
             has_tools: bool,
             model_family: tool_calling.ModelFamily,
@@ -911,7 +911,7 @@ const DuplexWorkerContext = struct {
             .coordinator = self.coordinator,
             .rt_ops = rt_ops,
             .rt_sess = rt_sess,
-            .detok = root.tokenizer.StreamingDetokenizer.init(allocator, tokenizer),
+            .detok = tokenizer_mod.StreamingDetokenizer.init(allocator, tokenizer),
             .resp_id = job.resp_id,
             .has_tools = job.tools_prompt != null,
             .model_family = tool_calling.detectFamily(state.model_name),

@@ -6,7 +6,6 @@
 
 /// HTTP request handling.
 const std = @import("std");
-const root = @import("../root.zig");
 const memory_mod = @import("../memory.zig");
 const runtime_config = @import("../runtime_config.zig");
 const json_util = @import("../json_util.zig");

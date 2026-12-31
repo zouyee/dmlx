@@ -6,7 +6,7 @@
 
 /// OpenAI-compatible chat completion handler.
 const std = @import("std");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const generation_mod = @import("../generation.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 const engine = @import("../engine/root.zig");
@@ -575,7 +575,7 @@ fn tokenizeMessages(
     empty_think_override: ?bool,
 ) ![]u32 {
     const family = toolFamily(state, state.model_name);
-    var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
+    var messages = std.ArrayList(tokenizer_mod.ChatMessage).empty;
     defer messages.deinit(allocator);
     var owned = std.ArrayList([]const u8).empty;
     defer {
@@ -732,10 +732,10 @@ pub fn isThinkingDisabledWith(state: *const ServerState, empty_think_override: ?
     if (empty_think) return true;
     const eff = req_effort orelse state.chat_template.reasoning_effort;
     return switch (state.chat_template.template_type) {
-        .qwen4 => std.mem.eql(u8, root.tokenizer.ChatTemplate.qwen4EffortLevel(eff, empty_think), "off"),
-        .inkling => std.mem.eql(u8, root.tokenizer.ChatTemplate.inklingEffortLevel(eff) orelse "0.9", "0"),
-        .muse_glimmer => root.tokenizer.ChatTemplate.museThinkingOff(eff, empty_think),
-        .gemma4 => !root.tokenizer.ChatTemplate.gemma4ThinkingEnabled(eff, empty_think),
+        .qwen4 => std.mem.eql(u8, tokenizer_mod.ChatTemplate.qwen4EffortLevel(eff, empty_think), "off"),
+        .inkling => std.mem.eql(u8, tokenizer_mod.ChatTemplate.inklingEffortLevel(eff) orelse "0.9", "0"),
+        .muse_glimmer => tokenizer_mod.ChatTemplate.museThinkingOff(eff, empty_think),
+        .gemma4 => !tokenizer_mod.ChatTemplate.gemma4ThinkingEnabled(eff, empty_think),
         else => false,
     };
 }

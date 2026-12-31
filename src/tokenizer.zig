@@ -12,6 +12,7 @@ pub const chat_template = @import("tokenizer/chat_template.zig");
 pub const streaming = @import("tokenizer/streaming.zig");
 
 const std = @import("std");
+const runtime_config = @import("runtime_config.zig");
 
 pub const TokenizerStrategy = interface.TokenizerStrategy;
 pub const TokenPieces = interface.TokenPieces;
@@ -46,8 +47,7 @@ pub fn sharedRealQwenTestTokenizer(io: std.Io) !TokenizerStrategy {
                     if (std.Io.Dir.cwd().access(io, s, .{})) |_| break :blk s else |_| {}
                 }
             }
-            if (std.c.getenv("HOME")) |h| {
-                const home = std.mem.span(h);
+            if (runtime_config.homeDir()) |home| {
                 const rels = [_][]const u8{
                     "models/Qwen3.8-27B-4bit/tokenizer.json",
                     ".cache/dmlx/models/Qwen3.8-27B-4bit/tokenizer.json",

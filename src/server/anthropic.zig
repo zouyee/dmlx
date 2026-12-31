@@ -6,7 +6,7 @@
 
 /// Anthropic Messages API compatibility.
 const std = @import("std");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const generation_mod = @import("../generation.zig");
 const engine = @import("../engine/root.zig");
 const config_mod = @import("config.zig");
@@ -432,7 +432,7 @@ pub fn handleAnthropicMessages(
 
     // Map Anthropic messages to internal format. Content may be a string or
     // an array of text/tool_use/tool_result blocks.
-    var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
+    var messages = std.ArrayList(tokenizer_mod.ChatMessage).empty;
     defer messages.deinit(allocator);
 
     if (root_obj.get("system")) |sys| {

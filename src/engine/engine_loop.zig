@@ -10,7 +10,7 @@ const generation_mod = @import("../generation.zig");
 const request_state = @import("request_state.zig");
 const request_queue = @import("request_queue.zig");
 const completion_signal = @import("completion_signal.zig");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const grammar = @import("../grammar/mod.zig");
 const memory_mod = @import("../memory.zig");
 const runtime_config = @import("../runtime_config.zig");
@@ -76,7 +76,7 @@ pub const EngineConfig = struct {
     allocator: std.mem.Allocator,
     request_queue: *RequestQueue,
     model: ModelVTable,
-    tokenizer: root.tokenizer.TokenizerStrategy,
+    tokenizer: tokenizer_mod.TokenizerStrategy,
     speculative_mtp: ?usize = null,
     spec_max_batch: ?usize = null,
     system_pressure: ?*const std.atomic.Value(u8) = null,
@@ -87,7 +87,7 @@ pub const EngineLoop = struct {
     allocator: std.mem.Allocator,
     request_queue: *RequestQueue,
     model: ModelVTable,
-    tokenizer: root.tokenizer.TokenizerStrategy,
+    tokenizer: tokenizer_mod.TokenizerStrategy,
     running: std.atomic.Value(bool),
     pending_serial: std.ArrayList(*RequestState) = .empty,
     pending_head: usize = 0,
@@ -1209,7 +1209,7 @@ test "requestPhases splits queue, prefill and decode" {
 test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefill with active decode" {
     const allocator = std.testing.allocator;
 
-    var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var tok_backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
     try tok_backend.loadFromJson(
         \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"<eos>":5},"merges":[]}}
@@ -1370,7 +1370,7 @@ test "EngineLoop continuous batching scales to B=8 and interleaves chunked prefi
 test "EngineLoop binds CancelProbe during prefill and aborts promptly on RequestCancelled" {
     const allocator = std.testing.allocator;
 
-    var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var tok_backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
     try tok_backend.loadFromJson(
         \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"<eos>":2},"merges":[]}}
@@ -1463,7 +1463,7 @@ test "EngineLoop binds CancelProbe during prefill and aborts promptly on Request
 test "EngineLoop admission reserve prevents burst over-admission past wired_cap" {
     const allocator = std.testing.allocator;
 
-    var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var tok_backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
     try tok_backend.loadFromJson(
         \\{"model":{"type":"BPE","vocab":{"a":0,"<eos>":1},"merges":[]}}
@@ -1534,7 +1534,7 @@ test "EngineLoop.selectBatchSlot preserves prefix affinity across concurrent age
 test "EngineLoop reclaims cancelled slot 0 before admitting next queued prompt" {
     const allocator = std.testing.allocator;
 
-    var tok_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var tok_backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer tok_backend.deinit();
     try tok_backend.loadFromJson(
         \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"<eos>":3},"merges":[]}}

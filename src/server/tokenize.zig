@@ -19,10 +19,10 @@
 /// Response: {"tokens": [id, ...], "count": N}
 /// Errors:   OpenAI-style {"error":{...,"type":"invalid_request_error",...}}
 const std = @import("std");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const utils_mod = @import("utils.zig");
 
-const TokenizerStrategy = root.tokenizer.TokenizerStrategy;
+const TokenizerStrategy = tokenizer_mod.TokenizerStrategy;
 
 /// Cheap DoS guard: reject text payloads above 1MB.
 pub const max_text_bytes: usize = 1024 * 1024;
@@ -141,15 +141,15 @@ const bpe_test_json =
     \\}
 ;
 
-fn testStrategy(allocator: std.mem.Allocator, backend: *root.tokenizer.BpeTokenizer) !TokenizerStrategy {
-    backend.* = root.tokenizer.BpeTokenizer.init(allocator);
+fn testStrategy(allocator: std.mem.Allocator, backend: *tokenizer_mod.BpeTokenizer) !TokenizerStrategy {
+    backend.* = tokenizer_mod.BpeTokenizer.init(allocator);
     try backend.loadFromJson(bpe_test_json);
     return backend.asStrategy();
 }
 
 test "handleTokenizeRequest encodes raw text with no specials by default" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
 
@@ -163,7 +163,7 @@ test "handleTokenizeRequest encodes raw text with no specials by default" {
 
 test "handleTokenizeRequest add_special adds BOS/EOS when the tokenizer defines them" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
 
@@ -176,7 +176,7 @@ test "handleTokenizeRequest add_special adds BOS/EOS when the tokenizer defines 
 
 test "handleTokenizeRequest rejects missing or non-string text" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
 
@@ -194,7 +194,7 @@ test "handleTokenizeRequest rejects missing or non-string text" {
 
 test "handleTokenizeRequest rejects text above the 1MB cap" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
 
@@ -212,7 +212,7 @@ test "handleTokenizeRequest rejects text above the 1MB cap" {
 
 test "handleTokenizeRequest matches the real Qwen tokenizer (golden parity)" {
     const allocator = std.testing.allocator;
-    const strategy = try root.tokenizer.sharedRealQwenTestTokenizer(std.testing.io);
+    const strategy = try tokenizer_mod.sharedRealQwenTestTokenizer(std.testing.io);
 
     // Golden ids from tests/golden/qwen38_tokenizer_parity.json (HF tokenizers).
     const result = try handleTokenizeRequest(allocator, strategy, "{\"text\":\"Hello world\"}");

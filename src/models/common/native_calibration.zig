@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const memory_mod = @import("../../memory.zig");
+const runtime_config = @import("../../runtime_config.zig");
 
 pub const MAX_BATCH: usize = 16;
 pub const MAX_DRAFT: usize = 7;
@@ -612,11 +613,8 @@ fn buildDefaultCachePath(allocator: std.mem.Allocator, hw_sig: []const u8, model
             const s = std.mem.span(xdg);
             if (s.len > 0) break :blk s;
         }
-        if (std.c.getenv("HOME")) |home| {
-            const h = std.mem.span(home);
-            if (h.len > 0) {
-                break :blk std.fmt.bufPrint(&base_buf, "{s}/.cache", .{h}) catch return null;
-            }
+        if (runtime_config.homeDir()) |h| {
+            break :blk std.fmt.bufPrint(&base_buf, "{s}/.cache", .{h}) catch return null;
         }
         return null;
     };

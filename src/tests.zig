@@ -171,8 +171,8 @@ test {
     _ = @import("catalog.zig");
     _ = @import("connect.zig");
     _ = @import("gpu_lock.zig");
-    _ = @import("engine/dual_sam.zig");
-    _ = @import("engine/mtp_depth_controller.zig");
+    _ = @import("models/common/dual_sam.zig");
+    _ = @import("models/common/mtp_depth_controller.zig");
     _ = @import("engine/request_queue.zig");
     _ = @import("models/common/draft_tree.zig");
     _ = @import("models/inkling2/native_runner.zig");

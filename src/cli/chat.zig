@@ -7,7 +7,11 @@
 //! CLI interactive chat subcommand for all supported model families.
 
 const std = @import("std");
-const root = @import("../root.zig");
+const generation = @import("../generation.zig");
+const model_registry = @import("../model_registry.zig");
+const runtime_config = @import("../runtime_config.zig");
+const sampling = @import("../sampling.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const memory = @import("../memory.zig");
 const cli_flags = @import("../cli_flags.zig");
 
@@ -132,26 +136,26 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
     const config_content = try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024));
     defer allocator.free(config_content);
 
-    if (cmd.expert_packed_dir) |d| root.runtime_config.setDsv4PackedDirOverride(d);
-    if (cmd.dspark_dir) |d| root.runtime_config.setDsv4DsparkDirOverride(d);
+    if (cmd.expert_packed_dir) |d| runtime_config.setDsv4PackedDirOverride(d);
+    if (cmd.dspark_dir) |d| runtime_config.setDsv4DsparkDirOverride(d);
 
     if (cmd.images.len > 0) {
         std.log.err("dmlx chat does not support --image yet; use `dmlx serve` + `/v1/chat/completions` for multimodal image input", .{});
         return error.VisionNotSupported;
     }
 
-    const arch_name = root.model_registry.detectArchitecture(config_content);
+    const arch_name = model_registry.detectArchitecture(config_content);
     try runVTableChat(allocator, io, cmd, config_content, arch_name, defaultEosForArch(arch_name));
 }
 
-fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, max_kv_size: memory.MaxKvSize, io: std.Io) void {
+fn configureVTableLifecycle(vtable: *const generation.ModelVTable, max_kv_size: memory.MaxKvSize, io: std.Io) void {
     const lc = vtable.lifecycle orelse return;
     const model_max_pos: usize = if (vtable.config.max_position_embeddings > 0) vtable.config.max_position_embeddings else 131_072;
     const effective_max_seq: usize = switch (max_kv_size) {
         .explicit => |n| @min(n, model_max_pos),
         .auto => model_max_pos,
     };
-    const kv_pol = root.runtime_config.kvQuantPolicy(null, null);
+    const kv_pol = runtime_config.kvQuantPolicy(null, null);
     if (lc.configureKvQuant) |cfg_kv| {
         cfg_kv(vtable.ptr, kv_pol.bits, kv_pol.group_size, effective_max_seq);
     }
@@ -170,24 +174,24 @@ fn runVTableChat(
 ) !void {
     const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ cmd.model_path, "tokenizer.json" });
     defer allocator.free(tokenizer_path);
-    var tokenizer_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var tokenizer_backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer tokenizer_backend.deinit();
     try tokenizer_backend.loadFromFile(io, tokenizer_path);
     const tokenizer = tokenizer_backend.asStrategy();
 
-    const loader = try root.model_registry.getLoader(arch_name);
+    const loader = try model_registry.getLoader(arch_name);
     var vtable = try loader(allocator, config_content, cmd.model_path, io);
     defer vtable.deinit(vtable.ptr, allocator);
     configureVTableLifecycle(&vtable, cmd.max_kv_size, io);
 
     const nd = vtable.native_decode orelse return error.NativeDecodeUnavailable;
 
-    var chat_template = root.tokenizer.ChatTemplate.fromModelConfig(allocator, arch_name, config_content);
+    var chat_template = tokenizer_mod.ChatTemplate.fromModelConfig(allocator, arch_name, config_content);
     var prompt_tokens: []u32 = undefined;
     if (cmd.raw) {
         prompt_tokens = try tokenizer.encode(cmd.prompt, false, allocator);
     } else {
-        var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
+        var messages = std.ArrayList(tokenizer_mod.ChatMessage).empty;
         defer messages.deinit(allocator);
         if (cmd.system_prompt) |sp| {
             if (sp.len > 0) try messages.append(allocator, .{ .role = "system", .content = sp });
@@ -220,12 +224,12 @@ fn runVTableChat(
     try nd.reset(vtable.ptr);
     var next_tok = try nd.forward(vtable.ptr, prompt_tokens, logits_buf);
     if (!greedy) {
-        next_tok = root.sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
+        next_tok = sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
     }
 
-    var spec_out: [root.generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+    var spec_out: [generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
     outer: while (generated.items.len < cmd.max_tokens) {
-        if (root.generation.isStopToken(next_tok, effective_stops)) break;
+        if (generation.isStopToken(next_tok, effective_stops)) break;
         try generated.append(allocator, next_tok);
         if (generated.items.len >= cmd.max_tokens) break;
         const spec_emit: ?usize = if (greedy and nd.stepSpeculative != null)
@@ -242,7 +246,7 @@ fn runVTableChat(
         if (spec_emit) |n_emit| {
             if (n_emit == 0) break;
             for (spec_out[0 .. n_emit - 1]) |tok| {
-                if (root.generation.isStopToken(tok, effective_stops)) break :outer;
+                if (generation.isStopToken(tok, effective_stops)) break :outer;
                 try generated.append(allocator, tok);
                 if (generated.items.len >= cmd.max_tokens) break :outer;
             }
@@ -251,7 +255,7 @@ fn runVTableChat(
             const one = [_]u32{next_tok};
             next_tok = try nd.forward(vtable.ptr, &one, logits_buf);
             if (!greedy) {
-                next_tok = root.sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
+                next_tok = sampling.sampleFastF32(logits_buf.?, temp, cmd.top_k, cmd.top_p, prng.random());
             }
         }
     }

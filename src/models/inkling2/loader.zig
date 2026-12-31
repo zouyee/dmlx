@@ -12,20 +12,7 @@ pub const LoadError = error{
     UnsupportedArchitecture,
 };
 
-pub const VisionConfig = struct {
-    text_hidden_size: u32 = 2304,
-    temporal_patch_size: u32 = 2,
-    native_patch_size: u32 = 20,
-    adapter_merge_size: u32 = 2,
-    projection_hidden_dim: u32 = 4096,
-    projector_bias: bool = false,
-    hidden_size: u32 = 1024,
-    num_hidden_layers: u32 = 23,
-    num_attention_heads: u32 = 16,
-    mlp_ratio: f32 = 4.0,
-    posemb_grid_size: u32 = 32,
-    layer_norm_eps: f32 = 1e-5,
-};
+pub const VisionConfig = @import("../../vision/inkling2_vit_native.zig").VisionConfig;
 
 pub const Inkling2Config = struct {
     allocator: std.mem.Allocator,

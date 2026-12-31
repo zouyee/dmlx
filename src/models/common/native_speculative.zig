@@ -15,8 +15,8 @@
 
 const std = @import("std");
 const generation = @import("../../generation.zig");
-const dual_sam_mod = @import("../../engine/dual_sam.zig");
-const mtp_ctrl = @import("../../engine/mtp_depth_controller.zig");
+const dual_sam_mod = @import("dual_sam.zig");
+const mtp_ctrl = @import("mtp_depth_controller.zig");
 const metrics_mod = @import("../../metrics.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const sampling_mod = @import("../../sampling.zig");

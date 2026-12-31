@@ -21,12 +21,12 @@
 ///            "model":"<id>","usage":{"prompt_tokens":N,"total_tokens":N}}
 /// Errors:   OpenAI-style {"error":{...}} bodies.
 const std = @import("std");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const utils_mod = @import("utils.zig");
 const json_util = @import("../json_util.zig");
 const metrics_mod = @import("../metrics.zig");
 
-const TokenizerStrategy = root.tokenizer.TokenizerStrategy;
+const TokenizerStrategy = tokenizer_mod.TokenizerStrategy;
 
 /// Cheap DoS guards: at most 32 inputs per request, 1MB of text total.
 pub const max_batch_items: usize = 32;
@@ -234,8 +234,8 @@ const bpe_test_json =
     \\}
 ;
 
-fn testStrategy(allocator: std.mem.Allocator, backend: *root.tokenizer.BpeTokenizer) !TokenizerStrategy {
-    backend.* = root.tokenizer.BpeTokenizer.init(allocator);
+fn testStrategy(allocator: std.mem.Allocator, backend: *tokenizer_mod.BpeTokenizer) !TokenizerStrategy {
+    backend.* = tokenizer_mod.BpeTokenizer.init(allocator);
     try backend.loadFromJson(bpe_test_json);
     return backend.asStrategy();
 }
@@ -256,7 +256,7 @@ fn mockRunner() EmbedRunner {
 
 test "embeddings: single string input, float format, response shape" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
     const runner = mockRunner();
@@ -286,7 +286,7 @@ test "embeddings: single string input, float format, response shape" {
 
 test "embeddings: batch input, indices and usage sum" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
     const runner = mockRunner();
@@ -309,7 +309,7 @@ test "embeddings: batch input, indices and usage sum" {
 
 test "embeddings: base64 encoding_format returns LE f32 bytes" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
     const runner = mockRunner();
@@ -334,7 +334,7 @@ test "embeddings: base64 encoding_format returns LE f32 bytes" {
 
 test "embeddings: validation errors" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
     const runner = mockRunner();
@@ -410,7 +410,7 @@ test "embeddings: validation errors" {
 
 test "embeddings: model without embed op gets 501" {
     const allocator = std.testing.allocator;
-    var backend: root.tokenizer.BpeTokenizer = undefined;
+    var backend: tokenizer_mod.BpeTokenizer = undefined;
     defer backend.deinit();
     const strategy = try testStrategy(allocator, &backend);
     const r = try handleEmbeddingsRequest(allocator, strategy, null, "m", "{\"input\":\"hello\"}");

@@ -13,7 +13,6 @@ const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
 const st_mod = @import("../native_loader/safetensors.zig");
 const vit_ane_mod = @import("vit_ane.zig");
-const nw = @import("../models/common/native_weights.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -183,7 +182,7 @@ const QwenVitScratch = struct {
 
 pub const QwenVitNative = struct {
     allocator: std.mem.Allocator,
-    rt_handle: nw.RuntimeHandle,
+    rt_handle: rt_mod.RuntimeHandle,
     rt: *MetalRuntime,
     mm: MmContext,
     cfg: QwenVitConfig,
@@ -207,7 +206,7 @@ pub const QwenVitNative = struct {
         const self = try allocator.create(QwenVitNative);
         errdefer allocator.destroy(self);
 
-        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        const rt_handle = try rt_mod.acquireRuntime(allocator, shared_rt);
         errdefer rt_handle.deinit(allocator);
         const rt = rt_handle.rt;
 

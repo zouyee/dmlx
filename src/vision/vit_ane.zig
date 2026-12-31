@@ -21,51 +21,12 @@ const memory = @import("../memory.zig");
 const runtime_config = @import("../runtime_config.zig");
 const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
+const ane_backend = @import("../metal_infer/vit_ane.zig");
 
 const Buf = rt_mod.Buf;
 const MmContext = mm_mod.MmContext;
-
-comptime {
-    _ = @import("../metal_infer/vit_ane.zig");
-}
-
-const DmlxVitAne = opaque {};
-const DmlxVitAneMlp = opaque {};
-
-extern fn dmlx_vit_ane_available() c_int;
-extern fn dmlx_vit_ane_create(in_dim: u32, out_dim: u32, bucket_rows: u32, chip_mode: c_int) ?*DmlxVitAne;
-extern fn dmlx_vit_ane_destroy(ctx: *DmlxVitAne) void;
-extern fn dmlx_vit_ane_linear_f32(
-    ctx: *DmlxVitAne,
-    x_f32: [*]const f32,
-    w_raw: *const anyopaque,
-    w_is_bf16: c_int,
-    bias_opt: ?*const anyopaque,
-    out_f32: [*]f32,
-    M: u32,
-    add_residual: c_int,
-) c_int;
-extern fn dmlx_vit_ane_mlp_create(
-    hidden_dim: u32,
-    inter_dim: u32,
-    bucket_rows: u32,
-    act_kind: c_int,
-    chip_mode: c_int,
-) ?*DmlxVitAneMlp;
-extern fn dmlx_vit_ane_mlp_destroy(ctx: *DmlxVitAneMlp) void;
-extern fn dmlx_vit_ane_mlp_f32(
-    ctx: *DmlxVitAneMlp,
-    x_f32: [*]const f32,
-    w1_raw: *const anyopaque,
-    w1_is_bf16: c_int,
-    b1_opt: ?*const anyopaque,
-    w2_raw: *const anyopaque,
-    w2_is_bf16: c_int,
-    b2_opt: ?*const anyopaque,
-    out_f32: [*]f32,
-    M: u32,
-    add_residual: c_int,
-) c_int;
+const DmlxVitAne = ane_backend.DmlxVitAne;
+const DmlxVitAneMlp = ane_backend.DmlxVitAneMlp;
 
 /// Apple Silicon ANE execution mode by chip generation (Anemll Forge convention).
 pub const AneChipMode = enum(c_int) {
@@ -132,7 +93,7 @@ pub fn detectHostChipMode() AneChipMode {
 }
 
 pub fn isAneAvailable() bool {
-    return dmlx_vit_ane_available() != 0;
+    return ane_backend.dmlx_vit_ane_available() != 0;
 }
 
 /// Single-shape resident ANE fp16 linear projection engine.
@@ -144,7 +105,7 @@ pub const VitAneLinear = struct {
 
     pub fn init(in_dim: u32, out_dim: u32, bucket_rows: u32, mode: AneChipMode) !VitAneLinear {
         if (mode == .unsupported) return error.AneUnsupported;
-        const h = dmlx_vit_ane_create(in_dim, out_dim, bucket_rows, @intFromEnum(mode)) orelse return error.AneCreateFailed;
+        const h = ane_backend.dmlx_vit_ane_create(in_dim, out_dim, bucket_rows, @intFromEnum(mode)) orelse return error.AneCreateFailed;
         return .{
             .handle = h,
             .in_dim = in_dim,
@@ -154,7 +115,7 @@ pub const VitAneLinear = struct {
     }
 
     pub fn deinit(self: *VitAneLinear) void {
-        dmlx_vit_ane_destroy(self.handle);
+        ane_backend.dmlx_vit_ane_destroy(self.handle);
     }
 
     pub fn forwardRaw(
@@ -167,7 +128,7 @@ pub const VitAneLinear = struct {
         M: u32,
         add_residual: bool,
     ) !void {
-        const rc = dmlx_vit_ane_linear_f32(
+        const rc = ane_backend.dmlx_vit_ane_linear_f32(
             self.handle,
             x_f32,
             w_raw,
@@ -207,7 +168,7 @@ pub const VitAneMlp = struct {
 
     pub fn init(hidden_dim: u32, inter_dim: u32, bucket_rows: u32, act_kind: c_int, mode: AneChipMode) !VitAneMlp {
         if (mode == .unsupported) return error.AneUnsupported;
-        const h = dmlx_vit_ane_mlp_create(hidden_dim, inter_dim, bucket_rows, act_kind, @intFromEnum(mode)) orelse return error.AneCreateFailed;
+        const h = ane_backend.dmlx_vit_ane_mlp_create(hidden_dim, inter_dim, bucket_rows, act_kind, @intFromEnum(mode)) orelse return error.AneCreateFailed;
         return .{
             .handle = h,
             .hidden_dim = hidden_dim,
@@ -217,7 +178,7 @@ pub const VitAneMlp = struct {
     }
 
     pub fn deinit(self: *VitAneMlp) void {
-        dmlx_vit_ane_mlp_destroy(self.handle);
+        ane_backend.dmlx_vit_ane_mlp_destroy(self.handle);
     }
 
     pub fn forwardRaw(
@@ -233,7 +194,7 @@ pub const VitAneMlp = struct {
         M: u32,
         add_residual: bool,
     ) !void {
-        const rc = dmlx_vit_ane_mlp_f32(
+        const rc = ane_backend.dmlx_vit_ane_mlp_f32(
             self.handle,
             x_f32,
             w1_raw,

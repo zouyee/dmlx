@@ -23,25 +23,8 @@ pub const TensorStore = ts_mod.TensorStore;
 pub const DequantPolicy = ts_mod.DequantPolicy;
 pub const LinearSpec = ts_mod.LinearSpec;
 
-pub const RuntimeHandle = struct {
-    rt: *MetalRuntime,
-    owns_rt: bool,
-
-    pub fn deinit(self: RuntimeHandle, allocator: std.mem.Allocator) void {
-        if (self.owns_rt) {
-            self.rt.deinit();
-            allocator.destroy(self.rt);
-        }
-    }
-};
-
-pub fn acquireRuntime(allocator: std.mem.Allocator, shared_rt: ?*MetalRuntime) !RuntimeHandle {
-    if (shared_rt) |r| return .{ .rt = r, .owns_rt = false };
-    const owned = try allocator.create(MetalRuntime);
-    errdefer allocator.destroy(owned);
-    owned.* = try MetalRuntime.init(0.75);
-    return .{ .rt = owned, .owns_rt = true };
-}
+pub const RuntimeHandle = rt_mod.RuntimeHandle;
+pub const acquireRuntime = rt_mod.acquireRuntime;
 
 pub const WeightKind = enum(i32) {
     q4_g64 = 0,

@@ -15,16 +15,28 @@ const mm_mod = @import("../metal_infer/multimodal_native.zig");
 const st_mod = @import("../native_loader/safetensors.zig");
 const vit_ane_mod = @import("vit_ane.zig");
 const qwen_vit = @import("qwen_vit_native.zig");
-const ink_cfg_mod = @import("../models/inkling2/loader.zig");
-const nw = @import("../models/common/native_weights.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
 const MmContext = mm_mod.MmContext;
 const FdPool = st_mod.FdPool;
-const VisionConfig = ink_cfg_mod.VisionConfig;
 const NativeLinear = qwen_vit.NativeLinear;
 const loadRaw = qwen_vit.loadRaw;
+
+pub const VisionConfig = struct {
+    text_hidden_size: u32 = 2304,
+    temporal_patch_size: u32 = 2,
+    native_patch_size: u32 = 20,
+    adapter_merge_size: u32 = 2,
+    projection_hidden_dim: u32 = 4096,
+    projector_bias: bool = false,
+    hidden_size: u32 = 1024,
+    num_hidden_layers: u32 = 23,
+    num_attention_heads: u32 = 16,
+    mlp_ratio: f32 = 4.0,
+    posemb_grid_size: u32 = 32,
+    layer_norm_eps: f32 = 1e-5,
+};
 
 const NativeInkBlock = struct {
     norm1_w: Buf = .{},
@@ -80,7 +92,7 @@ const InkScratch = struct {
 
 pub const Inkling2VitNative = struct {
     allocator: std.mem.Allocator,
-    rt_handle: nw.RuntimeHandle,
+    rt_handle: rt_mod.RuntimeHandle,
     rt: *MetalRuntime,
     mm: MmContext,
     cfg: VisionConfig,
@@ -106,7 +118,7 @@ pub const Inkling2VitNative = struct {
         const self = try allocator.create(Inkling2VitNative);
         errdefer allocator.destroy(self);
 
-        const rt_handle = try nw.acquireRuntime(allocator, shared_rt);
+        const rt_handle = try rt_mod.acquireRuntime(allocator, shared_rt);
         errdefer rt_handle.deinit(allocator);
         const rt = rt_handle.rt;
 
@@ -410,27 +422,13 @@ test "Inkling2VitNative zero-MLX real Inkling-2-Mini checkpoint smoke test" {
     const model_dir = try std.fmt.allocPrint(alloc, "{s}/models/Inkling-2-Mini-4bit", .{std.mem.span(home)});
     defer alloc.free(model_dir);
 
-    const cfg_path = try std.fs.path.join(alloc, &.{ model_dir, "config.json" });
-    defer alloc.free(cfg_path);
-    const cfg_z = try alloc.dupeZ(u8, cfg_path);
-    defer alloc.free(cfg_z);
-    const fd = std.c.open(cfg_z.ptr, .{});
-    if (fd < 0) return error.SkipZigTest;
-    defer _ = std.c.close(fd);
-
-    var cfg_buf: [65536]u8 = undefined;
-    const nread = std.c.read(fd, &cfg_buf, cfg_buf.len);
-    if (nread <= 0) return error.SkipZigTest;
-
-    var ink_cfg = try ink_cfg_mod.parseInkling2Config(alloc, cfg_buf[0..@intCast(nread)]);
-    defer ink_cfg.deinit();
-
     var idx = st_mod.buildIndex(alloc, model_dir) catch return error.SkipZigTest;
     defer idx.deinit();
     var pool = FdPool.init(alloc);
     defer pool.deinit();
 
-    const vit = try Inkling2VitNative.load(alloc, null, &idx, &pool, ink_cfg.vision);
+    const vis_cfg: VisionConfig = .{};
+    const vit = try Inkling2VitNative.load(alloc, null, &idx, &pool, vis_cfg);
     defer vit.deinit();
 
     const gh: usize = 4;
@@ -445,7 +443,7 @@ test "Inkling2VitNative zero-MLX real Inkling-2-Mini checkpoint smoke test" {
 
     const out = try vit.forward(pix, gh, gw);
     defer alloc.free(out);
-    const expected_tokens = (gh / ink_cfg.vision.adapter_merge_size) * (gw / ink_cfg.vision.adapter_merge_size);
+    const expected_tokens = (gh / vis_cfg.adapter_merge_size) * (gw / vis_cfg.adapter_merge_size);
     try std.testing.expectEqual(expected_tokens * @as(usize, @intCast(vit.merger2.n)), out.len);
     var max_abs: f32 = 0;
     for (out) |x| {

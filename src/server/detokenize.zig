@@ -20,13 +20,13 @@
 /// messages sent to /v1/chat/completions. Image parts contribute their
 /// preprocess pad count (no tower forward) — see countPromptTokens.
 const std = @import("std");
-const root = @import("../root.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
 const state_mod = @import("state.zig");
 const openai_mod = @import("openai.zig");
 const json_util = @import("../json_util.zig");
 const utils_mod = @import("utils.zig");
 
-const TokenizerStrategy = root.tokenizer.TokenizerStrategy;
+const TokenizerStrategy = tokenizer_mod.TokenizerStrategy;
 const ServerState = state_mod.ServerState;
 
 /// DoS guard on the tokens array length.
@@ -188,7 +188,7 @@ const bpe_test_json =
 
 test "handleDetokenizeRequest round-trips the toy tokenizer" {
     const allocator = std.testing.allocator;
-    var backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer backend.deinit();
     try backend.loadFromJson(bpe_test_json);
     const strategy = backend.asStrategy();
@@ -208,7 +208,7 @@ test "handleDetokenizeRequest round-trips the toy tokenizer" {
 
 test "handleDetokenizeRequest validation" {
     const allocator = std.testing.allocator;
-    var backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer backend.deinit();
     try backend.loadFromJson(bpe_test_json);
     const strategy = backend.asStrategy();
@@ -236,7 +236,7 @@ test "handleDetokenizeRequest validation" {
 
 test "handleDetokenizeRequest rejects arrays above the 100k cap" {
     const allocator = std.testing.allocator;
-    var backend = root.tokenizer.BpeTokenizer.init(allocator);
+    var backend = tokenizer_mod.BpeTokenizer.init(allocator);
     defer backend.deinit();
     try backend.loadFromJson(bpe_test_json);
     const strategy = backend.asStrategy();
@@ -257,7 +257,7 @@ test "handleDetokenizeRequest rejects arrays above the 100k cap" {
 
 test "detokenize round-trip with the real Qwen tokenizer (golden parity)" {
     const allocator = std.testing.allocator;
-    const strategy = try root.tokenizer.sharedRealQwenTestTokenizer(std.testing.io);
+    const strategy = try tokenizer_mod.sharedRealQwenTestTokenizer(std.testing.io);
 
     // "Hello world" -> [9419,1814] (tests/golden/qwen38_tokenizer_parity.json);
     // full-sequence decode must round-trip exactly, including via encode.
