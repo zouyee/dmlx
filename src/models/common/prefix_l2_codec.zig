@@ -83,7 +83,8 @@ pub const L2PrefixHandle = struct {
     /// Returns `key_hash` if L2 is enabled, `tokens.len >= L2_PREFIX_MIN_TOKENS`,
     /// this exact `(key_hash, len, want_ft, want_extra)` has not been saved yet, and
     /// any strict-prefix extension adds at least `L2_PREFIX_MIN_DELTA_TOKENS` beyond
-    /// an already-persisted prefix (exact-length metadata upgrades always save).
+    /// an already-persisted prefix (exact-length metadata upgrades and a full-prompt
+    /// `want_ft` save immediately following a checkpoint without `first_token` always save).
     pub fn shouldSave(self: *const L2PrefixHandle, tokens: []const u32, want_ft: bool, want_extra: bool) ?u64 {
         const l2 = &(self.store orelse return null);
         if (tokens.len < runtime_config.L2_PREFIX_MIN_TOKENS) return null;
@@ -93,7 +94,7 @@ pub const L2PrefixHandle = struct {
             if (m.matched_tokens == tokens.len) {
                 if (!want_extra and (!want_ft or m.has_first_token)) return null;
             } else if (tokens.len - m.matched_tokens < runtime_config.L2_PREFIX_MIN_DELTA_TOKENS) {
-                return null;
+                if (!(want_ft and !m.has_first_token)) return null;
             }
         }
         return kh;
@@ -339,6 +340,7 @@ test "L2PrefixHandle upgrades has_extra and falls back from exact match to stric
     }, short_toks, &.{}, short_extra);
     try handle.store.?.saveMeta(k_exact, .{
         .n_tokens = prompt.len,
+        .has_first_token = 1,
         .extra_blob_bytes = exact_extra.len,
         .tokens_hash = k_exact,
         .model_hash = handle.model_hash,
@@ -361,6 +363,25 @@ test "L2PrefixHandle upgrades has_extra and falls back from exact match to stric
     for (&ext_small, 0..) |*t, i| t.* = @intCast(100 + i);
     try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&ext_small, true, false));
     try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&ext_small, false, false));
+
+    // A full-prompt save (`want_ft=true`) immediately after a system-boundary checkpoint
+    // (`has_first_token=0`) still saves so exact-hit warm replay works, while `reset()`
+    // (`want_ft=false`) remains throttled.
+    var cp_toks: [1024]u32 = undefined;
+    for (&cp_toks, 0..) |*t, i| t.* = @intCast(9000 + i);
+    const k_cp = handle.keyHash(&cp_toks);
+    defer handle.store.?.removeEntry(k_cp);
+    try handle.store.?.saveMeta(k_cp, .{
+        .n_tokens = cp_toks.len,
+        .has_first_token = 0,
+        .tokens_hash = k_cp,
+        .model_hash = handle.model_hash,
+    }, &cp_toks, &.{}, &.{});
+    var after_cp: [1088]u32 = undefined;
+    @memcpy(after_cp[0..cp_toks.len], &cp_toks);
+    for (cp_toks.len..after_cp.len) |i| after_cp[i] = @intCast(15000 + i);
+    try std.testing.expectEqual(@as(?u64, handle.keyHash(&after_cp)), handle.shouldSave(&after_cp, true, false));
+    try std.testing.expectEqual(@as(?u64, null), handle.shouldSave(&after_cp, false, false));
 
     var ext_large: [1488]u32 = undefined;
     for (&ext_large, 0..) |*t, i| t.* = @intCast(100 + i);

@@ -311,13 +311,27 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         if (lc.configureKvQuant) |cfg_kv| {
             cfg_kv(vtable.ptr, config.kv_quant.bits(), config.kv_quant.groupSize(), effective_max_seq);
         }
+        if (lc.configureSpeculative) |cfg_spec| {
+            lifecycle_speculative_active = cfg_spec(vtable.ptr, config.speculative_mtp, effective_max_seq, io);
+        }
         if (lc.configurePrefixCache) |cfg_pc| {
             if (config.prefix_cache_mb != null or config.prefix_cache_entries != null) {
                 cfg_pc(vtable.ptr, config.prefix_cache_mb, config.prefix_cache_entries);
+            } else if (runtime_config.envUsize("DMLX_PREFIX_CACHE_MB") == null) {
+                const sys_ram = memory_mod.getSystemMemoryBytes();
+                const wired_cap = runtime_config.wiredLimit().bytes orelse 0;
+                const base_fp = memory_mod.getProcessFootprintBytes();
+                const full_mb = runtime_config.prefixCacheByteBudgetForRam(sys_ram) / (1024 * 1024);
+                const auto_mb = runtime_config.autoPrefixCacheMbForHeadroom(sys_ram, wired_cap, base_fp);
+                if (auto_mb < full_mb) {
+                    cfg_pc(vtable.ptr, auto_mb, null);
+                    std.log.info("[prefix_cache] auto L1 RAM budget={d} MiB (headroom={d} MiB under wired_cap={d} MiB)", .{
+                        auto_mb,
+                        (wired_cap -| base_fp) / (1024 * 1024),
+                        wired_cap / (1024 * 1024),
+                    });
+                }
             }
-        }
-        if (lc.configureSpeculative) |cfg_spec| {
-            lifecycle_speculative_active = cfg_spec(vtable.ptr, config.speculative_mtp, effective_max_seq, io);
         }
     }
 

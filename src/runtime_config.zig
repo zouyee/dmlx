@@ -560,6 +560,23 @@ pub fn prefixCacheByteBudget() usize {
     return prefixCacheByteBudgetForRam(memory.getSystemMemoryBytes());
 }
 
+/// Model-footprint-aware auto L1 prefix cache budget (in MiB).
+/// Leaves small models and high-RAM (64-512 GB) machines at their full RAM tier
+/// budget, while trimming auto L1 RAM on tight-headroom hosts (e.g. 27B-35B on
+/// 32 GB Mac where `wired_cap - base_footprint < 5 GiB`) so resident L1 snapshots
+/// do not push concurrent admission over `wired_cap`.
+pub fn autoPrefixCacheMbForHeadroom(total_ram_bytes: usize, wired_cap_bytes: usize, base_footprint_bytes: usize) usize {
+    const base_mb = prefixCacheByteBudgetForRam(total_ram_bytes) / (1024 * 1024);
+    if (wired_cap_bytes == 0 or base_footprint_bytes == 0) return base_mb;
+    const headroom = wired_cap_bytes -| base_footprint_bytes;
+    const tight_threshold: usize = 5 * 1024 * 1024 * 1024;
+    if (headroom >= tight_threshold) return base_mb;
+    if (headroom < 1024 * 1024 * 1024) return 0;
+    const cap_mb = (headroom / 8) / (1024 * 1024);
+    const min_mb: usize = if (headroom >= 2 * 1024 * 1024 * 1024) 256 else 128;
+    return @min(base_mb, @max(cap_mb, min_mb));
+}
+
 /// Whether L2 NVMe prefix snapshot persistence is enabled (`DMLX_PREFIX_L2`,
 /// disabled also when `DMLX_PREFIX_CACHE_MB=0` or `DMLX_PREFIX_CACHE_ENTRIES=0`).
 pub fn prefixL2Enabled() bool {
@@ -975,6 +992,11 @@ test "prefixCacheByteBudgetForRam and parseChatReasoningEffort cover valid tiers
     try std.testing.expectEqual(@as(usize, 2048 * mib), prefixCacheByteBudgetForRam(64 * gib));
     try std.testing.expectEqual(@as(usize, 4096 * mib), prefixCacheByteBudgetForRam(128 * gib));
     try std.testing.expectEqual(@as(usize, 8192 * mib), prefixCacheByteBudgetForRam(256 * gib));
+
+    const q38_mb = autoPrefixCacheMbForHeadroom(32 * gib, 24 * gib, 20 * gib + 100 * mib);
+    try std.testing.expect(q38_mb >= 256 and q38_mb <= 512);
+    try std.testing.expectEqual(@as(usize, 1024), autoPrefixCacheMbForHeadroom(32 * gib, 24 * gib, 6 * gib));
+    try std.testing.expectEqual(@as(usize, 4096), autoPrefixCacheMbForHeadroom(128 * gib, 96 * gib, 20 * gib));
 
     try std.testing.expectEqualStrings("low", parseChatReasoningEffort("low").?);
     try std.testing.expectEqualStrings("xhigh", parseChatReasoningEffort("xhigh").?);
