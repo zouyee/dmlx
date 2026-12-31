@@ -282,19 +282,25 @@ def run_long_ctx_suite(
 ) -> LongCtxOutcome:
     pk = "PK-E2E-7392-ALPHA"
     sk = "SK-E2E-4816-OMEGA"
-    filler = (
-        "Operational telemetry log entry: subsystem=router shard=04 "
-        "latency_ms=12.4 status=ok checkpoint=nominal.\n"
+    # ~21 tokens per indexed line across 2 halves (~42 tokens per pair); varied
+    # line indices avoid degenerate repetition loops on 32K+ synthetic documents.
+    half_lines = max(120, target_tokens // 42)
+    block1 = "".join(
+        f"Telemetry entry {i:04d}: subsystem=router shard={i % 16:02d} "
+        f"latency_ms={10 + (i % 9)}.{i % 10} status=ok checkpoint=nominal.\n"
+        for i in range(half_lines)
     )
-    # ~23 tokens per filler line across 2 halves (~46 tokens per pair).
-    half_lines = max(120, target_tokens // 46)
-    block = filler * half_lines
+    block2 = "".join(
+        f"Telemetry entry {half_lines + i:04d}: subsystem=router shard={(half_lines + i) % 16:02d} "
+        f"latency_ms={10 + ((half_lines + i) % 9)}.{(half_lines + i) % 10} status=ok checkpoint=nominal.\n"
+        for i in range(half_lines)
+    )
     prompt = (
         "You are verifying long-context retrieval. Carefully scan the entire document below.\n"
         f"PRIMARY_KEY={pk}\n"
-        + block
+        + block1
         + f"\nSECONDARY_KEY={sk}\n"
-        + block
+        + block2
         + "\nReply with ONLY two lines:\nPRIMARY_KEY=<value>\nSECONDARY_KEY=<value>\n"
     )
 
