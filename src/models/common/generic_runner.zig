@@ -816,33 +816,12 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     if (!runtime_config.pagedKvEnabled()) return;
     const alloc = std.testing.allocator;
     const tmp_path = "/tmp/dmlx_test_generic_runner_ms_paged.safetensors";
+    const tf = @import("toy_model_fixture.zig");
     const l2_dir = "/tmp/dmlx_test_generic_runner_ms_l2";
-    const rmDirTree = struct {
-        fn run(a: std.mem.Allocator, path: []const u8) void {
-            var dir = std.Io.Dir.openDirAbsolute(std.Options.debug_io, path, .{ .iterate = true }) catch return;
-            defer dir.close(std.Options.debug_io);
-            var it = dir.iterate();
-            while (it.next(std.Options.debug_io) catch null) |ent| {
-                const sub = std.fmt.allocPrint(a, "{s}/{s}", .{ path, ent.name }) catch continue;
-                defer a.free(sub);
-                if (ent.kind == .directory) {
-                    run(a, sub);
-                    const sub_z = a.dupeZ(u8, sub) catch continue;
-                    defer a.free(sub_z);
-                    _ = std.c.rmdir(sub_z);
-                } else {
-                    const sub_z = a.dupeZ(u8, sub) catch continue;
-                    defer a.free(sub_z);
-                    _ = std.c.unlink(sub_z);
-                }
-            }
-        }
-    }.run;
-    rmDirTree(alloc, l2_dir);
+    tf.removeDirTree(l2_dir);
     defer {
         _ = std.c.unlink(tmp_path);
-        rmDirTree(alloc, l2_dir);
-        _ = std.c.rmdir(l2_dir);
+        tf.removeDirTree(l2_dir);
     }
 
     const H: usize = 128;
@@ -851,7 +830,6 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     const NKV: usize = 1;
     const HD: usize = 128;
     const V: usize = 32;
-    const tf = @import("toy_model_fixture.zig");
 
     var prng = std.Random.DefaultPrng.init(0x6E1E_59A6);
     const rng = prng.random();

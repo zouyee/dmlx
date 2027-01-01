@@ -276,3 +276,18 @@ pub const GgufBuilder = struct {
         if (std.c.write(fd, out.items.ptr, out.items.len) != @as(isize, @intCast(out.items.len))) return error.FileWriteFailed;
     }
 };
+
+/// Recursively removes a temporary test directory and all nested files/subdirectories.
+pub fn removeDirTree(path: [:0]const u8) void {
+    if (std.c.opendir(path.ptr)) |d| {
+        defer _ = std.c.closedir(d);
+        while (std.c.readdir(d)) |ent| {
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            var pbuf: [1024]u8 = undefined;
+            const fp = std.fmt.bufPrintZ(&pbuf, "{s}/{s}", .{ path, name }) catch continue;
+            if (std.c.unlink(fp.ptr) != 0) removeDirTree(fp);
+        }
+    }
+    _ = std.c.rmdir(path.ptr);
+}

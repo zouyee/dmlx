@@ -501,28 +501,13 @@ test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incr
     const dir_m = "/tmp/dmlx_gemma4_ms_paged_test";
     const st_m = dir_m ++ "/model.safetensors";
     const dir_l2 = "/tmp/dmlx_gemma4_ms_l2_test";
-    const rmDirTree = struct {
-        fn run(path: [:0]const u8) void {
-            if (std.c.opendir(path.ptr)) |d| {
-                defer _ = std.c.closedir(d);
-                while (std.c.readdir(d)) |ent| {
-                    const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
-                    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-                    var pbuf: [512]u8 = undefined;
-                    const fp = std.fmt.bufPrintZ(&pbuf, "{s}/{s}", .{ path, name }) catch continue;
-                    if (std.c.unlink(fp.ptr) != 0) run(fp);
-                }
-            }
-            _ = std.c.rmdir(path.ptr);
-        }
-    }.run;
-    rmDirTree(dir_l2);
+    tf.removeDirTree(dir_l2);
     _ = std.c.mkdir(dir_m, 0o755);
     _ = std.c.mkdir(dir_l2, 0o755);
     defer {
         _ = std.c.unlink(st_m);
         _ = std.c.rmdir(dir_m);
-        rmDirTree(dir_l2);
+        tf.removeDirTree(dir_l2);
     }
 
     const H: usize = 64;

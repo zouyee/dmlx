@@ -1803,33 +1803,10 @@ test "Dsv4NativeRunner: 2-layer synthetic Metal+SSD prefill matches scalar decod
 
         // Verify unified MultiSlotPrefixManager (PagedKvStore + PrefixBlockTree + BlockL2Store + StateCache),
         // multi-slot concurrent batching (slot 0 & slot 1 sharing prefix zero-copy), and cold restart.
+        const tf = @import("../common/toy_model_fixture.zig");
         const l2_dir = "/tmp/dmlx_dsv4_e2e_state_l2";
-        const rmDirTree = struct {
-            fn run(a: std.mem.Allocator, path: []const u8) void {
-                var dir = std.Io.Dir.openDirAbsolute(std.Options.debug_io, path, .{ .iterate = true }) catch return;
-                defer dir.close(std.Options.debug_io);
-                var it = dir.iterate();
-                while (it.next(std.Options.debug_io) catch null) |ent| {
-                    const sub = std.fmt.allocPrint(a, "{s}/{s}", .{ path, ent.name }) catch continue;
-                    defer a.free(sub);
-                    if (ent.kind == .directory) {
-                        run(a, sub);
-                        const sub_z = a.dupeZ(u8, sub) catch continue;
-                        defer a.free(sub_z);
-                        _ = std.c.rmdir(sub_z);
-                    } else {
-                        const sub_z = a.dupeZ(u8, sub) catch continue;
-                        defer a.free(sub_z);
-                        _ = std.c.unlink(sub_z);
-                    }
-                }
-            }
-        }.run;
-        rmDirTree(alloc, l2_dir);
-        defer {
-            rmDirTree(alloc, l2_dir);
-            _ = std.c.rmdir(l2_dir);
-        }
+        tf.removeDirTree(l2_dir);
+        defer tf.removeDirTree(l2_dir);
 
         var p_base: [260]u32 = undefined;
         for (&p_base, 0..) |*t, i| t.* = @intCast((i * 3 + 1) % vocab);

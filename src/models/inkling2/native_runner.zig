@@ -2204,33 +2204,10 @@ test "Inkling2 unified StateCache payload, SQ8 sliding ring round-trip, and chat
     try std.testing.expect(slide_sq8.len > 0 and slide_sq8.len < 2 * 2 * 8 * 16 * 128 * 2);
 
     // 3. Unified StateCache RAM + L2 disk round-trip with FLAG_SYSTEM_BOUNDARY + logits extra_blob.
+    const tf = @import("../common/toy_model_fixture.zig");
     const l2_dir = "/tmp/dmlx_test_inkling2_state_l2";
-    const rmDirTree = struct {
-        fn run(a: std.mem.Allocator, path: []const u8) void {
-            var dir = std.Io.Dir.openDirAbsolute(std.Options.debug_io, path, .{ .iterate = true }) catch return;
-            defer dir.close(std.Options.debug_io);
-            var it = dir.iterate();
-            while (it.next(std.Options.debug_io) catch null) |ent| {
-                const sub = std.fmt.allocPrint(a, "{s}/{s}", .{ path, ent.name }) catch continue;
-                defer a.free(sub);
-                if (ent.kind == .directory) {
-                    run(a, sub);
-                    const sub_z = a.dupeZ(u8, sub) catch continue;
-                    defer a.free(sub_z);
-                    _ = std.c.rmdir(sub_z);
-                } else {
-                    const sub_z = a.dupeZ(u8, sub) catch continue;
-                    defer a.free(sub_z);
-                    _ = std.c.unlink(sub_z);
-                }
-            }
-        }
-    }.run;
-    rmDirTree(alloc, l2_dir);
-    defer {
-        rmDirTree(alloc, l2_dir);
-        _ = std.c.rmdir(l2_dir);
-    }
+    tf.removeDirTree(l2_dir);
+    defer tf.removeDirTree(l2_dir);
 
     const logits_bf16 = [_]u16{ 0x3f80, 0x4000 };
     var extra_w = l2_codec.BlobWriter{ .allocator = alloc };
