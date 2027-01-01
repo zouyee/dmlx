@@ -1265,17 +1265,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 pos_ptr.* = 0;
                 return 0;
             };
-            if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
-            std.log.info("[{s}] slot {d} multi-slot prefix hit: reused {d}/{d} tokens (delta={d}, ram_blks={d}, disk_blks={d}, state={s})", .{
-                Traits.log_tag,
-                slot,
-                reused,
-                tokens.len,
-                tokens.len - reused,
-                restored.kv_ram_blocks,
-                restored.kv_disk_blocks,
-                if (restored.state_hit.source == .l2_disk) "l2" else "ram",
-            });
+            restored.recordHitTelemetry(Traits.log_tag, slot, "", tokens.len);
             if (is_exact) {
                 if (out_logits_f32) |dst| {
                     st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra.logits_raw)[0..vocab], dst[0..vocab]);
@@ -1860,9 +1850,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                         @as(f64, @floatFromInt(t4 - t3)) / 24000.0,
                     });
                 }
-                spec_ptr.observeRoundWithCal(spec_ptr.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
+                spec_ptr.observeRoundTreeWithCal(spec_ptr.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(parents[0..verify_len]), acc_len -| 1, verify_ms);
             } else {
-                spec_ptr.observeRoundWithCal(null, 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
+                spec_ptr.observeRoundTreeWithCal(null, 1, prop.sam_n > 0, verify_len -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(parents[0..verify_len]), acc_len -| 1, verify_ms);
             }
             spec_ptr.recordTokens(out_tokens[0..acc_len]);
             return acc_len;
@@ -2158,9 +2148,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     try self.slots.appendToken(self.allocator, slot, ids[p][@intCast(local_paths[p][i])]);
                 }
                 if (slot == 0) {
-                    self.spec.observeRoundWithCal(self.spec.calibrationPtr(), B, used_bypass[p], lens[p] -| 1, avg_draft_acc, verify_ms);
+                    self.spec.observeRoundTreeWithCal(self.spec.calibrationPtr(), B, used_bypass[p], lens[p] -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(pars[p][0..lens[p]]), avg_draft_acc, verify_ms);
                 } else {
-                    ord_specs[p].observeRoundWithCal(null, B, used_bypass[p], lens[p] -| 1, accs[p] -| 1, verify_ms);
+                    ord_specs[p].observeRoundTreeWithCal(null, B, used_bypass[p], lens[p] -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(pars[p][0..lens[p]]), accs[p] -| 1, verify_ms);
                 }
                 ord_specs[p].recordTokens(out_tokens[oi][0..accs[p]]);
                 out_counts[oi] = accs[p];

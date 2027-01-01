@@ -696,7 +696,7 @@ fn tokenizeMessages(
             .content = content,
             .has_vision = if (vision) |v| v[i].len > 0 else false,
             .name = name,
-            .reasoning_content = if (family == .inkling or family == .muse_glimmer or family == .gemma4 or state.chat_template.template_type == .qwen4) req_messages[i].reasoning_content orelse "" else "",
+            .reasoning_content = req_messages[i].reasoning_content orelse "",
             .tool_calls = call_blocks,
         });
     }

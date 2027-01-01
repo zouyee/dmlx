@@ -48,12 +48,18 @@ pub const L2Config = struct {
     dir_opt: ?[]const u8 = null,
     max_entries: usize = 24,
     max_bytes: u64 = 0,
+    /// When true, `.state` CRC32C + `F_NOCACHE` disk writes run on a bounded
+    /// background worker thread off the prefill/decode critical path.
+    async_writes: bool = false,
 };
 
 pub const PutOptions = struct {
     flags: u32 = 0,
     first_token_id: u32 = 0,
     persist_l2: bool = true,
+    /// When true and `persist_l2` is false, marks the RAM entry as eligible for
+    /// leaf-only write-back persistence during graceful shutdown (`deinit`).
+    defer_l2_until_flush: bool = false,
     force_replace: bool = false,
     /// When non-zero, evicts existing non-`FLAG_SYSTEM_BOUNDARY` RAM entries
     /// that are strict prefixes within this token delta to curb rolling bloat.
@@ -100,6 +106,7 @@ const RamEntry = struct {
     flags: u32,
     first_token_id: u32,
     last_used_tick: u64,
+    l2_deferred: bool = false,
 
     fn deinit(self: *RamEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
@@ -164,6 +171,177 @@ fn computeCrc32c(tokens: []const u32, payload: []const u8) u32 {
     return c;
 }
 
+const PthreadMutex = struct {
+    raw: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    fn lock(self: *PthreadMutex) void {
+        _ = std.c.pthread_mutex_lock(&self.raw);
+    }
+    fn unlock(self: *PthreadMutex) void {
+        _ = std.c.pthread_mutex_unlock(&self.raw);
+    }
+};
+
+const PthreadCond = struct {
+    raw: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    fn wait(self: *PthreadCond, mu: *PthreadMutex) void {
+        _ = std.c.pthread_cond_wait(&self.raw, &mu.raw);
+    }
+    fn signal(self: *PthreadCond) void {
+        _ = std.c.pthread_cond_signal(&self.raw);
+    }
+    fn broadcast(self: *PthreadCond) void {
+        _ = std.c.pthread_cond_broadcast(&self.raw);
+    }
+};
+
+/// Heap-allocated bounded background writer for `.state` L2 persistence.
+/// Uses `std.heap.c_allocator` exclusively for cross-thread job buffers so
+/// worker-thread deallocations never touch a caller's `std.testing.allocator`.
+const AsyncDiskWriter = struct {
+    const MAX_JOBS: usize = 4;
+
+    const DiskWriteJob = struct {
+        path_z: [:0]u8,
+        tmp_z: [:0]u8,
+        hdr: StateFileHeader,
+        tokens: []u32,
+        payload: []u8,
+        total_bytes: u64,
+        evict_paths: [][:0]u8,
+        is_system: bool,
+
+        fn deinit(self: *DiskWriteJob) void {
+            const ca = std.heap.c_allocator;
+            ca.free(self.path_z);
+            ca.free(self.tmp_z);
+            ca.free(self.tokens);
+            if (self.payload.len > 0) ca.free(self.payload);
+            for (self.evict_paths) |p| ca.free(p);
+            if (self.evict_paths.len > 0) ca.free(self.evict_paths);
+            self.* = undefined;
+        }
+    };
+
+    mu: PthreadMutex = .{},
+    work_cv: PthreadCond = .{},
+    space_cv: PthreadCond = .{},
+    done_cv: PthreadCond = .{},
+    ring: [MAX_JOBS]DiskWriteJob = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    in_flight: bool = false,
+    stop: bool = false,
+    thread: ?std.Thread = null,
+
+    fn create() ?*AsyncDiskWriter {
+        const w = std.heap.c_allocator.create(AsyncDiskWriter) catch return null;
+        w.* = .{};
+        w.thread = std.Thread.spawn(.{}, workerMain, .{w}) catch {
+            std.heap.c_allocator.destroy(w);
+            return null;
+        };
+        return w;
+    }
+
+    fn isFull(self: *AsyncDiskWriter) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.count >= MAX_JOBS;
+    }
+
+    fn enqueue(self: *AsyncDiskWriter, job: DiskWriteJob) void {
+        self.mu.lock();
+        while (self.count >= MAX_JOBS and !self.stop) {
+            self.space_cv.wait(&self.mu);
+        }
+        if (self.stop) {
+            self.mu.unlock();
+            var mutable = job;
+            mutable.deinit();
+            return;
+        }
+        self.ring[self.tail] = job;
+        self.tail = (self.tail + 1) % MAX_JOBS;
+        self.count += 1;
+        self.work_cv.signal();
+        self.mu.unlock();
+    }
+
+    fn drain(self: *AsyncDiskWriter) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        while (self.count > 0 or self.in_flight) {
+            self.done_cv.wait(&self.mu);
+        }
+    }
+
+    fn destroy(self: *AsyncDiskWriter) void {
+        self.drain();
+        self.mu.lock();
+        self.stop = true;
+        self.work_cv.broadcast();
+        self.space_cv.broadcast();
+        self.mu.unlock();
+        if (self.thread) |t| t.join();
+        std.heap.c_allocator.destroy(self);
+    }
+
+    fn writeOneJob(job: *DiskWriteJob) void {
+        job.hdr.payload_crc32c = computeCrc32c(job.tokens, job.payload);
+        var ok = false;
+        blk: {
+            const fd = std.c.open(job.tmp_z.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            if (fd < 0) break :blk;
+            defer _ = std.c.close(fd);
+            nvme_mod.enableNoCache(fd);
+
+            var off: u64 = 0;
+            nvme_mod.pwriteFullFd(fd, std.mem.asBytes(&job.hdr), off) catch break :blk;
+            off += @sizeOf(StateFileHeader);
+            nvme_mod.pwriteFullFd(fd, std.mem.sliceAsBytes(job.tokens), off) catch break :blk;
+            off += @as(u64, job.tokens.len) * @sizeOf(u32);
+            if (job.payload.len > 0) {
+                nvme_mod.pwriteFullFd(fd, job.payload, off) catch break :blk;
+            }
+            ok = true;
+        }
+        if (ok and std.c.rename(job.tmp_z.ptr, job.path_z.ptr) == 0) {
+            nvme_mod.SsdWriteGuard.recordWrite(job.total_bytes);
+        } else {
+            _ = unlink(job.tmp_z.ptr);
+        }
+        for (job.evict_paths) |p| _ = unlink(p.ptr);
+    }
+
+    fn workerMain(self: *AsyncDiskWriter) void {
+        while (true) {
+            self.mu.lock();
+            while (self.count == 0 and !self.stop) {
+                self.work_cv.wait(&self.mu);
+            }
+            if (self.count == 0 and self.stop) {
+                self.mu.unlock();
+                return;
+            }
+            var job = self.ring[self.head];
+            self.head = (self.head + 1) % MAX_JOBS;
+            self.count -= 1;
+            self.in_flight = true;
+            self.space_cv.signal();
+            self.mu.unlock();
+
+            writeOneJob(&job);
+            job.deinit();
+
+            self.mu.lock();
+            self.in_flight = false;
+            if (self.count == 0) self.done_cv.broadcast();
+            self.mu.unlock();
+        }
+    }
+};
+
 pub const StateCache = struct {
     allocator: std.mem.Allocator,
     model_hash: u64,
@@ -178,6 +356,7 @@ pub const StateCache = struct {
     max_disk_bytes: u64 = 0,
     disk_used_bytes: u64 = 0,
     disk_index: std.ArrayListUnmanaged(DiskEntryMeta) = .empty,
+    async_writer: ?*AsyncDiskWriter = null,
 
     lru_clock: u64 = 1,
 
@@ -206,17 +385,43 @@ pub const StateCache = struct {
             self.max_disk_entries = cfg.max_entries;
             self.max_disk_bytes = if (cfg.max_bytes > 0) cfg.max_bytes else nvme_mod.SsdWriteGuard.l2MaxTotalBytes() / 4;
             try self.scanDiskIndex();
+            if (cfg.async_writes) {
+                self.async_writer = AsyncDiskWriter.create();
+            }
         }
         return self;
     }
 
+    pub fn drainL2Writes(self: *StateCache) void {
+        if (self.async_writer) |w| w.drain();
+    }
+
     pub fn deinit(self: *StateCache) void {
+        if (self.async_writer) |w| {
+            w.destroy();
+            self.async_writer = null;
+        }
+        nvme_mod.SsdWriteGuard.flushPersistedQuota();
         for (self.ram_entries.items) |*e| e.deinit(self.allocator);
         self.ram_entries.deinit(self.allocator);
         self.disk_index.deinit(self.allocator);
         if (self.l2_dir) |d| self.allocator.free(d);
         if (self.l2_dir_z) |dz| self.allocator.free(dz);
         self.* = undefined;
+    }
+
+    /// Returns the length of the longest RAM-tracked prefix of `tokens` that is
+    /// already indexed on L2 disk (pure in-memory check, zero disk I/O).
+    pub fn longestDiskBackedPrefix(self: *const StateCache, tokens: []const u32) usize {
+        var best: usize = 0;
+        for (self.ram_entries.items) |*e| {
+            if (e.tokens.len <= best or e.tokens.len > tokens.len) continue;
+            if (self.findDiskByKey(e.key_hash) == null) continue;
+            if (std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
+                best = e.tokens.len;
+            }
+        }
+        return best;
     }
 
     pub fn ramUsedBytes(self: *const StateCache) usize {
@@ -357,8 +562,9 @@ pub const StateCache = struct {
         }
     }
 
-    fn pruneDiskToBudget(self: *StateCache, protect_key: u64) void {
+    fn pruneDiskToBudget(self: *StateCache, protect_key: u64, defer_unlinks: ?*std.ArrayListUnmanaged([:0]u8)) void {
         if (self.l2_dir == null) return;
+        const dir = self.l2_dir.?;
         while ((self.max_disk_entries > 0 and self.disk_index.items.len > self.max_disk_entries) or
             (self.max_disk_bytes > 0 and self.disk_used_bytes > self.max_disk_bytes))
         {
@@ -380,7 +586,14 @@ pub const StateCache = struct {
             const victim = victim_opt orelse break;
             const v_key = self.disk_index.items[victim].key_hash;
             const v_bytes = self.disk_index.items[victim].file_bytes;
-            if (self.statePathZ(v_key)) |path_z| {
+            if (defer_unlinks) |list| {
+                const ca = std.heap.c_allocator;
+                if (std.fmt.allocPrintSentinel(ca, "{s}/{x:0>16}.state", .{ dir, v_key }, 0)) |p| {
+                    list.append(ca, p) catch ca.free(p);
+                } else |err| {
+                    std.log.warn("[state_cache] failed to format async disk prune path: {}", .{err});
+                }
+            } else if (self.statePathZ(v_key)) |path_z| {
                 defer self.allocator.free(path_z);
                 _ = unlink(path_z.ptr);
             } else |err| {
@@ -389,6 +602,42 @@ pub const StateCache = struct {
             self.disk_used_bytes -|= v_bytes;
             _ = self.disk_index.swapRemove(victim);
         }
+    }
+
+    fn recordDiskIndexEntry(
+        self: *StateCache,
+        key_hash: u64,
+        n_tokens: usize,
+        eff_flags: u32,
+        first_token_id: u32,
+        total_bytes: u64,
+        tick: u64,
+    ) !void {
+        if (self.findDiskByKey(key_hash)) |didx| {
+            self.disk_used_bytes -|= self.disk_index.items[didx].file_bytes;
+            self.disk_index.items[didx] = .{
+                .key_hash = key_hash,
+                .n_tokens = @intCast(n_tokens),
+                .flags = eff_flags,
+                .first_token_id = first_token_id,
+                .file_bytes = total_bytes,
+                .mtime_sec = 0,
+                .mtime_nsec = 0,
+                .last_used_tick = tick,
+            };
+        } else {
+            try self.disk_index.append(self.allocator, .{
+                .key_hash = key_hash,
+                .n_tokens = @intCast(n_tokens),
+                .flags = eff_flags,
+                .first_token_id = first_token_id,
+                .file_bytes = total_bytes,
+                .mtime_sec = 0,
+                .mtime_nsec = 0,
+                .last_used_tick = tick,
+            });
+        }
+        self.disk_used_bytes +|= total_bytes;
     }
 
     fn persistDiskEntry(
@@ -400,6 +649,7 @@ pub const StateCache = struct {
         tick: u64,
     ) !bool {
         const dir_z = self.l2_dir_z orelse return false;
+        const dir = self.l2_dir orelse return false;
         var eff_flags = opts.flags;
         if (self.findDiskByKey(key_hash)) |didx| {
             const existing = &self.disk_index.items[didx];
@@ -417,6 +667,52 @@ pub const StateCache = struct {
         const tok_bytes: u64 = @as(u64, tokens.len) * @sizeOf(u32);
         const total_bytes: u64 = @sizeOf(StateFileHeader) + tok_bytes + payload.len;
         try nvme_mod.SsdWriteGuard.checkWrite(dir_z.ptr, total_bytes);
+
+        if (self.async_writer) |writer| {
+            const is_sys = (eff_flags & FLAG_SYSTEM_BOUNDARY) != 0;
+            // Drop disposable rolling writes under SSD backpressure instead of blocking prefill.
+            if (!is_sys and writer.isFull()) return false;
+
+            const ca = std.heap.c_allocator;
+            const path_z = try std.fmt.allocPrintSentinel(ca, "{s}/{x:0>16}.state", .{ dir, key_hash }, 0);
+            errdefer ca.free(path_z);
+            const seq = nvme_mod.nextTempSeq();
+            const tmp_z = try std.fmt.allocPrintSentinel(ca, "{s}.tmp.{d}.{d}", .{ path_z, getpid(), seq }, 0);
+            errdefer ca.free(tmp_z);
+            const toks_copy = try ca.dupe(u32, tokens);
+            errdefer ca.free(toks_copy);
+            const payload_copy: []u8 = if (payload.len > 0) try ca.dupe(u8, payload) else &.{};
+            errdefer if (payload_copy.len > 0) ca.free(payload_copy);
+
+            try self.recordDiskIndexEntry(key_hash, tokens.len, eff_flags, opts.first_token_id, total_bytes, tick);
+            var evict_list: std.ArrayListUnmanaged([:0]u8) = .empty;
+            errdefer {
+                for (evict_list.items) |p| ca.free(p);
+                evict_list.deinit(ca);
+            }
+            self.pruneDiskToBudget(key_hash, &evict_list);
+            const evict_paths = try evict_list.toOwnedSlice(ca);
+
+            writer.enqueue(.{
+                .path_z = path_z,
+                .tmp_z = tmp_z,
+                .hdr = .{
+                    .model_hash = self.model_hash,
+                    .key_hash = key_hash,
+                    .n_tokens = @intCast(tokens.len),
+                    .flags = eff_flags,
+                    .first_token_id = opts.first_token_id,
+                    .payload_crc32c = 0,
+                    .payload_bytes = payload.len,
+                },
+                .tokens = toks_copy,
+                .payload = payload_copy,
+                .total_bytes = total_bytes,
+                .evict_paths = evict_paths,
+                .is_system = is_sys,
+            });
+            return true;
+        }
 
         const path_z = try self.statePathZ(key_hash);
         defer self.allocator.free(path_z);
@@ -452,32 +748,8 @@ pub const StateCache = struct {
         if (std.c.rename(tmp_z.ptr, path_z.ptr) != 0) return error.NvmeWriteFailed;
         nvme_mod.SsdWriteGuard.recordWrite(total_bytes);
 
-        if (self.findDiskByKey(key_hash)) |didx| {
-            self.disk_used_bytes -|= self.disk_index.items[didx].file_bytes;
-            self.disk_index.items[didx] = .{
-                .key_hash = key_hash,
-                .n_tokens = @intCast(tokens.len),
-                .flags = eff_flags,
-                .first_token_id = opts.first_token_id,
-                .file_bytes = total_bytes,
-                .mtime_sec = 0,
-                .mtime_nsec = 0,
-                .last_used_tick = tick,
-            };
-        } else {
-            try self.disk_index.append(self.allocator, .{
-                .key_hash = key_hash,
-                .n_tokens = @intCast(tokens.len),
-                .flags = eff_flags,
-                .first_token_id = opts.first_token_id,
-                .file_bytes = total_bytes,
-                .mtime_sec = 0,
-                .mtime_nsec = 0,
-                .last_used_tick = tick,
-            });
-        }
-        self.disk_used_bytes +|= total_bytes;
-        self.pruneDiskToBudget(key_hash);
+        try self.recordDiskIndexEntry(key_hash, tokens.len, eff_flags, opts.first_token_id, total_bytes, tick);
+        self.pruneDiskToBudget(key_hash, null);
         return true;
     }
 
@@ -514,6 +786,11 @@ pub const StateCache = struct {
                     self.ram_used_bytes += e.residentBytes();
                     res.stored_ram = true;
                 }
+                if (opts.persist_l2) {
+                    e.l2_deferred = false;
+                } else if (opts.defer_l2_until_flush and self.findDiskByKey(kh) == null) {
+                    e.l2_deferred = true;
+                }
                 e.last_used_tick = tick;
                 self.evictRamToFit(idx);
             } else {
@@ -547,6 +824,7 @@ pub const StateCache = struct {
                     .flags = opts.flags,
                     .first_token_id = opts.first_token_id,
                     .last_used_tick = tick,
+                    .l2_deferred = (!opts.persist_l2) and opts.defer_l2_until_flush and (self.findDiskByKey(kh) == null),
                 });
                 const new_idx = self.ram_entries.items.len - 1;
                 self.ram_used_bytes += self.ram_entries.items[new_idx].residentBytes();
@@ -561,6 +839,49 @@ pub const StateCache = struct {
         return res;
     }
 
+    /// Flushes only leaf `l2_deferred` RAM entries (not strict prefixes of any
+    /// longer RAM entry) to L2 disk during graceful shutdown. Calls `on_leaf`
+    /// before persisting each leaf so `MultiSlotPrefixManager` can flush its
+    /// corresponding KV blocks from `PrefixBlockTree` into `BlockL2Store`.
+    pub fn flushDeferredLeaves(
+        self: *StateCache,
+        ctx: anytype,
+        comptime on_leaf: fn (@TypeOf(ctx), []const u32) void,
+    ) usize {
+        if (self.l2_dir == null or self.ram_entries.items.len == 0) return 0;
+        var flushed: usize = 0;
+        for (self.ram_entries.items, 0..) |*e, i| {
+            if (!e.l2_deferred) continue;
+            if (self.findDiskByKey(e.key_hash) != null) {
+                e.l2_deferred = false;
+                continue;
+            }
+            var has_longer_ext = false;
+            for (self.ram_entries.items, 0..) |*other, j| {
+                if (i == j or other.tokens.len <= e.tokens.len) continue;
+                if (!other.l2_deferred and self.findDiskByKey(other.key_hash) == null) continue;
+                if (std.mem.eql(u32, e.tokens, other.tokens[0..e.tokens.len])) {
+                    has_longer_ext = true;
+                    break;
+                }
+            }
+            if (has_longer_ext) {
+                e.l2_deferred = false;
+                continue;
+            }
+            on_leaf(ctx, e.tokens);
+            self.lru_clock += 1;
+            const stored = self.persistDiskEntry(e.key_hash, e.tokens, e.payload, .{
+                .flags = e.flags,
+                .first_token_id = e.first_token_id,
+                .persist_l2 = true,
+            }, self.lru_clock) catch false;
+            e.l2_deferred = false;
+            if (stored) flushed += 1;
+        }
+        return flushed;
+    }
+
     fn tryLoadDiskCandidate(
         self: *StateCache,
         allocator: std.mem.Allocator,
@@ -568,6 +889,8 @@ pub const StateCache = struct {
         prompt: []const u32,
         required_flags: u32,
     ) !?MatchedState {
+        // Ensure any in-flight async `.state` write completes before reading from disk.
+        self.drainL2Writes();
         const meta = self.disk_index.items[disk_idx];
         const path_z = try self.statePathZ(meta.key_hash);
         defer self.allocator.free(path_z);
@@ -1100,4 +1423,67 @@ test "crc32cUpdateHw matches std Crc32Iscsi across lengths and chained updates" 
     const split: usize = 137;
     const chained_hw = crc32cUpdateHw(crc32cUpdateHw(0, buf[0..split]), buf[split..4097]);
     try std.testing.expectEqual(std.hash.crc.Crc32Iscsi.hash(&buf), chained_hw);
+}
+
+test "StateCache async_writes persists off critical path, drains on reopen, and tracks longestDiskBackedPrefix" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const MODEL_HASH: u64 = 0xA5A5_1234_9999_0001;
+    const base_dir = try std.fmt.allocPrint(alloc, "/tmp/dmlx_state_async_{d}_{d}", .{ getpid(), nvme_mod.nextTempSeq() });
+    defer alloc.free(base_dir);
+    const sub_dir = try std.fmt.allocPrint(alloc, "{s}/states_v1/{x:0>16}", .{ base_dir, MODEL_HASH });
+    defer alloc.free(sub_dir);
+    defer removeDirFiles(alloc, sub_dir);
+
+    var toks: [320]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 500);
+
+    {
+        var sc = try StateCache.init(alloc, MODEL_HASH, 1024 * 1024, 8, .{
+            .dir_opt = base_dir,
+            .max_entries = 8,
+            .max_bytes = 1024 * 1024,
+            .async_writes = true,
+        });
+        defer sc.deinit();
+
+        const r1 = try sc.put(toks[0..128], "SYS_ASYNC_PAYLOAD", .{
+            .flags = FLAG_SYSTEM_BOUNDARY | FLAG_HAS_FIRST_TOKEN,
+            .first_token_id = 77,
+            .persist_l2 = true,
+        });
+        try std.testing.expect(r1.stored_ram and r1.stored_l2);
+        try std.testing.expectEqual(@as(usize, 128), sc.longestDiskBackedPrefix(&toks));
+
+        // RAM-only rolling entry must not advance longestDiskBackedPrefix.
+        const r2 = try sc.put(toks[0..256], "RAM_ONLY_TURN", .{
+            .flags = FLAG_HAS_FIRST_TOKEN,
+            .first_token_id = 88,
+            .persist_l2 = false,
+        });
+        try std.testing.expect(r2.stored_ram and !r2.stored_l2);
+        try std.testing.expectEqual(@as(usize, 128), sc.longestDiskBackedPrefix(&toks));
+
+        // Clearing RAM and reading from disk must drain in-flight async writes seamlessly.
+        sc.clearRam();
+        var hit = (try sc.findBestMatch(alloc, &toks, toks.len, false, FLAG_SYSTEM_BOUNDARY)) orelse return error.ExpectedAsyncDiskHit;
+        defer hit.deinit(alloc);
+        try std.testing.expectEqual(Source.l2_disk, hit.source);
+        try std.testing.expectEqual(@as(usize, 128), hit.n_tokens);
+        try std.testing.expectEqualStrings("SYS_ASYNC_PAYLOAD", hit.payload);
+    }
+
+    // Simulated restart: deinit drained async queue, cold reopen finds the persisted state.
+    var sc2 = try StateCache.init(alloc, MODEL_HASH, 1024 * 1024, 8, .{
+        .dir_opt = base_dir,
+        .max_entries = 8,
+        .max_bytes = 1024 * 1024,
+    });
+    defer sc2.deinit();
+    var hit2 = (try sc2.findBestMatch(alloc, &toks, toks.len, false, FLAG_SYSTEM_BOUNDARY)) orelse return error.ExpectedReopenHit;
+    defer hit2.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 77), hit2.first_token_id);
+    try std.testing.expectEqualStrings("SYS_ASYNC_PAYLOAD", hit2.payload);
 }

@@ -360,8 +360,26 @@ pub const NativeSpecPlanner = struct {
         return true;
     }
 
+    /// Computes the maximum draft edge depth from anchor row 0 in a verify tree.
+    pub fn treeMaxDepth(parents: []const i32) usize {
+        if (parents.len <= 1) return 0;
+        var depths: [64]usize = .{0} ** 64;
+        const n = @min(parents.len, depths.len);
+        var max_d: usize = 0;
+        for (1..n) |i| {
+            const p = parents[i];
+            const d: usize = if (p >= 0 and @as(usize, @intCast(p)) < i)
+                depths[@intCast(p)] + 1
+            else
+                1;
+            depths[i] = d;
+            if (d > max_d) max_d = d;
+        }
+        return max_d;
+    }
+
     pub fn observeRound(self: *NativeSpecPlanner, used_bypass: bool, drafted: usize, accepted_drafts: usize) void {
-        self.observeRoundWithCal(null, 1, used_bypass, drafted, accepted_drafts, 0.0);
+        self.observeRoundTreeWithCal(null, 1, used_bypass, drafted, drafted, accepted_drafts, 0.0);
     }
 
     pub fn observeRoundWithCal(
@@ -370,6 +388,19 @@ pub const NativeSpecPlanner = struct {
         batch_size: usize,
         used_bypass: bool,
         drafted: usize,
+        accepted_drafts: usize,
+        round_ms: f64,
+    ) void {
+        self.observeRoundTreeWithCal(cal_opt, batch_size, used_bypass, drafted, drafted, accepted_drafts, round_ms);
+    }
+
+    pub fn observeRoundTreeWithCal(
+        self: *NativeSpecPlanner,
+        cal_opt: ?*NativeCalibration,
+        batch_size: usize,
+        used_bypass: bool,
+        drafted: usize,
+        max_depth: usize,
         accepted_drafts: usize,
         round_ms: f64,
     ) void {
@@ -384,13 +415,14 @@ pub const NativeSpecPlanner = struct {
             self.wide_copy_streak = 0;
         }
         if (!used_bypass and self.adaptive_enabled) {
-            self.adaptive.observe(drafted, accepted_drafts);
+            const eff_depth = @min(max_depth, drafted);
+            self.adaptive.observe(eff_depth, accepted_drafts);
             const decay: f32 = 0.90;
             for (1..native_cal.MAX_DRAFT + 1) |i| {
                 self.pos_reached[i] *= decay;
                 self.pos_accepted[i] *= decay;
             }
-            const lim: usize = @min(drafted, native_cal.MAX_DRAFT);
+            const lim: usize = @min(eff_depth, native_cal.MAX_DRAFT);
             const acc: usize = @min(accepted_drafts, lim);
             const obs_lim: usize = @min(acc + 1, lim);
             for (1..obs_lim + 1) |i| {
@@ -399,7 +431,7 @@ pub const NativeSpecPlanner = struct {
             }
             if (cal_opt) |cal| {
                 if (round_ms > 0.0) {
-                    cal.observe(batch_size, drafted, round_ms, @floatFromInt(accepted_drafts));
+                    cal.observeWithDepth(batch_size, drafted, eff_depth, round_ms, @floatFromInt(accepted_drafts));
                 }
             }
         }
@@ -519,7 +551,7 @@ pub const NativeSpecPlanner = struct {
         const acc_len = walkGreedyTree(verify_ids[0..L], parents[0..L], argmax_ids[0..L], &accepted_path, out_tokens);
         try backend.commitTree(accepted_path[0..acc_len], L);
         const round_ms = @as(f64, @floatFromInt((std.c.mach_absolute_time() - t0) * 125 / 3)) / 1_000_000.0;
-        self.observeRoundWithCal(cal_ptr, 1, used_bypass, L - 1, acc_len - 1, round_ms);
+        self.observeRoundTreeWithCal(cal_ptr, 1, used_bypass, L - 1, treeMaxDepth(parents[0..L]), acc_len - 1, round_ms);
         self.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }
@@ -781,6 +813,19 @@ test "observeRoundWithCal handles full 7-of-7 acceptance without integer overflo
     planner.observeRoundWithCal(null, 1, false, 7, 7, 12.5);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_reached[7]);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_accepted[7]);
+}
+
+test "treeMaxDepth and observeRoundTreeWithCal bound updates by reachable tree depth" {
+    // 8-row verify tree (anchor + 7 drafts) with max depth 4:
+    // 0 -> 1 -> 2 -> 3 -> 4, plus sibling branches off 0, 1, 2.
+    const pars = [_]i32{ -1, 0, 1, 2, 3, 0, 1, 2 };
+    try std.testing.expectEqual(@as(usize, 4), NativeSpecPlanner.treeMaxDepth(&pars));
+
+    var planner = NativeSpecPlanner.init(std.testing.allocator, 7);
+    defer planner.deinit();
+    planner.observeRoundTreeWithCal(null, 1, false, 7, NativeSpecPlanner.treeMaxDepth(&pars), 4, 25.0);
+    try std.testing.expectEqual(@as(f32, 1.0), planner.pos_accepted[4]);
+    try std.testing.expectEqual(@as(f32, 0.0), planner.pos_reached[5]);
 }
 
 test "NativeSpecPlanner disable and init(0) suppress Dual-SAM bypass and MTP telemetry" {

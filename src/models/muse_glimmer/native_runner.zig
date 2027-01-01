@@ -1302,6 +1302,7 @@ test "MuseGlimmer multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and
     try std.testing.expectEqual(expected_s1_len, r.lastCachedPromptTokens(2));
 
     // 5. Cold restart restores directly from incremental BlockL2Store + StateCache on slot 1.
+    r.ms_prefix.flushL2(null);
     const r_restart = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
     defer r_restart.deinit();
     r_restart.configureKvQuant(8, 4096);

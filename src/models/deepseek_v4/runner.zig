@@ -813,7 +813,7 @@ pub const Dsv4NativeRunner = struct {
             self.slot_pos[slot] = matched;
             if (slot == 0) self.pos = matched;
             try self.slots.recordRestored(self.allocator, slot, tokens[0..matched]);
-            if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
+            restored.recordHitTelemetry("dsv4", slot, "", tokens.len);
             return matched;
         }
         return 0;
@@ -1908,6 +1908,7 @@ test "Dsv4NativeRunner: 2-layer synthetic Metal+SSD prefill matches scalar decod
         _ = r_cache.reclaimIdleMemory();
 
         // Cold restart on a brand-new runner restores p_ext directly from BlockL2Store + StateCache.
+        r_cache.ms_prefix.flushL2(r_cache.paged_kv);
         const r_cold = try Dsv4NativeRunner.initSyntheticForTestMode(alloc, cfg, ew, mla_cfg_test, moe_cfg_test, &specs, 320, true);
         defer r_cold.deinit();
         r_cold.ms_prefix.l2_enabled = true;

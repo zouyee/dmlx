@@ -645,6 +645,7 @@ test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incr
     try std.testing.expectEqual(expected_s1_len, r.lastCachedPromptTokens(2));
 
     // 5. Cold restart restores directly from incremental BlockL2Store + StateCache on slot 1.
+    r.ms_prefix.flushL2(g4_nv.gemma4_native_paged_kv_ptr(r.eng));
     const r_restart = try Gemma4NativeRunner.init(alloc, cfg_json, dir_m);
     defer r_restart.deinit();
     r_restart.configureKvQuant(8, 8192);

@@ -278,21 +278,11 @@ pub const NativePrefixStore = struct {
             (if (df2 != null) state_cache_mod.FLAG_HAS_DRAFTER else 0) |
             (if (ds2 != null) FLAG_HAS_DS2 else 0) |
             (if (is_system_boundary) state_cache_mod.FLAG_SYSTEM_BOUNDARY else 0);
-        const st = try self.ms_prefix.saveBoundary(pkv, slot, tokens, w.buf.items, .{
+        _ = try self.ms_prefix.saveBoundary(pkv, slot, tokens, w.buf.items, .{
             .flags = flags,
             .first_token_id = first_token_id orelse 0,
             .persist_l2 = persist_l2,
         }, "qwen4_native");
-        if (st.blk_new > 0 or st.stored_l2) {
-            std.log.info("[qwen4_native] slot {d} saved shared-paged boundary ({d} tok, blk_new={d}, blk_reuse={d}, state={d} MiB, l2_state={})", .{
-                slot,
-                tokens.len,
-                st.blk_new,
-                st.blk_reuse,
-                w.buf.items.len / (1024 * 1024),
-                st.stored_l2,
-            });
-        }
     }
 
     /// Restores the longest boundary matching `prompt` into `slot` by intersecting
@@ -504,15 +494,7 @@ pub const NativePrefixStore = struct {
             }
         }
 
-        std.log.info("[qwen4_native] slot {d} shared-paged prefix hit{s}: reused {d}/{d} tokens (kv_ram={d} blk, kv_l2={d} blk, state={s})", .{
-            slot,
-            log_suffix,
-            st_hit.n_tokens,
-            prompt.len,
-            restored.kv_ram_blocks,
-            restored.kv_disk_blocks,
-            @tagName(st_hit.source),
-        });
+        restored.recordHitTelemetry("qwen4_native", slot, log_suffix, prompt.len);
         return hit;
     }
 

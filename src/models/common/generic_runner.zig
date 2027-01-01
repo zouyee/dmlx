@@ -394,7 +394,7 @@ pub const GenericNativeRunner = struct {
             if (ok) {
                 self.engine.setSlotKvLen(slot, matched);
                 try self.slots.recordRestored(self.allocator, slot, tokens[0..matched]);
-                if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
+                restored.recordHitTelemetry("generic_native", slot, "", tokens.len);
                 if (matched == tokens.len) {
                     self.slots.prefill_done[slot] = true;
                     out_exact_tok.* = exact_tok;
@@ -934,6 +934,7 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     for (0..V) |v| try std.testing.expectApproxEqAbs(ref_div_logits[v], got_div_logits[v], 2e-2);
 
     // 3. Simulated cold restart on a brand-new runner reading from BlockL2Store + StateCache L2.
+    r1.ms_prefix.flushL2(r1.engine.pagedKvPtr());
     const r2 = try GenericNativeRunner.init(alloc, tmp_path, recipe);
     defer r2.deinit();
     r2.configureKvQuant(8, 8192);
@@ -1057,12 +1058,14 @@ test "GenericNativeRunner multi-slot shared PagedKvStore cross-slot hit, hybrid 
     // Multi-slot VTable with NativeBatchOps enabled (max_slots == 4).
     const stop = [_]u32{0};
     const runner = try GenericNativeRunner.init(alloc, tmp_path, recipe);
-    errdefer runner.deinit();
+    var vt_owned = false;
+    errdefer if (!vt_owned) runner.deinit();
     runner.configureKvQuant(8, 8192);
     var vt = try GenericNativeRunner.intoVTableWithRunner(alloc, tmp_path, runner, recipe, .{
         .stop_tokens = &stop,
         .tool_protocol = .standard_xml,
     });
+    vt_owned = true;
     defer vt.deinit(vt.ptr, alloc);
 
     const batch = vt.native_decode.?.batch orelse return error.ExpectedMultiSlotBatchOps;

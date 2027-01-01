@@ -345,16 +345,19 @@ pub const Inkling2NativeRunner = struct {
         spec_profile: bool = false,
         allow_reject_sample: bool = true,
         df2_tree_nodes: usize = 7,
+        df2_tree_nodes_explicit: bool = false,
         b2_nodes_override: ?usize = null,
         use_pair_joint: bool = true,
         b2_budget: usize = 6,
 
         fn load() RuntimeFlags {
             const b2_nodes = runtime_config.specB2Nodes(7);
+            const tree_ov = runtime_config.specTreeNodes(7);
             return .{
                 .spec_profile = runtime_config.specProfEnabled(),
                 .allow_reject_sample = runtime_config.specRejectSample(true),
-                .df2_tree_nodes = runtime_config.specTreeNodes(7) orelse 7,
+                .df2_tree_nodes = tree_ov orelse 7,
+                .df2_tree_nodes_explicit = tree_ov != null,
                 .b2_nodes_override = b2_nodes,
                 .use_pair_joint = runtime_config.specPairJoint(b2_nodes == null),
                 .b2_budget = runtime_config.specB2Budget(14) orelse 6,
@@ -1221,7 +1224,7 @@ pub const Inkling2NativeRunner = struct {
                 };
             }
             if (ok) {
-                if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
+                restored.recordHitTelemetry("inkling2_native", slot, "", tokens.len);
                 if (matched == tokens.len) {
                     if (out_logits_f32) |dst| {
                         st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra_opt.?.logits_raw)[0..vocab], dst[0..vocab]);
@@ -1491,7 +1494,13 @@ pub const Inkling2NativeRunner = struct {
         } else {
             const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse
                 return native_spec.plainStepFallback(self, self.cfg.unpadded_vocab_size, anchor_tok, sample_params, out_tokens);
-            const round_nodes: usize = @min(self.max_draft_nodes, self.flags.df2_tree_nodes);
+            const max_n: usize = @min(self.max_draft_nodes, self.flags.df2_tree_nodes);
+            const round_nodes: usize = if (self.flags.df2_tree_nodes_explicit)
+                max_n
+            else if (cur_pos >= 2048)
+                self.spec.pickDraftNodesWithCal(self.spec.calibrationPtr(), 1, 1, @min(max_n, 4), @min(max_n, 4))
+            else
+                self.spec.pickDraftNodesWithCal(self.spec.calibrationPtr(), 1, 1, max_n, max_n);
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
             var chain_buf: [15]u32 = undefined;
             const chain_len = self.spec.queryLookupChain(&chain_buf);
@@ -1605,7 +1614,7 @@ pub const Inkling2NativeRunner = struct {
         for (0..acc_len) |k| {
             try self.slots.appendToken(self.allocator, 0, verify_ids[@intCast(accepted_path[k])]);
         }
-        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L - 1, acc_len - 1, vout.gpu_ms);
+        self.spec.observeRoundTreeWithCal(self.spec.calibrationPtr(), 1, used_bypass, L - 1, native_spec.NativeSpecPlanner.treeMaxDepth(parents[0..L]), acc_len - 1, vout.gpu_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         if (prof) {
             const t2 = std.c.mach_absolute_time();
@@ -2041,7 +2050,7 @@ pub const Inkling2NativeRunner = struct {
                 try self.slots.appendToken(self.allocator, active_slots[i], vids[i][@intCast(local_paths[i][k])]);
             }
             const sp = try self.slotSpec(active_slots[i]);
-            if (slot_L[i] > 1) sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], slot_L[i] - 1, acc_lens[i] - 1, vout.gpu_ms);
+            if (slot_L[i] > 1) sp.observeRoundTreeWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], slot_L[i] - 1, native_spec.NativeSpecPlanner.treeMaxDepth(pars[i][0..slot_L[i]]), acc_lens[i] - 1, vout.gpu_ms);
             sp.recordTokens(out_tokens[i][0..acc_lens[i]]);
         }
     }

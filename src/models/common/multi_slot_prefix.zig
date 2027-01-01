@@ -19,6 +19,8 @@ const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const pbt_mod = @import("../../metal_infer/prefix_block_tree.zig");
 const bl2_mod = @import("../../metal_infer/block_l2_store.zig");
 const state_cache_mod = @import("state_cache.zig");
+const metrics_mod = @import("../../metrics.zig");
+const runtime_config = @import("../../runtime_config.zig");
 
 pub const STATE_MAX_DISK_ENTRIES: usize = 64;
 
@@ -58,6 +60,33 @@ pub const RestoredBoundary = struct {
 
     pub fn fromL2(self: *const RestoredBoundary) bool {
         return self.kv_disk_blocks > 0 or self.state_hit.source == .l2_disk;
+    }
+
+    /// Records RAM/L2 prefix hit counters and emits one uniform log line across all runners.
+    pub fn recordHitTelemetry(
+        self: *const RestoredBoundary,
+        tag: []const u8,
+        slot: usize,
+        log_suffix: []const u8,
+        prompt_len: usize,
+    ) void {
+        if (self.fromL2()) {
+            metrics_mod.global.recordPrefixL2Hit();
+        } else {
+            metrics_mod.global.recordPrefixRamHit();
+        }
+        const matched = self.state_hit.n_tokens;
+        std.log.info("[{s}] slot {d} shared-paged prefix hit{s}: reused {d}/{d} tokens (delta={d}, kv_ram={d} blk, kv_l2={d} blk, state={s})", .{
+            tag,
+            slot,
+            log_suffix,
+            matched,
+            prompt_len,
+            prompt_len -| matched,
+            self.kv_ram_blocks,
+            self.kv_disk_blocks,
+            if (self.block_only) "blocks" else @tagName(self.state_hit.source),
+        });
     }
 };
 
@@ -181,7 +210,57 @@ pub const MultiSlotPrefixManager = struct {
         };
     }
 
+    /// Size-aware L2 `StateCache` milestone stride in tokens:
+    /// - Small tail-only states (`< 1 MiB`) write every boundary (`stride = 0`, negligible wear).
+    /// - Medium recurrent/sliding states (`1..128 MiB`, e.g. Qwen4 24 MiB / Qwen3.8 64 MiB)
+    ///   persist rolling boundaries on `1024`-token milestones (and leaves on shutdown).
+    /// - Very large sliding states (`>= 128 MiB`, e.g. Gemma 4 31B 330 MiB) use `2048`-token milestones.
+    pub fn effectiveL2StateStride(payload_bytes: usize) usize {
+        if (runtime_config.prefixL2StateStrideOverride()) |ov| return ov;
+        if (payload_bytes < 1024 * 1024) return 0;
+        if (payload_bytes >= 128 * 1024 * 1024) return 2048;
+        return 1024;
+    }
+
+    fn flushDeferredL2(self: *MultiSlotPrefixManager, pkv_opt: ?*paged_kv_mod.PagedKvStore) void {
+        if (!self.l2_enabled or self.disabled) return;
+        const sc = if (self.state_cache != null) &self.state_cache.? else return;
+        const FlushCtx = struct {
+            pkv: ?*paged_kv_mod.PagedKvStore,
+            tree: ?*pbt_mod.PrefixBlockTree,
+            bl2: ?*bl2_mod.BlockL2Store,
+        };
+        const onLeaf = struct {
+            fn f(c: FlushCtx, toks: []const u32) void {
+                const pkv = c.pkv orelse return;
+                const tree = c.tree orelse return;
+                const bl2 = c.bl2 orelse return;
+                _ = bl2.saveTreeBlocksEx(pkv, tree, toks, false) catch |err| {
+                    std.log.warn("[multi_slot_prefix] deferred leaf KV block flush skipped: {}", .{err});
+                };
+            }
+        }.f;
+        _ = sc.flushDeferredLeaves(FlushCtx{
+            .pkv = pkv_opt,
+            .tree = if (self.block_tree != null) &self.block_tree.? else null,
+            .bl2 = if (self.block_l2 != null) &self.block_l2.? else null,
+        }, onLeaf);
+    }
+
+    /// Flushes deferred write-back leaves, debounced `BlockL2Store` index updates,
+    /// and any in-flight asynchronous `StateCache` writes to SSD.
+    pub fn flushL2(self: *MultiSlotPrefixManager, pkv_opt: ?*paged_kv_mod.PagedKvStore) void {
+        self.flushDeferredL2(pkv_opt);
+        if (self.block_l2) |*bl2| {
+            bl2.flushDirtyIndex() catch |err| {
+                std.log.warn("[multi_slot_prefix] BlockL2Store flushDirtyIndex failed: {}", .{err});
+            };
+        }
+        if (self.state_cache) |*sc| sc.drainL2Writes();
+    }
+
     pub fn deinit(self: *MultiSlotPrefixManager, pkv_opt: ?*paged_kv_mod.PagedKvStore) void {
+        self.flushL2(pkv_opt);
         if (self.block_tree) |*t| {
             t.deinit(pkv_opt);
             self.block_tree = null;
@@ -295,7 +374,12 @@ pub const MultiSlotPrefixManager = struct {
         }
         if (self.state_cache == null) {
             const l2_cfg: ?state_cache_mod.L2Config = if (self.l2_enabled)
-                .{ .dir_opt = self.l2_dir_override, .max_entries = STATE_MAX_DISK_ENTRIES, .max_bytes = 0 }
+                .{
+                    .dir_opt = self.l2_dir_override,
+                    .max_entries = STATE_MAX_DISK_ENTRIES,
+                    .max_bytes = 0,
+                    .async_writes = true,
+                }
             else
                 null;
             self.state_cache = try state_cache_mod.StateCache.init(
@@ -361,10 +445,27 @@ pub const MultiSlotPrefixManager = struct {
             _ = try tree.insertSessionPrefix(pkv, slot, tokens);
         }
 
+        const is_sys = (opts.flags & state_cache_mod.FLAG_SYSTEM_BOUNDARY) != 0;
+        const l2_stride = effectiveL2StateStride(payload.len);
+        const want_l2: bool = blk_l2: {
+            if (!opts.persist_l2 or self.block_l2 == null or tokens.len < 256) break :blk_l2 false;
+            if (is_sys or l2_stride == 0) break :blk_l2 true;
+            const sc = &(self.state_cache orelse break :blk_l2 true);
+            const disk_pfx = sc.longestDiskBackedPrefix(tokens);
+            // Always persist a fresh session's first boundary (`disk_pfx == 0`), then gate
+            // subsequent rolling checkpoints on `l2_stride` tokens to avoid per-turn SSD wear.
+            break :blk_l2 (disk_pfx == 0) or (tokens.len -| disk_pfx >= l2_stride);
+        };
+
         var stats: SaveStats = .{};
         if (self.block_l2) |*bl2| {
-            if (tokens.len >= 64) {
-                if (bl2.saveSessionBlocks(pkv, slot, tokens)) |st_blk| {
+            // Pure Full-Attention models carry small tail-only states (<=256 KiB) and can
+            // recover from blocks alone; hybrid models with large recurrent/sliding states
+            // only persist KV blocks when a matching L2 state boundary is also written,
+            // avoiding orphaned disk writes on intermediate rolling turns.
+            const light_tail_only = payload.len <= 256 * 1024;
+            if (tokens.len >= 64 and (want_l2 or (opts.persist_l2 and light_tail_only))) {
+                if (bl2.saveSessionBlocksEx(pkv, slot, tokens, is_sys or want_l2)) |st_blk| {
                     stats.blk_new = st_blk.written_blocks;
                     stats.blk_reuse = st_blk.skipped_blocks;
                 } else |err| {
@@ -373,12 +474,15 @@ pub const MultiSlotPrefixManager = struct {
             }
         }
 
-        const want_l2 = opts.persist_l2 and self.block_l2 != null and tokens.len >= 256;
+        const defer_l2 = opts.persist_l2 and self.block_l2 != null and tokens.len >= 256 and !want_l2;
         const put_opts = state_cache_mod.PutOptions{
             .flags = opts.flags,
             .first_token_id = opts.first_token_id,
             .persist_l2 = want_l2,
-            // Retain both prompt-end and decode-end checkpoints under pure RAM LRU.
+            .defer_l2_until_flush = defer_l2,
+            // Retain shared prefix ancestors under RAM LRU (bounded by `state_ram_budget_bytes`
+            // with `FLAG_SYSTEM_BOUNDARY` priority) so concurrent slots extending a common prompt
+            // (`P -> P+A`, `P -> P+B`) never evict each other's branch point.
             .supersede_prefix_within = 0,
         };
         if (self.state_cache) |*sc| {
@@ -404,6 +508,17 @@ pub const MultiSlotPrefixManager = struct {
                     _ = tree.evictUnreferencedLeaves(pkv, tree.liveBlockCount() - eff_cap);
                 }
             }
+        }
+        if (stats.blk_new > 0 or stats.stored_l2) {
+            std.log.info("[{s}] slot {d} saved shared-paged boundary ({d} tok, blk_new={d}, blk_reuse={d}, state={d} MiB, l2_state={})", .{
+                tag,
+                slot,
+                tokens.len,
+                stats.blk_new,
+                stats.blk_reuse,
+                payload.len / (1024 * 1024),
+                stats.stored_l2,
+            });
         }
         return stats;
     }
@@ -687,6 +802,12 @@ test "MultiSlotPrefixManager.decodeEndSavePolicy skips oversized short replies a
     // >=16 new tokens (at least 1 newly sealed KV block): always persist RAM + L2.
     try std.testing.expectEqual(DecodeEndPolicy.ram_and_l2, mgr.decodeEndSavePolicy(16, 330 * 1024 * 1024));
     try std.testing.expectEqual(DecodeEndPolicy.ram_and_l2, mgr.decodeEndSavePolicy(64, 60 * 1024 * 1024));
+
+    if (runtime_config.prefixL2StateStrideOverride() == null) {
+        try std.testing.expectEqual(@as(usize, 0), MultiSlotPrefixManager.effectiveL2StateStride(128 * 1024));
+        try std.testing.expectEqual(@as(usize, 1024), MultiSlotPrefixManager.effectiveL2StateStride(64 * 1024 * 1024));
+        try std.testing.expectEqual(@as(usize, 2048), MultiSlotPrefixManager.effectiveL2StateStride(330 * 1024 * 1024));
+    }
 }
 
 test "SlotBookkeeping keeps slot tokens, saved offsets, checkpoints, and pending_reset synchronized" {

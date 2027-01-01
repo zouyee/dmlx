@@ -2097,7 +2097,7 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: []const Qwen38CommitSlotDe
 
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
-    if (any_paged_seal) {
+    if (any_paged_seal and eng.paged_kv.?.mode != .pure_uma) {
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q38_paged_seal_commit") != 0) {
             mtl.dmlx_mtl_release(cb);
             return -1;
@@ -2116,6 +2116,7 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: []const Qwen38CommitSlotDe
         eng.pending_commit_cb = cb;
         if (any_paged_kv) {
             const pkv = eng.paged_kv.?;
+            if (any_paged_seal) seal_guard.commitAll() catch return -1;
             for (0..B) |s| {
                 if (!slot_paged[s]) continue;
                 pkv.setSessionCommittedTokens(slot_ps[s], paged_old_committed[s] + @as(u32, @intCast(slots[s].path_len)));

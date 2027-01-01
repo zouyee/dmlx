@@ -591,6 +591,13 @@ pub fn prefixL2Dir() ?[]const u8 {
     return envStr("DMLX_PREFIX_L2_DIR");
 }
 
+/// Optional explicit override for L2 `StateCache` write stride in tokens
+/// (`DMLX_PREFIX_L2_STATE_STRIDE`). When unset, `MultiSlotPrefixManager`
+/// chooses an adaptive stride based on boundary payload size to minimize SSD wear.
+pub fn prefixL2StateStrideOverride() ?usize {
+    return envUsize("DMLX_PREFIX_L2_STATE_STRIDE");
+}
+
 /// Whether `PagedKvStore` shared multi-slot paged KV is enabled (`DMLX_KV_PAGED=0|false` disables).
 pub fn pagedKvEnabled() bool {
     return envBoolDefaultTrue("DMLX_KV_PAGED");

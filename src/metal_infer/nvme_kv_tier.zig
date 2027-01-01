@@ -39,10 +39,22 @@ pub const SsdWriteGuard = struct {
     const UNSET: u64 = std.math.maxInt(u64);
     const STATVFS_CACHE_SECS: i64 = 4;
     const STATVFS_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+    const QUOTA_FLUSH_STEP_BYTES: u64 = 128 * 1024 * 1024;
+    const QUOTA_MAGIC: [4]u8 = "DSQ1".*;
+    const QUOTA_VERSION: u32 = 1;
+
+    const QuotaFile = extern struct {
+        magic: [4]u8 = QUOTA_MAGIC,
+        version: u32 = QUOTA_VERSION,
+        window_start_sec: i64 = 0,
+        window_bytes_written: u64 = 0,
+    };
 
     var mu: Mutex = .{};
     var window_start_sec: i64 = 0;
     var window_bytes_written: u64 = 0;
+    var unsaved_bytes: u64 = 0;
+    var quota_loaded: bool = false;
     var quota_rejects: u64 = 0;
     var warned_quota: bool = false;
     var test_daily_limit_override: ?u64 = null;
@@ -87,6 +99,95 @@ pub const SsdWriteGuard = struct {
         const frsize: u64 = if (st.f_frsize > 0) @intCast(st.f_frsize) else @intCast(st.f_bsize);
         const avail: u64 = @intCast(st.f_bavail);
         return avail *| frsize;
+    }
+
+    fn resolveQuotaPathZ(buf: *[512]u8) ?[:0]const u8 {
+        if (runtime_config.prefixL2Dir()) |dir| {
+            return std.fmt.bufPrintZ(buf, "{s}/ssd_quota.v1", .{dir}) catch null;
+        }
+        if (runtime_config.homeDir()) |home| {
+            return std.fmt.bufPrintZ(buf, "{s}/.cache/dmlx/prefix_l2/ssd_quota.v1", .{home}) catch null;
+        }
+        return null;
+    }
+
+    fn loadQuotaFromPath(path_z: [*:0]const u8, now: i64) ?QuotaFile {
+        const fd = std.c.open(path_z, std.c.O{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return null;
+        defer _ = std.c.close(fd);
+        var qf: QuotaFile = undefined;
+        preadFullFd(fd, std.mem.asBytes(&qf), 0) catch return null;
+        if (!std.mem.eql(u8, &qf.magic, &QUOTA_MAGIC) or qf.version != QUOTA_VERSION) return null;
+        if (qf.window_start_sec <= 0 or now - qf.window_start_sec >= WINDOW_SECS) return null;
+        return qf;
+    }
+
+    fn saveQuotaToPath(path_z: [:0]const u8, start_sec: i64, written: u64) void {
+        if (start_sec <= 0) return;
+        // Ensure parent directory exists without heap allocations.
+        var dir_buf: [512]u8 = undefined;
+        if (std.mem.lastIndexOfScalar(u8, path_z, '/')) |slash| {
+            if (slash > 0 and slash < dir_buf.len) {
+                @memcpy(dir_buf[0..slash], path_z[0..slash]);
+                var i: usize = 1;
+                while (i <= slash) : (i += 1) {
+                    if (i == slash or dir_buf[i] == '/') {
+                        const saved = dir_buf[i];
+                        dir_buf[i] = 0;
+                        _ = mkdir(@ptrCast(&dir_buf), 0o755);
+                        dir_buf[i] = saved;
+                    }
+                }
+            }
+        }
+        var tmp_buf: [560]u8 = undefined;
+        const seq = g_session_seq.fetchAdd(1, .monotonic);
+        const tmp_z = std.fmt.bufPrintZ(&tmp_buf, "{s}.tmp.{d}.{d}", .{ path_z, getpid(), seq }) catch return;
+        const fd = std.c.open(tmp_z.ptr, std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return;
+        const qf = QuotaFile{
+            .window_start_sec = start_sec,
+            .window_bytes_written = written,
+        };
+        pwriteFullFd(fd, std.mem.asBytes(&qf), 0) catch {
+            _ = std.c.close(fd);
+            _ = unlink(tmp_z.ptr);
+            return;
+        };
+        _ = std.c.close(fd);
+        if (std.c.rename(tmp_z.ptr, path_z.ptr) != 0) {
+            _ = unlink(tmp_z.ptr);
+        }
+    }
+
+    fn ensurePersistedQuotaLoadedLocked(now: i64) void {
+        if (quota_loaded or builtin.is_test or test_daily_limit_override != null or test_min_free_override != null) return;
+        quota_loaded = true;
+        var path_buf: [512]u8 = undefined;
+        const path_z = resolveQuotaPathZ(&path_buf) orelse return;
+        if (loadQuotaFromPath(path_z.ptr, now)) |qf| {
+            window_start_sec = qf.window_start_sec;
+            window_bytes_written = qf.window_bytes_written;
+        }
+    }
+
+    /// Persists any uncheckpointed 24h write-quota bytes so server restarts
+    /// cannot reset the daily SSD wear-protection window.
+    pub fn flushPersistedQuota() void {
+        if (builtin.is_test or test_daily_limit_override != null or test_min_free_override != null) return;
+        mu.lock();
+        if (unsaved_bytes == 0 or window_start_sec <= 0) {
+            mu.unlock();
+            return;
+        }
+        const start_sec = window_start_sec;
+        const written = window_bytes_written;
+        unsaved_bytes = 0;
+        mu.unlock();
+
+        var path_buf: [512]u8 = undefined;
+        const path_z = resolveQuotaPathZ(&path_buf) orelse return;
+        saveQuotaToPath(path_z, start_sec, written);
     }
 
     pub fn checkWrite(path_z: [*:0]const u8, nbytes: u64) !void {
@@ -142,9 +243,11 @@ pub const SsdWriteGuard = struct {
         if (limit == 0) return;
         mu.lock();
         defer mu.unlock();
+        ensurePersistedQuotaLoadedLocked(now);
         if (window_start_sec == 0 or now - window_start_sec >= WINDOW_SECS) {
             window_start_sec = now;
             window_bytes_written = 0;
+            unsaved_bytes = 0;
             warned_quota = false;
         }
         if (window_bytes_written +| nbytes > limit) {
@@ -164,15 +267,33 @@ pub const SsdWriteGuard = struct {
     pub fn recordWrite(nbytes: u64) void {
         if (nbytes == 0) return;
         const now = time(null);
+        var flush_start: i64 = 0;
+        var flush_written: u64 = 0;
         mu.lock();
-        defer mu.unlock();
+        ensurePersistedQuotaLoadedLocked(now);
         if (window_start_sec == 0 or now - window_start_sec >= WINDOW_SECS) {
             window_start_sec = now;
             window_bytes_written = 0;
+            unsaved_bytes = 0;
             warned_quota = false;
         }
         window_bytes_written +|= nbytes;
         statvfs_bytes_since +|= nbytes;
+        unsaved_bytes +|= nbytes;
+        if (!builtin.is_test and test_daily_limit_override == null and test_min_free_override == null and
+            unsaved_bytes >= QUOTA_FLUSH_STEP_BYTES)
+        {
+            flush_start = window_start_sec;
+            flush_written = window_bytes_written;
+            unsaved_bytes = 0;
+        }
+        mu.unlock();
+        if (flush_start > 0) {
+            var path_buf: [512]u8 = undefined;
+            if (resolveQuotaPathZ(&path_buf)) |path_z| {
+                saveQuotaToPath(path_z, flush_start, flush_written);
+            }
+        }
     }
 
     pub fn setTestOverrides(daily_limit: ?u64, min_free: ?u64) void {
@@ -182,6 +303,8 @@ pub const SsdWriteGuard = struct {
         test_min_free_override = min_free;
         window_start_sec = time(null);
         window_bytes_written = 0;
+        unsaved_bytes = 0;
+        quota_loaded = true;
         warned_quota = false;
         statvfs_valid = false;
     }
@@ -922,4 +1045,19 @@ test "hashCompatSignature differentiates KV layout and RoPE parameters" {
     const sig_c = hashCompatSignature("qwen4", 8, 0, 1_000_000.0, 1, &toks);
     try std.testing.expect(sig_a != sig_b);
     try std.testing.expect(sig_a != sig_c);
+}
+
+test "SsdWriteGuard quota file persists across restarts and resets after 24h window" {
+    const path_z = "/tmp/dmlx_test_ssd_quota.v1";
+    defer _ = unlink(path_z);
+    _ = unlink(path_z);
+
+    const now: i64 = 1_800_000_000;
+    SsdWriteGuard.saveQuotaToPath(path_z, now - 120, 512 * 1024 * 1024);
+    const loaded = SsdWriteGuard.loadQuotaFromPath(path_z, now) orelse return error.ExpectedQuotaFile;
+    try std.testing.expectEqual(now - 120, loaded.window_start_sec);
+    try std.testing.expectEqual(@as(u64, 512 * 1024 * 1024), loaded.window_bytes_written);
+
+    // Expired >24h window must return null so quota resets cleanly.
+    try std.testing.expect(SsdWriteGuard.loadQuotaFromPath(path_z, now + 24 * 3600) == null);
 }

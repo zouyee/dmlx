@@ -927,7 +927,7 @@ pub fn commitSessionTreeBatch(
     }
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
-    if (any_new_blks) {
+    if (any_new_blks and pkv.mode != .pure_uma) {
         const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, debug_label);
         mtl.dmlx_mtl_release(cb);
         if (rc != 0) return false;
@@ -935,6 +935,9 @@ pub fn commitSessionTreeBatch(
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         pending_commit_cb.* = cb;
+        if (any_new_blks) {
+            seal_guard.commitAll() catch return false;
+        }
     }
     for (items) |it| {
         pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
@@ -2154,6 +2157,7 @@ pub const PagedKvStore = struct {
     pub fn notifySessionBlocksSealed(self: *PagedKvStore, slot: usize, start_block: u32, n_blocks: u32) !void {
         if (n_blocks == 0) return;
         const sess = &self.sessions[slot];
+        const prev_sealed = sess.sealed_blocks;
         const end_block = start_block + n_blocks;
         if (end_block > sess.sealed_blocks) sess.sealed_blocks = end_block;
         const min_toks = sess.sealed_blocks * self.geom.block_tokens;
@@ -2166,12 +2170,20 @@ pub const PagedKvStore = struct {
         if (self.mode == .tiered_nvme) {
             const nv = try self.ensureNvmeTier(true);
             const blk_bytes = self.geom.blockDataBytes();
+            // Enqueue async Write-Behind only for blocks that have aged out of the
+            // active `local_blocks` pin window into `.hot`, avoiding wasted SSD writes
+            // on permanent `sink_blocks` and active tail blocks that may never be evicted.
+            const prev_local_start: u32 = if (prev_sealed > self.local_blocks) prev_sealed - self.local_blocks else 0;
+            const new_local_start: u32 = if (sess.sealed_blocks > self.local_blocks) sess.sealed_blocks - self.local_blocks else 0;
+            const flush_start: u32 = @max(self.sink_blocks, @min(prev_local_start, start_block));
+            const flush_end: u32 = @max(flush_start, new_local_start);
             for (self.layers) |*ly| {
-                for (start_block..end_block) |bi| {
+                for (flush_start..flush_end) |bi| {
+                    if (bi >= sess.block_ids.items.len) break;
                     const bid = sess.block_ids.items[bi];
                     if (bid == COLD_SENTINEL) continue;
                     const rec = &ly.records[bid];
-                    if (rec.slot != COLD_SENTINEL and !rec.on_disk.load(.acquire)) {
+                    if (rec.state == .hot and rec.slot != COLD_SENTINEL and !rec.on_disk.load(.acquire)) {
                         try nv.enqueueWriteBehind(.{
                             .layer_idx = ly.layer_idx,
                             .block_idx = bid,
@@ -6590,4 +6602,40 @@ test "PagedKvStore regression: attachSessionPrefix pre-validation, super_built_b
     }
     store.resetSession(0);
     try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
+}
+
+test "PagedKvStore Mode B skips pinned sink and local tail blocks during Write-Behind" {
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    defer std.debug.assert(dba.deinit() == .ok);
+
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+
+    const geom = KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = 2,
+        .head_dim = 128,
+        .layout = .gqa_kv,
+        .format = .hadamard_q8,
+        .index_kind = .hadamard_dc_box,
+        .max_seq = 256 * 16,
+    };
+    const store = try PagedKvStore.init(alloc, dev, geom, geom.chunkBytes(), null);
+    defer store.deinit();
+    store.sink_blocks = 30;
+    store.local_blocks = 30;
+
+    // 64 blocks = 30 sink (pinned) + 4 hot (30..34) + 30 local tail (pinned).
+    try store.prepareBlocksForSeal(0, 64);
+    try store.notifyBlocksSealed(0, 64);
+    try std.testing.expectEqual(TierMode.tiered_nvme, store.mode);
+    const nv = store.nvme orelse return error.ExpectedNvmeTier;
+    nv.drainWrites();
+
+    // Only the 4 unpinned `.hot` blocks (30..34) should have been flushed to NVMe.
+    try std.testing.expectEqual(@as(u64, 4), nv.stats().blocks_written);
+    for (0..30) |b| try std.testing.expect(!store.layers[0].records[b].on_disk.load(.acquire));
+    for (30..34) |b| try std.testing.expect(store.layers[0].records[b].on_disk.load(.acquire));
+    for (34..64) |b| try std.testing.expect(!store.layers[0].records[b].on_disk.load(.acquire));
 }

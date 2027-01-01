@@ -367,7 +367,10 @@ pub const ChatTemplate = struct {
             try result.appendSlice(self.allocator, "\n");
             if (!self.plain_chatml and std.mem.eql(u8, msg.role, "assistant")) {
                 const reasoning = std.mem.trim(u8, msg.reasoning_content, " \t\n\r");
-                if (reasoning.len > 0) {
+                const trimmed_content = std.mem.trim(u8, msg.content, " \t\n\r");
+                if (std.mem.startsWith(u8, trimmed_content, "<think>")) {
+                    // Caller already embedded `<think>...</think>` inside content.
+                } else if (reasoning.len > 0) {
                     try result.appendSlice(self.allocator, "<think>\n");
                     try result.appendSlice(self.allocator, reasoning);
                     try result.appendSlice(self.allocator, "\n</think>\n\n");
@@ -1173,4 +1176,27 @@ test "applyGemma4: matches HF chat_template.jinja for thinking on/off and tool t
             "<|tool_response>response:get_weather{temp:22}<tool_response|>",
         tr,
     );
+}
+
+test "applyChatML preserves reasoning_content and avoids double-wrapping embedded think blocks" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initChatML(allocator);
+
+    const msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .reasoning_content = "step 1", .content = "hello" },
+        .{ .role = "user", .content = "next" },
+    };
+    const rendered = try tpl.applyWithOptions(&msgs, true, "medium", false);
+    defer allocator.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<|im_start|>assistant\n<think>\nstep 1\n</think>\n\nhello<|im_end|>\n") != null);
+
+    const embedded = [_]ChatMessage{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "<think>\nraw\n</think>\n\nhello" },
+    };
+    const r2 = try tpl.applyWithOptions(&embedded, false, "medium", false);
+    defer allocator.free(r2);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "<think>\n\n</think>\n\n<think>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "<|im_start|>assistant\n<think>\nraw\n</think>\n\nhello<|im_end|>\n") != null);
 }

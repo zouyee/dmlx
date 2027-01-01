@@ -119,7 +119,10 @@ pub const BlockL2Store = struct {
     by_hash: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     io_scratch: []align(4096) u8,
     alive_count: usize = 0,
+    dirty_blocks_since_flush: usize = 0,
     lru_clock: u64 = 1,
+
+    pub const DEFAULT_INDEX_FLUSH_BLOCK_STRIDE: usize = 64;
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -201,7 +204,17 @@ pub const BlockL2Store = struct {
         return self;
     }
 
+    pub fn flushDirtyIndex(self: *BlockL2Store) !void {
+        if (self.dirty_blocks_since_flush == 0) return;
+        try self.flushIndex();
+        self.dirty_blocks_since_flush = 0;
+    }
+
     pub fn deinit(self: *BlockL2Store) void {
+        self.flushDirtyIndex() catch |err| {
+            std.log.warn("[block_l2_store] flushDirtyIndex on deinit failed: {}", .{err});
+        };
+        nvme_mod.SsdWriteGuard.flushPersistedQuota();
         if (self.data_fd >= 0) {
             _ = std.c.close(self.data_fd);
             self.data_fd = -1;
@@ -612,15 +625,60 @@ pub const BlockL2Store = struct {
 
     /// Incrementally persists sealed 16-token blocks of `slot` that are not yet
     /// present in `blocks.dat`, skipping already-persisted prefix blocks with
-    /// zero bytes written.
+    /// zero bytes written, and flushes `index.bin` immediately.
     pub fn saveSessionBlocks(
         self: *BlockL2Store,
         pkv: *PagedKvStore,
         slot: usize,
         tokens: []const u32,
     ) !SaveStats {
+        return self.saveSessionBlocksEx(pkv, slot, tokens, true);
+    }
+
+    /// Incrementally persists sealed 16-token blocks of `slot`. When `force_flush_index`
+    /// is false, `index.bin` rewrites are batched until `DEFAULT_INDEX_FLUSH_BLOCK_STRIDE`
+    /// new blocks accumulate or `deinit()` runs, avoiding O(N) metadata write amplification.
+    pub fn saveSessionBlocksEx(
+        self: *BlockL2Store,
+        pkv: *PagedKvStore,
+        slot: usize,
+        tokens: []const u32,
+        force_flush_index: bool,
+    ) !SaveStats {
         try pkv.finishAsyncPrefetch();
-        const sess_bids = pkv.sessionBlockIds(slot);
+        return self.saveBlockIdsEx(pkv, pkv.sessionBlockIds(slot), tokens, force_flush_index);
+    }
+
+    /// Persists any missing 16-token blocks for `tokens` directly from resident
+    /// `PrefixBlockTree` block IDs (used when flushing deferred write-back leaves on shutdown).
+    pub fn saveTreeBlocksEx(
+        self: *BlockL2Store,
+        pkv: *PagedKvStore,
+        tree: *PrefixBlockTree,
+        tokens: []const u32,
+        force_flush_index: bool,
+    ) !SaveStats {
+        const n_blks = tokens.len / BLOCK_TOKENS;
+        if (n_blks == 0) return .{};
+        try pkv.finishAsyncPrefetch();
+        var stack_bids: [2048]u32 = undefined;
+        const bids = if (n_blks <= stack_bids.len)
+            stack_bids[0..n_blks]
+        else
+            try self.allocator.alloc(u32, n_blks);
+        defer if (n_blks > stack_bids.len) self.allocator.free(bids);
+        const found = tree.lookupLongestPrefix(tokens, bids, null);
+        if (found == 0) return .{};
+        return self.saveBlockIdsEx(pkv, bids[0..found], tokens[0 .. found * BLOCK_TOKENS], force_flush_index);
+    }
+
+    fn saveBlockIdsEx(
+        self: *BlockL2Store,
+        pkv: *PagedKvStore,
+        sess_bids: []const u32,
+        tokens: []const u32,
+        force_flush_index: bool,
+    ) !SaveStats {
         const n_blks = @min(tokens.len / BLOCK_TOKENS, sess_bids.len);
         var stats: SaveStats = .{};
         if (n_blks == 0) return stats;
@@ -683,7 +741,11 @@ pub const BlockL2Store = struct {
         }
 
         if (stats.written_blocks > 0) {
-            try self.flushIndex();
+            self.dirty_blocks_since_flush += stats.written_blocks;
+            if (force_flush_index or self.dirty_blocks_since_flush >= DEFAULT_INDEX_FLUSH_BLOCK_STRIDE) {
+                try self.flushIndex();
+                self.dirty_blocks_since_flush = 0;
+            }
         }
         return stats;
     }
@@ -814,6 +876,7 @@ pub const BlockL2Store = struct {
                 self.flushIndex() catch |err| {
                     std.log.warn("[block_l2_store] flushIndex after corrupt slot removal failed: {}", .{err});
                 };
+                self.dirty_blocks_since_flush = 0;
                 break;
             }
             off += c_len;
@@ -1135,5 +1198,40 @@ test "BlockL2Store incremental save, simulated restart hybrid RAM+SSD hydrate, G
         var st: std.c.Stat = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.fstat(l2.data_fd, &st));
         try std.testing.expectEqual(@as(i64, @intCast(4 * saved_slot_stride)), st.size);
+    }
+
+    // --- Test 4: Debounced saveSessionBlocksEx(..., false) defers index.bin flush until deinit ---
+    {
+        removeDirFiles(alloc, sub_dir);
+        const store = try PagedKvStore.init(alloc, dev, geom, 32 * 1024 * 1024, null);
+        defer store.deinit();
+        {
+            var l2 = try BlockL2Store.init(alloc, base_dir, MODEL_HASH, geom, 64 * 1024 * 1024);
+            defer l2.deinit();
+            try store.prepareSessionBlocksForSeal(0, 0, 4);
+            {
+                const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+                defer mtl.dmlx_mtl_release(cb);
+                const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+                defer mtl.dmlx_mtl_release(enc);
+                var ec = shim.EncoderCache{};
+                for (0..N_LAYERS) |li| {
+                    store.encodeSealSessionLayer(0, enc, &ec, &psos, li, b_k[li], b_v[li], 0, 4, false, false, TOTAL_TOKS, 0);
+                }
+                mtl.dmlx_mtl_enc_end(enc);
+                try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "bl2_seal_debounce"));
+            }
+            try store.notifySessionBlocksSealed(0, 0, 4);
+            const s_def = try l2.saveSessionBlocksEx(store, 0, toks[0..64], false);
+            try std.testing.expectEqual(@as(usize, 4), s_def.written_blocks);
+            try std.testing.expectEqual(@as(usize, 4), l2.dirty_blocks_since_flush);
+            // index.bin is NOT written yet (4 < DEFAULT_INDEX_FLUSH_BLOCK_STRIDE); deinit flushes it.
+            try std.testing.expect(std.c.access(l2.index_path_z.ptr, std.c.F_OK) != 0);
+        }
+        // After deinit, reopening BlockL2Store sees all 4 persisted blocks intact.
+        var l2_reopen = try BlockL2Store.init(alloc, base_dir, MODEL_HASH, geom, 64 * 1024 * 1024);
+        defer l2_reopen.deinit();
+        try std.testing.expectEqual(@as(usize, 4), l2_reopen.liveBlockCount());
+        try std.testing.expectEqual(@as(usize, 4), l2_reopen.findLongestPrefixOnDisk(toks[0..64], 4));
     }
 }

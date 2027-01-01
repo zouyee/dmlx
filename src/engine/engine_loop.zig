@@ -1195,9 +1195,18 @@ pub const EngineLoop = struct {
         const duration_ns = ticksToNs(end_ticks - req.start_time_ns);
         const duration_ms = @as(f64, @floatFromInt(duration_ns)) / 1_000_000.0;
         const prompt_len = req.prompt_tokens.len;
+        const cached_len = @min(req.cached_prompt_tokens, prompt_len);
+        const delta_len = prompt_len - cached_len;
         const gen_len = req.token_count;
         const tokens_per_sec = if (duration_ns > 0 and gen_len > 0)
             @as(f64, @floatFromInt(gen_len)) * 1_000_000_000.0 / @as(f64, @floatFromInt(duration_ns))
+        else
+            0.0;
+        const decode_tps = if (phases[2]) |dec_ns|
+            if (dec_ns > 0 and gen_len > 0)
+                @as(f64, @floatFromInt(gen_len)) * 1_000_000_000.0 / @as(f64, @floatFromInt(dec_ns))
+            else
+                0.0
         else
             0.0;
         metrics_mod.global.addPhases(phases);
@@ -1209,8 +1218,8 @@ pub const EngineLoop = struct {
             phase_len += chunk.len;
         }
         std.log.info(
-            "[RequestLog] id={d} model={s} streaming={} prompt_tokens={d} generated_tokens={d} duration_ms={d:.2} tokens_per_sec={d:.2}{s}",
-            .{ req.id, req.model_name, req.streaming, prompt_len, gen_len, duration_ms, tokens_per_sec, phase_buf[0..phase_len] },
+            "[RequestLog] id={d} model={s} streaming={} prompt_tokens={d} cached_tokens={d} delta_tokens={d} generated_tokens={d} duration_ms={d:.2} tokens_per_sec={d:.2} decode_tps={d:.2}{s}",
+            .{ req.id, req.model_name, req.streaming, prompt_len, cached_len, delta_len, gen_len, duration_ms, tokens_per_sec, decode_tps, phase_buf[0..phase_len] },
         );
     }
 };

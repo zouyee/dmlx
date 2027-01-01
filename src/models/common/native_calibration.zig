@@ -25,9 +25,9 @@ const runtime_config = @import("../../runtime_config.zig");
 
 pub const MAX_BATCH: usize = 16;
 pub const MAX_DRAFT: usize = 7;
-/// Bumped to v2 to invalidate v1 caches that recorded Qwen4 deferred-CB encode times
-/// and unconditionally diluted `prior_p`.
-const CALIB_VERSION: u32 = 2;
+/// Bumped to v3 to invalidate v2 caches where branching DFlash2 trees recorded
+/// fake rejections beyond max tree depth (driving `prior_p[5]` to the 0.05 floor).
+const CALIB_VERSION: u32 = 3;
 
 pub const BatchDraftRecommendation = struct {
     per_slot_nodes: usize,
@@ -128,6 +128,19 @@ pub const NativeCalibration = struct {
         round_ms: f64,
         accepted_drafts_avg: f32,
     ) void {
+        self.observeWithDepth(batch_size, draft_nodes, draft_nodes, round_ms, accepted_drafts_avg);
+    }
+
+    /// Records round latency for total verified `draft_nodes` while updating conditional
+    /// acceptance probabilities `prior_p[1..max_depth]` only up to the tree's reachable depth.
+    pub fn observeWithDepth(
+        self: *NativeCalibration,
+        batch_size: usize,
+        draft_nodes: usize,
+        max_depth: usize,
+        round_ms: f64,
+        accepted_drafts_avg: f32,
+    ) void {
         if (batch_size == 0 or batch_size > MAX_BATCH) return;
         if (!(round_ms > 0.05 and round_ms < 60_000.0)) return;
 
@@ -157,15 +170,15 @@ pub const NativeCalibration = struct {
         }
         self.cost_samples[bi][draft_nodes] = @min(cnt + 1, 10_000);
 
-        if (draft_nodes > 0 and std.math.isFinite(accepted_drafts_avg) and accepted_drafts_avg >= 0.0) {
+        const eff_depth = @min(max_depth, draft_nodes);
+        if (eff_depth > 0 and std.math.isFinite(accepted_drafts_avg) and accepted_drafts_avg >= 0.0) {
             const p_alpha: f32 = if (self.prior_samples < 8) 0.25 else 0.08;
-            const k = std.math.clamp(accepted_drafts_avg, 0.0, @as(f32, @floatFromInt(draft_nodes)));
+            const k = std.math.clamp(accepted_drafts_avg, 0.0, @as(f32, @floatFromInt(eff_depth)));
             const full_acc: usize = @intFromFloat(@floor(k));
             const frac: f32 = k - @as(f32, @floatFromInt(full_acc));
-            // Update only positions actually reached (1..min(full_acc+1, draft_nodes))
-            // so `prior_p[i]` remains an unbiased conditional acceptance probability
-            // `P(accept_i | reached_i)` rather than being diluted by `1 / draft_nodes`.
-            const reached: usize = @min(full_acc + 1, draft_nodes);
+            // Bound `reached` by `eff_depth` so branching trees with max depth < draft_nodes
+            // never record synthetic rejections past their deepest leaf.
+            const reached: usize = @min(full_acc + 1, eff_depth);
             var i: usize = 1;
             while (i <= reached) : (i += 1) {
                 const target: f32 = if (i <= full_acc) 1.0 else frac;
@@ -615,7 +628,14 @@ fn detectHardwareSignature(out: *[96]u8) usize {
     return len + suffix.len;
 }
 
+fn isEphemeralTestModelPath(model_id: []const u8) bool {
+    return std.mem.startsWith(u8, model_id, "/tmp/") or
+        std.mem.startsWith(u8, model_id, "/private/tmp/") or
+        std.mem.startsWith(u8, model_id, "/var/folders/");
+}
+
 fn buildDefaultCachePath(allocator: std.mem.Allocator, hw_sig: []const u8, model_id: []const u8) ?[]u8 {
+    if (isEphemeralTestModelPath(model_id)) return null;
     var base_buf: [256]u8 = undefined;
     const base_dir: []const u8 = blk: {
         if (std.c.getenv("XDG_CACHE_HOME")) |xdg| {
@@ -711,7 +731,7 @@ test "NativeCalibration parseJson rejects non-positive or out-of-range cached va
     defer cal.deinit();
 
     const poisoned =
-        \\{"version":2,"prior_samples":999999,"prior_p":[1.0,2.5,-1.0,0.6,0.5,0.4,0.3,0.2],
+        \\{"version":3,"prior_samples":999999,"prior_p":[1.0,2.5,-1.0,0.6,0.5,0.4,0.3,0.2],
         \\"cost_ms":[[-5.0,0.0,1e9,30.0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]],
         \\"cost_samples":[[5,5,5,5,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]]}
     ;
@@ -725,7 +745,7 @@ test "NativeCalibration parseJson rejects non-positive or out-of-range cached va
     try std.testing.expect(cal.prior_p[1] >= 0.05 and cal.prior_p[1] <= 0.99);
     try std.testing.expect(cal.prior_p[2] >= 0.05 and cal.prior_p[2] <= 0.99);
 
-    // Stale v1 calibration caches must be ignored completely.
+    // Stale v1/v2 calibration caches must be ignored completely.
     var cal_v1 = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
     defer cal_v1.deinit();
     const stale_v1 =
@@ -737,6 +757,17 @@ test "NativeCalibration parseJson rejects non-positive or out-of-range cached va
     try std.testing.expectEqual(@as(u32, 0), cal_v1.cost_samples[0][7]);
     try std.testing.expectEqual(@as(u32, 0), cal_v1.cost_samples[1][1]);
     try std.testing.expectEqual(@as(u32, 0), cal_v1.prior_samples);
+
+    var cal_v2 = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
+    defer cal_v2.deinit();
+    const stale_v2 =
+        \\{"version":2,"prior_samples":437,"prior_p":[1.0,0.98,0.89,0.88,0.68,0.05,0.69,0.51],
+        \\"cost_ms":[[0,0,0,0,0,0,0,59.6]],
+        \\"cost_samples":[[0,0,0,0,0,0,0,346]]}
+    ;
+    cal_v2.parseJson(stale_v2);
+    try std.testing.expectEqual(@as(u32, 0), cal_v2.cost_samples[0][7]);
+    try std.testing.expectEqual(@as(u32, 0), cal_v2.prior_samples);
 
     // Conditional prior_p update must not dilute acceptance rate by `1 / draft_nodes`.
     var cal_cond = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
@@ -783,4 +814,23 @@ test "NativeCalibration detects hardware M-knee and scales recommendations to B=
 
     const rec16 = cal.recommendBatchDraftBudget(16, 1, 7, 64);
     try std.testing.expect(rec16.per_slot_nodes >= 1 and 16 * (rec16.per_slot_nodes + 1) <= 64);
+}
+
+test "NativeCalibration.observeWithDepth avoids synthetic rejections beyond tree max depth and skips /tmp paths" {
+    const allocator = std.testing.allocator;
+    var cal = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
+    defer cal.deinit();
+
+    const p5_before = cal.prior_p[5];
+    // 7-node branching tree with max depth 4: repeated full-depth acceptance (4/4) must boost
+    // prior_p[1..4] without hammering prior_p[5] down to the 0.05 floor.
+    for (0..40) |_| {
+        cal.observeWithDepth(1, 7, 4, 45.0, 4.0);
+    }
+    try std.testing.expectEqual(@as(u32, 40), cal.cost_samples[0][7]);
+    try std.testing.expect(cal.prior_p[4] > 0.90);
+    try std.testing.expectEqual(p5_before, cal.prior_p[5]);
+
+    try std.testing.expect(buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/tmp/dmlx_gemma4_native_toy_test") == null);
+    try std.testing.expect(buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/private/tmp/dmlx_toy") == null);
 }

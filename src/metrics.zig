@@ -75,11 +75,13 @@ pub const Metrics = struct {
     phase_count: [phase_names.len]std.atomic.Value(u64),
     generation_tokens_total: std.atomic.Value(u64),
     prompt_tokens_total: std.atomic.Value(u64),
+    prompt_cached_tokens_total: std.atomic.Value(u64),
     mtp_drafts_total: std.atomic.Value(u64),
     mtp_accepted_drafts_total: std.atomic.Value(u64),
     mtp_rounds_total: std.atomic.Value(u64),
     mtp_verify_duration_us_total: std.atomic.Value(u64),
     active_batch_slots: std.atomic.Value(u32),
+    prefix_ram_hits_total: std.atomic.Value(u64),
     prefix_l2_hits_total: std.atomic.Value(u64),
 
     pub fn init() Metrics {
@@ -95,11 +97,13 @@ pub const Metrics = struct {
             .phase_count = phase_count,
             .generation_tokens_total = std.atomic.Value(u64).init(0),
             .prompt_tokens_total = std.atomic.Value(u64).init(0),
+            .prompt_cached_tokens_total = std.atomic.Value(u64).init(0),
             .mtp_drafts_total = std.atomic.Value(u64).init(0),
             .mtp_accepted_drafts_total = std.atomic.Value(u64).init(0),
             .mtp_rounds_total = std.atomic.Value(u64).init(0),
             .mtp_verify_duration_us_total = std.atomic.Value(u64).init(0),
             .active_batch_slots = std.atomic.Value(u32).init(0),
+            .prefix_ram_hits_total = std.atomic.Value(u64).init(0),
             .prefix_l2_hits_total = std.atomic.Value(u64).init(0),
         };
     }
@@ -136,6 +140,12 @@ pub const Metrics = struct {
         _ = self.generation_tokens_total.fetchAdd(generated_tokens, .monotonic);
     }
 
+    pub fn addCachedPromptTokens(self: *Metrics, cached_tokens: u64) void {
+        if (cached_tokens > 0) {
+            _ = self.prompt_cached_tokens_total.fetchAdd(cached_tokens, .monotonic);
+        }
+    }
+
     /// Total HTTP requests handled across all routes (for /api/status).
     pub fn totalRequests(self: *Metrics) u64 {
         var total: u64 = 0;
@@ -156,6 +166,10 @@ pub const Metrics = struct {
 
     pub fn setActiveBatchSlots(self: *Metrics, slots: u32) void {
         self.active_batch_slots.store(slots, .monotonic);
+    }
+
+    pub fn recordPrefixRamHit(self: *Metrics) void {
+        _ = self.prefix_ram_hits_total.fetchAdd(1, .monotonic);
     }
 
     pub fn recordPrefixL2Hit(self: *Metrics) void {
@@ -238,6 +252,7 @@ pub const Metrics = struct {
 
         try appendMetric(&out, allocator, "dmlx_generation_tokens_total", "counter", "Completion tokens emitted.", "{d}", self.generation_tokens_total.load(.monotonic));
         try appendMetric(&out, allocator, "dmlx_prompt_tokens_total", "counter", "Prompt tokens processed.", "{d}", self.prompt_tokens_total.load(.monotonic));
+        try appendMetric(&out, allocator, "dmlx_prompt_cached_tokens_total", "counter", "Prompt tokens served from prefix cache.", "{d}", self.prompt_cached_tokens_total.load(.monotonic));
 
         const mtp_drafts = self.mtp_drafts_total.load(.monotonic);
         const mtp_accepted = self.mtp_accepted_drafts_total.load(.monotonic);
@@ -257,6 +272,7 @@ pub const Metrics = struct {
         try appendMetric(&out, allocator, "dmlx_queue_depth", "gauge", "Requests currently queued waiting for the engine.", "{d}", rt.queue_depth);
         try appendMetric(&out, allocator, "dmlx_memory_pressure_level", "gauge", "System memory guard level (0=ok, 1=warn, 2=critical).", "{d}", rt.memory_pressure_level);
         try appendMetric(&out, allocator, "dmlx_process_phys_footprint_bytes", "gauge", "Process physical memory footprint (including Metal/IOSurface).", "{d}", rt.phys_footprint_bytes);
+        try appendMetric(&out, allocator, "dmlx_prefix_ram_hits_total", "counter", "RAM prefix cache restore hits.", "{d}", self.prefix_ram_hits_total.load(.monotonic));
         try appendMetric(&out, allocator, "dmlx_prefix_l2_hits_total", "counter", "L2 NVMe prefix cache restore hits.", "{d}", self.prefix_l2_hits_total.load(.monotonic));
 
         const uptime: i64 = if (rt.start_time_unix > 0 and rt.now_unix > rt.start_time_unix) rt.now_unix - rt.start_time_unix else 0;
@@ -348,6 +364,8 @@ test "renderWithRuntime exposes footprint, pressure, queue depth, batch slots, a
     const allocator = std.testing.allocator;
     var m = Metrics.init();
     m.setActiveBatchSlots(3);
+    m.addCachedPromptTokens(1280);
+    m.recordPrefixRamHit();
     m.recordPrefixL2Hit();
     m.recordPrefixL2Hit();
     const body = try m.renderWithRuntime(allocator, .{
@@ -364,6 +382,8 @@ test "renderWithRuntime exposes footprint, pressure, queue depth, batch slots, a
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_queue_depth 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_memory_pressure_level 1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_process_phys_footprint_bytes 21474836480\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_prompt_cached_tokens_total 1280\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_prefix_ram_hits_total 1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_prefix_l2_hits_total 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_uptime_seconds 25\n") != null);
 }

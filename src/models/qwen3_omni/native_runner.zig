@@ -1921,16 +1921,7 @@ pub const Qwen3OmniNativeRunner = struct {
             if (restored_ok) {
                 pos_ptr.* = @intCast(matched);
                 try self.slots.recordRestored(self.allocator, slot, tokens[0..matched]);
-                if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
-                std.log.info("[qwen3_omni_native] slot {d} shared-paged prefix hit ({s}): reused {d}/{d} tokens (delta={d}, ram_blks={d}, l2_blks={d})", .{
-                    slot,
-                    if (restored.block_only) "blocks" else if (restored.fromL2()) "l2" else "ram",
-                    matched,
-                    tokens.len,
-                    tokens.len - matched,
-                    restored.kv_ram_blocks,
-                    restored.kv_disk_blocks,
-                });
+                restored.recordHitTelemetry("qwen3_omni_native", slot, "", tokens.len);
                 if (matched == tokens.len) {
                     self.slots.prefill_done[slot] = true;
                     out_exact_tok.* = exact_tok;

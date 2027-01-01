@@ -1131,7 +1131,7 @@ pub const Qwen38NativeRunner = struct {
         // Chunked prefill (ANE 2-step split when remaining >= ane_min_chunk; GPU chunked otherwise).
         const has_nax = self.rt.hasNax();
         const prefill_chunk = runtime_config.prefillChunkSizeForDevice(1, has_nax).chunk_tokens;
-        const ane_min_chunk: usize = runtime_config.denseAneMinChunk(@intCast(2 * ane_split_mod.min_rows), has_nax);
+        const ane_min_chunk: usize = runtime_config.denseAneMinChunk(@intCast(ane_split_mod.min_rows), has_nax);
         const ane_max_chunk: usize = @intCast(2 * ane_split_mod.max_rows);
         const tail_window_start: usize = run_tokens.len -| native_df2.Qwen4NativeDFlash2.ring_capacity;
         var pos_off: usize = 0;
@@ -1426,7 +1426,7 @@ pub const Qwen38NativeRunner = struct {
             for (0..acc_len) |i| {
                 try self.active_tokens.append(self.allocator, verify_ids[@intCast(accepted_path[i])]);
             }
-            spec_ptr.observeRoundWithCal(spec_ptr.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
+            spec_ptr.observeRoundTreeWithCal(spec_ptr.calibrationPtr(), 1, used_bypass, L -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(parents[0..L]), acc_len -| 1, vout.gpu_ms);
         } else {
             if (self.extra_slots[slot - 1]) |es| {
                 for (0..acc_len) |i| {
@@ -1675,7 +1675,7 @@ pub const Qwen38NativeRunner = struct {
 
         const has_nax = self.rt.hasNax();
         const base_chunk = runtime_config.prefillChunkSizeForDevice(1, has_nax).chunk_tokens;
-        const ane_min_chunk: usize = runtime_config.denseAneMinChunk(@intCast(2 * ane_split_mod.min_rows), has_nax);
+        const ane_min_chunk: usize = runtime_config.denseAneMinChunk(@intCast(ane_split_mod.min_rows), has_nax);
         const ane_max_chunk: usize = @intCast(2 * ane_split_mod.max_rows);
         const plevel: u8 = @intFromEnum(memory_mod.samplePressureLevelCached(0.92, 0.95));
         const pkv_max = paged_kv_mod.storeSafePrefillCap(
@@ -2107,7 +2107,7 @@ pub const Qwen38NativeRunner = struct {
                 for (0..accs[p]) |i| {
                     try self.active_tokens.append(self.allocator, ids[p][@intCast(local_paths[p][i])]);
                 }
-                self.spec.observeRoundWithCal(self.spec.calibrationPtr(), B, byp[p], lens[p] -| 1, accs[p] -| 1, vout.gpu_ms);
+                self.spec.observeRoundTreeWithCal(self.spec.calibrationPtr(), B, byp[p], lens[p] -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(pars[p][0..lens[p]]), accs[p] -| 1, vout.gpu_ms);
             } else {
                 if (self.extra_slots[ord_slots[p] - 1]) |es| {
                     for (0..accs[p]) |i| {
@@ -2220,22 +2220,12 @@ pub const Qwen38NativeRunner = struct {
             (if (want_lh) state_cache_mod.FLAG_HAS_LAST_HIDDEN else 0) |
             (if (self.df2 != null) state_cache_mod.FLAG_HAS_DRAFTER else 0) |
             (if (is_system_boundary) state_cache_mod.FLAG_SYSTEM_BOUNDARY else 0);
-        const st = try self.ms_prefix.saveBoundary(pkv, slot, toks, w.buf.items, .{
+        _ = try self.ms_prefix.saveBoundary(pkv, slot, toks, w.buf.items, .{
             .flags = flags,
             .first_token_id = next_tok orelse 0,
             .persist_l2 = persist_l2,
         }, "qwen38_native");
         if (slot < MAX_BATCH_SLOTS) self.slot_last_saved_len[slot] = toks.len;
-        if (st.blk_new > 0 or st.stored_l2) {
-            std.log.info("[qwen38_native] slot {d} saved shared-paged boundary ({d} tok, blk_new={d}, blk_reuse={d}, state={d} MiB, l2_state={})", .{
-                slot,
-                toks.len,
-                st.blk_new,
-                st.blk_reuse,
-                w.buf.items.len / (1024 * 1024),
-                st.stored_l2,
-            });
-        }
     }
 
     fn tryRestoreMultiSlot(
@@ -2359,16 +2349,7 @@ pub const Qwen38NativeRunner = struct {
             try es.active_tokens.appendSlice(self.allocator, prompt[0..restored.state_hit.n_tokens]);
         }
         if (slot < MAX_BATCH_SLOTS) self.slot_last_saved_len[slot] = restored.state_hit.n_tokens;
-        if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
-        std.log.info("[qwen38_native] slot {d} shared-paged prefix hit{s}: reused {d}/{d} tokens (kv_ram={d} blk, kv_l2={d} blk, state={s})", .{
-            slot,
-            log_suffix,
-            restored.state_hit.n_tokens,
-            prompt.len,
-            restored.kv_ram_blocks,
-            restored.kv_disk_blocks,
-            if (restored.state_hit.source == .ram) "ram" else "l2_disk",
-        });
+        restored.recordHitTelemetry("qwen38_native", slot, log_suffix, prompt.len);
 
         var hit = L2Hit{
             .matched_tokens = restored.state_hit.n_tokens,

@@ -3165,7 +3165,7 @@ pub export fn inkling2_native_commit_tree_batch(
 
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
-    if (any_new_blks) {
+    if (any_new_blks and eng.paged_kv.?.mode != .pure_uma) {
         const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "inkling2_paged_commit");
         mtl.dmlx_mtl_release(cb);
         if (rc != 0) return -1;
@@ -3181,6 +3181,7 @@ pub export fn inkling2_native_commit_tree_batch(
         eng.pending_commit_cb = cb;
         if (any_paged) {
             const pkv = eng.paged_kv.?;
+            if (any_new_blks) seal_guard.commitAll() catch return -1;
             for (0..n_slots) |slot| {
                 if (!eng.isSlotPaged(slot_ids[slot])) continue;
                 const off_u: u32 = @intCast(slot_visits[slot][0].cache_offset);

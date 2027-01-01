@@ -1033,8 +1033,7 @@ static inline void dmlx_kv_paged_sdpa_hq8_tg_step(
     uint has_v,
     uint tid,
     uint nt,
-    uint u4_col,
-    uint u4_sub,
+    uint lane,
     float4 q0,
     float4 q1,
     threadgroup uint4 (*ks_tg)[STRIDE16],
@@ -1074,9 +1073,14 @@ static inline void dmlx_kv_paged_sdpa_hq8_tg_step(
     float bmax = -1e38f;
     #pragma unroll
     for (uint j = 0u; j < N_TOKS; ++j) {
-        const uint4 kw = ks_tg[j][u4_col];
-        float dot_p = dot(q0, float4(as_type<char4>(kw[u4_sub])));
-        if (V4 >= 2u) dot_p += dot(q1, float4(as_type<char4>(kw[u4_sub + 1u])));
+        float dot_p;
+        if (V4 == 1u) {
+            const uint kw = ((const threadgroup uint *)ks_tg[j])[lane];
+            dot_p = dot(q0, float4(as_type<char4>(kw)));
+        } else {
+            const uint2 kw = ((const threadgroup uint2 *)ks_tg[j])[lane];
+            dot_p = dot(q0, float4(as_type<char4>(kw.x))) + dot(q1, float4(as_type<char4>(kw.y)));
+        }
         const float sc = simd_sum(dot_p) * float(ksc_tg[j]);
         sc_arr[j] = sc;
         bmax = max(bmax, sc);
@@ -1092,9 +1096,15 @@ static inline void dmlx_kv_paged_sdpa_hq8_tg_step(
         const float pv = fast::exp2(sc_arr[j] - m_new);
         l_i += pv;
         const float pvs = pv * float(vsc_tg[j]);
-        const uint4 vw = (has_v != 0u) ? vs_tg[j][u4_col] : ks_tg[j][u4_col];
-        o0 = fma(float4(pvs), float4(as_type<char4>(vw[u4_sub])), o0);
-        if (V4 >= 2u) o1 = fma(float4(pvs), float4(as_type<char4>(vw[u4_sub + 1u])), o1);
+        const threadgroup uint4 *v_row = (has_v != 0u) ? vs_tg[j] : ks_tg[j];
+        if (V4 == 1u) {
+            const uint vw = ((const threadgroup uint *)v_row)[lane];
+            o0 = fma(float4(pvs), float4(as_type<char4>(vw)), o0);
+        } else {
+            const uint2 vw = ((const threadgroup uint2 *)v_row)[lane];
+            o0 = fma(float4(pvs), float4(as_type<char4>(vw.x)), o0);
+            o1 = fma(float4(pvs), float4(as_type<char4>(vw.y)), o1);
+        }
     }
 }
 
@@ -1135,9 +1145,6 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
     constexpr uint STRIDE16 = HD >> 4u;
     constexpr bool CAN_TG_STAGE = (HD <= 256u);
     const uint d0 = lane * (V4 * 4u);
-    const uint c_lane = lane * V4;
-    const uint u4_col = c_lane >> 2u;
-    const uint u4_sub = c_lane & 3u;
 
     threadgroup uint4 ks_tg[CAN_TG_STAGE ? 16u : 1u][CAN_TG_STAGE ? STRIDE16 : 1u];
     threadgroup uint4 vs_tg[CAN_TG_STAGE ? 16u : 1u][CAN_TG_STAGE ? STRIDE16 : 1u];
@@ -1191,11 +1198,11 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
             if (p.is_sparse == 2u) {
                 dmlx_kv_paged_sdpa_hq8_tg_step<HD, 4u, V4, CAN_TG_STAGE ? STRIDE16 : 1u>(
                     k_blk, v_blk, block_scales, sc_blk_base, sub_t0, hk, p.n_kv_heads, p.has_v,
-                    tid, nt, u4_col, u4_sub, q0, q1, ks_tg, vs_tg, ksc_tg, vsc_tg, m_i, l_i, o0, o1);
+                    tid, nt, lane, q0, q1, ks_tg, vs_tg, ksc_tg, vsc_tg, m_i, l_i, o0, o1);
             } else {
                 dmlx_kv_paged_sdpa_hq8_tg_step<HD, 16u, V4, CAN_TG_STAGE ? STRIDE16 : 1u>(
                     k_blk, v_blk, block_scales, sc_blk_base, 0u, hk, p.n_kv_heads, p.has_v,
-                    tid, nt, u4_col, u4_sub, q0, q1, ks_tg, vs_tg, ksc_tg, vsc_tg, m_i, l_i, o0, o1);
+                    tid, nt, lane, q0, q1, ks_tg, vs_tg, ksc_tg, vsc_tg, m_i, l_i, o0, o1);
             }
             if (bi + 1u < b_end) threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {

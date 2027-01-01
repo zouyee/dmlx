@@ -341,6 +341,7 @@ pub const EngineTurn = struct {
         if (!self.metrics_recorded) {
             self.metrics_recorded = true;
             metrics_mod.global.addTokenCounts(@intCast(self.prompt_len), @intCast(self.req_state.token_count));
+            metrics_mod.global.addCachedPromptTokens(@intCast(@min(self.req_state.cached_prompt_tokens, self.prompt_len)));
         }
     }
 

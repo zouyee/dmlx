@@ -452,6 +452,7 @@ pub const Qwen4NativeRunner = struct {
         self.extra_slots = .{null} ** 15;
         self.flags = RuntimeFlags.load();
         self.configureKvQuant(self.kv_quant_bits, self.weights.cfg.max_position_embeddings);
+        self.ensureAne();
         return self;
     }
 
@@ -950,7 +951,6 @@ pub const Qwen4NativeRunner = struct {
                 self.last_cached_tokens[slot] = hit.matched_tokens;
                 if (slot < self.slot_last_saved_len.len) self.slot_last_saved_len[slot] = hit.matched_tokens;
                 try self.slotActiveTokens(slot).appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
-                if (hit.from_l2) metrics_mod.global.recordPrefixL2Hit();
                 if (hit.matched_tokens >= tokens.len) {
                     const tok = if (want_full_logits)
                         try self.decodeExactHitLogits(tokens, hit.first_token_id, &hit.last_hidden_bf16, out_logits_f32)
@@ -1432,7 +1432,7 @@ pub const Qwen4NativeRunner = struct {
         }
 
         try self.active_tokens.appendSlice(self.allocator, accepted_in_toks[0..acc_len]);
-        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
+        self.spec.observeRoundTreeWithCal(self.spec.calibrationPtr(), 1, used_bypass, L -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(row_parent[0..L]), acc_len -| 1, vout.gpu_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }
@@ -2181,7 +2181,7 @@ pub const Qwen4NativeRunner = struct {
             }
             try self.slotActiveTokens(slot).appendSlice(self.allocator, acc_in_toks[i][0..al]);
             const sp = try self.slotSpec(slot);
-            sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], L_arr[i] -| 1, al -| 1, vout.gpu_ms);
+            sp.observeRoundTreeWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], L_arr[i] -| 1, native_spec.NativeSpecPlanner.treeMaxDepth(row_parent[i][0..L_arr[i]]), al -| 1, vout.gpu_ms);
             sp.recordTokens(out_tokens[oi][0..al]);
         }
     }

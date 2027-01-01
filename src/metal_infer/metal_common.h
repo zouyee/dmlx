@@ -138,6 +138,65 @@ static inline BOOL dmlx_metal_cache_enabled(void) {
 
 static const char kDmlxBinArchiveAssocKey = 0;
 
+// Cap compiled Metal binary archive disk usage (256 MiB / 128 files, LRU by mtime)
+// once per process on a utility background queue so shader edits do not accumulate indefinitely.
+static inline void dmlx_prune_metal_cache_dir(NSString *dir, NSString *keep_path) {
+#if __has_feature(objc_arc)
+    if (!dir) return;
+    static dispatch_once_t s_prune_once;
+    dispatch_once(&s_prune_once, ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *dirUrl = [NSURL fileURLWithPath:dir isDirectory:YES];
+        NSArray<NSURLResourceKey> *keys = @[NSURLContentModificationDateKey, NSURLFileSizeKey, NSURLIsRegularFileKey];
+        NSArray<NSURL *> *urls = [fm contentsOfDirectoryAtURL:dirUrl
+                                   includingPropertiesForKeys:keys
+                                                      options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                        error:nil];
+        if (!urls || urls.count == 0) return;
+
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray arrayWithCapacity:urls.count];
+        unsigned long long total_bytes = 0;
+        for (NSURL *u in urls) {
+            if (![[u pathExtension] isEqualToString:@"metalbin"]) continue;
+            NSNumber *isReg = nil;
+            [u getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil];
+            if (![isReg boolValue]) continue;
+            NSDate *mtime = nil;
+            NSNumber *fsize = nil;
+            [u getResourceValue:&mtime forKey:NSURLContentModificationDateKey error:nil];
+            [u getResourceValue:&fsize forKey:NSURLFileSizeKey error:nil];
+            unsigned long long sz = fsize ? fsize.unsignedLongLongValue : 0ULL;
+            total_bytes += sz;
+            [entries addObject:@{
+                @"path": u.path,
+                @"mtime": mtime ? mtime : [NSDate distantPast],
+                @"size": @(sz),
+            }];
+        }
+
+        const unsigned long long kMaxBytes = 256ULL * 1024ULL * 1024ULL;
+        const NSUInteger kMaxFiles = 128;
+        if (entries.count <= kMaxFiles && total_bytes <= kMaxBytes) return;
+
+        [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [(NSDate *)a[@"mtime"] compare:(NSDate *)b[@"mtime"]];
+        }];
+        NSUInteger remaining = entries.count;
+        for (NSDictionary *e in entries) {
+            if (remaining <= kMaxFiles && total_bytes <= kMaxBytes) break;
+            NSString *p = e[@"path"];
+            if (keep_path && [p isEqualToString:keep_path]) continue;
+            unlink(p.UTF8String);
+            unsigned long long sz = [e[@"size"] unsignedLongLongValue];
+            total_bytes = (total_bytes > sz) ? (total_bytes - sz) : 0ULL;
+            remaining -= 1;
+        }
+    });
+#else
+    (void)dir; (void)keep_path;
+#endif
+}
+
 static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta, id<MTLDevice> dev, id<MTLLibrary> lib) {
     if (!meta) return;
 #if __has_feature(objc_arc)
@@ -175,6 +234,7 @@ static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta, id<MTL
                     NSError *serErr = nil;
                     if ([arch serializeToURL:tmpUrl error:&serErr]) {
                         rename(tmpPath.UTF8String, path.UTF8String);
+                        dmlx_prune_metal_cache_dir(dir, path);
                     } else {
                         unlink(tmpPath.UTF8String);
                     }
