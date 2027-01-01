@@ -598,16 +598,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             });
         }
 
-        fn saveDecodeEndIfNeeded(self: *Self, slot: usize) void {
-            if (!self.useMultiSlotPaged() or self.ms_prefix.isDisabled()) return;
-            const delta = self.slots.pendingDecodeDelta(slot, 32);
-            if (delta == 0) return;
-            const toks = self.slots.tokensOf(slot);
-            if (self.slotPosPtr(slot).* != @as(i32, @intCast(toks.len))) return;
+        fn estimateBoundaryStateBytes(self: *const Self, n_tokens: usize) usize {
             const geom = Traits.estimateMultiSlotGeometry(&self.cfg);
             const sw: usize = self.cfg.text.sliding_window;
             const slide_cap: usize = sw + 1280;
-            const active_rows: usize = @min(toks.len, sw);
+            const active_rows: usize = @min(n_tokens, sw);
             const est_slide_sq8: usize = if (slide_cap > 0)
                 ((geom.sliding_bytes / 2) *| active_rows) / slide_cap
             else
@@ -618,7 +613,16 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             else
                 est_slide_sq8;
             const est_df2_sq8: usize = if (self.df2) |d| d.ringTotalBytes() / 2 else 0;
-            const pol = self.ms_prefix.decodeEndSavePolicy(delta, est_slide +| est_df2_sq8);
+            return est_slide +| est_df2_sq8;
+        }
+
+        fn saveDecodeEndIfNeeded(self: *Self, slot: usize) void {
+            if (!self.useMultiSlotPaged() or self.ms_prefix.isDisabled()) return;
+            const delta = self.slots.pendingDecodeDelta(slot, 32);
+            if (delta == 0) return;
+            const toks = self.slots.tokensOf(slot);
+            if (self.slotPosPtr(slot).* != @as(i32, @intCast(toks.len))) return;
+            const pol = self.ms_prefix.decodeEndSavePolicy(delta, self.estimateBoundaryStateBytes(toks.len));
             if (pol == .skip) return;
             self.saveMultiSlotBoundary(slot, toks, null, null, false, pol == .ram_and_l2);
         }
@@ -1402,7 +1406,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 const keep_sys_only = (!ms_active and sys_checkpoint > 0 and
                     tokens.len - sys_checkpoint <= 64 and
                     self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
-                if (!keep_sys_only) {
+                const want_prompt_save = if (ms_active and out_logits_f32 == null)
+                    self.ms_prefix.shouldSavePromptEnd(offset, tokens.len, 32, self.estimateBoundaryStateBytes(tokens.len))
+                else
+                    !keep_sys_only;
+                if (want_prompt_save) {
                     // Defer KV + DFlash2 snapshot copy until after token 0 is delivered to remove
                     // host memcpy + df2.sync() latency from TTFT.
                     self.deferPrefixSnapshot(tokens, next_tok, out_logits_f32);
@@ -1460,7 +1468,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const keep_sys_only = (!ms_active and sys_checkpoint > 0 and
                 tokens.len - sys_checkpoint <= 64 and
                 self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
-            if (!keep_sys_only) {
+            const want_prompt_save = if (ms_active)
+                self.ms_prefix.shouldSavePromptEnd(offset, tokens.len, 32, self.estimateBoundaryStateBytes(tokens.len))
+            else
+                !keep_sys_only;
+            if (want_prompt_save) {
                 self.savePrefixSnapshot(slot, tokens, next_tok, null, false);
             }
             sp.recordPrompt(tokens, next_tok);
@@ -1554,7 +1566,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const keep_sys_only = (!ms_active and sys_checkpoint > 0 and
                 full_prompt.len - sys_checkpoint <= 64 and
                 self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
-            if (!keep_sys_only) {
+            const want_prompt_save = if (ms_active)
+                self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(slot), full_prompt.len, 32, self.estimateBoundaryStateBytes(full_prompt.len))
+            else
+                !keep_sys_only;
+            if (want_prompt_save) {
                 self.savePrefixSnapshot(slot, full_prompt, next_tok, null, false);
             }
             sp.recordPrompt(full_prompt, next_tok);

@@ -1260,7 +1260,11 @@ pub const Qwen38NativeRunner = struct {
 
         const lptr = last_logits_bf16 orelse return error.MissingLogits;
         const best_id = nw.argmaxBf16(lptr[0..vocab], out_logits_f32);
-        if (is_new_prompt and total_vis_rows == 0 and !self.has_vision_prompt and self.active_tokens.items.len >= 32) {
+        const want_prompt_save = if (self.useMultiSlotPagedForSlot(0) and out_logits_f32 == null)
+            self.ms_prefix.shouldSavePromptEnd(self.last_cached_tokens[0], self.active_tokens.items.len, 32, self.estimateBoundaryStateBytes())
+        else
+            self.active_tokens.items.len >= 32;
+        if (is_new_prompt and total_vis_rows == 0 and !self.has_vision_prompt and want_prompt_save) {
             self.pending_prefix_next_tok = best_id;
             if (last_hidden_bf16) |lh| {
                 @memcpy(&self.pending_prefix_last_hidden, lh[0..5120]);
@@ -1780,7 +1784,11 @@ pub const Qwen38NativeRunner = struct {
         const lptr = sub_out.logits_bf16 orelse return error.MissingLogits;
         const best_id = nw.argmaxBf16(lptr[0..@intCast(self.cfg.vocab_size)], null);
         if (slot == 0) {
-            if (self.active_tokens.items.len >= 32) {
+            const want_prompt_save = if (ms_slot)
+                self.ms_prefix.shouldSavePromptEnd(self.last_cached_tokens[0], self.active_tokens.items.len, 32, self.estimateBoundaryStateBytes())
+            else
+                self.active_tokens.items.len >= 32;
+            if (want_prompt_save) {
                 self.pending_prefix_next_tok = best_id;
                 if (sub_out.last_hidden_bf16) |lh| {
                     @memcpy(&self.pending_prefix_last_hidden, lh[0..5120]);
@@ -1792,8 +1800,11 @@ pub const Qwen38NativeRunner = struct {
             }
             self.spec.recordPrompt(full_prompt, best_id);
         } else {
-            const can_save = if (ms_slot) !self.ms_prefix.isDisabled() else !self.prefix_slots.isDisabled();
-            if (full_prompt.len >= 32 and can_save) {
+            const want_prompt_save = if (ms_slot)
+                self.ms_prefix.shouldSavePromptEnd(self.last_cached_tokens[slot], full_prompt.len, 32, self.estimateBoundaryStateBytes())
+            else
+                full_prompt.len >= 32 and !self.prefix_slots.isDisabled();
+            if (want_prompt_save) {
                 if (self.df2) |d| d.sync();
                 self.savePrefixSnapshotSlot(slot, gdn_slabs, attn_states, full_prompt, best_id, null, false) catch |err| {
                     std.log.warn("[qwen38_native] slot {d} prefix save failed: {}", .{ slot, err });
@@ -2149,6 +2160,10 @@ pub const Qwen38NativeRunner = struct {
         last_hidden_bf16: [5120]u16 = .{0} ** 5120,
     };
 
+    fn estimateBoundaryStateBytes(self: *const Qwen38NativeRunner) usize {
+        return 42 * 1024 * 1024 + (if (self.df2) |d| d.ringTotalBytes() / 2 else 0);
+    }
+
     fn saveDecodeEndMultiSlot(
         self: *Qwen38NativeRunner,
         slot: usize,
@@ -2158,8 +2173,7 @@ pub const Qwen38NativeRunner = struct {
     ) void {
         if (slot >= MAX_BATCH_SLOTS or toks.len < 16 or toks.len <= self.slot_last_saved_len[slot]) return;
         const delta = toks.len -| self.slot_last_saved_len[slot];
-        const est_state: usize = 42 * 1024 * 1024 + (if (self.df2) |d| d.ringTotalBytes() / 2 else 0);
-        const pol = self.ms_prefix.decodeEndSavePolicy(delta, est_state);
+        const pol = self.ms_prefix.decodeEndSavePolicy(delta, self.estimateBoundaryStateBytes());
         if (pol == .skip) return;
         self.saveMultiSlotBoundary(slot, gdn_slabs, attn_states, toks, null, null, false, pol == .ram_and_l2) catch |err| {
             std.log.warn("[qwen38_native] slot {d} decode-end multi-slot save failed: {}", .{ slot, err });

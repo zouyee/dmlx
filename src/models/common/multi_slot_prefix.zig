@@ -346,6 +346,27 @@ pub const MultiSlotPrefixManager = struct {
         return self.disabled or (self.state_ram_budget_bytes == 0 and self.prefix_kv_max_bytes == 0 and !self.l2_enabled);
     }
 
+    pub const WARM_PROMPT_SAVE_MIN_DELTA: usize = 512;
+    pub const HEAVY_STATE_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+    /// Returns whether a prompt-end boundary should be captured when prefill ends.
+    /// Cold turns (`cached_tokens == 0`), lightweight tail-only models (`< 1 MiB`
+    /// boundary state), and large warm increments (`>= 512` new tokens) always
+    /// checkpoint; heavy recurrent/sliding models (`>= 1 MiB` state) on short warm
+    /// turns skip the intermediate prompt-end copy and let `releaseSlot` persist
+    /// the authoritative `decode-end` boundary off the TTFT/ITL critical path.
+    pub fn shouldSavePromptEnd(
+        self: *const MultiSlotPrefixManager,
+        cached_tokens: usize,
+        prompt_len: usize,
+        min_tokens: usize,
+        est_state_bytes: usize,
+    ) bool {
+        if (self.isDisabled() or prompt_len < min_tokens) return false;
+        if (cached_tokens == 0 or est_state_bytes < HEAVY_STATE_THRESHOLD_BYTES) return true;
+        return prompt_len -| cached_tokens >= WARM_PROMPT_SAVE_MIN_DELTA;
+    }
+
     /// Decides whether a decode-end boundary checkpoint should be saved to RAM+L2,
     /// RAM-only, or skipped when `< 16` new tokens were generated (zero newly sealed
     /// KV blocks) and the state payload is too large to reside comfortably in RAM.
@@ -822,6 +843,13 @@ test "MultiSlotPrefixManager.decodeEndSavePolicy skips oversized short replies a
         try std.testing.expectEqual(@as(usize, 1024), MultiSlotPrefixManager.effectiveL2StateStride(64 * 1024 * 1024));
         try std.testing.expectEqual(@as(usize, 2048), MultiSlotPrefixManager.effectiveL2StateStride(330 * 1024 * 1024));
     }
+
+    try std.testing.expect(!mgr.shouldSavePromptEnd(0, 16, 32, 64 * 1024 * 1024));
+    try std.testing.expect(mgr.shouldSavePromptEnd(0, 2048, 32, 64 * 1024 * 1024));
+    try std.testing.expect(mgr.shouldSavePromptEnd(2048, 2048 + 32, 32, 256 * 1024));
+    try std.testing.expect(!mgr.shouldSavePromptEnd(2048, 2048 + 128, 32, 64 * 1024 * 1024));
+    try std.testing.expect(!mgr.shouldSavePromptEnd(2048, 2048 + 511, 32, 64 * 1024 * 1024));
+    try std.testing.expect(mgr.shouldSavePromptEnd(2048, 2048 + 512, 32, 64 * 1024 * 1024));
 }
 
 test "SlotBookkeeping keeps slot tokens, saved offsets, checkpoints, and pending_reset synchronized" {

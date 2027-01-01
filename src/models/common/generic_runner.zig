@@ -426,9 +426,11 @@ pub const GenericNativeRunner = struct {
             };
             try self.slots.appendSlice(self.allocator, 0, run_tokens);
             self.slots.prefill_done[0] = true;
-            self.saveBoundarySlot(0, tokens, next_tok, out_logits_f32, true) catch |err| {
-                std.log.warn("[generic_native] slot 0 prompt-end boundary save failed: {}", .{err});
-            };
+            if (out_logits_f32 != null or self.ms_prefix.shouldSavePromptEnd(matched, tokens.len, 16, self.engine.slidingSq8BytesPerSlot(tokens.len))) {
+                self.saveBoundarySlot(0, tokens, next_tok, out_logits_f32, true) catch |err| {
+                    std.log.warn("[generic_native] slot 0 prompt-end boundary save failed: {}", .{err});
+                };
+            }
             self.spec.recordPrompt(tokens, next_tok);
             return next_tok;
         }
@@ -471,9 +473,11 @@ pub const GenericNativeRunner = struct {
         };
         try self.slots.appendSlice(self.allocator, slot, run_tokens);
         self.slots.prefill_done[slot] = true;
-        self.saveBoundarySlot(slot, tokens, next_tok, null, true) catch |err| {
-            std.log.warn("[generic_native] slot {d} prompt-end boundary save failed: {}", .{ slot, err });
-        };
+        if (self.ms_prefix.shouldSavePromptEnd(matched, tokens.len, 16, self.engine.slidingSq8BytesPerSlot(tokens.len))) {
+            self.saveBoundarySlot(slot, tokens, next_tok, null, true) catch |err| {
+                std.log.warn("[generic_native] slot {d} prompt-end boundary save failed: {}", .{ slot, err });
+            };
+        }
         sp.recordPrompt(tokens, next_tok);
         return next_tok;
     }
@@ -526,7 +530,7 @@ pub const GenericNativeRunner = struct {
         if (!is_last) return false;
 
         self.slots.prefill_done[slot] = true;
-        if (self.useMultiSlotPaged()) {
+        if (self.useMultiSlotPaged() and self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(slot), full_prompt.len, 16, self.engine.slidingSq8BytesPerSlot(full_prompt.len))) {
             self.saveBoundarySlot(slot, full_prompt, next_tok, null, true) catch |err| {
                 std.log.warn("[generic_native] slot {d} chunked prompt-end save failed: {}", .{ slot, err });
             };

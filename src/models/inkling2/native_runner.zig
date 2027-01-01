@@ -1374,9 +1374,11 @@ pub const Inkling2NativeRunner = struct {
             }
             if (is_new_prompt) {
                 self.slots.prefill_done[0] = true;
-                self.saveBoundarySlot(0, tokens, next_tok, if (out_logits_f32) |dst| dst.ptr else null, false, true) catch |err| {
-                    std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
-                };
+                if (out_logits_f32 != null or self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(0), tokens.len, 32, self.localSlidingSq8BytesPerSlot())) {
+                    self.saveBoundarySlot(0, tokens, next_tok, if (out_logits_f32) |dst| dst.ptr else null, false, true) catch |err| {
+                        std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
+                    };
+                }
                 self.spec.recordPrompt(tokens, next_tok);
             } else {
                 self.spec.recordTokens(&.{next_tok});
@@ -1430,9 +1432,11 @@ pub const Inkling2NativeRunner = struct {
         const best_id = argmaxF32(lptr[0..vocab]);
         if (is_new_prompt and total_vis_rows == 0) {
             self.slots.prefill_done[0] = true;
-            self.saveBoundarySlot(0, tokens, best_id, lptr, false, true) catch |err| {
-                std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
-            };
+            if (out_logits_f32 != null or self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(0), tokens.len, 32, self.localSlidingSq8BytesPerSlot())) {
+                self.saveBoundarySlot(0, tokens, best_id, lptr, false, true) catch |err| {
+                    std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
+                };
+            }
         }
         if (self.spec.history.items.len == 0) {
             self.spec.recordPrompt(tokens, best_id);
@@ -1735,9 +1739,11 @@ pub const Inkling2NativeRunner = struct {
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
         self.slots.prefill_done[slot] = true;
-        self.saveBoundarySlot(slot, tokens, best_id, lptr, false, true) catch |err| {
-            std.log.warn("[inkling2_native] slot {d} prefix boundary save failed: {}", .{ slot, err });
-        };
+        if (self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(slot), tokens.len, 32, self.localSlidingSq8BytesPerSlot())) {
+            self.saveBoundarySlot(slot, tokens, best_id, lptr, false, true) catch |err| {
+                std.log.warn("[inkling2_native] slot {d} prefix boundary save failed: {}", .{ slot, err });
+            };
+        }
         es.spec.recordPrompt(tokens, best_id);
         return best_id;
     }
@@ -1817,9 +1823,11 @@ pub const Inkling2NativeRunner = struct {
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
         self.slots.prefill_done[slot] = true;
-        self.saveBoundarySlot(slot, full_prompt, best_id, lptr, false, true) catch |err| {
-            std.log.warn("[inkling2_native] slot {d} chunked prefix boundary save failed: {}", .{ slot, err });
-        };
+        if (self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(slot), full_prompt.len, 32, self.localSlidingSq8BytesPerSlot())) {
+            self.saveBoundarySlot(slot, full_prompt, best_id, lptr, false, true) catch |err| {
+                std.log.warn("[inkling2_native] slot {d} chunked prefix boundary save failed: {}", .{ slot, err });
+            };
+        }
         sp.recordPrompt(full_prompt, best_id);
         out_first_token.* = best_id;
         return true;

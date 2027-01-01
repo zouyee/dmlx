@@ -58,7 +58,8 @@ const MuseTraits = struct {
     pub const q4_weight_kind: i32 = @intFromEnum(muse_nv.MuseWeightKind.q4);
     pub const detect_q3: bool = true;
     pub const ane_act_kind: ane_split_mod.ActKind = .silu;
-    pub const ane_min_tokens: usize = 256;
+    // 1-half ANE (`S in [128, 255]`) cuts non-NAX warm-turn prefill; NAX stays >= 512 via denseAneMinChunk.
+    pub const ane_min_tokens: usize = 128;
     pub const ane_min_hidden: u32 = 512;
     pub const ane_max_inter: u32 = 20480;
     // Muse's target applies output_multiplier + softcap 20 while its DFlash2 drafter was

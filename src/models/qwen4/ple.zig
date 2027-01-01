@@ -9,7 +9,6 @@
 const std = @import("std");
 const native_st = @import("../../native_loader/safetensors.zig");
 const nw = @import("../common/native_weights.zig");
-const parallel_load = @import("../common/parallel_load.zig");
 const unistd = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
@@ -193,6 +192,44 @@ pub const PleHistory = struct {
     }
 };
 
+pub const HostTableBacking = struct {
+    data: []const u8,
+    mmap_base: ?[*]const u8 = null,
+    mmap_len: usize = 0,
+
+    pub fn deinit(self: HostTableBacking, allocator: std.mem.Allocator) void {
+        if (self.mmap_base) |base| {
+            _ = std.c.munmap(@ptrCast(@alignCast(@constCast(base))), self.mmap_len);
+        } else {
+            allocator.free(self.data);
+        }
+    }
+};
+
+fn mmapReadOnlySlice(fd: c_int, offset: u64, len: usize) ?HostTableBacking {
+    if (len == 0) return null;
+    const page_size: u64 = @intCast(std.heap.pageSize());
+    const aligned_off = offset & ~(page_size - 1);
+    const delta: usize = @intCast(offset - aligned_off);
+    const map_len = std.math.add(usize, delta, len) catch return null;
+    const mapped = std.c.mmap(
+        null,
+        map_len,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        fd,
+        @intCast(aligned_off),
+    );
+    if (mapped == std.c.MAP_FAILED) return null;
+    _ = std.c.madvise(@ptrCast(@alignCast(mapped)), map_len, std.c.MADV.RANDOM);
+    const base: [*]const u8 = @ptrCast(mapped);
+    return .{
+        .data = base[delta .. delta + len],
+        .mmap_base = base,
+        .mmap_len = map_len,
+    };
+}
+
 pub const HeadTableMeta = struct {
     pub const CACHE_SLOTS: usize = 65536;
     pub const CACHE_MASK: u64 = CACHE_SLOTS - 1;
@@ -204,10 +241,19 @@ pub const HeadTableMeta = struct {
     biases_off: u64,
     biases_row_bytes: usize,
     num_rows: u64,
-    scales_host: ?[]u8 = null,
-    biases_host: ?[]u8 = null,
+    scales_host: ?[]const u8 = null,
+    biases_host: ?[]const u8 = null,
+    scales_backing: ?HostTableBacking = null,
+    biases_backing: ?HostTableBacking = null,
     w_cache_tags: ?[]u64 = null,
     w_cache_data: ?[]u8 = null,
+
+    pub fn deinit(self: HeadTableMeta, allocator: std.mem.Allocator) void {
+        if (self.scales_backing) |sb| sb.deinit(allocator);
+        if (self.biases_backing) |bb| bb.deinit(allocator);
+        if (self.w_cache_tags) |t| allocator.free(t);
+        if (self.w_cache_data) |d| allocator.free(d);
+    }
 };
 
 const PlePool = struct {
@@ -495,12 +541,7 @@ pub const PleTableStore = struct {
     bits: i32,
 
     pub fn deinit(self: *PleTableStore) void {
-        for (self.heads) |hm| {
-            if (hm.scales_host) |sb| self.allocator.free(sb);
-            if (hm.biases_host) |bb| self.allocator.free(bb);
-            if (hm.w_cache_tags) |t| self.allocator.free(t);
-            if (hm.w_cache_data) |d| self.allocator.free(d);
-        }
+        for (self.heads) |hm| hm.deinit(self.allocator);
         self.allocator.free(self.heads);
         self.allocator.free(self.primes);
         if (self.native_fd_pool) |*np| np.deinit();
@@ -532,11 +573,7 @@ pub const PleTableStore = struct {
         errdefer {
             for (0..num_heads) |hi| {
                 if (!head_ready[hi]) continue;
-                const hm = heads[hi];
-                if (hm.scales_host) |sb| allocator.free(sb);
-                if (hm.biases_host) |bb| allocator.free(bb);
-                if (hm.w_cache_tags) |t| allocator.free(t);
-                if (hm.w_cache_data) |d| allocator.free(d);
+                heads[hi].deinit(allocator);
             }
             allocator.free(heads);
         }
@@ -597,81 +634,46 @@ pub const PleTableStore = struct {
             };
         }
 
-        const LoadCtx = struct {
-            allocator: std.mem.Allocator,
-            metas: []const HeadInitMeta,
-            heads: []HeadTableMeta,
-            head_ready: []bool,
-            weight_row_bytes: usize,
-            scales_row_bytes: usize,
-
-            fn loadOne(ctx: *const @This(), h: usize) !void {
-                const m = ctx.metas[h];
-                const sb_bytes: usize = @intCast(m.num_rows * ctx.scales_row_bytes);
-                var scales_host: ?[]u8 = null;
-                var biases_host: ?[]u8 = null;
-                if (sb_bytes <= 128 * 1024 * 1024) {
-                    if (ctx.allocator.alloc(u8, sb_bytes)) |sb| {
-                        if (preadExact(m.fd, sb, m.scales_off)) {
-                            scales_host = sb;
-                        } else |err| {
-                            std.log.warn("[qwen4/ple] failed to preload scales for head {}: {}", .{ h, err });
-                            ctx.allocator.free(sb);
-                        }
-                    } else |err| {
-                        std.log.warn("[qwen4/ple] OOM preloading scales for head {}: {}", .{ h, err });
-                    }
-                    if (ctx.allocator.alloc(u8, sb_bytes)) |bb| {
-                        if (preadExact(m.fd, bb, m.biases_off)) {
-                            biases_host = bb;
-                        } else |err| {
-                            std.log.warn("[qwen4/ple] failed to preload biases for head {}: {}", .{ h, err });
-                            ctx.allocator.free(bb);
-                        }
-                    } else |err| {
-                        std.log.warn("[qwen4/ple] OOM preloading biases for head {}: {}", .{ h, err });
-                    }
-                }
-                var w_cache_tags: ?[]u64 = null;
-                var w_cache_data: ?[]u8 = null;
-                if (ctx.allocator.alloc(u64, HeadTableMeta.CACHE_SLOTS)) |tags| {
-                    if (ctx.allocator.alloc(u8, HeadTableMeta.CACHE_SLOTS * ctx.weight_row_bytes)) |data| {
-                        @memset(tags, std.math.maxInt(u64));
-                        w_cache_tags = tags;
-                        w_cache_data = data;
-                    } else |err| {
-                        std.log.warn("[qwen4/ple] OOM allocating weight cache data for head {}: {}", .{ h, err });
-                        ctx.allocator.free(tags);
-                    }
+        // Back the ~1.25 GiB read-only PLE scales/biases via clean file-backed MAP_SHARED
+        // mmap + MADV_RANDOM instead of dirty anonymous heap copies: avoids startup pread I/O
+        // and lets macOS discard clean pages without SSD swapouts on 32 GiB Macs.
+        for (0..num_heads) |h| {
+            const m = metas[h];
+            const sb_bytes: usize = @intCast(m.num_rows * scales_row_bytes);
+            const scales_backing = mmapReadOnlySlice(m.fd, m.scales_off, sb_bytes);
+            const biases_backing = mmapReadOnlySlice(m.fd, m.biases_off, sb_bytes);
+            var w_cache_tags: ?[]u64 = null;
+            var w_cache_data: ?[]u8 = null;
+            if (allocator.alloc(u64, HeadTableMeta.CACHE_SLOTS)) |tags| {
+                if (allocator.alloc(u8, HeadTableMeta.CACHE_SLOTS * weight_row_bytes)) |data| {
+                    @memset(tags, std.math.maxInt(u64));
+                    w_cache_tags = tags;
+                    w_cache_data = data;
                 } else |err| {
-                    std.log.warn("[qwen4/ple] OOM allocating weight cache tags for head {}: {}", .{ h, err });
+                    std.log.warn("[qwen4/ple] OOM allocating weight cache data for head {}: {}", .{ h, err });
+                    allocator.free(tags);
                 }
-                ctx.heads[h] = .{
-                    .fd = m.fd,
-                    .weight_off = m.weight_off,
-                    .weight_row_bytes = ctx.weight_row_bytes,
-                    .scales_off = m.scales_off,
-                    .scales_row_bytes = ctx.scales_row_bytes,
-                    .biases_off = m.biases_off,
-                    .biases_row_bytes = ctx.scales_row_bytes,
-                    .num_rows = m.num_rows,
-                    .scales_host = scales_host,
-                    .biases_host = biases_host,
-                    .w_cache_tags = w_cache_tags,
-                    .w_cache_data = w_cache_data,
-                };
-                ctx.head_ready[h] = true;
+            } else |err| {
+                std.log.warn("[qwen4/ple] OOM allocating weight cache tags for head {}: {}", .{ h, err });
             }
-        };
-        const lctx = LoadCtx{
-            .allocator = allocator,
-            .metas = metas,
-            .heads = heads,
-            .head_ready = head_ready,
-            .weight_row_bytes = weight_row_bytes,
-            .scales_row_bytes = scales_row_bytes,
-        };
-        try parallel_load.parallelFor(num_heads, 8, &lctx, LoadCtx.loadOne);
+            heads[h] = .{
+                .fd = m.fd,
+                .weight_off = m.weight_off,
+                .weight_row_bytes = weight_row_bytes,
+                .scales_off = m.scales_off,
+                .scales_row_bytes = scales_row_bytes,
+                .biases_off = m.biases_off,
+                .biases_row_bytes = scales_row_bytes,
+                .num_rows = m.num_rows,
+                .scales_host = if (scales_backing) |sb| sb.data else null,
+                .biases_host = if (biases_backing) |bb| bb.data else null,
+                .scales_backing = scales_backing,
+                .biases_backing = biases_backing,
+                .w_cache_tags = w_cache_tags,
+                .w_cache_data = w_cache_data,
+            };
+            head_ready[h] = true;
+        }
 
         return .{
             .allocator = allocator,
@@ -832,3 +834,86 @@ pub const PleTableStore = struct {
         return self.dequantizeBuffersToHostBf16(&raw, out_bf16);
     }
 };
+
+test "PleTableStore mmaps scales/biases cleanly and dequantizes Q4 rows" {
+    const allocator = std.testing.allocator;
+    const tmp_path = "/tmp/dmlx_test_ple_mmap.safetensors";
+    defer _ = std.c.unlink(tmp_path);
+
+    var primes: [2]i64 = undefined;
+    computeHeadPrimes(5, 0, 2, &primes);
+    const p0: usize = @intCast(primes[0]);
+    const p1: usize = @intCast(primes[1]);
+    // head_dim = 64, bits = 4 -> packed_cols = 8 u32 (32 B/row), scale_cols = 1 bf16 (2 B/row)
+    const w0_len = p0 * 32;
+    const s0_len = p0 * 2;
+    const w1_len = p1 * 32;
+    const s1_len = p1 * 2;
+    const o_w0: usize = 0;
+    const o_s0: usize = o_w0 + w0_len;
+    const o_b0: usize = o_s0 + s0_len;
+    const o_w1: usize = o_b0 + s0_len;
+    const o_s1: usize = o_w1 + w1_len;
+    const o_b1: usize = o_s1 + s1_len;
+    const total_data = o_b1 + s1_len;
+
+    const header = try std.fmt.allocPrint(
+        allocator,
+        \\{{"model.layers.1.ple.ple_embedding.ngram_embedding.0.weight":{{"dtype":"U32","shape":[{d},8],"data_offsets":[{d},{d}]}},
+        \\"model.layers.1.ple.ple_embedding.ngram_embedding.0.scales":{{"dtype":"BF16","shape":[{d},1],"data_offsets":[{d},{d}]}},
+        \\"model.layers.1.ple.ple_embedding.ngram_embedding.0.biases":{{"dtype":"BF16","shape":[{d},1],"data_offsets":[{d},{d}]}},
+        \\"model.layers.1.ple.ple_embedding.ngram_embedding.1.weight":{{"dtype":"U32","shape":[{d},8],"data_offsets":[{d},{d}]}},
+        \\"model.layers.1.ple.ple_embedding.ngram_embedding.1.scales":{{"dtype":"BF16","shape":[{d},1],"data_offsets":[{d},{d}]}},
+        \\"model.layers.1.ple.ple_embedding.ngram_embedding.1.biases":{{"dtype":"BF16","shape":[{d},1],"data_offsets":[{d},{d}]}}}}
+    ,
+        .{
+            p0, o_w0, o_s0,
+            p0, o_s0, o_b0,
+            p0, o_b0, o_w1,
+            p1, o_w1, o_s1,
+            p1, o_s1, o_b1,
+            p1, o_b1, total_data,
+        },
+    );
+    defer allocator.free(header);
+
+    const payload = try allocator.alloc(u8, total_data);
+    defer allocator.free(payload);
+    @memset(payload, 0);
+    // Head 0 row 2: all nibbles = 2 (0x22222222), scale = 0.5 (0x3F00), bias = 1.0 (0x3F80) -> 2*0.5 + 1.0 = 2.0 (0x4000)
+    const w0_row2 = payload[o_w0 + 2 * 32 ..][0..32];
+    @memset(w0_row2, 0x22);
+    std.mem.writeInt(u16, payload[o_s0 + 2 * 2 ..][0..2], 0x3F00, .little);
+    std.mem.writeInt(u16, payload[o_b0 + 2 * 2 ..][0..2], 0x3F80, .little);
+    // Head 1 row 3: all nibbles = 3 (0x33333333), scale = 1.0 (0x3F80), bias = 0.5 (0x3F00) -> 3*1.0 + 0.5 = 3.5 (0x4060)
+    const w1_row3 = payload[o_w1 + 3 * 32 ..][0..32];
+    @memset(w1_row3, 0x33);
+    std.mem.writeInt(u16, payload[o_s1 + 3 * 2 ..][0..2], 0x3F80, .little);
+    std.mem.writeInt(u16, payload[o_b1 + 3 * 2 ..][0..2], 0x3F00, .little);
+
+    {
+        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, header.len, .little);
+        _ = std.c.write(fd, &len_buf, 8);
+        _ = std.c.write(fd, header.ptr, header.len);
+        _ = std.c.write(fd, payload.ptr, payload.len);
+    }
+
+    var idx = native_st.TensorIndex.init(allocator);
+    defer idx.deinit();
+    try idx.addShard(tmp_path);
+
+    var store = try PleTableStore.initFromNativeIndex(allocator, &idx, "", 1, 0, 1000, 5, 42, 1, 64, 64, 4);
+    defer store.deinit();
+    try std.testing.expect(store.heads[0].scales_backing != null);
+    try std.testing.expect(store.heads[0].scales_backing.?.mmap_base != null);
+
+    var out_bf16: [128]u16 = undefined;
+    const rows = [_]i64{ 2, 3 };
+    try std.testing.expect(store.preadAndDequantizeHostBf16(&rows, 1, &out_bf16));
+    for (out_bf16[0..64]) |v| try std.testing.expectEqual(@as(u16, 0x4000), v);
+    for (out_bf16[64..128]) |v| try std.testing.expectEqual(@as(u16, 0x4060), v);
+}
