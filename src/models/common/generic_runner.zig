@@ -918,12 +918,14 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     try std.testing.expectEqual(@as(usize, 0), r1.lastCachedPromptTokens(0));
 
     // Reset & run extended prompt: must hit 261-token RAM boundary (non-16-aligned!) with parity.
+    // Cold S>=261 prefill can route through Metal 4 NAX MPP while short delta S<=14 uses non-MPP
+    // Split-K SDPA; BF16 output resolution at |logit|~10 is 0.0625 (1 ULP), so scale tolerance by magnitude.
     try r1.reset();
     var got_ext_logits: [V]f32 = undefined;
     const got_ext_tok = try r1.forwardTokens(&p_ext, &got_ext_logits);
     try std.testing.expectEqual(@as(usize, 261), r1.lastCachedPromptTokens(0));
     try std.testing.expectEqual(ref_ext_tok, got_ext_tok);
-    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], got_ext_logits[v], 2e-2);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], got_ext_logits[v], @max(@as(f32, 2e-2), @abs(ref_ext_logits[v]) * 1.5e-2));
 
     // Reset & run diverging prompt: must hit pure-block fallback (240 tokens = 15 blocks) with parity.
     try r1.reset();
@@ -931,7 +933,7 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     const got_div_tok = try r1.forwardTokens(&p_div, &got_div_logits);
     try std.testing.expectEqual(@as(usize, 240), r1.lastCachedPromptTokens(0));
     try std.testing.expectEqual(ref_div_tok, got_div_tok);
-    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_div_logits[v], got_div_logits[v], 2e-2);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_div_logits[v], got_div_logits[v], @max(@as(f32, 2e-2), @abs(ref_div_logits[v]) * 1.5e-2));
 
     // 3. Simulated cold restart on a brand-new runner reading from BlockL2Store + StateCache L2.
     r1.ms_prefix.flushL2(r1.engine.pagedKvPtr());
@@ -945,7 +947,7 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     const restart_tok = try r2.forwardTokens(&p_ext, &restart_logits);
     try std.testing.expectEqual(@as(usize, 275), r2.lastCachedPromptTokens(0));
     try std.testing.expectEqual(ref_ext_tok, restart_tok);
-    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], restart_logits[v], 2e-2);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], restart_logits[v], @max(@as(f32, 2e-2), @abs(ref_ext_logits[v]) * 1.5e-2));
 
     // Partial L2 hit + 5-token GPU delta prefill on a new suffix extending `p_ext`.
     var p_ext2: [280]u32 = undefined;
@@ -960,7 +962,7 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     const got_ext2_tok = try r2.forwardTokens(&p_ext2, &got_ext2_logits);
     try std.testing.expectEqual(@as(usize, 275), r2.lastCachedPromptTokens(0));
     try std.testing.expectEqual(ref_ext2_tok, got_ext2_tok);
-    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_ext2_logits[v], got_ext2_logits[v], 2e-2);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_ext2_logits[v], got_ext2_logits[v], @max(@as(f32, 2e-2), @abs(ref_ext2_logits[v]) * 1.5e-2));
 }
 
 test "GenericNativeRunner multi-slot shared PagedKvStore cross-slot hit, hybrid sliding isolation, and batch decode parity" {
