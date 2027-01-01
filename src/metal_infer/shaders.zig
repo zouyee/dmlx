@@ -5,9 +5,8 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 //! Standalone `.metal` shader embedding table.
-//! Embeds every shader from `src/metal_infer/shaders/*.metal` at comptime and
-//! exposes C ABI getters (`shaders.h`) so editing any `.metal` file triggers
-//! zero Clang Objective-C recompilation.
+//! Embeds every shader from `src/metal_infer/shaders/*.metal` at comptime so
+//! editing any `.metal` file triggers zero Clang Objective-C recompilation.
 
 const std = @import("std");
 
@@ -32,11 +31,6 @@ pub const qwen3_omni_verify: [:0]const u8 = @embedFile("shaders/qwen3_omni_verif
 pub const graph_ops: [:0]const u8 = @embedFile("shaders/graph_ops.metal");
 pub const qwen4_ane: [:0]const u8 = @embedFile("shaders/qwen4_ane.metal");
 pub const ane_split: [:0]const u8 = @embedFile("shaders/ane_split.metal");
-
-// Exported to Objective-C (`metal_common.h`) for the common shader preamble.
-pub export fn dmlx_shader_metal_common() callconv(.c) [*:0]const u8 {
-    return metal_common.ptr;
-}
 
 pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{
     .{ .name = "metal_common.metal", .src = metal_common },

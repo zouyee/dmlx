@@ -151,7 +151,6 @@ int32_t dmlx_mtl_supports_nax(void *dev) {
 void *dmlx_mtl_compile_library(
     void *dev,
     const char *src,
-    int32_t include_common,
     int32_t fast_math,
     uint32_t lang_major,
     uint32_t lang_minor,
@@ -172,11 +171,6 @@ void *dmlx_mtl_compile_library(
             } else {
                 lang_ver = (MTLLanguageVersion)((lang_major << 16) | lang_minor);
             }
-        }
-
-        if (include_common) {
-            id<MTLLibrary> lib = dmlx_compile_library(d, src, fast_math != 0, lang_ver, safe_tag);
-            return lib ? (void *)CFBridgingRetain(lib) : NULL;
         }
 
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
@@ -225,7 +219,7 @@ void *dmlx_mtl_compile_library_multi(
             if (joined.length > 0) [joined appendString:@"\n"];
             [joined appendString:part];
         }
-        return dmlx_mtl_compile_library(dev, joined.UTF8String, 0, fast_math, lang_major, lang_minor, tag);
+        return dmlx_mtl_compile_library(dev, joined.UTF8String, fast_math, lang_major, lang_minor, tag);
     }
 }
 

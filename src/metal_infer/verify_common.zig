@@ -927,6 +927,30 @@ pub fn encodeCommitConvBatch(
     }
 }
 
+/// Encodes a 32x32 tiled ANE channel-major FP16 -> row-major BF16 transpose
+/// (`dmlx_ane_unpack_bf16_tpl` in `metal_common.metal`).
+pub fn encodeAneUnpackBf16(
+    enc: *anyopaque,
+    ec_opt: ?*shim.EncoderCache,
+    pso: ?*anyopaque,
+    y_ane_buf: ?*anyopaque,
+    out_dst: BufOff,
+    S: u32,
+    out_dim: u32,
+    y_stride: u32,
+    barrier_after: bool,
+) void {
+    var local_ec = shim.EncoderCache{};
+    const ce = CmdEncoder.init(enc, ec_opt orelse &local_ec);
+    const grid = [3]u32{ (out_dim + 31) / 32, (S + 31) / 32, 1 };
+    const args = .{ y_ane_buf, out_dst, [3]u32{ S, out_dim, y_stride } };
+    if (barrier_after) {
+        ce.runTgB(pso, args, grid, .{ 32, 8, 1 });
+    } else {
+        ce.runTg(pso, args, grid, .{ 32, 8, 1 });
+    }
+}
+
 test "verify_common.releasePrefixedFields releases handles, arrays, and slices while skipping scalars" {
     const DummyEngine = struct {
         b_one: ?*anyopaque = null,

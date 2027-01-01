@@ -22,7 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "shaders.h"
 
 #define DMLX_PAGE_SIZE_16K 16384ULL
 
@@ -248,41 +247,6 @@ static inline NSMutableDictionary *dmlx_attach_binary_archive(
     (void)dev; (void)lib; (void)full_src; (void)fast_math; (void)lang_ver; (void)tag;
 #endif
     return nil;
-}
-
-static inline id<MTLLibrary> dmlx_compile_library(
-    id<MTLDevice> dev,
-    const char *model_msl,
-    BOOL fast_math,
-    MTLLanguageVersion lang_ver,
-    const char *tag
-) {
-    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-    if (lang_ver != 0) opts.languageVersion = lang_ver;
-    if (@available(macOS 15.0, *)) {
-        opts.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = fast_math;
-#pragma clang diagnostic pop
-    }
-    NSString *common_src = [NSString stringWithUTF8String:dmlx_shader_metal_common()];
-    NSString *model_src = [NSString stringWithUTF8String:(model_msl ? model_msl : "")];
-    if (!common_src || !model_src) {
-        fprintf(stderr, "[%s] Metal source UTF-8 decode failed\n", tag);
-        return nil;
-    }
-    NSString *full_src = [NSString stringWithFormat:@"%@\n%@", common_src, model_src];
-    NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:full_src options:opts error:&err];
-    if (!lib) {
-        fprintf(stderr, "[%s] Metal compile failed: %s\n",
-                tag, err ? err.localizedDescription.UTF8String : "unknown");
-        return nil;
-    }
-    (void)dmlx_attach_binary_archive(dev, lib, full_src, fast_math, lang_ver, tag);
-    return lib;
 }
 
 static inline id<MTLComputePipelineState> dmlx_make_pso_desc(

@@ -59,7 +59,6 @@ int32_t dmlx_mtl_supports_nax(void *dev);
 void *dmlx_mtl_compile_library(
     void *dev,
     const char *src,
-    int32_t include_common,
     int32_t fast_math,
     uint32_t lang_major,
     uint32_t lang_minor,

@@ -75,7 +75,6 @@ test "p0: standalone Metal shaders and headers contain ASCII only" {
     try checkAsciiOnly(alloc, "src/metal_infer/metal_shim.h");
     try checkAsciiOnly(alloc, "src/metal_infer/ane_common.h");
     try checkAsciiOnly(alloc, "src/metal_infer/ane_shim.h");
-    try checkAsciiOnly(alloc, "src/metal_infer/shaders.h");
     try checkAsciiOnly(alloc, "src/models/moe_kernel.metal");
     try std.testing.expect(checked >= 20);
 }

@@ -80,7 +80,6 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_compile_library(
         dev: ?*anyopaque,
         src: [*:0]const u8,
-        include_common: i32,
         fast_math: i32,
         lang_major: u32,
         lang_minor: u32,
@@ -255,14 +254,17 @@ pub fn compileLibrary(
     lang_minor: u32,
     tag: [*:0]const u8,
 ) ?*anyopaque {
+    if (include_common) {
+        const srcs = [_][*:0]const u8{ shaders.metal_common.ptr, src };
+        return compileLibraryMulti(dev, &srcs, fast_math, lang_major, lang_minor, tag);
+    }
     const slice = std.mem.span(src);
     const hash = std.hash.Wyhash.hash(0, slice);
-    const flags: u8 = (@as(u8, @intFromBool(include_common))) | (@as(u8, @intFromBool(fast_math)) << 1);
+    const flags: u8 = @as(u8, @intFromBool(fast_math)) << 1;
     if (libCacheLookup(dev, hash, slice.len, flags, lang_major, lang_minor)) |cached| return cached;
     const lib = c_api.dmlx_mtl_compile_library(
         dev,
         src,
-        if (include_common) 1 else 0,
         if (fast_math) 1 else 0,
         lang_major,
         lang_minor,

@@ -483,7 +483,6 @@ pub export fn dmlx_lmhead_encode_sample_q4_g64(
         d0.setBuf(4, h.buf_pv, 0);
         d0.setBuf(5, h.buf_pi, 0);
         d0.setBytes(6, &prm);
-        shim.dispatch(enc, &d0);
 
         const meta = [3]u32{ n_shards, max_k, max_k };
         var safe_rp: [16]DmlxRowSampleParams = undefined;

@@ -816,19 +816,6 @@ fn ink2VisitPhysical(eng: *const Ink2EngineImpl, logical: i32) i32 {
     return eng.core_end + (after_prelude - core_total);
 }
 
-fn encodeInk2AneUnpack(
-    enc: *anyopaque,
-    ec: *shim.EncoderCache,
-    pso: ?*anyopaque,
-    y_ane_buf: ?*anyopaque,
-    out_buf: ?*anyopaque,
-    S: u32,
-    out_dim: u32,
-    y_stride: u32,
-) void {
-    vc.CmdEncoder.init(enc, ec).runTg(pso, .{ y_ane_buf, out_buf, [3]u32{ S, out_dim, y_stride } }, .{ (out_dim + 31) / 32, (S + 31) / 32, 1 }, .{ 32, 8, 1 });
-}
-
 fn encodePfQ4G64(
     eng: *Ink2EngineImpl,
     enc: *anyopaque,
@@ -2330,7 +2317,7 @@ fn encodeVisitPf(
         };
         enc = enc_p.*.?;
         ec.reset();
-        encodeInk2AneUnpack(enc, ec, eng.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(eng.ane_qrg, 0), eng.pf_qrg, Su, @intCast(qrg_rows), q4_ane_mod.qwen4_ane_output_stride(eng.ane_qrg, 0));
+        vc.encodeAneUnpackBf16(enc, ec, eng.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(eng.ane_qrg, 0), vc.bo(eng.pf_qrg, 0), Su, @intCast(qrg_rows), q4_ane_mod.qwen4_ane_output_stride(eng.ane_qrg, 0), false);
         maybeBarrier(enc, prof);
     }
 
@@ -2533,7 +2520,7 @@ fn encodeVisitPf(
         };
         enc = enc_p.*.?;
         ec.reset();
-        encodeInk2AneUnpack(enc, ec, eng.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(eng.ane_out, 0), eng.pf_conv_in[2], Su, H, q4_ane_mod.qwen4_ane_output_stride(eng.ane_out, 0));
+        vc.encodeAneUnpackBf16(enc, ec, eng.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(eng.ane_out, 0), vc.bo(eng.pf_conv_in[2], 0), Su, H, q4_ane_mod.qwen4_ane_output_stride(eng.ane_out, 0), false);
     } else if (use_gemm64 and (eng.nh * eng.hd) == 3072) {
         encodePfQ4G64(eng, enc, ec, eng.pf_attn_gated_h, 0, &lb.o_proj, 0, eng.pf_conv_in[2], Su, H, 3072);
     } else {

@@ -1864,6 +1864,39 @@ inline void dmlx_kv_compact_bf16_impl(
     }
 }
 
+// Shared Q8_GS32 KV slab tree-accept compaction (HD=256, G=8, TG-staged to avoid read/write hazards).
+template <uint MAX_ACC>
+static inline void dmlx_kv_compact_q8_impl(
+    device uchar* k_data, device uint* k_meta,
+    device uchar* v_data, device uint* v_meta,
+    const device int* path, uint old_len, uint cap, uint acc_len,
+    uint h, uint d,
+    threadgroup uchar* tg_d, threadgroup uint* tg_m
+) {
+    const uint n = min(acc_len, MAX_ACC);
+    if (cap == 0u || n == 0u) return;
+    const size_t hbase = (size_t)h * (size_t)cap;
+    const bool do_m = ((d & 31u) == 0u);
+    const uint g = d >> 5u;
+    for (uint plane = 0u; plane < 2u; ++plane) {
+        device uchar* db = (plane == 0u) ? k_data : v_data;
+        device uint* mb = (plane == 0u) ? k_meta : v_meta;
+        for (uint i = 0u; i < n; ++i) {
+            const uint sp = old_len + uint(path[i]);
+            tg_d[i * 256u + d] = (sp < cap) ? db[(hbase + (size_t)sp) * 256u + d] : 0;
+            if (do_m) tg_m[i * 8u + g] = (sp < cap) ? mb[(hbase + (size_t)sp) * 8u + g] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        for (uint i = 0u; i < n; ++i) {
+            const uint dp = old_len + i;
+            if (dp >= cap) continue;
+            db[(hbase + (size_t)dp) * 256u + d] = tg_d[i * 256u + d];
+            if (do_m) mb[(hbase + (size_t)dp) * 8u + g] = tg_m[i * 8u + g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 template <typename InT>
 inline bfloat4 dmlx_load_bf4(const device InT* p) {
     return *((const device bfloat4*)p);

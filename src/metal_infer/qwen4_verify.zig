@@ -988,11 +988,6 @@ fn flushDeferredGdnSsm(e: *Qwen4EngineImpl, skip_mask: ?*const [Q4_MAX_SLOTS]boo
     flushDeferredGdnSsmMask(e, skip_mask, ~@as(u64, 0), wait_for_completion);
 }
 
-fn encodeQ4AneUnpack(enc: *anyopaque, pso: ?*anyopaque, y_ane_buf: ?*anyopaque, out_buf: ?*anyopaque, out_byte_off: usize, S: u32, out_dim: u32, y_stride: u32) void {
-    var ec = shim.EncoderCache{};
-    vc.CmdEncoder.init(enc, &ec).runTgB(pso, .{ y_ane_buf, vc.bo(out_buf, out_byte_off), [3]u32{ S, out_dim, y_stride } }, .{ (out_dim + 31) / 32, (S + 31) / 32, 1 }, .{ 32, 8, 1 });
-}
-
 fn profStage(e: *Qwen4EngineImpl, do_prof: bool, acc: *f64, cb_p: *?*anyopaque, enc_p: *?*anyopaque, ec: *shim.EncoderCache) void {
     _ = vc.profFlushCb(do_prof, e.queue.?, cb_p, enc_p, ec, acc, true);
 }
@@ -2733,7 +2728,7 @@ fn encodeQ4MoeSublayer(
         if (ane_nxt < e.num_layers) _ = q4_ane_mod.qwen4_ane_sh_prepare(e.ane_sh, ane_nxt, ane_nxt & 1, cb_p.*);
         _ = q4_ane_mod.qwen4_ane_sh_encode_wait(e.ane_sh, 0, cb_p.*);
         enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return -1;
-        encodeQ4AneUnpack(enc_p.*.?, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_sh_output_buf(e.ane_sh, 0), e.b_sh_out, 0, S_mlp, 2048, q4_ane_mod.qwen4_ane_sh_output_stride(e.ane_sh, 0));
+        vc.encodeAneUnpackBf16(enc_p.*.?, null, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_sh_output_buf(e.ane_sh, 0), vc.bo(e.b_sh_out, 0), S_mlp, 2048, q4_ane_mod.qwen4_ane_sh_output_stride(e.ane_sh, 0), true);
         ec.reset();
     } else {
         encQmmPrefill(e, enc_p.*.?, ec, e.b_sh_mid, 0, &lb.sh_down, e.b_sh_out, S_mlp);
@@ -3523,17 +3518,18 @@ fn sampleLmHeadImpl(
     var ec = shim.EncoderCache{};
     const ce = vc.CmdEncoder.init(enc.?, &ec);
 
-    // Zero-DRAM fused LM-head + Top-K/Top-P/Gumbel/Rejection when S<=16 and all top_k<=32
-    // (avoids writing & rereading up to 60.6 MiB/step of BF16 logits and avoids allocating b_logits).
+    // Zero-DRAM fused LM-head + Top-K/Top-P/Gumbel/Rejection when all top_k<=32
+    // (`metal_lmhead` chunks S > 16 into <=16-row tiles, avoiding allocating b_logits).
     var max_tk: i32 = 0;
     for (0..bs) |b| max_tk = @max(max_tk, top_ks[b]);
     const use_fused_lm_sample = blk_f: {
-        if (S > 16 or max_tk > 32 or e.lmhead == null) break :blk_f false;
-        var row_prms: [16]lmhead_mod.DmlxRowSampleParams = undefined;
+        if (max_tk > 32 or e.lmhead == null) break :blk_f false;
+        const allow_rej = (bs == 1 and reject_rows != null and S <= 16);
+        var row_prms: [Q4_MAX_L]lmhead_mod.DmlxRowSampleParams = undefined;
         for (0..bs) |b| {
             const off: usize = row_off[b];
             const sb: usize = @intCast(L_per_slot[b]);
-            const rej_flag: u32 = if (bs == 1 and reject_rows != null) 1 else 0;
+            const rej_flag: u32 = if (allow_rej) 1 else 0;
             for (0..sb) |r| {
                 row_prms[off + r] = .{
                     .temperature = temperatures[b],
@@ -3545,7 +3541,7 @@ fn sampleLmHeadImpl(
                 };
             }
         }
-        break :blk_f lmhead_mod.encodeSampleQ4(e.lmhead, enc.?, true, e.b_mixed, 0, true, true, 0.0, &e.lm_head, &row_prms, if (bs == 1) reject_rows else null, e.b_argmax_ids, 0, @intCast(S), e.lm_head.k, e.vocab_size);
+        break :blk_f lmhead_mod.encodeSampleQ4(e.lmhead, enc.?, true, e.b_mixed, 0, true, true, 0.0, &e.lm_head, &row_prms, if (allow_rej) reject_rows else null, e.b_argmax_ids, 0, @intCast(S), e.lm_head.k, e.vocab_size);
     };
 
     if (use_fused_lm_sample) {
@@ -3988,7 +3984,7 @@ fn runQ4AneSingleProj(
     if (ane_nxt < e.num_layers and q4_ane_mod.qwen4_ane_prepare(ane_inst, ane_nxt, ane_nxt & 1, cb_p.*) != 0) return false;
     _ = q4_ane_mod.qwen4_ane_encode_wait(ane_inst, 0, cb_p.*);
     enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return false;
-    encodeQ4AneUnpack(enc_p.*.?, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(ane_inst, 0), out_buf, 0, S, out_dim, q4_ane_mod.qwen4_ane_output_stride(ane_inst, 0));
+    vc.encodeAneUnpackBf16(enc_p.*.?, null, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(ane_inst, 0), vc.bo(out_buf, 0), S, out_dim, q4_ane_mod.qwen4_ane_output_stride(ane_inst, 0), true);
     ec.reset();
     return true;
 }
@@ -4341,7 +4337,7 @@ fn prefillBatchImpl(
                     _ = q4_ane_mod.qwen4_ane_encode_wait(e.ane_qkvz, @intCast(h), cb);
                     if (h == 1 and ane_nxt < e.num_layers) _ = q4_ane_mod.qwen4_ane_prepare(e.ane_qkvz, ane_nxt, ane_nxt & 1, cb);
                     enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return failPrefillDrain(e, &ple_pending, &enc, &cb);
-                    encodeQ4AneUnpack(enc.?, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(e.ane_qkvz, @intCast(h)), e.b_pf_gdn_in_all, 0, halves[h], 12352, q4_ane_mod.qwen4_ane_output_stride(e.ane_qkvz, @intCast(h)));
+                    vc.encodeAneUnpackBf16(enc.?, null, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(e.ane_qkvz, @intCast(h)), vc.bo(e.b_pf_gdn_in_all, 0), halves[h], 12352, q4_ane_mod.qwen4_ane_output_stride(e.ane_qkvz, @intCast(h)), true);
                     ec.reset();
                     const ro0 = [1]u32{0};
                     const s0 = [1]u32{halves[h]};
@@ -4357,12 +4353,12 @@ fn prefillBatchImpl(
                 _ = q4_ane_mod.qwen4_ane_encode_wait(e.ane_out, 0, cb);
                 if (ane_nxt < e.num_layers) _ = q4_ane_mod.qwen4_ane_prepare(e.ane_out, ane_nxt, ane_nxt & 1, cb);
                 enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return failPrefillDrain(e, &ple_pending, &enc, &cb);
-                encodeQ4AneUnpack(enc.?, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(e.ane_out, 0), e.b_branch, 0, halves[0], 2048, q4_ane_mod.qwen4_ane_output_stride(e.ane_out, 0));
+                vc.encodeAneUnpackBf16(enc.?, null, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(e.ane_out, 0), vc.bo(e.b_branch, 0), halves[0], 2048, q4_ane_mod.qwen4_ane_output_stride(e.ane_out, 0), true);
                 mtl.dmlx_mtl_enc_end(enc);
                 shim.release(&enc);
                 _ = q4_ane_mod.qwen4_ane_encode_wait(e.ane_out, 1, cb);
                 enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return failPrefillDrain(e, &ple_pending, &enc, &cb);
-                encodeQ4AneUnpack(enc.?, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(e.ane_out, 1), e.b_branch, half_byte_offs[1], halves[1], 2048, q4_ane_mod.qwen4_ane_output_stride(e.ane_out, 1));
+                vc.encodeAneUnpackBf16(enc.?, null, e.p_ane_unpack_bf16, q4_ane_mod.qwen4_ane_output_buf(e.ane_out, 1), vc.bo(e.b_branch, half_byte_offs[1]), halves[1], 2048, q4_ane_mod.qwen4_ane_output_stride(e.ane_out, 1), true);
                 ec.reset();
             } else {
                 if (use_ane_qkvz and q4_ane_mod.qwen4_ane_failed(e.ane_qkvz) == 0) {
