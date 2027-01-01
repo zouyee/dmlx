@@ -3120,17 +3120,8 @@ pub export fn inkling2_native_commit_tree_batch(
     var any_paged = false;
     var any_new_blks = false;
     var max_compact_rows: u32 = 0;
-    const PrepSlot = struct { sid: usize, old_sealed: u32, n_new_blks: u32 };
-    var prep_slots: [MAX_BATCH_SLOTS]PrepSlot = undefined;
-    var n_prep: usize = 0;
-    var sealed_committed = false;
-    defer if (!sealed_committed and n_prep > 0) {
-        if (eng.paged_kv) |pkv| {
-            for (prep_slots[0..n_prep]) |ps| {
-                pkv.releaseUnsealedSessionBlocks(ps.sid, ps.old_sealed, ps.n_new_blks);
-            }
-        }
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(MAX_BATCH_SLOTS) = .{};
+    defer seal_guard.rollback();
     for (0..n_slots) |slot| {
         if (slots[slot].path_len <= 0 or slots[slot].path_len > eng.last_slot_L[slot]) return -1;
         const pl: usize = @intCast(slots[slot].path_len);
@@ -3153,9 +3144,7 @@ pub export fn inkling2_native_commit_tree_batch(
             const total_tail: u32 = tail_len + slot_plen[slot];
             const n_new_blks: u32 = total_tail >> 4;
             if (n_new_blks > 0) {
-                pkv.prepareSessionBlocksForSeal(slot_ids[slot], old_sealed, n_new_blks) catch return -1;
-                prep_slots[n_prep] = .{ .sid = slot_ids[slot], .old_sealed = old_sealed, .n_new_blks = n_new_blks };
-                n_prep += 1;
+                seal_guard.prepare(pkv, slot_ids[slot], old_sealed, n_new_blks) catch return -1;
                 any_new_blks = true;
             }
             if (slot_need_compact[slot] and total_tail > max_compact_rows) {
@@ -3194,17 +3183,12 @@ pub export fn inkling2_native_commit_tree_batch(
         mtl.dmlx_mtl_release(cb);
         if (rc != 0) return -1;
         const pkv = eng.paged_kv.?;
+        seal_guard.commitAll() catch return -1;
         for (0..n_slots) |slot| {
             if (!eng.isSlotPaged(slot_ids[slot])) continue;
             const off_u: u32 = @intCast(slot_visits[slot][0].cache_offset);
-            const old_sealed: u32 = off_u >> 4;
-            const n_new_blks: u32 = ((off_u & 15) + slot_plen[slot]) >> 4;
-            if (n_new_blks > 0) {
-                pkv.notifySessionBlocksSealed(slot_ids[slot], old_sealed, n_new_blks) catch return -1;
-            }
             pkv.setSessionCommittedTokens(slot_ids[slot], off_u + slot_plen[slot]);
         }
-        sealed_committed = true;
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         eng.pending_commit_cb = cb;
@@ -3262,17 +3246,12 @@ pub export fn inkling2_native_prefill_chunk(
     const pf_tail_len: u32 = pf_off_u & 15;
     const pf_total_stage: u32 = pf_tail_len + @as(u32, @intCast(S));
     const pf_new_blks: u32 = pf_total_stage >> 4;
-    var pf_blocks_prepared = false;
-    defer if (pf_blocks_prepared) {
-        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(pf_slot_id, pf_old_sealed, pf_new_blks);
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer seal_guard.rollback();
     if (pf_use_paged) {
         const dev = eng.dev orelse return -1;
         const pkv = eng.paged_kv.?;
-        if (pf_new_blks > 0) {
-            pkv.prepareSessionBlocksForSeal(pf_slot_id, pf_old_sealed, pf_new_blks) catch return -1;
-            pf_blocks_prepared = true;
-        }
+        seal_guard.prepare(pkv, pf_slot_id, pf_old_sealed, pf_new_blks) catch return -1;
         if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), pf_total_stage + 16)) return -1;
     }
     const H: usize = @intCast(eng.H);
@@ -3456,10 +3435,7 @@ pub export fn inkling2_native_prefill_chunk(
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "inkling2_prefill") != 0) return -1;
     if (pf_use_paged) {
         const pkv = eng.paged_kv.?;
-        if (pf_new_blks > 0) {
-            pkv.notifySessionBlocksSealed(pf_slot_id, pf_old_sealed, pf_new_blks) catch return -1;
-            pf_blocks_prepared = false;
-        }
+        seal_guard.commitAll() catch return -1;
         pkv.setSessionCommittedTokens(pf_slot_id, pf_off_u + @as(u32, @intCast(S)));
     }
     if (Su >= q4_ane_mod.min_rows and Su <= q4_ane_mod.max_rows and eng.p_ane_unpack_bf16 != null) {

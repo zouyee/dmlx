@@ -13,15 +13,17 @@ const std = @import("std");
 const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
 const st_mod = @import("../native_loader/safetensors.zig");
+const nw = @import("../models/common/native_weights.zig");
+const parallel_load = @import("../models/common/parallel_load.zig");
+const vw = @import("../models/common/vision_weights.zig");
 const vit_ane_mod = @import("vit_ane.zig");
-const qwen_vit = @import("qwen_vit_native.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
 const MmContext = mm_mod.MmContext;
 const FdPool = st_mod.FdPool;
-const NativeLinear = qwen_vit.NativeLinear;
-const loadRaw = qwen_vit.loadRaw;
+const VisionLinear = vw.VisionLinear;
+const VisionNorm = vw.VisionNorm;
 
 pub const VisionConfig = struct {
     text_hidden_size: u32 = 2304,
@@ -39,34 +41,20 @@ pub const VisionConfig = struct {
 };
 
 const NativeInkBlock = struct {
-    norm1_w: Buf = .{},
-    norm1_b: Buf = .{},
-    norm2_w: Buf = .{},
-    norm2_b: Buf = .{},
+    norm1: VisionNorm = .{},
+    norm2: VisionNorm = .{},
     lambda1: Buf = .{},
     lambda2: Buf = .{},
-    q: NativeLinear = .{},
-    k: NativeLinear = .{},
-    v: NativeLinear = .{},
-    out: NativeLinear = .{},
-    fc1: NativeLinear = .{},
-    fc2: NativeLinear = .{},
-    ln_is_bf16: bool = true,
+    q: VisionLinear = .{},
+    k: VisionLinear = .{},
+    v: VisionLinear = .{},
+    out: VisionLinear = .{},
+    fc1: VisionLinear = .{},
+    fc2: VisionLinear = .{},
     lam_is_bf16: bool = true,
 
     fn deinit(self: *NativeInkBlock, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.norm1_w);
-        rt.freeBuf(&self.norm1_b);
-        rt.freeBuf(&self.norm2_w);
-        rt.freeBuf(&self.norm2_b);
-        rt.freeBuf(&self.lambda1);
-        rt.freeBuf(&self.lambda2);
-        self.q.deinit(rt);
-        self.k.deinit(rt);
-        self.v.deinit(rt);
-        self.out.deinit(rt);
-        self.fc1.deinit(rt);
-        self.fc2.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
@@ -96,15 +84,13 @@ pub const Inkling2VitNative = struct {
     rt: *MetalRuntime,
     mm: MmContext,
     cfg: VisionConfig,
-    patch: NativeLinear,
+    patch: VisionLinear,
     pos_table_f32: []f32,
     cls_combined_f32: []f32,
-    pre_norm_w: Buf,
-    pre_norm_b: Buf,
-    pre_norm_bf16: bool,
+    pre_norm: VisionNorm,
     blocks: []NativeInkBlock,
-    merger1: NativeLinear,
-    merger2: NativeLinear,
+    merger1: VisionLinear,
+    merger2: VisionLinear,
     ane_backend: ?vit_ane_mod.VitAneBackend = null,
     scratch: InkScratch = .{},
 
@@ -125,7 +111,7 @@ pub const Inkling2VitNative = struct {
         var mm = try MmContext.init(rt);
         errdefer mm.deinit();
 
-        var patch = try NativeLinear.load(rt, idx, pool, "model.vision_tower.embeddings.patch_embedding", false);
+        var patch = try VisionLinear.load(rt, idx, pool, "", "model.vision_tower.embeddings.patch_embedding", false);
         errdefer patch.deinit(rt);
 
         const pos_info = idx.get("model.vision_tower.embeddings.position_embedding.weight") orelse return error.MissingTensor;
@@ -142,11 +128,8 @@ pub const Inkling2VitNative = struct {
         try idx.loadAsF32Into(pool, "model.vision_tower.embeddings.cls_position_embedding", cls_pos, allocator);
         for (0..H) |i| cls_combined_f32[i] += cls_pos[i];
 
-        const pnw_info = idx.get("model.vision_tower.pre_layernorm.weight") orelse return error.MissingTensor;
-        var pre_norm_w = try loadRaw(rt, idx, pool, "model.vision_tower.pre_layernorm.weight");
-        errdefer rt.freeBuf(&pre_norm_w);
-        var pre_norm_b = try loadRaw(rt, idx, pool, "model.vision_tower.pre_layernorm.bias");
-        errdefer rt.freeBuf(&pre_norm_b);
+        var pre_norm = try VisionNorm.loadWithBias(rt, idx, pool, "", "model.vision_tower.pre_layernorm");
+        errdefer pre_norm.deinit(rt);
 
         const blocks = try allocator.alloc(NativeInkBlock, cfg.num_hidden_layers);
         for (blocks) |*blk| blk.* = .{};
@@ -155,39 +138,42 @@ pub const Inkling2VitNative = struct {
             allocator.free(blocks);
         }
 
-        var b: [256]u8 = undefined;
-        var b_n1: [256]u8 = undefined;
-        var b_l1: [256]u8 = undefined;
-        var pb: [128]u8 = undefined;
-        for (0..cfg.num_hidden_layers) |li| {
-            const p = try std.fmt.bufPrint(&pb, "model.vision_tower.layers.{d}", .{li});
-            const n1_name = try std.fmt.bufPrint(&b_n1, "{s}.layernorm_before.weight", .{p});
-            const n1i = idx.get(n1_name) orelse return error.MissingTensor;
-            const l1_name = try std.fmt.bufPrint(&b_l1, "{s}.lambda_1", .{p});
-            const l1i = idx.get(l1_name) orelse return error.MissingTensor;
-            var blk: NativeInkBlock = .{
-                .ln_is_bf16 = (n1i.dtype == .BF16),
-                .lam_is_bf16 = (l1i.dtype == .BF16),
+        {
+            const LoadCtx = struct {
+                rt: *MetalRuntime,
+                idx: *const st_mod.TensorIndex,
+                pool: *FdPool,
+                blocks: []NativeInkBlock,
+
+                fn run(ctx: *const @This(), li: usize) !void {
+                    var pb: [128]u8 = undefined;
+                    var b: [256]u8 = undefined;
+                    var b_l1: [256]u8 = undefined;
+                    const p = try std.fmt.bufPrint(&pb, "model.vision_tower.layers.{d}", .{li});
+                    const l1_name = try std.fmt.bufPrint(&b_l1, "{s}.lambda_1", .{p});
+                    const l1i = ctx.idx.get(l1_name) orelse return error.MissingTensor;
+                    var blk: NativeInkBlock = .{ .lam_is_bf16 = (l1i.dtype == .BF16) };
+                    errdefer blk.deinit(ctx.rt);
+                    blk.norm1 = try VisionNorm.loadWithBias(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.layernorm_before", .{p}));
+                    blk.norm2 = try VisionNorm.loadWithBias(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.layernorm_after", .{p}));
+                    blk.lambda1 = try nw.loadRawBuf(ctx.rt, ctx.idx, ctx.pool, l1_name);
+                    blk.lambda2 = try nw.loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.lambda_2", .{p}));
+                    blk.q = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.self_attn.q_proj", .{p}), true);
+                    blk.k = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.self_attn.k_proj", .{p}), true);
+                    blk.v = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.self_attn.v_proj", .{p}), true);
+                    blk.out = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.self_attn.out_proj", .{p}), true);
+                    blk.fc1 = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.mlp.fc1", .{p}), true);
+                    blk.fc2 = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&b, "{s}.mlp.fc2", .{p}), true);
+                    ctx.blocks[li] = blk;
+                }
             };
-            errdefer blk.deinit(rt);
-            blk.norm1_w = try loadRaw(rt, idx, pool, n1_name);
-            blk.norm1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.layernorm_before.bias", .{p}));
-            blk.norm2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.layernorm_after.weight", .{p}));
-            blk.norm2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.layernorm_after.bias", .{p}));
-            blk.lambda1 = try loadRaw(rt, idx, pool, l1_name);
-            blk.lambda2 = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.lambda_2", .{p}));
-            blk.q = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.self_attn.q_proj", .{p}), true);
-            blk.k = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.self_attn.k_proj", .{p}), true);
-            blk.v = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.self_attn.v_proj", .{p}), true);
-            blk.out = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.self_attn.out_proj", .{p}), true);
-            blk.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.fc1", .{p}), true);
-            blk.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.fc2", .{p}), true);
-            blocks[li] = blk;
+            const lctx = LoadCtx{ .rt = rt, .idx = idx, .pool = pool, .blocks = blocks };
+            try parallel_load.parallelFor(cfg.num_hidden_layers, 6, &lctx, LoadCtx.run);
         }
 
-        var merger1 = try NativeLinear.load(rt, idx, pool, "model.vision_tower.merger.linear_1", cfg.projector_bias);
+        var merger1 = try VisionLinear.load(rt, idx, pool, "", "model.vision_tower.merger.linear_1", cfg.projector_bias);
         errdefer merger1.deinit(rt);
-        var merger2 = try NativeLinear.load(rt, idx, pool, "model.vision_tower.merger.linear_2", cfg.projector_bias);
+        var merger2 = try VisionLinear.load(rt, idx, pool, "", "model.vision_tower.merger.linear_2", cfg.projector_bias);
         errdefer merger2.deinit(rt);
 
         const inter_dim: usize = if (blocks.len > 0) @intCast(blocks[0].fc1.n) else 0;
@@ -202,9 +188,7 @@ pub const Inkling2VitNative = struct {
             .patch = patch,
             .pos_table_f32 = pos_table_f32,
             .cls_combined_f32 = cls_combined_f32,
-            .pre_norm_w = pre_norm_w,
-            .pre_norm_b = pre_norm_b,
-            .pre_norm_bf16 = (pnw_info.dtype == .BF16),
+            .pre_norm = pre_norm,
             .blocks = blocks,
             .merger1 = merger1,
             .merger2 = merger2,
@@ -220,8 +204,7 @@ pub const Inkling2VitNative = struct {
         self.merger1.deinit(self.rt);
         for (self.blocks) |*blk| blk.deinit(self.rt);
         self.allocator.free(self.blocks);
-        self.rt.freeBuf(&self.pre_norm_b);
-        self.rt.freeBuf(&self.pre_norm_w);
+        self.pre_norm.deinit(self.rt);
         self.allocator.free(self.cls_combined_f32);
         self.allocator.free(self.pos_table_f32);
         self.patch.deinit(self.rt);
@@ -353,9 +336,9 @@ pub const Inkling2VitNative = struct {
             var mm_committed = false;
             errdefer if (!mm_committed) self.mm.abort();
             try self.patch.applyOffset(&self.mm, &sc.pix, 0, &sc.h, cls_row_bytes, @intCast(patches), true);
-            try self.mm.layerNorm(&sc.h, &self.pre_norm_w, &self.pre_norm_b, &sc.h, r_i32, h_i32, self.cfg.layer_norm_eps, self.pre_norm_bf16);
+            try self.mm.layerNorm(&sc.h, &self.pre_norm.w, &self.pre_norm.b, &sc.h, r_i32, h_i32, self.cfg.layer_norm_eps, self.pre_norm.is_bf16);
             for (self.blocks) |*blk| {
-                try self.mm.layerNorm(&sc.h, &blk.norm1_w, &blk.norm1_b, &sc.norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.ln_is_bf16);
+                try self.mm.layerNorm(&sc.h, &blk.norm1.w, &blk.norm1.b, &sc.norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.norm1.is_bf16);
                 try blk.q.apply(&self.mm, &sc.norm, &sc.q, r_i32, false);
                 try blk.k.apply(&self.mm, &sc.norm, &sc.k, r_i32, false);
                 try blk.v.apply(&self.mm, &sc.norm, &sc.v, r_i32, false);
@@ -365,7 +348,7 @@ pub const Inkling2VitNative = struct {
                 try blk.out.apply(&self.mm, &sc.attn, &sc.proj, r_i32, false);
                 try self.mm.mulAddVec(&sc.proj, &blk.lambda1, &sc.h, r_i32, h_i32, blk.lam_is_bf16);
 
-                try self.mm.layerNorm(&sc.h, &blk.norm2_w, &blk.norm2_b, &sc.norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.ln_is_bf16);
+                try self.mm.layerNorm(&sc.h, &blk.norm2.w, &blk.norm2.b, &sc.norm, r_i32, h_i32, self.cfg.layer_norm_eps, blk.norm2.is_bf16);
                 const ane_ptr: ?*vit_ane_mod.VitAneBackend = if (self.ane_backend != null) &self.ane_backend.? else null;
                 try vit_ane_mod.VitAneBackend.applyMlp(
                     ane_ptr,

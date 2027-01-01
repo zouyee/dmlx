@@ -1995,15 +1995,8 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: []const Qwen38CommitSlotDe
             return -1;
         }
     }
-    const PrepSlot = struct { ps: usize, start: u32, count: u32 };
-    var prep_slots: [Q38_MAX_SLOTS]PrepSlot = undefined;
-    var n_prep: usize = 0;
-    var sealed_committed = false;
-    defer if (!sealed_committed and n_prep > 0) {
-        if (eng.paged_kv) |pkv| {
-            for (prep_slots[0..n_prep]) |p| pkv.releaseUnsealedSessionBlocks(p.ps, p.start, p.count);
-        }
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(Q38_MAX_SLOTS) = .{};
+    defer seal_guard.rollback();
     if (any_paged_kv) {
         const pkv = eng.paged_kv.?;
         if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, 80)) return -1;
@@ -2016,9 +2009,7 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: []const Qwen38CommitSlotDe
             paged_n_seal[s] = new_tail >> 4;
             paged_seal_start[s] = pkv.sessionSealedBlocks(ps);
             if (paged_n_seal[s] > 0) {
-                pkv.prepareSessionBlocksForSeal(ps, paged_seal_start[s], paged_n_seal[s]) catch return -1;
-                prep_slots[n_prep] = .{ .ps = ps, .start = paged_seal_start[s], .count = paged_n_seal[s] };
-                n_prep += 1;
+                seal_guard.prepare(pkv, ps, paged_seal_start[s], paged_n_seal[s]) catch return -1;
                 any_paged_seal = true;
             }
             if (need_compact[s] or paged_n_seal[s] > 0) any_paged_serial = true;
@@ -2113,13 +2104,12 @@ fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: []const Qwen38CommitSlotDe
         }
         mtl.dmlx_mtl_release(cb);
         const pkv = eng.paged_kv.?;
+        seal_guard.commitAll() catch return -1;
         for (0..B) |s| {
             if (!slot_paged[s]) continue;
             const ps = slot_ps[s];
-            if (paged_n_seal[s] > 0) pkv.notifySessionBlocksSealed(ps, paged_seal_start[s], paged_n_seal[s]) catch return -1;
             pkv.setSessionCommittedTokens(ps, paged_old_committed[s] + @as(u32, @intCast(slots[s].path_len)));
         }
-        sealed_committed = true;
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         shim.release(&eng.pending_commit_cb);
@@ -2375,10 +2365,8 @@ pub export fn qwen38_native_prefill_chunk(
     const S_u32: u32 = @intCast(S);
     const paged_old_sealed: u32 = old_kv0 >> 4;
     const paged_new_blks: u32 = if (use_paged_kv) (((old_kv0 + S_u32) >> 4) - paged_old_sealed) else 0;
-    var pf_blocks_prepared = false;
-    defer if (pf_blocks_prepared) {
-        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(paged_slot, paged_old_sealed, paged_new_blks);
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer seal_guard.rollback();
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
         if (old_kv0 == 0) {
@@ -2387,10 +2375,7 @@ pub export fn qwen38_native_prefill_chunk(
             return -1;
         }
         if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, S_u32 + 16)) return -1;
-        if (paged_new_blks > 0) {
-            pkv.prepareSessionBlocksForSeal(paged_slot, paged_old_sealed, paged_new_blks) catch return -1;
-            pf_blocks_prepared = true;
-        }
+        seal_guard.prepare(pkv, paged_slot, paged_old_sealed, paged_new_blks) catch return -1;
     }
 
     const pf_conv_slab = wrapQ38GdnSlab(dev, &eng.gdn_conv_slab_wrap[0], inp.gdn_states, eng.num_gdn, false);
@@ -2540,10 +2525,7 @@ pub export fn qwen38_native_prefill_chunk(
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen38_prefill") != 0) return -1;
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
-        if (paged_new_blks > 0) {
-            pkv.notifySessionBlocksSealed(paged_slot, paged_old_sealed, paged_new_blks) catch return -1;
-            pf_blocks_prepared = false;
-        }
+        seal_guard.commitAll() catch return -1;
         pkv.setSessionCommittedTokens(paged_slot, old_kv0 + S_u32);
     }
     const t1 = vc.nowMs();
@@ -3063,10 +3045,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
     const S_u32: u32 = @intCast(S);
     const paged_old_sealed: u32 = old_kv0 >> 4;
     const paged_new_blks: u32 = if (use_paged_kv) (((old_kv0 + S_u32) >> 4) - paged_old_sealed) else 0;
-    var ane_blocks_prepared = false;
-    defer if (ane_blocks_prepared) {
-        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(paged_slot, paged_old_sealed, paged_new_blks);
-    };
+    var ane_seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer ane_seal_guard.rollback();
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
         if (old_kv0 == 0) {
@@ -3080,10 +3060,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
             return -1;
         }
         if (!eng.paged_scratch.ensureReady(dev, 24, 4, 256, @as(u32, @intCast(max_half)) + 16)) return -1;
-        if (paged_new_blks > 0) {
-            pkv.prepareSessionBlocksForSeal(paged_slot, paged_old_sealed, paged_new_blks) catch return -1;
-            ane_blocks_prepared = true;
-        }
+        ane_seal_guard.prepare(pkv, paged_slot, paged_old_sealed, paged_new_blks) catch return -1;
     }
     defer if (use_paged_kv) {
         eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
@@ -3272,10 +3249,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
     }
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
-        if (paged_new_blks > 0) {
-            pkv.notifySessionBlocksSealed(paged_slot, paged_old_sealed, paged_new_blks) catch return -1;
-            ane_blocks_prepared = false;
-        }
+        ane_seal_guard.commitAll() catch return -1;
         pkv.setSessionCommittedTokens(paged_slot, old_kv0 + S_u32);
     }
 

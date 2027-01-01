@@ -756,6 +756,95 @@ pub fn configurePagedKv(
     return 0;
 }
 
+/// Drains pending GPU work on `queue` (plus optional `pending_cb`) before destroying
+/// `*store_slot` when `max_seq` changes, preventing UAF on in-flight Metal commands.
+pub fn reconfigureMaxSeq(
+    store_slot: *?*PagedKvStore,
+    engaged_mask: anytype,
+    engaged_flag: *bool,
+    new_max_seq: u32,
+    queue: ?*anyopaque,
+    pending_cb: ?*?*anyopaque,
+) void {
+    const pkv = store_slot.* orelse return;
+    if (pkv.geom.max_seq == new_max_seq) return;
+    if (pending_cb) |pcb| vc.waitReleaseCb(pcb);
+    vc.drainQueue(queue);
+    pkv.deinit();
+    store_slot.* = null;
+    engaged_mask.* = 0;
+    engaged_flag.* = false;
+}
+
+/// RAII transaction guard for reserving and sealing `PagedKvStore` blocks across
+/// one or more sessions. Ensures every prepared range is either sealed via
+/// `commitAll`, handed off to async commit via `disarm`, or rolled back via
+/// `releaseUnsealedSessionBlocks` on any early error return.
+pub fn SealBatchGuard(comptime max_items: usize) type {
+    return struct {
+        const Self = @This();
+        pub const Entry = struct {
+            slot: usize,
+            start_block: u32,
+            n_blocks: u32,
+        };
+
+        pkv: ?*PagedKvStore = null,
+        entries: [max_items]Entry = undefined,
+        len: usize = 0,
+
+        pub fn prepare(self: *Self, pkv: *PagedKvStore, slot: usize, start_block: u32, n_blocks: u32) !void {
+            if (n_blocks == 0) return;
+            std.debug.assert(self.len < max_items);
+            try pkv.prepareSessionBlocksForSeal(slot, start_block, n_blocks);
+            self.pkv = pkv;
+            self.entries[self.len] = .{
+                .slot = slot,
+                .start_block = start_block,
+                .n_blocks = n_blocks,
+            };
+            self.len += 1;
+        }
+
+        pub fn hasPending(self: *const Self) bool {
+            return self.len > 0;
+        }
+
+        pub fn rollback(self: *Self) void {
+            if (self.len == 0) return;
+            if (self.pkv) |pkv| {
+                for (self.entries[0..self.len]) |e| {
+                    pkv.releaseUnsealedSessionBlocks(e.slot, e.start_block, e.n_blocks);
+                }
+            }
+            self.len = 0;
+        }
+
+        pub fn commitAll(self: *Self) !void {
+            const pkv = self.pkv orelse {
+                self.len = 0;
+                return;
+            };
+            var i: usize = 0;
+            while (i < self.len) : (i += 1) {
+                const e = self.entries[i];
+                pkv.notifySessionBlocksSealed(e.slot, e.start_block, e.n_blocks) catch |err| {
+                    for (self.entries[i..self.len]) |rem| {
+                        pkv.releaseUnsealedSessionBlocks(rem.slot, rem.start_block, rem.n_blocks);
+                    }
+                    self.len = 0;
+                    return err;
+                };
+            }
+            self.len = 0;
+        }
+
+        pub fn disarm(self: *Self) void {
+            self.len = 0;
+        }
+    };
+}
+
 /// Returns true when `PagedKvStore` has compiled Metal seal/attention kernels
 /// for `fmt`. Future codecs (such as `.turbo_q4`) register their pipelines here
 /// and in `PagedKvPipelines.initForFormat` without changing runners or L2/NVMe.
@@ -6222,6 +6311,27 @@ test "PagedKvStore multi-session Mode B shared-budget NVMe eviction, phys_slot s
     store.resetSession(0);
     store.resetSession(1);
     try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
+
+    // 4. SealBatchGuard rolls back prepared-but-uncommitted blocks and commits cleanly.
+    {
+        var guard: SealBatchGuard(2) = .{};
+        defer guard.rollback();
+        try guard.prepare(store, 0, 0, 2);
+        try std.testing.expect(guard.hasPending());
+        try std.testing.expectEqual(@as(u32, 2), store.live_global_blocks);
+        // Scope exits without commitAll -> defer rollback must release both blocks.
+    }
+    try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
+    {
+        var guard: SealBatchGuard(2) = .{};
+        defer guard.rollback();
+        try guard.prepare(store, 0, 0, 1);
+        try guard.commitAll();
+        try std.testing.expect(!guard.hasPending());
+        try std.testing.expectEqual(@as(u32, 1), store.sessions[0].sealed_blocks);
+    }
+    store.resetSession(0);
+    try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
 }
 
 test "PagedKvStore regression: attachSessionPrefix pre-validation, super_built_blocks tracking, and SdpaSink S>64 tiling" {
@@ -6324,5 +6434,26 @@ test "PagedKvStore regression: attachSessionPrefix pre-validation, super_built_b
 
     store.resetSession(0);
     store.resetSession(1);
+    try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
+
+    // 4. SealBatchGuard rolls back prepared-but-uncommitted blocks and commits cleanly.
+    {
+        var guard: SealBatchGuard(2) = .{};
+        defer guard.rollback();
+        try guard.prepare(store, 0, 0, 2);
+        try std.testing.expect(guard.hasPending());
+        try std.testing.expectEqual(@as(u32, 2), store.live_global_blocks);
+        // Scope exits without commitAll -> defer rollback must release both blocks.
+    }
+    try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
+    {
+        var guard: SealBatchGuard(2) = .{};
+        defer guard.rollback();
+        try guard.prepare(store, 0, 0, 1);
+        try guard.commitAll();
+        try std.testing.expect(!guard.hasPending());
+        try std.testing.expectEqual(@as(u32, 1), store.sessions[0].sealed_blocks);
+    }
+    store.resetSession(0);
     try std.testing.expectEqual(@as(u32, 0), store.live_global_blocks);
 }

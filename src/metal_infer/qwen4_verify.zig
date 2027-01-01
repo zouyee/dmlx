@@ -3812,15 +3812,8 @@ fn commitTreeBatchImpl(
 
     var paged_seal_start = [_]u32{0} ** Q4_MAX_SLOTS;
     var paged_seal_count = [_]u32{0} ** Q4_MAX_SLOTS;
-    const PrepSlot = struct { ps: usize, start: u32, count: u32 };
-    var prep_slots: [Q4_MAX_SLOTS]PrepSlot = undefined;
-    var n_prep: usize = 0;
-    var sealed_committed = false;
-    defer if (!sealed_committed and n_prep > 0) {
-        if (e.paged_kv) |pkv| {
-            for (prep_slots[0..n_prep]) |p| pkv.releaseUnsealedSessionBlocks(p.ps, p.start, p.count);
-        }
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(Q4_MAX_SLOTS) = .{};
+    defer seal_guard.rollback();
     if (any_paged_commit) {
         const pkv = e.paged_kv.?;
         for (0..bs) |b| {
@@ -3831,11 +3824,7 @@ fn commitTreeBatchImpl(
             const new_kv: u32 = old_kv + acc_lens[b];
             paged_seal_start[b] = old_kv >> 4;
             paged_seal_count[b] = (new_kv >> 4) - paged_seal_start[b];
-            if (paged_seal_count[b] > 0) {
-                pkv.prepareSessionBlocksForSeal(ps, paged_seal_start[b], paged_seal_count[b]) catch return -1;
-                prep_slots[n_prep] = .{ .ps = ps, .start = paged_seal_start[b], .count = paged_seal_count[b] };
-                n_prep += 1;
-            }
+            seal_guard.prepare(pkv, ps, paged_seal_start[b], paged_seal_count[b]) catch return -1;
         }
     }
 
@@ -3928,21 +3917,22 @@ fn commitTreeBatchImpl(
     e.pending_commit_cb = cb;
     if (any_paged_commit) {
         const pkv = e.paged_kv.?;
+        if (pkv.mode == .pure_uma) {
+            seal_guard.commitAll() catch return -1;
+        } else {
+            for (0..bs) |b| {
+                if (!slot_paged_commit[b] or paged_seal_count[b] == 0) continue;
+                const ps = slot_paged_id[b];
+                e.pending_paged_seal[ps] = .{ .start = paged_seal_start[b], .count = paged_seal_count[b] };
+            }
+            seal_guard.disarm();
+        }
         for (0..bs) |b| {
             if (!slot_paged_commit[b]) continue;
             const ps = slot_paged_id[b];
             const fs0 = &slots[b].full_states.?[0];
-            const new_kv: u32 = @as(u32, @intCast(fs0.old_kv_len)) + acc_lens[b];
-            pkv.setSessionCommittedTokens(ps, new_kv);
-            if (paged_seal_count[b] > 0) {
-                if (pkv.mode == .pure_uma) {
-                    pkv.notifySessionBlocksSealed(ps, paged_seal_start[b], paged_seal_count[b]) catch return -1;
-                } else {
-                    e.pending_paged_seal[ps] = .{ .start = paged_seal_start[b], .count = paged_seal_count[b] };
-                }
-            }
+            pkv.setSessionCommittedTokens(ps, @as(u32, @intCast(fs0.old_kv_len)) + acc_lens[b]);
         }
-        sealed_committed = true;
     }
     return 0;
 }
@@ -4146,15 +4136,8 @@ fn prefillBatchImpl(
     }
     var paged_pf_seal_start = [_]u32{0} ** Q4_MAX_SLOTS;
     var paged_pf_seal_count = [_]u32{0} ** Q4_MAX_SLOTS;
-    const PfPrepSlot = struct { ps: usize, start: u32, count: u32 };
-    var pf_prep_slots: [Q4_MAX_SLOTS]PfPrepSlot = undefined;
-    var n_pf_prep: usize = 0;
-    var pf_sealed_committed = false;
-    defer if (!pf_sealed_committed and n_pf_prep > 0) {
-        if (e.paged_kv) |pkv| {
-            for (pf_prep_slots[0..n_pf_prep]) |p| pkv.releaseUnsealedSessionBlocks(p.ps, p.start, p.count);
-        }
-    };
+    var pf_seal_guard: paged_kv_mod.SealBatchGuard(Q4_MAX_SLOTS) = .{};
+    defer pf_seal_guard.rollback();
     if (use_paged_kv and nf > 0) {
         const pkv = e.paged_kv.?;
         for (0..bs) |b| {
@@ -4165,11 +4148,7 @@ fn prefillBatchImpl(
             const new_kv_u: u32 = old_kv_u + S_slot[b];
             paged_pf_seal_start[b] = old_kv_u >> 4;
             paged_pf_seal_count[b] = (new_kv_u >> 4) - paged_pf_seal_start[b];
-            if (paged_pf_seal_count[b] > 0) {
-                pkv.prepareSessionBlocksForSeal(ps, paged_pf_seal_start[b], paged_pf_seal_count[b]) catch return -1;
-                pf_prep_slots[n_pf_prep] = .{ .ps = ps, .start = paged_pf_seal_start[b], .count = paged_pf_seal_count[b] };
-                n_pf_prep += 1;
-            }
+            pf_seal_guard.prepare(pkv, ps, paged_pf_seal_start[b], paged_pf_seal_count[b]) catch return -1;
         }
     }
 
@@ -4659,11 +4638,8 @@ fn prefillBatchImpl(
         if (slot_is_paged[0] and nf > 0) {
             const pkv = e.paged_kv.?;
             const ps = slot_paged_id[0];
-            if (paged_pf_seal_count[0] > 0) {
-                pkv.notifySessionBlocksSealed(ps, paged_pf_seal_start[0], paged_pf_seal_count[0]) catch return -1;
-            }
+            pf_seal_guard.commitAll() catch return -1;
             pkv.setSessionCommittedTokens(ps, @as(u32, @intCast(inputs[0].full_states[0].old_kv_len)) + S);
-            pf_sealed_committed = true;
         }
         if ((use_ane_qkvz and q4_ane_mod.qwen4_ane_failed(e.ane_qkvz) != 0) or
             (use_ane_out and q4_ane_mod.qwen4_ane_failed(e.ane_out) != 0) or
@@ -4718,15 +4694,12 @@ fn prefillBatchImpl(
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_prefill_batch") != 0) return -1;
         if (use_paged_kv and nf > 0) {
             const pkv = e.paged_kv.?;
+            pf_seal_guard.commitAll() catch return -1;
             for (0..bs) |b| {
                 if (!slot_is_paged[b]) continue;
                 const ps = slot_paged_id[b];
-                if (paged_pf_seal_count[b] > 0) {
-                    pkv.notifySessionBlocksSealed(ps, paged_pf_seal_start[b], paged_pf_seal_count[b]) catch return -1;
-                }
                 pkv.setSessionCommittedTokens(ps, @as(u32, @intCast(inputs[b].full_states[0].old_kv_len)) + S_slot[b]);
             }
-            pf_sealed_committed = true;
         }
 
         out.gpu_ms = vc.nowMs() - t0;

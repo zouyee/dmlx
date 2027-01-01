@@ -334,13 +334,8 @@ pub const Inkling2NativeRunner = struct {
     max_draft_nodes: usize = 7,
     spec: native_spec.NativeSpecPlanner,
     ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
-    slot_tokens: [4]std.ArrayListUnmanaged(u32) = @splat(.empty),
-    slot_last_saved_len: [4]usize = @splat(0),
-    slot_prefill_done: [4]bool = @splat(false),
-    pending_reset: bool = false,
+    slots: multi_slot_prefix.SlotBookkeeping(4) = .{},
     use_q8: bool = true,
-    last_cached_tokens: [4]usize = .{0} ** 4,
-    slot_sys_checkpoint: [4]usize = .{0} ** 4,
     extra_slots: [3]?*ExtraSlot = .{ null, null, null },
     flags: RuntimeFlags = .{},
     has_vision_tower: bool = false,
@@ -675,7 +670,7 @@ pub const Inkling2NativeRunner = struct {
     pub fn deinit(self: *Inkling2NativeRunner) void {
         ink2_nv.inkling2_native_sync(self.eng);
         self.ms_prefix.deinit(ink2_nv.inkling2_native_paged_kv_ptr(self.eng));
-        for (&self.slot_tokens) |*st| st.deinit(self.allocator);
+        self.slots.deinit(self.allocator);
         self.spec.deinit();
         if (self.df2) |d| d.deinit();
         self.rt.freeBuf(&self.embed_norm_f32);
@@ -705,11 +700,11 @@ pub const Inkling2NativeRunner = struct {
 
     pub fn reset(self: *Inkling2NativeRunner) !void {
         if (self.useMultiSlotPaged()) {
-            if (!self.pending_reset) {
+            if (!self.slots.pending_reset) {
                 self.saveDecodeEndSlot(0);
-                self.slot_prefill_done[0] = false;
+                self.slots.prefill_done[0] = false;
                 self.spec.reset();
-                self.pending_reset = true;
+                self.slots.pending_reset = true;
             }
             return;
         }
@@ -718,10 +713,7 @@ pub const Inkling2NativeRunner = struct {
         self.spec.reset();
         self.conv_slab.zeroHost();
         for (&self.visits) |*v| v.reset();
-        self.slot_tokens[0].clearRetainingCapacity();
-        self.slot_last_saved_len[0] = 0;
-        self.last_cached_tokens[0] = 0;
-        self.slot_prefill_done[0] = false;
+        self.slots.clearSlot(0);
     }
 
     fn ensureAne(self: *Inkling2NativeRunner) void {
@@ -766,7 +758,7 @@ pub const Inkling2NativeRunner = struct {
     }
 
     pub fn lastCachedPromptTokens(self: *const Inkling2NativeRunner, slot: usize) usize {
-        return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
+        return self.slots.lastCached(slot);
     }
 
     pub fn disableSpeculative(self: *Inkling2NativeRunner) void {
@@ -860,14 +852,11 @@ pub const Inkling2NativeRunner = struct {
         ink2_nv.inkling2_native_sync(self.eng);
         if (self.df2) |d| d.sync();
         var freed: usize = 0;
-        if (self.pending_reset) {
+        if (self.slots.consumePendingReset()) {
             ink2_nv.inkling2_native_reset_paged_slot(self.eng, 0);
             self.conv_slab.zeroHost();
             for (&self.visits) |*v| v.reset();
-            self.slot_tokens[0].clearRetainingCapacity();
-            self.slot_last_saved_len[0] = 0;
-            self.last_cached_tokens[0] = 0;
-            self.pending_reset = false;
+            self.slots.clearSlot(0);
         }
         for (&self.extra_slots, 1..) |*slot_p, s| {
             if (slot_p.*) |es| {
@@ -1103,14 +1092,15 @@ pub const Inkling2NativeRunner = struct {
             .first_token_id = first_token_id orelse 0,
             .persist_l2 = persist_l2,
         }, "inkling2_native");
-        self.slot_last_saved_len[slot] = tokens.len;
+        self.slots.last_saved_len[slot] = tokens.len;
     }
 
     fn saveDecodeEndSlot(self: *Inkling2NativeRunner, slot: usize) void {
-        if (slot > 3 or !self.slot_prefill_done[slot] or !self.useMultiSlotPaged()) return;
-        const toks = self.slot_tokens[slot].items;
-        if (toks.len < 32 or toks.len <= self.slot_last_saved_len[slot]) return;
-        const pol = self.ms_prefix.decodeEndSavePolicy(toks.len -| self.slot_last_saved_len[slot], self.localSlidingSq8BytesPerSlot());
+        if (!self.useMultiSlotPaged()) return;
+        const delta = self.slots.pendingDecodeDelta(slot, 32);
+        if (delta == 0) return;
+        const toks = self.slots.tokensOf(slot);
+        const pol = self.ms_prefix.decodeEndSavePolicy(delta, self.localSlidingSq8BytesPerSlot());
         if (pol == .skip) return;
         self.saveBoundarySlot(slot, toks, null, null, false, pol == .ram_and_l2) catch |err| {
             std.log.warn("[inkling2_native] slot {d} decode-end boundary save failed: {}", .{ slot, err });
@@ -1127,10 +1117,7 @@ pub const Inkling2NativeRunner = struct {
         exact_first_tok: *?u32,
     ) usize {
         exact_first_tok.* = null;
-        self.slot_prefill_done[slot] = false;
-        self.last_cached_tokens[slot] = 0;
-        self.slot_tokens[slot].clearRetainingCapacity();
-        self.slot_last_saved_len[slot] = 0;
+        self.slots.clearSlot(slot);
 
         ink2_nv.inkling2_native_sync(self.eng);
         if (self.df2) |df2| df2.sync();
@@ -1229,19 +1216,17 @@ pub const Inkling2NativeRunner = struct {
                     v.cache_offset = @intCast(matched);
                     v.state_epoch +%= 1;
                 }
-                self.slot_tokens[slot].appendSlice(self.allocator, tokens[0..matched]) catch {
+                self.slots.recordRestored(self.allocator, slot, tokens[0..matched]) catch {
                     ok = false;
                 };
             }
             if (ok) {
-                self.slot_last_saved_len[slot] = matched;
-                self.last_cached_tokens[slot] = matched;
                 if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
                 if (matched == tokens.len) {
                     if (out_logits_f32) |dst| {
                         st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra_opt.?.logits_raw)[0..vocab], dst[0..vocab]);
                     }
-                    self.slot_prefill_done[slot] = true;
+                    self.slots.prefill_done[slot] = true;
                     exact_first_tok.* = parsed.next_tok;
                 }
                 return matched;
@@ -1299,7 +1284,7 @@ pub const Inkling2NativeRunner = struct {
             v.cache_len += @intCast(chunk.len);
             v.cache_offset += @intCast(chunk.len);
         }
-        try self.slot_tokens[slot].appendSlice(self.allocator, chunk);
+        try self.slots.appendSlice(self.allocator, slot, chunk);
         return if (is_last and pout.logits_f32 != null) @ptrCast(@alignCast(pout.logits_f32.?)) else null;
     }
 
@@ -1326,15 +1311,12 @@ pub const Inkling2NativeRunner = struct {
             st_mod.f32SliceToBf16(vision_f32[0 .. total_vis_rows * hidden], vis_bf16);
         }
 
-        const is_new_prompt = self.pending_reset or (self.visits[0].cache_offset == 0);
-        if (self.pending_reset) self.pending_reset = false;
+        const is_new_prompt = self.slots.consumePendingReset() or (self.visits[0].cache_offset == 0);
         var pos_off: usize = 0;
         if (is_new_prompt) {
-            self.last_cached_tokens[0] = 0;
             if (total_vis_rows == 0) {
                 var exact_tok: ?u32 = null;
                 pos_off = self.restoreMultiSlotPrefix(0, tokens, &self.visits, &self.conv_slab, out_logits_f32, &exact_tok);
-                self.last_cached_tokens[0] = pos_off;
                 if (exact_tok) |ft| {
                     self.spec.recordPrompt(tokens, ft);
                     return ft;
@@ -1348,9 +1330,7 @@ pub const Inkling2NativeRunner = struct {
                 self.conv_slab.zeroHost();
                 for (&self.visits) |*v| v.reset();
                 if (self.df2) |df2| try df2.resetSlot(0);
-                self.slot_tokens[0].clearRetainingCapacity();
-                self.slot_last_saved_len[0] = 0;
-                self.slot_prefill_done[0] = false;
+                self.slots.clearSlot(0);
             }
         }
 
@@ -1380,7 +1360,7 @@ pub const Inkling2NativeRunner = struct {
                 v.cache_len += 1;
                 v.cache_offset += 1;
             }
-            try self.slot_tokens[0].appendSlice(self.allocator, rem_tokens);
+            try self.slots.appendSlice(self.allocator, 0, rem_tokens);
             var next_tok: u32 = 0;
             if (out_logits_f32) |dst| {
                 const src: [*]const f32 = @ptrCast(@alignCast(vout.logits_f32 orelse return error.Inkling2NativeVerifyFailed));
@@ -1390,7 +1370,7 @@ pub const Inkling2NativeRunner = struct {
                 next_tok = @intCast(vout.argmax_ids[0]);
             }
             if (is_new_prompt) {
-                self.slot_prefill_done[0] = true;
+                self.slots.prefill_done[0] = true;
                 self.saveBoundarySlot(0, tokens, next_tok, if (out_logits_f32) |dst| dst.ptr else null, false, true) catch |err| {
                     std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
                 };
@@ -1446,7 +1426,7 @@ pub const Inkling2NativeRunner = struct {
         if (out_logits_f32) |dst| @memcpy(dst[0..vocab], lptr[0..vocab]);
         const best_id = argmaxF32(lptr[0..vocab]);
         if (is_new_prompt and total_vis_rows == 0) {
-            self.slot_prefill_done[0] = true;
+            self.slots.prefill_done[0] = true;
             self.saveBoundarySlot(0, tokens, best_id, lptr, false, true) catch |err| {
                 std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
             };
@@ -1623,7 +1603,7 @@ pub const Inkling2NativeRunner = struct {
             v.cache_offset += @intCast(acc_len);
         }
         for (0..acc_len) |k| {
-            try self.slot_tokens[0].append(self.allocator, verify_ids[@intCast(accepted_path[k])]);
+            try self.slots.appendToken(self.allocator, 0, verify_ids[@intCast(accepted_path[k])]);
         }
         self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L - 1, acc_len - 1, vout.gpu_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
@@ -1679,10 +1659,7 @@ pub const Inkling2NativeRunner = struct {
             };
         }
         if (self.extra_slots[slot - 1]) |es| es.reset();
-        self.slot_tokens[slot].clearRetainingCapacity();
-        self.slot_last_saved_len[slot] = 0;
-        self.last_cached_tokens[slot] = 0;
-        self.slot_prefill_done[slot] = false;
+        self.slots.clearSlot(slot);
     }
 
     fn ensureVisitsCapSynced(self: *Inkling2NativeRunner, visits: *[MAX_VISITS]NativeVisitState, add_tokens: i32) !void {
@@ -1707,10 +1684,8 @@ pub const Inkling2NativeRunner = struct {
         const es = try self.ensureExtraSlot(slot);
         es.reset();
         if (self.df2) |df2| try df2.resetSlot(slot);
-        self.last_cached_tokens[slot] = 0;
         var exact_tok: ?u32 = null;
         var pos_off: usize = self.restoreMultiSlotPrefix(slot, tokens, &es.visits, &es.conv_slab, null, &exact_tok);
-        self.last_cached_tokens[slot] = pos_off;
         if (exact_tok) |ft| {
             es.spec.recordPrompt(tokens, ft);
             return ft;
@@ -1750,7 +1725,7 @@ pub const Inkling2NativeRunner = struct {
         const lptr = last_logits orelse return error.MissingLogits;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
-        self.slot_prefill_done[slot] = true;
+        self.slots.prefill_done[slot] = true;
         self.saveBoundarySlot(slot, tokens, best_id, lptr, false, true) catch |err| {
             std.log.warn("[inkling2_native] slot {d} prefix boundary save failed: {}", .{ slot, err });
         };
@@ -1776,7 +1751,7 @@ pub const Inkling2NativeRunner = struct {
         if (offset == 0) {
             if (slot == 0) {
                 try self.reset();
-                self.pending_reset = false;
+                self.slots.pending_reset = false;
                 self.conv_slab.zeroHost();
                 for (&self.visits) |*v| v.reset();
                 self.spec.reset();
@@ -1792,7 +1767,6 @@ pub const Inkling2NativeRunner = struct {
             if (self.df2) |df2| try df2.resetSlot(slot);
             var exact_tok: ?u32 = null;
             cur_off = self.restoreMultiSlotPrefix(slot, full_prompt, visits, conv_slab, null, &exact_tok);
-            self.last_cached_tokens[slot] = cur_off;
             if (exact_tok) |ft| {
                 sp.recordPrompt(full_prompt, ft);
                 out_consumed.* = full_prompt.len;
@@ -1800,7 +1774,7 @@ pub const Inkling2NativeRunner = struct {
                 return true;
             }
             for (visits) |*v| try v.ensureCap(&self.rt, @intCast(full_prompt.len - cur_off));
-            self.slot_sys_checkpoint[slot] = prefix_table.planSystemCheckpoint(
+            self.slots.sys_checkpoint[slot] = prefix_table.planSystemCheckpoint(
                 full_prompt,
                 cur_off,
                 self.useMultiSlotPaged() and !self.ms_prefix.isDisabled(),
@@ -1813,7 +1787,7 @@ pub const Inkling2NativeRunner = struct {
 
         const prefill_chunk = self.effectivePrefillChunk();
         const chunk_cap = @min(@max(max_chunk_tokens, 1), prefill_chunk);
-        const sys_cp = self.slot_sys_checkpoint[slot];
+        const sys_cp = self.slots.sys_checkpoint[slot];
         const stop_at = if (sys_cp > cur_off) sys_cp else full_prompt.len;
         const chunk_len = @min(chunk_cap, stop_at - cur_off);
         const is_last = (cur_off + chunk_len == full_prompt.len);
@@ -1833,7 +1807,7 @@ pub const Inkling2NativeRunner = struct {
         const lptr = last_logits orelse return error.MissingLogits;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
-        self.slot_prefill_done[slot] = true;
+        self.slots.prefill_done[slot] = true;
         self.saveBoundarySlot(slot, full_prompt, best_id, lptr, false, true) catch |err| {
             std.log.warn("[inkling2_native] slot {d} chunked prefix boundary save failed: {}", .{ slot, err });
         };
@@ -2064,7 +2038,7 @@ pub const Inkling2NativeRunner = struct {
                 v.cache_offset += @intCast(acc_lens[i]);
             }
             for (0..acc_lens[i]) |k| {
-                try self.slot_tokens[active_slots[i]].append(self.allocator, vids[i][@intCast(local_paths[i][k])]);
+                try self.slots.appendToken(self.allocator, active_slots[i], vids[i][@intCast(local_paths[i][k])]);
             }
             const sp = try self.slotSpec(active_slots[i]);
             if (slot_L[i] > 1) sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], slot_L[i] - 1, acc_lens[i] - 1, vout.gpu_ms);

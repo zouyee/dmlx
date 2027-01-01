@@ -12,12 +12,17 @@ const std = @import("std");
 const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
 const st_mod = @import("../native_loader/safetensors.zig");
+const nw = @import("../models/common/native_weights.zig");
+const parallel_load = @import("../models/common/parallel_load.zig");
+const vw = @import("../models/common/vision_weights.zig");
 const vit_ane_mod = @import("vit_ane.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
 const MmContext = mm_mod.MmContext;
 const FdPool = st_mod.FdPool;
+const VisionLinear = vw.VisionLinear;
+const VisionNorm = vw.VisionNorm;
 
 const LN_EPS: f32 = 1e-6;
 const ROPE_THETA: f64 = 10000.0;
@@ -39,104 +44,36 @@ pub const QwenVitConfig = struct {
     prefix: []const u8 = "vision_tower",
 };
 
-pub const NativeLinear = struct {
-    w: Buf = .{},
-    b: Buf = .{},
-    has_bias: bool = false,
-    is_bf16: bool = true,
-    n: i32 = 0,
-    k: i32 = 0,
-
-    pub fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        if (self.has_bias) rt.freeBuf(&self.b);
-    }
-
-    pub fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, want_bias: bool) !NativeLinear {
-        var wb: [256]u8 = undefined;
-        var bb: [256]u8 = undefined;
-        const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{stem});
-        const wi = idx.get(w_name) orelse return error.MissingTensor;
-        if (wi.shape.len != 2) return error.UnexpectedLinearShape;
-        var lin: NativeLinear = .{
-            .n = @intCast(wi.shape[0]),
-            .k = @intCast(wi.shape[1]),
-            .is_bf16 = (wi.dtype == .BF16),
-        };
-        errdefer lin.deinit(rt);
-        lin.w = try loadRaw(rt, idx, pool, w_name);
-        if (want_bias) {
-            const b_name = try std.fmt.bufPrint(&bb, "{s}.bias", .{stem});
-            if (idx.get(b_name) != null) {
-                lin.b = try loadRaw(rt, idx, pool, b_name);
-                lin.has_bias = true;
-            }
-        }
-        return lin;
-    }
-
-    pub fn apply(self: *const NativeLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool) !void {
-        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
-        try mm.gemm(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res);
-    }
-
-    pub fn applyOffset(self: *const NativeLinear, mm: *MmContext, x: *const Buf, x_off_bytes: usize, out: *Buf, out_off_bytes: usize, M: i32, add_res: bool) !void {
-        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
-        try mm.gemmOffset(x, x_off_bytes, &self.w, b_ptr, out, out_off_bytes, M, self.n, self.k, self.is_bf16, add_res);
-    }
-};
-
 const NativeVitBlock = struct {
-    norm1_w: Buf = .{},
-    norm1_b: Buf = .{},
-    qkv: NativeLinear = .{},
-    proj: NativeLinear = .{},
-    norm2_w: Buf = .{},
-    norm2_b: Buf = .{},
-    fc1: NativeLinear = .{},
-    fc2: NativeLinear = .{},
-    ln_is_bf16: bool = true,
+    norm1: VisionNorm = .{},
+    qkv: VisionLinear = .{},
+    proj: VisionLinear = .{},
+    norm2: VisionNorm = .{},
+    fc1: VisionLinear = .{},
+    fc2: VisionLinear = .{},
 
     fn deinit(self: *NativeVitBlock, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.norm1_w);
-        rt.freeBuf(&self.norm1_b);
-        self.qkv.deinit(rt);
-        self.proj.deinit(rt);
-        rt.freeBuf(&self.norm2_w);
-        rt.freeBuf(&self.norm2_b);
-        self.fc1.deinit(rt);
-        self.fc2.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 };
 
 const NativeMerger = struct {
-    norm_w: Buf = .{},
-    norm_b: Buf = .{},
-    fc1: NativeLinear = .{},
-    fc2: NativeLinear = .{},
-    ln_is_bf16: bool = true,
+    norm: VisionNorm = .{},
+    fc1: VisionLinear = .{},
+    fc2: VisionLinear = .{},
     postshuffle_norm: bool = false,
 
     fn deinit(self: *NativeMerger, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.norm_w);
-        rt.freeBuf(&self.norm_b);
-        self.fc1.deinit(rt);
-        self.fc2.deinit(rt);
+        nw.releaseOwnedMetalFields(self, rt);
     }
 
     fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, postshuffle: bool) !NativeMerger {
         var b: [256]u8 = undefined;
-        const nw_name = try std.fmt.bufPrint(&b, "{s}.norm.weight", .{stem});
-        const nwi = idx.get(nw_name) orelse return error.MissingTensor;
-        var m: NativeMerger = .{
-            .ln_is_bf16 = (nwi.dtype == .BF16),
-            .postshuffle_norm = postshuffle,
-        };
+        var m: NativeMerger = .{ .postshuffle_norm = postshuffle };
         errdefer m.deinit(rt);
-        m.norm_w = try loadRaw(rt, idx, pool, nw_name);
-        m.norm_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm.bias", .{stem}));
-        m.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc1", .{stem}), true);
-        m.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc2", .{stem}), true);
+        m.norm = try VisionNorm.loadWithBias(rt, idx, pool, "", try std.fmt.bufPrint(&b, "{s}.norm", .{stem}));
+        m.fc1 = try VisionLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "{s}.linear_fc1", .{stem}), true);
+        m.fc2 = try VisionLinear.load(rt, idx, pool, "", try std.fmt.bufPrint(&b, "{s}.linear_fc2", .{stem}), true);
         return m;
     }
 };
@@ -224,7 +161,7 @@ pub const QwenVitNative = struct {
         var patch_w: Buf = .{};
         errdefer rt.freeBuf(&patch_w);
         if (pwi.shape.len == 2) {
-            patch_w = try loadRaw(rt, idx, pool, pw_name);
+            patch_w = try nw.loadRawBuf(rt, idx, pool, pw_name);
         } else if (pwi.shape.len == 5) {
             const nb: usize = @intCast(pwi.data_len);
             const raw = try allocator.alloc(u8, nb);
@@ -260,7 +197,7 @@ pub const QwenVitNative = struct {
             return error.UnexpectedPatchWeightShape;
         }
 
-        var patch_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.patch_embed.proj.bias", .{p}));
+        var patch_b = try nw.loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.patch_embed.proj.bias", .{p}));
         errdefer rt.freeBuf(&patch_b);
 
         const pos_name = try std.fmt.bufPrint(&b, "{s}.pos_embed.weight", .{p});
@@ -275,22 +212,31 @@ pub const QwenVitNative = struct {
             for (blocks) |*blk| blk.deinit(rt);
             allocator.free(blocks);
         }
-        for (0..cfg.depth) |bi| {
-            var bb: [192]u8 = undefined;
-            const blk_p = try std.fmt.bufPrint(&bb, "{s}.blocks.{d}", .{ p, bi });
-            const n1_name = try std.fmt.bufPrint(&b, "{s}.norm1.weight", .{blk_p});
-            const n1i = idx.get(n1_name) orelse return error.MissingTensor;
-            var blk: NativeVitBlock = .{ .ln_is_bf16 = (n1i.dtype == .BF16) };
-            errdefer blk.deinit(rt);
-            blk.norm1_w = try loadRaw(rt, idx, pool, n1_name);
-            blk.norm1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm1.bias", .{blk_p}));
-            blk.qkv = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.qkv", .{blk_p}), true);
-            blk.proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.attn.proj", .{blk_p}), true);
-            blk.norm2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.weight", .{blk_p}));
-            blk.norm2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.norm2.bias", .{blk_p}));
-            blk.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc1", .{blk_p}), true);
-            blk.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.mlp.linear_fc2", .{blk_p}), true);
-            blocks[bi] = blk;
+        {
+            const LoadCtx = struct {
+                rt: *MetalRuntime,
+                idx: *const st_mod.TensorIndex,
+                pool: *FdPool,
+                prefix: []const u8,
+                blocks: []NativeVitBlock,
+
+                fn run(ctx: *const @This(), bi: usize) !void {
+                    var bb: [192]u8 = undefined;
+                    var sb: [256]u8 = undefined;
+                    const blk_p = try std.fmt.bufPrint(&bb, "{s}.blocks.{d}", .{ ctx.prefix, bi });
+                    var blk: NativeVitBlock = .{};
+                    errdefer blk.deinit(ctx.rt);
+                    blk.norm1 = try VisionNorm.loadWithBias(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&sb, "{s}.norm1", .{blk_p}));
+                    blk.qkv = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&sb, "{s}.attn.qkv", .{blk_p}), true);
+                    blk.proj = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&sb, "{s}.attn.proj", .{blk_p}), true);
+                    blk.norm2 = try VisionNorm.loadWithBias(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&sb, "{s}.norm2", .{blk_p}));
+                    blk.fc1 = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&sb, "{s}.mlp.linear_fc1", .{blk_p}), true);
+                    blk.fc2 = try VisionLinear.load(ctx.rt, ctx.idx, ctx.pool, "", try std.fmt.bufPrint(&sb, "{s}.mlp.linear_fc2", .{blk_p}), true);
+                    ctx.blocks[bi] = blk;
+                }
+            };
+            const lctx = LoadCtx{ .rt = rt, .idx = idx, .pool = pool, .prefix = p, .blocks = blocks };
+            try parallel_load.parallelFor(cfg.depth, 6, &lctx, LoadCtx.run);
         }
 
         var merger = try NativeMerger.load(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.merger", .{p}), false);
@@ -405,7 +351,7 @@ pub const QwenVitNative = struct {
         try self.mm.add(&sc.h, &sc.pos, &sc.h, n_i32 * h_i32);
 
         for (self.blocks, 0..) |*blk, bi| {
-            try self.mm.layerNorm(&sc.h, &blk.norm1_w, &blk.norm1_b, &sc.norm, n_i32, h_i32, LN_EPS, blk.ln_is_bf16);
+            try self.mm.layerNorm(&sc.h, &blk.norm1.w, &blk.norm1.b, &sc.norm, n_i32, h_i32, LN_EPS, blk.norm1.is_bf16);
             try blk.qkv.apply(&self.mm, &sc.norm, &sc.qkv, n_i32, false);
             try self.mm.splitQkv(&sc.qkv, &sc.q, &sc.k, &sc.v, n_i32, nh_i32, hd_i32);
             try self.mm.rope2d(&sc.q, &sc.cos, &sc.sin, n_i32, nh_i32, hd_i32);
@@ -413,7 +359,7 @@ pub const QwenVitNative = struct {
             try self.mm.mha(&sc.q, &sc.k, &sc.v, &sc.attn, n_i32, nh_i32, nh_i32, hd_i32, scale, 0, null, 0);
             try blk.proj.apply(&self.mm, &sc.attn, &sc.h, n_i32, true);
 
-            try self.mm.layerNorm(&sc.h, &blk.norm2_w, &blk.norm2_b, &sc.norm, n_i32, h_i32, LN_EPS, blk.ln_is_bf16);
+            try self.mm.layerNorm(&sc.h, &blk.norm2.w, &blk.norm2.b, &sc.norm, n_i32, h_i32, LN_EPS, blk.norm2.is_bf16);
             const ane_ptr: ?*vit_ane_mod.VitAneBackend = if (self.ane_backend != null) &self.ane_backend.? else null;
             try vit_ane_mod.VitAneBackend.applyMlp(
                 ane_ptr,
@@ -438,7 +384,7 @@ pub const QwenVitNative = struct {
                 if (bi == target_bi) {
                     const dm = &self.deepstack_mergers[di];
                     // postshuffle_norm: treat [N, H] as [n_merged, H*m2] directly
-                    try self.mm.layerNorm(&sc.h, &dm.norm_w, &dm.norm_b, &sc.norm, nm_i32, hm2_i32, LN_EPS, dm.ln_is_bf16);
+                    try self.mm.layerNorm(&sc.h, &dm.norm.w, &dm.norm.b, &sc.norm, nm_i32, hm2_i32, LN_EPS, dm.norm.is_bf16);
                     try dm.fc1.apply(&self.mm, &sc.norm, &sc.m1, nm_i32, false);
                     try self.mm.act(&sc.m1, &sc.m1, nm_i32 * hm2_i32, .gelu_exact);
                     try dm.fc2.apply(&self.mm, &sc.m1, &sc.ds[di], nm_i32, false);
@@ -447,7 +393,7 @@ pub const QwenVitNative = struct {
         }
 
         // Final spatial merger: LN on [N, H], then view as [n_merged, H*m2] -> fc1 -> GELU_EXACT -> fc2
-        try self.mm.layerNorm(&sc.h, &self.merger.norm_w, &self.merger.norm_b, &sc.norm, n_i32, h_i32, LN_EPS, self.merger.ln_is_bf16);
+        try self.mm.layerNorm(&sc.h, &self.merger.norm.w, &self.merger.norm.b, &sc.norm, n_i32, h_i32, LN_EPS, self.merger.norm.is_bf16);
         try self.merger.fc1.apply(&self.mm, &sc.norm, &sc.m1, nm_i32, false);
         try self.mm.act(&sc.m1, &sc.m1, nm_i32 * hm2_i32, .gelu_exact);
         try self.merger.fc2.apply(&self.mm, &sc.m1, &sc.out, nm_i32, false);
@@ -580,15 +526,6 @@ pub const QwenVitNative = struct {
         }
     }
 };
-
-pub fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
-}
 
 test "QwenVitNative zero-MLX real Qwen3-Omni VisionTower (+ 3x DeepStack) smoke test" {
     if (!@import("../runtime_config.zig").realModelTestsEnabled()) return error.SkipZigTest;

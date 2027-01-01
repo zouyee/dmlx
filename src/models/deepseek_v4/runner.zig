@@ -87,11 +87,7 @@ pub const Dsv4NativeRunner = struct {
     // Dense FP16 fallback mode: single-slot StateCache sharing budget/L2 settings).
     ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
     dense_state_cache: ?state_cache_mod.StateCache = null,
-    slot_tokens: [MAX_BATCH_SLOTS]std.ArrayListUnmanaged(u32) = @splat(.empty),
-    slot_last_saved_len: [MAX_BATCH_SLOTS]usize = @splat(0),
-    last_cached_tokens: [MAX_BATCH_SLOTS]usize = @splat(0),
-    slot_prefill_done: [MAX_BATCH_SLOTS]bool = @splat(false),
-    pending_reset: bool = false,
+    slots: multi_slot_prefix.SlotBookkeeping(MAX_BATCH_SLOTS) = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -459,7 +455,7 @@ pub const Dsv4NativeRunner = struct {
         self.rt.syncQueue();
         self.ms_prefix.deinit(self.paged_kv);
         if (self.dense_state_cache) |*sc| sc.deinit();
-        for (&self.slot_tokens) |*st| st.deinit(self.allocator);
+        self.slots.deinit(self.allocator);
         self.spec.deinit();
         for (&self.extra_specs) |*sp_opt| {
             if (sp_opt.*) |*sp| sp.deinit();
@@ -501,7 +497,7 @@ pub const Dsv4NativeRunner = struct {
     }
 
     pub fn lastCachedPromptTokens(self: *const Dsv4NativeRunner, slot: usize) usize {
-        return if (slot < MAX_BATCH_SLOTS) self.last_cached_tokens[slot] else 0;
+        return self.slots.lastCached(slot);
     }
 
     pub fn estimateConcurrentSlotBytes(self: *const Dsv4NativeRunner, prompt: []const u32) usize {
@@ -516,16 +512,12 @@ pub const Dsv4NativeRunner = struct {
     pub fn reclaimIdleMemory(self: *Dsv4NativeRunner) usize {
         self.rt.syncQueue();
         if (self.paged_kv) |pkv| {
-            if (self.pending_reset) {
+            if (self.slots.consumePendingReset()) {
                 pkv.resetSession(0);
                 if (self.dspark) |*ds| ds.reset();
                 self.slot_pos[0] = 0;
                 self.pos = 0;
-                self.slot_tokens[0].clearRetainingCapacity();
-                self.slot_last_saved_len[0] = 0;
-                self.last_cached_tokens[0] = 0;
-                self.slot_prefill_done[0] = false;
-                self.pending_reset = false;
+                self.slots.clearSlot(0);
             }
         }
         var freed = self.ms_prefix.reclaimIdle(self.paged_kv);
@@ -702,22 +694,21 @@ pub const Dsv4NativeRunner = struct {
             .first_token_id = next_tok orelse 0,
             .persist_l2 = persist_l2,
         }, "dsv4");
-        self.slot_last_saved_len[slot] = tokens.len;
+        self.slots.last_saved_len[slot] = tokens.len;
     }
 
     fn saveDecodeEndSlot(self: *Dsv4NativeRunner, slot: usize) void {
-        if (slot >= MAX_BATCH_SLOTS or !self.slot_prefill_done[slot]) return;
-        const toks = self.slot_tokens[slot].items;
-        if (toks.len < DSV4_PREFIX_MIN_TOKENS or toks.len <= self.slot_last_saved_len[slot]) return;
+        const delta = self.slots.pendingDecodeDelta(slot, DSV4_PREFIX_MIN_TOKENS);
+        if (delta == 0) return;
+        const toks = self.slots.tokensOf(slot);
         if (self.useMultiSlotPaged()) {
-            const pol = self.ms_prefix.decodeEndSavePolicy(toks.len -| self.slot_last_saved_len[slot], 2 * 1024 * 1024);
+            const pol = self.ms_prefix.decodeEndSavePolicy(delta, 2 * 1024 * 1024);
             if (pol == .skip) return;
             const persist = (pol == .ram_and_l2) or (self.ms_prefix.l2_dir_override != null);
             self.saveBoundarySlotPaged(slot, toks, null, null, persist) catch |err| {
                 std.log.warn("[dsv4] slot {d} decode-end paged boundary save failed: {}", .{ slot, err });
             };
         } else if (slot == 0) {
-            const delta = toks.len -| self.slot_last_saved_len[0];
             const persist = (delta >= 16) or (self.ms_prefix.l2_dir_override != null);
             self.savePrefixBoundaryDense(toks, null, null, persist) catch |err| {
                 std.log.warn("[dsv4] decode-end StateCache save failed: {}", .{err});
@@ -733,10 +724,7 @@ pub const Dsv4NativeRunner = struct {
         out_exact_tok: *?u32,
     ) !usize {
         out_exact_tok.* = null;
-        self.slot_prefill_done[slot] = false;
-        self.last_cached_tokens[slot] = 0;
-        self.slot_tokens[slot].clearRetainingCapacity();
-        self.slot_last_saved_len[slot] = 0;
+        self.slots.clearSlot(slot);
         self.slot_pos[slot] = 0;
         if (slot == 0) self.pos = 0;
 
@@ -818,15 +806,13 @@ pub const Dsv4NativeRunner = struct {
                     if (parsed.logits_bytes.len == vocab * @sizeOf(f32)) {
                         @memcpy(std.mem.sliceAsBytes(self.logits_buf[0..vocab]), parsed.logits_bytes);
                     }
-                    self.slot_prefill_done[slot] = true;
+                    self.slots.prefill_done[slot] = true;
                     out_exact_tok.* = parsed.next_tok;
                 }
             }
             self.slot_pos[slot] = matched;
             if (slot == 0) self.pos = matched;
-            self.slot_last_saved_len[slot] = matched;
-            self.last_cached_tokens[slot] = matched;
-            try self.slot_tokens[slot].appendSlice(self.allocator, tokens[0..matched]);
+            try self.slots.recordRestored(self.allocator, slot, tokens[0..matched]);
             if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
             return matched;
         }
@@ -889,7 +875,7 @@ pub const Dsv4NativeRunner = struct {
             .persist_l2 = persist_l2,
             .supersede_prefix_within = 0,
         });
-        self.slot_last_saved_len[0] = tokens.len;
+        self.slots.last_saved_len[0] = tokens.len;
     }
 
     fn tryRestorePrefixDense(
@@ -952,9 +938,7 @@ pub const Dsv4NativeRunner = struct {
         kc.generation +%= 1;
         self.slot_pos[0] = parsed.n_tokens;
         self.pos = parsed.n_tokens;
-        self.last_cached_tokens[0] = parsed.n_tokens;
-        self.slot_last_saved_len[0] = parsed.n_tokens;
-        try self.slot_tokens[0].appendSlice(self.allocator, tokens[0..parsed.n_tokens]);
+        try self.slots.recordRestored(self.allocator, 0, tokens[0..parsed.n_tokens]);
         if (hit.source == .l2_disk) metrics_mod.global.recordPrefixL2Hit();
         std.log.info("[dsv4] StateCache ({s}) prefix hit: reused {d}/{d} tokens (delta={d})", .{
             if (hit.source == .l2_disk) "l2" else "ram",
@@ -970,7 +954,7 @@ pub const Dsv4NativeRunner = struct {
             if (parsed.logits_bytes.len == self.config.vocab_size * @sizeOf(f32)) {
                 @memcpy(std.mem.sliceAsBytes(self.logits_buf[0..self.config.vocab_size]), parsed.logits_bytes);
             }
-            self.slot_prefill_done[0] = true;
+            self.slots.prefill_done[0] = true;
             out_exact_tok.* = parsed.next_tok;
         }
         return parsed.n_tokens;
@@ -978,13 +962,13 @@ pub const Dsv4NativeRunner = struct {
 
     pub fn reset(self: *Dsv4NativeRunner) !void {
         if (self.useMultiSlotPaged()) {
-            if (!self.pending_reset) {
+            if (!self.slots.pending_reset) {
                 self.saveDecodeEndSlot(0);
-                self.slot_prefill_done[0] = false;
+                self.slots.prefill_done[0] = false;
                 self.spec.reset();
                 self.slot_pos[0] = 0;
                 self.pos = 0;
-                self.pending_reset = true;
+                self.slots.pending_reset = true;
             }
             return;
         }
@@ -994,10 +978,7 @@ pub const Dsv4NativeRunner = struct {
         self.spec.reset();
         self.slot_pos[0] = 0;
         self.pos = 0;
-        self.slot_tokens[0].clearRetainingCapacity();
-        self.slot_last_saved_len[0] = 0;
-        self.last_cached_tokens[0] = 0;
-        self.slot_prefill_done[0] = false;
+        self.slots.clearSlot(0);
     }
 
     pub fn releaseSlot(self: *Dsv4NativeRunner, slot: usize) void {
@@ -1012,10 +993,7 @@ pub const Dsv4NativeRunner = struct {
         if (self.paged_kv) |pkv| pkv.resetSession(slot);
         if (self.extra_specs[slot - 1]) |*sp| sp.reset();
         self.slot_pos[slot] = 0;
-        self.slot_tokens[slot].clearRetainingCapacity();
-        self.slot_last_saved_len[slot] = 0;
-        self.last_cached_tokens[slot] = 0;
-        self.slot_prefill_done[slot] = false;
+        self.slots.clearSlot(slot);
     }
 
     pub fn disableSpeculative(self: *Dsv4NativeRunner) void {
@@ -1058,13 +1036,10 @@ pub const Dsv4NativeRunner = struct {
         if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
         if (slot > 0 and !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
 
-        const is_new_prompt = (slot == 0 and self.pending_reset) or (self.slot_pos[slot] == 0);
-        if (slot == 0 and self.pending_reset) self.pending_reset = false;
+        const is_new_prompt = (slot == 0 and self.slots.consumePendingReset()) or (self.slot_pos[slot] == 0);
         var matched: usize = 0;
         if (is_new_prompt) {
-            self.last_cached_tokens[slot] = 0;
-            self.slot_tokens[slot].clearRetainingCapacity();
-            self.slot_last_saved_len[slot] = 0;
+            self.slots.clearSlot(slot);
             var exact_tok: ?u32 = null;
             matched = if (self.useMultiSlotPaged())
                 try self.restoreMultiSlotPrefix(slot, tokens, out_logits_f32, &exact_tok)
@@ -1093,7 +1068,7 @@ pub const Dsv4NativeRunner = struct {
             if (slot == 0) self.pos = self.slot_pos[0];
             offset += chunk;
         }
-        try self.slot_tokens[slot].appendSlice(self.allocator, run_tokens);
+        try self.slots.appendSlice(self.allocator, slot, run_tokens);
 
         if (is_prefill) {
             _ = self.moe.onPrefillToDecode();
@@ -1105,7 +1080,7 @@ pub const Dsv4NativeRunner = struct {
         const next_tok = argmaxF32(self.logits_buf);
         const sp = self.ensureSlotSpec(slot);
         if (is_new_prompt) {
-            self.slot_prefill_done[slot] = true;
+            self.slots.prefill_done[slot] = true;
             if (!self.ms_prefix.isDisabled() and tokens.len >= DSV4_PREFIX_MIN_TOKENS) {
                 const persist_l2 = (tokens.len >= 128) or (self.ms_prefix.l2_dir_override != null);
                 if (self.useMultiSlotPaged()) {
@@ -1155,7 +1130,7 @@ pub const Dsv4NativeRunner = struct {
         if (offset == 0) {
             if (slot == 0) {
                 try self.reset();
-                self.pending_reset = false;
+                self.slots.pending_reset = false;
             } else {
                 self.releaseSlot(slot);
             }
@@ -1189,13 +1164,13 @@ pub const Dsv4NativeRunner = struct {
             if (slot == 0) self.pos = self.slot_pos[0];
             cur += chunk;
         }
-        try self.slot_tokens[slot].appendSlice(self.allocator, full_prompt[off..target_end]);
+        try self.slots.appendSlice(self.allocator, slot, full_prompt[off..target_end]);
         out_consumed.* = target_end;
         if (!is_last) return false;
 
         _ = self.moe.onPrefillToDecode();
         const next_tok = argmaxF32(self.logits_buf);
-        self.slot_prefill_done[slot] = true;
+        self.slots.prefill_done[slot] = true;
         if (!self.ms_prefix.isDisabled() and full_prompt.len >= DSV4_PREFIX_MIN_TOKENS) {
             const persist_l2 = (full_prompt.len >= 128) or (self.ms_prefix.l2_dir_override != null);
             if (self.useMultiSlotPaged()) {
@@ -1262,16 +1237,12 @@ pub const Dsv4NativeRunner = struct {
         if (out_tokens.len == 0) return 0;
         if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
         if (slot > 0 and !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
-        if (slot == 0 and self.pending_reset) {
-            self.pending_reset = false;
+        if (slot == 0 and self.slots.consumePendingReset()) {
             if (self.paged_kv) |pkv| pkv.resetSession(0);
             if (self.dspark) |*ds| ds.reset();
             self.slot_pos[0] = 0;
             self.pos = 0;
-            self.slot_tokens[0].clearRetainingCapacity();
-            self.slot_last_saved_len[0] = 0;
-            self.last_cached_tokens[0] = 0;
-            self.slot_prefill_done[0] = false;
+            self.slots.clearSlot(0);
         }
 
         const sp = self.ensureSlotSpec(slot);
@@ -1281,7 +1252,7 @@ pub const Dsv4NativeRunner = struct {
                 try self.forwardChunkCommittedSlot(slot, &.{anchor_tok}, start_p, true, false);
                 self.slot_pos[slot] += 1;
                 if (slot == 0) self.pos = self.slot_pos[0];
-                try self.slot_tokens[slot].append(self.allocator, anchor_tok);
+                try self.slots.appendToken(self.allocator, slot, anchor_tok);
                 const tok = sampling.sampleFastF32(self.logits_buf, p.temperature, p.top_k, p.top_p, p.rand);
                 out_tokens[0] = tok;
                 sp.recordTokens(&.{tok});
@@ -1389,7 +1360,7 @@ pub const Dsv4NativeRunner = struct {
         }
         self.slot_pos[slot] += accepted + 1;
         if (slot == 0) self.pos = self.slot_pos[0];
-        try self.slot_tokens[slot].appendSlice(self.allocator, verify_toks[0 .. accepted + 1]);
+        try self.slots.appendSlice(self.allocator, slot, verify_toks[0 .. accepted + 1]);
 
         var t1: std.c.timespec = undefined;
         _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);

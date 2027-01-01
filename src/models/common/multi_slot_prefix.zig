@@ -67,6 +67,78 @@ pub const DecodeEndPolicy = enum {
     ram_and_l2,
 };
 
+/// Pure-data per-slot prefix and lifecycle bookkeeping table shared across multi-slot
+/// runners so clearing, restoring, and resetting a slot cannot drift across parallel arrays.
+pub fn SlotBookkeeping(comptime max_slots: usize) type {
+    return struct {
+        const Self = @This();
+
+        tokens: [max_slots]std.ArrayListUnmanaged(u32) = @splat(.empty),
+        last_saved_len: [max_slots]usize = @splat(0),
+        last_cached_tokens: [max_slots]usize = @splat(0),
+        prefill_done: [max_slots]bool = @splat(false),
+        sys_checkpoint: [max_slots]usize = @splat(0),
+        pending_reset: bool = false,
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            for (&self.tokens) |*st| st.deinit(allocator);
+        }
+
+        pub fn clearSlot(self: *Self, slot: usize) void {
+            if (slot >= max_slots) return;
+            self.tokens[slot].clearRetainingCapacity();
+            self.last_saved_len[slot] = 0;
+            self.last_cached_tokens[slot] = 0;
+            self.prefill_done[slot] = false;
+            self.sys_checkpoint[slot] = 0;
+        }
+
+        pub fn clearAll(self: *Self) void {
+            for (0..max_slots) |s| self.clearSlot(s);
+            self.pending_reset = false;
+        }
+
+        pub fn consumePendingReset(self: *Self) bool {
+            if (!self.pending_reset) return false;
+            self.pending_reset = false;
+            return true;
+        }
+
+        pub fn lastCached(self: *const Self, slot: usize) usize {
+            return if (slot < max_slots) self.last_cached_tokens[slot] else 0;
+        }
+
+        pub fn appendToken(self: *Self, allocator: std.mem.Allocator, slot: usize, tok: u32) !void {
+            if (slot >= max_slots) return;
+            try self.tokens[slot].append(allocator, tok);
+        }
+
+        pub fn appendSlice(self: *Self, allocator: std.mem.Allocator, slot: usize, toks: []const u32) !void {
+            if (slot >= max_slots) return;
+            try self.tokens[slot].appendSlice(allocator, toks);
+        }
+
+        pub fn tokensOf(self: *const Self, slot: usize) []const u32 {
+            return if (slot < max_slots) self.tokens[slot].items else &.{};
+        }
+
+        pub fn pendingDecodeDelta(self: *const Self, slot: usize, min_tokens: usize) usize {
+            if (slot >= max_slots or !self.prefill_done[slot]) return 0;
+            const n = self.tokens[slot].items.len;
+            if (n < min_tokens or n <= self.last_saved_len[slot]) return 0;
+            return n - self.last_saved_len[slot];
+        }
+
+        pub fn recordRestored(self: *Self, allocator: std.mem.Allocator, slot: usize, matched_prefix: []const u32) !void {
+            if (slot >= max_slots) return;
+            self.tokens[slot].clearRetainingCapacity();
+            try self.tokens[slot].appendSlice(allocator, matched_prefix);
+            self.last_saved_len[slot] = matched_prefix.len;
+            self.last_cached_tokens[slot] = matched_prefix.len;
+        }
+    };
+}
+
 pub const MultiSlotPrefixManager = struct {
     allocator: std.mem.Allocator,
     model_hash: u64,
@@ -579,4 +651,30 @@ test "MultiSlotPrefixManager.decodeEndSavePolicy skips oversized short replies a
     // >=16 new tokens (at least 1 newly sealed KV block): always persist RAM + L2.
     try std.testing.expectEqual(DecodeEndPolicy.ram_and_l2, mgr.decodeEndSavePolicy(16, 330 * 1024 * 1024));
     try std.testing.expectEqual(DecodeEndPolicy.ram_and_l2, mgr.decodeEndSavePolicy(64, 60 * 1024 * 1024));
+}
+
+test "SlotBookkeeping keeps slot tokens, saved offsets, checkpoints, and pending_reset synchronized" {
+    const alloc = std.testing.allocator;
+    var sb: SlotBookkeeping(4) = .{};
+    defer sb.deinit(alloc);
+
+    const pfx = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try sb.recordRestored(alloc, 1, &pfx);
+    try std.testing.expectEqual(@as(usize, 16), sb.lastCached(1));
+    try std.testing.expectEqual(@as(usize, 0), sb.pendingDecodeDelta(1, 16));
+
+    sb.prefill_done[1] = true;
+    try sb.appendToken(alloc, 1, 99);
+    try std.testing.expectEqual(@as(usize, 1), sb.pendingDecodeDelta(1, 16));
+
+    sb.pending_reset = true;
+    try std.testing.expect(sb.consumePendingReset());
+    try std.testing.expect(!sb.consumePendingReset());
+
+    sb.sys_checkpoint[1] = 16;
+    sb.clearSlot(1);
+    try std.testing.expectEqual(@as(usize, 0), sb.tokensOf(1).len);
+    try std.testing.expectEqual(@as(usize, 0), sb.lastCached(1));
+    try std.testing.expectEqual(@as(usize, 0), sb.sys_checkpoint[1]);
+    try std.testing.expect(!sb.prefill_done[1]);
 }

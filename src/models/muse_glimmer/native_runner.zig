@@ -1168,22 +1168,22 @@ test "MuseGlimmer slot 1 saves and restores Q8 L1 prefix snapshots without colli
 
     // 1. Cold slot 1 prefill (96 tokens) populates slot-1 Q8 L1 cache.
     _ = try r.prefillSlot(1, p_full[0..96]);
-    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[1]);
+    try std.testing.expectEqual(@as(usize, 0), r.lastCachedPromptTokens(1));
 
     // 2. Follow-up slot 1 prefill (128 tokens) reuses all 96 cached Q8 tokens and matches cold ref.
     const tok_cached = try r.prefillSlot(1, &p_full);
-    try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[1]);
+    try std.testing.expectEqual(@as(usize, 96), r.lastCachedPromptTokens(1));
     const tok_ref = try r_ref.prefillSlot(1, &p_full);
     try std.testing.expectEqual(tok_ref, tok_cached);
 
     // 3. Slot 0 (BF16 global KV) transparently reuses slot 1's Q8 L1 snapshot via
     // cross-format restore (both exact hit and delta continuation match cold slot 0).
     _ = try r.prefillSlot(0, p_full[0..96]);
-    try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[0]);
+    try std.testing.expectEqual(@as(usize, 96), r.lastCachedPromptTokens(0));
     var p_ext = p_full;
     p_ext[100] = @intCast((p_ext[100] + 1) % V);
     const tok_s0_cross = try r.prefillSlot(0, &p_ext);
-    try std.testing.expectEqual(@as(usize, 96), r.last_cached_tokens[0]);
+    try std.testing.expectEqual(@as(usize, 96), r.lastCachedPromptTokens(0));
     const tok_s0_ref = try r_ref.prefillSlot(0, &p_ext);
     try std.testing.expectEqual(tok_s0_ref, tok_s0_cross);
 
@@ -1312,12 +1312,12 @@ test "MuseGlimmer multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and
     // 1. Cold slot 0 prefill populates PrefixBlockTree + incremental BlockL2Store + StateCache.
     const t0_base = try r.prefillSlot(0, &p_base);
     try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_slot_active(r.eng, 0));
-    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[0]);
+    try std.testing.expectEqual(@as(usize, 0), r.lastCachedPromptTokens(0));
 
     // 2. Concurrent slot 1 shares the 272-token prefix zero-copy from slot 0 via PrefixBlockTree.
     const t0_s1 = try r.prefillSlot(1, &p_s1);
     try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_slot_active(r.eng, 1));
-    try std.testing.expectEqual(@as(usize, 272), r.last_cached_tokens[1]);
+    try std.testing.expectEqual(@as(usize, 272), r.lastCachedPromptTokens(1));
     const ref_s1_t0 = try r_ref.prefillSlot(1, &p_s1);
     try std.testing.expectEqual(ref_s1_t0, t0_s1);
 
@@ -1329,7 +1329,7 @@ test "MuseGlimmer multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and
     // 3. Re-prefill slot 0 with a divergent continuation (still hits 272 tokens) and run B=2
     // concurrent batch decode across a 16-token block seal boundary on both paged slots.
     const t0_s0 = try r.prefillSlot(0, &p_s0);
-    try std.testing.expectEqual(@as(usize, 272), r.last_cached_tokens[0]);
+    try std.testing.expectEqual(@as(usize, 272), r.lastCachedPromptTokens(0));
     const ref_s0_t0 = try r_ref.prefillSlot(0, &p_s0);
     try std.testing.expectEqual(ref_s0_t0, t0_s0);
 
@@ -1374,7 +1374,7 @@ test "MuseGlimmer multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and
     try p_s2.appendSlice(alloc, s1_trace.items);
     try p_s2.appendSlice(alloc, &.{ anc1, 1, 2, 3 });
     _ = try r.prefillSlot(2, p_s2.items);
-    try std.testing.expectEqual(expected_s1_len, r.last_cached_tokens[2]);
+    try std.testing.expectEqual(expected_s1_len, r.lastCachedPromptTokens(2));
 
     // 5. Cold restart restores directly from incremental BlockL2Store + StateCache on slot 1.
     const r_restart = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_m);
@@ -1385,7 +1385,7 @@ test "MuseGlimmer multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and
     r_restart.ms_prefix.l2_dir_override = dir_l2;
 
     const t_restart = try r_restart.prefillSlot(1, &p_s1);
-    try std.testing.expectEqual(@as(usize, p_s1.len), r_restart.last_cached_tokens[1]);
+    try std.testing.expectEqual(@as(usize, p_s1.len), r_restart.lastCachedPromptTokens(1));
     try std.testing.expectEqual(ref_s1_t0, t_restart);
     _ = t0_base;
 }

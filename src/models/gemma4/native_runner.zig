@@ -598,18 +598,18 @@ test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incr
     // 1. Cold slot 0 prefill populates PrefixBlockTree + incremental BlockL2Store + StateCache.
     _ = try r.prefillSlot(0, &p_base);
     try std.testing.expect(g4_nv.gemma4_native_paged_kv_slot_active(r.eng, 0));
-    try std.testing.expectEqual(@as(usize, 0), r.last_cached_tokens[0]);
+    try std.testing.expectEqual(@as(usize, 0), r.lastCachedPromptTokens(0));
 
     // 2. Concurrent slot 1 shares the 261-token (non-16-aligned) prefix zero-copy from slot 0.
     const t0_s1 = try r.prefillSlot(1, &p_s1);
     try std.testing.expect(g4_nv.gemma4_native_paged_kv_slot_active(r.eng, 1));
-    try std.testing.expectEqual(@as(usize, 261), r.last_cached_tokens[1]);
+    try std.testing.expectEqual(@as(usize, 261), r.lastCachedPromptTokens(1));
     const ref_s1_t0 = try r_ref.prefillSlot(1, &p_s1);
     try std.testing.expectEqual(ref_s1_t0, t0_s1);
 
     // 3. Re-prefill slot 0 and run B=2 concurrent decode across a 16-token seal boundary.
     const t0_s0 = try r.prefillSlot(0, &p_s0);
-    try std.testing.expectEqual(@as(usize, 261), r.last_cached_tokens[0]);
+    try std.testing.expectEqual(@as(usize, 261), r.lastCachedPromptTokens(0));
     const ref_s0_t0 = try r_ref.prefillSlot(0, &p_s0);
     try std.testing.expectEqual(ref_s0_t0, t0_s0);
 
@@ -657,7 +657,7 @@ test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incr
     try p_s2.appendSlice(alloc, s1_trace.items);
     try p_s2.appendSlice(alloc, &.{ anc1, 1, 2, 3 });
     _ = try r.prefillSlot(2, p_s2.items);
-    try std.testing.expectEqual(expected_s1_len, r.last_cached_tokens[2]);
+    try std.testing.expectEqual(expected_s1_len, r.lastCachedPromptTokens(2));
 
     // 5. Cold restart restores directly from incremental BlockL2Store + StateCache on slot 1.
     const r_restart = try Gemma4NativeRunner.init(alloc, cfg_json, dir_m);
@@ -668,6 +668,6 @@ test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incr
     r_restart.ms_prefix.l2_dir_override = dir_l2;
 
     const t_restart = try r_restart.prefillSlot(1, &p_s1);
-    try std.testing.expectEqual(@as(usize, p_s1.len), r_restart.last_cached_tokens[1]);
+    try std.testing.expectEqual(@as(usize, p_s1.len), r_restart.lastCachedPromptTokens(1));
     try std.testing.expectEqual(ref_s1_t0, t_restart);
 }

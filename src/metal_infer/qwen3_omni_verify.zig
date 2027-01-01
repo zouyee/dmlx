@@ -673,9 +673,9 @@ pub fn qwen3_omni_native_paged_kv_commit_chain_slot(
         return 0;
     }
     const old_sealed = pkv.sessionSealedBlocks(slot);
-    pkv.prepareSessionBlocksForSeal(slot, old_sealed, n_seal) catch return -4;
-    var blocks_prepared = true;
-    defer if (blocks_prepared) pkv.releaseUnsealedSessionBlocks(slot, old_sealed, n_seal);
+    var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer seal_guard.rollback();
+    seal_guard.prepare(pkv, slot, old_sealed, n_seal) catch return -4;
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -2;
     defer mtl.dmlx_mtl_release(cb);
@@ -694,8 +694,7 @@ pub fn qwen3_omni_native_paged_kv_commit_chain_slot(
     enc_ended = true;
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "omni_paged_commit_chain");
     if (rc != 0) return rc;
-    pkv.notifySessionBlocksSealed(slot, old_sealed, n_seal) catch return -4;
-    blocks_prepared = false;
+    seal_guard.commitAll() catch return -4;
     pkv.setSessionCommittedTokens(slot, old_committed + acc_len);
     return 0;
 }
@@ -751,10 +750,8 @@ fn omniDecodeStepImpl(
     var pkv_tail_len: u32 = 0;
     var pkv_old_sealed: u32 = 0;
     var pkv_will_seal = false;
-    var pkv_blocks_prepared = false;
-    defer if (pkv_blocks_prepared) {
-        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(pslot, pkv_old_sealed, 1);
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer seal_guard.rollback();
     if (use_paged_kv) {
         if (eng.p_qk_norm_rope_tail_hq8 == null) return -2;
         const pkv = eng.paged_kv.?;
@@ -765,8 +762,7 @@ fn omniDecodeStepImpl(
         pkv_old_sealed = pkv.sessionSealedBlocks(pslot);
         pkv_will_seal = (pkv_tail_len + 1 == 16);
         if (pkv_will_seal) {
-            pkv.prepareSessionBlocksForSeal(pslot, pkv_old_sealed, 1) catch return -4;
-            pkv_blocks_prepared = true;
+            seal_guard.prepare(pkv, pslot, pkv_old_sealed, 1) catch return -4;
         }
     }
 
@@ -894,10 +890,7 @@ fn omniDecodeStepImpl(
 
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
-        if (pkv_will_seal) {
-            pkv.notifySessionBlocksSealed(pslot, pkv_old_sealed, 1) catch return -4;
-            pkv_blocks_prepared = false;
-        }
+        seal_guard.commitAll() catch return -4;
         pkv.setSessionCommittedTokens(pslot, @as(u32, @intCast(pos)) + 1);
     }
 
@@ -1078,13 +1071,8 @@ pub fn qwen3_omni_native_decode_batch_paged(
     var tail_lens: [OMNI_MAX_BATCH]u32 = @splat(0);
     var old_sealed: [OMNI_MAX_BATCH]u32 = @splat(0);
     var will_seal: [OMNI_MAX_BATCH]bool = @splat(false);
-    const PrepSlot = struct { pslot: usize, old_sealed: u32 };
-    var prep_slots: [OMNI_MAX_BATCH]PrepSlot = undefined;
-    var n_prep: usize = 0;
-    var sealed_committed = false;
-    defer if (!sealed_committed and n_prep > 0) {
-        for (prep_slots[0..n_prep]) |p| pkv.releaseUnsealedSessionBlocks(p.pslot, p.old_sealed, 1);
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(OMNI_MAX_BATCH) = .{};
+    defer seal_guard.rollback();
 
     if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, 80)) return -4;
     for (0..bu) |bi| {
@@ -1096,9 +1084,7 @@ pub fn qwen3_omni_native_decode_batch_paged(
         old_sealed[bi] = pkv.sessionSealedBlocks(pslot);
         will_seal[bi] = (tail_lens[bi] + 1 == 16);
         if (will_seal[bi]) {
-            pkv.prepareSessionBlocksForSeal(pslot, old_sealed[bi], 1) catch return -4;
-            prep_slots[n_prep] = .{ .pslot = pslot, .old_sealed = old_sealed[bi] };
-            n_prep += 1;
+            seal_guard.prepare(pkv, pslot, old_sealed[bi], 1) catch return -4;
         }
     }
 
@@ -1204,12 +1190,11 @@ pub fn qwen3_omni_native_decode_batch_paged(
     const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_decode_batch_paged");
     if (rc != 0) return rc;
 
+    seal_guard.commitAll() catch return -4;
     for (0..bu) |bi| {
         const pslot: usize = slot_ids[bi];
-        if (will_seal[bi]) pkv.notifySessionBlocksSealed(pslot, old_sealed[bi], 1) catch return -4;
         pkv.setSessionCommittedTokens(pslot, @as(u32, @intCast(write_positions[bi])) + 1);
     }
-    sealed_committed = true;
 
     if (out_logits_bf16) |dst| {
         const total_bytes: usize = bu * @as(usize, @intCast(eng.vocab_size)) * 2;
@@ -1332,10 +1317,8 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     var pkv_n_seal: u32 = 0;
     var pkv_rem: u32 = 0;
     var pkv_old_sealed: u32 = 0;
-    var pkv_blocks_prepared = false;
-    defer if (pkv_blocks_prepared) {
-        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(pslot, pkv_old_sealed, pkv_n_seal);
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer seal_guard.rollback();
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
         const committed = pkv.sessionCommittedTokens(pslot);
@@ -1349,10 +1332,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
             pkv_n_seal = pkv_total_rows >> 4;
             pkv_rem = pkv_total_rows & 15;
             if (!eng.paged_scratch.ensureReady(eng.dev.?, 32, 4, 128, pkv_total_rows)) return -4;
-            if (pkv_n_seal > 0) {
-                pkv.prepareSessionBlocksForSeal(pslot, pkv_old_sealed, pkv_n_seal) catch return -4;
-                pkv_blocks_prepared = true;
-            }
+            seal_guard.prepare(pkv, pslot, pkv_old_sealed, pkv_n_seal) catch return -4;
         }
     }
 
@@ -1650,10 +1630,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
 
     if (use_paged_kv and !is_verify_chain) {
         const pkv = eng.paged_kv.?;
-        if (pkv_n_seal > 0) {
-            pkv.notifySessionBlocksSealed(pslot, pkv_old_sealed, pkv_n_seal) catch return -4;
-            pkv_blocks_prepared = false;
-        }
+        seal_guard.commitAll() catch return -4;
         pkv.setSessionCommittedTokens(pslot, @as(u32, @intCast(opts.start_pos)) + B);
     }
 

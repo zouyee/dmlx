@@ -1407,24 +1407,13 @@ fn commitGemma4PagedTreeItems(e: *Gemma4EngineImpl, items: []const G4PagedCommit
 
     waitPendingCommit(e);
     const queue = e.queue orelse return -1;
-    const PrepItem = struct { slot: usize, old_sealed: u32, n_new_blks: u32 };
-    var prep_items: [G4_MAX_SLOTS]PrepItem = undefined;
-    var n_prep: usize = 0;
-    var sealed_committed = false;
-    defer if (!sealed_committed and n_prep > 0) {
-        for (prep_items[0..n_prep]) |pi| {
-            pkv.releaseUnsealedSessionBlocks(pi.slot, pi.old_sealed, pi.n_new_blks);
-        }
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(G4_MAX_SLOTS) = .{};
+    defer seal_guard.rollback();
     for (items) |it| {
         const kv_len: u32 = @intCast(it.start_pos);
         const old_sealed: u32 = kv_len >> 4;
         const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
-        if (n_new_blks > 0) {
-            pkv.prepareSessionBlocksForSeal(it.slot, old_sealed, n_new_blks) catch return -1;
-            prep_items[n_prep] = .{ .slot = it.slot, .old_sealed = old_sealed, .n_new_blks = n_new_blks };
-            n_prep += 1;
-        }
+        seal_guard.prepare(pkv, it.slot, old_sealed, n_new_blks) catch return -1;
     }
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse {
@@ -1449,15 +1438,7 @@ fn commitGemma4PagedTreeItems(e: *Gemma4EngineImpl, items: []const G4PagedCommit
         const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "gemma4_paged_commit");
         mtl.dmlx_mtl_release(cb);
         if (rc != 0) return -1;
-        for (items) |it| {
-            const kv_len: u32 = @intCast(it.start_pos);
-            const old_sealed: u32 = kv_len >> 4;
-            const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
-            if (n_new_blks > 0) {
-                pkv.notifySessionBlocksSealed(it.slot, old_sealed, n_new_blks) catch return -1;
-            }
-        }
-        sealed_committed = true;
+        seal_guard.commitAll() catch return -1;
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         e.pending_commit_cb = cb;
@@ -1800,10 +1781,8 @@ fn forwardCore(
     const use_paged_kv = maybeEngageGemma4PagedKv(e, slot, start_pos, n_tokens);
     var paged_seal_start: u32 = 0;
     var paged_seal_count: u32 = 0;
-    var paged_blocks_prepared = false;
-    defer if (paged_blocks_prepared) {
-        if (e.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(slot, paged_seal_start, paged_seal_count);
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer seal_guard.rollback();
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
         const dev = e.dev orelse return -1;
@@ -1813,10 +1792,7 @@ fn forwardCore(
             const kv_u: u32 = @intCast(start_pos);
             paged_seal_start = kv_u >> 4;
             paged_seal_count = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_seal_start;
-            if (paged_seal_count > 0) {
-                pkv.prepareSessionBlocksForSeal(slot, paged_seal_start, paged_seal_count) catch return -2;
-                paged_blocks_prepared = true;
-            }
+            seal_guard.prepare(pkv, slot, paged_seal_start, paged_seal_count) catch return -2;
         }
     }
     if (!ensureKvSlotCap(e, e.active_slot, start_pos + n_tokens)) return -2;
@@ -1980,10 +1956,7 @@ fn forwardCore(
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_opt.?, "gemma4_forward") != 0) return -3;
     if (use_paged_kv and !is_spec) {
         const pkv = e.paged_kv.?;
-        if (paged_seal_count > 0) {
-            pkv.notifySessionBlocksSealed(slot, paged_seal_start, paged_seal_count) catch return -1;
-            paged_blocks_prepared = false;
-        }
+        seal_guard.commitAll() catch return -1;
         pkv.setSessionCommittedTokens(slot, @intCast(start_pos + n_tokens));
     }
     prof.finishAndPrint("single", n_tokens);
@@ -2295,17 +2268,7 @@ pub export fn gemma4_native_set_max_kv_capacity(e_opt: ?*Gemma4NativeEngine, max
     const e = asEngine(e_opt) orelse return;
     if (max_cap <= 0) return;
     e.max_kv_cap = @max(max_cap, e.kv_cap);
-    if (e.paged_kv) |pkv| {
-        const mc_u: u32 = @intCast(e.max_kv_cap);
-        if (pkv.geom.max_seq != mc_u) {
-            waitPendingCommit(e);
-            vc.drainQueue(e.queue);
-            pkv.deinit();
-            e.paged_kv = null;
-            e.paged_kv_engaged_mask = 0;
-            e.paged_kv_engaged = false;
-        }
-    }
+    paged_kv_mod.reconfigureMaxSeq(&e.paged_kv, &e.paged_kv_engaged_mask, &e.paged_kv_engaged, @intCast(e.max_kv_cap), e.queue, &e.pending_commit_cb);
 }
 
 pub export fn gemma4_native_select_slot(e_opt: ?*Gemma4NativeEngine, slot: i32) callconv(.c) c_int {
@@ -2938,10 +2901,8 @@ pub export fn gemma4_native_prefill_ane(
         .{ .na = n_tokens, .nb = 0 }
     else
         ane_split_mod.splitTwoHalves(n_tokens, ane_split_mod.max_rows) orelse return -1;
-    var paged_blocks_prepared = false;
-    defer if (paged_blocks_prepared) {
-        if (e.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(slot, paged_old_sealed, paged_new_blks);
-    };
+    var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+    defer seal_guard.rollback();
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
         const dev = e.dev orelse return -1;
@@ -2951,10 +2912,7 @@ pub export fn gemma4_native_prefill_ane(
         const kv_u: u32 = @intCast(start_pos);
         paged_old_sealed = kv_u >> 4;
         paged_new_blks = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_old_sealed;
-        if (paged_new_blks > 0) {
-            pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks) catch return -2;
-            paged_blocks_prepared = true;
-        }
+        seal_guard.prepare(pkv, slot, paged_old_sealed, paged_new_blks) catch return -2;
     }
     defer if (use_paged_kv) {
         if (e.paged_kv) |pkv| {
@@ -3061,10 +3019,7 @@ pub export fn gemma4_native_prefill_ane(
     }
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
-        if (paged_new_blks > 0) {
-            pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks) catch return -1;
-            paged_blocks_prepared = false;
-        }
+        seal_guard.commitAll() catch return -1;
         pkv.setSessionCommittedTokens(slot, @intCast(start_pos + n_tokens));
     }
     if (start_pos + n_tokens > e.slot_valid_len[slot]) e.slot_valid_len[slot] = start_pos + n_tokens;

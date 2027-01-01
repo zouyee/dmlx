@@ -1352,9 +1352,9 @@ pub const DmlxGraphEngine = struct {
             const n_new_blks: u32 = total_tail >> 4;
             const new_tail: u32 = total_tail & 15;
             if (n_new_blks > 0) {
-                try pkv.prepareSessionBlocksForSeal(slot, old_sealed, n_new_blks);
-                var blocks_prepared = true;
-                defer if (blocks_prepared) pkv.releaseUnsealedSessionBlocks(slot, old_sealed, n_new_blks);
+                var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+                defer seal_guard.rollback();
+                try seal_guard.prepare(pkv, slot, old_sealed, n_new_blks);
 
                 const cb = shim.c_api.dmlx_mtl_cmdbuf_create(self.rt.queue(), 0) orelse return error.CmdBufCreateFailed;
                 defer shim.c_api.dmlx_mtl_release(cb);
@@ -1368,8 +1368,7 @@ pub const DmlxGraphEngine = struct {
                 if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "graph_engine_verify_commit") != 0) {
                     return error.MetalCommandFailed;
                 }
-                try pkv.notifySessionBlocksSealed(slot, old_sealed, n_new_blks);
-                blocks_prepared = false;
+                try seal_guard.commitAll();
             }
             pkv.setSessionCommittedTokens(slot, @intCast(cur_kv_len + accepted_count));
         }
@@ -1392,10 +1391,8 @@ pub const DmlxGraphEngine = struct {
         const use_paged_kv = try self.maybeEngagePagedKvSlot(slot, S);
         var paged_old_sealed: u32 = 0;
         var paged_new_blks: u32 = 0;
-        var paged_blocks_prepared = false;
-        defer if (paged_blocks_prepared) {
-            if (self.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(slot, paged_old_sealed, paged_new_blks);
-        };
+        var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+        defer seal_guard.rollback();
         if (use_paged_kv) {
             const pkv = self.paged_kv.?;
             const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
@@ -1411,10 +1408,7 @@ pub const DmlxGraphEngine = struct {
                 const kv_u: u32 = @intCast(cur_kv_len);
                 paged_old_sealed = kv_u >> 4;
                 paged_new_blks = ((kv_u + @as(u32, @intCast(S))) >> 4) - paged_old_sealed;
-                if (paged_new_blks > 0) {
-                    try pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks);
-                    paged_blocks_prepared = true;
-                }
+                try seal_guard.prepare(pkv, slot, paged_old_sealed, paged_new_blks);
             }
             if (slot > 0 and self.num_sliding > 0) try self.ensureSlidingSlotAllocated(slot);
         } else {
@@ -1744,10 +1738,7 @@ pub const DmlxGraphEngine = struct {
         if (!defer_paged_commit) {
             if (use_paged_kv) {
                 const pkv = self.paged_kv.?;
-                if (paged_new_blks > 0) {
-                    try pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks);
-                    paged_blocks_prepared = false;
-                }
+                try seal_guard.commitAll();
                 pkv.setSessionCommittedTokens(slot, @intCast(cur_kv_len + S));
             }
             self.slot_kv_lens[slot] = cur_kv_len + S;

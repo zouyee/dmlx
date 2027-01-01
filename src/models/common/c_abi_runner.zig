@@ -260,16 +260,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         max_seq_len: usize,
         pos: i32,
         extra_pos: [MAX_BATCH_SLOTS - 1]i32 = @splat(0),
-        last_cached_tokens: [MAX_BATCH_SLOTS]usize = @splat(0),
-        slot_sys_checkpoint: [MAX_BATCH_SLOTS]usize = @splat(0),
         spec: native_spec.NativeSpecPlanner,
         extra_specs: [MAX_BATCH_SLOTS - 1]?native_spec.NativeSpecPlanner = @splat(null),
         prefix_slots: prefix_table.PrefixCache(PrefixSlot, MAX_PREFIX_SLOTS),
         model_tag: ?[]u8 = null,
         ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
-        slot_tokens: [MAX_BATCH_SLOTS]std.ArrayListUnmanaged(u32) = @splat(.empty),
-        slot_last_saved_len: [MAX_BATCH_SLOTS]usize = @splat(0),
-        slot_prefill_done: [MAX_BATCH_SLOTS]bool = @splat(false),
+        slots: multi_slot_prefix.SlotBookkeeping(MAX_BATCH_SLOTS) = .{},
         flags: RuntimeFlags,
         pending_prefix: prefix_table.DeferredPrefixSave = .{},
         prefill_cancel: generation.CancelProbe = .{},
@@ -412,7 +408,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             Ops.syncEngine(self.eng);
             if (self.df2) |df2| df2.sync();
             self.ms_prefix.deinit(Ops.pagedKvPtr(self.eng));
-            for (&self.slot_tokens) |*st| st.deinit(self.allocator);
+            self.slots.deinit(self.allocator);
             self.prefix_slots.deinit(self.allocator);
             if (self.model_tag) |t| self.allocator.free(t);
             self.spec.deinit();
@@ -495,9 +491,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     self.max_seq_len = eff_max;
                     self.pos = 0;
                     self.extra_pos = @splat(0);
-                    for (&self.slot_tokens) |*st| st.clearRetainingCapacity();
-                    self.slot_last_saved_len = @splat(0);
-                    self.slot_prefill_done = @splat(false);
+                    self.slots.clearAll();
                 }
                 return;
             }
@@ -544,9 +538,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.ms_prefix.prefix_kv_max_bytes = prev_ms_kv_ram;
             self.pos = 0;
             self.extra_pos = @splat(0);
-            for (&self.slot_tokens) |*st| st.clearRetainingCapacity();
-            self.slot_last_saved_len = @splat(0);
-            self.slot_prefill_done = @splat(false);
+            self.slots.clearAll();
         }
 
         pub fn configurePrefixCache(self: *Self, max_mb: ?usize, max_entries: ?usize) void {
@@ -569,15 +561,13 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 freed_paged += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
             }
             for (1..MAX_BATCH_SLOTS) |s| {
-                self.slot_tokens[s].clearRetainingCapacity();
-                self.slot_last_saved_len[s] = 0;
-                self.slot_prefill_done[s] = false;
+                self.slots.clearSlot(s);
             }
             return freed_l1 + freed_ms + freed_paged;
         }
 
         pub fn lastCachedPromptTokens(self: *const Self, slot: usize) usize {
-            return if (slot < self.last_cached_tokens.len) self.last_cached_tokens[slot] else 0;
+            return self.slots.lastCached(slot);
         }
 
         pub fn disableSpeculative(self: *Self) void {
@@ -630,11 +620,10 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
         fn saveDecodeEndIfNeeded(self: *Self, slot: usize) void {
             if (!self.useMultiSlotPaged() or self.ms_prefix.isDisabled()) return;
-            if (slot >= MAX_BATCH_SLOTS or !self.slot_prefill_done[slot]) return;
-            const toks = self.slot_tokens[slot].items;
-            if (toks.len < 32 or toks.len <= self.slot_last_saved_len[slot]) return;
+            const delta = self.slots.pendingDecodeDelta(slot, 32);
+            if (delta == 0) return;
+            const toks = self.slots.tokensOf(slot);
             if (self.slotPosPtr(slot).* != @as(i32, @intCast(toks.len))) return;
-            const delta = toks.len -| self.slot_last_saved_len[slot];
             const geom = Traits.estimateMultiSlotGeometry(&self.cfg);
             const sw: usize = self.cfg.text.sliding_window;
             const slide_cap: usize = sw + 1280;
@@ -657,9 +646,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             Ops.resetKv(self.eng);
             self.spec.reset();
             self.pos = 0;
-            self.slot_tokens[0].clearRetainingCapacity();
-            self.slot_last_saved_len[0] = 0;
-            self.slot_prefill_done[0] = false;
+            self.slots.clearSlot(0);
         }
 
         fn slotPosPtr(self: *Self, slot: usize) *i32 {
@@ -684,9 +671,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 Ops.resetKv(self.eng);
                 self.spec.reset();
                 self.pos = 0;
-                self.slot_tokens[0].clearRetainingCapacity();
-                self.slot_last_saved_len[0] = 0;
-                self.slot_prefill_done[0] = false;
+                self.slots.clearSlot(0);
             } else if (slot < MAX_BATCH_SLOTS) {
                 self.saveDecodeEndIfNeeded(slot);
                 if (Ops.selectSlot(self.eng, @intCast(slot)) == 0) {
@@ -698,9 +683,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 };
                 if (self.extra_specs[slot - 1]) |*sp| sp.reset();
                 self.extra_pos[slot - 1] = 0;
-                self.slot_tokens[slot].clearRetainingCapacity();
-                self.slot_last_saved_len[slot] = 0;
-                self.slot_prefill_done[slot] = false;
+                self.slots.clearSlot(slot);
             }
         }
 
@@ -900,7 +883,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 std.log.warn("[{s}] slot {d} multi-slot boundary save failed: {}", .{ Traits.log_tag, slot, err });
                 return;
             };
-            self.slot_last_saved_len[slot] = tokens.len;
+            self.slots.last_saved_len[slot] = tokens.len;
             if (stats.blk_new > 0 or stats.stored_l2) {
                 std.log.info("[{s}] slot {d} saved multi-slot prefix ({d} tok, new_l2_blks={d}, reused_l2_blks={d}, state_l2={}, cp={})", .{
                     Traits.log_tag,
@@ -1297,13 +1280,11 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
 
             pos_ptr.* = @intCast(reused);
-            self.slot_tokens[slot].clearRetainingCapacity();
-            self.slot_tokens[slot].appendSlice(self.allocator, tokens[0..reused]) catch {
+            self.slots.recordRestored(self.allocator, slot, tokens[0..reused]) catch {
                 pkv.resetSession(slot);
                 pos_ptr.* = 0;
                 return 0;
             };
-            self.slot_last_saved_len[slot] = reused;
             if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
             std.log.info("[{s}] slot {d} multi-slot prefix hit: reused {d}/{d} tokens (delta={d}, ram_blks={d}, disk_blks={d}, state={s})", .{
                 Traits.log_tag,
@@ -1404,14 +1385,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
             var offset: usize = 0;
             if (is_new_prompt) {
-                self.slot_tokens[0].clearRetainingCapacity();
-                self.slot_last_saved_len[0] = 0;
-                self.slot_prefill_done[0] = false;
+                self.slots.clearSlot(0);
                 var exact_tok: ?u32 = null;
                 offset = self.tryRestorePrefix(0, tokens, out_logits_f32, &self.pos, &exact_tok);
-                self.last_cached_tokens[0] = offset;
+                self.slots.last_cached_tokens[0] = offset;
                 if (exact_tok) |ft| {
-                    self.slot_prefill_done[0] = true;
+                    self.slots.prefill_done[0] = true;
                     self.spec.recordPrompt(tokens, ft);
                     return ft;
                 }
@@ -1432,8 +1411,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
             const next_tok = try self.runPrefillChunks(0, tokens, offset, sys_checkpoint, &self.pos, out_logits_f32);
             if (is_new_prompt) {
-                try self.slot_tokens[0].appendSlice(self.allocator, tokens[offset..]);
-                self.slot_prefill_done[0] = true;
+                try self.slots.appendSlice(self.allocator, 0, tokens[offset..]);
+                self.slots.prefill_done[0] = true;
                 const keep_sys_only = (!ms_active and sys_checkpoint > 0 and
                     tokens.len - sys_checkpoint <= 64 and
                     self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
@@ -1444,7 +1423,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
                 self.spec.recordPrompt(tokens, next_tok);
             } else {
-                try self.slot_tokens[0].appendSlice(self.allocator, tokens);
+                try self.slots.appendSlice(self.allocator, 0, tokens);
                 self.spec.recordTokens(&.{next_tok});
             }
             return next_tok;
@@ -1468,16 +1447,14 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             sp.reset();
             const pos_ptr = self.slotPosPtr(slot);
             pos_ptr.* = 0;
-            self.slot_tokens[slot].clearRetainingCapacity();
-            self.slot_last_saved_len[slot] = 0;
-            self.slot_prefill_done[slot] = false;
+            self.slots.clearSlot(slot);
 
             const ms_active = self.useMultiSlotPaged();
             var exact_tok: ?u32 = null;
             const offset = self.tryRestorePrefix(slot, tokens, null, pos_ptr, &exact_tok);
-            self.last_cached_tokens[slot] = offset;
+            self.slots.last_cached_tokens[slot] = offset;
             if (exact_tok) |ft| {
-                self.slot_prefill_done[slot] = true;
+                self.slots.prefill_done[slot] = true;
                 sp.recordPrompt(tokens, ft);
                 return ft;
             }
@@ -1492,8 +1469,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 0,
             ).sys_checkpoint;
             const next_tok = try self.runPrefillChunks(slot, tokens, offset, sys_checkpoint, pos_ptr, null);
-            try self.slot_tokens[slot].appendSlice(self.allocator, tokens[offset..]);
-            self.slot_prefill_done[slot] = true;
+            try self.slots.appendSlice(self.allocator, slot, tokens[offset..]);
+            self.slots.prefill_done[slot] = true;
             const keep_sys_only = (!ms_active and sys_checkpoint > 0 and
                 tokens.len - sys_checkpoint <= 64 and
                 self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
@@ -1538,21 +1515,19 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 }
                 sp.reset();
                 pos_ptr.* = 0;
-                self.slot_tokens[slot].clearRetainingCapacity();
-                self.slot_last_saved_len[slot] = 0;
-                self.slot_prefill_done[slot] = false;
+                self.slots.clearSlot(slot);
                 var exact_tok: ?u32 = null;
                 cur_off = self.tryRestorePrefix(slot, full_prompt, null, pos_ptr, &exact_tok);
-                self.last_cached_tokens[slot] = cur_off;
+                self.slots.last_cached_tokens[slot] = cur_off;
                 if (exact_tok) |ft| {
-                    self.slot_prefill_done[slot] = true;
+                    self.slots.prefill_done[slot] = true;
                     sp.recordPrompt(full_prompt, ft);
                     out_consumed.* = full_prompt.len;
                     out_first_token.* = ft;
                     return true;
                 }
                 const prefix_enabled = if (ms_active) !self.ms_prefix.isDisabled() else !self.prefix_slots.isDisabled();
-                self.slot_sys_checkpoint[slot] = prefix_table.planSystemCheckpoint(
+                self.slots.sys_checkpoint[slot] = prefix_table.planSystemCheckpoint(
                     full_prompt,
                     cur_off,
                     prefix_enabled,
@@ -1562,7 +1537,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     0,
                 ).sys_checkpoint;
             }
-            const sys_checkpoint = self.slot_sys_checkpoint[slot];
+            const sys_checkpoint = self.slots.sys_checkpoint[slot];
 
             const has_nax = self.rt.hasNax();
             const ane_min_tokens = runtime_config.denseAneMinChunk(Traits.ane_min_tokens, has_nax);
@@ -1584,12 +1559,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 &argmax_id,
             );
             const next_off = cur_off + consumed;
-            try self.slot_tokens[slot].appendSlice(self.allocator, full_prompt[cur_off..next_off]);
+            try self.slots.appendSlice(self.allocator, slot, full_prompt[cur_off..next_off]);
             out_consumed.* = next_off;
             if (next_off < full_prompt.len) return false;
 
             const next_tok: u32 = @intCast(@max(argmax_id, 0));
-            self.slot_prefill_done[slot] = true;
+            self.slots.prefill_done[slot] = true;
             const keep_sys_only = (!ms_active and sys_checkpoint > 0 and
                 full_prompt.len - sys_checkpoint <= 64 and
                 self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
@@ -1706,7 +1681,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                         return error.NativeForwardFailed;
                     }
                     b.r.pos += 1;
-                    try b.r.slot_tokens[0].append(b.r.allocator, tok);
+                    try b.r.slots.appendToken(b.r.allocator, 0, tok);
                     return @intCast(@max(argmax_id, 0));
                 }
 
@@ -1731,7 +1706,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                     b.r.pos = b.base_pos + acc_len;
                     for (accepted_path) |pi| {
                         const idx: usize = @intCast(pi);
-                        if (idx < b.last_len) try b.r.slot_tokens[0].append(b.r.allocator, b.last_ids[idx]);
+                        if (idx < b.last_len) try b.r.slots.appendToken(b.r.allocator, 0, b.last_ids[idx]);
                     }
                 }
             };
@@ -1888,7 +1863,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             const t4 = if (prof) std.c.mach_absolute_time() else 0;
             pos_ptr.* = base_pos + @as(i32, @intCast(acc_len));
             for (0..acc_len) |i| {
-                try self.slot_tokens[slot].append(self.allocator, ids[@intCast(acc_path[i])]);
+                try self.slots.appendToken(self.allocator, slot, ids[@intCast(acc_path[i])]);
             }
             const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
             if (slot == 0) {
@@ -2200,7 +2175,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 const slot = ord_slots[p];
                 self.slotPosPtr(slot).* = base_pos[p] + @as(i32, @intCast(accs[p]));
                 for (0..accs[p]) |i| {
-                    try self.slot_tokens[slot].append(self.allocator, ids[p][@intCast(local_paths[p][i])]);
+                    try self.slots.appendToken(self.allocator, slot, ids[p][@intCast(local_paths[p][i])]);
                 }
                 if (slot == 0) {
                     self.spec.observeRoundWithCal(self.spec.calibrationPtr(), B, used_bypass[p], lens[p] -| 1, avg_draft_acc, verify_ms);
@@ -2221,9 +2196,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) !u32 {
             if (self.df2) |df2| df2.sync();
             const tok = try Traits.forwardWithVisionEmbeds(self, tokens, image_token_id, vision_embeds_f32, out_logits_f32);
-            self.slot_tokens[0].clearRetainingCapacity();
-            self.slot_last_saved_len[0] = 0;
-            self.slot_prefill_done[0] = false;
+            self.slots.clearSlot(0);
             return tok;
         }
     };

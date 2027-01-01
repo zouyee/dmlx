@@ -580,9 +580,9 @@ pub const Dsv4Mla = struct {
         const new_tail: u32 = total_tail & 15;
 
         if (n_new_blks > 0) {
-            try pkv.prepareSessionBlocksForSeal(slot, old_sealed, n_new_blks);
-            var blocks_prepared = true;
-            defer if (blocks_prepared) pkv.releaseUnsealedSessionBlocks(slot, old_sealed, n_new_blks);
+            var seal_guard: paged_kv_mod.SealBatchGuard(1) = .{};
+            defer seal_guard.rollback();
+            try seal_guard.prepare(pkv, slot, old_sealed, n_new_blks);
             const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 0) orelse return error.MetalCmdBufFailed;
             defer c_mtl.dmlx_mtl_release(cb);
             const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
@@ -595,8 +595,7 @@ pub const Dsv4Mla = struct {
             if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_mla_paged_commit") != 0) {
                 return error.MetalCommandFailed;
             }
-            try pkv.notifySessionBlocksSealed(slot, old_sealed, n_new_blks);
-            blocks_prepared = false;
+            try seal_guard.commitAll();
         }
         pkv.setSessionCommittedTokens(slot, @intCast(start_pos + accepted_count));
     }
