@@ -1723,6 +1723,32 @@ fn encodeInk2CommitVisitsBatch(
         );
     }
 
+    // Encode all paged global visits before batching local slabs so EncoderCache
+    // (`conv_ec`) and raw `shim.dispatchBatch` never interleave on the encoder.
+    if (!gpu_driven) {
+        for (0..nv) |v| {
+            const is_ring: u32 = if (eng.layers[@intCast(ink2VisitPhysical(eng, @intCast(v)))].is_local != 0) 1 else 0;
+            const g_idx = eng.visit_global_idx[v];
+            if (is_ring != 0 or g_idx < 0) continue;
+            const gi: usize = @intCast(g_idx);
+            for (0..n_slots) |slot| {
+                const sid = slot_ids[slot];
+                if (!eng.isSlotPaged(sid)) continue;
+                const pkv = eng.paged_kv.?;
+                const vs = &slot_visits[slot][v];
+                const off_u: u32 = @intCast(vs.cache_offset);
+                const old_sealed: u32 = off_u >> 4;
+                const tail_len: u32 = off_u & 15;
+                const plen: u32 = slot_path_len.?[slot];
+                const need_compact = if (slot_need_compact) |nc| nc[slot] else true;
+                if (need_compact or ((tail_len + plen) >> 4) > 0) {
+                    const stage = eng.paged_scratch.stageBufs();
+                    pkv.encodeSessionCommitTreeTail(sid, enc, &conv_ec, &eng.paged_psos, stage, gi, vc.bo(eng.buf_path[slot], 0), tail_len, plen, old_sealed, 0, need_compact, false);
+                }
+            }
+        }
+    }
+
     var dispatches: [64]shim.Dispatch = undefined;
     var prm_buf: [64][6]u32 = undefined;
     var n_disp: usize = 0;
@@ -1734,22 +1760,7 @@ fn encodeInk2CommitVisitsBatch(
         for (0..n_slots) |slot| {
             const vs = &slot_visits[slot][v];
             const sid = slot_ids[slot];
-            if (is_ring == 0 and g_idx >= 0 and eng.isSlotPaged(sid)) {
-                if (!gpu_driven) {
-                    const pkv = eng.paged_kv.?;
-                    const gi: usize = @intCast(g_idx);
-                    const off_u: u32 = @intCast(vs.cache_offset);
-                    const old_sealed: u32 = off_u >> 4;
-                    const tail_len: u32 = off_u & 15;
-                    const plen: u32 = slot_path_len.?[slot];
-                    const need_compact = if (slot_need_compact) |nc| nc[slot] else true;
-                    if (need_compact or ((tail_len + plen) >> 4) > 0) {
-                        const stage = eng.paged_scratch.stageBufs();
-                        pkv.encodeSessionCommitTreeTail(sid, enc, &conv_ec, &eng.paged_psos, stage, gi, vc.bo(eng.buf_path[slot], 0), tail_len, plen, old_sealed, 0, need_compact, false);
-                    }
-                }
-                continue;
-            }
+            if (is_ring == 0 and g_idx >= 0 and eng.isSlotPaged(sid)) continue;
             const pbuf = eng.buf_path[slot];
             const sL: u32 = @intCast(slot_L[slot]);
             const row_off: usize = @intCast(slot_row_off[slot]);
