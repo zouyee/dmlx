@@ -243,7 +243,7 @@ pub const GenericNativeRunner = struct {
         if (max_seq_len > 0 and max_seq_len < self.engine.plan.max_kv_cap) {
             self.engine.plan.max_kv_cap = @max(max_seq_len, 64);
         }
-        self.engine.configureKvQuant(bits) catch |err| {
+        self.engine.reconfigureKvQuant(bits, true) catch |err| {
             std.log.warn("[generic_native] configureKvQuant(bits={d}, max_seq={d}) failed: {}", .{ bits, max_seq_len, err });
         };
         if (self.engine.kv_bits != prev_bits) {

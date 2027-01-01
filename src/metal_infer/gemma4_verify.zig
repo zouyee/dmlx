@@ -2224,11 +2224,13 @@ pub export fn gemma4_native_reclaim_idle(e_opt: ?*Gemma4NativeEngine) callconv(.
     waitPendingCommit(e);
     vc.drainQueue(e.queue);
     var freed: usize = 0;
+    var removed_any = false;
     const alloc = std.heap.c_allocator;
     for (1..G4_MAX_SLOTS) |s| {
         if (e.isSlotPaged(s)) {
             if (e.paged_kv) |pkv| pkv.resetSession(s);
             e.setSlotPaged(s, false);
+            removed_any = true;
         }
         if (e.kv_slots[s]) |arr| {
             freed += kv_cache.reclaimLayersResidencyAndFree(e.residency_set, arr);
@@ -2236,9 +2238,10 @@ pub export fn gemma4_native_reclaim_idle(e_opt: ?*Gemma4NativeEngine) callconv(.
             e.kv_slots[s] = null;
             e.slot_kv_cap[s] = 0;
             e.slot_valid_len[s] = 0;
+            removed_any = true;
         }
     }
-    if (freed > 0 and e.active_slot != 0) e.active_slot = 0;
+    if (removed_any and e.active_slot != 0) e.active_slot = 0;
     if (e.paged_kv) |pkv| {
         freed += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
     }

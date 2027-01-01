@@ -377,30 +377,36 @@ pub fn wrapLinearView(dev: *anyopaque, lv: LinearView, res: ?*ResidencyList, opt
     };
     if (lv.w.ptr == null or lv.w.nbytes == 0) return null;
     if (lv.weight_kind == 1 or lv.weight_kind == 3) {
-        lb.w = wrapPtr(dev, lv.w.ptr, lv.w.nbytes, res);
+        lb.w = wrapPtr(dev, lv.w.ptr, lv.w.nbytes, null);
         if (lv.scales.ptr == null or lv.scales.nbytes == 0) {
             lb.deinit();
             return null;
         }
-        lb.scales = wrapPtr(dev, lv.scales.ptr, lv.scales.nbytes, res);
+        lb.scales = wrapPtr(dev, lv.scales.ptr, lv.scales.nbytes, null);
         if (lv.biases.ptr != null and lv.biases.nbytes > 0) {
-            lb.biases = wrapPtr(dev, lv.biases.ptr, lv.biases.nbytes, res);
+            lb.biases = wrapPtr(dev, lv.biases.ptr, lv.biases.nbytes, null);
         } else if (opts.allow_zero_bias) {
-            lb.biases.buf = allocShared(dev, lv.scales.nbytes, res);
+            lb.biases.buf = allocShared(dev, lv.scales.nbytes, null);
             if (lb.biases.buf) |b| @memset(bufBytes(b)[0..lv.scales.nbytes], 0);
         }
         if (lb.w.buf == null or lb.scales.buf == null or lb.biases.buf == null) {
             lb.deinit();
             return null;
         }
+        if (res) |rl| {
+            rl.addSlice(lb.w);
+            rl.addSlice(lb.scales);
+            rl.addSlice(lb.biases);
+        }
         return lb;
     }
     if (lv.weight_kind == 0 and opts.copy_f32) {
-        lb.w = .{ .buf = allocCopy(dev, lv.w.ptr.?, lv.w.nbytes, res), .offset = 0 };
+        lb.w = .{ .buf = allocCopy(dev, lv.w.ptr.?, lv.w.nbytes, null), .offset = 0 };
     } else {
-        lb.w = wrapPtr(dev, lv.w.ptr, lv.w.nbytes, res);
+        lb.w = wrapPtr(dev, lv.w.ptr, lv.w.nbytes, null);
     }
     if (lb.w.buf == null) return null;
+    if (res) |rl| rl.addSlice(lb.w);
     return lb;
 }
 

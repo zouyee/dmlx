@@ -355,18 +355,17 @@ fn topKTopPSampleSlice(
     var top_len: usize = 0;
     var min_raw: f32 = -std.math.inf(f32);
     const Insert = struct {
-        fn push(top_buf: *[64]ScoredToken, len_ptr: *usize, min_ptr: *f32, k_lim: usize, inv_temp: f32, temp: f32, v: f32, idx_tok: usize) void {
+        fn push(top_buf: *[64]ScoredToken, len_ptr: *usize, min_ptr: *f32, k_lim: usize, v: f32, idx_tok: usize) void {
             if (!(v > -std.math.inf(f32))) return;
             if (len_ptr.* == k_lim and v <= min_ptr.*) return;
-            const s = v * inv_temp;
             var pos: usize = 0;
-            while (pos < len_ptr.* and top_buf[pos].score >= s) : (pos += 1) {}
+            while (pos < len_ptr.* and top_buf[pos].score >= v) : (pos += 1) {}
             if (pos >= k_lim) return;
             if (len_ptr.* < k_lim) len_ptr.* += 1;
             var j = len_ptr.* - 1;
             while (j > pos) : (j -= 1) top_buf[j] = top_buf[j - 1];
-            top_buf[pos] = .{ .token = @intCast(idx_tok), .score = s };
-            if (len_ptr.* == k_lim) min_ptr.* = top_buf[len_ptr.* - 1].score * temp;
+            top_buf[pos] = .{ .token = @intCast(idx_tok), .score = v };
+            if (len_ptr.* == k_lim) min_ptr.* = top_buf[len_ptr.* - 1].score;
         }
     };
     const Vec8 = @Vector(8, f32);
@@ -377,14 +376,21 @@ fn topKTopPSampleSlice(
             if (!@reduce(.Or, chunk > @as(Vec8, @splat(min_raw)))) continue;
         }
         inline for (0..8) |lane| {
-            Insert.push(&top, &top_len, &min_raw, k_actual, inv_t, temperature, data[i + lane], i + lane);
+            Insert.push(&top, &top_len, &min_raw, k_actual, data[i + lane], i + lane);
         }
     }
     while (i < data.len) : (i += 1) {
-        Insert.push(&top, &top_len, &min_raw, k_actual, inv_t, temperature, data[i], i);
+        Insert.push(&top, &top_len, &min_raw, k_actual, data[i], i);
     }
-    if (top_len == 0) return fallback_tok;
-    return sampleSorted(top[0..top_len], p, allocator, rand);
+    var valid_len: usize = 0;
+    for (top[0..top_len]) |cand| {
+        const s = cand.score * inv_t;
+        if (std.math.isNan(s) or std.math.isNegativeInf(s)) continue;
+        top[valid_len] = .{ .token = cand.token, .score = s };
+        valid_len += 1;
+    }
+    if (valid_len == 0) return fallback_tok;
+    return sampleSorted(top[0..valid_len], p, allocator, rand);
 }
 
 fn applyRepetitionPenaltyInPlace(data: []f32, context_tokens: []const u32, penalty: f32, allocator: std.mem.Allocator) !void {
@@ -453,4 +459,28 @@ test "top_k == 0 samples across full vocabulary and NaN respects token_mask" {
 
     masked_cfg.temperature = 0.0;
     try std.testing.expectEqual(@as(u32, 3), try masked_cfg.sampleSlice(&nan_logits, allocator));
+}
+
+test "topKTopPSampleSlice avoids ULP min_raw drift and tiny-temp 0*inf NaN" {
+    const allocator = std.testing.allocator;
+    // 1. Extreme tiny positive temperature: inv_t overflows to +inf, so 0.0 * inv_t = NaN.
+    // The positive logit at index 9 must win rather than NaN at index 0.
+    var tiny_logits = [_]f32{0.0} ** 16;
+    tiny_logits[9] = 2.0;
+    var tiny_cfg = SamplerConfig.init(1);
+    tiny_cfg.temperature = 1e-40;
+    tiny_cfg.top_k = 1;
+    tiny_cfg.top_p = 1.0;
+    try std.testing.expectEqual(@as(u32, 9), try tiny_cfg.sampleSlice(&tiny_logits, allocator));
+
+    // 2. ULP boundary at temperature = 0.8: v1 * (1/0.8) * 0.8 rounds up to v2,
+    // which previously dropped strictly larger v2 in the SIMD pre-filter.
+    var ulp_logits = [_]f32{-10.0} ** 16;
+    ulp_logits[0] = 0.6100000143;
+    ulp_logits[10] = 0.6100000739;
+    var ulp_cfg = SamplerConfig.init(2);
+    ulp_cfg.temperature = 0.8;
+    ulp_cfg.top_k = 1;
+    ulp_cfg.top_p = 1.0;
+    try std.testing.expectEqual(@as(u32, 10), try ulp_cfg.sampleSlice(&ulp_logits, allocator));
 }

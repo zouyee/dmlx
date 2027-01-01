@@ -488,6 +488,8 @@ pub const Qwen3OmniNativeRunner = struct {
         const eff_bits: u8 = if (bits == 0) 16 else bits;
         self.ms_prefix.resetTree(omni_nv.qwen3_omni_native_paged_kv_ptr(self.eng));
         self.slots.clearAll();
+        self.deferred_prefix.clear(self.allocator);
+        self.active_tokens.clearRetainingCapacity();
         self.extra_pos = @splat(0);
         self.extra_in_use = @splat(false);
         self.pos = 0;
@@ -602,7 +604,7 @@ pub const Qwen3OmniNativeRunner = struct {
 
         var run_tokens = tokens;
         var is_new_prompt = false;
-        if (self.slots.consumePendingReset()) {
+        if (self.slots.consumePendingReset() or self.pos == 0) {
             is_new_prompt = true;
             self.slots.last_cached_tokens[0] = 0;
             const want_full_logits = (out_logits_f32 != null);

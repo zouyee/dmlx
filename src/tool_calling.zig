@@ -973,7 +973,7 @@ fn parseLooseJsonObject(allocator: std.mem.Allocator, raw: []const u8) ?std.json
     }
     const slice: []const u8 = if (depth == 0) text[0..end] else blk_fix: {
         var buf = std.ArrayList(u8).empty;
-        errdefer buf.deinit(allocator);
+        defer buf.deinit(allocator);
         buf.appendSlice(allocator, text[0..end]) catch return null;
         if (in_string) buf.append(allocator, '"') catch return null;
         buf.appendNTimes(allocator, '}', depth) catch return null;

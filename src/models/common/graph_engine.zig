@@ -238,12 +238,8 @@ const LayerWeights = struct {
         self.shared_up_proj.deinit(rt);
         self.shared_down_proj.deinit(rt);
         self.shared_expert_gate.deinit(rt);
-        unregisterKvResidency(rt, &self.kv);
         self.kv.deinit();
-        for (&self.sliding_extra) |*skv| {
-            unregisterKvResidency(rt, skv);
-            skv.deinit();
-        }
+        for (&self.sliding_extra) |*skv| skv.deinit();
     }
 };
 
@@ -1061,8 +1057,12 @@ pub const DmlxGraphEngine = struct {
         self.freeScratch();
         self.rt.freeBuf(&self.dummy_norm);
         self.rt.freeBuf(&self.moe_dummy_f32);
-        for (self.layers) |*lw| lw.deinit(self.rt);
+        for (self.layers) |*lw| {
+            unregisterKvResidency(self.rt, &lw.kv);
+            for (&lw.sliding_extra) |*skv| unregisterKvResidency(self.rt, skv);
+        }
         self.rt.residencyCommit();
+        for (self.layers) |*lw| lw.deinit(self.rt);
         if (self.layers.len > 0) self.allocator.free(self.layers);
         self.lm_head.deinit(self.rt);
         self.rt.freeBuf(&self.final_norm);
@@ -1219,8 +1219,12 @@ pub const DmlxGraphEngine = struct {
     }
 
     pub fn configureKvQuant(self: *DmlxGraphEngine, bits: u8) !void {
+        return self.reconfigureKvQuant(bits, false);
+    }
+
+    pub fn reconfigureKvQuant(self: *DmlxGraphEngine, bits: u8, force_rebuild: bool) !void {
         const eff: u8 = if (bits == 4 or bits == 8) bits else 16;
-        if (eff == self.kv_bits and (self.kv_cap > 0 or self.paged_kv_engaged)) return;
+        if (!force_rebuild and eff == self.kv_bits and (self.kv_cap > 0 or self.paged_kv_engaged)) return;
         self.rt.syncQueue();
         if (self.paged_kv) |pkv| {
             pkv.deinit();

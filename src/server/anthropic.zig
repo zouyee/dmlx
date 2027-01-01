@@ -116,9 +116,16 @@ fn appendHistoricalCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, f
 }
 
 /// Flatten an Anthropic `content` value (string or block array) into plain
-/// text for the chat template. tool_use/tool_result blocks are rendered as
-/// text in the family's call format / "Tool 'name' result:" convention.
-fn flattenContent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, content: std.json.Value, family: tool_calling_mod.ModelFamily) TranslateError!void {
+/// text for the chat template. For structured-channel families (`.inkling`,
+/// `.gemma4`) when `tool_calls_out` is provided, `tool_use` blocks are emitted
+/// into `tool_calls_out` so chat templates place them outside `<|content_text|>`.
+fn flattenContent(
+    out: *std.ArrayList(u8),
+    tool_calls_out: ?*std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    content: std.json.Value,
+    family: tool_calling_mod.ModelFamily,
+) TranslateError!void {
     switch (content) {
         .string => |s| try out.appendSlice(allocator, s),
         .array => |blocks| {
@@ -140,8 +147,12 @@ fn flattenContent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, content
                     }
                 } else if (std.mem.eql(u8, btype, "tool_use")) {
                     const name = if (obj.get("name")) |n| (if (n == .string) n.string else "?") else "?";
-                    try appendHistoricalCall(out, allocator, family, name, obj.get("input"));
-                    try out.appendSlice(allocator, "\n");
+                    if (tool_calls_out != null and (family == .inkling or family == .gemma4)) {
+                        try appendHistoricalCall(tool_calls_out.?, allocator, family, name, obj.get("input"));
+                    } else {
+                        try appendHistoricalCall(out, allocator, family, name, obj.get("input"));
+                        try out.appendSlice(allocator, "\n");
+                    }
                 } else if (std.mem.eql(u8, btype, "tool_result")) {
                     // Qwen chat template wraps tool output in <tool_response>.
                     if (family == .qwen) {
@@ -437,7 +448,7 @@ pub fn handleAnthropicMessages(
 
     if (root_obj.get("system")) |sys| {
         var sys_buf = std.ArrayList(u8).empty;
-        try flattenContent(&sys_buf, arena, sys, family);
+        try flattenContent(&sys_buf, null, arena, sys, family);
         if (sys_buf.items.len > 0) {
             try messages.append(allocator, .{ .role = "system", .content = sys_buf.items });
         }
@@ -452,10 +463,12 @@ pub fn handleAnthropicMessages(
                     else => "user",
                 } else "user";
                 var buf = std.ArrayList(u8).empty;
+                var tc_buf = std.ArrayList(u8).empty;
+                const is_assistant = std.mem.eql(u8, role, "assistant");
                 if (mv.object.get("content")) |cv| {
-                    try flattenContent(&buf, arena, cv, family);
+                    try flattenContent(&buf, if (is_assistant) &tc_buf else null, arena, cv, family);
                 }
-                try messages.append(allocator, .{ .role = role, .content = buf.items });
+                try messages.append(allocator, .{ .role = role, .content = buf.items, .tool_calls = tc_buf.items });
             }
         }
     }
@@ -711,10 +724,20 @@ test "flattenContent renders block arrays and tool history" {
     defer parsed.deinit();
     var out = std.ArrayList(u8).empty;
     defer out.deinit(arena_inst.allocator());
-    try flattenContent(&out, arena_inst.allocator(), parsed.value, .qwen);
+    try flattenContent(&out, null, arena_inst.allocator(), parsed.value, .qwen);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "weather?") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "<tool_response>\nsunny\n</tool_response>") != null);
+
+    // Inkling-2 assistant tool_use blocks must route into tool_calls_out rather than
+    // nesting <|message_model|> inside ChatMessage.content.
+    var ink_content = std.ArrayList(u8).empty;
+    defer ink_content.deinit(arena_inst.allocator());
+    var ink_calls = std.ArrayList(u8).empty;
+    defer ink_calls.deinit(arena_inst.allocator());
+    try flattenContent(&ink_content, &ink_calls, arena_inst.allocator(), parsed.value, .inkling);
+    try std.testing.expect(std.mem.indexOf(u8, ink_content.items, "<|message_model|>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ink_calls.items, "<|message_model|>get_weather<|content_invoke_tool_json|>") != null);
 }
 
 fn readAllFd(allocator: std.mem.Allocator, fd: std.c.fd_t) ![]u8 {
