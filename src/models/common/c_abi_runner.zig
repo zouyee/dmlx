@@ -1406,7 +1406,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 const keep_sys_only = (!ms_active and sys_checkpoint > 0 and
                     tokens.len - sys_checkpoint <= 64 and
                     self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
-                const want_prompt_save = if (ms_active and out_logits_f32 == null)
+                const want_prompt_save = if (ms_active)
                     self.ms_prefix.shouldSavePromptEnd(offset, tokens.len, 32, self.estimateBoundaryStateBytes(tokens.len))
                 else
                     !keep_sys_only;

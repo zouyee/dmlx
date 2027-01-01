@@ -2807,7 +2807,8 @@ pub export fn gemma4_native_prefill_ane(
     const use_paged_kv = maybeEngageGemma4PagedKv(e, slot, start_pos, n_tokens);
     var paged_old_sealed: u32 = 0;
     var paged_new_blks: u32 = 0;
-    const split: ane_split_mod.TwoHalfSplit = if (n_tokens < 2 * ane_split_mod.min_rows and n_tokens <= ane_split_mod.max_rows)
+    // Keep 2-half ANE ping-pong overlap above 128 tokens so long-context GPU attention overlaps ANE FFN.
+    const split: ane_split_mod.TwoHalfSplit = if (n_tokens <= ane_split_mod.min_rows)
         .{ .na = n_tokens, .nb = 0 }
     else
         ane_split_mod.splitTwoHalves(n_tokens, ane_split_mod.max_rows) orelse return -1;

@@ -426,7 +426,7 @@ pub const GenericNativeRunner = struct {
             };
             try self.slots.appendSlice(self.allocator, 0, run_tokens);
             self.slots.prefill_done[0] = true;
-            if (out_logits_f32 != null or self.ms_prefix.shouldSavePromptEnd(matched, tokens.len, 16, self.engine.slidingSq8BytesPerSlot(tokens.len))) {
+            if (self.ms_prefix.shouldSavePromptEnd(matched, tokens.len, 16, self.engine.slidingSq8BytesPerSlot(tokens.len))) {
                 self.saveBoundarySlot(0, tokens, next_tok, out_logits_f32, true) catch |err| {
                     std.log.warn("[generic_native] slot 0 prompt-end boundary save failed: {}", .{err});
                 };

@@ -1260,7 +1260,7 @@ pub const Qwen38NativeRunner = struct {
 
         const lptr = last_logits_bf16 orelse return error.MissingLogits;
         const best_id = nw.argmaxBf16(lptr[0..vocab], out_logits_f32);
-        const want_prompt_save = if (self.useMultiSlotPagedForSlot(0) and out_logits_f32 == null)
+        const want_prompt_save = if (self.useMultiSlotPagedForSlot(0))
             self.ms_prefix.shouldSavePromptEnd(self.last_cached_tokens[0], self.active_tokens.items.len, 32, self.estimateBoundaryStateBytes())
         else
             self.active_tokens.items.len >= 32;

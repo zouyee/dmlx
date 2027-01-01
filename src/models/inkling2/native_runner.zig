@@ -1374,7 +1374,7 @@ pub const Inkling2NativeRunner = struct {
             }
             if (is_new_prompt) {
                 self.slots.prefill_done[0] = true;
-                if (out_logits_f32 != null or self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(0), tokens.len, 32, self.localSlidingSq8BytesPerSlot())) {
+                if (self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(0), tokens.len, 32, self.localSlidingSq8BytesPerSlot())) {
                     self.saveBoundarySlot(0, tokens, next_tok, if (out_logits_f32) |dst| dst.ptr else null, false, true) catch |err| {
                         std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
                     };
@@ -1432,7 +1432,7 @@ pub const Inkling2NativeRunner = struct {
         const best_id = argmaxF32(lptr[0..vocab]);
         if (is_new_prompt and total_vis_rows == 0) {
             self.slots.prefill_done[0] = true;
-            if (out_logits_f32 != null or self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(0), tokens.len, 32, self.localSlidingSq8BytesPerSlot())) {
+            if (self.ms_prefix.shouldSavePromptEnd(self.slots.lastCached(0), tokens.len, 32, self.localSlidingSq8BytesPerSlot())) {
                 self.saveBoundarySlot(0, tokens, best_id, lptr, false, true) catch |err| {
                     std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
                 };

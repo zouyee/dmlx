@@ -1119,7 +1119,7 @@ pub const Qwen4NativeRunner = struct {
             break :blk_log nw.argmaxBf16(lptr[0..vocab], out_logits_f32);
         };
 
-        const want_prompt_save = if (self.useMultiSlotPagedForSlot(0) and !want_full_logits)
+        const want_prompt_save = if (self.useMultiSlotPagedForSlot(0))
             self.prefix_store.ms_prefix.shouldSavePromptEnd(self.last_cached_tokens[0], self.active_tokens.items.len, 32, self.estimateBoundaryStateBytes())
         else
             self.active_tokens.items.len >= 32;
