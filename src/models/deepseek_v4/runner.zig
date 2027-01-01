@@ -25,6 +25,10 @@ const nw = @import("../common/native_weights.zig");
 const metrics_mod = @import("../../metrics.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const generation = @import("../../generation.zig");
+const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
+const state_cache_mod = @import("../common/state_cache.zig");
+const l2_codec = @import("../common/prefix_l2_codec.zig");
+const prefix_table = @import("../common/prefix_slot_table.zig");
 
 const kv_mod = @import("kv_transaction.zig");
 const mla_mod = @import("mla_attention.zig");
@@ -33,6 +37,10 @@ const dspark_mod = @import("dspark.zig");
 
 const MHC_MULT: usize = 4;
 const MAX_CHUNK: usize = 8;
+const DSV4_STATE_MAGIC: u32 = 0x4453_5634; // "DSV4"
+const DSV4_STATE_VERSION: u32 = 1;
+const DSV4_PREFIX_MIN_TOKENS: usize = 16;
+const DSV4_DEFAULT_MAX_ENTRIES: usize = 8;
 
 pub const Dsv4NativeRunner = struct {
     allocator: std.mem.Allocator,
@@ -61,6 +69,18 @@ pub const Dsv4NativeRunner = struct {
     layer_paths: [][]u8 = &.{},
     pos: usize = 0,
     prefill_cancel: generation.CancelProbe = .{},
+
+    // Unified StateCache (RAM LRU + F_NOCACHE NVMe L2 with ARMv8 CRC32C)
+    model_hash: u64 = 0,
+    state_cache: ?state_cache_mod.StateCache = null,
+    state_ram_budget_bytes: usize = 0,
+    state_max_entries: usize = DSV4_DEFAULT_MAX_ENTRIES,
+    prefix_disabled: bool = false,
+    l2_enabled: bool = false,
+    l2_dir_override: ?[]const u8 = null,
+    active_tokens: std.ArrayListUnmanaged(u32) = .empty,
+    last_saved_len: usize = 0,
+    last_cached_tokens: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -198,6 +218,8 @@ pub const Dsv4NativeRunner = struct {
             dspark_opt,
             dspark_draft_logits,
             dspark_hidden3_batch,
+            nvme_mod.hashTokensAndModel(model_path, 16, &.{}),
+            nvme_mod.L2PrefixStore.enabledByEnv(),
         );
         std.log.info(
             "[dsv4] Pure-Zig Metal runner ready (layers={d}, vocab={d}, kv_max={d}, lrfu_slots={d}, floor={d})",
@@ -217,6 +239,11 @@ pub const Dsv4NativeRunner = struct {
         layer_specs: []const streaming_mod.LayerBlobSpec,
         max_kv: usize,
     ) !*Dsv4NativeRunner {
+        var h = std.hash.Wyhash.init(0xD504_CA4E_57A7);
+        h.update(std.mem.asBytes(&cfg.num_hidden_layers));
+        h.update(std.mem.asBytes(&cfg.hidden_size));
+        h.update(std.mem.asBytes(&cfg.vocab_size));
+        h.update(std.mem.asBytes(&cfg.kv_lora_rank));
         return initWithComponents(
             allocator,
             cfg,
@@ -231,6 +258,8 @@ pub const Dsv4NativeRunner = struct {
             null,
             &.{},
             &.{},
+            h.final(),
+            false,
         );
     }
 
@@ -248,6 +277,8 @@ pub const Dsv4NativeRunner = struct {
         dspark_opt: ?dspark_mod.DSparkEngine,
         dspark_draft_logits: []f32,
         dspark_hidden3_batch: []f32,
+        model_hash: u64,
+        l2_enabled: bool,
     ) !*Dsv4NativeRunner {
         var spec_mut = spec;
         errdefer spec_mut.deinit();
@@ -322,11 +353,16 @@ pub const Dsv4NativeRunner = struct {
             .dspark_draft_logits = dspark_draft_logits,
             .dspark_hidden3_batch = dspark_hidden3_batch,
             .layer_paths = layer_paths,
+            .model_hash = model_hash,
+            .state_ram_budget_bytes = prefix_table.defaultPrefixCacheByteBudget(),
+            .l2_enabled = l2_enabled,
         };
         return self;
     }
 
     pub fn deinit(self: *Dsv4NativeRunner) void {
+        if (self.state_cache) |*sc| sc.deinit();
+        self.active_tokens.deinit(self.allocator);
         self.spec.deinit();
         if (self.dspark) |*ds| ds.deinit();
         if (self.dspark_draft_logits.len > 0) self.allocator.free(self.dspark_draft_logits);
@@ -348,11 +384,284 @@ pub const Dsv4NativeRunner = struct {
         self.allocator.destroy(self);
     }
 
+    pub fn configurePrefixCache(self: *Dsv4NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
+        if (max_mb) |mb| {
+            self.state_ram_budget_bytes = mb *| (1024 * 1024);
+            if (mb == 0) self.prefix_disabled = true;
+        }
+        if (max_entries) |me| {
+            self.state_max_entries = me;
+            if (me == 0) self.prefix_disabled = true;
+        }
+        if (self.prefix_disabled) {
+            if (self.state_cache) |*sc| {
+                sc.deinit();
+                self.state_cache = null;
+            }
+            return;
+        }
+        if (self.state_cache) |*sc| {
+            sc.setRamBudget(self.state_ram_budget_bytes);
+            sc.setMaxRamEntries(self.state_max_entries);
+        }
+    }
+
+    pub fn lastCachedPromptTokens(self: *const Dsv4NativeRunner, slot: usize) usize {
+        return if (slot == 0) self.last_cached_tokens else 0;
+    }
+
+    pub fn reclaimIdleMemory(self: *Dsv4NativeRunner) usize {
+        if (self.state_cache) |*sc| {
+            const freed = sc.ramUsedBytes();
+            sc.clearRam();
+            return freed;
+        }
+        return 0;
+    }
+
+    fn ensureStateCache(self: *Dsv4NativeRunner) !?*state_cache_mod.StateCache {
+        if (self.prefix_disabled) return null;
+        if (self.state_cache == null) {
+            const l2_cfg: ?state_cache_mod.L2Config = if (self.l2_enabled or self.l2_dir_override != null)
+                .{ .dir_opt = self.l2_dir_override }
+            else
+                null;
+            self.state_cache = try state_cache_mod.StateCache.init(
+                self.allocator,
+                self.model_hash,
+                self.state_ram_budget_bytes,
+                self.state_max_entries,
+                l2_cfg,
+            );
+        }
+        return &self.state_cache.?;
+    }
+
+    const ParsedDsv4State = struct {
+        n_tokens: usize,
+        has_nt: bool,
+        next_tok: u32,
+        logits_bytes: []const u8,
+        kv_bytes: []const u8,
+        dspark_bytes: []const u8,
+    };
+
+    fn parseDsv4State(self: *const Dsv4NativeRunner, payload: []const u8) ?ParsedDsv4State {
+        var r = l2_codec.BlobReader{ .data = payload };
+        const magic = r.readPod(u32) catch return null;
+        const ver = r.readPod(u32) catch return null;
+        if (magic != DSV4_STATE_MAGIC or ver != DSV4_STATE_VERSION) return null;
+        const n_layers = r.readPod(u32) catch return null;
+        const kv_rank = r.readPod(u32) catch return null;
+        const n_tokens = r.readPod(u32) catch return null;
+        if (n_layers != self.kv_cache.n_layers or kv_rank != self.kv_cache.kv_lora_rank or n_tokens == 0) return null;
+        const has_nt = (r.readPod(u8) catch return null) != 0;
+        const next_tok = r.readPod(u32) catch return null;
+        const logits_bytes = r.readLenSlice() catch return null;
+        const vocab = self.config.vocab_size;
+        if (logits_bytes.len != 0 and logits_bytes.len != vocab * @sizeOf(f32)) return null;
+        const kv_bytes = r.readLenSlice() catch return null;
+        const expected_kv = @as(usize, n_layers) * @as(usize, n_tokens) * @as(usize, kv_rank) * @sizeOf(u16);
+        if (kv_bytes.len != expected_kv) return null;
+        const dspark_bytes = r.readLenSlice() catch return null;
+        if (r.pos != r.data.len) return null;
+        return .{
+            .n_tokens = n_tokens,
+            .has_nt = has_nt,
+            .next_tok = next_tok,
+            .logits_bytes = logits_bytes,
+            .kv_bytes = kv_bytes,
+            .dspark_bytes = dspark_bytes,
+        };
+    }
+
+    fn serializeDsparkState(ds: *const dspark_mod.DSparkEngine, allocator: std.mem.Allocator) ![]u8 {
+        var w = l2_codec.BlobWriter{ .allocator = allocator };
+        defer w.deinit();
+        try w.writeLenSlice(std.mem.sliceAsBytes(ds.buf_main_hidden));
+        for (ds.kv_cache) |kvc| {
+            try w.writePod(u32, @intCast(kvc.main_len));
+            try w.writePod(u32, @intCast(kvc.main_pos));
+            const used_elems = @min(kvc.main_len * 512, kvc.main_kv.len);
+            try w.writeLenSlice(std.mem.sliceAsBytes(kvc.main_kv[0..used_elems]));
+        }
+        return w.buf.toOwnedSlice(allocator);
+    }
+
+    fn restoreDsparkState(ds: *dspark_mod.DSparkEngine, data: []const u8) !void {
+        var r = l2_codec.BlobReader{ .data = data };
+        const hidden_bytes = try r.readLenSlice();
+        if (hidden_bytes.len != ds.buf_main_hidden.len * @sizeOf(f32)) return error.InvalidDsparkState;
+        @memcpy(std.mem.sliceAsBytes(ds.buf_main_hidden), hidden_bytes);
+        for (&ds.kv_cache) |*kvc| {
+            const mlen = try r.readPod(u32);
+            const mpos = try r.readPod(u32);
+            const kv_b = try r.readLenSlice();
+            const dst_bytes = std.mem.sliceAsBytes(kvc.main_kv);
+            if (mlen > dspark_mod.DSPARK_WINDOW_SIZE or kv_b.len > dst_bytes.len) return error.InvalidDsparkState;
+            @memset(dst_bytes, 0);
+            if (kv_b.len > 0) @memcpy(dst_bytes[0..kv_b.len], kv_b);
+            kvc.main_len = mlen;
+            kvc.main_pos = mpos;
+        }
+        if (r.pos != r.data.len) return error.InvalidDsparkState;
+    }
+
+    fn savePrefixBoundary(
+        self: *Dsv4NativeRunner,
+        tokens: []const u32,
+        next_tok: ?u32,
+        logits_f32: ?[]const f32,
+        persist_l2: bool,
+    ) !void {
+        if (self.prefix_disabled or tokens.len < DSV4_PREFIX_MIN_TOKENS or self.kv_cache.committed_len != tokens.len) return;
+        const sc = (try self.ensureStateCache()) orelse return;
+        self.rt.syncQueue();
+
+        const n_layers = self.kv_cache.n_layers;
+        const kv_rank = self.kv_cache.kv_lora_rank;
+        const layer_bytes = tokens.len * kv_rank * @sizeOf(u16);
+        const total_kv_bytes = n_layers * layer_bytes;
+
+        var w = l2_codec.BlobWriter{ .allocator = self.allocator };
+        defer w.deinit();
+        try w.buf.ensureUnusedCapacity(self.allocator, total_kv_bytes + 4096);
+        try w.writePod(u32, DSV4_STATE_MAGIC);
+        try w.writePod(u32, DSV4_STATE_VERSION);
+        try w.writePod(u32, @intCast(n_layers));
+        try w.writePod(u32, @intCast(kv_rank));
+        try w.writePod(u32, @intCast(tokens.len));
+        try w.writePod(u8, if (next_tok != null) 1 else 0);
+        try w.writePod(u32, next_tok orelse 0);
+        const l_bytes: []const u8 = if (logits_f32) |lf| std.mem.sliceAsBytes(lf[0..self.config.vocab_size]) else &.{};
+        try w.writeLenSlice(l_bytes);
+        try w.writePod(u32, @intCast(total_kv_bytes));
+        for (0..n_layers) |l| {
+            const slice = self.kv_cache.layerHostSlice(l) orelse return error.KvBufferUnavailable;
+            try w.buf.appendSlice(self.allocator, std.mem.sliceAsBytes(slice[0 .. tokens.len * kv_rank]));
+        }
+        var flags: u32 = 0;
+        if (next_tok != null) flags |= state_cache_mod.FLAG_HAS_FIRST_TOKEN;
+        if (logits_f32 != null) flags |= state_cache_mod.FLAG_HAS_LOGITS;
+        if (self.dspark) |*ds| {
+            if (ds.hasFullBackbone()) {
+                const ds_bytes = try serializeDsparkState(ds, self.allocator);
+                defer self.allocator.free(ds_bytes);
+                try w.writeLenSlice(ds_bytes);
+                flags |= state_cache_mod.FLAG_HAS_DRAFTER;
+            } else {
+                try w.writeLenSlice(&.{});
+            }
+        } else {
+            try w.writeLenSlice(&.{});
+        }
+
+        _ = try sc.put(tokens, w.buf.items, .{
+            .flags = flags,
+            .first_token_id = next_tok orelse 0,
+            .persist_l2 = persist_l2,
+            .supersede_prefix_within = 0,
+        });
+        self.last_saved_len = tokens.len;
+    }
+
+    fn tryRestorePrefix(
+        self: *Dsv4NativeRunner,
+        tokens: []const u32,
+        out_logits_f32: ?[]f32,
+        out_exact_tok: *?u32,
+    ) !usize {
+        out_exact_tok.* = null;
+        if (self.prefix_disabled or tokens.len < DSV4_PREFIX_MIN_TOKENS) return 0;
+        const sc = (try self.ensureStateCache()) orelse return 0;
+
+        const want_dspark = if (self.dspark) |*ds| ds.hasFullBackbone() else false;
+        const exact_flags: u32 = (if (out_logits_f32 != null) state_cache_mod.FLAG_HAS_LOGITS else state_cache_mod.FLAG_HAS_FIRST_TOKEN) |
+            (if (want_dspark) state_cache_mod.FLAG_HAS_DRAFTER else 0);
+
+        const max_allowed = @min(tokens.len, self.kv_cache.max_seq);
+        var hit_opt = try sc.findBestMatch(self.allocator, tokens, max_allowed, true, exact_flags);
+        if (hit_opt) |*h| {
+            if (h.n_tokens < tokens.len) {
+                h.deinit(self.allocator);
+                hit_opt = null;
+            }
+        }
+        if (hit_opt == null and tokens.len > DSV4_PREFIX_MIN_TOKENS) {
+            const partial_max = @min(tokens.len - 1, self.kv_cache.max_seq);
+            hit_opt = try sc.findBestMatch(self.allocator, tokens, partial_max, false, 0);
+        }
+        var hit = hit_opt orelse return 0;
+        defer hit.deinit(self.allocator);
+        if (hit.n_tokens < DSV4_PREFIX_MIN_TOKENS or hit.n_tokens > self.kv_cache.max_seq) return 0;
+
+        const parsed = self.parseDsv4State(hit.payload) orelse return 0;
+        if (parsed.n_tokens != hit.n_tokens) return 0;
+        if (hit.n_tokens == tokens.len) {
+            if (out_logits_f32 != null and parsed.logits_bytes.len != self.config.vocab_size * @sizeOf(f32)) return 0;
+            if (!parsed.has_nt) return 0;
+        }
+
+        self.rt.syncQueue();
+        const n_layers = self.kv_cache.n_layers;
+        const kv_rank = self.kv_cache.kv_lora_rank;
+        const layer_bytes = parsed.n_tokens * kv_rank * @sizeOf(u16);
+        for (0..n_layers) |l| {
+            const dst = self.kv_cache.layerHostSlice(l) orelse return 0;
+            const src_off = l * layer_bytes;
+            @memcpy(std.mem.sliceAsBytes(dst[0 .. parsed.n_tokens * kv_rank]), parsed.kv_bytes[src_off .. src_off + layer_bytes]);
+        }
+        if (self.dspark) |*ds| {
+            if (parsed.dspark_bytes.len > 0) {
+                restoreDsparkState(ds, parsed.dspark_bytes) catch {
+                    ds.reset();
+                };
+            } else {
+                ds.reset();
+            }
+        }
+        self.kv_cache.committed_len = parsed.n_tokens;
+        self.kv_cache.generation +%= 1;
+        self.pos = parsed.n_tokens;
+        self.last_cached_tokens = parsed.n_tokens;
+        self.last_saved_len = parsed.n_tokens;
+        try self.active_tokens.appendSlice(self.allocator, tokens[0..parsed.n_tokens]);
+        if (hit.source == .l2_disk) metrics_mod.global.recordPrefixL2Hit();
+        std.log.info("[dsv4] StateCache ({s}) prefix hit: reused {d}/{d} tokens (delta={d})", .{
+            if (hit.source == .l2_disk) "l2" else "ram",
+            parsed.n_tokens,
+            tokens.len,
+            tokens.len - parsed.n_tokens,
+        });
+        if (parsed.n_tokens == tokens.len) {
+            if (out_logits_f32) |dst| {
+                const n = @min(dst.len, self.config.vocab_size);
+                @memcpy(std.mem.sliceAsBytes(dst[0..n]), parsed.logits_bytes[0 .. n * @sizeOf(f32)]);
+            }
+            if (parsed.logits_bytes.len == self.config.vocab_size * @sizeOf(f32)) {
+                @memcpy(std.mem.sliceAsBytes(self.logits_buf[0..self.config.vocab_size]), parsed.logits_bytes);
+            }
+            out_exact_tok.* = parsed.next_tok;
+        }
+        return parsed.n_tokens;
+    }
+
     pub fn reset(self: *Dsv4NativeRunner) !void {
+        if (!self.prefix_disabled and self.active_tokens.items.len == self.pos and
+            self.pos >= DSV4_PREFIX_MIN_TOKENS and self.pos > self.last_saved_len)
+        {
+            const delta = self.pos - self.last_saved_len;
+            const persist_l2 = (delta >= 16) or (self.l2_dir_override != null);
+            self.savePrefixBoundary(self.active_tokens.items, null, null, persist_l2) catch |err| {
+                std.log.warn("[dsv4] decode-end StateCache save failed: {}", .{err});
+            };
+        }
         self.kv_cache.reset();
         if (self.dspark) |*ds| ds.reset();
         self.spec.reset();
         self.pos = 0;
+        self.active_tokens.clearRetainingCapacity();
+        self.last_saved_len = 0;
     }
 
     pub fn disableSpeculative(self: *Dsv4NativeRunner) void {
@@ -381,19 +690,37 @@ pub const Dsv4NativeRunner = struct {
     /// decode under atomic KV transactions and returns greedy argmax token ID.
     pub fn forwardTokens(self: *Dsv4NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokenInput;
-        const is_prefill = tokens.len > 1;
         const start_pos = self.pos;
+        var matched: usize = 0;
+        if (start_pos == 0) {
+            self.last_cached_tokens = 0;
+            self.active_tokens.clearRetainingCapacity();
+            self.last_saved_len = 0;
+            var exact_tok: ?u32 = null;
+            matched = self.tryRestorePrefix(tokens, out_logits_f32, &exact_tok) catch |err| blk: {
+                std.log.warn("[dsv4] StateCache prefix restore failed: {}", .{err});
+                break :blk 0;
+            };
+            if (exact_tok) |ft| {
+                self.spec.recordPrompt(tokens, ft);
+                return ft;
+            }
+        }
+
+        const run_tokens = tokens[matched..];
+        const is_prefill = run_tokens.len > 1;
 
         var offset: usize = 0;
-        while (offset < tokens.len) {
+        while (offset < run_tokens.len) {
             try self.prefill_cancel.check();
-            const chunk = @min(MAX_CHUNK, tokens.len - offset);
-            const slice = tokens[offset .. offset + chunk];
-            const need_logits = (offset + chunk == tokens.len);
+            const chunk = @min(MAX_CHUNK, run_tokens.len - offset);
+            const slice = run_tokens[offset .. offset + chunk];
+            const need_logits = (offset + chunk == run_tokens.len);
             try self.forwardChunkCommitted(slice, self.pos, need_logits, false);
             self.pos += chunk;
             offset += chunk;
         }
+        try self.active_tokens.appendSlice(self.allocator, run_tokens);
 
         if (is_prefill) {
             _ = self.moe.onPrefillToDecode();
@@ -404,6 +731,12 @@ pub const Dsv4NativeRunner = struct {
         }
         const next_tok = argmaxF32(self.logits_buf);
         if (start_pos == 0) {
+            if (!self.prefix_disabled and tokens.len >= DSV4_PREFIX_MIN_TOKENS) {
+                const persist_l2 = (tokens.len >= 128) or (self.l2_dir_override != null);
+                self.savePrefixBoundary(tokens, next_tok, self.logits_buf, persist_l2) catch |err| {
+                    std.log.warn("[dsv4] prompt-end StateCache save failed: {}", .{err});
+                };
+            }
             self.spec.recordPrompt(tokens, next_tok);
         } else if (tokens.len > 1) {
             self.spec.recordTokens(tokens);
@@ -512,6 +845,7 @@ pub const Dsv4NativeRunner = struct {
         }
         try tx.commit(accepted + 1);
         self.pos += accepted + 1;
+        try self.active_tokens.appendSlice(self.allocator, verify_toks[0 .. accepted + 1]);
 
         var t1: std.c.timespec = undefined;
         _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
@@ -936,6 +1270,169 @@ test "Dsv4NativeRunner: 2-layer synthetic Metal+SSD prefill matches scalar decod
         const n_plain = try runner.stepSpeculative(3, &plain_out);
         try std.testing.expectEqual(@as(usize, 1), n_plain);
         try std.testing.expectEqual(drafts_off, metrics_mod.global.mtp_drafts_total.load(.monotonic));
+
+        // Verify unified StateCache (RAM partial/exact hit + reclaimIdleMemory + L2 cold restart).
+        const l2_dir = "/tmp/dmlx_dsv4_e2e_state_l2";
+        const rmDirTree = struct {
+            fn run(a: std.mem.Allocator, path: []const u8) void {
+                var dir = std.Io.Dir.openDirAbsolute(std.Options.debug_io, path, .{ .iterate = true }) catch return;
+                defer dir.close(std.Options.debug_io);
+                var it = dir.iterate();
+                while (it.next(std.Options.debug_io) catch null) |ent| {
+                    const sub = std.fmt.allocPrint(a, "{s}/{s}", .{ path, ent.name }) catch continue;
+                    defer a.free(sub);
+                    if (ent.kind == .directory) {
+                        run(a, sub);
+                        const sub_z = a.dupeZ(u8, sub) catch continue;
+                        defer a.free(sub_z);
+                        _ = std.c.rmdir(sub_z);
+                    } else {
+                        const sub_z = a.dupeZ(u8, sub) catch continue;
+                        defer a.free(sub_z);
+                        _ = std.c.unlink(sub_z);
+                    }
+                }
+            }
+        }.run;
+        rmDirTree(alloc, l2_dir);
+        defer {
+            rmDirTree(alloc, l2_dir);
+            _ = std.c.rmdir(l2_dir);
+        }
+
+        var p_base: [20]u32 = undefined;
+        for (&p_base, 0..) |*t, i| t.* = @intCast((i * 3 + 1) % vocab);
+        var p_ext: [24]u32 = undefined;
+        @memcpy(p_ext[0..20], &p_base);
+        for (20..24) |i| p_ext[i] = @intCast((i * 5 + 2) % vocab);
+
+        // Cold reference with prefix cache disabled.
+        try runner.reset();
+        runner.configurePrefixCache(0, 0);
+        var ref_ext_logits: [vocab]f32 = undefined;
+        const ref_ext_tok = try runner.forwardTokens(&p_ext, &ref_ext_logits);
+        try std.testing.expectEqual(@as(usize, 0), runner.lastCachedPromptTokens(0));
+
+        // Active runner with StateCache RAM + L2 enabled.
+        const r_cache = try Dsv4NativeRunner.initSyntheticForTest(
+            alloc,
+            cfg,
+            ew,
+            .{
+                .dim = dim,
+                .n_heads = n_heads,
+                .head_dim = head_dim,
+                .qk_rope_dim = 64,
+                .q_lora_rank = q_rank,
+                .kv_lora_rank = kv_rank,
+                .o_groups = o_groups,
+                .o_lora_rank = o_rank,
+                .group_size = attn_gs,
+                .max_batch_tokens = MAX_CHUNK,
+            },
+            .{
+                .n_layers = n_layers,
+                .dim = dim,
+                .intermediate = inter,
+                .n_experts = n_experts,
+                .top_k = top_k,
+                .vocab_size = vocab,
+                .expert_group_size = moe_gs,
+                .attn_group_size = attn_gs,
+                .max_batch_tokens = MAX_CHUNK,
+                .cache_slots = 8,
+                .floor_slots = 4,
+                .n_io_threads = 2,
+            },
+            &specs,
+            32,
+        );
+        defer r_cache.deinit();
+        r_cache.l2_enabled = true;
+        r_cache.l2_dir_override = l2_dir;
+
+        // Cold base prompt populates RAM + L2.
+        _ = try r_cache.forwardTokens(&p_base, null);
+        try std.testing.expectEqual(@as(usize, 0), r_cache.lastCachedPromptTokens(0));
+
+        // Partial RAM hit on extended prompt must match cold reference bit-tight.
+        try r_cache.reset();
+        var ram_ext_logits: [vocab]f32 = undefined;
+        const ram_ext_tok = try r_cache.forwardTokens(&p_ext, &ram_ext_logits);
+        try std.testing.expectEqual(@as(usize, 20), r_cache.lastCachedPromptTokens(0));
+        try std.testing.expectEqual(ref_ext_tok, ram_ext_tok);
+        for (0..vocab) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], ram_ext_logits[v], 2e-2);
+
+        // Exact RAM hit on p_ext returns cached logits/token with zero GPU prefill.
+        try r_cache.reset();
+        var exact_logits: [vocab]f32 = undefined;
+        const exact_tok = try r_cache.forwardTokens(&p_ext, &exact_logits);
+        try std.testing.expectEqual(@as(usize, 24), r_cache.lastCachedPromptTokens(0));
+        try std.testing.expectEqual(ref_ext_tok, exact_tok);
+        for (0..vocab) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], exact_logits[v], 1e-6);
+
+        // Reclaim idle RAM must free resident StateCache entries.
+        try std.testing.expect(r_cache.reclaimIdleMemory() > 0);
+
+        // Cold restart on a brand-new runner restores p_ext directly from L2 disk.
+        const r_cold = try Dsv4NativeRunner.initSyntheticForTest(
+            alloc,
+            cfg,
+            ew,
+            .{
+                .dim = dim,
+                .n_heads = n_heads,
+                .head_dim = head_dim,
+                .qk_rope_dim = 64,
+                .q_lora_rank = q_rank,
+                .kv_lora_rank = kv_rank,
+                .o_groups = o_groups,
+                .o_lora_rank = o_rank,
+                .group_size = attn_gs,
+                .max_batch_tokens = MAX_CHUNK,
+            },
+            .{
+                .n_layers = n_layers,
+                .dim = dim,
+                .intermediate = inter,
+                .n_experts = n_experts,
+                .top_k = top_k,
+                .vocab_size = vocab,
+                .expert_group_size = moe_gs,
+                .attn_group_size = attn_gs,
+                .max_batch_tokens = MAX_CHUNK,
+                .cache_slots = 8,
+                .floor_slots = 4,
+                .n_io_threads = 2,
+            },
+            &specs,
+            32,
+        );
+        defer r_cold.deinit();
+        r_cold.l2_enabled = true;
+        r_cold.l2_dir_override = l2_dir;
+
+        var l2_exact_logits: [vocab]f32 = undefined;
+        const l2_exact_tok = try r_cold.forwardTokens(&p_ext, &l2_exact_logits);
+        try std.testing.expectEqual(@as(usize, 24), r_cold.lastCachedPromptTokens(0));
+        try std.testing.expectEqual(ref_ext_tok, l2_exact_tok);
+        for (0..vocab) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], l2_exact_logits[v], 1e-6);
+
+        // Partial L2 hit + 3-token delta prefill on p_ext2.
+        var p_ext2: [27]u32 = undefined;
+        @memcpy(p_ext2[0..24], &p_ext);
+        for (24..27) |i| p_ext2[i] = @intCast((i * 7 + 3) % vocab);
+        try runner.reset();
+        var ref_ext2_logits: [vocab]f32 = undefined;
+        const ref_ext2_tok = try runner.forwardTokens(&p_ext2, &ref_ext2_logits);
+
+        try r_cold.reset();
+        _ = r_cold.reclaimIdleMemory();
+        var l2_part_logits: [vocab]f32 = undefined;
+        const l2_part_tok = try r_cold.forwardTokens(&p_ext2, &l2_part_logits);
+        try std.testing.expectEqual(@as(usize, 24), r_cold.lastCachedPromptTokens(0));
+        try std.testing.expectEqual(ref_ext2_tok, l2_part_tok);
+        for (0..vocab) |v| try std.testing.expectApproxEqAbs(ref_ext2_logits[v], l2_part_logits[v], 2e-2);
     }
     try std.testing.expectEqual(std.heap.Check.ok, dba.deinit());
 }

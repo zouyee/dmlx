@@ -147,6 +147,7 @@ pub const Qwen4NativeRunner = struct {
     spec: native_spec.NativeSpecPlanner,
     kv_quant_bits: u8 = 8,
     last_cached_tokens: [16]usize = .{0} ** 16,
+    slot_last_saved_len: [16]usize = .{0} ** 16,
     slot_sys_checkpoint: [16]usize = .{0} ** 16,
     extra_slots: [15]?ExtraSlot = .{null} ** 15,
     flags: RuntimeFlags = .{},
@@ -309,8 +310,21 @@ pub const Qwen4NativeRunner = struct {
         last_hidden_bf16: ?[*]const u16,
         is_system_boundary: bool,
     ) !void {
+        return self.saveSlotPrefixWithL2(slot, tokens, st, first_token_id, last_hidden_bf16, is_system_boundary, true);
+    }
+
+    fn saveSlotPrefixWithL2(
+        self: *Qwen4NativeRunner,
+        slot: usize,
+        tokens: []const u32,
+        st: *const Qwen4NativeStates,
+        first_token_id: ?u32,
+        last_hidden_bf16: ?[*]const u16,
+        is_system_boundary: bool,
+        persist_l2: bool,
+    ) !void {
         if (self.useMultiSlotPagedForSlot(slot) and qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) {
-            return self.prefix_store.saveMultiSlotBoundary(
+            try self.prefix_store.saveMultiSlotBoundary(
                 slot,
                 tokens,
                 st,
@@ -323,7 +337,10 @@ pub const Qwen4NativeRunner = struct {
                 first_token_id,
                 last_hidden_bf16,
                 is_system_boundary,
+                persist_l2,
             );
+            if (slot < self.slot_last_saved_len.len) self.slot_last_saved_len[slot] = tokens.len;
+            return;
         }
         return self.prefix_store.saveSlot(
             slot,
@@ -338,6 +355,24 @@ pub const Qwen4NativeRunner = struct {
             first_token_id,
             last_hidden_bf16,
         );
+    }
+
+    fn saveDecodeEndSlot(self: *Qwen4NativeRunner, slot: usize, tokens: []const u32, st: *const Qwen4NativeStates) void {
+        if (slot >= self.slot_last_saved_len.len or tokens.len < 32) return;
+        if (self.useMultiSlotPagedForSlot(slot) and qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) {
+            if (tokens.len <= self.slot_last_saved_len[slot]) return;
+            const delta = tokens.len -| self.slot_last_saved_len[slot];
+            const est_state: usize = 24 * 1024 * 1024 + (if (self.df2) |d| d.ringTotalBytes() / 2 else 0);
+            const pol = self.prefix_store.ms_prefix.decodeEndSavePolicy(delta, est_state);
+            if (pol == .skip) return;
+            self.saveSlotPrefixWithL2(slot, tokens, st, null, null, false, pol == .ram_and_l2) catch |err| {
+                std.log.warn("[qwen4_native] slot {d} decode-end boundary save failed: {}", .{ slot, err });
+            };
+            return;
+        }
+        self.saveSlotPrefix(slot, tokens, st, null, null, false) catch |err| {
+            std.log.warn("[qwen4_native] slot {d} prefix snapshot save failed: {}", .{ slot, err });
+        };
     }
 
     fn createNativeEngine(
@@ -550,11 +585,10 @@ pub const Qwen4NativeRunner = struct {
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| d.sync();
         if (!had_pending and self.active_tokens.items.len >= 32) {
-            self.saveSlotPrefix(0, self.active_tokens.items, &self.states, null, null, false) catch |err| {
-                std.log.warn("[qwen4_native] prefix snapshot save failed: {}", .{err});
-            };
+            self.saveDecodeEndSlot(0, self.active_tokens.items, &self.states);
         }
         self.spec.reset();
+        self.slot_last_saved_len[0] = 0;
         self.pending_reset = true;
     }
 
@@ -905,6 +939,7 @@ pub const Qwen4NativeRunner = struct {
             };
             if (ms_hit) |*hit| {
                 self.last_cached_tokens[slot] = hit.matched_tokens;
+                if (slot < self.slot_last_saved_len.len) self.slot_last_saved_len[slot] = hit.matched_tokens;
                 try self.slotActiveTokens(slot).appendSlice(self.allocator, tokens[0..hit.matched_tokens]);
                 if (hit.from_l2) metrics_mod.global.recordPrefixL2Hit();
                 if (hit.matched_tokens >= tokens.len) {
@@ -1423,13 +1458,10 @@ pub const Qwen4NativeRunner = struct {
         if (self.df2) |d| d.sync();
         if (self.extra_slots[slot - 1]) |*es| {
             if (self.useMultiSlotPagedForSlot(slot) and qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) {
-                if (es.active_tokens.items.len >= 32) {
-                    self.saveSlotPrefix(slot, es.active_tokens.items, &es.states, null, null, false) catch |err| {
-                        std.log.warn("[qwen4_native] releaseSlot({d}) boundary save failed: {}", .{ slot, err });
-                    };
-                }
+                self.saveDecodeEndSlot(slot, es.active_tokens.items, &es.states);
                 qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, slot);
             }
+            if (slot < self.slot_last_saved_len.len) self.slot_last_saved_len[slot] = 0;
             es.active_tokens.clearRetainingCapacity();
             self.clearSlotQsa(slot);
             es.spec.reset();

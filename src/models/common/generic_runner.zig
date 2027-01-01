@@ -20,6 +20,7 @@ const runtime_config = @import("../../runtime_config.zig");
 const metrics_mod = @import("../../metrics.zig");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
+const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const sf = @import("../../native_loader/safetensors.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
 const graph_mod = @import("graph_engine.zig");
@@ -35,17 +36,20 @@ const GENERIC_STATE_VERSION: u32 = 1;
 const GENERIC_MAX_PREFIX_ENTRIES: usize = 8;
 
 pub const GenericNativeRunner = struct {
+    pub const MAX_BATCH_SLOTS: usize = 4;
+
     allocator: std.mem.Allocator,
     rt: rt_mod.MetalRuntime,
     engine: *graph_mod.DmlxGraphEngine,
     spec: spec_mod.NativeSpecPlanner,
+    extra_specs: [MAX_BATCH_SLOTS - 1]?spec_mod.NativeSpecPlanner = @splat(null),
     vocab_size: usize,
     ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
-    active_tokens: std.ArrayListUnmanaged(u32) = .empty,
-    last_saved_len: usize = 0,
-    last_cached_tokens: usize = 0,
+    slot_tokens: [MAX_BATCH_SLOTS]std.ArrayListUnmanaged(u32) = @splat(.empty),
+    slot_last_saved_len: [MAX_BATCH_SLOTS]usize = @splat(0),
+    last_cached_tokens: [MAX_BATCH_SLOTS]usize = @splat(0),
     pending_reset: bool = false,
-    prefill_done: bool = false,
+    slot_prefill_done: [MAX_BATCH_SLOTS]bool = @splat(false),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -105,14 +109,14 @@ pub const GenericNativeRunner = struct {
     /// Associates `model_path` with `ms_prefix` so `BlockL2Store` + `StateCache`
     /// enable cross-restart incremental NVMe persistence when `DMLX_PREFIX_L2_DIR` is active.
     pub fn bindModelPath(self: *GenericNativeRunner, model_path: []const u8) void {
-        var l2 = l2_codec.L2PrefixHandle.init(self.allocator, model_path, self.engine.recipe.arch_name, self.engine.kv_bits);
-        defer l2.deinit(self.allocator);
+        const tag = if (model_path.len > 0) model_path else self.engine.recipe.arch_name;
+        const mhash = nvme_mod.hashTokensAndModel(tag, self.engine.kv_bits, &.{});
         self.ms_prefix.deinit(self.engine.pagedKvPtr());
         const total_ram = self.ms_prefix.state_ram_budget_bytes + self.ms_prefix.prefix_kv_max_bytes;
         self.ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
             self.allocator,
-            l2.model_hash,
-            l2.isEnabled(),
+            mhash,
+            nvme_mod.L2PrefixStore.enabledByEnv(),
             total_ram,
             self.ms_prefix.state_max_entries,
         );
@@ -124,18 +128,30 @@ pub const GenericNativeRunner = struct {
 
     pub fn deinit(self: *GenericNativeRunner) void {
         self.ms_prefix.deinit(self.engine.pagedKvPtr());
-        self.active_tokens.deinit(self.allocator);
+        for (&self.slot_tokens) |*st| st.deinit(self.allocator);
         self.engine.deinit();
         self.spec.deinit();
+        for (&self.extra_specs) |*sp_opt| {
+            if (sp_opt.*) |*sp| sp.deinit();
+        }
         self.rt.deinit();
         self.allocator.destroy(self);
+    }
+
+    fn ensureSlotSpec(self: *GenericNativeRunner, slot: usize) *spec_mod.NativeSpecPlanner {
+        if (slot == 0) return &self.spec;
+        const ref = &self.extra_specs[slot - 1];
+        if (ref.* == null) {
+            ref.* = spec_mod.NativeSpecPlanner.init(self.allocator, self.spec.max_nodes);
+        }
+        return &ref.*.?;
     }
 
     pub fn reset(self: *GenericNativeRunner) !void {
         if (self.useMultiSlotPaged()) {
             if (!self.pending_reset) {
-                self.saveDecodeEndIfNeeded();
-                self.prefill_done = false;
+                self.saveDecodeEndIfNeeded(0);
+                self.slot_prefill_done[0] = false;
                 self.spec.reset();
                 self.pending_reset = true;
             }
@@ -143,14 +159,34 @@ pub const GenericNativeRunner = struct {
         }
         self.engine.reset();
         self.spec.reset();
-        self.active_tokens.clearRetainingCapacity();
-        self.last_saved_len = 0;
-        self.last_cached_tokens = 0;
-        self.prefill_done = false;
+        self.slot_tokens[0].clearRetainingCapacity();
+        self.slot_last_saved_len[0] = 0;
+        self.last_cached_tokens[0] = 0;
+        self.slot_prefill_done[0] = false;
+    }
+
+    pub fn releaseSlot(self: *GenericNativeRunner, slot: usize) void {
+        if (slot == 0) {
+            self.reset() catch |err| {
+                std.log.warn("[generic_native] releaseSlot(0) reset failed: {}", .{err});
+            };
+            return;
+        }
+        if (slot >= MAX_BATCH_SLOTS) return;
+        self.saveDecodeEndIfNeeded(slot);
+        self.engine.resetSlot(slot);
+        if (self.extra_specs[slot - 1]) |*sp| sp.reset();
+        self.slot_tokens[slot].clearRetainingCapacity();
+        self.slot_last_saved_len[slot] = 0;
+        self.last_cached_tokens[slot] = 0;
+        self.slot_prefill_done[slot] = false;
     }
 
     pub fn disableSpeculative(self: *GenericNativeRunner) void {
         self.spec.disable();
+        for (&self.extra_specs) |*sp_opt| {
+            if (sp_opt.*) |*sp| sp.disable();
+        }
     }
 
     pub fn configurePrefixCache(self: *GenericNativeRunner, max_mb: ?usize, max_entries: ?usize) void {
@@ -158,7 +194,7 @@ pub const GenericNativeRunner = struct {
     }
 
     pub fn lastCachedPromptTokens(self: *const GenericNativeRunner, slot: usize) usize {
-        return if (slot == 0) self.last_cached_tokens else 0;
+        return if (slot < MAX_BATCH_SLOTS) self.last_cached_tokens[slot] else 0;
     }
 
     pub fn estimateConcurrentSlotBytes(self: *const GenericNativeRunner, prompt: []const u32) usize {
@@ -170,14 +206,26 @@ pub const GenericNativeRunner = struct {
             (@as(usize, pkv.geom.n_layers) * pkv.geom.blockDataBytes() + 15) / 16
         else
             @as(usize, self.engine.num_global) * 2 * @as(usize, self.engine.global_nkv) * @as(usize, self.engine.global_hd) + 4096;
-        return self.ms_prefix.estimateDeltaSlotBytes(pkv_opt, prompt, 8 * 1024 * 1024, per_tok);
+        var has_idle_alloc = false;
+        for (1..MAX_BATCH_SLOTS) |s| {
+            if (self.engine.slot_kv_lens[s] == 0 and self.engine.isSlotSlidingAllocated(s)) {
+                has_idle_alloc = true;
+                break;
+            }
+        }
+        const extra_slide: usize = if (has_idle_alloc) 0 else self.engine.slidingBytesPerSlot();
+        return self.ms_prefix.estimateDeltaSlotBytes(pkv_opt, prompt, 8 * 1024 * 1024 +| extra_slide, per_tok);
     }
 
-    pub fn reclaimIdle(self: *GenericNativeRunner) usize {
+    pub fn reclaimIdleMemory(self: *GenericNativeRunner) usize {
         var freed = self.ms_prefix.reclaimIdle(self.engine.pagedKvPtr());
         if (self.pending_reset) self.engine.resetSlot(0);
         freed += self.engine.reclaimIdle();
         return freed;
+    }
+
+    pub fn reclaimIdle(self: *GenericNativeRunner) usize {
+        return self.reclaimIdleMemory();
     }
 
     pub fn setCancelFlag(self: *GenericNativeRunner, flag: ?*const std.atomic.Value(bool)) void {
@@ -186,9 +234,10 @@ pub const GenericNativeRunner = struct {
 
     pub fn configureKvQuant(self: *GenericNativeRunner, bits: u8, max_seq_len: usize) void {
         self.ms_prefix.resetTree(self.engine.pagedKvPtr());
-        self.active_tokens.clearRetainingCapacity();
-        self.last_saved_len = 0;
-        self.prefill_done = false;
+        for (&self.slot_tokens) |*st| st.clearRetainingCapacity();
+        self.slot_last_saved_len = @splat(0);
+        self.last_cached_tokens = @splat(0);
+        self.slot_prefill_done = @splat(false);
         self.pending_reset = false;
         if (max_seq_len > 0 and max_seq_len < self.engine.plan.max_kv_cap) {
             self.engine.plan.max_kv_cap = @max(max_seq_len, 64);
@@ -227,8 +276,8 @@ pub const GenericNativeRunner = struct {
         };
     }
 
-    fn saveBoundary(self: *GenericNativeRunner, toks: []const u32, next_tok: ?u32, logits_f32: ?[]const f32, persist_l2: bool) !void {
-        if (self.ms_prefix.isDisabled() or toks.len < 16 or self.engine.kv_len != toks.len) return;
+    fn saveBoundarySlot(self: *GenericNativeRunner, slot: usize, toks: []const u32, next_tok: ?u32, logits_f32: ?[]const f32, persist_l2: bool) !void {
+        if (slot >= MAX_BATCH_SLOTS or self.ms_prefix.isDisabled() or toks.len < 16 or self.engine.slot_kv_lens[slot] != toks.len) return;
         const pkv = self.engine.pagedKvPtr() orelse return;
         self.rt.syncQueue();
 
@@ -240,139 +289,153 @@ pub const GenericNativeRunner = struct {
         try w.writePod(u32, next_tok orelse 0);
         const l_bytes: []const u8 = if (logits_f32) |lf| std.mem.sliceAsBytes(lf[0..self.vocab_size]) else &.{};
         try w.writeLenSlice(l_bytes);
-        const tail_bytes = try pkv.packSessionTailBytes(0, self.allocator);
+        const tail_bytes = try pkv.packSessionTailBytes(slot, self.allocator);
         defer if (tail_bytes.len > 0) self.allocator.free(tail_bytes);
         try w.writeLenSlice(tail_bytes);
-        const sliding_bytes = try self.engine.captureSlidingState(self.allocator);
+        const sliding_bytes = try self.engine.captureSlidingStateSlot(slot, self.allocator);
         defer if (sliding_bytes.len > 0) self.allocator.free(sliding_bytes);
         try w.writeLenSlice(sliding_bytes);
 
         var flags: u32 = 0;
         if (next_tok != null) flags |= state_cache_mod.FLAG_HAS_FIRST_TOKEN;
         if (logits_f32 != null) flags |= state_cache_mod.FLAG_HAS_LOGITS;
-        _ = try self.ms_prefix.saveBoundary(pkv, 0, toks, w.buf.items, .{
+        _ = try self.ms_prefix.saveBoundary(pkv, slot, toks, w.buf.items, .{
             .flags = flags,
             .first_token_id = next_tok orelse 0,
             .persist_l2 = persist_l2,
         }, "generic_native");
-        self.last_saved_len = toks.len;
+        self.slot_last_saved_len[slot] = toks.len;
     }
 
-    fn saveDecodeEndIfNeeded(self: *GenericNativeRunner) void {
-        if (!self.prefill_done) return;
-        const toks = self.active_tokens.items;
-        if (toks.len < 16 or toks.len <= self.last_saved_len) return;
-        const pol = self.ms_prefix.decodeEndSavePolicy(toks.len -| self.last_saved_len, 0);
+    fn saveDecodeEndIfNeeded(self: *GenericNativeRunner, slot: usize) void {
+        if (slot >= MAX_BATCH_SLOTS or !self.slot_prefill_done[slot]) return;
+        const toks = self.slot_tokens[slot].items;
+        if (toks.len < 16 or toks.len <= self.slot_last_saved_len[slot]) return;
+        const pol = self.ms_prefix.decodeEndSavePolicy(toks.len -| self.slot_last_saved_len[slot], self.engine.slidingBytesPerSlot());
         if (pol == .skip) return;
-        self.saveBoundary(toks, null, null, pol == .ram_and_l2) catch |err| {
-            std.log.warn("[generic_native] decode-end boundary save failed: {}", .{err});
+        self.saveBoundarySlot(slot, toks, null, null, pol == .ram_and_l2) catch |err| {
+            std.log.warn("[generic_native] slot {d} decode-end boundary save failed: {}", .{ slot, err });
         };
+    }
+
+    fn restoreMultiSlotPrefix(
+        self: *GenericNativeRunner,
+        slot: usize,
+        tokens: []const u32,
+        out_logits_f32: ?[]f32,
+        out_exact_tok: *?u32,
+    ) !usize {
+        out_exact_tok.* = null;
+        self.slot_prefill_done[slot] = false;
+        self.last_cached_tokens[slot] = 0;
+        self.slot_tokens[slot].clearRetainingCapacity();
+        self.slot_last_saved_len[slot] = 0;
+
+        _ = try self.engine.engagePagedKvSlot(slot);
+        const pkv = self.engine.pagedKvPtr() orelse return error.PagedKvInitFailed;
+        self.rt.syncQueue();
+
+        const ValidateCtx = struct { vocab: usize, need_logits: bool, prompt_len: usize };
+        const validateFn = struct {
+            fn ok(ctx: ValidateCtx, st: *const state_cache_mod.MatchedState) bool {
+                const parsed = parseGenericState(st.payload, ctx.vocab) orelse return false;
+                if (st.n_tokens == ctx.prompt_len) {
+                    return if (ctx.need_logits) parsed.logits_bytes.len == ctx.vocab * @sizeOf(f32) else parsed.has_nt;
+                }
+                return true;
+            }
+        }.ok;
+
+        const restored_opt = self.ms_prefix.restoreBoundary(
+            pkv,
+            slot,
+            tokens,
+            .{
+                .allow_exact = true,
+                .exact_required_flag = if (out_logits_f32 != null) state_cache_mod.FLAG_HAS_LOGITS else state_cache_mod.FLAG_HAS_FIRST_TOKEN,
+                .min_tokens = 16,
+                .allow_block_only_fallback = !self.engine.hasSlidingLayers(),
+            },
+            "generic_native",
+            ValidateCtx{ .vocab = self.vocab_size, .need_logits = out_logits_f32 != null, .prompt_len = tokens.len },
+            validateFn,
+        ) catch |err| blk_err: {
+            std.log.warn("[generic_native] slot {d} shared-paged prefix restore failed: {}", .{ slot, err });
+            break :blk_err null;
+        };
+
+        if (restored_opt) |r_val| {
+            var restored = r_val;
+            defer restored.deinit(self.allocator);
+            const matched = restored.state_hit.n_tokens;
+            var exact_tok: u32 = 0;
+            var ok = true;
+            if (!restored.block_only) {
+                const parsed = parseGenericState(restored.state_hit.payload, self.vocab_size) orelse unreachable;
+                pkv.unpackSessionTailBytes(slot, parsed.tail_bytes) catch {
+                    ok = false;
+                };
+                if (ok) {
+                    self.engine.restoreSlidingStateSlot(slot, parsed.sliding_bytes) catch {
+                        ok = false;
+                    };
+                }
+                if (!ok) pkv.resetSession(slot);
+                if (ok and matched == tokens.len) {
+                    if (out_logits_f32) |dst| {
+                        @memcpy(std.mem.sliceAsBytes(dst[0..self.vocab_size]), parsed.logits_bytes);
+                    }
+                    exact_tok = parsed.next_tok;
+                }
+            }
+            if (ok) {
+                self.engine.setSlotKvLen(slot, matched);
+                try self.slot_tokens[slot].appendSlice(self.allocator, tokens[0..matched]);
+                self.slot_last_saved_len[slot] = matched;
+                self.last_cached_tokens[slot] = matched;
+                if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
+                if (matched == tokens.len) {
+                    self.slot_prefill_done[slot] = true;
+                    out_exact_tok.* = exact_tok;
+                }
+                return matched;
+            }
+            self.engine.setSlotKvLen(slot, 0);
+            return 0;
+        }
+        pkv.resetSession(slot);
+        self.engine.setSlotKvLen(slot, 0);
+        return 0;
     }
 
     pub fn forwardTokens(self: *GenericNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokenSlice;
-        if (self.useMultiSlotPaged() and (self.pending_reset or self.engine.kv_len == 0)) {
+        if (self.useMultiSlotPaged() and (self.pending_reset or self.engine.slot_kv_lens[0] == 0)) {
             self.pending_reset = false;
-            self.prefill_done = false;
-            self.last_cached_tokens = 0;
-            self.active_tokens.clearRetainingCapacity();
-            self.last_saved_len = 0;
-
-            _ = try self.engine.engagePagedKvSlot(0);
-            const pkv = self.engine.pagedKvPtr() orelse return error.PagedKvInitFailed;
-            self.rt.syncQueue();
-
-            var run_tokens = tokens;
-            const ValidateCtx = struct { vocab: usize, need_logits: bool, prompt_len: usize };
-            const validateFn = struct {
-                fn ok(ctx: ValidateCtx, st: *const state_cache_mod.MatchedState) bool {
-                    const parsed = parseGenericState(st.payload, ctx.vocab) orelse return false;
-                    if (st.n_tokens == ctx.prompt_len) {
-                        return if (ctx.need_logits) parsed.logits_bytes.len == ctx.vocab * @sizeOf(f32) else parsed.has_nt;
-                    }
-                    return true;
-                }
-            }.ok;
-
-            const restored_opt = self.ms_prefix.restoreBoundary(
-                pkv,
-                0,
-                tokens,
-                .{
-                    .allow_exact = true,
-                    .exact_required_flag = if (out_logits_f32 != null) state_cache_mod.FLAG_HAS_LOGITS else state_cache_mod.FLAG_HAS_FIRST_TOKEN,
-                    .min_tokens = 16,
-                    .allow_block_only_fallback = !self.engine.hasSlidingLayers(),
-                },
-                "generic_native",
-                ValidateCtx{ .vocab = self.vocab_size, .need_logits = out_logits_f32 != null, .prompt_len = tokens.len },
-                validateFn,
-            ) catch |err| blk_err: {
-                std.log.warn("[generic_native] shared-paged prefix restore failed: {}", .{err});
-                break :blk_err null;
-            };
-
-            if (restored_opt) |r_val| {
-                var restored = r_val;
-                defer restored.deinit(self.allocator);
-                const matched = restored.state_hit.n_tokens;
-                var exact_tok: u32 = 0;
-                var ok = true;
-                if (!restored.block_only) {
-                    const parsed = parseGenericState(restored.state_hit.payload, self.vocab_size) orelse unreachable;
-                    pkv.unpackSessionTailBytes(0, parsed.tail_bytes) catch {
-                        ok = false;
-                    };
-                    if (ok) {
-                        self.engine.restoreSlidingState(parsed.sliding_bytes) catch {
-                            ok = false;
-                        };
-                    }
-                    if (!ok) pkv.resetSession(0);
-                    if (ok and matched == tokens.len) {
-                        if (out_logits_f32) |dst| {
-                            @memcpy(std.mem.sliceAsBytes(dst[0..self.vocab_size]), parsed.logits_bytes);
-                        }
-                        exact_tok = parsed.next_tok;
-                    }
-                }
-                if (ok) {
-                    self.engine.setSlotKvLen(0, matched);
-                    try self.active_tokens.appendSlice(self.allocator, tokens[0..matched]);
-                    self.last_saved_len = matched;
-                    self.last_cached_tokens = matched;
-                    if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
-                    if (matched == tokens.len) {
-                        self.prefill_done = true;
-                        self.spec.recordPrompt(tokens, exact_tok);
-                        return exact_tok;
-                    }
-                    run_tokens = tokens[matched..];
-                } else {
-                    self.engine.setSlotKvLen(0, 0);
-                }
-            } else {
-                pkv.resetSession(0);
-                self.engine.setSlotKvLen(0, 0);
+            var exact_tok: ?u32 = null;
+            const matched = try self.restoreMultiSlotPrefix(0, tokens, out_logits_f32, &exact_tok);
+            if (exact_tok) |ft| {
+                self.spec.recordPrompt(tokens, ft);
+                return ft;
             }
-
-            const next_tok = self.engine.forwardStep(run_tokens, null, out_logits_f32) catch |err| {
+            const run_tokens = tokens[matched..];
+            const next_tok = self.engine.forwardStepSlot(0, run_tokens, null, out_logits_f32) catch |err| {
                 self.engine.resetSlot(0);
-                self.active_tokens.clearRetainingCapacity();
+                self.slot_tokens[0].clearRetainingCapacity();
                 return err;
             };
-            try self.active_tokens.appendSlice(self.allocator, run_tokens);
-            self.prefill_done = true;
-            self.saveBoundary(tokens, next_tok, out_logits_f32, true) catch |err| {
-                std.log.warn("[generic_native] prompt-end boundary save failed: {}", .{err});
+            try self.slot_tokens[0].appendSlice(self.allocator, run_tokens);
+            self.slot_prefill_done[0] = true;
+            self.saveBoundarySlot(0, tokens, next_tok, out_logits_f32, true) catch |err| {
+                std.log.warn("[generic_native] slot 0 prompt-end boundary save failed: {}", .{err});
             };
             self.spec.recordPrompt(tokens, next_tok);
             return next_tok;
         }
 
-        const next_tok = try self.engine.forwardStep(tokens, null, out_logits_f32);
+        const next_tok = try self.engine.forwardStepSlot(0, tokens, null, out_logits_f32);
         if (self.useMultiSlotPaged()) {
-            try self.active_tokens.appendSlice(self.allocator, tokens);
+            try self.slot_tokens[0].appendSlice(self.allocator, tokens);
         }
         if (self.engine.kv_len == tokens.len) {
             self.spec.recordPrompt(tokens, next_tok);
@@ -385,12 +448,119 @@ pub const GenericNativeRunner = struct {
         return next_tok;
     }
 
-    /// Lossless Dual-SAM speculative step with exact O(1) KV rollback on mismatch.
-    pub fn stepSpeculative(self: *GenericNativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
+    pub fn prefillSlot(self: *GenericNativeRunner, slot: usize, tokens: []const u32) !u32 {
+        if (tokens.len == 0) return error.EmptyTokenSlice;
+        if (slot == 0) {
+            try self.reset();
+            return self.forwardTokens(tokens, null);
+        }
+        if (slot >= MAX_BATCH_SLOTS or !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
+        var exact_tok: ?u32 = null;
+        const matched = try self.restoreMultiSlotPrefix(slot, tokens, null, &exact_tok);
+        const sp = self.ensureSlotSpec(slot);
+        sp.reset();
+        if (exact_tok) |ft| {
+            sp.recordPrompt(tokens, ft);
+            return ft;
+        }
+        const run_tokens = tokens[matched..];
+        const next_tok = self.engine.forwardStepSlot(slot, run_tokens, null, null) catch |err| {
+            self.engine.resetSlot(slot);
+            self.slot_tokens[slot].clearRetainingCapacity();
+            return err;
+        };
+        try self.slot_tokens[slot].appendSlice(self.allocator, run_tokens);
+        self.slot_prefill_done[slot] = true;
+        self.saveBoundarySlot(slot, tokens, next_tok, null, true) catch |err| {
+            std.log.warn("[generic_native] slot {d} prompt-end boundary save failed: {}", .{ slot, err });
+        };
+        sp.recordPrompt(tokens, next_tok);
+        return next_tok;
+    }
+
+    pub fn prefillSlotChunk(
+        self: *GenericNativeRunner,
+        slot: usize,
+        full_prompt: []const u32,
+        cur_off: usize,
+        max_chunk: usize,
+        out_consumed: *usize,
+        out_first_token: *u32,
+    ) !bool {
+        if (slot >= MAX_BATCH_SLOTS or full_prompt.len == 0) return error.InvalidBatchSlot;
+        if (slot > 0 and !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
+        if (cur_off >= full_prompt.len) return error.InvalidBatchSlot;
+        var off = cur_off;
+        if (off == 0) {
+            if (slot == 0) {
+                try self.reset();
+                self.pending_reset = false;
+            }
+            const sp = self.ensureSlotSpec(slot);
+            sp.reset();
+            if (self.useMultiSlotPaged()) {
+                var exact_tok: ?u32 = null;
+                const matched = try self.restoreMultiSlotPrefix(slot, full_prompt, null, &exact_tok);
+                if (exact_tok) |ft| {
+                    sp.recordPrompt(full_prompt, ft);
+                    out_consumed.* = full_prompt.len;
+                    out_first_token.* = ft;
+                    return true;
+                }
+                off = matched;
+            }
+        }
+        const rem = full_prompt.len - off;
+        const step = @min(@max(max_chunk, 1), rem);
+        const is_last = (off + step == full_prompt.len);
+        const chunk = full_prompt[off .. off + step];
+        const next_tok = self.engine.forwardStepSlot(slot, chunk, null, null) catch |err| {
+            self.engine.resetSlot(slot);
+            self.slot_tokens[slot].clearRetainingCapacity();
+            return err;
+        };
+        if (self.useMultiSlotPaged()) {
+            try self.slot_tokens[slot].appendSlice(self.allocator, chunk);
+        }
+        out_consumed.* = off + step;
+        if (!is_last) return false;
+
+        self.slot_prefill_done[slot] = true;
+        if (self.useMultiSlotPaged()) {
+            self.saveBoundarySlot(slot, full_prompt, next_tok, null, true) catch |err| {
+                std.log.warn("[generic_native] slot {d} chunked prompt-end save failed: {}", .{ slot, err });
+            };
+        }
+        self.ensureSlotSpec(slot).recordPrompt(full_prompt, next_tok);
+        out_first_token.* = next_tok;
+        return true;
+    }
+
+    fn stepSpeculativeSlot(
+        self: *GenericNativeRunner,
+        slot: usize,
+        anchor_tok: u32,
+        params_opt: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
         if (out_tokens.len == 0) return 0;
-        if (self.spec.max_nodes == 0) {
-            const next_tok = try self.engine.forwardStep(&.{anchor_tok}, null, null);
-            if (self.useMultiSlotPaged()) try self.active_tokens.append(self.allocator, anchor_tok);
+        if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
+        if (slot > 0 and !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
+        const sp = self.ensureSlotSpec(slot);
+        if (params_opt) |params| {
+            if (params.temperature > 0.0) {
+                const logits = try sp.ensureLogitsScratch(self.vocab_size);
+                _ = try self.engine.forwardStepSlot(slot, &.{anchor_tok}, null, logits);
+                if (self.useMultiSlotPaged()) try self.slot_tokens[slot].append(self.allocator, anchor_tok);
+                const tok = sampling.sampleFastF32(logits, params.temperature, params.top_k, params.top_p, params.rand);
+                out_tokens[0] = tok;
+                sp.recordTokens(&.{tok});
+                return 1;
+            }
+        }
+        if (sp.max_nodes == 0) {
+            const next_tok = try self.engine.forwardStepSlot(slot, &.{anchor_tok}, null, null);
+            if (self.useMultiSlotPaged()) try self.slot_tokens[slot].append(self.allocator, anchor_tok);
             out_tokens[0] = next_tok;
             return 1;
         }
@@ -398,7 +568,7 @@ pub const GenericNativeRunner = struct {
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
         const spec_cap = @min(@min(out_tokens.len, 16), @max(self.engine.plan.max_sliding_chunk, @as(usize, 1)));
-        const n_draft = self.spec.queryWideBypass(
+        const n_draft = sp.queryWideBypass(
             &draft_toks,
             &draft_pars,
             spec_cap,
@@ -407,11 +577,11 @@ pub const GenericNativeRunner = struct {
             spec_mod.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
         );
         if (n_draft == 0) {
-            const next_tok = try self.engine.forwardStep(&.{anchor_tok}, null, null);
-            if (self.useMultiSlotPaged()) try self.active_tokens.append(self.allocator, anchor_tok);
+            const next_tok = try self.engine.forwardStepSlot(slot, &.{anchor_tok}, null, null);
+            if (self.useMultiSlotPaged()) try self.slot_tokens[slot].append(self.allocator, anchor_tok);
             out_tokens[0] = next_tok;
-            self.spec.recordTokens(&.{next_tok});
-            self.spec.observeRound(false, 0, 0);
+            sp.recordTokens(&.{next_tok});
+            sp.observeRound(false, 0, 0);
             return 1;
         }
 
@@ -419,11 +589,10 @@ pub const GenericNativeRunner = struct {
         verify_ids[0] = anchor_tok;
         @memcpy(verify_ids[1 .. 1 + n_draft], draft_toks[0..n_draft]);
 
-        const kv_before = self.engine.kv_len;
+        const kv_before = self.engine.slot_kv_lens[slot];
         var argmax_ids: [16]i32 = undefined;
-        _ = try self.engine.forwardStep(verify_ids[0 .. 1 + n_draft], argmax_ids[0 .. 1 + n_draft], null);
+        _ = try self.engine.forwardStepSlot(slot, verify_ids[0 .. 1 + n_draft], argmax_ids[0 .. 1 + n_draft], null);
 
-        // Linear chain greedy verification: accept matching prefix + 1 bonus token.
         var acc_len: usize = 0;
         for (0..1 + n_draft) |i| {
             const pred: u32 = @intCast(argmax_ids[i]);
@@ -431,12 +600,16 @@ pub const GenericNativeRunner = struct {
             acc_len += 1;
             if (i == n_draft or pred != draft_toks[i]) break;
         }
-        // Roll back rejected speculative KV tail so KV holds only committed positions.
-        self.engine.rollbackKv(kv_before + acc_len);
-        if (self.useMultiSlotPaged()) try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
-        self.spec.recordTokens(out_tokens[0..acc_len]);
-        self.spec.observeRound(true, n_draft, acc_len - 1);
+        self.engine.rollbackKvSlot(slot, kv_before + acc_len);
+        if (self.useMultiSlotPaged()) try self.slot_tokens[slot].appendSlice(self.allocator, verify_ids[0..acc_len]);
+        sp.recordTokens(out_tokens[0..acc_len]);
+        sp.observeRound(true, n_draft, acc_len - 1);
         return acc_len;
+    }
+
+    /// Lossless Dual-SAM speculative step with exact O(1) KV rollback on mismatch.
+    pub fn stepSpeculative(self: *GenericNativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
+        return self.stepSpeculativeSlot(0, anchor_tok, null, out_tokens);
     }
 
     /// Sampled step (`temperature > 0`) backed by exact FP32 logits from `DmlxGraphEngine`.
@@ -446,17 +619,32 @@ pub const GenericNativeRunner = struct {
         params: generation.NativeSampleParams,
         out_tokens: []u32,
     ) !usize {
-        if (out_tokens.len == 0) return 0;
-        if (params.temperature <= 0.0) {
-            return self.stepSpeculative(anchor_tok, out_tokens);
+        return self.stepSpeculativeSlot(0, anchor_tok, params, out_tokens);
+    }
+
+    pub fn stepBatchSpeculative(
+        self: *GenericNativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
+        out_counts: []usize,
+    ) !void {
+        for (active_slots, 0..) |slot, i| {
+            out_counts[i] = try self.stepSpeculativeSlot(slot, anchors[i], null, &out_tokens[i]);
         }
-        const logits = try self.spec.ensureLogitsScratch(self.vocab_size);
-        _ = try self.engine.forwardStep(&.{anchor_tok}, null, logits);
-        if (self.useMultiSlotPaged()) try self.active_tokens.append(self.allocator, anchor_tok);
-        const tok = sampling.sampleFastF32(logits, params.temperature, params.top_k, params.top_p, params.rand);
-        out_tokens[0] = tok;
-        self.spec.recordTokens(&.{tok});
-        return 1;
+    }
+
+    pub fn stepBatchSpeculativeSampled(
+        self: *GenericNativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][generation.MAX_NATIVE_SPEC_EMIT]u32,
+        out_counts: []usize,
+    ) !void {
+        for (active_slots, 0..) |slot, i| {
+            out_counts[i] = try self.stepSpeculativeSlot(slot, anchors[i], params[i], &out_tokens[i]);
+        }
     }
 
     fn configureSpeculativeHook(raw_runner: *anyopaque, _: std.mem.Allocator, speculative_mtp: ?usize) bool {
@@ -469,7 +657,11 @@ pub const GenericNativeRunner = struct {
             runner.disableSpeculative();
             return false;
         }
-        runner.spec.setMaxNodes(@min(depth, 15));
+        const eff = @min(depth, 15);
+        runner.spec.setMaxNodes(eff);
+        for (&runner.extra_specs) |*sp_opt| {
+            if (sp_opt.*) |*sp| sp.setMaxNodes(eff);
+        }
         return true;
     }
 
@@ -481,29 +673,29 @@ pub const GenericNativeRunner = struct {
         stop_protocol: generation.StopProtocol,
     ) !generation.ModelVTable {
         runner.bindModelPath(model_path);
-        const Adapter = adapter_mod.NativeModelAdapter(GenericNativeRunner, void, .{
+        const l0 = recipe.layers[0];
+        const mc = generation.ModelConfig{
+            .num_layers = recipe.layers.len,
+            .num_kv_heads = l0.n_kv_heads,
+            .head_dim = l0.head_dim,
+            .vocab_size = recipe.vocab_size,
+            .hidden_size = recipe.hidden_size,
+            .max_position_embeddings = recipe.max_seq_len,
+        };
+        if (runner.useMultiSlotPaged()) {
+            const AdapterMulti = adapter_mod.NativeModelAdapter(GenericNativeRunner, void, .{
+                .max_batch_slots = MAX_BATCH_SLOTS,
+                .paged_kv_offload = true,
+                .configure_speculative = &configureSpeculativeHook,
+            });
+            return AdapterMulti.createVTableWithStopProtocol(allocator, runner, model_path, {}, null, null, stop_protocol, mc);
+        }
+        const AdapterSingle = adapter_mod.NativeModelAdapter(GenericNativeRunner, void, .{
             .max_batch_slots = 1,
             .paged_kv_offload = true,
             .configure_speculative = &configureSpeculativeHook,
         });
-        const l0 = recipe.layers[0];
-        return Adapter.createVTableWithStopProtocol(
-            allocator,
-            runner,
-            model_path,
-            {},
-            null,
-            null,
-            stop_protocol,
-            .{
-                .num_layers = recipe.layers.len,
-                .num_kv_heads = l0.n_kv_heads,
-                .head_dim = l0.head_dim,
-                .vocab_size = recipe.vocab_size,
-                .hidden_size = recipe.hidden_size,
-                .max_position_embeddings = recipe.max_seq_len,
-            },
-        );
+        return AdapterSingle.createVTableWithStopProtocol(allocator, runner, model_path, {}, null, null, stop_protocol, mc);
     }
 };
 
@@ -787,4 +979,197 @@ test "GenericNativeRunner shared PagedKvStore RAM prefix hit, pure-block fallbac
     try std.testing.expectEqual(@as(usize, 275), r2.lastCachedPromptTokens(0));
     try std.testing.expectEqual(ref_ext2_tok, got_ext2_tok);
     for (0..V) |v| try std.testing.expectApproxEqAbs(ref_ext2_logits[v], got_ext2_logits[v], 2e-2);
+}
+
+test "GenericNativeRunner multi-slot shared PagedKvStore cross-slot hit, hybrid sliding isolation, and batch decode parity" {
+    if (!runtime_config.pagedKvEnabled()) return;
+    const alloc = std.testing.allocator;
+    const tmp_path = "/tmp/dmlx_test_generic_runner_multislot.safetensors";
+    defer _ = std.c.unlink(tmp_path);
+
+    const H: usize = 128;
+    const I: usize = 256;
+    const NH: usize = 2;
+    const NKV: usize = 1;
+    const HD: usize = 128;
+    const V: usize = 32;
+    const tf = @import("toy_model_fixture.zig");
+
+    var prng = std.Random.DefaultPrng.init(0x6E1E_5107);
+    const rng = prng.random();
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.35);
+    defer alloc.free(emb);
+    const ones_h = try alloc.alloc(f32, H);
+    defer alloc.free(ones_h);
+    @memset(ones_h, 1.0);
+
+    {
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, ones_h);
+        for (0..2) |li| {
+            const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.14);
+            defer alloc.free(wq);
+            const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.14);
+            defer alloc.free(wk);
+            const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.14);
+            defer alloc.free(wv);
+            const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.14);
+            defer alloc.free(wo);
+            const wg = try tf.makeRandVec(alloc, rng, I * H, 0.14);
+            defer alloc.free(wg);
+            const wu = try tf.makeRandVec(alloc, rng, I * H, 0.14);
+            defer alloc.free(wu);
+            const wd = try tf.makeRandVec(alloc, rng, H * I, 0.14);
+            defer alloc.free(wd);
+
+            var name_buf: [96]u8 = undefined;
+            try sb.addF32(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.input_layernorm.weight", .{li}), &.{H}, ones_h);
+            try sb.addF32(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.post_attention_layernorm.weight", .{li}), &.{H}, ones_h);
+            try sb.addBf16(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ NH * HD, H }, wq);
+            try sb.addBf16(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ NKV * HD, H }, wk);
+            try sb.addBf16(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ NKV * HD, H }, wv);
+            try sb.addBf16(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ H, NH * HD }, wo);
+            try sb.addBf16(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ I, H }, wg);
+            try sb.addBf16(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ I, H }, wu);
+            try sb.addBf16(try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ H, I }, wd);
+        }
+        try sb.writeToFile(tmp_path);
+    }
+
+    const lr = [_]graph_mod.LayerRecipe{
+        .{ .n_heads = NH, .n_kv_heads = NKV, .head_dim = HD, .intermediate_size = I, .rope_dim = HD, .sliding_window = 32 },
+        .{ .n_heads = NH, .n_kv_heads = NKV, .head_dim = HD, .intermediate_size = I, .rope_dim = HD, .sliding_window = 0 },
+    };
+    const recipe = graph_mod.ModelRecipe{
+        .arch_name = "generic_hybrid_ms_toy",
+        .vocab_size = V,
+        .hidden_size = H,
+        .max_seq_len = 8192,
+        .tie_word_embeddings = true,
+        .layers = &lr,
+    };
+
+    var p_sys: [37]u32 = undefined;
+    for (&p_sys, 0..) |*t, i| t.* = @intCast((i * 3 + 1) % V);
+    var p_a: [45]u32 = undefined;
+    @memcpy(p_a[0..37], &p_sys);
+    for (37..45) |i| p_a[i] = @intCast((i * 5 + 2) % V);
+    var p_b: [43]u32 = undefined;
+    @memcpy(p_b[0..37], &p_sys);
+    for (37..43) |i| p_b[i] = @intCast((i * 7 + 4) % V);
+
+    // Reference greedy decode (single-slot, no prefix cache) for p_a and p_b.
+    const ref_r = try GenericNativeRunner.init(alloc, tmp_path, recipe);
+    defer ref_r.deinit();
+    ref_r.configureKvQuant(8, 8192);
+    ref_r.configurePrefixCache(0, 0);
+    var ref_a: [5]u32 = undefined;
+    ref_a[0] = try ref_r.forwardTokens(&p_a, null);
+    for (1..ref_a.len) |i| ref_a[i] = try ref_r.forwardTokens(&.{ref_a[i - 1]}, null);
+    try ref_r.reset();
+    var ref_b: [5]u32 = undefined;
+    ref_b[0] = try ref_r.forwardTokens(&p_b, null);
+    for (1..ref_b.len) |i| ref_b[i] = try ref_r.forwardTokens(&.{ref_b[i - 1]}, null);
+
+    // Multi-slot VTable with NativeBatchOps enabled (max_slots == 4).
+    const stop = [_]u32{0};
+    const runner = try GenericNativeRunner.init(alloc, tmp_path, recipe);
+    errdefer runner.deinit();
+    runner.configureKvQuant(8, 8192);
+    var vt = try GenericNativeRunner.intoVTableWithRunner(alloc, tmp_path, runner, recipe, .{
+        .stop_tokens = &stop,
+        .tool_protocol = .standard_xml,
+    });
+    defer vt.deinit(vt.ptr, alloc);
+
+    const batch = vt.native_decode.?.batch orelse return error.ExpectedMultiSlotBatchOps;
+    try std.testing.expectEqual(@as(usize, GenericNativeRunner.MAX_BATCH_SLOTS), batch.max_slots);
+
+    // Warm shared prefix on slot 0, then concurrently prefill slot 0 (p_a) and slot 1 (p_b).
+    _ = try batch.prefillSlot(vt.ptr, 0, &p_sys);
+    var got_a: [5]u32 = undefined;
+    var got_b: [5]u32 = undefined;
+    got_a[0] = try batch.prefillSlot(vt.ptr, 0, &p_a);
+    try std.testing.expectEqual(@as(usize, p_sys.len), runner.lastCachedPromptTokens(0));
+    got_b[0] = try batch.prefillSlot(vt.ptr, 1, &p_b);
+    try std.testing.expectEqual(@as(usize, p_sys.len), runner.lastCachedPromptTokens(1));
+    try std.testing.expectEqual(ref_a[0], got_a[0]);
+    try std.testing.expectEqual(ref_b[0], got_b[0]);
+
+    // Step slots 0 and 1 concurrently via NativeBatchOps.stepBatchSpeculative.
+    var pos_a: usize = 1;
+    var pos_b: usize = 1;
+    var anc_a = got_a[0];
+    var anc_b = got_b[0];
+    while (pos_a < got_a.len or pos_b < got_b.len) {
+        var active: [2]usize = undefined;
+        var anchors: [2]u32 = undefined;
+        var n_act: usize = 0;
+        if (pos_a < got_a.len) {
+            active[n_act] = 0;
+            anchors[n_act] = anc_a;
+            n_act += 1;
+        }
+        if (pos_b < got_b.len) {
+            active[n_act] = 1;
+            anchors[n_act] = anc_b;
+            n_act += 1;
+        }
+        var out_toks: [2][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        var out_cnts: [2]usize = undefined;
+        try batch.stepBatchSpeculative(vt.ptr, active[0..n_act], anchors[0..n_act], out_toks[0..n_act], out_cnts[0..n_act]);
+        for (0..n_act) |idx| {
+            try std.testing.expect(out_cnts[idx] >= 1);
+            if (active[idx] == 0) {
+                for (0..out_cnts[idx]) |j| {
+                    if (pos_a < got_a.len) {
+                        got_a[pos_a] = out_toks[idx][j];
+                        pos_a += 1;
+                    }
+                }
+                anc_a = out_toks[idx][out_cnts[idx] - 1];
+            } else {
+                for (0..out_cnts[idx]) |j| {
+                    if (pos_b < got_b.len) {
+                        got_b[pos_b] = out_toks[idx][j];
+                        pos_b += 1;
+                    }
+                }
+                anc_b = out_toks[idx][out_cnts[idx] - 1];
+            }
+        }
+    }
+    try std.testing.expectEqualSlices(u32, &ref_a, &got_a);
+    try std.testing.expectEqualSlices(u32, &ref_b, &got_b);
+
+    // Chunked prefill on slot 2 + sampled batch step + release & idle memory reclamation.
+    const prefill_chunk = batch.prefillSlotChunk.?;
+    var off: usize = 0;
+    var first_c: u32 = 0;
+    var done = false;
+    while (!done) {
+        done = try prefill_chunk(vt.ptr, 2, &p_b, off, 3, &off, &first_c);
+    }
+    try std.testing.expectEqual(p_b.len, off);
+    try std.testing.expectEqual(ref_b[0], first_c);
+
+    var sample_prng = std.Random.DefaultPrng.init(0x5A11_7E01);
+    const sampled_fn = batch.stepBatchSpeculativeSampled.?;
+    var s_out: [1][generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+    var s_cnt: [1]usize = undefined;
+    try sampled_fn(vt.ptr, &.{2}, &.{first_c}, &.{.{
+        .temperature = 0.7,
+        .top_k = 8,
+        .top_p = 0.9,
+        .rand = sample_prng.random(),
+    }}, &s_out, &s_cnt);
+    try std.testing.expectEqual(@as(usize, 1), s_cnt[0]);
+    try std.testing.expect(s_out[0][0] < V);
+
+    batch.releaseSlot(vt.ptr, 2);
+    batch.releaseSlot(vt.ptr, 1);
+    batch.releaseSlot(vt.ptr, 0);
+    _ = vt.lifecycle.?.reclaimIdleMemory.?(vt.ptr);
 }

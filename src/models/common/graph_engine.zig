@@ -204,8 +204,17 @@ const LayerWeights = struct {
     shared_down_proj: nw.NativeLinear = .{},
     shared_expert_gate: nw.NativeLinear = .{},
     kv: kv_cache.KvLayer = .{},
+    sliding_extra: [GRAPH_MAX_SLOTS - 1]kv_cache.KvLayer = @splat(.{}),
     global_idx: i32 = -1,
     layer_scalar: f32 = 1.0,
+
+    fn kvForSlot(self: *LayerWeights, slot: usize) *kv_cache.KvLayer {
+        return if (slot == 0) &self.kv else &self.sliding_extra[slot - 1];
+    }
+
+    fn kvConstForSlot(self: *const LayerWeights, slot: usize) *const kv_cache.KvLayer {
+        return if (slot == 0) &self.kv else &self.sliding_extra[slot - 1];
+    }
 
     fn deinit(self: *LayerWeights, rt: *MetalRuntime) void {
         rt.freeBuf(&self.input_norm);
@@ -231,6 +240,10 @@ const LayerWeights = struct {
         self.shared_expert_gate.deinit(rt);
         unregisterKvResidency(rt, &self.kv);
         self.kv.deinit();
+        for (&self.sliding_extra) |*skv| {
+            unregisterKvResidency(rt, skv);
+            skv.deinit();
+        }
     }
 };
 
@@ -835,62 +848,142 @@ pub const DmlxGraphEngine = struct {
         if (slot == 0) self.kv_len = new_len;
     }
 
-    /// Captures all sliding-window ring `KvLayer` buffers into a contiguous host slice.
-    pub fn captureSlidingState(self: *DmlxGraphEngine, allocator: std.mem.Allocator) ![]u8 {
-        if (self.num_sliding == 0) return &.{};
+    pub fn isSlotSlidingAllocated(self: *const DmlxGraphEngine, slot: usize) bool {
+        if (slot >= GRAPH_MAX_SLOTS or self.num_sliding == 0) return true;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0) continue;
+            return lw.kvConstForSlot(slot).k_data != null;
+        }
+        return true;
+    }
+
+    pub fn slidingBytesPerSlot(self: *const DmlxGraphEngine) usize {
+        if (self.num_sliding == 0) return 0;
+        var total: usize = 0;
+        for (self.layers) |*lw| {
+            if (lw.global_idx >= 0) continue;
+            total +|= lw.kv.allocatedBytes();
+        }
+        return total;
+    }
+
+    fn ensureSlidingSlotAllocated(self: *DmlxGraphEngine, slot: usize) !void {
+        if (slot == 0 or slot >= GRAPH_MAX_SLOTS or self.num_sliding == 0) return;
+        const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
+        var any = false;
+        for (self.recipe.layers, 0..) |lr, li| {
+            const lw = &self.layers[li];
+            if (lw.global_idx >= 0) continue;
+            const dst = lw.kvForSlot(slot);
+            if (dst.k_data != null) continue;
+            const eff_sw = effectiveSlidingWindow(lr.sliding_window, self.plan.max_kv_cap);
+            const cap: i32 = @intCast(slidingRingCap(eff_sw, self.plan.max_kv_cap));
+            var kv = try kv_cache.KvLayer.alloc(
+                dev,
+                .bf16,
+                @intCast(lr.n_kv_heads),
+                cap,
+                @intCast(lr.head_dim),
+                1,
+                null,
+                null,
+            );
+            kv.sliding_window = @intCast(eff_sw);
+            registerKvResidency(self.rt, &kv);
+            dst.* = kv;
+            any = true;
+        }
+        if (any) self.rt.residencyCommit();
+    }
+
+    /// Captures all sliding-window ring `KvLayer` buffers for `slot` into a contiguous host slice.
+    pub fn captureSlidingStateSlot(self: *DmlxGraphEngine, slot: usize, allocator: std.mem.Allocator) ![]u8 {
+        if (slot >= GRAPH_MAX_SLOTS or self.num_sliding == 0) return &.{};
         self.rt.syncQueue();
         var total: usize = 0;
         for (self.layers) |*lw| {
             if (lw.global_idx >= 0) continue;
-            const kb = shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?);
-            const vb = shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
+            const kv = lw.kvConstForSlot(slot);
+            const kb = shim.c_api.dmlx_mtl_buf_length(kv.k_data orelse return error.InvalidSlidingStateSize);
+            const vb = shim.c_api.dmlx_mtl_buf_length(kv.v_data orelse return error.InvalidSlidingStateSize);
             total += kb + vb;
         }
         const out = try allocator.alloc(u8, total);
         var pos: usize = 0;
         for (self.layers) |*lw| {
             if (lw.global_idx >= 0) continue;
-            const kb = shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?);
-            const vb = shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
-            vc.copyFromBuf(out[pos .. pos + kb], lw.kv.k_data, 0);
+            const kv = lw.kvConstForSlot(slot);
+            const kb = shim.c_api.dmlx_mtl_buf_length(kv.k_data.?);
+            const vb = shim.c_api.dmlx_mtl_buf_length(kv.v_data.?);
+            vc.copyFromBuf(out[pos .. pos + kb], kv.k_data, 0);
             pos += kb;
-            vc.copyFromBuf(out[pos .. pos + vb], lw.kv.v_data, 0);
+            vc.copyFromBuf(out[pos .. pos + vb], kv.v_data, 0);
             pos += vb;
         }
         return out;
     }
 
-    /// Restores sliding-window ring `KvLayer` buffers from a slice captured by `captureSlidingState`.
-    pub fn restoreSlidingState(self: *DmlxGraphEngine, data: []const u8) !void {
+    pub fn captureSlidingState(self: *DmlxGraphEngine, allocator: std.mem.Allocator) ![]u8 {
+        return self.captureSlidingStateSlot(0, allocator);
+    }
+
+    /// Restores sliding-window ring `KvLayer` buffers for `slot` from a slice captured by `captureSlidingStateSlot`.
+    pub fn restoreSlidingStateSlot(self: *DmlxGraphEngine, slot: usize, data: []const u8) !void {
+        if (slot >= GRAPH_MAX_SLOTS) return error.InvalidBatchSlot;
         if (self.num_sliding == 0) {
             if (data.len != 0) return error.InvalidSlidingStateSize;
             return;
         }
+        try self.ensureSlidingSlotAllocated(slot);
         self.rt.syncQueue();
         var expected: usize = 0;
         for (self.layers) |*lw| {
             if (lw.global_idx >= 0) continue;
-            expected += shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?) + shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
+            const kv = lw.kvConstForSlot(slot);
+            expected += shim.c_api.dmlx_mtl_buf_length(kv.k_data.?) + shim.c_api.dmlx_mtl_buf_length(kv.v_data.?);
         }
         if (data.len != expected) return error.InvalidSlidingStateSize;
         var pos: usize = 0;
         for (self.layers) |*lw| {
             if (lw.global_idx >= 0) continue;
-            const kb = shim.c_api.dmlx_mtl_buf_length(lw.kv.k_data.?);
-            const vb = shim.c_api.dmlx_mtl_buf_length(lw.kv.v_data.?);
-            vc.copyToBuf(lw.kv.k_data, 0, data[pos .. pos + kb]);
+            const kv = lw.kvForSlot(slot);
+            const kb = shim.c_api.dmlx_mtl_buf_length(kv.k_data.?);
+            const vb = shim.c_api.dmlx_mtl_buf_length(kv.v_data.?);
+            vc.copyToBuf(kv.k_data, 0, data[pos .. pos + kb]);
             pos += kb;
-            vc.copyToBuf(lw.kv.v_data, 0, data[pos .. pos + vb]);
+            vc.copyToBuf(kv.v_data, 0, data[pos .. pos + vb]);
             pos += vb;
         }
     }
 
+    pub fn restoreSlidingState(self: *DmlxGraphEngine, data: []const u8) !void {
+        return self.restoreSlidingStateSlot(0, data);
+    }
+
     pub fn reclaimIdle(self: *DmlxGraphEngine) usize {
         self.rt.syncQueue();
-        if (self.paged_kv) |pkv| {
-            return pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
+        var freed: usize = 0;
+        var any_unreg = false;
+        for (1..GRAPH_MAX_SLOTS) |s| {
+            if (self.slot_kv_lens[s] != 0) continue;
+            for (self.layers) |*lw| {
+                if (lw.sliding_extra[s - 1].k_data == null) continue;
+                freed += lw.sliding_extra[s - 1].allocatedBytes();
+                unregisterKvResidency(self.rt, &lw.sliding_extra[s - 1]);
+                any_unreg = true;
+            }
         }
-        return 0;
+        if (any_unreg) {
+            self.rt.residencyCommit();
+            for (1..GRAPH_MAX_SLOTS) |s| {
+                if (self.slot_kv_lens[s] != 0) continue;
+                for (self.layers) |*lw| lw.sliding_extra[s - 1].deinit();
+            }
+        }
+        if (self.paged_kv) |pkv| {
+            freed += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
+        }
+        return freed;
     }
 
     fn releaseInternalResources(self: *DmlxGraphEngine) void {
@@ -1073,9 +1166,15 @@ pub const DmlxGraphEngine = struct {
         }
         self.paged_kv_engaged = false;
         self.paged_kv_engaged_mask = 0;
-        for (self.layers) |*lw| unregisterKvResidency(self.rt, &lw.kv);
+        for (self.layers) |*lw| {
+            unregisterKvResidency(self.rt, &lw.kv);
+            for (&lw.sliding_extra) |*skv| unregisterKvResidency(self.rt, skv);
+        }
         self.rt.residencyCommit();
-        for (self.layers) |*lw| lw.kv.deinit();
+        for (self.layers) |*lw| {
+            lw.kv.deinit();
+            for (&lw.sliding_extra) |*skv| skv.deinit();
+        }
         self.kv_bits = eff;
         self.kv_len = 0;
         self.slot_kv_lens = @splat(0);
@@ -1247,6 +1346,7 @@ pub const DmlxGraphEngine = struct {
             paged_old_sealed = kv_u >> 4;
             paged_new_blks = ((kv_u + @as(u32, @intCast(S))) >> 4) - paged_old_sealed;
             if (paged_new_blks > 0) try pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks);
+            if (slot > 0 and self.num_sliding > 0) try self.ensureSlidingSlotAllocated(slot);
         } else {
             if (slot != 0) return error.InvalidBatchSlot;
             try self.ensureKvCap(cur_kv_len + S);
@@ -1309,7 +1409,7 @@ pub const DmlxGraphEngine = struct {
         for (self.recipe.layers, 0..) |lr, li| {
             const lw = &self.layers[li];
             const use_paged_layer = use_paged_kv and lw.global_idx >= 0;
-            const kv = &lw.kv;
+            const kv = lw.kvForSlot(slot);
             const kv_fmt_u: u32 = @intCast(@intFromEnum(kv.format));
             const is_sl_u: u32 = if (kv.is_sliding != 0) 1 else 0;
             const k_meta_buf = kv.k_meta orelse self.dummy_norm.raw.mtl_buf;
@@ -1437,7 +1537,7 @@ pub const DmlxGraphEngine = struct {
                     v_meta_buf,
                     GraphRopeKvParams{
                         .S = @intCast(S),
-                        .pos_start = @intCast(self.kv_len),
+                        .pos_start = @intCast(cur_kv_len),
                         .n_heads = @intCast(lr.n_heads),
                         .n_kv_heads = @intCast(lr.n_kv_heads),
                         .head_dim = @intCast(lr.head_dim),
@@ -1469,7 +1569,7 @@ pub const DmlxGraphEngine = struct {
                         .v_meta = kv.v_meta,
                         .kv_is_q8 = if (kv.format == .q8_gs32) 1 else 0,
                         .S = @intCast(S),
-                        .old_kv_len = @intCast(self.kv_len),
+                        .old_kv_len = @intCast(cur_kv_len),
                         .kv_cap = @intCast(kv.kv_cap),
                         .n_heads = @intCast(lr.n_heads),
                         .n_kv_heads = @intCast(lr.n_kv_heads),
@@ -1490,7 +1590,7 @@ pub const DmlxGraphEngine = struct {
                         self.b_attn_out.raw.mtl_buf,
                         GraphAttnParams{
                             .S = @intCast(S),
-                            .old_kv_len = @intCast(self.kv_len),
+                            .old_kv_len = @intCast(cur_kv_len),
                             .kv_cap = @intCast(kv.kv_cap),
                             .n_heads = @intCast(lr.n_heads),
                             .n_kv_heads = @intCast(lr.n_kv_heads),
