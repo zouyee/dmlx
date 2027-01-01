@@ -7,7 +7,7 @@
 const std = @import("std");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
-const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
+const image_common = @import("../../vision/image_common.zig");
 pub const config_mod = @import("config.zig");
 pub const native_runner_mod = @import("native_runner.zig");
 pub const vision_native_mod = @import("vision_native.zig");
@@ -75,8 +75,8 @@ fn visionInspectImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageI
     var img = try vis_mixin.loadImageBytes(self.allocator, image);
     defer img.deinit(self.allocator);
     const raw_bytes = img.slice;
-    const dims = try qwen38_preprocess.readImageDimensions(raw_bytes);
-    const resized = try qwen38_preprocess.smartResize(
+    const dims = try image_common.readImageDimensions(raw_bytes);
+    const resized = try image_common.smartResize(
         @intCast(dims.height),
         @intCast(dims.width),
         factor,
@@ -105,10 +105,10 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
     defer img.deinit(self.allocator);
     const raw_bytes = img.slice;
 
-    var dec = try qwen38_preprocess.decodeRgbBytes(raw_bytes);
+    var dec = try image_common.decodeRgbBytes(raw_bytes);
     defer dec.deinit();
 
-    const resized = try qwen38_preprocess.smartResize(
+    const resized = try image_common.smartResize(
         @intCast(dec.height),
         @intCast(dec.width),
         factor,
@@ -119,7 +119,7 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
     const dst_w: usize = @intCast(resized[1]);
     const norm_rgb = try self.allocator.alloc(f32, dst_h * dst_w * 3);
     defer self.allocator.free(norm_rgb);
-    qwen38_preprocess.resizeBilinearNormalized(dec.pixels, dec.height, dec.width, norm_rgb, dst_h, dst_w);
+    image_common.resizeBilinearNormalized(dec.pixels, dec.height, dec.width, norm_rgb, dst_h, dst_w);
 
     const ps = vcfg.patch_size;
     const gh = dst_h / ps;

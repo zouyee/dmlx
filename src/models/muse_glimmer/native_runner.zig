@@ -837,46 +837,16 @@ test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, deco
     var gp1_ref: [4]i32 = undefined;
     var gp0_pg: [4]i32 = undefined;
     var gp1_pg: [4]i32 = undefined;
-    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
-        r_ref.eng,
-        &ids_a_pair,
-        &pars_a_pair,
-        4,
-        pos0_before,
-        &ids_b_pair,
-        &pars_b_pair,
-        4,
-        18,
-        null,
-        &p0_ref,
-        &p1_ref,
-        4,
-        4,
-        &ga0_ref,
-        &gp0_ref,
-        &ga1_ref,
-        &gp1_ref,
-    ));
-    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
-        r_paged.eng,
-        &ids_a_pair,
-        &pars_a_pair,
-        4,
-        pos0_before,
-        &ids_b_pair,
-        &pars_b_pair,
-        4,
-        18,
-        null,
-        &p0_pg,
-        &p1_pg,
-        4,
-        4,
-        &ga0_pg,
-        &gp0_pg,
-        &ga1_pg,
-        &gp1_pg,
-    ));
+    const pair1_ref = [2]muse_nv.MuseBatchSlotDesc{
+        .{ .slot = 0, .ids = &ids_a_pair, .parents = &pars_a_pair, .n = 4, .pos = pos0_before, .out_argmax = &p0_ref, .cap_out = 4, .out_acc_len = &ga0_ref, .out_acc_path = &gp0_ref },
+        .{ .slot = 1, .ids = &ids_b_pair, .parents = &pars_b_pair, .n = 4, .pos = 18, .out_argmax = &p1_ref, .cap_out = 4, .out_acc_len = &ga1_ref, .out_acc_path = &gp1_ref },
+    };
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_batch_trees_ex(r_ref.eng, &pair1_ref, 2, null));
+    const pair1_pg = [2]muse_nv.MuseBatchSlotDesc{
+        .{ .slot = 0, .ids = &ids_a_pair, .parents = &pars_a_pair, .n = 4, .pos = pos0_before, .out_argmax = &p0_pg, .cap_out = 4, .out_acc_len = &ga0_pg, .out_acc_path = &gp0_pg },
+        .{ .slot = 1, .ids = &ids_b_pair, .parents = &pars_b_pair, .n = 4, .pos = 18, .out_argmax = &p1_pg, .cap_out = 4, .out_acc_len = &ga1_pg, .out_acc_path = &gp1_pg },
+    };
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_batch_trees_ex(r_paged.eng, &pair1_pg, 2, null));
     try std.testing.expect(muse_nv.muse_glimmer_native_paged_kv_active(r_paged.eng));
     try std.testing.expectEqualSlices(i32, &p0_ref, &p0_pg);
     try std.testing.expectEqualSlices(i32, &p1_ref, &p1_pg);
@@ -888,46 +858,16 @@ test "MuseGlimmer PagedKvStore global layers match BF16 ref across prefill, deco
     const pars_a2 = [_]i32{ -1, 0, 1 };
     const ids_b2 = [_]u32{ @intCast(p1_ref[@intCast(ga1_ref - 1)]), 3, 4 };
     const pars_b2 = [_]i32{ -1, 0, 1 };
-    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
-        r_ref.eng,
-        &ids_a2,
-        &pars_a2,
-        3,
-        pos0_before + ga0_ref,
-        &ids_b2,
-        &pars_b2,
-        3,
-        18 + ga1_ref,
-        null,
-        &p0_ref,
-        &p1_ref,
-        3,
-        3,
-        &ga0_ref,
-        &gp0_ref,
-        &ga1_ref,
-        &gp1_ref,
-    ));
-    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_pair_trees_ex(
-        r_paged.eng,
-        &ids_a2,
-        &pars_a2,
-        3,
-        pos0_before + ga0_pg,
-        &ids_b2,
-        &pars_b2,
-        3,
-        18 + ga1_pg,
-        null,
-        &p0_pg,
-        &p1_pg,
-        3,
-        3,
-        &ga0_pg,
-        &gp0_pg,
-        &ga1_pg,
-        &gp1_pg,
-    ));
+    const pair2_ref = [2]muse_nv.MuseBatchSlotDesc{
+        .{ .slot = 0, .ids = &ids_a2, .parents = &pars_a2, .n = 3, .pos = pos0_before + ga0_ref, .out_argmax = &p0_ref, .cap_out = 3, .out_acc_len = &ga0_ref, .out_acc_path = &gp0_ref },
+        .{ .slot = 1, .ids = &ids_b2, .parents = &pars_b2, .n = 3, .pos = 18 + ga1_ref, .out_argmax = &p1_ref, .cap_out = 3, .out_acc_len = &ga1_ref, .out_acc_path = &gp1_ref },
+    };
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_batch_trees_ex(r_ref.eng, &pair2_ref, 2, null));
+    const pair2_pg = [2]muse_nv.MuseBatchSlotDesc{
+        .{ .slot = 0, .ids = &ids_a2, .parents = &pars_a2, .n = 3, .pos = pos0_before + ga0_pg, .out_argmax = &p0_pg, .cap_out = 3, .out_acc_len = &ga0_pg, .out_acc_path = &gp0_pg },
+        .{ .slot = 1, .ids = &ids_b2, .parents = &pars_b2, .n = 3, .pos = 18 + ga1_pg, .out_argmax = &p1_pg, .cap_out = 3, .out_acc_len = &ga1_pg, .out_acc_path = &gp1_pg },
+    };
+    try std.testing.expectEqual(@as(i32, 0), muse_nv.muse_glimmer_native_verify_batch_trees_ex(r_paged.eng, &pair2_pg, 2, null));
     try std.testing.expectEqualSlices(i32, p0_ref[0..3], p0_pg[0..3]);
     try std.testing.expectEqualSlices(i32, p1_ref[0..3], p1_pg[0..3]);
 

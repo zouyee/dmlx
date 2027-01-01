@@ -203,6 +203,24 @@ pub const MultiSlotPrefixManager = struct {
         }
     }
 
+    /// Resets backing stores and updates `model_hash` in place while preserving
+    /// all configured budgets, L2 settings, directory overrides, and disabled state.
+    pub fn rekey(self: *MultiSlotPrefixManager, pkv_opt: ?*paged_kv_mod.PagedKvStore, new_model_hash: u64) void {
+        self.deinit(pkv_opt);
+        self.model_hash = new_model_hash;
+    }
+
+    /// Resets backing stores and rebinds both `model_hash` and L2 availability
+    /// (for runners bound to a model path after initial construction).
+    pub fn rekeyWithL2(self: *MultiSlotPrefixManager, pkv_opt: ?*paged_kv_mod.PagedKvStore, new_model_hash: u64, l2_enabled: bool) void {
+        self.deinit(pkv_opt);
+        self.model_hash = new_model_hash;
+        self.l2_configured = l2_enabled;
+        const total_ram = self.state_ram_budget_bytes +| self.prefix_kv_max_bytes;
+        self.disabled = (total_ram == 0 or self.state_max_entries == 0) and !l2_enabled;
+        self.l2_enabled = if (self.disabled) false else l2_enabled;
+    }
+
     pub fn configure(self: *MultiSlotPrefixManager, max_mb: ?usize, max_entries: ?usize) void {
         if (max_mb) |mb| {
             const split = splitRamBudget(mb *| (1024 * 1024));
@@ -566,6 +584,24 @@ test "MultiSlotPrefixManager splits RAM budget and estimates delta admission byt
     l2_mgr.configure(128, null);
     try std.testing.expect(!l2_mgr.isDisabled());
     try std.testing.expect(l2_mgr.l2_enabled);
+
+    // rekey preserves disabled/L2/dir/budget settings while updating model_hash.
+    l2_mgr.l2_dir_override = "/tmp/dmlx_rekey_test";
+    l2_mgr.configure(0, null);
+    l2_mgr.rekey(null, 0x3333);
+    try std.testing.expectEqual(@as(u64, 0x3333), l2_mgr.model_hash);
+    try std.testing.expect(l2_mgr.isDisabled());
+    try std.testing.expect(!l2_mgr.l2_enabled);
+    try std.testing.expect(l2_mgr.l2_configured);
+    try std.testing.expectEqualStrings("/tmp/dmlx_rekey_test", l2_mgr.l2_dir_override.?);
+
+    l2_mgr.configure(64, null);
+    l2_mgr.rekeyWithL2(null, 0x4444, false);
+    try std.testing.expectEqual(@as(u64, 0x4444), l2_mgr.model_hash);
+    try std.testing.expect(!l2_mgr.isDisabled());
+    try std.testing.expect(!l2_mgr.l2_enabled);
+    try std.testing.expect(!l2_mgr.l2_configured);
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), l2_mgr.state_ram_budget_bytes);
 }
 
 test "MultiSlotPrefixManager.restoreBoundary sets session committed tokens before tail unpack on non-16-aligned prefix" {

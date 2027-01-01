@@ -7,7 +7,7 @@
 const std = @import("std");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
-const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
+const image_common = @import("../../vision/image_common.zig");
 pub const config_mod = @import("config.zig");
 pub const native_runner_mod = @import("native_runner.zig");
 pub const vision_native_mod = @import("vision_native.zig");
@@ -68,7 +68,7 @@ fn visionInspectImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageI
     var img = try vis_mixin.loadImageBytes(self.allocator, image);
     defer img.deinit(self.allocator);
     const raw_bytes = img.slice;
-    const dims = try qwen38_preprocess.readImageDimensions(raw_bytes);
+    const dims = try image_common.readImageDimensions(raw_bytes);
     const sz = try vision_native_mod.aspectRatioPreservingSize(
         dims.height,
         dims.width,
@@ -93,7 +93,7 @@ fn visionProcessImage(ptr: *anyopaque, image: VisionImage) anyerror!VisionImageO
     defer img.deinit(self.allocator);
     const raw_bytes = img.slice;
 
-    var dec = try qwen38_preprocess.decodeRgbBytes(raw_bytes);
+    var dec = try image_common.decodeRgbBytes(raw_bytes);
     defer dec.deinit();
 
     const sz = try vision_native_mod.aspectRatioPreservingSize(

@@ -1378,101 +1378,39 @@ fn encodeGemma4GlobalPagedAttn(
     return 0;
 }
 
-const G4PagedCommitItem = struct {
-    slot: usize,
-    start_pos: i32,
-    acc_len: u32,
-    path_byte_off: usize,
-    need_compact: bool,
-};
+const G4PagedCommitItem = paged_kv_mod.PagedCommitItem;
 
 fn commitGemma4PagedTreeItems(e: *Gemma4EngineImpl, items: []const G4PagedCommitItem) c_int {
     const pkv = e.paged_kv orelse return 0;
-    if (items.len == 0) return 0;
-
-    var any_gpu_work = false;
-    var any_new_blks = false;
-    for (items) |it| {
-        const kv_len: u32 = @intCast(it.start_pos);
-        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
-        if (it.need_compact or n_new_blks > 0) any_gpu_work = true;
-        if (n_new_blks > 0) any_new_blks = true;
-    }
-    if (!any_gpu_work) {
-        for (items) |it| {
-            pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
-        }
-        return 0;
-    }
-
-    waitPendingCommit(e);
     const queue = e.queue orelse return -1;
-    var seal_guard: paged_kv_mod.SealBatchGuard(G4_MAX_SLOTS) = .{};
-    defer seal_guard.rollback();
-    for (items) |it| {
-        const kv_len: u32 = @intCast(it.start_pos);
-        const old_sealed: u32 = kv_len >> 4;
-        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
-        seal_guard.prepare(pkv, it.slot, old_sealed, n_new_blks) catch return -1;
-    }
-    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse {
-        mtl.dmlx_mtl_release(cb);
-        return -1;
-    };
-    var ec = shim.EncoderCache{};
-    const stage = e.paged_scratch.stageBufs();
-    for (items) |it| {
-        const kv_len: u32 = @intCast(it.start_pos);
-        const old_sealed: u32 = kv_len >> 4;
-        const tail_len: u32 = kv_len & 15;
-        const n_new_blks: u32 = (tail_len + it.acc_len) >> 4;
-        if (!it.need_compact and n_new_blks == 0) continue;
-        for (0..pkv.layers.len) |gi| {
-            pkv.encodeSessionCommitTreeTail(it.slot, enc, &ec, &e.paged_psos, stage, gi, vc.bo(e.b_acc_path, it.path_byte_off), tail_len, it.acc_len, old_sealed, 0, it.need_compact, false);
-        }
-    }
-    mtl.dmlx_mtl_enc_end(enc);
-    mtl.dmlx_mtl_release(enc);
-    if (any_new_blks) {
-        const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "gemma4_paged_commit");
-        mtl.dmlx_mtl_release(cb);
-        if (rc != 0) return -1;
-        seal_guard.commitAll() catch return -1;
-    } else {
-        mtl.dmlx_mtl_cmdbuf_commit(cb);
-        e.pending_commit_cb = cb;
-    }
-    for (items) |it| {
-        pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
-    }
-    return 0;
+    return if (paged_kv_mod.commitSessionTreeBatch(
+        pkv,
+        queue,
+        &e.paged_psos,
+        &e.paged_scratch,
+        e.b_acc_path,
+        &e.pending_commit_cb,
+        items,
+        "gemma4_paged_commit",
+    )) 0 else -1;
 }
 
 fn commitGemma4PagedTree(e: *Gemma4EngineImpl, slot: usize, start_pos: i32, accepted_path: []const i32) c_int {
     if (!e.isSlotPaged(slot) or accepted_path.len == 0) return 0;
-    var need_compact = false;
-    for (accepted_path, 0..) |p, idx| {
-        if (p != @as(i32, @intCast(idx))) {
-            need_compact = true;
-            break;
-        }
-    }
-    if (need_compact) {
-        waitPendingCommit(e);
-        const acc_dst = vc.bufPtr(i32, e.b_acc_path);
-        if (@intFromPtr(acc_dst) != @intFromPtr(accepted_path.ptr)) {
-            @memcpy(acc_dst[0..accepted_path.len], accepted_path);
-        }
-    }
-    const one = [1]G4PagedCommitItem{.{
-        .slot = slot,
-        .start_pos = start_pos,
-        .acc_len = @intCast(accepted_path.len),
-        .path_byte_off = 0,
-        .need_compact = need_compact,
-    }};
-    return commitGemma4PagedTreeItems(e, &one);
+    const pkv = e.paged_kv orelse return 0;
+    const queue = e.queue orelse return -1;
+    return if (paged_kv_mod.commitSessionTree(
+        pkv,
+        queue,
+        &e.paged_psos,
+        &e.paged_scratch,
+        e.b_acc_path,
+        &e.pending_commit_cb,
+        slot,
+        start_pos,
+        accepted_path,
+        "gemma4_paged_commit",
+    )) 0 else -1;
 }
 
 const G4BatchItem = struct {
@@ -2666,37 +2604,6 @@ pub export fn gemma4_native_verify_batch_trees_ex(
     return 0;
 }
 
-pub export fn gemma4_native_verify_pair_trees_ex(
-    e_raw: ?*Gemma4NativeEngine,
-    ids_a_opt: ?[*]const u32,
-    parents_a_opt: ?[*]const i32,
-    n_a: i32,
-    pos_a: i32,
-    ids_b_opt: ?[*]const u32,
-    parents_b_opt: ?[*]const i32,
-    n_b: i32,
-    pos_b: i32,
-    row_sample_params: ?[*]const DmlxRowSampleParams,
-    out_a_opt: ?[*]i32,
-    out_b_opt: ?[*]i32,
-    cap_a: i32,
-    cap_b: i32,
-    out_acc_len_a: ?*i32,
-    out_acc_path_a: ?[*]i32,
-    out_acc_len_b: ?*i32,
-    out_acc_path_b: ?[*]i32,
-) callconv(.c) c_int {
-    const ids_a = ids_a_opt orelse return -1;
-    const ids_b = ids_b_opt orelse return -1;
-    const out_a = out_a_opt orelse return -1;
-    const out_b = out_b_opt orelse return -1;
-    const pair = [2]Gemma4BatchSlotDesc{
-        .{ .slot = 0, .ids = ids_a, .parents = parents_a_opt, .n = n_a, .pos = pos_a, .out_argmax = out_a, .cap_out = cap_a, .out_acc_len = out_acc_len_a, .out_acc_path = out_acc_path_a },
-        .{ .slot = 1, .ids = ids_b, .parents = parents_b_opt, .n = n_b, .pos = pos_b, .out_argmax = out_b, .cap_out = cap_b, .out_acc_len = out_acc_len_b, .out_acc_path = out_acc_path_b },
-    };
-    return gemma4_native_verify_batch_trees_ex(e_raw, &pair, 2, row_sample_params);
-}
-
 fn encodeAneHalfAttn(
     e: *Gemma4EngineImpl,
     enc_p: *?*anyopaque,
@@ -3880,26 +3787,11 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
         var p_al_b: i32 = 0;
         var p_path_a: [4]i32 = undefined;
         var p_path_b: [3]i32 = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_pair_trees_ex(
-            eng_pg,
-            &p_ids_a,
-            &p_pars_a,
-            4,
-            26,
-            &p_ids_b,
-            &p_pars_b,
-            3,
-            6,
-            null,
-            &p_out_a,
-            &p_out_b,
-            4,
-            3,
-            &p_al_a,
-            &p_path_a,
-            &p_al_b,
-            &p_path_b,
-        ));
+        const b2_descs = [2]Gemma4BatchSlotDesc{
+            .{ .slot = 0, .ids = &p_ids_a, .parents = &p_pars_a, .n = 4, .pos = 26, .out_argmax = &p_out_a, .cap_out = 4, .out_acc_len = &p_al_a, .out_acc_path = &p_path_a },
+            .{ .slot = 1, .ids = &p_ids_b, .parents = &p_pars_b, .n = 3, .pos = 6, .out_argmax = &p_out_b, .cap_out = 3, .out_acc_len = &p_al_b, .out_acc_path = &p_path_b },
+        };
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_batch_trees_ex(eng_pg, &b2_descs, 2, null));
         try std.testing.expect(p_al_a >= 1 and p_al_b >= 1);
         try std.testing.expectEqual(@as(u32, @intCast(26 + p_al_a)), pg_impl.paged_kv.?.sessionCommittedTokens(0));
         try std.testing.expectEqual(@as(u32, @intCast(6 + p_al_b)), pg_impl.paged_kv.?.sessionCommittedTokens(1));

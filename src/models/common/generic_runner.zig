@@ -32,7 +32,7 @@ const multi_slot_prefix = @import("multi_slot_prefix.zig");
 const prefix_table = @import("prefix_slot_table.zig");
 
 const GENERIC_STATE_MAGIC: u32 = 0x4447_4553; // "DGES"
-const GENERIC_STATE_VERSION: u32 = 1;
+const GENERIC_STATE_VERSION: u32 = 2;
 const GENERIC_MAX_PREFIX_ENTRIES: usize = 8;
 
 pub const GenericNativeRunner = struct {
@@ -118,15 +118,7 @@ pub const GenericNativeRunner = struct {
         }
         const tag = if (model_path.len > 0) model_path else self.engine.recipe.arch_name;
         const mhash = nvme_mod.hashTokensAndModel(tag, self.engine.kv_bits, &.{});
-        self.ms_prefix.deinit(self.engine.pagedKvPtr());
-        const total_ram = self.ms_prefix.state_ram_budget_bytes + self.ms_prefix.prefix_kv_max_bytes;
-        self.ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
-            self.allocator,
-            mhash,
-            runtime_config.prefixL2Enabled(),
-            total_ram,
-            self.ms_prefix.state_max_entries,
-        );
+        self.ms_prefix.rekeyWithL2(self.engine.pagedKvPtr(), mhash, runtime_config.prefixL2Enabled());
     }
 
     inline fn useMultiSlotPaged(self: *const GenericNativeRunner) bool {
@@ -255,28 +247,9 @@ pub const GenericNativeRunner = struct {
             std.log.warn("[generic_native] configureKvQuant(bits={d}, max_seq={d}) failed: {}", .{ bits, max_seq_len, err });
         };
         if (self.engine.kv_bits != prev_bits) {
-            const prev_disabled = self.ms_prefix.disabled;
-            const prev_l2 = self.ms_prefix.l2_enabled;
-            const prev_l2_cfg = self.ms_prefix.l2_configured;
-            const prev_dir = self.ms_prefix.l2_dir_override;
-            const prev_state_ram = self.ms_prefix.state_ram_budget_bytes;
-            const prev_state_max = self.ms_prefix.state_max_entries;
-            const prev_kv_ram = self.ms_prefix.prefix_kv_max_bytes;
-            self.ms_prefix.deinit(self.engine.pagedKvPtr());
             const tag = self.model_tag orelse self.engine.recipe.arch_name;
             const next_hash = nvme_mod.hashTokensAndModel(tag, self.engine.kv_bits, &.{});
-            self.ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
-                self.allocator,
-                next_hash,
-                prev_l2,
-                prev_state_ram +| prev_kv_ram,
-                prev_state_max,
-            );
-            self.ms_prefix.l2_configured = prev_l2_cfg;
-            self.ms_prefix.disabled = prev_disabled;
-            self.ms_prefix.l2_dir_override = prev_dir;
-            self.ms_prefix.state_ram_budget_bytes = prev_state_ram;
-            self.ms_prefix.prefix_kv_max_bytes = prev_kv_ram;
+            self.ms_prefix.rekey(self.engine.pagedKvPtr(), next_hash);
         }
     }
 
@@ -325,7 +298,7 @@ pub const GenericNativeRunner = struct {
         const tail_bytes = try pkv.packSessionTailBytes(slot, self.allocator);
         defer if (tail_bytes.len > 0) self.allocator.free(tail_bytes);
         try w.writeLenSlice(tail_bytes);
-        const sliding_bytes = try self.engine.captureSlidingStateSlot(slot, self.allocator);
+        const sliding_bytes = try self.engine.captureSlidingStateSlot(slot, toks.len, self.allocator);
         defer if (sliding_bytes.len > 0) self.allocator.free(sliding_bytes);
         try w.writeLenSlice(sliding_bytes);
 
@@ -344,7 +317,7 @@ pub const GenericNativeRunner = struct {
         const delta = self.slots.pendingDecodeDelta(slot, 16);
         if (delta == 0) return;
         const toks = self.slots.tokensOf(slot);
-        const pol = self.ms_prefix.decodeEndSavePolicy(delta, self.engine.slidingBytesPerSlot());
+        const pol = self.ms_prefix.decodeEndSavePolicy(delta, self.engine.slidingSq8BytesPerSlot(toks.len));
         if (pol == .skip) return;
         self.saveBoundarySlot(slot, toks, null, null, pol == .ram_and_l2) catch |err| {
             std.log.warn("[generic_native] slot {d} decode-end boundary save failed: {}", .{ slot, err });
@@ -406,7 +379,7 @@ pub const GenericNativeRunner = struct {
                     ok = false;
                 };
                 if (ok) {
-                    self.engine.restoreSlidingStateSlot(slot, parsed.sliding_bytes) catch {
+                    self.engine.restoreSlidingStateSlot(slot, matched, parsed.sliding_bytes) catch {
                         ok = false;
                     };
                 }

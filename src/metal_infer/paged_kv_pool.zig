@@ -845,6 +845,140 @@ pub fn SealBatchGuard(comptime max_items: usize) type {
     };
 }
 
+pub const PagedCommitItem = struct {
+    slot: usize,
+    start_pos: i32,
+    acc_len: u32,
+    path_byte_off: usize,
+    need_compact: bool,
+};
+
+/// Commits speculative accepted tree paths across one or more paged sessions in
+/// a single standalone Metal command buffer, synchronizing only when a 16-token
+/// block seal completes and leaving tail-only compactions asynchronous in
+/// `pending_commit_cb`.
+pub fn commitSessionTreeBatch(
+    pkv: *PagedKvStore,
+    queue: *anyopaque,
+    psos: *const PagedKvPipelines,
+    scratch: *const PagedKvStore.PagedKvScratch,
+    b_acc_path: ?*anyopaque,
+    pending_commit_cb: *?*anyopaque,
+    items: []const PagedCommitItem,
+    debug_label: [*:0]const u8,
+) bool {
+    if (items.len == 0) return true;
+
+    var any_gpu_work = false;
+    var any_new_blks = false;
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
+        if (it.need_compact or n_new_blks > 0) any_gpu_work = true;
+        if (n_new_blks > 0) any_new_blks = true;
+    }
+    if (!any_gpu_work) {
+        for (items) |it| {
+            pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
+        }
+        return true;
+    }
+
+    vc.waitReleaseCb(pending_commit_cb);
+    var seal_guard: SealBatchGuard(MAX_SESSIONS) = .{};
+    defer seal_guard.rollback();
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const old_sealed: u32 = kv_len >> 4;
+        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
+        seal_guard.prepare(pkv, it.slot, old_sealed, n_new_blks) catch return false;
+    }
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return false;
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse {
+        mtl.dmlx_mtl_release(cb);
+        return false;
+    };
+    var ec = shim.EncoderCache{};
+    const stage = scratch.stageBufs();
+    for (items) |it| {
+        const kv_len: u32 = @intCast(it.start_pos);
+        const old_sealed: u32 = kv_len >> 4;
+        const tail_len: u32 = kv_len & 15;
+        const n_new_blks: u32 = (tail_len + it.acc_len) >> 4;
+        if (!it.need_compact and n_new_blks == 0) continue;
+        for (0..pkv.layers.len) |gi| {
+            pkv.encodeSessionCommitTreeTail(
+                it.slot,
+                enc,
+                &ec,
+                psos,
+                stage,
+                gi,
+                vc.bo(b_acc_path, it.path_byte_off),
+                tail_len,
+                it.acc_len,
+                old_sealed,
+                0,
+                it.need_compact,
+                false,
+            );
+        }
+    }
+    mtl.dmlx_mtl_enc_end(enc);
+    mtl.dmlx_mtl_release(enc);
+    if (any_new_blks) {
+        const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, debug_label);
+        mtl.dmlx_mtl_release(cb);
+        if (rc != 0) return false;
+        seal_guard.commitAll() catch return false;
+    } else {
+        mtl.dmlx_mtl_cmdbuf_commit(cb);
+        pending_commit_cb.* = cb;
+    }
+    for (items) |it| {
+        pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
+    }
+    return true;
+}
+
+pub fn commitSessionTree(
+    pkv: *PagedKvStore,
+    queue: *anyopaque,
+    psos: *const PagedKvPipelines,
+    scratch: *const PagedKvStore.PagedKvScratch,
+    b_acc_path: ?*anyopaque,
+    pending_commit_cb: *?*anyopaque,
+    slot: usize,
+    start_pos: i32,
+    accepted_path: []const i32,
+    debug_label: [*:0]const u8,
+) bool {
+    if (accepted_path.len == 0) return true;
+    var need_compact = false;
+    for (accepted_path, 0..) |p, idx| {
+        if (p != @as(i32, @intCast(idx))) {
+            need_compact = true;
+            break;
+        }
+    }
+    if (need_compact) {
+        vc.waitReleaseCb(pending_commit_cb);
+        const acc_dst = vc.bufPtr(i32, b_acc_path);
+        if (@intFromPtr(acc_dst) != @intFromPtr(accepted_path.ptr)) {
+            @memcpy(acc_dst[0..accepted_path.len], accepted_path);
+        }
+    }
+    const one = [1]PagedCommitItem{.{
+        .slot = slot,
+        .start_pos = start_pos,
+        .acc_len = @intCast(accepted_path.len),
+        .path_byte_off = 0,
+        .need_compact = need_compact,
+    }};
+    return commitSessionTreeBatch(pkv, queue, psos, scratch, b_acc_path, pending_commit_cb, &one, debug_label);
+}
+
 /// Returns true when `PagedKvStore` has compiled Metal seal/attention kernels
 /// for `fmt`. Future codecs (such as `.turbo_q4`) register their pipelines here
 /// and in `PagedKvPipelines.initForFormat` without changing runners or L2/NVMe.

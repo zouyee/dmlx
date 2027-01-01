@@ -105,7 +105,6 @@ pub const c_api = struct {
     pub const muse_glimmer_native_snapshot_destroy = outer.muse_glimmer_native_snapshot_destroy;
     pub const muse_glimmer_native_snapshot_bytes = outer.muse_glimmer_native_snapshot_bytes;
     pub const muse_glimmer_native_verify_tree_chained = outer.muse_glimmer_native_verify_tree_chained;
-    pub const muse_glimmer_native_verify_pair_trees_ex = outer.muse_glimmer_native_verify_pair_trees_ex;
     pub const muse_glimmer_native_verify_batch_trees_ex = outer.muse_glimmer_native_verify_batch_trees_ex;
     pub const muse_glimmer_native_commit_tree_slot = outer.muse_glimmer_native_commit_tree_slot;
     pub const muse_glimmer_native_forward = outer.muse_glimmer_native_forward;
@@ -1158,104 +1157,39 @@ fn encodeMuseGlobalPagedAttn(
     return 0;
 }
 
-const PagedCommitItem = struct {
-    slot: usize,
-    start_pos: i32,
-    acc_len: u32,
-    path_byte_off: usize,
-    need_compact: bool,
-};
+const PagedCommitItem = paged_kv_mod.PagedCommitItem;
 
 fn commitMusePagedTreeItems(eng: *MuseEngineImpl, items: []const PagedCommitItem) i32 {
     const pkv = eng.paged_kv orelse return 0;
-    if (items.len == 0) return 0;
-
-    var any_gpu_work = false;
-    var any_new_blks = false;
-    for (items) |it| {
-        const kv_len: u32 = @intCast(it.start_pos);
-        const tail_len: u32 = kv_len & 15;
-        const n_new_blks: u32 = (tail_len + it.acc_len) >> 4;
-        if (it.need_compact or n_new_blks > 0) any_gpu_work = true;
-        if (n_new_blks > 0) any_new_blks = true;
-    }
-    if (!any_gpu_work) {
-        for (items) |it| {
-            pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
-        }
-        return 0;
-    }
-
-    drainPendingCommit(eng);
     const queue = eng.queue orelse return -1;
-    var seal_guard: paged_kv_mod.SealBatchGuard(MUSE_MAX_SLOTS) = .{};
-    defer seal_guard.rollback();
-    for (items) |it| {
-        const kv_len: u32 = @intCast(it.start_pos);
-        const old_sealed: u32 = kv_len >> 4;
-        const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
-        seal_guard.prepare(pkv, it.slot, old_sealed, n_new_blks) catch return -1;
-    }
-
-    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse {
-        mtl.dmlx_mtl_release(cb);
-        return -1;
-    };
-    var ec = shim.EncoderCache{};
-    const stage = eng.paged_scratch.stageBufs();
-
-    for (items) |it| {
-        const kv_len: u32 = @intCast(it.start_pos);
-        const old_sealed: u32 = kv_len >> 4;
-        const tail_len: u32 = kv_len & 15;
-        const n_new_blks: u32 = (tail_len + it.acc_len) >> 4;
-        if (!it.need_compact and n_new_blks == 0) continue;
-        for (0..pkv.layers.len) |gi| {
-            pkv.encodeSessionCommitTreeTail(it.slot, enc, &ec, &eng.paged_psos, stage, gi, vc.bo(eng.b_acc_path, it.path_byte_off), tail_len, it.acc_len, old_sealed, 0, it.need_compact, false);
-        }
-    }
-    mtl.dmlx_mtl_enc_end(enc);
-    mtl.dmlx_mtl_release(enc);
-    if (any_new_blks) {
-        const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "muse_paged_commit");
-        mtl.dmlx_mtl_release(cb);
-        if (rc != 0) return -1;
-        seal_guard.commitAll() catch return -1;
-    } else {
-        mtl.dmlx_mtl_cmdbuf_commit(cb);
-        eng.pending_commit_cb = cb;
-    }
-    for (items) |it| {
-        pkv.setSessionCommittedTokens(it.slot, @as(u32, @intCast(it.start_pos)) + it.acc_len);
-    }
-    return 0;
+    return if (paged_kv_mod.commitSessionTreeBatch(
+        pkv,
+        queue,
+        &eng.paged_psos,
+        &eng.paged_scratch,
+        eng.b_acc_path,
+        &eng.pending_commit_cb,
+        items,
+        "muse_paged_commit",
+    )) 0 else -1;
 }
 
 fn commitMusePagedTree(eng: *MuseEngineImpl, slot: usize, start_pos: i32, accepted_path: []const i32) i32 {
     if (!eng.isSlotPaged(slot) or accepted_path.len == 0) return 0;
-    var need_compact = false;
-    for (accepted_path, 0..) |p, idx| {
-        if (p != @as(i32, @intCast(idx))) {
-            need_compact = true;
-            break;
-        }
-    }
-    if (need_compact) {
-        drainPendingCommit(eng);
-        const acc_dst = vc.bufPtr(i32, eng.b_acc_path);
-        if (@intFromPtr(acc_dst) != @intFromPtr(accepted_path.ptr)) {
-            @memcpy(acc_dst[0..accepted_path.len], accepted_path);
-        }
-    }
-    const one = [1]PagedCommitItem{.{
-        .slot = slot,
-        .start_pos = start_pos,
-        .acc_len = @intCast(accepted_path.len),
-        .path_byte_off = 0,
-        .need_compact = need_compact,
-    }};
-    return commitMusePagedTreeItems(eng, &one);
+    const pkv = eng.paged_kv orelse return 0;
+    const queue = eng.queue orelse return -1;
+    return if (paged_kv_mod.commitSessionTree(
+        pkv,
+        queue,
+        &eng.paged_psos,
+        &eng.paged_scratch,
+        eng.b_acc_path,
+        &eng.pending_commit_cb,
+        slot,
+        start_pos,
+        accepted_path,
+        "muse_paged_commit",
+    )) 0 else -1;
 }
 
 fn encodeMuseKvAndAttnSlice(
@@ -2533,37 +2467,6 @@ pub export fn muse_glimmer_native_verify_batch_trees_ex(
         @memcpy(slots[bi].out_argmax[0..nu], out_all[ro_u .. ro_u + nu]);
     }
     return 0;
-}
-
-pub export fn muse_glimmer_native_verify_pair_trees_ex(
-    eng_opt: ?*c_api.OpaqueHandle,
-    ids_a_opt: ?[*]const u32,
-    parents_a: ?[*]const i32,
-    n_a: i32,
-    pos_a: i32,
-    ids_b_opt: ?[*]const u32,
-    parents_b: ?[*]const i32,
-    n_b: i32,
-    pos_b: i32,
-    row_sample_params: ?[*]const c_api.DmlxRowSampleParams,
-    out_a_opt: ?[*]i32,
-    out_b_opt: ?[*]i32,
-    cap_a: i32,
-    cap_b: i32,
-    out_acc_len_a: ?*i32,
-    out_acc_path_a: ?[*]i32,
-    out_acc_len_b: ?*i32,
-    out_acc_path_b: ?[*]i32,
-) callconv(.c) i32 {
-    const ids_a = ids_a_opt orelse return -1;
-    const ids_b = ids_b_opt orelse return -1;
-    const out_a = out_a_opt orelse return -1;
-    const out_b = out_b_opt orelse return -1;
-    const pair = [2]c_api.MuseBatchSlotDesc{
-        .{ .slot = 0, .ids = ids_a, .parents = parents_a, .n = n_a, .pos = pos_a, .out_argmax = out_a, .cap_out = cap_a, .out_acc_len = out_acc_len_a, .out_acc_path = out_acc_path_a },
-        .{ .slot = 1, .ids = ids_b, .parents = parents_b, .n = n_b, .pos = pos_b, .out_argmax = out_b, .cap_out = cap_b, .out_acc_len = out_acc_len_b, .out_acc_path = out_acc_path_b },
-    };
-    return muse_glimmer_native_verify_batch_trees_ex(eng_opt, &pair, 2, row_sample_params);
 }
 
 pub export fn muse_glimmer_native_commit_tree_slot(

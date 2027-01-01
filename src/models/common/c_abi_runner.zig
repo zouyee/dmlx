@@ -81,7 +81,6 @@ fn CAbiOps(comptime Traits: type) type {
         pub const snapshotBytes = @field(M, p ++ "snapshot_bytes");
         pub const prefillAne = @field(M, p ++ "prefill_ane");
         pub const verifyTreeChained = @field(M, p ++ "verify_tree_chained");
-        pub const verifyPairTreesEx = @field(M, p ++ "verify_pair_trees_ex");
         pub const verifyBatchTreesEx = @field(M, p ++ "verify_batch_trees_ex");
         pub const commitTreeSlot = @field(M, p ++ "commit_tree_slot");
         pub const has_paged_kv = @hasDecl(M, p ++ "paged_kv_active");
@@ -509,33 +508,14 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             self.clearPendingPrefixSave();
             Ops.syncEngine(self.eng);
             if (self.df2) |df2| df2.sync();
-            const prev_ms_disabled = self.ms_prefix.disabled;
-            const prev_ms_l2 = self.ms_prefix.l2_enabled;
-            const prev_ms_l2_cfg = self.ms_prefix.l2_configured;
-            const prev_ms_dir = self.ms_prefix.l2_dir_override;
-            const prev_ms_state_ram = self.ms_prefix.state_ram_budget_bytes;
-            const prev_ms_state_max = self.ms_prefix.state_max_entries;
-            const prev_ms_kv_ram = self.ms_prefix.prefix_kv_max_bytes;
-            self.ms_prefix.deinit(Ops.pagedKvPtr(self.eng));
+            const next_hash = nvme_mod.hashTokensAndModel(self.model_tag orelse Traits.log_tag, eff_bits, &.{});
+            self.ms_prefix.rekey(Ops.pagedKvPtr(self.eng), next_hash);
             Ops.destroyEngine(self.eng);
             self.prefix_slots.evictAll(self.allocator);
             self.eng = next_eng;
             if (self.df2) |df2| _ = self.applyTapLayers(df2);
             self.full_attn_kv_bits = eff_bits;
             self.max_seq_len = eff_max;
-            const next_hash = nvme_mod.hashTokensAndModel(self.model_tag orelse Traits.log_tag, eff_bits, &.{});
-            self.ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
-                self.allocator,
-                next_hash,
-                prev_ms_l2,
-                prev_ms_state_ram +| prev_ms_kv_ram,
-                prev_ms_state_max,
-            );
-            self.ms_prefix.l2_configured = prev_ms_l2_cfg;
-            self.ms_prefix.disabled = prev_ms_disabled;
-            self.ms_prefix.l2_dir_override = prev_ms_dir;
-            self.ms_prefix.state_ram_budget_bytes = prev_ms_state_ram;
-            self.ms_prefix.prefix_kv_max_bytes = prev_ms_kv_ram;
             self.pos = 0;
             self.extra_pos = @splat(0);
             self.slots.clearAll();

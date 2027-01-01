@@ -14,7 +14,7 @@ const generation = @import("../generation.zig");
 const vad_mod = @import("../audio/vad.zig");
 const aec_mod = @import("../audio/aec.zig");
 const controls_mod = @import("realtime_controls.zig");
-const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
+const image_common = @import("../vision/image_common.zig");
 const HostTensor = @import("../host_tensor.zig").HostTensor;
 
 const ServerState = state_mod.ServerState;
@@ -453,7 +453,7 @@ pub const RealtimeSession = struct {
     /// Only counts consecutive no-change strikes when the preceding turn emitted
     /// a desktop action; idle passive frames update the baseline thumbnail only.
     pub fn observeScreenFrame(self: *RealtimeSession, image_bytes: []const u8) ?controls_mod.ActionStuckBreaker.StepVerdict {
-        var rgb = qwen38_preprocess.decodeRgbBytes(image_bytes) catch return null;
+        var rgb = image_common.decodeRgbBytes(image_bytes) catch return null;
         defer rgb.deinit();
         const thumb = controls_mod.ActionStuckBreaker.makeThumbFromRgb(rgb.pixels, rgb.width, rgb.height) catch return null;
         if (!self.last_turn_had_action) {

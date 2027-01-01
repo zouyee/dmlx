@@ -24,6 +24,7 @@ pub const benchmark_tests = @import("benchmark.zig");
 
 pub const tool_calling_tests = @import("tool_calling.zig");
 
+pub const vision_image_common_tests = @import("vision/image_common.zig");
 pub const vision_qwen38_preprocess_tests = @import("vision/qwen38_preprocess.zig");
 pub const vision_inkling2_preprocess_tests = @import("vision/inkling2_preprocess.zig");
 pub const vision_prompt_tests = @import("vision_prompt.zig");
@@ -121,6 +122,7 @@ test {
     _ = @import("tokenizer/chat_template.zig");
     _ = @import("tokenizer/pre_tokenizer.zig");
 
+    _ = vision_image_common_tests;
     _ = vision_qwen38_preprocess_tests;
     _ = vision_inkling2_preprocess_tests;
     _ = vision_prompt_tests;
