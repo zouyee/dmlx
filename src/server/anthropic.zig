@@ -521,6 +521,7 @@ pub fn handleAnthropicMessages(
         .temperature = temperature,
         .top_k = top_k,
         .top_p = top_p,
+        .has_tools = has_tools,
         .streaming = want_stream,
     });
 

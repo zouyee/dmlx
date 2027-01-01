@@ -612,10 +612,37 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 ((geom.sliding_bytes / 2) *| active_rows) / slide_cap
             else
                 0;
+            // Sliding layers above SLIDE_Q4_AUTO_THRESHOLD_BYTES compact to DKQ4 (~9/16 of SQ8).
+            const est_slide: usize = if (est_slide_sq8 > kv_mod.SLIDE_Q4_AUTO_THRESHOLD_BYTES)
+                (est_slide_sq8 *| 9) / 16
+            else
+                est_slide_sq8;
             const est_df2_sq8: usize = if (self.df2) |d| d.ringTotalBytes() / 2 else 0;
-            const pol = self.ms_prefix.decodeEndSavePolicy(delta, est_slide_sq8 +| est_df2_sq8);
+            const pol = self.ms_prefix.decodeEndSavePolicy(delta, est_slide +| est_df2_sq8);
             if (pol == .skip) return;
             self.saveMultiSlotBoundary(slot, toks, null, null, false, pol == .ram_and_l2);
+        }
+
+        /// Trims speculative overshoot tokens past a stop point before `releaseSlot`
+        /// snapshots the decode-end boundary, aligning down to a 16-token block
+        /// boundary whenever rollback crosses out of the current paged tail block.
+        pub fn trimSlotForPrefixSave(self: *Self, slot: usize, target_len: usize) void {
+            if (slot >= MAX_BATCH_SLOTS or !self.useMultiSlotPaged()) return;
+            const cur_len = self.slots.tokensOf(slot).len;
+            if (target_len >= cur_len or target_len < 32) return;
+            const pos_ptr = self.slotPosPtr(slot);
+            if (pos_ptr.* != @as(i32, @intCast(cur_len))) return;
+
+            const safe_pos: usize = if ((target_len / 16) == (cur_len / 16))
+                target_len
+            else
+                (target_len / 16) * 16;
+            if (safe_pos < 32 or safe_pos >= cur_len) return;
+
+            Ops.rollbackKvSlot(self.eng, @intCast(slot), @intCast(safe_pos));
+            if (self.df2) |df2| df2.rollbackSlot(slot, cur_len - safe_pos);
+            pos_ptr.* = @intCast(safe_pos);
+            self.slots.truncateSlot(slot, safe_pos);
         }
 
         pub fn reset(self: *Self) !void {

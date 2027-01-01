@@ -27,6 +27,12 @@ pub const MatchSource = dual_sam_mod.MatchSource;
 pub const AdaptiveDraftController = mtp_ctrl.AdaptiveDraftController;
 pub const NativeCalibration = native_cal.NativeCalibration;
 
+var warmup_suppress_telemetry = std.atomic.Value(bool).init(false);
+
+pub fn setWarmupSuppress(suppress: bool) void {
+    warmup_suppress_telemetry.store(suppress, .release);
+}
+
 pub const NativeSpecPlanner = struct {
     allocator: std.mem.Allocator,
     history: std.ArrayList(u32) = .empty,
@@ -404,6 +410,7 @@ pub const NativeSpecPlanner = struct {
         accepted_drafts: usize,
         round_ms: f64,
     ) void {
+        if (warmup_suppress_telemetry.load(.acquire)) return;
         if (drafted > 0) {
             const verify_us: u64 = if (round_ms > 0.0) @intFromFloat(round_ms * 1000.0) else 0;
             metrics_mod.global.addMtpRound(@intCast(drafted), @intCast(accepted_drafts), verify_us);

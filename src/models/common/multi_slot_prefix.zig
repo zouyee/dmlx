@@ -151,6 +151,13 @@ pub fn SlotBookkeeping(comptime max_slots: usize) type {
             return if (slot < max_slots) self.tokens[slot].items else &.{};
         }
 
+        pub fn truncateSlot(self: *Self, slot: usize, new_len: usize) void {
+            if (slot >= max_slots) return;
+            if (new_len < self.tokens[slot].items.len) {
+                self.tokens[slot].shrinkRetainingCapacity(new_len);
+            }
+        }
+
         pub fn pendingDecodeDelta(self: *const Self, slot: usize, min_tokens: usize) usize {
             if (slot >= max_slots or !self.prefill_done[slot]) return 0;
             const n = self.tokens[slot].items.len;

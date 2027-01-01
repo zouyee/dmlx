@@ -31,6 +31,7 @@ pub const RequestConfig = struct {
     seed: u64 = 0,
     stop_strings: ?[]const []const u8 = null,
     stop_tokens: []const u32 = &.{},
+    has_tools: bool = false,
     streaming: bool = true,
     model_name: []const u8 = "default",
     guided_json_schema: ?[]const u8 = null,
@@ -47,6 +48,8 @@ pub const RequestState = struct {
     streaming: bool,
     stop_strings: ?[]const []const u8,
     stop_tokens: []const u32,
+    has_tools: bool,
+    muse_eom_tracker: generation_mod.MuseToolEomTracker,
     model_name: []const u8,
     guided_json_schema: ?[]const u8,
     guided_frame: grammar.Frame,
@@ -62,6 +65,9 @@ pub const RequestState = struct {
 
     completion: CompletionSignal,
     cancel_requested: std.atomic.Value(bool),
+    /// Exact clean token count recorded when an HTTP splitter triggers early stop
+    /// (0 when unset), so `releaseSlot` trims speculative overshoot before saving prefix state.
+    early_stop_tokens: std.atomic.Value(usize),
     /// 0 = engine may still touch RequestState; 1 = engine released it.
     /// Backed by Darwin __ulock_wait/__ulock_wake to avoid 1ms sleep polling.
     engine_done: std.atomic.Value(u32),
@@ -88,6 +94,8 @@ pub const RequestState = struct {
             .streaming = config.streaming,
             .stop_strings = config.stop_strings,
             .stop_tokens = config.stop_tokens,
+            .has_tools = config.has_tools,
+            .muse_eom_tracker = .{},
             .model_name = config.model_name,
             .guided_json_schema = config.guided_json_schema,
             .guided_frame = config.guided_frame,
@@ -101,6 +109,7 @@ pub const RequestState = struct {
             .cached_prompt_tokens = 0,
             .completion = CompletionSignal.init(allocator),
             .cancel_requested = std.atomic.Value(bool).init(false),
+            .early_stop_tokens = std.atomic.Value(usize).init(0),
             .engine_done = std.atomic.Value(u32).init(0),
             .queued_time_ns = std.c.mach_absolute_time(),
             .start_time_ns = 0,
@@ -140,6 +149,10 @@ pub const RequestState = struct {
 
     pub fn requestCancel(self: *RequestState) void {
         self.cancel_requested.store(true, .release);
+    }
+
+    pub fn setEarlyStopTokens(self: *RequestState, kept_tokens: usize) void {
+        if (kept_tokens > 0) self.early_stop_tokens.store(kept_tokens, .release);
     }
 
     pub fn markEngineDone(self: *RequestState) void {

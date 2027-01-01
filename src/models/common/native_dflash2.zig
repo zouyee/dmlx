@@ -17,6 +17,7 @@ const draft_tree = @import("draft_tree.zig");
 const nw = @import("native_weights.zig");
 const parallel_load = @import("parallel_load.zig");
 const state_slab = @import("state_slab.zig");
+const spec_common = @import("speculative_common.zig");
 const memory = @import("../../memory.zig");
 
 const Buf = rt_mod.Buf;
@@ -149,6 +150,9 @@ pub const Qwen4NativeDFlash2 = struct {
         ring_write: i32 = 0,
         use_subset: bool = false,
         subset_oob_cnt: u32 = 0,
+        recent_anchors: [16]u32 = .{0} ** 16,
+        recent_len: usize = 0,
+        recent_idx: usize = 0,
 
         fn init(rt: *MetalRuntime, n_kv: usize, hd: usize, use_subset: bool, zero_init: bool) !Df2RingSlot {
             const ring_bytes = n_kv * @as(usize, RING_CAPACITY) * hd * @sizeOf(u16);
@@ -200,6 +204,19 @@ pub const Qwen4NativeDFlash2 = struct {
             r.subset_oob_cnt += 1;
             if (r.subset_oob_cnt >= 3) r.use_subset = false;
         }
+    }
+
+    fn recordAnchorAndSelectSplit(self: *const Qwen4NativeDFlash2, r: *Df2RingSlot, anchor: u32) i32 {
+        if (self.subset_split <= 0) return 0;
+        if (self.vocab_trail == spec_common.vocab_trail) {
+            const split = spec_common.selectVocabSplit(anchor, r.recent_anchors[0..r.recent_len]);
+            r.recent_anchors[r.recent_idx] = anchor;
+            r.recent_idx = (r.recent_idx + 1) % r.recent_anchors.len;
+            if (r.recent_len < r.recent_anchors.len) r.recent_len += 1;
+            return split;
+        }
+        self.noteSubsetOob(r, anchor);
+        return if (r.use_subset) self.subset_split else 0;
     }
 
     pub fn initWithTargetSpec(
@@ -404,15 +421,12 @@ pub const Qwen4NativeDFlash2 = struct {
                 .ds_gate_bias_f32 = &ds_gate_bias_f32,
                 .layers = &layers,
             };
-            // On <=36 GiB Macs, quantizing a large (H>=4096, ~5 GiB BF16) drafter across
-            // 6 parallel threads spikes transient CPU heap by ~1.8 GiB, pushing the
-            // just-loaded target model into macOS VM compression and causing ~8s warmup stalls.
+            // On <=36 GiB Macs, quantizing a BF16 drafter across 6 parallel threads spikes
+            // transient CPU heap by 1-2 GiB, pushing the just-loaded target model into macOS
+            // VM compression / SSD swapouts during warmup.
             const sys_ram = memory.getSystemMemoryBytes();
-            if (sys_ram > 0 and sys_ram <= 36 * 1024 * 1024 * 1024 and cfg.hidden_size >= 4096) {
-                try parallel_load.parallelFor(6, 1, &lctx, LoadCtx.runTask);
-            } else {
-                try parallel_load.parallelFor(6, 6, &lctx, LoadCtx.runTask);
-            }
+            const limit: usize = if (sys_ram > 0 and sys_ram <= 36 * 1024 * 1024 * 1024) 1 else 6;
+            try parallel_load.parallelForCapped(6, 6, limit, &lctx, LoadCtx.runTask);
         }
 
         var ring0 = try Df2RingSlot.init(rt, cfg.num_key_value_heads, cfg.head_dim, target.subset_split > 0, false);
@@ -625,7 +639,34 @@ pub const Qwen4NativeDFlash2 = struct {
         r.ring_write = snap.ring_write;
         r.use_subset = self.subset_split > 0;
         r.subset_oob_cnt = 0;
+        r.recent_len = 0;
+        r.recent_idx = 0;
         if (slot == 0) self.last_draft_len = 0;
+    }
+
+    /// Rewinds `drop_toks` speculative overshoot tokens from `slot`'s KV ring before
+    /// capturing a decode-end prefix snapshot. Drops deferred slot-0 taps first so
+    /// overshot rows are never written to the GPU ring.
+    pub fn rollbackSlot(self: *Qwen4NativeDFlash2, slot: usize, drop_toks: usize) void {
+        if (drop_toks == 0 or slot >= self.rings.len) return;
+        var rem = drop_toks;
+        if (slot == 0 and self.pending_obs_len > 0) {
+            if (self.pending_obs_len > rem) {
+                self.pending_obs_len -= rem;
+                return;
+            }
+            rem -= self.pending_obs_len;
+            self.pending_obs_len = 0;
+            self.pending_obs_tap = null;
+        }
+        if (rem == 0) return;
+        df2_nv.dflash2_native_sync(self.eng);
+        if (self.rings[slot]) |*r| {
+            const drop_i64: i64 = @intCast(@min(rem, @as(usize, @intCast(@max(r.ring_fed, 0)))));
+            r.ring_fed -= drop_i64;
+            const drop_i32: i32 = @intCast(@mod(drop_i64, RING_CAPACITY));
+            r.ring_write = @mod(r.ring_write - drop_i32 + RING_CAPACITY, RING_CAPACITY);
+        }
     }
 
     pub fn reset(self: *Qwen4NativeDFlash2) void {
@@ -637,6 +678,8 @@ pub const Qwen4NativeDFlash2 = struct {
         r0.ring_write = 0;
         r0.use_subset = self.subset_split > 0;
         r0.subset_oob_cnt = 0;
+        r0.recent_len = 0;
+        r0.recent_idx = 0;
         self.last_draft_len = 0;
     }
 
@@ -836,12 +879,11 @@ pub const Qwen4NativeDFlash2 = struct {
         lookup_chain: []const u32,
     ) !(if (with_reject) draft_tree.DraftTreeWithReject else draft_tree.DraftTree) {
         const r0 = self.slot0();
-        self.noteSubsetOob(r0, anchor);
+        const v_split: i32 = self.recordAnchorAndSelectSplit(r0, anchor);
         var block_ids: [16]u32 = .{self.cfg.mask_token_id} ** 16;
         block_ids[0] = anchor;
         const views = r0.ringViews();
         const ctx_len: i32 = @intCast(@min(r0.ring_fed, @as(i64, RING_CAPACITY)));
-        const v_split: i32 = if (r0.use_subset) self.subset_split else 0;
         if (self.is_dspine) {
             const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
             var nout: df2_nv.DSpineDraftFrontOut = undefined;
@@ -1032,6 +1074,8 @@ pub const Qwen4NativeDFlash2 = struct {
         const r = try self.ensureSlot(slot);
         r.ring_fed = 0;
         r.ring_write = 0;
+        r.recent_len = 0;
+        r.recent_idx = 0;
         r.use_subset = self.subset_split > 0;
         r.subset_oob_cnt = 0;
     }

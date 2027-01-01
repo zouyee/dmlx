@@ -49,6 +49,7 @@ pub fn NativeModelAdapter(
     const has_step_batch = @hasDecl(Runner, "stepBatchSpeculative");
     const has_step_batch_sampled = @hasDecl(Runner, "stepBatchSpeculativeSampled");
     const has_release_slot = @hasDecl(Runner, "releaseSlot");
+    const has_trim_slot = @hasDecl(Runner, "trimSlotForPrefixSave");
     const has_estimate_concurrent_slot_bytes = @hasDecl(Runner, "estimateConcurrentSlotBytes");
     const has_active_max_slots = @hasDecl(Runner, "activeMaxSlots");
     const has_configure_kv_quant = @hasDecl(Runner, "configureKvQuant");
@@ -183,6 +184,13 @@ pub fn NativeModelAdapter(
             self.runner.releaseSlot(slot);
         }
 
+        fn trimSlotForPrefixSaveFn(ptr: *anyopaque, slot: usize, target_len: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.lock();
+            defer self.unlock();
+            self.runner.trimSlotForPrefixSave(slot, target_len);
+        }
+
         fn estimateConcurrentSlotBytesFn(ptr: *anyopaque, prompt: []const u32) usize {
             const self: *Self = @ptrCast(@alignCast(ptr));
             self.lock();
@@ -273,6 +281,7 @@ pub fn NativeModelAdapter(
             .stepBatchSpeculative = if (has_step_batch) &stepBatchSpeculative else unreachable,
             .stepBatchSpeculativeSampled = if (has_step_batch_sampled) &stepBatchSpeculativeSampled else null,
             .releaseSlot = if (has_release_slot) &releaseSlot else unreachable,
+            .trimSlotForPrefixSave = if (has_trim_slot) &trimSlotForPrefixSaveFn else null,
             .estimateConcurrentSlotBytes = if (has_estimate_concurrent_slot_bytes) &estimateConcurrentSlotBytesFn else null,
             .activeMaxSlots = if (has_active_max_slots) &activeMaxSlotsFn else null,
         };

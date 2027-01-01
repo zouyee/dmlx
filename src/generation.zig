@@ -152,6 +152,9 @@ pub const NativeBatchOps = struct {
         out_counts: []usize,
     ) anyerror!void = null,
     releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,
+    /// Optional hook trimming speculative overshoot tokens past a stop point
+    /// right before `releaseSlot` snapshots the decode-end prefix boundary.
+    trimSlotForPrefixSave: ?*const fn (ctx: *anyopaque, slot: usize, target_len: usize) void = null,
     /// Optional hook estimating incremental unified memory (in bytes) required to
     /// admit `prompt` on a concurrent slot, excluding already-allocated slot state
     /// and zero-copy resident prefix KV blocks.
@@ -304,4 +307,112 @@ pub fn isStopToken(token: u32, stop_tokens: []const u32) bool {
         if (token == st) return true;
     }
     return false;
+}
+
+/// Lightweight zero-allocation engine-side tracker for `.muse_channel` tool-call
+/// `<|eom|>` stops (`<|start|>assistant to=<tool><|message|>...<|eom|>`).
+/// Stops generation immediately on the closing `<|eom|>` token of a tool block
+/// instead of waiting for HTTP-side cancellation after an extra speculative round.
+pub const MuseToolEomTracker = struct {
+    const State = enum { header, non_tool, tool };
+
+    state: State = .header,
+    in_marker: bool = false,
+    marker_buf: [24]u8 = undefined,
+    marker_len: u8 = 0,
+    hdr_buf: [48]u8 = undefined,
+    hdr_len: u8 = 0,
+    tool_has_body: bool = false,
+
+    fn classifyHeader(hdr: []const u8) State {
+        const at = std.mem.indexOf(u8, hdr, "to=") orelse return .non_tool;
+        const rest = hdr[at + 3 ..];
+        const end = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
+        const rec = rest[0..end];
+        if (rec.len == 0 or
+            std.mem.eql(u8, rec, "self") or
+            std.mem.eql(u8, rec, "user") or
+            std.mem.eql(u8, rec, "commentary"))
+        {
+            return .non_tool;
+        }
+        return .tool;
+    }
+
+    /// Feed decoded token bytes; returns `true` when a non-empty tool block just
+    /// terminated with `<|eom|>`.
+    pub fn feed(self: *MuseToolEomTracker, text: []const u8) bool {
+        var stopped = false;
+        for (text) |ch| {
+            if (self.in_marker) {
+                if (self.marker_len < self.marker_buf.len) {
+                    self.marker_buf[self.marker_len] = ch;
+                    self.marker_len += 1;
+                } else {
+                    self.in_marker = false;
+                    self.marker_len = 0;
+                    continue;
+                }
+                const m = self.marker_buf[0..self.marker_len];
+                if (m.len == 2 and m[1] != '|') {
+                    // Not a `<|...|>` control marker; replay the `<` and `ch` into active state.
+                    self.in_marker = false;
+                    self.marker_len = 0;
+                    self.consumePlain('<');
+                    self.consumePlain(ch);
+                    continue;
+                }
+                if (m.len >= 4 and m[m.len - 2] == '|' and m[m.len - 1] == '>') {
+                    if (std.mem.eql(u8, m, "<|start|>")) {
+                        self.state = .header;
+                        self.hdr_len = 0;
+                        self.tool_has_body = false;
+                    } else if (std.mem.eql(u8, m, "<|message|>")) {
+                        self.state = classifyHeader(self.hdr_buf[0..self.hdr_len]);
+                        self.tool_has_body = false;
+                    } else if (std.mem.eql(u8, m, "<|eom|>")) {
+                        if (self.state == .tool and self.tool_has_body) stopped = true;
+                        self.state = .non_tool;
+                        self.tool_has_body = false;
+                    } else if (std.mem.eql(u8, m, "<|eot|>") or std.mem.eql(u8, m, "<|end_of_text|>")) {
+                        self.state = .non_tool;
+                        self.tool_has_body = false;
+                    }
+                    self.in_marker = false;
+                    self.marker_len = 0;
+                }
+                continue;
+            }
+            if (ch == '<') {
+                self.in_marker = true;
+                self.marker_buf[0] = '<';
+                self.marker_len = 1;
+                continue;
+            }
+            self.consumePlain(ch);
+        }
+        return stopped;
+    }
+
+    fn consumePlain(self: *MuseToolEomTracker, ch: u8) void {
+        switch (self.state) {
+            .header => {
+                if (self.hdr_len < self.hdr_buf.len) {
+                    self.hdr_buf[self.hdr_len] = ch;
+                    self.hdr_len += 1;
+                }
+            },
+            .tool => self.tool_has_body = true,
+            .non_tool => {},
+        }
+    }
+};
+
+test "MuseToolEomTracker triggers only on non-empty tool block <|eom|>" {
+    var tr = MuseToolEomTracker{};
+    try std.testing.expect(!tr.feed(" to=self<|message|>plan step 1<|eom|>"));
+    try std.testing.expect(!tr.feed("<|start|>assistant to=commentary<|message|>reading file<|eom|>"));
+    try std.testing.expect(!tr.feed("<|start|>assistant to=read<|message|><atem:function_calls>"));
+    try std.testing.expect(!tr.feed("<atem:invoke name=\"read\"></atem:invoke></atem:function_calls>"));
+    try std.testing.expect(tr.feed("<|eom|>"));
 }

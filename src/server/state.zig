@@ -8,6 +8,7 @@
 const std = @import("std");
 const tokenizer_mod = @import("../tokenizer.zig");
 const memory_mod = @import("../memory.zig");
+const native_spec_mod = @import("../models/common/native_speculative.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const generation_mod = @import("../generation.zig");
 const engine = @import("../engine/root.zig");
@@ -190,19 +191,35 @@ pub const ServerState = struct {
     pub fn warmupNativeDecode(self: *const ServerState) void {
         const nd = self.vtable.native_decode orelse return;
         if (!runtime_config.startupWarmupEnabled()) return;
+        native_spec_mod.setWarmupSuppress(true);
+        defer native_spec_mod.setWarmupSuppress(false);
+
         const t0 = memory_mod.awakeNowNs();
         const dummy_toks = [_]u32{ 1, 1 };
-        _ = nd.forward(self.vtable.ptr, &dummy_toks, null) catch |err| {
+        const first_tok_opt: ?u32 = nd.forward(self.vtable.ptr, &dummy_toks, null) catch |err| blk: {
             std.log.warn("[startup] warmup forward skipped: {}", .{err});
+            break :blk null;
         };
         const t1 = memory_mod.awakeNowNs();
+        // Run one dummy speculative step so DFlash2/DSpine Metal pipelines and GPU page
+        // fault-in complete at startup rather than stalling Request 1's first decode round.
+        if (first_tok_opt) |first_tok| {
+            if (nd.stepSpeculative) |step_fn| {
+                var warm_out: [generation_mod.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+                _ = step_fn(self.vtable.ptr, first_tok, &warm_out) catch |err| {
+                    std.log.debug("[startup] warmup speculative step skipped: {}", .{err});
+                };
+            }
+        }
+        const t2 = memory_mod.awakeNowNs();
         nd.reset(self.vtable.ptr) catch |err| {
             std.log.warn("[startup] warmup reset failed: {}", .{err});
         };
-        const t2 = memory_mod.awakeNowNs();
+        const t3 = memory_mod.awakeNowNs();
         const fwd_ms: f64 = @as(f64, @floatFromInt(t1 -| t0)) / 1_000_000.0;
-        const rst_ms: f64 = @as(f64, @floatFromInt(t2 -| t1)) / 1_000_000.0;
-        std.log.info("[startup] warmed up native Metal pipelines in {d:.1} ms (forward={d:.1} ms, reset={d:.1} ms)", .{ fwd_ms + rst_ms, fwd_ms, rst_ms });
+        const spec_ms: f64 = @as(f64, @floatFromInt(t2 -| t1)) / 1_000_000.0;
+        const rst_ms: f64 = @as(f64, @floatFromInt(t3 -| t2)) / 1_000_000.0;
+        std.log.info("[startup] warmed up native Metal pipelines in {d:.1} ms (forward={d:.1} ms, spec={d:.1} ms, reset={d:.1} ms)", .{ fwd_ms + spec_ms + rst_ms, fwd_ms, spec_ms, rst_ms });
     }
 
     pub fn deinit(self: *ServerState) void {

@@ -68,6 +68,7 @@ pub const RequestBuildOpts = struct {
     seed: ?u64 = null,
     stop_strings: ?[]const []const u8 = null,
     ignore_eos: bool = false,
+    has_tools: bool = false,
     streaming: bool = false,
     guided_json_schema: ?[]const u8 = null,
     guided_frame: grammar_mod.Frame = .plain,
@@ -90,6 +91,7 @@ pub fn buildRequestConfig(state: *const ServerState, server_config: ServerConfig
         .seed = seed,
         .stop_strings = opts.stop_strings,
         .stop_tokens = if (opts.ignore_eos) &.{} else state.stop_tokens,
+        .has_tools = opts.has_tools,
         .streaming = opts.streaming,
         .model_name = opts.model_name,
         .guided_json_schema = opts.guided_json_schema,
@@ -256,7 +258,10 @@ pub const EngineTurn = struct {
             self.waitDoneAndRecordMetrics();
         }
         try self.drainEvents(sse, &ctx, Ctx.onEvent);
-        if (router.early_stopped) self.abort();
+        if (router.early_stopped) {
+            self.req_state.setEarlyStopTokens(router.routedTokens().len);
+            self.abort();
+        }
         ka.stop();
         self.waitDoneAndRecordMetrics();
         return .{ .finish_reason = finish_reason, .finished = finished };

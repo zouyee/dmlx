@@ -1296,6 +1296,7 @@ pub fn prepareChatTurn(
         .seed = req.seed,
         .stop_strings = req.stop,
         .ignore_eos = req.ignore_eos orelse false,
+        .has_tools = has_tools,
         .streaming = streaming,
         .guided_json_schema = guided_schema,
         .guided_frame = guidedFrame(state),

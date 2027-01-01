@@ -1211,7 +1211,7 @@ const SERIAL_VER_SLIDE_SQ8: u32 = 1;
 const SERIAL_MAGIC_SLIDE_Q4: u32 = 0x444B_5134; // "DKQ4"
 const SERIAL_VER_SLIDE_Q4: u32 = 1;
 const SLIDE_Q4_GROUP_SIZE: usize = 32;
-const SLIDE_Q4_AUTO_THRESHOLD_BYTES: usize = 128 * 1024 * 1024;
+pub const SLIDE_Q4_AUTO_THRESHOLD_BYTES: usize = 128 * 1024 * 1024;
 
 const SlideSq8Header = extern struct {
     magic: u32 = SERIAL_MAGIC_SLIDE_SQ8,

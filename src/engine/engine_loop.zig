@@ -590,10 +590,16 @@ pub const EngineLoop = struct {
             var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
             try req.generated_tokens.append(self.allocator, tok);
 
+            const check_muse_eom = req.has_tools and !is_done and
+                self.model.lifecycle != null and
+                self.model.lifecycle.?.protocol.tool_protocol == .muse_channel;
             var stop_hit = false;
-            if (req.streaming or req.stop_matcher != null) {
+            if (req.streaming or req.stop_matcher != null or check_muse_eom) {
                 const row = self.rowTokenSlice(req, tok, is_done);
                 stop_hit = row.stopped;
+                if (check_muse_eom and row.text.len > 0 and req.muse_eom_tracker.feed(row.text)) {
+                    stop_hit = true;
+                }
                 if (stop_hit) is_done = true;
                 const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
                 if (req.streaming) {
@@ -736,6 +742,28 @@ pub const EngineLoop = struct {
             fn releaseSlot(st: *@This(), s: usize, err_msg: ?[]const u8) void {
                 const sl = &st.slots[s];
                 const r = sl.req orelse return;
+                if (st.batch.trimSlotForPrefixSave) |trim_fn| {
+                    const early_n = r.early_stop_tokens.load(.acquire);
+                    if (early_n > 0) {
+                        trim_fn(st.loop.model.ptr, s, r.prompt_tokens.len + early_n);
+                    } else if (err_msg == null and r.generated_tokens.items.len > 0) {
+                        var keep_gen = r.generated_tokens.items.len;
+                        if (st.loop.model.lifecycle) |lc| {
+                            // On Gemma 4 tool turns, the model occasionally emits `<turn|>` (106)
+                            // after `<tool_call|>` while the next turn replays `<|tool_response>` (50).
+                            // Dropping that single trailing stop token aligns decode-end with Turn N+1.
+                            if (lc.protocol.tool_protocol == .gemma4_channel and r.has_tools) {
+                                const last_t = r.generated_tokens.items[keep_gen - 1];
+                                if (generation_mod.isStopToken(last_t, r.stop_tokens) and
+                                    (lc.protocol.tool_call_end_token == null or last_t != lc.protocol.tool_call_end_token.?))
+                                {
+                                    keep_gen -= 1;
+                                }
+                            }
+                        }
+                        trim_fn(st.loop.model.ptr, s, r.prompt_tokens.len + keep_gen);
+                    }
+                }
                 st.batch.releaseSlot(st.loop.model.ptr, s);
                 if (err_msg) |msg| {
                     if (!r.completion.isDone()) r.completion.deliverError(msg);
