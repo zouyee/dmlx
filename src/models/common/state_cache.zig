@@ -412,6 +412,11 @@ pub const StateCache = struct {
 
     /// Returns the length of the longest RAM-tracked prefix of `tokens` that is
     /// already indexed on L2 disk (pure in-memory check, zero disk I/O).
+    /// Returns the longest strict/equal prefix length of `tokens` that is already
+    /// persisted in L2 `disk_index` (O(entries) pure in-memory hash/prefix check,
+    /// zero disk I/O). Checks both RAM entries and disk-only entries so large
+    /// states exceeding `ram_budget_bytes` (or recovered across restarts) still
+    /// respect L2 checkpoint strides.
     pub fn longestDiskBackedPrefix(self: *const StateCache, tokens: []const u32) usize {
         var best: usize = 0;
         for (self.ram_entries.items) |*e| {
@@ -419,6 +424,13 @@ pub const StateCache = struct {
             if (self.findDiskByKey(e.key_hash) == null) continue;
             if (std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
                 best = e.tokens.len;
+            }
+        }
+        for (self.disk_index.items) |*d| {
+            const n: usize = d.n_tokens;
+            if (n <= best or n > tokens.len) continue;
+            if (computeKeyHash(self.model_hash, tokens[0..n]) == d.key_hash) {
+                best = n;
             }
         }
         return best;
@@ -1466,8 +1478,10 @@ test "StateCache async_writes persists off critical path, drains on reopen, and 
         try std.testing.expect(r2.stored_ram and !r2.stored_l2);
         try std.testing.expectEqual(@as(usize, 128), sc.longestDiskBackedPrefix(&toks));
 
-        // Clearing RAM and reading from disk must drain in-flight async writes seamlessly.
+        // Clearing RAM and reading from disk must drain in-flight async writes seamlessly,
+        // and longestDiskBackedPrefix must still recognize disk-only entries via disk_index.
         sc.clearRam();
+        try std.testing.expectEqual(@as(usize, 128), sc.longestDiskBackedPrefix(&toks));
         var hit = (try sc.findBestMatch(alloc, &toks, toks.len, false, FLAG_SYSTEM_BOUNDARY)) orelse return error.ExpectedAsyncDiskHit;
         defer hit.deinit(alloc);
         try std.testing.expectEqual(Source.l2_disk, hit.source);
@@ -1475,13 +1489,15 @@ test "StateCache async_writes persists off critical path, drains on reopen, and 
         try std.testing.expectEqualStrings("SYS_ASYNC_PAYLOAD", hit.payload);
     }
 
-    // Simulated restart: deinit drained async queue, cold reopen finds the persisted state.
+    // Simulated restart: deinit drained async queue, cold reopen finds the persisted state
+    // and longestDiskBackedPrefix reports 128 before any RAM entries exist.
     var sc2 = try StateCache.init(alloc, MODEL_HASH, 1024 * 1024, 8, .{
         .dir_opt = base_dir,
         .max_entries = 8,
         .max_bytes = 1024 * 1024,
     });
     defer sc2.deinit();
+    try std.testing.expectEqual(@as(usize, 128), sc2.longestDiskBackedPrefix(&toks));
     var hit2 = (try sc2.findBestMatch(alloc, &toks, toks.len, false, FLAG_SYSTEM_BOUNDARY)) orelse return error.ExpectedReopenHit;
     defer hit2.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 77), hit2.first_token_id);

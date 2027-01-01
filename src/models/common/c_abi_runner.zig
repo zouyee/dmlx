@@ -855,7 +855,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             if (df2_ring_opt != null) flags |= state_cache_mod.FLAG_HAS_DRAFTER;
             if (is_checkpoint) flags |= state_cache_mod.FLAG_SYSTEM_BOUNDARY;
 
-            const stats = self.ms_prefix.saveBoundary(pkv, slot, tokens, w.buf.items, .{
+            _ = self.ms_prefix.saveBoundary(pkv, slot, tokens, w.buf.items, .{
                 .flags = flags,
                 .first_token_id = first_token_id orelse 0,
                 .persist_l2 = persist_l2,
@@ -864,17 +864,6 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 return;
             };
             self.slots.last_saved_len[slot] = tokens.len;
-            if (stats.blk_new > 0 or stats.stored_l2) {
-                std.log.info("[{s}] slot {d} saved multi-slot prefix ({d} tok, new_l2_blks={d}, reused_l2_blks={d}, state_l2={}, cp={})", .{
-                    Traits.log_tag,
-                    slot,
-                    tokens.len,
-                    stats.blk_new,
-                    stats.blk_reuse,
-                    stats.stored_l2,
-                    is_checkpoint,
-                });
-            }
         }
 
         fn savePrefixSnapshotBf16(
