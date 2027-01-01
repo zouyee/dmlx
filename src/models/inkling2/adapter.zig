@@ -32,6 +32,7 @@ const Inkling2Adapter = native_adapter.NativeModelAdapter(
     Inkling2VisionExtra,
     .{
         .max_batch_slots = 4,
+        .paged_kv_offload = true,
         .stop_tokens = &inkling2_stop_tokens,
         .stop_protocol = inkling2_stop_protocol,
         .configure_speculative_with_path = spec_common.makeConfigureWithPathHook(native_runner_mod.Inkling2NativeRunner, .{

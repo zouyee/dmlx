@@ -3429,3 +3429,576 @@ kernel void ink2_commit_kv_q8_gs32_gpu(
             params[0], params[1], params[2], tgid.y, tgid.x, uint(path[i]), params[3] + i, lane);
     }
 }
+
+// ============================================================
+// 8. Unified Shared PagedKvStore (Hadamard-Q8) Global Attention
+// ============================================================
+
+// In-register 1-simdgroup (32 lanes x float4) normalized Sylvester WHT-128.
+// Matches `dmlx_wht128_tg` in `metal_common.metal` bit-for-bit with zero TG memory.
+static inline float4 ink2_wht128_reg(float4 v, uint lane) {
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    #pragma unroll
+    for (uint s = 1u; s <= 16u; s <<= 1u) {
+        const float4 b = simd_shuffle_xor(v, ushort(s));
+        v = ((lane & s) == 0u) ? (v + b) : (b - v);
+    }
+    return v * 0.08838834764831845f;
+}
+
+// Transpose head-major [NKV, S, 128] BF16 TK/TV into token-major spatial and WHT-128
+// rotated staging/tail buffers (`[dst_row0 + s, NKV, 128]`) in one pass.
+// Grid: (NKV, S, 1), TG: (32, 1, 1).
+kernel void ink2_head_major_to_stage_kv(
+    const device bfloat16_t* tk    [[buffer(0)]],
+    const device bfloat16_t* tv    [[buffer(1)]],
+    device bfloat16_t* dst_k_sp    [[buffer(2)]],
+    device bfloat16_t* dst_v_sp    [[buffer(3)]],
+    device bfloat16_t* dst_k_rot   [[buffer(4)]],
+    device bfloat16_t* dst_v_rot   [[buffer(5)]],
+    constant uint* params          [[buffer(6)]], // [NKV, S, dst_sp_row0, dst_rot_row0]
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint2 tgid                     [[threadgroup_position_in_grid]])
+{
+    const uint NKV = params[0];
+    const uint S = params[1];
+    const uint h = tgid.x;
+    const uint s = tgid.y;
+    if (h >= NKV || s >= S) return;
+
+    const ulong src_off = (ulong(h) * ulong(S) + ulong(s)) * 128ul + ulong(lane) * 4ul;
+    const vec<bfloat16_t, 4> kb = *((const device vec<bfloat16_t, 4>*)(tk + src_off));
+    const vec<bfloat16_t, 4> vb = *((const device vec<bfloat16_t, 4>*)(tv + src_off));
+
+    const ulong sp_off = (ulong(params[2] + s) * ulong(NKV) + ulong(h)) * 128ul + ulong(lane) * 4ul;
+    *((device vec<bfloat16_t, 4>*)(dst_k_sp + sp_off)) = kb;
+    *((device vec<bfloat16_t, 4>*)(dst_v_sp + sp_off)) = vb;
+
+    const float4 kr = ink2_wht128_reg(ink2_to_f4(kb), lane);
+    const float4 vr = ink2_wht128_reg(ink2_to_f4(vb), lane);
+    const ulong rot_off = (ulong(params[3] + s) * ulong(NKV) + ulong(h)) * 128ul + ulong(lane) * 4ul;
+    *((device vec<bfloat16_t, 4>*)(dst_k_rot + rot_off)) = vec<bfloat16_t, 4>(bfloat16_t(kr.x), bfloat16_t(kr.y), bfloat16_t(kr.z), bfloat16_t(kr.w));
+    *((device vec<bfloat16_t, 4>*)(dst_v_rot + rot_off)) = vec<bfloat16_t, 4>(bfloat16_t(vr.x), bfloat16_t(vr.y), bfloat16_t(vr.z), bfloat16_t(vr.w));
+}
+
+// Cooperative L-token split-K global relative-bias tree SDPA over shared `PagedKvStore`
+// Hadamard-Q8 blocks + rotated session tail (`tail_k`/`tail_v` at `tail_rot_row0`).
+// Grid: (1, NKV, n_splits), TG: (L * 32, 1, 1), L in [1..8], GQA = 3, HD = 128.
+kernel void ink2_rel_tree_sdpa_paged_coop_split(
+    const device float* Q               [[buffer(0)]],  // [NH, L, 128] f32
+    const device float* REL             [[buffer(1)]],  // [L, NH, 16] f32
+    const device DmlxKvChunkPtr* chunks [[buffer(2)]],
+    const device uint* slot_table       [[buffer(3)]],
+    const device half* block_scales     [[buffer(4)]],
+    const device bfloat16_t* tail_k     [[buffer(5)]],  // [cap, NKV, 128] bf16 (WHT at tail_rot_row0)
+    const device bfloat16_t* tail_v     [[buffer(6)]],
+    const device bfloat16_t* RJ         [[buffer(7)]],  // [16, R] bf16
+    const device bfloat16_t* QRG        [[buffer(8)]],  // [L, qrg_stride] bf16
+    const device uint* tree_prm         [[buffer(9)]],
+    device float* part_m                [[buffer(10)]],
+    device float* part_l                [[buffer(11)]],
+    device float* part_o                [[buffer(12)]],
+    constant uint* params               [[buffer(13)]],
+    uint sg                             [[simdgroup_index_in_threadgroup]],
+    uint lane                           [[thread_index_in_simdgroup]],
+    uint3 tgid                          [[threadgroup_position_in_grid]])
+{
+    constexpr uint GQA = 3u, BK = 8u;
+    const uint NH = params[0];
+    const uint NKV = params[1];
+    const uint DREL = params[3];
+    const uint R = params[4];
+    const uint L = params[5];
+    const uint n_sealed = params[6];
+    const uint tail_len = params[7];
+    const uint offset = params[8];
+    const uint slot_bytes = params[9];
+    const uint v_byte_off = params[10];
+    const uint qrg_stride = params[11];
+    const uint sink_off = params[12];
+    const float scale = as_type<float>(params[13]);
+    const uint n_splits = params[14];
+    const uint tail_rot_row0 = params[15];
+
+    const uint r = sg;
+    const uint kvh = tgid.y;
+    const uint sp = tgid.z;
+    const uint h0 = kvh * GQA;
+    const uint depth_r = tree_prm[r];
+    const uint anc_mask = tree_prm[MAX_L + r];
+    const uint pos_r = offset + depth_r;
+    const uint n_sealed_toks = n_sealed * 16u;
+    const uint n_far_all = (offset > R) ? (offset - R) : 0u;
+    const uint chunk = (offset + n_splits - 1u) / n_splits;
+    const uint c_beg = sp * chunk;
+    const uint c_end = min(c_beg + chunk, offset);
+
+    float4 q[GQA], o[GQA];
+    float rel[GQA], m[GQA], l[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {
+        const uint h = h0 + g;
+        const device float* qp = Q + (ulong(h) * ulong(L) + ulong(r)) * 128ul + lane * 4u;
+        q[g] = ink2_wht128_reg(float4(qp[0], qp[1], qp[2], qp[3]) * scale, lane);
+        o[g] = float4(0.0f);
+        rel[g] = (lane < DREL) ? REL[(ulong(r) * ulong(NH) + ulong(h)) * ulong(DREL) + lane] : 0.0f;
+        m[g] = (sp == 0u) ? float(QRG[ulong(r) * ulong(qrg_stride) + ulong(sink_off) + h]) : -FLT_MAX;
+        l[g] = (sp == 0u) ? 1.0f : 0.0f;
+    }
+
+    threadgroup float4 K_sm[BK * 32u];
+    threadgroup float4 V_sm[BK * 32u];
+
+    for (uint t0 = c_beg; t0 < c_end; t0 += BK) {
+        const uint cnt = min(BK, c_end - t0);
+        for (uint u = sg; u < cnt; u += L) {
+            const uint pos = t0 + u;
+            if (pos < n_sealed_toks) {
+                const uint blk = pos >> 4u;
+                const uint bt = pos & 15u;
+                const uint phys_slot = slot_table[blk];
+                float4 kv = float4(0.0f);
+                float4 vv = float4(0.0f);
+                if (phys_slot != 0xFFFFFFFFu) {
+                    const uint cid = phys_slot >> 6u;
+                    const device uchar* sb = chunks[cid].data + ulong(phys_slot & 63u) * ulong(slot_bytes);
+                    const ulong toff = (ulong(bt) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(lane) * 4ul;
+                    const ulong sc_base = ulong(phys_slot) * 32ul * ulong(NKV);
+                    const float ksc = float(block_scales[sc_base + ulong(bt) * ulong(NKV) + ulong(kvh)]);
+                    const float vsc = float(block_scales[sc_base + (16ul + ulong(bt)) * ulong(NKV) + ulong(kvh)]);
+                    kv = float4(*((const device char4*)(sb + toff))) * ksc;
+                    vv = float4(*((const device char4*)(sb + ulong(v_byte_off) + toff))) * vsc;
+                }
+                K_sm[u * 32u + lane] = kv;
+                V_sm[u * 32u + lane] = vv;
+            } else {
+                const uint ti = tail_rot_row0 + (pos - n_sealed_toks);
+                const ulong toff = (ulong(ti) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(lane) * 4ul;
+                K_sm[u * 32u + lane] = ink2_to_f4(*((const device vec<bfloat16_t, 4>*)(tail_k + toff)));
+                V_sm[u * 32u + lane] = ink2_to_f4(*((const device vec<bfloat16_t, 4>*)(tail_v + toff)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool tile_all_fast = (t0 + cnt <= n_far_all);
+        if (tile_all_fast) {
+            for (uint u = 0u; u < cnt; ++u) {
+                const float4 kf = K_sm[u * 32u + lane];
+                const float4 vf = V_sm[u * 32u + lane];
+                #pragma unroll
+                for (uint g = 0u; g < GQA; ++g)
+                    ink2_sdpa_online_step(q[g], rel[g], kf, vf, 0.0f, false, 0u, m[g], l[g], o[g]);
+            }
+        } else {
+            for (uint u = 0u; u < cnt; ++u) {
+                const uint dist = pos_r - (t0 + u);
+                const float4 kf = K_sm[u * 32u + lane];
+                const float4 vf = V_sm[u * 32u + lane];
+                const float b = (lane < DREL && dist < R) ? float(RJ[ulong(lane) * ulong(R) + dist]) : 0.0f;
+                #pragma unroll
+                for (uint g = 0u; g < GQA; ++g)
+                    ink2_sdpa_online_step(q[g], rel[g], kf, vf, b, dist < R, 0u, m[g], l[g], o[g]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sp == 0u) {
+        for (uint k = 0u; k < L; ++k) {
+            if (((anc_mask >> k) & 1u) == 0u) continue;
+            const uint dist = depth_r - tree_prm[k];
+            const ulong toff = (ulong(tail_rot_row0 + tail_len + k) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(lane) * 4ul;
+            const float4 kf = ink2_to_f4(*((const device vec<bfloat16_t, 4>*)(tail_k + toff)));
+            const float4 vf = ink2_to_f4(*((const device vec<bfloat16_t, 4>*)(tail_v + toff)));
+            const float b = (lane < DREL && dist < R) ? float(RJ[ulong(lane) * ulong(R) + dist]) : 0.0f;
+            #pragma unroll
+            for (uint g = 0u; g < GQA; ++g)
+                ink2_sdpa_online_step(q[g], rel[g], kf, vf, b, dist < R, 0u, m[g], l[g], o[g]);
+        }
+    }
+
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {
+        const uint h = h0 + g;
+        const ulong pidx = (ulong(r) * ulong(NH) + ulong(h)) * ulong(n_splits) + ulong(sp);
+        if (lane == 0u) { part_m[pidx] = (l[g] > 0.0f) ? m[g] : -FLT_MAX; part_l[pidx] = l[g]; }
+        device float* po = part_o + pidx * 128ul + lane * 4u;
+        po[0] = o[g].x; po[1] = o[g].y; po[2] = o[g].z; po[3] = o[g].w;
+    }
+}
+
+// Split-K combine + inverse WHT-128 + sigmoid output gate for paged global visits.
+// Grid: (NH, L, 1), TG: (32, 1, 1).
+kernel void ink2_rel_tree_sdpa_combine_wht(
+    const device float* part_m     [[buffer(0)]],
+    const device float* part_l     [[buffer(1)]],
+    const device float* part_o     [[buffer(2)]],
+    const device bfloat16_t* QRG   [[buffer(3)]],
+    device half* O_half            [[buffer(4)]],
+    constant uint* params          [[buffer(5)]], // [NH, HD, qrg_stride, gate_off, is_local, n_splits]
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint2 tgid                     [[threadgroup_position_in_grid]])
+{
+    const uint NH = params[0];
+    const uint HD = params[1];
+    const uint qrg_stride = params[2];
+    const uint gate_off = params[3];
+    const uint is_local = params[4];
+    const uint n_splits = params[5];
+    const uint h = tgid.x;
+    const uint r = tgid.y;
+
+    const ulong base = (ulong(r) * ulong(NH) + ulong(h)) * ulong(n_splits);
+    const float m_sp = (lane < n_splits) ? part_m[base + lane] : -FLT_MAX;
+    const float l_sp = (lane < n_splits) ? part_l[base + lane] : 0.0f;
+    const float max_m = simd_max(m_sp);
+    const float f_sp = (lane < n_splits && l_sp > 0.0f) ? fast::exp(m_sp - max_m) : 0.0f;
+    const float den = simd_sum(l_sp * f_sp);
+
+    float4 acc = float4(0.0f);
+    for (uint sp = 0u; sp < n_splits; ++sp) {
+        const float f = simd_broadcast(f_sp, sp);
+        if (f > 0.0f) {
+            const device float* po = part_o + (base + ulong(sp)) * ulong(HD) + lane * 4u;
+            acc += f * float4(po[0], po[1], po[2], po[3]);
+        }
+    }
+    acc = ink2_wht128_reg(acc, lane);
+    ink2_sdpa_gate_store4(acc, den, is_local, QRG, O_half, r, h, NH, HD, qrg_stride, gate_off, lane);
+}
+
+// Block-tiled FP16 MMA prefill SDPA with relative-position bias reading global KV
+// directly from shared `PagedKvStore` Hadamard-Q8 chunks + WHT-rotated staging buffer.
+// Grid: ((S + 15) / 16, NKV, 1), TG: (192, 1, 1).
+kernel void ink2_pf_rel_block_sdpa_paged(
+    const device float* Q               [[buffer(0)]],  // [NH, S, 128] f32
+    const device float* REL             [[buffer(1)]],  // [S, NH, 16] f32
+    const device DmlxKvChunkPtr* chunks [[buffer(2)]],
+    const device uint* slot_table       [[buffer(3)]],
+    const device half* block_scales     [[buffer(4)]],
+    const device bfloat16_t* st_k_rot   [[buffer(5)]],  // [tail_len + S, NKV, 128] bf16 (WHT)
+    const device bfloat16_t* st_v_rot   [[buffer(6)]],
+    const device bfloat16_t* RJ         [[buffer(7)]],  // [16, R] bf16
+    const device bfloat16_t* QRG        [[buffer(8)]],  // [S, qrg_stride] bf16
+    device half* O_half                 [[buffer(9)]],  // [S, NH*128] half
+    constant uint* params               [[buffer(10)]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]],
+    uint lane                           [[thread_index_in_simdgroup]],
+    uint2 tgid                          [[threadgroup_position_in_grid]])
+{
+    constexpr uint G = 3u;
+    constexpr uint RB = 2u;
+    constexpr uint NSG = G * RB; // 6
+    constexpr uint BQ = RB * 8u; // 16
+    constexpr uint BK = 16u;
+    constexpr uint HD = 128u;
+    constexpr uint DF = HD / 8u; // 16
+    constexpr uint KT = BK / 8u; // 2
+    constexpr uint LDK = HD + 8u; // 136
+    constexpr uint NT = NSG * 32u; // 192
+    constexpr uint NV = (BK * (HD / 4u) + NT - 1u) / NT; // 3
+    constexpr uint DREL = 16u;
+    constexpr uint RF = DREL / 8u; // 2
+    constexpr uint PWC = BQ + BK; // 32
+    constexpr uint LDP = PWC;
+    constexpr uint NP = (DREL * PWC + NT - 1u) / NT; // 3
+    constexpr uint LDX = (KT + 1u) * 8u; // 24
+
+    // Shared pool holds `ks` + `vs` (2 x 16 x 136 half = 8704 B) during MMA and
+    // is reused as `o_sm` (16 x 128 float = 8192 B) for Q/O Hadamard transforms.
+    threadgroup float sm_pool[16u * 136u];
+    threadgroup half* ks = (threadgroup half*)sm_pool;
+    threadgroup half* vs = ks + 16u * 136u;
+    threadgroup float pws[16u * 32u];
+    threadgroup float xsh[6u * 8u * 24u];
+
+    const uint NH = params[0];
+    const uint NKV = params[1];
+    const int R = int(params[4]);
+    const int L = int(params[5]);
+    const uint n_sealed = params[6];
+    const int offset = int(params[8]);
+    const uint slot_bytes = params[9];
+    const uint v_byte_off = params[10];
+    const uint qrg_stride = params[11];
+    const uint gate_off = params[12];
+    const uint sink_off = params[13];
+    const float scale = as_type<float>(params[14]) * M_LOG2E_F;
+
+    const uint qb = tgid.x;
+    const uint kvh = tgid.y;
+    const uint h_g = sg / RB;
+    const uint h = kvh * G + h_g;
+
+    const int row0 = int(qb * BQ);
+    const uint qid = lane / 4u;
+    const int fm = int((qid & 4u) + ((lane / 2u) % 4u));
+    const int fn = int((qid & 2u) * 2u + (lane % 2u) * 2u);
+    const int row = row0 + int(sg % RB) * 8 + fm;
+    const bool row_ok = row < L;
+    const int r_clamped = min(row, L - 1);
+    const int qpos = offset + row;
+
+    // Rotate 16 rows x 3 GQA heads of Q into Hadamard domain via `sm_pool`.
+    simdgroup_matrix<half, 8, 8> qh[DF];
+    simdgroup_matrix<float, 8, 8> of[DF];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF; ++d) of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint g = 0u; g < G; ++g) {
+        const uint hg = kvh * G + g;
+        for (uint rr = sg; rr < BQ; rr += NSG) {
+            const int r_abs = row0 + int(rr);
+            float4 qv = float4(0.0f);
+            if (r_abs < L) {
+                const device float* qp = Q + (ulong(hg) * ulong(L) + ulong(r_abs)) * 128ul + lane * 4u;
+                qv = ink2_wht128_reg(float4(qp[0], qp[1], qp[2], qp[3]), lane);
+            }
+            *((threadgroup float4*)(sm_pool + rr * 128u + lane * 4u)) = qv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (h_g == g) {
+            const threadgroup float* qrow = sm_pool + ((sg % RB) * 8u + uint(fm)) * 128u + uint(fn);
+            #pragma clang loop unroll(full)
+            for (uint d = 0u; d < DF; ++d) {
+                qh[d].thread_elements()[0] = half(qrow[d * 8u]);
+                qh[d].thread_elements()[1] = half(qrow[d * 8u + 1u]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float m = row_ok ? M_LOG2E_F * float(QRG[ulong(r_clamped) * ulong(qrg_stride) + ulong(sink_off) + h]) : 0.0f;
+    float l = 1.0f;
+
+    simdgroup_matrix<float, 8, 8> rf[RF];
+    {
+        const device float* rrow = REL + (ulong(r_clamped) * ulong(NH) + ulong(h)) * ulong(DREL) + fn;
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < RF; ++d) {
+            rf[d].thread_elements()[0] = rrow[d * 8u];
+            rf[d].thread_elements()[1] = rrow[d * 8u + 1u];
+        }
+    }
+
+    const int last_row = min(row0 + int(BQ), L) - 1;
+    const int S_tot = offset + L;
+    const int jend = min(S_tot, offset + last_row + 1);
+    const int jbeg = 0;
+    const uint n_sealed_toks = n_sealed * 16u;
+    const int sg_row0 = row0 + int(sg % RB) * 8;
+    threadgroup float* xs = xsh + sg * 8u * LDX;
+
+    float ppre[NP];
+    #define PF_PAGED_LOAD_KV(JVAL, COL, KOUT, VOUT) { \
+        const uint ju = uint(JVAL); \
+        if (ju < n_sealed_toks) { \
+            const uint blk = ju >> 4u; \
+            const uint bt = ju & 15u; \
+            const uint phys_slot = slot_table[blk]; \
+            if (phys_slot != 0xFFFFFFFFu) { \
+                const uint cid = phys_slot >> 6u; \
+                const device uchar* sb = chunks[cid].data + ulong(phys_slot & 63u) * ulong(slot_bytes); \
+                const ulong toff = (ulong(bt) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(COL) * 4ul; \
+                const ulong sc_base = ulong(phys_slot) * 32ul * ulong(NKV); \
+                const half ksc = block_scales[sc_base + ulong(bt) * ulong(NKV) + ulong(kvh)]; \
+                const half vsc = block_scales[sc_base + (16ul + ulong(bt)) * ulong(NKV) + ulong(kvh)]; \
+                KOUT = vec<half, 4>(*((const device char4*)(sb + toff))) * ksc; \
+                VOUT = vec<half, 4>(*((const device char4*)(sb + ulong(v_byte_off) + toff))) * vsc; \
+            } else { \
+                KOUT = vec<half, 4>(0.0h); \
+                VOUT = vec<half, 4>(0.0h); \
+            } \
+        } else { \
+            const ulong toff = (ulong(ju - n_sealed_toks) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(COL) * 4ul; \
+            KOUT = vec<half, 4>(*((const device vec<bfloat16_t, 4>*)(st_k_rot + toff))); \
+            VOUT = vec<half, 4>(*((const device vec<bfloat16_t, 4>*)(st_v_rot + toff))); \
+        } \
+    }
+    #define PF_PAGED_LOADP(JN) { \
+        const int cb = offset + row0 - (JN) - int(BK) + 1; \
+        for (uint n = 0u; n < NP; ++n) { \
+            const uint i = tid + n * NT; \
+            const int dd = cb + int(i % PWC); \
+            ppre[n] = (i < DREL * PWC && dd >= 0 && dd < R) ? float(RJ[ulong(i / PWC) * ulong(R) + ulong(dd)]) : 0.0f; \
+        } \
+    }
+
+    vec<half, 4> kpre[NV];
+    vec<half, 4> vpre[NV];
+    #pragma clang loop unroll(full)
+    for (uint n = 0u; n < NV; ++n) {
+        const uint i = tid + n * NT;
+        const int j = jbeg + int(i / (HD / 4u));
+        const bool ok = i < BK * (HD / 4u) && j < jend;
+        const uint col = i % (HD / 4u);
+        if (ok) {
+            PF_PAGED_LOAD_KV(j, col, kpre[n], vpre[n]);
+        } else {
+            kpre[n] = vec<half, 4>(0.0h);
+            vpre[n] = vec<half, 4>(0.0h);
+        }
+    }
+
+    const int far_last = offset + row0 - int(BK) + 1 - R;
+    const int jmid = (far_last < jbeg) ? jbeg : min(jend, jbeg + ((far_last - jbeg) / int(BK) + 1) * int(BK));
+    PF_PAGED_LOADP(jmid);
+
+    for (int phase = 0; phase < 2; ++phase) {
+        const int jb = (phase == 0) ? jbeg : jmid;
+        const int je = (phase == 0) ? jmid : jend;
+        const bool near_tile = (phase == 1);
+        for (int j0 = jb; j0 < je; j0 += int(BK)) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint n = 0u; n < NV; ++n) {
+                const uint i = tid + n * NT;
+                if (i < BK * (HD / 4u)) {
+                    const uint rr = i / (HD / 4u);
+                    const uint cc = (i % (HD / 4u)) * 4u;
+                    *((threadgroup vec<half, 4>*)(ks + rr * LDK + cc)) = kpre[n];
+                    *((threadgroup vec<half, 4>*)(vs + rr * LDK + cc)) = vpre[n];
+                }
+            }
+            if (near_tile) {
+                #pragma clang loop unroll(full)
+                for (uint n = 0u; n < NP; ++n) {
+                    const uint i = tid + n * NT;
+                    if (i < DREL * PWC) pws[(i / PWC) * LDP + (i % PWC)] = ppre[n];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint n = 0u; n < NV; ++n) {
+                const uint i = tid + n * NT;
+                const int j = j0 + int(BK) + int(i / (HD / 4u));
+                const bool ok = i < BK * (HD / 4u) && j < jend;
+                const uint col = i % (HD / 4u);
+                if (ok) {
+                    PF_PAGED_LOAD_KV(j, col, kpre[n], vpre[n]);
+                } else {
+                    kpre[n] = vec<half, 4>(0.0h);
+                    vpre[n] = vec<half, 4>(0.0h);
+                }
+            }
+            if (near_tile) PF_PAGED_LOADP(j0 + int(BK));
+
+            simdgroup_matrix<float, 8, 8> sf[KT];
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint d = 0u; d < DF; ++d) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0u; t < KT; ++t) {
+                    simdgroup_matrix<half, 8, 8> kh;
+                    const threadgroup half* kp = ks + (t * 8u + uint(fn)) * LDK + d * 8u + uint(fm);
+                    kh.thread_elements()[0] = kp[0];
+                    kh.thread_elements()[1] = kp[LDK];
+                    simdgroup_multiply_accumulate(sf[t], qh[d], kh, sf[t]);
+                }
+            }
+
+            float tmax = -INFINITY;
+            const int dist0 = qpos - (j0 + fn);
+            const int dbase = offset + sg_row0 - j0 - int(BK) + 1;
+            const bool near = near_tile && dbase < R;
+            simdgroup_matrix<float, 8, 8> xf[KT + 1u];
+            if (near) {
+                #pragma clang loop unroll(full)
+                for (uint ct = 0u; ct <= KT; ++ct) {
+                    xf[ct] = simdgroup_matrix<float, 8, 8>(0.0f);
+                    #pragma clang loop unroll(full)
+                    for (uint d = 0u; d < RF; ++d) {
+                        simdgroup_matrix<float, 8, 8> pw;
+                        simdgroup_load(pw, pws + d * 8u * LDP + (sg % RB) * 8u + ct * 8u, LDP);
+                        simdgroup_multiply_accumulate(xf[ct], rf[d], pw, xf[ct]);
+                    }
+                    simdgroup_store(xf[ct], xs + ct * 8u, LDX);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            const bool full = (row0 + offset - (j0 + int(BK) - 1) >= 0) && (j0 + int(BK) <= S_tot);
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                #pragma clang loop unroll(full)
+                for (uint e = 0u; e < 2u; ++e) {
+                    const int dist = dist0 - int(t * 8u + e);
+                    const bool vis = full || (row_ok && dist >= 0 && (j0 + int(t * 8u) + fn + int(e) < S_tot));
+                    const float bias = near ? xs[uint(fm) * LDX + uint(fm) + BK - 1u - (t * 8u + uint(fn) + e)] : 0.0f;
+                    const float v = vis ? sf[t].thread_elements()[e] * scale + M_LOG2E_F * bias : -INFINITY;
+                    sf[t].thread_elements()[e] = v;
+                    tmax = max(tmax, v);
+                }
+            }
+            tmax = max(tmax, simd_shuffle_xor(tmax, 1));
+            tmax = max(tmax, simd_shuffle_xor(tmax, 8));
+            const float nm = max(m, tmax);
+            const float f = fast::exp2(m - nm);
+            float psum = 0.0f;
+            simdgroup_matrix<half, 8, 8> ph[KT];
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                #pragma clang loop unroll(full)
+                for (uint e = 0u; e < 2u; ++e) {
+                    const float p = fast::exp2(sf[t].thread_elements()[e] - nm);
+                    ph[t].thread_elements()[e] = half(p);
+                    psum += p;
+                }
+            }
+            psum += simd_shuffle_xor(psum, 1);
+            psum += simd_shuffle_xor(psum, 8);
+            m = nm;
+            l = l * f + psum;
+            #pragma clang loop unroll(full)
+            for (uint d = 0u; d < DF; ++d) {
+                of[d].thread_elements()[0] *= f;
+                of[d].thread_elements()[1] *= f;
+            }
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                #pragma clang loop unroll(full)
+                for (uint d = 0u; d < DF; ++d) {
+                    simdgroup_matrix<half, 8, 8> vh;
+                    const vec<half, 2> vv = *((const threadgroup vec<half, 2>*)(vs + (t * 8u + uint(fm)) * LDK + d * 8u + uint(fn)));
+                    vh.thread_elements()[0] = vv[0];
+                    vh.thread_elements()[1] = vv[1];
+                    simdgroup_multiply_accumulate(of[d], ph[t], vh, of[d]);
+                }
+            }
+        }
+    }
+    #undef PF_PAGED_LOAD_KV
+    #undef PF_PAGED_LOADP
+
+    // Reuse `sm_pool` per GQA head to apply inverse WHT-128 + output sigmoid gate.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_l = 1.0f / l;
+    for (uint g = 0u; g < G; ++g) {
+        if (h_g == g) {
+            threadgroup float* orow = sm_pool + ((sg % RB) * 8u + uint(fm)) * 128u + uint(fn);
+            #pragma clang loop unroll(full)
+            for (uint d = 0u; d < DF; ++d) {
+                orow[d * 8u]      = of[d].thread_elements()[0] * inv_l;
+                orow[d * 8u + 1u] = of[d].thread_elements()[1] * inv_l;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint hg = kvh * G + g;
+        for (uint rr = sg; rr < BQ; rr += NSG) {
+            const int r_abs = row0 + int(rr);
+            if (r_abs < L) {
+                const float4 ov = ink2_wht128_reg(*((const threadgroup float4*)(sm_pool + rr * 128u + lane * 4u)), lane);
+                const ulong g_base = ulong(r_abs) * ulong(qrg_stride) + ulong(gate_off) + ulong(hg) * 128ul + lane * 4u;
+                const ulong o_base = (ulong(r_abs) * ulong(NH) + ulong(hg)) * 128ul + lane * 4u;
+                O_half[o_base + 0u] = half(bfloat16_t(ov.x * dmlx_sigmoid(float(QRG[g_base + 0u]))));
+                O_half[o_base + 1u] = half(bfloat16_t(ov.y * dmlx_sigmoid(float(QRG[g_base + 1u]))));
+                O_half[o_base + 2u] = half(bfloat16_t(ov.z * dmlx_sigmoid(float(QRG[g_base + 2u]))));
+                O_half[o_base + 3u] = half(bfloat16_t(ov.w * dmlx_sigmoid(float(QRG[g_base + 3u]))));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

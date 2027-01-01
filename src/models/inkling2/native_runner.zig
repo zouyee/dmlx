@@ -19,11 +19,13 @@ const draft_tree = @import("../common/draft_tree.zig");
 const nw = @import("../common/native_weights.zig");
 const parallel_load = @import("../common/parallel_load.zig");
 const kv_slab = @import("../common/kv_slab.zig");
+const kv_cache = @import("../../metal_infer/metal_kv_cache.zig");
 const state_slab = @import("../common/state_slab.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const state_cache_mod = @import("../common/state_cache.zig");
+const multi_slot_prefix = @import("../common/multi_slot_prefix.zig");
 const metrics_mod = @import("../../metrics.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
@@ -41,7 +43,9 @@ const INITIAL_KV_CAP: i32 = 1024;
 const LOCAL_RING_SLACK: i32 = 512;
 const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_PREFIX_TOKENS: usize = 262_144;
-const INK2_L2_MAGIC: u32 = 0x494B_3251; // "IK2Q" (standard q8_gs32 bfloat2 metadata)
+const INK2_L2_MAGIC: u32 = 0x494B_3251; // "IK2Q" (extra_blob drafter/logits codec tag)
+const INK2_STATE_MAGIC: u32 = 0x494B_3253; // "IK2S" (unified MultiSlotPrefixManager state)
+const INK2_STATE_VERSION: u32 = 1;
 const INKLING2_CHAT_BOUNDARY = prefix_table.ChatSystemBoundarySpec{
     .optional_bos = 200028,
     .start_tok = 200002,
@@ -64,64 +68,6 @@ fn initInk2ConvSlab(rt: *MetalRuntime, hidden_size: usize) !ConvSlab {
     }
     return ConvSlab.init(rt, &sizes, false);
 }
-
-const Ink2VisitSnap = struct {
-    k_cache: []u8 = &.{},
-    v_cache: []u8 = &.{},
-    k_meta: []u8 = &.{},
-    v_meta: []u8 = &.{},
-    cache_start: i32 = 0,
-    cache_len: i32 = 0,
-    cache_offset: i32 = 0,
-    is_q8: bool = false,
-
-    fn byteSize(self: *const Ink2VisitSnap) usize {
-        return self.k_cache.len + self.v_cache.len + self.k_meta.len + self.v_meta.len;
-    }
-
-    fn deinit(self: *Ink2VisitSnap, allocator: std.mem.Allocator) void {
-        if (self.k_cache.len > 0) allocator.free(self.k_cache);
-        if (self.v_cache.len > 0) allocator.free(self.v_cache);
-        if (self.k_meta.len > 0) allocator.free(self.k_meta);
-        if (self.v_meta.len > 0) allocator.free(self.v_meta);
-        self.* = .{};
-    }
-};
-
-const Ink2PrefixSlot = struct {
-    tokens: []u32 = &.{},
-    visits: [MAX_VISITS]Ink2VisitSnap = .{Ink2VisitSnap{}} ** MAX_VISITS,
-    conv_slab: []u8 = &.{},
-    df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
-    use_q8: bool = true,
-    first_token_id: u32 = 0,
-    has_first_token: bool = false,
-    last_logits_bf16: []u16 = &.{},
-    last_used: u64 = 0,
-
-    pub fn tokensSlice(self: *const Ink2PrefixSlot) []const u32 {
-        return self.tokens;
-    }
-
-    pub fn byteSize(self: *const Ink2PrefixSlot) usize {
-        var total: usize = self.tokens.len * @sizeOf(u32) + self.last_logits_bf16.len * @sizeOf(u16) + self.conv_slab.len;
-        for (&self.visits) |*v| total += v.byteSize();
-        if (self.df2_ring) |*r| total += r.byteSize();
-        return total;
-    }
-
-    pub fn deinit(self: *Ink2PrefixSlot, allocator: std.mem.Allocator) void {
-        if (self.tokens.len > 0) allocator.free(self.tokens);
-        if (self.last_logits_bf16.len > 0) allocator.free(self.last_logits_bf16);
-        if (self.conv_slab.len > 0) allocator.free(self.conv_slab);
-        for (&self.visits) |*v| v.deinit(allocator);
-        if (self.df2_ring) |*r| {
-            r.deinit(allocator);
-            self.df2_ring = null;
-        }
-        self.* = .{};
-    }
-};
 
 const NativeQ4 = nw.NativeQ4For(ink2_nv.Ink2Q4View);
 
@@ -213,74 +159,10 @@ const NativeLayerWeights = struct {
     }
 };
 
-fn copyStrided8Pair(dst_a: [*]u8, dst_b: [*]u8, dst_stride: usize, src_a: [*]const u8, src_b: [*]const u8, src_stride: usize, copy_bytes: usize) void {
-    kv_slab.copyStridedKvPair(dst_a, dst_b, dst_stride, src_a, src_b, src_stride, 8, 0, copy_bytes);
-}
-
-fn captureStrided8Pair(allocator: std.mem.Allocator, out_a: *[]u8, out_b: *[]u8, src_a: [*]const u8, src_b: [*]const u8, head_used: usize, head_cap: usize) !void {
-    out_a.* = try allocator.alloc(u8, 8 * head_used);
-    out_b.* = try allocator.alloc(u8, 8 * head_used);
-    copyStrided8Pair(out_a.*.ptr, out_b.*.ptr, head_used, src_a, src_b, head_cap, head_used);
-}
-
-fn copyRingToLinear8Heads(
-    dst_linear: [*]u8,
-    src_ring: [*]const u8,
-    ring_cap: usize,
-    start_pos: usize,
-    len: usize,
-    row_bytes: usize,
-) void {
-    if (len == 0 or ring_cap == 0) return;
-    const first_slot = start_pos % ring_cap;
-    const seg1 = @min(len, ring_cap - first_slot);
-    const seg2 = len - seg1;
-    const linear_head = len * row_bytes;
-    const ring_head = ring_cap * row_bytes;
-    const seg1_bytes = seg1 * row_bytes;
-    const seg2_bytes = seg2 * row_bytes;
-    const slot_off = first_slot * row_bytes;
-    for (0..8) |h| {
-        const d_base = dst_linear + h * linear_head;
-        const s_base = src_ring + h * ring_head;
-        @memcpy(d_base[0..seg1_bytes], s_base[slot_off .. slot_off + seg1_bytes]);
-        if (seg2_bytes > 0) {
-            @memcpy(d_base[seg1_bytes .. seg1_bytes + seg2_bytes], s_base[0..seg2_bytes]);
-        }
-    }
-}
-
-fn copyLinearToRing8Heads(
-    dst_ring: [*]u8,
-    ring_cap: usize,
-    src_linear: [*]const u8,
-    start_pos: usize,
-    len: usize,
-    row_bytes: usize,
-) void {
-    if (len == 0 or ring_cap == 0) return;
-    const first_slot = start_pos % ring_cap;
-    const seg1 = @min(len, ring_cap - first_slot);
-    const seg2 = len - seg1;
-    const linear_head = len * row_bytes;
-    const ring_head = ring_cap * row_bytes;
-    const seg1_bytes = seg1 * row_bytes;
-    const seg2_bytes = seg2 * row_bytes;
-    const slot_off = first_slot * row_bytes;
-    for (0..8) |h| {
-        const d_base = dst_ring + h * ring_head;
-        const s_base = src_linear + h * linear_head;
-        @memcpy(d_base[slot_off .. slot_off + seg1_bytes], s_base[0..seg1_bytes]);
-        if (seg2_bytes > 0) {
-            @memcpy(d_base[0..seg2_bytes], s_base[seg1_bytes .. seg1_bytes + seg2_bytes]);
-        }
-    }
-}
-
 const NativeVisitState = struct {
-    k_cache: Buf = .{}, // [1, 8, cap, 128] bf16 (or u8 when is_q8)
+    k_cache: Buf = .{}, // [1, 8, cap, 128] bf16 (or u8 when linear q8)
     v_cache: Buf = .{},
-    k_meta: Buf = .{}, // [1, 8, cap, 4] bfloat2(scale, min) when is_q8 (standard q8_gs32)
+    k_meta: Buf = .{}, // [1, 8, cap, 4] bfloat2(scale, min) when linear q8
     v_meta: Buf = .{},
     cache_start: i32 = 0,
     cache_len: i32 = 0,
@@ -288,12 +170,18 @@ const NativeVisitState = struct {
     cache_cap: i32 = 0,
     window: i32 = 0,
     is_q8: bool = false,
+    paged_global: bool = false,
     state_epoch: u64 = 1,
 
-    fn init(rt: *MetalRuntime, window: i32, use_q8: bool) !NativeVisitState {
-        var s: NativeVisitState = .{ .window = window, .is_q8 = (window == 0 and use_q8) };
+    fn init(rt: *MetalRuntime, window: i32, use_q8: bool, paged_global: bool) !NativeVisitState {
+        const is_pg = (window == 0 and paged_global);
+        var s: NativeVisitState = .{
+            .window = window,
+            .is_q8 = (window == 0 and !is_pg and use_q8),
+            .paged_global = is_pg,
+        };
         errdefer s.deinit(rt);
-        try s.ensureCap(rt, INITIAL_KV_CAP);
+        if (!is_pg) try s.ensureCap(rt, INITIAL_KV_CAP);
         return s;
     }
 
@@ -316,6 +204,7 @@ const NativeVisitState = struct {
     }
 
     fn setQ8(self: *NativeVisitState, rt: *MetalRuntime, use_q8: bool) !void {
+        if (self.paged_global) return;
         const want = (self.window == 0 and use_q8);
         if (want == self.is_q8) return;
         rt.freeBuf(&self.k_cache);
@@ -332,13 +221,14 @@ const NativeVisitState = struct {
     }
 
     fn needsGrow(self: *const NativeVisitState, add_tokens: i32) bool {
+        if (self.paged_global) return false;
         // Local sliding-window visits use a fixed-cap O(1) ring (window + LOCAL_RING_SLACK).
         if (self.window > 0) return self.cache_cap < self.window + LOCAL_RING_SLACK;
         return self.cache_len + add_tokens + 1 > self.cache_cap;
     }
 
     fn ensureCap(self: *NativeVisitState, rt: *MetalRuntime, add_tokens: i32) !void {
-        if (!self.needsGrow(add_tokens)) return;
+        if (self.paged_global or !self.needsGrow(add_tokens)) return;
         if (self.window > 0) {
             const new_cap = self.window + LOCAL_RING_SLACK;
             const new_head_bytes: usize = @as(usize, @intCast(new_cap)) * 128 * 2;
@@ -443,18 +333,17 @@ pub const Inkling2NativeRunner = struct {
     df2: ?*native_df2.Qwen4NativeDFlash2 = null,
     max_draft_nodes: usize = 7,
     spec: native_spec.NativeSpecPlanner,
-    prefix_slots: prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS),
-    model_tag: []u8 = &.{},
-    l2_enabled: bool = false,
-    l2_dir_override: ?[]const u8 = null,
-    l2_state: ?state_cache_mod.StateCache = null,
+    ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
+    slot_tokens: [4]std.ArrayListUnmanaged(u32) = @splat(.empty),
+    slot_last_saved_len: [4]usize = @splat(0),
+    slot_prefill_done: [4]bool = @splat(false),
+    pending_reset: bool = false,
     use_q8: bool = true,
     last_cached_tokens: [4]usize = .{0} ** 4,
     slot_sys_checkpoint: [4]usize = .{0} ** 4,
     extra_slots: [3]?*ExtraSlot = .{ null, null, null },
     flags: RuntimeFlags = .{},
     has_vision_tower: bool = false,
-    pending_prefix: prefix_table.DeferredPrefixSave = .{},
     prefill_cancel: generation.CancelProbe = .{},
 
     const RuntimeFlags = struct {
@@ -483,7 +372,7 @@ pub const Inkling2NativeRunner = struct {
         conv_slab: ConvSlab = .{},
         spec: native_spec.NativeSpecPlanner,
 
-        fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const Inkling2Config, use_q8: bool, max_draft: usize) !*ExtraSlot {
+        fn init(allocator: std.mem.Allocator, rt: *MetalRuntime, cfg: *const Inkling2Config, use_q8: bool, paged_global: bool, max_draft: usize) !*ExtraSlot {
             const es = try allocator.create(ExtraSlot);
             es.* = .{
                 .spec = native_spec.NativeSpecPlanner.init(allocator, max_draft),
@@ -493,7 +382,7 @@ pub const Inkling2NativeRunner = struct {
             for (0..MAX_VISITS) |vi| {
                 const phys = cfg.layer_visits[vi];
                 const win: i32 = if (cfg.isLocalPhysicalLayer(@intCast(phys))) @intCast(cfg.sliding_window_size) else 0;
-                es.visits[vi] = try NativeVisitState.init(rt, win, use_q8);
+                es.visits[vi] = try NativeVisitState.init(rt, win, use_q8, paged_global);
             }
             es.reset();
             return es;
@@ -643,16 +532,6 @@ pub const Inkling2NativeRunner = struct {
 
         const use_q8 = runtime_config.defaultKvQuantBits() == 8;
 
-        var visits: [MAX_VISITS]NativeVisitState = @splat(.{});
-        errdefer for (&visits) |*v| v.deinit(&rt);
-        var conv_slab = try initInk2ConvSlab(&rt, cfg.hidden_size);
-        errdefer conv_slab.deinit(&rt);
-        for (0..MAX_VISITS) |vi| {
-            const phys = cfg.layer_visits[vi];
-            const win: i32 = if (cfg.isLocalPhysicalLayer(@intCast(phys))) @intCast(cfg.sliding_window_size) else 0;
-            visits[vi] = try NativeVisitState.init(&rt, win, use_q8);
-        }
-
         var ldescs: [MAX_PHYS]ink2_nv.Ink2LayerDesc = undefined;
         for (0..MAX_PHYS) |li| {
             const lw = &layers[li];
@@ -743,8 +622,20 @@ pub const Inkling2NativeRunner = struct {
         };
         const eng = ink2_nv.inkling2_native_create(&desc) orelse return error.Inkling2NativeEngineCreateFailed;
         errdefer ink2_nv.inkling2_native_destroy(eng);
-        const model_tag = try allocator.dupe(u8, if (model_path.len > 0) model_path else "inkling2_native");
-        errdefer allocator.free(model_tag);
+
+        const use_paged_global = ink2_nv.inkling2_native_use_multi_slot_paged(eng);
+        var visits: [MAX_VISITS]NativeVisitState = @splat(.{});
+        errdefer for (&visits) |*v| v.deinit(&rt);
+        var conv_slab = try initInk2ConvSlab(&rt, cfg.hidden_size);
+        errdefer conv_slab.deinit(&rt);
+        for (0..MAX_VISITS) |vi| {
+            const phys = cfg.layer_visits[vi];
+            const win: i32 = if (cfg.isLocalPhysicalLayer(@intCast(phys))) @intCast(cfg.sliding_window_size) else 0;
+            visits[vi] = try NativeVisitState.init(&rt, win, use_q8, use_paged_global);
+        }
+
+        const tag = if (model_path.len > 0) model_path else "inkling2_native";
+        const mhash = nvme_mod.hashTokensAndModel(tag, if (use_paged_global or use_q8) 8 else 16, &.{});
 
         self.* = .{
             .allocator = allocator,
@@ -761,9 +652,13 @@ pub const Inkling2NativeRunner = struct {
             .conv_slab = conv_slab,
             .eng = eng,
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
-            .prefix_slots = prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
-            .model_tag = model_tag,
-            .l2_enabled = nvme_mod.L2PrefixStore.enabledByEnv(),
+            .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
+                allocator,
+                mhash,
+                nvme_mod.L2PrefixStore.enabledByEnv(),
+                prefix_table.defaultPrefixCacheByteBudget(),
+                MAX_PREFIX_SLOTS,
+            ),
             .use_q8 = use_q8,
             .flags = RuntimeFlags.load(),
             .has_vision_tower = has_vision_tower,
@@ -775,15 +670,17 @@ pub const Inkling2NativeRunner = struct {
         return self;
     }
 
+    inline fn useMultiSlotPaged(self: *const Inkling2NativeRunner) bool {
+        return ink2_nv.inkling2_native_use_multi_slot_paged(self.eng);
+    }
+
     pub fn deinit(self: *Inkling2NativeRunner) void {
-        self.clearPendingPrefixSave();
-        self.prefix_slots.deinit(self.allocator);
-        if (self.l2_state) |*sc| sc.deinit();
-        if (self.model_tag.len > 0) self.allocator.free(self.model_tag);
+        ink2_nv.inkling2_native_sync(self.eng);
+        self.ms_prefix.deinit(ink2_nv.inkling2_native_paged_kv_ptr(self.eng));
+        for (&self.slot_tokens) |*st| st.deinit(self.allocator);
         self.spec.deinit();
         if (self.df2) |d| d.deinit();
         self.rt.freeBuf(&self.embed_norm_f32);
-        ink2_nv.inkling2_native_sync(self.eng);
         for (&self.extra_slots) |*slot_p| {
             if (slot_p.*) |es| {
                 es.deinit(self.allocator, &self.rt);
@@ -808,54 +705,25 @@ pub const Inkling2NativeRunner = struct {
         self.allocator.destroy(self);
     }
 
-    fn clearPendingPrefixSave(self: *Inkling2NativeRunner) void {
-        self.pending_prefix.clear(self.allocator);
-    }
-
-    fn flushPendingPrefixSave(self: *Inkling2NativeRunner) void {
-        const taken = self.pending_prefix.take() orelse return;
-        defer taken.deinit(self.allocator);
-        self.savePrefixSnapshotSlot(0, taken.tokens, taken.first_tok, if (taken.logits_bf16.len > 0) taken.logits_bf16 else null, false) catch |err| {
-            std.log.warn("[inkling2_native] deferred prefix snapshot save failed: {}", .{err});
-        };
-    }
-
-    inline fn l2Active(self: *const Inkling2NativeRunner) bool {
-        return self.l2_enabled or self.l2_dir_override != null;
-    }
-
-    fn ensureL2State(self: *Inkling2NativeRunner) !?*state_cache_mod.StateCache {
-        if (!self.l2Active()) return null;
-        if (self.l2_state == null) {
-            const tag = if (self.model_tag.len > 0) self.model_tag else "inkling2_native";
-            const mhash = nvme_mod.hashTokensAndModel(tag, if (self.use_q8) 8 else 16, &.{});
-            self.l2_state = try state_cache_mod.StateCache.init(
-                self.allocator,
-                mhash,
-                0,
-                0,
-                .{ .dir_opt = self.l2_dir_override, .max_entries = 16 },
-            );
-        }
-        return &self.l2_state.?;
-    }
-
-    fn deferPrefixSnapshot(self: *Inkling2NativeRunner, tokens: []const u32, first_token_id: u32, last_logits_f32: ?[*]const f32) void {
-        self.clearPendingPrefixSave();
-        if (self.prefix_slots.isDisabled() and !self.l2Active()) return;
-        if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
-        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        const lp_opt: ?[]const f32 = if (last_logits_f32) |lp| lp[0..vocab] else null;
-        self.pending_prefix.armF32(self.allocator, tokens, first_token_id, lp_opt);
-    }
-
     pub fn reset(self: *Inkling2NativeRunner) !void {
-        self.flushPendingPrefixSave();
+        if (self.useMultiSlotPaged()) {
+            if (!self.pending_reset) {
+                self.saveDecodeEndSlot(0);
+                self.slot_prefill_done[0] = false;
+                self.spec.reset();
+                self.pending_reset = true;
+            }
+            return;
+        }
         ink2_nv.inkling2_native_sync(self.eng);
         if (self.df2) |d| d.reset();
         self.spec.reset();
         self.conv_slab.zeroHost();
         for (&self.visits) |*v| v.reset();
+        self.slot_tokens[0].clearRetainingCapacity();
+        self.slot_last_saved_len[0] = 0;
+        self.last_cached_tokens[0] = 0;
+        self.slot_prefill_done[0] = false;
     }
 
     fn ensureAne(self: *Inkling2NativeRunner) void {
@@ -950,26 +818,63 @@ pub const Inkling2NativeRunner = struct {
     }
 
     pub fn configurePrefixCache(self: *Inkling2NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
-        self.prefix_slots.configure(self.allocator, max_mb, max_entries);
-        if (self.prefix_slots.isDisabled()) {
-            self.clearPendingPrefixSave();
-            self.l2_enabled = false;
-            self.l2_dir_override = null;
-            if (self.l2_state) |*sc| {
-                sc.deinit();
-                self.l2_state = null;
+        self.ms_prefix.configure(max_mb, max_entries);
+    }
+
+    fn localSlidingBytesPerSlot(self: *const Inkling2NativeRunner) usize {
+        var total: usize = self.conv_slab.total_bytes;
+        for (&self.visits) |*v| {
+            if (v.window > 0) total +|= v.k_cache.nbytes() + v.v_cache.nbytes();
+        }
+        return total;
+    }
+
+    fn localSlidingSq8BytesPerSlot(self: *const Inkling2NativeRunner) usize {
+        var n_local: usize = 0;
+        for (&self.visits) |*v| {
+            if (v.window > 0) n_local += 1;
+        }
+        const win: usize = @intCast(self.cfg.sliding_window_size);
+        // 2 planes (K/V) * 8 heads * win * (128 bytes + 4-byte scale) + conv_slab.
+        return n_local * 2 * 8 * win * 132 + self.conv_slab.total_bytes;
+    }
+
+    pub fn estimateConcurrentSlotBytes(self: *const Inkling2NativeRunner, prompt: []const u32) usize {
+        const pkv_opt = ink2_nv.inkling2_native_paged_kv_ptr(self.eng);
+        const per_tok: usize = if (pkv_opt) |pkv|
+            (@as(usize, pkv.geom.n_layers) * pkv.geom.blockDataBytes() + 15) / 16
+        else
+            8 * 2 * 8 * 128 + 4096;
+        var has_idle_alloc = false;
+        for (self.extra_slots) |es_opt| {
+            if (es_opt) |es| {
+                if (es.visits[0].cache_offset == 0) {
+                    has_idle_alloc = true;
+                    break;
+                }
             }
         }
+        const extra_local: usize = if (has_idle_alloc) 0 else self.localSlidingBytesPerSlot();
+        return self.ms_prefix.estimateDeltaSlotBytes(pkv_opt, prompt, 8 * 1024 * 1024 +| extra_local, per_tok);
     }
 
     pub fn reclaimIdleMemory(self: *Inkling2NativeRunner) usize {
-        self.clearPendingPrefixSave();
         ink2_nv.inkling2_native_sync(self.eng);
         if (self.df2) |d| d.sync();
-        var freed: usize = self.prefix_slots.total_bytes;
-        self.prefix_slots.evictAll(self.allocator);
-        for (&self.extra_slots) |*slot_p| {
+        var freed = self.ms_prefix.reclaimIdle(ink2_nv.inkling2_native_paged_kv_ptr(self.eng));
+        if (self.pending_reset) {
+            ink2_nv.inkling2_native_reset_paged_slot(self.eng, 0);
+            self.conv_slab.zeroHost();
+            for (&self.visits) |*v| v.reset();
+            self.slot_tokens[0].clearRetainingCapacity();
+            self.slot_last_saved_len[0] = 0;
+            self.last_cached_tokens[0] = 0;
+            self.pending_reset = false;
+        }
+        for (&self.extra_slots, 1..) |*slot_p, s| {
             if (slot_p.*) |es| {
+                if (es.visits[0].cache_offset != 0) continue;
+                ink2_nv.inkling2_native_reset_paged_slot(self.eng, s);
                 freed += es.conv_slab.total_bytes;
                 for (&es.visits) |*v| {
                     freed += v.k_cache.nbytes() + v.v_cache.nbytes() + v.k_meta.nbytes() + v.v_meta.nbytes();
@@ -978,24 +883,22 @@ pub const Inkling2NativeRunner = struct {
                 slot_p.* = null;
             }
         }
+        freed += ink2_nv.inkling2_native_reclaim_paged_idle(self.eng);
         return freed;
     }
 
     pub fn configureKvQuant(self: *Inkling2NativeRunner, bits: u8, max_seq_len: usize) void {
         _ = max_seq_len;
-        self.clearPendingPrefixSave();
         ink2_nv.inkling2_native_sync(self.eng);
+        if (self.useMultiSlotPaged()) {
+            // Global visits run in shared Hadamard-Q8 PagedKvStore; local visits stay BF16 rings.
+            self.use_q8 = true;
+            return;
+        }
         if (bits == 4) {
             std.log.warn("[inkling2_native] --kv-quant q4 is not supported for Inkling-2-Mini global visits; clamping to 8-bit affine KV", .{});
         }
         const want_q8 = (bits > 0 and bits <= 8);
-        if (want_q8 != self.use_q8) {
-            self.prefix_slots.evictAll(self.allocator);
-            if (self.l2_state) |*sc| {
-                sc.deinit();
-                self.l2_state = null;
-            }
-        }
         self.use_q8 = want_q8;
         for (&self.visits, 0..) |*v, vi| {
             v.setQ8(&self.rt, want_q8) catch |err| {
@@ -1026,233 +929,57 @@ pub const Inkling2NativeRunner = struct {
         self.prefill_cancel.set(flag);
     }
 
-    fn serializeInk2L2Blobs(
-        entry: *const Ink2PrefixSlot,
-        out_meta: *l2_codec.BlobWriter,
-        out_extra: *l2_codec.BlobWriter,
-    ) !void {
-        try out_meta.writePod(u32, INK2_L2_MAGIC);
-        try out_meta.writePod(u8, if (entry.use_q8) 1 else 0);
-        try out_meta.writeLenSlice(entry.conv_slab);
-        for (0..MAX_VISITS) |vi| {
-            const v = &entry.visits[vi];
-            try out_meta.writePod(i32, v.cache_start);
-            try out_meta.writePod(i32, v.cache_len);
-            try out_meta.writePod(i32, v.cache_offset);
-            try out_meta.writePod(u8, if (v.is_q8) 1 else 0);
-            try out_meta.writeLenSlice(v.k_cache);
-            try out_meta.writeLenSlice(v.v_cache);
-            if (v.is_q8) {
-                try out_meta.writeLenSlice(v.k_meta);
-                try out_meta.writeLenSlice(v.v_meta);
-            }
-        }
-        try l2_codec.writeRunnerExtraBlob(out_extra, INK2_L2_MAGIC, if (entry.df2_ring) |*ring| ring else null, if (entry.last_logits_bf16.len > 0) entry.last_logits_bf16 else null);
-    }
-
-    fn deserializeInk2L2Meta(
-        allocator: std.mem.Allocator,
-        meta_blob: []const u8,
-        expected_use_q8: bool,
-    ) !Ink2PrefixSlot {
-        var r = l2_codec.BlobReader{ .data = meta_blob };
-        if (try r.readPod(u32) != INK2_L2_MAGIC) return error.CorruptL2Prefix;
-        const use_q8 = (try r.readPod(u8)) != 0;
-        if (use_q8 != expected_use_q8) return error.KvFormatMismatch;
-
-        var entry: Ink2PrefixSlot = .{ .use_q8 = use_q8 };
-        errdefer entry.deinit(allocator);
-        const conv_bytes = try r.readLenSlice();
-        if (conv_bytes.len > 0) entry.conv_slab = try allocator.dupe(u8, conv_bytes);
-
-        for (0..MAX_VISITS) |vi| {
-            const v = &entry.visits[vi];
-            v.cache_start = try r.readPod(i32);
-            v.cache_len = try r.readPod(i32);
-            v.cache_offset = try r.readPod(i32);
-            v.is_q8 = (try r.readPod(u8)) != 0;
-            const kc = try r.readLenSlice();
-            if (kc.len > 0) v.k_cache = try allocator.dupe(u8, kc);
-            const vc = try r.readLenSlice();
-            if (vc.len > 0) v.v_cache = try allocator.dupe(u8, vc);
-            if (v.is_q8) {
-                const km = try r.readLenSlice();
-                if (km.len > 0) v.k_meta = try allocator.dupe(u8, km);
-                const vm = try r.readLenSlice();
-                if (vm.len > 0) v.v_meta = try allocator.dupe(u8, vm);
-            }
-        }
-        if (r.pos != r.data.len) return error.CorruptL2Prefix;
-        return entry;
-    }
-
-    fn packInk2StatePayload(entry: *const Ink2PrefixSlot, allocator: std.mem.Allocator) ![]u8 {
-        var meta_w = l2_codec.BlobWriter{ .allocator = allocator };
-        defer meta_w.deinit();
-        var extra_w = l2_codec.BlobWriter{ .allocator = allocator };
-        defer extra_w.deinit();
-        try serializeInk2L2Blobs(entry, &meta_w, &extra_w);
-
-        var out = l2_codec.BlobWriter{ .allocator = allocator };
-        errdefer out.deinit();
-        try out.writeLenSlice(meta_w.buf.items);
-        try out.writeLenSlice(extra_w.buf.items);
-        return out.buf.toOwnedSlice(allocator);
-    }
-
-    const UnpackedInk2Payload = struct {
-        meta_blob: []const u8,
+    const ParsedInk2State = struct {
+        has_nt: bool,
+        next_tok: u32,
+        tail_bytes: []const u8,
+        conv_bytes: []const u8,
+        sliding_bytes: []const u8,
         extra_blob: []const u8,
     };
 
-    fn unpackInk2StatePayload(payload: []const u8) !UnpackedInk2Payload {
+    fn packInk2UnifiedState(
+        allocator: std.mem.Allocator,
+        next_tok: ?u32,
+        tail_bytes: []const u8,
+        conv_bytes: []const u8,
+        sliding_bytes: []const u8,
+        extra_blob: []const u8,
+    ) ![]u8 {
+        var w = l2_codec.BlobWriter{ .allocator = allocator };
+        errdefer w.deinit();
+        try w.buf.ensureUnusedCapacity(allocator, tail_bytes.len + conv_bytes.len + sliding_bytes.len + extra_blob.len + 64);
+        try w.writePod(u32, INK2_STATE_MAGIC);
+        try w.writePod(u32, INK2_STATE_VERSION);
+        try w.writePod(u8, if (next_tok != null) 1 else 0);
+        try w.writePod(u32, next_tok orelse 0);
+        try w.writeLenSlice(tail_bytes);
+        try w.writeLenSlice(conv_bytes);
+        try w.writeLenSlice(sliding_bytes);
+        try w.writeLenSlice(extra_blob);
+        return w.buf.toOwnedSlice(allocator);
+    }
+
+    fn parseInk2UnifiedState(payload: []const u8) ?ParsedInk2State {
         var r = l2_codec.BlobReader{ .data = payload };
-        const meta_blob = try r.readLenSlice();
-        const extra_blob = try r.readLenSlice();
-        if (r.pos != r.data.len) return error.CorruptL2Prefix;
-        return .{ .meta_blob = meta_blob, .extra_blob = extra_blob };
-    }
-
-    fn saveSnapshotToL2(
-        self: *Inkling2NativeRunner,
-        entry: *const Ink2PrefixSlot,
-        tokens: []const u32,
-        first_token_id: ?u32,
-        is_checkpoint: bool,
-    ) void {
-        const sc = (self.ensureL2State() catch |err| {
-            std.log.warn("[inkling2_native] StateCache L2 init failed: {}", .{err});
-            return;
-        }) orelse return;
-
-        const payload = packInk2StatePayload(entry, self.allocator) catch |err| {
-            std.log.warn("[inkling2_native] L2 prefix serialize failed: {}", .{err});
-            return;
+        const magic = r.readPod(u32) catch return null;
+        const ver = r.readPod(u32) catch return null;
+        if (magic != INK2_STATE_MAGIC or ver != INK2_STATE_VERSION) return null;
+        const has_nt = (r.readPod(u8) catch return null) != 0;
+        const next_tok = r.readPod(u32) catch return null;
+        const tail_bytes = r.readLenSlice() catch return null;
+        const conv_bytes = r.readLenSlice() catch return null;
+        const sliding_bytes = r.readLenSlice() catch return null;
+        const extra_blob = r.readLenSlice() catch return null;
+        if (r.pos != r.data.len) return null;
+        return .{
+            .has_nt = has_nt,
+            .next_tok = next_tok,
+            .tail_bytes = tail_bytes,
+            .conv_bytes = conv_bytes,
+            .sliding_bytes = sliding_bytes,
+            .extra_blob = extra_blob,
         };
-        defer self.allocator.free(payload);
-
-        var flags: u32 = 0;
-        if (is_checkpoint) flags |= state_cache_mod.FLAG_SYSTEM_BOUNDARY;
-        if (first_token_id != null) flags |= state_cache_mod.FLAG_HAS_FIRST_TOKEN;
-        if (entry.last_logits_bf16.len > 0) flags |= state_cache_mod.FLAG_HAS_LOGITS;
-        if (entry.df2_ring != null) flags |= state_cache_mod.FLAG_HAS_DRAFTER;
-
-        _ = sc.put(tokens, payload, .{
-            .flags = flags,
-            .first_token_id = first_token_id orelse 0,
-            .persist_l2 = true,
-            .supersede_prefix_within = 0,
-        }) catch |err| {
-            std.log.warn("[inkling2_native] StateCache L2 prefix save failed: {}", .{err});
-        };
-    }
-
-    fn savePrefixSnapshotSlot(
-        self: *Inkling2NativeRunner,
-        slot: usize,
-        tokens: []const u32,
-        first_token_id: ?u32,
-        last_logits_bf16: ?[]const u16,
-        is_checkpoint: bool,
-    ) !void {
-        if (self.prefix_slots.isDisabled() and !self.l2Active()) return;
-        if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
-        const visits = try self.slotVisits(slot);
-        const conv_slab = try self.slotConvSlab(slot);
-        if (visits[0].cache_offset != @as(i32, @intCast(tokens.len))) return;
-        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        var est_bytes: usize = tokens.len * @sizeOf(u32) + conv_slab.total_bytes + (if (last_logits_bf16 != null) vocab * @sizeOf(u16) else 0);
-        for (visits) |*v| {
-            const rows: usize = if (v.window > 0)
-                @intCast(@min(v.cache_offset, v.window))
-            else
-                @intCast(@max(v.cache_offset, 0));
-            const row_bytes: usize = if (v.is_q8) 128 + 16 else 128 * 2;
-            est_bytes +|= 2 * 8 * rows * row_bytes;
-        }
-        const fits_l1 = (!self.prefix_slots.isDisabled() and est_bytes <= self.prefix_slots.max_bytes);
-        const want_l2 = self.l2Active() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS and (is_checkpoint or !fits_l1);
-        if (!fits_l1 and !want_l2) return;
-        if (self.prefix_slots.findExact(tokens)) |idx| {
-            const existing = &self.prefix_slots.slots[idx].?;
-            if (existing.use_q8 == self.use_q8 and (self.df2 == null or existing.df2_ring != null)) {
-                if (first_token_id) |ft| {
-                    existing.first_token_id = ft;
-                    existing.has_first_token = true;
-                }
-                if (last_logits_bf16) |lp| {
-                    if (existing.last_logits_bf16.len == 0 and lp.len >= vocab) {
-                        existing.last_logits_bf16 = try self.allocator.dupe(u16, lp[0..vocab]);
-                        self.prefix_slots.addBytes(vocab * @sizeOf(u16));
-                    }
-                }
-                if (want_l2) self.saveSnapshotToL2(existing, tokens, if (existing.has_first_token) existing.first_token_id else null, is_checkpoint);
-                self.prefix_slots.touch(idx);
-                return;
-            }
-        }
-        ink2_nv.inkling2_native_sync(self.eng);
-        if (self.df2) |df2| df2.sync();
-
-        var entry: Ink2PrefixSlot = .{ .use_q8 = self.use_q8 };
-        errdefer entry.deinit(self.allocator);
-
-        entry.tokens = try self.allocator.dupe(u32, tokens);
-        entry.conv_slab = try conv_slab.copyToHost(self.allocator);
-        for (0..MAX_VISITS) |vi| {
-            const v = &visits[vi];
-            const dst = &entry.visits[vi];
-            const row_bytes: usize = if (v.is_q8) 128 else 128 * 2;
-            const cap_u: usize = @intCast(@max(v.cache_cap, 0));
-            if (v.window > 0) {
-                const keep_len: i32 = @min(v.cache_offset, v.window);
-                const keep_from: i32 = v.cache_offset - keep_len;
-                dst.cache_start = keep_from;
-                dst.cache_len = keep_len;
-                dst.cache_offset = v.cache_offset;
-                dst.is_q8 = false;
-                const len_u: usize = @intCast(@max(keep_len, 0));
-                if (len_u > 0 and cap_u > 0) {
-                    const head_used = len_u * row_bytes;
-                    dst.k_cache = try self.allocator.alloc(u8, 8 * head_used);
-                    dst.v_cache = try self.allocator.alloc(u8, 8 * head_used);
-                    copyRingToLinear8Heads(dst.k_cache.ptr, @ptrCast(v.k_cache.constPtr().?), cap_u, @intCast(keep_from), len_u, row_bytes);
-                    copyRingToLinear8Heads(dst.v_cache.ptr, @ptrCast(v.v_cache.constPtr().?), cap_u, @intCast(keep_from), len_u, row_bytes);
-                }
-            } else {
-                dst.cache_start = 0;
-                dst.cache_len = v.cache_len;
-                dst.cache_offset = v.cache_offset;
-                dst.is_q8 = v.is_q8;
-                const len_u: usize = @intCast(@max(v.cache_len, 0));
-                if (len_u > 0 and len_u <= cap_u) {
-                    const head_used = len_u * row_bytes;
-                    const head_cap = cap_u * row_bytes;
-                    try captureStrided8Pair(self.allocator, &dst.k_cache, &dst.v_cache, @ptrCast(v.k_cache.constPtr().?), @ptrCast(v.v_cache.constPtr().?), head_used, head_cap);
-                    if (v.is_q8) {
-                        const meta_head_used = len_u * 16;
-                        const meta_head_cap = cap_u * 16;
-                        try captureStrided8Pair(self.allocator, &dst.k_meta, &dst.v_meta, @ptrCast(v.k_meta.constPtr().?), @ptrCast(v.v_meta.constPtr().?), meta_head_used, meta_head_cap);
-                    }
-                }
-            }
-        }
-        if (first_token_id) |ft| {
-            entry.first_token_id = ft;
-            entry.has_first_token = true;
-        }
-        if (last_logits_bf16) |lp| {
-            if (lp.len >= vocab) entry.last_logits_bf16 = try self.allocator.dupe(u16, lp[0..vocab]);
-        }
-        if (self.df2) |df2| {
-            entry.df2_ring = try df2.captureRing(self.allocator, slot);
-        }
-        if (want_l2) self.saveSnapshotToL2(&entry, tokens, first_token_id, is_checkpoint);
-        if (fits_l1) {
-            _ = self.prefix_slots.put(self.allocator, entry);
-        } else {
-            entry.deinit(self.allocator);
-        }
     }
 
     fn slotConvSlab(self: *Inkling2NativeRunner, slot: usize) !*ConvSlab {
@@ -1260,169 +987,138 @@ pub const Inkling2NativeRunner = struct {
         return &(try self.ensureExtraSlot(slot)).conv_slab;
     }
 
-    fn restorePrefixSnapshotSlot(
-        self: *Inkling2NativeRunner,
-        snap: *const Ink2PrefixSlot,
-        visits: *[MAX_VISITS]NativeVisitState,
-        conv_slab: *ConvSlab,
-        slot: usize,
-    ) !void {
-        if (snap.use_q8 != self.use_q8) return error.KvFormatMismatch;
-        ink2_nv.inkling2_native_sync(self.eng);
-        try conv_slab.restoreFromHost(snap.conv_slab);
-        for (0..MAX_VISITS) |vi| {
-            const v = &visits[vi];
-            const src = &snap.visits[vi];
-            if (v.is_q8 != src.is_q8) return error.KvFormatMismatch;
-            v.cache_start = 0;
-            v.cache_len = 0;
-            v.cache_offset = 0;
-            try v.ensureCap(&self.rt, src.cache_len);
-            const len_u: usize = @intCast(@max(src.cache_len, 0));
-            const cap_u: usize = @intCast(@max(v.cache_cap, 0));
-            const row_bytes: usize = if (v.is_q8) 128 else 128 * 2;
-            if (v.window > 0) {
-                if (len_u > 0) {
-                    copyLinearToRing8Heads(@ptrCast(v.k_cache.ptr().?), cap_u, src.k_cache.ptr, @intCast(@max(src.cache_start, 0)), len_u, row_bytes);
-                    copyLinearToRing8Heads(@ptrCast(v.v_cache.ptr().?), cap_u, src.v_cache.ptr, @intCast(@max(src.cache_start, 0)), len_u, row_bytes);
-                }
-                v.cache_start = 0;
-                v.cache_len = src.cache_offset;
-                v.cache_offset = src.cache_offset;
-            } else {
-                if (len_u > 0) {
-                    const head_used = len_u * row_bytes;
-                    const head_cap = cap_u * row_bytes;
-                    copyStrided8Pair(@ptrCast(v.k_cache.ptr().?), @ptrCast(v.v_cache.ptr().?), head_cap, src.k_cache.ptr, src.v_cache.ptr, head_used, head_used);
-                    if (v.is_q8) {
-                        const meta_head_used = len_u * 16;
-                        const meta_head_cap = cap_u * 16;
-                        copyStrided8Pair(@ptrCast(v.k_meta.ptr().?), @ptrCast(v.v_meta.ptr().?), meta_head_cap, src.k_meta.ptr, src.v_meta.ptr, meta_head_used, meta_head_used);
-                    }
-                }
-                v.cache_start = src.cache_start;
-                v.cache_len = src.cache_len;
-                v.cache_offset = src.cache_offset;
-            }
-            v.state_epoch +%= 1;
+    fn captureLocalSlidingSq8(visits: *const [MAX_VISITS]NativeVisitState, valid_len: i32, allocator: std.mem.Allocator) ![]u8 {
+        var views: [MAX_VISITS]kv_cache.KvLayer = undefined;
+        var ptrs: [MAX_VISITS]*const kv_cache.KvLayer = undefined;
+        var n_local: usize = 0;
+        for (visits) |*v| {
+            if (v.window <= 0) continue;
+            views[n_local] = .{
+                .k_data = v.k_cache.raw.mtl_buf,
+                .v_data = v.v_cache.raw.mtl_buf,
+                .format = .bf16,
+                .kv_cap = v.cache_cap,
+                .is_sliding = 1,
+                .sliding_window = v.window,
+            };
+            ptrs[n_local] = &views[n_local];
+            n_local += 1;
         }
-        if (self.df2) |df2| {
-            if (snap.df2_ring) |*ring| {
-                try df2.restoreRing(slot, ring);
-            } else {
-                try df2.resetSlot(slot);
-            }
-        }
+        if (n_local == 0) return &.{};
+        return kv_cache.serializeSlidingLayersSq8(ptrs[0..n_local], 8, 128, valid_len, allocator);
     }
 
-    fn findPrefixSlot(self: *Inkling2NativeRunner, tokens: []const u32, need_logits: bool, vocab: usize) ?*const Ink2PrefixSlot {
-        if (tokens.len < 32) return null;
-        const Ctx = struct { use_q8: bool, want_df2: bool, need_logits: bool, vocab: usize };
-        const pred = struct {
-            fn ok(ctx: Ctx, slot: *const Ink2PrefixSlot, is_exact: bool) bool {
-                if (slot.use_q8 != ctx.use_q8) return false;
-                if (ctx.want_df2 and slot.df2_ring == null) return false;
-                if (is_exact) {
-                    if (!slot.has_first_token) return false;
-                    if (ctx.need_logits and slot.last_logits_bf16.len < ctx.vocab) return false;
-                }
-                return true;
-            }
-        }.ok;
-        const hit_idx = self.prefix_slots.findBestMatchFiltered(
-            tokens,
-            true,
-            Ctx{ .use_q8 = self.use_q8, .want_df2 = self.df2 != null, .need_logits = need_logits, .vocab = vocab },
-            pred,
-        ) orelse return null;
-        self.prefix_slots.touch(hit_idx);
-        return &self.prefix_slots.slots[hit_idx].?;
+    fn restoreLocalSlidingSq8(self: *Inkling2NativeRunner, visits: *[MAX_VISITS]NativeVisitState, data: []const u8, expected_len: i32) !void {
+        var views: [MAX_VISITS]kv_cache.KvLayer = undefined;
+        var ptrs: [MAX_VISITS]*kv_cache.KvLayer = undefined;
+        var n_local: usize = 0;
+        for (visits) |*v| {
+            if (v.window <= 0) continue;
+            try v.ensureCap(&self.rt, 1);
+            views[n_local] = .{
+                .k_data = v.k_cache.raw.mtl_buf,
+                .v_data = v.v_cache.raw.mtl_buf,
+                .format = .bf16,
+                .kv_cap = v.cache_cap,
+                .is_sliding = 1,
+                .sliding_window = v.window,
+            };
+            ptrs[n_local] = &views[n_local];
+            n_local += 1;
+        }
+        if (n_local == 0) {
+            if (data.len != 0) return error.InvalidSlidingSnapshot;
+            return;
+        }
+        const restored_len = kv_cache.restoreSlidingLayersAuto(ptrs[0..n_local], 8, 128, data) orelse return error.InvalidSlidingSnapshot;
+        if (restored_len != expected_len) return error.InvalidSlidingSnapshot;
     }
 
-    fn tryRestoreL2Prefix(
+    fn saveBoundarySlot(
         self: *Inkling2NativeRunner,
         slot: usize,
         tokens: []const u32,
-        visits: *[MAX_VISITS]NativeVisitState,
-        conv_slab: *ConvSlab,
-        out_logits_f32: ?[]f32,
-        exact_first_tok: *?u32,
-        min_len: usize,
-    ) ?usize {
-        const sc = (self.ensureL2State() catch |err| {
-            std.log.warn("[inkling2_native] StateCache L2 init failed: {}", .{err});
-            return null;
-        }) orelse return null;
+        first_token_id: ?u32,
+        logits_f32: ?[*]const f32,
+        is_checkpoint: bool,
+        persist_l2: bool,
+    ) !void {
+        if (slot > 3 or !self.useMultiSlotPaged() or self.ms_prefix.isDisabled()) return;
+        if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+        const pkv = ink2_nv.inkling2_native_paged_kv_ptr(self.eng) orelse return;
+        const visits = try self.slotVisits(slot);
+        const conv_slab = try self.slotConvSlab(slot);
+        if (visits[0].cache_offset != @as(i32, @intCast(tokens.len))) return;
+        if (pkv.sessionCommittedTokens(slot) != tokens.len) return;
 
-        const base_flags: u32 = if (self.df2 != null) state_cache_mod.FLAG_HAS_DRAFTER else 0;
-        const exact_flags: u32 = base_flags |
-            (if (out_logits_f32 != null) state_cache_mod.FLAG_HAS_LOGITS else state_cache_mod.FLAG_HAS_FIRST_TOKEN);
+        ink2_nv.inkling2_native_sync(self.eng);
+        if (self.df2) |df2| df2.sync();
 
-        var hit_opt = sc.findBestMatch(self.allocator, tokens, tokens.len, true, exact_flags) catch |err| {
-            std.log.warn("[inkling2_native] StateCache L2 exact lookup failed: {}", .{err});
-            return null;
-        };
-        if (hit_opt) |*h| {
-            if (h.n_tokens < tokens.len or h.n_tokens <= min_len) {
-                h.deinit(self.allocator);
-                hit_opt = null;
-            }
-        }
-        if (hit_opt == null and tokens.len > min_len + 1) {
-            hit_opt = sc.findBestMatch(self.allocator, tokens, tokens.len - 1, false, base_flags) catch |err| {
-                std.log.warn("[inkling2_native] StateCache L2 partial lookup failed: {}", .{err});
-                return null;
-            };
-        }
-        var hit = hit_opt orelse return null;
-        defer hit.deinit(self.allocator);
-        if (hit.n_tokens <= min_len) return null;
+        const tail_bytes = try pkv.packSessionTailBytes(slot, self.allocator);
+        defer if (tail_bytes.len > 0) self.allocator.free(tail_bytes);
+        const conv_bytes = try conv_slab.copyToHost(self.allocator);
+        defer if (conv_bytes.len > 0) self.allocator.free(conv_bytes);
+        const sliding_bytes = try captureLocalSlidingSq8(visits, @intCast(tokens.len), self.allocator);
+        defer if (sliding_bytes.len > 0) self.allocator.free(sliding_bytes);
 
-        const matched = hit.n_tokens;
-        const unpacked = unpackInk2StatePayload(hit.payload) catch return null;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        var extra = l2_codec.readRunnerExtraBlob(
-            self.allocator,
-            unpacked.extra_blob,
-            INK2_L2_MAGIC,
-            self.df2 != null,
-            vocab,
-            matched == tokens.len and out_logits_f32 != null,
-        ) catch return null;
-        defer extra.deinit(self.allocator);
-
-        var entry = deserializeInk2L2Meta(self.allocator, unpacked.meta_blob, self.use_q8) catch return null;
-        defer entry.deinit(self.allocator);
-        if (entry.visits[0].cache_offset != @as(i32, @intCast(matched))) return null;
-        entry.df2_ring = extra.ring;
-        extra.ring = null;
-
-        self.restorePrefixSnapshotSlot(&entry, visits, conv_slab, slot) catch |err| {
-            std.log.warn("[inkling2_native] StateCache L2 restore (slot {d}) failed: {}", .{ slot, err });
-            conv_slab.zeroHost();
-            for (visits) |*v| v.reset();
-            if (self.df2) |df2| df2.resetSlot(slot) catch |rerr| {
-                std.log.warn("[inkling2_native] df2.resetSlot({d}) failed: {}", .{ slot, rerr });
-            };
-            return null;
-        };
-        metrics_mod.global.recordPrefixL2Hit();
-        std.log.info("[inkling2_native] StateCache L2 NVMe prefix hit (slot {d}): reused {d}/{d} tokens (delta={d})", .{
-            slot,
-            matched,
-            tokens.len,
-            tokens.len - matched,
-        });
-        if (matched == tokens.len) {
-            if (out_logits_f32) |dst| {
-                st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra.logits_raw)[0..vocab], dst[0..vocab]);
-            }
-            exact_first_tok.* = hit.first_token_id;
+        var logits_bf16: []u16 = &.{};
+        defer if (logits_bf16.len > 0) self.allocator.free(logits_bf16);
+        if (logits_f32) |lp| {
+            logits_bf16 = try self.allocator.alloc(u16, vocab);
+            st_mod.f32SliceToBf16(lp[0..vocab], logits_bf16);
         }
-        return matched;
+        var df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = if (self.df2) |df2|
+            try df2.captureRing(self.allocator, slot)
+        else
+            null;
+        defer if (df2_ring) |*r| r.deinit(self.allocator);
+
+        var extra_w = l2_codec.BlobWriter{ .allocator = self.allocator };
+        defer extra_w.deinit();
+        try l2_codec.writeRunnerExtraBlob(
+            &extra_w,
+            INK2_L2_MAGIC,
+            if (df2_ring) |*r| r else null,
+            if (logits_bf16.len > 0) logits_bf16 else null,
+        );
+
+        const payload = try packInk2UnifiedState(
+            self.allocator,
+            first_token_id,
+            tail_bytes,
+            conv_bytes,
+            sliding_bytes,
+            extra_w.buf.items,
+        );
+        defer self.allocator.free(payload);
+
+        var flags: u32 = 0;
+        if (is_checkpoint) flags |= state_cache_mod.FLAG_SYSTEM_BOUNDARY;
+        if (first_token_id != null) flags |= state_cache_mod.FLAG_HAS_FIRST_TOKEN;
+        if (logits_bf16.len > 0) flags |= state_cache_mod.FLAG_HAS_LOGITS;
+        if (df2_ring != null) flags |= state_cache_mod.FLAG_HAS_DRAFTER;
+
+        _ = try self.ms_prefix.saveBoundary(pkv, slot, tokens, payload, .{
+            .flags = flags,
+            .first_token_id = first_token_id orelse 0,
+            .persist_l2 = persist_l2,
+        }, "inkling2_native");
+        self.slot_last_saved_len[slot] = tokens.len;
     }
 
-    fn tryRestorePrefixOnSlot(
+    fn saveDecodeEndSlot(self: *Inkling2NativeRunner, slot: usize) void {
+        if (slot > 3 or !self.slot_prefill_done[slot] or !self.useMultiSlotPaged()) return;
+        const toks = self.slot_tokens[slot].items;
+        if (toks.len < 32 or toks.len <= self.slot_last_saved_len[slot]) return;
+        const pol = self.ms_prefix.decodeEndSavePolicy(toks.len -| self.slot_last_saved_len[slot], self.localSlidingSq8BytesPerSlot());
+        if (pol == .skip) return;
+        self.saveBoundarySlot(slot, toks, null, null, false, pol == .ram_and_l2) catch |err| {
+            std.log.warn("[inkling2_native] slot {d} decode-end boundary save failed: {}", .{ slot, err });
+        };
+    }
+
+    fn restoreMultiSlotPrefix(
         self: *Inkling2NativeRunner,
         slot: usize,
         tokens: []const u32,
@@ -1431,39 +1127,134 @@ pub const Inkling2NativeRunner = struct {
         out_logits_f32: ?[]f32,
         exact_first_tok: *?u32,
     ) usize {
-        if (tokens.len < 32) return 0;
-        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
-        const snap_opt = self.findPrefixSlot(tokens, out_logits_f32 != null, vocab);
-        const l1_len: usize = if (snap_opt) |s| s.tokens.len else 0;
-        if (self.l2Active() and tokens.len >= runtime_config.L2_PREFIX_MIN_TOKENS) {
-            if (self.tryRestoreL2Prefix(slot, tokens, visits, conv_slab, out_logits_f32, exact_first_tok, l1_len)) |l2_reused| {
-                return l2_reused;
-            }
-        }
-        const snap = snap_opt orelse return 0;
-        self.restorePrefixSnapshotSlot(snap, visits, conv_slab, slot) catch |err| {
-            std.log.warn("[inkling2_native] slot {d} prefix restore failed: {}", .{ slot, err });
+        exact_first_tok.* = null;
+        self.slot_prefill_done[slot] = false;
+        self.last_cached_tokens[slot] = 0;
+        self.slot_tokens[slot].clearRetainingCapacity();
+        self.slot_last_saved_len[slot] = 0;
+
+        ink2_nv.inkling2_native_sync(self.eng);
+        if (self.df2) |df2| df2.sync();
+
+        if (!self.useMultiSlotPaged()) {
             conv_slab.zeroHost();
             for (visits) |*v| v.reset();
-            if (self.df2) |df2| df2.resetSlot(slot) catch |rerr| {
-                std.log.warn("[inkling2_native] df2.resetSlot({d}) failed: {}", .{ slot, rerr });
+            if (self.df2) |df2| df2.resetSlot(slot) catch |err| {
+                std.log.warn("[inkling2_native] df2.resetSlot({d}) failed: {}", .{ slot, err });
             };
             return 0;
-        };
-        const reused = snap.tokens.len;
-        std.log.info("[inkling2_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-            slot,
-            reused,
-            tokens.len,
-            tokens.len - reused,
-        });
-        if (reused == tokens.len) {
-            if (out_logits_f32) |dst| {
-                st_mod.bf16SliceToF32(snap.last_logits_bf16[0..vocab], dst[0..vocab]);
-            }
-            exact_first_tok.* = snap.first_token_id;
         }
-        return reused;
+        if (!ink2_nv.inkling2_native_engage_paged_slot(self.eng, slot)) return 0;
+        const pkv = ink2_nv.inkling2_native_paged_kv_ptr(self.eng) orelse return 0;
+        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
+
+        const ValidateCtx = struct { want_df2: bool, need_logits: bool, prompt_len: usize };
+        const validateFn = struct {
+            fn ok(ctx: ValidateCtx, st: *const state_cache_mod.MatchedState) bool {
+                const parsed = parseInk2UnifiedState(st.payload) orelse return false;
+                if (ctx.want_df2 and (st.flags & state_cache_mod.FLAG_HAS_DRAFTER) == 0) return false;
+                if (st.n_tokens == ctx.prompt_len) {
+                    if (!parsed.has_nt) return false;
+                    if (ctx.need_logits and (st.flags & state_cache_mod.FLAG_HAS_LOGITS) == 0) return false;
+                }
+                return true;
+            }
+        }.ok;
+
+        const base_flags: u32 = if (self.df2 != null) state_cache_mod.FLAG_HAS_DRAFTER else 0;
+        const exact_flag: u32 = base_flags |
+            (if (out_logits_f32 != null) state_cache_mod.FLAG_HAS_LOGITS else state_cache_mod.FLAG_HAS_FIRST_TOKEN);
+
+        const restored_opt = if (tokens.len >= 32)
+            self.ms_prefix.restoreBoundary(
+                pkv,
+                slot,
+                tokens,
+                .{
+                    .allow_exact = true,
+                    .exact_required_flag = exact_flag,
+                    .min_tokens = 32,
+                    .allow_block_only_fallback = false,
+                },
+                "inkling2_native",
+                ValidateCtx{ .want_df2 = self.df2 != null, .need_logits = out_logits_f32 != null, .prompt_len = tokens.len },
+                validateFn,
+            ) catch |err| blk_err: {
+                std.log.warn("[inkling2_native] slot {d} shared-paged prefix restore failed: {}", .{ slot, err });
+                break :blk_err null;
+            }
+        else
+            null;
+
+        if (restored_opt) |r_val| {
+            var restored = r_val;
+            defer restored.deinit(self.allocator);
+            const matched = restored.state_hit.n_tokens;
+            const parsed = parseInk2UnifiedState(restored.state_hit.payload) orelse unreachable;
+            var extra_opt: ?l2_codec.RunnerExtraBlob = l2_codec.readRunnerExtraBlob(
+                self.allocator,
+                parsed.extra_blob,
+                INK2_L2_MAGIC,
+                self.df2 != null,
+                vocab,
+                matched == tokens.len and out_logits_f32 != null,
+            ) catch null;
+            defer if (extra_opt) |*ex| ex.deinit(self.allocator);
+
+            var ok = (extra_opt != null);
+            if (ok) pkv.unpackSessionTailBytes(slot, parsed.tail_bytes) catch {
+                ok = false;
+            };
+            if (ok) conv_slab.restoreFromHost(parsed.conv_bytes) catch {
+                ok = false;
+            };
+            if (ok) self.restoreLocalSlidingSq8(visits, parsed.sliding_bytes, @intCast(matched)) catch {
+                ok = false;
+            };
+            if (ok) {
+                if (self.df2) |df2| {
+                    if (extra_opt.?.ring) |*ring| {
+                        df2.restoreRing(slot, ring) catch {
+                            ok = false;
+                        };
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                for (visits) |*v| {
+                    v.cache_start = 0;
+                    v.cache_len = @intCast(matched);
+                    v.cache_offset = @intCast(matched);
+                    v.state_epoch +%= 1;
+                }
+                self.slot_tokens[slot].appendSlice(self.allocator, tokens[0..matched]) catch {
+                    ok = false;
+                };
+            }
+            if (ok) {
+                self.slot_last_saved_len[slot] = matched;
+                self.last_cached_tokens[slot] = matched;
+                if (restored.fromL2()) metrics_mod.global.recordPrefixL2Hit();
+                if (matched == tokens.len) {
+                    if (out_logits_f32) |dst| {
+                        st_mod.bf16SliceToF32(std.mem.bytesAsSlice(u16, extra_opt.?.logits_raw)[0..vocab], dst[0..vocab]);
+                    }
+                    self.slot_prefill_done[slot] = true;
+                    exact_first_tok.* = parsed.next_tok;
+                }
+                return matched;
+            }
+        }
+
+        pkv.resetSession(slot);
+        conv_slab.zeroHost();
+        for (visits) |*v| v.reset();
+        if (self.df2) |df2| df2.resetSlot(slot) catch |err| {
+            std.log.warn("[inkling2_native] df2.resetSlot({d}) failed: {}", .{ slot, err });
+        };
+        return 0;
     }
 
     const argmaxF32 = nw.argmaxF32;
@@ -1494,6 +1285,7 @@ pub const Inkling2NativeRunner = struct {
             .vision_features_bf16 = if (vis_count > 0) vis_ptr else null,
             .vision_count = @intCast(vis_count),
             .image_token_id = if (vis_count > 0) image_token_id else 0,
+            .slot_id = @intCast(slot),
         };
         if (want_taps) {
             if (self.df2) |df2| df2.sync();
@@ -1507,6 +1299,7 @@ pub const Inkling2NativeRunner = struct {
             v.cache_len += @intCast(chunk.len);
             v.cache_offset += @intCast(chunk.len);
         }
+        try self.slot_tokens[slot].appendSlice(self.allocator, chunk);
         return if (is_last and pout.logits_f32 != null) @ptrCast(@alignCast(pout.logits_f32.?)) else null;
     }
 
@@ -1517,7 +1310,6 @@ pub const Inkling2NativeRunner = struct {
         vision_f32: []const f32,
         out_logits_f32: ?[]f32,
     ) !u32 {
-        self.flushPendingPrefixSave();
         if (self.df2) |df2| df2.sync();
         if (tokens.len == 0) return error.EmptyTokens;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
@@ -1534,16 +1326,31 @@ pub const Inkling2NativeRunner = struct {
             st_mod.f32SliceToBf16(vision_f32[0 .. total_vis_rows * hidden], vis_bf16);
         }
 
-        const is_new_prompt = (self.visits[0].cache_offset == 0);
+        const is_new_prompt = self.pending_reset or (self.visits[0].cache_offset == 0);
+        if (self.pending_reset) self.pending_reset = false;
         var pos_off: usize = 0;
-        if (is_new_prompt) self.last_cached_tokens[0] = 0;
-        if (is_new_prompt and total_vis_rows == 0) {
-            var exact_tok: ?u32 = null;
-            pos_off = self.tryRestorePrefixOnSlot(0, tokens, &self.visits, &self.conv_slab, out_logits_f32, &exact_tok);
-            self.last_cached_tokens[0] = pos_off;
-            if (exact_tok) |ft| {
-                self.spec.recordPrompt(tokens, ft);
-                return ft;
+        if (is_new_prompt) {
+            self.last_cached_tokens[0] = 0;
+            if (total_vis_rows == 0) {
+                var exact_tok: ?u32 = null;
+                pos_off = self.restoreMultiSlotPrefix(0, tokens, &self.visits, &self.conv_slab, out_logits_f32, &exact_tok);
+                self.last_cached_tokens[0] = pos_off;
+                if (exact_tok) |ft| {
+                    self.spec.recordPrompt(tokens, ft);
+                    return ft;
+                }
+            } else {
+                ink2_nv.inkling2_native_sync(self.eng);
+                if (self.useMultiSlotPaged()) {
+                    _ = ink2_nv.inkling2_native_engage_paged_slot(self.eng, 0);
+                    if (ink2_nv.inkling2_native_paged_kv_ptr(self.eng)) |pkv| pkv.resetSession(0);
+                }
+                self.conv_slab.zeroHost();
+                for (&self.visits) |*v| v.reset();
+                if (self.df2) |df2| try df2.resetSlot(0);
+                self.slot_tokens[0].clearRetainingCapacity();
+                self.slot_last_saved_len[0] = 0;
+                self.slot_prefill_done[0] = false;
             }
         }
 
@@ -1573,6 +1380,7 @@ pub const Inkling2NativeRunner = struct {
                 v.cache_len += 1;
                 v.cache_offset += 1;
             }
+            try self.slot_tokens[0].appendSlice(self.allocator, rem_tokens);
             var next_tok: u32 = 0;
             if (out_logits_f32) |dst| {
                 const src: [*]const f32 = @ptrCast(@alignCast(vout.logits_f32 orelse return error.Inkling2NativeVerifyFailed));
@@ -1581,10 +1389,11 @@ pub const Inkling2NativeRunner = struct {
             } else {
                 next_tok = @intCast(vout.argmax_ids[0]);
             }
-            if (is_new_prompt and tokens.len >= 32 and tokens.len <= MAX_PREFIX_TOKENS) {
-                self.deferPrefixSnapshot(tokens, next_tok, if (out_logits_f32) |dst| dst.ptr else null);
-            }
             if (is_new_prompt) {
+                self.slot_prefill_done[0] = true;
+                self.saveBoundarySlot(0, tokens, next_tok, if (out_logits_f32) |dst| dst.ptr else null, false, true) catch |err| {
+                    std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
+                };
                 self.spec.recordPrompt(tokens, next_tok);
             } else {
                 self.spec.recordTokens(&.{next_tok});
@@ -1595,7 +1404,7 @@ pub const Inkling2NativeRunner = struct {
         const sys_checkpoint = prefix_table.planSystemCheckpoint(
             tokens,
             pos_off,
-            is_new_prompt and total_vis_rows == 0 and (!self.prefix_slots.isDisabled() or self.l2Active()),
+            is_new_prompt and total_vis_rows == 0 and self.useMultiSlotPaged() and !self.ms_prefix.isDisabled(),
             INKLING2_CHAT_BOUNDARY,
             if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
             false,
@@ -1626,7 +1435,7 @@ pub const Inkling2NativeRunner = struct {
                 last_logits = lp;
             }
             if (is_sys_cp) {
-                self.savePrefixSnapshotSlot(0, tokens[0..sys_checkpoint], null, null, true) catch |err| {
+                self.saveBoundarySlot(0, tokens[0..sys_checkpoint], null, null, true, true) catch |err| {
                     std.log.warn("[inkling2_native] system-boundary prefix save failed: {}", .{err});
                 };
             }
@@ -1636,8 +1445,11 @@ pub const Inkling2NativeRunner = struct {
         const lptr = last_logits orelse return error.MissingLogits;
         if (out_logits_f32) |dst| @memcpy(dst[0..vocab], lptr[0..vocab]);
         const best_id = argmaxF32(lptr[0..vocab]);
-        if (is_new_prompt and total_vis_rows == 0 and tokens.len >= 32 and tokens.len <= MAX_PREFIX_TOKENS) {
-            self.deferPrefixSnapshot(tokens, best_id, lptr);
+        if (is_new_prompt and total_vis_rows == 0) {
+            self.slot_prefill_done[0] = true;
+            self.saveBoundarySlot(0, tokens, best_id, lptr, false, true) catch |err| {
+                std.log.warn("[inkling2_native] slot 0 prompt-end boundary save failed: {}", .{err});
+            };
         }
         if (self.spec.history.items.len == 0) {
             self.spec.recordPrompt(tokens, best_id);
@@ -1672,7 +1484,6 @@ pub const Inkling2NativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         if (out_tokens.len == 0) return 0;
-        self.flushPendingPrefixSave();
         const prof = self.flags.spec_profile;
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
 
@@ -1811,6 +1622,9 @@ pub const Inkling2NativeRunner = struct {
             v.cache_len += @intCast(acc_len);
             v.cache_offset += @intCast(acc_len);
         }
+        for (0..acc_len) |k| {
+            try self.slot_tokens[0].append(self.allocator, verify_ids[@intCast(accepted_path[k])]);
+        }
         self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L - 1, acc_len - 1, vout.gpu_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         if (prof) {
@@ -1829,7 +1643,7 @@ pub const Inkling2NativeRunner = struct {
     fn ensureExtraSlot(self: *Inkling2NativeRunner, slot: usize) !*ExtraSlot {
         if (slot == 0 or slot > 3) return error.InvalidBatchSlot;
         if (self.extra_slots[slot - 1]) |es| return es;
-        const es = try ExtraSlot.init(self.allocator, &self.rt, &self.cfg, self.use_q8, self.max_draft_nodes);
+        const es = try ExtraSlot.init(self.allocator, &self.rt, &self.cfg, self.use_q8, self.useMultiSlotPaged(), self.max_draft_nodes);
         self.extra_slots[slot - 1] = es;
         return es;
     }
@@ -1849,21 +1663,26 @@ pub const Inkling2NativeRunner = struct {
     }
 
     pub fn releaseSlot(self: *Inkling2NativeRunner, slot: usize) void {
-        if (slot == 0) self.flushPendingPrefixSave();
-        ink2_nv.inkling2_native_sync(self.eng);
         if (slot == 0) {
-            if (self.df2) |df2| df2.reset();
-            self.spec.reset();
-            self.conv_slab.zeroHost();
-            for (&self.visits) |*v| v.reset();
-        } else if (slot <= 3) {
-            if (self.df2) |df2| {
-                df2.resetSlot(slot) catch |err| {
-                    std.log.warn("[inkling2_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
-                };
-            }
-            if (self.extra_slots[slot - 1]) |es| es.reset();
+            self.reset() catch |err| {
+                std.log.warn("[inkling2_native] releaseSlot(0) reset failed: {}", .{err});
+            };
+            return;
         }
+        if (slot > 3) return;
+        self.saveDecodeEndSlot(slot);
+        ink2_nv.inkling2_native_sync(self.eng);
+        ink2_nv.inkling2_native_reset_paged_slot(self.eng, slot);
+        if (self.df2) |df2| {
+            df2.resetSlot(slot) catch |err| {
+                std.log.warn("[inkling2_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
+            };
+        }
+        if (self.extra_slots[slot - 1]) |es| es.reset();
+        self.slot_tokens[slot].clearRetainingCapacity();
+        self.slot_last_saved_len[slot] = 0;
+        self.last_cached_tokens[slot] = 0;
+        self.slot_prefill_done[slot] = false;
     }
 
     fn ensureVisitsCapSynced(self: *Inkling2NativeRunner, visits: *[MAX_VISITS]NativeVisitState, add_tokens: i32) !void {
@@ -1877,7 +1696,6 @@ pub const Inkling2NativeRunner = struct {
     }
 
     pub fn prefillSlot(self: *Inkling2NativeRunner, slot: usize, tokens: []const u32) !u32 {
-        self.flushPendingPrefixSave();
         if (slot == 0) {
             try self.reset();
             return self.forwardTokens(tokens, null);
@@ -1891,7 +1709,7 @@ pub const Inkling2NativeRunner = struct {
         if (self.df2) |df2| try df2.resetSlot(slot);
         self.last_cached_tokens[slot] = 0;
         var exact_tok: ?u32 = null;
-        var pos_off: usize = self.tryRestorePrefixOnSlot(slot, tokens, &es.visits, &es.conv_slab, null, &exact_tok);
+        var pos_off: usize = self.restoreMultiSlotPrefix(slot, tokens, &es.visits, &es.conv_slab, null, &exact_tok);
         self.last_cached_tokens[slot] = pos_off;
         if (exact_tok) |ft| {
             es.spec.recordPrompt(tokens, ft);
@@ -1901,7 +1719,7 @@ pub const Inkling2NativeRunner = struct {
         const sys_checkpoint = prefix_table.planSystemCheckpoint(
             tokens,
             pos_off,
-            !self.prefix_slots.isDisabled() or self.l2Active(),
+            self.useMultiSlotPaged() and !self.ms_prefix.isDisabled(),
             INKLING2_CHAT_BOUNDARY,
             if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
             false,
@@ -1922,7 +1740,7 @@ pub const Inkling2NativeRunner = struct {
                 last_logits = lp;
             }
             if (is_sys_cp) {
-                self.savePrefixSnapshotSlot(slot, tokens[0..sys_checkpoint], null, null, true) catch |err| {
+                self.saveBoundarySlot(slot, tokens[0..sys_checkpoint], null, null, true, true) catch |err| {
                     std.log.warn("[inkling2_native] slot {d} system-boundary prefix save failed: {}", .{ slot, err });
                 };
             }
@@ -1932,8 +1750,9 @@ pub const Inkling2NativeRunner = struct {
         const lptr = last_logits orelse return error.MissingLogits;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
-        self.savePrefixSnapshotSlot(slot, tokens, best_id, null, false) catch |err| {
-            std.log.warn("[inkling2_native] slot {d} prefix snapshot save failed: {}", .{ slot, err });
+        self.slot_prefill_done[slot] = true;
+        self.saveBoundarySlot(slot, tokens, best_id, lptr, false, true) catch |err| {
+            std.log.warn("[inkling2_native] slot {d} prefix boundary save failed: {}", .{ slot, err });
         };
         es.spec.recordPrompt(tokens, best_id);
         return best_id;
@@ -1950,13 +1769,13 @@ pub const Inkling2NativeRunner = struct {
     ) !bool {
         if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
         if (slot > self.extra_slots.len) return error.InvalidBatchSlot;
-        self.flushPendingPrefixSave();
         ink2_nv.inkling2_native_sync(self.eng);
 
         var cur_off = offset;
         if (offset == 0) {
-            self.last_cached_tokens[slot] = 0;
             if (slot == 0) {
+                try self.reset();
+                self.pending_reset = false;
                 self.conv_slab.zeroHost();
                 for (&self.visits) |*v| v.reset();
                 self.spec.reset();
@@ -1971,7 +1790,7 @@ pub const Inkling2NativeRunner = struct {
         if (offset == 0) {
             if (self.df2) |df2| try df2.resetSlot(slot);
             var exact_tok: ?u32 = null;
-            cur_off = self.tryRestorePrefixOnSlot(slot, full_prompt, visits, conv_slab, null, &exact_tok);
+            cur_off = self.restoreMultiSlotPrefix(slot, full_prompt, visits, conv_slab, null, &exact_tok);
             self.last_cached_tokens[slot] = cur_off;
             if (exact_tok) |ft| {
                 sp.recordPrompt(full_prompt, ft);
@@ -1982,8 +1801,8 @@ pub const Inkling2NativeRunner = struct {
             for (visits) |*v| try v.ensureCap(&self.rt, @intCast(full_prompt.len - cur_off));
             self.slot_sys_checkpoint[slot] = prefix_table.planSystemCheckpoint(
                 full_prompt,
-                0,
-                !self.prefix_slots.isDisabled() or self.l2Active(),
+                cur_off,
+                self.useMultiSlotPaged() and !self.ms_prefix.isDisabled(),
                 INKLING2_CHAT_BOUNDARY,
                 if (self.df2 != null) native_df2.Qwen4NativeDFlash2.ring_capacity else null,
                 false,
@@ -2003,7 +1822,7 @@ pub const Inkling2NativeRunner = struct {
         const last_logits = try self.runPrefillChunkOnSlot(slot, visits, full_prompt[cur_off .. cur_off + chunk_len], cur_off, full_prompt.len, is_last, null, 0, 0);
 
         if (is_sys_cp) {
-            self.savePrefixSnapshotSlot(slot, full_prompt[0..sys_cp], null, null, true) catch |err| {
+            self.saveBoundarySlot(slot, full_prompt[0..sys_cp], null, null, true, true) catch |err| {
                 std.log.warn("[inkling2_native] slot {d} chunked system-boundary prefix save failed: {}", .{ slot, err });
             };
         }
@@ -2013,8 +1832,9 @@ pub const Inkling2NativeRunner = struct {
         const lptr = last_logits orelse return error.MissingLogits;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
-        self.savePrefixSnapshotSlot(slot, full_prompt, best_id, null, false) catch |err| {
-            std.log.warn("[inkling2_native] slot {d} chunked prefix snapshot save failed: {}", .{ slot, err });
+        self.slot_prefill_done[slot] = true;
+        self.saveBoundarySlot(slot, full_prompt, best_id, lptr, false, true) catch |err| {
+            std.log.warn("[inkling2_native] slot {d} chunked prefix boundary save failed: {}", .{ slot, err });
         };
         sp.recordPrompt(full_prompt, best_id);
         out_first_token.* = best_id;
@@ -2052,7 +1872,6 @@ pub const Inkling2NativeRunner = struct {
     ) !void {
         const B = active_slots.len;
         if (B == 0) return;
-        self.flushPendingPrefixSave();
         if (B == 1 and active_slots[0] == 0) {
             if (sample_params) |ps| {
                 if (ps[0].temperature > 0.0) {
@@ -2171,6 +1990,7 @@ pub const Inkling2NativeRunner = struct {
                 .parents = &pars[i],
                 .L = @intCast(slot_L[i]),
                 .visits = &vviews[i],
+                .slot_id = @intCast(active_slots[i]),
             };
         }
 
@@ -2225,6 +2045,7 @@ pub const Inkling2NativeRunner = struct {
                 .path = &local_paths[i],
                 .path_len = @intCast(acc),
                 .visits = &vviews[i],
+                .slot_id = @intCast(active_slots[i]),
             };
         }
 
@@ -2240,6 +2061,9 @@ pub const Inkling2NativeRunner = struct {
             for (vs_arr) |*v| {
                 v.cache_len += @intCast(acc_lens[i]);
                 v.cache_offset += @intCast(acc_lens[i]);
+            }
+            for (0..acc_lens[i]) |k| {
+                try self.slot_tokens[active_slots[i]].append(self.allocator, vids[i][@intCast(local_paths[i][k])]);
             }
             const sp = try self.slotSpec(active_slots[i]);
             if (slot_L[i] > 1) sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], slot_L[i] - 1, acc_lens[i] - 1, vout.gpu_ms);
@@ -2335,65 +2159,10 @@ fn loadMsgGates(
     };
 }
 
-test "Inkling2 local ring snapshot round-trip across wraparound" {
-    const alloc = std.testing.allocator;
-    const cap: usize = 16;
-    const window: usize = 10;
-    const row_bytes: usize = 4;
-    const ring = try alloc.alloc(u8, 8 * cap * row_bytes);
-    defer alloc.free(ring);
-    @memset(ring, 0);
-
-    // Simulate writing 25 tokens (wrapping 16-slot ring past 1.5x).
-    for (0..25) |pos| {
-        const slot = pos % cap;
-        for (0..8) |h| {
-            const base = (h * cap + slot) * row_bytes;
-            ring[base + 0] = @intCast(h);
-            ring[base + 1] = @intCast(pos);
-            ring[base + 2] = @intCast((pos * 7 + h) & 0xff);
-            ring[base + 3] = 0xa5;
-        }
-    }
-
-    const keep_from: usize = 25 - window;
-    const linear = try alloc.alloc(u8, 8 * window * row_bytes);
-    defer alloc.free(linear);
-    copyRingToLinear8Heads(linear.ptr, ring.ptr, cap, keep_from, window, row_bytes);
-
-    // Linear snapshot must match absolute positions [15..25) in exact chronological order.
-    for (0..window) |i| {
-        const pos = keep_from + i;
-        for (0..8) |h| {
-            const base = (h * window + i) * row_bytes;
-            try std.testing.expectEqual(@as(u8, @intCast(h)), linear[base + 0]);
-            try std.testing.expectEqual(@as(u8, @intCast(pos)), linear[base + 1]);
-            try std.testing.expectEqual(@as(u8, @intCast((pos * 7 + h) & 0xff)), linear[base + 2]);
-            try std.testing.expectEqual(@as(u8, 0xa5), linear[base + 3]);
-        }
-    }
-
-    // Restore back into a fresh ring and verify every active window position sits at pos % cap.
-    const restored = try alloc.alloc(u8, 8 * cap * row_bytes);
-    defer alloc.free(restored);
-    @memset(restored, 0);
-    copyLinearToRing8Heads(restored.ptr, cap, linear.ptr, keep_from, window, row_bytes);
-    for (keep_from..25) |pos| {
-        const slot = pos % cap;
-        for (0..8) |h| {
-            const base = (h * cap + slot) * row_bytes;
-            try std.testing.expectEqual(@as(u8, @intCast(h)), restored[base + 0]);
-            try std.testing.expectEqual(@as(u8, @intCast(pos)), restored[base + 1]);
-            try std.testing.expectEqual(@as(u8, @intCast((pos * 7 + h) & 0xff)), restored[base + 2]);
-            try std.testing.expectEqual(@as(u8, 0xa5), restored[base + 3]);
-        }
-    }
-}
-
-test "Inkling2 L2 prefix blob round-trip and chat boundary with optional BOS" {
+test "Inkling2 unified StateCache payload, SQ8 sliding ring round-trip, and chat boundary with optional BOS" {
     const alloc = std.testing.allocator;
 
-    // Boundary merges tool_declare + system + effort turns both with and without BOS (200028).
+    // 1. Boundary merges tool_declare + system + effort turns both with and without BOS (200028).
     var prompt_no_bos = std.ArrayList(u32).empty;
     defer prompt_no_bos.deinit(alloc);
     try prompt_no_bos.append(alloc, 200002);
@@ -2421,46 +2190,45 @@ test "Inkling2 L2 prefix blob round-trip and chat boundary with optional BOS" {
         prefix_table.planSystemCheckpoint(prompt_with_bos.items, 0, true, INKLING2_CHAT_BOUNDARY, 2048, false, 0).sys_checkpoint,
     );
 
-    // L2 blob serialize/deserialize preserves Q8 global visits, BF16 local visits, and conv slab.
-    var src = Ink2PrefixSlot{ .use_q8 = true };
-    defer src.deinit(alloc);
-    src.conv_slab = try alloc.dupe(u8, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 });
-    src.visits[0] = .{
-        .cache_start = 4,
-        .cache_len = 8,
-        .cache_offset = 12,
-        .is_q8 = false,
-        .k_cache = try alloc.dupe(u8, &[_]u8{ 10, 11, 12, 13 }),
-        .v_cache = try alloc.dupe(u8, &[_]u8{ 20, 21, 22, 23 }),
-    };
-    src.visits[1] = .{
-        .cache_start = 0,
-        .cache_len = 12,
-        .cache_offset = 12,
-        .is_q8 = true,
-        .k_cache = try alloc.dupe(u8, &[_]u8{ 30, 31 }),
-        .v_cache = try alloc.dupe(u8, &[_]u8{ 40, 41 }),
-        .k_meta = try alloc.dupe(u8, &[_]u8{ 1, 2, 3, 4 }),
-        .v_meta = try alloc.dupe(u8, &[_]u8{ 5, 6, 7, 8 }),
-    };
-    src.last_logits_bf16 = try alloc.dupe(u16, &[_]u16{ 0x3f80, 0x4000 });
+    // 2. Real Metal local sliding visit SQ8 capture + restore across ring wraparound.
+    var rt = try MetalRuntime.init(0.50);
+    defer rt.deinit();
+    var visits_src: [MAX_VISITS]NativeVisitState = @splat(.{});
+    var visits_dst: [MAX_VISITS]NativeVisitState = @splat(.{});
+    defer {
+        for (&visits_src) |*v| v.deinit(&rt);
+        for (&visits_dst) |*v| v.deinit(&rt);
+    }
+    // 2 local sliding visits (window=16, cap=528) + 46 paged global visits (0 slab alloc).
+    for (0..MAX_VISITS) |vi| {
+        const win: i32 = if (vi < 2) 16 else 0;
+        visits_src[vi] = try NativeVisitState.init(&rt, win, true, true);
+        visits_dst[vi] = try NativeVisitState.init(&rt, win, true, true);
+    }
+    try std.testing.expect(visits_src[2].k_cache.isEmpty());
+    const valid_len: i32 = 25;
+    const cap_u: usize = @intCast(visits_src[0].cache_cap);
+    var prng = std.Random.DefaultPrng.init(0x1142_5008);
+    const rnd = prng.random();
+    for (0..2) |vi| {
+        const ks = visits_src[vi].k_cache.asSlice(u16);
+        const vs = visits_src[vi].v_cache.asSlice(u16);
+        for (0..8) |h| {
+            for (0..@as(usize, @intCast(valid_len))) |pos| {
+                const slot = pos % cap_u;
+                for (0..128) |d| {
+                    const idx = (h * cap_u + slot) * 128 + d;
+                    ks[idx] = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 2.0)) >> 16);
+                    vs[idx] = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 2.0)) >> 16);
+                }
+            }
+        }
+    }
+    const slide_sq8 = try Inkling2NativeRunner.captureLocalSlidingSq8(&visits_src, valid_len, alloc);
+    defer alloc.free(slide_sq8);
+    try std.testing.expect(slide_sq8.len > 0 and slide_sq8.len < 2 * 2 * 8 * 16 * 128 * 2);
 
-    var meta_w = l2_codec.BlobWriter{ .allocator = alloc };
-    defer meta_w.deinit();
-    var extra_w = l2_codec.BlobWriter{ .allocator = alloc };
-    defer extra_w.deinit();
-    try Inkling2NativeRunner.serializeInk2L2Blobs(&src, &meta_w, &extra_w);
-
-    var dst = try Inkling2NativeRunner.deserializeInk2L2Meta(alloc, meta_w.buf.items, true);
-    defer dst.deinit(alloc);
-    try std.testing.expectEqualSlices(u8, src.conv_slab, dst.conv_slab);
-    try std.testing.expectEqual(@as(i32, 12), dst.visits[0].cache_offset);
-    try std.testing.expectEqualSlices(u8, src.visits[0].k_cache, dst.visits[0].k_cache);
-    try std.testing.expect(dst.visits[1].is_q8);
-    try std.testing.expectEqualSlices(u8, src.visits[1].v_meta, dst.visits[1].v_meta);
-    try std.testing.expectError(error.KvFormatMismatch, Inkling2NativeRunner.deserializeInk2L2Meta(alloc, meta_w.buf.items, false));
-
-    // Unified StateCache L2 disk round-trip: system boundary flag, exact/partial reload, hardware CRC32C.
+    // 3. Unified StateCache RAM + L2 disk round-trip with FLAG_SYSTEM_BOUNDARY + logits extra_blob.
     const l2_dir = "/tmp/dmlx_test_inkling2_state_l2";
     const rmDirTree = struct {
         fn run(a: std.mem.Allocator, path: []const u8) void {
@@ -2489,38 +2257,88 @@ test "Inkling2 L2 prefix blob round-trip and chat boundary with optional BOS" {
         _ = std.c.rmdir(l2_dir);
     }
 
-    const mhash = nvme_mod.hashTokensAndModel("inkling2_test_model", 8, &.{});
-    const packed_payload = try Inkling2NativeRunner.packInk2StatePayload(&src, alloc);
+    const logits_bf16 = [_]u16{ 0x3f80, 0x4000 };
+    var extra_w = l2_codec.BlobWriter{ .allocator = alloc };
+    defer extra_w.deinit();
+    try l2_codec.writeRunnerExtraBlob(&extra_w, INK2_L2_MAGIC, null, &logits_bf16);
+    const tail_mock = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    const conv_mock = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const packed_payload = try Inkling2NativeRunner.packInk2UnifiedState(
+        alloc,
+        42,
+        &tail_mock,
+        &conv_mock,
+        slide_sq8,
+        extra_w.buf.items,
+    );
     defer alloc.free(packed_payload);
+
+    const mhash = nvme_mod.hashTokensAndModel("inkling2_test_model", 8, &.{});
     const key_toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     {
-        var sc_w = try state_cache_mod.StateCache.init(alloc, mhash, 0, 0, .{ .dir_opt = l2_dir, .max_entries = 8 });
+        var sc_w = try state_cache_mod.StateCache.init(alloc, mhash, 64 * 1024 * 1024, 8, .{ .dir_opt = l2_dir, .max_entries = 8 });
         defer sc_w.deinit();
         const pr = try sc_w.put(&key_toks, packed_payload, .{
             .flags = state_cache_mod.FLAG_SYSTEM_BOUNDARY | state_cache_mod.FLAG_HAS_FIRST_TOKEN | state_cache_mod.FLAG_HAS_LOGITS,
             .first_token_id = 42,
             .persist_l2 = true,
         });
-        try std.testing.expect(pr.stored_l2);
-        try std.testing.expect(!pr.stored_ram);
+        try std.testing.expect(pr.stored_ram and pr.stored_l2);
     }
     {
-        var sc_r = try state_cache_mod.StateCache.init(alloc, mhash, 0, 0, .{ .dir_opt = l2_dir, .max_entries = 8 });
+        var sc_r = try state_cache_mod.StateCache.init(alloc, mhash, 64 * 1024 * 1024, 8, .{ .dir_opt = l2_dir, .max_entries = 8 });
         defer sc_r.deinit();
         const ext_toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 99, 100 };
         var hit = (try sc_r.findBestMatch(alloc, &ext_toks, ext_toks.len - 1, false, state_cache_mod.FLAG_SYSTEM_BOUNDARY)) orelse return error.ExpectedStateHit;
         defer hit.deinit(alloc);
         try std.testing.expectEqual(state_cache_mod.Source.l2_disk, hit.source);
         try std.testing.expectEqual(@as(usize, 12), hit.n_tokens);
-        try std.testing.expectEqual(@as(u32, 42), hit.first_token_id);
 
-        const unpacked = try Inkling2NativeRunner.unpackInk2StatePayload(hit.payload);
-        var restored = try Inkling2NativeRunner.deserializeInk2L2Meta(alloc, unpacked.meta_blob, true);
-        defer restored.deinit(alloc);
-        try std.testing.expectEqualSlices(u8, src.conv_slab, restored.conv_slab);
-        try std.testing.expectEqualSlices(u8, src.visits[0].k_cache, restored.visits[0].k_cache);
-        var extra = try l2_codec.readRunnerExtraBlob(alloc, unpacked.extra_blob, INK2_L2_MAGIC, false, 2, true);
+        const parsed = Inkling2NativeRunner.parseInk2UnifiedState(hit.payload) orelse return error.CorruptL2Prefix;
+        try std.testing.expect(parsed.has_nt);
+        try std.testing.expectEqual(@as(u32, 42), parsed.next_tok);
+        try std.testing.expectEqualSlices(u8, &tail_mock, parsed.tail_bytes);
+        try std.testing.expectEqualSlices(u8, &conv_mock, parsed.conv_bytes);
+
+        var dst_views: [2]kv_cache.KvLayer = undefined;
+        var dst_ptrs: [2]*kv_cache.KvLayer = undefined;
+        for (0..2) |vi| {
+            dst_views[vi] = .{
+                .k_data = visits_dst[vi].k_cache.raw.mtl_buf,
+                .v_data = visits_dst[vi].v_cache.raw.mtl_buf,
+                .format = .bf16,
+                .kv_cap = visits_dst[vi].cache_cap,
+                .is_sliding = 1,
+                .sliding_window = visits_dst[vi].window,
+            };
+            dst_ptrs[vi] = &dst_views[vi];
+        }
+        try std.testing.expectEqual(valid_len, kv_cache.restoreSlidingLayersAuto(&dst_ptrs, 8, 128, parsed.sliding_bytes).?);
+        // Verify active window [9..25) cosine parity after SQ8 round-trip.
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        for (0..2) |vi| {
+            const ks_a = visits_src[vi].k_cache.asSlice(u16);
+            const ks_b = visits_dst[vi].k_cache.asSlice(u16);
+            for (0..8) |h| {
+                for (9..25) |pos| {
+                    const slot = pos % cap_u;
+                    for (0..128) |d| {
+                        const idx = (h * cap_u + slot) * 128 + d;
+                        const a: f64 = @floatCast(@as(f32, @bitCast(@as(u32, ks_a[idx]) << 16)));
+                        const b: f64 = @floatCast(@as(f32, @bitCast(@as(u32, ks_b[idx]) << 16)));
+                        dot += a * b;
+                        na += a * a;
+                        nb += b * b;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(dot / @sqrt(na * nb) > 0.9999);
+
+        var extra = try l2_codec.readRunnerExtraBlob(alloc, parsed.extra_blob, INK2_L2_MAGIC, false, 2, true);
         defer extra.deinit(alloc);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(src.last_logits_bf16), extra.logits_raw);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&logits_bf16), extra.logits_raw);
     }
 }
