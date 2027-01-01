@@ -1290,7 +1290,7 @@ kernel void dmlx_kv_paged_sdpa_split_hq8_tpl(
     }
 }
 
-// Merge dynamic `n_splits` (1..32) Split-K Hadamard-domain partial outputs and apply ONE inverse FWHT per head.
+// Merge dynamic `n_splits` (1..32) Split-K Hadamard-domain partial outputs (with optional per-head sink logit) and apply ONE inverse FWHT per head.
 template <uint HD>
 static inline void dmlx_kv_paged_sdpa_merge_wht_impl(
     const device float *part_o,
@@ -1300,17 +1300,20 @@ static inline void dmlx_kv_paged_sdpa_merge_wht_impl(
     uint h,
     uint s,
     uint tid,
-    threadgroup float *wbuf)
+    threadgroup float *wbuf,
+    float sink_logit = -1e38f)
 {
     const uint ns = min(max(n_splits_in, 1u), 32u);
     const size_t base_slot = ((size_t)s * (size_t)n_heads + (size_t)h) * (size_t)ns;
-    float m_max = -1e38f;
+    const bool has_sink = (sink_logit > -1e20f);
+    const float sink_log2 = has_sink ? (sink_logit * M_LOG2E_F) : -1e38f;
+    float m_max = sink_log2;
     for (uint sp = 0u; sp < ns; ++sp) {
         const float2 ml = part_ml[base_slot + sp];
         if (ml.y > 0.0f) m_max = max(m_max, ml.x);
     }
     float w[32];
-    float l_sum = 0.0f;
+    float l_sum = has_sink ? fast::exp2(sink_log2 - m_max) : 0.0f;
     for (uint sp = 0u; sp < ns; ++sp) {
         const float2 ml = part_ml[base_slot + sp];
         const float wi = (ml.y > 0.0f) ? fast::exp2(ml.x - m_max) : 0.0f;
@@ -1349,6 +1352,32 @@ kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl(
 
     threadgroup float wbuf[HD];
     dmlx_kv_paged_sdpa_merge_wht_impl<HD>(part_o, part_ml, n_heads, n_splits, h, s, tid, wbuf);
+
+    const size_t out_off = ((size_t)s * (size_t)n_heads + (size_t)h) * (size_t)HD;
+    out_bf16[out_off + tid] = bfloat(wbuf[tid]);
+    if (HD == 512u) out_bf16[out_off + tid + 256u] = bfloat(wbuf[tid + 256u]);
+}
+
+// Per-head softmax sink variant (used by DeepSeek-V4 MLA) merging `sinks[h]` into denominator.
+// Grid: (n_heads, S, 1), TG: (HD == 512 ? 256 : HD, 1, 1).
+template <uint HD>
+kernel void dmlx_kv_paged_sdpa_merge_sink_hq8_tpl(
+    const device float *part_o            [[buffer(0)]],
+    const device float2 *part_ml          [[buffer(1)]],
+    device bfloat *out_bf16               [[buffer(2)]],
+    const device float *sinks             [[buffer(3)]],
+    constant uint &n_heads                [[buffer(4)]],
+    constant uint &S                      [[buffer(5)]],
+    constant uint &n_splits               [[buffer(6)]],
+    uint tid                              [[thread_index_in_threadgroup]],
+    uint2 tgid                            [[threadgroup_position_in_grid]])
+{
+    const uint h = tgid.x;
+    const uint s = tgid.y;
+    if (h >= n_heads || s >= S) return;
+
+    threadgroup float wbuf[HD];
+    dmlx_kv_paged_sdpa_merge_wht_impl<HD>(part_o, part_ml, n_heads, n_splits, h, s, tid, wbuf, sinks[h]);
 
     const size_t out_off = ((size_t)s * (size_t)n_heads + (size_t)h) * (size_t)HD;
     out_bf16[out_off + tid] = bfloat(wbuf[tid]);
@@ -1840,6 +1869,7 @@ template [[host_name("dmlx_kv_build_super_box_128")]] kernel void dmlx_kv_build_
 template [[host_name("dmlx_kv_dcbox_score_blocks_128")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<128u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, const device uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_128")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<128u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<128u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_sink_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_sink_hq8_tpl<128u>(const device float*, const device float2*, device bfloat*, const device float*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<128u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_128")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<128u, bfloat>(const device float*, const device float2*, device bfloat*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_promote_tail_128")]] kernel void dmlx_kv_paged_promote_tail_tpl<128u>(const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, constant uint*, uint, uint2);
@@ -1855,6 +1885,7 @@ template [[host_name("dmlx_kv_build_super_box_256")]] kernel void dmlx_kv_build_
 template [[host_name("dmlx_kv_dcbox_score_blocks_256")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<256u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, const device uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_256")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<256u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<256u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_sink_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_sink_hq8_tpl<256u>(const device float*, const device float2*, device bfloat*, const device float*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<256u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_256")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<256u, bfloat>(const device float*, const device float2*, device bfloat*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_promote_tail_256")]] kernel void dmlx_kv_paged_promote_tail_tpl<256u>(const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, constant uint*, uint, uint2);
@@ -1870,6 +1901,7 @@ template [[host_name("dmlx_kv_build_super_box_512")]] kernel void dmlx_kv_build_
 template [[host_name("dmlx_kv_dcbox_score_blocks_512")]] kernel void dmlx_kv_dcbox_score_blocks_tpl<512u>(const device bfloat*, const device uchar*, const device half2*, const device uint*, device float*, constant DmlxKvDcScoreParams&, const device uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_split_hq8_512")]] kernel void dmlx_kv_paged_sdpa_split_hq8_tpl<512u>(const device bfloat*, const device DmlxKvChunkPtr*, const device uint*, const device half*, const device int*, const device bfloat*, const device bfloat*, const device int*, device float*, device float2*, constant DmlxKvPagedSdpaParams&, uint3, uint3, uint3);
 template [[host_name("dmlx_kv_paged_sdpa_merge_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_hq8_tpl<512u>(const device float*, const device float2*, device bfloat*, constant uint&, constant uint&, constant uint&, uint, uint2);
+template [[host_name("dmlx_kv_paged_sdpa_merge_sink_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_sink_hq8_tpl<512u>(const device float*, const device float2*, device bfloat*, const device float*, constant uint&, constant uint&, constant uint&, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<512u, half>(const device float*, const device float2*, device half*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_512")]] kernel void dmlx_kv_paged_sdpa_merge_gated_hq8_tpl<512u, bfloat>(const device float*, const device float2*, device bfloat*, const device bfloat*, constant uint*, uint, uint2);
 template [[host_name("dmlx_kv_paged_promote_tail_512")]] kernel void dmlx_kv_paged_promote_tail_tpl<512u>(const device bfloat*, const device bfloat*, device bfloat*, device bfloat*, constant uint*, uint, uint2);

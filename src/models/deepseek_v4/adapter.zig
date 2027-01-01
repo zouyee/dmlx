@@ -37,7 +37,17 @@ fn configureSpeculativeHook(
     return runner.configureSpeculative(model_path, speculative_mtp);
 }
 
-const Adapter = native_adapter.NativeModelAdapter(Dsv4NativeRunner, void, .{
+const AdapterMulti = native_adapter.NativeModelAdapter(Dsv4NativeRunner, void, .{
+    .max_batch_slots = Dsv4NativeRunner.MAX_BATCH_SLOTS,
+    .paged_kv_offload = true,
+    .stop_tokens = &dsv4_stop_tokens,
+    .stop_protocol = dsv4_stop_protocol,
+    .configure_speculative_with_path = &configureSpeculativeHook,
+});
+
+const AdapterSingle = native_adapter.NativeModelAdapter(Dsv4NativeRunner, void, .{
+    .max_batch_slots = 1,
+    .paged_kv_offload = true,
     .stop_tokens = &dsv4_stop_tokens,
     .stop_protocol = dsv4_stop_protocol,
     .configure_speculative_with_path = &configureSpeculativeHook,
@@ -61,7 +71,10 @@ pub fn load(
         .head_dim = cfg.head_dim,
         .vocab_size = cfg.vocab_size,
         .hidden_size = cfg.hidden_size,
-        .max_position_embeddings = runner.kv_cache.max_seq,
+        .max_position_embeddings = runner.max_kv,
     };
-    return Adapter.createVTable(allocator, runner, model_path, {}, null, mc);
+    if (runner.useMultiSlotPaged()) {
+        return AdapterMulti.createVTable(allocator, runner, model_path, {}, null, mc);
+    }
+    return AdapterSingle.createVTable(allocator, runner, model_path, {}, null, mc);
 }

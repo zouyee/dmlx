@@ -207,6 +207,7 @@ pub const PagedKvPipelines = struct {
     p_dcbox_score: ?*anyopaque = null,
     p_sdpa_split: ?*anyopaque = null,
     p_sdpa_merge: ?*anyopaque = null,
+    p_sdpa_merge_sink: ?*anyopaque = null,
     p_sdpa_merge_gated_f16: ?*anyopaque = null,
     p_sdpa_merge_gated_bf16: ?*anyopaque = null,
     p_prefill_mma_bf16: ?*anyopaque = null,
@@ -233,7 +234,7 @@ pub const PagedKvPipelines = struct {
     }
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, head_dim: u16, tag: [*:0]const u8) !PagedKvPipelines {
-        const names: [17][*:0]const u8 = switch (head_dim) {
+        const names: [18][*:0]const u8 = switch (head_dim) {
             128 => .{
                 "dmlx_kv_wht_rows_128",
                 "dmlx_kv_seal_block_hq8_128",
@@ -252,6 +253,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_prefill_mma_bf16_128",
                 "dmlx_kv_paged_prefill_mma_bf16_gate_128",
                 "dmlx_kv_paged_prefill_mma_f16_gate_128",
+                "dmlx_kv_paged_sdpa_merge_sink_hq8_128",
             },
             256 => .{
                 "dmlx_kv_wht_rows_256",
@@ -271,6 +273,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_prefill_mma_bf16_256",
                 "dmlx_kv_paged_prefill_mma_bf16_gate_256",
                 "dmlx_kv_paged_prefill_mma_f16_gate_256",
+                "dmlx_kv_paged_sdpa_merge_sink_hq8_256",
             },
             512 => .{
                 "dmlx_kv_wht_rows_512",
@@ -290,11 +293,12 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_prefill_mma_bf16_512",
                 "dmlx_kv_paged_prefill_mma_bf16_gate_512",
                 "dmlx_kv_paged_prefill_mma_f16_gate_512",
+                "dmlx_kv_paged_sdpa_merge_sink_hq8_512",
             },
             else => return error.UnsupportedHeadDim,
         };
-        var psos: [17]?*anyopaque = .{null} ** 17;
-        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 17, tag);
+        var psos: [18]?*anyopaque = .{null} ** 18;
+        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 18, tag);
         var out = PagedKvPipelines{
             .head_dim = head_dim,
             .p_wht_rows = psos[0],
@@ -314,6 +318,7 @@ pub const PagedKvPipelines = struct {
             .p_prefill_mma_bf16 = psos[14],
             .p_prefill_mma_bf16_gate = psos[15],
             .p_prefill_mma_f16_gate = psos[16],
+            .p_sdpa_merge_sink = psos[17],
         };
         for (psos) |p| {
             if (p == null) {
@@ -3258,6 +3263,85 @@ pub const PagedKvStore = struct {
                 psos.p_sdpa_merge,
                 .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, sub_s, n_splits },
                 .{ n_heads, sub_s, 1 },
+                .{ psos.tgWidth(), 1, 1 },
+            );
+        }
+    }
+
+    /// Split-K Hadamard-Q8 paged SDPA with per-head softmax sink logits (DeepSeek-V4 MLA).
+    pub fn encodeSessionSdpaSink(
+        self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        scratch: *const PagedKvScratch,
+        layer_idx: usize,
+        q_rot: ?*anyopaque,
+        q_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        out_buf: ?*anyopaque,
+        o_off: usize,
+        sinks_buf: ?*anyopaque,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        tail_len: u32,
+        tail_cap: u32,
+        attn_scale: f32,
+    ) void {
+        const ly = &self.layers[layer_idx];
+        const sly = &self.sessions[slot].layers[layer_idx];
+        const dummy = sly.b_slot_table;
+        ly.bindChunkResources(enc, false);
+        const ce = vc.CmdEncoder.init(enc, ec);
+        const max_splits_cap: u32 = @min(@as(u32, 32), (PagedKvScratch.SDPA_TILE_S * 8) / @max(S, 1));
+        const n_splits: u32 = if (n_blocks >= 32)
+            @max(@as(u32, 8), @min(max_splits_cap, (n_blocks + 7) / 8))
+        else
+            @min(@as(u32, 8), max_splits_cap);
+        const sdp = DmlxKvPagedSdpaParams{
+            .S = S,
+            .n_heads = n_heads,
+            .n_kv_heads = self.geom.n_kv_heads,
+            .n_blocks = n_blocks,
+            .block_topk = 0,
+            .slot_bytes = @intCast(self.geom.blockDataBytes()),
+            .v_byte_off = @intCast(self.geom.vByteOffset()),
+            .has_v = if (self.geom.hasV()) 1 else 0,
+            .tail_len = tail_len,
+            .tail_cap = if (tail_k_rot != null) tail_cap else 0,
+            .is_sparse = 0,
+            .is_tree = 0,
+            .attn_scale = attn_scale,
+            .n_splits = n_splits,
+        };
+        const gqa = n_heads / self.geom.n_kv_heads;
+        const grp_y: u32 = if (gqa >= 1 and gqa <= 8 and (n_heads % gqa) == 0)
+            gqa
+        else if (gqa == 16 and (n_heads % 8) == 0)
+            8
+        else
+            1;
+        ce.runTgB(
+            psos.p_sdpa_split,
+            .{ vc.bo(q_rot, q_off), ly.b_chunk_addrs, sly.b_slot_table, ly.b_block_scales, vc.bo(dummy, 0), vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0), vc.bo(dummy, 0), vc.bo(dummy, 0), scratch.b_part_o, scratch.b_part_ml, sdp },
+            .{ n_heads / grp_y, S, n_splits },
+            .{ 32, grp_y, 1 },
+        );
+        if (sinks_buf) |sb| {
+            ce.runTgB(
+                psos.p_sdpa_merge_sink,
+                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), sb, n_heads, S, n_splits },
+                .{ n_heads, S, 1 },
+                .{ psos.tgWidth(), 1, 1 },
+            );
+        } else {
+            ce.runTgB(
+                psos.p_sdpa_merge,
+                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, S, n_splits },
+                .{ n_heads, S, 1 },
                 .{ psos.tgWidth(), 1, 1 },
             );
         }

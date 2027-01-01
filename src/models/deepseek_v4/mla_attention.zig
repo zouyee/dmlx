@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const metal_shim = @import("../../metal_infer/metal_shim.zig");
+const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const vc = @import("../../metal_infer/verify_common.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const weights_mod = @import("../../native_loader/weights.zig");
@@ -217,6 +218,7 @@ pub const Dsv4Mla = struct {
     buf_q_normed: ?*anyopaque = null,
     buf_q_full: ?*anyopaque = null,
     buf_q_headed: ?*anyopaque = null,
+    buf_q_rot: ?*anyopaque = null,
     buf_kv_raw: ?*anyopaque = null,
     buf_kv_normed: ?*anyopaque = null,
     buf_sdpa_out: ?*anyopaque = null,
@@ -266,6 +268,7 @@ pub const Dsv4Mla = struct {
         self.buf_q_normed = metal_shim.allocBuf(dev, max_b * cfg.q_lora_rank * @sizeOf(u16), false) orelse return error.OutOfMemory;
         self.buf_q_full = metal_shim.allocBuf(dev, max_b * cfg.n_heads * cfg.head_dim * @sizeOf(u16), false) orelse return error.OutOfMemory;
         self.buf_q_headed = metal_shim.allocBuf(dev, max_b * cfg.n_heads * cfg.head_dim * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        self.buf_q_rot = metal_shim.allocBuf(dev, max_b * cfg.n_heads * cfg.head_dim * @sizeOf(u16), true) orelse return error.OutOfMemory;
         self.buf_kv_raw = metal_shim.allocBuf(dev, max_b * cfg.kv_lora_rank * @sizeOf(u16), false) orelse return error.OutOfMemory;
         self.buf_kv_normed = metal_shim.allocBuf(dev, max_b * cfg.kv_lora_rank * @sizeOf(u16), false) orelse return error.OutOfMemory;
         self.buf_sdpa_out = metal_shim.allocBuf(dev, max_b * cfg.n_heads * cfg.head_dim * @sizeOf(u16), false) orelse return error.OutOfMemory;
@@ -307,6 +310,91 @@ pub const Dsv4Mla = struct {
         metal_shim.release(&self.lib);
     }
 
+    fn prepareHostInputs(
+        self: *const Dsv4Mla,
+        x_f32: []const f32,
+        batch_tokens: usize,
+        start_pos: usize,
+    ) void {
+        const x_bf16_ptr: [*]u16 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_x_bf16).?));
+        const n_x = batch_tokens * self.cfg.dim;
+        st_mod.f32SliceToBf16(x_f32[0..n_x], x_bf16_ptr[0..n_x]);
+        const half_rope = self.cfg.qk_rope_dim / 2;
+        const cos_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_cos).?));
+        const sin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_sin).?));
+        for (0..batch_tokens) |row| {
+            yarnCosSin(
+                start_pos + row,
+                self.cfg.qk_rope_dim,
+                cos_ptr[row * half_rope ..][0..half_rope],
+                sin_ptr[row * half_rope ..][0..half_rope],
+            );
+        }
+    }
+
+    fn encodeQkvPrep(self: *const Dsv4Mla, ce: vc.CmdEncoder, lw: *const LayerMlaWeights, b_u32: u32) void {
+        const nh_u32: u32 = @intCast(self.cfg.n_heads);
+        const hd_u32: u32 = @intCast(self.cfg.head_dim);
+        const nd_u32: u32 = @intCast(self.cfg.nopeDim());
+        const rd_u32: u32 = @intCast(self.cfg.qk_rope_dim);
+        const kv_rank_u32: u32 = @intCast(self.cfg.kv_lora_rank);
+        const q_rank_u32: u32 = @intCast(self.cfg.q_lora_rank);
+        const eps = self.cfg.rms_norm_eps;
+
+        self.encDqBf16(ce, &lw.wq_a, self.buf_x_bf16, self.buf_q_lora, b_u32);
+        ce.runTg(self.pso_rms_bf16, .{ self.buf_q_lora, lw.q_norm, self.buf_q_normed, q_rank_u32, eps, @as(u32, 1) }, .{ b_u32, 1, 1 }, .{ 256, 1, 1 });
+        self.encDqBf16(ce, &lw.wq_b, self.buf_q_normed, self.buf_q_full, b_u32);
+        ce.runTg(self.pso_rms_bf16, .{ self.buf_q_full, self.buf_q_full, self.buf_q_headed, hd_u32, eps, @as(u32, 0) }, .{ b_u32 * nh_u32, 1, 1 }, .{ 256, 1, 1 });
+        self.encRopeBf16(ce, self.buf_q_headed, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, 0);
+
+        self.encDqBf16(ce, &lw.wkv, self.buf_x_bf16, self.buf_kv_raw, b_u32);
+        ce.runTg(self.pso_rms_bf16, .{ self.buf_kv_raw, lw.kv_norm, self.buf_kv_normed, kv_rank_u32, eps, @as(u32, 1) }, .{ b_u32, 1, 1 }, .{ 256, 1, 1 });
+        self.encRopeBf16(ce, self.buf_kv_normed, b_u32, 1, kv_rank_u32, nd_u32, rd_u32, 0);
+    }
+
+    fn encodeOutputTail(self: *const Dsv4Mla, enc: *anyopaque, ce: vc.CmdEncoder, lw: *const LayerMlaWeights, b_u32: u32) void {
+        const nh_u32: u32 = @intCast(self.cfg.n_heads);
+        const hd_u32: u32 = @intCast(self.cfg.head_dim);
+        const nd_u32: u32 = @intCast(self.cfg.nopeDim());
+        const rd_u32: u32 = @intCast(self.cfg.qk_rope_dim);
+
+        self.encRopeBf16(ce, self.buf_sdpa_out, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, 1);
+
+        const total_out_g: u32 = @intCast(self.cfg.o_groups * self.cfg.o_lora_rank);
+        ce.runThreads(
+            self.pso_dq_bf16_grp8,
+            .{
+                vc.BufSlice{ .buf = lw.wo_a.packed_buf, .offset = lw.wo_a.packed_off },
+                vc.BufSlice{ .buf = lw.wo_a.scales_buf, .offset = lw.wo_a.scales_off },
+                vc.BufSlice{ .buf = lw.wo_a.biases_buf, .offset = lw.wo_a.biases_off },
+                self.buf_sdpa_out,
+                self.buf_o_concat,
+                @as(u32, @intCast(self.cfg.o_lora_rank)),
+                @as(u32, @intCast(self.cfg.groupInDim())),
+                lw.wo_a.group_size,
+            },
+            .{ total_out_g, b_u32, 1 },
+            .{ @min(total_out_g, 256), 1, 1 },
+        );
+
+        c_mtl.dmlx_mtl_enc_set_tg_mem(enc, 256, 0);
+        ce.runTg(
+            self.pso_dq_v2,
+            .{
+                vc.BufSlice{ .buf = lw.wo_b.packed_buf, .offset = lw.wo_b.packed_off },
+                vc.BufSlice{ .buf = lw.wo_b.scales_buf, .offset = lw.wo_b.scales_off },
+                vc.BufSlice{ .buf = lw.wo_b.biases_buf, .offset = lw.wo_b.biases_off },
+                self.buf_o_concat,
+                self.buf_out_f32,
+                lw.wo_b.out_dim,
+                lw.wo_b.in_dim,
+                lw.wo_b.group_size,
+            },
+            .{ (lw.wo_b.out_dim + 1) / 2, b_u32, 1 },
+            .{ 32, 4, 1 },
+        );
+    }
+
     /// Execute MLA attention for `batch_tokens` (`1..cfg.max_batch_tokens`) at
     /// positions `[start_pos .. start_pos + batch_tokens)` in a single Metal CB.
     /// Writes new KV rows into `kv_cache[layer]` at `[start_pos .. start_pos + batch_tokens)`.
@@ -328,24 +416,8 @@ pub const Dsv4Mla = struct {
 
         const lw = &self.layers[layer_idx];
         const kv_buf = kv_cache.layerMetalBuf(layer_idx) orelse return error.MissingKvBuffer;
+        self.prepareHostInputs(x_f32, batch_tokens, start_pos);
 
-        // 1. Convert input [B, dim] f32 -> bf16 and populate YaRN cos/sin tables.
-        const x_bf16_ptr: [*]u16 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_x_bf16).?));
-        const n_x = batch_tokens * self.cfg.dim;
-        st_mod.f32SliceToBf16(x_f32[0..n_x], x_bf16_ptr[0..n_x]);
-        const half_rope = self.cfg.qk_rope_dim / 2;
-        const cos_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_cos).?));
-        const sin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_sin).?));
-        for (0..batch_tokens) |row| {
-            yarnCosSin(
-                start_pos + row,
-                self.cfg.qk_rope_dim,
-                cos_ptr[row * half_rope ..][0..half_rope],
-                sin_ptr[row * half_rope ..][0..half_rope],
-            );
-        }
-
-        // 2. Encode entire MLA attention chain into ONE Metal command buffer.
         const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
         defer c_mtl.dmlx_mtl_release(cb);
 
@@ -357,21 +429,9 @@ pub const Dsv4Mla = struct {
         const b_u32: u32 = @intCast(batch_tokens);
         const nh_u32: u32 = @intCast(self.cfg.n_heads);
         const hd_u32: u32 = @intCast(self.cfg.head_dim);
-        const nd_u32: u32 = @intCast(self.cfg.nopeDim());
-        const rd_u32: u32 = @intCast(self.cfg.qk_rope_dim);
         const kv_rank_u32: u32 = @intCast(self.cfg.kv_lora_rank);
-        const q_rank_u32: u32 = @intCast(self.cfg.q_lora_rank);
-        const eps = self.cfg.rms_norm_eps;
 
-        self.encDqBf16(ce, &lw.wq_a, self.buf_x_bf16, self.buf_q_lora, b_u32);
-        ce.runTg(self.pso_rms_bf16, .{ self.buf_q_lora, lw.q_norm, self.buf_q_normed, q_rank_u32, eps, @as(u32, 1) }, .{ b_u32, 1, 1 }, .{ 256, 1, 1 });
-        self.encDqBf16(ce, &lw.wq_b, self.buf_q_normed, self.buf_q_full, b_u32);
-        ce.runTg(self.pso_rms_bf16, .{ self.buf_q_full, self.buf_q_full, self.buf_q_headed, hd_u32, eps, @as(u32, 0) }, .{ b_u32 * nh_u32, 1, 1 }, .{ 256, 1, 1 });
-        self.encRopeBf16(ce, self.buf_q_headed, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, 0);
-
-        self.encDqBf16(ce, &lw.wkv, self.buf_x_bf16, self.buf_kv_raw, b_u32);
-        ce.runTg(self.pso_rms_bf16, .{ self.buf_kv_raw, lw.kv_norm, self.buf_kv_normed, kv_rank_u32, eps, @as(u32, 1) }, .{ b_u32, 1, 1 }, .{ 256, 1, 1 });
-        self.encRopeBf16(ce, self.buf_kv_normed, b_u32, 1, kv_rank_u32, nd_u32, rd_u32, 0);
+        self.encodeQkvPrep(ce, lw, b_u32);
 
         for (0..batch_tokens) |row| {
             const src_off = row * self.cfg.kv_lora_rank * @sizeOf(u16);
@@ -400,45 +460,7 @@ pub const Dsv4Mla = struct {
             );
         }
 
-        self.encRopeBf16(ce, self.buf_sdpa_out, b_u32, nh_u32, hd_u32, nd_u32, rd_u32, 1);
-
-        {
-            const total_out_g: u32 = @intCast(self.cfg.o_groups * self.cfg.o_lora_rank);
-            ce.runThreads(
-                self.pso_dq_bf16_grp8,
-                .{
-                    vc.BufSlice{ .buf = lw.wo_a.packed_buf, .offset = lw.wo_a.packed_off },
-                    vc.BufSlice{ .buf = lw.wo_a.scales_buf, .offset = lw.wo_a.scales_off },
-                    vc.BufSlice{ .buf = lw.wo_a.biases_buf, .offset = lw.wo_a.biases_off },
-                    self.buf_sdpa_out,
-                    self.buf_o_concat,
-                    @as(u32, @intCast(self.cfg.o_lora_rank)),
-                    @as(u32, @intCast(self.cfg.groupInDim())),
-                    lw.wo_a.group_size,
-                },
-                .{ total_out_g, b_u32, 1 },
-                .{ @min(total_out_g, 256), 1, 1 },
-            );
-        }
-
-        {
-            c_mtl.dmlx_mtl_enc_set_tg_mem(enc, 256, 0);
-            ce.runTg(
-                self.pso_dq_v2,
-                .{
-                    vc.BufSlice{ .buf = lw.wo_b.packed_buf, .offset = lw.wo_b.packed_off },
-                    vc.BufSlice{ .buf = lw.wo_b.scales_buf, .offset = lw.wo_b.scales_off },
-                    vc.BufSlice{ .buf = lw.wo_b.biases_buf, .offset = lw.wo_b.biases_off },
-                    self.buf_o_concat,
-                    self.buf_out_f32,
-                    lw.wo_b.out_dim,
-                    lw.wo_b.in_dim,
-                    lw.wo_b.group_size,
-                },
-                .{ (lw.wo_b.out_dim + 1) / 2, b_u32, 1 },
-                .{ 32, 4, 1 },
-            );
-        }
+        self.encodeOutputTail(enc, ce, lw, b_u32);
 
         c_mtl.dmlx_mtl_enc_end(enc);
         if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_mla") != 0) {
@@ -447,6 +469,130 @@ pub const Dsv4Mla = struct {
 
         const out_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_out_f32).?));
         @memcpy(out_f32[0 .. batch_tokens * self.cfg.dim], out_ptr[0 .. batch_tokens * self.cfg.dim]);
+    }
+
+    /// Execute MLA attention against a shared `PagedKvStore` session (`layout = .gqa_k_eq_v`,
+    /// `head_dim = 512`, Hadamard-Q8). Stages `[0..batch_tokens)` into the session tail without
+    /// advancing `committed_tokens` so speculative verification can commit any prefix `[0..acc)`
+    /// via `commitPagedTokens` or discard rejected tail rows in O(1).
+    pub fn forwardLayerPaged(
+        self: *Dsv4Mla,
+        slot: usize,
+        layer_idx: usize,
+        x_f32: []const f32,
+        batch_tokens: usize,
+        start_pos: usize,
+        pkv: *paged_kv_mod.PagedKvStore,
+        psos: *const paged_kv_mod.PagedKvPipelines,
+        scratch: *paged_kv_mod.PagedKvStore.PagedKvScratch,
+        out_f32: []f32,
+    ) !void {
+        if (layer_idx >= self.layers.len) return error.InvalidLayerIndex;
+        if (batch_tokens == 0 or batch_tokens > self.cfg.max_batch_tokens) return error.InvalidBatchSize;
+        if (x_f32.len < batch_tokens * self.cfg.dim or out_f32.len < batch_tokens * self.cfg.dim) {
+            return error.InvalidBufferLength;
+        }
+        if (start_pos + batch_tokens > pkv.geom.max_seq) return error.KvCapacityExceeded;
+
+        const nh_u32: u32 = @intCast(self.cfg.n_heads);
+        const b_u32: u32 = @intCast(batch_tokens);
+        if (!scratch.ensureReady(self.dev, nh_u32, 1, @intCast(self.cfg.head_dim), @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0))) {
+            return error.OutOfMemory;
+        }
+
+        const lw = &self.layers[layer_idx];
+        const sly = pkv.sessionLayer(slot, layer_idx);
+        const n_sealed: u32 = @intCast(start_pos >> 4);
+        const tail_len: u32 = @intCast(start_pos & 15);
+        const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+        const row_bytes: usize = self.cfg.kv_lora_rank * @sizeOf(u16);
+        const rot_base_off: usize = @as(usize, rot_row0) * row_bytes;
+        const rot_dst_off: usize = @as(usize, rot_row0 + tail_len) * row_bytes;
+
+        self.prepareHostInputs(x_f32, batch_tokens, start_pos);
+
+        const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
+        defer c_mtl.dmlx_mtl_release(cb);
+
+        const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
+        defer c_mtl.dmlx_mtl_release(enc);
+        var ec = metal_shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+
+        self.encodeQkvPrep(ce, lw, b_u32);
+
+        ce.runTg(psos.p_wht_rows, .{ self.buf_q_headed, self.buf_q_rot, nh_u32, b_u32, @as(u32, 1) }, .{ nh_u32, b_u32, 1 }, .{ psos.tgWidth(), 1, 1 });
+        pkv.encodeTailCopy(enc, &ec, psos, self.buf_kv_normed, null, sly.b_tail_k, null, b_u32, 0, tail_len);
+        ce.runTg(psos.p_wht_rows, .{ self.buf_kv_normed, vc.bo(sly.b_tail_k, rot_dst_off), @as(u32, 1), b_u32, @as(u32, 1) }, .{ @as(u32, 1), b_u32, 1 }, .{ psos.tgWidth(), 1, 1 });
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+        pkv.encodeSessionSdpaSink(
+            slot,
+            enc,
+            &ec,
+            psos,
+            scratch,
+            layer_idx,
+            self.buf_q_rot,
+            0,
+            sly.b_tail_k,
+            rot_base_off,
+            self.buf_sdpa_out,
+            0,
+            lw.attn_sink,
+            b_u32,
+            nh_u32,
+            n_sealed,
+            tail_len,
+            rot_row0,
+            scale,
+        );
+
+        self.encodeOutputTail(enc, ce, lw, b_u32);
+
+        c_mtl.dmlx_mtl_enc_end(enc);
+        if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_mla_paged") != 0) {
+            return error.MetalCommandFailed;
+        }
+
+        const out_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_out_f32).?));
+        @memcpy(out_f32[0 .. batch_tokens * self.cfg.dim], out_ptr[0 .. batch_tokens * self.cfg.dim]);
+    }
+
+    /// Commits `accepted_count` contiguous staged rows at `start_pos` for `slot`, sealing any
+    /// newly completed 16-token blocks across all layers in a single Metal CB.
+    pub fn commitPagedTokens(
+        self: *const Dsv4Mla,
+        slot: usize,
+        pkv: *paged_kv_mod.PagedKvStore,
+        psos: *const paged_kv_mod.PagedKvPipelines,
+        start_pos: usize,
+        accepted_count: usize,
+    ) !void {
+        if (accepted_count == 0) return;
+        const old_sealed: u32 = @intCast(start_pos >> 4);
+        const tail_len: u32 = @intCast(start_pos & 15);
+        const total_tail: u32 = tail_len + @as(u32, @intCast(accepted_count));
+        const n_new_blks: u32 = total_tail >> 4;
+        const new_tail: u32 = total_tail & 15;
+
+        if (n_new_blks > 0) {
+            try pkv.prepareSessionBlocksForSeal(slot, old_sealed, n_new_blks);
+            const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 0) orelse return error.MetalCmdBufFailed;
+            defer c_mtl.dmlx_mtl_release(cb);
+            const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
+            defer c_mtl.dmlx_mtl_release(enc);
+            var ec = metal_shim.EncoderCache{};
+            for (0..self.layers.len) |li| {
+                pkv.encodeSessionSealAndShiftTailInPlace(slot, enc, &ec, psos, li, old_sealed, n_new_blks, new_tail, 0, false);
+            }
+            c_mtl.dmlx_mtl_enc_end(enc);
+            if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_mla_paged_commit") != 0) {
+                return error.MetalCommandFailed;
+            }
+            try pkv.notifySessionBlocksSealed(slot, old_sealed, n_new_blks);
+        }
+        pkv.setSessionCommittedTokens(slot, @intCast(start_pos + accepted_count));
     }
 
     fn encDqBf16(
@@ -759,4 +905,58 @@ test "Dsv4Mla: single-CB Metal decode and batch prefill match CPU reference bit-
     }
     // BF16 intermediate quantization tolerance vs FP32 reference.
     try std.testing.expect(max_diff_cpu < 0.05);
+
+    // 4. Shared PagedKvStore (Hadamard-Q8, gqa_k_eq_v, head_dim=512, per-head sink)
+    // parity vs FP16 Dsv4KvCache across sealed 16-token blocks + uncommitted tail on session 1.
+    var psos = try paged_kv_mod.PagedKvPipelines.initFromDevice(dev, 512, "dsv4_mla_paged_test");
+    defer psos.deinit();
+    const geom = paged_kv_mod.KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = 1,
+        .head_dim = 512,
+        .layout = .gqa_k_eq_v,
+        .format = .hadamard_q8,
+        .index_kind = .none,
+        .max_seq = 128,
+    };
+    const pkv = try paged_kv_mod.PagedKvStore.init(alloc, dev, geom, 32 * 1024 * 1024, null);
+    defer pkv.deinit();
+    var pscratch = paged_kv_mod.PagedKvStore.PagedKvScratch{};
+    defer pscratch.deinit();
+    _ = try pkv.acquireSession(1);
+
+    var kv_ref = try kv_mod.Dsv4KvCache.init(alloc, dev, 1, 64, cfg.kv_lora_rank);
+    defer kv_ref.deinit();
+
+    var paged_prng = std.Random.DefaultPrng.init(0xD504_5120);
+    const paged_rand = paged_prng.random();
+    const seq_len: usize = 37; // 2 sealed blocks (32) + 5 tail rows
+    const x_seq = try alloc.alloc(f32, seq_len * cfg.dim);
+    defer alloc.free(x_seq);
+    for (x_seq) |*v| v.* = (paged_rand.float(f32) - 0.5) * 0.5;
+    const out_fp16 = try alloc.alloc(f32, seq_len * cfg.dim);
+    defer alloc.free(out_fp16);
+    const out_paged = try alloc.alloc(f32, seq_len * cfg.dim);
+    defer alloc.free(out_paged);
+
+    var pos: usize = 0;
+    while (pos < seq_len) {
+        const chunk = @min(cfg.max_batch_tokens, seq_len - pos);
+        try mla.forwardLayer(0, x_seq[pos * cfg.dim ..][0 .. chunk * cfg.dim], chunk, pos, &kv_ref, out_fp16[pos * cfg.dim ..][0 .. chunk * cfg.dim]);
+        try mla.forwardLayerPaged(1, 0, x_seq[pos * cfg.dim ..][0 .. chunk * cfg.dim], chunk, pos, pkv, &psos, &pscratch, out_paged[pos * cfg.dim ..][0 .. chunk * cfg.dim]);
+        try mla.commitPagedTokens(1, pkv, &psos, pos, chunk);
+        pos += chunk;
+    }
+    try std.testing.expectEqual(@as(u32, seq_len), pkv.sessionCommittedTokens(1));
+
+    var dot_p: f64 = 0.0;
+    var n_a: f64 = 0.0;
+    var n_b: f64 = 0.0;
+    for (out_fp16, out_paged) |a, b| {
+        dot_p += @as(f64, a) * @as(f64, b);
+        n_a += @as(f64, a) * @as(f64, a);
+        n_b += @as(f64, b) * @as(f64, b);
+    }
+    const cos_sim = dot_p / (@sqrt(n_a) * @sqrt(n_b));
+    try std.testing.expect(cos_sim > 0.999);
 }
