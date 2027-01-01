@@ -231,7 +231,7 @@ pub const Dsv4NativeRunner = struct {
             dspark_draft_logits,
             dspark_hidden3_batch,
             nvme_mod.hashTokensAndModel(model_path, if (use_paged) 8 else 16, &.{}),
-            nvme_mod.L2PrefixStore.enabledByEnv(),
+            runtime_config.prefixL2Enabled(),
             use_paged,
         );
         std.log.info(
@@ -451,7 +451,12 @@ pub const Dsv4NativeRunner = struct {
         return &ref.*.?;
     }
 
+    pub fn activeMaxSlots(self: *const Dsv4NativeRunner) usize {
+        return if (self.useMultiSlotPaged()) MAX_BATCH_SLOTS else 1;
+    }
+
     pub fn deinit(self: *Dsv4NativeRunner) void {
+        self.rt.syncQueue();
         self.ms_prefix.deinit(self.paged_kv);
         if (self.dense_state_cache) |*sc| sc.deinit();
         for (&self.slot_tokens) |*st| st.deinit(self.allocator);
@@ -489,7 +494,7 @@ pub const Dsv4NativeRunner = struct {
                 sc.deinit();
                 self.dense_state_cache = null;
             } else {
-                sc.setRamBudget(self.ms_prefix.state_ram_budget_bytes);
+                sc.setRamBudget(self.ms_prefix.state_ram_budget_bytes +| self.ms_prefix.prefix_kv_max_bytes);
                 sc.setMaxRamEntries(self.ms_prefix.state_max_entries);
             }
         }
@@ -509,21 +514,26 @@ pub const Dsv4NativeRunner = struct {
     }
 
     pub fn reclaimIdleMemory(self: *Dsv4NativeRunner) usize {
+        self.rt.syncQueue();
+        if (self.paged_kv) |pkv| {
+            if (self.pending_reset) {
+                pkv.resetSession(0);
+                if (self.dspark) |*ds| ds.reset();
+                self.slot_pos[0] = 0;
+                self.pos = 0;
+                self.slot_tokens[0].clearRetainingCapacity();
+                self.slot_last_saved_len[0] = 0;
+                self.last_cached_tokens[0] = 0;
+                self.slot_prefill_done[0] = false;
+                self.pending_reset = false;
+            }
+        }
         var freed = self.ms_prefix.reclaimIdle(self.paged_kv);
         if (self.dense_state_cache) |*sc| {
             freed += sc.ramUsedBytes();
             sc.clearRam();
         }
         if (self.paged_kv) |pkv| {
-            if (self.pending_reset) {
-                pkv.resetSession(0);
-                self.slot_pos[0] = 0;
-                self.pos = 0;
-                self.slot_tokens[0].clearRetainingCapacity();
-                self.slot_last_saved_len[0] = 0;
-                self.last_cached_tokens[0] = 0;
-                self.pending_reset = false;
-            }
             freed += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
         }
         return freed;
@@ -762,6 +772,7 @@ pub const Dsv4NativeRunner = struct {
             tokens,
             .{
                 .allow_exact = true,
+                .required_flags = if (want_dspark) state_cache_mod.FLAG_HAS_DRAFTER else 0,
                 .exact_required_flag = exact_flags,
                 .min_tokens = DSV4_PREFIX_MIN_TOKENS,
                 .allow_block_only_fallback = !want_dspark,
@@ -1251,6 +1262,17 @@ pub const Dsv4NativeRunner = struct {
         if (out_tokens.len == 0) return 0;
         if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
         if (slot > 0 and !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
+        if (slot == 0 and self.pending_reset) {
+            self.pending_reset = false;
+            if (self.paged_kv) |pkv| pkv.resetSession(0);
+            if (self.dspark) |*ds| ds.reset();
+            self.slot_pos[0] = 0;
+            self.pos = 0;
+            self.slot_tokens[0].clearRetainingCapacity();
+            self.slot_last_saved_len[0] = 0;
+            self.last_cached_tokens[0] = 0;
+            self.slot_prefill_done[0] = false;
+        }
 
         const sp = self.ensureSlotSpec(slot);
         if (sample_params) |p| {
@@ -1922,8 +1944,20 @@ test "Dsv4NativeRunner: 2-layer synthetic Metal+SSD prefill matches scalar decod
         try std.testing.expectEqual(ref_ext_tok, exact_tok);
         for (0..vocab) |v| try std.testing.expectApproxEqAbs(ref_ext_logits[v], exact_logits[v], 1e-6);
 
-        // Reclaim idle RAM must free resident StateCache + PrefixBlockTree blocks.
+        // Reclaim idle RAM after reset must reset slot 0 before evicting PrefixBlockTree (P1-1),
+        // dropping live_global_blocks to 0, and stepSpeculative after reset must consume pending_reset (P1-11).
+        try r_cache.reset();
         try std.testing.expect(r_cache.reclaimIdleMemory() > 0);
+        try std.testing.expectEqual(@as(u32, 0), r_cache.paged_kv.?.live_global_blocks);
+        try std.testing.expectEqual(@as(usize, Dsv4NativeRunner.MAX_BATCH_SLOTS), r_cache.activeMaxSlots());
+
+        try r_cache.reset();
+        var spec_after_reset: [generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        const n_spec_reset = try r_cache.stepSpeculative(1, &spec_after_reset);
+        try std.testing.expectEqual(@as(usize, 1), n_spec_reset);
+        try std.testing.expectEqual(@as(usize, 1), r_cache.slot_pos[0]);
+        try r_cache.reset();
+        _ = r_cache.reclaimIdleMemory();
 
         // Cold restart on a brand-new runner restores p_ext directly from BlockL2Store + StateCache.
         const r_cold = try Dsv4NativeRunner.initSyntheticForTestMode(alloc, cfg, ew, mla_cfg_test, moe_cfg_test, &specs, 320, true);

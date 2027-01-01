@@ -47,7 +47,7 @@ const AdapterMulti = native_adapter.NativeModelAdapter(Dsv4NativeRunner, void, .
 
 const AdapterSingle = native_adapter.NativeModelAdapter(Dsv4NativeRunner, void, .{
     .max_batch_slots = 1,
-    .paged_kv_offload = true,
+    .paged_kv_offload = false,
     .stop_tokens = &dsv4_stop_tokens,
     .stop_protocol = dsv4_stop_protocol,
     .configure_speculative_with_path = &configureSpeculativeHook,

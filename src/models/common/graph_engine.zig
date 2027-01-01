@@ -1297,7 +1297,7 @@ pub const DmlxGraphEngine = struct {
         const paged_cap = paged_kv_mod.storeSafePrefillCap(self.paged_kv, self.isSlotPaged(slot));
         const max_chunk = @min(@min(self.plan.max_sliding_chunk, cancel_chunk), paged_cap);
         if (tokens.len <= max_chunk) {
-            return self.forwardStepSingleChunkSlot(slot, tokens, out_argmax_all, out_last_logits_f32);
+            return self.forwardStepSingleChunkSlot(slot, tokens, out_argmax_all, out_last_logits_f32, false);
         }
         var off: usize = 0;
         var last_tok: u32 = 0;
@@ -1311,10 +1311,70 @@ pub const DmlxGraphEngine = struct {
                 tokens[off .. off + len],
                 arg_slice,
                 if (is_last) out_last_logits_f32 else null,
+                false,
             );
             off += len;
         }
         return last_tok;
+    }
+
+    /// Two-phase speculative verification: stages `tokens[0..S]` (`S <= 16`) into
+    /// the session tail without sealing or shifting existing tail rows so a
+    /// partial rejection across a 16-token boundary cannot clobber committed tail KV.
+    /// Call `commitVerifySlot(slot, acc_len)` immediately after resolving acceptance.
+    pub fn forwardStepVerifySlot(
+        self: *DmlxGraphEngine,
+        slot: usize,
+        tokens: []const u32,
+        out_argmax_all: []i32,
+    ) !u32 {
+        if (slot >= GRAPH_MAX_SLOTS) return error.InvalidBatchSlot;
+        if (tokens.len == 0 or tokens.len > 16 or out_argmax_all.len < tokens.len) return error.InvalidBatchSize;
+        try self.prefill_cancel.check();
+        return self.forwardStepSingleChunkSlot(slot, tokens, out_argmax_all[0..tokens.len], null, true);
+    }
+
+    /// Commits `accepted_count` contiguous staged rows produced by `forwardStepVerifySlot`,
+    /// sealing only newly completed 16-token blocks and shifting the remaining accepted tail.
+    pub fn commitVerifySlot(
+        self: *DmlxGraphEngine,
+        slot: usize,
+        accepted_count: usize,
+    ) !void {
+        if (slot >= GRAPH_MAX_SLOTS) return error.InvalidBatchSlot;
+        if (accepted_count == 0) return;
+        const cur_kv_len = self.slot_kv_lens[slot];
+        if (self.isSlotPaged(slot)) {
+            const pkv = self.paged_kv orelse return error.PagedKvInitFailed;
+            const old_sealed: u32 = @intCast(cur_kv_len >> 4);
+            const tail_len: u32 = @intCast(cur_kv_len & 15);
+            const total_tail: u32 = tail_len + @as(u32, @intCast(accepted_count));
+            const n_new_blks: u32 = total_tail >> 4;
+            const new_tail: u32 = total_tail & 15;
+            if (n_new_blks > 0) {
+                try pkv.prepareSessionBlocksForSeal(slot, old_sealed, n_new_blks);
+                var blocks_prepared = true;
+                defer if (blocks_prepared) pkv.releaseUnsealedSessionBlocks(slot, old_sealed, n_new_blks);
+
+                const cb = shim.c_api.dmlx_mtl_cmdbuf_create(self.rt.queue(), 0) orelse return error.CmdBufCreateFailed;
+                defer shim.c_api.dmlx_mtl_release(cb);
+                const enc = shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncoderCreateFailed;
+                defer shim.c_api.dmlx_mtl_release(enc);
+                var ec: shim.EncoderCache = .{};
+                for (0..self.num_global) |gi| {
+                    pkv.encodeSessionSealAndShiftTailInPlace(slot, enc, &ec, &self.paged_psos, gi, old_sealed, n_new_blks, new_tail, 0, false);
+                }
+                shim.c_api.dmlx_mtl_enc_end(enc);
+                if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "graph_engine_verify_commit") != 0) {
+                    return error.MetalCommandFailed;
+                }
+                try pkv.notifySessionBlocksSealed(slot, old_sealed, n_new_blks);
+                blocks_prepared = false;
+            }
+            pkv.setSessionCommittedTokens(slot, @intCast(cur_kv_len + accepted_count));
+        }
+        self.slot_kv_lens[slot] = cur_kv_len + accepted_count;
+        if (slot == 0) self.kv_len = self.slot_kv_lens[0];
     }
 
     fn forwardStepSingleChunkSlot(
@@ -1323,6 +1383,7 @@ pub const DmlxGraphEngine = struct {
         tokens: []const u32,
         out_argmax_all: ?[]i32,
         out_last_logits_f32: ?[]f32,
+        defer_paged_commit: bool,
     ) !u32 {
         const S = tokens.len;
         if (S == 0) return error.EmptyTokenSlice;
@@ -1331,6 +1392,10 @@ pub const DmlxGraphEngine = struct {
         const use_paged_kv = try self.maybeEngagePagedKvSlot(slot, S);
         var paged_old_sealed: u32 = 0;
         var paged_new_blks: u32 = 0;
+        var paged_blocks_prepared = false;
+        defer if (paged_blocks_prepared) {
+            if (self.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(slot, paged_old_sealed, paged_new_blks);
+        };
         if (use_paged_kv) {
             const pkv = self.paged_kv.?;
             const dev = self.rt.device() orelse return error.MetalDeviceUnavailable;
@@ -1342,10 +1407,15 @@ pub const DmlxGraphEngine = struct {
             if (!self.paged_scratch.ensureReady(dev, max_nh, self.global_nkv, self.global_hd, @as(u32, @intCast(S)) + 16)) {
                 return error.OutOfMemory;
             }
-            const kv_u: u32 = @intCast(cur_kv_len);
-            paged_old_sealed = kv_u >> 4;
-            paged_new_blks = ((kv_u + @as(u32, @intCast(S))) >> 4) - paged_old_sealed;
-            if (paged_new_blks > 0) try pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks);
+            if (!defer_paged_commit) {
+                const kv_u: u32 = @intCast(cur_kv_len);
+                paged_old_sealed = kv_u >> 4;
+                paged_new_blks = ((kv_u + @as(u32, @intCast(S))) >> 4) - paged_old_sealed;
+                if (paged_new_blks > 0) {
+                    try pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks);
+                    paged_blocks_prepared = true;
+                }
+            }
             if (slot > 0 and self.num_sliding > 0) try self.ensureSlidingSlotAllocated(slot);
         } else {
             if (slot != 0) return error.InvalidBatchSlot;
@@ -1435,7 +1505,7 @@ pub const DmlxGraphEngine = struct {
                 const tail_len: u32 = kv_u & 15;
                 const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
                 const row_kv_bytes: usize = @as(usize, nkv_u) * @as(usize, hd_u) * @sizeOf(u16);
-                const is_prefill_stage = (rows > 16);
+                const is_prefill_stage = (!defer_paged_commit and rows > 16);
 
                 if (is_prefill_stage) {
                     const total_stage: u32 = tail_len + rows;
@@ -1520,8 +1590,10 @@ pub const DmlxGraphEngine = struct {
                         return error.MetalAttnFailed;
                     }
                     ce = vc.CmdEncoder.init(enc.?, &ec);
-                    const total_tail: u32 = tail_len + rows;
-                    pkv.encodeSessionSealAndShiftTailInPlace(slot, enc.?, &ec, &self.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+                    if (!defer_paged_commit) {
+                        const total_tail: u32 = tail_len + rows;
+                        pkv.encodeSessionSealAndShiftTailInPlace(slot, enc.?, &ec, &self.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+                    }
                 }
             } else {
                 // Fused Q/K norm + RoPE + KvLayer write (BF16 / Q8_GS32 / Q4_GS32 + sliding ring)
@@ -1669,13 +1741,18 @@ pub const DmlxGraphEngine = struct {
         if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "graph_engine") != 0) {
             return error.MetalCommandFailed;
         }
-        if (use_paged_kv) {
-            const pkv = self.paged_kv.?;
-            if (paged_new_blks > 0) try pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks);
-            pkv.setSessionCommittedTokens(slot, @intCast(cur_kv_len + S));
+        if (!defer_paged_commit) {
+            if (use_paged_kv) {
+                const pkv = self.paged_kv.?;
+                if (paged_new_blks > 0) {
+                    try pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks);
+                    paged_blocks_prepared = false;
+                }
+                pkv.setSessionCommittedTokens(slot, @intCast(cur_kv_len + S));
+            }
+            self.slot_kv_lens[slot] = cur_kv_len + S;
+            if (slot == 0) self.kv_len = self.slot_kv_lens[0];
         }
-        self.slot_kv_lens[slot] = cur_kv_len + S;
-        if (slot == 0) self.kv_len = self.slot_kv_lens[0];
 
         const argmax_src = self.b_argmax.asSlice(i32);
         if (out_argmax_all) |dst| {
@@ -1920,7 +1997,10 @@ fn probeLayerCandidate(
     for (cands) |cand| {
         const name = try std.fmt.bufPrint(nbuf, "{s}.layers.{d}.{s}", .{ pfx, li, cand });
         if (linear_probe) {
-            if (store.describeLinear(name)) |_| return name else |_| {}
+            if (store.describeLinear(name)) |_| return name else |err| switch (err) {
+                error.TensorNotFound => {},
+                else => return err,
+            }
         } else {
             if (store.hasTensor(name)) return name;
         }
@@ -2005,7 +2085,10 @@ fn loadLayerMoeWeights(
                 if (store.describeLinear(sg)) |_| {
                     matched_stem = try std.fmt.bufPrint(&matched_stem_buf, "{s}.layers.{d}.{s}", .{ recipe.weight_prefix, li, sc });
                     break;
-                } else |_| {}
+                } else |err| switch (err) {
+                    error.TensorNotFound => {},
+                    else => return err,
+                }
             }
         }
         const stem = matched_stem orelse return error.MissingSharedExpert;
@@ -2020,7 +2103,10 @@ fn loadLayerMoeWeights(
                 try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp_shexp.weight", .{li})
             else
                 try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.mlp.shared_expert_gate", .{ recipe.weight_prefix, li });
-            const exists = if (is_gguf) store.hasTensor(sgn) else if (store.describeLinear(sgn)) |_| true else |_| false;
+            const exists = if (is_gguf) store.hasTensor(sgn) else if (store.describeLinear(sgn)) |_| true else |err| switch (err) {
+                error.TensorNotFound => false,
+                else => return err,
+            };
             if (exists) lw.shared_expert_gate = try nw.loadLinearFromStore(rt, store, pool, sgn, false, true, allocator);
         }
     }

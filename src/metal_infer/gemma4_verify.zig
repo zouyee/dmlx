@@ -1343,7 +1343,7 @@ fn encodeGemma4GlobalPagedAttn(
     const q_bf16_off: usize = row_off * @as(usize, nh) * @as(usize, hd) * @sizeOf(u16);
     const par_off: usize = row_off * @sizeOf(i32);
 
-    var enc = enc_p.*.?;
+    const enc = enc_p.*.?;
     if (is_prefill_stage) {
         const total_stage: u32 = tail_len + rows;
         const n_new_blks: u32 = total_stage >> 4;
@@ -1358,8 +1358,7 @@ fn encodeGemma4GlobalPagedAttn(
         ce.runTgB(e.paged_psos.p_wht_rows, .{ vc.bo(scr.b_v_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
 
         if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, e.b_attn_out, q_bf16_off, null, rows, nh, n_sealed, tail_len, total_stage, .prefill, 1.0, enc_concurrent)) return -1;
-        enc = enc_p.*.?;
-        pkv.encodeSessionSealAndSaveTailFromStage(slot, enc, ec, &e.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+        if (!pkv.encodeSessionSealAndSaveTailFromStageEnc(slot, enc_p, cb_p, ec, &e.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, enc_concurrent)) return -1;
         return 0;
     }
 
@@ -1372,10 +1371,9 @@ fn encodeGemma4GlobalPagedAttn(
     ce.runTgB(e.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
 
     if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, vc.bo(e.b_verify_parents, par_off), e.b_attn_out, q_bf16_off, null, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, 1.0, enc_concurrent)) return -1;
-    enc = enc_p.*.?;
     if (!is_spec_verify) {
         const total_tail: u32 = tail_len + rows;
-        pkv.encodeSessionSealAndShiftTailInPlace(slot, enc, ec, &e.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+        if (!pkv.encodeSessionSealAndShiftTailInPlaceEnc(slot, enc_p, cb_p, ec, &e.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, enc_concurrent)) return -1;
     }
     return 0;
 }
@@ -1409,12 +1407,23 @@ fn commitGemma4PagedTreeItems(e: *Gemma4EngineImpl, items: []const G4PagedCommit
 
     waitPendingCommit(e);
     const queue = e.queue orelse return -1;
+    const PrepItem = struct { slot: usize, old_sealed: u32, n_new_blks: u32 };
+    var prep_items: [G4_MAX_SLOTS]PrepItem = undefined;
+    var n_prep: usize = 0;
+    var sealed_committed = false;
+    defer if (!sealed_committed and n_prep > 0) {
+        for (prep_items[0..n_prep]) |pi| {
+            pkv.releaseUnsealedSessionBlocks(pi.slot, pi.old_sealed, pi.n_new_blks);
+        }
+    };
     for (items) |it| {
         const kv_len: u32 = @intCast(it.start_pos);
         const old_sealed: u32 = kv_len >> 4;
         const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
         if (n_new_blks > 0) {
             pkv.prepareSessionBlocksForSeal(it.slot, old_sealed, n_new_blks) catch return -1;
+            prep_items[n_prep] = .{ .slot = it.slot, .old_sealed = old_sealed, .n_new_blks = n_new_blks };
+            n_prep += 1;
         }
     }
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
@@ -1448,6 +1457,7 @@ fn commitGemma4PagedTreeItems(e: *Gemma4EngineImpl, items: []const G4PagedCommit
                 pkv.notifySessionBlocksSealed(it.slot, old_sealed, n_new_blks) catch return -1;
             }
         }
+        sealed_committed = true;
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         e.pending_commit_cb = cb;
@@ -1790,6 +1800,10 @@ fn forwardCore(
     const use_paged_kv = maybeEngageGemma4PagedKv(e, slot, start_pos, n_tokens);
     var paged_seal_start: u32 = 0;
     var paged_seal_count: u32 = 0;
+    var paged_blocks_prepared = false;
+    defer if (paged_blocks_prepared) {
+        if (e.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(slot, paged_seal_start, paged_seal_count);
+    };
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
         const dev = e.dev orelse return -1;
@@ -1801,6 +1815,7 @@ fn forwardCore(
             paged_seal_count = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_seal_start;
             if (paged_seal_count > 0) {
                 pkv.prepareSessionBlocksForSeal(slot, paged_seal_start, paged_seal_count) catch return -2;
+                paged_blocks_prepared = true;
             }
         }
     }
@@ -1967,6 +1982,7 @@ fn forwardCore(
         const pkv = e.paged_kv.?;
         if (paged_seal_count > 0) {
             pkv.notifySessionBlocksSealed(slot, paged_seal_start, paged_seal_count) catch return -1;
+            paged_blocks_prepared = false;
         }
         pkv.setSessionCommittedTokens(slot, @intCast(start_pos + n_tokens));
     }
@@ -2282,6 +2298,8 @@ pub export fn gemma4_native_set_max_kv_capacity(e_opt: ?*Gemma4NativeEngine, max
     if (e.paged_kv) |pkv| {
         const mc_u: u32 = @intCast(e.max_kv_cap);
         if (pkv.geom.max_seq != mc_u) {
+            waitPendingCommit(e);
+            vc.drainQueue(e.queue);
             pkv.deinit();
             e.paged_kv = null;
             e.paged_kv_engaged_mask = 0;
@@ -2920,6 +2938,10 @@ pub export fn gemma4_native_prefill_ane(
         .{ .na = n_tokens, .nb = 0 }
     else
         ane_split_mod.splitTwoHalves(n_tokens, ane_split_mod.max_rows) orelse return -1;
+    var paged_blocks_prepared = false;
+    defer if (paged_blocks_prepared) {
+        if (e.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(slot, paged_old_sealed, paged_new_blks);
+    };
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
         const dev = e.dev orelse return -1;
@@ -2929,7 +2951,10 @@ pub export fn gemma4_native_prefill_ane(
         const kv_u: u32 = @intCast(start_pos);
         paged_old_sealed = kv_u >> 4;
         paged_new_blks = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_old_sealed;
-        if (paged_new_blks > 0) pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks) catch return -2;
+        if (paged_new_blks > 0) {
+            pkv.prepareSessionBlocksForSeal(slot, paged_old_sealed, paged_new_blks) catch return -2;
+            paged_blocks_prepared = true;
+        }
     }
     defer if (use_paged_kv) {
         if (e.paged_kv) |pkv| {
@@ -3036,7 +3061,10 @@ pub export fn gemma4_native_prefill_ane(
     }
     if (use_paged_kv) {
         const pkv = e.paged_kv.?;
-        if (paged_new_blks > 0) pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks) catch return -1;
+        if (paged_new_blks > 0) {
+            pkv.notifySessionBlocksSealed(slot, paged_old_sealed, paged_new_blks) catch return -1;
+            paged_blocks_prepared = false;
+        }
         pkv.setSessionCommittedTokens(slot, @intCast(start_pos + n_tokens));
     }
     if (start_pos + n_tokens > e.slot_valid_len[slot]) e.slot_valid_len[slot] = start_pos + n_tokens;

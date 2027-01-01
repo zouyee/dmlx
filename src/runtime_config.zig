@@ -739,14 +739,6 @@ pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
     return resolvePrefillChunk(num_experts, adaptivePrefillChunkImpl(memory.getSystemMemoryBytes(), num_experts, false, true));
 }
 
-/// Minimum prompt length before persisting a prefix KV snapshot to L2 NVMe.
-/// Avoids serializing ~30+ MiB of GDN/KV recurrent state for tiny prompts whose
-/// prefill takes only a few milliseconds.
-pub const L2_PREFIX_MIN_TOKENS: usize = 1024;
-/// Minimum net token growth past an existing L2 prefix before persisting another rolling
-/// turn snapshot, preventing ~80 MiB SSD write amplification and LRU churn on small deltas.
-pub const L2_PREFIX_MIN_DELTA_TOKENS: usize = 384;
-
 /// Model- and hardware-aware ANE prefill policy. Explicit `DMLX_ANE=0|1` always
 /// wins. When auto-selected on Apple NAX hardware, sparse MoE models
 /// (`num_experts >= 64`) keep projections on GPU to avoid ANE pack/sync overhead

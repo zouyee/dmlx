@@ -156,6 +156,9 @@ pub const NativeBatchOps = struct {
     /// admit `prompt` on a concurrent slot, excluding already-allocated slot state
     /// and zero-copy resident prefix KV blocks.
     estimateConcurrentSlotBytes: ?*const fn (ctx: *anyopaque, prompt: []const u32) usize = null,
+    /// Optional runtime override returning the currently active concurrent slot cap
+    /// (e.g. returning 1 when `--kv-quant bf16|q4` disables multi-slot paged KV).
+    activeMaxSlots: ?*const fn (ctx: *anyopaque) usize = null,
 };
 
 pub const NativeSampleParams = struct {

@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const metal_shim = @import("../../metal_infer/metal_shim.zig");
-const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const chunk_planner = @import("../../native_chunk_planner.zig");
 const nw = @import("../common/native_weights.zig");
 
@@ -110,95 +109,6 @@ pub const Dsv4KvCache = struct {
             }
         }
         return h;
-    }
-};
-
-/// Quantized block-paged MLA KV tier (`head_dim = 512`, `rope_dim = 64`,
-/// `12,288 B = 3 x 4 KiB` NVMe sectors per 16-token block) with Mode B
-/// watermark-triggered `F_NOCACHE` cold spilling and Hadamard DC-Box indexing.
-pub const Dsv4PagedKvTier = struct {
-    store: *paged_kv_mod.PagedKvStore,
-    psos: paged_kv_mod.PagedKvPipelines,
-
-    pub fn init(
-        allocator: std.mem.Allocator,
-        dev: *anyopaque,
-        n_layers: u16,
-        max_seq: u32,
-        ram_budget_bytes: usize,
-    ) !Dsv4PagedKvTier {
-        var psos = try paged_kv_mod.PagedKvPipelines.initFromDevice(dev, 512, "dsv4_mla_paged");
-        errdefer psos.deinit();
-        const geom = paged_kv_mod.KvGeometry{
-            .n_layers = n_layers,
-            .n_kv_heads = 1,
-            .head_dim = 512,
-            .rope_dim = 64,
-            .layout = .mla_latent,
-            .format = .hadamard_q8,
-            .index_kind = .hadamard_dc_box,
-            .max_seq = max_seq,
-        };
-        const store = try paged_kv_mod.PagedKvStore.init(allocator, dev, geom, ram_budget_bytes, null);
-        return .{ .store = store, .psos = psos };
-    }
-
-    pub fn deinit(self: *Dsv4PagedKvTier) void {
-        self.store.deinit();
-        self.psos.deinit();
-    }
-
-    pub fn sealBlocksFromMla(
-        self: *Dsv4PagedKvTier,
-        queue: *anyopaque,
-        k_latent_bufs: []const ?*anyopaque,
-        k_rope_bufs: []const ?*anyopaque,
-        start_block: u32,
-        n_blocks: u32,
-        src_is_bf16: bool,
-        src_cap: u32,
-        src_token_off: u32,
-    ) !void {
-        if (n_blocks == 0) return;
-        try self.store.prepareBlocksForSeal(start_block, n_blocks);
-        const cb = metal_shim.c_api.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
-        defer metal_shim.c_api.dmlx_mtl_release(cb);
-        const enc = metal_shim.c_api.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
-        defer metal_shim.c_api.dmlx_mtl_release(enc);
-        var ec = metal_shim.EncoderCache{};
-        for (0..self.store.layers.len) |li| {
-            self.store.encodeSealLayer(
-                enc,
-                &ec,
-                &self.psos,
-                li,
-                k_latent_bufs[li],
-                k_rope_bufs[li],
-                start_block,
-                n_blocks,
-                src_is_bf16,
-                false,
-                src_cap,
-                src_token_off,
-            );
-        }
-        metal_shim.c_api.dmlx_mtl_enc_end(enc);
-        if (metal_shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_mla_seal") != 0) {
-            return error.MetalCommandFailed;
-        }
-        try self.store.notifyBlocksSealed(start_block, n_blocks);
-    }
-
-    pub fn resolveColdBlocks(self: *Dsv4PagedKvTier, layer_idx: usize, blocks: []const u32) !usize {
-        return self.store.resolveColdBlocks(layer_idx, blocks);
-    }
-
-    pub fn rollbackTo(self: *Dsv4PagedKvTier, new_tokens: u32) void {
-        self.store.rollbackTo(new_tokens);
-    }
-
-    pub fn stats(self: *const Dsv4PagedKvTier) paged_kv_mod.PagedKvStats {
-        return self.store.stats();
     }
 };
 
@@ -440,61 +350,4 @@ test "Dsv4KvCache and KvTransaction enforce atomic staging, partial prefix commi
     kv.reset();
     try std.testing.expectEqual(@as(usize, 0), kv.committed_len);
     try std.testing.expect(kv.committedDigest() != digest_after_3);
-}
-
-test "Dsv4PagedKvTier: MLA head_dim=512 + rope_dim=64 Mode B NVMe eviction, cold fetch, and rollback" {
-    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
-    const alloc = dba.allocator();
-    defer std.debug.assert(dba.deinit() == .ok);
-
-    const dev = metal_shim.c_api.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
-    defer metal_shim.c_api.dmlx_mtl_release(dev);
-    const queue = metal_shim.c_api.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
-    defer metal_shim.c_api.dmlx_mtl_release(queue);
-
-    // 1 chunk = 64 slots x 12,288 B = 786,432 B (48 x 16 KiB VM pages).
-    // Budget for 1 chunk forces Mode B eviction when sealing 80 blocks (1,280 tokens).
-    var tier = try Dsv4PagedKvTier.init(alloc, dev, 1, 4096, 786_432);
-    defer tier.deinit();
-    try std.testing.expectEqual(@as(usize, 12_288), tier.store.geom.blockDataBytes());
-
-    const N_BLOCKS: u32 = 80;
-    const N_TOKS: u32 = N_BLOCKS * paged_kv_mod.BLOCK_TOKENS;
-    const lat_buf = metal_shim.allocBuf(dev, @as(usize, N_TOKS) * 512 * @sizeOf(f32), false) orelse return error.OutOfMemory;
-    defer metal_shim.c_api.dmlx_mtl_release(lat_buf);
-    const rope_buf = metal_shim.allocBuf(dev, @as(usize, N_TOKS) * 64 * @sizeOf(f32), false) orelse return error.OutOfMemory;
-    defer metal_shim.c_api.dmlx_mtl_release(rope_buf);
-
-    const lp: [*]f32 = @ptrCast(@alignCast(metal_shim.c_api.dmlx_mtl_buf_contents(lat_buf).?));
-    const rp: [*]f32 = @ptrCast(@alignCast(metal_shim.c_api.dmlx_mtl_buf_contents(rope_buf).?));
-    for (0..N_TOKS) |t| {
-        for (0..512) |d| lp[t * 512 + d] = @sin(@as(f32, @floatFromInt((t + 1) * (d + 3))) * 0.01);
-        for (0..64) |d| rp[t * 64 + d] = @cos(@as(f32, @floatFromInt((t + 2) * (d + 1))) * 0.02);
-    }
-
-    const lat_arr = [_]?*anyopaque{lat_buf};
-    const rope_arr = [_]?*anyopaque{rope_buf};
-    try tier.sealBlocksFromMla(queue, &lat_arr, &rope_arr, 0, 64, false, N_TOKS, 0);
-    try tier.sealBlocksFromMla(queue, &lat_arr, &rope_arr, 64, 16, false, N_TOKS, 64 * paged_kv_mod.BLOCK_TOKENS);
-
-    const st = tier.stats();
-    try std.testing.expectEqual(paged_kv_mod.TierMode.tiered_nvme, st.mode);
-    try std.testing.expect(st.evictions >= 16);
-    try std.testing.expectEqual(@as(u32, 80), st.sealed_blocks);
-
-    // Resolve an evicted cold MLA block back from F_NOCACHE NVMe.
-    var cold_blk: ?u32 = null;
-    for (0..80) |bi| {
-        if (tier.store.layers[0].records[bi].state == .cold) {
-            cold_blk = @intCast(bi);
-            break;
-        }
-    }
-    const target = cold_blk orelse return error.ExpectedColdMlaBlock;
-    try std.testing.expectEqual(@as(usize, 1), try tier.resolveColdBlocks(0, &.{target}));
-    try std.testing.expectEqual(paged_kv_mod.BlockState.hot, tier.store.layers[0].records[target].state);
-
-    // Verify rollback cleanly truncates speculative tail blocks.
-    tier.rollbackTo(64 * paged_kv_mod.BLOCK_TOKENS);
-    try std.testing.expectEqual(@as(u32, 64), tier.store.sealed_blocks);
 }

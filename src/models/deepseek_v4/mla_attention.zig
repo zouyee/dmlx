@@ -505,6 +505,9 @@ pub const Dsv4Mla = struct {
         const n_sealed: u32 = @intCast(start_pos >> 4);
         const tail_len: u32 = @intCast(start_pos & 15);
         const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+        if (@as(usize, tail_len) + batch_tokens > paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0) {
+            return error.InvalidBatchSize;
+        }
         const row_bytes: usize = self.cfg.kv_lora_rank * @sizeOf(u16);
         const rot_base_off: usize = @as(usize, rot_row0) * row_bytes;
         const rot_dst_off: usize = @as(usize, rot_row0 + tail_len) * row_bytes;
@@ -578,6 +581,8 @@ pub const Dsv4Mla = struct {
 
         if (n_new_blks > 0) {
             try pkv.prepareSessionBlocksForSeal(slot, old_sealed, n_new_blks);
+            var blocks_prepared = true;
+            defer if (blocks_prepared) pkv.releaseUnsealedSessionBlocks(slot, old_sealed, n_new_blks);
             const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 0) orelse return error.MetalCmdBufFailed;
             defer c_mtl.dmlx_mtl_release(cb);
             const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
@@ -591,6 +596,7 @@ pub const Dsv4Mla = struct {
                 return error.MetalCommandFailed;
             }
             try pkv.notifySessionBlocksSealed(slot, old_sealed, n_new_blks);
+            blocks_prepared = false;
         }
         pkv.setSessionCommittedTokens(slot, @intCast(start_pos + accepted_count));
     }

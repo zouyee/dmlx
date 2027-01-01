@@ -16,6 +16,14 @@ const muse_adapter = @import("../models/muse_glimmer/adapter.zig");
 const omni_adapter = @import("../models/qwen3_omni/adapter.zig");
 const gemma4_adapter = @import("../models/gemma4/adapter.zig");
 const dsv4_adapter = @import("../models/deepseek_v4/adapter.zig");
+const qwen4_runner = @import("../models/qwen4/native_runner.zig");
+const qwen38_runner = @import("../models/qwen38/native_runner.zig");
+const omni_runner = @import("../models/qwen3_omni/native_runner.zig");
+const gemma4_runner = @import("../models/gemma4/native_runner.zig");
+const muse_runner = @import("../models/muse_glimmer/native_runner.zig");
+const inkling2_runner = @import("../models/inkling2/native_runner.zig");
+const generic_runner = @import("../models/common/generic_runner.zig");
+const dsv4_runner = @import("../models/deepseek_v4/runner.zig");
 const audio_backend = @import("../audio/backend.zig");
 const openai_mod = @import("../server/openai.zig");
 const rt_controls = @import("../server/realtime_controls.zig");
@@ -302,4 +310,36 @@ test "p0: qwen3_omni exposes full native RealtimeOps contract and Talker codec s
         prng.random(),
     );
     try std.testing.expectEqual(cfg.talker.codec_eos_token_id, sampled_eos);
+}
+
+test "p0: all 8 native model families expose unified multi-slot continuous-batching and lifecycle contract" {
+    const runners = .{
+        qwen4_runner.Qwen4NativeRunner,
+        qwen38_runner.Qwen38NativeRunner,
+        omni_runner.Qwen3OmniNativeRunner,
+        gemma4_runner.Gemma4NativeRunner,
+        muse_runner.MuseGlimmerNativeRunner,
+        inkling2_runner.Inkling2NativeRunner,
+        generic_runner.GenericNativeRunner,
+        dsv4_runner.Dsv4NativeRunner,
+    };
+    const required_decls = .{
+        "prefillSlot",
+        "prefillSlotChunk",
+        "stepBatchSpeculative",
+        "stepBatchSpeculativeSampled",
+        "releaseSlot",
+        "estimateConcurrentSlotBytes",
+        "reclaimIdleMemory",
+        "configurePrefixCache",
+        "lastCachedPromptTokens",
+        "setCancelFlag",
+    };
+    inline for (runners) |R| {
+        inline for (required_decls) |decl| {
+            try std.testing.expect(@hasDecl(R, decl));
+        }
+    }
+    try std.testing.expect(@hasDecl(generic_runner.GenericNativeRunner, "activeMaxSlots"));
+    try std.testing.expect(@hasDecl(dsv4_runner.Dsv4NativeRunner, "activeMaxSlots"));
 }

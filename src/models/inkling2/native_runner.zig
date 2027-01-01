@@ -484,8 +484,6 @@ pub const Inkling2NativeRunner = struct {
                     lw.mlp_input_query_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp_input.query", .{p}));
                     if (local) {
                         lw.q_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.input_layernorm.weight", .{p}));
-                        lw.k_ln_f32 = lw.q_ln_f32;
-                        lw.v_ln_f32 = lw.q_ln_f32;
                     } else {
                         lw.q_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.q_input_layernorm.weight", .{p}));
                         lw.k_ln_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.k_input_layernorm.weight", .{p}));
@@ -542,8 +540,8 @@ pub const Inkling2NativeRunner = struct {
                 .attn_input_query_f32 = .{ .ptr = lw.attn_input_query_f32.constPtr(), .nbytes = lw.attn_input_query_f32.nbytes() },
                 .mlp_input_query_f32 = .{ .ptr = lw.mlp_input_query_f32.constPtr(), .nbytes = lw.mlp_input_query_f32.nbytes() },
                 .q_ln_f32 = .{ .ptr = lw.q_ln_f32.constPtr(), .nbytes = lw.q_ln_f32.nbytes() },
-                .k_ln_f32 = .{ .ptr = lw.k_ln_f32.constPtr(), .nbytes = lw.k_ln_f32.nbytes() },
-                .v_ln_f32 = .{ .ptr = lw.v_ln_f32.constPtr(), .nbytes = lw.v_ln_f32.nbytes() },
+                .k_ln_f32 = if (lw.is_local) .{ .ptr = lw.q_ln_f32.constPtr(), .nbytes = lw.q_ln_f32.nbytes() } else .{ .ptr = lw.k_ln_f32.constPtr(), .nbytes = lw.k_ln_f32.nbytes() },
+                .v_ln_f32 = if (lw.is_local) .{ .ptr = lw.q_ln_f32.constPtr(), .nbytes = lw.q_ln_f32.nbytes() } else .{ .ptr = lw.v_ln_f32.constPtr(), .nbytes = lw.v_ln_f32.nbytes() },
                 .post_attn_ln_f32 = .{ .ptr = lw.post_attn_ln_f32.constPtr(), .nbytes = lw.post_attn_ln_f32.nbytes() },
                 .in_proj = lw.in_proj.toView(),
                 .in_q = lw.in_q,
@@ -655,7 +653,7 @@ pub const Inkling2NativeRunner = struct {
             .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
                 allocator,
                 mhash,
-                nvme_mod.L2PrefixStore.enabledByEnv(),
+                runtime_config.prefixL2Enabled(),
                 prefix_table.defaultPrefixCacheByteBudget(),
                 MAX_PREFIX_SLOTS,
             ),
@@ -861,7 +859,7 @@ pub const Inkling2NativeRunner = struct {
     pub fn reclaimIdleMemory(self: *Inkling2NativeRunner) usize {
         ink2_nv.inkling2_native_sync(self.eng);
         if (self.df2) |d| d.sync();
-        var freed = self.ms_prefix.reclaimIdle(ink2_nv.inkling2_native_paged_kv_ptr(self.eng));
+        var freed: usize = 0;
         if (self.pending_reset) {
             ink2_nv.inkling2_native_reset_paged_slot(self.eng, 0);
             self.conv_slab.zeroHost();
@@ -883,6 +881,7 @@ pub const Inkling2NativeRunner = struct {
                 slot_p.* = null;
             }
         }
+        freed += self.ms_prefix.reclaimIdle(ink2_nv.inkling2_native_paged_kv_ptr(self.eng));
         freed += ink2_nv.inkling2_native_reclaim_paged_idle(self.eng);
         return freed;
     }
@@ -1172,6 +1171,7 @@ pub const Inkling2NativeRunner = struct {
                 tokens,
                 .{
                     .allow_exact = true,
+                    .required_flags = base_flags,
                     .exact_required_flag = exact_flag,
                     .min_tokens = 32,
                     .allow_block_only_fallback = false,
@@ -1769,6 +1769,7 @@ pub const Inkling2NativeRunner = struct {
     ) !bool {
         if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
         if (slot > self.extra_slots.len) return error.InvalidBatchSlot;
+        try self.prefill_cancel.check();
         ink2_nv.inkling2_native_sync(self.eng);
 
         var cur_off = offset;

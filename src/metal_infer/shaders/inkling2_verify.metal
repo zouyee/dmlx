@@ -1355,7 +1355,7 @@ kernel void ink2_rel_tree_sdpa_combine(
     const uint qrg_stride = params[2];
     const uint gate_off = params[3];
     const uint is_local = params[4];
-    const uint n_splits = params[5];
+    const uint n_splits = min(params[5], 32u);
     const uint h = tgid.x;
     const uint r = tgid.y;
 
@@ -3484,7 +3484,7 @@ kernel void ink2_head_major_to_stage_kv(
 
 // Cooperative L-token split-K global relative-bias tree SDPA over shared `PagedKvStore`
 // Hadamard-Q8 blocks + rotated session tail (`tail_k`/`tail_v` at `tail_rot_row0`).
-// Grid: (1, NKV, n_splits), TG: (L * 32, 1, 1), L in [1..8], GQA = 3, HD = 128.
+// Grid: ((L + 7) / 8, NKV, n_splits), TG: (min(L, 8) * 32, 1, 1), L in [1..16], GQA = 3, HD = 128.
 kernel void ink2_rel_tree_sdpa_paged_coop_split(
     const device float* Q               [[buffer(0)]],  // [NH, L, 128] f32
     const device float* REL             [[buffer(1)]],  // [L, NH, 16] f32
@@ -3521,12 +3521,15 @@ kernel void ink2_rel_tree_sdpa_paged_coop_split(
     const uint n_splits = params[14];
     const uint tail_rot_row0 = params[15];
 
-    const uint r = sg;
+    const uint n_sg = min(L, 8u);
+    const uint r = tgid.x * 8u + sg;
+    const bool r_valid = (r < L);
+    const uint r_safe = r_valid ? r : (L - 1u);
     const uint kvh = tgid.y;
     const uint sp = tgid.z;
     const uint h0 = kvh * GQA;
-    const uint depth_r = tree_prm[r];
-    const uint anc_mask = tree_prm[MAX_L + r];
+    const uint depth_r = tree_prm[r_safe];
+    const uint anc_mask = tree_prm[MAX_L + r_safe];
     const uint pos_r = offset + depth_r;
     const uint n_sealed_toks = n_sealed * 16u;
     const uint n_far_all = (offset > R) ? (offset - R) : 0u;
@@ -3539,11 +3542,11 @@ kernel void ink2_rel_tree_sdpa_paged_coop_split(
     #pragma unroll
     for (uint g = 0u; g < GQA; ++g) {
         const uint h = h0 + g;
-        const device float* qp = Q + (ulong(h) * ulong(L) + ulong(r)) * 128ul + lane * 4u;
+        const device float* qp = Q + (ulong(h) * ulong(L) + ulong(r_safe)) * 128ul + lane * 4u;
         q[g] = ink2_wht128_reg(float4(qp[0], qp[1], qp[2], qp[3]) * scale, lane);
         o[g] = float4(0.0f);
-        rel[g] = (lane < DREL) ? REL[(ulong(r) * ulong(NH) + ulong(h)) * ulong(DREL) + lane] : 0.0f;
-        m[g] = (sp == 0u) ? float(QRG[ulong(r) * ulong(qrg_stride) + ulong(sink_off) + h]) : -FLT_MAX;
+        rel[g] = (lane < DREL) ? REL[(ulong(r_safe) * ulong(NH) + ulong(h)) * ulong(DREL) + lane] : 0.0f;
+        m[g] = (sp == 0u) ? float(QRG[ulong(r_safe) * ulong(qrg_stride) + ulong(sink_off) + h]) : -FLT_MAX;
         l[g] = (sp == 0u) ? 1.0f : 0.0f;
     }
 
@@ -3552,7 +3555,7 @@ kernel void ink2_rel_tree_sdpa_paged_coop_split(
 
     for (uint t0 = c_beg; t0 < c_end; t0 += BK) {
         const uint cnt = min(BK, c_end - t0);
-        for (uint u = sg; u < cnt; u += L) {
+        for (uint u = sg; u < cnt; u += n_sg) {
             const uint pos = t0 + u;
             if (pos < n_sealed_toks) {
                 const uint blk = pos >> 4u;
@@ -3562,13 +3565,15 @@ kernel void ink2_rel_tree_sdpa_paged_coop_split(
                 float4 vv = float4(0.0f);
                 if (phys_slot != 0xFFFFFFFFu) {
                     const uint cid = phys_slot >> 6u;
-                    const device uchar* sb = chunks[cid].data + ulong(phys_slot & 63u) * ulong(slot_bytes);
-                    const ulong toff = (ulong(bt) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(lane) * 4ul;
-                    const ulong sc_base = ulong(phys_slot) * 32ul * ulong(NKV);
-                    const float ksc = float(block_scales[sc_base + ulong(bt) * ulong(NKV) + ulong(kvh)]);
-                    const float vsc = float(block_scales[sc_base + (16ul + ulong(bt)) * ulong(NKV) + ulong(kvh)]);
-                    kv = float4(*((const device char4*)(sb + toff))) * ksc;
-                    vv = float4(*((const device char4*)(sb + ulong(v_byte_off) + toff))) * vsc;
+                    if (cid < 4096u && chunks[cid].data != nullptr) {
+                        const device uchar* sb = chunks[cid].data + ulong(phys_slot & 63u) * ulong(slot_bytes);
+                        const ulong toff = (ulong(bt) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(lane) * 4ul;
+                        const ulong sc_base = ulong(phys_slot) * 32ul * ulong(NKV);
+                        const float ksc = float(block_scales[sc_base + ulong(bt) * ulong(NKV) + ulong(kvh)]);
+                        const float vsc = float(block_scales[sc_base + (16ul + ulong(bt)) * ulong(NKV) + ulong(kvh)]);
+                        kv = float4(*((const device char4*)(sb + toff))) * ksc;
+                        vv = float4(*((const device char4*)(sb + ulong(v_byte_off) + toff))) * vsc;
+                    }
                 }
                 K_sm[u * 32u + lane] = kv;
                 V_sm[u * 32u + lane] = vv;
@@ -3618,13 +3623,15 @@ kernel void ink2_rel_tree_sdpa_paged_coop_split(
         }
     }
 
-    #pragma unroll
-    for (uint g = 0u; g < GQA; ++g) {
-        const uint h = h0 + g;
-        const ulong pidx = (ulong(r) * ulong(NH) + ulong(h)) * ulong(n_splits) + ulong(sp);
-        if (lane == 0u) { part_m[pidx] = (l[g] > 0.0f) ? m[g] : -FLT_MAX; part_l[pidx] = l[g]; }
-        device float* po = part_o + pidx * 128ul + lane * 4u;
-        po[0] = o[g].x; po[1] = o[g].y; po[2] = o[g].z; po[3] = o[g].w;
+    if (r_valid) {
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            const uint h = h0 + g;
+            const ulong pidx = (ulong(r) * ulong(NH) + ulong(h)) * ulong(n_splits) + ulong(sp);
+            if (lane == 0u) { part_m[pidx] = (l[g] > 0.0f) ? m[g] : -FLT_MAX; part_l[pidx] = l[g]; }
+            device float* po = part_o + pidx * 128ul + lane * 4u;
+            po[0] = o[g].x; po[1] = o[g].y; po[2] = o[g].z; po[3] = o[g].w;
+        }
     }
 }
 
@@ -3645,7 +3652,7 @@ kernel void ink2_rel_tree_sdpa_combine_wht(
     const uint qrg_stride = params[2];
     const uint gate_off = params[3];
     const uint is_local = params[4];
-    const uint n_splits = params[5];
+    const uint n_splits = min(params[5], 32u);
     const uint h = tgid.x;
     const uint r = tgid.y;
 
@@ -3798,8 +3805,8 @@ kernel void ink2_pf_rel_block_sdpa_paged(
             const uint blk = ju >> 4u; \
             const uint bt = ju & 15u; \
             const uint phys_slot = slot_table[blk]; \
-            if (phys_slot != 0xFFFFFFFFu) { \
-                const uint cid = phys_slot >> 6u; \
+            const uint cid = phys_slot >> 6u; \
+            if (phys_slot != 0xFFFFFFFFu && cid < 4096u && chunks[cid].data != nullptr) { \
                 const device uchar* sb = chunks[cid].data + ulong(phys_slot & 63u) * ulong(slot_bytes); \
                 const ulong toff = (ulong(bt) * ulong(NKV) + ulong(kvh)) * 128ul + ulong(COL) * 4ul; \
                 const ulong sc_base = ulong(phys_slot) * 32ul * ulong(NKV); \

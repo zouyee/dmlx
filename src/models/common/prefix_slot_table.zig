@@ -417,7 +417,10 @@ pub const DeferredPrefixSave = struct {
             if (allocator.alloc(u16, lp.len)) |lbuf| {
                 sf.f32SliceToBf16(lp, lbuf);
                 self.logits_bf16 = lbuf;
-            } else |_| {}
+            } else |err| {
+                // Exact-hit logits are optional; retain prefix tokens without exact logits on OOM.
+                std.log.debug("[prefix_cache] deferred logits allocation skipped: {}", .{err});
+            }
         }
         self.active = true;
     }

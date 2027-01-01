@@ -566,7 +566,7 @@ pub const Qwen38NativeRunner = struct {
         const ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
             allocator,
             nvme_mod.hashTokensAndModel(model_tag, 8, &.{}),
-            nvme_mod.L2PrefixStore.enabledByEnv(),
+            runtime_config.prefixL2Enabled(),
             runtime_config.prefixCacheByteBudget(),
             prefix_cache.max_entries,
         );
@@ -789,8 +789,17 @@ pub const Qwen38NativeRunner = struct {
         if (!q38_nv.qwen38_native_paged_kv_enabled(self.eng)) {
             return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, self.kv_quant_bits);
         }
-        // ExtraSlot GDN conv+SSM slabs (~78 MiB) only add footprint before first allocation.
-        const extra_state: usize = if (self.extra_slots[0] == null) 80 * 1024 * 1024 else 0;
+        // ExtraSlot GDN conv+SSM slabs (~78 MiB) only add footprint when no allocated slot is idle.
+        var has_idle_alloc = false;
+        for (self.extra_slots) |es_opt| {
+            if (es_opt) |es| {
+                if (es.active_tokens.items.len == 0) {
+                    has_idle_alloc = true;
+                    break;
+                }
+            }
+        }
+        const extra_state: usize = if (has_idle_alloc) 0 else 80 * 1024 * 1024;
         const per_tok_bytes: usize = (MAX_ATTN * 4 * 256 * 2 * 9 + 7) / 8;
         return self.ms_prefix.estimateDeltaSlotBytes(
             q38_nv.qwen38_native_paged_kv_ptr(self.eng),
@@ -1456,6 +1465,11 @@ pub const Qwen38NativeRunner = struct {
                 }
                 es.clearAndShrink(&self.rt, INITIAL_KV_CAP);
                 self.slot_last_saved_len[slot] = 0;
+            }
+            if (self.df2) |d| {
+                d.resetSlot(slot) catch |err| {
+                    std.log.warn("[qwen38_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
+                };
             }
         }
     }
@@ -2284,6 +2298,8 @@ pub const Qwen38NativeRunner = struct {
             validate,
         )) orelse return null;
         defer restored.deinit(self.allocator);
+        var restored_ok = false;
+        defer if (!restored_ok) pkv.resetSession(slot);
 
         var r = l2_codec.BlobReader{ .data = restored.state_hit.payload };
         _ = r.readPod(u32) catch return null;
@@ -2361,6 +2377,7 @@ pub const Qwen38NativeRunner = struct {
             .has_last_hidden = has_lh,
         };
         if (has_lh) @memcpy(std.mem.sliceAsBytes(&hit.last_hidden_bf16), lh_bytes);
+        restored_ok = true;
         return hit;
     }
 

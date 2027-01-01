@@ -400,6 +400,7 @@ pub const StateCache = struct {
         tick: u64,
     ) !bool {
         const dir_z = self.l2_dir_z orelse return false;
+        var eff_flags = opts.flags;
         if (self.findDiskByKey(key_hash)) |didx| {
             const existing = &self.disk_index.items[didx];
             if (!opts.force_replace and existing.n_tokens == tokens.len and
@@ -407,6 +408,9 @@ pub const StateCache = struct {
             {
                 existing.last_used_tick = tick;
                 return false;
+            }
+            if (!opts.force_replace and existing.n_tokens == tokens.len) {
+                eff_flags |= existing.flags;
             }
         }
 
@@ -425,7 +429,7 @@ pub const StateCache = struct {
             .model_hash = self.model_hash,
             .key_hash = key_hash,
             .n_tokens = @intCast(tokens.len),
-            .flags = opts.flags,
+            .flags = eff_flags,
             .first_token_id = opts.first_token_id,
             .payload_crc32c = computeCrc32c(tokens, payload),
             .payload_bytes = payload.len,
@@ -453,7 +457,7 @@ pub const StateCache = struct {
             self.disk_index.items[didx] = .{
                 .key_hash = key_hash,
                 .n_tokens = @intCast(tokens.len),
-                .flags = opts.flags,
+                .flags = eff_flags,
                 .first_token_id = opts.first_token_id,
                 .file_bytes = total_bytes,
                 .mtime_sec = 0,
@@ -464,7 +468,7 @@ pub const StateCache = struct {
             try self.disk_index.append(self.allocator, .{
                 .key_hash = key_hash,
                 .n_tokens = @intCast(tokens.len),
-                .flags = opts.flags,
+                .flags = eff_flags,
                 .first_token_id = opts.first_token_id,
                 .file_bytes = total_bytes,
                 .mtime_sec = 0,
@@ -1064,6 +1068,25 @@ test "StateCache prioritizes FLAG_SYSTEM_BOUNDARY over rolling turns in RAM and 
     try std.testing.expectEqual(Source.l2_disk, hit_disk.source);
     try std.testing.expectEqual(@as(usize, sys_toks.len), hit_disk.n_tokens);
     try std.testing.expectEqualStrings("SYS_BOUNDARY", hit_disk.payload);
+
+    // Upgrading the same key with FLAG_HAS_FIRST_TOKEN must preserve FLAG_SYSTEM_BOUNDARY
+    // both in memory (`disk_index`) and on disk after cold reopen (P2-1).
+    _ = try sc.put(&sys_toks, "SYS_BOUNDARY_UPGRADED", .{
+        .flags = FLAG_HAS_FIRST_TOKEN,
+        .first_token_id = 42,
+        .persist_l2 = true,
+    });
+    var sc_reopen = try StateCache.init(alloc, MODEL_HASH, 4096, 3, .{
+        .dir_opt = base_dir,
+        .max_entries = 3,
+        .max_bytes = 64 * 1024,
+    });
+    defer sc_reopen.deinit();
+    var hit_reopen = (try sc_reopen.findBestMatch(alloc, &sys_toks, sys_toks.len, true, FLAG_SYSTEM_BOUNDARY | FLAG_HAS_FIRST_TOKEN)).?;
+    defer hit_reopen.deinit(alloc);
+    try std.testing.expect((hit_reopen.flags & FLAG_SYSTEM_BOUNDARY) != 0);
+    try std.testing.expect((hit_reopen.flags & FLAG_HAS_FIRST_TOKEN) != 0);
+    try std.testing.expectEqual(@as(u32, 42), hit_reopen.first_token_id);
 }
 
 test "crc32cUpdateHw matches std Crc32Iscsi across lengths and chained updates" {

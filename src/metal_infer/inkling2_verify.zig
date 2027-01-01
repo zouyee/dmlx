@@ -1434,6 +1434,8 @@ fn encodeVisit(
                 n_splits,
                 rot_row0,
             };
+            const tile_l: u32 = @min(sLu, 8);
+            const grid_x: u32 = (sLu + 7) / 8;
             vc.CmdEncoder.init(enc, ec).runTg(
                 eng.p_rel_tree_sdpa_paged_coop_split,
                 .{
@@ -1452,8 +1454,8 @@ fn encodeVisit(
                     vc.bo(eng.buf_sdpa_part_o, part_o_off),
                     pprm,
                 },
-                .{ 1, @intCast(eng.nkv), n_splits },
-                .{ sLu * 32, 1, 1 },
+                .{ grid_x, @intCast(eng.nkv), n_splits },
+                .{ tile_l * 32, 1, 1 },
             );
             split_n[slot] = n_splits;
             split_sL[slot] = sL;
@@ -2499,7 +2501,9 @@ fn encodeVisitPf(
         const off_u: u32 = @intCast(vs.cache_offset);
         const old_sealed: u32 = off_u >> 4;
         const total_stage: u32 = (off_u & 15) + Su;
-        pkv.encodeSessionSealAndSaveTailFromStage(pf_slot_id, enc, ec, &eng.paged_psos, stage, gi, old_sealed, total_stage >> 4, total_stage & 15, 0, true);
+        const enc_conc: c_int = if (prof.enabled) 0 else 1;
+        if (!pkv.encodeSessionSealAndSaveTailFromStageEnc(pf_slot_id, enc_p, cb_p, ec, &eng.paged_psos, stage, gi, old_sealed, total_stage >> 4, total_stage & 15, 0, enc_conc)) return -1;
+        enc = enc_p.*.?;
     } else if (kv_is_q8) {
         const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
         vc.CmdEncoder.init(enc, ec).runTg(eng.p_pf_commit_kv_q8_gs32, .{ kv_ck, kv_km, kv_cv, kv_vm, eng.pf_tk, eng.pf_tv, [4]u32{ @intCast(eng.hd), Su, @intCast(vs.cache_cap), @intCast(tail_len) } }, .{ 4, @intCast(eng.nkv), Su }, .{ 32, 1, 1 });
@@ -2943,6 +2947,11 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         eng.buf_conv_idx[s] = vc.allocShared(dev, MAX_L * 4 * 4, &rl);
         eng.buf_tree_prm[s] = vc.allocShared(dev, 2 * MAX_L * 4, &rl);
         eng.buf_path[s] = vc.allocShared(dev, MAX_L * 4, &rl);
+        if (eng.buf_conv_idx[s] == null or eng.buf_tree_prm[s] == null or eng.buf_path[s] == null) {
+            eng.deinit();
+            alloc.destroy(eng);
+            return null;
+        }
     }
 
     const nv: usize = @intCast(eng.num_visits);
@@ -2970,6 +2979,11 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
     for (0..nv) |v| {
         eng.tape[v].tk = vc.allocPrivate(dev, nkv * MAX_L * hd * 2, &rl);
         eng.tape[v].tv = vc.allocPrivate(dev, nkv * MAX_L * hd * 2, &rl);
+        if (eng.tape[v].tk == null or eng.tape[v].tv == null) {
+            eng.deinit();
+            alloc.destroy(eng);
+            return null;
+        }
         for (0..4) |s| {
             conv_descs[v * 4 + s] = .{
                 .state_elem_off = @intCast(st_elem_off),
@@ -3106,6 +3120,17 @@ pub export fn inkling2_native_commit_tree_batch(
     var any_paged = false;
     var any_new_blks = false;
     var max_compact_rows: u32 = 0;
+    const PrepSlot = struct { sid: usize, old_sealed: u32, n_new_blks: u32 };
+    var prep_slots: [MAX_BATCH_SLOTS]PrepSlot = undefined;
+    var n_prep: usize = 0;
+    var sealed_committed = false;
+    defer if (!sealed_committed and n_prep > 0) {
+        if (eng.paged_kv) |pkv| {
+            for (prep_slots[0..n_prep]) |ps| {
+                pkv.releaseUnsealedSessionBlocks(ps.sid, ps.old_sealed, ps.n_new_blks);
+            }
+        }
+    };
     for (0..n_slots) |slot| {
         if (slots[slot].path_len <= 0 or slots[slot].path_len > eng.last_slot_L[slot]) return -1;
         const pl: usize = @intCast(slots[slot].path_len);
@@ -3129,6 +3154,8 @@ pub export fn inkling2_native_commit_tree_batch(
             const n_new_blks: u32 = total_tail >> 4;
             if (n_new_blks > 0) {
                 pkv.prepareSessionBlocksForSeal(slot_ids[slot], old_sealed, n_new_blks) catch return -1;
+                prep_slots[n_prep] = .{ .sid = slot_ids[slot], .old_sealed = old_sealed, .n_new_blks = n_new_blks };
+                n_prep += 1;
                 any_new_blks = true;
             }
             if (slot_need_compact[slot] and total_tail > max_compact_rows) {
@@ -3177,6 +3204,7 @@ pub export fn inkling2_native_commit_tree_batch(
             }
             pkv.setSessionCommittedTokens(slot_ids[slot], off_u + slot_plen[slot]);
         }
+        sealed_committed = true;
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         eng.pending_commit_cb = cb;
@@ -3234,11 +3262,16 @@ pub export fn inkling2_native_prefill_chunk(
     const pf_tail_len: u32 = pf_off_u & 15;
     const pf_total_stage: u32 = pf_tail_len + @as(u32, @intCast(S));
     const pf_new_blks: u32 = pf_total_stage >> 4;
+    var pf_blocks_prepared = false;
+    defer if (pf_blocks_prepared) {
+        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(pf_slot_id, pf_old_sealed, pf_new_blks);
+    };
     if (pf_use_paged) {
         const dev = eng.dev orelse return -1;
         const pkv = eng.paged_kv.?;
         if (pf_new_blks > 0) {
             pkv.prepareSessionBlocksForSeal(pf_slot_id, pf_old_sealed, pf_new_blks) catch return -1;
+            pf_blocks_prepared = true;
         }
         if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.nh), @intCast(eng.nkv), @intCast(eng.hd), pf_total_stage + 16)) return -1;
     }
@@ -3425,6 +3458,7 @@ pub export fn inkling2_native_prefill_chunk(
         const pkv = eng.paged_kv.?;
         if (pf_new_blks > 0) {
             pkv.notifySessionBlocksSealed(pf_slot_id, pf_old_sealed, pf_new_blks) catch return -1;
+            pf_blocks_prepared = false;
         }
         pkv.setSessionCommittedTokens(pf_slot_id, pf_off_u + @as(u32, @intCast(S)));
     }
@@ -3791,4 +3825,156 @@ test "Inkling-2 shared PagedKvStore (Hadamard-Q8) prefill, verify coop-split, an
     const total = L * NH * HD;
     try std.testing.expect(cosSim(vc.bufConstPtr(f16, b_out_bf16), vc.bufConstPtr(f16, b_out_paged_tree), total) > 0.999);
     try std.testing.expect(cosSim(vc.bufConstPtr(f16, b_out_pf_bf16), vc.bufConstPtr(f16, b_out_pf_paged), total) > 0.999);
+}
+
+test "Inkling-2 paged coop-split SDPA supports L=16 Wide-Copy tiling with tg<=256 parity vs BF16" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const alloc = std.testing.allocator;
+    const lib = shim.compileLibrary(dev, shaders.inkling2_verify.ptr, true, true, 3, 2, "ink2_l16_test") orelse
+        shim.compileLibrary(dev, shaders.inkling2_verify.ptr, true, true, 3, 1, "ink2_l16_test") orelse
+        return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_pf_bf16 = shim.makePso(dev, lib, "ink2_pf_commit_kv", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_pf_bf16);
+    const p_tree_bf16 = shim.makePso(dev, lib, "ink2_rel_tree_sdpa", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_tree_bf16);
+    const p_hm_stage = shim.makePso(dev, lib, "ink2_head_major_to_stage_kv", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_hm_stage);
+    const p_paged_coop = shim.makePso(dev, lib, "ink2_rel_tree_sdpa_paged_coop_split", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_paged_coop);
+    const p_combine_wht = shim.makePso(dev, lib, "ink2_rel_tree_sdpa_combine_wht", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_combine_wht);
+
+    const NH: u32 = 24;
+    const NKV: u32 = 8;
+    const HD: u32 = 128;
+    const DREL: u32 = 16;
+    const R: u32 = 32;
+    const hist: u32 = 53;
+    const L: u32 = 16;
+    const cap: u32 = 80;
+    const qrg_stride: u32 = NH * HD + NH;
+    const gate_off: u32 = 0;
+    const sink_off: u32 = NH * HD;
+    const scale_bits = vc.f32Bits(1.0 / @sqrt(@as(f32, 128.0)));
+
+    const geom = paged_kv_mod.KvGeometry{
+        .n_layers = 1,
+        .n_kv_heads = @intCast(NKV),
+        .head_dim = @intCast(HD),
+        .layout = .gqa_kv,
+        .index_kind = .none,
+        .max_seq = 256,
+    };
+    const pkv = try paged_kv_mod.PagedKvStore.init(alloc, dev, geom, 16 * 1024 * 1024, null);
+    defer pkv.deinit();
+    var psos = try paged_kv_mod.PagedKvPipelines.initFromDevice(dev, HD, "ink2_l16_pkv");
+    defer psos.deinit();
+    var scratch = paged_kv_mod.PagedKvStore.PagedKvScratch{};
+    defer scratch.deinit();
+    try std.testing.expect(scratch.ensureReady(dev, NH, NKV, HD, hist + L + 16));
+    _ = try pkv.acquireSession(0);
+    try pkv.prepareSessionBlocksForSeal(0, 0, hist >> 4);
+
+    const b_q = shim.allocBuf(dev, NH * L * HD * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_rel = shim.allocBuf(dev, L * NH * DREL * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_rel);
+    const b_hist_k = shim.allocBuf(dev, NKV * hist * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_hist_k);
+    const b_hist_v = shim.allocBuf(dev, NKV * hist * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_hist_v);
+    const b_tk = shim.allocBuf(dev, NKV * L * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tk);
+    const b_tv = shim.allocBuf(dev, NKV * L * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tv);
+    const b_rj = shim.allocBuf(dev, DREL * R * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_rj);
+    const b_qrg = shim.allocBuf(dev, L * qrg_stride * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_qrg);
+    const b_tprm = shim.allocBuf(dev, 2 * MAX_L * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_tprm);
+    const b_ck_bf16 = shim.allocBuf(dev, NKV * cap * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_ck_bf16);
+    const b_cv_bf16 = shim.allocBuf(dev, NKV * cap * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_cv_bf16);
+    const b_pm = shim.allocBuf(dev, L * NH * 4 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_pm);
+    const b_pl = shim.allocBuf(dev, L * NH * 4 * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_pl);
+    const b_po = shim.allocBuf(dev, L * NH * 4 * HD * 4, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_po);
+    const b_out_bf16 = shim.allocBuf(dev, L * NH * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_bf16);
+    const b_out_paged = shim.allocBuf(dev, L * NH * HD * 2, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_out_paged);
+
+    var prng = std.Random.DefaultPrng.init(0x1616_BEEF);
+    const rnd = prng.random();
+    for (vc.bufPtr(f32, b_q)[0 .. NH * L * HD]) |*v| v.* = (rnd.float(f32) - 0.5) * 1.5;
+    for (vc.bufPtr(f32, b_rel)[0 .. L * NH * DREL]) |*v| v.* = (rnd.float(f32) - 0.5) * 0.5;
+    for (vc.bufPtr(u16, b_hist_k)[0 .. NKV * hist * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_hist_v)[0 .. NKV * hist * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_tk)[0 .. NKV * L * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_tv)[0 .. NKV * L * HD]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_rj)[0 .. DREL * R]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 0.5);
+    for (vc.bufPtr(u16, b_qrg)[0 .. L * qrg_stride]) |*v| v.* = vc.f32ToBf16((rnd.float(f32) - 0.5) * 1.0);
+
+    const tprm = vc.bufPtr(u32, b_tprm);
+    @memset(tprm[0 .. 2 * MAX_L], 0);
+    for (0..L) |r| {
+        tprm[r] = @intCast(r);
+        tprm[MAX_L + r] = (@as(u32, 1) << @intCast(r + 1)) - 1;
+    }
+
+    const stage = scratch.stageBufs();
+    const ly = &pkv.layers[0];
+    const sly = pkv.sessionLayer(0, 0);
+    const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+    const n_sealed: u32 = hist >> 4;
+    const tail_len: u32 = hist & 15;
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
+
+    ce.runTg(p_pf_bf16, .{ b_ck_bf16, b_cv_bf16, b_hist_k, b_hist_v, [7]u32{ HD, hist, cap, 0, 0, 0, hist } }, .{ 1, NKV, hist }, .{ 128, 1, 1 });
+    ce.runTg(p_hm_stage, .{ b_hist_k, b_hist_v, stage.k_stage, stage.v_stage, stage.tk_rot, stage.tv_rot, [4]u32{ NKV, hist, 0, 0 } }, .{ NKV, hist, 1 }, .{ 32, 1, 1 });
+    pkv.encodeSessionSealAndSaveTailFromStage(0, enc, &ec, &psos, stage, 0, 0, n_sealed, tail_len, 0, true);
+
+    const prm17 = [17]u32{ NH, NKV, HD, DREL, R, L, cap, 0, hist, 0, qrg_stride, gate_off, sink_off, scale_bits, 0, 0, cap };
+    ce.runTg(p_tree_bf16, .{ b_q, b_rel, b_ck_bf16, b_cv_bf16, b_tk, b_tv, b_rj, b_qrg, b_tprm, b_out_bf16, prm17, b_ck_bf16, b_cv_bf16 }, .{ NH, L, 1 }, .{ 256, 1, 1 });
+
+    ce.runTg(p_hm_stage, .{ b_tk, b_tv, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, [4]u32{ NKV, L, tail_len, rot_row0 + tail_len } }, .{ NKV, L, 1 }, .{ 32, 1, 1 });
+    ly.bindChunkResources(enc, false);
+    const tree_pprm = [16]u32{ NH, NKV, HD, DREL, R, L, n_sealed, tail_len, hist, @intCast(pkv.geom.blockDataBytes()), @intCast(pkv.geom.vByteOffset()), qrg_stride, sink_off, scale_bits, 4, rot_row0 };
+    // Tiled dispatch: grid.x = (16 + 7) / 8 = 2, tg.x = min(16, 8) * 32 = 256 (<= 256 threads).
+    ce.runTg(p_paged_coop, .{ b_q, b_rel, ly.b_chunk_addrs, sly.b_slot_table, ly.b_block_scales, sly.b_tail_k, sly.b_tail_v, b_rj, b_qrg, b_tprm, b_pm, b_pl, b_po, tree_pprm }, .{ (L + 7) / 8, NKV, 4 }, .{ @as(u32, @min(L, 8)) * 32, 1, 1 });
+    ce.runTg(p_combine_wht, .{ b_pm, b_pl, b_po, b_qrg, b_out_paged, [6]u32{ NH, HD, qrg_stride, gate_off, 0, 4 } }, .{ NH, L, 1 }, .{ 32, 1, 1 });
+
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "ink2_l16_paged_parity"));
+    try pkv.notifySessionBlocksSealed(0, 0, n_sealed);
+
+    const a = vc.bufConstPtr(f16, b_out_bf16);
+    const b = vc.bufConstPtr(f16, b_out_paged);
+    var dot: f64 = 0;
+    var na: f64 = 0;
+    var nb: f64 = 0;
+    for (0..L * NH * HD) |i| {
+        const va: f64 = @floatCast(a[i]);
+        const vb: f64 = @floatCast(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    try std.testing.expect((dot / @sqrt(na * nb)) > 0.999);
 }

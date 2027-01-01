@@ -772,6 +772,12 @@ pub const BlockL2Store = struct {
             const c_len = @min(chunk_cap, disk_slots.items.len - off);
             const c_start: u32 = @intCast(ram_blocks + off);
             try pkv.prepareSessionBlocksForSeal(dst_slot, c_start, @intCast(c_len));
+            var sealed_in_chunk: usize = 0;
+            errdefer if (sealed_in_chunk < c_len) pkv.releaseUnsealedSessionBlocks(
+                dst_slot,
+                c_start + @as(u32, @intCast(sealed_in_chunk)),
+                @intCast(c_len - sealed_in_chunk),
+            );
 
             var valid_in_chunk: usize = 0;
             var corrupt_slot: ?u32 = null;
@@ -794,6 +800,7 @@ pub const BlockL2Store = struct {
             }
             if (valid_in_chunk > 0) {
                 try pkv.notifySessionBlocksSealed(dst_slot, c_start, @intCast(valid_in_chunk));
+                sealed_in_chunk = valid_in_chunk;
                 disk_hydrated += valid_in_chunk;
             }
             if (corrupt_slot) |bad_ds| {
@@ -802,6 +809,7 @@ pub const BlockL2Store = struct {
                     c_start + @as(u32, @intCast(valid_in_chunk)),
                     @intCast(c_len - valid_in_chunk),
                 );
+                sealed_in_chunk = c_len;
                 self.removeSlot(bad_ds);
                 self.flushIndex() catch |err| {
                     std.log.warn("[block_l2_store] flushIndex after corrupt slot removal failed: {}", .{err});

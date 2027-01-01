@@ -1135,7 +1135,7 @@ fn encodeMuseGlobalPagedAttn(
             const total_elems = rows * nh * hd;
             ce.runThreadsB(eng.pso_apply_gate_f32_to_attn, .{ vc.bo(eng.b_attn_bf16, q_bf16_off), vc.bo(eng.b_gate, gate_off), vc.bo(eng.b_attn_f32, q_f32_off), total_elems, use_f16_prefill }, .{ total_elems, 1, 1 }, .{ @min(total_elems, 256), 1, 1 });
         }
-        pkv.encodeSessionSealAndSaveTailFromStage(slot, enc, ec, &eng.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+        if (!pkv.encodeSessionSealAndSaveTailFromStageEnc(slot, enc_p, cb_p, ec, &eng.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, 1)) return -1;
         return 0;
     }
 
@@ -1153,7 +1153,7 @@ fn encodeMuseGlobalPagedAttn(
     }
     if (!is_spec_verify) {
         const total_tail: u32 = tail_len + rows;
-        pkv.encodeSessionSealAndShiftTailInPlace(slot, enc, ec, &eng.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+        if (!pkv.encodeSessionSealAndShiftTailInPlaceEnc(slot, enc_p, cb_p, ec, &eng.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, 1)) return -1;
     }
     return 0;
 }
@@ -1188,12 +1188,23 @@ fn commitMusePagedTreeItems(eng: *MuseEngineImpl, items: []const PagedCommitItem
 
     drainPendingCommit(eng);
     const queue = eng.queue orelse return -1;
+    const PrepItem = struct { slot: usize, old_sealed: u32, n_new_blks: u32 };
+    var prep_items: [MUSE_MAX_SLOTS]PrepItem = undefined;
+    var n_prep: usize = 0;
+    var sealed_committed = false;
+    defer if (!sealed_committed and n_prep > 0) {
+        for (prep_items[0..n_prep]) |pi| {
+            pkv.releaseUnsealedSessionBlocks(pi.slot, pi.old_sealed, pi.n_new_blks);
+        }
+    };
     for (items) |it| {
         const kv_len: u32 = @intCast(it.start_pos);
         const old_sealed: u32 = kv_len >> 4;
         const n_new_blks: u32 = ((kv_len & 15) + it.acc_len) >> 4;
         if (n_new_blks > 0) {
             pkv.prepareSessionBlocksForSeal(it.slot, old_sealed, n_new_blks) catch return -1;
+            prep_items[n_prep] = .{ .slot = it.slot, .old_sealed = old_sealed, .n_new_blks = n_new_blks };
+            n_prep += 1;
         }
     }
 
@@ -1229,6 +1240,7 @@ fn commitMusePagedTreeItems(eng: *MuseEngineImpl, items: []const PagedCommitItem
                 pkv.notifySessionBlocksSealed(it.slot, old_sealed, n_new_blks) catch return -1;
             }
         }
+        sealed_committed = true;
     } else {
         mtl.dmlx_mtl_cmdbuf_commit(cb);
         eng.pending_commit_cb = cb;
@@ -1392,11 +1404,16 @@ fn runForwardImpl(
         return -1;
     }
     const is_batch = (batch_items != null);
+    drainPendingCommit(eng);
     var use_paged_kv = false;
     var item_paged: [MUSE_MAX_SLOTS]bool = @splat(false);
     var prefetch_slot: usize = @intCast(eng.active_slot);
     var paged_seal_start: u32 = 0;
     var paged_seal_count: u32 = 0;
+    var paged_blocks_prepared = false;
+    defer if (paged_blocks_prepared) {
+        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(@intCast(eng.active_slot), paged_seal_start, paged_seal_count);
+    };
     // Linear-chain speculative verify sets `tree_a.enabled = 0` for causal sliding SDPA,
     // so use `tree_a != null` (or batch verify) to guard PagedKvStore deferred commit.
     const is_spec_a = is_batch or (tree_a != null);
@@ -1415,7 +1432,6 @@ fn runForwardImpl(
                 use_paged_kv = true;
                 const pkv = eng.paged_kv.?;
                 if (it.pos == 0) {
-                    drainPendingCommit(eng);
                     pkv.resetSession(@intCast(it.slot));
                 }
                 max_paged_n = @max(max_paged_n, @as(u32, @intCast(it.n)));
@@ -1437,7 +1453,6 @@ fn runForwardImpl(
             const pkv = eng.paged_kv.?;
             const dev = eng.dev orelse return -1;
             if (start_pos == 0) {
-                drainPendingCommit(eng);
                 pkv.resetSession(su);
             }
             if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(n_tokens)) + 16)) return -2;
@@ -1447,6 +1462,7 @@ fn runForwardImpl(
                 paged_seal_count = ((kv_u + @as(u32, @intCast(n_tokens))) >> 4) - paged_seal_start;
                 if (paged_seal_count > 0) {
                     pkv.prepareSessionBlocksForSeal(su, paged_seal_start, paged_seal_count) catch return -2;
+                    paged_blocks_prepared = true;
                 }
             }
         }
@@ -1882,6 +1898,7 @@ fn runForwardImpl(
         const su: usize = @intCast(eng.active_slot);
         if (paged_seal_count > 0) {
             pkv.notifySessionBlocksSealed(su, paged_seal_start, paged_seal_count) catch return -1;
+            paged_blocks_prepared = false;
         }
         pkv.setSessionCommittedTokens(su, @intCast(start_pos + n_tokens));
     }
@@ -2356,6 +2373,8 @@ pub export fn muse_glimmer_native_set_max_kv_capacity(eng_opt: ?*c_api.OpaqueHan
     if (eng.paged_kv) |pkv| {
         const mc_u: u32 = @intCast(eng.max_kv_capacity);
         if (pkv.geom.max_seq != mc_u) {
+            drainPendingCommit(eng);
+            drainQueue(eng);
             pkv.deinit();
             eng.paged_kv = null;
             eng.paged_kv_engaged_mask = 0;
@@ -2653,14 +2672,18 @@ pub export fn muse_glimmer_native_prefill_ane(
 
     const dev = eng.dev orelse return -1;
     const su: usize = @intCast(eng.active_slot);
+    drainPendingCommit(eng);
     const use_paged_kv = maybeEngageMusePagedKv(eng, eng.active_slot, start_pos, n_tokens);
     var paged_old_sealed: u32 = 0;
     var paged_new_blks: u32 = 0;
+    var paged_blocks_prepared = false;
+    defer if (paged_blocks_prepared) {
+        if (eng.paged_kv) |pkv| pkv.releaseUnsealedSessionBlocks(su, paged_old_sealed, paged_new_blks);
+    };
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
         const kv_u: u32 = @intCast(start_pos);
         if (kv_u == 0) {
-            drainPendingCommit(eng);
             pkv.resetSession(su);
         }
         paged_old_sealed = kv_u >> 4;
@@ -2669,7 +2692,10 @@ pub export fn muse_glimmer_native_prefill_ane(
             return -1;
         }
         if (!eng.paged_scratch.ensureReady(dev, @intCast(eng.num_heads), @intCast(eng.num_kv_heads), @intCast(eng.head_dim), @as(u32, @intCast(peak_half)) + 16)) return -2;
-        if (paged_new_blks > 0) pkv.prepareSessionBlocksForSeal(su, paged_old_sealed, paged_new_blks) catch return -2;
+        if (paged_new_blks > 0) {
+            pkv.prepareSessionBlocksForSeal(su, paged_old_sealed, paged_new_blks) catch return -2;
+            paged_blocks_prepared = true;
+        }
     }
     defer if (use_paged_kv) {
         eng.paged_kv.?.finishAsyncPrefetch() catch |err| {
@@ -2854,7 +2880,10 @@ pub export fn muse_glimmer_native_prefill_ane(
     }
     if (use_paged_kv) {
         const pkv = eng.paged_kv.?;
-        if (paged_new_blks > 0) pkv.notifySessionBlocksSealed(su, paged_old_sealed, paged_new_blks) catch return -1;
+        if (paged_new_blks > 0) {
+            pkv.notifySessionBlocksSealed(su, paged_old_sealed, paged_new_blks) catch return -1;
+            paged_blocks_prepared = false;
+        }
         pkv.setSessionCommittedTokens(su, @intCast(start_pos + n_tokens));
     }
     if (compute_logits != 0) {

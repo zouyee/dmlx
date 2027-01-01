@@ -124,7 +124,7 @@ pub const NativePrefixStore = struct {
             .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
                 allocator,
                 nvme_mod.hashTokensAndModel(tag, 8, &.{}),
-                nvme_mod.L2PrefixStore.enabledByEnv(),
+                runtime_config.prefixL2Enabled(),
                 runtime_config.prefixCacheByteBudget(),
                 cache.max_entries,
             ),

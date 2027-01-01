@@ -3812,6 +3812,15 @@ fn commitTreeBatchImpl(
 
     var paged_seal_start = [_]u32{0} ** Q4_MAX_SLOTS;
     var paged_seal_count = [_]u32{0} ** Q4_MAX_SLOTS;
+    const PrepSlot = struct { ps: usize, start: u32, count: u32 };
+    var prep_slots: [Q4_MAX_SLOTS]PrepSlot = undefined;
+    var n_prep: usize = 0;
+    var sealed_committed = false;
+    defer if (!sealed_committed and n_prep > 0) {
+        if (e.paged_kv) |pkv| {
+            for (prep_slots[0..n_prep]) |p| pkv.releaseUnsealedSessionBlocks(p.ps, p.start, p.count);
+        }
+    };
     if (any_paged_commit) {
         const pkv = e.paged_kv.?;
         for (0..bs) |b| {
@@ -3824,6 +3833,8 @@ fn commitTreeBatchImpl(
             paged_seal_count[b] = (new_kv >> 4) - paged_seal_start[b];
             if (paged_seal_count[b] > 0) {
                 pkv.prepareSessionBlocksForSeal(ps, paged_seal_start[b], paged_seal_count[b]) catch return -1;
+                prep_slots[n_prep] = .{ .ps = ps, .start = paged_seal_start[b], .count = paged_seal_count[b] };
+                n_prep += 1;
             }
         }
     }
@@ -3931,6 +3942,7 @@ fn commitTreeBatchImpl(
                 }
             }
         }
+        sealed_committed = true;
     }
     return 0;
 }
@@ -4134,6 +4146,15 @@ fn prefillBatchImpl(
     }
     var paged_pf_seal_start = [_]u32{0} ** Q4_MAX_SLOTS;
     var paged_pf_seal_count = [_]u32{0} ** Q4_MAX_SLOTS;
+    const PfPrepSlot = struct { ps: usize, start: u32, count: u32 };
+    var pf_prep_slots: [Q4_MAX_SLOTS]PfPrepSlot = undefined;
+    var n_pf_prep: usize = 0;
+    var pf_sealed_committed = false;
+    defer if (!pf_sealed_committed and n_pf_prep > 0) {
+        if (e.paged_kv) |pkv| {
+            for (pf_prep_slots[0..n_pf_prep]) |p| pkv.releaseUnsealedSessionBlocks(p.ps, p.start, p.count);
+        }
+    };
     if (use_paged_kv and nf > 0) {
         const pkv = e.paged_kv.?;
         for (0..bs) |b| {
@@ -4146,6 +4167,8 @@ fn prefillBatchImpl(
             paged_pf_seal_count[b] = (new_kv_u >> 4) - paged_pf_seal_start[b];
             if (paged_pf_seal_count[b] > 0) {
                 pkv.prepareSessionBlocksForSeal(ps, paged_pf_seal_start[b], paged_pf_seal_count[b]) catch return -1;
+                pf_prep_slots[n_pf_prep] = .{ .ps = ps, .start = paged_pf_seal_start[b], .count = paged_pf_seal_count[b] };
+                n_pf_prep += 1;
             }
         }
     }
@@ -4640,6 +4663,7 @@ fn prefillBatchImpl(
                 pkv.notifySessionBlocksSealed(ps, paged_pf_seal_start[0], paged_pf_seal_count[0]) catch return -1;
             }
             pkv.setSessionCommittedTokens(ps, @as(u32, @intCast(inputs[0].full_states[0].old_kv_len)) + S);
+            pf_sealed_committed = true;
         }
         if ((use_ane_qkvz and q4_ane_mod.qwen4_ane_failed(e.ane_qkvz) != 0) or
             (use_ane_out and q4_ane_mod.qwen4_ane_failed(e.ane_out) != 0) or
@@ -4702,6 +4726,7 @@ fn prefillBatchImpl(
                 }
                 pkv.setSessionCommittedTokens(ps, @as(u32, @intCast(inputs[b].full_states[0].old_kv_len)) + S_slot[b]);
             }
+            pf_sealed_committed = true;
         }
 
         out.gpu_ms = vc.nowMs() - t0;

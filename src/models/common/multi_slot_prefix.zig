@@ -18,7 +18,6 @@ const std = @import("std");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
 const pbt_mod = @import("../../metal_infer/prefix_block_tree.zig");
 const bl2_mod = @import("../../metal_infer/block_l2_store.zig");
-const nvme_mod = @import("../../metal_infer/nvme_kv_tier.zig");
 const state_cache_mod = @import("state_cache.zig");
 
 pub const STATE_MAX_DISK_ENTRIES: usize = 64;
@@ -72,6 +71,7 @@ pub const MultiSlotPrefixManager = struct {
     allocator: std.mem.Allocator,
     model_hash: u64,
     l2_enabled: bool,
+    l2_configured: bool = false,
     l2_dir_override: ?[]const u8 = null,
     disabled: bool = false,
     block_tree: ?pbt_mod.PrefixBlockTree = null,
@@ -101,6 +101,7 @@ pub const MultiSlotPrefixManager = struct {
             .allocator = allocator,
             .model_hash = model_hash,
             .l2_enabled = l2_enabled,
+            .l2_configured = l2_enabled,
             .disabled = (total_ram_bytes == 0 or max_entries == 0) and !l2_enabled,
             .state_ram_budget_bytes = split.state_bytes,
             .state_max_entries = if (max_entries == 0) 0 else @max(max_entries, 16),
@@ -136,12 +137,20 @@ pub const MultiSlotPrefixManager = struct {
             self.state_ram_budget_bytes = split.state_bytes;
             self.prefix_kv_max_bytes = split.kv_bytes;
             if (self.state_cache) |*sc| sc.setRamBudget(split.state_bytes);
-            if (mb == 0) self.disableAll();
         }
         if (max_entries) |me| {
             self.state_max_entries = me;
             if (self.state_cache) |*sc| sc.setMaxRamEntries(me);
-            if (me == 0) self.disableAll();
+        }
+        const zero_requested = (max_mb != null and max_mb.? == 0) or (max_entries != null and max_entries.? == 0);
+        if (zero_requested) {
+            self.disableAll();
+        } else {
+            const total_ram = self.state_ram_budget_bytes +| self.prefix_kv_max_bytes;
+            if ((total_ram > 0 or self.l2_configured) and self.state_max_entries > 0) {
+                self.disabled = false;
+                self.l2_enabled = self.l2_configured;
+            }
         }
     }
 
@@ -374,11 +383,13 @@ pub const MultiSlotPrefixManager = struct {
         var attempts: usize = 0;
         while (attempts < 2 and max_tok_cap >= opts.min_tokens) : (attempts += 1) {
             var st_hit_opt = try sc.findBestMatch(self.allocator, prompt, max_tok_cap, opts.allow_exact, opts.required_flags);
+            errdefer if (st_hit_opt) |*h| h.deinit(self.allocator);
             if (st_hit_opt) |*h| {
                 const exact_missing = (h.n_tokens == prompt.len) and
                     ((opts.exact_required_flag != 0 and (h.flags & opts.exact_required_flag) != opts.exact_required_flag) or !validate_fn(validate_ctx, h));
                 if (exact_missing) {
                     h.deinit(self.allocator);
+                    st_hit_opt = null;
                     st_hit_opt = try sc.findBestMatch(self.allocator, prompt, max_tok_cap, false, opts.required_flags);
                 }
             }
@@ -396,7 +407,10 @@ pub const MultiSlotPrefixManager = struct {
                 const hs = try self.hydrateBlocks(pkv, slot, prompt, block_fallback_blks);
                 const hydrated_toks = (hs.ram_blocks + hs.disk_blocks) * pbt_mod.BLOCK_TOKENS;
                 if (hydrated_toks >= opts.min_tokens and hydrated_toks > st_len) {
-                    if (st_hit_opt) |*h| h.deinit(self.allocator);
+                    if (st_hit_opt) |*h| {
+                        h.deinit(self.allocator);
+                        st_hit_opt = null;
+                    }
                     pkv.setSessionCommittedTokens(slot, @intCast(hydrated_toks));
                     return .{
                         .state_hit = .{
@@ -416,6 +430,7 @@ pub const MultiSlotPrefixManager = struct {
             }
 
             var st_hit = st_hit_opt orelse return null;
+            st_hit_opt = null;
             errdefer st_hit.deinit(self.allocator);
 
             const need_blks = st_hit.n_tokens / pbt_mod.BLOCK_TOKENS;
@@ -455,7 +470,30 @@ test "MultiSlotPrefixManager splits RAM budget and estimates delta admission byt
     // Configuring 0 MB disables both RAM and L2 cleanly.
     mgr.configure(0, null);
     try std.testing.expect(mgr.isDisabled());
-    _ = nvme_mod;
+
+    // Re-configuring with a non-zero MB budget must clear sticky `disabled` (P1-5)
+    // without enabling L2 when the manager was initialized with `l2_enabled = false`.
+    mgr.configure(256, null);
+    try std.testing.expect(!mgr.isDisabled());
+    try std.testing.expect(!mgr.l2_enabled);
+    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), mgr.state_ram_budget_bytes);
+
+    // Manager initialized with 0 MB + l2=false (e.g. DMLX_PREFIX_CACHE_MB=0) can be
+    // re-enabled by CLI `--prefix-cache-mb 512`, and an L2-configured manager restores L2.
+    var env_zero = MultiSlotPrefixManager.init(alloc, 0x1111, false, 0, 16);
+    defer env_zero.deinit(null);
+    try std.testing.expect(env_zero.isDisabled());
+    env_zero.configure(512, null);
+    try std.testing.expect(!env_zero.isDisabled());
+
+    var l2_mgr = MultiSlotPrefixManager.init(alloc, 0x2222, true, 64 * 1024 * 1024, 16);
+    defer l2_mgr.deinit(null);
+    l2_mgr.configure(0, null);
+    try std.testing.expect(l2_mgr.isDisabled());
+    try std.testing.expect(!l2_mgr.l2_enabled);
+    l2_mgr.configure(128, null);
+    try std.testing.expect(!l2_mgr.isDisabled());
+    try std.testing.expect(l2_mgr.l2_enabled);
 }
 
 test "MultiSlotPrefixManager.restoreBoundary sets session committed tokens before tail unpack on non-16-aligned prefix" {

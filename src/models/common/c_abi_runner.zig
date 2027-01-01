@@ -397,7 +397,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
                     allocator,
                     model_hash,
-                    nvme_mod.L2PrefixStore.enabledByEnv(),
+                    runtime_config.prefixL2Enabled(),
                     prefix_slots.max_bytes,
                     MAX_PREFIX_SLOTS,
                 ),
@@ -409,6 +409,8 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
 
         pub fn deinit(self: *Self) void {
             self.clearPendingPrefixSave();
+            Ops.syncEngine(self.eng);
+            if (self.df2) |df2| df2.sync();
             self.ms_prefix.deinit(Ops.pagedKvPtr(self.eng));
             for (&self.slot_tokens) |*st| st.deinit(self.allocator);
             self.prefix_slots.deinit(self.allocator);
@@ -485,8 +487,17 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
             }
             if (eff_bits == self.full_attn_kv_bits) {
                 if (eff_max != self.max_seq_len) {
+                    self.clearPendingPrefixSave();
+                    Ops.syncEngine(self.eng);
+                    if (self.df2) |df2| df2.sync();
+                    self.ms_prefix.resetTree(Ops.pagedKvPtr(self.eng));
                     Ops.setMaxKvCapacity(self.eng, @intCast(eff_max));
                     self.max_seq_len = eff_max;
+                    self.pos = 0;
+                    self.extra_pos = @splat(0);
+                    for (&self.slot_tokens) |*st| st.clearRetainingCapacity();
+                    self.slot_last_saved_len = @splat(0);
+                    self.slot_prefill_done = @splat(false);
                 }
                 return;
             }
@@ -501,9 +512,12 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 eff_bits,
                 eff_max,
             ) catch return;
+            self.clearPendingPrefixSave();
+            Ops.syncEngine(self.eng);
             if (self.df2) |df2| df2.sync();
             const prev_ms_disabled = self.ms_prefix.disabled;
             const prev_ms_l2 = self.ms_prefix.l2_enabled;
+            const prev_ms_l2_cfg = self.ms_prefix.l2_configured;
             const prev_ms_dir = self.ms_prefix.l2_dir_override;
             const prev_ms_state_ram = self.ms_prefix.state_ram_budget_bytes;
             const prev_ms_state_max = self.ms_prefix.state_max_entries;
@@ -523,6 +537,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 prev_ms_state_ram +| prev_ms_kv_ram,
                 prev_ms_state_max,
             );
+            self.ms_prefix.l2_configured = prev_ms_l2_cfg;
             self.ms_prefix.disabled = prev_ms_disabled;
             self.ms_prefix.l2_dir_override = prev_ms_dir;
             self.ms_prefix.state_ram_budget_bytes = prev_ms_state_ram;
@@ -953,7 +968,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                                 if (self.allocator.dupe(u16, lp[0..vocab])) |lbuf| {
                                     existing.last_logits_bf16 = lbuf;
                                     self.prefix_slots.addBytes(lbuf.len * @sizeOf(u16));
-                                } else |_| {}
+                                } else |err| {
+                                    std.log.debug("[{s}] prefix logits dupe skipped: {}", .{ Traits.log_tag, err });
+                                }
                             }
                         }
                     }
@@ -989,7 +1006,9 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
                 if (lp.len >= vocab) {
                     if (self.allocator.dupe(u16, lp[0..vocab])) |lbuf| {
                         entry.last_logits_bf16 = lbuf;
-                    } else |_| {}
+                    } else |err| {
+                        std.log.debug("[{s}] prefix logits dupe skipped: {}", .{ Traits.log_tag, err });
+                    }
                 }
             }
             _ = self.prefix_slots.put(self.allocator, entry);
@@ -1496,6 +1515,7 @@ pub fn CAbiDFlashRunner(comptime Traits: type) type {
         ) !bool {
             if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
             if (slot >= MAX_BATCH_SLOTS) return error.InvalidSlot;
+            try self.prefill_cancel.check();
             self.flushPendingPrefixSave();
             if (self.df2) |df2| df2.sync();
 

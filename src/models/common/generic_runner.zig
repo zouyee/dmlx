@@ -44,6 +44,7 @@ pub const GenericNativeRunner = struct {
     spec: spec_mod.NativeSpecPlanner,
     extra_specs: [MAX_BATCH_SLOTS - 1]?spec_mod.NativeSpecPlanner = @splat(null),
     vocab_size: usize,
+    model_tag: ?[]u8 = null,
     ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
     slot_tokens: [MAX_BATCH_SLOTS]std.ArrayListUnmanaged(u32) = @splat(.empty),
     slot_last_saved_len: [MAX_BATCH_SLOTS]usize = @splat(0),
@@ -109,6 +110,16 @@ pub const GenericNativeRunner = struct {
     /// Associates `model_path` with `ms_prefix` so `BlockL2Store` + `StateCache`
     /// enable cross-restart incremental NVMe persistence when `DMLX_PREFIX_L2_DIR` is active.
     pub fn bindModelPath(self: *GenericNativeRunner, model_path: []const u8) void {
+        if (self.model_tag) |t| {
+            self.allocator.free(t);
+            self.model_tag = null;
+        }
+        if (model_path.len > 0) {
+            self.model_tag = self.allocator.dupe(u8, model_path) catch null;
+            const prev_max = self.spec.max_nodes;
+            self.spec.deinit();
+            self.spec = spec_mod.NativeSpecPlanner.initWithCalibration(self.allocator, prev_max, model_path);
+        }
         const tag = if (model_path.len > 0) model_path else self.engine.recipe.arch_name;
         const mhash = nvme_mod.hashTokensAndModel(tag, self.engine.kv_bits, &.{});
         self.ms_prefix.deinit(self.engine.pagedKvPtr());
@@ -116,7 +127,7 @@ pub const GenericNativeRunner = struct {
         self.ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
             self.allocator,
             mhash,
-            nvme_mod.L2PrefixStore.enabledByEnv(),
+            runtime_config.prefixL2Enabled(),
             total_ram,
             self.ms_prefix.state_max_entries,
         );
@@ -126,8 +137,14 @@ pub const GenericNativeRunner = struct {
         return self.engine.useMultiSlotPaged();
     }
 
+    pub fn activeMaxSlots(self: *const GenericNativeRunner) usize {
+        return if (self.useMultiSlotPaged()) MAX_BATCH_SLOTS else 1;
+    }
+
     pub fn deinit(self: *GenericNativeRunner) void {
+        self.rt.syncQueue();
         self.ms_prefix.deinit(self.engine.pagedKvPtr());
+        if (self.model_tag) |t| self.allocator.free(t);
         for (&self.slot_tokens) |*st| st.deinit(self.allocator);
         self.engine.deinit();
         self.spec.deinit();
@@ -218,8 +235,16 @@ pub const GenericNativeRunner = struct {
     }
 
     pub fn reclaimIdleMemory(self: *GenericNativeRunner) usize {
+        self.rt.syncQueue();
+        if (self.pending_reset) {
+            self.engine.resetSlot(0);
+            self.slot_tokens[0].clearRetainingCapacity();
+            self.slot_last_saved_len[0] = 0;
+            self.last_cached_tokens[0] = 0;
+            self.slot_prefill_done[0] = false;
+            self.pending_reset = false;
+        }
         var freed = self.ms_prefix.reclaimIdle(self.engine.pagedKvPtr());
-        if (self.pending_reset) self.engine.resetSlot(0);
         freed += self.engine.reclaimIdle();
         return freed;
     }
@@ -233,6 +258,8 @@ pub const GenericNativeRunner = struct {
     }
 
     pub fn configureKvQuant(self: *GenericNativeRunner, bits: u8, max_seq_len: usize) void {
+        self.rt.syncQueue();
+        const prev_bits = self.engine.kv_bits;
         self.ms_prefix.resetTree(self.engine.pagedKvPtr());
         for (&self.slot_tokens) |*st| st.clearRetainingCapacity();
         self.slot_last_saved_len = @splat(0);
@@ -245,6 +272,30 @@ pub const GenericNativeRunner = struct {
         self.engine.configureKvQuant(bits) catch |err| {
             std.log.warn("[generic_native] configureKvQuant(bits={d}, max_seq={d}) failed: {}", .{ bits, max_seq_len, err });
         };
+        if (self.engine.kv_bits != prev_bits) {
+            const prev_disabled = self.ms_prefix.disabled;
+            const prev_l2 = self.ms_prefix.l2_enabled;
+            const prev_l2_cfg = self.ms_prefix.l2_configured;
+            const prev_dir = self.ms_prefix.l2_dir_override;
+            const prev_state_ram = self.ms_prefix.state_ram_budget_bytes;
+            const prev_state_max = self.ms_prefix.state_max_entries;
+            const prev_kv_ram = self.ms_prefix.prefix_kv_max_bytes;
+            self.ms_prefix.deinit(self.engine.pagedKvPtr());
+            const tag = self.model_tag orelse self.engine.recipe.arch_name;
+            const next_hash = nvme_mod.hashTokensAndModel(tag, self.engine.kv_bits, &.{});
+            self.ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
+                self.allocator,
+                next_hash,
+                prev_l2,
+                prev_state_ram +| prev_kv_ram,
+                prev_state_max,
+            );
+            self.ms_prefix.l2_configured = prev_l2_cfg;
+            self.ms_prefix.disabled = prev_disabled;
+            self.ms_prefix.l2_dir_override = prev_dir;
+            self.ms_prefix.state_ram_budget_bytes = prev_state_ram;
+            self.ms_prefix.prefix_kv_max_bytes = prev_kv_ram;
+        }
     }
 
     const ParsedGenericState = struct {
@@ -546,6 +597,14 @@ pub const GenericNativeRunner = struct {
         if (out_tokens.len == 0) return 0;
         if (slot >= MAX_BATCH_SLOTS) return error.InvalidBatchSlot;
         if (slot > 0 and !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
+        if (slot == 0 and self.pending_reset) {
+            self.pending_reset = false;
+            self.engine.resetSlot(0);
+            self.slot_tokens[0].clearRetainingCapacity();
+            self.slot_last_saved_len[0] = 0;
+            self.last_cached_tokens[0] = 0;
+            self.slot_prefill_done[0] = false;
+        }
         const sp = self.ensureSlotSpec(slot);
         if (params_opt) |params| {
             if (params.temperature > 0.0) {
@@ -589,9 +648,8 @@ pub const GenericNativeRunner = struct {
         verify_ids[0] = anchor_tok;
         @memcpy(verify_ids[1 .. 1 + n_draft], draft_toks[0..n_draft]);
 
-        const kv_before = self.engine.slot_kv_lens[slot];
         var argmax_ids: [16]i32 = undefined;
-        _ = try self.engine.forwardStepSlot(slot, verify_ids[0 .. 1 + n_draft], argmax_ids[0 .. 1 + n_draft], null);
+        _ = try self.engine.forwardStepVerifySlot(slot, verify_ids[0 .. 1 + n_draft], argmax_ids[0 .. 1 + n_draft]);
 
         var acc_len: usize = 0;
         for (0..1 + n_draft) |i| {
@@ -600,7 +658,7 @@ pub const GenericNativeRunner = struct {
             acc_len += 1;
             if (i == n_draft or pred != draft_toks[i]) break;
         }
-        self.engine.rollbackKvSlot(slot, kv_before + acc_len);
+        try self.engine.commitVerifySlot(slot, acc_len);
         if (self.useMultiSlotPaged()) try self.slot_tokens[slot].appendSlice(self.allocator, verify_ids[0..acc_len]);
         sp.recordTokens(out_tokens[0..acc_len]);
         sp.observeRound(true, n_draft, acc_len - 1);
@@ -692,7 +750,7 @@ pub const GenericNativeRunner = struct {
         }
         const AdapterSingle = adapter_mod.NativeModelAdapter(GenericNativeRunner, void, .{
             .max_batch_slots = 1,
-            .paged_kv_offload = true,
+            .paged_kv_offload = false,
             .configure_speculative = &configureSpeculativeHook,
         });
         return AdapterSingle.createVTableWithStopProtocol(allocator, runner, model_path, {}, null, null, stop_protocol, mc);
@@ -1172,4 +1230,41 @@ test "GenericNativeRunner multi-slot shared PagedKvStore cross-slot hit, hybrid 
     batch.releaseSlot(vt.ptr, 1);
     batch.releaseSlot(vt.ptr, 0);
     _ = vt.lifecycle.?.reclaimIdleMemory.?(vt.ptr);
+    // P1-1: reclaimIdleMemory must reset pending_reset slot 0 BEFORE evicting PrefixBlockTree
+    // so live_global_blocks drops to 0.
+    try std.testing.expectEqual(@as(u32, 0), runner.engine.pagedKvPtr().?.live_global_blocks);
+
+    // P0-4: speculative reject crossing a 16-token block boundary (kv_before = 12, S = 7, acc = 1)
+    // must NOT clobber committed tail rows b_tail[0..12).
+    const p12 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    try ref_r.reset();
+    const ref12_0 = try ref_r.forwardTokens(&p12, null);
+    const ref12_1 = try ref_r.forwardTokens(&.{ref12_0}, null);
+    const ref12_2 = try ref_r.forwardTokens(&.{ref12_1}, null);
+
+    try runner.reset();
+    const g12_0 = try runner.forwardTokens(&p12, null);
+    try std.testing.expectEqual(ref12_0, g12_0);
+    // Stage 7-token verify batch starting at kv_len=12 (crosses 16-token block boundary: 12+7=19),
+    // commit only acc=1 (rejecting drafts 1..6), then verify subsequent decode parity.
+    var v_ids = [_]u32{ g12_0, 31, 30, 29, 28, 27, 26 };
+    var v_arg: [7]i32 = undefined;
+    _ = try runner.engine.forwardStepVerifySlot(0, &v_ids, &v_arg);
+    try std.testing.expectEqual(@as(u32, @intCast(v_arg[0])), ref12_1);
+    try runner.engine.commitVerifySlot(0, 1);
+    try std.testing.expectEqual(@as(usize, 13), runner.engine.slot_kv_lens[0]);
+    const g12_2 = try runner.engine.forwardStepSlot(0, &.{ref12_1}, null, null);
+    try std.testing.expectEqual(ref12_2, g12_2);
+
+    // P1-11: reset() followed directly by stepSpeculative must consume pending_reset.
+    try runner.reset();
+    var step_after_reset: [16]u32 = undefined;
+    const n_after_reset = try runner.stepSpeculative(1, &step_after_reset);
+    try std.testing.expectEqual(@as(usize, 1), n_after_reset);
+    try std.testing.expectEqual(@as(usize, 1), runner.engine.slot_kv_lens[0]);
+
+    // P1-3: switching to BF16 KV dynamically degrades activeMaxSlots from 4 to 1.
+    try std.testing.expectEqual(@as(usize, GenericNativeRunner.MAX_BATCH_SLOTS), batch.activeMaxSlots.?(vt.ptr));
+    vt.lifecycle.?.configureKvQuant.?(vt.ptr, 16, 64, 8192);
+    try std.testing.expectEqual(@as(usize, 1), batch.activeMaxSlots.?(vt.ptr));
 }

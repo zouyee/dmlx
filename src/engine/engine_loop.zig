@@ -273,7 +273,8 @@ pub const EngineLoop = struct {
         const kv_policy_str = runtime_config.formatKvPolicy(&kv_buf, self.kv_bits, paged_offload);
         if (self.model.native_decode) |nd| {
             if (nd.batch) |nb| {
-                const lim = self.effectiveSpecMaxBatch(nb.max_slots);
+                const model_cap = if (nb.activeMaxSlots) |f| @min(nb.max_slots, f(self.model.ptr)) else nb.max_slots;
+                const lim = self.effectiveSpecMaxBatch(model_cap);
                 std.log.info("[Engine] Engine loop started (spec_max_batch={d}, source={s}, base_footprint={d}MB, kv_policy={s})", .{
                     lim.max_slots,
                     lim.source,
@@ -709,7 +710,8 @@ pub const EngineLoop = struct {
         const MAX_SPEC_EMIT = generation_mod.MAX_NATIVE_SPEC_EMIT;
         const SlotPhase = enum { empty, prefilling, decoding };
 
-        const spec_limit = self.effectiveSpecMaxBatch(batch.max_slots);
+        const model_cap = if (batch.activeMaxSlots) |f| @min(batch.max_slots, f(self.model.ptr)) else batch.max_slots;
+        const spec_limit = self.effectiveSpecMaxBatch(model_cap);
         const max_slots: usize = @min(spec_limit.max_slots, MAX_SPEC_BATCH);
         const allow_sampled = (batch.stepBatchSpeculativeSampled != null);
         const chunk_limit: usize = if (batch.prefillSlotChunk != null) runtime_config.chunkPrefillTokenLimitWithDefault(batch.preferred_chunk_tokens) else 0;

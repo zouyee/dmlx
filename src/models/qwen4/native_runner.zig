@@ -679,7 +679,16 @@ pub const Qwen4NativeRunner = struct {
         if (!qwen4_nv.qwen4_native_paged_kv_enabled(self.eng)) {
             return runtime_config.estimateConcurrentSlotBytesForBits(prompt.len, self.kv_quant_bits);
         }
-        const need_extra_state: usize = if (self.extra_slots[0] == null) 48 * 1024 * 1024 else 0;
+        var has_idle_alloc = false;
+        for (&self.extra_slots) |*es_opt| {
+            if (es_opt.*) |*es| {
+                if (es.active_tokens.items.len == 0) {
+                    has_idle_alloc = true;
+                    break;
+                }
+            }
+        }
+        const need_extra_state: usize = if (has_idle_alloc) 0 else 48 * 1024 * 1024;
         const cached_toks = self.prefix_store.estimateResidentPrefixTokens(prompt);
         const delta_toks = prompt.len -| cached_toks;
         const n_full = self.states.full.len;
@@ -1454,6 +1463,7 @@ pub const Qwen4NativeRunner = struct {
             };
             return;
         }
+        if (slot > self.extra_slots.len) return;
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| d.sync();
         if (self.extra_slots[slot - 1]) |*es| {
@@ -1567,6 +1577,7 @@ pub const Qwen4NativeRunner = struct {
     ) !bool {
         if (full_prompt.len == 0 or offset >= full_prompt.len) return error.EmptyTokens;
         if (slot > self.extra_slots.len) return error.InvalidBatchSlot;
+        try self.prefill_cancel.check();
         self.flushPendingPrefixSave();
 
         qwen4_nv.qwen4_native_sync(self.eng);
