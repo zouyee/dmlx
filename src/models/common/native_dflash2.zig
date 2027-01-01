@@ -17,6 +17,7 @@ const draft_tree = @import("draft_tree.zig");
 const nw = @import("native_weights.zig");
 const parallel_load = @import("parallel_load.zig");
 const state_slab = @import("state_slab.zig");
+const memory = @import("../../memory.zig");
 
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -403,7 +404,15 @@ pub const Qwen4NativeDFlash2 = struct {
                 .ds_gate_bias_f32 = &ds_gate_bias_f32,
                 .layers = &layers,
             };
-            try parallel_load.parallelFor(6, 6, &lctx, LoadCtx.runTask);
+            // On <=36 GiB Macs, quantizing a large (H>=4096, ~5 GiB BF16) drafter across
+            // 6 parallel threads spikes transient CPU heap by ~1.8 GiB, pushing the
+            // just-loaded target model into macOS VM compression and causing ~8s warmup stalls.
+            const sys_ram = memory.getSystemMemoryBytes();
+            if (sys_ram > 0 and sys_ram <= 36 * 1024 * 1024 * 1024 and cfg.hidden_size >= 4096) {
+                try parallel_load.parallelFor(6, 1, &lctx, LoadCtx.runTask);
+            } else {
+                try parallel_load.parallelFor(6, 6, &lctx, LoadCtx.runTask);
+            }
         }
 
         var ring0 = try Df2RingSlot.init(rt, cfg.num_key_value_heads, cfg.head_dim, target.subset_split > 0, false);
@@ -493,7 +502,7 @@ pub const Qwen4NativeDFlash2 = struct {
             },
             .subset_split = target.subset_split,
             .vocab_trail = target.vocab_trail,
-            .fused_obs_draft = !is_dspine,
+            .fused_obs_draft = true,
         };
         return self;
     }
@@ -834,10 +843,42 @@ pub const Qwen4NativeDFlash2 = struct {
         const ctx_len: i32 = @intCast(@min(r0.ring_fed, @as(i64, RING_CAPACITY)));
         const v_split: i32 = if (r0.use_subset) self.subset_split else 0;
         if (self.is_dspine) {
-            self.flushPendingObserve();
             const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
             var nout: df2_nv.DSpineDraftFrontOut = undefined;
-            const rc = df2_nv.dflash2_native_dspine_draft_front(
+            const rc = if (self.pending_obs_len > 0 and self.pending_obs_tap != null) blk_f: {
+                const obs_k: i32 = @intCast(self.pending_obs_len);
+                const obs_tap = self.pending_obs_tap.?;
+                const obs_rows = self.pending_obs_rows;
+                const obs_fed_start = r0.ring_fed;
+                const obs_write_start = r0.ring_write;
+                const next_fed = obs_fed_start + obs_k;
+                const next_ctx_len: i32 = @intCast(@min(next_fed, @as(i64, RING_CAPACITY)));
+                self.pending_obs_len = 0;
+                self.pending_obs_tap = null;
+                const r = df2_nv.dflash2_native_observe_and_dspine_draft_front(
+                    self.eng,
+                    obs_tap,
+                    obs_rows,
+                    &self.pending_obs_path,
+                    obs_k,
+                    obs_fed_start,
+                    obs_write_start,
+                    RING_CAPACITY,
+                    &block_ids,
+                    @intCast(next_fed),
+                    next_ctx_len,
+                    RING_CAPACITY,
+                    v_split,
+                    @intCast(p_eff),
+                    &views,
+                    &nout,
+                );
+                if (r == 0) {
+                    r0.ring_fed = next_fed;
+                    r0.ring_write = @mod(obs_write_start + obs_k, RING_CAPACITY);
+                }
+                break :blk_f r;
+            } else df2_nv.dflash2_native_dspine_draft_front(
                 self.eng,
                 &block_ids,
                 @intCast(r0.ring_fed),

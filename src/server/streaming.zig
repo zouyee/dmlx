@@ -82,20 +82,33 @@ pub fn handleStreamingCompletion(
     });
     defer router.deinit();
 
+    var sent_content = std.ArrayList(u8).empty;
+    defer sent_content.deinit(allocator);
+    var sent_reasoning = std.ArrayList(u8).empty;
+    defer sent_reasoning.deinit(allocator);
+
     const Sink = struct {
         ka: *turn_mod.KeepAlive,
         sse: *sse_mod.SSEWriter,
         chunk_buf: *std.ArrayList(u8),
+        sent_content: *std.ArrayList(u8),
+        sent_reasoning: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
         completion_id: u64,
         created: u64,
         escaped_model: []const u8,
         pub fn onReasoning(s: *@This(), text: []const u8) !void {
             s.ka.stop();
+            if (s.sent_reasoning.items.len + text.len <= structured_output.OutputStreamRouter.max_raw_capture_bytes) {
+                try s.sent_reasoning.appendSlice(s.allocator, text);
+            }
             try sendChunk(s.sse, s.chunk_buf, s.allocator, s.completion_id, s.created, s.escaped_model, "reasoning_content", text, null);
         }
         pub fn onContent(s: *@This(), text: []const u8) !void {
             s.ka.stop();
+            if (s.sent_content.items.len + text.len <= structured_output.OutputStreamRouter.max_raw_capture_bytes) {
+                try s.sent_content.appendSlice(s.allocator, text);
+            }
             try sendChunk(s.sse, s.chunk_buf, s.allocator, s.completion_id, s.created, s.escaped_model, "content", text, null);
         }
     };
@@ -103,6 +116,8 @@ pub fn handleStreamingCompletion(
         .ka = &ka,
         .sse = &sse,
         .chunk_buf = &chunk_buf,
+        .sent_content = &sent_content,
+        .sent_reasoning = &sent_reasoning,
         .allocator = allocator,
         .completion_id = completion_id,
         .created = created,
@@ -123,12 +138,24 @@ pub fn handleStreamingCompletion(
 
     if (drain.finished) {
         router.flushPending(&sink) catch return;
+        const clean_toks = openai_mod.cleanGeneratedTokens(turn.req_state, &router);
         var sent_calls = false;
         const tool_text = router.toolText();
         if (prep.has_tools and tool_text.len > 0) {
             if (tool_calling_mod.parse(allocator, tool_text, router.toolFamily()) catch null) |pr| {
                 defer pr.deinit();
                 if (pr.calls.len > 0) {
+                    openai_mod.recordAssistantTurn(
+                        allocator,
+                        state,
+                        &prep,
+                        router.rawOutput(),
+                        clean_toks,
+                        sent_content.items,
+                        sent_reasoning.items,
+                        pr.calls,
+                        "tool_calls",
+                    );
                     const calls_json = openai_mod.formatToolCallsDeltaJson(allocator, pr.calls) catch return;
                     defer allocator.free(calls_json);
                     const chunk = std.fmt.allocPrint(allocator,
@@ -141,7 +168,25 @@ pub fn handleStreamingCompletion(
             }
         }
         if (!sent_calls) {
-            if (tool_text.len > 0) sendChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "content", tool_text, null) catch return;
+            if (tool_text.len > 0) {
+                if (sent_content.items.len + tool_text.len <= structured_output.OutputStreamRouter.max_raw_capture_bytes) {
+                    sent_content.appendSlice(allocator, tool_text) catch |err| {
+                        std.log.debug("[streaming] sent_content capture failed: {}", .{err});
+                    };
+                }
+                sendChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "content", tool_text, null) catch return;
+            }
+            openai_mod.recordAssistantTurn(
+                allocator,
+                state,
+                &prep,
+                router.rawOutput(),
+                clean_toks,
+                sent_content.items,
+                sent_reasoning.items,
+                &.{},
+                drain.finish_reason,
+            );
             sendChunk(&sse, &chunk_buf, allocator, completion_id, created, escaped_model.items, "content", "", drain.finish_reason) catch return;
         }
         if (include_usage) {

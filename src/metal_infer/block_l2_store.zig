@@ -121,6 +121,7 @@ pub const BlockL2Store = struct {
     alive_count: usize = 0,
     dirty_blocks_since_flush: usize = 0,
     lru_clock: u64 = 1,
+    bound_pkv: ?*PagedKvStore = null,
 
     pub const DEFAULT_INDEX_FLUSH_BLOCK_STRIDE: usize = 64;
 
@@ -211,6 +212,7 @@ pub const BlockL2Store = struct {
     }
 
     pub fn deinit(self: *BlockL2Store) void {
+        self.bindPagedKvStore(null);
         self.flushDirtyIndex() catch |err| {
             std.log.warn("[block_l2_store] flushDirtyIndex on deinit failed: {}", .{err});
         };
@@ -306,8 +308,36 @@ pub const BlockL2Store = struct {
         }
     }
 
+    pub fn bindPagedKvStore(self: *BlockL2Store, pkv: ?*PagedKvStore) void {
+        if (self.bound_pkv) |old| {
+            if (pkv == null or old != pkv.?) old.attachL2ColdBacking(null);
+        }
+        self.bound_pkv = pkv;
+        if (pkv) |p| {
+            p.attachL2ColdBacking(.{
+                .ctx = self,
+                .readLayerBlock = readLayerBlockCb,
+            });
+        }
+    }
+
+    fn readLayerBlockCb(ctx: *anyopaque, disk_slot: u32, layer_idx: u32, dst_ptr: [*]u8, nbytes: usize) bool {
+        const self: *const BlockL2Store = @ptrCast(@alignCast(ctx));
+        if (self.data_fd < 0 or disk_slot >= self.slots.items.len) return false;
+        if (!self.slots.items[disk_slot].alive) return false;
+        if (layer_idx >= self.geom.n_layers or nbytes != self.data_bytes_per_layer) return false;
+        const off: u64 = @as(u64, disk_slot) * self.slot_stride + @as(u64, layer_idx) * self.layer_record_bytes;
+        nvme_mod.preadFullFd(self.data_fd, dst_ptr[0..nbytes], off) catch return false;
+        return true;
+    }
+
     fn removeSlot(self: *BlockL2Store, slot_idx: u32) void {
         if (slot_idx >= self.slots.items.len or !self.slots.items[slot_idx].alive) return;
+        if (self.bound_pkv) |pkv| {
+            pkv.onL2DiskSlotEvicted(slot_idx) catch |err| {
+                std.log.warn("[block_l2_store] migrate cold block on slot {d} eviction failed: {}", .{ slot_idx, err });
+            };
+        }
         self.removeFromHashBucket(slot_idx);
         const e = &self.slots.items[slot_idx];
         const parent = e.parent_slot;
@@ -696,6 +726,7 @@ pub const BlockL2Store = struct {
 
             if (self.findSlot(prev_hash, cur_hash, @intCast(bi), blk)) |existing_slot| {
                 self.slots.items[existing_slot].last_used_tick = tick;
+                pkv.markBlockL2Backed(bid, existing_slot);
                 prev_hash = cur_hash;
                 prev_slot = existing_slot;
                 stats.skipped_blocks += 1;
@@ -734,6 +765,7 @@ pub const BlockL2Store = struct {
                 self.slots.items[prev_slot].child_count += 1;
             }
             self.alive_count += 1;
+            pkv.markBlockL2Backed(bid, disk_slot);
             prev_hash = cur_hash;
             prev_slot = disk_slot;
             stats.written_blocks += 1;
@@ -857,6 +889,7 @@ pub const BlockL2Store = struct {
                 }
                 const bid = pkv.sessions[dst_slot].block_ids.items[c_start + j];
                 try self.unpackBlockAcrossLayers(pkv, bid);
+                pkv.markBlockL2Backed(bid, ds);
                 valid_in_chunk += 1;
                 bytes_read += self.slot_stride;
             }
@@ -1233,5 +1266,70 @@ test "BlockL2Store incremental save, simulated restart hybrid RAM+SSD hydrate, G
         defer l2_reopen.deinit();
         try std.testing.expectEqual(@as(usize, 4), l2_reopen.liveBlockCount());
         try std.testing.expectEqual(@as(usize, 4), l2_reopen.findLongestPrefixOnDisk(toks[0..64], 4));
+    }
+
+    // --- Test 5: Mode B reuses BlockL2Store on eviction (zero .kvbin writes) and cold-fetches bit-exact ---
+    {
+        removeDirFiles(alloc, sub_dir);
+        var geom5 = geom;
+        geom5.max_seq = 2048;
+        const one_chunk_budget = @as(usize, N_LAYERS) * geom5.chunkBytes();
+        const store = try PagedKvStore.init(alloc, dev, geom5, one_chunk_budget, null);
+        defer store.deinit();
+        store.lazy_write = true;
+        store.sink_blocks = 2;
+        store.local_blocks = 4;
+
+        var l2 = try BlockL2Store.init(alloc, base_dir, MODEL_HASH, geom5, 64 * 1024 * 1024);
+        defer l2.deinit();
+        l2.bindPagedKvStore(store);
+
+        var long_toks: [80 * BLOCK_TOKENS]u32 = undefined;
+        for (&long_toks, 0..) |*t, i| t.* = @intCast(5000 + i);
+
+        // Seal 64 blocks (fills 1 chunk) and persist to BlockL2Store.
+        try store.prepareSessionBlocksForSeal(0, 0, 64);
+        for (0..N_LAYERS) |li| {
+            const ly = &store.layers[li];
+            const blk_bytes = geom5.blockDataBytes();
+            for (0..64) |bi| {
+                const bid = store.sessions[0].block_ids.items[bi];
+                const sl = ly.records[bid].slot;
+                const dst = ly.slotHostPtr(geom5, sl);
+                @memset(dst[0..blk_bytes], @truncate(bi * 7 + li + 1));
+            }
+        }
+        try store.notifySessionBlocksSealed(0, 0, 64);
+        const s64 = try l2.saveSessionBlocks(store, 0, long_toks[0 .. 64 * BLOCK_TOKENS]);
+        try std.testing.expectEqual(@as(usize, 64), s64.written_blocks);
+        try std.testing.expect(store.nvme == null);
+
+        // Seal 16 more blocks -> evicts 16 L2-backed hot blocks per layer with ZERO .kvbin writes!
+        try store.prepareSessionBlocksForSeal(0, 64, 16);
+        try store.notifySessionBlocksSealed(0, 64, 16);
+        try std.testing.expect(store.nvme == null);
+        try std.testing.expect(store.evictions >= 16 * N_LAYERS);
+        try std.testing.expectEqual(store.evictions, store.l2_evict_reuses);
+
+        // Find one evicted cold block on layer 0 and cold-fetch it directly from BlockL2Store.
+        var cold_bi: ?u32 = null;
+        for (2..60) |bi| {
+            const bid = store.sessions[0].block_ids.items[bi];
+            if (store.layers[0].records[bid].state == .cold) {
+                cold_bi = @intCast(bi);
+                break;
+            }
+        }
+        try std.testing.expect(cold_bi != null);
+        const fetched = try store.resolveSessionColdBlocks(0, 0, &.{cold_bi.?});
+        try std.testing.expectEqual(@as(usize, 1), fetched);
+        const bid = store.sessions[0].block_ids.items[cold_bi.?];
+        const sl = store.layers[0].records[bid].slot;
+        try std.testing.expect(sl != paged_kv_mod.COLD_SENTINEL);
+        const restored = store.layers[0].slotHostPtr(geom5, sl);
+        const want_byte: u8 = @truncate(cold_bi.? * 7 + 1);
+        try std.testing.expectEqual(want_byte, restored[0]);
+        try std.testing.expectEqual(want_byte, restored[geom5.blockDataBytes() - 1]);
+        try std.testing.expect(store.nvme == null);
     }
 }

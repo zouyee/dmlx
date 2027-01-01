@@ -19,6 +19,7 @@ const metrics_mod = @import("../metrics.zig");
 const runtime_config = @import("../runtime_config.zig");
 const json_util = @import("../json_util.zig");
 const structured_output = @import("structured_output.zig");
+const response_store = @import("response_store.zig");
 const turn_mod = @import("turn.zig");
 const grammar = @import("../grammar/mod.zig");
 const jsonEscapeInto = json_util.jsonEscapeInto;
@@ -311,9 +312,11 @@ fn loadImageRef(
 pub const PreparedPrompt = struct {
     tokens: []u32, // owned
     vision: ?generation_mod.VisionData, // owned when set
+    prompt_text: ?[]u8 = null, // owned when set
 
     pub fn deinit(self: *PreparedPrompt, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
+        if (self.prompt_text) |pt| allocator.free(pt);
         if (self.vision) |*v| v.deinit(allocator);
     }
 };
@@ -422,8 +425,10 @@ pub fn preparePrompt(
     defer ex.deinit(allocator);
 
     if (ex.images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, null, ex.effort, emptyThinkOverride(req));
-        return .{ .tokens = tokens, .vision = null };
+        var prompt_text: ?[]u8 = null;
+        errdefer if (prompt_text) |pt| allocator.free(pt);
+        const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, null, ex.effort, emptyThinkOverride(req), &prompt_text);
+        return .{ .tokens = tokens, .vision = null, .prompt_text = prompt_text };
     }
 
     const vops = state.vtable.vision orelse return error.VisionNotSupported;
@@ -434,10 +439,12 @@ pub fn preparePrompt(
     const inserts = try buildVisionInserts(allocator, req.messages.len, ex.img_counts, proc.data.blocks, vops.block_format);
     defer freeVisionInserts(allocator, inserts);
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, inserts, ex.effort, emptyThinkOverride(req));
+    var prompt_text: ?[]u8 = null;
+    errdefer if (prompt_text) |pt| allocator.free(pt);
+    const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, inserts, ex.effort, emptyThinkOverride(req), &prompt_text);
     errdefer allocator.free(tokens);
     try vision_prompt.validatePadCount(tokens, vops.image_token_id, proc.n_pads);
-    return .{ .tokens = tokens, .vision = proc.data };
+    return .{ .tokens = tokens, .vision = proc.data, .prompt_text = prompt_text };
 }
 
 /// Per-image pad count from its merge-divided grid (t * h_merge * w_merge).
@@ -508,7 +515,7 @@ pub fn countPromptTokens(
     defer ex.deinit(allocator);
 
     if (ex.images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, null, ex.effort, emptyThinkOverride(req));
+        const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, null, ex.effort, emptyThinkOverride(req), null);
         defer allocator.free(tokens);
         return tokens.len;
     }
@@ -527,7 +534,7 @@ pub fn countPromptTokens(
     const inserts = try buildVisionInsertsFromPads(allocator, req.messages.len, ex.img_counts, pads, vops.block_format);
     defer freeVisionInserts(allocator, inserts);
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, inserts, ex.effort, emptyThinkOverride(req));
+    const tokens = try tokenizeMessages(allocator, state, req.messages, ex.texts, extra_system, inserts, ex.effort, emptyThinkOverride(req), null);
     defer allocator.free(tokens);
     return tokens.len;
 }
@@ -564,6 +571,27 @@ fn parseToolCallArgs(
 /// tool format: role=tool messages become user turns wrapping their content
 /// in <tool_response>, and assistant tool_calls are re-rendered as native
 /// <tool_call><function=...> blocks.
+fn extractMessageCalls(
+    tc_opt: ?std.json.Value,
+    buf: []response_store.AssistantTurnCall,
+) []const response_store.AssistantTurnCall {
+    const tc = tc_opt orelse return &.{};
+    if (tc != .array) return &.{};
+    var n: usize = 0;
+    for (tc.array.items) |call| {
+        if (n >= buf.len) break;
+        if (call != .object) continue;
+        const cid = call.object.get("id") orelse continue;
+        const fn_v = call.object.get("function") orelse continue;
+        if (cid != .string or fn_v != .object) continue;
+        const name_v = fn_v.object.get("name") orelse continue;
+        if (name_v != .string) continue;
+        buf[n] = .{ .id = cid.string, .name = name_v.string };
+        n += 1;
+    }
+    return buf[0..n];
+}
+
 fn tokenizeMessages(
     allocator: std.mem.Allocator,
     state: *ServerState,
@@ -573,8 +601,12 @@ fn tokenizeMessages(
     vision: ?[]const []const u8,
     reasoning_effort: ?[]const u8,
     empty_think_override: ?bool,
+    prompt_text_out: ?*?[]u8,
 ) ![]u32 {
     const family = toolFamily(state, state.model_name);
+    const has_tools = extra_system != null;
+    const turn_thinking_off = isThinkingDisabledWith(state, empty_think_override, reasoning_effort, has_tools);
+    const tpl_tag: u8 = @intFromEnum(state.chat_template.template_type);
     var messages = std.ArrayList(tokenizer_mod.ChatMessage).empty;
     defer messages.deinit(allocator);
     var owned = std.ArrayList([]const u8).empty;
@@ -619,9 +651,34 @@ fn tokenizeMessages(
                 content = merged;
             }
         }
+        var raw_assistant_body: []const u8 = "";
+        var has_msg_calls = false;
+        if (std.mem.eql(u8, role, "assistant")) {
+            var call_buf: [16]response_store.AssistantTurnCall = undefined;
+            const calls = extractMessageCalls(req_messages[i].tool_calls, &call_buf);
+            has_msg_calls = calls.len > 0;
+            const prev_was_tool = i > 0 and std.mem.eql(u8, req_messages[i - 1].role, "tool");
+            const trimmed_content = std.mem.trim(u8, content, " \t\n\r");
+            const trimmed_reasoning = std.mem.trim(u8, req_messages[i].reasoning_content orelse "", " \t\n\r");
+            if (try state.response_store.lookupAssistantTurn(allocator, .{
+                .template_tag = tpl_tag,
+                .thinking_off = turn_thinking_off,
+                .has_tools = has_tools,
+                .prev_was_tool = prev_was_tool,
+                .trimmed_content = trimmed_content,
+                .trimmed_reasoning = trimmed_reasoning,
+                .calls = calls,
+            })) |cached_raw| {
+                owned.append(allocator, cached_raw) catch |err| {
+                    allocator.free(cached_raw);
+                    return err;
+                };
+                raw_assistant_body = cached_raw;
+            }
+        }
         var name: []const u8 = "";
         var call_blocks: []const u8 = "";
-        if (family == .inkling or family == .gemma4 or family == .muse_glimmer) {
+        if (raw_assistant_body.len == 0 and (family == .inkling or family == .gemma4 or family == .muse_glimmer)) {
             if (std.mem.eql(u8, role, "tool")) {
                 name = req_messages[i].name orelse
                     (if (req_messages[i].tool_call_id) |tid| tool_id_names.get(tid) else null) orelse "";
@@ -654,7 +711,7 @@ fn tokenizeMessages(
                 }
             }
         }
-        if (family == .qwen) {
+        if (raw_assistant_body.len == 0 and family == .qwen) {
             if (std.mem.eql(u8, role, "tool") and state.chat_template.template_type != .qwen4) {
                 const wrapped = try std.fmt.allocPrint(allocator, "<tool_response>\n{s}\n</tool_response>", .{content});
                 owned.append(allocator, wrapped) catch |err| {
@@ -698,9 +755,19 @@ fn tokenizeMessages(
             .name = name,
             .reasoning_content = req_messages[i].reasoning_content orelse "",
             .tool_calls = call_blocks,
+            .raw_assistant_body = raw_assistant_body,
+            .has_tool_calls = has_msg_calls,
         });
     }
     const prompt_text = try state.chat_template.applyWithOptions(messages.items, true, reasoning_effort, empty_think_override);
+    if (prompt_text_out) |out_slot| {
+        const tokens = tokenizeWithPrefixReuse(allocator, state, prompt_text) catch |err| {
+            allocator.free(prompt_text);
+            return err;
+        };
+        out_slot.* = @constCast(prompt_text);
+        return tokens;
+    }
     defer allocator.free(prompt_text);
     return tokenizeWithPrefixReuse(allocator, state, prompt_text);
 }
@@ -850,7 +917,6 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     }
     errdefer allocator.free(tokens);
 
-    // Allocate cache copy outside the mutex; skip caching single entries larger than budget.
     const cache_alloc = std.heap.c_allocator;
     const new_bytes = prompt_text.len + tokens.len * @sizeOf(u32);
     if (new_bytes > token_prefix_max_bytes) return tokens;
@@ -859,7 +925,20 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
         cache_alloc.free(p_copy);
         return tokens;
     };
+    insertTokenPrefixOwned(p_copy, t_copy, req_head_hash, hit, hit_id, null);
+    return tokens;
+}
 
+fn insertTokenPrefixOwned(
+    p_copy: []u8,
+    t_copy: []u32,
+    head_hash: u64,
+    hit: ?usize,
+    hit_id: u64,
+    replace_exact_prefix: ?[]const u8,
+) void {
+    const cache_alloc = std.heap.c_allocator;
+    const new_bytes = p_copy.len + t_copy.len * @sizeOf(u32);
     var evicted: [token_prefix_cap]?TokenPrefixEntry = .{null} ** token_prefix_cap;
     var n_evicted: usize = 0;
     tpLock();
@@ -870,7 +949,7 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
     // so multi-turn agent histories don't fill all 16 slots with nested prefixes.
     for (&token_prefix_cache, 0..) |*e, i| {
         if (e.*) |ent| {
-            if (ent.prompt.len == prompt_text.len and ent.head_hash == req_head_hash and std.mem.eql(u8, ent.prompt, prompt_text)) {
+            if (ent.prompt.len == p_copy.len and ent.head_hash == head_hash and std.mem.eql(u8, ent.prompt, p_copy)) {
                 slot = i;
                 found = true;
                 break;
@@ -878,9 +957,22 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
         }
     }
     if (!found) {
+        if (replace_exact_prefix) |anc| {
+            for (&token_prefix_cache, 0..) |*e, i| {
+                if (e.*) |ent| {
+                    if (ent.prompt.len == anc.len and std.mem.eql(u8, ent.prompt, anc)) {
+                        slot = i;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!found) {
         if (hit) |hi| {
             if (token_prefix_cache[hi]) |ent| {
-                if (ent.id == hit_id and ent.prompt.len < prompt_text.len) {
+                if (ent.id == hit_id and ent.prompt.len < p_copy.len) {
                     slot = hi;
                     found = true;
                 }
@@ -930,7 +1022,7 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
         .id = token_prefix_next_id,
         .prompt = p_copy,
         .tokens = t_copy,
-        .head_hash = req_head_hash,
+        .head_hash = head_hash,
         .last_access = token_prefix_access,
     };
     token_prefix_bytes += new_bytes;
@@ -942,7 +1034,105 @@ pub fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState
             cache_alloc.free(ent.tokens);
         }
     }
-    return tokens;
+}
+
+/// Extend `token_prefix_cache` with `(prompt_text ++ raw_generated -> prompt_tokens ++ gen_tokens)`
+/// so follow-up turns match the decode-end KV snapshot token-for-token with zero BPE seam drift.
+fn registerGeneratedTokenPrefix(
+    prompt_text: []const u8,
+    prompt_tokens: []const u32,
+    raw_generated: []const u8,
+    gen_tokens: []const u32,
+) void {
+    if (prompt_text.len == 0 or raw_generated.len == 0 or gen_tokens.len == 0) return;
+    const total_text = prompt_text.len + raw_generated.len;
+    const total_toks = prompt_tokens.len + gen_tokens.len;
+    if (total_text + total_toks * @sizeOf(u32) > token_prefix_max_bytes) return;
+
+    const cache_alloc = std.heap.c_allocator;
+    const p_copy = cache_alloc.alloc(u8, total_text) catch return;
+    const t_copy = cache_alloc.alloc(u32, total_toks) catch {
+        cache_alloc.free(p_copy);
+        return;
+    };
+    @memcpy(p_copy[0..prompt_text.len], prompt_text);
+    @memcpy(p_copy[prompt_text.len..], raw_generated);
+    @memcpy(t_copy[0..prompt_tokens.len], prompt_tokens);
+    @memcpy(t_copy[prompt_tokens.len..], gen_tokens);
+    insertTokenPrefixOwned(p_copy, t_copy, promptHeadHash(p_copy), null, 0, prompt_text);
+}
+
+/// Slice generated tokens matching the detokenized `raw_output` (excluding any
+/// trailing engine stop token, or using router-tracked tokens on early stop).
+pub fn cleanGeneratedTokens(
+    req_state: *const engine.RequestState,
+    router: ?*const structured_output.OutputStreamRouter,
+) []const u32 {
+    if (router) |r| {
+        if (r.early_stopped) return r.routedTokens();
+    }
+    var toks = req_state.generated_tokens.items;
+    if (toks.len > 0 and generation_mod.isStopToken(toks[toks.len - 1], req_state.stop_tokens)) {
+        toks = toks[0 .. toks.len - 1];
+    }
+    return toks;
+}
+
+/// Record a cleanly completed assistant turn in `state.response_store` and
+/// extend `token_prefix_cache` with the exact generated token IDs.
+pub fn recordAssistantTurn(
+    allocator: std.mem.Allocator,
+    state: *ServerState,
+    prep: *const PreparedChatTurn,
+    raw_generated: []const u8,
+    gen_tokens: []const u32,
+    content_text: []const u8,
+    reasoning_text: []const u8,
+    calls: []const tool_calling_mod.ToolCall,
+    finish_reason: []const u8,
+) void {
+    const clean_finish = std.mem.eql(u8, finish_reason, "stop") or
+        std.mem.eql(u8, finish_reason, "tool_calls") or
+        std.mem.eql(u8, finish_reason, "end_turn");
+    if (!clean_finish or raw_generated.len == 0 or raw_generated.len > response_store.max_assistant_turn_bytes) return;
+
+    const raw_body = (state.chat_template.buildRawAssistantBody(
+        allocator,
+        raw_generated,
+        prep.thinking_off,
+        prep.has_tools,
+        prep.prev_was_tool,
+    ) catch |err| {
+        std.log.debug("[openai] buildRawAssistantBody failed: {}", .{err});
+        return;
+    }) orelse return;
+    defer allocator.free(raw_body);
+
+    var call_buf: [16]response_store.AssistantTurnCall = undefined;
+    const n_calls = @min(calls.len, call_buf.len);
+    for (calls[0..n_calls], 0..) |c, idx| {
+        call_buf[idx] = .{ .id = c.id, .name = c.function.name };
+    }
+
+    state.response_store.putAssistantTurn(.{
+        .template_tag = @intFromEnum(state.chat_template.template_type),
+        .thinking_off = prep.thinking_off,
+        .has_tools = prep.has_tools,
+        .prev_was_tool = prep.prev_was_tool,
+        .trimmed_content = std.mem.trim(u8, content_text, " \t\n\r"),
+        .trimmed_reasoning = std.mem.trim(u8, reasoning_text, " \t\n\r"),
+        .calls = call_buf[0..n_calls],
+    }, raw_body) catch |err| {
+        std.log.debug("[openai] putAssistantTurn failed: {}", .{err});
+    };
+
+    if (!prep.has_stop_strings and gen_tokens.len > 0) {
+        if (prep.prepared.prompt_text) |pt| {
+            if (state.chat_template.stripTrailingStopMarker(raw_generated).len == raw_generated.len) {
+                registerGeneratedTokenPrefix(pt, prep.prepared.tokens, raw_generated, gen_tokens);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------
@@ -1036,6 +1226,8 @@ pub const PreparedChatTurn = struct {
     has_tools: bool,
     family: tool_calling_mod.ModelFamily,
     thinking_off: bool,
+    prev_was_tool: bool,
+    has_stop_strings: bool,
 
     pub fn deinit(self: *PreparedChatTurn, allocator: std.mem.Allocator) void {
         if (self.guided_schema) |s| allocator.free(s);
@@ -1109,6 +1301,8 @@ pub fn prepareChatTurn(
         .guided_frame = guidedFrame(state),
         .vision = prepared.vision,
     });
+    const prev_was_tool = req.messages.len > 0 and std.mem.eql(u8, req.messages[req.messages.len - 1].role, "tool");
+    const has_stop_strings = if (req.stop) |s| s.len > 0 else false;
     return .{ .ok = .{
         .prepared = prepared,
         .guided_schema = guided_schema,
@@ -1116,6 +1310,8 @@ pub fn prepareChatTurn(
         .has_tools = has_tools,
         .family = family,
         .thinking_off = thinking_off,
+        .prev_was_tool = prev_was_tool,
+        .has_stop_strings = has_stop_strings,
     } };
 }
 
@@ -1203,6 +1399,7 @@ pub fn executeChatCompletion(
     const reasoning_owned: ?[]u8 = if (split.reasoning.len > 0) try allocator.dupe(u8, split.reasoning) else null;
     errdefer if (reasoning_owned) |r| allocator.free(r);
 
+    const clean_toks: []const u32 = if (collected.early_stopped) &.{} else cleanGeneratedTokens(req_state, null);
     if (prep.has_tools) {
         if (try tool_calling_mod.parse(allocator, split.tool, prep.family)) |parse_result| {
             if (parse_result.calls.len > 0) {
@@ -1211,6 +1408,17 @@ pub fn executeChatCompletion(
                     try allocator.dupe(u8, split.content)
                 else
                     null;
+                recordAssistantTurn(
+                    allocator,
+                    state,
+                    &prep,
+                    collected.text,
+                    clean_toks,
+                    split.content,
+                    split.reasoning,
+                    parse_result.calls,
+                    "tool_calls",
+                );
                 return .{ .ok = .{
                     .created = created,
                     .model = model_owned,
@@ -1232,6 +1440,17 @@ pub fn executeChatCompletion(
         try std.mem.concat(allocator, u8, &.{ split.content, split.tool })
     else
         try allocator.dupe(u8, split.content);
+    recordAssistantTurn(
+        allocator,
+        state,
+        &prep,
+        collected.text,
+        clean_toks,
+        content_owned,
+        split.reasoning,
+        &.{},
+        collected.finish_reason,
+    );
     return .{ .ok = .{
         .created = created,
         .model = model_owned,

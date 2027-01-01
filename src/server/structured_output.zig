@@ -428,6 +428,12 @@ pub const OutputStreamRouter = struct {
     think_filter: QwenThinkFilter,
     tool_filter: ToolMarkerFilter,
     early_stopped: bool = false,
+    raw_output: std.ArrayList(u8) = .empty,
+    raw_tokens: std.ArrayList(u32) = .empty,
+    raw_overflow: bool = false,
+
+    pub const max_raw_capture_bytes: usize = 128 * 1024;
+    pub const max_raw_capture_tokens: usize = 32 * 1024;
 
     pub fn init(allocator: std.mem.Allocator, opts: Options) OutputStreamRouter {
         var sp = StructuredSplitter.initForProtocol(allocator, opts.protocol, opts.family);
@@ -451,12 +457,40 @@ pub const OutputStreamRouter = struct {
         if (self.structured) |*sp| sp.deinit();
         self.think_filter.deinit();
         self.tool_filter.deinit();
+        self.raw_output.deinit(self.allocator);
+        self.raw_tokens.deinit(self.allocator);
+    }
+
+    pub fn rawOutput(self: *const OutputStreamRouter) []const u8 {
+        if (self.raw_overflow) return "";
+        return self.raw_output.items;
+    }
+
+    pub fn routedTokens(self: *const OutputStreamRouter) []const u32 {
+        if (self.raw_overflow) return &.{};
+        return self.raw_tokens.items;
     }
 
     /// Feed one engine `TokenEvent` through active splitters/filters.
     /// Returns `true` when the turn is terminal (final event or tool-EOM early stop).
     pub fn feedEvent(self: *OutputStreamRouter, e: *const engine.TokenEvent, sink: anytype) !bool {
         const raw = e.text();
+        if (!self.raw_overflow) {
+            if (raw.len > 0) {
+                if (self.raw_output.items.len + raw.len <= max_raw_capture_bytes) {
+                    try self.raw_output.appendSlice(self.allocator, raw);
+                } else {
+                    self.raw_overflow = true;
+                }
+            }
+            if (!self.raw_overflow and !e.is_final) {
+                if (self.raw_tokens.items.len < max_raw_capture_tokens) {
+                    try self.raw_tokens.append(self.allocator, e.token_id);
+                } else {
+                    self.raw_overflow = true;
+                }
+            }
+        }
         if (self.structured) |*sp| {
             const r0 = sp.reasoning().len;
             const c0 = sp.content().len;

@@ -183,7 +183,7 @@ pub const MultiSlotPrefixManager = struct {
     prefix_kv_max_bytes: usize = 0,
 
     pub fn splitRamBudget(total_bytes: usize) struct { state_bytes: usize, kv_bytes: usize } {
-        const state_bytes = total_bytes / 2;
+        const state_bytes = (total_bytes * 55) / 100;
         return .{
             .state_bytes = state_bytes,
             .kv_bytes = total_bytes -| state_bytes,
@@ -266,6 +266,7 @@ pub const MultiSlotPrefixManager = struct {
             self.block_tree = null;
         }
         if (self.block_l2) |*bl2| {
+            bl2.bindPagedKvStore(null);
             bl2.deinit();
             self.block_l2 = null;
         }
@@ -327,6 +328,7 @@ pub const MultiSlotPrefixManager = struct {
         self.disabled = true;
         self.l2_enabled = false;
         if (self.block_l2) |*bl2| {
+            bl2.bindPagedKvStore(null);
             bl2.deinit();
             self.block_l2 = null;
         }
@@ -371,6 +373,9 @@ pub const MultiSlotPrefixManager = struct {
                 std.log.warn("[{s}] BlockL2Store init failed (continuing RAM-only): {}", .{ tag, err });
                 break :blk_err null;
             };
+        }
+        if (self.block_l2) |*bl2| {
+            bl2.bindPagedKvStore(pkv);
         }
         if (self.state_cache == null) {
             const l2_cfg: ?state_cache_mod.L2Config = if (self.l2_enabled)
@@ -447,10 +452,12 @@ pub const MultiSlotPrefixManager = struct {
 
         const is_sys = (opts.flags & state_cache_mod.FLAG_SYSTEM_BOUNDARY) != 0;
         const l2_stride = effectiveL2StateStride(payload.len);
+        const min_hits = runtime_config.prefixL2MinHits();
         const want_l2: bool = blk_l2: {
             if (!opts.persist_l2 or self.block_l2 == null or tokens.len < 256) break :blk_l2 false;
             if (is_sys or l2_stride == 0) break :blk_l2 true;
             const sc = &(self.state_cache orelse break :blk_l2 true);
+            if (min_hits > 1 and sc.maxAncestorRamHits(tokens) < min_hits - 1) break :blk_l2 false;
             const disk_pfx = sc.longestDiskBackedPrefix(tokens);
             // Always persist a fresh session's first boundary (`disk_pfx == 0`), then gate
             // subsequent rolling checkpoints on `l2_stride` tokens to avoid per-turn SSD wear.
@@ -664,7 +671,7 @@ test "MultiSlotPrefixManager splits RAM budget and estimates delta admission byt
     var mgr = MultiSlotPrefixManager.init(alloc, 0xABCD_1234, false, 477 * 1024 * 1024, 16);
     defer mgr.deinit(null);
 
-    try std.testing.expectEqual(@as(usize, (477 * 1024 * 1024) / 2), mgr.state_ram_budget_bytes);
+    try std.testing.expectEqual(@as(usize, (477 * 1024 * 1024 * 55) / 100), mgr.state_ram_budget_bytes);
     try std.testing.expectEqual(@as(usize, 477 * 1024 * 1024), mgr.state_ram_budget_bytes + mgr.prefix_kv_max_bytes);
 
     var prompt: [100]u32 = undefined;
@@ -681,7 +688,7 @@ test "MultiSlotPrefixManager splits RAM budget and estimates delta admission byt
     mgr.configure(256, null);
     try std.testing.expect(!mgr.isDisabled());
     try std.testing.expect(!mgr.l2_enabled);
-    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), mgr.state_ram_budget_bytes);
+    try std.testing.expectEqual(@as(usize, (256 * 1024 * 1024 * 55) / 100), mgr.state_ram_budget_bytes);
 
     // Manager initialized with 0 MB + l2=false (e.g. DMLX_PREFIX_CACHE_MB=0) can be
     // re-enabled by CLI `--prefix-cache-mb 512`, and an L2-configured manager restores L2.
@@ -716,7 +723,7 @@ test "MultiSlotPrefixManager splits RAM budget and estimates delta admission byt
     try std.testing.expect(!l2_mgr.isDisabled());
     try std.testing.expect(!l2_mgr.l2_enabled);
     try std.testing.expect(!l2_mgr.l2_configured);
-    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), l2_mgr.state_ram_budget_bytes);
+    try std.testing.expectEqual(@as(usize, (64 * 1024 * 1024 * 55) / 100), l2_mgr.state_ram_budget_bytes);
 }
 
 test "MultiSlotPrefixManager.restoreBoundary sets session committed tokens before tail unpack on non-16-aligned prefix" {

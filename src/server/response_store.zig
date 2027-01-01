@@ -15,6 +15,71 @@
 const std = @import("std");
 
 pub const max_entries: usize = 256;
+pub const max_assistant_turns: usize = 64;
+pub const max_assistant_turn_bytes: usize = 128 * 1024;
+
+pub const AssistantTurnCall = struct {
+    id: []const u8,
+    name: []const u8,
+};
+
+pub const AssistantTurnKey = struct {
+    template_tag: u8,
+    thinking_off: bool,
+    has_tools: bool,
+    prev_was_tool: bool,
+    trimmed_content: []const u8,
+    trimmed_reasoning: []const u8,
+    calls: []const AssistantTurnCall,
+};
+
+const AssistantTurnEntry = struct {
+    template_tag: u8,
+    thinking_off: bool,
+    has_tools: bool,
+    prev_was_tool: bool,
+    call_count: u16,
+    call_sig_hash: u64,
+    first_call_id: []u8,
+    content_hash: u64,
+    trimmed_content: []u8,
+    reasoning_hash: u64,
+    raw_body: []u8,
+
+    fn deinit(self: AssistantTurnEntry, allocator: std.mem.Allocator) void {
+        if (self.first_call_id.len > 0) allocator.free(self.first_call_id);
+        if (self.trimmed_content.len > 0) allocator.free(self.trimmed_content);
+        allocator.free(self.raw_body);
+    }
+};
+
+fn fnv1a(bytes: []const u8) u64 {
+    var h: u64 = 14695981039346656037;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 1099511628211;
+    }
+    return h;
+}
+
+fn hashCalls(calls: []const AssistantTurnCall) u64 {
+    var h: u64 = 14695981039346656037;
+    for (calls) |c| {
+        for (c.id) |b| {
+            h ^= b;
+            h *%= 1099511628211;
+        }
+        h ^= 0xff;
+        h *%= 1099511628211;
+        for (c.name) |b| {
+            h ^= b;
+            h *%= 1099511628211;
+        }
+        h ^= 0xfe;
+        h *%= 1099511628211;
+    }
+    return h;
+}
 
 pub const ResponseStore = struct {
     allocator: std.mem.Allocator,
@@ -24,6 +89,8 @@ pub const ResponseStore = struct {
     /// reference the same owned id copies as `map` keys.
     order: std.ArrayList([]u8),
     order_head: usize = 0,
+    /// Bounded FIFO cache of raw assistant turns for lossless KV prefix continuation.
+    assistant_turns: std.ArrayList(AssistantTurnEntry),
 
     pub fn init(allocator: std.mem.Allocator) ResponseStore {
         return .{
@@ -31,6 +98,7 @@ pub const ResponseStore = struct {
             .map = std.StringHashMap([]u8).init(allocator),
             .order = std.ArrayList([]u8).empty,
             .order_head = 0,
+            .assistant_turns = std.ArrayList(AssistantTurnEntry).empty,
         };
     }
 
@@ -42,6 +110,8 @@ pub const ResponseStore = struct {
         }
         self.map.deinit();
         self.order.deinit(self.allocator);
+        for (self.assistant_turns.items) |ent| ent.deinit(self.allocator);
+        self.assistant_turns.deinit(self.allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
@@ -121,6 +191,86 @@ pub const ResponseStore = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.map.count();
+    }
+
+    /// Record a completed assistant turn's verbatim rendered body so follow-up
+    /// requests that strip reasoning_content or reformat tool-call JSON still
+    /// reproduce the exact KV prefix saved at decode-end.
+    pub fn putAssistantTurn(self: *ResponseStore, key: AssistantTurnKey, raw_body: []const u8) !void {
+        if (raw_body.len == 0 or raw_body.len > max_assistant_turn_bytes) return;
+        if (key.calls.len == 0 and key.trimmed_content.len == 0) return;
+        if (key.calls.len > std.math.maxInt(u16)) return;
+
+        const first_call_id: []u8 = if (key.calls.len > 0) try self.allocator.dupe(u8, key.calls[0].id) else &.{};
+        errdefer if (first_call_id.len > 0) self.allocator.free(first_call_id);
+        // Tool turns are keyed uniquely by server-generated random call IDs;
+        // only prose turns store trimmed_content for exact comparison.
+        const trimmed_content: []u8 = if (key.calls.len == 0) try self.allocator.dupe(u8, key.trimmed_content) else &.{};
+        errdefer if (trimmed_content.len > 0) self.allocator.free(trimmed_content);
+        const raw_copy = try self.allocator.dupe(u8, raw_body);
+        errdefer self.allocator.free(raw_copy);
+
+        const entry = AssistantTurnEntry{
+            .template_tag = key.template_tag,
+            .thinking_off = key.thinking_off,
+            .has_tools = key.has_tools,
+            .prev_was_tool = key.prev_was_tool,
+            .call_count = @intCast(key.calls.len),
+            .call_sig_hash = if (key.calls.len > 0) hashCalls(key.calls) else 0,
+            .first_call_id = first_call_id,
+            .content_hash = if (key.calls.len == 0) fnv1a(key.trimmed_content) else 0,
+            .trimmed_content = trimmed_content,
+            .reasoning_hash = if (key.trimmed_reasoning.len > 0) fnv1a(key.trimmed_reasoning) else 0,
+            .raw_body = raw_copy,
+        };
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        if (self.assistant_turns.items.len >= max_assistant_turns) {
+            const oldest = self.assistant_turns.orderedRemove(0);
+            oldest.deinit(self.allocator);
+        }
+        try self.assistant_turns.append(self.allocator, entry);
+    }
+
+    /// Look up the most recent matching verbatim assistant body (caller frees).
+    pub fn lookupAssistantTurn(
+        self: *ResponseStore,
+        allocator: std.mem.Allocator,
+        key: AssistantTurnKey,
+    ) !?[]u8 {
+        if (key.calls.len == 0 and key.trimmed_content.len == 0) return null;
+        if (key.calls.len > std.math.maxInt(u16)) return null;
+
+        const want_calls: u16 = @intCast(key.calls.len);
+        const want_call_hash = if (want_calls > 0) hashCalls(key.calls) else 0;
+        const want_content_hash = if (want_calls == 0) fnv1a(key.trimmed_content) else 0;
+        const want_reasoning_hash = if (key.trimmed_reasoning.len > 0) fnv1a(key.trimmed_reasoning) else 0;
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        var i = self.assistant_turns.items.len;
+        while (i > 0) {
+            i -= 1;
+            const ent = self.assistant_turns.items[i];
+            if (ent.template_tag != key.template_tag) continue;
+            if (ent.thinking_off != key.thinking_off) continue;
+            if (ent.has_tools != key.has_tools) continue;
+            if (ent.prev_was_tool != key.prev_was_tool) continue;
+            if (ent.call_count != want_calls) continue;
+            if (want_calls > 0) {
+                if (ent.call_sig_hash != want_call_hash) continue;
+                if (!std.mem.eql(u8, ent.first_call_id, key.calls[0].id)) continue;
+            } else {
+                if (ent.content_hash != want_content_hash) continue;
+                if (!std.mem.eql(u8, ent.trimmed_content, key.trimmed_content)) continue;
+                if (want_reasoning_hash != 0 and ent.reasoning_hash != want_reasoning_hash) continue;
+            }
+            return try allocator.dupe(u8, ent.raw_body);
+        }
+        return null;
     }
 };
 
@@ -211,4 +361,104 @@ test "extractResponseId pulls the id from the request line" {
     );
     try std.testing.expect(extractResponseId("GET /v1/responses/ HTTP/1.1", "GET /v1/responses/") == null);
     try std.testing.expect(extractResponseId("POST /v1/responses HTTP/1.1", "GET /v1/responses/") == null);
+}
+
+test "AssistantTurnCache matches tool calls by id+name, prose with stripped reasoning, and evicts FIFO" {
+    const allocator = std.testing.allocator;
+    var store = ResponseStore.init(allocator);
+    defer store.deinit();
+
+    const calls = [_]AssistantTurnCall{.{ .id = "call_deadbeef", .name = "bash" }};
+    try store.putAssistantTurn(.{
+        .template_tag = 2,
+        .thinking_off = false,
+        .has_tools = true,
+        .prev_was_tool = false,
+        .trimmed_content = "",
+        .trimmed_reasoning = "check files",
+        .calls = &calls,
+    }, "<|im_start|>assistant\n<think>check files</think><tool_call>...</tool_call>");
+
+    // Lookup succeeds even when client strips reasoning_content.
+    const hit = (try store.lookupAssistantTurn(allocator, .{
+        .template_tag = 2,
+        .thinking_off = false,
+        .has_tools = true,
+        .prev_was_tool = false,
+        .trimmed_content = "",
+        .trimmed_reasoning = "",
+        .calls = &calls,
+    })).?;
+    defer allocator.free(hit);
+    try std.testing.expectEqualStrings("<|im_start|>assistant\n<think>check files</think><tool_call>...</tool_call>", hit);
+
+    // Different template_tag or call_id misses.
+    try std.testing.expect((try store.lookupAssistantTurn(allocator, .{
+        .template_tag = 1,
+        .thinking_off = false,
+        .has_tools = true,
+        .prev_was_tool = false,
+        .trimmed_content = "",
+        .trimmed_reasoning = "",
+        .calls = &calls,
+    })) == null);
+
+    // Prose turn: matches when client strips reasoning, rejects mismatched explicit reasoning.
+    try store.putAssistantTurn(.{
+        .template_tag = 2,
+        .thinking_off = false,
+        .has_tools = false,
+        .prev_was_tool = false,
+        .trimmed_content = "All done.",
+        .trimmed_reasoning = "verified",
+        .calls = &.{},
+    }, "<|im_start|>assistant\n<think>verified</think>All done.");
+
+    const prose_hit = (try store.lookupAssistantTurn(allocator, .{
+        .template_tag = 2,
+        .thinking_off = false,
+        .has_tools = false,
+        .prev_was_tool = false,
+        .trimmed_content = "All done.",
+        .trimmed_reasoning = "",
+        .calls = &.{},
+    })).?;
+    defer allocator.free(prose_hit);
+    try std.testing.expectEqualStrings("<|im_start|>assistant\n<think>verified</think>All done.", prose_hit);
+
+    try std.testing.expect((try store.lookupAssistantTurn(allocator, .{
+        .template_tag = 2,
+        .thinking_off = false,
+        .has_tools = false,
+        .prev_was_tool = false,
+        .trimmed_content = "All done.",
+        .trimmed_reasoning = "different thought",
+        .calls = &.{},
+    })) == null);
+
+    // FIFO eviction past max_assistant_turns.
+    for (0..max_assistant_turns + 4) |i| {
+        const cid = try std.fmt.allocPrint(allocator, "call_{d}", .{i});
+        defer allocator.free(cid);
+        const c = [_]AssistantTurnCall{.{ .id = cid, .name = "t" }};
+        try store.putAssistantTurn(.{
+            .template_tag = 2,
+            .thinking_off = false,
+            .has_tools = true,
+            .prev_was_tool = false,
+            .trimmed_content = "",
+            .trimmed_reasoning = "",
+            .calls = &c,
+        }, "body");
+    }
+    try std.testing.expectEqual(@as(usize, max_assistant_turns), store.assistant_turns.items.len);
+    try std.testing.expect((try store.lookupAssistantTurn(allocator, .{
+        .template_tag = 2,
+        .thinking_off = false,
+        .has_tools = true,
+        .prev_was_tool = false,
+        .trimmed_content = "",
+        .trimmed_reasoning = "",
+        .calls = &calls,
+    })) == null);
 }

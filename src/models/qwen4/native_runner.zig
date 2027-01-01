@@ -1184,7 +1184,7 @@ pub const Qwen4NativeRunner = struct {
                 const n_act = self.active_tokens.items.len;
                 const recent = self.active_tokens.items[n_act -| 64..n_act];
                 const vs = spec_common.selectVocabSplit(anchor_tok, recent);
-                break :blk_vs if (vs > 0) @intCast(spec_common.vocab_split_slow) else 0;
+                break :blk_vs if (vs > 0) @intCast(vs) else 0;
             };
             var ds2_toks: [7]u32 = undefined;
             const pkv_opt = if (qwen4_nv.qwen4_native_paged_kv_active(self.eng)) qwen4_nv.qwen4_native_paged_kv_ptr(self.eng) else null;
@@ -1928,7 +1928,7 @@ pub const Qwen4NativeRunner = struct {
                     var ds2_toks: [7]u32 = undefined;
                     var dummy_rej = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
                     const vs_b = spec_common.selectVocabSplit(need_df2_anchors[k], &.{});
-                    const vocab_split_b: u32 = if (self.flags.dspine2_full_vocab) 0 else (if (vs_b > 0) @intCast(spec_common.vocab_split_slow) else 0);
+                    const vocab_split_b: u32 = if (self.flags.dspine2_full_vocab) 0 else (if (vs_b > 0) @intCast(vs_b) else 0);
                     const pkv_b = if (qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, slot)) qwen4_nv.qwen4_native_paged_kv_ptr(self.eng) else null;
                     _ = try ds2.draftChain(slot, st, pkv_b, need_df2_anchors[k], t_k, tp_k, tk_k, vocab_split_b, slot_seeds[bi], &ds2_toks, &dummy_rej);
                     const take = @min(round_nodes, 7);

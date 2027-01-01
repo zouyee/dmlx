@@ -2923,7 +2923,10 @@ pub export fn qwen38_native_ane_prefill_chunk(
     }
 
     const S = inp.S;
-    const split = ane_split_mod.splitTwoHalves(S, ANE_SPLIT_MAX_ROWS) orelse return -1;
+    const split: ane_split_mod.TwoHalfSplit = if (S >= 128 and S < 256 and S <= ANE_SPLIT_MAX_ROWS)
+        .{ .na = S, .nb = 0 }
+    else
+        ane_split_mod.splitTwoHalves(S, ANE_SPLIT_MAX_ROWS) orelse return -1;
     const na = split.na;
     const nb = split.nb;
     const max_half = @max(na, nb);
@@ -2983,7 +2986,11 @@ pub export fn qwen38_native_ane_prefill_chunk(
         for (&cp_gdn_conv) |*s| s.deinit();
         for (&cp_gdn_ssm) |*s| s.deinit();
     }
-    const cp_b: u32 = if (inp.cp_gdn_states != null and inp.checkpoint_pos > na + 3 and inp.checkpoint_pos < S)
+    const cp_a: u32 = if (nb == 0 and inp.cp_gdn_states != null and inp.checkpoint_pos > 3 and inp.checkpoint_pos < S)
+        @intCast(inp.checkpoint_pos)
+    else
+        0;
+    const cp_b: u32 = if (nb > 0 and inp.cp_gdn_states != null and inp.checkpoint_pos > na + 3 and inp.checkpoint_pos < S)
         @intCast(inp.checkpoint_pos - na)
     else
         0;
@@ -3009,7 +3016,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
             gdn_map[l] = g_cnt;
             gdn_conv[g_cnt] = slabLayerSlice(ane_conv_slab, g_cnt, Q38_CONV_STRIDE);
             gdn_ssm[g_cnt] = slabLayerSlice(ane_ssm_slab, g_cnt, Q38_SSM_STRIDE);
-            if (cp_b > 0) {
+            if (cp_a > 0 or cp_b > 0) {
                 const cp_st = &inp.cp_gdn_states.?[g_cnt];
                 cp_gdn_conv[g_cnt] = vc.wrapPtr(dev, cp_st.conv_state_ptr, cp_st.conv_nbytes, null);
                 cp_gdn_ssm[g_cnt] = vc.wrapPtr(dev, cp_st.ssm_state_ptr, cp_st.ssm_nbytes, null);
@@ -3106,6 +3113,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         eng: *Qwen38EngineImpl,
         ane: *ane_split_mod.AneSplit,
         inp: *const Qwen38PrefillInputs,
+        na: i32,
         nb: i32,
         H: usize,
         norm_params: [2]u32,
@@ -3113,6 +3121,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         ane_inter: u32,
         gpu_inter: u32,
         has_gpu_ffn: u32,
+        cp_a: u32,
         cp_b: u32,
         use_paged_kv: bool,
         paged_slot: usize,
@@ -3154,7 +3163,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
             const a_cap: u32 = if (ai) |a| @intCast(c.inp.attn_states[a].kv_cap) else 0;
             const a_pl: u32 = if (ai) |a| (if (c.inp.attn_states[a].prefix_len > 0) @intCast(c.inp.attn_states[a].prefix_len) else 0) else 0;
             const a_pc: u32 = if (ai) |a| (if (c.inp.attn_states[a].prefix_len > 0) @intCast(c.inp.attn_states[a].prefix_cap) else a_cap) else 0;
-            const use_cp = (h == 1 and c.cp_b > 0);
+            const cp_rows: u32 = if (h == 0) c.cp_a else c.cp_b;
+            const use_cp = cp_rows > 0;
             const scr = Q38MixerScratch{
                 .h = e.ane_h[h],
                 .n1 = e.ane_normed[h],
@@ -3179,7 +3189,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
                 .attn_cos = e.ane_attn_cos,
                 .attn_sin = e.ane_attn_sin,
             };
-            if (!encodeQ38PrefillMixer(enc_p, cb_p, q, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) c.cp_b else 0, c.attn_k, c.attn_v, c.attn_km, c.attn_vm, c.attn_pk, c.attn_pv, c.use_paged_kv, c.paged_slot, c.kv_is_q8, c.eps_bits, true)) return -1;
+            if (!encodeQ38PrefillMixer(enc_p, cb_p, q, e, &scr, li, ru, rou, gi, ai, a_kv, a_cap, a_pl, a_pc, c.gdn_conv, c.gdn_ssm, if (use_cp) c.cp_gdn_conv else null, if (use_cp) c.cp_gdn_ssm else null, if (use_cp) cp_rows else 0, c.attn_k, c.attn_v, c.attn_km, c.attn_vm, c.attn_pk, c.attn_pv, c.use_paged_kv, c.paged_slot, c.kv_is_q8, c.eps_bits, true)) return -1;
             return 0;
         }
         pub fn onAfterAneQueue(c: *const Q38AneCtx, li: usize, half: c_int) void {
@@ -3204,12 +3214,14 @@ pub export fn qwen38_native_ane_prefill_chunk(
         pub fn encodeFinal(c: *const Q38AneCtx, enc: *anyopaque) c_int {
             if (c.inp.compute_logits == 0) return 0;
             const e = c.eng;
-            const last_off: usize = @as(usize, @intCast(c.nb - 1)) * c.H * 2;
+            const last_h: usize = if (c.nb > 0) 1 else 0;
+            const last_rows: i32 = if (c.nb > 0) c.nb else c.na;
+            const last_off: usize = @as(usize, @intCast(last_rows - 1)) * c.H * 2;
             var ec = shim.EncoderCache{};
             const ce = vc.CmdEncoder.init(enc, &ec);
             ce.barrier();
-            ce.runTgB(e.p_embed_rmsnorm, .{ vc.bo(e.ane_h[1], last_off), e.final_norm_f32, e.ane_normed[1], c.norm_params }, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
-            encodeQmm(enc, null, e, e.ane_normed[1], 0, &e.lm_head, e.ane_logits, 0, 1, true);
+            ce.runTgB(e.p_embed_rmsnorm, .{ vc.bo(e.ane_h[last_h], last_off), e.final_norm_f32, e.ane_normed[last_h], c.norm_params }, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+            encodeQmm(enc, null, e, e.ane_normed[last_h], 0, &e.lm_head, e.ane_logits, 0, 1, true);
             return 0;
         }
     };
@@ -3218,6 +3230,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         .eng = eng,
         .ane = ane,
         .inp = inp,
+        .na = na,
         .nb = nb,
         .H = H,
         .norm_params = norm_params,
@@ -3225,6 +3238,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         .ane_inter = ane_inter,
         .gpu_inter = gpu_inter,
         .has_gpu_ffn = has_gpu_ffn,
+        .cp_a = cp_a,
         .cp_b = cp_b,
         .use_paged_kv = use_paged_kv,
         .paged_slot = paged_slot,
@@ -3257,8 +3271,10 @@ pub export fn qwen38_native_ane_prefill_chunk(
     const t1 = vc.nowMs();
     out.gpu_ms = t1 - t0;
     out.logits_bf16 = if (inp.compute_logits != 0) mtl.dmlx_mtl_buf_contents(eng.ane_logits) else null;
+    const last_h: usize = if (nb > 0) 1 else 0;
+    const last_rows: i32 = if (nb > 0) nb else na;
     out.last_hidden_bf16 = if (inp.compute_logits != 0)
-        @ptrCast(vc.bufConstBytes(eng.ane_h[1]) + @as(usize, @intCast(nb - 1)) * H * 2)
+        @ptrCast(vc.bufConstBytes(eng.ane_h[last_h]) + @as(usize, @intCast(last_rows - 1)) * H * 2)
     else
         null;
     out.tap_bf16 = if (inp.capture_taps != 0) mtl.dmlx_mtl_buf_contents(eng.ane_tap) else null;

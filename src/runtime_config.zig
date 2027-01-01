@@ -702,6 +702,19 @@ pub fn gpuCommitEnabled() bool {
     return !envFlagSet("DMLX_NO_GPU_COMMIT");
 }
 
+/// Mode B lazy-write policy (`DMLX_NVME_LAZY_WRITE=1`): skips proactive
+/// Write-Behind at watermark and writes cold KV blocks only upon actual eviction.
+pub fn nvmeLazyWrite() bool {
+    return envFlagSet("DMLX_NVME_LAZY_WRITE");
+}
+
+/// Minimum RAM prefix hits before promoting non-system rolling boundaries to SSD L2
+/// (`DMLX_PREFIX_L2_MIN_HITS`, default 1; set 2 for 2-hit L2 admission).
+pub fn prefixL2MinHits() u32 {
+    const v = envUsize("DMLX_PREFIX_L2_MIN_HITS") orelse return 1;
+    return @intCast(@max(@as(usize, 1), @min(v, 16)));
+}
+
 // ------------------------------------------------------------------
 // Native Prefill policies (shared by Qwen4 / Inkling-2 / Qwen3.8)
 // ------------------------------------------------------------------

@@ -2433,15 +2433,30 @@ const DSpineSlot = struct {
     out: *DSpineDraftFrontOut,
 };
 
+const DSpineObsArgs = struct {
+    tap_bf16: *const anyopaque,
+    tap_rows_total: i32,
+    accepted_path: [*]const i32,
+    k: i32,
+    fed_start: i64,
+    write_start: i32,
+    ring_slots: i32,
+};
+
 fn dspineDraftImpl(
     e: *DFlash2Impl,
     slots: []const DSpineSlot,
     vocab_split: i32,
     max_nodes: i32,
+    obs_opt: ?DSpineObsArgs,
 ) c_int {
     if (e.is_dspine == 0 or slots.len == 0 or slots.len > 2) return -1;
     const B: usize = slots.len;
     const is_pair = (B == 2);
+    if (obs_opt) |obs| {
+        if (is_pair or obs.k <= 0 or obs.k > 32) return -1;
+        e.waitPendingObserve();
+    }
     const nl: usize = @intCast(e.num_layers);
 
     refreshRingCache(e, slots[0].rings);
@@ -2469,8 +2484,12 @@ fn dspineDraftImpl(
     const eps_bits = vc.f32Bits(e.rms_eps);
     const q_dim = e.nh * e.hd;
     const kv_dim = e.nkv * e.hd;
-    const is_muse_shape = (e.H == 6656 and e.I == 19968);
-    const use_gen_proj = (!is_pair and (e.is_generic_q4 or is_muse_shape));
+    const use_gen_proj = e.is_generic_q4 or (e.draft_bits == 4 and e.prefill_gemm != null and e.H >= DF2_U4_MIN_H);
+
+    var tap_gpu = vc.BufSlice{};
+    if (obs_opt) |obs| {
+        tap_gpu = prepareTapGather(e, obs.tap_bf16, obs.tap_rows_total, obs.accepted_path[0..@intCast(obs.k)]) orelse return -2;
+    }
 
     const gpu_embed = (!is_pair and canGpuGatherEmbed(e));
     if (gpu_embed) {
@@ -2494,6 +2513,11 @@ fn dspineDraftImpl(
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -3;
     defer mtl.dmlx_mtl_release(enc);
     var ec = shim.EncoderCache{};
+
+    if (obs_opt) |obs| {
+        encodeObserveBody(e, enc, &ec, tap_gpu, obs.accepted_path, obs.tap_rows_total, obs.k, obs.fed_start, obs.write_start, obs.ring_slots, slots[0].capacity);
+        mtl.dmlx_mtl_enc_barrier(enc);
+    }
 
     var n_splits: [2]u32 = .{ 1, 1 };
     const split_hi: u32 = if (is_pair) 2048 else 2064;
@@ -2666,6 +2690,12 @@ fn dspineDraftImpl(
         if (ns > 0) @memcpy(slots[b].out.table[0..nt], tbl_ptr[b * nt ..][0..nt]);
         slots[b].out.gpu_ms = per_slot_ms;
     }
+    if (df2ProfEnabled()) {
+        std.debug.print(
+            "[DSPINE_PROF] B={d} L={d} gpu_ms={d:.3} vocab_split={d} fused_obs={} use_gen_proj={}\n",
+            .{ B, L, per_slot_ms, vocab_split, obs_opt != null, use_gen_proj },
+        );
+    }
     return 0;
 }
 
@@ -2689,7 +2719,46 @@ pub export fn dflash2_native_dspine_draft_front(
         .rings = rings_opt orelse return -1,
         .out = out_opt orelse return -1,
     }};
-    return dspineDraftImpl(e, &slots, vocab_split, max_nodes);
+    return dspineDraftImpl(e, &slots, vocab_split, max_nodes, null);
+}
+
+pub export fn dflash2_native_observe_and_dspine_draft_front(
+    eng_raw: ?*DFlash2NativeEngine,
+    tap_bf16: ?*const anyopaque,
+    tap_rows_total: i32,
+    accepted_path_opt: ?[*]const i32,
+    obs_k: i32,
+    obs_fed_start: i64,
+    obs_write_start: i32,
+    obs_ring_slots: i32,
+    block_ids_opt: ?[*]const u32,
+    q_off: i32,
+    ctx_len: i32,
+    capacity: i32,
+    vocab_split: i32,
+    max_nodes: i32,
+    rings_opt: ?[*]const DFlash2RingLayerView,
+    out_opt: ?*DSpineDraftFrontOut,
+) callconv(.c) c_int {
+    const e = asEngine(eng_raw) orelse return -1;
+    const slots = [1]DSpineSlot{.{
+        .block_ids = block_ids_opt orelse return -1,
+        .q_off = q_off,
+        .ctx_len = ctx_len,
+        .capacity = capacity,
+        .rings = rings_opt orelse return -1,
+        .out = out_opt orelse return -1,
+    }};
+    const obs_opt: ?DSpineObsArgs = if (tap_bf16 != null and accepted_path_opt != null and obs_k > 0) .{
+        .tap_bf16 = tap_bf16.?,
+        .tap_rows_total = tap_rows_total,
+        .accepted_path = accepted_path_opt.?,
+        .k = obs_k,
+        .fed_start = obs_fed_start,
+        .write_start = obs_write_start,
+        .ring_slots = obs_ring_slots,
+    } else null;
+    return dspineDraftImpl(e, &slots, vocab_split, max_nodes, obs_opt);
 }
 
 pub export fn dflash2_native_dspine_draft_front_pair(
@@ -2732,5 +2801,5 @@ pub export fn dflash2_native_dspine_draft_front_pair(
         .{ .block_ids = block_ids_a, .q_off = q_off_a, .ctx_len = ctx_len_a, .capacity = capacity_a, .rings = rings_a, .out = out_a },
         .{ .block_ids = block_ids_b, .q_off = q_off_b, .ctx_len = ctx_len_b, .capacity = capacity_b, .rings = rings_b, .out = out_b },
     };
-    return dspineDraftImpl(e, &slots, vocab_split, max_nodes);
+    return dspineDraftImpl(e, &slots, vocab_split, max_nodes, null);
 }

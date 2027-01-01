@@ -107,6 +107,7 @@ const RamEntry = struct {
     first_token_id: u32,
     last_used_tick: u64,
     l2_deferred: bool = false,
+    hit_count: u32 = 0,
 
     fn deinit(self: *RamEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
@@ -1017,6 +1018,7 @@ pub const StateCache = struct {
         if (best_ram_idx) |ridx| {
             self.lru_clock += 1;
             self.ram_entries.items[ridx].last_used_tick = self.lru_clock;
+            self.ram_entries.items[ridx].hit_count +|= 1;
             const e = &self.ram_entries.items[ridx];
             return .{
                 .key_hash = e.key_hash,
@@ -1029,6 +1031,18 @@ pub const StateCache = struct {
             };
         }
         return null;
+    }
+
+    /// Maximum `hit_count` among RAM entries that are a prefix of `tokens`.
+    pub fn maxAncestorRamHits(self: *const StateCache, tokens: []const u32) u32 {
+        var best: u32 = 0;
+        for (self.ram_entries.items) |*e| {
+            if (e.hit_count <= best or e.tokens.len == 0 or e.tokens.len > tokens.len) continue;
+            if (std.mem.eql(u32, tokens[0..e.tokens.len], e.tokens)) {
+                best = e.hit_count;
+            }
+        }
+        return best;
     }
 };
 
@@ -1502,4 +1516,29 @@ test "StateCache async_writes persists off critical path, drains on reopen, and 
     defer hit2.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 77), hit2.first_token_id);
     try std.testing.expectEqualStrings("SYS_ASYNC_PAYLOAD", hit2.payload);
+}
+
+test "StateCache maxAncestorRamHits tracks RAM hits for 2-hit L2 admission" {
+    const alloc = std.testing.allocator;
+    var sc = try StateCache.init(alloc, 0xCAFE_0042, 64 * 1024, 8, .{});
+    defer sc.deinit();
+
+    var toks: [128]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 10);
+
+    _ = try sc.put(toks[0..64], "TURN1", .{ .persist_l2 = false });
+    try std.testing.expectEqual(@as(u32, 0), sc.maxAncestorRamHits(&toks));
+
+    {
+        var hit = (try sc.findBestMatch(alloc, &toks, toks.len, false, 0)) orelse return error.ExpectedRamHit;
+        defer hit.deinit(alloc);
+        try std.testing.expectEqual(Source.ram, hit.source);
+    }
+    try std.testing.expectEqual(@as(u32, 1), sc.maxAncestorRamHits(&toks));
+
+    {
+        var hit2 = (try sc.findBestMatch(alloc, &toks, toks.len, false, 0)) orelse return error.ExpectedRamHit;
+        defer hit2.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(u32, 2), sc.maxAncestorRamHits(&toks));
 }

@@ -329,6 +329,7 @@ fn handleResponsesStream(
     }
 
     try router.flushPending(&sink);
+    const clean_toks = openai_mod.cleanGeneratedTokens(req_state, &router);
     // Tool turns: parse captured tool markup; on any detected call emit
     // function_call items (after closing any streamed leading message item).
     if (prep.has_tools) {
@@ -337,6 +338,17 @@ fn handleResponsesStream(
             if (try tool_calling_mod.parse(allocator, tool_text, router.toolFamily())) |parse_result| {
                 defer parse_result.deinit();
                 if (parse_result.calls.len > 0) {
+                    openai_mod.recordAssistantTurn(
+                        allocator,
+                        state,
+                        &prep,
+                        router.rawOutput(),
+                        clean_toks,
+                        all_text.items,
+                        "",
+                        parse_result.calls,
+                        "tool_calls",
+                    );
                     var output = std.ArrayList(u8).empty;
                     defer output.deinit(allocator);
                     try output.append(allocator, '[');
@@ -403,6 +415,17 @@ fn handleResponsesStream(
     }
 
     try msg_emitter.finishItem();
+    openai_mod.recordAssistantTurn(
+        allocator,
+        state,
+        &prep,
+        router.rawOutput(),
+        clean_toks,
+        all_text.items,
+        "",
+        &.{},
+        drain.finish_reason,
+    );
 
     const output_json = try format.buildTextOutputJson(allocator, msg_id, all_text.items);
     defer allocator.free(output_json);

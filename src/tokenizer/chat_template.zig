@@ -23,6 +23,14 @@ pub const ChatMessage = struct {
     reasoning_content: []const u8 = "",
     /// Inkling: pre-rendered native invoke blocks for prior assistant calls.
     tool_calls: []const u8 = "",
+    /// Exact previously generated assistant turn (including generation-prompt prefix,
+    /// excluding trailing turn stop token) restored from server-side AssistantTurnCache
+    /// so subsequent turns preserve byte- and token-identical KV prefixes even when
+    /// clients strip reasoning_content or reformat tool call JSON.
+    raw_assistant_body: []const u8 = "",
+    /// True when the historical assistant turn carried tool calls (used alongside
+    /// `raw_assistant_body` for templates such as Gemma 4 that interleave tool responses).
+    has_tool_calls: bool = false,
 };
 
 pub const ChatTemplateType = enum {
@@ -198,6 +206,67 @@ pub const ChatTemplate = struct {
         return result.toOwnedSlice(self.allocator);
     }
 
+    /// Strip trailing template stop markers that the template itself re-emits when
+    /// rendering a historical assistant turn.
+    pub fn stripTrailingStopMarker(self: *const ChatTemplate, raw: []const u8) []const u8 {
+        var s = raw;
+        const stops: []const []const u8 = switch (self.template_type) {
+            .qwen4, .chatml => &.{ "<|im_end|>", "<|endoftext|>" },
+            .inkling => &.{ "<|content_model_end_sampling|>", "<|endoftext|>" },
+            .muse_glimmer => &.{ "<|eot|>", "<|end_of_text|>" },
+            .gemma4 => &.{ "<turn|>", "<eos>", "<|tool_response>" },
+            else => return raw,
+        };
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (stops) |st| {
+                if (std.mem.endsWith(u8, s, st)) {
+                    s = s[0 .. s.len - st.len];
+                    changed = true;
+                }
+            }
+        }
+        return s;
+    }
+
+    /// Build the verbatim assistant body (`generation_prompt_prefix ++ stripped_raw`)
+    /// so replaying this assistant turn on Turn N+1 reproduces `TurnN_Prompt ++ raw`
+    /// as an exact byte prefix. Returns null for templates without lossless replay.
+    pub fn buildRawAssistantBody(
+        self: *const ChatTemplate,
+        allocator: std.mem.Allocator,
+        raw_generated: []const u8,
+        thinking_off: bool,
+        has_tools: bool,
+        prev_was_tool: bool,
+    ) !?[]u8 {
+        const stripped = self.stripTrailingStopMarker(raw_generated);
+        if (stripped.len == 0) return null;
+        const gen_prefix: []const u8 = switch (self.template_type) {
+            .qwen4 => if (thinking_off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>",
+            .chatml => if (self.plain_chatml)
+                "<|im_start|>assistant\n"
+            else if (thinking_off)
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            else
+                "<|im_start|>assistant\n<think>\n",
+            .inkling => if (thinking_off) "<|message_model|><|content_text|>" else "",
+            .muse_glimmer => if (thinking_off and !has_tools) "<|start|>assistant to=user<|message|>" else "<|start|>assistant",
+            .gemma4 => if (prev_was_tool)
+                ""
+            else if (thinking_off)
+                "<|turn>model\n<|channel>thought\n<channel|>"
+            else
+                "<|turn>model\n",
+            else => return null,
+        };
+        const out = try allocator.alloc(u8, gen_prefix.len + stripped.len);
+        @memcpy(out[0..gen_prefix.len], gen_prefix);
+        @memcpy(out[gen_prefix.len..], stripped);
+        return out;
+    }
+
     fn applyDeepSeek(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, result: *std.ArrayList(u8)) !void {
         // Matches official chat_template.jinja from DeepSeek-V4-Flash-4bit:
         // {%- set mode = thinking_mode|default('chat') -%}
@@ -286,6 +355,11 @@ pub const ChatTemplate = struct {
         for (messages[start_idx..]) |msg| {
             const role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
             if (std.mem.eql(u8, role, "assistant")) {
+                if (msg.raw_assistant_body.len > 0) {
+                    try result.appendSlice(self.allocator, msg.raw_assistant_body);
+                    try result.appendSlice(self.allocator, "<|im_end|>\n");
+                    continue;
+                }
                 const reasoning = std.mem.trim(u8, msg.reasoning_content, " \t\n\r");
                 const content = std.mem.trim(u8, msg.content, " \t\n\r");
                 try result.appendSlice(self.allocator, "<|im_start|>assistant\n");
@@ -362,6 +436,11 @@ pub const ChatTemplate = struct {
             if (messages.len > 0 and std.mem.eql(u8, messages[0].role, "system")) start = 1;
         }
         for (messages[start..]) |msg| {
+            if (std.mem.eql(u8, msg.role, "assistant") and msg.raw_assistant_body.len > 0) {
+                try result.appendSlice(self.allocator, msg.raw_assistant_body);
+                try result.appendSlice(self.allocator, "<|im_end|>\n");
+                continue;
+            }
             try result.appendSlice(self.allocator, "<|im_start|>");
             try result.appendSlice(self.allocator, msg.role);
             try result.appendSlice(self.allocator, "\n");
@@ -480,6 +559,11 @@ pub const ChatTemplate = struct {
                 effort_emitted = true;
             }
             const is_assistant = std.mem.eql(u8, msg.role, "assistant");
+            if (is_assistant and msg.raw_assistant_body.len > 0) {
+                try result.appendSlice(self.allocator, msg.raw_assistant_body);
+                try result.appendSlice(self.allocator, "<|content_model_end_sampling|>");
+                continue;
+            }
             const role_token = if (std.mem.eql(u8, msg.role, "system"))
                 "<|message_system|>"
             else if (is_assistant)
@@ -678,6 +762,15 @@ pub const ChatTemplate = struct {
                 try tool_calling.appendMuseEscaped(result, self.allocator, msg.content, .plain, true);
                 try result.appendSlice(self.allocator, "\n</tool_output><|eot|>");
             } else if (std.mem.eql(u8, msg.role, "assistant")) {
+                if (msg.raw_assistant_body.len > 0) {
+                    try result.appendSlice(self.allocator, msg.raw_assistant_body);
+                    if (!std.mem.endsWith(u8, msg.raw_assistant_body, "<|eot|>") and
+                        !std.mem.endsWith(u8, msg.raw_assistant_body, "<|eom|>"))
+                    {
+                        try result.appendSlice(self.allocator, "<|eot|>");
+                    }
+                    continue;
+                }
                 if (msg.reasoning_content.len > 0) {
                     try result.appendSlice(self.allocator, "<|start|>assistant to=self<|message|>");
                     try tool_calling.appendMuseEscaped(result, self.allocator, msg.reasoning_content, .plain, true);
@@ -782,6 +875,27 @@ pub const ChatTemplate = struct {
             if (std.mem.eql(u8, msg.role, "tool")) continue;
             prev_kind = .none;
             const is_assistant = std.mem.eql(u8, msg.role, "assistant");
+            if (is_assistant and msg.raw_assistant_body.len > 0) {
+                try result.appendSlice(self.allocator, msg.raw_assistant_body);
+                if (msg.has_tool_calls or msg.tool_calls.len > 0) {
+                    prev_kind = .tool_call;
+                    var has_tool_resp = false;
+                    var k = idx + 1;
+                    while (k < loop_msgs.len and std.mem.eql(u8, loop_msgs[k].role, "tool")) : (k += 1) {
+                        const follow = loop_msgs[k];
+                        const tname = if (follow.name.len > 0) follow.name else "unknown";
+                        try appendGemma4ToolResponseBlock(self.allocator, result, tname, follow.content);
+                        has_tool_resp = true;
+                        prev_kind = .tool_response;
+                    }
+                    if (!has_tool_resp) {
+                        try result.appendSlice(self.allocator, "<|tool_response>");
+                    }
+                } else {
+                    try result.appendSlice(self.allocator, "<turn|>\n");
+                }
+                continue;
+            }
             const role: []const u8 = if (is_assistant) "model" else msg.role;
 
             var prev_non_tool_assistant = false;
@@ -1199,4 +1313,100 @@ test "applyChatML preserves reasoning_content and avoids double-wrapping embedde
     defer allocator.free(r2);
     try std.testing.expect(std.mem.indexOf(u8, r2, "<think>\n\n</think>\n\n<think>") == null);
     try std.testing.expect(std.mem.indexOf(u8, r2, "<|im_start|>assistant\n<think>\nraw\n</think>\n\nhello<|im_end|>\n") != null);
+}
+
+test "raw_assistant_body preserves byte-exact Turn1++Raw prefix across all 5 flagship templates" {
+    const allocator = std.testing.allocator;
+
+    const Case = struct {
+        tpl: ChatTemplate,
+        raw_gen: []const u8,
+        thinking_off: bool,
+        has_tools: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .tpl = ChatTemplate.initQwen4(allocator),
+            .raw_gen = "plan step 1</think><tool_call>\n<function=bash>\n<parameter=cmd>ls</parameter>\n</function>\n</tool_call>",
+            .thinking_off = false,
+            .has_tools = true,
+        },
+        .{
+            .tpl = ChatTemplate.initChatML(allocator),
+            .raw_gen = "think\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>ls</parameter>\n</function>\n</tool_call>",
+            .thinking_off = false,
+            .has_tools = true,
+        },
+        .{
+            .tpl = ChatTemplate.initInkling(allocator),
+            .raw_gen = "<|message_model|><|content_thinking|>plan<|end_message|><|message_model|>bash<|content_invoke_tool_json|>{\"cmd\":\"ls\"}<|end_message|>",
+            .thinking_off = false,
+            .has_tools = true,
+        },
+        .{
+            .tpl = ChatTemplate.initMuseGlimmer(allocator),
+            .raw_gen = " to=self<|message|>plan<|eom|><|start|>assistant to=bash<|message|><atem:function_calls><atem:invoke name=\"bash\"></atem:invoke></atem:function_calls><|eom|>",
+            .thinking_off = false,
+            .has_tools = true,
+        },
+        .{
+            .tpl = ChatTemplate.initGemma4(allocator),
+            .raw_gen = "<|channel>thought\nplan<channel|><|tool_call>call:bash{cmd:<|\"|>ls<|\"|>}<tool_call|>",
+            .thinking_off = false,
+            .has_tools = true,
+        },
+    };
+
+    for (cases) |c| {
+        var tpl = c.tpl;
+        const turn1_msgs = [_]ChatMessage{
+            .{ .role = "user", .content = "Run ls" },
+        };
+        const p1 = try tpl.applyWithOptions(&turn1_msgs, true, null, c.thinking_off);
+        defer allocator.free(p1);
+
+        const raw_body = (try tpl.buildRawAssistantBody(allocator, c.raw_gen, c.thinking_off, c.has_tools, false)).?;
+        defer allocator.free(raw_body);
+
+        const turn2_msgs = [_]ChatMessage{
+            .{ .role = "user", .content = "Run ls" },
+            .{ .role = "assistant", .content = "", .raw_assistant_body = raw_body, .has_tool_calls = true },
+            .{ .role = "tool", .name = "bash", .content = "README.md" },
+        };
+        const p2 = try tpl.applyWithOptions(&turn2_msgs, true, null, c.thinking_off);
+        defer allocator.free(p2);
+
+        const expected_prefix = try std.mem.concat(allocator, u8, &.{ p1, c.raw_gen });
+        defer allocator.free(expected_prefix);
+        try std.testing.expect(std.mem.startsWith(u8, p2, expected_prefix));
+    }
+
+    // Gemma 4 post-tool continuation (prev_was_tool=true omits `<|turn>model\n`).
+    var g4 = ChatTemplate.initGemma4(allocator);
+    const raw1 = "<|channel>thought\nplan<channel|><|tool_call>call:bash{cmd:<|\"|>ls<|\"|>}<tool_call|>";
+    const body1 = (try g4.buildRawAssistantBody(allocator, raw1, false, true, false)).?;
+    defer allocator.free(body1);
+    const t2_msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "Run ls" },
+        .{ .role = "assistant", .content = "", .raw_assistant_body = body1, .has_tool_calls = true },
+        .{ .role = "tool", .name = "bash", .content = "README.md" },
+    };
+    const p2 = try g4.applyWithOptions(&t2_msgs, true, null, false);
+    defer allocator.free(p2);
+
+    const raw2 = "<|channel>thought\ndone<channel|>Found README.md";
+    const body2 = (try g4.buildRawAssistantBody(allocator, raw2, false, true, true)).?;
+    defer allocator.free(body2);
+    const t3_msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "Run ls" },
+        .{ .role = "assistant", .content = "", .raw_assistant_body = body1, .has_tool_calls = true },
+        .{ .role = "tool", .name = "bash", .content = "README.md" },
+        .{ .role = "assistant", .content = "Found README.md", .raw_assistant_body = body2 },
+        .{ .role = "user", .content = "Next?" },
+    };
+    const p3 = try g4.applyWithOptions(&t3_msgs, true, null, false);
+    defer allocator.free(p3);
+    const expected_p2_full = try std.mem.concat(allocator, u8, &.{ p2, raw2 });
+    defer allocator.free(expected_p2_full);
+    try std.testing.expect(std.mem.startsWith(u8, p3, expected_p2_full));
 }
