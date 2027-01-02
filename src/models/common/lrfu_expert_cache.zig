@@ -145,14 +145,17 @@ pub const LrfuExpertCache = struct {
         const expert_size = cfg.expert_size;
         if (n_slots == 0 or expert_size == 0) return error.InvalidCacheConfig;
         const page_size: usize = 16384;
-        const align_bytes: usize = if (expert_size >= ALIGN_2MB) ALIGN_2MB else page_size;
-        const aligned_len = (expert_size + align_bytes - 1) & ~@as(usize, align_bytes - 1);
+        // Per-slot stride uses Apple Silicon 16 KiB VM page alignment so MADV_DONTNEED
+        // reclaims independent slots without padding >2 MiB experts up to 2 MiB multiples;
+        // the slab base keeps 2 MiB alignment for Metal/TLB efficiency.
+        const aligned_len = (expert_size + page_size - 1) & ~@as(usize, page_size - 1);
         const total_slab_bytes = std.math.mul(usize, n_slots, aligned_len) catch return error.OutOfMemory;
+        const slab_align: usize = if (total_slab_bytes >= ALIGN_2MB) ALIGN_2MB else page_size;
 
-        // Allocate one contiguous page/2MB-aligned DMA slab so Metal can bind it once with
+        // Allocate one contiguous DMA slab so Metal can bind it once with
         // per-slot offsets (eliminating per-token wrapNoCopy) while preserving per-slot MADV_DONTNEED.
         var slab_ptr: ?*anyopaque = null;
-        if (std.c.posix_memalign(&slab_ptr, align_bytes, total_slab_bytes) != 0) {
+        if (std.c.posix_memalign(&slab_ptr, slab_align, total_slab_bytes) != 0) {
             return error.OutOfMemory;
         }
         errdefer std.c.free(slab_ptr.?);

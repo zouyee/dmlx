@@ -433,7 +433,6 @@ pub const Qwen4NativeRunner = struct {
         capture_qsa_topk: bool,
         log_residency: bool,
         streaming_moe: ?*streaming_mod.StreamingMoeExecutor,
-        streaming_slot_stride: usize,
         streaming_lookahead: bool,
     ) !*qwen4_nv.Qwen4NativeEngine {
         var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
@@ -444,14 +443,14 @@ pub const Qwen4NativeRunner = struct {
             model_desc.streaming_moe = @ptrCast(st);
             model_desc.streaming_slab_ptr = @ptrCast(st.cache.slab.ptr);
             model_desc.streaming_slab_bytes = st.cache.slab.len;
-            model_desc.streaming_slot_stride = @intCast(streaming_slot_stride);
+            model_desc.streaming_slot_stride = @intCast(st.cache.aligned_len);
             model_desc.streaming_lookahead = if (streaming_lookahead) 1 else 0;
             model_desc.unpin_routed_experts = 1;
             if (log_residency) {
                 std.log.info("[qwen4_native] StreamingMoE active (slots={d}, slab={d} MiB, stride={d} KiB, lookahead={})", .{
                     st.cache.slots.len,
                     st.cache.slab.len >> 20,
-                    streaming_slot_stride / 1024,
+                    st.cache.aligned_len / 1024,
                     streaming_lookahead,
                 });
             }
@@ -491,11 +490,9 @@ pub const Qwen4NativeRunner = struct {
         defer if (stream_cfg) |sc| allocator.free(sc.packed_dir);
 
         self.streaming_moe = null;
-        var stream_stride: usize = 0;
         var stream_lookahead: bool = true;
         if (stream_cfg) |sc| {
             self.streaming_moe = try initStreamingMoe(allocator, model_path, sc.packed_dir, sc.n_slots, sc.layout, sc.explicit_cache_budget);
-            stream_stride = sc.layout.stride_bytes;
             stream_lookahead = sc.lookahead;
         }
         errdefer if (self.streaming_moe) |st| {
@@ -509,7 +506,7 @@ pub const Qwen4NativeRunner = struct {
         self.states = try Qwen4NativeStates.init(allocator, &self.rt, &self.weights.cfg);
         errdefer self.states.deinit();
 
-        self.eng = try createNativeEngine(&self.weights, &self.rt, tap_ids, false, true, self.streaming_moe, stream_stride, stream_lookahead);
+        self.eng = try createNativeEngine(&self.weights, &self.rt, tap_ids, false, true, self.streaming_moe, stream_lookahead);
         errdefer qwen4_nv.qwen4_native_destroy(self.eng);
 
         const h: usize = @intCast(self.weights.cfg.hidden_size);

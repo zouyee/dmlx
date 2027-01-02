@@ -29,6 +29,8 @@ const sf = @import("../../native_loader/safetensors.zig");
 const gguf = @import("../../native_loader/gguf.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
 const residency_mod = @import("expert_residency.zig");
+const streaming_mod = @import("streaming_moe.zig");
+const stream_eng_mod = @import("../../metal_infer/streaming_moe_engine.zig");
 const parallel_load = @import("parallel_load.zig");
 const generation = @import("../../generation.zig");
 
@@ -98,6 +100,11 @@ pub const ModelRecipe = struct {
     quant_bits: u32 = 0,
     quant_group_size: u32 = 0,
     weight_prefix: []const u8 = "model",
+    streaming_model_dir: []const u8 = "",
+    streaming_packed_dir: []const u8 = "",
+    streaming_force: ?bool = null,
+    streaming_cache_mb: usize = 0,
+    streaming_slots_override: usize = 0,
     layers: []const LayerRecipe,
 };
 
@@ -207,6 +214,7 @@ const LayerWeights = struct {
     kv: kv_cache.KvLayer = .{},
     sliding_extra: [GRAPH_MAX_SLOTS - 1]kv_cache.KvLayer = @splat(.{}),
     global_idx: i32 = -1,
+    moe_layer_idx: i32 = -1,
     layer_scalar: f32 = 1.0,
 
     fn kvForSlot(self: *LayerWeights, slot: usize) *kv_cache.KvLayer {
@@ -313,12 +321,36 @@ const GraphMoePackParams = extern struct {
     hidden_dim: u32,
     _pad0: u32 = 0,
 };
+const GraphMoeSpecPackParams = extern struct {
+    S: u32,
+    E: u32,
+    top_k: u32,
+    inter_dim: u32,
+    hidden_dim: u32,
+    layer: u32,
+    gate_after: u32,
+    _pad0: u32 = 0,
+};
 const GraphMoeGemmParams = extern struct {
     N: u32,
     K: u32,
     top_k: u32,
     flag: u32,
     w_is_f32: u32 = 0,
+    _pad: u32 = 0,
+};
+const GraphMoeStreamGemmParams = extern struct {
+    N: u32,
+    K: u32,
+    top_k: u32,
+    flag: u32,
+    slot_stride: u32,
+    w0_off: u32,
+    sc0_off: u32,
+    bs0_off: u32,
+    w1_off: u32 = 0,
+    sc1_off: u32 = 0,
+    bs1_off: u32 = 0,
     _pad: u32 = 0,
 };
 const GraphMoeReduceParams = extern struct {
@@ -357,9 +389,12 @@ pub const DmlxGraphEngine = struct {
     // MoE PSOs from `shaders/graph_ops.metal`
     p_moe_route: ?*anyopaque = null,
     p_moe_pack: ?*anyopaque = null,
+    p_moe_pack_spec: ?*anyopaque = null,
     p_moe_gu_q4: ?*anyopaque = null,
+    p_moe_gu_q4_stream: ?*anyopaque = null,
     p_moe_gu_bf16: ?*anyopaque = null,
     p_moe_dn_q4: ?*anyopaque = null,
+    p_moe_dn_q4_stream: ?*anyopaque = null,
     p_moe_dn_bf16: ?*anyopaque = null,
     p_moe_reduce: ?*anyopaque = null,
 
@@ -369,6 +404,10 @@ pub const DmlxGraphEngine = struct {
     lm_head: nw.NativeLinear = .{},
     layers: []LayerWeights = &.{},
     pin_routed_experts: bool = true,
+    streaming_exec: ?*streaming_mod.StreamingMoeExecutor = null,
+    stream_eng: ?stream_eng_mod.StreamingMoeEngine = null,
+    stream_layout: streaming_mod.Q4G64ExpertLayout = std.mem.zeroes(streaming_mod.Q4G64ExpertLayout),
+    moe_to_layer: []usize = &.{},
 
     // Scratch buffers (allocated once, grown on demand up to max_seq_len; `b_logits` is lazy)
     scratch_cap_s: usize = 0,
@@ -453,6 +492,15 @@ pub const DmlxGraphEngine = struct {
         return self.isSlotPaged(slot);
     }
 
+    pub fn streamingActive(self: *const DmlxGraphEngine) bool {
+        return self.stream_eng != null;
+    }
+
+    pub fn recommendedSpecDraftCap(self: *const DmlxGraphEngine, base_max: usize) usize {
+        const se = self.stream_eng orelse return base_max;
+        return residency_mod.recommendSpecDraftCap(se.exec.cache.slots.len, se.num_layers * se.num_experts, base_max);
+    }
+
     pub fn initFromStore(
         allocator: std.mem.Allocator,
         rt: *MetalRuntime,
@@ -513,23 +561,39 @@ pub const DmlxGraphEngine = struct {
             const moe_psos = [_]vc.PsoSpec{
                 .{ .field = "p_moe_route", .kernel = "graph_moe_route_topk_bf16" },
                 .{ .field = "p_moe_pack", .kernel = "graph_moe_bucket_pack" },
+                .{ .field = "p_moe_pack_spec", .kernel = "graph_moe_bucket_pack_stream_spec", .required = false },
                 .{ .field = "p_moe_gu_q4", .kernel = "graph_moe_gate_up_act_q4_g64" },
+                .{ .field = "p_moe_gu_q4_stream", .kernel = "graph_moe_gate_up_act_q4_g64_stream", .required = false },
                 .{ .field = "p_moe_gu_bf16", .kernel = "graph_moe_gate_up_act_bf16" },
                 .{ .field = "p_moe_dn_q4", .kernel = "graph_moe_down_q4_g64" },
+                .{ .field = "p_moe_dn_q4_stream", .kernel = "graph_moe_down_q4_g64_stream", .required = false },
                 .{ .field = "p_moe_dn_bf16", .kernel = "graph_moe_down_bf16" },
                 .{ .field = "p_moe_reduce", .kernel = "graph_moe_weighted_reduce_bf16" },
             };
             if (!vc.loadPsoTable(dev, lib, self, &moe_psos, "graph_ops")) return error.PipelineCreateFailed;
         }
 
-        // Resolve unified MoE expert residency policy upfront before allocating expert slabs.
+        // Resolve unified MoE expert residency / StreamingMoE policy upfront before loading expert slabs.
+        var stream_packed_dir_owned: ?[]u8 = null;
+        defer if (stream_packed_dir_owned) |d| allocator.free(d);
         if (plan.has_moe) {
             var est_routed_bytes: u64 = 0;
             var one_exp_bytes: usize = 0;
+            var uniform_e: usize = 0;
+            var uniform_i: usize = 0;
+            var uniform_moe = true;
+            var num_moe_layers: usize = 0;
             const bpe: u64 = if (recipe.prefer_q4_weights) 1 else 2;
             const bpe_div: u64 = if (recipe.prefer_q4_weights) 2 else 1;
             for (recipe.layers) |lr| {
                 if (lr.moe) |m| {
+                    if (num_moe_layers == 0) {
+                        uniform_e = m.num_experts;
+                        uniform_i = m.moe_intermediate_size;
+                    } else if (m.num_experts != uniform_e or m.moe_intermediate_size != uniform_i) {
+                        uniform_moe = false;
+                    }
+                    num_moe_layers += 1;
                     const exp_b: u64 = 3 * @as(u64, m.moe_intermediate_size) * @as(u64, recipe.hidden_size) * bpe / bpe_div;
                     est_routed_bytes +|= exp_b * @as(u64, m.num_experts);
                     one_exp_bytes = @max(one_exp_bytes, @as(usize, @intCast(@min(exp_b, std.math.maxInt(usize)))));
@@ -537,6 +601,119 @@ pub const DmlxGraphEngine = struct {
             }
             const res_plan = residency_mod.resolveForHost(est_routed_bytes, est_routed_bytes, one_exp_bytes, 0);
             self.pin_routed_experts = res_plan.pin_routed_experts;
+
+            const q4_geom_ok = uniform_moe and num_moe_layers > 0 and uniform_e > 0 and uniform_e <= stream_eng_mod.StreamingMoeEngine.MAX_EXPERTS and
+                (recipe.hidden_size % 64 == 0) and (uniform_i % 64 == 0) and
+                self.p_moe_gu_q4_stream != null and self.p_moe_dn_q4_stream != null;
+            if (q4_geom_ok and recipe.streaming_force != false) {
+                const want_stream = blk_ws: {
+                    if (recipe.streaming_force == true or recipe.streaming_cache_mb > 0 or recipe.streaming_slots_override > 0) {
+                        break :blk_ws true;
+                    }
+                    if (recipe.streaming_packed_dir.len == 0 and recipe.streaming_model_dir.len == 0 and
+                        runtime_config.streamingMoePackedDir(false) == null)
+                    {
+                        break :blk_ws false;
+                    }
+                    const cfg_opt = streaming_mod.resolveQ4SwitchStreamingConfig(
+                        allocator,
+                        recipe.streaming_model_dir,
+                        num_moe_layers,
+                        uniform_e,
+                        recipe.hidden_size,
+                        uniform_i,
+                        2 * 1024 * 1024 * 1024,
+                        false,
+                    );
+                    if (cfg_opt) |sc| {
+                        allocator.free(sc.packed_dir);
+                        break :blk_ws true;
+                    }
+                    break :blk_ws false;
+                };
+
+                if (want_stream) {
+                    const layout = streaming_mod.Q4G64ExpertLayout.init(recipe.hidden_size, uniform_i, 64);
+                    const resolved_dir: ?[]u8 = if (recipe.streaming_packed_dir.len > 0)
+                        try allocator.dupe(u8, recipe.streaming_packed_dir)
+                    else if (runtime_config.streamingMoePackedDir(false)) |env_dir|
+                        try allocator.dupe(u8, env_dir)
+                    else if (recipe.streaming_model_dir.len > 0) blk_pd: {
+                        if (store.isGguf()) {
+                            const parent = std.fs.path.dirname(recipe.streaming_model_dir) orelse ".";
+                            const stem = std.fs.path.stem(recipe.streaming_model_dir);
+                            break :blk_pd try std.fmt.allocPrint(allocator, "{s}/.{s}_packed_experts_q4", .{ parent, stem });
+                        }
+                        break :blk_pd try std.fs.path.join(allocator, &.{ recipe.streaming_model_dir, "packed_experts_q4" });
+                    } else null;
+
+                    if (resolved_dir) |pdir| {
+                        stream_packed_dir_owned = pdir;
+                        const moe_map = try allocator.alloc(usize, num_moe_layers);
+                        errdefer allocator.free(moe_map);
+                        var mi: usize = 0;
+                        for (recipe.layers, 0..) |lr, li| {
+                            if (lr.moe != null) {
+                                moe_map[mi] = li;
+                                mi += 1;
+                            }
+                        }
+                        if (try ensureGraphQ4MoePackedDir(allocator, rt, store, pool, &recipe, moe_map, uniform_e, layout, pdir)) {
+                            const explicit_mb = if (recipe.streaming_cache_mb > 0) recipe.streaming_cache_mb else runtime_config.streamingMoeCacheMb();
+                            const n_slots: usize = if (recipe.streaming_slots_override > 0)
+                                recipe.streaming_slots_override
+                            else blk_ns: {
+                                const est_r: u64 = @as(u64, num_moe_layers) * @as(u64, uniform_e) * @as(u64, layout.stride_bytes);
+                                const sp = residency_mod.resolveForHost(est_r + 2 * 1024 * 1024 * 1024, est_r, layout.stride_bytes, explicit_mb);
+                                const cache_mb = if (explicit_mb > 0)
+                                    explicit_mb
+                                else if (sp.lrfu_cache_mb > 0)
+                                    sp.lrfu_cache_mb
+                                else
+                                    residency_mod.recommendStreamingCacheMb(sp.total_ram_bytes, 2 * 1024 * 1024 * 1024, est_r, layout.stride_bytes);
+                                break :blk_ns @max(@as(usize, 64), (cache_mb * 1024 * 1024) / layout.stride_bytes);
+                            };
+                            const st_exec = try streaming_mod.createStreamingExecutorFromPackedDir(
+                                allocator,
+                                pdir,
+                                num_moe_layers,
+                                layout.stride_bytes,
+                                n_slots,
+                                explicit_mb > 0 or recipe.streaming_slots_override > 0,
+                            );
+                            errdefer {
+                                st_exec.deinit();
+                                allocator.destroy(st_exec);
+                            }
+                            var se = stream_eng_mod.StreamingMoeEngine.init(
+                                dev,
+                                rt.queue() orelse return error.MetalDeviceUnavailable,
+                                st_exec,
+                                st_exec.cache.slab.ptr,
+                                st_exec.cache.slab.len,
+                                @intCast(st_exec.cache.aligned_len),
+                                num_moe_layers,
+                                uniform_e,
+                                runtime_config.streamingMoeLookahead(),
+                                null,
+                            ) orelse return error.StreamingMoeInitFailed;
+                            se.enc_concurrent = 0;
+                            se.unretained_cb = 0;
+                            se.registerWithRuntime(rt);
+                            self.streaming_exec = st_exec;
+                            self.stream_eng = se;
+                            self.stream_layout = layout;
+                            self.moe_to_layer = moe_map;
+                            std.log.info(
+                                "[graph_engine] StreamingMoE enabled: layers={d} E={d} slots={d} ({d:.2} GiB slab) dir={s}",
+                                .{ num_moe_layers, uniform_e, n_slots, @as(f64, @floatFromInt(st_exec.cache.slab.len)) / (1024.0 * 1024.0 * 1024.0), pdir },
+                            );
+                        } else {
+                            allocator.free(moe_map);
+                        }
+                    }
+                }
+            }
         }
 
         // Load top-level weights (auto-supporting HuggingFace safetensors and GGUF names).
@@ -596,6 +773,7 @@ pub const DmlxGraphEngine = struct {
             recipe: *const ModelRecipe,
             layers: []LayerWeights,
             pin_routed_experts: bool,
+            skip_routed_experts: bool,
             allocator: std.mem.Allocator,
 
             fn loadOne(ctx: *const @This(), li: usize) !void {
@@ -655,7 +833,7 @@ pub const DmlxGraphEngine = struct {
                 lw.o_proj = try nf.loadLin(ctx, "attn_output.weight", "self_attn.o_proj", ctx.recipe.hidden_size, lr.n_heads * lr.head_dim);
 
                 if (lr.moe) |moe_cfg| {
-                    try loadLayerMoeWeights(ctx.rt, ctx.store, ctx.pool, ctx.recipe, li, moe_cfg, lw, ctx.pin_routed_experts, ctx.allocator);
+                    try loadLayerMoeWeights(ctx.rt, ctx.store, ctx.pool, ctx.recipe, li, moe_cfg, lw, ctx.pin_routed_experts, ctx.skip_routed_experts, ctx.allocator);
                 } else {
                     lw.gate_proj = try nf.loadLin(ctx, "ffn_gate.weight", "mlp.gate_proj", lr.intermediate_size, ctx.recipe.hidden_size);
                     lw.up_proj = try nf.loadLin(ctx, "ffn_up.weight", "mlp.up_proj", lr.intermediate_size, ctx.recipe.hidden_size);
@@ -670,12 +848,22 @@ pub const DmlxGraphEngine = struct {
             .recipe = &recipe,
             .layers = self.layers,
             .pin_routed_experts = self.pin_routed_experts,
+            .skip_routed_experts = self.stream_eng != null,
             .allocator = allocator,
         };
         if (recipe.layers.len > 1) {
             try parallel_load.parallelFor(recipe.layers.len, 8, &lctx, LayerLoadCtx.loadOne);
         } else if (recipe.layers.len == 1) {
             try LayerLoadCtx.loadOne(&lctx, 0);
+        }
+        {
+            var mi: i32 = 0;
+            for (recipe.layers, 0..) |lr, li| {
+                if (lr.moe != null) {
+                    self.layers[li].moe_layer_idx = mi;
+                    mi += 1;
+                }
+            }
         }
 
         self.dummy_norm = try rt.allocBuf(plan.max_head_dim * @sizeOf(f32), false);
@@ -1069,6 +1257,20 @@ pub const DmlxGraphEngine = struct {
         self.rt.residencyCommit();
         for (self.layers) |*lw| lw.deinit(self.rt);
         if (self.layers.len > 0) self.allocator.free(self.layers);
+        if (self.stream_eng) |*se| {
+            se.unregisterFromRuntime(self.rt);
+            se.deinit();
+            self.stream_eng = null;
+        }
+        if (self.streaming_exec) |st| {
+            st.deinit();
+            self.allocator.destroy(st);
+            self.streaming_exec = null;
+        }
+        if (self.moe_to_layer.len > 0) {
+            self.allocator.free(self.moe_to_layer);
+            self.moe_to_layer = &.{};
+        }
         self.lm_head.deinit(self.rt);
         self.rt.freeBuf(&self.final_norm);
         self.embed.deinit(self.rt);
@@ -1505,6 +1707,9 @@ pub const DmlxGraphEngine = struct {
         const tok_dst = self.b_tok_ids.asSlice(u32);
         @memcpy(tok_dst[0..S], tokens);
 
+        var prev_stream_handle: ?streaming_mod.ActiveLayerHandle = null;
+        defer if (self.stream_eng) |*se| se.cleanupPinnedHandle(&prev_stream_handle);
+
         var cb: ?*anyopaque = shim.c_api.dmlx_mtl_cmdbuf_create(self.rt.queue(), 0) orelse return error.CmdBufCreateFailed;
         defer {
             if (use_paged_kv) {
@@ -1525,243 +1730,236 @@ pub const DmlxGraphEngine = struct {
             }
         }
         var ec: shim.EncoderCache = .{};
-        var ce = vc.CmdEncoder.init(enc.?, &ec);
 
-        // 1. Token embedding gather
-        {
-            const ep = GraphEmbedParams{ .S = @intCast(S), .H = @intCast(H), .V = @intCast(V), .scale = self.recipe.embed_scale };
-            const grid = [3]u32{ @intCast((H + 255) / 256), @intCast(S), 1 };
-            if (self.embed.kind == .q4_g64) {
-                ce.runTg(self.p_embed_q4, .{ self.b_tok_ids.raw.mtl_buf, self.embed.q4.w.raw.mtl_buf, self.embed.q4.scales.raw.mtl_buf, self.embed.q4.biases.raw.mtl_buf, self.b_hidden.raw.mtl_buf, ep }, grid, .{ 256, 1, 1 });
-            } else {
-                ce.runTg(self.p_embed_bf16, .{ self.b_tok_ids.raw.mtl_buf, self.embed.dense.raw.mtl_buf, self.b_hidden.raw.mtl_buf, ep }, grid, .{ 256, 1, 1 });
-            }
-        }
-
-        // 2. Compiled static layer loop
         const total_h: u32 = @intCast(S * H);
         const res_tg: u32 = (total_h + 255) / 256;
 
-        for (self.recipe.layers, 0..) |lr, li| {
-            const lw = &self.layers[li];
-            const use_paged_layer = use_paged_kv and lw.global_idx >= 0;
-            const kv = lw.kvForSlot(slot);
-            const kv_fmt_u: u32 = @intCast(@intFromEnum(kv.format));
-            const is_sl_u: u32 = if (kv.is_sliding != 0) 1 else 0;
-            const k_meta_buf = kv.k_meta orelse self.dummy_norm.raw.mtl_buf;
-            const v_meta_buf = kv.v_meta orelse self.dummy_norm.raw.mtl_buf;
+        const spec_eligible = (self.p_moe_pack_spec != null and S <= 8 and (!use_paged_kv or paged_new_blks == 0));
+        var spec_sess = if (self.stream_eng) |*se|
+            se.beginSpecSession(@intCast(S), spec_eligible, 0)
+        else
+            stream_eng_mod.StreamingMoeEngine.SpecSession{};
+        var seg_start_layer: usize = 0;
 
-            self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, lw.input_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
-            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.q_proj, self.b_q.raw.mtl_buf, S);
-            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.k_proj, self.b_k.raw.mtl_buf, S);
-            if (!lr.k_eq_v) try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.v_proj, self.b_v.raw.mtl_buf, S);
+        while (true) {
+            if (spec_sess.active) {
+                self.stream_eng.?.beginSpecEncode(enc.?);
+            }
+            var ce = vc.CmdEncoder.init(enc.?, &ec);
 
-            const eff_scale: f32 = if (lr.attn_scale > 0.0) lr.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(lr.head_dim))));
-            if (use_paged_layer) {
-                const pkv = self.paged_kv.?;
-                const gi: usize = @intCast(lw.global_idx);
-                const sly = pkv.sessionLayer(slot, gi);
-                const scr = &self.paged_scratch;
-                const nh_u: u32 = @intCast(lr.n_heads);
-                const nkv_u: u32 = @intCast(lr.n_kv_heads);
-                const hd_u: u32 = @intCast(lr.head_dim);
-                const rows: u32 = @intCast(S);
-                const kv_u: u32 = @intCast(cur_kv_len);
-                const n_sealed: u32 = kv_u >> 4;
-                const tail_len: u32 = kv_u & 15;
-                const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
-                const row_kv_bytes: usize = @as(usize, nkv_u) * @as(usize, hd_u) * @sizeOf(u16);
-                const is_prefill_stage = (!defer_paged_commit and rows > 16);
-
-                if (is_prefill_stage) {
-                    const total_stage: u32 = tail_len + rows;
-                    const n_new_blks: u32 = total_stage >> 4;
-                    const new_tail: u32 = total_stage & 15;
-                    const stage = scr.stageBufs();
-                    pkv.encodeSessionCopyTailToStage(slot, enc.?, &ec, &self.paged_psos, stage, gi, tail_len);
-                    ce.runTg(self.p_qk_rope_kv, .{
-                        self.b_q.raw.mtl_buf,
-                        self.b_k.raw.mtl_buf,
-                        if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
-                        if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                        if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                        scr.b_k_stage,
-                        self.dummy_norm.raw.mtl_buf,
-                        scr.b_v_stage,
-                        self.dummy_norm.raw.mtl_buf,
-                        GraphRopeKvParams{
-                            .S = rows,
-                            .pos_start = kv_u,
-                            .n_heads = nh_u,
-                            .n_kv_heads = nkv_u,
-                            .head_dim = hd_u,
-                            .rope_dim = @intCast(lr.rope_dim),
-                            .kv_cap = 0,
-                            .has_q_norm = if (lr.has_q_norm) 1 else 0,
-                            .has_k_norm = if (lr.has_k_norm) 1 else 0,
-                            .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
-                            .k_eq_v = if (lr.k_eq_v) 1 else 0,
-                            .kv_format = 3,
-                            .is_sliding = 0,
-                            .stage_row_off = tail_len,
-                            .eps = self.recipe.rms_norm_eps,
-                            .rope_theta = lr.rope_theta,
-                        },
-                    }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_k_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_v_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-
-                    if (!pkv.encodeSessionSdpaTiled(slot, &enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, total_stage, .prefill, eff_scale, 0)) {
-                        return error.MetalAttnFailed;
-                    }
-                    ce = vc.CmdEncoder.init(enc.?, &ec);
-                    pkv.encodeSessionSealAndSaveTailFromStage(slot, enc.?, &ec, &self.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+            // 1. Token embedding gather (only on first segment)
+            if (seg_start_layer == 0) {
+                const ep = GraphEmbedParams{ .S = @intCast(S), .H = @intCast(H), .V = @intCast(V), .scale = self.recipe.embed_scale };
+                const grid = [3]u32{ @intCast((H + 255) / 256), @intCast(S), 1 };
+                if (self.embed.kind == .q4_g64) {
+                    ce.runTg(self.p_embed_q4, .{ self.b_tok_ids.raw.mtl_buf, self.embed.q4.w.raw.mtl_buf, self.embed.q4.scales.raw.mtl_buf, self.embed.q4.biases.raw.mtl_buf, self.b_hidden.raw.mtl_buf, ep }, grid, .{ 256, 1, 1 });
                 } else {
-                    const rot_byte_off: usize = @as(usize, rot_row0) * row_kv_bytes;
-                    ce.runTg(self.p_qk_rope_kv, .{
-                        self.b_q.raw.mtl_buf,
-                        self.b_k.raw.mtl_buf,
-                        if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
-                        if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                        if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                        sly.b_tail_k,
-                        self.dummy_norm.raw.mtl_buf,
-                        sly.b_tail_v,
-                        self.dummy_norm.raw.mtl_buf,
-                        GraphRopeKvParams{
-                            .S = rows,
-                            .pos_start = kv_u,
-                            .n_heads = nh_u,
-                            .n_kv_heads = nkv_u,
-                            .head_dim = hd_u,
-                            .rope_dim = @intCast(lr.rope_dim),
-                            .kv_cap = 0,
-                            .has_q_norm = if (lr.has_q_norm) 1 else 0,
-                            .has_k_norm = if (lr.has_k_norm) 1 else 0,
-                            .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
-                            .k_eq_v = if (lr.k_eq_v) 1 else 0,
-                            .kv_format = 3,
-                            .is_sliding = 0,
-                            .stage_row_off = tail_len,
-                            .eps = self.recipe.rms_norm_eps,
-                            .rope_theta = lr.rope_theta,
-                        },
-                    }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-                    ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
-
-                    if (!pkv.encodeSessionSdpaTiled(slot, &enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, tail_len + rows, .verify_chain, eff_scale, 0)) {
-                        return error.MetalAttnFailed;
-                    }
-                    ce = vc.CmdEncoder.init(enc.?, &ec);
-                    if (!defer_paged_commit) {
-                        const total_tail: u32 = tail_len + rows;
-                        pkv.encodeSessionSealAndShiftTailInPlace(slot, enc.?, &ec, &self.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
-                    }
+                    ce.runTg(self.p_embed_bf16, .{ self.b_tok_ids.raw.mtl_buf, self.embed.dense.raw.mtl_buf, self.b_hidden.raw.mtl_buf, ep }, grid, .{ 256, 1, 1 });
                 }
-            } else {
-                // Fused Q/K norm + RoPE + KvLayer write (BF16 / Q8_GS32 / Q4_GS32 + sliding ring)
-                ce.runTg(self.p_qk_rope_kv, .{
-                    self.b_q.raw.mtl_buf,
-                    self.b_k.raw.mtl_buf,
-                    if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
-                    if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                    if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
-                    kv.k_data,
-                    k_meta_buf,
-                    kv.v_data,
-                    v_meta_buf,
-                    GraphRopeKvParams{
-                        .S = @intCast(S),
-                        .pos_start = @intCast(cur_kv_len),
-                        .n_heads = @intCast(lr.n_heads),
-                        .n_kv_heads = @intCast(lr.n_kv_heads),
-                        .head_dim = @intCast(lr.head_dim),
-                        .rope_dim = @intCast(lr.rope_dim),
-                        .kv_cap = @intCast(kv.kv_cap),
-                        .has_q_norm = if (lr.has_q_norm) 1 else 0,
-                        .has_k_norm = if (lr.has_k_norm) 1 else 0,
-                        .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
-                        .k_eq_v = if (lr.k_eq_v) 1 else 0,
-                        .kv_format = kv_fmt_u,
-                        .is_sliding = is_sl_u,
-                        .eps = self.recipe.rms_norm_eps,
-                        .rope_theta = lr.rope_theta,
-                    },
-                }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
+            }
 
-                // GQA causal attention:
-                // 1) S=1 dense BF16 decode at >=128 KV tokens -> shared 0-B TG Split-K FlashDecoding (`metal_gqa_decode`).
-                // 2) Prefill / sliding / Q8_GS32 / HD=512 -> shared FlashAttention MMA/MPP (`metal_prefill_attn`).
-                // 3) Q4_GS32 or non-{128,256,512} head_dim -> `graph_gqa_causal_attn_bf16` fallback.
-                const gqa_ratio = lr.n_heads / lr.n_kv_heads;
-                // Only share the stored K/V slab when K is neither normed nor RoPE-rotated;
-                // otherwise `graph_qk_norm_rope_kv_write_bf16` writes pre-RoPE V into `kv.v_data`.
-                const same_kv_plane = lr.k_eq_v and !lr.has_k_norm and lr.rope_dim < 2;
-                const v_data_eff = if (same_kv_plane) kv.k_data else kv.v_data;
-                const v_meta_eff = if (same_kv_plane) kv.k_meta else kv.v_meta;
-                const use_splitk_decode = (S == 1) and
-                    (self.gqa_decode != null) and
-                    (kv.format == .bf16) and
-                    (kv.is_sliding == 0) and
-                    (lr.head_dim == 128 or lr.head_dim == 256) and
-                    (gqa_ratio >= 1 and gqa_ratio <= 8) and
-                    (cur_kv_len + 1 >= 128);
-                const use_mma_attn = (kv.format == .bf16 or kv.format == .q8_gs32) and
-                    (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) and
-                    gqa_ratio <= 32;
-                if (use_splitk_decode) {
-                    if (gqa_mod.dmlx_gqa_decode_encode_bf16(
-                        self.gqa_decode,
-                        ce.enc,
-                        self.b_q.raw.mtl_buf,
-                        0,
-                        kv.k_data,
-                        0,
-                        v_data_eff,
-                        0,
-                        self.b_attn_out.raw.mtl_buf,
-                        0,
-                        @intCast(lr.n_heads),
-                        @intCast(lr.n_kv_heads),
-                        @intCast(lr.head_dim),
-                        @intCast(cur_kv_len + 1),
-                        @intCast(kv.kv_cap),
-                        eff_scale,
-                    ) != 0) return error.MetalAttnFailed;
-                    ce.reset();
-                } else if (use_mma_attn) {
-                    const desc = pa.c_api.DmlxPrefillAttnDesc{
-                        .q_buf = self.b_q.raw.mtl_buf,
-                        .k_slab = kv.k_data,
-                        .v_slab = v_data_eff,
-                        .out_buf = self.b_attn_out.raw.mtl_buf,
-                        .k_meta = kv.k_meta,
-                        .v_meta = v_meta_eff,
-                        .kv_is_q8 = if (kv.format == .q8_gs32) 1 else 0,
-                        .S = @intCast(S),
-                        .old_kv_len = @intCast(cur_kv_len),
-                        .kv_cap = @intCast(kv.kv_cap),
-                        .n_heads = @intCast(lr.n_heads),
-                        .n_kv_heads = @intCast(lr.n_kv_heads),
-                        .head_dim = @intCast(lr.head_dim),
-                        .sliding_window = @intCast(kv.sliding_window),
-                        .out_is_f16 = 0,
-                        .attn_scale = eff_scale,
-                    };
-                    if (pa.dmlx_prefill_attn_encode(self.attn, ce.enc, &desc) != 0) return error.MetalAttnFailed;
-                    ce.reset();
+            // 2. Compiled static layer loop
+            var li: usize = seg_start_layer;
+            while (li < self.recipe.layers.len) : (li += 1) {
+                const lr = self.recipe.layers[li];
+                const lw = &self.layers[li];
+                const use_paged_layer = use_paged_kv and lw.global_idx >= 0;
+                const kv = lw.kvForSlot(slot);
+                const kv_fmt_u: u32 = @intCast(@intFromEnum(kv.format));
+                const is_sl_u: u32 = if (kv.is_sliding != 0) 1 else 0;
+                const k_meta_buf = kv.k_meta orelse self.dummy_norm.raw.mtl_buf;
+                const v_meta_buf = kv.v_meta orelse self.dummy_norm.raw.mtl_buf;
+
+                self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, lw.input_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+                try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.q_proj, self.b_q.raw.mtl_buf, S);
+                try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.k_proj, self.b_k.raw.mtl_buf, S);
+                if (!lr.k_eq_v) try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, &lw.v_proj, self.b_v.raw.mtl_buf, S);
+
+                const eff_scale: f32 = if (lr.attn_scale > 0.0) lr.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(lr.head_dim))));
+                if (use_paged_layer) {
+                    const pkv = self.paged_kv.?;
+                    const gi: usize = @intCast(lw.global_idx);
+                    const sly = pkv.sessionLayer(slot, gi);
+                    const scr = &self.paged_scratch;
+                    const nh_u: u32 = @intCast(lr.n_heads);
+                    const nkv_u: u32 = @intCast(lr.n_kv_heads);
+                    const hd_u: u32 = @intCast(lr.head_dim);
+                    const rows: u32 = @intCast(S);
+                    const kv_u: u32 = @intCast(cur_kv_len);
+                    const n_sealed: u32 = kv_u >> 4;
+                    const tail_len: u32 = kv_u & 15;
+                    const rot_row0: u32 = @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0);
+                    const row_kv_bytes: usize = @as(usize, nkv_u) * @as(usize, hd_u) * @sizeOf(u16);
+                    const is_prefill_stage = (!defer_paged_commit and rows > 16);
+
+                    if (is_prefill_stage) {
+                        const total_stage: u32 = tail_len + rows;
+                        const n_new_blks: u32 = total_stage >> 4;
+                        const new_tail: u32 = total_stage & 15;
+                        const stage = scr.stageBufs();
+                        pkv.encodeSessionCopyTailToStage(slot, enc.?, &ec, &self.paged_psos, stage, gi, tail_len);
+                        ce.runTg(self.p_qk_rope_kv, .{
+                            self.b_q.raw.mtl_buf,
+                            self.b_k.raw.mtl_buf,
+                            if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
+                            if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                            if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                            scr.b_k_stage,
+                            self.dummy_norm.raw.mtl_buf,
+                            scr.b_v_stage,
+                            self.dummy_norm.raw.mtl_buf,
+                            GraphRopeKvParams{
+                                .S = rows,
+                                .pos_start = kv_u,
+                                .n_heads = nh_u,
+                                .n_kv_heads = nkv_u,
+                                .head_dim = hd_u,
+                                .rope_dim = @intCast(lr.rope_dim),
+                                .kv_cap = 0,
+                                .has_q_norm = if (lr.has_q_norm) 1 else 0,
+                                .has_k_norm = if (lr.has_k_norm) 1 else 0,
+                                .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
+                                .k_eq_v = if (lr.k_eq_v) 1 else 0,
+                                .kv_format = 3,
+                                .is_sliding = 0,
+                                .stage_row_off = tail_len,
+                                .eps = self.recipe.rms_norm_eps,
+                                .rope_theta = lr.rope_theta,
+                            },
+                        }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
+                        ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                        ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_k_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                        ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_v_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+
+                        if (!pkv.encodeSessionSdpaTiled(slot, &enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, total_stage, .prefill, eff_scale, 0)) {
+                            return error.MetalAttnFailed;
+                        }
+                        ce = vc.CmdEncoder.init(enc.?, &ec);
+                        pkv.encodeSessionSealAndSaveTailFromStage(slot, enc.?, &ec, &self.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, true);
+                    } else {
+                        const rot_byte_off: usize = @as(usize, rot_row0) * row_kv_bytes;
+                        ce.runTg(self.p_qk_rope_kv, .{
+                            self.b_q.raw.mtl_buf,
+                            self.b_k.raw.mtl_buf,
+                            if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
+                            if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                            if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                            sly.b_tail_k,
+                            self.dummy_norm.raw.mtl_buf,
+                            sly.b_tail_v,
+                            self.dummy_norm.raw.mtl_buf,
+                            GraphRopeKvParams{
+                                .S = rows,
+                                .pos_start = kv_u,
+                                .n_heads = nh_u,
+                                .n_kv_heads = nkv_u,
+                                .head_dim = hd_u,
+                                .rope_dim = @intCast(lr.rope_dim),
+                                .kv_cap = 0,
+                                .has_q_norm = if (lr.has_q_norm) 1 else 0,
+                                .has_k_norm = if (lr.has_k_norm) 1 else 0,
+                                .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
+                                .k_eq_v = if (lr.k_eq_v) 1 else 0,
+                                .kv_format = 3,
+                                .is_sliding = 0,
+                                .stage_row_off = tail_len,
+                                .eps = self.recipe.rms_norm_eps,
+                                .rope_theta = lr.rope_theta,
+                            },
+                        }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
+                        ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                        ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+                        ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
+
+                        if (!pkv.encodeSessionSdpaTiled(slot, &enc, &cb, self.rt.queue(), &ec, &self.paged_psos, scr, gi, self.b_paged_q_rot.raw.mtl_buf, 0, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, null, self.b_attn_out.raw.mtl_buf, 0, null, rows, nh_u, n_sealed, tail_len, tail_len + rows, .verify_chain, eff_scale, 0)) {
+                            return error.MetalAttnFailed;
+                        }
+                        ce = vc.CmdEncoder.init(enc.?, &ec);
+                        if (!defer_paged_commit) {
+                            const total_tail: u32 = tail_len + rows;
+                            pkv.encodeSessionSealAndShiftTailInPlace(slot, enc.?, &ec, &self.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, true);
+                        }
+                    }
                 } else {
-                    ce.runTg(self.p_gqa_attn, .{
+                    // Fused Q/K norm + RoPE + KvLayer write (BF16 / Q8_GS32 / Q4_GS32 + sliding ring)
+                    ce.runTg(self.p_qk_rope_kv, .{
                         self.b_q.raw.mtl_buf,
+                        self.b_k.raw.mtl_buf,
+                        if (lr.k_eq_v) self.b_k.raw.mtl_buf else self.b_v.raw.mtl_buf,
+                        if (lr.has_q_norm) lw.q_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
+                        if (lr.has_k_norm) lw.k_norm.raw.mtl_buf else self.dummy_norm.raw.mtl_buf,
                         kv.k_data,
                         k_meta_buf,
                         kv.v_data,
                         v_meta_buf,
-                        self.b_attn_out.raw.mtl_buf,
-                        GraphAttnParams{
+                        GraphRopeKvParams{
+                            .S = @intCast(S),
+                            .pos_start = @intCast(cur_kv_len),
+                            .n_heads = @intCast(lr.n_heads),
+                            .n_kv_heads = @intCast(lr.n_kv_heads),
+                            .head_dim = @intCast(lr.head_dim),
+                            .rope_dim = @intCast(lr.rope_dim),
+                            .kv_cap = @intCast(kv.kv_cap),
+                            .has_q_norm = if (lr.has_q_norm) 1 else 0,
+                            .has_k_norm = if (lr.has_k_norm) 1 else 0,
+                            .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
+                            .k_eq_v = if (lr.k_eq_v) 1 else 0,
+                            .kv_format = kv_fmt_u,
+                            .is_sliding = is_sl_u,
+                            .eps = self.recipe.rms_norm_eps,
+                            .rope_theta = lr.rope_theta,
+                        },
+                    }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
+
+                    // GQA causal attention:
+                    // 1) S=1 dense BF16 decode at >=128 KV tokens -> shared 0-B TG Split-K FlashDecoding (`metal_gqa_decode`).
+                    // 2) Prefill / sliding / Q8_GS32 / HD=512 -> shared FlashAttention MMA/MPP (`metal_prefill_attn`).
+                    // 3) Q4_GS32 or non-{128,256,512} head_dim -> `graph_gqa_causal_attn_bf16` fallback.
+                    const gqa_ratio = lr.n_heads / lr.n_kv_heads;
+                    // Only share the stored K/V slab when K is neither normed nor RoPE-rotated;
+                    // otherwise `graph_qk_norm_rope_kv_write_bf16` writes pre-RoPE V into `kv.v_data`.
+                    const same_kv_plane = lr.k_eq_v and !lr.has_k_norm and lr.rope_dim < 2;
+                    const v_data_eff = if (same_kv_plane) kv.k_data else kv.v_data;
+                    const v_meta_eff = if (same_kv_plane) kv.k_meta else kv.v_meta;
+                    const use_splitk_decode = (S == 1) and
+                        (self.gqa_decode != null) and
+                        (kv.format == .bf16) and
+                        (kv.is_sliding == 0) and
+                        (lr.head_dim == 128 or lr.head_dim == 256) and
+                        (gqa_ratio >= 1 and gqa_ratio <= 8) and
+                        (cur_kv_len + 1 >= 128);
+                    const use_mma_attn = (kv.format == .bf16 or kv.format == .q8_gs32) and
+                        (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) and
+                        gqa_ratio <= 32;
+                    if (use_splitk_decode) {
+                        if (gqa_mod.dmlx_gqa_decode_encode_bf16(
+                            self.gqa_decode,
+                            ce.enc,
+                            self.b_q.raw.mtl_buf,
+                            0,
+                            kv.k_data,
+                            0,
+                            v_data_eff,
+                            0,
+                            self.b_attn_out.raw.mtl_buf,
+                            0,
+                            @intCast(lr.n_heads),
+                            @intCast(lr.n_kv_heads),
+                            @intCast(lr.head_dim),
+                            @intCast(cur_kv_len + 1),
+                            @intCast(kv.kv_cap),
+                            eff_scale,
+                        ) != 0) return error.MetalAttnFailed;
+                        ce.reset();
+                    } else if (use_mma_attn) {
+                        const desc = pa.c_api.DmlxPrefillAttnDesc{
+                            .q_buf = self.b_q.raw.mtl_buf,
+                            .k_slab = kv.k_data,
+                            .v_slab = v_data_eff,
+                            .out_buf = self.b_attn_out.raw.mtl_buf,
+                            .k_meta = kv.k_meta,
+                            .v_meta = v_meta_eff,
+                            .kv_is_q8 = if (kv.format == .q8_gs32) 1 else 0,
                             .S = @intCast(S),
                             .old_kv_len = @intCast(cur_kv_len),
                             .kv_cap = @intCast(kv.kv_cap),
@@ -1769,78 +1967,144 @@ pub const DmlxGraphEngine = struct {
                             .n_kv_heads = @intCast(lr.n_kv_heads),
                             .head_dim = @intCast(lr.head_dim),
                             .sliding_window = @intCast(kv.sliding_window),
-                            .kv_format = kv_fmt_u,
-                            .is_sliding = is_sl_u,
-                            .scale = eff_scale,
-                        },
-                    }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 32, 1, 1 });
+                            .out_is_f16 = 0,
+                            .attn_scale = eff_scale,
+                        };
+                        if (pa.dmlx_prefill_attn_encode(self.attn, ce.enc, &desc) != 0) return error.MetalAttnFailed;
+                        ce.reset();
+                    } else {
+                        ce.runTg(self.p_gqa_attn, .{
+                            self.b_q.raw.mtl_buf,
+                            kv.k_data,
+                            k_meta_buf,
+                            kv.v_data,
+                            v_meta_buf,
+                            self.b_attn_out.raw.mtl_buf,
+                            GraphAttnParams{
+                                .S = @intCast(S),
+                                .old_kv_len = @intCast(cur_kv_len),
+                                .kv_cap = @intCast(kv.kv_cap),
+                                .n_heads = @intCast(lr.n_heads),
+                                .n_kv_heads = @intCast(lr.n_kv_heads),
+                                .head_dim = @intCast(lr.head_dim),
+                                .sliding_window = @intCast(kv.sliding_window),
+                                .kv_format = kv_fmt_u,
+                                .is_sliding = is_sl_u,
+                                .scale = eff_scale,
+                            },
+                        }, .{ @intCast(lr.n_heads), @intCast(S), 1 }, .{ 32, 1, 1 });
+                    }
+                }
+
+                // O-projection + optional post-attention norm + residual add
+                try self.encodeLinear(ce, self.b_attn_out.raw.mtl_buf, &lw.o_proj, self.b_proj_out.raw.mtl_buf, S);
+                const attn_res_src = if (lr.has_post_attn_norm) blk: {
+                    self.encodeRmsNorm(ce, self.b_proj_out.raw.mtl_buf, lw.post_attn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+                    break :blk self.b_norm.raw.mtl_buf;
+                } else self.b_proj_out.raw.mtl_buf;
+                ce.runTg(self.p_res_add, .{ self.b_hidden.raw.mtl_buf, attn_res_src, GraphResParams{ .total = total_h, .scale = 1.0 } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
+
+                // FFN block (Dense SwiGLU/GeGLU or Declarative MoE)
+                const ffn_in = if (lr.has_pre_ffn_norm) blk: {
+                    self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, lw.pre_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+                    break :blk self.b_norm.raw.mtl_buf;
+                } else self.b_hidden.raw.mtl_buf;
+
+                if (lr.moe) |moe_cfg| {
+                    if (self.stream_eng != null) {
+                        const moe_li: usize = @intCast(lw.moe_layer_idx);
+                        if (spec_sess.active) {
+                            try self.encodeMoeFfnSpec(ce, lr, moe_cfg, lw, moe_li, ffn_in, S);
+                            self.encodePostFfnResidual(ce, lr, lw, S, total_h, res_tg);
+                        } else {
+                            try self.encodeMoeFfnStreaming(li, moe_li, lr, moe_cfg, lw, ffn_in, S, total_h, res_tg, &cb, &enc, &ec, &prev_stream_handle);
+                            ce = vc.CmdEncoder.init(enc.?, &ec);
+                        }
+                    } else {
+                        try self.encodeMoeFfn(ce, lr, moe_cfg, lw, ffn_in, S);
+                        self.encodePostFfnResidual(ce, lr, lw, S, total_h, res_tg);
+                    }
+                } else {
+                    try self.encodeGatedFfn(ce, ffn_in, &lw.gate_proj, &lw.up_proj, &lw.down_proj, self.b_proj_out.raw.mtl_buf, S, lr.intermediate_size, H, if (lr.ffn_kind == .dense_geglu) 1 else 0);
+                    self.encodePostFfnResidual(ce, lr, lw, S, total_h, res_tg);
                 }
             }
 
-            // O-projection + optional post-attention norm + residual add
-            try self.encodeLinear(ce, self.b_attn_out.raw.mtl_buf, &lw.o_proj, self.b_proj_out.raw.mtl_buf, S);
-            const attn_res_src = if (lr.has_post_attn_norm) blk: {
-                self.encodeRmsNorm(ce, self.b_proj_out.raw.mtl_buf, lw.post_attn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
-                break :blk self.b_norm.raw.mtl_buf;
-            } else self.b_proj_out.raw.mtl_buf;
-            ce.runTg(self.p_res_add, .{ self.b_hidden.raw.mtl_buf, attn_res_src, GraphResParams{ .total = total_h, .scale = 1.0 } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
+            // 3. Final RMSNorm + LM Head + Argmax (only last row when caller does not need all-row argmax)
+            self.encodeRmsNormOff(ce, self.b_hidden.raw.mtl_buf, lm_in_off, self.final_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, lm_rows);
 
-            // FFN block (Dense SwiGLU/GeGLU or Declarative MoE)
-            const ffn_in = if (lr.has_pre_ffn_norm) blk: {
-                self.encodeRmsNorm(ce, self.b_hidden.raw.mtl_buf, lw.pre_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
-                break :blk self.b_norm.raw.mtl_buf;
-            } else self.b_hidden.raw.mtl_buf;
-
-            if (lr.moe) |moe_cfg| {
-                try self.encodeMoeFfn(ce, lr, moe_cfg, lw, ffn_in, S);
+            if (can_use_fused_lmh) {
+                const rc = lmh_mod.dmlx_lmhead_encode_argmax_q4_g64(
+                    self.lmhead,
+                    ce.enc,
+                    0,
+                    self.b_norm.raw.mtl_buf,
+                    0,
+                    1,
+                    0,
+                    lm_ref.q4.w.raw.mtl_buf,
+                    0,
+                    lm_ref.q4.scales.raw.mtl_buf,
+                    0,
+                    lm_ref.q4.biases.raw.mtl_buf,
+                    0,
+                    self.b_argmax.raw.mtl_buf,
+                    0,
+                    @intCast(lm_rows),
+                    @intCast(H),
+                    @intCast(V),
+                );
+                if (rc != 0) return error.MetalLmHeadFailed;
             } else {
-                try self.encodeGatedFfn(ce, ffn_in, &lw.gate_proj, &lw.up_proj, &lw.down_proj, self.b_proj_out.raw.mtl_buf, S, lr.intermediate_size, H, if (lr.ffn_kind == .dense_geglu) 1 else 0);
+                try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, lm_ref, self.b_logits.raw.mtl_buf, lm_rows);
+                ce.runTg(self.p_argmax, .{ self.b_logits.raw.mtl_buf, self.b_argmax.raw.mtl_buf, GraphArgmaxParams{ .M = @intCast(lm_rows), .V = @intCast(V) } }, .{ @intCast(lm_rows), 1, 1 }, .{ 256, 1, 1 });
             }
-            const ffn_res_src = if (lr.has_post_ffn_norm) blk: {
-                self.encodeRmsNorm(ce, self.b_proj_out.raw.mtl_buf, lw.post_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
-                break :blk self.b_norm.raw.mtl_buf;
-            } else self.b_proj_out.raw.mtl_buf;
-            ce.runTg(self.p_res_add, .{ self.b_hidden.raw.mtl_buf, ffn_res_src, GraphResParams{ .total = total_h, .scale = 1.0 } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
 
-            if (lw.layer_scalar != 1.0) {
-                ce.runTg(self.p_scale_inplace, .{ self.b_hidden.raw.mtl_buf, GraphResParams{ .total = total_h, .scale = lw.layer_scalar } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
+            if (!spec_sess.active) break;
+
+            const se = &self.stream_eng.?;
+            const outcome = try se.finishSpecSegment(&spec_sess, &cb, &enc, "graph_stream_spec", &prev_stream_handle, .{});
+            switch (outcome) {
+                .all_hit => break,
+                .miss => |miss_moe_li| {
+                    const miss_li = self.moe_to_layer[miss_moe_li];
+                    const miss_lr = self.recipe.layers[miss_li];
+                    const miss_lw = &self.layers[miss_li];
+                    const miss_ffn_in = if (miss_lr.has_pre_ffn_norm) self.b_norm.raw.mtl_buf else self.b_hidden.raw.mtl_buf;
+                    try self.resolveGraphSpecMissLayer(
+                        miss_li,
+                        miss_moe_li,
+                        miss_lr,
+                        miss_lr.moe.?,
+                        miss_lw,
+                        miss_ffn_in,
+                        S,
+                        total_h,
+                        res_tg,
+                        &cb,
+                        &enc,
+                        &ec,
+                        &prev_stream_handle,
+                    );
+                    se.advanceAfterSpecMiss(&spec_sess, miss_moe_li);
+                    seg_start_layer = miss_li + 1;
+                },
             }
         }
 
-        // 3. Final RMSNorm + LM Head + Argmax (only last row when caller does not need all-row argmax)
-        self.encodeRmsNormOff(ce, self.b_hidden.raw.mtl_buf, lm_in_off, self.final_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, lm_rows);
-
-        if (can_use_fused_lmh) {
-            const rc = lmh_mod.dmlx_lmhead_encode_argmax_q4_g64(
-                self.lmhead,
-                ce.enc,
-                0,
-                self.b_norm.raw.mtl_buf,
-                0,
-                1,
-                0,
-                lm_ref.q4.w.raw.mtl_buf,
-                0,
-                lm_ref.q4.scales.raw.mtl_buf,
-                0,
-                lm_ref.q4.biases.raw.mtl_buf,
-                0,
-                self.b_argmax.raw.mtl_buf,
-                0,
-                @intCast(lm_rows),
-                @intCast(H),
-                @intCast(V),
-            );
-            if (rc != 0) return error.MetalLmHeadFailed;
-        } else {
-            try self.encodeLinear(ce, self.b_norm.raw.mtl_buf, lm_ref, self.b_logits.raw.mtl_buf, lm_rows);
-            ce.runTg(self.p_argmax, .{ self.b_logits.raw.mtl_buf, self.b_argmax.raw.mtl_buf, GraphArgmaxParams{ .M = @intCast(lm_rows), .V = @intCast(V) } }, .{ @intCast(lm_rows), 1, 1 }, .{ 256, 1, 1 });
+        if (!spec_sess.committed) {
+            shim.c_api.dmlx_mtl_enc_end(enc.?);
+            shim.release(&enc);
+            if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "graph_engine") != 0) {
+                return error.MetalCommandFailed;
+            }
+            if (prev_stream_handle) |*ph| {
+                if (self.stream_eng) |*se| se.exec.endLayer(ph);
+                prev_stream_handle = null;
+            }
         }
-
-        shim.c_api.dmlx_mtl_enc_end(enc.?);
-        shim.release(&enc);
-        if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb, "graph_engine") != 0) {
-            return error.MetalCommandFailed;
+        if (self.stream_eng) |*se| {
+            if (S >= 256) _ = se.exec.finishPrefillPhase(S);
         }
         if (!defer_paged_commit) {
             if (use_paged_kv) {
@@ -2059,7 +2323,472 @@ pub const DmlxGraphEngine = struct {
             },
         }, .{ @intCast((H + 255) / 256), @intCast(S), 1 }, .{ 256, 1, 1 });
     }
+
+    fn encodePostFfnResidual(
+        self: *DmlxGraphEngine,
+        ce: vc.CmdEncoder,
+        lr: LayerRecipe,
+        lw: *const LayerWeights,
+        S: usize,
+        total_h: u32,
+        res_tg: u32,
+    ) void {
+        const ffn_res_src = if (lr.has_post_ffn_norm) blk: {
+            self.encodeRmsNorm(ce, self.b_proj_out.raw.mtl_buf, lw.post_ffn_norm.raw.mtl_buf, self.b_norm.raw.mtl_buf, S);
+            break :blk self.b_norm.raw.mtl_buf;
+        } else self.b_proj_out.raw.mtl_buf;
+        ce.runTg(self.p_res_add, .{ self.b_hidden.raw.mtl_buf, ffn_res_src, GraphResParams{ .total = total_h, .scale = 1.0 } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
+        if (lw.layer_scalar != 1.0) {
+            ce.runTg(self.p_scale_inplace, .{ self.b_hidden.raw.mtl_buf, GraphResParams{ .total = total_h, .scale = lw.layer_scalar } }, .{ res_tg, 1, 1 }, .{ 256, 1, 1 });
+        }
+    }
+
+    fn encodeGraphStreamWave(
+        self: *const DmlxGraphEngine,
+        ce: vc.CmdEncoder,
+        slot_map: vc.BufOff,
+        ffn_in: ?*anyopaque,
+        moe_cfg: MoeRecipe,
+        is_geglu: u32,
+    ) void {
+        const se = &self.stream_eng.?;
+        const lay = &self.stream_layout;
+        const H = self.recipe.hidden_size;
+        const I = moe_cfg.moe_intermediate_size;
+        const gu_sp = GraphMoeStreamGemmParams{
+            .N = @intCast(I),
+            .K = @intCast(H),
+            .top_k = @intCast(moe_cfg.top_k),
+            .flag = is_geglu,
+            .slot_stride = se.slot_stride,
+            .w0_off = @intCast(lay.gu_w_off),
+            .sc0_off = @intCast(lay.gu_sc_off),
+            .bs0_off = @intCast(lay.gu_bs_off),
+            .w1_off = @intCast(lay.gu_w_off + lay.gate_w_bytes),
+            .sc1_off = @intCast(lay.gu_sc_off + lay.gate_sc_bytes),
+            .bs1_off = @intCast(lay.gu_bs_off + lay.gate_sc_bytes),
+        };
+        const dn_sp = GraphMoeStreamGemmParams{
+            .N = @intCast(H),
+            .K = @intCast(I),
+            .top_k = @intCast(moe_cfg.top_k),
+            .flag = 0,
+            .slot_stride = se.slot_stride,
+            .w0_off = @intCast(lay.dn_w_off),
+            .sc0_off = @intCast(lay.dn_sc_off),
+            .bs0_off = @intCast(lay.dn_bs_off),
+        };
+        ce.runIndirect(self.p_moe_gu_q4_stream, .{
+            ffn_in,
+            se.slab,
+            slot_map,
+            self.b_work_experts.raw.mtl_buf,
+            self.b_work_offsets.raw.mtl_buf,
+            self.b_work_counts.raw.mtl_buf,
+            self.b_work_pairs.raw.mtl_buf,
+            self.b_moe_mid.raw.mtl_buf,
+            gu_sp,
+        }, self.b_indirect_gu.raw.mtl_buf, 0, .{ 256, 1, 1 });
+        ce.runIndirect(self.p_moe_dn_q4_stream, .{
+            self.b_moe_mid.raw.mtl_buf,
+            se.slab,
+            slot_map,
+            self.b_work_experts.raw.mtl_buf,
+            self.b_work_offsets.raw.mtl_buf,
+            self.b_work_counts.raw.mtl_buf,
+            self.b_work_pairs.raw.mtl_buf,
+            self.b_moe_out.raw.mtl_buf,
+            dn_sp,
+        }, self.b_indirect_dn.raw.mtl_buf, 0, .{ 256, 1, 1 });
+    }
+
+    const GraphStreamHooks = struct {
+        self: *DmlxGraphEngine,
+        lr: LayerRecipe,
+        moe_cfg: MoeRecipe,
+        lw: *const LayerWeights,
+        ffn_in: ?*anyopaque,
+        S: usize,
+        total_h: u32,
+        res_tg: u32,
+        is_geglu: u32,
+        has_shared: bool,
+        has_shared_gate: bool,
+        err_out: *?anyerror,
+
+        pub fn hasShared(h: @This()) bool {
+            return h.has_shared;
+        }
+
+        pub fn encodeShared(h: @This(), enc: *anyopaque, ec: *shim.EncoderCache) void {
+            if (!h.has_shared) return;
+            const ce = vc.CmdEncoder.init(enc, ec);
+            h.self.encodeGatedFfn(ce, h.ffn_in, &h.lw.shared_gate_proj, &h.lw.shared_up_proj, &h.lw.shared_down_proj, h.self.b_shared_out.raw.mtl_buf, h.S, h.lw.shared_gate_proj.n, h.self.recipe.hidden_size, h.is_geglu) catch |err| {
+                h.err_out.* = err;
+                return;
+            };
+            if (h.has_shared_gate) {
+                h.self.encodeLinear(ce, h.ffn_in, &h.lw.shared_expert_gate, h.self.b_shared_gate.raw.mtl_buf, h.S) catch |err| {
+                    h.err_out.* = err;
+                };
+            }
+        }
+
+        pub fn encodeWave(h: @This(), enc: *anyopaque, ec: *shim.EncoderCache, slot_map: vc.BufOff) void {
+            h.self.encodeGraphStreamWave(vc.CmdEncoder.init(enc, ec), slot_map, h.ffn_in, h.moe_cfg, h.is_geglu);
+        }
+
+        pub fn encodeCombine(h: @This(), enc: *anyopaque, ec: *shim.EncoderCache) void {
+            const ce = vc.CmdEncoder.init(enc, ec);
+            const H = h.self.recipe.hidden_size;
+            ce.runTg(h.self.p_moe_reduce, .{
+                h.self.b_moe_out.raw.mtl_buf,
+                h.self.b_topk_weights.raw.mtl_buf,
+                if (h.has_shared) h.self.b_shared_out.raw.mtl_buf else h.self.moe_dummy_f32.raw.mtl_buf,
+                if (h.has_shared_gate) h.self.b_shared_gate.raw.mtl_buf else h.self.moe_dummy_f32.raw.mtl_buf,
+                h.self.b_proj_out.raw.mtl_buf,
+                GraphMoeReduceParams{
+                    .S = @intCast(h.S),
+                    .H = @intCast(H),
+                    .top_k = @intCast(h.moe_cfg.top_k),
+                    .has_shared = if (h.has_shared) 1 else 0,
+                    .has_shared_gate = if (h.has_shared_gate) 1 else 0,
+                },
+            }, .{ @intCast((H + 255) / 256), @intCast(h.S), 1 }, .{ 256, 1, 1 });
+            h.self.encodePostFfnResidual(ce, h.lr, h.lw, h.S, h.total_h, h.res_tg);
+        }
+    };
+
+    fn encodeMoeFfnSpec(
+        self: *DmlxGraphEngine,
+        ce: vc.CmdEncoder,
+        lr: LayerRecipe,
+        moe_cfg: MoeRecipe,
+        lw: *const LayerWeights,
+        moe_li: usize,
+        ffn_in: ?*anyopaque,
+        S: usize,
+    ) !void {
+        const se = &self.stream_eng.?;
+        const H = self.recipe.hidden_size;
+        const I = moe_cfg.moe_intermediate_size;
+        const is_geglu: u32 = if (lr.ffn_kind == .dense_geglu) 1 else 0;
+        const has_shared = lw.shared_gate_proj.isLoaded();
+        const has_shared_gate = has_shared and lw.shared_expert_gate.isLoaded();
+
+        try self.encodeLinear(ce, ffn_in, &lw.router_proj, self.b_router_logits.raw.mtl_buf, S);
+        ce.runTg(self.p_moe_route, .{
+            self.b_router_logits.raw.mtl_buf,
+            if (!lw.router_bias.isEmpty()) lw.router_bias.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            if (!lw.per_expert_scale.isEmpty()) lw.per_expert_scale.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            self.b_topk_ids.raw.mtl_buf,
+            self.b_topk_weights.raw.mtl_buf,
+            GraphMoeRouteParams{
+                .S = @intCast(S),
+                .E = @intCast(moe_cfg.num_experts),
+                .top_k = @intCast(moe_cfg.top_k),
+                .router_kind = @intFromEnum(moe_cfg.router_kind),
+                .norm_topk_prob = if (moe_cfg.norm_topk_prob) 1 else 0,
+                .has_bias = if (!lw.router_bias.isEmpty()) 1 else 0,
+                .has_per_expert_scale = if (!lw.per_expert_scale.isEmpty()) 1 else 0,
+                .route_scale = moe_cfg.route_scale,
+            },
+        }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
+
+        const gate_after = shim.c_api.dmlx_mtl_enc_get_indirect_gate_cursor() + 1;
+        const rmap = se.residentMapSlice(moe_li);
+        ce.runTg(self.p_moe_pack_spec, .{
+            self.b_topk_ids.raw.mtl_buf,
+            self.b_work_experts.raw.mtl_buf,
+            self.b_work_offsets.raw.mtl_buf,
+            self.b_work_counts.raw.mtl_buf,
+            self.b_work_pairs.raw.mtl_buf,
+            self.b_indirect_gu.raw.mtl_buf,
+            self.b_indirect_dn.raw.mtl_buf,
+            se.b_indirect_saved,
+            rmap,
+            se.b_gate_args,
+            se.b_spec_status,
+            se.traceSlice(moe_li),
+            GraphMoeSpecPackParams{
+                .S = @intCast(S),
+                .E = @intCast(moe_cfg.num_experts),
+                .top_k = @intCast(moe_cfg.top_k),
+                .inter_dim = @intCast(I),
+                .hidden_dim = @intCast(H),
+                .layer = @intCast(moe_li),
+                .gate_after = gate_after,
+            },
+        }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+
+        if (has_shared) {
+            try self.encodeGatedFfn(ce, ffn_in, &lw.shared_gate_proj, &lw.shared_up_proj, &lw.shared_down_proj, self.b_shared_out.raw.mtl_buf, S, lw.shared_gate_proj.n, H, is_geglu);
+            if (has_shared_gate) try self.encodeLinear(ce, ffn_in, &lw.shared_expert_gate, self.b_shared_gate.raw.mtl_buf, S);
+        }
+        self.encodeGraphStreamWave(ce, rmap, ffn_in, moe_cfg, is_geglu);
+        ce.runTg(self.p_moe_reduce, .{
+            self.b_moe_out.raw.mtl_buf,
+            self.b_topk_weights.raw.mtl_buf,
+            if (has_shared) self.b_shared_out.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            if (has_shared_gate) self.b_shared_gate.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            self.b_proj_out.raw.mtl_buf,
+            GraphMoeReduceParams{
+                .S = @intCast(S),
+                .H = @intCast(H),
+                .top_k = @intCast(moe_cfg.top_k),
+                .has_shared = if (has_shared) 1 else 0,
+                .has_shared_gate = if (has_shared_gate) 1 else 0,
+            },
+        }, .{ @intCast((H + 255) / 256), @intCast(S), 1 }, .{ 256, 1, 1 });
+    }
+
+    fn resolveGraphSpecMissLayer(
+        self: *DmlxGraphEngine,
+        miss_li: usize,
+        miss_moe_li: usize,
+        lr: LayerRecipe,
+        moe_cfg: MoeRecipe,
+        lw: *const LayerWeights,
+        ffn_in: ?*anyopaque,
+        S: usize,
+        total_h: u32,
+        res_tg: u32,
+        cb_p: *?*anyopaque,
+        enc_p: *?*anyopaque,
+        ec: *shim.EncoderCache,
+        prev_handle: *?streaming_mod.ActiveLayerHandle,
+    ) !void {
+        const se = &self.stream_eng.?;
+        const saved = vc.bufConstPtr(u32, se.b_indirect_saved);
+        @memcpy(vc.bufPtr(u32, self.b_indirect_gu.raw.mtl_buf)[0..3], saved[0..3]);
+        @memcpy(vc.bufPtr(u32, self.b_indirect_dn.raw.mtl_buf)[0..3], saved[3..6]);
+
+        const n_active = @min(@as(usize, saved[1]), moe_cfg.num_experts);
+        const active_ids = vc.bufConstPtr(u32, self.b_work_experts.raw.mtl_buf)[0..n_active];
+        const active_weights = vc.bufConstPtr(u32, self.b_work_counts.raw.mtl_buf)[0..n_active];
+        const has_shared = lw.shared_gate_proj.isLoaded();
+        var hook_err: ?anyerror = null;
+        const hooks = GraphStreamHooks{
+            .self = self,
+            .lr = lr,
+            .moe_cfg = moe_cfg,
+            .lw = lw,
+            .ffn_in = ffn_in,
+            .S = S,
+            .total_h = total_h,
+            .res_tg = res_tg,
+            .is_geglu = if (lr.ffn_kind == .dense_geglu) 1 else 0,
+            .has_shared = has_shared,
+            .has_shared_gate = has_shared and lw.shared_expert_gate.isLoaded(),
+            .err_out = &hook_err,
+        };
+        if (se.executeLayerWaves(
+            miss_moe_li,
+            active_ids,
+            active_weights,
+            .{},
+            &.{},
+            &.{},
+            false,
+            miss_li + 1 < self.recipe.layers.len,
+            cb_p,
+            enc_p,
+            ec,
+            prev_handle,
+            hooks,
+        ) != 0) return error.MetalCommandFailed;
+        if (hook_err) |err| return err;
+    }
+
+    fn encodeMoeFfnStreaming(
+        self: *DmlxGraphEngine,
+        li: usize,
+        moe_li: usize,
+        lr: LayerRecipe,
+        moe_cfg: MoeRecipe,
+        lw: *const LayerWeights,
+        ffn_in: ?*anyopaque,
+        S: usize,
+        total_h: u32,
+        res_tg: u32,
+        cb_p: *?*anyopaque,
+        enc_p: *?*anyopaque,
+        ec: *shim.EncoderCache,
+        prev_handle: *?streaming_mod.ActiveLayerHandle,
+    ) !void {
+        const se = &self.stream_eng.?;
+        const H = self.recipe.hidden_size;
+        const I = moe_cfg.moe_intermediate_size;
+        const ce = vc.CmdEncoder.init(enc_p.*.?, ec);
+
+        try self.encodeLinear(ce, ffn_in, &lw.router_proj, self.b_router_logits.raw.mtl_buf, S);
+        ce.runTg(self.p_moe_route, .{
+            self.b_router_logits.raw.mtl_buf,
+            if (!lw.router_bias.isEmpty()) lw.router_bias.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            if (!lw.per_expert_scale.isEmpty()) lw.per_expert_scale.raw.mtl_buf else self.moe_dummy_f32.raw.mtl_buf,
+            self.b_topk_ids.raw.mtl_buf,
+            self.b_topk_weights.raw.mtl_buf,
+            GraphMoeRouteParams{
+                .S = @intCast(S),
+                .E = @intCast(moe_cfg.num_experts),
+                .top_k = @intCast(moe_cfg.top_k),
+                .router_kind = @intFromEnum(moe_cfg.router_kind),
+                .norm_topk_prob = if (moe_cfg.norm_topk_prob) 1 else 0,
+                .has_bias = if (!lw.router_bias.isEmpty()) 1 else 0,
+                .has_per_expert_scale = if (!lw.per_expert_scale.isEmpty()) 1 else 0,
+                .route_scale = moe_cfg.route_scale,
+            },
+        }, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(self.p_moe_pack, .{
+            self.b_topk_ids.raw.mtl_buf,
+            self.b_work_experts.raw.mtl_buf,
+            self.b_work_offsets.raw.mtl_buf,
+            self.b_work_counts.raw.mtl_buf,
+            self.b_work_pairs.raw.mtl_buf,
+            self.b_indirect_gu.raw.mtl_buf,
+            self.b_indirect_dn.raw.mtl_buf,
+            GraphMoePackParams{
+                .S = @intCast(S),
+                .E = @intCast(moe_cfg.num_experts),
+                .top_k = @intCast(moe_cfg.top_k),
+                .inter_dim = @intCast(I),
+                .hidden_dim = @intCast(H),
+            },
+        }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+
+        shim.c_api.dmlx_mtl_enc_end(enc_p.*);
+        shim.release(enc_p);
+        if (shim.c_api.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, "graph_stream_router") != 0) {
+            shim.release(cb_p);
+            return error.MetalCommandFailed;
+        }
+        shim.release(cb_p);
+
+        if (prev_handle.*) |*ph| {
+            se.exec.endLayer(ph);
+            prev_handle.* = null;
+        }
+
+        const n_active = @min(@as(usize, vc.bufConstPtr(u32, self.b_indirect_gu.raw.mtl_buf)[1]), moe_cfg.num_experts);
+        const active_ids = vc.bufConstPtr(u32, self.b_work_experts.raw.mtl_buf)[0..n_active];
+        const active_weights = vc.bufConstPtr(u32, self.b_work_counts.raw.mtl_buf)[0..n_active];
+        const has_shared = lw.shared_gate_proj.isLoaded();
+        var hook_err: ?anyerror = null;
+        const hooks = GraphStreamHooks{
+            .self = self,
+            .lr = lr,
+            .moe_cfg = moe_cfg,
+            .lw = lw,
+            .ffn_in = ffn_in,
+            .S = S,
+            .total_h = total_h,
+            .res_tg = res_tg,
+            .is_geglu = if (lr.ffn_kind == .dense_geglu) 1 else 0,
+            .has_shared = has_shared,
+            .has_shared_gate = has_shared and lw.shared_expert_gate.isLoaded(),
+            .err_out = &hook_err,
+        };
+        if (se.executeLayerWaves(
+            moe_li,
+            active_ids,
+            active_weights,
+            .{},
+            &.{},
+            &.{},
+            S > 1,
+            li + 1 < self.recipe.layers.len,
+            cb_p,
+            enc_p,
+            ec,
+            prev_handle,
+            hooks,
+        ) != 0) return error.MetalCommandFailed;
+        if (hook_err) |err| return err;
+    }
 };
+
+fn ensureGraphQ4MoePackedDir(
+    allocator: std.mem.Allocator,
+    rt: *MetalRuntime,
+    store: *const TensorStore,
+    pool: ?*sf.FdPool,
+    recipe: *const ModelRecipe,
+    moe_to_layer: []const usize,
+    n_experts: usize,
+    layout: streaming_mod.Q4G64ExpertLayout,
+    out_dir: []const u8,
+) !bool {
+    const num_moe = moe_to_layer.len;
+    const expected_manifest = try std.fmt.allocPrint(
+        allocator,
+        "format=q4_g64_switch_v1\nlayers={d}\nexperts={d}\nhidden={d}\nintermediate={d}\ngroup_size={d}\nstride={d}\n",
+        .{ num_moe, n_experts, layout.hidden_size, layout.moe_intermediate, layout.group_size, layout.stride_bytes },
+    );
+    defer allocator.free(expected_manifest);
+
+    if (try streaming_mod.isPackedDirReady(allocator, out_dir, num_moe, expected_manifest)) return true;
+
+    const layer_bytes = std.math.mul(usize, n_experts, layout.stride_bytes) catch return error.OutOfMemory;
+    const layer_buf = try allocator.alloc(u8, layer_bytes);
+    defer allocator.free(layer_buf);
+
+    for (moe_to_layer, 0..) |li, moe_li| {
+        const moe_cfg = recipe.layers[li].moe.?;
+        var bank = try nw.loadExpertBankFromStore(
+            rt,
+            store,
+            pool,
+            recipe.weight_prefix,
+            li,
+            moe_cfg.num_experts,
+            moe_cfg.moe_intermediate_size,
+            recipe.hidden_size,
+            true,
+            false,
+            allocator,
+        );
+        defer bank.deinit(rt);
+
+        if (bank.gate.kind != .q4_g64 or bank.up.kind != .q4_g64 or bank.down.kind != .q4_g64) {
+            return false;
+        }
+        const gw_all = bank.gate.q4.w.asConstSlice(u8);
+        const gs_all = bank.gate.q4.scales.asConstSlice(u8);
+        const gb_all = bank.gate.q4.biases.asConstSlice(u8);
+        const uw_all = bank.up.q4.w.asConstSlice(u8);
+        const us_all = bank.up.q4.scales.asConstSlice(u8);
+        const ub_all = bank.up.q4.biases.asConstSlice(u8);
+        const dw_all = bank.down.q4.w.asConstSlice(u8);
+        const ds_all = bank.down.q4.scales.asConstSlice(u8);
+        const db_all = bank.down.q4.biases.asConstSlice(u8);
+        if (gw_all.len < n_experts * layout.gate_w_bytes or uw_all.len < n_experts * layout.gate_w_bytes or
+            gs_all.len < n_experts * layout.gate_sc_bytes or gb_all.len < n_experts * layout.gate_sc_bytes or
+            us_all.len < n_experts * layout.gate_sc_bytes or ub_all.len < n_experts * layout.gate_sc_bytes or
+            dw_all.len < n_experts * layout.dn_w_bytes or ds_all.len < n_experts * layout.dn_sc_bytes or
+            db_all.len < n_experts * layout.dn_sc_bytes)
+        {
+            return false;
+        }
+
+        @memset(layer_buf, 0);
+        for (0..n_experts) |e| {
+            const dst = layer_buf[e * layout.stride_bytes ..];
+            @memcpy(dst[layout.gu_w_off..][0..layout.gate_w_bytes], gw_all[e * layout.gate_w_bytes ..][0..layout.gate_w_bytes]);
+            @memcpy(dst[layout.gu_w_off + layout.gate_w_bytes ..][0..layout.gate_w_bytes], uw_all[e * layout.gate_w_bytes ..][0..layout.gate_w_bytes]);
+            @memcpy(dst[layout.gu_sc_off..][0..layout.gate_sc_bytes], gs_all[e * layout.gate_sc_bytes ..][0..layout.gate_sc_bytes]);
+            @memcpy(dst[layout.gu_sc_off + layout.gate_sc_bytes ..][0..layout.gate_sc_bytes], us_all[e * layout.gate_sc_bytes ..][0..layout.gate_sc_bytes]);
+            @memcpy(dst[layout.gu_bs_off..][0..layout.gate_sc_bytes], gb_all[e * layout.gate_sc_bytes ..][0..layout.gate_sc_bytes]);
+            @memcpy(dst[layout.gu_bs_off + layout.gate_sc_bytes ..][0..layout.gate_sc_bytes], ub_all[e * layout.gate_sc_bytes ..][0..layout.gate_sc_bytes]);
+            @memcpy(dst[layout.dn_w_off..][0..layout.dn_w_bytes], dw_all[e * layout.dn_w_bytes ..][0..layout.dn_w_bytes]);
+            @memcpy(dst[layout.dn_sc_off..][0..layout.dn_sc_bytes], ds_all[e * layout.dn_sc_bytes ..][0..layout.dn_sc_bytes]);
+            @memcpy(dst[layout.dn_bs_off..][0..layout.dn_sc_bytes], db_all[e * layout.dn_sc_bytes ..][0..layout.dn_sc_bytes]);
+        }
+        try streaming_mod.writePackedLayerAtomic(allocator, out_dir, moe_li, layer_buf);
+    }
+
+    try streaming_mod.commitPackedDirManifest(allocator, out_dir, expected_manifest);
+    return true;
+}
 
 fn loadCheckedLinear(
     rt: *MetalRuntime,
@@ -2115,6 +2844,7 @@ fn loadLayerMoeWeights(
     moe_cfg: MoeRecipe,
     lw: *LayerWeights,
     pin_routed_experts: bool,
+    skip_routed_experts: bool,
     allocator: std.mem.Allocator,
 ) !void {
     const is_gguf = store.isGguf();
@@ -2146,20 +2876,22 @@ fn loadLayerMoeWeights(
         }
     }
 
-    // 4. Routed experts
-    lw.experts = try nw.loadExpertBankFromStore(
-        rt,
-        store,
-        pool,
-        recipe.weight_prefix,
-        li,
-        moe_cfg.num_experts,
-        moe_cfg.moe_intermediate_size,
-        recipe.hidden_size,
-        recipe.prefer_q4_weights,
-        pin_routed_experts,
-        allocator,
-    );
+    // 4. Routed experts (skipped when StreamingMoE serves them on demand from NVMe slab)
+    if (!skip_routed_experts) {
+        lw.experts = try nw.loadExpertBankFromStore(
+            rt,
+            store,
+            pool,
+            recipe.weight_prefix,
+            li,
+            moe_cfg.num_experts,
+            moe_cfg.moe_intermediate_size,
+            recipe.hidden_size,
+            recipe.prefer_q4_weights,
+            pin_routed_experts,
+            allocator,
+        );
+    }
 
     // 5. Optional shared dense expert or parallel dense MLP
     if (moe_cfg.shared_intermediate_size > 0 or moe_cfg.has_parallel_dense_mlp) {
@@ -2859,6 +3591,53 @@ test "DmlxGraphEngine declarative MoE (Q4_G64 switch_mlp + softmax_all + shared 
     };
     try std.testing.expectEqual(cpu_best, gpu_t0);
     for (0..V) |v| try std.testing.expectApproxEqAbs(cpu_l0[v], gpu_l0[v], 0.12);
+
+    // B. StreamingMoE GPU engine over the exact same Q4_G64 switch_mlp model:
+    // Exercises cold misses, tight wave tiling (6 slots < 8 experts), shared-expert
+    // overlap, warm zero-replay speculative single-CB hits, and bit-exact parity vs Resident!
+    {
+        var gpa = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }){};
+        defer _ = gpa.deinit();
+        const s_alloc = gpa.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const packed_dir = try std.fs.path.join(s_alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "packed_graph_moe" });
+        defer s_alloc.free(packed_dir);
+
+        const eng_str = try DmlxGraphEngine.initFromStore(s_alloc, &rt, .{
+            .arch_name = "moe_q4_streaming",
+            .vocab_size = V,
+            .hidden_size = H,
+            .max_seq_len = 64,
+            .tie_word_embeddings = true,
+            .streaming_packed_dir = packed_dir,
+            .streaming_force = true,
+            .streaming_slots_override = 6,
+            .layers = &lrs,
+        }, &store, &pool);
+        defer eng_str.deinit();
+        try std.testing.expect(eng_str.streamingActive());
+        try std.testing.expect(!eng_str.layers[0].experts.isLoaded());
+
+        var s_logits_inc: [V]f32 = undefined;
+        _ = try eng_str.forwardStep(seq[0..3], null, null);
+        const s_t_inc = try eng_str.forwardStep(seq[3..4], null, &s_logits_inc);
+        try std.testing.expectEqual(t_inc, s_t_inc);
+        for (0..V) |v| try std.testing.expectApproxEqAbs(logits_inc[v], s_logits_inc[v], 1e-5);
+
+        eng_str.reset();
+        var s_logits_full: [V]f32 = undefined;
+        const s_t_full = try eng_str.forwardStep(&seq, null, &s_logits_full);
+        try std.testing.expectEqual(t_full, s_t_full);
+        for (0..V) |v| try std.testing.expectApproxEqAbs(logits_full[v], s_logits_full[v], 1e-5);
+
+        // Warm 1-token decode exercises speculative single-CB hit/miss recovery path.
+        eng_str.reset();
+        var s_l0: [V]f32 = undefined;
+        const s_t0 = try eng_str.forwardStep(seq[0..1], null, &s_l0);
+        try std.testing.expectEqual(gpu_t0, s_t0);
+        for (0..V) |v| try std.testing.expectApproxEqAbs(gpu_l0[v], s_l0[v], 1e-5);
+    }
 }
 
 test "DmlxGraphEngine declarative MoE handles fused gate_up_proj, topk_softmax+per_expert_scale+GeGLU, and sigmoid_bias" {

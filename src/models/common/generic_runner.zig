@@ -55,7 +55,11 @@ pub const GenericNativeRunner = struct {
     ) !*GenericNativeRunner {
         var store = try ts_mod.TensorStore.open(allocator, model_path);
         defer store.deinit();
-        const self = try initFromOpenStore(allocator, &store, recipe);
+        var eff_recipe = recipe;
+        if (eff_recipe.streaming_model_dir.len == 0) {
+            eff_recipe.streaming_model_dir = model_path;
+        }
+        const self = try initFromOpenStore(allocator, &store, eff_recipe);
         self.bindModelPath(model_path);
         return self;
     }
@@ -100,6 +104,7 @@ pub const GenericNativeRunner = struct {
         errdefer self.spec.deinit();
         errdefer self.ms_prefix.deinit(null);
         self.engine = try graph_mod.DmlxGraphEngine.initFromStore(allocator, &self.rt, recipe, store, &pool);
+        self.spec.setMaxNodes(self.engine.recommendedSpecDraftCap(self.spec.max_nodes));
         return self;
     }
 
@@ -112,7 +117,7 @@ pub const GenericNativeRunner = struct {
         }
         if (model_path.len > 0) {
             self.model_tag = self.allocator.dupe(u8, model_path) catch null;
-            const prev_max = self.spec.max_nodes;
+            const prev_max = self.engine.recommendedSpecDraftCap(self.spec.max_nodes);
             self.spec.deinit();
             self.spec = spec_mod.NativeSpecPlanner.initWithCalibration(self.allocator, prev_max, model_path);
         }

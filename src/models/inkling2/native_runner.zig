@@ -29,6 +29,7 @@ const multi_slot_prefix = @import("../common/multi_slot_prefix.zig");
 const metrics_mod = @import("../../metrics.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
+const streaming_mod = @import("../common/streaming_moe.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const qwen4_ane_mod = @import("../../metal_infer/qwen4_ane.zig");
 
@@ -325,6 +326,7 @@ pub const Inkling2NativeRunner = struct {
     layers: [MAX_PHYS]NativeLayerWeights,
     visits: [MAX_VISITS]NativeVisitState,
     conv_slab: ConvSlab = .{},
+    streaming_moe: streaming_mod.Ink2StreamingExecutors = .{},
     eng: *ink2_nv.Ink2NativeEngine,
     ane_inited: bool = false,
     ane_qrg: ?*qwen4_ane_mod.Qwen4Ane = null,
@@ -434,6 +436,38 @@ pub const Inkling2NativeRunner = struct {
         var pool = FdPool.init(allocator);
         defer pool.deinit();
 
+        var streaming_moe = streaming_mod.Ink2StreamingExecutors{};
+        var stream_lookahead: bool = true;
+        if (streaming_mod.resolveInk2StreamingConfig(
+            allocator,
+            model_path,
+            &idx,
+            MAX_PHYS,
+            cfg.layer_visits,
+            cfg.n_routed_experts,
+            4 * 1024 * 1024 * 1024,
+        )) |sc| {
+            defer allocator.free(sc.packed_dir);
+            streaming_moe = try streaming_mod.initInk2StreamingExecutors(
+                allocator,
+                &idx,
+                &pool,
+                cfg.n_routed_experts,
+                &sc,
+            );
+            stream_lookahead = sc.lookahead;
+            std.log.info("[inkling2_native] StreamingMoE enabled: nvfp4={d} slots ({d}L), mxfp8={d} slots ({d}L), slab={d:.2} GiB dir={s}", .{
+                sc.nvfp4_slots,
+                sc.tier_map.n_nvfp4,
+                sc.mxfp8_slots,
+                sc.tier_map.n_mxfp8,
+                @as(f64, @floatFromInt(streaming_moe.totalSlabBytes())) / (1024.0 * 1024.0 * 1024.0),
+                sc.packed_dir,
+            });
+        }
+        errdefer streaming_moe.deinit(allocator);
+        const streaming_active = (streaming_moe.nvfp4 != null or streaming_moe.mxfp8 != null);
+
         var embed_bf16 = try nw.loadEmbedBf16(allocator, &rt, &idx, &pool, "model.language_model.embed_tokens", cfg.vocab_size, cfg.hidden_size, true);
         errdefer rt.freeBuf(&embed_bf16);
         var embed_norm_bf16 = try loadRawBuf(&rt, &idx, &pool, "model.language_model.embed_norm.weight");
@@ -459,6 +493,8 @@ pub const Inkling2NativeRunner = struct {
                 idx: *const st_mod.TensorIndex,
                 pool: *FdPool,
                 layers: *[MAX_PHYS]NativeLayerWeights,
+                skip_routed_experts: bool,
+                tier_map: *const streaming_mod.Ink2TierMap,
 
                 fn loadOne(ctx: *const @This(), li: usize) !void {
                     var b: [256]u8 = undefined;
@@ -505,8 +541,14 @@ pub const Inkling2NativeRunner = struct {
                     lw.post_mlp_conv_w_bf16 = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.post_mlp_convolution.conv1d.weight", .{p}));
                     lw.router_w_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate.weight", .{p}));
                     lw.router_bias_f32 = try loadF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate.e_score_correction_bias", .{p}));
-                    lw.gate_up_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.gate_up_proj", .{p}), 128, 2304, 2304);
-                    lw.down_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.down_proj", .{p}), 128, 1152, 2304);
+                    if (ctx.skip_routed_experts) {
+                        const is_mx: i32 = if (ctx.tier_map.is_mxfp8[li]) 1 else 0;
+                        lw.gate_up_experts = .{ .num_experts = 128, .k = 2304, .n = 2304, .is_mxfp8 = is_mx };
+                        lw.down_experts = .{ .num_experts = 128, .k = 1152, .n = 2304, .is_mxfp8 = is_mx };
+                    } else {
+                        lw.gate_up_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.gate_up_proj", .{p}), 128, 2304, 2304);
+                        lw.down_experts = try loadExperts(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.experts.down_proj", .{p}), 128, 1152, 2304);
+                    }
 
                     if (looped) {
                         lw.qkv_msg_gates = try loadMsgGates(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, p, &.{ "q_message_gate", "k_message_gate", "v_message_gate" });
@@ -522,6 +564,8 @@ pub const Inkling2NativeRunner = struct {
                 .idx = &idx,
                 .pool = &pool,
                 .layers = &layers,
+                .skip_routed_experts = streaming_active,
+                .tier_map = &streaming_moe.tier_map,
             };
             try parallel_load.parallelFor(MAX_PHYS, 8, &wctx, WorkerCtx.loadOne);
         }
@@ -575,7 +619,7 @@ pub const Inkling2NativeRunner = struct {
         const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
         res_plan.logIfUnpinned("inkling2_native");
 
-        const desc: ink2_nv.Ink2ModelDesc = .{
+        var desc: ink2_nv.Ink2ModelDesc = .{
             .num_physical_layers = @intCast(cfg.num_hidden_layers),
             .num_visits = @intCast(cfg.layer_visits.len),
             .core_start = @intCast(cfg.core_start),
@@ -614,10 +658,33 @@ pub const Inkling2NativeRunner = struct {
             .lm_head = lm_head.toView(),
             .layers = &ldescs,
             .runtime = @ptrCast(rt.handle),
-            .unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1,
+            .unpin_routed_experts = if (res_plan.pin_routed_experts and !streaming_active) 0 else 1,
         };
+        if (streaming_active) {
+            desc.streaming_tier_layer_idx = streaming_moe.tier_map.tier_layer_idx;
+            desc.streaming_lookahead = if (stream_lookahead) 1 else 0;
+            if (streaming_moe.nvfp4) |st| {
+                desc.streaming_nvfp4 = @ptrCast(st);
+                desc.streaming_nvfp4_slab_ptr = st.cache.slab.ptr;
+                desc.streaming_nvfp4_slab_bytes = st.cache.slab.len;
+                desc.streaming_nvfp4_slot_stride = @intCast(st.cache.aligned_len);
+                desc.streaming_nvfp4_layers = @intCast(streaming_moe.tier_map.n_nvfp4);
+            }
+            if (streaming_moe.mxfp8) |st| {
+                desc.streaming_mxfp8 = @ptrCast(st);
+                desc.streaming_mxfp8_slab_ptr = st.cache.slab.ptr;
+                desc.streaming_mxfp8_slab_bytes = st.cache.slab.len;
+                desc.streaming_mxfp8_slot_stride = @intCast(st.cache.aligned_len);
+                desc.streaming_mxfp8_layers = @intCast(streaming_moe.tier_map.n_mxfp8);
+            }
+        }
         const eng = ink2_nv.inkling2_native_create(&desc) orelse return error.Inkling2NativeEngineCreateFailed;
         errdefer ink2_nv.inkling2_native_destroy(eng);
+
+        const spec_max = if (streaming_active)
+            expert_residency.recommendSpecDraftCap(streaming_moe.totalSlots(), MAX_PHYS * cfg.n_routed_experts, 7)
+        else
+            @as(usize, 7);
 
         const use_paged_global = ink2_nv.inkling2_native_use_multi_slot_paged(eng);
         var visits: [MAX_VISITS]NativeVisitState = @splat(.{});
@@ -646,8 +713,10 @@ pub const Inkling2NativeRunner = struct {
             .layers = layers,
             .visits = visits,
             .conv_slab = conv_slab,
+            .streaming_moe = streaming_moe,
             .eng = eng,
-            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
+            .max_draft_nodes = spec_max,
+            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, spec_max, model_path),
             .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
                 allocator,
                 mhash,
@@ -688,6 +757,7 @@ pub const Inkling2NativeRunner = struct {
         if (self.ane_qrg) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         ink2_nv.inkling2_native_destroy(self.eng);
+        self.streaming_moe.deinit(self.allocator);
         self.conv_slab.deinit(&self.rt);
         for (&self.visits) |*v| v.deinit(&self.rt);
         for (&self.layers) |*l| l.deinit(&self.rt);
@@ -836,7 +906,11 @@ pub const Inkling2NativeRunner = struct {
         // across 52 loop visits): expands to L=6..8 on confident code and shrinks to L=3..4 on prose.
         df2.setVerifyCostModel(.{ .base_ms = 22.0, .per_row_ms = 4.30 });
         self.df2 = df2;
-        self.max_draft_nodes = @max(1, @min(max_draft_nodes, 7));
+        const req_draft = @max(1, @min(max_draft_nodes, 7));
+        self.max_draft_nodes = if (self.streaming_moe.nvfp4 != null or self.streaming_moe.mxfp8 != null)
+            expert_residency.recommendSpecDraftCap(self.streaming_moe.totalSlots(), MAX_PHYS * self.cfg.n_routed_experts, req_draft)
+        else
+            req_draft;
         self.spec.setMaxNodes(self.max_draft_nodes);
         for (self.extra_slots) |es_opt| {
             if (es_opt) |es| es.spec.setMaxNodes(self.max_draft_nodes);
@@ -913,6 +987,7 @@ pub const Inkling2NativeRunner = struct {
         }
         freed += self.ms_prefix.reclaimIdle(ink2_nv.inkling2_native_paged_kv_ptr(self.eng));
         freed += ink2_nv.inkling2_native_reclaim_paged_idle(self.eng);
+        freed += self.streaming_moe.trimToFloor();
         return freed;
     }
 
@@ -1471,6 +1546,7 @@ pub const Inkling2NativeRunner = struct {
         }
 
         const lptr = last_logits orelse return error.MissingLogits;
+        self.streaming_moe.finishPrefillPhase(tokens.len);
         if (out_logits_f32) |dst| @memcpy(dst[0..vocab], lptr[0..vocab]);
         const best_id = argmaxF32(lptr[0..vocab]);
         if (is_new_prompt and total_vis_rows == 0) {
@@ -1780,6 +1856,7 @@ pub const Inkling2NativeRunner = struct {
         }
 
         const lptr = last_logits orelse return error.MissingLogits;
+        self.streaming_moe.finishPrefillPhase(tokens.len);
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
         self.slots.prefill_done[slot] = true;
@@ -1874,6 +1951,7 @@ pub const Inkling2NativeRunner = struct {
         out_consumed.* = cur_off + chunk_len;
         if (!is_last) return false;
         const lptr = last_logits orelse return error.MissingLogits;
+        self.streaming_moe.finishPrefillPhase(full_prompt.len);
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         const best_id = argmaxF32(lptr[0..vocab]);
         self.slots.prefill_done[slot] = true;

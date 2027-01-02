@@ -19,6 +19,7 @@ const nw = @import("../common/native_weights.zig");
 const parallel_load = @import("../common/parallel_load.zig");
 const kv_slab = @import("../common/kv_slab.zig");
 const expert_residency = @import("../common/expert_residency.zig");
+const streaming_mod = @import("../common/streaming_moe.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const l2_codec = @import("../common/prefix_l2_codec.zig");
 const state_cache_mod = @import("../common/state_cache.zig");
@@ -237,6 +238,7 @@ pub const Qwen3OmniNativeRunner = struct {
     logits_f32_scratch: ?[]f32 = null,
     pos: i32 = 0,
     kv_quant_bits: u8 = 8,
+    streaming_moe: ?*streaming_mod.StreamingMoeExecutor = null,
     eng: *omni_nv.Qwen3OmniNativeEngine,
     prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
     ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
@@ -276,6 +278,45 @@ pub const Qwen3OmniNativeRunner = struct {
         var pool = FdPool.init(allocator);
         defer pool.deinit();
 
+        var streaming_moe: ?*streaming_mod.StreamingMoeExecutor = null;
+        var stream_lookahead: bool = true;
+        if (streaming_mod.resolveQ4SwitchStreamingConfig(
+            allocator,
+            model_path,
+            MAX_LAYERS,
+            128,
+            2048,
+            768,
+            4 * 1024 * 1024 * 1024,
+            false,
+        )) |sc| {
+            defer allocator.free(sc.packed_dir);
+            streaming_moe = try streaming_mod.initQ4SwitchStreamingExecutor(
+                allocator,
+                &idx,
+                &pool,
+                "thinker.language_model.model.",
+                MAX_LAYERS,
+                128,
+                sc.packed_dir,
+                sc.n_slots,
+                sc.layout,
+                sc.explicit_cache_budget,
+            );
+            stream_lookahead = sc.lookahead;
+            std.log.info("[qwen3_omni_native] StreamingMoE enabled: slots={d} ({d:.2} GiB slab, stride={d} KiB) dir={s} lookahead={}", .{
+                sc.n_slots,
+                @as(f64, @floatFromInt(streaming_moe.?.cache.slab.len)) / (1024.0 * 1024.0 * 1024.0),
+                streaming_moe.?.cache.aligned_len / 1024,
+                sc.packed_dir,
+                stream_lookahead,
+            });
+        }
+        errdefer if (streaming_moe) |st| {
+            st.deinit();
+            allocator.destroy(st);
+        };
+
         const p = "thinker.language_model.model.";
         var embed_tokens = try nw.loadRawQ4(NativeQ4, &rt, &idx, &pool, p ++ "embed_tokens", 2048, @intCast(cfg.thinker.vocab_size));
         errdefer embed_tokens.deinit(&rt);
@@ -295,6 +336,7 @@ pub const Qwen3OmniNativeRunner = struct {
                 idx: *const st_mod.TensorIndex,
                 pool: *FdPool,
                 layers: *[MAX_LAYERS]NativeLayerWeights,
+                skip_routed_experts: bool,
 
                 fn loadOne(ctx: *const @This(), li: usize) !void {
                     var b: [256]u8 = undefined;
@@ -309,12 +351,14 @@ pub const Qwen3OmniNativeRunner = struct {
                     lw.qkv_proj = try nw.loadConcatQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, base, &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }, 2048, 5120);
                     lw.o_proj = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.self_attn.o_proj", .{base}), 4096, 2048);
                     lw.router = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.gate", .{base}), 2048, 128);
-                    lw.sw_gate_up = try nw.loadSwitchGateUp(NativeQ4, ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp", .{base}), 128, 768, 2048);
-                    lw.sw_down = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.down_proj", .{base}), 768, 2048);
+                    if (!ctx.skip_routed_experts) {
+                        lw.sw_gate_up = try nw.loadSwitchGateUp(NativeQ4, ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp", .{base}), 128, 768, 2048);
+                        lw.sw_down = try nw.loadRawQ4(NativeQ4, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.down_proj", .{base}), 768, 2048);
+                    }
                     ctx.layers[li] = lw;
                 }
             };
-            const wctx = WorkerCtx{ .alloc = allocator, .rt = &rt, .idx = &idx, .pool = &pool, .layers = &layers };
+            const wctx = WorkerCtx{ .alloc = allocator, .rt = &rt, .idx = &idx, .pool = &pool, .layers = &layers, .skip_routed_experts = streaming_moe != null };
             try parallel_load.parallelFor(MAX_LAYERS, 8, &wctx, WorkerCtx.loadOne);
         }
 
@@ -354,7 +398,7 @@ pub const Qwen3OmniNativeRunner = struct {
 
         const max_kv_seq: i32 = @intCast(@max(cfg.thinker.max_position_embeddings, 4096));
 
-        const desc: omni_nv.Qwen3OmniModelDesc = .{
+        var desc: omni_nv.Qwen3OmniModelDesc = .{
             .num_layers = MAX_LAYERS,
             .hidden_size = @intCast(cfg.thinker.hidden_size),
             .num_heads = @intCast(cfg.thinker.num_attention_heads),
@@ -376,7 +420,18 @@ pub const Qwen3OmniNativeRunner = struct {
             .shared_queue = rt.queue(),
             .unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1,
         };
+        if (streaming_moe) |st| {
+            desc.streaming_moe = @ptrCast(st);
+            desc.streaming_slab_ptr = st.cache.slab.ptr;
+            desc.streaming_slab_bytes = st.cache.slab.len;
+            desc.streaming_slot_stride = @intCast(st.cache.aligned_len);
+            desc.streaming_lookahead = if (stream_lookahead) 1 else 0;
+        }
         const eng = omni_nv.qwen3_omni_native_create(&desc) orelse return error.Qwen3OmniNativeEngineCreateFailed;
+        const spec_max = if (streaming_moe) |st|
+            expert_residency.recommendSpecDraftCap(st.cache.slots.len, MAX_LAYERS * 128, 7)
+        else
+            @as(usize, 7);
 
         const prefix_slots = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault();
         const model_tag = if (model_path.len > 0) model_path else "qwen3_omni";
@@ -392,6 +447,7 @@ pub const Qwen3OmniNativeRunner = struct {
             .logits_bf16_scratch = logits_bf16_scratch,
             .pos = 0,
             .kv_quant_bits = if (kv_q8_flag != 0) 8 else 16,
+            .streaming_moe = streaming_moe,
             .eng = eng,
             .prefix_slots = prefix_slots,
             .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
@@ -401,7 +457,7 @@ pub const Qwen3OmniNativeRunner = struct {
                 prefix_slots.max_bytes,
                 MAX_PREFIX_SLOTS,
             ),
-            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
+            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, spec_max, model_path),
         };
         return self;
     }
@@ -440,6 +496,11 @@ pub const Qwen3OmniNativeRunner = struct {
         if (self.batch_logits_bf16) |bl| self.allocator.free(bl);
         if (self.logits_f32_scratch) |lf| self.allocator.free(lf);
         omni_nv.qwen3_omni_native_destroy(self.eng);
+        if (self.streaming_moe) |st| {
+            st.deinit();
+            self.allocator.destroy(st);
+            self.streaming_moe = null;
+        }
         self.allocator.free(self.logits_bf16_scratch);
         for (&self.kv) |*k| k.deinit(&self.rt);
         for (&self.layers) |*l| l.deinit(&self.rt);
@@ -528,6 +589,9 @@ pub const Qwen3OmniNativeRunner = struct {
         omni_nv.qwen3_omni_native_sync(self.eng);
         var freed: usize = self.prefix_slots.total_bytes;
         self.prefix_slots.evictAll(self.allocator);
+        if (self.streaming_moe) |st| {
+            freed += st.trimToFloor();
+        }
         if (self.slots.consumePendingReset()) {
             if (self.useMultiSlotPaged()) {
                 omni_nv.qwen3_omni_native_paged_kv_reset_slot(self.eng, 0);
@@ -731,6 +795,9 @@ pub const Qwen3OmniNativeRunner = struct {
                 else
                     out_id;
             }
+        }
+        if (self.streaming_moe) |st| {
+            _ = st.finishPrefillPhase(run_tokens.len);
         }
         try self.active_tokens.appendSlice(self.allocator, run_tokens);
         if (is_new_prompt and self.active_tokens.items.len >= 16) {
@@ -2000,6 +2067,9 @@ pub const Qwen3OmniNativeRunner = struct {
                 else
                     out_id;
             }
+        }
+        if (self.streaming_moe) |st| {
+            _ = st.finishPrefillPhase(run_tokens.len);
         }
         try self.slots.appendSlice(self.allocator, slot, run_tokens);
         self.slots.prefill_done[slot] = true;

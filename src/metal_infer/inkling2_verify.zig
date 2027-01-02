@@ -18,6 +18,8 @@ const lmhead_mod = @import("metal_lmhead.zig");
 const q4_ane_mod = @import("qwen4_ane.zig");
 const paged_kv_mod = @import("paged_kv_pool.zig");
 const runtime_config = @import("../runtime_config.zig");
+const streaming_mod = @import("../models/common/streaming_moe.zig");
+const stream_eng_mod = @import("streaming_moe_engine.zig");
 
 const mtl = shim.c_api;
 pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
@@ -138,6 +140,18 @@ pub const Ink2ModelDesc = extern struct {
     layers: [*]const Ink2LayerDesc,
     runtime: ?*anyopaque = null,
     unpin_routed_experts: i32 = 0,
+    streaming_nvfp4: ?*anyopaque = null,
+    streaming_nvfp4_slab_ptr: ?*const anyopaque = null,
+    streaming_nvfp4_slab_bytes: usize = 0,
+    streaming_nvfp4_slot_stride: u32 = 0,
+    streaming_nvfp4_layers: i32 = 0,
+    streaming_mxfp8: ?*anyopaque = null,
+    streaming_mxfp8_slab_ptr: ?*const anyopaque = null,
+    streaming_mxfp8_slab_bytes: usize = 0,
+    streaming_mxfp8_slot_stride: u32 = 0,
+    streaming_mxfp8_layers: i32 = 0,
+    streaming_tier_layer_idx: [MAX_PHYS]u8 = .{0} ** MAX_PHYS,
+    streaming_lookahead: i32 = 1,
 };
 
 pub const Ink2VisitStateView = extern struct {
@@ -436,6 +450,22 @@ const Ink2EngineImpl = struct {
     p_rel_tree_sdpa_paged_coop_split: ?*anyopaque = null,
     p_rel_tree_sdpa_combine_wht: ?*anyopaque = null,
     p_pf_rel_block_sdpa_paged: ?*anyopaque = null,
+    p_router_spec_check: ?*anyopaque = null,
+    p_moe_nvfp4_gate_up_stream: ?*anyopaque = null,
+    p_moe_nvfp4_down_stream: ?*anyopaque = null,
+    p_moe_mxfp8_gate_up_stream: ?*anyopaque = null,
+    p_moe_mxfp8_down_stream: ?*anyopaque = null,
+    p_pf_moe_nvfp4_gate_up_stream: ?*anyopaque = null,
+    p_pf_moe_nvfp4_down_stream: ?*anyopaque = null,
+    p_pf_moe_nvfp4_wide_up_stream: ?*anyopaque = null,
+    p_pf_moe_nvfp4_wide_down_stream: ?*anyopaque = null,
+    p_pf_moe_mxfp8_wide_up_stream: ?*anyopaque = null,
+    p_pf_moe_mxfp8_wide_down_stream: ?*anyopaque = null,
+
+    stream_nvfp4: ?stream_eng_mod.StreamingMoeEngine = null,
+    stream_mxfp8: ?stream_eng_mod.StreamingMoeEngine = null,
+    stream_tier_layer_idx: [MAX_PHYS]u8 = .{0} ** MAX_PHYS,
+    is_streaming_moe: bool = false,
 
     // Shared PagedKvStore for global visits
     visit_global_idx: [MAX_VISITS]i32 = .{-1} ** MAX_VISITS,
@@ -547,6 +577,7 @@ const Ink2EngineImpl = struct {
     buf_argmax: ?*anyopaque = null,
     buf_tape_conv_in: ?*anyopaque = null,
     buf_conv_commit_descs: ?*anyopaque = null,
+    buf_stream_visit_trace: ?*anyopaque = null,
 
     tape: [MAX_VISITS]Ink2VisitTape = .{Ink2VisitTape{}} ** MAX_VISITS,
     k_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
@@ -693,6 +724,20 @@ const Ink2EngineImpl = struct {
         }, 12 * 1024 * 1024 * 1024, self.residency_set, "ink2_paged_kv");
     }
 
+    fn primaryStreamEngine(self: *Ink2EngineImpl) ?*stream_eng_mod.StreamingMoeEngine {
+        if (self.stream_nvfp4 != null) return &self.stream_nvfp4.?;
+        if (self.stream_mxfp8 != null) return &self.stream_mxfp8.?;
+        return null;
+    }
+
+    fn streamTierForPhys(self: *Ink2EngineImpl, phys_u: usize) struct { se: *stream_eng_mod.StreamingMoeEngine, tier_li: usize } {
+        const is_mx = self.layers[phys_u].gate_up_experts.is_mxfp8 != 0;
+        return .{
+            .se = if (is_mx) &self.stream_mxfp8.? else &self.stream_nvfp4.?,
+            .tier_li = self.stream_tier_layer_idx[phys_u],
+        };
+    }
+
     fn deinit(self: *Ink2EngineImpl) void {
         if (self.pending_commit_cb) |cb| {
             mtl.dmlx_mtl_cmdbuf_wait(cb);
@@ -716,6 +761,15 @@ const Ink2EngineImpl = struct {
             self.lmhead = null;
         }
         vc.destroyResidency(self.queue, &self.residency_set);
+
+        if (self.stream_nvfp4) |*se| {
+            se.deinit();
+            self.stream_nvfp4 = null;
+        }
+        if (self.stream_mxfp8) |*se| {
+            se.deinit();
+            self.stream_mxfp8 = null;
+        }
 
         for (&self.k_wrap) |*row| for (row) |*c| c.deinit();
         for (&self.v_wrap) |*row| for (row) |*c| c.deinit();
@@ -1235,6 +1289,258 @@ fn gpuCommitEnabled() bool {
     return gpu_commit_cached != 0;
 }
 
+const Ink2StreamPinned = struct {
+    se: ?*stream_eng_mod.StreamingMoeEngine = null,
+    handle: ?streaming_mod.ActiveLayerHandle = null,
+
+    fn release(self: *Ink2StreamPinned) void {
+        if (self.handle) |*ph| {
+            if (self.se) |se| se.exec.endLayer(ph);
+            self.handle = null;
+            self.se = null;
+        }
+    }
+};
+
+fn collectInk2ActiveFromMeta(meta_buf: ?*anyopaque, active_ids: *[128]u32, active_weights: *[128]u32) struct { n_active: usize, n_tiles: u32 } {
+    const meta = vc.bufConstPtr(i32, meta_buf);
+    const n_tiles: u32 = @intCast(@max(meta[0], 0));
+    var n_active: usize = 0;
+    var slot_of = [_]u16{0xFFFF} ** 128;
+    for (0..n_tiles) |t| {
+        const e_i32 = meta[1 + t * 3 + 0];
+        const cnt_i32 = meta[1 + t * 3 + 2] - meta[1 + t * 3 + 1];
+        if (e_i32 < 0 or e_i32 >= 128 or cnt_i32 <= 0) continue;
+        const eid: u32 = @intCast(e_i32);
+        const cnt: u32 = @intCast(cnt_i32);
+        if (slot_of[eid] == 0xFFFF) {
+            slot_of[eid] = @intCast(n_active);
+            active_ids[n_active] = eid;
+            active_weights[n_active] = cnt;
+            n_active += 1;
+        } else {
+            active_weights[slot_of[eid]] += cnt;
+        }
+    }
+    return .{ .n_active = n_active, .n_tiles = n_tiles };
+}
+
+const Ink2VerifyStreamHooks = struct {
+    eng: *Ink2EngineImpl,
+    se: *stream_eng_mod.StreamingMoeEngine,
+    lb: *const Ink2LayerBufs,
+    log_u: usize,
+    cin3: vc.BufOff,
+    L: i32,
+    n_tiles: u32,
+    n_slots: usize,
+    slot_L: []const i32,
+    slot_row_off: []const i32,
+    slot_visits: []const [*]const Ink2VisitStateView,
+    prof: *const Ink2Prof,
+
+    pub fn hasShared(_: @This()) bool {
+        return false;
+    }
+
+    pub fn encodeShared(_: @This(), _: *anyopaque, _: *shim.EncoderCache) void {}
+
+    pub fn encodeWave(h: @This(), enc: *anyopaque, ec: *shim.EncoderCache, slot_map: vc.BufOff) void {
+        if (h.n_tiles == 0) return;
+        const H: u32 = @intCast(h.eng.H);
+        const is_mx = h.lb.gate_up_experts.is_mxfp8 != 0;
+        const gu_gx: u32 = if (is_mx) @intCast(@divTrunc(2 * h.eng.I, 8)) else @intCast(@divTrunc(2 * h.eng.I, 16));
+        const dn_gx: u32 = if (is_mx) H / 8 else H / 16;
+        const tg_y: u32 = if (is_mx) 2 else 4;
+        const gu_prm = [6]u32{ H, @intCast(2 * h.eng.I), @intCast(h.eng.top_k), vc.f32Bits(h.eng.mlp_gate_softcap), vc.f32Bits(h.eng.mlp_up_softcap), h.se.slot_stride };
+        const dn_prm = [3]u32{ @intCast(h.eng.I), H, h.se.slot_stride };
+        const ce = vc.CmdEncoder.init(enc, ec);
+        ce.runTg(if (is_mx) h.eng.p_moe_mxfp8_gate_up_stream else h.eng.p_moe_nvfp4_gate_up_stream, .{ h.eng.buf_mlp_in_bf16, h.se.slab, slot_map, h.eng.buf_rowmap, h.eng.buf_active_meta, h.eng.buf_moe_act, gu_prm }, .{ gu_gx, h.n_tiles, 1 }, .{ 32, tg_y, 1 });
+        maybeBarrier(enc, h.prof);
+        ce.runTg(if (is_mx) h.eng.p_moe_mxfp8_down_stream else h.eng.p_moe_nvfp4_down_stream, .{ h.eng.buf_moe_act, h.se.slab, slot_map, h.eng.buf_rowmap, h.eng.buf_active_meta, h.eng.buf_moe_pair_out, dn_prm }, .{ dn_gx, h.n_tiles, 1 }, .{ 32, tg_y, 1 });
+    }
+
+    pub fn encodeCombine(h: @This(), enc: *anyopaque, ec: *shim.EncoderCache) void {
+        const H: u32 = @intCast(h.eng.H);
+        const Lu: u32 = @intCast(h.L);
+        const h4 = H >> 2;
+        maybeBarrier(enc, h.prof);
+        vc.CmdEncoder.init(enc, ec).runTg(h.eng.p_pf_moe_reduce_vec4, .{ h.eng.buf_moe_pair_out, h.eng.buf_rw, h.cin3, [2]u32{ h4, @intCast(h.eng.top_k) } }, .{ (h4 + 255) / 256, Lu, 1 }, .{ 256, 1, 1 });
+        maybeBarrier(enc, h.prof);
+        for (0..h.n_slots) |slot| {
+            const cst3 = slotConvSlice(h.eng, slot, h.slot_visits[slot], h.log_u, 3);
+            encodeInk2PostMlpConvRes(enc, ec, h.eng, h.cin3, cst3, if (cst3.buf != null) 1 else 0, h.lb, h.eng.buf_residual, h.eng.buf_conv_idx[slot], h.eng.buf_h, @intCast(h.slot_row_off[slot]), @intCast(h.slot_L[slot]));
+        }
+        maybeBarrier(enc, h.prof);
+    }
+};
+
+const Ink2PrefillStreamHooks = struct {
+    eng: *Ink2EngineImpl,
+    se: *stream_eng_mod.StreamingMoeEngine,
+    lb: *const Ink2LayerBufs,
+    log_u: usize,
+    in: *const Ink2PrefillInputs,
+    has_prior: u32,
+    S: i32,
+    n_tiles: u32,
+    use_wide_nvfp4: bool,
+    use_wide_mxfp8: bool,
+    prof: *const Ink2Prof,
+
+    pub fn hasShared(_: @This()) bool {
+        return false;
+    }
+
+    pub fn encodeShared(_: @This(), _: *anyopaque, _: *shim.EncoderCache) void {}
+
+    pub fn encodeWave(h: @This(), enc: *anyopaque, ec: *shim.EncoderCache, slot_map: vc.BufOff) void {
+        if (h.n_tiles == 0) return;
+        const H: u32 = @intCast(h.eng.H);
+        const gu_prm = [6]u32{ H, @intCast(2 * h.eng.I), @intCast(h.eng.top_k), vc.f32Bits(h.eng.mlp_gate_softcap), vc.f32Bits(h.eng.mlp_up_softcap), h.se.slot_stride };
+        const dn_prm = [3]u32{ @intCast(h.eng.I), H, h.se.slot_stride };
+        const ce = vc.CmdEncoder.init(enc, ec);
+        if (h.use_wide_nvfp4) {
+            ce.runTg(h.eng.p_pf_moe_nvfp4_wide_up_stream, .{ h.eng.pf_moe_xs, h.se.slab, slot_map, h.eng.pf_active_meta, h.eng.pf_moe_act, gu_prm }, .{ @intCast(@divTrunc(2 * h.eng.I, 64)), h.n_tiles, 1 }, .{ 128, 1, 1 });
+            maybeBarrier(enc, h.prof);
+            ce.runTg(h.eng.p_pf_moe_nvfp4_wide_down_stream, .{ h.eng.pf_moe_act, h.se.slab, slot_map, h.eng.pf_rowmap, h.eng.pf_active_meta, h.eng.pf_rw, h.eng.pf_moe_pair_out, h.se.slot_stride }, .{ H / 64, h.n_tiles, 1 }, .{ 128, 1, 1 });
+        } else if (h.use_wide_mxfp8) {
+            ce.runTg(h.eng.p_pf_moe_mxfp8_wide_up_stream, .{ h.eng.pf_moe_xs, h.se.slab, slot_map, h.eng.pf_active_meta, h.eng.pf_moe_act, gu_prm }, .{ @intCast(@divTrunc(2 * h.eng.I, 64)), h.n_tiles, 1 }, .{ 128, 1, 1 });
+            maybeBarrier(enc, h.prof);
+            ce.runTg(h.eng.p_pf_moe_mxfp8_wide_down_stream, .{ h.eng.pf_moe_act, h.se.slab, slot_map, h.eng.pf_rowmap, h.eng.pf_active_meta, h.eng.pf_rw, h.eng.pf_moe_pair_out, h.se.slot_stride }, .{ H / 64, h.n_tiles, 1 }, .{ 128, 1, 1 });
+        } else if (h.lb.gate_up_experts.is_mxfp8 != 0) {
+            ce.runTg(h.eng.p_moe_mxfp8_gate_up_stream, .{ h.eng.pf_mlp_in_bf16, h.se.slab, slot_map, h.eng.pf_rowmap, h.eng.pf_active_meta, h.eng.pf_moe_act, gu_prm }, .{ @intCast(@divTrunc(2 * h.eng.I, 8)), h.n_tiles, 1 }, .{ 32, 2, 1 });
+            maybeBarrier(enc, h.prof);
+            ce.runTg(h.eng.p_moe_mxfp8_down_stream, .{ h.eng.pf_moe_act, h.se.slab, slot_map, h.eng.pf_rowmap, h.eng.pf_active_meta, h.eng.pf_moe_pair_out, dn_prm }, .{ H / 8, h.n_tiles, 1 }, .{ 32, 2, 1 });
+        } else {
+            ce.runTg(h.eng.p_pf_moe_nvfp4_gate_up_stream, .{ h.eng.pf_mlp_in_bf16, h.eng.pf_moe_xs, h.se.slab, slot_map, h.eng.pf_rowmap, h.eng.pf_active_meta, h.eng.pf_moe_act, gu_prm }, .{ @intCast(@divTrunc(2 * h.eng.I, 16)), h.n_tiles, 1 }, .{ 32, 4, 1 });
+            maybeBarrier(enc, h.prof);
+            ce.runTg(h.eng.p_pf_moe_nvfp4_down_stream, .{ h.eng.pf_moe_act, h.se.slab, slot_map, h.eng.pf_rowmap, h.eng.pf_active_meta, h.eng.pf_moe_pair_out, dn_prm }, .{ H / 16, h.n_tiles, 1 }, .{ 32, 4, 1 });
+        }
+    }
+
+    pub fn encodeCombine(h: @This(), enc: *anyopaque, ec: *shim.EncoderCache) void {
+        const H: u32 = @intCast(h.eng.H);
+        const Su: u32 = @intCast(h.S);
+        maybeBarrier(enc, h.prof);
+        if (h.use_wide_nvfp4 or h.use_wide_mxfp8) {
+            const total_elems4: u32 = (Su * H) >> 2;
+            vc.CmdEncoder.init(enc, ec).runTg(h.eng.p_pf_f32_to_bf16, .{ h.eng.pf_moe_pair_out, h.eng.pf_conv_in[3], total_elems4 }, .{ (total_elems4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        } else {
+            const h4 = H >> 2;
+            vc.CmdEncoder.init(enc, ec).runTg(h.eng.p_pf_moe_reduce_vec4, .{ h.eng.pf_moe_pair_out, h.eng.pf_rw, h.eng.pf_conv_in[3], [2]u32{ h4, @intCast(h.eng.top_k) } }, .{ (h4 + 255) / 256, Su, 1 }, .{ 256, 1, 1 });
+        }
+        maybeBarrier(enc, h.prof);
+        const cst3 = slotConvSlice(h.eng, 0, h.in.visits, h.log_u, 3);
+        const has_st3: u32 = if (cst3.buf != null and h.has_prior != 0) 1 else 0;
+        encodeInk2PostMlpConvRes(enc, ec, h.eng, vc.bo(h.eng.pf_conv_in[3], 0), cst3, has_st3, h.lb, h.eng.pf_residual, h.eng.pf_conv_idx, h.eng.pf_h, 0, Su);
+        maybeBarrier(enc, h.prof);
+        encodePfCommitConv(enc, ec, h.eng, cst3, h.eng.pf_conv_in[3], H, h.S, has_st3);
+        maybeBarrier(enc, h.prof);
+    }
+};
+
+fn encodeInk2VisitPostOps(
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    eng: *Ink2EngineImpl,
+    scr: *const Ink2Scratch,
+    visit_u: usize,
+    n_blocks: i32,
+    prelude_n_blocks: *i32,
+    bank_n_blocks: *i32,
+    L: i32,
+    prof: *const Ink2Prof,
+) void {
+    const v_i32: i32 = @intCast(visit_u);
+    const Hu: u32 = @intCast(eng.H);
+    maybeEncodeTap(enc, ec, eng, eng.buf_h, eng.buf_tap, v_i32, L);
+    if (v_i32 + 1 == eng.core_start) {
+        prelude_n_blocks.* = n_blocks;
+        encodeCopyBuf(enc, ec, eng.p_copy_bf16, eng.buf_h, 0, eng.buf_prelude_h, 0, @as(u32, @intCast(L)) * Hu);
+        encodeCopyBuf(enc, ec, eng.p_copy_f32, eng.buf_blocks, 0, eng.buf_prelude_blocks, 0, @as(u32, @intCast(prelude_n_blocks.*)) * @as(u32, MAX_L) * Hu);
+        maybeBarrier(enc, prof);
+    } else if (v_i32 >= eng.core_start) {
+        const core_len = eng.core_end - eng.core_start;
+        const core_total = eng.num_passes * core_len;
+        const after_prelude = v_i32 - eng.core_start;
+        if (after_prelude < core_total) {
+            const pass = @divTrunc(after_prelude, core_len);
+            const in_pass = @rem(after_prelude, core_len);
+            if (in_pass + 1 == core_len and pass + 1 < eng.num_passes) {
+                bank_n_blocks.* = encodeInk2CorePassBankSave(enc, ec, eng, scr, n_blocks, prelude_n_blocks.*, @intCast(L), prof);
+            }
+        }
+    }
+}
+
+fn resolveInk2SpecMissVisit(
+    eng: *Ink2EngineImpl,
+    visit_u: usize,
+    L: i32,
+    n_slots: usize,
+    slot_L: []const i32,
+    slot_row_off: []const i32,
+    slot_visits: []const [*]const Ink2VisitStateView,
+    cb_p: *?*anyopaque,
+    enc_p: *?*anyopaque,
+    ec: *shim.EncoderCache,
+    prev_pinned: *Ink2StreamPinned,
+    prof: *const Ink2Prof,
+) c_int {
+    const phys_u: usize = @intCast(ink2VisitPhysical(eng, @intCast(visit_u)));
+    const lb = &eng.layers[phys_u];
+    const tier = eng.streamTierForPhys(phys_u);
+    tier.se.enc_concurrent = if (prof.enabled) 0 else 1;
+
+    var active_ids: [128]u32 = undefined;
+    var active_weights: [128]u32 = undefined;
+    const act = collectInk2ActiveFromMeta(eng.buf_active_meta, &active_ids, &active_weights);
+    const cin3 = vc.bo(eng.buf_tape_conv_in, ink2TapeConvElemOff(@intCast(eng.H), visit_u, 3) * 2);
+    const hooks = Ink2VerifyStreamHooks{
+        .eng = eng,
+        .se = tier.se,
+        .lb = lb,
+        .log_u = visit_u,
+        .cin3 = cin3,
+        .L = L,
+        .n_tiles = act.n_tiles,
+        .n_slots = n_slots,
+        .slot_L = slot_L,
+        .slot_row_off = slot_row_off,
+        .slot_visits = slot_visits,
+        .prof = prof,
+    };
+    const rc = tier.se.executeLayerWaves(
+        tier.tier_li,
+        active_ids[0..act.n_active],
+        active_weights[0..act.n_active],
+        .{},
+        &.{},
+        &.{},
+        false,
+        true,
+        cb_p,
+        enc_p,
+        ec,
+        &prev_pinned.handle,
+        hooks,
+    );
+    if (prev_pinned.handle != null) prev_pinned.se = tier.se;
+    return rc;
+}
+
+fn recordInk2VisitSpecHits(eng: *Ink2EngineImpl, from_v: usize, to_v_excl: usize) void {
+    const trace = vc.bufConstPtr(u8, eng.buf_stream_visit_trace);
+    var v = from_v;
+    while (v < to_v_excl) : (v += 1) {
+        const phys_u: usize = @intCast(ink2VisitPhysical(eng, @intCast(v)));
+        const tier = eng.streamTierForPhys(phys_u);
+        const off = v * 128;
+        tier.se.exec.cache.recordSpeculativeHits(tier.tier_li, trace[off .. off + 128]);
+    }
+}
+
 fn encodeVisit(
     enc_p: *?*anyopaque,
     cb_p: *?*anyopaque,
@@ -1251,7 +1557,9 @@ fn encodeVisit(
     slot_ids: []const usize,
     slot_visits: []const [*]const Ink2VisitStateView,
     prof: *Ink2Prof,
-) void {
+    spec_active: bool,
+    prev_pinned: *Ink2StreamPinned,
+) c_int {
     var enc = enc_p.*.?;
     const dev = eng.dev.?;
     const phys_u: usize = @intCast(physical);
@@ -1578,6 +1886,82 @@ fn encodeVisit(
         vc.CmdEncoder.init(enc, ec).runTg(eng.p_moe_router_topk_plan, .{ eng.buf_router_logits, lb.router_bias_f32, eng.buf_eids, eng.buf_rw, eng.buf_rowmap, eng.buf_active_meta, [6]u32{ Lu, @intCast(eng.num_experts), @intCast(eng.top_k), vc.f32Bits(eng.route_scale), gu_gx, dn_gx }, eng.buf_moe_indirect }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
     }
     maybeBarrier(enc, prof);
+    if (eng.is_streaming_moe) {
+        const tier = eng.streamTierForPhys(phys_u);
+        if (spec_active) {
+            const primary_se = eng.primaryStreamEngine().?;
+            const rmap = tier.se.residentMapSlice(tier.tier_li);
+            const trace = vc.bo(eng.buf_stream_visit_trace, log_u * 128);
+            const ce = vc.CmdEncoder.init(enc, ec);
+            const gate_after = mtl.dmlx_mtl_enc_get_indirect_gate_cursor() + 1;
+            ce.runTg(eng.p_router_spec_check, .{ eng.buf_active_meta, rmap, primary_se.b_gate_args, primary_se.b_spec_status, trace, eng.buf_moe_indirect, [4]u32{ @intCast(log_u), gate_after, 0, 0 } }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            maybeBarrier(enc, prof);
+
+            const is_mx = lb.gate_up_experts.is_mxfp8 != 0;
+            const tg_y: u32 = if (is_mx) 2 else 4;
+            const gu_prm = [6]u32{ H, @intCast(2 * eng.I), @intCast(eng.top_k), vc.f32Bits(eng.mlp_gate_softcap), vc.f32Bits(eng.mlp_up_softcap), tier.se.slot_stride };
+            ce.runIndirect(if (is_mx) eng.p_moe_mxfp8_gate_up_stream else eng.p_moe_nvfp4_gate_up_stream, .{ eng.buf_mlp_in_bf16, tier.se.slab, rmap, eng.buf_rowmap, eng.buf_active_meta, eng.buf_moe_act, gu_prm }, eng.buf_moe_indirect, 0, .{ 32, tg_y, 1 });
+            maybeBarrier(enc, prof);
+            const dn_prm = [3]u32{ @intCast(eng.I), H, tier.se.slot_stride };
+            ce.runIndirect(if (is_mx) eng.p_moe_mxfp8_down_stream else eng.p_moe_nvfp4_down_stream, .{ eng.buf_moe_act, tier.se.slab, rmap, eng.buf_rowmap, eng.buf_active_meta, eng.buf_moe_pair_out, dn_prm }, eng.buf_moe_indirect, 12, .{ 32, tg_y, 1 });
+            maybeBarrier(enc, prof);
+
+            const h4 = H >> 2;
+            ce.runTg(eng.p_pf_moe_reduce_vec4, .{ eng.buf_moe_pair_out, eng.buf_rw, cin3, [2]u32{ h4, @intCast(eng.top_k) } }, .{ (h4 + 255) / 256, Lu, 1 }, .{ 256, 1, 1 });
+            maybeBarrier(enc, prof);
+            for (0..n_slots) |slot| {
+                const cst3 = slotConvSlice(eng, slot, slot_visits[slot], log_u, 3);
+                encodeInk2PostMlpConvRes(enc, ec, eng, cin3, cst3, if (cst3.buf != null) 1 else 0, lb, eng.buf_residual, eng.buf_conv_idx[slot], eng.buf_h, @intCast(slot_row_off[slot]), @intCast(slot_L[slot]));
+            }
+            maybeBarrier(enc, prof);
+            return 0;
+        }
+
+        mtl.dmlx_mtl_enc_end(enc_p.*);
+        shim.release(enc_p);
+        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, "ink2_stream_router") != 0) {
+            shim.release(cb_p);
+            return -1;
+        }
+        shim.release(cb_p);
+        prev_pinned.release();
+
+        tier.se.enc_concurrent = if (prof.enabled) 0 else 1;
+        var active_ids: [128]u32 = undefined;
+        var active_weights: [128]u32 = undefined;
+        const act = collectInk2ActiveFromMeta(eng.buf_active_meta, &active_ids, &active_weights);
+        const hooks = Ink2VerifyStreamHooks{
+            .eng = eng,
+            .se = tier.se,
+            .lb = lb,
+            .log_u = log_u,
+            .cin3 = cin3,
+            .L = L,
+            .n_tiles = act.n_tiles,
+            .n_slots = n_slots,
+            .slot_L = slot_L,
+            .slot_row_off = slot_row_off,
+            .slot_visits = slot_visits,
+            .prof = prof,
+        };
+        const rc = tier.se.executeLayerWaves(
+            tier.tier_li,
+            active_ids[0..act.n_active],
+            active_weights[0..act.n_active],
+            .{},
+            &.{},
+            &.{},
+            false,
+            true,
+            cb_p,
+            enc_p,
+            ec,
+            &prev_pinned.handle,
+            hooks,
+        );
+        if (prev_pinned.handle != null) prev_pinned.se = tier.se;
+        return rc;
+    }
     {
         if (prof.enabled) {
             prof.ms_moe_router += profSyncMs(eng.queue, cb_p, enc_p, ec);
@@ -1622,6 +2006,7 @@ fn encodeVisit(
     if (prof.enabled) {
         prof.ms_post_mlp += profSyncMs(eng.queue, cb_p, enc_p, ec);
     }
+    return 0;
 }
 
 fn fillTreeSlotMeta(
@@ -1879,7 +2264,7 @@ fn verifyTreeBatchImpl(
     }
     const use_gpu_sample = (n_slots == 1 and sample_temp > 0.0) or has_batch_sample;
     const want_gpu_ids = (compute_argmax != 0 or use_gpu_sample);
-    const fuse_gpu_commit = !any_paged and gpuCommitEnabled() and
+    const fuse_gpu_commit = !any_paged and !eng.is_streaming_moe and gpuCommitEnabled() and
         n_slots == 1 and
         want_gpu_ids and
         gpu_commit_cap_out > 0 and
@@ -1939,7 +2324,10 @@ fn verifyTreeBatchImpl(
     const t0 = vc.nowMs();
     var prof = Ink2Prof{ .enabled = runtime_config.decodeProfEnabled() };
 
-    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -1;
+    var prev_pinned = Ink2StreamPinned{};
+    defer prev_pinned.release();
+
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (eng.is_streaming_moe) 0 else 1) orelse return -1;
     defer shim.release(&cb);
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, if (prof.enabled) 0 else 1) orelse return -1;
     defer {
@@ -1954,115 +2342,180 @@ fn verifyTreeBatchImpl(
     const eps_b = vc.f32Bits(eng.rms_norm_eps);
     const norm_tg: u32 = Hu / 4;
     const scr = eng.verifyScratch();
+    const nv: usize = @intCast(eng.num_visits);
+    const core_len = eng.core_end - eng.core_start;
+    const core_total = eng.num_passes * core_len;
 
-    // 2. Embed norm -> buf_h
-    vc.CmdEncoder.init(enc.?, &ec).runTg(eng.p_embed_norm, .{ eng.buf_emb_raw, eng.embed_norm_bf16, eng.buf_h, [2]u32{ Hu, eps_b } }, .{ @intCast(L), 1, 1 }, .{ norm_tg, 1, 1 });
-    maybeBarrier(enc.?, &prof);
+    const spec_eligible = eng.is_streaming_moe and !prof.enabled and eng.p_router_spec_check != null and eng.buf_stream_visit_trace != null;
+    var spec_sess = stream_eng_mod.StreamingMoeEngine.SpecSession{
+        .is_single_tok = (L == 1),
+    };
+    if (spec_eligible) {
+        const primary_se = eng.primaryStreamEngine().?;
+        const cd_ptr = if (spec_sess.is_single_tok) &primary_se.spec_cooldown_dec1 else &primary_se.spec_cooldown_tree;
+        if (cd_ptr.* > 0) {
+            cd_ptr.* -= 1;
+        } else {
+            if (eng.stream_nvfp4) |*s| s.exec.reapPrefetchCancelQueued();
+            if (eng.stream_mxfp8) |*s| s.exec.reapPrefetchCancelQueued();
+            const pc = &primary_se.exec.cache;
+            spec_sess.active = (pc.free_len == 0 or (pc.hits >= 512 and pc.hits >= pc.misses * 3));
+        }
+    }
 
-    // 3. Prelude
     var n_blocks: i32 = 0;
-    var phys: i32 = 0;
-    while (phys < eng.core_start) : (phys += 1) {
-        encodeVisit(&enc, &cb, &ec, eng, phys, phys, false, &n_blocks, L, n_slots, slot_L[0..n_slots], slot_row_off[0..n_slots], slot_ids[0..n_slots], slot_visits[0..n_slots], &prof);
-        maybeEncodeTap(enc.?, &ec, eng, eng.buf_h, eng.buf_tap, phys, L);
-    }
-
-    const prelude_n_blocks = n_blocks;
-    encodeCopyBuf(enc.?, &ec, eng.p_copy_bf16, eng.buf_h, 0, eng.buf_prelude_h, 0, @as(u32, @intCast(L)) * Hu);
-    encodeCopyBuf(enc.?, &ec, eng.p_copy_f32, eng.buf_blocks, 0, eng.buf_prelude_blocks, 0, @as(u32, @intCast(prelude_n_blocks)) * @as(u32, MAX_L) * Hu);
-    maybeBarrier(enc.?, &prof);
-
-    // 4. Core loop
-    var logical: i32 = eng.core_start;
+    var prelude_n_blocks: i32 = 0;
     var bank_n_blocks: i32 = 0;
-    var pass: i32 = 0;
-    while (pass < eng.num_passes) : (pass += 1) {
-        if (pass > 0) {
-            encodeCopyBuf(enc.?, &ec, eng.p_copy_bf16, eng.buf_prelude_h, 0, eng.buf_h, 0, @as(u32, @intCast(L)) * Hu);
-            encodeCopyBuf(enc.?, &ec, eng.p_copy_f32, eng.buf_prelude_blocks, 0, eng.buf_blocks, 0, @as(u32, @intCast(prelude_n_blocks)) * @as(u32, MAX_L) * Hu);
+    var n_blocks_after: [MAX_VISITS]i32 = .{0} ** MAX_VISITS;
+    var bank_after: [MAX_VISITS]i32 = .{0} ** MAX_VISITS;
+
+    while (true) {
+        if (spec_sess.active) eng.primaryStreamEngine().?.beginSpecEncode(enc.?);
+
+        // 2. Embed norm -> buf_h
+        if (spec_sess.seg_start_li == 0) {
+            vc.CmdEncoder.init(enc.?, &ec).runTg(eng.p_embed_norm, .{ eng.buf_emb_raw, eng.embed_norm_bf16, eng.buf_h, [2]u32{ Hu, eps_b } }, .{ @intCast(L), 1, 1 }, .{ norm_tg, 1, 1 });
             maybeBarrier(enc.?, &prof);
-            n_blocks = prelude_n_blocks;
         }
-        var p_cur: i32 = eng.core_start;
-        while (p_cur < eng.core_end) : (p_cur += 1) {
-            if (pass > 0) {
-                const qoff = @as(usize, @intCast(p_cur - eng.core_start)) * 4 * @as(usize, Hu) * 4;
-                encodeDepthAttention(enc.?, &ec, eng, false, eng.buf_bank_blocks, eng.buf_bank_hidden, eng.message_input_query_f32, qoff, eng.buf_messages, bank_n_blocks, 4, L);
+
+        // 3-5. Prelude, looped core passes, and postlude unified over logical visit 0..nv
+        var v: usize = spec_sess.seg_start_li;
+        while (v < nv) : (v += 1) {
+            const v_i32: i32 = @intCast(v);
+            const phys = ink2VisitPhysical(eng, v_i32);
+            var has_msg = false;
+            if (v_i32 >= eng.core_start) {
+                const after_prelude = v_i32 - eng.core_start;
+                if (after_prelude < core_total) {
+                    const pass = @divTrunc(after_prelude, core_len);
+                    const in_pass = @rem(after_prelude, core_len);
+                    if (pass > 0) {
+                        if (in_pass == 0) {
+                            encodeCopyBuf(enc.?, &ec, eng.p_copy_bf16, eng.buf_prelude_h, 0, eng.buf_h, 0, @as(u32, @intCast(L)) * Hu);
+                            encodeCopyBuf(enc.?, &ec, eng.p_copy_f32, eng.buf_prelude_blocks, 0, eng.buf_blocks, 0, @as(u32, @intCast(prelude_n_blocks)) * @as(u32, MAX_L) * Hu);
+                            maybeBarrier(enc.?, &prof);
+                            n_blocks = prelude_n_blocks;
+                        }
+                        const qoff = @as(usize, @intCast(in_pass)) * 4 * @as(usize, Hu) * 4;
+                        encodeDepthAttention(enc.?, &ec, eng, false, eng.buf_bank_blocks, eng.buf_bank_hidden, eng.message_input_query_f32, qoff, eng.buf_messages, bank_n_blocks, 4, L);
+                        has_msg = true;
+                    }
+                }
             }
-            encodeVisit(&enc, &cb, &ec, eng, p_cur, logical, pass > 0, &n_blocks, L, n_slots, slot_L[0..n_slots], slot_row_off[0..n_slots], slot_ids[0..n_slots], slot_visits[0..n_slots], &prof);
-            maybeEncodeTap(enc.?, &ec, eng, eng.buf_h, eng.buf_tap, logical, L);
-            logical += 1;
+            if (encodeVisit(&enc, &cb, &ec, eng, phys, v_i32, has_msg, &n_blocks, L, n_slots, slot_L[0..n_slots], slot_row_off[0..n_slots], slot_ids[0..n_slots], slot_visits[0..n_slots], &prof, spec_sess.active, &prev_pinned) != 0) return -1;
+            n_blocks_after[v] = n_blocks;
+            bank_after[v] = bank_n_blocks;
+            encodeInk2VisitPostOps(enc.?, &ec, eng, &scr, v, n_blocks, &prelude_n_blocks, &bank_n_blocks, L, &prof);
         }
-        if (pass + 1 < eng.num_passes) {
-            bank_n_blocks = encodeInk2CorePassBankSave(enc.?, &ec, eng, &scr, n_blocks, prelude_n_blocks, @intCast(L), &prof);
+
+        if (prof.enabled) {
+            prof.ms_post_mlp += profSyncMs(eng.queue, &cb, &enc, &ec);
         }
-    }
 
-    // 5. Postlude
-    var p_post: i32 = eng.core_end;
-    while (p_post < eng.num_physical_layers) : (p_post += 1) {
-        encodeVisit(&enc, &cb, &ec, eng, p_post, logical, false, &n_blocks, L, n_slots, slot_L[0..n_slots], slot_row_off[0..n_slots], slot_ids[0..n_slots], slot_visits[0..n_slots], &prof);
-        maybeEncodeTap(enc.?, &ec, eng, eng.buf_h, eng.buf_tap, logical, L);
-        logical += 1;
-    }
+        // 6. Final output
+        encodeInk2FinalNorm(enc.?, &ec, eng, &scr, n_blocks, L, false, true, &prof);
 
-    if (prof.enabled) {
-        prof.ms_post_mlp += profSyncMs(eng.queue, &cb, &enc, &ec);
-    }
+        // 7 & 8. LM Head
+        const shared_sample_ok = use_gpu_sample and eng.lmhead != null and L <= 16 and
+            lmhead_mod.encodeSampleQ4(eng.lmhead, enc.?, true, eng.buf_final_half, 0, false, false, eng.final_logit_softcap, &eng.lm_head, &all_rp, if (n_slots == 1) reject_rows else null, eng.buf_argmax, 0, L, H, eng.V_unpadded);
 
-    // 6. Final output
-    encodeInk2FinalNorm(enc.?, &ec, eng, &scr, n_blocks, L, false, true, &prof);
+        const shared_argmax_ok = !shared_sample_ok and !use_gpu_sample and compute_argmax != 0 and eng.lmhead != null and
+            lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc.?, true, eng.buf_final_half, 0, false, true, &eng.lm_head, eng.buf_argmax, 0, L, H, eng.V_unpadded);
 
-    // 7 & 8. LM Head
-    const shared_sample_ok = use_gpu_sample and eng.lmhead != null and L <= 16 and
-        lmhead_mod.encodeSampleQ4(eng.lmhead, enc.?, true, eng.buf_final_half, 0, false, false, eng.final_logit_softcap, &eng.lm_head, &all_rp, if (n_slots == 1) reject_rows else null, eng.buf_argmax, 0, L, H, eng.V_unpadded);
+        if (shared_sample_ok or shared_argmax_ok) {
+            ec.reset();
+        } else {
+            const logits_buf = vc.ensureLazyBuf(eng.dev.?, &eng.buf_logits_f32, MAX_L * @as(usize, @intCast(eng.V_unpadded)) * 4, false, eng.residency_set) orelse return -1;
+            const use_m16 = (L > 8 and eng.p_qmm_lmhead_softcap_m16 != null);
+            const lm_bn: u32 = if (use_m16) 16 else 32;
+            const ce_lm = vc.CmdEncoder.init(enc.?, &ec);
+            ce_lm.runTg(if (use_m16) eng.p_qmm_lmhead_softcap_m16 else eng.p_qmm_lmhead_softcap, .{ eng.buf_final_half, &eng.lm_head, logits_buf, [3]u32{ @intCast(L), @intCast(eng.V_unpadded), vc.f32Bits(eng.final_logit_softcap) } }, .{ (@as(u32, @intCast(eng.V_unpadded)) + lm_bn - 1) / lm_bn, if (use_m16) 1 else @intCast(@divTrunc(L + 7, 8)), 1 }, .{ 192, 1, 1 });
 
-    const shared_argmax_ok = !shared_sample_ok and !use_gpu_sample and compute_argmax != 0 and eng.lmhead != null and
-        lmhead_mod.encodeArgmaxQ4(eng.lmhead, enc.?, true, eng.buf_final_half, 0, false, true, &eng.lm_head, eng.buf_argmax, 0, L, H, eng.V_unpadded);
+            if (use_gpu_sample) {
+                maybeBarrier(enc.?, &prof);
+                eng.fallback_sampler.encodeSample(enc.?, &ec, logits_buf, eng.buf_argmax, all_rp[0..Lu], if (n_slots == 1) reject_rows else null, @intCast(eng.V_unpadded), !prof.enabled);
+            } else if (compute_argmax != 0) {
+                maybeBarrier(enc.?, &prof);
+                eng.fallback_sampler.encodeArgmax(enc.?, &ec, logits_buf, eng.buf_argmax, @intCast(L), @intCast(eng.V_unpadded), !prof.enabled);
+            }
+        }
 
-    if (shared_sample_ok or shared_argmax_ok) {
-        ec.reset();
-    } else {
-        const logits_buf = vc.ensureLazyBuf(eng.dev.?, &eng.buf_logits_f32, MAX_L * @as(usize, @intCast(eng.V_unpadded)) * 4, false, eng.residency_set) orelse return -1;
-        const use_m16 = (L > 8 and eng.p_qmm_lmhead_softcap_m16 != null);
-        const lm_bn: u32 = if (use_m16) 16 else 32;
-        const ce_lm = vc.CmdEncoder.init(enc.?, &ec);
-        ce_lm.runTg(if (use_m16) eng.p_qmm_lmhead_softcap_m16 else eng.p_qmm_lmhead_softcap, .{ eng.buf_final_half, &eng.lm_head, logits_buf, [3]u32{ @intCast(L), @intCast(eng.V_unpadded), vc.f32Bits(eng.final_logit_softcap) } }, .{ (@as(u32, @intCast(eng.V_unpadded)) + lm_bn - 1) / lm_bn, if (use_m16) 1 else @intCast(@divTrunc(L + 7, 8)), 1 }, .{ 192, 1, 1 });
-
-        if (use_gpu_sample) {
+        if (fuse_gpu_commit) {
             maybeBarrier(enc.?, &prof);
-            eng.fallback_sampler.encodeSample(enc.?, &ec, logits_buf, eng.buf_argmax, all_rp[0..Lu], if (n_slots == 1) reject_rows else null, @intCast(eng.V_unpadded), !prof.enabled);
-        } else if (compute_argmax != 0) {
-            maybeBarrier(enc.?, &prof);
-            eng.fallback_sampler.encodeArgmax(enc.?, &ec, logits_buf, eng.buf_argmax, @intCast(L), @intCast(eng.V_unpadded), !prof.enabled);
+            const aprm = [2]u32{ @intCast(slot_L[0]), @intCast(gpu_commit_cap_out) };
+            var d_acc = shim.Dispatch{
+                .pso = eng.p_tree_accept_gpu,
+                .grid = .{ 1, 1, 1 },
+                .tg = .{ 1, 1, 1 },
+                .barrier_after = 1,
+            };
+            d_acc.setBuf(0, eng.buf_argmax, 0);
+            d_acc.setBuf(1, eng.buf_verify_ids, 0);
+            d_acc.setBuf(2, eng.buf_verify_parents, 0);
+            d_acc.setBuf(3, eng.buf_path[0], 0);
+            d_acc.setBuf(4, eng.buf_acc_meta, 0);
+            d_acc.setBytes(5, &aprm);
+            shim.dispatch(enc.?, &d_acc);
+
+            const zero_off = [_]i32{0};
+            encodeInk2CommitVisitsBatch(enc.?, eng, 1, slot_visits[0..1], slot_L[0..1], &zero_off, slot_ids[0..1], null, null, true);
+        }
+
+        if (!spec_sess.active) break;
+
+        const primary_se = eng.primaryStreamEngine().?;
+        if (mtl.dmlx_mtl_enc_indirect_gate_overflowed() != 0) return -1;
+        const status = vc.bufPtr(u32, primary_se.b_spec_status);
+        status[0] = 0xFFFF_FFFF;
+        status[1] = mtl.dmlx_mtl_enc_get_indirect_gate_cursor();
+        mtl.dmlx_mtl_enc_end(enc);
+        shim.release(&enc);
+        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "inkling2_stream_spec") != 0) return -1;
+        shim.release(&cb);
+        prev_pinned.release();
+
+        spec_sess.attempts += 1;
+        const miss_raw = status[0];
+        if (miss_raw == 0xFFFF_FFFF) {
+            spec_sess.hit_layers += nv - spec_sess.seg_start_li;
+            recordInk2VisitSpecHits(eng, spec_sess.seg_start_li, nv);
+            const ema_ptr = if (spec_sess.is_single_tok) &primary_se.spec_ema_dec1 else &primary_se.spec_ema_tree;
+            const cd_ptr = if (spec_sess.is_single_tok) &primary_se.spec_cooldown_dec1 else &primary_se.spec_cooldown_tree;
+            const avg_run: f32 = @as(f32, @floatFromInt(spec_sess.hit_layers)) / @as(f32, @floatFromInt(spec_sess.attempts));
+            ema_ptr.* = 0.70 * ema_ptr.* + 0.30 * avg_run;
+            if (ema_ptr.* < 4.5) cd_ptr.* = 8;
+            spec_sess.committed = true;
+            break;
+        }
+        if (miss_raw >= nv) return -1;
+        const miss_v: usize = miss_raw;
+        spec_sess.hit_layers += miss_v - spec_sess.seg_start_li;
+        recordInk2VisitSpecHits(eng, spec_sess.seg_start_li, miss_v);
+        n_blocks = n_blocks_after[miss_v];
+        bank_n_blocks = bank_after[miss_v];
+        if (resolveInk2SpecMissVisit(eng, miss_v, L, n_slots, slot_L[0..n_slots], slot_row_off[0..n_slots], slot_visits[0..n_slots], &cb, &enc, &ec, &prev_pinned, &prof) != 0) return -1;
+        encodeInk2VisitPostOps(enc.?, &ec, eng, &scr, miss_v, n_blocks, &prelude_n_blocks, &bank_n_blocks, L, &prof);
+
+        spec_sess.consec_misses = if (miss_v == spec_sess.seg_start_li) spec_sess.consec_misses + 1 else 0;
+        spec_sess.misses += 1;
+        spec_sess.seg_start_li = miss_v + 1;
+        if (spec_sess.seg_start_li >= nv or spec_sess.consec_misses >= 2 or spec_sess.misses >= 8) {
+            const ema_ptr = if (spec_sess.is_single_tok) &primary_se.spec_ema_dec1 else &primary_se.spec_ema_tree;
+            const cd_ptr = if (spec_sess.is_single_tok) &primary_se.spec_cooldown_dec1 else &primary_se.spec_cooldown_tree;
+            const avg_run: f32 = @as(f32, @floatFromInt(spec_sess.hit_layers)) / @as(f32, @floatFromInt(spec_sess.attempts));
+            ema_ptr.* = 0.70 * ema_ptr.* + 0.30 * avg_run;
+            if (ema_ptr.* < 4.5) cd_ptr.* = 8;
+            spec_sess.active = false;
         }
     }
 
-    if (fuse_gpu_commit) {
-        maybeBarrier(enc.?, &prof);
-        const aprm = [2]u32{ @intCast(slot_L[0]), @intCast(gpu_commit_cap_out) };
-        var d_acc = shim.Dispatch{
-            .pso = eng.p_tree_accept_gpu,
-            .grid = .{ 1, 1, 1 },
-            .tg = .{ 1, 1, 1 },
-            .barrier_after = 1,
-        };
-        d_acc.setBuf(0, eng.buf_argmax, 0);
-        d_acc.setBuf(1, eng.buf_verify_ids, 0);
-        d_acc.setBuf(2, eng.buf_verify_parents, 0);
-        d_acc.setBuf(3, eng.buf_path[0], 0);
-        d_acc.setBuf(4, eng.buf_acc_meta, 0);
-        d_acc.setBytes(5, &aprm);
-        shim.dispatch(enc.?, &d_acc);
-
-        const zero_off = [_]i32{0};
-        encodeInk2CommitVisitsBatch(enc.?, eng, 1, slot_visits[0..1], slot_L[0..1], &zero_off, slot_ids[0..1], null, null, true);
-    }
-
-    mtl.dmlx_mtl_enc_end(enc);
-    shim.release(&enc);
     const t_end0 = vc.nowMs();
-    if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "inkling2_verify_tree") != 0) return -1;
+    if (!spec_sess.committed) {
+        mtl.dmlx_mtl_enc_end(enc);
+        shim.release(&enc);
+        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "inkling2_verify_tree") != 0) return -1;
+        prev_pinned.release();
+    }
 
     const t1 = vc.nowMs();
     const ms = t1 - t0;
@@ -2141,7 +2594,7 @@ fn ensurePfScratch(eng: *Ink2EngineImpl) bool {
         .{ .slot = &eng.pf_eids, .bytes = PF_MAX_L * 8 * 4, .private = true },
         .{ .slot = &eng.pf_rw, .bytes = PF_MAX_L * 8 * 4, .private = true },
         .{ .slot = &eng.pf_rowmap, .bytes = PF_MAX_L * 8 * 4, .private = true },
-        .{ .slot = &eng.pf_active_meta, .bytes = (1 + 3 * PF_MAX_TILES) * 4, .private = true },
+        .{ .slot = &eng.pf_active_meta, .bytes = (1 + 3 * PF_MAX_TILES) * 4, .private = !eng.is_streaming_moe },
         .{ .slot = &eng.pf_moe_xs, .bytes = (PF_MAX_L * 8 + 8) * H * 2, .private = true },
         .{ .slot = &eng.pf_moe_act, .bytes = (PF_MAX_L * 8 + 8) * I * 2, .private = true },
         .{ .slot = &eng.pf_moe_pair_out, .bytes = PF_MAX_L * 8 * H * 2, .private = true },
@@ -2180,6 +2633,7 @@ fn encodeVisitPf(
     S: i32,
     in: *const Ink2PrefillInputs,
     prof: *Ink2Prof,
+    prev_pinned: *Ink2StreamPinned,
 ) c_int {
     var enc = enc_p.*.?;
     const dev = eng.dev.?;
@@ -2231,7 +2685,7 @@ fn encodeVisitPf(
             vc.drainQueue(eng.queue);
             return -1;
         }
-        cb_p.* = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse {
+        cb_p.* = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (eng.is_streaming_moe) 0 else 1) orelse {
             vc.drainQueue(eng.queue);
             return -1;
         };
@@ -2469,7 +2923,7 @@ fn encodeVisitPf(
             vc.drainQueue(eng.queue);
             return -1;
         }
-        cb_p.* = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse {
+        cb_p.* = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (eng.is_streaming_moe) 0 else 1) orelse {
             vc.drainQueue(eng.queue);
             return -1;
         };
@@ -2571,6 +3025,56 @@ fn encodeVisitPf(
             maybeBarrier(enc, prof);
             ce_m.runTg(eng.p_pf_moe_gather, .{ eng.pf_mlp_in_bf16, eng.pf_rowmap, eng.pf_moe_xs, [2]u32{ H, @intCast(eng.top_k) } }, .{ 1, P, 1 }, .{ (H + 7) / 8, 1, 1 });
         }
+        if (eng.is_streaming_moe and use_wide_moe) {
+            const total_elems4: u32 = (Su * H) >> 2;
+            ce_m.runTg(eng.p_pf_zero_f32, .{ eng.pf_moe_pair_out, total_elems4 }, .{ (total_elems4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        }
+    }
+    if (eng.is_streaming_moe) {
+        mtl.dmlx_mtl_enc_end(enc_p.*);
+        shim.release(enc_p);
+        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, "ink2_pf_stream_router") != 0) {
+            shim.release(cb_p);
+            return -1;
+        }
+        shim.release(cb_p);
+        prev_pinned.release();
+
+        const tier = eng.streamTierForPhys(phys_u);
+        tier.se.enc_concurrent = if (prof.enabled) 0 else 1;
+        var active_ids: [128]u32 = undefined;
+        var active_weights: [128]u32 = undefined;
+        const act = collectInk2ActiveFromMeta(eng.pf_active_meta, &active_ids, &active_weights);
+        const hooks = Ink2PrefillStreamHooks{
+            .eng = eng,
+            .se = tier.se,
+            .lb = lb,
+            .log_u = log_u,
+            .in = in,
+            .has_prior = has_prior,
+            .S = S,
+            .n_tiles = act.n_tiles,
+            .use_wide_nvfp4 = use_wide_nvfp4,
+            .use_wide_mxfp8 = use_wide_mxfp8,
+            .prof = prof,
+        };
+        const rc = tier.se.executeLayerWaves(
+            tier.tier_li,
+            active_ids[0..act.n_active],
+            active_weights[0..act.n_active],
+            .{},
+            &.{},
+            &.{},
+            S > 1,
+            true,
+            cb_p,
+            enc_p,
+            ec,
+            &prev_pinned.handle,
+            hooks,
+        );
+        if (prev_pinned.handle != null) prev_pinned.se = tier.se;
+        return rc;
     }
     {
         if (prof.enabled) {
@@ -2799,6 +3303,17 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_rel_tree_sdpa_paged_coop_split", .kernel = "ink2_rel_tree_sdpa_paged_coop_split", .required = false },
         .{ .field = "p_rel_tree_sdpa_combine_wht", .kernel = "ink2_rel_tree_sdpa_combine_wht", .required = false },
         .{ .field = "p_pf_rel_block_sdpa_paged", .kernel = "ink2_pf_rel_block_sdpa_paged", .required = false },
+        .{ .field = "p_router_spec_check", .kernel = "ink2_router_spec_check", .required = false },
+        .{ .field = "p_moe_nvfp4_gate_up_stream", .kernel = "ink2_moe_nvfp4_gate_up_stream", .required = false },
+        .{ .field = "p_moe_nvfp4_down_stream", .kernel = "ink2_moe_nvfp4_down_stream", .required = false },
+        .{ .field = "p_moe_mxfp8_gate_up_stream", .kernel = "ink2_moe_mxfp8_gate_up_stream", .required = false },
+        .{ .field = "p_moe_mxfp8_down_stream", .kernel = "ink2_moe_mxfp8_down_stream", .required = false },
+        .{ .field = "p_pf_moe_nvfp4_gate_up_stream", .kernel = "ink2_pf_moe_nvfp4_gate_up_stream", .required = false },
+        .{ .field = "p_pf_moe_nvfp4_down_stream", .kernel = "ink2_pf_moe_nvfp4_down_stream", .required = false },
+        .{ .field = "p_pf_moe_nvfp4_wide_up_stream", .kernel = "ink2_pf_moe_nvfp4_wide_up_stream", .required = false },
+        .{ .field = "p_pf_moe_nvfp4_wide_down_stream", .kernel = "ink2_pf_moe_nvfp4_wide_down_stream", .required = false },
+        .{ .field = "p_pf_moe_mxfp8_wide_up_stream", .kernel = "ink2_pf_moe_mxfp8_wide_up_stream", .required = false },
+        .{ .field = "p_pf_moe_mxfp8_wide_down_stream", .kernel = "ink2_pf_moe_mxfp8_wide_down_stream", .required = false },
     };
     eng.prefill_gemm = gemm_mod.dmlx_prefill_gemm_create_with_device(dev, queue);
     eng.lmhead = lmhead_mod.dmlx_lmhead_create_with_device(dev);
@@ -2810,6 +3325,84 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
 
     var rl = vc.ResidencyList{};
     defer rl.deinit();
+
+    const is_streaming_moe = (desc.streaming_nvfp4 != null or desc.streaming_mxfp8 != null);
+    eng.is_streaming_moe = is_streaming_moe;
+    eng.stream_tier_layer_idx = desc.streaming_tier_layer_idx;
+    if (is_streaming_moe) {
+        if (eng.p_moe_nvfp4_gate_up_stream == null or eng.p_moe_nvfp4_down_stream == null or
+            eng.p_moe_mxfp8_gate_up_stream == null or eng.p_moe_mxfp8_down_stream == null or
+            eng.p_pf_moe_nvfp4_gate_up_stream == null or eng.p_pf_moe_nvfp4_down_stream == null or
+            eng.p_pf_moe_nvfp4_wide_up_stream == null or eng.p_pf_moe_nvfp4_wide_down_stream == null or
+            eng.p_pf_moe_mxfp8_wide_up_stream == null or eng.p_pf_moe_mxfp8_wide_down_stream == null)
+        {
+            eng.deinit();
+            alloc.destroy(eng);
+            return null;
+        }
+        if (desc.streaming_nvfp4) |exec_raw| {
+            if (desc.streaming_nvfp4_slab_ptr == null or desc.streaming_nvfp4_slab_bytes == 0 or
+                desc.streaming_nvfp4_slot_stride == 0 or desc.streaming_nvfp4_layers <= 0)
+            {
+                eng.deinit();
+                alloc.destroy(eng);
+                return null;
+            }
+            var se = stream_eng_mod.StreamingMoeEngine.init(
+                dev,
+                queue,
+                @ptrCast(@alignCast(exec_raw)),
+                desc.streaming_nvfp4_slab_ptr.?,
+                desc.streaming_nvfp4_slab_bytes,
+                desc.streaming_nvfp4_slot_stride,
+                @intCast(desc.streaming_nvfp4_layers),
+                @intCast(eng.num_experts),
+                desc.streaming_lookahead != 0,
+                &rl,
+            ) orelse {
+                eng.deinit();
+                alloc.destroy(eng);
+                return null;
+            };
+            se.enc_concurrent = 1;
+            se.unretained_cb = 0;
+            eng.stream_nvfp4 = se;
+        }
+        if (desc.streaming_mxfp8) |exec_raw| {
+            if (desc.streaming_mxfp8_slab_ptr == null or desc.streaming_mxfp8_slab_bytes == 0 or
+                desc.streaming_mxfp8_slot_stride == 0 or desc.streaming_mxfp8_layers <= 0)
+            {
+                eng.deinit();
+                alloc.destroy(eng);
+                return null;
+            }
+            var se = stream_eng_mod.StreamingMoeEngine.init(
+                dev,
+                queue,
+                @ptrCast(@alignCast(exec_raw)),
+                desc.streaming_mxfp8_slab_ptr.?,
+                desc.streaming_mxfp8_slab_bytes,
+                desc.streaming_mxfp8_slot_stride,
+                @intCast(desc.streaming_mxfp8_layers),
+                @intCast(eng.num_experts),
+                desc.streaming_lookahead != 0,
+                &rl,
+            ) orelse {
+                eng.deinit();
+                alloc.destroy(eng);
+                return null;
+            };
+            se.enc_concurrent = 1;
+            se.unretained_cb = 0;
+            eng.stream_mxfp8 = se;
+        }
+        eng.buf_stream_visit_trace = vc.allocShared(dev, MAX_VISITS * @as(usize, @intCast(eng.num_experts)), &rl);
+        if (eng.buf_stream_visit_trace == null) {
+            eng.deinit();
+            alloc.destroy(eng);
+            return null;
+        }
+    }
 
     eng.embed_bf16_ptr = if (desc.embed_bf16.ptr) |p| @ptrCast(@alignCast(p)) else null;
     eng.embed_norm_bf16 = wrapTensor(dev, desc.embed_norm_bf16, &rl);
@@ -2856,13 +3449,32 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         lb.post_mlp_conv_w_bf16 = wrapTensor(dev, ld.post_mlp_conv_w_bf16, &rl);
         lb.router_w_f32 = wrapTensor(dev, ld.router_w_f32, &rl);
         lb.router_bias_f32 = wrapTensor(dev, ld.router_bias_f32, &rl);
-        lb.gate_up_experts = wrapNvfp4(dev, ld.gate_up_experts, exp_rl);
-        lb.down_experts = wrapNvfp4(dev, ld.down_experts, exp_rl);
+        if (is_streaming_moe) {
+            lb.gate_up_experts = .{
+                .num_experts = ld.gate_up_experts.num_experts,
+                .k = ld.gate_up_experts.k,
+                .n = ld.gate_up_experts.n,
+                .is_mxfp8 = ld.gate_up_experts.is_mxfp8,
+            };
+            lb.down_experts = .{
+                .num_experts = ld.down_experts.num_experts,
+                .k = ld.down_experts.k,
+                .n = ld.down_experts.n,
+                .is_mxfp8 = ld.down_experts.is_mxfp8,
+            };
+        } else {
+            lb.gate_up_experts = wrapNvfp4(dev, ld.gate_up_experts, exp_rl);
+            lb.down_experts = wrapNvfp4(dev, ld.down_experts, exp_rl);
+        }
         if (ld.has_msg_gates != 0) {
             lb.qkv_msg_gates = wrapMsgGate(dev, ld.qkv_msg_gates, &rl);
             lb.mlp_msg_gate = wrapMsgGate(dev, ld.mlp_msg_gate, &rl);
         }
-        if (lb.in_proj.w.buf == null or lb.o_proj.w.buf == null or lb.gate_up_experts.w.buf == null or lb.down_experts.w.buf == null) {
+        const need_tier_ok = if (is_streaming_moe)
+            (if (lb.gate_up_experts.is_mxfp8 != 0) eng.stream_mxfp8 != null else eng.stream_nvfp4 != null)
+        else
+            (lb.gate_up_experts.w.buf != null and lb.down_experts.w.buf != null);
+        if (lb.in_proj.w.buf == null or lb.o_proj.w.buf == null or !need_tier_ok) {
             std.debug.print("[inkling2_verify] failed wrapping layer {d} weights\n", .{i});
             eng.deinit();
             alloc.destroy(eng);
@@ -2908,7 +3520,7 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .slot = &eng.buf_eids, .bytes = MAX_L * 8 * 4, .private = true },
         .{ .slot = &eng.buf_rw, .bytes = MAX_L * 8 * 4, .private = true },
         .{ .slot = &eng.buf_rowmap, .bytes = MAX_L * 8 * 4, .private = true },
-        .{ .slot = &eng.buf_active_meta, .bytes = (1 + 3 * MAX_L * 8) * 4, .private = true },
+        .{ .slot = &eng.buf_active_meta, .bytes = (1 + 3 * MAX_L * 8) * 4, .private = !is_streaming_moe },
         .{ .slot = &eng.buf_moe_indirect, .bytes = 6 * @sizeOf(u32), .private = true },
         .{ .slot = &eng.buf_moe_act, .bytes = MAX_L * 8 * I * 2, .private = true },
         .{ .slot = &eng.buf_moe_pair_out, .bytes = MAX_L * 8 * H * 2, .private = true },
@@ -3272,7 +3884,10 @@ pub export fn inkling2_native_prefill_chunk(
     var prof = Ink2Prof{ .enabled = runtime_config.prefillProfEnabled() };
     const enc_conc: i32 = if (prof.enabled) 0 else 1;
     const t0 = vc.nowMs();
-    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 1) orelse return -1;
+    var prev_pinned = Ink2StreamPinned{};
+    defer prev_pinned.release();
+
+    var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (eng.is_streaming_moe) 0 else 1) orelse return -1;
     defer shim.release(&cb);
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, enc_conc) orelse return -1;
     defer {
@@ -3345,7 +3960,7 @@ pub export fn inkling2_native_prefill_chunk(
     var n_blocks: i32 = 0;
     var phys: i32 = 0;
     while (phys < eng.core_start) : (phys += 1) {
-        if (encodeVisitPf(&enc, &cb, &ec, eng, phys, phys, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, in, &prof) != 0) return -1;
+        if (encodeVisitPf(&enc, &cb, &ec, eng, phys, phys, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, in, &prof, &prev_pinned) != 0) return -1;
         if (in.capture_taps != 0) maybeEncodeTap(enc.?, &ec, eng, eng.pf_h, eng.pf_tap, phys, S);
     }
 
@@ -3378,7 +3993,7 @@ pub export fn inkling2_native_prefill_chunk(
             }
             var did_pf = false;
             const nxt_phys: i32 = if (pass > 0 and p_cur + 1 < eng.core_end) (p_cur + 1) else -1;
-            if (encodeVisitPf(&enc, &cb, &ec, eng, p_cur, logical, pass > 0, cur_msg, if (nxt_phys >= 0) nxt_msg else null, nxt_phys, bank_n_blocks, &did_pf, &n_blocks, S, in, &prof) != 0) return -1;
+            if (encodeVisitPf(&enc, &cb, &ec, eng, p_cur, logical, pass > 0, cur_msg, if (nxt_phys >= 0) nxt_msg else null, nxt_phys, bank_n_blocks, &did_pf, &n_blocks, S, in, &prof, &prev_pinned) != 0) return -1;
             if (in.capture_taps != 0) maybeEncodeTap(enc.?, &ec, eng, eng.pf_h, eng.pf_tap, logical, S);
             msg_prefetched = did_pf;
             if (did_pf) msg_slot ^= 1;
@@ -3392,7 +4007,7 @@ pub export fn inkling2_native_prefill_chunk(
     // 4. Postlude
     var p_post: i32 = eng.core_end;
     while (p_post < eng.num_physical_layers) : (p_post += 1) {
-        if (encodeVisitPf(&enc, &cb, &ec, eng, p_post, logical, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, in, &prof) != 0) return -1;
+        if (encodeVisitPf(&enc, &cb, &ec, eng, p_post, logical, false, eng.pf_messages, null, -1, 0, null, &n_blocks, S, in, &prof, &prev_pinned) != 0) return -1;
         if (in.capture_taps != 0) maybeEncodeTap(enc.?, &ec, eng, eng.pf_h, eng.pf_tap, logical, S);
         logical += 1;
     }
@@ -3421,6 +4036,7 @@ pub export fn inkling2_native_prefill_chunk(
     shim.release(&enc);
     const t_end0 = vc.nowMs();
     if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "inkling2_prefill") != 0) return -1;
+    prev_pinned.release();
     if (pf_use_paged) {
         const pkv = eng.paged_kv.?;
         seal_guard.commitAll() catch return -1;

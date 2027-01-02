@@ -530,10 +530,89 @@ kernel void graph_moe_bucket_pack(
     }
 }
 
+struct GraphMoeSpecPackParams { uint S, E, top_k, inter_dim, hidden_dim, layer, gate_after, _pad0; };
+
+kernel void graph_moe_bucket_pack_stream_spec(
+    const device uint* topk_ids         [[buffer(0)]],
+    device uint* work_experts           [[buffer(1)]],
+    device uint* work_offsets           [[buffer(2)]],
+    device uint* work_counts            [[buffer(3)]],
+    device uint* work_pairs             [[buffer(4)]],
+    device uint* indirect_gu            [[buffer(5)]],
+    device uint* indirect_dn            [[buffer(6)]],
+    device uint* indirect_saved         [[buffer(7)]],
+    const device uint* resident_map     [[buffer(8)]],
+    device uint* gate_args              [[buffer(9)]],
+    device uint* spec_status            [[buffer(10)]],
+    device uchar* trace_cnt             [[buffer(11)]],
+    constant GraphMoeSpecPackParams& p  [[buffer(12)]],
+    uint tid                            [[thread_index_in_threadgroup]]
+) {
+    if (p.E == 0u || p.E > 512u) return;
+    threadgroup atomic_uint tg_cnt[512], tg_cur[512];
+    threadgroup uint tg_off[512];
+    threadgroup uint tg_any_miss;
+
+    for (uint e = tid; e < p.E; e += 256u) {
+        atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_cur[e], 0u, memory_order_relaxed);
+        tg_off[e] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint total = p.S * p.top_k;
+    for (uint i = tid; i < total; i += 256u) {
+        atomic_fetch_add_explicit(&tg_cnt[min(topk_ids[i], p.E - 1u)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint n_active = 0u, running = 0u, any_miss = 0u;
+        for (uint e = 0u; e < p.E; ++e) {
+            const uint c = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+            trace_cnt[e] = uchar(min(c, 255u));
+            if (c > 0u) {
+                work_experts[n_active] = e; work_offsets[n_active] = running; work_counts[n_active] = c;
+                tg_off[e] = running; running += c; n_active += 1u;
+                if (resident_map[e] == 0xFFFFFFFFu) any_miss = 1u;
+            }
+        }
+        tg_any_miss = any_miss;
+        const uint gu_gx = (p.inter_dim + 7u) >> 3;
+        const uint dn_gx = (p.hidden_dim + 7u) >> 3;
+        if (any_miss == 0u) {
+            indirect_gu[0] = gu_gx; indirect_gu[1] = n_active; indirect_gu[2] = 1u;
+            indirect_dn[0] = dn_gx; indirect_dn[1] = n_active; indirect_dn[2] = 1u;
+        } else {
+            indirect_saved[0] = gu_gx; indirect_saved[1] = n_active; indirect_saved[2] = 1u;
+            indirect_saved[3] = dn_gx; indirect_saved[4] = n_active; indirect_saved[5] = 1u;
+            indirect_gu[0] = 0u; indirect_gu[1] = 0u; indirect_gu[2] = 0u;
+            indirect_dn[0] = 0u; indirect_dn[1] = 0u; indirect_dn[2] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < total; i += 256u) {
+        const uint eid = min(topk_ids[i], p.E - 1u);
+        const uint pos = tg_off[eid] + atomic_fetch_add_explicit(&tg_cur[eid], 1u, memory_order_relaxed);
+        const uint tok = i / p.top_k;
+        work_pairs[pos] = (tok << 8u) | (i - tok * p.top_k);
+    }
+
+    if (tg_any_miss != 0u) {
+        dmlx_stream_gate_abort(gate_args, spec_status, p.layer, p.gate_after, tid, 256u);
+    }
+}
+
 struct GraphMoeGemmParams { uint N, K, top_k, flag, w_is_f32, _pad; };
+struct GraphMoeStreamGemmParams {
+    uint N, K, top_k, flag;
+    uint slot_stride, w0_off, sc0_off, bs0_off;
+    uint w1_off, sc1_off, bs1_off, _pad;
+};
 
 // Unified Q4_G64 (vectorized bfloat4 + half2 nibble unpack) and dense BF16/F32 expert gate+up+act.
-template <bool IS_Q4>
+template <bool IS_Q4, bool SINGLE_EXPERT>
 static inline void graph_moe_gate_up_impl(
     const device bfloat16_t* x,
     const device uchar* gate_raw, const device bfloat16_t* gate_s, const device bfloat16_t* gate_b,
@@ -545,7 +624,7 @@ static inline void graph_moe_gate_up_impl(
     const uint row = tgid.x * 8u + (tid >> 5u), lane = tid & 31u;
     if (row >= p.N) return;
     const uint eid = work_experts[tgid.y], off = work_offsets[tgid.y], cnt = work_counts[tgid.y];
-    const ulong row_global = (ulong)eid * p.N + row;
+    const ulong row_global = SINGLE_EXPERT ? (ulong)row : ((ulong)eid * p.N + row);
 
     for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
         const uint m_cnt = min(4u, cnt - p0);
@@ -599,7 +678,7 @@ static inline void graph_moe_gate_up_impl(
     }
 }
 
-template <bool IS_Q4>
+template <bool IS_Q4, bool SINGLE_EXPERT>
 static inline void graph_moe_down_impl(
     const device bfloat16_t* moe_mid,
     const device uchar* down_raw, const device bfloat16_t* down_s, const device bfloat16_t* down_b,
@@ -610,7 +689,7 @@ static inline void graph_moe_down_impl(
     const uint row = tgid.x * 8u + (tid >> 5u), lane = tid & 31u;
     if (row >= p.N) return;
     const uint eid = work_experts[tgid.y], off = work_offsets[tgid.y], cnt = work_counts[tgid.y];
-    const ulong row_global = (ulong)eid * p.N + row;
+    const ulong row_global = SINGLE_EXPERT ? (ulong)row : ((ulong)eid * p.N + row);
 
     for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
         const uint m_cnt = min(4u, cnt - p0);
@@ -662,8 +741,54 @@ kernel void graph_moe_gate_up_act_q4_g64(
     const device uint* work_pairs [[buffer(10)]], device bfloat16_t* moe_mid [[buffer(11)]],
     constant GraphMoeGemmParams& p [[buffer(12)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    graph_moe_gate_up_impl<true>(x, reinterpret_cast<const device uchar*>(gate_w), gate_s, gate_b,
+    graph_moe_gate_up_impl<true, false>(x, reinterpret_cast<const device uchar*>(gate_w), gate_s, gate_b,
         reinterpret_cast<const device uchar*>(up_w), up_s, up_b, work_experts, work_offsets, work_counts, work_pairs, moe_mid, p, tgid, tid);
+}
+
+kernel void graph_moe_gate_up_act_q4_g64_stream(
+    const device bfloat16_t* x [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device uint* work_experts [[buffer(3)]],
+    const device uint* work_offsets [[buffer(4)]], const device uint* work_counts [[buffer(5)]],
+    const device uint* work_pairs [[buffer(6)]], device bfloat16_t* moe_mid [[buffer(7)]],
+    constant GraphMoeStreamGemmParams& sp [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint eid = work_experts[tgid.y];
+    const uint slot = slot_map[eid];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (ulong)slot * (ulong)sp.slot_stride;
+    const uint row = tgid.x * 8u + (tid >> 5u), lane = tid & 31u;
+    if (row >= sp.N) return;
+    const uint off = work_offsets[tgid.y], cnt = work_counts[tgid.y];
+    const uint kw = sp.K >> 3, ng = sp.K >> 6;
+    const device uint* gw = reinterpret_cast<const device uint*>(base + sp.w0_off) + (ulong)row * kw;
+    const device uint* uw = reinterpret_cast<const device uint*>(base + sp.w1_off) + (ulong)row * kw;
+    const device bfloat16_t* gs = reinterpret_cast<const device bfloat16_t*>(base + sp.sc0_off) + (ulong)row * ng;
+    const device bfloat16_t* gb = reinterpret_cast<const device bfloat16_t*>(base + sp.bs0_off) + (ulong)row * ng;
+    const device bfloat16_t* us = reinterpret_cast<const device bfloat16_t*>(base + sp.sc1_off) + (ulong)row * ng;
+    const device bfloat16_t* ub = reinterpret_cast<const device bfloat16_t*>(base + sp.bs1_off) + (ulong)row * ng;
+    for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
+        const uint m_cnt = min(4u, cnt - p0);
+        uint toks[4]; float ag[4] = {0, 0, 0, 0}, au[4] = {0, 0, 0, 0};
+        for (uint m = 0u; m < m_cnt; ++m) toks[m] = work_pairs[off + p0 + m] >> 8u;
+        for (uint wi = lane; wi < kw; wi += 32u) {
+            const uint g = wi >> 3;
+            float4 glo, ghi, ulo, uhi;
+            graph_q4_unpack8(gw[wi], float(gs[g]), float(gb[g]), glo, ghi);
+            graph_q4_unpack8(uw[wi], float(us[g]), float(ub[g]), ulo, uhi);
+            const ulong col_base = (ulong)(wi << 3);
+            for (uint m = 0u; m < m_cnt; ++m) {
+                const device bfloat4* xr4 = (const device bfloat4*)(x + (ulong)toks[m] * sp.K + col_base);
+                const float4 x0 = float4(xr4[0]), x1 = float4(xr4[1]);
+                ag[m] += dot(x0, glo) + dot(x1, ghi);
+                au[m] += dot(x0, ulo) + dot(x1, uhi);
+            }
+        }
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float gv = simd_sum(ag[m]), uv = simd_sum(au[m]);
+            if (lane == 0u) moe_mid[(ulong)(off + p0 + m) * sp.N + row] = bfloat16_t(graph_apply_act(gv, sp.flag) * uv);
+        }
+    }
 }
 
 kernel void graph_moe_gate_up_act_bf16(
@@ -673,7 +798,7 @@ kernel void graph_moe_gate_up_act_bf16(
     const device uint* work_pairs [[buffer(6)]], device bfloat16_t* moe_mid [[buffer(7)]],
     constant GraphMoeGemmParams& p [[buffer(8)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    graph_moe_gate_up_impl<false>(x, gate_raw, nullptr, nullptr, up_raw, nullptr, nullptr,
+    graph_moe_gate_up_impl<false, false>(x, gate_raw, nullptr, nullptr, up_raw, nullptr, nullptr,
         work_experts, work_offsets, work_counts, work_pairs, moe_mid, p, tgid, tid);
 }
 
@@ -685,8 +810,50 @@ kernel void graph_moe_down_q4_g64(
     device bfloat16_t* moe_out [[buffer(8)]], constant GraphMoeGemmParams& p [[buffer(9)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    graph_moe_down_impl<true>(moe_mid, reinterpret_cast<const device uchar*>(down_w), down_s, down_b,
+    graph_moe_down_impl<true, false>(moe_mid, reinterpret_cast<const device uchar*>(down_w), down_s, down_b,
         work_experts, work_offsets, work_counts, work_pairs, moe_out, p, tgid, tid);
+}
+
+kernel void graph_moe_down_q4_g64_stream(
+    const device bfloat16_t* moe_mid [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device uint* work_experts [[buffer(3)]],
+    const device uint* work_offsets [[buffer(4)]], const device uint* work_counts [[buffer(5)]],
+    const device uint* work_pairs [[buffer(6)]], device bfloat16_t* moe_out [[buffer(7)]],
+    constant GraphMoeStreamGemmParams& sp [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint eid = work_experts[tgid.y];
+    const uint slot = slot_map[eid];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (ulong)slot * (ulong)sp.slot_stride;
+    const uint row = tgid.x * 8u + (tid >> 5u), lane = tid & 31u;
+    if (row >= sp.N) return;
+    const uint off = work_offsets[tgid.y], cnt = work_counts[tgid.y];
+    const uint kw = sp.K >> 3, ng = sp.K >> 6;
+    const device uint* dw = reinterpret_cast<const device uint*>(base + sp.w0_off) + (ulong)row * kw;
+    const device bfloat16_t* ds = reinterpret_cast<const device bfloat16_t*>(base + sp.sc0_off) + (ulong)row * ng;
+    const device bfloat16_t* db = reinterpret_cast<const device bfloat16_t*>(base + sp.bs0_off) + (ulong)row * ng;
+    for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
+        const uint m_cnt = min(4u, cnt - p0);
+        float acc[4] = {0, 0, 0, 0};
+        for (uint wi = lane; wi < kw; wi += 32u) {
+            const uint g = wi >> 3;
+            float4 wlo, whi;
+            graph_q4_unpack8(dw[wi], float(ds[g]), float(db[g]), wlo, whi);
+            const ulong col_base = (ulong)(wi << 3);
+            for (uint m = 0u; m < m_cnt; ++m) {
+                const device bfloat4* xr4 = (const device bfloat4*)(moe_mid + (ulong)(off + p0 + m) * sp.K + col_base);
+                acc[m] += dot(float4(xr4[0]), wlo) + dot(float4(xr4[1]), whi);
+            }
+        }
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float val = simd_sum(acc[m]);
+            if (lane == 0u) {
+                const uint pair = work_pairs[off + p0 + m];
+                moe_out[(ulong)((pair >> 8u) * sp.top_k + (pair & 0xFFu)) * sp.N + row] = bfloat16_t(val);
+            }
+        }
+    }
 }
 
 kernel void graph_moe_down_bf16(
@@ -696,7 +863,7 @@ kernel void graph_moe_down_bf16(
     device bfloat16_t* moe_out [[buffer(6)]], constant GraphMoeGemmParams& p [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    graph_moe_down_impl<false>(moe_mid, down_raw, nullptr, nullptr,
+    graph_moe_down_impl<false, false>(moe_mid, down_raw, nullptr, nullptr,
         work_experts, work_offsets, work_counts, work_pairs, moe_out, p, tgid, tid);
 }
 

@@ -21,6 +21,7 @@
 const std = @import("std");
 const memory_mod = @import("../memory.zig");
 const streaming_mod = @import("../models/common/streaming_moe.zig");
+const rt_mod = @import("metal_runtime.zig");
 const shim = @import("metal_shim.zig");
 const vc = @import("verify_common.zig");
 
@@ -38,6 +39,8 @@ pub const StreamingMoeEngine = struct {
     num_experts: usize,
     slot_stride: u32,
     lookahead_enabled: bool,
+    enc_concurrent: c_int = 1,
+    unretained_cb: c_int = 1,
 
     slab: vc.BufSlice = .{},
     b_slot_map: ?*anyopaque = null,
@@ -90,6 +93,9 @@ pub const StreamingMoeEngine = struct {
         if (slab_bytes == 0 or slot_stride == 0 or num_layers == 0 or num_experts == 0 or num_experts > MAX_EXPERTS) {
             return null;
         }
+        if (slot_stride != @as(u32, @intCast(exec.cache.aligned_len))) {
+            return null;
+        }
         var self = StreamingMoeEngine{
             .dev = dev,
             .queue = queue,
@@ -129,6 +135,34 @@ pub const StreamingMoeEngine = struct {
         self.exec.cache.detachResidentMap();
         vc.releasePrefixedFields(self, "b_");
         self.slab.deinit();
+    }
+
+    /// Register `slab` (on >16 GB hosts) and shared metadata buffers with a
+    /// `MetalRuntime`'s `MTLResidencySet` (used by `DmlxGraphEngine`).
+    pub fn registerWithRuntime(self: *const StreamingMoeEngine, rt: *rt_mod.MetalRuntime) void {
+        const pin_slab = (memory_mod.getSystemMemoryBytes() > 16 * 1024 * 1024 * 1024);
+        if (pin_slab) {
+            if (self.slab.buf) |b| _ = rt_mod.dmlx_rt_register_external_buf(rt.handle, b, 0);
+        }
+        inline for (@typeInfo(StreamingMoeEngine).@"struct".fields) |f| {
+            if (comptime std.mem.startsWith(u8, f.name, "b_") and f.type == ?*anyopaque) {
+                if (@field(self, f.name)) |b| _ = rt_mod.dmlx_rt_register_external_buf(rt.handle, b, 0);
+            }
+        }
+        rt.residencyCommit();
+    }
+
+    pub fn unregisterFromRuntime(self: *const StreamingMoeEngine, rt: *rt_mod.MetalRuntime) void {
+        const pin_slab = (memory_mod.getSystemMemoryBytes() > 16 * 1024 * 1024 * 1024);
+        if (pin_slab) {
+            if (self.slab.buf) |b| rt_mod.dmlx_rt_unregister_external_buf(rt.handle, b, 0);
+        }
+        inline for (@typeInfo(StreamingMoeEngine).@"struct".fields) |f| {
+            if (comptime std.mem.startsWith(u8, f.name, "b_") and f.type == ?*anyopaque) {
+                if (@field(self, f.name)) |b| rt_mod.dmlx_rt_unregister_external_buf(rt.handle, b, 0);
+            }
+        }
+        rt.residencyCommit();
     }
 
     pub inline fn slotMapSlice(self: *const StreamingMoeEngine) vc.BufOff {
@@ -346,8 +380,8 @@ pub const StreamingMoeEngine = struct {
 
         if (active_ids.len == 0) {
             if (can_pipeline_next) {
-                cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return -1;
-                enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, 1) orelse {
+                cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
+                enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, self.enc_concurrent) orelse {
                     shim.release(cb_out);
                     return -1;
                 };
@@ -356,9 +390,9 @@ pub const StreamingMoeEngine = struct {
                 hooks.encodeCombine(enc_out.*.?, ec_out);
                 return 0;
             }
-            var cb_comb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return -1;
+            var cb_comb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
             defer shim.release(&cb_comb);
-            var enc_comb: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_comb, 1) orelse return -1;
+            var enc_comb: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_comb, self.enc_concurrent) orelse return -1;
             var ec_comb = shim.EncoderCache{};
             if (has_shared) hooks.encodeShared(enc_comb.?, &ec_comb);
             hooks.encodeCombine(enc_comb.?, &ec_comb);
@@ -396,8 +430,8 @@ pub const StreamingMoeEngine = struct {
                             smap[wave_ids[epos]] = @intCast(handle.plan.resident_slots[ri]);
                         }
                     }
-                    var cb_res: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return -1;
-                    var enc_res: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_res, 1) orelse {
+                    var cb_res: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
+                    var enc_res: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_res, self.enc_concurrent) orelse {
                         shim.release(&cb_res);
                         return -1;
                     };
@@ -433,8 +467,8 @@ pub const StreamingMoeEngine = struct {
                 }
 
                 if (is_last_wave and can_pipeline_next and slot_cap >= wave_ids.len + 16) {
-                    cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return -1;
-                    enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, 1) orelse {
+                    cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
+                    enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, self.enc_concurrent) orelse {
                         shim.release(cb_out);
                         return -1;
                     };
@@ -450,9 +484,9 @@ pub const StreamingMoeEngine = struct {
                     return 0;
                 }
 
-                var cb_moe: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return -1;
+                var cb_moe: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
                 defer shim.release(&cb_moe);
-                var enc_moe: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_moe, 1) orelse return -1;
+                var enc_moe: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_moe, self.enc_concurrent) orelse return -1;
                 var ec_moe = shim.EncoderCache{};
                 if (!sh_encoded) {
                     hooks.encodeShared(enc_moe.?, &ec_moe);
@@ -470,8 +504,8 @@ pub const StreamingMoeEngine = struct {
             }
         }
 
-        cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return -1;
-        enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, 1) orelse {
+        cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
+        enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, self.enc_concurrent) orelse {
             shim.release(cb_out);
             return -1;
         };

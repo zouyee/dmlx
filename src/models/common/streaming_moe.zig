@@ -240,6 +240,133 @@ pub fn resolveQ4SwitchStreamingConfig(
     };
 }
 
+pub fn isPackedDirReady(
+    allocator: std.mem.Allocator,
+    out_dir: []const u8,
+    num_layers: usize,
+    expected_manifest: []const u8,
+) !bool {
+    if (num_layers == 0) return false;
+    try mkdirSimple(allocator, out_dir);
+    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/manifest.txt", .{out_dir});
+    defer allocator.free(manifest_path);
+
+    const existing = readSmallFileAlloc(allocator, manifest_path, 4096) catch return false;
+    defer allocator.free(existing);
+    if (!std.mem.eql(u8, existing, expected_manifest)) return false;
+
+    const p_first = try std.fmt.allocPrint(allocator, "{s}/layer_00.bin", .{out_dir});
+    defer allocator.free(p_first);
+    const p_last = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin", .{ out_dir, num_layers - 1 });
+    defer allocator.free(p_last);
+    const pf_z = try allocator.dupeZ(u8, p_first);
+    defer allocator.free(pf_z);
+    const pl_z = try allocator.dupeZ(u8, p_last);
+    defer allocator.free(pl_z);
+    const f0 = std.c.open(pf_z.ptr, .{});
+    const f1 = std.c.open(pl_z.ptr, .{});
+    if (f0 >= 0) _ = std.c.close(f0);
+    if (f1 >= 0) _ = std.c.close(f1);
+    return f0 >= 0 and f1 >= 0;
+}
+
+pub fn writePackedLayerAtomic(
+    allocator: std.mem.Allocator,
+    out_dir: []const u8,
+    layer_idx: usize,
+    bytes: []const u8,
+) !void {
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin.tmp", .{ out_dir, layer_idx });
+    defer allocator.free(tmp_path);
+    const final_path = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin", .{ out_dir, layer_idx });
+    defer allocator.free(final_path);
+
+    const tmp_z = try allocator.dupeZ(u8, tmp_path);
+    defer allocator.free(tmp_z);
+    const final_z = try allocator.dupeZ(u8, final_path);
+    defer allocator.free(final_z);
+
+    const fd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return error.FileOpenFailed;
+    var fd_open = true;
+    errdefer {
+        if (fd_open) _ = std.c.close(fd);
+        _ = std.c.unlink(tmp_z.ptr);
+    }
+    try writeAllFd(fd, bytes);
+    _ = std.c.close(fd);
+    fd_open = false;
+    if (std.c.rename(tmp_z.ptr, final_z.ptr) != 0) return error.RenameFailed;
+}
+
+pub fn commitPackedDirManifest(
+    allocator: std.mem.Allocator,
+    out_dir: []const u8,
+    manifest: []const u8,
+) !void {
+    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/manifest.txt", .{out_dir});
+    defer allocator.free(manifest_path);
+    const mf_tmp = try std.fmt.allocPrint(allocator, "{s}/manifest.txt.tmp", .{out_dir});
+    defer allocator.free(mf_tmp);
+    const mf_tmp_z = try allocator.dupeZ(u8, mf_tmp);
+    defer allocator.free(mf_tmp_z);
+    const mf_z = try allocator.dupeZ(u8, manifest_path);
+    defer allocator.free(mf_z);
+
+    const mfd = std.c.open(mf_tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (mfd < 0) return error.FileOpenFailed;
+    var mfd_open = true;
+    errdefer {
+        if (mfd_open) _ = std.c.close(mfd);
+        _ = std.c.unlink(mf_tmp_z.ptr);
+    }
+    try writeAllFd(mfd, manifest);
+    _ = std.c.close(mfd);
+    mfd_open = false;
+    if (std.c.rename(mf_tmp_z.ptr, mf_z.ptr) != 0) return error.RenameFailed;
+}
+
+/// Mount an existing packed layer directory (`layer_XX.bin`) into a heap-allocated
+/// `StreamingMoeExecutor` backed by an 8-thread priority POSIX `pread` pool.
+pub fn createStreamingExecutorFromPackedDir(
+    allocator: std.mem.Allocator,
+    packed_dir: []const u8,
+    num_layers: usize,
+    expert_stride: usize,
+    n_slots: usize,
+    explicit_cache_budget: bool,
+) !*StreamingMoeExecutor {
+    const layer_paths = try allocator.alloc([]u8, num_layers);
+    defer allocator.free(layer_paths);
+    var built: usize = 0;
+    defer for (0..built) |i| allocator.free(layer_paths[i]);
+    const specs = try allocator.alloc(LayerBlobSpec, num_layers);
+    defer allocator.free(specs);
+    for (0..num_layers) |li| {
+        layer_paths[li] = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin", .{ packed_dir, li });
+        built += 1;
+        specs[li] = .{
+            .path = layer_paths[li],
+            .base_offset = 0,
+            .expert_stride = expert_stride,
+        };
+    }
+    const exec = try allocator.create(StreamingMoeExecutor);
+    errdefer allocator.destroy(exec);
+    exec.* = try StreamingMoeExecutor.init(allocator, .{
+        .n_slots = n_slots,
+        .expert_size = expert_stride,
+        .n_io_threads = 8,
+        .layers = specs,
+        // Scale half-life by layer count (16 full forward passes) so cyclic multi-layer
+        // sweeps retain recurring working-set experts above 1-shot false-positive prefetches.
+        .half_life_steps = @as(f64, @floatFromInt(@max(num_layers, 1))) * 16.0,
+        .floor_slots = @min(n_slots, @max(@as(usize, 64), n_slots / 2)),
+        .explicit_cache_budget = explicit_cache_budget,
+    });
+    return exec;
+}
+
 /// Ensures `packed_dir` contains 16 KiB-aligned layer expert files and creates a
 /// `StreamingMoeExecutor` backed by an 8-thread priority POSIX `pread` pool.
 pub fn initQ4SwitchStreamingExecutor(
@@ -255,35 +382,7 @@ pub fn initQ4SwitchStreamingExecutor(
     explicit_cache_budget: bool,
 ) !*StreamingMoeExecutor {
     try ensureQ4SwitchPackedDir(allocator, idx, pool, tensor_prefix, num_layers, n_experts, layout, packed_dir);
-    const layer_paths = try allocator.alloc([]u8, num_layers);
-    defer allocator.free(layer_paths);
-    var built: usize = 0;
-    defer for (0..built) |i| allocator.free(layer_paths[i]);
-    const specs = try allocator.alloc(LayerBlobSpec, num_layers);
-    defer allocator.free(specs);
-    for (0..num_layers) |li| {
-        layer_paths[li] = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin", .{ packed_dir, li });
-        built += 1;
-        specs[li] = .{
-            .path = layer_paths[li],
-            .base_offset = 0,
-            .expert_stride = layout.stride_bytes,
-        };
-    }
-    const exec = try allocator.create(StreamingMoeExecutor);
-    errdefer allocator.destroy(exec);
-    exec.* = try StreamingMoeExecutor.init(allocator, .{
-        .n_slots = n_slots,
-        .expert_size = layout.stride_bytes,
-        .n_io_threads = 8,
-        .layers = specs,
-        // Scale half-life by layer count (16 full forward passes) so cyclic multi-layer
-        // sweeps retain recurring working-set experts above 1-shot false-positive prefetches.
-        .half_life_steps = @as(f64, @floatFromInt(@max(num_layers, 1))) * 16.0,
-        .floor_slots = @max(@as(usize, 64), n_slots / 2),
-        .explicit_cache_budget = explicit_cache_budget,
-    });
-    return exec;
+    return createStreamingExecutorFromPackedDir(allocator, packed_dir, num_layers, layout.stride_bytes, n_slots, explicit_cache_budget);
 }
 
 /// Ensure contiguous per-expert `layer_XX.bin` blobs exist under `out_dir` for
@@ -301,7 +400,6 @@ pub fn ensureQ4SwitchPackedDir(
     out_dir: []const u8,
 ) !void {
     if (num_layers == 0 or n_experts == 0 or layout.group_size == 0) return error.InvalidConfig;
-    try mkdirSimple(allocator, out_dir);
     const expected_manifest = try std.fmt.allocPrint(
         allocator,
         "format=q4_g64_switch_v1\nlayers={d}\nexperts={d}\nhidden={d}\nintermediate={d}\ngroup_size={d}\nstride={d}\n",
@@ -309,30 +407,7 @@ pub fn ensureQ4SwitchPackedDir(
     );
     defer allocator.free(expected_manifest);
 
-    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/manifest.txt", .{out_dir});
-    defer allocator.free(manifest_path);
-
-    if (readSmallFileAlloc(allocator, manifest_path, 4096)) |existing| {
-        defer allocator.free(existing);
-        if (std.mem.eql(u8, existing, expected_manifest)) {
-            // Verify first and last layer files exist before trusting manifest.
-            const p_first = try std.fmt.allocPrint(allocator, "{s}/layer_00.bin", .{out_dir});
-            defer allocator.free(p_first);
-            const p_last = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin", .{ out_dir, num_layers - 1 });
-            defer allocator.free(p_last);
-            const pf_z = try allocator.dupeZ(u8, p_first);
-            defer allocator.free(pf_z);
-            const pl_z = try allocator.dupeZ(u8, p_last);
-            defer allocator.free(pl_z);
-            const f0 = std.c.open(pf_z.ptr, .{});
-            const f1 = std.c.open(pl_z.ptr, .{});
-            if (f0 >= 0) _ = std.c.close(f0);
-            if (f1 >= 0) _ = std.c.close(f1);
-            if (f0 >= 0 and f1 >= 0) return;
-        }
-    } else |err| {
-        std.log.debug("[streaming_moe] packed dir fast-check fell through to pack ({s}): {}", .{ out_dir, err });
-    }
+    if (try isPackedDirReady(allocator, out_dir, num_layers, expected_manifest)) return;
 
     const layer_bytes = std.math.mul(usize, n_experts, layout.stride_bytes) catch return error.OutOfMemory;
     const layer_buf = try allocator.alloc(u8, layer_bytes);
@@ -385,56 +460,356 @@ pub fn ensureQ4SwitchPackedDir(
         const dn_b_name = try std.fmt.bufPrint(&tb, "{s}.down_proj.biases", .{sw_pfx});
         try idx.preadStridedBlocksInto(pool, dn_b_name, dst + layout.dn_bs_off, layout.dn_bs_bytes, layout.stride_bytes, n_experts);
 
-        const tmp_path = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin.tmp", .{ out_dir, li });
-        defer allocator.free(tmp_path);
-        const final_path = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.bin", .{ out_dir, li });
-        defer allocator.free(final_path);
-
-        const tmp_z = try allocator.dupeZ(u8, tmp_path);
-        defer allocator.free(tmp_z);
-        const final_z = try allocator.dupeZ(u8, final_path);
-        defer allocator.free(final_z);
-
-        const fd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        if (fd < 0) return error.FileOpenFailed;
-        var fd_open = true;
-        errdefer {
-            if (fd_open) _ = std.c.close(fd);
-            _ = std.c.unlink(tmp_z.ptr);
-        }
-        try writeAllFd(fd, layer_buf);
-        _ = std.c.close(fd);
-        fd_open = false;
-        if (std.c.rename(tmp_z.ptr, final_z.ptr) != 0) {
-            return error.RenameFailed;
-        }
+        try writePackedLayerAtomic(allocator, out_dir, li, layer_buf);
     }
 
-    const mf_tmp = try std.fmt.allocPrint(allocator, "{s}/manifest.txt.tmp", .{out_dir});
-    defer allocator.free(mf_tmp);
-    const mf_tmp_z = try allocator.dupeZ(u8, mf_tmp);
-    defer allocator.free(mf_tmp_z);
-    const mf_z = try allocator.dupeZ(u8, manifest_path);
-    defer allocator.free(mf_z);
-
-    const mfd = std.c.open(mf_tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-    if (mfd < 0) return error.FileOpenFailed;
-    var mfd_open = true;
-    errdefer {
-        if (mfd_open) _ = std.c.close(mfd);
-        _ = std.c.unlink(mf_tmp_z.ptr);
-    }
-    try writeAllFd(mfd, expected_manifest);
-    _ = std.c.close(mfd);
-    mfd_open = false;
-    if (std.c.rename(mf_tmp_z.ptr, mf_z.ptr) != 0) {
-        return error.RenameFailed;
-    }
+    try commitPackedDirManifest(allocator, out_dir, expected_manifest);
     std.log.info("[streaming_moe] packed {d} layers into {s} ({d:.2} GiB)", .{
         num_layers,
         out_dir,
         @as(f64, @floatFromInt(num_layers * layer_bytes)) / (1024.0 * 1024.0 * 1024.0),
     });
+}
+
+/// Contiguous 16 KiB-aligned per-expert byte layout for Inkling-2-Mini NVFP4 layers
+/// (`H=2304, I=1152, E=128`, 16-byte aligned sub-tensors for `uint4` Metal loads).
+pub const Ink2Nvfp4ExpertLayout = struct {
+    pub const gu_w_off: usize = 0;
+    pub const gu_w_bytes: usize = 2_654_208;
+    pub const gu_sc_off: usize = 2_654_208;
+    pub const gu_sc_bytes: usize = 331_776;
+    pub const gu_gs_off: usize = 2_985_984;
+    pub const gu_gs_bytes: usize = 4;
+    pub const dn_w_off: usize = 2_986_000;
+    pub const dn_w_bytes: usize = 1_327_104;
+    pub const dn_sc_off: usize = 4_313_104;
+    pub const dn_sc_bytes: usize = 165_888;
+    pub const dn_gs_off: usize = 4_478_992;
+    pub const dn_gs_bytes: usize = 4;
+    pub const stride_bytes: usize = 4_489_216;
+};
+
+/// Contiguous 16 KiB-aligned per-expert byte layout for Inkling-2-Mini MXFP8 layers
+/// (`H=2304, I=1152, E=128`, 16-byte aligned sub-tensors for `uint4` Metal loads).
+pub const Ink2Mxfp8ExpertLayout = struct {
+    pub const gu_w_off: usize = 0;
+    pub const gu_w_bytes: usize = 5_308_416;
+    pub const gu_sc_off: usize = 5_308_416;
+    pub const gu_sc_bytes: usize = 165_888;
+    pub const dn_w_off: usize = 5_474_304;
+    pub const dn_w_bytes: usize = 2_654_208;
+    pub const dn_sc_off: usize = 8_128_512;
+    pub const dn_sc_bytes: usize = 82_944;
+    pub const stride_bytes: usize = 8_224_768;
+};
+
+pub const Ink2TierMap = struct {
+    is_mxfp8: [24]bool = .{false} ** 24,
+    tier_layer_idx: [24]u8 = .{0} ** 24,
+    nvfp4_phys: [24]u8 = .{0} ** 24,
+    mxfp8_phys: [24]u8 = .{0} ** 24,
+    n_nvfp4: usize = 0,
+    n_mxfp8: usize = 0,
+
+    pub fn detect(idx: *const sf.TensorIndex, num_physical_layers: usize) Ink2TierMap {
+        var m = Ink2TierMap{};
+        const n_phys = @min(num_physical_layers, 24);
+        var buf: [160]u8 = undefined;
+        for (0..n_phys) |li| {
+            const gs_name = std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.mlp.experts.gate_up_proj.global_scale", .{li}) catch "";
+            if (idx.get(gs_name) != null) {
+                m.is_mxfp8[li] = false;
+                m.tier_layer_idx[li] = @intCast(m.n_nvfp4);
+                m.nvfp4_phys[m.n_nvfp4] = @intCast(li);
+                m.n_nvfp4 += 1;
+            } else {
+                m.is_mxfp8[li] = true;
+                m.tier_layer_idx[li] = @intCast(m.n_mxfp8);
+                m.mxfp8_phys[m.n_mxfp8] = @intCast(li);
+                m.n_mxfp8 += 1;
+            }
+        }
+        return m;
+    }
+};
+
+pub const Ink2StreamingConfig = struct {
+    packed_dir: []u8,
+    nvfp4_slots: usize,
+    mxfp8_slots: usize,
+    lookahead: bool,
+    explicit_cache_budget: bool,
+    tier_map: Ink2TierMap,
+};
+
+pub fn resolveInk2StreamingConfig(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    idx: *const sf.TensorIndex,
+    num_physical_layers: usize,
+    layer_visits: []const u16,
+    n_experts: usize,
+    non_routed_overhead_bytes: u64,
+) ?Ink2StreamingConfig {
+    const explicit_flag = runtime_config.streamingMoeEnabled(false);
+    if (explicit_flag == false) return null;
+
+    const tier_map = Ink2TierMap.detect(idx, num_physical_layers);
+    if (tier_map.n_nvfp4 == 0 and tier_map.n_mxfp8 == 0) return null;
+
+    const nvfp4_total_exp = tier_map.n_nvfp4 * n_experts;
+    const mxfp8_total_exp = tier_map.n_mxfp8 * n_experts;
+    const nvfp4_bytes: u64 = @as(u64, nvfp4_total_exp) * Ink2Nvfp4ExpertLayout.stride_bytes;
+    const mxfp8_bytes: u64 = @as(u64, mxfp8_total_exp) * Ink2Mxfp8ExpertLayout.stride_bytes;
+    const est_routed: u64 = nvfp4_bytes + mxfp8_bytes;
+    const est_total: u64 = est_routed + non_routed_overhead_bytes;
+    const avg_stride: usize = @intCast(est_routed / @max(@as(u64, nvfp4_total_exp + mxfp8_total_exp), 1));
+
+    const explicit_mb = runtime_config.streamingMoeCacheMb();
+    const plan = residency_mod.resolveForHost(est_total, est_routed, avg_stride, explicit_mb);
+    const enable = (explicit_flag == true) or (explicit_mb > 0) or (plan.lrfu_cache_mb > 0);
+    if (!enable) return null;
+
+    const cache_mb: usize = if (explicit_mb > 0)
+        explicit_mb
+    else if (plan.lrfu_cache_mb > 0)
+        plan.lrfu_cache_mb
+    else
+        residency_mod.recommendStreamingCacheMb(
+            plan.total_ram_bytes,
+            non_routed_overhead_bytes,
+            est_routed,
+            avg_stride,
+        );
+
+    var nv_visits: usize = 0;
+    var mx_visits: usize = 0;
+    for (layer_visits) |phys| {
+        if (phys < 24) {
+            if (tier_map.is_mxfp8[phys]) mx_visits += 1 else nv_visits += 1;
+        }
+    }
+    const split = splitInk2TierSlots(
+        @as(u64, cache_mb) * 1024 * 1024,
+        tier_map.n_nvfp4,
+        tier_map.n_mxfp8,
+        nv_visits,
+        mx_visits,
+        n_experts,
+    );
+
+    const packed_dir: []u8 = if (runtime_config.streamingMoePackedDir(false)) |dir|
+        allocator.dupe(u8, dir) catch return null
+    else
+        std.fs.path.join(allocator, &.{ model_path, "packed_experts_ink2" }) catch return null;
+
+    return .{
+        .packed_dir = packed_dir,
+        .nvfp4_slots = split.nvfp4_slots,
+        .mxfp8_slots = split.mxfp8_slots,
+        .lookahead = runtime_config.streamingMoeLookahead(),
+        .explicit_cache_budget = explicit_mb > 0,
+        .tier_map = tier_map,
+    };
+}
+
+/// Allocate cache slots across Inkling-2's NVFP4 and MXFP8 tiers weighted by
+/// `tier_bytes * sqrt(avg_visits_per_layer)` (minimizing expected SSD bytes read
+/// per looped forward pass while preventing `u64` overflow on multi-GiB budgets).
+pub fn splitInk2TierSlots(
+    budget_bytes: u64,
+    n_nvfp4: usize,
+    n_mxfp8: usize,
+    nv_visits: usize,
+    mx_visits: usize,
+    n_experts: usize,
+) struct { nvfp4_slots: usize, mxfp8_slots: usize } {
+    const nvfp4_total_exp = n_nvfp4 * n_experts;
+    const mxfp8_total_exp = n_mxfp8 * n_experts;
+    var nvfp4_slots: usize = 0;
+    var mxfp8_slots: usize = 0;
+    if (n_nvfp4 > 0 and n_mxfp8 > 0) {
+        const nv_bytes: f64 = @floatFromInt(@as(u64, nvfp4_total_exp) * Ink2Nvfp4ExpertLayout.stride_bytes);
+        const mx_bytes: f64 = @floatFromInt(@as(u64, mxfp8_total_exp) * Ink2Mxfp8ExpertLayout.stride_bytes);
+        const nv_avg_v: f64 = if (nv_visits > 0) @as(f64, @floatFromInt(nv_visits)) / @as(f64, @floatFromInt(n_nvfp4)) else 1.0;
+        const mx_avg_v: f64 = if (mx_visits > 0) @as(f64, @floatFromInt(mx_visits)) / @as(f64, @floatFromInt(n_mxfp8)) else 1.0;
+        const nv_w = nv_bytes * @sqrt(nv_avg_v);
+        const mx_w = mx_bytes * @sqrt(mx_avg_v);
+        const frac = nv_w / @max(nv_w + mx_w, 1.0);
+        const nv_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(budget_bytes)) * frac);
+        const mx_budget: u64 = budget_bytes - @min(nv_budget, budget_bytes);
+        const nv_min = @min(nvfp4_total_exp, 64);
+        const mx_min = @min(mxfp8_total_exp, 64);
+        nvfp4_slots = std.math.clamp(@as(usize, @intCast(nv_budget / Ink2Nvfp4ExpertLayout.stride_bytes)), nv_min, nvfp4_total_exp);
+        mxfp8_slots = std.math.clamp(@as(usize, @intCast(mx_budget / Ink2Mxfp8ExpertLayout.stride_bytes)), mx_min, mxfp8_total_exp);
+        const used_bytes: u64 = @as(u64, nvfp4_slots) * Ink2Nvfp4ExpertLayout.stride_bytes +
+            @as(u64, mxfp8_slots) * Ink2Mxfp8ExpertLayout.stride_bytes;
+        if (used_bytes < budget_bytes) {
+            const rem = budget_bytes - used_bytes;
+            if (nvfp4_slots < nvfp4_total_exp) {
+                nvfp4_slots = @min(nvfp4_total_exp, nvfp4_slots + @as(usize, @intCast(rem / Ink2Nvfp4ExpertLayout.stride_bytes)));
+            } else if (mxfp8_slots < mxfp8_total_exp) {
+                mxfp8_slots = @min(mxfp8_total_exp, mxfp8_slots + @as(usize, @intCast(rem / Ink2Mxfp8ExpertLayout.stride_bytes)));
+            }
+        }
+    } else if (n_nvfp4 > 0) {
+        nvfp4_slots = std.math.clamp(@as(usize, @intCast(budget_bytes / Ink2Nvfp4ExpertLayout.stride_bytes)), @min(nvfp4_total_exp, 64), nvfp4_total_exp);
+    } else if (n_mxfp8 > 0) {
+        mxfp8_slots = std.math.clamp(@as(usize, @intCast(budget_bytes / Ink2Mxfp8ExpertLayout.stride_bytes)), @min(mxfp8_total_exp, 64), mxfp8_total_exp);
+    }
+    return .{ .nvfp4_slots = nvfp4_slots, .mxfp8_slots = mxfp8_slots };
+}
+
+pub const Ink2StreamingExecutors = struct {
+    nvfp4: ?*StreamingMoeExecutor = null,
+    mxfp8: ?*StreamingMoeExecutor = null,
+    tier_map: Ink2TierMap = .{},
+
+    pub fn deinit(self: *Ink2StreamingExecutors, allocator: std.mem.Allocator) void {
+        if (self.nvfp4) |st| {
+            st.deinit();
+            allocator.destroy(st);
+            self.nvfp4 = null;
+        }
+        if (self.mxfp8) |st| {
+            st.deinit();
+            allocator.destroy(st);
+            self.mxfp8 = null;
+        }
+    }
+
+    pub fn totalSlots(self: *const Ink2StreamingExecutors) usize {
+        var total: usize = 0;
+        if (self.nvfp4) |st| total += st.cache.slots.len;
+        if (self.mxfp8) |st| total += st.cache.slots.len;
+        return total;
+    }
+
+    pub fn totalSlabBytes(self: *const Ink2StreamingExecutors) usize {
+        var total: usize = 0;
+        if (self.nvfp4) |st| total += st.cache.slab.len;
+        if (self.mxfp8) |st| total += st.cache.slab.len;
+        return total;
+    }
+
+    pub fn finishPrefillPhase(self: *Ink2StreamingExecutors, prompt_tokens: usize) void {
+        if (self.nvfp4) |st| _ = st.finishPrefillPhase(prompt_tokens);
+        if (self.mxfp8) |st| _ = st.finishPrefillPhase(prompt_tokens);
+    }
+
+    pub fn trimToFloor(self: *Ink2StreamingExecutors) usize {
+        var freed: usize = 0;
+        if (self.nvfp4) |st| freed += st.trimToFloor();
+        if (self.mxfp8) |st| freed += st.trimToFloor();
+        return freed;
+    }
+};
+
+fn ensureInk2TierPackedDir(
+    allocator: std.mem.Allocator,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    phys_layers: []const u8,
+    n_experts: usize,
+    is_mxfp8: bool,
+    out_dir: []const u8,
+) !void {
+    if (phys_layers.len == 0 or n_experts == 0) return;
+    const stride: usize = if (is_mxfp8) Ink2Mxfp8ExpertLayout.stride_bytes else Ink2Nvfp4ExpertLayout.stride_bytes;
+    var phys_hash: u64 = 14695981039346656037;
+    for (phys_layers) |pl| phys_hash = (phys_hash ^ pl) *% 1099511628211;
+    const expected_manifest = try std.fmt.allocPrint(
+        allocator,
+        "format=ink2_{s}_v1\nlayers={d}\nexperts={d}\nstride={d}\nphys_hash={x}\n",
+        .{ if (is_mxfp8) "mxfp8" else "nvfp4", phys_layers.len, n_experts, stride, phys_hash },
+    );
+    defer allocator.free(expected_manifest);
+
+    if (try isPackedDirReady(allocator, out_dir, phys_layers.len, expected_manifest)) return;
+
+    const layer_bytes = std.math.mul(usize, n_experts, stride) catch return error.OutOfMemory;
+    const layer_buf = try allocator.alloc(u8, layer_bytes);
+    defer allocator.free(layer_buf);
+
+    std.log.info("[streaming_moe] packing {d} Inkling-2 {s} MoE layers ({d} experts x {d} KiB) into {s}...", .{
+        phys_layers.len,
+        if (is_mxfp8) "MXFP8" else "NVFP4",
+        n_experts,
+        stride / 1024,
+        out_dir,
+    });
+
+    for (phys_layers, 0..) |phys_li, tier_li| {
+        @memset(layer_buf, 0);
+        const dst = layer_buf.ptr;
+        var pbuf: [160]u8 = undefined;
+        var tbuf: [256]u8 = undefined;
+        const pfx = try std.fmt.bufPrint(&pbuf, "model.language_model.layers.{d}.mlp.experts", .{phys_li});
+        if (is_mxfp8) {
+            const L = Ink2Mxfp8ExpertLayout;
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.gate_up_proj.weight", .{pfx}), dst + L.gu_w_off, L.gu_w_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.gate_up_proj.scales", .{pfx}), dst + L.gu_sc_off, L.gu_sc_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.down_proj.weight", .{pfx}), dst + L.dn_w_off, L.dn_w_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.down_proj.scales", .{pfx}), dst + L.dn_sc_off, L.dn_sc_bytes, L.stride_bytes, n_experts);
+        } else {
+            const L = Ink2Nvfp4ExpertLayout;
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.gate_up_proj.weight", .{pfx}), dst + L.gu_w_off, L.gu_w_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.gate_up_proj.scales", .{pfx}), dst + L.gu_sc_off, L.gu_sc_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.gate_up_proj.global_scale", .{pfx}), dst + L.gu_gs_off, L.gu_gs_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.down_proj.weight", .{pfx}), dst + L.dn_w_off, L.dn_w_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.down_proj.scales", .{pfx}), dst + L.dn_sc_off, L.dn_sc_bytes, L.stride_bytes, n_experts);
+            try idx.preadStridedBlocksInto(pool, try std.fmt.bufPrint(&tbuf, "{s}.down_proj.global_scale", .{pfx}), dst + L.dn_gs_off, L.dn_gs_bytes, L.stride_bytes, n_experts);
+        }
+        try writePackedLayerAtomic(allocator, out_dir, tier_li, layer_buf);
+    }
+
+    try commitPackedDirManifest(allocator, out_dir, expected_manifest);
+    std.log.info("[streaming_moe] packed {d} Inkling-2 {s} layers into {s} ({d:.2} GiB)", .{
+        phys_layers.len,
+        if (is_mxfp8) "MXFP8" else "NVFP4",
+        out_dir,
+        @as(f64, @floatFromInt(phys_layers.len * layer_bytes)) / (1024.0 * 1024.0 * 1024.0),
+    });
+}
+
+pub fn initInk2StreamingExecutors(
+    allocator: std.mem.Allocator,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    n_experts: usize,
+    cfg: *const Ink2StreamingConfig,
+) !Ink2StreamingExecutors {
+    try mkdirSimple(allocator, cfg.packed_dir);
+    var out = Ink2StreamingExecutors{ .tier_map = cfg.tier_map };
+    errdefer out.deinit(allocator);
+
+    if (cfg.tier_map.n_nvfp4 > 0) {
+        const sub = try std.fs.path.join(allocator, &.{ cfg.packed_dir, "nvfp4" });
+        defer allocator.free(sub);
+        try ensureInk2TierPackedDir(allocator, idx, pool, cfg.tier_map.nvfp4_phys[0..cfg.tier_map.n_nvfp4], n_experts, false, sub);
+        out.nvfp4 = try createStreamingExecutorFromPackedDir(
+            allocator,
+            sub,
+            cfg.tier_map.n_nvfp4,
+            Ink2Nvfp4ExpertLayout.stride_bytes,
+            cfg.nvfp4_slots,
+            cfg.explicit_cache_budget,
+        );
+    }
+    if (cfg.tier_map.n_mxfp8 > 0) {
+        const sub = try std.fs.path.join(allocator, &.{ cfg.packed_dir, "mxfp8" });
+        defer allocator.free(sub);
+        try ensureInk2TierPackedDir(allocator, idx, pool, cfg.tier_map.mxfp8_phys[0..cfg.tier_map.n_mxfp8], n_experts, true, sub);
+        out.mxfp8 = try createStreamingExecutorFromPackedDir(
+            allocator,
+            sub,
+            cfg.tier_map.n_mxfp8,
+            Ink2Mxfp8ExpertLayout.stride_bytes,
+            cfg.mxfp8_slots,
+            cfg.explicit_cache_budget,
+        );
+    }
+    return out;
 }
 
 /// Rank experts with non-zero frequency counts in descending order of token hits
@@ -1605,4 +1980,27 @@ test "StreamingMoeExecutor: weighted admission guard and priority active-ahead-o
         exec.endLayer(&h1);
     }
     try std.testing.expectEqual(std.heap.Check.ok, dba.deinit());
+}
+
+test "Inkling-2 two-tier layouts and budget splitting avoid overflow and weight looped visits" {
+    try std.testing.expectEqual(@as(usize, 0), Ink2Nvfp4ExpertLayout.stride_bytes % 16384);
+    try std.testing.expectEqual(@as(usize, 0), Ink2Mxfp8ExpertLayout.stride_bytes % 16384);
+    try std.testing.expectEqual(@as(usize, 0), Ink2Nvfp4ExpertLayout.dn_w_off % 16);
+    try std.testing.expectEqual(@as(usize, 0), Ink2Mxfp8ExpertLayout.dn_w_off % 16);
+
+    const b8 = splitInk2TierSlots(8 * 1024 * 1024 * 1024, 20, 4, 44, 4, 128);
+    try std.testing.expect(b8.nvfp4_slots >= 1450 and b8.nvfp4_slots <= 1600);
+    try std.testing.expect(b8.mxfp8_slots >= 180 and b8.mxfp8_slots <= 240);
+    const bytes8: u64 = @as(u64, b8.nvfp4_slots) * Ink2Nvfp4ExpertLayout.stride_bytes +
+        @as(u64, b8.mxfp8_slots) * Ink2Mxfp8ExpertLayout.stride_bytes;
+    try std.testing.expect(bytes8 <= 8 * 1024 * 1024 * 1024);
+
+    const b12 = splitInk2TierSlots(12 * 1024 * 1024 * 1024, 20, 4, 44, 4, 128);
+    try std.testing.expect(b12.nvfp4_slots >= 2200 and b12.nvfp4_slots <= 2400);
+    try std.testing.expect(b12.mxfp8_slots >= 280 and b12.mxfp8_slots <= 350);
+
+    // Full-fit budget saturates both tiers without exceeding expert totals.
+    const b24 = splitInk2TierSlots(24 * 1024 * 1024 * 1024, 20, 4, 44, 4, 128);
+    try std.testing.expectEqual(@as(usize, 20 * 128), b24.nvfp4_slots);
+    try std.testing.expectEqual(@as(usize, 4 * 128), b24.mxfp8_slots);
 }

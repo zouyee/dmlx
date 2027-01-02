@@ -4009,3 +4009,367 @@ kernel void ink2_pf_rel_block_sdpa_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// ---------------------------------------------------------------------------
+// StreamingMoE Two-Tier (NVFP4 + MXFP8) Kernels for Inkling-2-Mini
+// ---------------------------------------------------------------------------
+constant ulong INK2_NVFP4_GU_W_OFF  = 0ul;
+constant ulong INK2_NVFP4_GU_SC_OFF = 2654208ul;
+constant ulong INK2_NVFP4_GU_GS_OFF = 2985984ul;
+constant ulong INK2_NVFP4_DN_W_OFF  = 2986000ul;
+constant ulong INK2_NVFP4_DN_SC_OFF = 4313104ul;
+constant ulong INK2_NVFP4_DN_GS_OFF = 4478992ul;
+
+constant ulong INK2_MXFP8_GU_W_OFF  = 0ul;
+constant ulong INK2_MXFP8_GU_SC_OFF = 5308416ul;
+constant ulong INK2_MXFP8_DN_W_OFF  = 5474304ul;
+constant ulong INK2_MXFP8_DN_SC_OFF = 8128512ul;
+
+kernel void ink2_router_spec_check(
+    const device int* active_meta   [[buffer(0)]],
+    const device uint* resident_map [[buffer(1)]],
+    device uint* gate_args          [[buffer(2)]],
+    device uint* spec_status        [[buffer(3)]],
+    device uchar* trace_cnt         [[buffer(4)]],
+    device uint* moe_indirect       [[buffer(5)]],
+    constant uint4& params          [[buffer(6)]], // [visit_idx, gate_after, 0, 0]
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    const uint visit_idx = params.x, gate_after = params.y;
+    const int n_tiles = active_meta[0];
+    threadgroup atomic_uint tg_cnt[128];
+    threadgroup uint tg_any_miss;
+    if (tid < 128u) atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int t = int(tid); t < n_tiles; t += 256) {
+        const int e = active_meta[1 + t * 3 + 0];
+        const int cnt = active_meta[1 + t * 3 + 2] - active_meta[1 + t * 3 + 1];
+        if (e >= 0 && e < 128 && cnt > 0) {
+            atomic_fetch_add_explicit(&tg_cnt[e], uint(cnt), memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint any_miss = 0u;
+        for (uint e = 0u; e < 128u; ++e) {
+            const uint c = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+            trace_cnt[e] = uchar(min(c, 255u));
+            if (c > 0u && resident_map[e] == 0xFFFFFFFFu) any_miss = 1u;
+        }
+        tg_any_miss = any_miss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_any_miss != 0u) {
+        if (tid < 6u) moe_indirect[tid] = 0u;
+        dmlx_stream_gate_abort(gate_args, spec_status, visit_idx, gate_after, tid, 256u);
+    }
+}
+
+kernel void ink2_moe_nvfp4_gate_up_stream(
+    const device bfloat16_t* x [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], device half* act [[buffer(5)]],
+    constant uint* params [[buffer(6)]], // [H, 2*I, topk, gcap, ucap, slot_stride]
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    threadgroup half2 lut[256];
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
+    const device uchar* base = slab + ulong(slot) * ulong(params[5]);
+    const device uint32_t* w = (const device uint32_t*)(base + INK2_NVFP4_GU_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_NVFP4_GU_SC_OFF);
+    const float gs0 = *((const device float*)(base + INK2_NVFP4_GU_GS_OFF));
+    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
+    const ulong off = ulong(row0);
+    ink2_moe_small_loop<false, false>(x, w + off * (2304ul / 8ul), sc + off * (2304ul / 16ul),
+        rowmap, beg, end, int(params[2]), lane, lut, act, 1152, row0, gs0 / 2688.0f, as_type<float>(params[3]), as_type<float>(params[4]));
+}
+
+kernel void ink2_moe_nvfp4_down_stream(
+    const device half* act [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], device bfloat16_t* pair_out [[buffer(5)]],
+    constant uint* params [[buffer(6)]], // [I, H, slot_stride]
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    threadgroup half2 lut[256];
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
+    const device uchar* base = slab + ulong(slot) * ulong(params[2]);
+    const device uint32_t* w = (const device uint32_t*)(base + INK2_NVFP4_DN_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_NVFP4_DN_SC_OFF);
+    const float gs0 = *((const device float*)(base + INK2_NVFP4_DN_GS_OFF));
+    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
+    const ulong off = ulong(row0);
+    ink2_moe_small_loop<false, true>(act, w + off * (1152ul / 8ul), sc + off * (1152ul / 16ul),
+        rowmap, beg, end, 0, lane, lut, pair_out, 2304, row0, gs0 / 2688.0f, 0.0f, 0.0f);
+}
+
+kernel void ink2_moe_mxfp8_gate_up_stream(
+    const device bfloat16_t* x [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], device half* act [[buffer(5)]],
+    constant uint* params [[buffer(6)]], // [H, 2*I, topk, gcap, ucap, slot_stride]
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + ulong(slot) * ulong(params[5]);
+    const device uint8_t* w = (const device uint8_t*)(base + INK2_MXFP8_GU_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_MXFP8_GU_SC_OFF);
+    const int N2 = int(params[1]), row0 = int(tgid.x) * 8 + int(sg) * 4;
+    const ulong off = ulong(row0);
+    ink2_moe_small_loop<true, false>(x, w + off * 2304ul, sc + off * (2304ul / 32ul),
+        rowmap, beg, end, int(params[2]), lane, nullptr, act, N2 >> 1, row0, 1.0f, as_type<float>(params[3]), as_type<float>(params[4]));
+}
+
+kernel void ink2_moe_mxfp8_down_stream(
+    const device half* act [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], device bfloat16_t* pair_out [[buffer(5)]],
+    constant uint* params [[buffer(6)]], // [I, H, slot_stride]
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + ulong(slot) * ulong(params[2]);
+    const device uint8_t* w = (const device uint8_t*)(base + INK2_MXFP8_DN_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_MXFP8_DN_SC_OFF);
+    const int N = int(params[1]), row0 = int(tgid.x) * 8 + int(sg) * 4;
+    const ulong off = ulong(row0);
+    ink2_moe_small_loop<true, true>(act, w + off * 1152ul, sc + off * (1152ul / 32ul),
+        rowmap, beg, end, 0, lane, nullptr, pair_out, N, row0, 1.0f, 0.0f, 0.0f);
+}
+
+kernel void ink2_pf_moe_nvfp4_wide_up_stream(
+    const device half* xs [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* active_meta [[buffer(3)]],
+    device half* act [[buffer(4)]], constant uint* params [[buffer(5)]], // [H, 2*I, topk, gcap, ucap, slot_stride]
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + ulong(slot) * ulong(params[5]);
+    const device uint32_t* w = (const device uint32_t*)(base + INK2_NVFP4_GU_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_NVFP4_GU_SC_OFF);
+    const float gs0 = *((const device float*)(base + INK2_NVFP4_GU_GS_OFF));
+    const int n0 = int(tgid.x) * 64;
+    threadgroup half As[64 * 40], Bs[2 * 64 * 40];
+    simdgroup_matrix<float, 8, 8> acc[16];
+    ink2_wide_tile_impl<false, 64, 64, 32, 32, 2304, 2304>(xs, w, sc, 0, n0, end - begin, begin, As, Bs, tid, sg, acc);
+    ink2_wide_up_epilogue(acc, act, begin, end, n0, gs0 * (256.0f / 2688.0f), as_type<float>(params[3]), as_type<float>(params[4]), sg, lane);
+}
+
+kernel void ink2_pf_moe_nvfp4_wide_down_stream(
+    const device half* act [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], const device float* rw [[buffer(5)]],
+    device atomic<float>* out_f32 [[buffer(6)]], constant uint& slot_stride [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + ulong(slot) * ulong(slot_stride);
+    const device uint32_t* w = (const device uint32_t*)(base + INK2_NVFP4_DN_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_NVFP4_DN_SC_OFF);
+    const float gs0 = *((const device float*)(base + INK2_NVFP4_DN_GS_OFF));
+    const int n0 = int(tgid.x) * 64;
+    threadgroup half As[64 * 40], Bs[2 * 64 * 40];
+    simdgroup_matrix<float, 8, 8> acc[16];
+    ink2_wide_tile_impl<false, 64, 64, 32, 32, 1152, 2304>(act, w, sc, 0, n0, end - begin, begin, As, Bs, tid, sg, acc);
+    ink2_wide_down_epilogue(acc, rowmap, rw, out_f32, begin, end, n0, gs0 * (256.0f / 2688.0f), sg, lane);
+}
+
+kernel void ink2_pf_moe_mxfp8_wide_up_stream(
+    const device half* xs [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* active_meta [[buffer(3)]],
+    device half* act [[buffer(4)]], constant uint* params [[buffer(5)]], // [H, 2*I, topk, gcap, ucap, slot_stride]
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + ulong(slot) * ulong(params[5]);
+    const device uint8_t* w = (const device uint8_t*)(base + INK2_MXFP8_GU_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_MXFP8_GU_SC_OFF);
+    const int n0 = int(tgid.x) * 64;
+    threadgroup half As[64 * 40], Bs[2 * 64 * 40];
+    simdgroup_matrix<float, 8, 8> acc[16];
+    ink2_wide_tile_impl<true, 64, 64, 32, 32, 2304, 2304>(xs, w, sc, 0, n0, end - begin, begin, As, Bs, tid, sg, acc);
+    ink2_wide_up_epilogue(acc, act, begin, end, n0, 1.0f, as_type<float>(params[3]), as_type<float>(params[4]), sg, lane);
+}
+
+kernel void ink2_pf_moe_mxfp8_wide_down_stream(
+    const device half* act [[buffer(0)]], const device uchar* slab [[buffer(1)]],
+    const device uint* slot_map [[buffer(2)]], const device int* rowmap [[buffer(3)]],
+    const device int* active_meta [[buffer(4)]], const device float* rw [[buffer(5)]],
+    device atomic<float>* out_f32 [[buffer(6)]], constant uint& slot_stride [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], begin = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + ulong(slot) * ulong(slot_stride);
+    const device uint8_t* w = (const device uint8_t*)(base + INK2_MXFP8_DN_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_MXFP8_DN_SC_OFF);
+    const int n0 = int(tgid.x) * 64;
+    threadgroup half As[64 * 40], Bs[2 * 64 * 40];
+    simdgroup_matrix<float, 8, 8> acc[16];
+    ink2_wide_tile_impl<true, 64, 64, 32, 32, 1152, 2304>(act, w, sc, 0, n0, end - begin, begin, As, Bs, tid, sg, acc);
+    ink2_wide_down_epilogue(acc, rowmap, rw, out_f32, begin, end, n0, 1.0f, sg, lane);
+}
+
+kernel void ink2_pf_moe_nvfp4_gate_up_stream(
+    const device bfloat16_t* x     [[buffer(0)]],
+    const device half* xs          [[buffer(1)]],
+    const device uchar* slab       [[buffer(2)]],
+    const device uint* slot_map    [[buffer(3)]],
+    const device int* rowmap       [[buffer(4)]],
+    const device int* active_meta  [[buffer(5)]],
+    device half* act               [[buffer(6)]],
+    constant uint* params          [[buffer(7)]], // [H, 2*I, topk, gcap, ucap, slot_stride]
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint2 tgid                     [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const int cnt = end - beg;
+    const device uchar* base = slab + ulong(slot) * ulong(params[5]);
+    const device uint32_t* w = (const device uint32_t*)(base + INK2_NVFP4_GU_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_NVFP4_GU_SC_OFF);
+    const float gs0 = *((const device float*)(base + INK2_NVFP4_GU_GS_OFF));
+
+    constexpr int K = 2304;
+    constexpr int N2 = 2304;
+    constexpr int I = N2 >> 1;
+    const int TOPK = int(params[2]);
+    const float gcap = as_type<float>(params[3]);
+    const float ucap = as_type<float>(params[4]);
+
+    threadgroup half2 lut[256];
+    if (cnt >= 5) {
+        if (tgid.x >= uint(N2 / 128)) return;
+        ink2_nvfp4_fill_lut_tpl<256>(lut, sg * 32u + lane, 128u);
+        const int row0 = (int(tgid.x) * 4 + int(sg)) * 32;
+        simdgroup_matrix<float, 8, 8> acc[4];
+        ink2_nvfp4_mma_rows<4, K, N2>(xs + ulong(beg) * ulong(K), w, sc, 0, row0, lane, lut, acc);
+        const float inv = gs0 / 2688.0f * 16384.0f;
+        const int fm = int(dmlx_mma_fm(lane)), fn = int(dmlx_mma_fn(lane));
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < 4; ++b) {
+            const float2 mine = float2(acc[b].thread_elements()[0], acc[b].thread_elements()[1]);
+            const float2 other = simd_shuffle_xor(mine, 2);
+            if ((fm & 1) == 0) {
+                #pragma clang loop unroll(full)
+                for (int e = 0; e < 2; ++e) {
+                    if (fn + e < cnt) {
+                        const float gv = float(bfloat16_t(mine[e] * inv));
+                        const float uv = float(bfloat16_t(other[e] * inv));
+                        act[ulong(beg + fn + e) * ulong(I) + ulong((row0 + b * 8 + fm) >> 1)] = ink2_swi_softcap_h(gv, uv, gcap, ucap);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
+    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
+    const ulong off = ulong(row0);
+    ink2_moe_small_loop<false, false>(x, w + off * (2304ul / 8ul), sc + off * (2304ul / 16ul),
+        rowmap, beg, end, TOPK, lane, lut, act, I, row0, gs0 / 2688.0f, gcap, ucap);
+}
+
+kernel void ink2_pf_moe_nvfp4_down_stream(
+    const device half* act         [[buffer(0)]],
+    const device uchar* slab       [[buffer(1)]],
+    const device uint* slot_map    [[buffer(2)]],
+    const device int* rowmap       [[buffer(3)]],
+    const device int* active_meta  [[buffer(4)]],
+    device bfloat16_t* pair_out    [[buffer(5)]],
+    constant uint* params          [[buffer(6)]], // [I, H, slot_stride]
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint2 tgid                     [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= active_meta[0]) return;
+    const int expert = active_meta[1 + t * 3 + 0], beg = active_meta[1 + t * 3 + 1], end = active_meta[1 + t * 3 + 2];
+    if (expert < 0 || expert >= 128) return;
+    const uint slot = slot_map[expert];
+    if (slot == 0xFFFFFFFFu) return;
+    const int cnt = end - beg;
+    const device uchar* base = slab + ulong(slot) * ulong(params[2]);
+    const device uint32_t* w = (const device uint32_t*)(base + INK2_NVFP4_DN_W_OFF);
+    const device uint8_t* sc = (const device uint8_t*)(base + INK2_NVFP4_DN_SC_OFF);
+    const float gs0 = *((const device float*)(base + INK2_NVFP4_DN_GS_OFF));
+    constexpr int K = 1152, N = 2304;
+
+    threadgroup half2 lut[256];
+    if (cnt >= 5) {
+        if (tgid.x >= uint(N / 128)) return;
+        ink2_nvfp4_fill_lut_tpl<256>(lut, sg * 32u + lane, 128u);
+        const int row0 = (int(tgid.x) * 4 + int(sg)) * 32;
+        simdgroup_matrix<float, 8, 8> acc[4];
+        ink2_nvfp4_mma_rows<4, K, N>(act + ulong(beg) * ulong(K), w, sc, 0, row0, lane, lut, acc);
+        const float inv = gs0 / 2688.0f * 16384.0f;
+        const int fm = int(dmlx_mma_fm(lane)), fn = int(dmlx_mma_fn(lane));
+        #pragma clang loop unroll(full)
+        for (int e = 0; e < 2; ++e) {
+            if (fn + e < cnt) {
+                const int pair = rowmap[beg + fn + e];
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < 4; ++b)
+                    pair_out[ulong(pair) * ulong(N) + ulong(row0 + b * 8 + fm)] = bfloat16_t(acc[b].thread_elements()[e] * inv);
+            }
+        }
+        return;
+    }
+
+    ink2_nvfp4_fill_lut_tpl<1024>(lut, sg * 32u + lane, 128u);
+    const int row0 = int(tgid.x) * 16 + int(sg) * 4;
+    const ulong off = ulong(row0);
+    ink2_moe_small_loop<false, true>(act, w + off * ulong(K / 8), sc + off * ulong(K / 16),
+        rowmap, beg, end, 0, lane, lut, pair_out, N, row0, gs0 / 2688.0f, 0.0f, 0.0f);
+}

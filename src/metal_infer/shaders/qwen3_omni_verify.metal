@@ -614,7 +614,7 @@ kernel void talker_rmsnorm_router_q4_topk6_tpl<true>(const device bfloat*, const
 // ---------------------------------------------------------------------------
 // 6. Unified MoE Gate+Up+SwiGLU (6 variants) & Down+Combine (4 variants)
 // ---------------------------------------------------------------------------
-template <uint H, uint INTER, uint TOPK, bool ROUTED, bool BATCHED>
+template <uint H, uint INTER, uint TOPK, bool ROUTED, bool BATCHED, bool SINGLE_SLOT = false>
 inline void omni_moe_gu_impl(
     const device bfloat* x, const device uint* top_idx,
     const device uchar* w_gu, const device bfloat* sc_gu, const device bfloat* bs_gu,
@@ -625,7 +625,7 @@ inline void omni_moe_gu_impl(
     constexpr size_t RBYTES = H >> 1u;
     const uint b = BATCHED ? (ROUTED ? tgid.z : tgid.y) : 0u;
     const uint slot = ROUTED ? tgid.y : 0u;
-    const uint e = ROUTED ? top_idx[(size_t)b * TOPK + slot] : 0u;
+    const uint e = (ROUTED && !SINGLE_SLOT) ? top_idx[(size_t)b * TOPK + slot] : 0u;
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint col_base = tgid.x * 8u + sg * 2u;
     const uint gl = lane >> 2u, sub = lane & 3u;
@@ -640,7 +640,7 @@ inline void omni_moe_gu_impl(
         const size_t woff = (size_t)g * 32u + (size_t)sub * 8u;
         #pragma unroll
         for (uint r = 0u; r < 2u; ++r) {
-            const size_t rg = (ROUTED ? ((size_t)e * (2u * INTER)) : 0u) + (size_t)(col_base + r);
+            const size_t rg = ((ROUTED && !SINGLE_SLOT) ? ((size_t)e * (2u * INTER)) : 0u) + (size_t)(col_base + r);
             const size_t ru = rg + INTER;
             const uint2 wdg = *((const device uint2*)(w_gu + rg * RBYTES + woff));
             const uint2 wdu = *((const device uint2*)(w_gu + ru * RBYTES + woff));
@@ -1023,4 +1023,288 @@ kernel void omni_bias_act_bf16(
     if (params[2] != 0u) v = float(bfloat(v + float(bias[gid.x])));
     if (params[3] != 0u) v = dmlx_silu(v);
     x[off] = bfloat(v);
+}
+
+// ---------------------------------------------------------------------------
+// 9. StreamingMoE Thinker Kernels (H=2048, INTER=768, E=128, top-8, gs=64)
+// ---------------------------------------------------------------------------
+constant uint OMNI_STREAM_GU_W_OFF  = 0u;
+constant uint OMNI_STREAM_GU_SC_OFF = 1572864u;
+constant uint OMNI_STREAM_GU_BS_OFF = 1671168u;
+constant uint OMNI_STREAM_DN_W_OFF  = 1769472u;
+constant uint OMNI_STREAM_DN_SC_OFF = 2555904u;
+constant uint OMNI_STREAM_DN_BS_OFF = 2605056u;
+
+kernel void omni_router_spec_check(
+    const device uint* top_idx       [[buffer(0)]],
+    const device uint* resident_map  [[buffer(1)]],
+    device uint* gate_args           [[buffer(2)]],
+    device uint* spec_status         [[buffer(3)]],
+    device uchar* trace_cnt          [[buffer(4)]],
+    constant uint4& params           [[buffer(5)]], // [B, layer, gate_after, 0]
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    const uint B = params.x, layer = params.y, gate_after = params.z;
+    const uint total = B * 8u;
+    threadgroup atomic_uint tg_cnt[128];
+    threadgroup uint tg_any_miss;
+    if (tid < 128u) atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < total; i += 256u) {
+        const uint e = top_idx[i];
+        if (e < 128u) atomic_fetch_add_explicit(&tg_cnt[e], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint any_miss = 0u;
+        for (uint e = 0u; e < 128u; ++e) {
+            const uint c = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+            trace_cnt[e] = uchar(min(c, 255u));
+            if (c > 0u && resident_map[e] == 0xFFFFFFFFu) any_miss = 1u;
+        }
+        tg_any_miss = any_miss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_any_miss != 0u) {
+        dmlx_stream_gate_abort(gate_args, spec_status, layer, gate_after, tid, 256u);
+    }
+}
+
+kernel void omni_la_router_topk8_counts(
+    const device bfloat* logits [[buffer(0)]],
+    device uint* out_counts     [[buffer(1)]],
+    constant uint& S            [[buffer(2)]],
+    uint tid                    [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint tg_acnt[128];
+    dmlx_router_topk_counts_impl<bfloat, 128u, 8u>(logits, out_counts, tg_acnt, S, tid);
+}
+
+template <bool BATCHED>
+kernel void omni_moe_gu_swiglu_q4_stream_tpl(
+    const device bfloat* x [[buffer(0)]], const device uint* top_idx [[buffer(1)]],
+    const device uchar* slab [[buffer(2)]], const device uint* slot_map [[buffer(3)]],
+    device bfloat* mid [[buffer(4)]], constant uint& slot_stride [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    const uint b = BATCHED ? tgid.z : 0u;
+    const uint e = top_idx[(size_t)b * 8u + tgid.y];
+    if (e >= 128u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    omni_moe_gu_impl<2048u, 768u, 8u, true, BATCHED, true>(
+        x, top_idx,
+        base + OMNI_STREAM_GU_W_OFF,
+        (const device bfloat*)(base + OMNI_STREAM_GU_SC_OFF),
+        (const device bfloat*)(base + OMNI_STREAM_GU_BS_OFF),
+        mid, tid3.x, tgid);
+}
+
+template [[host_name("omni_moe_gu_swiglu_q4_stream")]]
+kernel void omni_moe_gu_swiglu_q4_stream_tpl<false>(const device bfloat*, const device uint*, const device uchar*, const device uint*, device bfloat*, constant uint&, uint3, uint3);
+template [[host_name("omni_moe_gu_swiglu_q4_batch_stream")]]
+kernel void omni_moe_gu_swiglu_q4_stream_tpl<true>(const device bfloat*, const device uint*, const device uchar*, const device uint*, device bfloat*, constant uint&, uint3, uint3);
+
+template <bool BATCHED>
+kernel void omni_moe_down_pair_q4_stream_tpl(
+    const device bfloat* mid [[buffer(0)]], const device uint* top_idx [[buffer(1)]],
+    const device uchar* slab [[buffer(2)]], const device uint* slot_map [[buffer(3)]],
+    device bfloat* pair_out [[buffer(4)]], constant uint& slot_stride [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    const uint b = BATCHED ? tgid.z : 0u;
+    const uint si = b * 8u + tgid.y;
+    const uint e = top_idx[si];
+    if (e >= 128u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const uint sg = tid3.x >> 5u, lane = tid3.x & 31u;
+    const uint col0 = tgid.x * 8u + sg * 2u;
+    const float2 v = omni_q4_down_pair32<768u>(
+        mid + (size_t)si * 768u,
+        base + OMNI_STREAM_DN_W_OFF,
+        (const device bfloat*)(base + OMNI_STREAM_DN_SC_OFF),
+        (const device bfloat*)(base + OMNI_STREAM_DN_BS_OFF),
+        col0, lane);
+    if (lane == 0u) {
+        device bfloat* dst = pair_out + (size_t)si * 2048u;
+        dst[col0] = bfloat(v.x);
+        dst[col0 + 1u] = bfloat(v.y);
+    }
+}
+
+template [[host_name("omni_moe_down_pair_q4_stream")]]
+kernel void omni_moe_down_pair_q4_stream_tpl<false>(const device bfloat*, const device uint*, const device uchar*, const device uint*, device bfloat*, constant uint&, uint3, uint3);
+template [[host_name("omni_moe_down_pair_q4_batch_stream")]]
+kernel void omni_moe_down_pair_q4_stream_tpl<true>(const device bfloat*, const device uint*, const device uchar*, const device uint*, device bfloat*, constant uint&, uint3, uint3);
+
+template <bool BATCHED>
+kernel void omni_moe_combine_q4_stream_tpl(
+    const device bfloat* pair_out [[buffer(0)]], const device float* top_w [[buffer(1)]],
+    device bfloat* h_io [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= 2048u) return;
+    const uint b = BATCHED ? gid.y : 0u;
+    float total = 0.0f;
+    for (uint slot = 0u; slot < 8u; ++slot) {
+        const size_t si = (size_t)b * 8u + slot;
+        total += float(pair_out[si * 2048u + gid.x]) * top_w[si];
+    }
+    device bfloat* hb = h_io + (size_t)b * 2048u;
+    hb[gid.x] = bfloat(float(hb[gid.x]) + float(bfloat(total)));
+}
+
+template [[host_name("omni_moe_combine_q4_stream")]]
+kernel void omni_moe_combine_q4_stream_tpl<false>(const device bfloat*, const device float*, device bfloat*, uint2);
+template [[host_name("omni_moe_combine_q4_batch_stream")]]
+kernel void omni_moe_combine_q4_stream_tpl<true>(const device bfloat*, const device float*, device bfloat*, uint2);
+
+template <bool BATCHED>
+kernel void omni_moe_down_combine_q4_stream_spec_tpl(
+    const device bfloat* mid [[buffer(0)]], const device uint* top_idx [[buffer(1)]],
+    const device float* top_w [[buffer(2)]], const device uchar* slab [[buffer(3)]],
+    const device uint* resident_map [[buffer(4)]], device bfloat* h_io [[buffer(5)]],
+    constant uint& slot_stride [[buffer(6)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    const uint b = BATCHED ? tgid.y : 0u;
+    const uint sg = tid3.x >> 5u, lane = tid3.x & 31u;
+    const uint col0 = tgid.x * 8u + sg * 2u;
+    float2 total = float2(0.0f);
+    for (uint slot = 0u; slot < 8u; ++slot) {
+        const size_t si = (size_t)b * 8u + slot;
+        const uint e = top_idx[si];
+        if (e >= 128u) return;
+        const uint s = resident_map[e];
+        if (s == 0xFFFFFFFFu) return;
+        const device uchar* base = slab + (size_t)s * (size_t)slot_stride;
+        const float2 v = omni_q4_down_pair32<768u>(
+            mid + si * 768u,
+            base + OMNI_STREAM_DN_W_OFF,
+            (const device bfloat*)(base + OMNI_STREAM_DN_SC_OFF),
+            (const device bfloat*)(base + OMNI_STREAM_DN_BS_OFF),
+            col0, lane);
+        total += float2(float(bfloat(v.x)), float(bfloat(v.y))) * top_w[si];
+    }
+    if (lane == 0u) {
+        device bfloat* hb = h_io + (size_t)b * 2048u;
+        hb[col0] = bfloat(float(hb[col0]) + float(bfloat(total.x)));
+        hb[col0 + 1u] = bfloat(float(hb[col0 + 1u]) + float(bfloat(total.y)));
+    }
+}
+
+template [[host_name("omni_moe_down_combine_q4_stream_spec")]]
+kernel void omni_moe_down_combine_q4_stream_spec_tpl<false>(const device bfloat*, const device uint*, const device float*, const device uchar*, const device uint*, device bfloat*, constant uint&, uint3, uint3);
+template [[host_name("omni_moe_down_combine_q4_batch_stream_spec")]]
+kernel void omni_moe_down_combine_q4_stream_spec_tpl<true>(const device bfloat*, const device uint*, const device float*, const device uchar*, const device uint*, device bfloat*, constant uint&, uint3, uint3);
+
+kernel void omni_moe_gu_swiglu_prefill_stream(
+    const device bfloat* x [[buffer(0)]], const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]], const device uint* u_work_cnt [[buffer(3)]],
+    const device uint* u_pairs [[buffer(4)]], const device uchar* slab [[buffer(5)]],
+    const device uint* slot_map [[buffer(6)]], device bfloat* mid [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    const uint tid = tid3.x, u = tgid.y, e = u_work_exp[u], off = u_work_off[u], cnt = min(u_work_cnt[u], 16u);
+    if (cnt == 0u || e >= 128u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const device uchar* w_gu = base + OMNI_STREAM_GU_W_OFF;
+    const device bfloat* sc_gu = (const device bfloat*)(base + OMNI_STREAM_GU_SC_OFF);
+    const device bfloat* bs_gu = (const device bfloat*)(base + OMNI_STREAM_GU_BS_OFF);
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup uint tg_toks[16], tg_oslots[16];
+    if (tid < cnt) { const uint pair = u_pairs[off + tid]; tg_toks[tid] = pair >> 3u; tg_oslots[tid] = pair; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
+    const bool has_b1 = cnt > 8u;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0 = x + (size_t)tg_toks[min(fn_, cnt - 1u)] * 2048u + kx;
+    const device bfloat* x1 = x + (size_t)tg_toks[min(fn_ + 1u, cnt - 1u)] * 2048u + kx;
+    const device bfloat* x2 = x + (size_t)tg_toks[min(fn_ + 8u, cnt - 1u)] * 2048u + kx;
+    const device bfloat* x3 = x + (size_t)tg_toks[min(fn_ + 9u, cnt - 1u)] * 2048u + kx;
+
+    const long ng0 = (long)tgid.x * 32 + (long)sg * 8 + (long)fm;
+    const long row_g0 = ng0, row_u0 = row_g0 + 768;
+    float2 out_g0 = float2(0.0f), out_u0 = float2(0.0f), out_g1 = float2(0.0f), out_u1 = float2(0.0f);
+    for (int g = 0; g < 32; ++g) {
+        dmlx_moe_prefill_mma16_group(
+            x0, x1, x2, x3, w_gu + row_g0 * 1024 + (long)g * 32, w_gu + row_u0 * 1024 + (long)g * 32,
+            float(sc_gu[row_g0 * 32 + g]), float(bs_gu[row_g0 * 32 + g]),
+            float(sc_gu[row_u0 * 32 + g]), float(bs_gu[row_u0 * 32 + g]),
+            g, fn_, has_b1, out_g0, out_u0, out_g1, out_u1);
+    }
+    const size_t n_col = (size_t)ng0;
+    const uint rows[4] = { fn_, fn_ + 1u, fn_ + 8u, fn_ + 9u };
+    const float gs[4] = { out_g0.x, out_g0.y, out_g1.x, out_g1.y };
+    const float us[4] = { out_u0.x, out_u0.y, out_u1.x, out_u1.y };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (rows[i] < cnt) {
+            const bfloat ga = bfloat(gs[i] / (1.0f + exp(-gs[i])));
+            mid[(size_t)tg_oslots[rows[i]] * 768u + n_col] = bfloat(float(ga) * float(bfloat(us[i])));
+        }
+    }
+}
+
+kernel void omni_moe_down_prefill_stream(
+    const device bfloat* mid [[buffer(0)]], const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]], const device uint* u_work_cnt [[buffer(3)]],
+    const device uint* u_pairs [[buffer(4)]], const device uchar* slab [[buffer(5)]],
+    const device uint* slot_map [[buffer(6)]], device bfloat* d_out [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    const uint tid = tid3.x, u = tgid.y, e = u_work_exp[u], off = u_work_off[u], cnt = min(u_work_cnt[u], 16u);
+    if (cnt == 0u || e >= 128u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const device uchar* w_d = base + OMNI_STREAM_DN_W_OFF;
+    const device bfloat* sc_d = (const device bfloat*)(base + OMNI_STREAM_DN_SC_OFF);
+    const device bfloat* bs_d = (const device bfloat*)(base + OMNI_STREAM_DN_BS_OFF);
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup uint tg_oslots[16];
+    if (tid < cnt) tg_oslots[tid] = u_pairs[off + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
+    const bool has_b1 = cnt > 8u;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0 = mid + (size_t)tg_oslots[min(fn_, cnt - 1u)] * 768u + kx;
+    const device bfloat* x1 = mid + (size_t)tg_oslots[min(fn_ + 1u, cnt - 1u)] * 768u + kx;
+    const device bfloat* x2 = mid + (size_t)tg_oslots[min(fn_ + 8u, cnt - 1u)] * 768u + kx;
+    const device bfloat* x3 = mid + (size_t)tg_oslots[min(fn_ + 9u, cnt - 1u)] * 768u + kx;
+
+    const long nbase = (long)tgid.x * 64 + (long)sg * 16;
+    const long r0_row = nbase + (long)fm;
+    float2 out0 = float2(0.0f), out1 = float2(0.0f), out2 = float2(0.0f), out3 = float2(0.0f);
+    for (int g = 0; g < 12; ++g) {
+        const device uchar* w0 = w_d + r0_row * 384 + (long)g * 32;
+        dmlx_moe_prefill_mma16_group(
+            x0, x1, x2, x3, w0, w0 + 8 * 384,
+            float(sc_d[(r0_row + 0) * 12 + g]), float(bs_d[(r0_row + 0) * 12 + g]),
+            float(sc_d[(r0_row + 8) * 12 + g]), float(bs_d[(r0_row + 8) * 12 + g]),
+            g, fn_, has_b1, out0, out1, out2, out3);
+    }
+    const long n0 = nbase + (long)fm;
+    const uint rows[4] = { fn_, fn_ + 1u, fn_ + 8u, fn_ + 9u };
+    const float v0[4] = { out0.x, out0.y, out2.x, out2.y };
+    const float v1[4] = { out1.x, out1.y, out3.x, out3.y };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (rows[i] < cnt) {
+            device bfloat* dst = d_out + (size_t)tg_oslots[rows[i]] * 2048u;
+            dst[n0] = bfloat(v0[i]);
+            dst[n0 + 8] = bfloat(v1[i]);
+        }
+    }
 }
