@@ -2527,7 +2527,8 @@ pub export fn muse_glimmer_native_prefill_ane(
     if (n_tokens < 2 or n_tokens > 2 * max_half) return -1;
     if (eng.embed_tokens.w.buf == null or ane_split_mod.ane_split_failed(ane) != 0) return -1;
     const na, const nb = blk_sp: {
-        if (n_tokens <= max_half and n_tokens < 2 * ane_split_mod.min_rows) {
+        // Keep 2-half ANE ping-pong overlap above 128 tokens so long-context GPU attention overlaps ANE FFN.
+        if (n_tokens <= ane_split_mod.min_rows) {
             break :blk_sp .{ n_tokens, @as(i32, 0) };
         }
         const sp = ane_split_mod.splitTwoHalves(n_tokens, max_half) orelse return -1;

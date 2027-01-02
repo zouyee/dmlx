@@ -1283,7 +1283,8 @@ const G4DecodeProf = struct {
     cb: *?*anyopaque,
     enc: *?*anyopaque,
     qkv: f64 = 0,
-    attn: f64 = 0,
+    attn_slide: f64 = 0,
+    attn_glob: f64 = 0,
     o: f64 = 0,
     n1: f64 = 0,
     ffn: f64 = 0,
@@ -1297,10 +1298,11 @@ const G4DecodeProf = struct {
 
     fn finishAndPrint(self: *const G4DecodeProf, mode: []const u8, n_tokens: i32) void {
         if (!self.enabled) return;
-        const sum = self.qkv + self.attn + self.o + self.n1 + self.ffn + self.dn + self.n2 + self.lm;
+        const attn = self.attn_slide + self.attn_glob;
+        const sum = self.qkv + attn + self.o + self.n1 + self.ffn + self.dn + self.n2 + self.lm;
         std.debug.print(
-            "[gemma4_verify PROF] mode={s} L={d} qkv={d:.2} attn={d:.2} o={d:.2} n1={d:.2} ffn={d:.2} dn={d:.2} n2={d:.2} lm={d:.2} sum={d:.2} ms\n",
-            .{ mode, n_tokens, self.qkv, self.attn, self.o, self.n1, self.ffn, self.dn, self.n2, self.lm, sum },
+            "[gemma4_verify PROF] mode={s} L={d} qkv={d:.2} attn={d:.2} (slide={d:.2} glob={d:.2}) o={d:.2} n1={d:.2} ffn={d:.2} dn={d:.2} n2={d:.2} lm={d:.2} sum={d:.2} ms\n",
+            .{ mode, n_tokens, self.qkv, attn, self.attn_slide, self.attn_glob, self.o, self.n1, self.ffn, self.dn, self.n2, self.lm, sum },
         );
     }
 };
@@ -1502,7 +1504,7 @@ fn encodeTransformerLayers(
                 }
             },
         }
-        if (!prof.mark(ec, &prof.attn)) return -1;
+        if (!prof.mark(ec, if (lb.is_sliding != 0) &prof.attn_slide else &prof.attn_glob)) return -1;
         mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
 
         if (encodeLinear(e, prof.enc.*.?, ec, e.b_attn_out, 0, &lb.o_proj, e.b_branch, 0, n_tokens, H, q_dim, 0, 0, attn_use_f16, proj_f32) != 0) return -1;

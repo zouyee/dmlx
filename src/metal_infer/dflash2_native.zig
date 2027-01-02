@@ -1437,7 +1437,12 @@ fn encodeObserveProjections(
     const kv_stride: usize = @as(usize, @intCast(kv_dim)) * 2;
     const nl: usize = @intCast(e.num_layers);
 
-    if (e.is_generic_q4 and !use_u4_obs) {
+    // Avoid chopping batched prefill observe (`k = 9..64`) into `r0 += 8` weight-read loops
+    // when shared `DmlxPrefillGemm` can execute all `k` rows in one weight pass.
+    const use_batch_q4 = (e.prefill_gemm != null and e.draft_bits == 4 and
+        (e.is_generic_q4 or (k > 8 and (e.fc.k & 63) == 0 and (e.H & 63) == 0 and (kv_dim & 63) == 0)));
+
+    if (use_batch_q4) {
         encGenericQ4(e, enc, ec, in_buf, in_base_off, &e.fc, e.buf_ctx_proj, 0, k, e.H, e.H, 0, 0, 0, 0);
     } else {
         var r0: i32 = 0;
@@ -1458,7 +1463,7 @@ fn encodeObserveProjections(
     encRmsNorm(enc, ec, e.pso_rmsnorm, e.buf_ctx_proj, e.hidden_norm, e.buf_ctx_norm, @intCast(e.H), e.rms_eps, 0, @intCast(k));
     mtl.dmlx_mtl_enc_barrier(enc);
 
-    if (e.is_generic_q4 and !use_u4_obs) {
+    if (use_batch_q4) {
         for (0..nl) |l| {
             const wl = &e.layers[l];
             encGenericQ4(e, enc, ec, e.buf_ctx_norm, 0, &wl.k_proj, e.buf_obs_k[l], 0, k, kv_dim, kv_dim, 0, 0, 0, 0);

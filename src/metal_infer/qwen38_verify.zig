@@ -2923,7 +2923,8 @@ pub export fn qwen38_native_ane_prefill_chunk(
     }
 
     const S = inp.S;
-    const split: ane_split_mod.TwoHalfSplit = if (S >= 128 and S < 256 and S <= ANE_SPLIT_MAX_ROWS)
+    // Keep 2-half ANE ping-pong overlap above 128 tokens so long-context GPU attention overlaps ANE FFN.
+    const split: ane_split_mod.TwoHalfSplit = if (S <= ane_split_mod.min_rows)
         .{ .na = S, .nb = 0 }
     else
         ane_split_mod.splitTwoHalves(S, ANE_SPLIT_MAX_ROWS) orelse return -1;
@@ -2986,7 +2987,7 @@ pub export fn qwen38_native_ane_prefill_chunk(
         for (&cp_gdn_conv) |*s| s.deinit();
         for (&cp_gdn_ssm) |*s| s.deinit();
     }
-    const cp_a: u32 = if (nb == 0 and inp.cp_gdn_states != null and inp.checkpoint_pos > 3 and inp.checkpoint_pos < S)
+    const cp_a: u32 = if (inp.cp_gdn_states != null and inp.checkpoint_pos > 3 and inp.checkpoint_pos < (if (nb == 0) S else na))
         @intCast(inp.checkpoint_pos)
     else
         0;
