@@ -503,6 +503,7 @@ const Qwen4EngineImpl = struct {
     p_qsa_super_scores: ?*anyopaque = null,
     p_qsa_block_scores_cand: ?*anyopaque = null,
     p_qsa_remap_cand: ?*anyopaque = null,
+    p_qsa_pack_tile_pblks: ?*anyopaque = null,
     p_full_qsa_sdpa_split: ?*anyopaque = null,
     p_full_qsa_sdpa_merge: ?*anyopaque = null,
     p_full_qsa_sdpa_merge_16: ?*anyopaque = null,
@@ -601,6 +602,7 @@ const Qwen4EngineImpl = struct {
     b_qsa_q: ?*anyopaque = null,
     b_qsa_scores: ?*anyopaque = null,
     b_qsa_top_b: ?*anyopaque = null,
+    b_qsa_tile_pblks: ?*anyopaque = null,
     b_qsa_top_super: ?*anyopaque = null,
     b_qsa_top_b_save: [5]?*anyopaque = .{null} ** 5,
     b_paged_k_stage: ?*anyopaque = null,
@@ -1149,6 +1151,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_qsa_super_scores", .kernel = "q4_qsa_super_scores", .required = false },
         .{ .field = "p_qsa_block_scores_cand", .kernel = "q4_qsa_block_scores_cand", .required = false },
         .{ .field = "p_qsa_remap_cand", .kernel = "q4_qsa_remap_cand_blocks", .required = false },
+        .{ .field = "p_qsa_pack_tile_pblks", .kernel = "q4_qsa_pack_tile_pblks", .required = false },
         .{ .field = "p_full_qsa_sdpa_split", .kernel = "q4_full_qsa_tree_sdpa_split" },
         .{ .field = "p_full_qsa_sdpa_merge", .kernel = "q4_full_qsa_tree_sdpa_merge_gate" },
         .{ .field = "p_full_qsa_sdpa_merge_16", .kernel = "q4_full_qsa_tree_sdpa_merge_gate_16", .required = false },
@@ -1360,6 +1363,7 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .slot = &e.b_qsa_q, .bytes = Q4_MAX_PREFILL * 4 * 128 * 4 },
         .{ .slot = &e.b_qsa_scores, .bytes = @as(usize, Q4_MAX_L) * 16384 * 4, .private = true },
         .{ .slot = &e.b_qsa_top_b, .bytes = Q4_MAX_PREFILL * 512 * 4 },
+        .{ .slot = &e.b_qsa_tile_pblks, .bytes = ((Q4_MAX_PREFILL + 31) / 32) * 512 * 4, .private = true },
         .{ .slot = &e.b_qsa_top_super, .bytes = Q4_MAX_L * 1024 * 4, .private = true },
         .{ .slot = &e.b_qsa_part_o, .bytes = @as(usize, Q4_MAX_L) * 16 * 8 * 256 * 4, .private = true },
         .{ .slot = &e.b_qsa_part_ml, .bytes = @as(usize, Q4_MAX_L) * 16 * 8 * 8, .private = true },
@@ -2346,7 +2350,7 @@ fn encodeQ4DenseSdpaSplit(
     ce.runTgB(
         if (use_mma_16) e.p_full_dense_sdpa_split_mma else e.p_full_dense_sdpa_split,
         .{ vc.bo(e.b_full_q, q_off), full_k, full_v, vc.bo(e.b_row_parent, row_parent_off), e.b_qsa_part_o, e.b_qsa_part_ml, S, old_kv, kv_cap, full_pk, full_pv, pref_len, pref_cap },
-        if (use_mma_16) .{ 2, 16, 1 } else .{ 2, S, 8 },
+        if (use_mma_16) .{ 4, 16, 1 } else .{ 2, S, 8 },
         if (use_mma_16) .{ 256, 1, 1 } else .{ 128, 1, 1 },
     );
     ce.runTgB(
@@ -2391,6 +2395,52 @@ fn encodeQ4PagedHq8Sdpa(
     apc: u32,
 ) void {
     const pkv = e.paged_kv.?;
+    const sparse_p_max: u32 = if (is_sparse)
+        @min(n_phys_blocks, @min(@as(u32, 512), (@max(block_topk / 2, @as(u32, 128)) + 1) & ~@as(u32, 1)))
+    else
+        0;
+    const sparse_2d_ok = is_sparse and !is_tree and S >= 32 and
+        top_b_buf != null and e.p_qsa_pack_tile_pblks != null and e.b_qsa_tile_pblks != null and
+        n_phys_blocks > 0 and n_phys_blocks <= 65536 and sparse_p_max > 0 and
+        pkv.usePrefillMma(S, sparse_p_max, false, 16);
+    if (sparse_2d_ok) {
+        const n_tiles: u32 = (S + 31) / 32;
+        vc.CmdEncoder.init(enc, ec).runTgB(
+            e.p_qsa_pack_tile_pblks,
+            .{ top_b_buf.?, e.b_qsa_tile_pblks, [4]u32{ S, block_topk, n_phys_blocks, sparse_p_max } },
+            .{ n_tiles, 1, 1 },
+            .{ 256, 1, 1 },
+        );
+        pkv.encodeSessionPrefillMma2D(
+            ps,
+            enc,
+            ec,
+            &e.paged_psos,
+            fi,
+            e.b_full_q,
+            q_off,
+            tail_k_rot,
+            tail_k_off,
+            tail_v_rot,
+            tail_v_off,
+            e.b_qsa_tile_pblks,
+            0,
+            e.b_full_gated,
+            out_off,
+            .{ .gate_buf = e.b_full_all, .gate_row_stride = apc, .gate_head_stride = 512, .gate_head_offset = 256, .out_is_f16 = false },
+            row_base,
+            S,
+            16,
+            n_phys_blocks,
+            sparse_p_max,
+            true,
+            32,
+            tail_len,
+            tail_len + S,
+            0.0625,
+        );
+        return;
+    }
     if (pkv.usePrefillMma(S, n_phys_blocks, is_tree, 16) and !is_sparse) {
         pkv.encodeSessionPrefillMma2D(
             ps,
@@ -4679,13 +4729,19 @@ fn prefillBatchImpl(
     };
     if (single_mode) {
         const ps0 = if (slot_is_paged[0]) slot_paged_id[0] else 0;
+        const paged_n_blks: u32 = if (slot_is_paged[0] and nf > 0) @intCast(@as(u32, @intCast(inputs[0].full_states[0].old_kv_len)) >> 4) else 0;
+        const paged_qsa_uses_2d = slot_is_paged[0] and nf > 0 and S >= 32 and
+            e.p_qsa_pack_tile_pblks != null and e.b_qsa_tile_pblks != null and
+            paged_n_blks > 0 and paged_n_blks <= 65536 and
+            e.paged_kv.?.usePrefillMma(S, @min(paged_n_blks, 256), false, 16);
+        const qsa_pf_thresh: i32 = if (paged_qsa_uses_2d) 8192 else 16384;
         var qsa_active_any = false;
         var need_score_cols: u32 = 0;
         const qsa_cap_i: i32 = @intCast(e.qsa_slots[ps0].block_cap);
         for (0..nf) |i| {
             const fs0 = &inputs[0].full_states[i];
             const has_cold = slot_is_paged[0] and e.paged_kv.?.mode == .tiered_nvme and e.paged_kv.?.layers[i].cold_block_count > 0;
-            if ((fs0.old_kv_len > 16384 or has_cold) and
+            if ((fs0.old_kv_len > qsa_pf_thresh or has_cold) and
                 fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
                 fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
             {
@@ -4697,8 +4753,8 @@ fn prefillBatchImpl(
             }
         }
         const paged_needs_split = slot_is_paged[0] and nf > 0 and
-            !e.paged_kv.?.usePrefillMma(S, @intCast(@as(u32, @intCast(inputs[0].full_states[0].old_kv_len)) >> 4), false, 16);
-        const need_part: u32 = if (S > Q4_MAX_L and (qsa_active_any or paged_needs_split or (!slot_is_paged[0] and e.prefill_attn == null))) S else 0;
+            !e.paged_kv.?.usePrefillMma(S, paged_n_blks, false, 16);
+        const need_part: u32 = if (S > Q4_MAX_L and ((qsa_active_any and !paged_qsa_uses_2d) or paged_needs_split or (!slot_is_paged[0] and e.prefill_attn == null))) S else 0;
         if (!ensureQ4QsaScratch(e, need_part, need_score_cols)) return -1;
     }
     var paged_pf_seal_start = [_]u32{0} ** Q4_MAX_SLOTS;
@@ -5045,7 +5101,11 @@ fn prefillBatchImpl(
                     }
 
                     const qsa_cap_i: i32 = @intCast(e.qsa_slots[ps].block_cap);
-                    if (S <= Q4_MAX_PREFILL and (old_kv > 16384 or (pkv.mode == .tiered_nvme and ly.cold_block_count > 0)) and
+                    const n_blks_now: u32 = old_kv >> 4;
+                    const qsa_pf_thresh: u32 = if (S >= 32 and e.p_qsa_pack_tile_pblks != null and e.b_qsa_tile_pblks != null and
+                        n_blks_now > 0 and n_blks_now <= 65536 and
+                        pkv.usePrefillMma(S, @min(n_blks_now, 256), false, 16)) 8192 else 16384;
+                    if (S <= Q4_MAX_PREFILL and (old_kv > qsa_pf_thresh or (pkv.mode == .tiered_nvme and ly.cold_block_count > 0)) and
                         fs0.qsa_n_complete > fs0.qsa_block_topk and fs0.qsa_n_complete <= qsa_cap_i and
                         fs0.qsa_block_topk > 0 and fs0.qsa_block_topk <= 512)
                     {
@@ -6798,4 +6858,163 @@ test "q4 streaming MoE kernels match resident kernels bit-exact across decode an
         for (vc.bufConstPtr(u16, b_out_str)[0..64]) |v| try std.testing.expectEqual(@as(u16, 0), v);
         for (vc.bufConstPtr(u32, b_downstream_sentinel)[0..16]) |v| try std.testing.expectEqual(@as(u32, 0xDEAD_BEEF), v);
     }
+}
+
+test "Qwen4 dense split-K tree MMA SD=2 matches scalar split-K reference" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalInit;
+    defer mtl.dmlx_mtl_release(queue);
+    const lib = compileQ4VerifyLib(dev, "qwen4_dense_mma_test") orelse return error.MetalShader;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_mma = makePso(dev, lib, "q4_full_dense_tree_sdpa_split_mma") orelse return error.MetalPso;
+    defer mtl.dmlx_mtl_release(p_mma);
+    const p_scalar = makePso(dev, lib, "q4_full_dense_tree_sdpa_split") orelse return error.MetalPso;
+    defer mtl.dmlx_mtl_release(p_scalar);
+    const p_merge16 = makePso(dev, lib, "q4_full_qsa_tree_sdpa_merge_gate_16") orelse return error.MetalPso;
+    defer mtl.dmlx_mtl_release(p_merge16);
+    const p_merge8 = makePso(dev, lib, "q4_full_qsa_tree_sdpa_merge_gate") orelse return error.MetalPso;
+    defer mtl.dmlx_mtl_release(p_merge8);
+
+    const S: u32 = 8;
+    const old_kv: u32 = 512;
+    const kv_cap: u32 = old_kv + S;
+    const all_cols: u32 = 16 * 512;
+    const pref_len: u32 = 0;
+    const pref_cap: u32 = 1;
+
+    const b_q = vc.allocShared(dev, S * 16 * 256 * 2, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_k = vc.allocShared(dev, 2 * kv_cap * 256 * 2, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_k);
+    const b_v = vc.allocShared(dev, 2 * kv_cap * 256 * 2, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_v);
+    const b_par = vc.allocShared(dev, S * 4, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_par);
+    const b_all = vc.allocShared(dev, S * all_cols * 2, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_all);
+    const b_part_o = vc.allocShared(dev, S * 16 * 16 * 256 * 4, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_part_o);
+    const b_part_ml = vc.allocShared(dev, S * 16 * 16 * 8, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_part_ml);
+    const b_out_mma = vc.allocShared(dev, S * 16 * 256 * 2, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_out_mma);
+    const b_out_ref = vc.allocShared(dev, S * 16 * 256 * 2, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_out_ref);
+
+    var prng = std.Random.DefaultPrng.init(0xD35E_2560);
+    const rng = prng.random();
+    for (vc.bufPtr(u16, b_q)[0 .. S * 16 * 256]) |*x| x.* = vc.f32ToBf16((rng.float(f32) - 0.5) * 2.0);
+    for (vc.bufPtr(u16, b_k)[0 .. 2 * kv_cap * 256]) |*x| x.* = vc.f32ToBf16((rng.float(f32) - 0.5) * 2.0);
+    for (vc.bufPtr(u16, b_v)[0 .. 2 * kv_cap * 256]) |*x| x.* = vc.f32ToBf16((rng.float(f32) - 0.5) * 1.5);
+    for (vc.bufPtr(u16, b_all)[0 .. S * all_cols]) |*x| x.* = vc.f32ToBf16((rng.float(f32) - 0.5) * 2.0);
+    // Branching speculative tree: 0 -> 1 -> 2 -> 3, 0 -> 4 -> 5, 1 -> 6 -> 7.
+    const parents = [_]i32{ -1, 0, 1, 2, 0, 4, 1, 6 };
+    @memcpy(vc.bufPtr(i32, b_par)[0..S], &parents);
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const ce = vc.CmdEncoder.init(enc, &ec);
+
+    ce.runTgB(p_mma, .{ b_q, b_k, b_v, b_par, b_part_o, b_part_ml, S, old_kv, kv_cap, b_k, b_v, pref_len, pref_cap }, .{ 4, 16, 1 }, .{ 256, 1, 1 });
+    ce.runTgB(p_merge16, .{ b_part_o, b_part_ml, b_all, b_out_mma, S, all_cols }, .{ 16, S, 1 }, .{ 256, 1, 1 });
+    ce.runTgB(p_scalar, .{ b_q, b_k, b_v, b_par, b_part_o, b_part_ml, S, old_kv, kv_cap, b_k, b_v, pref_len, pref_cap }, .{ 2, S, 8 }, .{ 128, 1, 1 });
+    ce.runTgB(p_merge8, .{ b_part_o, b_part_ml, b_all, b_out_ref, S, all_cols }, .{ 16, S, 1 }, .{ 256, 1, 1 });
+
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_dense_mma_parity_t"));
+
+    const got = vc.bufConstPtr(u16, b_out_mma);
+    const ref = vc.bufConstPtr(u16, b_out_ref);
+    var max_diff: f32 = 0.0;
+    for (0..S * 16 * 256) |i| {
+        const d = @abs(vc.bf16ToF32(got[i]) - vc.bf16ToF32(ref[i]));
+        if (d > max_diff) max_diff = d;
+    }
+    try std.testing.expect(max_diff < 2e-2);
+}
+
+test "Qwen4 q4_qsa_pack_tile_pblks deduplicates, bounds-checks, and preserves per-row rank fairness" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalInit;
+    defer mtl.dmlx_mtl_release(queue);
+    const lib = compileQ4VerifyLib(dev, "qwen4_qsa_pack_test") orelse return error.MetalShader;
+    defer mtl.dmlx_mtl_release(lib);
+    const p_pack = makePso(dev, lib, "q4_qsa_pack_tile_pblks") orelse return error.MetalPso;
+    defer mtl.dmlx_mtl_release(p_pack);
+
+    const S: u32 = 40; // 2 tiles: [0..31] and [32..39]
+    const btopk: u32 = 16;
+    const n_phys_blocks: u32 = 1024;
+    const p_max: u32 = 64;
+
+    const b_top = vc.allocShared(dev, S * btopk * 4, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_top);
+    const b_out = vc.allocShared(dev, 2 * p_max * 4, null) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_out);
+
+    const top = vc.bufPtr(i32, b_top);
+    // Tile 0 (rows 0..31): each row has unique rank-0 paged block (100 + s) plus overlapping filler & OOB entries.
+    for (0..32) |s| {
+        top[s * btopk + 0] = @intCast((100 + s) * 4 + (s & 3));
+        top[s * btopk + 1] = @intCast((100 + s) * 4 + ((s + 1) & 3)); // duplicate pblk of rank 0
+        top[s * btopk + 2] = -1;
+        top[s * btopk + 3] = @intCast(n_phys_blocks * 4 + 2); // OOB -> must be filtered
+        for (4..btopk) |r| {
+            top[s * btopk + r] = @intCast((500 + r) * 4);
+        }
+    }
+    // Tile 1 (rows 32..39): only 8 rows, each sharing 10 unique paged blocks (< p_max) so tail must pad -1.
+    for (32..S) |s| {
+        for (0..btopk) |r| {
+            top[s * btopk + r] = @intCast((200 + (r % 10)) * 4 + (s & 3));
+        }
+    }
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    vc.CmdEncoder.init(enc, &ec).runTg(p_pack, .{ b_top, b_out, [4]u32{ S, btopk, n_phys_blocks, p_max } }, .{ 2, 1, 1 }, .{ 256, 1, 1 });
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_qsa_pack_t"));
+
+    const out = vc.bufConstPtr(i32, b_out);
+    // Tile 0: 32 unique rank-0 blocks (100..131) + 12 shared blocks (504..515) = 44 unique, rest -1.
+    var seen0 = [_]bool{false} ** n_phys_blocks;
+    var cnt0: usize = 0;
+    for (0..p_max) |i| {
+        const v = out[i];
+        if (v == -1) continue;
+        try std.testing.expect(v >= 0 and v < @as(i32, @intCast(n_phys_blocks)));
+        const u: usize = @intCast(v);
+        try std.testing.expect(!seen0[u]);
+        seen0[u] = true;
+        cnt0 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 44), cnt0);
+    for (100..132) |b| try std.testing.expect(seen0[b]);
+    for (44..p_max) |i| try std.testing.expectEqual(@as(i32, -1), out[i]);
+
+    // Tile 1: exact 10 unique blocks (200..209), remaining 54 slots must be -1.
+    var seen1 = [_]bool{false} ** n_phys_blocks;
+    var cnt1: usize = 0;
+    for (0..p_max) |i| {
+        const v = out[p_max + i];
+        if (v == -1) continue;
+        try std.testing.expect(v >= 0 and v < @as(i32, @intCast(n_phys_blocks)));
+        const u: usize = @intCast(v);
+        try std.testing.expect(!seen1[u]);
+        seen1[u] = true;
+        cnt1 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 10), cnt1);
+    for (200..210) |b| try std.testing.expect(seen1[b]);
+    for (10..p_max) |i| try std.testing.expectEqual(@as(i32, -1), out[p_max + i]);
 }

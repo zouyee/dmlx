@@ -607,6 +607,8 @@ pub export fn dmlx_prefill_gemm_has_nax(g_opt: ?*const c_api.DmlxPrefillGemm) ca
 
 /// Returns 1 when Apple NAX hardware and Metal 4 indirect MoE gather MPP
 /// kernels (`BM=64`, zero-CPU-sync GPU work queue) are available and enabled.
+/// On non-NAX Apple9 GPUs, Metal 3.2 `BM=16` register-MMA MoE kernels beat `BM=64`
+/// indirect gather MPP by ~17% (measured on M4 Pro Qwen4 S=2304: 900 ms vs 1054 ms).
 pub export fn dmlx_prefill_gemm_has_indirect_gather_mpp(g_opt: ?*const c_api.DmlxPrefillGemm) callconv(.c) c_int {
     const raw = g_opt orelse return 0;
     if (!sg1MppEnabled()) return 0;
