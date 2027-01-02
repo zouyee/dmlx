@@ -210,6 +210,28 @@ pub fn fillRopeInvFreq(inv_freq: []f64, rot_dim: usize, theta: f32) void {
     }
 }
 
+/// Fill `turns_q64[0..rot_dim/2]` with Q64 fixed-point cycles-per-token
+/// (`round((inv_freq / (2*pi) mod 1) * 2^64)`). Multiplying `abs_pos * turns_q64`
+/// in unsigned 64-bit GPU integer arithmetic wraps modulo 1 full turn (`2*pi`)
+/// cleanly without `pow()` or `fast_math` range-reduction drift up to 10M+ tokens.
+pub fn fillRopeTurnsQ64(turns_q64: []u64, rot_dim: usize, theta: f32) void {
+    const half = rot_dim / 2;
+    if (theta <= 0.0) {
+        @memset(turns_q64[0..half], 0);
+        return;
+    }
+    const rd_f: f64 = @floatFromInt(rot_dim);
+    const theta_f: f64 = @floatCast(theta);
+    const two_pi: f64 = 2.0 * std.math.pi;
+    const scale: f64 = 18446744073709551616.0; // 2^64
+    for (0..half) |i| {
+        const inv_f = std.math.pow(f64, theta_f, -2.0 * @as(f64, @floatFromInt(i)) / rd_f);
+        const cyc = @rem(inv_f / two_pi, 1.0);
+        const scaled = @round(cyc * scale);
+        turns_q64[i] = if (scaled >= scale or scaled <= 0.0) 0 else @intFromFloat(scaled);
+    }
+}
+
 /// Fill one packed RoPE row `[cos[0..half], sin[0..half]]` using f64 `2*pi` range
 /// reduction so phase accuracy stays within 1 ULP through 1M+ token positions.
 pub fn fillRopeCosSinRowPacked(dst: [*]f32, inv_freq: []const f64, pos: i32) void {
@@ -1166,5 +1188,19 @@ test "fillRopeCosSinPacked preserves phase accuracy at 1M token positions" {
         var cached_buf: [4 * 128]f32 = undefined;
         cache.fillPacked(&cached_buf, &positions);
         try std.testing.expectEqualSlices(f32, buf[0 .. 4 * cfg.rd], cached_buf[0 .. 4 * cfg.rd]);
+
+        var turns: [128]u64 = undefined;
+        fillRopeTurnsQ64(turns[0..half], cfg.rd, cfg.theta);
+        const q64_to_rad: f32 = @floatCast(two_pi / 18446744073709551616.0);
+        for (positions, 0..) |pos, s| {
+            const row = buf[s * cfg.rd .. (s + 1) * cfg.rd];
+            const pos_u: u64 = @intCast(pos);
+            for (0..half) |i| {
+                const frac64: u64 = pos_u *% turns[i];
+                const ang: f32 = @as(f32, @floatFromInt(frac64)) * q64_to_rad;
+                try std.testing.expectApproxEqAbs(row[i], @cos(ang), 2e-6);
+                try std.testing.expectApproxEqAbs(row[half + i], @sin(ang), 2e-6);
+            }
+        }
     }
 }

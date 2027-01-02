@@ -336,6 +336,7 @@ const DFlash2Impl = struct {
     buf_unary: ?*anyopaque = null,
     buf_topk_part_ids: ?*anyopaque = null,
     buf_topk_part_vals: ?*anyopaque = null,
+    buf_rope_turns: ?*anyopaque = null,
 
     buf_tap_gather: ?*anyopaque = null,
     pending_observe_cb: ?*anyopaque = null,
@@ -722,7 +723,7 @@ fn encDf2ObserveKvWrite(
         vc.f32Bits(e.rope_theta),
         @bitCast(write_start),
     };
-    ce.runTg(e.pso_observe_kv_write, .{ vc.bo(e.buf_obs_k[l], kv_off), vc.bo(e.buf_obs_v[l], kv_off), e.layers[l].k_norm, rk, rv, params }, .{ @intCast(e.nkv), @intCast(count), 1 }, .{ @intCast(e.hd), 1, 1 });
+    ce.runTg(e.pso_observe_kv_write, .{ vc.bo(e.buf_obs_k[l], kv_off), vc.bo(e.buf_obs_v[l], kv_off), e.layers[l].k_norm, rk, rv, params, e.buf_rope_turns }, .{ @intCast(e.nkv), @intCast(count), 1 }, .{ @intCast(e.hd), 1, 1 });
 }
 
 fn encDf2GatherTap(e: *const DFlash2Impl, ce: vc.CmdEncoder, tap_gpu: vc.BufSlice, paths: [*]const i32, count: i32, tap_rows_total: i32) void {
@@ -1343,6 +1344,14 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
     e.buf_unary = vc.allocShared(d, batch_p * 64 * 4, &rl);
     e.buf_topk_part_ids = vc.allocPrivate(d, pair_p * 32 * 64 * 4, &rl);
     e.buf_topk_part_vals = vc.allocPrivate(d, pair_p * 32 * 64 * 4, &rl);
+    const half_hd: usize = buf_hd / 2;
+    e.buf_rope_turns = vc.allocShared(d, half_hd * @sizeOf(u64), &rl);
+    if (e.buf_rope_turns) |rt_buf| {
+        vc.fillRopeTurnsQ64(vc.bufPtr(u64, rt_buf)[0..half_hd], buf_hd, e.rope_theta);
+    } else {
+        dflash2_native_destroy(@ptrCast(e));
+        return null;
+    }
 
     e.buf_tap_gather = vc.allocShared(d, DF2_MAX_OBS_ROWS * buf_FC_IN * 2, &rl);
     e.buf_ctx_proj = vc.allocPrivate(d, DF2_MAX_OBS_ROWS * buf_H * 2, &rl);
@@ -1905,13 +1914,13 @@ fn encodeDf2LayerStack(
 
         if (B == 1) {
             const qkp = [7]u32{ @intCast(e.nh), @intCast(e.nkv), @intCast(L), @bitCast(q_offs[0]), @bitCast(q_offs[0]), vc.f32Bits(e.rms_eps), vc.f32Bits(e.rope_theta) };
-            ce.runTgB(e.pso_qk_norm_rope_fused, .{ e.buf_q, e.buf_pk, wl.q_norm, wl.k_norm, qkp }, .{ @intCast(e.nh + e.nkv), @intCast(L), 1 }, .{ @intCast(e.hd), 1, 1 });
+            ce.runTgB(e.pso_qk_norm_rope_fused, .{ e.buf_q, e.buf_pk, wl.q_norm, wl.k_norm, qkp, e.buf_rope_turns }, .{ @intCast(e.nh + e.nkv), @intCast(L), 1 }, .{ @intCast(e.hd), 1, 1 });
         } else {
             var b0: usize = 0;
             while (b0 < B) : (b0 += 2) {
                 const b_cnt: u32 = if (B - b0 >= 2) 2 else 1;
                 const qkp = [7]u32{ @intCast(e.nh), @intCast(e.nkv), @intCast(L), @bitCast(q_offs[b0]), if (b_cnt == 2) @bitCast(q_offs[b0 + 1]) else 0, vc.f32Bits(e.rms_eps), vc.f32Bits(e.rope_theta) };
-                ce.runTg(e.pso_qk_norm_rope_fused, .{ vc.bo(e.buf_q, b0 * stride_q), vc.bo(e.buf_pk, b0 * stride_kv), wl.q_norm, wl.k_norm, qkp }, .{ @intCast(e.nh + e.nkv), @intCast(L), b_cnt }, .{ @intCast(e.hd), 1, 1 });
+                ce.runTg(e.pso_qk_norm_rope_fused, .{ vc.bo(e.buf_q, b0 * stride_q), vc.bo(e.buf_pk, b0 * stride_kv), wl.q_norm, wl.k_norm, qkp, e.buf_rope_turns }, .{ @intCast(e.nh + e.nkv), @intCast(L), b_cnt }, .{ @intCast(e.hd), 1, 1 });
             }
             ce.barrier();
         }
@@ -2561,7 +2570,7 @@ fn dspineDraftImpl(
 
         const q_off_1: i32 = if (is_pair) slots[1].q_off else slots[0].q_off;
         const qkp = [7]u32{ @intCast(e.nh), @intCast(e.nkv), @intCast(L), @bitCast(slots[0].q_off), @bitCast(q_off_1), eps_bits, vc.f32Bits(e.rope_theta) };
-        ce.runTgB(e.pso_qk_norm_rope_fused, .{ e.buf_q, e.buf_pk, wl.q_norm, wl.k_norm, qkp }, .{ @intCast(e.nh + e.nkv), @intCast(L), @intCast(B) }, .{ @intCast(e.hd), 1, 1 });
+        ce.runTgB(e.pso_qk_norm_rope_fused, .{ e.buf_q, e.buf_pk, wl.q_norm, wl.k_norm, qkp, e.buf_rope_turns }, .{ @intCast(e.nh + e.nkv), @intCast(L), @intCast(B) }, .{ @intCast(e.hd), 1, 1 });
 
         {
             var any_multi = false;
@@ -2807,4 +2816,74 @@ pub export fn dflash2_native_dspine_draft_front_pair(
         .{ .block_ids = block_ids_b, .q_off = q_off_b, .ctx_len = ctx_len_b, .capacity = capacity_b, .rings = rings_b, .out = out_b },
     };
     return dspineDraftImpl(e, &slots, vocab_split, max_nodes, null);
+}
+
+test "dflash2_native df2_qk_norm_rope_fused preserves phase accuracy at 1M tokens under fast_math" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = shim.compileLibraryHelpersOnly(dev, shaders.dflash2_native.ptr, true, 3, 2, "df2_rope_1m_test") orelse return error.MetalCompile;
+    defer mtl.dmlx_mtl_release(lib);
+    const pso = shim.makePso(dev, lib, "df2_qk_norm_rope_fused", "df2_rope_1m_test") orelse return error.MetalPso;
+    defer mtl.dmlx_mtl_release(pso);
+
+    const hd: usize = 128;
+    const half: usize = hd / 2;
+    const pos: u32 = 1_048_575;
+    const theta: f32 = 10_000_000.0;
+    const eps: f32 = 1e-6;
+
+    const b_q = shim.allocBuf(dev, hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_q);
+    const b_k = shim.allocBuf(dev, hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_k);
+    const b_nw = shim.allocBuf(dev, hd * @sizeOf(f32), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_nw);
+    const b_turns = shim.allocBuf(dev, half * @sizeOf(u64), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_turns);
+
+    const qp = vc.bufPtr(u16, b_q);
+    const kp = vc.bufPtr(u16, b_k);
+    const nwp = vc.bufPtr(f32, b_nw);
+    var in_f: [hd]f32 = undefined;
+    for (0..hd) |i| {
+        const v: f32 = @sin(@as(f32, @floatFromInt(i)) * 0.37) * 1.5;
+        qp[i] = vc.f32ToBf16(v);
+        kp[i] = qp[i];
+        in_f[i] = vc.bf16ToF32(qp[i]);
+        nwp[i] = 1.0 + 0.01 * @as(f32, @floatFromInt(i & 7));
+    }
+    vc.fillRopeTurnsQ64(vc.bufPtr(u64, b_turns)[0..half], hd, theta);
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(enc);
+    var ec = shim.EncoderCache{};
+    const qkp = [7]u32{ 1, 1, 1, pos, pos, vc.f32Bits(eps), vc.f32Bits(theta) };
+    vc.CmdEncoder.init(enc, &ec).runTg(pso, .{ b_q, b_k, b_nw, b_nw, qkp, b_turns }, .{ 2, 1, 1 }, .{ hd, 1, 1 });
+    mtl.dmlx_mtl_enc_end(enc);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "df2_rope_1m_run"));
+
+    var ss: f64 = 0.0;
+    for (in_f) |v| ss += @as(f64, v) * @as(f64, v);
+    const inv_rms: f64 = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(hd)) + @as(f64, eps));
+    var normed: [hd]f64 = undefined;
+    for (0..hd) |i| normed[i] = @as(f64, in_f[i]) * inv_rms * @as(f64, nwp[i]);
+
+    const two_pi: f64 = 2.0 * std.math.pi;
+    var max_diff: f32 = 0.0;
+    for (0..half) |i| {
+        const inv_f = std.math.pow(f64, @as(f64, theta), -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(hd)));
+        const ang = @rem(@as(f64, @floatFromInt(pos)) * inv_f, two_pi);
+        const cs = @cos(ang);
+        const sn = @sin(ang);
+        const ref0: f32 = @floatCast(normed[i] * cs - normed[i + half] * sn);
+        const ref1: f32 = @floatCast(normed[i + half] * cs + normed[i] * sn);
+        max_diff = @max(max_diff, @abs(vc.bf16ToF32(qp[i]) - ref0));
+        max_diff = @max(max_diff, @abs(vc.bf16ToF32(qp[i + half]) - ref1));
+    }
+    try std.testing.expect(max_diff < 2e-2);
 }

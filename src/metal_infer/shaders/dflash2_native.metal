@@ -379,7 +379,7 @@ kernel void df2_conv_finish_add_rmsnorm(
 // Per-head RMSNorm + NeoX RoPE + Zero-Copy Ring SDPA (templated over HD = 128 or 256).
 template <uint HD>
 static inline float df2_head_norm_rope(
-    float val, float nw, uint abs_pos, float eps, float theta, uint d,
+    float val, float nw, uint abs_pos, float eps, ulong turns_q64, uint d,
     threadgroup float* red, threadgroup float* s_norm)
 {
     constexpr uint NSG = HD / 32u;
@@ -394,7 +394,7 @@ static inline float df2_head_norm_rope(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint half_d = d & (HALF_HD - 1u);
-    const float ang = float(abs_pos) * precise::pow(theta, -float(2u * half_d) / float(HD));
+    const float ang = dmlx_rope_angle_q64(abs_pos, turns_q64);
     const float cs = precise::cos(ang), sn = precise::sin(ang);
     const float x0 = s_norm[half_d], x1 = s_norm[half_d + HALF_HD];
     return (d < HALF_HD) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
@@ -405,14 +405,16 @@ kernel void df2_observe_kv_write_tpl(
     const device bfloat16_t* kc [[buffer(0)]], const device bfloat16_t* vc [[buffer(1)]],
     const device float* k_norm [[buffer(2)]], device bfloat16_t* ring_k [[buffer(3)]],
     device bfloat16_t* ring_v [[buffer(4)]], constant uint* params [[buffer(5)]],
+    const device ulong* rope_turns [[buffer(6)]],
     uint d [[thread_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]])
 {
     const uint h = tgid.x, t = tgid.y;
     const uint nkv = params[0], fed_start = params[1], ring_slots = params[2], capacity = params[3];
-    const float eps = as_type<float>(params[4]), theta = as_type<float>(params[5]);
+    const float eps = as_type<float>(params[4]);
     const uint in_idx = (t * nkv + h) * HD + d;
+    const uint half_d = d & ((HD / 2u) - 1u);
     threadgroup float red[HD / 32u], s_norm[HD];
-    const float out_k = df2_head_norm_rope<HD>(float(kc[in_idx]), k_norm[d], fed_start + t, eps, theta, d, red, s_norm);
+    const float out_k = df2_head_norm_rope<HD>(float(kc[in_idx]), k_norm[d], fed_start + t, eps, rope_turns[half_d], d, red, s_norm);
     const ulong out_idx = (ulong(h) * ulong(capacity) + ulong((params[6] + t) % ring_slots)) * ulong(HD) + ulong(d);
     ring_k[out_idx] = bfloat16_t(out_k);
     ring_v[out_idx] = vc[in_idx];
@@ -422,18 +424,19 @@ template <uint HD>
 kernel void df2_qk_norm_rope_fused_tpl(
     device bfloat16_t* q_buf [[buffer(0)]], device bfloat16_t* k_buf [[buffer(1)]],
     const device float* q_norm_w [[buffer(2)]], const device float* k_norm_w [[buffer(3)]],
-    constant uint* params [[buffer(4)]], uint d [[thread_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]])
+    constant uint* params [[buffer(4)]], const device ulong* rope_turns [[buffer(5)]],
+    uint d [[thread_index_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
 {
     const uint nh = params[0], nkv = params[1], L = params[2];
     const uint q_off = (tgid.z == 0u) ? params[3] : params[4];
-    const float eps = as_type<float>(params[5]), theta = as_type<float>(params[6]);
+    const float eps = as_type<float>(params[5]);
     const bool is_q = (tgid.x < nh);
     const uint h = is_q ? tgid.x : (tgid.x - nh), n_heads = is_q ? nh : nkv, t = tgid.y;
     device bfloat16_t* buf = is_q ? q_buf : k_buf;
     const uint idx = ((tgid.z * L + t) * n_heads + h) * HD + d;
+    const uint half_d = d & ((HD / 2u) - 1u);
     threadgroup float red[HD / 32u], s_norm[HD];
-    const float rot = df2_head_norm_rope<HD>(float(buf[idx]), (is_q ? q_norm_w : k_norm_w)[d], q_off + t, eps, theta, d, red, s_norm);
+    const float rot = df2_head_norm_rope<HD>(float(buf[idx]), (is_q ? q_norm_w : k_norm_w)[d], q_off + t, eps, rope_turns[half_d], d, red, s_norm);
     buf[idx] = bfloat16_t(rot);
 }
 
@@ -735,16 +738,16 @@ kernel void df2_ring_sdpa_reduce_tpl(
 
 template [[host_name("df2_observe_kv_write")]] kernel void df2_observe_kv_write_tpl<128u>(
     const device bfloat16_t*, const device bfloat16_t*, const device float*,
-    device bfloat16_t*, device bfloat16_t*, constant uint*, uint, uint2);
+    device bfloat16_t*, device bfloat16_t*, constant uint*, const device ulong*, uint, uint2);
 template [[host_name("df2_observe_kv_write_hd256")]] kernel void df2_observe_kv_write_tpl<256u>(
     const device bfloat16_t*, const device bfloat16_t*, const device float*,
-    device bfloat16_t*, device bfloat16_t*, constant uint*, uint, uint2);
+    device bfloat16_t*, device bfloat16_t*, constant uint*, const device ulong*, uint, uint2);
 template [[host_name("df2_qk_norm_rope_fused")]] kernel void df2_qk_norm_rope_fused_tpl<128u>(
     device bfloat16_t*, device bfloat16_t*, const device float*, const device float*,
-    constant uint*, uint, uint3);
+    constant uint*, const device ulong*, uint, uint3);
 template [[host_name("df2_qk_norm_rope_fused_hd256")]] kernel void df2_qk_norm_rope_fused_tpl<256u>(
     device bfloat16_t*, device bfloat16_t*, const device float*, const device float*,
-    constant uint*, uint, uint3);
+    constant uint*, const device ulong*, uint, uint3);
 template [[host_name("df2_ring_sdpa_partial")]] kernel void df2_ring_sdpa_partial_tpl<128u>(
     const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
     const device bfloat16_t*, const device bfloat16_t*, device float*, device float*,

@@ -26,6 +26,12 @@ static inline float dmlx_silu(float v) {
     return v * dmlx_sigmoid(v);
 }
 
+// Q64 modular RoPE angle in [0, 2*pi): unsigned 64-bit multiply wraps turns mod 2^64
+// cleanly with zero `pow()` or `fast_math` range-reduction drift up to 10M+ tokens.
+static inline float dmlx_rope_angle_q64(uint abs_pos, ulong turns_q64) {
+    return float(ulong(abs_pos) * turns_q64) * 3.4061215800865545e-19f;
+}
+
 // Single-element Q4_G64 affine embedding lookup (group_size = 64, 8 nibbles per uint32).
 static inline float dmlx_q4_g64_embed_val(
     const device uint* w_q4,

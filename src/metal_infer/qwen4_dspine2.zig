@@ -460,6 +460,7 @@ const Qwen4DSpine2EngineImpl = struct {
 
     // Reusable per-step scratch buffers (zero per-step allocations)
     b_dummy: ?*anyopaque = null,
+    b_rope_turns: ?*anyopaque = null,
     b_anc_tok: ?*anyopaque = null,
     b_cur_tok: ?*anyopaque = null,
     b_out_toks: ?*anyopaque = null,
@@ -948,6 +949,14 @@ pub fn qwen4_dspine2_create(desc_opt: ?*const Qwen4Ds2ModelDesc) ?*Qwen4DSpine2E
 
     const vocab_u: usize = @intCast(e.vocab_size);
     e.b_dummy = vc.allocPrivate(dev, 4096, &rl);
+    e.b_rope_turns = vc.allocShared(dev, 32 * @sizeOf(u64), &rl);
+    if (e.b_rope_turns) |rt_buf| {
+        vc.fillRopeTurnsQ64(vc.bufPtr(u64, rt_buf)[0..32], 64, e.rope_theta);
+    } else {
+        e.deinit();
+        std.heap.c_allocator.destroy(e);
+        return null;
+    }
     e.b_anc_tok = vc.allocShared(dev, 64, &rl);
     e.b_cur_tok = vc.allocShared(dev, 64, &rl);
     e.b_out_toks = vc.allocShared(dev, 64, &rl);
@@ -1164,7 +1173,6 @@ pub fn qwen4_dspine2_draft_step(
     // 2. Five-Layer Backbone
     const split_k: u32 = 16;
     const anc_pos = inp.anc_pos;
-    const rope_theta = e.rope_theta;
 
     for (0..5) |li| {
         const lb = &e.layers[li];
@@ -1201,7 +1209,7 @@ pub fn qwen4_dspine2_draft_step(
         // Stage B: QSA qkv_prep + GDN conv4_prep
         const qv = &inp.qsa[li];
         const use_paged_hq8 = (qv.paged_layer != null and e.p_qsa_qkv_prep_hq8 != null and e.p_qsa_sdpa_split_paged_hq8 != null and e.p_qsa_combine_hq8 != null);
-        ce.runTg(if (use_paged_hq8) e.p_qsa_qkv_prep_hq8 else e.p_qsa_qkv_prep, .{ e.b_qsa_qkv, lb.qsa_q_norm_1p, lb.qsa_q_scale_1p, lb.qsa_k_norm_1p, e.b_q_grp, e.b_k_blk, e.b_v_blk, anc_pos, rope_theta, eps }, .{ 18, 7, 1 }, .{ 256, 1, 1 });
+        ce.runTg(if (use_paged_hq8) e.p_qsa_qkv_prep_hq8 else e.p_qsa_qkv_prep, .{ e.b_qsa_qkv, lb.qsa_q_norm_1p, lb.qsa_q_scale_1p, lb.qsa_k_norm_1p, e.b_q_grp, e.b_k_blk, e.b_v_blk, anc_pos, e.b_rope_turns, eps }, .{ 18, 7, 1 }, .{ 256, 1, 1 });
 
         if (has_go != 0) {
             const gp = Ds2GdnPrepParams{

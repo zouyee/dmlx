@@ -591,7 +591,7 @@ kernel void ds2_qsa_qkv_prep_tpl(
     device bfloat* k_blk [[buffer(5)]],           // [2, 7, 256]
     device bfloat* v_blk [[buffer(6)]],           // [2, 7, 256]
     constant uint& anc_pos [[buffer(7)]],
-    constant float& rope_theta [[buffer(8)]],
+    const device ulong* rope_turns [[buffer(8)]],
     constant float& eps [[buffer(9)]],
     uint d [[thread_index_in_threadgroup]],
     uint2 tgid [[threadgroup_position_in_grid]])
@@ -614,10 +614,9 @@ kernel void ds2_qsa_qkv_prep_tpl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (d < 64u) {
         const uint pair = d & 31u;
-        const float freq = pow(rope_theta, -2.0f * float(pair) / 64.0f);
-        const float ang = float(anc_pos + s) * freq;
-        const float cs = cos(ang);
-        const float sn = sin(ang);
+        const float ang = dmlx_rope_angle_q64(anc_pos + s, rope_turns[pair]);
+        const float cs = precise::cos(ang);
+        const float sn = precise::sin(ang);
         const float x0 = rbuf[pair];
         const float x1 = rbuf[pair + 32u];
         nv = float(bfloat((d < 32u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn)));
@@ -655,10 +654,10 @@ kernel void ds2_qsa_qkv_prep_tpl(
 
 template [[host_name("ds2_qsa_qkv_prep")]] kernel void ds2_qsa_qkv_prep_tpl<false>(
     const device bfloat*, const device float*, const device float*, const device float*,
-    device bfloat*, device bfloat*, device bfloat*, constant uint&, constant float&, constant float&, uint, uint2);
+    device bfloat*, device bfloat*, device bfloat*, constant uint&, const device ulong*, constant float&, uint, uint2);
 template [[host_name("ds2_qsa_qkv_prep_hq8")]] kernel void ds2_qsa_qkv_prep_tpl<true>(
     const device bfloat*, const device float*, const device float*, const device float*,
-    device bfloat*, device bfloat*, device bfloat*, constant uint&, constant float&, constant float&, uint, uint2);
+    device bfloat*, device bfloat*, device bfloat*, constant uint&, const device ulong*, constant float&, uint, uint2);
 
 struct Ds2QsaSdpaParams {
     uint kv_len;     // total committed target KV length
