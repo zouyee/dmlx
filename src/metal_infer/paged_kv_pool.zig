@@ -3691,7 +3691,8 @@ pub const PagedKvStore = struct {
     /// Hardware-calibrated selector for Split-K Hadamard-Q8 MMA (`S in 4..64`,
     /// `n_iter_blocks >= 64`). Measured on Apple M4 Pro: beats both 1-split MMA/MPP
     /// and scalar `dmlx_kv_paged_sdpa_split_hq8` by 1.10x-4.14x on HD=128/256 for
-    /// S=4..64 and on HD=512 whenever BQ=32 MPP tiles are under-filled or unavailable.
+    /// S=4..64, and on HD=512 for verify/short deltas (`S < 16` or `is_tree`), while
+    /// 1-split BQ=32 MPP wins HD=512 prefill (`S >= 16`, `n_heads >= 16`) by 1.11-1.69x.
     pub fn usePrefillMmaSplit(
         self: *const PagedKvStore,
         psos: *const PagedKvPipelines,
@@ -3707,14 +3708,12 @@ pub const PagedKvStore = struct {
         if (n_heads % self.geom.n_kv_heads != 0) return false;
         const gqa = n_heads / self.geom.n_kv_heads;
         if (gqa == 0 or gqa > 32) return false;
-        if (self.geom.head_dim == 512 and !is_tree and S >= 16) {
+        if (self.geom.head_dim == 512 and !is_tree and S >= 16 and n_heads >= 16) {
             const mpp_pso = if (gated_out) |go|
                 (if (go.out_is_f16) psos.p_prefill_mpp_f16_gate else psos.p_prefill_mpp_bf16_gate)
             else
                 psos.p_prefill_mpp_bf16;
-            if (mpp_pso != null) {
-                return S <= 24 or (S >= 33 and S <= 48);
-            }
+            if (mpp_pso != null) return false;
         }
         return true;
     }

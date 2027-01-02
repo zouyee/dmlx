@@ -525,7 +525,7 @@ static inline void dmlx_prefill_gemm_q4_g64_sg4_impl(
     }
 }
 
-#define DMLX_DEFINE_SG4_MPP(NAME, INTYPE) \
+#define DMLX_DEFINE_SG4_MPP(NAME, INTYPE, BM) \
 kernel void NAME( \
     device INTYPE *X [[buffer(0)]], device const uint *W_q [[buffer(1)]], \
     device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]], \
@@ -533,7 +533,7 @@ kernel void NAME( \
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]] \
 ) { \
     threadgroup half Bs[2 * 64 * 64]; \
-    dmlx_prefill_gemm_q4_g64_sg4_impl<INTYPE, 64, false>(X, W_q, scales, biases, Y, p.M, p.N, p.K, 1u, p.out_is_f32, p.y_stride, p.w_row_off, p.y_col_off, p.w_k_stride, Bs, uint3(tgid.x, tgid.y, 0u), tid); \
+    dmlx_prefill_gemm_q4_g64_sg4_impl<INTYPE, BM, false>(X, W_q, scales, biases, Y, p.M, p.N, p.K, 1u, p.out_is_f32, p.y_stride, p.w_row_off, p.y_col_off, p.w_k_stride, Bs, uint3(tgid.x, tgid.y, 0u), tid); \
 }
 
 #define DMLX_DEFINE_SPLITK_MPP(NAME, INTYPE) \
@@ -547,8 +547,9 @@ kernel void NAME( \
     dmlx_prefill_gemm_q4_g64_sg4_impl<INTYPE, 32, true>(X, W_q, scales, biases, partials, p.M, p.N, p.K, p.split_k, p.out_is_f32, p.y_stride, p.w_row_off, p.y_col_off, p.w_k_stride, Bs, tgid, tid); \
 }
 
-DMLX_DEFINE_SG4_MPP(dmlx_prefill_gemm_q4_g64_sg4_64x64_f16,  half)
-DMLX_DEFINE_SG4_MPP(dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16, bfloat)
+DMLX_DEFINE_SG4_MPP(dmlx_prefill_gemm_q4_g64_sg4_32x64_f16,  half,   32)
+DMLX_DEFINE_SG4_MPP(dmlx_prefill_gemm_q4_g64_sg4_64x64_f16,  half,   64)
+DMLX_DEFINE_SG4_MPP(dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16, bfloat, 64)
 DMLX_DEFINE_SPLITK_MPP(dmlx_prefill_gemm_q4_g64_mpp_splitk_f16,  half)
 DMLX_DEFINE_SPLITK_MPP(dmlx_prefill_gemm_q4_g64_mpp_splitk_bf16, bfloat)
 #undef DMLX_DEFINE_SG4_MPP

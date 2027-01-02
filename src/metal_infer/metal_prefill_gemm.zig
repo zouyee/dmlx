@@ -112,6 +112,7 @@ const DmlxPrefillGemmImpl = struct {
     pso_q4_g64_sg2_48x32_bf16: ?*anyopaque = null,
     pso_q4_g64_sg2_64x32_bf16: ?*anyopaque = null,
     pso_q4_g64_sg2_64x32_f16: ?*anyopaque = null,
+    pso_q4_g64_sg4_32x64_f16: ?*anyopaque = null,
     pso_q4_g64_sg4_64x64_f16: ?*anyopaque = null,
     pso_q4_g64_sg4_64x64_bf16: ?*anyopaque = null,
     pso_hc_up_mix_q4_g64_mpp: ?*anyopaque = null,
@@ -131,9 +132,9 @@ const DmlxPrefillGemmImpl = struct {
     refcount: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
     scratch_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
 
-    // Fixed-size 4-slot ring (2 MiB/slot covers 100% of base_tgs<=96 Split-K shapes).
-    // Buffers are allocated at most once per slot and never reallocated/freed mid-CB
-    // so commandBufferWithUnretainedReferences can never hit a use-after-free page fault.
+    // Fixed-size 4-slot ring (8 MiB/slot covers Split-K M<=96 shapes up to N=8192/SK=2
+    // and N=5376/SK=4). Buffers are allocated lazily at most once per slot and never
+    // reallocated/freed mid-CB so commandBufferWithUnretainedReferences cannot UAF.
     splitk_bufs: [4]?*anyopaque = .{ null, null, null, null },
     splitk_ring_idx: usize = 0,
 
@@ -144,7 +145,7 @@ const DmlxPrefillGemmImpl = struct {
     gated_scratch_bytes: usize = 0,
     retired_bufs: std.ArrayListUnmanaged(?*anyopaque) = .empty,
 
-    const SPLITK_SLOT_BYTES: usize = 2 * 1024 * 1024;
+    const SPLITK_SLOT_BYTES: usize = 8 * 1024 * 1024;
 
     fn ensureSplitKBuf(self: *DmlxPrefillGemmImpl, need_bytes: usize) ?*anyopaque {
         if (need_bytes > SPLITK_SLOT_BYTES) return null;
@@ -307,6 +308,7 @@ fn createGemmImpl(
                 .{ .field = "pso_q4_g64_sg2_64x32_bf16", .kernel = "dmlx_prefill_gemm_q4_g64_sg2_64x32_bf16", .required = false },
                 .{ .field = "pso_q4_g64_sg2_64x32_f16", .kernel = "dmlx_prefill_gemm_q4_g64_sg2_64x32_f16", .required = false },
                 .{ .field = "pso_q4_g64_sg4_64x64_f16", .kernel = "dmlx_prefill_gemm_q4_g64_sg4_64x64_f16", .required = false },
+                .{ .field = "pso_q4_g64_sg4_32x64_f16", .kernel = "dmlx_prefill_gemm_q4_g64_sg4_32x64_f16", .required = false },
                 .{ .field = "pso_q4_g64_sg4_64x64_bf16", .kernel = "dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16", .required = false },
                 .{ .field = "pso_hc_up_mix_q4_g64_mpp", .kernel = "dmlx_prefill_hc_up_mix_q4_g64_mpp", .required = false },
                 .{ .field = "pso_q4_g64_mpp_splitk_f16", .kernel = "dmlx_prefill_gemm_q4_g64_mpp_splitk_f16", .required = false },
@@ -630,6 +632,22 @@ fn splitKFactor(base_tgs: u64, gpu_cores: u32) u32 {
     return 0;
 }
 
+// On non-NAX Apple9 GPUs (FP16 input, K > 4096), BM=32 MPP Split-K beats u4_m16 by
+// 1.18-1.55x across M=17..96 up to ~13 TGs/core, while wider grids (e.g. N=16384)
+// run fastest on non-split sg4_32x64_f16 with zero partial-buffer overhead.
+fn splitKFactorNonNaxF16(base_tgs: u64, gpu_cores: u32) u32 {
+    const cores: u64 = @max(gpu_cores, 8);
+    if (base_tgs <= cores * 5) return 4;
+    if (base_tgs <= cores * 13) return 2;
+    return 0;
+}
+
+// For K > 12288 (e.g. mlp_down K=17408..21504), keep M in {33..48, 65..80} on u4_m16
+// (3 or 5 BM=16 tiles) rather than padding to 2 or 3 BM=32 tiles (+20-33% wasted FLOPs).
+fn bm32FillOk(M: u32, K: u32) bool {
+    return (K <= 12288) or (((M - 1) & 31) >= 16);
+}
+
 pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
     g_opt: ?*c_api.DmlxPrefillGemm,
     mtl_compute_enc: ?*anyopaque,
@@ -664,14 +682,28 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
     const f16_in = input_is_f16 != 0;
     const use_wk6 = (K % 768 == 0) and (K % 1024 != 0);
 
+    const non_nax_f16_wide_k = (!g.has_nax and f16_in and M >= 17 and M <= 96 and K > 4096 and (K & 127) == 0);
+    const bm32_ok = !non_nax_f16_wide_k or bm32FillOk(M, K);
+
     // Metal 4 MPP Split-K (SK in {2, 4}) for K > 4096 when base TG grid under-utilizes GPU cores.
-    if (M >= 17 and M <= 96 and K > 4096 and (K & 127) == 0 and sg1MppEnabled() and g.pso_splitk_reduce != null) {
+    if (M >= 17 and M <= 96 and K > 4096 and (K & 127) == 0 and bm32_ok and sg1MppEnabled() and g.pso_splitk_reduce != null) {
         const splitk_pso = if (f16_in) g.pso_q4_g64_mpp_splitk_f16 else g.pso_q4_g64_mpp_splitk_bf16;
         const max_i32_sk: u64 = @intCast(std.math.maxInt(i32));
         const base_tgs: u64 = ((@as(u64, N) + 63) / 64) * ((@as(u64, M) + 31) / 32);
-        const sk: u32 = splitKFactor(base_tgs, g.gpu_cores);
-        const need_bytes: u64 = @as(u64, sk) * @as(u64, M) * @as(u64, N) * @sizeOf(f32);
-        if (splitk_pso != null and sk >= 2 and need_bytes <= DmlxPrefillGemmImpl.SPLITK_SLOT_BYTES and
+        var sk: u32 = if (non_nax_f16_wide_k)
+            splitKFactorNonNaxF16(base_tgs, g.gpu_cores)
+        else
+            splitKFactor(base_tgs, g.gpu_cores);
+        const max_slot_bytes: u64 = if (non_nax_f16_wide_k)
+            DmlxPrefillGemmImpl.SPLITK_SLOT_BYTES
+        else
+            2 * 1024 * 1024;
+        const plane_bytes: u64 = @as(u64, M) * @as(u64, N) * @sizeOf(f32);
+        if (sk == 4 and plane_bytes * 4 > max_slot_bytes and plane_bytes * 2 <= max_slot_bytes) {
+            sk = 2;
+        }
+        const need_bytes: u64 = @as(u64, sk) * plane_bytes;
+        if (splitk_pso != null and sk >= 2 and need_bytes <= max_slot_bytes and
             (@as(u64, M) * @as(u64, K) <= max_i32_sk) and (@as(u64, M) * @as(u64, eff_stride) <= max_i32_sk))
         {
             if (g.ensureSplitKBuf(@intCast(need_bytes))) |part_buf| {
@@ -754,8 +786,20 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
             plan.bm = 8;
             plan.bn = if (use_u4) 16 else 32;
         }
-    } else if (M <= 16 or (!g.has_nax and f16_in and M <= 96 and K > 4096 and (K & 127) == 0)) {
-        if (M <= 16 and N >= 2048 and (K <= 4096 or g.has_nax) and sg1MppEnabled()) {
+    } else if (M <= 16 or non_nax_f16_wide_k) {
+        const max_i32_sg: u64 = @intCast(std.math.maxInt(i32));
+        if (non_nax_f16_wide_k and bm32_ok and sg1MppEnabled() and
+            (@as(u64, M) * @as(u64, K) <= max_i32_sg) and (@as(u64, M) * @as(u64, eff_stride) <= max_i32_sg))
+        {
+            if (g.pso_q4_g64_sg4_32x64_f16) |sg4_32_pso| {
+                plan.pso = sg4_32_pso;
+                plan.tg = 128;
+                plan.bm = 32;
+                plan.bn = 64;
+                plan.allow_x_pad = true;
+            }
+        }
+        if (plan.pso == null and M <= 16 and N >= 2048 and (K <= 4096 or g.has_nax) and sg1MppEnabled()) {
             if (if (f16_in) g.pso_q4_g64_f16_mpp_m16 else g.pso_q4_g64_bf16_mpp_m16) |mpp_pso| {
                 plan.pso = mpp_pso;
                 plan.tg = 64;
@@ -1681,6 +1725,56 @@ test "PrefillGemm splitKFactor scales thresholds by GPU core count" {
     try std.testing.expectEqual(@as(u32, 4), splitKFactor(80, 40));
     try std.testing.expectEqual(@as(u32, 2), splitKFactor(160, 40));
     try std.testing.expectEqual(@as(u32, 0), splitKFactor(201, 40));
+
+    try std.testing.expectEqual(@as(u32, 4), splitKFactorNonNaxF16(100, 20));
+    try std.testing.expectEqual(@as(u32, 2), splitKFactorNonNaxF16(168, 20));
+    try std.testing.expectEqual(@as(u32, 2), splitKFactorNonNaxF16(260, 20));
+    try std.testing.expectEqual(@as(u32, 0), splitKFactorNonNaxF16(261, 20));
+
+    try std.testing.expect(bm32FillOk(24, 21504));
+    try std.testing.expect(!bm32FillOk(48, 21504));
+    try std.testing.expect(bm32FillOk(52, 21504));
+    try std.testing.expect(bm32FillOk(63, 21504));
+    try std.testing.expect(!bm32FillOk(80, 21504));
+    try std.testing.expect(bm32FillOk(96, 21504));
+    try std.testing.expect(bm32FillOk(48, 8192));
+    try std.testing.expect(bm32FillOk(80, 5376));
+}
+
+test "PrefillGemm non-NAX FP16 K>4096 Split-K and sg4_32x64 parity (M=52,63)" {
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var gemm = try PrefillGemm.init(&rt);
+    defer gemm.deinit();
+    const g_impl: *DmlxPrefillGemmImpl = @ptrCast(@alignCast(gemm.handle));
+    var prng = std.Random.DefaultPrng.init(53760063);
+    const rand = prng.random();
+
+    // Exercise both Split-K (N=5376) and non-split sg4_32x64_f16 (N=16384 at M=63) on K=5376.
+    const k: u32 = 5376;
+    const m: u32 = 63;
+    var bx = try rt.allocBuf(64 * k * 2, false);
+    defer rt.freeBuf(&bx);
+    for (bx.asSlice(u16)) |*v| v.* = @bitCast(@as(f16, @floatCast((rand.float(f32) - 0.5) * 0.1)));
+
+    for ([_]u32{ 5376, 16384 }) |n| {
+        var wm = try TestQ4Mat.initRandom(&rt, rand, n, k, 0.004, 0.01, 0.03);
+        defer wm.deinit(&rt);
+        var by_fast = try rt.allocBuf(m * n * 4, false);
+        defer rt.freeBuf(&by_fast);
+        var by_ref = try rt.allocBuf(m * n * 4, false);
+        defer rt.freeBuf(&by_ref);
+        try testRunSync(&rt, .{ gemm.handle, g_impl.pso_q4_g64_u4_m16_wk6_f16, bx.raw.mtl_buf, &wm, by_fast.raw.mtl_buf, by_ref.raw.mtl_buf, n }, struct {
+            fn f(c: anytype, enc: *anyopaque) c_int {
+                const rc1 = dmlx_prefill_gemm_encode_q4_g64_kstrided(c[0], enc, c[2], 0, c[3].w.raw.mtl_buf, 0, c[3].s.raw.mtl_buf, 0, c[3].b.raw.mtl_buf, 0, c[4], 0, m, c[6], k, 0, c[6], 0, 0, 1, 1);
+                if (rc1 != 0) return rc1;
+                return encodeQ4G64PsoStrided(c[1], 192, 16, 8, false, enc, c[2], 0, c[3].w.raw.mtl_buf, 0, c[3].s.raw.mtl_buf, 0, c[3].b.raw.mtl_buf, 0, c[5], 0, m, c[6], k, 0, c[6], 0, 0, 1);
+            }
+        }.f);
+        var max_diff: f32 = 0.0;
+        for (by_fast.asConstSlice(f32), by_ref.asConstSlice(f32)) |a, b| max_diff = @max(max_diff, @abs(a - b));
+        try std.testing.expect(max_diff < 5e-2);
+    }
 }
 
 test "PrefillGemm Qwen4 real shapes (K=2048 N=8192/12352 + hc_up_mix) MPP vs Metal3.2 max-diff" {
